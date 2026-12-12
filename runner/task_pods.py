@@ -418,13 +418,27 @@ class TaskPods:
                         **fence_detail(binding, previous),
                         same_layer=same_layer, next_generation=next_generation, pool_claim=pool_claim,
                     )
+            if path == '/v2/layer/checkpoint':
+                if 'inspect_only' in body and type(body['inspect_only']) is not bool:
+                    raise ValueError('invalid inspect_only flag')
+                if body.get('inspect_only') is True:
+                    if body.get('snapshot') is True:
+                        raise ValueError('inspect_only cannot be combined with snapshot')
+                    self.confirm(key, body['lease_expires_at'])
+                    return dispatch(
+                        self.controller(binding),
+                        path,
+                        dict(body, scratch_space_id=allocation_key(binding)),
+                    )
             if path == '/v2/layer/checkpoint' and previous is None and body.get('snapshot') is not True:
                 self.confirm(key, body['lease_expires_at'])
                 controller = self.controller(binding)
-                if controller._get('pvc', controller.config['claim_name']) is None:
+                stint = str(UUID(body['stint_id']))
+                checkpoints = marker.parent / 'checkpoints'
+                has_files = (checkpoints / (stint + '.tar')).exists() or (checkpoints / (stint + '.json')).exists()
+                if not has_files and controller._get('pvc', controller.config['claim_name']) is None:
                     # The Stint can end before the first Pod ensure. Without a
                     # mounted Layer or an existing claim, there are no bytes to upload.
-                    UUID(body['stint_id'])
                     return {'local': False}
             if path == '/v2/layer/prune-chunk':
                 from base_transfer import receive
@@ -433,12 +447,29 @@ class TaskPods:
                 return receive(self.staging(binding), path, body)
             if path in ('/v2/files/usage', '/v2/layer/prune'):
                 from control import scratch_resource_name
+                if path == '/v2/layer/prune':
+                    if 'confirm_missing' in body and type(body['confirm_missing']) is not bool:
+                        raise ValueError('invalid confirm_missing flag')
+                    if body.get('confirm_missing') is True:
+                        if 'digest' in body or set(body) - {'placement', 'lease_expires_at', 'confirm_missing', 'scratch_space_id'}:
+                            raise ValueError('confirm_missing must only include placement and confirm_missing')
                 controller = self.controller(binding)
                 allocation = allocation_key(binding)
                 if not controller._get('pod', scratch_resource_name(allocation)):
+                    expected_names = [scratch_resource_name(allocation)]
+                    if path == '/v2/layer/prune' and previous and previous != binding:
+                        prev_name = scratch_resource_name(allocation_key(previous))
+                        expected_names.append(prev_name)
+                        if controller._get('pod', prev_name):
+                            raise ValueError('Task Layer still has an execution writer')
                     self.confirm(key, body['lease_expires_at'])
                     route = '/v2/layer/usage' if path == '/v2/files/usage' else path
-                    return dispatch(controller, route, dict(body, scratch_space_id=allocation))
+                    local = dict(body, scratch_space_id=allocation)
+                    if path == '/v2/layer/prune':
+                        local['_has_placement_marker'] = previous is not None
+                        if body.get('confirm_missing') is True:
+                            local['_expected_pod_names'] = expected_names
+                    return dispatch(controller, route, local)
                 if path == '/v2/layer/prune':
                     raise ValueError('Task Pod must stop before pruning')
             receipt = None

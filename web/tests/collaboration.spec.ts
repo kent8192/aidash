@@ -3006,6 +3006,8 @@ test("Scratch Space shows Task layer usage, attributed changes and shared Pod re
                   layer_id: ended,
                   task_id: ended,
                   used_bytes: 1024,
+                  volume_status: "missing",
+                  readable_version: true,
                   may_clear: true,
                   unsaved: false,
                   may_discard: false,
@@ -3044,6 +3046,11 @@ test("Scratch Space shows Task layer usage, attributed changes and shared Pod re
   const retained = page.getByText(ended, { exact: true }).locator("..");
   const active = page.getByText(running, { exact: true }).locator("..");
   await expect(retained).toContainText("1,024 bytes");
+  await expect(retained).toContainText("the storage reservation was released");
+  await expect(retained).toContainText("It may lack the final changes");
+  await expect(active).not.toContainText(
+    "the storage reservation was released",
+  );
   await expect(active).toContainText("Size unavailable");
   await expect(active.getByRole("button", { name: "Clear layer" })).toHaveCount(
     0,

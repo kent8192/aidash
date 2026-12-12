@@ -1,0 +1,142 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import {
+  readableVersionText,
+  showUnsavedNotice,
+  volumeStatusNotice,
+} from "../src/scratch-layers.ts";
+
+const locales = {
+  "en-US": JSON.parse(
+    readFileSync(new URL("../src/locales/en-US.json", import.meta.url), "utf8"),
+  ),
+  "ja-JP": JSON.parse(
+    readFileSync(new URL("../src/locales/ja-JP.json", import.meta.url), "utf8"),
+  ),
+};
+
+function makeTranslator(localeName) {
+  const dict = locales[localeName];
+  return (key) => {
+    assert.equal(
+      typeof dict[key],
+      "string",
+      `missing ${localeName} key: ${key}`,
+    );
+    return dict[key];
+  };
+}
+
+for (const [localeName, dict] of Object.entries(locales)) {
+  const t = makeTranslator(localeName);
+
+  test(`volumeStatusNotice handles known statuses and reasons (${localeName})`, () => {
+    const preserving = volumeStatusNotice(t, {
+      volume_status: "preserving",
+      volume_reason: "awaiting evidence snapshot",
+    });
+    assert.deepEqual(preserving, {
+      tone: "notice",
+      text: dict.scratchLayerPreserving,
+    });
+
+    const unidentified = volumeStatusNotice(t, {
+      volume_status: "unidentified",
+      volume_reason: "pvc uid mismatch",
+    });
+    assert.deepEqual(unidentified, {
+      tone: "notice",
+      text: dict.scratchLayerUnidentified,
+    });
+
+    const missing = volumeStatusNotice(t, {
+      volume_status: "missing",
+      volume_reason: "released after preservation",
+    });
+    assert.deepEqual(missing, {
+      tone: "hint",
+      text: dict.scratchLayerMissing,
+    });
+  });
+
+  test(`volumeStatusNotice handles fallback, blank reason, and absent status (${localeName})`, () => {
+    assert.deepEqual(
+      volumeStatusNotice(t, {
+        volume_status: "custom_state",
+        volume_reason: "   ",
+      }),
+      {
+        tone: "notice",
+        text: "custom_state",
+      },
+    );
+
+    assert.deepEqual(
+      volumeStatusNotice(t, {
+        volume_status: null,
+        volume_reason: "manual inspection note",
+      }),
+      {
+        tone: "notice",
+        text: "manual inspection note",
+      },
+    );
+
+    assert.equal(
+      volumeStatusNotice(t, {
+        volume_status: null,
+        volume_reason: null,
+      }),
+      null,
+    );
+  });
+
+  test(`readableVersionText handles boolean, null, and undefined (${localeName})`, () => {
+    assert.equal(
+      readableVersionText(t, { readable_version: true }),
+      dict.scratchLayerReadableAvailable,
+    );
+    assert.equal(
+      readableVersionText(t, { readable_version: false }),
+      dict.scratchLayerReadableUnavailable,
+    );
+    assert.equal(readableVersionText(t, { readable_version: null }), null);
+    assert.equal(readableVersionText(t, {}), null);
+  });
+}
+
+test("showUnsavedNotice suppresses generic unsaved notice when volume_status or discarded_at is present", () => {
+  assert.equal(
+    showUnsavedNotice({
+      unsaved: true,
+      discarded_at: null,
+      volume_status: null,
+    }),
+    true,
+  );
+  assert.equal(
+    showUnsavedNotice({
+      unsaved: false,
+      discarded_at: null,
+      volume_status: null,
+    }),
+    false,
+  );
+  assert.equal(
+    showUnsavedNotice({
+      unsaved: true,
+      discarded_at: "2026-01-01T00:00:00Z",
+      volume_status: null,
+    }),
+    false,
+  );
+  assert.equal(
+    showUnsavedNotice({
+      unsaved: true,
+      discarded_at: null,
+      volume_status: "preserving",
+    }),
+    false,
+  );
+});

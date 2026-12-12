@@ -105,9 +105,20 @@ pub(crate) async fn scratch_source(
 	// A stopped or released Layer is read from its last saved tree; one that
 	// never saved anything shows what it started from.
 	let tx = access.tx.native_mut();
-	let version = match fold::recovered_version(store, tx, &tenant, space, &layer).await? {
-		Some(version) => version,
-		None => stint::version(tx, layer.base_version_id).await?,
+	let notice = inspection::reason(&layer);
+	let version = if let Some(reason) = notice {
+		inspection::readable(store, &mut **tx, &layer)
+			.await?
+			.ok_or_else(|| {
+				Error::NotFound(format!(
+					"{reason} No saved tree is readable for Task {target}."
+				))
+			})?
+	} else {
+		match fold::recovered_version(store, tx, &tenant, space, &layer).await? {
+			Some(version) => version,
+			None => stint::version(tx, layer.base_version_id).await?,
+		}
 	};
 	let files = stored_files(store, &mut **access.tx, &tenant, &version).await?;
 	Ok(ScratchSource::Elsewhere {
@@ -118,7 +129,12 @@ pub(crate) async fn scratch_source(
 			"live": false,
 			"released": layer.released_at.is_some(),
 			"as_of": layer.last_active_at,
-			"note": "This Task's Pod is not running, so this is its last saved tree.",
+			"version": version.id,
+			"volume_status": layer.volume_status,
+			"volume_reason": notice,
+			"readable_version": true,
+			"note": notice.map_or_else(|| "This Task's Pod is not running, so this is its last saved tree.".to_owned(),
+				|reason| format!("{reason} This earlier saved tree may lack final changes.")),
 		}),
 		unfolded: Vec::new(),
 	})

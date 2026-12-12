@@ -632,15 +632,17 @@ pub(super) async fn child_base(
 				.all_with_executor(&mut **tx)
 				.await
 				.map_err(DbError::from)?
-				.pop() && let Some(version) =
-				recovered_version(store, tx, tenant, space, &layer).await?
+				.pop()
 			{
-				return Ok((
+				inspection::require_complete(&layer)?;
+				if let Some(version) = recovered_version(store, tx, tenant, space, &layer).await? {
+					return Ok((
 					layer.space_ancestor_id.unwrap_or(layer.base_version_id),
 					version,
 					None,
 					Some("This retry continues from the previous attempt's saved tree; its Task Layer volume was released.".into()),
 				));
+				}
 			}
 			return Ok((
 				base.id,
@@ -653,6 +655,7 @@ pub(super) async fn child_base(
 		}
 		RetrySource::Layer(found) => {
 			let (pod, layer) = *found;
+			inspection::require_complete(&layer)?;
 			let space_ancestor = layer.space_ancestor_id.unwrap_or(layer.base_version_id);
 			return match capture_layer(store, tx, tenant, &pod).await {
 				Ok((work, inherited)) => {
