@@ -4,7 +4,7 @@ use aidash_domain::registry::{
 	bindings::{QualifiedRef, builtin_agents},
 };
 pub use aidash_domain::tool::conductor::{
-	ID, INTAKE_VERSION, QUEUE_SIZING_VERSION, TOPOLOGY_VERSION, VERSION,
+	ID, INTAKE_VERSION, QUEUE_SIZING_VERSION, THREAD_TOPOLOGY_VERSION, TOPOLOGY_VERSION, VERSION,
 };
 use aidash_domain::{
 	exposure::ExposurePolicy,
@@ -21,6 +21,8 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 	let guide_text = include_str!("conducting-guide.md");
 	let intake = aidash_domain::tool::conductor::is_intake_version(version);
 	let mut instructions = if version == VERSION {
+		include_str!("conducting-guide-0.1.7.txt").to_owned()
+	} else if version == THREAD_TOPOLOGY_VERSION {
 		include_str!("conducting-guide-0.1.6.txt").to_owned()
 	} else if version == QUEUE_SIZING_VERSION {
 		include_str!("conducting-guide-0.1.5.txt").to_owned()
@@ -146,12 +148,20 @@ mod tests {
 	fn page_reading_is_deferred_and_the_existing_guide_stays_resident() {
 		let [guide, agent] = definitions("aidash://test").unwrap();
 		let text = guide.config["instructions"].as_str().unwrap();
-		assert_eq!(text, include_str!("conducting-guide-0.1.6.txt"));
+		assert_eq!(text, include_str!("conducting-guide-0.1.7.txt"));
 		assert!(text.contains("### How to write each example with Threads"));
 		assert_eq!(
 			text.matches("| Task | Example structure and Participant count | Why it fits |")
 				.count(),
 			2
+		);
+		let [thread_topology_guide, _] =
+			definitions_for_version("aidash://test", THREAD_TOPOLOGY_VERSION).unwrap();
+		assert_eq!(
+			thread_topology_guide.config["instructions"]
+				.as_str()
+				.unwrap(),
+			include_str!("conducting-guide-0.1.6.txt")
 		);
 		assert_eq!(agent.config["exposure"]["version"], "deferred@1");
 		assert_eq!(agent.config["bindings"][0]["exposure"], "eager");
@@ -229,18 +239,25 @@ mod tests {
 
 	#[test]
 	fn the_conducting_guide_thread_example_validates() {
-		let examples: Vec<_> = include_str!("conducting-guide-0.1.6.txt")
-			.split("```json\n")
-			.skip(1)
-			.map(|block| block.split_once("\n```").unwrap().0)
-			.collect();
-		assert_eq!(examples.len(), 4);
-		for example in examples {
-			let team =
-				aidash_domain::topology::parse(example, &aidash_domain::topology::ALL_PARTICIPANTS)
-					.unwrap_or_else(|errors| panic!("{example}: {errors:?}"));
-			for seat in team.participants {
-				assert_eq!(seat.model(), Some("approved-model@1.0.0"));
+		for (guide_text, expected_count) in [
+			(include_str!("conducting-guide-0.1.6.txt"), 4),
+			(include_str!("conducting-guide-0.1.7.txt"), 5),
+		] {
+			let examples: Vec<_> = guide_text
+				.split("```json\n")
+				.skip(1)
+				.map(|block| block.split_once("\n```").unwrap().0)
+				.collect();
+			assert_eq!(examples.len(), expected_count);
+			for example in examples {
+				let team = aidash_domain::topology::parse(
+					example,
+					&aidash_domain::topology::ALL_PARTICIPANTS,
+				)
+				.unwrap_or_else(|errors| panic!("{example}: {errors:?}"));
+				for seat in team.participants {
+					assert_eq!(seat.model(), Some("approved-model@1.0.0"));
+				}
 			}
 		}
 	}
@@ -253,12 +270,18 @@ mod tests {
 		let [handoff, handoff_agent] = definitions_for_version(node, HANDOFF_VERSION).unwrap();
 		let [revised, revised_agent] = definitions_for_version(node, TOPOLOGY_VERSION).unwrap();
 		let [sizing, sizing_agent] = definitions_for_version(node, QUEUE_SIZING_VERSION).unwrap();
+		let [thread_topology, thread_topology_agent] =
+			definitions_for_version(node, THREAD_TOPOLOGY_VERSION).unwrap();
 		assert_eq!(
 			sizing.config["instructions"].as_str().unwrap(),
 			concat!(
 				include_str!("conducting-guide-0.1.5.txt"),
 				include_str!("conducting-request-research.md")
 			)
+		);
+		assert_eq!(
+			thread_topology.config["instructions"].as_str().unwrap(),
+			include_str!("conducting-guide-0.1.6.txt")
 		);
 		let [current, current_agent] = definitions(node).unwrap();
 		assert_eq!(
@@ -289,12 +312,17 @@ mod tests {
 		assert!(
 			instructions.contains("split a long document into page ranges, one item per range")
 		);
+		assert!(instructions.contains("`final: true`"));
+		assert!(instructions.contains("`request_id`"));
+		assert!(instructions.contains("Outside `ask` into a Work Queue is forbidden"));
+		assert!(instructions.contains("counts running items"));
 		for (guide, agent) in [
 			(previous, previous_agent),
 			(planning, planning_agent),
 			(handoff, handoff_agent),
 			(revised, revised_agent),
 			(sizing, sizing_agent),
+			(thread_topology, thread_topology_agent),
 			(current, current_agent),
 		] {
 			assert_eq!(

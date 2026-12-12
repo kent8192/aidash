@@ -328,6 +328,8 @@ fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 	let roles = configurator::definitions(NODE).unwrap();
 	let agents = agents::definitions(NODE).unwrap();
 	let conductor = conductor::definitions(NODE).unwrap();
+	let thread_topology_conductor =
+		conductor::definitions_for_version(NODE, conductor::THREAD_TOPOLOGY_VERSION).unwrap();
 	let sizing_conductor =
 		conductor::definitions_for_version(NODE, conductor::QUEUE_SIZING_VERSION).unwrap();
 	let topology_conductor =
@@ -348,6 +350,7 @@ fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 		roles.as_slice(),
 		agents.as_slice(),
 		conductor.as_slice(),
+		thread_topology_conductor.as_slice(),
 		sizing_conductor.as_slice(),
 		topology_conductor.as_slice(),
 		intake_conductor.as_slice(),

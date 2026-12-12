@@ -1,6 +1,7 @@
 //! Operations available to the built-in Conductor of a conducted Thread.
 pub const ID: &str = "aidash.conductor";
-pub const VERSION: &str = "0.1.6";
+pub const VERSION: &str = "0.1.7";
+pub const THREAD_TOPOLOGY_VERSION: &str = "0.1.6";
 pub const QUEUE_SIZING_VERSION: &str = "0.1.5";
 /// The first release with deferred page reading for request intake. Kept with
 /// its own guide text so Runs and Registry rows pinned to it stay valid.
@@ -17,8 +18,9 @@ pub const TASK_PLAN_TOOLS: &[&str] = &[
 pub const HANDOFF_VERSION: &str = "0.1.2";
 pub const PLANNING_VERSION: &str = "0.1.1";
 pub const PREVIOUS_VERSION: &str = "0.1.0";
-pub const SUPPORTED_VERSIONS: [&str; 7] = [
+pub const SUPPORTED_VERSIONS: [&str; 8] = [
 	VERSION,
+	THREAD_TOPOLOGY_VERSION,
 	QUEUE_SIZING_VERSION,
 	INTAKE_VERSION,
 	TOPOLOGY_VERSION,
@@ -34,7 +36,10 @@ pub fn supports_version(version: &str) -> bool {
 /// Versions with deferred exposure, the Task Plan and request-intake tools.
 /// They differ only in the Conducting guide text.
 pub fn is_intake_version(version: &str) -> bool {
-	matches!(version, VERSION | QUEUE_SIZING_VERSION | INTAKE_VERSION)
+	matches!(
+		version,
+		VERSION | THREAD_TOPOLOGY_VERSION | QUEUE_SIZING_VERSION | INTAKE_VERSION
+	)
 }
 pub const TOOLS: &[&str] = &[
 	"goal_propose",
@@ -305,6 +310,20 @@ mod tests {
 		for op in TOOLS {
 			assert!(permits(ID, VERSION, op));
 			assert!(!permits("worker", VERSION, op));
+		}
+	}
+
+	#[test]
+	fn work_queue_items_version_keeps_pinned_thread_topology_version_supported() {
+		assert_eq!(VERSION, "0.1.7");
+		assert_eq!(THREAD_TOPOLOGY_VERSION, "0.1.6");
+		assert!(supports_version(VERSION));
+		assert!(supports_version(THREAD_TOPOLOGY_VERSION));
+		assert!(is_intake_version(VERSION));
+		assert!(is_intake_version(THREAD_TOPOLOGY_VERSION));
+		for op in TOOLS.iter().chain(TASK_PLAN_TOOLS) {
+			assert!(permits(ID, VERSION, op), "{op}");
+			assert!(permits(ID, THREAD_TOPOLOGY_VERSION, op), "{op}");
 		}
 	}
 }

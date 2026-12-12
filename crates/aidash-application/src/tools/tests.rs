@@ -241,6 +241,14 @@ impl ToolOperations for Operations {
 	async fn binding_specifications(&self) -> Result<BTreeMap<String, ToolSpec>> {
 		panic!("unexpected tool effect: binding_specifications")
 	}
+	async fn conduct(&self, operation: &str, input: Value, key: &str) -> Result<Value> {
+		self.record("conduct");
+		self.inputs.lock().unwrap().push((
+			key.to_owned(),
+			json!({"operation": operation, "input": input}),
+		));
+		Ok(json!({"operation": operation}))
+	}
 	async fn direct_skills(&self) -> Result<Vec<aidash_domain::exposure::DirectSkill>> {
 		panic!("unexpected tool effect: direct_skills")
 	}
@@ -1862,4 +1870,134 @@ fn a_blank_or_null_participant_asks_the_requester() {
 		Some("reviewer")
 	);
 	assert!(super::named_participant(&json!({"participant": 7})).is_err());
+}
+
+#[rstest]
+#[case::omitted(json!({"queue": "pages", "items": ["p1"]}), json!({"queue": "pages", "items": ["p1"]}))]
+#[case::final_false(json!({"queue": "pages", "items": ["p1"], "final": false}), json!({"queue": "pages", "items": ["p1"], "final": false}))]
+#[case::final_true(json!({"queue": "pages", "items": ["p1"], "final": true}), json!({"queue": "pages", "items": ["p1"], "final": true}))]
+#[case::final_null(json!({"queue": "pages", "items": ["p1"], "final": null}), json!({"queue": "pages", "items": ["p1"]}))]
+#[tokio::test]
+async fn queue_enqueue_accepts_optional_final_default_false(
+	fixture: Fixture,
+	#[case] input: Value,
+	#[case] forwarded: Value,
+) {
+	let tool = builtins().remove("queue_enqueue").unwrap();
+	assert_eq!(tool.schema["properties"]["final"]["type"], "boolean");
+	assert_eq!(tool.schema["properties"]["final"]["default"], false);
+	assert!(
+		!tool.schema["required"]
+			.as_array()
+			.unwrap()
+			.contains(&json!("final"))
+	);
+	assert!(tool.description.contains("default false"));
+	assert!(
+		tool.description
+			.contains("Not available inside a Work Queue Item")
+	);
+
+	let spec = tool.specification().parameters;
+	super::check_call_arguments("queue_enqueue", &spec, &input).unwrap();
+
+	let ctx = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+	tool.invoke(&ctx, input, "enqueue-key").await.unwrap();
+	assert_eq!(*fixture.operations.calls.lock().unwrap(), ["conduct"]);
+	let inputs = fixture.operations.inputs.lock().unwrap();
+	assert_eq!(inputs[0].0, "enqueue-key");
+	assert_eq!(inputs[0].1["operation"], "queue_enqueue");
+	assert_eq!(inputs[0].1["input"], forwarded);
+}
+
+#[rstest]
+#[case::string_final(json!({"queue": "pages", "items": ["p1"], "final": "true"}))]
+#[case::integer_final(json!({"queue": "pages", "items": ["p1"], "final": 1}))]
+#[tokio::test]
+async fn queue_enqueue_rejects_non_boolean_final(fixture: Fixture, #[case] input: Value) {
+	let tool = builtins().remove("queue_enqueue").unwrap();
+	let spec = tool.specification().parameters;
+	assert!(matches!(
+		super::check_call_arguments("queue_enqueue", &spec, &input),
+		Err(Error::Invalid(_))
+	));
+	let ctx = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+	assert!(matches!(
+		tool.invoke(&ctx, input, "enqueue-key").await,
+		Err(Error::Invalid(_))
+	));
+	assert!(fixture.operations.calls.lock().unwrap().is_empty());
+}
+
+#[rstest]
+#[case::omitted(json!({"content": "Reviewed."}), json!({"content": "Reviewed."}))]
+#[case::request_id(json!({"content": "Reviewed.", "request_id": "req-2"}), json!({"content": "Reviewed.", "request_id": "req-2"}))]
+#[case::null_request_id(json!({"content": "Reviewed.", "request_id": null}), json!({"content": "Reviewed."}))]
+#[tokio::test]
+async fn work_return_accepts_optional_request_id(
+	fixture: Fixture,
+	#[case] input: Value,
+	#[case] forwarded: Value,
+) {
+	let tool = builtins().remove("work_return").unwrap();
+	assert_eq!(tool.schema["properties"]["request_id"]["type"], "string");
+	assert_eq!(tool.schema["properties"]["request_id"]["minLength"], 1);
+	assert!(
+		!tool.schema["required"]
+			.as_array()
+			.unwrap()
+			.contains(&json!("request_id"))
+	);
+	assert!(tool.description.contains("request_id"));
+
+	let spec = tool.specification().parameters;
+	super::check_call_arguments("work_return", &spec, &input).unwrap();
+
+	let ctx = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+	tool.invoke(&ctx, input, "return-key").await.unwrap();
+	assert_eq!(*fixture.operations.calls.lock().unwrap(), ["conduct"]);
+	let inputs = fixture.operations.inputs.lock().unwrap();
+	assert_eq!(inputs[0].0, "return-key");
+	assert_eq!(inputs[0].1["operation"], "work_return");
+	assert_eq!(inputs[0].1["input"], forwarded);
+}
+
+#[rstest]
+#[case::empty_request_id(json!({"content": "Reviewed.", "request_id": ""}))]
+#[case::non_string(json!({"content": "Reviewed.", "request_id": 42}))]
+#[tokio::test]
+async fn work_return_rejects_invalid_request_id(fixture: Fixture, #[case] input: Value) {
+	let tool = builtins().remove("work_return").unwrap();
+	let spec = tool.specification().parameters;
+	assert!(matches!(
+		super::check_call_arguments("work_return", &spec, &input),
+		Err(Error::Invalid(_))
+	));
+	let ctx = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+	assert!(matches!(
+		tool.invoke(&ctx, input, "return-key").await,
+		Err(Error::Invalid(_))
+	));
+	assert!(fixture.operations.calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn ask_description_forbids_outside_ask_into_a_work_queue() {
+	let tool = builtins().remove("ask").unwrap();
+	assert!(
+		tool.description
+			.contains("outside Ask into a Work Queue is forbidden")
+	);
 }

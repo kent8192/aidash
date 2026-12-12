@@ -1845,7 +1845,7 @@ async fn breaking_at_an_exit_point_returns_work_to_the_conductor(
 fn guide_teams() -> Vec<Value> {
 	include_str!(concat!(
 		env!("CARGO_MANIFEST_DIR"),
-		"/../crates/aidash-application/src/registry/system/conducting-guide-0.1.6.txt"
+		"/../crates/aidash-application/src/registry/system/conducting-guide-0.1.7.txt"
 	))
 	.split("```json\n")
 	.skip(1)
@@ -1870,7 +1870,8 @@ async fn guide_examples_pass_live_model_checks(
 	fixture: common::ApplicationFixture,
 ) {
 	let teams = guide_teams();
-	assert_eq!(teams.len(), 4);
+	let count = teams.len();
+	assert_eq!(count, 5);
 	let mut script = vec![call("goal_propose", json!({"goal":"Check example teams."}))];
 	for team in teams {
 		script.push(call("topology_check", json!({"document":team.to_string()})));
@@ -1878,7 +1879,7 @@ async fn guide_examples_pass_live_model_checks(
 	script.push(ask_user("Which team should run?"));
 	let scenario = Scenario::open(&fixture, false, script).await;
 	scenario.until(RunPhase::Waiting).await;
-	for index in 1..=4 {
+	for index in 1..=count {
 		let result = result_of(&scenario, index);
 		assert!(
 			result.contains("violations") && violations(&result).is_empty(),
@@ -1938,7 +1939,14 @@ async fn guide_break_dispatches_a_queue_item_then_collect_returns_to_the_conduct
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let team = guide_teams().pop().unwrap();
+	let team = guide_teams()
+		.into_iter()
+		.find(|team| {
+			team["load_balancing"]
+				.as_array()
+				.is_some_and(|queues| queues.iter().any(|q| q["members"] == json!(["finish"])))
+		})
+		.unwrap();
 	let scenario = Scenario::open(
 		&fixture,
 		false,

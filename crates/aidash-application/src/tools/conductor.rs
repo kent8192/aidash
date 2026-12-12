@@ -49,12 +49,12 @@ pub(super) fn team_tools() -> impl Iterator<Item = Builtin> {
             ]
         });
         let (description,mut properties,required)=match name {
-            "ask"=>("Ask a Participant on a declared Thread and wait for the result.",json!({"thread":text,"to":text,"content":text}),vec!["thread","to","content"]),
+            "ask"=>("Ask a Participant on a declared Thread and wait for the result. An outside Ask into a Work Queue is forbidden; use pass or queue_enqueue instead.",json!({"thread":text,"to":text,"content":text}),vec!["thread","to","content"]),
             "pass"=>("Pass held work along its declared routes. If you close a break/continue loop, set loop to continue to take its Back Passes or break to take its forward passes. Once its rounds are used up, only break is available and loop may be omitted. Omit loop elsewhere.",json!({"content":text,"loop":schemars::schema_for!(aidash_domain::topology::team::LoopChoice)}),vec!["content"]),
-            "work_return"=>("Return held work, or answer the named question from a receiving Node.",json!({"content":text,"question":node_question(),"result":{"type":"string","description":"A named result this planned Task's Exit Point confirms at this exact returned Message."},"continue_work":{"type":"boolean","description":"Confirm a named result without returning held work."}}),vec!["content"]),
+            "work_return"=>("Return held work, or answer the named question from a receiving Node. Set request_id when holding multiple open Ask requests.",json!({"content":text,"question":node_question(),"request_id":{"type":"string","minLength":1,"description":"Identifier of the open Ask request to answer when holding multiple open requests, including requests from Work Queue Items."},"result":{"type":"string","description":"A named result this planned Task's Exit Point confirms at this exact returned Message."},"continue_work":{"type":"boolean","description":"Confirm a named result without returning held work."}}),vec!["content"]),
             "write_note"=>("Write in a team Thread. Name the recipients on a named board.",json!({"thread":text,"named":{"type":"array","items":text},"content":text}),vec!["thread","content"]),
             "topology_request"=>("Ask the Conductor to change the Topology. To propose a Task Plan change, include the current revision and operations as JSON in task_plan.",json!({"reason":text,"task_plan":{"type":"object"}}),vec!["reason"]),
-            "queue_enqueue"=>("Enqueue a wave of structured Task items into a named Work Queue you feed and wait for its aggregated manifest.",json!({
+            "queue_enqueue"=>("Enqueue a wave of structured Task items into a named Work Queue you feed and wait for its aggregated manifest. Set final to true to hand off held work on admission instead of keeping it for another wave (default false). Not available inside a Work Queue Item.",json!({
                 "queue":{"type":"string","pattern":"^[a-z][a-z0-9_-]{0,63}$"},
                 "wave":{"type":"string","minLength":1,"maxLength":64},
                 "items":{"type":"array","minItems":1,"items":item_spec},
@@ -63,7 +63,8 @@ pub(super) fn team_tools() -> impl Iterator<Item = Builtin> {
                         {"type":"object","required":["manifest_path"],"properties":{"manifest_path":text},"additionalProperties":false},
                         {"type":"object","required":["glob"],"properties":{"glob":text},"additionalProperties":false}
                     ]
-                }
+                },
+                "final":{"type":"boolean","default":false,"description":"Default false: keep held work to submit additional waves. Set true to relinquish held work atomically on admission while still receiving its manifest."}
             }),vec!["queue"]),
             _=>unreachable!()
         };
