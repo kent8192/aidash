@@ -4264,6 +4264,9 @@ impl WorkerAuthority {
 			})
 			.await?;
 		if let Some(home) = home.filter(|home| !home.local()) {
+			// The Home checks its Grant, but only the receiver can verify the
+			// Pod that supplied these files after the Runner wait.
+			pods::recheck_attachment_space(store, &mut outer, &run.metadata(), &pod).await?;
 			drop(outer);
 			let ids = home
 				.deliver_completion_attachments(&tenant, message, &staged)
