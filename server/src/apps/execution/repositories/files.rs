@@ -1,4 +1,5 @@
 //! File adapters retain verified handles, pending-object guards and native publication statements.
+use super::operations::pods::context_for_tool;
 use crate::apps::execution::capabilities::{
 	serializers::contracts::{Area as NativeArea, FileEntry},
 	services::{approvals, operations, sessions, skills},
@@ -12,6 +13,7 @@ use crate::{
 };
 use aidash_application::{
 	Error, Result,
+	capabilities::files::scratch_access_denied,
 	ports::capabilities::files::{Action, FileScopePort, Limits, VerifiedFile},
 };
 use aidash_domain::{
@@ -208,7 +210,7 @@ impl FileScopePort for Scope<'_> {
 		run: &RunMetadata,
 	) -> Result<Option<aidash_application::ports::capabilities::pod_operations::PodContext>> {
 		let store = self.store.ok_or_else(missing)?;
-		super::operations::pods::tool_context(store, self.access, run).await
+		context_for_tool(store, self.access, run, true, scratch_access_denied).await
 	}
 	async fn scratch_source(
 		&mut self,
@@ -223,7 +225,7 @@ impl FileScopePort for Scope<'_> {
 		run: &RunMetadata,
 	) -> Result<Option<aidash_application::ports::capabilities::pod_operations::PodContext>> {
 		let store = self.store.ok_or_else(missing)?;
-		super::operations::pods::settle_file_context(store, self.access, run).await
+		context_for_tool(store, self.access, run, false, scratch_access_denied).await
 	}
 	async fn authorize(&mut self, area: &Area, action: &str) -> Result<()> {
 		aidash_application::capabilities::sessions::authorize(

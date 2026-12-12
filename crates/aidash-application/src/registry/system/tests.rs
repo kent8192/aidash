@@ -474,6 +474,68 @@ async fn seeding_a_develop_registry_preserves_every_existing_declaration() {
 	}
 }
 #[tokio::test]
+async fn the_seeded_conductor_fits_its_eager_schemas_in_a_128k_model() {
+	use crate::registry::bindings::{catalog::LookupCatalog, resolve_with_model};
+	use aidash_domain::{TaskModel, registry::bindings::QualifiedRef};
+
+	let validation = DefinitionValidation::new(Arc::new(Contracts));
+	let mut writer = Writer::default();
+	seed(&mut writer, &validation, NODE).await.unwrap();
+	// The production Binding catalog supplies these canonical definitions
+	// outside the Tenant's seeded Registry.
+	for entry in aidash_domain::registry::bindings::memory_defaults::definitions().unwrap() {
+		writer.insert_definition(&entry).await.unwrap();
+	}
+	let model = crate::test_support::entry(
+		"fixture-model",
+		"model",
+		json!({
+			"provider": "openai_compatible",
+			"model_id": "fixture",
+			"endpoint": "https://fixture.invalid/v1",
+			"context_window": 128_000,
+			"provider_max_output_tokens": 4096,
+			"modalities": ["text"],
+			"cost": {}
+		}),
+	);
+	writer.insert_definition(&model).await.unwrap();
+	let agent = writer
+		.definition(conductor::ID, conductor::VERSION)
+		.await
+		.unwrap();
+	let identity = QualifiedRef {
+		registry_deployment: NODE.into(),
+		id: agent.id.clone(),
+		version: agent.version.clone(),
+	};
+	let task_model = TaskModel {
+		model: EntityRef {
+			id: model.id,
+			version: model.version,
+		},
+		reasoning_effort: None,
+	};
+	let snapshot = resolve_with_model(
+		&mut LookupCatalog {
+			definitions: &mut writer,
+			node: NODE,
+		},
+		&validation,
+		identity,
+		&agent,
+		false,
+		Some(&task_model),
+	)
+	.await
+	.unwrap();
+	let headroom = validation
+		.bound_prompt_headroom(&snapshot, &json!(null))
+		.unwrap();
+	assert!(headroom > 0, "the model needs room for Thread input");
+}
+
+#[tokio::test]
 async fn a_deferred_agent_can_load_the_release_authoring_skill_and_remove_a_default() {
 	use crate::registry::bindings::{catalog::LookupCatalog, resolve};
 	use aidash_domain::exposure::{self, DeferredBudgets, ExposureState};
@@ -547,6 +609,9 @@ impl DefinitionWriter for Writer {
 		let key = (entry.id.clone(), entry.version.clone());
 		Ok(self.entries.insert(key, entry.clone()).is_none())
 	}
+	async fn replace_system_definition(&mut self, entry: &Entry) -> Result<()> {
+		self.insert_definition(entry).await.map(|_| ())
+	}
 }
 
 fn saved_task_outcome() -> Entry {
@@ -600,37 +665,105 @@ fn bound_task_outcome_reserves_could_not_for_external_blockers() {
 	assert!(!spec.description.contains("decline"));
 }
 
-#[rstest::rstest]
-#[case::pdf(false)]
-#[case::drive_snapshots(true)]
 #[tokio::test]
-async fn seeding_preserves_both_existing_file_reader_declarations(#[case] snapshots: bool) {
+async fn seeding_overwrites_a_system_declaration_whose_bytes_differ() {
 	let validation = DefinitionValidation::new(Arc::new(Contracts));
-	let saved = pdf_reader_declaration(&validation, NODE, snapshots).unwrap();
+	let current = entries(&validation, NODE)
+		.unwrap()
+		.into_iter()
+		.find(|entry| entry.id == "aidash.file_read")
+		.unwrap();
+	let mut stale = current.clone();
+	stale
+		.description
+		.insert("en".into(), "Text from an older build".into());
 	let mut writer = Writer::default();
-	writer.insert_definition(&saved).await.unwrap();
+	writer.insert_definition(&stale).await.unwrap();
 
 	seed(&mut writer, &validation, NODE).await.unwrap();
 
 	assert_eq!(
-		writer.definition(&saved.id, &saved.version).await.unwrap(),
-		saved
+		writer
+			.definition(&current.id, &current.version)
+			.await
+			.unwrap(),
+		current
 	);
-	assert!(
-		pinned_declarations(&validation, NODE)
-			.unwrap()
-			.any(|candidate| candidate == saved)
-	);
+}
 
-	let mut changed = saved;
-	changed
-		.description
-		.insert("en".into(), "Unknown declaration".into());
-	writer.insert_definition(&changed).await.unwrap();
+#[tokio::test]
+async fn seeding_repairs_legacy_agent_discovery_only_when_already_installed() {
+	let validation = DefinitionValidation::new(Arc::new(Contracts));
+	let reference = EntityRef {
+		id: "aidash.agent_discover".into(),
+		version: "1.1.0".into(),
+	};
+	let expected = pinned_declaration(&validation, NODE, &reference)
+		.unwrap()
+		.unwrap();
+	let mut writer = Writer::default();
+	seed(&mut writer, &validation, NODE).await.unwrap();
 	assert!(matches!(
-		seed(&mut writer, &validation, NODE).await,
+		writer.definition(&reference.id, &reference.version).await,
+		Err(crate::Error::NotFound(_))
+	));
+
+	let mut old = expected.clone();
+	old.description.insert("en".into(), "Another build".into());
+	writer.insert_definition(&old).await.unwrap();
+	seed(&mut writer, &validation, NODE).await.unwrap();
+	let saved = writer
+		.definition(&reference.id, &reference.version)
+		.await
+		.unwrap();
+	assert_eq!(saved, expected);
+}
+
+#[tokio::test]
+async fn seeding_replaces_an_old_file_reader_variant_with_the_builds() {
+	let validation = DefinitionValidation::new(Arc::new(Contracts));
+	let current = pdf_reader_declaration(&validation, NODE).unwrap();
+	let mut variant = current.clone();
+	variant.schema["properties"]["pin_snapshot"] = json!({"type":"string"});
+	let mut writer = Writer::default();
+	writer.insert_definition(&variant).await.unwrap();
+
+	seed(&mut writer, &validation, NODE).await.unwrap();
+
+	assert_eq!(
+		writer
+			.definition(&current.id, &current.version)
+			.await
+			.unwrap(),
+		current
+	);
+}
+
+#[tokio::test]
+async fn a_writer_that_serves_tenant_registration_refuses_to_replace_bytes() {
+	let validation = DefinitionValidation::new(Arc::new(Contracts));
+	let entry = entries(&validation, NODE).unwrap().remove(0);
+	let mut scope = ImmutableWriter(Writer::default());
+
+	assert!(matches!(
+		scope.replace_system_definition(&entry).await,
 		Err(crate::Error::Conflict(_))
 	));
+}
+
+/// Keeps the port's default `replace_system_definition`, as Tenant registration does.
+struct ImmutableWriter(Writer);
+#[async_trait::async_trait]
+impl DefinitionLookup for ImmutableWriter {
+	async fn definition(&mut self, id: &str, version: &str) -> Result<Entry> {
+		self.0.definition(id, version).await
+	}
+}
+#[async_trait::async_trait]
+impl DefinitionWriter for ImmutableWriter {
+	async fn insert_definition(&mut self, entry: &Entry) -> Result<bool> {
+		self.0.insert_definition(entry).await
+	}
 }
 
 #[tokio::test]
@@ -691,16 +824,20 @@ async fn seeding_adds_the_default_embedding_to_every_registry_and_repeats_safely
 	assert!(seeded > entries(&validation, NODE).unwrap().len());
 	seed(&mut writer, &validation, NODE).await.unwrap();
 	assert_eq!(writer.entries.len(), seeded);
-	// Another document under the same identity is a conflict, not a replacement.
-	let mut changed = embedding;
+	// Another document under the same identity is replaced by the build's.
+	let mut changed = embedding.clone();
 	changed.description.insert("en".into(), "Other".into());
 	writer
 		.entries
 		.insert((changed.id.clone(), changed.version.clone()), changed);
-	assert!(matches!(
-		seed(&mut writer, &validation, NODE).await,
-		Err(crate::Error::Conflict(_))
-	));
+	seed(&mut writer, &validation, NODE).await.unwrap();
+	assert_eq!(
+		writer
+			.definition(&embedding.id, &embedding.version)
+			.await
+			.unwrap(),
+		embedding
+	);
 }
 
 #[tokio::test]
@@ -783,13 +920,13 @@ async fn seeding_keeps_the_original_workspace_read_and_adds_a_new_version() {
 	assert!(current.schema["properties"].get("area_id").is_none());
 }
 
-struct ResearchContracts;
-impl CoreToolCatalog for ResearchContracts {
+struct PackageContracts(&'static str);
+impl CoreToolCatalog for PackageContracts {
 	fn specifications(&self, capabilities: &CoreCapabilities) -> BTreeMap<String, ToolSpec> {
 		Contracts.specifications(capabilities)
 	}
 	fn provider_available(&self, descriptor: &ToolDescriptor) -> Result<()> {
-		if descriptor.provider.starts_with("research.") {
+		if descriptor.provider.starts_with(self.0) {
 			Ok(())
 		} else {
 			Err(crate::Error::Forbidden)
@@ -798,8 +935,50 @@ impl CoreToolCatalog for ResearchContracts {
 }
 
 #[tokio::test]
+async fn offered_packages_pin_current_and_legacy_versions_without_granting_approval() {
+	let runner = DefinitionValidation::new(Arc::new(PackageContracts("core.")));
+	let mut writer = Writer::default();
+	seed(&mut writer, &runner, NODE).await.unwrap();
+	let pinned = pinned_declarations(&runner, NODE)
+		.unwrap()
+		.collect::<Vec<_>>();
+	for (id, version) in [
+		("aidash.shell", "1.1.0"),
+		("aidash.shell", "1.0.0"),
+		("aidash.shell_poll", "1.0.0"),
+		("aidash.bundle.shell", "1.1.0"),
+		("aidash.bundle.shell", "1.0.0"),
+	] {
+		let seeded = writer.definition(id, version).await.unwrap();
+		let mut matches = pinned
+			.iter()
+			.filter(|entry| entry.id == id && entry.version == version);
+		assert_eq!(matches.next(), Some(&seeded), "{id}@{version}");
+		assert!(matches.next().is_none());
+		assert!(!can_admit_without_catalog_approval(&seeded));
+	}
+	assert!(
+		!pinned
+			.iter()
+			.any(|entry| entry.id == "aidash.bundle.live_preview")
+	);
+	let preview = runner.with_preview_available(true);
+	assert!(
+		pinned_declarations(&preview, NODE)
+			.unwrap()
+			.any(|entry| entry.id == "aidash.bundle.live_preview")
+	);
+	let without_runner = DefinitionValidation::new(Arc::new(Contracts));
+	assert!(
+		!pinned_declarations(&without_runner, NODE)
+			.unwrap()
+			.any(|entry| matches!(entry.id.as_str(), "aidash.shell" | "aidash.bundle.shell"))
+	);
+}
+
+#[tokio::test]
 async fn page_reading_2_0_0_leaves_the_earlier_bundle_bytes_alone() {
-	let validation = DefinitionValidation::new(Arc::new(ResearchContracts));
+	let validation = DefinitionValidation::new(Arc::new(PackageContracts("research.")));
 	let groups = packages::declarations(&validation, NODE).unwrap();
 	let mut writer = Writer::default();
 	let group = groups

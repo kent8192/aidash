@@ -242,10 +242,14 @@ fn queue_settlement_forwards_only_its_own_piece_through_the_written_members() {
 	}
 	assert!(work.pass(&doc, "a", "early", None, 32).is_err());
 	for (id, other_pending) in [("second", true), ("first", false)] {
-		let step = work.settle_queue(&doc, "a", id, "author done", 32).unwrap();
+		let step = work
+			.settle_queue(&doc, "a", id, "author done", None, 32)
+			.unwrap();
 		assert_eq!(step.notices[0].recipient.as_deref(), Some("b"));
 		work.bind_queue("b", id).unwrap();
-		let step = work.settle_queue(&doc, "b", id, "review done", 32).unwrap();
+		let step = work
+			.settle_queue(&doc, "b", id, "review done", None, 32)
+			.unwrap();
 		assert_eq!(step.notices[0].recipient.as_deref(), Some("finish"));
 		assert_eq!(work.unfinished("a"), other_pending);
 		let replies = work.answer(&doc, "finish", id).unwrap();
@@ -279,4 +283,106 @@ fn queued_ocr_reviewer_can_answer_the_readers_ask() {
 	assert!(validate(&doc, &ALL_PARTICIPANTS).is_empty());
 	assert!(team::tools(&doc, "reader").contains(&"ask"));
 	assert!(team::tools(&doc, "reviewer").contains(&"work_return"));
+}
+
+#[test]
+fn queued_loop_cannot_settle_without_the_holders_choice() {
+	let mut raw = queue_document();
+	raw["threads"][0]["pass"] = json!([["lead", "a"], ["a", "lead"]]);
+	raw["threads"][0]["back"] = json!([{"pair":["a","lead"]}]);
+	let doc = parse(&raw.to_string(), &ALL_PARTICIPANTS).unwrap();
+	let mut work = team::Work::default();
+	work.handoff(&doc, "start").unwrap();
+	work.pass(&doc, "lead", "draft", None, 1).unwrap();
+	work.bind_queue("a", "first").unwrap();
+	let refusal = work
+		.settle_queue(&doc, "a", "first", "review", None, 1)
+		.unwrap_err();
+	assert!(refusal.contains("continue") && refusal.contains("break"));
+	assert!(work.holds_item("a", "first"));
+	use team::LoopChoice::{Break, Continue};
+	assert_eq!(
+		work.check_queue_pass(&doc, "a", "first", None, 1)
+			.unwrap_err(),
+		refusal
+	);
+	let mut early = work.clone();
+	let done = early
+		.settle_queue(&doc, "a", "first", "approved", Some(Break), 1)
+		.unwrap();
+	assert_eq!(done.notices[0].recipient.as_deref(), Some("b"));
+	assert!(done.ceilings_reached.is_empty());
+
+	work.check_queue_pass(&doc, "a", "first", Some(Continue), 1)
+		.unwrap();
+	assert!(work.holds_item("a", "first"));
+	let lap = work
+		.settle_queue(&doc, "a", "first", "revise", Some(Continue), 1)
+		.unwrap();
+	assert_eq!(lap.notices[0].recipient.as_deref(), Some("lead"));
+	assert_eq!(lap.ceilings_reached.len(), 1);
+	work.pass(&doc, "lead", "redraft", None, 1).unwrap();
+	work.bind_queue("a", "second").unwrap();
+	let error = work
+		.check_queue_pass(&doc, "a", "second", Some(Continue), 1)
+		.unwrap_err();
+	assert!(error.contains("rounds are used up"));
+	assert_eq!(
+		work.settle_queue(&doc, "a", "second", "again", Some(Continue), 1)
+			.unwrap_err(),
+		error
+	);
+	let done = work
+		.settle_queue(&doc, "a", "second", "finished", None, 1)
+		.unwrap();
+	assert_eq!(done.notices[0].recipient.as_deref(), Some("b"));
+	assert!(done.ceilings_reached.is_empty());
+}
+
+#[test]
+fn concurrent_manifests_bind_only_the_work_for_their_node_task() {
+	let mut raw = queue_document();
+	raw["participants"][3] = json!({"id":"finish","node":"aidash://peer/brave-otter-k3m9q2xa","why":"Return the audit."});
+	let doc = parse(&raw.to_string(), &ALL_PARTICIPANTS).unwrap();
+	let mut work = team::Work::default();
+	for item in ["one", "two"] {
+		work.handoff(&doc, item).unwrap();
+		work.pass(&doc, "lead", item, None, 32).unwrap();
+		work.bind_queue("a", item).unwrap();
+		work.settle_queue(&doc, "a", item, item, None, 32).unwrap();
+		work.bind_queue("b", item).unwrap();
+		let result = work.settle_queue(&doc, "b", item, item, None, 32).unwrap();
+		assert_eq!(
+			result.notices,
+			[team::Notice {
+				recipient: Some("finish".into()),
+				messages: vec![item.into()]
+			}]
+		);
+		work.bind_queue("finish", item).unwrap();
+	}
+	let first = uuid::Uuid::from_u128(1);
+	let second = uuid::Uuid::from_u128(2);
+	let mut work: team::Work = serde_json::from_value(json!(work)).unwrap();
+	assert!(work.bind_node("finish", first, None).is_err());
+	work.bind_node("finish", second, Some("two")).unwrap();
+	assert!(work.bind_node("finish", first, Some("two")).is_err());
+	work.bind_node("finish", first, Some("one")).unwrap();
+	assert!(
+		work.answer_node(&doc, "finish", first, "ok 1")
+			.unwrap()
+			.is_empty()
+	);
+	assert!(
+		work.answer_node(&doc, "finish", first, "duplicate")
+			.is_err()
+	);
+	assert_eq!(
+		work.answer_node(&doc, "finish", second, "ok 2").unwrap(),
+		[team::Notice {
+			recipient: None,
+			messages: vec!["ok 1".into(), "ok 2".into()]
+		}]
+	);
+	assert!(!work.unfinished("finish"));
 }

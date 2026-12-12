@@ -115,7 +115,7 @@ The recorded outcome of one policy check: who asked to do what to which resource
 _Avoid_: access log, audit row, Decision Evidence (an Approval Judge record), decision (unqualified)
 
 **Read Recheck**:
-The check, repeated at each worker boundary and every 30 seconds for a running command or Live preview, that everyone on the Run's delegation chain may still read everything the Run has read and everything the Runs it read from have read. It hands over nothing new; it is what makes a revoked permission to read stop a Run. It never looks at a Catalog Approval; that is the Use Recheck's job. No outcome is remembered from one Read Recheck to the next. A Node that does not answer has not refused: a Run pauses at its worker boundary, a running command goes on to its own limit, and a Live preview stops after five misses in a row.
+The check, repeated at each worker boundary and every 30 seconds for a running command or Live preview, that everyone on the Run's delegation chain may still read everything the Run has read and everything the Runs it read from have read, including the sources of the Built-in Memory facts those Runs recalled. It hands over nothing new; it is what makes a revoked permission to read stop a Run. It never looks at a Catalog Approval; that is the Use Recheck's job. No outcome is remembered from one Read Recheck to the next. A Node that does not answer has not refused: a Run pauses at its worker boundary, a running command goes on to its own limit, and a Live preview stops after five misses in a row.
 _Avoid_: read walk, provenance walk, revalidation
 
 **Continuation Check**:
@@ -1353,5 +1353,9 @@ The directory of a Scratch Space (`/work/shared`) that Tasks choose to write whe
 _Avoid_: shared workspace, `/work/shared` (fine in prose), cache (caches are shared differently)
 
 **Fold** (#1240):
-Bringing a completed Task Layer's changes into its parent Task's layer, or into the Space Base for a Task without a parent. Changes another Task made to the same file meanwhile are merged when the file's kind allows it and reported as a conflict otherwise; regenerable trees such as installed dependencies and build output are never Folded.
+Bringing a completed Task Layer's changes into its parent Task's layer, or into the Space Base for a Task without a parent. Changes another Task made to the same file meanwhile are merged when the file's kind allows it and reported as a conflict otherwise; only the Fold Scope is Folded.
 _Avoid_: commit, sync, merge (one step of a Fold), publish (that is the Drive)
+
+**Fold Scope** (#1448):
+The places a Fold carries: the Task's Thread or Duty folder, the Shared Directory and Agent Plugin data, minus regenerable trees such as installed dependencies and build output and paths the Thread folder's `.gitignore` excludes. Anything a Task writes elsewhere in the Scratch Space stays in its Task Layer and is not Folded.
+_Avoid_: fold paths, publish scope

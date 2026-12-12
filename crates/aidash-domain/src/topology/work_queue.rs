@@ -448,6 +448,12 @@ impl QueueItemStatus {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct QueuePass {
+	pub choice: Option<super::team::LoopChoice>,
+	pub content: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct QueueItemRecord {
 	/// The first entry also identifies the receiver of an older single-entry item.
 	pub entry: String,
@@ -466,6 +472,9 @@ pub struct QueueItemRecord {
 	pub attempts: u32,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub child_task_id: Option<uuid::Uuid>,
+	/// Only this attempt may decide the route of its completed wave.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub pass: Option<QueuePass>,
 	/// The Task of the Participant that enqueued this item. The item's Task
 	/// Layer starts from a snapshot of that Task's Layer (#1386); items from a
 	/// Topology `source` have none and start from the Space Base.
@@ -672,6 +681,7 @@ impl WorkQueueState {
 					awaiting_correction: false,
 					attempts: 0,
 					child_task_id: None,
+					pass: None,
 					source_task_id: None,
 					summary: None,
 					error: None,
@@ -769,6 +779,9 @@ impl WorkQueueState {
 
 	pub fn bind_child_task(&mut self, item_id: &str, task_id: uuid::Uuid) {
 		if let Some(item) = self.items.get_mut(item_id) {
+			if item.child_task_id != Some(task_id) {
+				item.pass = None;
+			}
 			item.child_task_id = Some(task_id);
 		}
 	}
@@ -1483,6 +1496,27 @@ mod tests {
 		assert_eq!(q.runnable_count(), 0);
 		q.resume_after_outage();
 		assert_eq!(q.runnable_count(), 6);
+	}
+
+	#[test]
+	fn a_retried_item_cannot_inherit_the_previous_childs_loop_decision() {
+		let mut q = WorkQueueState::new("checks", None);
+		q.enqueue_wave("review", None, vec![spec("draft")]).unwrap();
+		assert_eq!(q.next_dispatch_batch(admit(t(0))), ["draft"]);
+		let first = uuid::Uuid::new_v4();
+		q.bind_child_task("draft", first);
+		let pass = QueuePass {
+			choice: Some(crate::topology::team::LoopChoice::Continue),
+			content: "Revise".into(),
+		};
+		q.items.get_mut("draft").unwrap().pass = Some(pass.clone());
+		q = serde_json::from_value(serde_json::to_value(q).unwrap()).unwrap();
+		q.bind_child_task("draft", first);
+		assert_eq!(q.items["draft"].pass, Some(pass));
+		q.record_transient_failure("draft", "Disconnected".into());
+		assert_eq!(q.next_dispatch_batch(admit(t(1))), ["draft"]);
+		q.bind_child_task("draft", uuid::Uuid::new_v4());
+		assert!(q.items["draft"].pass.is_none());
 	}
 
 	#[test]

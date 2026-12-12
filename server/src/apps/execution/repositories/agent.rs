@@ -1521,6 +1521,9 @@ impl ExecutionEnvironment for Environment<'_> {
 		super::goal_evidence::collect(
 			&self.federation.store,
 			&self.run_store.scope,
+			self.authority
+				.as_ref()
+				.map(|authority| authority.guard.authority()),
 			run,
 			goal,
 			attachments,

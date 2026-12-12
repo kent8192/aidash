@@ -1,0 +1,117 @@
+//! The running build owns its system declarations (ADR 0202).
+use super::*;
+use crate::apps::execution::test_database::{DatabaseFixture, database};
+use crate::authorization::{Authorization, catalog, identity::Actor};
+use crate::store::Store;
+use aidash_domain::registry::EntityRef;
+use rstest::rstest;
+use serde_json::json;
+
+const DEPLOYMENT: &str = "aidash://system-declarations";
+
+async fn stored(store: &Store, tenant: &TenantName, reference: &EntityRef) -> Entry {
+	store
+		.pool
+		.atomic(&scope(tenant), async |tx| {
+			let row = records::definition(tx, tenant, &reference.id, &reference.version).await?;
+			Ok(serde_json::from_value(row.metadata.0)?)
+		})
+		.await
+		.unwrap()
+}
+
+#[rstest]
+#[tokio::test]
+async fn startup_overwrites_differing_system_bytes_and_reads_serve_the_build(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	database.tenant("acme").await;
+	let tenant = TenantName::new("acme").unwrap();
+	let store = Store::from_pool(
+		database.connection.clone().into_postgres().unwrap(),
+		aidash_domain::nodes::DeploymentId::parse(DEPLOYMENT).unwrap(),
+	)
+	.await
+	.unwrap();
+	let authorization = Authorization {
+		pool: store.pool.clone(),
+	};
+	authorization
+		.replace(
+			"acme",
+			0,
+			serde_json::from_value(json!({
+				"tenant":"acme", "subjects":{"reader":{"kind":"user"}},
+				"policies":[{"id":"read","effect":"allow","subjects":{"any":true},
+					"actions":["registry.read"],"resources":{"kinds":["*"]}}]
+			}))
+			.unwrap(),
+			"deployment_administrator",
+		)
+		.await
+		.unwrap();
+	let registry = Registry::new(store.pool.clone(), &store.deployment).unwrap();
+	let built = aidash_application::registry::system::entries(&registry.validation(), DEPLOYMENT)
+		.unwrap()
+		.into_iter()
+		.find(|entry| entry.id == "aidash.file_read")
+		.unwrap();
+	let reference = EntityRef {
+		id: built.id.clone(),
+		version: built.version.clone(),
+	};
+	registry.seed_system().await.unwrap();
+	assert_eq!(stored(&store, &tenant, &reference).await, built);
+	authorization
+		.set_catalog(
+			"acme",
+			&aidash_domain::nodes::NodeName::derived("acme"),
+			&reference,
+			0,
+			true,
+			"fixture",
+		)
+		.await
+		.unwrap();
+	let issued = authorization
+		.issue_credential("acme", "reader", 3600, "fixture")
+		.await
+		.unwrap();
+	let Actor::Subject(reader) = authorization.authenticate(&issued.token).await.unwrap() else {
+		panic!("expected a Tenant subject");
+	};
+	let mut stale = built.clone();
+	stale
+		.description
+		.insert("en".into(), "Another build".into());
+	store
+		.pool
+		.atomic(&scope(&tenant), async |tx| {
+			records::replace_definition(tx, &tenant, &stale).await
+		})
+		.await
+		.unwrap();
+
+	let read = store
+		.pool
+		.scoped(&scope(&tenant), async |tx| {
+			bindings::system_definition(&mut **tx, DEPLOYMENT, &reference).await
+		})
+		.await
+		.unwrap();
+	assert_eq!(read, built);
+	let single = catalog::get(&store, &reader, &reference).await.unwrap();
+	assert_eq!(single, built);
+	let listed = catalog::list(&store, &reader, &Search::default())
+		.await
+		.unwrap()
+		.into_iter()
+		.filter(|entry| entry.id == reference.id && entry.version == reference.version)
+		.collect::<Vec<_>>();
+	assert_eq!(listed, [single]);
+	assert_eq!(stored(&store, &tenant, &reference).await, stale);
+
+	registry.seed_system().await.unwrap();
+	assert_eq!(stored(&store, &tenant, &reference).await, built);
+}

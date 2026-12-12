@@ -6,7 +6,7 @@ mod files;
 #[path = "work_queues/judge.rs"]
 pub(crate) mod judge;
 
-use super::{Access, Error, Federation, Result, Saved, plan, teams};
+use super::{Access, Error, Federation, Result, Saved, nodes, plan, teams};
 use crate::{
 	apps::{
 		execution::{
@@ -21,10 +21,11 @@ use crate::{
 };
 use aidash_application::ports::subnodes::ManageScope;
 use aidash_domain::{
-	Run, Task, TaskStatus,
+	Run, Task, TaskModel, TaskStatus,
 	budgets::Gate,
 	deliverable::Completion,
 	goal::{TaskOutcome, Verdict},
+	nodes::NodeAddress,
 	role_prompts::Pinned as RolePrompt,
 	subnodes::{Allowance, SubnodeId},
 	topology::{
@@ -1354,7 +1355,25 @@ pub(crate) async fn handoff_sources(
 	Ok(dispatched_tasks)
 }
 
-pub(super) async fn dispatch_queue_batch(
+pub(super) fn dispatch_queue_batch<'a>(
+	access: &'a mut Access,
+	f: &'a Federation,
+	state: &'a mut Saved,
+	creator_run: &'a Run,
+	queue_name: &'a str,
+	key: &'a str,
+) -> futures_util::future::BoxFuture<'a, Result<Vec<Uuid>>> {
+	Box::pin(dispatch_queue_batch_inner(
+		access,
+		f,
+		state,
+		creator_run,
+		queue_name,
+		key,
+	))
+}
+
+async fn dispatch_queue_batch_inner(
 	access: &mut Access,
 	f: &Federation,
 	state: &mut Saved,
@@ -1600,7 +1619,25 @@ struct SpawnItem {
 	criteria: String,
 }
 
-pub(crate) async fn deliver_pending_item_work(
+pub(crate) fn deliver_pending_item_work<'a>(
+	access: &'a mut Access,
+	f: &'a Federation,
+	state: &'a mut Saved,
+	creator_run: &'a Run,
+	queue_name: &'a str,
+	item_id: &'a str,
+) -> futures_util::future::BoxFuture<'a, Result<bool>> {
+	Box::pin(deliver_pending_item_work_inner(
+		access,
+		f,
+		state,
+		creator_run,
+		queue_name,
+		item_id,
+	))
+}
+
+async fn deliver_pending_item_work_inner(
 	access: &mut Access,
 	f: &Federation,
 	state: &mut Saved,
@@ -1741,7 +1778,7 @@ pub(crate) async fn deliver_pending_item_work(
 			Uuid::new_v4().simple()
 		);
 		let part_title = format!("{queue_name}/{item_id}/{recipient}");
-		let request_text = format!(
+		let mut request_text = format!(
 			"{}\n\nIncoming Work:\n{}",
 			item_task_instruction(
 				queue_name,
@@ -1754,6 +1791,12 @@ pub(crate) async fn deliver_pending_item_work(
 			),
 			joined
 		);
+		if pinned_doc.threads.iter().flat_map(|t| &t.back).any(|back| {
+			back.pair[0] == recipient
+				&& back.control() == aidash_domain::topology::LoopControl::BreakContinue
+		}) {
+			request_text.push_str("\n\nThis participant closes a loop. Call pass with loop set to continue or break before finishing.");
+		}
 		let mut management = Management {
 			access,
 			federation: f,
@@ -2385,7 +2428,36 @@ pub(crate) async fn persist_state_in_tx(
 /// Handle a Participant tool call (`ask`, `pass`, `work_return`, `write_note`, `topology_request`)
 /// scoped inside one Work Queue Item's internal Topology.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn participate_in_item(
+pub(crate) fn participate_in_item<'a>(
+	access: &'a mut Access,
+	f: &'a Federation,
+	state: &'a mut Saved,
+	run: &'a Run,
+	root: Uuid,
+	task: &'a Task,
+	key: &'a str,
+	who: &'a str,
+	op: &'a str,
+	input: &'a Value,
+	file_exchange: Option<Uuid>,
+) -> futures_util::future::BoxFuture<'a, Result<Value>> {
+	Box::pin(participate_in_item_inner(
+		access,
+		f,
+		state,
+		run,
+		root,
+		task,
+		key,
+		who,
+		op,
+		input,
+		file_exchange,
+	))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn participate_in_item_inner(
 	access: &mut Access,
 	f: &Federation,
 	state: &mut Saved,
@@ -2966,6 +3038,30 @@ pub(crate) async fn participate_in_item(
 				pass_res
 			};
 
+			for (index, stop) in pass_res.ceilings_reached.iter().enumerate() {
+				// Publish only the route and limit on the Card link. The held
+				// output stays private until the Goal and Fold settle.
+				let thread = *state
+					.runtime
+					.links
+					.get(&stop.thread)
+					.or_else(|| item_links.get(&stop.thread))
+					.ok_or(Error::Forbidden)?;
+				let notice = stop.message();
+				let key = format!("queue-ceiling:{queue_name}:{item_id}:{index}");
+				Message::append_keyed(&mut **access.tx, thread, "system", &notice, &key, None)
+					.await?;
+				if let Some(conductor) = state.runtime.conductor {
+					notify_run(
+						&f.store,
+						access.tx.native_mut(),
+						conductor,
+						&notice,
+						format!("{}{key}", aidash_domain::run_input::TEAM_NOTICE_PREFIX),
+					)
+					.await?;
+				}
+			}
 			for (thread_name, recipients) in &pass_res.destinations {
 				if !recipients.iter().any(|id| item_members.contains(id)) {
 					continue;
@@ -3397,6 +3493,36 @@ fn compile_glob(pattern: &str) -> Result<regex::Regex> {
 	regex::Regex::new(&regex).map_err(|e| Error::Invalid(e.to_string()))
 }
 
+/// The most Space Base paths a "not found" source error suggests.
+const CANDIDATE_LIMIT: usize = 5;
+
+/// Space Base paths whose file name `wanted` accepts, sorted, as stored but
+/// without the `work/` prefix (#1448). Source paths stay full paths from
+/// `/work`; this only helps the Conductor find where a member wrote the file.
+fn candidate_paths<'a>(
+	paths: impl Iterator<Item = &'a str>,
+	wanted: impl Fn(&str) -> bool,
+) -> Vec<String> {
+	let mut found: Vec<String> = paths
+		.map(|path| path.strip_prefix("work/").unwrap_or(path))
+		.filter(|path| wanted(path.rsplit('/').next().unwrap_or(path)))
+		.map(str::to_owned)
+		.collect();
+	found.sort();
+	found.dedup();
+	found.truncate(CANDIDATE_LIMIT);
+	found
+}
+
+fn did_you_mean<'a>(paths: impl Iterator<Item = &'a str>, wanted: impl Fn(&str) -> bool) -> String {
+	let found = candidate_paths(paths, wanted);
+	if found.is_empty() {
+		return String::new();
+	}
+	let quoted: Vec<_> = found.iter().map(|path| format!("{path:?}")).collect();
+	format!(" Did you mean {}?", quoted.join(", "))
+}
+
 async fn resolve_glob(
 	access: &mut Access,
 	f: &Federation,
@@ -3415,8 +3541,13 @@ async fn resolve_glob(
 	matches.sort();
 	matches.dedup();
 	if matches.is_empty() {
+		let last = pattern.rsplit('/').next().unwrap_or(pattern);
+		let hint = match compile_glob(last) {
+			Ok(name) => did_you_mean(manifest.files().map(|(path, _)| path), |n| name.is_match(n)),
+			Err(_) => String::new(),
+		};
 		return Err(Error::Invalid(format!(
-			"No Scratch Space files matched Work Queue glob {pattern:?}."
+			"No Scratch Space files matched Work Queue glob {pattern:?}.{hint}"
 		)));
 	}
 	Ok(matches
@@ -3440,8 +3571,10 @@ async fn resolve_manifest_path(
 		.find(|(path, _)| *path == trimmed || *path == work_prefixed)
 		.map(|(_, d)| d)
 		.ok_or_else(|| {
+			let name = trimmed.rsplit('/').next().unwrap_or(trimmed);
+			let hint = did_you_mean(manifest.files().map(|(path, _)| path), |n| n == name);
 			Error::Invalid(format!(
-				"Work Queue manifest {manifest_path:?} was not found in the Scratch Space."
+				"Work Queue manifest {manifest_path:?} was not found in the Scratch Space.{hint}"
 			))
 		})?;
 	let blobs = f.store.capabilities.blob_store().await?;
@@ -4305,6 +4438,10 @@ async fn settle_in_tx_inner(
 				)
 				.await?;
 			let content = completion.text.clone();
+			let choice = state.runtime.queues[&queue_name].state.items[&item_id]
+				.pass
+				.as_ref()
+				.and_then(|pass| pass.choice);
 			let pass = state
 				.runtime
 				.work
@@ -4313,6 +4450,7 @@ async fn settle_in_tx_inner(
 					&entry_primary,
 					&item_id,
 					&content,
+					choice,
 					u64::from(max_rounds),
 				)
 				.map_err(|e| Error::Refused(e.into()))?;
@@ -4325,6 +4463,24 @@ async fn settle_in_tx_inner(
 					&content,
 					&format!("queue-pass:{item_id}:{thread}"),
 					None,
+				)
+				.await?;
+			}
+			for (i, stop) in pass.ceilings_reached.into_iter().enumerate() {
+				let thread = *state
+					.runtime
+					.links
+					.get(&stop.thread)
+					.ok_or(Error::Forbidden)?;
+				let notice = stop.message();
+				let key = format!("queue-ceiling:{item_id}:{i}");
+				Message::append_keyed(&mut **tx, thread, "system", &notice, &key, None).await?;
+				notify_run(
+					store,
+					tx,
+					state.runtime.conductor.ok_or(Error::Forbidden)?,
+					&notice,
+					format!("{}{key}", aidash_domain::run_input::TEAM_NOTICE_PREFIX),
 				)
 				.await?;
 			}
@@ -4467,6 +4623,114 @@ pub(super) async fn notify_run(
 	Ok(())
 }
 
+/// Save the source Task before contacting the peer. Retries reuse its grant.
+#[derive(Serialize, Deserialize)]
+pub(super) enum PendingNode {
+	Notice {
+		seat: String,
+		target: NodeAddress,
+		content: String,
+	},
+	Dispatch {
+		task: Uuid,
+		target: NodeAddress,
+		model: TaskModel,
+	},
+}
+
+async fn prepare_node_deliveries(
+	access: &mut Access,
+	f: &Federation,
+	creator: &Run,
+	card: Uuid,
+	state: &mut Saved,
+) -> Result<Vec<(String, Uuid, NodeAddress, TaskModel)>> {
+	let mut dispatches = Vec::new();
+	if state.runtime.pending_nodes.is_empty() || state.runtime.stopped.is_some() {
+		return Ok(dispatches);
+	}
+	let root = crate::apps::workspaces::repositories::conducted::latest_root(access, card)
+		.await?
+		.ok_or(Error::Forbidden)?;
+	for (key, delivery) in std::mem::take(&mut state.runtime.pending_nodes) {
+		let (task, target, model) = match delivery {
+			PendingNode::Notice {
+				seat,
+				target,
+				content,
+			} => {
+				let (task, model) = nodes::handoff(
+					access,
+					f,
+					creator,
+					&root,
+					&target,
+					&key,
+					&content,
+					&seat,
+					state.revision,
+					&[],
+				)
+				.await?;
+				state.runtime.bind_node(&seat, task.id, Some(&key))?;
+				(task.id, target, model)
+			}
+			PendingNode::Dispatch {
+				task,
+				target,
+				model,
+			} => (task, target, model),
+		};
+		state.runtime.pending_nodes.insert(
+			key.clone(),
+			PendingNode::Dispatch {
+				task,
+				target: target.clone(),
+				model: model.clone(),
+			},
+		);
+		dispatches.push((key, task, target, model));
+	}
+	Ok(dispatches)
+}
+
+async fn dispatch_node(
+	f: &Federation,
+	creator: &Run,
+	card: Uuid,
+	key: &str,
+	task: Uuid,
+	target: &NodeAddress,
+	model: &TaskModel,
+) -> Result<()> {
+	let guard = super::super::DeliveryGuard::begin(f, &creator.metadata()).await?;
+	let result = async {
+		let authority = guard.local_authority().ok_or(Error::Forbidden)?;
+		authority
+			.delegate_selected(
+				f,
+				creator,
+				task,
+				&target.to_string(),
+				&nodes::executor(),
+				Some(model),
+			)
+			.await?;
+		// The peer call released the lease. Acknowledge against a fresh Card
+		// so a concurrent settlement or Node return cannot be overwritten.
+		let mut access = authority.access.write().await;
+		if teams::lock_open_root(&mut access, card).await?
+			&& let Some(mut state) = super::saved(&mut access, card).await?
+			&& state.runtime.pending_nodes.remove(key).is_some()
+		{
+			teams::persist(&mut access, card, &state).await?;
+		}
+		Ok(())
+	}
+	.await;
+	guard.finish(result).await
+}
+
 /// Dispatch any remaining `Pending` items after a child Task settles and frees
 /// concurrency slots.
 pub(crate) fn dispatch_pending_for_thread<'a>(
@@ -4538,6 +4802,7 @@ async fn card_pass(
 		return Ok(());
 	};
 	// Scaling changes are counted only once the pass commits (#1455).
+	let mut dispatches = Vec::new();
 	let mut changes: Vec<(String, ScalingChange)> = Vec::new();
 	let result: Result<()> = async {
 		if evaluate {
@@ -4575,7 +4840,7 @@ async fn card_pass(
 			.filter(|(_, q)| q.state.runnable_count() > 0)
 			.map(|(name, _)| name.clone())
 			.collect();
-		if pending_queues.is_empty() && !evaluate {
+		if pending_queues.is_empty() && state.runtime.pending_nodes.is_empty() && !evaluate {
 			return Ok(());
 		}
 		for queue_name in pending_queues {
@@ -4583,13 +4848,18 @@ async fn card_pass(
 			dispatch_queue_batch(&mut access, f, &mut state, &creator_run, &queue_name, &key)
 				.await?;
 		}
-		state.persist_in(&mut **access.tx, root_thread_id).await?;
-		Ok(())
+		dispatches =
+			prepare_node_deliveries(&mut access, f, &creator_run, root_thread_id, &mut state)
+				.await?;
+		teams::persist(&mut access, root_thread_id, &state).await
 	}
 	.await;
 	access.finish(result).await?;
 	for (queue, change) in changes {
 		emit_scale_change(&queue, change);
+	}
+	for (key, task, target, model) in dispatches {
+		dispatch_node(f, &creator_run, root_thread_id, &key, task, &target, &model).await?;
 	}
 	judge::settle_ready_items(f, scope, root_thread_id, evaluate).await?;
 	Ok(())
@@ -4744,7 +5014,7 @@ pub(crate) async fn evaluation_pass(f: &Federation) -> Result<()> {
 			.and_where(Expr::col("archived_at").is_null())
 			.and_where(Expr::col("topology").is_not_null())
 			.and_where(Expr::cust(
-				r#"topology @@ '($.runtime.queues.*.state.items.*.status == "pending") || ($.runtime.queues.*.state.items.*.status == "running")'::jsonpath"#,
+				r#"topology @@ '($.runtime.queues.*.state.items.*.status == "pending") || ($.runtime.queues.*.state.items.*.status == "running") || exists($.runtime.pending_nodes.*)'::jsonpath"#,
 			))
 			.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
 			.limit(PAGE);
@@ -4849,6 +5119,7 @@ pub(crate) async fn close_queues(
 	if state.runtime.queues.is_empty() {
 		return Ok(Vec::new());
 	}
+	state.runtime.pending_nodes.clear();
 	let mut running_tasks = Vec::new();
 	let mut item_parent_tasks = Vec::new();
 	for queue_rt in state.runtime.queues.values_mut() {
@@ -4939,12 +5210,37 @@ pub(crate) async fn live_runs(
 #[cfg(test)]
 mod tests {
 	use super::*;
+
 	use aidash_domain::{
 		deliverable::Completion,
 		goal::Judgment,
 		topology::{self, work_queue::QueueItemStatus},
 	};
 	use metrics_exporter_prometheus::PrometheusBuilder;
+
+	#[test]
+	fn candidates_share_the_file_name_and_drop_the_work_prefix() {
+		let paths = [
+			"work/threads/b/ocr_manifest.json",
+			"threads/a/ocr_manifest.json",
+			"work/threads/a/other.json",
+			"work/threads/b/ocr_manifest.json",
+		];
+		assert_eq!(
+			did_you_mean(paths.into_iter(), |n| n == "ocr_manifest.json"),
+			" Did you mean \"threads/a/ocr_manifest.json\", \"threads/b/ocr_manifest.json\"?"
+		);
+		assert_eq!(did_you_mean(paths.into_iter(), |n| n == "none"), "");
+		let name = compile_glob("**/*.json").unwrap();
+		assert_eq!(
+			candidate_paths(paths.into_iter(), |n| name.is_match(n)).len(),
+			3
+		);
+		let many: Vec<String> = (0..9).map(|i| format!("work/t{i}/m.json")).collect();
+		let found = candidate_paths(many.iter().map(String::as_str), |n| n == "m.json");
+		assert_eq!(found.len(), CANDIDATE_LIMIT);
+		assert_eq!(found[0], "t0/m.json");
+	}
 
 	fn queued_doc() -> Topology {
 		let raw = json!({
