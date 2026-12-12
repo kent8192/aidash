@@ -262,3 +262,21 @@ fn queue_settlement_forwards_only_its_own_piece_through_the_written_members() {
 		}
 	}
 }
+
+#[test]
+fn queued_ocr_reviewer_can_answer_the_readers_ask() {
+	let mut doc = flow(
+		&["feeder", "reader", "reviewer", "collector"],
+		&["feeder"],
+		&["collector"],
+		&[("reader", "reviewer")],
+		&[("feeder", "reader"), ("reader", "collector")],
+	);
+	doc.load_balancing = parse(&queue_document().to_string(), &ALL_PARTICIPANTS)
+		.unwrap()
+		.load_balancing;
+	doc.load_balancing[0].members = vec!["reader".into(), "reviewer".into()];
+	assert!(validate(&doc, &ALL_PARTICIPANTS).is_empty());
+	assert!(team::tools(&doc, "reader").contains(&"ask"));
+	assert!(team::tools(&doc, "reviewer").contains(&"work_return"));
+}
