@@ -122,7 +122,7 @@ async fn reconcile_space(
 		{
 			remaining -= 1;
 			if pod.state == "provisioning" {
-				work.push((pod.clone(), "warm"));
+				work.push((pod.id, pod.generation, "warm"));
 			}
 		} else {
 			pod.state = "draining".into();
@@ -131,7 +131,7 @@ async fn reconcile_space(
 				.save_with_executor(&mut *tx, pod)
 				.await
 				.map_err(DbError::from)?;
-			work.push((pod.clone(), "retire"));
+			work.push((pod.id, pod.generation, "retire"));
 		}
 	}
 	let mut request = serde_json::Value::Null;
@@ -176,36 +176,110 @@ async fn reconcile_space(
 				.insert_with_executor(&mut *tx, &pod)
 				.await
 				.map_err(DbError::from)?;
-			pods.push(pod.clone());
-			work.push((pod, "warm"));
+			work.push((pod.id, pod.generation, "warm"));
+			pods.push(pod);
 		}
 	}
 	tx.commit().await?;
-	for (pod, action) in work {
-		let body = serde_json::json!({"action":action,"pod_id":pod.id,"generation":pod.generation,"scratch_space_id":space,"settings":request});
-		let result = runner
-			.request("POST", "/v3/task-pool/reconcile", Some(&body))
-			.await?;
-		if action == "retire" && result["retired"] == true {
-			let mut tx = store.control_pool.begin(&scope).await?;
-			lock_space(&mut *tx, tenant, space).await?;
-			let row = TaskPod::objects()
-				.filter(TaskPod::field_id().eq(pod.id))
-				.select_for_update()
-				.all_with_executor(&mut *tx)
+	let (retired, result) = submit_actions(runner, space, &request, work).await;
+	for (id, generation) in retired {
+		let mut tx = store.control_pool.begin(&scope).await?;
+		lock_space(&mut *tx, tenant, space).await?;
+		let row = TaskPod::objects()
+			.filter(TaskPod::field_id().eq(id))
+			.select_for_update()
+			.all_with_executor(&mut *tx)
+			.await
+			.map_err(DbError::from)?
+			.pop();
+		if row.is_some_and(|p| {
+			p.state == "draining" && p.generation == generation && p.task_id.is_none()
+		}) {
+			TaskPod::objects()
+				.delete_with_executor(&mut *tx, id)
 				.await
-				.map_err(DbError::from)?
-				.pop();
-			if row.is_some_and(|p| {
-				p.state == "draining" && p.generation == pod.generation && p.task_id.is_none()
-			}) {
-				TaskPod::objects()
-					.delete_with_executor(&mut *tx, pod.id)
-					.await
-					.map_err(DbError::from)?;
+				.map_err(DbError::from)?;
+		}
+		tx.commit().await?;
+	}
+	result.map_err(Into::into)
+}
+
+/// Actions belong to independent Pod generations. A refusal for one Pod must
+/// keep its reservation without blocking the rest of the Space's queue.
+async fn submit_actions(
+	runner: &dyn RunnerTransport,
+	space: Uuid,
+	settings: &serde_json::Value,
+	work: Vec<(Uuid, i64, &str)>,
+) -> (Vec<(Uuid, i64)>, aidash_application::Result<()>) {
+	let mut retired = Vec::new();
+	let mut outcome = Ok(());
+	for (id, generation, action) in work {
+		let body = serde_json::json!({"action":action,"pod_id":id,"generation":generation,"scratch_space_id":space,"settings":settings});
+		match runner
+			.request("POST", "/v3/task-pool/reconcile", Some(&body))
+			.await
+		{
+			Ok(reply) if action == "retire" && reply["retired"] == true => {
+				retired.push((id, generation))
 			}
-			tx.commit().await?;
+			Ok(_) => {}
+			Err(error) => {
+				if outcome.is_ok() {
+					outcome = Err(error);
+				}
+			}
 		}
 	}
-	Ok(())
+	(retired, outcome)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use serde_json::{Value, json};
+	use std::sync::Mutex;
+
+	#[derive(Default)]
+	struct Runner(Mutex<Vec<Value>>);
+
+	#[async_trait::async_trait]
+	impl RunnerTransport for Runner {
+		async fn request(
+			&self,
+			method: &str,
+			path: &str,
+			body: Option<&Value>,
+		) -> aidash_application::Result<Value> {
+			assert_eq!((method, path), ("POST", "/v3/task-pool/reconcile"));
+			let mut calls = self.0.lock().unwrap();
+			calls.push(body.unwrap().clone());
+			match calls.len() {
+				1 => Err(aidash_application::Error::Conflict(
+					"termination_unconfirmed".into(),
+				)),
+				2 => Ok(json!({"accepted":true})),
+				_ => Ok(json!({"retired": true})),
+			}
+		}
+	}
+
+	#[tokio::test]
+	async fn a_refused_retirement_preserves_the_error_and_allows_later_actions() {
+		let runner = Runner::default();
+		let work = vec![
+			(Uuid::new_v4(), 2, "retire"),
+			(Uuid::new_v4(), 3, "retire"),
+			(Uuid::new_v4(), 1, "warm"),
+			(Uuid::new_v4(), 7, "retire"),
+		];
+		let expected = (work[3].0, work[3].1);
+		let (retired, outcome) = submit_actions(&runner, Uuid::new_v4(), &json!({}), work).await;
+		assert_eq!(runner.0.lock().unwrap().len(), 4);
+		assert_eq!(retired, vec![expected]);
+		assert!(
+			matches!(outcome, Err(aidash_application::Error::Conflict(reason)) if reason == "termination_unconfirmed")
+		);
+	}
 }
