@@ -328,10 +328,12 @@ fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 	let roles = configurator::definitions(NODE).unwrap();
 	let agents = agents::definitions(NODE).unwrap();
 	let conductor = conductor::definitions(NODE).unwrap();
-	let deferred_conductor =
-		conductor::definitions_for_version(NODE, conductor::DEFERRED_VERSION).unwrap();
+	let sizing_conductor =
+		conductor::definitions_for_version(NODE, conductor::QUEUE_SIZING_VERSION).unwrap();
 	let topology_conductor =
 		conductor::definitions_for_version(NODE, conductor::TOPOLOGY_VERSION).unwrap();
+	let intake_conductor =
+		conductor::definitions_for_version(NODE, conductor::INTAKE_VERSION).unwrap();
 	let skills = skills::definitions().unwrap();
 	let memory = aidash_domain::registry::bindings::memory_defaults::definitions().unwrap();
 
@@ -346,8 +348,9 @@ fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 		roles.as_slice(),
 		agents.as_slice(),
 		conductor.as_slice(),
-		deferred_conductor.as_slice(),
+		sizing_conductor.as_slice(),
 		topology_conductor.as_slice(),
+		intake_conductor.as_slice(),
 		skills.as_slice(),
 	] {
 		assert_eq!(&declared[offset..offset + group.len()], group);
@@ -541,6 +544,57 @@ impl DefinitionWriter for Writer {
 		let key = (entry.id.clone(), entry.version.clone());
 		Ok(self.entries.insert(key, entry.clone()).is_none())
 	}
+}
+
+fn saved_task_outcome() -> Entry {
+	serde_json::from_str(include_str!("../tests/fixtures/task-outcome-1.0.0.json")).unwrap()
+}
+
+#[tokio::test]
+async fn seeding_preserves_the_pinned_task_outcome_declaration() {
+	let validation = DefinitionValidation::new(Arc::new(Contracts));
+	let saved = saved_task_outcome();
+	let mut writer = Writer::default();
+	writer.insert_definition(&saved).await.unwrap();
+	seed(&mut writer, &validation, NODE).await.unwrap();
+	assert_eq!(
+		writer.definition(&saved.id, &saved.version).await.unwrap(),
+		saved
+	);
+	let reference = EntityRef {
+		id: saved.id.clone(),
+		version: saved.version.clone(),
+	};
+	assert_eq!(
+		pinned_declaration(&validation, NODE, &reference).unwrap(),
+		Some(saved)
+	);
+}
+
+#[test]
+fn bound_task_outcome_reserves_could_not_for_external_blockers() {
+	use crate::registry::bindings::execution::bound_specification;
+	use crate::test_support::{agent, resolve};
+
+	let snapshot = resolve(NODE, &agent("worker"), false, vec![saved_task_outcome()]);
+	let binding = snapshot
+		.bindings
+		.iter()
+		.find(|binding| binding.alias.as_deref() == Some("task_outcome"))
+		.unwrap();
+	let tool = crate::tools::builtins()["task_outcome"].specification();
+	let spec = bound_specification(binding, tool);
+	assert!(
+		spec.description
+			.contains("Call with could_not and a reason only when a blocker outside your control"),
+		"{}",
+		spec.description
+	);
+	assert!(
+		spec.description
+			.contains("the amount of remaining work is not such a blocker")
+	);
+	assert!(!spec.description.contains("decline"));
 }
 
 #[rstest::rstest]

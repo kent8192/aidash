@@ -34,7 +34,7 @@ pub fn page_target(node: &str) -> QualifiedRef {
 
 pub fn optional_page(agent: &QualifiedRef, target: &QualifiedRef) -> bool {
 	((agent.id == crate::tool::conductor::ID
-		&& crate::tool::conductor::uses_deferred_tools(&agent.version))
+		&& crate::tool::conductor::is_intake_version(&agent.version))
 		|| (matches!(
 			agent.id.as_str(),
 			"aidash.general-assistant" | "aidash.researcher"
@@ -59,7 +59,7 @@ const CALENDAR: &[&str] = &[
 fn connector_aliases(agent: &QualifiedRef) -> impl Iterator<Item = &'static str> {
 	let groups: &[&[&str]] = match (agent.id.as_str(), agent.version.as_str()) {
 		(crate::tool::conductor::ID, version)
-			if crate::tool::conductor::uses_deferred_tools(version) =>
+			if crate::tool::conductor::is_intake_version(version) =>
 		{
 			&[SEARCH, REPOSITORIES, DRIVE, MAIL, CALENDAR]
 		}

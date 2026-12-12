@@ -1845,7 +1845,7 @@ async fn breaking_at_an_exit_point_returns_work_to_the_conductor(
 fn guide_teams() -> Vec<Value> {
 	include_str!(concat!(
 		env!("CARGO_MANIFEST_DIR"),
-		"/../crates/aidash-application/src/registry/system/conducting-guide-0.1.5.txt"
+		"/../crates/aidash-application/src/registry/system/conducting-guide-0.1.6.txt"
 	))
 	.split("```json\n")
 	.skip(1)
