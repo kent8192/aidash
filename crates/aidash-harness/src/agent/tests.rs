@@ -6053,6 +6053,131 @@ async fn a_woken_shell_can_finish_when_poll_is_not_model_visible(mut fixture: Fi
 }
 
 #[rstest]
+#[case::missing("work_return", "COMPLETED", false, None)]
+#[case::unfinished("work_return", "STARTED", false, Some("returned"))]
+#[case::refused("work_return", "COMPLETED", true, Some("returned"))]
+#[case::wrong_action("work_return", "COMPLETED", false, Some("passed"))]
+#[case::ordinary_wait("workspace_wait", "COMPLETED", false, Some("returned"))]
+fn team_wait_never_infers_acceptance(
+	#[case] name: &str,
+	#[case] status: &str,
+	#[case] agent_refusal: bool,
+	#[case] action: Option<&str>,
+) {
+	let invocation = InvocationOutcome {
+		agent_refusal,
+		status: status.into(),
+		result: action.map(|a| json!({"team_wait":true, "status":a})),
+		uncertain_reason: None,
+		retrying: false,
+		unexecuted: false,
+	};
+	let contract = aidash_domain::tool::builtin_contract(name).unwrap();
+	assert_eq!(
+		super::team_action_status(&contract.identity, &invocation),
+		None
+	);
+}
+
+#[rstest]
+#[case::return_deadline("work_return", "returned", false)]
+#[case::pass_before_deadline("pass", "passed", true)]
+#[case::ask_before_deadline("ask", "asked", true)]
+#[tokio::test]
+async fn team_wait_reports_the_committed_action_and_wake_reason(
+	mut fixture: Fixture,
+	#[case] name: &str,
+	#[case] status: &str,
+	#[case] early: bool,
+) {
+	let tool = Scripted::new(
+		ToolSpec {
+			name: name.into(),
+			description: "Team action".into(),
+			parameters: json!({"type":"object"}),
+		},
+		name,
+	);
+	*tool.outputs.lock().unwrap() = [json!({
+		"team_wait":true, "wait_seconds":3600, "status":status, "private":"not for replay"
+	})]
+	.into();
+	Arc::get_mut(&mut fixture.backend.0)
+		.unwrap()
+		.custom
+		.insert(name.into(), tool.clone());
+	respond(&mut fixture.run, vec![call("call-1", name, json!({}))]);
+	advance_sources(&mut fixture).await.unwrap();
+	assert!(fixture.run.recovery.team_wait);
+	let RunState::Waiting(wait) = &mut fixture.run.state else {
+		panic!("expected team wait")
+	};
+	let WaitingState::TaskWait { wake_at, .. } = wait.as_mut() else {
+		panic!("expected task wait")
+	};
+	if early {
+		fixture
+			.backend
+			.0
+			.workspace_events
+			.lock()
+			.unwrap()
+			.push(ThreadEvent {
+				generation: 1,
+				task_id: Uuid::new_v4(),
+				status: "RUNNING".into(),
+				outcome: None,
+				outcome_reason: None,
+				duty_event: Some(json!({"kind":"event"})),
+			});
+	} else {
+		*wake_at = chrono::Utc::now() - chrono::Duration::seconds(1);
+	}
+	advance_sources(&mut fixture).await.unwrap();
+	advance_sources(&mut fixture).await.unwrap();
+	let result = fixture
+		.run
+		.context
+		.events()
+		.find_map(|event| match event {
+			ContextEvent::Tool { call, result, .. } if call.name == name => Some(result),
+			_ => None,
+		})
+		.expect("team result in model context");
+	assert_eq!(tool.invocations(), 1);
+	assert_eq!(
+		result["reason"],
+		if early { "duty_event" } else { "ceiling" }
+	);
+	assert_eq!(
+		result["changes"].as_array().unwrap().len(),
+		usize::from(early)
+	);
+	assert_eq!(result["status"], status);
+	for key in ["wait_seconds", "team_wait", "private"] {
+		assert!(result.get(key).is_none());
+	}
+	advance_sources(&mut fixture).await.unwrap();
+	advance_sources(&mut fixture).await.unwrap();
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	assert_eq!(requests.len(), 1);
+	let body = requests[0].input_body();
+	let reply = body["messages"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|m| m["role"] == "tool" && m["tool_call_id"] == "call-1")
+		.expect("the resumed tool reply reaches the next model request");
+	let content = reply["content"].as_str().expect("text tool result");
+	assert!(content.contains(status), "{content}");
+	assert!(
+		content.contains(if early { "duty_event" } else { "ceiling" }),
+		"{content}"
+	);
+	assert!(!content.contains("not for replay"));
+}
+
+#[rstest]
 #[tokio::test]
 async fn thread_wait_keeps_a_task_event_that_arrived_before_wait_commit(mut fixture: Fixture) {
 	let wait = Scripted::new(
