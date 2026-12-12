@@ -2125,7 +2125,7 @@ impl<'a> Executor<'a> {
 						new_messages.push((input.seq, id, headroom));
 					}
 				}
-				let media = Box::pin(resolve_model_input_media(
+				let mut media = Box::pin(resolve_model_input_media(
 					self.environment,
 					guard,
 					if run_message_catchup {
@@ -2415,7 +2415,9 @@ impl<'a> Executor<'a> {
                 // New evidence is admitted under this step's snapshot budget and
                 // then stays; refused items leave this request (#942).
                 aidash_domain::projection::native::record_step_state(&mut context, &pinned);
-                aidash_domain::projection::native::record_evidence(&mut context, &mut pinned, volatile_budget);
+                aidash_domain::projection::native::record_evidence_with_media(
+                    &mut context, &mut pinned, volatile_budget, &media.human_references,
+                );
                 let fitting = aidash_application::context::Fitting { budget: &budget, pinned: &pinned, policy: &policy };
                 context::observation::normalize_history(&mut context.history);
                 match aidash_application::context::compact(&context, &fitting, tool_window, current_step)
@@ -2474,11 +2476,15 @@ impl<'a> Executor<'a> {
                     }
                 }
 
+				let mut request = budget.request(&context, &pinned);
+				let pending_anchors = media_history::bind_new(&mut context, &selected_media, &mut media, &mut request);
+				let replay_headroom = window.saturating_sub(request.estimated_total_tokens());
+				let media_replay = Box::pin(media_history::replay(
+					&context, guard, &model_cfg, &pending_anchors, replay_headroom, &mut request,
+				)).await?;
 				if let Some(guard) = guard {
 					guard.inference().await?;
 				}
-				let mut request = budget.request(&context, &pinned);
-				request.content_parts = media.parts;
 				// Catch-up and media-deferral steps narrow or clear the tools,
 				// which precede the cached prefix, so a cache write there would
 				// never be read; they carry no breakpoints (ADR 0019).
@@ -2655,7 +2661,7 @@ impl<'a> Executor<'a> {
 						let pending = ToolCallState {
 							media_inferred_seq_before_response,
 							observed_input_seq_before_response,
-							inferred_selected_media: selected_media,
+							deferred_selected_media: selected_media,
 							media_intake_through_seq: intake_seq,
 							required_run_message_reads,
 							..Default::default()
@@ -2766,6 +2772,7 @@ impl<'a> Executor<'a> {
 				// Everything in this request reached an accepted inference, so the
 				// Summary Stage may later absorb it without hiding unread content.
 				context.journal.inferred_through = context.journal.head;
+				context.media_replay = media_replay;
 				context.offload_reads.notice_pending = false;
 				context.recovery.inference_accepted();
 				if let Some(seq) = media.through_seq {
@@ -3813,6 +3820,7 @@ connection: None,
 				// PostgreSQL `jsonb` cannot store NUL; strip it before the
 				// invocation result, event and context are written (#1373).
 				aidash_domain::provider::strip_nul(&mut output);
+				let mut anchor = None;
 				let mut selection = contract.behavior.model_media_selection(&call.arguments, &output);
 				if matches!(selection, Some(aidash_domain::media::ModelMedia::ScratchImage(_))) {
 					let entry = self.environment.catalog()
@@ -3823,7 +3831,6 @@ connection: None,
 					}
 				}
 				if let Some(selection) = selection {
-					// No count is checked beforehand (#1168 decision 12).
 					let mut selected = run.state.tool()?.selected_media.clone();
 					let deferred_count = run.state.tool()?.deferred_selected_media.len();
 					selected.push(selection);
@@ -3841,7 +3848,7 @@ connection: None,
 							)
 							.await;
 					};
-					let mut parts = tool_step!(*call, Box::pin(guard.model_media(&selections)), unfinished_key);
+					let mut parts = tool_step!(*call, Box::pin(guard.model_media(MediaRequest::Selected(&selections))), unfinished_key);
 					// Headroom checks the Run's admitted Sources, including private
 					// References. A withdrawn Source still stops the Run.
 					let headroom = self.environment.run_request_headroom(run).await?;
@@ -3849,9 +3856,12 @@ connection: None,
 					let model = run_model_config(run,model_entry.config)?;
 					if let Some(adjusted) = aidash_application::execution::media::route_selected_renditions(&model, &selections, &parts)
 						&& adjusted != selections {
-						parts = tool_step!(*call, Box::pin(guard.model_media(&adjusted)), unfinished_key);
+						parts = tool_step!(*call, Box::pin(guard.model_media(MediaRequest::Selected(&adjusted))), unfinished_key);
 						selections = adjusted;
 					}
+					anchor = selections.last().cloned().map(|selection| {
+						Box::new(media_history::reference(selection, &parts))
+					});
 					tool_step!(*call, async {
 						check_model_media_headroom(headroom, parts, &model)
 					}, unfinished_key);
@@ -4011,7 +4021,7 @@ connection: None,
 				let window = run.state.tool()?.request_window;
 				let first = context.journal.head.saturating_add(1);
 				completion::record_completion_tool(&mut context, &contract, call, &output);
-				let event = ContextEvent::tool(call.clone(), output.clone());
+				let event = ContextEvent::Tool { call: call.clone(), result: output.clone(), media: anchor };
 				record_message_read_for(&mut context.message_read_coverage, &contract, &event);
 				let growth = context::tool_event_growth(&context, &event);
 				context.push(event);
@@ -4815,7 +4825,7 @@ async fn resolve_model_input_media(
 	} else {
 		guard
 			.ok_or(Error::Forbidden)?
-			.model_media(selections)
+			.model_media(MediaRequest::Selected(selections))
 			.await?
 	};
 	let has_human_media = environment
@@ -4824,6 +4834,7 @@ async fn resolve_model_input_media(
 		.await?;
 	let human = if !has_human_media {
 		HumanMediaBatch {
+			references: Vec::new(),
 			parts: Vec::new(),
 			through_seq: messages.last().map(|(seq, _, _)| *seq),
 			has_more: false,
@@ -4843,6 +4854,7 @@ async fn resolve_model_input_media(
 				.map(|(_, _, available)| *available)
 		})
 		.unwrap_or(headroom);
+	let selected_part_count = selected_parts.len();
 	let (parts, defer_selected) = choose_inference_media(
 		selected_parts,
 		human.parts,
@@ -4856,14 +4868,23 @@ async fn resolve_model_input_media(
 			candidates: Vec::new(),
 		});
 	}
+	aidash_application::execution::media::check_limits(model, &parts)?;
 	Ok(ResolvedMedia {
 		parts,
+		selected_part_count: if defer_selected {
+			0
+		} else {
+			selected_part_count
+		},
+		human_references: human.references,
 		through_seq: human.through_seq,
 		defer_selected,
 		defer_human: human.has_more,
 	})
 }
 struct ResolvedMedia {
+	selected_part_count: usize,
+	human_references: Vec<(i64, aidash_domain::media::MediaReference)>,
 	parts: Vec<aidash_domain::provider::ContentPart>,
 	through_seq: Option<i64>,
 	defer_selected: bool,
@@ -5398,6 +5419,7 @@ mod completion;
 mod duty_script;
 mod external_agent;
 mod mcp;
+mod media_history;
 mod progress;
 
 /// The names a Run's Agent binds the Thread reader and observer under: the

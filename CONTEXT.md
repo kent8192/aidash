@@ -1050,6 +1050,10 @@ _Avoid_: Harness Bridge, model provider
 **External Agent**:
 The participant in a Task's work history that performs delegated work through an External harness. A record attributed to this participant may describe a request Aidash sent or an event it received from the harness.
 
+**Page Image**:
+An image of one PDF page, drawn for the Run's model when it reads that page. It stays in the Run's history like the read's other results.
+_Avoid_: screenshot, rendering, scan.
+
 **Thread Attachment**:
 A file posted with a message in a Thread, including a file a Participant sends to another Participant while their work is underway. Its content belongs to the message, and a Run reads it under its own authority.
 _Avoid_: attachment (unqualified), upload, channel attachment

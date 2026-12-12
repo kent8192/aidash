@@ -430,7 +430,7 @@ async fn scoped_worker_recovers_from_a_missing_skill_path_and_reads_an_approved_
 	let run = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
 	assert_eq!(
 		run.context.events().find_map(|event| match event {
-			aidash_domain::context::ContextEvent::Tool { call, result }
+			aidash_domain::context::ContextEvent::Tool { call, result, .. }
 				if call.id == "read-guide" =>
 				Some(&result["text"]),
 			_ => None,
@@ -3437,7 +3437,7 @@ async fn an_approved_tool_call_runs_exactly_once_without_another_model_response(
 		.context
 		.events()
 		.filter_map(|event| match event {
-			aidash_server::context::ContextEvent::Tool { call, result } => Some((call, result)),
+			aidash_server::context::ContextEvent::Tool { call, result, .. } => Some((call, result)),
 			_ => None,
 		})
 		.collect();
@@ -8682,7 +8682,7 @@ fn fake_tool_call(id: &str, name: &str, arguments: Value) -> Value {
 
 fn recorded_tool_result<'a>(run: &'a aidash_domain::Run, id: &str) -> Option<&'a Value> {
 	run.context.events().find_map(|event| match event {
-		aidash_server::context::ContextEvent::Tool { call, result } if call.id == id => {
+		aidash_server::context::ContextEvent::Tool { call, result, .. } if call.id == id => {
 			Some(result)
 		}
 		_ => None,

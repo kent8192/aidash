@@ -1905,7 +1905,7 @@ async fn skill_reads_fit_the_pending_request_budget_before_recording(
 		.context
 		.events()
 		.find_map(|event| match event {
-			aidash_server::context::ContextEvent::Tool { call, result }
+			aidash_server::context::ContextEvent::Tool { call, result, .. }
 				if call.id == "read-guide" =>
 			{
 				Some(result)
@@ -2003,7 +2003,7 @@ async fn unavailable_tools_are_results_and_child_gating_advances_step(
 		.context
 		.events()
 		.find_map(|event| match event {
-			aidash_server::context::ContextEvent::Tool { call, result } if call.id == "bad" => {
+			aidash_server::context::ContextEvent::Tool { call, result, .. } if call.id == "bad" => {
 				Some(result)
 			}
 			_ => None,

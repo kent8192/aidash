@@ -536,7 +536,7 @@ async fn unpinned_drive_search_returns_paths_twice_without_spending_the_embeddin
 		.context
 		.events()
 		.filter_map(|event| match event {
-			aidash_domain::context::ContextEvent::Tool { call, result }
+			aidash_domain::context::ContextEvent::Tool { call, result, .. }
 				if call.name == "drive_search" =>
 			{
 				Some(result)

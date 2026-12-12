@@ -113,6 +113,7 @@ impl ToolSlots {
 	}
 }
 pub struct HumanMediaBatch {
+	pub references: Vec<(i64, aidash_domain::media::MediaReference)>,
 	pub parts: Vec<ContentPart>,
 	pub through_seq: Option<i64>,
 	pub has_more: bool,
@@ -662,6 +663,23 @@ pub trait InferenceReservation: Send {
 	/// one can abort.
 	async fn abort(self: Box<Self>) -> Result<()>;
 }
+
+/// First delivery must match the selection. Replay can omit a replaced Scratch version.
+#[derive(Clone, Copy)]
+pub enum MediaRequest<'a> {
+	Selected(&'a [aidash_domain::media::ModelMedia]),
+	Replay(&'a aidash_domain::media::ModelMedia),
+}
+
+impl<'a> MediaRequest<'a> {
+	pub fn selections(self) -> &'a [aidash_domain::media::ModelMedia] {
+		match self {
+			Self::Selected(selections) => selections,
+			Self::Replay(selection) => std::slice::from_ref(selection),
+		}
+	}
+}
+
 #[async_trait]
 pub trait ExecutionAuthority: Send + Sync {
 	fn is_remote(&self) -> bool;
@@ -741,10 +759,7 @@ pub trait ExecutionAuthority: Send + Sync {
 		approval: Uuid,
 		settlement: crate::ports::capabilities::approvals::Settlement,
 	) -> Result<bool>;
-	async fn model_media(
-		&self,
-		selections: &[aidash_domain::media::ModelMedia],
-	) -> Result<Vec<ContentPart>>;
+	async fn model_media(&self, request: MediaRequest<'_>) -> Result<Vec<ContentPart>>;
 	async fn human_message_media(
 		&self,
 		messages: &[(i64, Uuid, usize)],

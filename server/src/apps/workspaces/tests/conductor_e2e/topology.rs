@@ -331,7 +331,7 @@ async fn last_tool(scenario: &Scenario) -> String {
 		.await
 		.unwrap();
 	let last = run.context.events().rev().find_map(|event| match event {
-		aidash_domain::context::ContextEvent::Tool { call, result } => {
+		aidash_domain::context::ContextEvent::Tool { call, result, .. } => {
 			Some(format!("{}: {result:?}", call.name))
 		}
 		_ => None,
@@ -2030,7 +2030,7 @@ async fn a_named_node_seat_runs_the_receivers_visible_agent(
 		.context
 		.events()
 		.find_map(|event| match event {
-			aidash_domain::context::ContextEvent::Tool { call, result }
+			aidash_domain::context::ContextEvent::Tool { call, result, .. }
 				if call.name == "agent_discover" =>
 			{
 				Some(result)
