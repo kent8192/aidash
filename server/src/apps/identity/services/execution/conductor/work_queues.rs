@@ -141,6 +141,36 @@ pub(crate) struct WorkQueueRuntime {
 	pub settled_trees: Vec<(Uuid, DateTime<Utc>)>,
 }
 
+/// Pre-0209 records kept the receiver on the saved queue slot only. Use
+/// that slot, never the current Topology, and never guess between receivers.
+pub(super) fn deserialize_queues<'de, D: serde::Deserializer<'de>>(
+	deserializer: D,
+) -> std::result::Result<BTreeMap<String, WorkQueueRuntime>, D::Error> {
+	let mut queues = BTreeMap::<String, WorkQueueRuntime>::deserialize(deserializer)?;
+	for queue in queues.values_mut() {
+		for item in queue
+			.state
+			.items
+			.values_mut()
+			.filter(|item| item.entry.is_empty())
+		{
+			let entries = if item.entries.is_empty() {
+				&queue.slot.entries
+			} else {
+				&item.entries
+			};
+			let mut candidates = entries.iter();
+			let (Some(entry), None) = (candidates.next(), candidates.next()) else {
+				return Err(serde::de::Error::custom(
+					"Work Queue item has no unique saved receiver",
+				));
+			};
+			item.entry.clone_from(entry);
+		}
+	}
+	Ok(queues)
+}
+
 /// Settlement outcome for a single Work Queue child Task.
 #[derive(Clone, Debug)]
 pub(crate) enum ItemOutcome {
@@ -6366,6 +6396,43 @@ mod tests {
 			instruction: format!("Author section {id}"),
 			inputs: vec![format!("inputs/{id}.md")],
 			completion_criteria: Some("Verified markdown deliverable".into()),
+		}
+	}
+
+	#[test]
+	fn legacy_items_recover_only_an_unambiguous_saved_receiver() {
+		let mut runtime = teams::Runtime::default();
+		sync_queues(&queued_doc(), &limits(Some(1)), &mut runtime).unwrap();
+		let q = runtime.queues.get_mut("sections").unwrap();
+		q.state
+			.enqueue_wave("worker", None, vec![spec("first"), spec("second")])
+			.unwrap();
+		assert_eq!(q.state.next_dispatch_batch(admit()), ["first"]);
+		let child = Uuid::new_v4();
+		q.state.bind_child_task("first", child);
+		let mut wire = serde_json::to_value(runtime).unwrap();
+		let item = wire["queues"]["sections"]["state"]["items"]["first"]
+			.as_object_mut()
+			.unwrap();
+		item.remove("entry");
+		item.remove("entries");
+		let restored: teams::Runtime = serde_json::from_value(wire.clone()).unwrap();
+		let items = &restored.queues["sections"].state.items;
+		assert_eq!(items["first"].entry, "worker");
+		assert_eq!(items["first"].child_task_id, Some(child));
+		assert_eq!(items["second"].entry, "worker");
+		let saved = serde_json::to_value(restored).unwrap();
+		assert_eq!(
+			saved["queues"]["sections"]["state"]["items"]["first"]["entry"],
+			"worker"
+		);
+
+		for entries in [
+			serde_json::json!([]),
+			serde_json::json!(["worker", "another"]),
+		] {
+			wire["queues"]["sections"]["slot"]["entries"] = entries;
+			assert!(serde_json::from_value::<teams::Runtime>(wire.clone()).is_err());
 		}
 	}
 
