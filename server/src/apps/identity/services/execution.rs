@@ -15,6 +15,7 @@ use crate::{
 	registry::{AgentConfig, EntityRef, Search},
 	store::Store,
 };
+use aidash_application::capabilities::files::{scratch_access_denied, scratch_policy_changed};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -45,8 +46,11 @@ fn authority_gone_after_effect(error: Error) -> Error {
 /// operation, blocked, with the error as an Agent reads it. Anything else is the call's failure.
 fn blocked(key: &str, error: Error) -> Result<Value> {
 	match error {
-		error
-		@ (Error::Invalid(_) | Error::Conflict(_) | Error::NotFound(_) | Error::Forbidden) => {
+		error @ (Error::Invalid(_)
+		| Error::Conflict(_)
+		| Error::NotFound(_)
+		| Error::Forbidden
+		| Error::ScratchAccessDenied(_)) => {
 			let status = match &error {
 				Error::Invalid(_) => 400,
 				Error::Conflict(_) => 409,
@@ -1253,6 +1257,11 @@ impl WorkerAuthority {
 		if aidash_domain::tool::concurrency::pod_file_call(name, &input) {
 			return match self.pod_file_tool(store, run, name, input, key).await {
 				Ok(result) => Ok(result),
+				Err(Error::Forbidden) => blocked(
+					key,
+					scratch_access_denied(run.id, "the Run lacks authority for this Scratch tool")
+						.into(),
+				),
 				Err(error) => blocked(key, error),
 			};
 		}
@@ -1823,6 +1832,7 @@ impl WorkerAuthority {
 		outer: &mut Access,
 		store: &Store,
 		run: &Run,
+		policy_changed: impl FnOnce() -> Error,
 		wait: impl std::future::Future<Output = aidash_application::Result<T>>,
 	) -> Result<(T, VisibilityEpoch)> {
 		let identity = outer.identity.clone();
@@ -1845,7 +1855,7 @@ impl WorkerAuthority {
 			return Err(authority_gone_after_effect(Error::Forbidden));
 		}
 		if outer.snapshot.revision != policy_revision {
-			return Err(Error::Forbidden);
+			return Err(policy_changed());
 		}
 		Ok((result?, visibility))
 	}
@@ -1882,14 +1892,22 @@ impl WorkerAuthority {
 			let metadata = run.metadata();
 			drop(visibility);
 			let (completed, _visibility) = self
-				.without_pod_file_authority(&mut outer, store, run, request.execute(&metadata))
+				.without_pod_file_authority(
+					&mut outer,
+					store,
+					run,
+					|| scratch_policy_changed(run.id, name).into(),
+					request.execute(&metadata),
+				)
 				.await?;
 			Self::remember_file_catalog(&mut outer, run, Some(name)).await?;
 			let mut access = Access::under_lease(&outer).await?;
 			let result = async {
 				subnodes::require_writable(access.tx.native_mut(), run.thread_id).await?;
 				if remote_tools::withdrawn(access.tx.as_mut(), run.id, name).await? {
-					return Err(Error::Forbidden);
+					return Err(
+						scratch_access_denied(run.id, "the remote tool was withdrawn").into(),
+					);
 				}
 				let mut scope = crate::bootstrap::file_scope(Some(store), &mut access, Some(run));
 				let envelope = completed
@@ -4226,7 +4244,7 @@ impl WorkerAuthority {
 			.await?
 			.ok_or_else(|| Error::Conflict("Scratch Space Execution Pod is unavailable".into()))?;
 		let ((staged, uploads), _visibility) = self
-			.without_pod_file_authority(&mut outer, store, run, async {
+			.without_pod_file_authority(&mut outer, store, run, || Error::Forbidden, async {
 				deliverables::stage_attachments(store, &tenant, &pod, message, paths)
 					.await
 					.map_err(Into::into)
