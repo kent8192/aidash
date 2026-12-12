@@ -3948,8 +3948,7 @@ async fn a_playbook_publication_refusal_carries_the_seat_violation(
 }
 
 /// A Playbook install resolves its seat's Agent Listing to the installing
-/// Tenant's copy, and both installations activate in one Approval Review
-/// (contract section 6; lane C's blocked end-to-end test).
+/// Tenant's copy, including its Tool and nested Agent in one Approval Review.
 #[rstest::rstest]
 #[timeout(common::TEST_BOUND)]
 #[tokio::test]
@@ -3966,7 +3965,18 @@ async fn a_playbook_install_reads_its_seat_as_the_installed_agent_copy(
 	let mut playbook = one_seat_playbook();
 	playbook.config["tasks"][0]["topology"]["participants"][0]["ref"] = json!("writer");
 	playbook.config["tasks"][0]["required_byproducts"] = json!(["audit/result.txt"]);
-	for entry in [model_entry(), writer_agent(), playbook] {
+	let mut nested = writer_agent();
+	nested.id = "nested".into();
+	let mut bridge = tool("bridge");
+	bridge.config = json!({
+		"registry_deployment":f.config.deployment,"provider":"integration.agent@1",
+		"operation":"invoke","default_alias":"delegate","tier":"integration",
+		"transport":{"transport":"agent","node_id":f.config.deployment,"agent":reference("nested")}
+	});
+	let mut root = writer_agent();
+	root.config["bindings"] = json!([{"kind":"tool","target":{
+		"registry_deployment":f.config.deployment,"id":"bridge","version":"1.0.0"},"narrow":{}}]);
+	for entry in [model_entry(), nested, bridge, root, playbook] {
 		f.registry
 			.register(
 				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
@@ -3975,16 +3985,24 @@ async fn a_playbook_install_reads_its_seat_as_the_installed_agent_copy(
 			.await
 			.unwrap();
 	}
-	for id in ["writer-model", "writer", "books-to-skills"] {
+	for id in [
+		"writer-model",
+		"nested",
+		"bridge",
+		"writer",
+		"books-to-skills",
+	] {
 		approve(&f, "a", &reference(id)).await;
 	}
 	let b = token(&f, "b", "user").await;
 	let tenant = aidash_domain::tenancy::TenantName::new("b").unwrap();
 	f.registry.register(&tenant, model_entry()).await.unwrap();
 	approve(&f, "b", &reference("writer-model")).await;
+	let nested = publish_named(&app, &a, "nested", "nested-package").await;
+	let bridge = publish_named(&app, &a, "bridge", "bridge-package").await;
 	let writer = publish_named(&app, &a, "writer", "writer-package").await;
 	let books = publish_named(&app, &a, "books-to-skills", "books-package").await;
-	for package in [&writer, &books] {
+	for package in [&nested, &bridge, &writer, &books] {
 		let key = package["key"].as_str().unwrap();
 		let shared = request(
 			&app,
@@ -3996,10 +4014,14 @@ async fn a_playbook_install_reads_its_seat_as_the_installed_agent_copy(
 		.await;
 		assert_eq!(shared.0, 200, "{shared:?}");
 	}
+	let mut invalid = install_input(&books);
+	invalid["bindings"] = json!([{"source":reference("nested"),"target":reference("writer")}]);
+	assert_eq!(install(&app, &b, &books, &invalid).await.0, 403);
 	let input = install_input(&books);
 	let (status, installed) = install(&app, &b, &books, &input).await;
 	assert_eq!(status, 200, "{installed}");
 	let retry = install(&app, &b, &books, &input).await;
+	assert_eq!(retry.0, 200, "{retry:?}");
 	assert_eq!(retry.1["entry"], installed["entry"]);
 	let entry: Entry = serde_json::from_value(installed["entry"].clone()).unwrap();
 	assert_eq!(
@@ -4046,7 +4068,7 @@ async fn a_playbook_install_reads_its_seat_as_the_installed_agent_copy(
 			})
 		})
 		.collect::<Vec<_>>();
-	assert_eq!(activations.len(), 2, "{review}");
+	assert_eq!(activations.len(), 4, "{review}");
 	let active = request(
 		&app,
 		&b,
@@ -4061,7 +4083,7 @@ async fn a_playbook_install_reads_its_seat_as_the_installed_agent_copy(
 	)
 	.await;
 	assert_eq!(active.0, 200, "{active:?}");
-	assert_eq!(active.1["installations"].as_array().unwrap().len(), 2);
+	assert_eq!(active.1["installations"].as_array().unwrap().len(), 4);
 	common::cleanup(f, &url, &schema).await;
 }
 

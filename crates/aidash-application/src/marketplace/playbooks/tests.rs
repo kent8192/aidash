@@ -911,8 +911,32 @@ async fn installing_just_the_playbook_stages_the_listed_writer_once_before_the_p
 		tests::{input, validation},
 	};
 	let mut scope = published();
-	let writer = agent(&mut scope, "writer", "1.0.0");
-	list(&mut scope, &writer, "writer-package");
+	let nested = agent(&mut scope, "nested", "1.0.0");
+	let bridge: Entry = serde_json::from_value(json!({
+		"id":"bridge","version":"1.0.0","kind":"tool","name":{"en":"Bridge"},
+		"description":{"en":"Ask the nested writer."},
+		"config":{"registry_deployment":NODE,"provider":"integration.agent@1",
+			"operation":"invoke","default_alias":"delegate","tier":"integration",
+			"transport":{"transport":"agent","node_id":NODE,"agent":reference(&nested)}}
+	}))
+	.unwrap();
+	scope.entries.insert(bridge.id.clone(), bridge.clone());
+	let mut writer = agent(&mut scope, "writer", "1.0.0");
+	writer.config["bindings"] = json!([{"kind":"tool","target":{
+		"registry_deployment":NODE,"id":"bridge","version":"1.0.0"},"narrow":{}}]);
+	scope.entries.insert(writer.id.clone(), writer.clone());
+	for dependency in [&nested, &bridge, &writer] {
+		let graph =
+			crate::marketplace::definitions::publication_graph(&mut scope, dependency, &[], NODE)
+				.await
+				.unwrap();
+		let package = list(
+			&mut scope,
+			dependency,
+			&format!("{}-package", dependency.id),
+		);
+		scope.versions.get_mut(&package.key).unwrap().dependencies = graph;
+	}
 	let entry = document(&mut scope, solo_task(agent_seat("write", "writer@1.0.0")));
 	let (frozen, dependencies) = prepare(&mut scope, &entry, None, Confirmation::Preview, NODE)
 		.await
@@ -935,8 +959,24 @@ async fn installing_just_the_playbook_stages_the_listed_writer_once_before_the_p
 	let installed = scope
 		.revisions
 		.values()
-		.find(|rev| rev.entry.kind == "agent")
+		.find(|rev| rev.source.source.id == "writer")
 		.unwrap();
+	let copy = |id: &str| {
+		&scope
+			.revisions
+			.values()
+			.find(|rev| rev.source.source.id == id)
+			.unwrap()
+			.entry
+	};
+	assert_eq!(
+		installed.entry.config["bindings"][0]["target"]["id"],
+		copy("bridge").id
+	);
+	assert_eq!(
+		copy("bridge").config["transport"]["agent"],
+		json!(reference(copy("nested")))
+	);
 	let expected = format!("{}@{}", installed.entry.id, installed.entry.version);
 	assert_eq!(
 		result.entry.config["tasks"][0]["topology"]["participants"][0]["ref"],
@@ -952,6 +992,6 @@ async fn installing_just_the_playbook_stages_the_listed_writer_once_before_the_p
 		.await
 		.unwrap();
 	assert_eq!(replay.entry, result.entry);
-	assert_eq!(scope.revisions.len(), 2);
-	assert_eq!(scope.allocation, 2);
+	assert_eq!(scope.revisions.len(), 4);
+	assert_eq!(scope.allocation, 4);
 }
