@@ -80,13 +80,15 @@ impl FoldScope {
 		children: &'a children::FinalChildren,
 		ignores: &FoldIgnores,
 	) -> Vec<NotFolded> {
-		let changed = upper_files.into_iter().chain(
-			children
-				.edits
-				.iter()
-				.filter(|(_, edit)| edit.is_some())
-				.map(|(path, _)| path.as_str()),
-		);
+		let child_files = children
+			.edits
+			.iter()
+			.filter(|(_, edit)| edit.is_some())
+			.map(|(path, _)| path.as_str());
+		let changed = upper_files
+			.into_iter()
+			.filter(|path| !children.edits.contains_key(*path))
+			.chain(child_files);
 		let mut groups: BTreeMap<String, Option<usize>> = BTreeMap::new();
 		for path in changed {
 			// `.aidash/` holds Aidash's own plugin, plugin-data and Duty script
@@ -121,9 +123,8 @@ impl FoldScope {
 	}
 }
 
-/// The Completion Message lines for Not Folded paths, or `None` when nothing
-/// was left behind. `task` is named so the reader can `file_read` it.
-pub fn not_folded_notice(entries: &[NotFolded], task: Uuid) -> Option<String> {
+/// The Completion Message line for Not Folded paths, if any.
+pub fn not_folded_notice(entries: &[NotFolded]) -> Option<String> {
 	if entries.is_empty() {
 		return None;
 	}
@@ -136,7 +137,7 @@ pub fn not_folded_notice(entries: &[NotFolded], task: Uuid) -> Option<String> {
 		names.push(format!("and {} more", entries.len() - NOT_FOLDED_LIMIT));
 	}
 	Some(format!(
-		"\nNot Folded (outside the Fold Scope): {}\nThey stay in this Task's layer until a Thread participant clears it; read them with file_read task={task}.",
+		"\nNot Folded (outside the Fold Scope): {}",
 		names.join(", ")
 	))
 }
@@ -321,8 +322,7 @@ mod tests {
 
 	#[test]
 	fn not_folded_notice_lists_collapses_and_caps_entries() {
-		let task = Uuid::new_v4();
-		assert_eq!(not_folded_notice(&[], task), None);
+		assert_eq!(not_folded_notice(&[]), None);
 		let few = [
 			NotFolded::File("ocr_manifest.json".into()),
 			NotFolded::Directory {
@@ -334,7 +334,7 @@ mod tests {
 				files: 1,
 			},
 		];
-		let text = not_folded_notice(&few, task).unwrap();
+		let text = not_folded_notice(&few).unwrap();
 		assert_eq!(
 			text,
 			"\nNot Folded (outside the Fold Scope): /work/ocr_manifest.json, /work/tmp/ (3 files), /work/one/ (1 file)"
@@ -342,7 +342,7 @@ mod tests {
 		let many: Vec<_> = (0..25)
 			.map(|i| NotFolded::File(format!("f{i:02}")))
 			.collect();
-		let text = not_folded_notice(&many, task).unwrap();
+		let text = not_folded_notice(&many).unwrap();
 		assert!(text.ends_with("/work/f19, and 5 more"));
 		assert!(!text.contains("f20"));
 	}

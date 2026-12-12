@@ -447,7 +447,7 @@ async fn publish(
 		.await?;
 	}
 	layer.cleanup_receipt = Some(reinhardt::db::orm::Json(serde_json::to_value(receipt)?));
-	if let Some(notice) = aidash_domain::scratch::fold::not_folded_notice(&not_folded, task.id) {
+	if let Some(notice) = aidash_domain::scratch::fold::not_folded_notice(&not_folded) {
 		report.push_str(&notice);
 	}
 	Ok(accepted)
