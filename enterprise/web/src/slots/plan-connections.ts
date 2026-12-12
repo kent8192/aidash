@@ -15,6 +15,7 @@ export const planConnectionApi: PlanConnectionApi = {
   status: unavailable,
   start: unavailable,
   complete: unavailable,
+  received: unavailable,
   disconnect: unavailable,
   models: unavailable,
 };

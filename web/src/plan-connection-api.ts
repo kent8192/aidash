@@ -1,10 +1,12 @@
 import type {
   PlanAuthorizationCompleted,
+  PlanAuthorizationReceived,
   PlanAuthorizationStarted,
   PlanConnectionStatus,
   PlanDisconnection,
   PlanModels,
   RequestPlanAuthorizationComplete,
+  RequestPlanAuthorizationPoll,
   RequestPlanAuthorizationStart,
   RequestPlanDisconnect,
 } from "./generated/models";
@@ -22,6 +24,12 @@ export interface PlanConnectionApi {
     input: RequestPlanAuthorizationComplete,
     options?: RequestInit,
   ): Promise<PlanAuthorizationCompleted>;
+  /** Without a receipt this checks only whether the attempt is pending. */
+  received(
+    tenant: string,
+    input: RequestPlanAuthorizationPoll,
+    options?: RequestInit,
+  ): Promise<PlanAuthorizationReceived>;
   disconnect(
     tenant: string,
     input: RequestPlanDisconnect,

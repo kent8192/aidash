@@ -1393,6 +1393,8 @@ def render():
             body = (
                 json.dumps({"callback_url": "http://127.0.0.1:1457/auth/callback?state=s&code=c"})
                 if path.endswith("/complete")
+                else json.dumps({"attempt_id": "0" * 64})
+                if path.endswith("/received")
                 else json.dumps({"expected_revision": 1})
                 if method == "DELETE"
                 else "{}"
