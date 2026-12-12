@@ -566,10 +566,12 @@ mod tests {
 					"queue": "pages",
 					"members": ["reader", "reviewer"],
 					"completion_criteria": "Read and review page.",
+					"why": "Review each page independently.",
 				}
 			],
 			"entry_points": ["feeder"],
 			"exit_points": ["sink"],
+			"why_entry_exit": "The feeder submits pages and the sink accepts the output.",
 		}))
 		.unwrap()
 	}
@@ -602,10 +604,12 @@ mod tests {
 					"queue": "pages",
 					"members": ["reader"],
 					"completion_criteria": "Read page.",
+					"why": "Process each page independently.",
 				}
 			],
 			"entry_points": ["feeder"],
 			"exit_points": ["sink"],
+			"why_entry_exit": "The feeder submits pages and the sink accepts the output.",
 		}))
 		.unwrap()
 	}
@@ -615,8 +619,6 @@ mod tests {
 			"document": doc,
 			"revision": revision,
 			"subnode": null,
-			"key": "k",
-			"runtime": {},
 		}))
 		.unwrap()
 	}
