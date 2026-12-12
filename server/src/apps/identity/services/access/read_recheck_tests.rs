@@ -2925,6 +2925,42 @@ async fn conductor_that_read_a_members_notice(fixture: &Fixture) -> (Uuid, Uuid)
 
 #[rstest]
 #[tokio::test]
+async fn refresh_drops_an_interrupted_members_read_walk(#[future] database: DatabaseFixture) {
+	use aidash_application::ports::authorization::visibility::provenance::ReadProvenanceScope as _;
+
+	// The member wrote this publication. The worker has never received it.
+	let fixture = fixture(database.await, 1).await;
+	let (member, publication) = conductor_that_read_a_members_notice(&fixture).await;
+	let mut access = fixture.access().await;
+	access.read_run = Some(fixture.run);
+	let opened = Uuid::new_v4();
+	access.recheck_threads.push(vec![opened]);
+	let message = {
+		let mut scope = crate::bootstrap::run_visibility_scope(&mut access);
+		let message = scope
+			.source_message(publication, fixture.thread)
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(scope.enter_run(member), None);
+		message
+	};
+	assert!(access.message_delivery_visible(&message).await.unwrap());
+	assert!(access.recheck_reaches(opened));
+
+	// A cancelled walk never reached leave_run or close_run_reads. Resume the original worker.
+	access.suspend().await.unwrap();
+	access.refresh_execution(fixture.run).await.unwrap();
+
+	assert_eq!(access.read_run, Some(fixture.run));
+	assert!(!access.message_delivery_visible(&message).await.unwrap());
+	assert!(!access.recheck_reaches(opened));
+	assert!(access.run_reads_visible(fixture.run).await.unwrap());
+	access.finish(Ok(())).await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
 async fn a_members_own_file_publication_does_not_stop_the_conductors_admission(
 	#[future] database: DatabaseFixture,
 ) {
