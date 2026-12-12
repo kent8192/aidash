@@ -894,8 +894,11 @@ async fn an_ordinary_run_that_is_throttled_waits_in_a_shared_outage(
 // ---- #16 #18 #19: host load -------------------------------------------------
 
 #[rstest::rstest]
+#[case::unschedulable("unschedulable")]
+#[case::budget_after_backoff("budget")]
 #[tokio::test]
 async fn an_item_waiting_for_pod_capacity_halves_the_queue_and_stops_new_starts(
+	#[case] kind: &str,
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
@@ -914,7 +917,7 @@ async fn an_item_waiting_for_pod_capacity_halves_the_queue_and_stops_new_starts(
 		.and_where(Expr::col("id").eq(Expr::value(waiting_run)))
 		.to_string(PostgresQueryBuilder);
 	exec(&s, &pause).await;
-	pod_capacity_wait(&s, waiting_task, "unschedulable").await;
+	pod_capacity_wait(&s, waiting_task, kind).await;
 	evaluate(&s).await;
 	let q = queue(&s).await;
 	assert_eq!(n(&q, "current_concurrency"), 2, "capacity wait halves: {q}");

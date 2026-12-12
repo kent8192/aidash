@@ -67,7 +67,7 @@ impl WaitKind {
 	/// A later placement attempt must not replace this reason: it already says
 	/// why the Task cannot be placed.
 	fn holds(self) -> bool {
-		!matches!(self, Self::Budget | Self::Cluster)
+		!matches!(self, Self::Budget | Self::Cluster | Self::Backoff)
 	}
 }
 
@@ -169,6 +169,17 @@ pub(crate) async fn record(
 				.all_with_executor(&mut **tx)
 				.await
 				.map_err(DbError::from)?;
+			if let Some(wait) = existing
+				.as_ref()
+				.filter(|wait| wait.kind == WaitKind::Backoff)
+				&& pods.iter().any(|pod| {
+					pod.task_id == Some(task) && pod.next_placement_at.is_some_and(|at| at > now)
+				}) {
+				return Ok(CapacityWait {
+					since: wait.since,
+					reason: wait.reason.clone(),
+				});
+			}
 			let named = named_holders(&pods, task);
 			let details = details(tx, &named).await?;
 			let unsaved = TaskLayer::objects()
@@ -418,15 +429,17 @@ fn describe(
 	let budget = settings.capacity();
 	let size = settings.task_capacity.unwrap_or_default();
 	// The budget counts the Pod's starting requests, not its capacity (#1503 D8).
+	let own = pods.iter().find(|pod| pod.task_id == Some(task));
 	let need = PodCapacity {
 		cpu_millis: settings.task_reservation.start_cpu_millis,
 		memory_bytes: settings.task_reservation.start_memory_bytes,
-		storage_bytes: size.storage_bytes,
+		storage_bytes: if own.is_some() { 0 } else { size.storage_bytes },
 	};
-	let used = match pods.iter().find(|pod| pod.task_id == Some(task)) {
-		Some(own) => super::occupied_for_replacement(pods, own, now),
-		None => super::occupied(pods, now),
-	};
+	let used = super::occupied(pods, now);
+	if own.is_some_and(|pod| pod.state == "lost" && super::occupies(pod, now)) {
+		return "The Task is waiting for its lost Pod to retire before reusing its reservation."
+			.into();
+	}
 	let mut holders = Vec::new();
 	for pod in pods {
 		if pod.storage_bytes > 0 && pod.task_id != Some(task) {

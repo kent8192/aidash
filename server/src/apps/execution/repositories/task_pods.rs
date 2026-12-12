@@ -175,18 +175,6 @@ fn occupied(pods: &[TaskPod], now: DateTime<Utc>) -> PodCapacity {
 	used
 }
 
-/// The budget with `pod`'s own reservation removed: re-placing the same Task
-/// replaces that reservation, while its retained volume stays counted.
-fn occupied_for_replacement(pods: &[TaskPod], pod: &TaskPod, now: DateTime<Utc>) -> PodCapacity {
-	let mut used = occupied(pods, now);
-	if occupies(pod, now) {
-		let reserved = reservation(pod);
-		used.cpu_millis = used.cpu_millis.saturating_sub(reserved.cpu_millis);
-		used.memory_bytes = used.memory_bytes.saturating_sub(reserved.memory_bytes);
-	}
-	used
-}
-
 /// The budget a new placement asks for: the start reservation plus the storage
 /// its Task Layer needs.
 fn required(settings: &ExecutionPodSettings, storage_bytes: u64) -> PodCapacity {
@@ -507,6 +495,10 @@ pub(crate) async fn place(
 		)));
 	}
 	if let Some(p) = existing {
+		// Reusing the row would overwrite the old charge before its retirement.
+		if p.state == "lost" && occupies(p, now) {
+			return Ok(None);
+		}
 		if matches!(p.state.as_str(), "lost" | "stopped") {
 			// The retained volume is already in `occupied`; only the Pod's
 			// requests are new.
@@ -514,7 +506,7 @@ pub(crate) async fn place(
 				storage_bytes: 0,
 				..first
 			};
-			if !budget.can_place(occupied_for_replacement(&pods, p, now), start) {
+			if !budget.can_place(occupied(&pods, now), start) {
 				if let Some(mut spare) = pooled.cloned() {
 					spare.state = "draining".into();
 					spare.lease_expires_at = None;
@@ -771,6 +763,9 @@ pub(crate) async fn renew(
 	let current = report.generation == p.generation;
 	let previous = report.generation.checked_add(1) == Some(p.generation)
 		&& matches!(p.state.as_str(), "lost" | "stopped");
+	if current && report.ended == Some(PodEnd::StartupFailed) {
+		p.ready_since = None;
+	}
 	if report.gone {
 		if current && p.lease_expires_at.is_some() {
 			let state = if matches!(report.ended, Some(PodEnd::Stopped)) {
@@ -818,9 +813,6 @@ pub(crate) async fn renew(
 		} else {
 			"lost"
 		};
-		if report.ended == Some(PodEnd::StartupFailed) {
-			p.ready_since = None;
-		}
 		end_incarnation(&mut **tx, &mut p, state).await?;
 		if state == "lost"
 			&& let Some(task) = p.task_id
@@ -1236,6 +1228,31 @@ pub(crate) async fn bound_runner(
 	Ok(runner)
 }
 
+async fn place_for_wipe(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	prior: &TaskPlacement,
+	settings: &mut ExecutionPodSettings,
+	policy: &aidash_domain::scratch::execution_pod::PodCapacityPolicy,
+) -> Result<Option<TaskPlacement>> {
+	let effective = crate::apps::identity::repositories::execution_settings::task_pod_capacity(
+		&mut **tx, tenant, policy,
+	)
+	.await?;
+	settings.task_capacity = Some(effective.capacity);
+	settings.task_reservation = effective.reservation;
+	place(
+		store,
+		tx,
+		tenant,
+		prior.scratch_space_id,
+		prior.fence.task_id,
+		settings,
+	)
+	.await
+}
+
 /// Resume each retained layer through ordinary placement. Receipts let a wipe
 /// progress across more stopped layers than the Space can run at once.
 pub(crate) async fn wipe_thread(
@@ -1295,8 +1312,16 @@ pub(crate) async fn wipe_thread(
 			.control_pool
 			.begin(&TenancyScope::tenant(tenant)?)
 			.await?;
+		let policy = &store
+			.in_process
+			.get()
+			.ok_or_else(|| Error::Conflict("no execution policy".into()))?
+			.config
+			.scratch_policy
+			.task_pods;
+		let mut settings = budget.clone();
 		let Some(binding) =
-			place(store, &mut tx, tenant, space, prior.fence.task_id, budget).await?
+			place_for_wipe(store, &mut tx, tenant, &prior, &mut settings, policy).await?
 		else {
 			// Clearing a deleted Thread is not a tool call: it waits as long as
 			// it takes, and says why (#1384 decision 10).
@@ -1305,7 +1330,7 @@ pub(crate) async fn wipe_thread(
 				tenant,
 				space,
 				prior.fence.task_id,
-				budget,
+				&settings,
 				None,
 				waits::WaitKind::Budget,
 			)
@@ -1318,7 +1343,7 @@ pub(crate) async fn wipe_thread(
 				},
 			));
 		};
-		let mut settings = budget.clone();
+		settings.task_capacity = None;
 		settings.use_task_placement(&binding);
 		tx.commit().await?;
 		let writer = bound_runner(store, tenant, binding).await?;

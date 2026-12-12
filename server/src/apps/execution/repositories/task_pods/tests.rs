@@ -160,6 +160,45 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 		.unwrap()
 	);
 	tx.commit().await.unwrap();
+	{
+		let mut tx = store.control_pool.begin(&scope).await.unwrap();
+		let mut policy = aidash_domain::scratch::execution_pod::PodCapacityPolicy::default();
+		policy.defaults.start_cpu_millis = Some(500);
+		crate::apps::identity::repositories::execution_settings::set(
+			&mut *tx,
+			"acme",
+			serde_json::from_value(serde_json::json!({
+				"expected_revision": 0, "lease_recovery_limit": 5,
+				"task_pod": {"start_memory_bytes": 1073741824, "floor_memory_bytes": 805306368}
+			}))
+			.unwrap(),
+			&policy,
+			"alice",
+		)
+		.await
+		.unwrap();
+		let mut cleanup = ExecutionPodSettings {
+			task_reservation: Default::default(),
+			..settings.clone()
+		};
+		let retained = place_for_wipe(&store, &mut tx, "acme", &a, &mut cleanup, &policy)
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(retained.layer_id, a.layer_id);
+		let reservation = retained.reservation.unwrap();
+		assert_eq!(reservation.start_memory_bytes, 1 << 30);
+		assert_eq!(reservation.floor_memory_bytes, 768 << 20);
+		assert_eq!(reservation.start_cpu_millis, 500);
+		assert_eq!(
+			existing(&mut *tx, space, first_task)
+				.await
+				.unwrap()
+				.reservation,
+			Some(reservation)
+		);
+		tx.rollback().await.unwrap();
+	}
 	let resumed = allocate(first_task).await.unwrap();
 	assert_eq!(resumed.layer_id, a.layer_id);
 	assert_eq!(resumed.fence.task_generation.get(), 2);
@@ -280,15 +319,32 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 			.unwrap()
 			.is_none()
 	);
-	// An eviction can arrive after the lease has already been fenced.
-	report.ended = Some(PodEnd::Lost);
-	report.capacity = Some(PodCapacityReport::Evicted);
-	assert!(!renew(&mut tx, &report, Utc::now()).await.unwrap());
+	let smaller = ExecutionPodSettings {
+		task_reservation: Default::default(),
+		..settings.clone()
+	};
+	let competing = Uuid::new_v4();
 	pod.next_placement_at = Some(Utc::now() - chrono::Duration::seconds(1));
 	TaskPod::objects()
 		.save_with_executor(&mut *tx, &pod)
 		.await
 		.unwrap();
+	assert!(
+		place(&store, &mut tx, "acme", space, first_task, &smaller)
+			.await
+			.unwrap()
+			.is_none()
+	);
+	assert!(
+		place(&store, &mut tx, "acme", space, competing, &smaller)
+			.await
+			.unwrap()
+			.is_none()
+	);
+	// An eviction can arrive after the lease has already been fenced.
+	report.ended = Some(PodEnd::Lost);
+	report.capacity = Some(PodCapacityReport::Evicted);
+	assert!(!renew(&mut tx, &report, Utc::now()).await.unwrap());
 	assert!(
 		place(&store, &mut tx, "acme", space, first_task, &settings)
 			.await
@@ -386,6 +442,66 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 	);
 
 	// The rest of this test uses the previous Stint.
+	tx.rollback().await.unwrap();
+
+	// Another Task can fill the Space during the delay after confirmed retirement.
+	let mut tx = store.control_pool.begin(&scope).await.unwrap();
+	renew(&mut tx, &gone, Utc::now()).await.unwrap();
+	let record = async |tx: &mut crate::database::native::Transaction| {
+		waits::record(
+			tx,
+			"acme",
+			space,
+			first_task,
+			&settings,
+			None,
+			waits::WaitKind::Budget,
+		)
+		.await
+		.unwrap()
+	};
+	assert!(
+		place(&store, &mut tx, "acme", space, first_task, &settings)
+			.await
+			.unwrap()
+			.is_none()
+	);
+	let delay = record(&mut tx).await;
+	assert!(delay.reason.contains("backoff"));
+	assert!(
+		place(&store, &mut tx, "acme", space, competing, &settings)
+			.await
+			.unwrap()
+			.is_some()
+	);
+	let mut retired = TaskPod::objects()
+		.filter(TaskPod::field_id().eq(pod_id))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+	retired.next_placement_at = Some(Utc::now() - chrono::Duration::seconds(1));
+	TaskPod::objects()
+		.save_with_executor(&mut *tx, &retired)
+		.await
+		.unwrap();
+	assert!(
+		place(&store, &mut tx, "acme", space, first_task, &settings)
+			.await
+			.unwrap()
+			.is_none()
+	);
+	let full = record(&mut tx).await;
+	assert_eq!(full.since, delay.since);
+	assert!(full.reason.contains("does not fit"), "{}", full.reason);
+	assert_eq!(
+		crate::database::native::query_scalar::<String>(&wait_kind(first_task))
+			.scalar_one(&mut *tx)
+			.await
+			.unwrap(),
+		"budget"
+	);
 	tx.rollback().await.unwrap();
 
 	let expected: Digest = a.base_manifest.parse().unwrap();
@@ -929,15 +1045,19 @@ fn the_budget_counts_the_start_reservation_and_a_lost_pod_for_six_minutes() {
 }
 
 #[test]
-fn a_replacement_does_not_double_count_its_own_lost_reservation() {
+fn a_smaller_replacement_and_competitor_must_wait_for_lost_capacity() {
 	let now = Utc::now();
-	let mut lost = reservation_pod("lost", 1000, 2 << 30);
+	let mut lost = reservation_pod("lost", 500, 1 << 30);
 	lost.last_active_at = now;
-	let other = reservation_pod("running", 250, 512 << 20);
-	let used = occupied_for_replacement(&[lost.clone(), other], &lost, now);
-	assert_eq!(used.cpu_millis, 250);
-	assert_eq!(used.memory_bytes, 512 << 20);
-	assert_eq!(used.storage_bytes, 2 * (20 << 30));
+	let budget = PodCapacity {
+		cpu_millis: 1000,
+		memory_bytes: 1 << 30,
+		storage_bytes: 40 << 30,
+	};
+	let smaller = reservation(&reservation_pod("running", 250, 512 << 20));
+	let pods = [lost];
+	assert!(!budget.can_place(occupied(&pods, now), smaller));
+	assert!(budget.can_place(occupied(&pods, now + LOST_BUDGET_WINDOW), smaller));
 }
 
 #[test]
