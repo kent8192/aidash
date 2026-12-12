@@ -203,6 +203,8 @@ fn media_reservation_covers_complete_request_growth() {
 		content_parts: vec![],
 		cache_scope: None,
 		cache_breakpoints: false,
+		tool_choice_none: false,
+		in_history_exposure: false,
 		routing_run: None,
 		disable_provider_transforms: false,
 		input_format: Default::default(),
@@ -1030,6 +1032,8 @@ fn only_context_policy_requests_disable_openrouter_transforms(
 		content_parts: vec![],
 		cache_scope: None,
 		cache_breakpoints: false,
+		tool_choice_none: false,
+		in_history_exposure: false,
 		routing_run: None,
 		disable_provider_transforms: opted_in,
 		input_format: Default::default(),
@@ -1169,6 +1173,8 @@ mod cache_salt {
 			content_parts: vec![],
 			cache_scope: None,
 			cache_breakpoints: false,
+			tool_choice_none: false,
+			in_history_exposure: false,
 			routing_run: None,
 			disable_provider_transforms: false,
 			input_format: Default::default(),
@@ -1326,6 +1332,8 @@ mod cache_salt {
 		let provider = upstream.route(Some(keys()), "anthropic/claude-fixture", Some("explicit"));
 		let marked = ModelRequest {
 			cache_breakpoints: true,
+			tool_choice_none: false,
+			in_history_exposure: false,
 			disable_provider_transforms: false,
 			..native(scope("tenant-a", 1))
 		};
@@ -1456,6 +1464,8 @@ mod cache_salt {
 		let mut upstream = Upstream::start().await;
 		let marked = ModelRequest {
 			cache_breakpoints: true,
+			tool_choice_none: false,
+			in_history_exposure: false,
 			disable_provider_transforms: false,
 			..native(scope("tenant-a", 1))
 		};
@@ -1523,6 +1533,8 @@ mod cache_salt {
 		let provider = upstream.route(Some(keys()), "openai/gpt-6.1-terra", Some("explicit"));
 		let marked = ModelRequest {
 			cache_breakpoints: true,
+			tool_choice_none: false,
+			in_history_exposure: false,
 			..native(scope("tenant-a", 1))
 		};
 		// Act
@@ -1659,6 +1671,8 @@ mod cache_salt {
 		let provider = upstream.route(Some(keys()), "anthropic/claude-fixture", Some("explicit"));
 		let marked = ModelRequest {
 			cache_breakpoints: true,
+			tool_choice_none: false,
+			in_history_exposure: false,
 			..native(scope("tenant-a", 1))
 		};
 		let expected_line = keys().line(&scope("tenant-a", 1)).unwrap();

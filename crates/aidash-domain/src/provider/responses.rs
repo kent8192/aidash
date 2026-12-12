@@ -68,7 +68,27 @@ fn build(
 		.as_array()
 		.ok_or_else(|| Error::Invalid("model request has no messages".into()))?;
 	let mut input = Vec::new();
+	// An in-history Run sends its head tools as the first `additional_tools`
+	// item, so the top-level `tools` stays empty and the Request Head never
+	// changes (ADR 0188). The adapter puts the instructions item before it.
+	if request.in_history_exposure && !request.tools.is_empty() {
+		input.push(additional_tools(&request.tools, namespaced));
+	}
 	for message in messages.iter().skip(1) {
+		if request.in_history_exposure
+			&& let Some(entry) = exposure_entry(message)?
+		{
+			if !entry.tools.is_empty() {
+				input.push(additional_tools(&entry.tools, namespaced));
+			}
+			let notices = entry.notice_text();
+			if !notices.is_empty() {
+				input.push(
+					json!({"role":"developer","content":[{"type":"input_text","text":notices}]}),
+				);
+			}
+			continue;
+		}
 		if replay_activity {
 			for item in message["_provider_activity"]
 				.as_array()
@@ -121,26 +141,53 @@ fn build(
 		}
 	}
 	let mut body = json!({"instructions":request.instructions,"input":input});
-	if !request.tools.is_empty() {
-		let tools = request.tools.iter().map(|tool| {
-			json!({"type":"function","name":tool.name,"description":tool.description,"parameters":tool.parameters})
-		}).collect::<Vec<_>>();
-		body["tools"] = if namespaced {
-			json!([{
-				"type":"namespace",
-				"name":TOOL_NAMESPACE,
-				"description":"Tools of this Aidash agent.",
-				"tools":tools,
-			}])
-		} else {
-			json!(tools)
-		};
+	if !request.tools.is_empty() && !request.in_history_exposure {
+		body["tools"] = tool_list(&request.tools, namespaced);
+	}
+	if request.tool_choice_none && (!request.tools.is_empty()) {
+		body["tool_choice"] = json!("none");
 	}
 	crate::tool::provider_tools::append(&mut body, &request.provider_tools);
 	if let Some(format) = &request.response_format {
 		body["text"] = json!({"format":text_format(format)?});
 	}
 	Ok(body)
+}
+
+/// Function tools in the Responses shape, in the Aidash namespace for the
+/// plan route and flat for OpenRouter.
+fn tool_list(specs: &[super::ToolSpec], namespaced: bool) -> Value {
+	let tools = specs.iter().map(|tool| {
+		json!({"type":"function","name":tool.name,"description":tool.description,"parameters":tool.parameters})
+	}).collect::<Vec<_>>();
+	if namespaced {
+		json!([{
+			"type":"namespace",
+			"name":TOOL_NAMESPACE,
+			"description":"Tools of this Aidash agent.",
+			"tools":tools,
+		}])
+	} else {
+		json!(tools)
+	}
+}
+
+/// An `additional_tools` input item, the shape pi-ai's
+/// `openai-codex-responses` sends. A later item adds or redefines tools and
+/// removes none.
+fn additional_tools(specs: &[super::ToolSpec], namespaced: bool) -> Value {
+	json!({"type":"additional_tools","tools":tool_list(specs, namespaced)})
+}
+
+/// The Exposure Entry a rendered chat message carries, if it is one.
+fn exposure_entry(message: &Value) -> Result<Option<crate::exposure::ExposureEntry>> {
+	message
+		.get(crate::projection::native::EXPOSURE_KEY)
+		.map(|entry| {
+			serde_json::from_value(entry.clone())
+				.map_err(|error| Error::Invalid(format!("invalid Exposure Entry: {error}")))
+		})
+		.transpose()
 }
 
 fn content(value: &Value) -> Result<Vec<Value>> {

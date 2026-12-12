@@ -540,3 +540,47 @@ fn stored_models_keep_the_best_known_provider_maximum() {
 		);
 	}
 }
+
+/// Each wire route has its own Exposure Entry switch, and none is on until its
+/// live probe passes (ADR 0188).
+#[rstest::rstest]
+#[case::anthropic_chat(
+	"openrouter",
+	None,
+	"anthropic/claude-haiku-5.5",
+	Some(ExposureRoute::OpenRouterChatAnthropic)
+)]
+#[case::other_chat(
+	"openrouter",
+	None,
+	"openai/gpt-6.1-terra",
+	Some(ExposureRoute::OpenRouterChat)
+)]
+#[case::responses(
+	"openrouter",
+	Some("responses"),
+	"openai/gpt-6.1-terra",
+	Some(ExposureRoute::OpenRouterResponses)
+)]
+#[case::keyless("openai_compatible", None, "anthropic/claude-haiku-5.5", None)]
+fn exposure_routes_are_off_until_probed(
+	#[case] provider: &str,
+	#[case] wire_api: Option<&str>,
+	#[case] model_id: &str,
+	#[case] route: Option<ExposureRoute>,
+) {
+	let mut config = grant_model(provider, provider == "openrouter", None);
+	config.model_id = model_id.into();
+	if wire_api.is_some() {
+		config.wire_api = Some(WireApi::Responses);
+	}
+	assert_eq!(config.exposure_route(), route);
+	assert_eq!(
+		config.supports_in_history_exposure(),
+		route.is_some_and(|route| IN_HISTORY_EXPOSURE_ROUTES.contains(&route))
+	);
+	assert!(
+		IN_HISTORY_EXPOSURE_ROUTES.is_empty(),
+		"no route is enabled before its probe"
+	);
+}

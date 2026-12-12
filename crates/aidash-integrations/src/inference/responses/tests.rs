@@ -2033,3 +2033,98 @@ fn warning_activity_retains_observable_results_and_replays_advisor_identity() {
 			.contains("_provider_activity")
 	);
 }
+
+fn in_history_request() -> ModelRequest {
+	use aidash_domain::exposure::ExposureEntry;
+	let mut request = request();
+	request.in_history_exposure = true;
+	request.context = ModelContext::Native(NativeContext {
+		standalone: false,
+		attachments: vec![],
+		history: vec![
+			NativeMessage::Assistant {
+				text: Some("Loading".into()),
+				tool_calls: vec![],
+				reasoning: None,
+			},
+			NativeMessage::Exposure {
+				entry: ExposureEntry {
+					generation: 0,
+					tools: vec![aidash_domain::provider::ToolSpec {
+						name: "file_search".into(),
+						description: "Search files".into(),
+						parameters: json!({"type":"object"}),
+					}],
+					skills: vec![],
+					withdrawn: vec![],
+					available_again: vec![],
+				},
+			},
+		],
+		volatile: "{}".into(),
+		harness: None,
+	});
+	request
+}
+
+#[test]
+fn plan_in_history_bodies_lead_with_instructions_then_the_head_tools() {
+	let body = request_body(&config(), &in_history_request(), Some("salt\n"), None).unwrap();
+	assert!(body.get("tools").is_none());
+	let input = body["input"].as_array().unwrap();
+	assert_eq!(input[0]["role"], "developer");
+	assert!(
+		input[0]["content"][0]["text"]
+			.as_str()
+			.unwrap()
+			.starts_with("salt\n")
+	);
+	assert_eq!(input[1]["type"], "additional_tools");
+	assert_eq!(input[1]["tools"][0]["tools"][0]["name"], "search");
+	assert_eq!(input[2]["role"], "assistant");
+	assert_eq!(input[3]["type"], "additional_tools");
+	assert_eq!(input[3]["tools"][0]["tools"][0]["name"], "file_search");
+	// The head bytes do not move when a later Entry is appended.
+	let mut earlier = in_history_request();
+	if let ModelContext::Native(native) = &mut earlier.context {
+		native.history.truncate(1);
+	}
+	let before = request_body(&config(), &earlier, Some("salt\n"), None).unwrap();
+	assert_eq!(
+		before["input"].as_array().unwrap()[..3],
+		body["input"].as_array().unwrap()[..3]
+	);
+}
+
+#[test]
+fn openrouter_in_history_bodies_use_flat_tools_and_tool_choice_none() {
+	let mut request = in_history_request();
+	request.tool_choice_none = true;
+	let body = openrouter_request_body(&config(), &request, None, None, vec![], Default::default())
+		.unwrap();
+	assert!(body.get("tools").is_none());
+	assert_eq!(body["tool_choice"], "none");
+	let input = body["input"].as_array().unwrap();
+	assert_eq!(input[1]["type"], "additional_tools");
+	assert_eq!(input[1]["tools"][0]["name"], "search");
+	assert_eq!(input[3]["tools"][0]["name"], "file_search");
+}
+
+#[test]
+fn a_400_naming_additional_tools_is_an_exposure_rejection() {
+	let body = json!({"error":{"message":"Unknown input item type: additional_tools"}});
+	let in_history = in_history_request();
+	let error = super::super::exposure_rejection(400, Some(&body), &in_history).unwrap();
+	assert!(matches!(
+		error,
+		Error::ProviderRejected { status: 400, reason }
+			if reason.starts_with(aidash_domain::exposure::EXPOSURE_ENTRIES_REJECTED)
+	));
+	// Neither a head-rebuild request nor an unrelated 400 or 500 qualifies.
+	assert!(super::super::exposure_rejection(400, Some(&body), &request()).is_none());
+	let other = json!({"error":{"message":"bad temperature"}});
+	assert!(super::super::exposure_rejection(400, Some(&other), &in_history).is_none());
+	assert!(super::super::exposure_rejection(500, Some(&body), &in_history).is_none());
+	let chat = json!({"error":{"message":"tool capability_call has an invalid schema"}});
+	assert!(super::super::exposure_rejection(400, Some(&chat), &in_history).is_some());
+}

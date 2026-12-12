@@ -672,7 +672,7 @@ impl ModelProvider for OpenRouterProvider {
 			metrics::histogram!("aidash_model_response_headers_seconds")
 				.record(started.elapsed().as_secs_f64());
 			if !response.status().is_success() {
-				return Err(model_rejection(response, &self.config).await);
+				return Err(model_rejection(response, &self.config, &request).await);
 			}
 			let result = if streaming {
 				read_stream(response, progress, stall).await
@@ -935,13 +935,44 @@ fn mark_previous_step(messages: &mut [Value]) {
 	}
 }
 
-async fn model_rejection(response: reqwest::Response, config: &ModelConfig) -> Error {
+async fn model_rejection(
+	response: reqwest::Response,
+	config: &ModelConfig,
+	request: &ModelRequest,
+) -> Error {
 	if let Some(backoff) = crate::response::provider_backoff(&response) {
 		return backoff;
 	}
 	let status = response.status().as_u16();
 	let body = crate::response::json::<Value>(response, 16_384).await.ok();
-	rejection(status, body.as_ref(), config)
+	exposure_rejection(status, body.as_ref(), request)
+		.unwrap_or_else(|| rejection(status, body.as_ref(), config))
+}
+
+/// A `400` of an in-history request whose body names the appended tool items
+/// (`additional_tools` on Responses, the `capability_call` dispatcher on Chat)
+/// is a refusal of Exposure Entries. The Harness reads the reason prefix and
+/// lets the Run fall back to head rebuild (ADR 0188). The upstream text never
+/// leaves this function.
+pub(crate) fn exposure_rejection(
+	status: u16,
+	body: Option<&Value>,
+	request: &ModelRequest,
+) -> Option<Error> {
+	if !request.in_history_exposure || !matches!(status, 400 | 422) {
+		return None;
+	}
+	let text = body?.to_string().to_ascii_lowercase();
+	["additional_tools", "capability_call"]
+		.iter()
+		.any(|needle| text.contains(needle))
+		.then(|| Error::ProviderRejected {
+			status,
+			reason: format!(
+				"{}: the provider refused the appended tool definitions",
+				aidash_domain::exposure::EXPOSURE_ENTRIES_REJECTED
+			),
+		})
 }
 
 /// Classifies a non-2xx chat reply. The upstream body is never exposed.

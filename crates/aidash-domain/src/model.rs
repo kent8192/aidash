@@ -119,6 +119,25 @@ pub const EXPLICIT_CACHE_PREFIXES: &[&str] = &["anthropic/", "openai/gpt-5.6", "
 /// every unmarked request, at the same premium. Their requests use explicit mode.
 const EXPLICIT_ONLY_CACHE_PREFIXES: &[&str] = &["openai/gpt-5.6", "openai/gpt-6"];
 
+/// A wire route that could carry Exposure Entries instead of rebuilding the
+/// Request Head (ADR 0188). Each has its own live probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExposureRoute {
+	/// The ChatGPT plan backend, through the Responses API.
+	ChatGptPlan,
+	/// OpenRouter's Responses API.
+	OpenRouterResponses,
+	/// OpenRouter Chat Completions with an `anthropic/` model.
+	OpenRouterChatAnthropic,
+	/// OpenRouter Chat Completions with any other model family.
+	OpenRouterChat,
+}
+
+/// Routes whose live probe confirmed cache reads past the Request Head and
+/// correct calls to appended tools. A route stays off until it is listed; its
+/// Runs then keep rebuilding the head on every Load and Unload.
+pub const IN_HISTORY_EXPOSURE_ROUTES: &[ExposureRoute] = &[];
+
 /// OpenRouter's normalized reasoning levels; omission retains the model default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -455,6 +474,31 @@ impl ModelConfig {
 			return invalid("it cannot accept audio input");
 		}
 		Ok(())
+	}
+
+	/// The Exposure Entry route this model's requests take, if any. A Keyless
+	/// endpoint has none.
+	pub fn exposure_route(&self) -> Option<ExposureRoute> {
+		if self.uses_plan_connection() {
+			return Some(ExposureRoute::ChatGptPlan);
+		}
+		if !self.is_openrouter() {
+			return None;
+		}
+		Some(if self.wire_api == Some(WireApi::Responses) {
+			ExposureRoute::OpenRouterResponses
+		} else if self.model_id.starts_with("anthropic/") {
+			ExposureRoute::OpenRouterChatAnthropic
+		} else {
+			ExposureRoute::OpenRouterChat
+		})
+	}
+
+	/// Whether Runs on this model deliver Load/Unload as Exposure Entries.
+	/// Off for every route until its probe passes (ADR 0188).
+	pub fn supports_in_history_exposure(&self) -> bool {
+		self.exposure_route()
+			.is_some_and(|route| IN_HISTORY_EXPOSURE_ROUTES.contains(&route))
 	}
 
 	/// Whether this route may receive `cache_control` breakpoints. Only an

@@ -398,6 +398,7 @@ fn shape(history: &[NativeMessage]) -> Vec<String> {
 		.iter()
 		.map(|message| match message {
 			NativeMessage::ProviderActivity { .. } => "provider_activity".into(),
+			NativeMessage::Exposure { .. } => "exposure".into(),
 			NativeMessage::Human { .. } => "human".into(),
 			NativeMessage::Data { envelope } => format!("data:{:?}", envelope.source),
 			NativeMessage::Assistant {
@@ -1497,4 +1498,78 @@ fn changed_page_counts_record_a_new_step_state() {
 		})
 		.expect("a step state");
 	assert_eq!(last["thread_pages"]["events"]["total"], json!(3));
+}
+
+fn exposure_entry(generation: u32, name: &str) -> ContextEvent {
+	ContextEvent::ExposureEntry {
+		entry: crate::exposure::ExposureEntry {
+			generation,
+			tools: vec![],
+			skills: vec![],
+			withdrawn: vec![name.into()],
+			available_again: vec![],
+		},
+	}
+}
+
+fn exposure_messages(context: &Context) -> Vec<String> {
+	native_context(context, &json!({}))
+		.history
+		.iter()
+		.filter_map(|message| match message {
+			NativeMessage::Exposure { entry } => Some(entry.withdrawn.join(",")),
+			_ => None,
+		})
+		.collect()
+}
+
+/// An Exposure Entry renders after the tool outputs of its step while its head
+/// is current, and never on a route that rebuilds the head (ADR 0188).
+#[test]
+fn exposure_entries_render_only_for_the_current_head() {
+	let mut run = context(vec![
+		assistant(1, "Loading", &["a"]),
+		tool("a"),
+		exposure_entry(0, "first"),
+		assistant(2, "More", &["b"]),
+		tool("b"),
+		exposure_entry(1, "second"),
+	]);
+	assert!(
+		exposure_messages(&run).is_empty(),
+		"head rebuild renders none"
+	);
+
+	run.exposure.decide_delivery(true, true);
+	run.exposure.head_generation = 1;
+	assert_eq!(
+		exposure_messages(&run),
+		["second"],
+		"a rewrite dropped the first"
+	);
+
+	let history = native_context(&run, &json!({})).history;
+	let kinds = history
+		.iter()
+		.filter(|message| !matches!(message, NativeMessage::StepState { .. }))
+		.map(|message| match message {
+			NativeMessage::Assistant { .. } => "assistant",
+			NativeMessage::Tool { .. } => "tool",
+			NativeMessage::Exposure { .. } => "entry",
+			_ => "other",
+		})
+		.collect::<Vec<_>>();
+	assert_eq!(kinds, ["assistant", "tool", "assistant", "tool", "entry"]);
+	check_model_turns(&history).unwrap();
+	let rendered = NativeMessage::Exposure {
+		entry: crate::exposure::ExposureEntry {
+			generation: 1,
+			tools: vec![],
+			skills: vec![],
+			withdrawn: vec!["x".into()],
+			available_again: vec![],
+		},
+	}
+	.chat();
+	assert_eq!(rendered["role"], "user");
 }

@@ -590,6 +590,8 @@ impl RequestBudget<'_> {
 			cache_scope: Some(scope.clone()),
 			// Set per step by the harness; salted estimates count it either way.
 			cache_breakpoints: false,
+			tool_choice_none: false,
+			in_history_exposure: false,
 			routing_run: None,
 			disable_provider_transforms: false,
 			input_format: self.input_format,
@@ -930,6 +932,13 @@ pub enum ContextEvent {
 	/// compaction removes it.
 	Evidence {
 		items: Vec<EvidenceItem>,
+	},
+	/// What a Load or Unload changed for an in-history Run (ADR 0188),
+	/// recorded where the step that made it ended. It renders only while the
+	/// Request Head it was appended to is current; the Context Journal keeps
+	/// it for good.
+	ExposureEntry {
+		entry: crate::exposure::ExposureEntry,
 	},
 }
 

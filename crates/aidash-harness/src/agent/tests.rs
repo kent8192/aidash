@@ -6390,6 +6390,91 @@ async fn a_load_exposes_its_capability_only_from_the_next_request(mut fixture: F
 	assert!(tool_names(request).contains(&"tool_05"));
 }
 
+/// An in-history Run keeps its Request Head across a Load: the next request
+/// has the same tools and instructions, and the Load arrives as an Exposure
+/// Entry in the history (ADR 0188).
+#[rstest]
+#[tokio::test]
+async fn an_in_history_load_leaves_the_request_head_and_appends_an_entry(mut fixture: Fixture) {
+	// Arrange: the head was installed by an earlier request.
+	deferred_agent(&mut fixture);
+	let catalog = deferred_catalog(&fixture).await;
+	let limits = budgets(&fixture.run);
+	fixture.run.context.exposure.delivery = Some(exposure::ExposureDelivery::InHistory);
+	fixture
+		.run
+		.context
+		.exposure
+		.advance(&limits, &catalog)
+		.unwrap();
+	let head = fixture.run.context.exposure.head.clone().unwrap();
+	let skill = alias_of(
+		&catalog,
+		&exposure::CapabilityIdentity::Registry(reference("skill-a")),
+	);
+	*fixture.backend.0.custom["capability_load"]
+		.outputs
+		.lock()
+		.unwrap() = [
+		load_output(&catalog, &fixture.run, "tool_05"),
+		load_output(&catalog, &fixture.run, &skill),
+	]
+	.into();
+	respond(
+		&mut fixture.run,
+		[("call-0", "tool_05"), ("call-1", skill.as_str())]
+			.iter()
+			.map(|(id, alias)| {
+				call(
+					id,
+					"capability_load",
+					json!({"alias": alias, "digest": "sha256:fixture"}),
+				)
+			})
+			.collect(),
+	);
+	// Act: both loads, the step transition, then the next inference.
+	for _ in 0..4 {
+		advance_sources(&mut fixture).await.unwrap();
+	}
+	// Assert: the head is what it was; the Exposure set has the new capabilities.
+	assert_eq!(fixture.run.context.exposure.head.as_ref(), Some(&head));
+	assert_eq!(fixture.run.context.exposure.loaded.len(), 2);
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	let [request] = requests.as_slice() else {
+		panic!("expected one provider request, got {}", requests.len());
+	};
+	assert!(!tool_names(request).contains(&"tool_05"));
+	assert!(!request.instructions.contains("BODY-skill-a"));
+	let ModelContext::Native(native) = &request.context else {
+		panic!("a Run request is Native");
+	};
+	let entries = native
+		.history
+		.iter()
+		.filter_map(|message| match message {
+			aidash_domain::projection::native::NativeMessage::Exposure { entry } => Some(entry),
+			_ => None,
+		})
+		.collect::<Vec<_>>();
+	let [entry] = entries.as_slice() else {
+		panic!("expected one Exposure Entry");
+	};
+	assert_eq!(
+		entry
+			.tools
+			.iter()
+			.map(|tool| tool.name.as_str())
+			.collect::<Vec<_>>(),
+		["tool_05"]
+	);
+	assert_eq!(entry.skills.len(), 1);
+	assert!(entry.skills[0].text.contains("BODY-skill-a"));
+	let usage = fixture.run.context.usage.clone().unwrap().exposure.unwrap();
+	assert_eq!(usage.delivery, Some(exposure::ExposureDelivery::InHistory));
+	assert!(usage.exposed.iter().any(|(alias, _)| alias == "tool_05"));
+}
+
 #[rstest]
 #[tokio::test]
 async fn loads_change_the_next_request_and_skill_bodies_stay_resident_once(mut fixture: Fixture) {
@@ -7380,6 +7465,8 @@ async fn catch_up_steps_carry_no_breakpoints() {
 		catch_up.estimated_total_tokens(),
 		ModelRequest {
 			cache_breakpoints: true,
+			tool_choice_none: false,
+			in_history_exposure: false,
 			..catch_up.clone()
 		}
 		.estimated_total_tokens()
