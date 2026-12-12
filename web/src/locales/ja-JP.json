@@ -1582,6 +1582,7 @@
   "playbookTask": "Task",
   "playbookTaskId": "Task ID",
   "playbookDeliverable": "成果物",
+  "playbookByproducts": "必須成果物",
   "playbookCompletionCriteria": "完了条件",
   "playbookParent": "親 Task",
   "playbookParentNone": "なし（ルート Task の下）",

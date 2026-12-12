@@ -135,20 +135,8 @@ async fn prepared(
 					"a Playbook takes its dependencies from the Agents its seats recommend".into(),
 				));
 			}
-			playbooks::prepare(
-				scope,
-				&stored,
-				input.document_digest.as_deref(),
-				confirmation,
-				node,
-			)
-			.await?
+			playbooks::prepare(scope, &stored, None, playbooks::Confirmation::Preview, node).await?
 		} else {
-			if input.document_digest.is_some() {
-				return Err(Error::Invalid(
-					"only a Playbook publishes a document digest".into(),
-				));
-			}
 			definitions::publication_graph(scope, &stored, &input.dependencies, node).await?
 		};
 		// The Tenant Secret the tool names is a slot its installer fills (ADR 0051).
@@ -157,6 +145,13 @@ async fn prepared(
 			.collect();
 		(stored.clone(), secrets, BTreeSet::new(), deps)
 	};
+	if entity.kind == aidash_domain::playbook::KIND {
+		playbooks::confirm(&entity, input.document_digest.as_deref(), confirmation)?;
+	} else if input.document_digest.is_some() {
+		return Err(Error::Invalid(
+			"only a Playbook publishes a document digest".into(),
+		));
+	}
 	if !matches!(
 		entity.kind.as_str(),
 		"agent" | "tool" | "skill" | "bundle" | "memory" | "source" | "external_service"
@@ -401,16 +396,16 @@ pub async fn preview(
 		Ok(version) => {
 			// A Playbook preview names the document it would publish, which the
 			// publisher confirms when publishing it.
-			let document_digest = if version.kind == aidash_domain::playbook::KIND {
-				Some(playbooks::document_digest(
-					&manifest(&version)?.entity.config,
-				))
+			let document = if version.kind == aidash_domain::playbook::KIND {
+				Some(manifest(&version)?.entity.config)
 			} else {
 				None
 			};
+			let document_digest = document.as_ref().map(playbooks::document_digest);
 			Ok(aidash_domain::marketplace::PublicationPreview {
 				allowed: true,
 				version: Some(version.version),
+				document,
 				document_digest,
 			})
 		}
@@ -418,6 +413,7 @@ pub async fn preview(
 			allowed: false,
 			version: None,
 			document_digest: None,
+			document: None,
 		}),
 		Err(e) => Err(e),
 	}

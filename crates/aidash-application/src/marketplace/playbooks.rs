@@ -179,6 +179,19 @@ pub async fn seat_dependencies(
 	Ok(references)
 }
 
+pub(super) fn confirm(
+	entry: &Entry,
+	shown: Option<&str>,
+	confirmation: Confirmation,
+) -> Result<Playbook> {
+	if confirmation == Confirmation::Required && shown.is_none() {
+		return Err(Error::Invalid(
+			"publishing a Playbook needs the digest of the document that was shown".into(),
+		));
+	}
+	document(entry, shown)
+}
+
 /// Check a Playbook publication and resolve the package's dependencies.
 ///
 /// A seat's Agent that is itself a Listing becomes a dependency, recorded at
@@ -197,12 +210,7 @@ pub(crate) async fn prepare(
 			"only a Playbook publishes a document digest".into(),
 		));
 	}
-	if confirmation == Confirmation::Required && shown.is_none() {
-		return Err(Error::Invalid(
-			"publishing a Playbook needs the digest of the document that was shown".into(),
-		));
-	}
-	let playbook = document(entry, shown)?;
+	let playbook = confirm(entry, shown, confirmation)?;
 	if !playbook.violations().is_empty() {
 		// The document rules already refuse it. Check 4 still runs; check 6
 		// needs a Registry read of a document that is refused anyway, so its

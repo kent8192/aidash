@@ -162,6 +162,12 @@ export function PlaybookReading({
                   label={t("playbookCompletionCriteria")}
                   value={task.completion_criteria}
                 />
+                {task.required_byproducts?.length ? (
+                  <Field
+                    label={t("playbookByproducts")}
+                    value={task.required_byproducts.join("\n")}
+                  />
+                ) : null}
                 <Field label={t("playbookParent")} value={task.parent ?? ""} />
               </dl>
               <section className="grid gap-1">
@@ -220,6 +226,14 @@ export function PlaybookReading({
                       .join(", ")}
                   />
                 </dl>
+              )}
+              {topology && (
+                <details>
+                  <summary>{t("topStructure")} · JSON</summary>
+                  <pre className="whitespace-pre-wrap break-all text-xs">
+                    {JSON.stringify(topology, null, 2)}
+                  </pre>
+                </details>
               )}
               {drawable && <TopologyPicture doc={drawable} />}
             </article>

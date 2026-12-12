@@ -94,6 +94,9 @@ pub struct PublicationPreview {
 	/// document is refused (contract section 6). Absent for every other kind.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub document_digest: Option<String>,
+	/// Exact Playbook config in the outgoing manifest.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub document: Option<Value>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]

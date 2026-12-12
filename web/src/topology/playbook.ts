@@ -675,6 +675,20 @@ export function readPlaybookUpload(source: string): PlaybookUpload {
   };
 }
 
+/** A review can authorize only the complete document the host supplied. */
+export function reviewDocument(value: unknown): Playbook | null {
+  if (
+    !record(value) ||
+    !Array.isArray(value.tasks) ||
+    invalidUploadPath(value.tasks)
+  )
+    return null;
+  const doc = editablePlaybook(value);
+  if (!doc || playbookViolations(doc, bytes(JSON.stringify(value))).length)
+    return null;
+  return value as Playbook;
+}
+
 /** Read one Playbook file, including the Agents the Registry lacks. */
 export function readPlaybookFile(
   source: string,

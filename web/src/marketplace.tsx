@@ -62,6 +62,7 @@ import { PlaybookReading } from "./topology/playbook-view";
 import {
   chars,
   editablePlaybook,
+  reviewDocument,
   recommendedAgents,
   violationsFromError,
   type Violation,
@@ -388,10 +389,10 @@ export function ScopedMarketplace({
       ? templateOf(view.manifest)
       : undefined;
   const recalled = view?.recall;
-  const publicationPlaybook =
-    chosenSource && String(chosenSource.kind) === "playbook"
-      ? editablePlaybook(chosenSource.config)
-      : null;
+  const publishingPlaybook = chosenSource?.kind === "playbook";
+  const publicationPlaybook = publishingPlaybook
+    ? reviewDocument(canPublish.data?.document)
+    : null;
   const publicationRecommendations = publicationPlaybook
     ? recommendedAgents(publicationPlaybook)
     : [];
@@ -842,16 +843,18 @@ export function ScopedMarketplace({
                     {copy[state]}
                   </StateBadge>
                   <div className="flex flex-wrap gap-2">
-                    {approves && state !== "active" && (
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        disabled={busy}
-                        onClick={() => void activate(item, true)}
-                      >
-                        {copy.approve}
-                      </Button>
-                    )}
+                    {approves &&
+                      item.entry.kind !== "playbook" &&
+                      state !== "active" && (
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          disabled={busy}
+                          onClick={() => void activate(item, true)}
+                        >
+                          {copy.approve}
+                        </Button>
+                      )}
                     {approves && item.approved && (
                       <Button
                         variant="ghost"
@@ -1077,7 +1080,9 @@ export function ScopedMarketplace({
                     !packageId ||
                     !author ||
                     Boolean(
-                      publicationPlaybook && !canPublish.data.document_digest,
+                      publishingPlaybook &&
+                        (!publicationPlaybook ||
+                          !canPublish.data.document_digest),
                     )
                   }
                   onClick={() =>

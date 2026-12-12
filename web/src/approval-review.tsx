@@ -1,4 +1,5 @@
-import { PlaybookPreview } from "./topology/playbook-view";
+import { reviewDocument } from "./topology/playbook";
+import { PlaybookReading } from "./topology/playbook-view";
 import { registryGet } from "./generated/aidash";
 import {
   CatalogCarryOptions,
@@ -316,6 +317,17 @@ export function ApprovalReviewPanel({
             .map(itemKey)
             .filter((key) => !selected.includes(key)),
         ];
+  const documents = new Map(
+    current?.items
+      .filter((item) => item.kind === "playbook")
+      .map((item) => [
+        itemKey(item),
+        item.digest && reviewDocument(item.playbook),
+      ]),
+  );
+  const missingText = chosen.some(
+    (key) => documents.has(key) && !documents.get(key),
+  );
   const request = requestId
     ? mine.data?.requests.find((value) => value.id === requestId)
     : current
@@ -336,7 +348,7 @@ export function ApprovalReviewPanel({
     return refreshed.data?.ready;
   };
   const submit = async () => {
-    if (busy || !current) return;
+    if (busy || !current || missingText) return;
     setBusy(true);
     setMessage("");
     setStale(false);
@@ -559,6 +571,7 @@ export function ApprovalReviewPanel({
             previous_version?: string | null;
             consent_changes?: string[];
           };
+          const document = documents.get(key);
           const checked = selected.includes(key);
           const spreading = chosen.includes(key) && spreads(item);
           const restriction =
@@ -580,8 +593,8 @@ export function ApprovalReviewPanel({
               <div className="flex min-w-0 flex-wrap items-center gap-2">
                 {actionable ? (
                   <Check
-                    checked={checked}
-                    disabled={busy}
+                    checked={checked && (!documents.has(key) || !!document)}
+                    disabled={busy || (documents.has(key) && !document)}
                     onChange={(event) => choose(key, event.target.checked)}
                   >
                     <span className="font-medium text-foreground">
@@ -593,9 +606,15 @@ export function ApprovalReviewPanel({
                     {local(item.name) || item.reference.id}
                   </span>
                 )}
-                {item.kind === "playbook" && (
-                  <PlaybookPreview reference={item.reference} />
-                )}
+                {item.kind === "playbook" &&
+                  (document ? (
+                    <PlaybookReading
+                      playbook={document}
+                      name={local(item.name)}
+                    />
+                  ) : (
+                    <Alert>{t("approvalReviewUnavailable")}</Alert>
+                  ))}
                 {item.kind === "agent" && <AgentTaskModelNote item={item} />}
                 <Badge value={item.kind} tone="neutral" />
                 <span className="font-mono text-[11px] text-muted-foreground">
@@ -763,6 +782,7 @@ export function ApprovalReviewPanel({
             size="sm"
             disabled={
               busy ||
+              missingText ||
               selected.length === 0 ||
               current.items.some(
                 (item) =>
