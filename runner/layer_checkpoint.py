@@ -113,17 +113,36 @@ def archive(root, output, *, allow_uninitialized=False):
             finally:
                 os.close(child)
 
+    def uninitialized(parent):
+        # Pod startup can create empty mount points before it creates upper.
+        before = version(os.fstat(parent))
+        entries = set(os.listdir(parent))
+        if root.name in entries:
+            return False
+        entries -= {'lost+found', '.space-reserve'}
+        if not entries <= {
+            'operation-output', 'operations', 'image-root', 'scratch'
+        }:
+            return False
+        for name in entries:
+            child = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            try:
+                observed[name] = version(os.fstat(child))
+                if os.listdir(child):
+                    return False
+            finally:
+                os.close(child)
+        for name in entries:
+            verify(parent, name, name)
+        return version(os.fstat(parent)) == before
+
     root = Path(root)
     parent = os.open(root.parent, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        if allow_uninitialized:
-            entries = set(os.listdir(parent))
-            if root.name not in entries and entries <= {'lost+found', '.space-reserve'}:
-                # A failed first startup can stop before the upper exists. An
-                # initialized layer has other state and must still have an upper.
-                with tarfile.open(fileobj=output, mode='w|', format=tarfile.PAX_FORMAT):
-                    pass
-                return
+        if allow_uninitialized and uninitialized(parent):
+            with tarfile.open(fileobj=output, mode='w|', format=tarfile.PAX_FORMAT):
+                pass
+            return
         with tarfile.open(fileobj=output, mode='w|', format=tarfile.PAX_FORMAT) as tar:
             visit(tar, parent, root.name, '.')
         # Every recorded inode version must span the instant between the two walks.

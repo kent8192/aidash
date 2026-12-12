@@ -693,6 +693,34 @@ class TaskPodTests(TestCase):
         with self.assertRaises(FileNotFoundError):
             archive(upper, io.BytesIO(), allow_uninitialized=True)
 
+    def test_checkpoint_accepts_only_empty_startup_directories_before_upper(self):
+        import tarfile
+        from layer_checkpoint import archive
+
+        upper = self.root / 'upper'
+        (self.root / 'lost+found').mkdir()
+        (self.root / '.space-reserve').touch()
+        for name in ('operation-output', 'operations', 'image-root', 'scratch'):
+            (self.root / name).mkdir()
+        with self.assertRaises(FileNotFoundError):
+            archive(upper, io.BytesIO())
+
+        data = io.BytesIO()
+        archive(upper, data, allow_uninitialized=True)
+        data.seek(0)
+        with tarfile.open(fileobj=data) as tar:
+            self.assertEqual(tar.getmembers(), [])
+
+        scratch = self.root / 'scratch'
+        (scratch / 'data').touch()
+        with self.assertRaises(FileNotFoundError):
+            archive(upper, io.BytesIO(), allow_uninitialized=True)
+        (scratch / 'data').unlink()
+        scratch.rmdir()
+        scratch.symlink_to('operations')
+        with self.assertRaises(OSError):
+            archive(upper, io.BytesIO(), allow_uninitialized=True)
+
     def test_delta_preserves_file_modes_links_and_extended_attributes(self):
         import os
         import tarfile
