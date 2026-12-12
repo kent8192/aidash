@@ -2236,6 +2236,53 @@ async fn file_read_tool(run: &Run) -> (ToolContract, Option<ConcurrentCall>) {
 	(read.contract(), read.concurrent_call(&input))
 }
 
+#[rstest::rstest]
+#[case::drive_reader(true)]
+#[case::older_reader(false)]
+#[tokio::test]
+async fn pinned_drive_reader_distinguishes_read_and_search_scope(#[case] drive: bool) {
+	let mut catalog = Catalog::new();
+	let mut schema = json!({"type":"object","properties":{
+		"scope":{"type":["string","null"]}, "path":{"type":["string","null"]}
+	}});
+	if drive {
+		schema["properties"]["drive"] = json!({"type":["object","null"]});
+	}
+	for name in ["file_read", "file_search"] {
+		catalog
+			.entries
+			.get_mut(&QualifiedRef::builtin(NODE, name))
+			.unwrap()
+			.schema = schema.clone();
+	}
+	let saved = snapshot(&mut catalog, &agent_config(), false)
+		.await
+		.unwrap();
+	let run = snapshot_run(saved);
+	let providers = Arc::new(CurrentProviders);
+	let resolver = execution::PinnedResolver {
+		providers: providers.clone(),
+		authority: providers,
+		sessions: None,
+	};
+	let tools = resolver.tools(&run).await.unwrap();
+	let read = tools["file_read"].specification();
+	let search = tools["file_search"].specification();
+	assert_eq!(read.description.contains("scope = null"), drive);
+	assert!(!search.description.contains("scope = null"));
+	assert_eq!(read.parameters["properties"], schema["properties"]);
+	if drive {
+		let input = json!({"drive":{"node":"books","path":"volume.pdf"},"scope":null});
+		assert_eq!(
+			tools["file_read"]
+				.invoke(&run, input.clone(), "read-drive")
+				.await
+				.unwrap(),
+			input
+		);
+	}
+}
+
 #[tokio::test]
 async fn current_file_read_pin_is_shared_read() {
 	// Arrange: a Run admitted after file_read declared SharedRead.
