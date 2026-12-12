@@ -741,7 +741,7 @@ async fn agent_call(
 		"node_delete" => {
 			let input: tool::Delete =
 				serde_json::from_value(input).map_err(|e| Error::Invalid(e.to_string()))?;
-			let name = domain::NodeName::parse(&input.node)?;
+			let name = f.store.deployment.parse_tool_node(&input.node)?;
 			if name == run.node {
 				return Err(Error::Invalid(
 					"a Run cannot delete the Node it runs on".into(),

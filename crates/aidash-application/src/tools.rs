@@ -1083,6 +1083,10 @@ impl Builtin {
 			}
 			"memory_repl" | "memory_semantic_search" => {
 				use crate::memory::SourceQueryMode;
+				if let Some(Value::String(node)) = input.get_mut("node") {
+					let deployment = ctx.operations.deployment();
+					*node = deployment.parse_tool_node(node)?.into_string();
+				}
 				let (query, mode) = if self.name == "memory_repl" {
 					let input: MemoryReplInput = parse_memory_arguments(&self.schema, &input)?;
 					(input.query()?, SourceQueryMode::Lookup)
@@ -1120,11 +1124,19 @@ impl Builtin {
 				Ok(json!({"human_request_id":request.id}))
 			}
 			"setting_request" => {
-				use aidash_domain::setting_requests::{Form, KIND, is_tenant_configurator};
+				use aidash_domain::setting_requests::{Form, KIND, Purge, is_tenant_configurator};
 				if !is_tenant_configurator(&ctx.run.agent_id) {
 					return Err(Error::Forbidden);
 				}
-				let form: Form = serde_json::from_value(input)?;
+				let mut form: Form = serde_json::from_value(input)?;
+				if let Form::Purge {
+					target: Purge::Node { node },
+					..
+				} = &mut form
+				{
+					let deployment = ctx.operations.deployment();
+					*node = deployment.parse_tool_node(node)?.into_string();
+				}
 				form.validate()?;
 				let request = ctx
 					.operations

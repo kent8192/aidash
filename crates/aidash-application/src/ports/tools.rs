@@ -254,6 +254,9 @@ pub trait PluginInputs: Send + Sync {
 /// Memory and task operations must retain their policy locks and durable writes.
 #[async_trait]
 pub trait ToolOperations: Send + Sync {
+	/// The Deployment executing the tool, which may differ from the Run's Home.
+	fn deployment(&self) -> aidash_domain::nodes::DeploymentId;
+
 	/// Execute one cell in this Run's isolated Journal Query session.
 	async fn journal_query(
 		&self,

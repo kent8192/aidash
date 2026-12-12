@@ -27,6 +27,10 @@ impl Operations {
 }
 #[async_trait]
 impl ToolOperations for Operations {
+	fn deployment(&self) -> aidash_domain::nodes::DeploymentId {
+		"aidash://fixture".parse().unwrap()
+	}
+
 	async fn journal_query(
 		&self,
 		code: &str,
@@ -220,6 +224,15 @@ impl ToolOperations for Operations {
 		self.record("memory.recall");
 		Err(Error::SemanticUnavailable)
 	}
+	async fn memory_query(
+		&self,
+		_key: &str,
+		query: &aidash_domain::memory::SourceQuery,
+		_mode: crate::memory::SourceQueryMode,
+	) -> Result<Value> {
+		self.record("memory.query");
+		Ok(json!(query))
+	}
 	async fn human_request(&self, kind: &str, prompt: &str, key: &str) -> Result<HumanRequest> {
 		self.record("human.request");
 		self.inputs.lock().unwrap().push((
@@ -350,6 +363,36 @@ async fn builtin_memory_failures_are_tool_data(mut fixture: Fixture) {
 		.await
 		.unwrap();
 	assert_eq!(result["error"]["kind"], "memory_unavailable");
+}
+
+#[rstest]
+#[case("memory_repl", json!({"code":"list()", "max_tokens":100}))]
+#[case("memory_semantic_search", json!({"text":"question", "max_tokens":100}))]
+#[tokio::test]
+async fn memory_queries_resolve_nodes_on_the_executing_deployment(
+	mut fixture: Fixture,
+	#[case] tool: &str,
+	#[case] mut input: Value,
+) {
+	fixture.run.home_node = "aidash://other/silent-owl-0civ1vjb".into();
+	let ctx = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+	input["node"] = json!(fixture.run.home_node);
+	let error = builtins()[tool]
+		.invoke(&ctx, input.clone(), "foreign")
+		.await
+		.unwrap_err();
+	assert!(
+		error
+			.to_string()
+			.contains("only use Nodes of this Deployment")
+	);
+	assert!(fixture.operations.calls.lock().unwrap().is_empty());
+	input["node"] = json!("aidash://fixture/silent-owl-0civ1vjb");
+	let query = builtins()[tool].invoke(&ctx, input, "local").await.unwrap();
+	assert_eq!(query["node"], "silent-owl-0civ1vjb");
 }
 
 #[rstest]
@@ -1740,7 +1783,14 @@ async fn setting_request_only_admits_valid_forms_from_the_configurator(mut fixtu
 	assert!(fixture.operations.calls.lock().unwrap().is_empty());
 	let result = builtin.invoke(&ctx, form.clone(), "form").await.unwrap();
 	assert!(result["human_request_id"].is_string());
+	let purge = json!({"kind":"purge","label":"Purge Node",
+		"target":{"type":"node","node":"aidash://fixture/silent-owl-0civ1vjb"}});
+	builtin.invoke(&ctx, purge, "purge").await.unwrap();
 	let inputs = fixture.operations.inputs.lock().unwrap();
+	assert_eq!(
+		inputs[1].1["prompt"]["target"]["node"],
+		"silent-owl-0civ1vjb"
+	);
 	assert_eq!(inputs[0].1["kind"], "SETTING_REQUEST");
 	assert_eq!(inputs[0].1["prompt"], form);
 }
