@@ -4,6 +4,8 @@ use common::upstream_fixtures;
 use futures_util::{FutureExt, future::BoxFuture};
 use http::Method;
 use upstream_fixtures::{async_upstream, reply};
+#[path = "../../execution/tests/support/catalog_wait.rs"]
+mod catalog_wait;
 #[path = "../../execution/tests/support/fixtures.rs"]
 mod common;
 #[path = "execution_authorization/issue_781_measure.rs"]
@@ -1327,12 +1329,11 @@ async fn child_execution_retains_parent_authority_and_supports_credential_rotati
 			Ok::<_, aidash_server::Error>(())
 		}
 	});
-	wait_for_delegation_lock(
-		&f.store.pool,
-		Expr::col("application_name").eq(schema.as_str()),
-		"authorization_catalog",
-	)
-	.await;
+	let holder = aidash_server::database::native::query_scalar(&catalog_wait::pid_query())
+		.scalar_one(&mut *approval)
+		.await
+		.unwrap();
+	catalog_wait::wait(f.store.pool.fixture_driver(), holder).await;
 	let mut writer = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	let writer_pid: i32 = aidash_server::database::native::query_scalar(
 		&reinhardt::query::Query::select()

@@ -1,6 +1,8 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
 use futures_util::FutureExt;
+#[path = "../../execution/tests/support/catalog_wait.rs"]
+mod catalog_wait;
 #[path = "../../execution/tests/support/fixtures.rs"]
 mod common;
 use aidash_server::{
@@ -2366,18 +2368,17 @@ async fn live_dependency_and_consent_leases_order_installation_with_revocation(
 		tokio::spawn(
 			async move { install(&app2, &c2, &package2, &install_input(&package2)).await },
 		);
-	wait_for_lock(
-		&f,
-		&schema,
-		if installation_wins {
-			"%71003201%"
-		} else if boundary == "consent" {
-			"%74003201%"
-		} else {
-			"%authorization_catalog%"
-		},
-	)
-	.await;
+	if installation_wins {
+		wait_for_lock(&f, &schema, "%71003201%").await;
+	} else if boundary == "consent" {
+		wait_for_lock(&f, &schema, "%74003201%").await;
+	} else {
+		let holder = sqlx::query_scalar(&catalog_wait::pid_query())
+			.fetch_one(&mut *barrier)
+			.await
+			.unwrap();
+		catalog_wait::wait(f.store.pool.fixture_driver(), holder).await;
+	}
 	let revoking = if installation_wins {
 		let (app2, a2, f2) = (app.clone(), a.clone(), f.clone());
 		let dependency = boundary == "dependency";
