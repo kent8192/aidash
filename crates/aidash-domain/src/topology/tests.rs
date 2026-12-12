@@ -618,3 +618,131 @@ fn concurrent_handoffs_to_one_node_keep_their_own_returns() {
 		}]
 	);
 }
+
+fn queued(item: Value) -> Value {
+	json!({"participants":[agent("ocr")],
+		"shape":{"parallel":{"queue":"books","body":{"one":"ocr","why":"standard"}},"why":"standard"},
+		"threads":[],"entry_points":["ocr"],"exit_points":["ocr"],"why_entry_exit":"standard",
+		"load_balancing":[{"queue":"books","why":"standard","completion_criteria":"standard",
+			"source":{"items":[item]}}]})
+}
+
+#[test]
+fn malformed_queue_items_name_the_unknown_and_missing_fields() {
+	let item = "/load_balancing/0/source/items/0";
+	let e = errors(&queued(
+		json!({"item_id":"growth","payload":"2oku-to-10oku v1"}),
+	));
+	has(&e, Rule::Form, "unknown_field", &format!("{item}/payload"));
+	has(
+		&e,
+		Rule::Form,
+		"missing_field",
+		&format!("{item}/instruction"),
+	);
+	assert!(!e.iter().any(|v| v.code == "document_variant"), "{e:#?}");
+	let e = errors(&queued(json!({"id":"growth","payload":"2oku-to-10oku v1"})));
+	has(&e, Rule::Form, "unknown_field", &format!("{item}/id"));
+	has(&e, Rule::Form, "missing_field", &format!("{item}/item_id"));
+	has(
+		&e,
+		Rule::Form,
+		"missing_field",
+		&format!("{item}/instruction"),
+	);
+	for ok in [
+		json!("2oku-to-10oku v1"),
+		json!({"item_id":"growth","instruction":"Transcribe it."}),
+	] {
+		decode(&queued(ok).to_string()).unwrap();
+	}
+}
+
+#[test]
+fn task_plans_name_the_fields_of_their_malformed_topologies() {
+	let plan = json!({"tasks":[{"id":"t","deliverable":"d","completion_criteria":"c","dependencies":[],
+		"topology":queued(json!({"item_id":"growth","payload":"2oku-to-10oku v1"}))}]});
+	let e = task_plan::decode(&plan.to_string()).unwrap_err();
+	let item = "/tasks/0/topology/load_balancing/0/source/items/0";
+	has(&e, Rule::Form, "unknown_field", &format!("{item}/payload"));
+	has(
+		&e,
+		Rule::Form,
+		"missing_field",
+		&format!("{item}/instruction"),
+	);
+	let e = task_plan::decode(r#"{"tasks":[{"id":"t"}]"#).unwrap_err();
+	has(&e, Rule::Form, "task_plan_document", "");
+}
+
+#[test]
+fn unknown_fields_list_what_the_object_accepts() {
+	let e = errors(&queued(
+		json!({"item_id":"growth","payload":"x","instruction":"y"}),
+	));
+	let message = e
+		.iter()
+		.find(|v| v.code == "unknown_field")
+		.map(|v| v.message.as_str())
+		.unwrap();
+	assert_eq!(
+		message,
+		"Remove the unrecognised field \"payload\". This object accepts: item_id, instruction, completion_criteria, inputs."
+	);
+	let e = errors(
+		&json!({"participants":[agent("a")],"threads":[],"shape":{"one":"a","why":"standard"},
+		"entry_points":["a"],"exit_points":["a"],"why_entry_exit":"standard","extra":1}),
+	);
+	let message = e.iter().find(|v| v.code == "unknown_field").unwrap();
+	assert_eq!(message.path, "/extra");
+	assert!(
+		message.message.contains("accepts: ") && message.message.contains("participants"),
+		"{message:#?}"
+	);
+}
+
+#[test]
+fn task_plans_name_missing_and_unknown_fields_outside_the_topology() {
+	let e = task_plan::decode(r#"{"tasks":[{"id":"t","completion_criteria":"c","extra":1}]}"#)
+		.unwrap_err();
+	has(&e, Rule::Form, "missing_field", "/tasks/0/deliverable");
+	has(&e, Rule::Form, "unknown_field", "/tasks/0/extra");
+	let e = task_plan::decode(r#"{"tasks":[],"extra":1}"#).unwrap_err();
+	has(&e, Rule::Form, "unknown_field", "/extra");
+	// serde's own message remains when the schema finds nothing to name.
+	let e = task_plan::decode(
+		r#"{"tasks":[{"id":"t","deliverable":"d","completion_criteria":"c","approvals":["nope"]}]}"#,
+	)
+	.unwrap_err();
+	has(&e, Rule::Form, "task_plan_document", "");
+}
+
+#[test]
+fn the_derived_schemas_accept_what_serde_accepts() {
+	let plan = json!({"tasks":[{"id":"t","deliverable":"d","completion_criteria":"c",
+		"topology":queued(json!("one")),"dependencies":[{"producer":"p","result":"r","confirmed_by":"conductor"}]}]});
+	let change = json!({"revision":0,"operations":[
+		{"operation":"append","task":plan["tasks"][0]},
+		{"operation":"stop","id":"t","reason":"r"}]});
+	for (schema, document, ok) in [
+		(schema(), queued(json!("one")), true),
+		(task_plan::schema(), plan.clone(), true),
+		(task_plan::change_schema(), change.clone(), true),
+		(
+			task_plan::change_schema(),
+			json!({"revision":0,"operations":[{"operation":"stop","id":"t","reason":"r","x":1}]}),
+			false,
+		),
+	] {
+		let validator = jsonschema::validator_for(schema).unwrap();
+		assert_eq!(validator.is_valid(&document), ok, "{document}");
+	}
+	task_plan::decode(&plan.to_string()).unwrap();
+	serde_json::from_value::<task_plan::Change>(change).unwrap();
+	assert!(
+		serde_json::from_str::<task_plan::Change>(
+			r#"{"revision":0,"operations":[{"operation":"stop","id":"t","reason":"r","x":1}]}"#
+		)
+		.is_err()
+	);
+}

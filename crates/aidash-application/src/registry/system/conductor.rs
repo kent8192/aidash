@@ -92,6 +92,9 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 	let mut plan_tools: &[&str] = &[];
 	if aidash_domain::tool::conductor::is_intake_version(version) {
 		exposure = ExposurePolicy::Deferred(aidash_domain::exposure::DeferredBudgets {
+			// Keep the schema-bearing tools eager and leave room for a
+			// discoverable tool beside the Conductor's initial tool set.
+			schema_bytes: 54_000,
 			skill_bytes: 50_000,
 			..Default::default()
 		});
@@ -142,14 +145,31 @@ mod tests {
 	use super::*;
 	use aidash_domain::tool::conductor::PREVIOUS_VERSION;
 
+	/// The inline JSON that follows `marker` in the current guide, up to its closing backtick.
+	fn guide_example(marker: &str) -> &'static str {
+		let guide = include_str!("conducting-guide-0.1.4.txt");
+		let start = guide.find(marker).expect("the guide shows this example") + marker.len();
+		let rest = &guide[start..];
+		&rest[..rest.find('`').expect("the example ends with a backtick")]
+	}
+
+	#[test]
+	fn the_guide_examples_parse_as_the_documents_they_show() {
+		let change = guide_example("in an `operation` field: `");
+		serde_json::from_str::<aidash_domain::topology::task_plan::Change>(change).unwrap();
+		let source = guide_example("For example: `\"source\": ");
+		serde_json::from_str::<aidash_domain::topology::QueueSource>(source).unwrap();
+	}
+
 	#[test]
 	fn the_intake_version_keeps_its_guide_and_original_goal_proposal_binding() {
 		let [current_guide, current] = definitions("aidash://test").unwrap();
 		let [intake_guide, mut intake] =
 			definitions_for_version("aidash://test", INTAKE_VERSION).unwrap();
+		// The intake guide includes the Work Queue item form from #1484.
 		assert_eq!(
 			aidash_domain::registry::rules::digest(&json!(intake_guide)),
-			"sha256:404ed78cba4cf164a694e48c26c190a4cd05c54119661ad15a2a4cc0e3f41b06"
+			"sha256:8f1b684871a0894cba6c7e7faa20356e0720c4e0baa28dac75526096b3d914df"
 		);
 		assert_ne!(
 			intake_guide.config["instructions"],
@@ -321,6 +341,7 @@ mod tests {
 			Some(include_str!("conducting-guide-0.1.5.txt"))
 		);
 		let instructions = current.config["instructions"].as_str().unwrap();
+		assert!(instructions.contains("`source.manifest_path`"));
 		assert!(instructions.contains(concat!(
 			"Size each item so one Participant can finish it in one Run of about 30 tool calls ",
 			"of real work, such as 30 pages when reading page by page"

@@ -1,9 +1,9 @@
-//! Native descriptor admission and immutable system seeding on disposable PostgreSQL.
+//! Native descriptor admission and system seeding on disposable PostgreSQL.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 #[path = "../../execution/tests/support/native_database.rs"]
 mod native_database;
-#[path = "../../execution/tests/support/tenant_roots.rs"]
-mod tenant_roots;
+#[path = "../../execution/tests/support/endpoint.rs"]
+mod support;
 use aidash_domain::{registry::bindings::QualifiedRef, tool::providers::ToolDescriptor};
 use aidash_server::{
 	apps::registry::{models::Definition, services::states::DefinitionKind},
@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 async fn registry(database: &DatabaseFixture) -> Registry {
 	let pool = database.connection.clone().into_postgres().unwrap();
-	tenant_roots::tenant_root_in(&pool, "acme").await;
+	support::tenant_root_in(&pool, "acme").await;
 	let store = Store::from_pool(
 		pool,
 		aidash_domain::nodes::DeploymentId::parse("aidash://node").unwrap(),
@@ -291,7 +291,15 @@ async fn system_seed_is_discoverable_idempotent_and_rejects_owner_mutation(
 		"provider.openrouter.experimental__search_models".into(),
 		"1.0.0".into(),
 	));
-	assert_eq!(listed.len(), expected.len());
+	// Historical Conductors can pin these versions even on fresh installations.
+	for version in ["1.1.0", "1.2.0", "1.3.0"] {
+		assert!(expected.contains(&("aidash.agent_discover".into(), version.into())));
+	}
+	let listed = listed
+		.into_iter()
+		.map(|entry| (entry.id, entry.version))
+		.collect::<std::collections::BTreeSet<_>>();
+	assert_eq!(listed, expected);
 	for operation in operations {
 		let identity = QualifiedRef::builtin("aidash://node", operation);
 		let entry = registry
@@ -616,15 +624,152 @@ async fn tenant_seed_lists_mail_reads_and_drafts_without_any_send_operation(
 
 #[rstest]
 #[tokio::test]
-async fn forged_reserved_bytes_abort_the_entire_seed(#[future] database: DatabaseFixture) {
+async fn startup_upgrades_stored_system_declarations_without_changing_tenant_access(
+	database: native_database::DatabaseFuture,
+	#[from(support::endpoint)]
+	#[with("aidash://node", database.clone())]
+	upgrade: support::EndpointFuture,
+	#[from(support::endpoint)]
+	#[with("aidash://node", database.clone())]
+	restart: support::EndpointFuture,
+) {
+	use aidash_application::registry::system;
+	use aidash_server::{Error, authorization::Authorization};
+
 	let database = database.await;
 	let registry = registry(&database).await;
-	let mut seed = aidash_application::registry::system::entries(
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let authorization = Authorization {
+		pool: database.connection.clone().into_postgres().unwrap().into(),
+	};
+	let mut policy = serde_json::from_value(json!({
+		"tenant":"acme", "subjects":{"reader":{"kind":"user"},"other":{"kind":"user"}},
+		"policies":[{"id":"read","effect":"allow","subjects":{"ids":["reader"]},
+			"actions":["registry.read"],"resources":{"kinds":["*"]}}]
+	}))
+	.unwrap();
+	system::install_subjects(
+		&mut policy,
+		&aidash_domain::nodes::NodeAddress::derived("aidash://node", "acme"),
+	);
+	let original = authorization
+		.replace("acme", 0, policy, "fixture")
+		.await
+		.unwrap();
+	let skill = registry
+		.register(
+			&tenant,
+			serde_json::from_value(json!({
+				"id":"tenant-guide","version":"1.0.0","kind":"skill",
+				"name":{"en":"Tenant guide"},"description":{"en":"Tenant instructions"},
+				"config":{"instructions":"Check the document."}
+			}))
+			.unwrap(),
+		)
+		.await
+		.unwrap();
+
+	// The Drive snapshot reader (#1306), pre-usage Generation limits (#1362),
+	// guide from 36b7871701 (#1489) and discovery schema before 310fcf388b.
+	let history: Vec<Entry> = serde_json::from_str(include_str!(
+		"../../../../../tests/fixtures/registry_seed_history.json"
+	))
+	.unwrap();
+	let mut connection = database.lease.handle();
+	for old in &history {
+		let row = Definition::build()
+			.tenant("acme")
+			.id(&old.id)
+			.version(&old.version)
+			.kind(serde_json::from_value::<DefinitionKind>(json!(old.kind)).unwrap())
+			.metadata(serde_json::to_value(old).unwrap().into())
+			.finish();
+		Definition::objects()
+			.create_with_conn(&mut connection, &row)
+			.await
+			.unwrap();
+	}
+	let build: Vec<_> = system::pinned_declarations(
 		&aidash_server::bootstrap::registry_validation(),
 		"aidash://node",
 	)
+	.unwrap()
+	.collect();
+
+	let guide = build
+		.iter()
+		.find(|entry| entry.id == system::conductor::GUIDE && entry.version == "0.1.4")
+		.unwrap();
+	let guide_path = format!("/api/registry/{}/{}", guide.id, guide.version);
+
+	// Each lazy endpoint starts a new application against the same database.
+	for startup in [upgrade, restart] {
+		let app = startup.await;
+		for old in &history {
+			let expected = build
+				.iter()
+				.find(|entry| entry.id == old.id && entry.version == old.version)
+				.unwrap();
+			if old.id == "aidash.agent_discover" {
+				assert_eq!(old, expected);
+			} else {
+				assert_ne!(old, expected, "fixture must exercise drift for {}", old.id);
+			}
+			let persisted = app
+				.runtime
+				.registry
+				.get(&tenant, &old.id, &old.version)
+				.await
+				.unwrap();
+			assert_eq!(&persisted, expected);
+		}
+		assert_eq!(
+			authorization.snapshot("acme").await.unwrap().revision,
+			original.revision
+		);
+		for (subject, status) in [("reader", 200), ("other", 403)] {
+			let token = support::subject_credential(&app.runtime.store, "acme", subject).await;
+			app.anonymous
+				.set_header("Authorization", &format!("Bearer {token}"))
+				.await
+				.unwrap();
+			let response = app.anonymous.get(&guide_path).await.unwrap();
+			let body = support::assert_json(response, status);
+			if status == 200 {
+				assert_eq!(body["version"], guide.version);
+				assert_eq!(body["config"], guide.config);
+			}
+		}
+	}
+	let mut changed = skill.clone();
+	changed.config["instructions"] = json!("Replace the document.");
+	assert!(matches!(
+		registry.register(&tenant, changed).await,
+		Err(Error::Conflict(_))
+	));
+	assert_eq!(
+		registry
+			.get(&tenant, &skill.id, &skill.version)
+			.await
+			.unwrap(),
+		skill
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn system_seed_restores_the_builds_reserved_bytes(#[future] database: DatabaseFixture) {
+	let database = database.await;
+	let registry = registry(&database).await;
+	let built = aidash_application::registry::system::entries(
+		&aidash_server::bootstrap::registry_validation(),
+		"aidash://node",
+	)
+	.unwrap()
+	.into_iter()
+	.find(|entry| entry.id == "aidash.workspace_read")
 	.unwrap();
-	let mut forged = seed.remove(0);
+	let mut forged = built.clone();
 	forged.name.insert("en".into(), "Forged".into());
 	let definition = Definition::build()
 		.tenant("acme")
@@ -638,7 +783,7 @@ async fn forged_reserved_bytes_abort_the_entire_seed(#[future] database: Databas
 		.create_with_conn(&mut connection, &definition)
 		.await
 		.unwrap();
-	assert!(registry.seed_system().await.is_err());
+	registry.seed_system().await.unwrap();
 	let entries = registry
 		.list(
 			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
@@ -646,8 +791,13 @@ async fn forged_reserved_bytes_abort_the_entire_seed(#[future] database: Databas
 		)
 		.await
 		.unwrap();
-	assert_eq!(entries.len(), 1);
-	assert_eq!(entries[0], forged);
+	assert!(entries.len() > 1);
+	assert_eq!(
+		entries
+			.iter()
+			.find(|entry| entry.id == built.id && entry.version == built.version),
+		Some(&built)
+	);
 }
 #[rstest]
 #[tokio::test]

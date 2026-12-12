@@ -1216,9 +1216,6 @@ pub fn registry_validation_for(
 				.unwrap_or_default(),
 		)
 }
-/// Expected system declarations come from the built-in Tool specifications
-/// and the Deployment ID. Compare persisted definitions against these bytes
-/// on each read, reusing the generated declarations across transactions.
 pub(crate) fn validate_disabled_preinstalled_tools(
 	node: &str,
 	mut ids: Vec<String>,
@@ -1267,6 +1264,28 @@ pub(crate) fn preinstalled_tool_options(
 	Ok(options.into_values().collect())
 }
 
+/// The build supplies the bytes for a registered system version (ADR 0202).
+/// Callers still check row visibility and Catalog Approval.
+pub(crate) fn system_declaration(
+	node: &str,
+	id: &str,
+	version: &str,
+) -> Result<Option<aidash_domain::registry::Entry>> {
+	if !id.starts_with("aidash.")
+		&& !id.starts_with("provider.openrouter.")
+		&& !id.starts_with("core.")
+	{
+		return Ok(None);
+	}
+	let reference = aidash_domain::registry::EntityRef {
+		id: id.into(),
+		version: version.into(),
+	};
+	Ok(pinned_system_declarations(node, &reference)?
+		.into_iter()
+		.next())
+}
+
 pub(crate) fn pinned_system_declarations(
 	node: &str,
 	reference: &aidash_domain::registry::EntityRef,
@@ -1289,9 +1308,7 @@ pub(crate) fn pinned_system_catalog(node: &str) -> Result<Arc<[aidash_domain::re
 		.as_ref()
 		.is_none_or(|(cached_node, _)| cached_node != node)
 	{
-		let validation = aidash_application::registry::DefinitionValidation::new(Arc::new(
-			NativeCoreToolCatalog,
-		));
+		let validation = registry_validation();
 		let entries =
 			aidash_application::registry::system::pinned_declarations(&validation, node)?.collect();
 		*cache = Some((node.to_owned(), entries));

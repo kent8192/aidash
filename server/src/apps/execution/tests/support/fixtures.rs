@@ -42,6 +42,37 @@ pub async fn runner_stub(
 	(runtime, fixture)
 }
 
+/// Simulate another Pod seeding the same version in the fixture Tenant.
+#[allow(dead_code)] // Shared by the Conductor and Execution Pod integration tests.
+pub async fn store_other_build_declaration(store: &Store, entry: &aidash_domain::registry::Entry) {
+	use aidash_application::tenancy::TEST_FIXTURE;
+	use aidash_server::apps::registry::models::Definition;
+	use reinhardt::db::orm::{Model, OrmExecutor, execution::convert_values};
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	};
+	let (sql, values) = Query::update()
+		.table(Alias::new(Definition::table_name()))
+		.value(Alias::new("metadata"), Expr::value(json!(entry)))
+		.and_where(Expr::col("tenant").eq("acme"))
+		.and_where(Expr::col("id").eq(Expr::value(&entry.id)))
+		.and_where(Expr::col("version").eq(Expr::value(&entry.version)))
+		.build(PostgresQueryBuilder);
+	store
+		.pool
+		.atomic(&TEST_FIXTURE, async |tx| {
+			assert_eq!(
+				tx.execute(&sql, convert_values(values))
+					.await?
+					.rows_affected,
+				1
+			);
+			Ok(())
+		})
+		.await
+		.unwrap();
+}
+
 /// Advance the Run and its elected Provider retry without sleeping.
 #[allow(dead_code)] // Shared by the Provider and Plan Connection journeys.
 pub async fn advance_provider_retry(store: &Store, run: &mut aidash_domain::Run, at_bound: bool) {

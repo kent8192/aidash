@@ -174,15 +174,20 @@ async fn read_definition(access: &mut Access, reference: &EntityRef) -> Result<E
 	)? {
 		return Ok(entry);
 	}
-	if let Some(entry) = access.state_definition(reference) {
-		return entry;
-	}
-	crate::apps::registry::models::Definition::read_in(
-		&mut **access.tx,
-		&reference.id,
-		&reference.version,
+	let stored = if let Some(entry) = access.state_definition(reference) {
+		entry?
+	} else {
+		crate::apps::registry::models::Definition::read_in(
+			&mut **access.tx,
+			&reference.id,
+			&reference.version,
+		)
+		.await?
+	};
+	Ok(
+		crate::bootstrap::system_declaration(&access.node_id, &reference.id, &reference.version)?
+			.unwrap_or(stored),
 	)
-	.await
 }
 
 pub(crate) async fn metadata(access: &mut Access, reference: &EntityRef) -> Result<Entry> {

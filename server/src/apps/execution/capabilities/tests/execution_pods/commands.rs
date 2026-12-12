@@ -11,6 +11,87 @@ fn shell_input(command: &str) -> Value {
 
 #[rstest::rstest]
 #[tokio::test]
+async fn a_rolling_update_pins_the_local_shell_only_with_catalog_approval(#[future] pod: Pod) {
+	use aidash_domain::registry::rules::digest;
+	use common::{expect, get};
+
+	let p = pod.await;
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let shell =
+		p.f.registry
+			.get(&tenant, "aidash.shell", "1.1.0")
+			.await
+			.unwrap();
+	let mut other = shell.clone();
+	other
+		.description
+		.insert("en".into(), "Shell from another Pod".into());
+	common::store_other_build_declaration(&p.f.store, &other).await;
+
+	let approval = async |enabled: bool, revision: i64| {
+		expect(
+			p.post(
+				"/api/authorization/acme/catalog",
+				json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"scope":"node",
+				"entry":{"id":shell.id,"version":shell.version},
+				"enabled":enabled,"expected_revision":revision,"carry_over":false}),
+			)
+			.await,
+			200,
+		);
+	};
+	let path = "/api/registry/aidash.shell/1.1.0";
+	let list_shell = async || {
+		let tools = expect(get(&p.app, &p.token, "/api/registry?kind=tool").await, 200);
+		tools
+			.as_array()
+			.unwrap()
+			.iter()
+			.filter(|entry| entry["id"] == shell.id && entry["version"] == shell.version)
+			.cloned()
+			.collect::<Vec<_>>()
+	};
+
+	// The fixture Agent binds the shell bundle. Its approval cannot replace
+	// the approval for the shell operation itself.
+	approval(false, 1).await;
+	expect(get(&p.app, &p.token, path).await, 403);
+	assert!(list_shell().await.is_empty());
+	expect(
+		p.post(
+			&format!("/api/tasks/{}/delegate", p.task),
+			json!({"node_id":p.f.config.deployment,"agent":{"id":"research","version":"1.1.0"}}),
+		)
+		.await,
+		403,
+	);
+	assert!(p.f.store.runs(&TEST_FIXTURE).await.unwrap().is_empty());
+
+	approval(true, 2).await;
+	let single = expect(get(&p.app, &p.token, path).await, 200);
+	assert_eq!(single, json!(shell));
+	assert_eq!(list_shell().await, [single]);
+	let run = p.admit().await;
+	let snapshot = run.context.binding_snapshot.unwrap();
+	let pinned = snapshot
+		.definitions
+		.iter()
+		.find(|entry| entry.identity.id == shell.id)
+		.unwrap();
+	assert_eq!(pinned.definition, shell);
+	assert_eq!(pinned.digest, digest(&json!(shell)));
+	assert_eq!(
+		p.f.registry
+			.get(&tenant, &shell.id, &shell.version)
+			.await
+			.unwrap(),
+		other
+	);
+	p.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn a_command_ensures_the_pod_and_records_what_the_runner_ran(#[future] pod: Pod) {
 	// Arrange
 	let p = pod.await;

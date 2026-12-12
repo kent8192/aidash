@@ -1106,7 +1106,7 @@ async fn check_task_plan(
 ) -> Result<Value> {
 	let plan = match topology::task_plan::decode(document) {
 		Ok(plan) => plan,
-		Err(violation) => return Ok(json!({"violations":[violation]})),
+		Err(violations) => return Ok(json!({"violations":violations})),
 	};
 	let mut violations = topology::task_plan::validate(&plan);
 	for (index, task) in plan.tasks.iter().enumerate() {
