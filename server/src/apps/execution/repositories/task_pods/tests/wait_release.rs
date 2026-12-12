@@ -2461,13 +2461,13 @@ async fn reclaim_storage_recovers_missing_volume_via_verified_checkpoint_and_siz
 		let mut new_base_files = BTreeMap::new();
 		new_base_files.insert("base.txt".to_owned(), base_shared_digest);
 		new_base_files.insert("new.txt".to_owned(), extra_base_digest);
-		let v = super::super::bases::version(
+		let v = bases::replace(
 			&rig.store,
 			&mut tx,
 			"acme",
 			rig.space,
+			Some(initial_base),
 			&SpaceBaseManifest::new(new_base_files).unwrap(),
-			true,
 		)
 		.await
 		.unwrap();
