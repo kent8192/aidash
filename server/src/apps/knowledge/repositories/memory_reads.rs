@@ -273,8 +273,13 @@ pub(super) async fn matches_filter(
 				}
 			}
 			Evidence::HumanResponse { id, run_id, .. } => {
-				let (record, text) =
-					super::learning::human_response(lease, unit.bank.thread, id).await?;
+				let (record, text) = super::learning::human_response(
+					lease,
+					unit.bank.thread,
+					id,
+					units::RunVisibility::Disclosure,
+				)
+				.await?;
 				runs.insert(run_id);
 				if filter.role.is_none_or(|role| role == UserRole::Author)
 					&& filter.user.as_deref() == record.answered_by.as_deref()
@@ -665,9 +670,7 @@ async fn record_in(lease: &mut Lease<'_>, run: Uuid, selected: &[Unit]) -> Resul
 		)
 		.await
 		{
-			Err(Error::Invalid(message))
-				if message == "memory evidence traversal exceeds its bound" =>
-			{
+			Err(Error::Invalid(message)) if message == units::TRAVERSAL_BOUND => {
 				return Err(Error::Conflict(
 					"Run memory read journal exceeds its provenance bound".into(),
 				));
@@ -1374,9 +1377,7 @@ async fn source_read(
 			}
 			Err(Error::Forbidden) => {}
 			Err(Error::Conflict(_)) => return withdrawn(),
-			Err(Error::Invalid(message))
-				if message == "memory evidence traversal exceeds its bound" =>
-			{
+			Err(Error::Invalid(message)) if message == units::TRAVERSAL_BOUND => {
 				return refuse(MemoryCause::Bound);
 			}
 			Err(error) => return Err(error),
@@ -1420,9 +1421,7 @@ async fn check_thread_source(
 	let extra = visits.saturating_sub(1);
 	access.memory_source_budget = Some(budget.saturating_sub(extra));
 	if extra > budget {
-		return Err(Error::Invalid(
-			"memory evidence traversal exceeds its bound".into(),
-		));
+		return Err(Error::Invalid(units::TRAVERSAL_BOUND.into()));
 	}
 	result
 }
