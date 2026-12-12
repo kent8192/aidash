@@ -876,6 +876,11 @@ pub fn rebuilt_closing_body(
 	Ok(body)
 }
 
+#[cfg(feature = "test-support")]
+pub fn chat_request_body(config: &ModelConfig, request: &ModelRequest) -> Value {
+	request_body(config, request, vec![], None, None, Default::default())
+}
+
 fn request_body(
 	config: &ModelConfig,
 	request: &ModelRequest,

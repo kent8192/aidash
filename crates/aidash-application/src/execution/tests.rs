@@ -50,6 +50,22 @@ fn stale_response_requeues_media_and_restores_its_inference_marker() {
 	};
 	context.media_replay.left_out_through =
 		Some(aidash_domain::media::MediaKey { seq: 4, index: 0 });
+	context.journal.head = 4;
+	for selection in [&first, &second] {
+		context.push(ContextEvent::Tool {
+			call: aidash_domain::provider::ToolCall {
+				id: selection["file_id"].to_string(),
+				name: "file_read".into(),
+				arguments: json!({}),
+			},
+			result: json!({"status":"completed"}),
+			media: Some(Box::new(aidash_domain::media::MediaReference {
+				selection: serde_json::from_value(selection.clone()).unwrap(),
+				name: selection["expected_digest"].as_str().unwrap().into(),
+				audio: false,
+			})),
+		});
+	}
 	let mut observed_input_seq = 5;
 	let required = Uuid::new_v4();
 	let pending = pending(json!({
@@ -58,13 +74,17 @@ fn stale_response_requeues_media_and_restores_its_inference_marker() {
 		"media_intake_through_seq":2,
 		"required_run_message_reads":[required],
 		"inferred_selected_media":[first],
-		"selected_media":[first,second]
+		"selected_media":[second]
 	}));
+	let mut legacy = aidash_domain::context::Context::default();
+	let retry = super::stale_media_pending(&mut legacy, &pending, &mut observed_input_seq);
+	assert_eq!(json!(retry.selected_media), json!([first, second]));
+	observed_input_seq = 5;
 	let next = super::stale_media_pending(&mut context, &pending, &mut observed_input_seq);
 	assert_eq!(context.media_inferred_seq, 3);
 	assert_eq!(context.media_replay.left_out_through.unwrap().seq, 4);
 	assert_eq!(observed_input_seq, 3);
-	assert_eq!(json!(next.selected_media), json!([first, second]));
+	assert_eq!(json!(next.selected_media), json!([second]));
 	assert_eq!(next.media_intake_through_seq, Some(2));
 	assert_eq!(json!(next.deferred_run_message_reads), json!([required]));
 }

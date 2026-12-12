@@ -354,6 +354,56 @@ mod tests {
 	}
 
 	#[test]
+	fn media_bearing_prefixes_are_ineligible_even_with_all_the_text_tool_results() {
+		use crate::model::WireApi;
+		for (wire, mut body) in [
+			(
+				WireApi::Chat,
+				json!({"messages":[
+					{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]},
+					{"role":"tool","tool_call_id":"read","content":"text"}
+				]}),
+			),
+			(
+				WireApi::Chat,
+				json!({"messages":[
+					{"role":"user","content":[{"type":"input_audio","input_audio":{"format":"wav","data":"AA=="}}]},
+					{"role":"tool","tool_call_id":"read","content":"text"}
+				]}),
+			),
+			(
+				WireApi::Responses,
+				json!({"input":[
+					{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AA=="}]},
+					{"type":"function_call_output","call_id":"read","output":"text"}
+				]}),
+			),
+			(
+				WireApi::Responses,
+				json!({"input":[
+					{"type":"function_call_output","call_id":"page","output":[{"type":"input_image","image_url":"data:image/png;base64,AA=="}]},
+					{"type":"function_call_output","call_id":"read","output":"text"}
+				]}),
+			),
+		] {
+			body["model"] = json!("example");
+			let stored = WireRequest {
+				provider: "openrouter".into(),
+				wire,
+				body: body.to_string(),
+				session: None,
+			};
+			assert!(!stored.has_tool_results(&["read"]));
+			assert!(
+				stored
+					.append_user(wire, "openrouter", "example", "extract")
+					.unwrap()
+					.is_none()
+			);
+		}
+	}
+
+	#[test]
 	fn replay_inserts_one_message_without_rewriting_the_provider_prefix() {
 		use crate::model::WireApi;
 		let original = json!({

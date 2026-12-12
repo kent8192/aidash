@@ -295,6 +295,15 @@ impl Batching {
 		slots: usize,
 		texts: &[String],
 	) -> Self {
+		Self::with_inputs(runtime, model, slots, texts, false).await
+	}
+	async fn with_inputs(
+		runtime: RuntimeFixture,
+		model: ScriptedModel,
+		slots: usize,
+		texts: &[String],
+		images: bool,
+	) -> Self {
 		let ScriptedModel {
 			server: provider,
 			responses,
@@ -329,6 +338,31 @@ impl Batching {
 			.unwrap();
 		agent.version = AGENT_VERSION.into();
 		agent.binding_normalization = None;
+		if images {
+			let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+			let mut model = f.registry.get(&tenant, "model", "1.0.0").await.unwrap();
+			model.version = AGENT_VERSION.into();
+			model.config["modalities"] = json!(["text", "image"]);
+			model.config["media_routes"] = json!([{
+				"tag":"fixture/verified", "formats":["image/png"], "source":"fixture",
+				"verified_at":chrono::Utc::now() - chrono::Duration::hours(1),
+				"expires_at":chrono::Utc::now() + chrono::Duration::hours(1)
+			}]);
+			let (status, body) = common::post(&app, &token, "/api/registry", json!(model)).await;
+			assert_eq!(status, 200, "{body}");
+			let (status, body) = common::post(
+				&app,
+				&token,
+				"/api/authorization/acme/catalog",
+				json!({
+					"node":aidash_domain::nodes::NodeName::derived("acme"),
+					"entry":{"id":"model","version":AGENT_VERSION},"expected_revision":0,"enabled":true
+				}),
+			)
+			.await;
+			assert_eq!(status, 200, "{body}");
+			agent.config["model"]["version"] = json!(AGENT_VERSION);
+		}
 		let mut files = Vec::new();
 		let mut references = Vec::new();
 		for (index, text) in texts.iter().enumerate() {
@@ -1387,6 +1421,141 @@ async fn offloaded_result_enqueues_while_the_next_worker_step_runs(
 		.unwrap();
 }
 
+async fn wait_for_closing_job(pool: &sqlx::PgPool, run: Uuid) -> Value {
+	use reinhardt::query::{
+		Alias, BinOper, Expr, ExprTrait as _, PostgresQueryBuilder, Query,
+		QueryStatementBuilder as _, types::PgBinOper,
+	};
+	let jobs = Query::select()
+		.column(Alias::new("input"))
+		.from(Alias::new("memory_engine_jobs"))
+		.and_where(
+			Expr::col("input")
+				.binary(
+					BinOper::PgOperator(PgBinOper::JsonGetAsText),
+					Expr::value("run"),
+				)
+				.eq(run.to_string()),
+		)
+		.to_string(PostgresQueryBuilder);
+	tokio::time::timeout(Duration::from_secs(15), async {
+		loop {
+			let jobs: Vec<Value> = sqlx::query_scalar(&jobs).fetch_all(pool).await.unwrap();
+			assert!(
+				!jobs.iter().any(|job| job["kind"] == "offloaded_range"),
+				"{jobs:?}"
+			);
+			if let Some(job) = jobs.into_iter().find(|job| job["kind"] == "closing_run") {
+				break job;
+			}
+			tokio::time::sleep(Duration::from_millis(50)).await;
+		}
+	})
+	.await
+	.expect("normal Run completion must enqueue extraction")
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn closing_extraction_rebuilds_text_after_an_image_and_a_text_tool(
+	#[future(awt)]
+	#[from(common::runtime)]
+	runtime: RuntimeFixture,
+	#[future(awt)] scripted_model: ScriptedModel,
+) {
+	use base64::Engine as _;
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	};
+
+	let fact = "The image was supplied by Kestrel.";
+	let b = Batching::with_inputs(runtime, scripted_model, 1, &[fact.into()], true).await;
+	let thread =
+		b.f.store
+			.task(&TEST_FIXTURE, b.task)
+			.await
+			.unwrap()
+			.thread_id;
+	b.enable_hosted_memory(thread).await;
+	let run = b.delegate(b.task).await;
+	let png = include_bytes!("support/media/pixel.png");
+	let encoded = base64::engine::general_purpose::STANDARD.encode(png);
+	let (status, attachment) = common::tus_attach(
+		&b.app,
+		&b.token,
+		&thread.to_string(),
+		"sample.png",
+		"image/png",
+		png,
+	)
+	.await;
+	assert_eq!(status, 200, "{attachment}");
+	let (status, sent) = common::post(&b.app, &b.token, &format!("/api/threads/{thread}/channel-messages"),
+		json!({"content":"Inspect this", "idempotency_key":Uuid::new_v4(), "attachment_ids":[attachment["id"]]})).await;
+	assert_eq!(status, 200, "{sent}");
+	b.script(&[("observe", "thread_observe", json!({}))]);
+	b.script(&[(
+		"image-read",
+		"thread_read",
+		json!({
+			"kind":"attachment","id":attachment["id"],"representation":"model_input"
+		}),
+	)]);
+	b.script(&[(
+		"text-read",
+		"file_read",
+		json!({
+			"file_id":b.files[0]["file_id"],"representation":"text","max_bytes":512
+		}),
+	)]);
+	complete(&b.f, run.id).await;
+	assert!(
+		b.requests.lock().unwrap().iter().any(|body| {
+			let text = body.to_string();
+			text.contains(&encoded) && text.contains("text-read") && text.contains(fact)
+		}),
+		"the main inference must see the previous image alongside the text result"
+	);
+
+	wait_for_closing_job(b.f.store.pool.fixture_driver(), run.id).await;
+	let stored: Value = sqlx::query_scalar(
+		&Query::select()
+			.column(Alias::new("request"))
+			.from(Alias::new("memory_closing_prefixes"))
+			.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(b.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	let prefix = stored["body"].as_str().unwrap();
+	assert!(prefix.contains("observe"));
+	assert!(!prefix.contains(&encoded) && !prefix.contains("image_url"));
+
+	b.responses.lock().unwrap().push_back(json!({
+		"role":"assistant","content":json!({"facts":[],"more":false}).to_string(),
+		"when_request_contains":["eligible_tool_results"]
+	}));
+	aidash_server::semantic::worker::sweep(&b.f.store)
+		.await
+		.unwrap();
+	let extraction = b
+		.requests
+		.lock()
+		.unwrap()
+		.iter()
+		.find(|body| body.to_string().contains("eligible_tool_results"))
+		.expect("closing extraction request")
+		.to_string();
+	assert!(
+		extraction.contains("image-read")
+			&& extraction.contains("text-read")
+			&& extraction.contains(fact)
+	);
+	assert!(!extraction.contains(&encoded) && !extraction.contains("image_url"));
+	b.close().await;
+}
+
 #[rstest::rstest]
 #[case::native_deliverable(false)]
 #[case::external_result_summary(true)]
@@ -1454,26 +1623,7 @@ async fn completed_run_queues_learning_for_a_tool_result_that_never_offloaded(
 	.fetch_one(pool)
 	.await
 	.unwrap();
-	let closing = tokio::time::timeout(Duration::from_secs(15), async {
-		loop {
-			let jobs: Vec<Value> =
-				sqlx::query_scalar("SELECT input FROM memory_engine_jobs WHERE input->>'run' = $1")
-					.bind(run.id.to_string())
-					.fetch_all(pool)
-					.await
-					.unwrap();
-			assert!(
-				!jobs.iter().any(|job| job["kind"] == "offloaded_range"),
-				"{jobs:?}"
-			);
-			if let Some(job) = jobs.into_iter().find(|job| job["kind"] == "closing_run") {
-				break job;
-			}
-			tokio::time::sleep(Duration::from_millis(50)).await;
-		}
-	})
-	.await
-	.expect("normal Run completion must enqueue extraction");
+	let closing = wait_for_closing_job(pool, run.id).await;
 	assert_eq!(closing["duty"]["duty"], json!(duty));
 	assert!(
 		closing["ranges"]
