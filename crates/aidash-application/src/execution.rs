@@ -33,10 +33,10 @@ pub struct RunMessagePage {
 	pub has_more: bool,
 }
 
-/// Render the input as it appears in context, including existing channel
+/// Render the input as it appears in context, including existing Thread
 /// records that the model may read for attachments and other details.
 pub fn run_message_value(input: &aidash_domain::run_input::RunInput, mut value: Value) -> Value {
-	if input.is_channel_message()
+	if input.is_thread_record()
 		&& let Some(id) = input.message_id
 	{
 		value["record"] = json!({"kind":"message","id":id});

@@ -10,6 +10,9 @@ use crate::apps::workspaces::serializers::entities::{
 };
 use crate::domain::nonempty;
 use crate::{Error, Result};
+use aidash_domain::run_input::{
+	CONFIRMED_PLAN_INPUT_PREFIX, TEAM_FILE_EXCHANGE_SUFFIX, TEAM_NOTICE_PREFIX,
+};
 use reinhardt::core::exception::Error as FrameworkError;
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::Model;
@@ -84,9 +87,7 @@ impl RunInput {
 						.idempotency_key
 						.starts_with(aidash_domain::run_input::NODE_QUESTION_PREFIX)
 					|| record.idempotency_key.starts_with(BACKGROUND_EXIT_PREFIX)
-					|| record
-						.idempotency_key
-						.starts_with(aidash_domain::run_input::TEAM_NOTICE_PREFIX)
+					|| record.idempotency_key.starts_with(TEAM_NOTICE_PREFIX)
 					|| record
 						.idempotency_key
 						.starts_with(aidash_domain::run_input::TEAM_CONTEXT_PREFIX);
@@ -432,10 +433,8 @@ impl RunInput {
 		Ok(())
 	}
 
-	const PLAN_INPUT_PREFIX: &str = "team-notice:confirmed-plan-input:";
-
 	pub(crate) fn plan_input_key(message: Uuid) -> String {
-		format!("{}{message}", Self::PLAN_INPUT_PREFIX)
+		format!("{CONFIRMED_PLAN_INPUT_PREFIX}{message}")
 	}
 
 	pub(super) fn delivered_inputs(run: Uuid) -> reinhardt::query::SelectStatement {
@@ -453,12 +452,12 @@ impl RunInput {
 				Condition::any()
 					.add(
 						Expr::col(("run_inputs", "idempotency_key"))
-							.like(format!("{}%", Self::PLAN_INPUT_PREFIX)),
+							.like(format!("{CONFIRMED_PLAN_INPUT_PREFIX}%")),
 					)
-					.add(Expr::col(("run_inputs", "idempotency_key")).like(format!(
-						"{}%:exchange-files",
-						aidash_domain::run_input::TEAM_NOTICE_PREFIX,
-					))),
+					.add(
+						Expr::col(("run_inputs", "idempotency_key"))
+							.like(format!("{TEAM_NOTICE_PREFIX}%{TEAM_FILE_EXCHANGE_SUFFIX}")),
+					),
 			)
 			.to_owned()
 	}
@@ -513,10 +512,10 @@ impl RunInput {
 			.cond_where(
 				Condition::any()
 					.add(Expr::col("idempotency_key").like("team-file-source:%"))
-					.add(Expr::col("idempotency_key").like(format!(
-						"{}%:exchange-files",
-						aidash_domain::run_input::TEAM_NOTICE_PREFIX,
-					))),
+					.add(
+						Expr::col("idempotency_key")
+							.like(format!("{TEAM_NOTICE_PREFIX}%{TEAM_FILE_EXCHANGE_SUFFIX}")),
+					),
 			)
 			.and_where(
 				Expr::exists(
