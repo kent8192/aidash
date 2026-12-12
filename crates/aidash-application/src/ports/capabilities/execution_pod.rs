@@ -515,6 +515,17 @@ impl ExecutionPodSettings {
 		}
 	}
 
+	/// Whether `other` describes the same Pod. `task_capacity` only sizes a Pod
+	/// still to be placed: a context rebuilt without placing leaves it unset, so
+	/// it is not part of the Pod's identity (#1483).
+	pub fn same_pod(&self, other: &Self) -> bool {
+		let unplaced = |settings: &Self| Self {
+			task_capacity: None,
+			..settings.clone()
+		};
+		unplaced(self) == unplaced(other)
+	}
+
 	pub fn use_task_placement(&mut self, placement: &crate::scratch::space_base::TaskPlacement) {
 		self.use_task_capacity(placement.capacity);
 		self.task_reservation = placement
