@@ -79,6 +79,12 @@ async fn patch_blob(
 	if runner.failing.load(Ordering::SeqCst) {
 		return StatusCode::INTERNAL_SERVER_ERROR.into_response();
 	}
+	// The Python Runner requires a declared segment length even for the final empty PATCH.
+	if headers.get("content-length").and_then(|v| v.to_str().ok())
+		!= Some(body.len().to_string().as_str())
+	{
+		return StatusCode::BAD_REQUEST.into_response();
+	}
 	let offset: u64 = headers["upload-offset"].to_str().unwrap().parse().unwrap();
 	let declared = headers
 		.get("upload-length")
@@ -181,6 +187,10 @@ fn fast() -> StagingConfig {
 
 /// A Space Base whose manifest references two files of 40 and 16 bytes.
 async fn rig() -> Rig {
+	rig_with_files(vec![(0..40).collect(), vec![7; 16]]).await
+}
+
+async fn rig_with_files(files: Vec<Vec<u8>>) -> Rig {
 	let runner = Arc::new(Runner::default());
 	let app = Router::new()
 		.route(
@@ -192,7 +202,6 @@ async fn rig() -> Rig {
 	let endpoint = format!("http://{}/", listener.local_addr().unwrap());
 	let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 	let blobs = Arc::new(MemoryBlobStore::default());
-	let files: Vec<Vec<u8>> = vec![(0..40).collect(), vec![7; 16]];
 	let mut entries = std::collections::BTreeMap::new();
 	for (index, bytes) in files.iter().enumerate() {
 		let digest = Digest::from_bytes(Sha256::digest(bytes).into());
@@ -463,4 +472,15 @@ async fn a_full_partial_with_no_declared_length_is_finished_by_an_empty_patch() 
 	let mine: Vec<_> = patches.iter().filter(|p| p.0 == file).collect();
 	assert_eq!(mine.len(), 1);
 	assert_eq!((mine[0].1, mine[0].2, mine[0].3), (40, 0, true));
+}
+
+#[tokio::test]
+async fn zero_byte_file_is_staged_with_an_explicit_segment_length() {
+	let rig = rig_with_files(vec![Vec::new()]).await;
+	let staging = Staging::new(fast());
+	assert_eq!(until_settled(&staging, &rig).await, Status::Complete);
+	let file = digest_of(&[]);
+	let blobs = rig.runner.blobs.lock().unwrap();
+	assert_eq!(blobs[&file].length, Some(0));
+	assert!(blobs[&file].data.is_empty());
 }
