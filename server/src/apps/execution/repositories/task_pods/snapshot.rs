@@ -374,9 +374,17 @@ pub(super) fn read_tar_members(
 			parse_tar_string(&header[157..257])?
 		};
 
-		let path = raw_name.strip_prefix("./").unwrap_or(&raw_name).to_owned();
+		let path = raw_name.strip_prefix("./").unwrap_or(&raw_name);
 		if path != "." && !path.is_empty() {
-			aidash_domain::registry::rules::validate_path(&path)?;
+			// Runner tar directories can end in one slash. Keep empty components
+			// elsewhere invalid and detect duplicate names after normalization.
+			let path = if typeflag == b'5' {
+				path.strip_suffix('/').unwrap_or(path)
+			} else {
+				path
+			};
+			aidash_domain::registry::rules::validate_path(path)?;
+			let path = path.to_owned();
 			let mode = parse_tar_number(&header[100..108])?;
 			let uid = match pax.get("uid") {
 				Some(v) => v

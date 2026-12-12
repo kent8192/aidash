@@ -1756,9 +1756,9 @@ async fn maintain_skips_returned_and_backoff_waits_and_processes_active_waits(
 	assert!(layer.released_at.is_some());
 }
 
-fn build_test_tar(entries: &[(&str, &[u8])]) -> Vec<u8> {
+fn build_test_tar(entries: &[(u8, &str, &[u8])]) -> Vec<u8> {
 	let mut out = Vec::new();
-	for (path, data) in entries {
+	for (kind, path, data) in entries {
 		let mut header = [0u8; 512];
 		let path_bytes = path.as_bytes();
 		assert!(path_bytes.len() <= 100, "test tar path exceeds ustar name");
@@ -1770,7 +1770,7 @@ fn build_test_tar(entries: &[(&str, &[u8])]) -> Vec<u8> {
 		header[124..136].copy_from_slice(size.as_bytes());
 		header[136..148].copy_from_slice(b"00000000000\0");
 		header[148..156].fill(b' ');
-		header[156] = b'0';
+		header[156] = *kind;
 		header[257..263].copy_from_slice(b"ustar\0");
 		header[263..265].copy_from_slice(b"00");
 		let sum: u32 = header.iter().map(|b| u32::from(*b)).sum();
@@ -1860,7 +1860,13 @@ async fn reclaim_storage_orders_terminal_saved_then_waiting_then_paused_excludin
 	let saved_pod = rig.place_task(ended_saved.id).await.unwrap();
 	let unsaved_pod = rig.place_task(ended_unsaved.id).await.unwrap();
 
-	let saved_tar = build_test_tar(&[("work/completed.txt", b"done")]);
+	// The Runner writes explicit directory headers, including the trailing slash.
+	let saved_tar = build_test_tar(&[
+		(b'5', "./", b""),
+		(b'5', "./work/", b""),
+		(b'5', "./work/sub/", b""),
+		(b'0', "./work/sub/completed.txt", b"done"),
+	]);
 	let saved_digest = store_blob_bytes(&rig, &saved_tar).await;
 	{
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
@@ -1994,6 +2000,15 @@ async fn reclaim_storage_orders_terminal_saved_then_waiting_then_paused_excludin
 				.unwrap()
 				.is_empty()
 		);
+		let released = TaskLayer::objects()
+			.filter(TaskLayer::field_id().eq(saved_pod.layer_id))
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap()
+			.pop()
+			.unwrap();
+		assert_eq!(released.restore_bytes, Some(4));
+		assert!(released.released_at.is_some());
 		assert!(
 			!TaskPod::objects()
 				.filter(TaskPod::field_task_id().eq(Some(waiting.id)))
@@ -2199,7 +2214,7 @@ async fn reclaim_storage_protects_missing_volume_without_recoverable_checkpoint(
 	let prov_pod = rig.place_task(prov_task.id).await.unwrap();
 	let stale_pod = rig.place_task(stale_cp_task.id).await.unwrap();
 
-	let tar = build_test_tar(&[("work/a.txt", b"old-cp")]);
+	let tar = build_test_tar(&[(b'0', "work/a.txt", b"old-cp")]);
 	let tar_digest = store_blob_bytes(&rig, &tar).await;
 
 	{
@@ -2326,8 +2341,8 @@ async fn reclaim_storage_recovers_missing_volume_via_verified_checkpoint_and_siz
 	let work_bytes = b"task-work-payload";
 	let inherited_sys_bytes = b"{\"PYTHONPATH\":\"/opt/pkg\"}";
 	let tar = build_test_tar(&[
-		("work/notes.txt", work_bytes),
-		("custom/env.json", inherited_sys_bytes),
+		(b'0', "work/notes.txt", work_bytes),
+		(b'0', "custom/env.json", inherited_sys_bytes),
 	]);
 	let tar_digest = store_blob_bytes(&rig, &tar).await;
 	{
