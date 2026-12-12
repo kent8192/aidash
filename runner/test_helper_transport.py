@@ -8,22 +8,22 @@ import unittest
 from helper_transport import MODULES, ROOT, prepare_helper_exec
 
 
-def module_level(nodes):
-    """Statements that run on import: the module body and its if/try blocks,
-    not function or class bodies, whose imports run only on the host."""
-    for node in nodes:
-        yield node
-        if isinstance(node, (ast.If, ast.Try)):
-            for block in (node.body, node.orelse, getattr(node, 'finalbody', []),
-                          *(handler.body for handler in getattr(node, 'handlers', []))):
-                yield from module_level(block)
-
-
 def local_imports(module):
-    """Runner modules that importing `module` loads."""
+    """Local imports at startup and inside functions that run in the Pod."""
     tree = ast.parse((ROOT / (module + '.py')).read_text(encoding='utf-8'))
+    if module == 'execution_pod':
+        # The host builds manifests and controls the Pod. Class bodies and
+        # function defaults still execute when the Pod imports this module.
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef) and node.name == 'execution_manifests':
+                node.body = []
+            if isinstance(node, ast.ClassDef) and node.name == 'ExecutionPodController':
+                for method in node.body:
+                    if isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        method.body = []
+
     names = set()
-    for node in module_level(tree.body):
+    for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             names.update(alias.name.split('.')[0] for alias in node.names)
         elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
