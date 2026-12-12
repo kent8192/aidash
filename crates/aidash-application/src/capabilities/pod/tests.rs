@@ -21,6 +21,8 @@ pub(crate) struct Runtime {
 	pub(crate) ensure_error: Mutex<Option<ExecutionPodError>>,
 	/// Scratch Space files by path, which file reads, writes and manifests use.
 	pub(crate) files: Mutex<std::collections::BTreeMap<String, Vec<u8>>>,
+	/// Empty directories exist even though no file path has their prefix.
+	pub(crate) empty_directories: std::collections::BTreeSet<String>,
 	/// Answers the next file call with `pod_unavailable` this many times.
 	pub(crate) unavailable: Mutex<u32>,
 	/// Answers the next file call with `file_helper_failed`: the exec failed on a running Pod.
@@ -256,14 +258,26 @@ impl ExecutionPodRuntime for Runtime {
 					|| **path == request.root
 					|| path.starts_with(&format!("{}/", request.root))
 			})
-			// Paths after the earlier page's last one, in this fake's path order.
-			.filter(|(path, _)| request.after.as_ref().is_none_or(|after| *path > after))
 			.map(|(path, bytes)| ManifestFile {
 				path: path.clone(),
 				size: bytes.len() as u64,
 				sha256: format!("{:x}", sha2::Sha256::digest(bytes)),
 			})
 			.collect();
+		if listed.is_empty()
+			&& request.root != "."
+			&& !request.missing_ok
+			&& !self.empty_directories.contains(&request.root)
+		{
+			return Err(ExecutionPodError::Remote {
+				code: ExecutionPodErrorCode::FileNotFound,
+				message: "No such file".into(),
+				call: None,
+			});
+		}
+		if let Some(after) = &request.after {
+			listed.retain(|file| file.path > *after);
+		}
 		let truncated = request
 			.max_files
 			.is_some_and(|limit| listed.len() > limit as usize);

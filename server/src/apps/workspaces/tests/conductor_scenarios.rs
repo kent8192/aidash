@@ -91,7 +91,7 @@ fn call(name: &str, args: Value) -> Value {
 
 fn root_tool_result<'a>(run: &'a Run, name: &str) -> Option<&'a Value> {
 	run.context.events().rev().find_map(|event| match event {
-		aidash_domain::context::ContextEvent::Tool { call, result } if call.name == name => {
+		aidash_domain::context::ContextEvent::Tool { call, result, .. } if call.name == name => {
 			Some(result)
 		}
 		_ => None,
@@ -453,7 +453,7 @@ impl Scenario {
 			.await
 			.unwrap();
 		let last_tool = run.context.events().rev().find_map(|event| match event {
-			aidash_domain::context::ContextEvent::Tool { call, result } => {
+			aidash_domain::context::ContextEvent::Tool { call, result, .. } => {
 				Some((&call.name, result))
 			}
 			_ => None,
@@ -775,7 +775,7 @@ async fn conductor_discovery_stays_local_until_it_names_a_node(
 		.context
 		.events()
 		.filter_map(|event| match event {
-			aidash_domain::context::ContextEvent::Tool { call, result }
+			aidash_domain::context::ContextEvent::Tool { call, result, .. }
 				if call.name == "agent_discover" =>
 			{
 				Some(result)
@@ -806,7 +806,7 @@ async fn conductor_discovery_stays_local_until_it_names_a_node(
 	}
 	assert!(
 		run.context.events().any(|event| matches!(event,
-			aidash_domain::context::ContextEvent::Tool { call, result }
+			aidash_domain::context::ContextEvent::Tool { call, result, .. }
 				if call.name == "work_handoff"
 					&& result.to_string().contains("Cannot hand work to research@1.0.0")
 		)),
@@ -1128,7 +1128,7 @@ async fn participant_result(scenario: &Scenario, name: &str) -> Value {
 		let runs = scenario.runtime.store.runs(&TEST_FIXTURE).await.unwrap();
 		if let Some(run) = runs.iter().find(|run| run.agent_id == "skill-author")
 			&& let Some(result) = run.context.events().find_map(|event| match event {
-				aidash_domain::context::ContextEvent::Tool { call, result }
+				aidash_domain::context::ContextEvent::Tool { call, result, .. }
 					if call.name == name =>
 				{
 					Some(result.clone())
@@ -2266,7 +2266,7 @@ async fn the_addressed_reader_can_answer_on_the_card_without_control_of_the_work
 				.iter()
 				.map(|run| {
 					let tool = run.context.events().rev().find_map(|event| match event {
-						aidash_domain::context::ContextEvent::Tool { call, result } => {
+						aidash_domain::context::ContextEvent::Tool { call, result, .. } => {
 							Some((call.name.clone(), result.clone()))
 						}
 						_ => None,
@@ -2560,7 +2560,9 @@ async fn settings_open_the_configurators_fixed_team_only_for_a_mapped_administra
 		.context
 		.events()
 		.find_map(|event| match event {
-			ContextEvent::Tool { call, result } if call.name == "tenant_overview" => Some(result),
+			ContextEvent::Tool { call, result, .. } if call.name == "tenant_overview" => {
+				Some(result)
+			}
 			_ => None,
 		})
 		.unwrap();
@@ -2927,7 +2929,7 @@ async fn requester_confirms_only_the_exact_graph_edit(
 		awaited.map(|(_, call)| (call.name, call.arguments))
 	);
 	let applied = waiting.context.events().find_map(|event| match event {
-		aidash_domain::context::ContextEvent::Tool { call, result }
+		aidash_domain::context::ContextEvent::Tool { call, result, .. }
 			if call.name == "topology_apply" =>
 		{
 			Some(result.clone())
@@ -3600,7 +3602,7 @@ async fn the_host_commits_and_replays_only_the_next_executable_task_group(
 	assert_eq!(root.agent_version, aidash_domain::tool::conductor::VERSION);
 	assert!(root.context.events().any(|event| matches!(
 		event,
-		aidash_domain::context::ContextEvent::Tool { call, result }
+		aidash_domain::context::ContextEvent::Tool { call, result, .. }
 			if call.name == "task_plan_read" && result["plan"]["revision"] == 0
 	)));
 	let authority = StepAuthority::begin(&scenario.runtime, &root)
@@ -4665,7 +4667,7 @@ async fn work_handoff_with_a_nil_question_id_is_refused_but_ordinary_handoff_sti
 		.context
 		.events()
 		.filter_map(|event| match event {
-			aidash_domain::context::ContextEvent::Tool { call, result }
+			aidash_domain::context::ContextEvent::Tool { call, result, .. }
 				if call.name == "work_handoff" =>
 			{
 				Some(result.to_string())
@@ -5155,7 +5157,7 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 		if tokio::time::Instant::now() >= deadline {
 			let run = store.run(&TEST_FIXTURE, old_run.id).await.unwrap();
 			let last = run.context.events().rev().find_map(|event| match event {
-				aidash_domain::context::ContextEvent::Tool { call, result } => {
+				aidash_domain::context::ContextEvent::Tool { call, result, .. } => {
 					Some((call.name.clone(), result.clone()))
 				}
 				_ => None,

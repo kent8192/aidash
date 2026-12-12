@@ -74,3 +74,25 @@ fn withheld_text_is_not_streamed_but_tool_progress_is() {
 		InferenceProgress::ToolCall { .. }
 	));
 }
+
+#[test]
+fn closing_capture_drops_media_including_on_a_retry() {
+	use aidash_domain::model::WireApi;
+	use serde_json::json;
+	let buffer = ProgressBuffer::new(Instant::now()).with_request_capture(true);
+	let plain = json!({"messages":[{"role":"user","content":"image_url is just text"}]});
+	buffer.offer_request(WireApi::Chat, "openrouter", &plain, None);
+	assert_eq!(buffer.take_request().unwrap().body, plain.to_string());
+	for part in [
+		json!({"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}),
+		json!({"type":"input_audio","input_audio":{"data":"AA==","format":"wav"}}),
+	] {
+		buffer.offer_request(WireApi::Chat, "openrouter", &plain, None);
+		let body = json!({"messages":[
+			{"role":"user","content":[part]},
+			{"role":"tool","tool_call_id":"read","content":"text"}
+		]});
+		buffer.offer_request(WireApi::Chat, "openrouter", &body, None);
+		assert!(buffer.take_request().is_none());
+	}
+}
