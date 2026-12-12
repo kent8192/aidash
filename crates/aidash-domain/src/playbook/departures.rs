@@ -479,7 +479,7 @@ fn definition(participant: &Participant) -> (&'static str, &str) {
 /// Shape, Threads, Entry Points, Exit Points and Work Queue declarations,
 /// compared once seats keep their IDs on both sides.
 fn structure(written: &Task, plan: &Topology) -> bool {
-	different_structure(&written.topology.placeholders(), plan)
+	different_structure(written.topology.placeholders(), plan)
 }
 
 fn different_structure(team: &Topology, plan: &Topology) -> bool {
