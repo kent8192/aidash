@@ -45,13 +45,16 @@ server checks the placement again before opening the authorization lease,
 posting or reading messages. It returns 404 for confirmed absence and 503
 if an unavailable Cell prevents that confirmation (Issue #751).
 
-The Node Instructions and channel adapters use the active copy's verified
-policy for reads with a Node-owned credential and a local delegation chain.
-They check that credential on the Node. Browser sessions and Tenant-wide
-credentials need a live authority check at home. If that check cannot run,
-the request fails closed. Writes retain the home lock through the commit
-at the Node. This does not provide a distributed transaction for operations
-that must write in both places.
+The API authenticates a Node-owned bearer on its active Cell. A credential
+on a retired copy grants no access. The Tenant Administrator authorizes
+issuance and revocation at home, and the active Cell records the change.
+Channel reads can continue with the Node's verified policy, a Node-owned
+credential and a local delegation chain. Browser sessions and Tenant-wide
+credentials need a live authority check at home. Node Instructions still
+require a browser or Configurator Mapping. If a required authority check
+cannot run, the request fails closed. Writes retain the home lock through
+the commit at the Node. Operations that write in both places use separate
+transactions.
 
 ## Moving a Node
 

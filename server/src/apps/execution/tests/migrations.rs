@@ -4,6 +4,8 @@
 mod deployment;
 #[path = "gateway_row_locks.rs"]
 mod gateway_row_locks;
+#[path = "support/moved_channel.rs"]
+mod moved_channel;
 #[path = "support/settings.rs"]
 mod settings;
 use aidash_server::apps::workspaces::models::Thread;
@@ -1341,10 +1343,11 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 		.unwrap();
 	let api = reinhardt::test::fixtures::server::test_server_guard(
 		aidash_server::routes()
-			.with_di_context(context)
+			.with_di_context(context.clone())
 			.into_server(),
 	)
 	.await;
+	let admin = moved_channel::administrator(&runtime, &context, &api.url).await;
 	let base = format!("{}/api/threads/{chat}", api.url.trim_end_matches('/'));
 	let client = reqwest::Client::new();
 	let post = |content: &str| {
@@ -1582,6 +1585,28 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 			[Expr::value("acme"), Expr::value(node.clone())],
 		))
 		.to_string(PostgresQueryBuilder);
+	// A live copy of the first credential remains on the fenced source.
+	// The second credential must only exist on the destination.
+	let (issued, token) = moved_channel::issue(&admin, &source_pool).await;
+	for bearer in [&reader.token, &token] {
+		history(bearer)
+			.send()
+			.await
+			.unwrap()
+			.error_for_status()
+			.unwrap();
+	}
+	moved_channel::revoke(&admin, reader.credential.id).await;
+	assert_eq!(
+		history(&reader.token)
+			.send()
+			.await
+			.unwrap()
+			.status()
+			.as_u16(),
+		401
+	);
+	moved_channel::assert_active(&admin, issued, reader.credential.id).await;
 	let fresh = command("move-node").output().await.unwrap();
 	assert!(
 		fresh.status.success(),
@@ -1689,7 +1714,16 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 		tx.commit().await.unwrap();
 	};
 	set_home("offline").await;
-	let page = history(&reader.token)
+	assert_eq!(
+		history(&reader.token)
+			.send()
+			.await
+			.unwrap()
+			.status()
+			.as_u16(),
+		401
+	);
+	let page = history(&token)
 		.send()
 		.await
 		.unwrap()
@@ -1776,6 +1810,8 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 		1
 	);
 	tx.commit().await.unwrap();
+	moved_channel::revoke(&admin, issued).await;
+	assert_eq!(history(&token).send().await.unwrap().status().as_u16(), 401);
 	// Return to the retired home, then replay both the current and stale requests.
 	let back = |action: &str| {
 		let mut cmd = deployment_command(&first_db.owner_url, directory);
@@ -1856,6 +1892,9 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 			.iter()
 			.any(|entry| entry["message"]["id"] == after)
 	);
+	for bearer in [&reader.token, &token] {
+		assert_eq!(history(bearer).send().await.unwrap().status().as_u16(), 401);
+	}
 	post("back at home")
 		.send()
 		.await

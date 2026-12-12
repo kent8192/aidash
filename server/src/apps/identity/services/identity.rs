@@ -372,7 +372,7 @@ impl SubjectIdentity {
 	}
 
 	/// Locks this subject's credential and session under an already-held policy.
-	async fn lock_holder(
+	pub(crate) async fn lock_holder(
 		&self,
 		tx: &mut dyn TransactionExecutor,
 		snapshot: Snapshot,

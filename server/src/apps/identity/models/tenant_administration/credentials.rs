@@ -3,6 +3,7 @@
 use super::{TenantAdministrator, rules};
 use crate::apps::identity::models::{AuthorizationCredential, DashboardMapping};
 use crate::apps::identity::serializers::identity::{Credential, IssuedCredential};
+use crate::apps::identity::services::credential_cells::Routes;
 use crate::authorization::Snapshot;
 use crate::database::native::Pool;
 use crate::{Error, Result};
@@ -144,7 +145,7 @@ impl TenantAdministrator {
 	/// only a browser Mapping acts here.
 	pub(crate) async fn issue_credential(
 		&self,
-		db: &Pool,
+		routes: &Routes<'_>,
 		subject: &str,
 		lifetime: i64,
 		deployment_maximum: i64,
@@ -152,7 +153,10 @@ impl TenantAdministrator {
 		aidash_domain::policy::identifier(subject)?;
 		let token = credentials::subject_token(&TenantName::new(self.tenant())?);
 		let own = subject == self.identity.subject;
-		let credential = db
+		let credential = routes
+			.home
+			.store
+			.pool
 			.atomic(&self.scope()?, async |tx| {
 				let snapshot = self.lock(tx, false).await?;
 				if own {
@@ -176,16 +180,20 @@ impl TenantAdministrator {
 							.into(),
 					));
 				}
-				AuthorizationCredential::issue(
-					tx,
-					self.tenant(),
-					subject,
-					crate::authorization::identity::digest(&token),
-					lifetime,
-					&self.revision_actor(),
-					own.then_some(self.mapping_id),
-				)
-				.await
+				routes
+					.issue(tx, &snapshot, subject, async |owner| {
+						AuthorizationCredential::issue(
+							owner,
+							self.tenant(),
+							subject,
+							crate::authorization::identity::digest(&token),
+							lifetime,
+							&self.revision_actor(),
+							own.then_some(self.mapping_id),
+						)
+						.await
+					})
+					.await
 			})
 			.await?;
 		Ok(IssuedCredential { credential, token })
@@ -195,38 +203,48 @@ impl TenantAdministrator {
 	/// those this member issued through its Mapping.
 	pub(crate) async fn credentials(
 		&self,
-		db: &Pool,
+		routes: &Routes<'_>,
 		offset: u64,
 		mine: bool,
 		active: bool,
 	) -> Result<Vec<Credential>> {
-		db.atomic(&self.scope()?, async |tx| {
-			let snapshot = self.lock(tx, false).await?;
-			if !mine {
-				self.require(
-					tx,
-					&snapshot,
-					rules::CREDENTIAL_READ,
-					rules::COLLECTION,
-					json!({}),
-				)
-				.await?;
-			}
-			AuthorizationCredential::visible_page(
-				tx,
-				self.tenant(),
-				mine.then_some(self.mapping_id),
-				offset,
-				active,
-			)
+		routes
+			.home
+			.store
+			.pool
+			.atomic(&self.scope()?, async |tx| {
+				let snapshot = self.lock(tx, false).await?;
+				if !mine {
+					self.require(
+						tx,
+						&snapshot,
+						rules::CREDENTIAL_READ,
+						rules::COLLECTION,
+						json!({}),
+					)
+					.await?;
+				}
+				routes
+					.page(
+						tx,
+						&snapshot,
+						mine.then_some(self.mapping_id),
+						offset,
+						active,
+					)
+					.await
+			})
 			.await
-		})
-		.await
 	}
 
 	/// Revokes a credential this member issued through its Mapping, or any of
 	/// the Tenant's under `credential.revoke`.
-	pub(crate) async fn revoke_credential(&self, db: &Pool, id: Uuid) -> Result<Credential> {
+	pub(crate) async fn revoke_credential(
+		&self,
+		routes: &Routes<'_>,
+		id: Uuid,
+	) -> Result<Credential> {
+		let db = &routes.home.store.control_pool;
 		let may_revoke = self.may_change(db, rules::CREDENTIAL_REVOKE).await?;
 		db.atomic(&self.scope()?, async |tx| {
 			// Revoking waits for the work holding the credential, so it is an
@@ -247,13 +265,57 @@ impl TenantAdministrator {
 				return Err(Error::Forbidden);
 			}
 			let waiting = crate::database::authority_change::raise(tx, self.tenant()).await?;
-			let held = match self.lock(tx, false).await {
-				Ok(snapshot) => AuthorizationCredential::exportable(tx, self.tenant(), id)
-					.await
-					.map(|found| (snapshot, found)),
-				Err(error) => Err(error),
-			};
-			let (snapshot, found) = waiting.settle(tx, held).await?;
+			let held = async {
+				let snapshot = self.lock(tx, false).await?;
+				let remote = routes.remote_credential(tx, &snapshot, id).await?;
+				let found = if remote.is_none() {
+					AuthorizationCredential::exportable(tx, self.tenant(), id).await?
+				} else {
+					None
+				};
+				Ok((snapshot, remote, found))
+			}
+			.await;
+			let (snapshot, remote, found) = waiting.settle(tx, held).await?;
+			if let Some((node, owner)) = remote {
+				// Only a service or agent can own a credential away from home.
+				// Authorize before waiting on the remote lock. Append the audit
+				// afterwards, keeping the Mapping and policy until owner commit.
+				let (input, decision) = self.authorize(
+					&snapshot,
+					rules::CREDENTIAL_REVOKE,
+					&id.to_string(),
+					json!({}),
+				)?;
+				let db = routes.control(owner).await?;
+				return db
+					.atomic(&self.scope()?, async |local| {
+						let waiting =
+							crate::database::authority_change::raise(local, self.tenant()).await?;
+						let held = async {
+							owner.lock_serving(local, self.tenant(), node).await?;
+							AuthorizationCredential::exportable(local, self.tenant(), id)
+								.await?
+								.ok_or_else(|| Error::NotFound("credential".into()))
+						}
+						.await;
+						let row = waiting.settle(local, held).await?;
+						if row.mapping_id.is_some()
+							|| !routes.on_node(&snapshot, &row.subject, node)?
+						{
+							return Err(Error::Forbidden);
+						}
+						super::super::AuthorizationDecision::append(
+							tx,
+							self.tenant(),
+							&input,
+							&decision,
+						)
+						.await?;
+						AuthorizationCredential::revoke_in(local, self.tenant(), id).await
+					})
+					.await;
+			}
 			if found
 				.as_ref()
 				.is_none_or(|credential| credential.mapping_id != Some(self.mapping_id))

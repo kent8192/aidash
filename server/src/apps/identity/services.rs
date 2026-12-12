@@ -4,6 +4,7 @@ pub mod policy;
 
 pub use super::models::states;
 
+pub(crate) mod credential_cells;
 pub mod policies;
 
 pub mod management;

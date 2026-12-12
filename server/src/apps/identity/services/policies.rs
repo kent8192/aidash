@@ -2158,7 +2158,8 @@ impl PolicyAdministration {
 		tenant: String,
 		input: CredentialInput,
 	) -> Result<IssuedCredential> {
-		let f = self.runtime.clone();
+		let routes = super::credential_cells::Routes::load(&self.runtime, &actor, &tenant).await?;
+		let f = &routes.home;
 		if input.child {
 			if origin.is_some() {
 				return Err(Error::Forbidden);
@@ -2167,13 +2168,13 @@ impl PolicyAdministration {
 			if identity.subject != input.subject || identity.http_session.is_some() {
 				return Err(Error::Forbidden);
 			}
-			let mut access = Access::begin(&f.store, &identity).await?;
+			let (mut access, mut lease) = routes.issuer(&identity).await?;
 			let result = async {
 				let name = aidash_domain::tenancy::TenantName::new(&tenant)?;
 				let token = aidash_domain::identity::credentials::subject_token(&name);
 				let credential =
 					crate::apps::identity::models::AuthorizationCredential::issue_child(
-						&mut **access.tx,
+						&mut **lease.as_mut().unwrap_or(&mut access.tx),
 						identity.credential_id,
 						&tenant,
 						&identity.subject,
@@ -2184,6 +2185,11 @@ impl PolicyAdministration {
 				Ok(IssuedCredential { credential, token })
 			}
 			.await;
+			if result.is_ok()
+				&& let Some(tx) = lease
+			{
+				tx.commit().await?;
+			}
 			return access.finish(result).await;
 		}
 		if origin.is_none() {
@@ -2191,7 +2197,7 @@ impl PolicyAdministration {
 			if identity.http_session.is_some() {
 				return Err(Error::Forbidden);
 			}
-			let mut access = Access::begin(&f.store, &identity).await?;
+			let (mut access, mut lease) = routes.issuer(&identity).await?;
 			let result = async {
 				use crate::apps::identity::models::{
 					AuthorizationCredential, DashboardMapping, Tenant,
@@ -2199,7 +2205,7 @@ impl PolicyAdministration {
 				use aidash_domain::policy::SubjectKind;
 				let issuer = AuthorizationCredential::objects()
 					.filter(AuthorizationCredential::field_id().eq(identity.credential_id))
-					.all_with_executor(&mut **access.tx)
+					.all_with_executor(&mut **lease.as_mut().unwrap_or(&mut access.tx))
 					.await
 					.map_err(FrameworkError::from)?
 					.pop()
@@ -2275,26 +2281,35 @@ impl PolicyAdministration {
 				)?;
 				let name = aidash_domain::tenancy::TenantName::new(&tenant)?;
 				let token = aidash_domain::identity::credentials::subject_token(&name);
-				let credential = AuthorizationCredential::issue(
-					&mut **access.tx,
-					&tenant,
-					&input.subject,
-					crate::authorization::identity::digest(&token),
-					input.expires_in_seconds,
-					&format!("subject:{}", identity.subject),
-					None,
-				)
-				.await?;
+				let credential = routes
+					.issue(
+						&mut **access.tx,
+						&access.snapshot,
+						&input.subject,
+						async |owner| {
+							AuthorizationCredential::issue(
+								owner,
+								&tenant,
+								&input.subject,
+								crate::authorization::identity::digest(&token),
+								input.expires_in_seconds,
+								&format!("subject:{}", identity.subject),
+								None,
+							)
+							.await
+						},
+					)
+					.await?;
 				Ok(IssuedCredential { credential, token })
 			}
 			.await;
 			return access.finish(result).await;
 		}
-		self.administrations()
+		TenantAdministrations { runtime: f.clone() }
 			.run(actor, origin, &tenant, async |administrator| {
 				administrator
 					.issue_credential(
-						&f.store.pool,
+						&routes,
 						&input.subject,
 						input.expires_in_seconds,
 						f.config.credential_max_seconds,
@@ -2310,11 +2325,12 @@ impl PolicyAdministration {
 		tenant: String,
 		page: CredentialPage,
 	) -> Result<Vec<Credential>> {
-		let f = self.runtime.clone();
-		self.administrations()
+		let routes = super::credential_cells::Routes::load(&self.runtime, &actor, &tenant).await?;
+		let f = &routes.home;
+		TenantAdministrations { runtime: f.clone() }
 			.run(actor, origin, &tenant, async |administrator| {
 				administrator
-					.credentials(&f.store.pool, page.offset, page.mine, page.active)
+					.credentials(&routes, page.offset, page.mine, page.active)
 					.await
 			})
 			.await
@@ -2325,18 +2341,16 @@ impl PolicyAdministration {
 		origin: Option<BrowserOrigin>,
 		(tenant, id): (String, Uuid),
 	) -> Result<(reinhardt::StatusCode, CredentialRevocation)> {
-		let f = self.runtime.clone();
-		let credential = self
-			.administrations()
+		let routes = super::credential_cells::Routes::load(&self.runtime, &actor, &tenant).await?;
+		let f = &routes.home;
+		let credential = TenantAdministrations { runtime: f.clone() }
 			.run(actor, origin, &tenant, async |administrator| {
 				// Revocation keeps its own pool so a busy API pool cannot delay it.
-				administrator
-					.revoke_credential(&f.store.control_pool, id)
-					.await
+				administrator.revoke_credential(&routes, id).await
 			})
 			.await?;
 		let pending_transactions =
-			crate::transactions::authority::pending(&f, &tenant, Some(id)).await?;
+			crate::transactions::authority::pending(f, &tenant, Some(id)).await?;
 		let status = if pending_transactions.is_empty() {
 			reinhardt::StatusCode::OK
 		} else {

@@ -11,6 +11,8 @@ use tokio::sync::OnceCell;
 
 #[derive(Default)]
 pub(crate) struct Cells {
+	// Only the server constructs a Directory. Workers use Cells::default().
+	directory: bool,
 	groups: BTreeMap<String, (String, OnceCell<ProcessPools>)>,
 }
 
@@ -18,6 +20,80 @@ pub(crate) struct Placement {
 	pub cell: String,
 	pub home: Option<String>,
 	pub moved: bool,
+}
+
+/// Credentials carry a Tenant but no Node. Take a single Directory snapshot
+/// for the search, then verify the owner's receipt in the selected Cell.
+pub(crate) struct TenantPlacements {
+	pub home: String,
+	/// Only exceptions to the original home placement. A Node that returned
+	/// home still has a move receipt and must prove it is active.
+	pub nodes: BTreeMap<String, Placement>,
+}
+
+impl Cells {
+	pub(crate) async fn tenant_placements(
+		&self,
+		directory: &Pool,
+		tenant: &str,
+	) -> Result<TenantPlacements> {
+		if !self.directory {
+			return Ok(TenantPlacements {
+				home: "default".into(),
+				nodes: BTreeMap::new(),
+			});
+		}
+		// The original Tenant tombstone is independent of the destination's
+		// mirrored policy. A surviving local credential cannot resurrect it.
+		let deleted = Query::select()
+			.expr(Expr::value(1_i32))
+			.from(Alias::new("tenant_deletions"))
+			.and_where(Expr::col("tenant").eq(tenant))
+			.and_where(Expr::col("restored_at").is_null())
+			.to_owned();
+		let sql = Query::select()
+			.expr_as(Expr::exists(deleted), Alias::new("deleted"))
+			.column(("tenants", "home_cell"))
+			.column(("node_names", "name"))
+			.column(("node_names", "cell"))
+			.column(("node_names", "cell_generation"))
+			.from(Alias::new("tenants"))
+			.left_join(
+				Alias::new("node_names"),
+				Expr::col(("node_names", "tenant"))
+					.eq(Expr::col(("tenants", "name")))
+					.and(Expr::col(("node_names", "cell_generation")).ne(0_i64).or(
+						Expr::col(("node_names", "cell")).ne(Expr::col(("tenants", "home_cell"))),
+					)),
+			)
+			.and_where(Expr::col(("tenants", "name")).eq(tenant))
+			.to_string(PostgresQueryBuilder);
+		let rows = native::query(&sql)
+			.fetch_all(directory.in_scope(&TenancyScope::tenant(tenant)?))
+			.await?;
+		let first = rows
+			.first()
+			.ok_or_else(|| Error::NotFound("Tenant".into()))?;
+		if first.try_get::<bool>("deleted")? {
+			return Err(Error::TenantDeleted);
+		}
+		let home: String = first.try_get("home_cell")?;
+		let mut nodes = BTreeMap::new();
+		for row in rows {
+			if let Some(node) = row.try_get::<Option<String>>("name")? {
+				let cell: String = row.try_get("cell")?;
+				nodes.insert(
+					node,
+					Placement {
+						home: (cell != home).then(|| home.clone()),
+						cell,
+						moved: row.try_get::<i64>("cell_generation")? != 0,
+					},
+				);
+			}
+		}
+		Ok(TenantPlacements { home, nodes })
+	}
 }
 
 pub(crate) struct ThreadLocation {
@@ -36,6 +112,7 @@ pub(crate) enum Data<'a> {
 impl Cells {
 	pub(crate) fn new(groups: impl IntoIterator<Item = (String, String)>) -> Self {
 		Self {
+			directory: true,
 			groups: groups
 				.into_iter()
 				.map(|(name, url)| (name, (url, OnceCell::new())))
