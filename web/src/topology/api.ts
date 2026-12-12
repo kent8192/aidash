@@ -37,15 +37,38 @@ export type QueueItemStatus =
   | "failed"
   | "fold_conflict"
   | "cancelled";
+export type QueueItemParticipant = {
+  id: string;
+  task_id?: string | null;
+  status: string;
+  wait_reason?: string | null;
+};
+export type QueueItemHistoryEntry = {
+  seq: number;
+  operation: string;
+  from?: string | null;
+  to?: string | null;
+  thread?: string | null;
+  round?: number | null;
+  request_id?: string | null;
+  reason?: string | null;
+};
 export type ManifestEntry = {
   item_id: string;
   wave: string;
+  wave_name?: string | null;
   status: QueueItemStatus;
+  attempts?: number;
+  wait_reason?: string | null;
+  revision?: number;
   output_dir: string;
   child_task_id?: string | null;
   summary?: string | null;
   error?: string | null;
   acp?: AcpItemMetadata | null;
+  participants?: QueueItemParticipant[];
+  history?: QueueItemHistoryEntry[];
+  topology?: Topology | null;
 };
 export type SignInHold = {
   profile: { requester: string; harness: string };
@@ -70,6 +93,7 @@ export type WorkQueueSummary = {
   cancelled: number;
   current_concurrency: number;
   max_concurrency?: number | null;
+  capacity_waiting?: boolean;
   circuit_broken: boolean;
   sign_in_hold?: SignInHold | null;
   outage_hold?: SharedOutageHold | null;

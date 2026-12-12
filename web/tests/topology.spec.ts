@@ -838,3 +838,531 @@ for (const [id, source] of [
     await expect(graph.locator("[data-topology-thread] circle")).toHaveCount(1);
   });
 }
+
+function ocrRevisionDoc(includeAuditor: boolean): Topology {
+  const participants = [
+    member("feeder"),
+    member("reader"),
+    member("reviewer"),
+    ...(includeAuditor ? [member("auditor")] : []),
+    member("joiner"),
+    member("collector"),
+  ];
+  const threads: Topology["threads"] = [
+    {
+      id: "feed-read",
+      participants: ["feeder", "reader"],
+      writers: ["feeder", "reader"],
+      ask: [],
+      pass: [["feeder", "reader"]],
+      why: "Submit pages to queue",
+    },
+    {
+      id: "read-review",
+      participants: ["reader", "reviewer"],
+      writers: ["reader", "reviewer"],
+      ask: [["reader", "reviewer"]],
+      pass: [["reader", "reviewer"]],
+      why: "Check OCR extraction",
+    },
+    {
+      id: "review-join",
+      participants: ["reviewer", "joiner"],
+      writers: ["reviewer", "joiner"],
+      ask: [],
+      pass: [["reviewer", "joiner"]],
+      why: "Deliver reviewed reading",
+    },
+    ...(includeAuditor
+      ? [
+          {
+            id: "read-audit",
+            participants: ["reader", "auditor"],
+            writers: ["reader", "auditor"],
+            ask: [],
+            pass: [["reader", "auditor"]] as [string, string][],
+            why: "Run parallel figure audit",
+          },
+          {
+            id: "audit-join",
+            participants: ["auditor", "joiner"],
+            writers: ["auditor", "joiner"],
+            ask: [],
+            pass: [["auditor", "joiner"]] as [string, string][],
+            why: "Join audited figures",
+          },
+        ]
+      : []),
+    {
+      id: "join-read-back",
+      participants: ["joiner", "reader"],
+      writers: ["joiner", "reader"],
+      ask: [],
+      pass: [["joiner", "reader"]],
+      back: [{ pair: ["joiner", "reader"], rounds: 2, control: "fixed" }],
+      why: "Request re-read if checks disagree",
+    },
+    {
+      id: "collect",
+      participants: ["joiner", "collector"],
+      writers: ["joiner", "collector"],
+      ask: [],
+      pass: [["joiner", "collector"]],
+      why: "Deliver verified page",
+    },
+  ];
+  return {
+    participants,
+    threads,
+    entry_points: ["feeder"],
+    exit_points: ["collector"],
+    why_entry_exit: "Feeder submits pages and Collector gathers verified OCR",
+    load_balancing: [
+      {
+        queue: "ocr-pages",
+        members: includeAuditor
+          ? ["reader", "reviewer", "auditor", "joiner"]
+          : ["reader", "reviewer", "joiner"],
+        scaling: { mode: "dynamic" },
+        completion_criteria: "Each page is read, reviewed, and joined",
+        why: "Isolate each OCR page in its own internal topology",
+      },
+    ],
+  };
+}
+
+test("Graph View expands only the selected Work Queue item with pinned revision, participants, history, and outputs", async ({
+  page,
+}) => {
+  const rev1Doc = ocrRevisionDoc(false);
+  const rev2Doc = ocrRevisionDoc(true);
+  await open(page, {
+    ...snapshot,
+    topology: { revision: 2, document: rev2Doc },
+    work_queues: [
+      {
+        queue: "ocr-pages",
+        current_wave: "wave-2",
+        total: 3,
+        pending: 1,
+        running: 1,
+        waiting_outage: 0,
+        completed: 1,
+        failed: 0,
+        fold_conflicts: 0,
+        cancelled: 0,
+        current_concurrency: 2,
+        max_concurrency: 2,
+        capacity_waiting: true,
+        circuit_broken: false,
+        items: [
+          {
+            item_id: "page-01",
+            wave: "wave-1",
+            wave_name: "OCR Batch",
+            status: "running",
+            attempts: 2,
+            wait_reason: "Waiting for reviewer reply on req-page-1",
+            revision: 1,
+            output_dir: "/work/queues/ocr-pages/page-01/",
+            child_task_id: "item-task-01",
+            participants: [
+              {
+                id: "reader",
+                task_id: "task-reader-01",
+                status: "waiting_on_person",
+                wait_reason: "Waiting on req-page-1",
+              },
+              {
+                id: "reviewer",
+                task_id: "task-reviewer-01",
+                status: "running",
+              },
+            ],
+            history: [
+              {
+                seq: 2,
+                operation: "ask",
+                from: "reader",
+                to: "reviewer",
+                thread: "read-review",
+                request_id: "req-page-1",
+                reason: "Verify table numbers",
+              },
+              {
+                seq: 1,
+                operation: "dispatch",
+                to: "reader",
+                thread: "feed-read",
+              },
+              {
+                seq: 3,
+                operation: "back_pass",
+                from: "joiner",
+                to: "reader",
+                thread: "join-read-back",
+                round: 1,
+                reason: "Re-read blurry footer",
+              },
+              {
+                seq: 4,
+                operation: "retry",
+                to: "reviewer",
+                reason: "Recovered Pod restart",
+              },
+            ],
+            topology: rev1Doc,
+          },
+          {
+            item_id: "page-02",
+            wave: "wave-2",
+            wave_name: "OCR Batch",
+            status: "completed",
+            attempts: 1,
+            revision: 2,
+            output_dir: "/work/queues/ocr-pages/page-02/",
+            child_task_id: "item-task-02",
+            summary: "Completed page 2 with audited figures",
+            acp: {
+              exchange_id: "ex-page-02",
+              harness: "claude-code",
+              saved_files: [
+                {
+                  path: "/work/queues/ocr-pages/page-02/page-02.md",
+                  sha256: "abcdef1234567890abcdef",
+                  bytes: 1280,
+                },
+              ],
+            },
+            participants: [
+              { id: "reader", status: "completed" },
+              { id: "reviewer", status: "completed" },
+              { id: "auditor", status: "completed" },
+              { id: "joiner", status: "completed" },
+            ],
+            history: [
+              {
+                seq: 1,
+                operation: "dispatch",
+                to: "reader",
+                thread: "feed-read",
+              },
+              {
+                seq: 2,
+                operation: "reply",
+                from: "reviewer",
+                to: "reader",
+                thread: "read-review",
+                request_id: "req-page-2",
+              },
+              {
+                seq: 3,
+                operation: "join",
+                from: "auditor",
+                to: "joiner",
+                thread: "audit-join",
+              },
+              {
+                seq: 4,
+                operation: "complete",
+                from: "joiner",
+                to: "collector",
+                thread: "collect",
+              },
+            ],
+            topology: rev2Doc,
+          },
+        ],
+      },
+    ],
+  });
+
+  const badge = page.getByRole("button", { name: /Work Queue: ocr-pages/ });
+  await expect(badge).toContainText("1/3");
+  await expect(badge).toContainText("Running 1");
+  await expect(badge).toContainText("Concurrency 2/2");
+  await expect(badge).toContainText("Capacity waiting");
+
+  await badge.click();
+  const panel = page.getByRole("region", { name: "Work Queue · ocr-pages" });
+  await expect(panel).toContainText("OCR Batch (wave-1)");
+  await expect(panel).toContainText("OCR Batch (wave-2)");
+  await expect(panel).toContainText("Attempts: 2");
+  await expect(panel).toContainText("Revision 1 (pinned)");
+  await expect(panel).toContainText(
+    "Waiting: Waiting for reviewer reply on req-page-1",
+  );
+  await expect(
+    page.getByRole("region", { name: "Work Queue item details · page-01" }),
+  ).toHaveCount(0);
+
+  await panel.getByRole("button", { name: "page-01 Expand item" }).click();
+  const page1Details = page.getByRole("region", {
+    name: "Work Queue item details · page-01",
+  });
+  await expect(page1Details).toBeVisible();
+  await expect(
+    page.getByRole("region", { name: "Work Queue item details · page-02" }),
+  ).toHaveCount(0);
+  await expect(page1Details).toContainText("Item Topology (Revision 1)");
+  await expect(page1Details).toContainText("task-reader-01");
+  await expect(page1Details).toContainText("Request: req-page-1");
+  await expect(page1Details).toContainText("Round 1");
+  await expect(page1Details).toContainText("Recovered Pod restart");
+  await expect(page1Details).toContainText("Back Pass · ×2 · Fixed");
+
+  await panel.getByRole("button", { name: "page-02 Expand item" }).click();
+  await expect(page1Details).toHaveCount(0);
+  const page2Details = page.getByRole("region", {
+    name: "Work Queue item details · page-02",
+  });
+  await expect(page2Details).toBeVisible();
+  await expect(page2Details).toContainText("Item Topology (Revision 2)");
+  await expect(page2Details).toContainText("Joins: joiner");
+  await expect(page2Details).toContainText(
+    "Completed page 2 with audited figures",
+  );
+  await expect(page2Details).toContainText("page-02.md (1280 B");
+});
+
+test("Replay reconstructs Work Queue revision changes and hides unauthorized stale historical data", async ({
+  page,
+}) => {
+  const rev1Doc = ocrRevisionDoc(false);
+  const rev2Doc = ocrRevisionDoc(true);
+  const snapRev1: Snapshot = {
+    ...snapshot,
+    topology: { revision: 1, document: rev1Doc },
+    work_queues: [
+      {
+        queue: "ocr-pages",
+        current_wave: "wave-1",
+        total: 1,
+        pending: 0,
+        running: 1,
+        waiting_outage: 0,
+        completed: 0,
+        failed: 0,
+        fold_conflicts: 0,
+        cancelled: 0,
+        current_concurrency: 1,
+        max_concurrency: 2,
+        capacity_waiting: true,
+        circuit_broken: false,
+        items: [
+          {
+            item_id: "page-01",
+            wave: "wave-1",
+            wave_name: "OCR Batch",
+            status: "running",
+            attempts: 1,
+            wait_reason: "Waiting for Pod capacity",
+            revision: 1,
+            output_dir: "/work/queues/ocr-pages/page-01/",
+            participants: [{ id: "reader", status: "running" }],
+            history: [
+              {
+                seq: 1,
+                operation: "wait",
+                to: "reader",
+                reason: "Waiting for Pod capacity",
+              },
+            ],
+            topology: rev1Doc,
+          },
+        ],
+      },
+    ],
+  };
+  const snapRev2Mixed: Snapshot = {
+    ...snapshot,
+    topology: { revision: 2, document: rev2Doc },
+    work_queues: [
+      {
+        queue: "ocr-pages",
+        current_wave: "wave-2",
+        total: 2,
+        pending: 0,
+        running: 2,
+        waiting_outage: 0,
+        completed: 0,
+        failed: 0,
+        fold_conflicts: 0,
+        cancelled: 0,
+        current_concurrency: 2,
+        max_concurrency: 2,
+        capacity_waiting: false,
+        circuit_broken: false,
+        items: [
+          {
+            item_id: "page-01",
+            wave: "wave-1",
+            wave_name: "OCR Batch",
+            status: "running",
+            attempts: 2,
+            wait_reason: "Waiting for reviewer reply (req-r1)",
+            revision: 1,
+            output_dir: "/work/queues/ocr-pages/page-01/",
+            participants: [
+              { id: "reader", status: "waiting_on_person" },
+              { id: "reviewer", status: "running" },
+            ],
+            history: [
+              {
+                seq: 1,
+                operation: "dispatch",
+                to: "reader",
+                thread: "feed-read",
+              },
+              {
+                seq: 2,
+                operation: "ask",
+                from: "reader",
+                to: "reviewer",
+                thread: "read-review",
+                request_id: "req-r1",
+              },
+            ],
+            topology: rev1Doc,
+          },
+          {
+            item_id: "page-02",
+            wave: "wave-2",
+            wave_name: "OCR Batch",
+            status: "running",
+            attempts: 1,
+            revision: 2,
+            output_dir: "/work/queues/ocr-pages/page-02/",
+            topology: rev2Doc,
+          },
+        ],
+      },
+    ],
+  };
+  const snapRev2Done: Snapshot = {
+    ...snapshot,
+    topology: { revision: 2, document: rev2Doc },
+    work_queues: [
+      {
+        queue: "ocr-pages",
+        current_wave: "wave-2",
+        total: 2,
+        pending: 0,
+        running: 0,
+        waiting_outage: 0,
+        completed: 2,
+        failed: 0,
+        fold_conflicts: 0,
+        cancelled: 0,
+        current_concurrency: 0,
+        max_concurrency: 2,
+        capacity_waiting: false,
+        circuit_broken: false,
+        items: [
+          {
+            item_id: "page-01",
+            wave: "wave-1",
+            wave_name: "OCR Batch",
+            status: "completed",
+            attempts: 2,
+            revision: 1,
+            output_dir: "/work/queues/ocr-pages/page-01/",
+            summary: "Page 1 verified on rev 1",
+            topology: rev1Doc,
+          },
+          {
+            item_id: "page-02",
+            wave: "wave-2",
+            wave_name: "OCR Batch",
+            status: "completed",
+            attempts: 1,
+            revision: 2,
+            output_dir: "/work/queues/ocr-pages/page-02/",
+            summary: "Page 2 audited on rev 2",
+            topology: rev2Doc,
+          },
+        ],
+      },
+    ],
+  };
+
+  await open(page, snapRev2Done);
+  let mode: "full" | "redacted" | "denied" = "full";
+  await page.route("**/api/threads/thread-one/topology/history", (route) => {
+    if (mode === "denied") {
+      return route.fulfill({ status: 403, json: { error: "forbidden" } });
+    }
+    const stripQueues = (snap: Snapshot): Snapshot =>
+      mode === "redacted" ? { ...snap, work_queues: [] } : snap;
+    return route.fulfill({
+      json: {
+        started_at: "2026-01-01T00:00:00Z",
+        initial: { ...snapshot, topology: null, work_queues: [] },
+        events: [
+          {
+            id: "ev-1",
+            kind: "participant_state",
+            at: "2026-01-01T00:00:10Z",
+            summary: "Queue item page-01 waiting for Pod capacity",
+            snapshot: stripQueues(snapRev1),
+          },
+          {
+            id: "ev-2",
+            kind: "topology_update",
+            at: "2026-01-01T00:00:20Z",
+            summary: "Added auditor in revision 2",
+            snapshot: stripQueues(snapRev2Mixed),
+          },
+          {
+            id: "ev-3",
+            kind: "verdict",
+            at: "2026-01-01T00:00:30Z",
+            summary: "Both waves completed",
+            snapshot: stripQueues(snapRev2Done),
+          },
+        ],
+        next_cursor: null,
+      },
+    });
+  });
+
+  await page.getByRole("button", { name: "Replay", exact: true }).click();
+  await page.getByRole("button", { name: "Next event" }).click();
+  await expect(page.getByText("Revision: 1")).toBeVisible();
+  await page.getByRole("button", { name: /Work Queue: ocr-pages/ }).click();
+  const panel = page.getByRole("region", { name: "Work Queue · ocr-pages" });
+  await expect(panel).toContainText("Capacity waiting");
+  await expect(panel).toContainText("Waiting: Waiting for Pod capacity");
+  await panel.getByRole("button", { name: "page-01 Expand item" }).click();
+  const details = page.getByRole("region", {
+    name: "Work Queue item details · page-01",
+  });
+  await expect(details).toContainText("Item Topology (Revision 1)");
+
+  await page.getByRole("button", { name: "Next event" }).click();
+  await expect(page.getByText("Revision: 2")).toBeVisible();
+  await expect(panel).toContainText("Concurrency 2/2");
+  await expect(panel).toContainText("Revision 1 (pinned)");
+  await expect(panel).toContainText("page-02");
+  await expect(details).toContainText("Request: req-r1");
+  await expect(details).toContainText("Waiting: Waiting for reviewer reply");
+
+  await page.getByRole("button", { name: "Next event" }).click();
+  await expect(panel).toContainText("Concurrency 0/2");
+  await expect(details).toContainText("Page 1 verified on rev 1");
+
+  await page.getByRole("button", { name: "Previous event" }).click();
+  await page.getByRole("button", { name: "Previous event" }).click();
+  await expect(page.getByText("Page 1 verified on rev 1")).toHaveCount(0);
+  await expect(details).toContainText("Waiting for Pod capacity");
+
+  mode = "redacted";
+  await expect(details).toHaveCount(0);
+  await expect(panel).toContainText("No items queued yet.");
+
+  mode = "denied";
+  await expect(page.getByRole("alert")).toContainText(
+    "Your current permissions do not allow this operation.",
+  );
+  await expect(panel).toHaveCount(0);
+});

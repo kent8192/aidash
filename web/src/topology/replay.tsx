@@ -50,15 +50,19 @@ export function ThreadReplay({
   exchange: () => void;
 }) {
   const { t, locale } = useI18n();
-  const replayIds = useRef<Set<string> | null>(null);
+  const replayIds = useRef<{ key: string; ids: Set<string> } | null>(null);
+  const generation = transportGeneration();
   const history = useQuery({
-    queryKey: ["thread-replay", transportGeneration(), id],
+    queryKey: ["thread-replay", generation, id],
     queryFn: async ({ signal }) => {
+      const sessionKey = `${generation}:${id}`;
       const page = await readReplay(id, signal);
       // Freeze the recorded interval while fresh reads may withdraw any frame.
       const allowedAtStart =
-        replayIds.current ?? new Set(page.events.map((e) => e.id));
-      replayIds.current = allowedAtStart;
+        replayIds.current?.key === sessionKey
+          ? replayIds.current.ids
+          : new Set(page.events.map((e) => e.id));
+      replayIds.current = { key: sessionKey, ids: allowedAtStart };
       return {
         ...page,
         events: page.events.filter((e) => allowedAtStart.has(e.id)),
