@@ -261,12 +261,40 @@ pub async fn publication_graph(
 	result.sort_by_key(|d| (d.reference.id.clone(), d.reference.version.clone()));
 	Ok(result)
 }
+/// Only the host stages a Playbook's dependency tree. User bindings are
+/// always limited to references authored directly on the submitted entry.
+pub(super) enum Resolution<'a> {
+	Submitted(&'a [DependencyBinding]),
+	PlaybookChild,
+}
+
 pub async fn resolve(
 	scope: &mut dyn DefinitionScope,
 	validation: &DefinitionValidation,
 	source: &Version,
 	config: &Value,
 	submitted: &[DependencyBinding],
+	secrets: &BTreeMap<String, String>,
+	node: &str,
+) -> Result<(Entry, Vec<EntityRef>, Vec<DependencyBinding>)> {
+	resolve_with(
+		scope,
+		validation,
+		source,
+		config,
+		Resolution::Submitted(submitted),
+		secrets,
+		node,
+	)
+	.await
+}
+
+pub(super) async fn resolve_with(
+	scope: &mut dyn DefinitionScope,
+	validation: &DefinitionValidation,
+	source: &Version,
+	config: &Value,
+	resolution: Resolution<'_>,
 	secrets: &BTreeMap<String, String>,
 	node: &str,
 ) -> Result<(Entry, Vec<EntityRef>, Vec<DependencyBinding>)> {
@@ -349,12 +377,16 @@ pub async fn resolve(
 	// exact reference until the package's own dependency supplies one. The seat
 	// still stands for that dependency.
 	let seats = if entry.kind == aidash_domain::playbook::KIND {
-		super::playbooks::agent_ids(&entry.config)
+		super::playbooks::unversioned_agent_ids(&entry.config)
 	} else {
 		Default::default()
 	};
 	let is_direct = |reference: &EntityRef| {
 		direct.iter().any(|(r, _)| *r == *reference) || seats.contains(&reference.id)
+	};
+	let (submitted, use_package_tree) = match resolution {
+		Resolution::Submitted(bindings) => (bindings, source.kind == aidash_domain::playbook::KIND),
+		Resolution::PlaybookChild => (&[][..], true),
 	};
 	let mut bindings = vec![];
 	let mut seen = BTreeSet::new();
@@ -375,8 +407,10 @@ pub async fn resolve(
 		let target = if let Some(binding) = submitted.iter().find(|b| b.source == dep.reference) {
 			binding.target.clone()
 		} else if let Some(package) = &dep.package
-			&& (is_direct(&dep.reference) || source.kind == aidash_domain::playbook::KIND)
+			&& (is_direct(&dep.reference) || use_package_tree)
 		{
+			// The transaction already maps each frozen package to its staged
+			// Tenant copy. Check the copy's kind and provenance below as usual.
 			let id = installation_id(scope.tenant(), package);
 			let installed = scope.installation(&id).await?;
 			if let Some(installed) = installed {

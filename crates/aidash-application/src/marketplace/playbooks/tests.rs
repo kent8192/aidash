@@ -944,7 +944,7 @@ async fn installing_just_the_playbook_stages_the_listed_writer_once_before_the_p
 	let mut book = list(&mut scope, &frozen, "book-package");
 	book.dependencies = dependencies;
 	scope.versions.insert(book.key.clone(), book.clone());
-	// The receiving Tenant has its own Node defaults, but neither of the
+	// The receiving Tenant has its own Node defaults but none of the
 	// publisher's definitions. Resolving the Agent loads its built-in bindings.
 	scope.entries.clear();
 	for entry in crate::test_support::builtin_entries(NODE) {
@@ -988,6 +988,20 @@ async fn installing_just_the_playbook_stages_the_listed_writer_once_before_the_p
 			.values()
 			.all(|i| i.active_revision.is_none())
 	);
+	// Even the exact installed target cannot be submitted as a binding
+	// for an indirect edge. Only the host maps the frozen package tree.
+	let mut indirect = command.clone();
+	indirect.idempotency_key = uuid::Uuid::new_v4();
+	indirect
+		.bindings
+		.push(aidash_domain::marketplace::DependencyBinding {
+			source: reference(&nested),
+			target: reference(copy("nested")),
+		});
+	assert!(matches!(
+		install(&mut scope, &validation(), &book.key, &indirect, NODE).await,
+		Err(Error::Forbidden)
+	));
 	let replay = install(&mut scope, &validation(), &book.key, &command, NODE)
 		.await
 		.unwrap();

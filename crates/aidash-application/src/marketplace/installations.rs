@@ -175,12 +175,12 @@ async fn stage_dependencies(
 	while let Some((source, ready)) = pending.pop() {
 		if ready {
 			let install = admit_install(scope, &source).await?;
-			let resolved = definitions::resolve(
+			let resolved = definitions::resolve_with(
 				scope,
 				validation,
 				&source,
 				&json!({}),
-				&[],
+				definitions::Resolution::PlaybookChild,
 				&BTreeMap::new(),
 				node,
 			)

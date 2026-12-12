@@ -120,10 +120,10 @@ pub fn seat_agents(playbook: &Playbook) -> Vec<SeatAgent> {
 	agents
 }
 
-/// Every Agent the document's seats recommend, by ID and without a version.
+/// Only unversioned recommendations need an ID-only match.
 /// An installed Playbook still stands for the exact dependency its package
 /// records when the seat names none.
-pub fn agent_ids(config: &Value) -> BTreeSet<String> {
+pub(super) fn unversioned_agent_ids(config: &Value) -> BTreeSet<String> {
 	config
 		.get("tasks")
 		.and_then(Value::as_array)
@@ -136,7 +136,10 @@ pub fn agent_ids(config: &Value) -> BTreeSet<String> {
 		.flatten()
 		.filter(|seat| seat.get("kind").and_then(Value::as_str) == Some("agent"))
 		.filter_map(|seat| seat.get("ref").and_then(Value::as_str))
-		.map(|recommended| split(recommended).0.to_owned())
+		.filter_map(|recommended| {
+			let (id, version) = split(recommended);
+			version.is_none().then(|| id.to_owned())
+		})
 		.collect()
 }
 
