@@ -154,6 +154,7 @@ class Runner(AllocationJournal):
     # Set once the startup isolation proof passes. Without it the Runner takes
     # no new work and restarts nothing it recovered; stops and status still work.
     proven = False
+    _pending_admission_probe = None
 
     def __init__(self, config):
         self.config = config
@@ -490,16 +491,31 @@ class Runner(AllocationJournal):
             delay = (ADMISSION_RETRY_SECONDS if self.task_admission_waiting
                      else min(delay * 2, ADMISSION_RETRY_MAX_SECONDS))
 
+    def _cleanup_admission_probe(self):
+        from task_pods import allocation_key
+
+        if self._pending_admission_probe is None:
+            return
+        controller, binding = self._pending_admission_probe
+        try:
+            controller.delete(allocation_key(binding))
+            self.task_pods.forget(binding)
+        except Exception as failure:
+            detail = str(failure) or type(failure).__name__
+            raise RuntimeError('admission cleanup failed: ' + detail) from failure
+        self._pending_admission_probe = None
+
     def activate_execution_pods(self):
         """Enable Task Pods after a disposable placement passes admission."""
         config = self.execution_pods.config
-        self.execution_pods.admission_error = 'Execution Pods are disabled'
         if not config.get('enabled'):
+            self.execution_pods.admission_error = 'Execution Pods are disabled'
             return
         from task_layer import EMPTY_MANIFEST
-        from task_pods import allocation_key
+        from task_pods import allocation_key, select_image_source
         try:
-            from task_pods import select_image_source
+            # Finish retiring the previous probe before allocating any new resources.
+            self._cleanup_admission_probe()
             config['resolved_image_source'] = select_image_source(self, config)
             self.execution_pods.sweep_canaries()
             if config.get('allow_docker'):
@@ -519,7 +535,6 @@ class Runner(AllocationJournal):
                            pod_generation=1, task_generation=1, scratch_space_id=str(uuid.uuid4()),
                            base_manifest=EMPTY_MANIFEST, manifest_bytes=2)
             scratch_id = allocation_key(binding)
-            controller = None
             error = None
             cache_full = False
             try:
@@ -529,21 +544,19 @@ class Runner(AllocationJournal):
                             'capacity_bytes': config.get('admission_capacity_bytes', 5 << 30),
                             'docker_enabled': False}
                 # The disposable startup admission precedes the server's lease loop.
-                self.task_pods.deadlines[(allocation, 1)] = int(time.time()) + 1900
                 controller = self.task_pods.controller(binding)
+                self._pending_admission_probe = controller, binding
+                self.task_pods.deadlines[(allocation, 1)] = int(time.time()) + 1900
                 controller.admitted = True  # Only the disposable probe may run before admission.
                 controller.ensure(dict(settings, placement=binding, _admission=True))
             except Exception as failure:
                 error = str(failure) or type(failure).__name__
                 cache_full = isinstance(failure, ExecutionPodError) and failure.code == 'node_cache_full'
             try:
-                if controller:
-                    controller.delete(scratch_id)
-                    self.task_pods.forget(binding)
-            except Exception as failure:
+                self._cleanup_admission_probe()
+            except RuntimeError as failure:
                 cache_full = False
-                detail = str(failure) or type(failure).__name__
-                error = (error + '; ' if error else '') + 'admission cleanup failed: ' + detail
+                error = (error + '; ' if error else '') + str(failure)
                 break
             if not error or cache_full:
                 break
