@@ -86,6 +86,51 @@ impl RetryFixture {
 		tx.commit().await.unwrap();
 		self.store.task(&self.scope, task.id).await.unwrap()
 	}
+
+	async fn complete(&self, task: &Task) -> String {
+		let key = format!("complete-{}", task.id);
+		let mut verdict = None;
+		let mut publication = crate::apps::execution::repositories::store::Publication::default();
+		if let Some(goal) = &task.goal {
+			let run_id = Uuid::new_v4();
+			let judgment = aidash_domain::goal::Judgment {
+				verdict: aidash_domain::goal::Verdict::Met,
+				reason: "Goal met".into(),
+			};
+			let record = aidash_domain::goal::VerdictRecord {
+				run_id,
+				response_epoch: 1,
+				goal: goal.clone(),
+				judgment: judgment.clone(),
+				model: None,
+				cost_nanocredits: None,
+				judged_at: Utc::now(),
+			};
+			let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
+			crate::apps::workspaces::repositories::goals::record(&mut *tx, task.id, &record)
+				.await
+				.unwrap();
+			tx.commit().await.unwrap();
+			verdict = Some(judgment);
+			publication =
+				crate::apps::execution::repositories::store::Publication::by(run_id, false);
+		}
+		self.store
+			.complete_from_run(
+				&self.scope,
+				task.id,
+				"alice",
+				&key,
+				&aidash_domain::deliverable::Completion::new(task.id, &key, "done".into(), verdict),
+				publication,
+				None,
+				&[],
+			)
+			.await
+			.unwrap()
+			.1
+			.text
+	}
 }
 
 #[rstest::rstest]
@@ -273,6 +318,17 @@ async fn a_host_owned_item_pins_its_input_for_later_participants(
 	let reviewer = f.task(Some(item.id), None, "RUNNING").await;
 	let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
 	let lower = base(&f.store, &mut tx, "acme", space).await.unwrap();
+	let initial_digest = store_blob(&f.store, &mut tx, b"initial input").await;
+	let initial = bases::version(
+		&f.store,
+		&mut tx,
+		"acme",
+		space,
+		&SpaceBaseManifest::new(BTreeMap::from([("input.txt".into(), initial_digest)])).unwrap(),
+		false,
+	)
+	.await
+	.unwrap();
 	let mut source = new_layer(
 		Uuid::new_v4(),
 		"acme",
@@ -283,7 +339,7 @@ async fn a_host_owned_item_pins_its_input_for_later_participants(
 		None,
 		0,
 	);
-	source.retained_version_id = Some(lower.id);
+	source.retained_version_id = Some(initial.id);
 	TaskLayer::objects()
 		.insert_with_executor(&mut *tx, &source)
 		.await
@@ -291,15 +347,19 @@ async fn a_host_owned_item_pins_its_input_for_later_participants(
 	record_layer_source(&mut tx, "acme", item.id, feeder.id)
 		.await
 		.unwrap();
-	let (_, first, _, _) = fold::child_base(&f.store, &mut tx, "acme", space, reader.id, lower)
-		.await
-		.unwrap();
+	let (first_ancestor, first, _, _) =
+		fold::child_base(&f.store, &mut tx, "acme", space, reader.id, lower.clone())
+			.await
+			.unwrap();
+	assert_eq!(first.id, initial.id);
+	assert_eq!(first_ancestor, lower.id);
+	let newer_digest = store_blob(&f.store, &mut tx, b"updated input").await;
 	let newer = bases::version(
 		&f.store,
 		&mut tx,
 		"acme",
 		space,
-		&SpaceBaseManifest::default(),
+		&SpaceBaseManifest::new(BTreeMap::from([("input.txt".into(), newer_digest)])).unwrap(),
 		false,
 	)
 	.await
@@ -310,10 +370,13 @@ async fn a_host_owned_item_pins_its_input_for_later_participants(
 		.save_with_executor(&mut *tx, &source)
 		.await
 		.unwrap();
-	let (_, second, _, _) = fold::child_base(&f.store, &mut tx, "acme", space, reviewer.id, newer)
-		.await
-		.unwrap();
+	let (second_ancestor, second, _, _) =
+		fold::child_base(&f.store, &mut tx, "acme", space, reviewer.id, newer)
+			.await
+			.unwrap();
 	assert_eq!(first.id, second.id);
+	assert_eq!(first_ancestor, second_ancestor);
+	tx.commit().await.unwrap();
 }
 
 async fn store_blob(
@@ -614,43 +677,9 @@ async fn item_modifying_unfolded_feeder_files_folds_without_false_conflict(
 	};
 	let _ = feeder_tree;
 
-	let reader_key = format!("complete-{}", reader.id);
-	f.store
-		.complete_from_run(
-			&f.scope,
-			reader.id,
-			"alice",
-			&reader_key,
-			&aidash_domain::deliverable::Completion::new(
-				reader.id,
-				&reader_key,
-				"done".into(),
-				None,
-			),
-			Default::default(),
-			None,
-			&[],
-		)
-		.await
-		.unwrap();
+	f.complete(&reader).await;
 
-	let item_key = format!("complete-{}", item.id);
-	let item_text = f
-		.store
-		.complete_from_run(
-			&f.scope,
-			item.id,
-			"alice",
-			&item_key,
-			&aidash_domain::deliverable::Completion::new(item.id, &item_key, "done".into(), None),
-			Default::default(),
-			None,
-			&[],
-		)
-		.await
-		.unwrap()
-		.1
-		.text;
+	let item_text = f.complete(&item).await;
 	assert!(!item_text.contains("Fold conflict"), "{item_text}");
 
 	let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();

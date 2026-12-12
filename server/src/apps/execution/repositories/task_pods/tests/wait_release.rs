@@ -158,10 +158,29 @@ async fn start_stub_runner(state: Arc<Mutex<StubState>>) -> String {
 	url
 }
 
+fn pending_for_phase(phase: &str) -> Value {
+	use aidash_domain::run_state::{
+		ReadyState, ResumeState, RunState, ThinkingState, ToolCallState, WaitingState, encode,
+	};
+	let state = match phase {
+		"READY" => RunState::Ready(ReadyState::default()),
+		"THINKING" => RunState::Thinking(ThinkingState::default()),
+		"TOOL_CALL" => RunState::ToolCall(Box::new(ToolCallState::default())),
+		"WAITING" => RunState::Waiting(Box::new(WaitingState::TaskWait {
+			wake_at: Utc::now() + chrono::Duration::minutes(30),
+			cursor: 0,
+			resume: ResumeState::Ready(ReadyState::default()),
+		})),
+		other => panic!("unsupported test run phase {other}"),
+	};
+	encode(&state, &Default::default()).unwrap()
+}
+
 struct Rig {
 	store: Store,
 	scope: TenancyScope,
 	thread_id: Uuid,
+	node: aidash_domain::nodes::NodeName,
 	space: Uuid,
 	settings: ExecutionPodSettings,
 	runner: Arc<Mutex<StubState>>,
@@ -222,6 +241,7 @@ impl Rig {
 			store,
 			scope,
 			thread_id: thread.id,
+			node: thread.node,
 			space,
 			settings,
 			runner,
@@ -236,7 +256,20 @@ impl Rig {
 		phase: &str,
 		lease_owner: Option<Uuid>,
 	) -> Uuid {
+		self.insert_run_in(self.thread_id, task_id, agent_id, phase, lease_owner)
+			.await
+	}
+
+	async fn insert_run_in(
+		&self,
+		thread_id: Uuid,
+		task_id: Uuid,
+		agent_id: &str,
+		phase: &str,
+		lease_owner: Option<Uuid>,
+	) -> Uuid {
 		let run_id = Uuid::new_v4();
+		let home_node = format!("{}/{}", self.store.deployment, self.node);
 		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
 		crate::database::native::query(
 			&Query::insert()
@@ -260,14 +293,14 @@ impl Rig {
 					Expr::value(run_id),
 					Expr::value("acme"),
 					Expr::value(task_id),
-					Expr::value(self.thread_id),
-					Expr::value("aidash://wait-release"),
-					Expr::value("aidash://wait-release"),
+					Expr::value(thread_id),
+					Expr::value(self.node.as_str()),
+					Expr::value(home_node),
 					Expr::value(agent_id),
 					Expr::value("1"),
 					Expr::value(phase),
 					Expr::value("ACTIVE"),
-					Expr::value(json!({"data":{"reason":"task_wait"},"state_version":1})),
+					Expr::value(pending_for_phase(phase)),
 					Expr::value(lease_owner),
 					Expr::value(lease_owner.map(|_| Utc::now() + chrono::Duration::minutes(5))),
 				])
@@ -308,7 +341,10 @@ async fn waiting_holder_releases_preserves_layer_and_folds_on_podless_completion
 		StubState {
 			quiescent: true,
 			files: BTreeMap::from([
-				("work/reader.txt".into(), b"drafted by reader\n".to_vec()),
+				(
+					"work/shared/reader.txt".into(),
+					b"drafted by reader\n".to_vec(),
+				),
 				("tmp/tool.cache".into(), b"non-work state\n".to_vec()),
 			]),
 			..Default::default()
@@ -317,8 +353,8 @@ async fn waiting_holder_releases_preserves_layer_and_folds_on_podless_completion
 	.await;
 
 	let reader = running(&rig.store, &rig.scope, rig.thread_id, None).await;
-	let reviewer = running(&rig.store, &rig.scope, rig.thread_id, Some(reader.id)).await;
-	let _reader_run = rig.insert_run(reader.id, "reader", "WAITING", None).await;
+	let reviewer = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	let reader_run = rig.insert_run(reader.id, "reader", "WAITING", None).await;
 	let _reviewer_run = rig
 		.insert_run(reviewer.id, "reviewer", "THINKING", Some(Uuid::new_v4()))
 		.await;
@@ -327,16 +363,48 @@ async fn waiting_holder_releases_preserves_layer_and_folds_on_podless_completion
 	// Insert a pending checkpoint to verify release cleans it up without blocking or stranding.
 	{
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		let stint_id = Uuid::new_v4();
+		let now = Utc::now();
+		crate::database::native::query(
+			&Query::insert()
+				.into_table(Alias::new("stints"))
+				.columns([
+					Alias::new("id"),
+					Alias::new("tenant"),
+					Alias::new("run_id"),
+					Alias::new("agent_id"),
+					Alias::new("agent_version"),
+					Alias::new("node"),
+					Alias::new("started_at"),
+					Alias::new("ended_at"),
+					Alias::new("end_reason"),
+				])
+				.values_panic([
+					Expr::value(stint_id),
+					Expr::value("acme"),
+					Expr::value(reader_run),
+					Expr::value("reader"),
+					Expr::value("1"),
+					Expr::value(rig.node.as_str()),
+					Expr::value(now),
+					Expr::value(now),
+					Expr::value("task_wait"),
+				])
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
 		let cp = LayerCheckpoint::build()
-			.id(Uuid::new_v4())
+			.id(stint_id)
 			.tenant("acme")
 			.scratch_space_id(rig.space)
 			.layer_id(reader_pod.layer_id)
 			.pod_id(reader_pod.fence.pod_id)
 			.pod_generation(1)
 			.task_generation(1)
-			.ended_at(Utc::now())
-			.retry_at(Utc::now())
+			.ended_at(now)
+			.retry_at(now)
 			.state("pending")
 			.digest(None)
 			.finish();
@@ -398,7 +466,7 @@ async fn waiting_holder_releases_preserves_layer_and_folds_on_podless_completion
 	}
 
 	// Reader resumes and finishes WITHOUT opening a second Pod: fold::complete still folds
-	// `work/reader.txt` into the Space Base!
+	// `work/shared/reader.txt` into the Space Base!
 	rig.store
 		.complete_from_run(
 			&rig.scope,
@@ -424,8 +492,8 @@ async fn waiting_holder_releases_preserves_layer_and_folds_on_podless_completion
 	.await
 	.unwrap();
 	assert!(
-		files.contains_key("reader.txt"),
-		"expected work/reader.txt to fold even without reopening a Pod: {files:?}"
+		files.contains_key("shared/reader.txt"),
+		"expected work/shared/reader.txt to fold even without reopening a Pod: {files:?}"
 	);
 }
 
@@ -726,7 +794,9 @@ async fn concurrent_wake_during_snapshot_aborts_release_without_deleting_pod(
 			&Query::update()
 				.table("task_executions")
 				.value("phase", "TOOL_CALL")
+				.value("pending", pending_for_phase("TOOL_CALL"))
 				.value("lease_owner", Uuid::new_v4())
+				.value("lease_until", Utc::now() + chrono::Duration::minutes(5))
 				.and_where(Expr::col("id").eq(Expr::value(reader_run)))
 				.to_string(PostgresQueryBuilder),
 		)
@@ -820,7 +890,9 @@ async fn concurrent_resume_and_rewait_during_snapshot_aborts_release(
 			&Query::update()
 				.table("task_executions")
 				.value("phase", "TOOL_CALL")
+				.value("pending", pending_for_phase("TOOL_CALL"))
 				.value("lease_owner", Uuid::new_v4())
+				.value("lease_until", Utc::now() + chrono::Duration::minutes(5))
 				.and_where(Expr::col("id").eq(Expr::value(reader_run)))
 				.to_string(PostgresQueryBuilder),
 		)
@@ -836,7 +908,9 @@ async fn concurrent_resume_and_rewait_during_snapshot_aborts_release(
 			&Query::update()
 				.table("task_executions")
 				.value("phase", "WAITING")
+				.value("pending", pending_for_phase("WAITING"))
 				.value("lease_owner", Option::<Uuid>::None)
+				.value("lease_until", Option::<DateTime<Utc>>::None)
 				.and_where(Expr::col("id").eq(Expr::value(reader_run)))
 				.to_string(PostgresQueryBuilder),
 		)
@@ -1120,20 +1194,16 @@ async fn cluster_wide_notify_respects_progressing_holders_in_other_spaces(
 
 	let other_task = running(&rig.store, &rig.scope, other_thread.id, None).await;
 	let other_run = rig
-		.insert_run(other_task.id, "worker", "TOOL_CALL", Some(Uuid::new_v4()))
+		.insert_run_in(
+			other_thread.id,
+			other_task.id,
+			"worker",
+			"TOOL_CALL",
+			Some(Uuid::new_v4()),
+		)
 		.await;
 	{
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-		crate::database::native::query(
-			&Query::update()
-				.table("task_executions")
-				.value("thread_id", other_thread.id)
-				.and_where(Expr::col("id").eq(Expr::value(other_run)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut *tx)
-		.await
-		.unwrap();
 		let other_settings = ExecutionPodSettings {
 			scratch_space_id: other_space.to_string(),
 			..rig.settings.clone()

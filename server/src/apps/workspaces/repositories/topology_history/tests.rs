@@ -9,7 +9,7 @@ use crate::{
 	store::{Store, ThreadInsert},
 };
 use aidash_domain::{
-	NewTask,
+	NewTask, Task, Thread,
 	capacity::DeploymentCapacity,
 	deliverable::{Completion, Deliverable},
 	goal::TaskOutcome,
@@ -86,6 +86,119 @@ async fn setup_store_and_users(
 	(tenancy, store, authorization, alice, bob)
 }
 
+/// Create an unsealed Card Thread and register its Replay ownership row.
+async fn create_card(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	node: &NodeName,
+	title: &str,
+	owner: &str,
+) -> Thread {
+	let scratch_space_id: Uuid = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("scratch_spaces"))
+			.and_where(Expr::col("tenant").eq(tenant))
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut **tx)
+	.await
+	.unwrap();
+
+	let card = store
+		.create_thread_in(
+			tx,
+			ThreadInsert {
+				card_thread_id: None,
+				id: Uuid::new_v4(),
+				tenant,
+				node,
+				title,
+				scratch_space_id,
+				created_by: owner,
+			},
+		)
+		.await
+		.unwrap();
+	store
+		.record_thread_tenant_in(tx, card.id, tenant, owner)
+		.await
+		.unwrap();
+	card
+}
+
+/// Create a Task inside `thread_id` using standard fixture defaults.
+async fn create_task(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	thread_id: Uuid,
+	title: &str,
+	description: &str,
+	parent_id: Option<Uuid>,
+	owner: &str,
+) -> Task {
+	store
+		.create_task_in(
+			tx,
+			thread_id,
+			&NewTask {
+				task_model: None,
+				title: title.into(),
+				description: description.into(),
+				goal: None,
+				requirements: json!({}),
+				dependencies: vec![],
+				parent_id,
+			},
+			owner,
+			None,
+		)
+		.await
+		.unwrap()
+}
+
+/// Seal a conducted Card after inserting its Root Task so Node members can read it.
+async fn seal_conducted(tx: &mut dyn reinhardt::db::backends::TransactionExecutor, card_id: Uuid) {
+	native::query(
+		&Query::update()
+			.table(Alias::new("threads"))
+			.value(Alias::new("conducted"), true)
+			.value(Alias::new("node_readable"), true)
+			.and_where(Expr::col("id").eq(Expr::value(card_id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(tx)
+	.await
+	.unwrap();
+}
+
+/// Create a conducted Card with its sole Root Task already inserted and sealed.
+async fn create_conducted_card(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	node: &NodeName,
+	title: &str,
+	root_description: &str,
+	owner: &str,
+) -> (Thread, Task) {
+	let card = create_card(store, tx, tenant, node, title, owner).await;
+	let root_task = create_task(
+		store,
+		tx,
+		card.id,
+		"Conductor",
+		root_description,
+		None,
+		owner,
+	)
+	.await;
+	seal_conducted(&mut **tx, card.id).await;
+	(card, root_task)
+}
+
 #[rstest]
 #[tokio::test]
 async fn record_queues_writes_safe_deltas_and_replay_reconstructs_with_live_access(
@@ -98,119 +211,49 @@ async fn record_queues_writes_safe_deltas_and_replay_reconstructs_with_live_acce
 	let node = NodeName::derived(tenant);
 
 	let mut tx = store.pool.begin(&tenancy).await.unwrap();
-	let scratch_space_id: Uuid = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("id"))
-			.from(Alias::new("scratch_spaces"))
-			.and_where(Expr::col("tenant").eq(tenant))
-			.limit(1)
-			.to_string(PostgresQueryBuilder),
+	let (card, root_task) = create_conducted_card(
+		&store,
+		&mut tx,
+		tenant,
+		&node,
+		"OCR Card",
+		"Coordinate OCR",
+		"alice",
 	)
-	.scalar_one(&mut *tx)
-	.await
-	.unwrap();
+	.await;
 
-	let card = store
-		.create_thread_in(
-			&mut tx,
-			ThreadInsert {
-				card_thread_id: None,
-				id: Uuid::new_v4(),
-				tenant,
-				node: &node,
-				title: "OCR Card",
-				scratch_space_id,
-				created_by: "alice",
-			},
-		)
-		.await
-		.unwrap();
-	native::query(
-		&Query::update()
-			.table(Alias::new("threads"))
-			.value(Alias::new("conducted"), true)
-			.and_where(Expr::col("id").eq(Expr::value(card.id)))
-			.to_string(PostgresQueryBuilder),
+	let child_1 = create_task(
+		&store,
+		&mut tx,
+		card.id,
+		"ocr/p1",
+		"Process p1",
+		Some(root_task.id),
+		"alice",
 	)
-	.execute(&mut *tx)
-	.await
-	.unwrap();
+	.await;
 
-	let root_task = store
-		.create_task_in(
-			&mut tx,
-			card.id,
-			&NewTask {
-				task_model: None,
-				title: "Conductor".into(),
-				description: "Coordinate OCR".into(),
-				goal: None,
-				requirements: json!({}),
-				dependencies: vec![],
-				parent_id: None,
-			},
-			"alice",
-			None,
-		)
-		.await
-		.unwrap();
+	let child_2 = create_task(
+		&store,
+		&mut tx,
+		card.id,
+		"ocr/p2",
+		"Process p2",
+		Some(root_task.id),
+		"alice",
+	)
+	.await;
 
-	let child_1 = store
-		.create_task_in(
-			&mut tx,
-			card.id,
-			&NewTask {
-				task_model: None,
-				title: "ocr/p1".into(),
-				description: "Process p1".into(),
-				goal: None,
-				requirements: json!({}),
-				dependencies: vec![],
-				parent_id: Some(root_task.id),
-			},
-			"alice",
-			None,
-		)
-		.await
-		.unwrap();
-
-	let child_2 = store
-		.create_task_in(
-			&mut tx,
-			card.id,
-			&NewTask {
-				task_model: None,
-				title: "ocr/p2".into(),
-				description: "Process p2".into(),
-				goal: None,
-				requirements: json!({}),
-				dependencies: vec![],
-				parent_id: Some(root_task.id),
-			},
-			"alice",
-			None,
-		)
-		.await
-		.unwrap();
-
-	let reviewer_1 = store
-		.create_task_in(
-			&mut tx,
-			card.id,
-			&NewTask {
-				task_model: None,
-				title: "reviewer/p1".into(),
-				description: "Review p1".into(),
-				goal: None,
-				requirements: json!({}),
-				dependencies: vec![],
-				parent_id: Some(child_1.id),
-			},
-			"alice",
-			None,
-		)
-		.await
-		.unwrap();
+	let reviewer_1 = create_task(
+		&store,
+		&mut tx,
+		card.id,
+		"reviewer/p1",
+		"Review p1",
+		Some(child_1.id),
+		"alice",
+	)
+	.await;
 
 	let topo_v1 = json!({"participants": [{"id": "reader"}, {"id": "reviewer"}], "threads": []});
 	let topo_v2 = json!({"participants": [{"id": "reader"}, {"id": "reviewer"}, {"id": "checker"}], "threads": []});
@@ -635,62 +678,27 @@ async fn replay_reconstructs_congestion_holds_private_errors_and_paginates(
 	let node = NodeName::derived(tenant);
 
 	let mut tx = store.pool.begin(&tenancy).await.unwrap();
-	let scratch_space_id: Uuid = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("id"))
-			.from(Alias::new("scratch_spaces"))
-			.and_where(Expr::col("tenant").eq(tenant))
-			.limit(1)
-			.to_string(PostgresQueryBuilder),
+	let (card, root_task) = create_conducted_card(
+		&store,
+		&mut tx,
+		tenant,
+		&node,
+		"Holds Card",
+		"Coordinate holds",
+		"alice",
 	)
-	.scalar_one(&mut *tx)
-	.await
-	.unwrap();
+	.await;
 
-	let card = store
-		.create_thread_in(
-			&mut tx,
-			ThreadInsert {
-				card_thread_id: None,
-				id: Uuid::new_v4(),
-				tenant,
-				node: &node,
-				title: "Holds Card",
-				scratch_space_id,
-				created_by: "alice",
-			},
-		)
-		.await
-		.unwrap();
-	native::query(
-		&Query::update()
-			.table(Alias::new("threads"))
-			.value(Alias::new("conducted"), true)
-			.and_where(Expr::col("id").eq(Expr::value(card.id)))
-			.to_string(PostgresQueryBuilder),
+	let failed_task = create_task(
+		&store,
+		&mut tx,
+		card.id,
+		"ocr/p1",
+		"Process p1",
+		Some(root_task.id),
+		"alice",
 	)
-	.execute(&mut *tx)
-	.await
-	.unwrap();
-
-	let failed_task = store
-		.create_task_in(
-			&mut tx,
-			card.id,
-			&NewTask {
-				task_model: None,
-				title: "ocr/p1".into(),
-				description: "Process p1".into(),
-				goal: None,
-				requirements: json!({}),
-				dependencies: vec![],
-				parent_id: None,
-			},
-			"alice",
-			None,
-		)
-		.await
-		.unwrap();
+	.await;
 
 	let err_msg = MessageRecord::append_completion(
 		&mut *tx,
@@ -859,15 +867,18 @@ async fn replay_reconstructs_congestion_holds_private_errors_and_paginates(
 	);
 }
 
+/// Insert a local Run row using the Deployment/Node address so `run_visible` treats it as local.
 async fn insert_test_run(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	run_id: Uuid,
 	tenant: &str,
+	deployment: &DeploymentId,
 	task_id: Uuid,
 	thread_id: Uuid,
 	node: &NodeName,
 	created_at: chrono::DateTime<Utc>,
 ) {
+	let home_node = deployment.node(node.clone()).to_string();
 	native::query(
 		&Query::insert()
 			.into_table(Alias::new("task_executions"))
@@ -890,12 +901,30 @@ async fn insert_test_run(
 				tenant.to_owned().into_value(),
 				task_id.into_value(),
 				thread_id.into_value(),
-				node.as_str().to_owned().into_value(),
+				home_node.into_value(),
 				node.as_str().to_owned().into_value(),
 				created_at.into_value(),
 				"fixture".into_value(),
 				"1.0.0".into_value(),
 			])
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(tx)
+	.await
+	.unwrap();
+}
+
+/// Set `tasks.created_at` explicitly so sequential Roots sort deterministically within one tx.
+async fn set_task_created_at(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	task_id: Uuid,
+	created_at: chrono::DateTime<Utc>,
+) {
+	native::query(
+		&Query::update()
+			.table(Alias::new("tasks"))
+			.value(Alias::new("created_at"), created_at)
+			.and_where(Expr::col("id").eq(Expr::value(task_id)))
 			.to_string(PostgresQueryBuilder),
 	)
 	.execute(tx)
@@ -915,88 +944,46 @@ async fn replay_withholds_hidden_conductor_run_and_preserves_intermediate_deltas
 	let node = NodeName::derived(tenant);
 
 	let mut tx = store.pool.begin(&tenancy).await.unwrap();
-	let scratch_space_id: Uuid = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("id"))
-			.from(Alias::new("scratch_spaces"))
-			.and_where(Expr::col("tenant").eq(tenant))
-			.limit(1)
-			.to_string(PostgresQueryBuilder),
+	let card = create_card(
+		&store,
+		&mut tx,
+		tenant,
+		&node,
+		"Multi-Run Replay Card",
+		"alice",
 	)
-	.scalar_one(&mut *tx)
-	.await
-	.unwrap();
+	.await;
 
-	let card = store
-		.create_thread_in(
-			&mut tx,
-			ThreadInsert {
-				card_thread_id: None,
-				id: Uuid::new_v4(),
-				tenant,
-				node: &node,
-				title: "Multi-Run Replay Card",
-				scratch_space_id,
-				created_by: "alice",
-			},
-		)
-		.await
-		.unwrap();
-	native::query(
-		&Query::update()
-			.table(Alias::new("threads"))
-			.value(Alias::new("conducted"), true)
-			.and_where(Expr::col("id").eq(Expr::value(card.id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *tx)
-	.await
-	.unwrap();
-
-	let root_task = store
-		.create_task_in(
-			&mut tx,
-			card.id,
-			&NewTask {
-				task_model: None,
-				title: "Conductor".into(),
-				description: "Coordinate runs".into(),
-				goal: None,
-				requirements: json!({}),
-				dependencies: vec![],
-				parent_id: None,
-			},
-			"alice",
-			None,
-		)
-		.await
-		.unwrap();
-
-	let child_2 = store
-		.create_task_in(
-			&mut tx,
-			card.id,
-			&NewTask {
-				task_model: None,
-				title: "ocr/p2".into(),
-				description: "Process p2".into(),
-				goal: None,
-				requirements: json!({}),
-				dependencies: vec![],
-				parent_id: Some(root_task.id),
-			},
-			"alice",
-			None,
-		)
-		.await
-		.unwrap();
-
-	let t0 = Utc::now();
+	// Use timestamps strictly before card/event creation inside this transaction so `frame` sees them.
+	let t0 = card.created_at - Duration::seconds(10);
 	let run_1 = Uuid::new_v4();
 	let run_2 = Uuid::new_v4();
 	let run_3 = Uuid::new_v4();
 
-	insert_test_run(&mut *tx, run_1, tenant, root_task.id, card.id, &node, t0).await;
+	// `task_executions` enforces UNIQUE (home_node, task_id), so each Run needs its own Task
+	// created before the Card is sealed with `conducted = true`.
+	let root_1 = create_task(
+		&store,
+		&mut tx,
+		card.id,
+		"Conductor 1",
+		"Coordinate runs (1)",
+		None,
+		"alice",
+	)
+	.await;
+	set_task_created_at(&mut *tx, root_1.id, t0).await;
+	insert_test_run(
+		&mut *tx,
+		run_1,
+		tenant,
+		&store.deployment,
+		root_1.id,
+		card.id,
+		&node,
+		t0,
+	)
+	.await;
 
 	let topo_v1 = json!({"participants": [{"id": "reader"}], "threads": []});
 	let topo_v2 = json!({"participants": [{"id": "reader"}, {"id": "reviewer"}], "threads": []});
@@ -1041,11 +1028,23 @@ async fn replay_withholds_hidden_conductor_run_and_preserves_intermediate_deltas
 		.unwrap();
 
 	// Run 2 (later hidden from bob): removes p1 and introduces p2 + topo_v2.
+	let root_2 = create_task(
+		&store,
+		&mut tx,
+		card.id,
+		"Conductor 2",
+		"Coordinate runs (2)",
+		None,
+		"alice",
+	)
+	.await;
+	set_task_created_at(&mut *tx, root_2.id, t0 + Duration::seconds(1)).await;
 	insert_test_run(
 		&mut *tx,
 		run_2,
 		tenant,
-		root_task.id,
+		&store.deployment,
+		root_2.id,
 		card.id,
 		&node,
 		t0 + Duration::seconds(1),
@@ -1111,11 +1110,34 @@ async fn replay_withholds_hidden_conductor_run_and_preserves_intermediate_deltas
 	.unwrap();
 
 	// Run 3 (visible): advances p2 without re-sending topo_v2 or wave/output_dir/history.
+	let root_3 = create_task(
+		&store,
+		&mut tx,
+		card.id,
+		"Conductor 3",
+		"Coordinate runs (3)",
+		None,
+		"alice",
+	)
+	.await;
+	set_task_created_at(&mut *tx, root_3.id, t0 + Duration::seconds(2)).await;
+	seal_conducted(&mut *tx, card.id).await;
+	let child_2 = create_task(
+		&store,
+		&mut tx,
+		card.id,
+		"ocr/p2",
+		"Process p2",
+		Some(root_3.id),
+		"alice",
+	)
+	.await;
 	insert_test_run(
 		&mut *tx,
 		run_3,
 		tenant,
-		root_task.id,
+		&store.deployment,
+		root_3.id,
 		card.id,
 		&node,
 		t0 + Duration::seconds(2),
@@ -1219,116 +1241,46 @@ async fn replay_redacts_all_sensitive_item_data_on_participant_task_or_message_r
 	let node = NodeName::derived(tenant);
 
 	let mut tx = store.pool.begin(&tenancy).await.unwrap();
-	let scratch_space_id: Uuid = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("id"))
-			.from(Alias::new("scratch_spaces"))
-			.and_where(Expr::col("tenant").eq(tenant))
-			.limit(1)
-			.to_string(PostgresQueryBuilder),
+	let (card, root_task) = create_conducted_card(
+		&store,
+		&mut tx,
+		tenant,
+		&node,
+		"Participant Revocation Card",
+		"Coordinate",
+		"alice",
 	)
-	.scalar_one(&mut *tx)
-	.await
-	.unwrap();
-
-	let card = store
-		.create_thread_in(
-			&mut tx,
-			ThreadInsert {
-				card_thread_id: None,
-				id: Uuid::new_v4(),
-				tenant,
-				node: &node,
-				title: "Participant Revocation Card",
-				scratch_space_id,
-				created_by: "alice",
-			},
-		)
-		.await
-		.unwrap();
-	native::query(
-		&Query::update()
-			.table(Alias::new("threads"))
-			.value(Alias::new("conducted"), true)
-			.and_where(Expr::col("id").eq(Expr::value(card.id)))
-			.to_string(PostgresQueryBuilder),
+	.await;
+	let child_1 = create_task(
+		&store,
+		&mut tx,
+		card.id,
+		"ocr/p1",
+		"Process p1",
+		Some(root_task.id),
+		"alice",
 	)
-	.execute(&mut *tx)
-	.await
-	.unwrap();
-
-	let root_task = store
-		.create_task_in(
-			&mut tx,
-			card.id,
-			&NewTask {
-				task_model: None,
-				title: "Conductor".into(),
-				description: "Coordinate".into(),
-				goal: None,
-				requirements: json!({}),
-				dependencies: vec![],
-				parent_id: None,
-			},
-			"alice",
-			None,
-		)
-		.await
-		.unwrap();
-	let child_1 = store
-		.create_task_in(
-			&mut tx,
-			card.id,
-			&NewTask {
-				task_model: None,
-				title: "ocr/p1".into(),
-				description: "Process p1".into(),
-				goal: None,
-				requirements: json!({}),
-				dependencies: vec![],
-				parent_id: Some(root_task.id),
-			},
-			"alice",
-			None,
-		)
-		.await
-		.unwrap();
-	let reviewer_1 = store
-		.create_task_in(
-			&mut tx,
-			card.id,
-			&NewTask {
-				task_model: None,
-				title: "reviewer/p1".into(),
-				description: "Review p1".into(),
-				goal: None,
-				requirements: json!({}),
-				dependencies: vec![],
-				parent_id: Some(child_1.id),
-			},
-			"alice",
-			None,
-		)
-		.await
-		.unwrap();
-	let reviewer_2 = store
-		.create_task_in(
-			&mut tx,
-			card.id,
-			&NewTask {
-				task_model: None,
-				title: "reviewer/p_partial".into(),
-				description: "Review partial".into(),
-				goal: None,
-				requirements: json!({}),
-				dependencies: vec![],
-				parent_id: Some(root_task.id),
-			},
-			"alice",
-			None,
-		)
-		.await
-		.unwrap();
+	.await;
+	let reviewer_1 = create_task(
+		&store,
+		&mut tx,
+		card.id,
+		"reviewer/p1",
+		"Review p1",
+		Some(child_1.id),
+		"alice",
+	)
+	.await;
+	let reviewer_2 = create_task(
+		&store,
+		&mut tx,
+		card.id,
+		"reviewer/p_partial",
+		"Review partial",
+		Some(root_task.id),
+		"alice",
+	)
+	.await;
 
 	let child_msg = MessageRecord::append_completion(
 		&mut *tx,
