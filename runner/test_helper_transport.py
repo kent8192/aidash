@@ -65,6 +65,19 @@ class HelperBundleTest(unittest.TestCase):
         for module in MODULES:
             self.assertTrue((ROOT / (module + '.py')).is_file(), module)
 
+    def test_control_image_copies_all_helper_modules(self):
+        dockerfile = (ROOT / 'control.Dockerfile').read_text(encoding='utf-8')
+        stages = {}
+        for line in dockerfile.replace('\\\n', ' ').splitlines():
+            match line.split():
+                case ['FROM', base, 'AS', stage]:
+                    stages[stage] = stages.get(base, set()).copy()
+                case ['COPY', *sources, '/opt/aidash/']:
+                    stages[stage].update(sources)
+
+        required = {module + '.py' for module in MODULES}
+        self.assertFalse(required - stages['control'])
+
 
 if __name__ == '__main__':
     unittest.main()

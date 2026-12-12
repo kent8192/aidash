@@ -11,6 +11,7 @@ log = get_logger('execution_pod')
 STOP_RETRY_SECONDS = 15 * 60
 LATE_RESULT_SECONDS = 24 * 60 * 60
 OUTPUT_RETRY_SECONDS = 60
+FOLD_SCOPE_SECONDS = 2
 # Late result observation lasts 24h; leave one 15-minute stop retry window as
 # margin. RunnerHttp's v2 command calls time out after 30s and its execution_pod
 # adapter does not retry requests itself (crates/aidash-integrations/src/runner).
@@ -617,6 +618,7 @@ class ExecutionPodController:
         # Runs whose browser start this Runner is running now.
         self.browser_starts = set()
         self.left_result_keys = {}
+        self.fold_warned = {}
         self.background_watches = {}
         self.live_output = {}
         self.saved_previews = {}
@@ -3310,6 +3312,8 @@ print(json.dumps(r))'''
             if record.get('background') or left != operation_id + '.left':
                 raise ValueError('invalid adopted operation ID')
             self._adopt_left(record, left, left_auth)
+        if record.get('kind') == 'shell' and not record.get('background'):
+            self._warn_outside_fold_scope(record, output)
         fields = {key: outcome[key] for key in ('exit_code', 'error_code', 'message', 'left_running') if key in outcome}
         if record.get('kind') == 'mcp_session' and outcome['status'] == 'completed' and not fields.get('error_code'):
             from mcp_session import SPAWN_PROCESS_LIMIT_EXIT
@@ -3339,6 +3343,33 @@ print(json.dumps(r))'''
                               helper_command('forget', operation_id, record['pod_uid']), check=False, timeout=5)
         except Exception:
             pass
+
+    def _warn_outside_fold_scope(self, record, output):
+        """Append Fold Scope warnings (#1448) to a foreground command's output.
+
+        Never fails the command: any helper problem leaves the output unchanged.
+        """
+        import fold_scope
+        own = fold_scope.own_directory(record.get('cwd'))
+        if own is None:
+            return
+        try:
+            result = self.backend.kube(['exec', record['pod'], '-c', 'execution', '--'] +
+                                       helper_command('foldscope'), check=False, timeout=FOLD_SCOPE_SECONDS)
+            found = fold_scope.read_listing(result) if result.returncode == 0 else None
+            if found is None:
+                log.debug('fold scope listing unavailable pod=%s', record.get('pod'))
+                return
+            with self.lock:
+                # One set per Task Pod; a Runner restart forgets it and may warn once more.
+                warned = self.fold_warned.setdefault(record.get('pod_uid') or record['pod'], set())
+                if len(self.fold_warned) > 1024:
+                    self.fold_warned.pop(next(iter(self.fold_warned)))
+                text = fold_scope.notice(found, own, warned)
+            if text:
+                fold_scope.append_to_stdout(output, text)
+        except Exception as error:
+            log.debug('fold scope warning skipped pod=%s error=%s', record.get('pod'), error)
 
     def _adopt_left(self, record, operation_id, left_auth=None):
         import time

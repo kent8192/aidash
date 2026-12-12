@@ -44,6 +44,7 @@ pub struct State {
 	pub refuse: Option<bool>,
 	/// The Runner restarted and lost its journal: every lookup is unknown.
 	pub forgot: bool,
+	pub next_manifest_error: Option<(u16, Value)>,
 	/// The manifest says more files exist than it lists.
 	pub manifest_truncated: bool,
 	/// Entries the manifest lists after the real ones; a later entry for a
@@ -218,6 +219,13 @@ impl FakeRunner {
 						fields.remove("lease_expires_at");
 					}
 					let mut state = state.lock().unwrap();
+					// A scripted refusal belongs to the first attempt, even if this
+					// generation would also be refused before ensure.
+					if path == "/v2/files/manifest"
+						&& let Some(answer) = state.next_manifest_error.take()
+					{
+						return error(answer);
+					}
 					// Like TaskPods.request, refuse file access before ensure has
 					// adopted this generation. Only adopted Pods can renew a lease.
 					if path.starts_with("/v2/files/") {

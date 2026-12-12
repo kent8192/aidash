@@ -4185,6 +4185,37 @@ mod plugin_stdio;
 pub(crate) mod subnodes;
 
 impl WorkerAuthority {
+	pub(crate) async fn goal_attachments(
+		&self,
+		store: &Store,
+		run: &Run,
+		paths: &[String],
+	) -> Result<Vec<aidash_domain::goal::evidence::Attachment>> {
+		use crate::apps::execution::repositories::{deliverables, operations::pods};
+		use aidash_domain::goal::evidence::Attachment;
+
+		let mut outer = self.access.write().await;
+		let metadata = run.metadata();
+		let pod = pods::tool_context(store, &mut outer, &metadata)
+			.await?
+			.ok_or_else(|| Error::Conflict("Scratch Space Execution Pod is unavailable".into()))?;
+		let (attachments, _visibility) = self
+			.without_pod_file_authority(&mut outer, store, run, || Error::Forbidden, async {
+				let mut attachments = Vec::with_capacity(paths.len());
+				for path in paths.iter().rev() {
+					let file = deliverables::attachment_file(&pod, path).await?;
+					attachments.push(Attachment {
+						name: path.rsplit('/').next().unwrap_or(path).to_owned(),
+						bytes: file.size,
+					});
+				}
+				Ok(attachments)
+			})
+			.await?;
+		pods::recheck_attachment_space(store, &mut outer, &metadata, &pod).await?;
+		Ok(attachments)
+	}
+
 	pub(crate) async fn completion_attachments(
 		&self,
 		store: &Store,
@@ -4262,12 +4293,7 @@ impl WorkerAuthority {
 		let result = async {
 			let thread = access.thread(run.thread_id).await?;
 			access.require(&thread, "message.create").await?;
-			let current = pods::settle_file_context(store, &mut access, &run.metadata())
-				.await?
-				.ok_or(Error::Forbidden)?;
-			if pod.scratch_space_id() != current.scratch_space_id() {
-				return Err(Error::Conflict("Task Scratch Space changed".into()));
-			}
+			pods::recheck_attachment_space(store, &mut access, &run.metadata(), &pod).await?;
 			let mut ids = Vec::with_capacity(staged.len());
 			let sender = run.executor_subject(store.deployment.as_str());
 			for attachment in staged {
