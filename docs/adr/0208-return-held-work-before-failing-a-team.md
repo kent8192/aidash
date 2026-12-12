@@ -10,10 +10,10 @@ A final answer ends a Run. The team still needs to know who holds the work and w
 
 ## Decision
 
-1. Before judging the Goal, remind a holder that tries to finish to pass, enqueue or return its work. Give at most two consecutive reminders. Moving the work starts the count over. An in-host Agent sees the notice in context. An ACP turn can receive a follow-up prompt. A remote Node receives no reminder.
-2. On successful completion with work still held, attempt a **Host Return**. Answer an Ask at its return address. An Exit Point returns the Conductor's work to the Conductor. Otherwise pass the work along its sole eligible route. The host cannot choose among several destinations or invent queue items.
+1. Before judging the Goal, remind a holder that tries to finish to pass, enqueue or return its work. Give at most two consecutive reminders. Reset the count only when the held pieces change. The shared turn-end check covers Agents and ACP. ACP Participants currently run only as Work Queue items and cannot hold work. A remote Node receives no reminder.
+2. On successful completion with nonempty final text, attempt a **Host Return** for each held piece. Use the same Completion Message for every piece and its own return address. Answer an Ask at its return address. An Exit Point returns the Conductor's work to the Conductor. Otherwise pass the work along its sole eligible route. The host cannot choose among several destinations or invent queue items.
 3. Mark the notice with `returned_by` set to `host` and reference the Completion Message by ID. Leave its files on that Message. The member's Task remains completed. The Conductor reads the Message and decides whether to confirm the result.
-4. Work becomes **Orphaned Work** if no Host Return is possible or if the holder fails, declares `could_not` or is cancelled. A Run awaiting Lease Recovery still owns its work. Record the failure on the holder's Task, fail the team and wake the Conductor. Stop other members and queued work as for a team stop. Keep partial output in the Scratch Space.
+4. Work becomes **Orphaned Work** if no Host Return is possible or if the holder fails, declares `could_not` or is cancelled. A Run awaiting Lease Recovery still owns its work. A turn ending with only tool calls has no final text. In that case the reason reads `ended without work_return and without a final message`. Record the failure on the holder's Task, fail the team and wake the Conductor. Stop other members and queued work as for a team stop. Keep partial output in the Scratch Space.
 
 ## Consequences
 
