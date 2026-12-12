@@ -1,5 +1,6 @@
 //! Work held by Participants. The host serializes transitions on the Card row
 //! and writes each resulting notice in the same transaction.
+use super::work_queue::{QueueItemRecord, QueueItemStatus};
 use super::{BackPass, LoopControl, Pair, Topology, Wake};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -361,17 +362,62 @@ impl Work {
 		Ok(())
 	}
 
-	/// A completed wave leaves the queue along its written pass pairs.
+	/// Only successful items follow pass pairs. A failed item has no
+	/// routing decision, even if its worker recorded one before failing.
 	pub fn settle_queue(
 		&mut self,
 		doc: &Topology,
-		holder: &str,
-		item: &str,
+		item: &QueueItemRecord,
 		manifest: &str,
-		choice: Option<LoopChoice>,
 		max_rounds: u64,
 	) -> Result<PassResult, &'static str> {
-		self.pass_held(doc, holder, manifest, choice, max_rounds, Some(item))
+		if item.status == QueueItemStatus::Completed {
+			return self.pass_held(
+				doc,
+				&item.entry,
+				manifest,
+				item.pass.as_ref().and_then(|pass| pass.choice),
+				max_rounds,
+				Some(&item.item_id),
+			);
+		}
+		if !item.status.is_terminal() {
+			return Err("The queue item is still active.");
+		}
+		if !self.holds_item(&item.entry, &item.item_id) {
+			return Err("No delivered work belongs to this queue item.");
+		}
+		let mut askers = BTreeSet::new();
+		self.pieces.retain(|piece| {
+			if piece.holder != item.entry
+				|| piece.queue_item.as_deref() != Some(item.item_id.as_str())
+			{
+				return true;
+			}
+			if piece.asker.is_some() {
+				askers.insert(piece.asker.clone());
+			}
+			false
+		});
+		// Release any waiting asker and joins, but report the failure to
+		// the Conductor immediately, even while other items still run.
+		let siblings = self.pieces.iter().any(|p| p.asker.is_none());
+		if !siblings {
+			askers.insert(None);
+		}
+		let mut notices = self.complete_answers(doc, manifest, askers);
+		if siblings {
+			notices.push(Notice {
+				recipient: None,
+				messages: vec![manifest.into()],
+			});
+		}
+		Ok(PassResult {
+			notices,
+			destinations: BTreeMap::new(),
+			returned_links: None,
+			ceilings_reached: BTreeSet::new(),
+		})
 	}
 
 	/// Bind just the pieces delivered in this Node notice to the source Task.

@@ -1185,6 +1185,87 @@ fn classify_outcome(completion: &Completion) -> ItemOutcome {
 	}
 }
 
+/// Before the worker fences its final answer, return an omitted loop decision
+/// as a new input. Settlement rechecks the choice under the Card lock.
+pub(crate) async fn request_missing_pass(
+	store: &Store,
+	tx: &mut native::Transaction,
+	run: &Run,
+) -> Result<bool> {
+	if !work_queue_signals::task_is_queue_item(&mut **tx, run.task_id).await? {
+		return Ok(false);
+	}
+	// The caller already holds the Run. Read the Card without taking its
+	// lock here: Participant operations lock the Card before the Run.
+	let Some(card) = native::query(
+		&Query::select()
+			.columns(["topology", "tenant"].map(Alias::new))
+			.from(Alias::new("threads"))
+			.and_where(
+				Expr::col("id").in_subquery(
+					Query::select()
+						.column(Alias::new("card_thread_id"))
+						.from(Alias::new("threads"))
+						.and_where(Expr::col("id").eq(Expr::value(run.thread_id)))
+						.to_owned(),
+				),
+			)
+			.and_where(Expr::col("topology").is_not_null())
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(&mut **tx)
+	.await?
+	else {
+		return Ok(false);
+	};
+	let state: Saved = serde_json::from_value(card.try_get("topology")?)?;
+	let Some(item) = state
+		.runtime
+		.queues
+		.values()
+		.flat_map(|q| q.state.items.values())
+		.find(|item| {
+			item.child_task_id == Some(run.task_id)
+				&& item.status == QueueItemStatus::Running
+				&& item.pass.is_none()
+		})
+	else {
+		return Ok(false);
+	};
+	if !state.runtime.work.holds_item(&item.entry, &item.item_id) {
+		return Ok(false);
+	}
+	let tenant: String = card.try_get("tenant")?;
+	let max_rounds = crate::apps::identity::repositories::execution_settings::topology_max_rounds(
+		&mut **tx, &tenant,
+	)
+	.await?;
+	let Err(reason) = state.runtime.work.check_queue_pass(
+		&state.document,
+		&item.entry,
+		&item.item_id,
+		None,
+		u64::from(max_rounds),
+	) else {
+		return Ok(false);
+	};
+	deliver_notice_in(
+		store,
+		tx,
+		run.thread_id,
+		run.id,
+		&format!("Before completing this queue item, choose a route. {reason}"),
+		format!(
+			"{}queue-choice:{}:{}",
+			aidash_domain::run_input::TEAM_NOTICE_PREFIX,
+			run.id,
+			run.observed_input_seq
+		),
+	)
+	.await?;
+	Ok(true)
+}
+
 /// Settle a completed or failed child Task into its owning Work Queue inside
 /// the Task completion transaction.
 pub(crate) async fn settle_in_tx(
@@ -1268,8 +1349,7 @@ pub(crate) async fn settle_in_tx(
 
 	if let Some(manifest) = &decision.wave_completed {
 		let item = &state.runtime.queues[&queue_name].state.items[&item_id];
-		let entry = item.entry.clone();
-		if state.runtime.work.holds_item(&entry, &item_id) {
+		if state.runtime.work.holds_item(&item.entry, &item_id) {
 			let tenant: String = card.try_get("tenant")?;
 			let max_rounds =
 				crate::apps::identity::repositories::execution_settings::topology_max_rounds(
@@ -1277,22 +1357,16 @@ pub(crate) async fn settle_in_tx(
 				)
 				.await?;
 			let mut content = manifest_content(manifest)?;
-			if let Some(pass) = &item.pass {
+			if item.status == QueueItemStatus::Completed
+				&& let Some(pass) = &item.pass
+			{
 				content.push_str("\n\n");
 				content.push_str(&pass.content);
 			}
-			let choice = item.pass.as_ref().and_then(|pass| pass.choice);
 			let pass = state
 				.runtime
 				.work
-				.settle_queue(
-					&state.document,
-					&entry,
-					&item_id,
-					&content,
-					choice,
-					u64::from(max_rounds),
-				)
+				.settle_queue(&state.document, item, &content, u64::from(max_rounds))
 				.map_err(|e| Error::Refused(e.into()))?;
 			for link in pass.destinations.keys() {
 				let thread = *state.runtime.links.get(link).ok_or(Error::Forbidden)?;
@@ -2523,7 +2597,7 @@ mod tests {
 				let manifest = manifest_content(&decision.wave_completed.unwrap()).unwrap();
 				let result = runtime
 					.work
-					.settle_queue(&doc, "worker", "only", &manifest, None, 1)
+					.settle_queue(&doc, &q.state.items["only"], &manifest, 1)
 					.unwrap();
 				assert_eq!(
 					result.notices,

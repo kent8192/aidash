@@ -231,6 +231,24 @@ fn item_criteria_override_the_queue_criteria() {
 	assert_eq!(lb.effective_criteria(&item), "queue rule");
 }
 
+fn completed_item(
+	entry: &str,
+	id: &str,
+	choice: Option<team::LoopChoice>,
+) -> work_queue::QueueItemRecord {
+	let mut queue = work_queue::WorkQueueState::new("docs", None);
+	queue
+		.enqueue_wave(entry, None, vec![review_spec(id)])
+		.unwrap();
+	queue.record_success(id, None, None);
+	let mut item = queue.items.remove(id).unwrap();
+	item.pass = choice.map(|choice| work_queue::QueuePass {
+		choice: Some(choice),
+		content: "Review".into(),
+	});
+	item
+}
+
 #[test]
 fn queue_settlement_forwards_only_its_own_piece_through_the_written_members() {
 	let doc = parse(&queue_document().to_string(), &ALL_PARTICIPANTS).unwrap();
@@ -243,12 +261,12 @@ fn queue_settlement_forwards_only_its_own_piece_through_the_written_members() {
 	assert!(work.pass(&doc, "a", "early", None, 32).is_err());
 	for (id, other_pending) in [("second", true), ("first", false)] {
 		let step = work
-			.settle_queue(&doc, "a", id, "author done", None, 32)
+			.settle_queue(&doc, &completed_item("a", id, None), "author done", 32)
 			.unwrap();
 		assert_eq!(step.notices[0].recipient.as_deref(), Some("b"));
 		work.bind_queue("b", id).unwrap();
 		let step = work
-			.settle_queue(&doc, "b", id, "review done", None, 32)
+			.settle_queue(&doc, &completed_item("b", id, None), "review done", 32)
 			.unwrap();
 		assert_eq!(step.notices[0].recipient.as_deref(), Some("finish"));
 		assert_eq!(work.unfinished("a"), other_pending);
@@ -308,9 +326,7 @@ fn failed_review_releases_its_slot_and_reports_once_without_a_pass() {
 	queue.record_logical_failure("first", "No source.".into());
 	let manifest = serde_json::to_string(&queue.manifest("first")).unwrap();
 	let item = &queue.items["first"];
-	let result = work
-		.settle_queue(&doc, &item.entry, &item.item_id, &manifest, None, 1)
-		.unwrap();
+	let result = work.settle_queue(&doc, item, &manifest, 1).unwrap();
 	assert_eq!(
 		result.notices,
 		[team::Notice {
@@ -320,10 +336,30 @@ fn failed_review_releases_its_slot_and_reports_once_without_a_pass() {
 	);
 	assert!(result.destinations.is_empty() && result.ceilings_reached.is_empty());
 	assert!(!work.holds_item("a", "first"));
+	assert!(work.settle_queue(&doc, item, &manifest, 1).is_err());
 	assert!(work.holds_item("a", "second"));
 	assert!(!work.unfinished("lead") && !work.unfinished("b"));
 	assert_eq!(queue.running_count(), 0);
 	assert_eq!(queue.next_dispatch_batch(admit()), ["second"]);
+
+	// A worker may have chosen a route before its attempt failed.
+	queue.items.get_mut("second").unwrap().pass = Some(work_queue::QueuePass {
+		choice: Some(team::LoopChoice::Continue),
+		content: "Try another lap.".into(),
+	});
+	queue.record_logical_failure("second", "Review failed.".into());
+	let second = work
+		.settle_queue(&doc, &queue.items["second"], "Review failed.", 1)
+		.unwrap();
+	assert_eq!(
+		second.notices,
+		[team::Notice {
+			recipient: None,
+			messages: vec!["Review failed.".into()]
+		}]
+	);
+	assert!(second.destinations.is_empty());
+	assert!(!work.unfinished("a") && !work.unfinished("lead"));
 }
 
 #[test]
@@ -334,7 +370,7 @@ fn queued_loop_cannot_settle_without_the_holders_choice() {
 	work.pass(&doc, "lead", "draft", None, 1).unwrap();
 	work.bind_queue("a", "first").unwrap();
 	let refusal = work
-		.settle_queue(&doc, "a", "first", "review", None, 1)
+		.settle_queue(&doc, &completed_item("a", "first", None), "review", 1)
 		.unwrap_err();
 	assert!(refusal.contains("continue") && refusal.contains("break"));
 	assert!(work.holds_item("a", "first"));
@@ -346,7 +382,12 @@ fn queued_loop_cannot_settle_without_the_holders_choice() {
 	);
 	let mut early = work.clone();
 	let done = early
-		.settle_queue(&doc, "a", "first", "approved", Some(Break), 1)
+		.settle_queue(
+			&doc,
+			&completed_item("a", "first", Some(Break)),
+			"approved",
+			1,
+		)
 		.unwrap();
 	assert_eq!(done.notices[0].recipient.as_deref(), Some("b"));
 	assert!(done.ceilings_reached.is_empty());
@@ -355,7 +396,12 @@ fn queued_loop_cannot_settle_without_the_holders_choice() {
 		.unwrap();
 	assert!(work.holds_item("a", "first"));
 	let lap = work
-		.settle_queue(&doc, "a", "first", "revise", Some(Continue), 1)
+		.settle_queue(
+			&doc,
+			&completed_item("a", "first", Some(Continue)),
+			"revise",
+			1,
+		)
 		.unwrap();
 	assert_eq!(lap.notices[0].recipient.as_deref(), Some("lead"));
 	assert_eq!(lap.ceilings_reached.len(), 1);
@@ -366,12 +412,17 @@ fn queued_loop_cannot_settle_without_the_holders_choice() {
 		.unwrap_err();
 	assert!(error.contains("rounds are used up"));
 	assert_eq!(
-		work.settle_queue(&doc, "a", "second", "again", Some(Continue), 1)
-			.unwrap_err(),
+		work.settle_queue(
+			&doc,
+			&completed_item("a", "second", Some(Continue)),
+			"again",
+			1
+		)
+		.unwrap_err(),
 		error
 	);
 	let done = work
-		.settle_queue(&doc, "a", "second", "finished", None, 1)
+		.settle_queue(&doc, &completed_item("a", "second", None), "finished", 1)
 		.unwrap();
 	assert_eq!(done.notices[0].recipient.as_deref(), Some("b"));
 	assert!(done.ceilings_reached.is_empty());
@@ -387,9 +438,12 @@ fn concurrent_manifests_bind_only_the_work_for_their_node_task() {
 		work.handoff(&doc, item).unwrap();
 		work.pass(&doc, "lead", item, None, 32).unwrap();
 		work.bind_queue("a", item).unwrap();
-		work.settle_queue(&doc, "a", item, item, None, 32).unwrap();
+		work.settle_queue(&doc, &completed_item("a", item, None), item, 32)
+			.unwrap();
 		work.bind_queue("b", item).unwrap();
-		let result = work.settle_queue(&doc, "b", item, item, None, 32).unwrap();
+		let result = work
+			.settle_queue(&doc, &completed_item("b", item, None), item, 32)
+			.unwrap();
 		assert_eq!(
 			result.notices,
 			[team::Notice {

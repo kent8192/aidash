@@ -2449,8 +2449,8 @@ async fn a_queued_reviewer_must_choose_before_the_wave_routes(
 	let scenario = Scenario::open(&fixture, false, script).await;
 	set_round_ceiling(&scenario).await;
 	let mut children = vec![
-		say("The draft is ready without a decision."),
 		call("pass", json!({"content":"Missing decision."})),
+		say("The draft is ready without a decision."),
 	];
 	if again {
 		children.extend([
