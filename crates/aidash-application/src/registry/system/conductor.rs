@@ -71,6 +71,9 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 	let mut plan_tools: &[&str] = &[];
 	if intake {
 		exposure = ExposurePolicy::Deferred(aidash_domain::exposure::DeferredBudgets {
+			// Keep the schema-bearing tools eager and leave room for a
+			// discoverable tool beside the Conductor's initial tool set.
+			schema_bytes: 54_000,
 			skill_bytes: 50_000,
 			..Default::default()
 		});
@@ -117,6 +120,22 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 mod tests {
 	use super::*;
 	use aidash_domain::tool::conductor::PREVIOUS_VERSION;
+
+	/// The inline JSON that follows `marker` in the current guide, up to its closing backtick.
+	fn guide_example(marker: &str) -> &'static str {
+		let guide = include_str!("conducting-guide-0.1.4.txt");
+		let start = guide.find(marker).expect("the guide shows this example") + marker.len();
+		let rest = &guide[start..];
+		&rest[..rest.find('`').expect("the example ends with a backtick")]
+	}
+
+	#[test]
+	fn the_guide_examples_parse_as_the_documents_they_show() {
+		let change = guide_example("in an `operation` field: `");
+		serde_json::from_str::<aidash_domain::topology::task_plan::Change>(change).unwrap();
+		let source = guide_example("For example: `\"source\": ");
+		serde_json::from_str::<aidash_domain::topology::QueueSource>(source).unwrap();
+	}
 
 	#[test]
 	fn the_intake_version_keeps_its_own_guide_and_the_same_tools() {
