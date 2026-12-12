@@ -1207,7 +1207,7 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 		.await
 		.unwrap();
 	sqlx::query("INSERT INTO authorization_bundles (tenant,revision,document) VALUES ('acme',1,$1) ON CONFLICT DO NOTHING")
-		.bind(json!({"tenant":"acme","subjects":{"alice":{"kind":"user"},"local-reader":{"kind":"agent","node":node}},
+		.bind(json!({"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"},"local-reader":{"kind":"agent","node":node}},
             "policies":[{"id":"read-and-post","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]})).execute(&mut *tx).await.unwrap();
 	sqlx::query("INSERT INTO nodes(name,tenant,label,is_default,created_at,created_by_kind) VALUES ($1,'acme','Source',false,now(),'deployment_administrator')")
 		.bind(&node).execute(&mut *tx).await.unwrap();
@@ -1321,7 +1321,7 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 		settings::settings_for(&second_db.server_url).core.databases["default"].clone(),
 	);
 	let context = std::sync::Arc::new(reinhardt::test::fixtures::injection_context::default());
-	let runtime = aidash_server::bootstrap::initialize(
+	let mut runtime = aidash_server::bootstrap::initialize(
 		&context,
 		&settings,
 		BackendConnection::connect_postgres_with_pool_size(&first_db.server_url, Some(8))
@@ -1330,11 +1330,21 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 	)
 	.await
 	.unwrap();
+	// The Cells share the API's blob store, isolated from other deployments.
+	let mut profile = (*runtime.store.capabilities.0).clone();
+	profile.storage = directory.join("blobs");
+	profile.blob_storage = Default::default();
+	runtime.store.capabilities = aidash_server::capabilities::Runtime::new(profile).unwrap();
+	context.set_singleton(runtime.clone());
 	let auth = aidash_server::authorization::Authorization {
 		pool: runtime.store.pool.clone(),
 	};
 	let alice = auth
 		.issue_credential("acme", "alice", 3600, "operator")
+		.await
+		.unwrap();
+	let bob = auth
+		.issue_credential("acme", "bob", 3600, "operator")
 		.await
 		.unwrap();
 	let reader = auth
@@ -1559,7 +1569,7 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 		.execute(&pool)
 		.await
 		.unwrap();
-	for action in ["move-node", "move-node", "check-node-copy"] {
+	for action in ["move-node", "check-node-copy", "move-node"] {
 		let result = command(action).output().await.unwrap();
 		assert!(
 			result.status.success(),
@@ -1607,6 +1617,22 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 		401
 	);
 	moved_channel::assert_active(&admin, issued, reader.credential.id).await;
+	// TUS lives at home. Its authorized consumer is now on the second Cell.
+	let file = moved_channel::Attachment {
+		client: &client,
+		url: api.url.trim_end_matches('/'),
+		chat,
+		upload: moved_channel::upload(&api.url, &alice.token).await,
+		token: &alice.token,
+	};
+	let renewed = command("move-node").output().await.unwrap();
+	assert!(
+		renewed.status.success(),
+		"{}",
+		String::from_utf8_lossy(&renewed.stderr)
+	);
+	let attachment = file.publish(&bob.token, thread).await;
+	file.verify(&pool, attachment).await;
 	let fresh = command("move-node").output().await.unwrap();
 	assert!(
 		fresh.status.success(),
@@ -1895,6 +1921,7 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 	for bearer in [&reader.token, &token] {
 		assert_eq!(history(bearer).send().await.unwrap().status().as_u16(), 401);
 	}
+	file.verify(&source_pool, attachment).await;
 	post("back at home")
 		.send()
 		.await

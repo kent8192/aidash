@@ -56,6 +56,16 @@ cannot run, the request fails closed. Writes retain the home lock through
 the commit at the Node. Operations that write in both places use separate
 transactions.
 
+A TUS upload stays on the original API database. After checking the uploader
+and the destination Thread, the API claims the upload for that Thread and
+retains the verified blob at the source. The destination registers the same
+blob in its local catalog and charges it once. If only the claim commits,
+the same uploader can resume on the same Thread. A completed retry returns
+the original attachment. Each Cell keeps one reference per shared digest
+because its garbage collector cannot observe the other Cell's objects.
+These references outlive individual uploads and attachment deletion. Releasing
+them requires confirming that no Cell still needs the bytes.
+
 ## Moving a Node
 
 Provision the destination's Tenant and permanent name claims, register the

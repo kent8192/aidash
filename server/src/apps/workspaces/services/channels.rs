@@ -10,6 +10,13 @@ pub struct Channels {
 	actor: Actor,
 }
 
+/// Keep the authority lock until the Node commits. Uploads originate on the
+/// API's original connection even when the Thread has moved to another Cell.
+struct ChannelGuard<'a> {
+	_authority: Option<crate::database::native::Transaction>,
+	upload_source: Option<&'a crate::store::Store>,
+}
+
 #[injectable(scope = "request")]
 pub async fn channels(#[inject] runtime: Federation, #[inject] actor: Actor) -> Channels {
 	Channels { runtime, actor }
@@ -21,11 +28,7 @@ impl Channels {
 		thread: Uuid,
 		action: &str,
 		require_thread_read: bool,
-	) -> Result<(
-		Federation,
-		Lease,
-		Option<crate::database::native::Transaction>,
-	)> {
+	) -> Result<(Federation, Lease, ChannelGuard<'_>)> {
 		use crate::apps::federation::remote::services::wire::Wire;
 		use crate::authorization::access::Access;
 
@@ -77,7 +80,11 @@ impl Channels {
 		{
 			return Err(Error::Unavailable("Thread placement changed".into()));
 		}
-		Ok((runtime, lease, authority))
+		let guard = ChannelGuard {
+			_authority: authority,
+			upload_source: (location.placement.cell != "default").then_some(directory),
+		};
+		Ok((runtime, lease, guard))
 	}
 
 	pub async fn post_message(
@@ -210,8 +217,19 @@ impl Channels {
 			input.upload_id,
 		)
 		.await?;
-		let (runtime, mut lease, _authority) = self.open(thread, "message.create", true).await?;
-		let result = attachments::from_upload(&runtime.store, &mut lease, thread, input).await;
+		let (runtime, mut lease, guard) = self.open(thread, "message.create", true).await?;
+		let mut source = if let Some(store) = guard.upload_source {
+			let identity = lease.access_mut().identity.clone();
+			match crate::authorization::access::Access::begin(store, &identity).await {
+				Ok(access) => Some(access),
+				Err(error) => return lease.finish(Err(error)).await,
+			}
+		} else {
+			None
+		};
+		let result =
+			attachments::from_upload(&runtime.store, &mut lease, source.as_mut(), thread, input)
+				.await;
 		let result = match result {
 			Ok(mut attachment) => super::readability::annotate(
 				&mut lease,
@@ -222,6 +240,12 @@ impl Channels {
 			.await
 			.map(|()| attachment),
 			Err(error) => Err(error),
+		};
+		// Publish the exclusive home claim first. A lost Node commit can then
+		// be retried by this owner on this Thread, even after another move.
+		let result = match source {
+			Some(access) => access.finish(result).await,
+			None => result,
 		};
 		lease.finish(result).await
 	}
