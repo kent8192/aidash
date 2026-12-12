@@ -1240,6 +1240,95 @@ async fn stop_task(
 	Ok(())
 }
 
+/// D12 applies to the first Conductor change of a multi-Task Playbook.
+/// The proposed change and its free-text reason cannot supply the trigger.
+async fn takeover_block(
+	access: &mut Access,
+	run: &Run,
+	state: &State,
+) -> Result<Option<Violation>> {
+	if state
+		.plan
+		.entries
+		.values()
+		.any(|entry| entry.execution == Execution::Failed)
+	{
+		return Ok(None);
+	}
+
+	// Include Topology Requests from a participant's own Thread, which
+	// belongs to the Task Card, as well as requests on the Card itself.
+	let cards: Vec<_> = state
+		.cards
+		.values()
+		.copied()
+		.chain([run.thread_id])
+		.collect();
+	let members = Query::select()
+		.column("id")
+		.from("threads")
+		.and_where(Expr::col("card_thread_id").is_in(cards.iter().copied().map(Expr::value)))
+		.and_where(Expr::col("deleted_at").is_null())
+		.to_owned();
+	let request: Option<Uuid> = native::query_scalar(
+		&Query::select()
+			.column("id")
+			.from("events")
+			.and_where(Expr::col("kind").eq("topology.requested"))
+			.and_where(
+				Expr::col("thread_id")
+					.is_in(cards.into_iter().map(Expr::value))
+					.or(Expr::col("thread_id").in_subquery(members)),
+			)
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **access.tx)
+	.await?;
+	if request.is_some() {
+		return Ok(None);
+	}
+
+	// The initial request is the Root Task description. Only a subsequent
+	// human message included in this turn counts, never a team notice.
+	let turn = run.state.tool()?;
+	let seen = turn
+		.media_inferred_through_seq
+		.unwrap_or(turn.included_input_seq);
+	let inputs =
+		crate::apps::execution::models::RunInput::for_run(&mut **access.tx, run.id).await?;
+	if inputs.iter().any(|input| {
+		input.seq <= seen
+			&& input.message_id.is_some()
+			&& (input.is_channel_message() || input.idempotency_key.starts_with("subject-human:"))
+			&& access
+				.snapshot
+				.bundle
+				.subjects
+				.get(&input.sender)
+				.is_some_and(|subject| {
+					subject.enabled && subject.kind == aidash_domain::policy::SubjectKind::User
+				})
+	}) {
+		return Ok(None);
+	}
+	Ok(Some(Violation::new(
+		Rule::Form,
+		"playbook_takeover_trigger_required",
+		"/departure_reasons/left_as_written",
+		"Change an as-written plan only after a Task failure, a Topology Request or a person's follow-up.",
+	)))
+}
+
+pub(super) async fn thread_takeover_block(
+	access: &mut Access,
+	run: &Run,
+) -> Result<Option<Violation>> {
+	let mut state = read(&mut **access.tx, run.thread_id).await?;
+	refresh(&mut **access.tx, &mut state).await?;
+	takeover_block(access, run, &state).await
+}
+
 /// Who asks to commit the next group: the Conductor's tool, or the host
 /// running a Playbook as written. Both share one path (contract section 3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1416,6 +1505,14 @@ async fn apply_next_group(
 		match report.checked_reasons() {
 			Ok(checked) => record.reasons.extend(checked),
 			Err(violations) => return Ok(json!({"violations": violations})),
+		}
+		// An explicitly selected, open Graph View proposal was verified above.
+		if record.r#use == PlaybookUse::AsWritten
+			&& books.iter().any(|(_, book)| book.tasks.len() > 1)
+			&& proposal.is_none()
+			&& let Some(violation) = takeover_block(access, run, &state).await?
+		{
+			return Ok(json!({"violations":[violation]}));
 		}
 		record.r#use = PlaybookUse::Adapted;
 		Some(record)

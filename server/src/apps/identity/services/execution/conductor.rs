@@ -1593,6 +1593,11 @@ async fn team_operation(
 		let (_, book) = playbook_document(access, reference).await?;
 		if record.as_written_item().is_some() {
 			let reason = takeover_reason(&input)?.to_owned();
+			if book.tasks.len() > 1
+				&& let Some(violation) = plan::thread_takeover_block(access, run).await?
+			{
+				return Ok(json!({"violations":[violation]}));
+			}
 			record.r#use = aidash_domain::threads::playbooks::PlaybookUse::Adapted;
 			record.reasons.insert("left_as_written".into(), reason);
 		}
