@@ -720,6 +720,12 @@ class TaskPodTests(TestCase):
         scratch.symlink_to('operations')
         with self.assertRaises(OSError):
             archive(upper, io.BytesIO(), allow_uninitialized=True)
+        scratch.unlink()
+        reserve = self.root / '.space-reserve'
+        reserve.unlink()
+        reserve.symlink_to('operations')
+        with self.assertRaises(FileNotFoundError):
+            archive(upper, io.BytesIO(), allow_uninitialized=True)
 
     def test_delta_preserves_file_modes_links_and_extended_attributes(self):
         import os
@@ -891,6 +897,27 @@ class TaskLayerFoldTests(TestCase):
         folder = TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
+
+    def test_prune_before_first_start_is_a_noop_only_for_an_empty_receipt_and_layer(self):
+        from layer_checkpoint import prune_layer
+
+        (self.root / 'lost+found').mkdir()
+        prune_layer(self.root, io.BytesIO(b'{}'))
+        (self.root / 'scratch').mkdir()
+        prune_layer(self.root, io.BytesIO(b'{}'))
+        self.assertEqual({p.name for p in self.root.iterdir()}, {'lost+found', 'scratch'})
+        with self.assertRaises(FileNotFoundError):
+            prune_layer(self.root, io.BytesIO(b'{"shared/file":"digest"}'))
+
+        (self.root / 'scratch/data').write_bytes(b'keep')
+        with self.assertRaises(FileNotFoundError):
+            prune_layer(self.root, io.BytesIO(b'{}'))
+        self.assertEqual((self.root / 'scratch/data').read_bytes(), b'keep')
+        (self.root / 'scratch/data').unlink()
+        (self.root / 'inherited').mkdir()
+        with self.assertRaises(FileNotFoundError):
+            prune_layer(self.root, io.BytesIO(b'{}'))
+        self.assertTrue((self.root / 'inherited').is_dir())
 
     def test_prune_uses_completion_content_and_keeps_private_and_system_data(self):
         from layer_checkpoint import prune_layer
