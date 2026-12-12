@@ -20,6 +20,11 @@ fn scratch_read(path: &str, offset: Option<u64>, max_bytes: Option<usize>) -> Sc
 async fn a_snapshot_rejects_empty_and_nonempty_directories_as_invalid() {
 	let runtime = Arc::new(Runtime::default());
 	runtime.file("reports/report.txt", b"report");
+	runtime
+		.empty_directories
+		.lock()
+		.unwrap()
+		.insert("empty".into());
 	let context = context(runtime);
 	for path in ["empty", "reports"] {
 		let result = snapshot_file(&context, path).await;
@@ -91,6 +96,68 @@ async fn a_stopped_pod_is_started_once_and_the_read_repeated() {
 	assert_eq!(runtime.calls(), ["file_read", "ensure", "file_read"]);
 }
 
+#[tokio::test]
+async fn a_manifest_refused_again_after_ensure_ends_the_call() {
+	let runtime = Arc::new(Runtime::default());
+	let pod = context(runtime.clone());
+	for (refusal, code) in [
+		(&runtime.stale, "TASK_POD_PLACEMENT_CHANGED"),
+		(&runtime.unavailable, "TASK_POD_UNAVAILABLE"),
+	] {
+		*refusal.lock().unwrap() = 2;
+		let result = snapshot_file(&pod, "catalog.txt").await;
+		assert!(
+			matches!(&result, Err(Error::Invalid(message)) if message.starts_with(code)),
+			"{result:?}"
+		);
+	}
+	assert_eq!(
+		runtime.calls(),
+		["file_manifest", "ensure", "file_manifest"].repeat(2)
+	);
+}
+
+#[tokio::test]
+async fn a_refused_manifest_page_keeps_its_cursor_and_selectors() {
+	let runtime = Arc::new(Runtime::default());
+	let pod = context(runtime.clone());
+	let page = FileManifestRequest {
+		scratch_space_id: pod.scratch_space_id().into(),
+		root: ".".into(),
+		ignore_files: vec![".gitignore".into()],
+		include: vec!["*.txt".into()],
+		exclude: vec![],
+		max_files: Some(1),
+		after: Some("a.txt".into()),
+		missing_ok: true,
+	};
+	runtime.file("a.txt", b"first");
+	runtime.file("b.txt", b"next");
+	*runtime.stale.lock().unwrap() = 1;
+	let result = manifest_page(&pod, &page).await.unwrap();
+	assert_eq!(result.files[0].path, "b.txt");
+	assert_eq!(
+		runtime.manifests.lock().unwrap().as_slice(),
+		std::slice::from_ref(&page)
+	);
+}
+
+#[tokio::test]
+async fn a_manifest_waits_for_a_real_pod_admission_outage() {
+	use crate::ports::capabilities::execution_pod::PodOutage;
+	let runtime = Arc::new(Runtime::default());
+	let pod = context(runtime.clone());
+	*runtime.unavailable.lock().unwrap() = 1;
+	*runtime.ensure_error.lock().unwrap() = Some(ExecutionPodError::Remote {
+		code: ExecutionPodErrorCode::PodUnavailable,
+		message: "Pod startup is pending".into(),
+		call: None,
+	});
+	let result = snapshot_file(&pod, "catalog.txt").await;
+	assert!(matches!(result, Err(Error::Port(source)) if source.is::<PodOutage>()));
+	assert_eq!(runtime.calls(), ["file_manifest", "ensure"]);
+}
+
 fn limits(search_bytes: usize) -> crate::ports::capabilities::files::Limits {
 	crate::ports::capabilities::files::Limits {
 		read_bytes: 16 << 10,
@@ -110,6 +177,25 @@ fn line_search(limit: Option<usize>, cursor: Option<String>) -> ScratchSearch {
 		limit,
 		task: None,
 	}
+}
+
+#[rstest::rstest]
+#[case::literal(SearchMode::Literal)]
+#[case::regex(SearchMode::Regex)]
+#[tokio::test]
+async fn a_line_search_refused_again_after_ensure_ends_the_call(#[case] mode: SearchMode) {
+	let runtime = Arc::new(Runtime::default());
+	*runtime.unavailable.lock().unwrap() = 2;
+	let pod = context(runtime.clone());
+	let mut input = line_search(None, None);
+	input.mode = mode;
+
+	let result = search(&pod, input, limits(32_768)).await;
+	assert!(
+		matches!(&result, Err(Error::Invalid(message)) if message.starts_with("TASK_POD_UNAVAILABLE")),
+		"{result:?}"
+	);
+	assert_eq!(runtime.calls(), ["file_search", "ensure", "file_search"]);
 }
 
 #[tokio::test]

@@ -7,6 +7,76 @@ use super::*;
 
 #[rstest::rstest]
 #[tokio::test]
+async fn task_outcome_attaches_a_file_from_a_cold_pod(#[future] pod: Pod) {
+	let p = pod.await;
+	let run = p.admit().await;
+	let bytes = vec![b'x'; 64 * 1024 + 1];
+	{
+		let mut state = p.runner.lock();
+		state.files.insert("catalog.txt".into(), bytes.clone());
+		state.require_placed_manifest = true;
+		state.read_error = Some(runner::refusal(409, "pod_unavailable"));
+	}
+	p.runner.script([
+		call("task_outcome", json!({"outcome":"done"})),
+		json!({"role":"assistant","content":json!({"text":"Catalog attached.","attachments":["catalog.txt"]}).to_string()}),
+	]);
+
+	let current = p.drive(run.id).await;
+	assert_eq!(
+		current.phase(),
+		aidash_server::domain::RunPhase::Completed,
+		"{:?}",
+		current.error
+	);
+	assert_eq!(
+		result_of(&tool_results(&current), "task_outcome")["outcome"],
+		"done"
+	);
+	let thread = run.thread_id;
+	let (status, history) = common::get(
+		&p.app,
+		&p.token,
+		&format!("/api/threads/{thread}/message-history"),
+	)
+	.await;
+	assert_eq!(status, 200, "{history}");
+	let attachments: Vec<_> = history["messages"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.flat_map(|message| message["attachments"].as_array().unwrap())
+		.collect();
+	assert_eq!(attachments.len(), 1, "{history}");
+	assert_eq!(attachments[0]["filename"], "catalog.txt");
+	let id = attachments[0]["id"].as_str().unwrap();
+	let download = p
+		.app
+		.api_http
+		.request(
+			http::Method::GET,
+			&format!("/api/threads/{thread}/attachments/{id}"),
+		)
+		.header("Authorization", format!("Bearer {}", p.token))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(download.status_code(), 200);
+	assert_eq!(download.body().as_ref(), bytes.as_slice());
+	let reads = p.runner.bodies("/v2/files/read");
+	assert_eq!(reads.len(), 3);
+	assert_eq!(reads[0]["offset"], 0);
+	assert_eq!(reads[0]["limit"], 64 * 1024);
+	assert_eq!(reads[0]["placement"], reads[1]["placement"]);
+	assert_eq!(reads[1]["offset"], 0);
+	assert_eq!(reads[2]["offset"], 64 * 1024);
+	assert_eq!(reads[2]["limit"], 1);
+	assert_eq!(p.runner.calls("/v2/pods/ensure"), 2);
+	p.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn scratch_file_tools_read_and_search_through_the_runner(#[future] pod: Pod) {
 	// A write places the Task Layer that the model reads and searches.
 	let p = pod.await;

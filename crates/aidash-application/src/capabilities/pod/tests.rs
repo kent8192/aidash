@@ -21,6 +21,7 @@ pub(crate) struct Runtime {
 	pub(crate) ensure_error: Mutex<Option<ExecutionPodError>>,
 	/// Scratch Space files by path, which file reads, writes and manifests use.
 	pub(crate) files: Mutex<std::collections::BTreeMap<String, Vec<u8>>>,
+	pub(crate) empty_directories: Mutex<std::collections::BTreeSet<String>>,
 	/// Answers the next file call with `pod_unavailable` this many times.
 	pub(crate) unavailable: Mutex<u32>,
 	/// Answers the next file call with `file_helper_failed`: the exec failed on a running Pod.
@@ -249,13 +250,27 @@ impl ExecutionPodRuntime for Runtime {
 		self.available()?;
 		self.manifests.lock().unwrap().push(request.clone());
 		let files = self.files.lock().unwrap();
+		let prefix = format!("{}/", request.root);
+		let under_root =
+			|path: &str| request.root == "." || path == request.root || path.starts_with(&prefix);
+		if !request.missing_ok
+			&& request.root != "."
+			&& !files.keys().any(|path| under_root(path))
+			&& !self
+				.empty_directories
+				.lock()
+				.unwrap()
+				.contains(&request.root)
+		{
+			return Err(ExecutionPodError::Remote {
+				code: ExecutionPodErrorCode::FileNotFound,
+				message: "No such file".into(),
+				call: None,
+			});
+		}
 		let mut listed: Vec<ManifestFile> = files
 			.iter()
-			.filter(|(path, _)| {
-				request.root == "."
-					|| **path == request.root
-					|| path.starts_with(&format!("{}/", request.root))
-			})
+			.filter(|(path, _)| under_root(path))
 			// Paths after the earlier page's last one, in this fake's path order.
 			.filter(|(path, _)| request.after.as_ref().is_none_or(|after| *path > after))
 			.map(|(path, bytes)| ManifestFile {

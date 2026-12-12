@@ -4,12 +4,10 @@ use super::{dependencies, repository as db, tools::MAINTENANCE};
 use crate::apps::execution::repositories::capability_objects::{PendingObject, SealedObject};
 use crate::{Error, Result, authorization::access::Access, store::Store};
 use aidash_application::{
+	capabilities::pod::files as pod_files,
 	drive::Change,
 	ports::capabilities::{
-		execution_pod::{
-			ExecutionPodError, ExecutionPodErrorCode, FileManifestRequest, FileReadRequest,
-			ManifestFile,
-		},
+		execution_pod::{FileManifestRequest, ManifestFile},
 		pod_operations::PodContext,
 	},
 	tenancy::TenancyScope,
@@ -20,7 +18,6 @@ use aidash_domain::{
 	drive::{self, IndexSelection, Publish, PublishBase},
 	nodes::{NodeAddress, NodeName},
 };
-use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
@@ -755,19 +752,7 @@ async fn manifest(
 			missing_ok: selector.sync,
 		};
 		loop {
-			let result = match context.runtime.file_manifest(&request).await {
-				Err(ExecutionPodError::Remote {
-					code: ExecutionPodErrorCode::PodUnavailable,
-					..
-				}) => {
-					aidash_application::capabilities::pod::ensure(context)
-						.await
-						.map_err(aidash_application::capabilities::pod::tool_error)?;
-					context.runtime.file_manifest(&request).await
-				}
-				result => result,
-			}
-			.map_err(aidash_application::capabilities::pod::tool_error)?;
+			let result = pod_files::manifest_page(context, &request).await?;
 			let next = result.files.last().map(|file| file.path.clone());
 			for file in result.files {
 				files.insert(file.path.clone(), file);
@@ -1187,30 +1172,7 @@ async fn upload(
 ) -> Result<SealedObject> {
 	let mut offset = 0;
 	while offset < file.size {
-		let request = FileReadRequest {
-			scratch_space_id: context.scratch_space_id().to_owned(),
-			path: file.path.clone(),
-			offset: Some(offset),
-			limit: 1024 * 1024,
-		};
-		let chunk = context
-			.runtime
-			.file_read(&request)
-			.await
-			.map_err(aidash_application::capabilities::pod::tool_error)?;
-		let bytes = STANDARD.decode(chunk.data).map_err(|_| {
-			Error::upstream(
-				aidash_application::upstream::Service::Runner,
-				"read file",
-				"invalid Pod file data",
-			)
-		})?;
-		if bytes.is_empty() || chunk.size != file.size {
-			return Err(Error::Conflict(format!(
-				"Scratch Space file changed: {}",
-				file.path
-			)));
-		}
+		let bytes = pod_files::read_part(context, file, offset).await?;
 		pending.write_block(&bytes).await?;
 		offset += bytes.len() as u64;
 	}

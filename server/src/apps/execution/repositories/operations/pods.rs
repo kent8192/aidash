@@ -242,6 +242,14 @@ pub(crate) async fn recheck_attachment_space(
 			"Task Scratch Space changed".into(),
 		));
 	}
+	// A replacement Pod can serve the same Scratch Space. Publish only the
+	// bytes or Goal evidence read under the current placement and authority.
+	if pod.settings != current.settings
+		|| pod.credential != current.credential
+		|| pod.runtime.execution_fence() != current.runtime.execution_fence()
+	{
+		return Err(aidash_application::Error::Forbidden);
+	}
 	Ok(())
 }
 
