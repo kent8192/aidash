@@ -152,6 +152,14 @@ mod tests {
 				guide.config["instructions"],
 				format!("{}{}", text, include_str!("conducting-request-research.md"))
 			);
+			if version == INTAKE_VERSION {
+				assert_eq!(
+					aidash_domain::registry::rules::digest(&json!(guide)),
+					"sha256:404ed78cba4cf164a694e48c26c190a4cd05c54119661ad15a2a4cc0e3f41b06"
+				);
+			}
+			assert_eq!(agent.config["bindings"][0]["target"]["id"], GUIDE);
+			assert_eq!(agent.config["bindings"][0]["target"]["version"], version);
 			assert_ne!(
 				guide.config["instructions"],
 				current_guide.config["instructions"]
@@ -296,6 +304,14 @@ mod tests {
 				include_str!("conducting-guide-0.1.6.txt"),
 				include_str!("conducting-request-research.md")
 			)
+		);
+		let instructions = current.config["instructions"].as_str().unwrap();
+		assert!(instructions.contains(concat!(
+			"Size each item so one Participant can finish it in one Run of about 30 tool calls ",
+			"of real work, such as 30 pages when reading page by page"
+		)));
+		assert!(
+			instructions.contains("split a long document into page ranges, one item per range")
 		);
 		for (guide, agent) in [
 			(previous, previous_agent),
