@@ -302,7 +302,7 @@ fn page_results(run: &Run) -> Vec<Value> {
 	run.context
 		.events()
 		.filter_map(|event| match event {
-			aidash_domain::context::ContextEvent::Tool { call, result }
+			aidash_domain::context::ContextEvent::Tool { call, result, .. }
 				if call.name == PAGE_TOOL =>
 			{
 				Some(result.clone())
@@ -508,7 +508,7 @@ async fn web_request_uses_method_approval_and_stores_the_response(
 		.context
 		.events()
 		.find_map(|event| match event {
-			aidash_domain::context::ContextEvent::Tool { call, result }
+			aidash_domain::context::ContextEvent::Tool { call, result, .. }
 				if call.name == "web_request" =>
 			{
 				Some(result)
@@ -950,7 +950,7 @@ async fn web_request_truncates_multibyte_utf8_preview_at_character_boundary(
 		.context
 		.events()
 		.find_map(|event| match event {
-			aidash_domain::context::ContextEvent::Tool { call, result }
+			aidash_domain::context::ContextEvent::Tool { call, result, .. }
 				if call.name == "web_request" =>
 			{
 				Some(result)

@@ -151,8 +151,9 @@ impl InferenceProgressSink for ProgressBuffer {
 		let Some(request) = &self.wire_request else {
 			return;
 		};
-		let capture = serde_json::to_string(body)
-			.ok()
+		let capture = WireRequest::text_only(body)
+			.then(|| serde_json::to_string(body).ok())
+			.flatten()
 			.filter(|body| body.len() <= MAX_WIRE_REQUEST_BYTES);
 		*request.lock().unwrap_or_else(PoisonError::into_inner) = capture.map(|body| WireRequest {
 			provider: provider.into(),
