@@ -305,6 +305,14 @@ fn search_scores_orders_and_pages() {
 	assert_eq!(aliases, ["weather_lookup", "forecast"]);
 	assert_eq!(found["truncated"], false);
 	assert_eq!(found["next_cursor"], Value::Null);
+	// Strict model outputs send an omitted cursor as "".
+	for blank in ["", "  "] {
+		assert_eq!(
+			search(&catalog, &state, "Weather LOOKUP!", Some(blank)).unwrap(),
+			found
+		);
+	}
+	assert!(search(&catalog, &state, "Weather LOOKUP!", Some("next")).is_err());
 	let item = &found["results"][0];
 	assert_eq!(item["kind"], "tool");
 	assert_eq!(item["loaded"], false);
