@@ -1550,12 +1550,18 @@ async fn team_operation(
 		}
 	};
 
+	let same_document = match (op, &saved) {
+		("topology_apply", Some(old)) => {
+			serde_json::to_value(&doc)? == serde_json::to_value(&old.document)?
+		}
+		_ => false,
+	};
 	// Stage-one receipts issued before team operation receipts existed kept the last key on the Card.
 	if op == "topology_apply"
 		&& let Some(old) = &saved
 		&& old.key == key
 	{
-		if serde_json::to_value(&doc)? != serde_json::to_value(&old.document)? {
+		if !same_document {
 			return Err(Error::Conflict(
 				"The Topology call key was reused with another document.".into(),
 			));
@@ -1572,7 +1578,7 @@ async fn team_operation(
 		if input["revision"].as_i64() != Some(old.revision) {
 			return Err(Error::Conflict("The Topology revision changed.".into()));
 		}
-		if serde_json::to_value(&doc)? != serde_json::to_value(&old.document)? {
+		if !same_document {
 			if let Some(path) = topology::team::stale_reason(&old.document, &doc) {
 				return Err(Error::Refused(format!("Write a new why for {path}.")));
 			}
@@ -1597,7 +1603,9 @@ async fn team_operation(
 	{
 		let (_, book) = playbook_document(access, reference).await?;
 		let previous = saved.as_ref().map(|team| &team.document);
-		if record.as_written_item().is_some() {
+		// Reapplying the same team restarts ended members in teams::conduct.
+		// The Playbook still runs as written, with no departure to explain.
+		if !same_document && record.as_written_item().is_some() {
 			let reason = if legacy && book.tasks.len() == 1 {
 				topology::team::changed_whys(previous, &doc)
 					.into_values()
