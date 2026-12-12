@@ -1695,9 +1695,57 @@ pub(super) async fn verify_release_snapshot(
 	uncompressed_restore_bytes(&base_files, &layout, patch_paths.as_ref(), &verified)
 }
 
+/// A pruned Layer has a private archive and may also pin manifests which
+/// survive the Pod. Check both against the object store before freeing storage.
+pub(super) async fn verify_pruned_layer(
+	store: &Store,
+	tx: &mut Transaction,
+	tenant: &str,
+	layer: &TaskLayer,
+	checkpoint: Option<&crate::apps::execution::models::task_pods::LayerCheckpoint>,
+) -> Result<i64> {
+	let blobs = store.capabilities.blob_store().await?;
+	let mut verified = std::collections::HashMap::new();
+	let versions = [
+		Some(layer.base_version_id),
+		layer.space_ancestor_id,
+		layer.inherited_version_id,
+		layer.patch_version_id,
+		layer.retained_version_id,
+		layer.result_version_id,
+	];
+	for id in versions.into_iter().flatten().collect::<BTreeSet<_>>() {
+		let row = stint::version(tx, id).await?;
+		let digest = row
+			.digest
+			.parse()
+			.map_err(|_| Error::Invalid("Invalid Layer manifest digest".into()))?;
+		let manifest = aidash_application::scratch::space_base::read_manifest(
+			blobs.as_ref(),
+			tenant,
+			digest,
+			row.manifest_bytes as u64,
+		)
+		.await?;
+		for (_, object) in manifest.files() {
+			verify_blob_cached(blobs.as_ref(), tenant, object, &mut verified).await?;
+		}
+	}
+	let Some(saved) = checkpoint else {
+		return Ok(0);
+	};
+	let digest = saved
+		.digest
+		.as_deref()
+		.and_then(|hash| hash.parse().ok())
+		.ok_or_else(|| Error::Conflict("Missing saved checkpoint digest".into()))?;
+	let (len, file) = snapshot::download_verified_blob(blobs.as_ref(), tenant, digest).await?;
+	i64::try_from(snapshot::tar_uncompressed_bytes(&file, len)?)
+		.map_err(|_| Error::Invalid("restore size overflow".into()))
+}
+
 /// Compute the uncompressed restore size in bytes for a released or ended Layer.
-/// Returns `None` when no durable size information is available (for example,
-/// synthetic test checkpoints without backing blobs).
+/// Returns `None` when no durable size information is available.
 pub(crate) async fn compute_restore_bytes(
 	store: &Store,
 	tx: &mut Transaction,

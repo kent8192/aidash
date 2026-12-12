@@ -56,6 +56,11 @@ pub(crate) async fn release(store: &Store) -> Result<()> {
 			.and_where(Expr::col("pruned_generation").equals("task_generation"))
 			.and_where(Expr::col("released_at").is_null())
 			.and_where(Expr::col("discarded_at").is_null())
+			.and_where(
+				Expr::col("prune_retry_at")
+					.is_null()
+					.or(Expr::col("prune_retry_at").lte(Expr::value(Utc::now()))),
+			)
 			.and_where(untouched.or(Expr::exists(saved)))
 			.order_by(("execution_task_layers", "last_active_at"), Order::Asc)
 			.limit(1)
@@ -129,19 +134,32 @@ pub(super) async fn release_layer(
 		.await
 		.map_err(DbError::from)?;
 	let untouched = layer.last_stint_id.is_none() && checkpoints.is_empty();
-	let newest_saved = checkpoints
-		.iter()
-		.max_by_key(|c| (c.ended_at, c.id))
-		.is_some_and(|c| c.state == "saved");
-	if !untouched && !newest_saved {
+	let newest = checkpoints.iter().max_by_key(|c| (c.ended_at, c.id));
+	if !untouched
+		&& !newest.is_some_and(|c| {
+			c.state == "saved"
+				&& c.pod_id == pod.id
+				&& c.pod_generation == pod.generation
+				&& c.task_generation == layer.task_generation
+		}) {
 		return Ok(false);
 	}
-	if layer.restore_bytes.is_none() {
-		layer.restore_bytes = fold::compute_restore_bytes(store, &mut tx, tenant, &layer)
-			.await
-			.ok()
-			.flatten();
+	// A saved row proves a previous upload. Recheck the bytes at deletion,
+	// including a prior restore whose recorded footprint can now be stale.
+	match fold::verify_pruned_layer(store, &mut tx, tenant, &layer, newest).await {
+		Ok(bytes) => layer.restore_bytes = Some(bytes),
+		Err(error) => {
+			tracing::warn!(%error, layer_id = %id, "Retaining unverifiable Task Layer");
+			layer.prune_retry_at = Some(Utc::now() + chrono::Duration::seconds(15));
+			TaskLayer::objects()
+				.save_with_executor(&mut *tx, &layer)
+				.await
+				.map_err(DbError::from)?;
+			tx.commit().await?;
+			return Ok(false);
+		}
 	}
+	layer.prune_retry_at = None;
 	let binding = pinned_placement(&mut *tx, &pod).await?;
 	use aidash_application::ports::capabilities::execution_pod::ExecutionPodRuntime as _;
 	bound_runner(store, tenant, binding)

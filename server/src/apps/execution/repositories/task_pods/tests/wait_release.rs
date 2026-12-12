@@ -345,6 +345,42 @@ impl Rig {
 		run_id
 	}
 
+	async fn stint(&self, tx: &mut crate::database::native::Transaction, run_id: Uuid) -> Uuid {
+		let stint_id = Uuid::new_v4();
+		let now = Utc::now();
+		crate::database::native::query(
+			&Query::insert()
+				.into_table(Alias::new("stints"))
+				.columns([
+					Alias::new("id"),
+					Alias::new("tenant"),
+					Alias::new("run_id"),
+					Alias::new("agent_id"),
+					Alias::new("agent_version"),
+					Alias::new("node"),
+					Alias::new("started_at"),
+					Alias::new("ended_at"),
+					Alias::new("end_reason"),
+				])
+				.values_panic([
+					Expr::value(stint_id),
+					Expr::value("acme"),
+					Expr::value(run_id),
+					Expr::value("reader"),
+					Expr::value("1"),
+					Expr::value(self.node.as_str()),
+					Expr::value(now),
+					Expr::value(now),
+					Expr::value("task_wait"),
+				])
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut **tx)
+		.await
+		.unwrap();
+		stint_id
+	}
+
 	async fn place_task(&self, task_id: Uuid) -> Option<TaskPlacement> {
 		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
 		let placed = place(
@@ -396,38 +432,8 @@ async fn waiting_holder_releases_preserves_layer_and_folds_on_podless_completion
 	// Insert a pending checkpoint to verify release cleans it up without blocking or stranding.
 	{
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-		let stint_id = Uuid::new_v4();
+		let stint_id = rig.stint(&mut tx, reader_run).await;
 		let now = Utc::now();
-		crate::database::native::query(
-			&Query::insert()
-				.into_table(Alias::new("stints"))
-				.columns([
-					Alias::new("id"),
-					Alias::new("tenant"),
-					Alias::new("run_id"),
-					Alias::new("agent_id"),
-					Alias::new("agent_version"),
-					Alias::new("node"),
-					Alias::new("started_at"),
-					Alias::new("ended_at"),
-					Alias::new("end_reason"),
-				])
-				.values_panic([
-					Expr::value(stint_id),
-					Expr::value("acme"),
-					Expr::value(reader_run),
-					Expr::value("reader"),
-					Expr::value("1"),
-					Expr::value(rig.node.as_str()),
-					Expr::value(now),
-					Expr::value(now),
-					Expr::value("task_wait"),
-				])
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut *tx)
-		.await
-		.unwrap();
 		let cp = LayerCheckpoint::build()
 			.id(stint_id)
 			.tenant("acme")
@@ -1826,6 +1832,8 @@ async fn reclaim_storage_orders_terminal_saved_then_waiting_then_paused_excludin
 		},
 	)
 	.await;
+	rig.settings.cpu = 2;
+	rig.settings.memory_bytes = 4 << 30;
 	rig.settings.capacity_bytes = 200 << 30;
 
 	let requester = running(&rig.store, &rig.scope, rig.thread_id, None).await;
@@ -1839,7 +1847,7 @@ async fn reclaim_storage_orders_terminal_saved_then_waiting_then_paused_excludin
 		.await;
 	let paused_run = rig.insert_run(paused.id, "reader", "TOOL_CALL", None).await;
 	let _ = rig.insert_run(waiting.id, "reader", "WAITING", None).await;
-	let _ = rig
+	let saved_run = rig
 		.insert_run(ended_saved.id, "reader", "WAITING", None)
 		.await;
 	let _ = rig
@@ -1852,7 +1860,8 @@ async fn reclaim_storage_orders_terminal_saved_then_waiting_then_paused_excludin
 	let saved_pod = rig.place_task(ended_saved.id).await.unwrap();
 	let unsaved_pod = rig.place_task(ended_unsaved.id).await.unwrap();
 
-	let synthetic_digest = "07".repeat(32);
+	let saved_tar = build_test_tar(&[("work/completed.txt", b"done")]);
+	let saved_digest = store_blob_bytes(&rig, &saved_tar).await;
 	{
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 		crate::database::native::query(
@@ -1898,7 +1907,7 @@ async fn reclaim_storage_orders_terminal_saved_then_waiting_then_paused_excludin
 			.unwrap()
 			.pop()
 			.unwrap();
-		let stint_saved = Uuid::new_v4();
+		let stint_saved = rig.stint(&mut tx, saved_run).await;
 		saved_layer.last_stint_id = Some(stint_saved);
 		saved_layer.pruned_generation = Some(saved_layer.task_generation);
 		TaskLayer::objects()
@@ -1919,7 +1928,7 @@ async fn reclaim_storage_orders_terminal_saved_then_waiting_then_paused_excludin
 					.ended_at(Utc::now())
 					.retry_at(Utc::now())
 					.state("saved".to_owned())
-					.digest(Some(synthetic_digest))
+					.digest(Some(saved_digest.to_string()))
 					.finish(),
 			)
 			.await
@@ -1944,6 +1953,30 @@ async fn reclaim_storage_orders_terminal_saved_then_waiting_then_paused_excludin
 	let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
 	let handle = recorder.handle();
 	let _guard = metrics::set_default_local_recorder(&recorder);
+
+	// A saved row alone cannot authorize deletion. Simulate losing the
+	// archive and verify the volume remains until the exact bytes return.
+	rig.store
+		.capabilities
+		.blob_store()
+		.await
+		.unwrap()
+		.delete("acme", saved_digest)
+		.await
+		.unwrap();
+	assert!(
+		!super::super::cleanup::release_layer(
+			&rig.store,
+			"acme",
+			rig.space,
+			saved_pod.layer_id,
+			ended_saved.id
+		)
+		.await
+		.unwrap()
+	);
+	assert!(rig.runner.lock().unwrap().deleted_spaces.is_empty());
+	assert_eq!(store_blob_bytes(&rig, &saved_tar).await, saved_digest);
 
 	// 1. First reclaim hits terminal saved.
 	assert!(
@@ -2158,7 +2191,7 @@ async fn reclaim_storage_protects_missing_volume_without_recoverable_checkpoint(
 	let _ = rig
 		.insert_run(prov_task.id, "reader", "WAITING", None)
 		.await;
-	let _ = rig
+	let stale_run = rig
 		.insert_run(stale_cp_task.id, "reader", "WAITING", None)
 		.await;
 
@@ -2179,8 +2212,8 @@ async fn reclaim_storage_protects_missing_volume_without_recoverable_checkpoint(
 			.unwrap()
 			.pop()
 			.unwrap();
-		let old_stint = Uuid::new_v4();
-		let newer_stint = Uuid::new_v4();
+		let old_stint = rig.stint(&mut tx, stale_run).await;
+		let newer_stint = rig.stint(&mut tx, stale_run).await;
 		stale_layer.last_stint_id = Some(newer_stint);
 		TaskLayer::objects()
 			.save_with_executor(&mut *tx, &stale_layer)
@@ -2285,7 +2318,7 @@ async fn reclaim_storage_recovers_missing_volume_via_verified_checkpoint_and_siz
 	let _ = rig
 		.insert_run(requester.id, "reader", "WAITING", None)
 		.await;
-	let _ = rig.insert_run(target.id, "reader", "WAITING", None).await;
+	let target_run = rig.insert_run(target.id, "reader", "WAITING", None).await;
 
 	let _req_pod = rig.place_task(requester.id).await.unwrap();
 	let target_pod = rig.place_task(target.id).await.unwrap();
@@ -2297,10 +2330,9 @@ async fn reclaim_storage_recovers_missing_volume_via_verified_checkpoint_and_siz
 		("custom/env.json", inherited_sys_bytes),
 	]);
 	let tar_digest = store_blob_bytes(&rig, &tar).await;
-	let cp_id = Uuid::new_v4();
-
 	{
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		let cp_id = rig.stint(&mut tx, target_run).await;
 		let mut layer = TaskLayer::objects()
 			.filter(TaskLayer::field_id().eq(target_pod.layer_id))
 			.all_with_executor(&mut *tx)
@@ -2411,11 +2443,12 @@ async fn reclaim_storage_recovers_missing_volume_via_verified_checkpoint_and_siz
 		.unwrap();
 		tx.commit().await.unwrap();
 	}
-	rig.runner
-		.lock()
-		.unwrap()
-		.layer_gone_pods
-		.push(restored.fence.pod_id);
+	// The new Pod owns a different generation. Capture it directly so the
+	// predecessor checkpoint cannot stand in for a newer writer.
+	rig.runner.lock().unwrap().files = BTreeMap::from([
+		("work/notes.txt".to_owned(), work_bytes.to_vec()),
+		("custom/env.json".to_owned(), inherited_sys_bytes.to_vec()),
+	]);
 	assert!(
 		super::super::wait_release::reclaim_storage(&rig.store, "acme", rig.space, requester.id)
 			.await
@@ -2487,7 +2520,7 @@ async fn reclaim_storage_aborts_deletion_on_object_digest_failure_without_orphan
 
 	// Create a base version whose manifest blob exists, while an object blob it
 	// references is missing from BlobStore: verify_release_snapshot must abort!
-	let missing_obj_digest = Digest::from_bytes(Sha256::digest(b"missing-blob").into());
+	let missing_obj_digest = store_blob_bytes(&rig, b"missing-blob").await;
 	let mut bad_files = BTreeMap::new();
 	bad_files.insert("missing.txt".to_owned(), missing_obj_digest);
 	let bad_base = {
@@ -2518,6 +2551,16 @@ async fn reclaim_storage_aborts_deletion_on_object_digest_failure_without_orphan
 		v
 	};
 
+	// Version creation checks the content. Simulate loss only after the
+	// manifest is pinned so the failure reaches the offload verifier.
+	rig.store
+		.capabilities
+		.blob_store()
+		.await
+		.unwrap()
+		.delete("acme", missing_obj_digest)
+		.await
+		.unwrap();
 	assert!(
 		!super::super::wait_release::reclaim_storage(&rig.store, "acme", rig.space, requester.id)
 			.await

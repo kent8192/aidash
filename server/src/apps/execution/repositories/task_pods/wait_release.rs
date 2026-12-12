@@ -938,11 +938,25 @@ async fn release_waiting_or_paused_holder(
 		.await
 		.map_err(DbError::from)?;
 	bases::collect_versions(&mut *tx, holder.space).await?;
-	// Commit durable Layer metadata and Pod removal before releasing the
-	// Runner snapshot so crash/deferred deletion preserves retry durability.
+	// The Runner directory reads the last committed placement on a separate
+	// connection. Freeze the cleanup request under its fence before commit.
+	// A rollback drops the unpolled request and keeps the archive for retry.
+	let cleanup = if from_checkpoint {
+		None
+	} else {
+		Some(
+			snapshot
+				.runner
+				.prepare_checkpoint_release(&snapshot.binding, snapshot.id)
+				.await
+				.map_err(Error::from)?,
+		)
+	};
 	tx.commit().await?;
-	if !from_checkpoint {
-		let _ = snapshot.release().await;
+	if let Some(request) = cleanup
+		&& let Err(error) = request.await
+	{
+		tracing::warn!(layer_id = %holder.layer_id, %error, "Runner snapshot cleanup unconfirmed");
 	}
 	let outcome_label = if from_checkpoint {
 		"recovered_checkpoint"
