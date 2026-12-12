@@ -320,3 +320,51 @@ fn queued_loop_cannot_settle_without_the_holders_choice() {
 	assert_eq!(done.notices[0].recipient.as_deref(), Some("b"));
 	assert!(done.ceilings_reached.is_empty());
 }
+
+#[test]
+fn concurrent_manifests_bind_only_the_work_for_their_node_task() {
+	let mut raw = queue_document();
+	raw["participants"][3] = json!({"id":"finish","node":"aidash://peer/brave-otter-k3m9q2xa","why":"Return the audit."});
+	let doc = parse(&raw.to_string(), &ALL_PARTICIPANTS).unwrap();
+	let mut work = team::Work::default();
+	for item in ["one", "two"] {
+		work.handoff(&doc, item).unwrap();
+		work.pass(&doc, "lead", item, None, 32).unwrap();
+		work.bind_queue("a", item).unwrap();
+		work.settle_queue(&doc, "a", item, item, None, 32).unwrap();
+		work.bind_queue("b", item).unwrap();
+		let result = work.settle_queue(&doc, "b", item, item, None, 32).unwrap();
+		assert_eq!(
+			result.notices,
+			[team::Notice {
+				recipient: Some("finish".into()),
+				messages: vec![item.into()]
+			}]
+		);
+		work.bind_queue("finish", item).unwrap();
+	}
+	let first = uuid::Uuid::from_u128(1);
+	let second = uuid::Uuid::from_u128(2);
+	let mut work: team::Work = serde_json::from_value(json!(work)).unwrap();
+	assert!(work.bind_node("finish", first, None).is_err());
+	work.bind_node("finish", second, Some("two")).unwrap();
+	assert!(work.bind_node("finish", first, Some("two")).is_err());
+	work.bind_node("finish", first, Some("one")).unwrap();
+	assert!(
+		work.answer_node(&doc, "finish", first, "ok 1")
+			.unwrap()
+			.is_empty()
+	);
+	assert!(
+		work.answer_node(&doc, "finish", first, "duplicate")
+			.is_err()
+	);
+	assert_eq!(
+		work.answer_node(&doc, "finish", second, "ok 2").unwrap(),
+		[team::Notice {
+			recipient: None,
+			messages: vec!["ok 1".into(), "ok 2".into()]
+		}]
+	);
+	assert!(!work.unfinished("finish"));
+}

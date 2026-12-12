@@ -321,7 +321,11 @@ impl Work {
 	pub fn bind_queue(&mut self, holder: &str, item: &str) -> Result<(), &'static str> {
 		self.can_act(holder)?;
 		for piece in &mut self.pieces {
-			if piece.holder == holder && piece.message.is_empty() && piece.queue_item.is_none() {
+			if piece.holder == holder
+				&& piece.message.is_empty()
+				&& piece.queue_item.is_none()
+				&& piece.node_task.is_none()
+			{
 				piece.queue_item = Some(item.into());
 			}
 		}
@@ -371,14 +375,20 @@ impl Work {
 	}
 
 	/// Bind just the pieces delivered in this Node notice to the source Task.
-	pub fn bind_node(&mut self, from: &str, task: uuid::Uuid) -> Result<(), &'static str> {
+	pub fn bind_node(
+		&mut self,
+		from: &str,
+		task: uuid::Uuid,
+		queued_notice: Option<&str>,
+	) -> Result<(), &'static str> {
 		let mut found = false;
 		for piece in self.pieces.iter_mut().filter(|p| {
 			p.holder == from
 				&& p.message.is_empty()
-				&& p.queue_item.is_none()
+				&& p.queue_item.as_deref() == queued_notice
 				&& p.node_task.is_none()
 		}) {
+			piece.queue_item = None;
 			piece.node_task = Some(task);
 			found = true;
 		}

@@ -23,6 +23,8 @@ pub(crate) struct Runtime {
 	pub models: BTreeMap<String, TaskModel>,
 	#[serde(default)]
 	pub node_tasks: BTreeMap<Uuid, String>,
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub(super) pending_nodes: BTreeMap<String, work_queues::PendingNode>,
 	pub links: BTreeMap<String, Uuid>,
 	pub(crate) work: Work,
 	pub(super) conductor: Option<Uuid>,
@@ -38,6 +40,21 @@ pub(crate) struct Runtime {
 	/// When work was last returned or a Work Queue item last settled (#1418).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub last_change_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl Runtime {
+	pub(super) fn bind_node(
+		&mut self,
+		seat: &str,
+		task: Uuid,
+		queue_key: Option<&str>,
+	) -> Result<()> {
+		self.work
+			.bind_node(seat, task, queue_key)
+			.map_err(refusal)?;
+		self.node_tasks.insert(task, seat.into());
+		Ok(())
+	}
 }
 
 impl Saved {
@@ -1031,12 +1048,7 @@ async fn deliver(
 				node_inputs,
 			)
 			.await?;
-			state
-				.runtime
-				.work
-				.bind_node(who, task.id)
-				.map_err(refusal)?;
-			state.runtime.node_tasks.insert(task.id, who.clone());
+			state.runtime.bind_node(who, task.id, None)?;
 			dispatch.push(json!({"task_id":task.id,"node":target,"model":model}));
 			continue;
 		}
@@ -1225,6 +1237,22 @@ pub(super) async fn deliver_queue_notice(
 		let conductor = state.runtime.conductor.ok_or(Error::Forbidden)?;
 		return work_queues::deliver_notice_in(store, tx, root, conductor, &content, key).await;
 	};
+	if let Some(Participant::Node { node, .. }) =
+		state.document.participants.iter().find(|p| p.id() == who)
+	{
+		// Settlement has only the store transaction. Reserve these pieces
+		// until the post-commit dispatcher has the creator's live authority.
+		state.runtime.work.bind_queue(&who, &key).map_err(refusal)?;
+		state.runtime.pending_nodes.insert(
+			key,
+			work_queues::PendingNode::Notice {
+				seat: who,
+				target: aidash_domain::nodes::NodeAddress::parse(node)?,
+				content,
+			},
+		);
+		return Ok(());
+	}
 	let member = state
 		.runtime
 		.members

@@ -1,5 +1,5 @@
 //! Server Work Queue & Conductor Runtime execution layer (ADR 0193).
-use super::{Access, Error, Federation, Result, Saved, plan, teams};
+use super::{Access, Error, Federation, Result, Saved, nodes, plan, teams};
 use crate::{
 	apps::{
 		execution::{
@@ -14,10 +14,11 @@ use crate::{
 };
 use aidash_application::ports::subnodes::ManageScope;
 use aidash_domain::{
-	Run, Task,
+	Run, Task, TaskModel,
 	budgets::Gate,
 	deliverable::Completion,
 	goal::{TaskOutcome, Verdict},
+	nodes::NodeAddress,
 	subnodes::{Allowance, SubnodeId},
 	topology::{
 		Participant, QueueItemInput, QueueItemSpec, QueueSource, Topology,
@@ -1429,6 +1430,114 @@ pub(super) async fn deliver_notice_in(
 	Ok(())
 }
 
+/// Save the source Task before contacting the peer. Retries reuse its grant.
+#[derive(Serialize, Deserialize)]
+pub(super) enum PendingNode {
+	Notice {
+		seat: String,
+		target: NodeAddress,
+		content: String,
+	},
+	Dispatch {
+		task: Uuid,
+		target: NodeAddress,
+		model: TaskModel,
+	},
+}
+
+async fn prepare_node_deliveries(
+	access: &mut Access,
+	f: &Federation,
+	creator: &Run,
+	card: Uuid,
+	state: &mut Saved,
+) -> Result<Vec<(String, Uuid, NodeAddress, TaskModel)>> {
+	let mut dispatches = Vec::new();
+	if state.runtime.pending_nodes.is_empty() || state.runtime.stopped.is_some() {
+		return Ok(dispatches);
+	}
+	let root = crate::apps::workspaces::repositories::conducted::latest_root(access, card)
+		.await?
+		.ok_or(Error::Forbidden)?;
+	for (key, delivery) in std::mem::take(&mut state.runtime.pending_nodes) {
+		let (task, target, model) = match delivery {
+			PendingNode::Notice {
+				seat,
+				target,
+				content,
+			} => {
+				let (task, model) = nodes::handoff(
+					access,
+					f,
+					creator,
+					&root,
+					&target,
+					&key,
+					&content,
+					&seat,
+					state.revision,
+					&[],
+				)
+				.await?;
+				state.runtime.bind_node(&seat, task.id, Some(&key))?;
+				(task.id, target, model)
+			}
+			PendingNode::Dispatch {
+				task,
+				target,
+				model,
+			} => (task, target, model),
+		};
+		state.runtime.pending_nodes.insert(
+			key.clone(),
+			PendingNode::Dispatch {
+				task,
+				target: target.clone(),
+				model: model.clone(),
+			},
+		);
+		dispatches.push((key, task, target, model));
+	}
+	Ok(dispatches)
+}
+
+async fn dispatch_node(
+	f: &Federation,
+	creator: &Run,
+	card: Uuid,
+	key: &str,
+	task: Uuid,
+	target: &NodeAddress,
+	model: &TaskModel,
+) -> Result<()> {
+	let guard = super::super::DeliveryGuard::begin(f, &creator.metadata()).await?;
+	let result = async {
+		let authority = guard.local_authority().ok_or(Error::Forbidden)?;
+		authority
+			.delegate_selected(
+				f,
+				creator,
+				task,
+				&target.to_string(),
+				&nodes::executor(),
+				Some(model),
+			)
+			.await?;
+		// The peer call released the lease. Acknowledge against a fresh Card
+		// so a concurrent settlement or Node return cannot be overwritten.
+		let mut access = authority.access.write().await;
+		if teams::lock_open_root(&mut access, card).await?
+			&& let Some(mut state) = super::saved(&mut access, card).await?
+			&& state.runtime.pending_nodes.remove(key).is_some()
+		{
+			teams::persist(&mut access, card, &state).await?;
+		}
+		Ok(())
+	}
+	.await;
+	guard.finish(result).await
+}
+
 /// Dispatch any remaining `Pending` items after a child Task settles and frees
 /// concurrency slots.
 pub(crate) async fn dispatch_pending_for_thread(
@@ -1492,6 +1601,7 @@ async fn card_pass(
 		return Ok(());
 	};
 	// Scaling changes are counted only once the pass commits (#1455).
+	let mut dispatches = Vec::new();
 	let mut changes: Vec<(String, ScalingChange)> = Vec::new();
 	let result: Result<()> = async {
 		if evaluate {
@@ -1529,7 +1639,7 @@ async fn card_pass(
 			.filter(|(_, q)| q.state.runnable_count() > 0)
 			.map(|(name, _)| name.clone())
 			.collect();
-		if pending_queues.is_empty() && !evaluate {
+		if pending_queues.is_empty() && state.runtime.pending_nodes.is_empty() && !evaluate {
 			return Ok(());
 		}
 		for queue_name in pending_queues {
@@ -1537,21 +1647,18 @@ async fn card_pass(
 			dispatch_queue_batch(&mut access, f, &mut state, &creator_run, &queue_name, &key)
 				.await?;
 		}
-		native::query(
-			&Query::update()
-				.table(Alias::new("threads"))
-				.value(Alias::new("topology"), serde_json::to_value(&state)?)
-				.and_where(Expr::col("id").eq(Expr::value(root_thread_id)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut **access.tx)
-		.await?;
-		Ok(())
+		dispatches =
+			prepare_node_deliveries(&mut access, f, &creator_run, root_thread_id, &mut state)
+				.await?;
+		teams::persist(&mut access, root_thread_id, &state).await
 	}
 	.await;
 	access.finish(result).await?;
 	for (queue, change) in changes {
 		emit_scale_change(&queue, change);
+	}
+	for (key, task, target, model) in dispatches {
+		dispatch_node(f, &creator_run, root_thread_id, &key, task, &target, &model).await?;
 	}
 	Ok(())
 }
@@ -1700,7 +1807,7 @@ pub(crate) async fn evaluation_pass(f: &Federation) -> Result<()> {
 			.and_where(Expr::col("archived_at").is_null())
 			.and_where(Expr::col("topology").is_not_null())
 			.and_where(Expr::cust(
-				r#"topology @@ '($.runtime.queues.*.state.items.*.status == "pending") || ($.runtime.queues.*.state.items.*.status == "running")'::jsonpath"#,
+				r#"topology @@ '($.runtime.queues.*.state.items.*.status == "pending") || ($.runtime.queues.*.state.items.*.status == "running") || exists($.runtime.pending_nodes.*)'::jsonpath"#,
 			))
 			.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
 			.limit(PAGE);
@@ -1805,6 +1912,7 @@ pub(crate) async fn close_queues(
 	if state.runtime.queues.is_empty() {
 		return Ok(Vec::new());
 	}
+	state.runtime.pending_nodes.clear();
 	let mut running_tasks = Vec::new();
 	for queue_rt in state.runtime.queues.values_mut() {
 		running_tasks.extend(queue_rt.state.close(reason));

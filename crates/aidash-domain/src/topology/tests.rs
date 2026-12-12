@@ -517,9 +517,9 @@ fn concurrent_handoffs_to_one_node_keep_their_own_returns() {
 	let second = uuid::Uuid::from_u128(2);
 	let mut work = team::Work::default();
 	work.handoff(&doc, "first").unwrap();
-	work.bind_node("a", first).unwrap();
+	work.bind_node("a", first, None).unwrap();
 	work.handoff(&doc, "second").unwrap();
-	work.bind_node("a", second).unwrap();
+	work.bind_node("a", second, None).unwrap();
 	assert!(
 		work.answer_node(&doc, "a", uuid::Uuid::nil(), "wrong")
 			.is_err()
