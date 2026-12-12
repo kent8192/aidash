@@ -1,0 +1,44 @@
+{
+  "id": "aidash.task_outcome",
+  "version": "1.0.0",
+  "kind": "tool",
+  "name": {
+    "en": "task_outcome"
+  },
+  "description": {
+    "en": "Declare your own Task's outcome. Call with could_not and a reason if you did not do or decline the work. Ask a person if you need a decision or permission. Your last declaration takes effect when you give your final answer."
+  },
+  "capabilities": ["task_outcome"],
+  "tags": ["system"],
+  "languages": [],
+  "schema": {
+    "$defs": {
+      "TaskOutcome": {
+        "enum": ["done", "could_not"],
+        "type": "string"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "outcome": {
+        "$ref": "#/$defs/TaskOutcome"
+      },
+      "reason": {
+        "maxLength": 2000,
+        "type": ["string", "null"]
+      }
+    },
+    "required": ["outcome"],
+    "title": "OutcomeDeclaration",
+    "type": "object"
+  },
+  "config": {
+    "default_alias": "task_outcome",
+    "narrow": {},
+    "operation": "task_outcome",
+    "provider": "core.threads@1",
+    "registry_deployment": "aidash://local",
+    "tier": "builtin"
+  }
+}

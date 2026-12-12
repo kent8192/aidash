@@ -876,25 +876,30 @@ async fn worker_continues_with_visible_subset_and_never_sends_denied_records(
 		)
 		.await
 		.unwrap();
-	assert_eq!(
-		common::post(
-			&app,
-			&token,
-			&format!("/api/threads/{thread}/channel-messages"),
-			json!({"content":"hidden-message","idempotency_key":uuid::Uuid::new_v4()})
-		)
-		.await
-		.0,
-		200
-	);
+	// Stage a historical Thread record. The composer also delivers new input
+	// to the active Run, which has its own authority boundary.
 	let hidden_message = f
 		.store
-		.snapshot(&TEST_FIXTURE, thread)
+		.message_record(
+			&TEST_FIXTURE,
+			thread,
+			"alice",
+			"hidden-message",
+			Some("hidden-message"),
+		)
 		.await
 		.unwrap()
-		.messages
-		.iter()
-		.find(|message| message.content == "hidden-message")
+		.id;
+	let visible_message = f
+		.store
+		.message_record(
+			&TEST_FIXTURE,
+			thread,
+			"alice",
+			"visible-provider-source",
+			Some("visible-provider-source"),
+		)
+		.await
 		.unwrap()
 		.id;
 	bundle["policies"].as_array_mut().unwrap().push(json!({"id":"hide-source","effect":"deny","subjects":{"ids":["alice"]},"actions":["message.read"],"resources":{"kinds":["message"],"ids":[source.id]}}));
@@ -973,7 +978,7 @@ async fn worker_continues_with_visible_subset_and_never_sends_denied_records(
 		recorded, 1,
 		"the Completion Message retains its read requirements"
 	);
-	bundle["policies"].as_array_mut().unwrap().push(json!({"id":"deny-produced-output","effect":"deny","subjects":{"ids":["alice"]},"actions":["message.read"],"resources":{"kinds":["message"],"ids":[output.id]}}));
+	bundle["policies"].as_array_mut().unwrap().push(json!({"id":"deny-consumed-source","effect":"deny","subjects":{"ids":["alice"]},"actions":["message.read"],"resources":{"kinds":["message"],"ids":[visible_message]}}));
 	assert_eq!(
 		common::post(
 			&app,
@@ -1337,6 +1342,7 @@ fn worker_continues_with_visible_subset_and_never_sends_denied_records_provider_
         seen.fetch_add(1,Ordering::SeqCst);
         assert!(!body.to_string().contains("hidden-provider-source"));assert!(!body.to_string().contains("hidden-message"));
         assert!(body.to_string().contains("Use approved tools"));
+        assert!(body.to_string().contains("visible-provider-source"));
         reinhardt::Response::ok().with_json(&json!({"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Visible work completed"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}})).unwrap()
     }})).into_server_router();
 

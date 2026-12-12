@@ -5,16 +5,6 @@
 //! (#1176).
 use super::*;
 
-fn seed(p: &Pod) {
-	let mut runner = p.runner.lock();
-	runner
-		.files
-		.insert("notes/a.txt".into(), b"alpha\nbeta needle\n".to_vec());
-	runner
-		.files
-		.insert("notes/b.txt".into(), b"gamma\n".to_vec());
-}
-
 #[rstest::rstest]
 #[tokio::test]
 async fn file_read_opens_the_path_returned_by_drive_copy_in_the_same_run(#[future] pod: Pod) {
@@ -40,7 +30,7 @@ async fn file_read_opens_the_path_returned_by_drive_copy_in_the_same_run(#[futur
 	let harness = aidash_server::harness::Harness {
 		federation: p.f.clone(),
 	};
-	let copy = participant_tool_result(&p, &harness, &run.agent_id, "drive_copy").await;
+	let copy = participant_tool_result(&p, &harness, &run.agent_id, "drive_copy", 0).await;
 	assert_eq!(copy["status"], "completed", "{copy}");
 	assert_eq!(copy["path"], "shared/drive/books/book.txt");
 
@@ -53,6 +43,7 @@ async fn file_read_opens_the_path_returned_by_drive_copy_in_the_same_run(#[futur
 	let results = tool_results(&current);
 	assert_eq!(result_of(&results, "drive_copy")["path"], copy["path"]);
 	let read = result_of(&results, "file_read");
+	assert_eq!(read["status"], "completed", "{read}");
 	assert_eq!(read["metadata"]["scratch_path"], copy["path"], "{read}");
 	assert_eq!(read["metadata"]["size"], bytes.len());
 	assert_eq!(
@@ -66,12 +57,20 @@ async fn file_read_opens_the_path_returned_by_drive_copy_in_the_same_run(#[futur
 #[rstest::rstest]
 #[tokio::test]
 async fn scratch_file_tools_read_and_search_through_the_runner(#[future] pod: Pod) {
-	// Arrange: the model reads and searches the Scratch Space. The
-	// `file_save`, `file_remove` and `file_copy` tools were retired with the
-	// Working Area (#1176); commands write the Scratch Space directly.
+	// A write places the Task Layer that the model reads and searches.
 	let p = pod.await;
-	seed(&p);
 	let run = p.admit().await;
+	let (status, patched) = p
+		.post(
+			&format!("/api/executions/{}/patch", run.id),
+			json!({
+				"idempotency_key":Uuid::new_v4(),
+				"patch":"*** Begin Patch\n*** Add File: notes/a.txt\n+alpha\n+beta needle\n*** Add File: notes/b.txt\n+gamma\n*** End Patch",
+			}),
+		)
+		.await;
+	assert_eq!(status, 200, "{patched}");
+	assert_eq!(patched["changed"], json!(["notes/a.txt", "notes/b.txt"]));
 	let space = p.scratch_space(&run).await;
 	p.runner.script([
 		call("file_read", json!({"path":"notes/a.txt","max_bytes":8})),
@@ -233,7 +232,30 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 		.await;
 	assert_eq!(status, 200, "{opened}");
 	let root: Uuid = serde_json::from_value(opened["id"].clone()).unwrap();
+	let harness = aidash_server::harness::Harness {
+		federation: p.f.clone(),
+	};
+	p.runner
+		.script([call("capability_search", json!({"query":"agent_discover"}))]);
+	let search = participant_tool_result(
+		&p,
+		&harness,
+		aidash_domain::tool::conductor::ID,
+		"capability_search",
+		0,
+	)
+	.await;
+	let discover = search["results"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|entry| entry["alias"] == "agent_discover")
+		.unwrap_or_else(|| panic!("Agent discovery missing from {search}"));
 	p.runner.script([
+		call(
+			"capability_load",
+			json!({"alias":discover["alias"],"digest":discover["digest"]}),
+		),
 		call("agent_discover", json!({"node": sibling_address})),
 		call(
 			"goal_propose",
@@ -245,9 +267,6 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 			json!({"instruction":"Ask each spoke for its file."}),
 		),
 	]);
-	let harness = aidash_server::harness::Harness {
-		federation: p.f.clone(),
-	};
 	let advance = |test: fn(&[aidash_server::domain::Run]) -> bool| {
 		let harness = &harness;
 		let store = &p.f.store;
@@ -368,11 +387,16 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 				"id":attachment,"idempotency_key":Uuid::new_v4(),"path":path
 			}),
 		)]);
+		let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
 		while !p.runner.lock().files.contains_key(&path) {
-			assert!(
-				tokio::time::Instant::now() < deadline,
-				"The hub did not import {filename}."
-			);
+			if tokio::time::Instant::now() >= deadline {
+				let run = p.f.store.run(&TEST_FIXTURE, hub_run).await.unwrap();
+				panic!(
+					"The hub did not import {filename}. Phase: {:?}. Last tool: {:?}",
+					run.phase(),
+					tool_results(&run).last()
+				);
+			}
 			if !harness.worker_once().await.unwrap() {
 				tokio::time::sleep(Duration::from_millis(30)).await;
 			}
@@ -456,12 +480,13 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 	p.close().await;
 }
 
-/// Wait for `agent` to record a `name` Tool result, ticking the harness.
+/// Wait for the indexed `name` Tool result of `agent`, ticking the harness.
 async fn participant_tool_result(
 	p: &Pod,
 	harness: &aidash_server::harness::Harness,
 	agent: &str,
 	name: &str,
+	index: usize,
 ) -> Value {
 	let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
 	loop {
@@ -469,7 +494,8 @@ async fn participant_tool_result(
 		if let Some(run) = runs.iter().find(|run| run.agent_id == agent)
 			&& let Some((_, result)) = tool_results(run)
 				.into_iter()
-				.find(|(called, _)| called == name)
+				.filter(|(called, _)| called == name)
+				.nth(index)
 		{
 			return result;
 		}
@@ -542,17 +568,22 @@ async fn conducted_skill_author(p: &Pod, bind_skill: bool) -> aidash_server::har
 		);
 	}
 	author.config["bindings"] = json!(bindings);
-	// Ordinary tools are Shell and file reads; the Skill-support tools a bound
-	// Skill needs stay, and the Exposure tools are required and cannot be removed.
+	// Keep the Skill-support tools, but disable built-in Skills so the test
+	// inventories only the custom Skill this Agent may bind.
 	author.config["remove_default"] = json!(
 		aidash_domain::exposure::ExposurePolicy::Deferred(Default::default())
 			.default_tools()
 			.into_iter()
 			.filter(|name| !matches!(*name, "file_read" | "skill_asset_read"))
+			.chain(
+				aidash_domain::registry::bindings::builtin_skills::IDS
+					.iter()
+					.copied()
+			)
 			.collect::<Vec<_>>()
 	);
 	author.config["exposure"] = json!({
-		"version":"deferred@1","metadata_bytes":12288,"schema_bytes":12288,"skill_bytes":12288
+		"version":"deferred@1","metadata_bytes":12288,"schema_bytes":16384,"skill_bytes":12288
 	});
 	for entry in [
 		guide,
@@ -596,7 +627,7 @@ async fn conducted_skill_author(p: &Pod, bind_skill: bool) -> aidash_server::har
 			"work_handoff",
 			json!({"instruction":"Read your Skill and its checklist."}),
 		),
-		call("capability_search", json!({"query":"author guide"})),
+		call("capability_search", json!({})),
 	]);
 	let harness = aidash_server::harness::Harness {
 		federation: p.f.clone(),
@@ -630,7 +661,8 @@ async fn a_conducted_skill_author_limited_to_shell_and_reads_loads_its_skill(#[f
 	let p = pod.await;
 	let _capabilities = CapabilityWorker::start(&p);
 	let harness = conducted_skill_author(&p, true).await;
-	let search = participant_tool_result(&p, &harness, "skill-author", "capability_search").await;
+	let search =
+		participant_tool_result(&p, &harness, "skill-author", "capability_search", 0).await;
 	let found = search["results"].as_array().expect("capability results");
 	assert!(
 		!found
@@ -642,17 +674,35 @@ async fn a_conducted_skill_author_limited_to_shell_and_reads_loads_its_skill(#[f
 		.iter()
 		.find(|result| result["name"] == "Author guide")
 		.unwrap_or_else(|| panic!("Missing bound Skill in {search}"));
-	p.runner.script([call(
-		"capability_load",
-		json!({"alias":guide["alias"],"digest":guide["digest"]}),
-	)]);
-	let loaded = participant_tool_result(&p, &harness, "skill-author", "capability_load").await;
-	assert_eq!(loaded["status"], "loaded", "{loaded}");
+	let load = |entry: &Value| {
+		call(
+			"capability_load",
+			json!({"alias":entry["alias"],"digest":entry["digest"]}),
+		)
+	};
+	p.runner.script(
+		["shell", "file_read"]
+			.into_iter()
+			.map(|alias| {
+				found
+					.iter()
+					.find(|entry| entry["alias"] == alias)
+					.unwrap_or_else(|| panic!("Missing {alias} in {search}"))
+			})
+			.chain([guide])
+			.map(load),
+	);
+	let loaded_aliases = ["shell", "file_read", guide["alias"].as_str().unwrap()];
+	for (index, alias) in loaded_aliases.into_iter().enumerate() {
+		let result =
+			participant_tool_result(&p, &harness, "skill-author", "capability_load", index).await;
+		assert_eq!(result["status"], "loaded", "{alias}: {result}");
+	}
 	p.runner.script([call(
 		"skill_asset_read",
 		json!({"alias":guide["alias"],"digest":guide["digest"],"path":"references/checklist.md"}),
 	)]);
-	let asset = participant_tool_result(&p, &harness, "skill-author", "skill_asset_read").await;
+	let asset = participant_tool_result(&p, &harness, "skill-author", "skill_asset_read", 0).await;
 	assert_eq!(
 		asset["content"], "Check both editions against the signed report.",
 		"{asset}"
@@ -668,10 +718,18 @@ async fn a_conducted_skill_author_limited_to_shell_and_reads_loads_its_skill(#[f
 				.contains("Check the supporting file before drafting.")
 		})
 		.unwrap_or_else(|| panic!("the loaded Skill never reached a request: {requests:?}"));
-	let tools = loaded_request["tools"].to_string();
-	assert!(tools.contains("shell"), "{loaded_request}");
-	assert!(tools.contains("file_read"), "{loaded_request}");
-	assert!(tools.contains("skill_asset_read"), "{loaded_request}");
+	let tools: Vec<&str> = loaded_request["tools"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|tool| tool["function"]["name"].as_str().unwrap())
+		.collect();
+	for expected in ["shell", "file_read", "skill_asset_read"] {
+		assert!(
+			tools.contains(&expected),
+			"{expected} was absent: {tools:?}"
+		);
+	}
 	for removed in [
 		"file_search",
 		"drive_search",
@@ -681,8 +739,8 @@ async fn a_conducted_skill_author_limited_to_shell_and_reads_loads_its_skill(#[f
 		"thread_observe",
 	] {
 		assert!(
-			!tools.contains(&format!("\"{removed}\"")),
-			"{removed} was offered: {loaded_request}"
+			!tools.contains(&removed),
+			"{removed} was offered: {tools:?}"
 		);
 	}
 	p.close().await;
@@ -694,7 +752,8 @@ async fn a_conducted_participant_without_the_skill_binding_cannot_load_it(#[futu
 	let p = pod.await;
 	let _capabilities = CapabilityWorker::start(&p);
 	let harness = conducted_skill_author(&p, false).await;
-	let search = participant_tool_result(&p, &harness, "skill-author", "capability_search").await;
+	let search =
+		participant_tool_result(&p, &harness, "skill-author", "capability_search", 0).await;
 	let found = search["results"].as_array().expect("capability results");
 	assert!(
 		!found.iter().any(|result| result["kind"] == "skill"),
@@ -710,7 +769,7 @@ async fn a_conducted_participant_without_the_skill_binding_cannot_load_it(#[futu
 		"capability_load",
 		json!({"alias":"skill_author_guide_00000000","digest":format!("sha256:{}", "a".repeat(64))}),
 	)]);
-	let refused = participant_tool_result(&p, &harness, "skill-author", "capability_load").await;
+	let refused = participant_tool_result(&p, &harness, "skill-author", "capability_load", 0).await;
 	assert!(
 		refused["error"].is_string() || refused["status"] != "loaded",
 		"an unbound Skill loaded: {refused}"

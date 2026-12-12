@@ -563,10 +563,29 @@ async fn a_conducted_skill_author_can_load_and_read_the_bound_package_with_a_nar
 	};
 
 	let p = pod.await;
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	let agent = EntityRef {
 		id: "research".into(),
-		version: "1.1.0".into(),
+		version: "1.2.0".into(),
 	};
+	let mut author = p.f.registry.get(&tenant, &agent.id, "1.1.0").await.unwrap();
+	author.version.clone_from(&agent.version);
+	author.binding_normalization = None;
+	author.config["bindings"] = json!([{
+		"kind":"tool",
+		"target":{"registry_deployment":p.f.config.deployment,"id":"aidash.shell","version":"1.1.0"},
+		"alias":"shell","narrow":{}
+	}]);
+	let (status, registered) = p.post("/api/registry", json!(author)).await;
+	assert_eq!(status, 200, "{registered}");
+	let (status, approved) = p
+		.post(
+			"/api/authorization/acme/catalog",
+			json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":agent,
+				"expected_revision":0,"enabled":true,"carry_over":false,"scope":"node"}),
+		)
+		.await;
+	assert_eq!(status, 200, "{approved}");
 	let topology = common::fixture_topology(&p.f, &agent).await;
 	let Actor::Subject(identity) = (Authorization {
 		pool: p.f.store.pool.clone(),

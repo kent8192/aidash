@@ -481,6 +481,51 @@ async fn search_reconnection_resumes_at_the_first_undelivered_match() {
 	assert_eq!(second["matches"][0]["location"]["line"], 2);
 	assert_eq!(second["next_cursor"], Value::Null);
 }
+
+#[rstest::rstest]
+#[case::references("references")]
+#[case::reference_documents("reference_documents")]
+#[tokio::test]
+async fn reference_search_starts_at_page_one_for_blank_cursors(#[case] source: &str) {
+	let (mut scope, run, _) = invoke_fixture("file_search", json!({}));
+	let text = "abc\nabc\n";
+	scope.bytes = text.as_bytes().to_vec();
+	scope.documents = vec![reference_document("notes.pdf", text)];
+	let mut input = json!({"scope":source,"mode":"literal","query":"abc","limit":1});
+	let first = invoke(&mut scope, &run, "file_search", input.clone(), "request")
+		.await
+		.unwrap()
+		.result;
+	assert_eq!(first["matches"][0]["location"]["line"], 1);
+	for blank in ["", " \t\n"] {
+		input["cursor"] = json!(blank);
+		let page = invoke(&mut scope, &run, "file_search", input.clone(), "request")
+			.await
+			.unwrap();
+		assert_eq!(page.result, first);
+	}
+
+	input["cursor"] = json!("invalid!");
+	assert!(matches!(
+		invoke(&mut scope, &run, "file_search", input.clone(), "request").await,
+		Err(Error::Invalid(message)) if message == "INVALID_CURSOR"
+	));
+
+	input["cursor"] = first["next_cursor"].clone();
+	let second = invoke(&mut scope, &run, "file_search", input.clone(), "request")
+		.await
+		.unwrap()
+		.result;
+	assert_eq!(second["matches"][0]["location"]["line"], 2);
+	assert_eq!(second["next_cursor"], Value::Null);
+
+	input["query"] = json!("other");
+	assert!(matches!(
+		invoke(&mut scope, &run, "file_search", input, "request").await,
+		Err(Error::Conflict(message)) if message == "STALE_CURSOR"
+	));
+}
+
 fn three_files(area: &mut Area) {
 	let file = files(area).unwrap().remove(0);
 	area.manifest = json!(["a.md", "b.md", "c.md"].map(|path| FileEntry {
