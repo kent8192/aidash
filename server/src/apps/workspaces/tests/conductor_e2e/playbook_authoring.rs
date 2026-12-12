@@ -211,6 +211,26 @@ async fn playbook_draft_saves_the_plan_as_an_unapproved_definition(
 	)
 	.await;
 	assert_eq!(status, 403, "{hidden}");
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let (status, review) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/authorization/acme/catalog/review?node={node}&entry=playbook/{id}@1.0.0"),
+	)
+	.await;
+	assert_eq!(status, 200, "{review}");
+	let item = review["items"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|i| i["reference"]["id"] == id)
+		.unwrap();
+	assert_eq!(item["reference"]["version"], "1.0.0");
+	assert_eq!(item["playbook"], entry.config);
+	assert_eq!(
+		item["digest"],
+		aidash_domain::registry::rules::digest(&json!(entry))
+	);
 	let event: Value = sqlx::query_scalar(
 		"SELECT data FROM events WHERE thread_id = $1 AND kind = 'playbook.draft_saved'",
 	)

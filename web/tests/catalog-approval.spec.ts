@@ -1618,3 +1618,58 @@ test("an approval-request mail link opens the named Node's review", async ({
   await expect(review).toBeVisible();
   await expect(review).toContainText("Answering a Catalog Approval Request.");
 });
+
+for (const available of [false, true]) {
+  test(`Playbook approval needs the reviewed document (available=${available})`, async ({
+    page,
+  }) => {
+    const playbook = {
+      description: "Read the entire draft.",
+      tasks: [
+        {
+          id: "write",
+          deliverable: "An audit",
+          completion_criteria: "Reviewed",
+          required_byproducts: ["audit/result.txt"],
+          topology: {
+            participants: [
+              { id: "writer", kind: "agent", ref: "research", why: "Checks" },
+            ],
+            shape: { one: "writer", why: "One reviewer" },
+            threads: [],
+            entry_points: ["writer"],
+            exit_points: ["writer"],
+            why_entry_exit: "Work returned",
+          },
+        },
+      ],
+    };
+    const { decisions } = await reviewDashboard(page, {
+      actions: ["catalog.approve"],
+      review: () =>
+        reviewBody([
+          reviewItem(
+            "writer",
+            "playbook",
+            "approvable",
+            available ? { playbook } : {},
+          ),
+        ]),
+      answer: () => ({ json: { bindings: [], installations: [] } }),
+    });
+    const review = await openReview(page);
+    const submit = review.getByRole("button", { name: /Approve selected/ });
+    if (!available) {
+      await expect(submit).toBeDisabled();
+      await expect(review.getByRole("alert")).toBeVisible();
+      return;
+    }
+    await expect(review).toContainText("audit/result.txt");
+    await expect(review).toContainText("Read the entire draft.");
+    await submit.click();
+    await expect.poll(() => decisions.length).toBe(1);
+    expect(decisions[0].body.items[0]).toMatchObject({
+      digest: "sha256:writer",
+    });
+  });
+}

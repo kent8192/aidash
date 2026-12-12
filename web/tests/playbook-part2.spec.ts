@@ -296,10 +296,16 @@ test("publishing a Playbook shows it in full and echoes the document digest", as
   await page.route("**/api/marketplace/sources*", (route) =>
     route.fulfill({ json: [entry] }),
   );
+  const original = playbookDoc();
+  Object.assign(original.tasks[0], {
+    required_byproducts: ["public/result.txt"],
+  });
+  original.tasks[0].topology.participants[0].ref = "source-writer@1";
   await page.route("**/api/marketplace/publication-access", (route) =>
     route.fulfill({
       json: {
         allowed: true,
+        document: original,
         version: "1.0.0",
         document_digest: "sha256:books",
       },
@@ -317,6 +323,8 @@ test("publishing a Playbook shows it in full and echoes the document digest", as
   await page.getByLabel("Display author").fill("Alice");
   const reading = page.getByRole("region", { name: "Playbook" });
   await expect(reading).toContainText("One Skill per book.");
+  await expect(reading).toContainText("public/result.txt");
+  await expect(reading).toContainText("source-writer@1");
   await expect(
     page.getByRole("list", { name: "Recommended Agents" }),
   ).toContainText("researcher");
