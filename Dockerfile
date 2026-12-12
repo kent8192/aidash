@@ -59,7 +59,7 @@ FROM debian:bookworm-slim AS dev-backend
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl python3 openssl && \
     rm -rf /var/lib/apt/lists/*
 COPY runner/workload_enrol.py deploy/workload/compose-issuer.py /opt/aidash/
-RUN mkdir -p /run/aidash/root /run/aidash/trust /run/aidash/workload && chown -R 10001:10001 /run/aidash
+RUN mkdir -p /run/aidash/enrolment /run/aidash/bindings/worker /run/aidash/root /run/aidash/trust /run/aidash/workload && chown -R 10001:10001 /run/aidash
 COPY --from=rust /out/aidash /usr/local/bin/aidash
 COPY --from=rust /out/manage /usr/local/bin/manage
 COPY --from=rust /out/local-dev-db /usr/local/bin/local-dev-db

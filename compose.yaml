@@ -39,6 +39,7 @@ services:
       REINHARDT_SECRET_KEY: ${REINHARDT_SECRET_KEY:-development-framework-key-only}
       DATABASE_URL: postgres://aidash_owner@postgres:5432/aidash_a?sslmode=verify-full&sslrootcert=/run/aidash/workload/ca.pem&sslcert=/run/aidash/workload/tls.crt&sslkey=/run/aidash/workload/tls.key
       NATS_URL: tls://nats:4222
+      AIDASH_ACTIVATION_NAMESPACE: ${AIDASH_ACTIVATION_NAMESPACE:-default}
     configs:
       - { source: workload-issuer, target: /run/aidash/issuer.json }
     volumes:
@@ -138,6 +139,7 @@ services:
     environment:
       DATABASE_URL: postgres://aidash_server@postgres:5432/aidash_a?sslmode=verify-full&sslrootcert=/run/aidash/workload/ca.pem&sslcert=/run/aidash/workload/tls.crt&sslkey=/run/aidash/workload/tls.key
       NATS_URL: tls://nats:4222
+      AIDASH_ACTIVATION_NAMESPACE: ${AIDASH_ACTIVATION_NAMESPACE:-default}
       AIDASH_WORKLOAD_ISSUER_FILE: /run/aidash/issuer.json
       AIDASH_SSE_RECONCILE_INTERVAL_MS: ${AIDASH_SSE_RECONCILE_INTERVAL_MS:-5000}
       AIDASH_SSE_BACKPRESSURE_TIMEOUT_SECONDS: ${AIDASH_SSE_BACKPRESSURE_TIMEOUT_SECONDS:-30}
@@ -163,6 +165,7 @@ services:
       - workload-trust:/run/aidash/trust
       - postgres-enrolment:/run/aidash/bindings/postgres:ro
       - nats-enrolment:/run/aidash/bindings/nats:ro
+      - worker-enrolment:/run/aidash/bindings/worker:ro
       - memory-recovery:/var/lib/aidash/memory-recovery
       - provider-credentials:/var/lib/aidash/provider-credentials:ro
       - capabilities:/var/lib/aidash/capabilities
@@ -186,6 +189,52 @@ services:
           path: ./Cargo.toml
         - action: rebuild
           path: ./Cargo.lock
+  worker:
+    entrypoint: [python3, -I, /opt/aidash/workload_enrol.py]
+    command: [--settings, /run/aidash/worker.json, --, aidash, worker]
+    restart: unless-stopped
+    build:
+      context: .
+      target: dev-backend
+      args:
+        CARGO_PROFILE: dev
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: postgres://aidash_worker@postgres:5432/aidash_a?sslmode=verify-full&sslrootcert=/run/aidash/workload/ca.pem&sslcert=/run/aidash/workload/tls.crt&sslkey=/run/aidash/workload/tls.key
+      NATS_URL: tls://nats:4222
+      AIDASH_ACTIVATION_NAMESPACE: ${AIDASH_ACTIVATION_NAMESPACE:-default}
+      AIDASH_DEPLOYMENT_ID: ${AIDASH_DEPLOYMENT_ID:-aidash://node-a}
+      AIDASH_ENDPOINT: ${AIDASH_ENDPOINT:-http://127.0.0.1:${AIDASH_BACKEND_PORT:-18080}}
+      OTEL_SERVICE_NAME: aidash-worker
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-lgtm:4318
+      REINHARDT_SECRET_KEY: ${REINHARDT_SECRET_KEY:-development-framework-key-only}
+      AIDASH_MEMORY_RECOVERY_DIR: /var/lib/aidash/memory-recovery
+      AIDASH_PROVIDER_CREDENTIAL_SETTINGS: /run/aidash/provider-credentials.json
+      AIDASH_CAPABILITY_PROFILE: /run/aidash/capability-profile.json
+    configs:
+      - { source: worker-enrolment, target: /run/aidash/worker.json }
+      - source: provider-credentials
+        target: /run/aidash/provider-credentials.json
+      - source: capability-profile
+        target: /run/aidash/capability-profile.json
+      - source: local-settings
+        target: /app/server/settings/local.toml
+    volumes:
+      - workload-trust:/run/aidash/trust:ro
+      - worker-enrolment:/run/aidash/enrolment
+      - memory-recovery:/var/lib/aidash/memory-recovery
+      - provider-credentials:/var/lib/aidash/provider-credentials:ro
+      - capabilities:/var/lib/aidash/capabilities
+    depends_on:
+      backend: { condition: service_healthy }
+      migration: { condition: service_completed_successfully }
+    healthcheck:
+      test: [CMD, python3, -I, /opt/aidash/workload_enrol.py, --ready]
+      interval: 5s
+      timeout: 5s
+      retries: 30
   frontend-dev:
     profiles: [dev]
     build:
@@ -241,7 +290,13 @@ configs:
        "infrastructure_dns":{"postgres.default.workload.aidash.internal":"postgres","nats.default.workload.aidash.internal":"nats"},
        "authentication":{"kind":"compose","keys":[
          {"file":"/run/aidash/bindings/postgres/token","identity":{"workload":"postgres","cell":"default"}},
+         {"file":"/run/aidash/bindings/worker/token","identity":{"workload":"worker","cell":"default"}},
          {"file":"/run/aidash/bindings/nats/token","identity":{"workload":"nats","cell":"default"}}]}}
+  worker-enrolment:
+    content: |
+      {"host":"backend","compose":true,"identity":{"workload":"worker","cell":"default"},
+       "token_file":"/run/aidash/enrolment/token","material":"/run/aidash/workload",
+       "trust":"/run/aidash/trust/ca.pem"}
   provider-credentials:
     content: |
       {"provider_credentials": {
@@ -269,6 +324,7 @@ volumes:
   workload-trust:
   postgres-enrolment:
   nats-enrolment:
+  worker-enrolment:
   postgres:
   memory-recovery:
   provider-credentials:

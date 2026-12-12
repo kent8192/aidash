@@ -21,4 +21,4 @@ with (root / "initialize.lock").open("a") as lock:
             "-subj", "/CN=Aidash Deployment Root", "-addext", "basicConstraints=critical,CA:TRUE,pathlen:1",
             "-addext", "keyUsage=critical,keyCertSign,cRLSign"]))
     certificate.chmod(0o644)
-os.execvp("aidash", ["aidash", "serve"])
+os.execvp("aidash", ["aidash", "server"])
