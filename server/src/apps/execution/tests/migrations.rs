@@ -6,6 +6,8 @@ mod deployment;
 mod gateway_row_locks;
 #[path = "support/moved_channel.rs"]
 mod moved_channel;
+#[path = "../../../database/policy/template.rs"]
+mod policy_template;
 #[path = "support/settings.rs"]
 mod settings;
 use aidash_server::apps::workspaces::models::Thread;
@@ -1011,17 +1013,11 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 						})
 						.collect::<Vec<_>>();
 					assert!(!tables.is_empty(), "{}: {sql}", migration.name);
-					assert_eq!(
-						sql.as_str(),
-						aidash_server::database::policy::enable(&tables),
-						"{}",
-						migration.name
-					);
-					assert_eq!(
+					policy_template::assert_template(
+						&format!("{}.{}", migration.app_label, migration.name),
+						&tables,
+						sql,
 						reverse_sql.as_deref(),
-						Some(aidash_server::database::policy::disable(&tables).as_str()),
-						"{} reversed",
-						migration.name
 					);
 				} else if (migration.app_label.as_str(), migration.name.as_str())
 					== ("registry", "0068_reject_new_compaction_deciders")
