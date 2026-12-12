@@ -1129,7 +1129,12 @@ struct SavedTeamAccess<'a> {
 
 /// Wait for the handoff to finish so replacing the seat cannot strand work.
 async fn request_writer(scenario: &Scenario, mut team: Value) -> Value {
-	script_playbook_workers(scenario);
+	// Only a planned Task can return a named result. This is the Thread's own team.
+	scenario
+		.responses
+		.lock()
+		.unwrap()
+		.push_back(call("work_return", json!({"content":"Report checked."})));
 	scenario.advance_until(|run| !run.recovery.team_wait).await;
 	team["participants"] = json!([{
 		"id":"worker","agent":"aidash.writer-translator@1.0.0","model":"model@1.0.0",
