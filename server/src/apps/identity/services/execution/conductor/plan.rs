@@ -217,6 +217,9 @@ pub(super) async fn running_outcome(
 	tx: &mut dyn TransactionExecutor,
 	team: &Saved,
 ) -> Result<Option<Execution>> {
+	if team.runtime.orphaned_by.is_some() {
+		return Ok(Some(Execution::Failed));
+	}
 	// A queued seat has no `work` of its own: its items live in the team's
 	// Work Queues, so those must settle as well.
 	let settled = work_queues::settled(&team.document, &team.runtime);
@@ -573,6 +576,41 @@ pub(crate) async fn require_finished(tx: &mut dyn TransactionExecutor, thread: U
 	Ok(())
 }
 
+async fn member_details(access: &mut Access, root: Uuid, card: Uuid) -> Result<Vec<Value>> {
+	let team = read_team(&mut **access.tx, card).await?;
+	let local = team.runtime.members.values().map(|member| {
+		(
+			member.task,
+			format!("{}@{}", member.agent.id, member.agent.version),
+		)
+	});
+	let nodes = team
+		.runtime
+		.node_tasks
+		.iter()
+		.map(|(id, seat)| (*id, seat.clone()));
+	let mut details = Vec::new();
+	let identity = access.identity.clone();
+	let subjects = access.subjects.clone();
+	let mut reader = access.publisher_view(identity, subjects).await?;
+	for (id, agent) in local.chain(nodes) {
+		let task = goals::task(&mut **reader.tx, id, false).await?;
+		reader.context = json!({"thread_id":root,"subnode_read_threads":[card,task.thread_id]});
+		if !reader.allowed(task.thread_id, "thread.read").await?
+			|| !reader.task_visible(&task).await?
+		{
+			continue;
+		}
+		let completion = goals::completion_message_id(&mut **reader.tx, &task).await?;
+		details.push(json!({
+			"task_id":id,"agent":agent,"status":task.status,"outcome":task.outcome,
+			"outcome_reason":task.outcome_reason,"thread_id":task.thread_id,
+			"completion_message_id":completion,
+		}));
+	}
+	Ok(details)
+}
+
 pub(crate) async fn view(access: &mut Access, thread: Uuid) -> Result<Value> {
 	let state = refreshed(&mut **access.tx, thread).await?;
 	let now = chrono::Utc::now();
@@ -590,6 +628,17 @@ pub(crate) async fn view(access: &mut Access, thread: Uuid) -> Result<Value> {
 		}
 	}
 	let mut projection = project(access, thread, state).await?;
+	if access.thread(thread).await?.attributes["owner"] == access.identity.subject {
+		let cards = serde_json::from_value::<BTreeMap<String, Uuid>>(projection["cards"].clone())?;
+		if let Some(entries) = projection["plan"]["entries"].as_object_mut() {
+			for (id, entry) in entries {
+				entry["members"] = match cards.get(id) {
+					Some(&card) => json!(member_details(access, thread, card).await?),
+					None => json!([]),
+				};
+			}
+		}
+	}
 	// A stopping entry names the Runs it still waits for (#1408).
 	for (id, runs) in unended {
 		if let Some(entry) = projection["plan"]["entries"].get_mut(&id) {

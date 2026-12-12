@@ -302,6 +302,7 @@ async fn deployment_administrators_create_tenants_under_assigned_names(
 			json!(["administrators"]),
 		),
 		(conductor::ID, conductor::VERSION, json!([])),
+		(conductor::ID, "0.1.5", json!([])),
 		(conductor::ID, conductor::INTAKE_VERSION, json!([])),
 		(conductor::ID, conductor::TOPOLOGY_VERSION, json!([])),
 	];

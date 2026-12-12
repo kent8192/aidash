@@ -1531,6 +1531,18 @@ impl<'a> Executor<'a> {
 		self.environment.deliver_run_messages(run).await?;
 		let task = home.task().await?;
 		if task.status.is_terminal() {
+			// The Home may have committed an orphaned failure before this
+			// worker saved the published completion. The checkpoint still
+			// contains the Agent's draft on that recovery path.
+			if task.status == TaskStatus::Failed
+				&& run.recovery.held_work_revision.is_some()
+				&& let Some(draft) = run.context.final_completion.as_mut()
+				&& !draft.failed()
+				&& let Some(reason) = &task.outcome_reason
+			{
+				draft.harness_failure = Some(reason.clone());
+				draft.outcome_reason = Some(reason.clone());
+			}
 			run.state = match task.status {
 				TaskStatus::Completed => RunState::Completed(TerminalState {}),
 				TaskStatus::Failed => RunState::Failed(TerminalState {}),
@@ -2096,6 +2108,11 @@ impl<'a> Executor<'a> {
 					.map(|(_, tool)| tool)
 					.map(|t| t.specification())
 					.collect::<Vec<_>>();
+				if run.agent_id == aidash_domain::tool::conductor::ID
+					&& let Some(reader) = specifications.iter_mut().find(|t| t.name == "thread_read")
+				{
+					reader.description.push_str(" To read a Task Plan member's completion, use kind=message with its thread_id and completion_message_id from task_plan_read.");
+				}
 				let selected_media = thinking.selected_media.clone();
 				let media_headroom = self.environment.run_request_headroom(run).await?;
 				let mut new_messages = Vec::new();
@@ -2895,6 +2912,21 @@ connection: None,
 					// fresh response_epoch for idempotency keys. A call a person declined is
 					// answered first: the response is discarded, but the decision is not.
 					let mut context = run.context.clone();
+					// A Host Return is new input, but the completed plan wait already
+					// advanced the event cursor. Keep its changes without running any
+					// remaining calls from the superseded turn.
+					let pending = run.state.tool()?;
+					if run.agent_id == aidash_domain::tool::conductor::ID
+						&& let Some(call) = pending.response.tool_calls.get(pending.cursor)
+						&& matches!(call.name.as_str(), "task_plan_apply" | "task_plan_observe")
+						&& let Some(wake) = &pending.wait_result
+						&& wake["changes"].as_array().is_some_and(|changes| !changes.is_empty())
+					{
+						context.push(ContextEvent::tool(call.clone(), json!({
+							"reason":wake["reason"], "changes":wake["changes"],
+							"dropped_changes":wake["dropped_changes"]
+						})));
+					}
 					deliver_declined_calls(run, &mut context)?;
 					let next_pending = stale_media_pending(
 						&mut context,
@@ -2914,6 +2946,7 @@ connection: None,
 					match home.complete(&run.completion_key(), &completion, &abandon).await {
 						Ok(message) => {
 							let impossible = message.failed();
+							run.context.final_completion = Some(Box::new(message));
 							run.state = if impossible { RunState::Failed(TerminalState {}) } else { RunState::Completed(TerminalState {}) };
 							run.context.goal_transcript = None;
 							return store.save_run(run, token, if impossible {"execution.failed"} else { "execution.completed" }).await;
@@ -3229,6 +3262,23 @@ connection: None,
 								return Ok(());
 							}
 						};
+						let revision = if home.local() { store.held_work_revision(run).await? } else { None };
+						if run.recovery.held_work_revision != revision {
+							run.recovery.held_work_revision = revision;
+							run.recovery.held_work_notices = 0;
+						}
+						let holding = revision.is_some();
+						if holding && run.recovery.held_work_notices < 2 {
+							record_model_turn(run, &result.text, &[])?;
+							run.recovery.held_work_notices += 1;
+							run.context.push(ContextEvent::GoalFeedback {
+								instruction: "You still hold work. Hand it on with `pass`, the Work Queue, or (Exit Point only) `work_return`. If there is nowhere to hand it, or you cannot, end with the reason.".into(),
+							});
+							run.step += 1;
+							run.state = RunState::Thinking(ThinkingState::default());
+							store.save_run(run, token, "execution.held_work_notice").await?;
+							return Ok(());
+						}
 						let judged_goal = home.task().await?.goal;
 						let declaration = run.context.task_outcome.clone();
 						let could_not = declaration.as_ref().is_some_and(|value| value.outcome == aidash_domain::goal::TaskOutcome::CouldNot);
@@ -3276,12 +3326,12 @@ connection: None,
 						// as failed, whether the Agent declared nothing or `could_not`.
 						// The declaration stays as the Agent left it; the reason below
 						// is Aidash's.
-						let harness_failure = if could_not || judged_goal.is_none() {
+						let harness_failure = if holding || could_not || judged_goal.is_none() {
 							evidence.unresolved_publish()
 						} else {
 							None
 						};
-						let verdict = if could_not {
+						let verdict = if could_not || holding {
 							None
 						} else {
 							let Some(verdict) = Box::pin(self.judge_goal(run, token, &agent, home.as_ref(), visibility, &result.text, &evidence, judged_goal.clone())).await? else {
@@ -3311,7 +3361,6 @@ connection: None,
 							);
 						}
 						self.environment.collect_deliverable(run, &mut completion, &answer.attachments).await?;
-						let impossible = completion.failed();
 						if let Some(guard) = guard {
 							guard.action("task.complete", "task", run.task_id).await?;
 							// A Run on another Node cannot name a Task but its own;
@@ -3339,47 +3388,51 @@ connection: None,
 							&result.tool_calls,
 						)?;
 						let abandon_ids: Vec<Uuid> = abandoning.iter().map(|task| task.id).collect();
-						if let Err(error) = home
-							.complete(&key, &completion, &abandon_ids)
-							.await
-						{
-							if matches!(error, Error::Conflict(_) | Error::Domain(aidash_domain::Error::Conflict(_))) {
-								if home.task().await?.goal != judged_goal {
-                                    return self.restart_after_goal_edit(run, token).await;
-                                }
-                                // A child created or handed over since the check: the
-								// same rules apply to what is there now.
-								let children = home.child_summary(run.task_id).await?;
-								let decision = unassigned::decide_children(
-									&children,
-									&told_tasks(run),
-								);
-								if !matches!(
-									decision,
-									unassigned::ChildrenDecision::Finish
-										| unassigned::ChildrenDecision::FinishAbandoning(_)
-								) {
-									// The answer was published above and is in the Model Turn.
-									let answer = Answer {
-										text: &result.text,
-										calls: &result.tool_calls,
-										delivered: false,
-									};
-									self.hold_for_children(
-										home.as_ref(),
-										guard,
-										store,
-										run,
-										token,
-										decision,
-										answer,
-									)
-									.await?;
-									return Ok(());
-								}
+						let impossible = match home.complete(&key, &completion, &abandon_ids).await {
+							Ok(published) => {
+								let failed = published.failed();
+								run.context.final_completion = Some(Box::new(published));
+								failed
 							}
-							return Err(error);
-						}
+							Err(error) => {
+								if matches!(error, Error::Conflict(_) | Error::Domain(aidash_domain::Error::Conflict(_))) {
+									if home.task().await?.goal != judged_goal {
+										return self.restart_after_goal_edit(run, token).await;
+									}
+									// A child created or handed over since the check: the
+									// same rules apply to what is there now.
+									let children = home.child_summary(run.task_id).await?;
+									let decision = unassigned::decide_children(
+										&children,
+										&told_tasks(run),
+									);
+									if !matches!(
+										decision,
+										unassigned::ChildrenDecision::Finish
+											| unassigned::ChildrenDecision::FinishAbandoning(_)
+									) {
+										// The answer was published above and is in the Model Turn.
+										let answer = Answer {
+											text: &result.text,
+											calls: &result.tool_calls,
+											delivered: false,
+										};
+										self.hold_for_children(
+											home.as_ref(),
+											guard,
+											store,
+											run,
+											token,
+											decision,
+											answer,
+										)
+										.await?;
+										return Ok(());
+									}
+								}
+								return Err(error);
+							}
+						};
 						let event = if impossible {
 							run.state = RunState::Failed(TerminalState {});
 							"execution.failed"
@@ -4262,7 +4315,7 @@ connection: None,
 						}
 						if let Some(last) = events.last() { run.recovery.thread_event_cursor = Some(last.generation); }
 						// A booked Duty event comes as data, like every tool result (#1011).
-						let mut changes = if home.local() { events.iter().map(|event| event.duty_event.clone().unwrap_or_else(|| json!({"task_id":event.task_id,"status":event.status,"outcome":event.outcome,"outcome_reason":event.outcome_reason}))).collect::<Vec<_>>() } else { Vec::new() };
+						let mut changes = if home.local() { events.iter().map(|event| event.duty_event.clone().unwrap_or_else(|| json!({"task_id":event.task_id,"thread_id":event.thread_id,"completion_message_id":event.completion_message_id,"status":event.status,"outcome":event.outcome,"outcome_reason":event.outcome_reason}))).collect::<Vec<_>>() } else { Vec::new() };
 						// A Conductor that answered a person mid-hand-over resumes thinking, not
 						// inside `work_handoff`, so what woke it (its work return or a Duty
 						// event) comes as evidence instead.

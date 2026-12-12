@@ -501,6 +501,9 @@ pub(crate) async fn enqueue(
 		(wave_id, added, queue_rt.slot.entries.iter().next().cloned())
 	};
 	let (wave_id, added, entry_id) = entry_seat;
+	// enqueue_wave rejects empty or duplicate items. A receipt replay
+	// never reaches this point, so only a new wave resets the notice count.
+	state.runtime.work.enqueued(caller);
 	let entry_id = entry_id.ok_or(Error::Forbidden)?;
 	let dispatched = dispatch_queue_batch(
 		access,
@@ -1279,7 +1282,7 @@ async fn deliver_manifest_in(
 
 /// Put a system notice into `root_thread_id` and admit it to the input ledger
 /// of `run_id`, which a team wait treats as a reason to wake.
-async fn deliver_notice_in(
+pub(super) async fn deliver_notice_in(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
 	root_thread_id: Uuid,
@@ -1349,6 +1352,9 @@ pub(crate) async fn dispatch_pending_for_thread(
 	let (Some(root_thread_id), Some(creator_run_id)) = (card_thread, subnode_creator) else {
 		return Ok(());
 	};
+	if let Err(error) = super::node_returns::dispatch_due(f, scope, root_thread_id).await {
+		tracing::warn!(%root_thread_id, %error, "Host Return awaits Node dispatch recovery");
+	}
 	card_pass(f, scope, root_thread_id, creator_run_id, false).await
 }
 

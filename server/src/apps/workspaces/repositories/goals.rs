@@ -54,6 +54,35 @@ pub(crate) async fn task(tx: &mut dyn TransactionExecutor, id: Uuid, lock: bool)
 		.ok_or(Error::Forbidden)
 }
 
+/// Match the Task's current attempt. A reopened Task has no completion key.
+pub(crate) async fn completion_message_id(
+	tx: &mut dyn TransactionExecutor,
+	task: &Task,
+) -> Result<Option<Uuid>> {
+	if !task.status.is_terminal() {
+		return Ok(None);
+	}
+	native::query_scalar(
+		&Query::select()
+			.column(("messages", "id"))
+			.from("tasks")
+			.inner_join(
+				"messages",
+				Expr::col(("messages", "thread_id"))
+					.equals(("tasks", "thread_id"))
+					.and(
+						Expr::col(("messages", "idempotency_key"))
+							.equals(("tasks", "completion_key")),
+					),
+			)
+			.and_where(Expr::col(("tasks", "id")).eq(Expr::value(task.id)))
+			.and_where(Expr::col(("messages", "completion")).is_not_null())
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(tx)
+	.await
+}
+
 pub(crate) async fn detail(tx: &mut dyn TransactionExecutor, task: &Task) -> Result<Detail> {
 	let row = native::query(
 		&Query::select()

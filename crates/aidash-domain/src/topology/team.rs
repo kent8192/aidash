@@ -7,6 +7,7 @@ use super::{
 		expansion::{Class, Traffic, expand},
 	},
 };
+use crate::federation::execution::node_handoff::ConfirmedInput;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,12 +16,17 @@ pub struct Work {
 	pieces: Vec<Piece>,
 	waiting: BTreeSet<String>,
 	answers: BTreeMap<String, Vec<String>>,
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	revisions: BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Piece {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	node_task: Option<uuid::Uuid>,
+	/// Trusted source of a Host Return waiting to join a Node handoff.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	host_message: Option<(uuid::Uuid, uuid::Uuid)>,
 	holder: String,
 	// None is the Conductor. A Participant may ask once per waiting turn.
 	asker: Option<String>,
@@ -28,6 +34,37 @@ struct Piece {
 	ask_thread: Option<String>,
 	rounds: BTreeMap<String, u64>,
 	message: String,
+}
+
+impl Piece {
+	fn ready_for_node(&self, seat: &str) -> bool {
+		self.holder == seat && self.message.is_empty() && self.node_task.is_none()
+	}
+
+	fn targets<'a>(&self, edges: &'a [Route]) -> BTreeMap<&'a str, BTreeSet<&'a str>> {
+		let mut targets: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+		for edge in edges
+			.iter()
+			.filter(|e| e.from == self.holder && e.enabled(self))
+		{
+			let paths = targets.entry(&edge.to).or_default();
+			if matches!(edge.class, Class::Back(_)) {
+				paths.insert(&edge.source);
+			}
+		}
+		targets
+	}
+
+	fn passed(&self, target: &str, backs: BTreeSet<&str>, text: &str) -> Self {
+		let mut copy = self.clone();
+		copy.holder = target.into();
+		copy.host_message = None;
+		copy.message = text.into();
+		for path in backs {
+			*copy.rounds.entry(path.into()).or_default() += 1;
+		}
+		copy
+	}
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -62,6 +99,28 @@ impl Work {
 
 	pub fn unfinished(&self, member: &str) -> bool {
 		self.waiting.contains(member) || self.pieces.iter().any(|p| p.holder == member)
+	}
+
+	/// A turn-end notice applies only to this delivery of the held pieces.
+	/// Waiting for another seat or receiving a board note is not a delivery.
+	pub fn held_revision(&self, member: &str) -> Option<u64> {
+		self.pieces
+			.iter()
+			.any(|piece| piece.holder == member && piece.message.is_empty())
+			.then(|| self.revisions.get(member).copied().unwrap_or_default())
+	}
+
+	fn moved(&mut self, member: &str) {
+		let revision = self.revisions.entry(member.into()).or_default();
+		*revision = revision.saturating_add(1);
+	}
+
+	/// A successfully enqueued wave advances its feeder's held work,
+	/// even though the feeder stays responsible for returning the result.
+	pub fn enqueued(&mut self, member: &str) {
+		if self.held_revision(member).is_some() {
+			self.moved(member);
+		}
 	}
 
 	/// Every outstanding ask must still have its return Thread. Work from
@@ -101,6 +160,7 @@ impl Work {
 	) {
 		self.pieces.push(Piece {
 			node_task: None,
+			host_message: None,
 			holder: holder.into(),
 			asker,
 			ask_thread,
@@ -185,32 +245,79 @@ impl Work {
 			.iter()
 			.filter(|p| p.holder == from && p.message.is_empty())
 		{
-			let mut targets: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-			for edge in edges.iter().filter(|e| e.from == from && e.enabled(piece)) {
-				let paths = targets.entry(&edge.to).or_default();
-				if matches!(edge.class, Class::Back(_)) {
-					paths.insert(&edge.source);
-				}
-			}
+			let targets = piece.targets(&edges);
 			if targets.is_empty() {
 				return Err(
 					"No pass pair is available for this work. Return it at its destination.",
 				);
 			}
 			for (target, backs) in targets {
-				let mut copy = piece.clone();
-				copy.holder = target.into();
-				copy.message = text.into();
-				for path in backs {
-					*copy.rounds.entry(path.into()).or_default() += 1;
-				}
-				next.push(copy);
+				next.push(piece.passed(target, backs, text));
 			}
 		}
 		self.pieces
 			.retain(|p| p.holder != from || !p.message.is_empty());
 		self.pieces.extend(next);
+		self.moved(from);
 		Ok(self.wake(doc))
+	}
+
+	/// Return a final message to its asker or the Conductor, or pass it to
+	/// the only next seat. A queue requires explicit items and has no receiver.
+	pub fn host_return(
+		&self,
+		doc: &Topology,
+		from: &str,
+		message: &str,
+		input: &ConfirmedInput,
+	) -> Option<(Self, Vec<Notice>)> {
+		self.can_act(from).ok()?;
+		let mut next = self.clone();
+		let exit = doc.exit_points.iter().any(|id| id == from);
+		let edges = routes(doc);
+		let mut addresses = BTreeSet::new();
+		let mut pieces = Vec::new();
+		for piece in next.pieces {
+			if piece.holder != from || piece.node_task.is_some() || !piece.message.is_empty() {
+				pieces.push(piece);
+			} else if exit || piece.asker.is_some() {
+				let key = piece.asker.clone().unwrap_or_default();
+				next.answers.entry(key).or_default().push(message.into());
+				addresses.insert(piece.asker);
+			} else {
+				let targets = piece.targets(&edges);
+				if targets.len() != 1 {
+					pieces.push(piece);
+					continue;
+				}
+				let (to, backs) = targets.into_iter().next()?;
+				if queued_slots(doc)
+					.iter()
+					.any(|slot| slot.members.contains(to))
+				{
+					pieces.push(piece);
+					continue;
+				}
+				let mut passed = piece.passed(to, backs, message);
+				if doc
+					.participants
+					.iter()
+					.any(|p| matches!(p, super::Participant::Node { id, .. } if id == to))
+				{
+					passed.host_message = Some((input.thread, input.message));
+				}
+				pieces.push(passed);
+			}
+		}
+		next.pieces = pieces;
+		let notices = next.release(doc, addresses);
+		Some((next, notices))
+	}
+
+	pub fn holds_node_work(&self, task: uuid::Uuid) -> bool {
+		self.pieces
+			.iter()
+			.any(|piece| piece.node_task == Some(task))
 	}
 
 	pub fn return_links(&self, holder: &str) -> BTreeMap<String, BTreeSet<String>> {
@@ -244,15 +351,34 @@ impl Work {
 		self.answer_held(doc, from, text, None)
 	}
 
+	/// Pin only records attached by the host to the pieces being bound.
+	/// An explicit pass may release an earlier, buffered Host Return.
+	pub fn node_inputs(&self, seat: &str, initial: &[ConfirmedInput]) -> Vec<ConfirmedInput> {
+		let mut inputs = initial.to_vec();
+		let mut seen: BTreeSet<_> = initial.iter().map(|pin| pin.message).collect();
+		for (thread, message) in self
+			.pieces
+			.iter()
+			.filter(|piece| piece.ready_for_node(seat))
+			.filter_map(|piece| piece.host_message)
+		{
+			if seen.insert(message) {
+				inputs.push(ConfirmedInput {
+					thread,
+					message,
+					attachments: vec![],
+				});
+			}
+		}
+		inputs
+	}
+
 	/// Bind just the pieces delivered in this Node notice to the source Task.
 	pub fn bind_node(&mut self, from: &str, task: uuid::Uuid) -> Result<(), &'static str> {
 		let mut found = false;
-		for piece in self
-			.pieces
-			.iter_mut()
-			.filter(|p| p.holder == from && p.message.is_empty() && p.node_task.is_none())
-		{
+		for piece in self.pieces.iter_mut().filter(|p| p.ready_for_node(from)) {
 			piece.node_task = Some(task);
+			piece.host_message = None;
 			found = true;
 		}
 		if !found {
@@ -299,13 +425,20 @@ impl Work {
 			.map(|p| p.asker.clone())
 			.collect();
 		self.pieces.retain(|p| !held(p));
+		self.moved(from);
+		for address in &addresses {
+			self.answers
+				.entry(address.clone().unwrap_or_default())
+				.or_default()
+				.push(text.into());
+		}
+		Ok(self.release(doc, addresses))
+	}
+
+	fn release(&mut self, doc: &Topology, addresses: BTreeSet<Option<String>>) -> Vec<Notice> {
 		let mut notices = Vec::new();
 		for address in addresses {
 			let key = address.clone().unwrap_or_default();
-			self.answers
-				.entry(key.clone())
-				.or_default()
-				.push(text.into());
 			if !self.pieces.iter().any(|p| p.asker == address) {
 				self.waiting.remove(&key);
 				notices.push(Notice {
@@ -315,7 +448,7 @@ impl Work {
 			}
 		}
 		notices.extend(self.wake(doc));
-		Ok(notices)
+		notices
 	}
 
 	fn wake(&mut self, doc: &Topology) -> Vec<Notice> {
@@ -344,6 +477,7 @@ impl Work {
 			{
 				continue;
 			}
+			self.moved(id);
 			let messages = self
 				.pieces
 				.iter_mut()
@@ -512,6 +646,9 @@ pub fn tools(doc: &Topology, id: &str) -> Vec<&'static str> {
 	} else {
 		vec!["work_return", "topology_request"]
 	};
+	// Routing replaces the Subnode coordination list. Every participant
+	// still declares the outcome of its own Task, including a queue item.
+	names.push("task_outcome");
 	let may_enqueue = slots
 		.iter()
 		.any(|slot| slot.upstream.contains(id) && !slot.members.contains(id));

@@ -8824,7 +8824,7 @@ async fn subnode_member_cannot_read_the_creating_runs_thread(
 	denied(
 		json!({"kind":"message","id":unknown}),
 		"member-reads-unknown-message",
-		&format!("message {unknown} is not in the Thread this call reads. To read a Subnode this Run created, pass its thread_id. Do not repeat this call unchanged."),
+		&format!("message {unknown} is not in the Thread this call reads. Pass the thread_id of a Subnode this Run created or a member of your Task Plan. Do not repeat this call unchanged."),
 	).await;
 
 	let requests_before = requests.lock().unwrap().len();

@@ -1029,3 +1029,317 @@ async fn a_fresh_restart_replaces_the_stopped_worker_with_a_new_task(
 	scenario.until(RunPhase::Completed).await;
 	assert!(scenario.responses.lock().unwrap().is_empty());
 }
+
+fn ocr_pipeline() -> Value {
+	let seats = ["dispatcher", "ocr", "checker", "collector"];
+	let participants: Vec<_> = seats
+		.iter()
+		.map(|id| {
+			json!({
+				"id": id, "agent": "research@1.0.0", "why": "Process a scanned page"
+			})
+		})
+		.collect();
+	let threads: Vec<_> = seats
+		.windows(2)
+		.map(|pair| {
+			json!({
+				"id": format!("from-{}", pair[0]), "participants": pair, "writers": pair,
+				"pass": [pair], "ask": [], "why": "Send the page to the next stage"
+			})
+		})
+		.collect();
+	json!({
+		"participants": participants, "threads": threads,
+		"shape": {"series": [
+			{"one":"dispatcher", "why":"Split the pages"},
+			{"parallel":{"queue":"pages","body":{"chain":["ocr","checker"],"why":"Verify OCR"}}, "why":"Read each page"},
+			{"one":"collector", "why":"Collect the text"}
+		], "why":"Transcribe and verify the book"},
+		"entry_points":["dispatcher"], "exit_points":["collector"], "why_entry_exit":"One combined result",
+		"load_balancing":[{"queue":"pages","completion_criteria":"Page verified", "why":"One page per item"}]
+	})
+}
+
+#[rstest::rstest]
+#[case::plain_final_answer(false, false)]
+#[case::refused_return_and_idle_collector(true, false)]
+#[case::corrected_return(false, true)]
+#[tokio::test]
+async fn orphaned_work_and_host_return_wake_the_conductor(
+	#[case] pipeline: bool,
+	#[case] corrected: bool,
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut plan = source_plan();
+	let task = &mut plan["operations"][0]["task"];
+	task["id"] = json!("verified-ocr");
+	task["deliverable"] = json!("Verified transcription of page 30");
+	if pipeline {
+		task["topology"] = ocr_pipeline();
+	}
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the scanned report."})),
+			call("task_plan_apply", json!({"document":plan.to_string()})),
+			call("task_plan_read", json!({})),
+			call(
+				"human_request",
+				json!({"kind":"QUESTION","prompt":"Review the outcome?"}),
+			),
+		],
+	)
+	.await;
+	let mut replies = VecDeque::new();
+	if pipeline {
+		replies.push_back(call("work_return", json!({"content":"Page 30"})));
+	}
+	replies.push_back(say("First draft"));
+	replies.push_back(say("Second draft"));
+	if corrected {
+		replies.push_back(call("work_return", json!({"content":"Verified page 30"})));
+	}
+	replies.push_back(say(
+		"Page 30 could not be read because file_read was refused.",
+	));
+	scenario.respond_with(move |request| {
+		if request["tools"].as_array().is_some_and(|tools| {
+			tools
+				.iter()
+				.any(|tool| tool["function"]["name"] == "work_return")
+		}) {
+			replies.pop_front()
+		} else {
+			None
+		}
+	});
+	let waiting = scenario.advance_until(|r| r.recovery.team_wait).await;
+	let members = waiting.recovery.team_tasks;
+	assert_eq!(members.len(), if pipeline { 2 } else { 1 });
+	let root = scenario
+		.advance_until(|r| root_tool_result(r, "task_plan_read").is_some())
+		.await;
+	let read = root_tool_result(&root, "task_plan_read").unwrap();
+	let entry = &read["plan"]["entries"]["verified-ocr"];
+	assert_eq!(
+		entry["execution"],
+		if pipeline { "failed" } else { "finished" },
+		"{read}"
+	);
+	assert_eq!(judge_calls(&scenario), 0);
+	assert_eq!(read["results"], json!([]));
+	let members_view = entry["members"].as_array().expect("plan member details");
+	assert_eq!(members_view.len(), members.len());
+	let holder = members_view
+		.iter()
+		.find(|m| corrected || m["completion_message_id"].is_string())
+		.expect("holder completion");
+	let id = serde_json::from_value(holder["task_id"].clone()).unwrap();
+	assert!(members.contains(&id));
+	let participant = run_of(&scenario, id).await;
+	let notices = participant
+		.context
+		.events()
+		.filter(|event| {
+			matches!(event,
+		ContextEvent::GoalFeedback{instruction} if instruction.contains("You still hold work."))
+		})
+		.count();
+	assert_eq!(notices, 2);
+	assert_eq!(holder["thread_id"], json!(participant.thread_id));
+	// The guide quotes the notice. Inspect actual deliveries to the Conductor.
+	let host_returns = async || {
+		let prefix = format!(
+			"{}host-return:",
+			aidash_domain::run_input::TEAM_NOTICE_PREFIX
+		);
+		scenario
+			.runtime
+			.store
+			.run_inputs(&TEST_FIXTURE, scenario.run)
+			.await
+			.unwrap()
+			.into_iter()
+			.filter(|input| input.idempotency_key.starts_with(&prefix))
+			.map(|input| serde_json::from_str::<Value>(&input.content).unwrap())
+			.collect::<Vec<_>>()
+	};
+	if corrected {
+		assert_eq!(
+			root_tool_result(&participant, "work_return").unwrap()["sent"],
+			true
+		);
+		let s = &scenario;
+		ticks_until(
+			s,
+			"the worker to finish after correcting its return",
+			move || async move { run_of(s, id).await.phase() == RunPhase::Completed },
+		)
+		.await;
+		assert_eq!(run_of(s, id).await.recovery.held_work_notices, 0);
+		assert!(host_returns().await.is_empty());
+		return;
+	}
+	let completion = &holder["completion_message_id"];
+	let wake = root_tool_result(&root, "task_plan_apply").unwrap();
+	assert!(
+		wake["changes"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|change| change["completion_message_id"] == *completion
+				&& change["thread_id"] == holder["thread_id"]),
+		"{wake}"
+	);
+	if pipeline {
+		assert!(host_returns().await.is_empty());
+		assert_eq!(holder["status"], "FAILED");
+		let reason = holder["outcome_reason"].as_str().unwrap();
+		assert!(
+			reason.contains("dispatcher") && reason.contains("holding work"),
+			"{reason}"
+		);
+		let collector = members.into_iter().find(|other| *other != id).unwrap();
+		let s = &scenario;
+		ticks_until(s, "the idle collector to stop", move || async move {
+			run_of(s, collector).await.phase() == RunPhase::Cancelled
+		})
+		.await;
+		return;
+	}
+	assert_eq!(holder["status"], "COMPLETED");
+	assert!(holder["outcome"].is_null());
+	assert!(!read.to_string().contains("file_read was refused"));
+	assert_eq!(
+		host_returns().await,
+		[json!({
+			"returned_by":"host",
+			"completion_message_id":completion,
+			"notice":"Ended without work_return; the host returned its last message."
+		})]
+	);
+	scenario.responses.lock().unwrap().push_front(call(
+		"thread_read",
+		json!({
+			"kind":"message","thread_id":holder["thread_id"],"id":completion
+		}),
+	));
+	let root = scenario
+		.advance_until(|r| root_tool_result(r, "thread_read").is_some())
+		.await;
+	let message = root_tool_result(&root, "thread_read").unwrap();
+	assert!(
+		message.to_string().contains("file_read was refused"),
+		"{message}"
+	);
+	scenario.responses.lock().unwrap().push_front(call(
+		"task_plan_confirm",
+		json!({"task":"verified-ocr", "result":"read-error", "message":completion}),
+	));
+	let root = scenario
+		.advance_until(|r| root_tool_result(r, "task_plan_confirm").is_some())
+		.await;
+	assert_eq!(
+		root_tool_result(&root, "task_plan_confirm").unwrap()["version"],
+		*completion
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn cancelling_a_holder_records_orphaned_work_without_host_return(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the scanned report."})),
+			call(
+				"task_plan_apply",
+				json!({"document":source_plan().to_string()}),
+			),
+			call("task_plan_read", json!({})),
+		],
+	)
+	.await;
+	let waiting = scenario.advance_until(|r| r.recovery.team_wait).await;
+	let worker = run_of(&scenario, waiting.recovery.team_tasks[0]).await;
+	let (status, stopped) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/executions/{}/control", worker.id),
+		json!({"action":"cancel"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{stopped}");
+	let root = scenario
+		.advance_until(|r| root_tool_result(r, "task_plan_read").is_some())
+		.await;
+	let read = root_tool_result(&root, "task_plan_read").unwrap();
+	let entry = &read["plan"]["entries"]["source"];
+	assert_eq!(entry["execution"], "failed", "{read}");
+	let holder = &entry["members"][0];
+	assert_eq!(holder["status"], "CANCELLED");
+	assert!(
+		holder["outcome_reason"]
+			.as_str()
+			.unwrap()
+			.contains("cancelled")
+	);
+	assert!(holder["completion_message_id"].is_null());
+	assert_eq!(read["results"], json!([]));
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn orphaned_work_with_an_empty_answer_overrides_a_done_declaration(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the scanned report."})),
+			call(
+				"task_plan_apply",
+				json!({"document":source_plan().to_string()}),
+			),
+			call(
+				"task_outcome",
+				json!({"outcome":"done","reason":"Stopped searching."}),
+			),
+			say("First draft"),
+			say("Second draft"),
+			say(r#"{"text":"","attachments":[]}"#),
+			call("task_plan_read", json!({})),
+		],
+	)
+	.await;
+	let root = scenario
+		.advance_until(|r| root_tool_result(r, "task_plan_read").is_some())
+		.await;
+	let read = root_tool_result(&root, "task_plan_read").unwrap();
+	let entry = &read["plan"]["entries"]["source"];
+	assert_eq!(entry["execution"], "failed", "{read}");
+	let holder = &entry["members"][0];
+	assert_eq!(holder["status"], "FAILED");
+	let id = serde_json::from_value(holder["task_id"].clone()).unwrap();
+	let participant = run_of(&scenario, id).await;
+	let declaration = root_tool_result(&participant, "task_outcome").unwrap();
+	assert_eq!(declaration["outcome"], "done", "{declaration}");
+	assert_eq!(holder["outcome"], "done");
+	assert_eq!(
+		holder["outcome_reason"],
+		"ended without work_return and without a final message"
+	);
+	assert_eq!(read["results"], json!([]));
+}

@@ -595,6 +595,11 @@ pub struct RecoveryState {
 	/// resets it; a second tool-less turn end then reaches the Goal judge.
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub plan_not_started_told: bool,
+	/// A new delivery or movement of held work starts a new notice count.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub held_work_revision: Option<u64>,
+	#[serde(default, skip_serializing_if = "is_zero")]
+	pub held_work_notices: u32,
 	/// The active team's Task failures also wake its Conductor.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub team_tasks: Vec<uuid::Uuid>,

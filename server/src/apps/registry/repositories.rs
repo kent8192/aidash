@@ -102,46 +102,41 @@ impl Registry {
 			})
 			.await?;
 		for tenant in tenants {
-			let needs_subject = self
-				.pool
-				.atomic(&scope(&tenant), async |tx| {
-					use crate::apps::identity::{models::AuthorizationBundle, repositories::nodes};
-					use aidash_application::registry::system::{agents, conductor, configurator};
-					let snapshot = match AuthorizationBundle::lock_snapshot(
-						tx,
-						tenant.as_str(),
-						false,
-					)
-					.await
-					{
-						Ok(s) => s,
-						Err(crate::Error::NotFound(_) | crate::Error::TenantDeleted) => {
-							return Ok(false);
-						}
-						Err(e) => return Err(e),
-					};
-					Ok(nodes::list_live(tx, tenant.as_str())
-						.await?
-						.iter()
-						.any(|n| {
-							[
-								(configurator::ID, configurator::VERSION),
-								(conductor::ID, conductor::VERSION),
-							]
-							.into_iter()
-							.chain(agents::IDS.map(|id| (id, agents::VERSION)))
-							.any(|(id, version)| {
-								!snapshot.bundle.subjects.contains_key(
-									&aidash_domain::qualified_agent(
-										&self.deployment.node(n.name.clone()),
-										id,
-										version,
-									),
-								)
-							})
-						}))
-				})
-				.await?;
+			let needs_subject =
+				self.pool
+					.atomic(&scope(&tenant), async |tx| {
+						use crate::apps::identity::{
+							models::AuthorizationBundle, repositories::nodes,
+						};
+						use aidash_application::registry::system::{agent_subjects, configurator};
+						let snapshot =
+							match AuthorizationBundle::lock_snapshot(tx, tenant.as_str(), false)
+								.await
+							{
+								Ok(s) => s,
+								Err(crate::Error::NotFound(_) | crate::Error::TenantDeleted) => {
+									return Ok(false);
+								}
+								Err(e) => return Err(e),
+							};
+						Ok(nodes::list_live(tx, tenant.as_str())
+							.await?
+							.iter()
+							.any(|n| {
+								std::iter::once((configurator::ID, configurator::VERSION))
+									.chain(agent_subjects())
+									.any(|(id, version)| {
+										!snapshot.bundle.subjects.contains_key(
+											&aidash_domain::qualified_agent(
+												&self.deployment.node(n.name.clone()),
+												id,
+												version,
+											),
+										)
+									})
+							}))
+					})
+					.await?;
 			if needs_subject {
 				self.pool
 					.atomic(&scope(&tenant), async |tx| {

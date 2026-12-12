@@ -3101,17 +3101,20 @@ impl WorkerAuthority {
 		id: Uuid,
 	) -> Result<Value> {
 		use crate::apps::execution::models::subnodes::SubnodeRecord;
-		use reinhardt::db::orm::Model;
 		let mut lease = self.access.write().await;
 		let tenant = lease.identity.tenant.clone();
-		let matching = SubnodeRecord::objects()
-			.filter(SubnodeRecord::field_tenant().eq(tenant))
-			.filter(SubnodeRecord::field_thread_id().eq(thread))
-			.filter(SubnodeRecord::field_creator_run_id().eq(run.id))
-			.all_with_executor(lease.tx.native_mut())
-			.await
-			.map_err(reinhardt::core::exception::Error::from)?;
-		if matching.is_empty()
+		let creator = SubnodeRecord::creator_of_thread(&mut **lease.tx, &tenant, thread).await?;
+		let mut scope = vec![thread];
+		if creator.is_some()
+			&& run.agent_id == aidash_domain::tool::conductor::ID
+			&& let Some(card) = conductor::teams::parent_card(&mut lease, thread).await?
+			&& conductor::plan::card_threads(&mut **lease.tx, run.thread_id)
+				.await?
+				.contains(&card)
+			&& lease.thread(run.thread_id).await?.attributes["owner"] == lease.identity.subject
+		{
+			scope.push(card);
+		} else if creator != Some(run.id)
 			&& !crate::apps::workspaces::repositories::team_search::scope(&mut lease, run)
 				.await?
 				.contains(&thread)
@@ -3123,9 +3126,7 @@ impl WorkerAuthority {
 			return Err(records::wrong_thread(kind, id));
 		}
 		let mut access = Access::under_lease(&lease).await?;
-		// The creator keeps its own Thread and gains read access to this one;
-		// the producers of the Subnode's records may have read in the creator's.
-		access.context = json!({"thread_id":run.thread_id,"subnode_read_threads":[thread]});
+		access.context = json!({"thread_id":run.thread_id,"subnode_read_threads":scope});
 		let result = access
 			.tool_thread_record(run.thread_id, thread, kind, id)
 			.await;

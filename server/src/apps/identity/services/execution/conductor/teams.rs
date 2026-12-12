@@ -23,6 +23,8 @@ pub(crate) struct Runtime {
 	pub models: BTreeMap<String, TaskModel>,
 	#[serde(default)]
 	pub node_tasks: BTreeMap<Uuid, String>,
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub(super) host_dispatches: BTreeMap<Uuid, node_returns::Pending>,
 	pub links: BTreeMap<String, Uuid>,
 	pub(crate) work: Work,
 	pub(super) conductor: Option<Uuid>,
@@ -32,6 +34,8 @@ pub(crate) struct Runtime {
 	/// queues stay closed and a seat generated later gets no Run (#1408).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub stopped: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub(super) orphaned_by: Option<Uuid>,
 	/// When the Conductor first applied this team (#1418).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub started_at: Option<chrono::DateTime<chrono::Utc>>,
@@ -94,6 +98,14 @@ async fn record_work(
 }
 
 pub(crate) async fn persist(access: &mut Access, root: Uuid, state: &Saved) -> Result<()> {
+	persist_in(&mut **access.tx, root, state).await
+}
+
+pub(super) async fn persist_in(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	root: Uuid,
+	state: &Saved,
+) -> Result<()> {
 	native::query(
 		&Query::update()
 			.table(Alias::new("threads"))
@@ -101,7 +113,7 @@ pub(crate) async fn persist(access: &mut Access, root: Uuid, state: &Saved) -> R
 			.and_where(Expr::col("id").eq(Expr::value(root)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.execute(&mut **access.tx)
+	.execute(tx)
 	.await?;
 	Ok(())
 }
@@ -123,7 +135,7 @@ pub(super) async fn lock_open_root(access: &mut Access, root: Uuid) -> Result<bo
 	.is_some())
 }
 
-pub(super) async fn parent_card(access: &mut Access, thread: Uuid) -> Result<Option<Uuid>> {
+pub(crate) async fn parent_card(access: &mut Access, thread: Uuid) -> Result<Option<Uuid>> {
 	native::query_scalar::<Option<Uuid>>(
 		&Query::select()
 			.column(Alias::new("card_thread_id"))
@@ -224,7 +236,11 @@ async fn link(
 /// End a Participant's Task that a Topology change replaced or removed (#1384
 /// decision 5). Cancelling the Run alone left the Task RUNNING, so it never
 /// Folded, never pruned and kept its volume. A completed Task keeps its status.
-pub(super) async fn end_replaced_task(access: &mut Access, f: &Federation, id: Uuid) -> Result<()> {
+pub(super) async fn end_replaced_task(
+	tx: &mut native::Transaction,
+	store: &crate::store::Store,
+	id: Uuid,
+) -> Result<()> {
 	let task: aidash_domain::Task = crate::database::query_as(
 		&Query::select()
 			.column(reinhardt::query::ColumnRef::Asterisk)
@@ -232,7 +248,7 @@ pub(super) async fn end_replaced_task(access: &mut Access, f: &Federation, id: U
 			.and_where(Expr::col("id").eq(Expr::value(id)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_one(&mut **access.tx)
+	.fetch_one(&mut **tx)
 	.await?;
 	if task.status.is_terminal() {
 		return Ok(());
@@ -241,9 +257,9 @@ pub(super) async fn end_replaced_task(access: &mut Access, f: &Federation, id: U
 		.owner
 		.clone()
 		.unwrap_or_else(|| task.created_by.clone());
-	f.store
+	store
 		.transition_in(
-			access.tx.native_mut(),
+			tx,
 			task.id,
 			task.revision,
 			&owner,
@@ -436,6 +452,7 @@ pub(super) async fn conduct(
 		};
 		let mut team_tasks: Vec<Uuid> = state.runtime.members.values().map(|m| m.task).collect();
 		team_tasks.extend(queue_tasks);
+		team_tasks.extend(state.runtime.node_tasks.keys().copied());
 		let result = json!({"team_wait":true,"dispatch":dispatch,"team_tasks":team_tasks,"wait_seconds":3600});
 		persist(access, task.thread_id, &state).await?;
 		record_work(access, f, &state, run, "Work handed to the Entry Points").await?;
@@ -489,6 +506,15 @@ pub(super) async fn conduct(
 			.iter()
 			.map(|(id, member)| (id.clone(), member.task))
 			.collect();
+		// A failed direct team may be replaced. Keep its Layers for a
+		// restart, but never carry orphaned pieces into the new team.
+		let failed = runtime.orphaned_by.is_some();
+		if failed {
+			runtime = Runtime {
+				links: runtime.links,
+				..Runtime::default()
+			};
+		}
 		runtime
 			.work
 			.check_replacement(&doc)
@@ -510,7 +536,8 @@ pub(super) async fn conduct(
 				&& old.leader.is_none()
 				&& ((serde_json::to_value(&state.document)? == serde_json::to_value(&doc)?
 					&& ended_member(management.access, &runtime).await?.is_some())
-					|| old.creator_run_id != run.id)
+					|| old.creator_run_id != run.id
+					|| failed)
 			{
 				management
 					.dissolve(&old, aidash_domain::subnodes::EndReason::Dissolved)
@@ -757,7 +784,7 @@ pub(super) async fn conduct(
 	// to the replacement above or is released after its prune (#1384).
 	for (_, old) in replaced {
 		if !members.values().any(|m: &Member| m.task == old) {
-			end_replaced_task(management.access, f, old).await?;
+			end_replaced_task(management.access.tx.native_mut(), &f.store, old).await?;
 		}
 	}
 	runtime.members = members;
@@ -929,7 +956,7 @@ pub(super) async fn start_script(
 	Ok(json!({"task_id":member_task,"wait_seconds":3600}))
 }
 
-struct FileExchange {
+pub(super) struct FileExchange {
 	conductor: bool,
 	recipients: BTreeMap<String, Uuid>,
 	files: Vec<ChannelAttachment>,
@@ -995,7 +1022,7 @@ pub(super) fn file_exchange_id(run: Uuid, key: &str, input: &Value) -> Uuid {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn deliver(
+pub(super) async fn deliver(
 	access: &mut Access,
 	f: &Federation,
 	state: &mut Saved,
@@ -1024,7 +1051,7 @@ async fn deliver(
 				&notice.messages.join("\n\n"),
 				who,
 				state.revision,
-				node_inputs,
+				&state.runtime.work.node_inputs(who, node_inputs),
 			)
 			.await?;
 			state
@@ -1321,6 +1348,9 @@ pub(super) async fn participate(
 		));
 	}
 	let mut state = saved(access, root).await?.ok_or(Error::Forbidden)?;
+	if state.runtime.stopped.is_some() {
+		return Err(Error::Refused("This team has stopped.".into()));
+	}
 	// Only a member of the Topology's live Subnode, in its Thread, may act.
 	native::query(
 		&Query::select()

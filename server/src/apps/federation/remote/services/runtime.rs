@@ -1288,11 +1288,26 @@ impl Home {
 		let scope = self.tenancy().await?;
 		let task = self.task().await?;
 		if self.local() {
-			return self
-				.federation
-				.store
-				.transition(&scope, task.id, task.revision, &self.owner(), next)
-				.await;
+			let store = &self.federation.store;
+			let mut tx = store.pool.begin(&scope).await?;
+			let card = crate::authorization::execution::conductor::settlement::lock_card(
+				&mut *tx, task.id,
+			)
+			.await?;
+			let mut ended = store
+				.transition_in(&mut tx, task.id, task.revision, &self.owner(), next)
+				.await?;
+			crate::authorization::execution::conductor::settlement::failed(
+				store,
+				&mut tx,
+				card,
+				&mut ended,
+				Some(self.run.id),
+				reason,
+			)
+			.await?;
+			tx.commit().await?;
+			return Ok(ended);
 		}
 		let mut data = json!({
 			"revision":task.revision,

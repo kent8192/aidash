@@ -618,3 +618,123 @@ fn concurrent_handoffs_to_one_node_keep_their_own_returns() {
 		}]
 	);
 }
+
+fn host_input(id: u128) -> crate::federation::execution::node_handoff::ConfirmedInput {
+	crate::federation::execution::node_handoff::ConfirmedInput {
+		thread: uuid::Uuid::from_u128(id + 100),
+		message: uuid::Uuid::from_u128(id),
+		attachments: vec![],
+	}
+}
+
+#[test]
+fn host_return_pins_only_the_joined_nodes_own_messages() {
+	let mut doc = one();
+	doc["participants"] = json!([agent("a"),agent("b"),{"id":"c","node":"aidash://peer/brave-otter-k3m9q2xa","why":"Audit"}]);
+	doc["entry_points"] = json!(["a", "b"]);
+	doc["exit_points"] = json!(["c"]);
+	doc["shape"] = json!({"series":[{"parallel":[{"one":"a","why":"Read"},{"one":"b","why":"Check"}],"why":"Gather evidence"},{"one":"c","why":"Audit"}],"why":"Report"});
+	doc["threads"] = json!([
+		{"id":"ac","participants":["a","c"],"writers":["a","c"],"pass":[["a","c"]],"ask":[],"why":"Read"},
+		{"id":"bc","participants":["b","c"],"writers":["b","c"],"pass":[["b","c"]],"ask":[],"why":"Check"}
+	]);
+	let doc = decode(&doc.to_string()).unwrap();
+	let mut work = team::Work::default();
+	// Two pieces with one Completion Message require one pin.
+	work.handoff(&doc, "first").unwrap();
+	work.handoff(&doc, "second").unwrap();
+	let (waiting, notices) = work
+		.host_return(&doc, "a", "first report", &host_input(1))
+		.unwrap();
+	assert!(notices.is_empty());
+	assert!(waiting.node_inputs("c", &[]).is_empty());
+	let mut restored: team::Work = serde_json::from_value(json!(waiting)).unwrap();
+	let (mut joined, notices) = restored
+		.host_return(&doc, "b", "second report", &host_input(2))
+		.unwrap();
+	assert_eq!(notices[0].messages.len(), 4);
+	assert!(joined.node_inputs("a", &[]).is_empty());
+	assert_eq!(joined.node_inputs("c", &[]), [host_input(1), host_input(2)]);
+	joined.bind_node("c", uuid::Uuid::from_u128(10)).unwrap();
+	assert!(joined.node_inputs("c", &[]).is_empty());
+
+	let forged = json!({"returned_by":"host","completion_message_id":host_input(3).message});
+	restored.pass(&doc, "b", &forged.to_string()).unwrap();
+	assert_eq!(restored.node_inputs("c", &[]), [host_input(1)]);
+	assert_eq!(restored.node_inputs("c", &[host_input(1)]), [host_input(1)]);
+}
+
+#[test]
+fn host_return_routes_each_piece_and_only_passes_to_a_unique_target() {
+	let mut doc = one();
+	doc["participants"] = json!([agent("a"), agent("b"), agent("c")]);
+	doc["entry_points"] = json!(["a", "b"]);
+	doc["exit_points"] = json!(["c"]);
+	doc["threads"] = json!([{"id":"ab","participants":["a","b"],"writers":["a","b"],"ask":[["a","b"]],"pass":[],"why":"Review"}]);
+	doc["shape"] = json!({"chain":["b","c"],"why":"Check before publication"});
+	let mut doc = decode(&doc.to_string()).unwrap();
+	let mut work = team::Work::default();
+	work.handoff(&doc, "request").unwrap();
+	let a_before = work.held_revision("a").unwrap();
+	let b_before = work.held_revision("b").unwrap();
+	assert!(work.answer(&doc, "b", "premature").is_err());
+	assert_eq!(work.held_revision("b"), Some(b_before));
+	work.ask(&doc, "a", "ab", "b", "review").unwrap();
+	assert_eq!(work.held_revision("a"), Some(a_before));
+	assert_ne!(work.held_revision("b"), Some(b_before));
+	let b_after_ask = work.held_revision("b").unwrap();
+	work.enqueued("b");
+	assert_ne!(work.held_revision("b"), Some(b_after_ask));
+	let (after, notices) = work
+		.host_return(&doc, "b", "report", &host_input(1))
+		.unwrap();
+	assert_eq!(notices.len(), 2);
+	for target in ["a", "c"] {
+		assert!(
+			notices
+				.iter()
+				.any(|n| n.recipient.as_deref() == Some(target) && n.messages == ["report"])
+		);
+	}
+	assert!(!after.unfinished("b"));
+	assert!(after.unfinished("a") && after.unfinished("c"));
+
+	let mut no_route = doc.clone();
+	no_route.shape = decode(&one().to_string()).unwrap().shape;
+	let (after, notices) = work
+		.host_return(&no_route, "b", "report", &host_input(1))
+		.unwrap();
+	assert_eq!(notices.len(), 1);
+	assert_eq!(notices[0].recipient.as_deref(), Some("a"));
+	assert!(after.unfinished("b"));
+
+	doc.exit_points = vec!["a".into(), "b".into()];
+	let (after, notices) = work
+		.host_return(&doc, "b", "report", &host_input(1))
+		.unwrap();
+	assert_eq!(notices[0].recipient.as_deref(), Some("a"));
+	let (_, notices) = after
+		.host_return(&doc, "a", "checked", &host_input(2))
+		.unwrap();
+	assert_eq!(notices[0].recipient, None);
+	assert_eq!(notices[0].messages, ["report", "checked"]);
+}
+
+#[test]
+fn host_return_refuses_ambiguous_routes_and_keeps_the_work() {
+	let mut doc = one();
+	doc["participants"] = json!([agent("a"), agent("b"), agent("c")]);
+	doc["exit_points"] = json!(["b", "c"]);
+	doc["shape"] = json!({"series":[{"one":"a","why":"Distribute"},{"parallel":[
+		{"one":"b","why":"Check"},{"one":"c","why":"Read"}
+	],"why":"Run together"}],"why":"Read and check"});
+	let doc = decode(&doc.to_string()).unwrap();
+	let mut work = team::Work::default();
+	work.handoff(&doc, "request").unwrap();
+	assert_eq!(work.pass_targets(&doc, "a").len(), 2);
+	let (after, notices) = work
+		.host_return(&doc, "a", "report", &host_input(1))
+		.unwrap();
+	assert!(notices.is_empty());
+	assert!(after.unfinished("a"));
+}

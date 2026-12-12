@@ -808,9 +808,12 @@ async fn restart_seed_retains_definitions_during_pending_transaction_recovery(
 }
 
 #[rstest]
+#[case::worker("/agents/aidash.secretary@")]
+#[case::pinned_conductor("/agents/aidash.conductor@0.1.5")]
 #[tokio::test]
 async fn seed_system_reinstalls_missing_builtin_agent_subjects_when_configurator_unchanged(
 	#[future] database: DatabaseFixture,
+	#[case] subject_key: &str,
 ) {
 	let database = database.await;
 	let registry = registry(&database).await;
@@ -843,9 +846,9 @@ async fn seed_system_reinstalls_missing_builtin_agent_subjects_when_configurator
 		.bundle
 		.subjects
 		.keys()
-		.find(|subject| subject.contains("/agents/aidash.secretary@"))
+		.find(|subject| subject.contains(subject_key))
 		.cloned()
-		.expect("secretary built-in subject installed");
+		.expect("built-in subject installed");
 	let mut edited = snapshot.bundle.clone();
 	edited.subjects.remove(&missing_subject);
 	authorization
@@ -853,8 +856,8 @@ async fn seed_system_reinstalls_missing_builtin_agent_subjects_when_configurator
 		.await
 		.unwrap();
 
-	// Configurator and Conductor subjects are still present, yet seed_system must detect
-	// and reinstall the missing built-in worker subject.
+	// The latest Conductor and Configurator are still present. Startup also
+	// repairs a single missing subject for a worker or a pinned Conductor.
 	registry.seed_system().await.unwrap();
 	let after = authorization.snapshot(tenant.as_str()).await.unwrap();
 	assert!(
