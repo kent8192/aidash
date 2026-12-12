@@ -43,6 +43,7 @@ pub struct State {
 	pub refuse: Option<bool>,
 	/// The Runner restarted and lost its journal: every lookup is unknown.
 	pub forgot: bool,
+	pub next_manifest_error: Option<(u16, Value)>,
 	/// The manifest says more files exist than it lists.
 	pub manifest_truncated: bool,
 	/// Entries the manifest lists after the real ones; a later entry for a
@@ -489,6 +490,9 @@ impl FakeRunner {
 			reply(json!({"ended": ended}))
 		});
 		self.route("/v2/files/manifest", |state, body| {
+			if let Some(answer) = state.next_manifest_error.take() {
+				return error(answer);
+			}
 			let root = body["root"].as_str().unwrap_or(".");
 			let files: Vec<Value> = state
 				.files
