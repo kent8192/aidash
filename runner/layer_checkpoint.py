@@ -458,6 +458,9 @@ def _snapshot_during_purge(backend, space, data, marker):
     if archive_path == data or not archive_path.is_file() or not receipt.is_file():
         return None
     result = json.loads(receipt.read_bytes())
+    identified = 'layer_id' in result or 'stint_id' in result
+    if identified and (result.get('layer_id') != binding['layer_id'] or result.get('stint_id') != owner):
+        raise ValueError('waiting snapshot identity mismatch')
     with archive_path.open('rb') as source:
         if (result.get('local') is not True or result.get('bytes') != os.fstat(source.fileno()).st_size
                 or result.get('digest') != hashlib.file_digest(source, 'sha256').hexdigest()):
@@ -470,8 +473,10 @@ def _snapshot_during_purge(backend, space, data, marker):
     except FileExistsError:
         if not archive_path.samefile(data):
             raise
-    save(marker, result)
-    return result
+    # Older receipts have no identity. Preserve their format and keep the
+    # owner's receipt intact when the two Stints share the archive.
+    save(marker, dict(result, stint_id=data.stem) if identified else result)
+    return {k: result[k] for k in ('local', 'digest', 'bytes', 'versions') if k in result}
 
 
 def checkpoint(controller, route, request):
@@ -516,7 +521,12 @@ def checkpoint(controller, route, request):
             source.seek(offset)
             return {'data': base64.b64encode(source.read(limit)).decode('ascii')}
     if marker.is_file() and data.is_file():
-        return json.loads(marker.read_bytes())
+        result = json.loads(marker.read_bytes())
+        if 'layer_id' in result or 'stint_id' in result:
+            if result.get('layer_id') != backend.binding['layer_id'] or result.get('stint_id') != stint:
+                raise ValueError('checkpoint identity mismatch')
+            return {k: result[k] for k in ('local', 'digest', 'bytes', 'versions') if k in result}
+        return result
     claim = controller._get('pvc', controller.config['claim_name'])
     if claim is None and request.get('snapshot') is True:
         retained = _snapshot_during_purge(backend, request['scratch_space_id'], data, marker)

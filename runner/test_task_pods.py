@@ -702,8 +702,23 @@ class TaskPodTests(TestCase):
         handle = archives / (target + '.tar')
         self.assertFalse(handle.exists())
         data.write_bytes(payload)
+        # A receipt with archive identity must name the owner. The Fold
+        # receipt must name its own Stint without changing the owner's.
+        receipt = archives / (owner + '.json')
+        original = json.loads(receipt.read_bytes())
+        identified = dict(original, layer_id=row['layer_id'], stint_id=owner)
+        for bad in ({'layer_id': str(uuid4())}, {'stint_id': str(uuid4())}):
+            save(receipt, dict(identified, **bad))
+            with self.subTest(identity=bad), self.assertRaisesRegex(ValueError, 'identity'):
+                capture()
+            self.assertFalse(handle.exists())
+        save(receipt, identified)
         handle.hardlink_to(data)  # Simulate a crash before the new receipt was published.
-        self.assertEqual(capture()['digest'], sha(payload))
+        self.assertEqual(capture(), original)
+        self.assertEqual(capture(), original)
+        self.assertEqual(json.loads(receipt.read_bytes()), identified)
+        self.assertEqual(json.loads((archives / (target + '.json')).read_bytes()),
+                         dict(identified, stint_id=target))
         checkpoint(controller, '/v2/layer/release', dict(request, stint_id=owner))
         self.assertEqual(handle.read_bytes(), payload)
 
