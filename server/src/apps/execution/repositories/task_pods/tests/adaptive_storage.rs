@@ -34,13 +34,7 @@ impl RunnerTransport for Runner {
 	}
 }
 
-#[rstest::rstest]
-#[tokio::test]
-async fn small_start_reserves_once_and_waits_for_the_mount_before_resuming(
-	#[future] database: DatabaseFixture,
-) {
-	let db = database.await;
-	db.tenant("acme").await;
+async fn setup(db: &DatabaseFixture) -> (Store, tempfile::TempDir) {
 	let mut store = Store::from_pool(
 		db.connection.clone().into_postgres().unwrap(),
 		DeploymentId::parse("aidash://layer-storage").unwrap(),
@@ -51,17 +45,31 @@ async fn small_start_reserves_once_and_waits_for_the_mount_before_resuming(
 	store.capabilities = store.capabilities.clone().with_blob_store(Arc::new(
 		aidash_integrations::blob_store::LocalBlobStore::new(root.path()).unwrap(),
 	));
-	let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+	Arc::make_mut(&mut store.capabilities.0).runner = Some(
+		serde_json::from_value(json!({
+			"image":format!("host/image@sha256:{}", "a".repeat(64)),
+			"endpoint":"https://adaptive-storage.invalid","namespace":"sandbox","runtime_class":"gvisor"
+		}))
+		.unwrap(),
+	);
+	(store, root)
+}
+
+async fn start(
+	db: &DatabaseFixture,
+	store: &Store,
+	tenant: &str,
+	runner: &Runner,
+) -> (Uuid, Uuid, TaskPlacement) {
+	db.tenant(tenant).await;
+	let scope = crate::tenant_roots::tenant_scope(store, tenant).await;
 	let thread = store
 		.create_thread(&scope, "alice", "Adaptive storage")
 		.await
 		.unwrap();
-	let task = final_completion::running(&store, &scope, thread.id, None).await;
+	let task = final_completion::running(store, &scope, thread.id, None).await;
 	let space = thread.scratch_space_id;
-	let image = format!("host/image@sha256:{}", "a".repeat(64));
-	Arc::make_mut(&mut store.capabilities.0).runner=Some(serde_json::from_value(json!({
-        "image":image,"endpoint":format!("https://{}.invalid",space),"namespace":"sandbox","runtime_class":"gvisor"
-    })).unwrap());
+	let image = store.capabilities.0.runner.as_ref().unwrap().image.clone();
 	let settings = ExecutionPodSettings {
 		fallback_images: Vec::new(),
 		command_slots: 8,
@@ -74,8 +82,32 @@ async fn small_start_reserves_once_and_waits_for_the_mount_before_resuming(
 		memory_bytes: 2 << 30,
 		capacity_bytes: 4 << 30,
 		docker_enabled: false,
-		tenant_id: Some("acme".into()),
+		tenant_id: Some(tenant.into()),
 	};
+	cluster::observe(
+		store,
+		&runner
+			.request("GET", "/v2/storage-capacity", None)
+			.await
+			.unwrap(),
+	);
+	let mut tx = store.control_pool.begin(&scope).await.unwrap();
+	let placed = place(store, &mut tx, tenant, space, task.id, &settings)
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(placed.capacity.storage_bytes, 2 << 30);
+	tx.commit().await.unwrap();
+	(space, task.id, placed)
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn small_start_reserves_once_and_waits_for_the_mount_before_resuming(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let (store, _root) = setup(&db).await;
 	let runner = Runner::default();
 	let policy = crate::config::ScratchOperatorPolicy::default();
 	let poll = async || {
@@ -83,14 +115,8 @@ async fn small_start_reserves_once_and_waits_for_the_mount_before_resuming(
 			.await
 			.unwrap()
 	};
-	poll().await;
-	let mut tx = store.control_pool.begin(&scope).await.unwrap();
-	let placed = place(&store, &mut tx, "acme", space, task.id, &settings)
-		.await
-		.unwrap()
-		.unwrap();
-	assert_eq!(placed.capacity.storage_bytes, 2 << 30);
-	tx.commit().await.unwrap();
+	let (space, task, placed) = start(&db, &store, "acme", &runner).await;
+	let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
 	let get = async || {
 		let mut tx = store.control_pool.begin(&scope).await.unwrap();
 		let layer = TaskLayer::objects()
@@ -100,7 +126,7 @@ async fn small_start_reserves_once_and_waits_for_the_mount_before_resuming(
 			.unwrap()
 			.pop()
 			.unwrap();
-		let binding = existing(&mut *tx, space, task.id).await.unwrap();
+		let binding = existing(&mut *tx, space, task).await.unwrap();
 		assert_eq!(binding.fence, placed.fence);
 		assert_eq!(binding.capacity.storage_bytes, layer.storage_bytes as u64);
 		tx.commit().await.unwrap();
@@ -117,30 +143,30 @@ async fn small_start_reserves_once_and_waits_for_the_mount_before_resuming(
 		})]
 	};
 	assert_eq!(get().await.storage_ceiling_bytes, Some(20 << 30));
-	report(28, 2, 2, 1950);
+	report(20, 2, 2, 1950);
 	poll().await;
 	assert_eq!(get().await.pending_bytes, Some(1 << 30));
 	assert!(
-		storage::write_hold(&store, "acme", task.id)
+		storage::write_hold(&store, "acme", task)
 			.await
 			.unwrap()
 			.is_some()
 	);
-	report(20, 3, 3, 1950);
+	report(15, 3, 3, 1950);
 	poll().await;
 	assert_eq!(get().await.pending_bytes, Some(1 << 30));
 	report(10, 3, 3, 2950);
 	poll().await;
 	assert!(get().await.pending_bytes.is_none());
 	assert!(
-		storage::write_hold(&store, "acme", task.id)
+		storage::write_hold(&store, "acme", task)
 			.await
 			.unwrap()
 			.is_some()
 	);
 	poll().await; // A duplicate is not a second reading.
 	assert!(
-		storage::write_hold(&store, "acme", task.id)
+		storage::write_hold(&store, "acme", task)
 			.await
 			.unwrap()
 			.is_some()
@@ -148,7 +174,7 @@ async fn small_start_reserves_once_and_waits_for_the_mount_before_resuming(
 	report(0, 3, 3, 2950);
 	poll().await;
 	assert!(
-		storage::write_hold(&store, "acme", task.id)
+		storage::write_hold(&store, "acme", task)
 			.await
 			.unwrap()
 			.is_none()
@@ -157,4 +183,53 @@ async fn small_start_reserves_once_and_waits_for_the_mount_before_resuming(
 	let calls = runner.requests.lock().unwrap();
 	assert_eq!(calls.len(), 1);
 	assert_eq!(calls[0]["target_bytes"], 3_u64 << 30);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn competing_spaces_share_pool_slots_and_charge_each_increment_once(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let (store, _root) = setup(&db).await;
+	let runner = Runner::default();
+	// The first pool has spare bytes but only two slots. The second has
+	// spare slots but only one GiB. Supply the least urgent requests first.
+	let mut placements = Vec::new();
+	for (tenant, pool, free, available) in [
+		("acme", "north", 4_u64, 400_u64),
+		("bravo", "south", 1, 350),
+		("cedar", "north", 4, 300),
+		("delta", "south", 1, 250),
+		("elm", "north", 4, 200),
+	] {
+		let (_, _, p) = start(&db, &store, tenant, &runner).await;
+		placements.push((p, pool, free, available));
+	}
+	let now = Utc::now().timestamp();
+	*runner.layers.lock().unwrap() = placements
+		.iter()
+		.map(|(p, pool, free, available)| {
+			json!({
+				"pod_id":p.fence.pod_id,"generation":p.fence.pod_generation,
+				"layer_id":p.layer_id,"claim_uid":p.layer_id.to_string(),"pool_id":pool,
+				"free_bytes":(*free)<<30,"observed_at":now,"capacity_bytes":1950_u64<<20,
+				"used_bytes":(1900_u64-*available)<<20,"available_bytes":(*available)<<20,
+				"requested_bytes":2_u64<<30,"provisioned_bytes":2_u64<<30,
+			})
+		})
+		.collect();
+	let policy = crate::config::ScratchOperatorPolicy::default();
+	storage::reconcile::poll(&store, &runner, &policy)
+		.await
+		.unwrap();
+	storage::reconcile::poll(&store, &runner, &policy)
+		.await
+		.unwrap();
+	let calls = runner.requests.lock().unwrap();
+	assert_eq!(calls.len(), 3);
+	for (call, index) in calls.iter().zip([4, 3, 2]) {
+		assert_eq!(call["layer_id"], json!(placements[index].0.layer_id));
+		assert_eq!(call["target_bytes"], 3_u64 << 30);
+	}
 }
