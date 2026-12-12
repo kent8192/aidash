@@ -285,6 +285,24 @@ fn queue_settlement_forwards_only_its_own_piece_through_the_written_members() {
 	}
 }
 
+#[test]
+fn queued_ocr_reviewer_can_answer_the_readers_ask() {
+	let mut doc = flow(
+		&["feeder", "reader", "reviewer", "collector"],
+		&["feeder"],
+		&["collector"],
+		&[("reader", "reviewer")],
+		&[("feeder", "reader"), ("reader", "collector")],
+	);
+	doc.load_balancing = parse(&queue_document().to_string(), &ALL_PARTICIPANTS)
+		.unwrap()
+		.load_balancing;
+	doc.load_balancing[0].members = vec!["reader".into(), "reviewer".into()];
+	assert!(validate(&doc, &ALL_PARTICIPANTS).is_empty());
+	assert!(team::tools(&doc, "reader").contains(&"ask"));
+	assert!(team::tools(&doc, "reviewer").contains(&"work_return"));
+}
+
 fn review_loop() -> Topology {
 	let mut raw = queue_document();
 	raw["threads"][0]["pass"] = json!([["lead", "a"], ["a", "lead"]]);
@@ -324,7 +342,7 @@ fn failed_review_releases_its_slot_and_reports_once_without_a_pass() {
 	queue.bind_child_task("first", uuid::Uuid::from_u128(1));
 	assert!(queue.next_dispatch_batch(admit()).is_empty());
 	queue.record_logical_failure("first", "No source.".into());
-	let manifest = serde_json::to_string(&queue.manifest("first")).unwrap();
+	let manifest = serde_json::to_string(&queue.manifest(&queue.items["first"].wave)).unwrap();
 	let item = &queue.items["first"];
 	let result = work.settle_queue(&doc, item, &manifest, 1).unwrap();
 	assert_eq!(

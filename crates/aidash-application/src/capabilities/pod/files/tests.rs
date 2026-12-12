@@ -23,6 +23,7 @@ async fn a_snapshot_rejects_empty_and_nonempty_directories_as_invalid() {
 		..Runtime::default()
 	});
 	runtime.file("reports/report.txt", b"report");
+	runtime.directories.lock().unwrap().insert("empty".into());
 	let context = context(runtime);
 	for path in ["empty", "reports"] {
 		let result = snapshot_file(&context, path).await;

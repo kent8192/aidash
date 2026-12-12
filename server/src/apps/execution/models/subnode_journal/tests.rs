@@ -380,6 +380,7 @@ async fn scripted_subnode_appends_rebuild_each_projection(
 		};
 		let answer = |id: &str| {
 			Change::Routed(Route::Answered {
+				request_id: None,
 				from: id.into(),
 				node_task: None,
 				text: "Done".into(),

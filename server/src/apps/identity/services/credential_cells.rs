@@ -162,35 +162,69 @@ pub(crate) async fn authenticate(store: &Store, token: &str) -> Result<(Actor, P
 	Err(Error::Unauthorized)
 }
 
-/// The HTTP service and the one-shot host command acquire pools differently.
-/// Both must hold the policy lock at home until the serving owner commits.
-pub(super) async fn issue_on_owner<T>(
-	layout: &TenantPlacements,
-	home: &mut dyn TransactionExecutor,
-	snapshot: &Snapshot,
-	subject: &str,
-	connect: impl AsyncFnOnce(&str) -> Result<Pool>,
-	issue: impl AsyncFnOnce(&mut dyn TransactionExecutor) -> Result<T>,
-) -> Result<T> {
-	let Some((node, owner)) = placement(layout, snapshot, subject)? else {
-		return issue(home).await;
-	};
-	let tenant = snapshot.bundle.tenant.as_str();
-	if owner.home.is_none() {
-		owner.lock_serving(home, tenant, node).await?;
-		return issue(home).await;
+/// Both entry points hold the home policy lock until the serving owner commits.
+/// Carry the issue parameters across the transaction boundary so no callback
+/// has to borrow both transactions.
+pub(crate) struct Issuance<'a> {
+	pub tenant: &'a str,
+	pub subject: &'a str,
+	pub token_hash: Vec<u8>,
+	pub lifetime: i64,
+	pub actor: &'a str,
+	pub mapping: Option<Uuid>,
+}
+
+pub(super) enum Connection<'a, 'b> {
+	Host(&'a super::subject_credential_command::Host<'b>),
+	Directory(&'a Federation),
+}
+
+impl Issuance<'_> {
+	pub(super) async fn issue(self, tx: &mut dyn TransactionExecutor) -> Result<Credential> {
+		AuthorizationCredential::issue(
+			tx,
+			self.tenant,
+			self.subject,
+			self.token_hash,
+			self.lifetime,
+			self.actor,
+			self.mapping,
+		)
+		.await
 	}
-	let pool = connect(&owner.cell).await?;
-	pool.atomic(&TenancyScope::tenant(tenant)?, async |tx| {
-		owner.lock_serving(tx, tenant, node).await?;
-		let local = AuthorizationBundle::lock_snapshot(tx, tenant, false).await?;
-		if local.revision != snapshot.revision {
-			return Err(Error::Unavailable("Node policy is catching up".into()));
+
+	pub(super) async fn on_owner(
+		self,
+		layout: &TenantPlacements,
+		home: &mut dyn TransactionExecutor,
+		snapshot: &Snapshot,
+		connect: Connection<'_, '_>,
+	) -> Result<Credential> {
+		let Some((node, owner)) = placement(layout, snapshot, self.subject)? else {
+			return self.issue(home).await;
+		};
+		let tenant = snapshot.bundle.tenant.as_str();
+		if owner.home.is_none() {
+			owner.lock_serving(home, tenant, node).await?;
+			return self.issue(home).await;
 		}
-		super::identity::require_live_subject(tx, &local, subject).await?;
-		issue(tx).await
-	})
-	.await
+		let pool = match connect {
+			Connection::Host(host) => host.connect(&owner.cell).await?,
+			Connection::Directory(directory) => {
+				directory.in_cell(&owner.cell).await?.store.pool.clone()
+			}
+		};
+		pool.atomic(&TenancyScope::tenant(tenant)?, async |tx| {
+			owner.lock_serving(tx, tenant, node).await?;
+			let local = AuthorizationBundle::lock_snapshot(tx, tenant, false).await?;
+			if local.revision != snapshot.revision {
+				return Err(Error::Unavailable("Node policy is catching up".into()));
+			}
+			super::identity::require_live_subject(tx, &local, self.subject).await?;
+			self.issue(tx).await
+		})
+		.await
+	}
 }
 
 pub(crate) struct Routes<'a> {
@@ -393,22 +427,20 @@ impl<'a> Routes<'a> {
 		))
 	}
 
-	pub async fn issue<T>(
+	pub async fn issue(
 		&self,
 		home: &mut dyn TransactionExecutor,
 		snapshot: &Snapshot,
-		subject: &str,
-		issue: impl AsyncFnOnce(&mut dyn TransactionExecutor) -> Result<T>,
-	) -> Result<T> {
-		issue_on_owner(
-			&self.layout,
-			home,
-			snapshot,
-			subject,
-			async |cell: &str| Ok(self.directory.in_cell(cell).await?.store.pool.clone()),
-			issue,
-		)
-		.await
+		issuance: Issuance<'_>,
+	) -> Result<Credential> {
+		issuance
+			.on_owner(
+				&self.layout,
+				home,
+				snapshot,
+				Connection::Directory(self.directory),
+			)
+			.await
 	}
 
 	pub async fn remote_credential<'b>(

@@ -140,6 +140,19 @@ async fn upsert(
 	Ok(())
 }
 
+async fn unsaved_layers(tx: &mut Transaction, space: Uuid) -> Result<HashSet<Uuid>> {
+	Ok(TaskLayer::objects()
+		.filter(TaskLayer::field_scratch_space_id().eq(space))
+		.filter(TaskLayer::field_unsaved_at().is_not_null())
+		.filter(TaskLayer::field_discarded_at().is_null())
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(DbError::from)?
+		.into_iter()
+		.map(|layer| layer.id)
+		.collect())
+}
+
 /// Say what keeps `task` from being placed, naming what holds the room, and
 /// record when it began to wait. The first wait sets `since`; later ones keep
 /// it and refresh the reason. Run in the transaction whose placement failed,
@@ -153,6 +166,30 @@ pub(crate) async fn record(
 	cluster: Option<String>,
 	kind: WaitKind,
 ) -> Result<CapacityWait> {
+	record_with_live(
+		tx,
+		tenant,
+		space,
+		task,
+		settings,
+		cluster,
+		kind,
+		&HashSet::new(),
+	)
+	.await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn record_with_live(
+	tx: &mut Transaction,
+	tenant: &str,
+	space: Uuid,
+	task: Uuid,
+	settings: &ExecutionPodSettings,
+	cluster: Option<String>,
+	kind: WaitKind,
+	live_blocked: &HashSet<Uuid>,
+) -> Result<CapacityWait> {
 	let existing = current(tx, task).await?;
 	if let Some(existing) = existing.as_ref().filter(|wait| wait.kind.holds()) {
 		return Ok(CapacityWait {
@@ -161,14 +198,29 @@ pub(crate) async fn record(
 		});
 	}
 	let now = Utc::now();
+	let pods = TaskPod::objects()
+		.filter(TaskPod::field_scratch_space_id().eq(space))
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(DbError::from)?;
 	let reason = match cluster {
-		Some(reason) => reason,
+		Some(reason) => {
+			let named = named_holders(&pods, task);
+			let details = details(tx, &named).await?;
+			let unsaved = unsaved_layers(tx, space).await?;
+			let (held, hint) = summarize_holders(&pods, task, &details, &unsaved, live_blocked);
+			if held.is_empty() {
+				reason
+			} else {
+				format!(
+					"{} Held by: {}.{}",
+					reason.trim_end(),
+					held.join(", "),
+					hint
+				)
+			}
+		}
 		None => {
-			let pods = TaskPod::objects()
-				.filter(TaskPod::field_scratch_space_id().eq(space))
-				.all_with_executor(&mut **tx)
-				.await
-				.map_err(DbError::from)?;
 			if let Some(wait) = existing
 				.as_ref()
 				.filter(|wait| wait.kind == WaitKind::Backoff)
@@ -182,17 +234,8 @@ pub(crate) async fn record(
 			}
 			let named = named_holders(&pods, task);
 			let details = details(tx, &named).await?;
-			let unsaved = TaskLayer::objects()
-				.filter(TaskLayer::field_scratch_space_id().eq(space))
-				.filter(TaskLayer::field_unsaved_at().is_not_null())
-				.filter(TaskLayer::field_discarded_at().is_null())
-				.all_with_executor(&mut **tx)
-				.await
-				.map_err(DbError::from)?
-				.into_iter()
-				.map(|layer| layer.id)
-				.collect();
-			describe(&pods, task, settings, &details, &unsaved, now)
+			let unsaved = unsaved_layers(tx, space).await?;
+			describe_with_live(&pods, task, settings, &details, &unsaved, live_blocked, now)
 		}
 	};
 	let since = existing.map_or(now, |wait| wait.since);
@@ -418,28 +461,13 @@ fn lower(state: &str) -> String {
 	state.to_lowercase().replace('_', " ")
 }
 
-fn describe(
+fn summarize_holders(
 	pods: &[TaskPod],
 	task: Uuid,
-	settings: &ExecutionPodSettings,
 	details: &HashMap<Uuid, Detail>,
 	unsaved: &HashSet<Uuid>,
-	now: DateTime<Utc>,
-) -> String {
-	let budget = settings.capacity();
-	let size = settings.task_capacity.unwrap_or_default();
-	// The budget counts the Pod's starting requests, not its capacity (#1503 D8).
-	let own = pods.iter().find(|pod| pod.task_id == Some(task));
-	let need = PodCapacity {
-		cpu_millis: settings.task_reservation.start_cpu_millis,
-		memory_bytes: settings.task_reservation.start_memory_bytes,
-		storage_bytes: if own.is_some() { 0 } else { size.storage_bytes },
-	};
-	let used = super::occupied(pods, now);
-	if own.is_some_and(|pod| pod.state == "lost" && super::occupies(pod, now)) {
-		return "The Task is waiting for its lost Pod to retire before reusing its reservation."
-			.into();
-	}
+	live_blocked: &HashSet<Uuid>,
+) -> (Vec<String>, &'static str) {
 	let mut holders = Vec::new();
 	for pod in pods {
 		if pod.storage_bytes > 0 && pod.task_id != Some(task) {
@@ -469,7 +497,15 @@ fn describe(
 								};
 								format!("Task {}, ", lower(&detail.status)) + &run + ", "
 							});
-							format!("Task {short_id}…{card}: {size} ({what}Pod {})", pod.state)
+							let live = if live_blocked.contains(&id) {
+								", live process prevents release"
+							} else {
+								""
+							};
+							format!(
+								"Task {short_id}…{card}: {size} ({what}Pod {}{live})",
+								pod.state
+							)
 						}
 					}
 					None => format!("spare Pod: {}", gib(pod.storage_bytes as u64)),
@@ -477,6 +513,60 @@ fn describe(
 			));
 		}
 	}
+	holders.sort_by_key(|holder| std::cmp::Reverse(holder.0));
+	let more = holders.len().saturating_sub(NAMED_HOLDERS);
+	let mut named: Vec<String> = holders
+		.into_iter()
+		.take(NAMED_HOLDERS)
+		.map(|(_, text)| text)
+		.collect();
+	if more > 0 {
+		named.push(format!("{more} more"));
+	}
+	let hint = if unsaved.is_empty() {
+		""
+	} else {
+		" A Task Layer that could not be saved is listed on the Scratch Space page, where a person can discard it."
+	};
+	(named, hint)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn describe(
+	pods: &[TaskPod],
+	task: Uuid,
+	settings: &ExecutionPodSettings,
+	details: &HashMap<Uuid, Detail>,
+	unsaved: &HashSet<Uuid>,
+	now: DateTime<Utc>,
+) -> String {
+	describe_with_live(pods, task, settings, details, unsaved, &HashSet::new(), now)
+}
+
+fn describe_with_live(
+	pods: &[TaskPod],
+	task: Uuid,
+	settings: &ExecutionPodSettings,
+	details: &HashMap<Uuid, Detail>,
+	unsaved: &HashSet<Uuid>,
+	live_blocked: &HashSet<Uuid>,
+	now: DateTime<Utc>,
+) -> String {
+	let budget = settings.capacity();
+	let size = settings.task_capacity.unwrap_or_default();
+	// The budget counts the Pod's starting requests, not its capacity (#1503 D8).
+	let own = pods.iter().find(|pod| pod.task_id == Some(task));
+	let need = PodCapacity {
+		cpu_millis: settings.task_reservation.start_cpu_millis,
+		memory_bytes: settings.task_reservation.start_memory_bytes,
+		storage_bytes: if own.is_some() { 0 } else { size.storage_bytes },
+	};
+	let used = super::occupied(pods, now);
+	if own.is_some_and(|pod| pod.state == "lost" && super::occupies(pod, now)) {
+		return "The Task is waiting for its lost Pod to retire before reusing its reservation."
+			.into();
+	}
+	let (named, hint) = summarize_holders(pods, task, details, unsaved, live_blocked);
 	let mut short = Vec::new();
 	let free = budget.storage_bytes.saturating_sub(used.storage_bytes);
 	if free < need.storage_bytes {
@@ -506,21 +596,6 @@ fn describe(
 	if short.is_empty() {
 		return "The Task's Pod cannot be placed until its Task Layer checkpoint is saved.".into();
 	}
-	holders.sort_by_key(|holder| std::cmp::Reverse(holder.0));
-	let more = holders.len().saturating_sub(NAMED_HOLDERS);
-	let mut named: Vec<String> = holders
-		.into_iter()
-		.take(NAMED_HOLDERS)
-		.map(|(_, text)| text)
-		.collect();
-	if more > 0 {
-		named.push(format!("{more} more"));
-	}
-	let hint = if unsaved.is_empty() {
-		""
-	} else {
-		" A Task Layer that could not be saved is listed on the Scratch Space page, where a person can discard it."
-	};
 	format!(
 		"The Task's Pod does not fit in its Scratch Space: {}. Held by: {}.{hint}",
 		short.join("; "),
@@ -631,5 +706,78 @@ mod tests {
 	fn gib_keeps_one_decimal() {
 		assert_eq!(super::gib(20 << 30), "20.0 GiB");
 		assert_eq!(super::gib((14 << 30) + (1 << 29)), "14.5 GiB");
+	}
+
+	#[test]
+	fn describe_with_live_reports_live_holder_with_reservation_and_lost_retirement() {
+		let now = Utc::now();
+		let blocker = Uuid::new_v4();
+		let waiter = Uuid::new_v4();
+		let card = Uuid::new_v4();
+		let mut blocker_pod = pod(blocker, Uuid::new_v4(), "running");
+		blocker_pod.start_cpu_millis = Some(1000);
+		blocker_pod.start_memory_bytes = Some(2 << 30);
+		blocker_pod.storage_bytes = 20 << 30;
+		let details = HashMap::from([(
+			blocker,
+			Detail {
+				status: "WAITING".into(),
+				thread: card,
+				run: None,
+			},
+		)]);
+		let settings = ExecutionPodSettings {
+			fallback_images: Vec::new(),
+			command_slots: 8,
+			scratch_space_id: Uuid::nil().to_string(),
+			image: "image".into(),
+			cpu: 1,
+			cpu_millis: None,
+			task_capacity: Some(PodCapacity {
+				cpu_millis: 1000,
+				memory_bytes: 2 << 30,
+				storage_bytes: 20 << 30,
+			}),
+			task_reservation: aidash_domain::scratch::execution_pod::TaskPodReservation {
+				start_cpu_millis: 500,
+				floor_cpu_millis: 250,
+				start_memory_bytes: 1 << 30,
+				floor_memory_bytes: 512 << 20,
+			},
+			memory_bytes: 2 << 30,
+			capacity_bytes: 40 << 30,
+			docker_enabled: false,
+			tenant_id: Some("acme".into()),
+		};
+		let reason = describe_with_live(
+			&[blocker_pod],
+			waiter,
+			&settings,
+			&details,
+			&HashSet::new(),
+			&HashSet::from([blocker]),
+			now,
+		);
+		assert!(
+			reason.contains("CPU 0 mCPU free of 1000, 500 needed"),
+			"{reason}"
+		);
+		assert!(reason.contains("live process prevents release"), "{reason}");
+
+		let mut lost_own = pod(waiter, Uuid::new_v4(), "lost");
+		lost_own.last_active_at = now;
+		let retiring = describe_with_live(
+			&[lost_own],
+			waiter,
+			&settings,
+			&HashMap::new(),
+			&HashSet::new(),
+			&HashSet::new(),
+			now,
+		);
+		assert!(
+			retiring.contains("waiting for its lost Pod to retire"),
+			"{retiring}"
+		);
 	}
 }

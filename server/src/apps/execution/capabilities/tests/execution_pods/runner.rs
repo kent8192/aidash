@@ -33,6 +33,10 @@ pub struct State {
 	pub async_documents: bool,
 	/// Task Pods accepted by ensure, keyed by Pod id.
 	pub pods: BTreeMap<String, Value>,
+	/// Pod IDs that currently host an uninterruptible live process for `/v2/layer/quiesce`.
+	pub live_processes: std::collections::BTreeSet<String>,
+	/// Upper-layer files returned by `/v2/layer/manifest` and `/v2/layer/read` when non-empty.
+	pub layer_entries: BTreeMap<String, Vec<u8>>,
 	/// An error `/v2/pods/ensure` answers instead of a receipt.
 	pub ensure_error: Option<(u16, Value)>,
 	/// An error `/v2/commands/submit` answers instead of accepting.
@@ -373,14 +377,55 @@ impl FakeRunner {
 			);
 			reply(json!({"protocol":"aidash-runner/3","pod":"pod-1","claim":"claim-1"}))
 		});
+		self.route("/v2/layer/quiesce", |state, body| {
+			let pod_id = body["placement"]["pod_id"].as_str().unwrap_or_default();
+			let running_command = state.commands.values().any(|c| {
+				c.result["status"] == "running"
+					&& c.request["placement"]["pod_id"]
+						.as_str()
+						.is_none_or(|p| p == pod_id)
+			});
+			if state.live_processes.contains(pod_id) || running_command {
+				return reply(json!({"quiescent": false}));
+			}
+			state.pods.remove(pod_id);
+			reply(json!({"quiescent": true}))
+		});
 		self.route("/v2/layer/checkpoint", |_, body| {
 			reply(json!({"local":body["snapshot"] == true}))
 		});
-		self.route("/v2/layer/manifest", |_, _| {
-			reply(json!({"entries":[],"next":null}))
+		self.route("/v2/layer/manifest", |state, _| {
+			let mut offset: u64 = 0;
+			let mut entries = Vec::with_capacity(state.layer_entries.len());
+			for (path, bytes) in &state.layer_entries {
+				let size = bytes.len() as u64;
+				entries.push(json!({
+					"path": path,
+					"kind": "file",
+					"offset": offset,
+					"size": size,
+					"metadata": {}
+				}));
+				offset += size;
+			}
+			reply(json!({"entries": entries, "next": null}))
+		});
+		self.route("/v2/layer/read", |state, body| {
+			let offset = body["offset"].as_u64().unwrap_or(0) as usize;
+			let limit = body["limit"].as_u64().unwrap_or(0) as usize;
+			let mut combined = Vec::new();
+			for bytes in state.layer_entries.values() {
+				combined.extend_from_slice(bytes);
+			}
+			let end = combined.len().min(offset.saturating_add(limit));
+			let slice = &combined[offset.min(end)..end];
+			reply(json!({"data": STANDARD.encode(slice)}))
 		});
 		self.route("/v2/layer/release", |_, _| reply(json!({"released":true})));
 		self.route("/v2/pods/delete", |state, body| {
+			if let Some(pod_id) = body["placement"]["pod_id"].as_str() {
+				state.pods.remove(pod_id);
+			}
 			state.deleted_pods.push(body["scratch_space_id"].clone());
 			reply(json!({"deleted":true}))
 		});

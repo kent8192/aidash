@@ -101,7 +101,9 @@ pub(crate) async fn task_layer_checkpoints(
 	store: &Store,
 	mut stopping: tokio::sync::watch::Receiver<bool>,
 ) -> aidash_application::Result<()> {
-	use crate::apps::execution::repositories::task_pods::{checkpoints, cleanup, unsaved};
+	use crate::apps::execution::repositories::task_pods::{
+		checkpoints, cleanup, unsaved, wait_release,
+	};
 
 	if store.capabilities.0.runner.is_none() {
 		return Ok(());
@@ -122,6 +124,7 @@ pub(crate) async fn task_layer_checkpoints(
 					("cleanup", cleanup::deliver(store).await, "Ended Task Layer cleanup failed"),
 					("retake", unsaved::retake(store).await, "Ended Task Layer checkpoint retake failed"),
 					("release", cleanup::release(store).await, "Ended Task Layer volume release failed"),
+					("wait_release", wait_release::maintain(store).await, "Waiting Task Layer release failed"),
 				];
 				for (stage, result, message) in stages {
 					match result {
@@ -132,7 +135,10 @@ pub(crate) async fn task_layer_checkpoints(
 				Ok(())
 			}) => {}
 		}
-		passes.pause(&mut stopping).await;
+		tokio::select! {
+			_ = passes.pause(&mut stopping) => {}
+			_ = wait_release::notified() => {}
+		}
 	}
 	Ok(())
 }

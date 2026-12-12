@@ -494,6 +494,7 @@ fn queued_pass_routes_only_after_its_own_attempt_settles() {
 	events.push(accept(
 		&mut s,
 		Change::Routed(Route::Answered {
+			request_id: None,
 			from: "c".into(),
 			text: "done".into(),
 			node_task: None,
@@ -524,6 +525,7 @@ fn queued_pass_hold_counts_delivered_text_across_distinct_manifests() {
 		events.push(accept(
 			&mut s,
 			Change::Routed(Route::Answered {
+				request_id: None,
 				from: "c".into(),
 				text: format!("reviewed {i}"),
 				node_task: None,
@@ -618,6 +620,7 @@ fn queued_node_reply_before_dispatch_ack_is_final_on_replay() {
 	events.push(accept(
 		&mut s,
 		Change::Routed(Route::Answered {
+			request_id: None,
 			from: "remote".into(),
 			text: "done".into(),
 			node_task: Some(task),
@@ -662,6 +665,7 @@ fn replacement_refuses_the_old_member_task_even_at_the_current_sequence() {
 		}),
 	);
 	let answer = Change::Routed(Route::Answered {
+		request_id: None,
 		from: "b".into(),
 		node_task: None,
 		text: "done".into(),
@@ -902,4 +906,62 @@ proptest! {
 			prop_assert_eq!(refusal, Some(Refusal::SendHeld));
 		}
 	}
+}
+
+#[test]
+fn replay_keeps_distinct_waves_and_item_work_across_interleaved_updates() {
+	use topology::work_queue::execution::ItemExecution;
+	let (mut state, mut events) = setup_members(0, &["a", "b", "c", "d"]);
+	for idx in 0..2 {
+		let mut submit = enqueue(idx, 1);
+		if let Change::Enqueued { wave, .. } = &mut submit {
+			*wave = Some("OCR".into());
+		}
+		events.push(accept(&mut state, submit));
+	}
+	let batch = take(&state);
+	events.push(accept(&mut state, batch));
+	for id in ["1", "0"] {
+		let mut delta = state.queues["q"].clone();
+		let mut exec = ItemExecution::new(id, 1, delta.state.items[id].entries.clone());
+		exec.push_event(
+			"ask",
+			Some("d".into()),
+			Some("c".into()),
+			None,
+			None,
+			Some(format!("request-{id}")),
+			None,
+		);
+		delta.state.items.clear();
+		delta.executions = BTreeMap::from([(id.to_string(), exec)]);
+		let change = Change::ItemsAdvanced(Box::new(ItemProgress {
+			revision: state.revision,
+			queues: BTreeMap::from([("q".into(), delta)]),
+			work: None,
+			draining: None,
+		}));
+		events.push(accept(&mut state, change));
+	}
+	let bytes = serde_json::to_vec(&events).unwrap();
+	let replayed: Vec<Event> = serde_json::from_slice(&bytes).unwrap();
+	let rebuilt = fold(replayed.iter().chain(replayed.iter())).unwrap();
+	let q = &rebuilt.queues["q"];
+	assert_ne!(q.state.items["0"].wave, q.state.items["1"].wave);
+	assert_eq!(q.wave_waiters.len(), 2);
+	for id in ["0", "1"] {
+		let row = &q.state.items[id];
+		assert_eq!(row.wave, state.queues["q"].state.items[id].wave);
+		assert_eq!(row.wave_name.as_deref(), Some("OCR"));
+		assert_eq!(q.wave_waiters[&row.wave].as_deref(), Some("a"));
+		assert_eq!(
+			q.executions[id].history[0].request_id,
+			Some(format!("request-{id}"))
+		);
+	}
+	let mut stale = events.last().unwrap().change.clone();
+	if let Change::ItemsAdvanced(progress) = &mut stale {
+		progress.revision += 1;
+	}
+	assert_eq!(step(&mut state, stale).1, Some(Refusal::StaleHolder));
 }

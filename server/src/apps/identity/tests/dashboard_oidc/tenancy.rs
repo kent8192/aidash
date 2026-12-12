@@ -324,6 +324,7 @@ async fn deployment_administrators_create_tenants_under_assigned_names(
 			json!(["administrators"]),
 		),
 		(conductor::ID, conductor::VERSION, json!([])),
+		(conductor::ID, conductor::DISCOVERY_VERSION, json!([])),
 		(conductor::ID, conductor::REGISTRY_VERSION, json!([])),
 		(conductor::ID, conductor::PLAYBOOK_VERSION, json!([])),
 		(conductor::ID, conductor::THREADS_VERSION, json!([])),

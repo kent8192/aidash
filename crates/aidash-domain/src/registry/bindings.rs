@@ -534,7 +534,7 @@ impl Entry {
 			(conductor::supports_version(&self.version)
 				&& !matches!(
 					self.version.as_str(),
-					conductor::VERSION | conductor::REGISTRY_VERSION
+					conductor::VERSION | conductor::DISCOVERY_VERSION | conductor::REGISTRY_VERSION
 				))
 			.then_some("1.2.0")
 		} else {
@@ -752,7 +752,8 @@ impl QualifiedRef {
 				| "topology_check" | "topology_apply" | "task_plan_apply" => "1.2.0",
 				"workspace_observe" | "thread_observe" | "thread_search" | "thread_message"
 				| "attachment_copy" | "task_assign" | "workspace_wait" | "human_request"
-				| "skill_read" | "work_handoff" | "pass" | "playbook_read" => "1.1.0",
+				| "skill_read" | "work_handoff" | "pass" | "playbook_read" | "work_return"
+				| "queue_enqueue" => "1.1.0",
 				_ => "1.0.0",
 			}
 			.into(),

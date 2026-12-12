@@ -243,27 +243,8 @@ impl AgentToolScope for Scope<'_> {
 					crate::authorization::execution::conductor::saved(&mut self.access, root)
 						.await?
 			{
-				if let Some((id, member)) = saved
-					.runtime
-					.members
-					.iter()
-					.find(|(_, m)| m.run == Some(self.run.id) && m.task == self.run.task_id)
-				{
-					allowance = member.allowance.clone();
-					routed = Some(aidash_domain::topology::team::tools(&saved.document, id));
-				} else if let Some(id) =
-					crate::authorization::execution::conductor::work_queues::participant_for_task(
-						&saved.runtime,
-						self.run.task_id,
-					) {
-					allowance = saved
-						.runtime
-						.allowances
-						.get(&id)
-						.cloned()
-						.unwrap_or(allowance);
-					routed = Some(aidash_domain::topology::team::tools(&saved.document, &id));
-				}
+				(allowance, routed) =
+					resolve_conducted_authority(&saved, self.run.id, self.run.task_id, allowance);
 			}
 		}
 		Ok(Some(
@@ -421,3 +402,352 @@ impl AgentToolScope for Scope<'_> {
 use reinhardt::query::{
 	Alias, ColumnRef, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 };
+
+fn draining_member_tools(
+	saved: &crate::authorization::execution::conductor::Saved,
+	id: &str,
+) -> Vec<&'static str> {
+	use crate::authorization::execution::conductor::work_queues::ItemPhase;
+	let mut tools = Vec::new();
+	let mut found_pinned = false;
+	for queue_rt in saved.runtime.queues.values() {
+		for exec in queue_rt.executions.values() {
+			if matches!(exec.phase, ItemPhase::Failed | ItemPhase::Cancelled) {
+				continue;
+			}
+			let Some(doc) = exec.document.as_ref() else {
+				continue;
+			};
+			if !doc.participants.iter().any(|p| p.id() == id) {
+				continue;
+			}
+			found_pinned = true;
+			for tool in aidash_domain::topology::team::tools(doc, id) {
+				if tool != "queue_enqueue" && !tools.contains(&tool) {
+					tools.push(tool);
+				}
+			}
+		}
+	}
+	if !found_pinned {
+		for tool in aidash_domain::topology::team::tools(&saved.document, id) {
+			if tool != "queue_enqueue" && !tools.contains(&tool) {
+				tools.push(tool);
+			}
+		}
+	}
+	tools
+}
+
+fn resolve_conducted_authority(
+	saved: &crate::authorization::execution::conductor::Saved,
+	run_id: Uuid,
+	task_id: Uuid,
+	fallback: aidash_domain::subnodes::Allowance,
+) -> (
+	aidash_domain::subnodes::Allowance,
+	Option<Vec<&'static str>>,
+) {
+	if let Some((id, member)) = saved
+		.runtime
+		.members
+		.iter()
+		.find(|(_, m)| m.run == Some(run_id) && m.task == task_id)
+	{
+		return (
+			member.allowance.clone(),
+			Some(aidash_domain::topology::team::tools(&saved.document, id)),
+		);
+	}
+	if let Some((id, member)) = saved
+		.runtime
+		.draining_members
+		.iter()
+		.find(|(_, m)| m.run == Some(run_id) && m.task == task_id)
+	{
+		return (
+			member.allowance.clone(),
+			Some(draining_member_tools(saved, id)),
+		);
+	}
+	if let Some(id) = crate::authorization::execution::conductor::work_queues::participant_for_task(
+		&saved.runtime,
+		task_id,
+	) {
+		let allowance = saved
+			.runtime
+			.allowances
+			.get(&id)
+			.cloned()
+			.unwrap_or(fallback);
+		// Re-check today's allowance above, but use the routes this item
+		// was admitted with. A new revision governs only new items.
+		let doc = crate::authorization::execution::conductor::work_queues::pinned_document_for_task(
+			saved, task_id,
+		);
+		let mut tools = aidash_domain::topology::team::tools(doc, &id);
+		tools.retain(|&tool| tool != "queue_enqueue");
+		// Routed tools replace the default Subnode coordination set. The
+		// Participant still declares its own outcome, including could_not.
+		tools.push("task_outcome");
+		return (allowance, Some(tools));
+	}
+	(fallback, None)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::authorization::execution::conductor::{
+		Saved,
+		work_queues::{
+			ItemExecution, ItemParticipant, ItemParticipantKind, ItemParticipantStatus, ItemPhase,
+			WorkQueueRuntime,
+		},
+	};
+	use aidash_domain::{
+		subnodes::Allowance,
+		topology::{
+			Topology,
+			team::{QueuedSlot, queued_slots},
+		},
+	};
+	use serde_json::json;
+	use std::collections::{BTreeMap, BTreeSet};
+
+	fn allowance(tools: &[&str], secrets: &[&str]) -> Allowance {
+		Allowance {
+			tools: tools.iter().map(|s| (*s).to_owned()).collect(),
+			secrets: secrets.iter().map(|s| (*s).to_owned()).collect(),
+		}
+	}
+
+	fn agent(id: &str, why: &str) -> aidash_domain::topology::Participant {
+		aidash_domain::topology::Participant::Agent {
+			id: id.into(),
+			agent: format!("{id}@1.0.0"),
+			why: why.into(),
+			model: None,
+		}
+	}
+
+	fn pass(id: &str, from: &str, to: &str) -> aidash_domain::topology::Thread {
+		aidash_domain::topology::Thread {
+			id: id.into(),
+			participants: vec![from.into(), to.into()],
+			writers: vec![from.into()],
+			ask: vec![],
+			pass: vec![[from.into(), to.into()]],
+			back: vec![],
+			wake: None,
+			why: format!("{from} sends the page to {to}."),
+		}
+	}
+
+	fn doc_v1() -> Topology {
+		let mut doc = doc_v2();
+		doc.participants.extend([
+			agent("reviewer", "Review the transcription."),
+			agent("collector", "Collect reviewed pages."),
+		]);
+		doc.threads = vec![
+			pass("intake", "feeder", "reader"),
+			aidash_domain::topology::Thread {
+				id: "internal_review".into(),
+				participants: vec!["reader".into(), "reviewer".into()],
+				writers: vec!["reader".into(), "reviewer".into()],
+				ask: vec![["reader".into(), "reviewer".into()]],
+				pass: vec![],
+				back: vec![],
+				wake: None,
+				why: "The reader asks the reviewer inside the item.".into(),
+			},
+			pass("out", "reader", "collector"),
+			pass("downstream", "collector", "sink"),
+		];
+		doc.load_balancing[0].members.push("reviewer".into());
+		doc.load_balancing[0].completion_criteria = "Read and review the page.".into();
+		doc
+	}
+
+	fn doc_v2() -> Topology {
+		Topology {
+			participants: vec![
+				agent("feeder", "Submit pages."),
+				agent("reader", "Read a page."),
+				agent("sink", "Accept the output."),
+			],
+			threads: vec![
+				pass("intake", "feeder", "reader"),
+				pass("out", "reader", "sink"),
+			],
+			load_balancing: vec![aidash_domain::topology::LoadBalancing {
+				queue: "pages".into(),
+				members: vec!["reader".into()],
+				source: None,
+				scaling: None,
+				completion_criteria: "Read the page.".into(),
+				why: "Process pages independently.".into(),
+			}],
+			entry_points: vec!["feeder".into()],
+			exit_points: vec!["sink".into()],
+			why_entry_exit: "The feeder submits pages and the sink accepts the output.".into(),
+		}
+	}
+
+	fn saved_from(doc: Topology, revision: i64) -> Saved {
+		serde_json::from_value(json!({
+			"document": doc,
+			"revision": revision,
+			"subnode": null,
+		}))
+		.unwrap()
+	}
+
+	#[test]
+	fn draining_member_retains_allowance_and_pinned_routes_even_after_item_completes() {
+		let v1 = doc_v1();
+		let v2 = doc_v2();
+		let mut saved = saved_from(v2.clone(), 2);
+
+		let collector_task = Uuid::new_v4();
+		let collector_run = Uuid::new_v4();
+		let collector_allowance = allowance(&["ocr_export"], &["secret_a"]);
+		let collector_member: crate::authorization::execution::conductor::teams::Member =
+			serde_json::from_value(json!({
+				"task": collector_task,
+				"run": collector_run,
+				"allowance": collector_allowance,
+				"agent": {"id": "collector", "version": "1.0.0"},
+			}))
+			.unwrap();
+		saved
+			.runtime
+			.draining_members
+			.insert("collector".into(), collector_member);
+
+		let slot: QueuedSlot = queued_slots(&v2).into_iter().next().unwrap();
+		let mut q_rt = WorkQueueRuntime::new("pages", Some(2), slot);
+		let mut exec = ItemExecution::new("p1", 1, BTreeSet::from(["reader".into()]));
+		exec.document = Some(v1);
+		exec.phase = ItemPhase::Completed;
+		q_rt.executions.insert("p1".into(), exec);
+		saved.runtime.queues.insert("pages".into(), q_rt);
+
+		let (resolved_allowance, routed) = resolve_conducted_authority(
+			&saved,
+			collector_run,
+			collector_task,
+			Allowance::default(),
+		);
+		assert_eq!(resolved_allowance, collector_allowance);
+		let tools = routed.expect("draining member gets routed tools");
+		assert!(tools.contains(&"pass"));
+		assert!(tools.contains(&"work_return"));
+		assert!(!tools.contains(&"queue_enqueue"));
+	}
+
+	#[test]
+	fn draining_member_replaced_with_same_id_keeps_its_own_allowance_and_pinned_routes() {
+		let v1 = doc_v1();
+		let v2 = doc_v2();
+		let mut saved = saved_from(v2.clone(), 2);
+
+		let old_task = Uuid::new_v4();
+		let old_run = Uuid::new_v4();
+		let old_allowance = allowance(&["old_tool"], &["old_secret"]);
+		let new_task = Uuid::new_v4();
+		let new_run = Uuid::new_v4();
+		let new_allowance = allowance(&["new_tool"], &[]);
+
+		saved.runtime.members.insert(
+			"collector".into(),
+			serde_json::from_value(json!({
+				"task": new_task,
+				"run": new_run,
+				"allowance": new_allowance,
+				"agent": {"id": "collector", "version": "2.0.0"},
+			}))
+			.unwrap(),
+		);
+		saved.runtime.draining_members.insert(
+			"collector".into(),
+			serde_json::from_value(json!({
+				"task": old_task,
+				"run": old_run,
+				"allowance": old_allowance,
+				"agent": {"id": "collector", "version": "1.0.0"},
+			}))
+			.unwrap(),
+		);
+		saved
+			.runtime
+			.allowances
+			.insert("collector".into(), new_allowance.clone());
+
+		let slot: QueuedSlot = queued_slots(&v2).into_iter().next().unwrap();
+		let mut q_rt = WorkQueueRuntime::new("pages", Some(2), slot);
+		let mut exec = ItemExecution::new("p1", 1, BTreeSet::from(["reader".into()]));
+		exec.document = Some(v1);
+		exec.phase = ItemPhase::Running;
+		q_rt.executions.insert("p1".into(), exec);
+		saved.runtime.queues.insert("pages".into(), q_rt);
+
+		let (resolved_allowance, routed) =
+			resolve_conducted_authority(&saved, old_run, old_task, Allowance::default());
+		assert_eq!(resolved_allowance, old_allowance);
+		let tools = routed.expect("draining member gets pinned tools");
+		assert!(tools.contains(&"pass"));
+		assert!(tools.contains(&"work_return"));
+
+		let (current_allowance, _) =
+			resolve_conducted_authority(&saved, new_run, new_task, Allowance::default());
+		assert_eq!(current_allowance, new_allowance);
+	}
+
+	#[test]
+	fn queued_participant_uses_pinned_routes_and_current_allowance_without_queue_enqueue() {
+		let v1 = doc_v1();
+		let v2 = doc_v2();
+		let mut saved = saved_from(v2.clone(), 2);
+
+		let reader_task = Uuid::new_v4();
+		let reader_run = Uuid::new_v4();
+		let revoked_allowance = allowance(&["read_only"], &[]);
+		saved
+			.runtime
+			.allowances
+			.insert("reader".into(), revoked_allowance.clone());
+
+		let slot: QueuedSlot = queued_slots(&v2).into_iter().next().unwrap();
+		let mut q_rt = WorkQueueRuntime::new("pages", Some(2), slot);
+		let mut exec = ItemExecution::new("p1", 1, BTreeSet::from(["reader".into()]));
+		exec.document = Some(v1);
+		exec.phase = ItemPhase::Running;
+		exec.participants = BTreeMap::from([(
+			"reader".into(),
+			ItemParticipant {
+				name: "reader".into(),
+				kind: ItemParticipantKind::Agent,
+				task: reader_task,
+				run: Some(reader_run),
+				status: ItemParticipantStatus::Working,
+				attempts: 1,
+				wait_reason: None,
+				role_prompt: None,
+			},
+		)]);
+		q_rt.executions.insert("p1".into(), exec);
+		saved.runtime.queues.insert("pages".into(), q_rt);
+
+		let (resolved_allowance, routed) =
+			resolve_conducted_authority(&saved, reader_run, reader_task, Allowance::default());
+		assert_eq!(resolved_allowance, revoked_allowance);
+		let tools = routed.expect("queued participant gets pinned routed tools");
+		// In v1, reader has ask to reviewer; in v2, ask was removed.
+		assert!(tools.contains(&"task_outcome"));
+		assert!(tools.contains(&"ask"));
+		assert!(tools.contains(&"pass"));
+		assert!(!tools.contains(&"queue_enqueue"));
+	}
+}

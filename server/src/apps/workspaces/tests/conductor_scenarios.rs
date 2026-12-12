@@ -30,6 +30,8 @@ mod scaling;
 mod stop_recovery;
 #[path = "conductor_e2e/topology.rs"]
 mod topology;
+#[path = "conductor_e2e/work_queue_items.rs"]
+mod work_queue_items;
 
 enum Start {
 	Design,

@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { effectiveControl, memberKind } from "../src/topology/document.ts";
 import { layout } from "../src/topology/layout.ts";
 import {
@@ -9,6 +10,14 @@ import {
   editableDocument,
   reapply,
 } from "../src/topology/edit-model.ts";
+import {
+  formatWaveLabel,
+  itemJoinParticipants,
+  resolveSelectedItem,
+  resolveSelectedQueue,
+  sortedItemHistory,
+  translateItemLabel,
+} from "../src/topology/work-queue-view.ts";
 
 import {
   DEPENDENCY_LABEL_WIDTH,
@@ -495,4 +504,196 @@ test("a pair needs a writer and one holder needs consistent loop controls", () =
     thread("cb", "c", "b"),
   );
   assert.match(validate(doc).join(), /same control for every Back Pass from b/);
+});
+
+test("outside ask into a Work Queue entry is refused with pair and suggestion while exit and internal asks are allowed", () => {
+  const outsideEntryAsk = structuredClone(queued);
+  outsideEntryAsk.threads[0].ask = [["a", "b"]];
+  const entryErrors = validate(outsideEntryAsk).join(" ");
+  assert.match(entryErrors, /a → b/);
+  assert.match(entryErrors, /Pass/);
+  assert.match(entryErrors, /queue_enqueue/);
+
+  const internalAsk = {
+    ...one,
+    participants: ["feeder", "reader", "reviewer", "collector"].map(
+      participant,
+    ),
+    threads: [
+      thread("fr", "feeder", "reader"),
+      {
+        id: "rr",
+        participants: ["reader", "reviewer"],
+        writers: ["reader", "reviewer"],
+        ask: [["reader", "reviewer"]],
+        pass: [],
+        why: "Independent review",
+      },
+      thread("rc", "reader", "collector"),
+    ],
+    entry_points: ["feeder"],
+    exit_points: ["collector"],
+    load_balancing: [
+      {
+        queue: "ocr",
+        members: ["reader", "reviewer"],
+        scaling: { mode: "dynamic" },
+        completion_criteria: "Reviewed OCR output",
+        why: "Process each page",
+      },
+    ],
+  };
+  assert.deepEqual(validate(internalAsk), []);
+
+  const wrongEntry = structuredClone(internalAsk);
+  wrongEntry.entry_points.push("reviewer");
+  assert.match(
+    validate(wrongEntry).join(" "),
+    /Entry Point reviewer must be an entry/,
+  );
+  const sourced = structuredClone(internalAsk);
+  sourced.load_balancing[0].source = {
+    items: [{ item_id: "page", instruction: "Read" }],
+  };
+  assert.match(
+    validate(sourced).join(" "),
+    /queue entry as a Topology Entry Point/,
+  );
+  sourced.entry_points.push("reader");
+  assert.deepEqual(validate(sourced), []);
+
+  const exitAsk = structuredClone(internalAsk);
+  exitAsk.participants.push(participant("expert"));
+  exitAsk.threads.push({
+    id: "re",
+    participants: ["reader", "expert"],
+    writers: ["reader", "expert"],
+    ask: [["reader", "expert"]],
+    pass: [],
+    why: "Consult outside specialist from exit",
+  });
+  assert.deepEqual(validate(exitAsk), []);
+
+  const nonExitAsk = structuredClone(queued);
+  nonExitAsk.participants.push(participant("expert"));
+  nonExitAsk.threads.push({
+    id: "be",
+    participants: ["b", "expert"],
+    writers: ["b", "expert"],
+    ask: [["b", "expert"]],
+    pass: [],
+    why: "Non-exit asks outside",
+  });
+  assert.match(validate(nonExitAsk).join(" "), /b → expert.*exits/);
+});
+
+test("Work Queue view helpers format waves, detect joins, sort history, and drop redacted selections", () => {
+  assert.equal(formatWaveLabel("wave-1"), "wave-1");
+  assert.equal(formatWaveLabel("wave-1", "wave-1"), "wave-1");
+  assert.equal(formatWaveLabel("wave-2", "OCR Batch"), "OCR Batch (wave-2)");
+  assert.equal(formatWaveLabel("wave-3", "OCR Batch"), "OCR Batch (wave-3)");
+
+  const itemDoc = {
+    participants: ["reader", "left", "right", "joiner"].map(participant),
+    threads: [
+      thread("rl", "reader", "left"),
+      thread("rr", "reader", "right"),
+      thread("lj", "left", "joiner"),
+      thread("rj", "right", "joiner"),
+      {
+        ...thread("jr", "joiner", "reader"),
+        back: [{ pair: ["joiner", "reader"], rounds: 2 }],
+      },
+    ],
+    entry_points: ["reader"],
+    exit_points: ["joiner"],
+    why_entry_exit: "Merge parallel checks",
+  };
+  assert.deepEqual(itemJoinParticipants(itemDoc), ["joiner"]);
+
+  assert.deepEqual(
+    sortedItemHistory([
+      { seq: 3, operation: "reply" },
+      { seq: 1, operation: "dispatch" },
+      { seq: 2, operation: "ask" },
+    ]).map((entry) => entry.seq),
+    [1, 2, 3],
+  );
+
+  assert.equal(resolveSelectedQueue("docs", one, []), null);
+  assert.ok(resolveSelectedQueue("docs", queued, [])?.config);
+
+  const summary = {
+    queue: "docs",
+    total: 1,
+    pending: 0,
+    running: 1,
+    waiting_outage: 0,
+    completed: 0,
+    failed: 0,
+    fold_conflicts: 0,
+    cancelled: 0,
+    current_concurrency: 1,
+    circuit_broken: false,
+    items: [
+      {
+        item_id: "page-1",
+        wave: "wave-1",
+        status: "running",
+        output_dir: "/work/page-1",
+      },
+    ],
+  };
+  assert.equal(resolveSelectedItem("page-1", summary)?.item_id, "page-1");
+  assert.equal(
+    resolveSelectedItem("page-1", { ...summary, items: [] }),
+    undefined,
+  );
+
+  const dict = { wqOp_ask: "Ask", awake: "Awake" };
+  const t = (key) => dict[key] ?? key;
+  assert.equal(translateItemLabel(t, "wqOp_", "ask"), "Ask");
+  assert.equal(translateItemLabel(t, "wqStatus_", "awake"), "Awake");
+  assert.equal(translateItemLabel(t, "wqOp_", "custom_step"), "custom_step");
+});
+
+test("Work Queue item localization keys exist in both en-US and ja-JP", () => {
+  const required = [
+    "wqCapacityWaiting",
+    "wqFoldConflicts",
+    "wqCancelled",
+    "wqAttempts",
+    "wqWaitReason",
+    "wqRevision",
+    "wqPinnedRevision",
+    "wqExpandItem",
+    "wqCollapseItem",
+    "wqItemDetails",
+    "wqChildTask",
+    "wqItemParticipants",
+    "wqItemTopology",
+    "wqItemHistory",
+    "wqItemOutputs",
+    "wqJoins",
+    "wqRound",
+    "wqRequestId",
+    "wqSavedFiles",
+    "wqOp_dispatch",
+    "wqOp_ask",
+    "wqOp_pass",
+    "wqOp_back_pass",
+    "wqOp_reply",
+    "wqOp_work_return",
+    "wqOp_join",
+    "wqOp_retry",
+    "wqOp_host_return",
+    "wqOp_complete",
+    "wqOp_cancel",
+  ];
+  for (const name of ["en-US", "ja-JP"]) {
+    const locale = JSON.parse(
+      readFileSync(new URL(`../src/locales/${name}.json`, import.meta.url)),
+    );
+    for (const key of required) assert.ok(locale[key], `${name}: ${key}`);
+  }
 });

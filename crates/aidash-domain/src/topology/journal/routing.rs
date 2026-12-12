@@ -170,6 +170,8 @@ impl State {
 				.entry(b.queue.clone())
 				.or_insert_with(|| Queue {
 					state: WorkQueueState::new(&b.queue, limit),
+					executions: BTreeMap::new(),
+					wave_waiters: BTreeMap::new(),
 					waiter: None,
 					capacity_waiting: false,
 					last_evaluated_at: None,
@@ -336,6 +338,7 @@ impl State {
 			}
 			Route::Answered {
 				from,
+				request_id,
 				node_task,
 				text,
 			} => {
@@ -347,7 +350,10 @@ impl State {
 						return Err(Refusal::Stopped);
 					}
 					Some(task) => self.work.answer_node(doc, from, *task, text),
-					None => self.work.answer(doc, from, text),
+					None => match request_id {
+						Some(id) => self.work.answer_request(doc, from, id, text),
+						None => self.work.answer(doc, from, text),
+					},
 				};
 				if result.is_ok() {
 					if let Some(task) = node_task {

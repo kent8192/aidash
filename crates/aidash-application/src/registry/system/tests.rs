@@ -115,7 +115,7 @@ fn historical_conductor_declarations_keep_their_bytes() {
 	for version in aidash_domain::tool::conductor::SUPPORTED_VERSIONS {
 		assert_eq!(
 			aidash_domain::tool::conductor::permits(conductor::ID, version, "playbook_draft"),
-			matches!(version, conductor::PLAYBOOK_VERSION | conductor::VERSION),
+			aidash_domain::tool::conductor::uses_playbooks(version),
 		);
 	}
 }
@@ -438,6 +438,8 @@ fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 	let roles = configurator::definitions(NODE).unwrap();
 	let agents = agents::definitions(NODE).unwrap();
 	let conductor = conductor::definitions(NODE).unwrap();
+	let discovery_conductor =
+		conductor::definitions_for_version(NODE, conductor::DISCOVERY_VERSION).unwrap();
 	let registry_conductor =
 		conductor::definitions_for_version(NODE, conductor::REGISTRY_VERSION).unwrap();
 	let playbook_conductor =
@@ -464,6 +466,7 @@ fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 		roles.as_slice(),
 		agents.as_slice(),
 		conductor.as_slice(),
+		discovery_conductor.as_slice(),
 		registry_conductor.as_slice(),
 		playbook_conductor.as_slice(),
 		threads_conductor.as_slice(),
@@ -579,6 +582,7 @@ fn the_first_playbook_conductor_keeps_its_node_only_topology_schemas() {
 		let id = format!("aidash.{name}");
 		for (version, expected, agent) in [
 			(conductor::PLAYBOOK_VERSION, "1.1.0", false),
+			(conductor::DISCOVERY_VERSION, "1.2.0", true),
 			(conductor::VERSION, "1.2.0", true),
 		] {
 			let conductor = &declarations[&format!("{}@{version}", conductor::ID)];
@@ -623,6 +627,12 @@ fn playbook_versions_are_optional_only_in_the_new_registry_tools() {
 			"1.0.0",
 			"1.2.0",
 			json!(["id", "version"]),
+		),
+		(
+			conductor::DISCOVERY_VERSION,
+			"1.1.0",
+			"1.3.0",
+			json!(["id"]),
 		),
 		(conductor::VERSION, "1.1.0", "1.3.0", json!(["id"])),
 	] {

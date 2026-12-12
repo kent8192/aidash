@@ -3,6 +3,7 @@ import { useState } from "react";
 import { Layers } from "lucide-react";
 import { useI18n } from "../ui";
 import type {
+  ManifestEntry,
   MemberState,
   QueueLimit,
   Snapshot,
@@ -13,10 +14,19 @@ import {
   effectiveControl,
   memberKind,
   wakeName,
+  type Link,
   type Member,
   type Topology,
 } from "./document";
 import { TopologyGraph } from "./graph";
+import {
+  formatWaveLabel,
+  itemJoinParticipants,
+  resolveSelectedItem,
+  resolveSelectedQueue,
+  sortedItemHistory,
+  translateItemLabel,
+} from "./work-queue-view";
 const memberRef = (p: Member) =>
   "node" in p
     ? p.agent
@@ -59,6 +69,24 @@ function Facts({ p, state }: { p: Member; state?: MemberState }) {
     </>
   );
 }
+function formatThreadTraffic(thread: Link, t: (key: string) => string) {
+  return (["ask", "pass"] as const)
+    .flatMap((k) =>
+      thread[k].map((pair) => {
+        const back = k === "pass" ? backFor(thread, pair) : undefined;
+        const direction =
+          t(k === "ask" ? "topAsk" : "topPass") + " " + pair.join(" → ");
+        if (!back) return direction;
+        const rounds =
+          back.rounds == null ? t("topUnbounded") : `×${back.rounds}`;
+        const control = t(
+          effectiveControl(back) === "fixed" ? "topFixed" : "topBreakContinue",
+        );
+        return `${direction} (${t("topBackPass")} · ${rounds} · ${control})`;
+      }),
+    )
+    .join(" · ");
+}
 function WorkQueueBadge({
   queue,
   summary,
@@ -75,6 +103,7 @@ function WorkQueueBadge({
     summary?.circuit_broken ||
     !!summary?.sign_in_hold ||
     !!summary?.outage_hold ||
+    !!summary?.capacity_waiting ||
     (summary?.waiting_outage ?? 0) > 0;
   return (
     <button
@@ -85,7 +114,9 @@ function WorkQueueBadge({
         "relative z-10 ml-1 inline-flex flex-wrap items-center gap-1 rounded border px-1.5 py-0.5 text-[11px] font-medium " +
         (selected
           ? "border-primary bg-primary/10 text-primary"
-          : hasHold || (summary?.failed ?? 0) > 0
+          : hasHold ||
+              (summary?.failed ?? 0) > 0 ||
+              (summary?.fold_conflicts ?? 0) > 0
             ? "border-destructive/60 bg-destructive/10 text-destructive"
             : "border-border bg-surface text-foreground hover:border-primary")
       }
@@ -109,12 +140,18 @@ function WorkQueueBadge({
               · {t("wqFailed")} {summary.failed}
             </span>
           )}
+          {summary.fold_conflicts > 0 && (
+            <span>
+              · {t("wqFoldConflicts")} {summary.fold_conflicts}
+            </span>
+          )}
           <span>
             · {t("wqConcurrency")} {summary.current_concurrency}
             {summary.max_concurrency != null
               ? `/${summary.max_concurrency}`
               : ""}
           </span>
+          {summary.capacity_waiting && <span>· {t("wqCapacityWaiting")}</span>}
           {summary.circuit_broken && <span>· {t("wqCircuitBroken")}</span>}
           {summary.sign_in_hold && <span>· {t("wqSignInRequired")}</span>}
           {(summary.outage_hold || summary.waiting_outage > 0) && (
@@ -125,8 +162,200 @@ function WorkQueueBadge({
     </button>
   );
 }
+function WorkQueueItemDetails({
+  item,
+  topologyRevision,
+}: {
+  item: ManifestEntry;
+  topologyRevision?: number;
+}) {
+  const { t } = useI18n();
+  const participantMap = new Map(
+    (item.participants ?? []).map((participant) => [
+      participant.id,
+      participant,
+    ]),
+  );
+  const history = sortedItemHistory(item.history);
+  const joins = item.topology ? itemJoinParticipants(item.topology) : [];
+  return (
+    <div
+      role="region"
+      aria-label={`${t("wqItemDetails")} · ${item.item_id}`}
+      className="mt-2 space-y-2 rounded border bg-muted/20 p-2 text-xs"
+    >
+      <div className="space-y-1">
+        <p className="font-medium">{t("wqItemOutputs")}</p>
+        <p className="text-muted-foreground">
+          {t("wqWave")}: {formatWaveLabel(item.wave, item.wave_name)}
+          {item.revision != null &&
+            ` · ${t("wqRevision")} ${item.revision}${
+              topologyRevision != null && item.revision !== topologyRevision
+                ? ` (${t("wqPinnedRevision")})`
+                : ""
+            }`}
+          {item.attempts != null && ` · ${t("wqAttempts")}: ${item.attempts}`}
+          {item.child_task_id &&
+            ` · ${t("wqChildTask")}: ${item.child_task_id}`}
+        </p>
+        <p className="text-muted-foreground">
+          {t("wqOutputDir")}: <code>{item.output_dir}</code>
+        </p>
+        {item.wait_reason && (
+          <p>
+            {t("wqWaitReason")}: {item.wait_reason}
+          </p>
+        )}
+        {item.summary && <p>{item.summary}</p>}
+        {item.error && <p className="text-destructive">{item.error}</p>}
+        {item.acp?.saved_files && item.acp.saved_files.length > 0 && (
+          <ul
+            aria-label={`${t("wqSavedFiles")} · ${item.item_id}`}
+            className="space-y-0.5 text-muted-foreground"
+          >
+            {item.acp.saved_files.map((file) => (
+              <li key={file.path} className="font-mono">
+                {file.path} ({file.bytes} B · {file.sha256.slice(0, 12)})
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+      {item.participants && item.participants.length > 0 && (
+        <div className="space-y-1">
+          <p className="font-medium">{t("wqItemParticipants")}</p>
+          <ul
+            aria-label={`${t("wqItemParticipants")} · ${item.item_id}`}
+            className="space-y-1"
+          >
+            {item.participants.map((participant) => (
+              <li key={participant.id} className="flex flex-wrap gap-2">
+                <strong className="font-mono">{participant.id}</strong>
+                <span className="rounded border px-1">
+                  {translateItemLabel(t, "wqStatus_", participant.status)}
+                </span>
+                {participant.task_id && (
+                  <span className="font-mono text-muted-foreground">
+                    {participant.task_id}
+                  </span>
+                )}
+                {participant.wait_reason && (
+                  <span className="text-muted-foreground">
+                    {t("wqWaitReason")}: {participant.wait_reason}
+                  </span>
+                )}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {item.topology && (
+        <div className="space-y-1">
+          <p className="font-medium">
+            {t("wqItemTopology")}
+            {item.revision != null && ` (${t("wqRevision")} ${item.revision})`}
+          </p>
+          <TopologyGraph
+            doc={item.topology}
+            selectMember={() => {}}
+            selectThread={() => {}}
+            queueBadge={(queue) => (
+              <span className="text-[11px] font-medium text-muted-foreground">
+                {t("workQueue")}: {queue}
+              </span>
+            )}
+            memberFacts={(id) => {
+              const member = participantMap.get(id);
+              return (
+                member && (
+                  <>
+                    <small>
+                      {translateItemLabel(t, "wqStatus_", member.status)}
+                    </small>
+                    {member.wait_reason && <span>{member.wait_reason}</span>}
+                  </>
+                )
+              );
+            }}
+          />
+          {(item.topology.threads.length > 0 || joins.length > 0) && (
+            <div className="space-y-0.5 text-muted-foreground">
+              {item.topology.threads.map((thread) => {
+                const traffic = formatThreadTraffic(thread, t);
+                return (
+                  <p key={thread.id}>
+                    <span className="font-medium text-foreground">
+                      {thread.id}
+                    </span>{" "}
+                    {traffic && `· ${traffic}`}
+                  </p>
+                );
+              })}
+              {joins.length > 0 && (
+                <p>
+                  {t("wqJoins")}: {joins.join(", ")}
+                </p>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+      {history.length > 0 && (
+        <div className="space-y-1">
+          <p className="font-medium">{t("wqItemHistory")}</p>
+          <ol
+            aria-label={`${t("wqItemHistory")} · ${item.item_id}`}
+            className="space-y-1"
+          >
+            {history.map((entry) => (
+              <li
+                key={entry.seq}
+                className="flex flex-wrap items-center gap-1.5"
+              >
+                <span className="font-mono text-muted-foreground">
+                  #{entry.seq}
+                </span>
+                <span className="rounded border px-1">
+                  {translateItemLabel(t, "wqOp_", entry.operation)}
+                </span>
+                {(entry.from || entry.to) && (
+                  <span>
+                    {entry.from && entry.to
+                      ? `${entry.from} → ${entry.to}`
+                      : (entry.from ?? entry.to)}
+                  </span>
+                )}
+                {entry.thread && (
+                  <span className="text-muted-foreground">
+                    · {entry.thread}
+                  </span>
+                )}
+                {entry.round != null && (
+                  <span className="text-muted-foreground">
+                    · {t("wqRound")} {entry.round}
+                  </span>
+                )}
+                {entry.request_id && (
+                  <span className="font-mono text-muted-foreground">
+                    · {t("wqRequestId")}: {entry.request_id}
+                  </span>
+                )}
+                {entry.reason && (
+                  <span className="text-muted-foreground">
+                    · {entry.reason}
+                  </span>
+                )}
+              </li>
+            ))}
+          </ol>
+        </div>
+      )}
+    </div>
+  );
+}
 type Props = {
   doc: Topology;
+  topologyRevision?: number;
   states?: MemberState[];
   workQueues?: WorkQueueSummary[];
   queueLimits?: QueueLimit[];
@@ -136,6 +365,7 @@ type Props = {
 };
 export function TopologyPicture({
   doc,
+  topologyRevision,
   states = [],
   workQueues = [],
   queueLimits = [],
@@ -147,31 +377,35 @@ export function TopologyPicture({
   const [selected, select] = useState("");
   const [selectedLink, selectLink] = useState("");
   const [selectedQueue, selectQueue] = useState("");
+  const [selectedItemId, selectItem] = useState("");
   const state = new Map(states.map((p) => [p.id, p]));
   const queueMap = new Map(workQueues.map((q) => [q.queue, q]));
   const p = doc.participants.find((p) => p.id === selected);
   const detail = doc.threads.find((l) => l.id === selectedLink);
-  const queueSummary = selectedQueue ? queueMap.get(selectedQueue) : undefined;
-  const queueConfig = selectedQueue
-    ? doc.load_balancing?.find((lb) => lb.queue === selectedQueue)
-    : undefined;
-  const queueLimit = selectedQueue
+  const resolvedQueue = resolveSelectedQueue(selectedQueue, doc, workQueues);
+  const queueSummary = resolvedQueue?.summary;
+  const queueConfig = resolvedQueue?.config;
+  const queueLimit = resolvedQueue
     ? queueLimits.find((limit) => limit.queue === selectedQueue)
     : undefined;
+  const expandedItem = resolveSelectedItem(selectedItemId, queueSummary);
   const choose = (id: string) => {
     select(id);
     selectLink("");
     selectQueue("");
+    selectItem("");
   };
   const link = (id: string) => {
     selectLink(id);
     select("");
     selectQueue("");
+    selectItem("");
   };
   const chooseQueue = (queue: string) => {
     selectQueue((prev) => (prev === queue ? "" : queue));
     select("");
     selectLink("");
+    selectItem("");
   };
   const threadList = (id: string) =>
     doc.threads.filter((l) => l.participants.includes(id));
@@ -240,30 +474,7 @@ export function TopologyPicture({
                 {t("topOpenThread")}
               </a>
             )}{" "}
-            <small>
-              {(["ask", "pass"] as const)
-                .flatMap((k) =>
-                  l[k].map((pair) => {
-                    const back = k === "pass" ? backFor(l, pair) : undefined;
-                    const direction =
-                      t(k === "ask" ? "topAsk" : "topPass") +
-                      " " +
-                      pair.join(" → ");
-                    if (!back) return direction;
-                    const rounds =
-                      back.rounds == null
-                        ? t("topUnbounded")
-                        : `×${back.rounds}`;
-                    const control = t(
-                      effectiveControl(back) === "fixed"
-                        ? "topFixed"
-                        : "topBreakContinue",
-                    );
-                    return `${direction} (${t("topBackPass")} · ${rounds} · ${control})`;
-                  }),
-                )
-                .join(" · ")}
-            </small>
+            <small>{formatThreadTraffic(l, t)}</small>
           </li>
         ))}
       </ul>
@@ -298,7 +509,7 @@ export function TopologyPicture({
           )}
         </section>
       )}
-      {selectedQueue && (
+      {resolvedQueue && (
         <section
           aria-label={t("workQueue") + " · " + selectedQueue}
           className="space-y-2 rounded border p-3 text-sm"
@@ -312,7 +523,7 @@ export function TopologyPicture({
             <button
               type="button"
               className="rounded border px-2 py-0.5 text-xs"
-              onClick={() => selectQueue("")}
+              onClick={() => chooseQueue("")}
             >
               {t("close")}
             </button>
@@ -336,11 +547,20 @@ export function TopologyPicture({
             <p className="text-xs">
               {t("wqCompleted")} {queueSummary.completed}/{queueSummary.total} ·{" "}
               {t("wqRunning")} {queueSummary.running} · {t("pending")}{" "}
-              {queueSummary.pending} · {t("wqFailed")} {queueSummary.failed} ·{" "}
-              {t("wqConcurrency")} {queueSummary.current_concurrency}
+              {queueSummary.pending} · {t("wqFailed")} {queueSummary.failed}
+              {queueSummary.fold_conflicts > 0 &&
+                ` · ${t("wqFoldConflicts")} ${queueSummary.fold_conflicts}`}
+              {queueSummary.cancelled > 0 &&
+                ` · ${t("wqCancelled")} ${queueSummary.cancelled}`}{" "}
+              · {t("wqConcurrency")} {queueSummary.current_concurrency}
               {queueSummary.max_concurrency != null
                 ? `/${queueSummary.max_concurrency}`
                 : ""}
+            </p>
+          )}
+          {queueSummary?.capacity_waiting && (
+            <p className="text-xs text-destructive" role="status">
+              {t("wqCapacityWaiting")}
             </p>
           )}
           {queueSummary?.circuit_broken && (
@@ -367,42 +587,83 @@ export function TopologyPicture({
             <p className="text-xs text-muted-foreground">{t("wqNoItems")}</p>
           ) : (
             <ul aria-label={t("wqItems")} className="divide-y rounded border">
-              {queueSummary.items.map((item) => (
-                <li key={item.item_id} className="space-y-1 p-2 text-xs">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <strong className="font-mono">{item.item_id}</strong>
-                    <span>
-                      {t("wqWave")}: {item.wave}
-                    </span>
-                    <span className="rounded border px-1 py-0.5">
-                      {t("wqStatus_" + item.status)}
-                    </span>
-                    <code className="text-muted-foreground">
-                      {item.output_dir}
-                    </code>
-                    {item.child_task_id && (
-                      <span className="font-mono text-muted-foreground">
-                        {item.child_task_id}
+              {queueSummary.items.map((item) => {
+                const isSelected = expandedItem?.item_id === item.item_id;
+                return (
+                  <li key={item.item_id} className="space-y-1 p-2 text-xs">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <strong className="font-mono">{item.item_id}</strong>
+                      <span>
+                        {t("wqWave")}:{" "}
+                        {formatWaveLabel(item.wave, item.wave_name)}
                       </span>
+                      <span className="rounded border px-1 py-0.5">
+                        {t("wqStatus_" + item.status)}
+                      </span>
+                      {item.attempts != null && (
+                        <span>
+                          {t("wqAttempts")}: {item.attempts}
+                        </span>
+                      )}
+                      {item.revision != null && (
+                        <span>
+                          {t("wqRevision")} {item.revision}
+                          {topologyRevision != null &&
+                            item.revision !== topologyRevision &&
+                            ` (${t("wqPinnedRevision")})`}
+                        </span>
+                      )}
+                      <code className="text-muted-foreground">
+                        {item.output_dir}
+                      </code>
+                      {item.child_task_id && (
+                        <span className="font-mono text-muted-foreground">
+                          {item.child_task_id}
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        className="ml-auto rounded border px-1.5 py-0.5 text-[11px] hover:border-primary"
+                        aria-expanded={isSelected}
+                        aria-label={`${item.item_id} ${t(isSelected ? "wqCollapseItem" : "wqExpandItem")}`}
+                        onClick={() =>
+                          selectItem((prev) =>
+                            prev === item.item_id ? "" : item.item_id,
+                          )
+                        }
+                      >
+                        {t(isSelected ? "wqCollapseItem" : "wqExpandItem")}
+                      </button>
+                    </div>
+                    {item.wait_reason && (
+                      <p className="text-muted-foreground">
+                        {t("wqWaitReason")}: {item.wait_reason}
+                      </p>
                     )}
-                  </div>
-                  {item.summary && <p>{item.summary}</p>}
-                  {item.error && (
-                    <p className="text-destructive">{item.error}</p>
-                  )}
-                  {item.acp && (
-                    <p className="text-muted-foreground">
-                      {t("wqExchangeId")}: {item.acp.exchange_id} (
-                      {item.acp.harness})
-                      {item.acp.findings_ref &&
-                        ` · ${t("wqFindingsRef")}: ${item.acp.findings_ref}`}
-                      {item.acp.saved_files &&
-                        item.acp.saved_files.length > 0 &&
-                        ` · ${item.acp.saved_files.map((f) => f.path).join(", ")}`}
-                    </p>
-                  )}
-                </li>
-              ))}
+                    {item.summary && <p>{item.summary}</p>}
+                    {item.error && (
+                      <p className="text-destructive">{item.error}</p>
+                    )}
+                    {item.acp && (
+                      <p className="text-muted-foreground">
+                        {t("wqExchangeId")}: {item.acp.exchange_id} (
+                        {item.acp.harness})
+                        {item.acp.findings_ref &&
+                          ` · ${t("wqFindingsRef")}: ${item.acp.findings_ref}`}
+                        {item.acp.saved_files &&
+                          item.acp.saved_files.length > 0 &&
+                          ` · ${item.acp.saved_files.map((f) => f.path).join(", ")}`}
+                      </p>
+                    )}
+                    {expandedItem && expandedItem.item_id === item.item_id && (
+                      <WorkQueueItemDetails
+                        item={expandedItem}
+                        topologyRevision={topologyRevision}
+                      />
+                    )}
+                  </li>
+                );
+              })}
             </ul>
           )}
         </section>
@@ -449,15 +710,21 @@ export function TopologyFrame({
         </p>
       )}
       {snapshot.topology && (
-        <TopologyPicture
-          doc={snapshot.topology.document}
-          states={snapshot.participants}
-          workQueues={snapshot.work_queues}
-          queueLimits={snapshot.queue_limits}
-          threadIds={snapshot.thread_ids}
-          changed={changed}
-          laneHistory={laneHistory}
-        />
+        <>
+          <p className="text-xs text-muted-foreground">
+            {t("wqRevision")}: {snapshot.topology.revision}
+          </p>
+          <TopologyPicture
+            doc={snapshot.topology.document}
+            topologyRevision={snapshot.topology.revision}
+            states={snapshot.participants}
+            workQueues={snapshot.work_queues}
+            queueLimits={snapshot.queue_limits}
+            threadIds={snapshot.thread_ids}
+            changed={changed}
+            laneHistory={laneHistory}
+          />
+        </>
       )}
     </>
   );

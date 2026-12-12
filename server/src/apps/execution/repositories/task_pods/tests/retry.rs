@@ -86,6 +86,51 @@ impl RetryFixture {
 		tx.commit().await.unwrap();
 		self.store.task(&self.scope, task.id).await.unwrap()
 	}
+
+	async fn complete(&self, task: &Task) -> String {
+		let key = format!("complete-{}", task.id);
+		let mut verdict = None;
+		let mut publication = crate::apps::execution::repositories::store::Publication::default();
+		if let Some(goal) = &task.goal {
+			let run_id = Uuid::new_v4();
+			let judgment = aidash_domain::goal::Judgment {
+				verdict: aidash_domain::goal::Verdict::Met,
+				reason: "Goal met".into(),
+			};
+			let record = aidash_domain::goal::VerdictRecord {
+				run_id,
+				response_epoch: 1,
+				goal: goal.clone(),
+				judgment: judgment.clone(),
+				model: None,
+				cost_nanocredits: None,
+				judged_at: Utc::now(),
+			};
+			let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
+			crate::apps::workspaces::repositories::goals::record(&mut *tx, task.id, &record)
+				.await
+				.unwrap();
+			tx.commit().await.unwrap();
+			verdict = Some(judgment);
+			publication =
+				crate::apps::execution::repositories::store::Publication::by(run_id, false);
+		}
+		self.store
+			.complete_from_run(
+				&self.scope,
+				task.id,
+				"alice",
+				&key,
+				&aidash_domain::deliverable::Completion::new(task.id, &key, "done".into(), verdict),
+				publication,
+				None,
+				&[],
+			)
+			.await
+			.unwrap()
+			.1
+			.text
+	}
 }
 
 #[rstest::rstest]
@@ -257,4 +302,397 @@ async fn a_retry_without_a_surviving_layer_says_so(#[future] database: DatabaseF
 	.unwrap();
 	assert!(files.is_empty());
 	tx.commit().await.unwrap();
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_host_owned_item_pins_its_input_for_later_participants(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let f = RetryFixture::new(&db).await;
+	let space = f.thread.scratch_space_id;
+	let feeder = f.task(None, None, "RUNNING").await;
+	let item = f.task(None, None, "RUNNING").await;
+	let reader = f.task(Some(item.id), None, "RUNNING").await;
+	let reviewer = f.task(Some(item.id), None, "RUNNING").await;
+	let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
+	let lower = base(&f.store, &mut tx, "acme", space).await.unwrap();
+	let initial_digest = store_blob(&f.store, &mut tx, b"initial input").await;
+	let initial = bases::version(
+		&f.store,
+		&mut tx,
+		"acme",
+		space,
+		&SpaceBaseManifest::new(BTreeMap::from([("input.txt".into(), initial_digest)])).unwrap(),
+		false,
+	)
+	.await
+	.unwrap();
+	let mut source = new_layer(
+		Uuid::new_v4(),
+		"acme",
+		space,
+		feeder.id,
+		lower.id,
+		&lower,
+		None,
+		0,
+	);
+	source.retained_version_id = Some(initial.id);
+	TaskLayer::objects()
+		.insert_with_executor(&mut *tx, &source)
+		.await
+		.unwrap();
+	record_layer_source(&mut tx, "acme", item.id, feeder.id)
+		.await
+		.unwrap();
+	let (first_ancestor, first, _, _) =
+		fold::child_base(&f.store, &mut tx, "acme", space, reader.id, lower.clone())
+			.await
+			.unwrap();
+	assert_eq!(first.id, initial.id);
+	assert_eq!(first_ancestor, lower.id);
+	let newer_digest = store_blob(&f.store, &mut tx, b"updated input").await;
+	let newer = bases::version(
+		&f.store,
+		&mut tx,
+		"acme",
+		space,
+		&SpaceBaseManifest::new(BTreeMap::from([("input.txt".into(), newer_digest)])).unwrap(),
+		false,
+	)
+	.await
+	.unwrap();
+	assert_ne!(newer.id, first.id);
+	source.retained_version_id = Some(newer.id);
+	TaskLayer::objects()
+		.save_with_executor(&mut *tx, &source)
+		.await
+		.unwrap();
+	let (second_ancestor, second, _, _) =
+		fold::child_base(&f.store, &mut tx, "acme", space, reviewer.id, newer)
+			.await
+			.unwrap();
+	assert_eq!(first.id, second.id);
+	assert_eq!(first_ancestor, second_ancestor);
+	tx.commit().await.unwrap();
+}
+
+async fn store_blob(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	bytes: &[u8],
+) -> Digest {
+	let digest = Digest::from_bytes(sha2::Sha256::digest(bytes).into());
+	bases::store_content(
+		store,
+		tx,
+		"acme",
+		digest,
+		bytes.len() as u64,
+		Box::pin(std::io::Cursor::new(bytes.to_vec())),
+	)
+	.await
+	.unwrap();
+	digest
+}
+
+async fn store_inherited_layout(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	space: Uuid,
+) -> SpaceBaseVersion {
+	let layout = serde_json::to_vec(&json!({
+		"work/link": {
+			"kind": "symlink",
+			"symlink": "target.txt",
+			"uid": 0,
+			"gid": 0,
+			"mtime": 0
+		}
+	}))
+	.unwrap();
+	let layout_digest = store_blob(store, tx, &layout).await;
+	bases::version(
+		store,
+		tx,
+		"acme",
+		space,
+		&SpaceBaseManifest::new(BTreeMap::from([("layout.json".into(), layout_digest)])).unwrap(),
+		false,
+	)
+	.await
+	.unwrap()
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn released_item_participant_retry_recovers_predecessor_tree_and_inherited(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let f = RetryFixture::new(&db).await;
+	let space = f.thread.scratch_space_id;
+	let item = f.task(None, None, "RUNNING").await;
+	let first = f.task(Some(item.id), None, "COMPLETED").await;
+	let second = f.task(Some(item.id), None, "RUNNING").await;
+
+	let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
+	let lower = base(&f.store, &mut tx, "acme", space).await.unwrap();
+	let notes_digest = store_blob(&f.store, &mut tx, b"attempt one notes").await;
+	let saved_tree = bases::version(
+		&f.store,
+		&mut tx,
+		"acme",
+		space,
+		&SpaceBaseManifest::new(BTreeMap::from([("notes.txt".into(), notes_digest)])).unwrap(),
+		false,
+	)
+	.await
+	.unwrap();
+	let inherited = store_inherited_layout(&f.store, &mut tx, space).await;
+	let mut first_layer = new_layer(
+		Uuid::new_v4(),
+		"acme",
+		space,
+		first.id,
+		lower.id,
+		&lower,
+		Some(&inherited),
+		0,
+	);
+	first_layer.result_version_id = Some(saved_tree.id);
+	first_layer.released_at = Some(Utc::now());
+	TaskLayer::objects()
+		.insert_with_executor(&mut *tx, &first_layer)
+		.await
+		.unwrap();
+	assert!(!hand_over(&mut tx, first.id, second.id).await.unwrap());
+
+	let ancestor_id = lower.id;
+	let (ancestor, version, restored_inherited, notice) =
+		fold::child_base(&f.store, &mut tx, "acme", space, second.id, lower)
+			.await
+			.unwrap();
+	assert_eq!(ancestor, ancestor_id);
+	assert_eq!(
+		restored_inherited.as_ref().map(|v| v.id),
+		Some(inherited.id)
+	);
+	assert!(notice.is_some_and(|n| n.contains("saved tree")));
+	let files = fold::load_base(
+		&f.store,
+		"acme",
+		&version.digest,
+		version.manifest_bytes as u64,
+	)
+	.await
+	.unwrap();
+	assert_eq!(files.get("notes.txt"), Some(&notes_digest));
+	tx.commit().await.unwrap();
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn host_owned_item_preserves_inherited_layout_for_all_item_children(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let f = RetryFixture::new(&db).await;
+	let space = f.thread.scratch_space_id;
+	let feeder = f.task(None, None, "RUNNING").await;
+	let item = f.task(None, None, "RUNNING").await;
+	let reader = f.task(Some(item.id), None, "RUNNING").await;
+	let reviewer = f.task(Some(item.id), None, "RUNNING").await;
+
+	let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
+	let lower = base(&f.store, &mut tx, "acme", space).await.unwrap();
+	let page_digest = store_blob(&f.store, &mut tx, b"page 1").await;
+	let feeder_tree = bases::version(
+		&f.store,
+		&mut tx,
+		"acme",
+		space,
+		&SpaceBaseManifest::new(BTreeMap::from([("page1.txt".into(), page_digest)])).unwrap(),
+		false,
+	)
+	.await
+	.unwrap();
+	let inherited = store_inherited_layout(&f.store, &mut tx, space).await;
+	let mut feeder_layer = new_layer(
+		Uuid::new_v4(),
+		"acme",
+		space,
+		feeder.id,
+		lower.id,
+		&lower,
+		Some(&inherited),
+		0,
+	);
+	feeder_layer.retained_version_id = Some(feeder_tree.id);
+	feeder_layer.released_at = Some(Utc::now());
+	TaskLayer::objects()
+		.insert_with_executor(&mut *tx, &feeder_layer)
+		.await
+		.unwrap();
+	record_layer_source(&mut tx, "acme", item.id, feeder.id)
+		.await
+		.unwrap();
+
+	let (_, reader_base, reader_inherited, _) =
+		fold::child_base(&f.store, &mut tx, "acme", space, reader.id, lower.clone())
+			.await
+			.unwrap();
+	assert_eq!(reader_base.id, feeder_tree.id);
+	assert_eq!(reader_inherited.as_ref().map(|v| v.id), Some(inherited.id));
+
+	let (_, reviewer_base, reviewer_inherited, _) =
+		fold::child_base(&f.store, &mut tx, "acme", space, reviewer.id, lower)
+			.await
+			.unwrap();
+	assert_eq!(reviewer_base.id, feeder_tree.id);
+	assert_eq!(
+		reviewer_inherited.as_ref().map(|v| v.id),
+		Some(inherited.id)
+	);
+	tx.commit().await.unwrap();
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn item_modifying_unfolded_feeder_files_folds_without_false_conflict(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let f = RetryFixture::new(&db).await;
+	let space = f.thread.scratch_space_id;
+	let dir = format!("threads/{}", f.thread.id);
+	let shared_path = format!("{dir}/shared.txt");
+	let added_path = format!("{dir}/added.txt");
+	let removed_path = format!("{dir}/removed.txt");
+
+	let s0 = {
+		let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
+		let initial = base(&f.store, &mut tx, "acme", space).await.unwrap();
+		let orig_digest = store_blob(&f.store, &mut tx, b"line 1\nline 2\n").await;
+		let s0 = bases::replace(
+			&f.store,
+			&mut tx,
+			"acme",
+			space,
+			Some(initial),
+			&SpaceBaseManifest::new(BTreeMap::from([(shared_path.clone(), orig_digest)])).unwrap(),
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+		s0
+	};
+
+	let feeder = f.task(None, None, "RUNNING").await;
+	let item = f.task(None, None, "RUNNING").await;
+	let reader = f.task(Some(item.id), None, "RUNNING").await;
+
+	let (feeder_tree, reader_result) = {
+		let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
+		let feeder_shared = store_blob(&f.store, &mut tx, b"line 1\nfeeder edit\n").await;
+		let feeder_added = store_blob(&f.store, &mut tx, b"created by feeder\n").await;
+		let feeder_removed = store_blob(&f.store, &mut tx, b"temporary feeder file\n").await;
+		let feeder_tree = bases::version(
+			&f.store,
+			&mut tx,
+			"acme",
+			space,
+			&SpaceBaseManifest::new(BTreeMap::from([
+				(shared_path.clone(), feeder_shared),
+				(added_path.clone(), feeder_added),
+				(removed_path.clone(), feeder_removed),
+			]))
+			.unwrap(),
+			false,
+		)
+		.await
+		.unwrap();
+
+		let mut feeder_layer = new_layer(
+			Uuid::new_v4(),
+			"acme",
+			space,
+			feeder.id,
+			s0.id,
+			&s0,
+			None,
+			0,
+		);
+		feeder_layer.retained_version_id = Some(feeder_tree.id);
+		feeder_layer.released_at = Some(Utc::now());
+		TaskLayer::objects()
+			.insert_with_executor(&mut *tx, &feeder_layer)
+			.await
+			.unwrap();
+		record_layer_source(&mut tx, "acme", item.id, feeder.id)
+			.await
+			.unwrap();
+
+		let (_, pinned_base, _, _) =
+			fold::child_base(&f.store, &mut tx, "acme", space, reader.id, s0.clone())
+				.await
+				.unwrap();
+		assert_eq!(pinned_base.id, feeder_tree.id);
+
+		let reader_shared = store_blob(&f.store, &mut tx, b"line 1\nreader edit\n").await;
+		let reader_added = store_blob(&f.store, &mut tx, b"edited by reader\n").await;
+		let reader_result = bases::version(
+			&f.store,
+			&mut tx,
+			"acme",
+			space,
+			&SpaceBaseManifest::new(BTreeMap::from([
+				(shared_path.clone(), reader_shared),
+				(added_path.clone(), reader_added),
+			]))
+			.unwrap(),
+			false,
+		)
+		.await
+		.unwrap();
+		let mut reader_layer = new_layer(
+			Uuid::new_v4(),
+			"acme",
+			space,
+			reader.id,
+			s0.id,
+			&pinned_base,
+			None,
+			0,
+		);
+		reader_layer.result_version_id = Some(reader_result.id);
+		TaskLayer::objects()
+			.insert_with_executor(&mut *tx, &reader_layer)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+		(feeder_tree, (reader_shared, reader_added))
+	};
+	let _ = feeder_tree;
+
+	f.complete(&reader).await;
+
+	let item_text = f.complete(&item).await;
+	assert!(!item_text.contains("Fold conflict"), "{item_text}");
+
+	let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
+	let current = base(&f.store, &mut tx, "acme", space).await.unwrap();
+	let files = fold::load_base(
+		&f.store,
+		"acme",
+		&current.digest,
+		current.manifest_bytes as u64,
+	)
+	.await
+	.unwrap();
+	assert_eq!(files.get(&shared_path), Some(&reader_result.0));
+	assert_eq!(files.get(&added_path), Some(&reader_result.1));
+	assert!(!files.contains_key(&removed_path));
 }

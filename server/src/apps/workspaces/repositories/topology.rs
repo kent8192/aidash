@@ -1,5 +1,9 @@
 //! Card reads share one authorization transaction with the Thread snapshot.
-use crate::{Error, Result, authorization::access::Access, database::native};
+use crate::{
+	Error, Result,
+	authorization::{access::Access, execution::conductor::work_queues::WorkQueueRuntime},
+	database::native,
+};
 use aidash_domain::{
 	RunControl, RunMetadata, RunPhase, Task, TaskModel, TaskStatus, ThreadSnapshot,
 };
@@ -291,12 +295,7 @@ struct TeamRuntime {
 	#[serde(default)]
 	node_tasks: BTreeMap<Uuid, String>,
 	#[serde(default)]
-	queues: BTreeMap<String, QueueSummaryState>,
-}
-
-#[derive(Deserialize)]
-struct QueueSummaryState {
-	state: aidash_domain::topology::work_queue::WorkQueueState,
+	queues: BTreeMap<String, WorkQueueRuntime>,
 }
 
 #[derive(Deserialize)]
@@ -680,8 +679,9 @@ pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> 
 			.runtime
 			.queues
 			.values()
-			.map(|q| q.state.summary())
+			.map(WorkQueueRuntime::summary)
 			.collect();
+		super::topology_history::filter_current_queues(access, &mut card.work_queues).await?;
 		card.thread_ids = Some(links);
 		card.topology = Some(TeamDocument {
 			revision: saved.revision,

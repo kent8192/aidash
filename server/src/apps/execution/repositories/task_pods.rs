@@ -71,7 +71,7 @@ pub(crate) async fn lock_generation(
 	Ok(())
 }
 
-async fn base(
+pub(super) async fn base(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
 	tenant: &str,
@@ -90,7 +90,7 @@ async fn base(
 	bases::install(store, tx, tenant, space, &SpaceBaseManifest::default()).await
 }
 
-fn to_binding(
+pub(super) fn to_binding(
 	pod: &TaskPod,
 	layer: &TaskLayer,
 	version: SpaceBaseVersion,
@@ -121,7 +121,7 @@ fn to_binding(
 	})
 }
 
-fn recorded_capacity(pod: &TaskPod) -> PodCapacity {
+pub(super) fn recorded_capacity(pod: &TaskPod) -> PodCapacity {
 	PodCapacity {
 		cpu_millis: pod.cpu_millis as u32,
 		memory_bytes: pod.memory_bytes as u64,
@@ -129,7 +129,7 @@ fn recorded_capacity(pod: &TaskPod) -> PodCapacity {
 	}
 }
 
-fn recorded_reservation(pod: &TaskPod) -> Option<TaskPodReservation> {
+pub(super) fn recorded_reservation(pod: &TaskPod) -> Option<TaskPodReservation> {
 	Some(TaskPodReservation {
 		start_cpu_millis: pod.start_cpu_millis? as u32,
 		start_memory_bytes: pod.start_memory_bytes? as u64,
@@ -148,7 +148,7 @@ fn reservation(pod: &TaskPod) -> PodCapacity {
 
 /// A lost Pod keeps its reservation for [`LOST_BUDGET_WINDOW`] unless the
 /// Runner confirmed it gone; a stopped Pod keeps only its storage (#1503 D15).
-fn occupies(pod: &TaskPod, now: DateTime<Utc>) -> bool {
+pub(super) fn occupies(pod: &TaskPod, now: DateTime<Utc>) -> bool {
 	match pod.state.as_str() {
 		"stopped" => false,
 		"lost" => pod.gone_at.is_none() && pod.last_active_at + LOST_BUDGET_WINDOW > now,
@@ -158,7 +158,7 @@ fn occupies(pod: &TaskPod, now: DateTime<Utc>) -> bool {
 
 /// What placed Pods count against the Space's budget. Storage is counted for
 /// every row, including stopped and lost ones that still hold a volume.
-fn occupied(pods: &[TaskPod], now: DateTime<Utc>) -> PodCapacity {
+pub(super) fn occupied(pods: &[TaskPod], now: DateTime<Utc>) -> PodCapacity {
 	let mut used = PodCapacity {
 		cpu_millis: 0,
 		memory_bytes: 0,
@@ -177,7 +177,7 @@ fn occupied(pods: &[TaskPod], now: DateTime<Utc>) -> PodCapacity {
 
 /// The budget a new placement asks for: the start reservation plus the storage
 /// its Task Layer needs.
-fn required(settings: &ExecutionPodSettings, storage_bytes: u64) -> PodCapacity {
+pub(super) fn required(settings: &ExecutionPodSettings, storage_bytes: u64) -> PodCapacity {
 	PodCapacity {
 		cpu_millis: settings.task_reservation.start_cpu_millis,
 		memory_bytes: settings.task_reservation.start_memory_bytes,
@@ -196,7 +196,11 @@ fn next_backoff(previous_ms: i64) -> i64 {
 	doubled.clamp(PLACEMENT_BACKOFF_START_MS, PLACEMENT_BACKOFF_MAX_MS)
 }
 
-async fn lock_space(tx: &mut dyn TransactionExecutor, tenant: &str, space: Uuid) -> Result<()> {
+pub(super) async fn lock_space(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	space: Uuid,
+) -> Result<()> {
 	use reinhardt::query::{
 		Expr, PostgresQueryBuilder, Query, QueryStatementBuilder as _, SimpleExpr,
 	};
@@ -216,7 +220,10 @@ async fn lock_space(tx: &mut dyn TransactionExecutor, tenant: &str, space: Uuid)
 /// Take the Space locks of every listed Pod in one global order (tenant, then
 /// Space). Paths that touch Pods of several Spaces in one transaction must call
 /// this before the first row lock so they cannot wait on each other in a cycle.
-async fn lock_pod_spaces(tx: &mut dyn TransactionExecutor, pods: &[TaskPod]) -> Result<()> {
+pub(super) async fn lock_pod_spaces(
+	tx: &mut dyn TransactionExecutor,
+	pods: &[TaskPod],
+) -> Result<()> {
 	let spaces: std::collections::BTreeSet<_> = pods
 		.iter()
 		.map(|p| (p.tenant.as_str(), p.scratch_space_id))
@@ -328,6 +335,7 @@ pub(crate) async fn hand_over(
 			.await
 			.map_err(DbError::from)?
 			.pop()
+			.filter(|l| l.discarded_at.is_none())
 		{
 			record_layer_source(tx, &layer.tenant, to, from).await?;
 		}
@@ -370,7 +378,9 @@ pub(crate) async fn hand_over(
 		.pop()
 		.ok_or_else(|| Error::Conflict("Task Layer missing".into()))?;
 	if layer.released_at.is_some() {
-		record_layer_source(tx, &layer.tenant, to, from).await?;
+		if layer.discarded_at.is_none() {
+			record_layer_source(tx, &layer.tenant, to, from).await?;
+		}
 		return Ok(false);
 	}
 	let mut notices: Vec<String> = layer
@@ -398,6 +408,12 @@ pub(crate) async fn hand_over(
 		.await
 		.map_err(DbError::from)?;
 	layer.task_id = to;
+	// Clear completion outputs from the predecessor Task so the reopened Task
+	// is not mistaken for an already-completed child during parent Fold.
+	layer.result_version_id = None;
+	layer.result_parked = None;
+	layer.completion_sequence = None;
+	layer.cleanup_receipt = None;
 	TaskLayer::objects()
 		.save_with_executor(&mut **tx, &layer)
 		.await
@@ -411,6 +427,7 @@ pub(crate) async fn hand_over(
 		.save_with_executor(&mut **tx, &pod)
 		.await
 		.map_err(DbError::from)?;
+	bases::collect_versions(&mut **tx, pod.scratch_space_id).await?;
 	Ok(true)
 }
 
@@ -437,8 +454,21 @@ pub(crate) async fn place(
 		}
 	}
 	let existing = pods.iter().find(|p| p.task_id == Some(task));
+	let mut existing_layer = if existing.is_none() {
+		TaskLayer::objects()
+			.filter(TaskLayer::field_tenant().eq(tenant.to_owned()))
+			.filter(TaskLayer::field_task_id().eq(task))
+			.select_for_update()
+			.all_with_executor(&mut **tx)
+			.await
+			.map_err(DbError::from)?
+			.pop()
+			.filter(|l| l.discarded_at.is_none() && l.scratch_space_id == space)
+	} else {
+		None
+	};
 	let size = settings.task_capacity.unwrap_or_default();
-	let pooled = pods.iter().find(|p| {
+	let pooled_candidate = pods.iter().find(|p| {
 		p.state == "pooled"
 			&& p.task_id.is_none()
 			&& p.image == settings.image
@@ -446,6 +476,11 @@ pub(crate) async fn place(
 			&& recorded_reservation(p) == Some(settings.task_reservation)
 			&& p.lease_expires_at.is_some_and(|d| d > now)
 	});
+	let pooled = if existing.is_none() && existing_layer.is_none() {
+		pooled_candidate
+	} else {
+		None
+	};
 	let budget = settings.capacity();
 	// An evicted Pod is not recreated until its capacity wait clears (#1503
 	// decision 10), and a Task whose Pods keep ending soon waits out a backoff
@@ -507,7 +542,7 @@ pub(crate) async fn place(
 				..first
 			};
 			if !budget.can_place(occupied(&pods, now), start) {
-				if let Some(mut spare) = pooled.cloned() {
+				if let Some(mut spare) = pooled_candidate.cloned() {
 					spare.state = "draining".into();
 					spare.lease_expires_at = None;
 					TaskPod::objects()
@@ -519,6 +554,16 @@ pub(crate) async fn place(
 			}
 		}
 	} else if pooled.is_none() && !budget.can_place(occupied(&pods, now), first) {
+		if existing_layer.is_some()
+			&& let Some(mut spare) = pooled_candidate.cloned()
+		{
+			spare.state = "draining".into();
+			spare.lease_expires_at = None;
+			TaskPod::objects()
+				.save_with_executor(&mut **tx, &spare)
+				.await
+				.map_err(DbError::from)?;
+		}
 		return Ok(None);
 	}
 	if let Some(id) = existing.and_then(|p| p.layer_id) {
@@ -536,6 +581,7 @@ pub(crate) async fn place(
 		}
 	}
 	let prior = existing.or(pooled);
+	let resuming_released = prior.is_none() && existing_layer.is_some();
 	let layer = if let Some(id) = prior.and_then(|p| p.layer_id) {
 		TaskLayer::objects()
 			.filter(TaskLayer::field_id().eq(id))
@@ -545,6 +591,15 @@ pub(crate) async fn place(
 			.map_err(DbError::from)?
 			.pop()
 			.ok_or_else(|| Error::Conflict("Task Layer missing".into()))?
+	} else if let Some(mut l) = existing_layer.take() {
+		l.released_at = None;
+		l.last_active_at = now;
+		l.storage_bytes = size.storage_bytes as i64;
+		TaskLayer::objects()
+			.save_with_executor(&mut **tx, &l)
+			.await
+			.map_err(DbError::from)?;
+		l
 	} else {
 		let version = base(store, tx, tenant, space).await?;
 		let (space_ancestor_id, version, inherited, retry_notice) =
@@ -575,9 +630,14 @@ pub(crate) async fn place(
 			.map_err(DbError::from)?;
 		l
 	};
+	let pod_id = if resuming_released {
+		Uuid::new_v4()
+	} else {
+		layer.id
+	};
 	let mut p = prior.cloned().unwrap_or_else(|| {
 		TaskPod::build()
-			.id(layer.id)
+			.id(pod_id)
 			.tenant(tenant.to_owned())
 			.scratch_space_id(space)
 			.task_id(Some(task))
@@ -667,7 +727,7 @@ pub(super) async fn retire_provisioning(
 	Ok(())
 }
 
-async fn end_incarnation(
+pub(super) async fn end_incarnation(
 	tx: &mut dyn TransactionExecutor,
 	pod: &mut TaskPod,
 	state: &str,
@@ -1139,7 +1199,7 @@ async fn lookup(
 	Ok(placements)
 }
 
-async fn pinned_placement(
+pub(super) async fn pinned_placement(
 	tx: &mut dyn TransactionExecutor,
 	pod: &TaskPod,
 ) -> Result<TaskPlacement> {
@@ -1185,6 +1245,7 @@ mod snapshot;
 pub(crate) mod stint;
 pub(crate) mod unsaved;
 pub(crate) mod view;
+pub(crate) mod wait_release;
 pub(crate) mod waits;
 
 pub(crate) mod checkpoints;

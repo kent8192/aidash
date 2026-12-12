@@ -147,20 +147,16 @@ impl Authorization {
 					));
 				}
 				require_live_subject(tx, &snapshot, subject).await?;
-				let issue = async |owner: &mut dyn TransactionExecutor| {
-					AuthorizationCredential::issue(
-						owner,
-						tenant,
-						subject,
-						digest(&token),
-						lifetime,
-						actor,
-						None,
-					)
-					.await
+				let issuance = credential_cells::Issuance {
+					tenant,
+					subject,
+					token_hash: digest(&token),
+					lifetime,
+					actor,
+					mapping: None,
 				};
 				let Some(host) = host else {
-					return issue(tx).await;
+					return issuance.issue(tx).await;
 				};
 				if snapshot.bundle.subjects[subject].kind
 					!= aidash_domain::policy::SubjectKind::User
@@ -174,15 +170,14 @@ impl Authorization {
 					.await?;
 					credentials::validate_tenant_lifetime(lifetime, maximum)?;
 				}
-				credential_cells::issue_on_owner(
-					&host.layout,
-					tx,
-					&snapshot,
-					subject,
-					async |cell: &str| host.connect(cell).await,
-					issue,
-				)
-				.await
+				issuance
+					.on_owner(
+						&host.layout,
+						tx,
+						&snapshot,
+						credential_cells::Connection::Host(host),
+					)
+					.await
 			})
 			.await?;
 		Ok(IssuedCredential { credential, token })

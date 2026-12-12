@@ -1144,6 +1144,21 @@ impl WorkerAuthority {
 				output.remove("wait_seconds");
 			}
 		}
+		if participant && matches!(op, "pass" | "work_return") {
+			// The tool receipt is already committed. Recovery must never turn a
+			// successful transfer into a retry of the originating operation.
+			let scope = lease.tenancy()?;
+			drop(lease);
+			if let Err(error) = Box::pin(work_queues::dispatch_pending_for_thread(
+				f,
+				&scope,
+				run.thread_id,
+			))
+			.await
+			{
+				tracing::warn!(task = %run.task_id, %error, "Work Queue settlement deferred until the next evaluation");
+			}
+		}
 		Ok(output)
 	}
 }

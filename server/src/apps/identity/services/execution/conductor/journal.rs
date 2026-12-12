@@ -50,6 +50,26 @@ pub(crate) async fn read(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Resu
 	};
 	let mut runtime = teams::Runtime {
 		work: state.work.clone(),
+		draining_members: state
+			.draining
+			.iter()
+			.map(|(id, (m, b))| {
+				(
+					id.clone(),
+					teams::Member {
+						task: m.task,
+						run: m.run,
+						pending: m.pending.clone(),
+						agent: b.agent.clone(),
+						allowance: b.allowance.clone(),
+						model: b.model.clone(),
+						role_prompt: b.role_prompt.clone(),
+						returned: m.returned,
+						receives_node_inputs: m.receives_node_inputs,
+					},
+				)
+			})
+			.collect(),
 		node_tasks: state.node_tasks.clone(),
 		pending_nodes: state.pending_nodes.clone(),
 		links: applied.links.clone(),
@@ -99,6 +119,8 @@ pub(crate) async fn read(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Resu
 			work_queues::WorkQueueRuntime {
 				state: q.state.clone(),
 				waiter: q.waiter.clone(),
+				wave_waiters: q.wave_waiters.clone(),
+				executions: q.executions.clone(),
 				slot,
 				last_evaluated_at: q.last_evaluated_at,
 				capacity_waiting: q.capacity_waiting,
@@ -117,7 +139,115 @@ pub(crate) async fn read(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Resu
 	}))
 }
 
+fn changed<T: Serialize>(current: &T, before: &T) -> Result<bool> {
+	Ok(serde_json::to_value(current)? != serde_json::to_value(before)?)
+}
+
+fn changed_rows<T: Serialize + Clone>(
+	current: &BTreeMap<String, T>,
+	before: &BTreeMap<String, T>,
+) -> Result<BTreeMap<String, T>> {
+	let mut rows = BTreeMap::new();
+	for (key, value) in current {
+		if let Some(old) = before.get(key)
+			&& !changed(value, old)?
+		{
+			continue;
+		}
+		rows.insert(key.clone(), value.clone());
+	}
+	Ok(rows)
+}
+
 impl Saved {
+	fn item_progress(&self) -> Result<Option<journal::ItemProgress>> {
+		let mut queues = BTreeMap::new();
+		for (name, q) in &self.runtime.queues {
+			let old = self.state.queues.get(name).ok_or_else(|| {
+				Error::Conflict("Work Queue is no longer in this Topology".into())
+			})?;
+			let mut current = journal::Queue {
+				state: q.state.clone(),
+				waiter: q.waiter.clone(),
+				capacity_waiting: q.capacity_waiting,
+				last_evaluated_at: q.last_evaluated_at,
+				settled_trees: q.settled_trees.clone(),
+				wave_waiters: q.wave_waiters.clone(),
+				executions: q.executions.clone(),
+			};
+			if changed(&current, old)? {
+				current.state.items = changed_rows(&q.state.items, &old.state.items)?;
+				current.executions = changed_rows(&q.executions, &old.executions)?;
+				queues.insert(name.clone(), current);
+			}
+		}
+		let draining = self
+			.runtime
+			.draining_members
+			.iter()
+			.map(|(id, m)| {
+				(
+					id.clone(),
+					(
+						journal::Member {
+							task: m.task,
+							run: m.run,
+							returned: m.returned,
+							pending: m.pending.clone(),
+							receives_node_inputs: m.receives_node_inputs,
+							stopped: false,
+						},
+						journal::ParticipantBinding {
+							agent: m.agent.clone(),
+							allowance: m.allowance.clone(),
+							model: m.model.clone(),
+							role_prompt: m.role_prompt.clone(),
+						},
+					),
+				)
+			})
+			.collect();
+		let draining = changed(&draining, &self.state.draining)?.then_some(draining);
+		let work =
+			changed(&self.runtime.work, &self.state.work)?.then(|| self.runtime.work.clone());
+		if queues.is_empty() && work.is_none() && draining.is_none() {
+			return Ok(None);
+		}
+		Ok(Some(journal::ItemProgress {
+			revision: self.state.revision,
+			queues,
+			draining,
+			work,
+		}))
+	}
+
+	/// Commit the item transition and its access-filtered Replay projection on
+	/// the same transaction and sequence as the participating Task changes.
+	pub(super) async fn persist_in(
+		&mut self,
+		tx: &mut dyn TransactionExecutor,
+		card: Uuid,
+	) -> Result<()> {
+		if self.stream.as_ref().is_none_or(|s| s.subnode != card) {
+			return Err(Error::Internal(
+				"Missing or mismatched Subnode stream".into(),
+			));
+		}
+		if let Some(progress) = self.item_progress()? {
+			let key = format!("items:{}:{}", self.state.sequence, Uuid::new_v4());
+			self.change(tx, Change::ItemsAdvanced(Box::new(progress)), key)
+				.await?;
+		}
+		let summaries = self
+			.runtime
+			.queues
+			.values()
+			.map(work_queues::WorkQueueRuntime::summary)
+			.collect();
+		crate::apps::workspaces::repositories::topology_history::record_queues(tx, card, summaries)
+			.await
+	}
+
 	pub(super) fn cause(&self) -> Option<(i64, &str, Uuid)> {
 		self.cause_at(self.state.sequence)
 	}
@@ -158,10 +288,15 @@ impl Saved {
 			.await?
 		{
 			Append::Written(event, notices) => {
+				let previous_work = self.state.work.clone();
 				self.state
 					.apply(&event)
 					.map_err(|why| Error::Internal(format!("Invalid committed change: {why:?}")))?;
-				self.runtime.work = self.state.work.clone();
+				// A wake, cost or Run binding can be interleaved with item routing.
+				// Only transitions that actually changed shared work may refresh it.
+				if changed(&self.state.work, &previous_work)? {
+					self.runtime.work = self.state.work.clone();
+				}
 				if matches!(
 					event.change,
 					Change::NodeDelivery { .. }

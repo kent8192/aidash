@@ -623,6 +623,16 @@ impl Builtin {
 		) {
 			return Err(Error::Forbidden);
 		}
+		// Never turn an explicitly invalid reply address into an implicit reply.
+		if self.name == "work_return"
+			&& input["request_id"]
+				.as_str()
+				.is_some_and(|id| id.trim().is_empty())
+		{
+			return Err(Error::Invalid(
+				"request_id must identify an open request".into(),
+			));
+		}
 		let schema = conductor::invocation_schema(self, ctx.run);
 		arguments::omit_optional_placeholders(schema, &mut input);
 		validate_arguments(schema, &input)?;

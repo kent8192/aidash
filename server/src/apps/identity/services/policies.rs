@@ -2285,18 +2285,13 @@ impl PolicyAdministration {
 					.issue(
 						&mut **access.tx,
 						&access.snapshot,
-						&input.subject,
-						async |owner| {
-							AuthorizationCredential::issue(
-								owner,
-								&tenant,
-								&input.subject,
-								crate::authorization::identity::digest(&token),
-								input.expires_in_seconds,
-								&format!("subject:{}", identity.subject),
-								None,
-							)
-							.await
+						super::credential_cells::Issuance {
+							tenant: &tenant,
+							subject: &input.subject,
+							token_hash: crate::authorization::identity::digest(&token),
+							lifetime: input.expires_in_seconds,
+							actor: &format!("subject:{}", identity.subject),
+							mapping: None,
 						},
 					)
 					.await?;

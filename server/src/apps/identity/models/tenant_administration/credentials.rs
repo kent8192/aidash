@@ -3,7 +3,7 @@
 use super::{TenantAdministrator, rules};
 use crate::apps::identity::models::{AuthorizationCredential, DashboardMapping};
 use crate::apps::identity::serializers::identity::{Credential, IssuedCredential};
-use crate::apps::identity::services::credential_cells::Routes;
+use crate::apps::identity::services::credential_cells::{Issuance, Routes};
 use crate::authorization::Snapshot;
 use crate::{Error, Result};
 use aidash_domain::identity::credentials;
@@ -207,18 +207,18 @@ impl TenantAdministrator {
 					));
 				}
 				routes
-					.issue(tx, &snapshot, subject, async |owner| {
-						AuthorizationCredential::issue(
-							owner,
-							self.tenant(),
+					.issue(
+						tx,
+						&snapshot,
+						Issuance {
+							tenant: self.tenant(),
 							subject,
-							crate::authorization::identity::digest(&token),
+							token_hash: crate::authorization::identity::digest(&token),
 							lifetime,
-							&self.revision_actor(),
-							own.then_some(self.mapping_id),
-						)
-						.await
-					})
+							actor: &self.revision_actor(),
+							mapping: own.then_some(self.mapping_id),
+						},
+					)
 					.await
 			})
 			.await?;

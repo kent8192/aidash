@@ -103,6 +103,8 @@ pub enum Route {
 	},
 	Answered {
 		from: String,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		request_id: Option<String>,
 		node_task: Option<Uuid>,
 		text: String,
 	},
@@ -176,6 +178,9 @@ pub enum Stop {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Change {
+	/// A host transaction can advance several items together (fan-out, cancellation,
+	/// or transfer between queues). All affected rows share one sequence.
+	ItemsAdvanced(Box<ItemProgress>),
 	MemberTaskEnded {
 		participant: String,
 		task: Uuid,
@@ -307,7 +312,20 @@ pub enum Refusal {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ItemProgress {
+	pub revision: u64,
+	/// Queue metadata with just the changed rows and executions.
+	pub queues: BTreeMap<String, Queue>,
+	pub work: Option<Work>,
+	pub draining: Option<BTreeMap<String, (Member, ParticipantBinding)>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Queue {
+	#[serde(default)]
+	pub executions: BTreeMap<String, execution::ItemExecution>,
+	#[serde(default)]
+	pub wave_waiters: BTreeMap<String, Option<String>>,
 	pub state: WorkQueueState,
 	pub waiter: Option<String>,
 	pub capacity_waiting: bool,
@@ -323,6 +341,8 @@ pub struct State {
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
 	pub playbook_instructions: BTreeMap<String, String>,
 	pub members: BTreeMap<String, Member>,
+	#[serde(default)]
+	pub draining: BTreeMap<String, (Member, ParticipantBinding)>,
 	pub queues: BTreeMap<String, Queue>,
 	pub work: Work,
 	pub stopped: Option<String>,
@@ -587,6 +607,7 @@ impl State {
 			}
 			_ if self.stopped.is_some() => return Err(Refusal::Stopped),
 			TopologyApplied(applied) => self.replace(applied, now)?,
+			ItemsAdvanced(progress) => self.advance_items(progress, now)?,
 			PlaybookInstructions { instructions } => {
 				let document = self.document()?;
 				if instructions

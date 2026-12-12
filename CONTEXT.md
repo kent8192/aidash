@@ -1236,9 +1236,33 @@ _Avoid_: team type, archetype
 A pass pair declared as closing an intended cycle in a Topology. Every cycle contains at least one. It may carry a number of rounds, the most times one piece of work can take it; without one the loop is unbounded. It is either fixed, taken with the holder's other passes until its rounds are used up, or break/continue, where the holder's Agent chooses on each pass to go round again or to leave. An unbounded Back Pass is always break/continue, and the Tenant's round limit stops it as an emergency stop.
 _Avoid_: back edge, loop (the whole cycle), ring
 
-**Work Queue** (ADR 0193, #1403):
-A named queue, bound by its `load_balancing` declaration to member Participants of a Topology, whose structured Task items run as independent child Tasks. Its entries, exits and upstream follow from the pass pairs that cross its members' boundary (ADR 0207). Its concurrency grows with healthy model responses and shrinks on congestion signals, never on how items turn out. Each item succeeds when its Goal is met, taken from the item's own Completion Criteria or else the queue's, and completed items Fold their Task Layers before a combined manifest returns. A stopped Subnode's queues close and dispatch nothing new.
+**Work Queue** (ADRs 0193, 0207 and 0209, #1403):
+A named queue of independent Work Queue Items bound to a set of Participants in a Topology. Passes across the boundary identify its upstream Participants, entries and exits. A stopped Subnode's queues close and dispatch nothing new.
 _Avoid_: Worker Pool, Batch, Job Queue
+
+**Work Queue Item** (ADR 0209):
+One unit of work that runs the queue's internal Topology independently. Its Threads, outstanding Asks, joins and Back Pass rounds belong to that item alone.
+_Avoid_: Participant, Run, wave
+
+**Item Task** (ADR 0209):
+The child Task responsible for one Work Queue Item and its combined result. Its Goal comes from the item's Completion Criteria or, when omitted, the queue's.
+_Avoid_: Participant Task, entry Participant
+
+**Participant Task** (ADR 0209):
+The Task of one Participant in a team. Within a Work Queue Item, it belongs to the Item Task and continues across repeated requests to that Participant.
+_Avoid_: Run, Item Task
+
+**Work Queue Wave** (ADR 0209):
+A group of Work Queue Items from one submission whose outcomes appear together in one manifest. Two waves can have the same display name and different submitters.
+_Avoid_: Batch, concurrency limit
+
+**Work Queue concurrency** (ADRs 0193 and 0209):
+The number of items running at the same time in one Work Queue. An item with several active Participants counts once.
+_Avoid_: Run count, Pod count
+
+**Deadlock** (ADRs 0177 and 0209):
+A cycle of waits in which each party needs another in the cycle to make progress and none can proceed. It can span items, shared Participants and Task Dependencies.
+_Avoid_: slow response, Back Pass, capacity wait
 
 **External Agent** (the ACP delegation ADR proposed in #1321, ADR 0193):
 A Registry-approved ACP harness definition (such as Claude Code, Codex, or Antigravity) that can serve directly as a Topology Participant or inside a Work Queue. Each run executes in an isolated ACP Pod using a snapshot of the requester's signed-in profile and respects subscription allowance waits.
@@ -1253,7 +1277,7 @@ A Participant of a Subnode that returns results to the Conductor.
 _Avoid_: leader, exitpoint
 
 **Ask** (from stage 2):
-To hand work to a neighbouring Participant and get its result back.
+To hand work to a neighbouring Participant and get its result back. Declaring an Ask gives the sender the choice to use it.
 _Avoid_: delegate (a Remote Grant, or a policy subject's delegation), call
 
 **Pass** (from stage 2):
@@ -1281,8 +1305,12 @@ One top-level Thread as the Kanban shows it, with a number that counts up within
 _Avoid_: ticket, approval card
 
 **Graph View** (#1271; from stage 1, its editor from stage 2):
-The picture of one top-level Thread's Conductor, Tasks and Task Dependencies, with each Task's Topology shown inside its region and live activity shown across the view. It opens inside a Card. People can propose changes to Tasks, their dependencies and their Topologies from this view.
+The view inside a Card that shows its Conductor, Tasks, Task Dependencies and live activity within each Task's Topology. People can inspect a Work Queue Item or propose changes to the Task Plan from this view.
 _Avoid_: mesh (its former Node-wide form), topology view, Federation graph, Agent relationship graph (the per-Agent view)
+
+**Replay** (ADRs 0175 and 0209):
+The history of a Card in Graph View, including the Topology and execution state of a selected Work Queue Item at a given point in time.
+_Avoid_: rerun, retry
 
 ### Reports
 

@@ -497,13 +497,31 @@ impl RunInput {
 		.await
 	}
 
-	/// A file publication may be read by its publisher and the Runs to which
-	/// it was delivered. The normal Thread and message policies still apply.
+	/// A file publication or team notice may be read by its publisher and the
+	/// Runs to which it was delivered. The normal Thread and message policies
+	/// still apply.
 	pub(crate) async fn exchange_visible(
 		tx: &mut dyn TransactionExecutor,
 		run: Uuid,
 		message: &MessageContract,
 	) -> Result<bool> {
+		let delivered = Query::select()
+			.expr(Expr::val(1))
+			.from("run_inputs")
+			.and_where(Expr::col(("run_inputs", "run_id")).eq(Expr::value(run)))
+			.and_where(Expr::col(("run_inputs", "message_id")).eq(Expr::value(message.id)))
+			.cond_where(
+				Condition::any()
+					.add(
+						Expr::col(("run_inputs", "idempotency_key"))
+							.like(format!("{CONFIRMED_PLAN_INPUT_PREFIX}%")),
+					)
+					.add(
+						Expr::col(("run_inputs", "idempotency_key"))
+							.like(format!("{TEAM_NOTICE_PREFIX}%")),
+					),
+			)
+			.to_owned();
 		let denied = Query::select()
 			.expr(Expr::val(true))
 			.from("messages")
@@ -512,20 +530,10 @@ impl RunInput {
 			.cond_where(
 				Condition::any()
 					.add(Expr::col("idempotency_key").like("team-file-source:%"))
-					.add(
-						Expr::col("idempotency_key")
-							.like(format!("{TEAM_NOTICE_PREFIX}%{TEAM_FILE_EXCHANGE_SUFFIX}")),
-					),
+					.add(Expr::col("idempotency_key").like("wq-file-source:%"))
+					.add(Expr::col("idempotency_key").like(format!("{TEAM_NOTICE_PREFIX}%"))),
 			)
-			.and_where(
-				Expr::exists(
-					Self::delivered_inputs(run)
-						.expr(Expr::val(1))
-						.and_where(Expr::col(("messages", "id")).eq(Expr::value(message.id)))
-						.to_owned(),
-				)
-				.not(),
-			)
+			.and_where(Expr::exists(delivered).not())
 			.to_string(PostgresQueryBuilder);
 		Ok(!crate::database::native::query_scalar::<bool>(&denied)
 			.scalar_optional(tx)

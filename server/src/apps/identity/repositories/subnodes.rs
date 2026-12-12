@@ -861,6 +861,152 @@ pub(crate) async fn require_admission(
 }
 
 impl Management<'_> {
+	/// Create the host-owned parent Task representing one Work Queue item (#1536).
+	///
+	/// Unlike `task_for`, this Task carries no delegated Run of its own: it holds the item's
+	/// Goal, anchors the item's `work_queue_item_task_id` tree in `subnode.thread_id`, and starts
+	/// in `RUNNING` owned by the creating authority so child Participant Tasks can Fold into it.
+	#[allow(clippy::too_many_arguments)]
+	pub(crate) async fn create_item_task(
+		&mut self,
+		subnode: &Subnode,
+		run: &RunMetadata,
+		key: &str,
+		title: &str,
+		description: &str,
+		task_model: Option<aidash_domain::TaskModel>,
+		goal: Option<String>,
+		source_task: Option<Uuid>,
+	) -> Result<Uuid> {
+		use aidash_application::ports::authorization::worker_tasks::WorkerTaskScope;
+
+		let input = aidash_domain::NewTask {
+			task_model,
+			title: title.into(),
+			description: description.into(),
+			goal,
+			requirements: json!({}),
+			dependencies: vec![],
+			parent_id: None,
+		};
+		self.access.context = json!({"thread_id": subnode.thread_id});
+		let thread = self.access.thread(subnode.thread_id).await?;
+		self.access.require(&thread, "task.create").await?;
+		let creator = self
+			.access
+			.subjects
+			.last()
+			.cloned()
+			.ok_or(aidash_application::Error::Forbidden)?;
+		let task = self
+			.federation
+			.store
+			.create_task_in(
+				&mut self.access.tx,
+				subnode.thread_id,
+				&input,
+				&creator,
+				Some(key),
+			)
+			.await?;
+		let mut scope = super::worker_tasks::WorkerTasks {
+			federation: self.federation,
+			access: &mut *self.access,
+		};
+		scope.insert_origin(task.id, run.id).await?;
+		let resource = scope.task_resource(&task).await?;
+		scope.require(&resource, "task.read").await?;
+
+		let tenant = self.access.identity.tenant.clone();
+		crate::apps::execution::repositories::work_queue_signals::mark_work_queue_item(
+			self.access.tx.native_mut(),
+			&tenant,
+			task.id,
+		)
+		.await?;
+		// A replay can return the original Task. Never restart a terminal item.
+		if task.status == crate::domain::TaskStatus::Open {
+			let updated: crate::domain::Task = crate::database::query_as(
+				&Query::update()
+					.table(Alias::new("tasks"))
+					.value(
+						Alias::new("status"),
+						crate::domain::TaskStatus::Running.as_str(),
+					)
+					.value(Alias::new("owner"), creator.clone())
+					.value_expr(Alias::new("revision"), Expr::cust("revision + 1"))
+					.and_where(Expr::col("id").eq(Expr::value(task.id)))
+					.and_where(Expr::col("tenant").eq(Expr::value(tenant.clone())))
+					.and_where(Expr::col("revision").eq(task.revision))
+					.and_where(Expr::col("status").eq("OPEN"))
+					.returning_all()
+					.to_string(PostgresQueryBuilder),
+			)
+			.fetch_one(&mut **self.access.tx)
+			.await?;
+			self.federation
+				.store
+				.event(
+					&mut self.access.tx,
+					Some(updated.thread_id),
+					"task.updated",
+					json!(updated),
+				)
+				.await?;
+		}
+		if let Some(source) = source_task {
+			crate::apps::execution::repositories::task_pods::record_layer_source(
+				self.access.tx.native_mut(),
+				&tenant,
+				task.id,
+				source,
+			)
+			.await?;
+		}
+		self.federation
+			.store
+			.record_output_in(
+				&mut self.access.tx,
+				Some(run.id),
+				subnode.thread_id,
+				"task",
+				task.id,
+			)
+			.await?;
+		Ok(task.id)
+	}
+
+	/// Create and delegate a child Participant Task inside a Work Queue item's Task tree.
+	#[allow(clippy::too_many_arguments)]
+	pub(crate) async fn task_for_in_item(
+		&mut self,
+		subnode: &Subnode,
+		agent: &EntityRef,
+		run: &RunMetadata,
+		key: &str,
+		title: &str,
+		request: &str,
+		task_model: Option<aidash_domain::TaskModel>,
+		parent_item_task: Uuid,
+		predecessor_layer_task: Option<Uuid>,
+	) -> Result<(Uuid, EntityRef)> {
+		self.task_for_with_parent(
+			subnode,
+			agent,
+			run,
+			key,
+			title,
+			request,
+			None,
+			task_model,
+			None,
+			Some(parent_item_task),
+			Some(parent_item_task),
+			predecessor_layer_task,
+		)
+		.await
+	}
+
 	#[allow(clippy::too_many_arguments)]
 	pub(crate) async fn task_for(
 		&mut self,
@@ -873,6 +1019,39 @@ impl Management<'_> {
 		journal_range: Option<aidash_domain::subnodes::JournalRange>,
 		task_model: Option<aidash_domain::TaskModel>,
 		goal: Option<String>,
+	) -> Result<(Uuid, EntityRef)> {
+		self.task_for_with_parent(
+			subnode,
+			agent,
+			run,
+			key,
+			title,
+			request,
+			journal_range,
+			task_model,
+			goal,
+			None,
+			None,
+			None,
+		)
+		.await
+	}
+
+	#[allow(clippy::too_many_arguments)]
+	async fn task_for_with_parent(
+		&mut self,
+		subnode: &Subnode,
+		agent: &EntityRef,
+		run: &RunMetadata,
+		key: &str,
+		title: &str,
+		request: &str,
+		journal_range: Option<aidash_domain::subnodes::JournalRange>,
+		task_model: Option<aidash_domain::TaskModel>,
+		goal: Option<String>,
+		parent_id: Option<Uuid>,
+		work_queue_item_task_id: Option<Uuid>,
+		predecessor_layer_task: Option<Uuid>,
 	) -> Result<(Uuid, EntityRef)> {
 		use aidash_application::ports::authorization::worker_tasks::WorkerTaskScope;
 		if let Some(range) = journal_range {
@@ -905,7 +1084,8 @@ impl Management<'_> {
 			}
 		}
 		// tasks_parent_thread requires a same-Thread parent. Provenance
-		// instead records the creator Run in authorization_task_origins.
+		// instead records the creator Run in authorization_task_origins, unless the caller
+		// explicitly binds a same-Thread Work Queue Item Task as parent.
 		let input = aidash_domain::NewTask {
 			task_model,
 			title: title.into(),
@@ -913,7 +1093,7 @@ impl Management<'_> {
 			goal,
 			requirements: json!({}),
 			dependencies: vec![],
-			parent_id: None,
+			parent_id,
 		};
 		self.access.context = json!({"thread_id":subnode.thread_id});
 		let thread = self.access.thread(subnode.thread_id).await?;
@@ -965,6 +1145,31 @@ impl Management<'_> {
 				run.id,
 				run.thread_id,
 				&[("run".into(), run.id)],
+			)
+			.await?;
+		}
+		if let Some(item_task_id) = work_queue_item_task_id {
+			let (sql, values) = Query::update()
+				.table(Alias::new("tasks"))
+				.value_expr(
+					Alias::new("work_queue_item_task_id"),
+					Expr::value(item_task_id),
+				)
+				.and_where(Expr::col("id").eq(Expr::value(task.id)))
+				.and_where(Expr::col("tenant").eq(Expr::value(&self.access.identity.tenant)))
+				.build(PostgresQueryBuilder);
+			self.access
+				.tx
+				.as_mut()
+				.execute(&sql, convert_values(values))
+				.await
+				.map_err(crate::Error::from)?;
+		}
+		if let Some(predecessor) = predecessor_layer_task {
+			crate::apps::execution::repositories::task_pods::hand_over(
+				self.access.tx.native_mut(),
+				predecessor,
+				task.id,
 			)
 			.await?;
 		}

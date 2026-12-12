@@ -633,3 +633,322 @@ async fn a_task_waits_for_room_naming_the_holder_until_the_ended_layer_is_releas
 	assert_eq!(done["exit_code"], 0, "{done}");
 	p.close().await;
 }
+
+async fn setup_single_pod_space(p: &Pod) -> (aidash_server::domain::Run, Uuid) {
+	let admin = common::BrowserMapping::new(&p.f, "acme", "alice").await;
+	let (status, configured) = admin
+		.send(
+			"PUT",
+			"/api/tenants/acme/execution-settings",
+			json!({"expected_revision":0,"lease_recovery_limit":5,
+				"task_pod":{"storage_bytes":8_u64 << 30,"cpu_millis":750}}),
+		)
+		.await;
+	assert_eq!(status, 200, "{configured}");
+	let first_run = p.admit().await;
+	let space = p.scratch_space(&first_run).await;
+	let (status, scratch) = request(
+		&p.app,
+		&p.token,
+		"GET",
+		&format!("/api/scratch-spaces/{space}"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{scratch}");
+	let mut settings = scratch["settings"].clone();
+	settings["capacity_bytes"] = json!(8_u64 << 30);
+	settings["cpu_millis"] = json!(1000);
+	settings["memory_bytes"] = json!(2_u64 << 30);
+	let (status, saved) = request(
+		&p.app,
+		&p.token,
+		"PUT",
+		&format!("/api/scratch-spaces/{space}/settings"),
+		json!({"revision":scratch["revision"],"settings":settings}),
+	)
+	.await;
+	assert_eq!(status, 200, "{saved}");
+	(first_run, space)
+}
+
+async fn delegate_task_in_new_thread(p: &Pod, title: &str) -> aidash_server::domain::Run {
+	let (status, thread) = p
+		.post(
+			"/api/threads",
+			json!({"title":title,"request":"Needs its own Task Layer","target_kind":"node",
+				"target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"}}),
+		)
+		.await;
+	assert_eq!(status, 200, "{thread}");
+	let task_id: Uuid = serde_json::from_value(thread["task"]["id"].clone()).unwrap();
+	let (status, delegated) = p
+		.post(
+			&format!("/api/tasks/{task_id}/delegate"),
+			json!({"node_id":p.f.config.deployment,"agent":{"id":"research","version":"1.1.0"}}),
+		)
+		.await;
+	assert_eq!(status, 200, "{delegated}");
+	p.f.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| run.task_id == task_id)
+		.unwrap()
+}
+
+fn ready_pending_state() -> Value {
+	use aidash_domain::run_state::{ReadyState, encode};
+	use aidash_server::domain::RunState;
+	encode(&RunState::Ready(ReadyState {}), &Default::default()).unwrap()
+}
+
+fn waiting_pending_state() -> Value {
+	use aidash_domain::run_state::{ReadyState, ResumeState, encode};
+	use aidash_server::domain::{RunState, WaitingState};
+	encode(
+		&RunState::Waiting(Box::new(WaitingState::TaskWait {
+			wake_at: chrono::Utc::now() + chrono::Duration::minutes(30),
+			cursor: 0,
+			resume: ResumeState::Ready(ReadyState {}),
+		})),
+		&Default::default(),
+	)
+	.unwrap()
+}
+
+/// ADR 0209 Q38 E2E: when a waiting participant holds the Scratch Space's sole Pod,
+/// the reviewer reclaims its Pod & PVC synchronously while preserving the Task Layer,
+/// runs to completion, and the reader seamlessly resumes on its preserved Layer.
+#[rstest::rstest]
+#[tokio::test]
+async fn waiting_participant_releases_pod_for_reviewer_and_resumes_layer_e2e(#[future] pod: Pod) {
+	let p = pod.await;
+	let (first_run, space) = setup_single_pod_space(&p).await;
+	let worker = CapabilityWorker::start(&p);
+
+	let (status, started) = p
+		.shell(
+			first_run.id,
+			json!({"idempotency_key":Uuid::new_v4(),"command":"echo reader","expected_revision":1,"timeout_seconds":30}),
+		)
+		.await;
+	assert_eq!(status, 200, "{started}");
+	p.poll_until(first_run.id, &started["operation_id"], &["completed"])
+		.await;
+
+	// Seed upper-layer files on the fake Runner and move the reader into idle WAITING.
+	{
+		let mut runner = p.runner.lock();
+		runner
+			.layer_entries
+			.insert("work/notes.txt".into(), b"reader draft\n".to_vec());
+		runner
+			.layer_entries
+			.insert("tmp/cache.bin".into(), b"tool state\n".to_vec());
+	}
+	let pool = p.f.store.pool.fixture_driver();
+	sqlx::query(
+		"UPDATE task_executions SET phase = 'WAITING', pending = $2, lease_owner = NULL, lease_until = NULL WHERE id = $1",
+	)
+	.bind(first_run.id)
+	.bind(waiting_pending_state())
+	.execute(pool)
+	.await
+	.unwrap();
+
+	let reader_layer_id: Uuid =
+		sqlx::query_scalar("SELECT id FROM execution_task_layers WHERE task_id = $1")
+			.bind(first_run.task_id)
+			.fetch_one(pool)
+			.await
+			.unwrap();
+	let reader_pod_id: Uuid =
+		sqlx::query_scalar("SELECT id FROM execution_task_pods WHERE task_id = $1")
+			.bind(first_run.task_id)
+			.fetch_one(pool)
+			.await
+			.unwrap();
+
+	// Reviewer requests a Pod in the same Scratch Space: reader's idle Pod releases cleanly.
+	let second_run = delegate_task_in_new_thread(&p, "Reviewer").await;
+	let (status, admitted) = p
+		.shell(
+			second_run.id,
+			json!({"idempotency_key":Uuid::new_v4(),"command":"echo reviewer","expected_revision":1,"timeout_seconds":30}),
+		)
+		.await;
+	assert_eq!(status, 200, "{admitted}");
+	let done = p
+		.poll_until(second_run.id, &admitted["operation_id"], &["completed"])
+		.await;
+	assert_eq!(done["exit_code"], 0, "{done}");
+
+	// Reader's PVC/Pod was deleted while its TaskLayer preserved boot_patch + inherited_snapshot.
+	assert!(
+		p.runner
+			.lock()
+			.deleted_pods
+			.contains(&json!(space.to_string()))
+	);
+	let (released, patch_present, inherited_present, pod_count): (bool, bool, bool, i64) = sqlx::query_as(
+		"SELECT l.released_at IS NOT NULL, l.boot_patch IS NOT NULL, l.inherited_snapshot IS NOT NULL,
+		 (SELECT count(*) FROM execution_task_pods WHERE task_id = l.task_id)
+		 FROM execution_task_layers l WHERE l.id = $1",
+	)
+	.bind(reader_layer_id)
+	.fetch_one(pool)
+	.await
+	.unwrap();
+	assert!(released && patch_present && inherited_present);
+	assert_eq!(pod_count, 0);
+
+	// Cleanly end the reviewer's Pod so the reader can boot a fresh Pod on its preserved Layer.
+	let second_ended = Ended {
+		layer: sqlx::query_scalar("SELECT id FROM execution_task_layers WHERE task_id = $1")
+			.bind(second_run.task_id)
+			.fetch_one(pool)
+			.await
+			.unwrap(),
+		run: second_run,
+		space,
+	};
+	p.end(&second_ended).await;
+	p.checkpoint(&second_ended, "saved", 1).await;
+	p.wait_for(&second_ended, |state| state.0).await;
+
+	sqlx::query("UPDATE task_executions SET phase = 'READY', pending = $2 WHERE id = $1")
+		.bind(first_run.id)
+		.bind(ready_pending_state())
+		.execute(pool)
+		.await
+		.unwrap();
+	let rev: i64 = sqlx::query_scalar("SELECT revision FROM task_executions WHERE id = $1")
+		.bind(first_run.id)
+		.fetch_one(pool)
+		.await
+		.unwrap();
+	let (status, resumed) = p
+		.shell(
+			first_run.id,
+			json!({"idempotency_key":Uuid::new_v4(),"command":"echo resumed","expected_revision":rev,"timeout_seconds":30}),
+		)
+		.await;
+	assert_eq!(status, 200, "{resumed}");
+	let done = p
+		.poll_until(first_run.id, &resumed["operation_id"], &["completed"])
+		.await;
+	assert_eq!(done["exit_code"], 0, "{done}");
+
+	let (resumed_pod_id, still_released): (Uuid, bool) = sqlx::query_as(
+		"SELECT p.id, l.released_at IS NOT NULL
+		 FROM execution_task_pods p JOIN execution_task_layers l ON l.id = p.layer_id
+		 WHERE p.task_id = $1",
+	)
+	.bind(first_run.task_id)
+	.fetch_one(pool)
+	.await
+	.unwrap();
+	assert_ne!(resumed_pod_id, reader_pod_id);
+	assert!(!still_released);
+
+	worker.stop().await;
+	p.close().await;
+}
+
+/// ADR 0209 Q38 E2E: a waiting participant holding a live process is never killed;
+/// capacity wait identifies the holder + live process + missing capacity and notifies Conductor once.
+#[rstest::rstest]
+#[tokio::test]
+async fn waiting_participant_live_process_blocks_release_and_notifies_conductor_e2e(
+	#[future] pod: Pod,
+) {
+	let p = pod.await;
+	let (first_run, _space) = setup_single_pod_space(&p).await;
+	let worker = CapabilityWorker::start(&p);
+
+	let (status, bg) = p
+		.shell(
+			first_run.id,
+			json!({"idempotency_key":Uuid::new_v4(),"command":"sleep 60","expected_revision":1,"background":true,"timeout_seconds":600}),
+		)
+		.await;
+	assert_eq!(status, 200, "{bg}");
+	p.poll_until(first_run.id, &bg["operation_id"], &["running"])
+		.await;
+
+	let pool = p.f.store.pool.fixture_driver();
+	let conductor_run_id = Uuid::new_v4();
+	let conductor_task_id = Uuid::new_v4();
+	sqlx::query(
+		"INSERT INTO tasks (id, tenant, thread_id, title, description, status, revision, created_by)
+		 SELECT $1, tenant, thread_id, 'Conductor', 'Coordinate', 'RUNNING', 1, created_by
+		 FROM tasks WHERE id = $2",
+	)
+	.bind(conductor_task_id)
+	.bind(first_run.task_id)
+	.execute(pool)
+	.await
+	.unwrap();
+	sqlx::query(
+		"INSERT INTO task_executions (id, tenant, task_id, thread_id, node, home_node, agent_id, agent_version, phase, control, pending)
+		 SELECT $1, tenant, $2, thread_id, node, home_node, $3, '1', 'WAITING', 'ACTIVE', $4
+		 FROM task_executions WHERE id = $5",
+	)
+	.bind(conductor_run_id)
+	.bind(conductor_task_id)
+	.bind(aidash_domain::tool::conductor::ID)
+	.bind(waiting_pending_state())
+	.bind(first_run.id)
+	.execute(pool)
+	.await
+	.unwrap();
+
+	// Mark reader WAITING while `sleep 60` keeps running on Runner (/v2/layer/quiesce -> false).
+	sqlx::query(
+		"UPDATE task_executions SET phase = 'WAITING', pending = $2, lease_owner = NULL, lease_until = NULL WHERE id = $1",
+	)
+	.bind(first_run.id)
+	.bind(waiting_pending_state())
+	.execute(pool)
+	.await
+	.unwrap();
+
+	let second_run = delegate_task_in_new_thread(&p, "Reviewer blocked by live").await;
+	let req = json!({"idempotency_key":Uuid::new_v4(),"command":"echo reviewer","expected_revision":1,"timeout_seconds":30});
+	let (status, refused) = p.shell(second_run.id, req.clone()).await;
+	assert_eq!(status, 503, "{refused}");
+	assert_eq!(refused["error"]["code"], "TASK_POD_CAPACITY_PENDING");
+	let reason = refused["error"]["message"].as_str().unwrap();
+	assert!(
+		reason.contains(&first_run.task_id.to_string()[..8])
+			&& reason.contains(&first_run.thread_id.to_string())
+			&& reason.contains("live process prevents release"),
+		"{reason}"
+	);
+
+	// Live process and Pod were preserved (never deleted).
+	assert!(p.runner.lock().deleted_pods.is_empty());
+	assert!(!p.runner.lock().pods.is_empty());
+
+	// Retrying within the same wait episode must not duplicate the Conductor wake notice.
+	let (status2, _) = p.shell(second_run.id, req).await;
+	assert_eq!(status2, 503);
+	let notices: Vec<(String, String)> =
+		sqlx::query_as("SELECT idempotency_key, content FROM run_inputs WHERE run_id = $1")
+			.bind(conductor_run_id)
+			.fetch_all(pool)
+			.await
+			.unwrap()
+			.into_iter()
+			.filter(|(k, _): &(String, String)| {
+				k.starts_with(aidash_domain::run_input::TEAM_NOTICE_PREFIX)
+			})
+			.collect();
+	assert_eq!(notices.len(), 1, "{notices:?}");
+	assert!(notices[0].1.contains("live process prevents release"));
+
+	worker.stop().await;
+	p.close().await;
+}
