@@ -433,6 +433,47 @@ def never_bound(backend, claim):
     return True
 
 
+def _snapshot_during_purge(backend, space, data, marker):
+    """Give a Fold its own handle to the waiting owner's immutable archive."""
+    from control import scratch_resource_name
+    from runner_journal import save
+
+    # TaskPods holds the Pod lock and has checked the placement and lease.
+    # The purge record belongs to this incarnation, even after a restart.
+    journal = backend.root / 'execution-v2-spaces' / (scratch_resource_name(space) + '.json')
+    if not journal.is_file():
+        return None
+    state = json.loads(journal.read_bytes())
+    volume = state.get('volume') or {}
+    if (state.get('scratch_space_id') != space or state.get('purging') is not True
+            or state.get('purged') is not False or not volume.get('uid') or not volume.get('name')):
+        return None
+
+    # Match wait_release::release_snapshot_id. Never search older generations.
+    binding = backend.binding
+    key = 'waiting-release:{pod_id}:{pod_generation}:{task_generation}'.format(**binding)
+    owner = str(uuid5(UUID(binding['layer_id']), key))
+    archive_path = data.with_name(owner + '.tar')
+    receipt = data.with_name(owner + '.json')
+    if archive_path == data or not archive_path.is_file() or not receipt.is_file():
+        return None
+    result = json.loads(receipt.read_bytes())
+    with archive_path.open('rb') as source:
+        if (result.get('local') is not True or result.get('bytes') != os.fstat(source.fileno()).st_size
+                or result.get('digest') != hashlib.file_digest(source, 'sha256').hexdigest()):
+            raise ValueError('waiting snapshot integrity check failed')
+
+    # Releases unlink only their own names. Retry a crash between link and
+    # marker publication only if the existing file is the same archive.
+    try:
+        os.link(archive_path, data)
+    except FileExistsError:
+        if not archive_path.samefile(data):
+            raise
+    save(marker, result)
+    return result
+
+
 def checkpoint(controller, route, request):
     from control import scratch_resource_name
     from runner_journal import save, sync_directory
@@ -477,6 +518,10 @@ def checkpoint(controller, route, request):
     if marker.is_file() and data.is_file():
         return json.loads(marker.read_bytes())
     claim = controller._get('pvc', controller.config['claim_name'])
+    if claim is None and request.get('snapshot') is True:
+        retained = _snapshot_during_purge(backend, request['scratch_space_id'], data, marker)
+        if retained is not None:
+            return retained
     if not claim or not claim.get('spec', {}).get('volumeName'):
         if claim and request.get('snapshot') is not True and never_bound(backend, claim):
             # Leave WaitForFirstConsumer intact for the next Pod to bind.
