@@ -725,6 +725,8 @@ async fn node_lifecycle_releases_capacity_and_keeps_each_deletion_history(
 		.await;
 	assert_eq!(status, 200, "{requested}");
 	assert_eq!(requested["state"], "deleting");
+	assert_eq!(requested["deletion"]["id"], deleted_again["deletion"]["id"]);
+	assert_eq!(requested["deletion"]["purge_step"], "capability_objects");
 	assert_eq!(
 		requested["deletion"]["purge_after"],
 		deleted_again["deletion"]["purge_after"]

@@ -1,5 +1,11 @@
 # Aidash native migration history
 
+For #1289, `execution/0255_tenant_references` and
+`workspaces/0099_tenant_references` add direct foreign keys to `tenants(name)`
+for Task capacity waits, Task Layer sources, External Agent exchanges, Duty plan
+waits, Task Plan node stops, and Task Plan revisions. PostgreSQL validates
+existing rows. Reversal removes only these six constraints.
+
 For #1428, `workspaces/0095_drop_unreadable_topologies` sets `threads.topology`
 to NULL where a Work Queue lacks `completion_criteria`, which #1403 made
 required. Those documents no longer read, and the Work Queue evaluation failed

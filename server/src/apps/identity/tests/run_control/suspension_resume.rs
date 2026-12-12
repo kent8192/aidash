@@ -318,13 +318,22 @@ async fn an_admitted_stream_reuses_validity_until_a_new_request_is_refused(
 	let refused = app.native_oneshot(request("/api/session")).await.unwrap();
 	assert_eq!(refused.status, 403);
 	assert!(s.peer.interactive_calls() > admitted);
-	let next = tokio::time::timeout(Duration::from_secs(10), frames.next())
-		.await
-		.unwrap();
-	assert!(
-		next.is_none(),
-		"the stream must close before its third frame"
-	);
+	// A per-frame browser check closes silently. The authority monitor can
+	// win the race and send one terminal error. Neither may emit event three.
+	tokio::time::timeout(Duration::from_secs(10), async {
+		if let Some(frame) = frames.next().await {
+			assert_eq!(
+				&frame.unwrap()[..],
+				b"event: error\ndata: event stream interrupted\n\n"
+			);
+			assert!(
+				frames.next().await.is_none(),
+				"a frame followed the terminal error"
+			);
+		}
+	})
+	.await
+	.expect("the suspended stream did not close");
 }
 
 // ADR 0132: without the administrator's `resume_paused_work`, only the Run's
