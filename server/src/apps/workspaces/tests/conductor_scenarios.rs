@@ -291,6 +291,16 @@ impl Scenario {
 					let response = chosen.or_else(|| replies.lock().unwrap().pop_front());
 					async move {
 						let Some(message) = response else {
+							let tools: Vec<_> = body["tools"]
+								.as_array()
+								.into_iter()
+								.flatten()
+								.filter_map(|tool| tool["function"]["name"].as_str())
+								.collect();
+							eprintln!(
+								"No scripted reply for tools {tools:?}, response format {}",
+								body["response_format"]["json_schema"]["name"]
+							);
 							return reinhardt::Response::internal_server_error();
 						};
 						provider_reply(message)
@@ -3114,6 +3124,10 @@ async fn requester_confirms_only_the_exact_graph_edit(
 		doc["participants"][0]["why"] = json!("Altered reason.");
 	}
 	scenario.responses.lock().unwrap().extend([
+		call(
+			"thread_read",
+			json!({"kind":"message","id":posted["message_id"]}),
+		),
 		call("goal_propose", json!({"goal":"Check the report."})),
 		call(
 			"topology_apply",
@@ -3127,6 +3141,14 @@ async fn requester_confirms_only_the_exact_graph_edit(
 			common::awaited_tool_call(r).is_some() || r.phase() == RunPhase::Completed
 		})
 		.await;
+	assert!(
+		waiting.context.events().any(|event| matches!(
+			event,
+			aidash_domain::context::ContextEvent::Tool { call, result, .. }
+				if call.name == "thread_read" && result.to_string().contains("Use external agent.")
+		)),
+		"The Conductor must be able to read the original request"
+	);
 	let awaited = common::awaited_tool_call(&waiting);
 	assert_eq!(
 		awaited.is_some(),

@@ -229,12 +229,11 @@ async fn post_locked(
 		// The Card selects its own Conductor. Writing here does not grant this
 		// person permission to message a Run of their choosing or see its inputs.
 		let limit = f.run_message_limit(&run).await?;
-		crate::apps::execution::models::RunInput::admit_channel_message(
+		crate::apps::execution::models::RunInput::admit_topology_request(
 			&mut **lease.tx(),
 			f.config.deployment.as_str(),
 			&run,
 			&message.message,
-			(false, false),
 			limit,
 		)
 		.await?;

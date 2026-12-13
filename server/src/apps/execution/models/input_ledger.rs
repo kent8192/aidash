@@ -28,6 +28,7 @@ pub(crate) const BACKGROUND_EXIT_PREFIX: &str = "background_exit:";
 enum Publication {
 	Append { publisher: Option<Uuid> },
 	Existing(Uuid),
+	TopologyRequest(Uuid),
 	Team(Uuid),
 }
 
@@ -255,7 +256,11 @@ impl RunInput {
 		let reference_only = used.saturating_add(input_size(sender, content)) > limit;
 		if reference_only {
 			match publication {
-				Publication::Team(message) if reference_size(sender, message) <= limit => (),
+				Publication::Team(message) | Publication::TopologyRequest(message)
+					if reference_size(sender, message) <= limit =>
+				{
+					()
+				}
 				Publication::Team(_) => {
 					return Err(Error::Invalid(format!(
 						"Recipient Run {run_id} cannot fit a team message reference. Retain the source result and retry with a recipient that has enough input capacity."
@@ -297,7 +302,9 @@ impl RunInput {
 						.await?
 						.id
 				}
-				Publication::Existing(id) | Publication::Team(id) => id,
+				Publication::Existing(id)
+				| Publication::TopologyRequest(id)
+				| Publication::Team(id) => id,
 			};
 			Self::bind_message(tx, run_id, key, message).await?;
 		}
@@ -402,6 +409,43 @@ impl RunInput {
 			limit,
 			media,
 			Publication::Existing(message.id),
+		)
+		.await?;
+		Ok(())
+	}
+
+	/// Graph edits already have a durable, person-authored Thread record.
+	/// When inline space runs out, require the Conductor to read that record
+	/// before completing. Keep the normal channel key and sender for replay.
+	pub(crate) async fn admit_topology_request(
+		tx: &mut dyn TransactionExecutor,
+		node: &str,
+		run: &RunContract,
+		message: &MessageContract,
+		limit: usize,
+	) -> Result<()> {
+		if run.thread_id != message.thread_id
+			|| !run.is_local(node)
+			|| run.agent_id != aidash_domain::tool::conductor::ID
+			|| message.run_id.is_some()
+		{
+			return Err(Error::Conflict(
+				"execution cannot accept this Topology Request".into(),
+			));
+		}
+		let key = format!(
+			"{}{}",
+			aidash_domain::run_input::CHANNEL_MESSAGE_PREFIX,
+			message.id
+		);
+		Self::admit_with_media(
+			tx,
+			node,
+			run.id,
+			(&message.sender, &message.content, &key),
+			limit,
+			false,
+			Publication::TopologyRequest(message.id),
 		)
 		.await?;
 		Ok(())
