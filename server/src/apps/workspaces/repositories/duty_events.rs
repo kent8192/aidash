@@ -11,7 +11,7 @@ use reinhardt::db::{
 };
 use reinhardt::query::{
 	Alias, Condition, Expr, ExprTrait, Func, IntoValue, LockBehavior, LockType, OnConflict, Order,
-	PostgresQueryBuilder, Query, QueryStatementBuilder,
+	PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -119,6 +119,25 @@ pub(crate) async fn check_retained_quota(
 	check_retained_quota_locked(tx, tenant, limit, delta_bytes).await
 }
 
+async fn retained_table_bytes(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	table: &str,
+) -> Result<i64> {
+	native::query_scalar(
+		&Query::select()
+			.expr(Func::coalesce(vec![
+				Func::sum(Expr::col(Alias::new("payload_bytes")).into()).cast_as("int8"),
+				Expr::value(0_i64).into(),
+			]))
+			.from(Alias::new(table))
+			.and_where(Expr::col(Alias::new("tenant")).eq(tenant.to_owned()))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *tx)
+	.await
+}
+
 async fn check_retained_quota_locked(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -136,30 +155,8 @@ async fn check_retained_quota_locked(
 	.fetch_optional(&mut *tx)
 	.await?;
 	let (used, reserved) = quota.unwrap_or((0, 0));
-	let events_bytes: i64 = native::query_scalar(
-		&Query::select()
-			.expr(Func::coalesce(vec![
-				Func::sum(Expr::col(Alias::new("payload_bytes"))).cast_as("int8"),
-				Expr::value(0_i64),
-			]))
-			.from(Alias::new("duty_events"))
-			.and_where(Expr::col(Alias::new("tenant")).eq(tenant.to_owned()))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_one(&mut *tx)
-	.await?;
-	let delayed_bytes: i64 = native::query_scalar(
-		&Query::select()
-			.expr(Func::coalesce(vec![
-				Func::sum(Expr::col(Alias::new("payload_bytes"))).cast_as("int8"),
-				Expr::value(0_i64),
-			]))
-			.from(Alias::new("duty_delayed_events"))
-			.and_where(Expr::col(Alias::new("tenant")).eq(tenant.to_owned()))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_one(&mut *tx)
-	.await?;
+	let events_bytes = retained_table_bytes(&mut *tx, tenant, "duty_events").await?;
+	let delayed_bytes = retained_table_bytes(&mut *tx, tenant, "duty_delayed_events").await?;
 	let projected = used
 		.saturating_add(reserved)
 		.saturating_add(events_bytes)
