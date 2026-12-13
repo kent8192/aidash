@@ -1256,6 +1256,22 @@ _Avoid_: Run, Item Task
 A group of Work Queue Items from one submission whose outcomes appear together in one manifest. Two waves can have the same display name and different submitters.
 _Avoid_: Batch, concurrency limit
 
+**Work Queue Delivery** (ADR 0212):
+One result from a Work Queue Item reaching one declared downstream recipient. The same result reaching two recipients constitutes two deliveries.
+_Avoid_: Item completion, wave manifest
+
+**Ask Evidence** (ADR 0212):
+Confirmation that Aidash accepted a reply to a particular Ask associated with the delivered result. It distinguishes a Participant's own return from a Host Return.
+_Avoid_: proof of review, proof of correctness
+
+**Recipient Decision** (ADR 0212):
+The recipient's optional choice to accept, hold or reject one Work Queue Delivery. The latest decision expresses the recipient's current judgment.
+_Avoid_: Goal judgment, delivery confirmation
+
+**Delivery Hold** (ADR 0212):
+A Recipient Decision that explicitly defers acceptance of a delivered result. The recipient has the result and still needs to decide whether to accept or reject it.
+_Avoid_: Send Hold, missing delivery, no decision
+
 **Work Queue concurrency** (ADRs 0193 and 0209):
 The number of items running at the same time in one Work Queue. An item with several active Participants counts once.
 _Avoid_: Run count, Pod count
@@ -1279,6 +1295,10 @@ _Avoid_: leader, exitpoint
 **Ask** (from stage 2):
 To hand work to a neighbouring Participant and get its result back. Declaring an Ask gives the sender the choice to use it.
 _Avoid_: delegate (a Remote Grant, or a policy subject's delegation), call
+
+**Host Return** (ADRs 0209 and 0212):
+The host's handoff of a Participant's final answer on its behalf when the destination is unambiguous. It answers an Ask only when the host returns the answer to that Ask's requester.
+_Avoid_: automatic approval, implicit review
 
 **Pass** (from stage 2):
 To hand work on to a neighbouring Participant and be done with it; the receiver carries it towards an Exit Point.
@@ -1308,8 +1328,8 @@ _Avoid_: ticket, approval card
 The view inside a Card that shows its Conductor, Tasks, Task Dependencies and live activity within each Task's Topology. People can inspect a Work Queue Item or propose changes to the Task Plan from this view.
 _Avoid_: mesh (its former Node-wide form), topology view, Federation graph, Agent relationship graph (the per-Agent view)
 
-**Replay** (ADRs 0175 and 0209):
-The history of a Card in Graph View, including the Topology and execution state of a selected Work Queue Item at a given point in time.
+**Replay** (ADRs 0175, 0209 and 0212):
+The history of a Card in Graph View, including the Topology, execution state, deliveries and Recipient Decisions of a selected Work Queue Item at a given point in time.
 _Avoid_: rerun, retry
 
 ### Reports
