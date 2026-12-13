@@ -1,3 +1,5 @@
+-- Restore pending outbox rows and remove intake-only rows across all Tenants before check reversal.
+SET LOCAL aidash.scope = 'deployment';
 INSERT INTO duty_pending_events (id, tenant, duty_id, trigger_id, received_at, payload)
 SELECT
     e.id,

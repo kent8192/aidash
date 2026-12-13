@@ -1,4 +1,5 @@
 -- Reinhardt has no typed operation to move duty_pending_events rows into duty_events and resequence.
+SET LOCAL aidash.scope = 'deployment';
 INSERT INTO duty_events (
     id, tenant, thread_id, duty_id, trigger_id, received_at, payload, outcome,
     source, event_id, chain_depth, attempts, payload_bytes, payload_visible

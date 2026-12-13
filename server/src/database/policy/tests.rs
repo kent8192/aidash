@@ -155,6 +155,10 @@ const IN_DEPLOYMENT_SCOPE: &[&str] = &[
 	// A Thread's saved Topology reference becomes its Playbook record (#1497).
 	"workspaces.0097_playbooks backward",
 	"workspaces.0097_playbooks forward",
+	// Durable event intake backfills existing rows, moves duty_pending_events, and reverses (#1656).
+	"workspaces.0139_durable_event_intake forward",
+	"workspaces.0140_durable_event_intake_checks backward",
+	"workspaces.0140_durable_event_intake_checks forward",
 ];
 
 #[rstest::rstest]

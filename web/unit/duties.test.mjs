@@ -368,3 +368,51 @@ test("a recalled Playbook's halt shows the server's refusal text as it is", () =
     /Playbook version was recalled/,
   );
 });
+
+test("watcher while_busy = all and durable intake event labels format cleanly", () => {
+  const body = definitionOf({
+    ...filled(),
+    watcherOn: true,
+    watcherSource: "print('[]')",
+    watcherWhileBusy: "all",
+  });
+  assert.equal(body.watcher.while_busy, "all");
+  assert.equal("allow_own_events" in body.watcher, false);
+
+  assert.equal(
+    eventLabel(
+      {
+        id: "e-pend",
+        received_at: "2026-12-13T00:00:00Z",
+        outcome: "pending",
+        reason: null,
+      },
+      false,
+    ),
+    "pending",
+  );
+  assert.equal(
+    eventLabel(
+      {
+        id: "e-sup",
+        received_at: "2026-12-13T00:00:00Z",
+        outcome: "superseded",
+        reason: "superseded by e-2",
+      },
+      false,
+    ),
+    "superseded (superseded by e-2)",
+  );
+  assert.equal(
+    eventLabel(
+      {
+        id: "e-flt",
+        received_at: "2026-12-13T00:00:00Z",
+        outcome: "filtered",
+        reason: "no match",
+      },
+      true,
+    ),
+    "除外済み (no match)",
+  );
+});

@@ -117,17 +117,62 @@ Besides its time trigger, a Duty wakes on the triggers its Requester adds with
   the body. An unknown trigger, one of another Node and one that names another
   sender are refused alike with 404.
 
+- `{"kind":"topic","node":"<node-name>","topic":"<topic>","while_busy":"skip|all|latest_per_key","allow_own_events":false}`
+  subscribes to events emitted on a Node's topic (#1656, ADR 0214). Both setup
+  and delivery verify the Requester holds `node.read` on that Node; if revoked
+  before delivery, the row becomes `failed` and its payload stays hidden until
+  redelivery succeeds.
+
+Every event is recorded durably as `pending` in `duty_events` (absorbing the
+earlier `duty_pending_events` outbox, ordered per Duty by monotonic `seq`)
+before decision:
+
+- **`while_busy`**: Triggers and Watchers default to `skip` (skipping new work
+  with `overlap` when a Task is open, or with the halt/budget reason). `all`
+  keeps events `pending` in `seq` order while the Duty is busy, halted,
+  stopped, or over its Budget (even before handing to a Router), and processes
+  them in order once the Duty can run again. `latest_per_key` (accepted **only**
+  on `topic` Triggers) behaves like `all` for waiting and coalesces older
+  `pending` events with the same `key` to `superseded` at head and before the
+  Router. Time triggers retain their existing `duty_ticks` overlap and catch-up
+  behavior.
+- **Delayed Events**: `event_emit` with RFC 3339 `deliver_at` and non-empty
+  `key` schedules a Delayed Event (`duty_delayed_events`) replaced on matching
+  `(node, topic, key)` and cancellable via `event_cancel`; when due, it fans
+  out once into `duty_events` and counts toward the 8-hop chain depth (eight
+  hops run; the ninth event is recorded as skipped with the reason "chain too
+  deep").
+- **Bookings & decision order**: an open booking claims a matching `pending`
+  event out of order (after passing `node.read` for `topic`/`delayed`). All
+  other rules decide strictly at the head (`seq` ASC): halted -> Router (one at
+  a time) -> busy -> Budget -> Task start. A deleted trigger becomes `skipped`
+  (`"the trigger was removed"`).
+- **Retries & redelivery**: pre-Task transient errors increment `attempts` and
+  back off exponentially (`1 s` to `300 s`, no attempt cap). A started Task that
+  ends `Failed` marks its event `failed`; `Cancelled` leaves `started`. The
+  Requester or a holder of `duty.administer` can replay any non-`pending`,
+  non-`routing` event via `POST /api/duties/{id}/events/{event}/redeliver`.
+- **Delayed Events**: `event_emit` with RFC 3339 `deliver_at` and non-empty
+  `key` upserts `duty_delayed_events` on `(tenant, node, topic, key)`; the 15 s
+  scheduler pass fans due rows out into matching `topic` Triggers as `delayed`
+  events, and `event_cancel` cancels pending entries by `(node, topic, key)`.
+- **Storage accounting**: `payload_bytes` on `duty_events` and
+  `duty_delayed_events` counts toward Tenant `retained_bytes` limits alongside
+  `core_quotas.used_bytes + reserved_bytes` without charging `core_quotas`
+  (known gap: regular file writes do not yet include stored event bytes in
+  their quota projection).
+
 An event is input, never a requester (ADR 0142), whoever sends it: another
 Tenant's event cannot command the Agent, change the Requester or grant
 authority. It goes to the Task that booked it, if one did; otherwise to the
 Duty's Router, if it has one (below). Without a Router it starts a new Task in
 the Duty's Thread whose description is the mission followed by the event inside
-`<event trust="data">`, marked as data that never directs the Agent, and while
-the Duty's previous Task is open an event is skipped (`overlap`).
-`GET /api/duties/{id}/events` lists what each event did: `started`,
-`delivered`, `skipped` or `failed` with the reason, and with a Router
-`routing`, `dropped` or `acted`. Events are data of the Duty's Thread and go
-with the Duty.
+`<event trust="data">`, marked as data that never directs the Agent.
+`GET /api/duties/{id}` reports `waiting_count` and `oldest_waiting_at`, and
+`GET /api/duties/{id}/events` lists `pending`, `superseded`, `filtered`,
+`started`, `delivered`, `skipped`, `failed`, `routing`, `dropped` and `acted`
+rows (redacting `payload` to `null` until `node.read` passes for `topic` /
+`delayed`). Events are data of the Duty's Thread and go with the Duty.
 
 ## Router and Watcher scripts
 
@@ -314,6 +359,15 @@ Run's Node: to a Node of the same Tenant as that person, whom the Tenant's
 policy judges there, and to a Node of another Tenant as the Node, which that
 Tenant must have registered. A Run that arrived through Federation sends
 none.
+
+`event_emit` and `event_cancel` (under `core.duties@1`, bound explicitly like
+`duty_notify`) emit durable `topic` or `delayed` events inside the Tenant after
+verifying `node.use` on the target Node (#1656). Calls are idempotent per
+`(run_id, key)`, preserve originating Duty causality and hop depth across
+`task_delegate` and Conductor team delegation, ignore the Duty's own events
+unless opted in on a `topic` trigger (`allow_own_events`), and stops self-loops
+and chains at depth 8 (eight hops run; the ninth event is recorded as skipped
+with the reason "chain too deep").
 
 ## Duties and other Nodes
 

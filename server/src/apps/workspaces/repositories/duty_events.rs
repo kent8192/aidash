@@ -10,7 +10,7 @@ use reinhardt::db::{
 	orm::{Model, execution::convert_values},
 };
 use reinhardt::query::{
-	Alias, Condition, Expr, ExprTrait, IntoValue, LockType, OnConflict, Order,
+	Alias, Condition, Expr, ExprTrait, Func, IntoValue, LockBehavior, LockType, OnConflict, Order,
 	PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
 };
 use serde_json::Value;
@@ -127,7 +127,7 @@ pub(crate) async fn check_retained_quota(
 			.and_where(Expr::col(Alias::new("tenant")).eq(tenant.to_owned()))
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_one(&mut *tx)
+	.scalar_one(&mut *tx)
 	.await?;
 	let delayed_bytes: i64 = native::query_scalar(
 		&Query::select()
@@ -136,7 +136,7 @@ pub(crate) async fn check_retained_quota(
 			.and_where(Expr::col(Alias::new("tenant")).eq(tenant.to_owned()))
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_one(&mut *tx)
+	.scalar_one(&mut *tx)
 	.await?;
 	let projected = used
 		.saturating_add(reserved)
@@ -180,7 +180,7 @@ async fn next_seq(tx: &mut dyn TransactionExecutor) -> Result<i64> {
 			.expr(Expr::cust("nextval('duty_events_seq')::bigint"))
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_one(&mut *tx)
+	.scalar_one(&mut *tx)
 	.await
 }
 
@@ -434,18 +434,24 @@ fn next_chain_depth(parent_depth: Option<i32>) -> i32 {
 	parent_depth.map_or(1, |depth| depth.saturating_add(1))
 }
 
-#[derive(serde::Deserialize)]
 struct TaskAncestryRow {
 	parent_id: Option<Uuid>,
 	started_by_duty: Option<Uuid>,
 	thread_id: Uuid,
 }
 
-#[derive(serde::Deserialize)]
+crate::native_record!(TaskAncestryRow {
+	parent_id,
+	started_by_duty,
+	thread_id,
+});
+
 struct ScriptRunCauseRow {
 	duty_id: Uuid,
 	event_id: Option<Uuid>,
 }
+
+crate::native_record!(ScriptRunCauseRow { duty_id, event_id });
 
 /// Walks Task and conducted Card ancestry from `run_task_id` to find the
 /// originating Duty Task so `task_delegate`, Conductor teams, and sub-threads
@@ -462,7 +468,7 @@ pub(crate) async fn resolve_cause(
 				.columns(["parent_id", "started_by_duty", "thread_id"].map(Alias::new))
 				.from(Alias::new("tasks"))
 				.and_where(Expr::col("tenant").eq(tenant.to_owned()))
-				.and_where(Expr::col("id").eq(current))
+				.and_where(Expr::col("id").eq(Expr::value(current)))
 				.limit(1)
 				.to_string(PostgresQueryBuilder),
 		)
@@ -482,12 +488,12 @@ pub(crate) async fn resolve_cause(
 					.column(Alias::new("chain_depth"))
 					.from(Alias::new("duty_events"))
 					.and_where(Expr::col("tenant").eq(tenant.to_owned()))
-					.and_where(Expr::col("task_id").eq(Some(current)))
+					.and_where(Expr::col("task_id").eq(Expr::value(current)))
 					.order_by(Alias::new("seq"), Order::Desc)
 					.limit(1)
 					.to_string(PostgresQueryBuilder),
 			)
-			.fetch_optional(&mut *tx)
+			.scalar_optional(&mut *tx)
 			.await?;
 			return Ok(EventCause {
 				cause_task_id: Some(current),
@@ -500,7 +506,7 @@ pub(crate) async fn resolve_cause(
 				.columns(["duty_id", "event_id"].map(Alias::new))
 				.from(Alias::new("duty_script_runs"))
 				.and_where(Expr::col("tenant").eq(tenant.to_owned()))
-				.and_where(Expr::col("task_id").eq(current))
+				.and_where(Expr::col("task_id").eq(Expr::value(current)))
 				.limit(1)
 				.to_string(PostgresQueryBuilder),
 		)
@@ -514,11 +520,11 @@ pub(crate) async fn resolve_cause(
 						.column(Alias::new("chain_depth"))
 						.from(Alias::new("duty_events"))
 						.and_where(Expr::col("tenant").eq(tenant.to_owned()))
-						.and_where(Expr::col("id").eq(ev_id))
+						.and_where(Expr::col("id").eq(Expr::value(ev_id)))
 						.limit(1)
 						.to_string(PostgresQueryBuilder),
 				)
-				.fetch_optional(&mut *tx)
+				.scalar_optional(&mut *tx)
 				.await?
 			} else {
 				None
@@ -538,11 +544,11 @@ pub(crate) async fn resolve_cause(
 				.column(Alias::new("card_thread_id"))
 				.from(Alias::new("threads"))
 				.and_where(Expr::col("tenant").eq(tenant.to_owned()))
-				.and_where(Expr::col("id").eq(task.thread_id))
+				.and_where(Expr::col("id").eq(Expr::value(task.thread_id)))
 				.limit(1)
 				.to_string(PostgresQueryBuilder),
 		)
-		.fetch_optional(&mut *tx)
+		.scalar_optional(&mut *tx)
 		.await?
 		.flatten();
 		if let Some(parent_thread) = card_parent {
@@ -551,13 +557,13 @@ pub(crate) async fn resolve_cause(
 					.column(Alias::new("task_id"))
 					.from(Alias::new("task_executions"))
 					.and_where(Expr::col("tenant").eq(tenant.to_owned()))
-					.and_where(Expr::col("thread_id").eq(parent_thread))
+					.and_where(Expr::col("thread_id").eq(Expr::value(parent_thread)))
 					.and_where(Expr::col("agent_id").eq(aidash_domain::tool::conductor::ID))
 					.order_by(Alias::new("created_at"), Order::Asc)
 					.limit(1)
 					.to_string(PostgresQueryBuilder),
 			)
-			.fetch_optional(&mut *tx)
+			.scalar_optional(&mut *tx)
 			.await?;
 			if let Some(parent_task) = conductor_task
 				&& parent_task != current
@@ -606,14 +612,14 @@ pub(crate) async fn count_by_event_id(
 ) -> Result<usize> {
 	let count: i64 = native::query_scalar(
 		&Query::select()
-			.expr(Expr::col("id").count())
+			.expr(Func::count(Expr::col("id").into()))
 			.from(Alias::new("duty_events"))
 			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
-			.and_where(Expr::col("event_id").eq(event_id))
+			.and_where(Expr::col("event_id").eq(Expr::value(event_id)))
 			.and_where(Expr::col("redelivered_from").is_null())
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_one(tx)
+	.scalar_one(tx)
 	.await?;
 	Ok(count.max(0) as usize)
 }
@@ -702,19 +708,19 @@ pub(crate) async fn pending_duties(
 	query
 		.column(Alias::new("tenant"))
 		.column(Alias::new("duty_id"))
-		.expr_as(Expr::col("seq").min(), Alias::new("min_seq"))
+		.expr_as(Func::min(Expr::col("seq").into()), Alias::new("min_seq"))
 		.from(Alias::new("duty_events"))
 		.and_where(Expr::col("outcome").eq("pending"))
 		.and_where(
 			Condition::any()
 				.add(Expr::col("next_retry_at").is_null())
-				.add(Expr::col("next_retry_at").lte(now)),
+				.add(Expr::col("next_retry_at").lte(Expr::value(now))),
 		)
 		.group_by_columns(["tenant", "duty_id"].map(Alias::new))
 		.order_by(Alias::new("min_seq"), Order::Asc)
 		.limit(limit);
 	if let Some(after_seq) = after_seq {
-		query.and_having(Expr::col("seq").min().gt(after_seq));
+		query.and_having(Func::min(Expr::col("seq").into()).gt(after_seq));
 	}
 	native::query_as(&query.to_string(PostgresQueryBuilder))
 		.fetch_all(pool.in_scope(&scope))
@@ -836,7 +842,10 @@ pub(crate) async fn booked_triggers_for_duty(
 			.and_where(Expr::col((Alias::new("b"), Alias::new("tenant"))).eq(tenant.to_owned()))
 			.and_where(
 				Condition::any()
-					.add(Expr::col((Alias::new("b"), Alias::new("trigger_id"))).eq(duty))
+					.add(
+						Expr::col((Alias::new("b"), Alias::new("trigger_id")))
+							.eq(Expr::value(duty)),
+					)
 					.add(Expr::exists(
 						Query::select()
 							.expr(Expr::value(1_i32))
@@ -849,13 +858,16 @@ pub(crate) async fn booked_triggers_for_duty(
 								Expr::col((Alias::new("t"), Alias::new("id")))
 									.equals((Alias::new("b"), Alias::new("trigger_id"))),
 							)
-							.and_where(Expr::col((Alias::new("t"), Alias::new("duty_id"))).eq(duty))
+							.and_where(
+								Expr::col((Alias::new("t"), Alias::new("duty_id")))
+									.eq(Expr::value(duty)),
+							)
 							.to_owned(),
 					)),
 			)
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_all(&mut *tx)
+	.scalar_all(&mut *tx)
 	.await
 }
 
@@ -872,19 +884,19 @@ pub(crate) async fn oldest_due_pending_for_trigger(
 			.column(Alias::new("id"))
 			.from(Alias::new("duty_events"))
 			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
-			.and_where(Expr::col("duty_id").eq(duty))
-			.and_where(Expr::col("trigger_id").eq(trigger))
+			.and_where(Expr::col("duty_id").eq(Expr::value(duty)))
+			.and_where(Expr::col("trigger_id").eq(Expr::value(trigger)))
 			.and_where(Expr::col("outcome").eq("pending"))
 			.and_where(
 				Condition::any()
 					.add(Expr::col("next_retry_at").is_null())
-					.add(Expr::col("next_retry_at").lte(now)),
+					.add(Expr::col("next_retry_at").lte(Expr::value(now))),
 			)
 			.order_by(Alias::new("seq"), Order::Asc)
 			.limit(1)
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_optional(&mut *tx)
+	.scalar_optional(&mut *tx)
 	.await
 }
 
@@ -899,13 +911,13 @@ pub(crate) async fn head_pending_event(
 			.column(Alias::new("id"))
 			.from(Alias::new("duty_events"))
 			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
-			.and_where(Expr::col("duty_id").eq(duty))
+			.and_where(Expr::col("duty_id").eq(Expr::value(duty)))
 			.and_where(Expr::col("outcome").eq("pending"))
 			.order_by(Alias::new("seq"), Order::Asc)
 			.limit(1)
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_optional(&mut *tx)
+	.scalar_optional(&mut *tx)
 	.await
 }
 
@@ -936,7 +948,7 @@ pub(crate) async fn upsert_delayed_event(
 			.limit(1)
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_optional(&mut *tx)
+	.scalar_optional(&mut *tx)
 	.await?
 	.unwrap_or(0);
 	let delta = new_bytes - existing_bytes;
@@ -1025,12 +1037,17 @@ pub(crate) async fn cancel_delayed_event(
 	Ok(result.rows_affected() > 0)
 }
 
-#[derive(serde::Deserialize)]
 pub(crate) struct DueDelayedRef {
 	pub tenant: String,
 	pub id: Uuid,
 	pub deliver_at: DateTime<Utc>,
 }
+
+crate::native_record!(DueDelayedRef {
+	tenant,
+	id,
+	deliver_at,
+});
 
 /// Lists Delayed Events across Tenants whose `deliver_at <= now`, paged on `(deliver_at, id)` (#1656).
 pub(crate) async fn due_delayed_events(
@@ -1043,7 +1060,7 @@ pub(crate) async fn due_delayed_events(
 	let mut query = Query::select()
 		.columns(["tenant", "id", "deliver_at"].map(Alias::new))
 		.from(Alias::new("duty_delayed_events"))
-		.and_where(Expr::col("deliver_at").lte(now))
+		.and_where(Expr::col("deliver_at").lte(Expr::value(now)))
 		.order_by(Alias::new("deliver_at"), Order::Asc)
 		.order_by(Alias::new("id"), Order::Asc)
 		.limit(limit)
@@ -1051,11 +1068,11 @@ pub(crate) async fn due_delayed_events(
 	if let Some((after_at, after_id)) = after {
 		query.and_where(
 			Condition::any()
-				.add(Expr::col("deliver_at").gt(after_at))
+				.add(Expr::col("deliver_at").gt(Expr::value(after_at)))
 				.add(
 					Expr::col("deliver_at")
-						.eq(after_at)
-						.and(Expr::col("id").gt(after_id)),
+						.eq(Expr::value(after_at))
+						.and(Expr::col("id").gt(Expr::value(after_id))),
 				),
 		);
 	}
@@ -1090,7 +1107,7 @@ pub(crate) async fn take_delayed_event(
 		&Query::delete()
 			.from_table(Alias::new("duty_delayed_events"))
 			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
-			.and_where(Expr::col("id").eq(id))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
 			.to_string(PostgresQueryBuilder),
 	)
 	.execute(&mut *tx)
@@ -1191,11 +1208,14 @@ pub(crate) async fn waiting_stats(
 ) -> Result<(u64, Option<DateTime<Utc>>)> {
 	let row: WaitingStatsRow = native::query_as(
 		&Query::select()
-			.expr_as(Expr::col("id").count(), Alias::new("count"))
-			.expr_as(Expr::col("received_at").min(), Alias::new("oldest"))
+			.expr_as(Func::count(Expr::col("id").into()), Alias::new("count"))
+			.expr_as(
+				Func::min(Expr::col("received_at").into()),
+				Alias::new("oldest"),
+			)
 			.from(Alias::new("duty_events"))
 			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
-			.and_where(Expr::col("duty_id").eq(duty))
+			.and_where(Expr::col("duty_id").eq(Expr::value(duty)))
 			.and_where(Expr::col("outcome").eq("pending"))
 			.to_string(PostgresQueryBuilder),
 	)

@@ -4550,3 +4550,114 @@ test("MCP_CONNECTION human requests support inline Connect and API key entry in 
       },
     });
 });
+
+test("duty panel shows Events section, waiting summary, outcome filter, hidden payload hint, and triggers redelivery", async ({
+  page,
+}) => {
+  await setup(page, { locale: "en-US", subject: true });
+  const duty = {
+    id: "duty-events-1",
+    title: "Deploy watcher",
+    mission: "Watch builds",
+    procedure: "",
+    agent: { id: "reporter", version: "1.0.0" },
+    trigger: null,
+    next_scheduled_at: null,
+    status: "active",
+    halt: null,
+    requester: "alice",
+    mine: true,
+    may_edit: true,
+    may_manage: true,
+    may_resume: false,
+    may_take_over: false,
+    max_lateness_seconds: 3600,
+    pause_after_failures: 3,
+    waiting_count: 1,
+    oldest_waiting_at: "2026-12-13T10:00:00Z",
+  };
+  let events = [
+    {
+      id: "ev-pending",
+      seq: 1,
+      source: "topic",
+      topic: "builds",
+      event_key: "sha-1",
+      received_at: "2026-12-13T10:00:00Z",
+      payload_visible: false,
+      outcome: "pending",
+      reason: null,
+    },
+    {
+      id: "ev-failed",
+      seq: 2,
+      source: "topic",
+      topic: "builds",
+      event_key: "sha-2",
+      received_at: "2026-12-13T10:01:00Z",
+      payload_visible: false,
+      outcome: "failed",
+      reason: "the Requester lost access",
+    },
+  ];
+  await page.route("**/api/duties?scope=mine", (route) =>
+    route.fulfill({ json: [duty] }),
+  );
+  await page.route("**/api/duties/duty-events-1/ticks", (route) =>
+    route.fulfill({ json: [] }),
+  );
+  await page.route("**/api/duties/duty-events-1/triggers", (route) =>
+    route.fulfill({
+      json: [
+        {
+          id: "trig-1",
+          kind: "topic",
+          node: "default",
+          topic: "builds",
+          while_busy: "latest_per_key",
+          allow_own_events: false,
+        },
+      ],
+    }),
+  );
+  await page.route("**/api/duties/duty-events-1/events", (route) =>
+    route.fulfill({ json: events }),
+  );
+  let redeliveredPath: string | null = null;
+  await page.route(
+    "**/api/duties/duty-events-1/events/ev-failed/redeliver",
+    (route) => {
+      redeliveredPath = new URL(route.request().url()).pathname;
+      events = [
+        ...events,
+        {
+          id: "ev-replay",
+          seq: 3,
+          source: "topic",
+          topic: "builds",
+          event_key: "sha-2",
+          received_at: "2026-12-13T10:02:00Z",
+          payload_visible: true,
+          outcome: "started",
+          reason: null,
+        },
+      ];
+      return route.fulfill({ json: events[2] });
+    },
+  );
+
+  await page.goto("/collaboration");
+  const list = page.getByRole("region", { name: "Duties", exact: true });
+  await list.getByRole("button", { name: "History", exact: true }).click();
+  await expect(list.getByText(/1 waiting/)).toBeVisible();
+  await expect(
+    list.getByText(/payload hidden until node\.read passes/).first(),
+  ).toBeVisible();
+
+  await list.getByLabel("Filter outcomes").selectOption("failed");
+  await expect(list.getByText(/ev-pending|pending/)).toHaveCount(0);
+  await list.getByRole("button", { name: "Redeliver", exact: true }).click();
+  await expect
+    .poll(() => redeliveredPath)
+    .toBe("/api/duties/duty-events-1/events/ev-failed/redeliver");
+});
