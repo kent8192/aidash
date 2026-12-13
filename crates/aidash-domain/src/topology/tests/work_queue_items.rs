@@ -102,6 +102,32 @@ fn independent_items_isolate_ocr_asks_and_deliver_on_opposite_reply_order() {
 		}]
 	);
 
+	// A workspace UUID is not the declared link. Keep the work available
+	// for an explicit correction without disclosing any other route.
+	let before = serde_json::to_value(&item1).unwrap();
+	let wrong_thread = item1
+		.ask(
+			&doc,
+			"reader",
+			"abcd1234-5678-4abc-80de-1234567890ab",
+			"reviewer",
+			"check page 1",
+		)
+		.unwrap_err();
+	assert_eq!(serde_json::to_value(&item1).unwrap(), before);
+	assert!(
+		wrong_thread.contains("Thread ID declared in the Topology"),
+		"{wrong_thread}"
+	);
+	assert!(!wrong_thread.contains("link-0"));
+	assert_eq!(
+		item1
+			.ask(&doc, "reader", "link-0", "feeder", "unlinked")
+			.unwrap_err(),
+		wrong_thread
+	);
+	assert_eq!(serde_json::to_value(&item1).unwrap(), before);
+
 	// Both items ask their own reviewer independently.
 	assert_eq!(
 		item1
