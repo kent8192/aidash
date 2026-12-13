@@ -278,6 +278,57 @@ class TaskPodTests(TestCase):
             lambda _controller, _path, _body: {'quiescent': True},
         )
 
+    def test_verified_successor_can_inspect_before_adopting_an_ended_layer(self):
+        from execution_pod import ExecutionPodError
+
+        old = binding()
+        manager, stopped = self.quiesce_manager()
+        self.send(manager, '/v2/pods/ensure', old)
+        marker = manager.root / old['pod_id'] / 'placement.json'
+        before = marker.read_bytes()
+        successor = dict(old, task_id=str(uuid4()), pod_generation=3, task_generation=3)
+        deadline = int(time.time()) + 30
+        owner = dict(
+            fence={k: successor[k] for k in ('pod_id', 'pod_generation', 'task_id', 'task_generation')},
+            layer_id=old['layer_id'], scratch_space_id=old['scratch_space_id'], expires_at=deadline,
+        )
+        request = dict(
+            placement=successor, confirmed_layer_owner=owner, lease_expires_at=deadline,
+            inspect_only=True, stint_id=str(uuid4()),
+        )
+        inspected = []
+
+        def inspect(controller, route, body):
+            self.assertNotIn('confirmed_layer_owner', body)
+            self.assertTrue(body['inspect_only'])
+            inspected.append(body['stint_id'])
+            return {'claim': 'missing'}
+
+        def call(**changes):
+            return manager.request(
+                successor['task_id'], '/v2/layer/checkpoint', dict(request, **changes), inspect,
+            )
+
+        # An older checkpoint handler must never interpret inspection as capture.
+        with patch('layer_checkpoint.inspect_archive_state', None, create=True):
+            with self.assertRaises((ValueError, ExecutionPodError)):
+                call()
+        with patch('layer_checkpoint.inspect_archive_state', create=True):
+            for changes in (
+                dict(confirmed_layer_owner=None), dict(confirmed_layer_owner=dict(owner, expires_at=1)),
+                dict(confirmed_layer_owner=dict(owner, layer_id=str(uuid4()))),
+                dict(confirmed_layer_owner=dict(owner, scratch_space_id=str(uuid4()))),
+                dict(confirmed_layer_owner=dict(owner, fence={})), dict(snapshot=True),
+                dict(inspect_only=1), dict(lease_expires_at=1, confirmed_layer_owner=dict(owner, expires_at=1)),
+            ):
+                with self.subTest(changes=changes), self.assertRaises((ValueError, ExecutionPodError)):
+                    call(**changes)
+            self.assertEqual(call(), {'claim': 'missing'})
+
+        self.assertEqual(inspected, [request['stint_id']])
+        self.assertEqual(marker.read_bytes(), before)
+        self.assertEqual(stopped, [])
+
     def test_handover_requires_verified_ownership_and_an_adopting_route(self):
         from execution_pod import ExecutionPodError
 

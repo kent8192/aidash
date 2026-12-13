@@ -407,6 +407,7 @@ class TaskPods:
         if 'confirmed_layer_owner' in body:
             body = body.copy()
             owner = body.pop('confirmed_layer_owner')
+        inspection = path == '/v2/layer/checkpoint' and body.get('inspect_only') is True
         logical = binding['scratch_space_id']
         if body.get('scratch_space_id', logical) != logical:
             raise ValueError('Scratch Space differs from Task placement')
@@ -432,7 +433,7 @@ class TaskPods:
                         previous['task_id'] in (None, task)
                         or (
                             path in ADOPT_PLACEMENT
-                            and 'inspect_only' not in body
+                            and ('inspect_only' not in body or inspection)
                             and confirms_layer_owner(owner, binding, body.get('lease_expires_at'))
                         )
                     )
@@ -453,6 +454,20 @@ class TaskPods:
                         **fence_detail(binding, previous),
                         same_layer=same_layer, next_generation=next_generation, pool_claim=pool_claim,
                     )
+            # An ended Task must inspect before capture, even when its successor
+            # never ran. Keep the marker and the old writer intact for adoption.
+            if inspection:
+                import layer_checkpoint
+
+                if body.get('snapshot') is True:
+                    raise ValueError('inspect_only cannot be combined with snapshot')
+                # Runners predating the inventory protocol treat this as a write.
+                if not callable(getattr(layer_checkpoint, 'inspect_archive_state', None)):
+                    raise ValueError('checkpoint inspection is unavailable')
+                self.confirm(key, body['lease_expires_at'])
+                return dispatch(
+                    self.controller(binding), path, dict(body, scratch_space_id=allocation_key(binding)),
+                )
             if path == '/v2/layer/checkpoint' and previous is None and body.get('snapshot') is not True:
                 self.confirm(key, body['lease_expires_at'])
                 controller = self.controller(binding)
