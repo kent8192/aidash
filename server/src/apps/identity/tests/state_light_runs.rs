@@ -172,7 +172,13 @@ async fn task_run_list_and_detail_bound_sql_round_trips_and_respect_revocation(
 	let add_message = async || {
 		let message = f
 			.store
-			.message_record(&TEST_FIXTURE, thread, "alice", "Shared source", None)
+			.message_record(
+				&TEST_FIXTURE,
+				thread,
+				"alice",
+				"Shared source",
+				Some(&format!("shared-source:{}", Uuid::new_v4())),
+			)
 			.await
 			.unwrap();
 		edge(outputs, leaf, "message", message.id).await;
@@ -185,11 +191,16 @@ async fn task_run_list_and_detail_bound_sql_round_trips_and_respect_revocation(
 	let list = format!("/api/tasks/{task}/executions");
 	let detail = format!("/api/executions/{reader}");
 	let measure = async |path: &str| {
-		let (status, warmup) = common::request(&app, &token, "GET", path, Value::Null).await;
-		assert_eq!(status, 200, "{warmup}");
-		let ((status, body), sql) =
-			statements::recorded(common::request(&app, &token, "GET", path, Value::Null)).await;
+		let (status, body) = common::request(&app, &token, "GET", path, Value::Null).await;
 		assert_eq!(status, 200, "{body}");
+		// The SQL subscriber is scoped to this future. Dispatch the measured
+		// request through the same production router on the recorder's thread.
+		let request = http::Request::get(path)
+			.header("authorization", format!("Bearer {token}"))
+			.body(bytes::Bytes::new())
+			.unwrap();
+		let (response, sql) = statements::recorded(app.clone().native_oneshot(request)).await;
+		assert_eq!(response.unwrap().status.as_u16(), 200);
 		if path == list {
 			assert_eq!(body["items"].as_array().unwrap().len(), 1);
 			assert_eq!(body["items"][0]["id"], json!(reader));
