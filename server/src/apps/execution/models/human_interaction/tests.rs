@@ -760,14 +760,15 @@ async fn transfer_rejects_remote_and_cancelled_runs_without_mutating_requests(
 		.create_thread(&scope, "alice", "Guards")
 		.await
 		.unwrap();
-	let task_a = store
-		.create_task(&scope, thread.id, &new_task("Source"), "alice", None)
-		.await
-		.unwrap();
-	let task_b = store
-		.create_task(&scope, thread.id, &new_task("Target"), "alice", None)
-		.await
-		.unwrap();
+	// A home Node admits one execution per Task. Each case exercises
+	// a distinct Run on the same Card.
+	let task = async |title: &str| {
+		store
+			.create_task(&scope, thread.id, &new_task(title), "alice", None)
+			.await
+			.unwrap()
+			.id
+	};
 
 	let local_from = insert_run(
 		&store,
@@ -775,7 +776,7 @@ async fn transfer_rejects_remote_and_cancelled_runs_without_mutating_requests(
 		&local_run_record(
 			&store,
 			thread.id,
-			task_a.id,
+			task("Local source").await,
 			&RunState::Ready(ReadyState {}),
 			&RecoveryState::default(),
 			&Context::default(),
@@ -799,7 +800,7 @@ async fn transfer_rejects_remote_and_cancelled_runs_without_mutating_requests(
 		&local_run_record(
 			&store,
 			thread.id,
-			task_b.id,
+			task("Remote target").await,
 			&RunState::Ready(ReadyState {}),
 			&RecoveryState::default(),
 			&remote_context,
@@ -809,7 +810,7 @@ async fn transfer_rejects_remote_and_cancelled_runs_without_mutating_requests(
 	let mut cancelled_to = local_run_record(
 		&store,
 		thread.id,
-		task_b.id,
+		task("Cancelled target").await,
 		&RunState::Ready(ReadyState {}),
 		&RecoveryState::default(),
 		&Context::default(),
@@ -820,7 +821,7 @@ async fn transfer_rejects_remote_and_cancelled_runs_without_mutating_requests(
 	let mut cancelled_from = local_run_record(
 		&store,
 		thread.id,
-		task_a.id,
+		task("Cancelled source").await,
 		&RunState::Ready(ReadyState {}),
 		&RecoveryState::default(),
 		&Context::default(),
@@ -833,7 +834,7 @@ async fn transfer_rejects_remote_and_cancelled_runs_without_mutating_requests(
 		&local_run_record(
 			&store,
 			thread.id,
-			task_b.id,
+			task("Active target").await,
 			&RunState::Ready(ReadyState {}),
 			&RecoveryState::default(),
 			&Context::default(),
@@ -897,7 +898,7 @@ async fn transfer_rejects_remote_and_cancelled_runs_without_mutating_requests(
 		&local_run_record(
 			&store,
 			thread.id,
-			task_a.id,
+			task("Completed source").await,
 			&RunState::Completed(aidash_domain::TerminalState {}),
 			&RecoveryState::default(),
 			&Context::default(),

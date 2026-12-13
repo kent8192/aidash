@@ -2176,7 +2176,17 @@ mod tests {
 				DeploymentId::parse("aidash://journal").unwrap(),
 			)
 			.await
-			.unwrap();
+			.unwrap()
+			.with_cache_salt(Some(
+				aidash_integrations::inference::CacheSaltKeys::new(
+					&[aidash_integrations::inference::CacheSaltKey {
+						version: 1,
+						secret: "fixture-cache-salt-secret".into(),
+					}],
+					1,
+				)
+				.unwrap(),
+			));
 			let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
 			let acme = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 			let registry =

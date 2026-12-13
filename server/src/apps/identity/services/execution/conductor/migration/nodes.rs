@@ -1731,7 +1731,9 @@ mod tests {
 					"control_source",
 					"context",
 					"pending",
+					"created_at",
 					"lease_owner",
+					"lease_until",
 				]
 				.map(Alias::new),
 			)
@@ -1749,7 +1751,9 @@ mod tests {
 				Expr::value(control_source),
 				Expr::value(json!({})),
 				Expr::value(json!({})),
+				Expr::value(Utc::now()),
 				Expr::value(lease_owner),
+				Expr::value(lease_owner.map(|_| Utc::now() + chrono::Duration::minutes(1))),
 			])
 			.build(PostgresQueryBuilder);
 		tx.execute(&sql, reinhardt::db::orm::execution::convert_values(values))
@@ -1834,8 +1838,12 @@ mod tests {
 		for name in [local_node.as_str(), "coord-peer"] {
 			let (sql, values) = Query::insert()
 				.into_table(Alias::new("node_names"))
-				.columns(["name", "tenant"].map(Alias::new))
-				.values_panic([Expr::value(name), Expr::value("acme")])
+				.columns(["name", "tenant", "created_at"].map(Alias::new))
+				.values_panic([
+					Expr::value(name),
+					Expr::value("acme"),
+					Expr::value(Utc::now()),
+				])
 				.on_conflict(
 					reinhardt::query::OnConflict::column(Alias::new("name"))
 						.do_nothing()
@@ -1978,6 +1986,10 @@ mod tests {
 			.value(Alias::new("phase"), Expr::value("CANCELLED"))
 			.value(Alias::new("control"), Expr::value("CANCELLED"))
 			.value(Alias::new("lease_owner"), Expr::value(Option::<Uuid>::None))
+			.value(
+				Alias::new("lease_until"),
+				Expr::value(Option::<chrono::DateTime<Utc>>::None),
+			)
 			.and_where(Expr::col("id").eq(Expr::value(admission_id)))
 			.build(PostgresQueryBuilder);
 		tx.execute(&sql, reinhardt::db::orm::execution::convert_values(values))
