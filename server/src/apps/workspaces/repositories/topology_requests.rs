@@ -1177,13 +1177,22 @@ mod tests {
 			Err(Error::Refused(_))
 		));
 
+		let mut selected = sample_move_plan("m-select", &piece_id, "b");
+		assert!(matches!(
+			require_proposed_mappings(
+				&mut access,
+				&run,
+				&json!({"request": msg.id, "migration": selected})
+			)
+			.await,
+			Err(Error::Refused(_))
+		));
+
+		selected["mappings"][0]["destinations"][0]["instruction"] = json!("Take over");
 		require_proposed_mappings(
 			&mut access,
 			&run,
-			&json!({
-				"request": msg.id,
-				"migration": sample_move_plan("m-select", &piece_id, "b")
-			}),
+			&json!({"request": msg.id, "migration": selected}),
 		)
 		.await
 		.unwrap();

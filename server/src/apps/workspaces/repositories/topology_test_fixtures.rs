@@ -393,9 +393,9 @@ pub(crate) fn doc_agents(ids: &[&str], with_node: bool) -> Value {
 	json!({
 		"participants": participants,
 		"threads": [],
-		"entry_points": [ids[0]],
-		"exit_points": [ids[ids.len() - 1]],
-		"why_entry_exit": "Flow"
+		"entry_points": ids,
+		"exit_points": ids,
+		"why_entry_exit": "Each writer returns its own work"
 	})
 }
 
