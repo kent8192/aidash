@@ -259,7 +259,8 @@ async fn watcher_failed(
 			None,
 			event_repository::StorageCheck::Unchecked,
 		)
-		.await
+		.await?;
+		Ok(())
 	}
 	.await;
 	match result {
