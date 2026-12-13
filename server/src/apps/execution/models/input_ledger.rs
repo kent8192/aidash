@@ -18,8 +18,8 @@ use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::Model;
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::{
-	Alias, Condition, Expr, ExprTrait, IntoIden, LockType, OnConflict, PostgresQueryBuilder, Query,
-	QueryStatementBuilder, SimpleExpr,
+	Alias, Condition, Expr, ExprTrait, IntoIden, LockBehavior, LockType, OnConflict,
+	PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
 };
 use uuid::Uuid;
 
@@ -169,12 +169,33 @@ impl RunInput {
 		tx: &mut dyn TransactionExecutor,
 		run: Uuid,
 	) -> Result<RunContract> {
-		let (sql, values) = Query::select()
-			.column(Alias::new("id"))
+		Self::locked_run_with(tx, run, None).await
+	}
+
+	/// A Work Queue may already hold another Run or the global event lock.
+	/// Preserve the database error so the transaction owner can retry the
+	/// whole operation. A contended receiver is never absent (ADR 0215).
+	pub(crate) async fn queue_receiver(
+		tx: &mut dyn TransactionExecutor,
+		run: Uuid,
+	) -> Result<RunContract> {
+		Self::locked_run_with(tx, run, Some(LockBehavior::Nowait)).await
+	}
+
+	async fn locked_run_with(
+		tx: &mut dyn TransactionExecutor,
+		run: Uuid,
+		behavior: Option<LockBehavior>,
+	) -> Result<RunContract> {
+		let mut row = Query::select();
+		row.column(Alias::new("id"))
 			.from(Alias::new("task_executions"))
 			.and_where(Expr::col("id").eq(Expr::value(run)))
-			.lock(LockType::NoKeyUpdate)
-			.build(PostgresQueryBuilder);
+			.lock(LockType::NoKeyUpdate);
+		if let Some(behavior) = behavior {
+			row.lock_behavior(behavior);
+		}
+		let (sql, values) = row.build(PostgresQueryBuilder);
 		tx.fetch_optional(&sql, convert_values(values))
 			.await?
 			.ok_or_else(|| Error::NotFound("run".into()))?;
