@@ -278,11 +278,18 @@ async fn legacy(
 }
 
 fn legacy_requests(exec: &ItemExecution, who: &str) -> Option<BTreeSet<String>> {
-	if exec.entries.len()!=1 || exec.judge_not_yet_attempts!=0 || exec.source_link.is_some()
-        || exec.history.iter().enumerate().any(|(i,e)|e.seq!=i as u64+1 || matches!(e.operation.as_str(),
-            "back_pass"|"not_yet"|"correction_received"|"retry"|"host_return" if e.request_id.is_none())) {
-        return None;
-    }
+	if exec.entries.len() != 1
+		|| exec.judge_not_yet_attempts != 0
+		|| exec.source_link.is_some()
+		|| exec.history.iter().enumerate().any(|(i, e)| {
+			e.seq != i as u64 + 1
+				|| matches!(
+					e.operation.as_str(),
+					"back_pass" | "not_yet" | "correction_received" | "retry"
+				) || e.operation == "host_return" && e.request_id.is_none()
+		}) {
+		return None;
+	}
 	let entry = exec.entries.first()?;
 	let mut passes = exec.history.iter().filter(|e| e.operation == "pass");
 	let exit = passes.next()?;
@@ -330,7 +337,8 @@ fn submitter(runtime: &teams::Runtime, queue: &str, item: &str) -> Option<Uuid> 
 	let q = &runtime.queues[queue];
 	let wave = &q.state.items[item].wave;
 	match q.wave_waiters.get(wave)? {
-		None => runtime.conductor,
+		// The Conductor can inspect source and Pass waves without a wake.
+		None => None,
 		Some(seat) => {
 			runtime
 				.members
@@ -456,6 +464,8 @@ pub(crate) async fn wave(
 	let mut counts = Counts::default();
 	let mut items = Vec::new();
 	let mut completed = 0;
+	let mut required_met = 0;
+	let mut required_items = 0;
 	let mut summary = q.summary();
 	summary.items.retain(|e| e.wave == wave);
 	if summary.items.is_empty() {
@@ -475,6 +485,10 @@ pub(crate) async fn wave(
 					== exec.deliveries.values().filter(|d| d.delivered()).count()
 			{
 				counts.count_item(exec.deliveries.values(), &selected);
+				if exec.requirement(queue).is_some() {
+					required_items += 1;
+					required_met += usize::from(exec.acceptance_met(queue));
+				}
 				for d in exec.deliveries.values().filter(|d| d.delivered()) {
 					deliveries.push(
 						json!({"recipient":d.recipient,"state":d.state(),"version":d.version(),
@@ -485,7 +499,9 @@ pub(crate) async fn wave(
 		}
 		items.push(json!({"item_id":entry.item_id,"status":entry.status,"deliveries":deliveries}));
 	}
-	Ok(json!({"queue":queue,"wave":wave,"completed":completed,"counts":counts,"items":items}))
+	Ok(
+		json!({"queue":queue,"wave":wave,"completed":completed,"required_items":required_items,"requirements_met":required_met,"counts":counts,"items":items}),
+	)
 }
 
 pub(crate) async fn conductor_wave(access: &mut Access, run: &Run, input: &Value) -> Result<Value> {
@@ -694,4 +710,47 @@ pub(crate) async fn remote_read(
 		evidence(mapped, q, item, d).await?
 	};
 	Ok(response(id, q, item, d, result))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use aidash_domain::topology::work_queue::QueueEvent;
+
+	#[test]
+	fn legacy_read_requires_one_intact_path_and_cannot_turn_into_acceptance() {
+		let mut exec = ItemExecution::new("page", 1, BTreeSet::from(["reader".to_owned()]));
+		exec.phase = ItemPhase::Completed;
+		for (operation, from, to, id) in [
+			("ask", "reader", "reviewer", Some("a")),
+			("work_return", "reviewer", "reader", Some("a")),
+			("pass", "reader", "collector", None),
+			("complete", "", "", None),
+			("deliver", "", "collector", None),
+		] {
+			exec.history.push(QueueEvent {
+				seq: exec.history.len() as u64 + 1,
+				operation: operation.into(),
+				from: Some(from.into()),
+				to: Some(to.into()),
+				request_id: id.map(str::to_owned),
+				..QueueEvent::default()
+			});
+		}
+		let status = |item: &ItemExecution| {
+			Delivery::new("collector".into(), legacy_requests(item, "collector"))
+				.evidence(&item.history)
+				.status
+		};
+		assert_eq!(status(&exec), EvidenceStatus::Verified);
+		assert!(exec.deliveries.is_empty());
+		let mut missing = exec.clone();
+		missing.history.remove(1);
+		assert_eq!(status(&missing), EvidenceStatus::Unverifiable);
+		let mut revised = exec.clone();
+		revised.judge_not_yet_attempts = 1;
+		assert_eq!(status(&revised), EvidenceStatus::Unverifiable);
+		exec.history[1].request_id = Some("sibling".into());
+		assert_eq!(status(&exec), EvidenceStatus::Unverifiable);
+	}
 }

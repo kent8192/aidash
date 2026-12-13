@@ -196,6 +196,13 @@ impl Delivery {
 		let Some(requests) = &self.requests else {
 			return Evidence::unavailable();
 		};
+		if history
+			.iter()
+			.enumerate()
+			.any(|(i, e)| e.seq != i as u64 + 1)
+		{
+			return Evidence::unavailable();
+		}
 		let mut replies = Vec::new();
 		for id in requests {
 			let mut events = history.iter().filter(|e| {
