@@ -107,7 +107,13 @@ fn message_text_content(content: &Value) -> String {
 /// scripted participant would otherwise have made its final call.
 fn summary_reply(body: &Value) -> Option<Value> {
 	if body["response_format"]["json_schema"]["name"] != "execution_summary" {
-		return None;
+		// Several queue notices can fill a page of Run inputs. The harness
+		// then withholds task tools until it has a cumulative summary. These
+		// fixtures only deliver team results on that path.
+		return user_text_leaves(body)
+			.iter()
+			.any(|text| text.starts_with("Run-message catch-up:"))
+			.then(|| say("Process the requested pages and check each recipient's delivery."));
 	}
 	// A continuation can surround the JSON with other user content.
 	let retained = body["messages"]
