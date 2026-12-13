@@ -103,6 +103,34 @@ fn message_text_content(content: &Value) -> String {
 		.join("\n")
 }
 
+/// Recovery and reminder turns can trigger compaction even when the
+/// scripted participant would otherwise have made its final call.
+fn summary_reply(body: &Value) -> Option<Value> {
+	if body["response_format"]["json_schema"]["name"] != "execution_summary" {
+		return None;
+	}
+	// A continuation can surround the JSON with other user content.
+	let retained = body["messages"]
+		.as_array()?
+		.iter()
+		.rev()
+		.find_map(|message| {
+			let text = message_text_content(&message["content"]);
+			let (_, ids) = text.rsplit_once("\"previous_item_ids\":")?;
+			serde_json::Deserializer::from_str(ids)
+				.into_iter::<Vec<String>>()
+				.next()?
+				.ok()
+		})
+		.expect("Summary Stage input identifies the previously retained items");
+	Some(say(&json!({
+		"retained": retained,
+		"labels": [],
+		"prose": "Check the Work Queue ledger for outstanding requests and deliveries."
+	})
+	.to_string()))
+}
+
 fn extract_messages(body: &Value) -> (String, String) {
 	let mut all = Vec::new();
 	let mut last_user = String::new();
@@ -675,6 +703,9 @@ async fn exhausted_collector_holds_outstanding_delivery_across_restart_while_sib
 	let router_state = state.clone();
 
 	scenario.respond_with(move |body| {
+		if let Some(reply) = summary_reply(body) {
+			return Some(reply);
+		}
 		let tools = tool_names(body);
 		let (messages_text, last_user_text) = extract_messages(body);
 		let mut st = router_state.lock().unwrap();
@@ -1184,6 +1215,9 @@ async fn cancelled_or_missing_collector_blocks_delivery_without_replaying_to_oth
 	let router_state = state.clone();
 
 	scenario.respond_with(move |body| {
+		if let Some(reply) = summary_reply(body) {
+			return Some(reply);
+		}
 		let tools = tool_names(body);
 		let (messages_text, last_user_text) = extract_messages(body);
 		let mut st = router_state.lock().unwrap();
@@ -1560,6 +1594,9 @@ async fn outside_expert_answers_one_ask_and_ends_leaving_open_ask_blocked_withou
 	let router_state = state.clone();
 
 	scenario.respond_with(move |body| {
+		if let Some(reply) = summary_reply(body) {
+			return Some(reply);
+		}
 		let tools = tool_names(body);
 		let (messages_text, last_user_text) = extract_messages(body);
 		let mut st = router_state.lock().unwrap();
@@ -1854,6 +1891,9 @@ async fn outside_expert_multiple_unanswered_asks_flagged_separately_across_resta
 	let router_state = state.clone();
 
 	scenario.respond_with(move |body| {
+		if let Some(reply) = summary_reply(body) {
+			return Some(reply);
+		}
 		let tools = tool_names(body);
 		let (messages_text, last_user_text) = extract_messages(body);
 		let mut st = router_state.lock().unwrap();
@@ -2125,6 +2165,9 @@ async fn outside_expert_terminal_after_live_lease_recovery_flags_open_ask_withou
 	let router_state = state.clone();
 
 	scenario.respond_with(move |body| {
+		if let Some(reply) = summary_reply(body) {
+			return Some(reply);
+		}
 		let tools = tool_names(body);
 		let (messages_text, last_user_text) = extract_messages(body);
 		let mut st = router_state.lock().unwrap();
