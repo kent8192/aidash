@@ -5222,16 +5222,26 @@ mod intake_fixtures {
 			.unwrap();
 	}
 
-	pub(super) async fn seed_history_event(
-		c: &CoreFixture,
-		duty: Uuid,
-		thread: Uuid,
-		trigger: Uuid,
-		chain_depth: i32,
-		outcome: &str,
-		reason: Option<&str>,
-		payload: Value,
-	) -> Uuid {
+	pub(super) struct SeedHistoryEvent<'a> {
+		pub(super) duty: Uuid,
+		pub(super) thread: Uuid,
+		pub(super) trigger: Uuid,
+		pub(super) chain_depth: i32,
+		pub(super) outcome: &'a str,
+		pub(super) reason: Option<&'a str>,
+		pub(super) payload: Value,
+	}
+
+	pub(super) async fn seed_history_event(c: &CoreFixture, spec: SeedHistoryEvent<'_>) -> Uuid {
+		let SeedHistoryEvent {
+			duty,
+			thread,
+			trigger,
+			chain_depth,
+			outcome,
+			reason,
+			payload,
+		} = spec;
 		let ev_id = Uuid::now_v7();
 		let sql = Query::insert()
 			.into_table(Alias::new("duty_events"))
@@ -6285,7 +6295,7 @@ async fn loop_guard_survives_delegation_and_stops_chain_at_depth_8(
 		let prev_event_id: Uuid = serde_json::from_value(latest_started["id"].clone()).unwrap();
 
 		let emitter_run = match expected_hop {
-			3 | 4 | 5 => intake_fixtures::admit_new_run(&c).await,
+			3..=5 => intake_fixtures::admit_new_run(&c).await,
 			_ => intake_fixtures::admit_child_run(&c, parent_task).await,
 		};
 		match expected_hop {
@@ -7096,26 +7106,30 @@ async fn event_history_before_seq_pages_older_failures_and_redeliver_rejects_dep
 	] {
 		*slot = intake_fixtures::seed_history_event(
 			&c,
-			duty,
-			duty_tid,
-			trig_id,
-			chain_depth,
-			outcome,
-			reason,
-			payload,
+			intake_fixtures::SeedHistoryEvent {
+				duty,
+				thread: duty_tid,
+				trigger: trig_id,
+				chain_depth,
+				outcome,
+				reason,
+				payload,
+			},
 		)
 		.await;
 	}
 	for i in 0..50_i32 {
 		intake_fixtures::seed_history_event(
 			&c,
-			duty,
-			duty_tid,
-			trig_id,
-			0,
-			"started",
-			None,
-			json!({"i": i}),
+			intake_fixtures::SeedHistoryEvent {
+				duty,
+				thread: duty_tid,
+				trigger: trig_id,
+				chain_depth: 0,
+				outcome: "started",
+				reason: None,
+				payload: json!({"i": i}),
+			},
 		)
 		.await;
 	}
