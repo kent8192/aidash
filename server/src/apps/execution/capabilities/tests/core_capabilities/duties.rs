@@ -4734,6 +4734,19 @@ mod intake_fixtures {
 			.unwrap();
 	}
 
+	pub(super) async fn task_execution_id(c: &CoreFixture, task_id: Uuid) -> Uuid {
+		let sql = Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col(Alias::new("task_id")).eq(Expr::value(task_id)))
+			.limit(1)
+			.to_string(PostgresQueryBuilder);
+		sqlx::query_scalar(&sql)
+			.fetch_one(c.f.store.pool.fixture_driver())
+			.await
+			.unwrap()
+	}
+
 	pub(super) async fn assign_conductor_execution(
 		c: &CoreFixture,
 		exec_id: Uuid,
@@ -6306,11 +6319,11 @@ async fn loop_guard_survives_delegation_and_stops_chain_at_depth_8(
 				)
 				.await;
 
-				let conductor_run = intake_fixtures::admit_new_run(&c).await;
+				let conductor_run_id = intake_fixtures::task_execution_id(&c, parent_task).await;
 				intake_fixtures::assign_conductor_execution(
 					&c,
-					conductor_run.id,
-					Some(parent_task),
+					conductor_run_id,
+					None,
 					thread_id,
 					None,
 				)
@@ -6318,7 +6331,7 @@ async fn loop_guard_survives_delegation_and_stops_chain_at_depth_8(
 				intake_fixtures::insert_subnode_fixture(
 					&c,
 					&node,
-					conductor_run.id,
+					conductor_run_id,
 					parent_task,
 					planned_subnode,
 					&format!("hop3-{}", Uuid::new_v4()),
@@ -6335,11 +6348,11 @@ async fn loop_guard_survives_delegation_and_stops_chain_at_depth_8(
 				intake_fixtures::set_thread_card(&c, journal_subnode, thread_id, Some(true)).await;
 				intake_fixtures::set_thread_card(&c, member_thread, journal_subnode, None).await;
 
-				let creator_run = intake_fixtures::admit_new_run(&c).await;
+				let creator_run_id = intake_fixtures::task_execution_id(&c, parent_task).await;
 				intake_fixtures::assign_conductor_execution(
 					&c,
-					creator_run.id,
-					Some(parent_task),
+					creator_run_id,
+					None,
 					thread_id,
 					None,
 				)
@@ -6365,7 +6378,7 @@ async fn loop_guard_survives_delegation_and_stops_chain_at_depth_8(
 					why_entry_exit: "fixture".into(),
 					load_balancing: vec![],
 				};
-				for (sequence, conductor) in [(1_i64, creator_run.id), (2_i64, later_decoy_run.id)]
+				for (sequence, conductor) in [(1_i64, creator_run_id), (2_i64, later_decoy_run.id)]
 				{
 					let je = aidash_domain::topology::journal::Event {
 						sender_task: None,
