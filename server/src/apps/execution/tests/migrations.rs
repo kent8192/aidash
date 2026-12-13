@@ -10454,7 +10454,9 @@ async fn keyless_definitions_move_to_openai_compatible_and_reverse(
 		.unwrap();
 	tx.commit().await.unwrap();
 	let stored = async || {
-		let mut tx = scoped_connection.begin().await.unwrap();
+		let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+			.await
+			.unwrap();
 		let rows: Vec<(String, serde_json::Value)> =
 			sqlx::query_as("SELECT id, metadata -> 'config' FROM registry WHERE tenant = 'acme' AND id IN ('keyless-model','byok-model','openrouter-embedding','openai-embedding','byok-embedding')")
 				.fetch_all(&mut *tx)
@@ -11288,7 +11290,9 @@ async fn saved_topologies_become_one_task_playbooks(#[future] fresh_database: Mi
 		),
 	];
 	{
-		let mut tx = scoped_connection.begin().await.unwrap();
+		let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+			.await
+			.unwrap();
 		for (id, description, config, _) in &fixtures {
 			let entry = json!({
 				"id": id,
@@ -11463,7 +11467,9 @@ async fn playbook_tool_rollback_checks_registered_operations_as_a_scoped_role(
 			.iter()
 			.find(|entry| entry.kind == "tool" && entry.config["operation"] == operation)
 			.unwrap();
-		let mut tx = scoped_connection.begin().await.unwrap();
+		let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+			.await
+			.unwrap();
 		sqlx::query(
 			"INSERT INTO registry (tenant,id,version,kind,metadata) VALUES ($1,$2,$3,'tool',$4)",
 		)
