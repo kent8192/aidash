@@ -76,13 +76,21 @@ async fn append_event(
 		at: Utc::now(),
 		change: domain_journal::Change::NodeMigration(Box::new(event)),
 	};
-	match stream.append(tx, command, None).await? {
-		Append::Written(written, _) => {
-			state.apply(&written).map_err(|why| {
-				Error::Internal(format!("Invalid committed Node migration event: {why:?}"))
-			})?;
-		}
-		Append::Replay(_) => {}
+	// The Journal persists refusals too. A durable receipt alone cannot
+	// authorize a Node commitment, even on an idempotent retry.
+	let receipt = stream.append(tx, command, None).await?;
+	let (Append::Written(recorded, _) | Append::Replay(recorded)) = &receipt;
+	if recorded.sender_task.is_some()
+		|| !matches!(recorded.change, domain_journal::Change::NodeMigration(_))
+	{
+		return Err(Error::Conflict(
+			"The Journal did not accept the Node migration.".into(),
+		));
+	}
+	if let Append::Written(written, _) = receipt {
+		state.apply(&written).map_err(|why| {
+			Error::Internal(format!("Invalid committed Node migration event: {why:?}"))
+		})?;
 	}
 	Ok(state)
 }
@@ -1863,6 +1871,13 @@ mod tests {
 			.unwrap();
 		crate::transactions::gate::read_in(&mut tx).await.unwrap();
 		let stream = journal::stream(&mut *tx, coord_thread.id).await.unwrap();
+		let forged = domain::Event::DecisionRecorded {
+			migration_id: "forged".into(),
+			decision: domain::CoordinatorDecision::Committed {
+				decided_at: Utc::now(),
+			},
+			final_checks_passed: true,
+		};
 		let worker_cmd = Command {
 			expected_sequence: 0,
 			sender_task: Some(Uuid::new_v4()),
@@ -1870,15 +1885,18 @@ mod tests {
 			dedup_key: "worker-forged".into(),
 			trace_id: stream.card,
 			at: Utc::now(),
-			change: Change::NodeMigration(Box::new(domain::Event::DecisionRecorded {
-				migration_id: "forged".into(),
-				decision: domain::CoordinatorDecision::Committed {
-					decided_at: Utc::now(),
-				},
-				final_checks_passed: true,
-			})),
+			change: Change::NodeMigration(Box::new(forged.clone())),
 		};
-		assert!(stream.append(&mut *tx, worker_cmd, None).await.is_err());
+		assert!(matches!(
+			stream.append(&mut *tx, worker_cmd, None).await.unwrap(),
+			Append::Written(event, notices)
+				if matches!(event.change, Change::Refused(domain_journal::Refusal::StaleHolder))
+					&& notices.is_empty()
+		));
+		assert!(matches!(
+			append_event(&mut *tx, coord_thread.id, "worker-forged".into(), forged).await,
+			Err(Error::Conflict(_))
+		));
 		tx.rollback().await.unwrap();
 
 		// 2. Non-Node actor and missing/agent-pinned admissions fail closed in handle_prepare.
