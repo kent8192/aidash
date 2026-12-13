@@ -1,4 +1,7 @@
+import { useQuery } from "@tanstack/react-query";
+import { threadGet } from "../generated/aidash";
 import { useNodes } from "../nodes";
+import { mergeThreadTasks } from "../window-pages";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
 import { Kbd } from "../components/ui/kbd";
@@ -88,7 +91,8 @@ const projectionKinds = meshKinds.filter(
 );
 
 export function Graph({
-  data,
+  data: state,
+  snapshotThread,
   channel,
   focus,
   setFocus,
@@ -101,6 +105,7 @@ export function Graph({
   olderEventsError,
 }: {
   data: State;
+  snapshotThread?: string;
   loadOlderEvents?: () => void;
   loadingOlderEvents?: boolean;
   olderEventsError?: boolean;
@@ -139,6 +144,49 @@ export function Graph({
     {},
   );
   const [graphThread, setGraphThread] = useState(channel);
+  // State windows Threads and Tasks independently. Even a visible Thread
+  // can have Tasks beyond the window. The router already reads a linked
+  // Thread outside State, so only supplement a Thread listed in State.
+  const scopedThread =
+    state.access.kind === "subject" &&
+    state.next_cursors.tasks &&
+    graphThread !== snapshotThread
+      ? state.threads.find((thread) => thread.id === graphThread)
+      : undefined;
+  const detail = useQuery({
+    queryKey: [
+      "thread",
+      scopedThread?.id,
+      "graph",
+      state.node.id,
+      state.access,
+    ],
+    queryFn: async ({ signal }) => {
+      const { thread, tasks } = await threadGet(graphThread, undefined, {
+        signal,
+      });
+      return { thread, tasks };
+    },
+    enabled: !!scopedThread,
+    refetchInterval: 60_000,
+    retry: false,
+    gcTime: 0,
+  });
+  // A failed re-read can leave the last successful response in the cache.
+  const snapshot =
+    scopedThread &&
+    !detail.isError &&
+    detail.data?.thread.id === scopedThread.id &&
+    detail.data.thread.node === scopedThread.node
+      ? detail.data
+      : undefined;
+  const data = useMemo(
+    () =>
+      snapshot
+        ? { ...state, tasks: mergeThreadTasks(state.tasks, snapshot) }
+        : state,
+    [state, snapshot],
+  );
   const [refreshTick, setRefreshTick] = useState(0);
   const requests = useRef(new Map<string, number>());
   const expansionsRef = useRef(expansions);
@@ -826,6 +874,13 @@ export function Graph({
       )}
       aria-label="Graph View"
     >
+      {scopedThread && !detail.isPending && !snapshot && (
+        <Notice tone="warning" role="status">
+          {locale === "ja-JP"
+            ? "スレッドを取得できませんでした。一部のタスクが表示されていない可能性があります。"
+            : "Could not load the thread. Some tasks may be missing."}
+        </Notice>
+      )}
       {mode !== "neighborhood" &&
         graphUnconfirmed(expansions, scope).map(({ node: peer, count }) => (
           <Notice key={peer} tone="warning" role="status">
@@ -967,6 +1022,13 @@ export function Graph({
               ) : (
                 <Suspense fallback={<Loading className="p-4">…</Loading>}>
                   <MeshCanvas
+                    // Refit once when the full Thread replaces the window.
+                    // Otherwise new Tasks may overlap the saved node positions.
+                    key={JSON.stringify([
+                      data.node.id,
+                      graphThread,
+                      !!snapshot,
+                    ])}
                     graph={graph}
                     mode={graphMode}
                     layout={layout}
