@@ -5,9 +5,7 @@ use aidash_application::ports::blob_store::{BlobReader, BlobStore, PutResult};
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::capabilities::Digest;
 use aidash_domain::scratch::space_base::SpaceBaseManifest;
-use reinhardt::query::{
-	Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
-};
+use reinhardt::query::{Expr, PostgresQueryBuilder, Query};
 use serde_json::{Value, json};
 use sha2::Sha256;
 use std::ops::Range;
