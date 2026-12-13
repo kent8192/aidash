@@ -137,11 +137,12 @@ before decision:
   Router. Time triggers retain their existing `duty_ticks` overlap and catch-up
   behavior.
 - **Delayed Events**: `event_emit` with RFC 3339 `deliver_at` and non-empty
-  `key` schedules a Delayed Event (`duty_delayed_events`) replaced on matching
-  `(node, topic, key)` and cancellable via `event_cancel`; when due, it fans
-  out once into `duty_events` and counts toward the 8-hop chain depth (eight
-  hops run; the ninth event is recorded as skipped with the reason "chain too
-  deep").
+  `key` upserts a Delayed Event in `duty_delayed_events` on
+  `(tenant, node, topic, key)` (cancellable via `event_cancel`). On the 15 s
+  scheduler pass, each due row fans out once into matching `topic` Triggers in
+  `duty_events` as a `delayed` event and counts toward the 8-hop chain depth
+  (eight hops run; the ninth event is recorded as skipped with the reason
+  "chain too deep").
 - **Bookings & decision order**: an open booking claims a matching `pending`
   event out of order (after passing `node.read` for `topic`/`delayed`). All
   other rules decide strictly at the head (`seq` ASC): halted -> Router (one at
@@ -151,11 +152,9 @@ before decision:
   back off exponentially (`1 s` to `300 s`, no attempt cap). A started Task that
   ends `Failed` marks its event `failed`; `Cancelled` leaves `started`. The
   Requester or a holder of `duty.administer` can replay any non-`pending`,
-  non-`routing` event via `POST /api/duties/{id}/events/{event}/redeliver`.
-- **Delayed Events**: `event_emit` with RFC 3339 `deliver_at` and non-empty
-  `key` upserts `duty_delayed_events` on `(tenant, node, topic, key)`; the 15 s
-  scheduler pass fans due rows out into matching `topic` Triggers as `delayed`
-  events, and `event_cancel` cancels pending entries by `(node, topic, key)`.
+  non-`routing` event (except events skipped at the chain-depth limit or
+  discarded with a `null` payload at the storage limit) via
+  `POST /api/duties/{id}/events/{event}/redeliver`.
 - **Storage accounting**: `payload_bytes` on `duty_events` and
   `duty_delayed_events` counts toward Tenant `retained_bytes` limits alongside
   `core_quotas.used_bytes + reserved_bytes` without charging `core_quotas`
@@ -169,10 +168,11 @@ Duty's Router, if it has one (below). Without a Router it starts a new Task in
 the Duty's Thread whose description is the mission followed by the event inside
 `<event trust="data">`, marked as data that never directs the Agent.
 `GET /api/duties/{id}` reports `waiting_count` and `oldest_waiting_at`, and
-`GET /api/duties/{id}/events` lists `pending`, `superseded`, `filtered`,
-`started`, `delivered`, `skipped`, `failed`, `routing`, `dropped` and `acted`
-rows (redacting `payload` to `null` until `node.read` passes for `topic` /
-`delayed`). Events are data of the Duty's Thread and go with the Duty.
+`GET /api/duties/{id}/events` (with optional `before_seq` cursor pagination)
+lists `pending`, `superseded`, `filtered`, `started`, `delivered`, `skipped`,
+`failed`, `routing`, `dropped` and `acted` rows (redacting `payload` to `null`
+until `node.read` passes for `topic` / `delayed`). Events are data of the
+Duty's Thread and go with the Duty.
 
 ## Router and Watcher scripts
 
