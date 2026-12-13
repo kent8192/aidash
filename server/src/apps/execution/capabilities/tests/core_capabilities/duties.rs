@@ -1221,13 +1221,13 @@ async fn a_duty_starts_nothing_while_its_budget_is_at_the_hard_limit(
 	c.close().await;
 }
 
-/// Makes delivery fail after settlement, using fixture-only PostgreSQL trigger
-/// DDL that Reinhardt Query cannot express.
+/// Makes event processing fail after durable intake, using fixture-only
+/// PostgreSQL trigger DDL that Reinhardt Query cannot express.
 async fn interrupt_event_delivery(c: &CoreFixture) -> sqlx::PgPool {
 	let owner = common::owner_pool(c.f.store.pool.fixture_driver()).await;
 	for ddl in [
 		"CREATE FUNCTION interrupt_duty_delivery() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'duty delivery interrupted' USING ERRCODE = '40001'; END $$",
-		"CREATE TRIGGER interrupt_duty_delivery BEFORE INSERT ON duty_events FOR EACH ROW EXECUTE FUNCTION interrupt_duty_delivery()",
+		"CREATE TRIGGER interrupt_duty_delivery BEFORE UPDATE ON duty_events FOR EACH ROW EXECUTE FUNCTION interrupt_duty_delivery()",
 	] {
 		sqlx::query(ddl).execute(&owner).await.unwrap();
 	}
@@ -1273,7 +1273,9 @@ async fn a_duty_wakes_after_its_completion_delivery_was_interrupted(
 	let owner = interrupt_event_delivery(&c).await;
 	let settled = pass(&c.f, Utc::now()).await.unwrap();
 	assert_eq!(settled.settled, 1, "{settled:?}");
-	assert!(events_of(&c, target).await.is_empty());
+	let pending = events_of(&c, target).await;
+	assert_eq!(pending.len(), 1, "{pending:?}");
+	assert_eq!(pending[0]["outcome"], "pending");
 	assert!(ticks(&c, target).await.is_empty());
 	restore_event_delivery(owner).await;
 	let now = Utc::now();
@@ -1998,7 +2000,9 @@ async fn a_watcher_delivers_events_after_its_delivery_was_interrupted(
 	let owner = interrupt_event_delivery(&c).await;
 	let settled = pass(&c.f, Utc::now()).await.unwrap();
 	assert_eq!(settled.scripts_settled, 1, "{settled:?}");
-	assert!(events_of(&c, id).await.is_empty());
+	let pending = events_of(&c, id).await;
+	assert_eq!(pending.len(), 2, "{pending:?}");
+	assert!(pending.iter().all(|event| event["outcome"] == "pending"));
 	assert!(ticks(&c, id).await.is_empty());
 	restore_event_delivery(owner).await;
 	let now = Utc::now();

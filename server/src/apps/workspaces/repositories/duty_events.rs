@@ -1,15 +1,17 @@
 //! Duty Triggers other than the clock, the events they bring and the bookings
 //! a Task makes for the next event of a trigger (#1011, ADR 0142).
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
-use aidash_domain::duties::events::{DutyEvent, DutyTrigger, EventOutcome, TriggerKind};
+use aidash_domain::duties::events::{
+	DutyEvent, DutyTrigger, EventOutcome, EventSource, TriggerKind, WhileBusy,
+};
 use chrono::{DateTime, Utc};
 use reinhardt::db::{
 	backends::TransactionExecutor,
 	orm::{Model, execution::convert_values},
 };
 use reinhardt::query::{
-	Alias, Condition, Expr, ExprTrait, IntoValue, JoinType, LockBehavior, LockType, Order,
-	PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
+	Alias, Condition, Expr, ExprTrait, IntoValue, LockType, Order, PostgresQueryBuilder, Query,
+	QueryStatementBuilder, SimpleExpr,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -23,18 +25,27 @@ fn framework(error: impl Into<reinhardt::core::exception::Error>) -> Error {
 }
 
 fn trigger_of(row: DutyTriggerRecord) -> Result<DutyTrigger> {
-	let kind = match (row.kind.as_str(), row.source_duty_id, row.from_node) {
-		("webhook", None, None) => TriggerKind::Webhook,
-		("duty_completed", Some(source_duty_id), None) => {
+	let kind = match (
+		row.kind.as_str(),
+		row.source_duty_id,
+		row.from_node,
+		row.node,
+		row.topic,
+	) {
+		("webhook", None, None, None, None) => TriggerKind::Webhook,
+		("duty_completed", Some(source_duty_id), None, None, None) => {
 			TriggerKind::DutyCompleted { source_duty_id }
 		}
-		("node_event", None, from_node) => TriggerKind::NodeEvent { from_node },
+		("node_event", None, from_node, None, None) => TriggerKind::NodeEvent { from_node },
+		("topic", None, None, Some(node), Some(topic)) => TriggerKind::Topic { node, topic },
 		_ => return Err(Error::Invalid("invalid Duty Trigger row".into())),
 	};
 	Ok(DutyTrigger {
 		id: row.id,
 		duty_id: row.duty_id,
 		kind,
+		while_busy: WhileBusy::parse(&row.while_busy)?,
+		allow_own_events: row.allow_own_events,
 		created_at: row.created_at,
 		created_by: row.created_by,
 	})
@@ -45,8 +56,20 @@ fn event_of(row: DutyEventRecord) -> Result<DutyEvent> {
 		id: row.id,
 		duty_id: row.duty_id,
 		trigger_id: row.trigger_id,
+		seq: row.seq,
+		source: EventSource::parse(&row.source)?,
+		topic: row.topic,
+		event_key: row.event_key,
+		event_id: row.event_id,
+		cause_task_id: row.cause_task_id,
+		cause_duty_id: row.cause_duty_id,
+		chain_depth: row.chain_depth,
+		redelivered_from: row.redelivered_from,
+		attempts: row.attempts,
+		next_retry_at: row.next_retry_at,
 		received_at: row.received_at,
 		payload: row.payload.0,
+		payload_visible: row.payload_visible,
 		outcome: EventOutcome::parse(&row.outcome)?,
 		reason: row.reason,
 		task_id: row.task_id,
@@ -57,16 +80,27 @@ fn event_of(row: DutyEventRecord) -> Result<DutyEvent> {
 	})
 }
 
+pub(crate) fn payload_bytes(payload: &Value) -> Result<i64> {
+	Ok(serde_json::to_vec(payload)?.len() as i64)
+}
+
+async fn next_seq(tx: &mut dyn TransactionExecutor) -> Result<i64> {
+	native::query_scalar::<i64>("SELECT nextval('duty_events_seq')::bigint")
+		.fetch_one(&mut *tx)
+		.await
+}
+
 pub(crate) async fn insert_trigger(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	thread: Uuid,
 	trigger: &DutyTrigger,
 ) -> Result<()> {
-	let (source, from_node) = match &trigger.kind {
-		TriggerKind::Webhook => (None, None),
-		TriggerKind::DutyCompleted { source_duty_id } => (Some(*source_duty_id), None),
-		TriggerKind::NodeEvent { from_node } => (None, from_node.clone()),
+	let (source, from_node, node, topic) = match &trigger.kind {
+		TriggerKind::Webhook => (None, None, None, None),
+		TriggerKind::DutyCompleted { source_duty_id } => (Some(*source_duty_id), None, None, None),
+		TriggerKind::NodeEvent { from_node } => (None, from_node.clone(), None, None),
+		TriggerKind::Topic { node, topic } => (None, None, Some(node.clone()), Some(topic.clone())),
 		TriggerKind::Watcher => {
 			return Err(Error::Invalid(
 				"a Watcher is part of its Duty, not a trigger row".into(),
@@ -81,6 +115,10 @@ pub(crate) async fn insert_trigger(
 		.kind(trigger.kind.as_str().to_owned())
 		.source_duty_id(source)
 		.from_node(from_node)
+		.node(node)
+		.topic(topic)
+		.while_busy(trigger.while_busy.as_str().to_owned())
+		.allow_own_events(trigger.allow_own_events)
 		.created_at(trigger.created_at)
 		.created_by(trigger.created_by.clone())
 		.webhook_secret_version(None)
@@ -232,12 +270,13 @@ pub(crate) async fn locate(
 		.transpose()
 }
 
-/// The `duty_completed` triggers whose source is `duty`.
+/// The `duty_completed` triggers whose source is `duty`, paired with their
+/// owning Duty's Thread id.
 pub(crate) async fn triggers_on_completion(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	duty: Uuid,
-) -> Result<Vec<DutyTrigger>> {
+) -> Result<Vec<(DutyTrigger, Uuid)>> {
 	DutyTriggerRecord::objects()
 		.filter(DutyTriggerRecord::field_tenant().eq(tenant.to_owned()))
 		.filter(DutyTriggerRecord::field_source_duty_id().eq(Some(duty)))
@@ -245,131 +284,158 @@ pub(crate) async fn triggers_on_completion(
 		.await
 		.map_err(framework)?
 		.into_iter()
-		.map(trigger_of)
+		.map(|row| {
+			let thread_id = row.thread_id;
+			trigger_of(row).map(|trigger| (trigger, thread_id))
+		})
 		.collect()
 }
 
-/// Enqueues an event as part of the transaction settling its tick or script.
-/// Watcher events name the Duty itself, so they have no trigger foreign key.
+/// Inserts a durable `pending` event row into `duty_events` as part of the
+/// transaction settling its tick or script. Watcher events name the Duty
+/// itself as `trigger_id`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn enqueue(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
+	thread_id: Uuid,
 	duty: Uuid,
 	trigger: Option<Uuid>,
+	source: EventSource,
 	received_at: DateTime<Utc>,
 	payload: Value,
 ) -> Result<()> {
-	let (sql, values) = Query::insert()
-		.into_table(Alias::new("duty_pending_events"))
-		.columns(
-			[
-				"id",
-				"tenant",
-				"duty_id",
-				"trigger_id",
-				"received_at",
-				"payload",
-			]
-			.map(Alias::new),
-		)
-		.values_panic([
-			IntoValue::into_value(Uuid::now_v7()),
-			IntoValue::into_value(tenant),
-			IntoValue::into_value(duty),
-			IntoValue::into_value(trigger),
-			IntoValue::into_value(received_at),
-			IntoValue::into_value(payload),
-		])
-		.build(PostgresQueryBuilder);
-	tx.execute(&sql, convert_values(values)).await?;
+	let id = Uuid::now_v7();
+	let event = DutyEvent {
+		id,
+		duty_id: duty,
+		trigger_id: trigger.unwrap_or(duty),
+		seq: 0,
+		source,
+		topic: None,
+		event_key: None,
+		event_id: id,
+		cause_task_id: None,
+		cause_duty_id: None,
+		chain_depth: 0,
+		redelivered_from: None,
+		attempts: 0,
+		next_retry_at: None,
+		received_at,
+		payload,
+		payload_visible: true,
+		outcome: EventOutcome::Pending,
+		reason: None,
+		task_id: None,
+		router: None,
+	};
+	insert_event(tx, tenant, thread_id, &event, None).await?;
 	Ok(())
 }
 
-pub(crate) struct PendingEvent {
+pub(crate) struct PendingDuty {
 	pub tenant: String,
-	pub id: Uuid,
 	pub duty_id: Uuid,
-	pub trigger_id: Option<Uuid>,
-	pub source_duty_id: Option<Uuid>,
-	pub received_at: DateTime<Utc>,
-	pub payload: Value,
+	pub min_seq: i64,
 }
 
-crate::native_record!(PendingEvent {
+crate::native_record!(PendingDuty {
 	tenant,
-	id,
 	duty_id,
-	trigger_id,
-	source_duty_id,
-	received_at,
-	payload,
+	min_seq,
 });
 
-/// Pages through pending events across Tenants in the order they were queued.
-pub(crate) async fn pending(
+/// Pages through Duties that have due `pending` events in `duty_events`,
+/// ordered by each Duty's oldest pending `seq`.
+pub(crate) async fn pending_duties(
 	pool: &Pool,
-	after: Option<Uuid>,
+	now: DateTime<Utc>,
+	after_seq: Option<i64>,
 	limit: u64,
-) -> Result<Vec<PendingEvent>> {
+) -> Result<Vec<PendingDuty>> {
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::DutyTicks);
-	let pending = Alias::new("duty_pending_events");
-	let triggers = Alias::new("duty_triggers");
-	let id = (pending.clone(), Alias::new("id"));
 	let mut query = Query::select();
 	query
-		.columns(
-			[
-				"tenant",
-				"id",
-				"duty_id",
-				"trigger_id",
-				"received_at",
-				"payload",
-			]
-			.map(|column| (pending.clone(), Alias::new(column))),
+		.column(Alias::new("tenant"))
+		.column(Alias::new("duty_id"))
+		.expr_as(Expr::col("seq").min(), Alias::new("min_seq"))
+		.from(Alias::new("duty_events"))
+		.and_where(Expr::col("outcome").eq("pending"))
+		.and_where(
+			Condition::any()
+				.add(Expr::col("next_retry_at").is_null())
+				.add(Expr::col("next_retry_at").lte(now)),
 		)
-		.column((triggers.clone(), Alias::new("source_duty_id")))
-		.from(pending.clone())
-		.join(
-			JoinType::LeftJoin,
-			triggers.clone(),
-			Condition::all()
-				.add(
-					Expr::col((triggers.clone(), Alias::new("id")))
-						.equals((pending.clone(), Alias::new("trigger_id"))),
-				)
-				.add(
-					Expr::col((triggers, Alias::new("tenant")))
-						.equals((pending, Alias::new("tenant"))),
-				),
-		)
-		.order_by(id.clone(), Order::Asc)
+		.group_by_columns(["tenant", "duty_id"].map(Alias::new))
+		.order_by(Alias::new("min_seq"), Order::Asc)
 		.limit(limit);
-	if let Some(after) = after {
-		query.and_where(Expr::col(id).gt(Expr::value(after)));
+	if let Some(after_seq) = after_seq {
+		query.and_having(Expr::col("seq").min().gt(after_seq));
 	}
 	native::query_as(&query.to_string(PostgresQueryBuilder))
 		.fetch_all(pool.in_scope(&scope))
 		.await
 }
 
-/// Claims a pending event before applying it. The deletion commits with the
-/// event receipt and any Task changes; a rollback makes it pending again.
-pub(crate) async fn take_pending(
+/// Locks one still-pending event row for processing.
+pub(crate) async fn lock_pending_event(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	id: Uuid,
-) -> Result<bool> {
-	let result = native::query(
-		&Query::delete()
-			.from_table(Alias::new("duty_pending_events"))
-			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
-			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *tx)
-	.await?;
-	Ok(result.rows_affected() > 0)
+) -> Result<Option<DutyEvent>> {
+	DutyEventRecord::objects()
+		.filter(DutyEventRecord::field_tenant().eq(tenant.to_owned()))
+		.filter(DutyEventRecord::field_id().eq(id))
+		.filter(DutyEventRecord::field_outcome().eq("pending"))
+		.select_for_update()
+		.all_with_executor(tx)
+		.await
+		.map_err(framework)?
+		.pop()
+		.map(event_of)
+		.transpose()
+}
+
+/// Lists and locks pending events of `duty` in arrival (`seq`) order.
+pub(crate) async fn pending_for_duty(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	duty: Uuid,
+) -> Result<Vec<DutyEvent>> {
+	DutyEventRecord::objects()
+		.filter(DutyEventRecord::field_tenant().eq(tenant.to_owned()))
+		.filter(DutyEventRecord::field_duty_id().eq(duty))
+		.filter(DutyEventRecord::field_outcome().eq("pending"))
+		.order_by(&["seq"])
+		.select_for_update()
+		.all_with_executor(tx)
+		.await
+		.map_err(framework)?
+		.into_iter()
+		.map(event_of)
+		.collect()
+}
+
+/// Resolves the `TriggerKind` of an event under the Duty's lock, returning
+/// `None` if a non-Watcher trigger has since been deleted.
+pub(crate) async fn trigger_kind(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	event: &DutyEvent,
+) -> Result<Option<TriggerKind>> {
+	if event.source == EventSource::Watcher || event.trigger_id == event.duty_id {
+		return Ok(Some(TriggerKind::Watcher));
+	}
+	DutyTriggerRecord::objects()
+		.filter(DutyTriggerRecord::field_tenant().eq(tenant.to_owned()))
+		.filter(DutyTriggerRecord::field_id().eq(event.trigger_id))
+		.all_with_executor(tx)
+		.await
+		.map_err(framework)?
+		.pop()
+		.map(trigger_of)
+		.transpose()
+		.map(|opt| opt.map(|trigger| trigger.kind))
 }
 
 pub(crate) async fn insert_event(
@@ -378,7 +444,9 @@ pub(crate) async fn insert_event(
 	thread: Uuid,
 	event: &DutyEvent,
 	run: Option<Uuid>,
-) -> Result<()> {
+) -> Result<i64> {
+	let seq = next_seq(tx).await?;
+	let bytes = payload_bytes(&event.payload)?;
 	let row = DutyEventRecord::build()
 		.id(event.id)
 		.tenant(tenant.to_owned())
@@ -386,7 +454,20 @@ pub(crate) async fn insert_event(
 		.duty_id(event.duty_id)
 		.trigger_id(event.trigger_id)
 		.received_at(event.received_at)
+		.seq(seq)
+		.source(event.source.as_str().to_owned())
+		.topic(event.topic.clone())
+		.event_key(event.event_key.clone())
+		.event_id(event.event_id)
+		.cause_task_id(event.cause_task_id)
+		.cause_duty_id(event.cause_duty_id)
+		.chain_depth(event.chain_depth)
+		.redelivered_from(event.redelivered_from)
+		.attempts(event.attempts)
+		.next_retry_at(event.next_retry_at)
 		.payload(reinhardt::db::orm::Json(event.payload.clone()))
+		.payload_bytes(bytes)
+		.payload_visible(event.payload_visible)
 		.outcome(event.outcome.as_str().to_owned())
 		.reason(event.reason.clone())
 		.task_id(event.task_id)
@@ -403,7 +484,59 @@ pub(crate) async fn insert_event(
 		.insert_with_executor(tx, &row)
 		.await
 		.map_err(framework)?;
+	Ok(seq)
+}
+
+/// Updates an existing `duty_events` row under lock after deciding its outcome.
+pub(crate) async fn update_event(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	event: &DutyEvent,
+	run: Option<Uuid>,
+) -> Result<()> {
+	let Some(mut row) = DutyEventRecord::objects()
+		.filter(DutyEventRecord::field_tenant().eq(tenant.to_owned()))
+		.filter(DutyEventRecord::field_id().eq(event.id))
+		.select_for_update()
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(framework)?
+		.pop()
+	else {
+		return Ok(());
+	};
+	row.outcome = event.outcome.as_str().to_owned();
+	row.reason = event.reason.clone();
+	row.task_id = event.task_id;
+	row.run_id = run;
+	row.attempts = event.attempts;
+	row.next_retry_at = event.next_retry_at;
+	row.payload_visible = event.payload_visible;
+	row.router = event
+		.router
+		.as_ref()
+		.map(|router| serde_json::to_value(router).map(reinhardt::db::orm::Json))
+		.transpose()?;
+	DutyEventRecord::objects()
+		.save_with_executor(tx, &row)
+		.await
+		.map_err(framework)?;
 	Ok(())
+}
+
+/// Reads one recorded event of `tenant` by id.
+pub(crate) async fn event_by_id(pool: &Pool, tenant: &str, id: Uuid) -> Result<Option<DutyEvent>> {
+	let scope = TenancyScope::tenant(tenant)?;
+	let mut tx = pool.begin(&scope).await?;
+	let row = DutyEventRecord::objects()
+		.filter(DutyEventRecord::field_tenant().eq(tenant.to_owned()))
+		.filter(DutyEventRecord::field_id().eq(id))
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(framework)?
+		.pop();
+	tx.commit().await?;
+	row.map(event_of).transpose()
 }
 
 /// The latest events of a Duty, newest first.
@@ -416,7 +549,7 @@ pub(crate) async fn events(
 	DutyEventRecord::objects()
 		.filter(DutyEventRecord::field_tenant().eq(tenant.to_owned()))
 		.filter(DutyEventRecord::field_duty_id().eq(duty))
-		.order_by(&["-received_at", "-id"])
+		.order_by(&["-seq", "-id"])
 		.limit(limit as usize)
 		.all_with_executor(tx)
 		.await
@@ -732,8 +865,20 @@ pub(crate) async fn delivered(
 			id: event,
 			duty_id: duty,
 			trigger_id: trigger,
+			seq: 0,
+			source: EventSource::Webhook,
+			topic: None,
+			event_key: None,
+			event_id: event,
+			cause_task_id: None,
+			cause_duty_id: None,
+			chain_depth: 0,
+			redelivered_from: None,
+			attempts: 0,
+			next_retry_at: None,
 			received_at,
 			payload: serde_json::Value::Null,
+			payload_visible: true,
 			outcome: EventOutcome::Skipped,
 			reason: Some("a repeat of an earlier delivery".into()),
 			task_id: None,

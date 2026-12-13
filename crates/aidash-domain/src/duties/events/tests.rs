@@ -185,3 +185,63 @@ fn only_a_trigger_that_names_its_sender_names_it() {
 	assert!(!open.names(&partner));
 	assert!(!TriggerKind::Webhook.names(&partner));
 }
+
+#[rstest]
+fn durable_intake_outcomes_sources_and_modes_round_trip() {
+	for outcome in [
+		EventOutcome::Pending,
+		EventOutcome::Superseded,
+		EventOutcome::Filtered,
+	] {
+		assert_eq!(EventOutcome::parse(outcome.as_str()).unwrap(), outcome);
+	}
+	for source in [
+		EventSource::Webhook,
+		EventSource::DutyCompleted,
+		EventSource::NodeEvent,
+		EventSource::Watcher,
+		EventSource::Topic,
+		EventSource::Delayed,
+	] {
+		assert_eq!(EventSource::parse(source.as_str()).unwrap(), source);
+	}
+	for mode in [WhileBusy::Skip, WhileBusy::All, WhileBusy::LatestPerKey] {
+		assert_eq!(WhileBusy::parse(mode.as_str()).unwrap(), mode);
+	}
+}
+
+#[rstest]
+fn create_trigger_restricts_latest_per_key_to_topic_triggers() {
+	let node = crate::nodes::NodeName::derived("intake-node").to_string();
+	let topic_latest: CreateTrigger = serde_json::from_value(serde_json::json!({
+		"kind": "topic",
+		"node": node,
+		"topic": "builds",
+		"while_busy": "latest_per_key",
+		"allow_own_events": true
+	}))
+	.unwrap();
+	assert!(topic_latest.validate().is_ok());
+	assert!(topic_latest.allow_own_events);
+
+	for kind in [
+		TriggerKind::Webhook,
+		TriggerKind::DutyCompleted {
+			source_duty_id: Uuid::new_v4(),
+		},
+		TriggerKind::NodeEvent { from_node: None },
+	] {
+		let trigger = CreateTrigger {
+			kind,
+			while_busy: WhileBusy::LatestPerKey,
+			allow_own_events: false,
+		};
+		assert!(trigger.validate().is_err());
+	}
+
+	let default_webhook: CreateTrigger =
+		serde_json::from_value(serde_json::json!({"kind": "webhook"})).unwrap();
+	assert_eq!(default_webhook.while_busy, WhileBusy::Skip);
+	assert!(!default_webhook.allow_own_events);
+	assert!(default_webhook.validate().is_ok());
+}

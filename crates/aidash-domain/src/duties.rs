@@ -938,6 +938,10 @@ pub mod skip {
 	/// A Budget covering the Duty is at its Hard Limit; `budget: <id>` names
 	/// it (#1012).
 	pub const BUDGET: &str = "budget";
+	/// A pending event's Trigger was removed before decision (#1656).
+	pub const TRIGGER_REMOVED: &str = "the trigger was removed";
+	/// The event chain exceeded the maximum hop depth (#1656).
+	pub const CHAIN_TOO_DEEP: &str = "chain too deep";
 }
 
 /// Consecutive failures after one more settled tick, and whether the Duty

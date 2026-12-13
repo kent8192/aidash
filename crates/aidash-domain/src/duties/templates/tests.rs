@@ -40,6 +40,8 @@ fn definition() -> Definition {
 		watcher: Some(Watcher {
 			script: script("print('[]')"),
 			every_seconds: 300,
+			while_busy: super::super::events::WhileBusy::Skip,
+			allow_own_events: false,
 		}),
 	}
 }

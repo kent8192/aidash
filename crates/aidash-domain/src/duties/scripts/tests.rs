@@ -34,8 +34,21 @@ fn a_watcher_runs_every_minute_to_one_year(#[case] every_seconds: i64, #[case] v
 	let watcher = Watcher {
 		script: script(Language::Shell, "echo '[]'"),
 		every_seconds,
+		while_busy: super::super::events::WhileBusy::Skip,
+		allow_own_events: false,
 	};
 	assert_eq!(watcher.validate().is_ok(), valid);
+}
+
+#[rstest]
+fn a_watcher_refuses_latest_per_key() {
+	let watcher = Watcher {
+		script: script(Language::Shell, "echo '[]'"),
+		every_seconds: 60,
+		while_busy: super::super::events::WhileBusy::LatestPerKey,
+		allow_own_events: false,
+	};
+	assert!(watcher.validate().is_err());
 }
 
 #[rstest]

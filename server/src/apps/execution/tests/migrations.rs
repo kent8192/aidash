@@ -216,6 +216,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0136_webhook_secret_version"),
 	("workspaces", "0137_merge_webhook_secrets_and_findings"),
 	("workspaces", "0138_webhook_secret_deletions"),
+	("workspaces", "0139_durable_event_intake"),
 	("workspaces", "0074_task_outcome"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
@@ -438,6 +439,7 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0136_webhook_secret_version"),
 	("workspaces", "0137_merge_webhook_secrets_and_findings"),
 	("workspaces", "0138_webhook_secret_deletions"),
+	("workspaces", "0139_durable_event_intake"),
 	("workspaces", "0074_task_outcome"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
@@ -621,6 +623,7 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0136_webhook_secret_version"),
 	("workspaces", "0137_merge_webhook_secrets_and_findings"),
 	("workspaces", "0138_webhook_secret_deletions"),
+	("workspaces", "0139_durable_event_intake"),
 	("workspaces", "0074_task_outcome"),
 	("workspaces", "0069_task_goals"),
 	("workspaces", "0070_completion_messages"),
@@ -688,6 +691,7 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0136_webhook_secret_version"),
 	("workspaces", "0137_merge_webhook_secrets_and_findings"),
 	("workspaces", "0138_webhook_secret_deletions"),
+	("workspaces", "0139_durable_event_intake"),
 	("workspaces", "0074_task_outcome"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
@@ -915,7 +919,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 		head("knowledge"),
 		["0073_merge_topology_and_memory_learning"]
 	);
-	assert_eq!(head("workspaces"), ["0138_webhook_secret_deletions"]);
+	assert_eq!(head("workspaces"), ["0139_durable_event_intake"]);
 	// Assert: retain the physical graph, model snapshots, and all supported tables.
 	assert!(
 		migrations
@@ -2301,6 +2305,7 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("workspaces", "0136_webhook_secret_version"),
 			("workspaces", "0137_merge_webhook_secrets_and_findings"),
 			("workspaces", "0138_webhook_secret_deletions"),
+			("workspaces", "0139_durable_event_intake"),
 			("workspaces", "0074_task_outcome"),
 			("execution", "0148_threads"),
 			("execution", "0149_threads_state"),
@@ -2610,7 +2615,7 @@ async fn nonempty_generation_reads_sql_assets_and_replays_only_logical_state(
 		generated.dependencies,
 		vec![(
 			"workspaces".to_owned(),
-			"0138_webhook_secret_deletions".to_owned()
+			"0139_durable_event_intake".to_owned()
 		)]
 	);
 	assert_eq!(generated.operations.len(), 1);
@@ -4361,6 +4366,7 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("workspaces", "0136_webhook_secret_version"),
 			("workspaces", "0137_merge_webhook_secrets_and_findings"),
 			("workspaces", "0138_webhook_secret_deletions"),
+			("workspaces", "0139_durable_event_intake"),
 			("workspaces", "0074_task_outcome"),
 			("execution", "0148_threads"),
 			("execution", "0149_threads_state"),
@@ -7204,6 +7210,7 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0136_webhook_secret_version"),
 	("workspaces", "0137_merge_webhook_secrets_and_findings"),
 	("workspaces", "0138_webhook_secret_deletions"),
+	("workspaces", "0139_durable_event_intake"),
 	("workspaces", "0074_task_outcome"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
@@ -8052,6 +8059,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("workspaces", "0136_webhook_secret_version"),
 			("workspaces", "0137_merge_webhook_secrets_and_findings"),
 			("workspaces", "0138_webhook_secret_deletions"),
+			("workspaces", "0139_durable_event_intake"),
 			("workspaces", "0074_task_outcome"),
 		])
 		.await;
@@ -8273,6 +8281,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("workspaces", "0136_webhook_secret_version"),
 			("workspaces", "0137_merge_webhook_secrets_and_findings"),
 			("workspaces", "0138_webhook_secret_deletions"),
+			("workspaces", "0139_durable_event_intake"),
 			("workspaces", "0074_task_outcome"),
 		])
 		.await;
@@ -8502,6 +8511,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("workspaces", "0136_webhook_secret_version"),
 			("workspaces", "0137_merge_webhook_secrets_and_findings"),
 			("workspaces", "0138_webhook_secret_deletions"),
+			("workspaces", "0139_durable_event_intake"),
 			("workspaces", "0074_task_outcome"),
 		])
 		.await;
@@ -8677,6 +8687,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("workspaces", "0136_webhook_secret_version"),
 			("workspaces", "0137_merge_webhook_secrets_and_findings"),
 			("workspaces", "0138_webhook_secret_deletions"),
+			("workspaces", "0139_durable_event_intake"),
 			("workspaces", "0074_task_outcome"),
 		])
 		.await;
@@ -11127,6 +11138,7 @@ async fn unreadable_topologies_are_dropped(#[future] fresh_database: MigrationFi
 			("workspaces", "0136_webhook_secret_version"),
 			("workspaces", "0137_merge_webhook_secrets_and_findings"),
 			("workspaces", "0138_webhook_secret_deletions"),
+			("workspaces", "0139_durable_event_intake"),
 		])
 		.await;
 	let tenant = "old-topology";
@@ -11206,6 +11218,7 @@ async fn saved_topologies_become_one_task_playbooks(#[future] fresh_database: Mi
 			("workspaces", "0098_duty_playbook_halt"),
 			("workspaces", "0137_merge_webhook_secrets_and_findings"),
 			("workspaces", "0138_webhook_secret_deletions"),
+			("workspaces", "0139_durable_event_intake"),
 		])
 		.await;
 	let tenant = "playbook-migration";
