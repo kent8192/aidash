@@ -386,27 +386,25 @@ async fn model_registration_validates_and_round_trips_compaction_threshold(
 		);
 		assert_eq!(stored["config"], created["config"]);
 	}
-	for invalid in [json!(0), json!(32_769)] {
+	// The Registry accepts JSON config and validates it against the model
+	// definition. Both wire and range errors here are registry rejections.
+	for invalid in [json!(0), json!(272_001), json!("automatic")] {
 		let mut entry = model_entry.clone();
 		entry["id"] = json!("compaction-invalid");
+		entry["config"]["context_window"] = json!(272_000);
 		entry["config"]["compaction_threshold"] = invalid;
-		assert_json(
+		let refused = assert_json(
 			registrar
 				.post("/api/registry", &entry, "json")
 				.await
 				.unwrap(),
 			400,
 		);
+		assert!(
+			refused["error"]
+				.as_str()
+				.is_some_and(|message| !message.is_empty()),
+			"{refused}"
+		);
 	}
-	let mut bad_string = model_entry;
-	bad_string["id"] = json!("compaction-bad-string");
-	bad_string["config"]["compaction_threshold"] = json!("automatic");
-	assert_eq!(
-		registrar
-			.post("/api/registry", &bad_string, "json")
-			.await
-			.unwrap()
-			.status_code(),
-		422
-	);
 }

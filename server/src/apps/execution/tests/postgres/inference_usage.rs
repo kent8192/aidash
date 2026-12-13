@@ -1086,13 +1086,13 @@ async fn summary_dispatch_proof_is_atomic_and_independent_from_compaction_outcom
 	let scope = (*ACME).clone();
 	let worker_store = store.for_run(scope);
 	let next = summary_attempt(&run, &orphan);
-	for outcome in [ProgressOutcome::Discarded, ProgressOutcome::Accepted] {
+	for accept in [false, true] {
 		let result = worker_store
 			.begin_compaction(&run, token, &next, allowance)
 			.await;
 		assert!(
-			matches!(result,Err(aidash_application::Error::SummaryExhausted(block))
-			if block.details.used==2 && block.details.scope==SummaryScope::UntilAccepted),
+			matches!(result, Err(aidash_application::Error::SummaryExhausted(block))
+				if block.details.used == 2 && block.details.scope == SummaryScope::UntilAccepted),
 			"{result:?}"
 		);
 		let attempt = InferenceAttemptId::new();
@@ -1100,21 +1100,41 @@ async fn summary_dispatch_proof_is_atomic_and_independent_from_compaction_outcom
 			.start_inference(&ACME, run.id, token, attempt)
 			.await
 			.unwrap();
-		store
-			.finish_inference(&ACME, run.id, token, attempt, outcome)
-			.await
-			.unwrap();
+		if accept {
+			// Only saving the ordinary response accepts the attempt. The
+			// worker releases its lease in the same transaction.
+			let mut response = run.clone();
+			response.state = aidash_domain::run_state::RunState::ToolCall(Box::new(
+				common::tool_call(serde_json::json!({
+					"included_input_seq": run.observed_input_seq,
+					"response":{"text":"accepted","tool_calls":[],"input_tokens":1,"output_tokens":1,"usage_complete":true},
+					"cursor":0
+				})),
+			));
+			store
+				.save_run(&ACME, &response, token, "model.completed")
+				.await
+				.unwrap();
+		} else {
+			store
+				.finish_inference(&ACME, run.id, token, attempt, ProgressOutcome::Discarded)
+				.await
+				.unwrap();
+		}
 	}
+	let resumed = common::lease_entered_run(&store, token).await;
+	assert_eq!(resumed.id, run.id);
+	let next = summary_attempt(&resumed, &orphan);
 	let explicit = SummaryAllowance {
 		scope: SummaryScope::Run,
 		limit: 3,
 	};
 	assert!(
-		matches!(worker_store.begin_compaction(&run,token,&next,explicit).await,
-		Err(aidash_application::Error::SummaryExhausted(block)) if block.details.used==3)
+		matches!(worker_store.begin_compaction(&resumed, token, &next, explicit).await,
+		Err(aidash_application::Error::SummaryExhausted(block)) if block.details.used == 3)
 	);
 	worker_store
-		.begin_compaction(&run, token, &next, allowance)
+		.begin_compaction(&resumed, token, &next, allowance)
 		.await
 		.unwrap();
 	cleanup(store, &url, &schema).await;
