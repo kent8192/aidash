@@ -10454,9 +10454,7 @@ async fn keyless_definitions_move_to_openai_compatible_and_reverse(
 		.unwrap();
 	tx.commit().await.unwrap();
 	let stored = async || {
-		let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
-			.await
-			.unwrap();
+		let mut tx = scoped_connection.begin().await.unwrap();
 		let rows: Vec<(String, serde_json::Value)> =
 			sqlx::query_as("SELECT id, metadata -> 'config' FROM registry WHERE tenant = 'acme' AND id IN ('keyless-model','byok-model','openrouter-embedding','openai-embedding','byok-embedding')")
 				.fetch_all(&mut *tx)
@@ -11290,9 +11288,7 @@ async fn saved_topologies_become_one_task_playbooks(#[future] fresh_database: Mi
 		),
 	];
 	{
-		let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
-			.await
-			.unwrap();
+		let mut tx = scoped_connection.begin().await.unwrap();
 		for (id, description, config, _) in &fixtures {
 			let entry = json!({
 				"id": id,
@@ -11467,9 +11463,7 @@ async fn playbook_tool_rollback_checks_registered_operations_as_a_scoped_role(
 			.iter()
 			.find(|entry| entry.kind == "tool" && entry.config["operation"] == operation)
 			.unwrap();
-		let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
-			.await
-			.unwrap();
+		let mut tx = scoped_connection.begin().await.unwrap();
 		sqlx::query(
 			"INSERT INTO registry (tenant,id,version,kind,metadata) VALUES ($1,$2,$3,'tool',$4)",
 		)
@@ -11512,7 +11506,7 @@ async fn durable_event_intake_migrates_populated_pending_and_reverses(
 	#[future] fresh_database: MigrationFixture,
 ) {
 	use reinhardt::db::orm::{QueryRow, execution::convert_values};
-	use reinhardt::query::{ExprTrait, IntoValue};
+	use reinhardt::query::IntoValue;
 
 	let fixture = fresh_database.await;
 	fixture
@@ -11521,7 +11515,10 @@ async fn durable_event_intake_migrates_populated_pending_and_reverses(
 			("workspaces", "0140_durable_event_intake_checks"),
 		])
 		.await;
-	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let fixture_pool =
+		aidash_server::database::scope::test_fixture_driver(fixture.url.parse().unwrap(), 4);
+	let scoped_connection =
+		aidash_server::database::native::Pool::from(fixture_pool.clone()).connection();
 
 	struct SeededTenant {
 		tenant: &'static str,
@@ -11554,9 +11551,7 @@ async fn durable_event_intake_migrates_populated_pending_and_reverses(
 		let watcher_at = now - chrono::TimeDelta::seconds(5);
 		let completion_at = now - chrono::TimeDelta::seconds(2);
 
-		let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
-			.await
-			.unwrap();
+		let mut tx = scoped_connection.begin().await.unwrap();
 		let (sql, args) = Query::insert()
 			.into_table(Alias::new("threads"))
 			.columns(
@@ -11746,9 +11741,7 @@ async fn durable_event_intake_migrates_populated_pending_and_reverses(
 
 	// Upgrade through 0139 + 0140 and verify per-Tenant rows, sources, JSON, and chronology under Deployment Scope.
 	fixture.migrate_excluding(&[]).await;
-	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
-		.await
-		.unwrap();
+	let mut tx = scoped_connection.begin().await.unwrap();
 	let mut prev_seq = 0_i64;
 	for s in &seeded {
 		let (sql, args) = Query::select()
@@ -11762,31 +11755,37 @@ async fn durable_event_intake_migrates_populated_pending_and_reverses(
 			.await
 			.unwrap()
 			.into_iter()
-			.map(|r| QueryRow::from_backend_row(r).data)
+			.map(QueryRow::from_backend_row)
 			.collect();
 		assert_eq!(rows.len(), 3, "expected 3 events for {}", s.tenant);
-		let seq0 = rows[0]["seq"].as_i64().unwrap();
-		let seq1 = rows[1]["seq"].as_i64().unwrap();
-		let seq2 = rows[2]["seq"].as_i64().unwrap();
-		assert!(prev_seq < seq0 && seq0 < seq1 && seq1 < seq2, "{rows:?}");
+		let seq0 = rows[0].get::<i64>("seq").unwrap();
+		let seq1 = rows[1].get::<i64>("seq").unwrap();
+		let seq2 = rows[2].get::<i64>("seq").unwrap();
+		assert!(prev_seq < seq0 && seq0 < seq1 && seq1 < seq2);
 		prev_seq = seq2;
 
-		assert_eq!(rows[0]["id"], json!(s.legacy_id));
-		assert_eq!(rows[0]["trigger_id"], json!(s.webhook_trigger));
-		assert_eq!(rows[0]["outcome"], "started");
-		assert_eq!(rows[0]["payload"], json!({"legacy": true}));
+		assert_eq!(rows[0].get::<Uuid>("id").unwrap(), s.legacy_id);
+		assert_eq!(
+			rows[0].get::<Uuid>("trigger_id").unwrap(),
+			s.webhook_trigger
+		);
+		assert_eq!(rows[0].get::<String>("outcome").unwrap(), "started");
+		assert_eq!(rows[0].data["payload"], json!({"legacy": true}));
 
-		assert_eq!(rows[1]["id"], json!(s.watcher_pending_id));
-		assert_eq!(rows[1]["trigger_id"], json!(s.target_duty));
-		assert_eq!(rows[1]["source"], "watcher");
-		assert_eq!(rows[1]["outcome"], "pending");
-		assert_eq!(rows[1]["payload"], json!({"watch": 1}));
+		assert_eq!(rows[1].get::<Uuid>("id").unwrap(), s.watcher_pending_id);
+		assert_eq!(rows[1].get::<Uuid>("trigger_id").unwrap(), s.target_duty);
+		assert_eq!(rows[1].get::<String>("source").unwrap(), "watcher");
+		assert_eq!(rows[1].get::<String>("outcome").unwrap(), "pending");
+		assert_eq!(rows[1].data["payload"], json!({"watch": 1}));
 
-		assert_eq!(rows[2]["id"], json!(s.completion_pending_id));
-		assert_eq!(rows[2]["trigger_id"], json!(s.completed_trigger));
-		assert_eq!(rows[2]["source"], "duty_completed");
-		assert_eq!(rows[2]["outcome"], "pending");
-		assert_eq!(rows[2]["payload"], json!({"done": 1}));
+		assert_eq!(rows[2].get::<Uuid>("id").unwrap(), s.completion_pending_id);
+		assert_eq!(
+			rows[2].get::<Uuid>("trigger_id").unwrap(),
+			s.completed_trigger
+		);
+		assert_eq!(rows[2].get::<String>("source").unwrap(), "duty_completed");
+		assert_eq!(rows[2].get::<String>("outcome").unwrap(), "pending");
+		assert_eq!(rows[2].data["payload"], json!({"done": 1}));
 	}
 	tx.commit().await.unwrap();
 
@@ -11805,9 +11804,7 @@ async fn durable_event_intake_migrates_populated_pending_and_reverses(
 		.unwrap();
 	executor.rollback_migrations(&[m0139, m0140]).await.unwrap();
 
-	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
-		.await
-		.unwrap();
+	let mut tx = scoped_connection.begin().await.unwrap();
 	for s in &seeded {
 		let (pending_sql, pending_args) = Query::select()
 			.columns(["id", "duty_id", "trigger_id", "received_at", "payload"].map(Alias::new))
@@ -11820,26 +11817,41 @@ async fn durable_event_intake_migrates_populated_pending_and_reverses(
 			.await
 			.unwrap()
 			.into_iter()
-			.map(|r| QueryRow::from_backend_row(r).data)
+			.map(QueryRow::from_backend_row)
 			.collect();
 		assert_eq!(pending_rows.len(), 2, "restored pending for {}", s.tenant);
-		assert_eq!(pending_rows[0]["id"], json!(s.watcher_pending_id));
-		assert_eq!(pending_rows[0]["duty_id"], json!(s.target_duty));
-		assert_eq!(pending_rows[0]["trigger_id"], serde_json::Value::Null);
-		assert_eq!(pending_rows[0]["payload"], json!({"watch": 1}));
+		assert_eq!(
+			pending_rows[0].get::<Uuid>("id").unwrap(),
+			s.watcher_pending_id
+		);
+		assert_eq!(
+			pending_rows[0].get::<Uuid>("duty_id").unwrap(),
+			s.target_duty
+		);
+		assert!(pending_rows[0].data["trigger_id"].is_null());
+		assert_eq!(pending_rows[0].data["payload"], json!({"watch": 1}));
 		let restored_watcher_at: chrono::DateTime<chrono::Utc> =
-			serde_json::from_value(pending_rows[0]["received_at"].clone()).unwrap();
+			pending_rows[0].get("received_at").unwrap();
 		assert_eq!(
 			restored_watcher_at.timestamp_micros(),
 			s.watcher_at.timestamp_micros()
 		);
 
-		assert_eq!(pending_rows[1]["id"], json!(s.completion_pending_id));
-		assert_eq!(pending_rows[1]["duty_id"], json!(s.target_duty));
-		assert_eq!(pending_rows[1]["trigger_id"], json!(s.completed_trigger));
-		assert_eq!(pending_rows[1]["payload"], json!({"done": 1}));
+		assert_eq!(
+			pending_rows[1].get::<Uuid>("id").unwrap(),
+			s.completion_pending_id
+		);
+		assert_eq!(
+			pending_rows[1].get::<Uuid>("duty_id").unwrap(),
+			s.target_duty
+		);
+		assert_eq!(
+			pending_rows[1].get::<Uuid>("trigger_id").unwrap(),
+			s.completed_trigger
+		);
+		assert_eq!(pending_rows[1].data["payload"], json!({"done": 1}));
 		let restored_completion_at: chrono::DateTime<chrono::Utc> =
-			serde_json::from_value(pending_rows[1]["received_at"].clone()).unwrap();
+			pending_rows[1].get("received_at").unwrap();
 		assert_eq!(
 			restored_completion_at.timestamp_micros(),
 			s.completion_at.timestamp_micros()
@@ -11855,12 +11867,12 @@ async fn durable_event_intake_migrates_populated_pending_and_reverses(
 			.await
 			.unwrap()
 			.into_iter()
-			.map(|r| QueryRow::from_backend_row(r).data)
+			.map(QueryRow::from_backend_row)
 			.collect();
 		assert_eq!(hist_rows.len(), 1);
-		assert_eq!(hist_rows[0]["id"], json!(s.legacy_id));
-		assert_eq!(hist_rows[0]["outcome"], "started");
-		assert_eq!(hist_rows[0]["payload"], json!({"legacy": true}));
+		assert_eq!(hist_rows[0].get::<Uuid>("id").unwrap(), s.legacy_id);
+		assert_eq!(hist_rows[0].get::<String>("outcome").unwrap(), "started");
+		assert_eq!(hist_rows[0].data["payload"], json!({"legacy": true}));
 	}
 
 	// Verify restored forced RLS and tenant_isolation policy on duty_pending_events.
@@ -11890,4 +11902,5 @@ async fn durable_event_intake_migrates_populated_pending_and_reverses(
 		.unwrap();
 	assert_eq!(pol.len(), 1, "tenant_isolation policy must be restored");
 	tx.commit().await.unwrap();
+	fixture_pool.close().await;
 }
