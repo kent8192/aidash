@@ -1861,7 +1861,7 @@ mod tests {
 		topology::{
 			ALL_PARTICIPANTS, QueueItemSpec, Topology, parse as parse_topology,
 			team::QueuedSlot,
-			work_queue::{WorkQueueState, delivery::DeliveryView},
+			work_queue::{DispatchAdmission, WorkQueueState, delivery::DeliveryView},
 		},
 	};
 	use reinhardt::query::Func;
@@ -2459,6 +2459,14 @@ mod tests {
 				}],
 			)
 			.unwrap();
+		assert_eq!(
+			q_rt.state.next_dispatch_batch(DispatchAdmission {
+				budget_refused: false,
+				capacity_waiting: false,
+				now: chrono::Utc::now(),
+			}),
+			[item_id]
+		);
 		q_rt.state.bind_child_task(item_id, child_task);
 		q_rt.state.record_success(item_id, None, None);
 		let delivery_id = Uuid::new_v4();
@@ -2797,25 +2805,19 @@ mod tests {
 		// 2. Legacy completed item claiming Member delivery without a `run_inputs` row stays
 		//    unverified until `reconcile` recovers it once from its keyed completion message.
 		{
-			let legacy_delivery = Uuid::new_v4();
+			let legacy_delivery = add_completed_item(
+				&mut saved,
+				"pages",
+				"worker",
+				"p2",
+				"w2",
+				item_task,
+				"collector",
+			);
 			let q = saved.runtime.queues.get_mut("pages").unwrap();
-			q.state
-				.enqueue_wave(
-					"worker",
-					Some("w2".into()),
-					vec![QueueItemSpec {
-						item_id: "p2".into(),
-						instruction: "page 2".into(),
-						inputs: vec![],
-						completion_criteria: None,
-					}],
-				)
-				.unwrap();
-			q.state.bind_child_task("p2", item_task);
-			q.state.record_success("p2", None, None);
-			let mut p2_exec = ItemExecution::new("p2", 1, BTreeSet::from(["worker".to_owned()]));
-			p2_exec.phase = ItemPhase::Completed;
-			p2_exec.push_event("complete", None, None, None, None, None, None);
+			assert_eq!(q.state.items["p2"].attempts, 1);
+			let p2_exec = q.executions.get_mut("p2").unwrap();
+			p2_exec.document = None;
 			p2_exec.push_event(
 				"deliver",
 				None,
@@ -2825,13 +2827,14 @@ mod tests {
 				None,
 				None,
 			);
-			let mut fake_bound = Delivery::new("collector".into(), None);
-			fake_bound.destination = Destination::Member {
+			p2_exec
+				.deliveries
+				.get_mut(&legacy_delivery)
+				.unwrap()
+				.destination = Destination::Member {
 				task: ended_task,
 				message: Uuid::new_v4(),
 			};
-			p2_exec.deliveries.insert(legacy_delivery, fake_bound);
-			q.executions.insert("p2".into(), p2_exec);
 
 			let mut access = Access::begin(&fx.store, &fx.identity).await.unwrap();
 			let _ = Message::append_caused(
