@@ -1,9 +1,8 @@
 // reinhardt-migration-source: 1
-// Durable event intake (#1656, ADR 0214): absorb duty_pending_events into
-// duty_events with monotonic sequence ordering, replay/loop/retry metadata,
-// topic Triggers and while_busy modes on duty_triggers, and
-// duty_delayed_events with PostgreSQL sequences, partial indexes, checks, and
-// row-level security.
+// Durable event intake (#1656, ADR 0214): add sequence ordering, replay/loop/retry
+// columns, topic Triggers and while_busy modes on duty_triggers, and
+// duty_delayed_events; checks, partial indexes, data migration, and dropping
+// duty_pending_events follow in 0140_durable_event_intake_checks.
 use reinhardt::db::migrations::prelude::*;
 
 fn col_nullable(name: &str, field_type: FieldType) -> ColumnDefinition {
@@ -124,7 +123,7 @@ pub(super) fn migration() -> Migration {
 			column: col_nullable("payload_visible", FieldType::Boolean),
 			mysql_options: None,
 		})
-		// Backfill non-null fields and create duty_events_seq in received_at, id order.
+		// Reinhardt has no typed operation to backfill NOT NULL columns or initialize duty_events_seq.
 		.add_operation(Operation::RunSQL {
 			sql: include_str!("sql/forward/0139_durable_event_intake_backfill.sql").to_owned(),
 			reverse_sql: Some(
@@ -156,7 +155,7 @@ pub(super) fn migration() -> Migration {
 			"payload_visible",
 			FieldType::Boolean,
 		))
-		// Attach seq default, update DB-only checks, migrate duty_pending_events, add partial indexes.
+		// Reinhardt has no typed operation to bind duty_events.seq default to duty_events_seq.
 		.add_operation(Operation::RunSQL {
 			sql: include_str!("sql/forward/0139_durable_event_intake_schema.sql").to_owned(),
 			reverse_sql: Some(

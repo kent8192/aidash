@@ -61,6 +61,8 @@ const RETIRED: &[&str] = &[
 	// Reply threads and the Task to reply-thread map (#1008).
 	"channel_threads",
 	"core_task_sessions",
+	// Pending event outbox absorbed into duty_events (#1656).
+	"duty_pending_events",
 ];
 
 /// Tables renamed after their policy migration ran: Schedules became Duties

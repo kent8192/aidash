@@ -251,7 +251,15 @@ async fn watcher_failed(
 			EventOutcome::Failed,
 			format!("Watcher: {reason}"),
 		);
-		event_repository::insert_event(&mut tx, tenant, duty.thread_id, &event, None).await
+		event_repository::insert_event(
+			&mut tx,
+			tenant,
+			duty.thread_id,
+			&event,
+			None,
+			event_repository::StorageCheck::Unchecked,
+		)
+		.await
 	}
 	.await;
 	match result {
@@ -403,6 +411,7 @@ async fn settle(f: &Federation, script: &repository::Ended, now: DateTime<Utc>) 
 							duty.thread_id,
 							&event,
 							None,
+							event_repository::StorageCheck::Unchecked,
 						)
 						.await?;
 					}
@@ -414,6 +423,7 @@ async fn settle(f: &Federation, script: &repository::Ended, now: DateTime<Utc>) 
 							duty.id,
 							None,
 							EventSource::Watcher,
+							None,
 							now,
 							payload,
 							None,
@@ -434,6 +444,7 @@ async fn settle(f: &Federation, script: &repository::Ended, now: DateTime<Utc>) 
 						duty.thread_id,
 						&event,
 						None,
+						event_repository::StorageCheck::Unchecked,
 					)
 					.await?;
 				}
@@ -486,8 +497,15 @@ async fn settle_failed(
 					EventOutcome::Failed,
 					format!("Watcher: {reason}"),
 				);
-				event_repository::insert_event(&mut tx, tenant, duty.thread_id, &event, None)
-					.await?;
+				event_repository::insert_event(
+					&mut tx,
+					tenant,
+					duty.thread_id,
+					&event,
+					None,
+					event_repository::StorageCheck::Unchecked,
+				)
+				.await?;
 			}
 		}
 		Ok(true)

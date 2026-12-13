@@ -341,6 +341,7 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 					detail.duty.thread_id,
 					&replay,
 					None,
+					repository::StorageCheck::Refuse,
 				)
 				.await?;
 				replay.seq = seq;
@@ -797,7 +798,15 @@ pub async fn emit(
 				task_id: None,
 				router: None,
 			};
-			repository::insert_event(&mut **access.tx, &tenant, duty.thread_id, &row, None).await?;
+			repository::insert_event(
+				&mut **access.tx,
+				&tenant,
+				duty.thread_id,
+				&row,
+				None,
+				repository::StorageCheck::Refuse,
+			)
+			.await?;
 			delivered_count += 1;
 			if !too_deep {
 				wake_duties.push(duty.id);
@@ -854,15 +863,23 @@ pub async fn cancel(f: &Federation, run: &aidash_domain::Run, input: Value) -> R
 /// (#1656). Returns how many events were fanned out into `duty_events`.
 pub(super) async fn deliver_due_delayed(f: &Federation, now: DateTime<Utc>) -> Result<usize> {
 	const BATCH: u64 = 256;
-	let due = repository::due_delayed_events(&f.store.pool, now, BATCH).await?;
+	let mut after = None;
 	let mut fired = 0;
-	for item in due {
-		match fire_delayed_event(f, &item.tenant, item.id, now).await {
-			Ok(true) => fired += 1,
-			Ok(false) => {}
-			Err(error) => {
-				tracing::warn!(%error, delayed = %item.id, "due delayed Duty event failed to fan out");
+	loop {
+		let due = repository::due_delayed_events(&f.store.pool, now, after, BATCH).await?;
+		let last_page = due.len() < BATCH as usize;
+		for item in due {
+			after = Some((item.deliver_at, item.id));
+			match fire_delayed_event(f, &item.tenant, item.id, now).await {
+				Ok(true) => fired += 1,
+				Ok(false) => {}
+				Err(error) => {
+					tracing::warn!(%error, delayed = %item.id, "due delayed Duty event failed to fan out");
+				}
 			}
+		}
+		if last_page {
+			break;
 		}
 	}
 	Ok(fired)
@@ -930,7 +947,15 @@ async fn fire_delayed_event(
 					task_id: None,
 					router: None,
 				};
-				repository::insert_event(&mut **tx, tenant, duty.thread_id, &row, None).await?;
+				repository::insert_event(
+					&mut **tx,
+					tenant,
+					duty.thread_id,
+					&row,
+					None,
+					repository::StorageCheck::Unchecked,
+				)
+				.await?;
 				delivered_count += 1;
 			}
 			Ok((true, delivered_count == 0))
@@ -955,9 +980,16 @@ pub(super) async fn enqueue_completion(
 		return Ok(());
 	}
 	let cause = repository::resolve_cause(tx, tenant, ended.task).await?;
+	let event_id = Uuid::now_v7();
+	let payload =
+		json!({"duty_id": ended.duty, "task_id": ended.task, "status": ended.status.as_str()});
+	// One completion is one logical event; if a Duty holds multiple completion
+	// triggers for the same source, keep only the trigger with the lowest id.
+	let mut seen_duties = std::collections::BTreeSet::new();
 	for (trigger, thread_id) in triggers {
-		let payload =
-			json!({"duty_id": ended.duty, "task_id": ended.task, "status": ended.status.as_str()});
+		if !seen_duties.insert(trigger.duty_id) {
+			continue;
+		}
 		repository::enqueue(
 			tx,
 			tenant,
@@ -965,8 +997,9 @@ pub(super) async fn enqueue_completion(
 			trigger.duty_id,
 			Some(trigger.id),
 			EventSource::DutyCompleted,
+			Some(event_id),
 			now,
-			payload,
+			payload.clone(),
 			Some(&cause),
 		)
 		.await?;
@@ -1097,8 +1130,15 @@ async fn record_pending(
 			{
 				return Ok(Recorded::Repeat(first));
 			}
-			let seq =
-				repository::insert_event(&mut **tx, tenant, duty.thread_id, &event, None).await?;
+			let seq = repository::insert_event(
+				&mut **tx,
+				tenant,
+				duty.thread_id,
+				&event,
+				None,
+				repository::StorageCheck::Refuse,
+			)
+			.await?;
 			event.seq = seq;
 			if let Some(delivery) = delivery {
 				repository::record_delivery(&mut **tx, tenant, &event, delivery).await?;
@@ -1144,28 +1184,35 @@ async fn process_duty(
 	now: DateTime<Utc>,
 ) -> Result<usize> {
 	let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
-	let pending = f
+	let mut processed = 0;
+	// Phase 1 (Section D): start from bookings; for each booked trigger of the
+	// Duty, deliver its oldest due pending event (LIMIT 1) out of order.
+	let booked_triggers = f
 		.store
 		.pool
 		.scoped(&scope, async |tx| {
-			repository::pending_for_duty(&mut **tx, tenant, duty_id).await
+			repository::booked_triggers_for_duty(&mut **tx, tenant, duty_id).await
 		})
 		.await?;
-	if pending.is_empty() {
-		return Ok(0);
-	}
-	let mut processed = 0;
-	// Phase 1 (Section D): any pending event whose trigger has an active
-	// booking wakes that Run out of order without waiting at the head.
-	for event in &pending {
-		if event.next_retry_at.is_some_and(|retry_at| retry_at > now) {
+	for trigger_id in booked_triggers {
+		let Some(event_id) = f
+			.store
+			.pool
+			.scoped(&scope, async |tx| {
+				repository::oldest_due_pending_for_trigger(
+					&mut **tx, tenant, duty_id, trigger_id, now,
+				)
+				.await
+			})
+			.await?
+		else {
 			continue;
-		}
-		match deliver_if_booked(f, tenant, duty_id, event.id).await {
+		};
+		match deliver_if_booked(f, tenant, duty_id, event_id).await {
 			Ok(true) => processed += 1,
 			Ok(false) => {}
 			Err(error) => {
-				let _ = reschedule_retry(f, tenant, event.id, now).await;
+				let _ = reschedule_retry(f, tenant, event_id, now).await;
 				return Err(error);
 			}
 		}
@@ -1176,16 +1223,13 @@ async fn process_duty(
 			.store
 			.pool
 			.scoped(&scope, async |tx| {
-				Ok(repository::pending_for_duty(&mut **tx, tenant, duty_id)
-					.await?
-					.into_iter()
-					.next())
+				repository::head_pending_event(&mut **tx, tenant, duty_id).await
 			})
 			.await?;
-		let Some(head) = head else {
+		let Some(head_id) = head else {
 			break;
 		};
-		match advance_head_event(f, tenant, duty_id, head.id, now).await {
+		match advance_head_event(f, tenant, duty_id, head_id, now).await {
 			Ok(HeadStep::ProcessedContinue) => processed += 1,
 			Ok(HeadStep::ProcessedHold) => {
 				processed += 1;
@@ -1194,7 +1238,7 @@ async fn process_duty(
 			Ok(HeadStep::Continue) => {}
 			Ok(HeadStep::Hold | HeadStep::Done) => break,
 			Err(error) => {
-				let _ = reschedule_retry(f, tenant, head.id, now).await;
+				let _ = reschedule_retry(f, tenant, head_id, now).await;
 				return Err(error);
 			}
 		}
@@ -1265,24 +1309,36 @@ async fn resolve_trigger(
 		.map(|trigger| (trigger.kind, trigger.while_busy)))
 }
 
+enum PayloadVisibility {
+	Visible,
+	Refused(String),
+}
+
 /// Checks Section B `node.read` visibility before handover on `topic` or
-/// `delayed` events. On refusal, `payload_visible` stays `false` and the
-/// bytes remain stored without reaching any Task, Router, or `/events` response.
+/// `delayed` events. Only a definite refusal marks the row `failed`; transient
+/// errors propagate so the event stays `pending` and retries.
 async fn ensure_payload_visible(
 	lease: &mut Lease,
 	kind: &TriggerKind,
 	event: &mut DutyEvent,
-) -> Result<()> {
+) -> Result<PayloadVisibility> {
 	if matches!(event.source, EventSource::Topic | EventSource::Delayed) && !event.payload_visible {
 		let TriggerKind::Topic { node, .. } = kind else {
-			return Err(Error::Invalid(
+			return Ok(PayloadVisibility::Refused(
 				"topic or delayed event has no topic trigger".into(),
 			));
 		};
-		check_node_permission(lease.access_mut(), node, "node.read").await?;
-		event.payload_visible = true;
+		match check_node_permission(lease.access_mut(), node, "node.read").await {
+			Ok(_) => {
+				event.payload_visible = true;
+			}
+			Err(error) if super::duties::refused(&error) || requester_refused(&error) => {
+				return Ok(PayloadVisibility::Refused(error.to_string()));
+			}
+			Err(error) => return Err(error),
+		}
 	}
-	Ok(())
+	Ok(PayloadVisibility::Visible)
 }
 
 async fn deliver_if_booked(
@@ -1336,9 +1392,11 @@ async fn deliver_if_booked(
 		if !repository::has_booking(lease.tx(), tenant, event.trigger_id).await? {
 			return Ok(false);
 		}
-		if let Err(error) = ensure_payload_visible(&mut lease, &kind, &mut event).await {
+		if let PayloadVisibility::Refused(reason) =
+			ensure_payload_visible(&mut lease, &kind, &mut event).await?
+		{
 			event.outcome = EventOutcome::Failed;
-			event.reason = Some(error.to_string());
+			event.reason = Some(reason);
 			repository::update_event(lease.tx(), tenant, &event, None).await?;
 			return Ok(true);
 		}
@@ -1350,7 +1408,8 @@ async fn deliver_if_booked(
 		event.outcome = EventOutcome::Delivered;
 		event.task_id = Some(task);
 		repository::update_event(lease.tx(), tenant, &event, Some(booked)).await?;
-		if duty.halt.is_none()
+		if event.payload_visible
+			&& duty.halt.is_none()
 			&& lease
 				.access_mut()
 				.allowed(duty.thread_id, "thread.read")
@@ -1440,9 +1499,11 @@ async fn advance_head_event(
 		}
 		let mut run = None;
 		if repository::has_booking(lease.tx(), tenant, event.trigger_id).await? {
-			if let Err(error) = ensure_payload_visible(&mut lease, &kind, &mut event).await {
+			if let PayloadVisibility::Refused(reason) =
+				ensure_payload_visible(&mut lease, &kind, &mut event).await?
+			{
 				event.outcome = EventOutcome::Failed;
-				event.reason = Some(error.to_string());
+				event.reason = Some(reason);
 				repository::update_event(lease.tx(), tenant, &event, None).await?;
 				return Ok(HeadStep::ProcessedContinue);
 			}
@@ -1468,9 +1529,11 @@ async fn advance_head_event(
 				if repository::has_routing_event(lease.tx(), tenant, duty.id).await? {
 					return Ok(HeadStep::Hold);
 				}
-				if let Err(error) = ensure_payload_visible(&mut lease, &kind, &mut event).await {
+				if let PayloadVisibility::Refused(reason) =
+					ensure_payload_visible(&mut lease, &kind, &mut event).await?
+				{
 					event.outcome = EventOutcome::Failed;
-					event.reason = Some(error.to_string());
+					event.reason = Some(reason);
 					repository::update_event(lease.tx(), tenant, &event, None).await?;
 					return Ok(HeadStep::ProcessedContinue);
 				}
@@ -1496,9 +1559,11 @@ async fn advance_head_event(
 				event.reason = Some(reason);
 			// Section D (5): start Task
 			} else {
-				if let Err(error) = ensure_payload_visible(&mut lease, &kind, &mut event).await {
+				if let PayloadVisibility::Refused(reason) =
+					ensure_payload_visible(&mut lease, &kind, &mut event).await?
+				{
 					event.outcome = EventOutcome::Failed;
-					event.reason = Some(error.to_string());
+					event.reason = Some(reason);
 					repository::update_event(lease.tx(), tenant, &event, None).await?;
 					return Ok(HeadStep::ProcessedContinue);
 				}
@@ -1528,7 +1593,8 @@ async fn advance_head_event(
 			}
 		}
 		repository::update_event(lease.tx(), tenant, &event, run).await?;
-		if duty.halt.is_none()
+		if event.payload_visible
+			&& duty.halt.is_none()
 			&& lease
 				.access_mut()
 				.allowed(duty.thread_id, "thread.read")

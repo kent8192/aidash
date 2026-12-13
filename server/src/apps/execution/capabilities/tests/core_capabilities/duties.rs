@@ -5322,12 +5322,35 @@ async fn revoking_node_read_blocks_topic_delivery_and_redelivery_without_leaking
 	let duty = register(&c, thread_id, body).await;
 	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
 	let blocker = add_trigger(&c, id, json!({"kind": "webhook"})).await;
-	let _topic_trig = add_trigger(
+	let topic_trig = add_trigger(
 		&c,
 		id,
 		json!({"kind": "topic", "node": node, "topic": "secrets", "while_busy": "all"}),
 	)
 	.await;
+	let topic_trig_id: Uuid = serde_json::from_value(topic_trig["id"].clone()).unwrap();
+
+	// Plan observation watching for {"secret": "top-secret-value"} while Root Task runs.
+	let watcher_run = admit(&c).await;
+	let wait_id = Uuid::now_v7();
+	let pool = c.f.store.pool.fixture_driver();
+	sqlx::query(
+		"INSERT INTO duty_plan_waits \
+		 (id, tenant, thread_id, root_task_id, run_id, duty_id, trigger_id, requester, matches, condition, observation_only) \
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'node_read_guard', false)",
+	)
+	.bind(wait_id)
+	.bind(&TEST_FIXTURE.tenant)
+	.bind(thread_id)
+	.bind(watcher_run.task_id)
+	.bind(watcher_run.id)
+	.bind(id)
+	.bind(topic_trig_id)
+	.bind("alice")
+	.bind(json!({"secret": "top-secret-value"}))
+	.execute(pool)
+	.await
+	.unwrap();
 
 	// Make Duty busy so emitted topic event waits as pending.
 	let (_, busy_ev) = send_event(
@@ -5351,7 +5374,8 @@ async fn revoking_node_read_blocks_topic_delivery_and_redelivery_without_leaking
 	.unwrap();
 	assert_eq!(emitted["receivers"], 1);
 
-	// Section B: while pending, payload_visible is false and GET /events redacts payload.
+	// Section B: while pending, payload_visible is false, GET /events redacts payload,
+	// and fanout_observation never matches a hidden payload.
 	let listed = events_of(&c, id).await;
 	let topic_row = listed
 		.iter()
@@ -5361,8 +5385,15 @@ async fn revoking_node_read_blocks_topic_delivery_and_redelivery_without_leaking
 	assert_eq!(topic_row["payload_visible"], false);
 	assert_eq!(topic_row["payload"], Value::Null);
 	let topic_row_id: Uuid = serde_json::from_value(topic_row["id"].clone()).unwrap();
+	let wait_before: Option<Uuid> =
+		sqlx::query_scalar("SELECT event_id FROM duty_plan_waits WHERE id = $1")
+			.bind(wait_id)
+			.fetch_one(pool)
+			.await
+			.unwrap();
+	assert_eq!(wait_before, None);
 
-	// Revoke node.read for alice before finishing busy Task -> delivery fails without leaking payload.
+	// Revoke node.read for alice before finishing busy Task -> delivery fails without leaking payload or matching wait.
 	let mut no_read = c.policy.clone();
 	no_read["policies"].as_array_mut().unwrap().push(json!({
 		"id": "deny-node-read",
@@ -5383,6 +5414,13 @@ async fn revoking_node_read_blocks_topic_delivery_and_redelivery_without_leaking
 	assert_eq!(failed_row["outcome"], "failed");
 	assert_eq!(failed_row["payload_visible"], false);
 	assert_eq!(failed_row["payload"], Value::Null);
+	let wait_after_fail: Option<Uuid> =
+		sqlx::query_scalar("SELECT event_id FROM duty_plan_waits WHERE id = $1")
+			.bind(wait_id)
+			.fetch_one(pool)
+			.await
+			.unwrap();
+	assert_eq!(wait_after_fail, None);
 
 	// Redelivery while node.read is still revoked fails again with payload redacted.
 	let (status, replay_denied) = request(
@@ -5398,7 +5436,7 @@ async fn revoking_node_read_blocks_topic_delivery_and_redelivery_without_leaking
 	assert_eq!(replay_denied["payload_visible"], false);
 	assert_eq!(replay_denied["payload"], Value::Null);
 
-	// Restore node.read -> redelivery succeeds and exposes payload to Task & GET /events.
+	// Restore node.read -> redelivery succeeds, exposes payload, and wakes observation wait.
 	common::replace_policy(&c.f.store, "acme", c.policy.clone()).await;
 	let (status_ok, replay_ok) = request(
 		&c.app,
@@ -5412,6 +5450,16 @@ async fn revoking_node_read_blocks_topic_delivery_and_redelivery_without_leaking
 	assert_eq!(replay_ok["outcome"], "started");
 	assert_eq!(replay_ok["payload_visible"], true);
 	assert_eq!(replay_ok["payload"]["secret"], "top-secret-value");
+	let wait_after_ok: Option<Uuid> =
+		sqlx::query_scalar("SELECT event_id FROM duty_plan_waits WHERE id = $1")
+			.bind(wait_id)
+			.fetch_one(pool)
+			.await
+			.unwrap();
+	assert_eq!(
+		wait_after_ok,
+		Some(serde_json::from_value(replay_ok["id"].clone()).unwrap())
+	);
 	c.close().await;
 }
 
@@ -5455,7 +5503,9 @@ async fn loop_guard_survives_delegation_and_stops_chain_at_depth_8(
 	.unwrap();
 	assert_eq!(root_emit["receivers"], 1);
 
-	// Walk hops 1..=8 (delegated child Task on each hop to verify Section A delegation survival!).
+	// Walk hops 1..=8 across all Section A ancestry steps: Task parent_id,
+	// Conducted Card (threads.card_thread_id -> task_executions), and
+	// Router script run (duty_script_runs.event_id).
 	let pool = c.f.store.pool.fixture_driver();
 	for expected_hop in 1..=8_i32 {
 		let events = events_of(&c, duty).await;
@@ -5464,20 +5514,67 @@ async fn loop_guard_survives_delegation_and_stops_chain_at_depth_8(
 			.find(|e| e["outcome"] == "started" && e["chain_depth"] == expected_hop - 1)
 			.expect("previous hop must have started a Task");
 		let parent_task: Uuid = serde_json::from_value(latest_started["task_id"].clone()).unwrap();
+		let prev_event_id: Uuid = serde_json::from_value(latest_started["id"].clone()).unwrap();
 
-		// Delegate a child Task under parent_task (started_by_duty = NULL, parent_id = parent_task).
-		let delegated_run = admit(&c).await;
-		sqlx::query("UPDATE tasks SET parent_id = $1 WHERE id = $2")
-			.bind(parent_task)
-			.bind(delegated_run.task_id)
-			.execute(pool)
-			.await
-			.unwrap();
+		let emitter_run = admit(&c).await;
+		match expected_hop {
+			3 => {
+				// Card step: parent Conductor execution runs in thread_id; child Run lives in card_thread.
+				let card_thread = thread(&c).await;
+				sqlx::query("UPDATE threads SET card_thread_id = $1 WHERE id = $2")
+					.bind(thread_id)
+					.bind(card_thread)
+					.execute(pool)
+					.await
+					.unwrap();
+				let conductor_run = admit(&c).await;
+				sqlx::query(
+					"UPDATE task_executions SET task_id = $1, thread_id = $2, agent_id = $3 WHERE id = $4",
+				)
+				.bind(parent_task)
+				.bind(thread_id)
+				.bind(aidash_domain::tool::conductor::ID)
+				.bind(conductor_run.id)
+				.execute(pool)
+				.await
+				.unwrap();
+				sqlx::query("UPDATE tasks SET thread_id = $1 WHERE id = $2")
+					.bind(card_thread)
+					.bind(emitter_run.task_id)
+					.execute(pool)
+					.await
+					.unwrap();
+			}
+			5 => {
+				// Script-run step: router task in duty_script_runs referencing previous event.
+				sqlx::query(
+					"INSERT INTO duty_script_runs \
+					 (task_id, tenant, duty_id, role, event_id, language, source, stdin, created_at) \
+					 VALUES ($1, $2, $3, 'router', $4, 'python', 'print(\"act\")', '{}', now())",
+				)
+				.bind(emitter_run.task_id)
+				.bind(&TEST_FIXTURE.tenant)
+				.bind(duty)
+				.bind(prev_event_id)
+				.execute(pool)
+				.await
+				.unwrap();
+			}
+			_ => {
+				// Task parent_id delegation step (started_by_duty = NULL, parent_id = parent_task).
+				sqlx::query("UPDATE tasks SET parent_id = $1 WHERE id = $2")
+					.bind(parent_task)
+					.bind(emitter_run.task_id)
+					.execute(pool)
+					.await
+					.unwrap();
+			}
+		}
 
-		// Self-trigger without allow_own_events creates 0 rows even from a delegated child!
+		// Self-trigger without allow_own_events creates 0 rows across every step kind.
 		let blocked = aidash_server::apps::workspaces::services::duty_events::emit(
 			&c.f,
-			&delegated_run,
+			&emitter_run,
 			&format!("call-blocked-{expected_hop}"),
 			json!({"topic": "self-blocked", "payload": {"hop": expected_hop}}),
 		)
@@ -5490,7 +5587,7 @@ async fn loop_guard_survives_delegation_and_stops_chain_at_depth_8(
 
 		let chained = aidash_server::apps::workspaces::services::duty_events::emit(
 			&c.f,
-			&delegated_run,
+			&emitter_run,
 			&format!("call-chain-{expected_hop}"),
 			json!({"topic": "self-chain", "payload": {"hop": expected_hop}}),
 		)
@@ -5535,6 +5632,35 @@ async fn loop_guard_survives_delegation_and_stops_chain_at_depth_8(
 	assert_eq!(hop9_row["reason"], "chain too deep");
 	assert_eq!(hop9_row["payload_visible"], false);
 	assert_eq!(hop9_row["payload"], Value::Null);
+
+	// An ancestry chain exceeding the 16-step bound fails closed instead of returning depth 0.
+	let mut deep_parent = admit(&c).await.task_id;
+	for _ in 0..17 {
+		let child = admit(&c).await;
+		sqlx::query("UPDATE tasks SET parent_id = $1 WHERE id = $2")
+			.bind(deep_parent)
+			.bind(child.task_id)
+			.execute(pool)
+			.await
+			.unwrap();
+		deep_parent = child.task_id;
+	}
+	let deep_run = admit(&c).await;
+	sqlx::query("UPDATE tasks SET parent_id = $1 WHERE id = $2")
+		.bind(deep_parent)
+		.bind(deep_run.task_id)
+		.execute(pool)
+		.await
+		.unwrap();
+	let err = aidash_server::apps::workspaces::services::duty_events::emit(
+		&c.f,
+		&deep_run,
+		"call-too-deep-walk",
+		json!({"topic": "self-chain", "payload": {"hop": 99}}),
+	)
+	.await
+	.unwrap_err();
+	assert!(err.to_string().contains("too deep"), "{err}");
 	c.close().await;
 }
 
@@ -5666,5 +5792,202 @@ async fn delayed_event_correlation_replaces_cancels_and_fires_once_with_late_res
 		.filter(|e| e["event_key"] == "beta")
 		.collect();
 	assert_eq!(all_beta.len(), 2, "{all_beta:?}");
+	c.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn completion_shares_one_event_id_across_subscribers_and_deduplicates_per_duty(
+	#[future] capability_fixture: CoreFixture,
+) {
+	let c = capability_fixture.await;
+	let thread_id = thread(&c).await;
+	let source: Uuid = serde_json::from_value(
+		register(&c, thread_id, definition("Source", 3600)).await["id"].clone(),
+	)
+	.unwrap();
+
+	let mut sub_body_b = definition("Subscriber B", 3600);
+	sub_body_b.as_object_mut().unwrap().remove("trigger");
+	let sub_b: Uuid =
+		serde_json::from_value(register(&c, thread_id, sub_body_b).await["id"].clone()).unwrap();
+	let t_b1 = add_trigger(
+		&c,
+		sub_b,
+		json!({"kind": "duty_completed", "source_duty_id": source}),
+	)
+	.await;
+	let t_b2 = add_trigger(
+		&c,
+		sub_b,
+		json!({"kind": "duty_completed", "source_duty_id": source}),
+	)
+	.await;
+	let b_id_1: Uuid = serde_json::from_value(t_b1["id"].clone()).unwrap();
+	let b_id_2: Uuid = serde_json::from_value(t_b2["id"].clone()).unwrap();
+	let lowest_b_trig = b_id_1.min(b_id_2);
+
+	let mut sub_body_c = definition("Subscriber C", 3600);
+	sub_body_c.as_object_mut().unwrap().remove("trigger");
+	let sub_c: Uuid =
+		serde_json::from_value(register(&c, thread_id, sub_body_c).await["id"].clone()).unwrap();
+	let _t_c = add_trigger(
+		&c,
+		sub_c,
+		json!({"kind": "duty_completed", "source_duty_id": source}),
+	)
+	.await;
+
+	make_due(&c, source).await;
+	let first = pass(&c.f, Utc::now()).await.unwrap();
+	assert_eq!(first.started.len(), 1);
+	finish_task(&c, first.started[0]).await;
+	let settled = pass(&c.f, Utc::now()).await.unwrap();
+	assert_eq!(settled.settled, 1);
+
+	let b_events = events_of(&c, sub_b).await;
+	let c_events = events_of(&c, sub_c).await;
+	assert_eq!(b_events.len(), 1, "{b_events:?}");
+	assert_eq!(c_events.len(), 1, "{c_events:?}");
+	assert_eq!(b_events[0]["trigger_id"], json!(lowest_b_trig));
+	assert_eq!(b_events[0]["event_id"], c_events[0]["event_id"]);
+	c.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn completion_and_watcher_skip_at_storage_limit_and_delayed_events_paginate_past_256(
+	#[future] capability_fixture: CoreFixture,
+) {
+	let c = capability_fixture.await;
+	let thread_id = thread(&c).await;
+	let run = admit(&c).await;
+	let node = run.node.to_string();
+
+	// Source + completion subscriber + Watcher Duty while retained_bytes = 1.
+	let source: Uuid = serde_json::from_value(
+		register(&c, thread_id, definition("Quota source", 3600)).await["id"].clone(),
+	)
+	.unwrap();
+	let mut sub_body = definition("Quota subscriber", 3600);
+	sub_body.as_object_mut().unwrap().remove("trigger");
+	let sub: Uuid =
+		serde_json::from_value(register(&c, thread_id, sub_body).await["id"].clone()).unwrap();
+	let _comp_trig = add_trigger(
+		&c,
+		sub,
+		json!({"kind": "duty_completed", "source_duty_id": source}),
+	)
+	.await;
+
+	let mut watcher_body = definition("Quota watcher", 3600);
+	let obj = watcher_body.as_object_mut().unwrap();
+	obj.remove("trigger");
+	obj.insert(
+		"watcher".into(),
+		json!({"script": {"language": "python", "source": "print('[]')"}, "every_seconds": 60}),
+	);
+	let watcher_duty: Uuid =
+		serde_json::from_value(register(&c, thread_id, watcher_body).await["id"].clone()).unwrap();
+
+	make_due(&c, source).await;
+	let started = pass(&c.f, Utc::now()).await.unwrap();
+	assert_eq!(started.started.len(), 1);
+	let (watcher_task, _) = script_task(&c, watcher_duty, "watcher").await;
+	finish_task(&c, started.started[0]).await;
+	finish_script(&c, watcher_task, r#"[{"item": "heavy payload"}]"#).await;
+
+	// Clamp retained_bytes to 1 so completion & watcher events hit storage limit without stalling settlement.
+	let pool = c.f.store.pool.fixture_driver();
+	sqlx::query(
+		"INSERT INTO core_capacity_limits (tenant, retained_bytes, revision) VALUES ($1, 1, 1) \
+		 ON CONFLICT (tenant) DO UPDATE SET retained_bytes = 1, revision = core_capacity_limits.revision + 1",
+	)
+	.bind(&TEST_FIXTURE.tenant)
+	.execute(pool)
+	.await
+	.unwrap();
+
+	let settled = pass(&c.f, Utc::now()).await.unwrap();
+	assert_eq!(settled.settled, 1);
+
+	let comp_events = events_of(&c, sub).await;
+	assert_eq!(comp_events.len(), 1, "{comp_events:?}");
+	assert_eq!(comp_events[0]["outcome"], "skipped");
+	assert_eq!(comp_events[0]["payload"], Value::Null);
+	assert!(
+		comp_events[0]["reason"]
+			.as_str()
+			.unwrap_or_default()
+			.starts_with("STORAGE_QUOTA"),
+		"{comp_events:?}"
+	);
+
+	let watcher_events = events_of(&c, watcher_duty).await;
+	let skipped_watcher = watcher_events
+		.iter()
+		.find(|e| e["outcome"] == "skipped")
+		.expect("watcher event should be recorded as skipped");
+	assert_eq!(skipped_watcher["payload"], Value::Null);
+	assert!(
+		skipped_watcher["reason"]
+			.as_str()
+			.unwrap_or_default()
+			.starts_with("STORAGE_QUOTA"),
+		"{watcher_events:?}"
+	);
+
+	// Lift limit and test due_delayed_events cursor pagination past batch size 256.
+	sqlx::query(
+		"UPDATE core_capacity_limits SET retained_bytes = NULL, revision = revision + 1 WHERE tenant = $1",
+	)
+	.bind(&TEST_FIXTURE.tenant)
+	.execute(pool)
+	.await
+	.unwrap();
+
+	let mut delayed_body = definition("Paged delayed", 3600);
+	delayed_body.as_object_mut().unwrap().remove("trigger");
+	let delayed_duty: Uuid =
+		serde_json::from_value(register(&c, thread_id, delayed_body).await["id"].clone()).unwrap();
+	let _delayed_trig = add_trigger(
+		&c,
+		delayed_duty,
+		json!({"kind": "topic", "node": node, "topic": "paged", "while_busy": "all"}),
+	)
+	.await;
+
+	let now = Utc::now();
+	let older = now - Span::seconds(120);
+	for i in 0..257_i32 {
+		sqlx::query(
+			"INSERT INTO duty_delayed_events \
+			 (id, tenant, node, topic, event_key, event_id, payload, payload_bytes, deliver_at, chain_depth, created_at, updated_at) \
+			 VALUES ($1, $2, $3, 'unused', $4, $5, '{}'::jsonb, 2, $6, 0, $6, $6)",
+		)
+		.bind(Uuid::now_v7())
+		.bind(&TEST_FIXTURE.tenant)
+		.bind(&node)
+		.bind(format!("pad-{i}"))
+		.bind(Uuid::now_v7())
+		.bind(older)
+		.execute(pool)
+		.await
+		.unwrap();
+	}
+	aidash_server::apps::workspaces::services::duty_events::emit(
+		&c.f,
+		&run,
+		"call-paged-target",
+		json!({"topic": "paged", "key": "after-256", "deliver_at": now - Span::seconds(10), "payload": {"n": 257}}),
+	)
+	.await
+	.unwrap();
+
+	pass(&c.f, now).await.unwrap();
+	let paged_events = events_of(&c, delayed_duty).await;
+	assert_eq!(paged_events.len(), 1, "{paged_events:?}");
+	assert_eq!(paged_events[0]["event_key"], "after-256");
+	assert_eq!(paged_events[0]["outcome"], "started");
 	c.close().await;
 }
