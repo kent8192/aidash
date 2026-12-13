@@ -3167,3 +3167,63 @@ async fn a_members_read_of_a_publication_is_checked_against_the_member_not_the_l
 	assert_eq!(visible, delivered, "{:?}", access.read_block);
 	access.finish(Ok(())).await.unwrap();
 }
+
+/// #1640: these are the two hot lookups beneath the Task and Run detail
+/// endpoints. Exercise the production adapter in a non-dashboard read walk.
+#[rstest]
+#[tokio::test]
+async fn one_walk_batches_exchange_delivery_and_repeated_run_metadata(
+	#[future] database: DatabaseFixture,
+) {
+	use aidash_application::ports::authorization::visibility::provenance::ReadProvenanceScope as _;
+	let f = fixture(database.await, 32).await;
+	let mut access = f.access().await;
+	access.read_lookups.start_walk("fixture".into());
+	access.walking_run = Some(f.run);
+	let mut sources = crate::bootstrap::run_visibility_scope(&mut access)
+		.sources(f.run)
+		.await
+		.unwrap();
+	let wrong_thread = Uuid::new_v4();
+	sources.push((f.thread, "run".into(), f.run));
+	sources.push((wrong_thread, "run".into(), f.run));
+	let (count, statements) = recorded(async {
+		access.prepare_walk_sources(&sources).await.unwrap();
+		let mut count = 0;
+		for (thread, kind, id) in &sources {
+			if kind != "message" {
+				continue;
+			}
+			let message = crate::bootstrap::run_visibility_scope(&mut access)
+				.source_message(*id, *thread)
+				.await
+				.unwrap()
+				.unwrap();
+			assert!(access.message_delivery_visible(&message).await.unwrap());
+			let mut scope = crate::bootstrap::run_visibility_scope(&mut access);
+			assert_eq!(
+				scope.source_run(f.run, f.thread).await.unwrap().unwrap().id,
+				f.run
+			);
+			assert!(
+				scope
+					.source_run(f.run, wrong_thread)
+					.await
+					.unwrap()
+					.is_none()
+			);
+			count += 1;
+		}
+		count
+	})
+	.await;
+	assert_eq!(count, 33);
+	access.read_lookups.end_walk(true);
+	access.finish(Ok(())).await.unwrap();
+	assert!(!statements.is_empty(), "statement recorder is active");
+	assert!(
+		statements.len() <= 12,
+		"{} statements for {count} messages",
+		statements.len()
+	);
+}

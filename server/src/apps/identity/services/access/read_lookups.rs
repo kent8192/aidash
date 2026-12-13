@@ -55,8 +55,19 @@ impl<K: Ord + Clone, V: Clone> Loaded<K, V> {
 	}
 }
 
+/// Raw records only. Discarded at both ends of a walk, including failed walks.
+/// A delivery belongs to the Run being checked, which changes during traversal.
+#[derive(Default)]
+struct WalkSources {
+	tenant: String,
+	epoch: u64,
+	runs: Loaded<Recorded, domain::RunMetadata>,
+	undelivered: Loaded<(Uuid, Recorded), ()>,
+}
+
 #[derive(Default)]
 pub(crate) struct ReadLookups {
+	sources: WalkSources,
 	tasks: Loaded<Recorded, domain::Task>,
 	messages: Loaded<Recorded, domain::Message>,
 	conversations: Loaded<Recorded, domain::Conversation>,
@@ -1435,6 +1446,96 @@ impl Access {
 		Ok(())
 	}
 
+	fn walk_sources(&mut self) -> &mut WalkSources {
+		let epoch = self.tx.transaction.as_ref().map_or(0, |tx| tx.lock_epoch());
+		let rows = &mut self.read_lookups.sources;
+		if rows.epoch != epoch || rows.tenant != self.identity.tenant {
+			*rows = WalkSources {
+				tenant: self.identity.tenant.clone(),
+				epoch,
+				..Default::default()
+			};
+		}
+		rows
+	}
+
+	pub(crate) fn walk_run(
+		&mut self,
+		id: Uuid,
+		thread: Uuid,
+	) -> Option<Option<domain::RunMetadata>> {
+		self.walk_sources().runs.get(&(id, thread))
+	}
+
+	pub(crate) fn walk_exchange_delivered(
+		&mut self,
+		run: Uuid,
+		message: &domain::Message,
+	) -> Option<bool> {
+		self.walk_sources()
+			.undelivered
+			.get(&(run, (message.id, message.thread_id)))
+			.map(|missing| missing.is_none())
+	}
+
+	/// Only prefetch direct dependencies of this Run. Preserve the metadata
+	/// projection from #1603 and the message/Thread pair on every hit or miss.
+	async fn prepare_walk_records(&mut self, sources: &[RecordedRead]) -> Result<()> {
+		const CHUNK: usize = 512;
+		let run = self.walking_run.or(self.read_run);
+		let rows = self.walk_sources();
+		let mut runs = BTreeSet::new();
+		let mut messages = Vec::new();
+		for (thread, kind, id) in sources {
+			let key = (*id, *thread);
+			match kind.as_str() {
+				"run" if rows.runs.asked.insert(key) => {
+					runs.insert(*id);
+				}
+				"message"
+					if run.is_some_and(|run| !rows.undelivered.asked.contains(&(run, key))) =>
+				{
+					messages.push(key)
+				}
+				_ => {}
+			}
+		}
+		for chunk in runs.into_iter().collect::<Vec<_>>().chunks(CHUNK) {
+			let query = Query::select()
+				.columns(crate::database::RUN_METADATA_COLUMNS.iter().copied())
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col("tenant").eq(Expr::value(&self.identity.tenant)))
+				.and_where(Expr::col("id").is_in(chunk.iter().copied().map(Expr::value)))
+				.to_string(PostgresQueryBuilder);
+			let loaded: Vec<domain::RunMetadata> = crate::database::native::query_as(&query)
+				.fetch_all(&mut **self.tx)
+				.await?;
+			for row in loaded {
+				self.read_lookups
+					.sources
+					.runs
+					.found
+					.insert((row.id, row.thread_id), row);
+			}
+		}
+		let Some(run) = run else { return Ok(()) };
+		for chunk in messages.chunks(CHUNK) {
+			let query = crate::apps::execution::models::RunInput::undelivered_exchanges(run)
+				.columns(["id", "thread_id"])
+				.and_where(Expr::col("tenant").eq(Expr::value(&self.identity.tenant)))
+				.and_where(Expr::col("id").is_in(chunk.iter().map(|(id, _)| Expr::value(*id))))
+				.to_string(PostgresQueryBuilder);
+			let missing = crate::database::native::query_as::<(Uuid, Uuid)>(&query)
+				.fetch_all(&mut **self.tx)
+				.await?;
+			let rows = &mut self.read_lookups.sources.undelivered;
+			rows.asked.extend(chunk.iter().map(|key| (run, *key)));
+			rows.found
+				.extend(missing.into_iter().map(|key| ((run, key), ())));
+		}
+		Ok(())
+	}
+
 	/// Load what these recorded reads will ask for, in one statement per table.
 	/// Each row still goes through the same policy checks as a single read.
 	pub(crate) async fn prepare_walk_sources(&mut self, sources: &[RecordedRead]) -> Result<()> {
@@ -1453,6 +1554,9 @@ impl Access {
 			})
 		}) {
 			return Ok(());
+		}
+		if self.read_lookups.walking() {
+			self.prepare_walk_records(sources).await?;
 		}
 		self.prepare_read_sources(sources).await
 	}
