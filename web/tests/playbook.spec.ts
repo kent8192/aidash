@@ -1786,3 +1786,370 @@ test("Replay reconstructs Work Queue revision changes and hides unauthorized sta
   );
   await expect(panel).toHaveCount(0);
 });
+
+test("Graph View displays Judgment Hold, resumption, and evidence verification per item under isolation", async ({
+  page,
+}) => {
+  const revDoc = ocrRevisionDoc(false);
+  await open(page, {
+    ...snapshot,
+    topology: { revision: 1, document: revDoc },
+    work_queues: [
+      {
+        queue: "ocr-pages",
+        current_wave: "wave-1",
+        total: 2,
+        pending: 1,
+        running: 1,
+        waiting_outage: 0,
+        completed: 0,
+        failed: 0,
+        fold_conflicts: 0,
+        cancelled: 0,
+        current_concurrency: 1,
+        max_concurrency: 1,
+        circuit_broken: false,
+        items: [
+          {
+            item_id: "page-01",
+            wave: "wave-1",
+            wave_name: "OCR Batch",
+            status: "pending",
+            attempts: 1,
+            wait_reason: "Waiting for access decision",
+            revision: 1,
+            output_dir: "/work/queues/ocr-pages/page-01/",
+            child_task_id: "item-task-01",
+            participants: [
+              { id: "reader", status: "completed" },
+              { id: "reviewer", status: "completed" },
+            ],
+            history: [
+              {
+                seq: 1,
+                operation: "dispatch",
+                to: "reader",
+                thread: "feed-read",
+              },
+              {
+                seq: 2,
+                operation: "evidence_checked",
+                reason: "1/2 verified; 1 unavailable",
+              },
+              {
+                seq: 3,
+                operation: "judgment_hold",
+                reason: "Waiting for access decision",
+              },
+            ],
+            topology: revDoc,
+          },
+          {
+            item_id: "page-02",
+            wave: "wave-1",
+            wave_name: "OCR Batch",
+            status: "running",
+            attempts: 1,
+            revision: 1,
+            output_dir: "/work/queues/ocr-pages/page-02/",
+            child_task_id: "item-task-02",
+            participants: [{ id: "reader", status: "running" }],
+            history: [
+              {
+                seq: 1,
+                operation: "dispatch",
+                to: "reader",
+                thread: "feed-read",
+              },
+              {
+                seq: 2,
+                operation: "judgment_hold",
+                reason: "Waiting for source node",
+              },
+              {
+                seq: 3,
+                operation: "judgment_resumed",
+                reason: "Source node answered",
+              },
+              {
+                seq: 4,
+                operation: "evidence_checked",
+                reason: "2/2 verified",
+              },
+            ],
+            topology: revDoc,
+          },
+        ],
+      },
+    ],
+  });
+
+  const badge = page.getByRole("button", { name: /Work Queue: ocr-pages/ });
+  await expect(badge).toContainText("0/2");
+  await expect(badge).toContainText("Judgment hold 1");
+  await badge.click();
+
+  const panel = page.getByRole("region", { name: "Work Queue · ocr-pages" });
+  await expect(panel).toContainText("Judgment hold: 1");
+  await expect(panel).toContainText(
+    "Evidence verification: 1/2 verified; 1 unavailable",
+  );
+  await expect(panel).toContainText("Judgment resumed: Source node answered");
+  await expect(panel).toContainText("Evidence verification: 2/2 verified");
+
+  await panel.getByRole("button", { name: "page-01 Expand item" }).click();
+  const page1Details = page.getByRole("region", {
+    name: "Work Queue item details · page-01",
+  });
+  await expect(page1Details).toContainText(
+    "Judgment hold: Waiting for access decision",
+  );
+  await expect(page1Details).toContainText(
+    "Evidence verification: 1/2 verified; 1 unavailable",
+  );
+  const page1History = page1Details.getByRole("list", {
+    name: "Item history · page-01",
+  });
+  await expect(page1History).toContainText("Evidence checked");
+  await expect(page1History).toContainText("Judgment hold");
+  await expect(page1History).not.toContainText("Judgment resumed");
+
+  await panel.getByRole("button", { name: "page-02 Expand item" }).click();
+  const page2Details = page.getByRole("region", {
+    name: "Work Queue item details · page-02",
+  });
+  await expect(page2Details).toContainText(
+    "Judgment resumed: Source node answered",
+  );
+  await expect(page2Details).toContainText(
+    "Evidence verification: 2/2 verified",
+  );
+  await expect(page2Details).not.toContainText("Waiting for access decision");
+  const page2History = page2Details.getByRole("list", {
+    name: "Item history · page-02",
+  });
+  await expect(page2History).toContainText("Judgment hold");
+  await expect(page2History).toContainText("Judgment resumed");
+  await expect(page2History).toContainText("Evidence checked");
+});
+
+test("Replay displays Judgment Hold, resumption, evidence verification, and per-item viewer redaction", async ({
+  page,
+}) => {
+  const revDoc = ocrRevisionDoc(false);
+  const makeSnap = (
+    items: NonNullable<Snapshot["work_queues"]>[number]["items"],
+    running: number,
+    pending: number,
+    completed: number,
+  ): Snapshot => ({
+    ...snapshot,
+    topology: { revision: 1, document: revDoc },
+    work_queues: [
+      {
+        queue: "ocr-pages",
+        current_wave: "wave-1",
+        total: 2,
+        pending,
+        running,
+        waiting_outage: 0,
+        completed,
+        failed: 0,
+        fold_conflicts: 0,
+        cancelled: 0,
+        current_concurrency: running,
+        max_concurrency: 1,
+        circuit_broken: false,
+        items,
+      },
+    ],
+  });
+
+  const heldSnap = makeSnap(
+    [
+      {
+        item_id: "page-01",
+        wave: "wave-1",
+        status: "pending",
+        attempts: 1,
+        wait_reason: "Waiting for access decision",
+        revision: 1,
+        output_dir: "/work/queues/ocr-pages/page-01/",
+        child_task_id: "item-task-01",
+        history: [
+          {
+            seq: 1,
+            operation: "evidence_checked",
+            reason: "1/2 verified; 1 unavailable",
+          },
+          {
+            seq: 2,
+            operation: "judgment_hold",
+            reason: "Waiting for access decision",
+          },
+        ],
+        topology: revDoc,
+      },
+      {
+        item_id: "page-02",
+        wave: "wave-1",
+        status: "running",
+        attempts: 1,
+        revision: 1,
+        output_dir: "/work/queues/ocr-pages/page-02/",
+        child_task_id: "item-task-02",
+        history: [
+          { seq: 1, operation: "dispatch", to: "reader", thread: "feed-read" },
+        ],
+        topology: revDoc,
+      },
+    ],
+    1,
+    1,
+    0,
+  );
+
+  const resumedSnap = makeSnap(
+    [
+      {
+        item_id: "page-01",
+        wave: "wave-1",
+        status: "running",
+        attempts: 1,
+        revision: 1,
+        output_dir: "/work/queues/ocr-pages/page-01/",
+        child_task_id: "item-task-01",
+        history: [
+          {
+            seq: 1,
+            operation: "evidence_checked",
+            reason: "1/2 verified; 1 unavailable",
+          },
+          {
+            seq: 2,
+            operation: "judgment_hold",
+            reason: "Waiting for access decision",
+          },
+          {
+            seq: 3,
+            operation: "judgment_resumed",
+            reason: "Required access restored",
+          },
+          {
+            seq: 4,
+            operation: "evidence_checked",
+            reason: "2/2 verified",
+          },
+        ],
+        topology: revDoc,
+      },
+      {
+        item_id: "page-02",
+        wave: "wave-1",
+        status: "completed",
+        attempts: 1,
+        revision: 1,
+        output_dir: "/work/queues/ocr-pages/page-02/",
+        child_task_id: "item-task-02",
+        summary: "Sibling page completed",
+        topology: revDoc,
+      },
+    ],
+    1,
+    0,
+    1,
+  );
+
+  let redactPage1 = false;
+  await open(page, resumedSnap);
+  await page.route("**/api/threads/thread-one/topology/history", (route) => {
+    const filterItems = (snap: Snapshot): Snapshot => {
+      if (!redactPage1) return snap;
+      return {
+        ...snap,
+        work_queues: snap.work_queues?.map((q) => ({
+          ...q,
+          items: q.items.map((item) =>
+            item.item_id === "page-01"
+              ? {
+                  ...item,
+                  child_task_id: null,
+                  wait_reason: null,
+                  history: [],
+                }
+              : item,
+          ),
+        })),
+      };
+    };
+    return route.fulfill({
+      json: {
+        started_at: "2026-01-01T00:00:00Z",
+        initial: { ...snapshot, topology: null, work_queues: [] },
+        events: [
+          {
+            id: "ev-hold",
+            kind: "participant_state",
+            at: "2026-01-01T00:00:10Z",
+            summary:
+              "Queue ocr-pages: 1 running, 1 pending, 1 judgment hold, 1 evidence checked",
+            snapshot: filterItems(heldSnap),
+          },
+          {
+            id: "ev-resume",
+            kind: "participant_state",
+            at: "2026-01-01T00:00:20Z",
+            summary:
+              "Queue ocr-pages: 1 running, 1 completed, 1 judgment resumed, 1 evidence checked",
+            snapshot: filterItems(resumedSnap),
+          },
+        ],
+        next_cursor: null,
+      },
+    });
+  });
+
+  await page.getByRole("button", { name: "Replay", exact: true }).click();
+  await page.getByRole("button", { name: "Next event" }).click();
+
+  await expect(
+    page.getByRole("status").filter({ hasText: "Queue ocr-pages" }),
+  ).toContainText("1 judgment hold, 1 evidence checked");
+  const badge = page.getByRole("button", { name: /Work Queue: ocr-pages/ });
+  await expect(badge).toContainText("Judgment hold 1");
+  await badge.click();
+  const panel = page.getByRole("region", { name: "Work Queue · ocr-pages" });
+  await expect(panel).toContainText("Judgment hold: 1");
+  await panel.getByRole("button", { name: "page-01 Expand item" }).click();
+  const page1Details = page.getByRole("region", {
+    name: "Work Queue item details · page-01",
+  });
+  await expect(page1Details).toContainText(
+    "Judgment hold: Waiting for access decision",
+  );
+  await expect(page1Details).toContainText(
+    "Evidence verification: 1/2 verified; 1 unavailable",
+  );
+
+  await page.getByRole("button", { name: "Next event" }).click();
+  await expect(
+    page.getByRole("status").filter({ hasText: "Queue ocr-pages" }),
+  ).toContainText("1 judgment resumed, 1 evidence checked");
+  await expect(badge).not.toContainText("Judgment hold");
+  await expect(panel).not.toContainText("Judgment hold: 1");
+  await expect(page1Details).toContainText(
+    "Judgment resumed: Required access restored",
+  );
+  await expect(page1Details).toContainText(
+    "Evidence verification: 2/2 verified",
+  );
+  await expect(panel).toContainText("Sibling page completed");
+
+  // Revoking access to page-01 hides its hold/resumption/evidence details while keeping page-02 visible.
+  redactPage1 = true;
+  await page.getByRole("button", { name: "Previous event" }).click();
+  await expect(badge).not.toContainText("Judgment hold");
+  await expect(panel).not.toContainText("Waiting for access decision");
+  await expect(panel).not.toContainText("1/2 verified");
+  await expect(panel).toContainText("page-02");
+});

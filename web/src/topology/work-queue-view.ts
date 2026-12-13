@@ -1,9 +1,97 @@
 import type {
   ManifestEntry,
   QueueItemHistoryEntry,
+  QueueItemStatus,
   WorkQueueSummary,
 } from "./api.ts";
 import { backFor, type LoadBalancing, type Topology } from "./document.ts";
+
+export type ItemJudgmentState =
+  | {
+      status: "held";
+      holdEvent: QueueItemHistoryEntry;
+    }
+  | {
+      status: "resumed";
+      holdEvent?: QueueItemHistoryEntry;
+      resumedEvent: QueueItemHistoryEntry;
+    };
+
+const TERMINAL_STATUSES: ReadonlySet<QueueItemStatus> = new Set([
+  "completed",
+  "failed",
+  "fold_conflict",
+  "cancelled",
+]);
+
+const TERMINAL_HISTORY_OPS = new Set([
+  "complete",
+  "completed",
+  "fail",
+  "failed",
+  "cancel",
+  "cancelled",
+  "fold_conflict",
+]);
+
+export function isTerminalQueueItemStatus(status: QueueItemStatus): boolean {
+  return TERMINAL_STATUSES.has(status);
+}
+
+export function itemJudgmentState(
+  item: Pick<ManifestEntry, "status" | "history">,
+): ItemJudgmentState | null {
+  const history = sortedItemHistory(item.history);
+  if (!history.length) return null;
+  let lastHold: QueueItemHistoryEntry | undefined;
+  let lastResumed: QueueItemHistoryEntry | undefined;
+  let held = false;
+  for (const entry of history) {
+    if (entry.operation === "judgment_hold") {
+      lastHold = entry;
+      lastResumed = undefined;
+      held = true;
+    } else if (entry.operation === "judgment_resumed") {
+      lastResumed = entry;
+      held = false;
+    } else if (TERMINAL_HISTORY_OPS.has(entry.operation)) {
+      held = false;
+    }
+  }
+  if (held && !isTerminalQueueItemStatus(item.status) && lastHold) {
+    return { status: "held", holdEvent: lastHold };
+  }
+  if (lastResumed) {
+    return {
+      status: "resumed",
+      holdEvent: lastHold,
+      resumedEvent: lastResumed,
+    };
+  }
+  return null;
+}
+
+export function latestEvidenceCheck(
+  item: Pick<ManifestEntry, "history">,
+): QueueItemHistoryEntry | undefined {
+  const history = sortedItemHistory(item.history);
+  for (let idx = history.length - 1; idx >= 0; idx -= 1) {
+    if (history[idx].operation === "evidence_checked") {
+      return history[idx];
+    }
+  }
+  return undefined;
+}
+
+export function countJudgmentHolds(
+  items: readonly Pick<ManifestEntry, "status" | "history">[],
+): number {
+  let count = 0;
+  for (const item of items) {
+    if (itemJudgmentState(item)?.status === "held") count += 1;
+  }
+  return count;
+}
 
 export function formatWaveLabel(
   wave: string,
