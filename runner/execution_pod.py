@@ -1341,6 +1341,8 @@ print(json.dumps(r))'''
                 spoof_seen = node_seen['seen'] or canary_seen.stdout.strip() == b'true'
             verify_network_probe(report, docker=settings['docker_enabled'], spoof_seen=spoof_seen)
         except Exception as error:
+            if isinstance(error, ExecutionPodError) and error.code == 'stale_generation':
+                raise
             raise ExecutionPodError('admission_failed', 'Network isolation probe failed: ' + str(error)) from error
         finally:
             if listener is not None:

@@ -397,6 +397,62 @@ class TaskPodTests(TestCase):
         with self.assertRaisesRegex(ExecutionPodError, 'retired'):
             manager.pool(dict(row, action='warm'))
 
+    def test_probe_refuses_expired_placement_without_accepting_missing_evidence(self):
+        import sys
+
+        from execution_pod import ExecutionPodController, ExecutionPodError, v2_network_policy
+        from task_pods import TaskBackend
+
+        row = binding()
+        key = (row['pod_id'], row['pod_generation'])
+        config = dict(
+            namespace='test', proxy_namespace='test', proxy_selector={'app': 'proxy'},
+            proxy_endpoint='https://10.0.0.1:443', helper_image='helper',
+        )
+        policy = v2_network_policy(config)
+        pod = dict(
+            metadata=dict(name='target', labels=policy['spec']['podSelector']['matchLabels']),
+            spec=dict(nodeName='node'),
+            status=dict(podIP='10.0.0.2', hostIP='10.0.0.3'),
+        )
+        deleted = []
+        marker = self.root / 'listener-started'
+
+        def kube(args, *_args, **_kwargs):
+            if args[:2] == ['get', 'networkpolicies']:
+                reply = {'items': [policy]}
+            elif args[:2] == ['get', 'pod']:
+                reply = {'status': {'podIP': '10.0.0.4'}}
+            elif args[0] == 'exec':
+                reply = dict(peer=True, node=True, metadata=True, internet=True, gateway=True)
+            elif args[0] == 'delete':
+                deleted.append(args[1])
+                return
+            else:
+                return
+            return SimpleNamespace(stdout=json.dumps(reply).encode())
+
+        # A refused listener exits without a JSON port. The admission wrapper
+        # must distinguish a stale placement from missing evidence on a live one.
+        runner = SimpleNamespace(
+            command=[sys.executable, '-I', '-c', 'import sys; open(sys.argv[1], "w").close()', str(marker)],
+            environment={}, task_pods=SimpleNamespace(deadlines={}),
+            prepare_helper_exec=lambda args: (args, b''), kube=kube,
+            guard_execution_pod=lambda *a, **kw: dict(port=8080, reachable=True),
+        )
+        controller = ExecutionPodController(TaskBackend(runner, row, self.root), config)
+        for deadline, expected in ((100, 'stale_generation'), (125, 'admission_failed')):
+            with self.subTest(deadline=deadline), patch('task_pods.time.time', return_value=100):
+                runner.task_pods.deadlines[key] = deadline
+                deleted.clear()
+                with self.assertRaises(ExecutionPodError) as raised:
+                    controller._verify_network_pod(pod, {'docker_enabled': False}, 'container', 1)
+                self.assertEqual(raised.exception.code, expected, str(raised.exception))
+                self.assertEqual(marker.exists(), deadline > 100)
+                self.assertEqual(deleted, ['pod', 'networkpolicy'])
+                if deadline == 100:
+                    self.assertEqual(raised.exception.detail['reason'], 'lease_expired')
+
     def test_lease_confirmation_rejects_expired_and_unbounded_deadlines(self):
         from execution_pod import ExecutionPodError
 
