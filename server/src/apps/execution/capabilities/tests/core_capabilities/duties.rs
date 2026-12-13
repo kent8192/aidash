@@ -4653,7 +4653,7 @@ mod intake_fixtures {
 			.unwrap();
 	}
 
-	pub(super) async fn set_task_parent(c: &CoreFixture, task: Uuid, parent: Uuid) {
+	pub(super) async fn admit_child_run(c: &CoreFixture, parent: Uuid) -> aidash_domain::Run {
 		let pool = c.f.store.pool.fixture_driver();
 		let parent_thread_sql = Query::select()
 			.column(Alias::new("thread_id"))
@@ -4664,13 +4664,26 @@ mod intake_fixtures {
 			.fetch_one(pool)
 			.await
 			.unwrap();
-		let sql = Query::update()
-			.table(Alias::new("tasks"))
-			.value(Alias::new("thread_id"), parent_thread)
-			.value(Alias::new("parent_id"), parent)
-			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(task)))
-			.to_string(PostgresQueryBuilder);
-		sqlx::query(&sql).execute(pool).await.unwrap();
+		let child =
+			c.f.store
+				.create_task(
+					&aidash_application::tenancy::TenancyScope::tenant("acme").unwrap(),
+					parent_thread,
+					&aidash_domain::NewTask {
+						task_model: None,
+						title: "Child intake task".into(),
+						description: "Delegate a child Task under parent provenance.".into(),
+						goal: None,
+						requirements: json!({}),
+						dependencies: vec![],
+						parent_id: Some(parent),
+					},
+					"alice",
+					None,
+				)
+				.await
+				.unwrap();
+		delegate(c, child.id, "1.1.0").await
 	}
 
 	pub(super) async fn detach_task_to_thread(c: &CoreFixture, task: Uuid, thread: Uuid) {
@@ -6246,7 +6259,10 @@ async fn loop_guard_survives_delegation_and_stops_chain_at_depth_8(
 		let parent_task: Uuid = serde_json::from_value(latest_started["task_id"].clone()).unwrap();
 		let prev_event_id: Uuid = serde_json::from_value(latest_started["id"].clone()).unwrap();
 
-		let emitter_run = intake_fixtures::admit_new_run(&c).await;
+		let emitter_run = match expected_hop {
+			3 | 4 | 5 => intake_fixtures::admit_new_run(&c).await,
+			_ => intake_fixtures::admit_child_run(&c, parent_task).await,
+		};
 		match expected_hop {
 			3 => {
 				// Decoy earlier Conductor Task in thread_id must not steal provenance from subnodes.creator_task_id;
@@ -6382,8 +6398,7 @@ async fn loop_guard_survives_delegation_and_stops_chain_at_depth_8(
 				.await;
 			}
 			_ => {
-				// Task parent_id delegation step (started_by_duty = NULL, parent_id = parent_task).
-				intake_fixtures::set_task_parent(&c, emitter_run.task_id, parent_task).await;
+				// Child Task already shares `parent_task`'s Thread and `parent_id = parent_task`.
 			}
 		}
 
@@ -6419,8 +6434,7 @@ async fn loop_guard_survives_delegation_and_stops_chain_at_depth_8(
 		.find(|e| e["outcome"] == "started" && e["chain_depth"] == 8)
 		.expect("hop 8 should have started");
 	let depth8_task: Uuid = serde_json::from_value(depth8_ev["task_id"].clone()).unwrap();
-	let delegated9 = intake_fixtures::admit_new_run(&c).await;
-	intake_fixtures::set_task_parent(&c, delegated9.task_id, depth8_task).await;
+	let delegated9 = intake_fixtures::admit_child_run(&c, depth8_task).await;
 	finish_task(&c, depth8_task).await;
 
 	let stopped = aidash_server::apps::workspaces::services::duty_events::emit(
@@ -6447,12 +6461,10 @@ async fn loop_guard_survives_delegation_and_stops_chain_at_depth_8(
 	// An ancestry chain exceeding the 16-step bound fails closed instead of returning depth 0.
 	let mut deep_parent = intake_fixtures::admit_new_run(&c).await.task_id;
 	for _ in 0..17 {
-		let child = intake_fixtures::admit_new_run(&c).await;
-		intake_fixtures::set_task_parent(&c, child.task_id, deep_parent).await;
+		let child = intake_fixtures::admit_child_run(&c, deep_parent).await;
 		deep_parent = child.task_id;
 	}
-	let deep_run = intake_fixtures::admit_new_run(&c).await;
-	intake_fixtures::set_task_parent(&c, deep_run.task_id, deep_parent).await;
+	let deep_run = intake_fixtures::admit_child_run(&c, deep_parent).await;
 	let err = aidash_server::apps::workspaces::services::duty_events::emit(
 		&c.f,
 		&deep_run,
