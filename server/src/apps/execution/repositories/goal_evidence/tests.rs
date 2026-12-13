@@ -52,8 +52,14 @@ impl TestEnv {
 			"policies": [{
 				"id": "allow-work",
 				"effect": "allow",
-				"subjects": {"any": true},
+				"subjects": {"ids": ["alice"]},
 				"actions": ["*"],
+				"resources": {"kinds": ["*"]}
+			}, {
+				"id": "bob-can-use-the-node",
+				"effect": "allow",
+				"subjects": {"ids": ["bob"]},
+				"actions": ["node.use"],
 				"resources": {"kinds": ["*"]}
 			}]
 		});
@@ -202,6 +208,13 @@ impl TestEnv {
 		.execute(&mut *tx)
 		.await
 		.unwrap();
+		tx.commit().await.unwrap();
+		self.bind_run(run, owner).await;
+		area_id
+	}
+
+	async fn bind_run(&self, run: &Run, owner: &str) {
+		let mut tx = self.store.pool.begin(&self.scope).await.unwrap();
 		crate::database::native::query(
 			&Query::insert()
 				.into_table(Alias::new("core_runs"))
@@ -218,7 +231,6 @@ impl TestEnv {
 		.await
 		.unwrap();
 		tx.commit().await.unwrap();
-		area_id
 	}
 
 	async fn put_blob_object(
@@ -269,7 +281,7 @@ impl TestEnv {
 				.values_panic::<_, reinhardt::query::Value>([
 					object_id.into(),
 					"acme".into(),
-					area_id.into(),
+					reinhardt::query::Value::Uuid(area_id.map(Box::new)),
 					kind.into(),
 					hash.clone().into(),
 					(bytes.len() as i64).into(),
@@ -385,8 +397,8 @@ impl TestEnv {
 					author.into(),
 					Utc::now().into(),
 					1_i64.into(),
-					Some(run.task_id).into(),
-					Some(run.id).into(),
+					run.task_id.into(),
+					run.id.into(),
 				])
 				.to_string(PostgresQueryBuilder),
 		)
@@ -476,7 +488,7 @@ impl TestEnv {
 					"alice".into(),
 					json!({"destination": destination}).into(),
 					state.into(),
-					Some(result.to_owned()).into(),
+					result.to_owned().into(),
 					created_at.into(),
 				])
 				.to_string(PostgresQueryBuilder),
@@ -520,7 +532,7 @@ impl TestEnv {
 					sender.into(),
 					"attached".into(),
 					message_id.to_string().into(),
-					Some(run.id).into(),
+					run.id.into(),
 				])
 				.to_string(PostgresQueryBuilder),
 		)
@@ -556,8 +568,8 @@ impl TestEnv {
 					"text/plain".into(),
 					sha256.into(),
 					(bytes.len() as i64).into(),
-					Some(object_id).into(),
-					Some(message_id).into(),
+					object_id.into(),
+					message_id.into(),
 				])
 				.to_string(PostgresQueryBuilder),
 		)
@@ -612,7 +624,8 @@ async fn item_record_collects_strictly_for_target_run_without_creator_read_depen
 		.await;
 
 	let target_area = env.create_area(&target_run, "alice").await;
-	let sibling_area = env.create_area(&sibling_run, "alice").await;
+	// The same owner, Thread and Agent share one scope across Runs.
+	env.bind_run(&sibling_run, "alice").await;
 
 	let now = Utc::now();
 	let old_op = env
@@ -646,7 +659,7 @@ async fn item_record_collects_strictly_for_target_run_without_creator_read_depen
 	// Sibling Run on the same Task runs a newer command that must never leak into target_run.
 	env.insert_shell_op(
 		&sibling_run,
-		sibling_area,
+		target_area,
 		"verify-page",
 		json!({"exit_code": 2, "preview": "sibling failure"}),
 		now,
@@ -905,8 +918,8 @@ async fn item_record_bounds_command_outputs_and_resolves_planned_completion_atta
 				"text/plain".into(),
 				att_digest.into(),
 				17_i64.into(),
-				Some(att_obj).into(),
-				Some(message_id).into(),
+				att_obj.into(),
+				message_id.into(),
 			])
 			.to_string(PostgresQueryBuilder),
 	)
