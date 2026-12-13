@@ -188,6 +188,7 @@ struct State {
 	/// Maximum completion size reported by the provider.
 	summarizer_output_tokens: u32,
 	summarizer_window: usize,
+	compaction_threshold: Option<Value>,
 	/// Attempt identifiers of summary reservations, one per physical call.
 	summary_reservations: Mutex<Vec<Uuid>>,
 	summary_estimate_diagnostics: Option<Value>,
@@ -361,6 +362,11 @@ impl Backend {
 		let mut config = json!({
 			"provider":"openrouter","model_id":"fixture","endpoint":"http://fixture.invalid/v1","context_window":window,"provider_max_output_tokens":output,"modalities":["text"],"cost":{}
 		});
+		if id == "model"
+			&& let Some(threshold) = &self.0.compaction_threshold
+		{
+			config["compaction_threshold"] = threshold.clone();
+		}
 		if id == "model" && self.0.model_reasoning {
 			config["reasoning_effort"] = json!("medium");
 		}
@@ -1917,6 +1923,7 @@ fn fixture() -> Fixture {
 		terminal: None,
 		summarizer_output_tokens: 4096,
 		summarizer_window: 128_000,
+		compaction_threshold: None,
 		summary_reservations: Mutex::new(vec![]),
 		summary_estimate_diagnostics: None,
 		scripts: Mutex::new(VecDeque::new()),
@@ -3303,7 +3310,7 @@ async fn long_model_windows_compact_at_the_harness_limit(
 	assert_eq!(requests.len(), 1);
 	let estimated = requests[0].estimated_total_tokens();
 	assert!(
-		estimated <= model_window.min(LONG_CONTEXT_COMPACTION_LIMIT),
+		estimated <= model_window.min(400_000),
 		"sent {estimated} estimated tokens"
 	);
 	if !should_offload {
@@ -3312,6 +3319,46 @@ async fn long_model_windows_compact_at_the_harness_limit(
 	assert_eq!(
 		fixture.run.context.usage.as_ref().unwrap().context_window,
 		model_window
+	);
+}
+
+#[rstest]
+#[case::automatic(None, true)]
+#[case::lower_custom(Some(json!(300_000)), true)]
+#[case::higher_custom(Some(json!(600_000)), false)]
+#[case::maximum(Some(json!("maximum")), false)]
+#[tokio::test]
+async fn registered_compaction_threshold_leaves_the_provider_window_intact(
+	#[case] threshold: Option<Value>,
+	#[case] offloads: bool,
+) {
+	let mut fixture = fixture_with(|state| {
+		state.summarizer_window = 872_000;
+		state.compaction_threshold = threshold;
+	});
+	thinking_with_history(&mut fixture, 8);
+	fixture.run.context.offload_reads.summary_pending = false;
+	for entry in &mut fixture.run.context.history {
+		if let ContextEvent::Tool { call, result, .. } = &mut entry.event
+			&& call.id.starts_with("old-")
+		{
+			*result = json!("x".repeat(60_000));
+		}
+	}
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(
+		events(&fixture).last().unwrap() == "context.offloaded",
+		offloads
+	);
+	if offloads {
+		advance_sources(&mut fixture).await.unwrap();
+	}
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	assert_eq!(requests.len(), 1);
+	assert_eq!(requests[0].estimated_total_tokens() > 400_000, !offloads);
+	assert_eq!(
+		fixture.run.context.usage.as_ref().unwrap().context_window,
+		872_000
 	);
 }
 
@@ -3419,9 +3466,9 @@ async fn long_cache_ledger_request_is_pruned_at_the_harness_limit(
 		estimated <= fitting_window,
 		"sent {estimated} estimated tokens for a {model_window}-token window"
 	);
-	if model_window >= LONG_CONTEXT_COMPACTION_LIMIT {
+	if model_window >= 400_000 {
 		assert!(
-			estimated < LONG_CONTEXT_COMPACTION_LIMIT,
+			estimated < 400_000,
 			"the long-window cap sent {estimated} estimated tokens"
 		);
 	}

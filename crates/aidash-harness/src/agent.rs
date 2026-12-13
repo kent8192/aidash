@@ -35,8 +35,6 @@ use uuid::Uuid;
 /// Added when the tool is `Unsafe`: its effect may have committed in several steps.
 const PARTLY_HAPPENED: &str = " The call may have partly happened.";
 
-const LONG_CONTEXT_COMPACTION_LIMIT: usize = 400_000;
-
 fn agent_fixable<T>(outcome: &Result<T>) -> bool {
 	matches!(
 		outcome,
@@ -2196,10 +2194,10 @@ impl<'a> Executor<'a> {
 					projection: &projection,
 					estimate,
 				};
-				let long_context_limit =
-					(model_cfg.context_window >= LONG_CONTEXT_COMPACTION_LIMIT).then(|| {
+				let threshold = model_cfg.compaction_threshold();
+				let long_context_limit = (threshold < model_cfg.context_window).then(|| {
 						(
-							LONG_CONTEXT_COMPACTION_LIMIT.saturating_sub(media_reservation),
+							threshold.saturating_sub(media_reservation),
 							encoded_run_message_reservation(&run_messages),
 						)
 					});

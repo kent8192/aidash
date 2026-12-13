@@ -97,6 +97,7 @@ pub fn validate_override_keys(kind: &str, overrides: &Value) -> Result<()> {
 			"provider_credential",
 			"reasoning_effort",
 			"context_window",
+			"compaction_threshold",
 			"modalities",
 			"cost",
 			"request_timeout_secs",

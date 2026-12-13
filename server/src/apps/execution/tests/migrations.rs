@@ -650,7 +650,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
-	assert_eq!(head("registry"), ["0108_memory_query_descriptors"]);
+	assert_eq!(head("registry"), ["0109_model_compaction_threshold"]);
 	assert_eq!(head("identity"), ["0130_goal_judge_model"]);
 	assert_eq!(head("execution"), ["0245_external_agent_sign_in_state"]);
 	assert_eq!(head("knowledge"), ["0072_memory_deletion_replay_fences"]);
@@ -5867,6 +5867,7 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0106_reply_room"),
 	("registry", "0107_reply_room_state"),
 	("registry", "0108_memory_query_descriptors"),
+	("registry", "0109_model_compaction_threshold"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
 	("execution", "0204_drive_copy_contract"),

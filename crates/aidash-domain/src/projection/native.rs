@@ -628,6 +628,92 @@ fn step_message(event: &ContextEvent) -> Option<NativeMessage> {
 	})
 }
 
+/// Whether `event` is a step state or evidence entry whose markers are marked
+/// for grouped range rendering in the model-visible projection.
+pub fn is_grouped_entry(event: &ContextEvent) -> bool {
+	match event {
+		ContextEvent::StepState { state, harness } => {
+			crate::context::offload::is_grouped_marker(state)
+				&& harness
+					.as_ref()
+					.is_none_or(crate::context::offload::is_grouped_marker)
+		}
+		ContextEvent::Evidence { items } => {
+			!items.is_empty()
+				&& items
+					.iter()
+					.all(|item| crate::context::offload::is_grouped_marker(&item.content))
+		}
+		_ => false,
+	}
+}
+
+fn grouped_range_message(from_seq: u64, through_seq: u64) -> NativeMessage {
+	NativeMessage::Data {
+		envelope: Envelope::data(
+			Source::Step,
+			json!({"scope": "history"}),
+			None,
+			json!({
+				"contract": crate::context::offload::RANGE_MARKER_CONTRACT,
+				"journal": {"from_seq": from_seq, "through_seq": through_seq},
+				"read": crate::context::offload::MARKER_READ,
+			}),
+		),
+	}
+}
+
+fn flush_group(pending: &mut Option<(u64, u64)>, history: &mut Vec<NativeMessage>) {
+	if let Some((from_seq, through_seq)) = pending.take() {
+		history.push(grouped_range_message(from_seq, through_seq));
+	}
+}
+
+/// Contiguous runs of `StepState` and `Evidence` entry indices in rendered
+/// order, separated by any rendered Model Turn or non-groupable message.
+pub fn rendered_step_runs(entries: &[HistoryEntry]) -> Vec<Vec<usize>> {
+	let mut runs = Vec::new();
+	let mut current = Vec::new();
+	let flush = |runs: &mut Vec<Vec<usize>>, current: &mut Vec<usize>| {
+		if !current.is_empty() {
+			runs.push(std::mem::take(current));
+		}
+	};
+	let push_single =
+		|index: usize, runs: &mut Vec<Vec<usize>>, current: &mut Vec<usize>| match &entries[index]
+			.event
+		{
+			ContextEvent::StepState { .. } | ContextEvent::Evidence { .. } => {
+				current.push(index);
+			}
+			ContextEvent::RunMessageReadRequired { .. }
+			| ContextEvent::RunMessageSummaryRequired { .. }
+			| ContextEvent::CitationCorrectionRequired { .. }
+			| ContextEvent::UnassignedTasksTold { .. }
+			| ContextEvent::TaskLayerNotice { .. }
+			| ContextEvent::GoalFeedback { .. }
+			| ContextEvent::Assistant { .. } => {}
+			_ => flush(runs, current),
+		};
+	let mut index = 0;
+	while index < entries.len() {
+		let Some(turn) = Turn::at(entries, index) else {
+			push_single(index, &mut runs, &mut current);
+			index += 1;
+			continue;
+		};
+		if turn.rendered() {
+			flush(&mut runs, &mut current);
+		}
+		for &after_index in &turn.after {
+			push_single(after_index, &mut runs, &mut current);
+		}
+		index = turn.end;
+	}
+	flush(&mut runs, &mut current);
+	runs
+}
+
 /// Render recorded history and collect the continuation markers no rendered
 /// Model Turn has answered yet.
 fn render_history(
@@ -636,6 +722,7 @@ fn render_history(
 ) -> (Vec<NativeMessage>, Vec<&ContextEvent>) {
 	let mut history = Vec::new();
 	let mut markers = Vec::new();
+	let mut pending_group: Option<(u64, u64)> = None;
 	// Reasoning may copy evidence verbatim and encrypted reasoning cannot be
 	// inspected, so no turn after a withheld result resends its reasoning.
 	// The stored mark decides even once a Summary or offload absorbed the
@@ -650,11 +737,17 @@ fn render_history(
 	let mut index = 0;
 	while index < entries.len() {
 		let Some(turn) = Turn::at(entries, index) else {
-			single(&entries[index], &mut history, &mut markers);
+			single(
+				&entries[index],
+				&mut history,
+				&mut markers,
+				&mut pending_group,
+			);
 			index += 1;
 			continue;
 		};
 		if turn.rendered() {
+			flush_group(&mut pending_group, &mut history);
 			let results = turn
 				.executed
 				.iter()
@@ -721,10 +814,16 @@ fn render_history(
 			});
 		}
 		for &index in &turn.after {
-			single(&entries[index], &mut history, &mut markers);
+			single(
+				&entries[index],
+				&mut history,
+				&mut markers,
+				&mut pending_group,
+			);
 		}
 		index = turn.end;
 	}
+	flush_group(&mut pending_group, &mut history);
 	(history, markers)
 }
 
@@ -831,80 +930,111 @@ fn single<'a>(
 	entry: &'a HistoryEntry,
 	history: &mut Vec<NativeMessage>,
 	markers: &mut Vec<&'a ContextEvent>,
+	pending_group: &mut Option<(u64, u64)>,
 ) {
+	if is_grouped_entry(&entry.event) {
+		match pending_group {
+			Some((_, through)) => *through = entry.seq,
+			None => *pending_group = Some((entry.seq, entry.seq)),
+		}
+		return;
+	}
 	match &entry.event {
-		ContextEvent::MemoryDeletionNotice { notice } => history.push(NativeMessage::Data {
-			envelope: Envelope::data(
-				Source::MemoryDeletionNotice,
-				json!({}),
-				Some(entry.seq),
-				json!({
-					"notice": notice,
-					"check_before_use": "A person deleted the quoted fact as wrong. Re-check work that relied on it. Use a marked fact only if it does not depend on the deleted fact.",
-				}),
-			),
-		}),
-		ContextEvent::MemoryRecall { content, .. } => history.push(NativeMessage::Data {
-			envelope: Envelope::data(
-				Source::MemoryRecall,
-				json!({}),
-				Some(entry.seq),
-				content
-					.clone()
-					.unwrap_or_else(|| json!({"status":"unavailable"})),
-			),
-		}),
+		ContextEvent::MemoryDeletionNotice { notice } => {
+			flush_group(pending_group, history);
+			history.push(NativeMessage::Data {
+				envelope: Envelope::data(
+					Source::MemoryDeletionNotice,
+					json!({}),
+					Some(entry.seq),
+					json!({
+						"notice": notice,
+						"check_before_use": "A person deleted the quoted fact as wrong. Re-check work that relied on it. Use a marked fact only if it does not depend on the deleted fact.",
+					}),
+				),
+			});
+		}
+		ContextEvent::MemoryRecall { content, .. } => {
+			flush_group(pending_group, history);
+			history.push(NativeMessage::Data {
+				envelope: Envelope::data(
+					Source::MemoryRecall,
+					json!({}),
+					Some(entry.seq),
+					content
+						.clone()
+						.unwrap_or_else(|| json!({"status":"unavailable"})),
+				),
+			});
+		}
 		ContextEvent::Human {
 			request_kind,
 			response,
 			..
-		} if request_kind == crate::setting_requests::KIND => history.push(NativeMessage::Data {
-			envelope: Envelope::data(
-				Source::HumanRequest,
-				json!({"request_kind":request_kind}),
-				Some(entry.seq),
-				response.clone(),
-			),
-		}),
+		} if request_kind == crate::setting_requests::KIND => {
+			flush_group(pending_group, history);
+			history.push(NativeMessage::Data {
+				envelope: Envelope::data(
+					Source::HumanRequest,
+					json!({"request_kind":request_kind}),
+					Some(entry.seq),
+					response.clone(),
+				),
+			});
+		}
 		ContextEvent::Human {
 			request,
 			request_kind,
 			response,
-		} => history.push(NativeMessage::Human {
-			request: Envelope::data(
-				Source::HumanRequest,
-				json!({"request_kind": request_kind}),
-				Some(entry.seq),
-				Value::String(request.clone()),
-			),
-			response: response.clone(),
-		}),
+		} => {
+			flush_group(pending_group, history);
+			history.push(NativeMessage::Human {
+				request: Envelope::data(
+					Source::HumanRequest,
+					json!({"request_kind": request_kind}),
+					Some(entry.seq),
+					Value::String(request.clone()),
+				),
+				response: response.clone(),
+			});
+		}
 		ContextEvent::ModelMediaObservation {
 			text,
 			through_seq,
 			truncated,
-		} => history.push(NativeMessage::Data {
-			envelope: Envelope::data(
-				Source::ModelMediaObservation,
-				json!({"through_seq": through_seq}),
-				Some(entry.seq),
-				json!({"text": text, "truncated": truncated}),
-			),
-		}),
+		} => {
+			flush_group(pending_group, history);
+			history.push(NativeMessage::Data {
+				envelope: Envelope::data(
+					Source::ModelMediaObservation,
+					json!({"through_seq": through_seq}),
+					Some(entry.seq),
+					json!({"text": text, "truncated": truncated}),
+				),
+			});
+		}
 		// A result outside its Model Turn cannot be a tool message without a
 		// call before it; it stays visible as enveloped data instead.
-		ContextEvent::Tool { call, result } => history.push(NativeMessage::Data {
-			envelope: tool_envelope(entry.seq, call, json!({"call": call, "result": result})),
-		}),
+		ContextEvent::Tool { call, result } => {
+			flush_group(pending_group, history);
+			history.push(NativeMessage::Data {
+				envelope: tool_envelope(entry.seq, call, json!({"call": call, "result": result})),
+			});
+		}
 		ContextEvent::RunMessageReadRequired { .. }
 		| ContextEvent::RunMessageSummaryRequired { .. }
 		| ContextEvent::CitationCorrectionRequired { .. }
 		| ContextEvent::UnassignedTasksTold { .. }
-		| ContextEvent::TaskLayerNotice { .. } | ContextEvent::GoalFeedback { .. } => markers.push(&entry.event),
+		| ContextEvent::TaskLayerNotice { .. }
+		| ContextEvent::GoalFeedback { .. } => markers.push(&entry.event),
 		ContextEvent::StepState { .. } => {
+			flush_group(pending_group, history);
 			history.extend(step_message(&entry.event));
 		}
-		ContextEvent::Evidence { items } => history.push(evidence_message(items)),
+		ContextEvent::Evidence { items } => {
+			flush_group(pending_group, history);
+			history.push(evidence_message(items));
+		}
 		// Only reached for an Assistant event without a turn, which cannot happen.
 		ContextEvent::Assistant { .. } => {}
 	}

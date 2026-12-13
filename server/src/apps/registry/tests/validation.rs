@@ -345,3 +345,68 @@ async fn model_registration_reports_the_incompatible_setting_and_allows_a_correc
 	assert_eq!(accepted["version"], model_entry["version"]);
 	assert_eq!(accepted["config"]["provider"], "openai_compatible");
 }
+
+#[rstest]
+#[tokio::test]
+async fn model_registration_validates_and_round_trips_compaction_threshold(
+	#[future] endpoint: EndpointFixture,
+	model_entry: Value,
+) {
+	let app = endpoint.await;
+	let registrar = crate::endpoint::tenant_subject(&app, "registrar").await;
+	for (suffix, context_window, threshold, expected_resolved) in [
+		("auto", 872_000, None, 400_000),
+		("max", 872_000, Some(json!("maximum")), 872_000),
+		("custom", 272_000, Some(json!(272_000)), 272_000),
+	] {
+		let mut entry = model_entry.clone();
+		let id = format!("compaction-{suffix}");
+		entry["id"] = json!(id);
+		entry["config"]["context_window"] = json!(context_window);
+		if let Some(threshold) = &threshold {
+			entry["config"]["compaction_threshold"] = threshold.clone();
+		}
+		let created = assert_json(
+			registrar
+				.post("/api/registry", &entry, "json")
+				.await
+				.unwrap(),
+			200,
+		);
+		let config: aidash_server::registry::ModelConfig =
+			serde_json::from_value(created["config"].clone()).unwrap();
+		assert_eq!(config.compaction_threshold(), expected_resolved);
+		crate::endpoint::approve(&app, "endpoint", &id, "1.0.0").await;
+		let stored = assert_json(
+			registrar
+				.get(&format!("/api/registry/{id}/1.0.0"))
+				.await
+				.unwrap(),
+			200,
+		);
+		assert_eq!(stored["config"], created["config"]);
+	}
+	for invalid in [json!(0), json!(32_769)] {
+		let mut entry = model_entry.clone();
+		entry["id"] = json!("compaction-invalid");
+		entry["config"]["compaction_threshold"] = invalid;
+		assert_json(
+			registrar
+				.post("/api/registry", &entry, "json")
+				.await
+				.unwrap(),
+			400,
+		);
+	}
+	let mut bad_string = model_entry;
+	bad_string["id"] = json!("compaction-bad-string");
+	bad_string["config"]["compaction_threshold"] = json!("automatic");
+	assert_eq!(
+		registrar
+			.post("/api/registry", &bad_string, "json")
+			.await
+			.unwrap()
+			.status_code(),
+		422
+	);
+}

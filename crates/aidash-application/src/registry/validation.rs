@@ -385,6 +385,7 @@ impl DefinitionValidation {
 				m.validate_cache_mode()?;
 				m.validate_provider_route()?;
 				m.validate_wire_api()?;
+				m.validate_compaction_threshold()?;
 				if m.provider == "openrouter" {
 					aidash_domain::tool::provider_tools::reject_implicit_tools(&m.model_id)?;
 				}
