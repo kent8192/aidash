@@ -1008,11 +1008,47 @@ impl ExecutionHome for Backend {
 		offset: usize,
 		maximum: usize,
 	) -> Result<Value> {
-		let _ = (kind, id, offset, maximum);
 		if self.0.fitting_denial == Some("thread_read") {
 			return Err(Error::Forbidden);
 		}
+		if !self.0.messages.is_empty() || kind == "task" {
+			self.record("home.read_record_chunk");
+			let record = self.read_record(kind, id).await?;
+			return Ok(aidash_domain::context::observation::chunk_record(
+				record, kind, id, offset, maximum,
+			)?);
+		}
+		let _ = (offset, maximum);
 		unexpected("ExecutionHome.read_record_chunk")
+	}
+	async fn read_subnode_record_chunk(
+		&self,
+		thread: Uuid,
+		kind: &str,
+		id: &str,
+		offset: usize,
+		maximum: usize,
+	) -> Result<Value> {
+		self.record("home.read_subnode_record_chunk");
+		let current_thread = self.task_value().thread_id;
+		if thread != current_thread
+			&& let Some(message) = self
+				.0
+				.messages
+				.iter()
+				.find(|message| message.id.to_string() == id && message.thread_id == thread)
+		{
+			return Ok(aidash_domain::context::observation::chunk_record(
+				json!(message),
+				kind,
+				id,
+				offset,
+				maximum,
+			)?);
+		}
+		Err(Error::Invalid(format!(
+			"{kind} {id} is not in the Thread this call reads. To read a Subnode this Run created, pass its thread_id. Do not repeat this call unchanged."
+		)))
 	}
 	async fn observation(&self, offset: usize, limit: usize) -> Result<Value> {
 		let _ = (offset, limit);
@@ -6953,6 +6989,179 @@ async fn fitted_reads_return_the_argument_error(
 		json!({"error":message})
 	);
 	assert!(fixture.backend.0.invocations.lock().unwrap().is_empty());
+}
+
+#[rstest]
+#[case::thread_read_empty("thread_read", "thread_id", Some(json!("")))]
+#[case::thread_read_null("thread_read", "thread_id", Some(Value::Null))]
+#[case::thread_read_nil("thread_read", "thread_id", Some(json!(Uuid::nil())))]
+#[case::thread_read_current("thread_read", "thread_id", Some(json!("CURRENT")))]
+#[case::thread_read_omitted("thread_read", "thread_id", None)]
+#[case::workspace_read_empty("workspace_read", "workspace_id", Some(json!("")))]
+#[case::workspace_read_current("workspace_read", "workspace_id", Some(json!("CURRENT")))]
+#[tokio::test]
+async fn fitted_thread_read_routes_empty_omitted_and_current_selectors_without_repeat_pause(
+	mut fixture: Fixture,
+	#[case] tool_name: &'static str,
+	#[case] selector_key: &str,
+	#[case] selector: Option<Value>,
+) {
+	run_message_catch_up(&mut fixture);
+	Arc::get_mut(&mut fixture.backend.0).unwrap().tools = vec![tool_name];
+	let message_id = fixture.backend.0.messages[0].id;
+	let current_thread = fixture.run.thread_id;
+	let mut args = json!({"kind": "message", "id": message_id});
+	if let Some(value) = selector {
+		args[selector_key] = if value.as_str() == Some("CURRENT") {
+			json!(current_thread)
+		} else {
+			value
+		};
+	}
+	respond(&mut fixture.run, vec![call("read", tool_name, args)]);
+	let tool_state = fixture.run.state.tool_mut().unwrap();
+	tool_state.request_window = 120_000;
+	tool_state.run_message_catchup = true;
+	tool_state.included_input_seq = 2;
+	tool_state.run_message_summary_end_seq = 2;
+	tool_state.required_run_message_reads = vec![message_id];
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.control, RunControl::Active);
+	assert!(fixture.run.recovery.repeated_refusal.is_none());
+	let (event, saved) = last_write(&fixture);
+	assert_eq!(event, "execution.tool_recorded");
+	let result = original_tool_result(&fixture, &saved);
+	assert!(
+		result["content"]
+			.as_str()
+			.is_some_and(|text| text.contains("Also include the rollback steps.")),
+		"{result}"
+	);
+	assert!(
+		fixture
+			.backend
+			.calls()
+			.iter()
+			.all(|c| *c != "home.read_subnode_record_chunk"),
+		"{:?}",
+		fixture.backend.calls()
+	);
+	assert!(fixture.backend.calls().contains(&"home.read_record_chunk"));
+}
+
+#[rstest]
+#[tokio::test]
+async fn fitted_thread_read_routes_subnode_and_preserves_unrelated_refusal_without_local_retry(
+	mut fixture: Fixture,
+) {
+	run_message(&mut fixture);
+	let subnode_thread = Uuid::new_v4();
+	let subnode_message_id = Uuid::new_v4();
+	let own_message_id = fixture.backend.0.messages[0].id;
+	{
+		let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+		state.messages.push(Message {
+			causing_event: None,
+			dedup_key: None,
+			trace_id: None,
+			completion: None,
+			id: subnode_message_id,
+			thread_id: subnode_thread,
+			sender: "subnode-leader".into(),
+			content: "Subnode finding".into(),
+			idempotency_key: Some("sub-msg".into()),
+			created_at: fixture.run.updated_at,
+			run_id: None,
+		});
+	}
+	respond(
+		&mut fixture.run,
+		vec![call(
+			"read-subnode",
+			"thread_read",
+			json!({"kind": "message", "id": subnode_message_id, "thread_id": subnode_thread}),
+		)],
+	);
+	let tool = fixture.run.state.tool_mut().unwrap();
+	tool.request_window = 120_000;
+	tool.included_input_seq = 2;
+	advance_sources(&mut fixture).await.unwrap();
+	let (_, saved) = last_write(&fixture);
+	let subnode_result = original_tool_result(&fixture, &saved);
+	assert!(
+		subnode_result["content"]
+			.as_str()
+			.is_some_and(|text| text.contains("Subnode finding")),
+		"{subnode_result}"
+	);
+
+	// An unrelated Thread ID must still refuse without retrying on the current Thread.
+	let unrelated_thread = Uuid::new_v4();
+	fixture.backend.0.calls.lock().unwrap().clear();
+	respond(
+		&mut fixture.run,
+		vec![call(
+			"read-unrelated",
+			"thread_read",
+			json!({"kind": "message", "id": own_message_id, "thread_id": unrelated_thread}),
+		)],
+	);
+	{
+		let tool_state = fixture.run.state.tool_mut().unwrap();
+		tool_state.response_epoch = 1;
+		tool_state.included_input_seq = 2;
+		tool_state.request_window = 120_000;
+	}
+	advance_sources(&mut fixture).await.unwrap();
+	let (_, saved) = last_write(&fixture);
+	let refusal = original_tool_result(&fixture, &saved);
+	assert!(
+		refusal["error"]
+			.as_str()
+			.is_some_and(|msg| msg.contains("is not in the Thread this call reads")),
+		"{refusal}"
+	);
+	assert!(
+		!fixture.backend.calls().contains(&"home.read_record_chunk"),
+		"unrelated target refusal must never retry locally: {:?}",
+		fixture.backend.calls()
+	);
+	assert!(
+		fixture
+			.backend
+			.calls()
+			.contains(&"home.read_subnode_record_chunk")
+	);
+
+	// Non-UUID string still rejects without touching Home.
+	fixture.backend.0.calls.lock().unwrap().clear();
+	respond(
+		&mut fixture.run,
+		vec![call(
+			"read-invalid",
+			"thread_read",
+			json!({"kind": "message", "id": own_message_id, "thread_id": "not-a-uuid"}),
+		)],
+	);
+	{
+		let tool_state = fixture.run.state.tool_mut().unwrap();
+		tool_state.response_epoch = 2;
+		tool_state.included_input_seq = 2;
+		tool_state.request_window = 120_000;
+	}
+	advance_sources(&mut fixture).await.unwrap();
+	let (_, saved) = last_write(&fixture);
+	assert_eq!(
+		original_tool_result(&fixture, &saved),
+		json!({"error": "invalid thread id"})
+	);
+	assert!(
+		!fixture.backend.calls().contains(&"home.read_record_chunk")
+			&& !fixture
+				.backend
+				.calls()
+				.contains(&"home.read_subnode_record_chunk")
+	);
 }
 
 #[rstest]
