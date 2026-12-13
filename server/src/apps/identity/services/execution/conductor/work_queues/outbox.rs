@@ -148,7 +148,7 @@ pub(super) fn annotate_summary(exec: &ItemExecution, entry: &mut ManifestEntry) 
 #[derive(Default)]
 struct LedgerIndex {
 	by_task_message: BTreeSet<(Uuid, Uuid)>,
-	by_item_key: BTreeMap<String, Vec<(Uuid, Uuid)>>,
+	by_item_key: BTreeMap<String, BTreeSet<Uuid>>,
 }
 
 impl LedgerIndex {
@@ -162,11 +162,14 @@ impl LedgerIndex {
 			return Ok(Self::default());
 		}
 		let mut key_cond = Condition::any();
-		for &item in items {
-			key_cond = key_cond.add(
-				Expr::col(("run_inputs", "idempotency_key"))
-					.like(format!("{TEAM_NOTICE_PREFIX}queue:{queue}:{item}:%")),
-			);
+		let requested: BTreeSet<&str> = items.iter().copied().collect();
+		for &item in &requested {
+			let prefix = format!("{TEAM_NOTICE_PREFIX}queue:{queue}:{item}:")
+				.replace('\\', "\\\\")
+				.replace('_', "\\_")
+				.replace('%', "\\%");
+			key_cond = key_cond
+				.add(Expr::col(("run_inputs", "idempotency_key")).like(format!("{prefix}%")));
 		}
 		if !extra_messages.is_empty() {
 			key_cond = key_cond.add(
@@ -176,7 +179,6 @@ impl LedgerIndex {
 		}
 		let sql = Query::select()
 			.column(("task_executions", "task_id"))
-			.column(("run_inputs", "run_id"))
 			.column(("run_inputs", "message_id"))
 			.column(("run_inputs", "idempotency_key"))
 			.from(Alias::new("run_inputs"))
@@ -191,27 +193,27 @@ impl LedgerIndex {
 		let queue_prefix = format!("{TEAM_NOTICE_PREFIX}queue:{queue}:");
 		for row in rows {
 			let task_id: Uuid = row.try_get("task_id")?;
-			let run_id: Uuid = row.try_get("run_id")?;
+
 			let message_id: Option<Uuid> = row.try_get("message_id")?;
 			let key: Option<String> = row.try_get("idempotency_key")?;
 			if let Some(message) = message_id {
 				index.by_task_message.insert((task_id, message));
 			}
-			if let Some(key) = key
-				&& let Some(rest) = key.strip_prefix(&queue_prefix)
+			// Only the old queue:<queue>:<item>:<notice index> keys
+			// count as legacy proof. A prefix match can select another item.
+			if message_id.is_some()
+				&& let Some(rest) = key.as_deref().and_then(|k| k.strip_prefix(&queue_prefix))
+				&& let Some((item, index_text)) = rest.rsplit_once(':')
+				&& requested.contains(item)
+				&& index_text
+					.parse::<usize>()
+					.is_ok_and(|n| n.to_string() == index_text)
 			{
-				for &item in items {
-					if rest
-						.strip_prefix(item)
-						.is_some_and(|tail| tail.starts_with(':'))
-					{
-						index
-							.by_item_key
-							.entry(item.to_owned())
-							.or_default()
-							.push((task_id, run_id));
-					}
-				}
+				index
+					.by_item_key
+					.entry(item.to_owned())
+					.or_default()
+					.insert(task_id);
 			}
 		}
 		Ok(index)
@@ -226,7 +228,7 @@ impl LedgerIndex {
 			return false;
 		};
 		match task {
-			Some(expected) => rows.iter().any(|(task_id, _)| *task_id == expected),
+			Some(expected) => rows.contains(&expected),
 			None => false,
 		}
 	}
@@ -286,7 +288,13 @@ pub(super) async fn verified_item_deliveries(
 			messages.push(message);
 		}
 	}
-	let ledger = LedgerIndex::load(tx, queue, &[item], &messages).await?;
+	let keys = [item];
+	let legacy = if exec.deliveries.is_empty() {
+		&keys[..]
+	} else {
+		&[]
+	};
+	let ledger = LedgerIndex::load(tx, queue, legacy, &messages).await?;
 	verify_item_against_ledger(state, queue, item, exec, &ledger)
 }
 
@@ -1236,7 +1244,27 @@ async fn process_one_item_notice(
 /// Delivers held external item notices through `run_inputs` verification, or
 /// retains them cleanly in `exec.pending_notices` / `exec.files` / `Destination::Waiting`
 /// when the recipient is unavailable, closing, terminal, or denied permissions.
-pub(super) async fn deliver_or_defer_item_notices(
+pub(super) fn deliver_or_defer_item_notices<'a>(
+	store: &'a Store,
+	tx: &'a mut native::Transaction,
+	state: &'a mut Saved,
+	root_thread_id: Uuid,
+	queue_name: &'a str,
+	item_id: &'a str,
+	notices: Vec<Notice>,
+) -> futures_util::future::BoxFuture<'a, Result<()>> {
+	Box::pin(deliver_or_defer_item_notices_inner(
+		store,
+		tx,
+		state,
+		root_thread_id,
+		queue_name,
+		item_id,
+		notices,
+	))
+}
+
+async fn deliver_or_defer_item_notices_inner(
 	store: &Store,
 	tx: &mut native::Transaction,
 	state: &mut Saved,
@@ -1275,7 +1303,27 @@ pub(super) async fn deliver_or_defer_item_notices(
 /// Delivers queue/wave-level `pass.notices` for non-queue recipients safely via
 /// savepoints, deferring into `exec.pending_notices` when `item_id` has an
 /// `ItemExecution` or surfacing a blocker notice to Conductor otherwise.
-pub(super) async fn deliver_or_defer_pass_notices(
+pub(super) fn deliver_or_defer_pass_notices<'a>(
+	store: &'a Store,
+	tx: &'a mut native::Transaction,
+	state: &'a mut Saved,
+	root_thread_id: Uuid,
+	queue_name: &'a str,
+	item_id: &'a str,
+	notices: Vec<Notice>,
+) -> futures_util::future::BoxFuture<'a, Result<()>> {
+	Box::pin(deliver_or_defer_pass_notices_inner(
+		store,
+		tx,
+		state,
+		root_thread_id,
+		queue_name,
+		item_id,
+		notices,
+	))
+}
+
+async fn deliver_or_defer_pass_notices_inner(
 	store: &Store,
 	tx: &mut native::Transaction,
 	state: &mut Saved,
@@ -1459,8 +1507,7 @@ fn ensure_legacy_waiting_delivery(
 			_ => None,
 		};
 	}
-	if exec.deliveries.is_empty()
-		&& legacy_deliver_recipients(exec).contains(recipient)
+	if legacy_deliver_recipients(exec).contains(recipient)
 		&& (exec.files.contains_key(recipient)
 			|| !ledger.has_legacy_item_task(item_id, expected_task))
 	{
@@ -1601,7 +1648,16 @@ async fn recover_legacy_item(
 /// Reconciles all pending outbox notices, buffered attachments, and unverified
 /// legacy deliveries across every queue in `state` when recipients recover,
 /// bind new Runs, or get replaced.
-pub(crate) async fn reconcile(
+pub(crate) fn reconcile<'a>(
+	access: &'a mut Access,
+	store: &'a Store,
+	root_thread_id: Uuid,
+	state: &'a mut Saved,
+) -> futures_util::future::BoxFuture<'a, Result<bool>> {
+	Box::pin(reconcile_inner(access, store, root_thread_id, state))
+}
+
+async fn reconcile_inner(
 	access: &mut Access,
 	store: &Store,
 	root_thread_id: Uuid,
@@ -1668,7 +1724,15 @@ pub(crate) async fn reconcile(
 
 		// Load ledger after pending-notice reconciliation so newly bound
 		// `Destination::Member` deliveries are recognized immediately.
-		let item_refs: Vec<&str> = candidate_items.iter().map(String::as_str).collect();
+		let item_refs: Vec<&str> = candidate_items
+			.iter()
+			.filter(|id| {
+				state.runtime.queues[&queue_name].executions[*id]
+					.deliveries
+					.is_empty()
+			})
+			.map(String::as_str)
+			.collect();
 		let extra_msgs: Vec<Uuid> = state
 			.runtime
 			.queues
@@ -1790,7 +1854,7 @@ mod tests {
 		topology::{
 			ALL_PARTICIPANTS, QueueItemSpec, Topology, parse as parse_topology,
 			team::QueuedSlot,
-			work_queue::{QueueItemStatus, WorkQueueState, delivery::DeliveryView},
+			work_queue::{WorkQueueState, delivery::DeliveryView},
 		},
 	};
 	use reinhardt::query::Func;

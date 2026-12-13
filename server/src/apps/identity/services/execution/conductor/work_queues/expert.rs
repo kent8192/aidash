@@ -655,7 +655,15 @@ fn matching_external_seats(
 /// Sends at most one reminder per `(run.id, request_id)` so an expert that finishes again
 /// after receiving the reminder (or after answering only a subset of requests) is never
 /// trapped in an infinite loop.
-pub(crate) async fn request_missing_replies(
+pub(crate) fn request_missing_replies<'a>(
+	store: &'a Store,
+	tx: &'a mut crate::database::native::Transaction,
+	run: &'a Run,
+) -> futures_util::future::BoxFuture<'a, Result<bool>> {
+	Box::pin(request_missing_replies_inner(store, tx, run))
+}
+
+async fn request_missing_replies_inner(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
 	run: &Run,
@@ -921,6 +929,8 @@ fn escape_like(value: &str) -> String {
 		.replace('_', "\\_")
 }
 
+/// Only a host-issued Ask or the exact recovery receipt proves delivery.
+/// A reminder or a quoted request ID in another message proves nothing.
 async fn run_received_request(
 	tx: &mut dyn TransactionExecutor,
 	run_id: Uuid,
@@ -928,27 +938,32 @@ async fn run_received_request(
 	request_id: &str,
 ) -> Result<bool> {
 	let tag = format!("[request_id: {request_id}]");
-	let inputs = RunInput::for_run(tx, run_id).await?;
-	if inputs.iter().any(|input| {
-		input.idempotency_key == redeliver_key
-			|| input.idempotency_key.contains(request_id)
-			|| input.content.contains(&tag)
-	}) {
-		return Ok(true);
+	let prefix = format!("{TEAM_NOTICE_PREFIX}wq-ext-ask:");
+	let mut references = Vec::new();
+	for input in RunInput::for_run(tx, run_id).await? {
+		if input.idempotency_key == redeliver_key {
+			return Ok(true);
+		}
+		if !input.idempotency_key.starts_with(&prefix) {
+			continue;
+		}
+		if input.content.contains(&tag) {
+			return Ok(true);
+		}
+		if input.reference_only
+			&& let Some(id) = input.message_id
+		{
+			references.push(id);
+		}
 	}
-	let msg_ids: Vec<Uuid> = inputs
-		.into_iter()
-		.filter(|input| input.reference_only)
-		.filter_map(|input| input.message_id)
-		.collect();
-	if msg_ids.is_empty() {
+	if references.is_empty() {
 		return Ok(false);
 	}
 	let contents: Vec<String> = native::query_scalar(
 		&Query::select()
 			.column(Alias::new("content"))
 			.from(Alias::new("messages"))
-			.and_where(Expr::col("id").is_in(msg_ids.into_iter().map(Expr::value)))
+			.and_where(Expr::col("id").is_in(references.into_iter().map(Expr::value)))
 			.to_string(PostgresQueryBuilder),
 	)
 	.scalar_all(tx)
@@ -959,74 +974,47 @@ async fn run_received_request(
 async fn other_run_received_request(
 	tx: &mut dyn TransactionExecutor,
 	exclude_run_id: Uuid,
+	task_id: Uuid,
 	request_id: &str,
 ) -> Result<bool> {
-	let tag_pattern = format!("%[request_id: {}]%", escape_like(request_id));
-	let found_in_content: Option<i64> = native::query_scalar(
+	let pattern = format!("%[request_id: {}]%", escape_like(request_id));
+	let runs = Query::select()
+		.column(Alias::new("id"))
+		.from(Alias::new("task_executions"))
+		.and_where(Expr::col("task_id").eq(Expr::value(task_id)))
+		.and_where(Expr::col("id").ne(Expr::value(exclude_run_id)))
+		.to_owned();
+	let row = native::query(
 		&Query::select()
-			.column(Alias::new("seq"))
-			.from(Alias::new("run_inputs"))
-			.and_where(Expr::col("run_id").ne(Expr::value(exclude_run_id)))
-			.and_where(Expr::col("content").like(tag_pattern.clone()))
-			.limit(1)
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut *tx)
-	.await?;
-	if found_in_content.is_some() {
-		return Ok(true);
-	}
-
-	let rows = native::query(
-		&Query::select()
-			.column((Alias::new("ri"), Alias::new("seq")))
+			.column(("ri", "seq"))
 			.from_as(Alias::new("run_inputs"), Alias::new("ri"))
 			.inner_join(
 				Alias::new("messages"),
-				Expr::col((Alias::new("ri"), Alias::new("message_id")))
-					.equals((Alias::new("messages"), Alias::new("id"))),
+				Expr::col(("ri", "message_id")).equals(("messages", "id")),
 			)
+			.and_where(Expr::col(("ri", "run_id")).in_subquery(runs))
 			.and_where(
-				Expr::col((Alias::new("ri"), Alias::new("run_id"))).ne(Expr::value(exclude_run_id)),
+				Expr::col(("ri", "idempotency_key"))
+					.like(format!("{TEAM_NOTICE_PREFIX}wq-ext-ask:%")),
 			)
-			.and_where(Expr::col((Alias::new("messages"), Alias::new("content"))).like(tag_pattern))
+			.and_where(Expr::col(("messages", "content")).like(pattern))
 			.limit(1)
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_optional(&mut *tx)
+	.fetch_optional(tx)
 	.await?;
-	Ok(rows.is_some())
+	Ok(row.is_some())
 }
 
 async fn find_original_ask_message(
 	tx: &mut dyn TransactionExecutor,
 	root_thread_id: Uuid,
 	link_thread: Option<Uuid>,
-	request_id: &str,
+	request: &OpenRequest,
 ) -> Result<Option<MessageContract>> {
-	let tag = format!("[request_id: {request_id}]");
-	let tag_pattern = format!("%{}%", escape_like(&tag));
-	if let Some(link) = link_thread {
-		let rows = native::query(
-			&Query::select()
-				.expr(Expr::col(ColumnRef::Asterisk))
-				.from(Alias::new("messages"))
-				.and_where(Expr::col("thread_id").eq(Expr::value(link)))
-				.and_where(Expr::col("content").like(tag_pattern.clone()))
-				.order_by(Alias::new("created_at"), Order::Asc)
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_all(&mut *tx)
-		.await?;
-		for row in rows {
-			let msg = Message::decode(&row)?;
-			if msg.content.contains(&tag) {
-				return Ok(Some(msg.into()));
-			}
-		}
-	}
-
-	let thread_subquery = Query::select()
+	let tag = format!("[request_id: {}]\n", request.request_id);
+	let mut threads = Query::select();
+	threads
 		.column(Alias::new("id"))
 		.from(Alias::new("threads"))
 		.and_where(Expr::col("deleted_at").is_null())
@@ -1034,26 +1022,33 @@ async fn find_original_ask_message(
 			Condition::any()
 				.add(Expr::col("card_thread_id").eq(Expr::value(root_thread_id)))
 				.add(Expr::col("id").eq(Expr::value(root_thread_id))),
-		)
+		);
+	if let Some(link) = link_thread {
+		threads.and_where(Expr::col("id").eq(Expr::value(link)));
+	}
+	let senders = Query::select()
+		.column(Alias::new("id"))
+		.from(Alias::new("task_executions"))
+		.and_where(Expr::col("task_id").eq(Expr::value(request.asker_task)))
 		.to_owned();
 	let rows = native::query(
 		&Query::select()
 			.expr(Expr::col(ColumnRef::Asterisk))
 			.from(Alias::new("messages"))
-			.and_where(Expr::col("thread_id").in_subquery(thread_subquery))
-			.and_where(Expr::col("content").like(tag_pattern))
-			.order_by(Alias::new("created_at"), Order::Asc)
+			.and_where(Expr::col("thread_id").in_subquery(threads))
+			.and_where(Expr::col("run_id").in_subquery(senders))
+			.and_where(Expr::col("idempotency_key").like("wq-ask-post:%"))
+			.and_where(Expr::col("content").like(format!("{}%", escape_like(&tag))))
+			.limit(2)
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_all(&mut *tx)
+	.fetch_all(tx)
 	.await?;
-	for row in rows {
-		let msg = Message::decode(&row)?;
-		if msg.content.contains(&tag) {
-			return Ok(Some(msg.into()));
-		}
-	}
-	Ok(None)
+	let [row] = rows.as_slice() else {
+		return Ok(None);
+	};
+	let msg = Message::decode(row)?;
+	Ok(msg.content.starts_with(&tag).then(|| msg.into()))
 }
 
 async fn verify_redelivery_reads(
@@ -1168,7 +1163,16 @@ async fn verify_redelivery_reads(
 /// Inspects external expert seats holding open `OpenRequestKind::ExternalMember` requests
 /// on non-terminal Work Queue items, surfaces recovery reasons on ended experts, wakes the
 /// Conductor idempotently, and redelivers unresolved requests after an authorized restart.
-pub(crate) async fn recheck(
+pub(crate) fn recheck<'a>(
+	access: &'a mut Access,
+	f: &'a Federation,
+	state: &'a mut Saved,
+	root_thread_id: Uuid,
+) -> futures_util::future::BoxFuture<'a, Result<bool>> {
+	Box::pin(recheck_inner(access, f, state, root_thread_id))
+}
+
+async fn recheck_inner(
 	access: &mut Access,
 	f: &Federation,
 	state: &mut Saved,
@@ -1270,7 +1274,13 @@ pub(crate) async fn recheck(
 			continue;
 		}
 		if !unresolved_ended
-			&& !other_run_received_request(&mut **access.tx, new_run_id, &req.request_id).await?
+			&& !other_run_received_request(
+				&mut **access.tx,
+				new_run_id,
+				target_task_id,
+				&req.request_id,
+			)
+			.await?
 		{
 			continue;
 		}
@@ -1281,8 +1291,7 @@ pub(crate) async fn recheck(
 		}
 
 		let Some(ask_msg) =
-			find_original_ask_message(&mut **access.tx, root_thread_id, link, &req.request_id)
-				.await?
+			find_original_ask_message(&mut **access.tx, root_thread_id, link, &req).await?
 		else {
 			if let Some(exec) = state
 				.runtime
@@ -1399,7 +1408,15 @@ async fn thread_readable(access: &mut Access, thread_id: Uuid) -> Result<bool> {
 }
 
 /// Surfaces per-request expert recovery state for readable Cards of a Conductor plan.
-pub(crate) async fn plan_recoveries(
+pub(crate) fn plan_recoveries<'a>(
+	access: &'a mut Access,
+	root_thread: Uuid,
+	subnodes: &'a BTreeMap<String, Uuid>,
+) -> futures_util::future::BoxFuture<'a, Result<PlanRecoveries>> {
+	Box::pin(plan_recoveries_inner(access, root_thread, subnodes))
+}
+
+async fn plan_recoveries_inner(
 	access: &mut Access,
 	root_thread: Uuid,
 	subnodes: &BTreeMap<String, Uuid>,

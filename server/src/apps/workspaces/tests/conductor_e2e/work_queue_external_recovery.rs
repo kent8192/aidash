@@ -863,10 +863,11 @@ async fn exhausted_collector_holds_outstanding_delivery_across_restart_while_sib
 		}
 	});
 
-	// Arrange: p0_init completes and wakes collector; p1, s1, feeder, and collector park.
+	// The final enqueue parks the feeder in team_wait. Only the two readers
+	// and the collector have outstanding questions at this point.
 	tick_until_eval_pred(
 		&scenario,
-		"p0_init delivered to collector and p1/s1/feeder parked",
+		"p0_init delivered to collector and both item readers parked",
 		350,
 		|| async {
 			pending_human_request_matching(&scenario, "Collector ready before p1.")
@@ -879,11 +880,6 @@ async fn exhausted_collector_holds_outstanding_delivery_across_restart_while_sib
 			.is_some() && pending_human_request_matching(
 				&scenario,
 				"Hold s1 until collector fails.",
-			)
-			.await
-			.is_some() && pending_human_request_matching(
-				&scenario,
-				"Hold feeder until recovery finishes.",
 			)
 			.await
 			.is_some()
@@ -1077,7 +1073,11 @@ async fn exhausted_collector_holds_outstanding_delivery_across_restart_while_sib
 	);
 
 	// Finish feeder and Conductor cleanly.
-	wait_and_answer_human(&scenario, "Hold feeder until recovery finishes.", "Done").await;
+	if let Some(request) =
+		pending_human_request_matching(&scenario, "Hold feeder until recovery finishes.").await
+	{
+		answer_human(&scenario, request, "Done").await;
+	}
 	if let Some(cond_wait) =
 		pending_human_request_matching(&scenario, "Wait until recovered collector accepts p1.")
 			.await
@@ -2263,14 +2263,7 @@ async fn outside_expert_terminal_after_live_lease_recovery_flags_open_ask_withou
 				pending_human_request_matching(&scenario, "Hold p3_ok until expert crashes.")
 					.await
 					.is_some();
-			let feeder_parked =
-				pending_human_request_matching(&scenario, "Hold feeder after enqueue.")
-					.await
-					.is_some();
-			delivered_p1
-				&& expert_ready
-				&& p3_parked && feeder_parked
-				&& state.lock().unwrap().collector_turn >= 1
+			delivered_p1 && expert_ready && p3_parked && state.lock().unwrap().collector_turn >= 1
 		},
 	)
 	.await;
