@@ -3,27 +3,6 @@
 // retirement of duty_pending_events for durable event intake (#1656, ADR 0214).
 use reinhardt::db::migrations::prelude::*;
 
-fn partial_index(
-	table: &str,
-	name: &str,
-	columns: &[&str],
-	unique: bool,
-	where_clause: &str,
-) -> Operation {
-	Operation::CreateNamedIndex {
-		table: table.into(),
-		name: name.into(),
-		columns: columns.iter().map(|c| (*c).to_owned()).collect(),
-		unique,
-		index_type: Some(IndexType::BTree),
-		where_clause: Some(where_clause.into()),
-		concurrently: false,
-		expressions: None,
-		mysql_options: None,
-		operator_class: None,
-	}
-}
-
 pub(super) fn migration() -> Migration {
 	Migration::new("0140_durable_event_intake_checks", "workspaces")
 		.add_dependency("workspaces", "0139_durable_event_intake")
@@ -89,32 +68,52 @@ pub(super) fn migration() -> Migration {
 		.add_operation(Operation::DropTable {
 			name: "duty_pending_events".into(),
 		})
-		.add_operation(partial_index(
-			"duty_events",
-			"duty_events_pending_duty_seq",
-			&["tenant", "duty_id", "seq"],
-			false,
-			"outcome = 'pending'",
-		))
-		.add_operation(partial_index(
-			"duty_events",
-			"duty_events_pending_retry",
-			&["next_retry_at", "seq"],
-			false,
-			"outcome = 'pending' AND next_retry_at IS NOT NULL",
-		))
-		.add_operation(partial_index(
-			"duty_events",
-			"duty_events_event_id_uniq",
-			&["tenant", "duty_id", "event_id"],
-			true,
-			"redelivered_from IS NULL",
-		))
-		.add_operation(partial_index(
-			"duty_triggers",
-			"duty_triggers_topic_lookup",
-			&["tenant", "node", "topic"],
-			false,
-			"kind = 'topic'",
-		))
+		.add_operation(Operation::CreateNamedIndex {
+ table: "duty_events".into(),
+ name: "duty_events_pending_duty_seq".into(),
+ columns: vec!["tenant".into(), "duty_id".into(), "seq".into()],
+ unique: false,
+ index_type: Some(IndexType::BTree),
+ where_clause: Some("outcome = 'pending'".into()),
+ concurrently: false,
+ expressions: None,
+ mysql_options: None,
+ operator_class: None,
+})
+		.add_operation(Operation::CreateNamedIndex {
+ table: "duty_events".into(),
+ name: "duty_events_pending_retry".into(),
+ columns: vec!["next_retry_at".into(), "seq".into()],
+ unique: false,
+ index_type: Some(IndexType::BTree),
+ where_clause: Some("outcome = 'pending' AND next_retry_at IS NOT NULL".into()),
+ concurrently: false,
+ expressions: None,
+ mysql_options: None,
+ operator_class: None,
+})
+		.add_operation(Operation::CreateNamedIndex {
+ table: "duty_events".into(),
+ name: "duty_events_event_id_uniq".into(),
+ columns: vec!["tenant".into(), "duty_id".into(), "event_id".into()],
+ unique: true,
+ index_type: Some(IndexType::BTree),
+ where_clause: Some("redelivered_from IS NULL".into()),
+ concurrently: false,
+ expressions: None,
+ mysql_options: None,
+ operator_class: None,
+})
+		.add_operation(Operation::CreateNamedIndex {
+ table: "duty_triggers".into(),
+ name: "duty_triggers_topic_lookup".into(),
+ columns: vec!["tenant".into(), "node".into(), "topic".into()],
+ unique: false,
+ index_type: Some(IndexType::BTree),
+ where_clause: Some("kind = 'topic'".into()),
+ concurrently: false,
+ expressions: None,
+ mysql_options: None,
+ operator_class: None,
+})
 }
