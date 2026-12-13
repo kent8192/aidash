@@ -438,6 +438,8 @@ fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 	let roles = configurator::definitions(NODE).unwrap();
 	let agents = agents::definitions(NODE).unwrap();
 	let conductor = conductor::definitions(NODE).unwrap();
+	let ask_verification_conductor =
+		conductor::definitions_for_version(NODE, conductor::ASK_VERIFICATION_VERSION).unwrap();
 	let work_queue_items_conductor =
 		conductor::definitions_for_version(NODE, conductor::WORK_QUEUE_ITEMS_VERSION).unwrap();
 	let discovery_conductor =
@@ -468,6 +470,7 @@ fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 		roles.as_slice(),
 		agents.as_slice(),
 		conductor.as_slice(),
+		ask_verification_conductor.as_slice(),
 		work_queue_items_conductor.as_slice(),
 		discovery_conductor.as_slice(),
 		registry_conductor.as_slice(),
@@ -556,6 +559,15 @@ fn registry_selection_keeps_each_published_tool_pin_unique_and_builtin() {
 			&["1.0.0", "1.1.0", "1.2.0", "1.3.0"][..],
 		),
 		("aidash.playbook_read", &["1.0.0", "1.1.0"][..]),
+		(
+			"aidash.topology_check",
+			&["1.0.0", "1.1.0", "1.2.0", "1.3.0"][..],
+		),
+		(
+			"aidash.topology_apply",
+			&["1.0.0", "1.1.0", "1.2.0", "1.3.0"][..],
+		),
+		("aidash.task_plan_apply", &["1.0.0", "1.1.0", "1.2.0"][..]),
 	] {
 		for version in versions {
 			assert!(builtin_reference(&EntityRef {
@@ -583,11 +595,17 @@ fn the_first_playbook_conductor_keeps_its_node_only_topology_schemas() {
 		.collect();
 	for name in ["topology_check", "topology_apply", "task_plan_apply"] {
 		let id = format!("aidash.{name}");
+		let latest = if name == "task_plan_apply" {
+			"1.2.0"
+		} else {
+			"1.3.0"
+		};
 		for (version, expected, agent) in [
 			(conductor::PLAYBOOK_VERSION, "1.1.0", false),
 			(conductor::DISCOVERY_VERSION, "1.2.0", true),
 			(conductor::WORK_QUEUE_ITEMS_VERSION, "1.2.0", true),
-			(conductor::VERSION, "1.2.0", true),
+			(conductor::ASK_VERIFICATION_VERSION, "1.2.0", true),
+			(conductor::VERSION, latest, true),
 		] {
 			let conductor = &declarations[&format!("{}@{version}", conductor::ID)];
 			let binding = conductor.config["bindings"]
@@ -640,6 +658,12 @@ fn playbook_versions_are_optional_only_in_the_new_registry_tools() {
 		),
 		(
 			conductor::WORK_QUEUE_ITEMS_VERSION,
+			"1.1.0",
+			"1.3.0",
+			json!(["id"]),
+		),
+		(
+			conductor::ASK_VERIFICATION_VERSION,
 			"1.1.0",
 			"1.3.0",
 			json!(["id"]),
@@ -1623,6 +1647,18 @@ fn only_the_delivery_conductor_binds_queue_wave_read() {
 		serde_json::json!(QualifiedRef::builtin(NODE, "queue_wave_read"))
 	);
 
+	let [_, ask_conductor] =
+		conductor::definitions_for_version(NODE, conductor::ASK_VERIFICATION_VERSION).unwrap();
+	assert_eq!(
+		ask_conductor.config["bindings"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|binding| binding["alias"] == "queue_wave_read")
+			.unwrap()["target"],
+		serde_json::json!(QualifiedRef::builtin(NODE, "queue_wave_read"))
+	);
+
 	let [_, prior_conductor] =
 		conductor::definitions_for_version(NODE, conductor::WORK_QUEUE_ITEMS_VERSION).unwrap();
 	assert!(
@@ -1632,6 +1668,83 @@ fn only_the_delivery_conductor_binds_queue_wave_read() {
 			.iter()
 			.all(|binding| binding["target"]["id"] != "aidash.queue_wave_read")
 	);
+}
+
+#[tokio::test]
+async fn topology_migration_tools_bump_to_1_3_0_and_preserve_prior_pinned_declarations() {
+	let validation = DefinitionValidation::new(Arc::new(Contracts));
+	let mut writer = Writer::default();
+	seed(&mut writer, &validation, NODE).await.unwrap();
+	seed(&mut writer, &validation, NODE).await.unwrap();
+
+	for id in ["aidash.topology_check", "aidash.topology_apply"] {
+		let current = writer.definition(id, "1.3.0").await.unwrap();
+		assert!(current.schema["properties"]["migration"].is_object());
+		assert!(
+			!current.schema["required"]
+				.as_array()
+				.unwrap()
+				.contains(&json!("migration"))
+		);
+
+		for old_version in ["1.0.0", "1.1.0", "1.2.0"] {
+			let old = writer.definition(id, old_version).await.unwrap();
+			assert!(old.schema["properties"].get("migration").is_none());
+			if old_version == "1.0.0" {
+				assert!(old.schema["properties"].get("departure_reasons").is_none());
+			}
+			let pinned = pinned_declaration(
+				&validation,
+				NODE,
+				&EntityRef {
+					id: id.into(),
+					version: old_version.into(),
+				},
+			)
+			.unwrap()
+			.unwrap();
+			assert_eq!(old, pinned);
+		}
+	}
+
+	let plan_apply = writer
+		.definition("aidash.task_plan_apply", "1.2.0")
+		.await
+		.unwrap();
+	assert!(plan_apply.schema["properties"].get("migration").is_none());
+	assert!(matches!(
+		writer.definition("aidash.task_plan_apply", "1.3.0").await,
+		Err(crate::Error::NotFound(_))
+	));
+
+	let prior_conductor = writer
+		.definition(conductor::ID, conductor::ASK_VERIFICATION_VERSION)
+		.await
+		.unwrap();
+	let current_conductor = writer
+		.definition(conductor::ID, conductor::VERSION)
+		.await
+		.unwrap();
+	for id in ["aidash.topology_check", "aidash.topology_apply"] {
+		assert_eq!(
+			prior_conductor.config["bindings"]
+				.as_array()
+				.unwrap()
+				.iter()
+				.find(|b| b["target"]["id"] == id)
+				.unwrap()["target"]["version"],
+			"1.2.0"
+		);
+		assert_eq!(
+			current_conductor.config["bindings"]
+				.as_array()
+				.unwrap()
+				.iter()
+				.find(|b| b["target"]["id"] == id)
+				.unwrap()["target"]["version"],
+			"1.3.0"
+		);
+	}
 }
 
 #[tokio::test]

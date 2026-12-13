@@ -137,7 +137,15 @@ fn build(
 	if !request.tools.is_empty() {
 		let tools = request.tools.iter().map(|tool| {
 			let mut definition = json!({"type":"function","name":tool.name,"description":tool.description,"parameters":tool.parameters});
-			let optional = match tool.name.as_str() {
+            // A migration can omit untouched mappings and choose between
+            // explicit sources and a selector. Requiring every schema field
+            // would make an ordinary replacement impossible.
+            if namespaced && matches!(tool.name.as_str(), "topology_apply" | "topology_check")
+                && tool.parameters["properties"].get("migration").is_some() {
+                definition["strict"] = json!(false);
+                return definition;
+            }
+            let optional = match tool.name.as_str() {
 				"goal_propose" if tool.parameters["properties"].get("playbooks").is_some() => "playbooks",
 				"goal_propose" => "saved_topology",
 				"task_plan_apply" | "topology_apply"
