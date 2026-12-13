@@ -1679,7 +1679,7 @@ async fn team_operation(
 		}
 		return record_receipt(access, run, op, &input, key, output).await;
 	}
-	let saved = saved(access, run.thread_id).await?;
+	let mut saved = saved(access, run.thread_id).await?;
 	if op == "topology_apply" && !input["migration"].is_null() {
 		let current = saved.as_ref().ok_or_else(|| {
 			Error::Refused("Apply an initial Topology before a migration.".into())
@@ -1708,6 +1708,9 @@ async fn team_operation(
 		_ => false,
 	};
 	if op == "topology_check" {
+		if let Some(state) = &mut saved {
+			work_queues::restore_pinned_documents(state);
+		}
 		return Ok(migration::preview(saved.as_ref(), &input, &doc, violations));
 	}
 	if !violations.is_empty() {

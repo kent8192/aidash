@@ -442,6 +442,108 @@ pub(super) fn queue_members_in_doc(doc: &Topology, queue: &str) -> Option<BTreeS
 		.map(|slot| slot.members)
 }
 
+/// A seat name alone cannot authorize another Agent to collect a result
+/// or answer an Ask issued under an earlier revision.
+fn check_pinned_recipients(doc: &Topology, queue: &str, exec: &ItemExecution) -> Result<()> {
+	let mut recipients = BTreeSet::new();
+	if exec.phase == ItemPhase::Completed {
+		outbox::collect_pending_recipients(exec, &mut recipients);
+		if !exec.acceptance_met(queue)
+			&& let Some(required) = exec.requirement(queue)
+		{
+			recipients.extend(required.recipients.iter().cloned());
+		}
+	} else if !exec.phase.is_terminal() {
+		// An earlier revision may still route a new Ask or Pass to a
+		// draining member. Reusing its name would shadow that member.
+		if let Some(pinned) = &exec.document
+			&& let Some(slot) = pinned.load_balancing.iter().find(|q| q.queue == queue)
+		{
+			for thread in &pinned.threads {
+				for [from, to] in thread.ask.iter().chain(&thread.pass) {
+					if slot.members.contains(from)
+						&& !slot.members.contains(to)
+						&& doc.participants.iter().any(|p| p.id() == to)
+					{
+						recipients.insert(to.clone());
+					}
+				}
+			}
+		}
+		recipients.extend(
+			exec.open_requests
+				.iter()
+				.filter(|r| r.kind == OpenRequestKind::ExternalMember)
+				.map(|r| r.target.clone()),
+		);
+	}
+	for seat in recipients {
+		let previous = exec
+			.document
+			.as_ref()
+			.and_then(|d| d.participants.iter().find(|p| p.id() == seat));
+		let next = doc.participants.iter().find(|p| p.id() == seat);
+		let unchanged = previous.zip(next).is_some_and(|(prior, next)| {
+			prior.same_identity(next) && prior.model() == next.model()
+		});
+		if !unchanged {
+			return Err(Error::Conflict(format!(
+				"Work Queue item {} still needs its original recipient {seat}.",
+				exec.item_id
+			)));
+		}
+	}
+	Ok(())
+}
+
+pub(super) fn restore_pinned_documents(state: &mut Saved) {
+	// Older snapshots may omit the Item's document. Fill it from the
+	// matching revision before a replacement can change a seat's identity.
+	for queue in state.runtime.queues.values_mut() {
+		for item in queue.executions.values_mut() {
+			if item.document.is_none() && item.revision == state.revision {
+				item.document = Some(state.document.clone());
+			}
+		}
+	}
+}
+
+pub(super) fn check_queue_update<'a>(
+	doc: &'a Topology,
+	runtime: &teams::Runtime,
+) -> Result<BTreeSet<&'a str>> {
+	let declared: BTreeSet<&str> = doc
+		.load_balancing
+		.iter()
+		.map(|lb| lb.queue.as_str())
+		.collect();
+
+	for (name, existing) in &runtime.queues {
+		if existing.state.stopped {
+			continue;
+		}
+		if !declared.contains(name.as_str())
+			&& (existing
+				.state
+				.items
+				.values()
+				.any(|item| !item.status.is_terminal())
+				|| existing.executions.values().any(|exec| {
+					!exec.phase.is_terminal()
+						|| outbox::item_has_pending_delivery(exec)
+						|| (exec.phase == ItemPhase::Completed && !exec.acceptance_met(name))
+				})) {
+			return Err(Error::Conflict(format!(
+				"Work Queue {name:?} has unfinished items and cannot be removed."
+			)));
+		}
+		for exec in existing.executions.values() {
+			check_pinned_recipients(doc, name, exec)?;
+		}
+	}
+	Ok(declared)
+}
+
 /// Synchronize `runtime.queues` with the declared queues and their derived interfaces.
 /// `limits` is the person-owned ceiling per queue (ADR 0193): the Conductor's
 /// document never carries it. A changed limit applies from the next dispatch
@@ -453,25 +555,7 @@ pub(crate) fn sync_queues(
 	runtime: &mut teams::Runtime,
 ) -> Result<()> {
 	let slots = queued_slots(doc);
-	let declared: BTreeSet<&str> = doc
-		.load_balancing
-		.iter()
-		.map(|lb| lb.queue.as_str())
-		.collect();
-
-	for (name, existing) in &runtime.queues {
-		if !declared.contains(name.as_str())
-			&& existing
-				.state
-				.items
-				.values()
-				.any(|item| !item.status.is_terminal())
-		{
-			return Err(Error::Conflict(format!(
-				"Work Queue {name:?} has unfinished items and cannot be removed."
-			)));
-		}
-	}
+	let declared = check_queue_update(doc, runtime)?;
 	runtime
 		.queues
 		.retain(|name, _| declared.contains(name.as_str()));

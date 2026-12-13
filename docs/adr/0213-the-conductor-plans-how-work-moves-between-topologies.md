@@ -104,6 +104,16 @@ When a Human Request asks a person for information, transfer the question with t
 
 A [Tool call approval](0075-tool-call-approvals-join-capability-approvals-and-every-approval-resumes-the-exact-call.md) resumes only the original call. Run grants stay with that Run. A successor obtains any approvals its own actions require.
 
+### Recovering a shared Work Queue Participant
+
+If a [Collector ends before receiving a result](https://github.com/kent8192/aidash/issues/1588), keep the Item's judgment and Fold. Release its processing slot. The wave can report the outcome when its Items reach terminal states. Other waves and queues can proceed. Keep the Card open while delivery or required acceptance is outstanding.
+
+Store the notice, delivery reference, pinned recipient and pending files with the Item. A local delivery requires the corresponding input in the recipient Task's Run ledger. A completion message or a `deliver` event alone cannot prove receipt. Reconcile missing inputs on restart, recheck access to the original material and deliver once. Recovery must preserve earlier judgments and Folds, including work such as OCR.
+
+Retry temporary waits. Report a closing, missing, ended or unauthorized recipient to the Conductor. To restart a completed or failed member, the Conductor can reapply the current document at its current revision, keeping the same seat, Agent and model. A cancelled Run stays cancelled. Refuse changes that would discard a pending delivery or give it to a different principal. A new Card cannot inherit it. Stopping the queue cancels outstanding sends and preserves receipts.
+
+If a [shared expert ends with unanswered Asks](https://github.com/kent8192/aidash/issues/1607), each dependent Item waits for its own answer. Before completion, remind the expert at most once per open request on that Run. Lease recovery alone leaves the requests intact. After completion, cancellation or terminal failure, report each open request to the Conductor with its queue, Item, seat and request ID. A final message cannot answer another Item's question. On an authorized restart, check access and redeliver only the original unanswered questions, once per replacement Run. Keep already recorded answers and let independent Items continue.
+
 ### Changes while the Conductor plans
 
 The host determines which work must pause from the proposed mapping and the current execution state. It pauses only the affected work and any other work needed to keep the change consistent. Independent work continues.

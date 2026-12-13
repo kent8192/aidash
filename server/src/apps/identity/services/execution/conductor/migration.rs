@@ -58,6 +58,17 @@ pub(super) fn preview(
 ) -> Value {
 	let pieces = saved.map(|s| s.runtime.work.pieces()).unwrap_or_default();
 	let mut resolved = None;
+	if violations.is_empty()
+		&& let Some(old) = saved
+		&& let Err(error) = work_queues::check_queue_update(doc, &old.runtime)
+	{
+		violations.push(Violation::new(
+			Rule::Form,
+			"migration",
+			"/load_balancing",
+			error.to_string(),
+		));
+	}
 	if !input["migration"].is_null() && violations.is_empty() {
 		let check = (|| -> Result<()> {
 			let current = saved.ok_or_else(|| {

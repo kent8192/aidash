@@ -1,30 +1,6 @@
 use super::*;
 use crate::topology::{Participant, team};
 
-fn same_participant(first: &Participant, next: &Participant) -> bool {
-	match (first, next) {
-		(Participant::Agent { agent: a, .. }, Participant::Agent { agent: b, .. }) => a == b,
-		(Participant::Person { person: a, .. }, Participant::Person { person: b, .. }) => a == b,
-		(
-			Participant::ExternalAgent {
-				external_agent: a, ..
-			},
-			Participant::ExternalAgent {
-				external_agent: b, ..
-			},
-		) => a == b,
-		(
-			Participant::Node {
-				node: a, agent: x, ..
-			},
-			Participant::Node {
-				node: b, agent: y, ..
-			},
-		) => a == b && x == y,
-		_ => false,
-	}
-}
-
 impl State {
 	/// A replacement may reuse a Participant name. Only its current Task
 	/// (or a running item Task at this queue entry) may write under that name.
@@ -193,7 +169,7 @@ impl State {
 				.filter(|first| {
 					!doc.participants
 						.iter()
-						.any(|next| first.id() == next.id() && same_participant(first, next))
+						.any(|next| first.same_identity(next))
 				})
 				.map(|member| member.id().to_owned())
 				.collect::<Vec<_>>();

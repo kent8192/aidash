@@ -564,7 +564,8 @@ async fn conduct_inner(
 	let mut replaced: BTreeMap<String, Uuid> = BTreeMap::new();
 	let fresh = input["from"].as_str() == Some("fresh");
 	let mut pending_instructions = BTreeMap::new();
-	if let Some(state) = previous {
+	if let Some(mut state) = previous {
+		work_queues::restore_pinned_documents(&mut state);
 		runtime = state.runtime;
 		let same_document = serde_json::to_value(&state.document)? == serde_json::to_value(&doc)?;
 		if same_document {

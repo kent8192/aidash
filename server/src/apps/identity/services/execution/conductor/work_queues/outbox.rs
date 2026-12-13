@@ -94,7 +94,7 @@ pub(super) fn collect_pending_recipients(exec: &ItemExecution, referenced: &mut 
 	}
 	referenced.extend(exec.files.keys().cloned());
 	for d in exec.deliveries.values() {
-		if !d.delivered() {
+		if !d.delivered() || d.waiting_for_evidence {
 			referenced.insert(d.recipient.clone());
 		}
 	}
@@ -104,11 +104,12 @@ pub(super) fn collect_pending_recipients(exec: &ItemExecution, referenced: &mut 
 pub(super) fn clear_on_stop(exec: &mut ItemExecution) {
 	exec.pending_notices.clear();
 	exec.files.clear();
-	for d in exec.deliveries.values_mut() {
-		if !d.delivered() {
-			d.waiting_for_evidence = false;
-		}
-	}
+	// Keep the history of actual deliveries and decisions. A stopped
+	// queue must never attempt to send an outstanding result again.
+	exec.deliveries.retain(|_, d| {
+		d.waiting_for_evidence = false;
+		d.delivered()
+	});
 }
 
 /// Surfaces a non-sensitive delivery wait/blocker summary in Graph View without
@@ -1664,7 +1665,13 @@ async fn reconcile_inner(
 	state: &mut Saved,
 ) -> Result<bool> {
 	let mut changed = false;
-	let queue_names: Vec<String> = state.runtime.queues.keys().cloned().collect();
+	let queue_names: Vec<String> = state
+		.runtime
+		.queues
+		.iter()
+		.filter(|(_, queue)| !queue.state.stopped)
+		.map(|(name, _)| name.clone())
+		.collect();
 	for queue_name in queue_names {
 		let candidate_items: Vec<String> =
 			state
@@ -1891,6 +1898,131 @@ mod tests {
 	}
 
 	#[test]
+	fn a_finished_item_keeps_its_queue_and_pinned_recipient_until_receipt() {
+		use super::super::sync_queues;
+		let doc = collector_topology();
+		let mut saved = empty_saved(doc.clone(), None);
+		let delivery = add_completed_item(
+			&mut saved,
+			"pages",
+			"worker",
+			"p1",
+			"wave",
+			Uuid::new_v4(),
+			"collector",
+		);
+		let mut removed = doc.clone();
+		removed.load_balancing.retain(|q| q.queue != "pages");
+		let mut other = doc.clone();
+		let Participant::Agent { agent, .. } = other
+			.participants
+			.iter_mut()
+			.find(|p| p.id() == "collector")
+			.unwrap()
+		else {
+			panic!("expected a local collector");
+		};
+		*agent = "other@1.0.0".into();
+		let mut changed_model = doc.clone();
+		if let Participant::Agent { model, .. } = &mut changed_model.participants[2] {
+			*model = Some("different-model".into());
+		}
+		// The same check protects legacy Items and the Conductor's preview.
+		saved
+			.runtime
+			.queues
+			.get_mut("pages")
+			.unwrap()
+			.executions
+			.get_mut("p1")
+			.unwrap()
+			.document = None;
+		super::super::restore_pinned_documents(&mut saved);
+		for changed in [&removed, &other, &changed_model] {
+			let preview =
+				super::super::super::migration::preview(Some(&saved), &json!({}), changed, vec![]);
+			assert!(
+				preview["violations"].to_string().contains("Work Queue"),
+				"{preview}"
+			);
+			assert!(matches!(
+				sync_queues(changed, &BTreeMap::new(), &mut saved.runtime),
+				Err(Error::Conflict(_))
+			));
+			assert!(
+				saved.runtime.queues["pages"].executions["p1"]
+					.deliveries
+					.contains_key(&delivery)
+			);
+		}
+		// Editing the reason keeps the same recipient.
+		let mut clarified = doc.clone();
+		if let Participant::Agent { why, .. } = &mut clarified.participants[2] {
+			*why = "Checks the page citations".into();
+		}
+		sync_queues(&clarified, &BTreeMap::new(), &mut saved.runtime).unwrap();
+		let item = saved
+			.runtime
+			.queues
+			.get_mut("pages")
+			.unwrap()
+			.executions
+			.get_mut("p1")
+			.unwrap();
+		item.deliveries.get_mut(&delivery).unwrap().destination = Destination::Member {
+			task: Uuid::new_v4(),
+			message: Uuid::new_v4(),
+		};
+		sync_queues(&removed, &BTreeMap::new(), &mut saved.runtime).unwrap();
+		assert!(!saved.runtime.queues.contains_key("pages"));
+	}
+
+	#[test]
+	fn an_open_ask_keeps_its_original_expert_until_answered() {
+		use super::super::{OpenRequest, OpenRequestKind, check_pinned_recipients};
+		let mut doc = collector_topology();
+		doc.threads[1]
+			.ask
+			.push(["worker".into(), "collector".into()]);
+		let mut item = ItemExecution::new("p1", 1, BTreeSet::from(["worker".into()]));
+		item.phase = ItemPhase::Running;
+		item.document = Some(doc.clone());
+		item.open_requests.push(OpenRequest {
+			request_id: "page-one".into(),
+			asker: "worker".into(),
+			asker_task: Uuid::new_v4(),
+			target: "collector".into(),
+			thread: "collect_pages".into(),
+			kind: OpenRequestKind::ExternalMember,
+			child_task_id: None,
+		});
+		check_pinned_recipients(&doc, "pages", &item).unwrap();
+		let mut removed = doc.clone();
+		removed.participants.retain(|p| p.id() != "collector");
+		assert!(matches!(
+			check_pinned_recipients(&removed, "pages", &item),
+			Err(Error::Conflict(_))
+		));
+		let mut changed = doc;
+		if let Participant::Agent { agent, .. } = &mut changed.participants[2] {
+			*agent = "other@1.0.0".into();
+		}
+		assert!(matches!(
+			check_pinned_recipients(&changed, "pages", &item),
+			Err(Error::Conflict(_))
+		));
+		item.open_requests.clear();
+		check_pinned_recipients(&removed, "pages", &item).unwrap();
+		// The Item can issue another Ask until it finishes.
+		assert!(matches!(
+			check_pinned_recipients(&changed, "pages", &item),
+			Err(Error::Conflict(_))
+		));
+		item.phase = ItemPhase::Completed;
+		check_pinned_recipients(&changed, "pages", &item).unwrap();
+	}
+
+	#[test]
 	fn held_delivery_blocks_completion_keeps_seat_referenced_and_clears_on_stop() {
 		let mut exec = sample_exec_with_pending("collector");
 		assert!(item_has_pending_delivery(&exec));
@@ -1926,7 +2058,16 @@ mod tests {
 		assert_eq!(entry.wait_reason.as_deref(), Some("Recipient Run ended"));
 		assert_eq!(entry.deliveries, Vec::<DeliveryView>::new());
 
+		let received = Uuid::new_v4();
+		let mut prior = Delivery::new("other_seat".into(), None);
+		prior.destination = Destination::Member {
+			task: Uuid::new_v4(),
+			message: Uuid::new_v4(),
+		};
+		exec.deliveries.insert(received, prior);
 		clear_on_stop(&mut exec);
+		assert_eq!(exec.deliveries.len(), 1);
+		assert!(exec.deliveries[&received].delivered());
 		assert!(!item_has_pending_delivery(&exec));
 		assert!(exec.pending_notices.is_empty());
 	}
