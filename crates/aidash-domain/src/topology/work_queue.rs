@@ -760,6 +760,16 @@ impl WorkQueueState {
 	/// Select the next batch of Pending item IDs up to the dynamic concurrency window.
 	/// A Soft Limit never reaches the queue (ADR 0143).
 	pub fn next_dispatch_batch(&mut self, admission: DispatchAdmission) -> Vec<String> {
+		self.take_pending(admission, usize::MAX)
+	}
+
+	/// Start just the first eligible item. The remaining slots stay available for a
+	/// subsequent dispatch with fresh admission checks (ADR 0215).
+	pub fn next_dispatch_item(&mut self, admission: DispatchAdmission) -> Option<String> {
+		self.take_pending(admission, 1).pop()
+	}
+
+	fn take_pending(&mut self, admission: DispatchAdmission, maximum: usize) -> Vec<String> {
 		if self.stopped
 			|| self.circuit_breaker.tripped
 			|| self.sign_in_hold.is_some()
@@ -783,7 +793,7 @@ impl WorkQueueState {
 			.items
 			.values()
 			.filter(|item| item.status == QueueItemStatus::Pending && !item.awaiting_correction)
-			.take(slots)
+			.take(slots.min(maximum))
 			.map(|item| item.item_id.clone())
 			.collect();
 		for id in &ids {

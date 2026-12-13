@@ -180,6 +180,120 @@ fn value(state: &State) -> Value {
 	serde_json::to_value(state).unwrap()
 }
 
+fn dispatch(item: usize) -> Change {
+	dispatch_with(item, task(item, 1), false)
+}
+
+fn dispatch_with(item: usize, child: Uuid, budget_refused: bool) -> Change {
+	serde_json::from_value(json!({"item_dispatched":{
+		"queue":"q", "item":item.to_string(), "task":child, "budget_refused":budget_refused
+	}}))
+	.unwrap()
+}
+
+#[test]
+fn single_dispatch_replays_across_the_batch_boundary_and_rechecks_the_window() {
+	let (mut state, mut events) = setup(2);
+	let legacy = take(&state);
+	events.push(accept(&mut state, legacy));
+	events.push(accept(&mut state, settle(0, task(0, 1), done())));
+	events.push(accept(&mut state, settle(1, task(1, 1), done())));
+	events.push(accept(&mut state, enqueue(2, 3)));
+	events.push(accept(&mut state, dispatch(2)));
+	let queue = &state.queues["q"].state;
+	assert_eq!(queue.running_count(), 1);
+	assert_eq!(queue.items["2"].child_task_id, Some(task(2, 1)));
+	assert_eq!(queue.items["2"].attempts, 1);
+	for id in ["3", "4"] {
+		assert_eq!(queue.items[id].status, Status::Pending);
+		assert_eq!(queue.items[id].child_task_id, None);
+		assert_eq!(queue.items[id].attempts, 0);
+	}
+	events.push(accept(
+		&mut state,
+		Change::LimitChanged {
+			queue: "q".into(),
+			limit: Some(1),
+		},
+	));
+	let (refused, reason) = step(&mut state, dispatch(3));
+	assert!(matches!(reason, Some(Refusal::Invalid(_))));
+	events.push(refused);
+	assert_eq!(state.queues["q"].state.items["3"].attempts, 0);
+	events.push(accept(&mut state, settle(2, task(2, 1), done())));
+	events.push(accept(&mut state, dispatch(3)));
+	let serialized = serde_json::to_vec(&events).unwrap();
+	let rows: Vec<Event> = serde_json::from_slice(&serialized).unwrap();
+	assert_eq!(value(&fold(&rows).unwrap()), value(&state));
+}
+
+#[test]
+fn single_dispatch_cannot_skip_the_first_item_or_weaken_a_legacy_batch() {
+	let (mut state, mut events) = setup(3);
+	let mut invalid_batch = take(&state);
+	let Change::Taken { tasks, .. } = &mut invalid_batch else {
+		unreachable!()
+	};
+	assert!(tasks.len() > 1);
+	tasks.pop_last();
+	let before = value(&state);
+	let mut event = accept(&mut state, dispatch(0));
+	let mut replay = fold(&events).unwrap();
+	for invalid in [invalid_batch, dispatch(1)] {
+		event.change = invalid;
+		assert!(matches!(replay.apply(&event), Err(Refusal::Invalid(_))));
+		assert_eq!(value(&replay), before);
+	}
+	events.push(event);
+	assert!(matches!(fold(&events), Err(Refusal::Invalid(_))));
+}
+
+#[test]
+fn single_dispatch_rechecks_order_task_identity_budget_and_capacity_across_waves() {
+	let (mut state, mut events) = setup(0);
+	// The first wave sizes the initial window. Leave room for a second start.
+	events.push(accept(&mut state, enqueue(8, 2)));
+	events.push(accept(&mut state, enqueue(1, 1)));
+	assert_eq!(state.queues["q"].state.scaler.effective_limit(), 2);
+	let (refusal, reason) = step(&mut state, dispatch(8));
+	assert!(matches!(reason, Some(Refusal::Invalid(_))));
+	events.push(refusal);
+	events.push(accept(&mut state, dispatch(1)));
+
+	let (refusal, reason) = step(&mut state, dispatch_with(8, task(1, 1), false));
+	assert_eq!(reason, Some(Refusal::DuplicateTask));
+	events.push(refusal);
+	let (refusal, reason) = step(&mut state, dispatch_with(8, task(8, 1), true));
+	assert!(matches!(reason, Some(Refusal::Invalid(_))));
+	events.push(refusal);
+
+	for waiting in [true, false] {
+		events.push(accept(
+			&mut state,
+			Change::Evaluated {
+				queue: "q".into(),
+				signals: topology::work_queue::ScalingSignals {
+					responses: 0,
+					congestion: None,
+					window_full: false,
+				},
+				capacity_waiting: waiting,
+			},
+		));
+		let (event, reason) = step(&mut state, dispatch(8));
+		if waiting {
+			assert!(matches!(reason, Some(Refusal::Invalid(_))));
+			assert_eq!(state.queues["q"].state.items["8"].attempts, 0);
+		} else {
+			assert_eq!(reason, None);
+			assert_eq!(state.queues["q"].state.running_count(), 2);
+			assert_eq!(state.queues["q"].state.items["8"].attempts, 1);
+		}
+		events.push(event);
+	}
+	assert_eq!(value(&fold(&events).unwrap()), value(&state));
+}
+
 #[test]
 fn playbook_replay_keeps_only_the_instructions_still_due() {
 	let (mut state, mut events) = setup(0);
