@@ -84,6 +84,70 @@ pub(crate) fn payload_bytes(payload: &Value) -> Result<i64> {
 	Ok(serde_json::to_vec(payload)?.len() as i64)
 }
 
+/// Enforces the Tenant's `retained_bytes` storage ceiling using
+/// `core_quotas.used_bytes + reserved_bytes + SUM(payload_bytes)` across
+/// `duty_events` and `duty_delayed_events` (#1656 Section F). Runs no extra
+/// sum queries when `retained_bytes` is unset and never charges `core_quotas`.
+pub(crate) async fn enforce_retained_quota(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	delta_bytes: i64,
+) -> Result<()> {
+	if delta_bytes <= 0 {
+		return Ok(());
+	}
+	let limits = crate::apps::execution::repositories::capacity_limits::effective(
+		tx,
+		tenant,
+		&Default::default(),
+	)
+	.await?;
+	let Some(limit) = limits.retained_bytes else {
+		return Ok(());
+	};
+	let quota: Option<(i64, i64)> = native::query_as(
+		&Query::select()
+			.columns([Alias::new("used_bytes"), Alias::new("reserved_bytes")])
+			.from(Alias::new("core_quotas"))
+			.and_where(Expr::col(Alias::new("tenant")).eq(tenant.to_owned()))
+			.to_string(PostgresQueryBuilder),
+	)
+	.columns(&["used_bytes", "reserved_bytes"])
+	.fetch_optional(&mut *tx)
+	.await?;
+	let (used, reserved) = quota.unwrap_or((0, 0));
+	let events_bytes: i64 = native::query_scalar(
+		&Query::select()
+			.expr(Expr::cust("COALESCE(SUM(payload_bytes), 0)::bigint"))
+			.from(Alias::new("duty_events"))
+			.and_where(Expr::col(Alias::new("tenant")).eq(tenant.to_owned()))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(&mut *tx)
+	.await?;
+	let delayed_bytes: i64 = native::query_scalar(
+		&Query::select()
+			.expr(Expr::cust("COALESCE(SUM(payload_bytes), 0)::bigint"))
+			.from(Alias::new("duty_delayed_events"))
+			.and_where(Expr::col(Alias::new("tenant")).eq(tenant.to_owned()))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(&mut *tx)
+	.await?;
+	let projected = used
+		.saturating_add(reserved)
+		.saturating_add(events_bytes)
+		.saturating_add(delayed_bytes)
+		.saturating_add(delta_bytes);
+	if projected.max(0) as u64 > limit {
+		return Err(Error::Conflict(aidash_domain::capacity::storage_quota(
+			projected.max(0) as u64,
+			limit,
+		)));
+	}
+	Ok(())
+}
+
 async fn next_seq(tx: &mut dyn TransactionExecutor) -> Result<i64> {
 	native::query_scalar::<i64>("SELECT nextval('duty_events_seq')::bigint")
 		.fetch_one(&mut *tx)
@@ -610,8 +674,11 @@ pub(crate) async fn insert_event(
 	event: &DutyEvent,
 	run: Option<Uuid>,
 ) -> Result<i64> {
-	let seq = next_seq(tx).await?;
 	let bytes = payload_bytes(&event.payload)?;
+	if matches!(event.outcome, EventOutcome::Pending) {
+		enforce_retained_quota(tx, tenant, bytes).await?;
+	}
+	let seq = next_seq(tx).await?;
 	let row = DutyEventRecord::build()
 		.id(event.id)
 		.tenant(tenant.to_owned())

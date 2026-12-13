@@ -5126,3 +5126,64 @@ async fn redeliver_replays_settled_or_failed_event_with_preserved_event_id(
 	);
 	c.close().await;
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn event_refused_when_tenant_retained_bytes_exceeded_without_charging_core_quotas(
+	#[future] capability_fixture: CoreFixture,
+) {
+	let c = capability_fixture.await;
+	let thread = thread(&c).await;
+	let mut body = definition("Storage limit", 3600);
+	body.as_object_mut().unwrap().remove("trigger");
+	let duty = register(&c, thread, body).await;
+	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
+	let trigger = add_trigger(&c, id, json!({"kind": "webhook"})).await;
+
+	let pool = c.f.store.pool.fixture_driver();
+	sqlx::query(
+		"INSERT INTO core_capacity_limits (tenant, retained_bytes, revision) VALUES ($1, 32, 1) \
+		 ON CONFLICT (tenant) DO UPDATE SET retained_bytes = 32, revision = core_capacity_limits.revision + 1",
+	)
+	.bind(&TEST_FIXTURE.tenant)
+	.execute(pool)
+	.await
+	.unwrap();
+
+	let quota_before: Option<(i64, i64)> =
+		sqlx::query_as("SELECT used_bytes, reserved_bytes FROM core_quotas WHERE tenant = $1")
+			.bind(&TEST_FIXTURE.tenant)
+			.fetch_optional(pool)
+			.await
+			.unwrap();
+
+	let (ok_status, ok_body) = send_event(
+		&c,
+		trigger["url"].as_str().unwrap(),
+		trigger["secret"].as_str(),
+		br#"{"ok":1}"#,
+	)
+	.await;
+	assert_eq!(ok_status, 200, "{ok_body}");
+
+	// Event accounting never mutates core_quotas.
+	let quota_after: Option<(i64, i64)> =
+		sqlx::query_as("SELECT used_bytes, reserved_bytes FROM core_quotas WHERE tenant = $1")
+			.bind(&TEST_FIXTURE.tenant)
+			.fetch_optional(pool)
+			.await
+			.unwrap();
+	assert_eq!(quota_after, quota_before);
+
+	// Next larger event pushes total over 32 bytes -> refused without inserting.
+	let (refused_status, refused_body) = send_event(
+		&c,
+		trigger["url"].as_str().unwrap(),
+		trigger["secret"].as_str(),
+		br#"{"payload":"this body exceeds remaining 32-byte limit"}"#,
+	)
+	.await;
+	assert_eq!(refused_status, 409, "{refused_body}");
+	assert_eq!(events_of(&c, id).await.len(), 1);
+	c.close().await;
+}
