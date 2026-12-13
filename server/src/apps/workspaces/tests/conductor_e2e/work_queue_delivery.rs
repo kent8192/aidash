@@ -332,7 +332,7 @@ fn assert_wave_summary_counts(
 }
 
 // ---------------------------------------------------------------------------
-// 1. Live OCR: multiple Asks, stale address refusal, hold -> stale version -> accept, wave read
+// 1. Scripted OCR: multiple Asks, stale address refusal, hold -> stale version -> accept, wave read
 // ---------------------------------------------------------------------------
 
 #[derive(Default)]
@@ -1304,24 +1304,22 @@ async fn delivery_verification_distinguishes_host_return_absent_ask_correction_a
 						let (mut host_ref, mut no_ask_ref) = (None, None);
 						for (id, read) in &st.reads_by_ref {
 							match read["item_id"].as_str() {
-								Some("host-ask") => {
-									host_ref = Some(*id);
-									st.v_host_0 = read["version"].as_u64();
-								}
-								Some("no-ask") => {
-									no_ask_ref = Some(*id);
-									st.v_no_ask_0 = read["version"].as_u64();
-								}
+								Some("host-ask") => host_ref = Some(*id),
+								Some("no-ask") => no_ask_ref = Some(*id),
 								other => panic!("unexpected item_id {other:?}: {read}"),
 							}
 						}
-						st.ref_host_ask = host_ref;
-						st.ref_no_ask = no_ask_ref;
+						let host_ref = host_ref.expect("host-ask delivery");
+						let no_ask_ref = no_ask_ref.expect("no-ask delivery");
+						st.v_host_0 = st.reads_by_ref[&host_ref]["version"].as_u64();
+						st.v_no_ask_0 = st.reads_by_ref[&no_ask_ref]["version"].as_u64();
+						st.ref_host_ask = Some(host_ref);
+						st.ref_no_ask = Some(no_ask_ref);
 						// Accept `no-ask` independently even though evidence.status == "absent".
 						Some(call(
 							"queue_delivery_decide",
 							json!({
-								"delivery_ref": no_ask_ref.unwrap().to_string(),
+								"delivery_ref": no_ask_ref.to_string(),
 								"expected_version": st.v_no_ask_0.unwrap(),
 								"decision": "accept",
 								"explanation": "Checked output independently without Ask."

@@ -2240,7 +2240,7 @@ impl aidash_application::ports::bindings::BindingResolver for Environment<'_> {
 			{
 				let desc: aidash_domain::federation::execution::Description =
 					serde_json::from_value(record.description.clone())?;
-				if record.matches_run(run, &desc)
+				if record.matches_run(&run.metadata(), &desc)
 					&& desc
 						.node_handoff
 						.is_some_and(|route| !route.delivery_refs.is_empty())
