@@ -85,7 +85,7 @@ pub(crate) async fn requested_for_grant(
 	}
 }
 
-pub(super) async fn pending(
+pub(in super::super) async fn pending(
 	tx: &mut dyn TransactionExecutor,
 	tasks: impl Iterator<Item = Uuid>,
 ) -> Result<bool> {

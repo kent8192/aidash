@@ -2,6 +2,8 @@
 //! serializes Goal edits, team revisions and the creation of Entry Point work.
 #[path = "conductor/journal.rs"]
 pub(crate) mod journal;
+#[path = "conductor/migration.rs"]
+pub(crate) mod migration;
 #[path = "conductor/nodes.rs"]
 mod nodes;
 #[path = "conductor/participants.rs"]
@@ -60,6 +62,13 @@ pub(crate) struct Saved {
 }
 
 impl Saved {
+	pub(crate) fn migration_signature(&self, id: &str) -> Option<&str> {
+		self.state
+			.migrations
+			.get(id)
+			.map(|record| record.signature.as_str())
+	}
+
 	pub(crate) fn send_holds(&self) -> impl Iterator<Item = &topology::journal::SendHold> {
 		self.state.send_holds.values()
 	}
@@ -1661,6 +1670,14 @@ async fn team_operation(
 		return record_receipt(access, run, op, &input, key, output).await;
 	}
 	let saved = saved(access, run.thread_id).await?;
+	if op == "topology_apply" && !input["migration"].is_null() {
+		let current = saved.as_ref().ok_or_else(|| {
+			Error::Refused("Apply an initial Topology before a migration.".into())
+		})?;
+		if let Some(result) = migration::replay(current, &input)? {
+			return Ok(result);
+		}
+	}
 	let mut doc = if op == "work_handoff" {
 		let state = saved
 			.as_ref()
@@ -1680,7 +1697,10 @@ async fn team_operation(
 		}
 		_ => false,
 	};
-	if op == "topology_check" || !violations.is_empty() {
+	if op == "topology_check" {
+		return Ok(migration::preview(saved.as_ref(), &input, &doc, violations));
+	}
+	if !violations.is_empty() {
 		return Ok(json!({"violations":violations}));
 	}
 	if op == "topology_apply"
@@ -1693,19 +1713,27 @@ async fn team_operation(
 			if let Some(path) = topology::team::stale_reason(&old.document, &doc) {
 				return Err(Error::Refused(format!("Write a new why for {path}.")));
 			}
-			let request = input["request"]
-				.as_str()
-				.and_then(|v| v.parse::<Uuid>().ok())
-				.ok_or_else(|| {
-					Error::Refused("Name the Topology Request message behind this change.".into())
-				})?;
-			if teams::request_message(access, run.thread_id, request)
-				.await?
-				.is_none()
-			{
-				return Err(Error::Refused(
-					"The Topology Request is unavailable in this Card.".into(),
-				));
+			if input["request"].is_null() {
+				if input["migration"].is_null() {
+					return Err(Error::Refused("Name the Topology Request message behind this change or supply a migration with new evidence.".into()));
+				}
+			} else {
+				let request = input["request"]
+					.as_str()
+					.and_then(|v| v.parse::<Uuid>().ok())
+					.ok_or_else(|| {
+						Error::Refused(
+							"Name the Topology Request message behind this change.".into(),
+						)
+					})?;
+				if teams::request_message(access, run.thread_id, request)
+					.await?
+					.is_none()
+				{
+					return Err(Error::Refused(
+						"The Topology Request is unavailable in this Card.".into(),
+					));
+				}
 			}
 		}
 	}

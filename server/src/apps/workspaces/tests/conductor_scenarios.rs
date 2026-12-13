@@ -30,6 +30,8 @@ mod scaling;
 mod stop_recovery;
 #[path = "conductor_e2e/topology.rs"]
 mod topology;
+#[path = "conductor_e2e/work_queue_external_recovery.rs"]
+mod work_queue_external_recovery;
 #[path = "conductor_e2e/work_queue_items.rs"]
 mod work_queue_items;
 
@@ -4450,6 +4452,67 @@ async fn an_update_from_a_stale_revision_is_refused(
 				.to_string()
 				.contains("The Topology revision changed.")),
 		"the Conductor must see the stale-revision refusal"
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn topology_migration_records_one_revision_across_retries(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut next = document();
+	next["participants"][0]["why"] = json!("Review the revised source.");
+	let change = json!({
+		"revision":1, "document":next.to_string(),
+		"migration":{"id":"review-again","reason":"Keep the reviewer.",
+			"evidence":"The requester supplied a new draft.","mappings":[]}
+	});
+	let mut conflict = change.clone();
+	conflict["migration"]["reason"] = json!("Changed under the same id.");
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the report."})),
+			call("topology_apply", json!({"document":document().to_string()})),
+			call(
+				"topology_check",
+				json!({"document":next.to_string(),"migration":change["migration"]}),
+			),
+			call("topology_apply", change.clone()),
+			call("topology_apply", change),
+			call("topology_apply", conflict),
+			call(
+				"human_request",
+				json!({"kind":"QUESTION","prompt":"Which chapter is next?"}),
+			),
+		],
+	)
+	.await;
+	let run = scenario.until(RunPhase::Waiting).await;
+	let card = scenario.card().await;
+	assert_eq!(
+		card["topology"]["revision"],
+		2,
+		"{:?}",
+		root_tool_result(&run, "topology_apply")
+	);
+	let migrations = card["migrations"]
+		.as_array()
+		.expect("Card migration history");
+	assert_eq!(migrations.len(), 1);
+	assert_eq!(migrations[0]["id"], "review-again");
+	assert_eq!(migrations[0]["from_revision"], 1);
+	assert_eq!(migrations[0]["to_revision"], 2);
+	assert!(
+		scenario
+			.requests
+			.lock()
+			.unwrap()
+			.iter()
+			.any(|r| r.to_string().contains("different submission"))
 	);
 }
 

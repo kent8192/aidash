@@ -253,6 +253,54 @@ async fn dispatch(
 			let service = crate::apps::identity::peer::execution::PeerExecution { runtime: f };
 			respond(boxed(|| service.inspect(admitted, input)).await)
 		}
+		("POST", ["scoped", "execution", "topology-migrations", "prepare"]) => {
+			let input = input!(
+				body,
+				aidash_domain::topology::migration::nodes::PrepareRequest
+			);
+			respond(
+				boxed(|| {
+					crate::apps::identity::services::execution::conductor::migration::nodes::handle_prepare(
+						f,
+						admitted,
+						input,
+					)
+				})
+				.await,
+			)
+		}
+		("POST", ["scoped", "execution", "topology-migrations", "apply"]) => {
+			let input = input!(
+				body,
+				aidash_domain::topology::migration::nodes::ApplyDecisionRequest
+			);
+			respond(
+				boxed(|| {
+					crate::apps::identity::services::execution::conductor::migration::nodes::handle_apply_decision(
+						f,
+						admitted,
+						input,
+					)
+				})
+				.await,
+			)
+		}
+		("POST", ["scoped", "execution", "topology-migrations", "outcome"]) => {
+			let input = input!(
+				body,
+				aidash_domain::topology::migration::nodes::RereadRequest
+			);
+			respond(
+				boxed(|| {
+					crate::apps::identity::services::execution::conductor::migration::nodes::handle_reread(
+						f,
+						admitted,
+						input,
+					)
+				})
+				.await,
+			)
+		}
 		("POST", ["scoped", "previews", "tickets"]) => {
 			let input = input!(body, aidash_domain::federation::preview::TicketRequest);
 			respond(

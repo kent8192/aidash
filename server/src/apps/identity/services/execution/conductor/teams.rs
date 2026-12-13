@@ -366,7 +366,7 @@ async fn conduct_inner(
 	key: &str,
 	node_inputs: &[ConfirmedInput],
 ) -> Result<Value> {
-	let previous = saved(access, task.thread_id).await?;
+	let mut previous = saved(access, task.thread_id).await?;
 	// A document names a model only as id@version. A Participant on the Card's
 	// model runs with the Card's reasoning effort, so a Duty's chosen effort
 	// still reaches its worker (#1384).
@@ -500,6 +500,12 @@ async fn conduct_inner(
 	if input.get("revision").and_then(Value::as_i64).unwrap_or(0) != revision {
 		return Err(Error::Conflict("The Topology revision changed.".into()));
 	}
+	let mut handoff = match previous.as_mut() {
+		Some(old) => Box::pin(migration::prepare(access, run, old, &doc, input, key)).await?,
+		None => migration::Handoff::default(),
+	};
+	let mut outgoing = Vec::new();
+	let mut restarted = BTreeSet::new();
 	let prior_queues_empty = previous
 		.as_ref()
 		.is_none_or(|s| s.runtime.queues.is_empty());
@@ -589,7 +595,10 @@ async fn conduct_inner(
 			let mut old = management.lock(old_id).await?.ok_or(Error::Forbidden)?;
 			if old.state == aidash_domain::subnodes::State::Active
 				&& old.leader.is_none()
-				&& ((same_document && ended_member(management.access, &runtime).await?.is_some())
+				&& ((same_document
+					&& runtime.queues.is_empty()
+					&& handoff.record.is_none()
+					&& ended_member(management.access, &runtime).await?.is_some())
 					|| old.creator_run_id != run.id)
 			{
 				management
@@ -598,6 +607,32 @@ async fn conduct_inner(
 				old.state = aidash_domain::subnodes::State::Dissolved;
 			}
 			if old.state == aidash_domain::subnodes::State::Active {
+				if same_document && !runtime.queues.is_empty() {
+					// Rebuilding the entire Subnode also abandons every healthy
+					// sibling. Only rebind a terminal Run of the same Agent.
+					// A user's cancellation is never a request to restart.
+					for (id, member) in &runtime.members {
+						if let Some(run_id) = member.run
+							&& team.get(id).is_some_and(|new| {
+								new.agent == member.agent && new.model == member.model
+							}) {
+							let old =
+								RunInput::locked_run(&mut **management.access.tx, run_id).await?;
+							if matches!(
+								old.phase(),
+								aidash_domain::RunPhase::Failed
+									| aidash_domain::RunPhase::Completed
+							) && old.control == aidash_domain::RunControl::Active
+								&& old.lease_owner.is_none()
+							{
+								restarted.insert(id.clone());
+							}
+						}
+					}
+					for id in &restarted {
+						runtime.members.remove(id);
+					}
+				}
 				let referenced = work_queues::referenced_member_ids(&runtime);
 				let mut removed = Vec::new();
 				for (id, member) in &runtime.members {
@@ -622,13 +657,7 @@ async fn conduct_inner(
 						if referenced.contains(&id) {
 							runtime.draining_members.insert(id, member);
 						} else if let Some(member_run) = member.run {
-							f.store
-								.control_in(
-									&mut management.access.tx,
-									member_run,
-									aidash_domain::RunControlAction::Cancel,
-								)
-								.await?;
+							outgoing.push(member_run);
 						}
 					}
 				}
@@ -790,6 +819,10 @@ async fn conduct_inner(
 			.filter(|m| m.agent == t.agent && m.model == t.model)
 		{
 			m.allowance = t.allowance;
+			if !restarted.is_empty() {
+				members.insert(id, m);
+				continue;
+			}
 			updates.push(Notice {
 				recipient: Some(id.clone()),
 				messages: vec![format!(
@@ -871,10 +904,22 @@ async fn conduct_inner(
 		);
 	}
 	management.access.subjects = subjects;
+	runtime.members = members;
+	Box::pin(handoff.authorize(management.access, run, &runtime)).await?;
+	for member_run in outgoing {
+		f.store
+			.control_in(
+				&mut management.access.tx,
+				member_run,
+				aidash_domain::RunControlAction::Cancel,
+			)
+			.await?;
+	}
+	updates.append(&mut handoff.notices);
 	// Every replaced Task that no member keeps ends now; its Layer either went
 	// to the replacement above or is released after its prune (#1384).
 	for (_, old) in replaced {
-		if !members.values().any(|m: &Member| m.task == old)
+		if !runtime.members.values().any(|m: &Member| m.task == old)
 			&& !runtime
 				.draining_members
 				.values()
@@ -883,7 +928,6 @@ async fn conduct_inner(
 			end_replaced_task(management.access, f, old).await?;
 		}
 	}
-	runtime.members = members;
 	let mut links = BTreeMap::new();
 	for written in &doc.threads {
 		let thread = match runtime.links.remove(&written.id) {
@@ -925,7 +969,7 @@ async fn conduct_inner(
 	let instructions = serde_json::from_value::<Option<_>>(input["playbook_instructions"].clone())?
 		.unwrap_or(pending_instructions);
 	runtime.started_at.get_or_insert_with(chrono::Utc::now);
-	let result = json!({"revision":revision+1,"violations":[]});
+	let result = handoff.result(revision + 1);
 	let mut state = Saved {
 		document: doc,
 		revision: revision + 1,
@@ -948,6 +992,23 @@ async fn conduct_inner(
 		.map(|(id, m)| (id.clone(), m.task))
 		.collect();
 	for (id, task) in departed {
+		if restarted.contains(&id) {
+			let replacement = state.runtime.members.get(&id).ok_or(Error::Forbidden)?;
+			let change = JournalChange::MemberRestarted {
+				participant: id,
+				previous: task,
+				task: replacement.task,
+				run: replacement.run.ok_or(Error::Forbidden)?,
+			};
+			state
+				.change(
+					&mut **management.access.tx,
+					change,
+					format!("{key}:restart:{task}"),
+				)
+				.await?;
+			continue;
+		}
 		if state.state.work.unfinished(&id) {
 			state
 				.change(
@@ -1025,6 +1086,22 @@ async fn conduct_inner(
 				.await?;
 		}
 	}
+	if !restarted.is_empty() {
+		Box::pin(work_queues::expert::recheck(
+			management.access,
+			f,
+			&mut state,
+			task.thread_id,
+		))
+		.await?;
+		Box::pin(work_queues::outbox::reconcile(
+			management.access,
+			&f.store,
+			task.thread_id,
+			&mut state,
+		))
+		.await?;
+	}
 	let sender = run
 		.metadata()
 		.executor_subject(f.config.deployment.as_str());
@@ -1050,7 +1127,7 @@ async fn conduct_inner(
 			&mut management.access.tx,
 			Some(task.thread_id),
 			"topology.updated",
-			json!({"run_id":run.id, "links":state.runtime.links, "revision":state.revision,"reasons":reasons,"document":state.document,"runs":state.runtime.members.iter().map(|(id,m)|(id,m.run)).collect::<BTreeMap<_,_>>(),"request":input.get("request")}),
+			json!({"run_id":run.id, "links":state.runtime.links, "revision":state.revision,"reasons":reasons,"document":state.document,"runs":state.runtime.members.iter().map(|(id,m)|(id,m.run)).collect::<BTreeMap<_,_>>(),"request":input.get("request"),"migration":handoff.summary(),"work_pieces":state.runtime.work.pieces()}),
 		)
 		.await?;
 	if !state.runtime.queues.is_empty()
@@ -1699,12 +1776,14 @@ pub(super) async fn deliver_queue_notice(
 		Some((message.id, key.clone()))
 	};
 	let task = member.task;
-	work_queues::deliveries::bind_member(
-		&mut state.runtime,
-		&who,
-		task,
-		Message::keyed_id(thread, &key),
-	);
+	if pending.is_none() {
+		work_queues::deliveries::bind_member(
+			&mut state.runtime,
+			&who,
+			task,
+			Message::keyed_id(thread, &key),
+		);
+	}
 	let journaled_member = state.state.members.contains_key(&who);
 	if journaled_member {
 		state
@@ -3890,6 +3969,14 @@ pub(crate) async fn generated(
 			format!("bind:{id}"),
 		)
 		.await?;
+	if !state.runtime.queues.is_empty() {
+		Box::pin(work_queues::expert::recheck(access, f, &mut state, root)).await?;
+		Box::pin(work_queues::outbox::reconcile(
+			access, &f.store, root, &mut state,
+		))
+		.await?;
+		persist(access, root, &mut state).await?;
+	}
 	Ok(())
 }
 
