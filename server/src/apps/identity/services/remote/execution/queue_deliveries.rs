@@ -188,13 +188,6 @@ pub(crate) async fn handle(
 	input: &Input,
 ) -> Result<Value> {
 	let parsed = parse_command(&input.operation, &input.data)?;
-	if let Some(reach) = aidash_domain::tool::builtin_reach(&input.operation) {
-		aidash_application::authorization::peer::tool_request::require_requested_key(
-			request,
-			reach,
-			&input.operation,
-		)?;
-	}
 	// Acting::Node calls arrive without a mapped subject; when one is mapped it must match the grant root.
 	if let Some(subject) = admitted.subject()
 		&& subject != description.source_subject
@@ -233,7 +226,22 @@ pub(crate) async fn handle(
 	{
 		return Err(crate::Error::Forbidden);
 	}
-	let (card, mut state) = deliveries::remote_state(access, task.id, id).await?;
+	// Do not disclose which tools the Home requested to a caller without
+	// this admission and this delivery in the original handoff.
+	if let Some(reach) = aidash_domain::tool::builtin_reach(&input.operation) {
+		aidash_application::authorization::peer::tool_request::require_requested_key(
+			request,
+			reach,
+			&input.operation,
+		)?;
+	}
+	let (card, mut state) = deliveries::remote_state(
+		access,
+		task.id,
+		id,
+		matches!(&parsed, ParsedCommand::Read { .. }),
+	)
+	.await?;
 	let result = match parsed {
 		ParsedCommand::Read { delivery_ref, .. } => {
 			let mut mapped = crate::authorization::peer::access(f, admitted).await?;

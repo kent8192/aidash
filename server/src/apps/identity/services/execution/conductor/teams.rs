@@ -108,19 +108,40 @@ pub(crate) async fn persist(access: &mut Access, root: Uuid, state: &mut Saved) 
 }
 
 pub(super) async fn root_is_open(access: &mut Access, root: Uuid) -> Result<bool> {
-	Ok(native::query(
-		&Query::select()
-			.column(Alias::new("id"))
-			.from(Alias::new("threads"))
-			.and_where(Expr::col("id").eq(Expr::value(root)))
-			.and_where(Expr::col("deleted_at").is_null())
-			.and_where(Expr::col("closed_at").is_null())
-			.and_where(Expr::col("archived_at").is_null())
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_optional(&mut **access.tx)
-	.await?
-	.is_some())
+	root_available(access, root, false).await
+}
+
+async fn root_available(access: &mut Access, root: Uuid, include_closed: bool) -> Result<bool> {
+	let mut query = Query::select();
+	query
+		.column(Alias::new("id"))
+		.from(Alias::new("threads"))
+		.and_where(Expr::col("id").eq(Expr::value(root)))
+		.and_where(Expr::col("deleted_at").is_null())
+		.and_where(Expr::col("archived_at").is_null());
+	if !include_closed {
+		query.and_where(Expr::col("closed_at").is_null());
+	}
+	Ok(native::query(&query.to_string(PostgresQueryBuilder))
+		.fetch_optional(&mut **access.tx)
+		.await?
+		.is_some())
+}
+
+/// The last return can close the Card while the submitter is still
+/// inspecting its manifest. Only existing, authorized Runs can read history.
+pub(crate) async fn require_delivery_history(access: &mut Access, root: Uuid) -> Result<()> {
+	if !root_available(access, root, true).await? {
+		return Err(Error::Forbidden);
+	}
+	let context = access.context.clone();
+	access.context["subnode_read_threads"] = json!([root]);
+	let allowed = access.allowed(root, "thread.read").await;
+	access.context = context;
+	if !allowed? {
+		return Err(Error::Forbidden);
+	}
+	Ok(())
 }
 
 pub(super) async fn parent_thread(access: &mut Access, thread: Uuid) -> Result<Option<Uuid>> {
@@ -2588,10 +2609,13 @@ async fn participate_inner(
 		.await?
 		.ok_or(Error::Forbidden)?;
 	let plan_root = parent_thread(access, root).await?;
-	if let Some(plan_root) = plan_root {
-		require_open_root(access, plan_root).await?;
+	for card in plan_root.into_iter().chain([root]) {
+		if matches!(op, "queue_delivery_read" | "queue_wave_read") {
+			require_delivery_history(access, card).await?;
+		} else {
+			require_open_root(access, card).await?;
+		}
 	}
-	require_open_root(access, root).await?;
 	let fresh = RunInput::locked_run(&mut **access.tx, run.id).await?;
 	if fresh.phase().is_terminal() || fresh.control != aidash_domain::RunControl::Active {
 		return Err(Error::Conflict(

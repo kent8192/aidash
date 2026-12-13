@@ -274,61 +274,12 @@ fn assert_wave_summary_counts(
 	expected_rejected: u64,
 ) {
 	assert_eq!(wave_res["queue"], PAGES_QUEUE, "{wave_res}");
-	let mut containers = Vec::new();
-	if let Some(obj) = wave_res.as_object() {
-		containers.push(obj);
-		for key in ["summary", "counts", "deliveries_summary"] {
-			if let Some(sub) = obj.get(key).and_then(Value::as_object) {
-				containers.push(sub);
-			}
-		}
-	}
-	let check_key_set = |keys: &[&str], expected: u64, label: &str| {
-		let mut matched = false;
-		for map in &containers {
-			for k in keys {
-				if let Some(val) = map.get(*k).and_then(Value::as_u64) {
-					assert_eq!(val, expected, "wave {label} key {k} mismatch in {wave_res}");
-					matched = true;
-				}
-			}
-		}
-		assert!(
-			matched,
-			"wave result missing {label} count ({keys:?}): {wave_res}"
-		);
-	};
-	check_key_set(
-		&["completed", "completed_items"],
-		expected_completed,
-		"completed",
-	);
-	check_key_set(
-		&["deliveries", "total_deliveries", "delivery_count"],
-		expected_deliveries,
-		"deliveries",
-	);
-	check_key_set(
-		&["accepted", "accepted_deliveries"],
-		expected_accepted,
-		"accepted",
-	);
-	check_key_set(
-		&["on_hold", "held", "held_deliveries", "holds"],
-		expected_held,
-		"on_hold",
-	);
-	// Check rejected if reported.
-	for map in &containers {
-		for k in ["rejected", "rejected_deliveries"] {
-			if let Some(val) = map.get(k).and_then(Value::as_u64) {
-				assert_eq!(
-					val, expected_rejected,
-					"rejected count mismatch in {wave_res}"
-				);
-			}
-		}
-	}
+	assert_eq!(wave_res["completed"], expected_completed, "{wave_res}");
+	let counts = &wave_res["counts"];
+	assert_eq!(counts["deliveries"], expected_deliveries, "{wave_res}");
+	assert_eq!(counts["accepted"], expected_accepted, "{wave_res}");
+	assert_eq!(counts["on_hold"], expected_held, "{wave_res}");
+	assert_eq!(counts["rejected"], expected_rejected, "{wave_res}");
 }
 
 // ---------------------------------------------------------------------------
@@ -352,7 +303,6 @@ struct OcrDeliveryState {
 	feeder_wave_reads: Vec<Value>,
 	wave_id: Option<String>,
 	collector_turn: usize,
-	collector_prompts: Vec<String>,
 	collector_tools: Vec<Vec<String>>,
 	ref_p2: Option<Uuid>,
 	ref_p1: Option<Uuid>,
@@ -569,18 +519,17 @@ async fn ocr_delivery_verification_proves_current_ask_and_settles_hold_to_accept
 							]
 						}),
 					)),
-					2 => {
-						let wave = extract_wave_id(body, PAGES_QUEUE)
-							.expect("manifest notice carries host-generated wave id");
-						assert_ne!(wave, "ocr-batch", "wave must be host-generated unique ID");
-						st.wave_id = Some(wave);
-						Some(call(
-							"human_request",
-							json!({"kind": "QUESTION", "prompt": "Hold feeder until collector holds both pages."}),
-						))
-					}
+					// A hold on page 2 can wake the submitter while page 1
+					// is still running. The manifest follows terminal settlement.
+					2 => Some(call(
+						"human_request",
+						json!({"kind": "QUESTION", "prompt": "Hold feeder until collector holds both pages."}),
+					)),
 					3 => {
-						let wave = st.wave_id.clone().expect("wave id");
+						let wave = extract_wave_id(body, PAGES_QUEUE)
+							.expect("both items settled before this wave lookup");
+						assert_ne!(wave, "ocr-batch", "wave must be host-generated");
+						st.wave_id = Some(wave.clone());
 						Some(call(
 							"queue_wave_read",
 							json!({"queue": PAGES_QUEUE, "wave": wave}),
@@ -619,7 +568,6 @@ async fn ocr_delivery_verification_proves_current_ask_and_settles_hold_to_accept
 			"collector" => {
 				st.collector_turn += 1;
 				let turn = st.collector_turn;
-				st.collector_prompts.push(messages_text);
 				st.collector_tools.push(tools);
 				let refs = extract_delivery_refs(body);
 				let reads = tool_results_for(body, "queue_delivery_read");
@@ -897,6 +845,20 @@ async fn ocr_delivery_verification_proves_current_ask_and_settles_hold_to_accept
 	})
 	.await;
 
+	tick_until_eval_pred(
+		&scenario,
+		"Conductor received collector return",
+		200,
+		|| async {
+			pending_human_request_matching(
+				&scenario,
+				"Hold Conductor until collector accepts both pages.",
+			)
+			.await
+			.is_some()
+		},
+	)
+	.await;
 	let cond_hold = pending_human_request_matching(
 		&scenario,
 		"Hold Conductor until collector accepts both pages.",
@@ -934,6 +896,10 @@ async fn ocr_delivery_verification_proves_current_ask_and_settles_hold_to_accept
 		);
 	}
 
+	// The model sees both a Run input and a Thread preview of that input.
+	// Only the durable recipient ledger establishes the number of deliveries.
+	let notices = super::super::topology::member_inputs(&scenario, "collector").await;
+	let updates = super::super::topology::member_inputs(&scenario, "feeder").await;
 	let guard = state.lock().unwrap();
 	assert_eq!(guard.item_judge_calls.get("page-1").copied(), Some(1));
 	assert_eq!(guard.item_judge_calls.get("page-2").copied(), Some(1));
@@ -1070,21 +1036,31 @@ async fn ocr_delivery_verification_proves_current_ask_and_settles_hold_to_accept
 		"Collector must be offered delivery tools: {:?}",
 		guard.collector_tools
 	);
-	let last_collector_prompt = guard.collector_prompts.last().unwrap();
-	assert_eq!(
-		last_collector_prompt
-			.matches(&format!("delivery_ref: {ref_p1}"))
-			.count(),
-		1,
-		"page-1 delivery notice must appear once: {last_collector_prompt}"
-	);
-	assert_eq!(
-		last_collector_prompt
-			.matches(&format!("delivery_ref: {ref_p2}"))
-			.count(),
-		1,
-		"page-2 delivery notice must appear once: {last_collector_prompt}"
-	);
+	for (item_id, reference) in [("page-1", &ref_p1), ("page-2", &ref_p2)] {
+		let header = format!("delivery_ref: {reference}");
+		assert_eq!(
+			notices
+				.iter()
+				.filter(|notice| notice.lines().any(|line| line == header))
+				.count(),
+			1,
+			"{item_id} must reach the collector exactly once"
+		);
+		let decisions = updates
+			.iter()
+			.filter_map(|notice| {
+				let payload = notice.strip_prefix("Work Queue decision\n")?;
+				let record: Value = serde_json::from_str(payload).unwrap();
+				(record["item_id"] == item_id)
+					.then(|| (record["state"].clone(), record["version"].clone()))
+			})
+			.collect::<Vec<_>>();
+		assert_eq!(
+			decisions,
+			[(json!("on_hold"), json!(1)), (json!("accepted"), json!(2))],
+			"{item_id} notifies the submitter once per change"
+		);
+	}
 	for item_id in ["page-1", "page-2"] {
 		for seat in ["reader", "reviewer"] {
 			for offered in &guard.seen_item_tools[&(seat.into(), item_id.into())] {
@@ -1405,7 +1381,8 @@ async fn delivery_verification_distinguishes_host_return_absent_ask_correction_a
 	)
 	.await;
 
-	// Bob (with node_readable = true) reads Card: sees DeliveryViews with no delivery_ref or private reply text.
+	// A viewer with access can already see the combined judged output (ADR 0209).
+	// The host must never copy it into the delivery projection (ADR 0212).
 	let bob = common::issued_credential(&scenario.runtime.store, "acme", "bob").await;
 	let bob_token = bob["token"].as_str().unwrap();
 	let card_path = format!("/api/threads/{}/topology", scenario.thread);
@@ -1425,7 +1402,19 @@ async fn delivery_verification_distinguishes_host_return_absent_ask_correction_a
 		let r_no_ask = guard.ref_no_ask.unwrap().to_string();
 		let bob_raw = bob_card.to_string();
 		assert!(!bob_raw.contains(&r_host) && !bob_raw.contains(&r_no_ask));
-		assert!(!bob_raw.contains("Line seven matches via Host Return."));
+		let reply = "Line seven matches via Host Return.";
+		assert!(bob_host["summary"].as_str().unwrap().contains(reply));
+		assert_eq!(
+			bob_raw.matches(reply).count(),
+			1,
+			"Only the original output includes the reply"
+		);
+		assert!(!bob_host["deliveries"].to_string().contains(reply));
+		assert!(
+			!guard.reads_by_ref[&guard.ref_host_ask.unwrap()]
+				.to_string()
+				.contains(reply)
+		);
 	}
 
 	// Now collector corrects host-ask from accepted -> rejected.
@@ -1440,9 +1429,11 @@ async fn delivery_verification_distinguishes_host_return_absent_ask_correction_a
 		"collector corrected host-ask and feeder waits",
 		250,
 		|| async {
-			let guard = state.lock().unwrap();
-			guard.reject_correction.is_some()
-				&& guard.missing_ref_read.is_some()
+			let corrected = {
+				let guard = state.lock().unwrap();
+				guard.reject_correction.is_some() && guard.missing_ref_read.is_some()
+			};
+			corrected
 				&& pending_human_request_matching(
 					&scenario,
 					"Hold feeder until collector finishes correction.",
@@ -1460,6 +1451,13 @@ async fn delivery_verification_distinguishes_host_return_absent_ask_correction_a
 	.await
 	.unwrap();
 	answer_human(&scenario, feeder_hold, "Check auth and wave").await;
+	tick_until_eval_pred(
+		&scenario,
+		"submitter checked corrected wave",
+		200,
+		|| async { state.lock().unwrap().feeder_wave_read.is_some() },
+	)
+	.await;
 
 	let completed = scenario.until(RunPhase::Completed).await;
 	assert!(completed.error.is_none(), "{:?}", completed.error);
@@ -1479,6 +1477,11 @@ async fn delivery_verification_distinguishes_host_return_absent_ask_correction_a
 				.as_array()?
 				.iter()
 				.find(|it| it["item_id"] == "host-ask")?;
+			assert!(
+				!item["deliveries"]
+					.to_string()
+					.contains("Line seven matches via Host Return.")
+			);
 			let del = item["deliveries"]
 				.as_array()?
 				.iter()
@@ -1501,9 +1504,19 @@ async fn delivery_verification_distinguishes_host_return_absent_ask_correction_a
 	let (status, denied_card) = common::get(&scenario.app, bob_token, &card_path).await;
 	assert!(matches!(status, 403 | 404), "{status} {denied_card}");
 	assert!(!denied_card.to_string().contains("host-ask"));
+	assert!(
+		!denied_card
+			.to_string()
+			.contains("Line seven matches via Host Return.")
+	);
 	let (status, denied_history) = common::get(&scenario.app, bob_token, &history_path).await;
 	assert!(matches!(status, 403 | 404), "{status} {denied_history}");
 	assert!(!denied_history.to_string().contains("host-ask"));
+	assert!(
+		!denied_history
+			.to_string()
+			.contains("Line seven matches via Host Return.")
+	);
 
 	// Final Card and wire assertions.
 	let final_card = scenario.card().await;
@@ -1512,6 +1525,10 @@ async fn delivery_verification_distinguishes_host_return_absent_ask_correction_a
 	let _ = decode_deliveries(host_item);
 	let _ = decode_deliveries(no_ask_item);
 	let host_del = find_delivery(host_item, "collector");
+	assert_eq!(
+		host_item["summary"], bob_host["summary"],
+		"A correction leaves the original result intact"
+	);
 	assert_eq!(host_del["state"], "rejected", "{host_del}");
 	assert_eq!(host_del["reason"], "mismatch", "{host_del}");
 	assert_eq!(host_del["evidence"], "verified", "{host_del}");
@@ -1561,5 +1578,10 @@ async fn delivery_verification_distinguishes_host_return_absent_ask_correction_a
 
 	let wave_res = guard.feeder_wave_read.as_ref().unwrap();
 	assert_wave_summary_counts(wave_res, 2, 2, 1, 0, 1);
+	assert!(
+		!wave_res
+			.to_string()
+			.contains("Line seven matches via Host Return.")
+	);
 	assert!(!wave_res.to_string().contains("\"replies\""));
 }

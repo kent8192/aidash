@@ -167,11 +167,98 @@ pub(crate) fn authorize(state: &Saved, run: &Run, who: &str, input: &Value) -> R
 	Ok(())
 }
 
+/// As for a handoff, an inherited lease can check the source Threads only
+/// during the proof. Derive every ID from journaled work. The original
+/// subject chain, policies, Read Recheck and any grant still apply.
+async fn proof_context(
+	access: &mut Access,
+	q: &WorkQueueRuntime,
+	items: &[&str],
+	recipients: Option<&teams::Runtime>,
+) -> Result<Value> {
+	let mut context = access.context.clone();
+	if !access.inherited_lease {
+		return Ok(context);
+	}
+	let mut tasks = BTreeSet::new();
+	let mut threads = BTreeSet::<Uuid>::new();
+	for &item in items {
+		let exec = q.executions.get(item).ok_or(Error::Forbidden)?;
+		tasks.extend(
+			q.state
+				.items
+				.get(item)
+				.and_then(|entry| entry.child_task_id),
+		);
+		tasks.extend(exec.participants.values().map(|p| p.task));
+		tasks.extend(exec.submitter_task);
+		threads.extend(exec.links.values().copied());
+		if let Some(runtime) = recipients {
+			for d in exec.deliveries.values().filter(|d| d.delivered()) {
+				match &d.destination {
+					Destination::Member { task, .. } => {
+						tasks.insert(*task);
+					}
+					Destination::Node { task, .. } => tasks.extend(*task),
+					Destination::Queue { queue, item } => {
+						if let Some(next) = runtime.queues.get(queue) {
+							tasks.extend(
+								next.state
+									.items
+									.get(item)
+									.and_then(|entry| entry.child_task_id),
+							);
+							if let Some(linked) = next.executions.get(item) {
+								tasks.extend(linked.participants.get(&d.recipient).map(|p| p.task));
+							}
+						}
+					}
+					Destination::Waiting => {}
+				}
+			}
+		}
+	}
+	if !tasks.is_empty() {
+		let sources = Query::select()
+			.column(Alias::new("thread_id"))
+			.from(Alias::new("tasks"))
+			.and_where(Expr::col("id").is_in(tasks.into_iter().map(Expr::value)))
+			.to_owned();
+		let rows = native::query(
+			&Query::select()
+				.columns(["id", "card_thread_id"].map(Alias::new))
+				.from(Alias::new("threads"))
+				.and_where(Expr::col("id").in_subquery(sources))
+				.and_where(Expr::col("deleted_at").is_null())
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_all(&mut **access.tx)
+		.await?;
+		for row in rows {
+			threads.insert(row.try_get::<Uuid>("id")?);
+			threads.extend(row.try_get::<Option<Uuid>>("card_thread_id")?);
+		}
+	}
+	if let Some(prior) = context["subnode_read_threads"].as_array() {
+		threads.extend(
+			prior
+				.iter()
+				.filter_map(|v| Uuid::parse_str(v.as_str()?).ok()),
+		);
+	}
+	context["subnode_read_threads"] = json!(threads);
+	Ok(context)
+}
+
 /// Check the same Task, descendant, Run and completion visibility as Replay.
 /// Never interpret a redacted or missing history as a skipped optional Ask.
 async fn visible(access: &mut Access, q: &WorkQueueRuntime, item: &str) -> Result<bool> {
 	let mut summary = q.summary();
 	summary.items.retain(|entry| entry.item_id == item);
+	// A recipient never requests another recipient's decision.
+	for entry in &mut summary.items {
+		entry.deliveries.clear();
+	}
 	filter_current_queues(access, std::slice::from_mut(&mut summary)).await?;
 	Ok(summary.items.first().is_some_and(|entry| {
 		entry.child_task_id.is_some()
@@ -181,6 +268,24 @@ async fn visible(access: &mut Access, q: &WorkQueueRuntime, item: &str) -> Resul
 }
 
 async fn evidence(
+	access: &mut Access,
+	q: &WorkQueueRuntime,
+	item: &str,
+	d: &Delivery,
+) -> Result<Evidence> {
+	let context = proof_context(access, q, &[item], None).await?;
+	let previous = std::mem::replace(&mut access.context, context);
+	let result = check_evidence(access, q, item, d).await;
+	access.context = previous;
+	match result {
+		Err(Error::Forbidden | Error::NotFound(_) | Error::NodeUnreachable { .. }) => {
+			Ok(Evidence::unavailable())
+		}
+		other => other,
+	}
+}
+
+async fn check_evidence(
 	access: &mut Access,
 	q: &WorkQueueRuntime,
 	item: &str,
@@ -505,12 +610,25 @@ pub(crate) async fn wave(
 	if summary.items.is_empty() {
 		return Err(Error::Forbidden);
 	}
-	filter_current_queues(access, std::slice::from_mut(&mut summary)).await?;
+	let ids: Vec<_> = summary
+		.items
+		.iter()
+		.map(|entry| entry.item_id.as_str())
+		.collect();
+	if caller.is_some()
+		&& ids
+			.iter()
+			.any(|id| q.executions.get(*id).and_then(|e| e.submitter_task) != Some(run.task_id))
+	{
+		return Err(Error::Forbidden);
+	}
+	let context = proof_context(access, q, &ids, Some(&state.runtime)).await?;
+	let previous = std::mem::replace(&mut access.context, context);
+	let filtered = filter_current_queues(access, std::slice::from_mut(&mut summary)).await;
+	access.context = previous;
+	filtered?;
 	for entry in summary.items {
 		let exec = q.executions.get(&entry.item_id).ok_or(Error::Forbidden)?;
-		if caller.is_some() && exec.submitter_task != Some(run.task_id) {
-			return Err(Error::Forbidden);
-		}
 		let mut deliveries = Vec::new();
 		if exec.phase == ItemPhase::Completed {
 			completed += 1;
@@ -706,6 +824,7 @@ pub(crate) async fn remote_state(
 	access: &mut Access,
 	task: Uuid,
 	id: Uuid,
+	read_only: bool,
 ) -> Result<(Uuid, Saved)> {
 	let card: Option<Uuid> = native::query_scalar(
 		&Query::select()
@@ -717,7 +836,11 @@ pub(crate) async fn remote_state(
 	.scalar_one(&mut **access.tx)
 	.await?;
 	let card = card.ok_or(Error::Forbidden)?;
-	teams::require_open_root(access, card).await?;
+	if read_only {
+		teams::require_delivery_history(access, card).await?;
+	} else {
+		teams::require_open_root(access, card).await?;
+	}
 	let state = super::super::saved(access, card)
 		.await?
 		.ok_or(Error::Forbidden)?;
