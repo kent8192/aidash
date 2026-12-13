@@ -9,11 +9,23 @@ export type ApprovalMode = "manual" | "auto" | "dont_ask" | "bypass";
 export type Trigger =
   | { kind: "cron"; expression: string; time_zone: string }
   | { kind: "interval"; every_seconds: number };
+export type WhileBusy = "skip" | "all" | "latest_per_key";
+export type EventSource =
+  | "webhook"
+  | "duty_completed"
+  | "node_event"
+  | "watcher"
+  | "topic"
+  | "delayed";
 /** A Router's or Watcher's code (#1011): Python or shell that runs without
  *  a model. */
 export type ScriptLanguage = "python" | "shell";
 export type Script = { language: ScriptLanguage; source: string };
-export type Watcher = { script: Script; every_seconds: number };
+export type Watcher = {
+  script: Script;
+  every_seconds: number;
+  while_busy?: "skip" | "all";
+};
 /** What a Router decided about one event. */
 export type RouterAction =
   | { action: "drop" }
@@ -22,8 +34,22 @@ export type RouterAction =
   | { action: "deliver"; task_id: string; input: string };
 export type DutyEvent = {
   id: string;
+  trigger_id?: string;
+  seq?: number;
+  source?: EventSource;
+  topic?: string | null;
+  event_key?: string | null;
+  event_id?: string;
+  redelivered_from?: string | null;
+  attempts?: number;
+  next_retry_at?: string | null;
   received_at: string;
+  payload?: unknown;
+  payload_visible?: boolean;
   outcome:
+    | "pending"
+    | "superseded"
+    | "filtered"
     | "started"
     | "delivered"
     | "skipped"
@@ -130,6 +156,10 @@ export type DutyDetail = {
   template_update?: TemplateSource | null;
   /** Saved Router and Watcher versions, newest first. */
   script_versions?: ScriptVersion[];
+  /** Pending events currently waiting in durable intake (#1656). */
+  waiting_count?: number;
+  /** When the oldest currently pending event arrived, if any (#1656). */
+  oldest_waiting_at?: string | null;
   may_edit: boolean;
   may_administer: boolean;
 };
@@ -173,6 +203,7 @@ export type DutyForm = {
   watcherLanguage: ScriptLanguage;
   watcherSource: string;
   watcherEveryMinutes: string;
+  watcherWhileBusy: "skip" | "all";
   /** A named Scratch Space id; "" for the Node's own space. */
   scratchSpace: string;
   /** The Playbook the Duty runs as written, as id@version; "" for none. */
@@ -214,6 +245,7 @@ export function emptyForm(timeZone: string): DutyForm {
     watcherLanguage: "python",
     watcherSource: "",
     watcherEveryMinutes: "5",
+    watcherWhileBusy: "skip",
     scratchSpace: "",
     playbook: "",
   };
@@ -246,6 +278,7 @@ export function formOf(duty: Duty): DutyForm {
     watcherEveryMinutes: duty.watcher
       ? String(Math.round(duty.watcher.every_seconds / 60))
       : "5",
+    watcherWhileBusy: duty.watcher?.while_busy === "all" ? "all" : "skip",
     scratchSpace: duty.scratch_space_id ?? "",
     playbook: duty.playbook
       ? duty.playbook.id + "@" + duty.playbook.version
@@ -315,6 +348,9 @@ function watcherOf(form: DutyForm): Watcher | undefined {
     ? {
         script: { language: form.watcherLanguage, source: form.watcherSource },
         every_seconds: Number(form.watcherEveryMinutes) * 60,
+        ...(form.watcherWhileBusy === "skip"
+          ? {}
+          : { while_busy: form.watcherWhileBusy }),
       }
     : undefined;
 }
@@ -413,6 +449,9 @@ export function patchOf(form: DutyForm, original?: Duty) {
 /** What became of an event, with the Router's decision when it made one. */
 export function eventLabel(event: DutyEvent, ja: boolean): string {
   const outcome = {
+    pending: ja ? "待機中" : "pending",
+    superseded: ja ? "置換済み" : "superseded",
+    filtered: ja ? "除外済み" : "filtered",
     started: ja ? "仕事を開始" : "started a Task",
     delivered: ja ? "仕事に渡した" : "delivered to a Task",
     skipped: ja ? "スキップ" : "skipped",
