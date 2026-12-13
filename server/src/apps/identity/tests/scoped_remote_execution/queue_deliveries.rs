@@ -36,10 +36,12 @@ async fn counts_zero_read_grants(p: &Pair) {
 	}
 }
 
-async fn set_owner(p: &Pair, owner: Option<&str>) {
+async fn set_claim(p: &Pair, owner: Option<&str>) {
+	let status = if owner.is_some() { "CLAIMED" } else { "OPEN" };
 	query(
 		&Query::update()
 			.table(Alias::new("tasks"))
+			.value(Alias::new("status"), status)
 			.value(Alias::new("owner"), Expr::value(owner.map(str::to_owned)))
 			.and_where(Expr::col("id").eq(Expr::value(p.task)))
 			.to_string(PostgresQueryBuilder),
@@ -160,7 +162,8 @@ async fn scoped_delivery_commands_enforce_binding_actor_and_revocation_without_r
 	assert_eq!(status, 403, "{body}");
 
 	// 3. A Task owned by another actor refuses both read and decide.
-	set_owner(&p, Some("node:other/agent:research:1")).await;
+	let other = aidash_domain::agent_subject(&node_of(&p.b), "other", "1.0.0");
+	set_claim(&p, Some(&other)).await;
 	for (op, data) in [
 		(
 			"queue_delivery_read",
@@ -179,10 +182,9 @@ async fn scoped_delivery_commands_enforce_binding_actor_and_revocation_without_r
 		let (status, body) = send("", op, p.grant, p.admission, data).await;
 		assert_eq!(status, 403, "{body}");
 	}
-	set_owner(&p, None).await;
+	set_claim(&p, None).await;
 
-	// 4. Valid authenticated Acting::Node and source-subject calls reach the origin work-queue
-	//    hook cleanly and fail closed on unknown delivery_ref without creating read grants.
+	// 4. Neither a Node nor a mapped subject may use an unbound reference.
 	for subject in ["", "alice"] {
 		let (status, body) = send(
 			subject,
