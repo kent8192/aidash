@@ -3,10 +3,14 @@
 mod deadlock;
 #[path = "work_queues/deliveries.rs"]
 pub(crate) mod deliveries;
+#[path = "work_queues/expert.rs"]
+pub(crate) mod expert;
 #[path = "work_queues/files.rs"]
 mod files;
 #[path = "work_queues/judge.rs"]
 pub(crate) mod judge;
+#[path = "work_queues/outbox.rs"]
+pub(crate) mod outbox;
 
 use super::{Access, Error, Federation, Result, Saved, nodes, plan, teams};
 use crate::{
@@ -289,6 +293,7 @@ impl WorkQueueRuntime {
 						_ => None,
 					});
 				}
+				outbox::annotate_summary(exec, entry);
 			}
 		}
 		summary
@@ -558,6 +563,7 @@ pub(crate) fn settled(document: &Topology, runtime: &teams::Runtime) -> bool {
 					exec.phase.is_terminal()
 						&& (exec.phase != ItemPhase::Completed
 							|| exec.acceptance_met(&queue.state.queue))
+						&& !outbox::item_has_pending_delivery(exec)
 				})
 		})
 }
@@ -594,6 +600,7 @@ pub(crate) fn referenced_member_ids(runtime: &teams::Runtime) -> BTreeSet<String
 			referenced.insert(waiter.clone());
 		}
 		for exec in queue_rt.executions.values() {
+			outbox::collect_pending_recipients(exec, &mut referenced);
 			if exec.phase.is_terminal() {
 				continue;
 			}
@@ -2278,30 +2285,16 @@ async fn settle_circuit_cancelled_items_in_tx(
 					)
 					.await?;
 			}
-			let q_members = queued_member_ids(&state.runtime);
-			for (index, notice) in pass.notices.into_iter().enumerate() {
-				if notice
-					.recipient
-					.as_deref()
-					.is_some_and(|r| q_members.contains(r))
-				{
-					continue;
-				}
-				if notice.recipient.is_some() || state.runtime.conductor.is_some() {
-					teams::deliver_queue_notice(
-						store,
-						tx,
-						state,
-						root_thread_id,
-						notice,
-						format!(
-							"{}queue:{queue_name}:{cancelled_id}:{index}",
-							aidash_domain::run_input::TEAM_NOTICE_PREFIX
-						),
-					)
-					.await?;
-				}
-			}
+			outbox::deliver_or_defer_pass_notices(
+				store,
+				tx,
+				state,
+				root_thread_id,
+				queue_name,
+				cancelled_id,
+				pass.notices,
+			)
+			.await?;
 			if wave_done && seen_waves.insert(item.wave.clone()) && !root_thread_id.is_nil() {
 				store
 					.event(
@@ -4117,7 +4110,7 @@ pub(crate) async fn request_missing_pass(
 	run: &Run,
 ) -> Result<bool> {
 	let Some(item_root) = work_queue_signals::queue_item_root(tx, run.task_id).await? else {
-		return Ok(false);
+		return expert::request_missing_replies(store, tx, run).await;
 	};
 	let card: Option<Uuid> = native::query_scalar(
 		&Query::select()
@@ -5024,28 +5017,16 @@ async fn settle_in_tx_inner(
 					}
 				}
 				let _ = enqueue_pass_notices(&mut state, &pass.notices, task.id, None, None)?;
-				let q_members = queued_member_ids(&state.runtime);
-				for (index, notice) in pass.notices.into_iter().enumerate() {
-					if notice
-						.recipient
-						.as_deref()
-						.is_some_and(|r| q_members.contains(r))
-					{
-						continue;
-					}
-					teams::deliver_queue_notice(
-						store,
-						tx,
-						&mut state,
-						root_thread_id,
-						notice,
-						format!(
-							"{}queue:{queue_name}:{w_item_id}:{index}",
-							aidash_domain::run_input::TEAM_NOTICE_PREFIX
-						),
-					)
-					.await?;
-				}
+				outbox::deliver_or_defer_pass_notices(
+					store,
+					tx,
+					&mut state,
+					root_thread_id,
+					&queue_name,
+					&w_item_id,
+					pass.notices,
+				)
+				.await?;
 				if seen_waves.insert(manifest.wave.clone()) {
 					store
 						.event(
@@ -5361,61 +5342,16 @@ async fn settle_in_tx_inner(
 				is_back: false,
 			}),
 		)?;
-		let all_q_members = queued_member_ids(&state.runtime);
-		for (index, notice) in notices.into_iter().enumerate() {
-			if let Some(rec) = &notice.recipient
-				&& all_q_members.contains(rec)
-			{
-				continue;
-			}
-			if let Some(exec) = state
-				.runtime
-				.queues
-				.get_mut(&queue_name)
-				.and_then(|q| q.executions.get_mut(&item_id))
-			{
-				exec.push_event(
-					"deliver",
-					None,
-					notice.recipient.clone(),
-					None,
-					None,
-					None,
-					None,
-				);
-			}
-			if let Some(recipient) = notice.recipient.as_deref()
-				&& let Some(receiver) = state
-					.runtime
-					.members
-					.get(recipient)
-					.or_else(|| state.runtime.draining_members.get(recipient))
-					.and_then(|m| m.run)
-			{
-				files::flush(
-					store,
-					tx,
-					&mut state,
-					&queue_name,
-					&item_id,
-					recipient,
-					receiver,
-				)
-				.await?;
-			}
-			teams::deliver_queue_notice(
-				store,
-				tx,
-				&mut state,
-				root_thread_id,
-				notice,
-				format!(
-					"{}queue:{queue_name}:{item_id}:{index}",
-					aidash_domain::run_input::TEAM_NOTICE_PREFIX
-				),
-			)
-			.await?;
-		}
+		outbox::deliver_or_defer_item_notices(
+			store,
+			tx,
+			&mut state,
+			root_thread_id,
+			&queue_name,
+			&item_id,
+			notices,
+		)
+		.await?;
 	}
 
 	if let Some(manifest) = &decision.wave_completed {
@@ -5509,28 +5445,16 @@ async fn settle_in_tx_inner(
 				}
 			}
 			let _ = enqueue_pass_notices(&mut state, &pass.notices, task.id, None, None)?;
-			let q_members = queued_member_ids(&state.runtime);
-			for (index, notice) in pass.notices.into_iter().enumerate() {
-				if notice
-					.recipient
-					.as_deref()
-					.is_some_and(|r| q_members.contains(r))
-				{
-					continue;
-				}
-				teams::deliver_queue_notice(
-					store,
-					tx,
-					&mut state,
-					root_thread_id,
-					notice,
-					format!(
-						"{}queue:{queue_name}:{item_id}:{index}",
-						aidash_domain::run_input::TEAM_NOTICE_PREFIX
-					),
-				)
-				.await?;
-			}
+			outbox::deliver_or_defer_pass_notices(
+				store,
+				tx,
+				&mut state,
+				root_thread_id,
+				&queue_name,
+				&item_id,
+				pass.notices,
+			)
+			.await?;
 		} else {
 			state.runtime.work.drop_bound_item(&item_id);
 			deliver_manifest_in(store, tx, &state, waiter.as_deref(), manifest).await?;
@@ -5947,6 +5871,8 @@ async fn subnode_pass_once(
 		let Some(mut state) = super::saved(&mut access, root_thread_id).await? else {
 			return Ok(BTreeMap::new());
 		};
+		let outbox_changed =
+			outbox::reconcile(&mut access, &f.store, root_thread_id, &mut state).await?;
 		if let Some(now) = evaluate_at {
 			deliveries::recheck(&mut access, f, scope, &mut state).await?;
 			let tenant = access.identity.tenant.clone();
@@ -5993,7 +5919,8 @@ async fn subnode_pass_once(
 			)
 			.await?;
 		}
-		if !state.runtime.queues.is_empty() {
+		if outbox_changed || !state.runtime.queues.is_empty() {
+			expert::recheck(&mut access, f, &mut state, root_thread_id).await?;
 			persist_state_in_tx(&mut **access.tx, root_thread_id, &mut state).await?;
 		}
 		prepare_node_deliveries(&mut access, f, &creator_run, root_thread_id, &mut state).await
@@ -6126,6 +6053,7 @@ pub(crate) async fn evaluation_pass_at(f: &Federation, now: DateTime<Utc>) -> Re
 	use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 	const PAGE: u64 = 64;
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::WorkQueueEvaluation);
+	let mut seen_cards = std::collections::HashSet::new();
 	let mut after: Option<Uuid> = None;
 	loop {
 		let mut query = Query::select();
@@ -6155,6 +6083,7 @@ pub(crate) async fn evaluation_pass_at(f: &Federation, now: DateTime<Utc>) -> Re
 		for row in rows {
 			let id: Uuid = row.try_get("id")?;
 			let tenant: String = row.try_get("tenant")?;
+			seen_cards.insert(id);
 			after = Some(id);
 			match evaluate_card(f, &tenant, id, now).await {
 				Ok(()) => {}
@@ -6169,6 +6098,19 @@ pub(crate) async fn evaluation_pass_at(f: &Federation, now: DateTime<Utc>) -> Re
 			}
 		}
 		if !more {
+			for (id, tenant, sequence) in
+				outbox::legacy_recovery_cards(&f.store, &scope, &seen_cards).await?
+			{
+				match evaluate_card(f, &tenant, id, now).await {
+					Ok(()) => outbox::mark_legacy_checked(id, sequence),
+					Err(error) if error.is_transient_database() => {
+						tracing::debug!(card = %id, %error, "Work Queue legacy recovery skipped this tick");
+					}
+					Err(error) => {
+						tracing::warn!(card = %id, %error, "Work Queue legacy recovery failed");
+					}
+				}
+			}
 			return Ok(());
 		}
 	}
@@ -6241,6 +6183,7 @@ pub(crate) async fn close_queues(
 		item_parent_tasks.extend(closed_items.iter().copied());
 		running_tasks.extend(closed_items);
 		for exec in queue_rt.executions.values_mut() {
+			outbox::clear_on_stop(exec);
 			if !exec.phase.is_terminal() {
 				exec.phase = ItemPhase::Cancelled;
 				exec.last_error = Some(reason.to_owned());
