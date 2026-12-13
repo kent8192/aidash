@@ -908,7 +908,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
-	assert_eq!(head("registry"), ["0123_playbook_draft_tool"]);
+	assert_eq!(head("registry"), ["0124_queue_wave_read"]);
 	assert_eq!(head("identity"), ["0180_cell_generation"]);
 	assert_eq!(head("execution"), ["0293_egress_attachment_deadline"]);
 	assert_eq!(
@@ -7291,6 +7291,7 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0121_playbook_tools"),
 	("registry", "0122_model_image_cap"),
 	("registry", "0123_playbook_draft_tool"),
+	("registry", "0124_queue_wave_read"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
 	("execution", "0204_drive_copy_contract"),
@@ -11202,6 +11203,7 @@ async fn saved_topologies_become_one_task_playbooks(#[future] fresh_database: Mi
 			("registry", "0120_playbooks_state"),
 			("registry", "0121_playbook_tools"),
 			("registry", "0123_playbook_draft_tool"),
+			("registry", "0124_queue_wave_read"),
 			("workspaces", "0097_playbooks"),
 			("workspaces", "0098_duty_playbook_halt"),
 			("workspaces", "0137_merge_webhook_secrets_and_findings"),
@@ -11433,6 +11435,7 @@ async fn playbook_tool_rollback_checks_registered_operations_as_a_scoped_role(
 	for (operation, name) in [
 		("playbook_search", "0121_playbook_tools"),
 		("playbook_draft", "0123_playbook_draft_tool"),
+		("queue_wave_read", "0124_queue_wave_read"),
 	] {
 		let entry = entries
 			.iter()

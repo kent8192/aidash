@@ -1,5 +1,13 @@
 # Aidash native migration history
 
+For #1606, `registry/0124_queue_wave_read` extends the PostgreSQL descriptor
+validator after `registry/0123_playbook_draft_tool`. The registered
+`queue_wave_read` operation uses the Conductor provider and the existing
+task plan read contract. The two recipient operations are intrinsic.
+Reinhardt has no typed operation for PostgreSQL function bodies. The reverse
+migration checks every Tenant and refuses to remove the validator while
+any registered tool uses the operation.
+
 For #1428, `workspaces/0095_drop_unreadable_topologies` sets `threads.topology`
 to NULL where a Work Queue lacks `completion_criteria`, which #1403 made
 required. Those documents no longer read, and the Work Queue evaluation failed

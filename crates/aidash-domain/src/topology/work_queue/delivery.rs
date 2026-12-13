@@ -52,6 +52,7 @@ pub enum DecisionState {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[schemars(rename = "DeliveryReason")]
 pub enum Reason {
 	UnconfirmedReply,
 	Access,

@@ -68825,6 +68825,24 @@
     "responses": {
       "200": {
         "definitions": {
+          "AcceptanceRequirement": {
+            "additionalProperties": false,
+            "properties": {
+              "recipients": {
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1,
+                "type": "array"
+              },
+              "require_evidence": {
+                "default": false,
+                "type": "boolean"
+              }
+            },
+            "required": ["recipients", "require_evidence"],
+            "type": "object"
+          },
           "AcpItemMetadata": {
             "description": "ACP-specific provenance retained in the aggregated Work Queue manifest (#1321's ACP delegation ADR + ADR 0193).",
             "properties": {
@@ -68933,6 +68951,52 @@
               }
             ]
           },
+          "DecisionState": {
+            "enum": ["undecided", "on_hold", "accepted", "rejected"],
+            "type": "string"
+          },
+          "DeliveryReason": {
+            "enum": [
+              "unconfirmed_reply",
+              "access",
+              "missing_output",
+              "mismatch",
+              "human_review",
+              "other"
+            ],
+            "type": "string"
+          },
+          "DeliveryView": {
+            "description": "Safe to use for Graph View after checking the viewer's current access.\nThe reference, operation keys, raw request addresses and free text stay private.",
+            "properties": {
+              "evidence": {
+                "$ref": "#/components/schemas/EvidenceStatus"
+              },
+              "reason": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DeliveryReason"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "recipient": {
+                "type": "string"
+              },
+              "state": {
+                "$ref": "#/components/schemas/DecisionState"
+              },
+              "version": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": ["recipient", "state", "version", "evidence"],
+            "type": "object"
+          },
           "Departure": {
             "additionalProperties": false,
             "description": "One place where the Task Plan departs from a Playbook.",
@@ -68986,6 +69050,10 @@
             },
             "required": ["id", "version"],
             "type": "object"
+          },
+          "EvidenceStatus": {
+            "enum": ["verified", "absent", "unverifiable"],
+            "type": "string"
           },
           "FileDigest": {
             "properties": {
@@ -69075,6 +69143,17 @@
           "LoadBalancing": {
             "additionalProperties": false,
             "properties": {
+              "acceptance": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/AcceptanceRequirement"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "A downstream Goal condition evaluated after judgment and Fold."
+              },
               "completion_criteria": {
                 "description": "What done means for an item of this queue; an item's own\n`completion_criteria` overrides it (#1403).",
                 "maxLength": 500,
@@ -69145,6 +69224,12 @@
               "child_task_id": {
                 "format": "uuid",
                 "type": ["string", "null"]
+              },
+              "deliveries": {
+                "items": {
+                  "$ref": "#/components/schemas/DeliveryView"
+                },
+                "type": "array"
               },
               "error": {
                 "type": ["string", "null"]
@@ -70147,6 +70232,24 @@
     "responses": {
       "200": {
         "definitions": {
+          "AcceptanceRequirement": {
+            "additionalProperties": false,
+            "properties": {
+              "recipients": {
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1,
+                "type": "array"
+              },
+              "require_evidence": {
+                "default": false,
+                "type": "boolean"
+              }
+            },
+            "required": ["recipients", "require_evidence"],
+            "type": "object"
+          },
           "AcpItemMetadata": {
             "description": "ACP-specific provenance retained in the aggregated Work Queue manifest (#1321's ACP delegation ADR + ADR 0193).",
             "properties": {
@@ -70255,6 +70358,52 @@
               }
             ]
           },
+          "DecisionState": {
+            "enum": ["undecided", "on_hold", "accepted", "rejected"],
+            "type": "string"
+          },
+          "DeliveryReason": {
+            "enum": [
+              "unconfirmed_reply",
+              "access",
+              "missing_output",
+              "mismatch",
+              "human_review",
+              "other"
+            ],
+            "type": "string"
+          },
+          "DeliveryView": {
+            "description": "Safe to use for Graph View after checking the viewer's current access.\nThe reference, operation keys, raw request addresses and free text stay private.",
+            "properties": {
+              "evidence": {
+                "$ref": "#/components/schemas/EvidenceStatus"
+              },
+              "reason": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DeliveryReason"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "recipient": {
+                "type": "string"
+              },
+              "state": {
+                "$ref": "#/components/schemas/DecisionState"
+              },
+              "version": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": ["recipient", "state", "version", "evidence"],
+            "type": "object"
+          },
           "Departure": {
             "additionalProperties": false,
             "description": "One place where the Task Plan departs from a Playbook.",
@@ -70308,6 +70457,10 @@
             },
             "required": ["id", "version"],
             "type": "object"
+          },
+          "EvidenceStatus": {
+            "enum": ["verified", "absent", "unverifiable"],
+            "type": "string"
           },
           "FileDigest": {
             "properties": {
@@ -70419,6 +70572,17 @@
           "LoadBalancing": {
             "additionalProperties": false,
             "properties": {
+              "acceptance": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/AcceptanceRequirement"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "A downstream Goal condition evaluated after judgment and Fold."
+              },
               "completion_criteria": {
                 "description": "What done means for an item of this queue; an item's own\n`completion_criteria` overrides it (#1403).",
                 "maxLength": 500,
@@ -70489,6 +70653,12 @@
               "child_task_id": {
                 "format": "uuid",
                 "type": ["string", "null"]
+              },
+              "deliveries": {
+                "items": {
+                  "$ref": "#/components/schemas/DeliveryView"
+                },
+                "type": "array"
               },
               "error": {
                 "type": ["string", "null"]
