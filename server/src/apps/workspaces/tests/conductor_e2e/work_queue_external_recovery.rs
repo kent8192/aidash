@@ -110,6 +110,12 @@ fn summary_reply(body: &Value) -> Option<Value> {
 		// Several queue notices can fill a page of Run inputs. The harness
 		// then withholds task tools until it has a cumulative summary. These
 		// fixtures only deliver team results on that path.
+		// A Goal judge sees prior catch-up instructions in the transcript,
+		// but its own request has no tools and must return a verdict.
+		let tools = tool_names(body);
+		if tools.is_empty() || tools.iter().any(|name| name == "goal_propose") {
+			return None;
+		}
 		return user_text_leaves(body)
 			.iter()
 			.any(|text| text.starts_with("Run-message catch-up:"))
