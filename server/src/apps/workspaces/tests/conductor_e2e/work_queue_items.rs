@@ -1805,6 +1805,12 @@ async fn participant_retry_retains_reader_work_after_reviewer_failure(
 	assert!(retry_ops.contains(&"retry"), "{retry_ops:?}");
 	{
 		let guard = shared.lock().unwrap();
+		let prompts = &guard.seen_prompts[&("reviewer".into(), Some("retry-part".into()))];
+		assert_eq!(prompts.len(), 2);
+		assert!(!prompts[0].contains("Replacement Participant:"));
+		assert!(prompts[1].contains("Replacement Participant:"));
+		assert!(prompts[1].contains("Retry attempt 2"));
+		assert!(prompts[1].contains("permitted reads"));
 		assert_eq!(
 			guard.calls[&("reader".into(), Some("retry-part".into()))],
 			2,
