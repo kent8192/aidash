@@ -100,6 +100,7 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		contracts.path(document, view::remove, &["Uuid", "Uuid"])?;
 		contracts.response::<_, DeletedView>(document, view::remove, 200, json)?;
 		contracts.path(document, view::events, &["Uuid"])?;
+		contracts.query::<_, super::duties::DutyEventsQuery>(document, view::events)?;
 		contracts.response::<_, Vec<DutyEvent>>(document, view::events, 200, json)?;
 		contracts.path(document, view::redeliver, &["Uuid", "Uuid"])?;
 		contracts.response::<_, DutyEvent>(document, view::redeliver, 200, json)?;

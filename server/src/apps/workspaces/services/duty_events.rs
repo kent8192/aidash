@@ -119,7 +119,7 @@ pub(crate) enum Operation {
 	List(Uuid),
 	Delete(Uuid, Uuid),
 	ReplaceSecret(Uuid, Uuid),
-	Events(Uuid),
+	Events(Uuid, Option<i64>),
 	Redeliver(Uuid, Uuid),
 }
 
@@ -264,12 +264,13 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 					.await?;
 				Ok(json!({"deleted": trigger}))
 			}
-			Operation::Events(id) => {
+			Operation::Events(id, before_seq) => {
 				let detail = app::detail(&mut scope, id).await?;
 				let mut events = repository::events(
 					&mut *scope.access.tx,
 					&tenant,
 					detail.duty.id,
+					before_seq,
 					EVENT_HISTORY,
 				)
 				.await?;
@@ -307,6 +308,23 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 				) {
 					return Err(Error::Invalid(
 						"a pending or routing event cannot be redelivered".into(),
+					));
+				}
+				if source_event.chain_depth > events::MAX_CHAIN_DEPTH {
+					return Err(Error::Invalid(
+						"an event exceeding maximum chain depth cannot be redelivered".into(),
+					));
+				}
+				if source_event.outcome == EventOutcome::Skipped
+					&& source_event.payload.is_null()
+					&& source_event
+						.reason
+						.as_deref()
+						.is_some_and(|reason| reason.starts_with("STORAGE_QUOTA"))
+				{
+					return Err(Error::Invalid(
+						"a quota-skipped event whose payload was discarded cannot be redelivered"
+							.into(),
 					));
 				}
 				let new_id = Uuid::now_v7();
@@ -1468,6 +1486,12 @@ async fn advance_head_event(
 		else {
 			return Ok(HeadStep::Continue);
 		};
+		if event.chain_depth > events::MAX_CHAIN_DEPTH {
+			event.outcome = EventOutcome::Skipped;
+			event.reason = Some(aidash_domain::duties::skip::CHAIN_TOO_DEEP.into());
+			repository::update_event(lease.tx(), tenant, &event, None).await?;
+			return Ok(HeadStep::ProcessedContinue);
+		}
 		let Some((kind, while_busy)) = resolve_trigger(lease.tx(), tenant, &duty, &event).await?
 		else {
 			event.outcome = EventOutcome::Skipped;

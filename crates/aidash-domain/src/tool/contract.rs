@@ -1034,9 +1034,10 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			behavior.tool_call_approval = true;
 			contract.disclosure = DisclosureBoundary::External;
 		}
-		// Topic and delayed events stay inside the Tenant (#1656).
+		// Delayed emit and cancellation cannot replay safely against firing,
+		// replacement, or cancellation on the same `(node, topic, key)`.
 		"event_emit" | "event_cancel" => {
-			behavior.effect = ToolEffect::Idempotent;
+			behavior.effect = ToolEffect::Unsafe;
 		}
 		_ => return None,
 	}

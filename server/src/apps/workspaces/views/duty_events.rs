@@ -3,11 +3,11 @@ use super::super::services::duty_events::{
 	Operation, execute, receive, receive_from_node, sender_retries,
 };
 use crate::apps::identity::services::http_auth::InboundCall;
-use crate::apps::workspaces::serializers::duties::NodeEventInput;
+use crate::apps::workspaces::serializers::duties::{DutyEventsQuery, NodeEventInput};
 use crate::{authorization::identity::Actor, federation::Federation, http::json::Json};
 use aidash_domain::duties::events::CreateTrigger;
 use reinhardt::http::ViewResult;
-use reinhardt::{Path, Request, Response, StatusCode, delete, get, post};
+use reinhardt::{Path, Query, Request, Response, StatusCode, delete, get, post};
 use uuid::Uuid;
 
 #[get(
@@ -69,8 +69,9 @@ pub async fn events(
 	#[inject] runtime: Federation,
 	#[inject] actor: Actor,
 	Path(id): Path<Uuid>,
+	Query(query): Query<DutyEventsQuery>,
 ) -> ViewResult<Response> {
-	crate::http::json(execute(&runtime, actor, Operation::Events(id)).await)
+	crate::http::json(execute(&runtime, actor, Operation::Events(id, query.before_seq)).await)
 }
 
 #[post(

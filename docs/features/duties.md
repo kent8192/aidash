@@ -362,12 +362,15 @@ none.
 
 `event_emit` and `event_cancel` (under `core.duties@1`, bound explicitly like
 `duty_notify`) emit durable `topic` or `delayed` events inside the Tenant after
-verifying `node.use` on the target Node (#1656). Calls are idempotent per
-`(run_id, key)`, preserve originating Duty causality and hop depth across
-`task_delegate` and Conductor team delegation, ignore the Duty's own events
-unless opted in on a `topic` trigger (`allow_own_events`), and stops self-loops
-and chains at depth 8 (eight hops run; the ninth event is recorded as skipped
-with the reason "chain too deep").
+verifying `node.use` on the target Node (#1656). Calls keep `replay_safe = false`
+(`ToolEffect::Unsafe`) so interrupted uncompleted calls pause as `UNCERTAIN`
+rather than overwriting, resurrecting, or cancelling a newer delayed timer (completed
+calls keep their cached tool result, and immediate deliveries still deduplicate
+by `event_id` per subscriber). Calls preserve originating Duty causality and hop
+depth across `task_delegate` and Conductor team delegation, ignore the Duty's own
+events unless opted in on a `topic` trigger (`allow_own_events`), and stop
+self-loops and chains at depth 8 (eight hops run; the ninth event is recorded as
+skipped with the reason "chain too deep").
 
 ## Duties and other Nodes
 

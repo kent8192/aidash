@@ -246,6 +246,14 @@ pub(crate) struct DutyListQuery {
 	pub scope: ListScope,
 }
 
+/// Optional sequence cursor for paging older Duty events (#1656).
+#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DutyEventsQuery {
+	#[serde(default)]
+	pub before_seq: Option<i64>,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SuccessorInput {

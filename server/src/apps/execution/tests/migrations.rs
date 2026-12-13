@@ -11511,6 +11511,9 @@ async fn playbook_tool_rollback_checks_registered_operations_as_a_scoped_role(
 async fn durable_event_intake_migrates_populated_pending_and_reverses(
 	#[future] fresh_database: MigrationFixture,
 ) {
+	use reinhardt::db::orm::{QueryRow, execution::convert_values};
+	use reinhardt::query::{ExprTrait, IntoValue};
+
 	let fixture = fresh_database.await;
 	fixture
 		.migrate_excluding(&[
@@ -11520,115 +11523,371 @@ async fn durable_event_intake_migrates_populated_pending_and_reverses(
 		.await;
 	let pool = fixture.connection.clone().into_postgres().unwrap();
 
-	for tenant in ["intake-a", "intake-b"] {
+	struct SeededTenant {
+		tenant: &'static str,
+		target_duty: Uuid,
+		webhook_trigger: Uuid,
+		completed_trigger: Uuid,
+		legacy_id: Uuid,
+		watcher_pending_id: Uuid,
+		completion_pending_id: Uuid,
+		watcher_at: chrono::DateTime<chrono::Utc>,
+		completion_at: chrono::DateTime<chrono::Utc>,
+	}
+
+	let base = chrono::Utc::now();
+	let mut seeded = Vec::new();
+	for (offset_secs, tenant) in [(0_i64, "intake-a"), (1_i64, "intake-b")] {
 		fixture.tenant_root(tenant).await;
 		let scratch = fixture.scratch_space(tenant).await;
+		let node = aidash_domain::nodes::NodeName::derived(tenant).to_string();
+		let now = base + chrono::TimeDelta::seconds(offset_secs * 20);
 		let thread_id = Uuid::now_v7();
 		let source_duty = Uuid::now_v7();
 		let target_duty = Uuid::now_v7();
 		let webhook_trigger = Uuid::now_v7();
 		let completed_trigger = Uuid::now_v7();
+		let legacy_id = Uuid::now_v7();
+		let watcher_pending_id = Uuid::now_v7();
+		let completion_pending_id = Uuid::now_v7();
+		let legacy_at = now - chrono::TimeDelta::seconds(10);
+		let watcher_at = now - chrono::TimeDelta::seconds(5);
+		let completion_at = now - chrono::TimeDelta::seconds(2);
+
 		let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
 			.await
 			.unwrap();
-		sqlx::query(
-			"INSERT INTO threads (id, tenant, node, title, scratch_space, created_by, revision, scratch_wipe_requested, conducted, node_readable) \
-			 VALUES ($1, $2, $3, 'Duty thread', $4, 'alice', 0, false, false, false)",
-		)
-		.bind(thread_id)
-		.bind(tenant)
-		.bind(aidash_domain::nodes::NodeName::derived(tenant).to_string())
-		.bind(scratch)
-		.execute(&mut *tx)
-		.await
-		.unwrap();
-		for (duty_id, name) in [(source_duty, "Source"), (target_duty, "Target")] {
-			sqlx::query(
-				"INSERT INTO duties (id, tenant, thread_id, origin_thread_id, requester, title, mission, procedure, max_lateness_seconds, pause_after_failures, anchor, consecutive_failures, revision, created_at, updated_at) \
-				 VALUES ($1, $2, $3, $3, 'alice', $4, 'Do work', '', 3600, 3, now(), 0, 0, now(), now())",
+		let (sql, args) = Query::insert()
+			.into_table(Alias::new("threads"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"node",
+					"scratch_space_id",
+					"title",
+					"created_by",
+					"created_at",
+					"revision",
+				]
+				.map(Alias::new),
 			)
-			.bind(duty_id)
-			.bind(tenant)
-			.bind(thread_id)
-			.bind(name)
-			.execute(&mut *tx)
-			.await
-			.unwrap();
+			.values_panic([
+				IntoValue::into_value(thread_id),
+				IntoValue::into_value(tenant),
+				IntoValue::into_value(node.as_str()),
+				IntoValue::into_value(scratch),
+				IntoValue::into_value("Duty thread"),
+				IntoValue::into_value("alice"),
+				IntoValue::into_value(now),
+				IntoValue::into_value(0_i64),
+			])
+			.build(PostgresQueryBuilder);
+		tx.execute(&sql, convert_values(args)).await.unwrap();
+
+		for (duty_id, name) in [(source_duty, "Source"), (target_duty, "Target")] {
+			let (sql, args) = Query::insert()
+				.into_table(Alias::new("duties"))
+				.columns(
+					[
+						"id",
+						"tenant",
+						"thread_id",
+						"origin_thread_id",
+						"requester",
+						"credential_id",
+						"title",
+						"mission",
+						"procedure",
+						"agent_id",
+						"agent_version",
+						"max_lateness_seconds",
+						"pause_after_failures",
+						"anchor",
+						"consecutive_failures",
+						"revision",
+						"created_at",
+						"updated_at",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					IntoValue::into_value(duty_id),
+					IntoValue::into_value(tenant),
+					IntoValue::into_value(thread_id),
+					IntoValue::into_value(Some(thread_id)),
+					IntoValue::into_value("alice"),
+					IntoValue::into_value(Uuid::now_v7()),
+					IntoValue::into_value(name),
+					IntoValue::into_value("Do work"),
+					IntoValue::into_value(""),
+					IntoValue::into_value(Some("reporter")),
+					IntoValue::into_value(Some("1.0.0")),
+					IntoValue::into_value(3600_i64),
+					IntoValue::into_value(3_i32),
+					IntoValue::into_value(now),
+					IntoValue::into_value(0_i32),
+					IntoValue::into_value(0_i64),
+					IntoValue::into_value(now),
+					IntoValue::into_value(now),
+				])
+				.build(PostgresQueryBuilder);
+			tx.execute(&sql, convert_values(args)).await.unwrap();
 		}
-		sqlx::query(
-			"INSERT INTO duty_triggers (id, tenant, thread_id, duty_id, kind, source_duty_id, created_at, created_by) \
-			 VALUES ($1, $2, $3, $4, 'webhook', NULL, now(), 'alice'), ($5, $2, $3, $4, 'duty_completed', $6, now(), 'alice')",
-		)
-		.bind(webhook_trigger)
-		.bind(tenant)
-		.bind(thread_id)
-		.bind(target_duty)
-		.bind(completed_trigger)
-		.bind(source_duty)
-		.execute(&mut *tx)
-		.await
-		.unwrap();
-		sqlx::query(
-			"INSERT INTO duty_events (id, tenant, thread_id, duty_id, trigger_id, received_at, payload, outcome) \
-			 VALUES ($1, $2, $3, $4, $5, now() - interval '10 seconds', '{\"legacy\":true}'::jsonb, 'started')",
-		)
-		.bind(Uuid::now_v7())
-		.bind(tenant)
-		.bind(thread_id)
-		.bind(target_duty)
-		.bind(webhook_trigger)
-		.execute(&mut *tx)
-		.await
-		.unwrap();
-		sqlx::query(
-			"INSERT INTO duty_pending_events (id, tenant, duty_id, trigger_id, received_at, payload) \
-			 VALUES ($1, $2, $3, NULL, now() - interval '5 seconds', '{\"watch\":1}'::jsonb), \
-			        ($4, $2, $3, $5, now() - interval '2 seconds', '{\"done\":1}'::jsonb)",
-		)
-		.bind(Uuid::now_v7())
-		.bind(tenant)
-		.bind(target_duty)
-		.bind(Uuid::now_v7())
-		.bind(completed_trigger)
-		.execute(&mut *tx)
-		.await
-		.unwrap();
+
+		for (trig_id, kind, source_id) in [
+			(webhook_trigger, "webhook", None),
+			(completed_trigger, "duty_completed", Some(source_duty)),
+		] {
+			let (sql, args) = Query::insert()
+				.into_table(Alias::new("duty_triggers"))
+				.columns(
+					[
+						"id",
+						"tenant",
+						"thread_id",
+						"duty_id",
+						"kind",
+						"source_duty_id",
+						"created_at",
+						"created_by",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					IntoValue::into_value(trig_id),
+					IntoValue::into_value(tenant),
+					IntoValue::into_value(thread_id),
+					IntoValue::into_value(target_duty),
+					IntoValue::into_value(kind),
+					IntoValue::into_value(source_id),
+					IntoValue::into_value(now),
+					IntoValue::into_value("alice"),
+				])
+				.build(PostgresQueryBuilder);
+			tx.execute(&sql, convert_values(args)).await.unwrap();
+		}
+
+		let (sql, args) = Query::insert()
+			.into_table(Alias::new("duty_events"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"thread_id",
+					"duty_id",
+					"trigger_id",
+					"received_at",
+					"payload",
+					"outcome",
+				]
+				.map(Alias::new),
+			)
+			.values_panic([
+				IntoValue::into_value(legacy_id),
+				IntoValue::into_value(tenant),
+				IntoValue::into_value(thread_id),
+				IntoValue::into_value(target_duty),
+				IntoValue::into_value(webhook_trigger),
+				IntoValue::into_value(legacy_at),
+				IntoValue::into_value(json!({"legacy": true})),
+				IntoValue::into_value("started"),
+			])
+			.build(PostgresQueryBuilder);
+		tx.execute(&sql, convert_values(args)).await.unwrap();
+
+		for (ev_id, trig_id, received_at, payload) in [
+			(watcher_pending_id, None, watcher_at, json!({"watch": 1})),
+			(
+				completion_pending_id,
+				Some(completed_trigger),
+				completion_at,
+				json!({"done": 1}),
+			),
+		] {
+			let (sql, args) = Query::insert()
+				.into_table(Alias::new("duty_pending_events"))
+				.columns(
+					[
+						"id",
+						"tenant",
+						"duty_id",
+						"trigger_id",
+						"received_at",
+						"payload",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					IntoValue::into_value(ev_id),
+					IntoValue::into_value(tenant),
+					IntoValue::into_value(target_duty),
+					IntoValue::into_value(trig_id),
+					IntoValue::into_value(received_at),
+					IntoValue::into_value(payload),
+				])
+				.build(PostgresQueryBuilder);
+			tx.execute(&sql, convert_values(args)).await.unwrap();
+		}
 		tx.commit().await.unwrap();
+
+		seeded.push(SeededTenant {
+			tenant,
+			target_duty,
+			webhook_trigger,
+			completed_trigger,
+			legacy_id,
+			watcher_pending_id,
+			completion_pending_id,
+			watcher_at,
+			completion_at,
+		});
 	}
 
-	// Upgrade through 0139 + 0140.
+	// Upgrade through 0139 + 0140 and verify per-Tenant rows, sources, JSON, and chronology under Deployment Scope.
 	fixture.migrate_excluding(&[]).await;
-	let count: i64 = sqlx::query_scalar(
-		"SELECT COUNT(*) FROM duty_events WHERE tenant IN ('intake-a', 'intake-b') AND outcome = 'pending'",
-	)
-	.fetch_one(&pool)
-	.await
-	.unwrap();
-	assert_eq!(
-		count, 4,
-		"two Watcher + two completion rows across two Tenants"
-	);
+	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	let mut prev_seq = 0_i64;
+	for s in &seeded {
+		let (sql, args) = Query::select()
+			.columns(["id", "trigger_id", "seq", "source", "outcome", "payload"].map(Alias::new))
+			.from(Alias::new("duty_events"))
+			.and_where(Expr::col("tenant").eq(s.tenant))
+			.order_by(Alias::new("seq"), reinhardt::query::Order::Asc)
+			.build(PostgresQueryBuilder);
+		let rows: Vec<_> = tx
+			.fetch_all(&sql, convert_values(args))
+			.await
+			.unwrap()
+			.into_iter()
+			.map(|r| QueryRow::from_backend_row(r).data)
+			.collect();
+		assert_eq!(rows.len(), 3, "expected 3 events for {}", s.tenant);
+		let seq0 = rows[0]["seq"].as_i64().unwrap();
+		let seq1 = rows[1]["seq"].as_i64().unwrap();
+		let seq2 = rows[2]["seq"].as_i64().unwrap();
+		assert!(prev_seq < seq0 && seq0 < seq1 && seq1 < seq2, "{rows:?}");
+		prev_seq = seq2;
 
-	// Rollback 0140 then 0139 and verify duty_pending_events + rows come back.
+		assert_eq!(rows[0]["id"], json!(s.legacy_id));
+		assert_eq!(rows[0]["trigger_id"], json!(s.webhook_trigger));
+		assert_eq!(rows[0]["outcome"], "started");
+		assert_eq!(rows[0]["payload"], json!({"legacy": true}));
+
+		assert_eq!(rows[1]["id"], json!(s.watcher_pending_id));
+		assert_eq!(rows[1]["trigger_id"], json!(s.target_duty));
+		assert_eq!(rows[1]["source"], "watcher");
+		assert_eq!(rows[1]["outcome"], "pending");
+		assert_eq!(rows[1]["payload"], json!({"watch": 1}));
+
+		assert_eq!(rows[2]["id"], json!(s.completion_pending_id));
+		assert_eq!(rows[2]["trigger_id"], json!(s.completed_trigger));
+		assert_eq!(rows[2]["source"], "duty_completed");
+		assert_eq!(rows[2]["outcome"], "pending");
+		assert_eq!(rows[2]["payload"], json!({"done": 1}));
+	}
+	tx.commit().await.unwrap();
+
+	// rollback_migrations iterates `migrations.iter().rev()`, so &[m0139, m0140] reverses 0140 then 0139.
 	let source =
 		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"));
 	let mut executor =
 		reinhardt::db::migrations::DatabaseMigrationExecutor::new(fixture.connection.clone());
-	let m0140 = source
-		.get_migration("workspaces", "0140_durable_event_intake_checks")
-		.await
-		.unwrap();
 	let m0139 = source
 		.get_migration("workspaces", "0139_durable_event_intake")
 		.await
 		.unwrap();
-	executor.rollback_migrations(&[m0140, m0139]).await.unwrap();
+	let m0140 = source
+		.get_migration("workspaces", "0140_durable_event_intake_checks")
+		.await
+		.unwrap();
+	executor.rollback_migrations(&[m0139, m0140]).await.unwrap();
 
-	let restored_pending: i64 = sqlx::query_scalar(
-		"SELECT COUNT(*) FROM duty_pending_events WHERE tenant IN ('intake-a', 'intake-b')",
+	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	for s in &seeded {
+		let (pending_sql, pending_args) = Query::select()
+			.columns(["id", "duty_id", "trigger_id", "received_at", "payload"].map(Alias::new))
+			.from(Alias::new("duty_pending_events"))
+			.and_where(Expr::col("tenant").eq(s.tenant))
+			.order_by(Alias::new("received_at"), reinhardt::query::Order::Asc)
+			.build(PostgresQueryBuilder);
+		let pending_rows: Vec<_> = tx
+			.fetch_all(&pending_sql, convert_values(pending_args))
+			.await
+			.unwrap()
+			.into_iter()
+			.map(|r| QueryRow::from_backend_row(r).data)
+			.collect();
+		assert_eq!(pending_rows.len(), 2, "restored pending for {}", s.tenant);
+		assert_eq!(pending_rows[0]["id"], json!(s.watcher_pending_id));
+		assert_eq!(pending_rows[0]["duty_id"], json!(s.target_duty));
+		assert_eq!(pending_rows[0]["trigger_id"], serde_json::Value::Null);
+		assert_eq!(pending_rows[0]["payload"], json!({"watch": 1}));
+		let restored_watcher_at: chrono::DateTime<chrono::Utc> =
+			serde_json::from_value(pending_rows[0]["received_at"].clone()).unwrap();
+		assert_eq!(
+			restored_watcher_at.timestamp_micros(),
+			s.watcher_at.timestamp_micros()
+		);
+
+		assert_eq!(pending_rows[1]["id"], json!(s.completion_pending_id));
+		assert_eq!(pending_rows[1]["duty_id"], json!(s.target_duty));
+		assert_eq!(pending_rows[1]["trigger_id"], json!(s.completed_trigger));
+		assert_eq!(pending_rows[1]["payload"], json!({"done": 1}));
+		let restored_completion_at: chrono::DateTime<chrono::Utc> =
+			serde_json::from_value(pending_rows[1]["received_at"].clone()).unwrap();
+		assert_eq!(
+			restored_completion_at.timestamp_micros(),
+			s.completion_at.timestamp_micros()
+		);
+
+		let (hist_sql, hist_args) = Query::select()
+			.columns(["id", "outcome", "payload"].map(Alias::new))
+			.from(Alias::new("duty_events"))
+			.and_where(Expr::col("tenant").eq(s.tenant))
+			.build(PostgresQueryBuilder);
+		let hist_rows: Vec<_> = tx
+			.fetch_all(&hist_sql, convert_values(hist_args))
+			.await
+			.unwrap()
+			.into_iter()
+			.map(|r| QueryRow::from_backend_row(r).data)
+			.collect();
+		assert_eq!(hist_rows.len(), 1);
+		assert_eq!(hist_rows[0]["id"], json!(s.legacy_id));
+		assert_eq!(hist_rows[0]["outcome"], "started");
+		assert_eq!(hist_rows[0]["payload"], json!({"legacy": true}));
+	}
+
+	// Verify restored forced RLS and tenant_isolation policy on duty_pending_events.
+	let (rls_sql, rls_args) = Query::select()
+		.columns(["relrowsecurity", "relforcerowsecurity"].map(Alias::new))
+		.from(Alias::new("pg_class"))
+		.and_where(Expr::col("relname").eq("duty_pending_events"))
+		.build(PostgresQueryBuilder);
+	let rls = QueryRow::from_backend_row(
+		tx.fetch_one(&rls_sql, convert_values(rls_args))
+			.await
+			.unwrap(),
 	)
-	.fetch_one(&pool)
-	.await
-	.unwrap();
-	assert_eq!(restored_pending, 4);
+	.data;
+	assert_eq!(rls["relrowsecurity"], json!(true));
+	assert_eq!(rls["relforcerowsecurity"], json!(true));
+
+	let (pol_sql, pol_args) = Query::select()
+		.column(Alias::new("policyname"))
+		.from(Alias::new("pg_policies"))
+		.and_where(Expr::col("tablename").eq("duty_pending_events"))
+		.and_where(Expr::col("policyname").eq("tenant_isolation"))
+		.build(PostgresQueryBuilder);
+	let pol = tx
+		.fetch_all(&pol_sql, convert_values(pol_args))
+		.await
+		.unwrap();
+	assert_eq!(pol.len(), 1, "tenant_isolation policy must be restored");
+	tx.commit().await.unwrap();
 }

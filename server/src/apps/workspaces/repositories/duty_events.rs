@@ -7,15 +7,16 @@ use aidash_domain::duties::events::{
 use chrono::{DateTime, Utc};
 use reinhardt::db::{
 	backends::TransactionExecutor,
-	orm::{Model, execution::convert_values},
+	orm::{Model, QueryRow, execution::convert_values},
 };
 use reinhardt::query::{
 	Alias, Condition, Expr, ExprTrait, Func, IntoValue, LockBehavior, LockType, OnConflict, Order,
-	PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
+	PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::apps::execution::models::subnode_journal::JournalEvent;
 use crate::apps::workspaces::models::{
 	DutyBookingRecord, DutyDelayedEventRecord, DutyEventRecord, DutyTriggerRecord,
 };
@@ -90,6 +91,8 @@ pub(crate) fn payload_bytes(payload: &Value) -> Result<i64> {
 /// `core_quotas.used_bytes + reserved_bytes + SUM(payload_bytes)` across
 /// `duty_events` and `duty_delayed_events` (#1656 Section F). Runs no extra
 /// sum queries when `retained_bytes` is unset and never charges `core_quotas`.
+/// Serializes capped checks per Tenant via `lock_tenant_quota_executor` so
+/// concurrent writers across different Duties cannot both claim the last room.
 /// Returns `Some(STORAGE_QUOTA message)` when exceeded instead of failing if the
 /// caller cannot refuse a sender.
 pub(crate) async fn check_retained_quota(
@@ -109,6 +112,19 @@ pub(crate) async fn check_retained_quota(
 	let Some(limit) = limits.retained_bytes else {
 		return Ok(None);
 	};
+	crate::apps::execution::repositories::capability_objects::lock_tenant_quota_executor(
+		tx, tenant,
+	)
+	.await?;
+	check_retained_quota_locked(tx, tenant, limit, delta_bytes).await
+}
+
+async fn check_retained_quota_locked(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	limit: u64,
+	delta_bytes: i64,
+) -> Result<Option<String>> {
 	let quota: Option<(i64, i64)> = native::query_as(
 		&Query::select()
 			.columns([Alias::new("used_bytes"), Alias::new("reserved_bytes")])
@@ -122,7 +138,10 @@ pub(crate) async fn check_retained_quota(
 	let (used, reserved) = quota.unwrap_or((0, 0));
 	let events_bytes: i64 = native::query_scalar(
 		&Query::select()
-			.expr(Expr::cust("COALESCE(SUM(payload_bytes), 0)::bigint"))
+			.expr(Func::coalesce(vec![
+				Func::sum(Expr::col(Alias::new("payload_bytes"))).cast_as("int8"),
+				Expr::value(0_i64),
+			]))
 			.from(Alias::new("duty_events"))
 			.and_where(Expr::col(Alias::new("tenant")).eq(tenant.to_owned()))
 			.to_string(PostgresQueryBuilder),
@@ -131,7 +150,10 @@ pub(crate) async fn check_retained_quota(
 	.await?;
 	let delayed_bytes: i64 = native::query_scalar(
 		&Query::select()
-			.expr(Expr::cust("COALESCE(SUM(payload_bytes), 0)::bigint"))
+			.expr(Func::coalesce(vec![
+				Func::sum(Expr::col(Alias::new("payload_bytes"))).cast_as("int8"),
+				Expr::value(0_i64),
+			]))
 			.from(Alias::new("duty_delayed_events"))
 			.and_where(Expr::col(Alias::new("tenant")).eq(tenant.to_owned()))
 			.to_string(PostgresQueryBuilder),
@@ -171,17 +193,6 @@ pub(crate) enum StorageCheck {
 	SkipWithQuota,
 	/// Delayed Event firing / internal receipts: no storage check needed here.
 	Unchecked,
-}
-
-async fn next_seq(tx: &mut dyn TransactionExecutor) -> Result<i64> {
-	// QueryBuilder has no typed nextval() expression for a PostgreSQL sequence.
-	native::query_scalar::<i64>(
-		&Query::select()
-			.expr(Expr::cust("nextval('duty_events_seq')::bigint"))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_one(&mut *tx)
-	.await
 }
 
 pub(crate) async fn insert_trigger(
@@ -389,7 +400,6 @@ pub(crate) async fn triggers_on_completion(
 pub(crate) struct TopicSubscriber {
 	pub trigger_id: Uuid,
 	pub duty_id: Uuid,
-	pub thread_id: Uuid,
 	pub allow_own_events: bool,
 }
 
@@ -415,7 +425,6 @@ pub(crate) async fn topic_subscribers(
 		.map(|row| TopicSubscriber {
 			trigger_id: row.id,
 			duty_id: row.duty_id,
-			thread_id: row.thread_id,
 			allow_own_events: row.allow_own_events,
 		})
 		.collect())
@@ -453,16 +462,17 @@ struct ScriptRunCauseRow {
 
 crate::native_record!(ScriptRunCauseRow { duty_id, event_id });
 
-/// Walks Task and conducted Card ancestry from `run_task_id` to find the
-/// originating Duty Task so `task_delegate`, Conductor teams, and sub-threads
-/// preserve loop-guard causality and hop depth (#1656 Section A).
+/// Walks Task, Subnode creator, Subnode journal, and enclosing Card / Task-Plan
+/// Thread ancestry from `run_task_id` to find the originating Duty Task (#1656
+/// Section A). Never guesses from unrelated Conductor executions and fails
+/// closed when Card ancestry is unresolved or ambiguous.
 pub(crate) async fn resolve_cause(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	run_task_id: Uuid,
 ) -> Result<EventCause> {
 	let mut current = run_task_id;
-	for _ in 0..16 {
+	'task_loop: for _ in 0..16 {
 		let row: Option<TaskAncestryRow> = native::query_as(
 			&Query::select()
 				.columns(["parent_id", "started_by_duty", "thread_id"].map(Alias::new))
@@ -476,11 +486,9 @@ pub(crate) async fn resolve_cause(
 		.fetch_optional(&mut *tx)
 		.await?;
 		let Some(task) = row else {
-			return Ok(EventCause {
-				cause_task_id: Some(run_task_id),
-				cause_duty_id: None,
-				chain_depth: 0,
-			});
+			return Err(Error::Invalid(
+				"ambiguous or unresolved event ancestry".into(),
+			));
 		};
 		if let Some(duty_id) = task.started_by_duty {
 			let parent_depth: Option<i32> = native::query_scalar(
@@ -536,47 +544,120 @@ pub(crate) async fn resolve_cause(
 			});
 		}
 		if let Some(parent) = task.parent_id {
+			if parent == current {
+				return Err(Error::Invalid(
+					"ambiguous or unresolved event ancestry".into(),
+				));
+			}
 			current = parent;
 			continue;
 		}
-		let card_parent: Option<Uuid> = native::query_scalar::<Option<Uuid>>(
-			&Query::select()
-				.column(Alias::new("card_thread_id"))
-				.from(Alias::new("threads"))
-				.and_where(Expr::col("tenant").eq(tenant.to_owned()))
-				.and_where(Expr::col("id").eq(Expr::value(task.thread_id)))
-				.limit(1)
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_optional(&mut *tx)
-		.await?
-		.flatten();
-		if let Some(parent_thread) = card_parent {
-			let conductor_task: Option<Uuid> = native::query_scalar(
+		let mut cur_thread = task.thread_id;
+		let mut visited_threads = std::collections::BTreeSet::new();
+		let mut crossed_nested_thread = false;
+		loop {
+			if !visited_threads.insert(cur_thread) {
+				return Err(Error::Invalid(
+					"ambiguous or unresolved event ancestry".into(),
+				));
+			}
+			if visited_threads.len() > 16 {
+				return Err(Error::Invalid(
+					"event ancestry chain is too deep to send events".into(),
+				));
+			}
+			let subnode_creators: Vec<Uuid> = native::query_scalar(
 				&Query::select()
-					.column(Alias::new("task_id"))
-					.from(Alias::new("task_executions"))
+					.column(Alias::new("creator_task_id"))
+					.from(Alias::new("subnodes"))
 					.and_where(Expr::col("tenant").eq(tenant.to_owned()))
-					.and_where(Expr::col("thread_id").eq(Expr::value(parent_thread)))
-					.and_where(Expr::col("agent_id").eq(aidash_domain::tool::conductor::ID))
-					.order_by(Alias::new("created_at"), Order::Asc)
+					.and_where(Expr::col("thread_id").eq(Expr::value(cur_thread)))
+					.limit(2)
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_all(&mut *tx)
+			.await?;
+			if subnode_creators.len() > 1 {
+				return Err(Error::Invalid(
+					"ambiguous or unresolved event ancestry".into(),
+				));
+			}
+			if let Some(&creator_task_id) = subnode_creators.first()
+				&& creator_task_id != current
+			{
+				current = creator_task_id;
+				continue 'task_loop;
+			}
+			if subnode_creators.is_empty() {
+				let journal_rows = JournalEvent::objects()
+					.filter(JournalEvent::field_tenant().eq(tenant.to_owned()))
+					.filter(JournalEvent::field_subnode().eq(cur_thread))
+					.order_by(&["sequence"])
+					.all_with_executor(&mut *tx)
+					.await
+					.map_err(framework)?;
+				let mut creating_conductor = None;
+				for entry in journal_rows {
+					let parsed: aidash_domain::topology::journal::Event =
+						serde_json::from_value(entry.event.0)?;
+					if let aidash_domain::topology::journal::Change::TopologyApplied(applied) =
+						parsed.change
+					{
+						creating_conductor = Some(applied.conductor);
+						break;
+					}
+				}
+				if let Some(run_id) = creating_conductor {
+					let conductor_task: Option<Uuid> = native::query_scalar(
+						&Query::select()
+							.column(Alias::new("task_id"))
+							.from(Alias::new("task_executions"))
+							.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+							.and_where(Expr::col("id").eq(Expr::value(run_id)))
+							.limit(1)
+							.to_string(PostgresQueryBuilder),
+					)
+					.scalar_optional(&mut *tx)
+					.await?;
+					let Some(creator_task_id) = conductor_task else {
+						return Err(Error::Invalid(
+							"ambiguous or unresolved event ancestry".into(),
+						));
+					};
+					if creator_task_id != current {
+						current = creator_task_id;
+						continue 'task_loop;
+					}
+				}
+			}
+			let card_parent: Option<Uuid> = native::query_scalar::<Option<Uuid>>(
+				&Query::select()
+					.column(Alias::new("card_thread_id"))
+					.from(Alias::new("threads"))
+					.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+					.and_where(Expr::col("id").eq(Expr::value(cur_thread)))
 					.limit(1)
 					.to_string(PostgresQueryBuilder),
 			)
 			.scalar_optional(&mut *tx)
-			.await?;
-			if let Some(parent_task) = conductor_task
-				&& parent_task != current
-			{
-				current = parent_task;
+			.await?
+			.flatten();
+			if let Some(next_thread) = card_parent {
+				crossed_nested_thread = true;
+				cur_thread = next_thread;
 				continue;
 			}
+			if crossed_nested_thread {
+				return Err(Error::Invalid(
+					"ambiguous or unresolved event ancestry".into(),
+				));
+			}
+			return Ok(EventCause {
+				cause_task_id: Some(current),
+				cause_duty_id: None,
+				chain_depth: 0,
+			});
 		}
-		return Ok(EventCause {
-			cause_task_id: Some(run_task_id),
-			cause_duty_id: None,
-			chain_depth: 0,
-		});
 	}
 	Err(Error::Invalid(
 		"event ancestry chain is too deep to send events".into(),
@@ -937,23 +1018,41 @@ pub(crate) async fn upsert_delayed_event(
 	now: DateTime<Utc>,
 ) -> Result<()> {
 	let new_bytes = payload_bytes(&payload)?;
-	let existing_bytes: i64 = native::query_scalar::<i64>(
-		&Query::select()
-			.column(Alias::new("payload_bytes"))
-			.from(Alias::new("duty_delayed_events"))
-			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
-			.and_where(Expr::col("node").eq(node.to_owned()))
-			.and_where(Expr::col("topic").eq(topic.to_owned()))
-			.and_where(Expr::col("event_key").eq(event_key.to_owned()))
-			.limit(1)
-			.to_string(PostgresQueryBuilder),
+	let limits = crate::apps::execution::repositories::capacity_limits::effective(
+		tx,
+		tenant,
+		&Default::default(),
 	)
-	.scalar_optional(&mut *tx)
-	.await?
-	.unwrap_or(0);
+	.await?;
+	if limits.retained_bytes.is_some() {
+		crate::apps::execution::repositories::capability_objects::lock_tenant_quota_executor(
+			tx, tenant,
+		)
+		.await?;
+	}
+	let mut existing_query = Query::select();
+	existing_query
+		.column(Alias::new("payload_bytes"))
+		.from(Alias::new("duty_delayed_events"))
+		.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+		.and_where(Expr::col("node").eq(node.to_owned()))
+		.and_where(Expr::col("topic").eq(topic.to_owned()))
+		.and_where(Expr::col("event_key").eq(event_key.to_owned()))
+		.limit(1);
+	if limits.retained_bytes.is_some() {
+		existing_query.lock(LockType::Update);
+	}
+	let existing_bytes: i64 =
+		native::query_scalar::<i64>(&existing_query.to_string(PostgresQueryBuilder))
+			.scalar_optional(&mut *tx)
+			.await?
+			.unwrap_or(0);
 	let delta = new_bytes - existing_bytes;
-	if delta > 0 {
-		enforce_retained_quota(tx, tenant, delta).await?;
+	if let Some(limit) = limits.retained_bytes
+		&& delta > 0
+		&& let Some(reason) = check_retained_quota_locked(tx, tenant, limit, delta).await?
+	{
+		return Err(Error::Conflict(reason));
 	}
 	let id = Uuid::now_v7();
 	let (sql, args) = Query::insert()
@@ -978,20 +1077,20 @@ pub(crate) async fn upsert_delayed_event(
 			.map(Alias::new),
 		)
 		.values_panic([
-			id.into(),
-			tenant.to_owned().into(),
-			node.to_owned().into(),
-			topic.to_owned().into(),
-			event_key.to_owned().into(),
-			event_id.into(),
-			payload.into(),
-			new_bytes.into(),
-			deliver_at.into(),
-			cause.cause_task_id.into(),
-			cause.cause_duty_id.into(),
-			cause.chain_depth.into(),
-			now.into(),
-			now.into(),
+			IntoValue::into_value(id),
+			IntoValue::into_value(tenant.to_owned()),
+			IntoValue::into_value(node.to_owned()),
+			IntoValue::into_value(topic.to_owned()),
+			IntoValue::into_value(event_key.to_owned()),
+			IntoValue::into_value(event_id),
+			IntoValue::into_value(payload),
+			IntoValue::into_value(new_bytes),
+			IntoValue::into_value(deliver_at),
+			IntoValue::into_value(cause.cause_task_id),
+			IntoValue::into_value(cause.cause_duty_id),
+			IntoValue::into_value(cause.chain_depth),
+			IntoValue::into_value(now),
+			IntoValue::into_value(now),
 		])
 		.on_conflict(
 			OnConflict::columns(["tenant", "node", "topic", "event_key"].map(Alias::new))
@@ -1250,45 +1349,74 @@ pub(crate) async fn insert_event(
 		}
 		StorageCheck::Unchecked => {}
 	}
-	let seq = next_seq(tx).await?;
-	let row = DutyEventRecord::build()
-		.id(event.id)
-		.tenant(tenant.to_owned())
-		.thread_id(thread)
-		.duty_id(event.duty_id)
-		.trigger_id(event.trigger_id)
-		.received_at(event.received_at)
-		.seq(seq)
-		.source(event.source.as_str().to_owned())
-		.topic(event.topic.clone())
-		.event_key(event.event_key.clone())
-		.event_id(event.event_id)
-		.cause_task_id(event.cause_task_id)
-		.cause_duty_id(event.cause_duty_id)
-		.chain_depth(event.chain_depth)
-		.redelivered_from(event.redelivered_from)
-		.attempts(event.attempts)
-		.next_retry_at(event.next_retry_at)
-		.payload(reinhardt::db::orm::Json(payload))
-		.payload_bytes(bytes)
-		.payload_visible(event.payload_visible)
-		.outcome(outcome.as_str().to_owned())
-		.reason(reason)
-		.task_id(event.task_id)
-		.run_id(run)
-		.router(
-			event
-				.router
-				.as_ref()
-				.map(|router| serde_json::to_value(router).map(reinhardt::db::orm::Json))
-				.transpose()?,
+	let router_json = event
+		.router
+		.as_ref()
+		.map(serde_json::to_value)
+		.transpose()?;
+	let (sql, args) = Query::insert()
+		.into_table(Alias::new("duty_events"))
+		.columns(
+			[
+				"id",
+				"tenant",
+				"thread_id",
+				"duty_id",
+				"trigger_id",
+				"received_at",
+				"source",
+				"topic",
+				"event_key",
+				"event_id",
+				"cause_task_id",
+				"cause_duty_id",
+				"chain_depth",
+				"redelivered_from",
+				"attempts",
+				"next_retry_at",
+				"payload",
+				"payload_bytes",
+				"payload_visible",
+				"outcome",
+				"reason",
+				"task_id",
+				"run_id",
+				"router",
+			]
+			.map(Alias::new),
 		)
-		.finish();
-	DutyEventRecord::objects()
-		.insert_with_executor(tx, &row)
-		.await
-		.map_err(framework)?;
-	Ok(seq)
+		.values_panic([
+			IntoValue::into_value(event.id),
+			IntoValue::into_value(tenant.to_owned()),
+			IntoValue::into_value(thread),
+			IntoValue::into_value(event.duty_id),
+			IntoValue::into_value(event.trigger_id),
+			IntoValue::into_value(event.received_at),
+			IntoValue::into_value(event.source.as_str().to_owned()),
+			IntoValue::into_value(event.topic.clone()),
+			IntoValue::into_value(event.event_key.clone()),
+			IntoValue::into_value(event.event_id),
+			IntoValue::into_value(event.cause_task_id),
+			IntoValue::into_value(event.cause_duty_id),
+			IntoValue::into_value(event.chain_depth),
+			IntoValue::into_value(event.redelivered_from),
+			IntoValue::into_value(event.attempts),
+			IntoValue::into_value(event.next_retry_at),
+			IntoValue::into_value(payload),
+			IntoValue::into_value(bytes),
+			IntoValue::into_value(event.payload_visible),
+			IntoValue::into_value(outcome.as_str().to_owned()),
+			IntoValue::into_value(reason),
+			IntoValue::into_value(event.task_id),
+			IntoValue::into_value(run),
+			IntoValue::into_value(router_json),
+		])
+		.returning_col(Alias::new("seq"))
+		.build(PostgresQueryBuilder);
+	let inserted = tx.fetch_one(&sql, convert_values(args)).await?;
+	QueryRow::from_backend_row(inserted).data["seq"]
+		.as_i64()
+		.ok_or_else(|| Error::Internal("duty_events insert did not return seq".into()))
 }
 
 /// Updates an existing `duty_events` row under lock after deciding its outcome.
@@ -1343,16 +1471,21 @@ pub(crate) async fn event_by_id(pool: &Pool, tenant: &str, id: Uuid) -> Result<O
 	row.map(event_of).transpose()
 }
 
-/// The latest events of a Duty, newest first.
+/// Events of a Duty, newest first, optionally paged strictly before `before_seq`.
 pub(crate) async fn events(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	duty: Uuid,
+	before_seq: Option<i64>,
 	limit: u32,
 ) -> Result<Vec<DutyEvent>> {
-	DutyEventRecord::objects()
+	let mut query = DutyEventRecord::objects()
 		.filter(DutyEventRecord::field_tenant().eq(tenant.to_owned()))
-		.filter(DutyEventRecord::field_duty_id().eq(duty))
+		.filter(DutyEventRecord::field_duty_id().eq(duty));
+	if let Some(seq) = before_seq {
+		query = query.filter(DutyEventRecord::field_seq().lt(seq));
+	}
+	query
 		.order_by(&["-seq", "-id"])
 		.limit(limit as usize)
 		.all_with_executor(tx)
@@ -1496,7 +1629,10 @@ pub(crate) async fn waking_run(
 	run: Uuid,
 ) -> Result<(Uuid, Uuid)> {
 	let card = Query::select()
-		.expr(Expr::cust("COALESCE(card_thread_id, id)"))
+		.expr(Func::coalesce(vec![
+			Expr::col(Alias::new("card_thread_id")).into(),
+			Expr::col(Alias::new("id")).into(),
+		]))
 		.from(Alias::new("threads"))
 		.and_where(Expr::col("id").eq(Expr::value(thread)))
 		.to_owned();
