@@ -41,11 +41,13 @@ pub(super) fn invocation_schema<'a>(
 	run: &'a aidash_domain::Run,
 ) -> &'a serde_json::Value {
 	use aidash_domain::tool::conductor::{
-		DISCOVERY_VERSION, ID, PLAYBOOK_VERSION, VERSION, uses_playbooks,
+		DISCOVERY_VERSION, ID, PLAYBOOK_VERSION, VERSION, WORK_QUEUE_ITEMS_VERSION, uses_playbooks,
 	};
 	if run.agent_id != ID
-		|| matches!(run.agent_version.as_str(), VERSION | DISCOVERY_VERSION)
-		|| !matches!(tool.name, "goal_propose" | "playbook_read")
+		|| matches!(
+			run.agent_version.as_str(),
+			VERSION | WORK_QUEUE_ITEMS_VERSION | DISCOVERY_VERSION
+		) || !matches!(tool.name, "goal_propose" | "playbook_read")
 	{
 		return &tool.schema;
 	}
@@ -194,6 +196,21 @@ pub(super) fn team_tools() -> impl Iterator<Item = Builtin> {
                 },
                 "final":{"type":"boolean","default":false,"description":"Default false: keep held work to submit additional waves. Set true to relinquish held work atomically on admission while still receiving its manifest."}
             }),vec!["queue"]),
+            "queue_delivery_read"=>("Read the Ask Evidence, decision state, and version for one Work Queue delivery reference. Returns authorized Ask verification status and replies without exposing private transcripts.",json!({
+                "delivery_ref":{"type":"string","format":"uuid","pattern":"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$","description":"UUID delivery_ref from the Work Queue delivery notice."}
+            }),vec!["delivery_ref"]),
+            "queue_delivery_decide"=>("Accept, hold, reject, or correct a decision for one Work Queue delivery guarded by expected_version.",json!({
+                "delivery_ref":{"type":"string","format":"uuid","pattern":"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$","description":"UUID delivery_ref from the Work Queue delivery notice."},
+                "expected_version":{"type":"integer","minimum":0,"description":"Expected current decision version from queue_delivery_read or the prior decision outcome."},
+                "decision":{"type":"string","enum":["accept","hold","reject"],"description":"Decision for this delivery: accept, hold, or reject."},
+                "reason":{"type":"string","enum":["unconfirmed_reply","access","missing_output","mismatch","human_review","other"],"description":"Structured reason for a delivery hold, rejection, or correction."},
+                "explanation":{"type":"string","minLength":1,"maxLength":1024,"description":"Optional recipient explanation (at most 1024 characters). Never copy private exchange text."}
+            }),vec!["delivery_ref","expected_version","decision"]),
+            "queue_wave_read"=>("Inspect delivery states, decisions, and summary counts for one Work Queue wave using the host-generated wave ID. Does not expose raw Ask evidence.",json!({
+                "queue":{"type":"string","pattern":"^[a-z][a-z0-9_-]{0,63}$","description":"Work Queue name."},
+                "wave":{"type":"string","minLength":1,"description":"Host-generated wave ID returned on admission or in the wave manifest."},
+                "recipients":{"type":"array","items":text,"description":"Optional recipient Participant IDs to compute combined acceptance counts for."}
+            }),vec!["queue","wave"]),
             _=>unreachable!()
         };
         if matches!(name, "ask" | "pass" | "work_return" | "write_note") {

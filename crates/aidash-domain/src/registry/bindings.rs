@@ -534,7 +534,10 @@ impl Entry {
 			(conductor::supports_version(&self.version)
 				&& !matches!(
 					self.version.as_str(),
-					conductor::VERSION | conductor::DISCOVERY_VERSION | conductor::REGISTRY_VERSION
+					conductor::VERSION
+						| conductor::WORK_QUEUE_ITEMS_VERSION
+						| conductor::DISCOVERY_VERSION
+						| conductor::REGISTRY_VERSION
 				))
 			.then_some("1.2.0")
 		} else {

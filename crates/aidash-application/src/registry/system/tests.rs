@@ -360,7 +360,7 @@ fn seeding_declares_exposure_builtins_beside_the_unchanged_legacy_set() {
 			+ aidash_domain::tool::configurator::TOOLS.len()
 			// The Workspace tools the Thread tools replace stay declared (#1008).
 			+ aidash_domain::tool::thread_tools::WORKSPACE_TOOLS.len()
-			+ 3
+			+ 4
 	);
 	let specifications = validation.node_specifications();
 	for entry in &entries {
@@ -438,6 +438,8 @@ fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 	let roles = configurator::definitions(NODE).unwrap();
 	let agents = agents::definitions(NODE).unwrap();
 	let conductor = conductor::definitions(NODE).unwrap();
+	let work_queue_items_conductor =
+		conductor::definitions_for_version(NODE, conductor::WORK_QUEUE_ITEMS_VERSION).unwrap();
 	let discovery_conductor =
 		conductor::definitions_for_version(NODE, conductor::DISCOVERY_VERSION).unwrap();
 	let registry_conductor =
@@ -466,6 +468,7 @@ fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 		roles.as_slice(),
 		agents.as_slice(),
 		conductor.as_slice(),
+		work_queue_items_conductor.as_slice(),
 		discovery_conductor.as_slice(),
 		registry_conductor.as_slice(),
 		playbook_conductor.as_slice(),
@@ -583,6 +586,7 @@ fn the_first_playbook_conductor_keeps_its_node_only_topology_schemas() {
 		for (version, expected, agent) in [
 			(conductor::PLAYBOOK_VERSION, "1.1.0", false),
 			(conductor::DISCOVERY_VERSION, "1.2.0", true),
+			(conductor::WORK_QUEUE_ITEMS_VERSION, "1.2.0", true),
 			(conductor::VERSION, "1.2.0", true),
 		] {
 			let conductor = &declarations[&format!("{}@{version}", conductor::ID)];
@@ -630,6 +634,12 @@ fn playbook_versions_are_optional_only_in_the_new_registry_tools() {
 		),
 		(
 			conductor::DISCOVERY_VERSION,
+			"1.1.0",
+			"1.3.0",
+			json!(["id"]),
+		),
+		(
+			conductor::WORK_QUEUE_ITEMS_VERSION,
 			"1.1.0",
 			"1.3.0",
 			json!(["id"]),
@@ -1587,6 +1597,41 @@ fn only_the_incremental_conductor_binds_task_plan_calls() {
 			serde_json::json!(QualifiedRef::builtin(NODE, operation))
 		);
 	}
+}
+
+#[test]
+fn only_the_delivery_conductor_binds_queue_wave_read() {
+	use aidash_domain::registry::bindings::QualifiedRef;
+
+	let validation = DefinitionValidation::new(Arc::new(Contracts));
+	let current = entries(&validation, NODE).unwrap();
+	let entry = current
+		.iter()
+		.find(|entry| entry.id == "aidash.queue_wave_read")
+		.unwrap();
+	assert_eq!(entry.config["provider"], "core.conductor@1");
+	assert_eq!(entry.config["operation"], "queue_wave_read");
+
+	let [_, current_conductor] = conductor::definitions(NODE).unwrap();
+	assert_eq!(
+		current_conductor.config["bindings"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|binding| binding["alias"] == "queue_wave_read")
+			.unwrap()["target"],
+		serde_json::json!(QualifiedRef::builtin(NODE, "queue_wave_read"))
+	);
+
+	let [_, prior_conductor] =
+		conductor::definitions_for_version(NODE, conductor::WORK_QUEUE_ITEMS_VERSION).unwrap();
+	assert!(
+		prior_conductor.config["bindings"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.all(|binding| binding["target"]["id"] != "aidash.queue_wave_read")
+	);
 }
 
 #[tokio::test]

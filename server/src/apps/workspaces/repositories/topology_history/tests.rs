@@ -16,7 +16,7 @@ use aidash_domain::{
 	nodes::{DeploymentId, NodeName},
 	topology::work_queue::{
 		AcpItemMetadata, FileDigest, ManifestEntry, QueueEvent, QueueItemStatus, QueueParticipant,
-		WorkQueueSummary,
+		WorkQueueSummary, delivery::DeliveryView,
 	},
 };
 use chrono::{Duration, Utc};
@@ -297,6 +297,7 @@ async fn record_queues_writes_safe_deltas_and_replay_reconstructs_with_live_acce
 					request_id: None,
 					reason: None,
 				}],
+				deliveries: vec![],
 				topology: Some(topo_v1.clone()),
 				item_id: "p1".into(),
 				wave: "wave-1".into(),
@@ -313,6 +314,7 @@ async fn record_queues_writes_safe_deltas_and_replay_reconstructs_with_live_acce
 				wait_reason: None,
 				revision: Some(1),
 				participants: vec![],
+				deliveries: vec![],
 				history: vec![],
 				topology: Some(topo_v1.clone()),
 				item_id: "p2".into(),
@@ -415,6 +417,7 @@ async fn record_queues_writes_safe_deltas_and_replay_reconstructs_with_live_acce
 						reason: None,
 					},
 				],
+				deliveries: vec![],
 				topology: Some(topo_v1.clone()),
 				item_id: "p1".into(),
 				wave: "wave-1".into(),
@@ -431,6 +434,7 @@ async fn record_queues_writes_safe_deltas_and_replay_reconstructs_with_live_acce
 				wait_reason: None,
 				revision: Some(2),
 				participants: vec![],
+				deliveries: vec![],
 				history: vec![],
 				topology: Some(topo_v2.clone()),
 				item_id: "p2".into(),
@@ -749,6 +753,7 @@ async fn replay_reconstructs_congestion_holds_private_errors_and_paginates(
 			wait_reason: None,
 			revision: Some(1),
 			participants: vec![],
+			deliveries: vec![],
 			history: vec![],
 			topology: None,
 			item_id: "p1".into(),
@@ -1011,6 +1016,7 @@ async fn replay_withholds_hidden_conductor_run_and_preserves_intermediate_deltas
 			wait_reason: None,
 			revision: Some(1),
 			participants: vec![],
+			deliveries: vec![],
 			history: vec![],
 			topology: Some(topo_v1.clone()),
 			item_id: "p1".into(),
@@ -1074,6 +1080,7 @@ async fn replay_withholds_hidden_conductor_run_and_preserves_intermediate_deltas
 			wait_reason: None,
 			revision: Some(2),
 			participants: vec![],
+			deliveries: vec![],
 			history: vec![QueueEvent {
 				seq: 1,
 				operation: "enqueue".into(),
@@ -1413,6 +1420,7 @@ async fn replay_redacts_all_sensitive_item_data_on_participant_task_or_message_r
 						reason: Some("SECRET_ITEM_SUMMARY".into()),
 					},
 				],
+				deliveries: vec![],
 				topology: None,
 				item_id: "p1".into(),
 				wave: "wave-1".into(),
@@ -1446,6 +1454,7 @@ async fn replay_redacts_all_sensitive_item_data_on_participant_task_or_message_r
 					request_id: Some("req-partial".into()),
 					reason: Some("SECRET_PARTIAL_FAIL".into()),
 				}],
+				deliveries: vec![],
 				topology: None,
 				item_id: "p_partial".into(),
 				wave: "wave-1".into(),
@@ -1685,4 +1694,567 @@ async fn replay_redacts_all_sensitive_item_data_on_participant_task_or_message_r
 	assert_eq!(bob_p1.acp, None);
 	assert_eq!(bob_p1.wait_reason, None);
 	assert!(bob_p1.history.is_empty());
+}
+
+#[rstest]
+#[tokio::test]
+async fn deliveries_capture_decision_only_deltas_and_enforce_current_task_source_and_recipient_checks(
+	#[from(database)] database: DatabaseFuture,
+) {
+	let database = database.await;
+	let tenant = "replay-wq-deliveries";
+	let (tenancy, store, authorization, alice, bob) =
+		setup_store_and_users(&database, tenant).await;
+	let node = NodeName::derived(tenant);
+
+	let mut tx = store.pool.begin(&tenancy).await.unwrap();
+	let (card, root_task) = create_conducted_card(
+		&store,
+		&mut tx,
+		tenant,
+		&node,
+		"Delivery Replay Card",
+		"Coordinate deliveries",
+		"alice",
+	)
+	.await;
+	let t0 = card.created_at - Duration::seconds(10);
+	set_task_created_at(&mut *tx, root_task.id, t0).await;
+
+	let source_dep = create_task(
+		&store,
+		&mut tx,
+		card.id,
+		"source/input",
+		"Source dependency",
+		Some(root_task.id),
+		"alice",
+	)
+	.await;
+	set_task_created_at(&mut *tx, source_dep.id, t0).await;
+
+	let child_1 = store
+		.create_task_in(
+			&mut tx,
+			card.id,
+			&NewTask {
+				task_model: None,
+				title: "ocr/p1".into(),
+				description: "Process p1".into(),
+				goal: None,
+				requirements: json!({}),
+				dependencies: vec![source_dep.id],
+				parent_id: Some(root_task.id),
+			},
+			"alice",
+			None,
+		)
+		.await
+		.unwrap();
+	set_task_created_at(&mut *tx, child_1.id, t0).await;
+
+	let reviewer_1 = create_task(
+		&store,
+		&mut tx,
+		card.id,
+		"reviewer/p1",
+		"Review p1",
+		Some(child_1.id),
+		"alice",
+	)
+	.await;
+	set_task_created_at(&mut *tx, reviewer_1.id, t0).await;
+
+	let translator_task = create_task(
+		&store,
+		&mut tx,
+		card.id,
+		"translator",
+		"Translate results",
+		Some(root_task.id),
+		"alice",
+	)
+	.await;
+	set_task_created_at(&mut *tx, translator_task.id, t0).await;
+	let translator_run_id = Uuid::new_v4();
+	insert_test_run(
+		&mut *tx,
+		translator_run_id,
+		tenant,
+		&store.deployment,
+		translator_task.id,
+		card.id,
+		&node,
+		t0,
+	)
+	.await;
+
+	let collector_task = create_task(
+		&store,
+		&mut tx,
+		card.id,
+		"collector",
+		"Collect results",
+		Some(root_task.id),
+		"alice",
+	)
+	.await;
+	set_task_created_at(&mut *tx, collector_task.id, t0).await;
+	let collector_run_id = Uuid::new_v4();
+	insert_test_run(
+		&mut *tx,
+		collector_run_id,
+		tenant,
+		&store.deployment,
+		collector_task.id,
+		card.id,
+		&node,
+		t0,
+	)
+	.await;
+
+	let completion_msg = MessageRecord::append_completion(
+		&mut *tx,
+		&child_1,
+		"reader",
+		"ocr-p1-done",
+		None,
+		&Completion {
+			message_id: Uuid::new_v4(),
+			text: "SECRET_PAGE_OUTPUT".into(),
+			verdict: None,
+			outcome: Some(TaskOutcome::Done),
+			outcome_reason: None,
+			harness_failure: None,
+			attachments: vec![],
+			deliverable: Deliverable::default(),
+		},
+		&DeploymentCapacity::default(),
+	)
+	.await
+	.unwrap();
+
+	let doc = json!({
+		"participants": [
+			{"id": "feeder", "agent": "feeder@1.0.0", "why": "Submits work"},
+			{"id": "reader", "agent": "reader@1.0.0", "why": "Reads"},
+			{"id": "reviewer", "agent": "reviewer@1.0.0", "why": "Reviews"},
+			{"id": "translator", "agent": "translator@1.0.0", "why": "Translates"},
+			{"id": "collector", "agent": "collector@1.0.0", "why": "Collects"}
+		],
+		"threads": [
+			{
+				"id": "intake",
+				"why": "Feeder enters queue",
+				"participants": ["feeder", "reader"],
+				"writers": ["feeder"],
+				"ask": [],
+				"pass": [["feeder", "reader"]]
+			},
+			{
+				"id": "review",
+				"why": "Reader passes to reviewer",
+				"participants": ["reader", "reviewer"],
+				"writers": ["reader", "reviewer"],
+				"ask": [],
+				"pass": [["reader", "reviewer"]]
+			},
+			{
+				"id": "delivery",
+				"why": "Reviewer passes to downstream recipients",
+				"participants": ["reviewer", "translator", "collector"],
+				"writers": ["reviewer"],
+				"ask": [],
+				"pass": [["reviewer", "translator"], ["reviewer", "collector"]]
+			}
+		],
+		"load_balancing": [
+			{
+				"queue": "ocr",
+				"why": "Isolate OCR pages",
+				"members": ["reader", "reviewer"],
+				"completion_criteria": "Accurate OCR"
+			}
+		],
+		"entry_points": ["feeder"],
+		"exit_points": ["translator", "collector"],
+		"why_entry_exit": "Feeder submits and recipients decide."
+	});
+	crate::apps::execution::models::event_records::append(
+		&mut *tx,
+		Some(card.id),
+		"topology.updated",
+		json!({
+			"revision": 1,
+			"links": {},
+			"reasons": [],
+			"document": doc,
+			"runs": {
+				"translator": translator_run_id,
+				"collector": collector_run_id,
+			}
+		}),
+	)
+	.await
+	.unwrap();
+
+	let d_trans: DeliveryView = serde_json::from_value(json!({
+		"recipient": "translator",
+		"state": "accepted",
+		"version": 1,
+		"evidence": "verified"
+	}))
+	.unwrap();
+	let d_col_undecided: DeliveryView = serde_json::from_value(json!({
+		"recipient": "collector",
+		"state": "undecided",
+		"version": 0,
+		"evidence": "verified"
+	}))
+	.unwrap();
+	let d_col_hold: DeliveryView = serde_json::from_value(json!({
+		"recipient": "collector",
+		"state": "on_hold",
+		"version": 1,
+		"reason": "unconfirmed_reply",
+		"evidence": "verified"
+	}))
+	.unwrap();
+	let d_col_rejected: DeliveryView = serde_json::from_value(json!({
+		"recipient": "collector",
+		"state": "rejected",
+		"version": 2,
+		"reason": "mismatch",
+		"evidence": "verified"
+	}))
+	.unwrap();
+
+	let mut summary = WorkQueueSummary {
+		capacity_waiting: false,
+		queue: "ocr".into(),
+		current_wave: Some("wave-1".into()),
+		total: 1,
+		pending: 0,
+		running: 0,
+		waiting_outage: 0,
+		completed: 1,
+		failed: 0,
+		fold_conflicts: 0,
+		cancelled: 0,
+		current_concurrency: 0,
+		max_concurrency: Some(2),
+		circuit_broken: false,
+		sign_in_hold: None,
+		outage_hold: None,
+		items: vec![ManifestEntry {
+			wave_name: Some("Pages".into()),
+			attempts: 1,
+			wait_reason: None,
+			revision: Some(1),
+			participants: vec![
+				QueueParticipant {
+					id: "reader".into(),
+					task_id: Some(child_1.id),
+					status: "completed".into(),
+					wait_reason: None,
+				},
+				QueueParticipant {
+					id: "reviewer".into(),
+					task_id: Some(reviewer_1.id),
+					status: "completed".into(),
+					wait_reason: None,
+				},
+			],
+			deliveries: vec![d_trans.clone(), d_col_undecided.clone()],
+			history: vec![QueueEvent {
+				seq: 1,
+				operation: "deliver".into(),
+				from: Some("reviewer".into()),
+				to: Some("translator,collector".into()),
+				thread: Some("delivery".into()),
+				round: None,
+				request_id: None,
+				reason: None,
+			}],
+			topology: None,
+			item_id: "p1".into(),
+			wave: "wave-1".into(),
+			status: QueueItemStatus::Completed,
+			output_dir: "/work/queues/ocr/p1/".into(),
+			child_task_id: Some(child_1.id),
+			summary: Some("SECRET_PAGE_OUTPUT".into()),
+			error: None,
+			acp: None,
+		}],
+	};
+
+	record_queues(&mut *tx, card.id, vec![summary.clone()])
+		.await
+		.unwrap();
+
+	// Only delivery decision changes -> must still emit historical delta!
+	summary.items[0].deliveries = vec![d_trans.clone(), d_col_hold.clone()];
+	record_queues(&mut *tx, card.id, vec![summary.clone()])
+		.await
+		.unwrap();
+	// Identical repeat must be skipped.
+	record_queues(&mut *tx, card.id, vec![summary.clone()])
+		.await
+		.unwrap();
+
+	// Correction to rejected -> must emit another historical delta.
+	summary.items[0].deliveries = vec![d_trans.clone(), d_col_rejected.clone()];
+	record_queues(&mut *tx, card.id, vec![summary.clone()])
+		.await
+		.unwrap();
+
+	let stored_events: Vec<Event> = crate::database::query_as(
+		&Query::select()
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new("events"))
+			.and_where(Expr::col("thread_id").eq(Expr::value(card.id)))
+			.and_where(Expr::col("kind").eq(work_queues::QUEUE_EVENT_KIND))
+			.order_by(Alias::new("sequence"), Order::Asc)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(&mut *tx)
+	.await
+	.unwrap();
+	assert_eq!(stored_events.len(), 3);
+	for ev in &stored_events {
+		let raw = ev.data.to_string();
+		assert!(!raw.contains("SECRET_PAGE_OUTPUT"));
+		assert!(!raw.contains("delivery_ref"));
+		assert!(!raw.contains("explanation"));
+	}
+	tx.commit().await.unwrap();
+
+	// Alice sees all historical frames with exact delivery states as of each frame.
+	let mut alice_access = Access::begin(&store, &alice).await.unwrap();
+	let alice_page = history(
+		&mut alice_access,
+		card.id,
+		HistoryQuery {
+			cursor: None,
+			limit: Some(50),
+		},
+	)
+	.await;
+	let alice_page = alice_access.finish(alice_page).await.unwrap();
+	let q_marks: Vec<_> = alice_page
+		.events
+		.iter()
+		.filter(|m| m.kind != "topology_update")
+		.collect();
+	assert_eq!(q_marks.len(), 3);
+	assert_eq!(
+		q_marks[0].snapshot.work_queues[0].items[0].deliveries,
+		vec![d_trans.clone(), d_col_undecided]
+	);
+	assert_eq!(
+		q_marks[1].snapshot.work_queues[0].items[0].deliveries,
+		vec![d_trans.clone(), d_col_hold]
+	);
+	assert_eq!(
+		q_marks[2].snapshot.work_queues[0].items[0].deliveries,
+		vec![d_trans.clone(), d_col_rejected.clone()]
+	);
+
+	// 1. Deny bob access to source_dep (source dependency of child_1): hide ALL deliveries.
+	let hide_source_dep = serde_json::from_value(json!({
+		"tenant": tenant,
+		"subjects": {"alice": {"kind": "user"}, "bob": {"kind": "user"}},
+		"policies": [
+			{
+				"id": "all",
+				"effect": "allow",
+				"subjects": {"any": true},
+				"actions": ["*"],
+				"resources": {"kinds": ["*"]}
+			},
+			{
+				"id": "hide-source-dep",
+				"effect": "deny",
+				"subjects": {"ids": ["bob"]},
+				"actions": ["task.read"],
+				"resources": {"kinds": ["task"], "ids": [source_dep.id.to_string()]}
+			}
+		]
+	}))
+	.unwrap();
+	authorization
+		.replace(tenant, 1, hide_source_dep, "fixture")
+		.await
+		.unwrap();
+
+	let mut bob_access = Access::begin(&store, &bob).await.unwrap();
+	let mut live = [summary.clone()];
+	super::filter_current_queues(&mut bob_access, &mut live)
+		.await
+		.unwrap();
+	assert!(live[0].items[0].deliveries.is_empty());
+	let bob_page = history(
+		&mut bob_access,
+		card.id,
+		HistoryQuery {
+			cursor: None,
+			limit: Some(50),
+		},
+	)
+	.await;
+	let bob_page = bob_access.finish(bob_page).await.unwrap();
+	for mark in bob_page
+		.events
+		.iter()
+		.filter(|m| m.kind != "topology_update")
+	{
+		assert!(mark.snapshot.work_queues[0].items[0].deliveries.is_empty());
+	}
+
+	// 2. Deny bob access to completion_msg: hide ALL deliveries.
+	let hide_completion = serde_json::from_value(json!({
+		"tenant": tenant,
+		"subjects": {"alice": {"kind": "user"}, "bob": {"kind": "user"}},
+		"policies": [
+			{
+				"id": "all",
+				"effect": "allow",
+				"subjects": {"any": true},
+				"actions": ["*"],
+				"resources": {"kinds": ["*"]}
+			},
+			{
+				"id": "hide-completion",
+				"effect": "deny",
+				"subjects": {"ids": ["bob"]},
+				"actions": ["message.read"],
+				"resources": {"kinds": ["message"], "ids": [completion_msg.id.to_string()]}
+			}
+		]
+	}))
+	.unwrap();
+	authorization
+		.replace(tenant, 2, hide_completion, "fixture")
+		.await
+		.unwrap();
+
+	let mut bob_access = Access::begin(&store, &bob).await.unwrap();
+	let mut live = [summary.clone()];
+	super::filter_current_queues(&mut bob_access, &mut live)
+		.await
+		.unwrap();
+	assert!(live[0].items[0].deliveries.is_empty());
+	let bob_page = history(
+		&mut bob_access,
+		card.id,
+		HistoryQuery {
+			cursor: None,
+			limit: Some(50),
+		},
+	)
+	.await;
+	let bob_page = bob_access.finish(bob_page).await.unwrap();
+	assert!(
+		bob_page.events.last().unwrap().snapshot.work_queues[0].items[0]
+			.deliveries
+			.is_empty()
+	);
+
+	// 3. Deny bob access only to recipient `collector`'s Task: hide `collector`, keep `translator`.
+	let hide_collector = serde_json::from_value(json!({
+		"tenant": tenant,
+		"subjects": {"alice": {"kind": "user"}, "bob": {"kind": "user"}},
+		"policies": [
+			{
+				"id": "all",
+				"effect": "allow",
+				"subjects": {"any": true},
+				"actions": ["*"],
+				"resources": {"kinds": ["*"]}
+			},
+			{
+				"id": "hide-collector",
+				"effect": "deny",
+				"subjects": {"ids": ["bob"]},
+				"actions": ["task.read"],
+				"resources": {"kinds": ["task"], "ids": [collector_task.id.to_string()]}
+			}
+		]
+	}))
+	.unwrap();
+	authorization
+		.replace(tenant, 3, hide_collector, "fixture")
+		.await
+		.unwrap();
+
+	let mut bob_access = Access::begin(&store, &bob).await.unwrap();
+	let mut live = [summary.clone()];
+	super::filter_current_queues(&mut bob_access, &mut live)
+		.await
+		.unwrap();
+	assert_eq!(live[0].items[0].deliveries, vec![d_trans.clone()]);
+	let bob_page = history(
+		&mut bob_access,
+		card.id,
+		HistoryQuery {
+			cursor: None,
+			limit: Some(50),
+		},
+	)
+	.await;
+	let bob_page = bob_access.finish(bob_page).await.unwrap();
+	for mark in bob_page
+		.events
+		.iter()
+		.filter(|m| m.kind != "topology_update")
+	{
+		assert_eq!(
+			mark.snapshot.work_queues[0].items[0].deliveries,
+			vec![d_trans.clone()]
+		);
+	}
+
+	// 4. Restore bob's access: current checks expose both deliveries again.
+	let restore_all = serde_json::from_value(json!({
+		"tenant": tenant,
+		"subjects": {"alice": {"kind": "user"}, "bob": {"kind": "user"}},
+		"policies": [
+			{
+				"id": "all",
+				"effect": "allow",
+				"subjects": {"any": true},
+				"actions": ["*"],
+				"resources": {"kinds": ["*"]}
+			}
+		]
+	}))
+	.unwrap();
+	authorization
+		.replace(tenant, 4, restore_all, "fixture")
+		.await
+		.unwrap();
+
+	let mut bob_access = Access::begin(&store, &bob).await.unwrap();
+	let mut live = [summary.clone()];
+	work_queues::filter_current_queues_for_card(&mut bob_access, card.id, &mut live)
+		.await
+		.unwrap();
+	assert_eq!(
+		live[0].items[0].deliveries,
+		vec![d_trans.clone(), d_col_rejected.clone()]
+	);
+	let bob_page = history(
+		&mut bob_access,
+		card.id,
+		HistoryQuery {
+			cursor: None,
+			limit: Some(50),
+		},
+	)
+	.await;
+	let bob_page = bob_access.finish(bob_page).await.unwrap();
+	assert_eq!(
+		bob_page.events.last().unwrap().snapshot.work_queues[0].items[0].deliveries,
+		vec![d_trans, d_col_rejected]
+	);
 }

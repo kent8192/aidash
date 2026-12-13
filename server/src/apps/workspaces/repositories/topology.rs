@@ -681,7 +681,8 @@ pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> 
 			.values()
 			.map(WorkQueueRuntime::summary)
 			.collect();
-		super::topology_history::filter_current_queues(access, &mut card.work_queues).await?;
+		super::topology_history::filter_current_queues_for_card(access, id, &mut card.work_queues)
+			.await?;
 		card.thread_ids = Some(links);
 		card.topology = Some(TeamDocument {
 			revision: saved.revision,

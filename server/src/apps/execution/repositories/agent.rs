@@ -2230,6 +2230,32 @@ impl aidash_application::ports::bindings::BindingResolver for Environment<'_> {
 				})
 			});
 		}
+		// A Node executor acts as a recipient only for results in its own
+		// authenticated admission. The Home checks the Task and route on use.
+		if !run.is_local(self.federation.store.deployment.as_str()) {
+			use aidash_application::ports::authorization::peer::PeerAdmissionRecords;
+			if let Some(record) = crate::bootstrap::peer_admission_records(&self.federation.store)
+				.record(run.id)
+				.await?
+			{
+				let desc: aidash_domain::federation::execution::Description =
+					serde_json::from_value(record.description.clone())?;
+				if record.matches_run(run, &desc)
+					&& desc
+						.node_handoff
+						.is_some_and(|route| !route.delivery_refs.is_empty())
+				{
+					for name in ["queue_delivery_read", "queue_delivery_decide"] {
+						if tools.contains_key(name) {
+							return Err(aidash_application::Error::Conflict(format!(
+								"Delivery tool alias is already bound: {name}"
+							)));
+						}
+						tools.insert(name.to_owned(), providers.coordination_tool(run, name)?);
+					}
+				}
+			}
+		}
 		// Last, so the coordination and journal tools added above are filtered too.
 		self.authority
 			.as_ref()

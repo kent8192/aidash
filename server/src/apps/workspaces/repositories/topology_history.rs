@@ -4,7 +4,9 @@
 mod tests;
 mod work_queues;
 
-pub(crate) use work_queues::{filter_current_queues, record_queues};
+pub(crate) use work_queues::{
+	filter_current_queues, filter_current_queues_for_card, record_queues,
+};
 
 use super::topology::{
 	CardTopology, Conductor, NodeActivity, Participant, ParticipantActivity, State, TeamDocument,

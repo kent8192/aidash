@@ -32,6 +32,7 @@ pub fn install_subjects(
 		aidash_domain::identity::tenant_administration::default_agent_groups(bundle);
 	for (agent, version) in [
 		(conductor::ID, conductor::VERSION),
+		(conductor::ID, conductor::WORK_QUEUE_ITEMS_VERSION),
 		(conductor::ID, conductor::DISCOVERY_VERSION),
 		(conductor::ID, conductor::REGISTRY_VERSION),
 		(conductor::ID, conductor::PLAYBOOK_VERSION),
@@ -91,6 +92,7 @@ pub fn operations() -> impl Iterator<Item = &'static str> {
 				.filter(|name| !aidash_domain::tool::conductor::TOOLS.contains(name)),
 		)
 		.chain(aidash_domain::tool::conductor::TASK_PLAN_TOOLS.iter().copied())
+		.chain(["queue_wave_read"])
 		// The Workspace tools the Thread tools replace (#1008): saved Agent
 		// versions pin them, so they stay declared with their original bytes.
 		.chain(aidash_domain::tool::thread_tools::WORKSPACE_TOOLS)
@@ -675,6 +677,10 @@ pub fn declarations(validation: &DefinitionValidation, node: &str) -> Result<Vec
 	declared.extend(conductor::definitions(node)?);
 	declared.extend(conductor::definitions_for_version(
 		node,
+		conductor::WORK_QUEUE_ITEMS_VERSION,
+	)?);
+	declared.extend(conductor::definitions_for_version(
+		node,
 		conductor::DISCOVERY_VERSION,
 	)?);
 	declared.extend(conductor::definitions_for_version(
@@ -878,6 +884,10 @@ pub async fn seed(
 		.chain(configurator::definitions(node)?)
 		.chain(agents::definitions(node)?)
 		.chain(conductor::definitions(node)?)
+		.chain(conductor::definitions_for_version(
+			node,
+			conductor::WORK_QUEUE_ITEMS_VERSION,
+		)?)
 		.chain(conductor::definitions_for_version(
 			node,
 			conductor::DISCOVERY_VERSION,

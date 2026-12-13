@@ -1,6 +1,8 @@
 //! Server Work Queue & Conductor Runtime execution layer (ADR 0193, ADR 0209).
 #[path = "work_queues/deadlock.rs"]
 mod deadlock;
+#[path = "work_queues/deliveries.rs"]
+pub(crate) mod deliveries;
 #[path = "work_queues/files.rs"]
 mod files;
 #[path = "work_queues/judge.rs"]
@@ -266,6 +268,12 @@ impl WorkQueueRuntime {
 					})
 					.collect();
 				entry.history = exec.history.clone();
+				entry.deliveries = exec
+					.deliveries
+					.values()
+					.filter(|d| d.delivered())
+					.map(|d| d.view(d.evidence(&exec.history).status))
+					.collect();
 				if entry.wait_reason.is_none() {
 					let active_wait = exec
 						.participants
@@ -546,10 +554,11 @@ pub(crate) fn settled(document: &Topology, runtime: &teams::Runtime) -> bool {
 				.items
 				.values()
 				.all(|item| item.status.is_terminal())
-				&& queue
-					.executions
-					.values()
-					.all(|exec| exec.phase.is_terminal())
+				&& queue.executions.values().all(|exec| {
+					exec.phase.is_terminal()
+						&& (exec.phase != ItemPhase::Completed
+							|| exec.acceptance_met(&queue.state.queue))
+				})
 		})
 }
 /// Set of Participant IDs owned by any declared Work Queue body.
@@ -841,6 +850,9 @@ pub(super) fn enqueue_pass_notices(
 			touched_queues.push(queue_name);
 			continue;
 		}
+		for recipient in &entries {
+			deliveries::bind_queue(&mut state.runtime, recipient, &queue_name, &item_id);
+		}
 		let queue_rt = state
 			.runtime
 			.queues
@@ -991,6 +1003,7 @@ pub(crate) async fn enqueue(
 		let entry_list: Vec<String> = entries.iter().cloned().collect();
 		for item_id in &added {
 			let mut exec = ItemExecution::new(item_id.clone(), revision, entries.clone());
+			exec.submitter_task = Some(run.task_id);
 			exec.push_event(
 				"enqueue",
 				Some(caller.to_owned()),
@@ -1028,6 +1041,7 @@ pub(crate) async fn enqueue(
 		let entry_list: Vec<String> = entries.iter().cloned().collect();
 		for item_id in &added {
 			let mut exec = ItemExecution::new(item_id.clone(), state.revision, entries.clone());
+			exec.submitter_task = Some(run.task_id);
 			exec.push_event(
 				"enqueue",
 				Some(caller.to_owned()),
@@ -3056,6 +3070,7 @@ async fn participate_in_item_inner(
 							to,
 							state.revision,
 							&[],
+							Vec::new(),
 							state.cause(),
 							agent.as_ref(),
 						)
@@ -5214,6 +5229,7 @@ async fn settle_in_tx_inner(
 					exec.phase = ItemPhase::Completed;
 					exec.initial_work = None;
 					exec.push_event("complete", None, None, None, None, None, None);
+					deliveries::label(exec);
 					(
 						exec.pending_cross_queue.take(),
 						std::mem::take(&mut exec.held_outside),
@@ -5743,10 +5759,12 @@ async fn prepare_node_deliveries(
 			&seat,
 			state.revision,
 			&[],
+			deliveries::node_references(&state.runtime, &key),
 			state.cause(),
 			agent.as_ref(),
 		)
 		.await?;
+		deliveries::node_task(&mut state.runtime, &key, task.id, false);
 		state
 			.change(
 				&mut **access.tx,
@@ -5774,6 +5792,7 @@ async fn prepare_node_deliveries(
 			)
 			.await?;
 	}
+	state.persist_in(&mut **access.tx, card).await?;
 	Ok(std::mem::take(&mut state.runtime.pending_nodes))
 }
 
@@ -5815,6 +5834,8 @@ async fn dispatch_node(
 				state.runtime.pending_nodes.get(&key)
 			&& *id == task
 		{
+			deliveries::node_task(&mut state.runtime, &key, task, true);
+			state.persist_in(&mut **access.tx, card).await?;
 			state
 				.change(
 					&mut **access.tx,
@@ -5927,6 +5948,7 @@ async fn subnode_pass_once(
 			return Ok(BTreeMap::new());
 		};
 		if let Some(now) = evaluate_at {
+			deliveries::recheck(&mut access, f, scope, &mut state).await?;
 			let tenant = access.identity.tenant.clone();
 			let mut observations = Vec::new();
 			for queue_rt in state.runtime.queues.values_mut() {
@@ -6118,7 +6140,7 @@ pub(crate) async fn evaluation_pass_at(f: &Federation, now: DateTime<Utc>) -> Re
 					.expr(Expr::value(1))
 					.from(Alias::new("subnode_journal_items"))
 					.and_where(Expr::col("subnode").eq(Expr::col(("threads", "id"))))
-					.and_where(Expr::col("status").is_in(["pending", "running"]))
+					.and_where(Expr::col("status").is_in(["pending", "running", "delivery_check"]))
 					.to_owned(),
 			))
 			.order_by(Alias::new("id"), reinhardt::query::Order::Asc)

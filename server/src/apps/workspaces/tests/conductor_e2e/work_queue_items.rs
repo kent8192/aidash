@@ -2961,3 +2961,6 @@ async fn host_return_resumes_a_saved_ask_once_after_worker_replacement(
 	let completed = scenario.until(RunPhase::Completed).await;
 	assert!(completed.error.is_none(), "{:?}", completed.error);
 }
+
+#[path = "work_queue_delivery.rs"]
+mod work_queue_delivery;

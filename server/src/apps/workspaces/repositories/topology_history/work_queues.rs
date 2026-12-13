@@ -5,7 +5,7 @@ use aidash_domain::{
 	Event, Message, RunMetadata, Task,
 	topology::work_queue::{
 		AcpItemMetadata, ManifestEntry, QueueEvent, QueueItemStatus, QueueParticipant,
-		SharedOutageHold, SignInHold, WorkQueueSummary,
+		SharedOutageHold, SignInHold, WorkQueueSummary, delivery::DeliveryView,
 	},
 };
 use chrono::{DateTime, Utc};
@@ -246,6 +246,8 @@ struct ItemDelta {
 	acp: Option<FieldChange<AcpItemMetadata>>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	participants: Option<Vec<QueueParticipant>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	deliveries: Option<Vec<DeliveryView>>,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	history_added: Vec<RecordedQueueEvent>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -269,6 +271,7 @@ impl ItemDelta {
 			&& self.error_ref.is_none()
 			&& self.acp.is_none()
 			&& self.participants.is_none()
+			&& self.deliveries.is_none()
 			&& self.history_added.is_empty()
 			&& self.history_reset.is_none()
 			&& self.topology_hash.is_none()
@@ -348,6 +351,7 @@ struct RecordedItem {
 	error_ref: Option<MessageTextRef>,
 	acp: Option<AcpItemMetadata>,
 	participants: Vec<QueueParticipant>,
+	deliveries: Vec<DeliveryView>,
 	history: Vec<RecordedQueueEvent>,
 	topology_hash: Option<String>,
 }
@@ -369,6 +373,7 @@ impl RecordedItem {
 			error_ref: None,
 			acp: None,
 			participants: Vec::new(),
+			deliveries: Vec::new(),
 			history: Vec::new(),
 			topology_hash: None,
 		}
@@ -413,6 +418,9 @@ impl RecordedItem {
 		}
 		if let Some(participants) = &delta.participants {
 			self.participants = participants.clone();
+		}
+		if let Some(deliveries) = &delta.deliveries {
+			self.deliveries = deliveries.clone();
 		}
 		if let Some(reset) = &delta.history_reset {
 			self.history = reset.clone();
@@ -807,6 +815,7 @@ fn diff_item(
 			error_ref: FieldChange::diff(None, next_error_ref.as_ref()),
 			acp: FieldChange::diff(None, next.acp.as_ref()),
 			participants: (!next.participants.is_empty()).then(|| next.participants.clone()),
+			deliveries: (!next.deliveries.is_empty()).then(|| next.deliveries.clone()),
 			history_added: next_history.to_vec(),
 			history_reset: None,
 			topology_hash: FieldChange::diff(None, next_topo_hash.as_ref()),
@@ -836,6 +845,7 @@ fn diff_item(
 				acp: FieldChange::diff(prev.acp.as_ref(), next.acp.as_ref()),
 				participants: (prev.participants != next.participants)
 					.then(|| next.participants.clone()),
+				deliveries: (prev.deliveries != next.deliveries).then(|| next.deliveries.clone()),
 				history_added,
 				history_reset,
 				topology_hash: FieldChange::diff(
@@ -1147,55 +1157,107 @@ pub(crate) async fn filter_current_queues(
 	access: &mut Access,
 	queues: &mut [WorkQueueSummary],
 ) -> Result<()> {
+	filter_current_queues_inner(access, None, queues).await
+}
+
+/// Live permission filtering with an explicit Card ID so recipient checks also
+/// apply when no item Task ID is present on an entry.
+pub(crate) async fn filter_current_queues_for_card(
+	access: &mut Access,
+	card: Uuid,
+	queues: &mut [WorkQueueSummary],
+) -> Result<()> {
+	filter_current_queues_inner(access, Some(card), queues).await
+}
+
+async fn filter_current_queues_inner(
+	access: &mut Access,
+	card: Option<Uuid>,
+	queues: &mut [WorkQueueSummary],
+) -> Result<()> {
 	let mut cache = ReplayCache::default();
 	let now = Utc::now();
-	for item in queues.iter_mut().flat_map(|q| &mut q.items) {
-		let mut hidden = false;
-		let mut tasks = BTreeMap::new();
-		if let Some(id) = item.child_task_id {
-			if let Some((task, true)) = cache.task_visible(access, id).await? {
-				tasks.insert(id, task);
-				for (child, visible) in cache.subtasks_at(access, id, now).await? {
-					if visible {
-						tasks.insert(child.id, child);
-					} else {
-						hidden = true;
-					}
+	for queue in queues.iter_mut() {
+		let queue_name = queue.queue.clone();
+		for item in &mut queue.items {
+			let mut hidden = false;
+			let mut tasks = BTreeMap::new();
+			let mut inferred_card = card;
+			if let Some(id) = item.child_task_id {
+				if inferred_card.is_none() {
+					inferred_card = cache.card_of_task_id(access, id).await?;
 				}
-			} else {
-				item.child_task_id = None;
-				item.participants.clear();
-				hidden = true;
-			}
-		}
-		for participant in &mut item.participants {
-			if let Some(id) = participant.task_id
-				&& !tasks.contains_key(&id)
-			{
 				if let Some((task, true)) = cache.task_visible(access, id).await? {
 					tasks.insert(id, task);
 				} else {
-					participant.task_id = None;
+					item.child_task_id = None;
+					item.participants.clear();
 					hidden = true;
 				}
 			}
-		}
-		for task in tasks.values() {
-			let messages = cache.task_completion_messages(access, task, now).await?;
-			if messages.iter().any(|(_, visible)| !visible) {
-				hidden = true;
-				break;
-			}
-		}
-		if hidden {
-			item.summary = None;
-			item.error = None;
-			item.acp = None;
-			item.wait_reason = None;
-			item.history.clear();
-			item.topology = None;
 			for participant in &mut item.participants {
-				participant.wait_reason = None;
+				if let Some(id) = participant.task_id {
+					if inferred_card.is_none() {
+						inferred_card = cache.card_of_task_id(access, id).await?;
+					}
+					if !tasks.contains_key(&id) {
+						if let Some((task, true)) = cache.task_visible(access, id).await? {
+							tasks.insert(id, task);
+						} else {
+							participant.task_id = None;
+							hidden = true;
+						}
+					}
+				}
+			}
+			if !hidden {
+				let root_tasks: Vec<Task> = tasks.values().cloned().collect();
+				let (task_or_source_denied, msg_denied) = cache
+					.check_tasks_and_sources(access, &root_tasks, now)
+					.await?;
+				if task_or_source_denied || msg_denied {
+					hidden = true;
+				}
+			}
+			if !hidden
+				&& let Some(card_id) = inferred_card
+				&& !cache
+					.item_link_threads_visible(access, card_id, &queue_name, &item.item_id, now)
+					.await?
+			{
+				hidden = true;
+			}
+			if hidden {
+				item.summary = None;
+				item.error = None;
+				item.acp = None;
+				item.wait_reason = None;
+				item.history.clear();
+				item.topology = None;
+				item.deliveries.clear();
+				for participant in &mut item.participants {
+					participant.wait_reason = None;
+				}
+			} else if !item.deliveries.is_empty()
+				&& let Some(card_id) = inferred_card
+			{
+				let mut filtered = Vec::with_capacity(item.deliveries.len());
+				for delivery in item.deliveries.drain(..) {
+					if cache
+						.live_recipient_visible(
+							access,
+							card_id,
+							&queue_name,
+							&item.item_id,
+							&delivery.recipient,
+							now,
+						)
+						.await?
+					{
+						filtered.push(delivery);
+					}
+				}
+				item.deliveries = filtered;
 			}
 		}
 	}
@@ -1203,14 +1265,30 @@ pub(crate) async fn filter_current_queues(
 }
 
 #[derive(Default)]
+struct LiveCardRecipients {
+	members: BTreeMap<String, (Uuid, Option<Uuid>)>,
+	node_tasks: BTreeMap<String, Vec<Uuid>>,
+	cross_queue_links: BTreeMap<(String, String, String), Vec<Uuid>>,
+}
+
+#[derive(Default)]
 pub(super) struct ReplayCache {
 	threads: BTreeMap<Uuid, bool>,
 	runs: BTreeMap<Uuid, bool>,
+	card_runs: BTreeMap<(Uuid, Uuid), Option<RunMetadata>>,
+	card_run_visibles: BTreeMap<Uuid, bool>,
 	tasks: BTreeMap<Uuid, Option<(Task, bool)>>,
 	subtasks: BTreeMap<Uuid, Vec<Uuid>>,
+	layer_sources: BTreeMap<Uuid, Option<Uuid>>,
+	thread_cards: BTreeMap<Uuid, Uuid>,
+	card_subthreads: BTreeMap<Uuid, Vec<(Uuid, String, DateTime<Utc>)>>,
+	thread_messages: BTreeMap<Uuid, Vec<Message>>,
 	task_messages: BTreeMap<Uuid, Vec<Message>>,
 	message_rows: BTreeMap<Uuid, Message>,
 	messages: BTreeMap<Uuid, bool>,
+	topologies_at: BTreeMap<(Uuid, i64), Option<Event>>,
+	node_handoffs_at: BTreeMap<(Uuid, String, String, i64), Option<Event>>,
+	live_cards: BTreeMap<Uuid, Option<LiveCardRecipients>>,
 }
 
 impl ReplayCache {
@@ -1413,6 +1491,491 @@ impl ReplayCache {
 		}
 		Ok(Some((msg, visible)))
 	}
+
+	async fn layer_source(&mut self, access: &mut Access, task_id: Uuid) -> Result<Option<Uuid>> {
+		if let Some(&cached) = self.layer_sources.get(&task_id) {
+			return Ok(cached);
+		}
+		let source: Option<Uuid> = native::query_scalar(
+			&Query::select()
+				.column(Alias::new("source_task_id"))
+				.from(Alias::new("execution_task_layer_sources"))
+				.and_where(Expr::col("task_id").eq(Expr::value(task_id)))
+				.limit(1)
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut **access.tx)
+		.await?;
+		self.layer_sources.insert(task_id, source);
+		Ok(source)
+	}
+
+	async fn check_tasks_and_sources(
+		&mut self,
+		access: &mut Access,
+		roots: &[Task],
+		at: DateTime<Utc>,
+	) -> Result<(bool, bool)> {
+		let mut any_task_or_source_denied = false;
+		let mut any_message_denied = false;
+		let mut visited = BTreeSet::new();
+		let mut queue: Vec<Task> = roots.to_vec();
+		while let Some(task) = queue.pop() {
+			if !visited.insert(task.id) {
+				continue;
+			}
+			let msgs = self.task_completion_messages(access, &task, at).await?;
+			if msgs.iter().any(|(_, visible)| !visible) {
+				any_message_denied = true;
+			}
+			for (subtask, visible) in self.subtasks_at(access, task.id, at).await? {
+				if visible {
+					if !visited.contains(&subtask.id) {
+						queue.push(subtask);
+					}
+				} else {
+					any_task_or_source_denied = true;
+				}
+			}
+			for &dep_id in &task.dependencies {
+				if !visited.contains(&dep_id) {
+					match self.task_visible(access, dep_id).await? {
+						Some((dep_task, true)) => queue.push(dep_task),
+						_ => any_task_or_source_denied = true,
+					}
+				}
+			}
+			if let Some(src_id) = self.layer_source(access, task.id).await?
+				&& !visited.contains(&src_id)
+			{
+				match self.task_visible(access, src_id).await? {
+					Some((src_task, true)) => queue.push(src_task),
+					_ => any_task_or_source_denied = true,
+				}
+			}
+		}
+		Ok((any_task_or_source_denied, any_message_denied))
+	}
+
+	async fn task_and_deps_visible(
+		&mut self,
+		access: &mut Access,
+		task_id: Uuid,
+		at: DateTime<Utc>,
+	) -> Result<bool> {
+		let Some((task, true)) = self.task_visible(access, task_id).await? else {
+			return Ok(false);
+		};
+		let (task_or_source_denied, msg_denied) =
+			self.check_tasks_and_sources(access, &[task], at).await?;
+		Ok(!task_or_source_denied && !msg_denied)
+	}
+
+	async fn card_of_task_id(
+		&mut self,
+		access: &mut Access,
+		task_id: Uuid,
+	) -> Result<Option<Uuid>> {
+		let thread_id = if let Some(Some((task, _))) = self.tasks.get(&task_id) {
+			task.thread_id
+		} else {
+			let loaded: Option<Uuid> = native::query_scalar(
+				&Query::select()
+					.column(Alias::new("thread_id"))
+					.from(Alias::new("tasks"))
+					.and_where(Expr::col("id").eq(Expr::value(task_id)))
+					.limit(1)
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut **access.tx)
+			.await?;
+			let Some(tid) = loaded else {
+				return Ok(None);
+			};
+			tid
+		};
+		if let Some(&card) = self.thread_cards.get(&thread_id) {
+			return Ok(Some(card));
+		}
+		let mut current = thread_id;
+		for _ in 0..4 {
+			let parent: Option<Option<Uuid>> = native::query_scalar(
+				&Query::select()
+					.column(Alias::new("card_thread_id"))
+					.from(Alias::new("threads"))
+					.and_where(Expr::col("id").eq(Expr::value(current)))
+					.limit(1)
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut **access.tx)
+			.await?;
+			match parent.flatten() {
+				Some(p) => current = p,
+				None => break,
+			}
+		}
+		self.thread_cards.insert(thread_id, current);
+		Ok(Some(current))
+	}
+
+	async fn item_link_threads_visible(
+		&mut self,
+		access: &mut Access,
+		card: Uuid,
+		queue: &str,
+		item_id: &str,
+		at: DateTime<Utc>,
+	) -> Result<bool> {
+		let subthreads = if let Some(cached) = self.card_subthreads.get(&card) {
+			cached.clone()
+		} else {
+			let rows = native::query(
+				&Query::select()
+					.columns(["id", "title", "created_at"].map(Alias::new))
+					.from(Alias::new("threads"))
+					.and_where(Expr::col("card_thread_id").eq(Expr::value(card)))
+					.and_where(Expr::col("deleted_at").is_null())
+					.order_by(Alias::new("created_at"), Order::Asc)
+					.order_by(Alias::new("id"), Order::Asc)
+					.to_string(PostgresQueryBuilder),
+			)
+			.fetch_all(&mut **access.tx)
+			.await?;
+			let mut loaded = Vec::with_capacity(rows.len());
+			for row in rows {
+				loaded.push((
+					row.try_get::<Uuid>("id")?,
+					row.try_get::<String>("title")?,
+					row.try_get::<DateTime<Utc>>("created_at")?,
+				));
+			}
+			self.card_subthreads.insert(card, loaded.clone());
+			loaded
+		};
+		let prefix = format!("{queue}/{item_id}/");
+		for (thread_id, title, created_at) in subthreads {
+			if created_at > at || !title.starts_with(&prefix) {
+				continue;
+			}
+			if !self.thread_readable(access, thread_id).await? {
+				return Ok(false);
+			}
+			let msgs = if let Some(cached) = self.thread_messages.get(&thread_id) {
+				cached.clone()
+			} else {
+				let rows: Vec<Message> = crate::database::query_as(
+					&Query::select()
+						.column(ColumnRef::Asterisk)
+						.from(Alias::new("messages"))
+						.and_where(Expr::col("thread_id").eq(Expr::value(thread_id)))
+						.order_by(Alias::new("created_at"), Order::Asc)
+						.order_by(Alias::new("id"), Order::Asc)
+						.to_string(PostgresQueryBuilder),
+				)
+				.fetch_all(&mut **access.tx)
+				.await?;
+				for msg in &rows {
+					self.message_rows.insert(msg.id, msg.clone());
+				}
+				self.thread_messages.insert(thread_id, rows.clone());
+				rows
+			};
+			for msg in msgs {
+				if msg.created_at <= at && !self.message_visible(access, &msg).await? {
+					return Ok(false);
+				}
+			}
+		}
+		Ok(true)
+	}
+
+	async fn card_run(
+		&mut self,
+		access: &mut Access,
+		card: Uuid,
+		run_id: Uuid,
+	) -> Result<Option<RunMetadata>> {
+		if let Some(cached) = self.card_runs.get(&(card, run_id)) {
+			return Ok(cached.clone());
+		}
+		let child_threads = Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("card_thread_id").eq(Expr::value(card)))
+			.to_owned();
+		let run: Option<RunMetadata> = crate::database::query_as(
+			&Query::select()
+				.column(ColumnRef::Asterisk)
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col("id").eq(Expr::value(run_id)))
+				.and_where(
+					Expr::col("thread_id")
+						.eq(Expr::value(card))
+						.or(Expr::col("thread_id").in_subquery(child_threads)),
+				)
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_optional(&mut **access.tx)
+		.await?;
+		self.card_runs.insert((card, run_id), run.clone());
+		Ok(run)
+	}
+
+	async fn card_run_visible(
+		&mut self,
+		access: &mut Access,
+		card: Uuid,
+		run_id: Uuid,
+	) -> Result<Option<RunMetadata>> {
+		let Some(run) = self.card_run(access, card, run_id).await? else {
+			return Ok(None);
+		};
+		let visible = if let Some(&cached) = self.card_run_visibles.get(&run.id) {
+			cached
+		} else {
+			let v = access.run_visible(&run).await?;
+			self.card_run_visibles.insert(run.id, v);
+			v
+		};
+		Ok(visible.then_some(run))
+	}
+
+	async fn topology_event_at(
+		&mut self,
+		access: &mut Access,
+		card: Uuid,
+		sequence: i64,
+	) -> Result<Option<Event>> {
+		if let Some(cached) = self.topologies_at.get(&(card, sequence)) {
+			return Ok(cached.clone());
+		}
+		let event: Option<Event> = crate::database::query_as(
+			&Query::select()
+				.column(ColumnRef::Asterisk)
+				.from(Alias::new("events"))
+				.and_where(Expr::col("thread_id").eq(Expr::value(card)))
+				.and_where(Expr::col("kind").eq("topology.updated"))
+				.and_where(Expr::col("sequence").lte(sequence))
+				.order_by(Alias::new("sequence"), Order::Desc)
+				.limit(1)
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_optional(&mut **access.tx)
+		.await?;
+		self.topologies_at.insert((card, sequence), event.clone());
+		Ok(event)
+	}
+
+	async fn node_handoff_at(
+		&mut self,
+		access: &mut Access,
+		card: Uuid,
+		revision: &str,
+		seat: &str,
+		sequence: i64,
+	) -> Result<Option<Event>> {
+		let key = (card, revision.to_owned(), seat.to_owned(), sequence);
+		if let Some(cached) = self.node_handoffs_at.get(&key) {
+			return Ok(cached.clone());
+		}
+		let scoped_threads = Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("threads"))
+			.and_where(
+				Expr::col("id")
+					.eq(Expr::value(card))
+					.or(Expr::col("card_thread_id").eq(Expr::value(card))),
+			)
+			.to_owned();
+		let handoffs: Vec<Event> = crate::database::query_as(
+			&Query::select()
+				.column(ColumnRef::Asterisk)
+				.from(Alias::new("events"))
+				.and_where(Expr::col("thread_id").in_subquery(scoped_threads))
+				.and_where(Expr::col("kind").eq("topology.node_handoff"))
+				.and_where(Expr::col("sequence").lte(sequence))
+				.order_by(Alias::new("sequence"), Order::Desc)
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_all(&mut **access.tx)
+		.await?;
+		let handoff = handoffs.into_iter().find(|event| {
+			event.data["revision"].to_string() == revision && event.data["seat"] == seat
+		});
+		self.node_handoffs_at.insert(key, handoff.clone());
+		Ok(handoff)
+	}
+
+	async fn recipient_visible_at(
+		&mut self,
+		access: &mut Access,
+		card: Uuid,
+		sequence: i64,
+		at: DateTime<Utc>,
+		recipient: &str,
+	) -> Result<bool> {
+		let Some(topo) = self.topology_event_at(access, card, sequence).await? else {
+			return Ok(true);
+		};
+		if !access.event_visible(&topo).await? {
+			return Ok(false);
+		}
+		if let Some(run_id) = topo.data["runs"][recipient]
+			.as_str()
+			.and_then(|s| s.parse::<Uuid>().ok())
+		{
+			let Some(run) = self.card_run_visible(access, card, run_id).await? else {
+				return Ok(false);
+			};
+			if !self.task_and_deps_visible(access, run.task_id, at).await? {
+				return Ok(false);
+			}
+		}
+		if !topo.data["revision"].is_null()
+			&& let Ok(doc) = serde_json::from_value::<aidash_domain::topology::Topology>(
+				topo.data["document"].clone(),
+			) && doc.participants.iter().any(
+			|p| matches!(p, aidash_domain::topology::Participant::Node { id, .. } if id == recipient),
+		) {
+			let rev = topo.data["revision"].to_string();
+			if let Some(handoff) = self
+				.node_handoff_at(access, card, &rev, recipient, sequence)
+				.await?
+			{
+				if !access.event_visible(&handoff).await? {
+					return Ok(false);
+				}
+				if let Some(task_id) = handoff.data["task_id"]
+					.as_str()
+					.and_then(|s| s.parse::<Uuid>().ok())
+					&& !self.task_and_deps_visible(access, task_id, at).await?
+				{
+					return Ok(false);
+				}
+			}
+		}
+		Ok(true)
+	}
+
+	async fn live_recipient_visible(
+		&mut self,
+		access: &mut Access,
+		card: Uuid,
+		queue: &str,
+		item_id: &str,
+		recipient: &str,
+		now: DateTime<Utc>,
+	) -> Result<bool> {
+		let saved_loaded = if let Some(cached) = self.live_cards.get(&card) {
+			cached.is_some()
+		} else {
+			let saved = crate::authorization::execution::conductor::saved(access, card).await?;
+			let extracted = saved.map(|saved| {
+				let mut out = LiveCardRecipients::default();
+				for (id, member) in saved
+					.runtime
+					.members
+					.iter()
+					.chain(saved.runtime.draining_members.iter())
+				{
+					out.members.insert(id.clone(), (member.task, member.run));
+				}
+				for (task_id, seat) in &saved.runtime.node_tasks {
+					out.node_tasks
+						.entry(seat.clone())
+						.or_default()
+						.push(*task_id);
+				}
+				for q_rt in saved.runtime.queues.values() {
+					for (ds_item_id, exec) in &q_rt.executions {
+						let Some(link) = &exec.source_link else {
+							continue;
+						};
+						let (Some(from_q), Some(from_item)) =
+							(&link.from_queue, &link.from_item_id)
+						else {
+							continue;
+						};
+						let child_task = q_rt
+							.state
+							.items
+							.get(ds_item_id)
+							.and_then(|rec| rec.child_task_id);
+						for entry in &exec.entries {
+							if let Some(tid) = child_task {
+								out.cross_queue_links
+									.entry((from_q.clone(), from_item.clone(), entry.clone()))
+									.or_default()
+									.push(tid);
+							}
+						}
+						for (p_name, part) in &exec.participants {
+							let tasks = out
+								.cross_queue_links
+								.entry((from_q.clone(), from_item.clone(), p_name.clone()))
+								.or_default();
+							tasks.push(part.task);
+							if let Some(tid) = child_task {
+								tasks.push(tid);
+							}
+						}
+					}
+				}
+				out
+			});
+			let has_saved = extracted.is_some();
+			self.live_cards.insert(card, extracted);
+			has_saved
+		};
+
+		if !saved_loaded {
+			return self
+				.recipient_visible_at(access, card, i64::MAX, now, recipient)
+				.await;
+		}
+		let member = self
+			.live_cards
+			.get(&card)
+			.and_then(Option::as_ref)
+			.and_then(|live| live.members.get(recipient).copied());
+		if let Some((task_id, run_id)) = member {
+			if !self.task_and_deps_visible(access, task_id, now).await? {
+				return Ok(false);
+			}
+			if let Some(rid) = run_id
+				&& self.card_run_visible(access, card, rid).await?.is_none()
+			{
+				return Ok(false);
+			}
+		}
+		let node_tasks = self
+			.live_cards
+			.get(&card)
+			.and_then(Option::as_ref)
+			.and_then(|live| live.node_tasks.get(recipient).cloned())
+			.unwrap_or_default();
+		for tid in node_tasks {
+			if !self.task_and_deps_visible(access, tid, now).await? {
+				return Ok(false);
+			}
+		}
+		let cross_tasks = self
+			.live_cards
+			.get(&card)
+			.and_then(Option::as_ref)
+			.and_then(|live| {
+				live.cross_queue_links
+					.get(&(queue.to_owned(), item_id.to_owned(), recipient.to_owned()))
+					.cloned()
+			})
+			.unwrap_or_default();
+		for tid in cross_tasks {
+			if !self.task_and_deps_visible(access, tid, now).await? {
+				return Ok(false);
+			}
+		}
+		Ok(true)
+	}
 }
 
 async fn resolve_message_text_ref(
@@ -1509,6 +2072,7 @@ pub(super) async fn reconstruct_at(
 
 	let mut summaries = Vec::with_capacity(state.queues.len());
 	for recorded_q in state.queues.into_values() {
+		let queue_name = recorded_q.queue.clone();
 		let mut items = Vec::with_capacity(recorded_q.items.len());
 		for recorded_item in recorded_q.items.into_values() {
 			let mut child_task_id = recorded_item.child_task_id;
@@ -1517,6 +2081,7 @@ pub(super) async fn reconstruct_at(
 			let mut acp = recorded_item.acp.clone();
 			let mut wait_reason = recorded_item.wait_reason.clone();
 			let mut participants = recorded_item.participants.clone();
+			let mut deliveries = recorded_item.deliveries.clone();
 			let mut recorded_history = recorded_item.history.clone();
 
 			let mut child_task: Option<Task> = None;
@@ -1540,47 +2105,26 @@ pub(super) async fn reconstruct_at(
 				acp = None;
 				wait_reason = None;
 				participants.clear();
+				deliveries.clear();
 			} else {
 				let mut any_participant_task_denied = false;
 				let mut any_message_denied = false;
-				let mut checked_tasks = BTreeSet::new();
 				let mut child_latest_msg: Option<(Message, bool)> = None;
+				let mut root_tasks = Vec::new();
 
 				if let Some(task) = &child_task {
-					checked_tasks.insert(task.id);
 					let msgs = cache.task_completion_messages(access, task, at).await?;
 					if let Some(first) = msgs.first() {
 						child_latest_msg = Some(first.clone());
 					}
-					if msgs.iter().any(|(_, visible)| !visible) {
-						any_message_denied = true;
-					}
-					for (subtask, visible) in cache.subtasks_at(access, task.id, at).await? {
-						checked_tasks.insert(subtask.id);
-						if !visible {
-							any_participant_task_denied = true;
-						} else {
-							let sub_msgs =
-								cache.task_completion_messages(access, &subtask, at).await?;
-							if sub_msgs.iter().any(|(_, vis)| !vis) {
-								any_message_denied = true;
-							}
-						}
-					}
+					root_tasks.push(task.clone());
 				}
 
 				for participant in &mut participants {
 					if let Some(pt) = participant.task_id {
 						match cache.task_visible(access, pt).await? {
 							Some((pt_task, true)) => {
-								if checked_tasks.insert(pt_task.id) {
-									let msgs = cache
-										.task_completion_messages(access, &pt_task, at)
-										.await?;
-									if msgs.iter().any(|(_, vis)| !vis) {
-										any_message_denied = true;
-									}
-								}
+								root_tasks.push(pt_task);
 							}
 							_ => {
 								any_participant_task_denied = true;
@@ -1589,6 +2133,28 @@ pub(super) async fn reconstruct_at(
 							}
 						}
 					}
+				}
+
+				let (subtree_or_source_denied, subtree_msg_denied) = cache
+					.check_tasks_and_sources(access, &root_tasks, at)
+					.await?;
+				if subtree_or_source_denied {
+					any_participant_task_denied = true;
+				}
+				if subtree_msg_denied {
+					any_message_denied = true;
+				}
+				if !cache
+					.item_link_threads_visible(
+						access,
+						card,
+						&queue_name,
+						&recorded_item.item_id,
+						at,
+					)
+					.await?
+				{
+					any_message_denied = true;
 				}
 
 				if let Some(err_ref) = &recorded_item.error_ref {
@@ -1620,6 +2186,7 @@ pub(super) async fn reconstruct_at(
 						summary = Some(msg.content.clone());
 					}
 					history.reserve(recorded_history.len());
+					let mut reason_denied = false;
 					for mut rec_ev in recorded_history {
 						if let Some(reason_ref) = &rec_ev.reason_ref {
 							match cache.message_by_id(access, reason_ref.message_id).await? {
@@ -1636,11 +2203,31 @@ pub(super) async fn reconstruct_at(
 										participant.wait_reason = None;
 									}
 									history.clear();
+									deliveries.clear();
+									reason_denied = true;
 									break;
 								}
 							}
 						}
 						history.push(rec_ev.event);
+					}
+					if !reason_denied && !deliveries.is_empty() {
+						let mut filtered = Vec::with_capacity(deliveries.len());
+						for delivery in deliveries.drain(..) {
+							if cache
+								.recipient_visible_at(
+									access,
+									card,
+									sequence,
+									at,
+									&delivery.recipient,
+								)
+								.await?
+							{
+								filtered.push(delivery);
+							}
+						}
+						deliveries = filtered;
 					}
 				} else {
 					summary = None;
@@ -1651,6 +2238,7 @@ pub(super) async fn reconstruct_at(
 						participant.wait_reason = None;
 					}
 					recorded_history.clear();
+					deliveries.clear();
 				}
 			}
 
@@ -1665,6 +2253,7 @@ pub(super) async fn reconstruct_at(
 				wait_reason,
 				revision: recorded_item.revision,
 				participants,
+				deliveries,
 				history,
 				topology,
 				item_id: recorded_item.item_id,
@@ -1727,6 +2316,7 @@ mod tests {
 				status: "running".into(),
 				wait_reason: None,
 			}],
+			deliveries: vec![],
 			history: vec![QueueEvent {
 				seq: 1,
 				operation: "enqueue".into(),
@@ -1936,5 +2526,127 @@ mod tests {
 		let matched_trunc =
 			classify_message_text(&candidates, &truncated).expect("truncated secret matches");
 		assert_eq!(matched_trunc.apply_to_source(&long_secret), truncated);
+	}
+
+	#[test]
+	fn delivery_only_delta_captures_decision_changes_without_private_text_or_ids() {
+		let d_undecided: DeliveryView = serde_json::from_value(json!({
+			"recipient": "collector",
+			"state": "undecided",
+			"version": 0,
+			"evidence": "verified"
+		}))
+		.unwrap();
+		let d_hold: DeliveryView = serde_json::from_value(json!({
+			"recipient": "collector",
+			"state": "on_hold",
+			"version": 1,
+			"reason": "unconfirmed_reply",
+			"evidence": "verified"
+		}))
+		.unwrap();
+		let d_accept: DeliveryView = serde_json::from_value(json!({
+			"recipient": "collector",
+			"state": "accepted",
+			"version": 2,
+			"evidence": "verified"
+		}))
+		.unwrap();
+
+		let mut known = BTreeSet::new();
+		let mut topologies = BTreeMap::new();
+		let mut entry = sample_entry("p1", QueueItemStatus::Completed);
+		entry.deliveries = vec![d_undecided.clone()];
+		let h = classify_history(&entry.history, &[]);
+
+		let d1 = diff_item(
+			None,
+			&entry,
+			SafeError::None,
+			&h,
+			&mut known,
+			&mut topologies,
+		);
+		assert_eq!(d1.deliveries.as_ref(), Some(&vec![d_undecided]));
+		let d1_json = serde_json::to_string(&d1).unwrap();
+		assert!(!d1_json.contains("PRIVATE_LARGE_OUTPUT"));
+		assert!(!d1_json.contains("delivery_ref"));
+		assert!(!d1_json.contains("explanation"));
+
+		let mut state = LedgerState::default();
+		let mut ev1 = QueueLedgerEvent {
+			topologies,
+			queues: vec![QueueDelta {
+				queue: "ocr".into(),
+				items: vec![d1],
+				..QueueDelta::default()
+			}],
+			..QueueLedgerEvent::default()
+		};
+		summarize_ledger_event(&mut ev1);
+		state.apply(&ev1, true);
+
+		// Repeating identical deliveries produces an empty delta.
+		let mut new_topologies = BTreeMap::new();
+		let d_same = diff_item(
+			Some(&state.queues["ocr"].items["p1"]),
+			&entry,
+			SafeError::None,
+			&h,
+			&mut state.known_topologies,
+			&mut new_topologies,
+		);
+		assert!(d_same.is_empty());
+
+		// Changing only deliveries captures a non-empty delta and non-empty summary.
+		let mut held_entry = entry.clone();
+		held_entry.deliveries = vec![d_hold.clone()];
+		let d2 = diff_item(
+			Some(&state.queues["ocr"].items["p1"]),
+			&held_entry,
+			SafeError::None,
+			&h,
+			&mut state.known_topologies,
+			&mut new_topologies,
+		);
+		assert!(!d2.is_empty());
+		assert!(d2.status.is_none());
+		assert_eq!(d2.deliveries.as_ref(), Some(&vec![d_hold]));
+		let mut ev2 = QueueLedgerEvent {
+			queues: vec![QueueDelta {
+				queue: "ocr".into(),
+				items: vec![d2],
+				..QueueDelta::default()
+			}],
+			..QueueLedgerEvent::default()
+		};
+		summarize_ledger_event(&mut ev2);
+		assert_eq!(ev2.summary, "Queue ocr: 1 updated");
+		assert!(!ev2.has_failure);
+		assert!(ev2.reasons.is_empty());
+		state.apply(&ev2, true);
+
+		let mut accepted_entry = held_entry.clone();
+		accepted_entry.deliveries = vec![d_accept.clone()];
+		let d3 = diff_item(
+			Some(&state.queues["ocr"].items["p1"]),
+			&accepted_entry,
+			SafeError::None,
+			&h,
+			&mut state.known_topologies,
+			&mut new_topologies,
+		);
+		assert!(!d3.is_empty());
+		assert_eq!(d3.deliveries.as_ref(), Some(&vec![d_accept.clone()]));
+		let ev3 = QueueLedgerEvent {
+			queues: vec![QueueDelta {
+				queue: "ocr".into(),
+				items: vec![d3],
+				..QueueDelta::default()
+			}],
+			..QueueLedgerEvent::default()
+		};
+		state.apply(&ev3, true);
+		assert_eq!(state.queues["ocr"].items["p1"].deliveries, vec![d_accept]);
 	}
 }

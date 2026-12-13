@@ -5,7 +5,7 @@ use aidash_domain::registry::{
 };
 pub use aidash_domain::tool::conductor::{
 	DISCOVERY_VERSION, ID, INTAKE_VERSION, PLAYBOOK_VERSION, QUEUE_SIZING_VERSION,
-	REGISTRY_VERSION, THREADS_VERSION, TOPOLOGY_VERSION, VERSION,
+	REGISTRY_VERSION, THREADS_VERSION, TOPOLOGY_VERSION, VERSION, WORK_QUEUE_ITEMS_VERSION,
 };
 use aidash_domain::{
 	exposure::ExposurePolicy,
@@ -20,7 +20,7 @@ pub fn definitions(node: &str) -> crate::Result<[Entry; 2]> {
 
 pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Result<[Entry; 2]> {
 	let guide_text = include_str!("conducting-guide.md");
-	let mut instructions = if version == VERSION {
+	let mut instructions = if matches!(version, VERSION | WORK_QUEUE_ITEMS_VERSION) {
 		include_str!("conducting-guide-0.1.10.txt").to_owned()
 	} else if matches!(version, DISCOVERY_VERSION | REGISTRY_VERSION) {
 		// Only the current Registry guide uses written Threads. Preserve
@@ -92,6 +92,9 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 	) {
 		instructions.push_str(include_str!("conducting-request-research.md"));
 	}
+	if version == VERSION {
+		instructions.push_str("\n## Check downstream acceptance\nUse queue_wave_read with the queue and the host-assigned wave ID. A completed item can have undecided, held or rejected deliveries. If a later Goal needs specific recipients to accept, declare load_balancing[].acceptance with recipients and optional require_evidence. Never put that condition in the sending item's completion criteria. Only the recipient can use queue_delivery_read and queue_delivery_decide. An answered Ask establishes routing, not correctness. Act on a blocked requirement by revising the plan.\n");
+	}
 	let guide = json!({"id":GUIDE,"kind":"skill","version":version,
 		"name":{"en":"Conducting guide"},"description":{"en":"Settle a request, choose its team and judge the result."},
 		"tags":["system"],"languages":[],"capabilities":[],"schema":{},
@@ -105,15 +108,25 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 		exposure = ExposurePolicy::Deferred(aidash_domain::exposure::DeferredBudgets {
 			// Keep the schema-bearing tools eager and leave room for a
 			// discoverable tool beside the Conductor's initial tool set.
-			schema_bytes: if matches!(
+			schema_bytes: if version == VERSION {
+				56_000
+			} else if matches!(
 				version,
-				VERSION | DISCOVERY_VERSION | REGISTRY_VERSION | PLAYBOOK_VERSION | THREADS_VERSION
+				WORK_QUEUE_ITEMS_VERSION
+					| DISCOVERY_VERSION
+					| REGISTRY_VERSION
+					| PLAYBOOK_VERSION
+					| THREADS_VERSION
 			) {
 				54_000
 			} else {
 				aidash_domain::exposure::DeferredBudgets::default().schema_bytes
 			},
-			skill_bytes: if version == VERSION { 56_000 } else { 50_000 },
+			skill_bytes: if matches!(version, VERSION | WORK_QUEUE_ITEMS_VERSION) {
+				56_000
+			} else {
+				50_000
+			},
 			..Default::default()
 		});
 		plan_tools = TASK_PLAN_TOOLS;
@@ -128,7 +141,12 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 			.map(|target| json!({"kind":"tool","target":target})),
 		);
 	}
-	for &name in tools_for(version).iter().chain(plan_tools) {
+	let wave_read: &[&str] = if version == VERSION {
+		&["queue_wave_read"]
+	} else {
+		&[]
+	};
+	for &name in tools_for(version).iter().chain(plan_tools).chain(wave_read) {
 		let mut target = QualifiedRef::builtin(node, name);
 		if version == PLAYBOOK_VERSION {
 			match name {
@@ -139,7 +157,10 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 				}
 				_ => {}
 			}
-		} else if !matches!(version, VERSION | DISCOVERY_VERSION) {
+		} else if !matches!(
+			version,
+			VERSION | WORK_QUEUE_ITEMS_VERSION | DISCOVERY_VERSION
+		) {
 			match name {
 				"goal_propose" => target.version = "1.1.0".into(),
 				"topology_check" | "topology_apply" | "task_plan_apply" => {
@@ -225,6 +246,7 @@ mod tests {
 			(PLAYBOOK_VERSION, "1.2.0", "1.2.0"),
 			(REGISTRY_VERSION, "1.3.0", "1.1.0"),
 			(DISCOVERY_VERSION, "1.3.0", "1.3.0"),
+			(WORK_QUEUE_ITEMS_VERSION, "1.3.0", "1.3.0"),
 			(VERSION, "1.3.0", "1.3.0"),
 		] {
 			let [_, mut agent] = definitions_for_version(node, version).unwrap();
@@ -249,7 +271,13 @@ mod tests {
 	fn page_reading_is_deferred_and_the_existing_guide_stays_resident() {
 		let [guide, agent] = definitions("aidash://test").unwrap();
 		let text = guide.config["instructions"].as_str().unwrap();
-		assert_eq!(text, include_str!("conducting-guide-0.1.10.txt"));
+		let [old, _] = definitions_for_version("aidash://test", WORK_QUEUE_ITEMS_VERSION).unwrap();
+		assert_eq!(
+			old.config["instructions"],
+			include_str!("conducting-guide-0.1.10.txt")
+		);
+		assert!(text.starts_with(include_str!("conducting-guide-0.1.10.txt")));
+		assert!(text.contains("queue_wave_read"));
 		assert!(text.contains("Leave the Node out to search every Node you can reach."));
 		assert!(text.contains("A Node seat may also name a visible `agent` on that Node."));
 		assert!(text.contains("Omit a version in `playbook_read` or `goal_propose`"));
@@ -414,6 +442,8 @@ mod tests {
 		let [registry, registry_agent] = definitions_for_version(node, REGISTRY_VERSION).unwrap();
 		let [discovery, discovery_agent] =
 			definitions_for_version(node, DISCOVERY_VERSION).unwrap();
+		let [work_queue_items, work_queue_items_agent] =
+			definitions_for_version(node, WORK_QUEUE_ITEMS_VERSION).unwrap();
 		let [current, current_agent] = definitions(node).unwrap();
 		assert_eq!(
 			previous.config["instructions"],
@@ -491,6 +521,7 @@ mod tests {
 			(playbook, playbook_agent),
 			(registry, registry_agent),
 			(discovery, discovery_agent),
+			(work_queue_items, work_queue_items_agent),
 			(current, current_agent),
 		] {
 			assert_eq!(

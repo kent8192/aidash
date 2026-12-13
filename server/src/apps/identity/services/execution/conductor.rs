@@ -943,6 +943,7 @@ impl WorkerAuthority {
 		key: &str,
 	) -> Result<Value> {
 		let participant = aidash_domain::topology::team::TOOLS.contains(&op)
+			&& !(op == "queue_wave_read" && run.agent_id == aidash_domain::tool::conductor::ID)
 			&& run.is_local(f.config.deployment.as_str());
 
 		if !participant
@@ -1183,7 +1184,7 @@ async fn invoke(
 		return Err(Error::Forbidden);
 	}
 	access.require(&thread, "thread.read").await?;
-	let read_only = matches!(op, "topology_check" | "task_plan_read");
+	let read_only = matches!(op, "topology_check" | "task_plan_read" | "queue_wave_read");
 	if !read_only {
 		teams::require_open_root(access, run.thread_id).await?;
 	}
@@ -1413,6 +1414,9 @@ async fn invoke(
 	}
 
 	match op {
+		"queue_wave_read" => {
+			return work_queues::deliveries::conductor_wave(access, run, &input).await;
+		}
 		"task_plan_apply" => return plan::apply(access, f, run, input, key).await,
 		"task_plan_read" => {
 			return Ok(serde_json::to_value(

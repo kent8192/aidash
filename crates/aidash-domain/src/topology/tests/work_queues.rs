@@ -210,6 +210,7 @@ fn load_balancing_requires_queue_completion_criteria() {
 fn item_criteria_override_the_queue_criteria() {
 	// Arrange
 	let lb = LoadBalancing {
+		acceptance: None,
 		queue: "docs".into(),
 		members: vec!["a".into()],
 		source: None,
@@ -495,4 +496,88 @@ fn concurrent_manifests_bind_only_the_work_for_their_node_task() {
 		}]
 	);
 	assert!(!work.unfinished("finish"));
+}
+
+#[test]
+fn queue_delivery_and_wave_tools_follow_recipient_and_feeder_routes() {
+	let mut doc = flow(
+		&[
+			"feeder",
+			"q1_in",
+			"q1_out",
+			"q2_entry",
+			"collector",
+			"observer",
+		],
+		&["feeder"],
+		&["collector"],
+		&[("feeder", "observer")],
+		&[
+			("feeder", "q1_in"),
+			("q1_in", "q1_out"),
+			("q1_out", "q2_entry"),
+			("q2_entry", "collector"),
+		],
+	);
+	doc.load_balancing = vec![
+		LoadBalancing {
+			acceptance: None,
+			queue: "q1".into(),
+			members: vec!["q1_in".into(), "q1_out".into()],
+			source: None,
+			scaling: None,
+			completion_criteria: "Process q1 item.".into(),
+			why: "Scale q1 items.".into(),
+		},
+		LoadBalancing {
+			acceptance: None,
+			queue: "q2".into(),
+			members: vec!["q2_entry".into()],
+			source: None,
+			scaling: None,
+			completion_criteria: "Process q2 item.".into(),
+			why: "Scale q2 items.".into(),
+		},
+	];
+	assert!(validate(&doc, &ALL_PARTICIPANTS).is_empty());
+
+	let feeder_tools = team::tools(&doc, "feeder");
+	assert!(feeder_tools.contains(&"queue_enqueue"));
+	assert!(feeder_tools.contains(&"queue_wave_read"));
+	assert!(!feeder_tools.contains(&"queue_delivery_read"));
+	assert!(!feeder_tools.contains(&"queue_delivery_decide"));
+
+	for internal in ["q1_in", "q1_out"] {
+		let tools = team::tools(&doc, internal);
+		assert!(!tools.contains(&"queue_enqueue"), "{internal}: {tools:?}");
+		assert!(!tools.contains(&"queue_wave_read"), "{internal}: {tools:?}");
+		assert!(
+			!tools.contains(&"queue_delivery_read"),
+			"{internal}: {tools:?}"
+		);
+		assert!(
+			!tools.contains(&"queue_delivery_decide"),
+			"{internal}: {tools:?}"
+		);
+	}
+
+	// Queued recipient in Q2 receiving deliveries from Q1 exit.
+	let q2_recipient_tools = team::tools(&doc, "q2_entry");
+	assert!(q2_recipient_tools.contains(&"queue_delivery_read"));
+	assert!(q2_recipient_tools.contains(&"queue_delivery_decide"));
+	assert!(!q2_recipient_tools.contains(&"queue_wave_read"));
+	assert!(!q2_recipient_tools.contains(&"queue_enqueue"));
+
+	// Outside recipient receiving deliveries from Q2 exit.
+	let collector_tools = team::tools(&doc, "collector");
+	assert!(collector_tools.contains(&"queue_delivery_read"));
+	assert!(collector_tools.contains(&"queue_delivery_decide"));
+	assert!(!collector_tools.contains(&"queue_wave_read"));
+	assert!(!collector_tools.contains(&"queue_enqueue"));
+
+	// Passive ask participant is neither a feeder nor a delivery recipient.
+	let observer_tools = team::tools(&doc, "observer");
+	assert!(!observer_tools.contains(&"queue_wave_read"));
+	assert!(!observer_tools.contains(&"queue_delivery_read"));
+	assert!(!observer_tools.contains(&"queue_delivery_decide"));
 }

@@ -20,11 +20,14 @@ import {
 } from "./document";
 import { TopologyGraph } from "./graph";
 import {
+  deliveryCountLabels,
   formatWaveLabel,
   itemJoinParticipants,
   resolveSelectedItem,
   resolveSelectedQueue,
   sortedItemHistory,
+  summarizeDeliveries,
+  summarizeItemDeliveries,
   translateItemLabel,
 } from "./work-queue-view";
 const memberRef = (p: Member) =>
@@ -99,6 +102,10 @@ function WorkQueueBadge({
   onClick: () => void;
 }) {
   const { t } = useI18n();
+  const deliveryLabels = deliveryCountLabels(
+    summarizeDeliveries(summary?.items),
+    t,
+  );
   const hasHold =
     summary?.circuit_broken ||
     !!summary?.sign_in_hold ||
@@ -151,6 +158,9 @@ function WorkQueueBadge({
               ? `/${summary.max_concurrency}`
               : ""}
           </span>
+          {deliveryLabels.map((label) => (
+            <span key={label}>· {label}</span>
+          ))}
           {summary.capacity_waiting && <span>· {t("wqCapacityWaiting")}</span>}
           {summary.circuit_broken && <span>· {t("wqCircuitBroken")}</span>}
           {summary.sign_in_hold && <span>· {t("wqSignInRequired")}</span>}
@@ -221,6 +231,44 @@ function WorkQueueItemDetails({
           </ul>
         )}
       </div>
+      {item.deliveries && item.deliveries.length > 0 && (
+        <div className="space-y-1">
+          <p className="font-medium">{t("wqItemDeliveries")}</p>
+          <ul
+            aria-label={`${t("wqItemDeliveries")} · ${item.item_id}`}
+            className="space-y-1"
+          >
+            {item.deliveries.map((delivery, index) => (
+              <li
+                key={`${delivery.recipient}-${index}`}
+                className="flex flex-wrap items-center gap-1.5"
+              >
+                <strong className="font-mono">{delivery.recipient}</strong>
+                <span className="rounded border px-1">
+                  {translateItemLabel(t, "wqDeliveryState_", delivery.state)}
+                </span>
+                <span className="font-mono text-muted-foreground">
+                  {t("wqDeliveryVersion")} {delivery.version}
+                </span>
+                <span className="rounded border px-1 text-muted-foreground">
+                  {t("wqEvidence")}:{" "}
+                  {translateItemLabel(t, "wqEvidence_", delivery.evidence)}
+                </span>
+                {delivery.reason?.trim() && (
+                  <span className="text-muted-foreground">
+                    · {t("wqDeliveryReason")}:{" "}
+                    {translateItemLabel(
+                      t,
+                      "wqDeliveryReason_",
+                      delivery.reason.trim(),
+                    )}
+                  </span>
+                )}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       {item.participants && item.participants.length > 0 && (
         <div className="space-y-1">
           <p className="font-medium">{t("wqItemParticipants")}</p>
@@ -388,6 +436,10 @@ export function TopologyPicture({
   const queueLimit = resolvedQueue
     ? queueLimits.find((limit) => limit.queue === selectedQueue)
     : undefined;
+  const queueDeliveryLabels = deliveryCountLabels(
+    summarizeDeliveries(queueSummary?.items),
+    t,
+  );
   const expandedItem = resolveSelectedItem(selectedItemId, queueSummary);
   const choose = (id: string) => {
     select(id);
@@ -558,6 +610,9 @@ export function TopologyPicture({
                 : ""}
             </p>
           )}
+          {queueSummary && queueDeliveryLabels.length > 0 && (
+            <p className="text-xs">{queueDeliveryLabels.join(" · ")}</p>
+          )}
           {queueSummary?.capacity_waiting && (
             <p className="text-xs text-destructive" role="status">
               {t("wqCapacityWaiting")}
@@ -589,6 +644,10 @@ export function TopologyPicture({
             <ul aria-label={t("wqItems")} className="divide-y rounded border">
               {queueSummary.items.map((item) => {
                 const isSelected = expandedItem?.item_id === item.item_id;
+                const itemDeliveryLabels = deliveryCountLabels(
+                  summarizeItemDeliveries(item.deliveries),
+                  t,
+                );
                 return (
                   <li key={item.item_id} className="space-y-1 p-2 text-xs">
                     <div className="flex flex-wrap items-center gap-2">
@@ -653,6 +712,11 @@ export function TopologyPicture({
                         {item.acp.saved_files &&
                           item.acp.saved_files.length > 0 &&
                           ` · ${item.acp.saved_files.map((f) => f.path).join(", ")}`}
+                      </p>
+                    )}
+                    {itemDeliveryLabels.length > 0 && (
+                      <p className="text-muted-foreground">
+                        {itemDeliveryLabels.join(" · ")}
                       </p>
                     )}
                     {expandedItem && expandedItem.item_id === item.item_id && (

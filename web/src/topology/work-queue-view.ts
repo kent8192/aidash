@@ -1,9 +1,88 @@
 import type {
+  DeliveryView,
   ManifestEntry,
   QueueItemHistoryEntry,
   WorkQueueSummary,
 } from "./api.ts";
 import { backFor, type LoadBalancing, type Topology } from "./document.ts";
+
+export type DeliveryCounts = {
+  total: number;
+  undecided: number;
+  on_hold: number;
+  accepted: number;
+  rejected: number;
+};
+
+export function summarizeItemDeliveries(
+  deliveries?: readonly DeliveryView[],
+): DeliveryCounts {
+  const counts: DeliveryCounts = {
+    total: 0,
+    undecided: 0,
+    on_hold: 0,
+    accepted: 0,
+    rejected: 0,
+  };
+  if (!deliveries?.length) return counts;
+  for (const delivery of deliveries) {
+    counts.total += 1;
+    switch (delivery.state) {
+      case "undecided":
+        counts.undecided += 1;
+        break;
+      case "on_hold":
+        counts.on_hold += 1;
+        break;
+      case "accepted":
+        counts.accepted += 1;
+        break;
+      case "rejected":
+        counts.rejected += 1;
+        break;
+    }
+  }
+  return counts;
+}
+
+export function summarizeDeliveries(
+  items?: readonly ManifestEntry[],
+): DeliveryCounts {
+  const counts: DeliveryCounts = {
+    total: 0,
+    undecided: 0,
+    on_hold: 0,
+    accepted: 0,
+    rejected: 0,
+  };
+  if (!items?.length) return counts;
+  for (const item of items) {
+    const itemCounts = summarizeItemDeliveries(item.deliveries);
+    counts.total += itemCounts.total;
+    counts.undecided += itemCounts.undecided;
+    counts.on_hold += itemCounts.on_hold;
+    counts.accepted += itemCounts.accepted;
+    counts.rejected += itemCounts.rejected;
+  }
+  return counts;
+}
+
+export function deliveryCountLabels(
+  counts: DeliveryCounts,
+  t: (key: string) => string,
+): string[] {
+  if (counts.total === 0) return [];
+  const parts = [
+    `${t("wqDeliveries")} ${counts.total}`,
+    `${t("wqAccepted")} ${counts.accepted}`,
+    `${t("wqOnHold")} ${counts.on_hold}`,
+    `${t("wqRejected")} ${counts.rejected}`,
+  ];
+  if (counts.undecided > 0) {
+    parts.push(`${t("wqUndecided")} ${counts.undecided}`);
+  }
+  return parts;
+}
 
 export function formatWaveLabel(
   wave: string,

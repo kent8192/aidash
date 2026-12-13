@@ -63,6 +63,15 @@ export type QueueItemHistoryEntry = {
   request_id?: string | null;
   reason?: string | null;
 };
+export type DeliveryState = "undecided" | "on_hold" | "accepted" | "rejected";
+export type DeliveryEvidenceStatus = "verified" | "absent" | "unverifiable";
+export type DeliveryView = {
+  recipient: string;
+  state: DeliveryState;
+  version: number;
+  reason?: string | null;
+  evidence: DeliveryEvidenceStatus;
+};
 export type ManifestEntry = {
   item_id: string;
   wave: string;
@@ -79,6 +88,7 @@ export type ManifestEntry = {
   participants?: QueueItemParticipant[];
   history?: QueueItemHistoryEntry[];
   topology?: Topology | null;
+  deliveries?: DeliveryView[];
 };
 export type SignInHold = {
   profile: { requester: string; harness: string };

@@ -1283,6 +1283,7 @@ async fn deliver(
 				})
 				.transpose()?;
 			let request = format!("team-node:{}:{key}:{i}", sender.id);
+			work_queues::deliveries::bind_node(&mut state.runtime, who, &request, None);
 			let (task, model) = nodes::handoff(
 				access,
 				f,
@@ -1294,10 +1295,12 @@ async fn deliver(
 				who,
 				state.revision,
 				node_inputs,
+				work_queues::deliveries::node_references(&state.runtime, &request),
 				state.cause_at(route_sequence),
 				agent.as_ref(),
 			)
 			.await?;
+			work_queues::deliveries::node_task(&mut state.runtime, &request, task.id, false);
 			state
 				.change(
 					&mut **access.tx,
@@ -1617,6 +1620,7 @@ pub(super) async fn deliver_queue_notice(
 	{
 		// Settlement has only the store transaction. Reserve these pieces
 		// until the post-commit dispatcher has the creator's live authority.
+		work_queues::deliveries::bind_node(&mut state.runtime, &who, &key, None);
 		let delivery = work_queues::PendingNode::Notice {
 			seat: who,
 			target: aidash_domain::nodes::NodeAddress::parse(node)?,
@@ -1667,6 +1671,13 @@ pub(super) async fn deliver_queue_notice(
 		.await?;
 		Some((message.id, key.clone()))
 	};
+	let task = member.task;
+	work_queues::deliveries::bind_member(
+		&mut state.runtime,
+		&who,
+		task,
+		Message::keyed_id(thread, &key),
+	);
 	let journaled_member = state.state.members.contains_key(&who);
 	if journaled_member {
 		state
@@ -1798,6 +1809,14 @@ async fn deliver_local(
 		admit_notice(access, f, id, &message, &key).await?;
 	}
 	if let Some(participant) = notice.recipient {
+		let task = state
+			.runtime
+			.members
+			.get(&participant)
+			.or_else(|| state.runtime.draining_members.get(&participant))
+			.ok_or(Error::Forbidden)?
+			.task;
+		work_queues::deliveries::bind_member(&mut state.runtime, &participant, task, message.id);
 		let m = state
 			.runtime
 			.members
@@ -2606,6 +2625,16 @@ async fn participate_inner(
 			.ok_or(Error::Forbidden)?;
 		(id, true)
 	};
+	// Reads always re-evaluate authority, even when the caller reuses a call key.
+	if op == "queue_delivery_read" {
+		return work_queues::deliveries::read(access, &state, run, &who, &input).await;
+	}
+	if op == "queue_wave_read" {
+		return work_queues::deliveries::wave(access, &state, run, Some(&who), &input).await;
+	}
+	if op == "queue_delivery_decide" {
+		work_queues::deliveries::authorize(&state, run, &who, &input)?;
+	}
 	let file_exchange = input
 		.get("files")
 		.map(|_| file_exchange_id(run.id, key, &input));
@@ -2620,6 +2649,21 @@ async fn participate_inner(
 	)
 	.await?
 	{
+		return Ok(result);
+	}
+	if op == "queue_delivery_decide" {
+		let result =
+			work_queues::deliveries::decide(access, f, &mut state, run, &who, &input).await?;
+		persist(access, root, &mut state).await?;
+		SubnodeOperationReceipt::save(
+			&mut **access.tx,
+			&access.identity.tenant,
+			run.id,
+			&key,
+			&signature,
+			result.clone(),
+		)
+		.await?;
 		return Ok(result);
 	}
 	if in_queue_item {

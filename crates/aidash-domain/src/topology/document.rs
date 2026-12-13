@@ -157,7 +157,19 @@ impl Thread {
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct AcceptanceRequirement {
+	#[schemars(length(min = 1))]
+	pub recipients: Vec<String>,
+	#[serde(default)]
+	pub require_evidence: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct LoadBalancing {
+	/// A downstream Goal condition evaluated after judgment and Fold.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub acceptance: Option<AcceptanceRequirement>,
 	pub queue: String,
 	#[schemars(length(min = 1))]
 	pub members: Vec<String>,

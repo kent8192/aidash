@@ -582,6 +582,7 @@ mod tests {
 				pass("out", "reader", "sink"),
 			],
 			load_balancing: vec![aidash_domain::topology::LoadBalancing {
+				acceptance: None,
 				queue: "pages".into(),
 				members: vec!["reader".into()],
 				source: None,
@@ -749,5 +750,126 @@ mod tests {
 		assert!(tools.contains(&"ask"));
 		assert!(tools.contains(&"pass"));
 		assert!(!tools.contains(&"queue_enqueue"));
+	}
+
+	#[test]
+	fn resolve_conducted_authority_grants_delivery_and_wave_tools_to_members_draining_and_queued_recipients()
+	 {
+		let doc = Topology {
+			participants: vec![
+				agent("feeder", "Submit wave items."),
+				agent("reader", "Read an item in q1."),
+				agent("q2_reviewer", "Review q1 deliveries inside q2."),
+				agent("collector", "Collect final outputs."),
+			],
+			threads: vec![
+				pass("intake", "feeder", "reader"),
+				pass("q1_to_q2", "reader", "q2_reviewer"),
+				pass("out", "q2_reviewer", "collector"),
+			],
+			load_balancing: vec![
+				aidash_domain::topology::LoadBalancing {
+					acceptance: None,
+					queue: "q1".into(),
+					members: vec!["reader".into()],
+					source: None,
+					scaling: None,
+					completion_criteria: "Read item.".into(),
+					why: "Scale q1.".into(),
+				},
+				aidash_domain::topology::LoadBalancing {
+					acceptance: None,
+					queue: "q2".into(),
+					members: vec!["q2_reviewer".into()],
+					source: None,
+					scaling: None,
+					completion_criteria: "Review item.".into(),
+					why: "Scale q2.".into(),
+				},
+			],
+			entry_points: vec!["feeder".into()],
+			exit_points: vec!["collector".into()],
+			why_entry_exit: "feeder feeds q1, q1 delivers to q2, q2 delivers to collector.".into(),
+		};
+
+		let mut saved = saved_from(doc.clone(), 1);
+		let feeder_task = Uuid::new_v4();
+		let feeder_run = Uuid::new_v4();
+		saved.runtime.members.insert(
+			"feeder".into(),
+			serde_json::from_value(json!({
+				"task": feeder_task,
+				"run": feeder_run,
+				"allowance": allowance(&[], &[]),
+				"agent": {"id": "feeder", "version": "1.0.0"},
+			}))
+			.unwrap(),
+		);
+		let collector_task = Uuid::new_v4();
+		let collector_run = Uuid::new_v4();
+		saved.runtime.draining_members.insert(
+			"collector".into(),
+			serde_json::from_value(json!({
+				"task": collector_task,
+				"run": collector_run,
+				"allowance": allowance(&[], &[]),
+				"agent": {"id": "collector", "version": "1.0.0"},
+			}))
+			.unwrap(),
+		);
+
+		let q2_task = Uuid::new_v4();
+		let q2_run = Uuid::new_v4();
+		let slot2: QueuedSlot = queued_slots(&doc)
+			.into_iter()
+			.find(|slot| slot.queue == "q2")
+			.unwrap();
+		let mut q2_rt = WorkQueueRuntime::new("q2", Some(2), slot2);
+		let mut exec = ItemExecution::new("p1", 1, BTreeSet::from(["q2_reviewer".into()]));
+		exec.document = Some(doc);
+		exec.phase = ItemPhase::Running;
+		exec.participants = BTreeMap::from([(
+			"q2_reviewer".into(),
+			ItemParticipant {
+				name: "q2_reviewer".into(),
+				kind: ItemParticipantKind::Agent,
+				task: q2_task,
+				run: Some(q2_run),
+				status: ItemParticipantStatus::Working,
+				attempts: 1,
+				wait_reason: None,
+				role_prompt: None,
+			},
+		)]);
+		q2_rt.executions.insert("p1".into(), exec);
+		saved.runtime.queues.insert("q2".into(), q2_rt);
+
+		let (_, feeder_tools) =
+			resolve_conducted_authority(&saved, feeder_run, feeder_task, Allowance::default());
+		let feeder_tools = feeder_tools.unwrap();
+		assert!(feeder_tools.contains(&"queue_enqueue"));
+		assert!(feeder_tools.contains(&"queue_wave_read"));
+		assert!(!feeder_tools.contains(&"queue_delivery_read"));
+		assert!(!feeder_tools.contains(&"queue_delivery_decide"));
+
+		let (_, q2_tools) =
+			resolve_conducted_authority(&saved, q2_run, q2_task, Allowance::default());
+		let q2_tools = q2_tools.unwrap();
+		assert!(q2_tools.contains(&"queue_delivery_read"));
+		assert!(q2_tools.contains(&"queue_delivery_decide"));
+		assert!(!q2_tools.contains(&"queue_wave_read"));
+		assert!(!q2_tools.contains(&"queue_enqueue"));
+
+		let (_, collector_tools) = resolve_conducted_authority(
+			&saved,
+			collector_run,
+			collector_task,
+			Allowance::default(),
+		);
+		let collector_tools = collector_tools.unwrap();
+		assert!(collector_tools.contains(&"queue_delivery_read"));
+		assert!(collector_tools.contains(&"queue_delivery_decide"));
+		assert!(!collector_tools.contains(&"queue_wave_read"));
+		assert!(!collector_tools.contains(&"queue_enqueue"));
 	}
 }

@@ -254,6 +254,10 @@ pub trait PluginInputs: Send + Sync {
 /// Memory and task operations must retain their policy locks and durable writes.
 #[async_trait]
 pub trait ToolOperations: Send + Sync {
+	/// A receiving Node's executor may itself be a Work Queue recipient.
+	fn is_remote_receiver(&self) -> bool {
+		false
+	}
 	/// Execute one cell in this Run's isolated Journal Query session.
 	async fn journal_query(
 		&self,

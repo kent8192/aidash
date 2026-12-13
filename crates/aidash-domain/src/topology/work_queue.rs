@@ -1,6 +1,7 @@
 //! Pure domain state machine for Work Queues, congestion-driven dynamic scaling,
 //! circuit breaking, per-item output isolation, and ACP External Agent
 //! concurrency and Shared Outage contracts (ADR 0193).
+pub mod delivery;
 pub mod execution;
 
 use super::{QueueItemInput, QueueItemSpec};
@@ -534,6 +535,8 @@ pub struct QueueEvent {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ManifestEntry {
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub deliveries: Vec<delivery::DeliveryView>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub wave_name: Option<String>,
 	#[serde(default)]
@@ -1094,6 +1097,7 @@ impl WorkQueueState {
 impl QueueItemRecord {
 	pub fn to_manifest_entry(&self) -> ManifestEntry {
 		ManifestEntry {
+			deliveries: Vec::new(),
 			wave_name: self.wave_name.clone(),
 			attempts: self.attempts,
 			wait_reason: (self.awaiting_correction && !self.status.is_terminal())

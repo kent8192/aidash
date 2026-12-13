@@ -1,0 +1,697 @@
+//! Bind a released result to the Task that received it. References are addresses,
+//! never capabilities. Reads use the live authority, including on retry.
+use super::*;
+use crate::apps::workspaces::repositories::topology_history::filter_current_queues;
+use aidash_domain::topology::work_queue::delivery::{
+	Counts, Decision, DecisionState, Delivery, Destination, Evidence, EvidenceStatus,
+};
+
+pub(super) fn label(exec: &mut ItemExecution) {
+	exec.held_outside.label_results(|recipient, requests| {
+		let id = Uuid::new_v4();
+		exec.deliveries
+			.insert(id, Delivery::new(recipient.to_owned(), requests.cloned()));
+		id
+	});
+}
+
+fn bind(runtime: &mut teams::Runtime, who: &str, destination: Destination) {
+	let mut ids: BTreeSet<_> = runtime
+		.work
+		.take_released_results(who)
+		.into_iter()
+		.collect();
+	if ids.is_empty() {
+		return;
+	}
+	for exec in runtime
+		.queues
+		.values_mut()
+		.flat_map(|q| q.executions.values_mut())
+	{
+		for (id, delivery) in &mut exec.deliveries {
+			if ids.remove(id)
+				&& delivery.recipient == who
+				&& delivery.destination == Destination::Waiting
+			{
+				delivery.destination = destination.clone();
+			}
+		}
+		if ids.is_empty() {
+			break;
+		}
+	}
+}
+
+pub(crate) fn bind_member(runtime: &mut teams::Runtime, who: &str, task: Uuid, message: Uuid) {
+	bind(runtime, who, Destination::Member { task, message });
+}
+
+pub(super) fn bind_queue(runtime: &mut teams::Runtime, who: &str, queue: &str, item: &str) {
+	bind(
+		runtime,
+		who,
+		Destination::Queue {
+			queue: queue.to_owned(),
+			item: item.to_owned(),
+		},
+	);
+}
+
+pub(crate) fn bind_node(runtime: &mut teams::Runtime, who: &str, key: &str, task: Option<Uuid>) {
+	bind(
+		runtime,
+		who,
+		Destination::Node {
+			key: key.to_owned(),
+			task,
+			delivered: false,
+		},
+	);
+}
+
+pub(crate) fn node_task(runtime: &mut teams::Runtime, key: &str, id: Uuid, ack: bool) {
+	for delivery in runtime
+		.queues
+		.values_mut()
+		.flat_map(|q| q.executions.values_mut())
+		.flat_map(|e| e.deliveries.values_mut())
+	{
+		if let Destination::Node {
+			key: original,
+			task,
+			delivered,
+		} = &mut delivery.destination
+			&& original == key
+			&& task.is_none_or(|t| t == id)
+		{
+			*task = Some(id);
+			*delivered |= ack;
+		}
+	}
+}
+
+fn reference(input: &Value) -> Result<Uuid> {
+	input["delivery_ref"]
+		.as_str()
+		.and_then(|s| Uuid::parse_str(s).ok())
+		.ok_or_else(|| Error::Invalid("Provide the delivery_ref from the notice.".into()))
+}
+
+fn recipient(runtime: &teams::Runtime, run: &Run, who: &str, d: &Delivery) -> bool {
+	if d.recipient != who || !d.delivered() {
+		return false;
+	}
+	match &d.destination {
+		Destination::Member { task, .. } => {
+			*task == run.task_id
+				&& runtime
+					.members
+					.get(who)
+					.into_iter()
+					.chain(runtime.draining_members.get(who))
+					.any(|m| m.task == *task && m.run == Some(run.id))
+		}
+		Destination::Queue { queue, item } => runtime
+			.queues
+			.get(queue)
+			.and_then(|q| q.executions.get(item))
+			.and_then(|e| e.participants.get(who))
+			.is_some_and(|p| p.task == run.task_id && p.run == Some(run.id)),
+		Destination::Node { .. } | Destination::Waiting => false,
+	}
+}
+
+fn locate(runtime: &teams::Runtime, id: Uuid) -> Option<(&str, &str, &Delivery)> {
+	runtime.queues.iter().find_map(|(name, q)| {
+		q.executions
+			.iter()
+			.find_map(|(item, e)| Some((name.as_str(), item.as_str(), e.deliveries.get(&id)?)))
+	})
+}
+
+pub(crate) fn authorize(state: &Saved, run: &Run, who: &str, input: &Value) -> Result<()> {
+	let (_, _, d) = locate(&state.runtime, reference(input)?).ok_or(Error::Forbidden)?;
+	if !recipient(&state.runtime, run, who, d) {
+		return Err(Error::Forbidden);
+	}
+	Ok(())
+}
+
+/// Check the same Task, descendant, Run and completion visibility as Replay.
+/// Never interpret a redacted or missing history as a skipped optional Ask.
+async fn visible(access: &mut Access, q: &WorkQueueRuntime, item: &str) -> Result<bool> {
+	let mut summary = q.summary();
+	summary.items.retain(|entry| entry.item_id == item);
+	filter_current_queues(access, std::slice::from_mut(&mut summary)).await?;
+	Ok(summary.items.first().is_some_and(|entry| {
+		entry.child_task_id.is_some()
+			&& !entry.history.is_empty()
+			&& entry.history == q.executions[item].history
+	}))
+}
+
+async fn evidence(
+	access: &mut Access,
+	q: &WorkQueueRuntime,
+	item: &str,
+	d: &Delivery,
+) -> Result<Evidence> {
+	let exec = &q.executions[item];
+	if !visible(access, q, item).await? {
+		return Ok(Evidence::unavailable());
+	}
+	let Some(doc) = &exec.document else {
+		return Ok(Evidence::unavailable());
+	};
+	// Check the whole possible Ask surface, even for a skipped optional Ask.
+	// This keeps a denied path indistinguishable from missing records.
+	for link in &doc.threads {
+		if !link
+			.ask
+			.iter()
+			.any(|[from, _]| exec.participants.contains_key(from))
+		{
+			continue;
+		}
+		let Some(id) = exec.links.get(&link.id) else {
+			return Ok(Evidence::unavailable());
+		};
+		let resource = match access.thread(*id).await {
+			Ok(resource) => resource,
+			Err(Error::Forbidden | Error::NotFound(_)) => return Ok(Evidence::unavailable()),
+			Err(e) => return Err(e),
+		};
+		if !access.decide(&resource, "thread.read").await? {
+			return Ok(Evidence::unavailable());
+		}
+	}
+	Ok(d.evidence(&exec.history))
+}
+
+fn response(id: Uuid, q: &WorkQueueRuntime, item: &str, d: &Delivery, evidence: Evidence) -> Value {
+	json!({"delivery_ref":id,"queue":q.state.queue,"wave":q.state.items[item].wave,
+        "item_id":item,"recipient":d.recipient,"version":d.version(),"state":d.state(),
+        "reason":d.decisions.last().and_then(|decision|decision.reason),"evidence":evidence})
+}
+
+pub(crate) async fn read(
+	access: &mut Access,
+	state: &Saved,
+	run: &Run,
+	who: &str,
+	input: &Value,
+) -> Result<Value> {
+	let id = reference(input)?;
+	let Some((queue, item, d)) = locate(&state.runtime, id) else {
+		return legacy(access, &state.runtime, run, who, id).await;
+	};
+	if !recipient(&state.runtime, run, who, d) {
+		return Err(Error::Forbidden);
+	}
+	let q = &state.runtime.queues[queue];
+	Ok(response(
+		id,
+		q,
+		item,
+		d,
+		evidence(access, q, item, d).await?,
+	))
+}
+
+/// Old notices have no host reference. Only an actual input ledger entry with
+/// the server's deterministic key can stand in for one. Never search message text.
+async fn legacy(
+	access: &mut Access,
+	runtime: &teams::Runtime,
+	run: &Run,
+	who: &str,
+	id: Uuid,
+) -> Result<Value> {
+	for (name, q) in &runtime.queues {
+		for (item, exec) in &q.executions {
+			if !exec.deliveries.is_empty() || exec.phase != ItemPhase::Completed {
+				continue;
+			}
+			for (index, event) in exec
+				.history
+				.iter()
+				.filter(|e| e.operation == "deliver")
+				.enumerate()
+			{
+				if event.to.as_deref() != Some(who) {
+					continue;
+				}
+				let key = format!(
+					"{}queue:{name}:{item}:{index}",
+					aidash_domain::run_input::TEAM_NOTICE_PREFIX
+				);
+				if Message::keyed_id(run.thread_id, &key) != id {
+					continue;
+				}
+				let found = native::query(
+					&Query::select()
+						.column(Alias::new("seq"))
+						.from(Alias::new("run_inputs"))
+						.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+						.and_where(Expr::col("message_id").eq(Expr::value(id)))
+						.and_where(Expr::col("idempotency_key").eq(key))
+						.to_string(PostgresQueryBuilder),
+				)
+				.fetch_optional(&mut **access.tx)
+				.await?;
+				if found.is_none() {
+					return Err(Error::Forbidden);
+				}
+				let d = Delivery::new(who.to_owned(), legacy_requests(exec, who));
+				return Ok(response(
+					id,
+					q,
+					item,
+					&d,
+					evidence(access, q, item, &d).await?,
+				));
+			}
+		}
+	}
+	Err(Error::Forbidden)
+}
+
+fn legacy_requests(exec: &ItemExecution, who: &str) -> Option<BTreeSet<String>> {
+	if exec.entries.len()!=1 || exec.judge_not_yet_attempts!=0 || exec.source_link.is_some()
+        || exec.history.iter().enumerate().any(|(i,e)|e.seq!=i as u64+1 || matches!(e.operation.as_str(),
+            "back_pass"|"not_yet"|"correction_received"|"retry"|"host_return" if e.request_id.is_none())) {
+        return None;
+    }
+	let entry = exec.entries.first()?;
+	let mut passes = exec.history.iter().filter(|e| e.operation == "pass");
+	let exit = passes.next()?;
+	if passes.next().is_some()
+		|| exit.from.as_ref() != Some(entry)
+		|| exit.to.as_deref() != Some(who)
+		|| !exec
+			.history
+			.iter()
+			.any(|e| e.operation == "complete" && e.seq > exit.seq)
+	{
+		return None;
+	}
+	let mut requests = BTreeSet::new();
+	for event in &exec.history {
+		if event.operation == "ask"
+			&& (event.from.as_ref() != Some(entry)
+				|| event.seq >= exit.seq
+				|| !requests.insert(event.request_id.clone()?))
+		{
+			return None;
+		}
+		if matches!(event.operation.as_str(), "host_return" | "work_return")
+			&& (!requests.contains(event.request_id.as_ref()?) || event.seq >= exit.seq)
+		{
+			return None;
+		}
+	}
+	(!requests.is_empty()).then_some(requests)
+}
+
+fn decision(input: &Value) -> Result<(u64, Decision)> {
+	let expected = input["expected_version"]
+		.as_u64()
+		.ok_or_else(|| Error::Invalid("Provide the current decision version.".into()))?;
+	let next = serde_json::from_value(
+		json!({"decision":input["decision"],"reason":input["reason"],
+        "explanation":input["explanation"]}),
+	)
+	.map_err(|_| Error::Invalid("Invalid delivery decision or reason.".into()))?;
+	Ok((expected, next))
+}
+
+fn submitter(runtime: &teams::Runtime, queue: &str, item: &str) -> Option<Uuid> {
+	let q = &runtime.queues[queue];
+	let wave = &q.state.items[item].wave;
+	match q.wave_waiters.get(wave)? {
+		None => runtime.conductor,
+		Some(seat) => {
+			runtime
+				.members
+				.get(seat)
+				.into_iter()
+				.chain(runtime.draining_members.get(seat))
+				.find(|m| Some(m.task) == q.executions[item].submitter_task)?
+				.run
+		}
+	}
+}
+
+pub(crate) async fn decide(
+	access: &mut Access,
+	f: &Federation,
+	state: &mut Saved,
+	run: &Run,
+	who: &str,
+	input: &Value,
+) -> Result<Value> {
+	authorize(state, run, who, input)?;
+	apply_decision(access, f, state, input).await
+}
+
+pub(crate) async fn apply_decision(
+	access: &mut Access,
+	f: &Federation,
+	state: &mut Saved,
+	input: &Value,
+) -> Result<Value> {
+	let id = reference(input)?;
+	let (queue, item, d) = locate(&state.runtime, id).ok_or(Error::Forbidden)?;
+	let (expected, next) = decision(input)?;
+	let prior = d.state();
+	let mut updated = d.clone();
+	updated
+		.decide(expected, next)
+		.map_err(|why| Error::Conflict(why.into()))?;
+	let q = &state.runtime.queues[queue];
+	let who = &d.recipient;
+	let required = q.executions[item]
+		.requirement(queue)
+		.filter(|r| r.recipients.contains(who));
+	let requires_proof =
+		required.is_some_and(|r| r.require_evidence) && updated.state() == DecisionState::Accepted;
+	if updated.waiting_for_evidence || requires_proof {
+		let status = evidence(access, q, item, d).await?.status;
+		updated.verified_at_acceptance = requires_proof && status == EvidenceStatus::Verified;
+		updated.waiting_for_evidence = status == EvidenceStatus::Unverifiable;
+	}
+	let blocked = required.is_some()
+		&& (updated.state() == DecisionState::Rejected
+			|| (requires_proof
+				&& !updated.verified_at_acceptance
+				&& !updated.waiting_for_evidence));
+	updated.reported_block = blocked;
+	let output = json!({"delivery_ref":id,"state":updated.state(),"version":updated.version()});
+	let mut recipients = BTreeSet::new();
+	if prior != DecisionState::Undecided || updated.state() != DecisionState::Accepted || blocked {
+		recipients.extend(submitter(&state.runtime, queue, item));
+	}
+	if blocked {
+		recipients.extend(state.runtime.conductor);
+	}
+	for target in recipients {
+		let notice = json!({"queue":queue,"wave":q.state.items[item].wave,"item_id":item,"recipient":who,"plan_change_required":blocked,
+            "state":updated.state(),"version":updated.version(),"reason":updated.decisions.last().and_then(|v|v.reason)});
+		notify_run_caused(
+			&f.store,
+			access.tx.native_mut(),
+			target,
+			&format!("Work Queue decision\n{notice}"),
+			format!(
+				"{}decision:{id}:{}",
+				aidash_domain::run_input::TEAM_NOTICE_PREFIX,
+				updated.version()
+			),
+			state.cause(),
+		)
+		.await?;
+	}
+	let (queue, item) = (queue.to_owned(), item.to_owned());
+	state
+		.runtime
+		.queues
+		.get_mut(&queue)
+		.and_then(|q| q.executions.get_mut(&item))
+		.ok_or(Error::Forbidden)?
+		.deliveries
+		.insert(id, updated);
+	Ok(output)
+}
+
+fn wave_key(input: &Value) -> Result<(&str, &str)> {
+	input["queue"]
+		.as_str()
+		.zip(input["wave"].as_str())
+		.ok_or_else(|| Error::Invalid("Name the queue and its host-assigned wave ID.".into()))
+}
+
+pub(crate) async fn wave(
+	access: &mut Access,
+	state: &Saved,
+	run: &Run,
+	caller: Option<&str>,
+	input: &Value,
+) -> Result<Value> {
+	let (queue, wave) = wave_key(input)?;
+	let q = state.runtime.queues.get(queue).ok_or(Error::Forbidden)?;
+	if let Some(who) = caller {
+		if q.wave_waiters.get(wave).and_then(|w| w.as_deref()) != Some(who) {
+			return Err(Error::Forbidden);
+		}
+	} else if state.runtime.conductor != Some(run.id) {
+		return Err(Error::Forbidden);
+	}
+	let selected: BTreeSet<String> = serde_json::from_value(
+		input
+			.get("recipients")
+			.cloned()
+			.unwrap_or_else(|| json!([])),
+	)?;
+	let mut counts = Counts::default();
+	let mut items = Vec::new();
+	let mut completed = 0;
+	let mut summary = q.summary();
+	summary.items.retain(|e| e.wave == wave);
+	if summary.items.is_empty() {
+		return Err(Error::Forbidden);
+	}
+	filter_current_queues(access, std::slice::from_mut(&mut summary)).await?;
+	for entry in summary.items {
+		let exec = q.executions.get(&entry.item_id).ok_or(Error::Forbidden)?;
+		if caller.is_some() && exec.submitter_task != Some(run.task_id) {
+			return Err(Error::Forbidden);
+		}
+		let mut deliveries = Vec::new();
+		if exec.phase == ItemPhase::Completed {
+			completed += 1;
+			if !entry.history.is_empty()
+				&& entry.deliveries.len()
+					== exec.deliveries.values().filter(|d| d.delivered()).count()
+			{
+				counts.count_item(exec.deliveries.values(), &selected);
+				for d in exec.deliveries.values().filter(|d| d.delivered()) {
+					deliveries.push(
+						json!({"recipient":d.recipient,"state":d.state(),"version":d.version(),
+                        "reason":d.decisions.last().and_then(|v|v.reason)}),
+					);
+				}
+			}
+		}
+		items.push(json!({"item_id":entry.item_id,"status":entry.status,"deliveries":deliveries}));
+	}
+	Ok(json!({"queue":queue,"wave":wave,"completed":completed,"counts":counts,"items":items}))
+}
+
+pub(crate) async fn conductor_wave(access: &mut Access, run: &Run, input: &Value) -> Result<Value> {
+	let (queue, id) = wave_key(input)?;
+	let mut roots = plan::subnode_threads(&mut **access.tx, run.thread_id).await?;
+	roots.push(run.thread_id);
+	for root in roots {
+		if let Some(state) = super::super::saved(access, root).await?
+			&& state
+				.runtime
+				.queues
+				.get(queue)
+				.is_some_and(|q| q.state.items.values().any(|r| r.wave == id))
+		{
+			return wave(access, &state, run, None, input).await;
+		}
+	}
+	Err(Error::Forbidden)
+}
+
+fn current_run(runtime: &teams::Runtime, d: &Delivery) -> Option<Uuid> {
+	match &d.destination {
+		Destination::Member { task, .. } => {
+			runtime
+				.members
+				.get(&d.recipient)
+				.into_iter()
+				.chain(runtime.draining_members.get(&d.recipient))
+				.find(|m| m.task == *task)?
+				.run
+		}
+		Destination::Queue { queue, item } => {
+			runtime
+				.queues
+				.get(queue)?
+				.executions
+				.get(item)?
+				.participants
+				.get(&d.recipient)?
+				.run
+		}
+		_ => None,
+	}
+}
+
+/// The dispatcher scans indexed follow-ups even when every item has settled.
+/// Recheck as the receiving Run. The creator's access must never stand in for it.
+pub(super) async fn recheck(
+	access: &mut Access,
+	f: &Federation,
+	scope: &aidash_application::tenancy::TenancyScope,
+	state: &mut Saved,
+) -> Result<()> {
+	let mut notices = BTreeMap::<Uuid, Vec<Value>>::new();
+	let mut changes = Vec::new();
+	for (name, q) in &state.runtime.queues {
+		for (item, exec) in &q.executions {
+			if !exec.needs_follow_up(name) {
+				continue;
+			}
+			for (id, d) in &exec.deliveries {
+				let required = exec
+					.requirement(name)
+					.is_some_and(|r| r.recipients.contains(&d.recipient));
+				if !d.waiting_for_evidence
+					&& (!required || d.reported_block || d.state() == DecisionState::Accepted)
+				{
+					continue;
+				}
+				let Some(run_id) = current_run(&state.runtime, d) else {
+					continue;
+				};
+				let run = f.store.run(scope, run_id).await?;
+				let mut changed = d.clone();
+				let mut cause = None;
+				if run.phase().is_terminal() {
+					if required && !d.reported_block {
+						cause = Some("recipient_ended");
+					}
+					changed.waiting_for_evidence = false;
+				} else if d.waiting_for_evidence && recipient(&state.runtime, &run, &d.recipient, d)
+				{
+					let mut reader =
+						match super::super::super::access_for_run(&f.store, &run.metadata(), false)
+							.await
+						{
+							Ok(Some(a)) => a,
+							Ok(None) | Err(Error::Forbidden | Error::NotFound(_)) => continue,
+							Err(e) => return Err(e),
+						};
+					let check = evidence(&mut reader, q, item, d).await;
+					let check = reader.finish(check).await?;
+					if check.status == EvidenceStatus::Unverifiable {
+						continue;
+					}
+					changed.waiting_for_evidence = false;
+					if d.state() == DecisionState::Accepted {
+						changed.verified_at_acceptance = check.status == EvidenceStatus::Verified;
+						if !changed.verified_at_acceptance {
+							cause = Some("required_reply_absent");
+						}
+					}
+					notices.entry(run_id).or_default().push(
+						json!({"delivery_ref":id,"status":"verification_available","version":d.version()}),
+					);
+				} else {
+					continue;
+				}
+				if let Some(reason) = cause {
+					changed.reported_block = true;
+					let mut targets = BTreeSet::new();
+					targets.extend(state.runtime.conductor);
+					targets.extend(submitter(&state.runtime, name, item));
+					for target in targets {
+						notices.entry(target).or_default().push(json!({"queue":name,"wave":q.state.items[item].wave,
+                            "item_id":item,"recipient":d.recipient,"plan_change_required":true,"reason":reason}));
+					}
+				}
+				changes.push((name.clone(), item.clone(), *id, changed));
+			}
+		}
+	}
+	for (name, item, id, d) in changes {
+		state
+			.runtime
+			.queues
+			.get_mut(&name)
+			.and_then(|q| q.executions.get_mut(&item))
+			.ok_or(Error::Forbidden)?
+			.deliveries
+			.insert(id, d);
+	}
+	for (target, updates) in notices {
+		let content = json!({"delivery_updates":updates});
+		let key = format!(
+			"{}delivery-check:{}",
+			aidash_domain::run_input::TEAM_NOTICE_PREFIX,
+			crate::registry::digest(&content)
+		);
+		notify_run_caused(
+			&f.store,
+			access.tx.native_mut(),
+			target,
+			&content.to_string(),
+			key,
+			state.cause(),
+		)
+		.await?;
+	}
+	Ok(())
+}
+
+pub(crate) fn node_references(runtime: &teams::Runtime, key: &str) -> Vec<Uuid> {
+	runtime
+		.queues
+		.values()
+		.flat_map(|q| q.executions.values())
+		.flat_map(|exec| exec.deliveries.iter())
+		.filter_map(|(id, d)| {
+			matches!(&d.destination,Destination::Node{key:reserved,..} if reserved==key)
+				.then_some(*id)
+		})
+		.collect()
+}
+
+/// Use the origin's handoff pointer. Neither the Card nor the seat is caller-selected.
+pub(crate) async fn remote_state(
+	access: &mut Access,
+	task: Uuid,
+	id: Uuid,
+) -> Result<(Uuid, Saved)> {
+	let card: Option<Uuid> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("node_handoff_card_id"))
+			.from(Alias::new("tasks"))
+			.and_where(Expr::col("id").eq(Expr::value(task)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut **access.tx)
+	.await?;
+	let card = card.ok_or(Error::Forbidden)?;
+	teams::require_open_root(access, card).await?;
+	let state = super::super::saved(access, card)
+		.await?
+		.ok_or(Error::Forbidden)?;
+	let (_, _, d) = locate(&state.runtime, id).ok_or(Error::Forbidden)?;
+	if !matches!(d.destination,Destination::Node{task:Some(bound),delivered:true,..} if bound==task)
+	{
+		return Err(Error::Forbidden);
+	}
+	Ok((card, state))
+}
+
+pub(crate) async fn remote_read(
+	home: &mut Access,
+	mapped: &mut Access,
+	state: &Saved,
+	id: Uuid,
+) -> Result<Value> {
+	let (queue, item, d) = locate(&state.runtime, id).ok_or(Error::Forbidden)?;
+	let q = &state.runtime.queues[queue];
+	let check = evidence(home, q, item, d).await?;
+	let result = if check.status == EvidenceStatus::Unverifiable {
+		check
+	} else {
+		evidence(mapped, q, item, d).await?
+	};
+	Ok(response(id, q, item, d, result))
+}
