@@ -146,7 +146,7 @@ pub(crate) async fn reconcile(f: &Federation) -> Result<()> {
 			tracing::warn!(%task, %error, "Task Plan Node stop remains queued");
 		}
 	}
-	Ok(())
+	super::super::migration::nodes::reconcile(f, &scope).await
 }
 
 async fn settle(

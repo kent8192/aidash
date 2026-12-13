@@ -810,6 +810,59 @@ pub(crate) async fn handle_reread(
 	})
 }
 
+/// A prepared participant may miss the post-commit delivery. Read only
+/// unresolved preparations, including on a restarted server. A pending
+/// decision or a transport failure leaves the preparation unchanged.
+pub(in super::super) async fn reconcile(f: &Federation, scope: &TenancyScope) -> Result<()> {
+	use reinhardt::query::{IntoIden, SimpleExpr};
+	let field = |path: &[&str]| {
+		let mut args = vec![Expr::col(("prep", "event")).into()];
+		args.extend(
+			["change", "node_migration"]
+				.into_iter()
+				.chain(path.iter().copied())
+				.map(|part| SimpleExpr::from(Expr::value(part.to_owned()))),
+		);
+		SimpleExpr::FunctionCall("jsonb_extract_path_text".into_iden(), args)
+	};
+	let outcome = SimpleExpr::FunctionCall(
+		"concat".into_iden(),
+		vec![
+			Expr::value("node-mig-part-outcome:").into(),
+			field(&["migration_id"]),
+		],
+	);
+	let settled = Query::select()
+		.expr(Expr::value(1))
+		.from_as(Alias::new("subnode_journal_events"), Alias::new("done"))
+		.and_where(Expr::col(("done", "subnode")).equals(("prep", "subnode")))
+		.and_where(Expr::col(("done", "dedup_key")).eq(outcome))
+		.to_owned();
+	let rows: Vec<(Uuid, String, String, String)> = native::query_as(
+		&Query::select()
+			.column(("prep","subnode")).column(("prep","tenant")).column(("prep","node"))
+			.expr_as(field(&["migration_id"]),Alias::new("migration_id"))
+			.from_as(Alias::new("subnode_journal_events"), Alias::new("prep"))
+			.and_where(Expr::col(("prep","dedup_key")).like(format!("{PART_KEY_PREFIX}%")))
+			.and_where(field(&["phase","phase"]).eq("prepared"))
+			.and_where(Expr::exists(settled).not())
+			// Rotate a bounded set so an unreachable coordinator cannot starve others.
+			.order_by_expr(SimpleExpr::FunctionCall("random".into_iden(),vec![]),Order::Asc)
+			.limit(4)
+			.to_string(PostgresQueryBuilder),
+	)
+	.columns(&["subnode", "tenant", "node", "migration_id"])
+	.fetch_all(f.store.pool.in_scope(scope))
+	.await?;
+	for (subnode, tenant, node, id) in rows {
+		let local = NodeName::parse(&node)?;
+		if let Err(error) = reread_from_coordinator(f, &tenant, &local, subnode, &id).await {
+			tracing::warn!(%subnode, %error, "Node migration decision remains pending");
+		}
+	}
+	Ok(())
+}
+
 /// Participant recovery helper: re-read the durable decision from the
 /// authenticated coordinator Node over Federation and apply it locally.
 /// Never holds a database transaction open across the network call.
@@ -831,6 +884,18 @@ pub(crate) async fn reread_from_coordinator(
 			.participant
 			.get(migration_id)
 			.ok_or_else(|| Error::NotFound("Participant migration preparation".into()))?;
+		if record.participant != f.config.deployment.node(local_node.clone())
+			|| !peer_registration_allows(
+				&mut *tx,
+				&f.config.deployment,
+				tenant,
+				local_node.as_str(),
+				&record.coordinator,
+			)
+			.await?
+		{
+			return Err(Error::Forbidden);
+		}
 		let coord = record.coordinator.clone();
 		let digest = record.plan_digest.clone();
 		tx.commit().await?;

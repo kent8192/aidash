@@ -28,7 +28,8 @@ fn validate_nonempty(value: &str, field: &str) -> Result<(), String> {
 }
 
 /// Work and constraints assigned to one participating Node for a migration.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[schemars(rename = "TopologyMigrationNodeShare")]
 #[serde(deny_unknown_fields)]
 pub struct NodeShare {
 	#[serde(default)]
@@ -42,7 +43,8 @@ pub struct NodeShare {
 }
 
 /// Readiness reported by an affected Node during preparation.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[schemars(rename = "TopologyMigrationNodeReadiness")]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum NodeReadiness {
 	Pending,
@@ -96,7 +98,8 @@ pub struct CoordinationStart {
 }
 
 /// Durable phase on a participating Node for one Topology Migration.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[schemars(rename = "TopologyMigrationParticipantPhase")]
 #[serde(tag = "phase", rename_all = "snake_case")]
 pub enum ParticipantPhase {
 	Prepared {
@@ -117,10 +120,13 @@ pub enum ParticipantPhase {
 }
 
 /// Durable participant-side record of a prepared or settled migration share.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[schemars(rename = "TopologyMigrationParticipantRecord")]
 pub struct ParticipantRecord {
 	pub migration_id: String,
+	#[schemars(with = "String")]
 	pub coordinator: NodeAddress,
+	#[schemars(with = "String")]
 	pub participant: NodeAddress,
 	pub plan_digest: String,
 	pub paused_pieces: BTreeSet<String>,
@@ -146,7 +152,8 @@ pub struct LocalGovernance {
 }
 
 /// Coordinator decision returned to an authenticated participant on re-read.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[schemars(rename = "TopologyMigrationOutcome")]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum Outcome {
 	Pending,
@@ -160,11 +167,14 @@ pub enum Outcome {
 }
 
 /// Authenticated coordinator-to-participant prepare request.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[schemars(rename = "TopologyMigrationPrepareRequest")]
 #[serde(deny_unknown_fields)]
 pub struct PrepareRequest {
 	pub migration_id: String,
+	#[schemars(with = "String")]
 	pub coordinator: NodeAddress,
+	#[schemars(with = "String")]
 	pub participant: NodeAddress,
 	pub plan_digest: String,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -177,17 +187,20 @@ pub struct PrepareRequest {
 }
 
 /// Participant-to-coordinator readiness reply.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[schemars(rename = "TopologyMigrationPrepareResponse")]
 #[serde(deny_unknown_fields)]
 pub struct PrepareResponse {
 	pub migration_id: String,
+	#[schemars(with = "String")]
 	pub participant: NodeAddress,
 	pub plan_digest: String,
 	pub readiness: NodeReadiness,
 }
 
 /// Authenticated participant-to-coordinator re-read request.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[schemars(rename = "TopologyMigrationRereadRequest")]
 #[serde(deny_unknown_fields)]
 pub struct RereadRequest {
 	pub migration_id: String,
@@ -195,7 +208,8 @@ pub struct RereadRequest {
 }
 
 /// Coordinator-to-participant re-read reply.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[schemars(rename = "TopologyMigrationRereadResponse")]
 #[serde(deny_unknown_fields)]
 pub struct RereadResponse {
 	pub migration_id: String,
@@ -204,7 +218,8 @@ pub struct RereadResponse {
 }
 
 /// Authenticated coordinator-to-participant decision delivery.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[schemars(rename = "TopologyMigrationApplyDecisionRequest")]
 #[serde(deny_unknown_fields)]
 pub struct ApplyDecisionRequest {
 	pub migration_id: String,
