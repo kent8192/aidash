@@ -416,6 +416,7 @@ async fn settle(f: &Federation, script: &repository::Ended, now: DateTime<Utc>) 
 							EventSource::Watcher,
 							now,
 							payload,
+							None,
 						)
 						.await?;
 					}
@@ -545,11 +546,11 @@ async fn decide(
 			if let Some(reason) = super::duties::budget_skip(lease, &tenant, duty, now).await? {
 				(EventOutcome::Skipped, Some(reason), None, None)
 			} else {
-				let description = events::routed_task_description(
+				let description = events::event_task_description(
 					&duty.definition.mission,
+					&event,
 					&kind,
-					&event.payload,
-					(title, description),
+					Some((title, description)),
 				);
 				// The Task keeps the Duty's own title: a Router often copies
 				// event fields (a pull request title, a mail subject) into

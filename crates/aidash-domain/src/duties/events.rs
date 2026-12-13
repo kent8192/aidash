@@ -10,6 +10,8 @@ use uuid::Uuid;
 
 /// The largest event body a webhook delivers, in bytes.
 pub const MAX_EVENT_BYTES: usize = 256 * 1024;
+/// The longest topic name allowed on a Topic Trigger or emitted event (#1656).
+pub const MAX_TOPIC_BYTES: usize = 256;
 /// Maximum hops in a Duty -> event -> Duty chain before intake skips (#1656).
 pub const MAX_CHAIN_DEPTH: i32 = 8;
 
@@ -64,8 +66,10 @@ impl TriggerKind {
 			}
 			Self::Topic { node, topic } => {
 				crate::nodes::NodeName::parse(node)?;
-				if topic.trim().is_empty() {
-					return Err(Error::Invalid("topic trigger requires a topic".into()));
+				if topic.trim().is_empty() || topic.len() > MAX_TOPIC_BYTES {
+					return Err(Error::Invalid(format!(
+						"topic trigger requires a topic of 1 to {MAX_TOPIC_BYTES} bytes"
+					)));
 				}
 			}
 			_ => {}
@@ -370,6 +374,41 @@ pub fn routed_task_description(
 			"router": {"title": title, "description": description},
 		}),
 	)
+}
+
+/// [`task_description`] / [`routed_task_description`] extended for durable
+/// `topic` and `delayed` events (#1656 Section H): names `source`, `topic`,
+/// `key`, `event_id` (and `deliver_at` for `delayed`), preserving the existing
+/// format for webhook/watcher/`duty_completed`/`node_event` sources.
+pub fn event_task_description(
+	mission: &str,
+	event: &DutyEvent,
+	trigger: &TriggerKind,
+	router: Option<(&str, &str)>,
+) -> String {
+	if !matches!(event.source, EventSource::Topic | EventSource::Delayed) {
+		return match router {
+			Some(decision) => routed_task_description(mission, trigger, &event.payload, decision),
+			None => task_description(mission, trigger, &event.payload),
+		};
+	}
+	let mut data = serde_json::Map::new();
+	data.insert("trigger".into(), serde_json::json!(trigger.as_str()));
+	data.insert("source".into(), serde_json::json!(event.source.as_str()));
+	data.insert("topic".into(), serde_json::json!(event.topic));
+	data.insert("key".into(), serde_json::json!(event.event_key));
+	data.insert("event_id".into(), serde_json::json!(event.event_id));
+	if event.source == EventSource::Delayed {
+		data.insert("deliver_at".into(), serde_json::json!(event.received_at));
+	}
+	data.insert("payload".into(), event.payload.clone());
+	if let Some((title, description)) = router {
+		data.insert(
+			"router".into(),
+			serde_json::json!({"title": title, "description": description}),
+		);
+	}
+	described(mission, Value::Object(data))
 }
 
 fn described(mission: &str, event: Value) -> String {

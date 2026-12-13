@@ -355,6 +355,233 @@ pub(crate) async fn triggers_on_completion(
 		.collect()
 }
 
+pub(crate) struct TopicSubscriber {
+	pub trigger_id: Uuid,
+	pub duty_id: Uuid,
+	pub thread_id: Uuid,
+	pub allow_own_events: bool,
+}
+
+/// Topic triggers matching `(tenant, node, topic)`, ordered deterministically
+/// by `duty_id` so multi-subscriber fanout locks Duties in deadlock-free order.
+pub(crate) async fn topic_subscribers(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	node: &str,
+	topic: &str,
+) -> Result<Vec<TopicSubscriber>> {
+	let mut rows = DutyTriggerRecord::objects()
+		.filter(DutyTriggerRecord::field_tenant().eq(tenant.to_owned()))
+		.filter(DutyTriggerRecord::field_kind().eq("topic"))
+		.filter(DutyTriggerRecord::field_node().eq(Some(node.to_owned())))
+		.filter(DutyTriggerRecord::field_topic().eq(Some(topic.to_owned())))
+		.order_by(&["duty_id", "id"])
+		.all_with_executor(tx)
+		.await
+		.map_err(framework)?;
+	Ok(rows
+		.drain(..)
+		.map(|row| TopicSubscriber {
+			trigger_id: row.id,
+			duty_id: row.duty_id,
+			thread_id: row.thread_id,
+			allow_own_events: row.allow_own_events,
+		})
+		.collect())
+}
+
+pub(crate) struct EventCause {
+	pub cause_task_id: Option<Uuid>,
+	pub cause_duty_id: Option<Uuid>,
+	pub chain_depth: i32,
+}
+
+/// Provisional depth rule (Section A): every hop in a Duty -> event -> Duty
+/// chain increments `chain_depth` by 1, starting at 1 from a scheduled/manual
+/// Duty Task or 0 when emitted directly from a human-started Thread.
+fn next_chain_depth(parent_depth: Option<i32>) -> i32 {
+	parent_depth.map_or(1, |depth| depth.saturating_add(1))
+}
+
+#[derive(serde::Deserialize)]
+struct TaskAncestryRow {
+	parent_id: Option<Uuid>,
+	started_by_duty: Option<Uuid>,
+	thread_id: Uuid,
+}
+
+#[derive(serde::Deserialize)]
+struct ScriptRunCauseRow {
+	duty_id: Uuid,
+	event_id: Option<Uuid>,
+}
+
+/// Walks Task and conducted Card ancestry from `run_task_id` to find the
+/// originating Duty Task so `task_delegate`, Conductor teams, and sub-threads
+/// preserve loop-guard causality and hop depth (#1656 Section A).
+pub(crate) async fn resolve_cause(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	run_task_id: Uuid,
+) -> Result<EventCause> {
+	let mut current = run_task_id;
+	for _ in 0..16 {
+		let row: Option<TaskAncestryRow> = native::query_as(
+			&Query::select()
+				.columns(["parent_id", "started_by_duty", "thread_id"].map(Alias::new))
+				.from(Alias::new("tasks"))
+				.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+				.and_where(Expr::col("id").eq(current))
+				.limit(1)
+				.to_string(PostgresQueryBuilder),
+		)
+		.columns(&["parent_id", "started_by_duty", "thread_id"])
+		.fetch_optional(&mut *tx)
+		.await?;
+		let Some(task) = row else {
+			break;
+		};
+		if let Some(duty_id) = task.started_by_duty {
+			let parent_depth: Option<i32> = native::query_scalar(
+				&Query::select()
+					.column(Alias::new("chain_depth"))
+					.from(Alias::new("duty_events"))
+					.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+					.and_where(Expr::col("task_id").eq(Some(current)))
+					.order_by(Alias::new("seq"), Order::Desc)
+					.limit(1)
+					.to_string(PostgresQueryBuilder),
+			)
+			.fetch_optional(&mut *tx)
+			.await?;
+			return Ok(EventCause {
+				cause_task_id: Some(current),
+				cause_duty_id: Some(duty_id),
+				chain_depth: next_chain_depth(parent_depth),
+			});
+		}
+		if let Some(script_row) = native::query_as::<ScriptRunCauseRow>(
+			&Query::select()
+				.columns(["duty_id", "event_id"].map(Alias::new))
+				.from(Alias::new("duty_script_runs"))
+				.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+				.and_where(Expr::col("task_id").eq(current))
+				.limit(1)
+				.to_string(PostgresQueryBuilder),
+		)
+		.columns(&["duty_id", "event_id"])
+		.fetch_optional(&mut *tx)
+		.await?
+		{
+			let parent_depth = if let Some(ev_id) = script_row.event_id {
+				native::query_scalar::<i32>(
+					&Query::select()
+						.column(Alias::new("chain_depth"))
+						.from(Alias::new("duty_events"))
+						.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+						.and_where(Expr::col("id").eq(ev_id))
+						.limit(1)
+						.to_string(PostgresQueryBuilder),
+				)
+				.fetch_optional(&mut *tx)
+				.await?
+			} else {
+				None
+			};
+			return Ok(EventCause {
+				cause_task_id: Some(current),
+				cause_duty_id: Some(script_row.duty_id),
+				chain_depth: next_chain_depth(parent_depth),
+			});
+		}
+		if let Some(parent) = task.parent_id {
+			current = parent;
+			continue;
+		}
+		let card_parent: Option<Uuid> = native::query_scalar::<Option<Uuid>>(
+			&Query::select()
+				.column(Alias::new("card_thread_id"))
+				.from(Alias::new("threads"))
+				.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+				.and_where(Expr::col("id").eq(task.thread_id))
+				.limit(1)
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_optional(&mut *tx)
+		.await?
+		.flatten();
+		if let Some(parent_thread) = card_parent {
+			let root_in_parent: Option<Uuid> = native::query_scalar(
+				&Query::select()
+					.column(Alias::new("id"))
+					.from(Alias::new("tasks"))
+					.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+					.and_where(Expr::col("thread_id").eq(parent_thread))
+					.and_where(Expr::col("parent_id").is_null())
+					.order_by(Alias::new("created_at"), Order::Desc)
+					.order_by(Alias::new("id"), Order::Desc)
+					.limit(1)
+					.to_string(PostgresQueryBuilder),
+			)
+			.fetch_optional(&mut *tx)
+			.await?;
+			if let Some(parent_root) = root_in_parent
+				&& parent_root != current
+			{
+				current = parent_root;
+				continue;
+			}
+		}
+		break;
+	}
+	Ok(EventCause {
+		cause_task_id: Some(run_task_id),
+		cause_duty_id: None,
+		chain_depth: 0,
+	})
+}
+
+/// Checks whether a non-redelivery row with `(tenant, duty_id, event_id)`
+/// already exists for idempotent `event_emit` replay (#1656 Section H).
+pub(crate) async fn has_event_id(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	duty: Uuid,
+	event_id: Uuid,
+) -> Result<bool> {
+	Ok(!DutyEventRecord::objects()
+		.filter(DutyEventRecord::field_tenant().eq(tenant.to_owned()))
+		.filter(DutyEventRecord::field_duty_id().eq(duty))
+		.filter(DutyEventRecord::field_event_id().eq(event_id))
+		.filter(DutyEventRecord::field_redelivered_from().is_null())
+		.limit(1)
+		.all_with_executor(tx)
+		.await
+		.map_err(framework)?
+		.is_empty())
+}
+
+/// Counts recorded deliveries matching `event_id` for idempotent `event_emit`
+/// replay responses.
+pub(crate) async fn count_by_event_id(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	event_id: Uuid,
+) -> Result<usize> {
+	let count: i64 = native::query_scalar(
+		&Query::select()
+			.expr(Expr::col("id").count())
+			.from(Alias::new("duty_events"))
+			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+			.and_where(Expr::col("event_id").eq(event_id))
+			.and_where(Expr::col("redelivered_from").is_null())
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(tx)
+	.await?;
+	Ok(count.max(0) as usize)
+}
+
 /// Inserts a durable `pending` event row into `duty_events` as part of the
 /// transaction settling its tick or script. Watcher events name the Duty
 /// itself as `trigger_id`.
@@ -368,8 +595,11 @@ pub(crate) async fn enqueue(
 	source: EventSource,
 	received_at: DateTime<Utc>,
 	payload: Value,
+	cause: Option<&EventCause>,
 ) -> Result<()> {
 	let id = Uuid::now_v7();
+	let chain_depth = cause.map_or(0, |c| c.chain_depth);
+	let too_deep = chain_depth > aidash_domain::duties::events::MAX_CHAIN_DEPTH;
 	let event = DutyEvent {
 		id,
 		duty_id: duty,
@@ -379,17 +609,21 @@ pub(crate) async fn enqueue(
 		topic: None,
 		event_key: None,
 		event_id: id,
-		cause_task_id: None,
-		cause_duty_id: None,
-		chain_depth: 0,
+		cause_task_id: cause.and_then(|c| c.cause_task_id),
+		cause_duty_id: cause.and_then(|c| c.cause_duty_id),
+		chain_depth,
 		redelivered_from: None,
 		attempts: 0,
 		next_retry_at: None,
 		received_at,
 		payload,
-		payload_visible: true,
-		outcome: EventOutcome::Pending,
-		reason: None,
+		payload_visible: !too_deep,
+		outcome: if too_deep {
+			EventOutcome::Skipped
+		} else {
+			EventOutcome::Pending
+		},
+		reason: too_deep.then(|| aidash_domain::duties::skip::CHAIN_TOO_DEEP.to_owned()),
 		task_id: None,
 		router: None,
 	};
@@ -675,7 +909,9 @@ pub(crate) async fn insert_event(
 	run: Option<Uuid>,
 ) -> Result<i64> {
 	let bytes = payload_bytes(&event.payload)?;
-	if matches!(event.outcome, EventOutcome::Pending) {
+	if matches!(event.outcome, EventOutcome::Pending)
+		|| matches!(event.source, EventSource::Topic | EventSource::Delayed)
+	{
 		enforce_retained_quota(tx, tenant, bytes).await?;
 	}
 	let seq = next_seq(tx).await?;

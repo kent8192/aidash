@@ -245,3 +245,48 @@ fn create_trigger_restricts_latest_per_key_to_topic_triggers() {
 	assert!(!default_webhook.allow_own_events);
 	assert!(default_webhook.validate().is_ok());
 }
+
+#[rstest]
+fn event_task_description_formats_topic_and_delayed_with_metadata() {
+	let node = crate::nodes::NodeName::derived("topic-node").to_string();
+	let now = DateTime::parse_from_rfc3339("2026-12-01T12:00:00Z")
+		.unwrap()
+		.with_timezone(&Utc);
+	let event_id = Uuid::new_v4();
+	let delayed = DutyEvent {
+		id: Uuid::new_v4(),
+		duty_id: Uuid::new_v4(),
+		trigger_id: Uuid::new_v4(),
+		seq: 1,
+		source: EventSource::Delayed,
+		topic: Some("timeouts".into()),
+		event_key: Some("order-42".into()),
+		event_id,
+		cause_task_id: None,
+		cause_duty_id: None,
+		chain_depth: 1,
+		redelivered_from: None,
+		attempts: 0,
+		next_retry_at: None,
+		received_at: now,
+		payload: serde_json::json!({"order": 42}),
+		payload_visible: true,
+		outcome: EventOutcome::Pending,
+		reason: None,
+		task_id: None,
+		router: None,
+	};
+	let kind = TriggerKind::Topic {
+		node,
+		topic: "timeouts".into(),
+	};
+	let desc = event_task_description("Handle timeouts.", &delayed, &kind, None);
+	let (_, body) = desc.split_once("<event trust=\"data\">\n").unwrap();
+	let parsed: Value = serde_json::from_str(body.strip_suffix("\n</event>").unwrap()).unwrap();
+	assert_eq!(parsed["source"], "delayed");
+	assert_eq!(parsed["topic"], "timeouts");
+	assert_eq!(parsed["key"], "order-42");
+	assert_eq!(parsed["event_id"], event_id.to_string());
+	assert!(parsed["deliver_at"].is_string());
+	assert_eq!(parsed["payload"]["order"], 42);
+}

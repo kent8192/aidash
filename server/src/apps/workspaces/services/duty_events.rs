@@ -169,16 +169,6 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 		};
 		match op {
 			Operation::Create(id, input) => {
-				if matches!(input.kind, TriggerKind::Watcher) {
-					return Err(Error::Invalid(
-						"a Watcher is set on the Duty itself, not added as a trigger".into(),
-					));
-				}
-				if matches!(input.kind, TriggerKind::Topic { .. }) {
-					return Err(Error::Invalid(
-						"topic triggers require durable topic routing".into(),
-					));
-				}
 				input.validate()?;
 				let kind = input.kind;
 				let setup = if matches!(kind, TriggerKind::Webhook) {
@@ -197,6 +187,8 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 					}
 					// The Requester must see the Duty whose Tasks wake this one.
 					app::detail(&mut scope, *source_duty_id).await?;
+				} else if let TriggerKind::Topic { node, .. } = &kind {
+					check_node_permission(scope.access, node, "node.read").await?;
 				}
 				let trigger = DutyTrigger {
 					id: Uuid::now_v7(),
@@ -623,6 +615,208 @@ pub async fn notify(f: &Federation, run: &aidash_domain::Run, input: Value) -> R
 /// Where a Node receives events for its Duties, under `/federation/v0.1`.
 pub(crate) const NODE_EVENTS: &str = "/scoped/duty-events";
 
+async fn check_node_permission(
+	access: &mut Access,
+	node_name: &str,
+	action: &str,
+) -> Result<String> {
+	let parsed = aidash_domain::nodes::NodeName::parse(node_name)?;
+	let tenant = access.identity.tenant.clone();
+	let node = crate::apps::identity::repositories::nodes::get_live(
+		&mut **access.tx,
+		&tenant,
+		parsed.as_str(),
+	)
+	.await?;
+	let resource = access.resource(
+		"node",
+		node.name.as_str(),
+		json!({"label": node.label, "default": node.default}),
+	);
+	access.require(&resource, action).await?;
+	Ok(node.name.as_str().to_owned())
+}
+
+fn deterministic_event_id(run_id: Uuid, key: &str) -> Uuid {
+	use sha2::Digest as _;
+	let mut hasher = Sha256::new();
+	hasher.update(b"aidash.event_emit:");
+	hasher.update(run_id.as_bytes());
+	hasher.update(b":");
+	hasher.update(key.as_bytes());
+	let digest = hasher.finalize();
+	let mut bytes = [0_u8; 16];
+	bytes.copy_from_slice(&digest[..16]);
+	bytes[6] = (bytes[6] & 0x0f) | 0x50;
+	bytes[8] = (bytes[8] & 0x3f) | 0x80;
+	Uuid::from_bytes(bytes)
+}
+
+async fn caller_access(f: &Federation, run: &aidash_domain::Run, verb: &str) -> Result<Access> {
+	use aidash_application::ports::authorization::ExecutionGrantRepository;
+	if !run.is_local(f.config.deployment.as_str()) {
+		return Err(Error::Invalid(format!(
+			"a Run that arrived through Federation cannot {verb} Duty events"
+		)));
+	}
+	let grant = crate::apps::identity::repositories::execution::Grants { store: &f.store }
+		.grant(run.id)
+		.await?
+		.ok_or(Error::Forbidden)?;
+	let person =
+		crate::apps::identity::repositories::oauth_connections::owner_of_run(&f.store, run)
+			.await?
+			.map(|owner| owner.subject)
+			.ok_or_else(|| {
+				Error::Invalid("this Run's delegation chain does not start at a person".into())
+			})?;
+	let identity = SubjectIdentity {
+		http_session: None,
+		credential_id: grant.credential_id,
+		tenant: grant.tenant,
+		subject: person,
+	};
+	Access::begin(&f.store, &identity).await
+}
+
+/// `event_emit`: emits an event onto a topic of a Node in the caller's Tenant
+/// (#1656, ADR 0214). Checks `node.use`, enforces idempotency via `(run.id, key)`,
+/// walks Task/Thread ancestry for loop guard (`allow_own_events` + depth 8),
+/// records durable `duty_events` rows inside the sender's tx, and delivers
+/// best-effort only after commit (Section E).
+pub async fn emit(
+	f: &Federation,
+	run: &aidash_domain::Run,
+	call_key: &str,
+	input: Value,
+) -> Result<Value> {
+	let input: aidash_application::duties::tool::EventEmit =
+		serde_json::from_value(input).map_err(|error| Error::Invalid(error.to_string()))?;
+	let topic = input.topic.trim();
+	if topic.is_empty() || topic.len() > events::MAX_TOPIC_BYTES {
+		return Err(Error::Invalid(format!(
+			"topic must be 1 to {} bytes",
+			events::MAX_TOPIC_BYTES
+		)));
+	}
+	if serde_json::to_vec(&input.payload)?.len() > events::MAX_EVENT_BYTES {
+		return Err(Error::Invalid(format!(
+			"an event may be at most {} bytes",
+			events::MAX_EVENT_BYTES
+		)));
+	}
+	if input.deliver_at.is_some() {
+		return Err(Error::Invalid(
+			"delayed events require the delayed event scheduler".into(),
+		));
+	}
+	let requested_node = input.node.as_deref().unwrap_or(run.node.as_str());
+	let mut access = caller_access(f, run, "emit").await?;
+	let tenant = access.identity.tenant.clone();
+	let event_id = deterministic_event_id(run.id, call_key);
+	let now = Utc::now();
+	let mut wake_duties = Vec::new();
+	let result: Result<(usize, bool)> = async {
+		let node = check_node_permission(&mut access, requested_node, "node.use").await?;
+		let existing = repository::count_by_event_id(&mut **access.tx, &tenant, event_id).await?;
+		if existing > 0 {
+			return Ok((existing, false));
+		}
+		let cause = repository::resolve_cause(&mut **access.tx, &tenant, run.task_id).await?;
+		let subscribers =
+			repository::topic_subscribers(&mut **access.tx, &tenant, &node, topic).await?;
+		let too_deep = cause.chain_depth > events::MAX_CHAIN_DEPTH;
+		let mut delivered_count = 0_usize;
+		for sub in subscribers {
+			if cause.cause_duty_id == Some(sub.duty_id) && !sub.allow_own_events {
+				continue;
+			}
+			let Some(duty) =
+				duty_repository::load(&mut **access.tx, &tenant, sub.duty_id, true).await?
+			else {
+				continue;
+			};
+			if repository::has_event_id(&mut **access.tx, &tenant, duty.id, event_id).await? {
+				delivered_count += 1;
+				continue;
+			}
+			let row = DutyEvent {
+				id: Uuid::now_v7(),
+				duty_id: duty.id,
+				trigger_id: sub.trigger_id,
+				seq: 0,
+				source: EventSource::Topic,
+				topic: Some(topic.to_owned()),
+				event_key: input.key.clone(),
+				event_id,
+				cause_task_id: cause.cause_task_id,
+				cause_duty_id: cause.cause_duty_id,
+				chain_depth: cause.chain_depth,
+				redelivered_from: None,
+				attempts: 0,
+				next_retry_at: None,
+				received_at: now,
+				payload: input.payload.clone(),
+				payload_visible: false,
+				outcome: if too_deep {
+					EventOutcome::Skipped
+				} else {
+					EventOutcome::Pending
+				},
+				reason: too_deep.then(|| aidash_domain::duties::skip::CHAIN_TOO_DEEP.to_owned()),
+				task_id: None,
+				router: None,
+			};
+			repository::insert_event(&mut **access.tx, &tenant, duty.thread_id, &row, None).await?;
+			delivered_count += 1;
+			if !too_deep {
+				wake_duties.push(duty.id);
+			}
+		}
+		Ok((delivered_count, delivered_count == 0))
+	}
+	.await;
+	let (receivers, unreceived) = access.finish(result).await?;
+	if unreceived {
+		metrics::counter!("aidash_duty_unreceived_events_total", "source" => "topic").increment(1);
+	} else {
+		// Section E: never deliver inside the sender's tx; try best-effort after commit.
+		for duty_id in wake_duties {
+			if let Err(error) = process_duty(f, &tenant, duty_id, Utc::now()).await {
+				tracing::warn!(
+					%error,
+					%duty_id,
+					%event_id,
+					"topic event delivery deferred; staying pending",
+				);
+			}
+		}
+		f.notify.notify_waiters();
+	}
+	Ok(json!({"event_id": event_id, "receivers": receivers}))
+}
+
+/// `event_cancel`: cancels a scheduled Delayed Event identified by `(node,
+/// topic, key)` (#1656).
+pub async fn cancel(f: &Federation, run: &aidash_domain::Run, input: Value) -> Result<Value> {
+	let input: aidash_application::duties::tool::EventCancel =
+		serde_json::from_value(input).map_err(|error| Error::Invalid(error.to_string()))?;
+	if input.topic.trim().is_empty() || input.key.trim().is_empty() {
+		return Err(Error::Invalid(
+			"event_cancel requires non-empty topic and key".into(),
+		));
+	}
+	let requested_node = input.node.as_deref().unwrap_or(run.node.as_str());
+	let mut access = caller_access(f, run, "cancel").await?;
+	let result: Result<bool> = async {
+		check_node_permission(&mut access, requested_node, "node.use").await?;
+		Ok(false)
+	}
+	.await;
+	let cancelled = access.finish(result).await?;
+	Ok(json!({"cancelled": cancelled}))
+}
+
 /// Queues the deliveries of a Duty's ended Task before its tick settles.
 pub(super) async fn enqueue_completion(
 	tx: &mut dyn TransactionExecutor,
@@ -631,6 +825,10 @@ pub(super) async fn enqueue_completion(
 ) -> Result<()> {
 	let tenant = &ended.tenant;
 	let triggers = repository::triggers_on_completion(tx, tenant, ended.duty).await?;
+	if triggers.is_empty() {
+		return Ok(());
+	}
+	let cause = repository::resolve_cause(tx, tenant, ended.task).await?;
 	for (trigger, thread_id) in triggers {
 		let payload =
 			json!({"duty_id": ended.duty, "task_id": ended.task, "status": ended.status.as_str()});
@@ -643,6 +841,7 @@ pub(super) async fn enqueue_completion(
 			EventSource::DutyCompleted,
 			now,
 			payload,
+			Some(&cause),
 		)
 		.await?;
 	}
@@ -941,13 +1140,22 @@ async fn resolve_trigger(
 }
 
 /// Checks Section B `node.read` visibility before handover on `topic` or
-/// `delayed` events. Wired with the live Node check when topic Triggers ship.
+/// `delayed` events. On refusal, `payload_visible` stays `false` and the
+/// bytes remain stored without reaching any Task, Router, or `/events` response.
 async fn ensure_payload_visible(
-	_lease: &mut Lease,
-	_kind: &TriggerKind,
+	lease: &mut Lease,
+	kind: &TriggerKind,
 	event: &mut DutyEvent,
 ) -> Result<()> {
-	event.payload_visible = true;
+	if matches!(event.source, EventSource::Topic | EventSource::Delayed) && !event.payload_visible {
+		let TriggerKind::Topic { node, .. } = kind else {
+			return Err(Error::Invalid(
+				"topic or delayed event has no topic trigger".into(),
+			));
+		};
+		check_node_permission(lease.access_mut(), node, "node.read").await?;
+		event.payload_visible = true;
+	}
 	Ok(())
 }
 
@@ -1169,7 +1377,7 @@ async fn advance_head_event(
 					return Ok(HeadStep::ProcessedContinue);
 				}
 				let description =
-					events::task_description(&duty.definition.mission, &kind, &event.payload);
+					events::event_task_description(&duty.definition.mission, &event, &kind, None);
 				let title = duty.definition.title.clone();
 				let task =
 					start_with(f, &mut lease, &duty, (now, ""), (title, description), None).await?;

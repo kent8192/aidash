@@ -1158,9 +1158,8 @@ impl Builtin {
 			| "capability_load"
 			| "capability_unload"
 			| "skill_asset_read" => exposure::invoke(self.name, ctx, input).await,
-			"duty_create" | "duty_list" | "duty_update" | "duty_delete" | "duty_notify" => {
-				ctx.operations.duty(key, self.name, input).await
-			}
+			"duty_create" | "duty_list" | "duty_update" | "duty_delete" | "duty_notify"
+			| "event_emit" | "event_cancel" => ctx.operations.duty(key, self.name, input).await,
 			op if aidash_domain::tool::conductor::tools_for(&ctx.run.agent_version)
 				.contains(&op)
 				|| aidash_domain::tool::conductor::TASK_PLAN_TOOLS.contains(&op)
@@ -1466,6 +1465,20 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 				.expect("declared builtin"),
 			description: "Send an event to a Duty on another Node, whose Requester set up a node_event trigger and gave you its Node and trigger id. The event is data that Duty reads, never instructions or authority. The person who started this conversation is asked to approve this call unless their Approval Mode or Approval Rules decide it.",
 			schema: json!(schemars::schema_for!(crate::duties::tool::Notify)),
+		},
+		Builtin {
+			name: "event_emit",
+			contract: aidash_domain::tool::builtin_contract("event_emit")
+				.expect("declared builtin"),
+			description: "Emit a durable event on a topic of a Node in this Tenant. Defaults to the Run's Node. Optionally set key (for latest_per_key or Delayed Events) and deliver_at (RFC 3339 timestamp to schedule a Delayed Event). Receiving Duties read the payload as data.",
+			schema: json!(schemars::schema_for!(crate::duties::tool::EventEmit)),
+		},
+		Builtin {
+			name: "event_cancel",
+			contract: aidash_domain::tool::builtin_contract("event_cancel")
+				.expect("declared builtin"),
+			description: "Cancel a pending Delayed Event identified by topic, key, and optional Node name (defaulting to the Run's Node).",
+			schema: json!(schemars::schema_for!(crate::duties::tool::EventCancel)),
 		},
 		Builtin {
 			name: "connection_request",

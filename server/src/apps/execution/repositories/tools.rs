@@ -177,6 +177,25 @@ impl ToolOperations for Operations {
 			.await
 			.map_err(Into::into);
 		}
+		if operation == "event_emit" {
+			return crate::apps::workspaces::services::duty_events::emit(
+				&self.0.home.federation,
+				&self.0.run,
+				key,
+				input,
+			)
+			.await
+			.map_err(Into::into);
+		}
+		if operation == "event_cancel" {
+			return crate::apps::workspaces::services::duty_events::cancel(
+				&self.0.home.federation,
+				&self.0.run,
+				input,
+			)
+			.await
+			.map_err(Into::into);
+		}
 		crate::apps::workspaces::services::duties::agent_tool(
 			&self.0.home.federation,
 			&self.0.run,
