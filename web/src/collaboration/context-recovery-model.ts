@@ -1,34 +1,14 @@
-export type ContextRecoveryFailure =
-  | "source_selection_unavailable"
-  | "source_selection_forbidden"
-  | "source_selection_unapproved"
-  | "source_selection_calls_exhausted"
-  | "context_unreducible"
-  | "decider_unapproved"
-  | "decider_calls_exhausted"
-  | "decider_unavailable"
-  | "summary_unavailable"
-  | "summary_allowance_exhausted"
-  | "summary_invalid"
-  | "overflow_retries_exhausted"
-  | "output_truncated"
-  | "refused";
+import type {
+  ContextRecoveryFailure,
+  RecoveryState,
+  SummaryExhaustion,
+  SummaryScope,
+} from "../generated/models";
 
-export type SummaryScope = "until_accepted" | "run";
-
-export type SummaryExhaustion = {
-  pause_id: string;
-  scope: SummaryScope;
-  used: number;
-  limit: number;
-  last_reduction_tokens?: number | null;
-  needed_tokens: number;
-};
-
-export type ContextRecoveryStateLike = {
-  context_reason?: string | null;
-  summary_exhaustion?: SummaryExhaustion | null;
-};
+export type ContextRecoveryStateLike = Pick<
+  RecoveryState,
+  "context_reason" | "summary_exhaustion"
+>;
 
 export type LocaleCode = "en-US" | "ja-JP";
 
@@ -39,7 +19,7 @@ export type LocaleCode = "en-US" | "ja-JP";
 export function contextPauseReason(
   state: ContextRecoveryStateLike | null | undefined,
   control: string,
-): string | undefined {
+): ContextRecoveryFailure | undefined {
   if (control !== "PAUSED" || !state?.context_reason) return undefined;
   return state.context_reason;
 }
@@ -84,7 +64,10 @@ export function canManuallyRecompact(
   );
 }
 
-const CONTEXT_FAILURE_COPY: Record<string, readonly [string, string]> = {
+const CONTEXT_FAILURE_COPY: Record<
+  Exclude<ContextRecoveryFailure, "summary_allowance_exhausted">,
+  readonly [string, string]
+> = {
   summary_unavailable: [
     "The context Summary Stage is unavailable or not approved for this Run. Recheck approval, authority, or provider availability, then use ordinary Resume.",
     "この Run のコンテキスト要約ステージが利用できないか未承認です。承認・権限・プロバイダーの状態を確認してから通常の再開を行ってください。",
@@ -130,7 +113,7 @@ const CONTEXT_FAILURE_COPY: Record<string, readonly [string, string]> = {
     "制限付き復旧の後もプロバイダーからコンテキスト超過が報告されました。",
   ],
   output_truncated: [
-    "The provider truncated its output; no tool call from it was dispatched.",
+    "The provider truncated its output. No tool calls were dispatched from that response.",
     "プロバイダーの出力が途中で打ち切られたため、ツール呼び出しは実行されませんでした。",
   ],
   refused: [
@@ -145,7 +128,7 @@ const CONTEXT_FAILURE_COPY: Record<string, readonly [string, string]> = {
  * provider failures, and legacy `summary_unavailable`.
  */
 export function contextFailureMessage(
-  reason: string,
+  reason: ContextRecoveryFailure,
   scope: SummaryScope | undefined,
   locale: LocaleCode,
 ): string {
