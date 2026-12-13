@@ -6179,6 +6179,17 @@ pub(crate) async fn close_queues(
 	let Some(mut state) = super::journal::read(tx, root_thread_id).await? else {
 		return Ok(vec![]);
 	};
+	close_loaded_queues(tx, root_thread_id, &mut state, reason).await
+}
+
+/// Close the queues on the locked journal snapshot before recording the stop.
+/// Item Tasks own the work, but their Participant Tasks own the Runs.
+pub(super) async fn close_loaded_queues(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	root_thread_id: Uuid,
+	state: &mut Saved,
+	reason: &str,
+) -> Result<Vec<Uuid>> {
 	if state.runtime.pending_nodes.is_empty()
 		&& state
 			.runtime
@@ -6256,7 +6267,7 @@ pub(crate) async fn close_queues(
 			)
 			.await?;
 	}
-	persist_state_in_tx(tx, root_thread_id, &mut state).await?;
+	persist_state_in_tx(tx, root_thread_id, state).await?;
 	Ok(running_tasks)
 }
 
