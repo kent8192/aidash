@@ -2566,7 +2566,12 @@ async fn reclaim_storage_aborts_deletion_on_object_digest_failure_without_orphan
 			.await
 			.unwrap()
 	);
-	assert!(rig.runner.lock().unwrap().deleted_spaces.is_empty());
+	{
+		let runner = rig.runner.lock().unwrap();
+		assert!(runner.deleted_spaces.is_empty());
+		assert_eq!(runner.archive_ids.len(), 1);
+		assert!(!runner.calls.iter().any(|c| c == "layer/release"));
+	}
 
 	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 	assert!(
@@ -2638,7 +2643,51 @@ async fn reclaim_storage_preserves_snapshot_on_deferred_delete_until_retry_succe
 		assert!(!runner.calls.iter().any(|c| c == "layer/release"));
 	}
 
-	// Second attempt succeeds: deletes Pod/PVC, commits DB, then releases Runner snapshot.
+	// The same archive may be the only copy after the first delete. Force
+	// store_content to reject its bytes inside the next persistence transaction.
+	async fn set_recorded_size(rig: &Rig, digest: Digest, size: i64) {
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		let changed = crate::database::native::query(
+			&Query::update()
+				.table("core_blobs")
+				.value("size", size)
+				.and_where(Expr::col("tenant").eq("acme"))
+				.and_where(Expr::col("digest").eq(digest.to_string()))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		assert_eq!(changed.rows_affected(), 1);
+		tx.commit().await.unwrap();
+	}
+	let data = b"data";
+	let digest = store_blob_bytes(&rig, data).await;
+	let size = data.len() as i64;
+	set_recorded_size(&rig, digest, size + 1).await;
+	{
+		assert!(
+			!super::super::wait_release::reclaim_storage(
+				&rig.store,
+				"acme",
+				rig.space,
+				requester.id
+			)
+			.await
+			.unwrap()
+		);
+		let runner = rig.runner.lock().unwrap();
+		assert_eq!(runner.archive_ids.len(), 2);
+		assert_eq!(runner.archive_ids[0], runner.archive_ids[1]);
+		assert_eq!(
+			runner.calls.iter().filter(|c| *c == "pods/delete").count(),
+			1
+		);
+		assert!(!runner.calls.iter().any(|c| c == "layer/release"));
+	}
+	set_recorded_size(&rig, digest, size).await;
+
+	// With the metadata repaired the original snapshot can be retired after commit.
 	assert!(
 		super::super::wait_release::reclaim_storage(&rig.store, "acme", rig.space, requester.id)
 			.await
@@ -2646,6 +2695,16 @@ async fn reclaim_storage_preserves_snapshot_on_deferred_delete_until_retry_succe
 	);
 	let runner = rig.runner.lock().unwrap();
 	assert_eq!(runner.deleted_spaces, vec![rig.space.to_string()]);
+	assert_eq!(runner.archive_ids.len(), 3);
+	assert_eq!(runner.archive_ids[0], runner.archive_ids[2]);
+	assert_eq!(
+		runner
+			.calls
+			.iter()
+			.filter(|c| *c == "layer/release")
+			.count(),
+		1
+	);
 	let delete_pos = runner
 		.calls
 		.iter()

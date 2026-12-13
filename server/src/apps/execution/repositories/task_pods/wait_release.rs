@@ -765,26 +765,19 @@ async fn release_waiting_or_paused_holder(
 			.control_pool
 			.begin(&TenancyScope::tenant(&holder.tenant)?)
 			.await?;
-		match fold::persist_acquired_release(
+		// A prior purge may have removed the claim without confirming PV
+		// deletion. Until commit this stable archive can be the only retry
+		// source, including when storing or verifying the snapshot fails.
+		let persisted = fold::persist_acquired_release(
 			store,
 			&mut snap_tx,
 			&holder.tenant,
 			holder.space,
 			acquired,
 		)
-		.await
-		{
-			Ok(persisted) => {
-				snap_tx.commit().await?;
-				persisted
-			}
-			Err(error) => {
-				if !from_checkpoint {
-					let _ = snapshot.release().await;
-				}
-				return Err(error);
-			}
-		}
+		.await?;
+		snap_tx.commit().await?;
+		persisted
 	};
 	let captured_inherited_id = inherited.id;
 
@@ -879,9 +872,6 @@ async fn release_waiting_or_paused_holder(
 			lock_space(&mut *cleanup_tx, &holder.tenant, holder.space).await?;
 			bases::collect_version(&mut *cleanup_tx, holder.space, captured_inherited_id).await?;
 			cleanup_tx.commit().await?;
-			if !from_checkpoint {
-				let _ = snapshot.release().await;
-			}
 			metrics::counter!(
 				"aidash_task_layer_offloads_total",
 				"tier" => tier_label,
