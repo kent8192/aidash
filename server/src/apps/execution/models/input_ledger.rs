@@ -1,5 +1,6 @@
 //! Atomic input admission, history import, and message binding.
 use super::{Run, RunInput};
+use crate::apps::execution::repositories::work_queue_signals::sibling_item_publisher;
 use crate::apps::execution::serializers::run_inputs::RunInput as InputContract;
 use crate::apps::execution::services::input_ledger::{
 	closing, context_size, input_size, reference_size, require_admission,
@@ -497,9 +498,9 @@ impl RunInput {
 		.await
 	}
 
-	/// A file publication or team notice may be read by its publisher and the
-	/// Runs to which it was delivered. The normal Thread and message policies
-	/// still apply.
+	/// File publications, team notices and messages from another Work Queue
+	/// item require a delivery to this Run. The caller handles the publisher
+	/// itself and still checks the normal Thread and message policies.
 	pub(crate) async fn exchange_visible(
 		tx: &mut dyn TransactionExecutor,
 		run: Uuid,
@@ -529,6 +530,7 @@ impl RunInput {
 			.and_where(Expr::col("thread_id").eq(Expr::value(message.thread_id)))
 			.cond_where(
 				Condition::any()
+					.add(Expr::exists(sibling_item_publisher(run)))
 					.add(Expr::col("idempotency_key").like("team-file-source:%"))
 					.add(Expr::col("idempotency_key").like("wq-file-source:%"))
 					.add(Expr::col("idempotency_key").like(format!("{TEAM_NOTICE_PREFIX}%"))),
