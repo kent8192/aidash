@@ -11501,3 +11501,134 @@ async fn playbook_tool_rollback_checks_registered_operations_as_a_scoped_role(
 		tx.rollback().await.unwrap();
 	}
 }
+
+/// Populated two-Tenant upgrade and rollback through `0139` and `0140`: keeps
+/// historical `duty_events`, migrates Watcher and completion `duty_pending_events`
+/// rows into ordered `pending` rows, drops `duty_pending_events`, and restores
+/// it with its policy and pending rows on rollback (#1656).
+#[rstest]
+#[tokio::test]
+async fn durable_event_intake_migrates_populated_pending_and_reverses(
+	#[future] fresh_database: MigrationFixture,
+) {
+	let fixture = fresh_database.await;
+	fixture
+		.migrate_excluding(&[
+			("workspaces", "0139_durable_event_intake"),
+			("workspaces", "0140_durable_event_intake_checks"),
+		])
+		.await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+
+	for tenant in ["intake-a", "intake-b"] {
+		fixture.tenant_root(tenant).await;
+		let scratch = fixture.scratch_space(tenant).await;
+		let thread_id = Uuid::now_v7();
+		let source_duty = Uuid::now_v7();
+		let target_duty = Uuid::now_v7();
+		let webhook_trigger = Uuid::now_v7();
+		let completed_trigger = Uuid::now_v7();
+		let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+			.await
+			.unwrap();
+		sqlx::query(
+			"INSERT INTO threads (id, tenant, node, title, scratch_space, created_by, revision, scratch_wipe_requested, conducted, node_readable) \
+			 VALUES ($1, $2, $3, 'Duty thread', $4, 'alice', 0, false, false, false)",
+		)
+		.bind(thread_id)
+		.bind(tenant)
+		.bind(aidash_domain::nodes::NodeName::derived(tenant).to_string())
+		.bind(scratch)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		for (duty_id, name) in [(source_duty, "Source"), (target_duty, "Target")] {
+			sqlx::query(
+				"INSERT INTO duties (id, tenant, thread_id, origin_thread_id, requester, title, mission, procedure, max_lateness_seconds, pause_after_failures, anchor, consecutive_failures, revision, created_at, updated_at) \
+				 VALUES ($1, $2, $3, $3, 'alice', $4, 'Do work', '', 3600, 3, now(), 0, 0, now(), now())",
+			)
+			.bind(duty_id)
+			.bind(tenant)
+			.bind(thread_id)
+			.bind(name)
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+		}
+		sqlx::query(
+			"INSERT INTO duty_triggers (id, tenant, thread_id, duty_id, kind, source_duty_id, created_at, created_by) \
+			 VALUES ($1, $2, $3, $4, 'webhook', NULL, now(), 'alice'), ($5, $2, $3, $4, 'duty_completed', $6, now(), 'alice')",
+		)
+		.bind(webhook_trigger)
+		.bind(tenant)
+		.bind(thread_id)
+		.bind(target_duty)
+		.bind(completed_trigger)
+		.bind(source_duty)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		sqlx::query(
+			"INSERT INTO duty_events (id, tenant, thread_id, duty_id, trigger_id, received_at, payload, outcome) \
+			 VALUES ($1, $2, $3, $4, $5, now() - interval '10 seconds', '{\"legacy\":true}'::jsonb, 'started')",
+		)
+		.bind(Uuid::now_v7())
+		.bind(tenant)
+		.bind(thread_id)
+		.bind(target_duty)
+		.bind(webhook_trigger)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		sqlx::query(
+			"INSERT INTO duty_pending_events (id, tenant, duty_id, trigger_id, received_at, payload) \
+			 VALUES ($1, $2, $3, NULL, now() - interval '5 seconds', '{\"watch\":1}'::jsonb), \
+			        ($4, $2, $3, $5, now() - interval '2 seconds', '{\"done\":1}'::jsonb)",
+		)
+		.bind(Uuid::now_v7())
+		.bind(tenant)
+		.bind(target_duty)
+		.bind(Uuid::now_v7())
+		.bind(completed_trigger)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
+
+	// Upgrade through 0139 + 0140.
+	fixture.migrate_excluding(&[]).await;
+	let count: i64 = sqlx::query_scalar(
+		"SELECT COUNT(*) FROM duty_events WHERE tenant IN ('intake-a', 'intake-b') AND outcome = 'pending'",
+	)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	assert_eq!(
+		count, 4,
+		"two Watcher + two completion rows across two Tenants"
+	);
+
+	// Rollback 0140 then 0139 and verify duty_pending_events + rows come back.
+	let source =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"));
+	let mut executor =
+		reinhardt::db::migrations::DatabaseMigrationExecutor::new(fixture.connection.clone());
+	let m0140 = source
+		.get_migration("workspaces", "0140_durable_event_intake_checks")
+		.await
+		.unwrap();
+	let m0139 = source
+		.get_migration("workspaces", "0139_durable_event_intake")
+		.await
+		.unwrap();
+	executor.rollback_migrations(&[m0140, m0139]).await.unwrap();
+
+	let restored_pending: i64 = sqlx::query_scalar(
+		"SELECT COUNT(*) FROM duty_pending_events WHERE tenant IN ('intake-a', 'intake-b')",
+	)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	assert_eq!(restored_pending, 4);
+}

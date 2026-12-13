@@ -720,7 +720,7 @@ pub(crate) async fn pending_duties(
 		.order_by(Alias::new("min_seq"), Order::Asc)
 		.limit(limit);
 	if let Some(after_seq) = after_seq {
-		query.and_having(Expr::expr(Func::min(Expr::col("seq").into())).gt(after_seq));
+		query.and_having(Func::min(Expr::col("seq").into()).gt(after_seq));
 	}
 	native::query_as(&query.to_string(PostgresQueryBuilder))
 		.fetch_all(pool.in_scope(&scope))

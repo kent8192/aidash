@@ -1,3 +1,5 @@
+-- Exception (documented): workspaces/0065_duty_pending_events was database_only, so MigrationState has no
+-- model snapshot for Operation::DropTable to reconstruct duty_pending_events on rollback; recreate it here.
 CREATE TABLE duty_pending_events (
     id uuid PRIMARY KEY NOT NULL,
     tenant text NOT NULL,
