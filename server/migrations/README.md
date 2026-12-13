@@ -1,5 +1,14 @@
 # Aidash native migration history
 
+`execution/0246_model_relations`, `identity/0131_model_relations`,
+`knowledge/0073_model_relations`, `marketplace/0012_model_relations`,
+`workspaces/0075_model_relations` and Enterprise `billing/0007_model_relations`
+record existing PostgreSQL foreign keys in Reinhardt's model state.
+The Workspace snapshot also records `ON UPDATE RESTRICT` for the Scratch
+Space keys on Threads and Conversations. All six migrations are state-only.
+The [ORM guide](../instructions/ORM_GUIDANCE.md) covers the columns that
+must stay scalar.
+
 `execution/0244_external_agent_sign_in` (after `0243_external_agent_history_state`) adds `EXTERNAL_AGENT_SIGN_IN` to `human_requests_kind_check` for External Agent OAuth loopback-relay sign-in (ADR 0187). `execution/0245_external_agent_sign_in_state` records the matching `HumanRequestKind` model state.
 
 `execution/0242_external_agent_history` (after `0241_generation_actual_usage_state`) adds `external_agent_exchanges` for

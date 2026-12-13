@@ -1,6 +1,7 @@
 //! The saved `${PLUGIN_DATA}` of an Agent's Agent Plugin (ADR 0073), one current version per
 //! Tenant, Scratch Space, Agent and plugin.
 use chrono::{DateTime, Utc};
+use reinhardt::db::associations::ForeignKeyField;
 use reinhardt::model;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -14,8 +15,14 @@ pub struct AgentPluginData {
 	pub tenant: String,
 	/// The Scratch Space whose Pod the data lives in; everyone who may use the
 	/// Space already shares that Pod.
-	#[field]
-	pub scratch_space_id: Uuid,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "agent_plugin_data_scratch_space_fkey",
+		db_index = false,
+		on_delete = Cascade
+	)]
+	pub scratch_space: ForeignKeyField<crate::apps::workspaces::models::ScratchSpace>,
 	#[field(field_type = "text")]
 	pub agent_id: String,
 	#[field(field_type = "text")]

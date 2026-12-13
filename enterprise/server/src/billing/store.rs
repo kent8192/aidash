@@ -143,18 +143,18 @@ pub async fn record_subscription(
 // Accounts and attachments
 
 pub async fn create_account(pool: &Pool, owner: Uuid, label: &str) -> Result<BillingAccount> {
-	let account = BillingAccount {
-		id: Uuid::new_v4(),
-		owner_identity: owner,
-		label: label.to_owned(),
-		created_at: Utc::now(),
-	};
+	let account = BillingAccount::build()
+		.id(Uuid::new_v4())
+		.owner_identity(owner)
+		.label(label)
+		.created_at(Utc::now())
+		.finish();
 	let statement = Query::insert()
 		.into_table(Alias::new(BillingAccount::table_name()))
 		.columns(["id", "owner_identity", "label", "created_at"].map(Alias::new))
 		.values_panic([
 			IntoValue::into_value(account.id),
-			IntoValue::into_value(account.owner_identity),
+			IntoValue::into_value(account.owner_identity_id),
 			IntoValue::into_value(account.label.clone()),
 			IntoValue::into_value(account.created_at),
 		])

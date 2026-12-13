@@ -651,10 +651,11 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
 	assert_eq!(head("registry"), ["0108_memory_query_descriptors"]);
-	assert_eq!(head("identity"), ["0130_goal_judge_model"]);
-	assert_eq!(head("execution"), ["0245_external_agent_sign_in_state"]);
-	assert_eq!(head("knowledge"), ["0072_memory_deletion_replay_fences"]);
-	assert_eq!(head("workspaces"), ["0074_task_outcome"]);
+	assert_eq!(head("identity"), ["0131_model_relations"]);
+	assert_eq!(head("execution"), ["0246_model_relations"]);
+	assert_eq!(head("knowledge"), ["0073_model_relations"]);
+	assert_eq!(head("workspaces"), ["0075_model_relations"]);
+	assert_eq!(head("marketplace"), ["0012_model_relations"]);
 	// Assert: retain the physical graph, model snapshots, and all supported tables.
 	assert!(
 		migrations
@@ -666,7 +667,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		161
+		166
 	);
 	let tables = migrations
 		.iter()
@@ -947,15 +948,12 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0246_policy_probe")
+		.get_migration("execution", "0247_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
-		vec![(
-			"execution".to_owned(),
-			"0245_external_agent_sign_in_state".to_owned()
-		)]
+		vec![("execution".to_owned(), "0246_model_relations".to_owned())]
 	);
 	assert!(generated.operations.is_empty());
 }
@@ -1312,12 +1310,12 @@ async fn nonempty_generation_reads_sql_assets_and_replays_only_logical_state(
 	let generated = after
 		.iter()
 		.find(|migration| {
-			migration.app_label == "workspaces" && migration.name == "0075_task_description_probe"
+			migration.app_label == "workspaces" && migration.name == "0076_task_description_probe"
 		})
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
-		vec![("workspaces".to_owned(), "0074_task_outcome".to_owned())]
+		vec![("workspaces".to_owned(), "0075_model_relations".to_owned())]
 	);
 	assert_eq!(generated.operations.len(), 1);
 	let reinhardt::db::migrations::Operation::AlterColumn {
@@ -1666,7 +1664,7 @@ async fn preserved_baseline_does_not_generate_table_recreation(
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		161
+		166
 	);
 }
 
@@ -2754,14 +2752,14 @@ async fn subsequent_native_migrations_can_rollback_to_the_complete_baseline(
 		fixture
 			.directory
 			.path()
-			.join("migrations/marketplace/0012_reversible_probe.rs"),
+			.join("migrations/marketplace/0013_reversible_probe.rs"),
 		r#"
 // reinhardt-migration-source: 1
 use reinhardt::db::migrations::prelude::*;
 use reinhardt::db::migrations::FieldType;
 pub(super) fn migration() -> Migration {
-    Migration::new("0012_reversible_probe", "marketplace")
-        .add_dependency("marketplace", "0011_tenant_owned_row_level_security")
+    Migration::new("0013_reversible_probe", "marketplace")
+        .add_dependency("marketplace", "0012_model_relations")
         .add_operation(Operation::CreateTable {
             name: "rollback_probe".to_string(),
             columns: vec![ColumnDefinition::new("id", FieldType::Integer).with_primary_key(true)],
@@ -2774,13 +2772,9 @@ pub(super) fn migration() -> Migration {
 	fixture.migrate().await;
 	let extended = recorded_keys(&fixture.connection).await;
 	assert_eq!(extended.len(), before.len() + 1);
-	assert!(extended.contains(&("marketplace".into(), "0012_reversible_probe".into())));
+	assert!(extended.contains(&("marketplace".into(), "0013_reversible_probe".into())));
 	let mut command = deployment_command(&fixture.url, fixture.directory.path());
-	command.args([
-		"migrate",
-		"marketplace",
-		"0011_tenant_owned_row_level_security",
-	]);
+	command.args(["migrate", "marketplace", "0012_model_relations"]);
 	// Act
 	let output = tokio::time::timeout(Duration::from_secs(35), command.output())
 		.await

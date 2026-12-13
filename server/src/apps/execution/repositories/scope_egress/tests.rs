@@ -1000,7 +1000,7 @@ fn storage_counter_ceiling_cannot_turn_a_budget_into_unlimited_traffic() {
 		.id(Uuid::new_v4())
 		.tenant("acme".to_owned())
 		.node("node".to_owned())
-		.scope_id(Uuid::new_v4())
+		.scope(Uuid::new_v4())
 		.day("2026-01-01".to_owned())
 		.service(String::new())
 		.sent_bytes(i64::MAX)
