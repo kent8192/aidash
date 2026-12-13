@@ -57,7 +57,7 @@ impl TestEnv {
 				"resources": {"kinds": ["*"]}
 			}]
 		});
-		let current_revision = auth.snapshot("acme").await.unwrap().bundle.revision;
+		let current_revision = auth.snapshot("acme").await.unwrap().revision;
 		auth.replace(
 			"acme",
 			current_revision,
@@ -116,7 +116,7 @@ impl TestEnv {
 		let auth = Authorization {
 			pool: self.store.pool.clone(),
 		};
-		let revision = auth.snapshot("acme").await.unwrap().bundle.revision;
+		let revision = auth.snapshot("acme").await.unwrap().revision;
 		auth.replace(
 			"acme",
 			revision,
@@ -149,7 +149,7 @@ impl TestEnv {
 					]
 					.map(Alias::new),
 				)
-				.values_panic([
+				.values_panic::<_, reinhardt::query::Value>([
 					run_id.into(),
 					"acme".into(),
 					task_id.into(),
@@ -188,7 +188,7 @@ impl TestEnv {
 					]
 					.map(Alias::new),
 				)
-				.values_panic([
+				.values_panic::<_, reinhardt::query::Value>([
 					area_id.into(),
 					"acme".into(),
 					home_node.into(),
@@ -206,7 +206,12 @@ impl TestEnv {
 			&Query::insert()
 				.into_table(Alias::new("core_runs"))
 				.columns(["run_id", "scope_subject", "initialized", "tenant"].map(Alias::new))
-				.values_panic([run.id.into(), owner.into(), true.into(), "acme".into()])
+				.values_panic::<_, reinhardt::query::Value>([
+					run.id.into(),
+					owner.into(),
+					true.into(),
+					"acme".into(),
+				])
 				.to_string(PostgresQueryBuilder),
 		)
 		.execute(&mut *tx)
@@ -243,7 +248,7 @@ impl TestEnv {
 		blob_insert
 			.into_table(Alias::new("core_blobs"))
 			.columns(["tenant", "digest", "size"].map(Alias::new))
-			.values_panic([
+			.values_panic::<_, reinhardt::query::Value>([
 				"acme".into(),
 				hash.clone().into(),
 				(bytes.len() as i64).into(),
@@ -261,7 +266,7 @@ impl TestEnv {
 			&Query::insert()
 				.into_table(Alias::new("core_objects"))
 				.columns(["id", "tenant", "area_id", "kind", "digest", "size"].map(Alias::new))
-				.values_panic([
+				.values_panic::<_, reinhardt::query::Value>([
 					object_id.into(),
 					"acme".into(),
 					area_id.into(),
@@ -314,7 +319,7 @@ impl TestEnv {
 					]
 					.map(Alias::new),
 				)
-				.values_panic([
+				.values_panic::<_, reinhardt::query::Value>([
 					op_id.into(),
 					area_id.into(),
 					run.id.into(),
@@ -372,7 +377,7 @@ impl TestEnv {
 					]
 					.map(Alias::new),
 				)
-				.values_panic([
+				.values_panic::<_, reinhardt::query::Value>([
 					version_id.into(),
 					"acme".into(),
 					self.drive_id.into(),
@@ -405,7 +410,7 @@ impl TestEnv {
 					]
 					.map(Alias::new),
 				)
-				.values_panic([
+				.values_panic::<_, reinhardt::query::Value>([
 					entry_id.into(),
 					"acme".into(),
 					self.drive_id.into(),
@@ -462,7 +467,7 @@ impl TestEnv {
 					]
 					.map(Alias::new),
 				)
-				.values_panic([
+				.values_panic::<_, reinhardt::query::Value>([
 					Uuid::new_v4().into(),
 					"acme".into(),
 					self.drive_id.into(),
@@ -508,7 +513,7 @@ impl TestEnv {
 					]
 					.map(Alias::new),
 				)
-				.values_panic([
+				.values_panic::<_, reinhardt::query::Value>([
 					message_id.into(),
 					"acme".into(),
 					run.thread_id.into(),
@@ -541,7 +546,7 @@ impl TestEnv {
 					]
 					.map(Alias::new),
 				)
-				.values_panic([
+				.values_panic::<_, reinhardt::query::Value>([
 					attachment_id.into(),
 					"acme".into(),
 					run.thread_id.into(),
@@ -890,7 +895,7 @@ async fn item_record_bounds_command_outputs_and_resolves_planned_completion_atta
 				]
 				.map(Alias::new),
 			)
-			.values_panic([
+			.values_panic::<_, reinhardt::query::Value>([
 				attachment_id.into(),
 				"acme".into(),
 				run.thread_id.into(),
@@ -986,10 +991,7 @@ async fn item_record_rechecks_file_and_attachment_visibility_and_forbids_unautho
 	let mut bob_access = Access::begin(&env.store, &env.bob).await.unwrap();
 	let denied_drive = item_record(&env.store, &env.scope, &mut bob_access, &run, &[]).await;
 	let denied_drive = bob_access.finish(denied_drive).await;
-	assert!(
-		matches!(denied_drive, Err(Error::Forbidden)),
-		"{denied_drive:?}"
-	);
+	assert!(matches!(denied_drive, Err(Error::Forbidden)));
 
 	// Alice can read her own private Drive file.
 	let mut alice_access = Access::begin(&env.store, &env.alice).await.unwrap();
@@ -1039,10 +1041,7 @@ async fn item_record_rechecks_file_and_attachment_visibility_and_forbids_unautho
 	let denied_attachment =
 		item_record(&env.store, &env.scope, &mut bob_access, &run_msg, &[]).await;
 	let denied_attachment = bob_access.finish(denied_attachment).await;
-	assert!(
-		matches!(denied_attachment, Err(Error::Forbidden)),
-		"{denied_attachment:?}"
-	);
+	assert!(matches!(denied_attachment, Err(Error::Forbidden)));
 
 	// Case 4: Denied file.read on Working Area forbids command collection.
 	let area_id = env.create_area(&run_msg, "alice").await;
@@ -1088,8 +1087,5 @@ async fn item_record_rechecks_file_and_attachment_visibility_and_forbids_unautho
 	)
 	.await;
 	let denied_commands = alice_area_denied.finish(denied_commands).await;
-	assert!(
-		matches!(denied_commands, Err(Error::Forbidden)),
-		"{denied_commands:?}"
-	);
+	assert!(matches!(denied_commands, Err(Error::Forbidden)));
 }
