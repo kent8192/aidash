@@ -485,6 +485,7 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0243_external_agent_history_state"),
 	("execution", "0244_external_agent_sign_in"),
 	("execution", "0245_external_agent_sign_in_state"),
+	("execution", "0246_model_relations"),
 ];
 
 /// Reversing the whole graph grows with the history; the bound only catches a
@@ -558,6 +559,7 @@ const DRIVE_MIGRATIONS: &[(&str, &str)] = &[
 	("knowledge", "0070_memory_learning_enrollments"),
 	("knowledge", "0071_closing_inference_prefixes"),
 	("knowledge", "0072_memory_deletion_replay_fences"),
+	("knowledge", "0073_model_relations"),
 ];
 
 async fn history_size() -> usize {
@@ -5776,115 +5778,6 @@ async fn node_administration_audit_preserves_permanent_tenant_ownership(
 	pool.close().await;
 }
 
-/// The migrations that dissolve the Workspace into Threads (#1008) and every
-/// migration that depends on them (the `task_executions` rename, #1009).
-const THREAD_MIGRATIONS: &[(&str, &str)] = &[
-	("workspaces", "0049_threads"),
-	("workspaces", "0050_threads_state"),
-	("workspaces", "0060_duty_template"),
-	("workspaces", "0061_duty_template_check"),
-	("workspaces", "0062_task_duty_script"),
-	("workspaces", "0063_duty_deliveries"),
-	("workspaces", "0064_duty_deliveries_row_level_security"),
-	("workspaces", "0065_duty_pending_events"),
-	("workspaces", "0066_deleted_duty_flow_ancestry"),
-	("workspaces", "0067_task_duty_start"),
-	("workspaces", "0068_task_models"),
-	("workspaces", "0071_node_scratch_spaces"),
-	("workspaces", "0072_default_scratch_index"),
-	("workspaces", "0073_thread_scratch_wipes"),
-	("workspaces", "0074_task_outcome"),
-	("execution", "0148_threads"),
-	("execution", "0149_threads_state"),
-	("identity", "0110_threads"),
-	("identity", "0111_thread_member_policy"),
-	("identity", "0112_budget_lineage"),
-	("identity", "0113_budget_notice_delivery"),
-	("identity", "0114_policy_revision_backfill"),
-	("identity", "0115_suspension_resume_refusal"),
-	("identity", "0118_mcp_client_sign_in"),
-	("identity", "0119_model_approval_scope"),
-	("identity", "0120_oauth_client_provider"),
-	("identity", "0124_site_signins"),
-	("identity", "0125_site_signins_rls"),
-	("identity", "0126_site_signins_state"),
-	("identity", "0127_tenant_embedding_settings"),
-	("identity", "0128_tenant_embedding_settings_rls"),
-	("identity", "0129_tenant_embedding_settings_guard"),
-	("knowledge", "0058_threads"),
-	("knowledge", "0059_threads_state"),
-	("knowledge", "0060_engine_job_error_detail"),
-	("knowledge", "0061_keyless_openai_compatible"),
-	("knowledge", "0062_thread_index_fallback"),
-	("knowledge", "0063_deletion_marks"),
-	("knowledge", "0064_memory_read_source_lifetime"),
-	("federation", "0030_threads"),
-	("federation", "0031_transaction_parts"),
-	("federation", "0032_transaction_parts_state"),
-	("execution", "0150_task_executions"),
-	("execution", "0151_task_executions_state"),
-	("execution", "0152_stint_leases"),
-	("execution", "0153_area_queue_sleep"),
-	("execution", "0154_worker_stints"),
-	("execution", "0155_model_calls"),
-	("execution", "0156_model_call_state"),
-	("execution", "0157_stdio_session_recheck"),
-	("execution", "0160_stdio_session_model_state"),
-	("execution", "0161_generation_subnode_cleanup"),
-	("execution", "0162_scope_host_debits"),
-	("execution", "0163_scope_host_debit_state"),
-	("execution", "0164_model_call_recovery"),
-	("execution", "0165_background_time_limit"),
-	("execution", "0166_scope_connection_debits"),
-	("registry", "0098_prune_definition_fields"),
-	("registry", "0099_thread_target_kinds"),
-	("registry", "0100_registry_kind_check"),
-	("registry", "0101_registry_kind_state"),
-	("registry", "0102_thread_target_kind_state"),
-	("execution", "0167_activation_stream_position"),
-	("execution", "0168_activation_stream_model_state"),
-	("execution", "0169_auxiliary_dispatch_deployment"),
-	("execution", "0170_setting_requests"),
-	("execution", "0171_setting_requests_state"),
-	("execution", "0172_artifact_file_retention"),
-	("execution", "0185_handover_previews"),
-	("execution", "0186_handover_previews_state"),
-	("execution", "0187_plugin_data_file_count"),
-	("execution", "0197_unorder_runs"),
-	("execution", "0198_unordered_run_bindings"),
-	("execution", "0199_unpin_live_previews"),
-	("execution", "0200_detach_run_area_bindings"),
-	("execution", "0201_retire_area_holds"),
-	("registry", "0103_reference_document_texts"),
-	("registry", "0104_reference_document_text_state"),
-	("registry", "0105_task_outcome_tool"),
-	("registry", "0106_reply_room"),
-	("registry", "0107_reply_room_state"),
-	("registry", "0108_memory_query_descriptors"),
-	("execution", "0202_tus_uploads"),
-	("execution", "0203_tus_upload_model_state"),
-	("execution", "0204_drive_copy_contract"),
-	("execution", "0205_capacity_limits"),
-	("execution", "0206_capacity_limits_state"),
-	("execution", "0207_dependency_outages"),
-	("execution", "0208_dependency_outages_state"),
-	("execution", "0220_drive_read_dependencies"),
-	("execution", "0221_drive_read_dependencies_state"),
-	("execution", "0225_task_execution_pods"),
-	("execution", "0226_task_execution_pod_state"),
-	("execution", "0235_task_layer_fold"),
-	("execution", "0236_task_layer_fold_state"),
-	("execution", "0237_completion_fold_leftovers"),
-	("execution", "0238_completion_fold_leftovers_state"),
-	("execution", "0239_completion_attachment_limits"),
-	("execution", "0240_generation_actual_usage"),
-	("execution", "0241_generation_actual_usage_state"),
-	("execution", "0242_external_agent_history"),
-	("execution", "0243_external_agent_history_state"),
-	("execution", "0244_external_agent_sign_in"),
-	("execution", "0245_external_agent_sign_in_state"),
-];
-
 struct SourceLifetimeMigration {
 	app: &'static str,
 	physical: &'static str,
@@ -5955,16 +5848,18 @@ async fn node_purge_source_lifetime_migrations_round_trip_without_weakening_prov
 	// The Thread migrations (#1008) and the `task_executions` rename (#1009)
 	// rename tables these reversals name, so the round trip runs on the
 	// history just before them.
-	let before_threads = migrations
-		.iter()
-		.filter(|m| {
-			let key = (m.app_label.as_str(), m.name.as_str());
-			!THREAD_MIGRATIONS.contains(&key)
-				&& !GOAL_MIGRATIONS.contains(&key)
-				&& !DRIVE_MIGRATIONS.contains(&key)
-		})
-		.cloned()
-		.collect::<Vec<_>>();
+	// Registry pruning is a separate root. Follow the dependency graph
+	// from both roots so later state snapshots stay with their parents.
+	let mut plan = MigrationPlan::new();
+	plan.migrations = migrations;
+	plan.sort().unwrap();
+	let before_threads = history_before(
+		&plan,
+		&[
+			("workspaces", "0049_threads"),
+			("registry", "0098_prune_definition_fields"),
+		],
+	);
 	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone());
 	executor.apply_migrations(&before_threads).await.unwrap();
 	let pool = fixture.connection.clone().into_postgres().unwrap();
