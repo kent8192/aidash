@@ -416,26 +416,110 @@ pub(crate) async fn pending_for_duty(
 		.collect()
 }
 
-/// Resolves the `TriggerKind` of an event under the Duty's lock, returning
-/// `None` if a non-Watcher trigger has since been deleted.
-pub(crate) async fn trigger_kind(
+/// Resolves the stored `DutyTrigger` of a non-Watcher event under the Duty's lock.
+pub(crate) async fn trigger_for(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
-	event: &DutyEvent,
-) -> Result<Option<TriggerKind>> {
-	if event.source == EventSource::Watcher || event.trigger_id == event.duty_id {
-		return Ok(Some(TriggerKind::Watcher));
-	}
+	trigger_id: Uuid,
+) -> Result<Option<DutyTrigger>> {
 	DutyTriggerRecord::objects()
 		.filter(DutyTriggerRecord::field_tenant().eq(tenant.to_owned()))
-		.filter(DutyTriggerRecord::field_id().eq(event.trigger_id))
+		.filter(DutyTriggerRecord::field_id().eq(trigger_id))
 		.all_with_executor(tx)
 		.await
 		.map_err(framework)?
 		.pop()
 		.map(trigger_of)
 		.transpose()
-		.map(|opt| opt.map(|trigger| trigger.kind))
+}
+
+/// Whether a Duty currently has an event in `routing` waiting for its Router
+/// Task to settle (#1656).
+pub(crate) async fn has_routing_event(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	duty: Uuid,
+) -> Result<bool> {
+	Ok(!DutyEventRecord::objects()
+		.filter(DutyEventRecord::field_tenant().eq(tenant.to_owned()))
+		.filter(DutyEventRecord::field_duty_id().eq(duty))
+		.filter(DutyEventRecord::field_outcome().eq("routing"))
+		.limit(1)
+		.all_with_executor(tx)
+		.await
+		.map_err(framework)?
+		.is_empty())
+}
+
+/// Whether `trigger` currently has at least one waiting booking (#1656).
+pub(crate) async fn has_booking(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	trigger: Uuid,
+) -> Result<bool> {
+	Ok(!DutyBookingRecord::objects()
+		.filter(DutyBookingRecord::field_tenant().eq(tenant.to_owned()))
+		.filter(DutyBookingRecord::field_trigger_id().eq(trigger))
+		.limit(1)
+		.all_with_executor(tx)
+		.await
+		.map_err(framework)?
+		.is_empty())
+}
+
+/// Returns the newest later `pending` event id with the same `(trigger_id,
+/// event_key)` so an earlier `latest_per_key` event at head can be marked
+/// `superseded` (#1656).
+pub(crate) async fn latest_superseder(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	duty: Uuid,
+	trigger_id: Uuid,
+	event_key: &str,
+	after_seq: i64,
+) -> Result<Option<Uuid>> {
+	Ok(DutyEventRecord::objects()
+		.filter(DutyEventRecord::field_tenant().eq(tenant.to_owned()))
+		.filter(DutyEventRecord::field_duty_id().eq(duty))
+		.filter(DutyEventRecord::field_trigger_id().eq(trigger_id))
+		.filter(DutyEventRecord::field_event_key().eq(Some(event_key.to_owned())))
+		.filter(DutyEventRecord::field_outcome().eq("pending"))
+		.filter(DutyEventRecord::field_seq().gt(after_seq))
+		.order_by(&["-seq"])
+		.limit(1)
+		.all_with_executor(tx)
+		.await
+		.map_err(framework)?
+		.pop()
+		.map(|row| row.id))
+}
+
+struct WaitingStatsRow {
+	count: i64,
+	oldest: Option<DateTime<Utc>>,
+}
+
+crate::native_record!(WaitingStatsRow { count, oldest });
+
+/// Pending event count and oldest `received_at` for a Duty's page (#1656).
+pub(crate) async fn waiting_stats(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	duty: Uuid,
+) -> Result<(u64, Option<DateTime<Utc>>)> {
+	let row: WaitingStatsRow = native::query_as(
+		&Query::select()
+			.expr_as(Expr::col("id").count(), Alias::new("count"))
+			.expr_as(Expr::col("received_at").min(), Alias::new("oldest"))
+			.from(Alias::new("duty_events"))
+			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+			.and_where(Expr::col("duty_id").eq(duty))
+			.and_where(Expr::col("outcome").eq("pending"))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(tx)
+	.await?;
+	Ok((row.count.max(0) as u64, row.oldest))
 }
 
 pub(crate) async fn insert_event(

@@ -4587,3 +4587,327 @@ async fn agent_duty_delete_leaves_only_managed_webhooks_for_server_recovery(
 	}
 	c.close().await;
 }
+
+async fn detail_of(c: &CoreFixture, duty: Uuid) -> Value {
+	let (status, body) = request(
+		&c.app,
+		&c.token,
+		"GET",
+		&format!("/api/duties/{duty}"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+	body
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn while_busy_all_queues_concurrent_events_in_order_and_exposes_waiting_count(
+	#[future] capability_fixture: CoreFixture,
+) {
+	let c = capability_fixture.await;
+	let thread = thread(&c).await;
+	let mut body = definition("Queued events", 3600);
+	body.as_object_mut().unwrap().remove("trigger");
+	let duty = register(&c, thread, body).await;
+	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
+	let trigger = add_trigger(&c, id, json!({"kind": "webhook", "while_busy": "all"})).await;
+	assert_eq!(trigger["while_busy"], "all");
+	let url = trigger["url"].as_str().unwrap();
+	let secret = trigger["secret"].as_str();
+
+	let (s1, r1) = send_event(&c, url, secret, br#"{"n":1}"#).await;
+	assert_eq!(s1, 200, "{r1}");
+	assert_eq!(r1["outcome"], "started");
+	let (s2, r2) = send_event(&c, url, secret, br#"{"n":2}"#).await;
+	assert_eq!(s2, 200, "{r2}");
+	assert_eq!(r2["outcome"], "pending");
+	let (s3, r3) = send_event(&c, url, secret, br#"{"n":3}"#).await;
+	assert_eq!(s3, 200, "{r3}");
+	assert_eq!(r3["outcome"], "pending");
+
+	let detail = detail_of(&c, id).await;
+	assert_eq!(detail["waiting_count"], 2);
+	assert!(detail["oldest_waiting_at"].is_string());
+
+	let events = events_of(&c, id).await;
+	let task1: Uuid = serde_json::from_value(
+		events
+			.iter()
+			.find(|e| e["payload"] == json!({"n": 1}))
+			.unwrap()["task_id"]
+			.clone(),
+	)
+	.unwrap();
+	finish_task(&c, task1).await;
+	pass(&c.f, Utc::now()).await.unwrap();
+
+	let detail = detail_of(&c, id).await;
+	assert_eq!(detail["waiting_count"], 1);
+	let events = events_of(&c, id).await;
+	let ev2 = events
+		.iter()
+		.find(|e| e["payload"] == json!({"n": 2}))
+		.unwrap();
+	assert_eq!(ev2["outcome"], "started");
+	let task2: Uuid = serde_json::from_value(ev2["task_id"].clone()).unwrap();
+	let ev3 = events
+		.iter()
+		.find(|e| e["payload"] == json!({"n": 3}))
+		.unwrap();
+	assert_eq!(ev3["outcome"], "pending");
+
+	finish_task(&c, task2).await;
+	pass(&c.f, Utc::now()).await.unwrap();
+	let detail = detail_of(&c, id).await;
+	assert_eq!(detail["waiting_count"], 0);
+	assert_eq!(detail["oldest_waiting_at"], Value::Null);
+	let events = events_of(&c, id).await;
+	let ev3 = events
+		.iter()
+		.find(|e| e["payload"] == json!({"n": 3}))
+		.unwrap();
+	assert_eq!(ev3["outcome"], "started");
+	c.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn out_of_order_booking_wakes_run_and_deleted_trigger_skips_at_head(
+	#[future] capability_fixture: CoreFixture,
+) {
+	let c = capability_fixture.await;
+	let thread = thread(&c).await;
+	let mut body = definition("Bookings & deleted trigger", 3600);
+	body.as_object_mut().unwrap().remove("trigger");
+	let duty = register(&c, thread, body).await;
+	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
+	let t_main = add_trigger(&c, id, json!({"kind": "webhook", "while_busy": "all"})).await;
+	let t_booked = add_trigger(&c, id, json!({"kind": "webhook", "while_busy": "all"})).await;
+	let t_removed = add_trigger(&c, id, json!({"kind": "webhook", "while_busy": "all"})).await;
+
+	// Start one running Task on t_main, then enqueue one event on t_removed and one on t_main.
+	let (s, started) = send_event(
+		&c,
+		t_main["url"].as_str().unwrap(),
+		t_main["secret"].as_str(),
+		br#"{"step":1}"#,
+	)
+	.await;
+	assert_eq!(s, 200, "{started}");
+	assert_eq!(started["outcome"], "started");
+
+	let (_, removed_pending) = send_event(
+		&c,
+		t_removed["url"].as_str().unwrap(),
+		t_removed["secret"].as_str(),
+		br#"{"step":"removed"}"#,
+	)
+	.await;
+	assert_eq!(removed_pending["outcome"], "pending");
+
+	// Delete t_removed while its event is still pending.
+	let removed_id: Uuid = serde_json::from_value(t_removed["id"].clone()).unwrap();
+	let (del_status, _) = request(
+		&c.app,
+		&c.token,
+		"DELETE",
+		&format!("/api/duties/{id}/triggers/{removed_id}"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(del_status, 200);
+
+	// Book t_booked on a waiting Run and send an event on t_booked behind t_removed.
+	let run = admit(&c).await;
+	let booked_id: Uuid = serde_json::from_value(t_booked["id"].clone()).unwrap();
+	aidash_server::apps::workspaces::services::duty_events::book(&c.f.store, &run, booked_id)
+		.await
+		.unwrap();
+	let (s_booked, booked_reply) = send_event(
+		&c,
+		t_booked["url"].as_str().unwrap(),
+		t_booked["secret"].as_str(),
+		br#"{"step":"booked"}"#,
+	)
+	.await;
+	assert_eq!(s_booked, 200, "{booked_reply}");
+	assert_eq!(booked_reply["outcome"], "delivered");
+
+	// Running pass advances the head deleted-trigger event -> skipped ("the trigger was removed").
+	pass(&c.f, Utc::now()).await.unwrap();
+	let events = events_of(&c, id).await;
+	let removed_ev = events
+		.iter()
+		.find(|e| e["id"] == removed_pending["event_id"])
+		.unwrap();
+	assert_eq!(removed_ev["outcome"], "skipped");
+	assert_eq!(removed_ev["reason"], "the trigger was removed");
+	c.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn duty_with_router_delivers_skip_events_one_at_a_time(
+	#[future] capability_fixture: CoreFixture,
+) {
+	let c = capability_fixture.await;
+	let thread = thread(&c).await;
+	let mut body = definition("Serial router", 3600);
+	body.as_object_mut().unwrap().remove("trigger");
+	body["router"] = json!({"language":"python","source":"print('{\"action\":\"drop\"}')"});
+	let duty = register(&c, thread, body).await;
+	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
+	let trigger = add_trigger(&c, id, json!({"kind": "webhook"})).await;
+	let url = trigger["url"].as_str().unwrap();
+	let secret = trigger["secret"].as_str();
+
+	let (_, first) = send_event(&c, url, secret, br#"{"msg":1}"#).await;
+	assert_eq!(first["outcome"], "routing");
+	let (_, second) = send_event(&c, url, secret, br#"{"msg":2}"#).await;
+	assert_eq!(second["outcome"], "pending");
+
+	let (router_task_1, _) = script_task(&c, id, "router").await;
+	finish_script(&c, router_task_1, r#"{"action":"drop"}"#).await;
+	pass(&c.f, Utc::now()).await.unwrap();
+
+	let events = events_of(&c, id).await;
+	let ev1 = events
+		.iter()
+		.find(|e| e["id"] == first["event_id"])
+		.unwrap();
+	let ev2 = events
+		.iter()
+		.find(|e| e["id"] == second["event_id"])
+		.unwrap();
+	assert_eq!(ev1["outcome"], "dropped");
+	assert_eq!(ev2["outcome"], "routing");
+	c.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn latest_per_key_rejected_outside_topic_triggers_and_supersedes_at_head(
+	#[future] capability_fixture: CoreFixture,
+) {
+	let c = capability_fixture.await;
+	let thread = thread(&c).await;
+	let other = register(&c, thread, definition("Source", 3600)).await;
+	let other_id: Uuid = serde_json::from_value(other["id"].clone()).unwrap();
+	let mut body = definition("Latest key", 3600);
+	body.as_object_mut().unwrap().remove("trigger");
+	let duty = register(&c, thread, body).await;
+	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
+
+	for invalid_trigger in [
+		json!({"kind": "webhook", "while_busy": "latest_per_key"}),
+		json!({"kind": "duty_completed", "source_duty_id": other_id, "while_busy": "latest_per_key"}),
+		json!({"kind": "node_event", "while_busy": "latest_per_key"}),
+	] {
+		let (status, _) = request(
+			&c.app,
+			&c.token,
+			"POST",
+			&format!("/api/duties/{id}/triggers"),
+			invalid_trigger,
+		)
+		.await;
+		assert!(status == 400 || status == 422, "{status}");
+	}
+	let mut bad_watcher = definition("Bad watcher", 3600);
+	bad_watcher["watcher"] = json!({
+		"script": {"language":"shell","source":"echo '[]'"},
+		"every_seconds": 60,
+		"while_busy": "latest_per_key"
+	});
+	let (status, _) = request(&c.app, &c.token, "POST", "/api/duties", bad_watcher).await;
+	assert!(status == 400 || status == 422, "{status}");
+
+	// Simulate a topic trigger row with while_busy = latest_per_key while Duty is busy.
+	let pool = c.f.store.pool.fixture_driver();
+	let busy_trigger = add_trigger(&c, id, json!({"kind": "webhook"})).await;
+	let (_, started) = send_event(
+		&c,
+		busy_trigger["url"].as_str().unwrap(),
+		busy_trigger["secret"].as_str(),
+		br#"{"busy":true}"#,
+	)
+	.await;
+	let task_busy: Uuid = serde_json::from_value(
+		events_of(&c, id)
+			.await
+			.iter()
+			.find(|e| e["id"] == started["event_id"])
+			.unwrap()["task_id"]
+			.clone(),
+	)
+	.unwrap();
+
+	let topic_trigger_id = Uuid::now_v7();
+	let now = Utc::now();
+	sqlx::query(
+		"INSERT INTO duty_triggers (id, tenant, thread_id, duty_id, kind, node, topic, while_busy, allow_own_events, created_at, created_by) VALUES ($1, $2, $3, $4, 'topic', $5, 'builds', 'latest_per_key', false, $6, $7)",
+	)
+	.bind(topic_trigger_id)
+	.bind(&TEST_FIXTURE.tenant)
+	.bind(thread)
+	.bind(id)
+	.bind(aidash_domain::nodes::NodeName::derived(&TEST_FIXTURE.tenant).to_string())
+	.bind(now)
+	.bind(&TEST_FIXTURE.subject)
+	.execute(pool)
+	.await
+	.unwrap();
+
+	let e1 = Uuid::now_v7();
+	let e2_other_key = Uuid::now_v7();
+	let e3_unkeyed = Uuid::now_v7();
+	let e4_newer_k1 = Uuid::now_v7();
+	for (ev_id, key, payload) in [
+		(e1, Some("k1"), json!({"v":1})),
+		(e2_other_key, Some("k2"), json!({"v":2})),
+		(e3_unkeyed, None::<&str>, json!({"v":3})),
+		(e4_newer_k1, Some("k1"), json!({"v":4})),
+	] {
+		sqlx::query(
+			"INSERT INTO duty_events (id, tenant, thread_id, duty_id, trigger_id, received_at, source, topic, event_key, event_id, chain_depth, attempts, payload, payload_bytes, payload_visible, outcome) VALUES ($1, $2, $3, $4, $5, $6, 'topic', 'builds', $7, $1, 0, 0, $8, 10, true, 'pending')",
+		)
+		.bind(ev_id)
+		.bind(&TEST_FIXTURE.tenant)
+		.bind(thread)
+		.bind(id)
+		.bind(topic_trigger_id)
+		.bind(now)
+		.bind(key)
+		.bind(payload)
+		.execute(pool)
+		.await
+		.unwrap();
+	}
+
+	// Still busy -> e1 at head is superseded by e4, then e2 holds at head.
+	pass(&c.f, Utc::now()).await.unwrap();
+	let events = events_of(&c, id).await;
+	let state = |ev: Uuid| -> String {
+		events.iter().find(|row| row["id"] == json!(ev)).unwrap()["outcome"]
+			.as_str()
+			.unwrap()
+			.to_owned()
+	};
+	assert_eq!(state(e1), "superseded");
+	assert_eq!(state(e2_other_key), "pending");
+	assert_eq!(state(e3_unkeyed), "pending");
+	assert_eq!(state(e4_newer_k1), "pending");
+
+	// Finish busy Task -> e2 starts cleanly while e3 & e4 wait behind it in FIFO order.
+	finish_task(&c, task_busy).await;
+	pass(&c.f, Utc::now()).await.unwrap();
+	let events = events_of(&c, id).await;
+	let ev2 = events
+		.iter()
+		.find(|row| row["id"] == json!(e2_other_key))
+		.unwrap();
+	assert_eq!(ev2["outcome"], "started");
+	c.close().await;
+}

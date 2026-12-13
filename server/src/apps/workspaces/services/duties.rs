@@ -772,7 +772,14 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 					}
 					None => None,
 				};
-				let mut shown = DetailView::new(detail, &mine, versions, template_update);
+				let waiting = crate::apps::workspaces::repositories::duty_events::waiting_stats(
+					&mut *scope.access.tx,
+					&tenant,
+					detail.duty.id,
+				)
+				.await?;
+				let mut shown =
+					DetailView::new(detail, &mine, versions, template_update).with_waiting(waiting);
 				shown.duty = shown.duty.with_deleted(&deleted);
 				serde_json::to_value(shown)?
 			}

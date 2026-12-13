@@ -87,13 +87,13 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 	{
 		use super::duties::{DeletedView, DutyEventReceipt};
 		use crate::apps::workspaces::services::duty_events::TriggerView;
-		use aidash_domain::duties::events::{DutyEvent, TriggerKind};
+		use aidash_domain::duties::events::{CreateTrigger, DutyEvent};
 		use views::duty_events as view;
 		let json = "application/json";
 		contracts.path(document, view::list, &["Uuid"])?;
 		contracts.response::<_, Vec<TriggerView>>(document, view::list, 200, json)?;
 		contracts.path(document, view::create, &["Uuid"])?;
-		contracts.request::<_, TriggerKind>(document, view::create)?;
+		contracts.request::<_, CreateTrigger>(document, view::create)?;
 		contracts.response::<_, TriggerView>(document, view::create, 200, json)?;
 		contracts.path(document, view::replace_secret, &["Uuid", "Uuid"])?;
 		contracts.response::<_, TriggerView>(document, view::replace_secret, 200, json)?;

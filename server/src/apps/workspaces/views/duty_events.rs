@@ -5,7 +5,7 @@ use super::super::services::duty_events::{
 use crate::apps::identity::services::http_auth::InboundCall;
 use crate::apps::workspaces::serializers::duties::NodeEventInput;
 use crate::{authorization::identity::Actor, federation::Federation, http::json::Json};
-use aidash_domain::duties::events::TriggerKind;
+use aidash_domain::duties::events::CreateTrigger;
 use reinhardt::http::ViewResult;
 use reinhardt::{Path, Request, Response, StatusCode, delete, get, post};
 use uuid::Uuid;
@@ -32,9 +32,9 @@ pub async fn create(
 	#[inject] runtime: Federation,
 	#[inject] actor: Actor,
 	Path(id): Path<Uuid>,
-	Json(kind): Json<TriggerKind>,
+	Json(input): Json<CreateTrigger>,
 ) -> ViewResult<Response> {
-	crate::http::json(execute(&runtime, actor, Operation::Create(id, kind)).await)
+	crate::http::json(execute(&runtime, actor, Operation::Create(id, input)).await)
 }
 
 /// Replace only this webhook trigger's signing secret.

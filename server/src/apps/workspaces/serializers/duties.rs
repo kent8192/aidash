@@ -157,6 +157,10 @@ pub(crate) struct DetailView {
 	/// Saved versions of its Router and Watcher with their authors, newest
 	/// first (#1011).
 	pub script_versions: Vec<Version>,
+	/// Pending events currently waiting in this Duty's durable intake (#1656).
+	pub waiting_count: u64,
+	/// When the oldest currently pending event was received, if any (#1656).
+	pub oldest_waiting_at: Option<DateTime<Utc>>,
 	pub may_edit: bool,
 	pub may_administer: bool,
 }
@@ -174,9 +178,17 @@ impl DetailView {
 			newer_agent_version: detail.newer_agent_version,
 			template_update,
 			script_versions,
+			waiting_count: 0,
+			oldest_waiting_at: None,
 			may_edit: detail.may_edit,
 			may_administer: detail.may_administer,
 		}
+	}
+
+	pub fn with_waiting(mut self, (count, oldest): (u64, Option<DateTime<Utc>>)) -> Self {
+		self.waiting_count = count;
+		self.oldest_waiting_at = oldest;
+		self
 	}
 }
 
