@@ -1519,13 +1519,15 @@ impl Access {
 			}
 		}
 		let Some(run) = run else { return Ok(()) };
+		const MESSAGE_KEY: [&str; 2] = ["id", "thread_id"];
 		for chunk in messages.chunks(CHUNK) {
 			let query = crate::apps::execution::models::RunInput::undelivered_exchanges(run)
-				.columns(["id", "thread_id"])
+				.columns(MESSAGE_KEY)
 				.and_where(Expr::col("tenant").eq(Expr::value(&self.identity.tenant)))
 				.and_where(Expr::col("id").is_in(chunk.iter().map(|(id, _)| Expr::value(*id))))
 				.to_string(PostgresQueryBuilder);
 			let missing = crate::database::native::query_as::<(Uuid, Uuid)>(&query)
+				.columns(&MESSAGE_KEY)
 				.fetch_all(&mut **self.tx)
 				.await?;
 			let rows = &mut self.read_lookups.sources.undelivered;
