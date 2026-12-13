@@ -6,6 +6,12 @@ pub(super) fn migration() -> Migration {
 		.add_dependency("execution", "0253_inference_attempt_throttle")
 		.database_only(true)
 		.atomic(true)
+		// PostgreSQL validates the keys against existing rows under forced RLS.
+		// Reinhardt has no typed migration operation for SET LOCAL.
+		.add_operation(Operation::RunSQL {
+			sql: include_str!("sql/forward/0255_tenant_references.sql").into(),
+			reverse_sql: Some("".into()),
+		})
 		.add_operation(Operation::AddConstraintDefinition {
 			table: "execution_task_capacity_waits".into(),
 			constraint: Constraint::ForeignKey {

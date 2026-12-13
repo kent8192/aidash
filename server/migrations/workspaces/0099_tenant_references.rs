@@ -6,6 +6,12 @@ pub(super) fn migration() -> Migration {
 		.add_dependency("workspaces", "0096_external_agent_findings_requirements")
 		.database_only(true)
 		.atomic(true)
+		// PostgreSQL validates the keys against existing rows under forced RLS.
+		// Reinhardt has no typed migration operation for SET LOCAL.
+		.add_operation(Operation::RunSQL {
+			sql: include_str!("sql/forward/0099_tenant_references.sql").into(),
+			reverse_sql: Some("".into()),
+		})
 		.add_operation(Operation::AddConstraintDefinition {
 			table: "duty_plan_waits".into(),
 			constraint: Constraint::ForeignKey {
