@@ -1932,9 +1932,21 @@ async fn summarized_inputs_release_inline_budget_while_preserving_unsummarized_a
 	let limit = f.run_message_limit(&run).await.unwrap();
 	let path = format!("/api/executions/{}/message", run.id);
 
+	// The conducted handoff already admitted its request. Keep it in the
+	// ledger and allow for its serialized size in the fixture's budget.
+	let seed = f.store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap();
+	let seed_bytes: usize = seed
+		.iter()
+		.filter(|row| !row.reference_only)
+		.map(|row| {
+			json!({"seq":i64::MAX,"sender": row.sender,"content": row.content})
+				.to_string()
+				.len()
+		})
+		.sum();
 	// Fill the inline input budget with four valid inputs so
 	// remaining inline headroom is smaller than a short follow-up.
-	let filler_len = (limit / 4).saturating_sub(68);
+	let filler_len = ((limit - seed_bytes) / 4).saturating_sub(80);
 	for index in 0..4 {
 		let key = Uuid::new_v4();
 		let content = format!("{index}:{}", "a".repeat(filler_len));
@@ -1948,10 +1960,14 @@ async fn summarized_inputs_release_inline_budget_while_preserving_unsummarized_a
 		assert_eq!(status, 200, "{body}");
 	}
 	let initial_inputs = f.store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap();
-	assert_eq!(initial_inputs.len(), 4);
-	assert!(initial_inputs.iter().all(|input| !input.reference_only));
-	let seq_2 = initial_inputs[1].seq;
-	let latest_seq = initial_inputs[3].seq;
+	assert_eq!(initial_inputs.len(), seed.len() + 4);
+	assert!(
+		initial_inputs[seed.len()..]
+			.iter()
+			.all(|input| !input.reference_only)
+	);
+	let seq_2 = initial_inputs[seed.len() + 1].seq;
+	let latest_seq = initial_inputs.last().unwrap().seq;
 
 	// While unsummarized, a short follow-up exceeding the remaining budget is rejected.
 	let (status, body) = common::post(
@@ -1967,7 +1983,7 @@ async fn summarized_inputs_release_inline_budget_while_preserving_unsummarized_a
 	let worker = Uuid::new_v4();
 	let mut leased = f.store.lease_run(worker, 30).await.unwrap().unwrap();
 	assert_eq!(leased.id, run.id);
-	leased.observed_input_seq = latest_seq;
+	leased.observed_input_seq = seq_2;
 	f.store
 		.save_run(
 			&TEST_FIXTURE,
@@ -2056,9 +2072,9 @@ async fn summarized_inputs_release_inline_budget_while_preserving_unsummarized_a
 		.accept_run_message(
 			&TEST_FIXTURE,
 			run.id,
-			&initial_inputs[0].sender,
-			&initial_inputs[0].content,
-			&initial_inputs[0].idempotency_key,
+			&initial_inputs[seed.len()].sender,
+			&initial_inputs[seed.len()].content,
+			&initial_inputs[seed.len()].idempotency_key,
 			limit,
 		)
 		.await
@@ -2082,7 +2098,7 @@ async fn summarized_inputs_release_inline_budget_while_preserving_unsummarized_a
 
 	// All prior ledger records and message bindings remain intact.
 	let final_inputs = f.store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap();
-	assert_eq!(final_inputs.len(), 5);
+	assert_eq!(final_inputs.len(), initial_inputs.len() + 1);
 	for (before, after) in initial_inputs.iter().zip(final_inputs.iter()) {
 		assert_eq!(after.seq, before.seq);
 		assert_eq!(after.idempotency_key, before.idempotency_key);
@@ -2090,7 +2106,7 @@ async fn summarized_inputs_release_inline_budget_while_preserving_unsummarized_a
 		assert_eq!(after.reference_only, before.reference_only);
 		assert_eq!(after.content, before.content);
 	}
-	assert_eq!(final_inputs[4].content, followup_content);
+	assert_eq!(final_inputs.last().unwrap().content, followup_content);
 	cleanup(f, &url, &schema).await;
 }
 

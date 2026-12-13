@@ -5892,12 +5892,21 @@ async fn conductor_followup_with_markdown_attachments_succeeds_after_catchup(
 	scenario.respond_with(move |body| {
 		let context = common::captured_context(body);
 		let snapshot = &context["snapshot"];
-		assert!(
-			snapshot["turn_instructions"]
-				.to_string()
-				.contains("Run-message catch-up"),
-			"{snapshot}"
-		);
+		if !snapshot["turn_instructions"]
+			.to_string()
+			.contains("Run-message catch-up")
+		{
+			// Catch-up saves the summary. The following ordinary inference
+			// advances observed_input_seq after reading the referenced message.
+			assert_eq!(
+				snapshot["run_message_summary"],
+				"The requester wants the three Markdown attachments reviewed."
+			);
+			return Some(call(
+				"thread_read",
+				json!({"kind":"message","id":followup_message_id}),
+			));
+		}
 		let page = snapshot["run_messages"].as_array().unwrap();
 		assert_eq!(page.len(), 1, "previously summarized inputs replayed");
 		assert_eq!(page[0]["seq"], followup_seq);
@@ -5917,8 +5926,7 @@ async fn conductor_followup_with_markdown_attachments_succeeds_after_catchup(
 	});
 	let after_next_catchup = scenario
 		.advance_until(|run| {
-			run.phase() == RunPhase::Thinking
-				&& run.observed_input_seq >= followup_seq
+			run.observed_input_seq >= followup_seq
 				&& run.context.run_message_summary_seq >= followup_seq
 		})
 		.await;

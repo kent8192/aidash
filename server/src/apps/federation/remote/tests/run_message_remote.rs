@@ -276,6 +276,19 @@ async fn remote_history_import_excludes_summarized_and_observed_inputs_from_pend
 	let (_, _token, handoff) =
 		bootstrap_conducted(&f, &app, "http://127.0.0.1:9", None, None).await;
 	let run = handoff.agent_run;
+	// The conducted handoff already admitted its request. Keep it in the
+	// ledger and allow for its serialized size in the fixture's budget.
+	let seed = f.store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap();
+	let seed_bytes: usize = seed
+		.iter()
+		.filter(|row| !row.reference_only)
+		.map(|row| {
+			json!({"seq":i64::MAX,"sender": row.sender,"content": row.content})
+				.to_string()
+				.len()
+		})
+		.sum();
+	let limit = 512 + seed_bytes;
 	let mut history = Vec::new();
 	for index in 0..2 {
 		let key = format!("human:{}:{}", run.id, Uuid::new_v4());
@@ -293,46 +306,48 @@ async fn remote_history_import_excludes_summarized_and_observed_inputs_from_pend
 		history.push((key, message));
 	}
 	f.store
-		.import_remote_run_messages(&TEST_FIXTURE, run.id, &history, 512)
+		.import_remote_run_messages(&TEST_FIXTURE, run.id, &history, limit)
 		.await
 		.unwrap();
 	let initial = f.store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap();
-	assert_eq!(initial.len(), 2);
-	assert!(initial.iter().all(|input| !input.reference_only));
-	let latest_seq = initial[1].seq;
+	assert_eq!(initial.len(), seed.len() + 2);
+	assert!(
+		initial[seed.len()..]
+			.iter()
+			.all(|input| !input.reference_only)
+	);
+	let latest_seq = initial.last().unwrap().seq;
 
 	// Observed without a committed summary still leaves prior inputs in budget.
 	let worker = Uuid::new_v4();
 	let mut leased = f.store.lease_run(worker, 30).await.unwrap().unwrap();
 	assert_eq!(leased.id, run.id);
 	leased.observed_input_seq = latest_seq;
-	f.store
-		.save_run(
-			&TEST_FIXTURE,
-			&leased,
-			worker,
-			"execution.message_summarized",
-		)
+	let mut leased = f
+		.store
+		.save_run(&TEST_FIXTURE, &leased, worker, "execution.sources_observed")
 		.await
 		.unwrap();
+	let refused = f
+		.store
+		.accept_run_message(
+			&TEST_FIXTURE,
+			run.id,
+			"human",
+			&"y".repeat(120),
+			&format!("human:{}:{}", run.id, Uuid::new_v4()),
+			limit,
+		)
+		.await
+		.unwrap_err();
 	assert!(
-		f.store
-			.accept_run_message(
-				&TEST_FIXTURE,
-				run.id,
-				"human",
-				&"y".repeat(120),
-				&format!("human:{}:{}", run.id, Uuid::new_v4()),
-				512,
-			)
-			.await
-			.is_err(),
-		"observed-but-unsummarized history must remain in the pending budget"
+		refused
+			.to_string()
+			.contains("run messages exceed the selected model"),
+		"{refused}"
 	);
 
 	// Commit summary covering both imported messages with matching observed frontier.
-	let mut leased = f.store.lease_run(worker, 30).await.unwrap().unwrap();
-	assert_eq!(leased.id, run.id);
 	leased.context.run_message_summary = "Summarized imported history.".into();
 	leased.context.run_message_summary_seq = latest_seq;
 	leased.observed_input_seq = latest_seq;
@@ -361,21 +376,24 @@ async fn remote_history_import_excludes_summarized_and_observed_inputs_from_pend
 	let mut batch = history.clone();
 	batch.push((next_key.clone(), next_message.clone()));
 	f.store
-		.import_remote_run_messages(&TEST_FIXTURE, run.id, &batch, 512)
+		.import_remote_run_messages(&TEST_FIXTURE, run.id, &batch, limit)
 		.await
 		.expect("summarized and observed history frees budget for new imported inputs");
 
 	let after_import = f.store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap();
-	assert_eq!(after_import.len(), 3);
+	assert_eq!(after_import.len(), initial.len() + 1);
 	for (before, after) in initial.iter().zip(after_import.iter()) {
 		assert_eq!(after.seq, before.seq);
 		assert_eq!(after.idempotency_key, before.idempotency_key);
 		assert_eq!(after.message_id, before.message_id);
 		assert_eq!(after.reference_only, before.reference_only);
 	}
-	assert_eq!(after_import[2].idempotency_key, next_key);
-	assert_eq!(after_import[2].message_id, Some(next_message.id));
-	assert!(!after_import[2].reference_only);
+	assert_eq!(after_import.last().unwrap().idempotency_key, next_key);
+	assert_eq!(
+		after_import.last().unwrap().message_id,
+		Some(next_message.id)
+	);
+	assert!(!after_import.last().unwrap().reference_only);
 
 	// A follow-up within remaining budget succeeds; an oversized one is rejected.
 	f.store
@@ -385,7 +403,7 @@ async fn remote_history_import_excludes_summarized_and_observed_inputs_from_pend
 			"human",
 			&"w".repeat(100),
 			&format!("human:{}:{}", run.id, Uuid::new_v4()),
-			512,
+			limit,
 		)
 		.await
 		.expect("follow-up within remaining post-summary budget succeeds");
@@ -395,9 +413,9 @@ async fn remote_history_import_excludes_summarized_and_observed_inputs_from_pend
 				&TEST_FIXTURE,
 				run.id,
 				"human",
-				&"o".repeat(520),
+				&"o".repeat(limit + 1),
 				&format!("human:{}:{}", run.id, Uuid::new_v4()),
-				512,
+				limit,
 			)
 			.await
 			.is_err(),
