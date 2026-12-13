@@ -12,8 +12,24 @@ use uuid::Uuid;
 pub const MAX_EVENT_BYTES: usize = 256 * 1024;
 /// The longest topic name allowed on a Topic Trigger or emitted event (#1656).
 pub const MAX_TOPIC_BYTES: usize = 256;
+/// The longest correlation key allowed on an emitted or delayed event (#1656).
+pub const MAX_KEY_BYTES: usize = 256;
 /// Maximum hops in a Duty -> event -> Duty chain before intake skips (#1656).
 pub const MAX_CHAIN_DEPTH: i32 = 8;
+
+/// Trims an optional event key, treats an empty string as `None`, and enforces
+/// the `MAX_KEY_BYTES` bound used by unique/supersession indexes (#1656).
+pub fn normalize_event_key(raw: Option<&str>) -> Result<Option<String>> {
+	let Some(trimmed) = raw.map(str::trim).filter(|k| !k.is_empty()) else {
+		return Ok(None);
+	};
+	if trimmed.len() > MAX_KEY_BYTES {
+		return Err(Error::Invalid(format!(
+			"event key must be at most {MAX_KEY_BYTES} bytes"
+		)));
+	}
+	Ok(Some(trimmed.to_owned()))
+}
 
 /// What wakes a Duty besides its time trigger.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -50,6 +66,13 @@ impl TriggerKind {
 		}
 	}
 
+	/// Trims stored text fields (such as a `topic` trigger name) before persistence.
+	pub fn normalize(&mut self) {
+		if let Self::Topic { topic, .. } = self {
+			*topic = topic.trim().to_owned();
+		}
+	}
+
 	/// Checks what a person asks for: a `node_event` trigger's `from_node`
 	/// must be a Node address, and a `topic` trigger requires a Node name and
 	/// non-empty topic.
@@ -66,7 +89,8 @@ impl TriggerKind {
 			}
 			Self::Topic { node, topic } => {
 				crate::nodes::NodeName::parse(node)?;
-				if topic.trim().is_empty() || topic.len() > MAX_TOPIC_BYTES {
+				let topic = topic.trim();
+				if topic.is_empty() || topic.len() > MAX_TOPIC_BYTES {
 					return Err(Error::Invalid(format!(
 						"topic trigger requires a topic of 1 to {MAX_TOPIC_BYTES} bytes"
 					)));
@@ -148,6 +172,10 @@ pub struct CreateTrigger {
 }
 
 impl CreateTrigger {
+	pub fn normalize(&mut self) {
+		self.kind.normalize();
+	}
+
 	pub fn validate(&self) -> Result<()> {
 		self.kind.validate()?;
 		if matches!(self.while_busy, WhileBusy::LatestPerKey)

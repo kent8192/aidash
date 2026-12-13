@@ -168,7 +168,8 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 			now,
 		};
 		match op {
-			Operation::Create(id, input) => {
+			Operation::Create(id, mut input) => {
+				input.normalize();
 				input.validate()?;
 				let kind = input.kind;
 				let setup = if matches!(kind, TriggerKind::Webhook) {
@@ -700,6 +701,7 @@ pub async fn emit(
 			events::MAX_TOPIC_BYTES
 		)));
 	}
+	let key = events::normalize_event_key(input.key.as_deref())?;
 	if serde_json::to_vec(&input.payload)?.len() > events::MAX_EVENT_BYTES {
 		return Err(Error::Invalid(format!(
 			"an event may be at most {} bytes",
@@ -711,13 +713,8 @@ pub async fn emit(
 	let event_id = deterministic_event_id(run.id, call_key);
 	let now = Utc::now();
 	if let Some(deliver_at) = input.deliver_at {
-		let key = input
-			.key
-			.as_deref()
-			.map(str::trim)
-			.filter(|k| !k.is_empty())
-			.ok_or_else(|| Error::Invalid("delayed events require a non-empty key".into()))?
-			.to_owned();
+		let key =
+			key.ok_or_else(|| Error::Invalid("delayed events require a non-empty key".into()))?;
 		let requested_node = input.node.as_deref().unwrap_or(run.node.as_str());
 		let result: Result<()> = async {
 			let node = check_node_permission(&mut access, requested_node, "node.use").await?;
@@ -762,6 +759,7 @@ pub async fn emit(
 			if cause.cause_duty_id == Some(sub.duty_id) && !sub.allow_own_events {
 				continue;
 			}
+			// Lock receiving Duties in duty_id order so seq follows commit order per Duty and latest_per_key cannot race.
 			let Some(duty) =
 				duty_repository::load(&mut **access.tx, &tenant, sub.duty_id, true).await?
 			else {
@@ -778,7 +776,7 @@ pub async fn emit(
 				seq: 0,
 				source: EventSource::Topic,
 				topic: Some(topic.to_owned()),
-				event_key: input.key.clone(),
+				event_key: key.clone(),
 				event_id,
 				cause_task_id: cause.cause_task_id,
 				cause_duty_id: cause.cause_duty_id,
@@ -841,18 +839,19 @@ pub async fn cancel(f: &Federation, run: &aidash_domain::Run, input: Value) -> R
 	let input: aidash_application::duties::tool::EventCancel =
 		serde_json::from_value(input).map_err(|error| Error::Invalid(error.to_string()))?;
 	let topic = input.topic.trim();
-	let key = input.key.trim();
-	if topic.is_empty() || topic.len() > events::MAX_TOPIC_BYTES || key.is_empty() {
+	if topic.is_empty() || topic.len() > events::MAX_TOPIC_BYTES {
 		return Err(Error::Invalid(
 			"event_cancel requires non-empty topic and key".into(),
 		));
 	}
+	let key = events::normalize_event_key(Some(&input.key))?
+		.ok_or_else(|| Error::Invalid("event_cancel requires non-empty topic and key".into()))?;
 	let requested_node = input.node.as_deref().unwrap_or(run.node.as_str());
 	let mut access = caller_access(f, run, "cancel").await?;
 	let tenant = access.identity.tenant.clone();
 	let result: Result<bool> = async {
 		let node = check_node_permission(&mut access, requested_node, "node.use").await?;
-		repository::cancel_delayed_event(&mut **access.tx, &tenant, &node, topic, key).await
+		repository::cancel_delayed_event(&mut **access.tx, &tenant, &node, topic, &key).await
 	}
 	.await;
 	let cancelled = access.finish(result).await?;
@@ -910,6 +909,7 @@ async fn fire_delayed_event(
 				if delayed.cause_duty_id == Some(sub.duty_id) && !sub.allow_own_events {
 					continue;
 				}
+				// Lock receiving Duties in duty_id order so seq follows commit order per Duty and latest_per_key cannot race.
 				let Some(duty) =
 					duty_repository::load(&mut **tx, tenant, sub.duty_id, true).await?
 				else {
@@ -1527,6 +1527,13 @@ async fn advance_head_event(
 			// Section D (2): Router (one at a time)
 			} else if let Some(router) = &duty.definition.router {
 				if repository::has_routing_event(lease.tx(), tenant, duty.id).await? {
+					return Ok(HeadStep::Hold);
+				}
+				if while_busy != WhileBusy::Skip
+					&& super::duties::budget_skip(&mut lease, tenant, &duty, now)
+						.await?
+						.is_some()
+				{
 					return Ok(HeadStep::Hold);
 				}
 				if let PayloadVisibility::Refused(reason) =

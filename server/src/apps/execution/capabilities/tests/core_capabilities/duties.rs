@@ -5991,3 +5991,124 @@ async fn completion_and_watcher_skip_at_storage_limit_and_delayed_events_paginat
 	assert_eq!(paged_events[0]["outcome"], "started");
 	c.close().await;
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn router_holds_all_events_over_budget_and_topic_keys_trim_within_256_bytes(
+	#[future] capability_fixture: CoreFixture,
+) {
+	let c = capability_fixture.await;
+	let thread_id = thread(&c).await;
+	let run = admit(&c).await;
+	let node = run.node.to_string();
+
+	// Point 11: topic trigger created with surrounding whitespace stores trimmed topic.
+	let mut body = definition("Router budget guard", 3600);
+	body.as_object_mut().unwrap().remove("trigger");
+	body["router"] = json!({"language":"python","source":"print('{\"action\":\"drop\"}')"});
+	let id: Uuid =
+		serde_json::from_value(register(&c, thread_id, body).await["id"].clone()).unwrap();
+	let trig = add_trigger(
+		&c,
+		id,
+		json!({"kind": "topic", "node": node, "topic": "  alerts  ", "while_busy": "all"}),
+	)
+	.await;
+	assert_eq!(trig["topic"], "alerts");
+
+	// Over-budget Duty holds `all` events at head BEFORE invoking the Router.
+	let driver = c.f.store.pool.fixture_driver();
+	let budget = Uuid::now_v7();
+	sqlx::query("INSERT INTO budgets (id, tenant, scope_kind, scope_key, period, hard_limit_nanocredits, on_hard_limit, recipients, revision, created_at, created_by, updated_at) SELECT $1, tenant, 'duty', $2, 'monthly', 10, 'stop', '{}', 1, now(), 'test', now() FROM duties WHERE id = $3")
+		.bind(budget)
+		.bind(id.to_string())
+		.bind(id)
+		.execute(driver)
+		.await
+		.unwrap();
+	sqlx::query("INSERT INTO budget_spend (tenant, day, node, root_subject, duty_id, spent_nanocredits, unpriced_calls) SELECT tenant, date_trunc('day', now(), 'UTC'), 'any', 'any', id, 10, 0 FROM duties WHERE id = $1")
+		.bind(id)
+		.execute(driver)
+		.await
+		.unwrap();
+
+	// Point 11: key trims whitespace, blank key becomes Null, >256 bytes fails cleanly.
+	let blank = aidash_server::apps::workspaces::services::duty_events::emit(
+		&c.f,
+		&run,
+		"call-blank-key",
+		json!({"topic": "alerts", "key": "   ", "payload": {"msg": "blank"}}),
+	)
+	.await
+	.unwrap();
+	assert_eq!(blank["receivers"], 1);
+	let trimmed = aidash_server::apps::workspaces::services::duty_events::emit(
+		&c.f,
+		&run,
+		"call-trimmed-key",
+		json!({"topic": "alerts", "key": "  item-1  ", "payload": {"msg": "trimmed"}}),
+	)
+	.await
+	.unwrap();
+	assert_eq!(trimmed["receivers"], 1);
+	let long_key = "k".repeat(257);
+	assert!(
+		aidash_server::apps::workspaces::services::duty_events::emit(
+			&c.f,
+			&run,
+			"call-long-key",
+			json!({"topic": "alerts", "key": long_key, "payload": {"msg": "too-long"}}),
+		)
+		.await
+		.is_err()
+	);
+	assert!(
+		aidash_server::apps::workspaces::services::duty_events::cancel(
+			&c.f,
+			&run,
+			json!({"topic": "alerts", "key": "k".repeat(257)}),
+		)
+		.await
+		.is_err()
+	);
+
+	let events = events_of(&c, id).await;
+	assert_eq!(events.len(), 2, "{events:?}");
+	assert!(
+		events.iter().all(|e| e["outcome"] == "pending"),
+		"{events:?}"
+	);
+	let script_count: i64 =
+		sqlx::query_scalar("SELECT COUNT(*) FROM duty_script_runs WHERE duty_id = $1")
+			.bind(id)
+			.fetch_one(driver)
+			.await
+			.unwrap();
+	assert_eq!(
+		script_count, 0,
+		"Router must not run while Budget holds `all` event"
+	);
+	let blank_row = events
+		.iter()
+		.find(|e| e["event_id"] == blank["event_id"])
+		.unwrap();
+	assert_eq!(blank_row["event_key"], Value::Null);
+	let trimmed_row = events
+		.iter()
+		.find(|e| e["event_id"] == trimmed["event_id"])
+		.unwrap();
+	assert_eq!(trimmed_row["event_key"], "item-1");
+
+	// Raise budget -> pending events proceed through the Router.
+	sqlx::query(
+		"UPDATE budgets SET hard_limit_nanocredits = 10000, revision = revision + 1 WHERE id = $1",
+	)
+	.bind(budget)
+	.execute(driver)
+	.await
+	.unwrap();
+	pass(&c.f, Utc::now()).await.unwrap();
+	let after = events_of(&c, id).await;
+	assert!(after.iter().any(|e| e["outcome"] == "routing"), "{after:?}");
+	c.close().await;
+}

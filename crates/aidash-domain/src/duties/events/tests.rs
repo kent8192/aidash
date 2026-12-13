@@ -290,3 +290,34 @@ fn event_task_description_formats_topic_and_delayed_with_metadata() {
 	assert!(parsed["deliver_at"].is_string());
 	assert_eq!(parsed["payload"]["order"], 42);
 }
+
+#[rstest]
+fn topic_and_event_key_trim_and_enforce_256_bytes() {
+	let node = crate::nodes::NodeName::derived("trim-node").to_string();
+	let mut trigger: CreateTrigger = serde_json::from_value(serde_json::json!({
+		"kind": "topic",
+		"node": node,
+		"topic": "  builds  "
+	}))
+	.unwrap();
+	trigger.normalize();
+	assert!(trigger.validate().is_ok());
+	assert_eq!(
+		trigger.kind,
+		TriggerKind::Topic {
+			node,
+			topic: "builds".into(),
+		}
+	);
+
+	assert_eq!(normalize_event_key(None).unwrap(), None);
+	assert_eq!(normalize_event_key(Some("   ")).unwrap(), None);
+	assert_eq!(
+		normalize_event_key(Some("  corr-1  ")).unwrap(),
+		Some("corr-1".to_owned())
+	);
+	let max_key = "k".repeat(MAX_KEY_BYTES);
+	assert_eq!(normalize_event_key(Some(&max_key)).unwrap(), Some(max_key));
+	let too_long = "k".repeat(MAX_KEY_BYTES + 1);
+	assert!(normalize_event_key(Some(&too_long)).is_err());
+}

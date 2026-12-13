@@ -655,7 +655,7 @@ pub(crate) async fn enqueue(
 		next_retry_at: None,
 		received_at,
 		payload,
-		payload_visible: !too_deep,
+		payload_visible: true,
 		outcome: if too_deep {
 			EventOutcome::Skipped
 		} else {

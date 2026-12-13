@@ -596,7 +596,6 @@ fn a_definition_checks_its_router_and_watcher() {
 		},
 		every_seconds: 30,
 		while_busy: events::WhileBusy::Skip,
-		allow_own_events: false,
 	});
 	assert!(definition.validate(at("2026-11-19T00:00:00Z")).is_err());
 }

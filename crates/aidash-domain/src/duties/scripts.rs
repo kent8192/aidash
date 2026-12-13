@@ -134,10 +134,6 @@ pub struct Watcher {
 	/// Duty is open (#1656). Only `skip` and `all` are allowed on a Watcher.
 	#[serde(default)]
 	pub while_busy: super::events::WhileBusy,
-	/// Whether events reported while running for this Duty's own Task can wake
-	/// this Duty (#1656).
-	#[serde(default)]
-	pub allow_own_events: bool,
 }
 
 impl Watcher {
