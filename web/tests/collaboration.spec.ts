@@ -4551,20 +4551,35 @@ test("MCP_CONNECTION human requests support inline Connect and API key entry in 
     });
 });
 
-test("duty panel shows Events section, waiting summary, outcome filter, hidden payload hint, and triggers redelivery", async ({
+test("DutyHistory shows waiting summary, loads older events via before_seq, guards latest_per_key & redeliveries", async ({
   page,
 }) => {
-  await setup(page, { locale: "en-US", subject: true });
+  const { deleteThread } = await setup(page, {
+    locale: "en-US",
+    subject: true,
+  });
+  for (const thread of fixture().threads) deleteThread(thread.id);
   const duty = {
     id: "duty-events-1",
+    thread_id: "thread-duty-1",
+    origin_thread_id: null,
     title: "Deploy watcher",
     mission: "Watch builds",
     procedure: "",
     agent: { id: "reporter", version: "1.0.0" },
     trigger: null,
+    approval_mode: null,
     next_scheduled_at: null,
     status: "active",
     halt: null,
+    halted_at: null,
+    halt_reason: null,
+    successor: null,
+    consecutive_failures: 0,
+    created_by_run_id: null,
+    revision: 1,
+    created_at: "2026-12-13T09:00:00Z",
+    updated_at: "2026-12-13T09:00:00Z",
     requester: "alice",
     mine: true,
     may_edit: true,
@@ -4573,29 +4588,81 @@ test("duty panel shows Events section, waiting summary, outcome filter, hidden p
     may_take_over: false,
     max_lateness_seconds: 3600,
     pause_after_failures: 3,
-    waiting_count: 1,
-    oldest_waiting_at: "2026-12-13T10:00:00Z",
   };
-  let events = [
+  const oldestWaitingAt = new Date(Date.now() - 15 * 60_000).toISOString();
+  const filler = Array.from({ length: 46 }, (_, i) => {
+    const seq = 47 - i;
+    return {
+      id: `ev-filler-${seq}`,
+      seq,
+      source: "topic",
+      topic: "builds",
+      event_key: null,
+      received_at: "2026-12-13T09:50:00Z",
+      payload_visible: true,
+      chain_depth: 0,
+      outcome: "started",
+      reason: null,
+    };
+  });
+  let allRows = [
     {
       id: "ev-pending",
-      seq: 1,
+      seq: 51,
       source: "topic",
       topic: "builds",
       event_key: "sha-1",
-      received_at: "2026-12-13T10:00:00Z",
+      received_at: oldestWaitingAt,
       payload_visible: false,
+      chain_depth: 0,
       outcome: "pending",
       reason: null,
     },
     {
-      id: "ev-failed",
-      seq: 2,
+      id: "ev-depth9",
+      seq: 50,
       source: "topic",
       topic: "builds",
-      event_key: "sha-2",
+      event_key: null,
       received_at: "2026-12-13T10:01:00Z",
       payload_visible: false,
+      chain_depth: 9,
+      outcome: "skipped",
+      reason: "chain too deep",
+    },
+    {
+      id: "ev-quota",
+      seq: 49,
+      source: "watcher",
+      received_at: "2026-12-13T10:00:30Z",
+      payload_visible: true,
+      payload: null,
+      chain_depth: 0,
+      outcome: "skipped",
+      reason: "STORAGE_QUOTA: 40 > 32",
+    },
+    {
+      id: "ev-superseded",
+      seq: 48,
+      source: "topic",
+      topic: "builds",
+      event_key: "sha-1",
+      received_at: "2026-12-13T10:00:10Z",
+      payload_visible: true,
+      chain_depth: 0,
+      outcome: "superseded",
+      reason: "superseded by ev-pending",
+    },
+    ...filler,
+    {
+      id: "ev-failed-old",
+      seq: 1,
+      source: "topic",
+      topic: "builds",
+      event_key: "sha-0",
+      received_at: "2026-12-13T08:00:00Z",
+      payload_visible: false,
+      chain_depth: 0,
       outcome: "failed",
       reason: "the Requester lost access",
     },
@@ -4603,8 +4670,18 @@ test("duty panel shows Events section, waiting summary, outcome filter, hidden p
   await page.route("**/api/duties?scope=mine", (route) =>
     route.fulfill({ json: [duty] }),
   );
-  await page.route("**/api/duties/duty-events-1/ticks", (route) =>
-    route.fulfill({ json: [] }),
+  await page.route("**/api/duties/duty-events-1", (route) =>
+    route.fulfill({
+      json: {
+        duty,
+        ticks: [],
+        newer_agent_version: null,
+        waiting_count: 1,
+        oldest_waiting_at: oldestWaitingAt,
+        may_edit: true,
+        may_administer: false,
+      },
+    }),
   );
   await page.route("**/api/duties/duty-events-1/triggers", (route) =>
     route.fulfill({
@@ -4620,44 +4697,103 @@ test("duty panel shows Events section, waiting summary, outcome filter, hidden p
       ],
     }),
   );
-  await page.route("**/api/duties/duty-events-1/events", (route) =>
-    route.fulfill({ json: events }),
-  );
+  const eventRequests: string[] = [];
+  await page.route("**/api/duties/duty-events-1/events*", (route) => {
+    const reqUrl = new URL(route.request().url());
+    eventRequests.push(reqUrl.search);
+    const beforeSeq = reqUrl.searchParams.get("before_seq");
+    const filtered =
+      beforeSeq === null
+        ? allRows
+        : allRows.filter((row) => row.seq < Number(beforeSeq));
+    return route.fulfill({ json: filtered.slice(0, 50) });
+  });
   let redeliveredPath: string | null = null;
   await page.route(
-    "**/api/duties/duty-events-1/events/ev-failed/redeliver",
+    "**/api/duties/duty-events-1/events/ev-failed-old/redeliver",
     (route) => {
       redeliveredPath = new URL(route.request().url()).pathname;
-      events = [
-        ...events,
-        {
-          id: "ev-replay",
-          seq: 3,
-          source: "topic",
-          topic: "builds",
-          event_key: "sha-2",
-          received_at: "2026-12-13T10:02:00Z",
-          payload_visible: true,
-          outcome: "started",
-          reason: null,
-        },
-      ];
-      return route.fulfill({ json: events[2] });
+      const replayRow = {
+        id: "ev-replay",
+        seq: 52,
+        source: "topic",
+        topic: "builds",
+        event_key: "sha-0",
+        redelivered_from: "ev-failed-old",
+        received_at: "2026-12-13T10:05:00Z",
+        payload_visible: true,
+        chain_depth: 0,
+        outcome: "started",
+        reason: null,
+      };
+      allRows = [replayRow, ...allRows];
+      return route.fulfill({ json: replayRow });
     },
   );
 
   await page.goto("/collaboration");
   const list = page.getByRole("region", { name: "Duties", exact: true });
-  await list.getByRole("button", { name: "History", exact: true }).click();
-  await expect(list.getByText(/1 waiting/)).toBeVisible();
+  await list
+    .getByRole("button", { name: "Deploy watcher", exact: true })
+    .click();
+  await expect(list.getByText(/1 waiting .*oldest:.*\(15m\)/)).toBeVisible();
+  await expect(list.locator('li[data-event-id="ev-pending"]')).toContainText(
+    "payload hidden until node.read passes",
+  );
+  await expect(list.locator('li[data-event-id="ev-superseded"]')).toContainText(
+    "superseded by ev-pending",
+  );
+  await expect(list.locator('li[data-event-id="ev-depth9"]')).toContainText(
+    "Cannot redeliver: exceeded maximum chain depth of 8",
+  );
   await expect(
-    list.getByText(/payload hidden until node\.read passes/).first(),
-  ).toBeVisible();
+    list
+      .locator('li[data-event-id="ev-depth9"]')
+      .getByRole("button", { name: "Redeliver", exact: true }),
+  ).toHaveCount(0);
+  await expect(list.locator('li[data-event-id="ev-quota"]')).toContainText(
+    "Cannot redeliver: payload discarded due to storage quota",
+  );
 
-  await list.getByLabel("Filter outcomes").selectOption("failed");
-  await expect(list.getByText(/ev-pending|pending/)).toHaveCount(0);
-  await list.getByRole("button", { name: "Redeliver", exact: true }).click();
+  const filterSelect = list.getByLabel("Filter outcomes");
+  await filterSelect.selectOption("failed");
+  await expect(list.locator('li[data-event-id="ev-pending"]')).toHaveCount(0);
+  await expect(filterSelect.locator('option[value="pending"]')).toHaveCount(1);
+
+  await list
+    .getByRole("button", { name: "Load older events", exact: true })
+    .click();
+  await expect.poll(() => eventRequests).toContain("?before_seq=2");
+  const oldFailedRow = list.locator('li[data-event-id="ev-failed-old"]');
+  await expect(oldFailedRow).toBeVisible();
+  await oldFailedRow
+    .getByRole("button", { name: "Redeliver", exact: true })
+    .click();
   await expect
     .poll(() => redeliveredPath)
-    .toBe("/api/duties/duty-events-1/events/ev-failed/redeliver");
+    .toBe("/api/duties/duty-events-1/events/ev-failed-old/redeliver");
+
+  await filterSelect.selectOption("all");
+  const replayRow = list.locator('li[data-event-id="ev-replay"]');
+  await expect(replayRow).toBeVisible();
+  await expect(replayRow).toContainText("redelivered from: ev-failed-old");
+  await expect(oldFailedRow).toBeVisible();
+  await expect(list.locator('li[data-event-id="ev-filler-2"]')).toHaveCount(1);
+  await expect(list.locator("li[data-event-id]")).toHaveCount(52);
+
+  await list.getByLabel("While busy").selectOption("latest_per_key");
+  await expect(
+    list.getByRole("button", { name: "Add a webhook", exact: true }),
+  ).toBeDisabled();
+  await expect(
+    list.getByRole("button", { name: "Add a Node event trigger", exact: true }),
+  ).toBeDisabled();
+  await expect(
+    list.getByText(/Latest per key is only valid for Topic triggers/),
+  ).toBeVisible();
+  await list.getByLabel("Topic · Node name").fill("node-a");
+  await list.getByLabel("Topic · Topic").fill("builds");
+  await expect(
+    list.getByRole("button", { name: "Add topic trigger", exact: true }),
+  ).toBeEnabled();
 });

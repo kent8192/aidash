@@ -40,6 +40,7 @@ export type DutyEvent = {
   topic?: string | null;
   event_key?: string | null;
   event_id?: string;
+  chain_depth?: number;
   redelivered_from?: string | null;
   attempts?: number;
   next_retry_at?: string | null;
@@ -662,4 +663,107 @@ export function haltText(
   if (halt === "playbook_unusable" && reason) return reason;
   const text = haltCopy[halt][ja ? "ja" : "en"];
   return reason ? `${text} (${reason})` : text;
+}
+
+export const MAX_EVENT_CHAIN_DEPTH = 8;
+
+export type TriggerKind = "webhook" | "duty_completed" | "node_event" | "topic";
+
+/** Only `topic` triggers accept `latest_per_key`; never coerce non-topic choices silently (#1656). */
+export function triggerAllowsWhileBusy(
+  kind: TriggerKind,
+  whileBusy: WhileBusy,
+): boolean {
+  return whileBusy !== "latest_per_key" || kind === "topic";
+}
+
+/** Elapsed waiting time since `oldestIso` in concise EN/JA units (#1656). */
+export function formatWaitingDuration(
+  oldestIso: string | null,
+  ja: boolean,
+  nowMs = Date.now(),
+): string {
+  if (!oldestIso) return "";
+  const ms = Date.parse(oldestIso);
+  if (Number.isNaN(ms)) return "";
+  const sec = Math.max(0, Math.floor((nowMs - ms) / 1000));
+  if (sec < 60) return ja ? `${sec}秒` : `${sec}s`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return ja ? `${min}分` : `${min}m`;
+  const hrs = Math.floor(min / 60);
+  if (hrs < 24) return ja ? `${hrs}時間` : `${hrs}h`;
+  const days = Math.floor(hrs / 24);
+  return ja ? `${days}日` : `${days}d`;
+}
+
+export type RedeliverBlockReason =
+  | "in_flight"
+  | "chain_too_deep"
+  | "quota_discarded";
+
+/** Why an event cannot be redelivered, or null when redelivery is allowed (#1656). */
+export function redeliverBlockReason(
+  event: DutyEvent,
+): RedeliverBlockReason | null {
+  if (event.outcome === "pending" || event.outcome === "routing") {
+    return "in_flight";
+  }
+  if ((event.chain_depth ?? 0) > MAX_EVENT_CHAIN_DEPTH) {
+    return "chain_too_deep";
+  }
+  if (
+    event.outcome === "skipped" &&
+    (event.payload ?? null) === null &&
+    (event.reason ?? "").startsWith("STORAGE_QUOTA")
+  ) {
+    return "quota_discarded";
+  }
+  return null;
+}
+
+/** Combines the refreshed head page with loaded older pages, newest first without duplicates. */
+export function mergeEventPages(
+  latest: DutyEvent[],
+  older: DutyEvent[],
+): DutyEvent[] {
+  const byId = new Map<string, DutyEvent>();
+  for (const event of latest) byId.set(event.id, event);
+  for (const event of older) {
+    if (!byId.has(event.id)) byId.set(event.id, event);
+  }
+  return Array.from(byId.values()).sort((a, b) => {
+    const sa = a.seq ?? 0;
+    const sb = b.seq ?? 0;
+    if (sb !== sa) return sb - sa;
+    return b.id.localeCompare(a.id);
+  });
+}
+
+/** Smallest `seq` cursor among loaded events for `before_seq` pagination. */
+export function oldestLoadedSeq(events: DutyEvent[]): number | null {
+  let min: number | null = null;
+  for (const event of events) {
+    if (typeof event.seq === "number" && (min === null || event.seq < min)) {
+      min = event.seq;
+    }
+  }
+  return min;
+}
+
+/** Plan for keeping any already-expanded older event tail contiguous when new events shift the 50-row head page (#1656). */
+export function tailRefreshPlan(
+  head: DutyEvent[],
+  targetFloorSeq: number | null,
+): { headTopSeq: number | null; headMinSeq: number | null; needed: boolean } {
+  const headTopSeq =
+    head.length > 0 && typeof head[0].seq === "number" ? head[0].seq : null;
+  const headMinSeq = oldestLoadedSeq(head);
+  return {
+    headTopSeq,
+    headMinSeq,
+    needed:
+      targetFloorSeq !== null &&
+      headMinSeq !== null &&
+      headMinSeq > targetFloorSeq,
+  };
 }

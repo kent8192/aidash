@@ -24,11 +24,17 @@ import {
   formOf,
   formProblems,
   formatTime,
+  formatWaitingDuration,
   haltText,
+  mergeEventPages,
+  oldestLoadedSeq,
   patchOf,
   dutyActions,
+  redeliverBlockReason,
+  tailRefreshPlan,
   threadDeletedCopy,
   tickLabel,
+  triggerAllowsWhileBusy,
   triggerSummary,
   type FormProblem,
   type Duty,
@@ -545,6 +551,7 @@ function DutyHistory({
         </Hint>
       )}
       <DutyTriggers
+        key={duty.id}
         duty={duty.id}
         canEdit={detail.data.may_edit}
         canRedeliver={duty.mine || detail.data.may_administer}
@@ -631,6 +638,9 @@ function DutyTriggers({
   const [whileBusy, setWhileBusy] = useState<WhileBusy>("skip");
   const [allowOwnEvents, setAllowOwnEvents] = useState(false);
   const [outcomeFilter, setOutcomeFilter] = useState<string>("all");
+  const [targetFloorSeq, setTargetFloorSeq] = useState<number | null>(null);
+  const [hasMoreOlder, setHasMoreOlder] = useState(true);
+  const [loadingOlder, setLoadingOlder] = useState(false);
   const [error, setError] = useState("");
   const triggers = useQuery({
     queryKey: ["duty-triggers", duty],
@@ -642,6 +652,45 @@ function DutyTriggers({
     queryFn: () => apiFetch<DutyEvent[]>(`/api/duties/${duty}/events`),
     retry: false,
     refetchInterval: DUTY_REFRESH_MS,
+  });
+  const headEvents = events.data ?? [];
+  const tailPlan = tailRefreshPlan(headEvents, targetFloorSeq);
+  const tailQuery = useQuery({
+    queryKey: [
+      "duty-events-tail",
+      duty,
+      tailPlan.headTopSeq,
+      tailPlan.headMinSeq,
+      targetFloorSeq,
+    ],
+    enabled: tailPlan.needed,
+    placeholderData: (prev) => prev,
+    queryFn: async () => {
+      const collected: DutyEvent[] = [];
+      let cursor = tailPlan.headMinSeq;
+      for (
+        let pageIndex = 0;
+        pageIndex < 20 && cursor !== null;
+        pageIndex += 1
+      ) {
+        const page = await apiFetch<DutyEvent[]>(
+          `/api/duties/${duty}/events?before_seq=${cursor}`,
+        );
+        if (page.length === 0) break;
+        collected.push(...page);
+        const pageMin = oldestLoadedSeq(page);
+        if (
+          page.length < 50 ||
+          pageMin === null ||
+          (targetFloorSeq !== null && pageMin <= targetFloorSeq)
+        ) {
+          break;
+        }
+        cursor = pageMin;
+      }
+      return collected;
+    },
+    retry: false,
   });
   async function change(run: () => Promise<unknown>) {
     setError("");
@@ -671,6 +720,8 @@ function DutyTriggers({
           all: "すべて待機",
           latest_per_key: "キーごとに最新を保持 (トピックのみ)",
         },
+        latestPerKeyTopicOnly:
+          "「キーごとに最新を保持」はトピック起動条件専用です。webhook・完了・ノードイベントを追加するには別の扱いを選んでください。",
         allowOwn: "自己イベントを許可",
         addWebhook: "webhook を追加",
         replaceSecret: "署名用シークレットを交換",
@@ -685,11 +736,18 @@ function DutyTriggers({
           "署名用の秘密の値です。この画面を閉じると二度と表示されません。送信側で HMAC-SHA256 の署名（X-Hub-Signature-256: sha256=…）に使ってください。",
         remove: "削除",
         events: "イベント履歴",
-        waitingSummary: (count: number, oldest: string) =>
-          `待機中 ${count} 件${oldest ? ` · 最古: ${oldest}` : ""}`,
+        waitingSummary: (count: number, oldest: string, duration: string) =>
+          `待機中 ${count} 件${oldest ? ` · 最古: ${oldest}${duration ? ` (${duration})` : ""}` : ""}`,
         outcomeFilter: "状態で絞り込み",
         allOutcomes: "すべて",
         redeliver: "再配信",
+        redeliveredFrom: "再配信元",
+        loadOlder: "古いイベントを読み込む",
+        redeliverBlocked: {
+          chain_too_deep: "再配信不可: 最大連鎖深度（8）を超えています",
+          quota_discarded:
+            "再配信不可: ストレージ容量上限により本文が破棄されました",
+        },
         payloadHidden: "本文はアクセス確認後に表示",
       }
     : {
@@ -706,6 +764,8 @@ function DutyTriggers({
           all: "Queue all",
           latest_per_key: "Latest per key (topic only)",
         },
+        latestPerKeyTopicOnly:
+          "Latest per key is only valid for Topic triggers; choose Skip or Queue all for webhook, completion, or Node triggers.",
         allowOwn: "Allow own events",
         addWebhook: "Add a webhook",
         replaceSecret: "Replace signing secret",
@@ -720,18 +780,60 @@ function DutyTriggers({
           "The signing secret, shown only now. Sign each request body with HMAC-SHA256 and send it as X-Hub-Signature-256: sha256=…",
         remove: "Delete",
         events: "Events",
-        waitingSummary: (count: number, oldest: string) =>
-          `${count} waiting${oldest ? ` · oldest: ${oldest}` : ""}`,
+        waitingSummary: (count: number, oldest: string, duration: string) =>
+          `${count} waiting${oldest ? ` · oldest: ${oldest}${duration ? ` (${duration})` : ""}` : ""}`,
         outcomeFilter: "Filter outcomes",
         allOutcomes: "All",
         redeliver: "Redeliver",
+        redeliveredFrom: "redelivered from",
+        loadOlder: "Load older events",
+        redeliverBlocked: {
+          chain_too_deep: "Cannot redeliver: exceeded maximum chain depth of 8",
+          quota_discarded:
+            "Cannot redeliver: payload discarded due to storage quota",
+        },
         payloadHidden: "payload hidden until node.read passes",
       };
-  const nonTopicBusy: WhileBusy =
-    whileBusy === "latest_per_key" ? "all" : whileBusy;
-  const visibleEvents = (events.data ?? []).filter(
+  const topicOnlyBusy = !triggerAllowsWhileBusy("webhook", whileBusy);
+  const allEvents = mergeEventPages(headEvents, tailQuery.data ?? []);
+  const visibleEvents = allEvents.filter(
     (event) => outcomeFilter === "all" || event.outcome === outcomeFilter,
   );
+  const oldestSeq = oldestLoadedSeq(allEvents);
+  const canLoadOlder =
+    hasMoreOlder &&
+    oldestSeq !== null &&
+    (headEvents.length >= 50 || (tailQuery.data?.length ?? 0) > 0);
+  async function loadOlder() {
+    if (loadingOlder || oldestSeq === null) return;
+    setLoadingOlder(true);
+    setError("");
+    try {
+      const page = await apiFetch<DutyEvent[]>(
+        `/api/duties/${duty}/events?before_seq=${oldestSeq}`,
+      );
+      if (page.length < 50) setHasMoreOlder(false);
+      if (page.length > 0) {
+        const combinedTail = mergeEventPages(tailQuery.data ?? [], page);
+        const newFloor = oldestLoadedSeq(page) ?? oldestSeq;
+        client.setQueryData(
+          [
+            "duty-events-tail",
+            duty,
+            tailPlan.headTopSeq,
+            tailPlan.headMinSeq,
+            newFloor,
+          ],
+          combinedTail,
+        );
+        setTargetFloorSeq(newFloor);
+      }
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      setLoadingOlder(false);
+    }
+  }
   return (
     <div className="grid gap-2">
       <h4 className="text-xs font-medium text-faint">{words.triggers}</h4>
@@ -831,6 +933,7 @@ function DutyTriggers({
           <div className="flex flex-wrap items-end gap-2">
             <Button
               size="sm"
+              disabled={topicOnlyBusy}
               onClick={() =>
                 void change(async () =>
                   setCreated(
@@ -838,7 +941,7 @@ function DutyTriggers({
                       `/api/duties/${duty}/triggers`,
                       json({
                         kind: "webhook",
-                        while_busy: nonTopicBusy,
+                        while_busy: whileBusy,
                         allow_own_events: allowOwnEvents,
                       }),
                     ),
@@ -857,7 +960,7 @@ function DutyTriggers({
             </Field>
             <Button
               size="sm"
-              disabled={!source.trim()}
+              disabled={!source.trim() || topicOnlyBusy}
               onClick={() =>
                 void change(() =>
                   apiFetch(
@@ -865,7 +968,7 @@ function DutyTriggers({
                     json({
                       kind: "duty_completed",
                       source_duty_id: source.trim(),
-                      while_busy: nonTopicBusy,
+                      while_busy: whileBusy,
                       allow_own_events: allowOwnEvents,
                     }),
                   ),
@@ -884,6 +987,7 @@ function DutyTriggers({
             </Field>
             <Button
               size="sm"
+              disabled={topicOnlyBusy}
               onClick={() =>
                 void change(() =>
                   apiFetch(
@@ -892,7 +996,7 @@ function DutyTriggers({
                       ...(fromNode.trim()
                         ? { kind: "node_event", from_node: fromNode.trim() }
                         : { kind: "node_event" }),
-                      while_busy: nonTopicBusy,
+                      while_busy: whileBusy,
                       allow_own_events: allowOwnEvents,
                     }),
                   ),
@@ -902,6 +1006,7 @@ function DutyTriggers({
               {words.addNodeEvent}
             </Button>
           </div>
+          {topicOnlyBusy && <Hint>{words.latestPerKeyTopicOnly}</Hint>}
           <div className="flex flex-wrap items-end gap-2">
             <Field label={`${words.topicTrigger} · ${words.topicNode}`}>
               <Input
@@ -956,6 +1061,7 @@ function DutyTriggers({
                 oldestWaitingAt
                   ? formatTime(oldestWaitingAt, locale, timeZone)
                   : "",
+                formatWaitingDuration(oldestWaitingAt, ja),
               )}
             </Badge>
           )}
@@ -979,23 +1085,35 @@ function DutyTriggers({
         </NativeSelect>
       </div>
       <ul className="grid gap-1 text-xs">
-        {visibleEvents.map((event) => (
-          <li key={event.id} className="flex flex-wrap items-center gap-2">
-            <span className="font-mono tabular">
-              {formatTime(event.received_at, locale, timeZone)}
-            </span>
-            {event.source && <Badge>{event.source}</Badge>}
-            {event.topic && <span className="font-mono">{event.topic}</span>}
-            {event.event_key && (
-              <span className="font-mono text-faint">[{event.event_key}]</span>
-            )}
-            <span>{eventLabel(event, ja)}</span>
-            {event.payload_visible === false && (
-              <span className="text-faint">({words.payloadHidden})</span>
-            )}
-            {canRedeliver &&
-              event.outcome !== "pending" &&
-              event.outcome !== "routing" && (
+        {visibleEvents.map((event) => {
+          const blockReason = redeliverBlockReason(event);
+          return (
+            <li
+              key={event.id}
+              data-event-id={event.id}
+              className="flex flex-wrap items-center gap-2"
+            >
+              <span className="font-mono tabular">
+                {formatTime(event.received_at, locale, timeZone)}
+              </span>
+              <span className="font-mono text-faint">{event.id}</span>
+              {event.source && <Badge>{event.source}</Badge>}
+              {event.topic && <span className="font-mono">{event.topic}</span>}
+              {event.event_key && (
+                <span className="font-mono text-faint">
+                  [{event.event_key}]
+                </span>
+              )}
+              <span>{eventLabel(event, ja)}</span>
+              {event.redelivered_from && (
+                <span className="font-mono text-faint">
+                  ({words.redeliveredFrom}: {event.redelivered_from})
+                </span>
+              )}
+              {event.payload_visible === false && (
+                <span className="text-faint">({words.payloadHidden})</span>
+              )}
+              {canRedeliver && blockReason === null && (
                 <Button
                   size="sm"
                   variant="ghost"
@@ -1011,9 +1129,29 @@ function DutyTriggers({
                   {words.redeliver}
                 </Button>
               )}
-          </li>
-        ))}
+              {canRedeliver &&
+                (blockReason === "chain_too_deep" ||
+                  blockReason === "quota_discarded") && (
+                  <span className="text-faint">
+                    {words.redeliverBlocked[blockReason]}
+                  </span>
+                )}
+            </li>
+          );
+        })}
       </ul>
+      {canLoadOlder && (
+        <div>
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={loadingOlder}
+            onClick={() => void loadOlder()}
+          >
+            {words.loadOlder}
+          </Button>
+        </div>
+      )}
     </div>
   );
 }
