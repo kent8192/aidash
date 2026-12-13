@@ -5,122 +5,93 @@
 // duty_pending_events follow in 0140_durable_event_intake_checks.
 use reinhardt::db::migrations::prelude::*;
 
-fn col_nullable(name: &str, field_type: FieldType) -> ColumnDefinition {
-	ColumnDefinition::new(name, field_type)
-}
-
-fn alter_not_null(table: &str, name: &str, field_type: FieldType) -> Operation {
-	Operation::AlterColumn {
-		table: table.into(),
-		column: name.into(),
-		old_definition: Some(ColumnDefinition::new(name, field_type.clone())),
-		new_definition: ColumnDefinition::new(name, field_type).with_not_null(true),
-		mysql_options: None,
-	}
-}
-
-fn plain_index(table: &str, name: &str, columns: &[&str]) -> Operation {
-	Operation::CreateNamedIndex {
-		table: table.into(),
-		name: name.into(),
-		columns: columns.iter().map(|c| (*c).to_owned()).collect(),
-		unique: false,
-		index_type: Some(IndexType::BTree),
-		where_clause: None,
-		concurrently: false,
-		expressions: None,
-		mysql_options: None,
-		operator_class: None,
-	}
-}
-
 pub(super) fn migration() -> Migration {
 	Migration::new("0139_durable_event_intake", "workspaces")
 		.add_dependency("workspaces", "0138_webhook_secret_deletions")
 		.atomic(true)
 		.add_operation(Operation::AddColumn {
 			table: "duty_triggers".into(),
-			column: col_nullable("node", FieldType::Text),
+			column: ColumnDefinition::new("node", FieldType::Text),
 			mysql_options: None,
 		})
 		.add_operation(Operation::AddColumn {
 			table: "duty_triggers".into(),
-			column: col_nullable("topic", FieldType::Text),
+			column: ColumnDefinition::new("topic", FieldType::Text),
 			mysql_options: None,
 		})
 		.add_operation(Operation::AddColumn {
 			table: "duty_triggers".into(),
-			column: col_nullable("while_busy", FieldType::Text),
+			column: ColumnDefinition::new("while_busy", FieldType::Text),
 			mysql_options: None,
 		})
 		.add_operation(Operation::AddColumn {
 			table: "duty_triggers".into(),
-			column: col_nullable("allow_own_events", FieldType::Boolean),
+			column: ColumnDefinition::new("allow_own_events", FieldType::Boolean),
 			mysql_options: None,
 		})
 		.add_operation(Operation::AddColumn {
 			table: "duty_events".into(),
-			column: col_nullable("seq", FieldType::BigInteger),
+			column: ColumnDefinition::new("seq", FieldType::BigInteger),
 			mysql_options: None,
 		})
 		.add_operation(Operation::AddColumn {
 			table: "duty_events".into(),
-			column: col_nullable("source", FieldType::Text),
+			column: ColumnDefinition::new("source", FieldType::Text),
 			mysql_options: None,
 		})
 		.add_operation(Operation::AddColumn {
 			table: "duty_events".into(),
-			column: col_nullable("topic", FieldType::Text),
+			column: ColumnDefinition::new("topic", FieldType::Text),
 			mysql_options: None,
 		})
 		.add_operation(Operation::AddColumn {
 			table: "duty_events".into(),
-			column: col_nullable("event_key", FieldType::Text),
+			column: ColumnDefinition::new("event_key", FieldType::Text),
 			mysql_options: None,
 		})
 		.add_operation(Operation::AddColumn {
 			table: "duty_events".into(),
-			column: col_nullable("event_id", FieldType::Uuid),
+			column: ColumnDefinition::new("event_id", FieldType::Uuid),
 			mysql_options: None,
 		})
 		.add_operation(Operation::AddColumn {
 			table: "duty_events".into(),
-			column: col_nullable("cause_task_id", FieldType::Uuid),
+			column: ColumnDefinition::new("cause_task_id", FieldType::Uuid),
 			mysql_options: None,
 		})
 		.add_operation(Operation::AddColumn {
 			table: "duty_events".into(),
-			column: col_nullable("cause_duty_id", FieldType::Uuid),
+			column: ColumnDefinition::new("cause_duty_id", FieldType::Uuid),
 			mysql_options: None,
 		})
 		.add_operation(Operation::AddColumn {
 			table: "duty_events".into(),
-			column: col_nullable("chain_depth", FieldType::Integer),
+			column: ColumnDefinition::new("chain_depth", FieldType::Integer),
 			mysql_options: None,
 		})
 		.add_operation(Operation::AddColumn {
 			table: "duty_events".into(),
-			column: col_nullable("redelivered_from", FieldType::Uuid),
+			column: ColumnDefinition::new("redelivered_from", FieldType::Uuid),
 			mysql_options: None,
 		})
 		.add_operation(Operation::AddColumn {
 			table: "duty_events".into(),
-			column: col_nullable("attempts", FieldType::Integer),
+			column: ColumnDefinition::new("attempts", FieldType::Integer),
 			mysql_options: None,
 		})
 		.add_operation(Operation::AddColumn {
 			table: "duty_events".into(),
-			column: col_nullable("next_retry_at", FieldType::TimestampTz),
+			column: ColumnDefinition::new("next_retry_at", FieldType::TimestampTz),
 			mysql_options: None,
 		})
 		.add_operation(Operation::AddColumn {
 			table: "duty_events".into(),
-			column: col_nullable("payload_bytes", FieldType::BigInteger),
+			column: ColumnDefinition::new("payload_bytes", FieldType::BigInteger),
 			mysql_options: None,
 		})
 		.add_operation(Operation::AddColumn {
 			table: "duty_events".into(),
-			column: col_nullable("payload_visible", FieldType::Boolean),
+			column: ColumnDefinition::new("payload_visible", FieldType::Boolean),
 			mysql_options: None,
 		})
 		// Reinhardt has no typed operation to backfill NOT NULL columns or initialize duty_events_seq.
@@ -130,31 +101,83 @@ pub(super) fn migration() -> Migration {
 				include_str!("sql/backward/0139_durable_event_intake_backfill.sql").to_owned(),
 			),
 		})
-		.add_operation(alter_not_null("duty_triggers", "while_busy", FieldType::Text))
-		.add_operation(alter_not_null(
-			"duty_triggers",
-			"allow_own_events",
-			FieldType::Boolean,
-		))
-		.add_operation(alter_not_null("duty_events", "seq", FieldType::BigInteger))
-		.add_operation(alter_not_null("duty_events", "source", FieldType::Text))
-		.add_operation(alter_not_null("duty_events", "event_id", FieldType::Uuid))
-		.add_operation(alter_not_null(
-			"duty_events",
-			"chain_depth",
-			FieldType::Integer,
-		))
-		.add_operation(alter_not_null("duty_events", "attempts", FieldType::Integer))
-		.add_operation(alter_not_null(
-			"duty_events",
-			"payload_bytes",
-			FieldType::BigInteger,
-		))
-		.add_operation(alter_not_null(
-			"duty_events",
-			"payload_visible",
-			FieldType::Boolean,
-		))
+		.add_operation(Operation::AlterColumn {
+			table: "duty_triggers".into(),
+			column: "while_busy".into(),
+			old_definition: Some(ColumnDefinition::new("while_busy", FieldType::Text)),
+			new_definition: ColumnDefinition::new("while_busy", FieldType::Text).with_not_null(true),
+			mysql_options: None,
+		})
+		.add_operation(Operation::AlterColumn {
+			table: "duty_triggers".into(),
+			column: "allow_own_events".into(),
+			old_definition: Some(ColumnDefinition::new(
+				"allow_own_events",
+				FieldType::Boolean,
+			)),
+			new_definition: ColumnDefinition::new("allow_own_events", FieldType::Boolean)
+				.with_not_null(true),
+			mysql_options: None,
+		})
+		.add_operation(Operation::AlterColumn {
+			table: "duty_events".into(),
+			column: "seq".into(),
+			old_definition: Some(ColumnDefinition::new("seq", FieldType::BigInteger)),
+			new_definition: ColumnDefinition::new("seq", FieldType::BigInteger).with_not_null(true),
+			mysql_options: None,
+		})
+		.add_operation(Operation::AlterColumn {
+			table: "duty_events".into(),
+			column: "source".into(),
+			old_definition: Some(ColumnDefinition::new("source", FieldType::Text)),
+			new_definition: ColumnDefinition::new("source", FieldType::Text).with_not_null(true),
+			mysql_options: None,
+		})
+		.add_operation(Operation::AlterColumn {
+			table: "duty_events".into(),
+			column: "event_id".into(),
+			old_definition: Some(ColumnDefinition::new("event_id", FieldType::Uuid)),
+			new_definition: ColumnDefinition::new("event_id", FieldType::Uuid).with_not_null(true),
+			mysql_options: None,
+		})
+		.add_operation(Operation::AlterColumn {
+			table: "duty_events".into(),
+			column: "chain_depth".into(),
+			old_definition: Some(ColumnDefinition::new("chain_depth", FieldType::Integer)),
+			new_definition: ColumnDefinition::new("chain_depth", FieldType::Integer)
+				.with_not_null(true),
+			mysql_options: None,
+		})
+		.add_operation(Operation::AlterColumn {
+			table: "duty_events".into(),
+			column: "attempts".into(),
+			old_definition: Some(ColumnDefinition::new("attempts", FieldType::Integer)),
+			new_definition: ColumnDefinition::new("attempts", FieldType::Integer)
+				.with_not_null(true),
+			mysql_options: None,
+		})
+		.add_operation(Operation::AlterColumn {
+			table: "duty_events".into(),
+			column: "payload_bytes".into(),
+			old_definition: Some(ColumnDefinition::new(
+				"payload_bytes",
+				FieldType::BigInteger,
+			)),
+			new_definition: ColumnDefinition::new("payload_bytes", FieldType::BigInteger)
+				.with_not_null(true),
+			mysql_options: None,
+		})
+		.add_operation(Operation::AlterColumn {
+			table: "duty_events".into(),
+			column: "payload_visible".into(),
+			old_definition: Some(ColumnDefinition::new(
+				"payload_visible",
+				FieldType::Boolean,
+			)),
+			new_definition: ColumnDefinition::new("payload_visible", FieldType::Boolean)
+				.with_not_null(true),
+			mysql_options: None,
+		})
 		// Reinhardt has no typed operation to bind duty_events.seq default to duty_events_seq.
 		.add_operation(Operation::RunSQL {
 			sql: include_str!("sql/forward/0139_durable_event_intake_schema.sql").to_owned(),
@@ -214,26 +237,54 @@ pub(super) fn migration() -> Migration {
 			interleave_in_parent: None,
 			partition: None,
 		})
-		.add_operation(plain_index(
-			"duty_events",
-			"duty_events_by_duty",
-			&["tenant", "duty_id", "seq"],
-		))
-		.add_operation(plain_index(
-			"duty_events",
-			"duty_events_payload_bytes",
-			&["tenant", "payload_bytes"],
-		))
-		.add_operation(plain_index(
-			"duty_delayed_events",
-			"duty_delayed_events_due",
-			&["deliver_at", "id"],
-		))
-		.add_operation(plain_index(
-			"duty_delayed_events",
-			"duty_delayed_events_payload_bytes",
-			&["tenant", "payload_bytes"],
-		))
+		.add_operation(Operation::CreateNamedIndex {
+			table: "duty_events".into(),
+			name: "duty_events_by_duty".into(),
+			columns: vec!["tenant".into(), "duty_id".into(), "seq".into()],
+			unique: false,
+			index_type: Some(IndexType::BTree),
+			where_clause: None,
+			concurrently: false,
+			expressions: None,
+			mysql_options: None,
+			operator_class: None,
+		})
+		.add_operation(Operation::CreateNamedIndex {
+			table: "duty_events".into(),
+			name: "duty_events_payload_bytes".into(),
+			columns: vec!["tenant".into(), "payload_bytes".into()],
+			unique: false,
+			index_type: Some(IndexType::BTree),
+			where_clause: None,
+			concurrently: false,
+			expressions: None,
+			mysql_options: None,
+			operator_class: None,
+		})
+		.add_operation(Operation::CreateNamedIndex {
+			table: "duty_delayed_events".into(),
+			name: "duty_delayed_events_due".into(),
+			columns: vec!["deliver_at".into(), "id".into()],
+			unique: false,
+			index_type: Some(IndexType::BTree),
+			where_clause: None,
+			concurrently: false,
+			expressions: None,
+			mysql_options: None,
+			operator_class: None,
+		})
+		.add_operation(Operation::CreateNamedIndex {
+			table: "duty_delayed_events".into(),
+			name: "duty_delayed_events_payload_bytes".into(),
+			columns: vec!["tenant".into(), "payload_bytes".into()],
+			unique: false,
+			index_type: Some(IndexType::BTree),
+			where_clause: None,
+			concurrently: false,
+			expressions: None,
+			mysql_options: None,
+			operator_class: None,
+		})
 		// PostgreSQL forced row-level security for duty_delayed_events requires SQL.
 		.add_operation(Operation::RunSQL {
 			sql: include_str!("sql/forward/0139_durable_event_intake.sql").to_owned(),
