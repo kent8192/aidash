@@ -725,9 +725,9 @@ async fn item_record_collects_strictly_for_target_run_without_creator_read_depen
 	});
 
 	let commands = vec![
-		"echo `literal`".to_owned(),
-		"missing-cmd".to_owned(),
-		"verify-page".to_owned(),
+		Some("echo `literal`"),
+		Some("missing-cmd"),
+		Some("verify-page"),
 	];
 	let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
 	access.read_run = Some(creator_run.id);
@@ -774,7 +774,9 @@ async fn item_record_collects_strictly_for_target_run_without_creator_read_depen
 	let mut tx = env.store.pool.begin(&env.scope).await.unwrap();
 	let recorded_reads: i64 = crate::database::native::query_scalar(
 		&Query::select()
-			.expr(Expr::cust("COUNT(*)"))
+			.expr(reinhardt::query::Func::count(
+				Expr::col(reinhardt::query::ColumnRef::Asterisk).into(),
+			))
 			.from(Alias::new("authorization_run_reads"))
 			.and_where(Expr::col("run_id").eq(Expr::value(creator_run.id)))
 			.to_string(PostgresQueryBuilder),
@@ -844,7 +846,7 @@ async fn item_record_bounds_command_outputs_and_resolves_planned_completion_atta
 				"provenance": {}
 			}
 		}),
-		base_time,
+		base_time + chrono::Duration::seconds(10),
 	)
 	.await;
 	let mut commands = vec!["cmd-0".to_owned()];
@@ -913,6 +915,11 @@ async fn item_record_bounds_command_outputs_and_resolves_planned_completion_atta
 	run.context.final_completion = Some(Box::new(completion));
 
 	let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
+	let mut commands = commands
+		.iter()
+		.map(|cmd| Some(cmd.as_str()))
+		.collect::<Vec<_>>();
+	commands.push(Some("cmd-8"));
 	let (evidence, positions) = item_record(&env.store, &env.scope, &mut access, &run, &commands)
 		.await
 		.unwrap();
@@ -922,17 +929,22 @@ async fn item_record_bounds_command_outputs_and_resolves_planned_completion_atta
 	assert_eq!(evidence.attachments[0].name, "staged.txt");
 	assert_eq!(evidence.attachments[0].bytes, 17);
 
-	assert_eq!(evidence.commands.len(), 9);
-	assert_eq!(positions.len(), 9);
+	assert_eq!(evidence.commands.len(), 10);
+	assert_eq!(positions.len(), 10);
+	assert_eq!(positions[8], positions[9]);
 	assert!(positions.iter().all(Option::is_some));
 
 	let first = evidence.commands[0].1.as_ref().unwrap();
 	assert_eq!(first.cut_after_bytes, Some(evidence::OUTPUT_EDGE_BYTES));
 	assert_eq!(first.output, format!("{head}{tail}"));
 
-	let ninth = evidence.commands[8].1.as_ref().unwrap();
-	assert_eq!(ninth.exit_code, Some(8));
-	assert_eq!(ninth.output, "");
+	let oldest = evidence.commands[1].1.as_ref().unwrap();
+	assert_eq!(oldest.exit_code, Some(1));
+	assert_eq!(oldest.output, "");
+	let last_declared = evidence.commands[8].1.as_ref().unwrap();
+	assert_eq!(last_declared.exit_code, Some(8));
+	assert_eq!(last_declared.output, "out-8");
+	assert_eq!(evidence.commands[9].1.as_ref().unwrap().output, "out-8");
 }
 
 #[rstest::rstest]
@@ -1072,7 +1084,7 @@ async fn item_record_rechecks_file_and_attachment_visibility_and_forbids_unautho
 		&env.scope,
 		&mut alice_area_denied,
 		&run_msg,
-		&["check".to_owned()],
+		&[Some("check")],
 	)
 	.await;
 	let denied_commands = alice_area_denied.finish(denied_commands).await;

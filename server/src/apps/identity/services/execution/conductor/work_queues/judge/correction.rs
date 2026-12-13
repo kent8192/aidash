@@ -378,11 +378,19 @@ mod tests {
 			"threads": [
 				{
 					"id": "feed",
-					"why": "Feeder starts reader and helper",
-					"participants": ["feeder", "reader", "helper"],
+					"why": "Feeder starts reader",
+					"participants": ["feeder", "reader"],
 					"writers": ["feeder"],
 					"ask": [],
-					"pass": [["feeder", "reader"], ["feeder", "helper"]]
+					"pass": [["feeder", "reader"]]
+				},
+				{
+					"id": "assist",
+					"why": "Feeder starts helper",
+					"participants": ["feeder", "helper"],
+					"writers": ["feeder"],
+					"ask": [],
+					"pass": [["feeder", "helper"]]
 				},
 				{
 					"id": "review",
@@ -402,11 +410,19 @@ mod tests {
 				},
 				{
 					"id": "collect",
-					"why": "Reader and helper pass to collector",
-					"participants": ["reader", "helper", "collector"],
-					"writers": ["reader", "helper"],
+					"why": "Reader passes to collector",
+					"participants": ["reader", "collector"],
+					"writers": ["reader"],
 					"ask": [],
-					"pass": [["reader", "collector"], ["helper", "collector"]]
+					"pass": [["reader", "collector"]]
+				},
+				{
+					"id": "collect-helper",
+					"why": "Helper passes to collector",
+					"participants": ["helper", "collector"],
+					"writers": ["helper"],
+					"ask": [],
+					"pass": [["helper", "collector"]]
 				}
 			],
 			"load_balancing": [

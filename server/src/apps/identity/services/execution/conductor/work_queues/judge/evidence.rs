@@ -157,14 +157,6 @@ pub(super) async fn assemble(
 	let mut sources = Vec::new();
 	let mut images = Vec::new();
 	let mut observed = Vec::new();
-	let commands: Vec<_> = exec
-		.evidence_requirements
-		.iter()
-		.filter_map(|r| match r {
-			Requirement::Command { command, .. } => Some(command.trim().to_owned()),
-			_ => None,
-		})
-		.collect();
 	for (name, p) in &exec.participants {
 		let source = p.source().ok_or(Error::Forbidden)?;
 		let task = goals::task(&mut **access.tx, source.task, false).await?;
@@ -184,6 +176,22 @@ pub(super) async fn assemble(
 		{
 			return Err(Error::Forbidden);
 		}
+		let commands: Vec<_> = exec
+			.evidence_requirements
+			.iter()
+			.filter_map(|req| match req {
+				Requirement::Command {
+					command,
+					participant,
+				} => Some(
+					participant
+						.as_ref()
+						.is_none_or(|id| id == name)
+						.then(|| command.trim()),
+				),
+				_ => None,
+			})
+			.collect();
 		let (record, positions) =
 			goal_evidence::item_record(&f.store, scope, access, &run, &commands).await?;
 		sources.push(

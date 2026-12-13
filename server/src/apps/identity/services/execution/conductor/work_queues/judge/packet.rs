@@ -13,6 +13,9 @@ use std::{
 };
 use uuid::Uuid;
 
+/// Host observation and operation ID per requirement in a single Run.
+type CommandOrder = Vec<Option<(DateTime<Utc>, Uuid)>>;
+
 const DELIVERABLE_LIST_LIMIT: usize = 100;
 const DELIVERABLE_BLOCK_BYTES: usize = 16 * 1024;
 const MAX_COMMAND_OUTPUTS: usize = 8;
@@ -61,7 +64,7 @@ struct WinningCommand<'a> {
 pub(super) fn assemble(
 	records: &[(String, Evidence)],
 	requirements: &[EvidenceRequirement],
-	order: &[Vec<Option<(DateTime<Utc>, Uuid)>>],
+	order: &[CommandOrder],
 ) -> crate::Result<Packet> {
 	let digest = compute_full_digest(records, requirements, order)?;
 
@@ -95,7 +98,7 @@ pub(super) fn assemble(
 fn compute_full_digest(
 	records: &[(String, Evidence)],
 	requirements: &[EvidenceRequirement],
-	order: &[Vec<Option<(DateTime<Utc>, Uuid)>>],
+	order: &[CommandOrder],
 ) -> crate::Result<String> {
 	let full_records: Vec<Value> = records
 		.iter()
@@ -211,7 +214,7 @@ fn evaluate_publishes(
 fn evaluate_commands(
 	records: &[(String, Evidence)],
 	requirements: &[EvidenceRequirement],
-	order: &[Vec<Option<(DateTime<Utc>, Uuid)>>],
+	order: &[CommandOrder],
 	checks: &mut Vec<Value>,
 	push_failure: &mut impl FnMut(Option<String>, String),
 ) -> crate::Result<(Value, usize, bool)> {
@@ -349,7 +352,7 @@ fn evaluate_commands(
 			}
 		}
 
-		if seen_winners.insert((winner.rec_idx, expected.to_owned(), winner.order)) {
+		if seen_winners.insert((winner.rec_idx, expected.to_owned())) {
 			winners.push(WinningCommand {
 				rec_idx: winner.rec_idx,
 				first_cmd_idx: cmd_idx,
@@ -748,23 +751,22 @@ mod tests {
 
 	#[test]
 	fn checks_all_commands_including_ninth_while_capping_and_deduplicating_outputs() {
-		// Arrange: 10 distinct commands plus 1 duplicate requirement; the 9th command (oldest or
-		// mid-ranked) fails while the 8 newest outputs are kept without duplicates.
+		// The ninth newest command fails outside the eight visible output slots.
 		let mut requirements = Vec::new();
 		let mut commands = Vec::new();
 		let mut ord = Vec::new();
 		for idx in 0..10 {
 			let cmd = format!("cmd-{idx}");
 			requirements.push(cmd_req(&cmd, None));
-			let exit_code = if idx == 0 { Some(2) } else { Some(0) };
+			let exit_code = if idx == 1 { Some(2) } else { Some(0) };
 			commands.push((
 				cmd.clone(),
 				Some(CommandResult::new(cmd, exit_code, &format!("out-{idx}"))),
 			));
 			ord.push(Some((ts(idx as i64 * 10), Uuid::new_v4())));
 		}
-		// Duplicate of cmd-9 at index 10.
-		requirements.push(cmd_req("cmd-9", None));
+		// The same command also has a participant-specific requirement.
+		requirements.push(cmd_req("cmd-9", Some("reader")));
 		commands.push((
 			"cmd-9".into(),
 			Some(CommandResult::new("cmd-9".into(), Some(0), "out-9")),
@@ -782,11 +784,11 @@ mod tests {
 		// Act
 		let packet = assemble(&records, &requirements, &[ord]).expect("assemble packet");
 
-		// Assert: all 11 command requirements checked; failing cmd-0 caught even though omitted
+		// Assert: all 11 command requirements checked; failing cmd-1 caught even though omitted
 		// from the 8 newest outputs; duplicate cmd-9 appears only once in commands.
 		assert_eq!(packet.checks.len(), 11);
 		assert_eq!(packet.failures.len(), 1);
-		assert!(packet.failures[0].1.contains("cmd-0"));
+		assert!(packet.failures[0].1.contains("cmd-1"));
 		let included = packet.commands.as_array().expect("commands array");
 		assert_eq!(included.len(), 8);
 		assert_eq!(included[0]["command"], "cmd-9");

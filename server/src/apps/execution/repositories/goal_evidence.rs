@@ -90,6 +90,8 @@ pub(super) async fn collect(
 	Ok(evidence)
 }
 
+type CommandPositions = Vec<Option<(DateTime<Utc>, Uuid)>>;
+
 /// Collect system Deliverable, publication, attachment, outside-version, and
 /// exact command records strictly for one Participant `run` under `access`.
 pub(crate) async fn item_record(
@@ -97,8 +99,8 @@ pub(crate) async fn item_record(
 	scope: &TenancyScope,
 	access: &mut Access,
 	run: &Run,
-	commands: &[String],
-) -> Result<(Evidence, Vec<Option<(DateTime<Utc>, Uuid)>>)> {
+	commands: &[Option<&str>],
+) -> Result<(Evidence, CommandPositions)> {
 	let tenant = scope.tenant_name().ok_or(Error::Forbidden)?;
 	if tenant.as_str() != access.identity.tenant {
 		return Err(Error::Forbidden);
@@ -120,7 +122,7 @@ pub(crate) async fn item_record(
 	evidence.attachments = collect_run_attachments(store, access, tenant.as_str(), run).await?;
 
 	let mut positions = Vec::with_capacity(commands.len());
-	if !commands.is_empty() {
+	if commands.iter().any(Option::is_some) {
 		if !crate::apps::execution::capabilities::services::sessions::run_area_readable(
 			access, run.id,
 		)
@@ -129,35 +131,47 @@ pub(crate) async fn item_record(
 			return Err(Error::Forbidden);
 		}
 		let runs = BTreeMap::from([(run.id, run.thread_id)]);
-		let mut included_outputs = 0usize;
-		for span in commands {
-			let found = shell_operation(
-				store,
-				access,
-				run,
-				&runs,
-				span,
-				included_outputs < 8,
-				false,
-				true,
-			)
-			.await?;
-			match found {
-				Some((result, created_at, operation_id)) => {
-					if included_outputs < 8 {
-						included_outputs += 1;
-					}
-					evidence.commands.push((span.clone(), Some(result)));
-					positions.push(Some((created_at, operation_id)));
-				}
-				None => {
-					evidence.commands.push((span.clone(), None));
-					positions.push(None);
-				}
+		let mut operations = BTreeMap::new();
+		let mut latest = Vec::new();
+		// Read each exact command once, even when a named and an unqualified
+		// requirement overlap. Keep indices aligned across all Participants.
+		for &span in commands.iter().flatten() {
+			if operations.contains_key(span) {
+				continue;
 			}
+			let found = latest_shell_operation(access, &runs, span).await?;
+			if let Some((op, at)) = &found {
+				latest.push((*at, op.id));
+			}
+			operations.insert(span, found);
+		}
+		// A Run's ninth newest result cannot be one of the item's eight
+		// newest. Keep its exit status without fetching the output object.
+		latest.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+		let outputs: BTreeSet<_> = latest.into_iter().take(8).map(|(_, id)| id).collect();
+		for span in commands {
+			let command = span.unwrap_or_default();
+			let result =
+				if let Some((operation, at)) = operations.get(command).and_then(Option::as_ref) {
+					positions.push(Some((*at, operation.id)));
+					Some(
+						shell_observation(
+							store,
+							access,
+							run,
+							operation,
+							outputs.contains(&operation.id),
+							true,
+						)
+						.await?,
+					)
+				} else {
+					positions.push(None);
+					None
+				};
+			evidence.commands.push((command.to_owned(), result));
 		}
 	}
-
 	Ok((evidence, positions))
 }
 
@@ -652,31 +666,28 @@ async fn shell_result(
 	span: &str,
 	include_output: bool,
 ) -> Result<Option<CommandResult>> {
-	Ok(shell_operation(
-		store,
-		access,
-		run,
-		evidence_runs,
-		span,
-		include_output,
-		true,
-		false,
-	)
-	.await?
-	.map(|(result, _, _)| result))
+	let Some((operation, _)) = latest_shell_operation(access, evidence_runs, span).await? else {
+		return Ok(None);
+	};
+	if operation.run_id != run.id {
+		AuthorizationRunRead::record_sources(
+			&mut **access.tx,
+			run.id,
+			evidence_runs[&operation.run_id],
+			&[("run".into(), operation.run_id)],
+		)
+		.await?;
+	}
+	Ok(Some(
+		shell_observation(store, access, run, &operation, include_output, false).await?,
+	))
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn shell_operation(
-	store: &Store,
+async fn latest_shell_operation(
 	access: &mut Access,
-	run: &Run,
 	evidence_runs: &BTreeMap<Uuid, Uuid>,
 	span: &str,
-	include_output: bool,
-	record_source_read: bool,
-	verify_output_area: bool,
-) -> Result<Option<(CommandResult, DateTime<Utc>, Uuid)>> {
+) -> Result<Option<(Operation, DateTime<Utc>)>> {
 	let command_text = Expr::col("input").binary(
 		BinOper::PgOperator(PgBinOper::JsonGetAsText),
 		Expr::value("command"),
@@ -708,26 +719,24 @@ async fn shell_operation(
 	};
 	let operation = Operation::decode(&row, &[])?;
 	let created_at: DateTime<Utc> = row.try_get("created_at")?;
-	if record_source_read && operation.run_id != run.id {
-		AuthorizationRunRead::record_sources(
-			&mut **access.tx,
-			run.id,
-			evidence_runs[&operation.run_id],
-			&[("run".into(), operation.run_id)],
-		)
-		.await?;
-	}
+	Ok(Some((operation, created_at)))
+}
+
+async fn shell_observation(
+	store: &Store,
+	access: &mut Access,
+	run: &Run,
+	operation: &Operation,
+	include_output: bool,
+	verify_output_area: bool,
+) -> Result<CommandResult> {
 	let command = operation.input["command"]
 		.as_str()
 		.unwrap_or_default()
 		.to_owned();
 	let exit_code = operation.result["exit_code"].as_i64();
 	if !include_output {
-		return Ok(Some((
-			CommandResult::new(command, exit_code, ""),
-			created_at,
-			operation.id,
-		)));
+		return Ok(CommandResult::new(command, exit_code, ""));
 	}
 	if let Some(output_file) = operation
 		.result
@@ -749,16 +758,14 @@ async fn shell_operation(
 				.capabilities
 				.read_range(access, &file, file.size - edge - 3, edge + 3)
 				.await?;
-			return Ok(Some((
-				CommandResult::with_cut(
-					command,
-					exit_code,
-					&String::from_utf8_lossy(&head),
-					&String::from_utf8_lossy(&tail),
-				),
-				created_at,
-				operation.id,
-			)));
+			let mut result = CommandResult::with_cut(
+				command,
+				exit_code,
+				&String::from_utf8_lossy(&head),
+				&String::from_utf8_lossy(&tail),
+			);
+			result.runner_output_incomplete = operation.result["truncated"] == true;
+			return Ok(result);
 		}
 	}
 	let mut scope = super::files::Scope {
@@ -772,7 +779,7 @@ async fn shell_operation(
 	let output = String::from_utf8_lossy(&bytes);
 	let mut result = CommandResult::new(command, exit_code, &output);
 	result.runner_output_incomplete = offset != 0 || operation.result["truncated"] == true;
-	Ok(Some((result, created_at, operation.id)))
+	Ok(result)
 }
 
 #[cfg(test)]
