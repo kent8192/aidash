@@ -1139,7 +1139,6 @@ struct MissingCollectorState {
 	other_collector_turn: usize,
 	attempt_remove_collector: bool,
 	removal_sent: bool,
-	remove_collector_result: Option<Value>,
 }
 
 /// #1588:
@@ -1154,21 +1153,19 @@ async fn cancelled_or_missing_collector_blocks_delivery_without_replaying_to_oth
 	fixture: common::ApplicationFixture,
 ) {
 	let doc = parallel_queues_topology("other_collector");
+	// Keep the Pass valid but give it a new destination. This change must
+	// fail because of the outstanding receipt for the original collector.
 	let mut without_collector = doc.clone();
-	without_collector["participants"] = json!([
-		{"id": "feeder", "agent": "research@1.0.0", "why": "Submits waves to both queues"},
-		{"id": "reader", "agent": "research@1.0.0", "why": "Processes pages queue items"},
-		{"id": "sibling_reader", "agent": "research@1.0.0", "why": "Processes sibling queue items"},
-		{"id": "other_collector", "agent": "research@1.0.0", "why": "Collects completed sibling items"}
-	]);
-	without_collector["threads"] = json!([
-		{"id": "feed_pages", "participants": ["feeder", "reader"], "writers": ["feeder", "reader"], "ask": [], "pass": [["feeder", "reader"]], "why": "Feeder submits to pages"},
-		{"id": "feed_sibling", "participants": ["feeder", "sibling_reader"], "writers": ["feeder", "sibling_reader"], "ask": [], "pass": [["feeder", "sibling_reader"]], "why": "Feeder submits to sibling"},
-		{"id": "collect_sibling", "participants": ["sibling_reader", "other_collector"], "writers": ["sibling_reader", "other_collector"], "ask": [], "pass": [["sibling_reader", "other_collector"]], "why": "Sibling reader passes to other_collector"}
-	]);
-	without_collector["exit_points"] = json!(["reader", "other_collector"]);
+	without_collector["participants"][2]["id"] = json!("replacement");
+	without_collector["participants"][2]["why"] = json!("Receive pages after cancellation.");
+	without_collector["threads"][1] = json!({
+		"id":"collect_pages", "participants":["reader","replacement"],
+		"writers":["reader","replacement"], "ask":[], "pass":[["reader","replacement"]],
+		"why":"The replacement receives subsequent pages."
+	});
+	without_collector["exit_points"] = json!(["replacement", "other_collector"]);
 	without_collector["why_entry_exit"] =
-		json!("The reader returns pages directly. The other collector handles the sibling queue.");
+		json!("Replace the cancelled collector and retain the sibling destination.");
 
 	let state = Arc::new(Mutex::new(MissingCollectorState::default()));
 	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
@@ -1201,13 +1198,6 @@ async fn cancelled_or_missing_collector_blocks_delivery_without_replaying_to_oth
 		if tools.iter().any(|name| name == "goal_propose") {
 			st.conductor_calls += 1;
 			st.conductor_prompts.push(messages_text);
-			if let Some(res) = tool_results_for(body, "topology_apply").last()
-				&& st.removal_sent
-				&& st.remove_collector_result.is_none()
-				&& st.conductor_calls > 4
-			{
-				st.remove_collector_result = Some(res.clone());
-			}
 			return match st.conductor_calls {
 				1 => Some(call(
 					"goal_propose",
@@ -1223,21 +1213,13 @@ async fn cancelled_or_missing_collector_blocks_delivery_without_replaying_to_oth
 				)),
 				_ => {
 					if st.attempt_remove_collector && !st.removal_sent {
-						let req_id = st.conductor_prompts.last().and_then(|text| {
-							text.split("Topology Request ").find_map(|tail| {
-								tail.split_once(" from other_collector:")?
-									.0
-									.parse::<Uuid>()
-									.ok()
-							})
-						});
-						if let Some(req_id) = req_id {
-							st.removal_sent = true;
-							return Some(call(
-								"topology_apply",
-								json!({"document": without_clone.to_string(), "revision": 1, "request": req_id}),
-							));
-						}
+						st.removal_sent = true;
+						return Some(call(
+							"topology_apply",
+							json!({"document": without_clone.to_string(), "revision": 1,
+								"migration":{"id":"replace-collector","reason":"Replace the cancelled collector.",
+									"evidence":"The original collector was cancelled with p1 pending.","mappings":[]}}),
+						));
 					}
 					Some(call(
 						"human_request",
@@ -1322,16 +1304,7 @@ async fn cancelled_or_missing_collector_blocks_delivery_without_replaying_to_oth
 			}
 			"other_collector" => {
 				st.other_collector_turn += 1;
-				match st.other_collector_turn {
-					1 => Some(call(
-						"topology_request",
-						json!({"reason": "Continue without cancelled collector."}),
-					)),
-					_ => Some(call(
-						"work_return",
-						json!({"content": "Collected s1 only."}),
-					)),
-				}
+				Some(call("work_return", json!({"content":"Collected s1 only."})))
 			}
 			"collector" => Some(call(
 				"human_request",
@@ -1474,25 +1447,29 @@ async fn cancelled_or_missing_collector_blocks_delivery_without_replaying_to_oth
 	answer_human(&scenario, cond_req, "Try update").await;
 	tick_until_eval_pred(
 		&scenario,
-		"Conductor observed the removal outcome",
+		"Conductor received the pinned-recipient refusal",
 		200,
-		|| async { state.lock().unwrap().remove_collector_result.is_some() },
+		|| async {
+			let run = scenario
+				.runtime
+				.store
+				.run(&TEST_FIXTURE, scenario.run)
+				.await
+				.unwrap();
+			root_tool_result(&run, "topology_apply").is_some_and(|outcome| {
+				outcome
+					.to_string()
+					.contains("still needs its original recipient collector")
+			})
+		},
 	)
 	.await;
-	let outcome = state
-		.lock()
-		.unwrap()
-		.remove_collector_result
-		.clone()
-		.unwrap();
+	assert!(state.lock().unwrap().removal_sent);
+	assert_eq!(scenario.card().await["topology"]["revision"], 1);
 	assert!(
-		!outcome.to_string().contains("Write a new why"),
-		"{outcome}"
-	);
-	assert_eq!(
-		scenario.card().await["topology"]["revision"],
-		1,
-		"{outcome}"
+		member_runs_for_seat(&scenario, "replacement")
+			.await
+			.is_empty()
 	);
 	for _ in 0..3 {
 		Box::pin(work_queue_evaluation_pass(&scenario.runtime, Utc::now()))

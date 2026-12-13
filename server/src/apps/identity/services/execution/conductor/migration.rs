@@ -50,6 +50,19 @@ fn outcome(record: &Record) -> Value {
 	json!({"revision":record.from_revision+1,"violations":[],"migration_id":record.plan.id})
 }
 
+pub(super) fn queue_violation(saved: &Saved, doc: &Topology) -> Option<Violation> {
+	work_queues::check_queue_update(doc, &saved.runtime)
+		.err()
+		.map(|error| {
+			Violation::new(
+				Rule::Form,
+				"migration",
+				"/load_balancing",
+				error.to_string(),
+			)
+		})
+}
+
 pub(super) fn preview(
 	saved: Option<&Saved>,
 	input: &Value,
@@ -60,14 +73,9 @@ pub(super) fn preview(
 	let mut resolved = None;
 	if violations.is_empty()
 		&& let Some(old) = saved
-		&& let Err(error) = work_queues::check_queue_update(doc, &old.runtime)
+		&& let Some(violation) = queue_violation(old, doc)
 	{
-		violations.push(Violation::new(
-			Rule::Form,
-			"migration",
-			"/load_balancing",
-			error.to_string(),
-		));
+		violations.push(violation);
 	}
 	if !input["migration"].is_null() && violations.is_empty() {
 		let check = (|| -> Result<()> {

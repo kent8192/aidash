@@ -1707,10 +1707,12 @@ async fn team_operation(
 		}
 		_ => false,
 	};
+	if matches!(op, "topology_check" | "topology_apply")
+		&& let Some(state) = &mut saved
+	{
+		work_queues::restore_pinned_documents(state);
+	}
 	if op == "topology_check" {
-		if let Some(state) = &mut saved {
-			work_queues::restore_pinned_documents(state);
-		}
 		return Ok(migration::preview(saved.as_ref(), &input, &doc, violations));
 	}
 	if !violations.is_empty() {
@@ -1723,6 +1725,11 @@ async fn team_operation(
 			return Err(Error::Conflict("The Topology revision changed.".into()));
 		}
 		if !same_document {
+			// Report a correctable mapping error before starting any handoff.
+			// sync_queues repeats this check against the locked runtime.
+			if let Some(violation) = migration::queue_violation(old, &doc) {
+				return Ok(json!({"violations":[violation]}));
+			}
 			if let Some(path) = topology::team::stale_reason(&old.document, &doc) {
 				return Err(Error::Refused(format!("Write a new why for {path}.")));
 			}
