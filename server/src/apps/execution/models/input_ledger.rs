@@ -2,7 +2,7 @@
 use super::{Run, RunInput};
 use crate::apps::execution::serializers::run_inputs::RunInput as InputContract;
 use crate::apps::execution::services::input_ledger::{
-	closing, context_size, input_size, reference_size, require_admission,
+	closing, context_size, input_size, reference_size, require_admission, summarized_input_frontier,
 };
 use crate::apps::workspaces::models::{Message, Task, states::TaskStatus};
 use crate::apps::workspaces::serializers::entities::{
@@ -128,12 +128,18 @@ impl RunInput {
 
 	async fn with_budget(
 		tx: &mut dyn TransactionExecutor,
-		run: Uuid,
+		run: &RunContract,
 		limit: usize,
 	) -> Result<(Vec<InputContract>, usize)> {
-		let mut inputs = Self::for_run(tx, run).await?;
+		let mut inputs = Self::for_run(tx, run.id).await?;
+		let summarized_through = summarized_input_frontier(run);
 		let mut used = 0_usize;
 		for input in &mut inputs {
+			// The harness pages strictly past the committed summary boundary;
+			// exclude only entries covered by both summary and observed frontier.
+			if input.seq <= summarized_through {
+				continue;
+			}
 			if !input.reference_only
 				&& used.saturating_add(input_size(&input.sender, &input.content)) > limit
 				&& let Some(message) = input.message_id
@@ -141,7 +147,7 @@ impl RunInput {
 				let (sql, values) = Query::update()
 					.table(Alias::new("run_inputs"))
 					.value_expr(Alias::new("reference_only"), Expr::value(true))
-					.and_where(Expr::col("run_id").eq(Expr::value(run)))
+					.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
 					.and_where(Expr::col("idempotency_key").eq(Expr::value(&input.idempotency_key)))
 					.and_where(Expr::col("message_id").eq(Expr::value(message)))
 					.build(PostgresQueryBuilder);
@@ -251,7 +257,7 @@ impl RunInput {
 				.build(PostgresQueryBuilder);
 			tx.execute(&sql, convert_values(values)).await?;
 		}
-		let (_, used) = Self::with_budget(tx, run_id, limit).await?;
+		let (_, used) = Self::with_budget(tx, &run, limit).await?;
 		let reference_only = used.saturating_add(input_size(sender, content)) > limit;
 		if reference_only {
 			match publication {
@@ -618,7 +624,7 @@ impl RunInput {
 		// Hold one run lock across the entire history batch and new admission.
 		let run = Self::locked_run(tx, run_id).await?;
 		for (key, message) in messages {
-			let (inputs, used) = Self::with_budget(tx, run_id, limit).await?;
+			let (inputs, used) = Self::with_budget(tx, &run, limit).await?;
 			let previous = inputs.iter().find(|input| input.idempotency_key == *key);
 			if previous.is_none() && closing(&run) {
 				return Err(Error::Conflict(

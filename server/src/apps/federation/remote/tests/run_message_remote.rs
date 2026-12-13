@@ -264,6 +264,148 @@ async fn remote_history_references_can_span_multiple_inference_pages(
 	cleanup(f, &url, &schema).await;
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn remote_history_import_excludes_summarized_and_observed_inputs_from_pending_budget(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application;
+	let (_, _token, handoff) =
+		bootstrap_conducted(&f, &app, "http://127.0.0.1:9", None, None).await;
+	let run = handoff.agent_run;
+	let mut history = Vec::new();
+	for index in 0..2 {
+		let key = format!("human:{}:{}", run.id, Uuid::new_v4());
+		let message = f
+			.store
+			.message_record(
+				&TEST_FIXTURE,
+				run.thread_id,
+				"human@remote",
+				&format!("hist {index}: {}", "x".repeat(180)),
+				Some(&format!("remote-budget-{index}")),
+			)
+			.await
+			.unwrap();
+		history.push((key, message));
+	}
+	f.store
+		.import_remote_run_messages(&TEST_FIXTURE, run.id, &history, 512)
+		.await
+		.unwrap();
+	let initial = f.store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap();
+	assert_eq!(initial.len(), 2);
+	assert!(initial.iter().all(|input| !input.reference_only));
+	let latest_seq = initial[1].seq;
+
+	// Observed without a committed summary still leaves prior inputs in budget.
+	let worker = Uuid::new_v4();
+	let mut leased = f.store.lease_run(worker, 30).await.unwrap().unwrap();
+	assert_eq!(leased.id, run.id);
+	leased.observed_input_seq = latest_seq;
+	f.store
+		.save_run(
+			&TEST_FIXTURE,
+			&leased,
+			worker,
+			"execution.message_summarized",
+		)
+		.await
+		.unwrap();
+	assert!(
+		f.store
+			.accept_run_message(
+				&TEST_FIXTURE,
+				run.id,
+				"human",
+				&"y".repeat(120),
+				&format!("human:{}:{}", run.id, Uuid::new_v4()),
+				512,
+			)
+			.await
+			.is_err(),
+		"observed-but-unsummarized history must remain in the pending budget"
+	);
+
+	// Commit summary covering both imported messages with matching observed frontier.
+	let mut leased = f.store.lease_run(worker, 30).await.unwrap().unwrap();
+	assert_eq!(leased.id, run.id);
+	leased.context.run_message_summary = "Summarized imported history.".into();
+	leased.context.run_message_summary_seq = latest_seq;
+	leased.observed_input_seq = latest_seq;
+	f.store
+		.save_run(
+			&TEST_FIXTURE,
+			&leased,
+			worker,
+			"execution.message_summarized",
+		)
+		.await
+		.unwrap();
+
+	let next_message = f
+		.store
+		.message_record(
+			&TEST_FIXTURE,
+			run.thread_id,
+			"human@remote",
+			&"z".repeat(100),
+			Some("remote-budget-2"),
+		)
+		.await
+		.unwrap();
+	let next_key = format!("human:{}:{}", run.id, Uuid::new_v4());
+	let mut batch = history.clone();
+	batch.push((next_key.clone(), next_message.clone()));
+	f.store
+		.import_remote_run_messages(&TEST_FIXTURE, run.id, &batch, 512)
+		.await
+		.expect("summarized and observed history frees budget for new imported inputs");
+
+	let after_import = f.store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap();
+	assert_eq!(after_import.len(), 3);
+	for (before, after) in initial.iter().zip(after_import.iter()) {
+		assert_eq!(after.seq, before.seq);
+		assert_eq!(after.idempotency_key, before.idempotency_key);
+		assert_eq!(after.message_id, before.message_id);
+		assert_eq!(after.reference_only, before.reference_only);
+	}
+	assert_eq!(after_import[2].idempotency_key, next_key);
+	assert_eq!(after_import[2].message_id, Some(next_message.id));
+	assert!(!after_import[2].reference_only);
+
+	// A follow-up within remaining budget succeeds; an oversized one is rejected.
+	f.store
+		.accept_run_message(
+			&TEST_FIXTURE,
+			run.id,
+			"human",
+			&"w".repeat(100),
+			&format!("human:{}:{}", run.id, Uuid::new_v4()),
+			512,
+		)
+		.await
+		.expect("follow-up within remaining post-summary budget succeeds");
+	assert!(
+		f.store
+			.accept_run_message(
+				&TEST_FIXTURE,
+				run.id,
+				"human",
+				&"o".repeat(520),
+				&format!("human:{}:{}", run.id, Uuid::new_v4()),
+				512,
+			)
+			.await
+			.is_err(),
+		"oversized new message must still be rejected"
+	);
+	cleanup(f, &url, &schema).await;
+}
+
 use reinhardt::query::QueryStatementBuilder as _;
 
 use reinhardt::query::SimpleExpr;
