@@ -11215,10 +11215,17 @@ async fn saved_topologies_become_one_task_playbooks(#[future] fresh_database: Mi
 	let pool = fixture.connection.clone().into_postgres().unwrap();
 	let books = json!({
 		"participants": [
-			{"id": "writer", "agent": "research@1.0.0", "why": "Write one Skill per book."}
+			{"id": "intake", "agent": "research@1.0.0", "why": "Send each book for writing."},
+			{"id": "writer", "agent": "research@1.0.0", "why": "Write one Skill per book."},
+			{"id": "collector", "agent": "research@1.0.0", "why": "Collect the finished Skills."}
 		],
-		"threads": [],
-		"entry_points": ["writer"], "exit_points": ["writer"],
+		"threads": [
+			{"id":"submit","participants":["intake","writer"],"writers":["intake","writer"],
+			 "ask":[],"pass":[["intake","writer"]],"why":"Send each book to the queue."},
+			{"id":"deliver","participants":["writer","collector"],"writers":["writer","collector"],
+			 "ask":[],"pass":[["writer","collector"]],"why":"Deliver each finished Skill."}
+		],
+		"entry_points": ["intake"], "exit_points": ["collector"],
 		"why_entry_exit": "The writer takes a book and returns its Skill.",
 		"load_balancing": [{
 			"queue": "books", "members": ["writer"], "source": {"items": ["one.pdf"]},
