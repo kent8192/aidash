@@ -1132,9 +1132,9 @@ _Avoid_: system prompt, global prompt, company policy (the Tenant's policy decid
 Standing directions for every Agent working in one Node, which only that Node's administrators change. They rank below Tenant Instructions and above the Agent definition's instructions.
 _Avoid_: system prompt, department prompt, Node goal
 
-**Duty Trigger**:
-A condition that wakes a Duty: a time, a request arriving at its webhook, a Watcher's finding, an event from a Node, or the completion of another Duty's Task.
-_Avoid_: Schedule (now one kind of Duty Trigger), cron job, hook
+**Duty Trigger** (#1656; ADR 0214):
+A Duty's subscription to events, narrowed by where they come from, which also says what happens to an event that arrives while the Duty is busy. The sources are a time, a request arriving at its webhook, a Watcher's finding, an event sent in a Node or from another Node, the completion of another Duty's Task and a Delayed Event.
+_Avoid_: Schedule (now one kind of Duty Trigger), cron job, hook, subscription (as a thing apart from a Duty)
 
 **Watcher**:
 A script of a Duty that looks at an outside service on its own schedule and turns what it finds into events for the Duty.
@@ -1143,6 +1143,10 @@ _Avoid_: poller, monitor, Agent (a Watcher uses no model)
 **Router**:
 The script of a Duty that decides, for each event no Task has booked, whether to drop it, act on it itself, give it to an open Task or start a new Task; a Duty without one starts a new Task per event.
 _Avoid_: dispatcher, filter, rule
+
+**Delayed Event** (#1656; ADR 0214):
+An event that carries the time at which it is delivered, once. Sending it again under the same topic and key replaces the one still waiting. Aidash concludes nothing from it: whoever receives it looks at the data then and decides whether something is missing.
+_Avoid_: timer, timeout, reminder, expectation, scheduled event (a time is a Duty Trigger)
 
 **Budget**:
 An optional spending allowance on a Tenant, Node, Duty or person, per month or in total, with an optional Soft Limit that mails chosen recipients and an optional Hard Limit that stops, or puts to sleep, the work it covers. What an Agent creates draws on its creator's Budget.
