@@ -84,7 +84,9 @@ import { collaborationCopy } from "./copy";
 import { threadCopy } from "./thread-copy";
 import { InferenceProgress } from "./inference-progress";
 import { OutageWait } from "./outage-wait";
-import { abandonable, resumableRun } from "./thread-model";
+import { ContextRecoveryDiagnostics } from "./context-recovery";
+import { exhaustedSummary } from "./context-recovery-model";
+import { abandonable, canRecompactRun, resumableRun } from "./thread-model";
 import { isLocalRun } from "../node-selection";
 import {
   runMediaAccept,
@@ -679,6 +681,11 @@ function RunPanel({
     if (action === "cancel" && !window.confirm(t("confirmCancel"))) return;
     void submit(() => executionControl(id, { action }));
   };
+  const recompact = (pauseId: string) => {
+    void submit(() =>
+      executionControl(id, { action: "resume", manual_recompaction: pauseId }),
+    );
+  };
   const invocations =
     query.data?.pages.flatMap((page) => page.invocations) ?? [];
   const managed =
@@ -690,6 +697,7 @@ function RunPanel({
   const home = isLocalRun(run, data);
   // The server offers the paused call only to someone who may decline it.
   const declinable = offeredDecline(query.data?.pages[0], run.control);
+  const localExhaustion = exhaustedSummary(run.recovery, run.control);
   return (
     <>
       <header className="grid min-w-0 gap-1.5">
@@ -716,6 +724,12 @@ function RunPanel({
             }
           </Hint>
         )}
+      {controllable && !administrator && run.control === "PAUSED" && (
+        <ContextRecoveryDiagnostics
+          state={run.recovery}
+          control={run.control}
+        />
+      )}
       {(controllable || home) && (
         <div className="flex min-w-0 flex-wrap gap-2">
           {controllable && !administrator && (
@@ -730,6 +744,15 @@ function RunPanel({
               >
                 {t(run.control === "PAUSED" ? "resume" : "pause")}
               </Button>
+              {canRecompactRun(run) && localExhaustion && (
+                <Button
+                  variant="outline"
+                  type="button"
+                  onClick={() => recompact(localExhaustion.pause_id)}
+                >
+                  {t("manualRecompaction")}
+                </Button>
+              )}
               <Button
                 variant="destructive"
                 type="button"

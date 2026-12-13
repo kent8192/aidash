@@ -99,6 +99,7 @@
   "declineKindAgent": "この Agent の設定が許可していません",
   "declineKindOtherNode": "Node の権限またはツール一覧が拒否しました",
   "resume": "再開",
+  "manualRecompaction": "手動再圧縮を要求",
   "send": "送信",
   "message": "メッセージ",
   "answer": "回答",

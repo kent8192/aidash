@@ -82,10 +82,12 @@ fn dispatch(token: Uuid) -> UsageDispatch {
 	}
 }
 
-async fn prepare_summary_usage(store: &Store, run: &Run, token: Uuid, dispatch: &UsageDispatch) {
-	use aidash_application::ports::execution::ExecutionStore;
+fn summary_attempt(
+	run: &Run,
+	dispatch: &UsageDispatch,
+) -> aidash_domain::context::recovery::Attempt {
 	use aidash_domain::context::recovery::{Attempt, Stage};
-	let attempt = Attempt {
+	Attempt {
 		id: dispatch.attempt,
 		run_id: run.id,
 		stage: Stage::Summary,
@@ -96,10 +98,24 @@ async fn prepare_summary_usage(store: &Store, run: &Run, token: Uuid, dispatch: 
 		base_revision: run.revision,
 		observed_input_seq: run.observed_input_seq,
 		before_tokens: dispatch.estimate.tokens,
-	};
-	ExecutionStore::begin_compaction(&store.for_run((*ACME).clone()), run, token, &attempt, 10)
-		.await
-		.unwrap();
+	}
+}
+
+async fn prepare_summary_usage(store: &Store, run: &Run, token: Uuid, dispatch: &UsageDispatch) {
+	use aidash_application::ports::execution::ExecutionStore;
+	let attempt = summary_attempt(run, dispatch);
+	ExecutionStore::begin_compaction(
+		&store.for_run((*ACME).clone()),
+		run,
+		token,
+		&attempt,
+		aidash_domain::context::recovery::SummaryAllowance {
+			scope: aidash_domain::context::recovery::SummaryScope::Run,
+			limit: 10,
+		},
+	)
+	.await
+	.unwrap();
 }
 
 fn unreported(outcome: &str, rejection: Option<&str>, completed: bool) -> UsageRow {
@@ -1059,6 +1075,48 @@ async fn summary_dispatch_proof_is_atomic_and_independent_from_compaction_outcom
 	.await
 	.unwrap();
 	assert_eq!(count, 0);
+	// Only the historical unknown and the dispatched failure count. Neither
+	// abandoning a lease nor discarding a stale answer starts a new interval.
+	use aidash_domain::context::recovery::{SummaryAllowance, SummaryScope};
+	use aidash_domain::provider::progress::{InferenceAttemptId, ProgressOutcome};
+	let allowance = SummaryAllowance {
+		scope: SummaryScope::UntilAccepted,
+		limit: 2,
+	};
+	let scope = (*ACME).clone();
+	let worker_store = store.for_run(scope);
+	let next = summary_attempt(&run, &orphan);
+	for outcome in [ProgressOutcome::Discarded, ProgressOutcome::Accepted] {
+		let result = worker_store
+			.begin_compaction(&run, token, &next, allowance)
+			.await;
+		assert!(
+			matches!(result,Err(aidash_application::Error::SummaryExhausted(block))
+			if block.details.used==2 && block.details.scope==SummaryScope::UntilAccepted),
+			"{result:?}"
+		);
+		let attempt = InferenceAttemptId::new();
+		store
+			.start_inference(&ACME, run.id, token, attempt)
+			.await
+			.unwrap();
+		store
+			.finish_inference(&ACME, run.id, token, attempt, outcome)
+			.await
+			.unwrap();
+	}
+	let explicit = SummaryAllowance {
+		scope: SummaryScope::Run,
+		limit: 3,
+	};
+	assert!(
+		matches!(worker_store.begin_compaction(&run,token,&next,explicit).await,
+		Err(aidash_application::Error::SummaryExhausted(block)) if block.details.used==3)
+	);
+	worker_store
+		.begin_compaction(&run, token, &next, allowance)
+		.await
+		.unwrap();
 	cleanup(store, &url, &schema).await;
 }
 

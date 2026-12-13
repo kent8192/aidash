@@ -99,6 +99,7 @@
   "declineKindAgent": "this Agent's configuration does not permit",
   "declineKindOtherNode": "a Node's authority or tool list refused",
   "resume": "Resume",
+  "manualRecompaction": "Request manual recompaction",
   "send": "Send",
   "message": "Message",
   "answer": "Answer",

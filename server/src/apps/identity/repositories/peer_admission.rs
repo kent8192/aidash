@@ -1247,6 +1247,7 @@ impl PeerAdmissionRepository for Repository<'_> {
 			RemoteExecutionControl::Pause
 				| RemoteExecutionControl::Resume
 				| RemoteExecutionControl::ResumeGoal { .. }
+				| RemoteExecutionControl::Recompact { .. }
 		) {
 			// A Home pause would overwrite the control source that protects the Safety Stop.
 			require_no_safety_stop(&mut *tx, id, LockType::NoKeyUpdate).await?;
@@ -1258,6 +1259,9 @@ impl PeerAdmissionRepository for Repository<'_> {
 					.await?
 					.ok_or(crate::Error::Forbidden)?;
 				goals::resume(&mut *tx, raw.decode()?, *message_id).await?
+			}
+			RemoteExecutionControl::Recompact { pause_id } => {
+				store.recompact_in(&mut tx, id, *pause_id).await?
 			}
 			_ => store.control_in(&mut tx, id, action.action()).await?,
 		};

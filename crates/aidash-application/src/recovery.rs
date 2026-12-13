@@ -82,6 +82,7 @@ pub enum ExecutionFailure {
 	Semantic(SemanticFailure),
 	/// A typed context-recovery outcome. It pauses the Run; never a transport retry.
 	Context(ContextFailure),
+	SummaryExhausted(aidash_domain::context::recovery::SummaryBlock),
 	/// Every Decider Route was unavailable. The step is retried a bounded
 	/// number of times, then waits out the outage (ADR 0066, ADR 0129).
 	DeciderOutage,
@@ -148,6 +149,7 @@ impl ExecutionFailure {
 		match self {
 			Self::Semantic(reason) => reason.to_string(),
 			Self::Context(reason) => reason.to_string(),
+			Self::SummaryExhausted(_) => ContextFailure::SummaryAllowanceExhausted.to_string(),
 			Self::Authority(failure) => failure.reason(),
 			Self::MediaRoute(message)
 			| Self::PlanAllowance(message)
