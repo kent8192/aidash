@@ -66,13 +66,19 @@ impl Team {
 	}
 
 	/// Read a saved Topology as a team. Every Participant becomes a filled
-	/// seat. A Work Queue `source` is dropped because a Playbook stores the
-	/// declaration only.
+	/// seat. A Work Queue `source` is dropped and page selectors are parameterized
+	/// because a Playbook stores reusable declarations only.
 	pub(super) fn from_topology(topology: &Topology) -> Team {
 		let seats = topology.participants.iter().map(seat).collect();
 		let mut placeholders = topology.clone();
 		for entry in &mut placeholders.load_balancing {
 			entry.source = None;
+			for req in &mut entry.evidence_requirements {
+				use crate::topology::EvidenceRequirement::{IndependentReading, PageImage};
+				if let PageImage { source, .. } | IndependentReading { source, .. } = req {
+					*source = "$input".into();
+				}
+			}
 		}
 		Team {
 			seats,

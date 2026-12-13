@@ -48,6 +48,40 @@ failed check.
 | Independent Reading | The specified Participants submitted their own first readings before seeing one another's.                   |
 | Handoff             | The requested Ask, Return or Pass occurred on the declared route for this item.                              |
 
+Declare `evidence_requirements` on a `load_balancing` entry or a structured
+`queue_enqueue` item. File paths are relative to the item's assigned output
+directory. In a Playbook, use `$input` for the page source. Aidash binds it
+to the item's single input before work starts. A draft keeps the reader
+seats and page selector but removes the concrete filename.
+
+For a queue with two entry readers and a writer, the following checks require
+independent transcriptions and a verified copy of the result.
+
+```json
+{
+  "evidence_requirements": [
+    {
+      "kind": "independent_reading",
+      "source": "$input",
+      "page": 1,
+      "participants": ["left", "right"]
+    },
+    { "kind": "file", "path": "page.txt", "participant": "writer" },
+    { "kind": "read_back", "path": "page.txt", "participant": "writer" },
+    { "kind": "command", "command": "check-page", "participant": "writer" }
+  ]
+}
+```
+
+Each reader calls `file_read` with `representation` set to `page_image` and
+submits `work_return` with the transcription in `content` and the exact
+`{"source":"books/page.pdf","page":1}` selector in `independent_reading`.
+This submission keeps the held work open. After both submissions, the readers
+receive the original work and may compare through their declared routes.
+A `page_image` check names one `participant`, `source` and `page`. A
+`handoff` check names `from`, `to` and the `operation` (`ask`, `work_return`
+or `pass`).
+
 Custom validators are a separate question for [#1224](https://github.com/kent8192/aidash/issues/1224).
 
 ## Who may read the records

@@ -215,6 +215,7 @@ fn item_criteria_override_the_queue_criteria() {
 		source: None,
 		scaling: None,
 		completion_criteria: "queue rule".into(),
+		evidence_requirements: vec![],
 		why: "standard".into(),
 	};
 	let mut item = QueueItemSpec {
@@ -222,6 +223,7 @@ fn item_criteria_override_the_queue_criteria() {
 		instruction: "do".into(),
 		inputs: vec![],
 		completion_criteria: Some("own rule".into()),
+		evidence_requirements: vec![],
 	};
 	// Act / Assert
 	assert_eq!(lb.effective_criteria(&item), "own rule");
@@ -316,6 +318,7 @@ fn review_spec(id: &str) -> QueueItemSpec {
 		instruction: "Check the draft.".into(),
 		inputs: vec![],
 		completion_criteria: None,
+		evidence_requirements: vec![],
 	}
 }
 

@@ -256,6 +256,13 @@ pub enum Change {
 		delivery: Option<Box<PendingNode>>,
 	},
 	/// The batch selected by the queue policy, paired with fresh child Tasks.
+	/// Park or resume this exact Item Task without ending the wave or charging a retry.
+	JudgmentHold {
+		queue: String,
+		item: String,
+		task: Uuid,
+		held: bool,
+	},
 	Taken {
 		queue: String,
 		tasks: BTreeMap<String, Uuid>,

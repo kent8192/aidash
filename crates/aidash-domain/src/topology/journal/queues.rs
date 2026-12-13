@@ -23,6 +23,7 @@ impl State {
 			| QueuePassEnqueued { queue, .. }
 			| QueuePassRecorded { queue, .. }
 			| QueueDelivered { queue, .. }
+			| JudgmentHold { queue, .. }
 			| Taken { queue, .. }
 			| Settled { queue, .. }
 			| Evaluated { queue, .. }
@@ -168,6 +169,27 @@ impl State {
 				}
 				self.last_change_at = Some(now);
 				return Ok(pass.notices);
+			}
+			JudgmentHold {
+				item, task, held, ..
+			} => {
+				if !held && q.state.running_count() >= q.state.scaler.effective_limit() as usize {
+					return Err(Refusal::StaleHolder);
+				}
+				let i = q.state.items.get_mut(item).ok_or(Refusal::UnknownItem)?;
+				if i.child_task_id != Some(*task)
+					|| i.status.is_terminal()
+					|| i.judgment_hold == *held
+					|| (*held && i.status != QueueItemStatus::Running)
+				{
+					return Err(Refusal::StaleHolder);
+				}
+				i.judgment_hold = *held;
+				i.status = if *held {
+					QueueItemStatus::Pending
+				} else {
+					QueueItemStatus::Running
+				};
 			}
 			Taken {
 				tasks,

@@ -120,6 +120,7 @@ fn enqueue(first: usize, count: usize) -> Change {
 				instruction: "review".into(),
 				inputs: vec![],
 				completion_criteria: None,
+				evidence_requirements: vec![],
 			})
 			.collect(),
 	}
@@ -437,6 +438,7 @@ fn queue_attempt(s: &mut State, events: &mut Vec<Event>, i: usize) -> Change {
 				instruction: format!("draft {i}"),
 				inputs: vec![],
 				completion_criteria: None,
+				evidence_requirements: vec![],
 			},
 			source,
 		},
