@@ -264,7 +264,11 @@ pub(crate) async fn handle(
 				}
 				let payload = json!({"delivery_ref":id,"expected_version":cmd.args.expected_version,
                     "decision":cmd.args.decision,"reason":cmd.args.reason,"explanation":cmd.args.explanation});
-				let value = deliveries::apply_decision(access, f, &mut state, &payload).await?;
+				let mut mapped = crate::authorization::peer::access(f, admitted).await?;
+				let outcome =
+					deliveries::apply_decision(access, Some(&mut mapped), f, &mut state, &payload)
+						.await;
+				let value = mapped.finish(outcome).await?;
 				state.persist_in(&mut **access.tx, card).await?;
 				persist_replay(
 					access,

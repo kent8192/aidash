@@ -5764,7 +5764,7 @@ async fn prepare_node_deliveries(
 			agent.as_ref(),
 		)
 		.await?;
-		deliveries::node_task(&mut state.runtime, &key, task.id, false);
+		deliveries::reserve_node(&mut state.runtime, &key, task.id);
 		state
 			.change(
 				&mut **access.tx,
@@ -5834,7 +5834,7 @@ async fn dispatch_node(
 				state.runtime.pending_nodes.get(&key)
 			&& *id == task
 		{
-			deliveries::node_task(&mut state.runtime, &key, task, true);
+			deliveries::acknowledge_node(&mut state.runtime, &key, task);
 			state.persist_in(&mut **access.tx, card).await?;
 			state
 				.change(

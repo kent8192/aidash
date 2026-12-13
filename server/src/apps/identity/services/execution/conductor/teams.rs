@@ -1284,6 +1284,8 @@ async fn deliver(
 				.transpose()?;
 			let request = format!("team-node:{}:{key}:{i}", sender.id);
 			work_queues::deliveries::bind_node(&mut state.runtime, who, &request, None);
+			let references = work_queues::deliveries::node_references(&state.runtime, &request);
+			let joins_queue = !references.is_empty();
 			let (task, model) = nodes::handoff(
 				access,
 				f,
@@ -1295,12 +1297,12 @@ async fn deliver(
 				who,
 				state.revision,
 				node_inputs,
-				work_queues::deliveries::node_references(&state.runtime, &request),
+				references,
 				state.cause_at(route_sequence),
 				agent.as_ref(),
 			)
 			.await?;
-			work_queues::deliveries::node_task(&mut state.runtime, &request, task.id, false);
+			work_queues::deliveries::reserve_node(&mut state.runtime, &request, task.id);
 			state
 				.change(
 					&mut **access.tx,
@@ -1312,7 +1314,11 @@ async fn deliver(
 					format!("node-bound:{}", task.id),
 				)
 				.await?;
-			dispatch.push(json!({"task_id":task.id,"node":target,"model":model,"agent":agent.unwrap_or_else(nodes::executor)}));
+			let mut outgoing = json!({"task_id":task.id,"node":target,"model":model,"agent":agent.unwrap_or_else(nodes::executor)});
+			if joins_queue {
+				outgoing["queue_join"] = json!([root.thread_id, request]);
+			}
+			dispatch.push(outgoing);
 			continue;
 		}
 		let linked_exchange = exchange.and_then(|exchange| {

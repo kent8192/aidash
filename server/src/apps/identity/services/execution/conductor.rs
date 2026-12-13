@@ -1137,6 +1137,14 @@ impl WorkerAuthority {
 				*lease = fresh;
 				result?;
 			}
+			if let Some(join) = dispatch.get("queue_join")
+				&& !failed_dispatches
+					.iter()
+					.any(|failed| failed["task_id"] == dispatch["task_id"])
+			{
+				let (card, key): (Uuid, String) = serde_json::from_value(join.clone())?;
+				work_queues::deliveries::acknowledge_join(&lease, card, &key, child).await?;
+			}
 		}
 		if !failed_dispatches.is_empty() {
 			output["dispatch_failures"] = json!(failed_dispatches);

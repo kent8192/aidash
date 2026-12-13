@@ -134,6 +134,37 @@ impl Delivery {
 		}
 	}
 
+	/// An outgoing handoff binds a Task before the host contacts the peer.
+	pub fn reserve_node(&mut self, key: &str, id: Uuid) {
+		if let Destination::Node {
+			key: reserved,
+			task,
+			..
+		} = &mut self.destination
+			&& reserved == key
+			&& task.is_none()
+		{
+			*task = Some(id);
+		}
+	}
+
+	/// A retry must never acknowledge a replacement handoff or claim a vacant one.
+	pub fn acknowledge_node(&mut self, key: &str, id: Uuid) -> bool {
+		if let Destination::Node {
+			key: reserved,
+			task: Some(task),
+			delivered,
+		} = &mut self.destination
+			&& reserved == key
+			&& *task == id
+			&& !*delivered
+		{
+			*delivered = true;
+			return true;
+		}
+		false
+	}
+
 	pub fn delivered(&self) -> bool {
 		!matches!(
 			self.destination,

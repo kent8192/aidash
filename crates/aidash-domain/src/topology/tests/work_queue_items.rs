@@ -1073,3 +1073,26 @@ fn grouped_results_keep_separate_references_without_trusting_quoted_addresses() 
 	assert_ne!(refs[0], refs[1]);
 	assert_eq!(parent.take_released_results("collector"), refs);
 }
+
+#[test]
+fn a_node_delivery_is_acknowledged_only_for_the_reserved_task_and_key() {
+	use crate::topology::work_queue::delivery::{Delivery, Destination};
+	let task = uuid::Uuid::new_v4();
+	let other = uuid::Uuid::new_v4();
+	let mut d = Delivery::new("collector".into(), Some(BTreeSet::new()));
+	d.destination = Destination::Node {
+		key: "joined".into(),
+		task: None,
+		delivered: false,
+	};
+	assert!(!d.acknowledge_node("joined", task));
+	d.reserve_node("unrelated", other);
+	d.reserve_node("joined", task);
+	d.reserve_node("joined", other);
+	assert!(!d.acknowledge_node("unrelated", task));
+	assert!(!d.acknowledge_node("joined", other));
+	assert!(!d.delivered());
+	assert!(d.acknowledge_node("joined", task));
+	assert!(!d.acknowledge_node("joined", task));
+	assert!(d.delivered());
+}

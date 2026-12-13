@@ -70,25 +70,54 @@ pub(crate) fn bind_node(runtime: &mut teams::Runtime, who: &str, key: &str, task
 	);
 }
 
-pub(crate) fn node_task(runtime: &mut teams::Runtime, key: &str, id: Uuid, ack: bool) {
-	for delivery in runtime
+fn results_mut(runtime: &mut teams::Runtime) -> impl Iterator<Item = &mut Delivery> {
+	runtime
 		.queues
 		.values_mut()
 		.flat_map(|q| q.executions.values_mut())
 		.flat_map(|e| e.deliveries.values_mut())
-	{
-		if let Destination::Node {
-			key: original,
-			task,
-			delivered,
-		} = &mut delivery.destination
-			&& original == key
-			&& task.is_none_or(|t| t == id)
-		{
-			*task = Some(id);
-			*delivered |= ack;
-		}
+}
+
+pub(crate) fn reserve_node(runtime: &mut teams::Runtime, key: &str, task: Uuid) {
+	for d in results_mut(runtime) {
+		d.reserve_node(key, task);
 	}
+}
+
+pub(super) fn acknowledge_node(runtime: &mut teams::Runtime, key: &str, task: Uuid) -> bool {
+	let mut changed = false;
+	for d in results_mut(runtime) {
+		changed |= d.acknowledge_node(key, task);
+	}
+	changed
+}
+
+/// A normal team Pass can complete a join that also releases queue results.
+/// The peer call released the lease. Reload before acknowledging those results.
+pub(crate) async fn acknowledge_join(
+	lease: &Access,
+	card: Uuid,
+	key: &str,
+	task: Uuid,
+) -> Result<()> {
+	use crate::apps::execution::models::subnode_journal::batch;
+	batch::retry!(async {
+		let mut access = Access::under_lease(lease).await?;
+		batch::begin(&mut **access.tx).await?;
+		let result = async {
+			if teams::root_is_open(&mut access, card).await?
+				&& let Some(mut state) = super::super::saved(&mut access, card).await?
+				&& acknowledge_node(&mut state.runtime, key, task)
+			{
+				state.persist_in(&mut **access.tx, card).await?;
+			}
+			Ok(())
+		}
+		.await;
+		let result = batch::finish(&mut **access.tx, result).await;
+		access.finish(result).await
+	})
+	.await
 }
 
 fn reference(input: &Value) -> Result<Uuid> {
@@ -360,11 +389,12 @@ pub(crate) async fn decide(
 	input: &Value,
 ) -> Result<Value> {
 	authorize(state, run, who, input)?;
-	apply_decision(access, f, state, input).await
+	apply_decision(access, None, f, state, input).await
 }
 
 pub(crate) async fn apply_decision(
 	access: &mut Access,
+	mapped: Option<&mut Access>,
 	f: &Federation,
 	state: &mut Saved,
 	input: &Value,
@@ -385,7 +415,11 @@ pub(crate) async fn apply_decision(
 	let requires_proof =
 		required.is_some_and(|r| r.require_evidence) && updated.state() == DecisionState::Accepted;
 	if updated.waiting_for_evidence || requires_proof {
-		let status = evidence(access, q, item, d).await?.status;
+		let status = match mapped {
+			Some(peer) => remote_evidence(access, peer, q, item, d).await?,
+			None => evidence(access, q, item, d).await?,
+		}
+		.status;
 		updated.verified_at_acceptance = requires_proof && status == EvidenceStatus::Verified;
 		updated.waiting_for_evidence = status == EvidenceStatus::Unverifiable;
 	}
@@ -695,6 +729,21 @@ pub(crate) async fn remote_state(
 	Ok((card, state))
 }
 
+/// Apply the same two live checks when verifying a Goal as when returning a receipt.
+async fn remote_evidence(
+	home: &mut Access,
+	mapped: &mut Access,
+	q: &WorkQueueRuntime,
+	item: &str,
+	d: &Delivery,
+) -> Result<Evidence> {
+	let check = evidence(home, q, item, d).await?;
+	if check.status == EvidenceStatus::Unverifiable {
+		return Ok(check);
+	}
+	evidence(mapped, q, item, d).await
+}
+
 pub(crate) async fn remote_read(
 	home: &mut Access,
 	mapped: &mut Access,
@@ -703,12 +752,7 @@ pub(crate) async fn remote_read(
 ) -> Result<Value> {
 	let (queue, item, d) = locate(&state.runtime, id).ok_or(Error::Forbidden)?;
 	let q = &state.runtime.queues[queue];
-	let check = evidence(home, q, item, d).await?;
-	let result = if check.status == EvidenceStatus::Unverifiable {
-		check
-	} else {
-		evidence(mapped, q, item, d).await?
-	};
+	let result = remote_evidence(home, mapped, q, item, d).await?;
 	Ok(response(id, q, item, d, result))
 }
 
