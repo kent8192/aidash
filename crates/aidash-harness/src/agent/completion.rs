@@ -276,7 +276,9 @@ pub(super) fn judge_request(
 		if let ModelContext::Native(native) = &mut transcript {
 			native.history.drain(..omitted.min(native.history.len()));
 			if !attachments {
-				omitted_attachments = native.attachments.len();
+				// Both revisions may omit the Run Message Summary as a last resort.
+				omitted_attachments = native.attachments.len()
+					+ usize::from(native.run_message_summary.take().is_some());
 				native.attachments.clear();
 			}
 		}

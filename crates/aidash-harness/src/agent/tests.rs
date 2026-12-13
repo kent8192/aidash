@@ -741,6 +741,7 @@ impl ExecutionStore for Backend {
 	async fn calibration_samples(
 		&self,
 		upstream_model: &str,
+		_projection: aidash_domain::projection::ProjectionVersion,
 	) -> Result<Vec<aidash_domain::provider::estimate::CalibrationSample>> {
 		assert_eq!(
 			self.entry("model").config["model_id"].as_str(),
@@ -4598,12 +4599,18 @@ async fn cancellation_mid_stream_interrupts_without_settling_or_tool_state(fixtu
 }
 
 #[rstest]
+#[case::original(ProjectionVersion::Native)]
+#[case::new_run(ProjectionVersion::NativeV4)]
 #[tokio::test(start_paused = true)]
-async fn new_input_mid_stream_discards_the_attempt_and_replans_with_it(fixture: Fixture) {
+async fn new_input_mid_stream_discards_the_attempt_and_replans_with_it(
+	fixture: Fixture,
+	#[case] revision: ProjectionVersion,
+) {
 	// Arrange
 	let metrics = Metrics::default();
 	let _recorder = metrics::set_default_local_recorder(&metrics);
 	let mut fixture = thinking(fixture);
+	fixture.run.context.native_revision = revision;
 	fixture.backend.script(vec![
 		Step::Offer(InferenceProgress::ToolCall {
 			index: 0,
@@ -5036,7 +5043,41 @@ async fn subnode_results_reach_the_model_inside_a_data_envelope(mut fixture: Fix
 
 #[rstest]
 #[tokio::test]
-async fn summarized_subnode_results_remain_data_references(mut fixture: Fixture) {
+async fn a_tail_summary_cannot_satisfy_a_required_human_read(mut fixture: Fixture) {
+	run_message_catch_up(&mut fixture);
+	fixture.run.context.native_revision = ProjectionVersion::NativeV4;
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+	advance_sources(&mut fixture).await.unwrap();
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(
+		fixture.backend.events().last().unwrap(),
+		"execution.message_read_required"
+	);
+	assert_eq!(fixture.run.context.run_message_summary_seq, 1);
+	assert_eq!(
+		fixture.run.context.run_message_summary,
+		"The user wants a release checklist."
+	);
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	let body = requests[0].input_body();
+	assert!(body.to_string().contains("only input 2 is later"));
+	assert_eq!(
+		fixture.backend.0.usage.lock().unwrap()[0]
+			.0
+			.projection_version,
+		4
+	);
+}
+
+#[rstest]
+#[case::original(ProjectionVersion::Native)]
+#[case::new_run(ProjectionVersion::NativeV4)]
+#[tokio::test]
+async fn summarized_subnode_results_remain_data_references(
+	mut fixture: Fixture,
+	#[case] revision: ProjectionVersion,
+) {
+	fixture.run.context.native_revision = revision;
 	run_message_catch_up(&mut fixture);
 	let backend = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	let input = backend.inputs.get_mut().unwrap().first_mut().unwrap();
@@ -5059,10 +5100,27 @@ async fn summarized_subnode_results_remain_data_references(mut fixture: Fixture)
 				.contains("Also include the rollback steps.")
 		);
 	}
-	fixture.run.context.run_message_summary_seq = 2;
-	fixture.run.state = RunState::Thinking(ThinkingState::default());
 	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(
+		fixture.backend.events().last().unwrap(),
+		"execution.message_summarized"
+	);
+	assert_eq!(fixture.run.context.run_message_summary_seq, 2);
+	fixture.run.context =
+		serde_json::from_value(serde_json::to_value(&fixture.run.context).unwrap()).unwrap();
+	advance_sources(&mut fixture).await.unwrap();
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.phase(), RunPhase::Completed);
+	assert_eq!(
+		fixture.backend.0.task.lock().unwrap().status,
+		TaskStatus::Completed
+	);
 	let requests = fixture.backend.0.requests.lock().unwrap();
+	let next = requests.last().unwrap();
+	assert_eq!(next.context.projection_version(), revision);
+	let body = next.input_body().to_string();
+	assert!(body.contains("Completed task"));
+	assert!(!body.contains("The user wants a release checklist."));
 	let state = step_state(requests.last().unwrap());
 	assert_eq!(state["subnode_results"]["items"][0]["trust"], "data");
 	assert_eq!(

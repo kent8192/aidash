@@ -124,6 +124,8 @@ fn a_long_transcript_is_cut_from_the_oldest_messages_to_fit_the_judge() {
 		items: vec![json!(format!("turn {index} {}", "x".repeat(4_000)))],
 	};
 	let transcript = ModelContext::Native(NativeContext {
+		revision: Default::default(),
+		run_message_summary: None,
 		standalone: false,
 		attachments: Vec::new(),
 		history: (0..200).map(message).collect(),

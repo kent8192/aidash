@@ -1723,7 +1723,7 @@ impl<'a> Executor<'a> {
 					None if !run.context.estimate.demoted =>
 					{
 						let samples = store
-							.calibration_samples(&model_cfg.model_id)
+							.calibration_samples(&model_cfg.model_id, run.context.native_revision)
 							.await?;
 						let snapshot = EstimateSnapshot::choose(
 							run.step,
@@ -2494,13 +2494,13 @@ impl<'a> Executor<'a> {
 							response_epoch: response_epoch(run.revision, run.step),
 							model_id: agent.model.id.clone(),
 							model_version: agent.model.version.clone(),
-							projection_version: ProjectionVersion::Native.number(),
+							projection_version: request.context.projection_version().number(),
 							harness_contract: agent.harness_contract.number(),
 							upstream_model: model_cfg.model_id.clone(),
 							purpose: UsagePurpose::Main,
 							model_call: None,
 							requested_route: model_cfg.provider_route.as_ref().map(|route| route.tag.clone()),
-							shadow_estimates: diagnostic_estimates(&request, &model_cfg, ProjectionVersion::Native, run.step),
+							shadow_estimates: diagnostic_estimates(&request, &model_cfg, request.context.projection_version(), run.step),
 							estimate: request_estimate.clone(),
 							// Media allowances and provider-internal tool turns do not measure
 							// the tokenization of our initial text request.
@@ -5090,7 +5090,7 @@ fn continuation_dependencies(
 			.find(|input| input.seq == seq)
 			.and_then(|input| input.message_id)
 	};
-	// The run-message summary attachment holds every input it folded.
+	// The Run Message Summary depends on every input it folded.
 	for input in inputs
 		.iter()
 		.filter(|input| input.seq <= context.run_message_summary_seq)
