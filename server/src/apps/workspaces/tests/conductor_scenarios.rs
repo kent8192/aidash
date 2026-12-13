@@ -3033,11 +3033,18 @@ async fn graph_edit_is_a_request_and_history_starts_before_the_team(
 			.count(),
 		1
 	);
-	let (status, _)=common::post(&scenario.app,&scenario.token,&path,json!({
-        "expected_revision":0,"document":document(),"changes":[{"path":"/entry_points","before":null,"after":["worker"]}],
-        "reason":"One reviewer is enough.","summary":"Try one reviewer."
-    })).await;
-	assert_eq!(status, 200);
+	let (status, second) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&path,
+		json!({
+			"expected_revision":0,"document":document(),
+			"changes":[{"path":"/entry_points","before":null,"after":["worker"]}],
+			"reason":"One reviewer is enough.","summary":"Try one reviewer."
+		}),
+	)
+	.await;
+	assert_eq!(status, 200, "{second}");
 	let mut ids = std::collections::BTreeSet::new();
 	let mut cursor = None;
 	let mut requests = 0;

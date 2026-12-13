@@ -617,7 +617,12 @@ fn the_first_playbook_conductor_keeps_its_node_only_topology_schemas() {
 			assert_eq!(binding["target"]["version"], expected);
 			let entry = &declarations[&format!("{id}@{expected}")];
 			assert!(builtin_reference(&EntityRef::from(entry)));
-			let description = &entry.description["en"];
+			let description = if name == "topology_apply" && version == conductor::VERSION {
+				assert!(entry.description["en"].contains("topology_check ($defs.Topology)"));
+				&declarations["aidash.topology_check@1.3.0"].description["en"]
+			} else {
+				&entry.description["en"]
+			};
 			let offset = description.find("{\"$").expect("an embedded JSON Schema");
 			let schema: serde_json::Value = serde_json::from_str(&description[offset..]).unwrap();
 			let seats = schema["$defs"]["TopologyParticipant"]["anyOf"]
@@ -1667,6 +1672,34 @@ fn only_the_delivery_conductor_binds_queue_wave_read() {
 			.unwrap()
 			.iter()
 			.all(|binding| binding["target"]["id"] != "aidash.queue_wave_read")
+	);
+}
+
+#[test]
+fn migration_keeps_the_prior_conductors_input_room_for_graph_edits() {
+	let validation = DefinitionValidation::new(Arc::new(Contracts));
+	let pinned: BTreeMap<_, _> = pinned_declarations(&validation, NODE)
+		.unwrap()
+		.map(|entry| (format!("{}@{}", entry.id, entry.version), entry))
+		.collect();
+	let bytes = |version: &str, tools: &str| {
+		let guide = &pinned[&format!("{}@{version}", conductor::GUIDE)];
+		let instructions = guide.config["instructions"].as_str().unwrap();
+		instructions.len()
+			+ ["topology_check", "topology_apply"]
+				.into_iter()
+				.map(|name| {
+					let entry = &pinned[&format!("aidash.{name}@{tools}")];
+					let spec = crate::tools::plugin_specification(entry, name);
+					aidash_domain::exposure::tool_bytes(&spec).unwrap()
+				})
+				.sum::<usize>()
+	};
+	let prior = bytes(conductor::ASK_VERIFICATION_VERSION, "1.2.0");
+	let current = bytes(conductor::VERSION, "1.3.0");
+	assert!(
+		current <= prior,
+		"Guide and tools grew from {prior} to {current} bytes"
 	);
 }
 
