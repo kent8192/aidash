@@ -467,17 +467,27 @@ fn mark_redelivered_on_item(exec: &mut ItemExecution, req: &OpenRequest, run_id:
 	mutated
 }
 
-/// Evaluates whether a restarted live Run should receive an idempotent redelivery of `req`.
-fn should_redeliver_to_live_run(
+#[derive(Debug, PartialEq, Eq)]
+enum Redelivery {
+	Skip,
+	Retry,
+	CheckPriorLedger,
+}
+
+/// Consult older Runs only when the Journal has no unresolved end event.
+fn redelivery_for_run(
 	history: &[QueueEvent],
 	request_id: &str,
-	run_received_request: bool,
-	other_run_received_request: bool,
-) -> bool {
-	if run_received_request {
-		return false;
+	run_id: Uuid,
+	received: bool,
+) -> Redelivery {
+	if received || has_redelivery_refusal(history, request_id, run_id).is_some() {
+		Redelivery::Skip
+	} else if has_unresolved_ended_event(history, request_id) {
+		Redelivery::Retry
+	} else {
+		Redelivery::CheckPriorLedger
 	}
-	has_unresolved_ended_event(history, request_id) || other_run_received_request
 }
 
 /// Collects per-request recovery records from a Card's queues given pre-inspected seat liveness.
@@ -1250,30 +1260,21 @@ async fn recheck_inner(
 
 	for (queue_name, item_id, req, link, target_task_id, new_run_id) in live_candidates {
 		let key = redeliver_key(&queue_name, &item_id, &req.request_id, new_run_id);
-		if run_received_request(&mut **access.tx, new_run_id, &key, &req.request_id).await? {
-			continue;
-		}
-		let unresolved_ended = state
+		let received =
+			run_received_request(&mut **access.tx, new_run_id, &key, &req.request_id).await?;
+		let Some(exec) = state
 			.runtime
 			.queues
 			.get(&queue_name)
 			.and_then(|q| q.executions.get(&item_id))
-			.is_some_and(|exec| {
-				has_unresolved_ended_event(&exec.history, &req.request_id)
-					&& has_redelivery_refusal(&exec.history, &req.request_id, new_run_id).is_none()
-			});
-		let already_refused = state
-			.runtime
-			.queues
-			.get(&queue_name)
-			.and_then(|q| q.executions.get(&item_id))
-			.is_some_and(|exec| {
-				has_redelivery_refusal(&exec.history, &req.request_id, new_run_id).is_some()
-			});
-		if already_refused {
+		else {
+			continue;
+		};
+		let action = redelivery_for_run(&exec.history, &req.request_id, new_run_id, received);
+		if action == Redelivery::Skip {
 			continue;
 		}
-		if !unresolved_ended
+		if action == Redelivery::CheckPriorLedger
 			&& !other_run_received_request(
 				&mut **access.tx,
 				new_run_id,
@@ -1813,18 +1814,17 @@ mod tests {
 		assert!(run_is_terminal("THINKING", "CANCELLED"));
 
 		let card = Uuid::new_v4();
+		let run_id = Uuid::new_v4();
 		let live = SeatLiveness::Live {
 			task_id: Uuid::new_v4(),
-			run_id: Uuid::new_v4(),
+			run_id,
 		};
 		let mut exec = sample_exec("page-1", "reader", Uuid::new_v4(), "ocr-expert", "req-1");
 		// Same live Run already holds the original request in its ledger -> no redelivery.
-		assert!(!should_redeliver_to_live_run(
-			&exec.history,
-			"req-1",
-			true,
-			false
-		));
+		assert_eq!(
+			redelivery_for_run(&exec.history, "req-1", run_id, true),
+			Redelivery::Skip
+		);
 
 		let mut runtime = teams::Runtime::default();
 		runtime.queues.insert(
@@ -1868,27 +1868,21 @@ mod tests {
 		assert!(wake_1.is_some());
 
 		// 2. Authorized restart creates run_2 which has not yet received req-2.
-		assert!(should_redeliver_to_live_run(
-			&exec.history,
-			"req-2",
-			false,
-			true
-		));
+		assert_eq!(
+			redelivery_for_run(&exec.history, "req-2", run_2, false),
+			Redelivery::Retry
+		);
 		assert!(mark_redelivered_on_item(&mut exec, &req, run_2));
 		// Once redelivered to run_2, subsequent passes are strictly no-op.
 		assert!(!mark_redelivered_on_item(&mut exec, &req, run_2));
-		assert!(!should_redeliver_to_live_run(
-			&exec.history,
-			"req-2",
-			true,
-			true
-		));
-		assert!(!should_redeliver_to_live_run(
-			&exec.history,
-			"req-2",
-			false,
-			false
-		));
+		assert_eq!(
+			redelivery_for_run(&exec.history, "req-2", run_2, true),
+			Redelivery::Skip
+		);
+		assert_eq!(
+			redelivery_for_run(&exec.history, "req-2", run_2, false),
+			Redelivery::CheckPriorLedger
+		);
 
 		// 3. Restarted run_2 also ends before answering -> surfaces new ended run_2.
 		let ended_2 = SeatLiveness::Ended {
@@ -1928,6 +1922,14 @@ mod tests {
 		);
 		assert!(changed);
 		assert!(wake.is_some());
+		assert_eq!(
+			redelivery_for_run(&exec.history, "req-2", run_2, false),
+			Redelivery::Skip
+		);
+		assert_eq!(
+			redelivery_for_run(&exec.history, "req-2", Uuid::new_v4(), false),
+			Redelivery::CheckPriorLedger
+		);
 		// Repeating on the next tick is idempotent.
 		let (changed_2, wake_2) = apply_redelivery_refusal_to_item(
 			card,
