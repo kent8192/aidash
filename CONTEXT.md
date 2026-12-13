@@ -780,15 +780,19 @@ The append-only, sequence-numbered record of every context event in a Run. It is
 _Avoid_: History log, transcript
 
 **Context Projection**:
-The lossy view of the Context Journal that a Run sends to its model: Offloaded Results in place of their content, an optional Execution Summary, and the verbatim recent tail. Message coverage, read dependencies and pending execution state never derive from it.
+The view of the Context Journal a Run sends to its model. It can include recent Model Turns, Offloaded Results, an Execution Summary and references to earlier states and evidence, while message coverage, read dependencies and pending execution state remain independent of it.
 _Avoid_: Context (unqualified), saved context, prompt history
 
 **Context Policy**:
 The versioned rule, fixed with a Run's Binding snapshot, that decides how an oversized Context Projection is reduced: first by Offloaded Results, then by the Summary Stage, and the Run pauses only when neither makes the request fit. No model decides what is kept.
 _Avoid_: Compaction settings, compactor config
 
+**Registered Context Window**:
+The context window selected for a model version in the Registry. A Run's Binding snapshot fixes that choice even when the provider offers a larger window.
+_Avoid_: Compaction Threshold, provider maximum
+
 **Compaction Threshold**:
-The Request Estimate above which a Run reduces its Context Projection. The estimate includes Reply Room, and the threshold can rise to fit required request content within the model's context window.
+The limit on the Request Estimate, including Reply Room, above which a Run reduces its Context Projection for ordinary inference. The selected threshold can equal the Registered Context Window or be lower.
 _Avoid_: Model context window, provider token count
 
 **Reply Room**:
@@ -797,6 +801,14 @@ The part of the context window compaction keeps free for the model’s reply. It
 **Summary Stage**:
 The pipeline step that folds older Context Journal events into the Execution Summary with the Agent's own model, once Offloaded Results are not enough. Goal, people's words and tool outcomes are copied from the Context Journal rather than written by the model; an item without support is dropped, and an item of the previous summary is never dropped.
 _Avoid_: Summarization fallback, auto-summary
+
+**Summary Allowance**:
+The number of automatic Summary Stage calls available until the Run's next accepted ordinary inference. An explicit allowance covers all Summary Stage attempts over the Run's lifetime.
+_Avoid_: Summary Budget, token limit
+
+**Manual Recompaction**:
+A person's authorization for one additional Summary Stage dispatch on a specific Run paused after exhausting its default Summary Allowance.
+_Avoid_: Resume, allowance reset
 
 **Execution Summary**:
 The bounded, structured summary in a Context Projection. It records intent, constraints, decisions, unresolved work and references, the exact journal range it covers and that range's source dependencies.
