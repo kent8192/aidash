@@ -4654,15 +4654,23 @@ mod intake_fixtures {
 	}
 
 	pub(super) async fn set_task_parent(c: &CoreFixture, task: Uuid, parent: Uuid) {
+		let pool = c.f.store.pool.fixture_driver();
+		let parent_thread_sql = Query::select()
+			.column(Alias::new("thread_id"))
+			.from(Alias::new("tasks"))
+			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(parent)))
+			.to_string(PostgresQueryBuilder);
+		let parent_thread: Uuid = sqlx::query_scalar(&parent_thread_sql)
+			.fetch_one(pool)
+			.await
+			.unwrap();
 		let sql = Query::update()
 			.table(Alias::new("tasks"))
+			.value(Alias::new("thread_id"), parent_thread)
 			.value(Alias::new("parent_id"), parent)
 			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(task)))
 			.to_string(PostgresQueryBuilder);
-		sqlx::query(&sql)
-			.execute(c.f.store.pool.fixture_driver())
-			.await
-			.unwrap();
+		sqlx::query(&sql).execute(pool).await.unwrap();
 	}
 
 	pub(super) async fn detach_task_to_thread(c: &CoreFixture, task: Uuid, thread: Uuid) {
@@ -6049,6 +6057,7 @@ async fn revoking_node_read_blocks_topic_delivery_and_redelivery_without_leaking
 	// Plan observations watching for {"secret": "top-secret-value"} while Root Task runs:
 	// one for the `all` trigger and one for a `skip` trigger whose skipped row has a hidden payload.
 	let watcher_run = intake_fixtures::admit_new_run(&c).await;
+	intake_fixtures::set_task_status(&c, watcher_run.task_id, "RUNNING").await;
 	let wait_id = Uuid::now_v7();
 	let wait_id_skip = Uuid::now_v7();
 	for (wid, tid) in [(wait_id, topic_trig_id), (wait_id_skip, skip_trig_id)] {
