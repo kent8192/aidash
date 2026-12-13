@@ -20,6 +20,20 @@ use reinhardt::query::{
 };
 use serde_json::Value;
 use uuid::Uuid;
+
+// Native interactions and regular visibility checks use the same projection.
+// The human request's own Run still goes through the strict execution reader.
+async fn source_run_metadata(
+	access: &mut super::Access,
+	id: Uuid,
+	thread: Uuid,
+) -> Result<Option<RunMetadata>> {
+	aidash_server::database::query_as(&source_run_query(id, thread).to_string(PostgresQueryBuilder))
+		.fetch_optional(&mut **access.tx)
+		.await
+		.map_err(Into::into)
+}
+
 // Provenance revisits the same Runs many times. Only the metadata is
 // needed here, even for a Run with a large history (#404, #1603).
 fn source_run_query(id: Uuid, thread: Uuid) -> reinhardt::query::SelectStatement {
@@ -425,12 +439,7 @@ impl ReadProvenanceScope for Reads<'_> {
 		}
 	}
 	async fn source_run(&mut self, id: Uuid, thread: Uuid) -> Result<Option<RunMetadata>> {
-		aidash_server::database::query_as(
-			&source_run_query(id, thread).to_string(PostgresQueryBuilder),
-		)
-		.fetch_optional(&mut **self.access.tx)
-		.await
-		.map_err(Into::into)
+		source_run_metadata(self.access, id, thread).await
 	}
 	async fn source_conversation(
 		&mut self,
@@ -676,10 +685,7 @@ impl ReadProvenanceScope for NativeReads<'_> {
 		}
 	}
 	async fn source_run(&mut self, id: Uuid, thread: Uuid) -> Result<Option<RunMetadata>> {
-		crate::apps::execution::models::Run::read_in(self.access.tx.as_mut(), id, Some(thread))
-			.await
-			.map(|run| run.map(|run| run.metadata()))
-			.map_err(Into::into)
+		source_run_metadata(self.access, id, thread).await
 	}
 	async fn source_conversation(
 		&mut self,
