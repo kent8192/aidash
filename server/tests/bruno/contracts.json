@@ -69680,6 +69680,22 @@
                   }
                 ]
               },
+              "migration_mode": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TopologyMigrationMode"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "migrations": {
+                "items": {
+                  "$ref": "#/components/schemas/ThreadTopologyMigration"
+                },
+                "type": "array"
+              },
               "participants": {
                 "items": {
                   "$ref": "#/components/schemas/CardParticipantActivity"
@@ -69732,6 +69748,12 @@
                     "type": "null"
                   }
                 ]
+              },
+              "work_pieces": {
+                "items": {
+                  "$ref": "#/components/schemas/TopologyWorkPiece"
+                },
+                "type": "array"
               },
               "work_queues": {
                 "items": {
@@ -69818,6 +69840,93 @@
             "enum": ["awake", "asleep", "waiting_on_person", "failed"],
             "type": "string"
           },
+          "ThreadTopologyMigration": {
+            "properties": {
+              "from_revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "id": {
+                "type": "string"
+              },
+              "mappings": {
+                "default": [],
+                "items": {
+                  "$ref": "#/components/schemas/ThreadTopologyMigrationMapping"
+                },
+                "type": "array"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              },
+              "to_revision": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "id",
+              "reason",
+              "from_revision",
+              "to_revision",
+              "mappings",
+              "status"
+            ],
+            "type": "object"
+          },
+          "ThreadTopologyMigrationDestination": {
+            "properties": {
+              "holder": {
+                "type": "string"
+              },
+              "units": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["holder"],
+            "type": "object"
+          },
+          "ThreadTopologyMigrationMapping": {
+            "properties": {
+              "destinations": {
+                "default": [],
+                "items": {
+                  "$ref": "#/components/schemas/ThreadTopologyMigrationDestination"
+                },
+                "type": "array"
+              },
+              "overlap_reason": {
+                "type": ["string", "null"]
+              },
+              "retire_reason": {
+                "type": ["string", "null"]
+              },
+              "select_holder": {
+                "type": ["string", "null"]
+              },
+              "sources": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "units": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["sources", "destinations"],
+            "type": "object"
+          },
           "ThreadTopologyRevision": {
             "properties": {
               "document": {
@@ -69878,6 +69987,10 @@
               "why_entry_exit"
             ],
             "type": "object"
+          },
+          "TopologyMigrationMode": {
+            "enum": ["automatic", "approval_required", "fixed"],
+            "type": "string"
           },
           "TopologyParticipant": {
             "anyOf": [
@@ -70033,6 +70146,18 @@
               }
             },
             "required": ["id", "participants", "writers", "ask", "pass", "why"],
+            "type": "object"
+          },
+          "TopologyWorkPiece": {
+            "properties": {
+              "holder": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "holder"],
             "type": "object"
           },
           "Verdict": {
@@ -71151,6 +71276,22 @@
                   }
                 ]
               },
+              "migration_mode": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TopologyMigrationMode"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "migrations": {
+                "items": {
+                  "$ref": "#/components/schemas/ThreadTopologyMigration"
+                },
+                "type": "array"
+              },
               "participants": {
                 "items": {
                   "$ref": "#/components/schemas/CardParticipantActivity"
@@ -71203,6 +71344,12 @@
                     "type": "null"
                   }
                 ]
+              },
+              "work_pieces": {
+                "items": {
+                  "$ref": "#/components/schemas/TopologyWorkPiece"
+                },
+                "type": "array"
               },
               "work_queues": {
                 "items": {
@@ -71289,6 +71436,93 @@
             "enum": ["awake", "asleep", "waiting_on_person", "failed"],
             "type": "string"
           },
+          "ThreadTopologyMigration": {
+            "properties": {
+              "from_revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "id": {
+                "type": "string"
+              },
+              "mappings": {
+                "default": [],
+                "items": {
+                  "$ref": "#/components/schemas/ThreadTopologyMigrationMapping"
+                },
+                "type": "array"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              },
+              "to_revision": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "id",
+              "reason",
+              "from_revision",
+              "to_revision",
+              "mappings",
+              "status"
+            ],
+            "type": "object"
+          },
+          "ThreadTopologyMigrationDestination": {
+            "properties": {
+              "holder": {
+                "type": "string"
+              },
+              "units": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["holder"],
+            "type": "object"
+          },
+          "ThreadTopologyMigrationMapping": {
+            "properties": {
+              "destinations": {
+                "default": [],
+                "items": {
+                  "$ref": "#/components/schemas/ThreadTopologyMigrationDestination"
+                },
+                "type": "array"
+              },
+              "overlap_reason": {
+                "type": ["string", "null"]
+              },
+              "retire_reason": {
+                "type": ["string", "null"]
+              },
+              "select_holder": {
+                "type": ["string", "null"]
+              },
+              "sources": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "units": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["sources", "destinations"],
+            "type": "object"
+          },
           "ThreadTopologyRevision": {
             "properties": {
               "document": {
@@ -71349,6 +71583,10 @@
               "why_entry_exit"
             ],
             "type": "object"
+          },
+          "TopologyMigrationMode": {
+            "enum": ["automatic", "approval_required", "fixed"],
+            "type": "string"
           },
           "TopologyParticipant": {
             "anyOf": [
@@ -71504,6 +71742,18 @@
               }
             },
             "required": ["id", "participants", "writers", "ask", "pass", "why"],
+            "type": "object"
+          },
+          "TopologyWorkPiece": {
+            "properties": {
+              "holder": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "holder"],
             "type": "object"
           },
           "Verdict": {
@@ -75308,5 +75558,320 @@
     },
     "source": "server/src/apps/workspaces/views/management.rs",
     "uuid_parameters": ["id"]
+  },
+  {
+    "json": true,
+    "method": "POST",
+    "name": "peer-topology-migration-apply",
+    "path": "/federation/v0.1/scoped/execution/topology-migrations/apply",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "TopologyMigrationParticipantPhase": {
+            "description": "Durable phase on a participating Node for one Topology Migration.",
+            "oneOf": [
+              {
+                "properties": {
+                  "phase": {
+                    "enum": ["prepared"],
+                    "type": "string"
+                  },
+                  "prepared_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  }
+                },
+                "required": ["phase", "prepared_at"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "phase": {
+                    "enum": ["refused"],
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "refused_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  }
+                },
+                "required": ["phase", "reason", "refused_at"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "applied_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "local_stop_preserved": {
+                    "type": "boolean"
+                  },
+                  "phase": {
+                    "enum": ["committed"],
+                    "type": "string"
+                  }
+                },
+                "required": ["phase", "applied_at", "local_stop_preserved"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "phase": {
+                    "enum": ["aborted"],
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "resumed_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  }
+                },
+                "required": ["phase", "reason", "resumed_at"],
+                "type": "object"
+              }
+            ]
+          },
+          "TopologyMigrationParticipantRecord": {
+            "description": "Durable participant-side record of a prepared or settled migration share.",
+            "properties": {
+              "coordinator": {
+                "type": "string"
+              },
+              "grant_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "migration_id": {
+                "type": "string"
+              },
+              "participant": {
+                "type": "string"
+              },
+              "paused_pieces": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array",
+                "uniqueItems": true
+              },
+              "phase": {
+                "$ref": "#/components/schemas/TopologyMigrationParticipantPhase"
+              },
+              "plan_digest": {
+                "type": "string"
+              },
+              "stop_tasks": {
+                "items": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "type": "array",
+                "uniqueItems": true
+              },
+              "task_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              }
+            },
+            "required": [
+              "migration_id",
+              "coordinator",
+              "participant",
+              "plan_digest",
+              "paused_pieces",
+              "stop_tasks",
+              "grant_id",
+              "phase"
+            ],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/TopologyMigrationParticipantRecord"
+        }
+      }
+    },
+    "source": "server/src/apps/identity/views/execution.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": true,
+    "method": "POST",
+    "name": "peer-topology-migration-outcome",
+    "path": "/federation/v0.1/scoped/execution/topology-migrations/outcome",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "TopologyMigrationOutcome": {
+            "description": "Coordinator decision returned to an authenticated participant on re-read.",
+            "oneOf": [
+              {
+                "properties": {
+                  "outcome": {
+                    "enum": ["pending"],
+                    "type": "string"
+                  }
+                },
+                "required": ["outcome"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "decided_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "outcome": {
+                    "enum": ["committed"],
+                    "type": "string"
+                  }
+                },
+                "required": ["outcome", "decided_at"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "decided_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "outcome": {
+                    "enum": ["aborted"],
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                },
+                "required": ["outcome", "reason", "decided_at"],
+                "type": "object"
+              }
+            ]
+          },
+          "TopologyMigrationRereadResponse": {
+            "additionalProperties": false,
+            "description": "Coordinator-to-participant re-read reply.",
+            "properties": {
+              "migration_id": {
+                "type": "string"
+              },
+              "outcome": {
+                "$ref": "#/components/schemas/TopologyMigrationOutcome"
+              },
+              "plan_digest": {
+                "type": "string"
+              }
+            },
+            "required": ["migration_id", "plan_digest", "outcome"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/TopologyMigrationRereadResponse"
+        }
+      }
+    },
+    "source": "server/src/apps/identity/views/execution.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": true,
+    "method": "POST",
+    "name": "peer-topology-migration-prepare",
+    "path": "/federation/v0.1/scoped/execution/topology-migrations/prepare",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "TopologyMigrationNodeReadiness": {
+            "description": "Readiness reported by an affected Node during preparation.",
+            "oneOf": [
+              {
+                "properties": {
+                  "status": {
+                    "enum": ["pending"],
+                    "type": "string"
+                  }
+                },
+                "required": ["status"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "prepared_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "prepared_digest": {
+                    "type": "string"
+                  },
+                  "status": {
+                    "enum": ["ready"],
+                    "type": "string"
+                  }
+                },
+                "required": ["status", "prepared_digest", "prepared_at"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "reason": {
+                    "type": "string"
+                  },
+                  "refused_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "status": {
+                    "enum": ["refused"],
+                    "type": "string"
+                  }
+                },
+                "required": ["status", "reason", "refused_at"],
+                "type": "object"
+              }
+            ]
+          },
+          "TopologyMigrationPrepareResponse": {
+            "additionalProperties": false,
+            "description": "Participant-to-coordinator readiness reply.",
+            "properties": {
+              "migration_id": {
+                "type": "string"
+              },
+              "participant": {
+                "type": "string"
+              },
+              "plan_digest": {
+                "type": "string"
+              },
+              "readiness": {
+                "$ref": "#/components/schemas/TopologyMigrationNodeReadiness"
+              }
+            },
+            "required": [
+              "migration_id",
+              "participant",
+              "plan_digest",
+              "readiness"
+            ],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/TopologyMigrationPrepareResponse"
+        }
+      }
+    },
+    "source": "server/src/apps/identity/views/execution.rs",
+    "uuid_parameters": []
   }
 ]
