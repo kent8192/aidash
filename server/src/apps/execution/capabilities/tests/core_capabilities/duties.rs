@@ -4603,8 +4603,20 @@ mod intake_fixtures {
 		Alias, Expr, ExprTrait as _, Func, PostgresQueryBuilder, Query, SimpleExpr,
 	};
 
+	pub(super) async fn fresh_empty_thread(c: &CoreFixture) -> Uuid {
+		c.f.store
+			.create_thread(
+				&aidash_application::tenancy::TenancyScope::tenant("acme").unwrap(),
+				"alice",
+				"Isolated intake thread",
+			)
+			.await
+			.unwrap()
+			.id
+	}
+
 	pub(super) async fn admit_new_run(c: &CoreFixture) -> aidash_domain::Run {
-		let fresh_thread = thread(c).await;
+		let fresh_thread = fresh_empty_thread(c).await;
 		let task = common::seed_thread_root(
 			&c.f.store,
 			"acme",
@@ -6280,9 +6292,9 @@ async fn loop_guard_survives_delegation_and_stops_chain_at_depth_8(
 				)
 				.await;
 
-				let planned_subnode = thread(&c).await;
-				let intermediate_thread = thread(&c).await;
-				let nested_member_thread = thread(&c).await;
+				let planned_subnode = intake_fixtures::fresh_empty_thread(&c).await;
+				let intermediate_thread = intake_fixtures::fresh_empty_thread(&c).await;
+				let nested_member_thread = intake_fixtures::fresh_empty_thread(&c).await;
 				intake_fixtures::set_thread_card(&c, planned_subnode, thread_id, Some(true)).await;
 				intake_fixtures::set_thread_card(&c, intermediate_thread, planned_subnode, None)
 					.await;
@@ -6318,8 +6330,8 @@ async fn loop_guard_survives_delegation_and_stops_chain_at_depth_8(
 			4 => {
 				// Typed Subnode Journal step: creating TopologyApplied (sequence 1) determines provenance
 				// even when a later unrelated topology update (sequence 2) names a decoy Conductor.
-				let journal_subnode = thread(&c).await;
-				let member_thread = thread(&c).await;
+				let journal_subnode = intake_fixtures::fresh_empty_thread(&c).await;
+				let member_thread = intake_fixtures::fresh_empty_thread(&c).await;
 				intake_fixtures::set_thread_card(&c, journal_subnode, thread_id, Some(true)).await;
 				intake_fixtures::set_thread_card(&c, member_thread, journal_subnode, None).await;
 
@@ -6476,8 +6488,8 @@ async fn loop_guard_survives_delegation_and_stops_chain_at_depth_8(
 	assert!(err.to_string().contains("too deep"), "{err}");
 
 	// Unresolved nested Card Thread without subnodes/journal must fail closed rather than defaulting to depth 0.
-	let orphan_parent = thread(&c).await;
-	let orphan_child = thread(&c).await;
+	let orphan_parent = intake_fixtures::fresh_empty_thread(&c).await;
+	let orphan_child = intake_fixtures::fresh_empty_thread(&c).await;
 	intake_fixtures::set_thread_card(&c, orphan_child, orphan_parent, None).await;
 	let unrelated_conductor = intake_fixtures::admit_new_run(&c).await;
 	intake_fixtures::assign_conductor_execution(
