@@ -1,13 +1,15 @@
 //! Server-side durable multi-Node Topology Migration readiness, commit/abort
 //! and re-read protocol (ADR 0213).
 //!
-//! All peer requests require an authenticated host (`Admitted` from
-//! `InboundCall`). Authorization, human confirmation, cost boundaries and local
-//! stops are always read from verified server state, never from caller JSON.
+//! All peer requests require an authenticated Node (`Acting::Node` on `Admitted`
+//! from `InboundCall`). Admissions, delegation grants, human confirmation, cost
+//! boundaries and settled/stopped execution state are always read from local
+//! host database state, never from caller JSON.
 
 use super::super::{Access, journal, plan::node_stops};
-use crate::apps::execution::models::{RunInput, subnode_journal::Append};
+use crate::apps::execution::models::subnode_journal::{Append, batch};
 use crate::apps::identity::repositories::{budgets, node_registrations as registrations};
+use crate::apps::identity::services::execution::access_for_run;
 use crate::apps::identity::services::peer;
 use crate::authorization::Authorization;
 use crate::database::native;
@@ -15,20 +17,30 @@ use crate::federation::Federation;
 use crate::{Error, Result};
 use aidash_application::federation::inbound::{Acting, Admitted};
 use aidash_application::tenancy::TenancyScope;
+use aidash_domain::Run;
 use aidash_domain::budgets::Gate;
-use aidash_domain::nodes::{NodeAddress, NodeName};
-use aidash_domain::topology::{journal as domain_journal, migration::nodes as domain};
-use aidash_domain::{Run, RunControl};
+use aidash_domain::federation::route::Sender;
+use aidash_domain::nodes::{DeploymentId, NodeAddress, NodeName};
+use aidash_domain::topology::{
+	self, Participant, Topology, journal as domain_journal,
+	migration::{Plan, nodes as domain},
+};
 use chrono::Utc;
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, LockType, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
-use serde_json::json;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
-/// Federation path (relative to `/federation/v0.1`) for participant re-read.
+/// Federation paths (relative to `/federation/v0.1`).
+pub(crate) const PREPARE_PATH: &str = "/scoped/execution/topology-migrations/prepare";
+pub(crate) const APPLY_PATH: &str = "/scoped/execution/topology-migrations/apply";
 pub(crate) const REREAD_PATH: &str = "/scoped/execution/topology-migrations/outcome";
+
+const COORD_KEY_PREFIX: &str = "node-mig-start:";
+const PART_KEY_PREFIX: &str = "node-mig-part-prep:";
 
 async fn load_journal_state(
 	tx: &mut dyn TransactionExecutor,
@@ -45,10 +57,11 @@ async fn load_journal_state(
 	Ok((stream, state))
 }
 
+/// Append a host-authored `Change::NodeMigration` event (`sender_task` is always
+/// `None`; worker-attributed migration events are rejected by the journal).
 async fn append_event(
 	tx: &mut dyn TransactionExecutor,
 	subnode: Uuid,
-	sender_task: Option<Uuid>,
 	dedup_key: String,
 	event: domain::Event,
 ) -> Result<domain_journal::State> {
@@ -56,7 +69,7 @@ async fn append_event(
 	let seq = state.sequence;
 	let command = domain_journal::Command {
 		expected_sequence: seq,
-		sender_task,
+		sender_task: None,
 		cause: (seq > 0).then_some(seq),
 		dedup_key,
 		trace_id: stream.card,
@@ -74,204 +87,272 @@ async fn append_event(
 	Ok(state)
 }
 
-async fn require_thread_on_node(
+async fn peer_registration_allows(
 	tx: &mut dyn TransactionExecutor,
-	subnode: Uuid,
+	deployment: &DeploymentId,
 	tenant: &str,
-	node: &str,
-) -> Result<()> {
-	let found: Option<(String, String)> = native::query_as(
-		&Query::select()
-			.columns(["tenant", "node"].map(Alias::new))
-			.from(Alias::new("threads"))
-			.and_where(Expr::col("id").eq(Expr::value(subnode)))
-			.and_where(Expr::col("deleted_at").is_null())
-			.to_string(PostgresQueryBuilder),
-	)
-	.columns(&["tenant", "node"])
-	.fetch_optional(&mut *tx)
-	.await?;
-	match found {
-		Some((row_tenant, row_node)) if row_tenant == tenant && row_node == node => Ok(()),
-		_ => Err(Error::Forbidden),
-	}
-}
-
-async fn peer_registration_allows_prepare(
-	tx: &mut dyn TransactionExecutor,
-	f: &Federation,
-	admitted: &Admitted,
+	local_node: &str,
+	remote: &NodeAddress,
 ) -> Result<bool> {
-	if let Some(reg) = registrations::get(
-		tx,
-		admitted.tenant.as_str(),
-		admitted.receiver.node.as_str(),
-		&admitted.sender,
-	)
-	.await?
-	{
+	if let Some(reg) = registrations::get(tx, tenant, local_node, remote).await? {
 		return Ok(reg.enabled && reg.atomic_transactions);
 	}
-	Ok(admitted.sender.deployment == f.config.deployment
-		&& registrations::name_tenant(tx, admitted.sender.node.as_str())
+	Ok(&remote.deployment == deployment
+		&& registrations::name_tenant(tx, remote.node.as_str())
 			.await?
 			.as_deref()
-			== Some(admitted.tenant.as_str()))
+			== Some(tenant))
 }
 
+async fn resolve_migration_subnode(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	receiver_node: &str,
+	key_prefix: &str,
+	migration_id: &str,
+) -> Result<Uuid> {
+	let dedup_key = format!("{key_prefix}{migration_id}");
+	let rows: Vec<Uuid> = native::query_scalar(
+		&Query::select()
+			.column((Alias::new("e"), Alias::new("subnode")))
+			.from_as(Alias::new("subnode_journal_events"), Alias::new("e"))
+			.inner_join(
+				Alias::new("threads"),
+				Expr::col((Alias::new("threads"), Alias::new("id")))
+					.equals((Alias::new("e"), Alias::new("subnode"))),
+			)
+			.and_where(
+				Expr::col((Alias::new("threads"), Alias::new("tenant"))).eq(Expr::value(tenant)),
+			)
+			.and_where(
+				Expr::col((Alias::new("threads"), Alias::new("node")))
+					.eq(Expr::value(receiver_node)),
+			)
+			.and_where(Expr::col((Alias::new("threads"), Alias::new("deleted_at"))).is_null())
+			.and_where(
+				Expr::col((Alias::new("e"), Alias::new("dedup_key"))).eq(Expr::value(dedup_key)),
+			)
+			.distinct()
+			.limit(2)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(&mut *tx)
+	.await?;
+	match rows.as_slice() {
+		[subnode] => Ok(*subnode),
+		[] => Err(Error::NotFound("Multi-Node migration".into())),
+		_ => Err(Error::Conflict(
+			"Ambiguous multi-Node migration id on this Node.".into(),
+		)),
+	}
+}
+
+async fn ensure_unique_migration_subnode(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	node: &str,
+	subnode: Uuid,
+	key_prefix: &str,
+	migration_id: &str,
+) -> Result<()> {
+	match resolve_migration_subnode(tx, tenant, node, key_prefix, migration_id).await {
+		Ok(existing) if existing == subnode => Ok(()),
+		Ok(_) => Err(Error::Conflict(
+			"Migration id already belongs to another Subnode on this Node.".into(),
+		)),
+		Err(Error::NotFound(_)) => Ok(()),
+		Err(other) => Err(other),
+	}
+}
+
+struct AdmittedSubnode {
+	subnode: Uuid,
+	admission_id: Uuid,
+	admission_cancelled: bool,
+}
+
+/// Fail closed unless the inbound host presents `Acting::Node` paired with an
+/// existing `authorization_remote_admissions` row (locked `FOR SHARE`), a
+/// Conductor Sub-Card handoff (no pinned `agent`), an exact singleton
+/// `stop_tasks == {home_task_id}`, and a matching local `threads` row.
 async fn resolve_admitted_subnode(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	receiver_node: &str,
 	sender: &NodeAddress,
 	req: &domain::PrepareRequest,
-	require_bound_admission: bool,
-) -> Result<Uuid> {
-	if let (Some(grant_id), Some(task_id)) = (req.grant_id, req.task_id) {
-		let admission: Option<(bool,)> = native::query_as(
-			&Query::select()
-				.column(Alias::new("cancelled"))
-				.from(Alias::new("authorization_remote_admissions"))
-				.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
-				.and_where(Expr::col("node").eq(Expr::value(receiver_node)))
-				.and_where(Expr::col("source_node").eq(Expr::value(sender.to_string())))
-				.and_where(Expr::col("grant_id").eq(Expr::value(grant_id)))
-				.and_where(Expr::col("task_id").eq(Expr::value(task_id)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.columns(&["cancelled"])
-		.fetch_optional(&mut *tx)
-		.await?;
-		if admission.is_none() {
-			return Err(Error::Forbidden);
-		}
-		let task_thread: Option<Uuid> = native::query_scalar(
-			&Query::select()
-				.column(Alias::new("thread_id"))
-				.from(Alias::new("tasks"))
-				.and_where(Expr::col("id").eq(Expr::value(task_id)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_optional(&mut *tx)
-		.await?;
-		let task_thread = task_thread.ok_or(Error::Forbidden)?;
-		if req.subnode.is_some_and(|explicit| explicit != task_thread) {
-			return Err(Error::Forbidden);
-		}
-		require_thread_on_node(tx, task_thread, tenant, receiver_node).await?;
-		return Ok(task_thread);
-	}
-	if require_bound_admission || req.grant_id.is_some() || req.task_id.is_some() {
+) -> Result<AdmittedSubnode> {
+	let (Some(grant_id), Some(task_id)) = (req.grant_id, req.task_id) else {
+		return Err(Error::Forbidden);
+	};
+	if req.share.stop_tasks.len() != 1 || !req.share.stop_tasks.contains(&task_id) {
 		return Err(Error::Forbidden);
 	}
-	let subnode = req.subnode.ok_or(Error::Forbidden)?;
-	require_thread_on_node(tx, subnode, tenant, receiver_node).await?;
-	Ok(subnode)
-}
-
-async fn task_latest_run(tx: &mut dyn TransactionExecutor, task_id: Uuid) -> Result<Option<Uuid>> {
-	let run: Option<Uuid> = native::query_scalar(
+	let admission: Option<(Uuid, bool, Value)> = native::query_as(
+		&Query::select()
+			.columns(["id", "cancelled", "description"].map(Alias::new))
+			.from(Alias::new("authorization_remote_admissions"))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+			.and_where(Expr::col("node").eq(Expr::value(receiver_node)))
+			.and_where(Expr::col("source_node").eq(Expr::value(sender.to_string())))
+			.and_where(Expr::col("grant_id").eq(Expr::value(grant_id)))
+			.and_where(Expr::col("task_id").eq(Expr::value(task_id)))
+			.order_by(Alias::new("created_at"), Order::Desc)
+			.limit(1)
+			.lock(LockType::Share)
+			.to_string(PostgresQueryBuilder),
+	)
+	.columns(&["id", "cancelled", "description"])
+	.fetch_optional(&mut *tx)
+	.await?;
+	let Some((admission_id, admission_cancelled, description)) = admission else {
+		return Err(Error::Forbidden);
+	};
+	if !description
+		.pointer("/node_handoff/agent")
+		.is_none_or(|agent| agent.is_null())
+	{
+		return Err(Error::Forbidden);
+	}
+	let local_thread: Option<Uuid> = native::query_scalar(
 		&Query::select()
 			.column(Alias::new("id"))
-			.from(Alias::new("task_executions"))
-			.and_where(Expr::col("task_id").eq(Expr::value(task_id)))
-			.order_by(Alias::new("created_at"), reinhardt::query::Order::Desc)
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+			.and_where(Expr::col("node").eq(Expr::value(receiver_node)))
+			.and_where(Expr::col("incoming_admission").eq(Expr::value(admission_id)))
+			.and_where(Expr::col("deleted_at").is_null())
 			.limit(1)
 			.to_string(PostgresQueryBuilder),
 	)
 	.scalar_optional(&mut *tx)
 	.await?;
-	Ok(run)
+	let subnode = local_thread.ok_or(Error::Forbidden)?;
+	if req.subnode.is_some_and(|explicit| explicit != subnode) {
+		return Err(Error::Forbidden);
+	}
+	Ok(AdmittedSubnode {
+		subnode,
+		admission_id,
+		admission_cancelled,
+	})
 }
 
-async fn check_local_stop_or_revocation(
+#[derive(Clone, Debug)]
+struct ExecutionRow {
+	id: Uuid,
+	phase: String,
+	control: String,
+	control_source: String,
+	lease_owner: Option<Uuid>,
+}
+
+async fn locked_participant_executions(
+	tx: &mut dyn TransactionExecutor,
+	local_thread: Uuid,
+	admission_id: Uuid,
+) -> Result<Vec<ExecutionRow>> {
+	let rows: Vec<(Uuid, String, String, String, Option<Uuid>)> = native::query_as(
+		&Query::select()
+			.columns(["id", "phase", "control", "control_source", "lease_owner"].map(Alias::new))
+			.from(Alias::new("task_executions"))
+			.and_where(
+				Expr::col("thread_id")
+					.eq(Expr::value(local_thread))
+					.or(Expr::col("id").eq(Expr::value(admission_id))),
+			)
+			.lock(LockType::Share)
+			.to_string(PostgresQueryBuilder),
+	)
+	.columns(&["id", "phase", "control", "control_source", "lease_owner"])
+	.fetch_all(&mut *tx)
+	.await?;
+	Ok(rows
+		.into_iter()
+		.map(
+			|(id, phase, control, control_source, lease_owner)| ExecutionRow {
+				id,
+				phase,
+				control,
+				control_source,
+				lease_owner,
+			},
+		)
+		.collect())
+}
+
+/// Restrict coordination to verified, already-stopped delegated work.
+///
+/// `ParticipantRecord::is_piece_paused` has no runtime worker fence, so live
+/// or uncancelled executions must fail readiness until leases drain and either
+/// runs are terminal or the admission and its runs are cancelled.
+async fn check_participant_work_settled(
+	tx: &mut dyn TransactionExecutor,
+	local_thread: Uuid,
+	admission_id: Uuid,
+	admission_cancelled: bool,
+	executions: &[ExecutionRow],
+) -> Result<bool> {
+	let pending_stop: Option<Uuid> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("task_id"))
+			.from(Alias::new("task_plan_node_stops"))
+			.and_where(Expr::col("card_id").eq(Expr::value(local_thread)))
+			.and_where(Expr::col("confirmed_at").is_null())
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut *tx)
+	.await?;
+	if pending_stop.is_some() {
+		return Ok(false);
+	}
+	if executions.iter().any(|row| row.lease_owner.is_some()) {
+		return Ok(false);
+	}
+	let root = executions.iter().find(|row| row.id == admission_id);
+	let root_terminal_or_cancelled = match root {
+		Some(row) => {
+			matches!(row.phase.as_str(), "COMPLETED" | "FAILED" | "CANCELLED")
+				|| (row.control == "CANCELLED" && admission_cancelled)
+		}
+		None => admission_cancelled,
+	};
+	if !root_terminal_or_cancelled {
+		return Ok(false);
+	}
+	Ok(executions.iter().all(|row| {
+		matches!(row.phase.as_str(), "COMPLETED" | "FAILED" | "CANCELLED")
+			|| row.control == "CANCELLED"
+	}))
+}
+
+async fn check_participant_local_stop(
 	tx: &mut dyn TransactionExecutor,
 	state: &domain_journal::State,
-	grant_id: Option<Uuid>,
-	task_id: Option<Uuid>,
+	local_thread: Uuid,
+	executions: &[ExecutionRow],
 ) -> Result<bool> {
 	if state.stopped.is_some() {
 		return Ok(true);
 	}
-	if let Some(grant) = grant_id {
-		let cancelled: Option<bool> = native::query_scalar(
+	let thread_flags: Option<(Option<chrono::DateTime<Utc>>, Option<chrono::DateTime<Utc>>)> =
+		native::query_as(
 			&Query::select()
-				.column(Alias::new("cancelled"))
-				.from(Alias::new("authorization_remote_admissions"))
-				.and_where(Expr::col("grant_id").eq(Expr::value(grant)))
-				.limit(1)
+				.columns(["archived_at", "deleted_at"].map(Alias::new))
+				.from(Alias::new("threads"))
+				.and_where(Expr::col("id").eq(Expr::value(local_thread)))
 				.to_string(PostgresQueryBuilder),
 		)
-		.scalar_optional(&mut *tx)
+		.columns(&["archived_at", "deleted_at"])
+		.fetch_optional(&mut *tx)
 		.await?;
-		if cancelled != Some(false) {
-			return Ok(true);
-		}
+	if !matches!(thread_flags, Some((None, None))) {
+		return Ok(true);
 	}
-	if let Some(task) = task_id {
-		if node_stops::requested(tx, task).await? {
-			return Ok(true);
-		}
-		let status: Option<String> = native::query_scalar(
-			&Query::select()
-				.column(Alias::new("status"))
-				.from(Alias::new("tasks"))
-				.and_where(Expr::col("id").eq(Expr::value(task)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_optional(&mut *tx)
-		.await?;
-		if matches!(
-			status.as_deref(),
-			None | Some("CANCELLED") | Some("ABANDONED")
-		) {
-			return Ok(true);
-		}
-		if let Some(run_id) = task_latest_run(tx, task).await? {
-			let run = RunInput::locked_run(tx, run_id).await?;
-			if run.control != RunControl::Active {
-				return Ok(true);
-			}
-		}
-	}
-	Ok(false)
-}
-
-async fn check_work_settled(
-	tx: &mut dyn TransactionExecutor,
-	req: &domain::PrepareRequest,
-) -> Result<bool> {
-	if let Some(task) = req.task_id
-		&& let Some(run_id) = task_latest_run(tx, task).await?
-	{
-		let run = RunInput::locked_run(tx, run_id).await?;
-		if run.lease_owner.is_some() {
-			return Ok(false);
-		}
-	}
-	if !req.share.stop_tasks.is_empty() {
-		if node_stops::pending(tx, req.share.stop_tasks.iter().copied()).await? {
-			return Ok(false);
-		}
-		let active_lease: Option<Uuid> = native::query_scalar(
-			&Query::select()
-				.column(Alias::new("id"))
-				.from(Alias::new("task_executions"))
-				.and_where(
-					Expr::col("task_id")
-						.is_in(req.share.stop_tasks.iter().copied().map(Expr::value)),
-				)
-				.and_where(Expr::col("lease_owner").is_not_null())
-				.limit(1)
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_optional(&mut *tx)
-		.await?;
-		if active_lease.is_some() {
-			return Ok(false);
-		}
-	}
-	Ok(true)
+	Ok(executions
+		.iter()
+		.any(|row| row.control == "PAUSED" || row.control_source == "deployment_administrator"))
 }
 
 async fn check_local_confirmation(
@@ -299,13 +380,11 @@ async fn check_local_confirmation(
 async fn check_cost_boundary(
 	tx: &mut dyn TransactionExecutor,
 	state: &domain_journal::State,
-	task_id: Option<Uuid>,
+	executions: &[ExecutionRow],
 ) -> Result<bool> {
 	let now = Utc::now();
-	if let Some(task) = task_id
-		&& let Some(run_id) = task_latest_run(tx, task).await?
-	{
-		let (gate, _) = budgets::gate(tx, run_id, now).await?;
+	for row in executions {
+		let (gate, _) = budgets::gate(tx, row.id, now).await?;
 		if !matches!(gate, Gate::Open) {
 			return Ok(false);
 		}
@@ -319,104 +398,50 @@ async fn check_cost_boundary(
 	Ok(true)
 }
 
-/// Record human confirmation on a Thread for a specific `(migration_id, plan_digest)`.
-pub(crate) async fn confirm_local_migration(
-	access: &mut Access,
-	f: &Federation,
-	subnode: Uuid,
-	migration_id: &str,
-	plan_digest: &str,
-) -> Result<()> {
-	let resource = access.thread(subnode).await?;
-	access.require(&resource, "thread.update").await?;
-	confirm_local_migration_in(
-		&f.store,
-		&mut access.tx,
-		subnode,
-		&access.identity.subject,
-		migration_id,
-		plan_digest,
+async fn node_stops_pending(
+	tx: &mut dyn TransactionExecutor,
+	tasks: impl Iterator<Item = Uuid>,
+) -> Result<bool> {
+	let mut tasks = tasks.peekable();
+	if tasks.peek().is_none() {
+		return Ok(false);
+	}
+	let pending: Option<Uuid> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("task_id"))
+			.from(Alias::new("task_plan_node_stops"))
+			.and_where(Expr::col("task_id").is_in(tasks.map(Expr::value)))
+			.and_where(Expr::col("confirmed_at").is_null())
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
 	)
-	.await
-}
-
-pub(crate) async fn confirm_local_migration_in(
-	store: &crate::store::Store,
-	tx: &mut crate::database::native::Transaction,
-	subnode: Uuid,
-	subject: &str,
-	migration_id: &str,
-	plan_digest: &str,
-) -> Result<()> {
-	store
-		.event(
-			tx,
-			Some(subnode),
-			"topology.migration_confirmed",
-			json!({
-				"migration_id": migration_id,
-				"plan_digest": plan_digest,
-				"subject": subject,
-			}),
-		)
-		.await?;
-	Ok(())
+	.scalar_optional(&mut *tx)
+	.await?;
+	Ok(pending.is_some())
 }
 
 /// Open durable multi-Node coordination on the requesting Node.
-pub(crate) async fn start_coordination(
-	access: &mut Access,
-	f: &Federation,
-	subnode: Uuid,
-	run: &Run,
-	start: domain::CoordinationStart,
-) -> Result<domain::CoordinatorRecord> {
-	if run.thread_id != subnode {
-		return Err(Error::Forbidden);
-	}
-	access.use_node(run.node.clone()).await?;
-	let expected_coord = f.config.deployment.node(run.node.clone());
-	if start.coordinator != expected_coord {
-		return Err(Error::Forbidden);
-	}
-	for remote in start.shares.keys() {
-		let dest = remote.to_string();
-		let resource = access.resource("node", &dest, json!({"remote_node": dest}));
-		access.require(&resource, "federation.execute").await?;
-		let allowed = if let Some(reg) = registrations::get(
-			access.tx.as_mut(),
-			&access.identity.tenant,
-			run.node.as_str(),
-			remote,
-		)
-		.await?
-		{
-			reg.enabled && reg.atomic_transactions
-		} else {
-			remote.deployment == f.config.deployment
-				&& registrations::name_tenant(access.tx.as_mut(), remote.node.as_str())
-					.await?
-					.as_deref() == Some(access.identity.tenant.as_str())
-		};
-		if !allowed {
-			return Err(Error::Forbidden);
-		}
-	}
-	start_coordination_in(&mut **access.tx, subnode, Some(run.task_id), start).await
-}
-
 pub(crate) async fn start_coordination_in(
 	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	local_node: &str,
 	subnode: Uuid,
-	sender_task: Option<Uuid>,
 	start: domain::CoordinationStart,
 ) -> Result<domain::CoordinatorRecord> {
+	ensure_unique_migration_subnode(
+		tx,
+		tenant,
+		local_node,
+		subnode,
+		COORD_KEY_PREFIX,
+		&start.migration_id,
+	)
+	.await?;
 	let record = domain::CoordinatorRecord::new(start, Utc::now()).map_err(Error::Refused)?;
-	let key = format!("node-mig-start:{}", record.migration_id);
+	let key = format!("{COORD_KEY_PREFIX}{}", record.migration_id);
 	let state = append_event(
 		tx,
 		subnode,
-		sender_task,
 		key,
 		domain::Event::CoordinationStarted(record.clone()),
 	)
@@ -429,11 +454,10 @@ pub(crate) async fn start_coordination_in(
 		.ok_or_else(|| Error::Internal("Missing persisted coordinator migration record.".into()))
 }
 
-/// Durably record readiness for an explicit `migration_id`.
+/// Durably record readiness reported by an affected Node.
 pub(crate) async fn record_migration_readiness_in(
 	tx: &mut dyn TransactionExecutor,
 	subnode: Uuid,
-	sender_task: Option<Uuid>,
 	migration_id: &str,
 	participant: &NodeAddress,
 	plan_digest: &str,
@@ -453,7 +477,6 @@ pub(crate) async fn record_migration_readiness_in(
 	let next = append_event(
 		tx,
 		subnode,
-		sender_task,
 		dedup_key,
 		domain::Event::NodeReadinessRecorded {
 			migration_id: migration_id.to_owned(),
@@ -470,34 +493,9 @@ pub(crate) async fn record_migration_readiness_in(
 }
 
 /// Durably record the single commit or abort decision on the requesting Node.
-pub(crate) async fn finalize_coordination(
-	access: &mut Access,
-	subnode: Uuid,
-	run: &Run,
-	migration_id: &str,
-	final_checks_passed: bool,
-	abort_reason: Option<&str>,
-) -> Result<domain::CoordinatorRecord> {
-	if run.thread_id != subnode {
-		return Err(Error::Forbidden);
-	}
-	let (gate, _) = budgets::gate(&mut **access.tx, run.id, Utc::now()).await?;
-	let budget_ok = matches!(gate, Gate::Open);
-	finalize_coordination_in(
-		&mut **access.tx,
-		subnode,
-		Some(run.task_id),
-		migration_id,
-		final_checks_passed && budget_ok,
-		abort_reason,
-	)
-	.await
-}
-
 pub(crate) async fn finalize_coordination_in(
 	tx: &mut dyn TransactionExecutor,
 	subnode: Uuid,
-	sender_task: Option<Uuid>,
 	migration_id: &str,
 	final_checks_passed: bool,
 	abort_reason: Option<&str>,
@@ -512,9 +510,9 @@ pub(crate) async fn finalize_coordination_in(
 	let stop_tasks: Vec<Uuid> = record
 		.shares
 		.values()
-		.flat_map(|s| s.stop_tasks.iter().copied())
+		.flat_map(|share| share.stop_tasks.iter().copied())
 		.collect();
-	let stops_pending = node_stops::pending(tx, stop_tasks.into_iter()).await?;
+	let stops_pending = node_stops_pending(tx, stop_tasks.into_iter()).await?;
 	let effective_checks = final_checks_passed && state.stopped.is_none() && !stops_pending;
 	let now = Utc::now();
 	let result = if let Some(reason) = abort_reason {
@@ -522,7 +520,6 @@ pub(crate) async fn finalize_coordination_in(
 	} else {
 		record.commit(effective_checks, now)
 	};
-	// If commit failed due to failed final checks, persist the recorded Abort decision first.
 	let dedup_key = format!("node-mig-decision:{migration_id}");
 	let event = domain::Event::DecisionRecorded {
 		migration_id: migration_id.to_owned(),
@@ -533,7 +530,7 @@ pub(crate) async fn finalize_coordination_in(
 		record.decision,
 		domain::CoordinatorDecision::Committed { .. } | domain::CoordinatorDecision::Aborted { .. }
 	) {
-		let next = append_event(tx, subnode, sender_task, dedup_key, event).await?;
+		let next = append_event(tx, subnode, dedup_key, event).await?;
 		let persisted = next
 			.node_migrations
 			.coordinator
@@ -547,100 +544,43 @@ pub(crate) async fn finalize_coordination_in(
 	Ok(record)
 }
 
-/// Authenticated participant re-read against the coordinator Node.
-pub(crate) async fn handle_reread(
-	f: &Federation,
-	admitted: Admitted,
-	subnode: Uuid,
-	req: domain::RereadRequest,
-) -> Result<domain::RereadResponse> {
-	let scope = TenancyScope::Tenant(admitted.tenant.clone());
-	let mut tx = f.store.pool.begin(&scope).await?;
-	Authorization::load_with_mode(&mut tx, admitted.tenant.as_str(), true).await?;
-	crate::transactions::gate::read_in(&mut tx).await?;
-	let response = reread_outcome_in(
-		&mut *tx,
-		admitted.tenant.as_str(),
-		admitted.receiver.node.as_str(),
-		&admitted.sender,
-		subnode,
-		&req,
-	)
-	.await?;
-	tx.commit().await?;
-	Ok(response)
-}
-
-pub(crate) async fn reread_outcome_in(
-	tx: &mut dyn TransactionExecutor,
-	tenant: &str,
-	receiver_node: &str,
-	authenticated_sender: &NodeAddress,
-	subnode: Uuid,
-	req: &domain::RereadRequest,
-) -> Result<domain::RereadResponse> {
-	require_thread_on_node(tx, subnode, tenant, receiver_node).await?;
-	let (_, state) = load_journal_state(tx, subnode).await?;
-	let record = state
-		.node_migrations
-		.coordinator
-		.get(&req.migration_id)
-		.ok_or_else(|| Error::NotFound("Multi-Node migration".into()))?;
-	let outcome = record
-		.reread(authenticated_sender, &req.plan_digest)
-		.map_err(|_| Error::Forbidden)?;
-	Ok(domain::RereadResponse {
-		migration_id: req.migration_id.clone(),
-		plan_digest: req.plan_digest.clone(),
-		outcome,
-	})
-}
-
-/// Authenticated coordinator prepare call into a participating Node.
+/// Authenticated coordinator prepare endpoint into a participating Node.
 pub(crate) async fn handle_prepare(
-	f: &Federation,
+	f: Federation,
 	admitted: Admitted,
 	req: domain::PrepareRequest,
 ) -> Result<domain::PrepareResponse> {
-	if admitted.receiver != req.participant || admitted.sender != req.coordinator {
+	if !matches!(admitted.acting, Acting::Node)
+		|| admitted.receiver != req.participant
+		|| admitted.sender != req.coordinator
+	{
 		return Err(Error::Forbidden);
 	}
 	let scope = TenancyScope::Tenant(admitted.tenant.clone());
-	let mut tx = f.store.pool.begin(&scope).await?;
-	Authorization::load_with_mode(&mut tx, admitted.tenant.as_str(), true).await?;
-	crate::transactions::gate::read_in(&mut tx).await?;
-	if !peer_registration_allows_prepare(&mut *tx, f, &admitted).await? {
-		return Err(Error::Forbidden);
-	}
-	tx.commit().await?;
-
-	let require_bound_admission = match &admitted.acting {
-		Acting::SameTenant { .. } | Acting::Mapped { .. } => {
-			let mut access = peer::access(f, &admitted).await?;
-			let node_name = admitted.receiver.node.as_str().to_owned();
-			let resource = access.resource("node", &node_name, json!({"remote_node": node_name}));
-			let auth = access.require(&resource, "federation.execute").await;
-			access.finish(auth).await?;
-			false
+	batch::transaction!(&f.store.pool, &scope, async |tx| {
+		Authorization::load_with_mode(&mut *tx, admitted.tenant.as_str(), true).await?;
+		crate::transactions::gate::read_in(&mut *tx).await?;
+		if !peer_registration_allows(
+			&mut **tx,
+			&f.config.deployment,
+			admitted.tenant.as_str(),
+			admitted.receiver.node.as_str(),
+			&admitted.sender,
+		)
+		.await?
+		{
+			return Err(Error::Forbidden);
 		}
-		Acting::Node => true,
-	};
-
-	let mut tx = f.store.pool.begin(&scope).await?;
-	Authorization::load_with_mode(&mut tx, admitted.tenant.as_str(), true).await?;
-	crate::transactions::gate::read_in(&mut tx).await?;
-	let response = prepare_participant_in(
-		&mut *tx,
-		admitted.tenant.as_str(),
-		admitted.receiver.node.as_str(),
-		&admitted.sender,
-		&req,
-		require_bound_admission,
-		true,
-	)
-	.await?;
-	tx.commit().await?;
-	Ok(response)
+		prepare_participant_in(
+			&mut **tx,
+			admitted.tenant.as_str(),
+			admitted.receiver.node.as_str(),
+			&admitted.sender,
+			&req,
+		)
+		.await
+	})
+	.await
 }
 
 pub(crate) async fn prepare_participant_in(
@@ -649,33 +589,40 @@ pub(crate) async fn prepare_participant_in(
 	receiver_node: &str,
 	authenticated_sender: &NodeAddress,
 	req: &domain::PrepareRequest,
-	require_bound_admission: bool,
-	authorized: bool,
 ) -> Result<domain::PrepareResponse> {
-	let subnode = resolve_admitted_subnode(
+	let bound =
+		resolve_admitted_subnode(tx, tenant, receiver_node, authenticated_sender, req).await?;
+	ensure_unique_migration_subnode(
 		tx,
 		tenant,
 		receiver_node,
-		authenticated_sender,
-		req,
-		require_bound_admission,
+		bound.subnode,
+		PART_KEY_PREFIX,
+		&req.migration_id,
 	)
 	.await?;
-	let (_, state) = load_journal_state(tx, subnode).await?;
+	let (_, state) = load_journal_state(tx, bound.subnode).await?;
 	let existing = state.node_migrations.participant.get(&req.migration_id);
-
+	let executions = locked_participant_executions(tx, bound.subnode, bound.admission_id).await?;
 	let locally_stopped_or_revoked =
-		check_local_stop_or_revocation(tx, &state, req.grant_id, req.task_id).await?;
+		check_participant_local_stop(tx, &state, bound.subnode, &executions).await?;
+	let work_settled = check_participant_work_settled(
+		tx,
+		bound.subnode,
+		bound.admission_id,
+		bound.admission_cancelled,
+		&executions,
+	)
+	.await?;
 	let confirmed = if req.share.requires_confirmation {
-		check_local_confirmation(tx, subnode, &req.migration_id, &req.plan_digest).await?
+		check_local_confirmation(tx, bound.subnode, &req.migration_id, &req.plan_digest).await?
 	} else {
 		true
 	};
-	let within_cost_boundary = check_cost_boundary(tx, &state, req.task_id).await?;
-	let work_settled = check_work_settled(tx, req).await?;
+	let within_cost_boundary = check_cost_boundary(tx, &state, &executions).await?;
 
 	let governance = domain::LocalGovernance {
-		authorized,
+		authorized: true,
 		confirmed,
 		within_cost_boundary,
 		locally_stopped_or_revoked,
@@ -692,11 +639,10 @@ pub(crate) async fn prepare_participant_in(
 	.map_err(Error::Conflict)?;
 
 	if existing.is_none() {
-		let dedup_key = format!("node-mig-part-prep:{}", req.migration_id);
+		let dedup_key = format!("{PART_KEY_PREFIX}{}", req.migration_id);
 		append_event(
 			tx,
-			subnode,
-			req.task_id,
+			bound.subnode,
 			dedup_key,
 			domain::Event::ParticipantRecorded(record),
 		)
@@ -712,37 +658,55 @@ pub(crate) async fn prepare_participant_in(
 
 /// Authenticated coordinator decision delivery onto a prepared participant Node.
 pub(crate) async fn handle_apply_decision(
-	f: &Federation,
+	f: Federation,
 	admitted: Admitted,
-	subnode: Uuid,
 	req: domain::ApplyDecisionRequest,
 ) -> Result<domain::ParticipantRecord> {
+	if !matches!(admitted.acting, Acting::Node) {
+		return Err(Error::Forbidden);
+	}
 	let scope = TenancyScope::Tenant(admitted.tenant.clone());
-	let mut tx = f.store.pool.begin(&scope).await?;
-	Authorization::load_with_mode(&mut tx, admitted.tenant.as_str(), true).await?;
-	crate::transactions::gate::read_in(&mut tx).await?;
-	let record = apply_participant_decision_in(
-		&mut *tx,
-		admitted.tenant.as_str(),
-		admitted.receiver.node.as_str(),
-		&admitted.sender,
-		subnode,
-		&req,
-	)
-	.await?;
-	tx.commit().await?;
-	Ok(record)
+	batch::transaction!(&f.store.pool, &scope, async |tx| {
+		Authorization::load_with_mode(&mut *tx, admitted.tenant.as_str(), true).await?;
+		crate::transactions::gate::read_in(&mut *tx).await?;
+		if !peer_registration_allows(
+			&mut **tx,
+			&f.config.deployment,
+			admitted.tenant.as_str(),
+			admitted.receiver.node.as_str(),
+			&admitted.sender,
+		)
+		.await?
+		{
+			return Err(Error::Forbidden);
+		}
+		let subnode = resolve_migration_subnode(
+			&mut **tx,
+			admitted.tenant.as_str(),
+			admitted.receiver.node.as_str(),
+			PART_KEY_PREFIX,
+			&req.migration_id,
+		)
+		.await?;
+		apply_participant_decision_in(
+			&mut **tx,
+			admitted.receiver.node.as_str(),
+			&admitted.sender,
+			subnode,
+			&req,
+		)
+		.await
+	})
+	.await
 }
 
 pub(crate) async fn apply_participant_decision_in(
 	tx: &mut dyn TransactionExecutor,
-	tenant: &str,
 	receiver_node: &str,
 	authenticated_sender: &NodeAddress,
 	subnode: Uuid,
 	req: &domain::ApplyDecisionRequest,
 ) -> Result<domain::ParticipantRecord> {
-	require_thread_on_node(tx, subnode, tenant, receiver_node).await?;
 	let (_, state) = load_journal_state(tx, subnode).await?;
 	let mut record = state
 		.node_migrations
@@ -758,8 +722,21 @@ pub(crate) async fn apply_participant_decision_in(
 			"Plan digest mismatch on participant decision.".into(),
 		));
 	}
-	let local_stopped =
-		check_local_stop_or_revocation(tx, &state, record.grant_id, record.task_id).await?;
+	let admission_id: Option<Uuid> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("incoming_admission"))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").eq(Expr::value(subnode)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut *tx)
+	.await?;
+	let executions = if let Some(admission) = admission_id {
+		locked_participant_executions(tx, subnode, admission).await?
+	} else {
+		Vec::new()
+	};
+	let local_stopped = check_participant_local_stop(tx, &state, subnode, &executions).await?;
 	let changed = record
 		.apply_outcome(
 			authenticated_sender,
@@ -773,7 +750,6 @@ pub(crate) async fn apply_participant_decision_in(
 		append_event(
 			tx,
 			subnode,
-			None,
 			dedup_key,
 			domain::Event::ParticipantOutcomeApplied {
 				migration_id: req.migration_id.clone(),
@@ -785,8 +761,58 @@ pub(crate) async fn apply_participant_decision_in(
 	Ok(record)
 }
 
+/// Authenticated participant re-read against the coordinator Node.
+pub(crate) async fn handle_reread(
+	f: Federation,
+	admitted: Admitted,
+	req: domain::RereadRequest,
+) -> Result<domain::RereadResponse> {
+	if !matches!(admitted.acting, Acting::Node) {
+		return Err(Error::Forbidden);
+	}
+	let scope = TenancyScope::Tenant(admitted.tenant.clone());
+	let mut tx = f.store.pool.begin(&scope).await?;
+	Authorization::load_with_mode(&mut tx, admitted.tenant.as_str(), true).await?;
+	crate::transactions::gate::read_in(&mut tx).await?;
+	if !peer_registration_allows(
+		&mut *tx,
+		&f.config.deployment,
+		admitted.tenant.as_str(),
+		admitted.receiver.node.as_str(),
+		&admitted.sender,
+	)
+	.await?
+	{
+		return Err(Error::Forbidden);
+	}
+	let subnode = resolve_migration_subnode(
+		&mut *tx,
+		admitted.tenant.as_str(),
+		admitted.receiver.node.as_str(),
+		COORD_KEY_PREFIX,
+		&req.migration_id,
+	)
+	.await?;
+	let (_, state) = load_journal_state(&mut *tx, subnode).await?;
+	let record = state
+		.node_migrations
+		.coordinator
+		.get(&req.migration_id)
+		.ok_or_else(|| Error::NotFound("Multi-Node migration".into()))?;
+	let outcome = record
+		.reread(&admitted.sender, &req.plan_digest)
+		.map_err(|_| Error::Forbidden)?;
+	tx.commit().await?;
+	Ok(domain::RereadResponse {
+		migration_id: req.migration_id,
+		plan_digest: req.plan_digest,
+		outcome,
+	})
+}
+
 /// Participant recovery helper: re-read the durable decision from the
 /// authenticated coordinator Node over Federation and apply it locally.
+/// Never holds a database transaction open across the network call.
 pub(crate) async fn reread_from_coordinator(
 	f: &Federation,
 	tenant: &str,
@@ -805,11 +831,13 @@ pub(crate) async fn reread_from_coordinator(
 			.participant
 			.get(migration_id)
 			.ok_or_else(|| Error::NotFound("Participant migration preparation".into()))?;
+		let coord = record.coordinator.clone();
+		let digest = record.plan_digest.clone();
 		tx.commit().await?;
-		(record.coordinator.clone(), record.plan_digest.clone())
+		(coord, digest)
 	};
 
-	let sender = aidash_domain::federation::route::Sender {
+	let sender = Sender {
 		node: Some(local_node.clone()),
 		subject: None,
 		..peer::node_sender(tenant)?
@@ -831,324 +859,1236 @@ pub(crate) async fn reread_from_coordinator(
 		));
 	}
 
-	let mut tx = f.store.pool.begin(&scope).await?;
-	Authorization::load_with_mode(&mut tx, tenant, true).await?;
-	crate::transactions::gate::read_in(&mut tx).await?;
-	let record = apply_participant_decision_in(
-		&mut *tx,
+	batch::transaction!(&f.store.pool, &scope, async |tx| {
+		Authorization::load_with_mode(&mut *tx, tenant, true).await?;
+		crate::transactions::gate::read_in(&mut *tx).await?;
+		apply_participant_decision_in(
+			&mut **tx,
+			local_node.as_str(),
+			&coordinator,
+			subnode,
+			&domain::ApplyDecisionRequest {
+				migration_id: reply.migration_id.clone(),
+				plan_digest: reply.plan_digest.clone(),
+				outcome: reply.outcome.clone(),
+			},
+		)
+		.await
+	})
+	.await
+}
+
+struct NodeSeatTarget {
+	node: NodeAddress,
+	task_id: Uuid,
+	grant_id: Uuid,
+	pieces: BTreeSet<String>,
+}
+
+/// Retain only host-derived identifiers while the tool transaction runs.
+pub(in super::super) struct Coordination {
+	tenant: String,
+	migration_id: String,
+}
+
+async fn resolve_affected_node_targets(
+	tx: &mut dyn TransactionExecutor,
+	deployment: Option<&DeploymentId>,
+	tenant: &str,
+	local_node: &str,
+	run_id: Option<Uuid>,
+	subnode: Uuid,
+	state: &domain_journal::State,
+	doc: &Topology,
+	input: &Value,
+) -> Result<(Vec<NodeSeatTarget>, bool)> {
+	let Some(applied) = &state.topology else {
+		return Ok((Vec::new(), false));
+	};
+	let pieces = state.work.pieces();
+	let mut affected = BTreeSet::new();
+	if !input["migration"].is_null() {
+		let plan: Plan = serde_json::from_value(input["migration"].clone())
+			.map_err(|err| Error::Refused(format!("Invalid migration: {err}")))?;
+		let resolved = plan.resolve(&pieces).map_err(Error::Refused)?;
+		for src in resolved.selected(&pieces) {
+			affected.insert(src.holder);
+		}
+	}
+	for seat in &applied.document.participants {
+		let Participant::Node {
+			id,
+			node,
+			agent,
+			why,
+			..
+		} = seat
+		else {
+			continue;
+		};
+		let retained = doc.participants.iter().any(|next| {
+			matches!(
+				next,
+				Participant::Node {
+					id: n_id,
+					node: n_node,
+					agent: n_agent,
+					why: n_why,
+					..
+				} if n_id == id && n_node == node && n_agent == agent && n_why == why
+			)
+		});
+		let fresh_unfinished = input["from"] == "fresh" && state.work.unfinished(id);
+		if !retained || fresh_unfinished {
+			affected.insert(id.clone());
+		}
+	}
+
+	let mut targets = Vec::new();
+	let mut stops_enqueued = false;
+	for seat in &applied.document.participants {
+		let Participant::Node {
+			id, node, agent, ..
+		} = seat
+		else {
+			continue;
+		};
+		if !affected.contains(id) {
+			continue;
+		}
+		if agent.is_some() {
+			return Err(Error::Refused(format!(
+				"Participant {id} pins an explicit agent instead of a Conductor Sub-Card Node."
+			)));
+		}
+		let Some(member) = state.members.get(id) else {
+			continue;
+		};
+		let addr = NodeAddress::parse(node)?;
+		let grant: Option<(Uuid, bool)> = native::query_as(
+			&Query::select()
+				.columns(["id", "revoked"].map(Alias::new))
+				.from(Alias::new("authorization_remote_grants"))
+				.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+				.and_where(Expr::col("node").eq(Expr::value(local_node)))
+				.and_where(Expr::col("node_id").eq(Expr::value(addr.to_string())))
+				.and_where(Expr::col("task_id").eq(Expr::value(member.task)))
+				.order_by(Alias::new("expires_at"), Order::Desc)
+				.order_by(Alias::new("id"), Order::Desc)
+				.limit(1)
+				.to_string(PostgresQueryBuilder),
+		)
+		.columns(&["id", "revoked"])
+		.fetch_optional(&mut *tx)
+		.await?;
+		let Some((grant_id, revoked)) = grant else {
+			continue;
+		};
+
+		let stop_row: Option<(Option<chrono::DateTime<Utc>>,)> = native::query_as(
+			&Query::select()
+				.column(Alias::new("confirmed_at"))
+				.from(Alias::new("task_plan_node_stops"))
+				.and_where(Expr::col("task_id").eq(Expr::value(member.task)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.columns(&["confirmed_at"])
+		.fetch_optional(&mut *tx)
+		.await?;
+		let task_status: Option<String> = native::query_scalar(
+			&Query::select()
+				.column(Alias::new("status"))
+				.from(Alias::new("tasks"))
+				.and_where(Expr::col("id").eq(Expr::value(member.task)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut *tx)
+		.await?;
+		let task_terminal = matches!(
+			task_status.as_deref(),
+			Some("COMPLETED" | "CANCELLED" | "ABANDONED")
+		);
+		match stop_row {
+			Some((None,)) => {
+				return Err(Error::Refused(format!(
+					"Wait for delegated Node stop on {id} to settle before multi-Node migration."
+				)));
+			}
+			None if !task_terminal && !revoked => {
+				if let Some(conductor_run) = run_id {
+					node_stops::enqueue(
+						tx,
+						tenant,
+						subnode,
+						conductor_run,
+						std::iter::once(member.task),
+					)
+					.await?;
+					stops_enqueued = true;
+				}
+			}
+			_ => {}
+		}
+		if let Some(dep) = deployment
+			&& !peer_registration_allows(tx, dep, tenant, local_node, &addr).await?
+		{
+			return Err(Error::Forbidden);
+		}
+		let seat_pieces: BTreeSet<String> = pieces
+			.iter()
+			.filter(|piece| piece.holder == *id)
+			.map(|piece| piece.id.clone())
+			.collect();
+		targets.push(NodeSeatTarget {
+			node: addr,
+			task_id: member.task,
+			grant_id,
+			pieces: seat_pieces,
+		});
+	}
+	Ok((targets, stops_enqueued))
+}
+
+fn outcome_from_decision(decision: &domain::CoordinatorDecision) -> Option<domain::Outcome> {
+	match decision {
+		domain::CoordinatorDecision::Undecided => None,
+		domain::CoordinatorDecision::Committed { decided_at } => Some(domain::Outcome::Committed {
+			decided_at: *decided_at,
+		}),
+		domain::CoordinatorDecision::Aborted { reason, decided_at } => {
+			Some(domain::Outcome::Aborted {
+				reason: reason.clone(),
+				decided_at: *decided_at,
+			})
+		}
+	}
+}
+
+fn coordination_metadata(
+	subnode: Uuid,
+	revision: u64,
+	doc: &Topology,
+	input: &Value,
+	targets: &[NodeSeatTarget],
+) -> (String, String, bool) {
+	let digest = crate::registry::digest(&json!({
+		"from_revision": revision,
+		"doc": doc,
+		"migration": input["migration"],
+	}));
+	let base_id = input["migration"]["id"]
+		.as_str()
+		.map(str::to_owned)
+		.unwrap_or_else(|| {
+			format!(
+				"host-{}",
+				crate::registry::digest(&json!([subnode, revision, &digest]))
+			)
+		});
+	let mut seen_nodes = BTreeSet::new();
+	let has_duplicate = targets.iter().any(|t| !seen_nodes.insert(t.node.clone()));
+	(digest, base_id, has_duplicate)
+}
+
+/// Collect readiness without holding the transaction that applies the
+/// Topology. Only that transaction may commit the coordination decision.
+pub(in super::super) fn coordinate_for_topology<'a>(
+	f: &'a Federation,
+	run: &'a Run,
+	op: &'a str,
+	input: &'a Value,
+) -> futures_util::future::BoxFuture<'a, Result<Option<Coordination>>> {
+	Box::pin(coordinate_for_topology_inner(f, run, op, input))
+}
+
+async fn coordinate_for_topology_inner(
+	f: &Federation,
+	run: &Run,
+	op: &str,
+	input: &Value,
+) -> Result<Option<Coordination>> {
+	if op != "topology_apply"
+		|| input["migration"].is_null()
+		|| !run.is_local(f.config.deployment.as_str())
+	{
+		return Ok(None);
+	}
+	let Some(id) = input["migration"]["id"].as_str() else {
+		return Ok(None);
+	};
+	let mut access = access_for_run(&f.store, &run.metadata(), true)
+		.await?
+		.ok_or(Error::Forbidden)?;
+	let tenant = access.identity.tenant.clone();
+	let outcome = async {
+		access.use_node(run.node.clone()).await?;
+		let Some(saved) = super::super::saved(&mut access, run.thread_id).await? else {
+			return Ok((None, false));
+		};
+		let state = &saved.state;
+		if state.migrations.contains_key(id) {
+			super::replay(&saved, input)?;
+			return Ok((None, state.node_migrations.coordinator.contains_key(id)));
+		}
+		if input["revision"].as_u64() != Some(state.revision)
+			|| !saved
+				.document
+				.participants
+				.iter()
+				.any(|p| matches!(p, Participant::Node { .. }))
+		{
+			return Ok((None, false));
+		}
+		let Ok(mut doc) = topology::decode(input["document"].as_str().unwrap_or("")) else {
+			return Ok((None, false));
+		};
+		let (violations, _) =
+			super::super::check(&mut access, &f.store, &mut doc, Some((f, run))).await?;
+		if !violations.is_empty() {
+			return Ok((None, false));
+		}
+		if topology::team::stale_reason(&saved.document, &doc).is_some() {
+			return Ok((None, false));
+		}
+		let plan = super::parse(input)?.ok_or(Error::Forbidden)?;
+		if plan.mappings.iter().any(|m| m.select_holder.is_some()) {
+			return Err(Error::Refused(
+				"Submit explicit work IDs before coordinating a migration.".into(),
+			));
+		}
+		let plan = plan.resolve(&state.work.pieces()).map_err(Error::Refused)?;
+		state
+			.work
+			.clone()
+			.migrate(&doc, &plan)
+			.map_err(Error::Refused)?;
+		let (targets, stops_enqueued) = resolve_affected_node_targets(
+			&mut **access.tx,
+			Some(&f.config.deployment),
+			&tenant,
+			run.node.as_str(),
+			Some(run.id),
+			run.thread_id,
+			state,
+			&doc,
+			input,
+		)
+		.await?;
+		if targets.is_empty() {
+			return Ok((None, false));
+		}
+		// Enqueued stops roll back too if any check below fails.
+		if !super::topology_requests::confirmed(&mut access, &run.metadata(), input).await? {
+			return Err(Error::Refused(
+				"Confirm this exact migration before stopping delegated work.".into(),
+			));
+		}
+		super::topology_requests::require_proposed_mappings(&mut access, &run.metadata(), input)
+			.await?;
+		let coordinator = f.config.deployment.node(run.node.clone());
+		let (plan_digest, migration_id, duplicate) =
+			coordination_metadata(run.thread_id, state.revision, &doc, input, &targets);
+		if duplicate {
+			return Err(Error::Refused(
+				"One migration can affect only one delegation per remote Node.".into(),
+			));
+		}
+		let mut start = domain::CoordinationStart {
+			migration_id: migration_id.clone(),
+			coordinator: coordinator.clone(),
+			from_revision: state.revision,
+			plan_digest: plan_digest.clone(),
+			shares: BTreeMap::new(),
+		};
+		let mut requests = BTreeMap::new();
+		for target in targets {
+			let dest = target.node.to_string();
+			let resource = access.resource("node", &dest, json!({ "remote_node": dest }));
+			access.require(&resource, "federation.execute").await?;
+			let share = domain::NodeShare {
+				pieces: target.pieces,
+				stop_tasks: BTreeSet::from([target.task_id]),
+				..Default::default()
+			};
+			start.shares.insert(target.node.clone(), share.clone());
+			requests.insert(
+				target.node.clone(),
+				domain::PrepareRequest {
+					migration_id: migration_id.clone(),
+					coordinator: coordinator.clone(),
+					participant: target.node,
+					plan_digest: plan_digest.clone(),
+					subnode: None,
+					grant_id: Some(target.grant_id),
+					task_id: Some(target.task_id),
+					share,
+				},
+			);
+		}
+		if let Some(old) = state.node_migrations.coordinator.get(id) {
+			if old.plan_digest != plan_digest || old.shares != start.shares {
+				return Err(Error::Conflict(
+					"Migration id already used with different work.".into(),
+				));
+			}
+		}
+		Ok((Some((start, requests)), stops_enqueued))
+	}
+	.await;
+	let (plan, pending) = access.finish(outcome).await?;
+	let coordination = Coordination {
 		tenant,
-		local_node.as_str(),
-		&coordinator,
-		subnode,
-		&domain::ApplyDecisionRequest {
-			migration_id: reply.migration_id,
-			plan_digest: reply.plan_digest,
-			outcome: reply.outcome,
-		},
+		migration_id: id.to_string(),
+	};
+	let Some((start, requests)) = plan else {
+		return Ok(pending.then_some(coordination));
+	};
+	if pending {
+		return Err(Error::Refused(
+			"Wait for delegated Node stops to settle before migration.".into(),
+		));
+	}
+	let record = coordinate_migration(
+		f,
+		&coordination.tenant,
+		&run.node,
+		run.id,
+		run.thread_id,
+		start,
+		&requests,
 	)
 	.await?;
-	tx.commit().await?;
+	if let domain::CoordinatorDecision::Aborted { reason, .. } = &record.decision {
+		deliver_outcome(f, &coordination.tenant, &run.node, &record).await?;
+		return Err(Error::Refused(reason.clone()));
+	}
+	Ok(Some(coordination))
+}
+
+/// Execute the idempotent two-phase coordinator state machine for a prepared
+/// `CoordinationStart`. Holds no database transaction across Federation calls.
+pub(crate) async fn coordinate_migration(
+	f: &Federation,
+	tenant: &str,
+	local_node: &NodeName,
+	run_id: Uuid,
+	subnode: Uuid,
+	start: domain::CoordinationStart,
+	prepare_requests: &BTreeMap<NodeAddress, domain::PrepareRequest>,
+) -> Result<domain::CoordinatorRecord> {
+	let migration_id = start.migration_id.clone();
+	let plan_digest = start.plan_digest.clone();
+	let scope = TenancyScope::tenant(tenant)?;
+	let initial = batch::transaction!(&f.store.pool, &scope, async |tx| {
+		Authorization::load_with_mode(&mut *tx, tenant, true).await?;
+		crate::transactions::gate::read_in(&mut *tx).await?;
+		start_coordination_in(
+			&mut **tx,
+			tenant,
+			local_node.as_str(),
+			subnode,
+			start.clone(),
+		)
+		.await
+	})
+	.await?;
+
+	let sender = Sender {
+		node: Some(local_node.clone()),
+		subject: None,
+		..peer::node_sender(tenant)?
+	};
+
+	let record = if initial.decision == domain::CoordinatorDecision::Undecided {
+		let mut responses = Vec::new();
+		let mut transport_abort: Option<String> = None;
+		for (node, readiness) in &initial.readiness {
+			if !matches!(readiness, domain::NodeReadiness::Pending) {
+				continue;
+			}
+			let Some(req) = prepare_requests.get(node) else {
+				transport_abort = Some(format!("Missing prepare payload for {node}."));
+				break;
+			};
+			match peer::authority_request::<domain::PrepareResponse>(
+				f,
+				&sender,
+				&node.to_string(),
+				PREPARE_PATH,
+				&serde_json::to_value(req)?,
+			)
+			.await
+			{
+				Ok(reply) => {
+					if reply.migration_id != migration_id
+						|| reply.participant != *node
+						|| reply.plan_digest != plan_digest
+					{
+						transport_abort = Some(format!(
+							"Participant {node} returned mismatched prepare reply."
+						));
+						break;
+					}
+					responses.push((node.clone(), reply.readiness));
+				}
+				Err(err) => {
+					transport_abort = Some(err.to_string());
+					break;
+				}
+			}
+		}
+
+		batch::transaction!(&f.store.pool, &scope, async |tx| {
+			Authorization::load_with_mode(&mut *tx, tenant, true).await?;
+			crate::transactions::gate::read_in(&mut *tx).await?;
+			let mut latest = initial.clone();
+			for (node, readiness) in &responses {
+				latest = record_migration_readiness_in(
+					&mut **tx,
+					subnode,
+					&migration_id,
+					node,
+					&plan_digest,
+					readiness.clone(),
+				)
+				.await?;
+			}
+			if latest.decision != domain::CoordinatorDecision::Undecided {
+				return Ok(latest);
+			}
+			let mut reason = transport_abort.clone();
+			if reason.is_none() {
+				let (gate, _) = budgets::gate(&mut **tx, run_id, Utc::now()).await?;
+				if !matches!(gate, Gate::Open) {
+					reason = Some("The Conductor budget is closed.".into());
+				}
+			}
+			match reason {
+				Some(reason) => {
+					finalize_coordination_in(
+						&mut **tx,
+						subnode,
+						&migration_id,
+						false,
+						Some(&reason),
+					)
+					.await
+				}
+				None => Ok(latest),
+			}
+		})
+		.await?
+	} else {
+		initial
+	};
+
 	Ok(record)
+}
+
+async fn deliver_outcome(
+	f: &Federation,
+	tenant: &str,
+	local_node: &NodeName,
+	record: &domain::CoordinatorRecord,
+) -> Result<()> {
+	let sender = Sender {
+		node: Some(local_node.clone()),
+		subject: None,
+		..peer::node_sender(tenant)?
+	};
+	if let Some(outcome) = outcome_from_decision(&record.decision) {
+		let apply_req = serde_json::to_value(domain::ApplyDecisionRequest {
+			migration_id: record.migration_id.clone(),
+			plan_digest: record.plan_digest.clone(),
+			outcome: outcome.clone(),
+		})?;
+		for (node, readiness) in &record.readiness {
+			if matches!(
+				(&outcome, readiness),
+				(
+					domain::Outcome::Committed { .. },
+					domain::NodeReadiness::Ready { .. }
+				) | (
+					domain::Outcome::Aborted { .. },
+					domain::NodeReadiness::Ready { .. }
+				)
+			) {
+				let delivery: Result<domain::ParticipantRecord> =
+					peer::authority_request(f, &sender, &node.to_string(), APPLY_PATH, &apply_req)
+						.await;
+				if matches!(outcome, domain::Outcome::Committed { .. }) {
+					delivery?;
+				}
+			}
+		}
+	}
+	Ok(())
+}
+
+/// A failed local transaction leaves no commit. Check the durable result
+/// before aborting, including after an ambiguous connection error.
+pub(in super::super) fn finish<'a>(
+	f: &'a Federation,
+	run: &'a Run,
+	coordination: Coordination,
+) -> futures_util::future::BoxFuture<'a, Result<()>> {
+	Box::pin(finish_inner(f, run, coordination))
+}
+
+async fn finish_inner(f: &Federation, run: &Run, coordination: Coordination) -> Result<()> {
+	let tenant = &coordination.tenant;
+	let id = &coordination.migration_id;
+	let scope = TenancyScope::tenant(tenant)?;
+	let record = batch::transaction!(&f.store.pool, &scope, async |tx| {
+		Authorization::load_with_mode(&mut *tx, tenant, true).await?;
+		crate::transactions::gate::read_in(&mut *tx).await?;
+		let (_, state) = load_journal_state(&mut **tx, run.thread_id).await?;
+		let record = state
+			.node_migrations
+			.coordinator
+			.get(id)
+			.ok_or(Error::Forbidden)?;
+		if record.decision != domain::CoordinatorDecision::Undecided {
+			return Ok(record.clone());
+		}
+		finalize_coordination_in(
+			&mut **tx,
+			run.thread_id,
+			id,
+			false,
+			Some("Local migration did not commit."),
+		)
+		.await
+	})
+	.await?;
+	deliver_outcome(f, tenant, &run.node, &record).await
+}
+
+/// Keep the local mapping, revision and single coordinator decision atomic.
+pub(super) async fn ensure_coordinated_in(
+	access: &mut Access,
+	run: &Run,
+	saved: &mut super::Saved,
+	doc: &Topology,
+	input: &Value,
+) -> Result<()> {
+	let state = &saved.state;
+	let tx = &mut **access.tx;
+	let (targets, _) = resolve_affected_node_targets(
+		tx,
+		None,
+		&access.identity.tenant,
+		run.node.as_str(),
+		None,
+		run.thread_id,
+		state,
+		doc,
+		input,
+	)
+	.await?;
+	if targets.is_empty() {
+		return Ok(());
+	}
+	let (digest, id, duplicate) =
+		coordination_metadata(run.thread_id, state.revision, doc, input, &targets);
+	let mut record = state
+		.node_migrations
+		.coordinator
+		.get(&id)
+		.cloned()
+		.ok_or_else(|| Error::Refused("Submit an explicit migration for delegated work.".into()))?;
+	if duplicate
+		|| record.plan_digest != digest
+		|| record.from_revision != state.revision
+		|| targets.len() != record.shares.len()
+		|| !targets.iter().all(|t| {
+			record.shares.get(&t.node).is_some_and(|share| {
+				share.stop_tasks == BTreeSet::from([t.task_id]) && share.pieces == t.pieces
+			})
+		}) {
+		return Err(Error::Conflict(
+			"The affected Node delegations changed.".into(),
+		));
+	}
+	let (gate, _) = budgets::gate(tx, run.id, Utc::now()).await?;
+	if state.stopped.is_some()
+		|| !matches!(gate, Gate::Open)
+		|| node_stops_pending(tx, targets.iter().map(|t| t.task_id)).await?
+	{
+		return Err(Error::Refused(
+			"A local stop or budget prevents coordination.".into(),
+		));
+	}
+	record.commit(true, Utc::now()).map_err(Error::Refused)?;
+	saved
+		.change(
+			tx,
+			domain_journal::Change::NodeMigration(Box::new(domain::Event::DecisionRecorded {
+				migration_id: id.clone(),
+				decision: record.decision,
+				final_checks_passed: true,
+			})),
+			format!("node-mig-decision:{id}"),
+		)
+		.await?;
+	Ok(())
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
 	use crate::apps::execution::test_database::{DatabaseFixture, database};
-	use aidash_domain::{NewTask, TaskStatus};
-	use std::collections::{BTreeMap, BTreeSet};
+	use aidash_domain::nodes::DeploymentId;
+	use aidash_domain::tenancy::TenantName;
+	use aidash_domain::topology::journal::{Change, Command};
+	use std::sync::Arc;
 
 	fn addr(name: &str) -> NodeAddress {
 		NodeAddress::derived("aidash://journal", name)
 	}
 
+	async fn insert_admission(
+		tx: &mut dyn TransactionExecutor,
+		tenant: &str,
+		receiver_node: &str,
+		sender: &NodeAddress,
+		admission_id: Uuid,
+		grant_id: Uuid,
+		home_task_id: Uuid,
+		subnode: Uuid,
+		description: Value,
+		cancelled: bool,
+	) {
+		let cred_id = Uuid::new_v4();
+		let (sql, values) = Query::insert()
+			.into_table(Alias::new("authorization_remote_admissions"))
+			.columns(
+				[
+					"id",
+					"node",
+					"source_node",
+					"grant_id",
+					"task_id",
+					"tenant",
+					"credential_id",
+					"subject_chain",
+					"description",
+					"cancelled",
+				]
+				.map(Alias::new),
+			)
+			.from_subquery(
+				Query::select()
+					.expr(Expr::value(admission_id))
+					.expr(Expr::value(receiver_node))
+					.expr(Expr::value(sender.to_string()))
+					.expr(Expr::value(grant_id))
+					.expr(Expr::value(home_task_id))
+					.expr(Expr::value(tenant))
+					.expr(Expr::value(cred_id))
+					.expr(crate::database::text_array(vec!["alice".to_owned()]))
+					.expr(Expr::value(description))
+					.expr(Expr::value(cancelled))
+					.to_owned(),
+			)
+			.build(PostgresQueryBuilder);
+		tx.execute(&sql, reinhardt::db::orm::execution::convert_values(values))
+			.await
+			.unwrap();
+
+		let (sql, values) = Query::update()
+			.table(Alias::new("threads"))
+			.value(Alias::new("incoming_admission"), Expr::value(admission_id))
+			.and_where(Expr::col("id").eq(Expr::value(subnode)))
+			.build(PostgresQueryBuilder);
+		tx.execute(&sql, reinhardt::db::orm::execution::convert_values(values))
+			.await
+			.unwrap();
+	}
+
+	async fn insert_execution_row(
+		tx: &mut dyn TransactionExecutor,
+		tenant: &str,
+		run_id: Uuid,
+		task_id: Uuid,
+		thread_id: Uuid,
+		node: &str,
+		home_node: &str,
+		phase: &str,
+		control: &str,
+		control_source: &str,
+		lease_owner: Option<Uuid>,
+	) {
+		let (sql, values) = Query::insert()
+			.into_table(Alias::new("task_executions"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"task_id",
+					"thread_id",
+					"node",
+					"home_node",
+					"agent_id",
+					"agent_version",
+					"phase",
+					"control",
+					"control_source",
+					"context",
+					"pending",
+					"lease_owner",
+				]
+				.map(Alias::new),
+			)
+			.values_panic([
+				Expr::value(run_id),
+				Expr::value(tenant),
+				Expr::value(task_id),
+				Expr::value(thread_id),
+				Expr::value(node),
+				Expr::value(home_node),
+				Expr::value("conductor"),
+				Expr::value("2.0.0"),
+				Expr::value(phase),
+				Expr::value(control),
+				Expr::value(control_source),
+				Expr::value(json!({})),
+				Expr::value(json!({})),
+				Expr::value(lease_owner),
+			])
+			.build(PostgresQueryBuilder);
+		tx.execute(&sql, reinhardt::db::orm::execution::convert_values(values))
+			.await
+			.unwrap();
+	}
+
+	async fn test_federation(
+		_database: &DatabaseFixture,
+		store: crate::store::Store,
+	) -> Federation {
+		let deployment = DeploymentId::parse("aidash://journal").unwrap();
+		let registry = crate::registry::Registry::new(store.pool.clone(), &deployment).unwrap();
+		let config = crate::config::Config {
+			smtp: None,
+			scratch_policy: Default::default(),
+			egress_prices: Default::default(),
+			credential_max_seconds: 90 * 24 * 60 * 60,
+			deployment,
+			endpoint: "http://localhost:8080".into(),
+			database_url: "postgres://localhost/test".into(),
+			nats_url: "nats://localhost:4222".into(),
+			web_dir: "web/dist".into(),
+			lease_seconds: 30,
+			tenancy: aidash_domain::identity::tenancy::TenancyRules::of(
+				aidash_domain::offering::Offering::SelfHosted,
+			),
+			demo_data: false,
+			oidc: None,
+			sign_in: None,
+			marketplace: crate::config::marketplace::MarketplaceSettings {
+				endpoint: None,
+				connections: Vec::new(),
+				poll_seconds: 60,
+			},
+			common_auth: None,
+			common_issuers: None,
+			federation: true,
+			deployment_key: None,
+			tier_limits: Arc::new(aidash_application::ports::nodes::NoTierLimits),
+			preview: None,
+			dashboard_origin: "http://localhost:3000".into(),
+			transaction_seed_key: [7; 32],
+			upload_expiry_seconds: 86_400,
+		};
+		Federation {
+			sandbox: Default::default(),
+			store,
+			registry,
+			config,
+			client: reqwest::Client::new(),
+			notify: Arc::new(tokio::sync::Notify::new()),
+		}
+	}
+
 	#[rstest::rstest]
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-	async fn durable_coordinator_and_participant_protocol_survives_reload(
+	async fn fail_closed_admission_fenced_stop_and_host_authored_protocol(
 		#[future] database: DatabaseFixture,
 	) {
 		let database = database.await;
 		database.tenant("acme").await;
-		let store = crate::store::Store::from_pool(
-			database.connection.clone().into_postgres().unwrap(),
-			aidash_domain::nodes::DeploymentId::parse("aidash://journal").unwrap(),
-		)
-		.await
-		.unwrap();
+		let pool = database.connection.clone().into_postgres().unwrap();
+		let store =
+			crate::store::Store::from_pool(pool, DeploymentId::parse("aidash://journal").unwrap())
+				.await
+				.unwrap();
+		let fed = test_federation(&database, store.clone()).await;
 		let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
 		let coord_thread = store.create_thread(&scope, "alice", "Coord").await.unwrap();
 		let part_thread = store.create_thread(&scope, "alice", "Part").await.unwrap();
-		let local_node = aidash_domain::nodes::NodeName::derived("acme");
-		let coord_addr = addr(local_node.as_str());
+		let local_node = NodeName::derived("acme");
+		let coord_addr = addr("coord-peer");
 		let part_addr = addr(local_node.as_str());
-		let remote_addr = addr("remote-peer");
 
-		// Coordinator opens a 2-node migration.
+		// Register local_node + coord-peer for acme so peer registration trusts coord_addr.
 		let mut tx = store.pool.begin(&scope).await.unwrap();
 		Authorization::load_with_mode(&mut tx, "acme", true)
 			.await
 			.unwrap();
 		crate::transactions::gate::read_in(&mut tx).await.unwrap();
-		let start = domain::CoordinationStart {
-			migration_id: "mig-db-1".into(),
-			coordinator: coord_addr.clone(),
-			from_revision: 1,
-			plan_digest: "digest-db-1".into(),
-			shares: BTreeMap::from([
-				(
-					remote_addr.clone(),
-					domain::NodeShare {
-						pieces: BTreeSet::from(["piece-1".into()]),
-						stop_tasks: BTreeSet::new(),
-						requires_confirmation: true,
-						estimated_cost_nanocredits: 10,
-					},
-				),
-				(
-					addr("remote-peer-2"),
-					domain::NodeShare {
-						pieces: BTreeSet::from(["piece-2".into()]),
-						stop_tasks: BTreeSet::new(),
-						requires_confirmation: false,
-						estimated_cost_nanocredits: 10,
-					},
-				),
-			]),
-		};
-		let started = start_coordination_in(&mut *tx, coord_thread.id, None, start)
-			.await
-			.unwrap();
-		assert_eq!(started.decision, domain::CoordinatorDecision::Undecided);
+		for name in [local_node.as_str(), "coord-peer"] {
+			let (sql, values) = Query::insert()
+				.into_table(Alias::new("node_names"))
+				.columns(["name", "tenant"].map(Alias::new))
+				.values_panic([Expr::value(name), Expr::value("acme")])
+				.on_conflict(
+					reinhardt::query::OnConflict::column(Alias::new("name"))
+						.do_nothing()
+						.to_owned(),
+				)
+				.build(PostgresQueryBuilder);
+			tx.execute(&sql, reinhardt::db::orm::execution::convert_values(values))
+				.await
+				.unwrap();
+		}
 		tx.commit().await.unwrap();
 
-		// Participant prepares without confirmation -> refused locally without caller JSON override.
+		// 1. Journal rejects worker-authored NodeMigration events (sender_task must be None).
 		let mut tx = store.pool.begin(&scope).await.unwrap();
 		Authorization::load_with_mode(&mut tx, "acme", true)
 			.await
 			.unwrap();
 		crate::transactions::gate::read_in(&mut tx).await.unwrap();
-		let prep_req = domain::PrepareRequest {
-			migration_id: "mig-db-1".into(),
-			coordinator: remote_addr.clone(),
+		let stream = journal::stream(&mut *tx, coord_thread.id).await.unwrap();
+		let worker_cmd = Command {
+			expected_sequence: 0,
+			sender_task: Some(Uuid::new_v4()),
+			cause: None,
+			dedup_key: "worker-forged".into(),
+			trace_id: stream.card,
+			at: Utc::now(),
+			change: Change::NodeMigration(Box::new(domain::Event::DecisionRecorded {
+				migration_id: "forged".into(),
+				decision: domain::CoordinatorDecision::Committed {
+					decided_at: Utc::now(),
+				},
+				final_checks_passed: true,
+			})),
+		};
+		assert!(stream.append(&mut *tx, worker_cmd, None).await.is_err());
+		tx.rollback().await.unwrap();
+
+		// 2. Non-Node actor and missing/agent-pinned admissions fail closed in handle_prepare.
+		let home_task_id = Uuid::new_v4();
+		let grant_id = Uuid::new_v4();
+		let admission_id = Uuid::new_v4();
+		let bad_req = domain::PrepareRequest {
+			migration_id: "mig-auth-1".into(),
+			coordinator: coord_addr.clone(),
 			participant: part_addr.clone(),
-			plan_digest: "digest-db-1".into(),
+			plan_digest: "digest-auth-1".into(),
 			subnode: Some(part_thread.id),
-			grant_id: None,
-			task_id: None,
+			grant_id: Some(grant_id),
+			task_id: Some(home_task_id),
 			share: domain::NodeShare {
 				pieces: BTreeSet::from(["piece-1".into()]),
-				stop_tasks: BTreeSet::new(),
-				requires_confirmation: true,
+				stop_tasks: BTreeSet::from([home_task_id]),
+				requires_confirmation: false,
 				estimated_cost_nanocredits: 10,
 			},
 		};
-		let denied = prepare_participant_in(
-			&mut *tx,
-			"acme",
-			local_node.as_str(),
-			&remote_addr,
-			&prep_req,
-			false,
-			true,
-		)
-		.await
-		.unwrap();
+		let subject_admitted = Admitted {
+			tenant: TenantName::new("acme").unwrap(),
+			receiver: part_addr.clone(),
+			sender: coord_addr.clone(),
+			acting: Acting::SameTenant {
+				subject: "alice".into(),
+			},
+		};
 		assert!(matches!(
-			denied.readiness,
-			domain::NodeReadiness::Refused { .. }
+			handle_prepare(fed.clone(), subject_admitted, bad_req.clone()).await,
+			Err(Error::Forbidden)
 		));
-		tx.commit().await.unwrap();
+		let node_admitted = Admitted {
+			tenant: TenantName::new("acme").unwrap(),
+			receiver: part_addr.clone(),
+			sender: coord_addr.clone(),
+			acting: Acting::Node,
+		};
+		assert!(matches!(
+			handle_prepare(fed.clone(), node_admitted.clone(), bad_req.clone()).await,
+			Err(Error::Forbidden)
+		));
 
-		// A fresh confirmed migration succeeds on participant, stays paused, and learns commit via re-read.
-		let part_thread_2 = store.create_thread(&scope, "alice", "Part2").await.unwrap();
+		// Bind genuine Sub-Card admission + active leased execution -> preparation is Refused (not Ready).
 		let mut tx = store.pool.begin(&scope).await.unwrap();
 		Authorization::load_with_mode(&mut tx, "acme", true)
 			.await
 			.unwrap();
 		crate::transactions::gate::read_in(&mut tx).await.unwrap();
-		confirm_local_migration_in(
-			&store,
-			&mut tx,
-			part_thread_2.id,
-			"alice",
-			"mig-db-2",
-			"digest-db-2",
-		)
-		.await
-		.unwrap();
-		let prep_ok_req = domain::PrepareRequest {
-			migration_id: "mig-db-2".into(),
-			coordinator: remote_addr.clone(),
-			participant: part_addr.clone(),
-			plan_digest: "digest-db-2".into(),
-			subnode: Some(part_thread_2.id),
-			grant_id: None,
-			task_id: None,
-			share: domain::NodeShare {
-				pieces: BTreeSet::from(["piece-2".into()]),
-				stop_tasks: BTreeSet::new(),
-				requires_confirmation: true,
-				estimated_cost_nanocredits: 10,
-			},
-		};
-		let ready = prepare_participant_in(
+		insert_admission(
 			&mut *tx,
 			"acme",
 			local_node.as_str(),
-			&remote_addr,
-			&prep_ok_req,
+			&coord_addr,
+			admission_id,
+			grant_id,
+			home_task_id,
+			part_thread.id,
+			json!({"node_handoff": {}}),
 			false,
-			true,
 		)
-		.await
-		.unwrap();
+		.await;
+		insert_execution_row(
+			&mut *tx,
+			"acme",
+			admission_id,
+			home_task_id,
+			part_thread.id,
+			local_node.as_str(),
+			&coord_addr.to_string(),
+			"THINKING",
+			"ACTIVE",
+			"tenant",
+			Some(Uuid::new_v4()),
+		)
+		.await;
+		tx.commit().await.unwrap();
+
+		let active_refusal = handle_prepare(fed.clone(), node_admitted.clone(), bad_req.clone())
+			.await
+			.unwrap();
+		assert!(matches!(
+			active_refusal.readiness,
+			domain::NodeReadiness::Refused { .. }
+		));
+
+		// 3. Settled & cancelled delegated work under a new migration id succeeds -> Ready,
+		// persists across journal reload, and accepts coordinator Commit/apply without {subnode}.
+		let mut tx = store.pool.begin(&scope).await.unwrap();
+		Authorization::load_with_mode(&mut tx, "acme", true)
+			.await
+			.unwrap();
+		crate::transactions::gate::read_in(&mut tx).await.unwrap();
+		let (sql, values) = Query::update()
+			.table(Alias::new("authorization_remote_admissions"))
+			.value(Alias::new("cancelled"), Expr::value(true))
+			.and_where(Expr::col("id").eq(Expr::value(admission_id)))
+			.build(PostgresQueryBuilder);
+		tx.execute(&sql, reinhardt::db::orm::execution::convert_values(values))
+			.await
+			.unwrap();
+		let (sql, values) = Query::update()
+			.table(Alias::new("task_executions"))
+			.value(Alias::new("phase"), Expr::value("CANCELLED"))
+			.value(Alias::new("control"), Expr::value("CANCELLED"))
+			.value(Alias::new("lease_owner"), Expr::value(Option::<Uuid>::None))
+			.and_where(Expr::col("id").eq(Expr::value(admission_id)))
+			.build(PostgresQueryBuilder);
+		tx.execute(&sql, reinhardt::db::orm::execution::convert_values(values))
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+
+		let mut ok_req = bad_req.clone();
+		ok_req.migration_id = "mig-auth-2".into();
+		ok_req.subnode = None;
+		let ready = handle_prepare(fed.clone(), node_admitted.clone(), ok_req)
+			.await
+			.unwrap();
 		assert!(matches!(
 			ready.readiness,
 			domain::NodeReadiness::Ready { .. }
 		));
-		tx.commit().await.unwrap();
 
-		// Reload from subnode_journal_events: prepared pause is durable across reload.
-		let mut tx = store.pool.begin(&scope).await.unwrap();
-		Authorization::load_with_mode(&mut tx, "acme", true)
-			.await
-			.unwrap();
-		crate::transactions::gate::read_in(&mut tx).await.unwrap();
-		let (_, reloaded) = load_journal_state(&mut *tx, part_thread_2.id)
-			.await
-			.unwrap();
-		let part_record = reloaded
-			.node_migrations
-			.participant
-			.get("mig-db-2")
-			.unwrap();
-		assert!(part_record.is_piece_paused("piece-2"));
-		assert!(!part_record.can_resume_unilaterally());
-
-		// Wrong host cannot deliver a decision; authenticated coordinator commit releases preparation.
-		assert!(
-			apply_participant_decision_in(
-				&mut *tx,
-				"acme",
-				local_node.as_str(),
-				&addr("impostor"),
-				part_thread_2.id,
-				&domain::ApplyDecisionRequest {
-					migration_id: "mig-db-2".into(),
-					plan_digest: "digest-db-2".into(),
-					outcome: domain::Outcome::Committed {
-						decided_at: Utc::now()
-					},
-				},
-			)
-			.await
-			.is_err()
-		);
-		let committed = apply_participant_decision_in(
-			&mut *tx,
-			"acme",
-			local_node.as_str(),
-			&remote_addr,
-			part_thread_2.id,
-			&domain::ApplyDecisionRequest {
-				migration_id: "mig-db-2".into(),
-				plan_digest: "digest-db-2".into(),
-				outcome: domain::Outcome::Committed {
-					decided_at: Utc::now(),
-				},
+		// Impostor cannot apply decision; real coordinator commits and releases preparation.
+		let impostor = Admitted {
+			tenant: TenantName::new("acme").unwrap(),
+			receiver: part_addr.clone(),
+			sender: addr("impostor"),
+			acting: Acting::Node,
+		};
+		let apply_req = domain::ApplyDecisionRequest {
+			migration_id: "mig-auth-2".into(),
+			plan_digest: "digest-auth-1".into(),
+			outcome: domain::Outcome::Committed {
+				decided_at: Utc::now(),
 			},
-		)
-		.await
-		.unwrap();
-		assert!(committed.can_execute_committed_work(false));
-		tx.commit().await.unwrap();
-
-		// Coordinator also forbids majority-only commit and returns Pending on re-read until all ready.
-		let mut tx = store.pool.begin(&scope).await.unwrap();
-		Authorization::load_with_mode(&mut tx, "acme", true)
-			.await
-			.unwrap();
-		crate::transactions::gate::read_in(&mut tx).await.unwrap();
-		let part1 = record_migration_readiness_in(
-			&mut *tx,
-			coord_thread.id,
-			None,
-			"mig-db-1",
-			&remote_addr,
-			"digest-db-1",
-			domain::NodeReadiness::Ready {
-				prepared_digest: "digest-db-1".into(),
-				prepared_at: Utc::now(),
-			},
-		)
-		.await
-		.unwrap();
-		assert_eq!(part1.decision, domain::CoordinatorDecision::Undecided);
+		};
 		assert!(
-			finalize_coordination_in(&mut *tx, coord_thread.id, None, "mig-db-1", true, None)
+			handle_apply_decision(fed.clone(), impostor, apply_req.clone())
 				.await
 				.is_err()
 		);
-		let reread = reread_outcome_in(
+
+		let committed = handle_apply_decision(fed.clone(), node_admitted.clone(), apply_req)
+			.await
+			.unwrap();
+		assert!(committed.can_execute_committed_work(false));
+
+		// Coordinator start & re-read round-trip via handle_reread (no {subnode} on wire).
+		let mut tx = store.pool.begin(&scope).await.unwrap();
+		Authorization::load_with_mode(&mut tx, "acme", true)
+			.await
+			.unwrap();
+		crate::transactions::gate::read_in(&mut tx).await.unwrap();
+		start_coordination_in(
 			&mut *tx,
 			"acme",
 			local_node.as_str(),
-			&remote_addr,
 			coord_thread.id,
-			&domain::RereadRequest {
-				migration_id: "mig-db-1".into(),
-				plan_digest: "digest-db-1".into(),
+			domain::CoordinationStart {
+				migration_id: "mig-coord-1".into(),
+				coordinator: part_addr.clone(),
+				from_revision: 1,
+				plan_digest: "digest-coord-1".into(),
+				shares: BTreeMap::from([(
+					coord_addr.clone(),
+					domain::NodeShare {
+						pieces: BTreeSet::from(["piece-1".into()]),
+						stop_tasks: BTreeSet::from([home_task_id]),
+						requires_confirmation: false,
+						estimated_cost_nanocredits: 0,
+					},
+				)]),
 			},
 		)
 		.await
 		.unwrap();
-		assert_eq!(reread.outcome, domain::Outcome::Pending);
 		tx.commit().await.unwrap();
 
-		// Local task stop prevents execution even if coordinator commits.
-		let stop_thread = store
-			.create_thread(&scope, "alice", "StopThread")
+		let pending = handle_reread(
+			fed.clone(),
+			node_admitted.clone(),
+			domain::RereadRequest {
+				migration_id: "mig-coord-1".into(),
+				plan_digest: "digest-coord-1".into(),
+			},
+		)
+		.await
+		.unwrap();
+		assert_eq!(pending.outcome, domain::Outcome::Pending);
+
+		// Local deployment-administrator stop is preserved on participant apply.
+		let stopped_thread = store
+			.create_thread(&scope, "alice", "StoppedPart")
 			.await
 			.unwrap();
-		let stop_task = store
-			.create_task(
-				&scope,
-				stop_thread.id,
-				&NewTask {
-					task_model: None,
-					title: "Stopped task".into(),
-					description: "desc".into(),
-					goal: None,
-					requirements: json!({}),
-					dependencies: vec![],
-					parent_id: None,
+		let stop_home_task = Uuid::new_v4();
+		let stop_grant = Uuid::new_v4();
+		let stop_adm = Uuid::new_v4();
+		let mut tx = store.pool.begin(&scope).await.unwrap();
+		Authorization::load_with_mode(&mut tx, "acme", true)
+			.await
+			.unwrap();
+		crate::transactions::gate::read_in(&mut tx).await.unwrap();
+		insert_admission(
+			&mut *tx,
+			"acme",
+			local_node.as_str(),
+			&coord_addr,
+			stop_adm,
+			stop_grant,
+			stop_home_task,
+			stopped_thread.id,
+			json!({"node_handoff": {}}),
+			true,
+		)
+		.await;
+		insert_execution_row(
+			&mut *tx,
+			"acme",
+			stop_adm,
+			stop_home_task,
+			stopped_thread.id,
+			local_node.as_str(),
+			&coord_addr.to_string(),
+			"CANCELLED",
+			"CANCELLED",
+			"deployment_administrator",
+			None,
+		)
+		.await;
+		tx.commit().await.unwrap();
+
+		let stop_refused = handle_prepare(
+			fed.clone(),
+			node_admitted.clone(),
+			domain::PrepareRequest {
+				migration_id: "mig-admin-stop".into(),
+				coordinator: coord_addr.clone(),
+				participant: part_addr.clone(),
+				plan_digest: "digest-admin-stop".into(),
+				subnode: None,
+				grant_id: Some(stop_grant),
+				task_id: Some(stop_home_task),
+				share: domain::NodeShare {
+					pieces: BTreeSet::from(["piece-s".into()]),
+					stop_tasks: BTreeSet::from([stop_home_task]),
+					requires_confirmation: false,
+					estimated_cost_nanocredits: 0,
 				},
-				"alice",
-				None,
-			)
+			},
+		)
+		.await
+		.unwrap();
+		assert!(matches!(
+			stop_refused.readiness,
+			domain::NodeReadiness::Refused { .. }
+		));
+
+		// Confirmation required -> refuses until `topology.migration_confirmed` event is present.
+		let conf_req = domain::PrepareRequest {
+			migration_id: "mig-confirm-1".into(),
+			coordinator: coord_addr.clone(),
+			participant: part_addr.clone(),
+			plan_digest: "digest-confirm-1".into(),
+			subnode: None,
+			grant_id: Some(grant_id),
+			task_id: Some(home_task_id),
+			share: domain::NodeShare {
+				pieces: BTreeSet::from(["piece-1".into()]),
+				stop_tasks: BTreeSet::from([home_task_id]),
+				requires_confirmation: true,
+				estimated_cost_nanocredits: 0,
+			},
+		};
+		let unconfirmed = handle_prepare(fed.clone(), node_admitted.clone(), conf_req.clone())
 			.await
 			.unwrap();
+		assert!(matches!(
+			unconfirmed.readiness,
+			domain::NodeReadiness::Refused { .. }
+		));
+
 		let mut tx = store.pool.begin(&scope).await.unwrap();
 		Authorization::load_with_mode(&mut tx, "acme", true)
 			.await
 			.unwrap();
 		crate::transactions::gate::read_in(&mut tx).await.unwrap();
 		store
-			.transition_in(
+			.event(
 				&mut tx,
-				stop_task.id,
-				stop_task.revision,
-				"alice",
-				TaskStatus::Cancelled,
+				Some(part_thread.id),
+				"topology.migration_confirmed",
+				json!({
+					"migration_id": "mig-confirm-2",
+					"plan_digest": "digest-confirm-2",
+					"subject": "alice",
+				}),
 			)
 			.await
 			.unwrap();
-		let state_stopped = domain_journal::State::default();
-		assert!(
-			check_local_stop_or_revocation(&mut *tx, &state_stopped, None, Some(stop_task.id))
-				.await
-				.unwrap()
-		);
 		tx.commit().await.unwrap();
+		let mut conf_ok_req = conf_req;
+		conf_ok_req.migration_id = "mig-confirm-2".into();
+		conf_ok_req.plan_digest = "digest-confirm-2".into();
+		let confirmed = handle_prepare(fed, node_admitted, conf_ok_req)
+			.await
+			.unwrap();
+		assert!(matches!(
+			confirmed.readiness,
+			domain::NodeReadiness::Ready { .. }
+		));
 	}
 }

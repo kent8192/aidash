@@ -134,8 +134,13 @@ async fn setup_store(database: DatabaseFixture) -> (DatabaseFixture, Store, Tena
 }
 
 #[rstest]
+#[case("QUESTION", false)]
+#[case("INFORMATION_REQUEST", false)]
+#[case("QUESTION", true)]
 #[tokio::test]
 async fn pending_information_questions_transfer_with_identity_and_deadline(
+	#[case] kind: &str,
+	#[case] second: bool,
 	#[future] database: DatabaseFixture,
 ) {
 	let (_database, store, scope) = setup_store(database.await).await;
@@ -203,24 +208,29 @@ async fn pending_information_questions_transfer_with_identity_and_deadline(
 			tx.as_mut(),
 			thread_a.id,
 			from_run.id,
-			"QUESTION",
+			kind,
 			"Which chapter format?",
 			"q1-key",
 			None,
 		)
 		.await
 		.unwrap();
-		let (q2, _) = HumanRequest::admit(
-			tx.as_mut(),
-			thread_a.id,
-			from_run.id,
-			"INFORMATION_REQUEST",
-			"Supply customer constraints",
-			"q2-key",
-			None,
-		)
-		.await
-		.unwrap();
+		let q2 = if second {
+			let (q2, _) = HumanRequest::admit(
+				tx.as_mut(),
+				thread_a.id,
+				from_run.id,
+				"INFORMATION_REQUEST",
+				"Supply customer constraints",
+				"q2-key",
+				None,
+			)
+			.await
+			.unwrap();
+			Some(q2)
+		} else {
+			None
+		};
 		let waiting = RunState::Waiting(Box::new(WaitingState::Human {
 			request_id: q1.id,
 			answer_by: Some(deadline),
@@ -249,6 +259,28 @@ async fn pending_information_questions_transfer_with_identity_and_deadline(
 			.into_executor()
 			.await
 			.unwrap();
+		if let Some(other) = q2 {
+			assert!(matches!(
+				HumanRequest::transfer_questions(tx.as_mut(), from_run.id, to_run.id).await,
+				Err(Error::Refused(_))
+			));
+			for id in [q1.id, other.id] {
+				assert_eq!(load_request(tx.as_mut(), id).await.run_id(), from_run.id);
+			}
+			assert_eq!(
+				load_run(tx.as_mut(), from_run.id)
+					.await
+					.pending_human_request_id,
+				Some(q1.id)
+			);
+			assert_eq!(
+				load_run(tx.as_mut(), to_run.id)
+					.await
+					.pending_human_request_id,
+				None
+			);
+			return;
+		}
 		HumanRequest::transfer_questions(tx.as_mut(), from_run.id, to_run.id)
 			.await
 			.unwrap();
@@ -262,7 +294,7 @@ async fn pending_information_questions_transfer_with_identity_and_deadline(
 		tx.commit().await.unwrap();
 	}
 
-	let (saved_q1, saved_q2, saved_from, saved_to) = {
+	let (saved_q1, saved_from, saved_to) = {
 		let mut tx = store
 			.pool
 			.begin(&scope)
@@ -272,11 +304,11 @@ async fn pending_information_questions_transfer_with_identity_and_deadline(
 			.await
 			.unwrap();
 		let sq1 = load_request(tx.as_mut(), q1.id).await;
-		let sq2 = load_request(tx.as_mut(), q2.id).await;
+
 		let sf = load_run(tx.as_mut(), from_run.id).await;
 		let st = load_run(tx.as_mut(), to_run.id).await;
 		tx.commit().await.unwrap();
-		(sq1, sq2, sf, st)
+		(sq1, sf, st)
 	};
 
 	assert_eq!(saved_q1.id, q1.id);
@@ -285,12 +317,6 @@ async fn pending_information_questions_transfer_with_identity_and_deadline(
 	assert_eq!(saved_q1.run_id(), to_run.id);
 	assert_eq!(saved_q1.thread_id, thread_b.id);
 	assert!(saved_q1.response.is_none());
-
-	assert_eq!(saved_q2.id, q2.id);
-	assert_eq!(saved_q2.request_key, "q2-key");
-	assert_eq!(saved_q2.run_id(), to_run.id);
-	assert_eq!(saved_q2.thread_id, thread_b.id);
-	assert!(saved_q2.response.is_none());
 
 	assert_eq!(saved_from.pending_human_request_id, None);
 	assert_eq!(saved_to.pending_human_request_id, Some(q1.id));

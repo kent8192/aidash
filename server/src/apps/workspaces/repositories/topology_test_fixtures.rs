@@ -346,10 +346,9 @@ impl FixtureEnv {
 		)
 		.await
 		.unwrap()
-		.0
 	}
 
-	pub async fn hide_run_from(&self, revision: u64, subject: &str, run_id: Uuid) {
+	pub async fn hide_run_from(&self, revision: i64, subject: &str, run_id: Uuid) {
 		let bundle = serde_json::from_value(json!({
 			"tenant": self.tenant,
 			"subjects": {"alice": {"kind": "user"}, "bob": {"kind": "user"}},

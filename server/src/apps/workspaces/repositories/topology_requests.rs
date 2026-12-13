@@ -897,7 +897,7 @@ mod tests {
 		let child_alice = SubjectIdentity {
 			http_session: None,
 			credential_id: child_cred.credential.id,
-			tenant: env.tenant.clone().into(),
+			tenant: env.tenant.clone(),
 			subject: "alice".into(),
 		};
 		let mut child_access = Access::begin(&env.store, &child_alice).await.unwrap();

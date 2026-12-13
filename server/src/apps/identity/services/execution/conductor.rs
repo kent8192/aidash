@@ -991,6 +991,10 @@ impl WorkerAuthority {
 			)
 			.await?;
 		}
+		let coordination = Box::pin(migration::nodes::coordinate_for_topology(
+			f, run, op, &input,
+		))
+		.await?;
 		let mut lease = self.access.write().await;
 		lease.set_node(run.node.clone());
 		// As for task_assign, pin the requester-visible Catalog before the
@@ -1030,6 +1034,12 @@ impl WorkerAuthority {
 			access.finish(result).await
 		})
 		.await;
+		if let Some(coordination) = coordination {
+			drop(lease);
+			Box::pin(migration::nodes::finish(f, run, coordination)).await?;
+			lease = self.access.write().await;
+			lease.set_node(run.node.clone());
+		}
 		let mut output = match result {
 			Err(error) if batch::conflicted(&error) => {
 				// A simultaneous redelivery can commit its receipt on our last attempt.

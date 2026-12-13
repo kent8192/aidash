@@ -135,10 +135,13 @@ impl Handoff {
 		access: &mut Access,
 		conductor: &Run,
 		runtime: &teams::Runtime,
+		previous: &BTreeMap<String, Uuid>,
+		fresh: bool,
 	) -> Result<()> {
 		let Some(record) = &self.record else {
 			return Ok(());
 		};
+		let mut layers: BTreeMap<Uuid, BTreeSet<Uuid>> = BTreeMap::new();
 		let mut routes: BTreeMap<&str, BTreeSet<Uuid>> = BTreeMap::new();
 		for mapping in &record.plan.mappings {
 			for destination in &mapping.destinations {
@@ -175,8 +178,26 @@ impl Handoff {
 						)
 						.await?;
 						routes.entry(&source.holder).or_default().insert(receiver);
+						if !fresh && !previous.contains_key(&destination.holder) {
+							layers.entry(target.task).or_default().insert(old.task_id);
+						}
 					}
 				}
+			}
+		}
+		// New Tasks can read a single authorized source snapshot. A merge
+		// keeps each source distinct instead of picking an arbitrary Layer.
+		for (task, sources) in layers {
+			if sources.len() == 1
+				&& let Some(&source) = sources.first()
+			{
+				crate::apps::execution::repositories::task_pods::record_layer_source(
+					access.tx.native_mut(),
+					&access.identity.tenant,
+					task,
+					source,
+				)
+				.await?;
 			}
 		}
 		for (holder, targets) in routes {
@@ -231,7 +252,7 @@ pub(super) async fn prepare(
 		),
 		mappings: Vec::new(),
 	});
-	let approval = plan.requires_approval(mode) || input["from"] == "fresh";
+	let approval = plan.requires_approval(mode);
 	if approval && !topology_requests::migration_approved(access, &run.metadata(), input).await? {
 		let reason = if mode == Mode::Fixed {
 			"The requester fixed the Topology."
@@ -285,6 +306,7 @@ pub(super) async fn prepare(
 		}
 		runs.insert(holder.clone(), source);
 	}
+	nodes::ensure_coordinated_in(access, run, saved, doc, input).await?;
 	let record = Record {
 		plan,
 		signature: signature(input),

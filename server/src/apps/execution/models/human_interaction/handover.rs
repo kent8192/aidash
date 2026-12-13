@@ -91,6 +91,27 @@ pub(super) async fn transfer_questions(
 	if transferable.is_empty() {
 		return Ok(());
 	}
+	// A Run has a single durable Human wait. Do not retarget rows if
+	// their answers would have no consumer on the new Run.
+	let [question] = transferable.as_slice() else {
+		return Err(Error::Refused(
+			"Resolve simultaneous human questions before handing work over.".into(),
+		));
+	};
+	let (to_state, mut to_recovery) = decode(domain_phase(&to.phase), to.pending.0.clone())?;
+	if to.pending_human_request_id.is_some()
+		|| to.lease_owner.is_some()
+		|| !can_adopt_human_wait(to.step, &to_state, &to_recovery)
+	{
+		return Err(Error::Refused(
+			"Wait for a successor that can receive the human answer.".into(),
+		));
+	}
+	let request_id = question.id;
+	let answer_by = from_waiting
+		.as_ref()
+		.filter(|(id, ..)| *id == request_id)
+		.and_then(|(_, deadline, ..)| *deadline);
 	let transferred_ids: HashSet<Uuid> = transferable.iter().map(|row| row.id).collect();
 
 	// Release `task_executions_human_request_ref` on `from_run` before moving `run_id`.
@@ -150,44 +171,26 @@ pub(super) async fn transfer_questions(
 		}
 	}
 
-	let inherited_wait = from_waiting
-		.as_ref()
-		.filter(|(id, ..)| transferred_ids.contains(id))
-		.map(|(id, answer_by, ..)| (*id, *answer_by))
-		.or_else(|| {
-			transferable
-				.iter()
-				.find(|row| row.response.is_some())
-				.map(|row| (row.id, None))
-		});
-
-	if let Some((request_id, answer_by)) = inherited_wait
-		&& to.pending_human_request_id.is_none()
-		&& let Ok((to_state, mut to_recovery)) =
-			decode(domain_phase(&to.phase), to.pending.0.clone())
-		&& can_adopt_human_wait(to.step, &to_state, &to_recovery)
-	{
-		to_recovery.team_wait = false;
-		let waiting = RunState::Waiting(Box::new(WaitingState::Human {
-			request_id,
-			answer_by,
-			resume: ResumeState::Ready(ReadyState {}),
-		}));
-		let pending = encode(&waiting, &to_recovery)?;
-		Run::worker_context(tx).await?;
-		let (sql, values) = Query::update()
-			.table(Alias::new(Run::table_name()))
-			.value_expr(Alias::new("phase"), Expr::value("WAITING"))
-			.value_expr(Alias::new("pending"), Expr::value(pending))
-			.value_expr(
-				Alias::new("revision"),
-				Expr::col("revision").add(Expr::value(1_i64)),
-			)
-			.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
-			.and_where(Expr::col("id").eq(Expr::value(to_run)))
-			.build(PostgresQueryBuilder);
-		tx.execute(&sql, convert_values(values)).await?;
-	}
+	to_recovery.team_wait = false;
+	let waiting = RunState::Waiting(Box::new(WaitingState::Human {
+		request_id,
+		answer_by,
+		resume: ResumeState::Ready(ReadyState {}),
+	}));
+	let pending = encode(&waiting, &to_recovery)?;
+	Run::worker_context(tx).await?;
+	let (sql, values) = Query::update()
+		.table(Alias::new(Run::table_name()))
+		.value_expr(Alias::new("phase"), Expr::value("WAITING"))
+		.value_expr(Alias::new("pending"), Expr::value(pending))
+		.value_expr(
+			Alias::new("revision"),
+			Expr::col("revision").add(Expr::value(1_i64)),
+		)
+		.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
+		.and_where(Expr::col("id").eq(Expr::value(to_run)))
+		.build(PostgresQueryBuilder);
+	tx.execute(&sql, convert_values(values)).await?;
 
 	Ok(())
 }

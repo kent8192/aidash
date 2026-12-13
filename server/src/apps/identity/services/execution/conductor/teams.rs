@@ -905,7 +905,7 @@ async fn conduct_inner(
 	}
 	management.access.subjects = subjects;
 	runtime.members = members;
-	Box::pin(handoff.authorize(management.access, run, &runtime)).await?;
+	Box::pin(handoff.authorize(management.access, run, &runtime, &replaced, fresh)).await?;
 	for member_run in outgoing {
 		f.store
 			.control_in(
