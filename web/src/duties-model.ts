@@ -767,3 +767,28 @@ export function tailRefreshPlan(
       headMinSeq > targetFloorSeq,
   };
 }
+
+/** Fetches contiguous older event pages from `startCursor` down through `targetFloorSeq`, terminating only at `targetFloorSeq`, page exhaustion, empty page, or non-advancing cursor (#1656). */
+export async function fetchContiguousTail(
+  startCursor: number,
+  targetFloorSeq: number,
+  fetchPage: (beforeSeq: number) => Promise<DutyEvent[]>,
+  pageSize = 50,
+): Promise<DutyEvent[]> {
+  const collected: DutyEvent[] = [];
+  let cursor: number | null = startCursor;
+  while (cursor !== null && cursor > targetFloorSeq) {
+    const page = await fetchPage(cursor);
+    if (page.length === 0) break;
+    collected.push(...page);
+    const pageMin = oldestLoadedSeq(page);
+    if (pageMin === null || pageMin >= cursor) {
+      throw new Error("Event history pagination cursor did not advance");
+    }
+    if (page.length < pageSize || pageMin <= targetFloorSeq) {
+      break;
+    }
+    cursor = pageMin;
+  }
+  return collected;
+}

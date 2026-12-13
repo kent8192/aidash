@@ -4713,9 +4713,24 @@ test("DutyHistory shows waiting summary, loads older events via before_seq, guar
     "**/api/duties/duty-events-1/events/ev-failed-old/redeliver",
     (route) => {
       redeliveredPath = new URL(route.request().url()).pathname;
+      const burstRows = Array.from({ length: 1000 }, (_, i) => {
+        const seq = 1051 - i;
+        return {
+          id: `ev-burst-${seq}`,
+          seq,
+          source: "topic",
+          topic: "builds",
+          event_key: null,
+          received_at: "2026-12-13T10:04:00Z",
+          payload_visible: true,
+          chain_depth: 0,
+          outcome: "started",
+          reason: null,
+        };
+      });
       const replayRow = {
         id: "ev-replay",
-        seq: 52,
+        seq: 1052,
         source: "topic",
         topic: "builds",
         event_key: "sha-0",
@@ -4726,7 +4741,7 @@ test("DutyHistory shows waiting summary, loads older events via before_seq, guar
         outcome: "started",
         reason: null,
       };
-      allRows = [replayRow, ...allRows];
+      allRows = [replayRow, ...burstRows, ...allRows];
       return route.fulfill({ json: replayRow });
     },
   );
@@ -4779,7 +4794,7 @@ test("DutyHistory shows waiting summary, loads older events via before_seq, guar
   await expect(replayRow).toContainText("redelivered from: ev-failed-old");
   await expect(oldFailedRow).toBeVisible();
   await expect(list.locator('li[data-event-id="ev-filler-2"]')).toHaveCount(1);
-  await expect(list.locator("li[data-event-id]")).toHaveCount(52);
+  await expect(list.locator("li[data-event-id]")).toHaveCount(1052);
 
   await list.getByLabel("While busy").selectOption("latest_per_key");
   await expect(

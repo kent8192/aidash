@@ -21,6 +21,7 @@ import {
   definitionOf,
   emptyForm,
   eventLabel,
+  fetchContiguousTail,
   formOf,
   formProblems,
   formatTime,
@@ -665,30 +666,18 @@ function DutyTriggers({
     ],
     enabled: tailPlan.needed,
     placeholderData: (prev) => prev,
-    queryFn: async () => {
-      const collected: DutyEvent[] = [];
-      let cursor = tailPlan.headMinSeq;
-      for (
-        let pageIndex = 0;
-        pageIndex < 20 && cursor !== null;
-        pageIndex += 1
-      ) {
-        const page = await apiFetch<DutyEvent[]>(
-          `/api/duties/${duty}/events?before_seq=${cursor}`,
-        );
-        if (page.length === 0) break;
-        collected.push(...page);
-        const pageMin = oldestLoadedSeq(page);
-        if (
-          page.length < 50 ||
-          pageMin === null ||
-          (targetFloorSeq !== null && pageMin <= targetFloorSeq)
-        ) {
-          break;
-        }
-        cursor = pageMin;
+    queryFn: () => {
+      if (tailPlan.headMinSeq === null || targetFloorSeq === null) {
+        return Promise.resolve([] as DutyEvent[]);
       }
-      return collected;
+      return fetchContiguousTail(
+        tailPlan.headMinSeq,
+        targetFloorSeq,
+        (beforeSeq) =>
+          apiFetch<DutyEvent[]>(
+            `/api/duties/${duty}/events?before_seq=${beforeSeq}`,
+          ),
+      );
     },
     retry: false,
   });
@@ -837,7 +826,9 @@ function DutyTriggers({
   return (
     <div className="grid gap-2">
       <h4 className="text-xs font-medium text-faint">{words.triggers}</h4>
-      {error && <Alert>{error}</Alert>}
+      {(error || tailQuery.isError) && (
+        <Alert>{error || String(tailQuery.error)}</Alert>
+      )}
       <ul className="grid gap-1 text-xs">
         {(triggers.data ?? []).map((trigger) => (
           <li key={trigger.id} className="flex flex-wrap items-center gap-2">

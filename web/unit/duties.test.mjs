@@ -11,6 +11,7 @@ import {
   quietCompletion,
   dutyNoticeEntries,
   eventLabel,
+  fetchContiguousTail,
   formatWaitingDuration,
   mergeEventPages,
   oldestLoadedSeq,
@@ -565,4 +566,41 @@ test("tailRefreshPlan requests contiguous tail refresh when new head pushes rows
     headMinSeq: 3,
     needed: false,
   });
+});
+
+test("fetchContiguousTail crosses >20 pages after a burst and rejects stuck cursors", async () => {
+  const mkPage = (highSeq, count) =>
+    Array.from({ length: count }, (_, idx) => {
+      const seq = highSeq - idx;
+      return {
+        id: `ev-${seq}`,
+        seq,
+        received_at: "2026-12-13T10:00:00Z",
+        outcome: "started",
+        reason: null,
+      };
+    });
+
+  // 25 pages below head cursor 1251 down to targetFloorSeq = 1
+  let calls = 0;
+  const collected = await fetchContiguousTail(1251, 1, async (beforeSeq) => {
+    calls += 1;
+    const count = Math.min(50, beforeSeq - 1);
+    return mkPage(beforeSeq - 1, count);
+  });
+  assert.equal(calls, 25);
+  assert.equal(collected.length, 1250);
+  assert.equal(collected[0].seq, 1250);
+  assert.equal(collected[collected.length - 1].seq, 1);
+
+  // Stuck / non-advancing cursor throws rather than looping forever
+  let stuckCalls = 0;
+  await assert.rejects(
+    fetchContiguousTail(100, 1, async (beforeSeq) => {
+      stuckCalls += 1;
+      return mkPage(beforeSeq + 49, 50);
+    }),
+    /did not advance/,
+  );
+  assert.equal(stuckCalls, 1);
 });
