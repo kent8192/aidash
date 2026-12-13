@@ -1,6 +1,6 @@
 //! A busy recipient must roll back the entire queue notification, including earlier recipients.
 use super::{Message, RunInput, Store, notify_run_caused};
-use crate::apps::execution::tests::native_database::{DatabaseFixture, database};
+use crate::apps::execution::test_database::{DatabaseFixture, database};
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::{
 	NewTask, Thread,
