@@ -66,6 +66,11 @@ For #1498, `registry/0123_playbook_draft_tool` follows both
 `playbook_draft` in the PostgreSQL descriptor validator. Replacing the function
 requires SQL DDL. Reversal is refused while the operation is registered.
 
+For #1663, `registry/0125_playbook_definition_lock` updates the lock function
+from `execution/0285_gateway_row_locks` to recognize the Registry kind created
+by `registry/0119_playbooks`. PostgreSQL preserves the function's owner and
+grants across `CREATE OR REPLACE FUNCTION`. Reversal restores the old predicate.
+
 For #1497, `registry/0119_playbooks` renames the Registry kind `topology` to
 `playbook` and rewrites every saved Topology definition as a one-Task Playbook
 (Task `main`, each Participant a filled seat, no Work Queue source and no

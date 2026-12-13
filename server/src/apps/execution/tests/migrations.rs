@@ -796,6 +796,13 @@ async fn reverse_task_executions(
 	{
 		renamed.push(source.get_migration(app, name).await.unwrap());
 	}
+	// Reverse the replacement before dropping execution's original lock function.
+	renamed.push(
+		source
+			.get_migration("registry", "0125_playbook_definition_lock")
+			.await
+			.unwrap(),
+	);
 	executor.rollback_migrations(&renamed).await.unwrap();
 }
 
@@ -908,7 +915,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
-	assert_eq!(head("registry"), ["0123_playbook_draft_tool"]);
+	assert_eq!(head("registry"), ["0125_playbook_definition_lock"]);
 	assert_eq!(head("identity"), ["0180_cell_generation"]);
 	assert_eq!(head("execution"), ["0293_egress_attachment_deadline"]);
 	assert_eq!(
@@ -7291,6 +7298,7 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0121_playbook_tools"),
 	("registry", "0122_model_image_cap"),
 	("registry", "0123_playbook_draft_tool"),
+	("registry", "0125_playbook_definition_lock"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
 	("execution", "0204_drive_copy_contract"),
@@ -11202,6 +11210,7 @@ async fn saved_topologies_become_one_task_playbooks(#[future] fresh_database: Mi
 			("registry", "0120_playbooks_state"),
 			("registry", "0121_playbook_tools"),
 			("registry", "0123_playbook_draft_tool"),
+			("registry", "0125_playbook_definition_lock"),
 			("workspaces", "0097_playbooks"),
 			("workspaces", "0098_duty_playbook_halt"),
 			("workspaces", "0137_merge_webhook_secrets_and_findings"),
