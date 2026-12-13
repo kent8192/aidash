@@ -4872,12 +4872,12 @@ async fn latest_per_key_rejected_outside_topic_triggers_and_supersedes_at_head(
 		"INSERT INTO duty_triggers (id, tenant, thread_id, duty_id, kind, node, topic, while_busy, allow_own_events, created_at, created_by) VALUES ($1, $2, $3, $4, 'topic', $5, 'builds', 'latest_per_key', false, $6, $7)",
 	)
 	.bind(topic_trigger_id)
-	.bind(&TEST_FIXTURE.tenant)
+	.bind("acme")
 	.bind(thread)
 	.bind(id)
-	.bind(aidash_domain::nodes::NodeName::derived(&TEST_FIXTURE.tenant).to_string())
+	.bind(aidash_domain::nodes::NodeName::derived("acme").to_string())
 	.bind(now)
-	.bind(&TEST_FIXTURE.subject)
+	.bind("alice")
 	.execute(pool)
 	.await
 	.unwrap();
@@ -4896,7 +4896,7 @@ async fn latest_per_key_rejected_outside_topic_triggers_and_supersedes_at_head(
 			"INSERT INTO duty_events (id, tenant, thread_id, duty_id, trigger_id, received_at, source, topic, event_key, event_id, chain_depth, attempts, payload, payload_bytes, payload_visible, outcome) VALUES ($1, $2, $3, $4, $5, $6, 'topic', 'builds', $7, $1, 0, 0, $8, 10, true, 'pending')",
 		)
 		.bind(ev_id)
-		.bind(&TEST_FIXTURE.tenant)
+		.bind("acme")
 		.bind(thread)
 		.bind(id)
 		.bind(topic_trigger_id)
@@ -5167,14 +5167,14 @@ async fn event_refused_when_tenant_retained_bytes_exceeded_without_charging_core
 		"INSERT INTO core_capacity_limits (tenant, retained_bytes, revision) VALUES ($1, 32, 1) \
 		 ON CONFLICT (tenant) DO UPDATE SET retained_bytes = 32, revision = core_capacity_limits.revision + 1",
 	)
-	.bind(&TEST_FIXTURE.tenant)
+	.bind("acme")
 	.execute(pool)
 	.await
 	.unwrap();
 
 	let quota_before: Option<(i64, i64)> =
 		sqlx::query_as("SELECT used_bytes, reserved_bytes FROM core_quotas WHERE tenant = $1")
-			.bind(&TEST_FIXTURE.tenant)
+			.bind("acme")
 			.fetch_optional(pool)
 			.await
 			.unwrap();
@@ -5191,7 +5191,7 @@ async fn event_refused_when_tenant_retained_bytes_exceeded_without_charging_core
 	// Event accounting never mutates core_quotas.
 	let quota_after: Option<(i64, i64)> =
 		sqlx::query_as("SELECT used_bytes, reserved_bytes FROM core_quotas WHERE tenant = $1")
-			.bind(&TEST_FIXTURE.tenant)
+			.bind("acme")
 			.fetch_optional(pool)
 			.await
 			.unwrap();
@@ -5401,7 +5401,7 @@ async fn revoking_node_read_blocks_topic_delivery_and_redelivery_without_leaking
 			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'node_read_guard', false)",
 		)
 		.bind(wid)
-		.bind(&TEST_FIXTURE.tenant)
+		.bind("acme")
 		.bind(thread_id)
 		.bind(watcher_run.task_id)
 		.bind(watcher_run.id)
@@ -5675,7 +5675,7 @@ async fn loop_guard_survives_delegation_and_stops_chain_at_depth_8(
 					 VALUES ($1, $2, $3, $4, $5, $6, '1.0.0', $6, '1.0.0', '{}'::jsonb, $7, 'Hop 3 Subnode', 'active', now(), $8, 'fp')",
 				)
 				.bind(Uuid::new_v4())
-				.bind(&TEST_FIXTURE.tenant)
+				.bind("acme")
 				.bind(&node)
 				.bind(conductor_run.id)
 				.bind(parent_task)
@@ -5777,7 +5777,7 @@ async fn loop_guard_survives_delegation_and_stops_chain_at_depth_8(
 						 VALUES ($1, $2, $3, $4, $5, $6, $7)",
 					)
 					.bind(journal_subnode)
-					.bind(&TEST_FIXTURE.tenant)
+					.bind("acme")
 					.bind(&node)
 					.bind(thread_id)
 					.bind(sequence)
@@ -5802,7 +5802,7 @@ async fn loop_guard_survives_delegation_and_stops_chain_at_depth_8(
 					 VALUES ($1, $2, $3, 'router', $4, 'python', 'print(\"act\")', '{}', now())",
 				)
 				.bind(emitter_run.task_id)
-				.bind(&TEST_FIXTURE.tenant)
+				.bind("acme")
 				.bind(duty)
 				.bind(prev_event_id)
 				.execute(pool)
@@ -6006,7 +6006,7 @@ async fn delayed_event_correlation_replaces_cancels_and_fires_once_with_late_res
 	let pool = c.f.store.pool.fixture_driver();
 	let count: i64 =
 		sqlx::query_scalar("SELECT COUNT(*) FROM duty_delayed_events WHERE tenant = $1")
-			.bind(&TEST_FIXTURE.tenant)
+			.bind("acme")
 			.fetch_one(pool)
 			.await
 			.unwrap();
@@ -6190,7 +6190,7 @@ async fn completion_and_watcher_skip_at_storage_limit_and_delayed_events_paginat
 		"INSERT INTO core_capacity_limits (tenant, retained_bytes, revision) VALUES ($1, 1, 1) \
 		 ON CONFLICT (tenant) DO UPDATE SET retained_bytes = 1, revision = core_capacity_limits.revision + 1",
 	)
-	.bind(&TEST_FIXTURE.tenant)
+	.bind("acme")
 	.execute(pool)
 	.await
 	.unwrap();
@@ -6228,7 +6228,7 @@ async fn completion_and_watcher_skip_at_storage_limit_and_delayed_events_paginat
 	sqlx::query(
 		"UPDATE core_capacity_limits SET retained_bytes = NULL, revision = revision + 1 WHERE tenant = $1",
 	)
-	.bind(&TEST_FIXTURE.tenant)
+	.bind("acme")
 	.execute(pool)
 	.await
 	.unwrap();
@@ -6253,7 +6253,7 @@ async fn completion_and_watcher_skip_at_storage_limit_and_delayed_events_paginat
 			 VALUES ($1, $2, $3, 'unused', $4, $5, '{}'::jsonb, 2, $6, 0, $6, $6)",
 		)
 		.bind(Uuid::now_v7())
-		.bind(&TEST_FIXTURE.tenant)
+		.bind("acme")
 		.bind(&node)
 		.bind(format!("pad-{i}"))
 		.bind(Uuid::now_v7())
@@ -6422,7 +6422,7 @@ async fn concurrent_senders_to_distinct_duties_cannot_exceed_retained_bytes_and_
 		"INSERT INTO core_capacity_limits (tenant, retained_bytes, revision) VALUES ($1, 40, 1) \
 		 ON CONFLICT (tenant) DO UPDATE SET retained_bytes = 40, revision = core_capacity_limits.revision + 1",
 	)
-	.bind(&TEST_FIXTURE.tenant)
+	.bind("acme")
 	.execute(driver)
 	.await
 	.unwrap();
@@ -6439,7 +6439,7 @@ async fn concurrent_senders_to_distinct_duties_cannot_exceed_retained_bytes_and_
 		"SELECT (SELECT COALESCE(SUM(payload_bytes), 0)::bigint FROM duty_events WHERE tenant = $1) + \
 		        (SELECT COALESCE(SUM(payload_bytes), 0)::bigint FROM duty_delayed_events WHERE tenant = $1)",
 	)
-	.bind(&TEST_FIXTURE.tenant)
+	.bind("acme")
 	.fetch_one(driver)
 	.await
 	.unwrap();
@@ -6447,7 +6447,7 @@ async fn concurrent_senders_to_distinct_duties_cannot_exceed_retained_bytes_and_
 
 	// Clear events and raise cap to 40 bytes to test delayed replacement delta under quota lock.
 	sqlx::query("DELETE FROM duty_events WHERE tenant = $1")
-		.bind(&TEST_FIXTURE.tenant)
+		.bind("acme")
 		.execute(driver)
 		.await
 		.unwrap();
@@ -6496,11 +6496,9 @@ async fn delayed_event_emit_and_cancel_advertise_unsafe_replay_contract(
 
 	let c = capability_fixture.await;
 	let run = admit(&c).await;
-	let leased =
-		c.f.store
-			.lease_run(&TEST_FIXTURE.tenant, run.id)
-			.await
-			.unwrap();
+	let worker = Uuid::now_v7();
+	let leased = c.f.store.lease_run(worker, 300).await.unwrap().unwrap();
+	assert_eq!(leased.id, run.id);
 	// Simulate an interrupted (STARTED, uncompleted) event_emit and event_cancel call;
 	// invocation_start must refuse replay (UNCERTAIN) instead of overwriting/deleting newer timers.
 	for (call_key, tool, input) in [
@@ -6518,8 +6516,9 @@ async fn delayed_event_emit_and_cancel_advertise_unsafe_replay_contract(
 		let first =
 			c.f.store
 				.invocation_start(
-					&TEST_FIXTURE.tenant,
+					&TEST_FIXTURE,
 					&leased,
+					worker,
 					call_key.as_str(),
 					tool,
 					&input,
@@ -6531,8 +6530,9 @@ async fn delayed_event_emit_and_cancel_advertise_unsafe_replay_contract(
 		let replay =
 			c.f.store
 				.invocation_start(
-					&TEST_FIXTURE.tenant,
+					&TEST_FIXTURE,
 					&leased,
+					worker,
 					call_key.as_str(),
 					tool,
 					&input,
@@ -6593,7 +6593,7 @@ async fn event_history_before_seq_pages_older_failures_and_redeliver_rejects_dep
 			 VALUES ($1, $2, $3, $4, $5, $6, 'webhook', $1, $7, 0, $8, 10, true, $9, $10)",
 		)
 		.bind(ev_id)
-		.bind(&TEST_FIXTURE.tenant)
+		.bind("acme")
 		.bind(thread_id)
 		.bind(duty)
 		.bind(trig_id)
@@ -6613,7 +6613,7 @@ async fn event_history_before_seq_pages_older_failures_and_redeliver_rejects_dep
 			 VALUES ($1, $2, $3, $4, $5, $6, 'webhook', $1, 0, 0, $7, 10, true, 'started')",
 		)
 		.bind(filler)
-		.bind(&TEST_FIXTURE.tenant)
+		.bind("acme")
 		.bind(thread_id)
 		.bind(duty)
 		.bind(trig_id)
