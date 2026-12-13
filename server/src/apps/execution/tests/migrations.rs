@@ -6,8 +6,8 @@ use aidash_server::apps::workspaces::models::Thread;
 use deployment::{deployment_command, deployment_command_excluding};
 use reinhardt::db::backends::DatabaseConnection as BackendConnection;
 use reinhardt::db::migrations::{
-	DatabaseMigrationExecutor, DatabaseMigrationRecorder, FilesystemSource, MigrationPlan,
-	MigrationSource, SqlDialect, build_state_from_files,
+	DatabaseMigrationExecutor, DatabaseMigrationRecorder, FilesystemSource, Migration,
+	MigrationPlan, MigrationSource, SqlDialect, build_state_from_files,
 };
 use reinhardt::db::orm::Model;
 use reinhardt::db::orm::connection::DatabaseConnectionLease;
@@ -492,13 +492,23 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 /// hung reversal, so it is generous (#1016).
 const REVERSE_TO_ZERO: Duration = Duration::from_secs(120);
 
+// Read one snapshot per rollback. FilesystemSource::get_migration parses
+// every file on each call, including for a lookup by name.
+fn migration_in(history: &[Migration], app: &str, name: &str) -> Migration {
+	history
+		.iter()
+		.find(|m| m.app_label == app && m.name == name)
+		.unwrap_or_else(|| panic!("missing migration {app}.{name}"))
+		.clone()
+}
+
 /// Reverses the rename of `runs` (#1009), and the Stint trigger that names the
 /// renamed table, as a dependency-ordered rollback would, so an earlier
 /// migration that names the table can be rolled back alone on a full history.
 async fn reverse_task_executions(
-	executor: &mut reinhardt::db::migrations::DatabaseMigrationExecutor,
-	source: &FilesystemSource,
-) {
+	fixture: &MigrationFixture,
+	history: Vec<Migration>,
+) -> DatabaseMigrationExecutor {
 	let mut renamed = Vec::new();
 	for name in [
 		"0150_task_executions",
@@ -527,22 +537,25 @@ async fn reverse_task_executions(
 		"0186_handover_previews_state",
 		"0187_plugin_data_file_count",
 	] {
-		renamed.push(source.get_migration("execution", name).await.unwrap());
+		renamed.push(migration_in(&history, "execution", name));
 	}
 	for &(app, name) in GOAL_MIGRATIONS
 		.iter()
 		.filter(|(app, name)| *app == "execution" || *name == "0034_completion_settlement_v2")
 		.chain(DRIVE_MIGRATIONS)
 	{
-		renamed.push(source.get_migration(app, name).await.unwrap());
+		renamed.push(migration_in(&history, app, name));
 	}
 	for &(app, name) in SCRATCH_MIGRATIONS
 		.iter()
 		.filter(|(app, _)| *app == "execution")
 	{
-		renamed.push(source.get_migration(app, name).await.unwrap());
+		renamed.push(migration_in(&history, app, name));
 	}
+	let mut executor =
+		DatabaseMigrationExecutor::new(fixture.connection.clone()).with_migration_history(history);
 	executor.rollback_migrations(&renamed).await.unwrap();
+	executor
 }
 
 const DRIVE_MIGRATIONS: &[(&str, &str)] = &[
@@ -2873,28 +2886,30 @@ async fn compaction_storage_cutover_preserves_approval_tables_and_reverses(
         .unwrap();
 		assert_eq!(actual, exists, "{table}.{column}");
 	}
-	let source =
-		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"));
-	let state = source
-		.get_migration("execution", "0124_remove_compaction_decision_storage_state")
-		.await
-		.unwrap();
-	let database = source
-		.get_migration("execution", "0123_remove_compaction_decision_storage")
-		.await
-		.unwrap();
-	let generated_state = source
-		.get_migration("execution", "0126_remove_generated_compaction_state")
-		.await
-		.unwrap();
-	let generated_database = source
-		.get_migration("execution", "0125_remove_generated_compaction")
-		.await
-		.unwrap();
-	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone())
-		.with_migration_history(source.all_migrations().await.unwrap());
+	let history =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+			.all_migrations()
+			.await
+			.unwrap();
+	let state = migration_in(
+		&history,
+		"execution",
+		"0124_remove_compaction_decision_storage_state",
+	);
+	let database = migration_in(
+		&history,
+		"execution",
+		"0123_remove_compaction_decision_storage",
+	);
+	let generated_state = migration_in(
+		&history,
+		"execution",
+		"0126_remove_generated_compaction_state",
+	);
+	let generated_database =
+		migration_in(&history, "execution", "0125_remove_generated_compaction");
 	// Their reversals recreate foreign keys to `runs`.
-	reverse_task_executions(&mut executor, &source).await;
+	let mut executor = reverse_task_executions(&fixture, history).await;
 	executor
 		.rollback_migrations(&[database, state, generated_database, generated_state])
 		.await
@@ -2949,20 +2964,15 @@ async fn generated_summary_storage_cutover_reverses(#[future] fresh_database: Mi
 			.await
 			.unwrap();
 	assert!(present.is_none());
-	let source =
-		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"));
-	let database = source
-		.get_migration("execution", "0127_remove_generated_summary")
-		.await
-		.unwrap();
-	let state = source
-		.get_migration("execution", "0128_remove_generated_summary_state")
-		.await
-		.unwrap();
-	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone())
-		.with_migration_history(source.all_migrations().await.unwrap());
+	let history =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+			.all_migrations()
+			.await
+			.unwrap();
+	let database = migration_in(&history, "execution", "0127_remove_generated_summary");
+	let state = migration_in(&history, "execution", "0128_remove_generated_summary_state");
 	// Its reversal recreates a foreign key to `runs`.
-	reverse_task_executions(&mut executor, &source).await;
+	let mut executor = reverse_task_executions(&fixture, history).await;
 	executor
 		.rollback_migrations(&[database, state])
 		.await
