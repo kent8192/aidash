@@ -5922,7 +5922,7 @@ async fn topic_trigger_fans_out_with_shared_event_id_and_idempotent_replay(
 	// and never fans out or creates an extra row/Task on sibling subscriber `duty_a`.
 	let task_a: Uuid = serde_json::from_value(events_a[0]["task_id"].clone()).unwrap();
 	let ev_b_id: Uuid = serde_json::from_value(events_b[0]["id"].clone()).unwrap();
-	fail_task_run(&c, task_b).await;
+	intake_fixtures::set_task_status(&c, task_b, "FAILED").await;
 	pass(&c.f, Utc::now()).await.unwrap();
 	let failed_b = events_of(&c, duty_b).await;
 	assert_eq!(failed_b[0]["outcome"], "failed");
