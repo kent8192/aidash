@@ -133,7 +133,27 @@ impl TestEnv {
 		.unwrap();
 	}
 
-	async fn create_run(&self, thread_id: Uuid, task_id: Uuid, agent_id: &str) -> Run {
+	async fn create_run(&self, thread_id: Uuid, title: &str, agent_id: &str) -> Run {
+		let task = self
+			.store
+			.create_task(
+				&self.scope,
+				thread_id,
+				&NewTask {
+					title: title.into(),
+					description: title.into(),
+					goal: None,
+					task_model: None,
+					requirements: json!({}),
+					dependencies: Vec::new(),
+					parent_id: None,
+				},
+				"alice",
+				None,
+			)
+			.await
+			.unwrap();
+
 		let run_id = Uuid::new_v4();
 		let home_node = format!("{}/{}", self.store.deployment, self.node);
 		let context = serde_json::to_value(aidash_domain::context::Context::default()).unwrap();
@@ -158,7 +178,7 @@ impl TestEnv {
 				.values_panic::<_, reinhardt::query::Value>([
 					run_id.into(),
 					"acme".into(),
-					task_id.into(),
+					task.id.into(),
 					thread_id.into(),
 					home_node.into(),
 					self.node.as_str().into(),
@@ -593,35 +613,9 @@ async fn item_record_collects_strictly_for_target_run_without_creator_read_depen
 		.create_thread(&env.scope, "alice", "Item Evidence Isolation")
 		.await
 		.unwrap();
-	let task_input = NewTask {
-		title: "Participant work".into(),
-		description: "Do work".into(),
-		goal: None,
-		task_model: None,
-		requirements: json!({}),
-		dependencies: Vec::new(),
-		parent_id: None,
-	};
-	let participant_task = env
-		.store
-		.create_task(&env.scope, thread.id, &task_input, "alice", None)
-		.await
-		.unwrap();
-	let creator_task = env
-		.store
-		.create_task(&env.scope, thread.id, &task_input, "alice", None)
-		.await
-		.unwrap();
-
-	let creator_run = env
-		.create_run(thread.id, creator_task.id, "conductor")
-		.await;
-	let mut target_run = env
-		.create_run(thread.id, participant_task.id, "reader")
-		.await;
-	let sibling_run = env
-		.create_run(thread.id, participant_task.id, "reader")
-		.await;
+	let creator_run = env.create_run(thread.id, "Create queue", "conductor").await;
+	let mut target_run = env.create_run(thread.id, "Target item", "reader").await;
+	let sibling_run = env.create_run(thread.id, "Sibling item", "reader").await;
 
 	let target_area = env.create_area(&target_run, "alice").await;
 	// The same owner, Thread and Agent share one scope across Runs.
@@ -656,7 +650,7 @@ async fn item_record_collects_strictly_for_target_run_without_creator_read_depen
 			now - chrono::Duration::seconds(5),
 		)
 		.await;
-	// Sibling Run on the same Task runs a newer command that must never leak into target_run.
+	// Sibling Run in the same Thread runs a newer command that must never leak into target_run.
 	env.insert_shell_op(
 		&sibling_run,
 		target_area,
@@ -818,26 +812,7 @@ async fn item_record_bounds_command_outputs_and_resolves_planned_completion_atta
 		.create_thread(&env.scope, "alice", "Bounded Outputs")
 		.await
 		.unwrap();
-	let task = env
-		.store
-		.create_task(
-			&env.scope,
-			thread.id,
-			&NewTask {
-				title: "Bounded".into(),
-				description: "Run 9 commands".into(),
-				goal: None,
-				task_model: None,
-				requirements: json!({}),
-				dependencies: Vec::new(),
-				parent_id: None,
-			},
-			"alice",
-			None,
-		)
-		.await
-		.unwrap();
-	let mut run = env.create_run(thread.id, task.id, "reader").await;
+	let mut run = env.create_run(thread.id, "Run 9 commands", "reader").await;
 	let area_id = env.create_area(&run, "alice").await;
 
 	let head = "h".repeat(evidence::OUTPUT_EDGE_BYTES);
@@ -927,7 +902,7 @@ async fn item_record_bounds_command_outputs_and_resolves_planned_completion_atta
 	.await
 	.unwrap();
 	tx.commit().await.unwrap();
-	let mut completion = Completion::new(task.id, "k", "done".into(), None);
+	let mut completion = Completion::new(run.task_id, "k", "done".into(), None);
 	completion.message_id = message_id;
 	completion.attachments = vec![attachment_id];
 	run.context.final_completion = Some(Box::new(completion));
@@ -977,26 +952,7 @@ async fn item_record_rechecks_file_and_attachment_visibility_and_forbids_unautho
 		.create_thread(&env.scope, "alice", "Visibility Checks")
 		.await
 		.unwrap();
-	let task = env
-		.store
-		.create_task(
-			&env.scope,
-			thread.id,
-			&NewTask {
-				title: "Private files".into(),
-				description: "Check visibility".into(),
-				goal: None,
-				task_model: None,
-				requirements: json!({}),
-				dependencies: Vec::new(),
-				parent_id: None,
-			},
-			"alice",
-			None,
-		)
-		.await
-		.unwrap();
-	let run = env.create_run(thread.id, task.id, "reader").await;
+	let run = env.create_run(thread.id, "Private files", "reader").await;
 
 	// Case 1: Private Drive file owned by alice cannot be authorized for non-admin bob.
 	env.insert_drive_file(&run, "alice", 1, "private/alice/secret.txt", b"secret")
@@ -1022,7 +978,9 @@ async fn item_record_rechecks_file_and_attachment_visibility_and_forbids_unautho
 	assert!(matches!(wrong_tenant, Err(Error::Forbidden)));
 
 	// Case 3: Denied message.read forbids run attachment collection.
-	let run_msg = env.create_run(thread.id, task.id, "reader").await;
+	let run_msg = env
+		.create_run(thread.id, "Message visibility", "reader")
+		.await;
 	let sender = run_msg.executor_subject(env.store.deployment.as_str());
 	env.insert_message_attachment(&run_msg, &sender, "hidden.txt", b"hidden")
 		.await;
