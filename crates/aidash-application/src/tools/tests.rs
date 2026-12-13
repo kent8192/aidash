@@ -1911,6 +1911,35 @@ fn the_file_read_selector_rule_rejects_a_call_without_a_selector() {
 	);
 }
 
+#[rstest]
+#[case::scope("scope", "drive")]
+#[case::path("path", "local.pdf")]
+#[case::file("file_id", "reference")]
+#[case::attachment("attachment_id", "attachment")]
+fn drive_reads_exclude_other_non_null_selectors(#[case] field: &str, #[case] value: &str) {
+	let mut schema = json!({"type":"object","properties":{
+		"drive":{"type":["object","null"]}, "scope":{"type":["string","null"]},
+		"path":{"type":["string","null"]}, "file_id":{"type":["string","null"]},
+		"attachment_id":{"type":["string","null"]}, "page":{"type":"integer"}
+	}});
+	super::with_selector_rule("file_read", &mut schema);
+	let mut input = json!({"drive":{"node":"books","path":"volume.pdf"},"page":164});
+	super::check_call_arguments("file_read", &schema, &input).unwrap();
+	input[field] = json!(value);
+	assert!(
+		matches!(super::check_call_arguments("file_read", &schema, &input),
+		Err(Error::Invalid(message)) if message.contains("leave scope"))
+	);
+	input[field] = Value::Null;
+	super::check_call_arguments("file_read", &schema, &input).unwrap();
+	super::check_call_arguments(
+		"file_read",
+		&schema,
+		&json!({"drive":null, "scope":"reference_documents", "file_id":"ref"}),
+	)
+	.unwrap();
+}
+
 fn selector_rule_rejects_and_accepts(name: &str, schema: &Value, valid: Value, needs: &str) {
 	let fields = schema["properties"].as_object().unwrap();
 	let expected = format!("invalid arguments: {name} needs {needs}; the call had none");

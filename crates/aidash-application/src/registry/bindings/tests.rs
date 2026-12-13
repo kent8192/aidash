@@ -2129,6 +2129,7 @@ impl ProviderSet for CurrentProviders {
 	async fn bind(&self, _: &Run, binding: &ResolvedBinding) -> Result<Arc<dyn ExecutionTool>> {
 		let descriptor: ToolDescriptor = serde_json::from_value(binding.definition.config.clone())?;
 		Ok(Arc::new(SharedReader {
+			operation: descriptor.operation.clone(),
 			contract: self.contract(&descriptor, &binding.identity)?,
 		}))
 	}
@@ -2141,13 +2142,14 @@ impl BindingAuthority for CurrentProviders {
 }
 /// Provider code that always derives a batchable call, so only the Binding decides.
 struct SharedReader {
+	operation: String,
 	contract: ToolContract,
 }
 #[async_trait]
 impl ExecutionTool for SharedReader {
 	fn specification(&self) -> ToolSpec {
 		ToolSpec {
-			name: "file_read".into(),
+			name: self.operation.clone(),
 			description: String::new(),
 			parameters: json!({"type":"object"}),
 		}
@@ -2271,8 +2273,17 @@ async fn pinned_drive_reader_distinguishes_read_and_search_scope(#[case] drive: 
 	assert_eq!(read.description.contains("scope = null"), drive);
 	assert!(!search.description.contains("scope = null"));
 	assert_eq!(read.parameters["properties"], schema["properties"]);
+	let mixed = json!({"drive":{"node":"books","path":"volume.pdf"},"scope":"drive"});
+	assert_eq!(search.parameters, schema);
+	if !drive {
+		assert!(read.parameters.get("not").is_none());
+	}
 	if drive {
+		let error = crate::tools::check_call_arguments("file_read", &read.parameters, &mixed)
+			.expect_err("Drive and scope must be rejected before dispatch");
+		assert!(matches!(error, Error::Invalid(message) if message.contains("leave scope")));
 		let input = json!({"drive":{"node":"books","path":"volume.pdf"},"scope":null});
+		crate::tools::check_call_arguments("file_read", &read.parameters, &input).unwrap();
 		assert_eq!(
 			tools["file_read"]
 				.invoke(&run, input.clone(), "read-drive")
