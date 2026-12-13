@@ -705,16 +705,46 @@ pub async fn emit(
 			events::MAX_EVENT_BYTES
 		)));
 	}
-	if input.deliver_at.is_some() {
-		return Err(Error::Invalid(
-			"delayed events require the delayed event scheduler".into(),
-		));
-	}
-	let requested_node = input.node.as_deref().unwrap_or(run.node.as_str());
 	let mut access = caller_access(f, run, "emit").await?;
 	let tenant = access.identity.tenant.clone();
 	let event_id = deterministic_event_id(run.id, call_key);
 	let now = Utc::now();
+	if let Some(deliver_at) = input.deliver_at {
+		let key = input
+			.key
+			.as_deref()
+			.map(str::trim)
+			.filter(|k| !k.is_empty())
+			.ok_or_else(|| Error::Invalid("delayed events require a non-empty key".into()))?
+			.to_owned();
+		let requested_node = input.node.as_deref().unwrap_or(run.node.as_str());
+		let result: Result<()> = async {
+			let node = check_node_permission(&mut access, requested_node, "node.use").await?;
+			let cause = repository::resolve_cause(&mut **access.tx, &tenant, run.task_id).await?;
+			repository::upsert_delayed_event(
+				&mut **access.tx,
+				&tenant,
+				&node,
+				topic,
+				&key,
+				event_id,
+				input.payload.clone(),
+				deliver_at,
+				&cause,
+				now,
+			)
+			.await?;
+			Ok(())
+		}
+		.await;
+		access.finish(result).await?;
+		return Ok(json!({
+			"event_id": event_id,
+			"delayed": true,
+			"deliver_at": deliver_at,
+		}));
+	}
+	let requested_node = input.node.as_deref().unwrap_or(run.node.as_str());
 	let mut wake_duties = Vec::new();
 	let result: Result<(usize, bool)> = async {
 		let node = check_node_permission(&mut access, requested_node, "node.use").await?;
@@ -801,20 +831,116 @@ pub async fn emit(
 pub async fn cancel(f: &Federation, run: &aidash_domain::Run, input: Value) -> Result<Value> {
 	let input: aidash_application::duties::tool::EventCancel =
 		serde_json::from_value(input).map_err(|error| Error::Invalid(error.to_string()))?;
-	if input.topic.trim().is_empty() || input.key.trim().is_empty() {
+	let topic = input.topic.trim();
+	let key = input.key.trim();
+	if topic.is_empty() || topic.len() > events::MAX_TOPIC_BYTES || key.is_empty() {
 		return Err(Error::Invalid(
 			"event_cancel requires non-empty topic and key".into(),
 		));
 	}
 	let requested_node = input.node.as_deref().unwrap_or(run.node.as_str());
 	let mut access = caller_access(f, run, "cancel").await?;
+	let tenant = access.identity.tenant.clone();
 	let result: Result<bool> = async {
-		check_node_permission(&mut access, requested_node, "node.use").await?;
-		Ok(false)
+		let node = check_node_permission(&mut access, requested_node, "node.use").await?;
+		repository::cancel_delayed_event(&mut **access.tx, &tenant, &node, topic, key).await
 	}
 	.await;
 	let cancelled = access.finish(result).await?;
 	Ok(json!({"cancelled": cancelled}))
+}
+
+/// Fires Delayed Events whose `deliver_at <= now` on the 15 s scheduler pass
+/// (#1656). Returns how many events were fanned out into `duty_events`.
+pub(super) async fn deliver_due_delayed(f: &Federation, now: DateTime<Utc>) -> Result<usize> {
+	const BATCH: u64 = 256;
+	let due = repository::due_delayed_events(&f.store.pool, now, BATCH).await?;
+	let mut fired = 0;
+	for item in due {
+		match fire_delayed_event(f, &item.tenant, item.id, now).await {
+			Ok(true) => fired += 1,
+			Ok(false) => {}
+			Err(error) => {
+				tracing::warn!(%error, delayed = %item.id, "due delayed Duty event failed to fan out");
+			}
+		}
+	}
+	Ok(fired)
+}
+
+async fn fire_delayed_event(
+	f: &Federation,
+	tenant: &str,
+	delayed_id: Uuid,
+	now: DateTime<Utc>,
+) -> Result<bool> {
+	let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
+	let (fired, unreceived) = f
+		.store
+		.pool
+		.scoped(&scope, async |tx| {
+			let Some(delayed) =
+				repository::take_delayed_event(&mut **tx, tenant, delayed_id, now).await?
+			else {
+				return Ok((false, false));
+			};
+			let subscribers =
+				repository::topic_subscribers(&mut **tx, tenant, &delayed.node, &delayed.topic)
+					.await?;
+			let too_deep = delayed.chain_depth > events::MAX_CHAIN_DEPTH;
+			let mut delivered_count = 0_usize;
+			for sub in subscribers {
+				if delayed.cause_duty_id == Some(sub.duty_id) && !sub.allow_own_events {
+					continue;
+				}
+				let Some(duty) =
+					duty_repository::load(&mut **tx, tenant, sub.duty_id, true).await?
+				else {
+					continue;
+				};
+				if repository::has_event_id(&mut **tx, tenant, duty.id, delayed.event_id).await? {
+					delivered_count += 1;
+					continue;
+				}
+				let row = DutyEvent {
+					id: Uuid::now_v7(),
+					duty_id: duty.id,
+					trigger_id: sub.trigger_id,
+					seq: 0,
+					source: EventSource::Delayed,
+					topic: Some(delayed.topic.clone()),
+					event_key: Some(delayed.event_key.clone()),
+					event_id: delayed.event_id,
+					cause_task_id: delayed.cause_task_id,
+					cause_duty_id: delayed.cause_duty_id,
+					chain_depth: delayed.chain_depth,
+					redelivered_from: None,
+					attempts: 0,
+					next_retry_at: None,
+					received_at: delayed.deliver_at,
+					payload: delayed.payload.0.clone(),
+					payload_visible: false,
+					outcome: if too_deep {
+						EventOutcome::Skipped
+					} else {
+						EventOutcome::Pending
+					},
+					reason: too_deep
+						.then(|| aidash_domain::duties::skip::CHAIN_TOO_DEEP.to_owned()),
+					task_id: None,
+					router: None,
+				};
+				repository::insert_event(&mut **tx, tenant, duty.thread_id, &row, None).await?;
+				delivered_count += 1;
+			}
+			Ok((true, delivered_count == 0))
+		})
+		.await?;
+	if unreceived {
+		metrics::counter!("aidash_duty_unreceived_events_total", "source" => "delayed")
+			.increment(1);
+	}
+	Ok(fired)
 }
 
 /// Queues the deliveries of a Duty's ended Task before its tick settles.

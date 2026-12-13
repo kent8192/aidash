@@ -5537,3 +5537,134 @@ async fn loop_guard_survives_delegation_and_stops_chain_at_depth_8(
 	assert_eq!(hop9_row["payload"], Value::Null);
 	c.close().await;
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn delayed_event_correlation_replaces_cancels_and_fires_once_with_late_result_traceable(
+	#[future] capability_fixture: CoreFixture,
+) {
+	let c = capability_fixture.await;
+	let thread_id = thread(&c).await;
+	let run = admit(&c).await;
+	let node = run.node.to_string();
+
+	let mut body = definition("Delayed correlation", 3600);
+	body.as_object_mut().unwrap().remove("trigger");
+	let duty: Uuid =
+		serde_json::from_value(register(&c, thread_id, body).await["id"].clone()).unwrap();
+	let _trig = add_trigger(
+		&c,
+		duty,
+		json!({"kind": "topic", "node": node, "topic": "deadlines", "while_busy": "all"}),
+	)
+	.await;
+
+	let t0 = Utc::now();
+	let deadline_a = t0 + Span::seconds(60);
+	let deadline_b = t0 + Span::seconds(90);
+
+	// Schedule key A, overwrite key A at new deadline, schedule key B.
+	aidash_server::apps::workspaces::services::duty_events::emit(
+		&c.f,
+		&run,
+		"call-delay-a1",
+		json!({"topic": "deadlines", "key": "alpha", "deliver_at": deadline_a, "payload": {"step": 1}}),
+	)
+	.await
+	.unwrap();
+	aidash_server::apps::workspaces::services::duty_events::emit(
+		&c.f,
+		&run,
+		"call-delay-a2",
+		json!({"topic": "deadlines", "key": "alpha", "deliver_at": deadline_a + Span::seconds(30), "payload": {"step": 2}}),
+	)
+	.await
+	.unwrap();
+	let delayed_b = aidash_server::apps::workspaces::services::duty_events::emit(
+		&c.f,
+		&run,
+		"call-delay-b",
+		json!({"topic": "deadlines", "key": "beta", "deliver_at": deadline_b, "payload": {"kind": "timeout"}}),
+	)
+	.await
+	.unwrap();
+	assert_eq!(delayed_b["delayed"], true);
+
+	// One row per key in duty_delayed_events before cancel.
+	let pool = c.f.store.pool.fixture_driver();
+	let count: i64 =
+		sqlx::query_scalar("SELECT COUNT(*) FROM duty_delayed_events WHERE tenant = $1")
+			.bind(&TEST_FIXTURE.tenant)
+			.fetch_one(pool)
+			.await
+			.unwrap();
+	assert_eq!(count, 2);
+
+	// Satisfy key alpha before its deadline by cancelling it.
+	let cancel_a = aidash_server::apps::workspaces::services::duty_events::cancel(
+		&c.f,
+		&run,
+		json!({"topic": "deadlines", "key": "alpha"}),
+	)
+	.await
+	.unwrap();
+	assert_eq!(cancel_a["cancelled"], true);
+	let cancel_again = aidash_server::apps::workspaces::services::duty_events::cancel(
+		&c.f,
+		&run,
+		json!({"topic": "deadlines", "key": "alpha"}),
+	)
+	.await
+	.unwrap();
+	assert_eq!(cancel_again["cancelled"], false);
+
+	// Before deadline B, nothing fires.
+	pass(&c.f, deadline_b - Span::seconds(1)).await.unwrap();
+	assert!(events_of(&c, duty).await.is_empty());
+
+	// At deadline B, delayed event fires once (even across repeated/restart passes).
+	pass(&c.f, deadline_b).await.unwrap();
+	pass(&c.f, deadline_b + Span::seconds(15)).await.unwrap();
+	let events = events_of(&c, duty).await;
+	assert_eq!(events.len(), 1, "{events:?}");
+	assert_eq!(events[0]["source"], "delayed");
+	assert_eq!(events[0]["event_key"], "beta");
+	assert_eq!(events[0]["event_id"], delayed_b["event_id"]);
+	assert_eq!(events[0]["outcome"], "started");
+
+	// Task description carries deliver_at, source, topic, key, event_id (Section H).
+	let task_b: Uuid = serde_json::from_value(events[0]["task_id"].clone()).unwrap();
+	let description: String = sqlx::query_scalar("SELECT description FROM tasks WHERE id = $1")
+		.bind(task_b)
+		.fetch_one(pool)
+		.await
+		.unwrap();
+	assert!(
+		description.contains("\"source\": \"delayed\""),
+		"{description}"
+	);
+	assert!(
+		description.contains("\"topic\": \"deadlines\""),
+		"{description}"
+	);
+	assert!(description.contains("\"key\": \"beta\""), "{description}");
+	assert!(description.contains("\"deliver_at\":"), "{description}");
+
+	// Late arrival for correlation key beta remains traceable under the same event_key.
+	let late = aidash_server::apps::workspaces::services::duty_events::emit(
+		&c.f,
+		&run,
+		"call-late-b",
+		json!({"topic": "deadlines", "key": "beta", "payload": {"kind": "late_result"}}),
+	)
+	.await
+	.unwrap();
+	assert_eq!(late["receivers"], 1);
+	let all_beta: Vec<Value> = events_of(&c, duty)
+		.await
+		.into_iter()
+		.filter(|e| e["event_key"] == "beta")
+		.collect();
+	assert_eq!(all_beta.len(), 2, "{all_beta:?}");
+	c.close().await;
+}

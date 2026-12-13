@@ -1269,6 +1269,9 @@ pub async fn pass(f: &Federation, now: DateTime<Utc>) -> Result<Pass> {
 	}
 	// What Routers decided and Watchers found (#1011).
 	report.scripts_settled = super::duty_scripts::settle_all(f, now).await;
+	if super::duty_events::deliver_due_delayed(f, now).await? > 0 {
+		f.notify.notify_waiters();
+	}
 	if super::duty_events::deliver_pending(f, now).await? {
 		f.notify.notify_waiters();
 	}

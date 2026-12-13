@@ -16,7 +16,9 @@ use reinhardt::query::{
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::apps::workspaces::models::{DutyBookingRecord, DutyEventRecord, DutyTriggerRecord};
+use crate::apps::workspaces::models::{
+	DutyBookingRecord, DutyDelayedEventRecord, DutyEventRecord, DutyTriggerRecord,
+};
 use crate::database::native::{self, Pool};
 use crate::{Error, Result};
 
@@ -793,6 +795,157 @@ pub(crate) async fn pending_for_duty(
 		.into_iter()
 		.map(event_of)
 		.collect()
+}
+
+/// Upserts one scheduled Delayed Event keyed on `(tenant, node, topic, event_key)`
+/// (#1656), enforcing `retained_bytes` for any positive byte delta.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn upsert_delayed_event(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	node: &str,
+	topic: &str,
+	event_key: &str,
+	event_id: Uuid,
+	payload: Value,
+	deliver_at: DateTime<Utc>,
+	cause: &EventCause,
+	now: DateTime<Utc>,
+) -> Result<()> {
+	let new_bytes = payload_bytes(&payload)?;
+	let existing_bytes: i64 = native::query_scalar::<i64>(
+		&Query::select()
+			.column(Alias::new("payload_bytes"))
+			.from(Alias::new("duty_delayed_events"))
+			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+			.and_where(Expr::col("node").eq(node.to_owned()))
+			.and_where(Expr::col("topic").eq(topic.to_owned()))
+			.and_where(Expr::col("event_key").eq(event_key.to_owned()))
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(&mut *tx)
+	.await?
+	.unwrap_or(0);
+	let delta = new_bytes - existing_bytes;
+	if delta > 0 {
+		enforce_retained_quota(tx, tenant, delta).await?;
+	}
+	let id = Uuid::now_v7();
+	let sql = "
+		INSERT INTO duty_delayed_events (
+			id, tenant, node, topic, event_key, event_id, payload, payload_bytes,
+			deliver_at, cause_task_id, cause_duty_id, chain_depth, created_at, updated_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $13)
+		ON CONFLICT (tenant, node, topic, event_key) DO UPDATE SET
+			event_id = EXCLUDED.event_id,
+			payload = EXCLUDED.payload,
+			payload_bytes = EXCLUDED.payload_bytes,
+			deliver_at = EXCLUDED.deliver_at,
+			cause_task_id = EXCLUDED.cause_task_id,
+			cause_duty_id = EXCLUDED.cause_duty_id,
+			chain_depth = EXCLUDED.chain_depth,
+			updated_at = EXCLUDED.updated_at
+	";
+	let mut values = Vec::new();
+	values.push(IntoValue::into_value(id));
+	values.push(IntoValue::into_value(tenant.to_owned()));
+	values.push(IntoValue::into_value(node.to_owned()));
+	values.push(IntoValue::into_value(topic.to_owned()));
+	values.push(IntoValue::into_value(event_key.to_owned()));
+	values.push(IntoValue::into_value(event_id));
+	values.push(IntoValue::into_value(payload));
+	values.push(IntoValue::into_value(new_bytes));
+	values.push(IntoValue::into_value(deliver_at));
+	values.push(IntoValue::into_value(cause.cause_task_id));
+	values.push(IntoValue::into_value(cause.cause_duty_id));
+	values.push(IntoValue::into_value(cause.chain_depth));
+	values.push(IntoValue::into_value(now));
+	tx.execute(sql, convert_values(values)).await?;
+	Ok(())
+}
+
+/// Cancels a pending Delayed Event identified by `(tenant, node, topic, event_key)`.
+pub(crate) async fn cancel_delayed_event(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	node: &str,
+	topic: &str,
+	event_key: &str,
+) -> Result<bool> {
+	let result = native::query(
+		&Query::delete()
+			.from_table(Alias::new("duty_delayed_events"))
+			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+			.and_where(Expr::col("node").eq(node.to_owned()))
+			.and_where(Expr::col("topic").eq(topic.to_owned()))
+			.and_where(Expr::col("event_key").eq(event_key.to_owned()))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await?;
+	Ok(result.rows_affected() > 0)
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct DueDelayedRef {
+	pub tenant: String,
+	pub id: Uuid,
+}
+
+/// Lists Delayed Events across Tenants whose `deliver_at <= now` (#1656).
+pub(crate) async fn due_delayed_events(
+	pool: &Pool,
+	now: DateTime<Utc>,
+	limit: u64,
+) -> Result<Vec<DueDelayedRef>> {
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::DutyTicks);
+	native::query_as::<DueDelayedRef>(
+		&Query::select()
+			.columns(["tenant", "id"].map(Alias::new))
+			.from(Alias::new("duty_delayed_events"))
+			.and_where(Expr::col("deliver_at").lte(now))
+			.order_by(Alias::new("deliver_at"), Order::Asc)
+			.order_by(Alias::new("id"), Order::Asc)
+			.limit(limit)
+			.to_string(PostgresQueryBuilder),
+	)
+	.columns(&["tenant", "id"])
+	.fetch_all(pool.in_scope(&scope))
+	.await
+}
+
+/// Claims and removes one due `DutyDelayedEventRecord` inside its Tenant tx so
+/// firing can fan it out into `duty_events` atomically without double-counting
+/// `retained_bytes`.
+pub(crate) async fn take_delayed_event(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	id: Uuid,
+	now: DateTime<Utc>,
+) -> Result<Option<DutyDelayedEventRecord>> {
+	let Some(row) = DutyDelayedEventRecord::objects()
+		.filter(DutyDelayedEventRecord::field_tenant().eq(tenant.to_owned()))
+		.filter(DutyDelayedEventRecord::field_id().eq(id))
+		.filter(DutyDelayedEventRecord::field_deliver_at().lte(now))
+		.select_for_update()
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(framework)?
+		.pop()
+	else {
+		return Ok(None);
+	};
+	native::query(
+		&Query::delete()
+			.from_table(Alias::new("duty_delayed_events"))
+			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+			.and_where(Expr::col("id").eq(id))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await?;
+	Ok(Some(row))
 }
 
 /// Resolves the stored `DutyTrigger` of a non-Watcher event under the Duty's lock.
