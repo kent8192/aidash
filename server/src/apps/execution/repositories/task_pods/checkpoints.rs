@@ -4,13 +4,27 @@ use crate::apps::execution::models::task_pods::LayerCheckpoint;
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::capabilities::Digest;
 use reinhardt::query::{
-	Expr, ExprTrait as _, LockBehavior, LockType, Order, PostgresQueryBuilder, Query,
-	QueryStatementBuilder as _,
+	Alias, Condition, Expr, ExprTrait as _, JoinType, LockBehavior, LockType, Order,
+	PostgresQueryBuilder, Query, QueryStatementBuilder as _, TableRef,
 };
 use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncSeekExt as _, AsyncWriteExt as _};
 
+#[derive(Clone, Copy)]
+enum DeliveryTarget {
+	Global,
+	CheckpointWaiter,
+}
+
 pub(crate) async fn deliver(store: &Store) -> Result<()> {
+	// Preserve the global turn, including its error. A failed save has already
+	// recorded its retry and cannot consume the extra opportunity for a waiter.
+	let global = deliver_next(store, DeliveryTarget::Global).await;
+	let waiting = deliver_next(store, DeliveryTarget::CheckpointWaiter).await;
+	global.and(waiting)
+}
+
+async fn deliver_next(store: &Store, target: DeliveryTarget) -> Result<()> {
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
 	let mut tx = store.control_pool.begin(&scope).await?;
 	let earlier = Query::select()
@@ -26,14 +40,51 @@ pub(crate) async fn deliver(store: &Store) -> Result<()> {
 					.and(Expr::col(("earlier", "id")).lt(Expr::col(("event", "id"))))),
 		)
 		.to_owned();
+	let mut select = Query::select();
+	select
+		.column(("event", "id"))
+		.from_as("execution_layer_checkpoints", "event")
+		.and_where(Expr::col(("event", "state")).is_in(["pending", "uploaded"]))
+		.and_where(Expr::col(("event", "retry_at")).lte(Expr::value(Utc::now())))
+		.and_where(Expr::not_exists(earlier));
+	if matches!(target, DeliveryTarget::CheckpointWaiter) {
+		let waiter = Query::select()
+			.expr(Expr::value(1))
+			.from_as("execution_task_layers", "layer")
+			.join(
+				JoinType::InnerJoin,
+				TableRef::table_alias(
+					Alias::new("execution_task_capacity_waits"),
+					Alias::new("wait"),
+				),
+				Condition::all()
+					.add(Expr::col(("wait", "task_id")).equals(("layer", "task_id")))
+					.add(Expr::col(("wait", "tenant")).equals(("layer", "tenant"))),
+			)
+			.join(
+				JoinType::InnerJoin,
+				TableRef::table_alias(Alias::new("tasks"), Alias::new("task")),
+				Condition::all()
+					.add(Expr::col(("task", "id")).equals(("layer", "task_id")))
+					.add(Expr::col(("task", "tenant")).equals(("layer", "tenant"))),
+			)
+			.and_where(Expr::col(("layer", "id")).equals(("event", "layer_id")))
+			.and_where(Expr::col(("layer", "tenant")).equals(("event", "tenant")))
+			.and_where(Expr::col(("layer", "released_at")).is_null())
+			.and_where(Expr::col(("layer", "discarded_at")).is_null())
+			.and_where(Expr::col(("wait", "kind")).eq(super::waits::WaitKind::Checkpoint.as_str()))
+			.and_where(Expr::col(("task", "status")).is_not_in([
+				"COMPLETED",
+				"CANCELLED",
+				"ABANDONED",
+				"FAILED",
+			]))
+			.to_owned();
+		select.and_where(Expr::exists(waiter));
+	}
 	let queued = crate::database::native::query_scalar::<Uuid>(
-		&Query::select()
-			.column("id")
-			.from_as("execution_layer_checkpoints", "event")
-			.and_where(Expr::col("state").is_in(["pending", "uploaded"]))
-			.and_where(Expr::col("retry_at").lte(Expr::value(Utc::now())))
-			.and_where(Expr::not_exists(earlier))
-			.order_by("retry_at", Order::Asc)
+		&select
+			.order_by(("event", "retry_at"), Order::Asc)
 			.limit(1)
 			.lock(LockType::Update)
 			.lock_behavior(LockBehavior::SkipLocked)
