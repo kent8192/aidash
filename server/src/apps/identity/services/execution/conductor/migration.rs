@@ -142,7 +142,7 @@ impl Handoff {
 			return Ok(());
 		};
 		let mut layers: BTreeMap<Uuid, BTreeSet<Uuid>> = BTreeMap::new();
-		let mut routes: BTreeMap<&str, BTreeSet<Uuid>> = BTreeMap::new();
+		let mut routes: BTreeMap<String, BTreeSet<Uuid>> = BTreeMap::new();
 		for mapping in &record.plan.mappings {
 			for destination in &mapping.destinations {
 				let target = runtime
@@ -161,11 +161,10 @@ impl Handoff {
 					None,
 				)
 				.await?;
-				for source in record
-					.sources
-					.iter()
-					.filter(|s| mapping.sources.contains(&s.id))
-				{
+				for source in &record.sources {
+					if !mapping.sources.contains(&source.id) {
+						continue;
+					}
 					let old = self.sources.get(&source.holder).ok_or(Error::Forbidden)?;
 					if old.id != receiver {
 						check_handoff_visibility(
@@ -177,7 +176,10 @@ impl Handoff {
 							None,
 						)
 						.await?;
-						routes.entry(&source.holder).or_default().insert(receiver);
+						routes
+							.entry(source.holder.clone())
+							.or_default()
+							.insert(receiver);
 						if !fresh && !previous.contains_key(&destination.holder) {
 							layers.entry(target.task).or_default().insert(old.task_id);
 						}
@@ -201,11 +203,11 @@ impl Handoff {
 			}
 		}
 		for (holder, targets) in routes {
-			let old = &self.sources[holder];
-			if runtime.work.unfinished(holder)
+			let old = &self.sources[&holder];
+			if runtime.work.unfinished(&holder)
 				|| runtime
 					.members
-					.get(holder)
+					.get(&holder)
 					.is_some_and(|m| m.run == Some(old.id))
 			{
 				continue;
@@ -283,11 +285,12 @@ pub(super) async fn prepare(
 	}
 	let sources = plan.selected(&pieces);
 	let mut runs = BTreeMap::new();
-	for holder in sources.iter().map(|p| &p.holder).collect::<BTreeSet<_>>() {
+	let holders: BTreeSet<String> = sources.iter().map(|p| p.holder.clone()).collect();
+	for holder in holders {
 		let member = saved
 			.runtime
 			.members
-			.get(holder)
+			.get(&holder)
 			.ok_or_else(|| Error::Refused(format!("No local holder for {holder}.")))?;
 		let id = member
 			.run
@@ -304,7 +307,7 @@ pub(super) async fn prepare(
 				"Wait for {holder}'s active operation or stop to settle before migration."
 			)));
 		}
-		runs.insert(holder.clone(), source);
+		runs.insert(holder, source);
 	}
 	nodes::ensure_coordinated_in(access, run, saved, doc, input).await?;
 	let record = Record {

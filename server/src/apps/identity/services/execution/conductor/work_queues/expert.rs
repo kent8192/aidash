@@ -1623,14 +1623,9 @@ mod tests {
 			phase: Some("COMPLETED".into()),
 			control: Some("ACTIVE".into()),
 		};
-		let (changed, wake) = apply_ended_expert_to_item(
-			card,
-			"ocr",
-			"page-2",
-			&mut item_open,
-			&item_open.open_requests[0].clone(),
-			&ended,
-		);
+		let request = item_open.open_requests[0].clone();
+		let (changed, wake) =
+			apply_ended_expert_to_item(card, "ocr", "page-2", &mut item_open, &request, &ended);
 		assert!(changed);
 		let wake = wake.expect("Conductor wake expected for unanswered req-2");
 		assert!(wake.content.contains("\"queue\":\"ocr\""));
@@ -1666,14 +1661,9 @@ mod tests {
 		);
 
 		// Second evaluation tick is strictly idempotent.
-		let (changed_again, wake_again) = apply_ended_expert_to_item(
-			card,
-			"ocr",
-			"page-2",
-			&mut item_open,
-			&item_open.open_requests[0].clone(),
-			&ended,
-		);
+		let request = item_open.open_requests[0].clone();
+		let (changed_again, wake_again) =
+			apply_ended_expert_to_item(card, "ocr", "page-2", &mut item_open, &request, &ended);
 		assert!(!changed_again);
 		assert!(wake_again.is_none());
 
@@ -1783,30 +1773,15 @@ mod tests {
 			.collect();
 		assert_eq!(reminded_ids, BTreeSet::from(["req-3", "req-3b"]));
 
-		let (_, wake2) = apply_ended_expert_to_item(
-			card,
-			"ocr",
-			"page-2",
-			&mut item2,
-			&item2.open_requests[0].clone(),
-			&ended,
-		);
-		let (_, wake3a) = apply_ended_expert_to_item(
-			card,
-			"ocr",
-			"page-3",
-			&mut item3,
-			&item3.open_requests[0].clone(),
-			&ended,
-		);
-		let (_, wake3b) = apply_ended_expert_to_item(
-			card,
-			"ocr",
-			"page-3",
-			&mut item3,
-			&item3.open_requests[1].clone(),
-			&ended,
-		);
+		let request = item2.open_requests[0].clone();
+		let (_, wake2) =
+			apply_ended_expert_to_item(card, "ocr", "page-2", &mut item2, &request, &ended);
+		let request = item3.open_requests[0].clone();
+		let (_, wake3a) =
+			apply_ended_expert_to_item(card, "ocr", "page-3", &mut item3, &request, &ended);
+		let request = item3.open_requests[1].clone();
+		let (_, wake3b) =
+			apply_ended_expert_to_item(card, "ocr", "page-3", &mut item3, &request, &ended);
 		let wake_keys: BTreeSet<_> = [wake2, wake3a, wake3b]
 			.into_iter()
 			.flatten()

@@ -514,18 +514,29 @@ async fn exhaust_run_lease_recovery(s: &Scenario, target_run_id: Uuid) {
 		if current.phase() == RunPhase::Failed {
 			return;
 		}
-		if let Some(claimed) = s
-			.runtime
-			.store
-			.lease_run(Uuid::new_v4(), 600)
-			.await
-			.unwrap()
-		{
+		let token = Uuid::new_v4();
+		if let Some(claimed) = s.runtime.store.lease_run(token, 600).await.unwrap() {
 			assert_eq!(
 				claimed.id, target_run_id,
 				"unexpected due Run claimed while exhausting {target_run_id}: {}",
 				claimed.id
 			);
+			// An expired claim marks a step for isolation. Only admission to
+			// an isolated step consumes a recovery. Crash before saving it.
+			if claimed.recovery.lease_recoveries > 0 {
+				assert!(
+					s.runtime
+						.store
+						.charge_lease_recovery(
+							&TEST_FIXTURE,
+							claimed.id,
+							token,
+							claimed.recovery.lease_recoveries + 1
+						)
+						.await
+						.unwrap()
+				);
+			}
 			let sql = Query::update()
 				.table(Alias::new("task_executions"))
 				.value(
@@ -1127,6 +1138,7 @@ struct MissingCollectorState {
 	feeder_turn: usize,
 	other_collector_turn: usize,
 	attempt_remove_collector: bool,
+	removal_sent: bool,
 	remove_collector_result: Option<Value>,
 }
 
@@ -1155,6 +1167,8 @@ async fn cancelled_or_missing_collector_blocks_delivery_without_replaying_to_oth
 		{"id": "collect_sibling", "participants": ["sibling_reader", "other_collector"], "writers": ["sibling_reader", "other_collector"], "ask": [], "pass": [["sibling_reader", "other_collector"]], "why": "Sibling reader passes to other_collector"}
 	]);
 	without_collector["exit_points"] = json!(["reader", "other_collector"]);
+	without_collector["why_entry_exit"] =
+		json!("The reader returns pages directly. The other collector handles the sibling queue.");
 
 	let state = Arc::new(Mutex::new(MissingCollectorState::default()));
 	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
@@ -1188,7 +1202,7 @@ async fn cancelled_or_missing_collector_blocks_delivery_without_replaying_to_oth
 			st.conductor_calls += 1;
 			st.conductor_prompts.push(messages_text);
 			if let Some(res) = tool_results_for(body, "topology_apply").last()
-				&& st.attempt_remove_collector
+				&& st.removal_sent
 				&& st.remove_collector_result.is_none()
 				&& st.conductor_calls > 4
 			{
@@ -1208,7 +1222,7 @@ async fn cancelled_or_missing_collector_blocks_delivery_without_replaying_to_oth
 					json!({"instruction": "Run pages and sibling."}),
 				)),
 				_ => {
-					if st.attempt_remove_collector && st.remove_collector_result.is_none() {
+					if st.attempt_remove_collector && !st.removal_sent {
 						let req_id = st.conductor_prompts.last().and_then(|text| {
 							text.split("Topology Request ").find_map(|tail| {
 								tail.split_once(" from other_collector:")?
@@ -1218,6 +1232,7 @@ async fn cancelled_or_missing_collector_blocks_delivery_without_replaying_to_oth
 							})
 						});
 						if let Some(req_id) = req_id {
+							st.removal_sent = true;
 							return Some(call(
 								"topology_apply",
 								json!({"document": without_clone.to_string(), "revision": 1, "request": req_id}),
@@ -1440,16 +1455,45 @@ async fn cancelled_or_missing_collector_blocks_delivery_without_replaying_to_oth
 
 	// Even after evaluation passes and any topology update omitting collector, other_collector
 	// must never receive p1.
-	{
-		let mut st = state.lock().unwrap();
-		st.attempt_remove_collector = true;
-	}
-	if let Some(cond_req) =
-		pending_human_request_matching(&scenario, "Hold Conductor after missing-collector test.")
-			.await
-	{
-		answer_human(&scenario, cond_req, "Try update").await;
-	}
+	let hold = "Hold Conductor after missing-collector test.";
+	tick_until_eval_pred(
+		&scenario,
+		"Conductor waiting before update",
+		200,
+		|| async {
+			pending_human_request_matching(&scenario, hold)
+				.await
+				.is_some()
+		},
+	)
+	.await;
+	state.lock().unwrap().attempt_remove_collector = true;
+	let cond_req = pending_human_request_matching(&scenario, hold)
+		.await
+		.unwrap();
+	answer_human(&scenario, cond_req, "Try update").await;
+	tick_until_eval_pred(
+		&scenario,
+		"Conductor observed the removal outcome",
+		200,
+		|| async { state.lock().unwrap().remove_collector_result.is_some() },
+	)
+	.await;
+	let outcome = state
+		.lock()
+		.unwrap()
+		.remove_collector_result
+		.clone()
+		.unwrap();
+	assert!(
+		!outcome.to_string().contains("Write a new why"),
+		"{outcome}"
+	);
+	assert_eq!(
+		scenario.card().await["topology"]["revision"],
+		1,
+		"{outcome}"
+	);
 	for _ in 0..3 {
 		Box::pin(work_queue_evaluation_pass(&scenario.runtime, Utc::now()))
 			.await

@@ -259,6 +259,13 @@ async fn locked_participant_executions(
 			.and_where(
 				Expr::col("thread_id")
 					.eq(Expr::value(local_thread))
+					.or(Expr::col("thread_id").in_subquery(
+						Query::select()
+							.column(Alias::new("id"))
+							.from(Alias::new("threads"))
+							.and_where(Expr::col("card_thread_id").eq(Expr::value(local_thread)))
+							.to_owned(),
+					))
 					.or(Expr::col("id").eq(Expr::value(admission_id))),
 			)
 			.lock(LockType::Share)
@@ -843,6 +850,9 @@ pub(in super::super) async fn reconcile(f: &Federation, scope: &TenancyScope) ->
 			.column(("prep","subnode")).column(("prep","tenant")).column(("prep","node"))
 			.expr_as(field(&["migration_id"]),Alias::new("migration_id"))
 			.from_as(Alias::new("subnode_journal_events"), Alias::new("prep"))
+            .inner_join(Alias::new("threads"),Expr::col(("threads","id")).equals(("prep","subnode")))
+            .and_where(Expr::col(("threads","deleted_at")).is_null())
+            .and_where(Expr::col(("threads","archived_at")).is_null())
 			.and_where(Expr::col(("prep","dedup_key")).like(format!("{PART_KEY_PREFIX}%")))
 			.and_where(field(&["phase","phase"]).eq("prepared"))
 			.and_where(Expr::exists(settled).not())
@@ -855,7 +865,10 @@ pub(in super::super) async fn reconcile(f: &Federation, scope: &TenancyScope) ->
 	.fetch_all(f.store.pool.in_scope(scope))
 	.await?;
 	for (subnode, tenant, node, id) in rows {
-		let local = NodeName::parse(&node)?;
+		let Ok(local) = NodeName::parse(&node) else {
+			tracing::warn!(%subnode,"Invalid Node in pending migration");
+			continue;
+		};
 		if let Err(error) = reread_from_coordinator(f, &tenant, &local, subnode, &id).await {
 			tracing::warn!(%subnode, %error, "Node migration decision remains pending");
 		}
@@ -1026,90 +1039,98 @@ async fn resolve_affected_node_targets(
 				"Participant {id} pins an explicit agent instead of a Conductor Sub-Card Node."
 			)));
 		}
-		let Some(member) = state.members.get(id) else {
-			continue;
-		};
+		// Node seats bind delegated Tasks through NodeBound. They do
+		// not own an Agent member Run in the coordinator's journal.
 		let addr = NodeAddress::parse(node)?;
-		let grant: Option<(Uuid, bool)> = native::query_as(
-			&Query::select()
-				.columns(["id", "revoked"].map(Alias::new))
-				.from(Alias::new("authorization_remote_grants"))
-				.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
-				.and_where(Expr::col("node").eq(Expr::value(local_node)))
-				.and_where(Expr::col("node_id").eq(Expr::value(addr.to_string())))
-				.and_where(Expr::col("task_id").eq(Expr::value(member.task)))
-				.order_by(Alias::new("expires_at"), Order::Desc)
-				.order_by(Alias::new("id"), Order::Desc)
-				.limit(1)
-				.to_string(PostgresQueryBuilder),
-		)
-		.columns(&["id", "revoked"])
-		.fetch_optional(&mut *tx)
-		.await?;
-		let Some((grant_id, revoked)) = grant else {
-			continue;
-		};
-
-		let stop_row: Option<(Option<chrono::DateTime<Utc>>,)> = native::query_as(
-			&Query::select()
-				.column(Alias::new("confirmed_at"))
-				.from(Alias::new("task_plan_node_stops"))
-				.and_where(Expr::col("task_id").eq(Expr::value(member.task)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.columns(&["confirmed_at"])
-		.fetch_optional(&mut *tx)
-		.await?;
-		let task_status: Option<String> = native::query_scalar(
-			&Query::select()
-				.column(Alias::new("status"))
-				.from(Alias::new("tasks"))
-				.and_where(Expr::col("id").eq(Expr::value(member.task)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_optional(&mut *tx)
-		.await?;
-		let task_terminal = matches!(
-			task_status.as_deref(),
-			Some("COMPLETED" | "CANCELLED" | "ABANDONED")
-		);
-		match stop_row {
-			Some((None,)) => {
-				return Err(Error::Refused(format!(
-					"Wait for delegated Node stop on {id} to settle before multi-Node migration."
-				)));
-			}
-			None if !task_terminal && !revoked => {
-				if let Some(conductor_run) = run_id {
-					node_stops::enqueue(
-						tx,
-						tenant,
-						subnode,
-						conductor_run,
-						std::iter::once(member.task),
-					)
-					.await?;
-					stops_enqueued = true;
-				}
-			}
-			_ => {}
-		}
-		if let Some(dep) = deployment
-			&& !peer_registration_allows(tx, dep, tenant, local_node, &addr).await?
-		{
-			return Err(Error::Forbidden);
-		}
-		let seat_pieces: BTreeSet<String> = pieces
+		let tasks: Vec<Uuid> = state
+			.node_tasks
 			.iter()
-			.filter(|piece| piece.holder == *id)
-			.map(|piece| piece.id.clone())
+			.filter_map(|(task, seat)| (seat == id).then_some(*task))
 			.collect();
-		targets.push(NodeSeatTarget {
-			node: addr,
-			task_id: member.task,
-			grant_id,
-			pieces: seat_pieces,
-		});
+		for task in tasks {
+			let grant: Option<(Uuid, bool)> = native::query_as(
+				&Query::select()
+					.columns(["id", "revoked"].map(Alias::new))
+					.from(Alias::new("authorization_remote_grants"))
+					.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+					.and_where(Expr::col("node").eq(Expr::value(local_node)))
+					.and_where(Expr::col("node_id").eq(Expr::value(addr.to_string())))
+					.and_where(Expr::col("task_id").eq(Expr::value(task)))
+					.order_by(Alias::new("expires_at"), Order::Desc)
+					.order_by(Alias::new("id"), Order::Desc)
+					.limit(1)
+					.to_string(PostgresQueryBuilder),
+			)
+			.columns(&["id", "revoked"])
+			.fetch_optional(&mut *tx)
+			.await?;
+			let Some((grant_id, revoked)) = grant else {
+				return Err(Error::Refused(format!(
+					"Wait for the delegated grant for {id}."
+				)));
+			};
+
+			let stop_row: Option<(Option<chrono::DateTime<Utc>>,)> = native::query_as(
+				&Query::select()
+					.column(Alias::new("confirmed_at"))
+					.from(Alias::new("task_plan_node_stops"))
+					.and_where(Expr::col("task_id").eq(Expr::value(task)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.columns(&["confirmed_at"])
+			.fetch_optional(&mut *tx)
+			.await?;
+			let task_status: Option<String> = native::query_scalar(
+				&Query::select()
+					.column(Alias::new("status"))
+					.from(Alias::new("tasks"))
+					.and_where(Expr::col("id").eq(Expr::value(task)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut *tx)
+			.await?;
+			let task_terminal = matches!(
+				task_status.as_deref(),
+				Some("COMPLETED" | "CANCELLED" | "ABANDONED" | "FAILED")
+			);
+			match stop_row {
+				Some((None,)) => {
+					return Err(Error::Refused(format!(
+						"Wait for delegated Node stop on {id} to settle before multi-Node migration."
+					)));
+				}
+				None if !task_terminal && !revoked => {
+					if let Some(conductor_run) = run_id {
+						node_stops::enqueue(
+							tx,
+							tenant,
+							subnode,
+							conductor_run,
+							std::iter::once(task),
+						)
+						.await?;
+						stops_enqueued = true;
+					}
+				}
+				_ => {}
+			}
+			if let Some(dep) = deployment
+				&& !peer_registration_allows(tx, dep, tenant, local_node, &addr).await?
+			{
+				return Err(Error::Forbidden);
+			}
+			let seat_pieces: BTreeSet<String> = pieces
+				.iter()
+				.filter(|piece| piece.holder == *id)
+				.map(|piece| piece.id.clone())
+				.collect();
+			targets.push(NodeSeatTarget {
+				node: addr.clone(),
+				task_id: task,
+				grant_id,
+				pieces: seat_pieces,
+			});
+		}
 	}
 	Ok((targets, stops_enqueued))
 }
@@ -1481,8 +1502,9 @@ async fn deliver_outcome(
 				let delivery: Result<domain::ParticipantRecord> =
 					peer::authority_request(f, &sender, &node.to_string(), APPLY_PATH, &apply_req)
 						.await;
-				if matches!(outcome, domain::Outcome::Committed { .. }) {
-					delivery?;
+				if let Err(error) = delivery {
+					tracing::warn!(migration_id=%record.migration_id, participant=%node, %error,
+                        "Participant will re-read the durable migration outcome");
 				}
 			}
 		}
@@ -1578,7 +1600,15 @@ pub(super) async fn ensure_coordinated_in(
 	let (gate, _) = budgets::gate(tx, run.id, Utc::now()).await?;
 	if state.stopped.is_some()
 		|| !matches!(gate, Gate::Open)
-		|| node_stops_pending(tx, targets.iter().map(|t| t.task_id)).await?
+		|| node_stops_pending(
+			tx,
+			targets
+				.iter()
+				.map(|t| t.task_id)
+				.collect::<Vec<_>>()
+				.into_iter(),
+		)
+		.await?
 	{
 		return Err(Error::Refused(
 			"A local stop or budget prevents coordination.".into(),
