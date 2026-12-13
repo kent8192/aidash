@@ -1,4 +1,4 @@
-// Backfill new NOT NULL columns on existing triggers and events before setting NOT NULL constraints.
+-- Backfill new NOT NULL columns on existing triggers and events before setting NOT NULL constraints.
 UPDATE duty_triggers SET while_busy = 'skip' WHERE while_busy IS NULL;
 UPDATE duty_triggers SET allow_own_events = false WHERE allow_own_events IS NULL;
 

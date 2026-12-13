@@ -95,6 +95,19 @@ def check_migrations(root):
                 "on the same parent. Renumber the later one onto the other's head."
             )
     errors += check_migrations_test(root, graph, by_app)
+    errors += check_migration_sql_comments(root)
+    return errors
+
+
+def check_migration_sql_comments(root):
+    """Reject C-style '//' comments in migration SQL assets, which PostgreSQL rejects."""
+    errors = []
+    for path in sorted((root / "server" / "migrations").glob("*/sql/**/*.sql")):
+        for number, line in enumerate(path.read_text().splitlines(), 1):
+            if line.lstrip().startswith("//"):
+                errors.append(
+                    f"{path.relative_to(root)}:{number}: PostgreSQL rejects '//' comments in SQL; use '--'"
+                )
     return errors
 
 

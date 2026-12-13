@@ -154,6 +154,14 @@ class MigrationTests(unittest.TestCase):
         self.assertTrue(any("it must be 0003_policy_probe" in error for error in errors), errors)
         self.assertTrue(any("it must depend on the execution head 0002_b" in error for error in errors), errors)
 
+    def test_migration_sql_rejects_double_slash_comments(self):
+        tree = self.tree()
+        tree.write("server/migrations/execution/sql/forward/0001_a.sql", "-- valid comment\nSELECT 1;\n")
+        self.assertEqual(static_checks.check_migrations(tree.root), [])
+        tree.write("server/migrations/execution/sql/backward/0001_a.sql", "  // invalid comment\nSELECT 1;\n")
+        errors = static_checks.check_migrations(tree.root)
+        self.assertTrue(any("PostgreSQL rejects '//' comments in SQL" in error for error in errors), errors)
+
 
 def manifest(name, *dependencies, dev=(), renamed=None):
     lines = ["[package]", f'name = "{name}"', "", "[dependencies]"]
