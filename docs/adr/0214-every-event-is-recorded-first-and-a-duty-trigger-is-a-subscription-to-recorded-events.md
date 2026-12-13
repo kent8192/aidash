@@ -33,4 +33,7 @@ Decided on 2026-12-13 in the grilling on systems a Tenant builds for itself (umb
 - A Router costs a Pod start for each event, so a subscription to a busy Collection needs the Trigger's search condition.
 - The Duty page gains an Events section: pending, delivered, failed, skipped, filtered and superseded events, with redelivery.
 - Data-change events and the Trigger's search condition arrive with Collections (#1655), events sent from scripts with the Script SDK (#1657), and the Tenant App screen as a receiver with Tenant Apps (#1658).
-- This ADR sets no period after which a processed event leaves the record.
+- Three points are not decided here and are listed as open in #1656:
+  - how long a processed event stays in the record;
+  - what `all` and `latest per key` mean for a Duty with a Router. Today its Router sees every event together with the Duty's open Tasks, and "busy" was defined only for a Duty without one;
+  - whether `duty_notify` (ADR 0142, amendment of 2026-11-19), which addresses one `node_event` trigger on another Node, stays beside events sent to a topic of a Node.
