@@ -2559,6 +2559,10 @@ async fn a_webhook_delivery_sent_again_starts_nothing(#[future] capability_fixtu
 	}
 	assert_eq!(events_of(&c, id).await.len(), 1);
 	assert_eq!(scripts().await, 1);
+	// Settle the first event's Router script so #1656's serialized Router queue admits the next delivery.
+	let (script1, _) = script_task(&c, id, "router").await;
+	finish_script(&c, script1, r#"{"action":"drop"}"#).await;
+	pass(&c.f, Utc::now()).await.unwrap();
 	// Another delivery is taken.
 	let (status, next) = send_delivery(
 		&c,
@@ -2571,6 +2575,9 @@ async fn a_webhook_delivery_sent_again_starts_nothing(#[future] capability_fixtu
 	assert_eq!(status, 200, "{next}");
 	assert_ne!(next["event_id"], first["event_id"]);
 	assert_eq!(scripts().await, 2);
+	let (script2, _) = script_task(&c, id, "router").await;
+	finish_script(&c, script2, r#"{"action":"drop"}"#).await;
+	pass(&c.f, Utc::now()).await.unwrap();
 	// Past the retention the scheduler forgets the first delivery, and the
 	// same body is taken again.
 	sqlx::query("UPDATE duty_deliveries SET received_at = received_at - interval '8 days' WHERE event_id = $1::uuid")
@@ -4597,30 +4604,17 @@ mod intake_fixtures {
 	};
 
 	pub(super) async fn admit_new_run(c: &CoreFixture) -> aidash_domain::Run {
-		let existing: std::collections::HashSet<Uuid> =
-			c.f.store
-				.runs(&TEST_FIXTURE)
-				.await
-				.unwrap()
-				.into_iter()
-				.map(|run| run.id)
-				.collect();
-		let (status, response) = request(
-			&c.app,
-			&c.token,
-			"POST",
-			&format!("/api/tasks/{}/delegate", c.task),
-			json!({"node_id": c.f.config.deployment, "agent": {"id": "research", "version": "1.1.0"}}),
+		let fresh_thread = thread(c).await;
+		let task = common::seed_thread_root(
+			&c.f.store,
+			"acme",
+			fresh_thread,
+			"alice",
+			"Intake emitter task",
+			"Delegate a fresh run on an isolated thread.",
 		)
 		.await;
-		assert_eq!(status, 200, "{response}");
-		c.f.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|run| !existing.contains(&run.id))
-			.expect("delegation created one new Run")
+		delegate(c, task.id, "1.1.0").await
 	}
 
 	pub(super) async fn task_description(c: &CoreFixture, task: Uuid) -> String {
@@ -5083,6 +5077,65 @@ mod intake_fixtures {
 			.fetch_one(c.f.store.pool.fixture_driver())
 			.await
 			.unwrap()
+	}
+
+	pub(super) async fn insert_duty_budget(c: &CoreFixture, duty: Uuid, hard_limit: i64) -> Uuid {
+		let budget = Uuid::now_v7();
+		let now = Utc::now();
+		let sql = Query::insert()
+			.into_table(Alias::new("budgets"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"scope_kind",
+					"scope_key",
+					"period",
+					"hard_limit_nanocredits",
+					"on_hard_limit",
+					"recipients",
+					"revision",
+					"created_at",
+					"created_by",
+					"updated_at",
+				]
+				.map(Alias::new),
+			)
+			.from_subquery(
+				Query::select()
+					.expr(Expr::value(budget))
+					.expr(Expr::value("acme"))
+					.expr(Expr::value("duty"))
+					.expr(Expr::value(duty.to_string()))
+					.expr(Expr::value("monthly"))
+					.expr(Expr::value(hard_limit))
+					.expr(Expr::value("stop"))
+					.expr(Expr::cust("ARRAY[]::text[]"))
+					.expr(Expr::value(1_i64))
+					.expr(Expr::value(now))
+					.expr(Expr::value("alice"))
+					.expr(Expr::value(now))
+					.to_owned(),
+			)
+			.to_string(PostgresQueryBuilder);
+		sqlx::query(&sql)
+			.execute(c.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+		budget
+	}
+
+	pub(super) async fn raise_duty_budget(c: &CoreFixture, budget: Uuid, hard_limit: i64) {
+		let sql = Query::update()
+			.table(Alias::new("budgets"))
+			.value(Alias::new("hard_limit_nanocredits"), hard_limit)
+			.value(Alias::new("revision"), 2_i64)
+			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(budget)))
+			.to_string(PostgresQueryBuilder);
+		sqlx::query(&sql)
+			.execute(c.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
 	}
 
 	pub(super) async fn record_duty_spend(c: &CoreFixture, duty: Uuid, spent: i64) {
@@ -5714,8 +5767,8 @@ async fn redeliver_replays_settled_or_failed_event_with_preserved_event_id(
 		"id": "bob-administers-no-duty",
 		"effect": "deny",
 		"subjects": {"ids": ["bob"]},
-		"actions": ["duty.administer"],
-		"resources": {"kinds": ["duty"]},
+		"actions": [aidash_domain::duties::ADMINISTER],
+		"resources": {"kinds": ["tenant"]},
 	}));
 	common::replace_policy(&c.f.store, "acme", policy).await;
 	let bob = common::BrowserMapping::new(&c.f, "acme", "bob").await;
@@ -5799,9 +5852,12 @@ async fn event_refused_when_tenant_retained_bytes_exceeded_without_charging_core
 	.await;
 	assert_eq!(ok_status, 200, "{ok_body}");
 
-	// Event accounting never mutates core_quotas.
+	// Event accounting never mutates core_quotas (zero bytes used/reserved even if initialized).
 	let quota_after = intake_fixtures::quota_usage(&c).await;
-	assert_eq!(quota_after, quota_before);
+	assert_eq!(
+		quota_after.unwrap_or((0, 0)),
+		quota_before.unwrap_or((0, 0))
+	);
 
 	// Next larger event pushes total over 32 bytes -> refused without inserting.
 	let (refused_status, refused_body) = send_event(
@@ -6745,20 +6801,7 @@ async fn router_holds_all_events_over_budget_and_topic_keys_trim_within_256_byte
 	assert_eq!(trig["topic"], "alerts");
 
 	// Over-budget Duty holds `all` events at head BEFORE invoking the Router.
-	let (budget_status, budget_body) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		"/api/tenants/acme/budgets",
-		json!({
-			"scope": {"kind": "duty", "duty_id": id},
-			"hard_limit_nanocredits": 10_i64,
-			"on_hard_limit": "stop",
-		}),
-	)
-	.await;
-	assert_eq!(budget_status, 200, "{budget_body}");
-	let budget: Uuid = serde_json::from_value(budget_body["id"].clone()).unwrap();
+	let budget = intake_fixtures::insert_duty_budget(&c, id, 10).await;
 	intake_fixtures::record_duty_spend(&c, id, 10).await;
 
 	// Point 11: key trims whitespace, blank key becomes Null, >256 bytes fails cleanly.
@@ -6824,20 +6867,7 @@ async fn router_holds_all_events_over_budget_and_topic_keys_trim_within_256_byte
 	assert_eq!(trimmed_row["event_key"], "item-1");
 
 	// Raise budget -> pending events proceed through the Router.
-	let (raise_status, raise_body) = request(
-		&c.app,
-		&c.token,
-		"PUT",
-		&format!("/api/tenants/acme/budgets/{budget}"),
-		json!({
-			"scope": {"kind": "duty", "duty_id": id},
-			"hard_limit_nanocredits": 10_000_i64,
-			"on_hard_limit": "stop",
-			"expected_revision": 1_i64,
-		}),
-	)
-	.await;
-	assert_eq!(raise_status, 200, "{raise_body}");
+	intake_fixtures::raise_duty_budget(&c, budget, 10_000).await;
 	pass(&c.f, Utc::now()).await.unwrap();
 	let after = events_of(&c, id).await;
 	assert!(after.iter().any(|e| e["outcome"] == "routing"), "{after:?}");
@@ -6874,9 +6904,15 @@ async fn concurrent_senders_to_distinct_duties_cannot_exceed_retained_bytes_and_
 	let retained = intake_fixtures::total_retained_bytes(&c).await;
 	assert!(retained <= 40, "retained_bytes leaked past cap: {retained}");
 
-	// Clear events and raise cap to 40 bytes to test delayed replacement delta under quota lock.
+	// Clear events and admit a Run cleanly before re-enabling a 40-byte headroom cap
+	// above baseline core_quotas to test delayed replacement delta under quota lock.
 	intake_fixtures::clear_duty_events(&c).await;
+	intake_fixtures::set_retained_bytes_limit(&c, None).await;
 	let run = intake_fixtures::admit_new_run(&c).await;
+	let baseline = intake_fixtures::quota_usage(&c)
+		.await
+		.map_or(0, |(used, reserved)| used + reserved);
+	intake_fixtures::set_retained_bytes_limit(&c, Some(baseline + 40)).await;
 	let deliver_at = Utc::now() + Span::seconds(60);
 	// Initial delayed payload ~22 bytes.
 	aidash_server::apps::workspaces::services::duty_events::emit(
