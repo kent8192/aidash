@@ -66,6 +66,8 @@ Completed Participant Tasks Fold into the Item Task. Apply the ordinary Fold rul
 
 Hold final results until every active branch has finished, every Ask has an answer and every join has settled. Judge the combined result against the Item Task's Goal, using the item's Completion Criteria when present and the queue's otherwise. Release the results to their respective downstream recipients only after the Goal is met and the item's Fold succeeds.
 
+[ADR 0211](0211-evidence-for-a-work-queue-item.md) defines Item Evidence. The item's written criteria can replace the queue's wording. The queue's Evidence Requirements always apply, along with any the item adds. A Judgment Hold keeps the wave open and releases the item's slot once its work is safe.
+
 Deliver each completed item's result along its declared downstream Passes as soon as it is ready. A Collector can start on page 2 while page 1 is still under review. Once a wave ends, return the [aggregate manifest](0193-work-queues-separate-dynamic-parallelism-from-topology-and-agents.md) to that wave's submitter. Concurrent submissions must keep their own recipients.
 
 The host assigns a unique wave ID to each submission. The supplied wave name is a display name. Replaying the same operation returns the original wave without adding items or sending results twice. A new submission with the same name has a separate ID and recipient.

@@ -1165,8 +1165,16 @@ The order in which a model resolves conflicting directions: the Harness Contract
 _Avoid_: priority, override order, trust order
 
 **Goal**:
-The completion condition of one Task, supplied by its requester, its Duty's procedure or the Agent that created it. Required shell commands appear as inline code spans in backticks. Aidash checks the publications and newest matching command results when the Agent stops. If those checks pass and the Agent did not declare `could_not`, the Goal judge uses the Aidash record and the transcript to return met, not yet met or impossible.
+The completion condition of one Task, supplied by its requester, its Duty's procedure or the Agent that created it. For an Item Task the Goal covers the combined result and includes any Evidence Requirements.
 _Avoid_: Completion Condition, Duty Goal, Completion Policy, acceptance criteria
+
+**Goal judge** (ADRs 0161 and 0211):
+The separate model that assesses whether a Goal is met, not yet met or impossible when Aidash's checks pass. It uses the working transcript and Aidash's records for an ordinary Task, or the combined result and Item Evidence for an Item Task.
+_Avoid_: Approval Judge, Completion Gate
+
+**Required command** (ADRs 0161 and 0211):
+A shell command whose newest matching execution must succeed for the Goal to be met. An Item Task names it in an Evidence Requirement, while other Tasks name it in an inline code span in the Goal.
+_Avoid_: command example, suggested command
 
 **Completion Message**:
 The Thread message that records a Task's final answer, Deliverable, any declared outcome and reason, and any terminal Goal verdict. A `could_not` declaration produces a Completion Message with the Agent's reason.
@@ -1244,13 +1252,29 @@ _Avoid_: Worker Pool, Batch, Job Queue
 One unit of work that runs the queue's internal Topology independently. Its Threads, outstanding Asks, joins and Back Pass rounds belong to that item alone.
 _Avoid_: Participant, Run, wave
 
-**Item Task** (ADR 0209):
-The child Task responsible for one Work Queue Item and its combined result. Its Goal comes from the item's Completion Criteria or, when omitted, the queue's.
+**Item Task** (ADRs 0209 and 0211):
+The child Task responsible for one Work Queue Item and its combined result. Its Goal combines the item's written Completion Criteria (the queue's when omitted) with the Evidence Requirements of both the queue and the item.
 _Avoid_: Participant Task, entry Participant
 
 **Participant Task** (ADR 0209):
 The Task of one Participant in a team. Within a Work Queue Item, it belongs to the Item Task and continues across repeated requests to that Participant.
 _Avoid_: Run, Item Task
+
+**Item Evidence** (ADR 0211):
+The records the Goal judge may use to assess one Item Task's combined result. They cover work by its Participants and replies, attachments and deliveries addressed to that item.
+_Avoid_: Decision Evidence, Participant transcript
+
+**Evidence Requirement** (ADR 0211):
+A condition of an Item Task's Goal that Aidash can check against its own records, such as a complete read-back of a particular file version.
+_Avoid_: Completion Gate, model verdict
+
+**Judgment Hold** (ADR 0211):
+A pause in assessing an Item Task because Aidash cannot verify a requirement or present the necessary evidence to the judge. The item stays in its open wave without consuming a correction round.
+_Avoid_: failed item, `not_yet`, Send Hold
+
+**Independent Reading** (ADR 0211):
+A Participant's first transcription of the original Page Image, submitted privately before that Participant receives another reader's transcription. Each reading of the same page comes from a distinct Participant and remains separate from subsequent corrections.
+_Avoid_: image access, review of a draft
 
 **Work Queue Wave** (ADR 0209):
 A group of Work Queue Items from one submission whose outcomes appear together in one manifest. Two waves can have the same display name and different submitters.
