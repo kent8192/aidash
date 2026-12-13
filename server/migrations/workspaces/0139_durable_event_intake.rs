@@ -205,85 +205,10 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("created_at", FieldType::TimestampTz).with_not_null(true),
 				ColumnDefinition::new("updated_at", FieldType::TimestampTz).with_not_null(true),
 			],
-			constraints: vec![
-				Constraint::ForeignKey {
-					name: "duty_delayed_events_tenant_fkey".into(),
-					columns: vec!["tenant".into()],
-					referenced_table: "tenants".into(),
-					referenced_columns: vec!["name".into()],
-					on_delete: ForeignKeyAction::Cascade,
-					on_update: ForeignKeyAction::Restrict,
-					deferrable: None,
-				},
-				Constraint::Unique {
-					name: "duty_delayed_events_key".into(),
-					columns: vec![
-						"tenant".into(),
-						"node".into(),
-						"topic".into(),
-						"event_key".into(),
-					],
-				},
-				Constraint::Check {
-					name: "duty_delayed_events_payload_check".into(),
-					expression: "octet_length(payload::text) <= 1048576".into(),
-				},
-				Constraint::Check {
-					name: "duty_delayed_events_depth_check".into(),
-					expression: "chain_depth >= 0".into(),
-				},
-			],
+			constraints: vec![],
 			without_rowid: None,
 			interleave_in_parent: None,
 			partition: None,
-		})
-		.add_operation(Operation::CreateNamedIndex {
-			table: "duty_events".into(),
-			name: "duty_events_by_duty".into(),
-			columns: vec!["tenant".into(), "duty_id".into(), "seq".into()],
-			unique: false,
-			index_type: Some(IndexType::BTree),
-			where_clause: None,
-			concurrently: false,
-			expressions: None,
-			mysql_options: None,
-			operator_class: None,
-		})
-		.add_operation(Operation::CreateNamedIndex {
-			table: "duty_events".into(),
-			name: "duty_events_payload_bytes".into(),
-			columns: vec!["tenant".into(), "payload_bytes".into()],
-			unique: false,
-			index_type: Some(IndexType::BTree),
-			where_clause: None,
-			concurrently: false,
-			expressions: None,
-			mysql_options: None,
-			operator_class: None,
-		})
-		.add_operation(Operation::CreateNamedIndex {
-			table: "duty_delayed_events".into(),
-			name: "duty_delayed_events_due".into(),
-			columns: vec!["deliver_at".into(), "id".into()],
-			unique: false,
-			index_type: Some(IndexType::BTree),
-			where_clause: None,
-			concurrently: false,
-			expressions: None,
-			mysql_options: None,
-			operator_class: None,
-		})
-		.add_operation(Operation::CreateNamedIndex {
-			table: "duty_delayed_events".into(),
-			name: "duty_delayed_events_payload_bytes".into(),
-			columns: vec!["tenant".into(), "payload_bytes".into()],
-			unique: false,
-			index_type: Some(IndexType::BTree),
-			where_clause: None,
-			concurrently: false,
-			expressions: None,
-			mysql_options: None,
-			operator_class: None,
 		})
 		// PostgreSQL forced row-level security for duty_delayed_events requires SQL.
 		.add_operation(Operation::RunSQL {
