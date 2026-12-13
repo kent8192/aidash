@@ -1507,7 +1507,7 @@ impl Access {
 				.and_where(Expr::col("tenant").eq(Expr::value(&self.identity.tenant)))
 				.and_where(Expr::col("id").is_in(chunk.iter().copied().map(Expr::value)))
 				.to_string(PostgresQueryBuilder);
-			let loaded: Vec<domain::RunMetadata> = crate::database::native::query_as(&query)
+			let loaded: Vec<domain::RunMetadata> = crate::database::query_as(&query)
 				.fetch_all(&mut **self.tx)
 				.await?;
 			for row in loaded {
