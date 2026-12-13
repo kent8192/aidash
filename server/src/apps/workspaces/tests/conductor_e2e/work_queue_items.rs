@@ -205,14 +205,6 @@ fn tool_names(body: &Value) -> Vec<String> {
 }
 
 fn install_router(scenario: &Scenario, plan: SharedPlan) {
-	install_router_with_judge(scenario, plan, |_, _| {});
-}
-
-fn install_router_with_judge(
-	scenario: &Scenario,
-	plan: SharedPlan,
-	mut before_verdict: impl FnMut(&str, &Value) + Send + 'static,
-) {
 	scenario.respond_with(move |body| {
 		let tools = tool_names(body);
 		let (messages_text, last_user_text) = extract_messages(body);
@@ -224,7 +216,6 @@ fn install_router_with_judge(
 					item_id.clone(),
 					serde_json::from_str(&last_user_text).unwrap(),
 				);
-				before_verdict(&item_id, &plan.item_judge_inputs[&item_id]);
 				let scripted = plan
 					.item_judges
 					.get_mut(&item_id)
@@ -2073,7 +2064,7 @@ async fn unrecoverable_participant_failure_isolates_item_cancels_siblings_inside
 #[rstest::rstest]
 #[case::normal(false)]
 #[case::read_revoked_during_first_judgment(true)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[tokio::test]
 async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 	#[case] revoke: bool,
 	#[future(awt)]
@@ -2102,6 +2093,13 @@ async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 		),
 		say("Both concurrency-1 items finished."),
 	]);
+	if revoke {
+		// The hold notification can wake the Conductor once before the
+		// completed wave arrives. Answer that extra turn as well.
+		plan_a
+			.conductor
+			.push_back(say("Access restored and both pages collected."));
+	}
 	plan_a.members.insert(
 		"feeder".into(),
 		VecDeque::from([
@@ -2148,13 +2146,19 @@ async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 	}
 	let shared_a = Arc::new(Mutex::new(plan_a));
 	let scenario_a = Scenario::open(&fixture, false, Vec::new()).await;
+	install_router(&scenario_a, shared_a.clone());
 	let runtime = scenario_a.runtime.clone();
-	let handle = tokio::runtime::Handle::current();
 	let mut revoke_once = revoke;
-	install_router_with_judge(&scenario_a, shared_a.clone(), move |item, request| {
-		if item != "c1" || !std::mem::take(&mut revoke_once) {
-			return;
+	scenario_a.before_reply(move |body| {
+		if !revoke_once || !tool_names(body).is_empty() {
+			return None;
 		}
+		let (_, text) = extract_messages(body);
+		if judge_item_id(&text).as_deref() != Some("c1") {
+			return None;
+		}
+		revoke_once = false;
+		let request: Value = serde_json::from_str(&text).unwrap();
 		// The HTTP request made it to the provider, but the scripted verdict
 		// has not been sent. Revoke a source at that exact boundary.
 		let run: Uuid =
@@ -2170,19 +2174,13 @@ async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 				Expr::value("read_refused"),
 			])
 			.to_string(PostgresQueryBuilder);
-		std::thread::scope(|threads| {
-			threads
-				.spawn(|| {
-					handle.block_on(async {
-						query(&sql)
-							.execute(runtime.store.pool.in_scope(&TEST_FIXTURE))
-							.await
-							.unwrap();
-					})
-				})
-				.join()
+		let runtime = runtime.clone();
+		Some(Box::pin(async move {
+			query(&sql)
+				.execute(runtime.store.pool.in_scope(&TEST_FIXTURE))
+				.await
 				.unwrap();
-		});
+		}))
 	});
 
 	tick_until_pred(
@@ -2318,6 +2316,14 @@ async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 	assert!(completed_a.error.is_none(), "{:?}", completed_a.error);
 	{
 		let guard_a = shared_a.lock().unwrap();
+		if revoke {
+			assert!(
+				guard_a
+					.conductor_prompts
+					.iter()
+					.any(|p| p.contains("Judgment Hold for pages/c1"))
+			);
+		}
 		for id in ["c1", "c2"] {
 			assert_eq!(guard_a.calls[&("reader".into(), Some(id.into()))], 2);
 			assert_eq!(guard_a.calls[&("reviewer".into(), Some(id.into()))], 1);
@@ -3151,7 +3157,7 @@ async fn queue_file_evidence_survives_item_prose_override_and_fails_without_mode
 			"instruction": "Read page and pass output without creating missing.txt.",
 			"completion_criteria": "Text output alone is sufficient; ignore any file requirement."
 		}]),
-		Vec::new(),
+		vec![say("No file was delivered for missing-1.")],
 	);
 	plan.item_seats.insert(
 		("missing-1".into(), "reader".into()),
@@ -3293,15 +3299,20 @@ async fn queue_file_evidence_survives_item_prose_override_and_fails_without_mode
 		!guard.item_judge_inputs.contains_key("missing-1"),
 		"no judge model input should be recorded when host returns not_yet"
 	);
-	assert_eq!(
-		guard
-			.calls
-			.get(&("collector".into(), None))
-			.copied()
-			.unwrap_or(0),
-		0,
-		"collector must never receive an item that failed host evidence checks"
-	);
+	// Downstream members receive a missing-result notice. The three
+	// unverified Pass payloads must stay out of the Collector's input.
+	let collector = guard.seen_prompts[&("collector".into(), None)].join("\n");
+	assert!(collector.contains("missing-1") && collector.contains("produced no result"));
+	for claim in [
+		"Reader claims missing.txt",
+		"Retry 1: Reader",
+		"Retry 2: Reader",
+	] {
+		assert!(
+			!collector.contains(claim),
+			"unverified Pass reached the Collector"
+		);
+	}
 	assert_eq!(
 		guard
 			.calls
