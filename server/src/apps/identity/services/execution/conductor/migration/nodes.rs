@@ -19,7 +19,7 @@ use aidash_application::federation::inbound::{Acting, Admitted};
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::Run;
 use aidash_domain::budgets::Gate;
-use aidash_domain::federation::route::Sender;
+use aidash_domain::federation::{execution::node_handoff::NodeHandoff, route::Sender};
 use aidash_domain::nodes::{DeploymentId, NodeAddress, NodeName};
 use aidash_domain::topology::{
 	self, Participant, Topology, journal as domain_journal,
@@ -179,6 +179,20 @@ struct AdmittedSubnode {
 	admission_cancelled: bool,
 }
 
+fn admits_conductor_handoff(
+	description: &Value,
+	sender: &NodeAddress,
+	receiver: &NodeAddress,
+) -> bool {
+	let Some(route) = description
+		.get("node_handoff")
+		.and_then(|route| serde_json::from_value::<NodeHandoff>(route.clone()).ok())
+	else {
+		return false;
+	};
+	route.agent.is_none() && route.validate(sender, receiver, Some(&route.goal)).is_ok()
+}
+
 /// Fail closed unless the inbound host presents `Acting::Node` paired with an
 /// existing `authorization_remote_admissions` row (locked `FOR SHARE`), a
 /// Conductor Sub-Card handoff (no pinned `agent`), an exact singleton
@@ -216,10 +230,7 @@ async fn resolve_admitted_subnode(
 	let Some((admission_id, admission_cancelled, description)) = admission else {
 		return Err(Error::Forbidden);
 	};
-	if !description
-		.pointer("/node_handoff/agent")
-		.is_none_or(|agent| agent.is_null())
-	{
+	if !admits_conductor_handoff(&description, sender, &req.participant) {
 		return Err(Error::Forbidden);
 	}
 	let local_thread: Option<Uuid> = native::query_scalar(
@@ -1650,6 +1661,35 @@ mod tests {
 		NodeAddress::derived("aidash://journal", name)
 	}
 
+	fn handoff_description(sender: &NodeAddress, receiver: &NodeAddress) -> Value {
+		let route = NodeHandoff::to_node(
+			None,
+			sender.clone(),
+			receiver.clone(),
+			Uuid::new_v4(),
+			"Process the assigned pages.",
+		)
+		.unwrap();
+		json!({"node_handoff": route})
+	}
+
+	#[test]
+	fn only_a_complete_unpinned_route_can_prepare_a_subcard_migration() {
+		let source = addr("source");
+		let receiver = addr("receiver");
+		let mut description = handoff_description(&source, &receiver);
+		assert!(admits_conductor_handoff(&description, &source, &receiver));
+		assert!(!admits_conductor_handoff(&description, &receiver, &source));
+		assert!(!admits_conductor_handoff(&json!({}), &source, &receiver));
+		assert!(!admits_conductor_handoff(
+			&json!({"node_handoff": {}}),
+			&source,
+			&receiver
+		));
+		description["node_handoff"]["agent"] = json!({"id":"worker","version":"1.0.0"});
+		assert!(!admits_conductor_handoff(&description, &source, &receiver));
+	}
+
 	async fn insert_admission(
 		tx: &mut dyn TransactionExecutor,
 		tenant: &str,
@@ -1833,17 +1873,20 @@ mod tests {
 		let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
 		let coord_thread = store.create_thread(&scope, "alice", "Coord").await.unwrap();
 		let part_thread = store.create_thread(&scope, "alice", "Part").await.unwrap();
-		let local_node = NodeName::derived("acme");
+		let local_node = part_thread.node.clone();
 		let coord_addr = addr("coord-peer");
-		let part_addr = addr(local_node.as_str());
+		let part_addr = NodeAddress {
+			deployment: fed.config.deployment.clone(),
+			node: local_node.clone(),
+		};
 
-		// Register local_node + coord-peer for acme so peer registration trusts coord_addr.
+		// Register the exact names carried in the two admitted addresses.
 		let mut tx = store.pool.begin(&scope).await.unwrap();
 		Authorization::load_with_mode(&mut tx, "acme", true)
 			.await
 			.unwrap();
 		crate::transactions::gate::read_in(&mut tx).await.unwrap();
-		for name in [local_node.as_str(), "coord-peer"] {
+		for name in [local_node.as_str(), coord_addr.node.as_str()] {
 			let (sql, values) = Query::insert()
 				.into_table(Alias::new("node_names"))
 				.columns(["name", "tenant", "created_at"].map(Alias::new))
@@ -1956,7 +1999,7 @@ mod tests {
 			grant_id,
 			home_task_id,
 			part_thread.id,
-			json!({"node_handoff": {}}),
+			handoff_description(&coord_addr, &part_addr),
 			false,
 		)
 		.await;
@@ -2116,7 +2159,7 @@ mod tests {
 			stop_grant,
 			stop_home_task,
 			stopped_thread.id,
-			json!({"node_handoff": {}}),
+			handoff_description(&coord_addr, &part_addr),
 			true,
 		)
 		.await;
