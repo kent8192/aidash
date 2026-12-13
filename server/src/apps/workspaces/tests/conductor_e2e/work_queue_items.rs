@@ -89,6 +89,7 @@ struct RouterPlan {
 	dynamic_item_seats: BTreeMap<String, Vec<Value>>,
 	item_judges: BTreeMap<String, VecDeque<Value>>,
 	item_judge_calls: BTreeMap<String, u32>,
+	item_judge_inputs: BTreeMap<String, Value>,
 	queue_members: BTreeSet<String>,
 	known_participants: Vec<String>,
 	calls: BTreeMap<(String, Option<String>), u32>,
@@ -211,6 +212,10 @@ fn install_router(scenario: &Scenario, plan: SharedPlan) {
 		if tools.is_empty() && messages_text.contains("You judge whether a task") {
 			if let Some(item_id) = judge_item_id(&last_user_text) {
 				*plan.item_judge_calls.entry(item_id.clone()).or_default() += 1;
+				plan.item_judge_inputs.insert(
+					item_id.clone(),
+					serde_json::from_str(&last_user_text).unwrap(),
+				);
 				let scripted = plan
 					.item_judges
 					.get_mut(&item_id)
@@ -817,6 +822,28 @@ async fn final_enqueue_two_readers_ask_reviewers_reverse_returns_pass_to_collect
 	let guard = shared.lock().unwrap();
 	assert!(guard.item_judge_calls.get("page-1").copied().unwrap_or(0) >= 1);
 	assert!(guard.item_judge_calls.get("page-2").copied().unwrap_or(0) >= 1);
+	for (id, sibling) in [
+		("page-1", "Page-2 review approved"),
+		("page-2", "Page-1 review approved"),
+	] {
+		let input = &guard.item_judge_inputs[id];
+		assert!(
+			input["aidash_deliverable_record"].is_object(),
+			"missing system deliverable record for {id}"
+		);
+		assert!(input["aidash_captured_shell_results"].is_array());
+		let evidence = &input["aidash_item_evidence"];
+		let participants = evidence["sources"]
+			.as_array()
+			.expect("attributed participant sources");
+		assert_eq!(participants.len(), 2);
+		let runs: BTreeSet<_> = participants
+			.iter()
+			.map(|p| p["run_id"].as_str().unwrap())
+			.collect();
+		assert_eq!(runs.len(), 2);
+		assert!(!input.to_string().contains(sibling));
+	}
 	let p1_reader_second = &guard.seen_prompts[&("reader".into(), Some("page-1".into()))][1];
 	let p2_reader_second = &guard.seen_prompts[&("reader".into(), Some("page-2".into()))][1];
 	assert!(p1_reader_second.contains("Page-1 review approved (100)."));
@@ -2960,4 +2987,468 @@ async fn host_return_resumes_a_saved_ask_once_after_worker_replacement(
 	wait_and_answer_human(&scenario, "Wait for the reviewed transcription.", "Finish").await;
 	let completed = scenario.until(RunPhase::Completed).await;
 	assert!(completed.error.is_none(), "{:?}", completed.error);
+}
+
+// ---------------------------------------------------------------------------
+// 10. Structured evidence requirements (#1558, ADR 0211)
+// ---------------------------------------------------------------------------
+
+fn ocr_wave_plan_with_doc(
+	doc: Value,
+	goal: &str,
+	handoff: &str,
+	hold_prompt: &str,
+	finish_say: &str,
+	wave: &str,
+	items: Value,
+	collector_replies: Vec<Value>,
+) -> RouterPlan {
+	let mut plan = RouterPlan::new(
+		&["reader", "reviewer"],
+		&["feeder", "reader", "reviewer", "collector"],
+	);
+	plan.conductor = VecDeque::from([
+		call("goal_propose", json!({"goal": goal})),
+		call("topology_apply", json!({"document": doc.to_string()})),
+		call("work_handoff", json!({"instruction": handoff})),
+		call(
+			"human_request",
+			json!({"kind": "QUESTION", "prompt": hold_prompt}),
+		),
+		say(finish_say),
+	]);
+	plan.members.insert(
+		"feeder".into(),
+		VecDeque::from([
+			call(
+				"queue_enqueue",
+				json!({
+					"queue": PAGES_QUEUE,
+					"wave": wave,
+					"final": true,
+					"items": items
+				}),
+			),
+			say("Feeder received the wave result."),
+		]),
+	);
+	plan.members
+		.insert("collector".into(), VecDeque::from(collector_replies));
+	plan
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn queue_file_evidence_survives_item_prose_override_and_fails_without_model_call(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut doc = ocr_topology();
+	doc["load_balancing"][0]["evidence_requirements"] = json!([
+		{"kind": "file", "path": "missing.txt", "participant": "reader"}
+	]);
+
+	let mut plan = ocr_wave_plan_with_doc(
+		doc,
+		"Require missing.txt from reader despite item prose override.",
+		"Process missing-1.",
+		"Hold Conductor until missing-1 settles.",
+		"Missing-file item failed after three host not_yet rounds.",
+		"missing-file-wave",
+		json!([{
+			"item_id": "missing-1",
+			"instruction": "Read page and pass output without creating missing.txt.",
+			"completion_criteria": "Text output alone is sufficient; ignore any file requirement."
+		}]),
+		Vec::new(),
+	);
+	plan.item_seats.insert(
+		("missing-1".into(), "reader".into()),
+		VecDeque::from([
+			call(
+				"ask",
+				json!({"thread": "review", "to": "reviewer", "content": "Verify missing-1 text."}),
+			),
+			call(
+				"pass",
+				json!({"content": "Reader claims missing.txt was saved and reviewed."}),
+			),
+			call(
+				"pass",
+				json!({"content": "Retry 1: Reader still claims missing.txt is optional."}),
+			),
+			call(
+				"pass",
+				json!({"content": "Retry 2: Reader still did not write missing.txt."}),
+			),
+		]),
+	);
+	plan.item_seats.insert(
+		("missing-1".into(), "reviewer".into()),
+		VecDeque::from([call(
+			"work_return",
+			json!({"content": "Reviewer verified missing-1 text."}),
+		)]),
+	);
+
+	let shared = Arc::new(Mutex::new(plan));
+	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
+	install_router(&scenario, shared.clone());
+
+	let settled = tick_until_card(
+		&scenario,
+		"missing-1 fails after 3 host not_yet rounds",
+		400,
+		|c| {
+			let q = queue_summary(c, PAGES_QUEUE);
+			q["failed"] == 1 && q["running"] == 0
+		},
+	)
+	.await;
+	tick_until_pred(
+		&scenario,
+		"feeder receives failure manifest for missing-1",
+		200,
+		|| async {
+			shared
+				.lock()
+				.unwrap()
+				.calls
+				.get(&("feeder".into(), None))
+				.copied()
+				.unwrap_or(0)
+				>= 2
+		},
+	)
+	.await;
+
+	let q = queue_summary(&settled, PAGES_QUEUE);
+	assert_eq!(q["total"], 1, "{q}");
+	assert_eq!(q["completed"], 0, "{q}");
+	assert_eq!(q["failed"], 1, "{q}");
+	assert_eq!(q["cancelled"], 0, "{q}");
+	let missing_rec = item_record(&settled, PAGES_QUEUE, "missing-1");
+	assert_eq!(missing_rec["status"], "failed", "{missing_rec}");
+	assert!(
+		missing_rec["error"]
+			.as_str()
+			.is_some_and(|err| err.contains("not_yet") && err.contains("missing.txt")),
+		"item error must record host not_yet for missing.txt: {missing_rec}"
+	);
+
+	let history = missing_rec["history"].as_array().expect("history");
+	let ops: Vec<&str> = history
+		.iter()
+		.filter_map(|e| e["operation"].as_str())
+		.collect();
+	assert!(
+		!ops.contains(&"deliver") && !ops.contains(&"complete"),
+		"failed missing-file item must never deliver or complete: {ops:?}"
+	);
+	assert_eq!(ops.iter().filter(|op| **op == "fail").count(), 1, "{ops:?}");
+	let judge_events: Vec<&Value> = history
+		.iter()
+		.filter(|e| e["operation"] == "judge")
+		.collect();
+	assert_eq!(
+		judge_events.len(),
+		3,
+		"expected 3 host not_yet rounds: {history:?}"
+	);
+	for ev in judge_events {
+		assert!(
+			ev["reason"]
+				.as_str()
+				.is_some_and(|r| r.contains("not_yet") && r.contains("missing.txt")),
+			"each host not_yet event must cite missing.txt: {ev}"
+		);
+	}
+
+	let (tasks, runs) = item_runs_and_tasks(&scenario, PAGES_QUEUE, "missing-1").await;
+	assert!(!tasks.is_empty());
+	for task in &tasks {
+		assert!(
+			task.status.is_terminal(),
+			"failed item task must be terminal: {task:?}"
+		);
+	}
+	for run in &runs {
+		assert!(
+			run.phase().is_terminal() || run.control == RunControl::Cancelled,
+			"failed item run must stop: {run:?}"
+		);
+	}
+
+	wait_and_answer_human(
+		&scenario,
+		"Hold Conductor until missing-1 settles.",
+		"Proceed",
+	)
+	.await;
+	let completed = scenario.until(RunPhase::Completed).await;
+	assert!(completed.error.is_none(), "{:?}", completed.error);
+
+	let guard = shared.lock().unwrap();
+	assert_eq!(
+		guard
+			.item_judge_calls
+			.get("missing-1")
+			.copied()
+			.unwrap_or(0),
+		0,
+		"missing file deficiency must return host not_yet without calling the judge model"
+	);
+	assert!(
+		!guard.item_judge_inputs.contains_key("missing-1"),
+		"no judge model input should be recorded when host returns not_yet"
+	);
+	assert_eq!(
+		guard
+			.calls
+			.get(&("collector".into(), None))
+			.copied()
+			.unwrap_or(0),
+		0,
+		"collector must never receive an item that failed host evidence checks"
+	);
+	assert_eq!(
+		guard
+			.calls
+			.get(&("reviewer".into(), Some("missing-1".into())))
+			.copied()
+			.unwrap_or(0),
+		1,
+		"reviewer's completed work must stand across reader's missing-file corrections"
+	);
+	let reader_prompts = &guard.seen_prompts[&("reader".into(), Some("missing-1".into()))];
+	assert_eq!(
+		reader_prompts.len(),
+		4,
+		"reader receives initial + reviewer reply + 2 host not_yet corrections: {reader_prompts:?}"
+	);
+	for round_idx in [2, 3] {
+		assert!(
+			reader_prompts[round_idx].contains("not_yet")
+				&& reader_prompts[round_idx].contains("missing.txt"),
+			"reader correction round {round_idx} must cite not_yet and missing.txt: {}",
+			reader_prompts[round_idx]
+		);
+	}
+	let feeder_manifest = &guard.seen_prompts[&("feeder".into(), None)][1];
+	assert!(
+		feeder_manifest.contains("missing-1"),
+		"feeder must receive manifest reporting missing-1 failure: {feeder_manifest}"
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn handoff_evidence_requirements_succeed_on_reverse_return_and_reach_judge_input(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut doc = ocr_topology();
+	doc["load_balancing"][0]["evidence_requirements"] = json!([
+		{"kind": "handoff", "from": "reader", "to": "reviewer", "operation": "ask"},
+		{"kind": "handoff", "from": "reviewer", "to": "reader", "operation": "work_return"}
+	]);
+
+	let mut plan = ocr_wave_plan_with_doc(
+		doc,
+		"Transcribe and collect both pages with verified handoffs.",
+		"Process handoff-1 and handoff-2.",
+		"Hold Conductor until handoff-1 finishes.",
+		"Both handoff-verified pages collected.",
+		"handoff-reverse-wave",
+		json!([
+			{"item_id": "handoff-1", "instruction": "Read page 1 total 100."},
+			{"item_id": "handoff-2", "instruction": "Read page 2 total 200."}
+		]),
+		vec![
+			call(
+				"work_return",
+				json!({"content": "Collected handoff-2 reviewed."}),
+			),
+			call(
+				"work_return",
+				json!({"content": "Collected handoff-1 reviewed."}),
+			),
+		],
+	);
+	plan.item_seats.insert(
+		("handoff-1".into(), "reader".into()),
+		VecDeque::from([
+			call(
+				"ask",
+				json!({"thread": "review", "to": "reviewer", "content": "Verify handoff-1 total 100."}),
+			),
+			call("pass", json!({"content": "Handoff 1 reviewed output."})),
+		]),
+	);
+	plan.item_seats.insert(
+		("handoff-2".into(), "reader".into()),
+		VecDeque::from([
+			call(
+				"ask",
+				json!({"thread": "review", "to": "reviewer", "content": "Verify handoff-2 total 200."}),
+			),
+			call("pass", json!({"content": "Handoff 2 reviewed output."})),
+		]),
+	);
+	plan.item_seats.insert(
+		("handoff-1".into(), "reviewer".into()),
+		VecDeque::from([
+			call(
+				"human_request",
+				json!({"kind": "QUESTION", "prompt": "Hold handoff-1 review until handoff-2 completes."}),
+			),
+			call(
+				"work_return",
+				json!({"content": "Handoff-1 review approved (100)."}),
+			),
+		]),
+	);
+	plan.item_seats.insert(
+		("handoff-2".into(), "reviewer".into()),
+		VecDeque::from([call(
+			"work_return",
+			json!({"content": "Handoff-2 review approved (200)."}),
+		)]),
+	);
+
+	let shared = Arc::new(Mutex::new(plan));
+	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
+	install_router(&scenario, shared.clone());
+
+	tick_until_pred(
+		&scenario,
+		"handoff-2 delivered to collector while handoff-1 waits on reviewer",
+		300,
+		|| async {
+			pending_human_request_matching(&scenario, "Hold Conductor until handoff-1 finishes.")
+				.await
+				.is_some()
+		},
+	)
+	.await;
+
+	let mid_card = scenario.card().await;
+	let mid_q = queue_summary(&mid_card, PAGES_QUEUE);
+	assert_eq!(mid_q["total"], 2, "{mid_q}");
+	assert_eq!(mid_q["completed"], 1, "{mid_q}");
+	assert_eq!(mid_q["running"], 1, "{mid_q}");
+	assert_eq!(
+		item_record(&mid_card, PAGES_QUEUE, "handoff-2")["status"],
+		"completed"
+	);
+	assert_eq!(
+		item_record(&mid_card, PAGES_QUEUE, "handoff-1")["status"],
+		"running"
+	);
+
+	wait_and_answer_human(
+		&scenario,
+		"Hold handoff-1 review until handoff-2 completes.",
+		"Proceed",
+	)
+	.await;
+	let done_card = tick_until_card(&scenario, "both handoff items completed", 300, |c| {
+		let q = queue_summary(c, PAGES_QUEUE);
+		q["completed"] == 2 && q["running"] == 0
+	})
+	.await;
+	let done_summary = queue_summary(&done_card, PAGES_QUEUE);
+	assert_eq!(done_summary["total"], 2, "{done_summary}");
+	assert_eq!(done_summary["failed"], 0, "{done_summary}");
+	assert_eq!(done_summary["cancelled"], 0, "{done_summary}");
+
+	wait_collector_and_feeder(
+		&scenario,
+		&shared,
+		"collector receives handoff-1 and feeder gets manifest",
+		&["Handoff 2 reviewed output.", "Handoff 1 reviewed output."],
+	)
+	.await;
+
+	let hold_id =
+		pending_human_request_matching(&scenario, "Hold Conductor until handoff-1 finishes.")
+			.await
+			.expect("Conductor hold request");
+	answer_human(&scenario, hold_id, "Both handoff items are ready.").await;
+	let completed = scenario.until(RunPhase::Completed).await;
+	assert!(completed.error.is_none(), "{:?}", completed.error);
+
+	let final_card = scenario.card().await;
+	for id in ["handoff-1", "handoff-2"] {
+		let item = item_record(&final_card, PAGES_QUEUE, id);
+		let history = item["history"].as_array().expect("history");
+		assert_eq!(
+			history
+				.iter()
+				.filter(|ev| ev["operation"] == "deliver")
+				.count(),
+			1,
+			"expected single delivery for {id}: {item}"
+		);
+		assert!(
+			history.iter().any(|ev| ev["operation"] == "ask"
+				&& ev["from"] == "reader"
+				&& ev["to"] == "reviewer"),
+			"missing reader->reviewer ask event for {id}: {item}"
+		);
+		assert!(
+			history.iter().any(|ev| ev["operation"] == "work_return"
+				&& ev["from"] == "reviewer"
+				&& ev["to"] == "reader"),
+			"missing reviewer->reader work_return event for {id}: {item}"
+		);
+	}
+
+	let guard = shared.lock().unwrap();
+	for (id, sibling) in [
+		("handoff-1", "Handoff-2 review approved"),
+		("handoff-2", "Handoff-1 review approved"),
+	] {
+		assert_eq!(
+			guard.item_judge_calls.get(id).copied().unwrap_or(0),
+			1,
+			"handoff requirements should pass on the first judge round for {id}"
+		);
+		let input = &guard.item_judge_inputs[id];
+		assert!(
+			input["aidash_deliverable_record"].is_object(),
+			"missing system deliverable record for {id}"
+		);
+		assert!(input["aidash_captured_shell_results"].is_array());
+		let evidence = &input["aidash_item_evidence"];
+		assert!(
+			evidence.is_object(),
+			"missing aidash_item_evidence for {id}: {input}"
+		);
+		let participants = evidence["sources"]
+			.as_array()
+			.expect("attributed participant sources");
+		assert_eq!(participants.len(), 2);
+		let runs: BTreeSet<_> = participants
+			.iter()
+			.map(|p| p["run_id"].as_str().unwrap())
+			.collect();
+		assert_eq!(runs.len(), 2);
+		let evidence_text = evidence.to_string();
+		assert!(
+			evidence_text.contains("reader")
+				&& evidence_text.contains("reviewer")
+				&& evidence_text.contains("ask")
+				&& evidence_text.contains("work_return"),
+			"actual judge payload must carry handoff check evidence for {id}: {evidence}"
+		);
+		assert!(!input.to_string().contains(sibling));
+	}
+	let collector_prompts = &guard.seen_prompts[&("collector".into(), None)];
+	assert_eq!(collector_prompts.len(), 2);
+	assert!(collector_prompts[0].contains("Handoff 2 reviewed output."));
+	assert!(!collector_prompts[0].contains("Handoff 1 reviewed output."));
+	assert!(collector_prompts[1].contains("Handoff 1 reviewed output."));
 }
