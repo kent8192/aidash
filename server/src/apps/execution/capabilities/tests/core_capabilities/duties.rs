@@ -4588,6 +4588,602 @@ async fn agent_duty_delete_leaves_only_managed_webhooks_for_server_recovery(
 	c.close().await;
 }
 
+/// Typed fixture helpers using Reinhardt Query builders (for SQLx `fixture_driver`)
+/// and exact newly-admitted Run discovery for #1656 tests.
+mod intake_fixtures {
+	use super::*;
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait as _, Func, PostgresQueryBuilder, Query, SimpleExpr,
+	};
+
+	pub(super) async fn admit_new_run(c: &CoreFixture) -> aidash_domain::Run {
+		let existing: std::collections::HashSet<Uuid> =
+			c.f.store
+				.runs(&TEST_FIXTURE)
+				.await
+				.unwrap()
+				.into_iter()
+				.map(|run| run.id)
+				.collect();
+		let (status, response) = request(
+			&c.app,
+			&c.token,
+			"POST",
+			&format!("/api/tasks/{}/delegate", c.task),
+			json!({"node_id": c.f.config.deployment, "agent": {"id": "research", "version": "1.1.0"}}),
+		)
+		.await;
+		assert_eq!(status, 200, "{response}");
+		c.f.store
+			.runs(&TEST_FIXTURE)
+			.await
+			.unwrap()
+			.into_iter()
+			.find(|run| !existing.contains(&run.id))
+			.expect("delegation created one new Run")
+	}
+
+	pub(super) async fn task_description(c: &CoreFixture, task: Uuid) -> String {
+		let sql = Query::select()
+			.column(Alias::new("description"))
+			.from(Alias::new("tasks"))
+			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(task)))
+			.to_string(PostgresQueryBuilder);
+		sqlx::query_scalar(&sql)
+			.fetch_one(c.f.store.pool.fixture_driver())
+			.await
+			.unwrap()
+	}
+
+	pub(super) async fn set_task_status(c: &CoreFixture, task: Uuid, status: &str) {
+		let sql = Query::update()
+			.table(Alias::new("tasks"))
+			.value(Alias::new("status"), status)
+			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(task)))
+			.to_string(PostgresQueryBuilder);
+		sqlx::query(&sql)
+			.execute(c.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	}
+
+	pub(super) async fn set_task_thread(c: &CoreFixture, task: Uuid, thread: Uuid) {
+		let sql = Query::update()
+			.table(Alias::new("tasks"))
+			.value(Alias::new("thread_id"), thread)
+			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(task)))
+			.to_string(PostgresQueryBuilder);
+		sqlx::query(&sql)
+			.execute(c.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	}
+
+	pub(super) async fn set_task_parent(c: &CoreFixture, task: Uuid, parent: Uuid) {
+		let sql = Query::update()
+			.table(Alias::new("tasks"))
+			.value(Alias::new("parent_id"), parent)
+			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(task)))
+			.to_string(PostgresQueryBuilder);
+		sqlx::query(&sql)
+			.execute(c.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	}
+
+	pub(super) async fn detach_task_to_thread(c: &CoreFixture, task: Uuid, thread: Uuid) {
+		let sql = Query::update()
+			.table(Alias::new("tasks"))
+			.value(Alias::new("thread_id"), thread)
+			.value(Alias::new("started_by_duty"), None::<Uuid>)
+			.value(Alias::new("parent_id"), None::<Uuid>)
+			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(task)))
+			.to_string(PostgresQueryBuilder);
+		sqlx::query(&sql)
+			.execute(c.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	}
+
+	pub(super) async fn set_thread_card(
+		c: &CoreFixture,
+		thread: Uuid,
+		card_thread: Uuid,
+		conducted: Option<bool>,
+	) {
+		let mut update = Query::update();
+		update
+			.table(Alias::new("threads"))
+			.value(Alias::new("card_thread_id"), card_thread);
+		if let Some(is_conducted) = conducted {
+			update.value(Alias::new("conducted"), is_conducted);
+		}
+		let sql = update
+			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(thread)))
+			.to_string(PostgresQueryBuilder);
+		sqlx::query(&sql)
+			.execute(c.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	}
+
+	pub(super) async fn assign_conductor_execution(
+		c: &CoreFixture,
+		exec_id: Uuid,
+		task: Option<Uuid>,
+		thread: Uuid,
+		created_at: Option<DateTime<Utc>>,
+	) {
+		let mut update = Query::update();
+		update
+			.table(Alias::new("task_executions"))
+			.value(Alias::new("thread_id"), thread)
+			.value(Alias::new("agent_id"), aidash_domain::tool::conductor::ID);
+		if let Some(tid) = task {
+			update.value(Alias::new("task_id"), tid);
+		}
+		if let Some(ts) = created_at {
+			update.value(Alias::new("created_at"), ts);
+		}
+		let sql = update
+			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(exec_id)))
+			.to_string(PostgresQueryBuilder);
+		sqlx::query(&sql)
+			.execute(c.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	}
+
+	pub(super) async fn insert_subnode_fixture(
+		c: &CoreFixture,
+		node: &str,
+		creator_run: Uuid,
+		creator_task: Uuid,
+		thread: Uuid,
+		creation_key: &str,
+	) {
+		let sql = Query::insert()
+			.into_table(Alias::new("subnodes"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"node",
+					"creator_run_id",
+					"creator_task_id",
+					"creator_agent_id",
+					"creator_agent_version",
+					"leader_agent_id",
+					"leader_agent_version",
+					"allowance",
+					"thread_id",
+					"title",
+					"state",
+					"created_at",
+					"creation_key",
+					"creation_fingerprint",
+				]
+				.map(Alias::new),
+			)
+			.from_subquery(
+				Query::select()
+					.expr(Expr::value(Uuid::new_v4()))
+					.expr(Expr::value("acme"))
+					.expr(Expr::value(node))
+					.expr(Expr::value(creator_run))
+					.expr(Expr::value(creator_task))
+					.expr(Expr::value(aidash_domain::tool::conductor::ID))
+					.expr(Expr::value("1.0.0"))
+					.expr(Expr::value(aidash_domain::tool::conductor::ID))
+					.expr(Expr::value("1.0.0"))
+					.expr(SimpleExpr::from(Expr::value(json!({}))).cast_as("jsonb"))
+					.expr(Expr::value(thread))
+					.expr(Expr::value("Hop 3 Subnode"))
+					.expr(Expr::value("active"))
+					.expr(Expr::value(Utc::now()))
+					.expr(Expr::value(creation_key))
+					.expr(Expr::value("fp"))
+					.to_owned(),
+			)
+			.to_string(PostgresQueryBuilder);
+		sqlx::query(&sql)
+			.execute(c.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	}
+
+	pub(super) async fn insert_journal_event_fixture(
+		c: &CoreFixture,
+		subnode: Uuid,
+		node: &str,
+		card: Uuid,
+		sequence: i64,
+		dedup_key: &str,
+		event: Value,
+	) {
+		let sql = Query::insert()
+			.into_table(Alias::new("subnode_journal_events"))
+			.columns(
+				[
+					"subnode",
+					"tenant",
+					"node",
+					"card",
+					"sequence",
+					"dedup_key",
+					"event",
+				]
+				.map(Alias::new),
+			)
+			.from_subquery(
+				Query::select()
+					.expr(Expr::value(subnode))
+					.expr(Expr::value("acme"))
+					.expr(Expr::value(node))
+					.expr(Expr::value(card))
+					.expr(Expr::value(sequence))
+					.expr(Expr::value(dedup_key))
+					.expr(SimpleExpr::from(Expr::value(event)).cast_as("jsonb"))
+					.to_owned(),
+			)
+			.to_string(PostgresQueryBuilder);
+		sqlx::query(&sql)
+			.execute(c.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	}
+
+	pub(super) async fn insert_script_run_fixture(
+		c: &CoreFixture,
+		task_id: Uuid,
+		duty_id: Uuid,
+		event_id: Uuid,
+	) {
+		let sql = Query::insert()
+			.into_table(Alias::new("duty_script_runs"))
+			.columns(
+				[
+					"task_id",
+					"tenant",
+					"duty_id",
+					"role",
+					"event_id",
+					"language",
+					"source",
+					"stdin",
+					"created_at",
+				]
+				.map(Alias::new),
+			)
+			.from_subquery(
+				Query::select()
+					.expr(Expr::value(task_id))
+					.expr(Expr::value("acme"))
+					.expr(Expr::value(duty_id))
+					.expr(Expr::value("router"))
+					.expr(Expr::value(event_id))
+					.expr(Expr::value("python"))
+					.expr(Expr::value("print(\"act\")"))
+					.expr(Expr::value("{}"))
+					.expr(Expr::value(Utc::now()))
+					.to_owned(),
+			)
+			.to_string(PostgresQueryBuilder);
+		sqlx::query(&sql)
+			.execute(c.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	}
+
+	pub(super) async fn insert_observation_wait(
+		c: &CoreFixture,
+		wait_id: Uuid,
+		thread: Uuid,
+		run: &aidash_domain::Run,
+		duty: Uuid,
+		trigger: Uuid,
+		matches: Value,
+	) {
+		let sql = Query::insert()
+			.into_table(Alias::new("duty_plan_waits"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"thread_id",
+					"root_task_id",
+					"run_id",
+					"duty_id",
+					"trigger_id",
+					"requester",
+					"matches",
+					"condition",
+					"observation_only",
+				]
+				.map(Alias::new),
+			)
+			.from_subquery(
+				Query::select()
+					.expr(Expr::value(wait_id))
+					.expr(Expr::value("acme"))
+					.expr(Expr::value(thread))
+					.expr(Expr::value(run.task_id))
+					.expr(Expr::value(run.id))
+					.expr(Expr::value(duty))
+					.expr(Expr::value(trigger))
+					.expr(Expr::value("alice"))
+					.expr(SimpleExpr::from(Expr::value(matches)).cast_as("jsonb"))
+					.expr(Expr::value("node_read_guard"))
+					.expr(Expr::value(false))
+					.to_owned(),
+			)
+			.to_string(PostgresQueryBuilder);
+		sqlx::query(&sql)
+			.execute(c.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	}
+
+	pub(super) async fn observation_wait_event_id(c: &CoreFixture, wait_id: Uuid) -> Option<Uuid> {
+		let sql = Query::select()
+			.column(Alias::new("event_id"))
+			.from(Alias::new("duty_plan_waits"))
+			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(wait_id)))
+			.to_string(PostgresQueryBuilder);
+		sqlx::query_scalar(&sql)
+			.fetch_one(c.f.store.pool.fixture_driver())
+			.await
+			.unwrap()
+	}
+
+	pub(super) async fn set_retained_bytes_limit(c: &CoreFixture, limit: Option<i64>) {
+		let pool = c.f.store.pool.fixture_driver();
+		let select_sql = Query::select()
+			.column(Alias::new("revision"))
+			.from(Alias::new("core_capacity_limits"))
+			.and_where(Expr::col(Alias::new("tenant")).eq("acme"))
+			.to_string(PostgresQueryBuilder);
+		let existing: Option<i64> = sqlx::query_scalar(&select_sql)
+			.fetch_optional(pool)
+			.await
+			.unwrap();
+		let write_sql = match existing {
+			None => Query::insert()
+				.into_table(Alias::new("core_capacity_limits"))
+				.columns(["tenant", "retained_bytes", "revision"].map(Alias::new))
+				.from_subquery(
+					Query::select()
+						.expr(Expr::value("acme"))
+						.expr(Expr::value(limit))
+						.expr(Expr::value(1_i64))
+						.to_owned(),
+				)
+				.to_string(PostgresQueryBuilder),
+			Some(revision) => Query::update()
+				.table(Alias::new("core_capacity_limits"))
+				.value(Alias::new("retained_bytes"), limit)
+				.value(Alias::new("revision"), revision + 1)
+				.and_where(Expr::col(Alias::new("tenant")).eq("acme"))
+				.to_string(PostgresQueryBuilder),
+		};
+		sqlx::query(&write_sql).execute(pool).await.unwrap();
+	}
+
+	pub(super) async fn quota_usage(c: &CoreFixture) -> Option<(i64, i64)> {
+		let sql = Query::select()
+			.columns(["used_bytes", "reserved_bytes"].map(Alias::new))
+			.from(Alias::new("core_quotas"))
+			.and_where(Expr::col(Alias::new("tenant")).eq("acme"))
+			.to_string(PostgresQueryBuilder);
+		sqlx::query_as(&sql)
+			.fetch_optional(c.f.store.pool.fixture_driver())
+			.await
+			.unwrap()
+	}
+
+	async fn retained_table_sum(c: &CoreFixture, table: &str) -> i64 {
+		let sql = Query::select()
+			.expr(Func::coalesce(vec![
+				Func::sum(Expr::col(Alias::new("payload_bytes")).into()).cast_as("int8"),
+				Expr::value(0_i64).into(),
+			]))
+			.from(Alias::new(table))
+			.and_where(Expr::col(Alias::new("tenant")).eq("acme"))
+			.to_string(PostgresQueryBuilder);
+		sqlx::query_scalar(&sql)
+			.fetch_one(c.f.store.pool.fixture_driver())
+			.await
+			.unwrap()
+	}
+
+	pub(super) async fn total_retained_bytes(c: &CoreFixture) -> i64 {
+		retained_table_sum(c, "duty_events").await
+			+ retained_table_sum(c, "duty_delayed_events").await
+	}
+
+	pub(super) async fn clear_duty_events(c: &CoreFixture) {
+		let sql = Query::delete()
+			.from_table(Alias::new("duty_events"))
+			.and_where(Expr::col(Alias::new("tenant")).eq("acme"))
+			.to_string(PostgresQueryBuilder);
+		sqlx::query(&sql)
+			.execute(c.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	}
+
+	pub(super) async fn delayed_event_count(c: &CoreFixture) -> i64 {
+		let sql = Query::select()
+			.expr(Func::count(Expr::col(Alias::new("id")).into()))
+			.from(Alias::new("duty_delayed_events"))
+			.and_where(Expr::col(Alias::new("tenant")).eq("acme"))
+			.to_string(PostgresQueryBuilder);
+		sqlx::query_scalar(&sql)
+			.fetch_one(c.f.store.pool.fixture_driver())
+			.await
+			.unwrap()
+	}
+
+	pub(super) async fn insert_delayed_pad_event(
+		c: &CoreFixture,
+		node: &str,
+		topic: &str,
+		key: &str,
+		deliver_at: DateTime<Utc>,
+	) {
+		let sql = Query::insert()
+			.into_table(Alias::new("duty_delayed_events"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"node",
+					"topic",
+					"event_key",
+					"event_id",
+					"payload",
+					"payload_bytes",
+					"deliver_at",
+					"chain_depth",
+					"created_at",
+					"updated_at",
+				]
+				.map(Alias::new),
+			)
+			.from_subquery(
+				Query::select()
+					.expr(Expr::value(Uuid::now_v7()))
+					.expr(Expr::value("acme"))
+					.expr(Expr::value(node))
+					.expr(Expr::value(topic))
+					.expr(Expr::value(key))
+					.expr(Expr::value(Uuid::now_v7()))
+					.expr(SimpleExpr::from(Expr::value(json!({}))).cast_as("jsonb"))
+					.expr(Expr::value(2_i32))
+					.expr(Expr::value(deliver_at))
+					.expr(Expr::value(0_i32))
+					.expr(Expr::value(deliver_at))
+					.expr(Expr::value(deliver_at))
+					.to_owned(),
+			)
+			.to_string(PostgresQueryBuilder);
+		sqlx::query(&sql)
+			.execute(c.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	}
+
+	pub(super) async fn script_run_count(c: &CoreFixture, duty: Uuid) -> i64 {
+		let sql = Query::select()
+			.expr(Func::count(Expr::col(Alias::new("task_id")).into()))
+			.from(Alias::new("duty_script_runs"))
+			.and_where(Expr::col(Alias::new("duty_id")).eq(Expr::value(duty)))
+			.to_string(PostgresQueryBuilder);
+		sqlx::query_scalar(&sql)
+			.fetch_one(c.f.store.pool.fixture_driver())
+			.await
+			.unwrap()
+	}
+
+	pub(super) async fn record_duty_spend(c: &CoreFixture, duty: Uuid, spent: i64) {
+		let day = Utc::now()
+			.date_naive()
+			.and_hms_opt(0, 0, 0)
+			.unwrap()
+			.and_utc();
+		let sql = Query::insert()
+			.into_table(Alias::new("budget_spend"))
+			.columns(
+				[
+					"tenant",
+					"day",
+					"node",
+					"root_subject",
+					"duty_id",
+					"spent_nanocredits",
+					"unpriced_calls",
+				]
+				.map(Alias::new),
+			)
+			.from_subquery(
+				Query::select()
+					.expr(Expr::value("acme"))
+					.expr(Expr::value(day))
+					.expr(Expr::value("any"))
+					.expr(Expr::value("any"))
+					.expr(Expr::value(duty))
+					.expr(Expr::value(spent))
+					.expr(Expr::value(0_i64))
+					.to_owned(),
+			)
+			.to_string(PostgresQueryBuilder);
+		sqlx::query(&sql)
+			.execute(c.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	}
+
+	pub(super) async fn seed_history_event(
+		c: &CoreFixture,
+		duty: Uuid,
+		thread: Uuid,
+		trigger: Uuid,
+		chain_depth: i32,
+		outcome: &str,
+		reason: Option<&str>,
+		payload: Value,
+	) -> Uuid {
+		let ev_id = Uuid::now_v7();
+		let sql = Query::insert()
+			.into_table(Alias::new("duty_events"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"thread_id",
+					"duty_id",
+					"trigger_id",
+					"received_at",
+					"source",
+					"event_id",
+					"chain_depth",
+					"attempts",
+					"payload",
+					"payload_bytes",
+					"payload_visible",
+					"outcome",
+					"reason",
+				]
+				.map(Alias::new),
+			)
+			.from_subquery(
+				Query::select()
+					.expr(Expr::value(ev_id))
+					.expr(Expr::value("acme"))
+					.expr(Expr::value(thread))
+					.expr(Expr::value(duty))
+					.expr(Expr::value(trigger))
+					.expr(Expr::value(Utc::now()))
+					.expr(Expr::value("webhook"))
+					.expr(Expr::value(ev_id))
+					.expr(Expr::value(chain_depth))
+					.expr(Expr::value(0_i32))
+					.expr(SimpleExpr::from(Expr::value(payload)).cast_as("jsonb"))
+					.expr(Expr::value(10_i32))
+					.expr(Expr::value(true))
+					.expr(Expr::value(outcome))
+					.expr(Expr::value(reason.map(str::to_owned)))
+					.to_owned(),
+			)
+			.to_string(PostgresQueryBuilder);
+		sqlx::query(&sql)
+			.execute(c.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+		ev_id
+	}
+}
+
 async fn detail_of(c: &CoreFixture, duty: Uuid) -> Value {
 	let (status, body) = request(
 		&c.app,
@@ -4678,17 +5274,12 @@ async fn while_busy_all_queues_concurrent_events_in_order_and_exposes_waiting_co
 	assert_ne!(task1, task2);
 	assert_ne!(task2, task3);
 	assert_ne!(task1, task3);
-	let driver = c.f.store.pool.fixture_driver();
 	for (tid, needle) in [
 		(task1, "\"n\": 1"),
 		(task2, "\"n\": 2"),
 		(task3, "\"n\": 3"),
 	] {
-		let desc: String = sqlx::query_scalar("SELECT description FROM tasks WHERE id = $1")
-			.bind(tid)
-			.fetch_one(driver)
-			.await
-			.unwrap();
+		let desc = intake_fixtures::task_description(&c, tid).await;
 		assert!(desc.contains(needle), "task {tid}: {desc}");
 	}
 	c.close().await;
@@ -4742,7 +5333,7 @@ async fn out_of_order_booking_wakes_run_and_deleted_trigger_skips_at_head(
 	assert_eq!(del_status, 200);
 
 	// Book t_booked on a waiting Run and send an event on t_booked behind t_removed.
-	let run = admit(&c).await;
+	let run = intake_fixtures::admit_new_run(&c).await;
 	let booked_id: Uuid = serde_json::from_value(t_booked["id"].clone()).unwrap();
 	aidash_server::apps::workspaces::services::duty_events::book(&c.f.store, &run, booked_id)
 		.await
@@ -4827,7 +5418,7 @@ async fn latest_per_key_rejected_outside_topic_triggers_and_supersedes_at_head(
 		json!({"kind": "duty_completed", "source_duty_id": other_id, "while_busy": "latest_per_key"}),
 		json!({"kind": "node_event", "while_busy": "latest_per_key"}),
 	] {
-		let (status, _) = request(
+		let (status, err_body) = request(
 			&c.app,
 			&c.token,
 			"POST",
@@ -4835,19 +5426,36 @@ async fn latest_per_key_rejected_outside_topic_triggers_and_supersedes_at_head(
 			invalid_trigger,
 		)
 		.await;
-		assert!(status == 400 || status == 422, "{status}");
+		assert!(status == 400 || status == 422, "{status}: {err_body}");
+		assert!(
+			err_body.to_string().contains("latest_per_key"),
+			"{err_body}"
+		);
 	}
 	let mut bad_watcher = definition("Bad watcher", 3600);
+	bad_watcher.as_object_mut().unwrap().remove("trigger");
 	bad_watcher["watcher"] = json!({
 		"script": {"language":"shell","source":"echo '[]'"},
-		"every_seconds": 60,
+		"every_seconds": 300,
 		"while_busy": "latest_per_key"
 	});
-	let (status, _) = request(&c.app, &c.token, "POST", "/api/duties", bad_watcher).await;
-	assert!(status == 400 || status == 422, "{status}");
+	let (status, watcher_err) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!("/api/threads/{thread}/duties"),
+		bad_watcher,
+	)
+	.await;
+	assert!(status == 400 || status == 422, "{status}: {watcher_err}");
+	assert!(
+		watcher_err.to_string().contains("latest_per_key"),
+		"{watcher_err}"
+	);
 
-	// Simulate a topic trigger row with while_busy = latest_per_key while Duty is busy.
-	let pool = c.f.store.pool.fixture_driver();
+	// Emit keyed topic events onto a real `latest_per_key` trigger while the Duty is busy.
+	let emitter_run = intake_fixtures::admit_new_run(&c).await;
+	let node = emitter_run.node.to_string();
 	let busy_trigger = add_trigger(&c, id, json!({"kind": "webhook"})).await;
 	let (_, started) = send_event(
 		&c,
@@ -4866,88 +5474,102 @@ async fn latest_per_key_rejected_outside_topic_triggers_and_supersedes_at_head(
 	)
 	.unwrap();
 
-	let topic_trigger_id = Uuid::now_v7();
-	let now = Utc::now();
-	sqlx::query(
-		"INSERT INTO duty_triggers (id, tenant, thread_id, duty_id, kind, node, topic, while_busy, allow_own_events, created_at, created_by) VALUES ($1, $2, $3, $4, 'topic', $5, 'builds', 'latest_per_key', false, $6, $7)",
+	let topic_trigger = add_trigger(
+		&c,
+		id,
+		json!({"kind": "topic", "node": node, "topic": "builds", "while_busy": "latest_per_key"}),
 	)
-	.bind(topic_trigger_id)
-	.bind("acme")
-	.bind(thread)
-	.bind(id)
-	.bind(aidash_domain::nodes::NodeName::derived("acme").to_string())
-	.bind(now)
-	.bind("alice")
-	.execute(pool)
+	.await;
+	assert_eq!(topic_trigger["while_busy"], "latest_per_key");
+
+	let emit_k1_old = aidash_server::apps::workspaces::services::duty_events::emit(
+		&c.f,
+		&emitter_run,
+		"call-latest-k1-old",
+		json!({"topic": "builds", "key": "k1", "payload": {"v": 1}}),
+	)
+	.await
+	.unwrap();
+	let emit_k2 = aidash_server::apps::workspaces::services::duty_events::emit(
+		&c.f,
+		&emitter_run,
+		"call-latest-k2",
+		json!({"topic": "builds", "key": "k2", "payload": {"v": 2}}),
+	)
+	.await
+	.unwrap();
+	let emit_unkeyed = aidash_server::apps::workspaces::services::duty_events::emit(
+		&c.f,
+		&emitter_run,
+		"call-latest-none",
+		json!({"topic": "builds", "payload": {"v": 3}}),
+	)
+	.await
+	.unwrap();
+	let emit_k1_new = aidash_server::apps::workspaces::services::duty_events::emit(
+		&c.f,
+		&emitter_run,
+		"call-latest-k1-new",
+		json!({"topic": "builds", "key": "k1", "payload": {"v": 4}}),
+	)
 	.await
 	.unwrap();
 
-	let e1 = Uuid::now_v7();
-	let e2_other_key = Uuid::now_v7();
-	let e3_unkeyed = Uuid::now_v7();
-	let e4_newer_k1 = Uuid::now_v7();
-	for (ev_id, key, payload) in [
-		(e1, Some("k1"), json!({"v":1})),
-		(e2_other_key, Some("k2"), json!({"v":2})),
-		(e3_unkeyed, None::<&str>, json!({"v":3})),
-		(e4_newer_k1, Some("k1"), json!({"v":4})),
-	] {
-		sqlx::query(
-			"INSERT INTO duty_events (id, tenant, thread_id, duty_id, trigger_id, received_at, source, topic, event_key, event_id, chain_depth, attempts, payload, payload_bytes, payload_visible, outcome) VALUES ($1, $2, $3, $4, $5, $6, 'topic', 'builds', $7, $1, 0, 0, $8, 10, true, 'pending')",
-		)
-		.bind(ev_id)
-		.bind("acme")
-		.bind(thread)
-		.bind(id)
-		.bind(topic_trigger_id)
-		.bind(now)
-		.bind(key)
-		.bind(payload)
-		.execute(pool)
-		.await
-		.unwrap();
-	}
-
-	// Still busy -> e1 at head is superseded by e4, then e2 holds at head.
+	// Still busy -> older k1 at head is superseded with the superseder's identity, then k2 holds at head.
 	pass(&c.f, Utc::now()).await.unwrap();
 	let events = events_of(&c, id).await;
-	let state = |ev: Uuid| -> String {
-		events.iter().find(|row| row["id"] == json!(ev)).unwrap()["outcome"]
-			.as_str()
+	let row_for = |event_id: &Value| -> Value {
+		events
+			.iter()
+			.find(|row| &row["event_id"] == event_id)
 			.unwrap()
-			.to_owned()
+			.clone()
 	};
-	assert_eq!(state(e1), "superseded");
-	assert_eq!(state(e2_other_key), "pending");
-	assert_eq!(state(e3_unkeyed), "pending");
-	assert_eq!(state(e4_newer_k1), "pending");
+	let r1 = row_for(&emit_k1_old["event_id"]);
+	let r2 = row_for(&emit_k2["event_id"]);
+	let r3 = row_for(&emit_unkeyed["event_id"]);
+	let r4 = row_for(&emit_k1_new["event_id"]);
+	let r4_id: Uuid = serde_json::from_value(r4["id"].clone()).unwrap();
+	assert_eq!(r1["outcome"], "superseded");
+	assert_eq!(r1["reason"], format!("superseded by {r4_id}"));
+	assert_eq!(r2["outcome"], "pending");
+	assert_eq!(r3["outcome"], "pending");
+	assert_eq!(r4["outcome"], "pending");
 
-	// Finish busy Task -> e2 starts cleanly while e3 & e4 wait behind it in FIFO order.
+	// Drain busy Task, k2, unkeyed, and confirm newer k1 runs with payload {"v": 4}.
 	finish_task(&c, task_busy).await;
 	pass(&c.f, Utc::now()).await.unwrap();
 	let events = events_of(&c, id).await;
-	let ev2 = events
+	let r2_after = events
 		.iter()
-		.find(|row| row["id"] == json!(e2_other_key))
+		.find(|row| row["event_id"] == emit_k2["event_id"])
 		.unwrap();
-	assert_eq!(ev2["outcome"], "started");
+	assert_eq!(r2_after["outcome"], "started");
+	let task_k2: Uuid = serde_json::from_value(r2_after["task_id"].clone()).unwrap();
+	finish_task(&c, task_k2).await;
+	pass(&c.f, Utc::now()).await.unwrap();
+	let events = events_of(&c, id).await;
+	let r3_after = events
+		.iter()
+		.find(|row| row["event_id"] == emit_unkeyed["event_id"])
+		.unwrap();
+	assert_eq!(r3_after["outcome"], "started");
+	let task_unkeyed: Uuid = serde_json::from_value(r3_after["task_id"].clone()).unwrap();
+	finish_task(&c, task_unkeyed).await;
+	pass(&c.f, Utc::now()).await.unwrap();
+	let events = events_of(&c, id).await;
+	let r4_after = events
+		.iter()
+		.find(|row| row["event_id"] == emit_k1_new["event_id"])
+		.unwrap();
+	assert_eq!(r4_after["outcome"], "started");
+	let task_k1_new: Uuid = serde_json::from_value(r4_after["task_id"].clone()).unwrap();
+	assert!(
+		intake_fixtures::task_description(&c, task_k1_new)
+			.await
+			.contains("\"v\": 4")
+	);
 	c.close().await;
-}
-
-async fn fail_task_run(c: &CoreFixture, task: Uuid) {
-	sqlx::query("UPDATE tasks SET status = 'FAILED', updated_at = now() WHERE id = $1")
-		.bind(task)
-		.execute(c.f.store.pool.fixture_driver())
-		.await
-		.unwrap();
-}
-
-async fn cancel_task_run(c: &CoreFixture, task: Uuid) {
-	sqlx::query("UPDATE tasks SET status = 'CANCELLED', updated_at = now() WHERE id = $1")
-		.bind(task)
-		.execute(c.f.store.pool.fixture_driver())
-		.await
-		.unwrap();
 }
 
 #[rstest::rstest]
@@ -4963,8 +5585,9 @@ async fn pending_event_retries_with_backoff_and_task_failure_marks_failed(
 	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
 	let trigger = add_trigger(&c, id, json!({"kind": "webhook"})).await;
 
-	// Interrupt processing on duty_ticks INSERT so processing fails transiently
-	// while durable recording and reschedule_retry on duty_events succeed.
+	// Interrupt processing on duty_ticks INSERT using fixture-only PostgreSQL
+	// trigger DDL (unsupported by Reinhardt Query) so durable recording and
+	// reschedule_retry on duty_events succeed across transient tick failures.
 	let owner = common::owner_pool(c.f.store.pool.fixture_driver()).await;
 	for ddl in [
 		"CREATE FUNCTION interrupt_duty_tick() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'tick write interrupted' USING ERRCODE = '40001'; END $$",
@@ -5001,6 +5624,7 @@ async fn pending_event_retries_with_backoff_and_task_failure_marks_failed(
 	assert_eq!((second_retry_at - first_retry_at).num_seconds(), 2);
 
 	// Restore and advance past second_retry_at -> starts Task.
+	// Trigger DDL cannot be expressed by Reinhardt Query.
 	sqlx::query("DROP TRIGGER interrupt_duty_tick ON duty_ticks")
 		.execute(&owner)
 		.await
@@ -5012,7 +5636,7 @@ async fn pending_event_retries_with_backoff_and_task_failure_marks_failed(
 	let task_id: Uuid = serde_json::from_value(started[0]["task_id"].clone()).unwrap();
 
 	// Section G: Task ending FAILED marks its event failed (and does not auto-retry).
-	fail_task_run(&c, task_id).await;
+	intake_fixtures::set_task_status(&c, task_id, "FAILED").await;
 	pass(&c.f, second_retry_at + Span::seconds(10))
 		.await
 		.unwrap();
@@ -5041,7 +5665,7 @@ async fn pending_event_retries_with_backoff_and_task_failure_marks_failed(
 			.clone(),
 	)
 	.unwrap();
-	cancel_task_run(&c, task2).await;
+	intake_fixtures::set_task_status(&c, task2, "CANCELLED").await;
 	pass(&c.f, second_retry_at + Span::seconds(30))
 		.await
 		.unwrap();
@@ -5080,7 +5704,7 @@ async fn redeliver_replays_settled_or_failed_event_with_preserved_event_id(
 		serde_json::from_value(events_of(&c, id).await[0]["task_id"].clone()).unwrap();
 
 	// Mark it failed by failing its started Task so we can redeliver it cleanly.
-	fail_task_run(&c, first_task).await;
+	intake_fixtures::set_task_status(&c, first_task, "FAILED").await;
 	pass(&c.f, Utc::now()).await.unwrap();
 
 	// Another user without Requester / duty.administer is refused even if they see threads.
@@ -5162,22 +5786,9 @@ async fn event_refused_when_tenant_retained_bytes_exceeded_without_charging_core
 	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
 	let trigger = add_trigger(&c, id, json!({"kind": "webhook"})).await;
 
-	let pool = c.f.store.pool.fixture_driver();
-	sqlx::query(
-		"INSERT INTO core_capacity_limits (tenant, retained_bytes, revision) VALUES ($1, 32, 1) \
-		 ON CONFLICT (tenant) DO UPDATE SET retained_bytes = 32, revision = core_capacity_limits.revision + 1",
-	)
-	.bind("acme")
-	.execute(pool)
-	.await
-	.unwrap();
+	intake_fixtures::set_retained_bytes_limit(&c, Some(32)).await;
 
-	let quota_before: Option<(i64, i64)> =
-		sqlx::query_as("SELECT used_bytes, reserved_bytes FROM core_quotas WHERE tenant = $1")
-			.bind("acme")
-			.fetch_optional(pool)
-			.await
-			.unwrap();
+	let quota_before = intake_fixtures::quota_usage(&c).await;
 
 	let (ok_status, ok_body) = send_event(
 		&c,
@@ -5189,12 +5800,7 @@ async fn event_refused_when_tenant_retained_bytes_exceeded_without_charging_core
 	assert_eq!(ok_status, 200, "{ok_body}");
 
 	// Event accounting never mutates core_quotas.
-	let quota_after: Option<(i64, i64)> =
-		sqlx::query_as("SELECT used_bytes, reserved_bytes FROM core_quotas WHERE tenant = $1")
-			.bind("acme")
-			.fetch_optional(pool)
-			.await
-			.unwrap();
+	let quota_after = intake_fixtures::quota_usage(&c).await;
 	assert_eq!(quota_after, quota_before);
 
 	// Next larger event pushes total over 32 bytes -> refused without inserting.
@@ -5217,7 +5823,7 @@ async fn topic_trigger_fans_out_with_shared_event_id_and_idempotent_replay(
 ) {
 	let c = capability_fixture.await;
 	let thread_id = thread(&c).await;
-	let run = admit(&c).await;
+	let run = intake_fixtures::admit_new_run(&c).await;
 	let node = run.node.to_string();
 
 	let mut body_a = definition("Subscriber A", 3600);
@@ -5297,11 +5903,7 @@ async fn topic_trigger_fans_out_with_shared_event_id_and_idempotent_replay(
 
 	// Task description carries source, topic, key, event_id (Section H).
 	let task_b: Uuid = serde_json::from_value(events_b[0]["task_id"].clone()).unwrap();
-	let description: String = sqlx::query_scalar("SELECT description FROM tasks WHERE id = $1")
-		.bind(task_b)
-		.fetch_one(c.f.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	let description = intake_fixtures::task_description(&c, task_b).await;
 	assert!(
 		description.contains("\"source\": \"topic\""),
 		"{description}"
@@ -5365,7 +5967,7 @@ async fn revoking_node_read_blocks_topic_delivery_and_redelivery_without_leaking
 ) {
 	let c = capability_fixture.await;
 	let thread_id = thread(&c).await;
-	let run = admit(&c).await;
+	let run = intake_fixtures::admit_new_run(&c).await;
 	let node = run.node.to_string();
 
 	let mut body = definition("Topic access", 3600);
@@ -5390,28 +5992,20 @@ async fn revoking_node_read_blocks_topic_delivery_and_redelivery_without_leaking
 
 	// Plan observations watching for {"secret": "top-secret-value"} while Root Task runs:
 	// one for the `all` trigger and one for a `skip` trigger whose skipped row has a hidden payload.
-	let watcher_run = admit(&c).await;
+	let watcher_run = intake_fixtures::admit_new_run(&c).await;
 	let wait_id = Uuid::now_v7();
 	let wait_id_skip = Uuid::now_v7();
-	let pool = c.f.store.pool.fixture_driver();
 	for (wid, tid) in [(wait_id, topic_trig_id), (wait_id_skip, skip_trig_id)] {
-		sqlx::query(
-			"INSERT INTO duty_plan_waits \
-			 (id, tenant, thread_id, root_task_id, run_id, duty_id, trigger_id, requester, matches, condition, observation_only) \
-			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'node_read_guard', false)",
+		intake_fixtures::insert_observation_wait(
+			&c,
+			wid,
+			thread_id,
+			&watcher_run,
+			id,
+			tid,
+			json!({"secret": "top-secret-value"}),
 		)
-		.bind(wid)
-		.bind("acme")
-		.bind(thread_id)
-		.bind(watcher_run.task_id)
-		.bind(watcher_run.id)
-		.bind(id)
-		.bind(tid)
-		.bind("alice")
-		.bind(json!({"secret": "top-secret-value"}))
-		.execute(pool)
-		.await
-		.unwrap();
+		.await;
 	}
 
 	// Make Duty busy so emitted events wait/skip while busy.
@@ -5445,12 +6039,7 @@ async fn revoking_node_read_blocks_topic_delivery_and_redelivery_without_leaking
 	assert_eq!(skipped_row["outcome"], "skipped");
 	assert_eq!(skipped_row["payload_visible"], false);
 	assert_eq!(skipped_row["payload"], Value::Null);
-	let wait_after_skip: Option<Uuid> =
-		sqlx::query_scalar("SELECT event_id FROM duty_plan_waits WHERE id = $1")
-			.bind(wait_id_skip)
-			.fetch_one(pool)
-			.await
-			.unwrap();
+	let wait_after_skip = intake_fixtures::observation_wait_event_id(&c, wait_id_skip).await;
 	assert_eq!(
 		wait_after_skip, None,
 		"skipped hidden-payload topic event must never satisfy an observation wait"
@@ -5477,12 +6066,7 @@ async fn revoking_node_read_blocks_topic_delivery_and_redelivery_without_leaking
 	assert_eq!(topic_row["payload_visible"], false);
 	assert_eq!(topic_row["payload"], Value::Null);
 	let topic_row_id: Uuid = serde_json::from_value(topic_row["id"].clone()).unwrap();
-	let wait_before: Option<Uuid> =
-		sqlx::query_scalar("SELECT event_id FROM duty_plan_waits WHERE id = $1")
-			.bind(wait_id)
-			.fetch_one(pool)
-			.await
-			.unwrap();
+	let wait_before = intake_fixtures::observation_wait_event_id(&c, wait_id).await;
 	assert_eq!(wait_before, None);
 
 	// Revoke node.read for alice before finishing busy Task -> delivery fails without leaking payload or matching wait.
@@ -5506,12 +6090,7 @@ async fn revoking_node_read_blocks_topic_delivery_and_redelivery_without_leaking
 	assert_eq!(failed_row["outcome"], "failed");
 	assert_eq!(failed_row["payload_visible"], false);
 	assert_eq!(failed_row["payload"], Value::Null);
-	let wait_after_fail: Option<Uuid> =
-		sqlx::query_scalar("SELECT event_id FROM duty_plan_waits WHERE id = $1")
-			.bind(wait_id)
-			.fetch_one(pool)
-			.await
-			.unwrap();
+	let wait_after_fail = intake_fixtures::observation_wait_event_id(&c, wait_id).await;
 	assert_eq!(wait_after_fail, None);
 
 	// Redelivery while node.read is still revoked fails again with payload redacted.
@@ -5542,12 +6121,7 @@ async fn revoking_node_read_blocks_topic_delivery_and_redelivery_without_leaking
 	assert_eq!(replay_ok["outcome"], "started");
 	assert_eq!(replay_ok["payload_visible"], true);
 	assert_eq!(replay_ok["payload"]["secret"], "top-secret-value");
-	let wait_after_ok: Option<Uuid> =
-		sqlx::query_scalar("SELECT event_id FROM duty_plan_waits WHERE id = $1")
-			.bind(wait_id)
-			.fetch_one(pool)
-			.await
-			.unwrap();
+	let wait_after_ok = intake_fixtures::observation_wait_event_id(&c, wait_id).await;
 	assert_eq!(
 		wait_after_ok,
 		Some(serde_json::from_value(replay_ok["id"].clone()).unwrap())
@@ -5562,7 +6136,7 @@ async fn loop_guard_survives_delegation_and_stops_chain_at_depth_8(
 ) {
 	let c = capability_fixture.await;
 	let thread_id = thread(&c).await;
-	let seed_run = admit(&c).await;
+	let seed_run = intake_fixtures::admit_new_run(&c).await;
 	let node = seed_run.node.to_string();
 
 	let mut body = definition("Looping Duty", 3600);
@@ -5598,7 +6172,6 @@ async fn loop_guard_survives_delegation_and_stops_chain_at_depth_8(
 	// Walk hops 1..=8 across all Section A ancestry steps: Task parent_id,
 	// Conducted Card (threads.card_thread_id -> task_executions), and
 	// Router script run (duty_script_runs.event_id).
-	let pool = c.f.store.pool.fixture_driver();
 	for expected_hop in 1..=8_i32 {
 		let events = events_of(&c, duty).await;
 		let latest_started = events
@@ -5608,140 +6181,88 @@ async fn loop_guard_survives_delegation_and_stops_chain_at_depth_8(
 		let parent_task: Uuid = serde_json::from_value(latest_started["task_id"].clone()).unwrap();
 		let prev_event_id: Uuid = serde_json::from_value(latest_started["id"].clone()).unwrap();
 
-		let emitter_run = admit(&c).await;
+		let emitter_run = intake_fixtures::admit_new_run(&c).await;
 		match expected_hop {
 			3 => {
 				// Decoy earlier Conductor Task in thread_id must not steal provenance from subnodes.creator_task_id;
 				// traverse nested member Thread -> conductorless intermediate Thread -> planned Subnode Thread
 				// linked strictly through threads.card_thread_id.
-				let decoy_conductor = admit(&c).await;
-				sqlx::query(
-					"UPDATE tasks SET thread_id = $1, started_by_duty = NULL, parent_id = NULL WHERE id = $2",
+				let decoy_conductor = intake_fixtures::admit_new_run(&c).await;
+				intake_fixtures::detach_task_to_thread(&c, decoy_conductor.task_id, thread_id)
+					.await;
+				intake_fixtures::assign_conductor_execution(
+					&c,
+					decoy_conductor.id,
+					None,
+					thread_id,
+					Some(Utc::now() - Span::hours(1)),
 				)
-				.bind(thread_id)
-				.bind(decoy_conductor.task_id)
-				.execute(pool)
-				.await
-				.unwrap();
-				sqlx::query(
-					"UPDATE task_executions SET thread_id = $1, agent_id = $2, created_at = now() - interval '1 hour' WHERE id = $3",
-				)
-				.bind(thread_id)
-				.bind(aidash_domain::tool::conductor::ID)
-				.bind(decoy_conductor.id)
-				.execute(pool)
-				.await
-				.unwrap();
+				.await;
 
 				let planned_subnode = thread(&c).await;
 				let intermediate_thread = thread(&c).await;
 				let nested_member_thread = thread(&c).await;
-				sqlx::query(
-					"UPDATE threads SET card_thread_id = $1, conducted = true WHERE id = $2",
+				intake_fixtures::set_thread_card(&c, planned_subnode, thread_id, Some(true)).await;
+				intake_fixtures::set_thread_card(&c, intermediate_thread, planned_subnode, None)
+					.await;
+				intake_fixtures::set_thread_card(
+					&c,
+					nested_member_thread,
+					intermediate_thread,
+					None,
 				)
-				.bind(thread_id)
-				.bind(planned_subnode)
-				.execute(pool)
-				.await
-				.unwrap();
-				sqlx::query("UPDATE threads SET card_thread_id = $1 WHERE id = $2")
-					.bind(planned_subnode)
-					.bind(intermediate_thread)
-					.execute(pool)
-					.await
-					.unwrap();
-				sqlx::query("UPDATE threads SET card_thread_id = $1 WHERE id = $2")
-					.bind(intermediate_thread)
-					.bind(nested_member_thread)
-					.execute(pool)
-					.await
-					.unwrap();
+				.await;
 
-				let conductor_run = admit(&c).await;
-				sqlx::query(
-					"UPDATE task_executions SET task_id = $1, thread_id = $2, agent_id = $3 WHERE id = $4",
+				let conductor_run = intake_fixtures::admit_new_run(&c).await;
+				intake_fixtures::assign_conductor_execution(
+					&c,
+					conductor_run.id,
+					Some(parent_task),
+					thread_id,
+					None,
 				)
-				.bind(parent_task)
-				.bind(thread_id)
-				.bind(aidash_domain::tool::conductor::ID)
-				.bind(conductor_run.id)
-				.execute(pool)
-				.await
-				.unwrap();
-				sqlx::query(
-					"INSERT INTO subnodes (id, tenant, node, creator_run_id, creator_task_id, \
-					  creator_agent_id, creator_agent_version, leader_agent_id, leader_agent_version, \
-					  allowance, thread_id, title, state, created_at, creation_key, creation_fingerprint) \
-					 VALUES ($1, $2, $3, $4, $5, $6, '1.0.0', $6, '1.0.0', '{}'::jsonb, $7, 'Hop 3 Subnode', 'active', now(), $8, 'fp')",
+				.await;
+				intake_fixtures::insert_subnode_fixture(
+					&c,
+					&node,
+					conductor_run.id,
+					parent_task,
+					planned_subnode,
+					&format!("hop3-{}", Uuid::new_v4()),
 				)
-				.bind(Uuid::new_v4())
-				.bind("acme")
-				.bind(&node)
-				.bind(conductor_run.id)
-				.bind(parent_task)
-				.bind(aidash_domain::tool::conductor::ID)
-				.bind(planned_subnode)
-				.bind(format!("hop3-{}", Uuid::new_v4()))
-				.execute(pool)
-				.await
-				.unwrap();
-				sqlx::query("UPDATE tasks SET thread_id = $1 WHERE id = $2")
-					.bind(nested_member_thread)
-					.bind(emitter_run.task_id)
-					.execute(pool)
-					.await
-					.unwrap();
+				.await;
+				intake_fixtures::set_task_thread(&c, emitter_run.task_id, nested_member_thread)
+					.await;
 			}
 			4 => {
 				// Typed Subnode Journal step: creating TopologyApplied (sequence 1) determines provenance
 				// even when a later unrelated topology update (sequence 2) names a decoy Conductor.
 				let journal_subnode = thread(&c).await;
 				let member_thread = thread(&c).await;
-				sqlx::query(
-					"UPDATE threads SET card_thread_id = $1, conducted = true WHERE id = $2",
-				)
-				.bind(thread_id)
-				.bind(journal_subnode)
-				.execute(pool)
-				.await
-				.unwrap();
-				sqlx::query("UPDATE threads SET card_thread_id = $1 WHERE id = $2")
-					.bind(journal_subnode)
-					.bind(member_thread)
-					.execute(pool)
-					.await
-					.unwrap();
+				intake_fixtures::set_thread_card(&c, journal_subnode, thread_id, Some(true)).await;
+				intake_fixtures::set_thread_card(&c, member_thread, journal_subnode, None).await;
 
-				let creator_run = admit(&c).await;
-				sqlx::query(
-					"UPDATE task_executions SET task_id = $1, thread_id = $2, agent_id = $3 WHERE id = $4",
+				let creator_run = intake_fixtures::admit_new_run(&c).await;
+				intake_fixtures::assign_conductor_execution(
+					&c,
+					creator_run.id,
+					Some(parent_task),
+					thread_id,
+					None,
 				)
-				.bind(parent_task)
-				.bind(thread_id)
-				.bind(aidash_domain::tool::conductor::ID)
-				.bind(creator_run.id)
-				.execute(pool)
-				.await
-				.unwrap();
+				.await;
 
-				let later_decoy_run = admit(&c).await;
-				sqlx::query(
-					"UPDATE tasks SET thread_id = $1, started_by_duty = NULL, parent_id = NULL WHERE id = $2",
+				let later_decoy_run = intake_fixtures::admit_new_run(&c).await;
+				intake_fixtures::detach_task_to_thread(&c, later_decoy_run.task_id, thread_id)
+					.await;
+				intake_fixtures::assign_conductor_execution(
+					&c,
+					later_decoy_run.id,
+					None,
+					thread_id,
+					None,
 				)
-				.bind(thread_id)
-				.bind(later_decoy_run.task_id)
-				.execute(pool)
-				.await
-				.unwrap();
-				sqlx::query(
-					"UPDATE task_executions SET thread_id = $1, agent_id = $2 WHERE id = $3",
-				)
-				.bind(thread_id)
-				.bind(aidash_domain::tool::conductor::ID)
-				.bind(later_decoy_run.id)
-				.execute(pool)
-				.await
-				.unwrap();
+				.await;
 
 				let topology = aidash_domain::topology::Topology {
 					participants: vec![],
@@ -5772,51 +6293,32 @@ async fn loop_guard_survives_delegation_and_stops_chain_at_depth_8(
 						send_hold: None,
 						additional_send_holds: vec![],
 					};
-					sqlx::query(
-						"INSERT INTO subnode_journal_events (subnode, tenant, node, card, sequence, dedup_key, event) \
-						 VALUES ($1, $2, $3, $4, $5, $6, $7)",
+					intake_fixtures::insert_journal_event_fixture(
+						&c,
+						journal_subnode,
+						&node,
+						thread_id,
+						sequence,
+						&je.dedup_key,
+						serde_json::to_value(&je).unwrap(),
 					)
-					.bind(journal_subnode)
-					.bind("acme")
-					.bind(&node)
-					.bind(thread_id)
-					.bind(sequence)
-					.bind(&je.dedup_key)
-					.bind(serde_json::to_value(&je).unwrap())
-					.execute(pool)
-					.await
-					.unwrap();
+					.await;
 				}
-				sqlx::query("UPDATE tasks SET thread_id = $1 WHERE id = $2")
-					.bind(member_thread)
-					.bind(emitter_run.task_id)
-					.execute(pool)
-					.await
-					.unwrap();
+				intake_fixtures::set_task_thread(&c, emitter_run.task_id, member_thread).await;
 			}
 			5 => {
 				// Script-run step: router task in duty_script_runs referencing previous event.
-				sqlx::query(
-					"INSERT INTO duty_script_runs \
-					 (task_id, tenant, duty_id, role, event_id, language, source, stdin, created_at) \
-					 VALUES ($1, $2, $3, 'router', $4, 'python', 'print(\"act\")', '{}', now())",
+				intake_fixtures::insert_script_run_fixture(
+					&c,
+					emitter_run.task_id,
+					duty,
+					prev_event_id,
 				)
-				.bind(emitter_run.task_id)
-				.bind("acme")
-				.bind(duty)
-				.bind(prev_event_id)
-				.execute(pool)
-				.await
-				.unwrap();
+				.await;
 			}
 			_ => {
 				// Task parent_id delegation step (started_by_duty = NULL, parent_id = parent_task).
-				sqlx::query("UPDATE tasks SET parent_id = $1 WHERE id = $2")
-					.bind(parent_task)
-					.bind(emitter_run.task_id)
-					.execute(pool)
-					.await
-					.unwrap();
+				intake_fixtures::set_task_parent(&c, emitter_run.task_id, parent_task).await;
 			}
 		}
 
@@ -5852,13 +6354,8 @@ async fn loop_guard_survives_delegation_and_stops_chain_at_depth_8(
 		.find(|e| e["outcome"] == "started" && e["chain_depth"] == 8)
 		.expect("hop 8 should have started");
 	let depth8_task: Uuid = serde_json::from_value(depth8_ev["task_id"].clone()).unwrap();
-	let delegated9 = admit(&c).await;
-	sqlx::query("UPDATE tasks SET parent_id = $1 WHERE id = $2")
-		.bind(depth8_task)
-		.bind(delegated9.task_id)
-		.execute(pool)
-		.await
-		.unwrap();
+	let delegated9 = intake_fixtures::admit_new_run(&c).await;
+	intake_fixtures::set_task_parent(&c, delegated9.task_id, depth8_task).await;
 	finish_task(&c, depth8_task).await;
 
 	let stopped = aidash_server::apps::workspaces::services::duty_events::emit(
@@ -5883,24 +6380,14 @@ async fn loop_guard_survives_delegation_and_stops_chain_at_depth_8(
 	assert_eq!(hop9_row["payload"], Value::Null);
 
 	// An ancestry chain exceeding the 16-step bound fails closed instead of returning depth 0.
-	let mut deep_parent = admit(&c).await.task_id;
+	let mut deep_parent = intake_fixtures::admit_new_run(&c).await.task_id;
 	for _ in 0..17 {
-		let child = admit(&c).await;
-		sqlx::query("UPDATE tasks SET parent_id = $1 WHERE id = $2")
-			.bind(deep_parent)
-			.bind(child.task_id)
-			.execute(pool)
-			.await
-			.unwrap();
+		let child = intake_fixtures::admit_new_run(&c).await;
+		intake_fixtures::set_task_parent(&c, child.task_id, deep_parent).await;
 		deep_parent = child.task_id;
 	}
-	let deep_run = admit(&c).await;
-	sqlx::query("UPDATE tasks SET parent_id = $1 WHERE id = $2")
-		.bind(deep_parent)
-		.bind(deep_run.task_id)
-		.execute(pool)
-		.await
-		.unwrap();
+	let deep_run = intake_fixtures::admit_new_run(&c).await;
+	intake_fixtures::set_task_parent(&c, deep_run.task_id, deep_parent).await;
 	let err = aidash_server::apps::workspaces::services::duty_events::emit(
 		&c.f,
 		&deep_run,
@@ -5914,27 +6401,18 @@ async fn loop_guard_survives_delegation_and_stops_chain_at_depth_8(
 	// Unresolved nested Card Thread without subnodes/journal must fail closed rather than defaulting to depth 0.
 	let orphan_parent = thread(&c).await;
 	let orphan_child = thread(&c).await;
-	sqlx::query("UPDATE threads SET card_thread_id = $1 WHERE id = $2")
-		.bind(orphan_parent)
-		.bind(orphan_child)
-		.execute(pool)
-		.await
-		.unwrap();
-	let unrelated_conductor = admit(&c).await;
-	sqlx::query("UPDATE task_executions SET thread_id = $1, agent_id = $2 WHERE id = $3")
-		.bind(orphan_parent)
-		.bind(aidash_domain::tool::conductor::ID)
-		.bind(unrelated_conductor.id)
-		.execute(pool)
-		.await
-		.unwrap();
-	let orphan_run = admit(&c).await;
-	sqlx::query("UPDATE tasks SET thread_id = $1 WHERE id = $2")
-		.bind(orphan_child)
-		.bind(orphan_run.task_id)
-		.execute(pool)
-		.await
-		.unwrap();
+	intake_fixtures::set_thread_card(&c, orphan_child, orphan_parent, None).await;
+	let unrelated_conductor = intake_fixtures::admit_new_run(&c).await;
+	intake_fixtures::assign_conductor_execution(
+		&c,
+		unrelated_conductor.id,
+		None,
+		orphan_parent,
+		None,
+	)
+	.await;
+	let orphan_run = intake_fixtures::admit_new_run(&c).await;
+	intake_fixtures::set_task_thread(&c, orphan_run.task_id, orphan_child).await;
 	let unresolved_err = aidash_server::apps::workspaces::services::duty_events::emit(
 		&c.f,
 		&orphan_run,
@@ -5957,7 +6435,7 @@ async fn delayed_event_correlation_replaces_cancels_and_fires_once_with_late_res
 ) {
 	let c = capability_fixture.await;
 	let thread_id = thread(&c).await;
-	let run = admit(&c).await;
+	let run = intake_fixtures::admit_new_run(&c).await;
 	let node = run.node.to_string();
 
 	let mut body = definition("Delayed correlation", 3600);
@@ -6003,14 +6481,7 @@ async fn delayed_event_correlation_replaces_cancels_and_fires_once_with_late_res
 	assert_eq!(delayed_b["delayed"], true);
 
 	// One row per key in duty_delayed_events before cancel.
-	let pool = c.f.store.pool.fixture_driver();
-	let count: i64 =
-		sqlx::query_scalar("SELECT COUNT(*) FROM duty_delayed_events WHERE tenant = $1")
-			.bind("acme")
-			.fetch_one(pool)
-			.await
-			.unwrap();
-	assert_eq!(count, 2);
+	assert_eq!(intake_fixtures::delayed_event_count(&c).await, 2);
 
 	// Satisfy key alpha before its deadline by cancelling it.
 	let cancel_a = aidash_server::apps::workspaces::services::duty_events::cancel(
@@ -6047,11 +6518,7 @@ async fn delayed_event_correlation_replaces_cancels_and_fires_once_with_late_res
 
 	// Task description carries deliver_at, source, topic, key, event_id (Section H).
 	let task_b: Uuid = serde_json::from_value(events[0]["task_id"].clone()).unwrap();
-	let description: String = sqlx::query_scalar("SELECT description FROM tasks WHERE id = $1")
-		.bind(task_b)
-		.fetch_one(pool)
-		.await
-		.unwrap();
+	let description = intake_fixtures::task_description(&c, task_b).await;
 	assert!(
 		description.contains("\"source\": \"delayed\""),
 		"{description}"
@@ -6148,7 +6615,7 @@ async fn completion_and_watcher_skip_at_storage_limit_and_delayed_events_paginat
 ) {
 	let c = capability_fixture.await;
 	let thread_id = thread(&c).await;
-	let run = admit(&c).await;
+	let run = intake_fixtures::admit_new_run(&c).await;
 	let node = run.node.to_string();
 
 	// Source + completion subscriber + Watcher Duty while retained_bytes = 1.
@@ -6185,15 +6652,7 @@ async fn completion_and_watcher_skip_at_storage_limit_and_delayed_events_paginat
 	finish_script(&c, watcher_task, r#"[{"item": "heavy payload"}]"#).await;
 
 	// Clamp retained_bytes to 1 so completion & watcher events hit storage limit without stalling settlement.
-	let pool = c.f.store.pool.fixture_driver();
-	sqlx::query(
-		"INSERT INTO core_capacity_limits (tenant, retained_bytes, revision) VALUES ($1, 1, 1) \
-		 ON CONFLICT (tenant) DO UPDATE SET retained_bytes = 1, revision = core_capacity_limits.revision + 1",
-	)
-	.bind("acme")
-	.execute(pool)
-	.await
-	.unwrap();
+	intake_fixtures::set_retained_bytes_limit(&c, Some(1)).await;
 
 	let settled = pass(&c.f, Utc::now()).await.unwrap();
 	assert_eq!(settled.settled, 1);
@@ -6225,13 +6684,7 @@ async fn completion_and_watcher_skip_at_storage_limit_and_delayed_events_paginat
 	);
 
 	// Lift limit and test due_delayed_events cursor pagination past batch size 256.
-	sqlx::query(
-		"UPDATE core_capacity_limits SET retained_bytes = NULL, revision = revision + 1 WHERE tenant = $1",
-	)
-	.bind("acme")
-	.execute(pool)
-	.await
-	.unwrap();
+	intake_fixtures::set_retained_bytes_limit(&c, None).await;
 
 	let mut delayed_body = definition("Paged delayed", 3600);
 	delayed_body.as_object_mut().unwrap().remove("trigger");
@@ -6247,20 +6700,8 @@ async fn completion_and_watcher_skip_at_storage_limit_and_delayed_events_paginat
 	let now = Utc::now();
 	let older = now - Span::seconds(120);
 	for i in 0..257_i32 {
-		sqlx::query(
-			"INSERT INTO duty_delayed_events \
-			 (id, tenant, node, topic, event_key, event_id, payload, payload_bytes, deliver_at, chain_depth, created_at, updated_at) \
-			 VALUES ($1, $2, $3, 'unused', $4, $5, '{}'::jsonb, 2, $6, 0, $6, $6)",
-		)
-		.bind(Uuid::now_v7())
-		.bind("acme")
-		.bind(&node)
-		.bind(format!("pad-{i}"))
-		.bind(Uuid::now_v7())
-		.bind(older)
-		.execute(pool)
-		.await
-		.unwrap();
+		intake_fixtures::insert_delayed_pad_event(&c, &node, "unused", &format!("pad-{i}"), older)
+			.await;
 	}
 	aidash_server::apps::workspaces::services::duty_events::emit(
 		&c.f,
@@ -6286,7 +6727,7 @@ async fn router_holds_all_events_over_budget_and_topic_keys_trim_within_256_byte
 ) {
 	let c = capability_fixture.await;
 	let thread_id = thread(&c).await;
-	let run = admit(&c).await;
+	let run = intake_fixtures::admit_new_run(&c).await;
 	let node = run.node.to_string();
 
 	// Point 11: topic trigger created with surrounding whitespace stores trimmed topic.
@@ -6304,20 +6745,21 @@ async fn router_holds_all_events_over_budget_and_topic_keys_trim_within_256_byte
 	assert_eq!(trig["topic"], "alerts");
 
 	// Over-budget Duty holds `all` events at head BEFORE invoking the Router.
-	let driver = c.f.store.pool.fixture_driver();
-	let budget = Uuid::now_v7();
-	sqlx::query("INSERT INTO budgets (id, tenant, scope_kind, scope_key, period, hard_limit_nanocredits, on_hard_limit, recipients, revision, created_at, created_by, updated_at) SELECT $1, tenant, 'duty', $2, 'monthly', 10, 'stop', '{}', 1, now(), 'test', now() FROM duties WHERE id = $3")
-		.bind(budget)
-		.bind(id.to_string())
-		.bind(id)
-		.execute(driver)
-		.await
-		.unwrap();
-	sqlx::query("INSERT INTO budget_spend (tenant, day, node, root_subject, duty_id, spent_nanocredits, unpriced_calls) SELECT tenant, date_trunc('day', now(), 'UTC'), 'any', 'any', id, 10, 0 FROM duties WHERE id = $1")
-		.bind(id)
-		.execute(driver)
-		.await
-		.unwrap();
+	let (budget_status, budget_body) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		"/api/tenants/acme/budgets",
+		json!({
+			"scope": {"kind": "duty", "duty_id": id},
+			"hard_limit_nanocredits": 10_i64,
+			"on_hard_limit": "stop",
+		}),
+	)
+	.await;
+	assert_eq!(budget_status, 200, "{budget_body}");
+	let budget: Uuid = serde_json::from_value(budget_body["id"].clone()).unwrap();
+	intake_fixtures::record_duty_spend(&c, id, 10).await;
 
 	// Point 11: key trims whitespace, blank key becomes Null, >256 bytes fails cleanly.
 	let blank = aidash_server::apps::workspaces::services::duty_events::emit(
@@ -6365,12 +6807,7 @@ async fn router_holds_all_events_over_budget_and_topic_keys_trim_within_256_byte
 		events.iter().all(|e| e["outcome"] == "pending"),
 		"{events:?}"
 	);
-	let script_count: i64 =
-		sqlx::query_scalar("SELECT COUNT(*) FROM duty_script_runs WHERE duty_id = $1")
-			.bind(id)
-			.fetch_one(driver)
-			.await
-			.unwrap();
+	let script_count = intake_fixtures::script_run_count(&c, id).await;
 	assert_eq!(
 		script_count, 0,
 		"Router must not run while Budget holds `all` event"
@@ -6387,13 +6824,20 @@ async fn router_holds_all_events_over_budget_and_topic_keys_trim_within_256_byte
 	assert_eq!(trimmed_row["event_key"], "item-1");
 
 	// Raise budget -> pending events proceed through the Router.
-	sqlx::query(
-		"UPDATE budgets SET hard_limit_nanocredits = 10000, revision = revision + 1 WHERE id = $1",
+	let (raise_status, raise_body) = request(
+		&c.app,
+		&c.token,
+		"PUT",
+		&format!("/api/tenants/acme/budgets/{budget}"),
+		json!({
+			"scope": {"kind": "duty", "duty_id": id},
+			"hard_limit_nanocredits": 10_000_i64,
+			"on_hard_limit": "stop",
+			"expected_revision": 1_i64,
+		}),
 	)
-	.bind(budget)
-	.execute(driver)
-	.await
-	.unwrap();
+	.await;
+	assert_eq!(raise_status, 200, "{raise_body}");
 	pass(&c.f, Utc::now()).await.unwrap();
 	let after = events_of(&c, id).await;
 	assert!(after.iter().any(|e| e["outcome"] == "routing"), "{after:?}");
@@ -6417,15 +6861,7 @@ async fn concurrent_senders_to_distinct_duties_cannot_exceed_retained_bytes_and_
 	let w1 = add_trigger(&c, d1, json!({"kind": "webhook"})).await;
 	let w2 = add_trigger(&c, d2, json!({"kind": "webhook"})).await;
 
-	let driver = c.f.store.pool.fixture_driver();
-	sqlx::query(
-		"INSERT INTO core_capacity_limits (tenant, retained_bytes, revision) VALUES ($1, 40, 1) \
-		 ON CONFLICT (tenant) DO UPDATE SET retained_bytes = 40, revision = core_capacity_limits.revision + 1",
-	)
-	.bind("acme")
-	.execute(driver)
-	.await
-	.unwrap();
+	intake_fixtures::set_retained_bytes_limit(&c, Some(40)).await;
 
 	let body = br#"{"msg":"twenty-five-char-body!"}"#;
 	let ((s1, b1), (s2, b2)) = tokio::join!(
@@ -6435,23 +6871,12 @@ async fn concurrent_senders_to_distinct_duties_cannot_exceed_retained_bytes_and_
 	let mut statuses = [s1, s2];
 	statuses.sort_unstable();
 	assert_eq!(statuses, [200, 409], "first={s1}:{b1} second={s2}:{b2}");
-	let retained: i64 = sqlx::query_scalar(
-		"SELECT (SELECT COALESCE(SUM(payload_bytes), 0)::bigint FROM duty_events WHERE tenant = $1) + \
-		        (SELECT COALESCE(SUM(payload_bytes), 0)::bigint FROM duty_delayed_events WHERE tenant = $1)",
-	)
-	.bind("acme")
-	.fetch_one(driver)
-	.await
-	.unwrap();
+	let retained = intake_fixtures::total_retained_bytes(&c).await;
 	assert!(retained <= 40, "retained_bytes leaked past cap: {retained}");
 
 	// Clear events and raise cap to 40 bytes to test delayed replacement delta under quota lock.
-	sqlx::query("DELETE FROM duty_events WHERE tenant = $1")
-		.bind("acme")
-		.execute(driver)
-		.await
-		.unwrap();
-	let run = admit(&c).await;
+	intake_fixtures::clear_duty_events(&c).await;
+	let run = intake_fixtures::admit_new_run(&c).await;
 	let deliver_at = Utc::now() + Span::seconds(60);
 	// Initial delayed payload ~22 bytes.
 	aidash_server::apps::workspaces::services::duty_events::emit(
@@ -6495,7 +6920,7 @@ async fn delayed_event_emit_and_cancel_advertise_unsafe_replay_contract(
 	assert!(!cancel_contract.replay_safe());
 
 	let c = capability_fixture.await;
-	let run = admit(&c).await;
+	let run = intake_fixtures::admit_new_run(&c).await;
 	let worker = Uuid::now_v7();
 	let leased = c.f.store.lease_run(worker, 300).await.unwrap().unwrap();
 	assert_eq!(leased.id, run.id);
@@ -6559,69 +6984,58 @@ async fn event_history_before_seq_pages_older_failures_and_redeliver_rejects_dep
 	let trig = add_trigger(&c, duty, json!({"kind": "webhook"})).await;
 	let trig_id: Uuid = serde_json::from_value(trig["id"].clone()).unwrap();
 
-	let driver = c.f.store.pool.fixture_driver();
-	let now = Utc::now();
+	let duty_tid = duty_thread(&c, duty).await;
 	// Seed oldest failed event + depth-9 skipped + quota-discarded skipped + 50 newer started events = 53 rows.
-	let oldest_failed = Uuid::now_v7();
-	let depth9_skipped = Uuid::now_v7();
-	let quota_skipped = Uuid::now_v7();
-	for (ev_id, outcome, reason, chain_depth, payload) in [
+	let mut oldest_failed = Uuid::nil();
+	let mut depth9_skipped = Uuid::nil();
+	let mut quota_skipped = Uuid::nil();
+	for (slot, outcome, reason, chain_depth, payload) in [
 		(
-			oldest_failed,
+			&mut oldest_failed,
 			"failed",
 			Some("the Requester lost access"),
 			0,
 			json!({"old": true}),
 		),
 		(
-			depth9_skipped,
+			&mut depth9_skipped,
 			"skipped",
 			Some("chain too deep"),
 			9,
 			json!({"hop": 9}),
 		),
 		(
-			quota_skipped,
+			&mut quota_skipped,
 			"skipped",
 			Some("STORAGE_QUOTA: 100 > 50"),
 			0,
 			Value::Null,
 		),
 	] {
-		sqlx::query(
-			"INSERT INTO duty_events (id, tenant, thread_id, duty_id, trigger_id, received_at, source, event_id, chain_depth, attempts, payload, payload_bytes, payload_visible, outcome, reason) \
-			 VALUES ($1, $2, $3, $4, $5, $6, 'webhook', $1, $7, 0, $8, 10, true, $9, $10)",
+		*slot = intake_fixtures::seed_history_event(
+			&c,
+			duty,
+			duty_tid,
+			trig_id,
+			chain_depth,
+			outcome,
+			reason,
+			payload,
 		)
-		.bind(ev_id)
-		.bind("acme")
-		.bind(thread_id)
-		.bind(duty)
-		.bind(trig_id)
-		.bind(now)
-		.bind(chain_depth)
-		.bind(payload)
-		.bind(outcome)
-		.bind(reason)
-		.execute(driver)
-		.await
-		.unwrap();
+		.await;
 	}
 	for i in 0..50_i32 {
-		let filler = Uuid::now_v7();
-		sqlx::query(
-			"INSERT INTO duty_events (id, tenant, thread_id, duty_id, trigger_id, received_at, source, event_id, chain_depth, attempts, payload, payload_bytes, payload_visible, outcome) \
-			 VALUES ($1, $2, $3, $4, $5, $6, 'webhook', $1, 0, 0, $7, 10, true, 'started')",
+		intake_fixtures::seed_history_event(
+			&c,
+			duty,
+			duty_tid,
+			trig_id,
+			0,
+			"started",
+			None,
+			json!({"i": i}),
 		)
-		.bind(filler)
-		.bind("acme")
-		.bind(thread_id)
-		.bind(duty)
-		.bind(trig_id)
-		.bind(now)
-		.bind(json!({"i": i}))
-		.execute(driver)
-		.await
-		.unwrap();
+		.await;
 	}
 
 	// Head page is capped at 50 and hides oldest_failed; ?before_seq= retrieves the remaining 3 rows.
