@@ -1269,7 +1269,7 @@ pub async fn pass(f: &Federation, now: DateTime<Utc>) -> Result<Pass> {
 	}
 	// What Routers decided and Watchers found (#1011).
 	report.scripts_settled = super::duty_scripts::settle_all(f, now).await;
-	if super::duty_events::deliver_pending(f).await? {
+	if super::duty_events::deliver_pending(f, now).await? {
 		f.notify.notify_waiters();
 	}
 	forget(f, now).await;
@@ -1426,6 +1426,9 @@ async fn settle(f: &Federation, ended: &repository::Ended, now: DateTime<Utc>) -
 	let result: Result<bool> = async {
 		if !repository::settle_tick(&mut tx, &ended.tenant, ended.tick, ended.status, now).await? {
 			return Ok(false);
+		}
+		if ended.status == TickStatus::Failed {
+			super::duty_events::mark_task_failed(&mut tx, &ended.tenant, ended.task).await?;
 		}
 		super::duty_events::enqueue_completion(&mut tx, ended, now).await?;
 		if ended.manual {

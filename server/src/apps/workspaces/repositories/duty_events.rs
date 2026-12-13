@@ -377,6 +377,87 @@ pub(crate) async fn pending_duties(
 		.await
 }
 
+/// Locks one event row of `duty` for redelivery (#1656).
+pub(crate) async fn lock_duty_event(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	duty: Uuid,
+	id: Uuid,
+) -> Result<Option<DutyEvent>> {
+	DutyEventRecord::objects()
+		.filter(DutyEventRecord::field_tenant().eq(tenant.to_owned()))
+		.filter(DutyEventRecord::field_duty_id().eq(duty))
+		.filter(DutyEventRecord::field_id().eq(id))
+		.select_for_update()
+		.all_with_executor(tx)
+		.await
+		.map_err(framework)?
+		.pop()
+		.map(event_of)
+		.transpose()
+}
+
+/// Increments `attempts` and sets `next_retry_at` with exponential backoff
+/// (`1 s`, doubling up to `300 s`, no attempt limit) after a pre-Task
+/// transient error (#1656).
+pub(crate) async fn reschedule_retry(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	id: Uuid,
+	now: DateTime<Utc>,
+) -> Result<()> {
+	let Some(mut row) = DutyEventRecord::objects()
+		.filter(DutyEventRecord::field_tenant().eq(tenant.to_owned()))
+		.filter(DutyEventRecord::field_id().eq(id))
+		.filter(DutyEventRecord::field_outcome().eq("pending"))
+		.select_for_update()
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(framework)?
+		.pop()
+	else {
+		return Ok(());
+	};
+	row.attempts = row.attempts.saturating_add(1);
+	let shift = (row.attempts - 1).clamp(0, 9) as u32;
+	let delay_secs = (1_i64 << shift).min(300);
+	row.next_retry_at = Some(now + chrono::Duration::seconds(delay_secs));
+	DutyEventRecord::objects()
+		.save_with_executor(tx, &row)
+		.await
+		.map_err(framework)?;
+	Ok(())
+}
+
+/// Marks a `duty_events` row whose started Task ended `Failed` as `failed` so
+/// it never retries silently and can be redelivered manually (#1656 Section G).
+/// Cancelled Tasks leave `started`.
+pub(crate) async fn mark_task_failed(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	task_id: Uuid,
+) -> Result<()> {
+	let rows = DutyEventRecord::objects()
+		.filter(DutyEventRecord::field_tenant().eq(tenant.to_owned()))
+		.filter(DutyEventRecord::field_task_id().eq(Some(task_id)))
+		.filter(DutyEventRecord::field_outcome().eq("started"))
+		.select_for_update()
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(framework)?;
+	for mut row in rows {
+		row.outcome = EventOutcome::Failed.as_str().to_owned();
+		if row.reason.is_none() {
+			row.reason = Some("the started Task failed".into());
+		}
+		DutyEventRecord::objects()
+			.save_with_executor(tx, &row)
+			.await
+			.map_err(framework)?;
+	}
+	Ok(())
+}
+
 /// Locks one still-pending event row for processing.
 pub(crate) async fn lock_pending_event(
 	tx: &mut dyn TransactionExecutor,

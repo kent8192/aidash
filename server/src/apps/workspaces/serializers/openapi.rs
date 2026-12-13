@@ -101,6 +101,8 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		contracts.response::<_, DeletedView>(document, view::remove, 200, json)?;
 		contracts.path(document, view::events, &["Uuid"])?;
 		contracts.response::<_, Vec<DutyEvent>>(document, view::events, 200, json)?;
+		contracts.path(document, view::redeliver, &["Uuid", "Uuid"])?;
+		contracts.response::<_, DutyEvent>(document, view::redeliver, 200, json)?;
 		contracts.path(document, view::webhook, &["Uuid"])?;
 		contracts.response::<_, DutyEventReceipt>(document, view::webhook, 200, json)?;
 		// Another Node's event for a `node_event` trigger (#1013).

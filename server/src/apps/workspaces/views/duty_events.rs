@@ -73,6 +73,19 @@ pub async fn events(
 	crate::http::json(execute(&runtime, actor, Operation::Events(id)).await)
 }
 
+#[post(
+	"/api/duties/{id}/events/{event}/redeliver",
+	name = "duty-event-redeliver",
+	auth = "protected"
+)]
+pub async fn redeliver(
+	#[inject] runtime: Federation,
+	#[inject] actor: Actor,
+	Path((id, event)): Path<(Uuid, Uuid)>,
+) -> ViewResult<Response> {
+	crate::http::json(execute(&runtime, actor, Operation::Redeliver(id, event)).await)
+}
+
 /// The first of `names` the request carries, as text.
 fn header(request: &Request, names: &[&str]) -> Option<String> {
 	names

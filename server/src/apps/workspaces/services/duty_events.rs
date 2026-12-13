@@ -120,6 +120,7 @@ pub(crate) enum Operation {
 	Delete(Uuid, Uuid),
 	ReplaceSecret(Uuid, Uuid),
 	Events(Uuid),
+	Redeliver(Uuid, Uuid),
 }
 
 fn view(f: &Federation, trigger: DutyTrigger, secret: Option<String>, node: &str) -> TriggerView {
@@ -156,6 +157,7 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 	let mut access = Access::begin(&f.store, &identity).await?;
 	let tenant = access.identity.tenant.clone();
 	let mut staged = None;
+	let mut redeliver: Option<(Uuid, DutyEvent)> = None;
 	let result: Result<Value> = async {
 		let now = Utc::now();
 		let subject = access.identity.subject.clone();
@@ -285,6 +287,74 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 				}
 				Ok(serde_json::to_value(events)?)
 			}
+			Operation::Redeliver(id, event_row_id) => {
+				let detail = app::detail(&mut scope, id).await?;
+				if detail.duty.requester != subject && !detail.may_administer {
+					return Err(Error::Forbidden);
+				}
+				let Some(_) =
+					duty_repository::load(&mut *scope.access.tx, &tenant, detail.duty.id, true)
+						.await?
+				else {
+					return Err(Error::NotFound("duty not found".into()));
+				};
+				let Some(source_event) = repository::lock_duty_event(
+					&mut *scope.access.tx,
+					&tenant,
+					detail.duty.id,
+					event_row_id,
+				)
+				.await?
+				else {
+					return Err(Error::NotFound("event not found".into()));
+				};
+				if matches!(
+					source_event.outcome,
+					EventOutcome::Pending | EventOutcome::Routing
+				) {
+					return Err(Error::Invalid(
+						"a pending or routing event cannot be redelivered".into(),
+					));
+				}
+				let new_id = Uuid::now_v7();
+				let mut replay = DutyEvent {
+					id: new_id,
+					duty_id: detail.duty.id,
+					trigger_id: source_event.trigger_id,
+					seq: 0,
+					source: source_event.source,
+					topic: source_event.topic,
+					event_key: source_event.event_key,
+					event_id: source_event.event_id,
+					cause_task_id: source_event.cause_task_id,
+					cause_duty_id: source_event.cause_duty_id,
+					chain_depth: source_event.chain_depth,
+					redelivered_from: Some(source_event.id),
+					attempts: 0,
+					next_retry_at: None,
+					received_at: now,
+					payload: source_event.payload,
+					payload_visible: !matches!(
+						source_event.source,
+						EventSource::Topic | EventSource::Delayed
+					),
+					outcome: EventOutcome::Pending,
+					reason: None,
+					task_id: None,
+					router: None,
+				};
+				let seq = repository::insert_event(
+					&mut *scope.access.tx,
+					&tenant,
+					detail.duty.thread_id,
+					&replay,
+					None,
+				)
+				.await?;
+				replay.seq = seq;
+				redeliver = Some((detail.duty.id, replay));
+				Ok(Value::Null)
+			}
 		}
 	}
 	.await;
@@ -309,7 +379,26 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 			tracing::warn!(%tenant, %trigger, "Duty webhook signing version could not be disabled");
 		}
 	}
-	committed
+	let value = committed?;
+	if let Some((duty_id, mut replay)) = redeliver {
+		if let Err(error) = process_duty(f, &tenant, duty_id, Utc::now()).await {
+			tracing::warn!(
+				%error,
+				duty = %duty_id,
+				event = %replay.id,
+				"redelivered Duty event processing deferred; staying pending",
+			);
+		}
+		f.notify.notify_waiters();
+		if let Some(updated) = repository::event_by_id(&f.store.pool, &tenant, replay.id).await? {
+			replay = updated;
+		}
+		if !replay.payload_visible {
+			replay.payload = Value::Null;
+		}
+		return Ok(serde_json::to_value(replay)?);
+	}
+	Ok(value)
 }
 
 /// The longest delivery id a sender may name; a longer one is not kept.
@@ -560,11 +649,20 @@ pub(super) async fn enqueue_completion(
 	Ok(())
 }
 
+/// Marks the `duty_events` row whose started Task ended `Failed` as `failed`
+/// (#1656 Section G).
+pub(super) async fn mark_task_failed(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	task_id: Uuid,
+) -> Result<()> {
+	repository::mark_task_failed(tx, tenant, task_id).await
+}
+
 /// Processes durable `pending` events in `duty_events` per Duty in `seq` order.
 /// Returns whether any event was updated or processed.
-pub(super) async fn deliver_pending(f: &Federation) -> Result<bool> {
+pub(super) async fn deliver_pending(f: &Federation, now: DateTime<Utc>) -> Result<bool> {
 	const BATCH: u64 = 256;
-	let now = Utc::now();
 	let mut after_seq = None;
 	let mut delivered = 0;
 	loop {
@@ -738,8 +836,13 @@ async fn process_duty(
 		if event.next_retry_at.is_some_and(|retry_at| retry_at > now) {
 			continue;
 		}
-		if deliver_if_booked(f, tenant, duty_id, event.id).await? {
-			processed += 1;
+		match deliver_if_booked(f, tenant, duty_id, event.id).await {
+			Ok(true) => processed += 1,
+			Ok(false) => {}
+			Err(error) => {
+				let _ = reschedule_retry(f, tenant, event.id, now).await;
+				return Err(error);
+			}
 		}
 	}
 	// Phase 2 (Section C + Section D): advance strictly at the head (`seq` ASC).
@@ -757,17 +860,36 @@ async fn process_duty(
 		let Some(head) = head else {
 			break;
 		};
-		match advance_head_event(f, tenant, duty_id, head.id, now).await? {
-			HeadStep::ProcessedContinue => processed += 1,
-			HeadStep::ProcessedHold => {
+		match advance_head_event(f, tenant, duty_id, head.id, now).await {
+			Ok(HeadStep::ProcessedContinue) => processed += 1,
+			Ok(HeadStep::ProcessedHold) => {
 				processed += 1;
 				break;
 			}
-			HeadStep::Continue => {}
-			HeadStep::Hold | HeadStep::Done => break,
+			Ok(HeadStep::Continue) => {}
+			Ok(HeadStep::Hold | HeadStep::Done) => break,
+			Err(error) => {
+				let _ = reschedule_retry(f, tenant, head.id, now).await;
+				return Err(error);
+			}
 		}
 	}
 	Ok(processed)
+}
+
+async fn reschedule_retry(
+	f: &Federation,
+	tenant: &str,
+	event_id: Uuid,
+	now: DateTime<Utc>,
+) -> Result<()> {
+	let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
+	f.store
+		.pool
+		.scoped(&scope, async |tx| {
+			repository::reschedule_retry(&mut **tx, tenant, event_id, now).await
+		})
+		.await
 }
 
 async fn load_requester_lease(

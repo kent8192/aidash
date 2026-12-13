@@ -4911,3 +4911,218 @@ async fn latest_per_key_rejected_outside_topic_triggers_and_supersedes_at_head(
 	assert_eq!(ev2["outcome"], "started");
 	c.close().await;
 }
+
+async fn fail_task_run(c: &CoreFixture, task: Uuid) {
+	sqlx::query("UPDATE tasks SET status = 'FAILED', updated_at = now() WHERE id = $1")
+		.bind(task)
+		.execute(c.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+}
+
+async fn cancel_task_run(c: &CoreFixture, task: Uuid) {
+	sqlx::query("UPDATE tasks SET status = 'CANCELLED', updated_at = now() WHERE id = $1")
+		.bind(task)
+		.execute(c.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn pending_event_retries_with_backoff_and_task_failure_marks_failed(
+	#[future] capability_fixture: CoreFixture,
+) {
+	let c = capability_fixture.await;
+	let thread = thread(&c).await;
+	let mut body = definition("Retry & Task failure", 3600);
+	body.as_object_mut().unwrap().remove("trigger");
+	let duty = register(&c, thread, body).await;
+	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
+	let trigger = add_trigger(&c, id, json!({"kind": "webhook"})).await;
+
+	// Interrupt processing on duty_ticks INSERT so processing fails transiently
+	// while durable recording and reschedule_retry on duty_events succeed.
+	let owner = common::owner_pool(c.f.store.pool.fixture_driver()).await;
+	for ddl in [
+		"CREATE FUNCTION interrupt_duty_tick() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'tick write interrupted' USING ERRCODE = '40001'; END $$",
+		"CREATE TRIGGER interrupt_duty_tick BEFORE INSERT ON duty_ticks FOR EACH ROW EXECUTE FUNCTION interrupt_duty_tick()",
+	] {
+		sqlx::query(ddl).execute(&owner).await.unwrap();
+	}
+
+	let (status, receipt) = send_event(
+		&c,
+		trigger["url"].as_str().unwrap(),
+		trigger["secret"].as_str(),
+		br#"{"attempt":"transient"}"#,
+	)
+	.await;
+	assert_eq!(status, 200, "{receipt}");
+	assert_eq!(receipt["outcome"], "pending");
+
+	let events = events_of(&c, id).await;
+	assert_eq!(events[0]["attempts"], 1);
+	let first_retry_at: chrono::DateTime<Utc> =
+		serde_json::from_value(events[0]["next_retry_at"].clone()).unwrap();
+
+	// Before next_retry_at, pass skips the backoff event cleanly.
+	pass(&c.f, first_retry_at - Span::seconds(1)).await.unwrap();
+	assert_eq!(events_of(&c, id).await[0]["attempts"], 1);
+
+	// At next_retry_at, still interrupted -> attempts increments to 2 and delay doubles to 2s.
+	pass(&c.f, first_retry_at).await.unwrap();
+	let after_second = &events_of(&c, id).await[0];
+	assert_eq!(after_second["attempts"], 2);
+	let second_retry_at: chrono::DateTime<Utc> =
+		serde_json::from_value(after_second["next_retry_at"].clone()).unwrap();
+	assert_eq!((second_retry_at - first_retry_at).num_seconds(), 2);
+
+	// Restore and advance past second_retry_at -> starts Task.
+	sqlx::query("DROP TRIGGER interrupt_duty_tick ON duty_ticks")
+		.execute(&owner)
+		.await
+		.unwrap();
+	owner.close().await;
+	pass(&c.f, second_retry_at).await.unwrap();
+	let started = events_of(&c, id).await;
+	assert_eq!(started[0]["outcome"], "started");
+	let task_id: Uuid = serde_json::from_value(started[0]["task_id"].clone()).unwrap();
+
+	// Section G: Task ending FAILED marks its event failed (and does not auto-retry).
+	fail_task_run(&c, task_id).await;
+	pass(&c.f, second_retry_at + Span::seconds(10))
+		.await
+		.unwrap();
+	let failed = events_of(&c, id).await;
+	assert_eq!(failed[0]["outcome"], "failed");
+	pass(&c.f, second_retry_at + Span::seconds(20))
+		.await
+		.unwrap();
+	assert_eq!(events_of(&c, id).await[0]["outcome"], "failed");
+
+	// Section G: Task ending CANCELLED leaves its event as started.
+	let (_, second_ev) = send_event(
+		&c,
+		trigger["url"].as_str().unwrap(),
+		trigger["secret"].as_str(),
+		br#"{"attempt":"cancel"}"#,
+	)
+	.await;
+	assert_eq!(second_ev["outcome"], "started");
+	let cancelled_row = events_of(&c, id).await;
+	let task2: Uuid = serde_json::from_value(
+		cancelled_row
+			.iter()
+			.find(|e| e["id"] == second_ev["event_id"])
+			.unwrap()["task_id"]
+			.clone(),
+	)
+	.unwrap();
+	cancel_task_run(&c, task2).await;
+	pass(&c.f, second_retry_at + Span::seconds(30))
+		.await
+		.unwrap();
+	let after_cancel = events_of(&c, id).await;
+	let row2 = after_cancel
+		.iter()
+		.find(|e| e["id"] == second_ev["event_id"])
+		.unwrap();
+	assert_eq!(row2["outcome"], "started");
+	c.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn redeliver_replays_settled_or_failed_event_with_preserved_event_id(
+	#[future] capability_fixture: CoreFixture,
+) {
+	let c = capability_fixture.await;
+	let thread = thread(&c).await;
+	let mut body = definition("Redelivery", 3600);
+	body.as_object_mut().unwrap().remove("trigger");
+	let duty = register(&c, thread, body).await;
+	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
+	let trigger = add_trigger(&c, id, json!({"kind": "webhook"})).await;
+
+	let (_, first) = send_event(
+		&c,
+		trigger["url"].as_str().unwrap(),
+		trigger["secret"].as_str(),
+		br#"{"replay":"ok"}"#,
+	)
+	.await;
+	assert_eq!(first["outcome"], "started");
+	let first_id: Uuid = serde_json::from_value(first["event_id"].clone()).unwrap();
+	let first_task: Uuid =
+		serde_json::from_value(events_of(&c, id).await[0]["task_id"].clone()).unwrap();
+
+	// Mark it failed by failing its started Task so we can redeliver it cleanly.
+	fail_task_run(&c, first_task).await;
+	pass(&c.f, Utc::now()).await.unwrap();
+
+	// Another user without Requester / duty.administer is refused even if they see threads.
+	let mut policy = c.policy.clone();
+	policy["subjects"]["bob"] = json!({"kind": "user"});
+	policy["policies"].as_array_mut().unwrap().push(json!({
+		"id": "bob-administers-no-duty",
+		"effect": "deny",
+		"subjects": {"ids": ["bob"]},
+		"actions": ["duty.administer"],
+		"resources": {"kinds": ["duty"]},
+	}));
+	common::replace_policy(&c.f.store, "acme", policy).await;
+	let bob = common::BrowserMapping::new(&c.f, "acme", "bob").await;
+	let (unauth_status, _) = bob
+		.send(
+			"POST",
+			&format!("/api/duties/{id}/events/{first_id}/redeliver"),
+			Value::Null,
+		)
+		.await;
+	assert!(
+		unauth_status == 403 || unauth_status == 404,
+		"{unauth_status}"
+	);
+
+	// Requester redelivers the failed event.
+	let (status, replayed) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!("/api/duties/{id}/events/{first_id}/redeliver"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{replayed}");
+	assert_eq!(replayed["redelivered_from"], json!(first_id));
+	assert_eq!(replayed["event_id"], json!(first_id));
+	assert_eq!(replayed["outcome"], "started");
+
+	// Pending events cannot be redelivered while still pending/routing.
+	let queued_trigger = add_trigger(&c, id, json!({"kind": "webhook", "while_busy": "all"})).await;
+	let (_, queued) = send_event(
+		&c,
+		queued_trigger["url"].as_str().unwrap(),
+		queued_trigger["secret"].as_str(),
+		br#"{"queued":true}"#,
+	)
+	.await;
+	assert_eq!(queued["outcome"], "pending");
+	let (pending_redeliver_status, _) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!(
+			"/api/duties/{id}/events/{}/redeliver",
+			queued["event_id"].as_str().unwrap()
+		),
+		Value::Null,
+	)
+	.await;
+	assert!(
+		pending_redeliver_status == 400 || pending_redeliver_status == 422,
+		"{pending_redeliver_status}"
+	);
+	c.close().await;
+}
