@@ -403,6 +403,13 @@ impl MissingRig {
 			.collect()
 	}
 
+	fn released_stints(&self) -> Vec<Value> {
+		self.route_calls("/v3/tasks/:task/layer/release")
+			.into_iter()
+			.map(|body| body["stint_id"].clone())
+			.collect()
+	}
+
 	async fn assert_preserving(&self, layer_id: Uuid, event_id: Uuid, expected_event: &str) {
 		let layer = self.f.layer(layer_id).await;
 		assert_eq!(layer.volume_status.as_deref(), Some("preserving"));
@@ -605,9 +612,15 @@ async fn missing_volume_with_verified_marker_and_archive_recovers_both_before_re
 	checkpoints::deliver(&rig.f.store).await.unwrap();
 	rig.assert_preserving(layer.id, pending_id, "pending").await;
 
+	// The first pass only commits the Tenant copies; the Runner keeps its own.
+	cleanup::deliver(&rig.f.store).await.unwrap();
+	rig.assert_preserving(layer.id, pending_id, "pending").await;
+	assert!(rig.released_stints().is_empty());
+
 	cleanup::deliver(&rig.f.store).await.unwrap();
 	rig.assert_released(layer.id, saved_id, saved_digest, saved_bytes)
 		.await;
+	assert_eq!(rig.released_stints(), vec![json!(pending_id)]);
 	let mut tx = store.control_pool.begin(&rig.f.scope).await.unwrap();
 	bases::collect_versions(&mut *tx, layer.scratch_space_id)
 		.await
@@ -678,8 +691,12 @@ async fn missing_volume_with_unverified_archive_preserves_material_without_marki
 
 	checkpoints::deliver(&rig.f.store).await.unwrap();
 	cleanup::deliver(&rig.f.store).await.unwrap();
+	rig.assert_preserving(layer.id, pending_id, "pending").await;
+	assert!(rig.released_stints().is_empty());
+	cleanup::deliver(&rig.f.store).await.unwrap();
 	rig.assert_released(layer.id, saved_id, saved_digest, saved_bytes)
 		.await;
+	assert_eq!(rig.released_stints(), vec![json!(pending_id)]);
 	assert_eq!(rig.checkpoint_row(pending_id).await.state, "missing");
 	assert!(rig.captures(layer.id).await.iter().any(|c| {
 		c.stint_id == pending_id

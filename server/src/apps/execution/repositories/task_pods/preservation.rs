@@ -231,9 +231,38 @@ async fn verify_versions(
 	Ok(())
 }
 
+/// A Runner part may be released only after an earlier transaction committed
+/// its Tenant copy and the stored bytes still verify. A lost copy is imported
+/// again instead.
+async fn durable(
+	store: &Store,
+	layer: &TaskLayer,
+	committed: &HashSet<(Uuid, String)>,
+	checked: &mut HashSet<String>,
+	stint: Uuid,
+	part: &Part,
+) -> Result<bool> {
+	if !committed.contains(&(stint, part.digest.clone())) {
+		return Ok(false);
+	}
+	if checked.contains(&part.digest) {
+		return Ok(true);
+	}
+	if !available(store, &layer.tenant, &part.digest).await? {
+		return Ok(false);
+	}
+	checked.insert(part.digest.clone());
+	Ok(true)
+}
+
 /// A missing indication schedules this work. It never authorizes a release.
 /// The caller holds Task, space, placement, Layer and event locks for both
 /// observations, so that a handover cannot reuse a previous decision.
+///
+/// A copy made in this transaction can still roll back, so a pass that imports
+/// a Runner archive commits only the copy. The next pass finds the copy in the
+/// committed history, finishes the release and then releases the Runner's
+/// archives (#1577).
 pub(super) async fn reconcile(
 	store: &Store,
 	tx: &mut Transaction,
@@ -243,8 +272,16 @@ pub(super) async fn reconcile(
 ) -> Result<()> {
 	let runner = crate::bootstrap::operation_runner(store)?;
 	let mut captures = history(tx, layer).await?;
+	let committed: HashSet<(Uuid, String)> = captures
+		.iter()
+		.filter_map(|c| Some((c.stint_id, c.digest.clone()?)))
+		.collect();
 	let mut copies = HashSet::new();
 	let mut recovered = Vec::new();
+	// Stints whose Runner archive is already durable in Tenant storage.
+	let mut held = Vec::new();
+	let mut imported = false;
+	let mut checked = HashSet::new();
 	if captures.iter().any(|c| c.pod_id != binding.fence.pod_id)
 		|| events
 			.iter()
@@ -275,6 +312,21 @@ pub(super) async fn reconcile(
 			}
 			continue;
 		};
+		let data_durable = match &inventory.data {
+			Some(part) => durable(store, layer, &committed, &mut checked, stint, part).await?,
+			None => true,
+		};
+		let marker_durable = match &inventory.marker {
+			Some(part) => durable(store, layer, &committed, &mut checked, stint, part).await?,
+			None => true,
+		};
+		if inventory.data.is_some() || inventory.marker.is_some() {
+			if data_durable && marker_durable {
+				held.push(stint);
+			} else {
+				imported = true;
+			}
+		}
 		if let Some(digest) = &event.digest {
 			remember(
 				tx,
@@ -284,7 +336,11 @@ pub(super) async fn reconcile(
 			.await?;
 		}
 		if let Some(data) = inventory.data {
-			let digest = copy_part(store, tx, layer, binding, stint, data, false).await?;
+			let digest = if data_durable {
+				data.digest
+			} else {
+				copy_part(store, tx, layer, binding, stint, data, false).await?
+			};
 			copies.insert(digest.clone());
 			let (kind, versions) = if inventory.verified {
 				recovered.push((stint, digest.clone()));
@@ -300,7 +356,11 @@ pub(super) async fn reconcile(
 			.await?;
 		}
 		if let Some(marker) = inventory.marker {
-			let digest = copy_part(store, tx, layer, binding, stint, marker, true).await?;
+			let digest = if marker_durable {
+				marker.digest
+			} else {
+				copy_part(store, tx, layer, binding, stint, marker, true).await?
+			};
 			copies.insert(digest.clone());
 			let kind = if inventory.verified {
 				"marker"
@@ -310,10 +370,13 @@ pub(super) async fn reconcile(
 			remember(tx, &mut captures, record(event, kind, Some(digest), None)).await?;
 		}
 	}
+	if imported {
+		// Commit the copies first. The next pass releases the Runner's archives.
+		return Ok(());
+	}
 	// Check after importing every copy. An archive can also be present on
 	// another Stint under the same content address.
 	let mut losses = Vec::new();
-	let mut checked = HashSet::new();
 	for capture in &captures {
 		let Some(hash) = &capture.digest else {
 			continue;
@@ -384,6 +447,14 @@ pub(super) async fn reconcile(
 		.save_with_executor(&mut **tx, layer)
 		.await
 		.map_err(DbError::from)?;
+	// Release the Runner copies last. A failure rolls the release back and
+	// the cleanup retry repeats it; the Tenant copies were committed earlier.
+	for stint in held {
+		runner
+			.release_checkpoint(binding, stint)
+			.await
+			.map_err(Error::from)?;
+	}
 	Ok(())
 }
 
