@@ -339,14 +339,7 @@ fn group_entry(context: &mut Context, index: usize, batch: &mut OffloadBatch) ->
 		}
 		ContextEvent::Evidence { items } => items
 			.iter_mut()
-			.map(|item| {
-				let seq = item.run_message_seq();
-				let changed = mark(&mut item.content);
-				if changed && !item.media.is_empty() {
-					item.media_message_seq = seq;
-				}
-				changed
-			})
+			.map(|item| mark(&mut item.content))
 			.collect::<Vec<_>>()
 			.contains(&true),
 		_ => false,

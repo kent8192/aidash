@@ -627,6 +627,10 @@ impl RequestBudget<'_> {
 			}
 		}
 		let RequestProjection::Native(scope) = self.projection;
+		// An in-history head travels with the context, so every request
+		// built from it (the step's and its Summary Stage continuation)
+		// uses the same wire layout and shares its prefix (ADR 0188).
+		let in_history_exposure = context.exposure.head_view().is_some();
 		let context = crate::provider::ModelContext::Native(
 			crate::projection::native::native_context(context, pinned),
 		);
@@ -642,10 +646,7 @@ impl RequestBudget<'_> {
 			// Set per step by the harness; salted estimates count it either way.
 			cache_breakpoints: false,
 			tool_choice_none: false,
-			// An in-history head travels with the context, so every request
-			// built from it (the step's and its Summary Stage continuation)
-			// uses the same wire layout and shares its prefix (ADR 0188).
-			in_history_exposure: context.exposure.head_view().is_some(),
+			in_history_exposure,
 			routing_run: None,
 			disable_provider_transforms: false,
 			input_format: self.input_format,
