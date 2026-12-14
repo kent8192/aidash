@@ -178,7 +178,10 @@ impl CatalogApprovalScope for TenantCatalog<'_> {
 					.iter()
 					.all(aidash_application::registry::system::can_admit_without_catalog_approval)
 			{
-				return Ok(expected.contains(&definition(&mut self.access.tx, reference).await?));
+				// The stored row must exist; its bytes are not compared, because
+				// the running build owns its system declarations (ADR 0202).
+				definition(&mut self.access.tx, reference).await?;
+				return Ok(true);
 			}
 		}
 		let tenant = self.access.identity.tenant.clone();

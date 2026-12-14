@@ -115,7 +115,7 @@ The recorded outcome of one policy check: who asked to do what to which resource
 _Avoid_: access log, audit row, Decision Evidence (an Approval Judge record), decision (unqualified)
 
 **Read Recheck**:
-The check, repeated at each worker boundary and every 30 seconds for a running command or Live preview, that everyone on the Run's delegation chain may still read everything the Run has read and everything the Runs it read from have read. It hands over nothing new; it is what makes a revoked permission to read stop a Run. It never looks at a Catalog Approval; that is the Use Recheck's job. No outcome is remembered from one Read Recheck to the next. A Node that does not answer has not refused: a Run pauses at its worker boundary, a running command goes on to its own limit, and a Live preview stops after five misses in a row.
+The check, repeated at each worker boundary and every 30 seconds for a running command or Live preview, that everyone on the Run's delegation chain may still read everything the Run has read and everything the Runs it read from have read, including the sources of the Built-in Memory facts those Runs recalled. It hands over nothing new; it is what makes a revoked permission to read stop a Run. It never looks at a Catalog Approval; that is the Use Recheck's job. No outcome is remembered from one Read Recheck to the next. A Node that does not answer has not refused: a Run pauses at its worker boundary, a running command goes on to its own limit, and a Live preview stops after five misses in a row.
 _Avoid_: read walk, provenance walk, revalidation
 
 **Continuation Check**:
@@ -393,13 +393,23 @@ _Avoid_: Enterprise (the license, not the Offering), single-tenant, private clou
 One running Aidash installation with its own identity, Deployment Key and database. It holds many Tenants and runs exactly one Offering.
 _Avoid_: node (now a Tenant's agent hub), instance, server, cluster
 
+**Cell**:
+A PostgreSQL group together with NATS and the workers that serve the Nodes placed there. Each Node lives in one Cell. Each Tenant has a home Cell for its shared data.
+
+**Cell Directory**:
+The Deployment-wide record of the home Cell of each Tenant and the Cell of each Node.
+
 **Node**:
 An agent hub inside one Tenant, with its own identity. Its agent and service subjects, Workspaces and Runs live in it, and all execution happens inside a Node. People are not owned by a Node: a user subject belongs to the Tenant and may work in any of its Nodes. A Node talks to any other Node, in the same Tenant, another Tenant or another Deployment, the same way: the receiver's authority decides. Across Tenants the receiving Node accepts only Nodes its Tenant Administrators registered; within one Tenant the Tenant's policy decides without registration. Every Tenant gets a default Node when it is created, and its Tenant Administrators may add more. An agent cannot create Nodes; a Subnode it creates is not a Node.
 _Avoid_: cluster node (a machine), Deployment, server, instance
 
 **Node name**:
-The identifier of a Node, assigned by Aidash in the same form as a Tenant name, unique within its Deployment, never changed and never reused. A Node's address combines its Deployment's identity with its Node name and never reveals its Tenant.
+The identifier of a Node, assigned by Aidash in the same form as a Tenant name, unique within its Deployment, never changed and never reused. It is enough to name a Node wherever the thing named stays inside one Deployment, such as a Drive.
 _Avoid_: node ID, Node label
+
+**Node address**:
+The name of a Node that any Deployment can use: its Deployment's identity combined with its Node name. It never reveals the Node's Tenant. Where only a Node of the same Deployment can be meant, an Agent may give either form and means the same Node; an address of another Deployment never names a Node there.
+_Avoid_: node ID, Node URL
 
 **Node label**:
 The human-readable name of a Node, chosen and changed freely by its Tenant Administrators. It never identifies or routes to a Node.
@@ -408,6 +418,12 @@ _Avoid_: Node name, display name
 **Node Deletion**:
 A recorded decision to delete a Node. From that moment nobody can use the Node, and its running and queued work is cancelled rather than paused; it stops counting toward the Tenant's Node limit at once. Until its grace period ends, fixed when the deletion is recorded, its Tenant Administrators can restore it if the Tenant has room for it, which brings back its data and configuration under the Tenant's current policy but not cancelled work. Afterwards, or earlier when a Deployment Administrator purges it, its data is purged while its Node name stays retired. A Tenant's default Node and its last Node cannot be deleted.
 _Avoid_: Node removal, decommission, soft delete
+
+**Workload**:
+A running part of a Deployment with its own service identity. A Registry Component describes a capability. GCP Workload Identity grants access to Google Cloud resources.
+
+**Workload Certificate**:
+The short-lived certificate a Deployment issues to a Workload to authenticate its connections. For a Cell-bound Workload it identifies the Cell as well.
 
 **Deployment Key**:
 The signing key with which a Deployment vouches for its own Nodes in Federation. Its public part belongs to the Deployment's published identity. A Node Registration trusts the key it was registered with and follows each Key Rollover that key signs.
@@ -1024,7 +1040,7 @@ The ordered exchange inside one Workspace where a person requests work, answers 
 _Avoid_: conversation (starting one creates a Thread), chat, channel
 
 **Thread target**:
-The Agent or Node a person addresses when starting a Direct Thread. Work given to a Node starts as an open Root Task. A Conducted Thread has no target, and the Agent target goes at stage 3 of #1271, when a Thread starts from a Saved Topology instead.
+The Agent or Node a person addresses when starting a Direct Thread. Work given to a Node starts as an open Root Task. A Conducted Thread has no target, and the Agent target goes at stage 3 of #1271, when a Thread starts from a Playbook instead.
 _Avoid_: Cluster (a retired Registry kind), Coordinator (a retired Cluster role)
 
 **Harness Bridge**:
@@ -1037,6 +1053,10 @@ _Avoid_: Harness Bridge, model provider
 
 **External Agent**:
 The participant in a Task's work history that performs delegated work through an External harness. A record attributed to this participant may describe a request Aidash sent or an event it received from the harness.
+
+**Page Image**:
+An image of one PDF page, drawn for the Run's model when it reads that page. It stays in the Run's history like the read's other results.
+_Avoid_: screenshot, rendering, scan.
 
 **Thread Attachment**:
 A file posted with a message in a Thread, including a file a Participant sends to another Participant while their work is underway. Its content belongs to the message, and a Run reads it under its own authority.
@@ -1116,9 +1136,9 @@ _Avoid_: system prompt, global prompt, company policy (the Tenant's policy decid
 Standing directions for every Agent working in one Node, which only that Node's administrators change. They rank below Tenant Instructions and above the Agent definition's instructions.
 _Avoid_: system prompt, department prompt, Node goal
 
-**Duty Trigger**:
-A condition that wakes a Duty: a time, a request arriving at its webhook, a Watcher's finding, an event from a Node, or the completion of another Duty's Task.
-_Avoid_: Schedule (now one kind of Duty Trigger), cron job, hook
+**Duty Trigger** (#1656; ADR 0214):
+A Duty's subscription to events, narrowed by where they come from, which also says what happens to an event that arrives while the Duty is busy. The sources are a time, a request arriving at its webhook, a Watcher's finding, an event sent in a Node or from another Node, the completion of another Duty's Task and a Delayed Event.
+_Avoid_: Schedule (now one kind of Duty Trigger), cron job, hook, subscription (as a thing apart from a Duty)
 
 **Watcher**:
 A script of a Duty that looks at an outside service on its own schedule and turns what it finds into events for the Duty.
@@ -1127,6 +1147,10 @@ _Avoid_: poller, monitor, Agent (a Watcher uses no model)
 **Router**:
 The script of a Duty that decides, for each event no Task has booked, whether to drop it, act on it itself, give it to an open Task or start a new Task; a Duty without one starts a new Task per event.
 _Avoid_: dispatcher, filter, rule
+
+**Delayed Event** (#1656; ADR 0214):
+An event that carries the time at which it is delivered, once. Sending it again under the same topic and key replaces the one still waiting. Aidash concludes nothing from it: whoever receives it looks at the data then and decides whether something is missing.
+_Avoid_: timer, timeout, reminder, expectation, scheduled event (a time is a Duty Trigger)
 
 **Budget**:
 An optional spending allowance on a Tenant, Node, Duty or person, per month or in total, with an optional Soft Limit that mails chosen recipients and an optional Hard Limit that stops, or puts to sleep, the work it covers. What an Agent creates draws on its creator's Budget.
@@ -1202,12 +1226,26 @@ _Avoid_: Workspace, goal, project
 The team that carries out a Task, with Participants linked by Threads as its Topology specifies. Under ADR 0177, each Task with its own deliverable and completion criteria can have its own team, including within a larger Root Task. The Conductor stands outside the team and creates or changes it. It has no leader. An Agent Participant uses the capabilities of its Agent version under the authority inherited from the requester. It is not a Node: it has no identity or address of its own.
 _Avoid_: team (unqualified), sub-Node, child Node, Crew
 
-**Topology** (from stage 1 for one Agent; star and chain from stage 2; the other shapes, compositions, and Work Queues from stage 3; ADR 0193):
-The structure of one Subnode: its Participants, the Threads that link them, who may ask or pass work to whom, its Entry Points and Exit Points, and any Work Queues bound inside its shape with matching `load_balancing` declarations. The Conductor writes it as one document, which names a shape and also writes the structure out, and the host validates the whole document.
-_Avoid_: shape (one part of it), team structure, Graph View (the picture of it), Cluster Node topology
+**Subnode Journal** (ADR 0197):
+The ordered history of one Subnode. It records who joined or left, how work moved and ended, which Topology applied, and which requests the team refused. The Task Plan reads the team's progress from that history.
+
+**Send Hold** (ADR 0197):
+A pause on a Participant's sends in one Subnode after repeated identical sends or spending far more than the rest of the team. The Conductor can replace the Participant or stop the Task. A person can lift the hold.
+
+**Topology** (from stage 1 for one Agent; any structure from #1513, ADR 0207):
+The structure of one Subnode: its Participants, the Threads that link them, who may ask or pass work to whom, the Back Passes that close its intended cycles, its Entry Points and Exit Points, and any Work Queues bound to their members by `load_balancing` declarations. The Conductor writes it as one document, and the written Threads are the whole structure: it names no shape, and the host validates the whole document without checking it against any shape.
+_Avoid_: team structure, Graph View (the picture of it), Cluster Node topology
+
+**Shape** (ADR 0207):
+A named example structure (one, chain, star, tree, ring, mesh, board) that the conducting guide offers the Conductor. It is not part of a Topology, and the host never checks whether a Topology matches one; the Conductor departs from them whenever another structure fits the task better.
+_Avoid_: team type, archetype
+
+**Back Pass** (ADR 0207):
+A pass pair declared as closing an intended cycle in a Topology. Every cycle contains at least one. It may carry a number of rounds, the most times one piece of work can take it; without one the loop is unbounded. It is either fixed, taken with the holder's other passes until its rounds are used up, or break/continue, where the holder's Agent chooses on each pass to go round again or to leave. An unbounded Back Pass is always break/continue, and the Tenant's round limit stops it as an emergency stop.
+_Avoid_: back edge, loop (the whole cycle), ring
 
 **Work Queue** (ADR 0193, #1403):
-A named queue bound to a position in a Topology's shape whose structured Task items run as independent child Tasks. It is not a shape: it appears only as the value of `parallel` or as a `star` spoke, and the structure is the shape around it. Its concurrency grows with healthy model responses and shrinks on congestion signals, never on how items turn out. Each item succeeds when its Goal is met, taken from the item's own Completion Criteria or else the queue's, and completed items Fold their Task Layers before a combined manifest returns. A stopped Card's queues close and dispatch nothing new.
+A named queue, bound by its `load_balancing` declaration to member Participants of a Topology, whose structured Task items run as independent child Tasks. Its entries, exits and upstream follow from the pass pairs that cross its members' boundary (ADR 0207). Its concurrency grows with healthy model responses and shrinks on congestion signals, never on how items turn out. Each item succeeds when its Goal is met, taken from the item's own Completion Criteria or else the queue's, and completed items Fold their Task Layers before a combined manifest returns. A stopped Subnode's queues close and dispatch nothing new.
 _Avoid_: Worker Pool, Batch, Job Queue
 
 **External Agent** (the ACP delegation ADR proposed in #1321, ADR 0193):
@@ -1234,9 +1272,13 @@ _Avoid_: forward, relay
 A request to the Conductor to change a Subnode's Topology, with its reason. A Participant sends one from inside the Subnode; a person sends one by editing the Graph View.
 _Avoid_: request (unqualified), change request
 
-**Saved Topology** (from stage 3; ADR 0193):
-A Topology kept in the Registry, together with its `load_balancing` declarations, which a person approved so that a Thread or a Duty can start with it while supplying or overriding runtime queue sources.
-_Avoid_: template (a Duty template), Cluster, preset
+**Playbook** (#1497; ADR 0205):
+A reusable way of doing one kind of work, kept in the Registry: several Tasks with their order and dependencies, each with its own team, together with when it suits, the inputs it needs, an example Goal and an instruction for each seat. A person approves each exact version before it can be used. The Conductor either adapts it to the request, departing from it freely while the host records what changed and why, or the host runs it as written. A Duty runs its Playbook as written. A Playbook grants nothing: tools and Secrets come only from the Agent definitions.
+_Avoid_: Saved Topology (replaced), template (a Duty template), Cluster, preset, Blueprint, workflow
+
+**Open Seat** (#1497; ADR 0205):
+A seat of a Playbook that describes what it does and recommends no one. The Conductor fills it from the Agents approved in the Tenant. A Playbook with an Open Seat cannot be run as written.
+_Avoid_: empty seat, slot, placeholder, role
 
 **Kanban** (from stage 1):
 The view of one Node that shows each top-level Thread a person may read as a Card, in the columns planning, your turn, doing, stuck and ended.
@@ -1296,13 +1338,29 @@ _Avoid_: obligation (the pairing rule itself), assertion
 The gVisor-isolated Pod in which one running Task's commands, interpreter sessions, stdio MCP servers and Live previews run, for the Scratch Space that Task works in. A Scratch Space has as many as it has running Tasks, within its capacity, and none while nothing runs. A Pod starts when its Task needs one and stops when the Task waits or ends, unless a Background process started with a time limit or a Live preview is still within its limit. It sees the Space Base read-only and writes only to its Task Layer. It can reach nothing but the Egress gateway, nothing but the Preview gateway reaches it, and no Tenant Secret ever enters it. Where the Deployment allows it, a Scratch Space may instead let several of its Tasks share one Pod, each still writing only to its own Task Layer.
 _Avoid_: the Scratch Space's Pod (a Space has many), sandbox (unqualified), runner pod, container, workstation
 
-**Task Pod capacity**:
-The CPU, memory and storage allocated to one Task's Execution Pod. This allocation counts toward its Scratch Space's capacity.
-_Avoid_: Scratch Space capacity (the budget for the entire space)
+**Task Pod capacity** (revised by #1503):
+The most CPU, memory and storage one Task's Execution Pod may use. It does not change while the Pod runs.
+_Avoid_: Scratch Space capacity (the budget for the entire space), Task Pod reservation (what the Pod is counted as using)
+
+**Task Pod reservation**:
+The CPU and memory one Task's Execution Pod is counted as using when Pods are placed. It starts small and follows what the Pod actually uses, between a floor and its Task Pod capacity. Its starting value counts toward the Scratch Space's capacity.
+_Avoid_: Task Pod capacity (the ceiling), allocation, request (the Kubernetes field that carries it)
 
 **Task Layer** (#1240):
-Where everything one Task writes in its Scratch Space goes, including installed system packages. It starts from its parent Task's layer, or from the Space Base for a Root Task, and no other Task can change it; a Task that replaces a Participant's Task in a Topology restart continues in that Task's layer (#1384). Anyone who can read a Task's Card can read its layer. When the Task completes, its changes are Folded; when it fails or is cancelled, they are not. What could not be Folded stays as a stored copy, and its volume is freed, until a participant of the Thread clears it or the Thread is deleted; nothing removes it on a timer. A layer whose copy could not be saved keeps its volume until a person discards it.
+The part of a Scratch Space where one Task writes its changes, including installed system packages. It starts from its parent's layer or, for a Root Task, from the Space Base. Only that Task can change it. Anyone who can read the Task's Card can inspect the available files. Only completed Tasks Fold their changes. A replacement Participant can continue the previous Task's work when its final state is known (#1384, #1577). A stored copy of what could not be Folded stays until a Thread participant clears it or the Thread is deleted. A volume that still holds unsaved changes stays until they are saved or a person discards it. Nothing removes a layer on a timer.
 _Avoid_: sandbox, overlay, working copy, Working Area (removed), scratch directory
+
+**Task Layer storage reservation** (#1577):
+The amount of a Scratch Space's storage budget set aside for a Task Layer. It still counts after the Execution Pod stops while the Task Layer awaits preservation and release.
+_Avoid_: Task Pod reservation (CPU and memory), bytes used
+
+**Task Layer checkpoint** (#1577):
+A copy of a Task Layer's changes captured for a particular Stint, relative to the Space Base and any inherited version in use at capture. A verified checkpoint may predate the Task's last write.
+_Avoid_: Fold, Space Base
+
+**Missing Task Layer volume** (#1577):
+A volume that no Pod is using and whose storage claim is confirmed absent after the Task ends. The Task Layer can still have saved checkpoints.
+_Avoid_: lost checkpoint (a capture that can be retried), discarded layer (a person's decision)
 
 **Space Base** (#1240):
 The content of a Scratch Space that every Task in it sees, read-only: what completed Tasks Folded there, on top of the Space's image. A Task sees the version that was current when it started, and takes in newer changes it did not touch itself at the start of each Stint.
@@ -1317,5 +1375,9 @@ The directory of a Scratch Space (`/work/shared`) that Tasks choose to write whe
 _Avoid_: shared workspace, `/work/shared` (fine in prose), cache (caches are shared differently)
 
 **Fold** (#1240):
-Bringing a completed Task Layer's changes into its parent Task's layer, or into the Space Base for a Task without a parent. Changes another Task made to the same file meanwhile are merged when the file's kind allows it and reported as a conflict otherwise; regenerable trees such as installed dependencies and build output are never Folded.
+Bringing a completed Task Layer's changes into its parent Task's layer, or into the Space Base for a Task without a parent. Changes another Task made to the same file meanwhile are merged when the file's kind allows it and reported as a conflict otherwise; only the Fold Scope is Folded.
 _Avoid_: commit, sync, merge (one step of a Fold), publish (that is the Drive)
+
+**Fold Scope** (#1448):
+The places a Fold carries: the Task's Thread or Duty folder, the Shared Directory and Agent Plugin data, minus regenerable trees such as installed dependencies and build output and paths the Thread folder's `.gitignore` excludes. Anything a Task writes elsewhere in the Scratch Space stays in its Task Layer and is not Folded.
+_Avoid_: fold paths, publish scope

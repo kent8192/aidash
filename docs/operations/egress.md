@@ -8,9 +8,10 @@ a database pool of eight connections, and a memory autoscaler targeting
 [database connection budget](database.md) subtracts eight connections per
 maximum gateway replica across all groups before sizing the server and worker pools.
 
-Standalone installations can run `manage egress-gateway` with the same
-capability profile, database credentials and Runner token as the API. Set
-`egress.in_process` to `false` for the API and set
+Standalone installations run `aidash egress-gateway` with the capability profile,
+the Cell’s Egress Workload Certificate and its `aidash_egress` database login.
+A server with a configured Secret Store requires `egress.in_process=false`.
+The gateway reaches the self-hosted server on port 8444 for secret attachment. Set
 `AIDASH_EGRESS_IP_GROUP=shared` for the gateway. Assignments live in
 `egress.tenant_groups`, a map from Tenant ID to group. Set
 `egress.memory_limit_bytes` to the process's memory budget. When omitted,

@@ -319,13 +319,10 @@ impl Nodes {
 				f.store
 					.pool
 					.atomic(&TenancyScope::tenant(&tenant)?, async |tx| {
-						let actor = if let Some(origin) = &origin {
-							origin.require_deployment_administrator(tx, true).await?;
-							AdministrationActor::DeploymentAdministrator {
-								identity: origin.identity_id,
-							}
-						} else {
-							AdministrationActor::DeploymentAdministratorBearer
+						let origin = origin.as_ref().ok_or(Error::Forbidden)?;
+						origin.require_deployment_administrator(tx, true).await?;
+						let actor = AdministrationActor::DeploymentAdministrator {
+							identity: origin.identity_id,
 						};
 						crate::apps::identity::models::AuthorizationBundle::lock_snapshot(
 							tx, &tenant, true,
@@ -741,7 +738,7 @@ async fn agent_call(
 		"node_delete" => {
 			let input: tool::Delete =
 				serde_json::from_value(input).map_err(|e| Error::Invalid(e.to_string()))?;
-			let name = domain::NodeName::parse(&input.node)?;
+			let name = f.store.deployment.parse_tool_node(&input.node)?;
 			if name == run.node {
 				return Err(Error::Invalid(
 					"a Run cannot delete the Node it runs on".into(),

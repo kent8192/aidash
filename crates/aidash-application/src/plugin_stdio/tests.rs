@@ -340,6 +340,7 @@ impl StdioPluginHost for Host {
 				cpu: 1,
 				cpu_millis: None,
 				task_capacity: None,
+				task_reservation: Default::default(),
 				memory_bytes: 1,
 				capacity_bytes: 1,
 				docker_enabled: false,
@@ -1245,4 +1246,43 @@ async fn run_wide_recovery_reopens_a_sibling_session_it_stopped() {
 
 	assert_eq!(*pod.run_stops.lock().unwrap(), [run().to_string()]);
 	assert_eq!(pod.starts.lock().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn a_saved_plugin_snapshot_survives_a_stale_placement() {
+	use crate::capabilities::pod::tests::{Runtime, context};
+	let runtime = Arc::new(Runtime::default());
+	let pod = context(runtime.clone());
+	let saved = vec![PluginFile {
+		path: "state".into(),
+		bytes: b"stored".to_vec(),
+	}];
+	let path = ".aidash/plugin-data/example";
+	runtime.file(path, &stdio_session::pack_data(&saved));
+	*runtime.stale.lock().unwrap() = 1;
+
+	assert_eq!(read_layer_data(&pod, path).await.unwrap(), Some(saved));
+	assert_eq!(
+		runtime.calls(),
+		["file_manifest", "ensure", "file_manifest", "file_read"]
+	);
+}
+
+#[tokio::test]
+async fn a_lost_live_plugin_area_cannot_replace_the_saved_version() {
+	use crate::capabilities::pod::tests::{Runtime, context};
+	let runtime = Arc::new(Runtime::default());
+	let pod = context(runtime.clone());
+	let (_, host, _, _) = setup();
+	let storage: Arc<dyn StdioPluginHost> = host.clone();
+	for refusal in [&runtime.stale, &runtime.unavailable] {
+		*refusal.lock().unwrap() = 1;
+		assert!(
+			save_data(&storage, &pod, run(), &server().plugin)
+				.await
+				.is_err()
+		);
+	}
+	assert_eq!(runtime.calls(), ["file_manifest", "file_manifest"]);
+	assert_eq!(*host.saves.lock().unwrap(), 0);
 }

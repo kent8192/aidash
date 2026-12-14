@@ -469,11 +469,7 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 		self.files = files;
 		Ok(selected)
 	}
-	async fn scratch_image(
-		&mut self,
-		selection: &aidash_domain::media::ScratchImageSelection,
-		max_bytes: u64,
-	) -> Result<(String, Vec<u8>)> {
+	async fn scratch_snapshot(&mut self, path: &str, max_bytes: u64) -> Result<(String, Vec<u8>)> {
 		if self.lease.is_none() {
 			self.lease = Some(self.access.clone().write_owned().await);
 		}
@@ -488,21 +484,7 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 		)
 		.await?
 		.ok_or_else(|| aidash_application::Error::NotFound("Execution Pod".into()))?;
-		let (digest, bytes) = aidash_application::capabilities::pod::files::read_snapshot(
-			&pod,
-			&selection.scratch_path,
-			max_bytes,
-		)
-		.await?;
-		if digest != selection.expected_digest {
-			return Err(aidash_application::Error::Conflict("FILE_CHANGED".into()));
-		}
-		let media_type = aidash_domain::provider::detect_image(&bytes).ok_or_else(|| {
-			aidash_application::Error::Invalid(
-				"Scratch Space file must be a supported image".into(),
-			)
-		})?;
-		Ok((media_type.to_owned(), bytes))
+		aidash_application::capabilities::pod::files::read_snapshot(&pod, path, max_bytes).await
 	}
 	async fn reference_document_readable(
 		&mut self,

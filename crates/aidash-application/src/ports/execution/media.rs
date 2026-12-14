@@ -30,9 +30,10 @@ pub trait AuthorizedMediaScope: MediaAttachments {
 #[async_trait]
 pub trait SelectedMediaScope: Send {
 	async fn current_files(&mut self) -> Result<Vec<aidash_domain::media::SelectedFile>>;
-	async fn scratch_image(
+	/// Return the verified digest and bytes of a single complete snapshot.
+	async fn scratch_snapshot(
 		&mut self,
-		_selection: &aidash_domain::media::ScratchImageSelection,
+		_path: &str,
 		_max_bytes: u64,
 	) -> Result<(String, Vec<u8>)> {
 		Err(crate::Error::Forbidden)

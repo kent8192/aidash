@@ -220,7 +220,7 @@ class TenantAdministratorTests(unittest.TestCase):
         cluster = object.__new__(Cluster)
         cluster.administrators = {}
         cluster.nodes = {0: {"tenant": "tenant-0"}}
-        cluster.token = "deployment-administrator"
+        cluster.administrator_tokens = {0: "deployment-administrator"}
         cluster.issuer = Mock(issuer="http://127.0.0.1:4100/issuer")
         cluster.reach_issuer = Mock()
         cluster.forward = Mock(side_effect=["http://127.0.0.1:5000", "http://127.0.0.1:5000", "http://127.0.0.1:5001"])
@@ -256,7 +256,7 @@ class ExtensionBootstrapTests(unittest.TestCase):
             subprocess.CompletedProcess([], 0, "ready", ""),
         ])
         with patch("transaction_cluster_acceptance.time.sleep") as sleep:
-            self.cluster.install_extensions("tx_6")
+            self.cluster.install_extensions(6)
         self.assertEqual(self.cluster.kube.call_count, 3)
         self.assertTrue(all(not call.kwargs["check"] for call in self.cluster.kube.call_args_list))
         sleep.assert_called_once_with(0.1)
@@ -268,7 +268,7 @@ class ExtensionBootstrapTests(unittest.TestCase):
         self.cluster.kube = Mock(return_value=subprocess.CompletedProcess([], 1, "", "ERROR: extension is not available"))
         with patch("transaction_cluster_acceptance.time.sleep") as sleep:
             with self.assertRaisesRegex(RuntimeError, "extension is not available"):
-                self.cluster.install_extensions("tx_6")
+                self.cluster.install_extensions(6)
         sleep.assert_not_called()
         self.cluster.kube.assert_called_once()
 
@@ -276,7 +276,7 @@ class ExtensionBootstrapTests(unittest.TestCase):
         self.cluster.kube = Mock(return_value=subprocess.CompletedProcess([], 1, "", "ERROR: pgroonga_crash_safer is preparing"))
         with patch("transaction_cluster_acceptance.time.monotonic", side_effect=[0, 31]):
             with self.assertRaisesRegex(RuntimeError, "pgroonga_crash_safer is preparing"):
-                self.cluster.install_extensions("tx_6")
+                self.cluster.install_extensions(6)
         self.cluster.kube.assert_called_once()
 
 
@@ -288,28 +288,30 @@ class DatabaseRoleTests(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.cluster = object.__new__(Cluster)
         self.cluster.directory = pathlib.Path(self.directory.name)
-        self.cluster.args = Mock(image="aidash:test")
-        self.cluster.owner_password = "owner-password"
-        self.cluster.server_password = "server-password"
+        self.cluster.args = Mock(image="aidash:test", postgres_image="aidash-postgres:test")
+        self.cluster.namespace = "acceptance-test"
+        self.cluster.issuer_port = 8000
         self.cluster.kube = Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
 
-    def test_node_database_is_owned_by_the_owner_with_server_default_privileges(self):
-        self.cluster.install_extensions = Mock()
-        self.cluster.provision_database(3)
-        created, privileges = (call.kwargs["value"] for call in self.cluster.kube.call_args_list)
-        self.assertEqual(created, "CREATE DATABASE tx_3 OWNER aidash_owner;\n")
-        self.cluster.install_extensions.assert_called_once_with("tx_3")
-        self.assertIn("tx_3", self.cluster.kube.call_args_list[1].args)
-        self.assertIn("FOR ROLE aidash_owner GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO aidash_server", privileges)
-        self.assertNotIn("TRUNCATE", privileges)
-
-    def test_migration_job_logs_in_as_the_owner_and_servers_as_the_server_role(self):
-        self.cluster.start_migration(3)
-        job = self.cluster.kube.call_args.kwargs["value"]
-        container = job["spec"]["template"]["spec"]["containers"][0]
-        self.assertEqual((job["kind"], container["args"], container["imagePullPolicy"]), ("Job", ["migrate"], "IfNotPresent"))
-        self.assertIn({"name": "DATABASE_URL", "value": "postgres://aidash_owner:owner-password@postgres:5432/tx_3"}, container["env"])
-        self.assertEqual(self.cluster.login_url("server", 3), "postgres://aidash_server:server-password@postgres:5432/tx_3")
+    def test_chart_uses_separate_certificates_for_migration_server_and_worker(self):
+        objects = []
+        self.cluster.apply = objects.append
+        self.cluster.install_node(3, 4, "test-uid")
+        pods = {obj["metadata"]["name"]: obj["spec"]["template"]["spec"] for obj in objects
+                if obj["kind"] in ("Deployment", "StatefulSet", "Job")}
+        for name, login in [("migrate-1", "owner"), ("server", "server"), ("worker", "worker")]:
+            pod = pods["tx-3-" + name]
+            app = pod["containers"][0]
+            env = {item["name"]: item.get("value") for item in app["env"]}
+            self.assertTrue(env["DATABASE_URL"].startswith(f"postgres://aidash_{login}@tx-3-postgres.acceptance-test.svc:5432/tx_3?"))
+            self.assertIn("sslmode=verify-full", env["DATABASE_URL"])
+            self.assertEqual(env["NATS_URL"], "tls://tx-3-nats.acceptance-test.svc:4222")
+            self.assertEqual(any(v.get("secret", {}).get("secretName") == "tx-3-root" for v in pod["volumes"]), name != "worker")
+        self.assertIn("aidash activation-provision", pods["tx-3-migrate-1"]["containers"][0]["args"][0])
+        self.assertEqual(pods["tx-3-postgres"]["serviceAccountName"], "tx-3-postgres")
+        self.assertEqual(pods["tx-3-nats"]["serviceAccountName"], "tx-3-nats")
+        self.assertTrue(all(o["metadata"]["ownerReferences"][0]["uid"] == "test-uid"
+                            for o in objects if o["kind"].startswith("ClusterRole")))
 
     def test_failed_migration_surfaces_its_log(self):
         self.cluster.kube = Mock(side_effect=[
@@ -318,7 +320,7 @@ class DatabaseRoleTests(unittest.TestCase):
         ])
         with self.assertRaisesRegex(RuntimeError, "pending migration failed"):
             self.cluster.await_migration(3)
-        self.assertIn("pending migration failed", (self.cluster.directory / "tx-3-migrate.log").read_text())
+        self.assertIn("pending migration failed", (self.cluster.directory / "tx-3-migrate-1.log").read_text())
 
 
 class PortForwardTests(unittest.TestCase):
@@ -328,7 +330,7 @@ class PortForwardTests(unittest.TestCase):
         self.cluster.directory = pathlib.Path(self.directory.name)
         self.cluster.namespace = "test"
         self.cluster.env = os.environ.copy()
-        self.cluster.token = "test-token"
+        self.cluster.administrator_tokens = {0: "test-token"}
         self.cluster.forwards = {}
         self.cluster.forward_lock = threading.RLock()
         self.cluster.pods = Mock(return_value=[self.pod("current")])

@@ -32,6 +32,48 @@ impl HistoryEntry {
 	pub fn new(seq: u64, event: ContextEvent) -> Self {
 		Self { seq, event }
 	}
+	pub fn media(&self) -> impl Iterator<Item = crate::media::AnchoredMedia> + '_ {
+		self.media_with_message_seq().map(|(anchor, _)| anchor)
+	}
+
+	pub fn media_with_message_seq(
+		&self,
+	) -> impl Iterator<Item = (crate::media::AnchoredMedia, Option<i64>)> + '_ {
+		let tool = match &self.event {
+			ContextEvent::Tool { media, result, .. }
+				if !ContextEvent::is_withheld_result(result)
+					&& !ContextEvent::is_elided_result(result)
+					&& result["contract"] != "aidash.context.offloaded-result/1" =>
+			{
+				media.as_deref()
+			}
+			_ => None,
+		};
+		let items = match &self.event {
+			ContextEvent::Evidence { items } => items.as_slice(),
+			_ => &[],
+		};
+		tool.into_iter()
+			.map(|reference| (reference, None))
+			.chain(items.iter().flat_map(|item| {
+				let seq = item.run_message_seq();
+				item.media.iter().map(move |reference| (reference, seq))
+			}))
+			.enumerate()
+			.map(|(index, (reference, seq))| {
+				(
+					crate::media::AnchoredMedia {
+						key: crate::media::MediaKey {
+							seq: self.seq,
+							index,
+						},
+						reference: reference.clone(),
+					},
+					seq,
+				)
+			})
+	}
+
 	/// Canonical durable bytes of the event.
 	pub fn durable_event(&self) -> Value {
 		serde_json::to_value(&self.event).expect("ContextEvent is JSON")
@@ -109,6 +151,8 @@ pub struct Context {
 	pub run_message_summary_seq: i64,
 	/// Highest run input whose attached media reached a successful inference.
 	pub media_inferred_seq: i64,
+	#[serde(default, skip_serializing_if = "crate::media::MediaReplay::is_empty")]
+	pub media_replay: crate::media::MediaReplay,
 	pub history: Vec<HistoryEntry>,
 	#[serde(default)]
 	pub journal: JournalCursor,
@@ -203,6 +247,8 @@ struct StoredContext {
 	run_message_summary: String,
 	run_message_summary_seq: i64,
 	media_inferred_seq: i64,
+	#[serde(default)]
+	media_replay: crate::media::MediaReplay,
 	history: Vec<StoredHistory>,
 	#[serde(default)]
 	journal: Option<JournalCursor>,
@@ -323,6 +369,7 @@ impl<'de> Deserialize<'de> for Context {
 			run_message_summary: stored.run_message_summary,
 			run_message_summary_seq: stored.run_message_summary_seq,
 			media_inferred_seq: stored.media_inferred_seq,
+			media_replay: stored.media_replay,
 			history,
 			journal,
 			offload_reads: stored.offload_reads,
@@ -598,6 +645,7 @@ impl RequestBudget<'_> {
 			tools,
 			max_output_tokens: self.reply_room,
 			response_format: None,
+			media_anchors: Default::default(),
 			content_parts: vec![],
 			cache_scope: Some(scope.clone()),
 			// Set per step by the harness; salted estimates count it either way.
@@ -867,6 +915,8 @@ pub enum ContextEvent {
 		call: crate::provider::ToolCall,
 		#[serde(deserialize_with = "crate::entities::required_json")]
 		result: Value,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		media: Option<Box<crate::media::MediaReference>>,
 	},
 	Human {
 		request: String,
@@ -950,6 +1000,11 @@ pub enum ContextEvent {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EvidenceItem {
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub media: Vec<crate::media::MediaReference>,
+	/// Original Run message number when a Journal marker replaces the message.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub media_message_seq: Option<i64>,
 	/// The pinned key, such as `thread` or `run_messages`.
 	pub key: String,
 	/// The field of the key's object the item belongs to; absent when the key
@@ -966,8 +1021,19 @@ pub struct EvidenceItem {
 }
 
 impl EvidenceItem {
+	pub fn run_message_seq(&self) -> Option<i64> {
+		if self.key != "run_messages" {
+			return None;
+		}
+		self.media_message_seq
+			.or_else(|| self.content["seq"].as_i64())
+			.or_else(|| self.content["content"]["seq"].as_i64())
+	}
+
 	pub fn new(key: &str, field: Option<&str>, listed: bool, content: Value) -> Self {
 		Self {
+			media: Vec::new(),
+			media_message_seq: None,
 			key: key.to_owned(),
 			field: field.map(str::to_owned),
 			listed,
@@ -995,7 +1061,11 @@ pub const ELIDED_NOTE: &str = "The original result remains in the Context Journa
 
 impl ContextEvent {
 	pub fn tool(call: crate::provider::ToolCall, result: Value) -> Self {
-		Self::Tool { call, result }
+		Self::Tool {
+			call,
+			result,
+			media: None,
+		}
 	}
 
 	/// A Native tool result removed by compaction. It keeps its call, so the

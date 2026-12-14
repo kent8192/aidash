@@ -245,6 +245,16 @@ async fn publish(
 		}
 		Err(error) => return Err(error),
 	};
+	// Files the Task wrote outside the Fold Scope are not published; name them
+	// in the Completion Message instead of dropping them silently (#1448).
+	let not_folded = scope.not_folded(
+		entries
+			.iter()
+			.filter(|(_, e)| matches!(e, Entry::File { .. }))
+			.map(|(p, _)| p.as_str()),
+		children,
+		&rules,
+	);
 	let mut changes: BTreeMap<_, _> = changes(&scope, ancestor, &entries, &rules)
 		.into_iter()
 		.map(|(p, entry)| (p, Change::Upper(entry)))
@@ -437,6 +447,9 @@ async fn publish(
 		.await?;
 	}
 	layer.cleanup_receipt = Some(reinhardt::db::orm::Json(serde_json::to_value(receipt)?));
+	if let Some(notice) = aidash_domain::scratch::fold::not_folded_notice(&not_folded) {
+		report.push_str(&notice);
+	}
 	Ok(accepted)
 }
 
@@ -619,15 +632,17 @@ pub(super) async fn child_base(
 				.all_with_executor(&mut **tx)
 				.await
 				.map_err(DbError::from)?
-				.pop() && let Some(version) =
-				recovered_version(store, tx, tenant, space, &layer).await?
+				.pop()
 			{
-				return Ok((
+				inspection::require_complete(&layer)?;
+				if let Some(version) = recovered_version(store, tx, tenant, space, &layer).await? {
+					return Ok((
 					layer.space_ancestor_id.unwrap_or(layer.base_version_id),
 					version,
 					None,
 					Some("This retry continues from the previous attempt's saved tree; its Task Layer volume was released.".into()),
 				));
+				}
 			}
 			return Ok((
 				base.id,
@@ -640,6 +655,7 @@ pub(super) async fn child_base(
 		}
 		RetrySource::Layer(found) => {
 			let (pod, layer) = *found;
+			inspection::require_complete(&layer)?;
 			let space_ancestor = layer.space_ancestor_id.unwrap_or(layer.base_version_id);
 			return match capture_layer(store, tx, tenant, &pod).await {
 				Ok((work, inherited)) => {

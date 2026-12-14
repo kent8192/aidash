@@ -6,12 +6,51 @@ use crate::{
 		marketplace::models::{InstalledPackage, InstalledRevision},
 	},
 };
-use aidash_domain::registry::bindings::builtin_agents::optional_tool;
+use aidash_application::{
+	ports::bindings::{BindingCatalog, StoredAgentPlugin},
+	registry::bindings::catalog::{LocalCatalog, LookupCatalog},
+};
+use aidash_domain::registry::{
+	Entry,
+	bindings::{QualifiedRef, builtin_agents::optional_tool},
+};
 use aidash_domain::{
 	marketplace::{Installation, Revision, definitions::key},
 	registry::Projection,
 };
 use reinhardt::db::orm::{Model, OrmExecutor};
+
+/// A snapshot needs the same declaration as Catalog authorization. Look up the
+/// stored row first so a missing dependency still fails and seeding sees raw rows.
+struct SnapshotCatalog<'a>(&'a mut dyn BindingCatalog);
+
+#[async_trait::async_trait]
+impl BindingCatalog for SnapshotCatalog<'_> {
+	async fn definition(&mut self, reference: &QualifiedRef) -> aidash_application::Result<Entry> {
+		let stored = self.0.definition(reference).await?;
+		Ok(crate::bootstrap::system_declaration(
+			&reference.registry_deployment,
+			&reference.id,
+			&reference.version,
+		)?
+		.unwrap_or(stored))
+	}
+
+	async fn agent_plugin(
+		&mut self,
+		digest: &str,
+	) -> aidash_application::Result<Option<StoredAgentPlugin>> {
+		self.0.agent_plugin(digest).await
+	}
+
+	async fn installation(&mut self, projection: &Projection) -> aidash_application::Result<()> {
+		self.0.installation(projection).await
+	}
+
+	async fn source(&mut self, definition: &Entry) -> aidash_application::Result<()> {
+		self.0.source(definition).await
+	}
+}
 
 pub(crate) async fn snapshot(
 	tx: &mut crate::database::native::Transaction,
@@ -32,20 +71,18 @@ pub(crate) async fn snapshot_mode(
 	task_model: Option<&aidash_domain::TaskModel>,
 ) -> Result<aidash_domain::registry::bindings::BindingSnapshot> {
 	let mut definitions = super::sql::SqlScope(tx);
-	let mut catalog = aidash_application::registry::bindings::catalog::LocalCatalog(
-		aidash_application::registry::bindings::catalog::LookupCatalog {
-			definitions: &mut definitions,
-			node,
-		},
-	);
+	let mut catalog = LocalCatalog(LookupCatalog {
+		definitions: &mut definitions,
+		node,
+	});
 	Ok(aidash_application::registry::bindings::resolve_with_model(
-		if foreign {
+		&mut SnapshotCatalog(if foreign {
 			&mut catalog.0
 		} else {
 			&mut catalog
-		},
+		}),
 		&crate::bootstrap::registry_validation().with_provider_credentials(configured),
-		aidash_domain::registry::bindings::QualifiedRef {
+		QualifiedRef {
 			registry_deployment: node.into(),
 			id: agent.id.clone(),
 			version: agent.version.clone(),
@@ -433,14 +470,12 @@ async fn preview_mode(
 	configured: bool,
 ) -> aidash_application::Result<aidash_domain::registry::bindings::BindingSnapshot> {
 	aidash_application::registry::bindings::resolve(
-		&mut aidash_application::registry::bindings::catalog::LocalCatalog(
-			aidash_application::registry::bindings::catalog::LookupCatalog {
-				definitions: &mut super::NativeScope(tx),
-				node,
-			},
-		),
+		&mut SnapshotCatalog(&mut LocalCatalog(LookupCatalog {
+			definitions: &mut super::NativeScope(tx),
+			node,
+		})),
 		&crate::bootstrap::registry_validation().with_provider_credentials(configured),
-		aidash_domain::registry::bindings::QualifiedRef {
+		QualifiedRef {
 			registry_deployment: node.into(),
 			id: entry.id.clone(),
 			version: entry.version.clone(),
@@ -451,7 +486,10 @@ async fn preview_mode(
 	.await
 }
 
-/// System visibility verifies the exact Node-owned bytes and grants no resource permission.
+/// System visibility returns this build's declaration and grants no resource
+/// permission. The stored row must exist, but its bytes are not compared: the
+/// running build owns its system declarations (ADR 0202), so during a rolling
+/// deploy each server serves its own text.
 pub(crate) async fn system_definition(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	node: &str,
@@ -463,22 +501,13 @@ pub(crate) async fn system_definition(
 	)? {
 		return Ok(definition);
 	}
-	let expected = crate::bootstrap::pinned_system_declarations(node, reference)?;
-	if expected.is_empty() {
-		return Err(crate::Error::Forbidden);
-	}
-	let saved = crate::apps::registry::models::transaction_records::definition(
+	let entry = crate::bootstrap::system_declaration(node, &reference.id, &reference.version)?
+		.ok_or(crate::Error::Forbidden)?;
+	crate::apps::registry::models::transaction_records::definition(
 		tx,
 		&reference.id,
 		&reference.version,
 	)
 	.await?;
-	let entry: aidash_domain::registry::Entry = serde_json::from_value(saved.metadata.0)?;
-	if !expected.contains(&entry) {
-		return Err(crate::Error::Conflict(format!(
-			"system declaration bytes changed for {}@{}",
-			reference.id, reference.version
-		)));
-	}
 	Ok(entry)
 }

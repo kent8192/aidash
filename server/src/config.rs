@@ -7,7 +7,6 @@ pub mod shell;
 pub mod urls;
 
 pub mod runtime;
-pub(crate) use runtime::same_secret;
 pub use runtime::{
 	Config, DeploymentIdentity, OidcConfig, PROTOCOL_VERSION, ScratchOperatorPolicy, SessionConfig,
 	secret, validate_endpoint, validate_secret_reference,

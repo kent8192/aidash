@@ -26,6 +26,7 @@ pub struct Command {
 pub struct State {
 	/// The Scratch Space as the Pod sees it.
 	pub files: BTreeMap<String, Vec<u8>>,
+	pub applied_patches: usize,
 	/// Commands the Runner accepted, by operation id.
 	pub commands: BTreeMap<String, Command>,
 	/// When true, `documents.py` submissions start in `running` until completed via `complete_command`.
@@ -43,6 +44,11 @@ pub struct State {
 	pub refuse: Option<bool>,
 	/// The Runner restarted and lost its journal: every lookup is unknown.
 	pub forgot: bool,
+	/// A one-shot refusal of a chunk after a successful manifest.
+	pub read_error: Option<(u16, Value)>,
+	pub next_manifest_error: Option<(u16, Value)>,
+	/// Signal a read after the worker has obtained its placement lease.
+	pub read_started: Option<tokio::sync::oneshot::Sender<()>>,
 	/// The manifest says more files exist than it lists.
 	pub manifest_truncated: bool,
 	/// Entries the manifest lists after the real ones; a later entry for a
@@ -68,6 +74,7 @@ pub struct State {
 	pub model_requests: Vec<Value>,
 	/// The Scratch Space of each `/v2/pods/delete` the Runner accepted.
 	pub deleted_pods: Vec<Value>,
+	pub missing_layer: Option<String>,
 }
 
 impl State {
@@ -216,7 +223,28 @@ impl FakeRunner {
 					{
 						fields.remove("lease_expires_at");
 					}
-					answer(&mut state.lock().unwrap(), &body)
+					let mut state = state.lock().unwrap();
+					// A scripted refusal belongs to the first attempt, even if this
+					// generation would also be refused before ensure.
+					if path == "/v2/files/manifest"
+						&& let Some(answer) = state.next_manifest_error.take()
+					{
+						return error(answer);
+					}
+					// Like TaskPods.request, refuse file access before ensure has
+					// adopted this generation. Only adopted Pods can renew a lease.
+					if path.starts_with("/v2/files/") {
+						let placement = &body["placement"];
+						let pod = placement["pod_id"]
+							.as_str()
+							.and_then(|id| state.pods.get(id));
+						if pod.is_none_or(|row| {
+							row["generation"] != placement["pod_generation"] || row["ready"] != true
+						}) {
+							return error(refusal(409, "stale_generation"));
+						}
+					}
+					answer(&mut state, &body)
 				},
 			));
 	}
@@ -324,7 +352,16 @@ impl FakeRunner {
 			let pods: Vec<_> = state.pods.values().cloned().collect();
 			reply(json!({"observed_at":chrono::Utc::now().timestamp(),"pods":pods}))
 		});
-		self.route("/v3/task-pods/leases/confirm", |_, _| {
+		self.route("/v3/task-pods/leases/confirm", |state, body| {
+			for fence in body["retire"].as_array().into_iter().flatten() {
+				let id = fence["pod_id"].as_str().unwrap();
+				if let Some(row) = state.pods.get_mut(id)
+					&& row["generation"] == fence["generation"]
+				{
+					*row = json!({"pod_id": id, "generation": fence["generation"],
+						"ready": false, "ended": "lost", "gone": true});
+				}
+			}
 			reply(json!({"confirmed":true}))
 		});
 		self.route("/v2/pods/ensure", |state, body| {
@@ -341,8 +378,27 @@ impl FakeRunner {
 			);
 			reply(json!({"protocol":"aidash-runner/3","pod":"pod-1","claim":"claim-1"}))
 		});
-		self.route("/v2/layer/checkpoint", |_, body| {
+		self.route("/v2/layer/checkpoint", |state, body| {
+			if body["inspect_only"] == true {
+				let missing = state
+					.missing_layer
+					.as_ref()
+					.is_some_and(|id| body["placement"]["layer_id"].as_str() == Some(id.as_str()));
+				let claim = if missing { "missing" } else { "original" };
+				return reply(json!({"claim":claim,"data":null,"marker":null,"verified":false}));
+			}
 			reply(json!({"local":body["snapshot"] == true}))
+		});
+		self.route("/v2/layer/prune", |state, body| {
+			if body["confirm_missing"] == true
+				&& state
+					.missing_layer
+					.as_ref()
+					.is_some_and(|id| body["placement"]["layer_id"].as_str() == Some(id.as_str()))
+			{
+				return error(refusal(409, "layer_gone"));
+			}
+			error(refusal(409, "layer_present"))
 		});
 		self.route("/v2/layer/manifest", |_, _| {
 			reply(json!({"entries":[],"next":null}))
@@ -510,9 +566,15 @@ impl FakeRunner {
 				"truncated": state.manifest_truncated}))
 		});
 		self.route("/v2/files/read", |state, body| {
+			if let Some(answer) = state.read_error.take() {
+				return error(answer);
+			}
 			let Some(bytes) = state.files.get(body["path"].as_str().unwrap_or_default()) else {
 				return error(refusal(409, "file_error"));
 			};
+			if let Some(started) = state.read_started.take() {
+				let _ = started.send(());
+			}
 			let offset = body["offset"].as_u64().unwrap_or(0) as usize;
 			let limit = body["limit"].as_u64().unwrap_or(0) as usize;
 			let end = bytes.len().min(offset + limit);
@@ -549,6 +611,9 @@ impl FakeRunner {
 			reply(json!({"size": size}))
 		});
 		self.route("/v2/files/patch", |state, body| {
+			if body["apply"] == true {
+				state.applied_patches += 1;
+			}
 			let patch = body["patch"].as_str().unwrap_or_default();
 			let mut changed = vec![];
 			let mut current: Option<String> = None;

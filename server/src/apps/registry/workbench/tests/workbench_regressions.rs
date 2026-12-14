@@ -200,7 +200,7 @@ fn workbench(
 				.await
 				.unwrap();
 		}
-		assert_eq!(request(&app, &f.config.api_token, "POST", "/api/authorization/acme", json!({"expected_revision":0,"bundle":{"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"}},"policies":[{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]}})).await.0, 200);
+		assert_eq!(request(&app, &common::administrator_token(&f.store.pool).await, "POST", "/api/authorization/acme", json!({"expected_revision":0,"bundle":{"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"}},"policies":[{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]}})).await.0, 200);
 		let token = common::subject_credential(&f.store, "acme", "alice").await;
 		let (status, draft) = request(&app, &token, "POST", "/api/workbench/drafts", json!({"entry":{"id":"","version":"1.0.0","kind":"agent","name":{"en":"Regression fixture"},"description":{"en":"Fixture"},"config":{"model":{"id":"fixture-model","version":"1.0.0"},"instructions":"Summarize","bindings":[{"kind":"tool","target":{"registry_deployment":f.config.deployment,"id":"fixture-tool","version":"1.0.0"},"alias":"plugin_0","narrow":{}}],"remove_default":["memory_mutate","memory_recall","memory_reflect"]}}})).await;
 		assert_eq!(status, 200, "draft: {draft}");
@@ -606,7 +606,7 @@ async fn trust_permissions_use_worker_transport_and_registry_read(
 	if !registry_allowed {
 		policies.push(json!({"id":"registry","effect":"deny","subjects":{"any":true},"actions":["registry.read"],"resources":{"kinds":["model"]}}));
 	}
-	assert_eq!(request(&wb.app, &wb.f.config.api_token, "POST", "/api/authorization/acme", json!({"expected_revision":wb.policy_revision().await,"bundle":{"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"}},"policies":policies}})).await.0, 200);
+	assert_eq!(request(&wb.app, &common::administrator_token(&wb.f.store.pool).await, "POST", "/api/authorization/acme", json!({"expected_revision":wb.policy_revision().await,"bundle":{"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"}},"policies":policies}})).await.0, 200);
 	let path = format!(
 		"/api/workbench/versions/{}/1.0.0/permissions",
 		wb.draft["entry"]["id"].as_str().unwrap()
@@ -741,7 +741,7 @@ async fn hidden_incident_backlog(
 		.await;
 	if other_tenant {
 		common::tenant_root(&wb.f, "other").await;
-		assert_eq!(request(&wb.app, &wb.f.config.api_token, "POST", "/api/authorization/other", json!({"expected_revision":0,"bundle":{"tenant":"other","subjects":{"bob":{"kind":"user"}},"policies":[{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]}})).await.0, 200);
+		assert_eq!(request(&wb.app, &common::administrator_token(&wb.f.store.pool).await, "POST", "/api/authorization/other", json!({"expected_revision":0,"bundle":{"tenant":"other","subjects":{"bob":{"kind":"user"}},"policies":[{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]}})).await.0, 200);
 		let acme = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 		let other = aidash_domain::tenancy::TenantName::new("other").unwrap();
 		for id in ["fixture-model", "fixture-tool"] {
@@ -768,7 +768,7 @@ async fn hidden_incident_backlog(
 		hidden.push(incident["id"].clone());
 	}
 	if !other_tenant {
-		assert_eq!(request(&wb.app, &wb.f.config.api_token, "POST", "/api/authorization/acme", json!({"expected_revision":1,"bundle":{"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"}},"policies":[{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}},{"id":"incident-denial","effect":"deny","subjects":{"any":true},"actions":["agent_incident.read"],"resources":{"kinds":["agent_incident"],"ids":hidden}}]}})).await.0, 200);
+		assert_eq!(request(&wb.app, &common::administrator_token(&wb.f.store.pool).await, "POST", "/api/authorization/acme", json!({"expected_revision":1,"bundle":{"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"}},"policies":[{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}},{"id":"incident-denial","effect":"deny","subjects":{"any":true},"actions":["agent_incident.read"],"resources":{"kinds":["agent_incident"],"ids":hidden}}]}})).await.0, 200);
 	}
 	(wb, older)
 }
@@ -1029,7 +1029,7 @@ async fn pre_dispatch_revocation_is_denied_without_an_unknown_external_outcome(
 			let credential = authorization.credentials("acme").await.unwrap().remove(0);
 			authorization.revoke_credential("acme", credential.id).await.unwrap();
 		}
-		"policy" => assert_eq!(request(&wb.app, &wb.f.config.api_token, "POST", "/api/authorization/acme", json!({"expected_revision":1,"bundle":{"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"}},"policies":[{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}},{"id":"test-denial","effect":"deny","subjects":{"any":true},"actions":["agent_draft.test"],"resources":{"kinds":["agent_draft"]}}]}})).await.0, 200),
+		"policy" => assert_eq!(request(&wb.app, &common::administrator_token(&wb.f.store.pool).await, "POST", "/api/authorization/acme", json!({"expected_revision":1,"bundle":{"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"}},"policies":[{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}},{"id":"test-denial","effect":"deny","subjects":{"any":true},"actions":["agent_draft.test"],"resources":{"kinds":["agent_draft"]}}]}})).await.0, 200),
 		_ => unreachable!(),
 	}
 	wb.model_gate.release.notify_one();
@@ -1293,7 +1293,7 @@ async fn trust_run_backlog(
 			.await
 			.unwrap();
 	}
-	assert_eq!(request(&wb.app,&wb.f.config.api_token,"POST","/api/authorization/acme",json!({"expected_revision":1,"bundle":{"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"}},"policies":[{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}},{"id":"hidden-thread","effect":"deny","subjects":{"any":true},"actions":[denied_action],"resources":{"kinds":[if denied_action == "thread.read" {"thread"} else {"run"}],"ids":if denied_action == "thread.read" {json!([hidden["id"]])} else {json!(hidden_runs)}}}]}})).await.0,200);
+	assert_eq!(request(&wb.app,&common::administrator_token(&wb.f.store.pool).await,"POST","/api/authorization/acme",json!({"expected_revision":1,"bundle":{"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"}},"policies":[{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}},{"id":"hidden-thread","effect":"deny","subjects":{"any":true},"actions":[denied_action],"resources":{"kinds":[if denied_action == "thread.read" {"thread"} else {"run"}],"ids":if denied_action == "thread.read" {json!([hidden["id"]])} else {json!(hidden_runs)}}}]}})).await.0,200);
 	(wb, visible)
 }
 
@@ -1733,7 +1733,7 @@ async fn incident_audit_workbench(#[future(awt)] workbench: Workbench) -> (Workb
 			json!({"severity":"low","owner":"alice","notes":"Initial"}),
 		)
 		.await;
-	assert_eq!(request(&wb.app,&wb.f.config.api_token,"POST","/api/authorization/acme",json!({"expected_revision":1,"bundle":{"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"}},"policies":[{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}},{"id":"hidden-incident","effect":"deny","subjects":{"any":true},"actions":["agent_incident.read"],"resources":{"kinds":["agent_incident"]},"condition":{"op":"eq","left":{"source":"resource","path":"/owner"},"right":{"source":"literal","value":"bob"}}}]}})).await.0,200);
+	assert_eq!(request(&wb.app,&common::administrator_token(&wb.f.store.pool).await,"POST","/api/authorization/acme",json!({"expected_revision":1,"bundle":{"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"}},"policies":[{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}},{"id":"hidden-incident","effect":"deny","subjects":{"any":true},"actions":["agent_incident.read"],"resources":{"kinds":["agent_incident"]},"condition":{"op":"eq","left":{"source":"resource","path":"/owner"},"right":{"source":"literal","value":"bob"}}}]}})).await.0,200);
 	(wb, incident)
 }
 
@@ -2240,7 +2240,7 @@ async fn deployment_and_other_tenant_authority_never_reaches_a_tenants_workbench
 	let limits = "/api/workbench/test-limits/acme";
 	let current = wb.call("GET", limits, Value::Null).await;
 	common::tenant_root(&wb.f, "other").await;
-	assert_eq!(request(&wb.app, &wb.f.config.api_token, "POST", "/api/authorization/other", json!({"expected_revision":0,"bundle":{"tenant":"other","subjects":{"bob":{"kind":"user"}},"policies":[{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]}})).await.0, 200);
+	assert_eq!(request(&wb.app, &common::administrator_token(&wb.f.store.pool).await, "POST", "/api/authorization/other", json!({"expected_revision":0,"bundle":{"tenant":"other","subjects":{"bob":{"kind":"user"}},"policies":[{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]}})).await.0, 200);
 	let bob = common::subject_credential(&wb.f.store, "other", "bob").await;
 	let browser = common::BrowserAdministrator::new(&wb.f).await;
 	let mut changed = current["limits"].clone();
@@ -2279,7 +2279,13 @@ async fn deployment_and_other_tenant_authority_never_reaches_a_tenants_workbench
 			.app
 			.api_http
 			.request(method.parse().unwrap(), path)
-			.header("Authorization", format!("Bearer {}", wb.f.config.api_token));
+			.header(
+				"Authorization",
+				format!(
+					"Bearer {}",
+					common::administrator_token(&wb.f.store.pool).await
+				),
+			);
 		if matches!(*method, "POST" | "PUT") {
 			probe = probe.json(body);
 		}

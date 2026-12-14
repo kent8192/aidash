@@ -78,7 +78,7 @@ pub(crate) async fn for_run(
 	if run.agent_id == aidash_domain::tool::conductor::ID {
 		return Ok(None);
 	}
-	if let Some(binding) = load(&mut **lease.tx(), &run.metadata()).await? {
+	if let Some(binding) = load(lease.tx(), &run.metadata()).await? {
 		return Ok(Some(binding));
 	}
 	if !uses_builtin(run) {
@@ -98,32 +98,46 @@ pub(crate) async fn for_run(
 }
 
 pub(crate) async fn load(
-	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	tx: &mut crate::database::native::Transaction,
 	run: &RunMetadata,
 ) -> Result<Option<Binding>> {
 	let row = native::query(
-		&Query::select()
-			.column(ColumnRef::Asterisk)
-			.from(Alias::new("memory_run_bindings"))
-			.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
+		&crate::database::gateway_locks::select(
+			tx,
+			Query::select()
+				.column(ColumnRef::Asterisk)
+				.from(Alias::new("memory_run_bindings"))
+				.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+				.to_owned(),
+			LockType::Share,
+			"public.aidash_lock_run_binding(?)",
+			vec![Expr::value(run.id).into()],
+		)
+		.await?
+		.to_string(PostgresQueryBuilder),
 	)
-	.fetch_optional(&mut *tx)
+	.fetch_optional(&mut **tx)
 	.await?;
 	let Some(row) = row else {
 		return Ok(None);
 	};
 	let participant: Uuid = row.try_get("participant_id")?;
 	let p = native::query(
-		&Query::select()
-			.column(ColumnRef::Asterisk)
-			.from(Alias::new("memory_participants"))
-			.and_where(Expr::col("id").eq(Expr::value(participant)))
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
+		&crate::database::gateway_locks::select(
+			tx,
+			Query::select()
+				.column(ColumnRef::Asterisk)
+				.from(Alias::new("memory_participants"))
+				.and_where(Expr::col("id").eq(Expr::value(participant)))
+				.to_owned(),
+			LockType::Share,
+			"public.aidash_lock_participant(?)",
+			vec![Expr::value(participant).into()],
+		)
+		.await?
+		.to_string(PostgresQueryBuilder),
 	)
-	.fetch_optional(&mut *tx)
+	.fetch_optional(&mut **tx)
 	.await?
 	.ok_or(Error::Forbidden)?;
 	let revision: i64 = row.try_get("participant_revision")?;
@@ -189,7 +203,7 @@ pub(crate) async fn admit(
 	{
 		return Err(Error::Forbidden);
 	}
-	if let Some(binding) = load(&mut **lease.tx(), run).await? {
+	if let Some(binding) = load(lease.tx(), run).await? {
 		if binding.provider != provider {
 			return Err(Error::Conflict("Run memory provider changed".into()));
 		}

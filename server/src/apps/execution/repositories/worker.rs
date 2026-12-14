@@ -269,6 +269,21 @@ impl WorkerStep for Step {
 		Ok(())
 	}
 	async fn invoke(&mut self, token: Uuid) -> Result<()> {
+		if self.run.phase() == aidash_domain::RunPhase::ToolCall
+			&& self.run.is_local(self.federation.store.deployment.as_str())
+			&& let Some(tenant) = self.tenant.as_deref()
+		{
+			let scope = TenancyScope::tenant(tenant).map_err(NativeError::from)?;
+			let mut tx = self.federation.store.pool.begin(&scope).await?;
+			let reason =
+				super::task_pods::waits::returned_reason(&mut tx, self.run.task_id).await?;
+			tx.commit().await?;
+			if let Some(reason) = reason {
+				return Err(Error::Conflict(format!(
+					"TASK_CAPACITY_EXHAUSTED: {reason}"
+				)));
+			}
+		}
 		self.open_stint(token).await?;
 		let environment = crate::bootstrap::execution_environment(
 			&self.federation,
@@ -466,6 +481,9 @@ const MEMORY: &str = "Native memory";
 pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 	match error {
 		NativeError::QueueLimit => ExecutionFailure::QueueLimit,
+		NativeError::Conflict(message) if message.starts_with("TASK_CAPACITY_EXHAUSTED:") => {
+			ExecutionFailure::TaskPodCapacityExhausted(message.clone())
+		}
 		NativeError::TaskPodCapacityPending(pending) => {
 			ExecutionFailure::TaskPodCapacityPending(pending.clone())
 		}
@@ -534,6 +552,8 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 			}
 		},
 		NativeError::MemoryClosed => ExecutionFailure::ServiceOutage(MEMORY.into()),
+		// A missing binding at admission does not heal while the Run waits.
+		NativeError::ProviderUnbound { .. } => ExecutionFailure::Other(error.to_string()),
 		NativeError::BudgetExhausted { stop, message } => ExecutionFailure::Budget {
 			stop: *stop,
 			message: message.clone(),
@@ -548,6 +568,7 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 			aidash_domain::context::recovery::Failure::OverflowRetriesExhausted,
 		),
 		NativeError::Forbidden
+		| NativeError::ScratchAccessDenied(_)
 		| NativeError::Unauthorized
 		| NativeError::CredentialForbidden(_) => {
 			ExecutionFailure::Authority(AuthorityFailure::Denied(None))
@@ -614,6 +635,7 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 		NativeError::TaskModel(_)
 		| NativeError::Connection(_)
 		| NativeError::Invalid(_)
+		| NativeError::InvalidDocument(_)
 		| NativeError::ScratchSettings(_)
 		| NativeError::Conflict(_)
 		| NativeError::ApprovalDecided { .. }

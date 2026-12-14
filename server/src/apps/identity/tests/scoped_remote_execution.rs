@@ -483,7 +483,7 @@ mod scoped_pair_composition {
 		assert_eq!(
 			request(
 				&aa,
-				&a.config.api_token,
+				&common::administrator_token(&a.store.pool).await,
 				"POST",
 				"/api/authorization/acme",
 				json!({"expected_revision":1,"bundle":source_policy})
@@ -824,6 +824,7 @@ async fn direct_thread_attachment_fetch_checks_mapping_and_grant(#[future(awt)] 
 	text_run
 		.context
 		.push(aidash_domain::context::ContextEvent::Tool {
+			media: None,
 			call: aidash_domain::provider::ToolCall {
 				id: "observe".into(),
 				name: "workspace_observe".into(),
@@ -1071,7 +1072,7 @@ async fn remote_selected_thread_attachment_reaches_next_inference(
 			AttachmentAccess::MessageHidden => {
 				let (status, mut policy) = request(
 					&p.aa,
-					&p.a.config.api_token,
+					&common::administrator_token(&p.a.store.pool).await,
 					"GET",
 					"/api/authorization/acme",
 					Value::Null,
@@ -1088,7 +1089,7 @@ async fn remote_selected_thread_attachment_reaches_next_inference(
 					}));
 				let (status, body) = request(
 					&p.aa,
-					&p.a.config.api_token,
+					&common::administrator_token(&p.a.store.pool).await,
 					"POST",
 					"/api/authorization/acme",
 					json!({"expected_revision":policy["revision"],"bundle":policy["bundle"]}),
@@ -1179,12 +1180,20 @@ async fn remote_selected_thread_attachment_reaches_next_inference(
 		}
 		AttachmentAccess::MappingRevoked => {
 			assert!(requests.len() >= 3, "{requests:?}");
+			let messages = requests[2]["messages"].as_array().unwrap();
+			let read = messages
+				.iter()
+				.position(|message| message["tool_call_id"] == "media-2")
+				.expect("the selected attachment's read result");
+			let hint = &messages[read + 1];
+			assert_eq!(hint["role"], "user");
+			assert_eq!(hint["content"].as_array().unwrap().len(), 1);
+			assert_eq!(hint["content"][0]["type"], "text");
 			assert!(
-				requests[2]
-					.to_string()
-					.contains("Thread Attachment unavailable"),
-				"{}",
-				requests[2]
+				hint["content"][0]["text"].as_str().unwrap().contains(
+					"[sample.png: image no longer available; its source was removed or your access to it ended]"
+				),
+				"{hint}"
 			);
 		}
 		AttachmentAccess::DigestChanged => {
@@ -1285,7 +1294,7 @@ async fn media_receiver_agent(
 	for (runtime, app) in [(b, ba), (a, aa)] {
 		let (_, mut policy) = request(
 			app,
-			&runtime.config.api_token,
+			&common::administrator_token(&runtime.store.pool).await,
 			"GET",
 			"/api/authorization/acme",
 			Value::Null,
@@ -1295,7 +1304,7 @@ async fn media_receiver_agent(
 			json!({"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("acme")});
 		let (status, body) = request(
 			app,
-			&runtime.config.api_token,
+			&common::administrator_token(&runtime.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":policy["revision"],"bundle":policy["bundle"]}),
@@ -1362,7 +1371,7 @@ async fn retrieval_receiver_agent(
 	for (runtime, app) in [(b, ba), (a, aa)] {
 		let (_, mut policy) = request(
 			app,
-			&runtime.config.api_token,
+			&common::administrator_token(&runtime.store.pool).await,
 			"GET",
 			"/api/authorization/acme",
 			Value::Null,
@@ -1372,7 +1381,7 @@ async fn retrieval_receiver_agent(
 			json!({"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("acme")});
 		let (status, body) = request(
 			app,
-			&runtime.config.api_token,
+			&common::administrator_token(&runtime.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":policy["revision"],"bundle":policy["bundle"]}),
@@ -1507,7 +1516,7 @@ async fn native_remote_fixture(
 		if runtime.config.deployment == b.config.deployment {
 			let (_, mut policy) = request(
 				app,
-				&runtime.config.api_token,
+				&common::administrator_token(&runtime.store.pool).await,
 				"GET",
 				"/api/authorization/acme",
 				Value::Null,
@@ -1519,7 +1528,7 @@ async fn native_remote_fixture(
 				json!({"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("acme")});
 			let (status, body) = request(
 				app,
-				&runtime.config.api_token,
+				&common::administrator_token(&runtime.store.pool).await,
 				"POST",
 				"/api/authorization/acme",
 				json!({"expected_revision":revision,"bundle":policy["bundle"]}),
@@ -2840,7 +2849,7 @@ async fn semantic_journal_reads_require_the_current_viewer_at_home(
 		let revision = live_revision(node).await;
 		let (status, body) = request(
 			app,
-			&node.config.api_token,
+			&common::administrator_token(&node.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":revision,"bundle":bundle}),
@@ -2864,7 +2873,7 @@ async fn semantic_journal_reads_require_the_current_viewer_at_home(
 	source_policy["policies"].as_array_mut().unwrap().push(json!({"id":"reader-source-denial","effect":"deny","subjects":{"ids":["bob"]},"actions":["semantic.read"],"resources":{"kinds":["*"]}}));
 	let (status, body) = request(
 		&p.aa,
-		&p.a.config.api_token,
+		&common::administrator_token(&p.a.store.pool).await,
 		"POST",
 		"/api/authorization/acme",
 		json!({"expected_revision":live_revision(&p.a).await,"bundle":source_policy}),
@@ -4559,7 +4568,7 @@ async fn a_changed_execution_boundary_stops_before_inference(
 			assert_eq!(
 				request(
 					app,
-					&f.config.api_token,
+					&common::administrator_token(&f.store.pool).await,
 					"POST",
 					"/api/authorization/acme",
 					json!({"expected_revision":revision,"bundle":bundle})
@@ -5151,7 +5160,10 @@ async fn home_control_keeps_the_receivers_safety_stop(#[future(awt)] scoped_pair
 	p.step().await;
 	let call = p.pause_receiver_on_home_ask().await;
 	let revision = p.run().await.control_revision;
-	let token = format!("Bearer {}", p.b.config.api_token);
+	let token = format!(
+		"Bearer {}",
+		common::administrator_token(&p.b.store.pool).await
+	);
 	let operation = Uuid::new_v4().to_string();
 	let stop = common::http_response(
 		&p.ba,
@@ -7215,7 +7227,14 @@ async fn event_polling_refuses_a_deployment_administrator_and_shows_a_subject_no
 	let path = format!("/api/events?after={cursor}");
 	// A Deployment Administrator holds no Tenant authority: polling is refused
 	// and carries no event, however many hidden pages precede a visible one.
-	let (status, refused) = request(&p.aa, &p.a.config.api_token, "GET", &path, Value::Null).await;
+	let (status, refused) = request(
+		&p.aa,
+		&common::administrator_token(&p.a.store.pool).await,
+		"GET",
+		&path,
+		Value::Null,
+	)
+	.await;
 	assert_eq!(status, 403, "{refused}");
 	assert!(!refused.to_string().contains("secret"), "{refused}");
 	// A Tenant Subject polls the same cursor and sees no hidden event.
@@ -7232,7 +7251,7 @@ async fn event_polling_refuses_a_deployment_administrator_and_shows_a_subject_no
 	// The State keeps the Deployment's identity for an administrator and no Tenant event.
 	let (status, state) = request(
 		&p.aa,
-		&p.a.config.api_token,
+		&common::administrator_token(&p.a.store.pool).await,
 		"GET",
 		"/api/state",
 		Value::Null,
@@ -7283,7 +7302,14 @@ async fn deployment_administrator_content_views_cannot_bypass_both_node_subject_
 		] {
 			// `/api/state` answers an administrator with no Tenant content; the
 			// Tenant's own content routes refuse it.
-			let (status, body) = request(app, &f.config.api_token, "GET", &path, Value::Null).await;
+			let (status, body) = request(
+				app,
+				&common::administrator_token(&f.store.pool).await,
+				"GET",
+				&path,
+				Value::Null,
+			)
+			.await;
 			let expected = if path == "/api/state" { 200 } else { 403 };
 			assert_eq!(status, expected, "{path}: {body}");
 			for hidden in [
@@ -7307,7 +7333,7 @@ async fn deployment_administrator_content_views_cannot_bypass_both_node_subject_
 		let response = app
 			.streaming_http
 			.get(app.url("/api/events/stream"))
-			.bearer_auth(&f.config.api_token)
+			.bearer_auth(&common::administrator_token(&f.store.pool).await)
 			.send()
 			.await
 			.unwrap();
@@ -7318,16 +7344,22 @@ async fn deployment_administrator_content_views_cannot_bypass_both_node_subject_
 		format!("/api/threads/{}/message-history", task.thread_id),
 	] {
 		assert_eq!(
-			request(&p.aa, &p.a.config.api_token, "GET", &path, Value::Null)
-				.await
-				.0,
+			request(
+				&p.aa,
+				&common::administrator_token(&p.a.store.pool).await,
+				"GET",
+				&path,
+				Value::Null
+			)
+			.await
+			.0,
 			403
 		);
 	}
 	assert_eq!(
 		request(
 			&p.ba,
-			&p.b.config.api_token,
+			&common::administrator_token(&p.b.store.pool).await,
 			"GET",
 			&format!("/api/executions/{}", p.admission),
 			Value::Null
@@ -7338,7 +7370,7 @@ async fn deployment_administrator_content_views_cannot_bypass_both_node_subject_
 	);
 	let (status, control) = request(
 		&p.ba,
-		&p.b.config.api_token,
+		&common::administrator_token(&p.b.store.pool).await,
 		"GET",
 		&format!("/api/executions/{}/management?tenant=acme", p.admission),
 		Value::Null,
@@ -7367,7 +7399,7 @@ async fn deployment_administrator_content_views_cannot_bypass_both_node_subject_
 		"POST",
 		&format!("/api/executions/{}/management", p.admission),
 		&[
-			("authorization", &format!("Bearer {}", p.b.config.api_token)),
+			("authorization", &format!("Bearer {}", common::administrator_token(&p.b.store.pool).await)),
 			("content-type", "application/json"),
 			("idempotency-key", &operation),
 		],
@@ -7387,7 +7419,7 @@ async fn deployment_administrator_content_views_cannot_bypass_both_node_subject_
 	);
 	let (status, control) = request(
 		&p.ba,
-		&p.b.config.api_token,
+		&common::administrator_token(&p.b.store.pool).await,
 		"GET",
 		&format!("/api/executions/{}/management?tenant=acme", p.admission),
 		Value::Null,
@@ -7409,11 +7441,11 @@ async fn deployment_administrator_content_views_cannot_bypass_both_node_subject_
 		.filter(|message| message.completion.is_some())
 		.find(|message| message.completion.is_some())
 		.unwrap();
-	let (status,_)=request(&p.aa,&p.a.config.api_token,"POST",&format!("/api/threads/{}/semantic/entries",task.thread_id),json!({"key":"deployment-administrator-bypass","expected_revision":0,"source":{"kind":"message","id":artifact.id},"metadata":{}})).await;
+	let (status,_)=request(&p.aa,&common::administrator_token(&p.a.store.pool).await,"POST",&format!("/api/threads/{}/semantic/entries",task.thread_id),json!({"key":"deployment-administrator-bypass","expected_revision":0,"source":{"kind":"message","id":artifact.id},"metadata":{}})).await;
 	assert_eq!(status, 403);
 	let (status, independent) = request(
 		&p.aa,
-		&p.a.config.api_token,
+		&common::administrator_token(&p.a.store.pool).await,
 		"POST",
 		"/api/threads",
 		json!({"title":"Independent Deployment Administrator work","request":"Must be refused","target_kind":"node","target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"}}),
@@ -7431,7 +7463,7 @@ async fn deployment_administrator_content_views_cannot_bypass_both_node_subject_
 	let update = json!({"expected_revision":index["revision"],"spec":options});
 	let (status, refused) = request(
 		&p.aa,
-		&p.a.config.api_token,
+		&common::administrator_token(&p.a.store.pool).await,
 		"POST",
 		&index_path,
 		update.clone(),
@@ -7652,7 +7684,7 @@ async fn generated_foreign_terminal_runs_retain_reads_with_current_dependency_au
 	}));
 	let (status, policy) = request(
 		&p.ba,
-		&p.b.config.api_token,
+		&common::administrator_token(&p.b.store.pool).await,
 		"POST",
 		"/api/authorization/acme",
 		json!({"expected_revision":snapshot.revision,"bundle":denied}),
@@ -7668,7 +7700,7 @@ async fn generated_foreign_terminal_runs_retain_reads_with_current_dependency_au
 	);
 	let (status, restored) = request(
 		&p.ba,
-		&p.b.config.api_token,
+		&common::administrator_token(&p.b.store.pool).await,
 		"POST",
 		"/api/authorization/acme",
 		json!({"expected_revision":snapshot.revision+1,"bundle":snapshot.bundle}),
@@ -7784,7 +7816,7 @@ async fn a_cross_node_producer_cycle_terminates_and_still_requires_receiver_auth
 	assert_eq!(
 		request(
 			&p.ba,
-			&p.b.config.api_token,
+			&common::administrator_token(&p.b.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":live_revision(&p.b).await,"bundle":denied})
@@ -8325,6 +8357,7 @@ fn scoped_worker_command(
 				&p.b,
 				database.as_str(),
 				directory.path(),
+				"runworker",
 				1,
 			))
 			.env("AIDASH_ACTIVATION_NAMESPACE", &p.bschema)
@@ -11033,7 +11066,7 @@ async fn node_deletion_retries_delegated_stop_until_receiver_and_home_settle(
 
 		let (status, body) = request(
 			&p.ba,
-			&p.b.config.api_token,
+			&common::administrator_token(&p.b.store.pool).await,
 			"POST",
 			"/api/tenants/acme/deletion",
 			json!({"confirmation":"acme"}),
@@ -11289,7 +11322,7 @@ async fn local_terminal_cancel_preserves_request_and_trust(
 	assert_eq!(registered.counterpart, Counterpart::SameDeployment);
 	let (status, mut policy) = request(
 		&app,
-		&f.config.api_token,
+		&common::administrator_token(&f.store.pool).await,
 		"GET",
 		"/api/authorization/beta",
 		Value::Null,
@@ -11301,7 +11334,7 @@ async fn local_terminal_cancel_preserves_request_and_trust(
 		json!({"kind":"agent","node":source.node});
 	let (status, body) = request(
 		&app,
-		&f.config.api_token,
+		&common::administrator_token(&f.store.pool).await,
 		"POST",
 		"/api/authorization/beta",
 		json!({"expected_revision":policy["revision"],"bundle":policy["bundle"]}),

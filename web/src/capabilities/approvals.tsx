@@ -1,5 +1,5 @@
 import { TopologyPicture } from "../topology/picture";
-import { drawableDocument } from "../topology/edit-model";
+import { editableDocument } from "../topology/edit-model";
 import { Input } from "../components/ui/input";
 import { panelClass } from "./display";
 import {
@@ -69,7 +69,7 @@ function ProposedTopology({ args }: { args: string }) {
   let doc;
   try {
     const value = JSON.parse(args).document;
-    doc = drawableDocument(
+    doc = editableDocument(
       typeof value === "string" ? value : JSON.stringify(value),
     );
   } catch {

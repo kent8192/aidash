@@ -18,7 +18,7 @@ install limits may not exceed maximum_seconds. */ -}}
 {{- define "aidash.capabilityProfile" -}}
 {{- $e := .Values.execution -}}
 {{- $maximum := int $e.limits.maximum_seconds -}}
-{{- $runner := dict "endpoint" (printf "http://%s-execution-runner.%s.svc.cluster.local:8949" .Release.Name .Release.Namespace) "token_env" "AIDASH_CORE_RUNNER_TOKEN" "image" $e.sandboxImage "runtime_class" (include "aidash.runtimeClassName" .) "namespace" (include "aidash.sandboxNamespace" .) -}}
+{{- $runner := dict "endpoint" (printf "https://runner.%s.workload.aidash.internal:8949" .Values.workloadCertificates.cell) "image" $e.sandboxImage "runtime_class" (include "aidash.runtimeClassName" .) "namespace" (include "aidash.sandboxNamespace" .) -}}
 {{- with $e.runner.externalAgentJobs -}}
 {{- if .enabled -}}{{- $_ := set $runner "external_agent_jobs" true -}}{{- end -}}
 {{- end -}}

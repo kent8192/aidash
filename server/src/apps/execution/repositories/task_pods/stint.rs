@@ -34,6 +34,12 @@ async fn files(store: &Store, tenant: &str, row: &SpaceBaseVersion) -> Result<Fi
 /// Freeze pending results as clearable child leftovers on an unsuccessful ending.
 pub(crate) async fn park_pending(tx: &mut Transaction, task: &aidash_domain::Task) -> Result<()> {
 	let (_, space) = lock_thread_space(tx, task.thread_id).await?;
+	if matches!(
+		task.status,
+		aidash_domain::TaskStatus::Cancelled | aidash_domain::TaskStatus::Failed
+	) {
+		retire_provisioning(tx, space, task.id).await?;
+	}
 	let parent = task.id;
 	let children = Query::select()
 		.column("id")

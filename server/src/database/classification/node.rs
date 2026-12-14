@@ -74,6 +74,9 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "authorization_remote_admissions"
 		| "authorization_remote_grants"
 		| "federation_token_ids"
+		| "subnode_journal_events"
+		| "subnode_journal_items"
+		| "subnode_journal_participants"
 		| "subnodes"
 		| "node_instructions"
 		| "memory_learning_enrollments"
@@ -83,14 +86,15 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "egress_scope_connections"
 		| "egress_scope_events"
 		| "egress_scope_refusals" => Node("node"),
+		"workload_egress_credentials" => Either("space_id",ScratchSpace,"run_id",Run),
 		"drives" => Node("node"),
-		"execution_layer_checkpoints" | "execution_space_base_versions" | "execution_space_base_blobs" | "execution_task_layers" | "execution_task_pods" => Link("scratch_space_id", ScratchSpace),
+		"execution_layer_captures" | "execution_layer_checkpoints" | "execution_space_base_versions" | "execution_space_base_blobs" | "execution_task_layers" | "execution_task_pods" => Link("scratch_space_id", ScratchSpace),
 		"drive_csv_keys" | "drive_entries" | "drive_versions" | "drive_trash" | "drive_jobs" | "drive_index_requests" => Link("drive_id", Drive),
 		"drive_job_blobs" => Link("job_id", DriveJob),
 		"drive_snapshot_pins" | "drive_read_dependencies" | "drive_run_reads" => Link("run_id", Run),
 		"drive_passages" | "drive_index_files" => Shared,
 		"nodes" => Audit,
-		"authorization_remote_terminal_receipts" => Recovery,
+		"authorization_remote_terminal_receipts" | "cell_node_copies" | "cell_home_revisions" | "duty_webhook_secret_deletions" => Recovery,
 		"node_registrations" => Registrations,
 		"core_execution_scopes" => Areas,
 		"core_records" => Records,
@@ -136,9 +140,10 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "memory_banks"
 		| "memory_participants" => Link("thread_id", Thread),
 		// Script versions, script runs and delivery records go with their Duty.
-		"duty_script_versions" | "duty_script_runs" | "duty_deliveries" | "duty_pending_events" => {
+		"duty_script_versions" | "duty_script_runs" | "duty_deliveries" => {
 			Link("duty_id", Duty)
 		}
+		"duty_delayed_events" => Node("node"),
 		"task_plan_node_stops" => Link("card_id", Thread),
 		"duty_plan_waits" => Either("thread_id", Thread, "duty_id", Duty),
 		"core_operations" => Link("area_id", Area),
@@ -256,6 +261,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "dashboard_mappings"
 		| "bootstrap_deployment_administrator_reservations"
 		| "dashboard_deployment_administrator_grants"
+		| "deployment_administrator_tokens"
 		| "dashboard_registration_requests"
 		| "dashboard_sessions"
 		| "demo_data_loads"
@@ -266,6 +272,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "mcp_authorization_requests"
 		| "mcp_refresh_credentials"
 		| "mcp_sessions"
+		| "cell_directory_cells"
 		| "node_names"
 		| "identity_tenant_approval_settings"
 		| "personal_tenants"

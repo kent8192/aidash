@@ -110,6 +110,10 @@ pub struct TaskLayer {
 	pub discarded_at: Option<DateTime<Utc>>,
 	#[field(field_type = "text", null = true)]
 	pub discarded_by: Option<String>,
+	/// Status of the Layer's storage volume (for missing-volume detection
+	/// and release under #1577).
+	#[field(field_type = "text", null = true)]
+	pub volume_status: Option<String>,
 }
 
 #[model(app_label = "execution", table_name = "execution_task_pods")]
@@ -137,6 +141,38 @@ pub struct TaskPod {
 	pub memory_bytes: i64,
 	#[field]
 	pub storage_bytes: i64,
+	/// CPU the Pod's requests started at: what the Scratch Space budget counts
+	/// for this Pod (#1503 decision 8).
+	#[field(null = true)]
+	pub start_cpu_millis: Option<i32>,
+	/// Memory the Pod's requests started at (#1503 decision 8).
+	#[field(null = true)]
+	pub start_memory_bytes: Option<i64>,
+	#[field(null = true)]
+	pub floor_cpu_millis: Option<i32>,
+	#[field(null = true)]
+	pub floor_memory_bytes: Option<i64>,
+	/// The Pod's current requests as its Runner last reported them (#1503).
+	#[field(null = true)]
+	pub reservation_cpu_millis: Option<i32>,
+	/// The Pod's current memory request as its Runner last reported it (#1503).
+	#[field(null = true)]
+	pub reservation_memory_bytes: Option<i64>,
+	/// When this incarnation first reported Ready; an incarnation that stayed
+	/// Ready for ten minutes resets the placement backoff (#1503 decision 12).
+	#[field(null = true)]
+	pub ready_since: Option<DateTime<Utc>>,
+	/// The delay between this Task's consecutive placements; it doubles per
+	/// early end up to five minutes (#1503 decision 12).
+	#[field]
+	pub placement_backoff_ms: i64,
+	/// The earliest time this Task's next placement may start (#1503 decision 12).
+	#[field(null = true)]
+	pub next_placement_at: Option<DateTime<Utc>>,
+	/// When the Runner confirmed this Pod no longer exists: a lost row stops
+	/// occupying the budget at once instead of after six minutes (#1503 D15).
+	#[field(null = true)]
+	pub gone_at: Option<DateTime<Utc>>,
 	#[field(null = true)]
 	pub lease_expires_at: Option<DateTime<Utc>>,
 	#[field]
@@ -168,4 +204,36 @@ pub struct LayerCheckpoint {
 	pub state: String,
 	#[field(field_type = "text", null = true)]
 	pub digest: Option<String>,
+}
+
+/// Preserved capture evidence and Space Base associations for a Task Layer (#1577).
+#[model(app_label = "execution", table_name = "execution_layer_captures")]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LayerCapture {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[field]
+	pub scratch_space_id: Uuid,
+	#[field]
+	pub layer_id: Uuid,
+	#[field]
+	pub stint_id: Uuid,
+	#[field]
+	pub pod_id: Uuid,
+	#[field]
+	pub pod_generation: i64,
+	#[field]
+	pub task_generation: i64,
+	#[field(field_type = "text")]
+	pub kind: String,
+	#[field(field_type = "text", null = true)]
+	pub digest: Option<String>,
+	#[field(null = true)]
+	pub base_version_id: Option<Uuid>,
+	#[field(null = true)]
+	pub inherited_version_id: Option<Uuid>,
+	#[field]
+	pub captured_at: DateTime<Utc>,
 }

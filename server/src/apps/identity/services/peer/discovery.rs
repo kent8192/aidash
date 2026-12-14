@@ -6,7 +6,10 @@ use crate::{
 	federation::{DiscoveredAgent, Discovery, Federation},
 	registry::{Entry, Search},
 };
-use aidash_domain::federation::{PeerError, route::Sender};
+use aidash_domain::federation::{
+	PeerError,
+	route::{Route, Sender},
+};
 use aidash_domain::nodes::{NodeAddress, NodeName};
 use futures_util::{Stream, StreamExt, stream};
 use serde_json::json;
@@ -42,23 +45,53 @@ pub(crate) async fn discover_from(
 	search: &Search,
 	target: Option<&NodeAddress>,
 ) -> Result<Discovery> {
-	let scope = target.map_or(DiscoveryScope::All, DiscoveryScope::Node);
-	discover_scoped(f, access, node, search, scope).await
+	discover_scoped(f, access, node, search, target, Caller::Subject).await
 }
 
-pub(crate) async fn discover_local(
+/// A Conductor searches its own Node and routed Nodes unless it names one.
+pub(crate) async fn discover_conductor(
 	f: &Federation,
 	access: &mut Access,
 	node: Option<NodeName>,
 	search: &Search,
+	target: Option<&NodeAddress>,
 ) -> Result<Discovery> {
-	discover_scoped(f, access, node, search, DiscoveryScope::Local).await
+	discover_scoped(f, access, node, search, target, Caller::Conductor).await
 }
 
-enum DiscoveryScope<'a> {
-	All,
-	Local,
-	Node(&'a NodeAddress),
+/// Check the single exact Agent named in a Topology. This admission check does
+/// not disclose the other cards returned by the destination to the model.
+pub(crate) async fn visible_agent(
+	f: &Federation,
+	access: &mut Access,
+	node: NodeName,
+	target: &NodeAddress,
+	agent: &aidash_domain::registry::EntityRef,
+) -> Result<bool> {
+	let search = Search {
+		query: Some(agent.id.clone()),
+		..Search::default()
+	};
+	let result = discover_scoped(
+		f,
+		access,
+		Some(node),
+		&search,
+		Some(target),
+		Caller::Topology,
+	)
+	.await?;
+	Ok(result
+		.agents
+		.iter()
+		.any(|found| found.entity.id == agent.id && found.entity.version == agent.version))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Caller {
+	Subject,
+	Conductor,
+	Topology,
 }
 
 async fn discover_scoped(
@@ -66,7 +99,8 @@ async fn discover_scoped(
 	access: &mut Access,
 	node: Option<NodeName>,
 	search: &Search,
-	scope: DiscoveryScope<'_>,
+	target: Option<&NodeAddress>,
+	caller: Caller,
 ) -> Result<Discovery> {
 	let mut query = search.clone();
 	query.kind = Some("agent".into());
@@ -79,7 +113,7 @@ async fn discover_scoped(
 	let sending = routes::sending_node(&mut *access.tx, &sender).await?;
 	access.use_node(sending.clone()).await?;
 	let own = f.config.deployment.node(sending);
-	let local = if !matches!(scope, DiscoveryScope::Node(target) if target != &own) {
+	let local = if target.is_none_or(|target| target == &own) {
 		catalog::list_in(access, &query).await?
 	} else {
 		Vec::new()
@@ -97,20 +131,16 @@ async fn discover_scoped(
 	};
 	// Configuration changes wait for this admitted read: the routes are held
 	// with a shared lock until the authority transaction ends.
-	let routes = match scope {
-		DiscoveryScope::Local => Vec::new(),
-		DiscoveryScope::Node(target) if target == &own => Vec::new(),
-		DiscoveryScope::Node(target) => {
-			routes::route(&mut *access.tx, &f.config.deployment, &sender, target, true)
-				.await?
-				.into_iter()
-				.collect()
-		}
-		DiscoveryScope::All => {
-			routes::all(&mut *access.tx, &f.config.deployment, &sender, true).await?
-		}
+	let routes = match target {
+		Some(target) if target == &own => Vec::new(),
+		Some(target) => routes::route(&mut *access.tx, &f.config.deployment, &sender, target, true)
+			.await?
+			.into_iter()
+			.collect(),
+		None => routes::all(&mut *access.tx, &f.config.deployment, &sender, true).await?,
 	};
 	let mut targets = vec![];
+	let mut responses_from_catalog = Vec::new();
 	// Nodes of the caller's own Tenant: their reads are decided by policy alone (#769).
 	let mut same_tenant = BTreeSet::new();
 	for route in routes {
@@ -126,11 +156,22 @@ async fn discover_scoped(
 			.await?
 			{
 				same_tenant.insert(target.clone());
+				if caller != Caller::Subject {
+					let entries = sibling_cards(access, &route, &query).await;
+					responses_from_catalog.push((target, entries));
+					continue;
+				}
 			}
 			targets.push(target);
 		}
 	}
-	let body = json!({"search":query});
+	// Older peers can answer the same live request. Apply Skill matching to
+	// their returned cards here, along with the other source-side filters.
+	let peer_query = Search {
+		skill: None,
+		..query.clone()
+	};
+	let body = json!({"search":peer_query});
 	let responses = peer_responses(targets, |target| {
 		let body = &body;
 		let sender = &sender;
@@ -147,11 +188,13 @@ async fn discover_scoped(
 			(target, response)
 		}
 	});
+	let responses = stream::iter(responses_from_catalog).chain(responses);
 	tokio::pin!(responses);
 	while let Some((node, response)) = responses.next().await {
 		let entries = match response {
 			Ok(entries) => entries,
-			Err(_) => {
+			Err(error) => {
+				tracing::warn!(%node, %error, "authorized peer discovery unavailable");
 				result.errors.push(PeerError {
 					node_id: node,
 					error: "authorized peer discovery unavailable".into(),
@@ -205,8 +248,42 @@ async fn discover_scoped(
 	result
 		.errors
 		.sort_by(|left, right| left.node_id.cmp(&right.node_id));
-	access.track_discovery(&result.agents, &same_tenant).await?;
+	if caller != Caller::Topology {
+		access
+			.track_discovery(&result.agents, &same_tenant, caller == Caller::Conductor)
+			.await?;
+	}
 	Ok(result)
+}
+
+/// The source has already established that this is a live routed sibling.
+async fn sibling_cards(access: &mut Access, route: &Route, search: &Search) -> Result<Vec<Entry>> {
+	let subject = route.subject.clone().ok_or(crate::Error::Forbidden)?;
+	let sending = route.sender.node.clone();
+	let mut reader = access.scratch_reader_view(subject.clone()).await?;
+	reader.set_node(route.target.node.clone());
+	let result = async {
+		let mut resource = reader.node_resource(&route.target.node).await?;
+		resource.id = route.target.to_string();
+		reader.environment = json!({"transport":"federation"});
+		reader
+			.require(
+				&resource,
+				aidash_domain::identity::tenant_administration::NODE_USE,
+			)
+			.await?;
+		reader.environment = json!({
+			"node_id": reader.node_id,
+			"transport": "federation",
+			"source_node": route.sender,
+			"source_scope": "tenant",
+		});
+		reader.context = json!({"source_node": route.sender,"source_subject": subject});
+		super::discovery_cards(&mut reader, &route.target.node, search, None).await
+	}
+	.await;
+	reader.set_node(sending);
+	result
 }
 
 /// Discovery offers delegation targets. The Tenant Configurator is never one:

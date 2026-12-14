@@ -356,13 +356,13 @@ async fn a_deleted_tenant_refuses_everyone_until_its_administrator_restores_it(
 		.await;
 	assert_eq!(status, 201, "{bearer_invitation}");
 	let bearer_id = Uuid::parse_str(bearer_invitation["id"].as_str().unwrap()).unwrap();
-	let tag: Option<Vec<u8>> =
-		sqlx::query_scalar("SELECT issued_by_token_hash FROM tenant_invitations WHERE id = $1")
+	let issuer: Option<Uuid> =
+		sqlx::query_scalar("SELECT issued_by_identity FROM tenant_invitations WHERE id = $1")
 			.bind(bearer_id)
 			.fetch_one(d.federation.store.pool.fixture_driver())
 			.await
 			.unwrap();
-	assert!(tag.is_some());
+	assert_eq!(issuer, Some(d.host_token().await.identity_id));
 
 	let (status, snapshot) = d
 		.as_deployment_administrator("GET", &format!("/api/authorization/{tenant}"), Value::Null)
@@ -384,13 +384,13 @@ async fn a_deleted_tenant_refuses_everyone_until_its_administrator_restores_it(
 	assert_eq!(status, 400, "{body}");
 	let (status, deletion) = d.delete(&alice, &context, &tenant).await;
 	assert_eq!(status, 200, "{deletion}");
-	let tag: Option<Vec<u8>> =
-		sqlx::query_scalar("SELECT issued_by_token_hash FROM tenant_invitations WHERE id = $1")
+	let revoked: bool =
+		sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM tenant_invitations WHERE id = $1")
 			.bind(bearer_id)
 			.fetch_one(d.federation.store.pool.fixture_driver())
 			.await
 			.unwrap();
-	assert!(tag.is_none());
+	assert!(revoked);
 	// Startup reconciliation must leave a deleted Tenant's authority frozen
 	// and must not prevent a later restore.
 	d.federation.registry.seed_system().await.unwrap();
@@ -577,12 +577,22 @@ async fn only_a_deployment_administrator_restores_a_tenant_one_deleted(
 	let d = Deployment::new(runtime, open_rules()).await;
 	let alice = d.person("alice").await;
 	let (tenant, context) = d.tenant_of(&alice, "Team").await;
+	let operator = d.person("tenant-deletion-operator").await;
+	let issued = d.issue_host_token(&operator).await;
+	let path = format!("/api/tenants/{tenant}/deletion");
+	let input = json!({"confirmation": tenant});
 	let (status, body) = d
-		.as_deployment_administrator(
+		.as_person(
+			&operator,
 			"POST",
-			&format!("/api/tenants/{tenant}/deletion"),
-			json!({"confirmation":tenant}),
+			&path,
+			Some("deployment_administrator"),
+			input.clone(),
 		)
+		.await;
+	assert_eq!(status, 403, "{body}");
+	let (status, body, _) = d
+		.send("POST", &path, None, None, Some(&issued.token), input)
 		.await;
 	assert_eq!(status, 200, "{body}");
 	assert_eq!(body["deleted_by_kind"], "deployment_administrator");

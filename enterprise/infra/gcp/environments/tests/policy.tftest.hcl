@@ -43,7 +43,7 @@ run "empty_runs_no_node_or_dns" {
     condition = (
       google_container_cluster.aidash.name == "aidash" && google_container_cluster.aidash.location == "us-central1-a" &&
       google_container_cluster.aidash.deletion_protection && google_container_cluster.aidash.remove_default_node_pool &&
-      google_container_cluster.aidash.min_master_version == "1.34" &&
+      google_container_cluster.aidash.min_master_version == "1.37" &&
       google_container_cluster.aidash.release_channel[0].channel == "REGULAR" &&
       google_container_cluster.aidash.datapath_provider == "ADVANCED_DATAPATH" &&
       google_container_cluster.aidash.workload_identity_config[0].workload_pool == "aidash-fixture.svc.id.goog" &&

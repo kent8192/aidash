@@ -33,6 +33,7 @@ fn command() -> PublishCommand {
 		author: "Fixture".into(),
 		permissions: vec![],
 		dependencies: vec![],
+		document_digest: None,
 		idempotency_key: Uuid::nil(),
 	}
 }
@@ -680,7 +681,7 @@ mod duty_templates {
 	fn template() -> Template {
 		let duty = Definition {
 			scratch_space_id: None,
-			saved_topology: None,
+			playbook: None,
 			task_model: None,
 			title: "GitHub CI duty".into(),
 			mission: "Fix failing CI runs.".into(),
@@ -888,4 +889,69 @@ mod duty_templates {
 			"{result:?}"
 		);
 	}
+}
+
+#[tokio::test]
+async fn installed_playbook_confirms_the_frozen_document_on_redistribution() {
+	let mut scope = Fixture::new();
+	let mut command = command();
+	let original = json!({"description":"Review work","tasks":[{"id":"review","deliverable":"Report","completion_criteria":"Checked","required_byproducts":["report.txt"],"topology":{"participants":[{"id":"writer","kind":"agent","ref":"aidash.writer-translator@1.0.0","why":"Writes"}],"threads":[],"entry_points":["writer"],"exit_points":["writer"],"why_entry_exit":"Returns the report"}}]});
+	let root = scope.entries.get_mut("source").unwrap();
+	root.kind = "playbook".into();
+	root.config = original.clone();
+	command.document_digest = Some(playbooks::document_digest(&original));
+	let result = publish(&mut scope, &validation(), &command, "node")
+		.await
+		.unwrap();
+	let source = scope.versions[result["key"].as_str().unwrap()].clone();
+	let mut local = entry("local-copy");
+	local.kind = "playbook".into();
+	local.config = original.clone();
+	local.config["tasks"][0]["topology"]["participants"][0]["ref"] = json!("mkt-writer@1.0.0");
+	local.installation = Some(Projection {
+		installation: "installed".into(),
+		tenant: "owner".into(),
+		revision: 1,
+		contract: 1,
+	});
+	scope.entries.insert(local.id.clone(), local.clone());
+	scope.revisions.insert(
+		"installed".into(),
+		Revision {
+			installation: "installed".into(),
+			tenant: "owner".into(),
+			revision: 1,
+			entry: local.clone(),
+			digest: source.digest.clone(),
+			config: json!({}),
+			dependencies: vec![],
+			bindings: vec![],
+			source: source.clone(),
+		},
+	);
+	let mut second = command;
+	second.source = aidash_domain::marketplace::definitions::reference(&local);
+	second.package_id = "second".into();
+
+	second.document_digest = None;
+	let shown = preview(&mut scope, &validation(), &second, "node")
+		.await
+		.unwrap();
+	assert_eq!(shown.document.as_ref(), Some(&original));
+	assert_eq!(
+		shown.document_digest,
+		Some(playbooks::document_digest(&original))
+	);
+	for digest in [None, Some(playbooks::document_digest(&local.config))] {
+		second.document_digest = digest;
+		assert!(matches!(
+			prepare(&mut scope, &validation(), &second, "node").await,
+			Err(Error::Invalid(_))
+		));
+	}
+	second.document_digest = shown.document_digest;
+	let published = prepare(&mut scope, &validation(), &second, "node")
+		.await
+		.unwrap();
+	assert_eq!(manifest(&published).unwrap().entity.config, original);
 }

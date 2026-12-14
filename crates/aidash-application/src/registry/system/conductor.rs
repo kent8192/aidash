@@ -3,10 +3,13 @@ use aidash_domain::registry::{
 	Entry,
 	bindings::{QualifiedRef, builtin_agents},
 };
-pub use aidash_domain::tool::conductor::{ID, TOPOLOGY_VERSION, VERSION};
+pub use aidash_domain::tool::conductor::{
+	ID, INTAKE_VERSION, PLAYBOOK_VERSION, QUEUE_SIZING_VERSION, REGISTRY_VERSION, THREADS_VERSION,
+	TOPOLOGY_VERSION, VERSION,
+};
 use aidash_domain::{
 	exposure::ExposurePolicy,
-	tool::conductor::{HANDOFF_VERSION, PLANNING_VERSION, TASK_PLAN_TOOLS, TOOLS},
+	tool::conductor::{HANDOFF_VERSION, PLANNING_VERSION, TASK_PLAN_TOOLS, tools_for},
 };
 use serde_json::json;
 pub const GUIDE: &str = "aidash.conducting-guide";
@@ -17,7 +20,28 @@ pub fn definitions(node: &str) -> crate::Result<[Entry; 2]> {
 
 pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Result<[Entry; 2]> {
 	let guide_text = include_str!("conducting-guide.md");
-	let mut instructions = if version == VERSION {
+	let mut instructions = if matches!(version, VERSION | REGISTRY_VERSION) {
+		// Only the current Registry guide uses written Threads. Preserve
+		// the earlier Registry guide and all pre-Registry releases.
+		let guide = if version == VERSION {
+			include_str!("conducting-guide-0.1.7.txt")
+		} else {
+			include_str!("conducting-guide-0.1.4.txt")
+		};
+		guide
+			.replace("include up to three exact Playbook references in `goal_propose`.", "include up to three Playbook references in `goal_propose`. Use the versions you read. Omit a version in `playbook_read` or `goal_propose` to select the newest approved stable version.")
+			.replace("version written `id@version`", "by its Registry name")
+			.replace("`id@version`", "`id`")
+			.replace("exactly one reference field: `agent`, `external_agent`, `person`, or `node`.", "one reference: `agent`, `external_agent`, `person`, or `node`. A Node seat may also name a visible `agent` on that Node.")
+			.replace("Its Conductor chooses its model and team.", "With `node` alone, its Conductor chooses its model and team. Add `agent` beside `node` to name one Agent that Node shows as visible.")
+			.replace("## Check before you create", include_str!("conducting-registry-selection.md").trim_end())
+	} else if version == PLAYBOOK_VERSION {
+		include_str!("conducting-guide-0.1.7.txt").to_owned()
+	} else if version == THREADS_VERSION {
+		include_str!("conducting-guide-0.1.6.txt").to_owned()
+	} else if version == QUEUE_SIZING_VERSION {
+		include_str!("conducting-guide-0.1.5.txt").to_owned()
+	} else if version == INTAKE_VERSION {
 		include_str!("conducting-guide-0.1.4.txt").to_owned()
 	} else if matches!(
 		version,
@@ -54,7 +78,16 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 	} else {
 		guide_text.to_owned()
 	};
-	if version == VERSION {
+	if matches!(version, VERSION | REGISTRY_VERSION) {
+		instructions = instructions.replace(
+			"Give it a Node address when you want to look on another Node.",
+			"Leave the Node out to search every Node you can reach. Give a full Node address to search only there. You can narrow a search by capability, bound Skill, tag, language or model.",
+		);
+	}
+	if matches!(
+		version,
+		REGISTRY_VERSION | QUEUE_SIZING_VERSION | INTAKE_VERSION
+	) {
 		instructions.push_str(include_str!("conducting-request-research.md"));
 	}
 	let guide = json!({"id":GUIDE,"kind":"skill","version":version,
@@ -66,8 +99,18 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 	];
 	let mut exposure = ExposurePolicy::Legacy;
 	let mut plan_tools: &[&str] = &[];
-	if version == VERSION {
+	if aidash_domain::tool::conductor::is_intake_version(version) {
 		exposure = ExposurePolicy::Deferred(aidash_domain::exposure::DeferredBudgets {
+			// Keep the schema-bearing tools eager and leave room for a
+			// discoverable tool beside the Conductor's initial tool set.
+			schema_bytes: if matches!(
+				version,
+				VERSION | REGISTRY_VERSION | PLAYBOOK_VERSION | THREADS_VERSION
+			) {
+				54_000
+			} else {
+				aidash_domain::exposure::DeferredBudgets::default().schema_bytes
+			},
 			skill_bytes: 50_000,
 			..Default::default()
 		});
@@ -83,9 +126,27 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 			.map(|target| json!({"kind":"tool","target":target})),
 		);
 	}
-	for &name in TOOLS.iter().chain(plan_tools) {
-		let mut binding =
-			json!({"kind":"tool","target":QualifiedRef::builtin(node,name),"alias":name});
+	for &name in tools_for(version).iter().chain(plan_tools) {
+		let mut target = QualifiedRef::builtin(node, name);
+		if version == PLAYBOOK_VERSION {
+			match name {
+				"goal_propose" => target.version = "1.2.0".into(),
+				"playbook_read" => target.version = "1.0.0".into(),
+				"topology_check" | "topology_apply" | "task_plan_apply" => {
+					target.version = "1.1.0".into()
+				}
+				_ => {}
+			}
+		} else if version != VERSION {
+			match name {
+				"goal_propose" => target.version = "1.1.0".into(),
+				"topology_check" | "topology_apply" | "task_plan_apply" => {
+					target.version = "1.0.0".into()
+				}
+				_ => {}
+			}
+		}
+		let mut binding = json!({"kind":"tool","target":target,"alias":name});
 		if exposure.is_deferred() {
 			binding["exposure"] = json!("eager");
 		}
@@ -116,15 +177,87 @@ mod tests {
 	use aidash_domain::tool::conductor::PREVIOUS_VERSION;
 
 	#[test]
+	fn the_guide_examples_parse_as_the_documents_they_show() {
+		let [guide, _] = definitions("aidash://test").unwrap();
+		let instructions = guide.config["instructions"].as_str().unwrap();
+		let guide_example = |marker: &str| {
+			let (_, rest) = instructions
+				.split_once(marker)
+				.expect("the guide shows this example");
+			rest.split_once('`')
+				.expect("the example ends with a backtick")
+				.0
+		};
+		let change = guide_example("in an `operation` field: `");
+		serde_json::from_str::<aidash_domain::topology::task_plan::Change>(change).unwrap();
+		let source = guide_example("For example: `\"source\": ");
+		serde_json::from_str::<aidash_domain::topology::QueueSource>(source).unwrap();
+	}
+
+	#[test]
+	fn the_intake_version_keeps_its_own_guide_and_the_same_tools() {
+		let [current_guide, current] =
+			definitions_for_version("aidash://test", QUEUE_SIZING_VERSION).unwrap();
+		let [intake_guide, mut intake] =
+			definitions_for_version("aidash://test", INTAKE_VERSION).unwrap();
+		assert_eq!(
+			aidash_domain::registry::rules::digest(&json!(intake_guide)),
+			"sha256:404ed78cba4cf164a694e48c26c190a4cd05c54119661ad15a2a4cc0e3f41b06"
+		);
+		assert_ne!(
+			intake_guide.config["instructions"],
+			current_guide.config["instructions"]
+		);
+		let guide = &mut intake.config["bindings"][0]["target"];
+		assert_eq!(guide["id"], GUIDE);
+		assert_eq!(guide["version"], intake_guide.version);
+		guide["version"] = json!(current_guide.version);
+		assert_eq!(intake.config, current.config);
+	}
+
+	#[test]
+	fn discovering_across_nodes_does_not_change_published_conductor_pins() {
+		let node = "aidash://test";
+		for (version, discovery, goal) in [
+			(THREADS_VERSION, "1.2.0", "1.1.0"),
+			(PLAYBOOK_VERSION, "1.2.0", "1.2.0"),
+			(REGISTRY_VERSION, "1.3.0", "1.1.0"),
+			(VERSION, "1.3.0", "1.3.0"),
+		] {
+			let [_, mut agent] = definitions_for_version(node, version).unwrap();
+			let bindings = agent.normalized_bindings(node).unwrap();
+			for (id, expected) in [
+				("aidash.agent_discover", discovery),
+				("aidash.goal_propose", goal),
+			] {
+				let versions: Vec<_> = bindings
+					.iter()
+					.filter(|b| b.binding.target.id == id)
+					.map(|b| b.binding.target.version.as_str())
+					.collect();
+				assert_eq!(versions, [expected], "{version} {id}");
+			}
+			agent.normalize_agent(node).unwrap();
+			assert_eq!(agent.normalized_bindings(node).unwrap(), bindings);
+		}
+	}
+
+	#[test]
 	fn page_reading_is_deferred_and_the_existing_guide_stays_resident() {
 		let [guide, agent] = definitions("aidash://test").unwrap();
+		let text = guide.config["instructions"].as_str().unwrap();
+		assert!(text.contains("Leave the Node out to search every Node you can reach."));
+		assert!(text.contains("A Node seat may also name a visible `agent` on that Node."));
+		assert!(text.contains("Omit a version in `playbook_read` or `goal_propose`"));
+		assert!(text.contains("`playbook_draft`"));
+		assert!(!text.contains("saved_topology"));
+		assert!(text.contains("### How to write each example with Threads"));
 		assert_eq!(
-			guide.config["instructions"]
-				.as_str()
-				.unwrap()
-				.strip_suffix(include_str!("conducting-request-research.md")),
-			Some(include_str!("conducting-guide-0.1.4.txt"))
+			text.matches("| Task | Example structure and Participant count | Why it fits |")
+				.count(),
+			2
 		);
+
 		assert_eq!(agent.config["exposure"]["version"], "deferred@1");
 		assert_eq!(agent.config["bindings"][0]["exposure"], "eager");
 		assert_eq!(
@@ -201,16 +334,23 @@ mod tests {
 
 	#[test]
 	fn the_conducting_guide_thread_example_validates() {
-		let example = include_str!("conducting-thread-example.md")
-			.split_once("```json\n")
+		let [guide, _] = definitions("aidash://test").unwrap();
+		let examples: Vec<_> = guide.config["instructions"]
+			.as_str()
 			.unwrap()
-			.1
-			.split_once("\n```")
-			.unwrap()
-			.0;
-		let doc = aidash_domain::topology::parse(example, &aidash_domain::topology::STAGE_TWO)
-			.expect("the documented chain must match its expanded threads");
-		assert_eq!(doc.threads[0].id, "draft-review");
+			.split("```json\n")
+			.skip(1)
+			.map(|block| block.split_once("\n```").unwrap().0)
+			.collect();
+		assert_eq!(examples.len(), 4);
+		for example in examples {
+			let team =
+				aidash_domain::topology::parse(example, &aidash_domain::topology::ALL_PARTICIPANTS)
+					.unwrap_or_else(|errors| panic!("{example}: {errors:?}"));
+			for seat in team.participants {
+				assert_eq!(seat.model(), Some("approved-model@1.0.0"));
+			}
+		}
 	}
 
 	#[test]
@@ -220,6 +360,24 @@ mod tests {
 		let [planning, planning_agent] = definitions_for_version(node, PLANNING_VERSION).unwrap();
 		let [handoff, handoff_agent] = definitions_for_version(node, HANDOFF_VERSION).unwrap();
 		let [revised, revised_agent] = definitions_for_version(node, TOPOLOGY_VERSION).unwrap();
+		let [research, research_agent] = definitions_for_version(node, INTAKE_VERSION).unwrap();
+		let [sizing, sizing_agent] = definitions_for_version(node, QUEUE_SIZING_VERSION).unwrap();
+		let [threads, threads_agent] = definitions_for_version(node, THREADS_VERSION).unwrap();
+		assert_eq!(threads.version, "0.1.6");
+		assert_eq!(
+			threads.config["instructions"],
+			include_str!("conducting-guide-0.1.6.txt")
+		);
+		assert_eq!(
+			&threads_agent.config["bindings"].as_array().unwrap()[1..],
+			&sizing_agent.config["bindings"].as_array().unwrap()[1..]
+		);
+		let [playbook, playbook_agent] = definitions_for_version(node, PLAYBOOK_VERSION).unwrap();
+		assert_eq!(
+			playbook.config["instructions"],
+			include_str!("conducting-guide-0.1.7.txt")
+		);
+		let [registry, registry_agent] = definitions_for_version(node, REGISTRY_VERSION).unwrap();
 		let [current, current_agent] = definitions(node).unwrap();
 		assert_eq!(
 			previous.config["instructions"],
@@ -242,18 +400,45 @@ mod tests {
 		assert!(!text.contains("Start from one Agent"));
 		assert!(text.contains("## Write the Topology document"));
 		assert_eq!(
-			current.config["instructions"].as_str().unwrap(),
+			research.config["instructions"].as_str().unwrap(),
 			format!(
 				"{}{}",
 				include_str!("conducting-guide-0.1.4.txt"),
 				include_str!("conducting-request-research.md")
 			)
 		);
+		assert_eq!(
+			sizing.config["instructions"]
+				.as_str()
+				.unwrap()
+				.strip_suffix(include_str!("conducting-request-research.md")),
+			Some(include_str!("conducting-guide-0.1.5.txt"))
+		);
+		let instructions = current.config["instructions"].as_str().unwrap();
+		assert!(instructions.contains("`source.manifest_path`"));
+		assert!(instructions.contains(concat!(
+			"Size each item so one Participant can finish it in one Run of about 30 tool calls ",
+			"of real work, such as 30 pages when reading page by page"
+		)));
+		assert!(
+			instructions.contains("split a long document into page ranges, one item per range")
+		);
+		assert!(
+			registry.config["instructions"]
+				.as_str()
+				.unwrap()
+				.contains("Leave the Node out to search every Node you can reach.")
+		);
 		for (guide, agent) in [
 			(previous, previous_agent),
 			(planning, planning_agent),
 			(handoff, handoff_agent),
 			(revised, revised_agent),
+			(research, research_agent),
+			(sizing, sizing_agent),
+			(threads, threads_agent),
+			(playbook, playbook_agent),
+			(registry, registry_agent),
 			(current, current_agent),
 		] {
 			assert_eq!(

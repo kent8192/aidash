@@ -85,6 +85,12 @@ pub async fn receiver_lease<R: PeerAdmissionRepository>(
 		scope.context()["source_thread_id"] = json!(description.task.thread_id);
 		scope.context()["source_task_id"] = json!(description.task.id);
 		scope.context()["source_task_revision"] = json!(description.task.revision);
+		scope.context()["named_topology_participant"] = json!(
+			description
+				.node_handoff
+				.as_ref()
+				.is_some_and(|route| route.agent.is_some())
+		);
 		let mut input = InspectInput {
 			task_model: description.inspection.task_model.clone(),
 			tool_request: None,

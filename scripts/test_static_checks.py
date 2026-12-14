@@ -127,7 +127,7 @@ class MigrationTests(unittest.TestCase):
 
     def test_tenant_reference_validation_runs_in_deployment_scope(self):
         # PostgreSQL scans existing rows under forced RLS to validate these keys.
-        for app, name in (("execution", "0255_tenant_references"), ("workspaces", "0099_tenant_references")):
+        for app, name in (("execution", "0296_tenant_references"), ("workspaces", "0141_tenant_references")):
             with self.subTest(app=app):
                 root = ROOT / "server/migrations" / app
                 source = (root / f"{name}.rs").read_text()
@@ -137,6 +137,22 @@ class MigrationTests(unittest.TestCase):
                 asset = f"sql/forward/{name}.sql"
                 self.assertIn(f'include_str!("{asset}")', before_keys)
                 self.assertEqual((root / asset).read_text().strip(), "SET LOCAL aidash.scope = 'deployment';")
+
+    def test_filesystem_source_needs_inline_operations_and_columns(self):
+        tree = self.tree()
+        path = "server/migrations/execution/0001_a.rs"
+        source = migration("execution", "0001_a")
+        for expr, helper in [
+            ('.add_operation(plain_index("records"))', "plain_index"),
+            ('.add_operation(Operation::AddColumn {\n    column: nullable("id"),\n})', "nullable"),
+        ]:
+            with self.subTest(helper=helper):
+                tree.write(path, source.replace("\n}", "\n" + expr + "\n}"))
+                errors = static_checks.check_migrations(tree.root)
+                self.assertTrue(any(path in e and helper in e for e in errors), errors)
+        inline = '.add_operation(Operation::AddColumn {\n    column: ColumnDefinition::new("id", FieldType::Uuid),\n})'
+        tree.write(path, source.replace("\n}", "\n" + inline + "\n}"))
+        self.assertEqual(static_checks.check_migrations(tree.root), [])
 
     def test_two_migrations_on_one_parent_are_two_heads(self):
         tree = self.tree()
@@ -193,6 +209,14 @@ class MigrationTests(unittest.TestCase):
         errors = static_checks.check_migrations(self.tree(probe="0002", parent="0001_a").root)
         self.assertTrue(any("it must be 0003_policy_probe" in error for error in errors), errors)
         self.assertTrue(any("it must depend on the execution head 0002_b" in error for error in errors), errors)
+
+    def test_migration_sql_rejects_double_slash_comments(self):
+        tree = self.tree()
+        tree.write("server/migrations/execution/sql/forward/0001_a.sql", "-- valid comment\nSELECT 1;\n")
+        self.assertEqual(static_checks.check_migrations(tree.root), [])
+        tree.write("server/migrations/execution/sql/backward/0001_a.sql", "  // invalid comment\nSELECT 1;\n")
+        errors = static_checks.check_migrations(tree.root)
+        self.assertTrue(any("PostgreSQL rejects '//' comments in SQL" in error for error in errors), errors)
 
 
 def manifest(name, *dependencies, dev=(), renamed=None):

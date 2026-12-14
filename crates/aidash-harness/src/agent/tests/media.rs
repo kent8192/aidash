@@ -1,0 +1,409 @@
+use super::*;
+use aidash_application::execution::media::route_selected_renditions;
+use aidash_domain::{
+	media::{MediaReference, ScratchImageSelection, ThreadAttachmentSelection},
+	projection::native::{native_context, record_evidence_with_media},
+};
+
+pub(super) type Resolver = fn(&[ModelMedia]) -> Result<Vec<ContentPart>>;
+
+fn model() -> ModelConfig {
+	model_with_routes(&[&["mp3"], &["image/png", "wav"]])
+}
+
+fn model_with_routes(routes: &[&[&str]]) -> ModelConfig {
+	let now = chrono::Utc::now();
+	let route = |formats: &[&str]| {
+		json!({
+			"tag":formats[0], "formats":formats, "source":"test",
+			"verified_at":now - chrono::Duration::hours(1),
+			"expires_at":now + chrono::Duration::hours(1)
+		})
+	};
+	serde_json::from_value(json!({
+		"provider":"openrouter","model_id":"fixture","endpoint":"https://example.com",
+		"context_window":128000,"provider_max_output_tokens":4096,"cost":{},
+		"modalities":["text","image","audio"],
+		"media_routes":routes.iter().map(|formats|route(formats)).collect::<Vec<_>>()
+	}))
+	.unwrap()
+}
+
+fn attachment(id: u128) -> ModelMedia {
+	ModelMedia::ThreadAttachment(ThreadAttachmentSelection {
+		attachment_id: Uuid::from_u128(id),
+		message_id: Uuid::from_u128(id + 10),
+		expected_digest: "digest".into(),
+		wav: false,
+	})
+}
+
+fn resolve(selections: &[ModelMedia]) -> Result<Vec<ContentPart>> {
+	let mut parts = Vec::new();
+	for selection in selections {
+		let ModelMedia::ThreadAttachment(item) = selection else {
+			unreachable!()
+		};
+		let (name, mime, bytes): (_, _, &[u8]) = match item.attachment_id.as_u128() {
+			1 if item.wav => ("sound.mp3", "audio/wav", b"RIFF\x04\0\0\0WAVE"),
+			1 => ("sound.mp3", "audio/mpeg", b"ID3fixture"),
+			4 => ("photo.jpg", "image/jpeg", b"\xff\xd8\xffC"),
+			2 => ("sample.png", "image/png", b"\x89PNG\r\n\x1a\nA"),
+			_ => ("sample.png", "image/png", b"\x89PNG\r\n\x1a\nB"),
+		};
+		parts.push(ContentPart::Text(format!(
+			"Selected Thread Attachment: {name}"
+		)));
+		parts.push(ContentPart::from_media(mime, bytes.to_vec())?);
+	}
+	Ok(parts)
+}
+
+fn read(context: &mut Context, selection: ModelMedia) {
+	let epoch = context.history.len() as i64 + 1;
+	let id = format!("read-{epoch}");
+	let (tool, parts) = match &selection {
+		ModelMedia::ScratchImage(image) => (
+			"file_read",
+			vec![ContentPart::Text(format!(
+				"Selected Scratch Space image: {}",
+				image.scratch_path
+			))],
+		),
+		_ => (
+			"thread_read",
+			resolve(std::slice::from_ref(&selection)).unwrap(),
+		),
+	};
+	context.push(ContextEvent::Assistant {
+		epoch,
+		calls: vec![id.clone()],
+		text: String::new(),
+		provider_activity: vec![],
+		reasoning: None,
+	});
+	context.push(ContextEvent::Tool {
+		call: ToolCall {
+			id,
+			name: tool.into(),
+			arguments: json!({}),
+		},
+		result: json!({"status":"completed"}),
+		media: Some(Box::new(media_history::reference(selection, &parts))),
+	});
+}
+
+async fn inference(
+	context: &mut Context,
+	model: &ModelConfig,
+	selections: &[ModelMedia],
+	resolver: Resolver,
+) -> Result<Value> {
+	let backend = fixture_with(|state| state.media_resolver = Some(resolver)).backend;
+	infer_with_backend(context, model, selections, backend).await
+}
+
+async fn infer_with_backend(
+	context: &mut Context,
+	model: &ModelConfig,
+	selections: &[ModelMedia],
+	backend: Backend,
+) -> Result<Value> {
+	let mut batch =
+		resolve_model_input_media(&backend, Some(&backend), selections, &[], 128000, model).await?;
+	let mut request = ModelRequest {
+		context: ModelContext::Native(native_context(context, &Value::Null)),
+		..Default::default()
+	};
+	let pending = media_history::bind_new(context, selections, &mut batch, &mut request);
+	media_history::replay(
+		context,
+		Some(&backend),
+		model,
+		&pending,
+		128000,
+		&mut request,
+	)
+	.await?;
+	Ok(request.input_body())
+}
+
+fn after_read<'a>(body: &'a Value, id: &str) -> &'a [Value] {
+	let messages = body["messages"].as_array().unwrap();
+	let read = messages
+		.iter()
+		.position(|message| message["tool_call_id"] == id)
+		.unwrap();
+	assert_eq!(messages[read + 1]["role"], "user");
+	messages[read + 1]["content"].as_array().unwrap()
+}
+
+#[tokio::test]
+async fn correction_after_a_second_read_gives_the_new_image_priority() {
+	let mut model = model();
+	model.max_images_per_request = Some(1);
+	let mut context = Context::default();
+	read(&mut context, attachment(2));
+	let first = inference(&mut context, &model, &[attachment(2)], resolve)
+		.await
+		.unwrap();
+	let first_image = &after_read(&first, "read-1")[1];
+	assert_eq!(first_image["type"], "image_url");
+	read(&mut context, attachment(3));
+	let pending = ToolCallState {
+		inferred_selected_media: vec![attachment(2)],
+		selected_media: vec![attachment(3)],
+		..Default::default()
+	};
+	let next = stale_media_pending(&mut context, &pending, &mut 0);
+	let messages = inference(&mut context, &model, &next.selected_media, resolve)
+		.await
+		.unwrap();
+	assert!(
+		after_read(&messages, "read-1")[0]["text"]
+			.as_str()
+			.unwrap()
+			.contains("read it again to see it")
+	);
+	assert_eq!(after_read(&messages, "read-1").len(), 1);
+	assert_eq!(after_read(&messages, "read-3")[1]["type"], "image_url");
+	assert_ne!(&after_read(&messages, "read-3")[1], first_image);
+}
+
+#[rstest]
+#[case::audio_first(&[1, 2], model())]
+#[case::image_first(&[2, 1], model())]
+#[case::competing_routes(&[4, 1, 2], model_with_routes(&[
+	&["image/jpeg", "mp3"],
+	&["image/png", "mp3"],
+	&["image/jpeg", "image/png", "wav"],
+]))]
+#[tokio::test]
+async fn the_shared_wav_route_survives_the_next_inference(
+	#[case] ids: &[u128],
+	#[case] model: ModelConfig,
+) {
+	let mut context = Context::default();
+	let mut selections = Vec::new();
+	for &id in ids {
+		selections.push(attachment(id));
+		let parts = resolve(&selections).unwrap();
+		selections = route_selected_renditions(&model, &selections, &parts).unwrap();
+		read(&mut context, selections.last().unwrap().clone());
+	}
+	let first = inference(&mut context, &model, &selections, resolve)
+		.await
+		.unwrap();
+	for (index, &item) in ids.iter().enumerate() {
+		let part = &after_read(&first, &format!("read-{}", index * 2 + 1))[1];
+		if item == 1 {
+			assert_eq!(part["input_audio"]["format"], "wav");
+		} else {
+			assert_eq!(part["type"], "image_url");
+		}
+	}
+	let mut restored: Context = serde_json::from_value(json!(context)).unwrap();
+	let replay = inference(&mut restored, &model, &[], resolve)
+		.await
+		.unwrap();
+	assert_eq!(replay, first);
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Scratch {
+	Version(&'static str),
+	Interrupted,
+}
+
+#[async_trait]
+impl aidash_application::ports::execution::media::SelectedMediaScope for Scratch {
+	async fn scratch_snapshot(&mut self, path: &str, _: u64) -> Result<(String, Vec<u8>)> {
+		assert_eq!(path, "plot.png");
+		let Scratch::Version(version) = self else {
+			return Err(Error::Conflict("FILE_CHANGED".into()));
+		};
+		Ok((
+			(*version).into(),
+			[b"\x89PNG\r\n\x1a\n".as_slice(), version.as_bytes()].concat(),
+		))
+	}
+
+	async fn current_files(&mut self) -> Result<Vec<aidash_domain::media::SelectedFile>> {
+		unreachable!()
+	}
+	async fn read(&mut self, _: Uuid) -> Result<Vec<u8>> {
+		unreachable!()
+	}
+	async fn thread_attachment(
+		&mut self,
+		_: &ThreadAttachmentSelection,
+	) -> Result<Option<(String, String, Vec<u8>)>> {
+		unreachable!()
+	}
+}
+
+#[tokio::test]
+async fn overwritten_scratch_image_keeps_only_the_new_pixels_at_the_new_read() {
+	let image = |version: &str| {
+		ModelMedia::ScratchImage(ScratchImageSelection {
+			scratch_path: "plot.png".into(),
+			expected_digest: version.into(),
+		})
+	};
+	let backend = |snapshot| fixture_with(|state| state.scratch = Some(snapshot)).backend;
+	let model = model();
+	let mut context = Context::default();
+	read(&mut context, image("A"));
+	let first = infer_with_backend(
+		&mut context,
+		&model,
+		&[image("A")],
+		backend(Scratch::Version("A")),
+	)
+	.await
+	.unwrap();
+	let original = &after_read(&first, "read-1")[1]["image_url"]["url"];
+	assert_eq!(original, "data:image/png;base64,iVBORw0KGgpB");
+	for (pending, snapshot) in [
+		(vec![image("A")], Scratch::Version("B")),
+		(vec![], Scratch::Interrupted),
+	] {
+		assert!(
+			matches!(infer_with_backend(&mut context, &model, &pending, backend(snapshot)).await, Err(Error::Conflict(reason)) if reason == "FILE_CHANGED")
+		);
+	}
+	read(&mut context, image("B"));
+	let next = infer_with_backend(
+		&mut context,
+		&model,
+		&[image("B")],
+		backend(Scratch::Version("B")),
+	)
+	.await
+	.unwrap();
+	let old = after_read(&next, "read-1");
+	assert_eq!(old.len(), 1);
+	assert!(
+		old[0]["text"]
+			.as_str()
+			.unwrap()
+			.contains("plot.png: image no longer available")
+	);
+	let new = after_read(&next, "read-3");
+	assert_eq!(new.len(), 2);
+	assert_eq!(
+		new[1]["image_url"]["url"],
+		"data:image/png;base64,iVBORw0KGgpC"
+	);
+	assert!(!next.to_string().contains(original.as_str().unwrap()));
+}
+
+#[tokio::test]
+async fn only_lost_access_and_missing_sources_become_unavailable() {
+	let mut context = Context::default();
+	read(&mut context, attachment(2));
+	let mut run = async |resolver: Resolver| inference(&mut context, &model(), &[], resolver).await;
+	let missing: [Resolver; 2] = [
+		|_| Err(Error::Forbidden),
+		|_| Err(Error::NotFound("file unavailable".into())),
+	];
+	for resolver in missing {
+		let messages = run(resolver).await.unwrap();
+		assert!(
+			after_read(&messages, "read-1")[0]["text"]
+				.as_str()
+				.unwrap()
+				.contains("sample.png: image no longer available")
+		);
+	}
+	assert!(
+		matches!(run(|_| Err(Error::Conflict("OBJECT_INTEGRITY".into()))).await,
+		Err(Error::Conflict(reason)) if reason == "OBJECT_INTEGRITY")
+	);
+	assert!(
+		matches!(run(|_| Err(Error::Unavailable("temporary".into()))).await,
+		Err(Error::Unavailable(reason)) if reason == "temporary")
+	);
+}
+
+#[tokio::test]
+async fn same_named_human_attachments_keep_their_run_message_labels() {
+	use aidash_application::context::offload;
+	let mut context = Context::default();
+	let mut pinned = json!({"run_messages":[
+		{"seq":7, "text":"First message ".repeat(100)},
+		{"content":{"seq":9, "text":"Second message ".repeat(100)}}
+	]});
+	let references = [(7, 2), (9, 3)].map(|(seq, id)| {
+		(
+			seq,
+			MediaReference {
+				selection: attachment(id),
+				name: "sample.png".into(),
+				audio: false,
+			},
+		)
+	});
+	record_evidence_with_media(&mut context, &mut pinned, 0, &references);
+	let mut parts = resolve(&[attachment(2), attachment(3)]).unwrap();
+	for (group, (seq, _)) in parts.chunks_mut(2).zip(&references) {
+		group[0] = ContentPart::Text(format!("Run message {seq} attachment: sample.png"));
+	}
+	let mut batch = ResolvedMedia {
+		parts,
+		human_references: references.into(),
+		selected_part_count: 0,
+		through_seq: Some(9),
+		defer_selected: false,
+		defer_human: false,
+	};
+	let mut first = ModelRequest {
+		context: ModelContext::Native(native_context(&context, &Value::Null)),
+		..Default::default()
+	};
+	media_history::bind_new(&mut context, &[], &mut batch, &mut first);
+	let replay = inference(&mut context, &model(), &[], resolve)
+		.await
+		.unwrap();
+	let first = first.input_body();
+	assert_eq!(replay, first);
+
+	let batch = offload::batch(&mut context, 1024, 500, 0, 0, 1, |ctx| {
+		serde_json::to_vec(&ctx.history).unwrap().len()
+	});
+	assert!(!batch.ranges.is_empty());
+	let mut restored: Context = serde_json::from_value(json!(context)).unwrap();
+	let replay = inference(&mut restored, &model(), &[], resolve)
+		.await
+		.unwrap();
+	let markers = restored
+		.events()
+		.filter_map(|event| match event {
+			ContextEvent::Evidence { items } => Some(items),
+			_ => None,
+		})
+		.flatten()
+		.filter(|item| offload::is_marker(&item.content))
+		.count();
+	assert_eq!(markers, 2);
+	let pairs = |body: &Value| {
+		body["messages"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.filter_map(|message| message["content"].as_array())
+			.flatten()
+			.filter(|part| {
+				part["type"] == "image_url"
+					|| part["text"]
+						.as_str()
+						.is_some_and(|label| label.contains("sample.png"))
+			})
+			.cloned()
+			.collect::<Vec<_>>()
+	};
+	let expected = pairs(&first);
+	assert_eq!(expected.len(), 4);
+	assert_ne!(expected[1], expected[3]);
+	assert_eq!(pairs(&replay), expected);
+}

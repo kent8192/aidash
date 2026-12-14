@@ -16,7 +16,8 @@ pub fn settings_for(database_url: &str) -> ProjectSettings {
 						"databases":{"default":{
 							"engine":"postgresql", "name":url.path().trim_start_matches('/'),
 							"host":url.host_str().unwrap(), "port":url.port().unwrap(),
-							"user":url.username(), "password":url.password().unwrap_or_default()
+							"user":url.username(), "password":url.password(),
+							"options":url.query_pairs().into_owned().collect::<std::collections::BTreeMap<_,_>>()
 						}}
 					}),
 				)
@@ -25,6 +26,7 @@ pub fn settings_for(database_url: &str) -> ProjectSettings {
 				.with_value("dashboard", json!({}))
 				.with_value("provider_credentials", json!({}))
 				.with_value("kubernetes", json!({}))
+				.with_value("workload", json!({}))
 				.with_value("cache_salt", json!({}))
 				.with_value("keyless_endpoints", json!({}))
 				.with_value("tenancy", json!({}))
@@ -39,7 +41,7 @@ pub fn settings_for(database_url: &str) -> ProjectSettings {
 					"deployment",
 					json!({
 						"id":"aidash://endpoint-test", "endpoint":"http://localhost",
-						"api_token":"deployment-administrator-endpoint-fixture", "background_enabled":false,
+						"background_enabled":false,
 						// Fixtures keep objects on the shared host disk, which other work fills.
 						"object_storage_full_percent":100
 					}),
@@ -49,17 +51,8 @@ pub fn settings_for(database_url: &str) -> ProjectSettings {
 		.expect("valid native endpoint settings")
 }
 
-/// Serialize only disposable fixture settings for child processes. Reinhardt
-/// deliberately redacts SecretString during ordinary serialization; restore
-/// these local database passwords explicitly inside the RAII-owned directory.
-#[allow(dead_code)] // Only process integration targets write settings files.
+/// Serialize the disposable certificate file references for child processes.
+#[allow(dead_code)]
 pub fn process_settings(settings: &ProjectSettings) -> String {
-	let mut source = toml::Value::try_from(settings).unwrap();
-	for (name, database) in &settings.core.databases {
-		if let Some(password) = &database.password {
-			source["core"]["databases"][name]["password"] =
-				toml::Value::String(password.expose_secret().to_owned());
-		}
-	}
-	toml::to_string(&source).unwrap()
+	toml::to_string(settings).unwrap()
 }

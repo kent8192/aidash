@@ -87,18 +87,23 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 	{
 		use super::duties::{DeletedView, DutyEventReceipt};
 		use crate::apps::workspaces::services::duty_events::TriggerView;
-		use aidash_domain::duties::events::{DutyEvent, TriggerKind};
+		use aidash_domain::duties::events::{CreateTrigger, DutyEvent};
 		use views::duty_events as view;
 		let json = "application/json";
 		contracts.path(document, view::list, &["Uuid"])?;
 		contracts.response::<_, Vec<TriggerView>>(document, view::list, 200, json)?;
 		contracts.path(document, view::create, &["Uuid"])?;
-		contracts.request::<_, TriggerKind>(document, view::create)?;
+		contracts.request::<_, CreateTrigger>(document, view::create)?;
 		contracts.response::<_, TriggerView>(document, view::create, 200, json)?;
+		contracts.path(document, view::replace_secret, &["Uuid", "Uuid"])?;
+		contracts.response::<_, TriggerView>(document, view::replace_secret, 200, json)?;
 		contracts.path(document, view::remove, &["Uuid", "Uuid"])?;
 		contracts.response::<_, DeletedView>(document, view::remove, 200, json)?;
 		contracts.path(document, view::events, &["Uuid"])?;
+		contracts.query::<_, super::duties::DutyEventsQuery>(document, view::events)?;
 		contracts.response::<_, Vec<DutyEvent>>(document, view::events, 200, json)?;
+		contracts.path(document, view::redeliver, &["Uuid", "Uuid"])?;
+		contracts.response::<_, DutyEvent>(document, view::redeliver, 200, json)?;
 		contracts.path(document, view::webhook, &["Uuid"])?;
 		contracts.response::<_, DutyEventReceipt>(document, view::webhook, 200, json)?;
 		// Another Node's event for a `node_event` trigger (#1013).
@@ -294,6 +299,36 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 	)?;
 	contracts.request::<_, ThreadInput>(document, views::management::thread_create)?;
 	contracts.path(document, views::management::save_topology, &["Uuid"])?;
+	contracts.path(document, views::management::save_playbook_draft, &["Uuid"])?;
+	contracts.request::<_, super::management::SaveTopology>(
+		document,
+		views::management::save_playbook_draft,
+	)?;
+	contracts.idempotency(document, views::management::save_playbook_draft)?;
+	contracts.response::<_, crate::apps::registry::serializers::contracts::RegistryCreateResult>(
+		document,
+		views::management::save_playbook_draft,
+		200,
+		"application/json",
+	)?;
+	contracts.response::<_, super::management::DraftPending>(
+		document,
+		views::management::save_playbook_draft,
+		202,
+		"application/json",
+	)?;
+	contracts.response::<_, crate::apps::registry::serializers::contracts::PlaybookRefusal>(
+		document,
+		views::management::save_playbook_draft,
+		400,
+		"application/json",
+	)?;
+	contracts.response::<_, super::management::DraftConflict>(
+		document,
+		views::management::save_playbook_draft,
+		409,
+		"application/json",
+	)?;
 	contracts.request::<_, super::management::SaveTopology>(
 		document,
 		views::management::save_topology,
@@ -308,6 +343,20 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		topology_history::{HistoryPage, HistoryQuery},
 		topology_requests::{EditRequest, PostedRequest},
 	};
+	contracts.path(
+		document,
+		views::management::lift_send_hold,
+		&["Uuid", "i64"],
+	)?;
+	contracts.response::<_, super::management::SendHoldLifted>(
+		document,
+		views::management::lift_send_hold,
+		200,
+		"application/json",
+	)?;
+	for status in [400, 403, 404, 409] {
+		contracts.empty(document, views::management::lift_send_hold, status)?;
+	}
 	contracts.path(document, views::management::topology_history, &["Uuid"])?;
 	contracts.query::<_, HistoryQuery>(document, views::management::topology_history)?;
 	contracts.response::<_, HistoryPage>(

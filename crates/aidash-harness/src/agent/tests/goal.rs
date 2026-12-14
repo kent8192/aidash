@@ -49,11 +49,20 @@ async fn goal_must_be_judged_before_a_task_completes() {
 	assert!(
 		judge.contains("Verify that the report is readable") && judge.contains("Completed task")
 	);
-	assert!(
-		serde_json::to_string(&requests[2].context)
-			.unwrap()
-			.contains("Read the report")
-	);
+	let next = step_state(&requests[2]);
+	let feedback = next["markers"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|marker| marker["kind"] == "goal_feedback")
+		.expect("the next Agent request must carry the judge's feedback");
+	let instruction = feedback["instruction"].as_str().unwrap();
+	assert!(instruction.contains("The Goal judge: Read the report"));
+	assert!(instruction.contains("Continue the remaining work with your tools now."));
+	assert!(instruction.contains(concat!(
+		"Do not answer with a progress or status report until the Goal is met ",
+		"or a blocker outside your control stops you; then name that blocker."
+	)));
 	assert_eq!(fixture.backend.0.published.lock().unwrap().len(), 1);
 }
 

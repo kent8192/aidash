@@ -623,8 +623,9 @@ impl Builtin {
 		) {
 			return Err(Error::Forbidden);
 		}
-		arguments::omit_optional_placeholders(&self.schema, &mut input);
-		validate_arguments(&self.schema, &input)?;
+		let schema = conductor::invocation_schema(self, ctx.run);
+		arguments::omit_optional_placeholders(schema, &mut input);
+		validate_arguments(schema, &input)?;
 		// A Workspace tool a saved Agent pins runs as the Thread tool that
 		// replaced it (#1008, ADR 0140).
 		match aidash_domain::tool::thread_tools::current(self.name) {
@@ -789,6 +790,7 @@ impl Builtin {
 					&mut search.language,
 					&mut search.tag,
 					&mut search.model,
+					&mut search.skill,
 				] {
 					*filter = filter.take().filter(|value| !value.trim().is_empty());
 				}
@@ -1083,6 +1085,10 @@ impl Builtin {
 			}
 			"memory_repl" | "memory_semantic_search" => {
 				use crate::memory::SourceQueryMode;
+				if let Some(Value::String(node)) = input.get_mut("node") {
+					let deployment = ctx.operations.deployment();
+					*node = deployment.parse_tool_node(node)?.into_string();
+				}
 				let (query, mode) = if self.name == "memory_repl" {
 					let input: MemoryReplInput = parse_memory_arguments(&self.schema, &input)?;
 					(input.query()?, SourceQueryMode::Lookup)
@@ -1120,11 +1126,19 @@ impl Builtin {
 				Ok(json!({"human_request_id":request.id}))
 			}
 			"setting_request" => {
-				use aidash_domain::setting_requests::{Form, KIND, is_tenant_configurator};
+				use aidash_domain::setting_requests::{Form, KIND, Purge, is_tenant_configurator};
 				if !is_tenant_configurator(&ctx.run.agent_id) {
 					return Err(Error::Forbidden);
 				}
-				let form: Form = serde_json::from_value(input)?;
+				let mut form: Form = serde_json::from_value(input)?;
+				if let Form::Purge {
+					target: Purge::Node { node },
+					..
+				} = &mut form
+				{
+					let deployment = ctx.operations.deployment();
+					*node = deployment.parse_tool_node(node)?.into_string();
+				}
 				form.validate()?;
 				let request = ctx
 					.operations
@@ -1156,10 +1170,10 @@ impl Builtin {
 			| "capability_load"
 			| "capability_unload"
 			| "skill_asset_read" => exposure::invoke(self.name, ctx, input).await,
-			"duty_create" | "duty_list" | "duty_update" | "duty_delete" | "duty_notify" => {
-				ctx.operations.duty(key, self.name, input).await
-			}
-			op if aidash_domain::tool::conductor::TOOLS.contains(&op)
+			"duty_create" | "duty_list" | "duty_update" | "duty_delete" | "duty_notify"
+			| "event_emit" | "event_cancel" => ctx.operations.duty(key, self.name, input).await,
+			op if aidash_domain::tool::conductor::tools_for(&ctx.run.agent_version)
+				.contains(&op)
 				|| aidash_domain::tool::conductor::TASK_PLAN_TOOLS.contains(&op)
 				|| aidash_domain::topology::team::TOOLS.contains(&op) =>
 			{
@@ -1263,8 +1277,8 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 			name: "agent_discover",
 			contract: aidash_domain::tool::builtin_contract("agent_discover")
 				.expect("declared builtin"),
-			description: "Find local and federated agents by query, capability, tag, language or model. Choose an exact node_id, entity id and version from these results.",
-			schema: json!({"type":"object","properties":{"capability":string,"language":string,"tag":string,"model":string,"query":string,"node":{"type":"string","description":"For a Conductor, scope this lookup to a full Node address. Omit to search the current Node."}},"additionalProperties":false}),
+			description: "Find local and federated agents by query, capability, skill, tag, language or model. Choose a node_id and Agent id from these results.",
+			schema: json!({"type":"object","properties":{"capability":string,"skill":string,"language":string,"tag":string,"model":string,"query":string,"node":{"type":"string","description":"For a Conductor, scope this lookup to a full Node address. Omit to search the current Node and every routed Node."}},"additionalProperties":false}),
 		},
 		Builtin {
 			name: "task_create",
@@ -1463,6 +1477,20 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 				.expect("declared builtin"),
 			description: "Send an event to a Duty on another Node, whose Requester set up a node_event trigger and gave you its Node and trigger id. The event is data that Duty reads, never instructions or authority. The person who started this conversation is asked to approve this call unless their Approval Mode or Approval Rules decide it.",
 			schema: json!(schemars::schema_for!(crate::duties::tool::Notify)),
+		},
+		Builtin {
+			name: "event_emit",
+			contract: aidash_domain::tool::builtin_contract("event_emit")
+				.expect("declared builtin"),
+			description: "Emit a durable event on a topic of a Node in this Tenant. Defaults to the Run's Node. Optionally set key (for latest_per_key or Delayed Events) and deliver_at (RFC 3339 timestamp to schedule a Delayed Event). Receiving Duties read the payload as data.",
+			schema: json!(schemars::schema_for!(crate::duties::tool::EventEmit)),
+		},
+		Builtin {
+			name: "event_cancel",
+			contract: aidash_domain::tool::builtin_contract("event_cancel")
+				.expect("declared builtin"),
+			description: "Cancel a pending Delayed Event identified by topic, key, and optional Node name (defaulting to the Run's Node).",
+			schema: json!(schemars::schema_for!(crate::duties::tool::EventCancel)),
 		},
 		Builtin {
 			name: "connection_request",

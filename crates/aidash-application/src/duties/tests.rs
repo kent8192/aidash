@@ -104,7 +104,7 @@ impl DutyScope for Fake {
 	async fn mode_allowed(&mut self, mode: ApprovalMode) -> Result<bool> {
 		Ok(mode != ApprovalMode::Bypass || self.bypass)
 	}
-	async fn require_topology(&mut self, _: &EntityRef) -> Result<()> {
+	async fn require_playbook(&mut self, _: &EntityRef) -> Result<()> {
 		Err(Error::Forbidden)
 	}
 	async fn require_agent(
@@ -251,7 +251,7 @@ impl DutyScope for Fake {
 fn definition() -> Definition {
 	Definition {
 		scratch_space_id: None,
-		saved_topology: None,
+		playbook: None,
 		task_model: None,
 		title: "Weekly dependency check".into(),
 		mission: "List outdated dependencies.".into(),

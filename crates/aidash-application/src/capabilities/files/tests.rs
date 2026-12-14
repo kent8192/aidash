@@ -66,11 +66,14 @@ struct Scope {
 	/// The Reference Document pages drawn; `None` where no page may be drawn.
 	rendered: Option<Vec<(Uuid, u32)>>,
 	pod: Option<PodContext>,
+	policy_revision: i64,
+	deny_pod: bool,
+	local_node: &'static str,
 }
 #[async_trait::async_trait]
 impl FileScopePort for Scope {
 	fn local_node(&self) -> &str {
-		"aidash://local"
+		self.local_node
 	}
 	fn binding_snapshot(&self) -> Result<&aidash_domain::registry::bindings::BindingSnapshot> {
 		self.snapshot.as_ref().ok_or(Error::Forbidden)
@@ -83,7 +86,7 @@ impl FileScopePort for Scope {
 		})
 	}
 	fn policy_revision(&self) -> i64 {
-		0
+		self.policy_revision
 	}
 	fn resource(&self, _kind: &str, _id: &str, _attributes: Value) -> Resource {
 		assert!(self.snapshot.is_some());
@@ -98,12 +101,12 @@ impl FileScopePort for Scope {
 		if self.deny_entry.as_deref() == Some(reference.id.as_str()) {
 			return Err(Error::Forbidden);
 		}
-		let mut current = self
-			.binding_snapshot()?
+		let snapshot = self.binding_snapshot()?;
+		let mut current = snapshot
 			.definitions
 			.iter()
 			.find(|saved| {
-				saved.identity.registry_deployment == self.local_node()
+				saved.identity.registry_deployment == snapshot.agent.registry_deployment
 					&& saved.identity.local() == *reference
 			})
 			.unwrap()
@@ -188,7 +191,24 @@ impl FileScopePort for Scope {
 		Ok(self.area.as_ref().expect("admitted area").clone())
 	}
 	async fn pod(&mut self, _: &RunMetadata) -> Result<Option<PodContext>> {
+		if self.deny_pod {
+			return Err(Error::Forbidden);
+		}
 		Ok(self.pod.clone())
+	}
+	async fn scratch_source(
+		&mut self,
+		_: &RunMetadata,
+		task: Option<&str>,
+	) -> Result<ScratchSource> {
+		let Some(target) = task else {
+			return Ok(ScratchSource::Own);
+		};
+		Ok(ScratchSource::Elsewhere {
+			context: Box::new(self.pod.clone().unwrap()),
+			read: json!({"source":"task_layer","task":target,"live":true}),
+			unfolded: Vec::new(),
+		})
 	}
 	async fn bound_references(&mut self, _: &AgentConfig) -> Result<Vec<FileEntry>> {
 		Ok(self.references.clone())
@@ -309,6 +329,9 @@ fn fixture(bytes: &[u8]) -> (Scope, Area, FileEntry) {
 			document_ranges: Vec::new(),
 			rendered: None,
 			pod: None,
+			policy_revision: 0,
+			deny_pod: false,
+			local_node: "aidash://local",
 		},
 		area,
 		file,
@@ -825,6 +848,24 @@ fn invoke_fixture(operation: &str, narrow: Value) -> (Scope, RunMetadata, FileEn
 }
 
 #[tokio::test]
+async fn inspecting_another_task_cannot_restart_its_pod() {
+	let (mut scope, run, _) = invoke_fixture("file_read", json!({}));
+	let runtime = Arc::new(Runtime::default());
+	runtime.file("report", b"saved");
+	scope.pod = Some(context(runtime.clone()));
+	let input = json!({"path":"report","task":Uuid::new_v4(),"representation":"metadata"});
+	for refusal in [&runtime.stale, &runtime.unavailable] {
+		*refusal.lock().unwrap() = 1;
+		let result = invoke(&mut scope, &run, "file_read", input.clone(), "read").await;
+		assert!(
+			matches!(&result, Err(Error::Conflict(message)) if message.contains("STALE_TASK_POD_READ")),
+			"{result:?}"
+		);
+	}
+	assert_eq!(runtime.calls(), ["file_manifest", "file_manifest"]);
+}
+
+#[tokio::test]
 async fn message_files_are_bounded_snapshots_of_scratch_paths() {
 	let (mut scope, run, file) = invoke_fixture("file_read", json!({}));
 	let runtime = Arc::new(Runtime::default());
@@ -842,7 +883,7 @@ async fn message_files_are_bounded_snapshots_of_scratch_paths() {
 
 	assert!(matches!(
 		snapshot_message_files(&mut scope, &run, &["missing.png".into()]).await,
-		Err(Error::NotFound(_))
+		Err(Error::Invalid(message)) if message == "missing.png is not a regular Scratch Space file"
 	));
 	// Neither a ninth file nor one over 8 MiB is refused (#1168 decision 12).
 	assert_eq!(
@@ -1411,5 +1452,136 @@ async fn an_attachment_is_opened_only_as_one_page_image(
 	assert!(
 		matches!(&result, Err(Error::Invalid(message)) if message == refusal),
 		"{result:?}"
+	);
+}
+
+/// A Scratch read is prepared against a Pod context built while placing, which
+/// carries the Tenant's Task capacity, and settled against one rebuilt without
+/// placing, which does not. The read is the same Pod's, so it settles (#1483).
+#[tokio::test]
+async fn a_scratch_read_settles_when_only_the_placement_input_differs() {
+	let runtime = Arc::new(Runtime::default());
+	runtime.file("shared/drive/book.pdf", b"%PDF-1.7");
+	let (mut scope, run, _) = invoke_fixture("file_read", json!({}));
+	let mut placed = context(runtime.clone());
+	placed.settings.task_capacity = Some(placed.settings.capacity());
+	scope.pod = Some(placed);
+	let Invocation::Pod(call) = super::invoke(
+		&mut scope,
+		&run,
+		"file_read",
+		json!({"path":"shared/drive/book.pdf","representation":"metadata"}),
+		"test",
+	)
+	.await
+	.unwrap() else {
+		panic!("expected a Scratch Space request")
+	};
+	let completed = call.execute(&run).await.unwrap();
+	scope.pod = Some(context(runtime));
+	let page = completed
+		.settle(&mut scope, &run, "file_read", "test")
+		.await
+		.unwrap()
+		.result;
+	assert_eq!(page["metadata"]["size"], 8);
+}
+
+async fn completed_scratch_call(
+	name: &str,
+	input: Value,
+) -> (Scope, RunMetadata, CompletedPodFile) {
+	let runtime = Arc::new(Runtime::default());
+	runtime.file("notes.md", b"notes");
+	let (mut scope, run, _) = invoke_fixture(name, json!({}));
+	scope.pod = Some(context(runtime));
+	let Invocation::Pod(call) = super::invoke(&mut scope, &run, name, input, "test")
+		.await
+		.unwrap()
+	else {
+		panic!("expected a Scratch Space request")
+	};
+	let completed = call.execute(&run).await.unwrap();
+	(scope, run, completed)
+}
+
+#[tokio::test]
+async fn a_scratch_read_names_what_moved_before_settlement() {
+	let (mut scope, run, completed) =
+		completed_scratch_call("file_read", json!({"path":"notes.md"})).await;
+	scope.pod.as_mut().unwrap().settings.memory_bytes += 1;
+	let refused = completed
+		.settle(&mut scope, &run, "file_read", "test")
+		.await
+		.expect_err("a moved Pod is refused");
+	assert!(
+		matches!(&refused, Error::Conflict(message)
+			if message.starts_with("SCRATCH_CONTEXT_CHANGED: the Execution Pod settings")
+			&& message.contains("Submit the read again")),
+		"{refused:?}"
+	);
+}
+
+#[rstest::rstest]
+#[case::policy_changed(1, "SCRATCH_CONTEXT_CHANGED: the Tenant policy")]
+#[case::access_denied(0, "SCRATCH_ACCESS_DENIED: ")]
+#[tokio::test]
+async fn a_scratch_read_distinguishes_policy_changes_from_denials(
+	#[case] revision: i64,
+	#[case] reason: &str,
+) {
+	let (mut scope, run, completed) =
+		completed_scratch_call("file_read", json!({"path":"notes.md"})).await;
+	scope.policy_revision = revision;
+	scope.deny_pod = true;
+	let refused = completed
+		.settle(&mut scope, &run, "file_read", "test")
+		.await
+		.expect_err("access was withdrawn");
+	assert!(refused.to_string().starts_with(reason), "{refused:?}");
+}
+
+#[tokio::test]
+async fn a_scratch_patch_warns_that_the_write_may_have_happened() {
+	let (mut scope, run, completed) = completed_scratch_call(
+		"apply_patch",
+		json!({
+			"idempotency_key":Uuid::new_v4(),
+			"patch":"*** Begin Patch\n*** Add File: a.txt\n+changed\n*** End Patch",
+		}),
+	)
+	.await;
+	scope.area.as_mut().unwrap().epoch += 1;
+	let refused = completed
+		.settle(&mut scope, &run, "apply_patch", "test")
+		.await
+		.expect_err("the Area changed");
+	assert!(
+		matches!(&refused, Error::Conflict(message)
+		if message.starts_with("SCRATCH_CONTEXT_CHANGED: the Working Area")
+		&& message.contains("may already have been applied")
+		&& !message.contains("Submit the read again")),
+		"{refused:?}"
+	);
+}
+
+#[tokio::test]
+async fn a_scratch_read_names_a_nonlocal_binding() {
+	let (mut scope, run, _) = invoke_fixture("file_read", json!({}));
+	scope.local_node = "aidash://other";
+	let refused = invoke(
+		&mut scope,
+		&run,
+		"file_read",
+		json!({"path":"notes.md"}),
+		"test",
+	)
+	.await
+	.expect_err("a nonlocal Binding is refused");
+	assert!(
+		refused
+			.to_string()
+			.starts_with("SCRATCH_ACCESS_DENIED: the Binding"),
+		"{refused:?}"
 	);
 }

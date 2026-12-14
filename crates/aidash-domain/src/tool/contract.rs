@@ -659,6 +659,9 @@ pub fn builtin_reach(name: &str) -> Option<ToolReach> {
 		| "duty_delete"
 		| "duty_list"
 		| "duty_notify"
+		| "event_emit"
+		| "event_cancel"
+		| "playbook_draft"
 		| "node_create"
 		| "node_delete"
 		| "setting_request"
@@ -672,7 +675,9 @@ pub fn builtin_reach(name: &str) -> Option<ToolReach> {
 		// Site Sign-in is never loaded for a Federation-delegated Run (ADR 0163, 0164).
 		op if crate::browser::is_browser_tool(op) => ToolReach::Never,
 		op if crate::topology::team::TOOLS.contains(&op) => ToolReach::ReceiverAgents,
-		"goal_propose" | "topology_search" => ToolReach::Never,
+		"goal_propose" | "topology_search" | "playbook_search" | "playbook_read" => {
+			ToolReach::Never
+		}
 		op if super::configurator::TOOLS.contains(&op) => ToolReach::Never,
 		_ => return None,
 	})
@@ -990,14 +995,13 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			behavior.effect = ToolEffect::ReadOnly;
 			behavior.authority_change = true;
 		}
-		"topology_search" | "topology_check" | "task_plan_read" => {
-			behavior.effect = ToolEffect::ReadOnly
-		}
+		"topology_search" | "playbook_search" | "playbook_read" | "topology_check"
+		| "task_plan_read" => behavior.effect = ToolEffect::ReadOnly,
 		"task_plan_apply" | "task_plan_observe" => {
 			behavior.effect = ToolEffect::Idempotent;
 			behavior.continuation = Continuation::Wait;
 		}
-		"task_plan_confirm" | "task_plan_reject" | "team_stop" => {
+		"task_plan_confirm" | "task_plan_reject" | "team_stop" | "playbook_draft" => {
 			behavior.effect = ToolEffect::Idempotent
 		}
 		"goal_propose" | "topology_apply" => {
@@ -1029,6 +1033,11 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			behavior.effect = ToolEffect::Unsafe;
 			behavior.tool_call_approval = true;
 			contract.disclosure = DisclosureBoundary::External;
+		}
+		// Delayed emit and cancellation cannot replay safely against firing,
+		// replacement, or cancellation on the same `(node, topic, key)`.
+		"event_emit" | "event_cancel" => {
+			behavior.effect = ToolEffect::Unsafe;
 		}
 		_ => return None,
 	}
@@ -1110,11 +1119,16 @@ pub const ALL_BUILTINS: &[&str] = &[
 	"duty_delete",
 	"duty_list",
 	"duty_notify",
+	"event_emit",
+	"event_cancel",
 	"node_create",
 	"node_delete",
 	"aidash_api",
 	"goal_propose",
 	"topology_search",
+	"playbook_search",
+	"playbook_read",
+	"playbook_draft",
 	"topology_check",
 	"topology_apply",
 	"task_plan_read",
@@ -1470,6 +1484,9 @@ mod tests {
 					"duty_delete",
 					"duty_list",
 					"duty_notify",
+					"event_emit",
+					"event_cancel",
+					"playbook_draft",
 					"node_create",
 					"setting_request",
 					"node_delete",
@@ -1482,7 +1499,12 @@ mod tests {
 				.chain(crate::browser::FORWARDED_TOOLS.iter().copied())
 				.chain([crate::browser::HANDOVER_TOOL])
 				.chain(crate::tool::configurator::TOOLS.iter().copied())
-				.chain(["goal_propose", "topology_search"])
+				.chain([
+					"goal_propose",
+					"topology_search",
+					"playbook_search",
+					"playbook_read"
+				])
 				.chain([crate::external_agent::TOOL])
 				.collect()
 			)

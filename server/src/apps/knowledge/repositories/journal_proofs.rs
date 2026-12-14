@@ -85,12 +85,19 @@ pub(crate) async fn load(
 	through: u64,
 ) -> Result<Option<()>> {
 	let row = native::query(
-		&Query::select()
-			.columns(["run_id", "from_seq", "through_seq"].map(Alias::new))
-			.from(Alias::new("memory_journal_proofs"))
-			.and_where(Expr::col("id").eq(Expr::value(id(run, from, through)?)))
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
+		&crate::database::gateway_locks::select(
+			lease.tx(),
+			Query::select()
+				.columns(["run_id", "from_seq", "through_seq"].map(Alias::new))
+				.from(Alias::new("memory_journal_proofs"))
+				.and_where(Expr::col("id").eq(Expr::value(id(run, from, through)?)))
+				.to_owned(),
+			LockType::Share,
+			"public.aidash_lock_journal_proof(?)",
+			vec![Expr::value(id(run, from, through)?).into()],
+		)
+		.await?
+		.to_string(PostgresQueryBuilder),
 	)
 	.fetch_optional(&mut **lease.tx())
 	.await?;

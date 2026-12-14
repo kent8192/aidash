@@ -2,7 +2,11 @@ import { useState } from "react";
 import { useI18n } from "../ui";
 import {
   memberKind,
-  roundsOf,
+  backFor,
+  effectiveControl,
+  pairKey,
+  type BackPass,
+  type LoopControl,
   type LoadBalancing,
   type Topology,
   type Member,
@@ -10,8 +14,35 @@ import {
   type Pair,
   type Wake,
 } from "./document";
-const inputStyle = "w-full rounded border bg-surface px-2 py-1 text-sm";
-function TextField({
+import { connectThread } from "./edit-model";
+import { TopologyGraph } from "./graph";
+import {
+  HARNESSES,
+  INSTRUCTION_MAX,
+  SEAT_KINDS,
+  TEXT_MAX,
+  chars,
+  type Harness,
+  type Seat,
+  type SeatKind,
+  type Violation,
+  violationText,
+} from "./playbook";
+export const inputStyle = "w-full rounded border bg-surface px-2 py-1 text-sm";
+export function FieldCount({ value, max }: { value: string; max: number }) {
+  const count = chars(value);
+  return (
+    <span
+      className={
+        "ml-2 text-xs tabular " +
+        (count > max ? "text-destructive" : "text-muted-foreground")
+      }
+    >
+      {count} / {max}
+    </span>
+  );
+}
+export function TextField({
   label,
   value,
   save,
@@ -35,38 +66,141 @@ function TextField({
     </label>
   );
 }
-function Traffic({
-  kind,
-  pairs,
-  ids,
+function BackPassFields({
+  pair,
+  back,
   change,
+  maxRounds,
+}: {
+  pair: Pair;
+  back?: BackPass;
+  change: (next?: BackPass) => void;
+  maxRounds?: number;
+}) {
+  const { t } = useI18n();
+  return (
+    <div className="grid gap-1">
+      <label>
+        <input
+          type="checkbox"
+          checked={!!back}
+          onChange={(event) =>
+            change(event.target.checked ? { pair, rounds: 1 } : undefined)
+          }
+        />{" "}
+        {t("topBackPass")}
+      </label>
+      {back && (
+        <div className="flex flex-wrap gap-2">
+          <label>
+            {t("topBackRounds")}
+            <input
+              key={String(back.rounds)}
+              className={inputStyle}
+              type="number"
+              min={1}
+              max={maxRounds}
+              step={1}
+              placeholder={t("topUnbounded")}
+              defaultValue={back.rounds ?? ""}
+              onBlur={(event) => {
+                const field = event.currentTarget;
+                if (field.validity.badInput) return;
+                const rounds =
+                  field.value === "" ? undefined : field.valueAsNumber;
+                if (rounds === (back.rounds ?? undefined)) return;
+                change({
+                  ...back,
+                  rounds,
+                  control:
+                    rounds === undefined
+                      ? "break_continue"
+                      : (back.control ?? undefined),
+                });
+              }}
+            />
+          </label>
+          <label>
+            {t("topLoopControl")}
+            <select
+              className={inputStyle}
+              value={
+                back.rounds == null ? "break_continue" : effectiveControl(back)
+              }
+              disabled={back.rounds == null}
+              onChange={(event) =>
+                change({ ...back, control: event.target.value as LoopControl })
+              }
+            >
+              <option value="fixed">{t("topFixed")}</option>
+              <option value="break_continue">{t("topBreakContinue")}</option>
+            </select>
+          </label>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function Traffic({
+  kind,
+  thread,
+  save,
+  maxRounds,
 }: {
   kind: "ask" | "pass";
-  pairs: Pair[];
-  ids: string[];
-  change: (pairs: Pair[]) => void;
+  thread: Link;
+  save: (thread: Link) => void;
+  maxRounds?: number;
 }) {
   const { t } = useI18n();
   const [from, setFrom] = useState(""),
     [to, setTo] = useState("");
+  const pairs = thread[kind];
+  const ids = thread.participants;
   const options = ids.map((id) => <option key={id}>{id}</option>);
+  const traffic = t(kind === "ask" ? "topAsk" : "topPass");
+  const withoutBack = (pair: Pair) =>
+    (thread.back ?? []).filter((b) => pairKey(b.pair) !== pairKey(pair));
   return (
     <fieldset className="space-y-1">
-      <legend>{kind}</legend>
-      {pairs.map(([a, b], i) => (
-        <div key={i}>
-          {a} → {b}{" "}
+      <legend>{traffic}</legend>
+      {pairs.map((pair, i) => (
+        <fieldset key={pairKey(pair) + i} className="rounded border p-2">
+          <legend>{pair.join(" → ")}</legend>
+          {kind === "pass" && (
+            <BackPassFields
+              pair={pair}
+              back={backFor(thread, pair)}
+              maxRounds={maxRounds}
+              change={(next) => {
+                const back = withoutBack(pair);
+                if (next) back.push(next);
+                save({ ...thread, back: back.length ? back : undefined });
+              }}
+            />
+          )}
           <button
             type="button"
-            onClick={() => change(pairs.filter((_, j) => j !== i))}
+            onClick={() => {
+              const next = {
+                ...thread,
+                [kind]: pairs.filter((_, j) => j !== i),
+              };
+              if (kind === "pass") {
+                const back = withoutBack(pair);
+                next.back = back.length ? back : undefined;
+              }
+              save(next);
+            }}
           >
             {t("remove")}
           </button>
-        </div>
+        </fieldset>
       ))}
       <div className="flex gap-1">
         <select
-          aria-label={kind + " · " + t("topFrom")}
+          aria-label={traffic + " · " + t("topFrom")}
           value={from}
           onChange={(e) => setFrom(e.target.value)}
         >
@@ -75,7 +209,7 @@ function Traffic({
         </select>
         →
         <select
-          aria-label={kind + " · " + t("topTo")}
+          aria-label={traffic + " · " + t("topTo")}
           value={to}
           onChange={(e) => setTo(e.target.value)}
         >
@@ -89,7 +223,7 @@ function Traffic({
             !ids.includes(to) ||
             pairs.some(([a, b]) => a === from && b === to)
           }
-          onClick={() => change([...pairs, [from, to]])}
+          onClick={() => save({ ...thread, [kind]: [...pairs, [from, to]] })}
         >
           {t("add")}
         </button>
@@ -97,7 +231,7 @@ function Traffic({
     </fieldset>
   );
 }
-function Names({
+export function Names({
   label,
   values,
   ids,
@@ -132,9 +266,176 @@ function Names({
     </fieldset>
   );
 }
+const seatKindLabel = (kind: SeatKind) =>
+  kind === "external_agent" ? "external_agent" : kind;
+
+/** One seat of a Playbook Task, with the fields the contract gives a seat. */
+export function SeatFields({
+  seat,
+  save,
+  remove,
+  violations = [],
+}: {
+  seat: Seat;
+  save: (seat: Seat) => void;
+  remove?: () => void;
+  violations?: Violation[];
+}) {
+  const { t } = useI18n();
+  const patch = (fields: Partial<Seat>) => save({ ...seat, ...fields });
+  return (
+    <div className="grid gap-2 rounded border border-border p-2">
+      {violations.length > 0 && (
+        <ul
+          aria-label={t("playbookSeatViolations")}
+          className="text-xs text-destructive"
+        >
+          {violations.map((violation, index) => (
+            <li key={index}>
+              {violation.path}: {violationText(violation)}
+            </li>
+          ))}
+        </ul>
+      )}
+      <label>
+        {t("kind")}
+        <select
+          className={inputStyle}
+          value={seat.kind}
+          onChange={(e) => {
+            const kind = e.target.value as SeatKind;
+            save({
+              ...seat,
+              kind,
+              ...(kind === "external_agent" || kind === "any"
+                ? {}
+                : { harness: undefined }),
+              ...(kind === "agent" ? {} : { model: undefined }),
+              ...(kind === "node" ? {} : { agent: undefined }),
+            });
+          }}
+        >
+          {SEAT_KINDS.map((kind) => (
+            <option key={kind} value={kind}>
+              {t(seatKindLabel(kind))}
+            </option>
+          ))}
+        </select>
+      </label>
+      <TextField
+        label={
+          seat.kind === "person"
+            ? t("playbookPersonRef")
+            : seat.kind === "node"
+              ? t("playbookNodeRef")
+              : t("playbookSeatRef")
+        }
+        value={seat.ref ?? ""}
+        save={(value) =>
+          patch(
+            value.trim()
+              ? { ref: value }
+              : { ref: undefined, agent: undefined },
+          )
+        }
+      />
+      <p className="text-xs text-muted-foreground">
+        {t("playbookSeatRefHelp")}
+      </p>
+      {seat.kind === "node" && seat.ref?.trim() && (
+        <TextField
+          label={t("topNodeAgent")}
+          value={seat.agent ?? ""}
+          save={(value) => patch({ agent: value.trim() || undefined })}
+        />
+      )}
+      {(seat.kind === "external_agent" || seat.kind === "any") && (
+        <label>
+          {t("playbookHarness")}
+          <select
+            className={inputStyle}
+            value={seat.harness ?? ""}
+            onChange={(e) =>
+              patch({
+                harness: e.target.value
+                  ? (e.target.value as Harness)
+                  : undefined,
+              })
+            }
+          >
+            <option value="">—</option>
+            {HARNESSES.map((harness) => (
+              <option key={harness} value={harness}>
+                {harness}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      <label>
+        {t("playbookSeatDescription")}
+        <FieldCount value={seat.description ?? ""} max={TEXT_MAX} />
+        <textarea
+          key={seat.description ?? ""}
+          rows={3}
+          className={inputStyle}
+          defaultValue={seat.description ?? ""}
+          onBlur={(e) => {
+            if (e.target.value !== (seat.description ?? ""))
+              patch({ description: e.target.value || undefined });
+          }}
+        />
+      </label>
+      <label>
+        {t("topWhy")}
+        <FieldCount value={seat.why} max={TEXT_MAX} />
+        <input
+          key={seat.why}
+          aria-label={t("playbookSeatWhy")}
+          className={inputStyle}
+          defaultValue={seat.why}
+          onBlur={(e) => {
+            if (e.target.value !== seat.why) patch({ why: e.target.value });
+          }}
+        />
+      </label>
+      <label>
+        {t("playbookInstruction")}
+        <FieldCount value={seat.instruction ?? ""} max={INSTRUCTION_MAX} />
+        <textarea
+          key={seat.instruction ?? ""}
+          rows={3}
+          className={inputStyle}
+          defaultValue={seat.instruction ?? ""}
+          onBlur={(e) => {
+            if (e.target.value !== (seat.instruction ?? ""))
+              patch({ instruction: e.target.value || undefined });
+          }}
+        />
+      </label>
+      {seat.kind === "agent" && (
+        <TextField
+          label={t("topFallbackModel")}
+          value={seat.model ?? ""}
+          save={(value) => patch({ model: value || undefined })}
+        />
+      )}
+      {remove && (
+        <button
+          type="button"
+          className="justify-self-start underline"
+          onClick={remove}
+        >
+          {t("remove")}
+        </button>
+      )}
+    </div>
+  );
+}
+
 /// The live Thread whose person-owned queue limits this editor may change.
-/// Absent while editing a Saved Topology: a person sets the limit for the
-/// Thread after starting it (ADR 0193).
+/// Absent while editing a Playbook: a person sets the limit for the Thread
+/// after starting it (ADR 0193).
 export type LimitEditor = {
   limits: import("./api").QueueLimit[];
   save: (
@@ -204,11 +505,21 @@ export function StructureFields({
   change,
   limit,
   maxRounds,
+  seats,
+  changeSeat,
+  addSeat,
+  seatViolations,
 }: {
   doc: Topology;
   change: (doc: Topology) => void;
   limit?: LimitEditor;
   maxRounds?: number;
+  /** A Playbook Task's team: Participants are seats, and `doc.participants`
+   *  holds the placeholders the Graph View draws. */
+  seats?: Seat[];
+  changeSeat?: (seat: Seat) => void;
+  addSeat?: (id: string) => void;
+  seatViolations?: (seat: Seat) => Violation[];
 }) {
   const { t } = useI18n();
   const [unit, choose] = useState(""),
@@ -216,8 +527,10 @@ export function StructureFields({
   const p = doc.participants.find((el) => "p/" + el.id === unit),
     l = doc.threads.find((el) => "t/" + el.id === unit),
     q = (doc.load_balancing ?? []).find((el) => "q/" + el.queue === unit);
+  const seat = seats?.find((el) => el.id === p?.id);
+  const seatMode = Boolean(seat && changeSeat);
   const ids = doc.participants.map((el) => el.id);
-  const rounds = roundsOf(doc.shape);
+  const hasBack = doc.threads.some((thread) => thread.back?.length);
   const trimmedId = newId.trim();
   const available =
     !!trimmedId &&
@@ -252,6 +565,7 @@ export function StructureFields({
           ...(doc.load_balancing ?? []),
           {
             queue: trimmedId,
+            members: [],
             scaling: { mode: "dynamic" },
             completion_criteria: "",
             why: "",
@@ -260,15 +574,17 @@ export function StructureFields({
       });
     } else {
       if (!available) return;
-      if (group === "p")
-        change({
-          ...doc,
-          participants: [
-            ...doc.participants,
-            { id: trimmedId, agent: "", why: "" },
-          ],
-        });
-      else
+      if (group === "p") {
+        if (addSeat) addSeat(trimmedId);
+        else
+          change({
+            ...doc,
+            participants: [
+              ...doc.participants,
+              { id: trimmedId, agent: "", why: "" },
+            ],
+          });
+      } else
         change({
           ...doc,
           threads: [
@@ -298,17 +614,39 @@ export function StructureFields({
     } as Member);
   };
   const memberValue = (member: Member) =>
-    "agent" in member
-      ? member.agent
-      : "external_agent" in member
-        ? member.external_agent
-        : "person" in member
-          ? member.person
-          : member.node;
+    "node" in member
+      ? member.node
+      : "agent" in member
+        ? member.agent
+        : "external_agent" in member
+          ? member.external_agent
+          : member.person;
   return (
     <details className="rounded border p-2">
       <summary>{t("topStructure")}</summary>
       <div className="grid gap-2 py-2">
+        <p className="text-xs text-muted-foreground">{t("topDrawThread")}</p>
+        <TopologyGraph
+          doc={doc}
+          selectMember={(id) => choose("p/" + id)}
+          selectThread={(id) => choose("t/" + id)}
+          queueBadge={(queue) => (
+            <button
+              type="button"
+              className="rounded border bg-surface px-1.5 text-xs"
+              onClick={() => choose("q/" + queue)}
+            >
+              {t("workQueue")} · {queue}
+            </button>
+          )}
+          connect={(member, target) => {
+            const result = connectThread(doc, member, target);
+            if (result) {
+              change(result.doc);
+              choose("t/" + result.id);
+            }
+          }}
+        />
         <label>
           {t("topUnit")}
           <select
@@ -334,36 +672,57 @@ export function StructureFields({
             ))}
           </select>
         </label>
-        {p && (
-          <>
-            <label>
-              {t("kind")}
-              <select
-                className={inputStyle}
-                value={memberKind(p)}
-                onChange={(e) => replace(e.target.value)}
-              >
-                {["agent", "external_agent", "person", "node"].map((k) => (
-                  <option value={k} key={k}>
-                    {t(k)}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <TextField
-              label={t("reference")}
-              value={memberValue(p)}
-              save={(v) => saveMember({ ...p, [memberKind(p)]: v })}
+        {p &&
+          (seat && changeSeat ? (
+            <SeatFields
+              seat={seat}
+              save={changeSeat}
+              violations={seatViolations?.(seat)}
+              remove={() => {
+                change({
+                  ...doc,
+                  participants: doc.participants.filter((el) => el !== p),
+                });
+                choose("");
+              }}
             />
-            {"agent" in p && (
+          ) : (
+            <>
+              <label>
+                {t("kind")}
+                <select
+                  className={inputStyle}
+                  value={memberKind(p)}
+                  onChange={(e) => replace(e.target.value)}
+                >
+                  {["agent", "external_agent", "person", "node"].map((k) => (
+                    <option value={k} key={k}>
+                      {t(k)}
+                    </option>
+                  ))}
+                </select>
+              </label>
               <TextField
-                label={t("topFallbackModel")}
-                value={p.model ?? ""}
-                save={(v) => saveMember({ ...p, model: v || undefined })}
+                label={t("reference")}
+                value={memberValue(p)}
+                save={(v) => saveMember({ ...p, [memberKind(p)]: v })}
               />
-            )}
-          </>
-        )}
+              {"node" in p && (
+                <TextField
+                  label={t("topNodeAgent")}
+                  value={p.agent ?? ""}
+                  save={(v) => saveMember({ ...p, agent: v || undefined })}
+                />
+              )}
+              {"agent" in p && !("node" in p) && (
+                <TextField
+                  label={t("topFallbackModel")}
+                  value={p.model ?? ""}
+                  save={(v) => saveMember({ ...p, model: v || undefined })}
+                />
+              )}
+            </>
+          ))}
         {l && (
           <>
             <Names
@@ -385,9 +744,9 @@ export function StructureFields({
               <Traffic
                 key={l.id + kind}
                 kind={kind}
-                pairs={l[kind]}
-                ids={l.participants}
-                change={(v) => saveThread({ ...l, [kind]: v })}
+                thread={l}
+                save={saveThread}
+                maxRounds={maxRounds}
               />
             ))}
             <label>
@@ -395,7 +754,9 @@ export function StructureFields({
               <select
                 className={inputStyle}
                 value={
-                  typeof l.wake === "object" ? "moderator" : (l.wake ?? "")
+                  l.wake && typeof l.wake === "object"
+                    ? "moderator"
+                    : (l.wake ?? "")
                 }
                 onChange={(e) => {
                   const v = e.target.value;
@@ -415,7 +776,7 @@ export function StructureFields({
                 ))}
               </select>
             </label>
-            {typeof l.wake === "object" && (
+            {l.wake && typeof l.wake === "object" && (
               <TextField
                 label={t("topModerator")}
                 value={l.wake.moderator}
@@ -424,7 +785,7 @@ export function StructureFields({
             )}
           </>
         )}
-        {rounds.length > 0 && (
+        {hasBack && (
           <p className="text-xs text-muted-foreground">
             {t("topRoundsPersonOnly")}
             {maxRounds !== undefined ? ` · ${maxRounds}` : ""}
@@ -439,6 +800,12 @@ export function StructureFields({
                 saveLoadBalancing({ ...q, queue });
                 choose("q/" + queue);
               }}
+            />
+            <Names
+              label={t("topMembers")}
+              values={q.members}
+              ids={ids}
+              change={(members) => saveLoadBalancing({ ...q, members })}
             />
             <TextField
               label={t("topCompletionCriteria")}
@@ -456,7 +823,7 @@ export function StructureFields({
             )}
           </>
         )}
-        {p || l || q ? (
+        {(p && !seatMode) || l || q ? (
           <>
             <TextField
               label={t("topWhy")}
@@ -533,7 +900,7 @@ export function StructureFields({
             disabled={!available}
             onClick={() => select("p")}
           >
-            {t("topAddMember")}
+            {t(seats ? "playbookAddSeat" : "topAddMember")}
           </button>
           <button
             type="button"

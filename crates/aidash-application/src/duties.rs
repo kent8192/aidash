@@ -16,6 +16,35 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
+/// A managed Secret Store writes webhook secrets and delegates verification to
+/// the Tenant Secret broker. The application never reads the payload back.
+#[async_trait]
+pub trait ManagedWebhookSecrets: Send + Sync {
+	async fn add_version(
+		&self,
+		tenant: &str,
+		trigger: Uuid,
+		secret: &secrecy::SecretString,
+	) -> Result<String>;
+	async fn disable(&self, tenant: &str, trigger: Uuid, version: &str) -> Result<()>;
+	async fn retire_older(
+		&self,
+		tenant: &str,
+		trigger: Uuid,
+		version: &str,
+		previous: Option<&str>,
+	) -> Result<()>;
+	async fn verify(
+		&self,
+		tenant: &str,
+		trigger: Uuid,
+		version: &str,
+		body: &[u8],
+		signature: Option<&str>,
+	) -> Result<bool>;
+	async fn delete(&self, tenant: &str, trigger: Uuid) -> Result<()>;
+}
+
 /// Which Duties a list shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Listing {
@@ -56,7 +85,7 @@ pub trait DutyScope: Send {
 	/// Whether the Tenant's policy lets the person use the mode.
 	async fn mode_allowed(&mut self, mode: ApprovalMode) -> Result<bool>;
 	/// Refuses an Agent version of the Tenant this person could not start.
-	async fn require_topology(&mut self, reference: &EntityRef) -> Result<()>;
+	async fn require_playbook(&mut self, reference: &EntityRef) -> Result<()>;
 	async fn require_agent(
 		&mut self,
 		agent: &EntityRef,
@@ -175,8 +204,8 @@ async fn check_definition(
 			.require_agent(agent, definition.task_model.as_ref())
 			.await?;
 	}
-	if let Some(reference) = &definition.saved_topology {
-		scope.require_topology(reference).await?;
+	if let Some(reference) = &definition.playbook {
+		scope.require_playbook(reference).await?;
 	}
 	if let Some(mode) = definition.approval_mode
 		&& !scope.mode_allowed(mode).await?
@@ -610,7 +639,7 @@ pub mod tool {
 	#[serde(deny_unknown_fields)]
 	pub struct Create {
 		#[serde(default, skip_serializing_if = "Option::is_none")]
-		pub saved_topology: Option<EntityRef>,
+		pub playbook: Option<EntityRef>,
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		pub task_model: Option<aidash_domain::TaskModel>,
 		/// A short name people see in the Duty list.
@@ -653,7 +682,7 @@ pub mod tool {
 	#[serde(deny_unknown_fields)]
 	pub struct Update {
 		#[serde(default, skip_serializing_if = "Option::is_none")]
-		pub saved_topology: Option<EntityRef>,
+		pub playbook: Option<EntityRef>,
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		pub task_model: Option<aidash_domain::TaskModel>,
 		pub duty_id: Uuid,
@@ -710,6 +739,36 @@ pub mod tool {
 		/// The event: JSON of at most 256 KiB. The Duty reads it as data.
 		#[serde(default)]
 		pub payload: serde_json::Value,
+	}
+
+	/// Emit an event on a topic of a Node in this Tenant (#1656, ADR 0214).
+	#[derive(Debug, Clone, Deserialize, JsonSchema)]
+	#[serde(deny_unknown_fields)]
+	pub struct EventEmit {
+		/// Topic name on the target Node (1 to 256 bytes).
+		pub topic: String,
+		/// Target Node name in this Tenant; defaults to the calling Run's Node.
+		#[serde(default)]
+		pub node: Option<String>,
+		/// The event payload: JSON of at most 256 KiB. The receiving Duty reads it as data.
+		#[serde(default)]
+		pub payload: serde_json::Value,
+		/// Correlation / deduplication key for `latest_per_key` or Delayed Event upserts.
+		#[serde(default)]
+		pub key: Option<String>,
+		/// Optional RFC 3339 timestamp to schedule a Delayed Event (#1656).
+		#[serde(default)]
+		pub deliver_at: Option<chrono::DateTime<chrono::Utc>>,
+	}
+
+	/// Cancel a scheduled Delayed Event identified by `(node, topic, key)` (#1656).
+	#[derive(Debug, Clone, Deserialize, JsonSchema)]
+	#[serde(deny_unknown_fields)]
+	pub struct EventCancel {
+		pub topic: String,
+		#[serde(default)]
+		pub node: Option<String>,
+		pub key: String,
 	}
 }
 

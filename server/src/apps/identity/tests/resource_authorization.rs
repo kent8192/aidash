@@ -97,7 +97,7 @@ async fn guarded_child_summary_pages_minimal_visible_rows(
 	assert_eq!(
 		common::post(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":bundle})
 		)
@@ -211,7 +211,7 @@ async fn task_and_message_denials_filter_aggregate_events_and_run_details(
 	assert_eq!(
 		common::post(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":bundle})
 		)
@@ -297,7 +297,7 @@ async fn hidden_task_cannot_be_claimed_or_used_as_a_dependency(
 	assert_eq!(
 		common::post(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":bundle})
 		)
@@ -462,7 +462,7 @@ async fn retained_snapshot_revocation(
 	assert_eq!(
 		common::post(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":bundle})
 		)
@@ -525,7 +525,7 @@ async fn stored_message_author_controls_visibility_and_forged_authorship_is_reje
 	assert_eq!(
 		common::post(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":bundle})
 		)
@@ -608,7 +608,7 @@ async fn denied_new_task_read_rolls_back_creation_but_retains_the_decision(
 	assert_eq!(
 		common::post(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":bundle})
 		)
@@ -803,7 +803,7 @@ async fn cyclic_journal_dependencies_terminate_and_propagate_revocation(
 	assert_eq!(
 		common::post(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":bundle})
 		)
@@ -907,7 +907,7 @@ async fn worker_continues_with_visible_subset_and_never_sends_denied_records(
 	assert_eq!(
 		common::post(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":bundle})
 		)
@@ -982,7 +982,7 @@ async fn worker_continues_with_visible_subset_and_never_sends_denied_records(
 	assert_eq!(
 		common::post(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"/api/authorization/acme",
 			json!({"expected_revision":2,"bundle":bundle})
 		)

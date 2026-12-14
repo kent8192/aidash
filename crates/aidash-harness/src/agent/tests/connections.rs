@@ -100,7 +100,7 @@ async fn connection_wait_redispatches_the_unchanged_call_after_consent(
 	assert_ne!(keys[0], keys[1], "the saved refusal must not be reused");
 	assert!(keys[1].contains(":connection:1"));
 	assert!(
-		matches!(fixture.run.context.events().last(),Some(ContextEvent::Tool { call,result }) if call.id == "original" && *result == json!({"ok":true}))
+		matches!(fixture.run.context.events().last(),Some(ContextEvent::Tool { call, result, .. }) if call.id == "original" && *result == json!({"ok":true}))
 	);
 }
 
@@ -229,7 +229,7 @@ async fn explicit_connection_request_waits_under_dont_ask_and_returns_the_answer
 		.response = Some(json!({"connected":true}));
 	advance_sources(&mut fixture).await.unwrap();
 	assert!(
-		matches!(fixture.run.context.events().last(),Some(ContextEvent::Tool {call,result}) if call.id == "connect" && *result == json!({"connected":true}))
+		matches!(fixture.run.context.events().last(),Some(ContextEvent::Tool { call, result, .. }) if call.id == "connect" && *result == json!({"connected":true}))
 	);
 	assert!(fixture.backend.calls().contains(&"plugins.reconnect"));
 	assert!(

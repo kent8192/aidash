@@ -362,12 +362,22 @@ pub fn summary_request(plan: &SummaryPlan, pinned: &Value, max_tokens: u32) -> M
 			"task": pinned.get("task").cloned().unwrap_or(Value::Null),
 			"previous_summary": previous,
 			"previous_item_ids": SummaryContent::retained_ids(plan.pruned.execution_summary.as_deref()),
-			"history": plan.absorbed.iter().map(|entry| &entry.event).collect::<Vec<_>>(),
+			"history": plan.absorbed.iter().map(|entry| {
+				let mut event = entry.durable_event();
+				let omissions = entry.media().map(|media| {
+					media.reference.omission_text(aidash_domain::media::MediaOmission::Limit)
+				}).collect::<Vec<_>>();
+				if !omissions.is_empty() {
+					event["media_omissions"] = json!(omissions);
+				}
+				event
+			}).collect::<Vec<_>>(),
 			"people": plan.people.iter().map(|entry| &entry.event).collect::<Vec<_>>(),
 		})),
 		tools: vec![],
 		max_output_tokens: max_tokens,
 		response_format: Some(SummaryContent::response_format()),
+		media_anchors: Default::default(),
 		content_parts: vec![],
 		cache_scope: None,
 		cache_breakpoints: false,

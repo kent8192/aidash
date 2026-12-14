@@ -4,6 +4,8 @@ status: accepted
 
 # 0193. Work Queues separate dynamic parallelism from Topology structure and Agent definitions
 
+Amended by ADR 0207 (2026-12-11): a Work Queue is bound to its member Participants in its `load_balancing` entry, not to a `parallel` or `star` position in a shape.
+
 Scaling revised in Issue #1403 (2026-12-08). Decided on 2026-12-06 in the Work Queue and Topology separation grilling (extending ADRs 0174–0177 and 0184, and the ACP delegation ADR proposed in #1321). Under ADR 0175, the Conductor had to enumerate every parallel Participant statically in JSON and choose team widths by hand, which caused under-provisioning (such as assigning 37 independent documents to two static workers) and coupled logical architecture decisions to runtime resource allocation. Allowing the Conductor to write `Draft` instructions and override `role`, `tools`, `secrets`, and `model` on each Participant also caused tool-omission defects (#1343) and blurred the boundary between Registry Agent definitions and per-Task work instructions.
 
 ## Decisions

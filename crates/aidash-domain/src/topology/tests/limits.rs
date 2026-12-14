@@ -1,12 +1,12 @@
 //! The person-owned meta controls of ADR 0193: a Thread's writing rights and
-//! a ring or loop's rounds.
+//! a Back Pass's rounds.
 use super::*;
 use serde_json::json;
 
 fn cap(max_rounds: u64) -> Support<'static> {
 	Support {
 		max_rounds,
-		..STAGE_THREE
+		..ALL_PARTICIPANTS
 	}
 }
 
@@ -16,10 +16,10 @@ fn ring(rounds: u64) -> String {
 			{"id":"a","agent":"worker@1","why":"standard"},
 			{"id":"b","agent":"worker@1","why":"standard"}
 		],
-		"shape":{"ring":{"order":["a","b"],"rounds":rounds},"why":"standard"},
+
 		"threads":[
 			{"id":"link-ab","participants":["a","b"],"writers":["a","b"],"ask":[],"pass":[["a","b"]],"why":"standard"},
-			{"id":"link-ba","participants":["a","b"],"writers":["a","b"],"ask":[],"pass":[["b","a"]],"why":"standard"}
+			{"id":"link-ba","participants":["a","b"],"writers":["a","b"],"ask":[],"pass":[["b","a"]],"back":[{"pair":["b","a"],"rounds":rounds}],"why":"standard"}
 		],
 		"entry_points":["a"],"exit_points":["a"],"why_entry_exit":"standard"
 	})
@@ -32,10 +32,10 @@ fn looping(rounds: u64) -> String {
 			{"id":"a","agent":"worker@1","why":"standard"},
 			{"id":"b","agent":"worker@1","why":"standard"}
 		],
-		"shape":{"loop":{"body":{"chain":["a","b"],"why":"standard"},"rounds":rounds},"why":"standard"},
+
 		"threads":[
 			{"id":"link-ab","participants":["a","b"],"writers":["a","b"],"ask":[],"pass":[["a","b"]],"why":"standard"},
-			{"id":"link-ba","participants":["a","b"],"writers":["a","b"],"ask":[],"pass":[["b","a"]],"why":"standard"}
+			{"id":"link-ba","participants":["a","b"],"writers":["a","b"],"ask":[],"pass":[["b","a"]],"back":[{"pair":["b","a"],"rounds":rounds}],"why":"standard"}
 		],
 		"entry_points":["a"],"exit_points":["b"],"why_entry_exit":"standard"
 	})
@@ -48,7 +48,7 @@ fn link(writers: &[&str]) -> String {
 			{"id":"a","agent":"worker@1","why":"standard"},
 			{"id":"b","agent":"worker@1","why":"standard"}
 		],
-		"shape":{"chain":["a","b"],"why":"standard"},
+
 		"threads":[{
 			"id":"link-ab","participants":["a","b"],"writers":writers,
 			"ask":[],"pass":[["a","b"]],"why":"standard"
@@ -68,8 +68,8 @@ fn a_ring_or_loop_at_the_persons_cap_is_accepted() {
 #[test]
 fn rounds_above_the_persons_cap_are_refused_with_the_rule() {
 	for (document, path) in [
-		(ring(4), "/shape/ring/rounds"),
-		(looping(4), "/shape/loop/rounds"),
+		(ring(4), "/threads/1/back/0/rounds"),
+		(looping(4), "/threads/1/back/0/rounds"),
 	] {
 		let errors = parse(&document, &cap(3)).expect_err("rounds above the cap must be refused");
 		assert!(
@@ -87,8 +87,9 @@ fn rounds_above_the_persons_cap_are_refused_with_the_rule() {
 
 #[test]
 fn the_default_cap_is_thirty_two_rounds() {
-	parse(&ring(32), &STAGE_THREE).expect("the default cap allows 32 rounds");
-	let errors = parse(&ring(33), &STAGE_THREE).expect_err("the default cap refuses 33 rounds");
+	parse(&ring(32), &ALL_PARTICIPANTS).expect("the default cap allows 32 rounds");
+	let errors =
+		parse(&ring(33), &ALL_PARTICIPANTS).expect_err("the default cap refuses 33 rounds");
 	assert!(
 		errors
 			.iter()
@@ -100,7 +101,7 @@ fn the_default_cap_is_thirty_two_rounds() {
 #[test]
 fn a_writer_must_be_a_declared_participant_of_the_thread() {
 	let errors =
-		parse(&link(&["a", "ghost"]), &STAGE_THREE).expect_err("an unknown writer is refused");
+		parse(&link(&["a", "ghost"]), &ALL_PARTICIPANTS).expect_err("an unknown writer is refused");
 	assert!(
 		errors.iter().any(|error| {
 			error.code == "unknown_participant" && error.path == "/threads/0/writers/1"
@@ -108,7 +109,7 @@ fn a_writer_must_be_a_declared_participant_of_the_thread() {
 		"{errors:#?}"
 	);
 	let outside =
-		parse(&link(&["a", "c"]), &STAGE_THREE).expect_err("a non-member writer is refused");
+		parse(&link(&["a", "c"]), &ALL_PARTICIPANTS).expect_err("a non-member writer is refused");
 	assert!(
 		outside.iter().any(|error| {
 			error.code == "outside_thread" && error.path == "/threads/0/writers/1"
@@ -119,9 +120,7 @@ fn a_writer_must_be_a_declared_participant_of_the_thread() {
 
 #[test]
 fn widened_writers_compare_against_the_saved_document() {
-	// A shape expands a Thread's writers from its members, so a change is
-	// measured on the Threads the two documents name.
-	let saved = parse(&link(&["a", "b"]), &STAGE_THREE).unwrap();
+	let saved = parse(&link(&["a", "b"]), &ALL_PARTICIPANTS).unwrap();
 	let kept = saved.clone();
 	let mut narrower = saved.clone();
 	narrower.threads[0].writers = vec!["a".into()];
@@ -137,6 +136,7 @@ fn widened_writers_compare_against_the_saved_document() {
 		writers: vec!["b".into()],
 		ask: vec![],
 		pass: vec![],
+		back: vec![],
 		wake: None,
 		why: "standard".into(),
 	});

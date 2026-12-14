@@ -193,6 +193,7 @@ pub(crate) mod core_records;
 pub(crate) mod worker;
 
 pub(crate) mod egress;
+mod egress_credentials;
 pub(crate) mod live_previews;
 pub(crate) mod previews;
 

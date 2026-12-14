@@ -48,3 +48,12 @@ pub(crate) struct AdministrationQuery {
 	#[validate(range(min = 1, max = 100))]
 	pub(crate) limit: usize,
 }
+
+/// A Deployment Administrator's Recall of one Playbook package version
+/// (contract section 8). The reason is 1 to 500 characters.
+#[derive(Deserialize, Serialize, JsonSchema, Validate)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RecallInput {
+	#[validate(length(min = 1, max = 500))]
+	pub(crate) reason: String,
+}

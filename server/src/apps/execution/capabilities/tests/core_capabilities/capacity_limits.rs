@@ -8,7 +8,7 @@ async fn only_deployment_administrators_set_tenant_storage_and_a_write_over_it_n
 	#[future] capability_fixture: CoreFixture,
 ) {
 	let c = Box::pin(capability_fixture).await;
-	let admin = c.f.config.api_token.clone();
+	let admin = common::administrator_token(&c.f.store.pool).await;
 
 	// Unset means no limit, and a Subject can neither read nor set one.
 	let (status, body) =

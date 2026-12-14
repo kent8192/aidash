@@ -117,7 +117,7 @@ pub async fn approve_reviewed_with_satisfied(
 			return Err(Error::Invalid("CATALOG_APPROVAL_DUPLICATE".into()));
 		}
 		let entry = scope.definition(&approval.entry).await?;
-		if approval.enabled && entry.kind == "topology" && !scope.direct_person() {
+		if approval.enabled && entry.kind == "playbook" && !scope.direct_person() {
 			return Err(Error::Forbidden);
 		}
 		// A reviewed Marketplace activation can apply its selected carry options
