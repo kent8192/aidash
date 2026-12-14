@@ -919,6 +919,14 @@ pub(super) async fn pinned_placement(
 	tx: &mut dyn TransactionExecutor,
 	pod: &TaskPod,
 ) -> Result<TaskPlacement> {
+	Ok(pinned_layer(tx, pod).await?.1)
+}
+
+/// The Pod's Layer and the placement pinned to that incarnation.
+pub(super) async fn pinned_layer(
+	tx: &mut dyn TransactionExecutor,
+	pod: &TaskPod,
+) -> Result<(TaskLayer, TaskPlacement)> {
 	let layer = TaskLayer::objects()
 		.filter(TaskLayer::field_id().eq(pod.layer_id.ok_or(Error::Forbidden)?))
 		.all_with_executor(tx)
@@ -933,7 +941,8 @@ pub(super) async fn pinned_placement(
 		.map_err(DbError::from)?
 		.pop()
 		.ok_or(Error::Forbidden)?;
-	to_binding(pod, &layer, version)
+	let binding = to_binding(pod, &layer, version)?;
+	Ok((layer, binding))
 }
 
 pub(crate) async fn existing(

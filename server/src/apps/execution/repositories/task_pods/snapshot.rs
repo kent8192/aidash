@@ -1,8 +1,11 @@
-//! A read-only view of a live or stopped Task's upper, read from the archive
-//! the Runner streams in its checkpoint answer (#1731).
+//! A read-only view of a Task's upper: the archive the Runner streams in its
+//! checkpoint answer while the Layer holds its volume, else the saved copy of
+//! that archive in the blob store (#1731, ADR 0180).
 use super::*;
+use crate::apps::execution::models::task_pods::LayerCheckpoint;
 use aidash_application::ports::blob_store::BlobStore;
 use aidash_domain::capabilities::Digest;
+use aidash_domain::scratch::lifecycle::CheckpointState;
 use aidash_integrations::runner::RunnerHttp;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
@@ -21,12 +24,24 @@ pub(super) enum Entry {
 }
 
 pub(super) struct Snapshot {
-	pub runner: RunnerHttp,
+	source: Source,
 	pub binding: TaskPlacement,
 	pub id: Uuid,
-	/// The archive the Runner streamed, read once: its length and a
-	/// temporary file holding it.
+	/// The archive, read once: its length and a temporary file holding it.
 	archive: tokio::sync::OnceCell<(u64, std::fs::File)>,
+}
+
+/// Where a Snapshot reads the Layer's upper.
+enum Source {
+	/// The Runner streams it from the Layer's volume.
+	Runner(RunnerHttp),
+	/// The volume is gone (a Stow or a Release): the saved copy, the same
+	/// archive the Runner streamed when the copy was taken.
+	Stored {
+		blobs: std::sync::Arc<dyn BlobStore>,
+		tenant: String,
+		digest: Digest,
+	},
 }
 
 /// Keeps the Runner's error typed so a caller can tell a Runner-side failure from a database one.
@@ -44,13 +59,81 @@ pub(super) struct Member {
 }
 
 impl Snapshot {
-	pub fn new(runner: RunnerHttp, binding: TaskPlacement, id: Uuid) -> Self {
+	fn with(source: Source, binding: TaskPlacement) -> Self {
 		Self {
-			runner,
+			source,
 			binding,
-			id,
+			id: Uuid::new_v4(),
 			archive: tokio::sync::OnceCell::new(),
 		}
+	}
+
+	/// The upper on a volume the caller has placed, through the Runner.
+	pub fn from_volume(runner: RunnerHttp, binding: TaskPlacement) -> Self {
+		Self::with(Source::Runner(runner), binding)
+	}
+
+	/// The Layer's upper wherever it lives: its volume, through the Runner,
+	/// while the Layer holds one; else its saved copy. `None` when it has
+	/// neither: the Layer was Stowed without a copy (its Pod never started,
+	/// or its lost volume left none, which the Task was told) or discarded,
+	/// so its next incarnation starts fresh from its lowers and patch. A
+	/// recorded copy whose object is gone fails the read instead.
+	pub async fn of_layer(
+		store: &Store,
+		tx: &mut dyn TransactionExecutor,
+		pod: &TaskPod,
+	) -> Result<Option<Self>> {
+		let (layer, binding) = super::pinned_layer(tx, pod).await?;
+		if layer.has_volume {
+			return Ok(Some(Self::from_volume(
+				crate::bootstrap::operation_runner(store)?,
+				binding,
+			)));
+		}
+		Self::copy_of(store, tx, &layer, binding).await
+	}
+
+	/// The saved copy of a Layer without a volume; `None` while it holds
+	/// one, has no copy, or was discarded.
+	pub async fn of_copy(
+		store: &Store,
+		tx: &mut dyn TransactionExecutor,
+		pod: &TaskPod,
+	) -> Result<Option<Self>> {
+		let (layer, binding) = super::pinned_layer(tx, pod).await?;
+		if layer.has_volume {
+			return Ok(None);
+		}
+		Self::copy_of(store, tx, &layer, binding).await
+	}
+
+	async fn copy_of(
+		store: &Store,
+		tx: &mut dyn TransactionExecutor,
+		layer: &TaskLayer,
+		binding: TaskPlacement,
+	) -> Result<Option<Self>> {
+		if layer.discarded {
+			return Ok(None);
+		}
+		let Some(digest) = saved_copy(tx, layer).await? else {
+			return Ok(None);
+		};
+		Ok(Some(Self::with(
+			Source::Stored {
+				blobs: store.capabilities.blob_store().await?,
+				tenant: layer.tenant.clone(),
+				digest,
+			},
+			binding,
+		)))
+	}
+
+	/// Whether the read goes to the Runner, which checks the placement's
+	/// fence, rather than to a stored copy.
+	pub fn reads_volume(&self) -> bool {
+		matches!(self.source, Source::Runner(_))
 	}
 
 	pub async fn entries(&self) -> Result<BTreeMap<String, Entry>> {
@@ -74,13 +157,21 @@ impl Snapshot {
 	}
 
 	/// The Layer's upper as the Runner streams it in the checkpoint answer
-	/// (#1731): the Runner stages no copy, so the server reads the archive
-	/// once into a temporary file and reads members from there.
+	/// (#1731), or its saved copy: the Runner stages no copy, so the server
+	/// reads the archive once into a temporary file and reads members from
+	/// there.
 	async fn archive(&self) -> Result<&(u64, std::fs::File)> {
 		self.archive
 			.get_or_try_init(|| async {
-				let mut reader = self
-					.runner
+				let runner = match &self.source {
+					Source::Runner(runner) => runner,
+					Source::Stored {
+						blobs,
+						tenant,
+						digest,
+					} => return download_verified_blob(blobs.as_ref(), tenant, *digest).await,
+				};
+				let mut reader = runner
 					.snapshot_stream(&serde_json::json!({"stint_id": self.id}), &self.binding)
 					.await
 					.map_err(external)?;
@@ -102,6 +193,34 @@ impl Snapshot {
 		let (digest, file) = extract_tar_file(archive, offset, size)?;
 		Ok((digest, tokio::fs::File::from_std(file)))
 	}
+}
+
+/// The saved copy a Layer without a volume is read from: the copy its next
+/// placement restores, else its newest saved checkpoint (ADR 0180: Fold reads
+/// the saved checkpoint once the volume is deleted).
+pub(super) async fn saved_copy(
+	tx: &mut dyn TransactionExecutor,
+	layer: &TaskLayer,
+) -> Result<Option<Digest>> {
+	let digest = match &layer.restore {
+		Some(digest) => Some(digest.clone()),
+		None => LayerCheckpoint::objects()
+			.filter(LayerCheckpoint::field_layer_id().eq(layer.id))
+			.filter(LayerCheckpoint::field_state().eq(CheckpointState::Saved.as_str().to_owned()))
+			.all_with_executor(tx)
+			.await
+			.map_err(DbError::from)?
+			.into_iter()
+			.filter(|c| c.digest.is_some())
+			.max_by_key(|c| c.position)
+			.and_then(|c| c.digest),
+	};
+	digest
+		.map(|d| {
+			d.parse()
+				.map_err(|_| Error::Invalid("invalid Task Layer copy digest".into()))
+		})
+		.transpose()
 }
 
 /// Stream a blob from the durable store and verify its SHA-256 digest without

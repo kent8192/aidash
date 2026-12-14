@@ -1050,10 +1050,41 @@ async fn pod_row(tx: &mut crate::database::native::Transaction, id: Uuid) -> Tas
 		.unwrap()
 }
 
+/// A ustar archive of `files` (paths as the Runner names them, such as
+/// `work/notes.txt`), as the Runner streams a Layer's upper.
+fn tar(files: &[(&str, &[u8])]) -> Vec<u8> {
+	let mut out = Vec::new();
+	for (path, data) in files {
+		let mut header = [0u8; 512];
+		header[..path.len()].copy_from_slice(path.as_bytes());
+		header[100..108].copy_from_slice(b"0000644\0");
+		header[108..116].copy_from_slice(b"0000000\0");
+		header[116..124].copy_from_slice(b"0000000\0");
+		header[124..136].copy_from_slice(format!("{:011o}\0", data.len()).as_bytes());
+		header[136..148].copy_from_slice(b"00000000000\0");
+		header[148..156].fill(b' ');
+		header[156] = b'0';
+		header[257..263].copy_from_slice(b"ustar\0");
+		header[263..265].copy_from_slice(b"00");
+		let sum: u32 = header.iter().map(|b| u32::from(*b)).sum();
+		header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+		out.extend_from_slice(&header);
+		out.extend_from_slice(data);
+		out.resize(out.len().next_multiple_of(512), 0);
+	}
+	out.resize(out.len() + 1024, 0);
+	out
+}
+
 /// Stow `layer` as the outbox and the Runner would: `Wait` drains an Active
-/// Layer's Pod, the Pod stops, the copy is saved and the volume goes. The
-/// Layer ends Stowed.
-async fn stow(tx: &mut crate::database::native::Transaction, layer: Uuid) {
+/// Layer's Pod, the Pod stops, the copy of its upper (`files`) is saved in
+/// the blob store and the volume goes. The Layer ends Stowed.
+async fn stow(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	layer: Uuid,
+	files: &[(&str, &[u8])],
+) {
 	use aidash_domain::scratch::lifecycle::Command;
 	let now = Utc::now();
 	let mut rows = lifecycle::load(tx, layer).await.unwrap().unwrap();
@@ -1100,12 +1131,23 @@ async fn stow(tx: &mut crate::database::native::Transaction, layer: Uuid) {
 			_ => None,
 		})
 		.expect("the Stow copy is taken once no sandbox writes");
+	let copy = store
+		.capabilities
+		.blob_store()
+		.await
+		.unwrap()
+		.put_stream(
+			&rows.layer.tenant,
+			Box::pin(std::io::Cursor::new(tar(files))),
+		)
+		.await
+		.unwrap();
 	let uploaded = observe(
 		Some(gone.step.slot.layer.task_generation),
 		ObservationKind::SnapshotUploaded {
 			checkpoint,
-			digest: Digest::from_bytes([7; 32]).to_string(),
-			bytes: 10,
+			digest: copy.digest.to_string(),
+			bytes: copy.size,
 		},
 	);
 	let mut step = lifecycle::apply(tx, layer, &uploaded, now)
@@ -1353,7 +1395,7 @@ async fn released_layer_placement_uses_reservation_and_drains_spare_pool_pod(
 		&pod_report(&first, first.fence.pod_generation.get(), started(true)),
 	)
 	.await;
-	stow(&mut tx, first.layer_id).await;
+	stow(&store, &mut tx, first.layer_id, &[]).await;
 
 	let now = Utc::now();
 	let spare = TaskPod::build()

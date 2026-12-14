@@ -495,10 +495,19 @@ pub(crate) async fn complete(
 		.await
 		.map_err(DbError::from)?
 		.pop();
+	let had_pod = pod.is_some();
+	// The upper is read where it lives: the volume, or the saved copy of a
+	// Task that ends Stowed (R4-Q2: Fold reads the saved copy). A Pod row
+	// with neither is a fresh start (Stowed without a copy): nothing was kept
+	// above the Layer's lowers and patch, as for a Layer without a Pod.
+	let snapshot = match &pod {
+		Some(pod) => Snapshot::of_layer(store, &mut **tx, pod).await?,
+		None => None,
+	};
 	let released_with_patch = layer
 		.as_ref()
 		.is_some_and(|l| !l.has_volume && l.patch_version_id.is_some());
-	if pod.is_none() && waiting.is_empty() && !released_with_patch {
+	if snapshot.is_none() && waiting.is_empty() && !released_with_patch {
 		return Ok(());
 	}
 	if layer.is_none() {
@@ -517,17 +526,9 @@ pub(crate) async fn complete(
 		layer = Some(lifecycle::insert_without_volume(tx, logical).await?);
 	}
 	let mut layer = layer.ok_or(Error::Forbidden)?;
-	let snapshot = if let Some(pod) = pod {
-		let binding = pinned_placement(&mut **tx, &pod).await?;
-		lock_generation(&mut **tx, &tenant, binding.fence).await?;
-		Some(Snapshot::new(
-			crate::bootstrap::operation_runner(store)?,
-			binding,
-			Uuid::new_v4(),
-		))
-	} else {
-		None
-	};
+	if let Some(snapshot) = snapshot.as_ref().filter(|s| s.reads_volume()) {
+		lock_generation(&mut **tx, &tenant, snapshot.binding.fence).await?;
+	}
 	async {
 		let lower = stint::version(tx, layer.base_version_id).await?;
 		let ancestor =
@@ -577,10 +578,8 @@ pub(crate) async fn complete(
 		)
 		.await?;
 		final_children::retain(final_children, store, tx, &mut layer, &accepted).await?;
-		if snapshot.is_none()
-			&& layer.retained_version_id.is_none()
-			&& layer.result_version_id.is_none()
-		{
+		// A Layer row a Pod row still names stays; the machines release it.
+		if !had_pod && layer.retained_version_id.is_none() && layer.result_version_id.is_none() {
 			TaskLayer::objects()
 				.delete_with_executor(&mut **tx, layer.id)
 				.await
@@ -812,10 +811,23 @@ async fn snapshot_of(
 			.await
 			.map_err(DbError::from)?
 			.pop()
-			.filter(|layer| layer.has_volume && !layer.discarded)
+			.filter(|layer| !layer.discarded)
 	} else {
 		None
 	};
+	// The upper is read where it lives: the volume, or, for a Layer that
+	// was never folded, the saved copy a Stow left. A folded one answers
+	// from its result below.
+	let readable = match &source_layer {
+		Some(layer) if layer.has_volume => true,
+		Some(layer) if layer.result_version_id.is_none() && layer.retained_version_id.is_none() => {
+			super::snapshot::saved_copy(&mut **tx, layer)
+				.await?
+				.is_some()
+		}
+		_ => false,
+	};
+	let source_layer = source_layer.filter(|_| readable);
 	let Some((pod, source_layer)) = pod.zip(source_layer) else {
 		// A released Layer (#1384 decision 6) is read from its stored tree.
 		if let Some(layer) = TaskLayer::objects()
@@ -889,14 +901,13 @@ async fn capture_layer(
 	tenant: &str,
 	pod: &TaskPod,
 ) -> Result<(Files, SpaceBaseVersion)> {
-	let binding = pinned_placement(&mut **tx, pod).await?;
-	let snapshot = Snapshot::new(
-		crate::bootstrap::operation_runner(store)?,
-		binding,
-		Uuid::new_v4(),
-	);
+	let snapshot = Snapshot::of_layer(store, &mut **tx, pod)
+		.await?
+		.ok_or_else(|| Error::NotFound("Task Layer volume or saved copy".into()))?;
 	let (work, inherited) = capture_parent(store, tx, tenant, &snapshot).await?;
-	lock_generation(&mut **tx, tenant, snapshot.binding.fence).await?;
+	if snapshot.reads_volume() {
+		lock_generation(&mut **tx, tenant, snapshot.binding.fence).await?;
+	}
 	Ok((work, inherited))
 }
 

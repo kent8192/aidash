@@ -231,7 +231,7 @@ impl Rig {
 	async fn finish_stow(&self, task: Uuid) {
 		let layer = self.layer(task).await.id;
 		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
-		stow(&mut tx, layer).await;
+		stow(&self.store, &mut tx, layer, &[]).await;
 		tx.commit().await.unwrap();
 	}
 

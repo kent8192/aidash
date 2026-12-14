@@ -401,7 +401,20 @@ pub(super) async fn system_changes_in(
 	task: Uuid,
 ) -> Result<Vec<SystemChange>> {
 	// The volume is read wherever the Layer holds it, live or not; a Layer
-	// without one answers from what it inherited.
+	// without one answers from its saved copy, else from what it inherited.
+	let pod = TaskPod::objects()
+		.filter(TaskPod::field_scratch_space_id().eq(space))
+		.filter(TaskPod::field_task_id().eq(Some(task)))
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(DbError::from)?
+		.pop()
+		.filter(|pod| pod.layer_id.is_some());
+	if let Some(pod) = pod
+		&& let Some(copy) = super::snapshot::Snapshot::of_copy(store, &mut **tx, &pod).await?
+	{
+		return system_changes_of(&copy).await;
+	}
 	let binding = match super::volume_placement(&mut **tx, space, task).await {
 		Err(Error::NotFound(_)) => {
 			if let Some(layer) = TaskLayer::objects()
@@ -450,11 +463,12 @@ pub(super) async fn system_changes_in(
 		}
 		result => result?,
 	};
-	let snapshot = super::snapshot::Snapshot::new(
-		crate::bootstrap::operation_runner(store)?,
-		binding,
-		Uuid::new_v4(),
-	);
+	let snapshot =
+		super::snapshot::Snapshot::from_volume(crate::bootstrap::operation_runner(store)?, binding);
+	system_changes_of(&snapshot).await
+}
+
+async fn system_changes_of(snapshot: &super::snapshot::Snapshot) -> Result<Vec<SystemChange>> {
 	let entries = snapshot.entries().await?;
 	Ok(entries
 		.into_iter()

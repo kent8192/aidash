@@ -238,6 +238,8 @@ async fn parent_completion_consumes_children_in_completion_order_and_keeps_confl
 	}
 	tx.commit().await.unwrap();
 	assert_eq!(f.complete(f.parent.id).await, message);
+	// The Task end reaches the Layer, which is then Released and can be cleared.
+	events::deliver(&f.store).await.unwrap();
 	let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
 	inspection::purge(&mut tx, f.thread.scratch_space_id, f.parent.id, false)
 		.await

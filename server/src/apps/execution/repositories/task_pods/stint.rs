@@ -513,10 +513,15 @@ pub(super) async fn start_task(
 		Vec::new()
 	};
 	if layer.last_stint_id != Some(stint) && (current.id != previous || !waiting.is_empty()) {
+		// A kept upper (the volume or its saved copy) takes a patch over it;
+		// a fresh start mounts only the lowers and the whole patch.
+		let mut kept_upper = false;
 		let read = if let Some(live_pod) = &pod {
-			let binding = pinned_placement(&mut *tx, live_pod).await?;
-			let runner = crate::bootstrap::operation_runner(store)?;
-			if !matches!(live_pod.state.as_str(), "stopped" | "lost") {
+			// A Layer without a volume (Stowed, or Recovering from a saved
+			// copy) has no Pod to quiesce; it is read from its copy below.
+			if layer.has_volume && !matches!(live_pod.state.as_str(), "stopped" | "lost") {
+				let binding = pinned_placement(&mut *tx, live_pod).await?;
+				let runner = crate::bootstrap::operation_runner(store)?;
 				match runner.quiesce_layer(&binding).await {
 					Ok(true) => {
 						// The Runner stopped the idle Pod: a report like any
@@ -537,8 +542,10 @@ pub(super) async fn start_task(
 					}
 				}
 			}
-			if notices.is_empty() {
-				let snapshot = Snapshot::new(runner, binding, Uuid::new_v4());
+			if !notices.is_empty() {
+				None
+			} else if let Some(snapshot) = Snapshot::of_layer(store, &mut *tx, live_pod).await? {
+				kept_upper = true;
 				let pending_patch = fold::uninstalled_patch(&layer)?;
 				let read =
 					fold::effective_work(store, &mut tx, tenant, &snapshot, pending_patch.as_ref())
@@ -552,12 +559,12 @@ pub(super) async fn start_task(
 					Err(error) => return Err(error),
 				}
 			} else {
-				None
+				// Stowed without a copy: the next incarnation starts fresh
+				// from the lowers and the patch, as a Layer without a Pod.
+				Some(unkept_work(store, &mut tx, tenant, &layer).await?)
 			}
 		} else {
-			let base_row = version(&mut tx, layer.base_version_id).await?;
-			let base_work = files(store, tenant, &base_row).await?;
-			Some(fold::recovered_work(store, &mut tx, tenant, &layer, &base_work).await?)
+			Some(unkept_work(store, &mut tx, tenant, &layer).await?)
 		};
 		if let Some((observed, special)) = read {
 			let old = files(store, tenant, &version(&mut tx, previous).await?).await?;
@@ -615,9 +622,10 @@ pub(super) async fn start_task(
 					.await?
 					.notices,
 			);
-			if pod.is_some() {
+			if kept_upper {
 				// The Pod is stopped here: a live one was quiesced above or
-				// pinned the Layer. Its next incarnation mounts the new lowers.
+				// pinned the Layer. Its next incarnation mounts the new lowers
+				// over the upper its volume or saved copy keeps.
 				let mut projected = next_lower;
 				for (p, d) in diff(&lower, &observed) {
 					if let Some(d) = d {
@@ -651,6 +659,19 @@ pub(super) async fn start_task(
 	bases::collect_versions(&mut *tx, space).await?;
 	tx.commit().await?;
 	Ok(notices)
+}
+
+/// The work of a Layer whose upper was not kept (no Pod, or Stowed without a
+/// copy): its lowers with its patch applied.
+async fn unkept_work(
+	store: &Store,
+	tx: &mut Transaction,
+	tenant: &str,
+	layer: &TaskLayer,
+) -> Result<(Files, BTreeSet<String>)> {
+	let base_row = version(tx, layer.base_version_id).await?;
+	let base_work = files(store, tenant, &base_row).await?;
+	fold::recovered_work(store, tx, tenant, layer, &base_work).await
 }
 
 fn notices(layer: &TaskLayer) -> Result<Vec<String>> {

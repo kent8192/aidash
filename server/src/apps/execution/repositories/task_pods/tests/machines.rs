@@ -302,14 +302,22 @@ async fn task_end_drains_the_pod_at_its_stop_time_and_every_step_round_trips(
 	);
 	let stop_at = now + chrono::Duration::hours(1);
 	rig.step(layer, Event::TaskEnded { stop_at }, now).await;
-	let before = rig
-		.step(layer, Event::Tick, now + chrono::Duration::minutes(59))
+	// The Runner keeps reporting the running Pod, which renews its lease.
+	let later = now + chrono::Duration::minutes(59);
+	rig.step(layer, observed(&placed, started("claim-1"), later), later)
 		.await;
+	let before = rig.step(layer, Event::Tick, later).await;
 	assert_eq!(
 		before.step.slot.pod.as_ref().unwrap().state,
 		PodState::Running,
 		"a Live preview keeps the Pod until the stop time (ADR 0181)"
 	);
+	rig.step(
+		layer,
+		observed(&placed, started("claim-1"), stop_at),
+		stop_at,
+	)
+	.await;
 	let at = rig.step(layer, Event::Tick, stop_at).await;
 	assert_eq!(at.step.slot.pod.as_ref().unwrap().state, PodState::Draining);
 	assert!(
@@ -882,4 +890,42 @@ async fn a_thread_wipe_waits_for_a_saving_volume_and_a_stowed_copy(
 	*reply.lock().unwrap() = json!({"wiped": false, "volume": "absent"});
 	let error = wipe().await;
 	assert!(error.contains("stored copy"), "{error}");
+}
+
+/// Only the Layer of an ended Task that could not be saved is discardable: a
+/// running Task's Recovering Layer or a waiting Task's Unsaved one is not, so
+/// the discard API and the list of Layers to decide on share one gate.
+#[rstest::rstest]
+#[tokio::test]
+async fn only_an_ended_tasks_unsaved_layer_is_discardable(#[future] database: DatabaseFixture) {
+	use crate::apps::execution::repositories::task_pods::unsaved::discardable;
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	let task = rig.task().await;
+	let (layer, _) = rig.place(task).await;
+	let row = rig.rows(layer).await.layer;
+	let gate = |state: LayerState, ended: bool, discarded: bool| {
+		let mut layer = row.clone();
+		layer.state = state.as_str().to_owned();
+		layer.task_ended = ended;
+		layer.discarded = discarded;
+		discardable(&layer)
+	};
+	for state in [LayerState::Unsaved, LayerState::Recovering] {
+		assert!(
+			!gate(state, false, false),
+			"{state:?} of a Task that has not ended"
+		);
+		assert!(gate(state, true, false), "{state:?} of an ended Task");
+		assert!(!gate(state, true, true), "{state:?} already discarded");
+	}
+	for state in [
+		LayerState::Active,
+		LayerState::Saving,
+		LayerState::Stowed,
+		LayerState::Releasing,
+		LayerState::Released,
+	] {
+		assert!(!gate(state, true, false), "{state:?}");
+	}
 }

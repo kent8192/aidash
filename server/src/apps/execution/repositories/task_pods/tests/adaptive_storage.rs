@@ -99,6 +99,14 @@ async fn start(
 		&super::pod_report(&placed, generation, super::started(true)),
 	)
 	.await;
+	// The Runner's poll renews the 30-second lease while the Pod runs; hold
+	// it for the length of the test instead.
+	let mut pod = super::pod_row(&mut tx, placed.fence.pod_id).await;
+	pod.lease_expires_at = Some(Utc::now() + chrono::Duration::hours(1));
+	TaskPod::objects()
+		.save_with_executor(&mut *tx, &pod)
+		.await
+		.unwrap();
 	tx.commit().await.unwrap();
 	(space, task.id, placed)
 }
@@ -159,8 +167,10 @@ async fn small_start_reserves_once_and_waits_for_the_mount_before_resuming(
 		tx.commit().await.unwrap();
 		layer
 	};
-	let now = Utc::now().timestamp();
+	// A reading counts only while it is at most 30 seconds old when the poll
+	// reads it, so each one is `age` seconds old now, not at the test start.
 	let report = |age: i64, requested: u64, provisioned: u64, capacity: u64| {
+		let now = Utc::now().timestamp();
 		*runner.layers.lock().unwrap() = vec![json!({
 			"pod_id":placed.fence.pod_id,"generation":placed.fence.pod_generation,
 			"layer_id":placed.layer_id,"claim_uid":"same-claim","pool_id":"same-pool",

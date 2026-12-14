@@ -2,9 +2,11 @@
 //! quiesced, which ends its incarnation like any `pod_gone`, and the Layer is
 //! then read from its volume. A Runner refusal pins the Task to its previous
 //! Space Base, and the next Stint retries. The Runner never adopts a
-//! placement, so nothing here depends on a lapsed lease.
+//! placement, so nothing here depends on a lapsed lease. A Stowed Layer has
+//! no volume: its Rebase and its Fold read the saved copy.
 use super::{final_completion::running, *};
 use aidash_application::tenancy::TenancyScope;
+use aidash_domain::deliverable::Completion;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -16,6 +18,8 @@ enum Behavior {
 	Answers,
 	/// Refuses every layer route as `stale_generation`.
 	Refuses,
+	/// Answers every layer route `layer_gone`: the volume does not exist.
+	Gone,
 }
 
 /// One `(route, pod_generation, task_generation)` per request, in order.
@@ -66,6 +70,13 @@ async fn runner(behavior: Arc<Mutex<Behavior>>) -> (String, Calls) {
 						409,
 						"application/json",
 						json!({"code":"stale_generation","message":"Task Pod placement has changed"})
+							.to_string()
+							.into_bytes(),
+					),
+					(Behavior::Gone, _) => (
+						409,
+						"application/json",
+						json!({"code":"layer_gone","message":"Task Layer volume no longer exists"})
 							.to_string()
 							.into_bytes(),
 					),
@@ -258,6 +269,78 @@ impl Rig {
 			.await
 			.unwrap()
 	}
+
+	/// The Pod never started and its placement is given up: the Layer is
+	/// stowed, the Pod stops, and the volume no sandbox reported is deleted
+	/// without a copy.
+	async fn retire(&self, placed: &TaskPlacement) {
+		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
+		retire_provisioning(&mut tx, self.space, self.task)
+			.await
+			.unwrap();
+		let generation = placed.fence.pod_generation.get();
+		ingest(
+			&mut tx,
+			placed,
+			&pod_report(placed, generation, gone(PodEndReason::Stopped)),
+		)
+		.await;
+		let rows = lifecycle::load(&mut tx, placed.layer_id)
+			.await
+			.unwrap()
+			.unwrap();
+		let deleted = Event::Observed(aidash_domain::scratch::lifecycle::Observation {
+			pod_id: None,
+			task_layer_id: Some(placed.layer_id),
+			pod_generation: None,
+			task_generation: std::num::NonZeroU64::new(rows.layer.task_generation as u64),
+			observed_at: Utc::now(),
+			kind: aidash_domain::scratch::lifecycle::ObservationKind::VolumeGone {
+				claim_uid: None,
+			},
+		});
+		lifecycle::apply(&mut tx, placed.layer_id, &deleted, Utc::now())
+			.await
+			.unwrap()
+			.unwrap();
+		tx.commit().await.unwrap();
+	}
+
+	/// A Stow under storage pressure: the Pod stops, its upper (`files`) is
+	/// saved and the volume goes.
+	async fn stow(&self, files: &[(&str, &[u8])]) {
+		let layer = self.layer().await.id;
+		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
+		stow(&self.store, &mut tx, layer, files).await;
+		tx.commit().await.unwrap();
+	}
+
+	async fn complete(&self) {
+		let key = format!("complete-{}", self.task);
+		self.store
+			.complete_from_run(
+				&self.scope,
+				self.task,
+				"alice",
+				&key,
+				&Completion::new(self.task, &key, "done".into(), None),
+				Default::default(),
+				None,
+				&[],
+			)
+			.await
+			.unwrap();
+	}
+
+	async fn current_files(&self) -> fold::Files {
+		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
+		let row = base(&self.store, &mut tx, "acme", self.space)
+			.await
+			.unwrap();
+		fold::load_base(&self.store, "acme", &row.digest, row.manifest_bytes as u64)
+			.await
+			.unwrap()
+	}
 }
 
 #[rstest::rstest]
@@ -343,4 +426,97 @@ async fn a_runner_refusal_pins_the_stint_and_the_next_stint_retries(
 	let notices = rig.start(Uuid::new_v4()).await;
 	assert!(notices.is_empty(), "{notices:?}");
 	assert_ne!(rig.layer().await.base_version_id, before.base_version_id);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_stowed_layer_is_rebased_from_its_saved_copy(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let (url, calls) = runner(Arc::new(Mutex::new(Behavior::Gone))).await;
+	let rig = Rig::new(&db, &url).await;
+	let first = rig.place().await;
+	rig.run(&first).await;
+	rig.stow(&[("work/dir/file", b"written before the Stow")])
+		.await;
+	let before = rig.layer().await;
+	rig.advance_base(&first.base_manifest).await;
+
+	let notices = rig.start(Uuid::new_v4()).await;
+
+	// Only the saved copy holds the Task's `dir/file`, which another Task's
+	// Fold also wrote: the Rebase sees the conflict and keeps the Task pinned.
+	assert_eq!(notices.len(), 1, "{notices:?}");
+	assert!(
+		notices[0].starts_with(
+			"Task Layer remains pinned to its previous Space Base. Conflicts: dir/file"
+		),
+		"{notices:?}"
+	);
+	let layer = rig.layer().await;
+	assert_eq!(layer.state, "stowed");
+	assert_eq!(layer.base_version_id, before.base_version_id);
+	assert_eq!(layer.space_ancestor_id, before.space_ancestor_id);
+	// The volume is gone, so the Runner is never asked.
+	assert!(calls.lock().unwrap().is_empty());
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_task_that_ends_stowed_folds_its_saved_copy(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let (url, calls) = runner(Arc::new(Mutex::new(Behavior::Gone))).await;
+	let rig = Rig::new(&db, &url).await;
+	let first = rig.place().await;
+	rig.run(&first).await;
+	let content: &[u8] = b"kept in the saved copy";
+	rig.stow(&[("work/shared/notes.txt", content)]).await;
+
+	rig.complete().await;
+
+	// The root Task's Fold read the saved copy: its file is in the Space Base.
+	let expected = Digest::from_bytes(sha2::Sha256::digest(content).into());
+	assert_eq!(
+		rig.current_files().await.get("shared/notes.txt"),
+		Some(&expected)
+	);
+	assert!(calls.lock().unwrap().is_empty());
+}
+
+/// A Layer whose Pod never started is Stowed without a copy: no Stint wrote
+/// to it, so its next incarnation starts fresh. Its Rebase and its Fold read
+/// the lowers and the patch, as for a Layer without a Pod, and never ask the
+/// Runner or pin the Task.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_layer_stowed_without_a_copy_rebases_and_folds_from_its_lowers(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let (url, calls) = runner(Arc::new(Mutex::new(Behavior::Gone))).await;
+	let rig = Rig::new(&db, &url).await;
+	let first = rig.place().await;
+	rig.retire(&first).await;
+	let before = rig.layer().await;
+	assert_eq!(
+		(
+			before.state.as_str(),
+			before.restore.as_deref(),
+			before.has_volume
+		),
+		("stowed", None, false)
+	);
+	rig.advance_base(&first.base_manifest).await;
+
+	let notices = rig.start(Uuid::new_v4()).await;
+
+	assert!(notices.is_empty(), "{notices:?}");
+	let layer = rig.layer().await;
+	assert_ne!(layer.base_version_id, before.base_version_id);
+	assert_ne!(layer.space_ancestor_id, before.space_ancestor_id);
+
+	// The Task ends while Stowed: the completion succeeds and leaves the
+	// Layer row its Pod row names to the machines.
+	rig.complete().await;
+	assert_eq!(rig.layer().await.id, before.id);
+	assert!(calls.lock().unwrap().is_empty());
 }
