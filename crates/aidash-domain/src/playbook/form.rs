@@ -43,15 +43,16 @@ fn describe(error: &ValidationError<'_>, out: &mut Vec<Violation>) {
 			));
 		}
 		ValidationErrorKind::AnyOf { context } | ValidationErrorKind::OneOfNotValid { context } => {
-			// Ignore alternative variants whose discriminating key is absent.
-			// Exactly one matching branch can explain the author's object.
+			// Ignore alternative variants whose discriminating key or kind tag
+			// does not match. Exactly one matching branch can explain the object.
+			let kind = error.instance_path.join("kind");
 			let mut matches = context.iter().filter(|branch| {
 				!branch.iter().any(|e| {
-					if e.instance_path != error.instance_path {
-						return false;
-					}
-					matches!(&e.kind, ValidationErrorKind::Required {property: Value::String(key)}
-					if !matches!(key.as_str(),"id"|"why"))
+					(e.instance_path == kind
+						&& matches!(e.kind, ValidationErrorKind::Constant { .. }))
+						|| (e.instance_path == error.instance_path
+							&& matches!(&e.kind, ValidationErrorKind::Required {property: Value::String(key)}
+							if !matches!(key.as_str(),"id"|"why")))
 				})
 			});
 			if let (Some(branch), None) = (matches.next(), matches.next()) {

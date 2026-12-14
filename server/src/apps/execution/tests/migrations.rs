@@ -307,6 +307,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0294_task_layer_captures"),
 	("execution", "0295_task_layer_captures_state"),
 	("execution", "0296_tenant_references"),
+	("execution", "0297_task_layer_storage"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -535,6 +536,7 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0294_task_layer_captures"),
 	("execution", "0295_task_layer_captures_state"),
 	("execution", "0296_tenant_references"),
+	("execution", "0297_task_layer_storage"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -763,6 +765,7 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0294_task_layer_captures"),
 	("execution", "0295_task_layer_captures_state"),
 	("execution", "0296_tenant_references"),
+	("execution", "0297_task_layer_storage"),
 ];
 
 /// Reversing the whole graph grows with the history; the bound only catches a
@@ -938,9 +941,9 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
-	assert_eq!(head("registry"), ["0125_playbook_definition_lock"]);
+	assert_eq!(head("registry"), ["0126_queue_wave_read"]);
 	assert_eq!(head("identity"), ["0180_cell_generation"]);
-	assert_eq!(head("execution"), ["0296_tenant_references"]);
+	assert_eq!(head("execution"), ["0297_task_layer_storage"]);
 	assert_eq!(
 		head("knowledge"),
 		["0073_merge_topology_and_memory_learning"]
@@ -2199,12 +2202,12 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0297_policy_probe")
+		.get_migration("execution", "0298_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
-		vec![("execution".to_owned(), "0296_tenant_references".to_owned())]
+		vec![("execution".to_owned(), "0297_task_layer_storage".to_owned())]
 	);
 	assert!(generated.operations.is_empty());
 }
@@ -2411,6 +2414,7 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0294_task_layer_captures"),
 			("execution", "0295_task_layer_captures_state"),
 			("execution", "0296_tenant_references"),
+			("execution", "0297_task_layer_storage"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -4474,6 +4478,7 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0294_task_layer_captures"),
 			("execution", "0295_task_layer_captures_state"),
 			("execution", "0296_tenant_references"),
+			("execution", "0297_task_layer_storage"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -7326,6 +7331,7 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0123_playbook_draft_tool"),
 	("registry", "0124_event_emit_tools"),
 	("registry", "0125_playbook_definition_lock"),
+	("registry", "0126_queue_wave_read"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
 	("execution", "0204_drive_copy_contract"),
@@ -7380,6 +7386,7 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0294_task_layer_captures"),
 	("execution", "0295_task_layer_captures_state"),
 	("execution", "0296_tenant_references"),
+	("execution", "0297_task_layer_storage"),
 ];
 
 struct SourceLifetimeMigration {
@@ -8031,6 +8038,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0294_task_layer_captures"),
 			("execution", "0295_task_layer_captures_state"),
 			("execution", "0296_tenant_references"),
+			("execution", "0297_task_layer_storage"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8258,6 +8266,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0294_task_layer_captures"),
 			("execution", "0295_task_layer_captures_state"),
 			("execution", "0296_tenant_references"),
+			("execution", "0297_task_layer_storage"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8493,6 +8502,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0294_task_layer_captures"),
 			("execution", "0295_task_layer_captures_state"),
 			("execution", "0296_tenant_references"),
+			("execution", "0297_task_layer_storage"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -9181,6 +9191,7 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
 			("execution", "0294_task_layer_captures"),
 			("execution", "0295_task_layer_captures_state"),
 			("execution", "0296_tenant_references"),
+			("execution", "0297_task_layer_storage"),
 		])
 		.await;
 	let surviving: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM channel_attachments ORDER BY id")
@@ -9328,6 +9339,7 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0294_task_layer_captures"),
 			("execution", "0295_task_layer_captures_state"),
 			("execution", "0296_tenant_references"),
+			("execution", "0297_task_layer_storage"),
 		])
 		.await;
 	let tenant = "area-sleep";
@@ -9457,6 +9469,7 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0294_task_layer_captures"),
 			("execution", "0295_task_layer_captures_state"),
 			("execution", "0296_tenant_references"),
+			("execution", "0297_task_layer_storage"),
 		])
 		.await;
 	let asleep: Vec<bool> =
@@ -9586,6 +9599,7 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0294_task_layer_captures"),
 			("execution", "0295_task_layer_captures_state"),
 			("execution", "0296_tenant_references"),
+			("execution", "0297_task_layer_storage"),
 		])
 		.await;
 	fixture.tenant_root("area-merge").await;
@@ -9827,6 +9841,7 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0294_task_layer_captures"),
 			("execution", "0295_task_layer_captures_state"),
 			("execution", "0296_tenant_references"),
+			("execution", "0297_task_layer_storage"),
 		])
 		.await;
 
@@ -9983,6 +9998,7 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0294_task_layer_captures"),
 			("execution", "0295_task_layer_captures_state"),
 			("execution", "0296_tenant_references"),
+			("execution", "0297_task_layer_storage"),
 		])
 		.await;
 	fixture.tenant_root("thread-policy").await;
@@ -10677,6 +10693,7 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0294_task_layer_captures"),
 			("execution", "0295_task_layer_captures_state"),
 			("execution", "0296_tenant_references"),
+			("execution", "0297_task_layer_storage"),
 		])
 		.await;
 	let tenant = "call-owner";
@@ -11286,6 +11303,7 @@ async fn saved_topologies_become_one_task_playbooks(#[future] fresh_database: Mi
 			("registry", "0123_playbook_draft_tool"),
 			("registry", "0124_event_emit_tools"),
 			("registry", "0125_playbook_definition_lock"),
+			("registry", "0126_queue_wave_read"),
 			("workspaces", "0097_playbooks"),
 			("workspaces", "0098_duty_playbook_halt"),
 			("workspaces", "0137_merge_webhook_secrets_and_findings"),
@@ -11527,6 +11545,7 @@ async fn playbook_tool_rollback_checks_registered_operations_as_a_scoped_role(
 		("playbook_search", "0121_playbook_tools"),
 		("playbook_draft", "0123_playbook_draft_tool"),
 		("event_emit", "0124_event_emit_tools"),
+		("queue_wave_read", "0126_queue_wave_read"),
 	] {
 		let entry = entries
 			.iter()
@@ -11565,6 +11584,236 @@ async fn playbook_tool_rollback_checks_registered_operations_as_a_scoped_role(
 		assert!(error.to_string().contains(name), "{error}");
 		tx.rollback().await.unwrap();
 	}
+}
+
+/// Adaptive Task Layer storage (#1578, ADR 0210) adds the seven nullable
+/// fields and query indexes on `execution_task_layers`, keeps pre-upgrade rows
+/// intact with `NULL` values for the new columns, matches the registered
+/// `TaskLayer` ORM model state, and reverses cleanly.
+#[rstest]
+#[tokio::test]
+async fn task_layer_storage_migration_preserves_rows_and_roundtrips_columns_and_indexes(
+	#[future] fresh_database: MigrationFixture,
+) {
+	const TABLE: &str = "execution_task_layers";
+	use reinhardt::db::migrations::ProjectState;
+
+	// Arrange: migrate just before 0297_task_layer_storage and seed an
+	// existing TaskLayer row without the new columns.
+	let fixture = fresh_database.await;
+	fixture
+		.migrate_excluding(&[("execution", "0297_task_layer_storage")])
+		.await;
+	let tenant = "layer-storage";
+	fixture.tenant_root(tenant).await;
+	let space = fixture.scratch_space(tenant).await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let base_id = Uuid::new_v4();
+	let legacy_layer_id = Uuid::new_v4();
+	let legacy_task_id = Uuid::new_v4();
+	let legacy_storage_bytes = 21_474_836_480_i64;
+	{
+		let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+			.await
+			.unwrap();
+		let base = Query::insert()
+			.into_table(Alias::new("execution_space_base_versions"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"scratch_space_id",
+					"digest",
+					"manifest_bytes",
+					"is_current",
+					"created_at",
+				]
+				.map(Alias::new),
+			)
+			.values_panic::<_, reinhardt::query::Value>([
+				base_id.into(),
+				tenant.into(),
+				space.into(),
+				format!("sha256:{}", "ab".repeat(32)).into(),
+				0_i64.into(),
+				true.into(),
+				chrono::Utc::now().into(),
+			])
+			.to_string(PostgresQueryBuilder);
+		let layer = Query::insert()
+			.into_table(Alias::new("execution_task_layers"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"scratch_space_id",
+					"task_id",
+					"task_generation",
+					"base_version_id",
+					"storage_bytes",
+					"last_active_at",
+				]
+				.map(Alias::new),
+			)
+			.values_panic::<_, reinhardt::query::Value>([
+				legacy_layer_id.into(),
+				tenant.into(),
+				space.into(),
+				legacy_task_id.into(),
+				1_i64.into(),
+				base_id.into(),
+				legacy_storage_bytes.into(),
+				chrono::Utc::now().into(),
+			])
+			.to_string(PostgresQueryBuilder);
+		for statement in [base, layer] {
+			sqlx::query(&statement).execute(&mut *tx).await.unwrap();
+		}
+		tx.commit().await.unwrap();
+	}
+
+	// Act: upgrade to head (applying 0297_task_layer_storage).
+	fixture.migrate().await;
+
+	// Assert: the migration-built logical state matches the registered TaskLayer
+	// ORM model schema, and query indexes exist for history_key and storage_pool.
+	let source = FilesystemSource::new(fixture.directory.path().join("migrations"));
+	let all_migrations = source.all_migrations().await.unwrap();
+	let logical = build_state_from_files(&source).await.unwrap();
+	let registered = ProjectState::from_global_registry();
+	let columns = |model: &reinhardt::db::migrations::ModelState| {
+		model
+			.fields
+			.iter()
+			.map(|(name, field)| {
+				(
+					name.clone(),
+					reinhardt::db::migrations::ColumnDefinition::from_field_state(name, field),
+				)
+			})
+			.collect::<BTreeMap<_, _>>()
+	};
+	assert_eq!(
+		columns(logical.find_model_by_table(TABLE).unwrap()),
+		columns(registered.find_model_by_table(TABLE).unwrap()),
+		"generated logical migration state must match the registered TaskLayer schema"
+	);
+	let index_query = Query::select()
+		.column("indexdef")
+		.from(("pg_catalog", "pg_indexes"))
+		.and_where(Expr::col("schemaname").eq("public"))
+		.and_where(Expr::col("tablename").eq(TABLE))
+		.to_string(PostgresQueryBuilder);
+	let indexes: Vec<String> = sqlx::query_scalar(&index_query)
+		.fetch_all(&pool)
+		.await
+		.unwrap();
+	assert!(
+		indexes
+			.iter()
+			.any(|def| def.contains("(history_key)") && !def.starts_with("CREATE UNIQUE")),
+		"expected non-unique query index on history_key: {indexes:?}"
+	);
+	assert!(
+		indexes
+			.iter()
+			.any(|def| def.contains("(storage_pool)") && !def.starts_with("CREATE UNIQUE")),
+		"expected non-unique query index on storage_pool: {indexes:?}"
+	);
+
+	let expected = [
+		"history_key",
+		"pending_bytes",
+		"restore_bytes",
+		"storage_ceiling_bytes",
+		"storage_history",
+		"storage_pool",
+		"storage_state",
+	];
+	// The old allocation must survive with all seven adaptive fields unset.
+	{
+		let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+			.await
+			.unwrap();
+		let mut legacy = Query::select();
+		legacy
+			.column("storage_bytes")
+			.from(TABLE)
+			.and_where(Expr::col("id").eq(Expr::value(legacy_layer_id)));
+		for field in expected {
+			legacy.and_where(Expr::col(field).is_null());
+		}
+		let kept: i64 = sqlx::query_scalar(&legacy.to_string(PostgresQueryBuilder))
+			.fetch_one(&mut *tx)
+			.await
+			.unwrap();
+		assert_eq!(kept, legacy_storage_bytes);
+		tx.rollback().await.unwrap();
+	}
+	// Act: roll back 0297_task_layer_storage and verify the new columns and
+	// indexes are removed without losing the pre-existing TaskLayer row, then
+	// reapply to confirm full round-trip idempotency.
+	let migration = source
+		.get_migration("execution", "0297_task_layer_storage")
+		.await
+		.unwrap();
+	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone())
+		.with_migration_history(all_migrations);
+	executor
+		.rollback_migrations(&[migration.clone()])
+		.await
+		.unwrap();
+
+	let column_query = Query::select()
+		.expr(Expr::col("column_name").cast_as(Alias::new("text")))
+		.from(("information_schema", "columns"))
+		.and_where(Expr::col("table_schema").eq("public"))
+		.and_where(Expr::col("table_name").eq(TABLE))
+		.and_where(Expr::col("column_name").is_in(expected))
+		.order_by("column_name", reinhardt::query::Order::Asc)
+		.to_string(PostgresQueryBuilder);
+	let remaining_columns: Vec<String> = sqlx::query_scalar(&column_query)
+		.fetch_all(&pool)
+		.await
+		.unwrap();
+	assert!(
+		remaining_columns.is_empty(),
+		"rollback must drop all seven columns: {remaining_columns:?}"
+	);
+	let remaining_indexes: Vec<String> = sqlx::query_scalar(&index_query)
+		.fetch_all(&pool)
+		.await
+		.unwrap();
+	assert!(
+		remaining_indexes
+			.iter()
+			.all(|definition| !definition.contains("history_key")
+				&& !definition.contains("storage_pool")),
+		"rollback must drop storage_pool and history_key indexes: {remaining_indexes:?}"
+	);
+	{
+		let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+			.await
+			.unwrap();
+		let lookup = Query::select()
+			.column("storage_bytes")
+			.from(TABLE)
+			.and_where(Expr::col("id").eq(Expr::value(legacy_layer_id)))
+			.to_string(PostgresQueryBuilder);
+		let kept_bytes: i64 = sqlx::query_scalar(&lookup)
+			.fetch_one(&mut *tx)
+			.await
+			.unwrap();
+		assert_eq!(kept_bytes, legacy_storage_bytes);
+		tx.rollback().await.unwrap();
+	}
+
+	executor.apply_migrations(&[migration]).await.unwrap();
+	let restored_columns: Vec<String> = sqlx::query_scalar(&column_query)
+		.fetch_all(&pool)
+		.await
+		.unwrap();
+	assert_eq!(restored_columns, expected);
 }
 
 /// Populated two-Tenant upgrade and rollback through `0139` and `0140`: keeps

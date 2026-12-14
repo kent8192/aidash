@@ -597,9 +597,17 @@ impl Builtin {
 		let mut parameters = self.schema.clone();
 		arguments::nullable_optional_properties(&mut parameters);
 		arguments::with_selector_rule(self.name, &mut parameters);
+		let description = if self.name == "work_return" {
+			format!(
+				"{} For an ordinary reply use question = null. Copy request_id from the current Ask, even when the same participant asks again. Never reuse a previous reply address.",
+				self.description
+			)
+		} else {
+			self.description.into()
+		};
 		ToolSpec {
 			name: self.name.into(),
-			description: self.description.into(),
+			description,
 			parameters,
 		}
 	}
@@ -620,8 +628,25 @@ impl Builtin {
 			&ctx.run.agent_id,
 			&ctx.run.agent_version,
 			self.name,
-		) {
+		) && !(ctx.operations.is_remote_receiver()
+			&& matches!(self.name, "queue_delivery_read" | "queue_delivery_decide"))
+		{
 			return Err(Error::Forbidden);
+		}
+		if self.name == "work_return"
+			&& let Some(message) = arguments::work_return_address_error(&input)
+		{
+			return Err(Error::Invalid(message.into()));
+		}
+		// Never turn an explicitly invalid reply address into an implicit reply.
+		if self.name == "work_return"
+			&& input["request_id"]
+				.as_str()
+				.is_some_and(|id| id.trim().is_empty())
+		{
+			return Err(Error::Invalid(
+				"request_id must identify an open request".into(),
+			));
 		}
 		let schema = conductor::invocation_schema(self, ctx.run);
 		arguments::omit_optional_placeholders(schema, &mut input);
@@ -1565,7 +1590,7 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 
 pub mod agent_plugin;
 mod arguments;
-mod conductor;
+pub(crate) mod conductor;
 pub mod configurator;
 pub mod exposure;
 /// The person Participant a `human_request` names. `null` and a blank string

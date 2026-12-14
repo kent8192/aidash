@@ -1,30 +1,6 @@
 use super::*;
 use crate::topology::{Participant, team};
 
-fn same_participant(first: &Participant, next: &Participant) -> bool {
-	match (first, next) {
-		(Participant::Agent { agent: a, .. }, Participant::Agent { agent: b, .. }) => a == b,
-		(Participant::Person { person: a, .. }, Participant::Person { person: b, .. }) => a == b,
-		(
-			Participant::ExternalAgent {
-				external_agent: a, ..
-			},
-			Participant::ExternalAgent {
-				external_agent: b, ..
-			},
-		) => a == b,
-		(
-			Participant::Node {
-				node: a, agent: x, ..
-			},
-			Participant::Node {
-				node: b, agent: y, ..
-			},
-		) => a == b && x == y,
-		_ => false,
-	}
-}
-
 impl State {
 	/// A replacement may reuse a Participant name. Only its current Task
 	/// (or a running item Task at this queue entry) may write under that name.
@@ -170,6 +146,8 @@ impl State {
 				.entry(b.queue.clone())
 				.or_insert_with(|| Queue {
 					state: WorkQueueState::new(&b.queue, limit),
+					executions: BTreeMap::new(),
+					wave_waiters: BTreeMap::new(),
 					waiter: None,
 					capacity_waiting: false,
 					last_evaluated_at: None,
@@ -191,7 +169,7 @@ impl State {
 				.filter(|first| {
 					!doc.participants
 						.iter()
-						.any(|next| first.id() == next.id() && same_participant(first, next))
+						.any(|next| first.same_identity(next))
 				})
 				.map(|member| member.id().to_owned())
 				.collect::<Vec<_>>();
@@ -336,6 +314,7 @@ impl State {
 			}
 			Route::Answered {
 				from,
+				request_id,
 				node_task,
 				text,
 			} => {
@@ -347,7 +326,10 @@ impl State {
 						return Err(Refusal::Stopped);
 					}
 					Some(task) => self.work.answer_node(doc, from, *task, text),
-					None => self.work.answer(doc, from, text),
+					None => match request_id {
+						Some(id) => self.work.answer_request(doc, from, id, text),
+						None => self.work.answer(doc, from, text),
+					},
 				};
 				if result.is_ok() {
 					if let Some(task) = node_task {
@@ -417,7 +399,7 @@ fn invalid(reason: &str) -> Refusal {
 }
 fn route_refusal(reason: &str) -> Refusal {
 	match reason {
-		"The Thread does not declare this ask pair." => Refusal::Unlinked,
+		team::UNLINKED_ASK => Refusal::Unlinked,
 		"No delivered work is ready for this Participant."
 		| "No matching handoff is ready for this return." => Refusal::StaleHolder,
 		_ => invalid(reason),

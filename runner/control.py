@@ -1126,7 +1126,7 @@ class Runner(AllocationJournal):
             raise RuntimeError("node lifecycle adapter: " + str(value.get("error", "failed")))
         return value
 
-    def guard_execution_pod(self, pod, settings, container_name, container_id, epoch, *, action='v2_limits', **fields):
+    def _execution_pod_guard_record(self, pod, container_name, container_id, epoch):
         name = pod['metadata']['name']
         if not re.fullmatch(r'scratch-[0-9a-f]{48}', name):
             raise ValueError('invalid Scratch Space Pod name')
@@ -1138,6 +1138,10 @@ class Runner(AllocationJournal):
         record = {'operation_id': area, 'area_id': area, 'pod_uid': pod['metadata']['uid'],
                   'container_id': container_id, 'epoch': epoch, 'image': image,
                   'cluster_node': pod['spec']['nodeName']}
+        return name, record
+
+    def guard_execution_pod(self, pod, settings, container_name, container_id, epoch, *, action='v2_limits', **fields):
+        name, record = self._execution_pod_guard_record(pod, container_name, container_id, epoch)
         if action == 'v2_limits':
             from execution_pod import pod_cpu_millis
             fields['cpu_millis'] = pod_cpu_millis(settings)
@@ -1155,19 +1159,15 @@ class Runner(AllocationJournal):
         it carries no profile fields: ``v2_usage`` only proves the Sentry binding
         and reads the host cgroup.
         """
-        name = pod['metadata']['name']
-        if not re.fullmatch(r'scratch-[0-9a-f]{48}', name):
-            raise ValueError('invalid Scratch Space Pod name')
-        area = str(uuid.UUID(hex=name[8:40]))
-        entries = pod['spec']['initContainers'] if container_name == 'helpers' else pod['spec']['containers']
-        image = next(item['image'] for item in entries if item['name'] == container_name)
-        if image != self.execution_pods.config['helper_image']:
-            raise ValueError('Execution Pod helper image differs from the verified image')
-        record = {'operation_id': area, 'area_id': area, 'pod_uid': pod['metadata']['uid'],
-                  'container_id': container_id, 'epoch': epoch, 'image': image,
-                  'cluster_node': pod['spec']['nodeName']}
+        name, record = self._execution_pod_guard_record(pod, container_name, container_id, epoch)
         return self.guard(record, 'v2_usage', protocol='aidash-runner/2', pod_name=name,
                           container_name=container_name)
+
+    def guard_storage_usage(self, pod, container_name, container_id, epoch, volume_name):
+        """Read host statvfs counters for a verified mounted claim through the node guard."""
+        name, record = self._execution_pod_guard_record(pod, container_name, container_id, epoch)
+        return self.guard(record, 'v2_storage_usage', protocol='aidash-runner/2', pod_name=name,
+                          container_name=container_name, volume_name=volume_name)
 
     def terminate_execution_pod(self, guard):
         name = guard['pod_name']
@@ -1969,6 +1969,15 @@ class Handler(BaseHTTPRequestHandler):
             request = json.loads(self.rfile.read(size))
             self.request_context = runner_log.request_context(path, request)
             return runner.task_pods.pool(request)
+        if self.command == 'POST' and path == '/v3/task-pods/expand':
+            size = int(self.headers.get('Content-Length', '0'))
+            if not 0 < size <= 8192:
+                raise Rejected(413, 'Task Pod expansion request limit')
+            request = json.loads(self.rfile.read(size))
+            if not isinstance(request, dict):
+                raise ValueError('object required')
+            self.request_context = runner_log.request_context(path, request)
+            return runner.task_pods.expand(request)
         task_route = re.fullmatch(r'/v3/tasks/([0-9a-f-]{36})/(.+)', path)
         if task_route:
             path = '/v2/' + task_route[2]

@@ -1,7 +1,9 @@
 mod back_passes;
+mod evidence;
 mod joins;
 mod limits;
 mod simulator;
+mod work_queue_items;
 mod work_queues;
 
 use super::*;
@@ -644,7 +646,7 @@ fn unknown_fields_list_what_the_object_accepts() {
 		.unwrap();
 	assert_eq!(
 		message,
-		"Remove the unrecognised field \"payload\". This object accepts: item_id, instruction, completion_criteria, inputs."
+		"Remove the unrecognised field \"payload\". This object accepts: item_id, instruction, completion_criteria, evidence_requirements, inputs."
 	);
 	let e = errors(&json!({"participants":[agent("a")],"threads":[],
 		"entry_points":["a"],"exit_points":["a"],"why_entry_exit":"standard","extra":1}));

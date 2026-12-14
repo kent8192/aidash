@@ -25,12 +25,8 @@ pub(crate) async fn stop_team(
 		team.runtime.node_tasks.keys().copied(),
 	)
 	.await?;
-	let items: Vec<_> = team
-		.runtime
-		.queues
-		.values_mut()
-		.flat_map(|q| q.state.close(reason))
-		.collect();
+	let items =
+		work_queues::close_loaded_queues(&mut **access.tx, thread, &mut team, reason).await?;
 	if team.state.stopped.is_none() {
 		team.change(
 			&mut **access.tx,
@@ -43,7 +39,12 @@ pub(crate) async fn stop_team(
 		.await?;
 	}
 	let mut runs = Vec::new();
-	for member in team.runtime.members.values() {
+	for member in team
+		.runtime
+		.members
+		.values()
+		.chain(team.runtime.draining_members.values())
+	{
 		match member.run {
 			Some(run) => runs.push(run),
 			// A seat still awaiting generation has no Run to cancel; ending its
@@ -83,7 +84,13 @@ pub(crate) async fn discarded(access: &mut Access, thread: Uuid) -> Result<Value
 		.flat_map(|queue| queue.state.items.values())
 		.filter(|item| !item.status.is_terminal())
 		.count();
-	let tasks: Vec<Uuid> = team.runtime.members.values().map(|m| m.task).collect();
+	let tasks: Vec<Uuid> = team
+		.runtime
+		.members
+		.values()
+		.chain(team.runtime.draining_members.values())
+		.map(|m| m.task)
+		.collect();
 	let running_members: i64 = if tasks.is_empty() {
 		0
 	} else {
@@ -124,14 +131,9 @@ pub(crate) async fn unended_runs(
 	let tasks: Vec<Uuid> = runtime
 		.members
 		.values()
+		.chain(runtime.draining_members.values())
 		.map(|member| member.task)
-		.chain(
-			runtime
-				.queues
-				.values()
-				.flat_map(|queue| queue.state.items.values())
-				.filter_map(|item| item.child_task_id),
-		)
+		.chain(work_queues::collect_unended_item_tasks(runtime))
 		.collect();
 	if tasks.is_empty() {
 		return Ok(Vec::new());
@@ -206,13 +208,7 @@ pub(crate) async fn close_for_cancelled_run(
 				subnode.runtime.node_tasks.keys().copied(),
 			)
 			.await?;
-			tasks.extend(
-				subnode
-					.runtime
-					.queues
-					.values_mut()
-					.flat_map(|q| q.state.close(reason)),
-			);
+			tasks.extend(work_queues::close_loaded_queues(tx, thread, &mut subnode, reason).await?);
 			subnode
 				.change(
 					tx,

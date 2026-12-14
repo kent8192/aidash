@@ -140,7 +140,7 @@ struct Leases(AtomicUsize);
 impl TaskPodDirectory for Leases {
 	async fn expires_at(
 		&self,
-		_: aidash_domain::scratch::execution_pod::ExecutionFence,
+		_: &aidash_application::scratch::space_base::TaskPlacement,
 		_: bool,
 	) -> Result<i64> {
 		unreachable!()

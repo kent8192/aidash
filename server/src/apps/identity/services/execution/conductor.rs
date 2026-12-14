@@ -2,6 +2,8 @@
 //! serializes Goal edits, team revisions and the creation of Entry Point work.
 #[path = "conductor/journal.rs"]
 pub(crate) mod journal;
+#[path = "conductor/migration.rs"]
+pub(crate) mod migration;
 #[path = "conductor/nodes.rs"]
 mod nodes;
 #[path = "conductor/participants.rs"]
@@ -60,6 +62,13 @@ pub(crate) struct Saved {
 }
 
 impl Saved {
+	pub(crate) fn migration_signature(&self, id: &str) -> Option<&str> {
+		self.state
+			.migrations
+			.get(id)
+			.map(|record| record.signature.as_str())
+	}
+
 	pub(crate) fn send_holds(&self) -> impl Iterator<Item = &topology::journal::SendHold> {
 		self.state.send_holds.values()
 	}
@@ -945,6 +954,7 @@ impl WorkerAuthority {
 		key: &str,
 	) -> Result<Value> {
 		let participant = aidash_domain::topology::team::TOOLS.contains(&op)
+			&& !(op == "queue_wave_read" && run.agent_id == aidash_domain::tool::conductor::ID)
 			&& run.is_local(f.config.deployment.as_str());
 
 		if !participant
@@ -983,6 +993,10 @@ impl WorkerAuthority {
 			)
 			.await?;
 		}
+		let coordination = Box::pin(migration::nodes::coordinate_for_topology(
+			f, run, op, &input,
+		))
+		.await?;
 		let mut lease = self.access.write().await;
 		lease.set_node(run.node.clone());
 		// As for task_assign, pin the requester-visible Catalog before the
@@ -1022,6 +1036,12 @@ impl WorkerAuthority {
 			access.finish(result).await
 		})
 		.await;
+		if let Some(coordination) = coordination {
+			drop(lease);
+			Box::pin(migration::nodes::finish(f, run, coordination)).await?;
+			lease = self.access.write().await;
+			lease.set_node(run.node.clone());
+		}
 		let mut output = match result {
 			Err(error) if batch::conflicted(&error) => {
 				// A simultaneous redelivery can commit its receipt on our last attempt.
@@ -1138,12 +1158,35 @@ impl WorkerAuthority {
 				*lease = fresh;
 				result?;
 			}
+			if let Some(join) = dispatch.get("queue_join")
+				&& !failed_dispatches
+					.iter()
+					.any(|failed| failed["task_id"] == dispatch["task_id"])
+			{
+				let (card, key): (Uuid, String) = serde_json::from_value(join.clone())?;
+				work_queues::deliveries::acknowledge_join(&lease, card, &key, child).await?;
+			}
 		}
 		if !failed_dispatches.is_empty() {
 			output["dispatch_failures"] = json!(failed_dispatches);
 			output["team_wait"] = json!(false);
 			if let Some(output) = output.as_object_mut() {
 				output.remove("wait_seconds");
+			}
+		}
+		if participant && matches!(op, "pass" | "work_return") {
+			// The tool receipt is already committed. Recovery must never turn a
+			// successful transfer into a retry of the originating operation.
+			let scope = lease.tenancy()?;
+			drop(lease);
+			if let Err(error) = Box::pin(work_queues::dispatch_pending_for_thread(
+				f,
+				&scope,
+				run.thread_id,
+			))
+			.await
+			{
+				tracing::warn!(task = %run.task_id, %error, "Work Queue settlement deferred until the next evaluation");
 			}
 		}
 		Ok(output)
@@ -1170,7 +1213,7 @@ async fn invoke(
 		return Err(Error::Forbidden);
 	}
 	access.require(&thread, "thread.read").await?;
-	let read_only = matches!(op, "topology_check" | "task_plan_read");
+	let read_only = matches!(op, "topology_check" | "task_plan_read" | "queue_wave_read");
 	if !read_only {
 		teams::require_open_root(access, run.thread_id).await?;
 	}
@@ -1400,6 +1443,9 @@ async fn invoke(
 	}
 
 	match op {
+		"queue_wave_read" => {
+			return work_queues::deliveries::conductor_wave(access, run, &input).await;
+		}
 		"task_plan_apply" => return plan::apply(access, f, run, input, key).await,
 		"task_plan_read" => {
 			return Ok(serde_json::to_value(
@@ -1635,7 +1681,15 @@ async fn team_operation(
 		}
 		return record_receipt(access, run, op, &input, key, output).await;
 	}
-	let saved = saved(access, run.thread_id).await?;
+	let mut saved = saved(access, run.thread_id).await?;
+	if op == "topology_apply" && !input["migration"].is_null() {
+		let current = saved.as_ref().ok_or_else(|| {
+			Error::Refused("Apply an initial Topology before a migration.".into())
+		})?;
+		if let Some(result) = migration::replay(current, &input)? {
+			return Ok(result);
+		}
+	}
 	let mut doc = if op == "work_handoff" {
 		let state = saved
 			.as_ref()
@@ -1655,7 +1709,15 @@ async fn team_operation(
 		}
 		_ => false,
 	};
-	if op == "topology_check" || !violations.is_empty() {
+	if matches!(op, "topology_check" | "topology_apply")
+		&& let Some(state) = &mut saved
+	{
+		work_queues::restore_pinned_documents(state);
+	}
+	if op == "topology_check" {
+		return Ok(migration::preview(saved.as_ref(), &input, &doc, violations));
+	}
+	if !violations.is_empty() {
 		return Ok(json!({"violations":violations}));
 	}
 	if op == "topology_apply"
@@ -1665,22 +1727,35 @@ async fn team_operation(
 			return Err(Error::Conflict("The Topology revision changed.".into()));
 		}
 		if !same_document {
+			// Report a correctable mapping error before starting any handoff.
+			// sync_queues repeats this check against the locked runtime.
+			if let Some(violation) = migration::queue_violation(old, &doc) {
+				return Ok(json!({"violations":[violation]}));
+			}
 			if let Some(path) = topology::team::stale_reason(&old.document, &doc) {
 				return Err(Error::Refused(format!("Write a new why for {path}.")));
 			}
-			let request = input["request"]
-				.as_str()
-				.and_then(|v| v.parse::<Uuid>().ok())
-				.ok_or_else(|| {
-					Error::Refused("Name the Topology Request message behind this change.".into())
-				})?;
-			if teams::request_message(access, run.thread_id, request)
-				.await?
-				.is_none()
-			{
-				return Err(Error::Refused(
-					"The Topology Request is unavailable in this Card.".into(),
-				));
+			if input["request"].is_null() {
+				if input["migration"].is_null() {
+					return Err(Error::Refused("Name the Topology Request message behind this change or supply a migration with new evidence.".into()));
+				}
+			} else {
+				let request = input["request"]
+					.as_str()
+					.and_then(|v| v.parse::<Uuid>().ok())
+					.ok_or_else(|| {
+						Error::Refused(
+							"Name the Topology Request message behind this change.".into(),
+						)
+					})?;
+				if teams::request_message(access, run.thread_id, request)
+					.await?
+					.is_none()
+				{
+					return Err(Error::Refused(
+						"The Topology Request is unavailable in this Card.".into(),
+					));
+				}
 			}
 		}
 	}

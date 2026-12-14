@@ -2,14 +2,24 @@ import { DocumentField } from "./saved";
 import { useRef, useState } from "react";
 import { ApiError } from "../transport";
 import { useI18n } from "../ui";
-import { changesTo, emptyDocument, reapply } from "./edit-model";
+import { editableDocument, emptyDocument } from "./edit-model";
 import {
   readTopology,
   sendRequest,
   setQueueLimit,
+  type MigrationMode,
+  type MigrationPlan,
   type QueueLimit,
   type Snapshot,
 } from "./api";
+import {
+  buildEditProposal,
+  reconcileConcurrentUpdate,
+  sanitizeMigrationRecord,
+  sanitizeWorkPieces,
+  validateMigrationDraft,
+} from "./migration";
+import { MigrationEditorSection } from "./migration-panel";
 const pretty = (v: unknown) => JSON.stringify(v, null, 2);
 export function ThreadEditor({
   id,
@@ -20,15 +30,35 @@ export function ThreadEditor({
   snapshot: Snapshot;
   done: () => void;
 }) {
-  const { t } = useI18n();
+  const { t, local } = useI18n();
   const [base, setBase] = useState(snapshot.topology);
+  const [baseWorkPieces, setBaseWorkPieces] = useState(() =>
+    sanitizeWorkPieces(snapshot.work_pieces),
+  );
+  const [baseMigrationMode, setBaseMigrationMode] = useState<
+    MigrationMode | undefined
+  >(snapshot.migration_mode);
+  const [baseMigrations, setBaseMigrations] = useState(() =>
+    (snapshot.migrations ?? []).map(sanitizeMigrationRecord),
+  );
   const [text, setText] = useState(() =>
     pretty(base?.document ?? emptyDocument),
   );
+  const [migrationMode, setMigrationMode] = useState<MigrationMode | undefined>(
+    snapshot.migration_mode,
+  );
+  const [draftMigration, setDraftMigration] = useState<MigrationPlan | null>(
+    null,
+  );
+  const [approveMigration, setApproveMigration] = useState(false);
   const [reason, setReason] = useState(""),
     [notice, setNotice] = useState(""),
     [busy, setBusy] = useState(false),
     [limits, setLimits] = useState<QueueLimit[]>(snapshot.queue_limits ?? []);
+  const parsedDoc = editableDocument(text) ?? base?.document ?? emptyDocument;
+  const migrationErrors = draftMigration
+    ? validateMigrationDraft(draftMigration, baseWorkPieces, parsedDoc)
+    : [];
   // The queue limit is a person's control outside the document: saving it
   // never writes a Topology Request (ADR 0193).
   const saveLimit = (
@@ -55,6 +85,18 @@ export function ThreadEditor({
   };
 
   const attempt = useRef<{ signature: string; key: string }>(undefined);
+  const updateText = (next: string) => {
+    setText(next);
+    if (approveMigration) setApproveMigration(false);
+  };
+  const updateMode = (next: MigrationMode | undefined) => {
+    setMigrationMode(next);
+    if (approveMigration) setApproveMigration(false);
+  };
+  const updateDraft = (next: MigrationPlan | null) => {
+    setDraftMigration(next);
+    if (approveMigration) setApproveMigration(false);
+  };
   async function send() {
     if (busy || !reason.trim()) return;
     setBusy(true);
@@ -64,47 +106,91 @@ export function ThreadEditor({
       async function review() {
         const latest = await readTopology(id);
         if (!latest.can_write) throw new Error(t("topReadOnly"));
-        if ((latest.topology?.revision ?? 0) === (base?.revision ?? 0))
-          return false;
-        setText(
-          pretty(
-            reapply(
-              base?.document ?? emptyDocument,
-              edited,
-              latest.topology?.document ?? emptyDocument,
-            ),
-          ),
-        );
-        setBase(latest.topology);
-        setNotice(t("topReapplied"));
+        const reconciled = reconcileConcurrentUpdate({
+          base,
+          baseWorkPieces,
+          baseMigrationMode,
+          baseMigrations,
+          editedDoc: edited,
+          draftMigration,
+          latest,
+        });
+        if (!reconciled.changed) return false;
+        const revisionChanged =
+          (latest.topology?.revision ?? 0) !== (base?.revision ?? 0);
+        setText(pretty(reconciled.nextDoc));
+        setBase(reconciled.nextBase);
+        setBaseWorkPieces(reconciled.nextWorkPieces);
+        setBaseMigrationMode(reconciled.nextMigrationMode);
+        setMigrationMode(reconciled.nextMigrationMode);
+        setBaseMigrations(reconciled.nextMigrations);
+        if (reconciled.resetApproval) setApproveMigration(false);
+        const parts: string[] = [
+          revisionChanged
+            ? t("topReapplied")
+            : local({
+                en: "Work pieces or migration state changed. Review before sending.",
+                ja: "作業片または移行状態が更新されました。確認してから送信してください。",
+              }),
+        ];
+        if (reconciled.staleReport.missingSources.length > 0) {
+          parts.push(
+            local({
+              en: "Missing work pieces",
+              ja: "存在しない作業片",
+            }) +
+              ": " +
+              reconciled.staleReport.missingSources.join(", "),
+          );
+        }
+        if (reconciled.staleReport.reassignedSources.length > 0) {
+          parts.push(
+            local({
+              en: "Reassigned work pieces",
+              ja: "担当が変わった作業片",
+            }) +
+              ": " +
+              reconciled.staleReport.reassignedSources
+                .map((item) => `${item.id} (${item.from} → ${item.to})`)
+                .join(", "),
+          );
+        }
+        setNotice(parts.join(" "));
         return true;
       }
       if (await review()) return;
-      const changes = changesTo(base?.document ?? emptyDocument, edited);
-      if (!changes.length) {
-        setNotice(t("topNoChanges"));
+      const proposal = buildEditProposal({
+        baseRevision: base?.revision ?? 0,
+        baseDoc: base?.document ?? emptyDocument,
+        editedDoc: edited,
+        reason,
+        baseMigrationMode,
+        nextMigrationMode: migrationMode,
+        draftMigration,
+        approveMigration,
+        workPieces: baseWorkPieces,
+        summaryFormatter: (c) => {
+          const action =
+            c.after === undefined
+              ? "topRemoved"
+              : c.before === undefined
+                ? "topAdded"
+                : "topChanged";
+          return (
+            t(action) + " " + c.path.split("/").filter(Boolean).join(" › ")
+          );
+        },
+      });
+      if (!proposal.ok) {
+        setNotice(
+          proposal.code === "no_changes"
+            ? t("topNoChanges")
+            : proposal.errors.join(" "),
+        );
         return;
       }
       try {
-        const request = {
-          expected_revision: base?.revision ?? 0,
-          document: edited,
-          reason: reason.trim(),
-          summary: changes
-            .map((c) => {
-              const action =
-                c.after === undefined
-                  ? "topRemoved"
-                  : c.before === undefined
-                    ? "topAdded"
-                    : "topChanged";
-              return (
-                t(action) + " " + c.path.split("/").filter(Boolean).join(" › ")
-              );
-            })
-            .join("\n"),
-          changes,
-        };
+        const request = proposal.request;
         const signature = JSON.stringify(request);
         if (attempt.current?.signature !== signature)
           attempt.current = { signature, key: crypto.randomUUID() };
@@ -125,9 +211,22 @@ export function ThreadEditor({
     <section className="space-y-2">
       <DocumentField
         text={text}
-        change={setText}
+        change={updateText}
         limit={{ limits, save: saveLimit }}
         maxRounds={snapshot.rounds_cap}
+      />
+      <MigrationEditorSection
+        workPieces={baseWorkPieces}
+        participants={parsedDoc.participants}
+        migrations={baseMigrations}
+        baseMigrationMode={baseMigrationMode}
+        migrationMode={migrationMode}
+        onChangeMode={updateMode}
+        draftMigration={draftMigration}
+        onChangeDraft={updateDraft}
+        approveMigration={approveMigration}
+        onChangeApprove={setApproveMigration}
+        validationErrors={migrationErrors}
       />
       <label className="block">
         {t("topReason")}

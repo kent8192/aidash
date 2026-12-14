@@ -7,7 +7,10 @@ use aidash_application::{
 };
 use aidash_domain::{
 	context::{Context, ContextEvent},
-	media::{MediaKey, MediaOmission, MediaReference, MediaReplay, ModelMedia, eviction_start},
+	media::{
+		MediaKey, MediaOmission, MediaReference, MediaReplay, ModelMedia, PageImageSelection,
+		eviction_start,
+	},
 	model::ModelConfig,
 	provider::{ContentPart, ModelRequest},
 };
@@ -242,4 +245,8 @@ pub(super) async fn replay(
 		}
 	}
 	Ok(replay)
+}
+
+pub(super) fn accepted_page_images(request: &ModelRequest) -> Vec<PageImageSelection> {
+	aidash_domain::context::page_images::delivered_page_images(request)
 }

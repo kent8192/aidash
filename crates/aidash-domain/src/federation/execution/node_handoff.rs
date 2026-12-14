@@ -14,6 +14,9 @@ pub struct NodeHandoff {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub trace_id: Option<Uuid>,
 
+	/// Result addresses reserved for this exact Node Task by the sending host.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub delivery_refs: Vec<Uuid>,
 	pub path: Vec<NodeAddress>,
 	pub asking_run: Uuid,
 	pub goal: String,
@@ -77,6 +80,7 @@ impl NodeHandoff {
 			causing_event: None,
 			dedup_key: None,
 			trace_id: None,
+			delivery_refs: Vec::new(),
 			path,
 			asking_run,
 			goal: goal.into(),
