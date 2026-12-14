@@ -154,11 +154,13 @@ pub(crate) async fn ended(
 
 	if let Some(completion) = completion.filter(|c| !c.failed() && !c.text.trim().is_empty()) {
 		// A Node cannot read an unpinned attachment, so the files on the
-		// Completion Message travel with it (#1521 decision 9).
+		// Completion Message travel with it (#1521 decision 9). The Message
+		// is written after settlement, so read the files it will own.
 		let input = ConfirmedInput {
 			thread: task.thread_id,
 			message: completion.message_id,
-			attachments: message_attachments(&mut **tx, completion.message_id).await?,
+			attachments: completion_attachments(&mut **tx, task.thread_id, &completion.attachments)
+				.await?,
 		};
 		if host_return(store, tx, &mut team, &tenant, task, &holder, input).await? {
 			team.persist_in(&mut **tx, card).await?;
@@ -295,26 +297,37 @@ async fn host_return(
 	Ok(delivered)
 }
 
-async fn message_attachments(
+/// The files a Completion Message will own, in its own order.
+async fn completion_attachments(
 	tx: &mut dyn TransactionExecutor,
-	message: Uuid,
+	thread: Uuid,
+	ids: &[Uuid],
 ) -> Result<Vec<ConfirmedAttachment>> {
+	if ids.is_empty() {
+		return Ok(Vec::new());
+	}
 	let rows = native::query(
 		&Query::select()
 			.columns(["id", "sha256"].map(Alias::new))
 			.from("channel_attachments")
-			.and_where(Expr::col("message_id").eq(Expr::value(message)))
-			.order_by(Alias::new("position"), reinhardt::query::Order::Asc)
+			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+			.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)))
 			.to_string(PostgresQueryBuilder),
 	)
 	.fetch_all(tx)
 	.await?;
-	rows.iter()
-		.map(|row| {
-			Ok(ConfirmedAttachment {
-				id: row.try_get("id")?,
-				sha256: row.try_get("sha256")?,
-			})
+	let mut found = BTreeMap::new();
+	for row in &rows {
+		let id: Uuid = row.try_get("id")?;
+		let sha256: String = row.try_get("sha256")?;
+		found.insert(id, sha256);
+	}
+	ids.iter()
+		.map(|id| {
+			let sha256 = found.get(id).cloned().ok_or_else(|| {
+				Error::Invalid("Completion Message attachments are unavailable".into())
+			})?;
+			Ok(ConfirmedAttachment { id: *id, sha256 })
 		})
 		.collect()
 }
