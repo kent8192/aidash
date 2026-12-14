@@ -12,9 +12,10 @@ append-only history). Records usage only; never prompts or credentials.
           tool. A pass needs the right tool and the right arguments.
 
 Per step the output reports prompt tokens and cached tokens. A route passes when
-step 2 reads at least the step-1 head from cache, step 3 reads past the step-2
-Entry, and the call at step 3 is correct. For an Anthropic model on OpenRouter
-Chat the report also says whether the cache read extends beyond the head, which
+step 2 reads at least the step-1 head from cache, step 3 reads through the
+step-2 Entry (each less at most one 128-token cache block), and the call at
+step 3 is correct. For an Anthropic model on OpenRouter Chat the report also
+says whether the cache read extends through the Entry, which
 shows that the Entry was not hoisted into the system prompt.
 
 Routes (credentials come from the environment; nothing is read from disk):
@@ -299,23 +300,38 @@ def run_arm(name, arm, out, dry):
         verdict(name, arm, rows)
 
 
+# Providers cache whole blocks: OpenAI-style prefix caching reads in 128-token
+# steps, so a read may stop up to one block short of a boundary.
+CACHE_BLOCK = 128
+
+
+def volatile_allowance(step):
+    """An upper bound on the tokens of the volatile tail of `step`, the only
+    part after the boundary a cache read can reach. Two characters per token
+    overestimates, which only lowers the bar by a few dozen tokens."""
+    return len(volatile(step)) // 2 + 8
+
+
 def verdict(name, arm, rows):
     if len(rows) < 3 or any(row.get("error") for row in rows):
         print(f"{name}: FAIL, a call was refused or failed: {[row.get('error') for row in rows]}")
         return
     head, entry, call = rows
     reads = [row.get("cached") or 0 for row in rows]
-    # Prompt tokens of step 1 bound the head and task; a read of most of it at
-    # step 2 shows the head bytes did not move when the Entry was appended.
-    head_read = reads[1] >= 0.8 * (head["prompt"] or 0)
-    beyond = reads[2] > reads[1] and reads[2] > (head["prompt"] or 0)
+    # A request's prompt minus its volatile tail is the prefix the next step
+    # repeats: through the task at step 1, through the Entry at step 2. The
+    # next step must read that boundary from cache, less at most one block.
+    head_boundary = (head["prompt"] or 0) - volatile_allowance(1)
+    entry_boundary = (entry["prompt"] or 0) - volatile_allowance(2)
+    head_read = reads[1] >= head_boundary - CACHE_BLOCK
+    beyond = reads[2] > reads[1] and reads[2] >= entry_boundary - CACHE_BLOCK
     print(
         f"{name}: cached per step {reads}, prompt {[row['prompt'] for row in rows]}, "
-        f"head read at step 2: {head_read}, read beyond the head at step 3: {beyond}, "
+        f"head read at step 2: {head_read}, read through the Entry at step 3: {beyond}, "
         f"call correct: {call['call_correct']}"
     )
     if arm["model"].startswith("anthropic/"):
-        print(f"{name}: Anthropic cache read extends beyond the head (Entry not hoisted): {beyond}")
+        print(f"{name}: Anthropic cache read extends through the Entry (Entry not hoisted): {beyond}")
 
 
 ARMS = {

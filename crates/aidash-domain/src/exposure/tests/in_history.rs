@@ -403,3 +403,52 @@ fn other_calls_are_not_unwrapped() {
 	assert_eq!(spec.name, CAPABILITY_CALL);
 	assert_eq!(spec.parameters["required"], json!(["alias", "arguments"]));
 }
+
+/// A provider-owned tool reaches the upstream only through the request's own
+/// tool list, so loading or unloading one rewrites the head instead of
+/// appending an Entry that could not enable or withdraw it (ADR 0188).
+#[test]
+fn a_provider_owned_load_or_unload_rewrites_the_head() {
+	let catalog = [
+		eager("base", 100),
+		capability("search", CapabilityKind::Tool, 200),
+		capability("provider_web_search", CapabilityKind::Tool, 200),
+	];
+	let budgets = budgets(4096, 1000, 1000);
+	let provider_owned = |alias: &str| alias == "provider_web_search";
+	let mut state = started(&catalog, &budgets);
+
+	state.stage(loaded(&catalog[1], 1));
+	assert!(!state.rebase_for_provider_tools(provider_owned));
+	assert!(state.advance(&budgets, &catalog).unwrap().entry.is_some());
+
+	let generation = state.head_generation;
+	state.stage(loaded(&catalog[2], 2));
+	assert!(state.rebase_for_provider_tools(provider_owned));
+	let advance = state.advance(&budgets, &catalog).unwrap();
+	assert!(advance.entry.is_none(), "no Entry advertises it");
+	assert_eq!(state.head_generation, generation + 1);
+	let head = state.head.clone().unwrap();
+	assert!(head.tools.contains("provider_web_search"));
+	assert!(head.tools.contains("search"), "earlier loads join the head");
+	assert!(state.appended.is_empty());
+
+	state.stage(unloaded("provider_web_search"));
+	assert!(state.rebase_for_provider_tools(provider_owned));
+	state.advance(&budgets, &catalog).unwrap();
+	assert!(
+		!state
+			.head
+			.as_ref()
+			.unwrap()
+			.tools
+			.contains("provider_web_search")
+	);
+
+	let mut rebuild = ExposureState::default();
+	rebuild.stage(loaded(&catalog[2], 1));
+	assert!(
+		!rebuild.rebase_for_provider_tools(provider_owned),
+		"head rebuild already sends it"
+	);
+}

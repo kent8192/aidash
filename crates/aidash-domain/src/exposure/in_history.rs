@@ -247,6 +247,27 @@ impl ExposureState {
 		self.head.as_ref().filter(|_| self.in_history())
 	}
 
+	/// Rewrite the head when a staged update loads or unloads a provider-owned
+	/// tool, so the next [`Self::advance`] installs it from the resulting
+	/// Exposure set (a Head Rebase). The provider enables such a tool only
+	/// from the request's own tool list: an Exposure Entry could neither
+	/// enable nor withdraw it. Returns whether the head was rewritten.
+	pub fn rebase_for_provider_tools(&mut self, provider_owned: impl Fn(&str) -> bool) -> bool {
+		if self.head.is_none() || !self.in_history() {
+			return false;
+		}
+		let touches = self.pending.iter().any(|update| {
+			provider_owned(match update {
+				ExposureUpdate::Load(loaded) => &loaded.alias,
+				ExposureUpdate::Unload { alias } => alias,
+			})
+		});
+		if touches {
+			self.rewrite_head();
+		}
+		touches
+	}
+
 	/// Rebuild the head at the next request, from the Exposure set it will
 	/// see. Earlier Exposure Entries leave the projection with it.
 	pub fn rewrite_head(&mut self) {
@@ -259,6 +280,9 @@ impl ExposureState {
 
 	/// The provider refused Exposure Entries: rebuild the head for the rest
 	/// of the Run, the way a route without them always does.
+	///
+	/// Earlier Exposure Entries stay in history; they render no more because
+	/// [`Self::visible_generation`] is `None` once delivery is head rebuild.
 	pub fn fall_back(&mut self) {
 		self.delivery = Some(ExposureDelivery::HeadRebuild);
 		self.fallback = true;

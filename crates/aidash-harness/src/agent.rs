@@ -1781,6 +1781,9 @@ impl<'a> Executor<'a> {
 				if in_history && let Some((snapshot, budgets)) = deferred_exposure(run)? {
 					let catalog = exposure_catalog(self.environment, run, snapshot, &tools).await?;
 					let mut state = run.context.exposure.clone();
+					let provider_rebase = state.rebase_for_provider_tools(|alias| {
+						aidash_domain::context::is_provider_owned(snapshot, alias)
+					});
 					let advance = state.advance(&budgets, &catalog)?;
 					let entry = match &advance.entry {
 						Some(plan) => Some(
@@ -1795,6 +1798,9 @@ impl<'a> Executor<'a> {
 					}
 					if advance.rebased {
 						tracing::info!(run = %run.id, "Request Head rewritten: the visible exposure budget was exceeded");
+					}
+					if provider_rebase {
+						tracing::info!(run = %run.id, "Request Head rewritten: a provider-owned tool was loaded or unloaded");
 					}
 				}
 				let mut exposure = match deferred_exposure(run)? {
@@ -2520,7 +2526,6 @@ impl<'a> Executor<'a> {
 					&& (head_tools.is_some()
 						|| !run_message_catchup && !media.defer_human && !media.defer_selected);
 				request.tool_choice_none = head_tools.is_some() && media_intake;
-				request.in_history_exposure = head_tools.is_some();
 				request.routing_run = Some(run.id);
 				request.disable_provider_transforms = true;
 				request
