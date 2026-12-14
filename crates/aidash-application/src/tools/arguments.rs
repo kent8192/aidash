@@ -176,6 +176,27 @@ pub fn with_selector_rule(operation: &str, parameters: &mut Value) {
 		return;
 	}
 	parameters[selection.keyword()] = Value::Array(rule);
+	if operation == "file_read"
+		&& parameters.get("not").is_none()
+		&& let Some(conflicts) = drive_conflicts(parameters)
+	{
+		parameters["not"] = conflicts;
+	}
+}
+
+const DRIVE_CONFLICTS: [&str; 4] = ["scope", "path", "file_id", "attachment_id"];
+
+/// A managed Drive read already selects a file. Other kinds of read may
+/// still pair a selector with its scope, e.g. a Reference Document ID.
+fn drive_conflicts(schema: &Value) -> Option<Value> {
+	let fields = schema.get("properties")?.as_object()?;
+	fields.get("drive")?;
+	let pairs = DRIVE_CONFLICTS
+		.iter()
+		.filter(|field| fields.contains_key(**field))
+		.map(|field| given_alternative(&["drive", field]))
+		.collect::<Vec<_>>();
+	(!pairs.is_empty()).then(|| serde_json::json!({"anyOf": pairs}))
 }
 
 /// Read a selector rule back from a schema; `None` for any other top-level `anyOf` or `oneOf`.
@@ -224,6 +245,15 @@ fn selector_error(tool: &str, schema: &Value, input: &Value) -> Option<String> {
 	let (selection, alternatives) = read_selector_rule(schema)?;
 	let object = input.as_object()?;
 	let given = |field: &str| object.get(field).is_some_and(|value| !value.is_null());
+	// Compare the generated rule so a bound alias gets the same correction.
+	if given("drive")
+		&& DRIVE_CONFLICTS.iter().any(|field| given(field))
+		&& schema
+			.get("not")
+			.is_some_and(|rule| drive_conflicts(schema).as_ref() == Some(rule))
+	{
+		return Some("invalid arguments: for a Drive read, set drive and leave scope, path, file_id and attachment_id null. Only file_search uses scope = drive.".into());
+	}
 	let satisfied = alternatives
 		.iter()
 		.filter(|fields| fields.iter().all(|field| given(field)))
