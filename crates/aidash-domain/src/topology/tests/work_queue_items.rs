@@ -1191,3 +1191,37 @@ fn fixed_back_pass_splits_corrective_pieces_from_forward_pieces() {
 	assert!(outside.unfinished("done"));
 	assert!(!outside.unfinished("ocr"));
 }
+
+#[test]
+fn an_ask_passed_out_of_an_item_is_caught_but_ordinary_work_leaves() {
+	let doc = flow(
+		&["a", "b", "c"],
+		&["a"],
+		&["c"],
+		&[("a", "b")],
+		&[("a", "b"), ("b", "c")],
+	);
+	let members = BTreeSet::from(["a".to_string(), "b".to_string()]);
+	let entries = BTreeSet::from(["a".to_string()]);
+
+	// Ordinary work leaving the item is staged as before.
+	let mut work = Work::default();
+	work.start_item(&doc, &entries, "go").unwrap();
+	work.pass(&doc, "a", "step", None, 32).unwrap();
+	let before = work.clone();
+	let pass = work.pass(&doc, "b", "done", None, 32).unwrap();
+	assert_eq!(work.forwarded_ask_outside(&before, &members, &pass), None);
+
+	// stage_exit keeps an open Ask in the item, so c would never hear of it.
+	let mut work = Work::default();
+	work.start_item(&doc, &entries, "go").unwrap();
+	work.ask_request(&doc, "a", "link-0", "b", "check", "req-1")
+		.unwrap();
+	let before = work.clone();
+	let pass = work.pass(&doc, "b", "forwarded", None, 32).unwrap();
+	assert_eq!(
+		work.forwarded_ask_outside(&before, &members, &pass)
+			.as_deref(),
+		Some("c")
+	);
+}

@@ -5286,6 +5286,7 @@ async fn settle_in_tx_inner(
 							.iter()
 							.any(|t| t.pass.iter().any(|[from, _]| from == &participant_name));
 						if has_pass_route {
+							let before = exec.work.clone();
 							match exec.work.pass(
 								&pinned_doc,
 								&participant_name,
@@ -5293,6 +5294,23 @@ async fn settle_in_tx_inner(
 								None,
 								u64::from(max_rounds),
 							) {
+								// An open Ask handed outside the item could never be
+								// answered there; fail the Host Return like a refused Pass.
+								Ok(pass_res)
+									if exec
+										.work
+										.forwarded_ask_outside(&before, &members, &pass_res)
+										.is_some() =>
+								{
+									let holder = exec
+										.work
+										.forwarded_ask_outside(&before, &members, &pass_res)
+										.unwrap_or_default();
+									exec.work = before;
+									host_return_error = Some(format!(
+										"The Host Return would hand an open Ask to {holder:?}, outside the Work Queue item. Its answer could not return into the item."
+									));
+								}
 								Ok(pass_res) => {
 									let outside =
 										exec.work.stage_exit(&members, &pass_res, &completion.text);
