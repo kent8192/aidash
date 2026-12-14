@@ -239,6 +239,45 @@ class TaskPodTests(TestCase):
         with self.assertRaises(ValueError):
             placement(changed, str(uuid4()))
 
+    def test_expand_layer_preserves_claim_and_generation(self):
+        from execution_pod import ExecutionPodError
+        from unittest.mock import Mock
+
+        original = dict(binding(), capacity=dict(cpu_millis=1000, memory_bytes=2 << 30, storage_bytes=1 << 30))
+        grown = dict(original, capacity=dict(original['capacity'], storage_bytes=2 << 30))
+        controller = Mock(backend=SimpleNamespace(root=self.root / 'controller'))
+        dispatch = Mock(return_value={})
+        runner = SimpleNamespace(root=self.root)
+
+        def send(value, path='/v2/pods/ensure', lease=25):
+            # Reopen the journal to exercise recovery between calls.
+            manager = TaskPods(runner)
+            manager.controller = Mock(return_value=controller)
+            body = dict(placement=value, lease_expires_at=int(time.time()) + lease)
+            if path == '/v2/pods/ensure':
+                body['capacity_bytes'] = value['capacity']['storage_bytes']
+            manager.request(value['task_id'], path, body, dispatch)
+            manager.controller.assert_called_once_with(original)
+
+        send(original)
+        (self.root / 'task-pods' / original['pod_id'] / allocation_key(original)).mkdir()
+        with self.assertRaises(ExecutionPodError):
+            send(grown, '/v2/commands/submit')
+        with self.assertRaises(ExecutionPodError):
+            send(grown, lease=-5)
+        send(original)
+        send(grown)
+        request = dispatch.call_args.args[2]
+        self.assertEqual(request['capacity_bytes'], 2 << 30)
+        self.assertEqual(request['placement'], original)
+        send(grown, '/v2/commands/submit')
+        for changed in (original, dict(grown, capacity=dict(grown['capacity'], cpu_millis=2000)),
+                        dict(grown, task_id=str(uuid4())), dict(grown, layer_id=str(uuid4()))):
+            with self.assertRaises(ExecutionPodError):
+                send(changed)
+        controller.stop.assert_not_called()
+        self.assertEqual(dispatch.call_count, 4)
+
     def test_placement_accepts_legacy_bindings_and_validates_capacity(self):
         task = binding()
         capacity = {'cpu_millis': 1000, 'memory_bytes': 2 << 30, 'storage_bytes': 10 << 30}
@@ -387,6 +426,34 @@ class TaskPodTests(TestCase):
         self.assertTrue(observe_uid(self.root, uid))
         self.assertFalse(observe_uid(self.root, str(uuid4())))
         self.assertTrue(observe_uid(self.root, uid))
+
+    def test_confirmed_pool_retirement_does_not_delete_twice(self):
+        from execution_pod import ExecutionPodError
+        from runner_journal import save
+        from unittest.mock import Mock
+
+        manager = TaskPods(SimpleNamespace(root=self.root))
+        spare = dict(binding(), task_id=None, task_generation=None)
+        folder = manager.root / spare['pod_id']
+        folder.mkdir()
+        save(folder / 'placement.json', spare)
+        row = dict(pod_id=spare['pod_id'], scratch_space_id=spare['scratch_space_id'],
+                   action='retire', generation=2)
+        controller = Mock()
+        manager.controller = lambda _: controller
+        controller.delete.side_effect = [RuntimeError('unconfirmed'), None, RuntimeError('repeated')]
+        with self.assertRaisesRegex(RuntimeError, 'unconfirmed'):
+            manager.pool(row)
+        self.assertEqual(manager.pool(row), {'retired': True})
+
+        retry = TaskPods(SimpleNamespace(root=self.root))
+        retry.controller = lambda _: controller
+        self.assertEqual(retry.pool(row), {'retired': True})
+        with self.assertRaises(ExecutionPodError):
+            retry.pool(dict(row, scratch_space_id=str(uuid4())))
+        with self.assertRaises(ExecutionPodError):
+            retry.pool(dict(row, action='warm'))
+        self.assertEqual(controller.delete.call_count, 2)
 
     def test_pool_retirement_fences_a_delayed_first_warm(self):
         from execution_pod import ExecutionPodError
@@ -701,6 +768,40 @@ class TaskPodTests(TestCase):
         with self.assertRaises(FileNotFoundError):
             archive(upper, io.BytesIO(), allow_uninitialized=True)
 
+    def test_checkpoint_accepts_only_empty_startup_directories_before_upper(self):
+        import tarfile
+        from layer_checkpoint import archive
+
+        upper = self.root / 'upper'
+        (self.root / 'lost+found').mkdir()
+        (self.root / '.space-reserve').touch()
+        for name in ('operation-output', 'operations', 'image-root', 'scratch'):
+            (self.root / name).mkdir()
+        with self.assertRaises(FileNotFoundError):
+            archive(upper, io.BytesIO())
+
+        data = io.BytesIO()
+        archive(upper, data, allow_uninitialized=True)
+        data.seek(0)
+        with tarfile.open(fileobj=data) as tar:
+            self.assertEqual(tar.getmembers(), [])
+
+        scratch = self.root / 'scratch'
+        (scratch / 'data').touch()
+        with self.assertRaises(FileNotFoundError):
+            archive(upper, io.BytesIO(), allow_uninitialized=True)
+        (scratch / 'data').unlink()
+        scratch.rmdir()
+        scratch.symlink_to('operations')
+        with self.assertRaises(OSError):
+            archive(upper, io.BytesIO(), allow_uninitialized=True)
+        scratch.unlink()
+        reserve = self.root / '.space-reserve'
+        reserve.unlink()
+        reserve.symlink_to('operations')
+        with self.assertRaises(FileNotFoundError):
+            archive(upper, io.BytesIO(), allow_uninitialized=True)
+
     def test_delta_preserves_file_modes_links_and_extended_attributes(self):
         import os
         import tarfile
@@ -871,6 +972,27 @@ class TaskLayerFoldTests(TestCase):
         folder = TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
+
+    def test_prune_before_first_start_is_a_noop_only_for_an_empty_receipt_and_layer(self):
+        from layer_checkpoint import prune_layer
+
+        (self.root / 'lost+found').mkdir()
+        prune_layer(self.root, io.BytesIO(b'{}'))
+        (self.root / 'scratch').mkdir()
+        prune_layer(self.root, io.BytesIO(b'{}'))
+        self.assertEqual({p.name for p in self.root.iterdir()}, {'lost+found', 'scratch'})
+        with self.assertRaises(FileNotFoundError):
+            prune_layer(self.root, io.BytesIO(b'{"shared/file":"digest"}'))
+
+        (self.root / 'scratch/data').write_bytes(b'keep')
+        with self.assertRaises(FileNotFoundError):
+            prune_layer(self.root, io.BytesIO(b'{}'))
+        self.assertEqual((self.root / 'scratch/data').read_bytes(), b'keep')
+        (self.root / 'scratch/data').unlink()
+        (self.root / 'inherited').mkdir()
+        with self.assertRaises(FileNotFoundError):
+            prune_layer(self.root, io.BytesIO(b'{}'))
+        self.assertTrue((self.root / 'inherited').is_dir())
 
     def test_prune_uses_completion_content_and_keeps_private_and_system_data(self):
         from layer_checkpoint import prune_layer

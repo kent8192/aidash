@@ -11,9 +11,18 @@ use reinhardt::query::{
 	QueryStatementBuilder as _,
 };
 
-pub(crate) async fn deliver(store: &Store) -> Result<()> {
-	let scope = TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
-	let mut tx = store.control_pool.begin(&scope).await?;
+pub(super) fn next_event() -> reinhardt::query::SelectStatement {
+	// A released, discarded, or missing Layer keeps its checkpoint history but
+	// no longer takes delivery turns; preservation owns a missing volume.
+	// Leave an unexpected missing Pod on a live Layer visible.
+	let active = Query::select()
+		.expr(Expr::value(1))
+		.from("execution_task_layers")
+		.and_where(Expr::col("id").equals(("event", "layer_id")))
+		.and_where(Expr::col("volume_status").is_null())
+		.and_where(Expr::col("released_at").is_null())
+		.and_where(Expr::col("discarded_at").is_null())
+		.to_owned();
 	let earlier = Query::select()
 		.expr(Expr::value(1))
 		.from_as("execution_layer_checkpoints", "earlier")
@@ -27,27 +36,25 @@ pub(crate) async fn deliver(store: &Store) -> Result<()> {
 					.and(Expr::col(("earlier", "id")).lt(Expr::col(("event", "id"))))),
 		)
 		.to_owned();
-	let active = Query::select()
-		.expr(Expr::value(1))
-		.from("execution_task_layers")
-		.and_where(Expr::col("id").equals(("event", "layer_id")))
-		.and_where(Expr::col("volume_status").is_null())
-		.and_where(Expr::col("released_at").is_null())
-		.and_where(Expr::col("discarded_at").is_null())
-		.to_owned();
+	Query::select()
+		.column("id")
+		.from_as("execution_layer_checkpoints", "event")
+		.and_where(Expr::col("state").is_in(["pending", "uploaded"]))
+		.and_where(Expr::col("retry_at").lte(Expr::value(Utc::now())))
+		.and_where(Expr::exists(active))
+		.and_where(Expr::not_exists(earlier))
+		.order_by("retry_at", Order::Asc)
+		.limit(1)
+		.lock(LockType::Update)
+		.lock_behavior(LockBehavior::SkipLocked)
+		.to_owned()
+}
+
+pub(crate) async fn deliver(store: &Store) -> Result<()> {
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
+	let mut tx = store.control_pool.begin(&scope).await?;
 	let queued = crate::database::native::query_scalar::<Uuid>(
-		&Query::select()
-			.column("id")
-			.from_as("execution_layer_checkpoints", "event")
-			.and_where(Expr::col("state").is_in(["pending", "uploaded"]))
-			.and_where(Expr::col("retry_at").lte(Expr::value(Utc::now())))
-			.and_where(Expr::not_exists(earlier))
-			.and_where(Expr::exists(active))
-			.order_by("retry_at", Order::Asc)
-			.limit(1)
-			.lock(LockType::Update)
-			.lock_behavior(LockBehavior::SkipLocked)
-			.to_string(PostgresQueryBuilder),
+		&next_event().to_string(PostgresQueryBuilder),
 	)
 	.scalar_optional(&mut *tx)
 	.await?;

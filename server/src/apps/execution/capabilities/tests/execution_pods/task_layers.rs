@@ -243,6 +243,61 @@ async fn release_frees_an_ended_layer_by_its_newest_checkpoint(#[future] pod: Po
 	p.close().await;
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn released_layer_reads_do_not_place_another_pod(#[future] pod: Pod) {
+	let p = pod.await;
+	let ended = p.ended_layer().await;
+	p.checkpoint(&ended, "saved", 1).await;
+	let worker = CapabilityWorker::start(&p);
+	p.wait_for(&ended, |state| state.0).await;
+	worker.stop().await;
+
+	let url = format!("/api/executions/{}/files/search", ended.run.id);
+	for task in [None, Some(ended.run.task_id)] {
+		let (status, result) = p
+			.post(
+				&url,
+				json!({"scope":"scratch","mode":"path","query":"","task":task}),
+			)
+			.await;
+		assert_eq!(status, 200, "{result}");
+		assert_eq!(result["matches"], json!([]), "{result}");
+		assert_eq!(result["read"]["source"], "task_layer", "{result}");
+		assert_eq!(result["read"]["task"], ended.run.task_id.to_string());
+		assert_eq!(result["read"]["released"], true);
+		assert_eq!(result["read"]["live"], false);
+	}
+	let (status, absent) = p
+		.post(
+			&url,
+			json!({"scope":"scratch","mode":"path","query":"","path":"unknown"}),
+		)
+		.await;
+	assert_eq!(status, 400, "{absent}");
+	assert!(
+		absent.to_string().contains("unavailable: unknown"),
+		"{absent}"
+	);
+
+	// This empty saved tree must answer the read without a Runner.
+	let (status, missing) = p
+		.post(
+			&format!("/api/executions/{}/files/read", ended.run.id),
+			json!({"path":"missing.txt","representation":"text"}),
+		)
+		.await;
+	assert_eq!(status, 400, "{missing}");
+	assert!(
+		missing
+			.to_string()
+			.contains("Scratch Space file unavailable: missing.txt"),
+		"{missing}"
+	);
+	assert_eq!(p.layer_state(&ended).await, (true, false, None, false));
+	p.close().await;
+}
+
 /// #1402 decisions 8 and 9: a participant of the Thread or the administrator
 /// of the Scratch Space discards a Layer that could not be saved; a Run (an
 /// Agent) cannot. Discarding deletes the volume, and a read of the Layer says
@@ -294,6 +349,15 @@ async fn only_a_person_discards_an_unsaved_layer_and_a_read_names_who_and_when(#
 	// The Layer cannot be discarded twice.
 	let (status, again) = p.discard(&bob, &ended).await;
 	assert_eq!(status, 409, "{again}");
+
+	let (status, own) = p
+		.post(
+			&format!("/api/executions/{}/files/read", ended.run.id),
+			json!({"path":"layer.txt","representation":"text"}),
+		)
+		.await;
+	assert_eq!(status, 404, "{own}");
+	assert!(own.to_string().contains("discarded by bob at "), "{own}");
 
 	// Another Task reads the discarded Layer: it learns who and when.
 	let (status, delegated) = p
