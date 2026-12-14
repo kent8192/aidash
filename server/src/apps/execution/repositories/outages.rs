@@ -192,12 +192,7 @@ pub(crate) fn turn_for_state(
 			return Ok(OutageTurn::Now);
 		}
 		return Ok(match release.cohort.get(&run) {
-			Some(None) => OutageTurn::Now,
-			Some(Some((_, until))) if *until <= now => OutageTurn::Now,
-			Some(Some((_, until))) => OutageTurn::At {
-				due: *until,
-				kind: kind.to_owned(),
-			},
+			Some(_) => OutageTurn::Now,
 			None => OutageTurn::Wait {
 				kind: kind.to_owned(),
 			},
@@ -438,9 +433,7 @@ impl Gate {
 					}
 					release.members.insert(self.run);
 					newly_selected.extend(release.select_cohort(now));
-					if let Some(slot) = release.cohort.get_mut(&self.run)
-						&& slot.is_none_or(|(_, until)| until <= now)
-					{
+					if let Some(slot) = release.cohort.get_mut(&self.run) {
 						let lease = Uuid::new_v4();
 						*slot = Some((lease, now + timeout + Duration::seconds(5)));
 						release.idle.remove(&self.run);

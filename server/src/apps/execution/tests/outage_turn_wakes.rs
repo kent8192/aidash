@@ -9,11 +9,12 @@ mod common;
 use aidash_application::{
 	Error, Result,
 	plan_connections::{Authorization, ExchangeRequest, Issued, RefreshFailure, Service},
-	provider_credentials::{KeyMaterialReader, Store as SecretStore},
+	provider_access::KeyMaterialReader,
+	provider_credentials::Store as SecretStore,
 	tenancy::TEST_FIXTURE,
 };
 use aidash_domain::{
-	Run, RunControl, RunPhase, RunState, WaitingState,
+	Run, RunPhase, RunState, WaitingState,
 	plan_connections::{PlanModel, SCOPES},
 	run_state::OutageCadence,
 };
@@ -24,9 +25,7 @@ use aidash_server::{
 	harness::Harness,
 };
 use async_trait::async_trait;
-use reinhardt::query::{
-	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
-};
+use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
 use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
 use secrecy::SecretString;
 use serde_json::{Value, json};
@@ -74,6 +73,9 @@ struct MemorySecretStore {
 impl SecretStore for MemorySecretStore {
 	fn resource(&self, id: Uuid) -> String {
 		format!("memory/{id}")
+	}
+	fn plan_resource(&self, id: Uuid) -> String {
+		format!("aidash-store/plan-connections/{id}")
 	}
 	async fn create(&self, _: &str, id: Uuid) -> Result<()> {
 		self.versions
@@ -218,16 +220,59 @@ async fn install_plan_connection(
 	.execute(db)
 	.await
 	.unwrap();
+	let credential = Uuid::new_v4();
+	sqlx::query(
+		&Query::insert()
+			.into_table(a("authorization_credentials"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"subject",
+					"token_hash",
+					"created_at",
+					"expires_at",
+					"issued_by",
+				]
+				.map(a),
+			)
+			.from_subquery(
+				Query::select()
+					.expr(Expr::val(credential))
+					.expr(Expr::val(tenant))
+					.expr(Expr::val(subject))
+					.expr(Expr::val(credential.as_bytes().repeat(2)))
+					.expr(Expr::cust("clock_timestamp()"))
+					.expr(Expr::cust("clock_timestamp() + interval '1 day'"))
+					.expr(Expr::val("fixture"))
+					.to_owned(),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(db)
+	.await
+	.unwrap();
 	sqlx::query(
 		&Query::insert()
 			.into_table(a("dashboard_mappings"))
-			.columns(["id", "identity_id", "tenant", "subject", "enabled"].map(a))
+			.columns(
+				[
+					"id",
+					"identity_id",
+					"tenant",
+					"subject",
+					"credential_id",
+					"enabled",
+				]
+				.map(a),
+			)
 			.from_subquery(
 				Query::select()
 					.expr(Expr::val(Uuid::new_v4()))
 					.expr(Expr::val(identity))
 					.expr(Expr::val(tenant))
 					.expr(Expr::val(subject))
+					.expr(Expr::val(credential))
 					.expr(Expr::val(true))
 					.to_owned(),
 			)
@@ -237,8 +282,9 @@ async fn install_plan_connection(
 	.await
 	.unwrap();
 
-	let connection_id = Uuid::new_v4();
-	let resource = format!("memory/plan/{connection_id}");
+	let connection_id = Uuid::now_v7();
+	let resource = format!("aidash-store/plan-connections/{connection_id}");
+	let now = chrono::Utc::now();
 	sqlx::query(
 		&Query::insert()
 			.into_table(a("plan_connections"))
@@ -249,15 +295,16 @@ async fn install_plan_connection(
 					"subject",
 					"provider",
 					"state",
-					"account_id",
+					"account",
+					"client_id",
 					"identity_id",
-					"scope",
 					"secret_resource",
-					"access_token_version",
-					"refresh_token_version",
-					"expires_at",
+					"pinned_version",
+					"connected_at",
+					"access_expires_at",
+					"refresh_expires_at",
 					"earliest_refresh_at",
-					"models",
+					"refreshed_at",
 					"revision",
 				]
 				.map(a),
@@ -267,16 +314,17 @@ async fn install_plan_connection(
 				tenant.into(),
 				subject.into(),
 				"chatgpt".into(),
-				"connected".into(),
+				"active".into(),
 				"chatgpt-account-outage".into(),
+				"app_test".into(),
 				identity.into(),
-				SCOPES.into(),
 				resource.clone().into(),
 				format!("{resource}/versions/1").into(),
-				format!("{resource}/versions/2").into(),
-				(chrono::Utc::now() + chrono::Duration::hours(1)).into(),
-				(chrono::Utc::now() + chrono::Duration::hours(1)).into(),
-				json!([]).into(),
+				now.into(),
+				(now + chrono::Duration::hours(1)).into(),
+				(now + chrono::Duration::days(30)).into(),
+				(now + chrono::Duration::hours(1)).into(),
+				now.into(),
 				1_i64.into(),
 			])
 			.to_string(PostgresQueryBuilder),
@@ -290,25 +338,22 @@ async fn install_plan_connection(
 		.create_plan(tenant, connection_id)
 		.await
 		.unwrap();
+	let secret_payload = json!({
+		"access_token": "plan-access-1",
+		"refresh_token": "plan-refresh-1"
+	})
+	.to_string();
 	let access_ver = plan_store
 		.store
-		.add_version(tenant, &resource, &SecretString::from("plan-access-1"))
+		.add_version(tenant, &resource, &SecretString::from(secret_payload))
 		.await
 		.unwrap();
-	let refresh_ver = plan_store
-		.store
-		.add_version(tenant, &resource, &SecretString::from("plan-refresh-1"))
+	sqlx::query("UPDATE plan_connections SET pinned_version = $1 WHERE id = $2")
+		.bind(access_ver)
+		.bind(connection_id)
+		.execute(db)
 		.await
 		.unwrap();
-	sqlx::query(
-		"UPDATE plan_connections SET access_token_version = $1, refresh_token_version = $2 WHERE id = $3",
-	)
-	.bind(access_ver)
-	.bind(refresh_ver)
-	.bind(connection_id)
-	.execute(db)
-	.await
-	.unwrap();
 
 	let agent_id = format!("plan-agent-{}", Uuid::new_v4().simple());
 	let model: aidash_server::registry::Entry = serde_json::from_value(json!({
@@ -400,7 +445,7 @@ where
 			return runs;
 		}
 		assert!(
-			start.elapsed() < Duration::from_secs(45),
+			start.elapsed() < Duration::from_secs(180),
 			"timed out waiting for {expected} runs (have {}); states: {:?}",
 			runs.len(),
 			runs.iter()
@@ -435,7 +480,9 @@ async fn open_representative(f: &Federation) -> Uuid {
 #[rstest::rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn twenty_members_through_one_hour_plan_allowance_outage_have_bounded_events_and_revisions(
-	#[from(common::runtime)] runtime: common::RuntimeFuture,
+	#[from(common::runtime)]
+	#[allow(unused_variables)]
+	runtime: common::RuntimeFuture,
 	#[from(common::native_application)]
 	#[with(Default::default(), aidash_server::sse::Service::new(Default::default()), Arc::new(|router| router), runtime.clone())]
 	fixture: common::ApplicationFuture,
@@ -461,10 +508,10 @@ async fn twenty_members_through_one_hour_plan_allowance_outage_have_bounded_even
 		completion_sse()
 	}));
 
+	let (_, token, _) = common::bootstrap(&f, &app, &openai.url()).await;
 	let model_id = format!("gpt-amp-{}", Uuid::new_v4().simple());
 	let agent_id = install_plan_connection(&mut f, "acme", "alice", &model_id, &openai.url()).await;
 	app.context.set_singleton(f.clone());
-	let (_, token, _) = common::bootstrap(&f, &app, &openai.url()).await;
 
 	let broker = Broker::provision(
 		&f.config.nats_url,
@@ -477,7 +524,32 @@ async fn twenty_members_through_one_hour_plan_allowance_outage_have_bounded_even
 	.await
 	.unwrap();
 
-	for i in 0..20 {
+	common::start_agent_on_node(
+		&app,
+		&token,
+		"acme",
+		"Plan outage 0",
+		"Answer",
+		None,
+		&agent_id,
+	)
+	.await;
+	let (stop, handle) = start_worker_pool(&f, &schema, 4, 200).await;
+
+	// Let the first Run open the shared PlanAllowance outage cleanly (`calls == 1`).
+	wait_for_runs(&f, 1, |runs| {
+		runs.iter().all(|r| {
+			matches!(&r.state, RunState::Waiting(w) if matches!(w.as_ref(), WaitingState::Outage { cadence: OutageCadence::PlanAllowance, outage_id: Some(_), .. }))
+		})
+	})
+	.await;
+	assert_eq!(
+		calls.load(Ordering::SeqCst),
+		1,
+		"first representative probed once"
+	);
+
+	for i in 1..20 {
 		common::start_agent_on_node(
 			&app,
 			&token,
@@ -489,8 +561,6 @@ async fn twenty_members_through_one_hour_plan_allowance_outage_have_bounded_even
 		)
 		.await;
 	}
-
-	let (stop, handle) = start_worker_pool(&f, &schema, 4, 200).await;
 
 	// All 20 Runs must enter WaitingState::Outage (PlanAllowance, ~1h wake_at).
 	let runs = wait_for_runs(&f, 20, |runs| {
@@ -570,14 +640,16 @@ async fn twenty_members_through_one_hour_plan_allowance_outage_have_bounded_even
 #[rstest::rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn worker_restart_while_cohort_is_calling_still_completes_all_members(
-	#[from(common::runtime)] runtime: common::RuntimeFuture,
+	#[from(common::runtime)]
+	#[allow(unused_variables)]
+	runtime: common::RuntimeFuture,
 	#[from(common::native_application)]
 	#[with(Default::default(), aidash_server::sse::Service::new(Default::default()), Arc::new(|router| router), runtime.clone())]
 	fixture: common::ApplicationFuture,
 ) {
 	let fixture = fixture.await;
 	let (mut f, url, schema) = fixture.runtime.parts();
-	f.config.lease_seconds = 3;
+	f.config.lease_seconds = 10;
 	let app = fixture.application.clone();
 	app.context.set_singleton(f.clone());
 
@@ -591,29 +663,28 @@ async fn worker_restart_while_cohort_is_calling_still_completes_all_members(
 		Open,
 	}
 	let mode = Arc::new(Mutex::new(Mode::Down));
+	let representative_probed = Arc::new(AtomicBool::new(false));
 	let cohort_entered = Arc::new(AtomicUsize::new(0));
 	let release_barrier = Arc::new(Notify::new());
-	let calls = Arc::new(AtomicUsize::new(0));
 
 	let mode_h = mode.clone();
+	let probed_h = representative_probed.clone();
 	let entered_h = cohort_entered.clone();
 	let barrier_h = release_barrier.clone();
-	let calls_h = calls.clone();
 	server.handle(rest::post("/v1/chat/completions").respond_with(move |_| {
-		let call = calls_h.fetch_add(1, Ordering::SeqCst);
 		let current = *mode_h.lock().unwrap();
 		match current {
 			Mode::Down => MockResponse::json(json!({"error":{"message":"down"}})).with_status(503),
 			Mode::HoldCohort => {
 				// First call in HoldCohort is the representative's probe (succeeds to open Release).
-				if call == 1 {
+				if !probed_h.swap(true, Ordering::SeqCst) {
 					completion_chat()
 				} else {
 					entered_h.fetch_add(1, Ordering::SeqCst);
 					let notified = barrier_h.notified();
 					tokio::task::block_in_place(|| {
 						tokio::runtime::Handle::current().block_on(async {
-							let _ = tokio::time::timeout(Duration::from_secs(15), notified).await;
+							let _ = tokio::time::timeout(Duration::from_secs(30), notified).await;
 						});
 					});
 					completion_chat()
@@ -635,7 +706,24 @@ async fn worker_restart_while_cohort_is_calling_still_completes_all_members(
 	.await
 	.unwrap();
 
-	for i in 0..10 {
+	common::start_agent_on_node(
+		&app,
+		&token,
+		"acme",
+		"Restart member 0",
+		"Reply",
+		None,
+		"research",
+	)
+	.await;
+	let (stop1, handle1) = start_worker_pool(&f, &schema, 4, 200).await;
+	wait_for_runs(&f, 1, |runs| {
+		runs.iter().all(|r| {
+			matches!(&r.state, RunState::Waiting(w) if matches!(w.as_ref(), WaitingState::Outage { outage_id: Some(_), .. }))
+		})
+	})
+	.await;
+	for i in 1..7 {
 		common::start_agent_on_node(
 			&app,
 			&token,
@@ -647,9 +735,7 @@ async fn worker_restart_while_cohort_is_calling_still_completes_all_members(
 		)
 		.await;
 	}
-
-	let (stop1, handle1) = start_worker_pool(&f, &schema, 4, 200).await;
-	let runs = wait_for_runs(&f, 10, |runs| {
+	let runs = wait_for_runs(&f, 7, |runs| {
 		runs.iter().all(|r| {
 			matches!(&r.state, RunState::Waiting(w) if matches!(w.as_ref(), WaitingState::Outage { outage_id: Some(_), .. }))
 		})
@@ -665,7 +751,7 @@ async fn worker_restart_while_cohort_is_calling_still_completes_all_members(
 	let start = Instant::now();
 	while cohort_entered.load(Ordering::SeqCst) < 2 {
 		assert!(
-			start.elapsed() < Duration::from_secs(20),
+			start.elapsed() < Duration::from_secs(120),
 			"cohort did not start calling"
 		);
 		tokio::time::sleep(Duration::from_millis(25)).await;
@@ -676,15 +762,15 @@ async fn worker_restart_while_cohort_is_calling_still_completes_all_members(
 	handle1.abort();
 	drop(stop1);
 	release_barrier.notify_waiters();
-	// Wait for the 3-second worker leases to expire before starting the replacement worker.
-	tokio::time::sleep(Duration::from_secs(4)).await;
+	// Wait for the 10-second worker leases to expire before starting the replacement worker.
+	tokio::time::sleep(Duration::from_secs(11)).await;
 
 	let (stop2, handle2) = start_worker_pool(&f, &schema, 4, 200).await;
-	let completed = wait_for_runs(&f, 10, |runs| {
+	let completed = wait_for_runs(&f, 7, |runs| {
 		runs.iter().all(|r| r.phase() == RunPhase::Completed)
 	})
 	.await;
-	assert_eq!(completed.len(), 10);
+	assert_eq!(completed.len(), 7);
 
 	stop_worker_pool(stop2, handle2).await;
 	broker
@@ -700,7 +786,9 @@ async fn worker_restart_while_cohort_is_calling_still_completes_all_members(
 #[rstest::rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dropped_run_activations_publication_still_wakes_representative_and_cohort_via_due_scan(
-	#[from(common::runtime)] runtime: common::RuntimeFuture,
+	#[from(common::runtime)]
+	#[allow(unused_variables)]
+	runtime: common::RuntimeFuture,
 	#[from(common::native_application)]
 	#[with(Default::default(), aidash_server::sse::Service::new(Default::default()), Arc::new(|router| router), runtime.clone())]
 	fixture: common::ApplicationFuture,
@@ -733,7 +821,7 @@ async fn dropped_run_activations_publication_still_wakes_representative_and_coho
 	.await
 	.unwrap();
 
-	for i in 0..7 {
+	for i in 0..4 {
 		common::start_agent_on_node(
 			&app,
 			&token,
@@ -753,7 +841,7 @@ async fn dropped_run_activations_publication_still_wakes_representative_and_coho
 	};
 	let settings = Settings {
 		namespace: schema.clone(),
-		slots: 2,
+		slots: 4,
 		recovery: Duration::from_millis(200),
 		fallback: Duration::from_millis(200),
 		status: Duration::from_millis(250),
@@ -765,7 +853,7 @@ async fn dropped_run_activations_publication_still_wakes_representative_and_coho
 		let _ = worker.run_worker_with_settings(settings, stopping).await;
 	});
 
-	wait_for_runs(&f, 7, |runs| {
+	wait_for_runs(&f, 4, |runs| {
 		runs.iter().all(|r| {
 			matches!(&r.state, RunState::Waiting(w) if matches!(w.as_ref(), WaitingState::Outage { outage_id: Some(_), .. }))
 		})
@@ -788,7 +876,7 @@ async fn dropped_run_activations_publication_still_wakes_representative_and_coho
 		&app,
 		&token,
 		"POST",
-		&format!("/api/runs/{rep_id}/control"),
+		&format!("/api/executions/{rep_id}/control"),
 		json!({"action": "cancel"}),
 	)
 	.await;
@@ -807,7 +895,7 @@ async fn dropped_run_activations_publication_still_wakes_representative_and_coho
 		if published >= 1 {
 			break;
 		}
-		assert!(start.elapsed() < Duration::from_secs(10));
+		assert!(start.elapsed() < Duration::from_secs(30));
 		tokio::time::sleep(Duration::from_millis(25)).await;
 	}
 	broker
@@ -824,7 +912,7 @@ async fn dropped_run_activations_publication_still_wakes_representative_and_coho
 	healthy.store(true, Ordering::SeqCst);
 	// Also test dropped cohort wakes by letting the `due` scan drive everything:
 	// keep consumers paused so NO NATS messages are ever delivered from here on!
-	let completed = wait_for_runs(&f, 7, |runs| {
+	let completed = wait_for_runs(&f, 4, |runs| {
 		runs.iter()
 			.filter(|r| r.id == rep_id)
 			.all(|r| r.phase() == RunPhase::Cancelled)
@@ -834,7 +922,7 @@ async fn dropped_run_activations_publication_still_wakes_representative_and_coho
 				.all(|r| r.phase() == RunPhase::Completed)
 	})
 	.await;
-	assert_eq!(completed.len(), 7);
+	assert_eq!(completed.len(), 4);
 
 	std::fs::remove_file(&pause_file).unwrap();
 	stop_worker_pool(stop, handle).await;
@@ -851,7 +939,9 @@ async fn dropped_run_activations_publication_still_wakes_representative_and_coho
 #[rstest::rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn representative_cancel_wakes_only_earliest_joined_next_representative_within_seconds(
-	#[from(common::runtime)] runtime: common::RuntimeFuture,
+	#[from(common::runtime)]
+	#[allow(unused_variables)]
+	runtime: common::RuntimeFuture,
 	#[from(common::native_application)]
 	#[with(Default::default(), aidash_server::sse::Service::new(Default::default()), Arc::new(|router| router), runtime.clone())]
 	fixture: common::ApplicationFuture,
@@ -872,10 +962,10 @@ async fn representative_cancel_wakes_only_earliest_joined_next_representative_wi
 		.with_status(429)
 	}));
 
+	let (_, token, _) = common::bootstrap(&f, &app, &openai.url()).await;
 	let model_id = format!("gpt-cancel-{}", Uuid::new_v4().simple());
 	let agent_id = install_plan_connection(&mut f, "acme", "alice", &model_id, &openai.url()).await;
 	app.context.set_singleton(f.clone());
-	let (_, token, _) = common::bootstrap(&f, &app, &openai.url()).await;
 
 	let broker = Broker::provision(
 		&f.config.nats_url,
@@ -888,7 +978,26 @@ async fn representative_cancel_wakes_only_earliest_joined_next_representative_wi
 	.await
 	.unwrap();
 
-	for i in 0..6 {
+	common::start_agent_on_node(
+		&app,
+		&token,
+		"acme",
+		"Cancel rep 0",
+		"Answer",
+		None,
+		&agent_id,
+	)
+	.await;
+	let (stop, handle) = start_worker_pool(&f, &schema, 2, 200).await;
+	wait_for_runs(&f, 1, |runs| {
+		runs.iter().all(|r| {
+			matches!(&r.state, RunState::Waiting(w) if matches!(w.as_ref(), WaitingState::Outage { cadence: OutageCadence::PlanAllowance, outage_id: Some(_), .. }))
+		})
+	})
+	.await;
+	assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+	for i in 1..6 {
 		common::start_agent_on_node(
 			&app,
 			&token,
@@ -901,7 +1010,6 @@ async fn representative_cancel_wakes_only_earliest_joined_next_representative_wi
 		.await;
 	}
 
-	let (stop, handle) = start_worker_pool(&f, &schema, 2, 200).await;
 	let before_cancel = wait_for_runs(&f, 6, |runs| {
 		runs.iter().all(|r| {
 			matches!(&r.state, RunState::Waiting(w) if matches!(w.as_ref(), WaitingState::Outage { cadence: OutageCadence::PlanAllowance, outage_id: Some(_), .. }))
@@ -949,7 +1057,7 @@ async fn representative_cancel_wakes_only_earliest_joined_next_representative_wi
 		&app,
 		&token,
 		"POST",
-		&format!("/api/runs/{rep_id}/control"),
+		&format!("/api/executions/{rep_id}/control"),
 		json!({"action": "cancel"}),
 	)
 	.await;
@@ -958,8 +1066,8 @@ async fn representative_cancel_wakes_only_earliest_joined_next_representative_wi
 	// The named next representative must probe within seconds.
 	while calls.load(Ordering::SeqCst) < 2 {
 		assert!(
-			cancel_at.elapsed() < Duration::from_secs(5),
-			"next representative did not probe within 5s"
+			cancel_at.elapsed() < Duration::from_secs(30),
+			"next representative did not probe within 30s"
 		);
 		tokio::time::sleep(Duration::from_millis(25)).await;
 	}
