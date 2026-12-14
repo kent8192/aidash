@@ -535,6 +535,7 @@ impl Entry {
 				&& !matches!(
 					self.version.as_str(),
 					conductor::VERSION
+						| conductor::ASK_VERIFICATION_VERSION
 						| conductor::WORK_QUEUE_ITEMS_VERSION
 						| conductor::DISCOVERY_VERSION
 						| conductor::REGISTRY_VERSION
@@ -750,9 +751,9 @@ impl QualifiedRef {
 				"subnode_task" => "1.4.0",
 				"workspace_read" | "task_create" | "task_delegate" | "memory_mutate"
 				| "file_read" | "duty_create" | "duty_update" | "agent_discover"
-				| "goal_propose" => "1.3.0",
+				| "goal_propose" | "topology_check" | "topology_apply" => "1.3.0",
 				"workspace_search" | "workspace_message" | "thread_read" | "file_search"
-				| "topology_check" | "topology_apply" | "task_plan_apply" => "1.2.0",
+				| "task_plan_apply" => "1.2.0",
 				"workspace_observe" | "thread_observe" | "thread_search" | "thread_message"
 				| "attachment_copy" | "task_assign" | "workspace_wait" | "human_request"
 				| "skill_read" | "work_handoff" | "pass" | "playbook_read" | "work_return"

@@ -186,6 +186,39 @@ export type TaskPlanSnapshot = {
   /** The Playbooks this Thread used and each change from them (#1497 §4). */
   playbooks: PlaybookPlanView | null;
 };
+export type MigrationMode = "automatic" | "approval_required" | "fixed";
+export type MigrationDestination = {
+  holder: string;
+  instruction: string;
+  units?: string[];
+};
+export type MigrationMapping = {
+  sources: string[];
+  destinations: MigrationDestination[];
+  units?: string[];
+  overlap_reason?: string;
+  retire_reason?: string;
+  select_holder?: string;
+};
+export type MigrationPlan = {
+  id: string;
+  reason: string;
+  evidence: string;
+  mappings: MigrationMapping[];
+};
+export type MigrationRecord = {
+  id: string;
+  reason: string;
+  evidence?: string;
+  from_revision: number;
+  to_revision: number;
+  mappings: MigrationMapping[];
+  status: string;
+};
+export type WorkPiece = {
+  id: string;
+  holder: string;
+};
 export type Snapshot = {
   conducted: boolean;
   conductor: {
@@ -205,6 +238,9 @@ export type Snapshot = {
   can_write?: boolean;
   task_plan?: TaskPlanSnapshot;
   thread_ids?: Record<string, string>;
+  migrations?: MigrationRecord[];
+  work_pieces?: WorkPiece[];
+  migration_mode?: MigrationMode;
 };
 const base = (id: string) =>
   "/api/threads/" + encodeURIComponent(id) + "/topology";
@@ -219,6 +255,7 @@ export type MarkKind =
   | "topology_update"
   | "task_plan_revision"
   | "topology_request"
+  | "topology_migration"
   | "question"
   | "failure"
   | "verdict"
@@ -230,6 +267,7 @@ export type Mark = {
   summary: string;
   request?: string | null;
   reasons?: string[];
+  migration?: MigrationRecord;
   snapshot: Snapshot;
 };
 export type Replay = { started_at: string; initial: Snapshot; events: Mark[] };
@@ -287,6 +325,9 @@ export type EditRequest = {
   reason: string;
   summary: string;
   changes: import("./edit-model").Change[];
+  migration?: MigrationPlan;
+  migration_mode?: MigrationMode;
+  approve_migration?: boolean;
 };
 export const sendRequest = (id: string, request: EditRequest, key: string) =>
   apiFetch<{

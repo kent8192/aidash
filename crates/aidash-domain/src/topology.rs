@@ -2,6 +2,7 @@
 mod document;
 mod form;
 pub mod journal;
+pub mod migration;
 mod relations;
 pub mod task_plan;
 pub mod team;

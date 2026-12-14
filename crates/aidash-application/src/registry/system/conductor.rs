@@ -4,8 +4,9 @@ use aidash_domain::registry::{
 	bindings::{QualifiedRef, builtin_agents},
 };
 pub use aidash_domain::tool::conductor::{
-	DISCOVERY_VERSION, ID, INTAKE_VERSION, PLAYBOOK_VERSION, QUEUE_SIZING_VERSION,
-	REGISTRY_VERSION, THREADS_VERSION, TOPOLOGY_VERSION, VERSION, WORK_QUEUE_ITEMS_VERSION,
+	ASK_VERIFICATION_VERSION, DISCOVERY_VERSION, ID, INTAKE_VERSION, PLAYBOOK_VERSION,
+	QUEUE_SIZING_VERSION, REGISTRY_VERSION, THREADS_VERSION, TOPOLOGY_VERSION, VERSION,
+	WORK_QUEUE_ITEMS_VERSION,
 };
 use aidash_domain::{
 	exposure::ExposurePolicy,
@@ -20,7 +21,10 @@ pub fn definitions(node: &str) -> crate::Result<[Entry; 2]> {
 
 pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Result<[Entry; 2]> {
 	let guide_text = include_str!("conducting-guide.md");
-	let mut instructions = if matches!(version, VERSION | WORK_QUEUE_ITEMS_VERSION) {
+	let mut instructions = if matches!(
+		version,
+		VERSION | ASK_VERIFICATION_VERSION | WORK_QUEUE_ITEMS_VERSION
+	) {
 		include_str!("conducting-guide-0.1.10.txt").to_owned()
 	} else if matches!(version, DISCOVERY_VERSION | REGISTRY_VERSION) {
 		// Only the current Registry guide uses written Threads. Preserve
@@ -92,8 +96,16 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 	) {
 		instructions.push_str(include_str!("conducting-request-research.md"));
 	}
-	if version == VERSION {
+	if matches!(version, VERSION | ASK_VERIFICATION_VERSION) {
 		instructions.push_str("\n## Check downstream acceptance\nUse queue_wave_read with the queue and the host-assigned wave ID. A completed item can have undecided, held or rejected deliveries. If a later Goal needs specific recipients to accept, declare load_balancing[].acceptance with recipients and optional require_evidence. Never put that condition in the sending item's completion criteria. Only the recipient can use queue_delivery_read and queue_delivery_decide. An answered Ask establishes routing, not correctness. Act on a blocked requirement by revising the plan.\n");
+	}
+	if version == VERSION {
+		instructions.push_str(r#"
+## Plan work migration across Topologies
+Reconsider the team on a material change, blocked work or repeated failure. Weigh handoff cost, time and quality. Let Work Queues scale first.
+Use topology_check to inspect work_pieces. Supply migration with a unique id, reason, new evidence and mappings. Repeat an id only for an identical retry. Map changed work only. Resolve select_holder with empty sources before applying explicit source IDs. Cover all units on splits, explain duplicates with overlap_reason, and give a retire_reason for empty destinations. Retirement never satisfies a Goal.
+Honor Graph View mappings and migration_mode. In automatic mode obtain approval for new rights, disclosures or irreversible loss. In approval_required mode obtain it for each change. Keep a fixed team until the requester permits a change. Only the requester can set approve_migration. Keep private material out of handoffs.
+"#);
 	}
 	let guide = json!({"id":GUIDE,"kind":"skill","version":version,
 		"name":{"en":"Conducting guide"},"description":{"en":"Settle a request, choose its team and judge the result."},
@@ -108,7 +120,7 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 		exposure = ExposurePolicy::Deferred(aidash_domain::exposure::DeferredBudgets {
 			// Keep the schema-bearing tools eager and leave room for a
 			// discoverable tool beside the Conductor's initial tool set.
-			schema_bytes: if version == VERSION {
+			schema_bytes: if matches!(version, VERSION | ASK_VERIFICATION_VERSION) {
 				56_000
 			} else if matches!(
 				version,
@@ -122,7 +134,10 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 			} else {
 				aidash_domain::exposure::DeferredBudgets::default().schema_bytes
 			},
-			skill_bytes: if matches!(version, VERSION | WORK_QUEUE_ITEMS_VERSION) {
+			skill_bytes: if matches!(
+				version,
+				VERSION | ASK_VERIFICATION_VERSION | WORK_QUEUE_ITEMS_VERSION
+			) {
 				56_000
 			} else {
 				50_000
@@ -141,14 +156,25 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 			.map(|target| json!({"kind":"tool","target":target})),
 		);
 	}
-	let wave_read: &[&str] = if version == VERSION {
+	let wave_read: &[&str] = if matches!(version, VERSION | ASK_VERIFICATION_VERSION) {
 		&["queue_wave_read"]
 	} else {
 		&[]
 	};
 	for &name in tools_for(version).iter().chain(plan_tools).chain(wave_read) {
 		let mut target = QualifiedRef::builtin(node, name);
-		if version == PLAYBOOK_VERSION {
+		if version == VERSION {
+			if matches!(name, "topology_check" | "topology_apply") {
+				target.version = "1.3.0".into();
+			}
+		} else if matches!(
+			version,
+			ASK_VERIFICATION_VERSION | WORK_QUEUE_ITEMS_VERSION | DISCOVERY_VERSION
+		) {
+			if matches!(name, "topology_check" | "topology_apply") {
+				target.version = "1.2.0".into();
+			}
+		} else if version == PLAYBOOK_VERSION {
 			match name {
 				"goal_propose" => target.version = "1.2.0".into(),
 				"playbook_read" => target.version = "1.0.0".into(),
@@ -157,10 +183,7 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 				}
 				_ => {}
 			}
-		} else if !matches!(
-			version,
-			VERSION | WORK_QUEUE_ITEMS_VERSION | DISCOVERY_VERSION
-		) {
+		} else {
 			match name {
 				"goal_propose" => target.version = "1.1.0".into(),
 				"topology_check" | "topology_apply" | "task_plan_apply" => {
@@ -247,6 +270,7 @@ mod tests {
 			(REGISTRY_VERSION, "1.3.0", "1.1.0"),
 			(DISCOVERY_VERSION, "1.3.0", "1.3.0"),
 			(WORK_QUEUE_ITEMS_VERSION, "1.3.0", "1.3.0"),
+			(ASK_VERIFICATION_VERSION, "1.3.0", "1.3.0"),
 			(VERSION, "1.3.0", "1.3.0"),
 		] {
 			let [_, mut agent] = definitions_for_version(node, version).unwrap();
@@ -276,7 +300,20 @@ mod tests {
 			old.config["instructions"],
 			include_str!("conducting-guide-0.1.10.txt")
 		);
-		assert!(text.starts_with(include_str!("conducting-guide-0.1.10.txt")));
+		let [ask_verification, _] =
+			definitions_for_version("aidash://test", ASK_VERIFICATION_VERSION).unwrap();
+		let ask_text = ask_verification.config["instructions"].as_str().unwrap();
+		assert!(ask_text.starts_with(include_str!("conducting-guide-0.1.10.txt")));
+		assert!(ask_text.contains("## Check downstream acceptance"));
+		assert!(!ask_text.contains("## Plan work migration across Topologies"));
+		assert!(text.starts_with(ask_text));
+		assert!(text.contains("## Plan work migration across Topologies"));
+		assert!(text.contains("work_pieces"));
+		assert!(text.contains("migration_mode"));
+		assert!(text.contains("approve_migration"));
+		assert!(text.contains("select_holder"));
+		assert!(text.contains("overlap_reason"));
+		assert!(text.contains("retire_reason"));
 		assert!(text.contains("queue_wave_read"));
 		assert!(text.contains("Leave the Node out to search every Node you can reach."));
 		assert!(text.contains("A Node seat may also name a visible `agent` on that Node."));
@@ -444,6 +481,8 @@ mod tests {
 			definitions_for_version(node, DISCOVERY_VERSION).unwrap();
 		let [work_queue_items, work_queue_items_agent] =
 			definitions_for_version(node, WORK_QUEUE_ITEMS_VERSION).unwrap();
+		let [ask_verification, ask_verification_agent] =
+			definitions_for_version(node, ASK_VERIFICATION_VERSION).unwrap();
 		let [current, current_agent] = definitions(node).unwrap();
 		assert_eq!(
 			previous.config["instructions"],
@@ -522,6 +561,7 @@ mod tests {
 			(registry, registry_agent),
 			(discovery, discovery_agent),
 			(work_queue_items, work_queue_items_agent),
+			(ask_verification, ask_verification_agent),
 			(current, current_agent),
 		] {
 			assert_eq!(

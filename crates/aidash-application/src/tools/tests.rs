@@ -786,8 +786,8 @@ fn playbook_read_and_goal_propose_accept_implicit_latest_and_exact_versions() {
 #[tokio::test]
 async fn each_conductor_invokes_only_its_published_selection_tools(mut fixture: Fixture) {
 	use aidash_domain::tool::conductor::{
-		DISCOVERY_VERSION, ID, PLAYBOOK_VERSION, REGISTRY_VERSION, VERSION,
-		WORK_QUEUE_ITEMS_VERSION,
+		ASK_VERIFICATION_VERSION, DISCOVERY_VERSION, ID, PLAYBOOK_VERSION, REGISTRY_VERSION,
+		VERSION, WORK_QUEUE_ITEMS_VERSION,
 	};
 	fixture.run.agent_id = ID.into();
 	let tools = builtins();
@@ -831,6 +831,12 @@ async fn each_conductor_invokes_only_its_published_selection_tools(mut fixture: 
 			implicit.clone(),
 			true,
 		),
+		(
+			ASK_VERIFICATION_VERSION,
+			"goal_propose",
+			implicit.clone(),
+			true,
+		),
 		(VERSION, "topology_search", json!({"query":"Review"}), false),
 		(VERSION, "goal_propose", saved, false),
 		(VERSION, "goal_propose", implicit, true),
@@ -856,7 +862,7 @@ async fn each_conductor_invokes_only_its_published_selection_tools(mut fixture: 
 			);
 		}
 	}
-	assert_eq!(*fixture.operations.calls.lock().unwrap(), ["conduct"; 8]);
+	assert_eq!(*fixture.operations.calls.lock().unwrap(), ["conduct"; 9]);
 }
 
 #[test]
@@ -2310,4 +2316,179 @@ async fn queue_wave_read_allows_feeder_and_current_conductor_only(mut fixture: F
 		tool.invoke(&prior_ctx, with_recipients, "wave-prior").await,
 		Err(Error::Forbidden)
 	));
+}
+
+#[rstest]
+#[case("topology_check")]
+#[case("topology_apply")]
+#[tokio::test]
+async fn topology_tools_validate_and_forward_optional_migration(
+	mut fixture: Fixture,
+	#[case] name: &str,
+) {
+	use aidash_domain::tool::conductor::{ID, VERSION};
+
+	fixture.run.agent_id = ID.into();
+	fixture.run.agent_version = VERSION.into();
+	let tool = builtins().remove(name).unwrap();
+	let spec = tool.specification().parameters;
+	let ctx = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+
+	let full_migration = json!({
+		"id": "mig-1",
+		"reason": "Split overloaded drafting piece across three writers",
+		"evidence": "Writer stalled on chapter 3 review ask",
+		"mappings": [
+			{
+				"sources": ["piece-1"],
+				"destinations": [
+					{"holder": "writer-b", "instruction": "Draft chapters 1-3", "units": ["ch-1", "ch-2", "ch-3"]},
+					{"holder": "writer-c", "instruction": "Draft chapters 4-9", "units": ["ch-4..9"]}
+				],
+				"units": ["ch-1", "ch-2", "ch-3", "ch-4..9"],
+				"overlap_reason": null,
+				"retire_reason": null,
+				"select_holder": null
+			},
+			{
+				"sources": [],
+				"destinations": [],
+				"select_holder": "writer-a",
+				"retire_reason": "Obsolete duplicate draft",
+				"overlap_reason": "Intentional parallel verification check"
+			}
+		]
+	});
+
+	let without_migration = json!({"document": "{}"});
+	let null_migration = json!({"document": "{}", "migration": null});
+	let with_migration = json!({"document": "{}", "migration": full_migration});
+
+	for payload in [&without_migration, &null_migration, &with_migration] {
+		super::check_call_arguments(name, &spec, payload).unwrap();
+	}
+
+	tool.invoke(&ctx, null_migration, "mig-null").await.unwrap();
+	tool.invoke(&ctx, with_migration, "mig-full").await.unwrap();
+
+	let inputs = fixture.operations.inputs.lock().unwrap();
+	assert_eq!(inputs[0].1["operation"], name);
+	assert_eq!(inputs[0].1["input"], json!({"document": "{}"}));
+	assert_eq!(inputs[1].1["operation"], name);
+	assert_eq!(
+		inputs[1].1["input"]["migration"],
+		json!({
+			"id": "mig-1",
+			"reason": "Split overloaded drafting piece across three writers",
+			"evidence": "Writer stalled on chapter 3 review ask",
+			"mappings": [
+				{
+					"sources": ["piece-1"],
+					"destinations": [
+						{"holder": "writer-b", "instruction": "Draft chapters 1-3", "units": ["ch-1", "ch-2", "ch-3"]},
+						{"holder": "writer-c", "instruction": "Draft chapters 4-9", "units": ["ch-4..9"]}
+					],
+					"units": ["ch-1", "ch-2", "ch-3", "ch-4..9"]
+				},
+				{
+					"sources": [],
+					"destinations": [],
+					"select_holder": "writer-a",
+					"retire_reason": "Obsolete duplicate draft",
+					"overlap_reason": "Intentional parallel verification check"
+				}
+			]
+		})
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn topology_migration_rejects_invalid_or_approval_fields_and_is_absent_from_task_plan_apply(
+	mut fixture: Fixture,
+) {
+	use aidash_domain::tool::conductor::{ID, VERSION};
+
+	fixture.run.agent_id = ID.into();
+	fixture.run.agent_version = VERSION.into();
+	let ctx = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+
+	for name in ["topology_check", "topology_apply"] {
+		let tool = builtins().remove(name).unwrap();
+		let spec = tool.specification().parameters;
+		for invalid in [
+			json!({"document": "{}", "migration": {"id": "", "reason": "r", "evidence": "e", "mappings": []}}),
+			json!({"document": "{}", "migration": {"id": "m1", "reason": "r", "mappings": []}}),
+			json!({"document": "{}", "migration": {"id": "m1", "reason": "r", "evidence": "e", "mappings": [], "approve_migration": true}}),
+			json!({"document": "{}", "migration": {"id": "m1", "reason": "r", "evidence": "e", "mappings": [{"sources": "piece-1", "destinations": []}]}}),
+		] {
+			assert!(matches!(
+				super::check_call_arguments(name, &spec, &invalid),
+				Err(Error::Invalid(_))
+			));
+			assert!(matches!(
+				tool.invoke(&ctx, invalid, "bad-mig").await,
+				Err(Error::Invalid(_))
+			));
+		}
+	}
+
+	let plan_apply = builtins().remove("task_plan_apply").unwrap();
+	let plan_spec = plan_apply.specification().parameters;
+	assert!(plan_apply.schema["properties"].get("migration").is_none());
+	let disallowed = json!({
+		"document": "{}",
+		"migration": {"id": "m1", "reason": "r", "evidence": "e", "mappings": []}
+	});
+	assert!(matches!(
+		super::check_call_arguments("task_plan_apply", &plan_spec, &disallowed),
+		Err(Error::Invalid(_))
+	));
+	assert!(matches!(
+		plan_apply.invoke(&ctx, disallowed, "plan-mig").await,
+		Err(Error::Invalid(_))
+	));
+	assert!(fixture.operations.calls.lock().unwrap().is_empty());
+}
+
+#[rstest]
+#[case("topology_check")]
+#[case("topology_apply")]
+#[tokio::test]
+async fn prior_conductors_reject_migration_while_accepting_legacy_calls(
+	mut fixture: Fixture,
+	#[case] name: &str,
+) {
+	use aidash_domain::tool::conductor::{ASK_VERIFICATION_VERSION, ID, WORK_QUEUE_ITEMS_VERSION};
+
+	fixture.run.agent_id = ID.into();
+	let tool = builtins().remove(name).unwrap();
+	for version in [ASK_VERIFICATION_VERSION, WORK_QUEUE_ITEMS_VERSION] {
+		fixture.run.agent_version = version.into();
+		let ctx = ToolContext {
+			operations: &fixture.operations,
+			run: &fixture.run,
+		};
+		let with_migration = json!({
+			"document": "{}",
+			"migration": {"id": "m1", "reason": "r", "evidence": "e", "mappings": []}
+		});
+		assert!(matches!(
+			tool.invoke(&ctx, with_migration, "legacy-mig").await,
+			Err(Error::Invalid(_))
+		));
+		tool.invoke(&ctx, json!({"document": "{}"}), "legacy-ok")
+			.await
+			.unwrap();
+	}
+	assert_eq!(
+		*fixture.operations.calls.lock().unwrap(),
+		["conduct", "conduct"]
+	);
 }

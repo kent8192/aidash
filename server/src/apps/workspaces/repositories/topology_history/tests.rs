@@ -1880,11 +1880,26 @@ async fn deliveries_capture_decision_only_deltas_and_enforce_current_task_source
 		"exit_points": ["translator", "collector"],
 		"why_entry_exit": "Feeder submits and recipients decide."
 	});
+	// Replay checks the Run which authored the Topology before disclosing
+	// deliveries. Use the Root Task's Run, as the Conductor does on apply.
+	let conductor_run_id = Uuid::new_v4();
+	insert_test_run(
+		&mut *tx,
+		conductor_run_id,
+		tenant,
+		&store.deployment,
+		root_task.id,
+		card.id,
+		&node,
+		t0,
+	)
+	.await;
 	crate::apps::execution::models::event_records::append(
 		&mut *tx,
 		Some(card.id),
 		"topology.updated",
 		json!({
+			"run_id": conductor_run_id,
 			"revision": 1,
 			"links": {},
 			"reasons": [],
@@ -2047,6 +2062,7 @@ async fn deliveries_capture_decision_only_deltas_and_enforce_current_task_source
 		.filter(|m| m.kind != "topology_update")
 		.collect();
 	assert_eq!(q_marks.len(), 3);
+	assert!(q_marks.iter().all(|mark| mark.snapshot.topology.is_some()));
 	assert_eq!(
 		q_marks[0].snapshot.work_queues[0].items[0].deliveries,
 		vec![d_trans.clone(), d_col_undecided]

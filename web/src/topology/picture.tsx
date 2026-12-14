@@ -5,8 +5,10 @@ import { useI18n } from "../ui";
 import type {
   ManifestEntry,
   MemberState,
+  MigrationRecord,
   QueueLimit,
   Snapshot,
+  WorkPiece,
   WorkQueueSummary,
 } from "./api";
 import {
@@ -19,6 +21,8 @@ import {
   type Topology,
 } from "./document";
 import { TopologyGraph } from "./graph";
+import { migrationVisualLinks, resolveSelectedPiece } from "./migration";
+import { MigrationHistorySection, MigrationModeBadge } from "./migration-panel";
 import {
   deliveryCountLabels,
   formatWaveLabel,
@@ -408,6 +412,8 @@ type Props = {
   workQueues?: WorkQueueSummary[];
   queueLimits?: QueueLimit[];
   threadIds?: Record<string, string>;
+  migrations?: MigrationRecord[];
+  workPieces?: WorkPiece[];
   laneHistory?: (id: string) => ReactNode;
   changed?: string[];
 };
@@ -418,6 +424,8 @@ export function TopologyPicture({
   workQueues = [],
   queueLimits = [],
   threadIds = {},
+  migrations = [],
+  workPieces = [],
   changed = [],
   laneHistory,
 }: Props) {
@@ -426,6 +434,18 @@ export function TopologyPicture({
   const [selectedLink, selectLink] = useState("");
   const [selectedQueue, selectQueue] = useState("");
   const [selectedItemId, selectItem] = useState("");
+  const [selectedPieceId, selectPiece] = useState("");
+  const resolvedPieceId = resolveSelectedPiece(
+    selectedPieceId,
+    workPieces,
+    migrations,
+  );
+  const migrationLinks = migrationVisualLinks(
+    doc,
+    workPieces,
+    migrations,
+    resolvedPieceId || undefined,
+  );
   const state = new Map(states.map((p) => [p.id, p]));
   const queueMap = new Map(workQueues.map((q) => [q.queue, q]));
   const p = doc.participants.find((p) => p.id === selected);
@@ -466,6 +486,7 @@ export function TopologyPicture({
       <TopologyGraph
         doc={doc}
         changed={changed}
+        migrationLinks={migrationLinks}
         selectMember={choose}
         selectThread={link}
         queueBadge={(queue) => (
@@ -732,6 +753,14 @@ export function TopologyPicture({
           )}
         </section>
       )}
+      <MigrationHistorySection
+        topologyRevision={topologyRevision}
+        migrations={migrations}
+        workPieces={workPieces}
+        workQueues={workQueues}
+        selectedPieceId={resolvedPieceId}
+        onSelectPiece={selectPiece}
+      />
       <ul aria-label={t("topLanes")} className="divide-y rounded border">
         {doc.participants.map((m) => (
           <li key={m.id} className="p-2 text-sm">
@@ -773,7 +802,12 @@ export function TopologyFrame({
           {t("taskGoal")} · {c.goal.goal}
         </p>
       )}
-      {snapshot.topology && (
+      {snapshot.migration_mode && (
+        <div className="flex flex-wrap items-center gap-2">
+          <MigrationModeBadge mode={snapshot.migration_mode} />
+        </div>
+      )}
+      {snapshot.topology ? (
         <>
           <p className="text-xs text-muted-foreground">
             {t("wqRevision")}: {snapshot.topology.revision}
@@ -785,10 +819,18 @@ export function TopologyFrame({
             workQueues={snapshot.work_queues}
             queueLimits={snapshot.queue_limits}
             threadIds={snapshot.thread_ids}
+            migrations={snapshot.migrations}
+            workPieces={snapshot.work_pieces}
             changed={changed}
             laneHistory={laneHistory}
           />
         </>
+      ) : (
+        <MigrationHistorySection
+          migrations={snapshot.migrations}
+          workPieces={snapshot.work_pieces}
+          workQueues={snapshot.work_queues}
+        />
       )}
     </>
   );

@@ -86,8 +86,24 @@ pub(crate) fn reserve_node(runtime: &mut teams::Runtime, key: &str, task: Uuid) 
 
 pub(super) fn acknowledge_node(runtime: &mut teams::Runtime, key: &str, task: Uuid) -> bool {
 	let mut changed = false;
-	for d in results_mut(runtime) {
-		changed |= d.acknowledge_node(key, task);
+	for q in runtime.queues.values_mut() {
+		for exec in q.executions.values_mut() {
+			let mut delivered_recipients = Vec::new();
+			for d in exec.deliveries.values_mut() {
+				if d.acknowledge_node(key, task) {
+					d.waiting_for_evidence = false;
+					delivered_recipients.push(d.recipient.clone());
+					changed = true;
+				}
+			}
+			for recipient in delivered_recipients {
+				if !exec.history.iter().any(|e| {
+					e.operation == "deliver" && e.to.as_deref() == Some(recipient.as_str())
+				}) {
+					exec.push_event("deliver", None, Some(recipient), None, None, None, None);
+				}
+			}
+		}
 	}
 	changed
 }
@@ -170,7 +186,7 @@ pub(crate) fn authorize(state: &Saved, run: &Run, who: &str, input: &Value) -> R
 /// As for a handoff, an inherited lease can check the source Threads only
 /// during the proof. Derive every ID from journaled work. The original
 /// subject chain, policies, Read Recheck and any grant still apply.
-async fn proof_context(
+pub(super) async fn proof_context(
 	access: &mut Access,
 	q: &WorkQueueRuntime,
 	items: &[&str],
@@ -252,7 +268,7 @@ async fn proof_context(
 
 /// Check the same Task, descendant, Run and completion visibility as Replay.
 /// Never interpret a redacted or missing history as a skipped optional Ask.
-async fn visible(access: &mut Access, q: &WorkQueueRuntime, item: &str) -> Result<bool> {
+pub(super) async fn visible(access: &mut Access, q: &WorkQueueRuntime, item: &str) -> Result<bool> {
 	let mut summary = q.summary();
 	summary.items.retain(|entry| entry.item_id == item);
 	// A recipient never requests another recipient's decision.
@@ -262,6 +278,7 @@ async fn visible(access: &mut Access, q: &WorkQueueRuntime, item: &str) -> Resul
 	filter_current_queues(access, std::slice::from_mut(&mut summary)).await?;
 	Ok(summary.items.first().is_some_and(|entry| {
 		entry.child_task_id.is_some()
+			&& (q.executions[item].document.is_none() || entry.topology.is_some())
 			&& !entry.history.is_empty()
 			&& entry.history == q.executions[item].history
 	}))
@@ -343,6 +360,11 @@ pub(crate) async fn read(
 	if !recipient(&state.runtime, run, who, d) {
 		return Err(Error::Forbidden);
 	}
+	if let Destination::Member { task, message } = &d.destination
+		&& !super::outbox::ledger_has_member_delivery(&mut **access.tx, *task, *message).await?
+	{
+		return Err(Error::Forbidden);
+	}
 	let q = &state.runtime.queues[queue];
 	Ok(response(
 		id,
@@ -411,7 +433,7 @@ async fn legacy(
 	Err(Error::Forbidden)
 }
 
-fn legacy_requests(exec: &ItemExecution, who: &str) -> Option<BTreeSet<String>> {
+pub(super) fn legacy_requests(exec: &ItemExecution, who: &str) -> Option<BTreeSet<String>> {
 	if exec.entries.len() != 1
 		|| exec.judge_not_yet_attempts != 0
 		|| exec.source_link.is_some()
@@ -494,6 +516,13 @@ pub(crate) async fn decide(
 	input: &Value,
 ) -> Result<Value> {
 	authorize(state, run, who, input)?;
+	let id = reference(input)?;
+	if let Some((_, _, d)) = locate(&state.runtime, id)
+		&& let Destination::Member { task, message } = &d.destination
+		&& !super::outbox::ledger_has_member_delivery(&mut **access.tx, *task, *message).await?
+	{
+		return Err(Error::Forbidden);
+	}
 	apply_decision(access, None, f, state, input).await
 }
 
@@ -627,33 +656,62 @@ pub(crate) async fn wave(
 	let filtered = filter_current_queues(access, std::slice::from_mut(&mut summary)).await;
 	access.context = previous;
 	filtered?;
+	let mut total_outstanding = Vec::new();
 	for entry in summary.items {
 		let exec = q.executions.get(&entry.item_id).ok_or(Error::Forbidden)?;
 		let mut deliveries = Vec::new();
+		let mut item_outstanding = Vec::new();
 		if exec.phase == ItemPhase::Completed {
 			completed += 1;
-			if !entry.history.is_empty()
-				&& entry.deliveries.len()
-					== exec.deliveries.values().filter(|d| d.delivered()).count()
-			{
-				counts.count_item(exec.deliveries.values(), &selected);
+			let expected_delivered = exec.deliveries.values().filter(|d| d.delivered()).count();
+			if !entry.history.is_empty() && entry.deliveries.len() == expected_delivered {
+				let verified = super::outbox::verified_item_deliveries(
+					&mut **access.tx,
+					state,
+					queue,
+					&entry.item_id,
+					exec,
+				)
+				.await?;
+				counts.count_item(verified.deliveries.iter(), &selected);
 				if exec.requirement(queue).is_some() {
 					required_items += 1;
-					required_met += usize::from(exec.acceptance_met(queue));
+					required_met +=
+						usize::from(verified.all_verified && exec.acceptance_met(queue));
 				}
-				for d in exec.deliveries.values().filter(|d| d.delivered()) {
+				for d in verified.deliveries.iter().filter(|d| d.delivered()) {
 					deliveries.push(
 						json!({"recipient":d.recipient,"state":d.state(),"version":d.version(),
                         "reason":d.decisions.last().and_then(|v|v.reason)}),
 					);
 				}
+				for blocked in &verified.outstanding {
+					let mut wave_blocked = blocked.clone();
+					if let Some(obj) = wave_blocked.as_object_mut() {
+						obj.insert("item_id".into(), json!(entry.item_id));
+					}
+					total_outstanding.push(wave_blocked);
+				}
+				item_outstanding = verified.outstanding;
 			}
 		}
-		items.push(json!({"item_id":entry.item_id,"status":entry.status,"deliveries":deliveries}));
+		items.push(json!({
+			"item_id": entry.item_id,
+			"status": entry.status,
+			"deliveries": deliveries,
+			"outstanding_deliveries": item_outstanding,
+		}));
 	}
-	Ok(
-		json!({"queue":queue,"wave":wave,"completed":completed,"required_items":required_items,"requirements_met":required_met,"counts":counts,"items":items}),
-	)
+	Ok(json!({
+		"queue": queue,
+		"wave": wave,
+		"completed": completed,
+		"required_items": required_items,
+		"requirements_met": required_met,
+		"counts": counts,
+		"outstanding_deliveries": total_outstanding,
+		"items": items,
+	}))
 }
 
 pub(crate) async fn conductor_wave(access: &mut Access, run: &Run, input: &Value) -> Result<Value> {
@@ -715,6 +773,9 @@ pub(super) async fn recheck(
 				continue;
 			}
 			for (id, d) in &exec.deliveries {
+				if !d.delivered() {
+					continue;
+				}
 				let required = exec
 					.requirement(name)
 					.is_some_and(|r| r.recipients.contains(&d.recipient));
@@ -919,5 +980,49 @@ mod tests {
 		assert_eq!(status(&revised), EvidenceStatus::Unverifiable);
 		exec.history[1].request_id = Some("sibling".into());
 		assert_eq!(status(&exec), EvidenceStatus::Unverifiable);
+	}
+
+	#[test]
+	fn acknowledge_node_clears_outbox_wait_and_records_deliver_event_once() {
+		let mut runtime = teams::Runtime::default();
+		let mut q_rt = WorkQueueRuntime::new(
+			"pages",
+			Some(1),
+			aidash_domain::topology::team::QueuedSlot {
+				queue: "pages".into(),
+				members: BTreeSet::from(["worker".into()]),
+				entries: BTreeSet::from(["worker".into()]),
+				exits: BTreeSet::from(["worker".into()]),
+				upstream: BTreeSet::new(),
+			},
+		);
+		let delivery_id = Uuid::new_v4();
+		let mut exec = ItemExecution::new("p1", 1, BTreeSet::from(["worker".into()]));
+		exec.phase = ItemPhase::Completed;
+		let mut delivery = Delivery::new("remote_collector".into(), None);
+		delivery.destination = Destination::Node {
+			key: "node-key-1".into(),
+			task: None,
+			delivered: false,
+		};
+		delivery.waiting_for_evidence = true;
+		exec.deliveries.insert(delivery_id, delivery);
+		q_rt.executions.insert("p1".into(), exec);
+		runtime.queues.insert("pages".into(), q_rt);
+
+		let task_id = Uuid::new_v4();
+		reserve_node(&mut runtime, "node-key-1", task_id);
+		assert!(acknowledge_node(&mut runtime, "node-key-1", task_id));
+		let exec = &runtime.queues["pages"].executions["p1"];
+		assert!(exec.deliveries[&delivery_id].delivered());
+		assert!(!exec.deliveries[&delivery_id].waiting_for_evidence);
+		assert_eq!(
+			exec.history
+				.iter()
+				.filter(|e| e.operation == "deliver" && e.to.as_deref() == Some("remote_collector"))
+				.count(),
+			1
+		);
+		assert!(!acknowledge_node(&mut runtime, "node-key-1", task_id));
 	}
 }

@@ -1,6 +1,7 @@
 //! Work held by Participants. The host serializes transitions on the Card row
 //! and writes each resulting notice in the same transaction.
 pub mod deadlock;
+mod migration;
 
 use super::work_queue::{QueueItemRecord, QueueItemStatus};
 use super::{BackPass, LoopControl, Pair, ParticipantKind, Topology, Wake};
@@ -17,6 +18,8 @@ pub struct Work {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Piece {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	id: Option<String>,
 	/// Only host-routed returns on this branch can supply delivery evidence.
 	/// Old, already-running work has no complete record of this association.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -448,6 +451,7 @@ impl Work {
 		text: &str,
 	) {
 		self.pieces.push(Piece {
+			id: None,
 			answered: Some(BTreeSet::new()),
 			delivery: None,
 			node_task: None,
