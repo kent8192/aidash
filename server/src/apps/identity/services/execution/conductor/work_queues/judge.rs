@@ -955,20 +955,19 @@ fn judge_attempt_identity(
 	candidate: &JudgeCandidate,
 	attempt_index: u8,
 ) -> (String, Uuid, Vec<Uuid>) {
-	let replay_id = format!(
-		"wq-judge:{}:{}:{}:{}:{}",
-		candidate.queue_name,
-		candidate.item_id,
-		candidate.attempt,
-		candidate.judge_round,
-		candidate.exec.judge_generation,
-	);
-	let attempt = |index: u8| {
-		Uuid::new_v5(
-			&candidate.item_task_id,
-			format!("{replay_id}:{index}").as_bytes(),
+	let key = |index: u8| {
+		format!(
+			"wq-judge:{}:{}:{}:{}:{}:{}",
+			candidate.queue_name,
+			candidate.item_id,
+			candidate.attempt,
+			candidate.judge_round,
+			candidate.exec.judge_generation,
+			index
 		)
 	};
+	let attempt = |index: u8| Uuid::new_v5(&candidate.item_task_id, key(index).as_bytes());
+	let replay_id = key(0);
 	let attempt_id = attempt(attempt_index);
 	let prior_attempts = if attempt_index == 0 {
 		vec![]
@@ -1565,6 +1564,7 @@ mod tests {
 		assert!(r0_prior0.is_empty());
 		assert_eq!(r0_prior1, vec![r0_id0]);
 		assert_eq!(r0_key0, r0_key1);
+		assert!(r0_key0.ends_with(":0"));
 		assert_ne!(r0_id0, r0_id1);
 
 		candidate.judge_round = 1;
@@ -1573,6 +1573,7 @@ mod tests {
 		assert!(r1_prior0.is_empty());
 		assert_eq!(r1_prior1, vec![r1_id0]);
 		assert_eq!(r1_key0, r1_key1);
+		assert!(r1_key0.ends_with(":0"));
 		assert_ne!(r0_key0, r1_key0);
 		assert_ne!(r0_id0, r1_id0);
 		assert_ne!(r0_id1, r1_id1);
