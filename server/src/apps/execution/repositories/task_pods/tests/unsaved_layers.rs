@@ -269,6 +269,43 @@ impl Fixture {
 
 #[rstest::rstest]
 #[tokio::test]
+async fn released_layers_do_not_take_checkpoint_delivery_turns(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let f = Fixture::new(&db).await;
+	for state in ["pending", "uploaded"] {
+		let (mut layer, pod) = f.ended_layer().await;
+		f.checkpoint(&layer, &pod, state, 30).await;
+		let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
+		TaskPod::objects()
+			.delete_with_executor(&mut *tx, pod.id)
+			.await
+			.unwrap();
+		layer.released_at = Some(Utc::now());
+		TaskLayer::objects()
+			.save_with_executor(&mut *tx, &layer)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+	}
+	checkpoints::deliver(&f.store).await.unwrap();
+
+	let (live, pod) = f.ended_layer().await;
+	let first = f.checkpoint(&live, &pod, "pending", 10).await;
+	f.checkpoint(&live, &pod, "uploaded", 5).await;
+	let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
+	let next = crate::database::native::query_scalar::<Uuid>(
+		&checkpoints::next_event().to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut *tx)
+	.await
+	.unwrap();
+	assert_eq!(next, Some(first));
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn the_newest_checkpoint_decides_whether_a_layer_is_released(
 	#[future] database: DatabaseFixture,
 ) {
