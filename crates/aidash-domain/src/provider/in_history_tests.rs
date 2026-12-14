@@ -31,6 +31,8 @@ fn request(in_history: bool) -> ModelRequest {
 		instructions: "Answer".into(),
 		tools: vec![spec("head_tool")],
 		context: ModelContext::Native(NativeContext {
+			revision: Default::default(),
+			run_message_summary: None,
 			standalone: false,
 			attachments: vec![],
 			history: vec![
