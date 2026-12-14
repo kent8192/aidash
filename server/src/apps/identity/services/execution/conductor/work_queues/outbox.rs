@@ -104,6 +104,7 @@ pub(super) fn collect_pending_recipients(exec: &ItemExecution, referenced: &mut 
 pub(super) fn clear_on_stop(exec: &mut ItemExecution) {
 	exec.pending_notices.clear();
 	exec.files.clear();
+	exec.delivered_files.clear();
 	// Keep the history of actual deliveries and decisions. A stopped
 	// queue must never attempt to send an outstanding result again.
 	exec.deliveries.retain(|_, d| {
@@ -951,7 +952,12 @@ async fn deliver_member_notice_with_attachments(
 					.get_mut(target_scope.queue_name)
 					.and_then(|q| q.executions.get_mut(item))
 				{
-					exec.files.remove(&who);
+					if let Some(sent) = exec.files.remove(&who) {
+						exec.delivered_files
+							.entry(who.clone())
+							.or_default()
+							.extend(sent);
+					}
 				}
 				let msg_id = Message::keyed_id(member.thread_id, &key);
 				bind_item_deliveries(
@@ -970,6 +976,20 @@ async fn deliver_member_notice_with_attachments(
 			state.state = prior_journal_state;
 			Err(err)
 		}
+	}
+}
+
+/// Message idempotency keys are unique across Threads, while queue and item
+/// names are local to a Card (#1569). Member notices resolve collisions in
+/// `resolve_notice_key`; Conductor and Node notices carry the Card instead,
+/// in the `item_notice_key` layout.
+fn card_notice_key(card: Uuid, key: &str) -> String {
+	match key.strip_prefix(TEAM_NOTICE_PREFIX) {
+		Some(rest) => match rest.strip_prefix("queue:") {
+			Some(scoped) => format!("{TEAM_NOTICE_PREFIX}queue:{card}:{scoped}"),
+			None => format!("{TEAM_NOTICE_PREFIX}{card}:{rest}"),
+		},
+		None => format!("{card}:{key}"),
 	}
 }
 
@@ -1006,7 +1026,7 @@ async fn try_deliver_conductor_notice(
 		state,
 		root_thread_id,
 		notice,
-		base_key.to_owned(),
+		card_notice_key(root_thread_id, base_key),
 	)
 	.await;
 	match res {
@@ -1125,7 +1145,7 @@ async fn process_one_item_notice(
 			state,
 			root_thread_id,
 			notice,
-			base_key.to_owned(),
+			card_notice_key(root_thread_id, base_key),
 		)
 		.await;
 		return match res {
@@ -1377,9 +1397,8 @@ async fn deliver_or_defer_pass_notices_inner(
 		if is_node_participant(state, &who) {
 			let prior = state.state.clone();
 			tx.savepoint("wq_outbox_node").await?;
-			match teams::deliver_queue_notice(store, tx, state, root_thread_id, notice, base_key)
-				.await
-			{
+			let key = card_notice_key(root_thread_id, &base_key);
+			match teams::deliver_queue_notice(store, tx, state, root_thread_id, notice, key).await {
 				Ok(()) => tx.release_savepoint("wq_outbox_node").await?,
 				Err(err) => {
 					let _ = tx.rollback_to_savepoint("wq_outbox_node").await;
@@ -2956,5 +2975,20 @@ mod tests {
 		assert!(exec.deliveries[&delivery_id].delivered());
 		assert!(settled(&saved.document, &saved.runtime));
 		access.finish(Ok(())).await.unwrap();
+	}
+
+	#[test]
+	fn conductor_and_node_notice_keys_carry_the_card() {
+		let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+		let raw = format!("{TEAM_NOTICE_PREFIX}queue:pages:page-1:0");
+		assert_eq!(
+			card_notice_key(first, &raw),
+			format!("{TEAM_NOTICE_PREFIX}queue:{first}:pages:page-1:0")
+		);
+		assert_eq!(
+			card_notice_key(first, &raw),
+			super::super::item_notice_key(first, "pages", "page-1", "queue", 0)
+		);
+		assert_ne!(card_notice_key(first, &raw), card_notice_key(second, &raw));
 	}
 }
