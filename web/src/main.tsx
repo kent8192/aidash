@@ -556,8 +556,6 @@ function Dashboard({
     queryKey: ["thread", route.channel],
     queryFn: ({ signal }) => threadGet(route.channel, undefined, { signal }),
     enabled: outsideWindow,
-    refetchInterval: route.section === "graph" ? 60_000 : false,
-    retry: route.section === "graph" ? false : 1,
   });
   // React Query keeps the last snapshot after a failed re-read (for example
   // 403 once access is withdrawn), so a failed snapshot counts as none: it

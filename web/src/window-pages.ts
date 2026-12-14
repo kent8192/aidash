@@ -1,4 +1,4 @@
-import type { Task, ThreadSnapshot } from "./generated/models";
+import type { Task, Thread } from "./generated/models";
 
 /**
  * Rows of a fresh `/api/state` window joined with the older rows that
@@ -16,7 +16,7 @@ export function mergeWindow<T extends { id: string }>(
 /** A Thread may have Tasks beyond State's window, or older copies of Tasks in it. */
 export function mergeThreadTasks(
   fresh: readonly Task[],
-  snapshot: Pick<ThreadSnapshot, "thread" | "tasks">,
+  snapshot: { thread: Pick<Thread, "id">; tasks: readonly Task[] },
 ): Task[] {
   const tasks = new Map(fresh.map((task) => [task.id, task]));
   for (const task of snapshot.tasks) {

@@ -32969,6 +32969,23 @@
             "required": ["schema_version", "registry_deployment", "bindings"],
             "type": "object"
           },
+          "Appended": {
+            "additionalProperties": false,
+            "description": "A capability whose definition an Exposure Entry made visible.",
+            "properties": {
+              "alias": {
+                "type": "string"
+              },
+              "digest": {
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/components/schemas/CapabilityKind"
+              }
+            },
+            "required": ["alias", "kind", "digest"],
+            "type": "object"
+          },
           "ApprovalRef": {
             "description": "Where the approval a Run waits for is decided.",
             "oneOf": [
@@ -33801,6 +33818,21 @@
                 },
                 "required": ["kind", "items"],
                 "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "What a Load or Unload changed for an in-history Run (ADR 0188),\nrecorded where the step that made it ended. It renders only while the\nRequest Head it was appended to is current; the Context Journal keeps\nit for good.",
+                "properties": {
+                  "entry": {
+                    "$ref": "#/components/schemas/ExposureEntry"
+                  },
+                  "kind": {
+                    "enum": ["exposure_entry"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "entry"],
+                "type": "object"
               }
             ]
           },
@@ -34138,6 +34170,21 @@
             ],
             "type": "object"
           },
+          "EntrySkill": {
+            "additionalProperties": false,
+            "description": "One resident Skill body inside an Exposure Entry.",
+            "properties": {
+              "alias": {
+                "type": "string"
+              },
+              "text": {
+                "description": "The resident block, exactly as the head would carry it.",
+                "type": "string"
+              }
+            },
+            "required": ["alias", "text"],
+            "type": "object"
+          },
           "EstimateView": {
             "description": "Run inspection's view of the pinned Estimate Snapshot. It omits the sample\ncount: on a shared Deployment, its growth reveals other Tenants' use of\nthe same model.",
             "properties": {
@@ -34471,10 +34518,103 @@
             ],
             "type": "object"
           },
+          "ExposureDelivery": {
+            "description": "How a Run delivers Load/Unload to the model.",
+            "oneOf": [
+              {
+                "description": "Today's behaviour: every change rebuilds the Request Head.",
+                "enum": ["head_rebuild"],
+                "type": "string"
+              },
+              {
+                "description": "Changes are appended to the conversation as Exposure Entries.",
+                "enum": ["in_history"],
+                "type": "string"
+              }
+            ]
+          },
+          "ExposureEntry": {
+            "additionalProperties": false,
+            "description": "The history item appended where a Load or Unload takes effect. Recorded\nonce in the Context Journal and rendered from these bytes ever after.",
+            "properties": {
+              "available_again": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "generation": {
+                "description": "The head generation the Entry belongs to. It leaves the Context\nProjection once the head is rewritten.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "skills": {
+                "items": {
+                  "$ref": "#/components/schemas/EntrySkill"
+                },
+                "type": "array"
+              },
+              "tools": {
+                "items": {
+                  "$ref": "#/components/schemas/ToolSpec"
+                },
+                "type": "array"
+              },
+              "withdrawn": {
+                "description": "Capabilities the model may no longer call.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["generation"],
+            "type": "object"
+          },
           "ExposureState": {
             "additionalProperties": false,
             "description": "Durable Exposure set changes of one Run, in load order.",
             "properties": {
+              "appended": {
+                "description": "Capabilities whose definition became visible in an Exposure Entry since\nthe last head rewrite. Budgets count them with the head.",
+                "items": {
+                  "$ref": "#/components/schemas/Appended"
+                },
+                "type": "array"
+              },
+              "delivery": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ExposureDelivery"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "How this Run delivers Load/Unload to the model, fixed once when the\nRun first builds a request (ADR 0188). Absent means head rebuild."
+              },
+              "fallback": {
+                "description": "The provider refused Exposure Entries, so the Run rebuilds its head\nfor the rest of its life (ADR 0188).",
+                "type": "boolean"
+              },
+              "head": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/HeadSnapshot"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The Request Head's exposure content of an in-history Run: what the\ninstructions and the top-level tools carry until the next rewrite."
+              },
+              "head_generation": {
+                "description": "Counts head rewrites. An Exposure Entry belongs to one head and leaves\nthe Context Projection when the head changes.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
               "loaded": {
                 "default": [],
                 "items": {
@@ -34537,12 +34677,27 @@
           "ExposureUsage": {
             "additionalProperties": false,
             "properties": {
+              "delivery": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ExposureDelivery"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "How the Run delivered Load/Unload; absent for head rebuild."
+              },
               "exposed": {
                 "description": "`(alias, digest)` of every exposed capability, by alias.",
                 "items": {
                   "type": "array"
                 },
                 "type": "array"
+              },
+              "fallback": {
+                "description": "The Run fell back from Exposure Entries to head rebuild (ADR 0188).",
+                "type": "boolean"
               },
               "metadata_bytes": {
                 "format": "uint",
@@ -34627,6 +34782,51 @@
               }
             },
             "required": ["component", "outcome", "reason", "detail"],
+            "type": "object"
+          },
+          "HeadSnapshot": {
+            "additionalProperties": false,
+            "description": "What the Request Head of an in-history Run carries.",
+            "properties": {
+              "exposed": {
+                "description": "`(alias, digest)` of every capability the head shows.",
+                "items": {
+                  "type": "array"
+                },
+                "type": "array"
+              },
+              "index": {
+                "description": "The capability index, frozen until the next rewrite.",
+                "type": "string"
+              },
+              "index_omitted": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "skills": {
+                "description": "Skills whose bodies the instructions carry, eager first.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "tools": {
+                "description": "Tool names sent in the top-level tool list, including companions.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array",
+                "uniqueItems": true
+              }
+            },
+            "required": [
+              "tools",
+              "skills",
+              "exposed",
+              "index",
+              "index_omitted"
+            ],
             "type": "object"
           },
           "HistoryEntry": {
@@ -37723,6 +37923,19 @@
               "home_approval",
               "approval"
             ],
+            "type": "object"
+          },
+          "ToolSpec": {
+            "properties": {
+              "description": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "parameters": {}
+            },
+            "required": ["name", "description", "parameters"],
             "type": "object"
           },
           "UnassignedTask": {
@@ -62966,10 +63179,26 @@
         "definitions": {
           "EffectivePodCapacity": {
             "properties": {
+              "adaptive_storage": {
+                "description": "Whether fresh Task Layer volumes start small and grow with use (ADR 0210).",
+                "type": "boolean"
+              },
+              "adaptive_storage_source": {
+                "$ref": "#/components/schemas/PodCapacitySource"
+              },
               "capacity": {
                 "$ref": "#/components/schemas/PodCapacity"
               },
               "cpu_source": {
+                "$ref": "#/components/schemas/PodCapacitySource"
+              },
+              "floor_storage_bytes": {
+                "description": "Minimum Task Layer storage allocation in adaptive mode, at most `start_storage_bytes`.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "floor_storage_source": {
                 "$ref": "#/components/schemas/PodCapacitySource"
               },
               "memory_source": {
@@ -62983,6 +63212,15 @@
                 "$ref": "#/components/schemas/PodCapacitySource",
                 "description": "The highest scope that set any part of the reservation: built-in,\nDeployment or Tenant."
               },
+              "start_storage_bytes": {
+                "description": "Initial Task Layer storage allocation in adaptive mode, inside `capacity.storage_bytes`.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "start_storage_source": {
+                "$ref": "#/components/schemas/PodCapacitySource"
+              },
               "storage_source": {
                 "$ref": "#/components/schemas/PodCapacitySource"
               }
@@ -62990,10 +63228,16 @@
             "required": [
               "capacity",
               "reservation",
+              "start_storage_bytes",
+              "floor_storage_bytes",
+              "adaptive_storage",
               "cpu_source",
               "memory_source",
               "storage_source",
-              "reservation_source"
+              "reservation_source",
+              "start_storage_source",
+              "floor_storage_source",
+              "adaptive_storage_source"
             ],
             "type": "object"
           },
@@ -63021,6 +63265,9 @@
           "PodCapacityOverride": {
             "additionalProperties": false,
             "properties": {
+              "adaptive_storage": {
+                "type": ["boolean", "null"]
+              },
               "cpu_millis": {
                 "format": "uint32",
                 "minimum": 0,
@@ -63032,6 +63279,11 @@
                 "type": ["integer", "null"]
               },
               "floor_memory_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "floor_storage_bytes": {
                 "format": "uint64",
                 "minimum": 0,
                 "type": ["integer", "null"]
@@ -63051,6 +63303,11 @@
                 "minimum": 0,
                 "type": ["integer", "null"]
               },
+              "start_storage_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
               "storage_bytes": {
                 "format": "uint64",
                 "minimum": 0,
@@ -63064,7 +63321,10 @@
               "start_cpu_millis",
               "floor_cpu_millis",
               "start_memory_bytes",
-              "floor_memory_bytes"
+              "floor_memory_bytes",
+              "start_storage_bytes",
+              "floor_storage_bytes",
+              "adaptive_storage"
             ],
             "type": "object"
           },
@@ -63171,6 +63431,14 @@
               "task_pod": {
                 "$ref": "#/components/schemas/EffectivePodCapacity"
               },
+              "task_pod_maximum": {
+                "$ref": "#/components/schemas/PodCapacityOverride",
+                "description": "Deployment maximum bounds on Task Pod overrides (`adaptive_storage: false`\ndisallows enabling adaptive Task Layer storage)."
+              },
+              "task_pod_minimum": {
+                "$ref": "#/components/schemas/PodCapacityOverride",
+                "description": "Deployment minimum bounds on Task Pod overrides (null fields use built-in limits)."
+              },
               "task_pod_override": {
                 "$ref": "#/components/schemas/PodCapacityOverride"
               },
@@ -63194,6 +63462,8 @@
               "topology_max_rounds",
               "task_pod",
               "task_pod_override",
+              "task_pod_minimum",
+              "task_pod_maximum",
               "disabled_preinstalled_tools",
               "preinstalled_tools",
               "completion_attachment_files",
@@ -63224,10 +63494,26 @@
         "definitions": {
           "EffectivePodCapacity": {
             "properties": {
+              "adaptive_storage": {
+                "description": "Whether fresh Task Layer volumes start small and grow with use (ADR 0210).",
+                "type": "boolean"
+              },
+              "adaptive_storage_source": {
+                "$ref": "#/components/schemas/PodCapacitySource"
+              },
               "capacity": {
                 "$ref": "#/components/schemas/PodCapacity"
               },
               "cpu_source": {
+                "$ref": "#/components/schemas/PodCapacitySource"
+              },
+              "floor_storage_bytes": {
+                "description": "Minimum Task Layer storage allocation in adaptive mode, at most `start_storage_bytes`.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "floor_storage_source": {
                 "$ref": "#/components/schemas/PodCapacitySource"
               },
               "memory_source": {
@@ -63241,6 +63527,15 @@
                 "$ref": "#/components/schemas/PodCapacitySource",
                 "description": "The highest scope that set any part of the reservation: built-in,\nDeployment or Tenant."
               },
+              "start_storage_bytes": {
+                "description": "Initial Task Layer storage allocation in adaptive mode, inside `capacity.storage_bytes`.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "start_storage_source": {
+                "$ref": "#/components/schemas/PodCapacitySource"
+              },
               "storage_source": {
                 "$ref": "#/components/schemas/PodCapacitySource"
               }
@@ -63248,10 +63543,16 @@
             "required": [
               "capacity",
               "reservation",
+              "start_storage_bytes",
+              "floor_storage_bytes",
+              "adaptive_storage",
               "cpu_source",
               "memory_source",
               "storage_source",
-              "reservation_source"
+              "reservation_source",
+              "start_storage_source",
+              "floor_storage_source",
+              "adaptive_storage_source"
             ],
             "type": "object"
           },
@@ -63279,6 +63580,9 @@
           "PodCapacityOverride": {
             "additionalProperties": false,
             "properties": {
+              "adaptive_storage": {
+                "type": ["boolean", "null"]
+              },
               "cpu_millis": {
                 "format": "uint32",
                 "minimum": 0,
@@ -63290,6 +63594,11 @@
                 "type": ["integer", "null"]
               },
               "floor_memory_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "floor_storage_bytes": {
                 "format": "uint64",
                 "minimum": 0,
                 "type": ["integer", "null"]
@@ -63309,6 +63618,11 @@
                 "minimum": 0,
                 "type": ["integer", "null"]
               },
+              "start_storage_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
               "storage_bytes": {
                 "format": "uint64",
                 "minimum": 0,
@@ -63322,7 +63636,10 @@
               "start_cpu_millis",
               "floor_cpu_millis",
               "start_memory_bytes",
-              "floor_memory_bytes"
+              "floor_memory_bytes",
+              "start_storage_bytes",
+              "floor_storage_bytes",
+              "adaptive_storage"
             ],
             "type": "object"
           },
@@ -63429,6 +63746,14 @@
               "task_pod": {
                 "$ref": "#/components/schemas/EffectivePodCapacity"
               },
+              "task_pod_maximum": {
+                "$ref": "#/components/schemas/PodCapacityOverride",
+                "description": "Deployment maximum bounds on Task Pod overrides (`adaptive_storage: false`\ndisallows enabling adaptive Task Layer storage)."
+              },
+              "task_pod_minimum": {
+                "$ref": "#/components/schemas/PodCapacityOverride",
+                "description": "Deployment minimum bounds on Task Pod overrides (null fields use built-in limits)."
+              },
               "task_pod_override": {
                 "$ref": "#/components/schemas/PodCapacityOverride"
               },
@@ -63452,6 +63777,8 @@
               "topology_max_rounds",
               "task_pod",
               "task_pod_override",
+              "task_pod_minimum",
+              "task_pod_maximum",
               "disabled_preinstalled_tools",
               "preinstalled_tools",
               "completion_attachment_files",
@@ -70756,6 +71083,161 @@
             "required": ["id", "version"],
             "type": "object"
           },
+          "EvidenceRequirement": {
+            "description": "A structured, verifiable requirement checked against Aidash-observed records\nfor a Work Queue item (ADR 0211).",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "description": "A required output file path, optionally attributed to a specific Participant.",
+                "properties": {
+                  "kind": {
+                    "enum": ["file"],
+                    "type": "string"
+                  },
+                  "participant": {
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": ["string", "null"]
+                  },
+                  "path": {
+                    "maxLength": 1024,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "path"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "A verified read-back of the submitted file version.",
+                "properties": {
+                  "kind": {
+                    "enum": ["read_back"],
+                    "type": "string"
+                  },
+                  "participant": {
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": ["string", "null"]
+                  },
+                  "path": {
+                    "maxLength": 1024,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "path"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "A shell command whose latest eligible run must succeed.",
+                "properties": {
+                  "command": {
+                    "maxLength": 2000,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["command"],
+                    "type": "string"
+                  },
+                  "participant": {
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": ["string", "null"]
+                  }
+                },
+                "required": ["kind", "command"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "An accepted model request carrying the exact source page as an image.",
+                "properties": {
+                  "kind": {
+                    "enum": ["page_image"],
+                    "type": "string"
+                  },
+                  "page": {
+                    "format": "uint32",
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "participant": {
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "source": {
+                    "maxLength": 1024,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "source", "page", "participant"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Isolated first readings of the same source page by distinct Participants.",
+                "properties": {
+                  "kind": {
+                    "enum": ["independent_reading"],
+                    "type": "string"
+                  },
+                  "page": {
+                    "format": "uint32",
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "participants": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 64,
+                    "minItems": 2,
+                    "type": "array"
+                  },
+                  "source": {
+                    "maxLength": 1024,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "source", "page", "participants"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "A declared Ask, Return, or Pass handoff recorded on this item's route.",
+                "properties": {
+                  "from": {
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["handoff"],
+                    "type": "string"
+                  },
+                  "operation": {
+                    "maxLength": 64,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "to": {
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "from", "to", "operation"],
+                "type": "object"
+              }
+            ]
+          },
           "EvidenceStatus": {
             "enum": ["verified", "absent", "unverifiable"],
             "type": "string"
@@ -70864,6 +71346,14 @@
                 "maxLength": 500,
                 "minLength": 1,
                 "type": "string"
+              },
+              "evidence_requirements": {
+                "description": "Structured evidence requirements verified by Aidash for every item\nin this queue (ADR 0211, #1558).",
+                "items": {
+                  "$ref": "#/components/schemas/EvidenceRequirement"
+                },
+                "maxItems": 64,
+                "type": "array"
               },
               "members": {
                 "items": {
@@ -71135,6 +71625,13 @@
             "properties": {
               "completion_criteria": {
                 "type": ["string", "null"]
+              },
+              "evidence_requirements": {
+                "items": {
+                  "$ref": "#/components/schemas/EvidenceRequirement"
+                },
+                "maxItems": 64,
+                "type": "array"
               },
               "inputs": {
                 "items": {
@@ -72288,6 +72785,161 @@
             "required": ["id", "version"],
             "type": "object"
           },
+          "EvidenceRequirement": {
+            "description": "A structured, verifiable requirement checked against Aidash-observed records\nfor a Work Queue item (ADR 0211).",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "description": "A required output file path, optionally attributed to a specific Participant.",
+                "properties": {
+                  "kind": {
+                    "enum": ["file"],
+                    "type": "string"
+                  },
+                  "participant": {
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": ["string", "null"]
+                  },
+                  "path": {
+                    "maxLength": 1024,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "path"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "A verified read-back of the submitted file version.",
+                "properties": {
+                  "kind": {
+                    "enum": ["read_back"],
+                    "type": "string"
+                  },
+                  "participant": {
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": ["string", "null"]
+                  },
+                  "path": {
+                    "maxLength": 1024,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "path"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "A shell command whose latest eligible run must succeed.",
+                "properties": {
+                  "command": {
+                    "maxLength": 2000,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["command"],
+                    "type": "string"
+                  },
+                  "participant": {
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": ["string", "null"]
+                  }
+                },
+                "required": ["kind", "command"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "An accepted model request carrying the exact source page as an image.",
+                "properties": {
+                  "kind": {
+                    "enum": ["page_image"],
+                    "type": "string"
+                  },
+                  "page": {
+                    "format": "uint32",
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "participant": {
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "source": {
+                    "maxLength": 1024,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "source", "page", "participant"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Isolated first readings of the same source page by distinct Participants.",
+                "properties": {
+                  "kind": {
+                    "enum": ["independent_reading"],
+                    "type": "string"
+                  },
+                  "page": {
+                    "format": "uint32",
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "participants": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 64,
+                    "minItems": 2,
+                    "type": "array"
+                  },
+                  "source": {
+                    "maxLength": 1024,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "source", "page", "participants"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "A declared Ask, Return, or Pass handoff recorded on this item's route.",
+                "properties": {
+                  "from": {
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["handoff"],
+                    "type": "string"
+                  },
+                  "operation": {
+                    "maxLength": 64,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "to": {
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "from", "to", "operation"],
+                "type": "object"
+              }
+            ]
+          },
           "EvidenceStatus": {
             "enum": ["verified", "absent", "unverifiable"],
             "type": "string"
@@ -72418,6 +73070,14 @@
                 "maxLength": 500,
                 "minLength": 1,
                 "type": "string"
+              },
+              "evidence_requirements": {
+                "description": "Structured evidence requirements verified by Aidash for every item\nin this queue (ADR 0211, #1558).",
+                "items": {
+                  "$ref": "#/components/schemas/EvidenceRequirement"
+                },
+                "maxItems": 64,
+                "type": "array"
               },
               "members": {
                 "items": {
@@ -72731,6 +73391,13 @@
             "properties": {
               "completion_criteria": {
                 "type": ["string", "null"]
+              },
+              "evidence_requirements": {
+                "items": {
+                  "$ref": "#/components/schemas/EvidenceRequirement"
+                },
+                "maxItems": 64,
+                "type": "array"
               },
               "inputs": {
                 "items": {
