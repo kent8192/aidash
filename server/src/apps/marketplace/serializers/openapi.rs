@@ -30,6 +30,14 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		"application/json",
 	)?;
 	contracts.path(document, views::management::detail, &["String"])?;
+	contracts.response::<_, aidash_application::ports::marketplace::PlaybookRecall>(
+		document,
+		views::management::recall,
+		200,
+		"application/json",
+	)?;
+	contracts.request::<_, RecallInput>(document, views::management::recall)?;
+	contracts.path(document, views::management::recall, &["String"])?;
 	contracts.response::<_, Vec<Fact>>(
 		document,
 		views::management::secret_readiness,

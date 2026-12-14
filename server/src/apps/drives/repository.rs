@@ -816,6 +816,26 @@ pub(crate) struct MemoryFileOrigin {
 	pub run_id: Option<Uuid>,
 }
 
+/// A threadless source is resolved by its recorded Drive.
+pub(crate) async fn memory_file_by_id(
+	access: &mut Access,
+	proof: &drive::FileEvidence,
+) -> Result<()> {
+	let node: String = crate::database::native::query_scalar(
+		&Query::select()
+			.column(Alias::new("node"))
+			.from(Alias::new("drives"))
+			.and_where(col("tenant").eq(Expr::value(access.identity.tenant.as_str())))
+			.and_where(col("id").eq(Expr::value(proof.drive_id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **access.tx)
+	.await?
+	.ok_or_else(|| Error::Conflict("memory Drive source removed".into()))?;
+	memory_file(access, &NodeName::parse(&node)?, proof).await?;
+	Ok(())
+}
+
 /// Resolve a retained snapshot member and recheck the original producer's sources.
 pub(crate) async fn memory_file(
 	access: &mut Access,
@@ -834,18 +854,40 @@ pub(crate) async fn memory_file(
 		select("drive_versions", &grant.tenant)
 			.and_where(col("drive_id").eq(Expr::value(drive.id)))
 			.and_where(col("version").eq(Expr::value(number)))
-			.lock(LockType::KeyShare)
 			.to_owned()
 	};
-	let selected = rows::<MemoryFileOrigin>(access.tx.as_mut(), &version(proof.version))
+	let selected_query = crate::database::gateway_locks::select(
+		&mut access.tx,
+		version(proof.version),
+		LockType::KeyShare,
+		"public.aidash_lock_drive_version(?, ?)",
+		vec![
+			Expr::value(drive.id).into(),
+			Expr::value(proof.version).into(),
+		],
+	)
+	.await?;
+	let selected = rows::<MemoryFileOrigin>(access.tx.as_mut(), &selected_query)
 		.await?
 		.pop()
 		.ok_or_else(gone)?;
 	let mut query = snapshot(&drive, &grant.tenant, proof.version)?;
 	query
 		.and_where(col("id").eq(Expr::value(proof.entry_id)))
-		.and_where(col("digest").eq(Expr::value(proof.digest.as_str())))
-		.lock(LockType::Share);
+		.and_where(col("digest").eq(Expr::value(proof.digest.as_str())));
+	let query = crate::database::gateway_locks::select(
+		&mut access.tx,
+		query,
+		LockType::Share,
+		"public.aidash_lock_drive_entry(?, ?, ?, ?)",
+		vec![
+			Expr::value(drive.id).into(),
+			Expr::value(proof.version).into(),
+			Expr::value(proof.entry_id).into(),
+			Expr::value(proof.digest.as_str()).into(),
+		],
+	)
+	.await?;
 	let entry = rows::<Entry>(access.tx.as_mut(), &query)
 		.await?
 		.pop()
@@ -871,10 +913,20 @@ pub(crate) async fn memory_file(
 	let origin = if entry.file.added_in_version == proof.version {
 		selected
 	} else {
-		rows::<MemoryFileOrigin>(access.tx.as_mut(), &version(entry.file.added_in_version))
-			.await?
-			.pop()
-			.ok_or_else(gone)?
+		{
+			let added = entry.file.added_in_version;
+			let selected = crate::database::gateway_locks::select(
+				&mut access.tx,
+				version(added),
+				LockType::KeyShare,
+				"public.aidash_lock_drive_version(?, ?)",
+				vec![Expr::value(drive.id).into(), Expr::value(added).into()],
+			)
+			.await?;
+			rows::<MemoryFileOrigin>(access.tx.as_mut(), &selected).await
+		}?
+		.pop()
+		.ok_or_else(gone)?
 	};
 	if let Some(run) = origin.run_id
 		&& !Box::pin(access.run_reads_visible(run)).await?
@@ -1043,4 +1095,57 @@ pub(crate) async fn published_files(
 			digest: entry.digest.chars().take(12).collect(),
 		})
 		.collect())
+}
+
+#[cfg(test)]
+pub(crate) async fn publish_test_file(access: &mut Access) -> drive::FileEvidence {
+	let node = NodeName::derived(&access.identity.tenant);
+	let (drive, grant) = drive(access, &node, true).await.unwrap();
+	let digest = "a".repeat(64);
+	insert(
+		access.tx.as_mut(),
+		"core_blobs",
+		["tenant", "digest", "size"],
+		[
+			grant.tenant.clone().into(),
+			digest.clone().into(),
+			1_i64.into(),
+		],
+	)
+	.await
+	.unwrap();
+	let path = "rotation.txt";
+	let publication = publish(
+		access.tx.as_mut(),
+		&drive,
+		&grant,
+		&PublishBase::New(drive::NewFile::New),
+		vec![Change::Put {
+			path: path.into(),
+			digest: digest.clone(),
+			size: 1,
+			media_type: "text/plain".into(),
+			index: false,
+		}],
+		Provenance {
+			author: &grant.person,
+			requester: &grant.person,
+			task_id: None,
+			run_id: None,
+			operation_id: None,
+		},
+	)
+	.await
+	.unwrap();
+	let Publication::Published { version } = publication else {
+		panic!("unexpected publication conflict: {publication:?}");
+	};
+	let (drive, grant) = self::drive(access, &node, false).await.unwrap();
+	let entry = file(access, &drive, &grant, path, None).await.unwrap();
+	drive::FileEvidence {
+		drive_id: drive.id,
+		version: version.version,
+		entry_id: entry.id,
+		digest,
+	}
 }

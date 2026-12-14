@@ -22,7 +22,7 @@ use aidash_domain::{
 	identity::Principal,
 	policy::{Decision, Evaluation, PolicyBundle},
 	registry::{
-		Entry,
+		EntityRef, Entry,
 		workbench::{Draft, RegistrationEvidence, RegistrationRecord, ShareRecord},
 	},
 };
@@ -114,6 +114,29 @@ impl DraftRepository for Repository {
 }
 #[async_trait]
 impl DefinitionLookup for Scope {
+	async fn latest_version(&mut self, reference: &EntityRef, kind: &str) -> Result<String> {
+		let Actor::Subject(identity) = &self.actor else {
+			return Err(aidash_application::Error::Forbidden);
+		};
+		let snapshot = identity.lock_with_mode(&mut self.tx, false).await?;
+		let store = &self.runtime.store;
+		let mut access = crate::authorization::access::Access::from_transaction(
+			self.tx.lend(),
+			&store.pool,
+			store.deployment.as_str(),
+			Some(crate::apps::federation::remote::services::wire::Wire::without_peers(store)),
+			identity,
+			snapshot,
+		);
+		let result =
+			crate::authorization::catalog::resolve(&mut access, reference, kind, "registry.read")
+				.await;
+		let audit = access.flush_audit().await;
+		self.tx.restore(access.return_transaction());
+		audit?;
+		Ok(result?.version)
+	}
+
 	async fn binding_installation(
 		&mut self,
 		p: &aidash_domain::registry::Projection,

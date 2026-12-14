@@ -37,8 +37,7 @@ pub struct PodContext {
 	pub admission: Option<Arc<dyn PodAdmission>>,
 	/// Recomputed from the Scratch Space's current settings, never stored.
 	pub settings: ExecutionPodSettings,
-	/// The Run credential of ADR 0136. Recomputed for each request and never
-	/// persisted, so a retried request carries the same value.
+	/// An egress credential issued for this Run and Scratch Space (ADR 0136).
 	pub credential: Option<EgressCredential>,
 	/// The Run's Agent Browser credential (ADR 0163): the same Run, but every
 	/// host the Deployment and Tenant allow. Only the browser process gets it.

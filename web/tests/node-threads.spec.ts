@@ -2,26 +2,31 @@ import { createHash, randomUUID } from "node:crypto";
 import { readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { expect, test } from "@playwright/test";
-import { installBearerDashboard } from "./auth-fixture";
+import {
+  deploymentAdministratorToken,
+  installBearerDashboard,
+} from "./auth-fixture";
 import { acceptanceSubject } from "./tenant-fixture";
 import type { ChannelAttachment, NodeRecord } from "../src/generated/models";
 
 // Only a Tenant Administrator adds Nodes, and only a browser Mapping can be one
 // (#484, ADR 0102): neither the Deployment Administrator nor a Bearer subject
 // can, so the live stack has no way to create the second Node yet.
-const administrator = { authorization: "Bearer acceptance-access-token" };
+function administratorHeaders() {
+  return { authorization: `Bearer ${deploymentAdministratorToken()}` };
+}
 
 test("a Deployment Administrator cannot add or list a Tenant's Nodes", async ({
   request,
 }) => {
   const subject = acceptanceSubject();
   const added = await request.post(`/api/tenants/${subject.tenant}/nodes`, {
-    headers: administrator,
+    headers: administratorHeaders(),
     data: { label: `Lab ${randomUUID().slice(0, 8)}` },
   });
   expect(added.status(), await added.text()).toBe(403);
   const listed = await request.get(`/api/tenants/${subject.tenant}/nodes`, {
-    headers: administrator,
+    headers: administratorHeaders(),
   });
   expect(listed.status(), await listed.text()).toBe(403);
   const own = await request.post(`/api/tenants/${subject.tenant}/nodes`, {
@@ -58,7 +63,7 @@ test("an isolated Node retains real attachment bytes until a normal worker purge
   const subject = { authorization: `Bearer ${fixture.subject.token}` };
   const nodes = async (): Promise<NodeRecord[]> => {
     const response = await request.get(managementPath, {
-      headers: administrator,
+      headers: administratorHeaders(),
     });
     expect(response.status()).toBe(200);
     return response.json();
@@ -161,7 +166,7 @@ test("an isolated Node retains real attachment bytes until a normal worker purge
 
   // Existing UI session shell only: all /api calls retain real DA authority.
   // No Subject Mapping, actual OIDC login or additional authority is supplied.
-  await installBearerDashboard(page, "acceptance-access-token");
+  await installBearerDashboard(page, deploymentAdministratorToken());
   await page.addInitScript(() =>
     localStorage.setItem("aidash-locale", "en-US"),
   );
@@ -241,7 +246,7 @@ test("an isolated Node retains real attachment bytes until a normal worker purge
     const refused = await request.post(
       `${tenantPath}/${fixture.target}/${action}`,
       {
-        headers: administrator,
+        headers: administratorHeaders(),
         data:
           action === "deletion" ? { confirmation: fixture.target } : undefined,
       },

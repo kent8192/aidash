@@ -44,7 +44,7 @@ pub fn worker_command(
 		let mut settings = settings_for(&url);
 		settings.deployment.id = runtime.config.deployment.to_string();
 		settings.deployment.endpoint = runtime.config.endpoint.clone();
-		settings.deployment.api_token = runtime.config.api_token.clone();
+
 		settings.deployment.nats_url = runtime.config.nats_url.clone();
 		settings.deployment.lease_seconds = runtime.config.lease_seconds;
 		settings.deployment.background_enabled = true;
@@ -169,7 +169,7 @@ impl WorkerProcess {
 		let mut settings = settings_for(url);
 		settings.deployment.id = runtime.config.deployment.to_string();
 		settings.deployment.endpoint = runtime.config.endpoint.clone();
-		settings.deployment.api_token = runtime.config.api_token.clone();
+
 		settings.deployment.nats_url = runtime.config.nats_url.clone();
 		settings.deployment.lease_seconds = runtime.config.lease_seconds;
 		settings.deployment.background_enabled = true;

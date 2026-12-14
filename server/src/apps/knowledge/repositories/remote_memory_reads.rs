@@ -398,12 +398,19 @@ pub(crate) async fn visible(access: &mut Access, grant: Uuid) -> Result<()> {
 		return Err(Error::RemoteSemantic(Failure::Invalidated));
 	};
 	let semantic: Option<serde_json::Value> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("semantic"))
-			.from(Alias::new("authorization_remote_grants"))
-			.and_where(Expr::col("id").eq(Expr::value(grant)))
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
+		&crate::database::gateway_locks::select(
+			&mut access.tx,
+			Query::select()
+				.column(Alias::new("semantic"))
+				.from(Alias::new("authorization_remote_grants"))
+				.and_where(Expr::col("id").eq(Expr::value(grant)))
+				.to_owned(),
+			LockType::Share,
+			"public.aidash_lock_remote_grant(?)",
+			vec![Expr::value(grant).into()],
+		)
+		.await?
+		.to_string(PostgresQueryBuilder),
 	)
 	.scalar_optional(&mut **access.tx)
 	.await?;

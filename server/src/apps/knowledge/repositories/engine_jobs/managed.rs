@@ -3,11 +3,16 @@ use super::*;
 use crate::authorization::{access::Access, identity::SubjectIdentity};
 use aidash_application::ports::semantic::visibility::SemanticDisclosureScope;
 use aidash_domain::{drive::FileEvidence, nodes::NodeName};
+use reinhardt::query::{IntoIden, SimpleExpr};
 
 const PAGE: u64 = 8;
 
 pub(super) async fn schedule(store: &Store) -> Result<()> {
 	let mut tx = store.pool.begin(&MAINTENANCE).await?;
+	// A worker has no Directory access. Reject fenced copies before claiming
+	// their scan interval, so they cannot displace work owned by this Cell.
+	let tenant = Expr::col(("memory_learning_enrollments", "tenant"));
+	let node = Expr::col(("memory_learning_enrollments", "node"));
 	let rows = native::query(
 		&Query::select()
 			.columns(
@@ -34,6 +39,16 @@ pub(super) async fn schedule(store: &Store) -> Result<()> {
 			.and_where(Expr::col("duty_id").is_not_null())
 			.and_where(Expr::col("payer").is_not_null())
 			.and_where(Expr::col("next_scan").lte(Expr::value(Utc::now())))
+			.and_where(
+				crate::apps::identity::repositories::nodes::live_node_condition(
+					tenant.clone().into(),
+					node.clone().into(),
+				),
+			)
+			.and_where(SimpleExpr::FunctionCall(
+				"public.aidash_node_writable".into_iden(),
+				vec![tenant.into(), node.into()],
+			))
 			.order_by(Alias::new("next_scan"), Order::Asc)
 			.order_by(Alias::new("id"), Order::Asc)
 			.limit(4)
@@ -584,8 +599,13 @@ async fn enqueue_source(
 		};
 		let (source, priority) = match candidate {
 			Candidate::ExternalSource(key) => {
-				let (source, _) =
-					super::super::external_memory::source(&mut lease, thread, &key).await?;
+				let (source, _) = super::super::external_memory::source(
+					&mut lease,
+					thread,
+					&key,
+					units::RunVisibility::Disclosure,
+				)
+				.await?;
 				if let Evidence::ExternalCall { scope, .. } = &source
 					&& !enrollment
 						.selection
@@ -597,8 +617,13 @@ async fn enqueue_source(
 				(source, false)
 			}
 			Candidate::HumanResponse(id) => {
-				let (record, text) =
-					super::super::learning::human_response(&mut lease, thread, id).await?;
+				let (record, text) = super::super::learning::human_response(
+					&mut lease,
+					thread,
+					id,
+					units::RunVisibility::Disclosure,
+				)
+				.await?;
 				(
 					Evidence::HumanResponse {
 						id,

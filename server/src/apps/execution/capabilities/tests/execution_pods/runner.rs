@@ -26,6 +26,7 @@ pub struct Command {
 pub struct State {
 	/// The Scratch Space as the Pod sees it.
 	pub files: BTreeMap<String, Vec<u8>>,
+	pub applied_patches: usize,
 	/// Commands the Runner accepted, by operation id.
 	pub commands: BTreeMap<String, Command>,
 	/// When true, `documents.py` submissions start in `running` until completed via `complete_command`.
@@ -43,8 +44,6 @@ pub struct State {
 	pub refuse: Option<bool>,
 	/// The Runner restarted and lost its journal: every lookup is unknown.
 	pub forgot: bool,
-	/// Refuse a manifest until this placement has reached /pods/ensure.
-	pub require_placed_manifest: bool,
 	/// A one-shot refusal of a chunk after a successful manifest.
 	pub read_error: Option<(u16, Value)>,
 	pub next_manifest_error: Option<(u16, Value)>,
@@ -223,7 +222,28 @@ impl FakeRunner {
 					{
 						fields.remove("lease_expires_at");
 					}
-					answer(&mut state.lock().unwrap(), &body)
+					let mut state = state.lock().unwrap();
+					// A scripted refusal belongs to the first attempt, even if this
+					// generation would also be refused before ensure.
+					if path == "/v2/files/manifest"
+						&& let Some(answer) = state.next_manifest_error.take()
+					{
+						return error(answer);
+					}
+					// Like TaskPods.request, refuse file access before ensure has
+					// adopted this generation. Only adopted Pods can renew a lease.
+					if path.starts_with("/v2/files/") {
+						let placement = &body["placement"];
+						let pod = placement["pod_id"]
+							.as_str()
+							.and_then(|id| state.pods.get(id));
+						if pod.is_none_or(|row| {
+							row["generation"] != placement["pod_generation"] || row["ready"] != true
+						}) {
+							return error(refusal(409, "stale_generation"));
+						}
+					}
+					answer(&mut state, &body)
 				},
 			));
 	}
@@ -331,7 +351,16 @@ impl FakeRunner {
 			let pods: Vec<_> = state.pods.values().cloned().collect();
 			reply(json!({"observed_at":chrono::Utc::now().timestamp(),"pods":pods}))
 		});
-		self.route("/v3/task-pods/leases/confirm", |_, _| {
+		self.route("/v3/task-pods/leases/confirm", |state, body| {
+			for fence in body["retire"].as_array().into_iter().flatten() {
+				let id = fence["pod_id"].as_str().unwrap();
+				if let Some(row) = state.pods.get_mut(id)
+					&& row["generation"] == fence["generation"]
+				{
+					*row = json!({"pod_id": id, "generation": fence["generation"],
+						"ready": false, "ended": "lost", "gone": true});
+				}
+			}
 			reply(json!({"confirmed":true}))
 		});
 		self.route("/v2/pods/ensure", |state, body| {
@@ -496,17 +525,6 @@ impl FakeRunner {
 			reply(json!({"ended": ended}))
 		});
 		self.route("/v2/files/manifest", |state, body| {
-			let placement = &body["placement"];
-			if state.require_placed_manifest
-				&& !state.pods.values().any(|pod| {
-					pod["pod_id"] == placement["pod_id"]
-						&& pod["generation"] == placement["pod_generation"]
-				}) {
-				return error(refusal(409, "stale_generation"));
-			}
-			if let Some(answer) = state.next_manifest_error.take() {
-				return error(answer);
-			}
 			let root = body["root"].as_str().unwrap_or(".");
 			let files: Vec<Value> = state
 				.files
@@ -573,6 +591,9 @@ impl FakeRunner {
 			reply(json!({"size": size}))
 		});
 		self.route("/v2/files/patch", |state, body| {
+			if body["apply"] == true {
+				state.applied_patches += 1;
+			}
 			let patch = body["patch"].as_str().unwrap_or_default();
 			let mut changed = vec![];
 			let mut current: Option<String> = None;

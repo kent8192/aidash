@@ -89,5 +89,30 @@
       "additionalProperties": false,
       "required": ["instruction"]
     }
+  },
+  "pass": {
+    "name": "pass",
+    "description": "Pass every piece held to all available pass targets.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "content": {
+          "type": "string",
+          "minLength": 1
+        },
+        "files": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Paths in your Task Layer to attach to the local work message. Recipients receive immutable attachment IDs and SHA-256 digests."
+        }
+      },
+      "required": ["content"],
+      "additionalProperties": false
+    }
   }
 }

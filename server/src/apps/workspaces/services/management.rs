@@ -12,8 +12,8 @@ use reinhardt::injectable;
 use uuid::Uuid;
 
 use crate::apps::workspaces::serializers::management::AbandonInput;
-use crate::apps::workspaces::serializers::management::ThreadInput;
 use crate::apps::workspaces::serializers::management::TitleInput;
+use crate::apps::workspaces::serializers::management::{SendHoldLifted, ThreadInput};
 
 use crate::apps::identity::services::http_auth::scoped;
 
@@ -35,7 +35,7 @@ impl CollaborationManagement {
 		scope.task_page(page.offset).await
 	}
 	/// Open a Thread and its Root Task from a request to a Node or a
-	/// Conductor, with a saved Topology when supplied.
+	/// Conductor, with Playbooks when supplied.
 	pub(crate) async fn thread_create(
 		&self,
 		actor: Actor,
@@ -68,6 +68,14 @@ impl CollaborationManagement {
 			} else {
 				input.title
 			};
+			let playbooks = if input.playbooks.is_empty() {
+				interaction::StartPlaybooks::Design
+			} else {
+				interaction::StartPlaybooks::Chosen {
+					items: &input.playbooks,
+					use_: input.playbook_use,
+				}
+			};
 			return interaction::conducted(
 				&f,
 				&identity,
@@ -76,18 +84,15 @@ impl CollaborationManagement {
 					request,
 					node: input.node.as_ref(),
 					task_model: input.task_model,
-					topology: input.saved_topology.as_ref().map_or(
-						interaction::StartTopology::Design,
-						interaction::StartTopology::Saved,
-					),
+					playbooks,
 					scratch_space_id: input.scratch_space_id,
 				},
 			)
 			.await;
 		}
-		if input.saved_topology.is_some() {
+		if !input.playbooks.is_empty() {
 			return Err(Error::Invalid(
-				"A saved Topology requires a conducted request.".into(),
+				"A Playbook requires a conducted request.".into(),
 			));
 		}
 		if input.title.is_empty() {
@@ -119,7 +124,7 @@ impl CollaborationManagement {
 				.into())
 			}
 			(None, None) => Err(Error::Invalid(
-				"A Thread starts from a request, a saved Topology or a Node.".into(),
+				"A Thread starts from a request, a Playbook or a Node.".into(),
 			)),
 			_ => Err(Error::Invalid(
 				"target and target_kind are given together".into(),
@@ -143,16 +148,75 @@ impl CollaborationManagement {
 				"Read the current Topology before saving.".into(),
 			));
 		}
+		let playbook = aidash_domain::playbook::draft_team(&team.document, &input.description);
+		let Actor::Subject(identity) = &actor else {
+			return Err(Error::Forbidden);
+		};
+		let mut access =
+			crate::authorization::access::Access::begin(&self.runtime.store, identity).await?;
+		access.require_thread(id, "thread.read").await?;
+		let checked = crate::authorization::execution::conductor::plan::authoring::check_copy(
+			&mut access,
+			id,
+			&playbook,
+			&input.name,
+		)
+		.await;
+		let violations = access.finish(checked).await?;
+		if !violations.is_empty() {
+			return Err(Error::InvalidDocument(violations));
+		}
 		let entry = serde_json::from_value(serde_json::json!({
-			"id":"","version":"1.0.0","kind":"topology",
+			"id":"","version":"1.0.0","kind":aidash_domain::playbook::KIND,
 			"name":{"en":input.name}, "description":{"en":input.description},
-			"config":team.document
+			"config":playbook
 		}))?;
 		crate::apps::registry::services::management::RegistryManagement {
 			runtime: self.runtime.clone(),
 		}
 		.registry_create(actor, headers, entry)
 		.await
+	}
+
+	pub(crate) async fn save_playbook_draft(
+		&self,
+		actor: Actor,
+		id: Uuid,
+		headers: HeaderMap,
+		input: super::super::serializers::management::SaveTopology,
+	) -> Result<reinhardt::Response> {
+		let Actor::Subject(identity) = &actor else {
+			return Err(Error::Forbidden);
+		};
+		let key = match headers.get("idempotency-key") {
+			None => Uuid::new_v4(),
+			Some(value) => value
+				.to_str()
+				.ok()
+				.and_then(|value| value.parse().ok())
+				.ok_or_else(|| Error::Invalid("Idempotency-Key must be a UUID.".into()))?,
+		};
+		let f = &self.runtime;
+		let mut access = crate::authorization::access::Access::begin(&f.store, identity).await?;
+		let requested = crate::authorization::execution::conductor::plan::authoring::request(
+			&mut access,
+			f,
+			id,
+			input.revision,
+			&input.name,
+			key,
+		)
+		.await;
+		if access.finish(requested).await? {
+			f.notify.notify_waiters();
+			return Ok(
+				reinhardt::Response::new(reinhardt::StatusCode::ACCEPTED).with_json(
+					&super::super::serializers::management::DraftPending { pending: true },
+				)?,
+			);
+		}
+		Ok(reinhardt::Response::ok()
+			.with_json(&self.save_topology(actor, id, headers, input).await?)?)
 	}
 	pub(crate) async fn topology(
 		&self,
@@ -249,6 +313,44 @@ impl CollaborationManagement {
 }
 
 impl CollaborationManagement {
+	pub(crate) async fn lift_send_hold(
+		&self,
+		actor: Actor,
+		thread: Uuid,
+		hold: u64,
+	) -> Result<SendHoldLifted> {
+		use crate::apps::execution::models::subnode_journal::batch;
+		use crate::apps::workspaces::repositories::{conducted, topology};
+		use crate::authorization::{access::Access, execution::conductor::journal};
+		let Actor::Subject(identity) = actor else {
+			return Err(Error::Forbidden);
+		};
+		batch::retry!(async {
+			let mut access = Access::begin(&self.runtime.store, &identity).await?;
+			batch::begin(&mut **access.tx).await?;
+			let result = async {
+				topology::require_hold_person(&mut access).await?;
+				let resource = access.thread(thread).await?;
+				access.context = resource.attributes.clone();
+				access.require(&resource, "thread.read").await?;
+				let task = conducted::latest_root(&mut access, thread)
+					.await?
+					.ok_or(Error::Forbidden)?;
+				let resource = access.task_resource(&task).await?;
+				access.require(&resource, "task.read").await?;
+				access.require(&resource, "task.abandon").await?;
+				journal::lift_send_hold(&mut access, thread, hold).await?;
+				Ok(SendHoldLifted { lifted: true })
+			}
+			.await;
+			let result = batch::finish(&mut **access.tx, result).await;
+			access.finish(result).await
+		})
+		.await
+	}
+}
+
+impl CollaborationManagement {
 	pub(crate) async fn kanban(
 		&self,
 		actor: Actor,
@@ -335,7 +437,7 @@ impl CollaborationManagement {
 	) -> Result<crate::apps::workspaces::repositories::queue_limits::Applied> {
 		use crate::apps::identity::services::person;
 		use crate::apps::workspaces::repositories::queue_limits;
-		use crate::authorization::execution::conductor::{self, teams, work_queues};
+		use crate::authorization::execution::conductor::{self, teams};
 		use aidash_domain::topology::work_queue::QueueLimit;
 
 		let limit = match input.max_concurrency {
@@ -357,46 +459,62 @@ impl CollaborationManagement {
 			}
 		};
 		let f = self.runtime.clone();
-		let mut lease =
-			crate::apps::workspaces::access::Lease::begin(&f.store, actor, id, "message.create")
-				.await?;
-		let result = async {
-			person::require_person(lease.access_mut()).await?;
-			teams::lock_root(lease.access_mut(), id).await?;
-			let Some(mut saved) = conductor::saved(lease.access_mut(), id)
-				.await?
-				.filter(|saved| {
-					saved
-						.document
-						.load_balancing
-						.iter()
-						.any(|entry| entry.queue == queue)
-				})
-			else {
-				return Err(Error::NotFound("queue unavailable".into()));
-			};
-			let tenant = lease.access_mut().identity.tenant.clone();
-			let by = lease.sender();
-			let applied = queue_limits::write(
-				lease.tx(),
-				&tenant,
+		use crate::apps::execution::models::subnode_journal::batch;
+		let operation_key = format!("person-limit:{}", Uuid::new_v4());
+		let applied = batch::retry!(async {
+			let mut lease = crate::apps::workspaces::access::Lease::begin(
+				&f.store,
+				actor.clone(),
 				id,
-				&queue,
-				limit.as_ref(),
-				input.expected_revision,
-				&by,
+				"message.create",
 			)
 			.await?;
-			work_queues::apply_person_limit(
-				&mut saved.runtime,
-				&queue,
-				limit.as_ref().map(|limit| limit.max_concurrency),
-			);
-			teams::persist(lease.access_mut(), id, &saved).await?;
-			Ok(applied)
-		}
-		.await;
-		let applied = lease.finish(result).await?;
+			batch::begin(&mut **lease.access_mut().tx).await?;
+			let result = async {
+				person::require_person(lease.access_mut()).await?;
+				teams::require_open_root(lease.access_mut(), id).await?;
+				let Some(mut saved) =
+					conductor::saved(lease.access_mut(), id)
+						.await?
+						.filter(|saved| {
+							saved
+								.document
+								.load_balancing
+								.iter()
+								.any(|entry| entry.queue == queue)
+						})
+				else {
+					return Err(Error::NotFound("queue unavailable".into()));
+				};
+				let tenant = lease.access_mut().identity.tenant.clone();
+				let by = lease.sender();
+				let applied = queue_limits::write(
+					lease.tx(),
+					&tenant,
+					id,
+					&queue,
+					limit.as_ref(),
+					input.expected_revision,
+					&by,
+				)
+				.await?;
+				saved
+					.change(
+						&mut **lease.access_mut().tx,
+						aidash_domain::topology::journal::Change::LimitChanged {
+							queue: queue.clone(),
+							limit: limit.as_ref().map(|l| l.max_concurrency),
+						},
+						operation_key.clone(),
+					)
+					.await?;
+				Ok(applied)
+			}
+			.await;
+			let result = batch::finish(&mut **lease.access_mut().tx, result).await;
+			lease.finish(result).await
+		})
+		.await?;
 		f.notify.notify_waiters();
 		Ok(applied)
 	}

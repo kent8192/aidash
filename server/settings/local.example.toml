@@ -16,7 +16,6 @@
 # port = 5432
 # name = "server_dev"
 # user = "postgres"
-# password = "postgres"
 
 # [core.security]
 # session_cookie_secure = false

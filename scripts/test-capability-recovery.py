@@ -29,9 +29,9 @@ def main():
     original_profile = (private / 'profile.json').read_text()
     profile = json.loads(original_profile)
     runner = profile['runner']
-    assert runner['endpoint'].startswith('http://127.0.0.1:')
-    token = (private / 'token').read_text().strip()
-    client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    assert runner['endpoint'].startswith('https://runner.default.workload.aidash.internal:')
+    from workload_fixture import client as workload_client
+    client = workload_client(private / 'server')
     checks = []
     report = {'schema': 'aidash-runner-recovery/1', 'checks': checks, 'passed': False}
 
@@ -41,7 +41,7 @@ def main():
 
     def call(path, value=None, expected=200):
         data = None if value is None else json.dumps(value).encode()
-        request = urllib.request.Request(runner['endpoint'] + path, data=data, headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'})
+        request = urllib.request.Request(runner['endpoint'] + path, data=data, headers={'Content-Type': 'application/json'})
         try:
             response = client.open(request, timeout=15)
         except urllib.error.HTTPError as error:

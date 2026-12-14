@@ -87,16 +87,13 @@ struct StateRows {
 	remote_outputs: Loaded<Output, Vec<Uuid>>,
 	runs: BTreeMap<Recorded, domain::RunMetadata>,
 	sources: BTreeMap<Uuid, Vec<RecordedRead>>,
-	registry_reads: BTreeMap<Uuid, Vec<(String, String)>>,
+	registry_reads: BTreeMap<Uuid, Vec<StateRegistryRead>>,
 	definitions: Loaded<(String, String), Value>,
 	catalog_restrictions: Option<NodeEntries<Option<Value>>>,
 	catalog_documents: Option<NodeEntries<Value>>,
 	installations: Loaded<String, Value>,
 	revisions: Loaded<String, Value>,
-	remote_reads: BTreeMap<
-		Uuid,
-		Vec<aidash_application::ports::federation::registry_reads::RegistryJournalRow>,
-	>,
+	remote_reads: BTreeMap<Uuid, Vec<StateRemoteRead>>,
 	snapshots: BTreeMap<Uuid, Option<Value>>,
 	received: BTreeMap<Uuid, Option<(String, Uuid, String)>>,
 	binding_runs: BTreeSet<Uuid>,
@@ -315,6 +312,7 @@ struct StateRegistryRead {
 	run_id: Uuid,
 	entry_id: String,
 	entry_version: String,
+	run_only: bool,
 }
 #[derive(Deserialize)]
 struct StateRemoteRead {
@@ -325,6 +323,7 @@ struct StateRemoteRead {
 	digest: String,
 	metadata: Value,
 	same_tenant: bool,
+	run_only: bool,
 }
 #[derive(Deserialize)]
 struct StateThread {
@@ -860,13 +859,40 @@ impl Access {
 		})
 	}
 	pub(crate) fn state_registry_reads(&mut self, run: Uuid) -> Option<Vec<(String, String)>> {
-		self.current_state_rows()?.registry_reads.get(&run).cloned()
+		let own = self.checks_own_discovery(run);
+		Some(
+			self.current_state_rows()?
+				.registry_reads
+				.get(&run)?
+				.iter()
+				.filter(|read| own || !read.run_only)
+				.map(|read| (read.entry_id.clone(), read.entry_version.clone()))
+				.collect(),
+		)
 	}
 	pub(crate) fn state_remote_reads(
 		&mut self,
 		run: Uuid,
 	) -> Option<Vec<aidash_application::ports::federation::registry_reads::RegistryJournalRow>> {
-		self.current_state_rows()?.remote_reads.get(&run).cloned()
+		let own = self.checks_own_discovery(run);
+		Some(
+			self.current_state_rows()?
+				.remote_reads
+				.get(&run)?
+				.iter()
+				.filter(|read| own || !read.run_only)
+				.map(|read| {
+					(
+						read.node_id.clone(),
+						read.entry_id.clone(),
+						read.entry_version.clone(),
+						read.digest.clone(),
+						read.metadata.clone(),
+						read.same_tenant,
+					)
+				})
+				.collect(),
+		)
 	}
 	pub(crate) fn state_metadata(&mut self, run: Uuid) -> Option<domain::RunMetadata> {
 		self.current_state_rows()?
@@ -1359,19 +1385,12 @@ impl Access {
 		}
 		for read in registry {
 			if let Some(items) = rows.registry_reads.get_mut(&read.run_id) {
-				items.push((read.entry_id, read.entry_version));
+				items.push(read);
 			}
 		}
 		for read in remote {
 			if let Some(items) = rows.remote_reads.get_mut(&read.run_id) {
-				items.push((
-					read.node_id,
-					read.entry_id,
-					read.entry_version,
-					read.digest,
-					read.metadata,
-					read.same_tenant,
-				));
+				items.push(read);
 			}
 		}
 		for row in semantic {

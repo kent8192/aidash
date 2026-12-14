@@ -200,6 +200,7 @@ fn media_reservation_covers_complete_request_growth() {
 		tools: vec![],
 		max_output_tokens: 512,
 		response_format: None,
+		media_anchors: Default::default(),
 		content_parts: vec![],
 		cache_scope: None,
 		cache_breakpoints: false,
@@ -528,6 +529,7 @@ mod exact_routes {
 		let request = ModelRequest {
 			instructions: "Inspect".into(),
 			max_output_tokens: 64,
+			media_anchors: Default::default(),
 			content_parts: if media {
 				vec![ContentPart::Image {
 					media_type: "image/png".into(),
@@ -609,6 +611,7 @@ mod exact_routes {
 		let request = ModelRequest {
 			instructions: "inspect".into(),
 			max_output_tokens: 64,
+			media_anchors: Default::default(),
 			content_parts: if media {
 				vec![ContentPart::Image {
 					media_type: "image/png".into(),
@@ -715,6 +718,7 @@ mod exact_routes {
 		let request = ModelRequest {
 			instructions: "inspect".into(),
 			max_output_tokens: 64,
+			media_anchors: Default::default(),
 			content_parts: if with_media {
 				vec![ContentPart::Image {
 					media_type: "image/png".into(),
@@ -1067,6 +1071,7 @@ fn only_context_policy_requests_disable_openrouter_transforms(
 		tools: vec![],
 		max_output_tokens: 256,
 		response_format: None,
+		media_anchors: Default::default(),
 		content_parts: vec![],
 		cache_scope: None,
 		cache_breakpoints: false,
@@ -1206,6 +1211,7 @@ mod cache_salt {
 			tools: vec![],
 			max_output_tokens: 64,
 			response_format: None,
+			media_anchors: Default::default(),
 			content_parts: vec![],
 			cache_scope: None,
 			cache_breakpoints: false,

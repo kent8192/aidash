@@ -54,7 +54,7 @@ async fn simulated_test_never_invokes_the_registered_external_tool(
 	f.store.keyless.permit_origin_of(&endpoint).unwrap();
 	let app = application_fixture.application.clone();
 	common::tenant_root_in(f.store.pool.fixture_driver(), "acme").await;
-	let deployment_administrator = f.config.api_token.clone();
+	let deployment_administrator = common::administrator_token(&f.store.pool).await;
 	for (id, kind, config) in [
 		(
 			"fixture-model",
@@ -306,7 +306,7 @@ async fn draft_conflict_register_and_factual_inspection(
 	let (f, url, schema) = application_fixture.runtime.parts();
 	let app = application_fixture.application.clone();
 	common::tenant_root_in(f.store.pool.fixture_driver(), "acme").await;
-	let deployment_administrator = f.config.api_token.clone();
+	let deployment_administrator = common::administrator_token(&f.store.pool).await;
 	let model = json!({"id":"fixture-model","version":"1.0.0","kind":"model","name":{"en":"Fixture model"},"description":{"en":"Fixture"},"capabilities":[],"tags":[],"languages":["en"],"schema":{},"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:9999/v1","context_window":65536,"provider_max_output_tokens":2048,"modalities":["text"],"cost":{}}});
 	f.registry
 		.register(

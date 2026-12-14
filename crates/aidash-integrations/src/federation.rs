@@ -85,7 +85,8 @@ impl HttpTransport {
 			let client = self.endpoints.client(endpoint)?;
 			// Composite authority operations make further bounded peer calls. Native
 			// retrieval also executes separately bounded provider attempts before its
-			// receipt is finalized; the outer request must allow those calls to finish.
+			// receipt is finalized. A Duty event can admit and hand off a Run before
+			// returning its receipt.
 			let timeout = if path == "/scoped/semantic/query" {
 				Duration::from_secs(120)
 			} else if let Some(budget) =
@@ -95,7 +96,7 @@ impl HttpTransport {
 				budget
 			} else if matches!(
 				path,
-				"/scoped/execution/inspect" | "/scoped/generation/prepare"
+				"/scoped/execution/inspect" | "/scoped/generation/prepare" | "/scoped/duty-events"
 			) || path.starts_with("/scoped/execution/admissions")
 				|| path.starts_with("/scoped/usage/")
 			{

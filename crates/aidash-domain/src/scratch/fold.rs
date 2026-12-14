@@ -46,6 +46,102 @@ impl FoldScope {
 	}
 }
 
+/// How many Not Folded entries one Completion Message names.
+pub const NOT_FOLDED_LIMIT: usize = 20;
+
+/// One out-of-scope place a Fold left in the Task Layer.
+#[derive(Debug, PartialEq, Eq)]
+pub enum NotFolded {
+	/// A file named at the `/work` root, or directly under `threads/` or `duties/`.
+	File(String),
+	/// A directory, grouped by its top-level name, with the files it holds.
+	Directory { path: String, files: usize },
+}
+
+impl NotFolded {
+	fn display(&self) -> String {
+		match self {
+			Self::File(path) => format!("/work/{path}"),
+			Self::Directory { path, files } => {
+				let noun = if *files == 1 { "file" } else { "files" };
+				format!("/work/{path}/ ({files} {noun})")
+			}
+		}
+	}
+}
+
+impl FoldScope {
+	/// Group the changed paths the Fold dropped because they are outside the
+	/// Scope (#1448). Regenerable trees and ignored paths are not reported: no
+	/// one expects those to survive. Entries are sorted by path.
+	pub fn not_folded<'a>(
+		&self,
+		upper_files: impl IntoIterator<Item = &'a str>,
+		children: &'a children::FinalChildren,
+		ignores: &FoldIgnores,
+	) -> Vec<NotFolded> {
+		let child_files = children
+			.edits
+			.iter()
+			.filter(|(_, edit)| edit.is_some())
+			.map(|(path, _)| path.as_str());
+		let changed = upper_files
+			.into_iter()
+			.filter(|path| !children.edits.contains_key(*path))
+			.chain(child_files);
+		let mut groups: BTreeMap<String, Option<usize>> = BTreeMap::new();
+		for path in changed {
+			// `.aidash/` holds Aidash's own plugin, plugin-data and Duty script
+			// copies; Agents do not write there, so it is not reported.
+			if path.is_empty()
+				|| path.starts_with(".aidash/")
+				|| self.includes(path)
+				|| regenerable(path)
+				|| ignores.ignored(path)
+			{
+				continue;
+			}
+			let parts: Vec<_> = path.split('/').collect();
+			let owned = matches!(parts[0], "threads" | "duties");
+			let depth = if owned { 2 } else { 1 };
+			if parts.len() <= depth {
+				groups.insert(path.to_owned(), None);
+			} else {
+				*groups
+					.entry(parts[..depth].join("/"))
+					.or_insert(Some(0))
+					.get_or_insert(0) += 1;
+			}
+		}
+		groups
+			.into_iter()
+			.map(|(path, files)| match files {
+				Some(files) => NotFolded::Directory { path, files },
+				None => NotFolded::File(path),
+			})
+			.collect()
+	}
+}
+
+/// The Completion Message line for Not Folded paths, if any.
+pub fn not_folded_notice(entries: &[NotFolded]) -> Option<String> {
+	if entries.is_empty() {
+		return None;
+	}
+	let mut names: Vec<_> = entries
+		.iter()
+		.take(NOT_FOLDED_LIMIT)
+		.map(NotFolded::display)
+		.collect();
+	if entries.len() > NOT_FOLDED_LIMIT {
+		names.push(format!("and {} more", entries.len() - NOT_FOLDED_LIMIT));
+	}
+	Some(format!(
+		"\nNot Folded (outside the Fold Scope): {}",
+		names.join(", ")
+	))
+}
+
 pub fn regenerable(path: &str) -> bool {
 	path.split('/').any(|part| {
 		matches!(
@@ -149,6 +245,106 @@ mod tests {
 		assert!(!exceeds_limit(MAX_BYTES, MAX_FILES));
 		assert!(exceeds_limit(MAX_BYTES + 1, 0));
 		assert!(exceeds_limit(0, MAX_FILES + 1));
+	}
+
+	#[test]
+	fn not_folded_groups_by_top_level_name_and_skips_expected_drops() {
+		let thread = Uuid::new_v4();
+		let other = Uuid::new_v4();
+		let scope = FoldScope::new(thread, None, std::iter::empty());
+		let mut rules = FoldIgnores::default();
+		rules.add("", b"*.tmp").unwrap();
+		let own = format!("threads/{thread}/kept.txt");
+		let theirs = format!("threads/{other}/a/b.txt");
+		let theirs_two = format!("threads/{other}/c.txt");
+		let found = scope.not_folded(
+			[
+				"ocr_manifest.json",
+				"tmp/a",
+				"tmp/b/c",
+				"tmp/d",
+				"shared/ok",
+				own.as_str(),
+				theirs.as_str(),
+				theirs_two.as_str(),
+				"node_modules/x/y",
+				".aidash/plugin-data/p/state",
+				"scratch.tmp",
+			],
+			&children::FinalChildren::default(),
+			&rules,
+		);
+		assert_eq!(
+			found,
+			vec![
+				NotFolded::File("ocr_manifest.json".into()),
+				NotFolded::Directory {
+					path: format!("threads/{other}"),
+					files: 2
+				},
+				NotFolded::Directory {
+					path: "tmp".into(),
+					files: 3
+				},
+			]
+		);
+	}
+
+	#[test]
+	fn not_folded_counts_child_overwrites_once_and_omits_deletions() {
+		use crate::capabilities::Digest;
+
+		let scope = FoldScope::new(Uuid::new_v4(), None, std::iter::empty());
+		let mut children = children::FinalChildren::default();
+		let written = Some(Digest::from_bytes([1; 32]));
+		children.edits.extend([
+			("tmp/updated".into(), written),
+			("removed".into(), None),
+			("added".into(), written),
+		]);
+		let found = scope.not_folded(
+			["tmp/updated", "removed", "untouched"],
+			&children,
+			&FoldIgnores::default(),
+		);
+		assert_eq!(
+			found,
+			vec![
+				NotFolded::File("added".into()),
+				NotFolded::Directory {
+					path: "tmp".into(),
+					files: 1,
+				},
+				NotFolded::File("untouched".into()),
+			]
+		);
+	}
+
+	#[test]
+	fn not_folded_notice_lists_collapses_and_caps_entries() {
+		assert_eq!(not_folded_notice(&[]), None);
+		let few = [
+			NotFolded::File("ocr_manifest.json".into()),
+			NotFolded::Directory {
+				path: "tmp".into(),
+				files: 3,
+			},
+			NotFolded::Directory {
+				path: "one".into(),
+				files: 1,
+			},
+		];
+		let text = not_folded_notice(&few).unwrap();
+		assert_eq!(
+			text,
+			"\nNot Folded (outside the Fold Scope): /work/ocr_manifest.json, /work/tmp/ (3 files), /work/one/ (1 file)"
+		);
+		let many: Vec<_> = (0..25)
+			.map(|i| NotFolded::File(format!("f{i:02}")))
+			.collect();
+		let text = not_folded_notice(&many).unwrap();
+		assert!(text.ends_with("/work/f19, and 5 more"));
+		assert!(!text.contains("f20"));
 	}
 
 	#[test]

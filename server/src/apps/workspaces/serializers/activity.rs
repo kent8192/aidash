@@ -26,6 +26,9 @@ impl From<MessageRecord> for Message {
 		Self {
 			id: record.id,
 			thread_id,
+			causing_event: record.causing_event,
+			dedup_key: record.dedup_key,
+			trace_id: record.trace_id,
 			sender: record.sender,
 			content: record.content,
 			completion: record

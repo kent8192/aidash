@@ -37,7 +37,7 @@ pub struct DashboardAdministrationHistory {
 	/// `demo_data` or `host_access`.
 	#[field(field_type = "text")]
 	pub actor_kind: String,
-	/// The acting External Identity; absent for the Deployment Administrator bearer token.
+	/// The acting External Identity; absent for historical anonymous actions.
 	#[field(null = true)]
 	pub actor_identity_id: Option<uuid::Uuid>,
 	/// The Mapping a Tenant Administrator acted through.

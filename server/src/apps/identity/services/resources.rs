@@ -107,11 +107,12 @@ impl Access {
 				crate::apps::identity::models::AuthorizationRunRegistryRead::for_run(
 					self.tx.as_mut(),
 					run,
+					true,
 				)
 				.await?
 				.contains(definition)
 			}
-			ReadBlock::RemoteRead | ReadBlock::SemanticRead => false,
+			ReadBlock::RemoteRead | ReadBlock::SemanticRead | ReadBlock::Memory { .. } => false,
 		})
 	}
 	pub(crate) async fn task_thread(&mut self, task: Uuid) -> Result<Option<Uuid>> {
@@ -212,7 +213,7 @@ impl Access {
 		let binding = if self.state_binding_exists(run.id) == Some(false) {
 			None
 		} else {
-			crate::apps::knowledge::repositories::bindings::load(&mut **self.tx, &run).await?
+			crate::apps::knowledge::repositories::bindings::load(&mut self.tx, &run).await?
 		};
 		let id = if let Some(binding) = binding {
 			attributes["participant_id"] = serde_json::json!(binding.bank.participant);

@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub mod direction;
+pub mod permission;
 pub mod sign_in;
 
 pub const POLL: &str = "external_agent_poll";

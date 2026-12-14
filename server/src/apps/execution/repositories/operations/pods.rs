@@ -15,7 +15,7 @@ use crate::{
 	store::Store,
 };
 use aidash_application::{
-	Result,
+	Error, Result,
 	ports::capabilities::{
 		execution_pod::{
 			CommandResult, EgressCredential, ExecutionPodError, ExecutionPodErrorCode,
@@ -102,16 +102,17 @@ async fn context(
 		.begin(&TenancyScope::tenant(tenant)?)
 		.await?;
 	let mut cluster = None;
+	// The Runner sizes the Pod's requests from this; an existing Pod gets the
+	// current policy even though only a new placement stores the capacity.
+	let effective = crate::apps::identity::repositories::execution_settings::task_pod_capacity(
+		&mut *placement_tx,
+		tenant,
+		&policy.task_pods,
+	)
+	.await?;
+	settings.task_reservation = effective.reservation;
 	let binding = if allocate {
-		settings.task_capacity = Some(
-			crate::apps::identity::repositories::execution_settings::task_pod_capacity(
-				&mut *placement_tx,
-				tenant,
-				&policy.task_pods,
-			)
-			.await?
-			.capacity,
-		);
+		settings.task_capacity = Some(effective.capacity);
 		// A new Task Layer needs a new volume: refuse it while the cluster
 		// cannot provision one (#1384 decision 12).
 		use crate::apps::execution::{
@@ -171,14 +172,15 @@ async fn context(
 	// The requested capacity is used only to select a new placement. Compare
 	// the placed settings on both dispatch and settlement.
 	settings.task_capacity = None;
-	settings.use_task_capacity(binding.capacity);
+	settings.use_task_placement(&binding);
 	placement_tx.commit().await?;
 	let authority = ScratchAuthority::new(store.clone(), policy.clone());
-	let credential = authority.credential(tenant, space.id, run)?;
+	let credential = authority.credential(tenant, space.id, run).await?;
 	// Only the Agent Browser needs it; without one, browser tools refuse and every other Pod
 	// use goes on (ADR 0163).
 	let browser_credential = authority
 		.browser_credential(tenant, space.id, run)
+		.await
 		.unwrap_or_default();
 	let runner =
 		crate::apps::execution::repositories::task_pods::bound_runner(store, tenant, binding)
@@ -216,7 +218,7 @@ pub(crate) async fn tool_context(
 	access: &mut Access,
 	run: &RunMetadata,
 ) -> Result<Option<PodContext>> {
-	context_for_tool(store, access, run, true).await
+	context_for_tool(store, access, run, true, |_, _| Error::Forbidden).await
 }
 
 /// A detached file call keeps the Scratch Space membership stable through settlement.
@@ -225,7 +227,7 @@ pub(crate) async fn settle_file_context(
 	access: &mut Access,
 	run: &RunMetadata,
 ) -> Result<Option<PodContext>> {
-	context_for_tool(store, access, run, false).await
+	context_for_tool(store, access, run, false, |_, _| Error::Forbidden).await
 }
 
 pub(crate) async fn recheck_attachment_space(
@@ -244,6 +246,8 @@ pub(crate) async fn recheck_attachment_space(
 	}
 	// A replacement Pod can serve the same Scratch Space. Publish only the
 	// bytes or Goal evidence read under the current placement and authority.
+	// Forbidden pauses the Run for a resume. A Conflict here would not retry:
+	// the worker classifies it as `ExecutionFailure::Other` and fails the Run.
 	if pod.settings != current.settings
 		|| pod.credential != current.credential
 		|| pod.runtime.execution_fence() != current.runtime.execution_fence()
@@ -253,11 +257,12 @@ pub(crate) async fn recheck_attachment_space(
 	Ok(())
 }
 
-async fn context_for_tool(
+pub(crate) async fn context_for_tool(
 	store: &Store,
 	access: &mut Access,
 	run: &RunMetadata,
 	allocate: bool,
+	denied: fn(Uuid, &'static str) -> Error,
 ) -> Result<Option<PodContext>> {
 	if store.capabilities.0.runner.is_none() {
 		return Ok(None);
@@ -267,13 +272,22 @@ async fn context_for_tool(
 	let (space_id, starter) = services.run_binding_metadata(access, run).await?;
 	let tenant = access.identity.tenant.clone();
 	if run_revoked(&mut **access.tx, &tenant, run.id).await? {
-		return Err(NativeError::Forbidden.into());
+		return Err(denied(run.id, "the Run was revoked"));
 	}
 	let space = scratch::hold_for_use(&mut **access.tx, &tenant, space_id)
 		.await?
 		.ok_or_else(|| NativeError::NotFound("Scratch Space".into()))?;
-	if !space.may_use(&starter) || space.node != run.node {
-		return Err(NativeError::Forbidden.into());
+	if !space.may_use(&starter) {
+		return Err(denied(
+			run.id,
+			"the Run starter cannot use the Scratch Space",
+		));
+	}
+	if space.node != run.node {
+		return Err(denied(
+			run.id,
+			"the Scratch Space belongs to a different Node",
+		));
 	}
 	Ok(Some(
 		context(
@@ -585,7 +599,24 @@ impl PodOperationRepository for Repository<'_> {
 			return Ok(false);
 		}
 		let mut result = result.clone();
-		if result["dispatch_pending"] == true && prior["runner_acknowledged"] == true {
+		if state == "uncertain" && result["dispatch_pending"] == true {
+			// Losing the placement ends the original dispatch. Keep the intent
+			// through the receipt checks above, then retire its retry markers.
+			if prior["dispatch_pending"] != true
+				|| prior["execution_fence"] != result["execution_fence"]
+			{
+				tx.commit().await?;
+				return Ok(false);
+			}
+			let object = result
+				.as_object_mut()
+				.expect("dispatch intent is an object");
+			object.remove("dispatch_pending");
+			object.remove("pod_admission_pending");
+			object.remove("waiting_reason");
+			object.insert("effects_may_have_occurred".into(), Value::Bool(true));
+			object.insert("termination_confirmed".into(), Value::Bool(false));
+		} else if result["dispatch_pending"] == true && prior["runner_acknowledged"] == true {
 			// The dispatch intent already exists. Update only pre-dispatch
 			// metadata while the row is still pending, preserving any receipt.
 			if expected != "submitted" || state != expected || prior["dispatch_pending"] != true {
@@ -663,22 +694,40 @@ pub(crate) async fn capacity_wait(
 	policy: &ScratchOperatorPolicy,
 	cluster: Option<String>,
 ) -> NativeResult<NativeError> {
-	use crate::apps::execution::repositories::task_pods::waits;
-	let wait = waits::record(tx, tenant, space, task, settings, cluster).await?;
+	use crate::apps::execution::repositories::task_pods::waits::{self, WaitKind};
+	let kind = if cluster.is_some() {
+		WaitKind::Cluster
+	} else {
+		WaitKind::Budget
+	};
+	let wait = waits::record(tx, tenant, space, task, settings, cluster, kind).await?;
 	let waited = (chrono::Utc::now() - wait.since)
 		.to_std()
 		.unwrap_or_default();
 	let limit = policy.task_pods.capacity_wait();
-	// A Work Queue item waits for room however long it takes: it never fails for
-	// being too many at once, and the queue dispatches nothing new meanwhile
-	// (#1403 decision 11).
-	if waited >= limit
-		&& !crate::apps::execution::repositories::work_queue_signals::task_is_queue_item(
-			&mut **tx, task,
-		)
-		.await?
-	{
-		waits::clear(tx, task).await?;
+	if waited >= limit {
+		// Only a placed Task can be stuck provisioning. A cluster storage
+		// refusal happens before placement and does not take the Space lock.
+		if kind == WaitKind::Budget {
+			crate::apps::execution::repositories::task_pods::retire_provisioning(tx, space, task)
+				.await?;
+		}
+		// A Work Queue item gets the same deadline as a single Task (#1503
+		// decision 11). Its Task is released to the queue as "capacity": the
+		// completion that follows takes the marker and neither counts an
+		// attempt nor reaches the circuit breaker.
+		if let Some(item) =
+			crate::apps::execution::repositories::work_queue_signals::queue_item_root(tx, task)
+				.await?
+		{
+			waits::mark_returned(tx, tenant, task, item, &wait).await?;
+			return Ok(NativeError::Conflict(format!(
+				"TASK_CAPACITY_EXHAUSTED: waited {} minutes for room for this Task's Pod. The item returns to its Work Queue as capacity. {}",
+				limit.as_secs() / 60,
+				wait.reason
+			)));
+		}
+		waits::clear_placement_wait(tx, task).await?;
 		return Ok(NativeError::Conflict(format!(
 			"TASK_CAPACITY_EXHAUSTED: waited {} minutes for room for this Task's Pod. {} Ask the Conductor or a person to free room, or try again later.",
 			limit.as_secs() / 60,

@@ -879,6 +879,12 @@ impl reinhardt::commands::CapabilityCommand for Command {
 		clap::Command::new("memory-recovery")
 			.about("Manage new-format memory-only backups and the independent deletion ledger")
 			.arg(
+				clap::Arg::new("cell")
+					.long("cell")
+					.default_value("default")
+					.help("Cell that owns this recovery directory"),
+			)
+			.arg(
 				clap::Arg::new("action")
 					.value_parser([
 						"init",
@@ -949,14 +955,18 @@ impl reinhardt::commands::CapabilityCommand for Command {
 	) -> reinhardt::commands::CommandResult<()> {
 		let result: Result<()> = async {
 			let settings = crate::config::startup::load_settings()?;
+            if matches!(matches.subcommand_name(), Some("backup-all" | "prune-remote")) {
+                crate::database::workload::require_single_database(&settings)?;
+            }
 			// Recovery never changes the schema; `migrate` runs first as its owner.
 			crate::bootstrap::require_migrated(&settings).await?;
 			let config = crate::config::Config::from_settings(&settings)?;
 			// The migration Job runs `init-if-missing` as the owner that owns every
 			// table, so this maintenance command accepts that login. The server role
 			// passes the same check, as it does for a manually run action.
-			let database =
-				crate::database::runtime::connect_maintenance(&config.database_url, 8).await?;
+			let cell = matches.get_one::<String>("cell").expect("default Cell");
+			let url = crate::database::cells::endpoint(&settings, &config.database_url, cell)?;
+			let database = crate::database::runtime::connect_maintenance(&url, 8).await?;
 			let directory = matches
 				.get_one::<PathBuf>("directory")
 				.ok_or(Error::Forbidden)?;

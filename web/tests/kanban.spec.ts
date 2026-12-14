@@ -22,7 +22,6 @@ const card = (
   column,
   ending,
   conducted: false,
-  shape: "chain",
   participant_count: 3,
   why: "Independent review",
   requester: "Alice",
@@ -78,7 +77,7 @@ test("five named columns show Card facts and page independently", async ({
   const doing = page.getByRole("region", { name: "Doing" });
   for (const text of [
     "T-12",
-    "chain · Participants · 3",
+    "Participants · 3",
     "Independent review",
     "Requester · Alice",
     "Open questions · 2",

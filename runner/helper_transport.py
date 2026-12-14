@@ -6,7 +6,7 @@ import zlib
 
 ROOT = Path(__file__).resolve().parent
 MODULES = ('sandbox_v2', 'system_changes', 'execution_pod', 'pod_base', 'helper_protocol',
-           'files_v2', 'user_probe', 'network_probe', 'runner_log')
+           'files_v2', 'user_probe', 'network_probe', 'runner_log', 'fold_scope')
 
 
 @lru_cache(maxsize=1)

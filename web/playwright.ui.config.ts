@@ -6,6 +6,7 @@ const baseURL = `http://127.0.0.1:${port}`;
 const dist = process.env.AIDASH_UI_DIST ?? "dist";
 export default defineConfig({
   testDir: "./tests",
+  metadata: { mockDashboard: true },
   testMatch: [
     "precision-light.spec.ts",
     "policy-busy.spec.ts",

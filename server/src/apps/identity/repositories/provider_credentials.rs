@@ -1,12 +1,13 @@
 //! Native Tenant locks, metadata persistence, and metadata-only lifecycle events.
 use super::super::models::provider_credentials::{
 	ProviderCredential as Record, ProviderCredentialBinding as BindingRecord,
+	RunProviderCredential as Pin,
 };
 use aidash_application::{
 	Error, Result,
 	provider_credentials::{Repository, Scope},
 };
-use aidash_domain::provider_credentials::{Binding, ProviderCredential};
+use aidash_domain::provider_credentials::{Binding, ProviderCredential, State};
 use async_trait::async_trait;
 use reinhardt::db::{
 	backends::TransactionExecutor,
@@ -16,6 +17,7 @@ use reinhardt::query::{
 	Expr, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
 };
 use serde_json::json;
+use std::collections::BTreeMap;
 use uuid::Uuid;
 #[derive(Clone)]
 pub struct NativeRepository {
@@ -202,7 +204,7 @@ pub async fn admit(
 	let selected = selected_providers(snapshot)?;
 	refuse_plans(&selected)?;
 	permit_selected(tx, tenant, floor, keyless, &selected).await?;
-	admit_providers(tx, run, tenant, selected.credentials, None, configured).await
+	admit_providers(tx, run, tenant, selected.credentials, configured).await
 }
 
 /// How a path that admits a Run treats Plan Connection models.
@@ -216,10 +218,17 @@ pub(crate) enum PlanAdmission {
 	Refused,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PinRequirement {
+	Required,
+	DefaultThread,
+	DriveOnly,
+}
+
 /// The Provider Catalog entries one admitted Binding closure calls.
 pub(crate) struct Selected {
 	/// Served by the Tenant's Provider Credentials.
-	pub credentials: std::collections::BTreeSet<String>,
+	credentials: BTreeMap<String, PinRequirement>,
 	/// Served by the Plan Connection of the Run's delegation-chain root.
 	pub plans: std::collections::BTreeSet<String>,
 	pub keyless: Vec<String>,
@@ -299,7 +308,7 @@ pub(crate) fn selected_providers(
 			}
 		}
 	}
-	let mut providers = std::collections::BTreeSet::new();
+	let mut providers = BTreeMap::new();
 	let mut plans = std::collections::BTreeSet::new();
 	let mut keyless = vec![];
 	for (index, reference) in definitions.into_iter().enumerate() {
@@ -329,7 +338,7 @@ pub(crate) fn selected_providers(
 				entry.config["provider"].as_str().unwrap_or_default(),
 				Some(provider),
 			)?;
-			providers.insert(provider.to_owned());
+			providers.insert(provider.to_owned(), PinRequirement::Required);
 		}
 		if let Some(provider) = entry
 			.config
@@ -360,24 +369,34 @@ pub(crate) async fn bound_credential_id(
 	tenant: &str,
 	provider: &str,
 ) -> crate::Result<Uuid> {
+	binding_target(tx, tenant, provider)
+		.await?
+		.ok_or_else(|| crate::Error::Invalid("Provider Credential binding is missing".into()))
+}
+
+async fn binding_target(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	provider: &str,
+) -> crate::Result<Option<Uuid>> {
 	let bindings = BindingRecord::objects()
 		.filter(BindingRecord::field_tenant().eq(tenant))
 		.filter(BindingRecord::field_provider().eq(provider))
 		.all_with_executor(tx)
 		.await
 		.map_err(reinhardt::core::exception::Error::from)?;
-	bindings
+	Ok(bindings
 		.into_iter()
 		.next()
-		.and_then(|b| b.provider_credential_id)
-		.ok_or_else(|| crate::Error::Invalid("Provider Credential binding is missing".into()))
+		.and_then(|b| b.provider_credential_id))
 }
-async fn require_credential(
+
+async fn credential_for_provider(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	provider: &str,
 	credential_id: Uuid,
-) -> crate::Result<()> {
+) -> crate::Result<ProviderCredential> {
 	let rows = Record::objects()
 		.filter(Record::field_tenant().eq(tenant))
 		.filter(Record::field_id().eq(credential_id))
@@ -387,13 +406,12 @@ async fn require_credential(
 	let row = contract(rows.into_iter().next().ok_or_else(|| {
 		crate::Error::Invalid("bound Provider Credential is unavailable".into())
 	})?)?;
-	row.require_active()?;
 	if row.provider.id() != provider {
 		return Err(crate::Error::Invalid(
 			"bound Provider Credential provider does not match".into(),
 		));
 	}
-	Ok(())
+	Ok(row)
 }
 
 /// Check the selected inference route before recording a Duty or offering it to a peer.
@@ -419,7 +437,9 @@ pub(crate) async fn check_task_route(
 			));
 		}
 		let id = bound_credential_id(tx, tenant, provider).await?;
-		require_credential(tx, tenant, provider, id).await?;
+		credential_for_provider(tx, tenant, provider, id)
+			.await?
+			.require_active()?;
 		use aidash_domain::data_protection::Level::{SafetyRetention, ZeroDataRetention};
 		if effort.is_some() || matches!(policy.level, SafetyRetention | ZeroDataRetention) {
 			let source = crate::bootstrap::model_catalog(store.semantic_client.clone());
@@ -484,31 +504,25 @@ async fn admit_providers(
 	tx: &mut dyn TransactionExecutor,
 	run: Uuid,
 	tenant: &str,
-	providers: std::collections::BTreeSet<String>,
-	optional_embedding_provider: Option<String>,
+	providers: BTreeMap<String, PinRequirement>,
 	configured: bool,
 ) -> crate::Result<()> {
 	use reinhardt::query::{Alias, IntoValue, OnConflict};
-	if !providers.is_empty() && !configured {
-		return Err(crate::Error::Invalid(
-			"Secret Store is not configured".into(),
-		));
+	if !configured || tenant.is_empty() {
+		if providers
+			.values()
+			.any(|source| *source == PinRequirement::Required)
+		{
+			let reason = if configured {
+				"Provider Credential admission requires a local Tenant"
+			} else {
+				"Secret Store is not configured"
+			};
+			return Err(crate::Error::Invalid(reason.into()));
+		}
+		return Ok(());
 	}
-	if !providers.is_empty() && tenant.is_empty() {
-		return Err(crate::Error::Invalid(
-			"Provider Credential admission requires a local Tenant".into(),
-		));
-	}
-	let optional_embedding_provider = optional_embedding_provider
-		.filter(|provider| configured && !tenant.is_empty() && !providers.contains(provider));
-	for (provider, required) in providers
-		.into_iter()
-		.map(|provider| (provider, true))
-		.chain(
-			optional_embedding_provider
-				.into_iter()
-				.map(|provider| (provider, false)),
-		) {
+	for (provider, requirement) in providers {
 		let (lock, values) = Query::select()
 			.expr(SimpleExpr::FunctionCall(
 				"pg_advisory_xact_lock".into_iden(),
@@ -519,27 +533,27 @@ async fn admit_providers(
 			))
 			.build(PostgresQueryBuilder);
 		tx.execute(&lock, convert_values(values)).await?;
-		use super::super::models::provider_credentials::RunProviderCredential as Pin;
-		let pins = Pin::objects()
-			.filter(Pin::field_run_id().eq(run))
-			.filter(Pin::field_provider().eq(&provider))
-			.all_with_executor(tx)
-			.await
-			.map_err(reinhardt::core::exception::Error::from)?;
-		let credential_id = if let Some(pin) = pins.into_iter().next() {
-			if pin.tenant != tenant {
-				return Err(crate::Error::Forbidden);
+		let pin = pinned_credential_id(tx, tenant, run, &provider).await?;
+		let credential_id = match pin {
+			Some(id) => id,
+			None if requirement == PinRequirement::Required => {
+				bound_credential_id(tx, tenant, &provider).await?
 			}
-			pin.provider_credential_id
-		} else {
-			match bound_credential_id(tx, tenant, &provider).await {
-				Ok(credential) => credential,
-				// Only a missing binding is skipped; any other failure still stops the pin.
-				Err(crate::Error::Invalid(_)) if !required => continue,
-				Err(error) => return Err(error),
+			None => {
+				let Some(id) = binding_target(tx, tenant, &provider).await? else {
+					continue;
+				};
+				id
 			}
 		};
-		require_credential(tx, tenant, &provider, credential_id).await?;
+		let credential = credential_for_provider(tx, tenant, &provider, credential_id).await?;
+		if pin.is_none()
+			&& requirement == PinRequirement::DriveOnly
+			&& credential.state == State::Revoked
+		{
+			continue;
+		}
+		credential.require_active()?;
 		let (sql, values) = Query::insert()
 			.into_table(Alias::new("run_provider_credentials"))
 			.columns(
@@ -564,6 +578,25 @@ async fn admit_providers(
 		tx.execute(&sql, convert_values(values)).await?;
 	}
 	Ok(())
+}
+
+pub(crate) async fn pinned_credential_id(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	run: Uuid,
+	provider: &str,
+) -> crate::Result<Option<Uuid>> {
+	let pin = Pin::objects()
+		.filter(Pin::field_id().eq(format!("{run}:{provider}")))
+		.all_with_executor(tx)
+		.await
+		.map_err(reinhardt::core::exception::Error::from)?
+		.pop();
+	match pin {
+		Some(pin) if pin.tenant != tenant => Err(crate::Error::Forbidden),
+		Some(pin) => Ok(Some(pin.provider_credential_id)),
+		None => Ok(None),
+	}
 }
 
 pub struct AdmittedAccess {
@@ -779,42 +812,17 @@ impl AdmittedAccess {
 		let Some(run) = context.run.filter(|_| !context.is_decision()) else {
 			return Ok(context.clone());
 		};
-		if self.store.provider_credentials.is_none() {
-			return Err(Error::Invalid("Secret Store is not configured".into()));
-		}
 		let scope = aidash_application::tenancy::TenancyScope::tenant(&context.tenant)?;
-		let mut tx = self
-			.store
-			.control_pool
-			.begin(&scope)
+		let mut tx = self.store.control_pool.begin(&scope).await?;
+		let credential_id = pinned_credential_id(tx.as_mut(), &context.tenant, run, provider)
 			.await?
-			.into_executor()
-			.await?;
-		let pins = super::super::models::provider_credentials::RunProviderCredential::objects()
-			.filter(
-				super::super::models::provider_credentials::RunProviderCredential::field_id()
-					.eq(format!("{run}:{provider}")),
-			)
-			.all_with_executor(tx.as_mut())
-			.await
-			.map_err(reinhardt::core::exception::Error::from)
-			.map_err(crate::Error::from)?;
-		let pin = pins
-			.into_iter()
-			.next()
-			.ok_or_else(|| Error::Invalid("Run has no admitted Provider Credential pin".into()))?;
-		if !context.tenant.is_empty() && context.tenant != pin.tenant {
-			return Err(Error::Forbidden);
-		}
-		tx.commit().await.map_err(crate::Error::from)?;
+			.ok_or_else(|| Error::ProviderUnbound {
+				provider: provider.to_owned(),
+			})?;
+		tx.commit().await?;
 		Ok(aidash_application::provider_access::Context {
-			tenant: pin.tenant,
-			data_protection: context.data_protection,
-			run: Some(run),
-			maintenance: context.maintenance,
-			observation: context.observation,
-			provider_credential_id: Some(pin.provider_credential_id),
-			inference: context.inference.clone(),
+			provider_credential_id: Some(credential_id),
+			..context.clone()
 		})
 	}
 }
@@ -849,7 +857,6 @@ pub(crate) async fn admit_thread(
 		refuse_plans(&selected)?;
 	}
 	let mut providers = selected.credentials;
-	let mut optional_embedding_provider = None;
 	// Thread retrieval is another admitted provider consumer, even when the
 	// Agent's own Model uses an environment source. Lock the index generation
 	// with the Run admission so configuration cannot change while pins are made.
@@ -872,21 +879,64 @@ pub(crate) async fn admit_thread(
 			if built_in {
 				// New Tenants can admit Runs before connecting the default
 				// embedding provider. Searches still require an admitted pin.
-				optional_embedding_provider = Some(provider);
+				providers
+					.entry(provider)
+					.or_insert(PinRequirement::DefaultThread);
 			} else {
-				providers.insert(provider);
+				providers.insert(provider, PinRequirement::Required);
 			}
 		}
 	}
-	admit_providers(
-		tx,
-		run,
-		&tenant,
-		providers,
-		optional_embedding_provider,
-		configured,
-	)
-	.await
+	// Drive search embeds its query with the Tenant Embedding Model, whatever
+	// the Agent's own model uses (#1476). The pending model is pinned too, so
+	// search keeps working if an Embedding Switch is promoted during the Run.
+	for provider in tenant_embedding_providers(tx, &tenant).await? {
+		providers
+			.entry(provider)
+			.or_insert(PinRequirement::DriveOnly);
+	}
+	admit_providers(tx, run, &tenant, providers, configured).await
+}
+
+/// The Provider Credential providers of the Tenant's active and pending
+/// embedding models. A model that is not registered or has no Provider
+/// Credential contributes nothing.
+async fn tenant_embedding_providers(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+) -> crate::Result<std::collections::BTreeSet<String>> {
+	use super::embedding_settings::{embedding_config, lock_tenant, read};
+	use reinhardt::query::LockType;
+	if tenant.is_empty() {
+		return Ok(Default::default());
+	}
+	// Share the lock a switch takes, so the pinned models are one generation.
+	match lock_tenant(tx, tenant, LockType::KeyShare).await {
+		Ok(()) => {}
+		// A Tenant without a row has no embedding settings to pin; the pins
+		// are optional, so this never refuses the Run.
+		Err(crate::Error::NotFound(_)) => return Ok(Default::default()),
+		Err(error) => return Err(error),
+	}
+	let settings = read(tx, tenant).await?;
+	let mut providers = std::collections::BTreeSet::new();
+	for reference in std::iter::once(&settings.active).chain(settings.pending.as_ref()) {
+		match embedding_config(tx, tenant, reference).await {
+			Ok(config) => {
+				if let Some(provider) = config.provider_credential {
+					aidash_domain::provider_credentials::validate_source(
+						&config.endpoint,
+						&config.provider,
+						Some(&provider),
+					)?;
+					providers.insert(provider);
+				}
+			}
+			Err(crate::Error::NotFound(_)) => {}
+			Err(error) => return Err(error),
+		}
+	}
+	Ok(providers)
 }
 
 async fn permit_selected(

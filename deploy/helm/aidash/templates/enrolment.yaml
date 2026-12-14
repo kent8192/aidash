@@ -1,0 +1,80 @@
+{{- $name := printf "%s-aidash" .Release.Name -}}
+{{- $reviewer := printf "%s-%s-workload-reviewer" .Release.Namespace .Release.Name -}}
+{{- range $role := list "migration" "egress-gateway" "preview-gateway" }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}-{{ $role }}
+  {{- with index $.Values.workloadServiceAccountAnnotations $role }}
+  annotations: {{ toYaml . | nindent 4 }}
+  {{- end }}
+automountServiceAccountToken: false
+{{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: { name: {{ $reviewer }} }
+rules:
+  - apiGroups: [authentication.k8s.io]
+    resources: [tokenreviews]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: { name: {{ $reviewer }} }
+subjects:
+  - { kind: ServiceAccount, namespace: {{ .Release.Namespace }}, name: {{ $name }}-server }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ $reviewer }} }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: {{ .Release.Name }}-workload-issuer }
+spec:
+  publishNotReadyAddresses: true
+  selector: { aidash.run/workload-issuer: {{ .Release.Name | quote }} }
+  ports:
+    - { name: enrolment, port: 8443, targetPort: 8443 }
+{{- if .Values.backendIngress.podSelectors }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: {{ .Release.Name }}-workload-issuer }
+spec:
+  podSelector: { matchLabels: { aidash.run/workload-issuer: {{ .Release.Name | quote }} } }
+  policyTypes: [Ingress]
+  ingress:
+    - from: [{ podSelector: {} }]
+      ports: [{ port: 8443, protocol: TCP }]
+    - from:
+        - podSelector: { matchLabels: {{ include "aidash.egressSelector" . }} }
+      ports: [{ port: 8444, protocol: TCP }]
+{{- end }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: {{ .Release.Name }}-workload-issuer }
+data:
+  issuer.json: |
+    {{- $settings := .Values.workloadCertificates }}
+    {{- $cell := $settings.cell }}
+    {{- $accounts := dict }}
+    {{- range $role, $sa := dict "worker" (printf "%s-worker" $name) "runner" (printf "%s-execution-runner" $.Release.Name) "preview-gateway" (printf "%s-preview-gateway" $name) "egress-gateway" (printf "%s-egress-gateway" $name) }}
+    {{- $_ := set $accounts (printf "system:serviceaccount:%s:%s" $.Release.Namespace $sa) (dict "workload" $role "cell" $cell) }}
+    {{- end }}
+    {{- $prefix := .Release.Name }}
+    {{- with $settings.environmentRelease }}
+    {{- $prefix = printf "%s-environment" . }}
+    {{- $_ := set $accounts (printf "system:serviceaccount:%s:%s-activity" $.Release.Namespace $prefix) (dict "workload" "activity" "cell" $cell) }}
+    {{- range $job := list "backup" "prune" }}
+    {{- $_ := set $accounts (printf "system:serviceaccount:%s:%s-memory-%s" $.Release.Namespace $name $job) (dict "workload" "memory-recovery" "cell" $cell) }}
+    {{- end }}
+    {{- end }}
+    {{- $aliases := dict }}
+    {{- range $role := list "postgres" "nats" }}
+    {{- $_ := set $accounts (printf "system:serviceaccount:%s:%s-%s" $.Release.Namespace $prefix $role) (dict "workload" $role "cell" $cell) }}
+    {{- $_ := set $aliases (printf "%s.%s.workload.aidash.internal" $role $cell) (default (printf "%s-%s.%s.svc" $prefix $role $.Release.Namespace) (index $settings (printf "%sService" $role))) }}
+    {{- end }}
+    {{- $key := dict "file" "/run/aidash/root/root.key" }}
+    {{- with $settings.kmsVersion }}{{- $key = dict "kms" . }}{{- end }}
+    {{ dict "listen" "0.0.0.0:8443" "root_certificate" "/run/aidash/trust/ca.pem" "root_key" $key "infrastructure_dns" $aliases "material" "/run/aidash/workload" "authentication" (dict "kind" "kubernetes" "accounts" $accounts) | toJson }}

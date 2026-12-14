@@ -424,7 +424,7 @@ class BrowserSession:
         return mapping
 
 
-def tenant_administrator(base, browser_origin, provider, api_token, tenant, subject, groups=None):
+def tenant_administrator(base, browser_origin, provider, administrator_token, tenant, subject, groups=None):
     """A browser session acting as `subject` of `tenant`, a Tenant Administrator.
 
     The person registers through the dashboard; the Deployment Administrator
@@ -443,7 +443,7 @@ def tenant_administrator(base, browser_origin, provider, api_token, tenant, subj
         base + f"/api/dashboard/registrations/{registration['id']}/approve",
         data=json.dumps({"tenant": tenant, "subject": subject, **({"groups": groups} if groups else {})}).encode(),
         headers={
-            "Authorization": f"Bearer {api_token}",
+            "Authorization": f"Bearer {administrator_token}",
             "Content-Type": "application/json",
         },
         method="POST",

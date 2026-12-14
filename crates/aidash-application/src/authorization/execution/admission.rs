@@ -15,7 +15,31 @@ pub async fn admit(
 	agent: &EntityRef,
 	delegation: bool,
 ) -> Result<Task> {
+	admit_pinned(scope, task_id, revision, agent, delegation)
+		.await
+		.map(|(task, _)| task)
+}
+
+async fn admit_pinned(
+	scope: &mut dyn ExecutionAdmissionSession,
+	task_id: Uuid,
+	revision: Option<i64>,
+	requested: &EntityRef,
+	delegation: bool,
+) -> Result<(Task, EntityRef)> {
 	let task = scope.task(task_id).await?.ok_or(Error::Forbidden)?;
+	let agent = if requested.is_latest() {
+		let thread = scope.thread(task.thread_id).await?;
+		scope.set_context(thread.attributes.clone());
+		let resource = scope.task_resource(&task).await?;
+		scope.require(&resource, "task.read").await?;
+		scope.require(&thread, "thread.read").await?;
+		scope.thread_node(task.thread_id).await?;
+		scope.latest_executor(requested).await?
+	} else {
+		requested.clone()
+	};
+	let agent = &agent;
 	scope.subnode_admission(&task, agent).await?;
 	let inherited = super::inherit(scope, task_id).await?;
 	if agent.id == crate::registry::system::configurator::ID {
@@ -123,15 +147,15 @@ pub async fn admit(
 	scope
 		.admit_thread(&task, run_id, thread, &config, &agent.id)
 		.await?;
-	Ok(claimed)
+	Ok((claimed, EntityRef::from(&entry)))
 }
 pub async fn delegate(
 	scope: &mut dyn ExecutionAdmissionSession,
 	task: Uuid,
 	agent: &EntityRef,
 ) -> Result<Delegation> {
-	let admitted = admit(scope, task, None, agent, true).await?;
-	let delegation = scope.local_delegation(task, agent).await?;
+	let (admitted, exact) = admit_pinned(scope, task, None, agent, true).await?;
+	let delegation = scope.local_delegation(task, &exact).await?;
 	scope
 		.delegation_event(admitted.thread_id, &delegation)
 		.await?;

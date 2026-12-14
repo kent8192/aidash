@@ -12,7 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
-import secrets
+from workload_fixture import certificates
 import shlex
 import shutil
 import subprocess
@@ -22,7 +22,7 @@ import urllib.request
 ROOT = Path(__file__).resolve().parent.parent
 # The pinned kindest/node image ships ctr here, not at node_guard's /usr/bin/ctr
 # default. Pass it explicitly, as the Helm chart does with paths.ctr (#680).
-NODE = "kindest/node@sha256:7416a61b42b1662ca6ca89f02028ac133a309a2a30ba309614e8ec94d976dc5a"
+NODE = "kindest/node@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5"
 # The same pin the Runner image bundles; local setups still download it.
 PIN = json.loads((ROOT / "runner/gvisor.json").read_text())
 GVISOR = PIN["version"]
@@ -235,7 +235,7 @@ WantedBy=multi-user.target
         "idle_seconds": args.idle_seconds, "recovery_seconds": 604800, "grant_seconds": 3600,
         "approval_seconds": 86400, "output_bytes": 8388608, "staging_seconds": 86400,
         "runner": {
-            "endpoint": f"http://127.0.0.1:{args.port}", "token_env": "AIDASH_CORE_RUNNER_TOKEN", "image": image,
+            "endpoint": f"https://runner.default.workload.aidash.internal:{args.port}", "image": image,
             "runtime_class": "aidash-gvisor", "namespace": "aidash-sandbox", "journal": str(directory / "journal"),
             "kubectl": kubectl, "kubeconfig": str(kubeconfig), "listen_host": "127.0.0.1", "listen_port": args.port,
             "node_guard": docker + ["env", "AIDASH_CTR_BINARY=" + ctr, "python3", "/opt/aidash/node_guard.py"],
@@ -260,7 +260,7 @@ WantedBy=multi-user.target
                           'proxy_selector': selector, 'docker_runtime_class': 'aidash-gvisor-docker',
                           'allow_docker': args.allow_docker, 'metadata_server_absent': args.metadata_server_absent}
         write_private(directory / 'execution-pods.json', json.dumps(execution_pods, indent=2) + '\n')
-    write_private(directory / "token", secrets.token_urlsafe(48) + "\n")
+    certificates(directory)
     print(json.dumps({"cluster": args.name, "profile": str(directory / "profile.json"), "image": image,
                       "next": f"python3 {ROOT / 'scripts/start-capability-runner.py'} {directory}"}, indent=2))
 

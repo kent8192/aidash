@@ -1,34 +1,11 @@
-use super::{shapes::flow, simulator::simulate};
+use super::{flow, simulator::simulate};
 use crate::topology::{
-	Operator, Rule, STAGE_TWO, Support, Topology, parse, relations, validate, validation::Check,
+	ALL_PARTICIPANTS, Rule, Topology, parse, relations, validate, validation::Check,
 };
 use proptest::prelude::*;
-use serde_json::{Value, json};
 
-const HOST: Support = Support {
-	operators: &[
-		Operator::One,
-		Operator::Star,
-		Operator::Chain,
-		Operator::Parallel,
-		Operator::Series,
-		Operator::Overlay,
-	],
-	..STAGE_TWO
-};
-
-fn op(key: &str, value: Value) -> Value {
-	json!({key:value,"why":"standard"})
-}
-fn leaf(id: &str) -> Value {
-	op("one", json!(id))
-}
-fn star(a: &str, b: &str) -> Value {
-	op("star", json!({"hub":a,"spokes":[b]}))
-}
-
-// Each solver gets its own helper. The overlay optionally asks a second
-// solver (a carrier) or that solver's helper (who can answer immediately).
+// Each solver gets its own helper. The added ask targets another solver
+// that carries work or that solver's helper who can answer directly.
 fn team(solvers: usize, target: Option<(&str, usize)>) -> Topology {
 	let names: Vec<_> = (0..solvers)
 		.flat_map(|i| [format!("s{i}"), format!("h{i}")])
@@ -41,25 +18,17 @@ fn team(solvers: usize, target: Option<(&str, usize)>) -> Topology {
 		.chunks_exact(2)
 		.map(|p| (p[0].as_str(), p[1].as_str()))
 		.collect();
-	let parts: Vec<_> = asks.iter().map(|&(a, b)| star(a, b)).collect();
-	let mut shape = op(
-		"series",
-		json!([op("parallel", json!(parts)), leaf("critic")]),
-	);
 	if let Some((kind, i)) = target {
 		let y = &names[2 * i + usize::from(kind == "helper")];
-		shape = op("overlay", json!([shape, star("s0", y)]));
 		asks.push(("s0", y));
 	}
-	let mut doc = flow(&participants, &entries, &["critic"], &asks, &pass);
-	doc.shape = serde_json::from_value(shape).unwrap();
-	doc
+	flow(&participants, &entries, &["critic"], &asks, &pass)
 }
 
 #[test]
 fn join_refusal_and_both_repairs_match_live_pieces() {
 	let stall = team(2, Some(("solver", 1)));
-	let errors = parse(&serde_json::to_string(&stall).unwrap(), &HOST).unwrap_err();
+	let errors = parse(&serde_json::to_string(&stall).unwrap(), &ALL_PARTICIPANTS).unwrap_err();
 	// Without the new clause the unmodified document passes every other check.
 	assert_eq!(errors.len(), 1);
 	assert_eq!(
@@ -72,7 +41,7 @@ fn join_refusal_and_both_repairs_match_live_pieces() {
 	let outcome = simulate(&stall);
 	assert!(!outcome.all_returned && outcome.waiting.contains("critic"));
 	for repaired in [team(2, None), team(2, Some(("helper", 1)))] {
-		assert!(validate(&repaired, &HOST).is_empty());
+		assert!(validate(&repaired, &ALL_PARTICIPANTS).is_empty());
 		let outcome = simulate(&repaired);
 		assert!(outcome.all_returned && outcome.waiting.is_empty());
 		assert_eq!(outcome.wakes["critic"], 1);
@@ -90,7 +59,7 @@ fn check_flow(doc: &Topology) -> bool {
 		.threads
 		.iter()
 		.flat_map(|t| &t.ask)
-		.map(|[a, b]| ([a.as_str(), b.as_str()], "/shape"));
+		.map(|[a, b]| ([a.as_str(), b.as_str()], "/threads"));
 	relations::ask_joins(doc, pass, std::iter::empty(), asks, &mut check);
 	check.errors.is_empty()
 }
@@ -121,11 +90,11 @@ fn indirect_join_waits_and_crossed_joins_escape_the_direct_pair_clause() {
 
 proptest! {
 	#[test]
-	fn generated_compositions_agree_with_the_simulator(n in 2usize..12,case in 0..3usize,offset in any::<usize>()){
+	fn generated_graphs_agree_with_the_simulator(n in 2usize..12,case in 0..3usize,offset in any::<usize>()){
 		let index=1+offset%(n-1);
 		let target=match case {0=>None,1=>Some(("helper",index)),_=>Some(("solver",index))};
 		let doc=team(n,target);
-		let errors=validate(&doc,&HOST);
+		let errors=validate(&doc,&ALL_PARTICIPANTS);
 		let r=simulate(&doc);
 		prop_assert_eq!(errors.is_empty(),r.all_returned && r.waiting.is_empty());
 		prop_assert_eq!(errors.is_empty(),case!=2);
@@ -183,7 +152,7 @@ fn every_four_vertex_forward_wiring_agrees_in_both_directions() {
 // This isolates the relation clauses independently of Rule 6.
 #[test]
 fn enumerate_four_and_five_vertex_wirings_with_a_bounded_return() {
-	use crate::topology::validation::expansion::Expansion;
+	use crate::topology::BackPass;
 	use std::collections::BTreeMap;
 	for ids in [&["a", "b", "c", "d"][..], &["a", "b", "c", "d", "e"][..]] {
 		let last = *ids.last().unwrap();
@@ -205,13 +174,14 @@ fn enumerate_four_and_five_vertex_wirings_with_a_bounded_return() {
 		let back = (last, ids[0]);
 		let pass_threads = flow(ids, &[], &[], &[], &edges).threads;
 		let ask_threads = flow(ids, &[], &[], &edges, &[]).threads;
-		let back_thread = flow(ids, &[], &[], &[], &[back]).threads.pop().unwrap();
+		let mut back_thread = flow(ids, &[], &[], &[], &[back]).threads.pop().unwrap();
+		back_thread.back.push(BackPass {
+			pair: [back.0.into(), back.1.into()],
+			rounds: Some(1),
+			control: None,
+		});
 		let mut doc = flow(ids, &[], &[], &[], &[]);
-		doc.shape = serde_json::from_value(op(
-			"loop",
-			json!({"body":op("chain",json!([ids[0],last])),"rounds":1}),
-		))
-		.unwrap();
+
 		let indices: BTreeMap<_, _> = ids.iter().enumerate().map(|(i, &p)| (p, i)).collect();
 		let (mut total, mut accepted_stalled, mut refused_completed) = (0, 0, 0);
 		for (pm, pass) in masks.iter().enumerate() {
@@ -253,12 +223,16 @@ fn enumerate_four_and_five_vertex_wirings_with_a_bounded_return() {
 					&doc,
 					pass.iter().map(|&(a, b)| [a, b]),
 					std::iter::once([back.0, back.1]),
-					ask.iter().map(|&(a, b)| ([a, b], "/shape")),
+					ask.iter().map(|&(a, b)| ([a, b], "/threads")),
 					&mut c,
 				);
 				relations::ask_returns(
 					&doc,
-					&Expansion::from_threads(&doc.threads, Some([back.0, back.1])),
+					&pass.iter().map(|&(a, b)| [a, b]).collect::<Vec<_>>(),
+					&[[back.0, back.1]],
+					&ask.iter()
+						.map(|&(a, b)| ([a, b], "/threads".to_owned(), true))
+						.collect::<Vec<_>>(),
 					&indices,
 					&mut c,
 				);

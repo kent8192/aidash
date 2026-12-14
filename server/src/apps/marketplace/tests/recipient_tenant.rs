@@ -183,7 +183,7 @@ async fn a_recipient_fills_the_author_slot_with_its_own_secret_and_every_grant_n
 		store: store.clone(),
 		reader: None,
 		calls: Some(Arc::new(FakeCalls(grants.clone()))),
-		fingerprint_key: "tenant-secret-recipient-test-at-least-32-bytes".into(),
+		fingerprint_key: Some("tenant-secret-recipient-test-at-least-32-bytes".into()),
 		max_per_tenant: 64,
 	});
 	f.runtime.store.tenant_secrets = Some(service.clone());

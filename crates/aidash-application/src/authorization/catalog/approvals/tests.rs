@@ -551,10 +551,10 @@ async fn a_reviewed_closure_can_exceed_the_direct_batch_limit() {
 }
 
 #[tokio::test]
-async fn an_agent_cannot_approve_a_saved_topology() {
+async fn an_agent_cannot_approve_a_playbook() {
 	let mut topology = model();
 	topology.id = "saved-team".into();
-	topology.kind = "topology".into();
+	topology.kind = "playbook".into();
 	let mut scope = Fixture::new(vec![topology]);
 	scope.direct_person = false;
 	assert!(matches!(

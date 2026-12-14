@@ -18,7 +18,7 @@ fn script(source: &str) -> Script {
 
 fn definition() -> Definition {
 	Definition {
-		saved_topology: None,
+		playbook: None,
 		task_model: None,
 		scratch_space_id: None,
 		title: "  GitHub CI duty ".into(),

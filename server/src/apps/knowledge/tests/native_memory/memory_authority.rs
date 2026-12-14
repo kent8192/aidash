@@ -110,7 +110,7 @@ async fn conversation_member_recalls_empty_bank_after_reading_coordinator(
 			endpoint: "http://127.0.0.1:1".into(),
 			database_url: database.url.clone(),
 			nats_url: "nats://127.0.0.1:1".into(),
-			api_token: "fixture-deployment-administrator".into(),
+
 			web_dir: "web/dist".into(),
 			lease_seconds: 30,
 			demo_data: false,

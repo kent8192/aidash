@@ -99,6 +99,34 @@ pub(crate) async fn entry(
 	.map_err(Into::into)
 }
 
+pub(crate) async fn resolve(
+	access: &mut Access,
+	reference: &EntityRef,
+	kind: &str,
+	action: &str,
+) -> Result<Entry> {
+	aidash_application::authorization::catalog::resolve(
+		&mut crate::bootstrap::catalog_scope(access),
+		reference,
+		kind,
+		action,
+	)
+	.await
+	.map_err(Into::into)
+}
+
+/// Pin a Task Model selector before its Task or Run is stored.
+pub(crate) async fn pin_task_model(
+	access: &mut Access,
+	selection: &mut aidash_domain::TaskModel,
+) -> Result<()> {
+	if selection.model.is_latest() {
+		let entry = resolve(access, &selection.model, "model", "registry.read").await?;
+		selection.model = EntityRef::from(&entry);
+	}
+	Ok(())
+}
+
 /// [`entry`] for a definition of an executing agent's Binding closure that
 /// only the closure agents `users` use directly.
 pub(crate) async fn closure_entry(
@@ -146,15 +174,20 @@ async fn read_definition(access: &mut Access, reference: &EntityRef) -> Result<E
 	)? {
 		return Ok(entry);
 	}
-	if let Some(entry) = access.state_definition(reference) {
-		return entry;
-	}
-	crate::apps::registry::models::Definition::read_in(
-		&mut **access.tx,
-		&reference.id,
-		&reference.version,
+	let stored = if let Some(entry) = access.state_definition(reference) {
+		entry?
+	} else {
+		crate::apps::registry::models::Definition::read_in(
+			&mut **access.tx,
+			&reference.id,
+			&reference.version,
+		)
+		.await?
+	};
+	Ok(
+		crate::bootstrap::system_declaration(&access.node_id, &reference.id, &reference.version)?
+			.unwrap_or(stored),
 	)
-	.await
 }
 
 pub(crate) async fn metadata(access: &mut Access, reference: &EntityRef) -> Result<Entry> {

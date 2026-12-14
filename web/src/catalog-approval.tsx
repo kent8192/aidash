@@ -593,7 +593,7 @@ export function CatalogApprovalSection({
               >
                 {t("catalogWithdraw")}
               </Button>
-            ) : decides ? (
+            ) : decides && entry.kind !== "playbook" ? (
               <Button
                 size="sm"
                 disabled={

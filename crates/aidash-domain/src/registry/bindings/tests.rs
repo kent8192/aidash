@@ -806,6 +806,38 @@ fn an_agent_normalized_before_the_schedule_tools_loads_without_them() {
 }
 
 #[test]
+fn an_agent_normalized_before_playbooks_resolves_its_duty_tools_at_today_s_version() {
+	// Arrange: today's defaults as stored before #1497 moved duty_create and
+	// duty_update from 1.2.0 to 1.3.0.
+	let node = "aidash://node-a";
+	let config = agent();
+	let today = config.normalize(node).unwrap();
+	let duty = |binding: &NormalizedBinding| {
+		matches!(
+			binding.binding.target.id.as_str(),
+			"aidash.duty_create" | "aidash.duty_update"
+		)
+	};
+	let mut saved = today.clone();
+	for item in saved.iter_mut().filter(|item| duty(item)) {
+		item.binding.target.version = "1.2.0".into();
+	}
+	assert_eq!(saved.iter().filter(|b| duty(b)).count(), 2);
+	let mut entry: Entry = serde_json::from_value(json!({"id":"agent","version":"1.0.0","kind":"agent","name":{"en":"Agent"},"description":{"en":"Agent"},"config":config})).unwrap();
+	entry.binding_normalization = Some(AgentNormalization {
+		schema_version: BINDING_SCHEMA,
+		registry_deployment: node.into(),
+		bindings: saved,
+	});
+
+	// Act
+	let resolved = entry.normalized_bindings(node).unwrap();
+
+	// Assert: the Agent still loads, with the Duty tools at 1.3.0.
+	assert_eq!(resolved, today);
+}
+
+#[test]
 fn an_agent_normalized_before_the_execution_pod_keeps_its_1_0_0_file_tools() {
 	// Arrange: the defaults before #1008 (set 7), schedule tools included, as
 	// stored before #745 moved file_read, file_search and attachment_copy to

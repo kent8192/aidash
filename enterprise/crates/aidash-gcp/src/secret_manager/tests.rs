@@ -382,3 +382,220 @@ async fn oauth_client_writes_seal_binding_and_raw_writes_cannot_forge_connection
 		}
 	}
 }
+
+#[tokio::test]
+async fn managed_webhook_versions_use_write_only_storage_and_send_raw_body_to_the_broker() {
+	use crate::capability::{secret_issuer::SecretIssuerConfiguration, webhooks::WebhookSecrets};
+	use aidash_application::duties::ManagedWebhookSecrets;
+	use aidash_capability::{InMemorySigner, PublicKeys};
+	use axum::{
+		Json, Router,
+		body::Bytes,
+		http::{HeaderMap, Method, StatusCode, Uri},
+		response::IntoResponse,
+	};
+	use std::{
+		collections::BTreeMap,
+		sync::{
+			Arc, Mutex,
+			atomic::{AtomicBool, Ordering},
+		},
+		time::{SystemTime, UNIX_EPOCH},
+	};
+
+	const BODY: &[u8] = br#"{ "event": "canary-body-never-logged" }"#;
+	const GOOD: &str = "sha256=688da223d1841e4a061abf51759f51f3927913565442cdc599e5aa8eb8a3e568";
+	const NEXT: &str = "sha256=6e99d85e44d39ae62f4e49b0f6f61b666840d5938045d16cfc37ff429afdd4c9";
+	#[derive(Default)]
+	struct Remote {
+		created: usize,
+		versions: Vec<(Vec<u8>, bool)>,
+		seen_pins: Vec<String>,
+	}
+	let remote = Arc::new(Mutex::new(Remote::default()));
+	let unavailable = Arc::new(AtomicBool::new(false));
+	let trigger = Uuid::now_v7();
+	let mut store = SecretManager::new("byok-project".into(), "dev".into()).unwrap();
+	let resource = store.webhook_resource(trigger);
+	let signer = Arc::new(InMemorySigner::new("webhook-key".into(), [5; 32]));
+	let mut keys = PublicKeys::default();
+	keys.insert("webhook-key".into(), signer.public_key());
+	let router = Router::new().fallback({
+		let remote = remote.clone();
+		let unavailable = unavailable.clone();
+		let resource = resource.clone();
+		move |method: Method, uri: Uri, headers: HeaderMap, body: Bytes| {
+			let (remote, unavailable, keys, resource) = (
+				remote.clone(),
+				unavailable.clone(),
+				keys.clone(),
+				resource.clone(),
+			);
+			async move {
+				let path = uri.path();
+				let mut remote = remote.lock().unwrap();
+				if path == "/token" {
+					assert_eq!(headers["metadata-flavor"], "Google");
+					return (
+						[("Metadata-Flavor", "Google")],
+						Json(json!({"access_token":"metadata-token"})),
+					)
+						.into_response();
+				}
+				if path == webhook::VERIFY_PATH {
+					assert_eq!(method, Method::POST);
+					assert_eq!(body.as_ref(), BODY);
+					if unavailable.load(Ordering::SeqCst) {
+						return StatusCode::SERVICE_UNAVAILABLE.into_response();
+					}
+					let now = SystemTime::now()
+						.duration_since(UNIX_EPOCH)
+						.unwrap()
+						.as_secs();
+					let claims = keys
+						.verify_webhook(
+							headers[webhook::TOKEN_HEADER].to_str().unwrap(),
+							&BTreeMap::from([("webhook-key".into(), "server".into())]),
+							&webhook::audience("dev-tsec"),
+							now,
+						)
+						.unwrap();
+					assert_eq!(claims.tenant, "alpha");
+					assert_eq!(claims.trigger, trigger);
+					remote.seen_pins.push(claims.version.clone());
+					let (payload, enabled) =
+						&remote.versions[claims.version.parse::<usize>().unwrap() - 1];
+					let signature = headers
+						.get(webhook::SIGNATURE_HEADER)
+						.and_then(|value| value.to_str().ok());
+					return Json(
+						json!({"valid": *enabled && webhook::verify_sealed(&claims, payload, &body, signature)}),
+					)
+					.into_response();
+				}
+				assert_eq!(headers["authorization"], "Bearer metadata-token");
+				assert!(
+					!path.ends_with(":access"),
+					"the write-only adapter attempted to read secret contents"
+				);
+				let path = path.strip_prefix("/v1/").unwrap();
+				let value = if path == "projects/byok-project/secrets" {
+					assert_eq!(method, Method::POST);
+					assert_eq!(
+						uri.query(),
+						Some(format!("secretId=aidash-dev-tsec-webhook-{trigger}").as_str())
+					);
+					remote.created += 1;
+					json!({})
+				} else if path == resource {
+					assert_eq!(method, Method::GET);
+					if remote.created == 0 {
+						return StatusCode::NOT_FOUND.into_response();
+					}
+					json!({})
+				} else if path == format!("{resource}:addVersion") {
+					assert_eq!(method, Method::POST);
+					let value: Value = serde_json::from_slice(&body).unwrap();
+					let payload = base64::engine::general_purpose::STANDARD
+						.decode(value["payload"]["data"].as_str().unwrap())
+						.unwrap();
+					remote.versions.push((payload, true));
+					json!({"name": format!("{resource}/versions/{}", remote.versions.len())})
+				} else if path == format!("{resource}/versions") {
+					let versions: Vec<_> = remote
+						.versions
+						.iter()
+						.enumerate()
+						.map(|(index, (_, enabled))| {
+							json!({
+								"name": format!("{resource}/versions/{}", index + 1),
+								"state": if *enabled {"ENABLED"} else {"DISABLED"}
+							})
+						})
+						.collect();
+					json!({"versions": versions})
+				} else {
+					let version = path.strip_prefix(&format!("{resource}/versions/")).unwrap();
+					if let Some(number) = version.strip_suffix(":disable") {
+						assert_eq!(method, Method::POST);
+						remote.versions[number.parse::<usize>().unwrap() - 1].1 = false;
+						json!({})
+					} else {
+						assert_eq!(method, Method::GET);
+						assert_ne!(version, "latest");
+						let enabled = remote.versions[version.parse::<usize>().unwrap() - 1].1;
+						json!({"state": if enabled {"ENABLED"} else {"DISABLED"}})
+					}
+				};
+				Json(value).into_response()
+			}
+		}
+	});
+	let (endpoint, _server) = serve(router).await;
+	store.api = format!("{endpoint}/v1");
+	store.metadata = format!("{endpoint}/token");
+	let managed = WebhookSecrets::with_signer(
+		store,
+		&endpoint,
+		SecretIssuerConfiguration {
+			issuer: "server".into(),
+			audience: "dev-tsec".into(),
+			kid: "webhook-key".into(),
+		},
+		signer,
+	)
+	.unwrap();
+
+	let first = managed
+		.add_version("alpha", trigger, &"fixture-webhook-secret".into())
+		.await
+		.unwrap();
+	assert_eq!(first, "1");
+	assert!(
+		managed
+			.verify("alpha", trigger, &first, BODY, Some(GOOD))
+			.await
+			.unwrap()
+	);
+	assert!(
+		!managed
+			.verify("alpha", trigger, &first, BODY, Some(NEXT))
+			.await
+			.unwrap()
+	);
+	let second = managed
+		.add_version("alpha", trigger, &"fixture-webhook-replacement".into())
+		.await
+		.unwrap();
+	assert_eq!(second, "2");
+	managed
+		.retire_older("alpha", trigger, &second, Some(&first))
+		.await
+		.unwrap();
+	assert!(
+		managed
+			.verify("alpha", trigger, &second, BODY, Some(NEXT))
+			.await
+			.unwrap()
+	);
+	assert!(
+		!managed
+			.verify("alpha", trigger, &second, BODY, Some(GOOD))
+			.await
+			.unwrap()
+	);
+	{
+		let remote = remote.lock().unwrap();
+		assert_eq!(remote.created, 1);
+		assert!(!remote.versions[0].1);
+		assert!(remote.versions[1].1);
+		assert_eq!(remote.seen_pins, ["1", "1", "2", "2"]);
+	}
+	unavailable.store(true, Ordering::SeqCst);
+	assert!(matches!(
+		managed
+			.verify("alpha", trigger, &second, BODY, Some(NEXT))
+			.await,
+		Err(Error::Unavailable(_))
+	));
+}

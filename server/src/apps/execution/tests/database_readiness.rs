@@ -2,10 +2,10 @@
 use super::native_database::{postgres_container, wait_for_pgroonga};
 use reinhardt::query::types::function::FunctionLanguage;
 use reinhardt::query::{Alias, PostgresQueryBuilder, Query, QueryStatementBuilder};
-use reinhardt::test::testcontainers::{ContainerAsync, GenericImage};
+
 use rstest::rstest;
-use sqlx::PgPool;
-use std::{sync::Arc, time::Duration};
+
+use std::time::Duration;
 
 #[rstest]
 #[case::already_ready(0, "57P03", "pgroonga: pgroonga_crash_safer is preparing", false, None)]
@@ -53,7 +53,7 @@ use std::{sync::Arc, time::Duration};
 )]
 #[tokio::test]
 async fn pgroonga_readiness_obeys_retry_policy_and_deadline(
-	#[future] postgres_container: (ContainerAsync<GenericImage>, Arc<PgPool>, u16, String),
+	#[future] postgres_container: super::native_database::PostgresInstance,
 	#[case] preparing_attempts: i64,
 	#[case] code: &str,
 	#[case] message: &str,

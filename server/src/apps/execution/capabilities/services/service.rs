@@ -50,6 +50,13 @@ pub(crate) fn envelope(output: aidash_domain::capabilities::files::Envelope) -> 
 		area_id: output.area_id,
 		generation: output.generation,
 		revision: output.revision,
-		result: serde_json::from_value(output.result)?,
+		// An empty Scratch Space search also fits SearchResult, which drops
+		// the Task Layer or Space Base that supplied the result.
+		result: match output.result {
+			Value::Object(fields) if fields.get("read").is_some_and(Value::is_object) => {
+				CapabilityResult::Pod(fields)
+			}
+			value => serde_json::from_value(value)?,
+		},
 	})
 }

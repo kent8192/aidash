@@ -52,6 +52,9 @@ fn snapshot(rows: usize) -> ThreadSnapshot {
 			.collect(),
 		messages: (0..rows)
 			.map(|_| Message {
+				causing_event: None,
+				dedup_key: None,
+				trace_id: None,
 				completion: None,
 				id: Uuid::new_v4(),
 				thread_id,

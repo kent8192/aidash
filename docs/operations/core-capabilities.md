@@ -60,7 +60,7 @@ limit and the configured inherited limit. The node adapter separately verifies
 the exact kernel cgroup ceiling. Admission does not exhaust the entire Pod's
 host task budget, which also contains gVisor's own threads.
 
-The pinned acceptance installation uses Kubernetes 1.34, Cilium 1.20.2 and
+The pinned acceptance installation uses Kubernetes 1.37, Cilium 1.20.2 and
 the gVisor release pinned in `runner/gvisor.json` (20260921.0). The image pins Python 3.13 and hash-verified Python dependencies
 in `runner/requirements.lock`. The runtime image's final OCI digest is recorded
 by the setup command and the admission result. Admission is required separately
@@ -830,6 +830,16 @@ between those local threads. Cross-node Bindings do not manufacture a local
 conversation or authorize private working data.
 
 ### Execution Pod capacity and startup failures
+
+Task Pods keep their Task Pod capacity as a limit but start with a 250m / 512 MiB
+reservation. The Runner reads the Pod cgroup every 10 seconds and raises the
+request when use is above 80 %, lowering it from the 10-minute peak after a
+10-minute cooldown; the floor is 100m / 256 MiB and the request never exceeds
+the capacity. A grow the node cannot fit now leaves the Pod running at its old
+request (`PodResizePending` reason `Deferred`) and the kubelet retries when
+capacity returns. An unschedulable Pod, a deferred grow, an eviction and an OOM
+end are capacity waits: the Work Queue dispatches nothing new and halves its
+concurrency until the wait clears.
 
 The server reads the Runner's capacity metrics every 15 seconds. Use
 `aidash_runner_capacity_sample_available` to check that the scrape succeeded.

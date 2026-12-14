@@ -15,6 +15,7 @@ use crate::{
 	registry::{AgentConfig, EntityRef, Search},
 	store::Store,
 };
+use aidash_application::capabilities::files::{scratch_access_denied, scratch_policy_changed};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -45,8 +46,11 @@ fn authority_gone_after_effect(error: Error) -> Error {
 /// operation, blocked, with the error as an Agent reads it. Anything else is the call's failure.
 fn blocked(key: &str, error: Error) -> Result<Value> {
 	match error {
-		error
-		@ (Error::Invalid(_) | Error::Conflict(_) | Error::NotFound(_) | Error::Forbidden) => {
+		error @ (Error::Invalid(_)
+		| Error::Conflict(_)
+		| Error::NotFound(_)
+		| Error::Forbidden
+		| Error::ScratchAccessDenied(_)) => {
 			let status = match &error {
 				Error::Invalid(_) => 400,
 				Error::Conflict(_) => 409,
@@ -508,7 +512,33 @@ impl WorkerAuthority {
 		thread: Uuid,
 	) -> Result<crate::apps::workspaces::repositories::conducted::RequestContext> {
 		let mut access = self.access.write().await;
-		crate::apps::workspaces::repositories::conducted::request_context(&mut access, thread).await
+		let mut context =
+			crate::apps::workspaces::repositories::conducted::request_context(&mut access, thread)
+				.await?;
+		// The Conductor reads a chosen Playbook as reference material in its
+		// first input, without a tool call (contract section 3). A Recall does
+		// not hide the document from a Thread that already runs.
+		if let Some(choice) = context.playbooks.clone()
+			&& let Ok(record) =
+				serde_json::from_value::<aidash_domain::threads::playbooks::ThreadPlaybooks>(choice)
+		{
+			let mut envelopes = Vec::new();
+			for reference in &record.items {
+				let (entry, playbook) =
+					crate::apps::identity::services::execution::conductor::playbook_document(
+						&mut access,
+						reference,
+					)
+					.await?;
+				envelopes.push(
+					crate::apps::identity::services::execution::conductor::playbook_envelope(
+						reference, &entry, &playbook,
+					),
+				);
+			}
+			context.playbook_envelopes = Some(json!({"use": record.r#use, "items": envelopes}));
+		}
+		Ok(context)
 	}
 	pub(crate) async fn filter_exposure_specifications(
 		&self,
@@ -1253,6 +1283,11 @@ impl WorkerAuthority {
 		if aidash_domain::tool::concurrency::pod_file_call(name, &input) {
 			return match self.pod_file_tool(store, run, name, input, key).await {
 				Ok(result) => Ok(result),
+				Err(Error::Forbidden) => blocked(
+					key,
+					scratch_access_denied(run.id, "the Run lacks authority for this Scratch tool")
+						.into(),
+				),
 				Err(error) => blocked(key, error),
 			};
 		}
@@ -1823,6 +1858,7 @@ impl WorkerAuthority {
 		outer: &mut Access,
 		store: &Store,
 		run: &Run,
+		policy_changed: impl FnOnce() -> Error,
 		wait: impl std::future::Future<Output = aidash_application::Result<T>>,
 	) -> Result<(T, VisibilityEpoch)> {
 		let identity = outer.identity.clone();
@@ -1845,7 +1881,7 @@ impl WorkerAuthority {
 			return Err(authority_gone_after_effect(Error::Forbidden));
 		}
 		if outer.snapshot.revision != policy_revision {
-			return Err(Error::Forbidden);
+			return Err(policy_changed());
 		}
 		Ok((result?, visibility))
 	}
@@ -1882,14 +1918,22 @@ impl WorkerAuthority {
 			let metadata = run.metadata();
 			drop(visibility);
 			let (completed, _visibility) = self
-				.without_pod_file_authority(&mut outer, store, run, request.execute(&metadata))
+				.without_pod_file_authority(
+					&mut outer,
+					store,
+					run,
+					|| scratch_policy_changed(run.id, name).into(),
+					request.execute(&metadata),
+				)
 				.await?;
 			Self::remember_file_catalog(&mut outer, run, Some(name)).await?;
 			let mut access = Access::under_lease(&outer).await?;
 			let result = async {
 				subnodes::require_writable(access.tx.native_mut(), run.thread_id).await?;
 				if remote_tools::withdrawn(access.tx.as_mut(), run.id, name).await? {
-					return Err(Error::Forbidden);
+					return Err(
+						scratch_access_denied(run.id, "the remote tool was withdrawn").into(),
+					);
 				}
 				let mut scope = crate::bootstrap::file_scope(Some(store), &mut access, Some(run));
 				let envelope = completed
@@ -3316,11 +3360,7 @@ impl WorkerAuthority {
 	) -> Result<Discovery> {
 		let mut access = self.access.write().await;
 		let node = access.node.clone();
-		if let Some(target) = target {
-			super::peer::discovery::discover_from(f, &mut access, node, search, Some(target)).await
-		} else {
-			super::peer::discovery::discover_local(f, &mut access, node, search).await
-		}
+		super::peer::discovery::discover_conductor(f, &mut access, node, search, target).await
 	}
 }
 
@@ -3903,13 +3943,12 @@ impl Guard {
 		self.authorize_inference_with(&mut access).await
 	}
 
-	/// Resolve an explicit one-inference file selection under the
-	/// same execution authority as the provider request. Only immutable
-	/// references are durable.
+	/// Resolve new and historical media under the provider request's execution authority.
+	/// The Run stores immutable references.
 	pub async fn model_media(
 		&self,
 		store: &Store,
-		selections: &[aidash_domain::media::ModelMedia],
+		request: aidash_application::ports::execution::MediaRequest<'_>,
 	) -> Result<Vec<crate::provider::ContentPart>> {
 		aidash_application::execution::media::selected(
 			&mut crate::bootstrap::selected_media(
@@ -3920,7 +3959,7 @@ impl Guard {
 					.as_ref()
 					.map(|f| crate::federation::Home::new(f.clone(), self.run.clone())),
 			),
-			selections,
+			request,
 		)
 		.await
 		.map_err(Into::into)
@@ -4182,7 +4221,7 @@ impl WorkerAuthority {
 			.await?
 			.ok_or_else(|| Error::Conflict("Scratch Space Execution Pod is unavailable".into()))?;
 		let (attachments, _visibility) = self
-			.without_pod_file_authority(&mut outer, store, run, async {
+			.without_pod_file_authority(&mut outer, store, run, || Error::Forbidden, async {
 				let mut attachments = Vec::with_capacity(paths.len());
 				for path in paths.iter().rev() {
 					let file = deliverables::attachment_file(&pod, path).await?;
@@ -4257,7 +4296,7 @@ impl WorkerAuthority {
 			.await?
 			.ok_or_else(|| Error::Conflict("Scratch Space Execution Pod is unavailable".into()))?;
 		let ((staged, uploads), _visibility) = self
-			.without_pod_file_authority(&mut outer, store, run, async {
+			.without_pod_file_authority(&mut outer, store, run, || Error::Forbidden, async {
 				deliverables::stage_attachments(store, &tenant, &pod, message, paths)
 					.await
 					.map_err(Into::into)

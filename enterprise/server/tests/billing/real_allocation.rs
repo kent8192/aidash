@@ -315,12 +315,11 @@ struct Controller {
 	owner: Value,
 	directory: PathBuf,
 	endpoint: String,
-	token: String,
 	client: reqwest::Client,
 	restarted: Option<tokio::process::Child>,
 }
 impl Controller {
-	fn owned(profile: &aidash_server::capabilities::Profile) -> Self {
+	async fn owned(profile: &aidash_server::capabilities::Profile) -> Self {
 		let owner_path = PathBuf::from(
 			std::env::var("AIDASH_ALLOCATION_GATE_OWNER")
 				.expect("use the Enterprise runtime selector"),
@@ -341,11 +340,9 @@ impl Controller {
 			owner,
 			directory,
 			endpoint: runner.endpoint.clone(),
-			token: std::env::var(&runner.token_env).unwrap(),
-			client: reqwest::Client::builder()
-				.no_proxy()
-				.timeout(Wait::from_secs(10))
-				.build()
+			client: aidash_integrations::runner::RunnerTls::default()
+				.client(&runner.endpoint)
+				.await
 				.unwrap(),
 			restarted: None,
 		}
@@ -353,7 +350,6 @@ impl Controller {
 	async fn get(&self, path: &str) -> reqwest::Result<Value> {
 		self.client
 			.get(format!("{}{path}", self.endpoint))
-			.bearer_auth(&self.token)
 			.send()
 			.await?
 			.error_for_status()?
@@ -1052,7 +1048,7 @@ async fn actual_allocation_receipts_reach_frozen_usage_before_independent_ack(
 	#[from(isolated_runtime)] runtime: common::RuntimeFuture,
 ) {
 	let profile = (*Runtime::from_env().unwrap().0).clone();
-	let mut controller = Controller::owned(&profile);
+	let mut controller = Controller::owned(&profile).await;
 	let provider_directory = controller.directory.join("allocation-evidence");
 	let evidence = Evidence::new(&provider_directory);
 	let health = controller.get("/v1/health").await.unwrap();

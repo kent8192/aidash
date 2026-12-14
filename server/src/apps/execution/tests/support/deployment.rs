@@ -1,6 +1,8 @@
 //! Use the shipped settings and migrations from an isolated deployment directory.
 use std::{fs, path::Path};
 use tokio::process::Command;
+#[path = "process_authority.rs"]
+pub(super) mod authority;
 
 pub fn deployment_command(database_url: &str, directory: &Path) -> Command {
 	deployment_command_excluding(database_url, directory, &[])
@@ -23,6 +25,10 @@ pub fn deployment_command_excluding(
 	defaults["core"].as_table_mut().unwrap().insert(
 		"base_dir".into(),
 		toml::Value::String(directory.to_string_lossy().into_owned()),
+	);
+	defaults["core"].as_table_mut().unwrap().insert(
+		"secret_key".into(),
+		toml::Value::String("deployment-fixture-key-with-no-production-use".into()),
 	);
 	fs::write(
 		settings.join("base.toml"),
@@ -62,18 +68,11 @@ pub fn deployment_command_excluding(
 		.env("PATH", std::env::var_os("PATH").unwrap_or_default())
 		.env("REINHARDT_SETTINGS_DIR", settings)
 		.env("REINHARDT_ENV", "container")
-		.env(
-			"REINHARDT_SECRET_KEY",
-			"deployment-fixture-key-with-no-production-use",
-		)
 		.env("AIDASH_BASE_DIR", directory)
 		.env("DATABASE_URL", database_url)
 		.env("AIDASH_DEPLOYMENT_ID", "aidash://manage-fixture")
 		.env("AIDASH_ENDPOINT", "http://127.0.0.1:0")
-		.env(
-			"AIDASH_API_TOKEN",
-			"native-command-test-deployment-administrator",
-		)
+
 		// The shipped sample enables the PostgreSQL Secret Store, so a process
 		// that starts from it needs both keys the sample names.
 		.env(
@@ -81,12 +80,13 @@ pub fn deployment_command_excluding(
 			"deployment-fixture-fingerprint-key-of-32-bytes",
 		)
 		.env("AIDASH_PROVIDER_STORE_MASTER_KEY", "1f".repeat(32))
-		.env("NATS_URL", "nats://127.0.0.1:0")
+		.env("NATS_URL", "tls://127.0.0.1:0")
 		.env("AIDASH_BACKGROUND_ENABLED", "false")
 		.env("AIDASH_WORKER_COUNT", "1")
 		.env("RUST_BACKTRACE", "0")
 		.current_dir(directory)
 		.kill_on_drop(true);
+	command.envs(authority::environment(database_url, directory));
 	command
 }
 

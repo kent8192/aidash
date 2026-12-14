@@ -208,6 +208,7 @@ async fn journal_search(ctx: &ToolContext<'_>, input: &Value) -> Result<Value> {
 				.ok_or_else(|| Error::Invalid("invalid cursor".into()))
 		})
 		.transpose()?
+		.filter(|cursor| !cursor.trim().is_empty())
 		.unwrap_or("0")
 		.parse::<usize>()
 		.map_err(|_| Error::Invalid("invalid cursor".into()))?;
@@ -622,8 +623,9 @@ impl Builtin {
 		) {
 			return Err(Error::Forbidden);
 		}
-		arguments::omit_optional_placeholders(&self.schema, &mut input);
-		validate_arguments(&self.schema, &input)?;
+		let schema = conductor::invocation_schema(self, ctx.run);
+		arguments::omit_optional_placeholders(schema, &mut input);
+		validate_arguments(schema, &input)?;
 		// A Workspace tool a saved Agent pins runs as the Thread tool that
 		// replaced it (#1008, ADR 0140).
 		match aidash_domain::tool::thread_tools::current(self.name) {
@@ -788,6 +790,7 @@ impl Builtin {
 					&mut search.language,
 					&mut search.tag,
 					&mut search.model,
+					&mut search.skill,
 				] {
 					*filter = filter.take().filter(|value| !value.trim().is_empty());
 				}
@@ -1082,6 +1085,10 @@ impl Builtin {
 			}
 			"memory_repl" | "memory_semantic_search" => {
 				use crate::memory::SourceQueryMode;
+				if let Some(Value::String(node)) = input.get_mut("node") {
+					let deployment = ctx.operations.deployment();
+					*node = deployment.parse_tool_node(node)?.into_string();
+				}
 				let (query, mode) = if self.name == "memory_repl" {
 					let input: MemoryReplInput = parse_memory_arguments(&self.schema, &input)?;
 					(input.query()?, SourceQueryMode::Lookup)
@@ -1119,11 +1126,19 @@ impl Builtin {
 				Ok(json!({"human_request_id":request.id}))
 			}
 			"setting_request" => {
-				use aidash_domain::setting_requests::{Form, KIND, is_tenant_configurator};
+				use aidash_domain::setting_requests::{Form, KIND, Purge, is_tenant_configurator};
 				if !is_tenant_configurator(&ctx.run.agent_id) {
 					return Err(Error::Forbidden);
 				}
-				let form: Form = serde_json::from_value(input)?;
+				let mut form: Form = serde_json::from_value(input)?;
+				if let Form::Purge {
+					target: Purge::Node { node },
+					..
+				} = &mut form
+				{
+					let deployment = ctx.operations.deployment();
+					*node = deployment.parse_tool_node(node)?.into_string();
+				}
 				form.validate()?;
 				let request = ctx
 					.operations
@@ -1141,16 +1156,9 @@ impl Builtin {
 					));
 				}
 				let prompt = required(&input, "prompt")?;
-				let request = if let Some(participant) = input.get("participant") {
+				let request = if let Some(participant) = named_participant(&input)? {
 					ctx.operations
-						.ask_participant(
-							participant.as_str().ok_or_else(|| {
-								Error::Invalid("Name a person Participant.".into())
-							})?,
-							kind,
-							prompt,
-							key,
-						)
+						.ask_participant(participant, kind, prompt, key)
 						.await?
 				} else {
 					ctx.operations.human_request(kind, prompt, key).await?
@@ -1165,7 +1173,8 @@ impl Builtin {
 			"duty_create" | "duty_list" | "duty_update" | "duty_delete" | "duty_notify" => {
 				ctx.operations.duty(key, self.name, input).await
 			}
-			op if aidash_domain::tool::conductor::TOOLS.contains(&op)
+			op if aidash_domain::tool::conductor::tools_for(&ctx.run.agent_version)
+				.contains(&op)
 				|| aidash_domain::tool::conductor::TASK_PLAN_TOOLS.contains(&op)
 				|| aidash_domain::topology::team::TOOLS.contains(&op) =>
 			{
@@ -1269,8 +1278,8 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 			name: "agent_discover",
 			contract: aidash_domain::tool::builtin_contract("agent_discover")
 				.expect("declared builtin"),
-			description: "Find local and federated agents by query, capability, tag, language or model. Choose an exact node_id, entity id and version from these results.",
-			schema: json!({"type":"object","properties":{"capability":string,"language":string,"tag":string,"model":string,"query":string,"node":{"type":"string","description":"For a Conductor, scope this lookup to a full Node address. Omit to search the current Node."}},"additionalProperties":false}),
+			description: "Find local and federated agents by query, capability, skill, tag, language or model. Choose a node_id and Agent id from these results.",
+			schema: json!({"type":"object","properties":{"capability":string,"skill":string,"language":string,"tag":string,"model":string,"query":string,"node":{"type":"string","description":"For a Conductor, scope this lookup to a full Node address. Omit to search the current Node and every routed Node."}},"additionalProperties":false}),
 		},
 		Builtin {
 			name: "task_create",
@@ -1546,6 +1555,18 @@ mod arguments;
 mod conductor;
 pub mod configurator;
 pub mod exposure;
+/// The person Participant a `human_request` names. `null` and a blank string
+/// count as omitted: strict structured outputs fill every optional property,
+/// so some models cannot leave `participant` out (#1482).
+fn named_participant(input: &Value) -> Result<Option<&str>> {
+	match input.get("participant") {
+		None | Some(Value::Null) => Ok(None),
+		Some(Value::String(participant)) if participant.trim().is_empty() => Ok(None),
+		Some(Value::String(participant)) => Ok(Some(participant)),
+		Some(_) => Err(Error::Invalid("Name a person Participant.".into())),
+	}
+}
+
 #[cfg(test)]
 mod tests;
 

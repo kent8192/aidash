@@ -800,7 +800,7 @@ async fn run_shared_recall(
 	let binding = super::super::repositories::bindings::for_run(store, lease, run)
 		.await?
 		.ok_or(Error::Forbidden)?;
-	let scope = super::super::repositories::sharing::get(&mut **lease.tx(), &binding.bank.tenant)
+	let scope = super::super::repositories::sharing::for_lease(lease, &binding.bank.tenant)
 		.await?
 		.0;
 	let bounds = policy(lease, &binding.bank.tenant, &binding.provider)
@@ -1088,7 +1088,7 @@ async fn hydrate_unit(
 		if !published
 			&& (bank.tenant != binding.bank.tenant
 				|| bank.thread == run.thread_id
-				|| super::super::repositories::sharing::get(&mut **lease.tx(), &bank.tenant)
+				|| super::super::repositories::sharing::for_lease(lease, &bank.tenant)
 					.await?
 					.0 != SharingScope::TenantAgent)
 		{
@@ -1138,13 +1138,22 @@ pub(crate) async fn definition(
 	{
 		return Err(Error::Forbidden);
 	}
-	let entry = crate::apps::registry::models::Definition::read_of(
-		&mut **lease.tx(),
-		tenant,
-		&reference.id,
-		&reference.version,
-	)
-	.await?;
+	let entry = if crate::database::gateway_locks::deployment(lease.tx()) {
+		crate::apps::registry::models::Definition::read_of(
+			&mut **lease.tx(),
+			tenant,
+			&reference.id,
+			&reference.version,
+		)
+		.await?
+	} else {
+		crate::apps::registry::models::Definition::read_in(
+			&mut **lease.tx(),
+			&reference.id,
+			&reference.version,
+		)
+		.await?
+	};
 	if entry.kind != kind {
 		return Err(Error::Invalid(format!("memory role requires {kind}")));
 	}

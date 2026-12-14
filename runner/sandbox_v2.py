@@ -952,6 +952,11 @@ if __name__ == '__main__':
         from system_changes import read_chunk
         print(json.dumps(read_chunk(Path('/scratch-system'), int(sys.argv[2]), int(sys.argv[3]))))
         raise SystemExit(0)
+    if len(sys.argv) == 2 and sys.argv[1] == 'foldscope':
+        import json
+        from fold_scope import listing
+        print(json.dumps(listing('/scratch-system/upper'), separators=(',', ':')))
+        raise SystemExit(0)
     if len(sys.argv) in (3, 4) and sys.argv[1] == 'forget':
         if len(sys.argv) == 4 and sys.argv[3] != os.environ.get('AIDASH_POD_UID'):
             raise ValueError('Execution Pod identity changed')

@@ -171,6 +171,14 @@ async fn usage_records_complete_once_and_stale_dispatches_become_unknown(
 			.await
 			.unwrap()
 	);
+	let key: (String, Uuid) =
+		sqlx::query_as("SELECT node, card_id FROM inference_usage WHERE attempt_id = $1")
+			.bind(completed.attempt)
+			.fetch_one(store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert_eq!(key, (run.node.as_str().to_owned(), thread.id));
+
 	let expected = (
 		"completed".to_owned(),
 		Some(120),

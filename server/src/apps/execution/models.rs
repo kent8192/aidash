@@ -53,4 +53,5 @@ pub(crate) mod runner_allocation_journal;
 
 pub(crate) mod agent_plugin_data;
 pub(crate) mod node_cancellation_jobs;
+pub(crate) mod subnode_journal;
 pub(crate) mod subnodes;

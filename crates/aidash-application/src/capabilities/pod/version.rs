@@ -50,10 +50,15 @@ fn transport(error: crate::Error) -> ExecutionPodError {
 	ExecutionPodError::Transport(error)
 }
 
+// The root exists even in a saved tree with no files.
+fn is_tree_root(root: &str) -> bool {
+	matches!(root.trim_matches('/'), "" | ".")
+}
+
 /// Whether `path` lies under `root` (`.` or empty is the whole tree).
 fn under(path: &str, root: &str) -> bool {
 	let root = root.trim_matches('/');
-	root.is_empty() || root == "." || path == root || path.starts_with(&format!("{root}/"))
+	is_tree_root(root) || path == root || path.starts_with(&format!("{root}/"))
 }
 
 fn glob(pattern: &str) -> Result<regex::Regex> {
@@ -162,6 +167,7 @@ impl StoredTree {
 		}
 		if files.is_empty()
 			&& !request.missing_ok
+			&& !is_tree_root(&request.root)
 			&& !self.files.keys().any(|p| under(p, &request.root))
 		{
 			return Err(refused(&format!(

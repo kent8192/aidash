@@ -165,7 +165,7 @@ def test_background_log_route_reads_tail_and_preserves_finished_output(tmp_path)
     import threading
     from http.server import ThreadingHTTPServer
     from types import SimpleNamespace
-    from control import Handler
+    from handler_fixture import Handler
     from sandbox_v2 import operation_output
     operation = '00000000-0000-4000-8000-000000000001'
     (tmp_path / (operation + '.stdout')).write_bytes(b'0123456789')
@@ -209,7 +209,7 @@ def test_file_read_http_route_returns_bounded_bytes(tmp_path):
     import threading
     from http.server import ThreadingHTTPServer
     from types import SimpleNamespace
-    from control import Handler
+    from handler_fixture import Handler
     from files_v2 import FileService
     root = tmp_path / 'scratch'
     root.mkdir()
@@ -390,7 +390,7 @@ def test_left_running_record_is_listed_and_its_log_is_readable(tmp_path):
     import threading
     from http.server import ThreadingHTTPServer
     from types import SimpleNamespace
-    from control import Handler
+    from handler_fixture import Handler
     from sandbox_v2 import operation_output
     operation = '00000000-0000-4000-8000-000000000001.left'
     (tmp_path / (operation + '.stdout')).write_bytes(b'left output')
@@ -457,7 +457,7 @@ def test_file_routes_write_search_patch_and_manifest(tmp_path):
     import threading
     from http.server import ThreadingHTTPServer
     from types import SimpleNamespace
-    from control import Handler
+    from handler_fixture import Handler
     from files_v2 import FileService
     root = tmp_path / 'scratch'
     root.mkdir()
@@ -522,7 +522,7 @@ def test_preview_and_mcp_http_routes(tmp_path):
     import threading
     from http.server import ThreadingHTTPServer
     from types import SimpleNamespace
-    from control import Handler
+    from handler_fixture import Handler
     preview = '00000000-0000-4000-8000-000000000001'
     mcp = '00000000-0000-4000-8000-000000000002'
     def kube(args, data=None, **kwargs):
@@ -577,7 +577,7 @@ def test_run_stop_route_is_scoped_and_idempotent(tmp_path):
     import threading
     from http.server import ThreadingHTTPServer
     from types import SimpleNamespace
-    from control import Handler
+    from handler_fixture import Handler
     operation = '00000000-0000-4000-8000-000000000001'
     controller = ExecutionPodController(SimpleNamespace(root=tmp_path), {}, admitted=True)
     controller._command_path(operation).write_text(json.dumps({'operation_id': operation, 'scratch_space_id': 's',
@@ -612,7 +612,7 @@ def test_mcp_run_stop_route_stops_only_the_runs_stdio_sessions(tmp_path):
     import threading
     from http.server import ThreadingHTTPServer
     from types import SimpleNamespace
-    from control import Handler
+    from handler_fixture import Handler
     session, other_run, left, ended = (f'00000000-0000-4000-8000-00000000000{n}' for n in range(1, 5))
     controller = ExecutionPodController(SimpleNamespace(root=tmp_path), {}, admitted=True)
     for operation, run, kind, status in ((session, 'r', 'mcp_session', 'running'),
@@ -661,7 +661,7 @@ def test_python_start_http_route_passes_credential_without_persisting_it(tmp_pat
     import threading
     from http.server import ThreadingHTTPServer
     from types import SimpleNamespace
-    from control import Handler
+    from handler_fixture import Handler
     backend = SimpleNamespace(root=tmp_path, kube=Mock(return_value=SimpleNamespace(returncode=0,
                               stdout=b'{"available":true}')))
     controller = ExecutionPodController(backend, {}, admitted=True)
@@ -695,7 +695,7 @@ def test_command_submit_http_keeps_proxy_credential_out_of_journal(tmp_path):
     from concurrent.futures import Future
     from http.server import ThreadingHTTPServer
     from types import SimpleNamespace
-    from control import Handler
+    from handler_fixture import Handler
     operation = '00000000-0000-4000-8000-000000000001'
     controller = ExecutionPodController(SimpleNamespace(root=tmp_path),
                                         {'proxy_endpoint': 'http://proxy:8080'}, admitted=True)

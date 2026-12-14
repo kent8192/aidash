@@ -61,9 +61,44 @@ fn sampling_ratio() -> f64 {
 		.unwrap_or(1.0)
 }
 
+// The SDK asks its generator synchronously when starting a root span. An append
+// can therefore supply the Card's trace ID while retaining normal SDK sampling.
+thread_local! {
+	static CARD_TRACE: std::cell::Cell<Option<opentelemetry::trace::TraceId>> = const { std::cell::Cell::new(None) };
+}
+
+#[derive(Debug, Default)]
+struct CardTraceIds(opentelemetry_sdk::trace::RandomIdGenerator);
+
+impl opentelemetry_sdk::trace::IdGenerator for CardTraceIds {
+	fn new_trace_id(&self) -> opentelemetry::trace::TraceId {
+		CARD_TRACE.take().unwrap_or_else(|| self.0.new_trace_id())
+	}
+
+	fn new_span_id(&self) -> opentelemetry::trace::SpanId {
+		self.0.new_span_id()
+	}
+}
+
+pub(crate) fn journal_append(card: uuid::Uuid, subnode: uuid::Uuid, sequence: i64) {
+	use opentelemetry::trace::{Span as _, TraceId, Tracer as _};
+	let tracer = opentelemetry::global::tracer("aidash.subnode");
+	let prior = CARD_TRACE.replace(Some(TraceId::from_bytes(*card.as_bytes())));
+	let mut span =
+		tracer.start_with_context("subnode.journal.append", &opentelemetry::Context::new());
+	CARD_TRACE.set(prior);
+	span.set_attribute(opentelemetry::KeyValue::new(
+		"subnode.id",
+		subnode.to_string(),
+	));
+	span.set_attribute(opentelemetry::KeyValue::new("event.sequence", sequence));
+	span.end();
+}
+
 fn build() -> Providers {
 	let export = exporting();
 	let mut tracer = SdkTracerProvider::builder()
+		.with_id_generator(CardTraceIds::default())
 		.with_resource(resource())
 		.with_sampler(Sampler::ParentBased(Box::new(Sampler::TraceIdRatioBased(
 			sampling_ratio(),

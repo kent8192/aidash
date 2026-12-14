@@ -610,7 +610,7 @@ async fn messages_accepted_during_and_after_inference_are_seen_before_completion
 	}));
 	let (status, body) = common::post(
 		&app,
-		&f.config.api_token,
+		&common::administrator_token(&f.store.pool).await,
 		"/api/authorization/acme",
 		json!({"expected_revision":1,"bundle":denied}),
 	)
@@ -620,7 +620,7 @@ async fn messages_accepted_during_and_after_inference_are_seen_before_completion
 	assert_eq!(status, 403, "{body}");
 	let (status, body) = common::post(
 		&app,
-		&f.config.api_token,
+		&common::administrator_token(&f.store.pool).await,
 		"/api/authorization/acme",
 		json!({"expected_revision":2,"bundle":policy}),
 	)
@@ -1958,7 +1958,7 @@ async fn scoped_run_never_infers_from_an_unreadable_message(
 	assert_eq!(
 		common::post(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":policy})
 		)

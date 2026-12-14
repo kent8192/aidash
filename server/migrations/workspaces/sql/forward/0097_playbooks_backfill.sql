@@ -1,0 +1,1 @@
+UPDATE "threads" SET "playbooks" = CASE WHEN jsonb_typeof("playbooks") = 'object' AND jsonb_extract_path("playbooks", 'id') IS NOT NULL AND jsonb_extract_path("playbooks", 'version') IS NOT NULL THEN jsonb_build_object('use', 'as_written', 'items', jsonb_build_array("playbooks")) WHEN "playbooks" = to_jsonb(CAST('tenant_configurator' AS "text")) THEN "playbooks" ELSE NULL END;

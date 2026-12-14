@@ -29,6 +29,7 @@ fn bearer_schemes_preserve_case_sensitive_credentials(
 #[case::invitation_revoke("/api/tenants/t/invitations/i/revoke", true)]
 #[case::registration("/api/tenants/t/registrations/r/approve", false)]
 #[case::deletion("/api/tenants/t/deletion", false)]
+#[case::purge("/api/tenants/t/purge", false)]
 #[case::policy("/api/authorization/t", true)]
 #[case::skills_import("/api/skills/import", false)]
 #[case::personal_agents("/api/agents/personal", false)]
