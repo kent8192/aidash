@@ -71,6 +71,39 @@ participants!(
 	Node(node: String, agent: String)
 );
 
+impl Participant {
+	/// Compare the seat and its principal. Model choices and the reason for
+	/// including the seat are separate from its identity.
+	pub fn same_identity(&self, next: &Self) -> bool {
+		self.id() == next.id()
+			&& match (self, next) {
+				(Participant::Agent { agent: a, .. }, Participant::Agent { agent: b, .. }) => {
+					a == b
+				}
+				(Participant::Person { person: a, .. }, Participant::Person { person: b, .. }) => {
+					a == b
+				}
+				(
+					Participant::ExternalAgent {
+						external_agent: a, ..
+					},
+					Participant::ExternalAgent {
+						external_agent: b, ..
+					},
+				) => a == b,
+				(
+					Participant::Node {
+						node: a, agent: x, ..
+					},
+					Participant::Node {
+						node: b, agent: y, ..
+					},
+				) => a == b && x == y,
+				_ => false,
+			}
+	}
+}
+
 pub type Pair = [String; 2];
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
@@ -158,7 +191,19 @@ impl Thread {
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct AcceptanceRequirement {
+	#[schemars(length(min = 1))]
+	pub recipients: Vec<String>,
+	#[serde(default)]
+	pub require_evidence: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct LoadBalancing {
+	/// A downstream Goal condition evaluated after judgment and Fold.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub acceptance: Option<AcceptanceRequirement>,
 	pub queue: String,
 	#[schemars(length(min = 1))]
 	pub members: Vec<String>,

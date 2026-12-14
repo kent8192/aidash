@@ -30,6 +30,8 @@ mod scaling;
 mod stop_recovery;
 #[path = "conductor_e2e/topology.rs"]
 mod topology;
+#[path = "conductor_e2e/work_queue_external_recovery.rs"]
+mod work_queue_external_recovery;
 #[path = "conductor_e2e/work_queue_items.rs"]
 mod work_queue_items;
 
@@ -295,6 +297,16 @@ impl Scenario {
 							action.await;
 						}
 						let Some(message) = response else {
+							let tools: Vec<_> = body["tools"]
+								.as_array()
+								.into_iter()
+								.flatten()
+								.filter_map(|tool| tool["function"]["name"].as_str())
+								.collect();
+							eprintln!(
+								"No scripted reply for tools {tools:?}, response format {}",
+								body["response_format"]["json_schema"]["name"]
+							);
 							return reinhardt::Response::internal_server_error();
 						};
 						provider_reply(message)
@@ -3049,11 +3061,18 @@ async fn graph_edit_is_a_request_and_history_starts_before_the_team(
 			.count(),
 		1
 	);
-	let (status, _)=common::post(&scenario.app,&scenario.token,&path,json!({
-        "expected_revision":0,"document":document(),"changes":[{"path":"/entry_points","before":null,"after":["worker"]}],
-        "reason":"One reviewer is enough.","summary":"Try one reviewer."
-    })).await;
-	assert_eq!(status, 200);
+	let (status, second) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&path,
+		json!({
+			"expected_revision":0,"document":document(),
+			"changes":[{"path":"/entry_points","before":null,"after":["worker"]}],
+			"reason":"One reviewer is enough.","summary":"Try one reviewer."
+		}),
+	)
+	.await;
+	assert_eq!(status, 200, "{second}");
 	let mut ids = std::collections::BTreeSet::new();
 	let mut cursor = None;
 	let mut requests = 0;
@@ -3123,6 +3142,10 @@ async fn requester_confirms_only_the_exact_graph_edit(
 		doc["participants"][0]["why"] = json!("Altered reason.");
 	}
 	scenario.responses.lock().unwrap().extend([
+		call(
+			"thread_read",
+			json!({"kind":"message","id":posted["message_id"]}),
+		),
 		call("goal_propose", json!({"goal":"Check the report."})),
 		call(
 			"topology_apply",
@@ -3136,6 +3159,14 @@ async fn requester_confirms_only_the_exact_graph_edit(
 			common::awaited_tool_call(r).is_some() || r.phase() == RunPhase::Completed
 		})
 		.await;
+	assert!(
+		waiting.context.events().any(|event| matches!(
+			event,
+			aidash_domain::context::ContextEvent::Tool { call, result, .. }
+				if call.name == "thread_read" && result.to_string().contains("Use external agent.")
+		)),
+		"The Conductor must be able to read the original request"
+	);
 	let awaited = common::awaited_tool_call(&waiting);
 	assert_eq!(
 		awaited.is_some(),
@@ -4468,6 +4499,67 @@ async fn an_update_from_a_stale_revision_is_refused(
 				.to_string()
 				.contains("The Topology revision changed.")),
 		"the Conductor must see the stale-revision refusal"
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn topology_migration_records_one_revision_across_retries(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut next = document();
+	next["participants"][0]["why"] = json!("Review the revised source.");
+	let change = json!({
+		"revision":1, "document":next.to_string(),
+		"migration":{"id":"review-again","reason":"Keep the reviewer.",
+			"evidence":"The requester supplied a new draft.","mappings":[]}
+	});
+	let mut conflict = change.clone();
+	conflict["migration"]["reason"] = json!("Changed under the same id.");
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the report."})),
+			call("topology_apply", json!({"document":document().to_string()})),
+			call(
+				"topology_check",
+				json!({"document":next.to_string(),"migration":change["migration"]}),
+			),
+			call("topology_apply", change.clone()),
+			call("topology_apply", change),
+			call("topology_apply", conflict),
+			call(
+				"human_request",
+				json!({"kind":"QUESTION","prompt":"Which chapter is next?"}),
+			),
+		],
+	)
+	.await;
+	let run = scenario.until(RunPhase::Waiting).await;
+	let card = scenario.card().await;
+	assert_eq!(
+		card["topology"]["revision"],
+		2,
+		"{:?}",
+		root_tool_result(&run, "topology_apply")
+	);
+	let migrations = card["migrations"]
+		.as_array()
+		.expect("Card migration history");
+	assert_eq!(migrations.len(), 1);
+	assert_eq!(migrations[0]["id"], "review-again");
+	assert_eq!(migrations[0]["from_revision"], 1);
+	assert_eq!(migrations[0]["to_revision"], 2);
+	assert!(
+		scenario
+			.requests
+			.lock()
+			.unwrap()
+			.iter()
+			.any(|r| r.to_string().contains("different submission"))
 	);
 }
 

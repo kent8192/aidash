@@ -628,7 +628,9 @@ impl Builtin {
 			&ctx.run.agent_id,
 			&ctx.run.agent_version,
 			self.name,
-		) {
+		) && !(ctx.operations.is_remote_receiver()
+			&& matches!(self.name, "queue_delivery_read" | "queue_delivery_decide"))
+		{
 			return Err(Error::Forbidden);
 		}
 		if self.name == "work_return"
@@ -1563,7 +1565,7 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 
 pub mod agent_plugin;
 mod arguments;
-mod conductor;
+pub(crate) mod conductor;
 pub mod configurator;
 pub mod exposure;
 /// The person Participant a `human_request` names. `null` and a blank string

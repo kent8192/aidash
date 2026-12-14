@@ -1,6 +1,7 @@
 //! Work held by Participants. The host serializes transitions on the Card row
 //! and writes each resulting notice in the same transaction.
 pub mod deadlock;
+mod migration;
 
 use super::work_queue::{QueueItemRecord, QueueItemStatus};
 use super::{BackPass, LoopControl, Pair, ParticipantKind, Topology, Wake};
@@ -17,6 +18,14 @@ pub struct Work {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Piece {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	id: Option<String>,
+	/// Only host-routed returns on this branch can supply delivery evidence.
+	/// Old, already-running work has no complete record of this association.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	answered: Option<BTreeSet<String>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	delivery: Option<uuid::Uuid>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	node_task: Option<uuid::Uuid>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -359,6 +368,29 @@ impl Work {
 		staged
 	}
 
+	/// Assign references before merging with the parent. Delayed joins keep the
+	/// association on the piece, never in text supplied by a Participant.
+	pub fn label_results(
+		&mut self,
+		mut assign: impl FnMut(&str, Option<&BTreeSet<String>>) -> uuid::Uuid,
+	) {
+		for piece in &mut self.pieces {
+			let id = assign(&piece.holder, piece.answered.as_ref());
+			piece.delivery = Some(id);
+			piece.message = format!("delivery_ref: {id}\n{}", piece.message);
+			piece.answered = Some(BTreeSet::new());
+		}
+	}
+
+	/// Only pieces drained by wake() have actually reached this handoff.
+	pub fn take_released_results(&mut self, recipient: &str) -> Vec<uuid::Uuid> {
+		self.pieces
+			.iter_mut()
+			.filter(|piece| piece.holder == recipient && piece.message.is_empty())
+			.filter_map(|piece| piece.delivery.take())
+			.collect()
+	}
+
 	/// Accumulate branches without draining their messages before judgment.
 	pub fn stage_outputs(&mut self, outputs: Work) {
 		self.pieces.extend(outputs.pieces);
@@ -439,6 +471,9 @@ impl Work {
 		text: &str,
 	) {
 		self.pieces.push(Piece {
+			id: None,
+			answered: Some(BTreeSet::new()),
+			delivery: None,
 			node_task: None,
 			queue_item: None,
 			request_id,
@@ -652,10 +687,12 @@ impl Work {
 			for (target, routes) in targets {
 				let mut copy = piece.clone();
 				copy.holder = target.into();
+				copy.delivery = None;
 				copy.queue_item = None;
 				copy.message = text.into();
 				for route in routes {
 					if let Some((back, key)) = &route.back {
+						copy.answered = Some(BTreeSet::new());
 						let count = copy.rounds.entry(key.clone()).or_default();
 						*count += 1;
 						if back.rounds.is_none() && *count == max_rounds {
@@ -1033,7 +1070,29 @@ impl Work {
 			.filter(|p| held(p))
 			.map(|p| p.asker.clone())
 			.collect();
+		// Propagate answers only to the work that was held by this asker.
+		// Newly arrived work waiting at a join has not participated in the Ask.
+		let returns: Vec<_> = self
+			.pieces
+			.iter()
+			.filter(|p| held(p))
+			.filter_map(|p| Some((p.asker.clone()?, p.request_id.clone()?, p.answered.clone())))
+			.collect();
 		self.pieces.retain(|p| !held(p));
+		for (asker, id, nested) in returns {
+			for piece in self
+				.pieces
+				.iter_mut()
+				.filter(|p| p.holder == asker && p.message.is_empty())
+			{
+				if let (Some(answers), Some(nested)) = (&mut piece.answered, &nested) {
+					answers.extend(nested.iter().cloned());
+					answers.insert(id.clone());
+				} else {
+					piece.answered = None;
+				}
+			}
+		}
 		Ok(self.complete_answers(doc, text, addresses))
 	}
 
@@ -1290,6 +1349,9 @@ pub const TOOLS: &[&str] = &[
 	"write_note",
 	"topology_request",
 	"queue_enqueue",
+	"queue_delivery_read",
+	"queue_delivery_decide",
+	"queue_wave_read",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1435,6 +1497,17 @@ pub fn tools(doc: &Topology, id: &str) -> Vec<&'static str> {
 		&& slots
 			.iter()
 			.any(|slot| !enqueue_entries(doc, id, &slot.queue).is_empty());
+	// Declared downstream recipients of any Work Queue exit pass, including
+	// recipients queued in another Work Queue.
+	let is_delivery_recipient = doc.threads.iter().any(|link| {
+		link.pass.iter().any(|[from, to]| {
+			to == id
+				&& link.writers.iter().any(|writer| writer == from)
+				&& slots
+					.iter()
+					.any(|slot| slot.members.contains(from) && !slot.members.contains(to))
+		})
+	});
 	for (name, available) in [
 		(
 			"ask",
@@ -1455,6 +1528,9 @@ pub fn tools(doc: &Topology, id: &str) -> Vec<&'static str> {
 				.any(|l| l.writers.iter().any(|w| w == id)),
 		),
 		("queue_enqueue", may_enqueue),
+		("queue_delivery_read", is_delivery_recipient),
+		("queue_delivery_decide", is_delivery_recipient),
+		("queue_wave_read", may_enqueue),
 	] {
 		if available {
 			names.push(name);

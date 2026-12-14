@@ -16,6 +16,8 @@ mod knowledge_e2e;
 mod native_memory;
 #[path = "scoped_remote_execution/previews.rs"]
 mod previews;
+#[path = "scoped_remote_execution/queue_deliveries.rs"]
+mod queue_deliveries;
 #[path = "scoped_remote_execution/receiver_material.rs"]
 mod receiver_material;
 #[path = "../../execution/tests/support/sender_schedule.rs"]

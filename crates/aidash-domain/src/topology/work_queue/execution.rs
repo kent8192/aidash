@@ -179,6 +179,11 @@ pub struct RoutedReply {
 /// Isolated durable runtime state for one Work Queue Item's internal Topology (ADR 0209).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ItemExecution {
+	/// References are scoped to this execution, including when a notice batches results.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub deliveries: BTreeMap<Uuid, super::delivery::Delivery>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub submitter_task: Option<Uuid>,
 	pub item_id: String,
 	pub revision: i64,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -251,8 +256,52 @@ pub struct PendingItemNotice {
 }
 
 impl ItemExecution {
+	pub fn requirement(&self, queue: &str) -> Option<&crate::topology::AcceptanceRequirement> {
+		self.document
+			.as_ref()?
+			.load_balancing
+			.iter()
+			.find(|q| q.queue == queue)?
+			.acceptance
+			.as_ref()
+	}
+
+	pub fn acceptance_met(&self, queue: &str) -> bool {
+		let Some(required) = self.requirement(queue) else {
+			return true;
+		};
+		required.recipients.iter().all(|name| {
+			let mut matching = self
+				.deliveries
+				.values()
+				.filter(|d| d.recipient == *name)
+				.peekable();
+			matching.peek().is_some()
+				&& matching.all(|d| {
+					d.delivered()
+						&& d.state() == super::delivery::DecisionState::Accepted
+						&& (!required.require_evidence || d.verified_at_acceptance)
+				})
+		})
+	}
+
+	pub fn needs_follow_up(&self, queue: &str) -> bool {
+		self.phase == ItemPhase::Completed
+			&& (self.deliveries.values().any(|d| d.waiting_for_evidence)
+				|| !self.acceptance_met(queue)
+					&& self.deliveries.values().any(|d| {
+						!d.reported_block
+							&& self
+								.requirement(queue)
+								.is_some_and(|r| r.recipients.contains(&d.recipient))
+							&& d.state() != super::delivery::DecisionState::Accepted
+					}))
+	}
+
 	pub fn new(item_id: impl Into<String>, revision: i64, entries: BTreeSet<String>) -> Self {
 		Self {
+			deliveries: BTreeMap::new(),
+			submitter_task: None,
 			item_id: item_id.into(),
 			revision,
 			document: None,

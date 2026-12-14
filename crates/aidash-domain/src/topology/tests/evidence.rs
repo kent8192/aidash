@@ -28,6 +28,7 @@ fn ocr_parallel_doc() -> Topology {
 	);
 	doc.threads[0].ask.clear();
 	doc.load_balancing = vec![LoadBalancing {
+		acceptance: None,
 		queue: "ocr".into(),
 		members: vec!["reader_a".into(), "reader_b".into(), "merger".into()],
 		source: None,
@@ -48,6 +49,7 @@ fn ocr_ask_doc() -> Topology {
 		&[("feeder", "reader"), ("reader", "collector")],
 	);
 	doc.load_balancing = vec![LoadBalancing {
+		acceptance: None,
 		queue: "ocr".into(),
 		members: vec!["reader".into(), "reviewer".into()],
 		source: None,
@@ -483,6 +485,7 @@ fn participants_and_declared_routes_are_validated_for_queue_items() {
 	});
 	loop_doc.load_balancing = vec![
 		LoadBalancing {
+			acceptance: None,
 			queue: "ocr_q".into(),
 			members: vec!["ocr".into()],
 			source: None,
@@ -492,6 +495,7 @@ fn participants_and_declared_routes_are_validated_for_queue_items() {
 			why: "OCR.".into(),
 		},
 		LoadBalancing {
+			acceptance: None,
 			queue: "rev_q".into(),
 			members: vec!["rev".into()],
 			source: None,
@@ -549,6 +553,7 @@ fn independent_reading_requires_guaranteed_entry_and_pass_reachability_from_all_
 		],
 	);
 	chained.load_balancing = vec![LoadBalancing {
+		acceptance: None,
 		queue: "ocr".into(),
 		members: vec!["reader_a".into(), "reader_b".into()],
 		source: Some(QueueSource::Items {
@@ -604,6 +609,7 @@ fn independent_reading_requires_guaranteed_entry_and_pass_reachability_from_all_
 		],
 	);
 	split_origin.load_balancing = vec![LoadBalancing {
+		acceptance: None,
 		queue: "ocr".into(),
 		members: vec!["reader_a".into(), "reader_b".into()],
 		source: None,
@@ -644,6 +650,7 @@ fn independent_reading_requires_guaranteed_entry_and_pass_reachability_from_all_
 		control: Some(LoopControl::BreakContinue),
 	});
 	back_only.load_balancing = vec![LoadBalancing {
+		acceptance: None,
 		queue: "ocr".into(),
 		members: vec!["reader_a".into(), "reader_b".into()],
 		source: None,

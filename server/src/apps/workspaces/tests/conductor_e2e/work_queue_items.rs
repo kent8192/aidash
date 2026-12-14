@@ -4022,3 +4022,6 @@ async fn goal_judge_propagates_provider_errors_once_and_retries_only_invalid_jso
 		}
 	}
 }
+
+#[path = "work_queue_delivery.rs"]
+mod work_queue_delivery;

@@ -5,8 +5,10 @@ import { useI18n } from "../ui";
 import type {
   ManifestEntry,
   MemberState,
+  MigrationRecord,
   QueueLimit,
   Snapshot,
+  WorkPiece,
   WorkQueueSummary,
 } from "./api";
 import {
@@ -19,8 +21,11 @@ import {
   type Topology,
 } from "./document";
 import { TopologyGraph } from "./graph";
+import { migrationVisualLinks, resolveSelectedPiece } from "./migration";
+import { MigrationHistorySection, MigrationModeBadge } from "./migration-panel";
 import {
   countJudgmentHolds,
+  deliveryCountLabels,
   formatWaveLabel,
   itemJoinParticipants,
   itemJudgmentState,
@@ -28,6 +33,8 @@ import {
   resolveSelectedItem,
   resolveSelectedQueue,
   sortedItemHistory,
+  summarizeDeliveries,
+  summarizeItemDeliveries,
   translateItemLabel,
 } from "./work-queue-view";
 const memberRef = (p: Member) =>
@@ -102,6 +109,10 @@ function WorkQueueBadge({
   onClick: () => void;
 }) {
   const { t } = useI18n();
+  const deliveryLabels = deliveryCountLabels(
+    summarizeDeliveries(summary?.items),
+    t,
+  );
   const judgmentHoldCount = summary ? countJudgmentHolds(summary.items) : 0;
   const hasHold =
     summary?.circuit_broken ||
@@ -156,6 +167,9 @@ function WorkQueueBadge({
               ? `/${summary.max_concurrency}`
               : ""}
           </span>
+          {deliveryLabels.map((label) => (
+            <span key={label}>· {label}</span>
+          ))}
           {summary.capacity_waiting && <span>· {t("wqCapacityWaiting")}</span>}
           {judgmentHoldCount > 0 && (
             <span>
@@ -253,6 +267,44 @@ function WorkQueueItemDetails({
           </ul>
         )}
       </div>
+      {item.deliveries && item.deliveries.length > 0 && (
+        <div className="space-y-1">
+          <p className="font-medium">{t("wqItemDeliveries")}</p>
+          <ul
+            aria-label={`${t("wqItemDeliveries")} · ${item.item_id}`}
+            className="space-y-1"
+          >
+            {item.deliveries.map((delivery, index) => (
+              <li
+                key={`${delivery.recipient}-${index}`}
+                className="flex flex-wrap items-center gap-1.5"
+              >
+                <strong className="font-mono">{delivery.recipient}</strong>
+                <span className="rounded border px-1">
+                  {translateItemLabel(t, "wqDeliveryState_", delivery.state)}
+                </span>
+                <span className="font-mono text-muted-foreground">
+                  {t("wqDeliveryVersion")} {delivery.version}
+                </span>
+                <span className="rounded border px-1 text-muted-foreground">
+                  {t("wqEvidence")}:{" "}
+                  {translateItemLabel(t, "wqEvidence_", delivery.evidence)}
+                </span>
+                {delivery.reason?.trim() && (
+                  <span className="text-muted-foreground">
+                    · {t("wqDeliveryReason")}:{" "}
+                    {translateItemLabel(
+                      t,
+                      "wqDeliveryReason_",
+                      delivery.reason.trim(),
+                    )}
+                  </span>
+                )}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       {item.participants && item.participants.length > 0 && (
         <div className="space-y-1">
           <p className="font-medium">{t("wqItemParticipants")}</p>
@@ -392,6 +444,8 @@ type Props = {
   workQueues?: WorkQueueSummary[];
   queueLimits?: QueueLimit[];
   threadIds?: Record<string, string>;
+  migrations?: MigrationRecord[];
+  workPieces?: WorkPiece[];
   laneHistory?: (id: string) => ReactNode;
   changed?: string[];
 };
@@ -402,6 +456,8 @@ export function TopologyPicture({
   workQueues = [],
   queueLimits = [],
   threadIds = {},
+  migrations = [],
+  workPieces = [],
   changed = [],
   laneHistory,
 }: Props) {
@@ -410,6 +466,18 @@ export function TopologyPicture({
   const [selectedLink, selectLink] = useState("");
   const [selectedQueue, selectQueue] = useState("");
   const [selectedItemId, selectItem] = useState("");
+  const [selectedPieceId, selectPiece] = useState("");
+  const resolvedPieceId = resolveSelectedPiece(
+    selectedPieceId,
+    workPieces,
+    migrations,
+  );
+  const migrationLinks = migrationVisualLinks(
+    doc,
+    workPieces,
+    migrations,
+    resolvedPieceId || undefined,
+  );
   const state = new Map(states.map((p) => [p.id, p]));
   const queueMap = new Map(workQueues.map((q) => [q.queue, q]));
   const p = doc.participants.find((p) => p.id === selected);
@@ -420,6 +488,10 @@ export function TopologyPicture({
   const queueLimit = resolvedQueue
     ? queueLimits.find((limit) => limit.queue === selectedQueue)
     : undefined;
+  const queueDeliveryLabels = deliveryCountLabels(
+    summarizeDeliveries(queueSummary?.items),
+    t,
+  );
   const judgmentHoldCount = queueSummary
     ? countJudgmentHolds(queueSummary.items)
     : 0;
@@ -449,6 +521,7 @@ export function TopologyPicture({
       <TopologyGraph
         doc={doc}
         changed={changed}
+        migrationLinks={migrationLinks}
         selectMember={choose}
         selectThread={link}
         queueBadge={(queue) => (
@@ -593,6 +666,9 @@ export function TopologyPicture({
                 : ""}
             </p>
           )}
+          {queueSummary && queueDeliveryLabels.length > 0 && (
+            <p className="text-xs">{queueDeliveryLabels.join(" · ")}</p>
+          )}
           {queueSummary?.capacity_waiting && (
             <p className="text-xs text-destructive" role="status">
               {t("wqCapacityWaiting")}
@@ -629,6 +705,10 @@ export function TopologyPicture({
             <ul aria-label={t("wqItems")} className="divide-y rounded border">
               {queueSummary.items.map((item) => {
                 const isSelected = expandedItem?.item_id === item.item_id;
+                const itemDeliveryLabels = deliveryCountLabels(
+                  summarizeItemDeliveries(item.deliveries),
+                  t,
+                );
                 const judgmentState = itemJudgmentState(item);
                 const evidenceCheck = latestEvidenceCheck(item);
                 return (
@@ -729,6 +809,11 @@ export function TopologyPicture({
                           ` · ${item.acp.saved_files.map((f) => f.path).join(", ")}`}
                       </p>
                     )}
+                    {itemDeliveryLabels.length > 0 && (
+                      <p className="text-muted-foreground">
+                        {itemDeliveryLabels.join(" · ")}
+                      </p>
+                    )}
                     {expandedItem && expandedItem.item_id === item.item_id && (
                       <WorkQueueItemDetails
                         item={expandedItem}
@@ -742,6 +827,14 @@ export function TopologyPicture({
           )}
         </section>
       )}
+      <MigrationHistorySection
+        topologyRevision={topologyRevision}
+        migrations={migrations}
+        workPieces={workPieces}
+        workQueues={workQueues}
+        selectedPieceId={resolvedPieceId}
+        onSelectPiece={selectPiece}
+      />
       <ul aria-label={t("topLanes")} className="divide-y rounded border">
         {doc.participants.map((m) => (
           <li key={m.id} className="p-2 text-sm">
@@ -783,7 +876,12 @@ export function TopologyFrame({
           {t("taskGoal")} · {c.goal.goal}
         </p>
       )}
-      {snapshot.topology && (
+      {snapshot.migration_mode && (
+        <div className="flex flex-wrap items-center gap-2">
+          <MigrationModeBadge mode={snapshot.migration_mode} />
+        </div>
+      )}
+      {snapshot.topology ? (
         <>
           <p className="text-xs text-muted-foreground">
             {t("wqRevision")}: {snapshot.topology.revision}
@@ -795,10 +893,18 @@ export function TopologyFrame({
             workQueues={snapshot.work_queues}
             queueLimits={snapshot.queue_limits}
             threadIds={snapshot.thread_ids}
+            migrations={snapshot.migrations}
+            workPieces={snapshot.work_pieces}
             changed={changed}
             laneHistory={laneHistory}
           />
         </>
+      ) : (
+        <MigrationHistorySection
+          migrations={snapshot.migrations}
+          workPieces={snapshot.work_pieces}
+          workQueues={snapshot.work_queues}
+        />
       )}
     </>
   );

@@ -3,7 +3,7 @@ use crate::authorization::access::Access;
 use aidash_application::{Result, ports::authorization::commands::RemoteCommandScope};
 use aidash_domain::{Task, identity::commands::Binding, policy::Resource};
 use async_trait::async_trait;
-use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, SimpleExpr};
+use reinhardt::query::{Alias, Expr, ExprTrait, PostgresQueryBuilder, Query};
 use serde_json::{Value, json};
 use uuid::Uuid;
 pub(crate) struct Scope<'a> {
@@ -13,6 +13,70 @@ pub(crate) struct Scope<'a> {
 	pub(crate) confirmed_input:
 		Option<&'a aidash_domain::federation::execution::node_handoff::ConfirmedInput>,
 }
+pub(crate) async fn previous_replay(
+	access: &mut Access,
+	grant: Uuid,
+	key: &str,
+) -> crate::Result<Option<(String, Value)>> {
+	crate::database::native::query_as(
+		&Query::select()
+			.columns([Alias::new("digest"), Alias::new("result")])
+			.from(Alias::new("authorization_remote_commands"))
+			.and_where(Expr::col("grant_id").eq(Expr::value(grant)))
+			.and_where(Expr::col("request_key").eq(key))
+			.to_string(PostgresQueryBuilder),
+	)
+	.columns(&["digest", "result"])
+	.fetch_optional(&mut **access.tx)
+	.await
+}
+
+pub(crate) async fn persist_replay(
+	access: &mut Access,
+	grant: Uuid,
+	task: Uuid,
+	key: &str,
+	digest: &str,
+	result: &Value,
+) -> crate::Result<()> {
+	let current: i64 = crate::database::native::query_scalar(
+		&Query::select()
+			.column(Alias::new("revision"))
+			.from(Alias::new("tasks"))
+			.and_where(Expr::col("id").eq(Expr::value(task)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut **access.tx)
+	.await?;
+	crate::database::native::query(
+		&Query::update()
+			.table(Alias::new("authorization_remote_execution"))
+			.value(Alias::new("task_revision"), current)
+			.and_where(Expr::col("grant_id").eq(Expr::value(grant)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **access.tx)
+	.await?;
+	crate::database::native::query(
+		&Query::insert()
+			.into_table(Alias::new("authorization_remote_commands"))
+			.columns(["grant_id", "request_key", "digest", "result", "tenant"].map(Alias::new))
+			.from_subquery(
+				Query::select()
+					.expr(Expr::value(grant))
+					.expr(Expr::value(key))
+					.expr(Expr::value(digest))
+					.expr(Expr::value(result.clone()))
+					.expr(crate::database::scope::tenant())
+					.to_owned(),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **access.tx)
+	.await?;
+	Ok(())
+}
+
 #[async_trait]
 impl RemoteCommandScope for Scope<'_> {
 	async fn binding(&mut self, grant: Uuid) -> Result<Option<Binding>> {
@@ -30,27 +94,9 @@ impl RemoteCommandScope for Scope<'_> {
 		self.access.task_read(id).await.map_err(Into::into)
 	}
 	async fn previous(&mut self, grant: Uuid, key: &str) -> Result<Option<(String, Value)>> {
-		let previous: Option<(String, Value)> = {
-			let query_bind_1 = grant;
-			let query_bind_2 = key;
-			crate::database::native::query_as(
-				&Query::select()
-					.columns([Alias::new("digest"), Alias::new("result")])
-					.from(Alias::new("authorization_remote_commands"))
-					.and_where(SimpleExpr::CustomWithExpr(
-						"(grant_id=? AND request_key=?)".to_owned(),
-						vec![
-							Expr::value(query_bind_1.to_owned()).into(),
-							Expr::value(query_bind_2.to_owned()).into(),
-						],
-					))
-					.to_string(PostgresQueryBuilder),
-			)
-			.columns(&["digest", "result"])
-			.fetch_optional(&mut **self.access.tx)
-			.await?
-		};
-		Ok(previous)
+		previous_replay(self.access, grant, key)
+			.await
+			.map_err(Into::into)
 	}
 	async fn task_resource(&mut self, task: &Task) -> Result<Resource> {
 		self.access.task_resource(task).await.map_err(Into::into)

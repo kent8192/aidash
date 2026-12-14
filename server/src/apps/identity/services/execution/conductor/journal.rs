@@ -223,7 +223,7 @@ impl Saved {
 
 	/// Commit the item transition and its access-filtered Replay projection on
 	/// the same transaction and sequence as the participating Task changes.
-	pub(super) async fn persist_in(
+	pub(crate) async fn persist_in(
 		&mut self,
 		tx: &mut dyn TransactionExecutor,
 		card: Uuid,

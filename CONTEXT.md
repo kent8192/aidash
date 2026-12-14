@@ -331,8 +331,8 @@ _Avoid_: plan, edition, level
 One piece of requested work in a Workspace, such as "total last month's sales sheet". A Task may have a parent and depend on other Tasks; it is completed, failed or abandoned as a whole.
 _Avoid_: job, ticket, request (unqualified)
 
-**Task Dependency** (per-Task Topologies, ADR 0177):
-A prerequisite that names a result one Task needs from another, such as a deliverable version or a decision to approve publication. It identifies who confirms that result for the receiving Task.
+**Task Dependency** (ADRs 0177 and 0213):
+A prerequisite that names a result one Task needs from another and who confirms it, such as an editor approving a particular draft for publication. A confirmed version retains its original source even after the producing Task leaves the active plan.
 
 **Task Plan** (ADR 0177):
 The committed Tasks, Topologies and Task Dependencies through which a Root Task pursues its Goal.
@@ -975,8 +975,8 @@ _Avoid_: Permission rule, Advance Approval, pre-approval, standing approval, all
 How long one person's Runs wait for an answer to their model's question before continuing without one, on the model's own judgment. A person sets it for all their Runs, there is none by default, and it never applies to Completion Reviews, failed subtasks, Unassigned Tasks or reconciling an uncertain tool call.
 _Avoid_: question timeout, Human Request timeout
 
-**Human Request**:
-A Run's request for a person's answer, such as its model's question, an approval its model asks for itself or a request for information, which the Run waits on until it is answered. Tool call approvals and Elicitations are not Human Requests.
+**Human Request** (ADRs 0074 and 0213):
+A question or request for approval that a Run waits for a person to answer, excluding Tool call approvals and Elicitations. When a Topology Migration transfers a request for information, the successor receives the answer and the question keeps its identity and history.
 _Avoid_: human question, prompt, approval card
 
 **Sampling approval**:
@@ -1239,6 +1239,18 @@ A pause on a Participant's sends in one Subnode after repeated identical sends o
 The structure of one Subnode: its Participants, the Threads that link them, who may ask or pass work to whom, the Back Passes that close its intended cycles, its Entry Points and Exit Points, and any Work Queues bound to their members by `load_balancing` declarations. The Conductor writes it as one document, and the written Threads are the whole structure: it names no shape, and the host validates the whole document without checking it against any shape.
 _Avoid_: team structure, Graph View (the picture of it), Cluster Node topology
 
+**Topology Migration** (ADR 0213):
+The Conductor's plan for what happens to existing work whenever a running Topology changes, within one Task or across Tasks in the same Root Task. Work keeps its assignment unless the plan explicitly moves or ends it, and all changes take effect together.
+_Avoid_: migration (unqualified), Topology Request (the request for a change)
+
+**Topology Migration mode** (ADR 0213):
+The Root Task setting that determines when a person must authorize a Topology Migration. Automatic follows the ordinary approval rules, Approval Required calls for a person's decision on each plan, and Fixed keeps the structure in place until a person permits a change.
+_Avoid_: Approval Mode (the separate rules for Agent actions)
+
+**Piece of work** (ADR 0213):
+An assignment that a Participant holds and owes a result for. It can change hands without changing identity, and several pieces can belong to the same Task.
+_Avoid_: Participant (the holder), Task (the whole request or a separately judged part of it)
+
 **Shape** (ADR 0207):
 A named example structure (one, chain, star, tree, ring, mesh, board) that the conducting guide offers the Conductor. It is not part of a Topology, and the host never checks whether a Topology matches one; the Conductor departs from them whenever another structure fits the task better.
 _Avoid_: team type, archetype
@@ -1283,6 +1295,22 @@ _Avoid_: image access, review of a draft
 A group of Work Queue Items from one submission whose outcomes appear together in one manifest. Two waves can have the same display name and different submitters.
 _Avoid_: Batch, concurrency limit
 
+**Work Queue Delivery** (ADR 0212):
+One result from a Work Queue Item reaching one declared downstream recipient. The same result reaching two recipients constitutes two deliveries.
+_Avoid_: Item completion, wave manifest
+
+**Ask Evidence** (ADR 0212):
+Confirmation that Aidash accepted a reply to a particular Ask associated with the delivered result. It distinguishes a Participant's own return from a Host Return.
+_Avoid_: proof of review, proof of correctness
+
+**Recipient Decision** (ADR 0212):
+The recipient's optional choice to accept, hold or reject one Work Queue Delivery. The latest decision expresses the recipient's current judgment.
+_Avoid_: Goal judgment, delivery confirmation
+
+**Delivery Hold** (ADR 0212):
+A Recipient Decision that explicitly defers acceptance of a delivered result. The recipient has the result and still needs to decide whether to accept or reject it.
+_Avoid_: Send Hold, missing delivery, no decision
+
 **Work Queue Dispatch** (ADR 0215):
 The start of one eligible Work Queue Item, including delivery to all its entries. A Work Queue Wave can span several dispatches.
 _Avoid_: Work Queue Wave, concurrency limit
@@ -1311,6 +1339,10 @@ _Avoid_: leader, exitpoint
 To hand work to a neighbouring Participant and get its result back. Declaring an Ask gives the sender the choice to use it.
 _Avoid_: delegate (a Remote Grant, or a policy subject's delegation), call
 
+**Host Return** (ADRs 0209 and 0212):
+The host's handoff of a Participant's final answer on its behalf when the destination is unambiguous. It answers an Ask only when the host returns the answer to that Ask's requester.
+_Avoid_: automatic approval, implicit review
+
 **Pass** (from stage 2):
 To hand work on to a neighbouring Participant and be done with it; the receiver carries it towards an Exit Point.
 _Avoid_: forward, relay
@@ -1335,12 +1367,12 @@ _Avoid_: board (a Thread with three or more Participants), dashboard
 One top-level Thread as the Kanban shows it, with a number that counts up within its Node (`T-123`).
 _Avoid_: ticket, approval card
 
-**Graph View** (#1271; from stage 1, its editor from stage 2):
-The view inside a Card that shows its Conductor, Tasks, Task Dependencies and live activity within each Task's Topology. People can inspect a Work Queue Item or propose changes to the Task Plan from this view.
+**Graph View** (#1271; from stage 1, its editor from stage 2; ADR 0213):
+The live view inside a Card that shows the top-level Thread's Conductor, Tasks and Task Dependencies, with each Task's active Topology revisions inside its region. People can inspect a Work Queue Item, trace work across revisions and propose changes to Tasks, dependencies, Topologies and assignments.
 _Avoid_: mesh (its former Node-wide form), topology view, Federation graph, Agent relationship graph (the per-Agent view)
 
-**Replay** (ADRs 0175 and 0209):
-The history of a Card in Graph View, including the Topology and execution state of a selected Work Queue Item at a given point in time.
+**Replay** (ADRs 0175, 0209 and 0212):
+The history of a Card in Graph View, including the Topology, execution state, deliveries and Recipient Decisions of a selected Work Queue Item at a given point in time.
 _Avoid_: rerun, retry
 
 ### Reports

@@ -70,6 +70,8 @@ Hold final results until every active branch has finished, every Ask has an answ
 
 Deliver each completed item's result along its declared downstream Passes as soon as it is ready. A Collector can start on page 2 while page 1 is still under review. Once a wave ends, return the [aggregate manifest](0193-work-queues-separate-dynamic-parallelism-from-topology-and-agents.md) to that wave's submitter. Concurrent submissions must keep their own recipients.
 
+After delivery, each recipient can [verify an answered Ask and record its own decision](0212-verifying-an-answered-ask-after-delivery.md). A Delivery Hold leaves the completed item and the wave manifest intact.
+
 The host assigns a unique wave ID to each submission. The supplied wave name is a display name. Replaying the same operation returns the original wave without adding items or sending results twice. A new submission with the same name has a separate ID and recipient.
 
 ## Failure, recovery and cancellation
@@ -104,7 +106,7 @@ Replay reconstructs the revision and state at the selected time, including deliv
 
 ## Conductor notifications
 
-The Conductor can query progress without waking for each successful item, routine retry or isolated failure. Wake it when the circuit breaker trips, a deadlock needs intervention, a Topology Request arrives or the Task it oversees ends. The wave manifest goes to its submitter. A wave ending alone does not require a planning decision.
+The Conductor can query progress without waking for each successful item, routine retry or isolated failure. Wake it when the circuit breaker trips, a deadlock needs intervention, a Topology Request arrives or the Task it oversees ends. Under ADR 0212, also wake it when a required acceptance needs a plan change. The wave manifest goes to its submitter. A wave ending alone does not require a planning decision.
 
 ## Acceptance for #1536
 
