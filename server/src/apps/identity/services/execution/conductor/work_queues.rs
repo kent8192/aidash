@@ -968,6 +968,9 @@ pub(super) fn enqueue_pass_notices(
 				)
 				.map_err(|e| Error::Refused(e.into()))?;
 			exec.work = corrected;
+			// The item runs again from its entries. Its new output replaces the
+			// forward drafts staged before the Back Pass.
+			exec.held_outside = Default::default();
 			exec.files.extend(carried_files);
 			exec.pending_notices
 				.extend(notices.into_iter().map(|n| PendingItemNotice {
@@ -1537,7 +1540,11 @@ async fn dispatch_queue_batch_at(
 	}
 	let doc_json = serde_json::to_string(&pinned_doc)?;
 	let mut taken = BTreeMap::new();
+	// The Journal's `Taken` admits only fresh Item Tasks. A resumed correction
+	// is already Running there, so it does not stop the fresh items of the
+	// same batch from being admitted. A reused Task cannot be expressed yet.
 	let mut all_fresh = true;
+	let mut resumed_correction = false;
 	let mut spawned = Vec::with_capacity(items_to_spawn.len());
 	for SpawnItem {
 		entries,
@@ -1569,10 +1576,13 @@ async fn dispatch_queue_batch_at(
 			&& let Some(exec) = q.executions.get_mut(&item_id)
 			&& exec.phase == ItemPhase::WaitingForCorrection
 		{
-			all_fresh = false;
+			resumed_correction = true;
 			if let Some(rec) = q.state.items.get_mut(&item_id) {
 				// This is the same attempt, admitted again after yielding its slot.
 				rec.attempts = rec.attempts.saturating_sub(1);
+				// It holds its slot again. Left Pending, the next evaluation
+				// would start it a second time (#1542 review F4).
+				rec.status = QueueItemStatus::Running;
 			}
 			exec.phase = ItemPhase::Running;
 			deliver_pending_item_work(access, f, state, creator_run, queue_name, &item_id).await?;
@@ -1690,7 +1700,32 @@ async fn dispatch_queue_batch_at(
 		taken.insert(item_id, item_task_id);
 		spawned.push(item_task_id);
 	}
-	if state.stream.is_some() && all_fresh && !taken.is_empty() {
+	let first_taken = taken.values().next().copied();
+	// With a resumed correction in the batch, append only when the Journal's
+	// own admission picks exactly the fresh items; otherwise skip as before.
+	let journal_admits = !resumed_correction
+		|| state.state.queues.get(queue_name).is_some_and(|q| {
+			let mut journal = q.state.clone();
+			journal
+				.next_dispatch_batch(DispatchAdmission {
+					budget_refused,
+					capacity_waiting: q.capacity_waiting,
+					now,
+				})
+				.iter()
+				.eq(taken.keys())
+		});
+	if state.stream.is_some()
+		&& all_fresh
+		&& journal_admits
+		&& let Some(first_taken) = first_taken
+	{
+		// Key on the first fresh Task: a resumed correction's Task already
+		// keyed an earlier `Taken`.
+		let taken_key = format!(
+			"taken:{}:{first_taken}",
+			state.stream.as_ref().ok_or(Error::Forbidden)?.subnode,
+		);
 		let (taken_event, _) = state
 			.append(
 				&mut **access.tx,
@@ -1699,11 +1734,7 @@ async fn dispatch_queue_batch_at(
 					tasks: taken,
 					budget_refused,
 				},
-				format!(
-					"taken:{}:{}",
-					state.stream.as_ref().ok_or(Error::Forbidden)?.subnode,
-					spawned[0]
-				),
+				taken_key,
 				None,
 				now,
 			)
@@ -2665,6 +2696,139 @@ async fn settle_circuit_cancelled_items_in_tx(
 	Ok(())
 }
 
+/// Return a failed or cancelled item's bound parent work to its asker and
+/// joins before dropping it. Dropping it alone would leave an outside
+/// Participant that asked for this work waiting forever (#1542 review F2).
+/// Returns whether the bound work was settled this way.
+async fn settle_ended_bound_item_in_tx(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	state: &mut Saved,
+	root_thread_id: Uuid,
+	queue_name: &str,
+	item_id: &str,
+	event: &str,
+) -> Result<bool> {
+	let ended = state.runtime.queues.get(queue_name).and_then(|queue_rt| {
+		let item = queue_rt.state.items.get(item_id)?.clone();
+		let manifest = queue_rt.state.manifest(&item.wave);
+		Some((item, manifest))
+	});
+	let Some((item, manifest)) = ended.filter(|(item, _)| {
+		item.status.is_terminal()
+			&& item.status != QueueItemStatus::Completed
+			&& state.runtime.work.holds_item(&item.entry, item_id)
+	}) else {
+		state.runtime.work.drop_bound_item(item_id);
+		return Ok(false);
+	};
+	let tenant: String = if let Some(stream) = state.stream.as_ref() {
+		stream.tenant.clone()
+	} else if root_thread_id.is_nil() {
+		state.runtime.work.drop_bound_item(item_id);
+		return Ok(false);
+	} else {
+		native::query_scalar(
+			&Query::select()
+				.column(Alias::new("tenant"))
+				.from(Alias::new("threads"))
+				.and_where(Expr::col("id").eq(Expr::value(root_thread_id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut **tx)
+		.await?
+		.ok_or(Error::Forbidden)?
+	};
+	let max_rounds = crate::apps::identity::repositories::execution_settings::topology_max_rounds(
+		&mut **tx, &tenant,
+	)
+	.await?;
+	let content = manifest_content(&manifest)?;
+	let mut settled = state.runtime.work.clone();
+	let pass = settled
+		.settle_queue(&state.document, &item, &content, u64::from(max_rounds))
+		.map_err(|e| Error::Refused(e.into()))?;
+	// The Journal refuses delivery into a stopped queue or to a stopped
+	// Participant, and a notice needs a live seat. A stop must still
+	// succeed, so drop the work as before in those cases.
+	let undeliverable = |id: &String| {
+		!(state.runtime.members.contains_key(id)
+			|| state.runtime.draining_members.contains_key(id)
+			|| state
+				.document
+				.participants
+				.iter()
+				.any(|p| p.id() == id.as_str() && matches!(p, Participant::Node { .. })))
+	};
+	if state.runtime.stopped.is_some()
+		|| pass
+			.notices
+			.iter()
+			.filter_map(|notice| notice.recipient.as_ref())
+			.any(undeliverable)
+		|| (state.stream.is_some()
+			&& (state
+				.state
+				.queues
+				.get(queue_name)
+				.is_some_and(|q| q.state.stopped)
+				|| pass
+					.notices
+					.iter()
+					.filter_map(|notice| notice.recipient.as_ref())
+					.any(|id| state.state.inactive_participants.contains(id))))
+	{
+		state.runtime.work.drop_bound_item(item_id);
+		return Ok(false);
+	}
+	state.runtime.work = settled;
+	state.runtime.work.drop_bound_item(item_id);
+	if state.stream.is_some()
+		&& state.state.work.holds_item(&item.entry, item_id)
+		&& state
+			.state
+			.queues
+			.get(queue_name)
+			.and_then(|q| q.state.items.get(item_id))
+			.is_some_and(|row| row.status.is_terminal())
+	{
+		let _ = state
+			.change(
+				&mut **tx,
+				JournalChange::QueueDelivered {
+					queue: queue_name.to_owned(),
+					item: item_id.to_owned(),
+					content: content.clone(),
+					max_rounds: u64::from(max_rounds),
+				},
+				format!("queue-delivered:{queue_name}:{item_id}"),
+			)
+			.await?;
+	}
+	let q_members = queued_member_ids(&state.runtime);
+	for (index, notice) in pass.notices.into_iter().enumerate() {
+		if notice
+			.recipient
+			.as_deref()
+			.is_some_and(|r| q_members.contains(r))
+		{
+			continue;
+		}
+		if notice.recipient.is_some() || state.runtime.conductor.is_some() {
+			teams::deliver_queue_notice(
+				store,
+				tx,
+				state,
+				root_thread_id,
+				notice,
+				item_notice_key(root_thread_id, queue_name, item_id, event, index),
+			)
+			.await?;
+		}
+	}
+	Ok(true)
+}
+
 /// A missing result is a notice, never a successful piece of work.
 async fn missing_result(
 	store: &Store,
@@ -2751,12 +2915,15 @@ pub(crate) async fn fail_item_in_tx(
 	reason: &str,
 	already_settled_in_state: bool,
 ) -> Result<()> {
-	state.runtime.work.drop_bound_item(item_id);
+	// Bound parent work is settled back to its asker below, after the queue
+	// row is terminal. Paths that stop early still drop it.
 	let (item_task_id, wave_id, waiter_name, is_already_terminal) = {
 		let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) else {
+			state.runtime.work.drop_bound_item(item_id);
 			return Ok(());
 		};
 		let Some(exec) = queue_rt.executions.get_mut(item_id) else {
+			state.runtime.work.drop_bound_item(item_id);
 			return Ok(());
 		};
 		let already = exec.phase == ItemPhase::Completed
@@ -2797,6 +2964,7 @@ pub(crate) async fn fail_item_in_tx(
 		)
 	};
 	if is_already_terminal {
+		state.runtime.work.drop_bound_item(item_id);
 		return Ok(());
 	}
 
@@ -2857,6 +3025,16 @@ pub(crate) async fn fail_item_in_tx(
 	} else {
 		None
 	};
+	let bound_settled = settle_ended_bound_item_in_tx(
+		store,
+		tx,
+		state,
+		root_thread_id,
+		queue_name,
+		item_id,
+		"queue-fail",
+	)
+	.await?;
 
 	if let Some(conductor) = state.runtime.conductor {
 		let key = item_notice_key(root_thread_id, queue_name, item_id, "wq-item-fail", 0);
@@ -2886,7 +3064,10 @@ pub(crate) async fn fail_item_in_tx(
 					.cloned()
 					.unwrap_or_else(|| q.waiter.clone())
 			});
-			deliver_manifest_in(store, tx, state, waiter.as_deref(), manifest).await?;
+			// Settled bound work already carried the manifest to its asker.
+			if !bound_settled {
+				deliver_manifest_in(store, tx, state, waiter.as_deref(), manifest).await?;
+			}
 			if !root_thread_id.is_nil() {
 				store
 					.event(
@@ -2933,12 +3114,15 @@ pub(crate) async fn cancel_item_in_tx(
 	item_id: &str,
 	reason: &str,
 ) -> Result<()> {
-	state.runtime.work.drop_bound_item(item_id);
+	// Bound parent work is settled back to its asker below, after the queue
+	// row is terminal. Paths that stop early still drop it.
 	let (item_task_id, wave_id, prev_status_terminal) = {
 		let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) else {
+			state.runtime.work.drop_bound_item(item_id);
 			return Ok(());
 		};
 		let Some(exec) = queue_rt.executions.get_mut(item_id) else {
+			state.runtime.work.drop_bound_item(item_id);
 			return Ok(());
 		};
 		let was_terminal = exec.phase.is_terminal() && exec.phase != ItemPhase::Cancelled;
@@ -2970,6 +3154,7 @@ pub(crate) async fn cancel_item_in_tx(
 		)
 	};
 	if prev_status_terminal {
+		state.runtime.work.drop_bound_item(item_id);
 		return Ok(());
 	}
 	if let Some(task_id) = item_task_id {
@@ -3013,7 +3198,19 @@ pub(crate) async fn cancel_item_in_tx(
 		}
 		emit_queue_gauges(&queue_rt.state);
 	}
-	if let Some(queue) = state.runtime.queues.get(queue_name)
+	let bound_settled = settle_ended_bound_item_in_tx(
+		store,
+		tx,
+		state,
+		root_thread_id,
+		queue_name,
+		item_id,
+		"queue-stop",
+	)
+	.await?;
+	// Settled bound work already carried the manifest to its asker.
+	if !bound_settled
+		&& let Some(queue) = state.runtime.queues.get(queue_name)
 		&& queue.state.wave_complete(&wave_id)
 	{
 		let waiter = queue
@@ -3745,15 +3942,27 @@ async fn participate_in_item_inner(
 				);
 
 				if let Some((back_q, back_entries)) = back_routes.first() {
+					// Only corrective pieces leave now. Forward pieces of the
+					// same Pass wait for the Goal judgment and Fold.
+					let back_holders: BTreeSet<String> = back_routes
+						.iter()
+						.flat_map(|(_, entries)| entries.iter().cloned())
+						.collect();
+					let mut forward = outside.clone();
+					let corrective = forward.split_holders(&back_holders);
 					exec.pending_cross_queue = Some(PendingCrossQueue {
 						from_queue: queue_name.clone(),
 						target_queue: back_q.clone(),
 						entries: back_entries.clone(),
 						is_back: true,
 						summary: text.to_owned(),
-						work: outside.clone(),
+						work: corrective,
 						source_member: Some(who.to_owned()),
 					});
+					if !forward.is_empty() {
+						exec.held_outside.stage_outputs(forward);
+						exec.last_exit_participant = Some(who.to_owned());
+					}
 				} else if !outside.is_empty() {
 					// Downstream Collector, persistent member, or forward cross-queue pass stays staged
 					// inside `held_outside` until Item Goal Judgment and Fold succeed.
@@ -5104,15 +5313,22 @@ async fn settle_in_tx_inner(
 										}
 									}
 									if let Some((back_q, back_entries)) = back_target {
+										// Forward pieces of the same Pass wait for
+										// the Goal judgment and Fold.
+										let mut forward = outside;
+										let corrective = forward.split_holders(&back_entries);
 										exec.pending_cross_queue = Some(PendingCrossQueue {
 											from_queue: queue_name.clone(),
 											target_queue: back_q,
 											entries: back_entries,
 											is_back: true,
 											summary: completion.text.clone(),
-											work: outside,
+											work: corrective,
 											source_member: Some(participant_name.clone()),
 										});
+										if !forward.is_empty() {
+											exec.held_outside.stage_outputs(forward);
+										}
 									} else if !outside.is_empty() {
 										exec.held_outside.stage_outputs(outside);
 									}
