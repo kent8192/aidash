@@ -331,10 +331,20 @@ pub(crate) async fn recheck_attachment_space(
 	// bytes or Goal evidence read under the current placement and authority.
 	// Forbidden pauses the Run for a resume. A Conflict here would not retry:
 	// the worker classifies it as `ExecutionFailure::Other` and fails the Run.
-	if pod.settings != current.settings
-		|| pod.credential != current.credential
-		|| pod.runtime.execution_fence() != current.runtime.execution_fence()
-	{
+	// Each context issues a new random Runner credential for the same Run and
+	// Scratch Space, so only its presence can be compared, as the file tools'
+	// recheck does.
+	let settings = pod.settings != current.settings;
+	let credential = pod.credential.is_some() != current.credential.is_some();
+	let fence = pod.runtime.execution_fence() != current.runtime.execution_fence();
+	if settings || credential || fence {
+		tracing::debug!(
+			run_id = %run.id,
+			settings,
+			credential,
+			fence,
+			"attachment recheck refused: the Pod context changed"
+		);
 		return Err(aidash_application::Error::Forbidden);
 	}
 	Ok(())
