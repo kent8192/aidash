@@ -1,7 +1,7 @@
 //! Agent lifecycle and inference authority are tested without a database or HTTP.
 use super::*;
 use aidash_application::capabilities::approvals::JudgeRequest;
-use aidash_application::ports::{InferenceProgressSink, ModelProvider};
+use aidash_application::ports::{AdmittedInference, InferenceProgressSink, ModelProvider};
 use aidash_application::recovery::ExecutionFailure;
 use aidash_domain::capabilities::skills::SkillMetadata;
 use aidash_domain::context::recovery::{Attempt, Outcome, Settlement};
@@ -132,6 +132,8 @@ struct State {
 	deny_visibility_resume: bool,
 	permit_completion: bool,
 	provider_status: Option<u16>,
+	admit_wait: Mutex<Option<aidash_application::recovery::DependencyWait>>,
+	fail_usage_dispatch: bool,
 	dependency_status: Option<TaskStatus>,
 	remote_home: bool,
 	child_summary: Mutex<Option<ChildTaskSummary>>,
@@ -728,6 +730,9 @@ impl ExecutionStore for Backend {
 		let _ = run;
 		assert_eq!(token, self.0.token);
 		self.record("usage.dispatch");
+		if self.0.fail_usage_dispatch {
+			return Err(Error::External("usage dispatch failed".into()));
+		}
 		let mut usage = self.0.usage.lock().unwrap();
 		for (_, outcome) in usage
 			.iter_mut()
@@ -1653,8 +1658,33 @@ impl ExecutionVisibility for Backend {
 	}
 }
 
+struct BackendAdmitted<'a>(&'a Backend);
+
+#[async_trait]
+impl AdmittedInference for BackendAdmitted<'_> {
+	async fn infer(
+		self: Box<Self>,
+		request: ModelRequest,
+		progress: &dyn InferenceProgressSink,
+	) -> Result<ModelResponse> {
+		self.0.infer(request, progress).await
+	}
+
+	async fn release(self: Box<Self>) {
+		self.0.record("provider.release");
+	}
+}
+
 #[async_trait]
 impl ModelProvider for Backend {
+	async fn admit(&self) -> Result<Box<dyn AdmittedInference + '_>> {
+		self.record("provider.admit");
+		if let Some(wait) = self.0.admit_wait.lock().unwrap().take() {
+			return Err(Error::Port(Box::new(wait)));
+		}
+		Ok(Box::new(BackendAdmitted(self)))
+	}
+
 	async fn infer(
 		&self,
 		request: ModelRequest,
@@ -1883,6 +1913,8 @@ fn fixture() -> Fixture {
 		deny_visibility_resume: false,
 		permit_completion: true,
 		provider_status: None,
+		admit_wait: Mutex::new(None),
+		fail_usage_dispatch: false,
 		dependency_status: None,
 		remote_home: false,
 		child_summary: Mutex::new(None),
@@ -7983,4 +8015,100 @@ fn only_trusted_consecutive_agent_refusals_cause_a_repeat_pause(mut fixture: Fix
 	observe_tool_result(run, &call, &mut error.clone(), true);
 	assert_eq!(run.control, RunControl::Paused);
 	assert!(run.error.as_deref().unwrap().contains("Repeat Pause"));
+}
+
+fn provider_wait() -> aidash_application::recovery::DependencyWait {
+	let now = chrono::Utc::now();
+	aidash_application::recovery::DependencyWait {
+		service: "Provider".into(),
+		reason: "plan_allowance".into(),
+		asked: None,
+		started_at: now,
+		next_try: now + chrono::Duration::hours(1),
+	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn pre_dispatch_outage_blocks_main_inference_without_recording_usage_or_attempts(
+	mut fixture: Fixture,
+) {
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.scoped = true;
+	*state.admit_wait.lock().unwrap() = Some(provider_wait());
+
+	let err = advance_sources(&mut fixture).await.unwrap_err();
+	assert!(
+		matches!(&err, Error::Port(source) if source.is::<aidash_application::recovery::DependencyWait>()),
+		"{err:?}"
+	);
+	assert!(fixture.backend.0.usage.lock().unwrap().is_empty());
+	assert!(fixture.backend.0.attempts.lock().unwrap().is_empty());
+	let calls = calls(&fixture);
+	assert!(calls.contains(&"provider.admit"), "{calls:?}");
+	assert!(calls.contains(&"reservation.abort"), "{calls:?}");
+	assert!(!calls.contains(&"usage.dispatch"), "{calls:?}");
+	assert!(!calls.contains(&"inference.start"), "{calls:?}");
+	assert!(!calls.contains(&"authority.suspend"), "{calls:?}");
+	assert!(!calls.contains(&"visibility.suspend"), "{calls:?}");
+	assert!(!calls.contains(&"provider.infer"), "{calls:?}");
+	assert!(!calls.contains(&"reservation.settle"), "{calls:?}");
+}
+
+#[rstest]
+#[tokio::test]
+async fn pre_dispatch_outage_blocks_summary_stage_without_compaction_or_usage_dispatch(
+	mut fixture: Fixture,
+) {
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.scoped = true;
+	state.context_policy = Some(recovery_policy(true));
+	*state.summary_text.lock().unwrap() = Some(valid_summary());
+	thinking_with_history(&mut fixture, 40);
+	*fixture.backend.0.admit_wait.lock().unwrap() = Some(provider_wait());
+
+	let err = advance_sources(&mut fixture).await.unwrap_err();
+	assert!(
+		matches!(&err, Error::Port(source) if source.is::<aidash_application::recovery::DependencyWait>()),
+		"{err:?}"
+	);
+	assert!(
+		fixture
+			.backend
+			.0
+			.compaction_attempts
+			.lock()
+			.unwrap()
+			.is_empty()
+	);
+	assert!(fixture.backend.0.usage.lock().unwrap().is_empty());
+	assert!(fixture.backend.0.attempts.lock().unwrap().is_empty());
+	let calls = calls(&fixture);
+	assert!(calls.contains(&"provider.admit"), "{calls:?}");
+	assert!(!calls.contains(&"compaction.begin"), "{calls:?}");
+	assert!(!calls.contains(&"usage.dispatch"), "{calls:?}");
+	assert!(!calls.contains(&"reservation.admit"), "{calls:?}");
+	assert!(!calls.contains(&"summarizer.infer"), "{calls:?}");
+}
+
+#[rstest]
+#[tokio::test]
+async fn pre_dispatch_persistence_failure_releases_admission_permit_and_aborts_reservation(
+	mut fixture: Fixture,
+) {
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.scoped = true;
+	state.fail_usage_dispatch = true;
+
+	let err = advance_sources(&mut fixture).await.unwrap_err();
+	assert!(matches!(err, Error::External(_)), "{err:?}");
+	let calls = calls(&fixture);
+	assert!(calls.contains(&"provider.admit"), "{calls:?}");
+	assert!(calls.contains(&"usage.dispatch"), "{calls:?}");
+	assert!(calls.contains(&"provider.release"), "{calls:?}");
+	assert!(calls.contains(&"reservation.abort"), "{calls:?}");
+	assert!(!calls.contains(&"inference.start"), "{calls:?}");
+	assert!(!calls.contains(&"provider.infer"), "{calls:?}");
 }

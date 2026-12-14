@@ -49,6 +49,8 @@ impl Executor<'_> {
 			Some(guard) => guard.admit_inference(attempt, &request).await?,
 			None => None,
 		};
+		let (admitted, reservation) =
+			admit_with_reservation(provider.as_ref(), reservation).await?;
 		let dispatched = store
 			.record_usage_dispatch(
 				run,
@@ -79,15 +81,19 @@ impl Executor<'_> {
 			)
 			.await;
 		if let Err(error) = dispatched {
-			if let Some(reservation) = reservation {
-				reservation.abort().await?;
-			}
+			release_pre_dispatch(admitted, reservation).await?;
 			return Err(error);
 		}
-		if let Some(guard) = guard {
-			guard.suspend().await?;
+		if let Some(guard) = guard
+			&& let Err(error) = guard.suspend().await
+		{
+			release_pre_dispatch(admitted, reservation).await?;
+			return Err(error);
 		}
-		visibility.suspend().await?;
+		if let Err(error) = visibility.suspend().await {
+			release_pre_dispatch(admitted, reservation).await?;
+			return Err(error);
+		}
 		let recheck = async {
 			match guard {
 				Some(guard) => wait_for_inference_refusal(guard).await,
@@ -100,7 +106,7 @@ impl Executor<'_> {
 				interrupted.and(Err(Error::TransactionPending))
 			}
 			error = recheck => Err(error),
-			result = provider.infer(request, &aidash_application::ports::NoProgress) => result,
+			result = admitted.infer(request, &aidash_application::ports::NoProgress) => result,
 		};
 		if let Some(guard) = guard {
 			let suspended = guard.suspend().await;

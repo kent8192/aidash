@@ -15,6 +15,7 @@ use reinhardt::query::{
 use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
+use uuid::Uuid;
 
 /// How the fake provider answers the next completion.
 #[derive(Clone, Copy, Debug)]
@@ -734,5 +735,199 @@ async fn provider_credential_calls_follow_the_tenants_data_protection_level(
 		assert!(unrestricted.get(field).is_none(), "{unrestricted}");
 	}
 	assert_eq!(server.calls_to("/v1/endpoints/zdr").count(), discoveries);
+	common::cleanup(f, &url, &schema).await;
+}
+
+/// When a shared Provider Outage is already open, another Run hitting that
+/// outage during Main inference must enter Outage Wait locally without writing
+/// `inference_usage`, `inference_attempts`, or `inference.started` /
+/// `inference.interrupted` events. Once the outage recovers, both Runs complete
+/// normally (#1707).
+#[rstest::rstest]
+#[tokio::test]
+async fn open_provider_outage_skips_usage_and_attempts_during_main_inference(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let answer = Arc::new(Mutex::new(Answer::Limited));
+	let provider = provider(answer.clone()).await;
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application.clone();
+	let (_, token, _) = common::bootstrap(&f, &app, &provider.url()).await;
+	let worker = Harness {
+		federation: f.for_workers().await.unwrap(),
+	};
+
+	// Start Run A and let it open the shared Provider outage via a real probe.
+	let (status, created_a) = common::post(
+		&app,
+		&token,
+		"/api/threads",
+		json!({
+			"title":"Outage opener","request":"Reply","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"
+		}),
+	)
+	.await;
+	assert_eq!(status, 200, "{created_a}");
+	let thread_a = Uuid::parse_str(created_a["id"].as_str().unwrap()).unwrap();
+	let run_a_id = f
+		.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|r| r.thread_id == thread_a)
+		.unwrap()
+		.id;
+	for _ in 0..5 {
+		if provider.calls_to("/v1/chat/completions").count() >= 1 {
+			break;
+		}
+		Box::pin(worker.worker_once()).await.unwrap();
+	}
+	assert_eq!(provider.calls_to("/v1/chat/completions").count(), 1);
+	let mut run_a = f.store.run(&TEST_FIXTURE, run_a_id).await.unwrap();
+	assert!(
+		matches!(&run_a.state, RunState::Waiting(w) if matches!(w.as_ref(), WaitingState::Outage { service, .. } if service == "Provider")),
+		"{run_a:?}"
+	);
+
+	// Start Run B while the shared Provider outage is already open.
+	let (status, created_b) = common::post(
+		&app,
+		&token,
+		"/api/threads",
+		json!({
+			"title":"Outage waiter","request":"Reply","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"
+		}),
+	)
+	.await;
+	assert_eq!(status, 200, "{created_b}");
+	let thread_b = Uuid::parse_str(created_b["id"].as_str().unwrap()).unwrap();
+	let run_b_id = f
+		.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|r| r.thread_id == thread_b)
+		.unwrap()
+		.id;
+
+	for _ in 0..5 {
+		let current = f.store.run(&TEST_FIXTURE, run_b_id).await.unwrap();
+		if matches!(&current.state, RunState::Waiting(_)) {
+			break;
+		}
+		Box::pin(worker.worker_once()).await.unwrap();
+	}
+	let run_b = f.store.run(&TEST_FIXTURE, run_b_id).await.unwrap();
+	assert!(
+		matches!(&run_b.state, RunState::Waiting(w) if matches!(w.as_ref(), WaitingState::Outage { service, .. } if service == "Provider")),
+		"{run_b:?}"
+	);
+	assert_eq!(
+		provider.calls_to("/v1/chat/completions").count(),
+		1,
+		"blocked Run B must not send any provider HTTP request"
+	);
+
+	// Assert: 0 inference_usage rows, 0 inference_attempts rows, 0 inference.* events for Run B.
+	let usage_count: i64 =
+		sqlx::query_scalar("SELECT COUNT(*) FROM inference_usage WHERE run_id = $1")
+			.bind(run_b_id)
+			.fetch_one(f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert_eq!(
+		usage_count, 0,
+		"blocked Run B must record 0 inference_usage rows"
+	);
+
+	let attempt_count: i64 =
+		sqlx::query_scalar("SELECT COUNT(*) FROM inference_attempts WHERE run_id = $1")
+			.bind(run_b_id)
+			.fetch_one(f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert_eq!(
+		attempt_count, 0,
+		"blocked Run B must record 0 inference_attempts rows"
+	);
+
+	let events = f
+		.store
+		.events(&TEST_FIXTURE, 0, None, 10_000)
+		.await
+		.unwrap();
+	let inference_events: Vec<_> = events
+		.iter()
+		.filter(|e| {
+			e.data["run_id"] == json!(run_b_id.to_string())
+				&& matches!(
+					e.kind.as_str(),
+					"inference.started" | "inference.interrupted"
+				)
+		})
+		.map(|e| e.kind.clone())
+		.collect();
+	assert!(
+		inference_events.is_empty(),
+		"blocked Run B must record 0 inference.* events, got {inference_events:?}"
+	);
+
+	// Now recover the outage: provider answers 200, advance representative Run A.
+	*answer.lock().unwrap() = Answer::Complete;
+	common::advance_provider_retry(&f.store, &mut run_a, false).await;
+	// Drive workers until both Runs complete (Run A confirms recovery, releasing Run B).
+	for _ in 0..15 {
+		let a = f.store.run(&TEST_FIXTURE, run_a_id).await.unwrap();
+		let mut b = f.store.run(&TEST_FIXTURE, run_b_id).await.unwrap();
+		if a.phase() == RunPhase::Completed && b.phase() == RunPhase::Completed {
+			break;
+		}
+		if let RunState::Waiting(wait) = &mut b.state
+			&& let WaitingState::Outage { wake_at, .. } = wait.as_mut()
+		{
+			*wake_at = chrono::Utc::now();
+			let pending = b
+				.worker_snapshot("execution.outage_waiting")
+				.unwrap()
+				.pending;
+			sqlx::query(
+				"UPDATE task_executions SET pending = $1 \
+				 WHERE id = $2 AND set_config('aidash.input_ledger_worker','true',true)='true'",
+			)
+			.bind(pending)
+			.bind(run_b_id)
+			.execute(f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+		}
+		Box::pin(worker.worker_once()).await.unwrap();
+	}
+	let run_a_done = f.store.run(&TEST_FIXTURE, run_a_id).await.unwrap();
+	let run_b_done = f.store.run(&TEST_FIXTURE, run_b_id).await.unwrap();
+	assert_eq!(run_a_done.phase(), RunPhase::Completed, "{run_a_done:?}");
+	assert_eq!(run_b_done.phase(), RunPhase::Completed, "{run_b_done:?}");
+
+	let usage_b_after: i64 = sqlx::query_scalar(
+		"SELECT COUNT(*) FROM inference_usage WHERE run_id = $1 AND outcome = 'completed'",
+	)
+	.bind(run_b_id)
+	.fetch_one(f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(usage_b_after, 1);
+
+	let attempt_b_after: i64 =
+		sqlx::query_scalar("SELECT COUNT(*) FROM inference_attempts WHERE run_id = $1")
+			.bind(run_b_id)
+			.fetch_one(f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert_eq!(attempt_b_after, 1);
+
 	common::cleanup(f, &url, &schema).await;
 }

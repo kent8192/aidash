@@ -107,6 +107,39 @@ mod context_sources;
 mod handover;
 use context_sources::{collect_data_phase, read_planned_source};
 
+/// Acquire the provider's pre-dispatch admission permit, aborting any held
+/// inference reservation if admission rejects (e.g. an open shared outage).
+async fn admit_with_reservation<'a>(
+	provider: &'a dyn aidash_application::ports::ModelProvider,
+	reservation: Option<Box<dyn InferenceReservation>>,
+) -> Result<(
+	Box<dyn aidash_application::ports::AdmittedInference + 'a>,
+	Option<Box<dyn InferenceReservation>>,
+)> {
+	match provider.admit().await {
+		Ok(admitted) => Ok((admitted, reservation)),
+		Err(error) => {
+			if let Some(reservation) = reservation {
+				reservation.abort().await?;
+			}
+			Err(error)
+		}
+	}
+}
+
+/// Release a pre-dispatch provider admission permit and abort any held
+/// inference reservation when preparation fails before provider I/O.
+async fn release_pre_dispatch(
+	admitted: Box<dyn aidash_application::ports::AdmittedInference + '_>,
+	reservation: Option<Box<dyn InferenceReservation>>,
+) -> Result<()> {
+	admitted.release().await;
+	if let Some(reservation) = reservation {
+		reservation.abort().await?;
+	}
+	Ok(())
+}
+
 pub struct Executor<'a> {
 	environment: &'a dyn ExecutionEnvironment,
 }
@@ -1119,10 +1152,15 @@ impl<'a> Executor<'a> {
 			observed_input_seq: run.observed_input_seq,
 			before_tokens: plan.before_tokens as u64,
 		};
+		// Check pre-dispatch provider admission before creating a compaction attempt
+		// or recording dispatch state, so an open shared outage neither burns
+		// the Summary Stage allowance nor persists undispatched records (#1707).
+		let admitted = provider.admit().await?;
 		if let Err(error) = store
 			.begin_compaction(run, token, &attempt, summary.call_budget)
 			.await
 		{
+			admitted.release().await;
 			if matches!(error, Error::Context(_)) {
 				record_stage("summary", "unavailable");
 			}
@@ -1153,8 +1191,14 @@ impl<'a> Executor<'a> {
 		match summary_dependencies_current(self.environment, guard, home, run, &dependencies).await
 		{
 			Ok(true) => {}
-			Ok(false) => return unauthorized(run, Error::Forbidden).await,
-			Err(error) => return unauthorized(run, error).await,
+			Ok(false) => {
+				admitted.release().await;
+				return unauthorized(run, Error::Forbidden).await;
+			}
+			Err(error) => {
+				admitted.release().await;
+				return unauthorized(run, error).await;
+			}
 		}
 		let reservation = match guard {
 			Some(guard) => match guard
@@ -1166,6 +1210,7 @@ impl<'a> Executor<'a> {
 			{
 				Ok(reservation) => reservation,
 				Err(error) => {
+					admitted.release().await;
 					let outcome = if matches!(error, Error::Forbidden | Error::Unauthorized) {
 						Outcome::Unauthorized
 					} else {
@@ -1187,20 +1232,44 @@ impl<'a> Executor<'a> {
 		let current =
 			summary_dependencies_current(self.environment, guard, home, run, &dependencies).await;
 		if !matches!(current, Ok(true)) {
-			let blocked = unauthorized(run, current.err().unwrap_or(Error::Forbidden)).await;
-			if let Some(reservation) = reservation {
-				reservation.abort().await?;
-			}
-			return blocked;
+			release_pre_dispatch(admitted, reservation).await?;
+			return unauthorized(run, current.err().unwrap_or(Error::Forbidden)).await;
 		}
 		// Release the authority transaction and pause visibility checks during provider I/O.
-		if let Some(guard) = guard {
-			guard.suspend().await?;
+		let suspended_guard = async {
+			if let Some(guard) = guard {
+				guard.suspend().await?;
+			}
+			Ok(())
 		}
-		visibility.suspend().await?;
+		.await;
+		if let Err(error) = suspended_guard {
+			release_pre_dispatch(admitted, reservation).await?;
+			let _ = store
+				.settle_compaction(
+					run,
+					token,
+					attempt.id,
+					&settlement(Outcome::Unavailable, None, None),
+				)
+				.await;
+			return Err(error);
+		}
+		if let Err(error) = visibility.suspend().await {
+			release_pre_dispatch(admitted, reservation).await?;
+			let _ = store
+				.settle_compaction(
+					run,
+					token,
+					attempt.id,
+					&settlement(Outcome::Unavailable, None, None),
+				)
+				.await;
+			return Err(error);
+		}
 		// The compaction journal tracks adoption, while this Usage Record tracks
 		// the physical provider call even when its result is never adopted.
-		store
+		if let Err(error) = store
 			.record_usage_dispatch(
 				run,
 				token,
@@ -1230,7 +1299,21 @@ impl<'a> Executor<'a> {
 					cache_identity: request.cache_identity(),
 				},
 			)
-			.await?;
+			.await
+		{
+			let resumed = visibility.resume().await;
+			release_pre_dispatch(admitted, reservation).await?;
+			let _ = store
+				.settle_compaction(
+					run,
+					token,
+					attempt.id,
+					&settlement(Outcome::Unavailable, None, None),
+				)
+				.await;
+			resumed?;
+			return Err(error);
+		}
 		// Only cancellation interrupts a summary: no input sequence is newer
 		// than `i64::MAX`, and new input does not change the summarized range.
 		let result = tokio::select! {
@@ -1239,7 +1322,7 @@ impl<'a> Executor<'a> {
 				Ok(_) => Err(Error::Conflict("run cancelled during context summary".into())),
 				Err(error) => Err(error),
 			},
-			result = provider.infer(request, &aidash_application::ports::NoProgress) => result,
+			result = admitted.infer(request, &aidash_application::ports::NoProgress) => result,
 		};
 		// Persist provider facts before resuming authorization or validating the
 		// summary. Refusal, truncation and post-I/O revocation still incur work.
@@ -2484,7 +2567,11 @@ impl<'a> Executor<'a> {
 				} else {
 					None
 				};
-				store
+				// Admit on the provider gate before persisting usage dispatch or
+				// starting an inference attempt, so an open outage persists zero
+				// rows or events (#1707).
+				let (admitted, reservation) = admit_with_reservation(model.as_ref(), reservation).await?;
+				if let Err(error) = store
 					.record_usage_dispatch(
 						run,
 						token,
@@ -2508,18 +2595,30 @@ impl<'a> Executor<'a> {
 							cache_identity: request.cache_identity(),
 						},
 					)
-					.await?;
+					.await
+				{
+					release_pre_dispatch(admitted, reservation).await?;
+					return Err(error);
+				}
 				// Race only inference, not replay-unsafe tools or durable transitions.
 				// Release the authority transaction and pause visibility checks during inference.
 				// Recheck the Visibility Epoch and authority before accepting output.
-				if let Some(guard) = guard {
-					guard.suspend().await?;
+				if let Some(guard) = guard
+					&& let Err(error) = guard.suspend().await
+				{
+					release_pre_dispatch(admitted, reservation).await?;
+					return Err(error);
 				}
-				visibility.suspend().await?;
+				if let Err(error) = visibility.suspend().await {
+					release_pre_dispatch(admitted, reservation).await?;
+					return Err(error);
+				}
 				// Recording the attempt locks the Run row, which the authority scope
 				// can hold until it is suspended.
 				if let Err(error) = store.start_inference(run, token, attempt).await {
-					visibility.resume().await?;
+					let resumed = visibility.resume().await;
+					release_pre_dispatch(admitted, reservation).await?;
+					resumed?;
 					return Err(error);
 				}
 				let started = tokio::time::Instant::now();
@@ -2533,7 +2632,7 @@ impl<'a> Executor<'a> {
 				let withhold_progress = context.execution_summary.is_some();
 				let provider = async {
 					let infer = async {
-						let result = model.infer(request, &progress).await;
+						let result = admitted.infer(request, &progress).await;
 						progress.finish();
 						result
 					};

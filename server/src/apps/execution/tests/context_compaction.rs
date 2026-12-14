@@ -46,6 +46,8 @@ enum Reply {
 	Message { message: Value, prompt_tokens: u64 },
 	/// A non-2xx answer, such as a context-length rejection.
 	Status { status: u16, body: Value },
+	/// A 429 rate-limit response with a long `Retry-After` header.
+	Limited,
 	/// A complete 200 body, such as a truncated completion.
 	Raw(Value),
 }
@@ -106,6 +108,11 @@ impl LongRun {
 					}) => completion(message, prompt_tokens),
 					Some(Reply::Status { status, body }) => {
 						MockResponse::json(body).with_status(status)
+					}
+					Some(Reply::Limited) => {
+						MockResponse::json(json!({"error":{"message":"rate limited"}}))
+							.with_status(429)
+							.with_header("retry-after", "600")
 					}
 					Some(Reply::Raw(body)) => MockResponse::json(body),
 					None => completion(json!({"role":"assistant","content":"Done"}), 1),

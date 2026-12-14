@@ -91,12 +91,49 @@ impl InferenceProgressSink for NoProgress {
 	fn offer(&self, _: aidash_domain::provider::progress::InferenceProgress) {}
 }
 
+/// Pre-dispatch admission permit returned by [`ModelProvider::admit`].
+/// Holds any dependency-outage lease acquired before durable dispatch state is
+/// written; callers that abort before [`Self::infer`] must invoke
+/// [`Self::release`].
+#[async_trait]
+pub trait AdmittedInference: Send {
+	async fn infer(
+		self: Box<Self>,
+		request: aidash_domain::provider::ModelRequest,
+		progress: &dyn InferenceProgressSink,
+	) -> Result<aidash_domain::provider::ModelResponse>;
+
+	/// Release any held pre-dispatch admission lease when the caller aborts
+	/// before calling [`Self::infer`].
+	async fn release(self: Box<Self>) {}
+}
+
+struct DirectInference<'a, P: ?Sized>(&'a P);
+
+#[async_trait]
+impl<P: ModelProvider + ?Sized> AdmittedInference for DirectInference<'_, P> {
+	async fn infer(
+		self: Box<Self>,
+		request: aidash_domain::provider::ModelRequest,
+		progress: &dyn InferenceProgressSink,
+	) -> Result<aidash_domain::provider::ModelResponse> {
+		self.0.infer(request, progress).await
+	}
+}
+
 /// One inference includes validation and the complete response body deadline.
 /// Streaming adapters assemble and validate the complete response themselves and
 /// offer only display data to `progress`; partial output never leaves the adapter
 /// as a `ModelResponse`.
 #[async_trait]
 pub trait ModelProvider: Send + Sync {
+	/// Acquire any pre-dispatch admission permit (such as a shared dependency
+	/// outage gate lease) before recording durable dispatch state or contacting
+	/// the provider.
+	async fn admit(&self) -> Result<Box<dyn AdmittedInference + '_>> {
+		Ok(Box::new(DirectInference(self)))
+	}
+
 	async fn infer(
 		&self,
 		request: aidash_domain::provider::ModelRequest,

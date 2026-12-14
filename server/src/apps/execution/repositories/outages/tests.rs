@@ -263,3 +263,60 @@ async fn an_idle_confirmation_slot_and_a_prevented_retry_do_not_stall_the_next_g
 		.unwrap();
 	assert!(waiting.admit(timeout).await.is_ok());
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn admit_returns_due_for_representative_and_caps_non_representative_at_30s(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	database.tenant("acme").await;
+	let pool = database.pool().await;
+	let representative = Gate::new(
+		&pool,
+		"acme",
+		"Provider",
+		&["connection-due"],
+		Uuid::new_v4(),
+	);
+	let member = Gate::new(
+		&pool,
+		"acme",
+		"Provider",
+		&["connection-due"],
+		Uuid::new_v4(),
+	);
+	let timeout = Duration::seconds(10);
+	let ticket = representative.admit(timeout).await.unwrap();
+	let rep_wait = representative
+		.failed(ticket, "plan_allowance", Duration::hours(1))
+		.await
+		.unwrap()
+		.unwrap();
+	let saved_due = representative
+		.change(|state| state.open.as_ref().unwrap().due)
+		.await
+		.unwrap();
+	assert_eq!(rep_wait.next_try, saved_due);
+	assert!(saved_due > Utc::now() + Duration::minutes(30));
+
+	// Representative calling admit before `due` must receive the full `due`
+	// timestamp instead of a 30-second cap.
+	let rep_err = representative.admit(timeout).await.err().unwrap();
+	let aidash_application::Error::Port(source) = rep_err else {
+		panic!("expected DependencyWait");
+	};
+	let rep_admit_wait = source.downcast_ref::<DependencyWait>().unwrap();
+	assert_eq!(rep_admit_wait.next_try, saved_due);
+
+	// Non-representative member preserves the 30-second polling cap (#1709).
+	let before_member = Utc::now();
+	let member_err = member.admit(timeout).await.err().unwrap();
+	let after_member = Utc::now();
+	let aidash_application::Error::Port(source) = member_err else {
+		panic!("expected DependencyWait");
+	};
+	let member_wait = source.downcast_ref::<DependencyWait>().unwrap();
+	assert!(member_wait.next_try <= after_member + Duration::seconds(30));
+	assert!(member_wait.next_try >= before_member + Duration::seconds(29));
+}

@@ -667,6 +667,8 @@ impl Executor<'_> {
 		let provider = self.environment.provider(model.clone())?;
 		let attempt = InferenceAttemptId::new();
 		let reservation = call.guard.admit_inference(attempt.0, &request).await?;
+		let (admitted, reservation) =
+			admit_with_reservation(provider.as_ref(), reservation).await?;
 		let dispatched = store
 			.record_usage_dispatch(
 				run,
@@ -692,9 +694,7 @@ impl Executor<'_> {
 			)
 			.await;
 		if let Err(error) = dispatched {
-			if let Some(reservation) = reservation {
-				reservation.abort().await?;
-			}
+			release_pre_dispatch(admitted, reservation).await?;
 			return Err(error);
 		}
 		let preparing = async {
@@ -704,6 +704,7 @@ impl Executor<'_> {
 		}
 		.await;
 		if let Err(error) = preparing {
+			admitted.release().await;
 			store
 				.complete_model_call(
 					run,
@@ -722,7 +723,7 @@ impl Executor<'_> {
 		let progress =
 			progress::ProgressBuffer::withholding_text(tokio::time::Instant::now(), true);
 		let result = tokio::select! {
-			result = provider.infer(request, &progress) => result,
+			result = admitted.infer(request, &progress) => result,
 			_ = self.environment.wait_for_inference_interruption(run.id, i64::MAX) => Err(Error::Invalid("MCP_SAMPLING_CANCELLED".into())),
 			error = wait_for_inference_refusal(call.guard) => Err(error),
 		};

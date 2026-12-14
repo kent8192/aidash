@@ -131,6 +131,7 @@ pub(super) struct Ticket {
 	lease: Option<Uuid>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Gate {
 	pool: crate::database::native::Pool,
 	tenant: String,
@@ -262,7 +263,11 @@ impl Gate {
 						return Err(self.wait(
 							&open.reason,
 							since,
-							eligible.min(now + Duration::seconds(30)),
+							if open.representative == self.run {
+								eligible
+							} else {
+								eligible.min(now + Duration::seconds(30))
+							},
 							open.asked.as_deref(),
 						));
 					}
@@ -710,7 +715,7 @@ impl Gate {
 	}
 }
 
-use aidash_application::ports::{InferenceProgressSink, ModelProvider};
+use aidash_application::ports::{AdmittedInference, InferenceProgressSink, ModelProvider};
 use aidash_domain::{
 	model::ModelConfig,
 	provider::{ModelRequest, ModelResponse},
@@ -723,6 +728,100 @@ pub(crate) struct RunProvider {
 	pub tenant: String,
 	pub config: ModelConfig,
 	pub inner: Arc<dyn ModelProvider>,
+}
+
+/// Releases an unconsumed gate lease if the admitted call is dropped (for
+/// example, via cancellation or an early error before `release`).
+struct TicketGuard {
+	gate: Gate,
+	ticket: Option<Ticket>,
+}
+
+impl TicketGuard {
+	fn take(&mut self) -> Ticket {
+		self.ticket.take().expect("gate ticket already settled")
+	}
+}
+
+impl Drop for TicketGuard {
+	fn drop(&mut self) {
+		let Some(ticket) = self.ticket.take() else {
+			return;
+		};
+		if ticket.lease.is_some()
+			&& let Ok(handle) = tokio::runtime::Handle::try_current()
+		{
+			let gate = self.gate.clone();
+			handle.spawn(async move {
+				gate.yield_retry(ticket).await;
+			});
+		}
+	}
+}
+
+struct AdmittedRunInference<'a> {
+	guard: TicketGuard,
+	inner: Option<Box<dyn AdmittedInference + 'a>>,
+}
+
+#[async_trait::async_trait]
+impl AdmittedInference for AdmittedRunInference<'_> {
+	async fn infer(
+		mut self: Box<Self>,
+		request: ModelRequest,
+		progress: &dyn InferenceProgressSink,
+	) -> aidash_application::Result<ModelResponse> {
+		use aidash_application::Error;
+		let inner = self
+			.inner
+			.take()
+			.expect("admitted inference already consumed");
+		let result = inner.infer(request, progress).await;
+		let ticket = self.guard.take();
+		let gate = &self.guard.gate;
+		let failure = match &result {
+			Err(Error::Plan(aidash_domain::plan_connections::Failure::UsageLimit)) => {
+				Some(("plan_allowance", Duration::hours(1)))
+			}
+			Err(Error::ProviderRejected { status: 429, .. }) => {
+				Some(("rate_limit", Duration::zero()))
+			}
+			Err(Error::ProviderRejected {
+				status: 502..=504, ..
+			}) => Some(("unavailable", Duration::zero())),
+			Err(Error::Port(source)) => source
+				.downcast_ref::<aidash_application::recovery::ProviderBackoff>()
+				.map(|backoff| {
+					(
+						if backoff.status == 429 {
+							"rate_limit"
+						} else {
+							"unavailable"
+						},
+						backoff.minimum,
+					)
+				}),
+			_ => None,
+		};
+		if let Some((reason, minimum)) = failure {
+			if let Some(wait) = gate.failed(ticket, reason, minimum).await? {
+				return Err(Error::Port(Box::new(wait)));
+			}
+		} else if result.is_ok() {
+			gate.answered(ticket).await;
+		} else {
+			gate.yield_retry(ticket).await;
+		}
+		result
+	}
+
+	async fn release(mut self: Box<Self>) {
+		if let Some(inner) = self.inner.take() {
+			inner.release().await;
+		}
+		let ticket = self.guard.take();
+		self.guard.gate.yield_retry(ticket).await;
+	}
 }
 
 impl RunProvider {
@@ -778,50 +877,27 @@ impl RunProvider {
 
 #[async_trait::async_trait]
 impl ModelProvider for RunProvider {
+	async fn admit(&self) -> aidash_application::Result<Box<dyn AdmittedInference + '_>> {
+		let gate = self.gate().await?;
+		let deadline = Duration::seconds(self.config.request_timeout()?.as_secs() as i64);
+		let ticket = gate.admit(deadline).await?;
+		let guard = TicketGuard {
+			gate,
+			ticket: Some(ticket),
+		};
+		let inner = self.inner.admit().await?;
+		Ok(Box::new(AdmittedRunInference {
+			guard,
+			inner: Some(inner),
+		}))
+	}
+
 	async fn infer(
 		&self,
 		request: ModelRequest,
 		progress: &dyn InferenceProgressSink,
 	) -> aidash_application::Result<ModelResponse> {
-		use aidash_application::Error;
-		let gate = self.gate().await?;
-		let deadline = Duration::seconds(self.config.request_timeout()?.as_secs() as i64);
-		let ticket = gate.admit(deadline).await?;
-		let result = self.inner.infer(request, progress).await;
-		let failure = match &result {
-			Err(Error::Plan(aidash_domain::plan_connections::Failure::UsageLimit)) => {
-				Some(("plan_allowance", Duration::hours(1)))
-			}
-			Err(Error::ProviderRejected { status: 429, .. }) => {
-				Some(("rate_limit", Duration::zero()))
-			}
-			Err(Error::ProviderRejected {
-				status: 502..=504, ..
-			}) => Some(("unavailable", Duration::zero())),
-			Err(Error::Port(source)) => source
-				.downcast_ref::<aidash_application::recovery::ProviderBackoff>()
-				.map(|backoff| {
-					(
-						if backoff.status == 429 {
-							"rate_limit"
-						} else {
-							"unavailable"
-						},
-						backoff.minimum,
-					)
-				}),
-			_ => None,
-		};
-		if let Some((reason, minimum)) = failure {
-			if let Some(wait) = gate.failed(ticket, reason, minimum).await? {
-				return Err(Error::Port(Box::new(wait)));
-			}
-		} else if result.is_ok() {
-			gate.answered(ticket).await;
-		} else {
-			gate.yield_retry(ticket).await;
-		}
-		result
+		self.admit().await?.infer(request, progress).await
 	}
 }
 

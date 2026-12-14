@@ -280,3 +280,259 @@ async fn searching_the_journal_and_reading_distinct_pages_does_not_request_a_sum
 	assert!(!done.context.offload_reads.summary_pending);
 	l.close().await;
 }
+
+/// An open shared Provider Outage during the Summary Stage must park the Run
+/// in Outage Wait locally without recording `inference_usage`,
+/// `inference_attempts`, `inference.*` events, or `provider_dispatched = true`,
+/// and without consuming the 8-call Summary Allowance across repeated wakes.
+/// Once the outage recovers, the Summary Stage proceeds and completes (#1707).
+#[rstest::rstest]
+#[tokio::test]
+async fn open_provider_outage_does_not_record_dispatch_or_consume_summary_allowance(
+	#[future(awt)]
+	#[from(common::runtime)]
+	runtime: RuntimeFixture,
+) {
+	use aidash_server::domain::{RunState, WaitingState};
+
+	let l = LongRun::new(runtime, json!({})).await;
+	let run_b = l.delegate().await;
+	// Queue 2 large assistant turns (~22 KB each): turn 2 still fits under the
+	// ~33.6k compaction threshold, and after turn 2's tool result the next
+	// `Thinking` step enters the Summary Stage to fold turn 1.
+	for n in 0..2 {
+		let text = format!("reasoning{n} ").repeat(2000);
+		l.call(
+			&format!("call-{n}"),
+			"plugin_0",
+			json!({"n":n}),
+			Some(&text),
+		);
+		l.tool_result(json!({"n":n}));
+	}
+	let _ = Box::pin(l.step_until(run_b.id, 12, |run| {
+		matches!(run.state, RunState::Thinking(_))
+			&& run
+				.context
+				.history
+				.iter()
+				.filter(|entry| matches!(entry.event, ContextEvent::Tool { .. }))
+				.count() == 2
+	}))
+	.await;
+	assert!(l.summary_calls().is_empty());
+	let usage_before = l.usage(run_b.id).await.len();
+	let attempts_before: i64 =
+		sqlx::query_scalar("SELECT COUNT(*) FROM inference_attempts WHERE run_id = $1")
+			.bind(run_b.id)
+			.fetch_one(l.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	let inf_events_before = l
+		.events(run_b.id)
+		.await
+		.into_iter()
+		.filter(|kind| matches!(kind.as_str(), "inference.started" | "inference.interrupted"))
+		.count();
+
+	let (status, paused) = common::post(
+		&l.app,
+		&l.token,
+		&format!("/api/executions/{}/control", run_b.id),
+		json!({"action":"pause"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{paused}");
+
+	// Open a shared Provider Outage on the same `small` model via a second Run A.
+	l.replies.lock().unwrap().push_back(Reply::Limited);
+	let (status, created_a) = common::post(
+		&l.app,
+		&l.token,
+		"/api/threads",
+		json!({
+			"title":"Summary outage opener",
+			"request":"Reply",
+			"target":{"id":"research","version":AGENT_VERSION},
+			"target_kind":"agent"
+		}),
+	)
+	.await;
+	assert_eq!(status, 200, "{created_a}");
+	let thread_a = Uuid::parse_str(created_a["id"].as_str().unwrap()).unwrap();
+	let run_a_id =
+		l.f.store
+			.runs(&TEST_FIXTURE)
+			.await
+			.unwrap()
+			.into_iter()
+			.find(|r| r.thread_id == thread_a)
+			.unwrap()
+			.id;
+	let worker = Harness {
+		federation: l.f.clone(),
+	};
+	for _ in 0..5 {
+		let a = l.run(run_a_id).await;
+		if matches!(&a.state, RunState::Waiting(_)) {
+			break;
+		}
+		Box::pin(worker.worker_once()).await.unwrap();
+	}
+	let mut run_a = l.run(run_a_id).await;
+	assert!(
+		matches!(&run_a.state, RunState::Waiting(w) if matches!(w.as_ref(), WaitingState::Outage { service, .. } if service == "Provider")),
+		"{run_a:?}"
+	);
+
+	let (status, resumed) = common::post(
+		&l.app,
+		&l.token,
+		&format!("/api/executions/{}/control", run_b.id),
+		json!({"action":"resume"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{resumed}");
+
+	// Step Run B into Summary Stage 9 times (more than the 8-call default
+	// Summary Allowance) while the shared outage is open.
+	for wake in 0..9 {
+		if wake > 0 {
+			let mut b = l.run(run_b.id).await;
+			let RunState::Waiting(wait) = &mut b.state else {
+				panic!("wake {wake}: expected Outage Wait before waking, got {b:?}");
+			};
+			let WaitingState::Outage { wake_at, .. } = wait.as_mut() else {
+				panic!("wake {wake}: expected Outage Wait, got {wait:?}");
+			};
+			*wake_at = chrono::Utc::now();
+			let pending = b
+				.worker_snapshot("execution.outage_waiting")
+				.unwrap()
+				.pending;
+			sqlx::query(
+				"UPDATE task_executions SET pending = $1 \
+				 WHERE id = $2 AND set_config('aidash.input_ledger_worker','true',true)='true'",
+			)
+			.bind(pending)
+			.bind(run_b.id)
+			.execute(l.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+		}
+		for _ in 0..3 {
+			Box::pin(worker.worker_once()).await.unwrap();
+			if matches!(&l.run(run_b.id).await.state, RunState::Waiting(_)) {
+				break;
+			}
+		}
+		let current = l.run(run_b.id).await;
+		assert!(
+			matches!(&current.state, RunState::Waiting(w) if matches!(w.as_ref(), WaitingState::Outage { service, .. } if service == "Provider")),
+			"wake {wake}: expected Outage Wait, got {current:?}"
+		);
+	}
+
+	assert!(
+		l.summary_calls().is_empty(),
+		"blocked Summary Stage must not send provider requests"
+	);
+	assert_eq!(
+		l.usage(run_b.id).await.len(),
+		usage_before,
+		"blocked Summary Stage must record 0 new inference_usage rows"
+	);
+	let attempt_count: i64 =
+		sqlx::query_scalar("SELECT COUNT(*) FROM inference_attempts WHERE run_id = $1")
+			.bind(run_b.id)
+			.fetch_one(l.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert_eq!(attempt_count, attempts_before);
+	let inf_events_after = l
+		.events(run_b.id)
+		.await
+		.into_iter()
+		.filter(|kind| matches!(kind.as_str(), "inference.started" | "inference.interrupted"))
+		.count();
+	assert_eq!(inf_events_after, inf_events_before);
+
+	let summary_attempts: i64 = sqlx::query_scalar(
+		"SELECT COUNT(*) FROM context_compaction_attempts WHERE run_id = $1 AND stage = 'summary'",
+	)
+	.bind(run_b.id)
+	.fetch_one(l.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(
+		summary_attempts, 0,
+		"blocked Summary Stage must not consume Summary Allowance"
+	);
+
+	let dispatched_summary: i64 = sqlx::query_scalar(
+		"SELECT COUNT(*) FROM context_compaction_attempts WHERE run_id = $1 AND provider_dispatched = true",
+	)
+	.bind(run_b.id)
+	.fetch_one(l.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(
+		dispatched_summary, 0,
+		"provider_dispatched must not be set true during an open outage"
+	);
+
+	// Recover the outage and ensure Run B still has its Summary Allowance intact
+	// and completes both Summary Stage and the Run.
+	common::advance_provider_retry(&l.f.store, &mut run_a, false).await;
+	for _ in 0..30 {
+		let a = l.run(run_a_id).await;
+		let mut b = l.run(run_b.id).await;
+		if a.phase() == RunPhase::Completed && b.phase() == RunPhase::Completed {
+			break;
+		}
+		if let RunState::Waiting(wait) = &mut b.state
+			&& let WaitingState::Outage { wake_at, .. } = wait.as_mut()
+		{
+			*wake_at = chrono::Utc::now();
+			let pending = b
+				.worker_snapshot("execution.outage_waiting")
+				.unwrap()
+				.pending;
+			sqlx::query(
+				"UPDATE task_executions SET pending = $1 \
+				 WHERE id = $2 AND set_config('aidash.input_ledger_worker','true',true)='true'",
+			)
+			.bind(pending)
+			.bind(run_b.id)
+			.execute(l.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+		}
+		Box::pin(worker.worker_once()).await.unwrap();
+	}
+	let done_b = l.run(run_b.id).await;
+	assert_eq!(done_b.phase(), RunPhase::Completed, "{done_b:?}");
+	assert!(done_b.context.execution_summary.is_some());
+	assert!(
+		l.events(run_b.id)
+			.await
+			.contains(&"context.compacted".to_owned())
+	);
+	let summary_usage: Vec<_> = l
+		.usage(run_b.id)
+		.await
+		.into_iter()
+		.filter(|u| u.purpose == "summary" && u.outcome == "completed")
+		.collect();
+	assert_eq!(summary_usage.len(), 1, "{summary_usage:?}");
+	let dispatched_after: i64 = sqlx::query_scalar(
+		"SELECT COUNT(*) FROM context_compaction_attempts WHERE run_id = $1 AND outcome = 'adopted' AND provider_dispatched = true",
+	)
+	.bind(run_b.id)
+	.fetch_one(l.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(dispatched_after, 1);
+
+	l.close().await;
+}
