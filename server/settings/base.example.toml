@@ -279,6 +279,16 @@ master_key = { env = "AIDASH_PROVIDER_STORE_MASTER_KEY" }
 # [research_providers]
 # page_reading = true
 
+# Optional cross-process cache for Subnode Journal states and Binding snapshots
+# (ADR 0116). Without Redis, each process uses InMemoryCache alone.
+# [cache]
+# backend = "memory" # or "redis" with location = "redis://127.0.0.1:6379"
+# location = "redis://127.0.0.1:6379"
+# timeout = 300
+#
+# [journal_cache]
+# history_generation = 1
+
 # Tenant Cache Salt Keys for Native Runs (ADR 0016). Without
 # keys this node derives one from `core.secret_key` (ADR 0115). Rotate by adding
 # a key version and changing `current`.

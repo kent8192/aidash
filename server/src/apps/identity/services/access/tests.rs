@@ -234,6 +234,7 @@ fn access() -> Access {
 			.connect_lazy("postgres://unused@127.0.0.1:1/unused")
 			.unwrap()
 			.into(),
+		journal_cache: Default::default(),
 		read_run: None,
 		read_grant: None,
 		grant_dependency_checks: None,

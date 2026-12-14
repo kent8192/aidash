@@ -28,6 +28,7 @@ pub struct Pool {
 	memory_recovery: Option<Arc<dyn aidash_application::ports::memory::MemoryRecovery>>,
 	memory_recovery_bypass: bool,
 	dashboard_policy: Option<aidash_application::ports::authorization::dashboard::AccountPolicy>,
+	journal_cache: Arc<crate::cache::JournalCache>,
 	#[cfg(debug_assertions)]
 	fixture_driver: Arc<std::sync::OnceLock<sqlx::PgPool>>,
 }
@@ -54,6 +55,7 @@ impl Pool {
 			memory_recovery: None,
 			memory_recovery_bypass: false,
 			dashboard_policy: None,
+			journal_cache: Arc::new(crate::cache::JournalCache::in_memory_default()),
 			#[cfg(debug_assertions)]
 			fixture_driver: Default::default(),
 		}
@@ -69,6 +71,15 @@ impl Pool {
 		&self,
 	) -> Option<aidash_application::ports::authorization::dashboard::AccountPolicy> {
 		self.dashboard_policy.clone()
+	}
+
+	pub(crate) fn with_journal_cache(mut self, cache: Arc<crate::cache::JournalCache>) -> Self {
+		self.journal_cache = cache;
+		self
+	}
+
+	pub(crate) fn journal_cache(&self) -> &Arc<crate::cache::JournalCache> {
+		&self.journal_cache
 	}
 
 	pub(crate) fn with_memory_recovery(

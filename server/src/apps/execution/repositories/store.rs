@@ -164,6 +164,7 @@ pub struct Store {
 	pub(crate) silent_nodes:
 		std::sync::Arc<crate::apps::federation::remote::services::wire::SilentNodes>,
 	pub(crate) role_prompts: std::sync::Arc<std::sync::atomic::AtomicBool>,
+	pub(crate) journal_cache: std::sync::Arc<crate::cache::JournalCache>,
 }
 
 /// Scratch Space uploads running at once, each on its own connection.
@@ -617,6 +618,7 @@ impl Store {
 		// One access, shared by the sessions and by everything that reads `keyless`, so that
 		// an origin permitted later reaches both.
 		let keyless = aidash_application::provider_access::KeylessAccess::default();
+		let journal_cache = pool.journal_cache().clone();
 		Ok(Self {
 			cells: Default::default(),
 			pool,
@@ -669,6 +671,7 @@ impl Store {
 			role_prompts: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
 				role_prompts_enabled(),
 			)),
+			journal_cache,
 		}
 		.with_memory_recovery(memory_recovery))
 	}
@@ -692,6 +695,22 @@ impl Store {
 	) -> Self {
 		self.cache_salt = keys;
 		self
+	}
+
+	/// Attach the shared cross-request Subnode Journal and Binding snapshot cache.
+	pub fn with_journal_cache(mut self, cache: std::sync::Arc<crate::cache::JournalCache>) -> Self {
+		self.pool = self.pool.with_journal_cache(cache.clone());
+		self.control_pool = self.control_pool.with_journal_cache(cache.clone());
+		self.process_recovery_pool = self
+			.process_recovery_pool
+			.map(|pool| pool.with_journal_cache(cache.clone()));
+		self.journal_cache = cache;
+		self
+	}
+
+	/// Return the shared cross-request Subnode Journal and Binding snapshot cache.
+	pub fn journal_cache(&self) -> &std::sync::Arc<crate::cache::JournalCache> {
+		&self.journal_cache
 	}
 	pub(crate) fn plan_service(
 		&self,
@@ -831,7 +850,8 @@ impl Store {
 			cells: self.cells.clone(),
 			pool: Pool::from(pool)
 				.with_memory_recovery(self.pool.memory_recovery())
-				.with_dashboard_policy(self.pool.dashboard_policy()),
+				.with_dashboard_policy(self.pool.dashboard_policy())
+				.with_journal_cache(self.journal_cache.clone()),
 			control_pool: self.control_pool.clone(),
 			process_recovery_pool: None,
 			restoration_pool: self.restoration_pool.clone(),
@@ -882,6 +902,7 @@ impl Store {
 			grant_peer_cache: self.grant_peer_cache.clone(),
 			silent_nodes: self.silent_nodes.clone(),
 			role_prompts: self.role_prompts.clone(),
+			journal_cache: self.journal_cache.clone(),
 		})
 	}
 
@@ -915,7 +936,8 @@ impl Store {
 			cells: self.cells.clone(),
 			pool: Pool::from(pool)
 				.with_memory_recovery(self.pool.memory_recovery())
-				.with_dashboard_policy(self.pool.dashboard_policy()),
+				.with_dashboard_policy(self.pool.dashboard_policy())
+				.with_journal_cache(self.journal_cache.clone()),
 			process_recovery_pool: None,
 			restoration_pool: self.restoration_pool.clone(),
 			scratch_upload_pool: self.scratch_upload_pool.clone(),
@@ -965,6 +987,7 @@ impl Store {
 			grant_peer_cache: self.grant_peer_cache.clone(),
 			silent_nodes: self.silent_nodes.clone(),
 			role_prompts: self.role_prompts.clone(),
+			journal_cache: self.journal_cache.clone(),
 		})
 	}
 	pub async fn event(

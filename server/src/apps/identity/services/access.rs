@@ -388,6 +388,7 @@ pub(crate) struct Access {
 	pub(crate) last_policy_explicit_deny: bool,
 	pub(crate) decision_serial: u64,
 	pub(super) pool: Pool,
+	pub(crate) journal_cache: std::sync::Arc<crate::cache::JournalCache>,
 	pub read_run: Option<Uuid>,
 	/// The Run whose recorded reads the walk in progress is checking, if one is.
 	pub(crate) walking_run: Option<Uuid>,
@@ -757,6 +758,7 @@ impl Access {
 			last_policy_explicit_deny: false,
 			decision_serial: 0,
 			pool: pool.clone(),
+			journal_cache: pool.journal_cache().clone(),
 			read_run: None,
 			read_grant: None,
 			grant_dependency_checks: None,
@@ -969,6 +971,7 @@ impl Access {
 			last_policy_explicit_deny: false,
 			decision_serial: 0,
 			pool: pool.clone(),
+			journal_cache: pool.journal_cache().clone(),
 			read_run: lease.read_run,
 			read_grant: lease.read_grant,
 			grant_dependency_checks: None,

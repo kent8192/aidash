@@ -178,6 +178,22 @@ fn values_with_oidc(
 		};
 		result.insert("demo_data".into(), json!({"enabled": enabled}));
 	}
+	if let Some(url) = read("AIDASH_REDIS_URL")
+		.or_else(|| read("REDIS_URL"))
+		.map(|value| value.trim().to_owned())
+		.filter(|value| !value.is_empty())
+	{
+		result.insert("cache".into(), json!({"backend": "redis", "location": url}));
+	}
+	if let Some(value) = read("AIDASH_CACHE_HISTORY_GENERATION") {
+		let generation = value.trim().parse::<u64>().map_err(|_| {
+			SourceError::Parse("AIDASH_CACHE_HISTORY_GENERATION must be a positive integer".into())
+		})?;
+		result.insert(
+			"journal_cache".into(),
+			json!({"history_generation": generation}),
+		);
+	}
 	Ok(result)
 }
 
@@ -540,5 +556,35 @@ mod tests {
 				"Parse error: DATABASE_URL must use PostgreSQL certificate authentication with verify-full"
 			);
 		}
+	}
+
+	#[rstest::rstest]
+	fn optional_redis_and_history_generation_map_into_cache_settings() {
+		let absent = values(|_| None).unwrap();
+		assert!(!absent.contains_key("cache"));
+		assert!(!absent.contains_key("journal_cache"));
+
+		let redis_only = values(|name| match name {
+			"REDIS_URL" => Some("redis://127.0.0.1:6379".into()),
+			_ => None,
+		})
+		.unwrap();
+		assert_eq!(
+			redis_only["cache"],
+			json!({"backend": "redis", "location": "redis://127.0.0.1:6379"})
+		);
+
+		let preferred = values(|name| match name {
+			"AIDASH_REDIS_URL" => Some("rediss://cache.internal:6380".into()),
+			"REDIS_URL" => Some("redis://127.0.0.1:6379".into()),
+			"AIDASH_CACHE_HISTORY_GENERATION" => Some("4".into()),
+			_ => None,
+		})
+		.unwrap();
+		assert_eq!(
+			preferred["cache"],
+			json!({"backend": "redis", "location": "rediss://cache.internal:6380"})
+		);
+		assert_eq!(preferred["journal_cache"], json!({"history_generation": 4}));
 	}
 }

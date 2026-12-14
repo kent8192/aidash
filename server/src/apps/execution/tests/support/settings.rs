@@ -23,6 +23,8 @@ pub fn settings_for(database_url: &str) -> ProjectSettings {
 				)
 				.with_value("contacts", json!({}))
 				.with_value("migrations", json!({}))
+				.with_value("cache", json!({}))
+				.with_value("journal_cache", json!({}))
 				.with_value("dashboard", json!({}))
 				.with_value("provider_credentials", json!({}))
 				.with_value("kubernetes", json!({}))

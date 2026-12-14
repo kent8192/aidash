@@ -61,6 +61,7 @@ reinhardt = { workspace = true, features = [
   "browsable-api",
   "websockets",
   "cache",
+  "redis-backend",
   "mail",
   "tasks",
   "conf",

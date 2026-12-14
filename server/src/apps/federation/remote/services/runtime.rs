@@ -168,7 +168,8 @@ impl Federation {
 		let work = pools
 			.work
 			.clone()
-			.with_dashboard_policy(self.store.pool.dashboard_policy());
+			.with_dashboard_policy(self.store.pool.dashboard_policy())
+			.with_journal_cache(self.store.journal_cache.clone());
 		runtime.registry = runtime.registry.with_pool(work.clone());
 		runtime.store.control_pool = pools
 			.control

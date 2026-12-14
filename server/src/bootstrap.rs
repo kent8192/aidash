@@ -204,6 +204,13 @@ async fn initialize_as(
 	let mut store = store
 		.with_dashboard_policy(config.dashboard_policy())
 		.with_cache_salt(cache_salt)
+		.with_journal_cache(Arc::new(
+			crate::cache::JournalCache::from_config(&crate::cache::CacheConfig::from_settings(
+				&settings.cache,
+				&settings.journal_cache,
+			)?)
+			.await,
+		))
 		.with_keyless_origins(settings.keyless_endpoints.origins()?)
 		.with_hosted_model_origins(settings.deployment.hosted_origins()?)
 		.with_egress(aidash_integrations::federation::Egress {
