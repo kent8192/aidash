@@ -336,9 +336,10 @@ pub(crate) async fn discard(
 		));
 	}
 	if stuck {
-		// The volume is already missing, so there is nothing on the Runner to
-		// delete; a Runner that keeps refusing must not block the person's
-		// decision. What preservation already copied stays (#1710 decision 4).
+		// The volume was found missing. Still ask the Runner to delete the
+		// Pod's resources in case the claim returned, but a Runner that keeps
+		// refusing must not block the person's decision. What preservation
+		// already copied stays (#1710 decision 4).
 		if let Some(pod) = TaskPod::objects()
 			.filter(TaskPod::field_layer_id().eq(Some(layer_id)))
 			.select_for_update()
@@ -347,6 +348,19 @@ pub(crate) async fn discard(
 			.map_err(DbError::from)?
 			.pop()
 		{
+			let binding = pinned_placement(&mut **access.tx, &pod).await?;
+			use aidash_application::ports::capabilities::execution_pod::ExecutionPodRuntime as _;
+			if let Err(error) = bound_runner(store, &tenant, binding)
+				.await?
+				.delete(&space.to_string())
+				.await
+			{
+				tracing::warn!(
+					layer = %layer_id,
+					%error,
+					"discarding a stuck Task Layer without a confirmed Runner delete"
+				);
+			}
 			TaskPod::objects()
 				.delete_with_executor(&mut **access.tx, pod.id)
 				.await

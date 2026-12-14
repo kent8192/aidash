@@ -166,9 +166,20 @@ pub(crate) async fn release(store: &Store) -> Result<()> {
 	Ok(())
 }
 
-/// The reason a person reads on the Scratch Space page, at most 500 characters.
+/// The reason a person reads on the Scratch Space page. Only server-written
+/// refusals and the Runner's fence refusals are shown as they are; any other
+/// failure, whose text can name internal endpoints, is shown by kind. The
+/// caller still returns the full error to the worker's log.
 fn blocked_reason(error: &Error) -> String {
-	let text = error.to_string();
+	use aidash_application::ports::capabilities::execution_pod::ExecutionPodErrorCode;
+	let text = match error {
+		Error::Conflict(text) | Error::Invalid(text) => text.clone(),
+		Error::Runner(refusal) if refusal.code == ExecutionPodErrorCode::StaleGeneration => {
+			format!("The Runner refused the request: {}", refusal.message)
+		}
+		Error::Runner(refusal) => format!("The Runner refused the request ({}).", refusal.code),
+		_ => "The Runner or the Tenant's storage could not be reached.".into(),
+	};
 	match text.char_indices().nth(500) {
 		Some((end, _)) => format!("{}…", &text[..end]),
 		None => text,
