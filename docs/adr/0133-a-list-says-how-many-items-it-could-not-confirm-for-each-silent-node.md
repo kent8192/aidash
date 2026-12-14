@@ -12,6 +12,10 @@ Every HTTP list and search response that applies this rule carries `unconfirmed`
 - **A silent Node is remembered for lists only.** For 30 seconds, per Tenant and Node and per process, a list, search or event read does not ask a Node that did not answer, so a poll stops spending up to 10 seconds with a database connection held. An answer, including a refusal, clears it. A single read, a Read Recheck and a Run's inference stream always ask, because a person or a Run must never act on a guess. The memory can only produce "cannot confirm", so it can never show what a reader may not see.
 - **A child Task that cannot be confirmed is not "no pending child".** It is `node_unreachable` before any effect, so it takes a Read Recheck's path: up to 5 retries, then a pause.
 
+## Task Plan reads
+
+The Dashboard presents one Task Plan with a warning when it can disclose that the view is incomplete. The per-Node counts above apply to lists and searches. [ADR 0116](0116-a-repeated-check-adds-no-audit-row-and-what-a-run-has-read-is-rechecked-on-its-own-schedule.md#when-a-node-does-not-answer) defines the warning, the controls available during a partial read and the Conductor's retry behavior.
+
 ## Considered Options
 
 - **Fail the whole list with `503`.** One Node's trouble would stop every list. Rejected in #751 and again here.

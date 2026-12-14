@@ -28,6 +28,9 @@ async fn source_run_metadata(
 	id: Uuid,
 	thread: Uuid,
 ) -> Result<Option<RunMetadata>> {
+	if let Some(run) = access.walk_run(id, thread) {
+		return Ok(run);
+	}
 	aidash_server::database::query_as(&source_run_query(id, thread).to_string(PostgresQueryBuilder))
 		.fetch_optional(&mut **access.tx)
 		.await
