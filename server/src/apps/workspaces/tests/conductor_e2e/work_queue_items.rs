@@ -9,7 +9,9 @@ use aidash_domain::{
 	RunControl, Task, nodes::NodeName, policy::PolicyBundle, scratch::execution_pod::PodCapacity,
 	tenancy::TenantName,
 };
-use aidash_server::authorization::services::execution::testing::work_queue_evaluation_pass;
+use aidash_server::authorization::services::execution::testing::{
+	work_queue_evaluation_pass, work_queue_settle_ready_items,
+};
 use aidash_server::database::native::{query, query_scalar};
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, OnConflict, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
@@ -3560,4 +3562,271 @@ async fn handoff_evidence_requirements_succeed_on_reverse_return_and_reach_judge
 	assert!(collector_prompts[0].contains("Handoff 2 reviewed output."));
 	assert!(!collector_prompts[0].contains("Handoff 1 reviewed output."));
 	assert!(collector_prompts[1].contains("Handoff 1 reviewed output."));
+}
+
+#[derive(Clone, Copy)]
+enum JudgeOutcomeCase {
+	ProviderThrottle,
+	ProviderRejected503,
+	InvalidJsonTwice,
+}
+
+#[rstest::rstest]
+#[case::provider_throttle(JudgeOutcomeCase::ProviderThrottle)]
+#[case::provider_rejected_503(JudgeOutcomeCase::ProviderRejected503)]
+#[case::invalid_json_twice(JudgeOutcomeCase::InvalidJsonTwice)]
+#[tokio::test]
+async fn goal_judge_propagates_provider_errors_once_and_retries_only_invalid_json(
+	#[case] case: JudgeOutcomeCase,
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let doc = ocr_topology();
+	let mut plan = ocr_wave_plan_with_doc(
+		doc,
+		(
+			"Verify item goal judge error propagation.",
+			"Process judge-err-1.",
+		),
+		"Hold Conductor until judge-err-1 settles.",
+		"Goal judge check finished.",
+		"judge-err-wave",
+		json!([{"item_id": "judge-err-1", "instruction": "Read page judge-err-1."}]),
+		vec![call(
+			"work_return",
+			json!({"content": "Collected judge-err-1."}),
+		)],
+	);
+	plan.item_seats.insert(
+		("judge-err-1".into(), "reader".into()),
+		VecDeque::from([
+			call(
+				"ask",
+				json!({"thread": "review", "to": "reviewer", "content": "Verify judge-err-1."}),
+			),
+			call("pass", json!({"content": "Reviewed judge-err-1."})),
+		]),
+	);
+	plan.item_seats.insert(
+		("judge-err-1".into(), "reviewer".into()),
+		VecDeque::from([
+			call(
+				"human_request",
+				json!({"kind": "QUESTION", "prompt": "Ready for judge-err-1 judgment?"}),
+			),
+			call("work_return", json!({"content": "judge-err-1 approved."})),
+		]),
+	);
+	let judge_replies = match case {
+		JudgeOutcomeCase::ProviderThrottle => {
+			vec![http_failure(429, Some(30)), http_failure(429, Some(30))]
+		}
+		JudgeOutcomeCase::ProviderRejected503 => {
+			vec![http_failure(503, None), http_failure(503, None)]
+		}
+		JudgeOutcomeCase::InvalidJsonTwice => {
+			vec![say("not valid json"), say("still not valid json")]
+		}
+	};
+	plan.item_judges
+		.insert("judge-err-1".into(), VecDeque::from(judge_replies));
+
+	let shared = Arc::new(Mutex::new(plan));
+	let scenario = Box::pin(Scenario::open(&fixture, false, Vec::new())).await;
+	install_router(&scenario, shared.clone());
+
+	Box::pin(tick_until_pred(
+		&scenario,
+		"reviewer pauses before work_return",
+		200,
+		|| async {
+			pending_human_request_matching(&scenario, "Ready for judge-err-1 judgment?")
+				.await
+				.is_some()
+		},
+	))
+	.await;
+
+	// Temporarily revoke the reviewer Run so the initial `pass` parks the item in
+	// Judgment Hold with zero judge provider calls and `judge_until == None`.
+	let card = scenario.card().await;
+	let reviewer_task: Uuid = serde_json::from_value(
+		item_record(&card, PAGES_QUEUE, "judge-err-1")["participants"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|p| p["id"] == "reviewer")
+			.unwrap()["task_id"]
+			.clone(),
+	)
+	.unwrap();
+	let reviewer_run = scenario
+		.runtime
+		.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| run.task_id == reviewer_task)
+		.expect("reviewer run")
+		.id;
+	let revoke_sql = Query::insert()
+		.into_table(Alias::new("egress_run_revocations"))
+		.columns(["run_id", "tenant", "revoked_at", "reason"].map(Alias::new))
+		.values_panic([
+			Expr::value(reviewer_run),
+			Expr::value("acme"),
+			Expr::value(Utc::now()),
+			Expr::value("hold_before_judge_test"),
+		])
+		.to_string(PostgresQueryBuilder);
+	query(&revoke_sql)
+		.execute(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+
+	let ready_req = pending_human_request_matching(&scenario, "Ready for judge-err-1 judgment?")
+		.await
+		.unwrap();
+	answer_human(&scenario, ready_req, "Proceed").await;
+
+	let held_card = Box::pin(tick_until_card(
+		&scenario,
+		"judge-err-1 parked in Judgment Hold",
+		200,
+		|c| item_record(c, PAGES_QUEUE, "judge-err-1")["wait_reason"] == "Judgment Hold",
+	))
+	.await;
+	assert_eq!(
+		shared
+			.lock()
+			.unwrap()
+			.item_judge_calls
+			.get("judge-err-1")
+			.copied()
+			.unwrap_or(0),
+		0,
+		"revoked source must hold before calling the Goal judge provider"
+	);
+	let prior_holds = item_record(&held_card, PAGES_QUEUE, "judge-err-1")["history"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter(|e| e["operation"] == "judgment_hold")
+		.count();
+	assert_eq!(prior_holds, 1, "{held_card}");
+
+	// Restore read authority and exercise `settle_ready_items` directly.
+	let unrevoke_sql = Query::delete()
+		.from_table(Alias::new("egress_run_revocations"))
+		.and_where(Expr::col("run_id").eq(Expr::value(reviewer_run)))
+		.to_string(PostgresQueryBuilder);
+	query(&unrevoke_sql)
+		.execute(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+
+	let err = Box::pin(work_queue_settle_ready_items(
+		&scenario.runtime,
+		&aidash_application::tenancy::TenancyScope::tenant("acme").unwrap(),
+		scenario.thread,
+		false,
+	))
+	.await
+	.expect_err("Goal judge failure must surface");
+
+	let calls_sql = Query::select()
+		.column(Alias::new("id"))
+		.from(Alias::new("model_calls"))
+		.and_where(Expr::col("run_id").eq(Expr::value(scenario.run)))
+		.and_where(Expr::col("purpose").eq(Expr::value("goal_judge")))
+		.and_where(Expr::col("ended_at").is_not_null())
+		.to_string(PostgresQueryBuilder);
+	let judge_model_calls: Vec<Uuid> = query_scalar(&calls_sql)
+		.scalar_all(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+	assert_eq!(
+		judge_model_calls.len(),
+		1,
+		"expected a single logical goal_judge model_calls row"
+	);
+	let attempts_sql = Query::select()
+		.column(Alias::new("attempt_id"))
+		.from(Alias::new("inference_usage"))
+		.and_where(Expr::col("model_call_id").eq(Expr::value(judge_model_calls[0])))
+		.to_string(PostgresQueryBuilder);
+	let judge_attempts: Vec<Uuid> = query_scalar(&attempts_sql)
+		.scalar_all(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+	let provider_calls = shared
+		.lock()
+		.unwrap()
+		.item_judge_calls
+		.get("judge-err-1")
+		.copied()
+		.unwrap_or(0);
+
+	let after_card = scenario.card().await;
+	let after_holds = item_record(&after_card, PAGES_QUEUE, "judge-err-1")["history"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter(|e| e["operation"] == "judgment_hold")
+		.count();
+	assert_eq!(
+		after_holds, prior_holds,
+		"provider or JSON failures must not emit a spurious Judgment Hold: {after_card}"
+	);
+
+	match case {
+		JudgeOutcomeCase::ProviderThrottle => {
+			assert!(
+				matches!(err, aidash_server::Error::ProviderThrottle(_)),
+				"expected ProviderThrottle, got {err:?}"
+			);
+			assert_eq!(
+				provider_calls, 1,
+				"must not run index=1 retry on ProviderThrottle"
+			);
+			assert_eq!(
+				judge_attempts.len(),
+				1,
+				"must record only 1 attempt row on ProviderThrottle"
+			);
+		}
+		JudgeOutcomeCase::ProviderRejected503 => {
+			assert!(
+				matches!(
+					err,
+					aidash_server::Error::ProviderRejected { status: 503, .. }
+				),
+				"expected ProviderRejected(503), got {err:?}"
+			);
+			assert_eq!(provider_calls, 1, "must not run index=1 retry on 503");
+			assert_eq!(
+				judge_attempts.len(),
+				1,
+				"must record only 1 attempt row on 503"
+			);
+		}
+		JudgeOutcomeCase::InvalidJsonTwice => {
+			assert!(
+				matches!(
+					err,
+					aidash_server::Error::Invalid(ref msg)
+						if msg == "The Goal judge returned invalid JSON after retry."
+				),
+				"expected invalid JSON after retry, got {err:?}"
+			);
+			assert_eq!(provider_calls, 2, "must retry invalid JSON once");
+			assert_eq!(
+				judge_attempts.len(),
+				2,
+				"must record 2 attempt rows across JSON parse retry"
+			);
+		}
+	}
 }
