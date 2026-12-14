@@ -25,12 +25,8 @@ pub(crate) async fn stop_team(
 		team.runtime.node_tasks.keys().copied(),
 	)
 	.await?;
-	let items: Vec<_> = team
-		.runtime
-		.queues
-		.values_mut()
-		.flat_map(|q| q.state.close(reason))
-		.collect();
+	let items =
+		work_queues::close_loaded_queues(&mut **access.tx, thread, &mut team, reason).await?;
 	if team.state.stopped.is_none() {
 		team.change(
 			&mut **access.tx,
@@ -212,13 +208,7 @@ pub(crate) async fn close_for_cancelled_run(
 				subnode.runtime.node_tasks.keys().copied(),
 			)
 			.await?;
-			tasks.extend(
-				subnode
-					.runtime
-					.queues
-					.values_mut()
-					.flat_map(|q| q.state.close(reason)),
-			);
+			tasks.extend(work_queues::close_loaded_queues(tx, thread, &mut subnode, reason).await?);
 			subnode
 				.change(
 					tx,

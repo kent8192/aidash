@@ -6239,6 +6239,16 @@ async fn evaluate_card(
 	card_pass(f, &scope, root_thread_id, creator_run_id, Some(now)).await
 }
 
+fn cancel_item_tasks_sql(item_parent_tasks: Vec<Uuid>) -> String {
+	Query::update()
+		.table(Alias::new("tasks"))
+		.value(Alias::new("status"), "CANCELLED")
+		.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
+		.and_where(Expr::col("id").is_in(item_parent_tasks.into_iter().map(Expr::value)))
+		.and_where(Expr::col("status").is_in(["OPEN", "CLAIMED", "RUNNING"]))
+		.to_string(PostgresQueryBuilder)
+}
+
 /// Close every Work Queue of the team on `root_thread_id` and return the child
 /// Task IDs of the items that were under way, whose Runs the caller cancels.
 /// `Stop this flow`, a Card stop and a cancelled Conductor Run all use it
@@ -6251,6 +6261,17 @@ pub(crate) async fn close_queues(
 	let Some(mut state) = super::journal::read(tx, root_thread_id).await? else {
 		return Ok(vec![]);
 	};
+	close_loaded_queues(tx, root_thread_id, &mut state, reason).await
+}
+
+/// Close the queues on the locked journal snapshot before recording the stop.
+/// Item Tasks own the work, but their Participant Tasks own the Runs.
+pub(super) async fn close_loaded_queues(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	root_thread_id: Uuid,
+	state: &mut Saved,
+	reason: &str,
+) -> Result<Vec<Uuid>> {
 	if state.runtime.pending_nodes.is_empty()
 		&& state
 			.runtime
@@ -6308,17 +6329,9 @@ pub(crate) async fn close_queues(
 		running_tasks.push(draining.task);
 	}
 	if !item_parent_tasks.is_empty() {
-		native::query(
-			&Query::update()
-				.table(Alias::new("tasks"))
-				.value(Alias::new("status"), "CANCELLED")
-				.value(Alias::new("revision"), Expr::cust("revision + 1"))
-				.and_where(Expr::col("id").is_in(item_parent_tasks.into_iter().map(Expr::value)))
-				.and_where(Expr::col("status").is_in(["OPEN", "CLAIMED", "RUNNING"]))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut *tx)
-		.await?;
+		native::query(&cancel_item_tasks_sql(item_parent_tasks))
+			.execute(&mut *tx)
+			.await?;
 	}
 	running_tasks.sort_unstable();
 	running_tasks.dedup();
@@ -6336,7 +6349,7 @@ pub(crate) async fn close_queues(
 			)
 			.await?;
 	}
-	persist_state_in_tx(tx, root_thread_id, &mut state).await?;
+	persist_state_in_tx(tx, root_thread_id, state).await?;
 	Ok(running_tasks)
 }
 
@@ -6376,6 +6389,18 @@ mod tests {
 		topology::{self, team::can_enqueue, work_queue::QueueItemStatus},
 	};
 	use metrics_exporter_prometheus::PrometheusBuilder;
+
+	#[test]
+	fn stopping_a_queue_increments_revisions_of_active_item_tasks() {
+		let task = Uuid::from_u128(42);
+		let sql = cancel_item_tasks_sql(vec![task]);
+		assert!(sql.contains(r#""revision" = "revision" + 1"#), "{sql}");
+		assert!(sql.contains(&task.to_string()), "{sql}");
+		assert!(
+			sql.contains(r#""status" IN ('OPEN', 'CLAIMED', 'RUNNING')"#),
+			"{sql}"
+		);
+	}
 
 	#[test]
 	fn candidates_share_the_file_name_and_drop_the_work_prefix() {
