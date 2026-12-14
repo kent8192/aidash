@@ -125,6 +125,19 @@ class MigrationTests(unittest.TestCase):
         tree.write(path, source + key)
         self.assertEqual(static_checks.check_migrations(tree.root), [])
 
+    def test_tenant_reference_validation_runs_in_deployment_scope(self):
+        # PostgreSQL scans existing rows under forced RLS to validate these keys.
+        for app, name in (("execution", "0255_tenant_references"), ("workspaces", "0099_tenant_references")):
+            with self.subTest(app=app):
+                root = ROOT / "server/migrations" / app
+                source = (root / f"{name}.rs").read_text()
+                before_keys, keys, _ = source.partition("Operation::AddConstraintDefinition")
+                self.assertTrue(keys)
+                self.assertIn(".atomic(true)", before_keys)
+                asset = f"sql/forward/{name}.sql"
+                self.assertIn(f'include_str!("{asset}")', before_keys)
+                self.assertEqual((root / asset).read_text().strip(), "SET LOCAL aidash.scope = 'deployment';")
+
     def test_two_migrations_on_one_parent_are_two_heads(self):
         tree = self.tree()
         tree.write("server/migrations/execution/0002_c.rs", migration("execution", "0002_c", ("execution", "0001_a")))
