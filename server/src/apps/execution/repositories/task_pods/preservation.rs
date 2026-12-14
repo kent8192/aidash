@@ -510,6 +510,10 @@ pub(super) async fn reconcile(
 				continue;
 			}
 			if let Some((_, digest)) = recovered.iter().find(|(id, _)| *id == event.id) {
+				// A checkpoint row holds a digest only as `uploaded` or
+				// `saved`: the Tenant copy is committed and the Runner's copy
+				// is released later, like a delivered checkpoint.
+				event.state = "uploaded".into();
 				event.digest = Some(digest.clone());
 				LayerCheckpoint::objects()
 					.save_with_executor(&mut **tx, event)

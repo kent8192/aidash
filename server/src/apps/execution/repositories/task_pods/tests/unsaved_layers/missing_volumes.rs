@@ -702,7 +702,8 @@ async fn missing_volume_with_verified_marker_and_archive_recovers_both_before_re
 	// The first pass only commits the Tenant copies and the recovered digest;
 	// the Runner keeps its own copies.
 	cleanup::deliver(&rig.f.store).await.unwrap();
-	rig.assert_preserving(layer.id, pending_id, "pending").await;
+	rig.assert_preserving(layer.id, pending_id, "uploaded")
+		.await;
 	assert!(rig.released_stints().is_empty());
 	assert_eq!(
 		rig.checkpoint_row(pending_id).await.digest.as_deref(),
@@ -713,7 +714,8 @@ async fn missing_volume_with_verified_marker_and_archive_recovers_both_before_re
 		// back. The retry finds no Runner copy and still keeps the recovery.
 		rig.plan.lock().unwrap().fail_release = Some(2);
 		assert!(cleanup::deliver(&rig.f.store).await.is_err());
-		rig.assert_preserving(layer.id, pending_id, "pending").await;
+		rig.assert_preserving(layer.id, pending_id, "uploaded")
+			.await;
 		rig.retry_cleanup_now(layer.id).await;
 	}
 
