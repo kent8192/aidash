@@ -21,6 +21,8 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 NEW = re.compile(r'Migration::new\(\s*"([^"]+)"\s*,\s*"([^"]+)"\s*,?\s*\)')
 DEPENDENCY = re.compile(r'\.add_dependency\(\s*"([^"]+)"\s*,\s*"([^"]+)"\s*,?\s*\)')
 STATE_ONLY = re.compile(r"\.state_only\(\s*true\s*\)")
+# Reinhardt reads these expressions from disk without evaluating Rust functions.
+MIGRATION_HELPER = re.compile(r"(?m)^[ \t]*(?:\.add_operation\(|column:)\s*([a-z_]\w*)\s*\(")
 MIGRATIONS_TEST = "server/src/apps/execution/tests/migrations.rs"
 
 
@@ -33,6 +35,11 @@ def migration_graph(root):
         if found is None:
             errors.append(f"{path.relative_to(root)}: no Migration::new(name, app)")
             continue
+        for helper in sorted(set(MIGRATION_HELPER.findall(text))):
+            errors.append(
+                f"{path.relative_to(root)}: FilesystemSource cannot evaluate {helper}(). "
+                "Inline the operation or column definition."
+            )
         name, app = found.groups()
         if (path.parent.name, path.stem) != (app, name):
             errors.append(
@@ -95,6 +102,19 @@ def check_migrations(root):
                 "on the same parent. Renumber the later one onto the other's head."
             )
     errors += check_migrations_test(root, graph, by_app)
+    errors += check_migration_sql_comments(root)
+    return errors
+
+
+def check_migration_sql_comments(root):
+    """Reject C-style '//' comments in migration SQL assets, which PostgreSQL rejects."""
+    errors = []
+    for path in sorted((root / "server" / "migrations").glob("*/sql/**/*.sql")):
+        for number, line in enumerate(path.read_text().splitlines(), 1):
+            if line.lstrip().startswith("//"):
+                errors.append(
+                    f"{path.relative_to(root)}:{number}: PostgreSQL rejects '//' comments in SQL; use '--'"
+                )
     return errors
 
 

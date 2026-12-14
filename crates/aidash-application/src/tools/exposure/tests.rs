@@ -36,6 +36,10 @@ struct Operations {
 }
 #[async_trait]
 impl ToolOperations for Operations {
+	fn deployment(&self) -> aidash_domain::nodes::DeploymentId {
+		NODE.parse().unwrap()
+	}
+
 	async fn subnode_command(&self, _: &str, _: &crate::subnodes::Command) -> Result<Value> {
 		panic!("unexpected Subnode effect")
 	}

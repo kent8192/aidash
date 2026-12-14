@@ -1,6 +1,5 @@
-//! Where a Scratch Space read goes when it is not the Run's own Task Layer
-//! (#1384 decisions 2 to 4): the Space Base for a Run that has written nothing,
-//! or the Task Layer of a Task the Run names and may read.
+//! Scratch Space reads from the Space Base, a live Task Layer, or its saved
+//! tree after release (#1384 decisions 2 to 4 and 6).
 use super::*;
 use aidash_application::{
 	capabilities::pod::version::{StoredFile, StoredTree},
@@ -33,11 +32,21 @@ pub(crate) async fn scratch_source(
 	let space =
 		crate::apps::execution::repositories::operations::pods::run_space(store, access, run)
 			.await?;
-	let tenant = access.identity.tenant.clone();
-	let Some(named) = named else {
-		if holds_layer(&mut **access.tx, space, run.task_id).await? {
+	let other = match named {
+		Some(name) => {
+			let target = resolve(access, space, run, name).await?;
+			(target != run.task_id).then_some((target, name))
+		}
+		None => None,
+	};
+	let Some((target, named)) = other else {
+		if let Some(layer) = task_layer(&mut **access.tx, space, run.task_id).await? {
+			if layer.released_at.is_some() || layer.discarded_at.is_some() {
+				return saved_layer(store, access, &layer).await;
+			}
 			return Ok(ScratchSource::Own);
 		}
+		let tenant = access.identity.tenant.clone();
 		let version = current_base(&mut **access.tx, space).await?;
 		let unfolded = unfolded(access, space, run).await?;
 		let read = json!({
@@ -55,10 +64,6 @@ pub(crate) async fn scratch_source(
 			unfolded,
 		});
 	};
-	let target = resolve(access, space, run, named).await?;
-	if target == run.task_id {
-		return Ok(ScratchSource::Own);
-	}
 	let thread = task_thread(&mut **access.tx, target)
 		.await?
 		.ok_or_else(|| missing(named))?;
@@ -85,19 +90,23 @@ pub(crate) async fn scratch_source(
 			unfolded: Vec::new(),
 		});
 	}
-	let Some(layer) = TaskLayer::objects()
-		.filter(TaskLayer::field_scratch_space_id().eq(space))
-		.filter(TaskLayer::field_task_id().eq(target))
-		.all_with_executor(&mut **access.tx)
-		.await
-		.map_err(|e| crate::Error::from(DbError::from(e)))?
-		.pop()
-	else {
+	let Some(layer) = task_layer(&mut **access.tx, space, target).await? else {
 		return Err(Error::NotFound(format!(
 			"Task {target} has no Task Layer in this Scratch Space; it has written nothing here."
 		))
 		.into());
 	};
+	saved_layer(store, access, &layer).await
+}
+
+async fn saved_layer(
+	store: &Store,
+	access: &mut crate::authorization::access::Access,
+	layer: &TaskLayer,
+) -> aidash_application::Result<ScratchSource> {
+	let tenant = &access.identity.tenant;
+	let target = layer.task_id;
+	let space = layer.scratch_space_id;
 	// A person discarded a Layer that could not be saved: no copy exists.
 	if let (Some(at), Some(by)) = (layer.discarded_at, layer.discarded_by.as_deref()) {
 		return Err(Error::NotFound(unsaved::discarded_notice(target, by, at)).into());
@@ -105,13 +114,13 @@ pub(crate) async fn scratch_source(
 	// A stopped or released Layer is read from its last saved tree; one that
 	// never saved anything shows what it started from.
 	let tx = access.tx.native_mut();
-	let version = match fold::recovered_version(store, tx, &tenant, space, &layer).await? {
+	let version = match fold::recovered_version(store, tx, tenant, space, layer).await? {
 		Some(version) => version,
 		None => stint::version(tx, layer.base_version_id).await?,
 	};
-	let files = stored_files(store, &mut **access.tx, &tenant, &version).await?;
+	let files = stored_files(store, &mut **access.tx, tenant, &version).await?;
 	Ok(ScratchSource::Elsewhere {
-		context: Box::new(stored(store, &tenant, space, files).await?),
+		context: Box::new(stored(store, tenant, space, files).await?),
 		read: json!({
 			"source": "task_layer",
 			"task": target,
@@ -128,15 +137,19 @@ fn missing(named: &str) -> Error {
 	Error::NotFound(format!("Task {named} is unavailable."))
 }
 
-async fn holds_layer(tx: &mut dyn TransactionExecutor, space: Uuid, task: Uuid) -> Result<bool> {
-	Ok(!TaskLayer::objects()
+async fn task_layer(
+	tx: &mut dyn TransactionExecutor,
+	space: Uuid,
+	task: Uuid,
+) -> Result<Option<TaskLayer>> {
+	Ok(TaskLayer::objects()
 		.filter(TaskLayer::field_scratch_space_id().eq(space))
 		.filter(TaskLayer::field_task_id().eq(task))
 		.limit(1)
 		.all_with_executor(tx)
 		.await
 		.map_err(DbError::from)?
-		.is_empty())
+		.pop())
 }
 
 async fn current_base(

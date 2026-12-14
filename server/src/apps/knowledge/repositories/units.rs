@@ -758,10 +758,9 @@ pub(crate) fn sources_in_reader<'a>(
 								));
 							}
 							if !reads.is_empty() {
-								let binding =
-									super::bindings::load(&mut **lease.tx(), &run.metadata())
-										.await?
-										.ok_or(Error::Forbidden)?;
+								let binding = super::bindings::load(lease.tx(), &run.metadata())
+									.await?
+									.ok_or(Error::Forbidden)?;
 								authorize(lease, &binding.bank, "memory.read").await?;
 							}
 							for read in reads {

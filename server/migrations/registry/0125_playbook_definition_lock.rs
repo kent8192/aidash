@@ -5,7 +5,7 @@ use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
 	Migration::new("0125_playbook_definition_lock", "registry")
-		.add_dependency("registry", "0123_playbook_draft_tool")
+		.add_dependency("registry", "0124_event_emit_tools")
 		.add_dependency("execution", "0285_gateway_row_locks")
 		.database_only(true)
 		.atomic(true)

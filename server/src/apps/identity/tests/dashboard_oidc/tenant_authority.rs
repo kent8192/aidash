@@ -2926,7 +2926,8 @@ async fn configurator_configures_and_reuses_a_tenant_scratch_space(
 			.await
 			.is_err()
 	);
-	tools["catalog_approve"].invoke(&context,json!({"node":t.node,"entry":{"id":"source-service","version":"1.0.0"},"scope":"node","enabled":true,"expected_revision":0}),"approve-service").await.unwrap();
+	let address = format!("{}/{}", t.d.federation.config.deployment, t.node);
+	tools["catalog_approve"].invoke(&context,json!({"node":address,"entry":{"id":"source-service","version":"1.0.0"},"scope":"node","enabled":true,"expected_revision":0}),"approve-service").await.unwrap();
 	let active = configure
 		.invoke(&context, services, "attach")
 		.await
@@ -2947,7 +2948,8 @@ async fn configurator_configures_and_reuses_a_tenant_scratch_space(
 	assert!(refused.to_string().contains("403"), "{refused}");
 
 	let api = &tools["aidash_api"];
-	let thread = api.invoke(&context, json!({"method":"POST","path":"/api/threads","body":{"title":"Prepared workspace","request":"Use the prepared workspace","scratch_space_id":id,"target_kind":"node","target":{"id":t.node,"version":"1"}}}),"thread").await.unwrap();
+	let thread = api.invoke(&context, json!({"method":"POST","path":"/api/threads","body":{"title":"Prepared workspace","request":"Use the prepared workspace","scratch_space_id":id,"node":address,"target_kind":"node","target":{"id":address,"version":"1"}}}),"thread").await.unwrap();
+	assert_eq!(thread["node"], t.node);
 	assert_eq!(&thread["scratch_space_id"], id);
 	for (kind, name, config) in [
 		(
@@ -2966,12 +2968,55 @@ async fn configurator_configures_and_reuses_a_tenant_scratch_space(
 	tools["catalog_review_approve"]
 		.invoke(
 			&context,
-			json!({"node":t.node,"entry":{"id":"reporter","version":"1.0.0"}}),
+			json!({"node":address,"entry":{"id":"reporter","version":"1.0.0"}}),
 			"approval",
 		)
 		.await
 		.unwrap();
 	let duty = api.invoke(&context, json!({"method":"POST","path":format!("/api/threads/{}/duties",thread["id"].as_str().unwrap()),"body":{"title":"Report","mission":"Use the prepared workspace","agent":{"id":"reporter","version":"1.0.0"},"trigger":{"kind":"interval","every_seconds":3600}}}),"duty").await.unwrap();
+	let duty_id = duty["id"].as_str().unwrap();
+	let topic_trigger = api
+		.invoke(
+			&context,
+			json!({
+				"method": "POST",
+				"path": format!("/api/duties/{duty_id}/triggers"),
+				"body": {
+					"kind": "topic",
+					"node": t.node,
+					"topic": "deployments",
+					"while_busy": "latest_per_key"
+				}
+			}),
+			"topic-trigger",
+		)
+		.await
+		.unwrap();
+	let trig_id = topic_trigger["id"].clone();
+	assert_eq!(topic_trigger["kind"], "topic");
+	assert_eq!(topic_trigger["node"], t.node);
+	assert_eq!(topic_trigger["topic"], "deployments");
+	assert_eq!(topic_trigger["while_busy"], "latest_per_key");
+	let (trig_status, listed_triggers) =
+		t.d.as_person(
+			&t.alice,
+			"GET",
+			&format!("/api/duties/{duty_id}/triggers"),
+			Some(&t.alice_context),
+			Value::Null,
+		)
+		.await;
+	assert_eq!(trig_status, 200);
+	let found = listed_triggers
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|row| row["id"] == trig_id)
+		.expect("created topic trigger must be listed via product API");
+	assert_eq!(found["kind"], "topic");
+	assert_eq!(found["node"], t.node);
+	assert_eq!(found["topic"], "deployments");
+	assert_eq!(found["while_busy"], "latest_per_key");
 	let duty_thread = api
 		.invoke(
 			&context,

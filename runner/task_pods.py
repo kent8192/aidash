@@ -396,6 +396,30 @@ class TaskPods:
                     retired_pod_generation=retired,
                 )
             key = (pod, binding['pod_generation'])
+            # claim-task and fenced-exec must keep using the exact placement
+            # linked inside this Pod. Journal storage separately per generation.
+            expansion = None
+            if previous and 'capacity' in previous and 'capacity' in binding:
+                requested = binding['capacity']['storage_bytes']
+                capacity = dict(previous['capacity'], storage_bytes=requested)
+                if binding == dict(previous, capacity=capacity):
+                    record = marker.parent / allocation_key(binding) / 'storage.json'
+                    current = (json.loads(record.read_bytes()) if record.exists()
+                               else previous['capacity']['storage_bytes'])
+                    if requested < current or (requested > current and path != '/v2/pods/ensure'):
+                        raise stale_generation(
+                            'placement_storage_changed', 'Task Pod storage reservation has changed',
+                            **fence_detail(binding, previous),
+                        )
+                    if (path == '/v2/pods/ensure' and 'capacity_bytes' in body
+                            and body['capacity_bytes'] != requested):
+                        raise ValueError('Task Layer expansion differs from reservation')
+                    if requested > current:
+                        if 'capacity_bytes' not in body:
+                            raise ValueError('Task Layer expansion requires a size')
+                        expansion = (record, requested)
+                    binding = previous
+                    body = dict(body, placement=previous)
             if previous and previous != binding:
                 same_layer = (
                     previous['layer_id'] == binding['layer_id']
@@ -502,6 +526,10 @@ class TaskPods:
                     'stopped_pod_needs_new_generation', 'Stopped Task Pod requires a new generation',
                     **fence_detail(binding, previous),
                 )
+            if expansion:
+                # The server has committed the reservation. A failed resize
+                # can retry ensure at that size, including after a restart.
+                save(*expansion)
             local = dict(body, scratch_space_id=allocation_key(binding))
             local.pop('lease_expires_at')
             if path != '/v2/pods/ensure':
@@ -571,21 +599,24 @@ class TaskPods:
                     current_task_id=previous['task_id'],
                     scratch_space_matches=previous['scratch_space_id'] == space,
                 )
+            tombstone = marker.parent / 'retired.json'
+            last = json.loads(tombstone.read_bytes()) if tombstone.exists() else 0
             if body['action'] == 'retire':
+                # Only a completed delete records this generation. Its original
+                # termination evidence may already have been collected.
+                if last == generation:
+                    return {'retired': True}
                 if previous:
                     self.controller(previous).delete(allocation_key(previous))
                     self.forget(previous)
                 marker.parent.mkdir(mode=0o700, exist_ok=True)
-                tombstone = marker.parent / 'retired.json'
-                last = json.loads(tombstone.read_bytes()) if tombstone.exists() else 0
                 save(tombstone, max(last, generation))
                 return {'retired': True}
-            tombstone = marker.parent / 'retired.json'
-            if tombstone.exists() and json.loads(tombstone.read_bytes()) >= generation:
+            if last >= generation:
                 raise stale_generation(
                     'pool_allocation_retired', 'pool allocation retired',
                     pod_id=pod, requested_pod_generation=generation,
-                    retired_pod_generation=json.loads(tombstone.read_bytes()),
+                    retired_pod_generation=last,
                 )
             if job in self.pool_workers:
                 return {'accepted': True}
