@@ -55,6 +55,7 @@ impl Server {
 				&node.f,
 				&node.f.config.database_url,
 				directory.path(),
+				"server",
 				0,
 			))
 			.env("RUST_LOG", "off")

@@ -12,7 +12,7 @@ async function openAccount(
 ) {
   await installBearerDashboard(
     page,
-    "acceptance-access-token",
+    "mock-dashboard-token",
     deploymentAdministrator ? undefined : { tenant: "acme", name: "alice" },
   );
   await page.addInitScript(() =>

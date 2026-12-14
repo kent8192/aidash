@@ -13,7 +13,7 @@ use super::*;
 /// A one-seat team whose only Participant is a Node.
 fn node_team(node: Value) -> Value {
 	json!({"participants":[{"id":"auditor","node":node,"why":"The supplier keeps the receipts."}],
-		"shape":{"one":"auditor","why":"One supplier owns the records."},"threads":[],
+		"threads":[],
 		"entry_points":["auditor"],"exit_points":["auditor"],"why_entry_exit":"Return the audit."})
 }
 
@@ -222,7 +222,6 @@ fn person_team(person: &str, why: &str) -> Value {
 			{"id":"a","agent":"research@1.0.0","why":"standard"},
 			{"id":"p","person":person,"why":why}
 		],
-		"shape":{"star":{"hub":"a","spokes":["p"]},"why":"The hub asks the person."},
 		"threads":[{"id":"link-ap","participants":["a","p"],"writers":["a","p"],"ask":[],"pass":[],"why":"standard"}],
 		"entry_points":["a"],"exit_points":["a"],"why_entry_exit":"standard"
 	})
@@ -274,7 +273,7 @@ async fn a_participants_request_for_another_kind_of_seat_needs_the_requester(
 			.as_array_mut()
 			.unwrap()
 			.push(json!({"id":"p","person":"requester","why":"standard"}));
-		changed["shape"]["star"]["spokes"] = json!(["b", "p"]);
+
 		changed["threads"].as_array_mut().unwrap().push(
 			json!({"id":"link-ap","participants":["a","p"],"writers":["a"],"ask":[],"pass":[],"why":"standard"}),
 		);
@@ -312,7 +311,7 @@ async fn an_edit_by_someone_other_than_the_requester_is_not_a_confirmation(
 	register_external_agent(&scenario.app, &scenario.token, json!(node)).await;
 	let doc = json!({
 		"participants":[{"id":"worker","external_agent":"claude-ext@1.0.0","why":"standard"}],
-		"shape":{"one":"worker","why":"standard"},"threads":[],
+		"threads":[],
 		"entry_points":["worker"],"exit_points":["worker"],"why_entry_exit":"standard"
 	});
 	let bob = common::issued_credential(&scenario.runtime.store, "acme", "bob").await;
@@ -450,7 +449,6 @@ async fn a_member_that_does_not_write_to_the_person_cannot_ask_them(
 			{"id":"b","agent":"research@1.0.0","why":"standard"},
 			{"id":"p","person":"bob","why":"Bob can confirm the total."}
 		],
-		"shape":{"star":{"hub":"a","spokes":["b","p"]},"why":"The hub needs both."},
 		"threads":[
 			{"id":"link-ab","participants":["a","b"],"writers":["a","b"],"ask":[["a","b"]],"pass":[],"why":"standard"},
 			{"id":"link-ap","participants":["a","p"],"writers":["a","p"],"ask":[],"pass":[],"why":"standard"}
@@ -513,8 +511,11 @@ async fn a_member_that_does_not_write_to_the_person_cannot_ask_them(
 async fn register_topology(team: &SavedTeam, id: &str, document: &Value) -> Value {
 	let reference = json!({"id":id,"version":"1.0.0"});
 	let node = NodeAddress::derived(team.runtime.config.deployment.as_str(), "acme");
-	let entry = json!({"id":id,"version":"1.0.0","kind":"topology",
-		"name":{"en":id},"description":{"en":"A saved team"},"config":document});
+	let topology: aidash_domain::topology::Topology =
+		serde_json::from_value(document.clone()).unwrap();
+	let playbook = aidash_domain::playbook::Playbook::from_topology(&topology, "A saved team");
+	let entry = json!({"id":id,"version":"1.0.0","kind":"playbook",
+		"name":{"en":id},"description":{"en":"A saved team"},"config":playbook});
 	let (status, registered) = common::post(&team.app, &team.token, "/api/registry", entry).await;
 	assert_eq!(status, 200, "{registered}");
 	let (status, approved) = common::post(
@@ -547,7 +548,7 @@ async fn duty_naming(team: &SavedTeam, title: &str, reference: &Value) -> (u16, 
 		&team.token,
 		"PATCH",
 		&format!("/api/duties/{id}"),
-		json!({"saved_topology":reference,
+		json!({"playbook":reference,
 			"task_model":{"model":{"id":"model","version":"1.0.0"}}}),
 	)
 	.await;
@@ -564,6 +565,7 @@ async fn an_event_a_team_member_booked_wakes_the_conductor(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
+	enable_duty_webhooks(&fixture.application).await;
 	let team = saved_team(&fixture).await;
 	let duty = team.duty(json!({})).await;
 	let (status, trigger) = common::post(
@@ -690,7 +692,7 @@ async fn a_revoked_saved_topology_stops_the_duty_at_its_next_tick(
 	assert_eq!(status, 200, "{read}");
 	assert_eq!(read["duty"]["halt"], "agent_version_unusable", "{read}");
 	assert_eq!(
-		read["duty"]["halt_reason"], "Topology duty-team@1.0.0 can no longer be started",
+		read["duty"]["halt_reason"], "Playbook duty-team@1.0.0 can no longer be started",
 		"{read}"
 	);
 }
@@ -737,8 +739,7 @@ async fn a_duty_team_with_a_person_seat_starts_only_when_that_person_can_read_th
 		document["participants"][0].clone(),
 		{"id":"checker","person":person,"why":"A person confirms the result."}
 	]);
-	document["shape"] =
-		json!({"star":{"hub":"worker","spokes":["checker"]},"why":"The worker asks the person."});
+
 	document["threads"] = json!([{"id":"check","participants":["worker","checker"],"writers":["worker","checker"],"ask":[],"pass":[],"why":"Confirm the result."}]);
 	document["entry_points"] = json!(["worker"]);
 	document["exit_points"] = json!(["worker"]);

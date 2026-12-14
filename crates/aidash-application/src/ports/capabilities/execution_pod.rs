@@ -10,6 +10,10 @@ pub enum ExecutionPodErrorCode {
 	StaleGeneration,
 	/// The Task Layer volume no longer exists, so its bytes cannot be read or pruned.
 	LayerGone,
+	/// The final check found a claim. Its identity must be re-established.
+	LayerPresent,
+	/// The claim or backing volume does not match the recorded placement.
+	UnconfirmedLayerVolume,
 	NodeCacheFull,
 	/// The Space Base is still being sent to the Runner. A wait, not a failure (#1424).
 	SpaceBaseStaging,
@@ -194,6 +198,8 @@ impl ExecutionPodErrorCode {
 			| SessionInterrupted
 			| RunnerInternalError
 			| LayerGone
+			| LayerPresent
+			| UnconfirmedLayerVolume
 			| Unknown(_) => RecoveryOwner::Environment,
 		}
 	}
@@ -216,6 +222,8 @@ impl From<&str> for ExecutionPodErrorCode {
 			"pod_unavailable" => Self::PodUnavailable,
 			"stale_generation" => Self::StaleGeneration,
 			"layer_gone" => Self::LayerGone,
+			"layer_present" => Self::LayerPresent,
+			"unconfirmed_layer_volume" => Self::UnconfirmedLayerVolume,
 			"node_cache_full" => Self::NodeCacheFull,
 			"space_base_staging" => Self::SpaceBaseStaging,
 			"space_base_staging_stalled" => Self::SpaceBaseStagingStalled,
@@ -297,6 +305,8 @@ impl std::fmt::Display for ExecutionPodErrorCode {
 			Self::PodUnavailable => "pod_unavailable",
 			Self::StaleGeneration => "stale_generation",
 			Self::LayerGone => "layer_gone",
+			Self::LayerPresent => "layer_present",
+			Self::UnconfirmedLayerVolume => "unconfirmed_layer_volume",
 			Self::NodeCacheFull => "node_cache_full",
 			Self::SpaceBaseStaging => "space_base_staging",
 			Self::SpaceBaseStagingStalled => "space_base_staging_stalled",
@@ -492,6 +502,11 @@ pub struct ExecutionPodSettings {
 	/// Size of a new Task Pod, resolved independently of this Space's limits.
 	#[serde(skip)]
 	pub task_capacity: Option<aidash_domain::scratch::execution_pod::PodCapacity>,
+	/// How the Pod's requests start and the floor they may shrink to (#1503).
+	/// The Runner falls back to the built-in values when an older server
+	/// omits it.
+	#[serde(default)]
+	pub task_reservation: aidash_domain::scratch::execution_pod::TaskPodReservation,
 	pub memory_bytes: u64,
 	pub capacity_bytes: u64,
 	pub docker_enabled: bool,
@@ -508,6 +523,24 @@ impl ExecutionPodSettings {
 			memory_bytes: self.memory_bytes,
 			storage_bytes: self.capacity_bytes,
 		}
+	}
+
+	/// Whether `other` describes the same Pod. `task_capacity` only sizes a Pod
+	/// still to be placed: a context rebuilt without placing leaves it unset, so
+	/// it is not part of the Pod's identity (#1483).
+	pub fn same_pod(&self, other: &Self) -> bool {
+		let unplaced = |settings: &Self| Self {
+			task_capacity: None,
+			..settings.clone()
+		};
+		unplaced(self) == unplaced(other)
+	}
+
+	pub fn use_task_placement(&mut self, placement: &crate::scratch::space_base::TaskPlacement) {
+		self.use_task_capacity(placement.capacity);
+		self.task_reservation = placement
+			.reservation
+			.unwrap_or_else(|| self.task_reservation.within(placement.capacity));
 	}
 
 	pub fn use_task_capacity(
@@ -696,6 +729,9 @@ pub struct FilePatchRequest {
 	pub claim_id: uuid::Uuid,
 	/// Only the original admission can apply the patch. Retries reconcile its receipt.
 	pub apply: bool,
+	/// Require the Runner to independently validate a cleanup-only patch.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub delete_only: bool,
 	pub patch: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -1034,6 +1070,11 @@ mod tests {
 			),
 			("command_refused", ExecutionPodErrorCode::CommandRefused),
 			("layer_gone", ExecutionPodErrorCode::LayerGone),
+			("layer_present", ExecutionPodErrorCode::LayerPresent),
+			(
+				"unconfirmed_layer_volume",
+				ExecutionPodErrorCode::UnconfirmedLayerVolume,
+			),
 		] {
 			let code = ExecutionPodErrorCode::from(wire);
 			assert_eq!(code, expected);

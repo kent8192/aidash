@@ -40,6 +40,23 @@ impl Scope for Lease {
 		self.data.rows.insert(r.id, r.clone());
 		Ok(())
 	}
+	async fn save_refresh(&mut self, row: &OAuthConnection) -> Result<()> {
+		let existing = self
+			.data
+			.rows
+			.get_mut(&row.id)
+			.filter(|existing| {
+				existing.tenant == self.owner.tenant && existing.subject == self.owner.subject
+			})
+			.ok_or(Error::Forbidden)?;
+		existing.state = row.state;
+		existing.pinned_version.clone_from(&row.pinned_version);
+		existing.scopes.clone_from(&row.scopes);
+		existing.access_expires_at = row.access_expires_at;
+		existing.updated_at = row.updated_at;
+		existing.revision = row.revision;
+		Ok(())
+	}
 	async fn delete(&mut self, id: Uuid) -> Result<()> {
 		self.data.rows.remove(&id);
 		Ok(())
@@ -66,6 +83,22 @@ impl Repository for Repo {
 			owner: owner.clone(),
 			fail: self.fail_commit.clone(),
 		}))
+	}
+	async fn prune_candidates(
+		&self,
+		after: Option<Uuid>,
+		limit: usize,
+	) -> Result<Vec<OAuthConnection>> {
+		Ok(self
+			.rows
+			.lock()
+			.await
+			.rows
+			.values()
+			.filter(|r| r.state == ConnectionState::Active && after.is_none_or(|id| r.id > id))
+			.take(limit)
+			.cloned()
+			.collect())
 	}
 	async fn owners(&self, tenant: &str) -> Result<Vec<Owner>> {
 		Ok(self
@@ -124,7 +157,7 @@ impl Repository for Repo {
 type SecretVersions = BTreeMap<String, String>;
 type SecretResources = BTreeMap<String, (String, SecretVersions)>;
 #[derive(Default)]
-struct Secrets(StdMutex<SecretResources>, AtomicUsize);
+struct Secrets(StdMutex<SecretResources>, AtomicUsize, AtomicBool);
 /// A pre-Connection Store retains its existing operations and inherits the
 /// port's refusal for the new namespace.
 struct LegacyStore(Arc<Secrets>);
@@ -179,6 +212,9 @@ impl Store for Secrets {
 		Ok(pin)
 	}
 	async fn versions(&self, t: &str, r: &str) -> Result<Vec<String>> {
+		if self.2.load(Ordering::SeqCst) {
+			return Err(Error::Forbidden);
+		}
 		let data = self.0.lock().unwrap();
 		Ok(data
 			.get(r)
@@ -190,6 +226,9 @@ impl Store for Secrets {
 		self.destroy(t, v).await
 	}
 	async fn destroy(&self, t: &str, v: &str) -> Result<()> {
+		if self.2.load(Ordering::SeqCst) {
+			return Err(Error::Forbidden);
+		}
 		for (_, (tenant, versions)) in self.0.lock().unwrap().iter_mut() {
 			if tenant == t {
 				versions.remove(v);
@@ -790,6 +829,9 @@ struct Calls {
 	revokes: AtomicUsize,
 	mode: AtomicUsize,
 	pins: StdMutex<Vec<String>>,
+	hold_route: AtomicBool,
+	entered: tokio::sync::Notify,
+	release: tokio::sync::Notify,
 }
 #[async_trait]
 impl ConnectionCalls for Calls {
@@ -840,6 +882,10 @@ impl ConnectionCalls for Calls {
 	}
 	async fn route(&self, _: &str, _: Uuid, version: &str, _: SecretCall) -> Result<SecretRoute> {
 		self.pins.lock().unwrap().push(version.into());
+		if self.hold_route.load(Ordering::SeqCst) {
+			self.entered.notify_one();
+			self.release.notified().await;
+		}
 		Ok(SecretRoute {
 			base: Url::parse("https://broker.example/v1/forward").unwrap(),
 			token: "opaque-capability".into(),
@@ -1034,22 +1080,56 @@ async fn delayed_broker_cleanup_keeps_newer_rotation_receipts_until_a_pin_commit
 			);
 		}
 	}
+	f.secrets.2.store(true, Ordering::SeqCst);
 	f.service
 		.brokered_route(&f.owner, "https://mcp.example/mcp", broker_call())
 		.await
 		.unwrap();
-	let pins = f
-		.secrets
-		.versions(&f.owner.tenant, &row.secret_resource)
-		.await
-		.unwrap();
+	f.secrets.2.store(false, Ordering::SeqCst);
+	assert_eq!(f.service.prune_page(None).await.unwrap().cleaned, 0);
 	assert_eq!(
-		pins,
-		vec![
-			format!("{}/versions/100", row.secret_resource),
-			format!("{}/versions/101", row.secret_resource)
-		]
+		f.secrets
+			.versions(TENANT, &row.secret_resource)
+			.await
+			.unwrap()
+			.len(),
+		3
 	);
-	f.service.disconnect(&f.owner, row.id).await.unwrap();
-	assert_eq!(calls.revokes.load(Ordering::SeqCst), 2);
+	// An expired pin brings the route through refresh while the pass also
+	// considers this connection. Both use the same owner lock.
+	f.repo
+		.rows
+		.lock()
+		.await
+		.rows
+		.get_mut(&row.id)
+		.unwrap()
+		.access_expires_at = Some(Utc::now());
+	calls.hold_route.store(true, Ordering::SeqCst);
+	let route = f
+		.service
+		.brokered_route(&f.owner, "https://mcp.example/mcp", broker_call());
+	tokio::pin!(route);
+	tokio::select! {
+		_ = calls.entered.notified() => {},
+		result = &mut route => panic!("route returned before releasing the owner lock: {}", result.is_ok()),
+	}
+	let pass = f.service.prune_page(None);
+	tokio::pin!(pass);
+	assert!(futures_util::poll!(&mut pass).is_pending());
+	calls.release.notify_one();
+	route.await.unwrap();
+	assert_eq!(pass.await.unwrap().failed, 0);
+	let pass = f.service.prune_page(None).await.unwrap();
+	assert_eq!(pass.failed, 0);
+	assert_eq!(f.service.prune_page(None).await.unwrap().cleaned, 0);
+	let pin = format!("{}/versions/101", row.secret_resource);
+	assert_eq!(f.repo.rows.lock().await.rows[&row.id].pinned_version, pin);
+	assert_eq!(
+		f.secrets
+			.versions(TENANT, &row.secret_resource)
+			.await
+			.unwrap(),
+		[pin]
+	);
 }

@@ -204,7 +204,7 @@ async fn duplicate_flood_preserves_fallback_and_idle_revocation(
 	until(|| fixture.service.snapshot().query_causes[0] == 4).await;
 	let first = fixture.emit(fixture.threads[0], 1).await;
 	let missed = fixture.emit(fixture.threads[1], 2).await;
-	let nats = async_nats::connect(&fixture.f.config.nats_url)
+	let nats = aidash_integrations::nats::connection::connect(&fixture.f.config.nats_url)
 		.await
 		.unwrap();
 	let subject = format!(
@@ -310,7 +310,7 @@ async fn notification_during_initial_authority_read_is_retained(
 	assert_eq!(response.status, 200);
 	until(|| fixture.service.snapshot().registered_scopes == 1).await;
 	let event = fixture.emit(ws, 2).await;
-	let nats = async_nats::connect(&fixture.f.config.nats_url)
+	let nats = aidash_integrations::nats::connection::connect(&fixture.f.config.nats_url)
 		.await
 		.unwrap();
 	hint(

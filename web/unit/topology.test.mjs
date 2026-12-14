@@ -1,47 +1,61 @@
-import test from "node:test";
+import { test } from "node:test";
 import assert from "node:assert/strict";
-import { memberKind, roundsOf, shapeName } from "../src/topology/document.ts";
-import { layout, roundLabels } from "../src/topology/layout.ts";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { bundleForTest } from "./bundle-for-test.mjs";
+import { effectiveControl, memberKind } from "../src/topology/document.ts";
+import { layout } from "../src/topology/layout.ts";
 import {
   changesTo,
   checkDocument,
-  drawableDocument,
+  connectThread,
   editableDocument,
   reapply,
 } from "../src/topology/edit-model.ts";
+import {
+  countJudgmentHolds,
+  formatWaveLabel,
+  isTerminalQueueItemStatus,
+  itemJoinParticipants,
+  itemJudgmentState,
+  latestEvidenceCheck,
+  resolveSelectedItem,
+  resolveSelectedQueue,
+  sortedItemHistory,
+  translateItemLabel,
+} from "../src/topology/work-queue-view.ts";
 
 import {
   DEPENDENCY_LABEL_WIDTH,
   dependencyEdges,
   routeDependencies,
 } from "../src/topology/task-plan-edges.ts";
-test("nested regions contain each Participant once, including shared overlay members", () => {
-  const ring = {
-    ring: { order: ["a", "b", "c"], rounds: 3 },
-    why: "iteration",
-  };
-  const shape = { overlay: [ring, { one: "b", why: "review" }], why: "both" };
-  const drawn = layout({
-    shape,
-    participants: ["a", "b", "c"].map((id) => ({ id })),
-  });
-  assert.equal(drawn.positions.size, 3);
-  assert.equal(drawn.regions[0].shape.name, "overlay");
-  assert.equal(drawn.regions[1].y > drawn.regions[0].y, true);
-  assert.equal(roundLabels({ shape })("c", "a"), 3);
-  assert.equal(roundLabels({ shape })("a", "c"), undefined);
-});
-
+import {
+  activeRevisions,
+  buildEditProposal,
+  createDraftMigration,
+  detectStaleMappings,
+  mappingKind,
+  migrationAwaitingApproval,
+  migrationDiff,
+  migrationVisualLinks,
+  participantChanges,
+  reconcileConcurrentUpdate,
+  resolveSelectedPiece,
+  sanitizeMigrationRecord,
+  sanitizeWorkPieces,
+  tracePieceLineage,
+  validateMigrationDraft,
+} from "../src/topology/migration.ts";
 const one = {
   participants: [{ id: "a", agent: "worker@1", why: "standard" }],
   threads: [],
-  shape: { one: "a", why: "standard" },
   entry_points: ["a"],
   exit_points: ["a"],
   why_entry_exit: "standard",
 };
 
-test("cheap checks agree with one-agent shape and diagnose an unknown exit and empty reason", () => {
+test("cheap checks agree with one participant and diagnose an unknown exit and empty reason", () => {
   assert.deepEqual(checkDocument(JSON.stringify(one)), []);
   assert.match(
     checkDocument(
@@ -99,12 +113,29 @@ test("slim Participants allow external_agent and reject draft, role, tools, secr
   assert.ok(checkDocument(JSON.stringify(draft)).length > 0);
 });
 
+test("a Node may name a remote Agent but cannot set its model", () => {
+  const doc = structuredClone(one);
+  const participant = doc.participants[0];
+  participant.node = "aidash://peer/brave-otter-k3m9q2xa";
+  participant.agent = "reviewer@1.2.3";
+  assert.equal(memberKind(participant), "node");
+  assert.deepEqual(editableDocument(JSON.stringify(doc)).participants, [
+    participant,
+  ]);
+  assert.deepEqual(checkDocument(JSON.stringify(doc)), []);
+  for (const extra of [{ model: "model" }, { agent: 4 }, { person: "alex" }]) {
+    const invalid = { ...doc, participants: [{ ...participant, ...extra }] };
+    assert.equal(editableDocument(JSON.stringify(invalid)), null);
+  }
+});
+
 test("reapplying retains concurrent Participants, load_balancing, and edits to untouched fields", () => {
   const base = {
     ...one,
     load_balancing: [
       {
         queue: "ingest",
+        members: ["a"],
         scaling: { mode: "dynamic" },
         completion_criteria: "Every record is ingested",
         why: "Dynamic scaling",
@@ -125,390 +156,255 @@ test("reapplying retains concurrent Participants, load_balancing, and edits to u
   assert.deepEqual(merged.load_balancing[0].scaling, { mode: "dynamic" });
 });
 
-test("only identical parallel components above eighty members collapse", () => {
-  const members = Array.from({ length: 81 }, (_, i) => ({
-    ...one.participants[0],
-    id: "a" + i,
-  }));
-  const draw = (n) =>
-    layout({
-      ...one,
-      participants: members.slice(0, n),
-      shape: {
-        parallel: members
-          .slice(0, n)
-          .map((m) => ({ one: m.id, why: "Independent scan" })),
-        why: "Fan out",
-      },
-    });
-  assert.equal(draw(80).positions.size, 80);
-  const stacked = draw(81);
-  assert.equal(stacked.positions.size, 1);
-  assert.equal(stacked.regions[1].shape.copies, 81);
-  members[80].agent = "writer@2";
-  assert.equal(draw(81).positions.size, 2);
+const participant = (id) => ({ ...one.participants[0], id });
+const thread = (id, a, b) => ({
+  id,
+  participants: [a, b],
+  writers: [a, b],
+  ask: [],
+  pass: [[a, b]],
+  why: "Handoff",
+});
+const validate = (doc, cap) => checkDocument(JSON.stringify(doc), cap);
+
+test("the old shape field is refused and a free-form graph can be edited", () => {
+  const legacy = { ...one, shape: { one: "a", why: "standard" } };
+  assert.match(validate(legacy).join(), /Remove shape/);
+  assert.equal(editableDocument(JSON.stringify(legacy)), null);
+  const doc = {
+    ...one,
+    participants: ["a", "b", "c", "d"].map(participant),
+    threads: [
+      thread("ab", "a", "b"),
+      thread("ac", "a", "c"),
+      thread("bc", "b", "c"),
+      thread("cd", "c", "d"),
+    ],
+    exit_points: ["d"],
+  };
+  assert.deepEqual(validate(doc), []);
+  assert.deepEqual(editableDocument(JSON.stringify(doc)), doc);
+});
+
+test("drawing creates one edge and extending it adds spokes while preserving traffic and writers", () => {
+  const doc = { ...one, participants: ["a", "b", "c", "d"].map(participant) };
+  const created = connectThread(doc, "a", { kind: "participant", id: "b" });
+  assert.deepEqual(created.doc.threads[0], {
+    id: created.id,
+    participants: ["a", "b"],
+    writers: ["a", "b"],
+    ask: [],
+    pass: [],
+    why: "",
+  });
+  assert.equal(layout(created.doc).edges[0].segments.length, 1);
+  const extended = connectThread(created.doc, "c", {
+    kind: "thread",
+    id: created.id,
+  });
+  const edge = layout(extended.doc).edges[0];
+  assert.equal(edge.point, true);
+  assert.deepEqual(
+    edge.segments.map(({ from }) => from),
+    ["a", "b", "c"],
+  );
+  assert.deepEqual(edge.thread.writers, ["a", "b"]);
+  assert.equal(edge.thread.wake, "named");
+  assert.equal(
+    connectThread(extended.doc, "c", { kind: "thread", id: edge.thread.id }),
+    undefined,
+  );
+  assert.equal(doc.threads.length, 0);
 });
 
 test("board notes make a non-carrier reachable from an entering writer", () => {
-  const doc = {
+  const board = {
     ...one,
-    participants: ["a", "b", "c"].map((id) => ({ ...one.participants[0], id })),
-    shape: {
-      board: { members: ["a", "b", "c"], wake: "named" },
-      why: "standard",
-    },
+    participants: [
+      participant("a"),
+      participant("b"),
+      { id: "p", person: "reviewer", why: "Read notes" },
+    ],
     threads: [
       {
-        id: "room",
-        participants: ["a", "b", "c"],
+        id: "board",
+        participants: ["a", "b", "p"],
         writers: ["a"],
         ask: [],
         pass: [],
         wake: "named",
-        why: "standard",
+        why: "Notify reviewers",
       },
     ],
   };
-  assert.deepEqual(checkDocument(JSON.stringify(doc)), []);
-  assert.ok(
-    checkDocument(
-      JSON.stringify({ ...doc, threads: [{ ...doc.threads[0], writers: [] }] }),
-    ).some((v) => v.includes("Unreachable")),
-  );
+  assert.deepEqual(validate(board), []);
 });
 
-test("a substituted ring returns at the replacement's local exit", () => {
-  const shape = {
-    substitute: {
-      in: { ring: { order: ["a", "slot"], rounds: 3 }, why: "repeat" },
-      replace: "slot",
-      with: { chain: ["writer", "checker"], why: "review" },
-    },
-    why: "Specialists",
+function cyclic(back) {
+  const closing = thread("ba", "b", "a");
+  if (back !== undefined) closing.back = [back];
+  return {
+    ...one,
+    participants: ["a", "b"].map(participant),
+    threads: [thread("ab", "a", "b"), closing],
   };
-  const rounds = roundLabels({
-    shape,
-    entry_points: ["a"],
-    exit_points: ["a"],
+}
+
+test("Back Passes mark explicit pass pairs and bounded control defaults to fixed", () => {
+  assert.match(validate(cyclic()).join(), /Declare a Back Pass/);
+  const back = { pair: ["b", "a"], rounds: 4 };
+  const doc = cyclic(back);
+  assert.deepEqual(validate(doc, 4), []);
+  assert.equal(effectiveControl(back), "fixed");
+  assert.match(validate(doc, 3).join(), /lower rounds to 3/);
+  assert.match(
+    validate(cyclic({ ...back, rounds: 0 })).join(),
+    /positive integer/,
+  );
+  assert.match(
+    validate(cyclic({ ...back, pair: ["a", "b"] })).join(),
+    /also be a pass in this Thread/,
+  );
+  const duplicate = structuredClone(doc);
+  duplicate.threads[1].back.push(back);
+  assert.match(validate(duplicate).join(), /Duplicate Back Pass/);
+
+  const changed = cyclic({ ...back, control: "break_continue" });
+  assert.equal(effectiveControl(changed.threads[1].back[0]), "break_continue");
+  assert.deepEqual(
+    changesTo(doc, changed).map(({ path }) => path),
+    ["/threads/ba/back"],
+  );
+  const latest = structuredClone(doc);
+  latest.threads[1].why = "Concurrent reason";
+  assert.deepEqual(reapply(doc, changed, latest).threads[1], {
+    ...changed.threads[1],
+    why: "Concurrent reason",
   });
-  assert.equal(rounds("checker", "a"), 3);
-  assert.equal(rounds("writer", "a"), undefined);
 });
 
-test("queued parallel shapes lay out, resolve roundLabels, and validate; a standalone queue is refused", () => {
-  const parallelQueued = {
-    participants: [
-      { id: "ocr", agent: "ocr@1.0.0", why: "Extract document fields" },
-    ],
-    shape: {
-      parallel: {
-        queue: "ingest-docs",
-        body: { one: "ocr", why: "Single document" },
-      },
-      why: "Dynamic document ingestion",
-    },
-    threads: [],
-    entry_points: ["ocr"],
-    exit_points: ["ocr"],
-    why_entry_exit: "standard",
-    load_balancing: [
-      {
-        queue: "ingest-docs",
-        source: { glob: "docs/*.pdf" },
-        completion_criteria: "Each PDF is transcribed",
-        why: "Dynamic scaling across client files",
-      },
-    ],
-  };
-  assert.deepEqual(checkDocument(JSON.stringify(parallelQueued)), []);
-  assert.ok(drawableDocument(JSON.stringify(parallelQueued)));
-  const drawn = layout(parallelQueued);
-  assert.equal(drawn.positions.size, 1);
-  assert.equal(drawn.regions[0].shape.name, "parallel");
-  assert.equal(drawn.regions[0].shape.queue, "ingest-docs");
-  assert.equal(roundLabels(parallelQueued)("ocr", "ocr"), undefined);
-
-  const queuedLoop = {
-    ...parallelQueued,
-    shape: {
-      parallel: {
-        queue: "ingest-docs",
-        body: {
-          loop: {
-            body: { chain: ["ocr", "verify"], why: "Extract and check" },
-            rounds: 2,
-          },
-          why: "Iterative check",
-        },
-      },
-      why: "Queued loop",
-    },
-    participants: [
-      { id: "ocr", agent: "ocr@1.0.0", why: "Extract" },
-      { id: "verify", external_agent: "codex@1.0.0", why: "Verify" },
-    ],
-    threads: [
-      {
-        id: "extract-verify",
-        participants: ["ocr", "verify"],
-        writers: ["ocr", "verify"],
-        ask: [],
-        pass: [
-          ["ocr", "verify"],
-          ["verify", "ocr"],
-        ],
-        why: "Loop",
-      },
-    ],
-    exit_points: ["verify"],
-  };
-  assert.equal(shapeName(queuedLoop.shape), "parallel");
-  assert.deepEqual(checkDocument(JSON.stringify(queuedLoop)), []);
-  const queuedDrawn = layout(queuedLoop);
-  assert.equal(queuedDrawn.regions[0].shape.name, "parallel");
-  assert.equal(queuedDrawn.regions[0].shape.queue, "ingest-docs");
-  assert.equal(roundLabels(queuedLoop)("verify", "ocr"), 2);
-
-  // A Work Queue is not a shape of its own (#1397).
-  const standaloneQueue = {
-    ...queuedLoop,
-    shape: {
-      queue: "ingest-docs",
-      body: queuedLoop.shape.parallel.body,
-      why: "Queued loop",
-    },
-  };
-  assert.notDeepEqual(checkDocument(JSON.stringify(standaloneQueue)), []);
+test("each independent cycle needs a Back Pass even when cycles share a participant", () => {
+  const doc = cyclic({ pair: ["b", "a"], rounds: 4 });
+  doc.participants.push(participant("c"));
+  doc.threads.push(thread("ac", "a", "c"), thread("ca", "c", "a"));
+  assert.match(validate(doc).join(), /Declare a Back Pass/);
 });
 
-test("queued star.spokes with subgraph and external_agent lays out and validates load_balancing", () => {
-  const consulting = {
-    participants: [
-      { id: "hub", agent: "engagement-manager@1.0.0", why: "Issue framing" },
-      {
-        id: "slide_author",
-        external_agent: "claude-code-slides@1.0.0",
-        why: "Chapter slide authoring",
-      },
-      {
-        id: "fact_checker",
-        agent: "fact-checker@1.0.0",
-        why: "Independent figure verification",
-      },
-    ],
-    shape: {
-      star: {
-        hub: "hub",
-        spokes: [
-          {
-            queue: "slide-sections",
-            body: {
-              chain: ["slide_author", "fact_checker"],
-              why: "Author and verify each chapter",
-            },
-          },
-        ],
-      },
-      why: "Dispatch chapter waves",
+test("an unbounded Back Pass defaults to break/continue and needs an exit outside its cycle", () => {
+  const back = { pair: ["b", "a"] };
+  const doc = cyclic(back);
+  assert.equal(effectiveControl(back), "break_continue");
+  assert.match(validate(doc).join(), /needs a pass out/);
+  assert.match(
+    validate(cyclic({ ...back, control: "fixed" })).join(),
+    /requires break\/continue/,
+  );
+  doc.participants.push(participant("c"));
+  doc.threads.push(thread("bc", "b", "c"));
+  doc.exit_points = ["c"];
+  assert.deepEqual(validate(doc), []);
+  doc.threads[2].wake = null;
+  assert.ok(editableDocument(JSON.stringify(doc)));
+});
+
+test("a break/continue holder needs an ordinary pass or must be an Exit Point", () => {
+  for (const back of [
+    { pair: ["b", "a"], rounds: 4, control: "break_continue" },
+    { pair: ["b", "a"] },
+  ]) {
+    const doc = cyclic(back);
+    doc.participants.push(participant("c"));
+    doc.threads.push(thread("ac", "a", "c"));
+    doc.exit_points = ["c"];
+    assert.deepEqual(validate(doc), [
+      "/threads/1/back/0: b closes a break/continue loop but has nowhere to go on break. Give it a pass pair that is not a Back Pass, or make it an Exit Point.",
+    ]);
+    doc.exit_points.push("b");
+    assert.deepEqual(validate(doc), []);
+    doc.exit_points.pop();
+    doc.threads[2] = thread("bc", "b", "c");
+    assert.deepEqual(validate(doc), []);
+  }
+});
+
+const queued = {
+  ...one,
+  participants: ["a", "b", "c", "d"].map(participant),
+  threads: [
+    thread("ab", "a", "b"),
+    thread("bc", "b", "c"),
+    thread("cd", "c", "d"),
+  ],
+  exit_points: ["d"],
+  load_balancing: [
+    {
+      queue: "docs",
+      members: ["b", "c"],
+      scaling: { mode: "dynamic" },
+      completion_criteria: "Each document is summarized",
+      why: "Process a batch",
     },
-    threads: [
-      {
-        id: "hub-to-author",
-        participants: ["hub", "slide_author"],
-        writers: ["hub", "slide_author"],
-        ask: [["hub", "slide_author"]],
-        pass: [],
-        why: "standard",
-      },
-      {
-        id: "author-to-check",
-        participants: ["slide_author", "fact_checker"],
-        writers: ["slide_author", "fact_checker"],
-        ask: [],
-        pass: [["slide_author", "fact_checker"]],
-        why: "standard",
-      },
-    ],
-    entry_points: ["hub"],
-    exit_points: ["hub"],
-    why_entry_exit: "standard",
-    load_balancing: [
-      {
-        queue: "slide-sections",
-        scaling: { mode: "dynamic" },
-        completion_criteria: "Each chapter section is drafted",
-        why: "Scale chapters dynamically",
-      },
-    ],
-  };
+  ],
+};
 
-  assert.deepEqual(checkDocument(JSON.stringify(consulting)), []);
-  assert.ok(drawableDocument(JSON.stringify(consulting)));
-  const drawn = layout(consulting);
-  assert.equal(drawn.positions.size, 3);
-  const starRegion = drawn.regions.find((r) => r.shape.name === "star");
-  const queueRegion = drawn.regions.find(
-    (r) => r.shape.queue === "slide-sections",
-  );
-  assert.ok(starRegion);
-  assert.ok(queueRegion);
-  assert.equal(queueRegion.shape.name, "chain");
-  assert.deepEqual(queueRegion.shape.ids, ["slide_author", "fact_checker"]);
-
-  // The protective ceiling is a person's control, never a document field.
-  const carryingLimit = structuredClone(consulting);
-  carryingLimit.load_balancing[0].scaling = {
-    mode: "dynamic",
-    max_concurrency: 6,
-    why_limit: "Protect ACP quota",
-  };
-  assert.ok(
-    checkDocument(JSON.stringify(carryingLimit)).some((e) =>
-      e.includes("A person sets max_concurrency"),
-    ),
+test("a Work Queue frames just its members and derives its entry and exit from passes", () => {
+  assert.deepEqual(validate(queued), []);
+  const drawn = layout(queued);
+  assert.equal(drawn.frames.length, 1);
+  const frame = drawn.frames[0];
+  assert.equal(frame.queue, "docs");
+  const inside = ([, { x, y }]) =>
+    x > frame.x &&
+    x < frame.x + frame.width &&
+    y > frame.y &&
+    y < frame.y + frame.height;
+  assert.deepEqual(
+    [...drawn.positions].filter(inside).map(([id]) => id),
+    ["b", "c"],
   );
 
-  const orphanLb = structuredClone(consulting);
-  orphanLb.load_balancing.push({
-    queue: "ghost",
-    completion_criteria: "Done",
-    why: "Orphan",
-  });
-  assert.ok(
-    checkDocument(JSON.stringify(orphanLb)).some((e) => e.includes("ghost")),
-  );
+  const draft = structuredClone(queued);
+  draft.threads[0].pass = [];
+  assert.match(validate(draft).join(), /incoming and outgoing passes/);
+  draft.load_balancing[0].members.push("unknown");
+  assert.match(validate(draft).join(), /Unknown Participant unknown/);
+  draft.load_balancing.push({ ...queued.load_balancing[0], queue: "second" });
+  assert.match(validate(draft).join(), /Work Queues cannot overlap/);
+  draft.load_balancing[0].members = [];
+  assert.match(validate(draft).join(), /Choose at least one Participant/);
+});
 
+test("a Work Queue rejects an ask through a non-interface member or a Board crossing its boundary", () => {
+  const doc = structuredClone(queued);
+  doc.threads.push({ ...thread("ac", "a", "c"), pass: [], ask: [["a", "c"]] });
+  assert.match(validate(doc).join(), /must cross the Work Queue boundary/);
+  doc.threads.at(-1).participants.push("b");
+  doc.threads.at(-1).wake = "named";
+  assert.match(validate(doc).join(), /Board ac cannot cross/);
+});
+
+test("queue member changes are tracked and the person-owned concurrency limit stays outside the document", () => {
+  const edited = structuredClone(queued);
+  edited.load_balancing[0].members = ["b"];
+  assert.deepEqual(
+    changesTo(queued, edited).map(({ path }) => path),
+    ["/load_balancing/docs/members"],
+  );
+  assert.deepEqual(validate(edited), []);
   for (const blank of ["", "  ", undefined]) {
-    const noCriteria = structuredClone(consulting);
-    if (blank === undefined)
-      delete noCriteria.load_balancing[0].completion_criteria;
-    else noCriteria.load_balancing[0].completion_criteria = blank;
-    assert.ok(
-      checkDocument(JSON.stringify(noCriteria)).some((e) =>
-        e.includes("completion_criteria"),
-      ),
-    );
+    const invalid = structuredClone(edited);
+    invalid.load_balancing[0].completion_criteria = blank;
+    assert.match(validate(invalid).join(), /completion_criteria/);
     assert.equal(
-      editableDocument(JSON.stringify(noCriteria)) === null,
+      editableDocument(JSON.stringify(invalid)) === null,
       blank === undefined,
     );
   }
-
-  const missingLb = structuredClone(consulting);
-  missingLb.load_balancing = [];
-  assert.ok(
-    checkDocument(JSON.stringify(missingLb)).some((e) =>
-      e.includes("slide-sections"),
-    ),
-  );
-
-  const nested = structuredClone(consulting);
-  nested.shape.star.spokes[0].body = {
-    queue: "inner-q",
-    body: { chain: ["slide_author", "fact_checker"], why: "Inner" },
-    why: "Nested",
-  };
-  nested.load_balancing.push({
-    queue: "inner-q",
-    completion_criteria: "Done",
-    why: "Inner",
-  });
-  // A queue body cannot be a Work Queue: it is not a shape (#1397).
-  assert.notDeepEqual(checkDocument(JSON.stringify(nested)), []);
-});
-
-test("the queue limit stays out of the document the editor sends", () => {
-  const doc = {
-    ...one,
-    shape: {
-      parallel: { queue: "docs", body: { one: "a", why: "standard" } },
-      why: "standard",
-    },
-    load_balancing: [
-      {
-        queue: "docs",
-        scaling: { mode: "dynamic" },
-        completion_criteria: "Each document is summarized",
-        why: "standard",
-      },
-    ],
-  };
-  assert.deepEqual(checkDocument(JSON.stringify(doc)), []);
-
-  // A person changes the limit through its own control, so the document the
-  // editor sends carries no scaling field for it.
-  const edited = structuredClone(doc);
-  edited.load_balancing[0].why = "Fan out the documents";
-  assert.deepEqual(
-    changesTo(doc, edited).map((change) => change.path),
-    ["/load_balancing/docs/why"],
-  );
-  assert.equal(
-    "max_concurrency" in (edited.load_balancing[0].scaling ?? {}),
-    false,
-  );
-
-  const carrying = structuredClone(doc);
-  carrying.load_balancing[0].scaling = {
-    mode: "dynamic",
-    max_concurrency: 4,
-    why_limit: "Protect the renderer",
-  };
-  assert.ok(
-    checkDocument(JSON.stringify(carrying)).some((error) =>
-      error.includes(
-        "A person sets max_concurrency through the queue limit control",
-      ),
-    ),
-  );
-});
-
-test("rounds above the Tenant's person-set ceiling are refused", () => {
-  const ring = {
-    ...one,
-    participants: [
-      { id: "a", agent: "worker@1", why: "standard" },
-      { id: "b", agent: "worker@1", why: "standard" },
-    ],
-    shape: { ring: { order: ["a", "b"], rounds: 4 }, why: "iterate" },
-    threads: [
-      {
-        id: "link-ab",
-        participants: ["a", "b"],
-        writers: ["a", "b"],
-        ask: [],
-        pass: [["a", "b"]],
-        why: "standard",
-      },
-      {
-        id: "link-ba",
-        participants: ["a", "b"],
-        writers: ["a", "b"],
-        ask: [],
-        pass: [["b", "a"]],
-        why: "standard",
-      },
-    ],
-    exit_points: ["a"],
-  };
-  // The cap is a person's Tenant execution setting, not a document field.
-  assert.deepEqual(checkDocument(JSON.stringify(ring)), []);
-  assert.deepEqual(checkDocument(JSON.stringify(ring), 4), []);
-  assert.ok(
-    checkDocument(JSON.stringify(ring), 3).includes(
-      "A person sets the maximum rounds; lower rounds to 3 or ask them to raise the cap.",
-    ),
-  );
-  assert.deepEqual(roundsOf(ring.shape), [4]);
-  assert.deepEqual(
-    roundsOf({
-      loop: {
-        body: { ring: { order: ["a", "b"], rounds: 2 }, why: "inner" },
-        rounds: 3,
-      },
-      why: "outer",
-    }),
-    [3, 2],
+  edited.load_balancing[0].scaling.max_concurrency = 4;
+  edited.load_balancing[0].scaling.why_limit = "Protect the renderer";
+  assert.match(
+    validate(edited).join(),
+    /A person sets max_concurrency through the queue limit control/,
   );
 });
 
@@ -573,4 +469,874 @@ test("Task Plan dependencies reserve label space and reuse a clear gutter lane",
     assert.ok(route.x + DEPENDENCY_LABEL_WIDTH / 2 < gutter);
   }
   assert.equal(nested.line, `M330,100 H${nested.x} V170 H300`);
+});
+
+test("an explicit control must select break/continue without rounds", () => {
+  for (const control of [null, false, "unknown", "fixed", {}, []]) {
+    const doc = cyclic({ pair: ["b", "a"], control });
+    assert.equal(editableDocument(JSON.stringify(doc)), null);
+    assert.match(
+      validate(doc).join(),
+      /\/threads\/1\/back\/0\/control.*requires break\/continue/,
+    );
+  }
+});
+
+test("crossing and repeated edges reserve separate targets clear of Participants", () => {
+  const { edges, positions } = layout({
+    ...one,
+    participants: ["a", "b", "c", "d"].map(participant),
+    threads: [
+      thread("ad", "a", "d"),
+      thread("bc", "b", "c"),
+      thread("again", "a", "d"),
+      thread("ab", "a", "b"),
+      thread("ac", "a", "c"),
+    ],
+  });
+  for (const [index, edge] of edges.entries()) {
+    for (const other of edges.slice(0, index)) {
+      assert.ok(
+        Math.abs(edge.label.x - other.label.x) >= 88 ||
+          Math.abs(edge.label.y - other.label.y) >= 38,
+        edge.thread.id,
+      );
+    }
+    for (const pos of positions.values()) {
+      assert.ok(
+        Math.abs(edge.label.x - pos.x) >= 108 ||
+          Math.abs(edge.label.y - 9 - pos.y) >= 48,
+        edge.thread.id,
+      );
+    }
+  }
+});
+
+test("a pair needs a writer and one holder needs consistent loop controls", () => {
+  const doc = cyclic({
+    pair: ["b", "a"],
+    rounds: 1,
+    control: "break_continue",
+  });
+  doc.threads[0].writers = ["b"];
+  assert.match(validate(doc).join(), /Only a writer may ask or pass from a/);
+  doc.threads[0].writers.push("a");
+  doc.participants.push(participant("c"));
+  doc.threads.push(
+    { ...thread("bc", "b", "c"), back: [{ pair: ["b", "c"], rounds: 1 }] },
+    thread("cb", "c", "b"),
+  );
+  assert.match(validate(doc).join(), /same control for every Back Pass from b/);
+});
+
+test("outside ask into a Work Queue entry is refused with pair and suggestion while exit and internal asks are allowed", () => {
+  const outsideEntryAsk = structuredClone(queued);
+  outsideEntryAsk.threads[0].ask = [["a", "b"]];
+  const entryErrors = validate(outsideEntryAsk).join(" ");
+  assert.match(entryErrors, /a → b/);
+  assert.match(entryErrors, /Pass/);
+  assert.match(entryErrors, /queue_enqueue/);
+
+  const internalAsk = {
+    ...one,
+    participants: ["feeder", "reader", "reviewer", "collector"].map(
+      participant,
+    ),
+    threads: [
+      thread("fr", "feeder", "reader"),
+      {
+        id: "rr",
+        participants: ["reader", "reviewer"],
+        writers: ["reader", "reviewer"],
+        ask: [["reader", "reviewer"]],
+        pass: [],
+        why: "Independent review",
+      },
+      thread("rc", "reader", "collector"),
+    ],
+    entry_points: ["feeder"],
+    exit_points: ["collector"],
+    load_balancing: [
+      {
+        queue: "ocr",
+        members: ["reader", "reviewer"],
+        scaling: { mode: "dynamic" },
+        completion_criteria: "Reviewed OCR output",
+        why: "Process each page",
+      },
+    ],
+  };
+  assert.deepEqual(validate(internalAsk), []);
+
+  const wrongEntry = structuredClone(internalAsk);
+  wrongEntry.entry_points.push("reviewer");
+  assert.match(
+    validate(wrongEntry).join(" "),
+    /Entry Point reviewer must be an entry/,
+  );
+  const sourced = structuredClone(internalAsk);
+  sourced.load_balancing[0].source = {
+    items: [{ item_id: "page", instruction: "Read" }],
+  };
+  assert.match(
+    validate(sourced).join(" "),
+    /queue entry as a Topology Entry Point/,
+  );
+  sourced.entry_points.push("reader");
+  assert.deepEqual(validate(sourced), []);
+
+  const exitAsk = structuredClone(internalAsk);
+  exitAsk.participants.push(participant("expert"));
+  exitAsk.threads.push({
+    id: "re",
+    participants: ["reader", "expert"],
+    writers: ["reader", "expert"],
+    ask: [["reader", "expert"]],
+    pass: [],
+    why: "Consult outside specialist from exit",
+  });
+  assert.deepEqual(validate(exitAsk), []);
+
+  const nonExitAsk = structuredClone(queued);
+  nonExitAsk.participants.push(participant("expert"));
+  nonExitAsk.threads.push({
+    id: "be",
+    participants: ["b", "expert"],
+    writers: ["b", "expert"],
+    ask: [["b", "expert"]],
+    pass: [],
+    why: "Non-exit asks outside",
+  });
+  assert.match(validate(nonExitAsk).join(" "), /b → expert.*exits/);
+});
+
+test("Work Queue view helpers format waves, detect joins, sort history, and drop redacted selections", () => {
+  assert.equal(formatWaveLabel("wave-1"), "wave-1");
+  assert.equal(formatWaveLabel("wave-1", "wave-1"), "wave-1");
+  assert.equal(formatWaveLabel("wave-2", "OCR Batch"), "OCR Batch (wave-2)");
+  assert.equal(formatWaveLabel("wave-3", "OCR Batch"), "OCR Batch (wave-3)");
+
+  const itemDoc = {
+    participants: ["reader", "left", "right", "joiner"].map(participant),
+    threads: [
+      thread("rl", "reader", "left"),
+      thread("rr", "reader", "right"),
+      thread("lj", "left", "joiner"),
+      thread("rj", "right", "joiner"),
+      {
+        ...thread("jr", "joiner", "reader"),
+        back: [{ pair: ["joiner", "reader"], rounds: 2 }],
+      },
+    ],
+    entry_points: ["reader"],
+    exit_points: ["joiner"],
+    why_entry_exit: "Merge parallel checks",
+  };
+  assert.deepEqual(itemJoinParticipants(itemDoc), ["joiner"]);
+
+  assert.deepEqual(
+    sortedItemHistory([
+      { seq: 3, operation: "reply" },
+      { seq: 1, operation: "dispatch" },
+      { seq: 2, operation: "ask" },
+    ]).map((entry) => entry.seq),
+    [1, 2, 3],
+  );
+
+  assert.equal(resolveSelectedQueue("docs", one, []), null);
+  assert.ok(resolveSelectedQueue("docs", queued, [])?.config);
+
+  const summary = {
+    queue: "docs",
+    total: 1,
+    pending: 0,
+    running: 1,
+    waiting_outage: 0,
+    completed: 0,
+    failed: 0,
+    fold_conflicts: 0,
+    cancelled: 0,
+    current_concurrency: 1,
+    circuit_broken: false,
+    items: [
+      {
+        item_id: "page-1",
+        wave: "wave-1",
+        status: "running",
+        output_dir: "/work/page-1",
+      },
+    ],
+  };
+  assert.equal(resolveSelectedItem("page-1", summary)?.item_id, "page-1");
+  assert.equal(
+    resolveSelectedItem("page-1", { ...summary, items: [] }),
+    undefined,
+  );
+
+  const dict = { wqOp_ask: "Ask", awake: "Awake" };
+  const t = (key) => dict[key] ?? key;
+  assert.equal(translateItemLabel(t, "wqOp_", "ask"), "Ask");
+  assert.equal(translateItemLabel(t, "wqStatus_", "awake"), "Awake");
+  assert.equal(translateItemLabel(t, "wqOp_", "custom_step"), "custom_step");
+});
+
+test("Work Queue item localization keys exist in both en-US and ja-JP", () => {
+  const required = [
+    "wqCapacityWaiting",
+    "wqJudgmentHold",
+    "wqJudgmentResumed",
+    "wqEvidenceVerification",
+    "wqFoldConflicts",
+    "wqCancelled",
+    "wqAttempts",
+    "wqWaitReason",
+    "wqRevision",
+    "wqPinnedRevision",
+    "wqExpandItem",
+    "wqCollapseItem",
+    "wqItemDetails",
+    "wqChildTask",
+    "wqItemParticipants",
+    "wqItemTopology",
+    "wqItemHistory",
+    "wqItemOutputs",
+    "wqJoins",
+    "wqRound",
+    "wqRequestId",
+    "wqSavedFiles",
+    "wqOp_dispatch",
+    "wqOp_ask",
+    "wqOp_pass",
+    "wqOp_back_pass",
+    "wqOp_reply",
+    "wqOp_work_return",
+    "wqOp_join",
+    "wqOp_retry",
+    "wqOp_host_return",
+    "wqOp_complete",
+    "wqOp_cancel",
+    "wqOp_judge",
+    "wqOp_judgment_hold",
+    "wqOp_judgment_resumed",
+    "wqOp_evidence_checked",
+  ];
+  for (const name of ["en-US", "ja-JP"]) {
+    const locale = JSON.parse(
+      readFileSync(new URL(`../src/locales/${name}.json`, import.meta.url)),
+    );
+    for (const key of required) assert.ok(locale[key], `${name}: ${key}`);
+  }
+});
+
+test("sanitizers strip private content and drop unknown selected work pieces", () => {
+  const pieces = sanitizeWorkPieces([
+    {
+      id: "piece-1",
+      holder: "writer-a",
+      prompt: "PRIVATE_PROMPT",
+      secrets: ["TOKEN"],
+    },
+    { id: " ", holder: "writer-b" },
+    null,
+  ]);
+  assert.deepEqual(pieces, [{ id: "piece-1", holder: "writer-a" }]);
+  assert.equal(JSON.stringify(pieces).includes("PRIVATE_PROMPT"), false);
+
+  const record = sanitizeMigrationRecord({
+    id: "mig-1",
+    reason: "Split chapters",
+    evidence: "Queue depth grew",
+    from_revision: 1,
+    to_revision: 2,
+    status: "completed",
+    private_notes: "SECRET_INTERNAL_NOTE",
+    mappings: [
+      {
+        sources: ["piece-1"],
+        destinations: [
+          {
+            holder: "writer-b",
+            instruction: "Draft chapters 4-6",
+            units: ["ch-4", "ch-5", "ch-6"],
+            private_payload: "LEAKED",
+          },
+        ],
+        units: ["ch-4", "ch-5", "ch-6"],
+        extra_secret: "HIDDEN",
+      },
+    ],
+  });
+  const serialized = JSON.stringify(record);
+  for (const forbidden of ["SECRET_INTERNAL_NOTE", "LEAKED", "HIDDEN"]) {
+    assert.equal(serialized.includes(forbidden), false);
+  }
+  assert.equal(resolveSelectedPiece("piece-1", pieces, [record]), "piece-1");
+  assert.equal(resolveSelectedPiece("redacted-piece", pieces, [record]), "");
+});
+
+test("lineage tracing, mapping classification, active revisions, and approval detection match ADR 0213", () => {
+  assert.equal(
+    mappingKind({
+      sources: ["p1"],
+      destinations: [
+        { holder: "b", instruction: "part 1" },
+        { holder: "c", instruction: "part 2" },
+      ],
+    }),
+    "split",
+  );
+  assert.equal(
+    mappingKind({
+      sources: ["p1", "p2"],
+      destinations: [{ holder: "d", instruction: "integrate" }],
+    }),
+    "combine",
+  );
+  assert.equal(
+    mappingKind({
+      sources: ["p1", "p2"],
+      destinations: [
+        { holder: "b", instruction: "first" },
+        { holder: "c", instruction: "second" },
+      ],
+    }),
+    "redistribute",
+  );
+  assert.equal(
+    mappingKind({
+      sources: ["p1"],
+      destinations: [],
+      retire_reason: "Obsolete",
+    }),
+    "retire",
+  );
+  assert.equal(
+    mappingKind({
+      sources: [],
+      select_holder: "writer-a",
+      destinations: [{ holder: "writer-b", instruction: "Take over" }],
+    }),
+    "select_holder",
+  );
+  assert.equal(
+    mappingKind({
+      sources: ["p1"],
+      destinations: [{ holder: "writer-b", instruction: "Continue" }],
+    }),
+    "reassign",
+  );
+
+  const workPieces = [
+    { id: "p-ch1-3", holder: "writer-b" },
+    { id: "p-ch4-6", holder: "writer-c" },
+  ];
+  const migrations = [
+    {
+      id: "mig-1",
+      reason: "Balance chapter drafting",
+      evidence: "writer-a has 6 chapters queued",
+      from_revision: 1,
+      to_revision: 2,
+      status: "completed",
+      mappings: [
+        {
+          sources: ["p-root"],
+          units: ["ch1", "ch2", "ch3", "ch4", "ch5", "ch6"],
+          destinations: [
+            {
+              holder: "writer-b",
+              instruction: "Draft chapters 1-3",
+              units: ["ch1", "ch2", "ch3"],
+            },
+            {
+              holder: "writer-c",
+              instruction: "Draft chapters 4-6",
+              units: ["ch4", "ch5", "ch6"],
+            },
+          ],
+        },
+      ],
+    },
+    {
+      id: "mig-2",
+      reason: "Verify overlap reading",
+      from_revision: 2,
+      to_revision: 3,
+      status: "proposed",
+      mappings: [
+        {
+          sources: ["p-ch1-3"],
+          destinations: [
+            { holder: "writer-b", instruction: "Keep chapters 1-3" },
+          ],
+        },
+      ],
+    },
+  ];
+
+  const lineage = tracePieceLineage("p-ch1-3", workPieces, migrations);
+  assert.ok(lineage);
+  assert.equal(lineage.holder, "writer-b");
+  assert.equal(lineage.steps.length, 2);
+  assert.equal(lineage.steps[0].relation, "destination_holder");
+  assert.equal(lineage.steps[0].kind, "split");
+  assert.equal(lineage.steps[1].relation, "direct_source");
+  assert.equal(lineage.steps[1].status, "proposed");
+
+  assert.deepEqual(
+    activeRevisions(3, migrations, [
+      {
+        queue: "docs",
+        total: 1,
+        pending: 0,
+        running: 1,
+        waiting_outage: 0,
+        completed: 0,
+        failed: 0,
+        fold_conflicts: 0,
+        cancelled: 0,
+        current_concurrency: 1,
+        circuit_broken: false,
+        items: [
+          {
+            item_id: "item-1",
+            wave: "w1",
+            status: "running",
+            revision: 1,
+            output_dir: "/out",
+          },
+        ],
+      },
+    ]),
+    [1, 2, 3],
+  );
+
+  assert.equal(migrationAwaitingApproval(migrations, "automatic"), undefined);
+  assert.equal(
+    migrationAwaitingApproval(migrations, "approval_required")?.id,
+    "mig-2",
+  );
+  assert.equal(migrationAwaitingApproval(migrations, "fixed")?.id, "mig-2");
+});
+
+test("migration proposal validation requires explicit reason, prevents stale or overlapping mappings, and emits exact wire fields", () => {
+  const baseDoc = {
+    participants: [participant("a"), participant("b"), participant("c")],
+    threads: [thread("ab", "a", "b"), thread("ac", "a", "c")],
+    entry_points: ["a"],
+    exit_points: ["b", "c"],
+    why_entry_exit: "Split review",
+  };
+  const livePieces = [
+    { id: "piece-1", holder: "a" },
+    { id: "piece-2", holder: "b" },
+  ];
+
+  // Missing explicit migration reason and stale piece IDs are rejected.
+  const badDraft = {
+    id: "mig-bad",
+    reason: " ",
+    evidence: "Latency",
+    mappings: [
+      {
+        sources: ["stale-piece"],
+        units: ["u1", "u2"],
+        destinations: [
+          { holder: "b", instruction: "Handle u1", units: ["u1"] },
+          { holder: "c", instruction: "Also u1", units: ["u1"] },
+        ],
+      },
+    ],
+  };
+  const errors = validateMigrationDraft(badDraft, livePieces, baseDoc);
+  assert.match(errors.join(" "), /explicit migration reason/);
+  assert.match(errors.join(" "), /stale-piece is stale/);
+  assert.match(errors.join(" "), /overlap_reason/);
+  assert.match(errors.join(" "), /uncovered \(u2\)/);
+
+  // Mode-only change succeeds even without topology document edits and omits unused optional fields.
+  const modeOnly = buildEditProposal({
+    baseRevision: 4,
+    baseDoc,
+    editedDoc: baseDoc,
+    reason: "Require human approval for future moves",
+    baseMigrationMode: "automatic",
+    nextMigrationMode: "approval_required",
+    workPieces: livePieces,
+  });
+  assert.equal(modeOnly.ok, true);
+  assert.equal(modeOnly.request.migration_mode, "approval_required");
+  assert.equal("migration" in modeOnly.request, false);
+  assert.equal("approve_migration" in modeOnly.request, false);
+
+  // Valid migration with explicit reason and human confirmation includes top-level fields.
+  const validDraft = {
+    id: "mig-ok",
+    reason: "Move piece-1 to b and c with intentional overlap",
+    evidence: "a is saturated",
+    mappings: [
+      {
+        sources: ["piece-1"],
+        units: ["u1", "u2"],
+        overlap_reason: "Independent double-check on u1",
+        destinations: [
+          { holder: "b", instruction: "Primary u1-u2", units: ["u1", "u2"] },
+          { holder: "c", instruction: "Second opinion on u1", units: ["u1"] },
+        ],
+      },
+    ],
+  };
+  const withApproval = buildEditProposal({
+    baseRevision: 4,
+    baseDoc,
+    editedDoc: baseDoc,
+    reason: "Approve split",
+    baseMigrationMode: "approval_required",
+    nextMigrationMode: "approval_required",
+    draftMigration: validDraft,
+    approveMigration: true,
+    workPieces: livePieces,
+  });
+  assert.equal(withApproval.ok, true);
+  assert.equal(withApproval.request.approve_migration, true);
+  assert.equal("migration_mode" in withApproval.request, false);
+  assert.equal(withApproval.request.migration?.id, "mig-ok");
+  assert.equal(
+    withApproval.request.migration?.mappings[0].overlap_reason,
+    "Independent double-check on u1",
+  );
+});
+
+test("concurrent work_pieces or revision changes detect stale mappings and reset human confirmation", () => {
+  const baseDoc = {
+    participants: [participant("a"), participant("b")],
+    threads: [thread("ab", "a", "b")],
+    entry_points: ["a"],
+    exit_points: ["b"],
+    why_entry_exit: "Standard",
+  };
+  const draft = createDraftMigration();
+  draft.reason = "Reassign piece-1 to b";
+  draft.mappings = [
+    {
+      sources: ["piece-1"],
+      destinations: [{ holder: "b", instruction: "Continue piece-1" }],
+    },
+  ];
+  const stale = detectStaleMappings(
+    draft,
+    [{ id: "piece-1", holder: "a" }],
+    [{ id: "piece-2", holder: "b" }],
+  );
+  assert.equal(stale.stale, true);
+  assert.deepEqual(stale.missingSources, ["piece-1"]);
+
+  const reconciled = reconcileConcurrentUpdate({
+    base: { revision: 2, document: baseDoc },
+    baseWorkPieces: [{ id: "piece-1", holder: "a" }],
+    baseMigrationMode: "automatic",
+    baseMigrations: [],
+    editedDoc: baseDoc,
+    draftMigration: draft,
+    latest: {
+      conducted: true,
+      conductor: null,
+      topology: { revision: 2, document: baseDoc },
+      participants: [],
+      work_pieces: [{ id: "piece-1", holder: "b" }],
+      migration_mode: "approval_required",
+      migrations: [],
+    },
+  });
+  assert.equal(reconciled.changed, true);
+  assert.equal(reconciled.resetApproval, true);
+  assert.deepEqual(reconciled.staleReport.reassignedSources, [
+    { id: "piece-1", from: "a", to: "b" },
+  ]);
+  assert.equal(reconciled.nextMigrationMode, "approval_required");
+});
+
+test("replay diff and graph links surface participant additions, continuations, mode shifts, and migration lineage", () => {
+  const prevDoc = {
+    participants: [participant("a"), participant("b")],
+    threads: [thread("ab", "a", "b")],
+    entry_points: ["a"],
+    exit_points: ["b"],
+    why_entry_exit: "Initial",
+  };
+  const nextDoc = {
+    participants: [participant("b"), participant("c")],
+    threads: [thread("bc", "b", "c")],
+    entry_points: ["b"],
+    exit_points: ["c"],
+    why_entry_exit: "Handover",
+  };
+  assert.deepEqual(participantChanges(prevDoc, nextDoc), {
+    added: ["c"],
+    removed: ["a"],
+    continued: ["b"],
+  });
+
+  const prevSnap = {
+    conducted: true,
+    conductor: null,
+    topology: { revision: 1, document: prevDoc },
+    participants: [],
+    migration_mode: "automatic",
+    migrations: [
+      {
+        id: "mig-1",
+        reason: "Move to c",
+        from_revision: 1,
+        to_revision: 2,
+        status: "preparing",
+        mappings: [
+          {
+            sources: [],
+            select_holder: "b",
+            destinations: [{ holder: "c", instruction: "Finish work" }],
+          },
+        ],
+      },
+    ],
+  };
+  const nextSnap = {
+    ...prevSnap,
+    topology: { revision: 2, document: nextDoc },
+    migration_mode: "approval_required",
+    migrations: [{ ...prevSnap.migrations[0], status: "completed" }],
+  };
+  const diff = migrationDiff(prevSnap, nextSnap);
+  assert.deepEqual(diff.modeChanged, {
+    from: "automatic",
+    to: "approval_required",
+  });
+  assert.equal(diff.migrations.length, 1);
+  assert.equal(diff.migrations[0].prevStatus, "preparing");
+  assert.equal(diff.migrations[0].record.status, "completed");
+
+  const links = migrationVisualLinks(
+    nextDoc,
+    [{ id: "p-1", holder: "b" }],
+    nextSnap.migrations,
+  );
+  assert.equal(links.length, 1);
+  assert.equal(links[0].fromHolder, "b");
+  assert.equal(links[0].toHolder, "c");
+});
+
+const { renderTopologyView, renderEditorView, renderReplayView } =
+  await bundleForTest(import.meta.url, {
+    jsx: "automatic",
+    stdin: {
+      loader: "tsx",
+      resolveDir: fileURLToPath(new URL(".", import.meta.url)),
+      contents: `
+        import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+        import { renderToStaticMarkup } from "react-dom/server";
+        import { LocaleContext } from "../src/ui";
+        import { transportGeneration } from "../src/transport";
+        import { TopologyFrame } from "../src/topology/picture";
+        import { ThreadEditor } from "../src/topology/editor";
+        import { ThreadReplay } from "../src/topology/replay";
+
+        export function renderTopologyView(snapshot) {
+          return renderToStaticMarkup(
+            <LocaleContext.Provider value="en-US">
+              <TopologyFrame snapshot={snapshot} exchange={() => {}} />
+            </LocaleContext.Provider>,
+          );
+        }
+
+        export function renderEditorView(snapshot) {
+          return renderToStaticMarkup(
+            <LocaleContext.Provider value="en-US">
+              <ThreadEditor id="t1" snapshot={snapshot} done={() => {}} />
+            </LocaleContext.Provider>,
+          );
+        }
+
+        export function renderReplayView(replay) {
+          const client = new QueryClient();
+          client.setQueryData(["thread-replay", transportGeneration(), "t1"], replay);
+          return renderToStaticMarkup(
+            <QueryClientProvider client={client}>
+              <LocaleContext.Provider value="en-US">
+                <ThreadReplay id="t1" exchange={() => {}} />
+              </LocaleContext.Provider>
+            </QueryClientProvider>,
+          );
+        }
+      `,
+    },
+  });
+
+test("Graph View, Editor, and Replay render migration mode, work_pieces, source lineage, and approval controls without leaking private data", () => {
+  const doc = {
+    participants: [participant("a"), participant("b")],
+    threads: [thread("ab", "a", "b")],
+    entry_points: ["a"],
+    exit_points: ["b"],
+    why_entry_exit: "Review",
+  };
+  const snapshot = {
+    conducted: true,
+    conductor: null,
+    topology: { revision: 2, document: doc },
+    participants: [],
+    can_write: true,
+    migration_mode: "approval_required",
+    work_pieces: [{ id: "piece-9", holder: "b", secret_text: "DO_NOT_LEAK" }],
+    migrations: [
+      {
+        id: "mig-9",
+        reason: "Hand off chapter 3 to b",
+        evidence: "a reached capacity",
+        from_revision: 1,
+        to_revision: 2,
+        status: "awaiting_approval",
+        mappings: [
+          {
+            sources: ["piece-9"],
+            destinations: [{ holder: "b", instruction: "Finish chapter 3" }],
+          },
+        ],
+      },
+    ],
+  };
+
+  const graphHtml = renderTopologyView(snapshot);
+  assert.match(graphHtml, /Migration mode: Approval required/);
+  assert.match(graphHtml, /piece-9 · b/);
+  assert.match(graphHtml, /mig-9/);
+  assert.match(graphHtml, /Awaiting approval/);
+  assert.match(graphHtml, /Hand off chapter 3 to b/);
+  assert.match(graphHtml, /Finish chapter 3/);
+  assert.equal(graphHtml.includes("DO_NOT_LEAK"), false);
+
+  // Baseline snapshots without migration fields keep the existing UI clean.
+  const plainHtml = renderTopologyView({
+    conducted: true,
+    conductor: null,
+    topology: { revision: 1, document: doc },
+    participants: [],
+  });
+  assert.equal(plainHtml.includes("Migration mode"), false);
+  assert.equal(plainHtml.includes("Migration history"), false);
+
+  const editorHtml = renderEditorView(snapshot);
+  assert.match(editorHtml, /Topology document/);
+  assert.match(editorHtml, /Reason for the request/);
+  assert.match(editorHtml, /Send Topology Request/);
+  assert.match(editorHtml, /Migration plan and mode/);
+  assert.match(editorHtml, /Pending migration awaiting review/);
+  assert.match(editorHtml, /Confirm and approve this migration/);
+  assert.match(editorHtml, /piece-9 \(b\)/);
+
+  const replayHtml = renderReplayView({
+    started_at: "2026-12-13T00:00:00Z",
+    initial: snapshot,
+    events: [
+      {
+        id: "evt-1",
+        at: "2026-12-13T00:01:00Z",
+        kind: "topology_migration",
+        summary: "Migrated piece-9",
+        snapshot,
+      },
+    ],
+  });
+  assert.match(replayHtml, /Topology migration/);
+  assert.match(replayHtml, /Hand off chapter 3 to b/);
+  assert.match(replayHtml, /Awaiting approval/);
+});
+
+test("Work Queue judgment hold, resumption, and evidence verification helpers handle unsorted and terminal states", () => {
+  assert.equal(isTerminalQueueItemStatus("pending"), false);
+  assert.equal(isTerminalQueueItemStatus("running"), false);
+  assert.equal(isTerminalQueueItemStatus("completed"), true);
+  assert.equal(isTerminalQueueItemStatus("failed"), true);
+  assert.equal(isTerminalQueueItemStatus("fold_conflict"), true);
+  assert.equal(isTerminalQueueItemStatus("cancelled"), true);
+
+  const redacted = { status: "pending", history: [] };
+  assert.equal(itemJudgmentState(redacted), null);
+  assert.equal(latestEvidenceCheck(redacted), undefined);
+
+  const heldUnsorted = {
+    status: "pending",
+    history: [
+      {
+        seq: 3,
+        operation: "judgment_hold",
+        reason: "Waiting for access decision",
+      },
+      { seq: 1, operation: "dispatch" },
+      { seq: 2, operation: "evidence_checked", reason: "1/2 verified" },
+    ],
+  };
+  assert.deepEqual(itemJudgmentState(heldUnsorted), {
+    status: "held",
+    holdEvent: {
+      seq: 3,
+      operation: "judgment_hold",
+      reason: "Waiting for access decision",
+    },
+  });
+  assert.equal(latestEvidenceCheck(heldUnsorted)?.reason, "1/2 verified");
+
+  const resumed = {
+    status: "running",
+    history: [
+      ...heldUnsorted.history,
+      {
+        seq: 4,
+        operation: "judgment_resumed",
+        reason: "Access restored",
+      },
+      { seq: 5, operation: "evidence_checked", reason: "2/2 verified" },
+    ],
+  };
+  assert.deepEqual(itemJudgmentState(resumed), {
+    status: "resumed",
+    holdEvent: {
+      seq: 3,
+      operation: "judgment_hold",
+      reason: "Waiting for access decision",
+    },
+    resumedEvent: {
+      seq: 4,
+      operation: "judgment_resumed",
+      reason: "Access restored",
+    },
+  });
+  assert.equal(latestEvidenceCheck(resumed)?.reason, "2/2 verified");
+
+  const reheld = {
+    status: "pending",
+    history: [
+      ...resumed.history,
+      {
+        seq: 6,
+        operation: "judgment_hold",
+        reason: "Source node unreachable",
+      },
+    ],
+  };
+  assert.equal(itemJudgmentState(reheld)?.status, "held");
+  assert.equal(
+    itemJudgmentState(reheld)?.holdEvent.reason,
+    "Source node unreachable",
+  );
+
+  const cancelledAfterHold = {
+    status: "cancelled",
+    history: heldUnsorted.history,
+  };
+  assert.equal(itemJudgmentState(cancelledAfterHold), null);
+
+  assert.equal(
+    countJudgmentHolds([redacted, heldUnsorted, resumed, cancelledAfterHold]),
+    1,
+  );
 });

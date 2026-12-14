@@ -243,6 +243,12 @@ run "tenant_secrets" {
     error_message = "The Tenant Secret broker verifies both the worker and server keys."
   }
   assert {
+    condition = jsondecode({ for item in google_cloud_run_v2_service.broker[0].template[0].containers[0].env : item.name => item.value }["AIDASH_WEBHOOK_VERIFY_ISSUERS"]) == {
+      "projects/aidash-fixture/locations/us-central1/keyRings/aidash-production-capability/cryptoKeys/tenant-secret/cryptoKeyVersions/1" = "aidash-server"
+    }
+    error_message = "Duty webhook verification admits only the server signing key."
+  }
+  assert {
     condition     = output.server_configuration.kid == "projects/aidash-fixture/locations/us-central1/keyRings/aidash-production-capability/cryptoKeys/tenant-secret/cryptoKeyVersions/1" && output.server_configuration.issuer == "aidash-server" && output.server_configuration.audience == "production-tsec" && output.server_configuration.endpoint == "https://broker-fixture.run.app" && output.worker_configuration == null
     error_message = "The server configuration exports the bare Cloud Run URI and the Tenant Secret audience."
   }

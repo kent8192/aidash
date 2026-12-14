@@ -174,7 +174,6 @@ secret_key = "plan-recovery-test-secret-at-least-50-characters-long-159"
 [deployment]
 id = "{}"
 endpoint = "http://127.0.0.1:8080"
-api_token = "plan-recovery-api-token-159"
 [provider_credentials]
 fingerprint_key = {{ file = {:?} }}
 [provider_credentials.store]

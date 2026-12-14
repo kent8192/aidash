@@ -33,6 +33,22 @@ pub struct Adapters;
 
 #[async_trait::async_trait]
 impl Extension for Adapters {
+	async fn sign_workload_digest(
+		&self,
+		version: &str,
+		digest: &[u8; 32],
+	) -> aidash_server::Result<Vec<u8>> {
+		use aidash_gcp::capability::KmsTokenSigner;
+		let unavailable =
+			|_| aidash_server::Error::Unavailable("Workload root KMS signer unavailable".into());
+		let tokens = MetadataTokenSource::new().map_err(unavailable)?;
+		KmsTokenSigner::new(version.to_owned(), Arc::new(tokens))
+			.map_err(unavailable)?
+			.sign_workload_digest(digest)
+			.await
+			.map_err(unavailable)
+	}
+
 	fn settings(
 		&self,
 		builder: reinhardt::conf::settings::builder::SettingsBuilder,
@@ -132,6 +148,15 @@ impl Extension for Adapters {
 	) -> aidash_server::Result<Option<Arc<dyn aidash_application::connection_calls::ConnectionCalls>>>
 	{
 		provider_credentials::connection_calls(broker, tenant_secret_broker, worker)
+	}
+
+	fn managed_webhook_secrets(
+		&self,
+		store: &serde_json::Map<String, serde_json::Value>,
+		tenant_secret_broker: Option<&serde_json::Value>,
+	) -> aidash_server::Result<Option<Arc<dyn aidash_application::duties::ManagedWebhookSecrets>>>
+	{
+		provider_credentials::managed_webhook_secrets(store, tenant_secret_broker)
 	}
 
 	/// `[deployment.key] kms`: an Ed25519 key version in Cloud KMS, whose

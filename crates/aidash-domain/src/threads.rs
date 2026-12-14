@@ -65,4 +65,5 @@ pub struct TaskPage {
 }
 pub mod idle_failure;
 pub mod kanban;
+pub mod playbooks;
 pub mod references;

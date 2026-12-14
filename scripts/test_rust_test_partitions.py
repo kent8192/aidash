@@ -49,13 +49,19 @@ aidash-domain = { path = "../business" }
 [[test]]
 name = "authorization"
 path = "src/apps/identity/tests/authorization.rs"
+[[test]]
+name = "scoped_remote_execution"
+path = "src/apps/identity/tests/scoped_remote_execution.rs"
 """,
                 "server/src/lib.rs": "pub fn permitted(value: u8) -> bool { aidash_domain::permitted(value) }\n",
+                "server/src/apps/identity/tests/scoped_remote_execution.rs": 'include!("authorization.rs");\n',
                 "server/src/apps/identity/tests/authorization.rs": """fn record(name: &str) {
     use std::io::Write;
     let mut file = std::fs::OpenOptions::new().create(true).append(true)
         .open(std::env::var("AIDASH_SHARD_TRACE").unwrap()).unwrap();
-    file.write_all(format!("{name}\\n").as_bytes()).unwrap();
+    let target = env!("CARGO_CRATE_NAME");
+    let threads = std::env::var("RUST_TEST_THREADS").unwrap();
+    file.write_all(format!("{target} {threads} {name}\\n").as_bytes()).unwrap();
 }
 #[test]
 fn authorization() {
@@ -112,6 +118,7 @@ fn subprocess_helper() { panic!("ignored helpers must remain ignored"); }
                 CARGO_BUILD_BUILD_DIR=str(root / "build"),
                 CARGO_INCREMENTAL="0",
                 RUSTC_WRAPPER="",
+                RUST_TEST_THREADS="2",
                 AIDASH_SHARD_TRACE=str(root / "unsharded.log"),
             )
             subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=root, env=env, check=True, capture_output=True)
@@ -170,8 +177,11 @@ fn subprocess_helper() { panic!("ignored helpers must remain ignored"); }
             # Assert: actual execution covers every ordinary case once, including
             # prefix-overlapping names and parameterized identities. Both reports
             # retain the exercised dependency; its panic unit test stays excluded.
-            self.assertEqual(sorted(executed[0] + executed[1]), [
-                "authorization", "authorization_extended", "parameterized::case_1", "parameterized::case_2",
+            cases = ["authorization", "authorization_extended", "parameterized::case_1", "parameterized::case_2"]
+            self.assertCountEqual(executed[0] + executed[1], [
+                f"{target} {threads} {case}"
+                for target, threads in (("authorization", 2), ("scoped_remote_execution", 1))
+                for case in cases
             ])
             self.assertTrue(set(executed[0]).isdisjoint(executed[1]))
             self.assertTrue(all(shard_hits[0][line] + shard_hits[1][line] > 0 for line in shard_hits[0]))

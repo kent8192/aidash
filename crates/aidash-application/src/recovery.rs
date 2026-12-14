@@ -122,6 +122,7 @@ pub enum ExecutionFailure {
 	},
 	QueueLimit,
 	TaskPodCapacityPending(crate::CapacityPending),
+	TaskPodCapacityExhausted(String),
 	Deferred,
 	/// The database could not serve the step. The Run waits and resumes for as
 	/// long as that lasts, spending none of its attempts (#728).
@@ -174,6 +175,7 @@ impl ExecutionFailure {
 			| Self::Budget { message, .. }
 			| Self::Inference { message, .. }
 			| Self::Throttle { message, .. }
+			| Self::TaskPodCapacityExhausted(message)
 			| Self::Other(message) => message.clone(),
 			Self::ProjectionRetired(reason) => format!("PROJECTION_RETIRED: {reason}"),
 			Self::TaskPodCapacityPending(pending) => {

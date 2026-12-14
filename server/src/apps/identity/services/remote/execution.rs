@@ -4,6 +4,8 @@
 pub(crate) mod commands;
 #[path = "execution/deliveries.rs"]
 pub(crate) mod deliveries;
+#[path = "execution/queue_deliveries.rs"]
+pub(crate) mod queue_deliveries;
 use super::*;
 pub(crate) use crate::apps::identity::repositories::remote_grants::HomeBinding;
 pub use aidash_domain::federation::execution::home::FollowUpInput;

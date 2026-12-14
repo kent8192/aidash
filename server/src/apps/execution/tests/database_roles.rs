@@ -13,7 +13,7 @@ use rstest::rstest;
 #[tokio::test]
 async fn server_refuses_a_login_that_bypasses_row_level_security(
 	#[future] database: DatabaseFixture,
-	#[case] login: (&str, &str),
+	#[case] login: &str,
 	#[case] reason: &str,
 ) {
 	// Arrange: the fixture migrated as the owner, as a deployment's Job does.
@@ -176,13 +176,13 @@ async fn server_refuses_a_login_that_owns_a_schema(#[future] database: DatabaseF
 		.await
 		.unwrap();
 	for statement in [
-		"CREATE ROLE schema_probe LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD 'probe-password'",
+		"CREATE ROLE schema_probe LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD NULL",
 		"CREATE SCHEMA probe AUTHORIZATION schema_probe",
 	] {
 		sqlx::query(statement).execute(&admin).await.unwrap();
 	}
 	admin.close().await;
-	let url = with_login(&f.url, ("schema_probe", "probe-password"));
+	let url = with_login(&f.url, "schema_probe");
 	// Act
 	let refused = runtime::connect(&url, 2).await;
 	// Assert
@@ -207,14 +207,14 @@ async fn server_refuses_a_member_of_the_owner_role(
 		.unwrap();
 	for statement in [
 		format!(
-			"CREATE ROLE member_probe LOGIN {inheritance} NOSUPERUSER NOBYPASSRLS PASSWORD 'probe-password'"
+			"CREATE ROLE member_probe LOGIN {inheritance} NOSUPERUSER NOBYPASSRLS PASSWORD NULL"
 		),
-		format!("GRANT {} TO member_probe", OWNER.0),
+		format!("GRANT {} TO member_probe", OWNER),
 	] {
 		sqlx::query(&statement).execute(&admin).await.unwrap();
 	}
 	admin.close().await;
-	let url = with_login(&f.url, ("member_probe", "probe-password"));
+	let url = with_login(&f.url, "member_probe");
 	// Act
 	let refused = runtime::connect(&url, 2).await;
 	// Assert
@@ -278,12 +278,12 @@ async fn server_refuses_a_login_with_indirect_privileges(
 	let admin = sqlx::PgPool::connect(&with_login(&f.url, ADMIN))
 		.await
 		.unwrap();
-	let create = "CREATE ROLE grant_probe LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD 'probe-password'";
+	let create = "CREATE ROLE grant_probe LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD NULL";
 	for statement in std::iter::once(create).chain(grants.iter().copied()) {
 		sqlx::query(statement).execute(&admin).await.unwrap();
 	}
 	admin.close().await;
-	let url = with_login(&f.url, ("grant_probe", "probe-password"));
+	let url = with_login(&f.url, "grant_probe");
 	// Act
 	let refused = runtime::connect(&url, 2).await;
 	// Assert
@@ -474,14 +474,7 @@ async fn returned_connections_lose_session_settings(#[future] database: Database
 #[rstest]
 #[tokio::test]
 async fn setup_roles_provisions_a_server_login_and_is_idempotent(
-	#[future] postgres_container: (
-		reinhardt::test::testcontainers::ContainerAsync<
-			reinhardt::test::testcontainers::GenericImage,
-		>,
-		std::sync::Arc<sqlx::PgPool>,
-		u16,
-		String,
-	),
+	#[future] postgres_container: super::native_database::PostgresInstance,
 ) {
 	let (_container, pool, _, admin_url) = postgres_container.await;
 	let directory = tempfile::tempdir().unwrap();
@@ -491,15 +484,12 @@ async fn setup_roles_provisions_a_server_login_and_is_idempotent(
 			.args(passwords);
 		cmd
 	};
-	let first = run(&[
-		"--owner-password",
-		"owner'pass",
-		"--server-password",
-		"server'pass",
-	])
-	.output()
-	.await
-	.unwrap();
+	let obsolete = run(&["--owner-password", "obsolete"])
+		.output()
+		.await
+		.unwrap();
+	assert!(!obsolete.status.success());
+	let first = run(&[]).output().await.unwrap();
 	assert!(
 		first.status.success(),
 		"{}",
@@ -512,7 +502,7 @@ async fn setup_roles_provisions_a_server_login_and_is_idempotent(
 	.await
 	.unwrap();
 	assert_eq!(installed, 3);
-	let server_url = with_login(&admin_url, ("aidash_server", "server'pass"));
+	let server_url = with_login(&admin_url, super::native_database::SERVER);
 	runtime::connect_command(&server_url, 1).await.unwrap();
 	let second = run(&[]).output().await.unwrap();
 	assert!(
@@ -520,7 +510,7 @@ async fn setup_roles_provisions_a_server_login_and_is_idempotent(
 		"{}",
 		String::from_utf8_lossy(&second.stderr)
 	);
-	assert!(String::from_utf8_lossy(&second.stdout).contains("password unchanged"));
+	assert!(!String::from_utf8_lossy(&second.stdout).contains("postgres://"));
 	runtime::connect_command(&server_url, 1).await.unwrap();
 
 	// Re-provision an existing login that startup can no longer safely use.
@@ -533,20 +523,21 @@ async fn setup_roles_provisions_a_server_login_and_is_idempotent(
 		.err()
 		.unwrap();
 	assert!(refused.to_string().contains("setup-roles"), "{refused}");
-	let rotated = run(&["--server-password", "new@server:pass"])
-		.output()
-		.await
-		.unwrap();
+	let repaired = run(&[]).output().await.unwrap();
 	assert!(
-		rotated.status.success(),
+		repaired.status.success(),
 		"{}",
-		String::from_utf8_lossy(&rotated.stderr)
+		String::from_utf8_lossy(&repaired.stderr)
 	);
-	assert!(runtime::connect_command(&server_url, 1).await.is_err());
-	let server_url = with_login(&admin_url, ("aidash_server", "new@server:pass"));
-	assert!(String::from_utf8_lossy(&rotated.stdout).contains(&server_url));
 	runtime::connect_command(&server_url, 1).await.unwrap();
-	let owner_url = with_login(&admin_url, ("aidash_owner", "owner'pass"));
+	let passwords: i64 = sqlx::query_scalar(
+		"SELECT count(*) FROM pg_authid WHERE rolname LIKE 'aidash_%' AND rolpassword IS NOT NULL",
+	)
+	.fetch_one(pool.as_ref())
+	.await
+	.unwrap();
+	assert_eq!(passwords, 0);
+	let owner_url = with_login(&admin_url, OWNER);
 	runtime::connect_maintenance(&owner_url, 1).await.unwrap();
 }
 
@@ -554,14 +545,7 @@ async fn setup_roles_provisions_a_server_login_and_is_idempotent(
 #[rstest]
 #[tokio::test]
 async fn startup_roles_refuse_a_database_after_a_read_only_migration_plan(
-	#[future] postgres_container: (
-		reinhardt::test::testcontainers::ContainerAsync<
-			reinhardt::test::testcontainers::GenericImage,
-		>,
-		std::sync::Arc<sqlx::PgPool>,
-		u16,
-		String,
-	),
+	#[future] postgres_container: super::native_database::PostgresInstance,
 ) {
 	let (_container, pool, _, admin_url) = postgres_container.await;
 	let directory = tempfile::tempdir().unwrap();
@@ -577,12 +561,7 @@ async fn startup_roles_refuse_a_database_after_a_read_only_migration_plan(
 		String::from_utf8_lossy(&plan.stderr)
 	);
 	assert!(String::from_utf8_lossy(&plan.stdout).contains("0000_environment"));
-	for arguments in [
-		&["runserver", "127.0.0.1:0", "--noreload"][..],
-		&["server"],
-		&["preview-gateway"],
-		&["egress-gateway"],
-	] {
+	for arguments in [["preview-gateway"], ["egress-gateway"]] {
 		let refused = tokio::time::timeout(
 			std::time::Duration::from_secs(20),
 			command().args(arguments).output(),

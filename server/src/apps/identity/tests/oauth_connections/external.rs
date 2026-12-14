@@ -1,62 +1,30 @@
 //! One PostgreSQL-backed grant, one refresh, and two independent callers on the wire.
 use super::{common, personal_credentials};
-use aidash_application::{
-	Result,
-	egress::{ExternalAdmission, ScopeAuthority, ScopeSettings},
-	oauth_clients::Put,
-	tenant_secrets::Ownership,
-};
-use aidash_domain::{egress::ScopeId, oauth_connections::OAuthProvider};
+use aidash_application::{oauth_clients::Put, tenant_secrets::Ownership};
+use aidash_domain::oauth_connections::OAuthProvider;
 use aidash_server::{
 	apps::execution::repositories::scope_egress::{DurableScopes, ScratchAuthority},
 	federation::Home,
 	tool::{PluginTool, Tool, ToolContext},
 };
-use async_trait::async_trait;
+
 use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
 use serde_json::json;
 use std::sync::Arc;
 use uuid::Uuid;
 
-// The fixture authenticates the test proxy credential. All service admission,
-// chain-root resolution, grant checks and accounting are the native implementation.
-struct Authority {
-	inner: ScratchAuthority,
-	id: ScopeId,
-	run: Uuid,
-}
-#[async_trait]
-impl ScopeAuthority for Authority {
-	async fn authenticate(&self, credential: &str) -> Result<ScopeSettings> {
-		if credential != "fixture" {
-			return Err(aidash_application::Error::Unauthorized);
-		}
-		let mut scope = self.inner.current(&self.id).await?;
-		scope.run_id = Some(self.run);
-		Ok(scope)
-	}
-	async fn current(&self, id: &ScopeId) -> Result<ScopeSettings> {
-		self.inner.current(id).await
-	}
-	async fn admit_external(
-		&self,
-		scope: &ScopeSettings,
-		service: &str,
-		method: &str,
-		path: &str,
-		digest: &str,
-	) -> Result<ExternalAdmission> {
-		self.inner
-			.admit_external(scope, service, method, path, digest)
-			.await
-	}
-}
-
+#[path = "../../../execution/tests/support/secret_attachment.rs"]
+mod secret_attachment;
 // Terminate TLS in front of the msw worker so registration exercises the production
 // HTTPS requirement and both callers reach the same protected resource.
 async fn tls_upstream(
 	mock: &MockServiceWorker,
-) -> (String, reqwest::Client, tokio::task::JoinHandle<()>) {
+) -> (
+	String,
+	reqwest::Client,
+	Vec<u8>,
+	tokio::task::JoinHandle<()>,
+) {
 	use tokio_rustls::{
 		TlsAcceptor,
 		rustls::{ServerConfig, pki_types::PrivatePkcs8KeyDer},
@@ -96,7 +64,7 @@ async fn tls_upstream(
 		.tls_certs_only([reqwest::Certificate::from_der(&der).unwrap()])
 		.build()
 		.unwrap();
-	(origin, client, server)
+	(origin, client, der.to_vec(), server)
 }
 #[rstest::rstest]
 #[tokio::test]
@@ -110,7 +78,7 @@ async fn configured_oauth_refreshes_once_for_external_service_and_http_tool(
 	let mock = MockServiceWorker::new();
 	mock.start().await;
 	let issuer = mock.url();
-	let (origin, upstream, tls) = tls_upstream(&mock).await;
+	let (origin, upstream, ca, tls) = tls_upstream(&mock).await;
 	let resource = format!("{origin}/api");
 	mock.handle(
 		rest::post("/token")
@@ -281,26 +249,36 @@ async fn configured_oauth_refreshes_once_for_external_service_and_http_tool(
 				.with_test_client(upstream.clone()),
 		),
 	};
-	let authority = Authority {
-		inner: ScratchAuthority::new(f.store.clone(), f.config.scratch_policy.clone()),
-		id: ScopeId {
-			tenant: "acme".into(),
-			node: node.to_string(),
-			scratch_space: space,
-		},
-		run: run.id,
-	};
+	let pool = sqlx::PgPool::connect(&common::with_login(&url, "aidash_egress"))
+		.await
+		.unwrap();
+	let mut narrow =
+		aidash_server::store::Store::from_gateway_pool(pool.into(), f.store.deployment.clone())
+			.await
+			.unwrap();
+	narrow.keyless = f.store.keyless.clone();
+	let scope_authority = ScratchAuthority::new(narrow.clone(), f.config.scratch_policy.clone());
+	let credential = ScratchAuthority::new(f.store.clone(), f.config.scratch_policy.clone())
+		.credential("acme", space, run.id)
+		.await
+		.unwrap();
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let proxy = reqwest::Proxy::http(format!("http://{}", listener.local_addr().unwrap()))
 		.unwrap()
-		.basic_auth("aidash", "fixture");
+		.basic_auth("aidash", &credential);
 	let client = reqwest::Client::builder().proxy(proxy).build().unwrap();
+	let upstreams = aidash_integrations::egress::TestUpstreams {
+		roots: vec![ca],
+		..Default::default()
+	};
+	let (settings, attacher) = secret_attachment::listen(&url, f.clone(), &upstreams).await;
 	let (stop, receiver) = tokio::sync::watch::channel(false);
-	let gateway = tokio::spawn(aidash_integrations::egress::serve_with_test_client(
+	let gateway = tokio::spawn(aidash_integrations::egress::serve_with_test_upstreams(
 		listener,
-		Arc::new(DurableScopes::new(f.store.clone(), Arc::new(authority))),
+		Arc::new(DurableScopes::new(narrow, Arc::new(scope_authority))),
+		settings,
 		receiver,
-		upstream,
+		upstreams,
 	));
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
 	let context = ToolContext {
@@ -309,14 +287,13 @@ async fn configured_oauth_refreshes_once_for_external_service_and_http_tool(
 		run,
 		scope,
 	};
-	let (service, tool_result) = tokio::join!(
-		client
-			.get("http://services.aidash.internal/fixture/service")
-			.send(),
-		tool.invoke(&context, json!({}), "oauth-test")
-	);
-	let service = service.unwrap();
+	let service = client
+		.get("http://services.aidash.internal/fixture/service")
+		.send()
+		.await
+		.unwrap();
 	assert_eq!(service.status(), 200, "{}", service.text().await.unwrap());
+	let tool_result = tool.invoke(&context, json!({}), "oauth-test").await;
 	assert_eq!(tool_result.unwrap(), json!({"ok":true}));
 	connection.invalidate(&owner, &resource).await.unwrap();
 	let refused = client
@@ -338,6 +315,7 @@ async fn configured_oauth_refreshes_once_for_external_service_and_http_tool(
 	assert!(tool_error.to_string().contains(&hint), "{tool_error}");
 	stop.send(true).unwrap();
 	gateway.await.unwrap().unwrap();
+	attacher.abort();
 	tls.abort();
 	mock.verify();
 	drop(context);

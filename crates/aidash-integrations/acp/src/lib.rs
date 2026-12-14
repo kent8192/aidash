@@ -42,6 +42,49 @@ pub use tokio_util::sync::CancellationToken;
 
 const MAX_INCOMING_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
+/// What an External Agent harness asks permission for. Nothing secret: the
+/// raw tool input is not carried.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PermissionQuery {
+	/// The ACP tool kind (`read`, `edit`, `execute`, ...), if the harness sent one.
+	pub kind: Option<String>,
+	pub title: Option<String>,
+	pub locations: Vec<String>,
+}
+
+impl PermissionQuery {
+	/// Read the kind, title and locations from a tool call as it went on the wire.
+	fn of(tool_call: &serde_json::Value) -> Self {
+		Self {
+			kind: tool_call["kind"].as_str().map(str::to_owned),
+			title: tool_call["title"].as_str().map(str::to_owned),
+			locations: tool_call["locations"]
+				.as_array()
+				.into_iter()
+				.flatten()
+				.filter_map(|location| location["path"].as_str().map(str::to_owned))
+				.take(16)
+				.collect(),
+		}
+	}
+}
+
+/// The only two answers. `AllowOnce` is given only by an allow decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionDecision {
+	AllowOnce,
+	RejectOnce,
+}
+
+/// Decides a permission request of the root session. An implementation that
+/// cannot decide (timeout, stopped job, broken channel) answers `RejectOnce`.
+pub trait PermissionBroker: Send + Sync + 'static {
+	fn decide(
+		&self,
+		query: PermissionQuery,
+	) -> std::pin::Pin<Box<dyn std::future::Future<Output = PermissionDecision> + Send + '_>>;
+}
+
 #[cfg(any(feature = "history", feature = "process"))]
 mod capture;
 #[cfg(feature = "history")]
@@ -49,6 +92,8 @@ pub mod history;
 #[cfg(feature = "process")]
 pub mod process;
 mod records;
+#[cfg(feature = "process")]
+pub mod stdio_permissions;
 pub use records::{ExternalAgentRecord, RecordSource};
 use records::{RecordSequence, payload_without_meta, update_payload};
 
@@ -378,7 +423,7 @@ pub async fn exchange(
 }
 
 /// Exchanges one prompt or restores its history, authenticating via an internal
-/// gateway when provided.
+/// gateway when provided. Every permission request is rejected.
 #[allow(clippy::too_many_arguments)]
 pub async fn exchange_with_gateway(
 	agent_stdin: impl AsyncWrite + Send + Unpin + 'static,
@@ -386,6 +431,35 @@ pub async fn exchange_with_gateway(
 	cwd: PathBuf,
 	request: Request,
 	gateway: Option<GatewayConfig>,
+	timeout: Duration,
+	cancel: CancellationToken,
+	observe: impl Fn(TurnEvent) + Send + Sync + 'static,
+) -> Result<Outcome, TurnError> {
+	exchange_with_permissions(
+		agent_stdin,
+		agent_stdout,
+		cwd,
+		request,
+		gateway,
+		None,
+		timeout,
+		cancel,
+		observe,
+	)
+	.await
+}
+
+/// As [`exchange_with_gateway`], answering the root session's permission
+/// requests through `permissions` when given. Without a broker, or when the
+/// broker does not allow, the request is rejected.
+#[allow(clippy::too_many_arguments)]
+pub async fn exchange_with_permissions(
+	agent_stdin: impl AsyncWrite + Send + Unpin + 'static,
+	agent_stdout: impl AsyncRead + Send + Unpin + 'static,
+	cwd: PathBuf,
+	request: Request,
+	gateway: Option<GatewayConfig>,
+	permissions: Option<Arc<dyn PermissionBroker>>,
 	timeout: Duration,
 	cancel: CancellationToken,
 	observe: impl Fn(TurnEvent) + Send + Sync + 'static,
@@ -410,7 +484,8 @@ pub async fn exchange_with_gateway(
 		observe,
 	});
 	let updates = Arc::clone(&observations);
-	let permissions = Arc::clone(&observations);
+	let permissions_seen = Arc::clone(&observations);
+	let broker = permissions;
 	// A follow-up prompt may restore its session through `session/load`. The
 	// earlier exchanges already hold that history, so only a history-only
 	// recovery records what the agent replays; otherwise the replay would use up
@@ -455,14 +530,33 @@ pub async fn exchange_with_gateway(
 		)
 		.on_receive_request(
 			async move |request: RequestPermissionRequest, responder, _| {
-				if permissions.session.get() != Some(&request.session_id) {
+				if permissions_seen.session.get() != Some(&request.session_id) {
 					return responder
 						.respond_with_error(agent_client_protocol::Error::invalid_params());
 				}
-				let outcome = request
-					.options
-					.iter()
-					.find(|option| option.kind == PermissionOptionKind::RejectOnce)
+				let decision = match (&broker, payload_without_meta(&request.tool_call)) {
+					(Some(broker), Some(tool_call)) => {
+						broker.decide(PermissionQuery::of(&tool_call)).await
+					}
+					_ => PermissionDecision::RejectOnce,
+				};
+				// Only an allow decision selects an allow-once option. A harness
+				// that offers none cannot be given anything broader.
+				let allowed = (decision == PermissionDecision::AllowOnce)
+					.then(|| {
+						request
+							.options
+							.iter()
+							.find(|option| option.kind == PermissionOptionKind::AllowOnce)
+					})
+					.flatten();
+				let outcome = allowed
+					.or_else(|| {
+						request
+							.options
+							.iter()
+							.find(|option| option.kind == PermissionOptionKind::RejectOnce)
+					})
 					.map_or(RequestPermissionOutcome::Cancelled, |option| {
 						RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
 							option.option_id.clone(),
@@ -475,8 +569,8 @@ pub async fn exchange_with_gateway(
 					"response": &response,
 				});
 				responder.respond(response)?;
-				permissions.sequence.emit(
-					&permissions.observe,
+				permissions_seen.sequence.emit(
+					&permissions_seen.observe,
 					&request.session_id,
 					RecordSource::Live,
 					"session/request_permission",

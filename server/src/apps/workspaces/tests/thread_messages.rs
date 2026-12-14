@@ -199,7 +199,8 @@ async fn scoped_history_filters_records_and_rechecks_post_authority(
 		token: alice,
 		thread,
 	} = Box::pin(scoped_channel).await;
-	let deployment_administrator = app.runtime.config.api_token.clone();
+	let deployment_administrator =
+		crate::endpoint::administrator_token(&app.runtime.store.pool).await;
 	crate::endpoint::tenant_scope(&app.runtime.store, "other").await;
 	let foreign = self::thread(&app, "other", "Another Tenant's").await;
 	let mut ids = Vec::new();

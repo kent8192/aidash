@@ -65,7 +65,6 @@ pub struct Profile {
 #[serde(deny_unknown_fields)]
 pub struct RunnerProfile {
 	pub endpoint: String,
-	pub token_env: String,
 	pub image: String,
 	pub runtime_class: String,
 	pub namespace: String,

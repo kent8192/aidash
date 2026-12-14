@@ -81,6 +81,19 @@ async fn inspect_in(
 			}
 			other => other,
 		})?;
+	let resolved;
+	let input = if input.agent.is_latest() {
+		if pinned.is_some() {
+			return Err(Error::RemoteExecutionRefused(Refusal::DefinitionChanged));
+		}
+		resolved = InspectInput {
+			agent: access.latest_agent(&input.agent).await?,
+			..input.clone()
+		};
+		&resolved
+	} else {
+		input
+	};
 	// The agent runs on the receiving Node, whose address names its subject.
 	let executor = aidash_domain::agent_subject(
 		&access.receiver_address(),

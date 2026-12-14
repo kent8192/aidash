@@ -297,8 +297,16 @@ fn candidates(access: &Access, node: &NodeName) -> reinhardt::query::SelectState
 }
 
 // The Conductor stage supplies the team for the latest Root Task here.
-fn root_has_team() -> reinhardt::query::SimpleExpr {
-	Expr::col("topology").is_not_null()
+fn root_has_team() -> Expr {
+	Expr::exists(
+		Query::select()
+			.expr(Expr::value(1))
+			.from(Alias::new("subnode_journal_events"))
+			.and_where(
+				Expr::col("subnode").eq(Expr::col((Alias::new("threads"), Alias::new("id")))),
+			)
+			.to_owned(),
+	)
 }
 
 /// The Thread `card` and the Threads nested in its Card.
@@ -430,6 +438,12 @@ async fn card(
 		return Ok(None);
 	}
 	let ending = Ending::from_root(root.status);
+	let playbooks = crate::apps::identity::services::execution::conductor::plan::playbooks(
+		access,
+		row.id,
+		ending.is_none(),
+	)
+	.await?;
 	let at = if !row.conducted && ending.is_some() {
 		let sql = Query::select()
 			.column(Alias::new("created_at"))
@@ -627,10 +641,7 @@ async fn card(
 		title: row.title,
 		conducted: row.conducted,
 		from_another_node: row.from_another_node,
-		shape: team
-			.as_ref()
-			.map(|t| t.document.shape.operator().name().to_owned()),
-		why: team.as_ref().map(|t| t.document.shape.why().to_owned()),
+		why: team.as_ref().map(|t| t.document.why_entry_exit.clone()),
 		participant_count: team
 			.as_ref()
 			.map(|t| u32::try_from(t.document.participants.len()).unwrap_or(u32::MAX)),
@@ -644,6 +655,7 @@ async fn card(
 		closed_at: at,
 		closes_at,
 		capacity_wait,
+		playbooks,
 	}))
 }
 

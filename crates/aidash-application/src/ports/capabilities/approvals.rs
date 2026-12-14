@@ -120,6 +120,9 @@ pub struct ToolCallRequest {
 	/// The Run's observed input sequence, when a Run grant must end at the
 	/// next user input, as for page reading.
 	pub context_revision: Option<i64>,
+	/// A person must answer: no Approval Rule, mode, Run grant or direct policy
+	/// permission allows it. A rule or mode that refuses still does.
+	pub ask_person: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -227,6 +230,13 @@ pub trait ApprovalScope: Send {
 	fn evaluation(&self, subject: &str, target: &Resource, action: &str) -> Evaluation;
 	fn resource(&self, kind: &str, id: &str, attributes: Value) -> Resource;
 	fn limits(&self) -> Result<Limits>;
+	async fn fills_person_seat(
+		&mut self,
+		_thread: Uuid,
+		_assignments: &[aidash_domain::tool::conductor::PersonAssignment],
+	) -> Result<bool> {
+		Err(crate::Error::Forbidden)
+	}
 	/// The person confirmed this exact revision and document when sending a Graph View edit.
 	async fn confirmed_team_edit(&mut self, _run: &RunMetadata, _input: &Value) -> Result<bool> {
 		Ok(false)

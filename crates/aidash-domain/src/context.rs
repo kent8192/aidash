@@ -32,6 +32,48 @@ impl HistoryEntry {
 	pub fn new(seq: u64, event: ContextEvent) -> Self {
 		Self { seq, event }
 	}
+	pub fn media(&self) -> impl Iterator<Item = crate::media::AnchoredMedia> + '_ {
+		self.media_with_message_seq().map(|(anchor, _)| anchor)
+	}
+
+	pub fn media_with_message_seq(
+		&self,
+	) -> impl Iterator<Item = (crate::media::AnchoredMedia, Option<i64>)> + '_ {
+		let tool = match &self.event {
+			ContextEvent::Tool { media, result, .. }
+				if !ContextEvent::is_withheld_result(result)
+					&& !ContextEvent::is_elided_result(result)
+					&& result["contract"] != "aidash.context.offloaded-result/1" =>
+			{
+				media.as_deref()
+			}
+			_ => None,
+		};
+		let items = match &self.event {
+			ContextEvent::Evidence { items } => items.as_slice(),
+			_ => &[],
+		};
+		tool.into_iter()
+			.map(|reference| (reference, None))
+			.chain(items.iter().flat_map(|item| {
+				let seq = item.run_message_seq();
+				item.media.iter().map(move |reference| (reference, seq))
+			}))
+			.enumerate()
+			.map(|(index, (reference, seq))| {
+				(
+					crate::media::AnchoredMedia {
+						key: crate::media::MediaKey {
+							seq: self.seq,
+							index,
+						},
+						reference: reference.clone(),
+					},
+					seq,
+				)
+			})
+	}
+
 	/// Canonical durable bytes of the event.
 	pub fn durable_event(&self) -> Value {
 		serde_json::to_value(&self.event).expect("ContextEvent is JSON")
@@ -109,6 +151,16 @@ pub struct Context {
 	pub run_message_summary_seq: i64,
 	/// Highest run input whose attached media reached a successful inference.
 	pub media_inferred_seq: i64,
+	#[serde(default, skip_serializing_if = "crate::media::MediaReplay::is_empty")]
+	pub media_replay: crate::media::MediaReplay,
+	/// Page images actually delivered in an accepted model request, preserved
+	/// across recovery and compaction for Work Queue evidence checks (ADR 0211).
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub accepted_page_images: Vec<crate::media::PageImageSelection>,
+	/// Source `(path, page)` pairs whose first reading must remain isolated
+	/// until the work queue releases this Participant (ADR 0211).
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub independent_pages: Vec<(String, u32)>,
 	pub history: Vec<HistoryEntry>,
 	#[serde(default)]
 	pub journal: JournalCursor,
@@ -203,6 +255,12 @@ struct StoredContext {
 	run_message_summary: String,
 	run_message_summary_seq: i64,
 	media_inferred_seq: i64,
+	#[serde(default)]
+	media_replay: crate::media::MediaReplay,
+	#[serde(default)]
+	accepted_page_images: Vec<crate::media::PageImageSelection>,
+	#[serde(default)]
+	independent_pages: Vec<(String, u32)>,
 	history: Vec<StoredHistory>,
 	#[serde(default)]
 	journal: Option<JournalCursor>,
@@ -323,6 +381,9 @@ impl<'de> Deserialize<'de> for Context {
 			run_message_summary: stored.run_message_summary,
 			run_message_summary_seq: stored.run_message_summary_seq,
 			media_inferred_seq: stored.media_inferred_seq,
+			media_replay: stored.media_replay,
+			accepted_page_images: stored.accepted_page_images,
+			independent_pages: stored.independent_pages,
 			history,
 			journal,
 			offload_reads: stored.offload_reads,
@@ -414,6 +475,116 @@ impl Context {
 				*reasoning = recorded.withheld();
 			}
 		}
+	}
+
+	/// Whether this Run is currently confined to isolated first reading (ADR 0211).
+	pub fn is_independent_reading(&self) -> bool {
+		!self.independent_pages.is_empty()
+	}
+
+	/// Whether `name` refers to `file_read` or `work_return` (never a provider tool)
+	/// for isolated first reading.
+	pub fn permits_isolated_tool_name(&self, name: &str) -> bool {
+		if matches!(name, "file_read" | "work_return") {
+			return true;
+		}
+		let Some(snapshot) = &self.binding_snapshot else {
+			return false;
+		};
+		snapshot.bindings.iter().any(|binding| {
+			binding.excluded_reason.is_none()
+				&& binding.alias.as_deref() == Some(name)
+				&& binding.narrow.provider_tool.is_none()
+				&& binding.definition.config["provider"]
+					.as_str()
+					.and_then(crate::tool::provider_tools::declaration)
+					.is_none() && ((binding.definition.config["operation"] == "file_read"
+				&& binding.definition.config["provider"] == "core.files@1")
+				|| binding.identity.id == "aidash.work_return")
+		})
+	}
+
+	/// Return a sanitized projection of this context when [`Self::is_independent_reading`]
+	/// holds, excluding inherited Memory, summaries, declared sources, and messages/tool
+	/// history from other participants.
+	pub fn isolated_for_independent_reading(&self) -> Self {
+		if !self.is_independent_reading() {
+			return self.clone();
+		}
+		let mut isolated = self.clone();
+		isolated.source_observation = None;
+		isolated.source_contributions.clear();
+		isolated.source_deliveries.clear();
+		isolated.source_selections.clear();
+		isolated.legacy_summary.clear();
+		isolated.execution_summary = None;
+		isolated.revoked_summary_dependencies = None;
+		isolated.run_message_summary.clear();
+		isolated.run_message_summary_seq = 0;
+		isolated.history =
+			self.history
+				.iter()
+				.filter_map(|entry| {
+					let event = match &entry.event {
+						ContextEvent::MemoryRecall { .. }
+						| ContextEvent::MemoryDeletionNotice { .. }
+						| ContextEvent::Human { .. }
+						| ContextEvent::ModelMediaObservation { .. }
+						| ContextEvent::TaskLayerNotice { .. } => return None,
+						ContextEvent::Evidence { items } => {
+							let kept: Vec<_> = items
+								.iter()
+								.filter(|item| item.key == "run_messages")
+								.cloned()
+								.collect();
+							if kept.is_empty() {
+								return None;
+							}
+							ContextEvent::Evidence { items: kept }
+						}
+						ContextEvent::Tool { call, result, .. } => {
+							let isolated_refusal =
+								result.get("error").and_then(Value::as_str).is_some_and(
+									|message| message.contains("isolated independent reading"),
+								);
+							if !self.permits_isolated_tool_name(&call.name) && !isolated_refusal {
+								return None;
+							}
+							entry.event.clone()
+						}
+						_ => entry.event.clone(),
+					};
+					Some(HistoryEntry::new(entry.seq, event))
+				})
+				.collect();
+		isolated
+	}
+
+	/// Return a fail-closed allowlisted pinned snapshot during isolated first reading.
+	pub fn sanitize_pinned_for_independent_reading(&self, pinned: &Value) -> Value {
+		if !self.is_independent_reading() {
+			return pinned.clone();
+		}
+		let Some(fields) = pinned.as_object() else {
+			return pinned.clone();
+		};
+		const ALLOWED_KEYS: [&str; 9] = [
+			"identity",
+			"task",
+			"agent_state",
+			"run_messages",
+			"harness_requirements",
+			"turn_instructions",
+			"run_message_read_instruction",
+			"deferred_run_message_reads",
+			"snapshot_truncated",
+		];
+		let kept = fields
+			.iter()
+			.filter(|(key, _)| ALLOWED_KEYS.contains(&key.as_str()))
+			.map(|(key, value)| (key.clone(), value.clone()))
+			.collect();
+		Value::Object(kept)
 	}
 }
 
@@ -526,12 +697,13 @@ pub fn tool_event_growth(context: &Context, event: &ContextEvent) -> usize {
 		}
 		.estimated_total_tokens()
 	};
-	let mut after = context.clone();
+	let base = context.isolated_for_independent_reading();
+	let mut after = base.clone();
 	after.push(event.clone());
-	let growth = |format| estimate(&after, format).saturating_sub(estimate(context, format));
+	let growth = |format| estimate(&after, format).saturating_sub(estimate(&base, format));
 	let has_activity = |event: &ContextEvent| matches!(event, ContextEvent::Assistant { provider_activity, .. } if !provider_activity.is_empty());
 	let chat = growth(InputFormat::Chat);
-	if has_activity(event) || context.events().any(has_activity) {
+	if has_activity(event) || base.events().any(has_activity) {
 		chat.max(growth(InputFormat::Responses))
 	} else {
 		chat
@@ -558,10 +730,27 @@ pub struct RequestBudget<'a> {
 
 impl RequestBudget<'_> {
 	pub fn request(&self, context: &Context, pinned: &Value) -> crate::provider::ModelRequest {
-		let context_sources = &context.source_contributions;
+		let isolated = context.is_independent_reading();
+		let isolated_context;
+		let effective_context = if isolated {
+			isolated_context = context.isolated_for_independent_reading();
+			&isolated_context
+		} else {
+			context
+		};
+		let isolated_pinned;
+		let effective_pinned = if isolated {
+			isolated_pinned = context.sanitize_pinned_for_independent_reading(pinned);
+			&isolated_pinned
+		} else {
+			pinned
+		};
+		let context_sources = &effective_context.source_contributions;
 		let mut tools = self.tools.to_vec();
 		let mut provider_tools = Vec::new();
-		if let Some(snapshot) = &context.binding_snapshot {
+		if isolated {
+			tools.retain(|spec| context.permits_isolated_tool_name(&spec.name));
+		} else if let Some(snapshot) = &effective_context.binding_snapshot {
 			for binding in &snapshot.bindings {
 				if binding.excluded_reason.is_some()
 					|| !tools
@@ -589,7 +778,7 @@ impl RequestBudget<'_> {
 		}
 		let RequestProjection::Native(scope) = self.projection;
 		let context = crate::provider::ModelContext::Native(
-			crate::projection::native::native_context(context, pinned),
+			crate::projection::native::native_context(effective_context, effective_pinned),
 		);
 		let mut request = crate::provider::ModelRequest {
 			provider_tools,
@@ -598,6 +787,7 @@ impl RequestBudget<'_> {
 			tools,
 			max_output_tokens: self.reply_room,
 			response_format: None,
+			media_anchors: Default::default(),
 			content_parts: vec![],
 			cache_scope: Some(scope.clone()),
 			// Set per step by the harness; salted estimates count it either way.
@@ -867,6 +1057,8 @@ pub enum ContextEvent {
 		call: crate::provider::ToolCall,
 		#[serde(deserialize_with = "crate::entities::required_json")]
 		result: Value,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		media: Option<Box<crate::media::MediaReference>>,
 	},
 	Human {
 		request: String,
@@ -950,6 +1142,11 @@ pub enum ContextEvent {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EvidenceItem {
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub media: Vec<crate::media::MediaReference>,
+	/// Original Run message number when a Journal marker replaces the message.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub media_message_seq: Option<i64>,
 	/// The pinned key, such as `thread` or `run_messages`.
 	pub key: String,
 	/// The field of the key's object the item belongs to; absent when the key
@@ -966,8 +1163,19 @@ pub struct EvidenceItem {
 }
 
 impl EvidenceItem {
+	pub fn run_message_seq(&self) -> Option<i64> {
+		if self.key != "run_messages" {
+			return None;
+		}
+		self.media_message_seq
+			.or_else(|| self.content["seq"].as_i64())
+			.or_else(|| self.content["content"]["seq"].as_i64())
+	}
+
 	pub fn new(key: &str, field: Option<&str>, listed: bool, content: Value) -> Self {
 		Self {
+			media: Vec::new(),
+			media_message_seq: None,
 			key: key.to_owned(),
 			field: field.map(str::to_owned),
 			listed,
@@ -995,7 +1203,11 @@ pub const ELIDED_NOTE: &str = "The original result remains in the Context Journa
 
 impl ContextEvent {
 	pub fn tool(call: crate::provider::ToolCall, result: Value) -> Self {
-		Self::Tool { call, result }
+		Self::Tool {
+			call,
+			result,
+			media: None,
+		}
 	}
 
 	/// A Native tool result removed by compaction. It keeps its call, so the
@@ -1100,6 +1312,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod observation;
 pub mod offload;
+pub mod page_images;
 
 pub mod sources;
 
@@ -1111,6 +1324,8 @@ pub mod summary;
 
 #[cfg(test)]
 mod journal_tests;
+#[cfg(test)]
+mod page_images_tests;
 #[cfg(test)]
 mod plugin_tools_tests;
 
@@ -1143,5 +1358,241 @@ mod memory_recall_legacy_tests {
 		assert_eq!(written, json!({"kind":"memory_recall","sources":[]}));
 		let schema = serde_json::to_string(&schemars::schema_for!(ContextEvent)).unwrap();
 		assert!(!schema.contains("unavailable"));
+	}
+}
+
+#[cfg(test)]
+mod independent_reading_tests {
+	use super::*;
+	use crate::{
+		context::source::{
+			CandidateIdentity, Completeness, SourceContribution, SourcePlacement, Volatility,
+		},
+		memory::{DeletionNotice, Evidence as MemoryEvidence},
+		projection::CacheScope,
+		provider::{InputFormat, ModelContext, ToolCall, ToolSpec, estimate::EstimateSnapshot},
+		registry::{
+			Entry,
+			bindings::{BindingOrigin, BindingSnapshot, Narrowing, QualifiedRef, ResolvedBinding},
+		},
+	};
+	use serde_json::json;
+	use uuid::Uuid;
+
+	#[test]
+	fn independent_pages_defaults_empty_and_roundtrips_with_stored_context() {
+		let default = Context::default();
+		assert!(default.independent_pages.is_empty());
+		assert!(!default.is_independent_reading());
+		let serialized = serde_json::to_value(&default).unwrap();
+		assert!(serialized.get("independent_pages").is_none());
+
+		let mut active = Context::default();
+		active.independent_pages = vec![("docs/scan.pdf".into(), 2)];
+		assert!(active.is_independent_reading());
+		let stored = serde_json::to_value(&active).unwrap();
+		assert_eq!(stored["independent_pages"], json!([["docs/scan.pdf", 2]]));
+
+		let decoded: Context = serde_json::from_value(stored).unwrap();
+		assert_eq!(decoded.independent_pages, vec![("docs/scan.pdf".into(), 2)]);
+	}
+
+	#[test]
+	fn request_budget_strips_memory_thread_summaries_and_provider_tools_when_isolated() {
+		let provider_ref = QualifiedRef {
+			registry_deployment: String::new(),
+			id: "provider.openrouter.web_search@1".into(),
+			version: "1.0.0".into(),
+		};
+		let provider_entry: Entry = serde_json::from_value(json!({
+			"id": "provider.openrouter.web_search@1",
+			"version": "1.0.0",
+			"kind": "tool",
+			"name": {"en": "Web Search"},
+			"description": {"en": "Provider web search"},
+			"config": {"provider": "provider.openrouter.web_search@1", "operation": "web_search"}
+		}))
+		.unwrap();
+		let source_ref = QualifiedRef {
+			registry_deployment: String::new(),
+			id: "aidash.semantic_memory".into(),
+			version: "1.0.0".into(),
+		};
+		let mut context = Context {
+			independent_pages: vec![("docs/scan.pdf".into(), 1)],
+			legacy_summary: "prior reader summary".into(),
+			run_message_summary: "other participant said hi".into(),
+			run_message_summary_seq: 3,
+			binding_snapshot: Some(Box::new(BindingSnapshot {
+				task_model: None,
+				schema_version: 1,
+				agent: QualifiedRef {
+					registry_deployment: String::new(),
+					id: "aidash.worker".into(),
+					version: "1.0.0".into(),
+				},
+				remote: false,
+				bindings: vec![ResolvedBinding {
+					identity: provider_ref,
+					definition: provider_entry,
+					digest: "d".into(),
+					origin: BindingOrigin::Explicit,
+					alias: Some("web_search".into()),
+					narrow: Narrowing {
+						provider_tool: Some(crate::tool::provider_tools::Parameters {
+							max_tool_calls: 2,
+							parameters: json!({}),
+						}),
+						..Default::default()
+					},
+					installation: None,
+					provider_contract_digest: None,
+					provider_implementation: None,
+					excluded_reason: None,
+				}],
+				definitions: vec![],
+				agent_plugins: vec![],
+			})),
+			source_contributions: vec![SourceContribution {
+				identity: CandidateIdentity {
+					source: source_ref,
+					item: "semantic_memory/0".into(),
+					revision: "1".into(),
+					range: None,
+				},
+				content: json!({"secret": "inherited memory"}),
+				provenance: vec![],
+				dependencies: vec![],
+				completeness: Completeness::Complete,
+				detail: None,
+				placement: Some(SourcePlacement {
+					slot: "semantic_memory".into(),
+					pointer: String::new(),
+					volatility: Some(Volatility::Step),
+				}),
+				mandatory: true,
+				fetched_digest: "d".into(),
+				content_digest: "d".into(),
+			}],
+			..Default::default()
+		};
+		context.push(ContextEvent::MemoryRecall {
+			sources: vec![MemoryEvidence::Publication {
+				id: Uuid::nil(),
+				revision: 1,
+			}],
+			content: Some(json!({"facts": ["peer transcription"]})),
+			legacy_unavailable: Default::default(),
+		});
+		context.push(ContextEvent::MemoryDeletionNotice {
+			notice: DeletionNotice {
+				deleted_unit: Uuid::nil(),
+				deleted_text: "deleted fact".into(),
+				read_deleted_unit: true,
+				marked_facts: vec![],
+			},
+		});
+		context.push(ContextEvent::Evidence {
+			items: vec![
+				EvidenceItem::new("thread", None, false, json!({"messages": ["peer answer"]})),
+				EvidenceItem::new(
+					"run_messages",
+					None,
+					true,
+					json!({"seq": 1, "content": "Read docs/scan.pdf page 1"}),
+				),
+			],
+		});
+		context.push(ContextEvent::Tool {
+			call: ToolCall {
+				id: "c1".into(),
+				name: "thread_read".into(),
+				arguments: json!({}),
+			},
+			result: json!({"content": "other reader draft"}),
+			media: None,
+		});
+		context.push(ContextEvent::Tool {
+			call: ToolCall {
+				id: "c2".into(),
+				name: "file_read".into(),
+				arguments: json!({"path": "docs/scan.pdf", "page": 1, "representation": "page_image"}),
+			},
+			result: json!({"status": "completed"}),
+			media: None,
+		});
+
+		let tools = vec![
+			ToolSpec {
+				name: "file_read".into(),
+				description: "read".into(),
+				parameters: json!({"type": "object"}),
+			},
+			ToolSpec {
+				name: "work_return".into(),
+				description: "return".into(),
+				parameters: json!({"type": "object"}),
+			},
+			ToolSpec {
+				name: "web_search".into(),
+				description: "search".into(),
+				parameters: json!({"type": "object"}),
+			},
+			ToolSpec {
+				name: "shell".into(),
+				description: "shell".into(),
+				parameters: json!({"type": "object"}),
+			},
+		];
+		let pinned = json!({
+			"identity": {"agent_id": "reader-a"},
+			"task": {"id": Uuid::nil()},
+			"run_messages": [{"seq": 1, "content": "Read docs/scan.pdf page 1"}],
+			"semantic_memory": {"facts": ["do not leak"]},
+			"thread": {"messages": ["peer text"]},
+			"subnode_results": {"items": ["peer output"]}
+		});
+		let projection = RequestProjection::Native(CacheScope {
+			tenant: "t".into(),
+			key_version: 1,
+		});
+		let budget = RequestBudget {
+			input_format: InputFormat::Chat,
+			window: 128_000,
+			instructions: "sys",
+			tools: &tools,
+			reply_room: 1024,
+			projection: &projection,
+			estimate: EstimateSnapshot::conservative(1),
+		};
+
+		let request = budget.request(&context, &pinned);
+		assert!(request.provider_tools.is_empty());
+		let tool_names: Vec<_> = request.tools.iter().map(|t| t.name.as_str()).collect();
+		assert_eq!(tool_names, vec!["file_read", "work_return"]);
+
+		let serialized = serde_json::to_string(&request.context).unwrap();
+		assert!(!serialized.contains("inherited memory"));
+		assert!(!serialized.contains("peer transcription"));
+		assert!(!serialized.contains("deleted fact"));
+		assert!(!serialized.contains("peer answer"));
+		assert!(!serialized.contains("other reader draft"));
+		assert!(!serialized.contains("prior reader summary"));
+		assert!(!serialized.contains("other participant said hi"));
+		assert!(!serialized.contains("do not leak"));
+		assert!(!serialized.contains("peer text"));
+		assert!(!serialized.contains("peer output"));
+		assert!(serialized.contains("Read docs/scan.pdf page 1"));
+		assert!(serialized.contains("file_read"));
+
+		let ModelContext::Native(native) = &request.context else {
+			panic!("expected native context");
+		};
+		assert!(native.attachments.iter().all(|env| !matches!(
+			env.source,
+			crate::projection::native::Source::ExecutionSummary
+				| crate::projection::native::Source::RunMessageSummary
+				| crate::projection::native::Source::ContextSource
+		)));
 	}
 }

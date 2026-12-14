@@ -33,12 +33,12 @@ pub struct Tenant {
 	pub created_by_identity: Option<uuid::Uuid>,
 }
 
-use crate::Result;
+use crate::{Result, database::native};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::Model;
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, LockType, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 
 impl Tenant {
@@ -68,17 +68,40 @@ impl Tenant {
 			reinhardt::db::orm::QueryRow::from_backend_row(row).get("credential_max_seconds");
 		Ok(configured.unwrap_or(deployment).min(deployment))
 	}
-	/// The name of every Tenant, oldest first.
-	pub(crate) async fn names<E: reinhardt::db::orm::OrmExecutor>(
-		db: &mut E,
+	/// Registry seeding and usage sampling also run as a worker. The default
+	/// ORM projection would include the server-only home_cell column.
+	pub(crate) async fn names(
+		tx: &mut dyn TransactionExecutor,
 	) -> Result<Vec<aidash_domain::tenancy::TenantName>> {
-		Self::objects()
-			.all()
-			.order_by(&["created_at", "name"])
-			.all_with_db(db)
+		let sql = Query::select()
+			.column(Alias::new("name"))
+			.from(Alias::new(Self::table_name()))
+			.order_by("created_at", Order::Asc)
+			.order_by("name", Order::Asc)
+			.to_string(PostgresQueryBuilder);
+		native::query_scalar::<String>(&sql)
+			.scalar_all(tx)
 			.await?
 			.into_iter()
-			.map(|tenant| Ok(aidash_domain::tenancy::TenantName::new(tenant.name)?))
+			.map(|name| Ok(aidash_domain::tenancy::TenantName::new(name)?))
+			.collect()
+	}
+
+	/// Startup checks issuer restrictions under the same column grants.
+	pub(crate) async fn personal_flags(
+		tx: &mut dyn TransactionExecutor,
+		names: &std::collections::BTreeSet<String>,
+	) -> Result<std::collections::BTreeMap<String, bool>> {
+		let sql = Query::select()
+			.columns(["name", "personal"].map(Alias::new))
+			.from(Alias::new(Self::table_name()))
+			.and_where(Expr::col("name").is_in(names.iter().cloned()))
+			.to_string(PostgresQueryBuilder);
+		native::query(&sql)
+			.fetch_all(tx)
+			.await?
+			.into_iter()
+			.map(|row| Ok((row.try_get("name")?, row.try_get("personal")?)))
 			.collect()
 	}
 	/// Whether `tenant` has a root record, held against deletion until the

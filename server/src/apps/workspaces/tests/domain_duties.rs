@@ -134,11 +134,11 @@ async fn duty_edits_are_validated_whole_and_state_changes_follow_the_requester(
 		),
 		(
 			json!({"agent": {"id": "", "version": "1.0.0"}}),
-			"a Duty names one version of an Agent or a saved Topology",
+			"a Duty names one version of an Agent or a Playbook",
 		),
 		(
 			json!({"agent": {"id": "domain-duty-agent", "version": ""}}),
-			"a Duty names one version of an Agent or a saved Topology",
+			"a Duty names one version of an Agent or a Playbook",
 		),
 		(
 			json!({"trigger": {"kind": "interval", "every_seconds": 0}}),

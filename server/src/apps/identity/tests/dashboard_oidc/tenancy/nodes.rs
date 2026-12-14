@@ -98,6 +98,10 @@ async fn every_way_to_create_a_tenant_leaves_one_default_node(
 	);
 	assert_eq!(d.count("SELECT count(*) FROM nodes").await, tenants);
 	assert_eq!(d.count("SELECT count(*) FROM node_names").await, tenants);
+	assert_eq!(
+		d.count("SELECT count(*) FROM tenants t JOIN node_names n ON n.tenant=t.name WHERE t.home_cell='default' AND n.cell=t.home_cell").await,
+		tenants
+	);
 	let nodes = d.nodes_of(&alice, &context, &by_person).await;
 	assert_eq!(nodes.len(), 1, "{nodes:?}");
 	assert_eq!(nodes[0]["default"], true);
@@ -725,6 +729,8 @@ async fn node_lifecycle_releases_capacity_and_keeps_each_deletion_history(
 		.await;
 	assert_eq!(status, 200, "{requested}");
 	assert_eq!(requested["state"], "deleting");
+	assert_eq!(requested["deletion"]["id"], deleted_again["deletion"]["id"]);
+	assert_eq!(requested["deletion"]["purge_step"], "capability_objects");
 	assert_eq!(
 		requested["deletion"]["purge_after"],
 		deleted_again["deletion"]["purge_after"]

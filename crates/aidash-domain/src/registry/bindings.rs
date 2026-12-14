@@ -443,13 +443,13 @@ impl AgentBindings {
 			}
 			let pinned: &[&str] = match *operation {
 				"task_create" | "task_delegate" => &["1.0.0", "1.1.0", "1.2.0"],
-				"duty_create" | "duty_update" => &["1.0.0", "1.1.0"],
+				"duty_create" | "duty_update" => &["1.0.0", "1.1.0", "1.2.0"],
 				"workspace_read" if matches!(mode, 0 | 3 | 4 | 5) => &["1.0.0", "1.0.1", "1.1.0"],
 				"workspace_message" if matches!(mode, 0 | 5) => &["1.0.0", "1.0.1", "1.1.0"],
 				"workspace_search" if matches!(mode, 0 | 5) => &["1.0.0", "1.1.0"],
 				"file_read" => &["1.0.0", "1.0.1", "1.1.0", "1.2.0"],
 				"file_search" | "attachment_copy" => &["1.0.0", "1.0.1"],
-				"memory_mutate" => &["1.0.0", "1.1.0", "1.2.0"],
+				"memory_mutate" | "agent_discover" => &["1.0.0", "1.1.0", "1.2.0"],
 				"skill_read" => &["1.0.0"],
 				"thread_read" | "thread_search" | "thread_message" => &["1.0.0"],
 				_ => &[],
@@ -518,6 +518,45 @@ pub struct AgentNormalization {
 	pub bindings: Vec<NormalizedBinding>,
 }
 impl Entry {
+	// Earlier Conductors bound discovery 1.2 through their defaults.
+	// Preserve that pin without changing their published config.
+	fn pin_discovery(
+		&self,
+		bindings: &mut [NormalizedBinding],
+		saved: Option<&AgentNormalization>,
+	) {
+		use crate::tool::conductor;
+		let discovery = |item: &NormalizedBinding| {
+			item.origin == BindingOrigin::Default
+				&& item.binding.target.id == "aidash.agent_discover"
+		};
+		let version = if self.id == conductor::ID {
+			(conductor::supports_version(&self.version)
+				&& !matches!(
+					self.version.as_str(),
+					conductor::VERSION
+						| conductor::MIGRATION_VERSION
+						| conductor::ASK_VERIFICATION_VERSION
+						| conductor::WORK_QUEUE_ITEMS_VERSION
+						| conductor::DISCOVERY_VERSION
+						| conductor::REGISTRY_VERSION
+				))
+			.then_some("1.2.0")
+		} else {
+			// Existing Agents retain the published default in their saved
+			// normalization. Every other field is compared below.
+			saved
+				.and_then(|saved| saved.bindings.iter().find(|item| discovery(item)))
+				.map(|item| item.binding.target.version.as_str())
+				.filter(|version| matches!(*version, "1.0.0" | "1.1.0" | "1.2.0"))
+		};
+		if let Some(version) = version
+			&& let Some(item) = bindings.iter_mut().find(|item| discovery(item))
+		{
+			item.binding.target.version = version.into();
+		}
+	}
+
 	pub fn normalize_agent(&mut self, node: &str) -> Result<()> {
 		if self.kind != "agent" {
 			if self.binding_normalization.is_some() {
@@ -528,10 +567,12 @@ impl Entry {
 			return Ok(());
 		}
 		let config: AgentBindings = serde_json::from_value(self.config.clone())?;
+		let mut bindings = config.normalize(node)?;
+		self.pin_discovery(&mut bindings, None);
 		self.binding_normalization = Some(AgentNormalization {
 			schema_version: BINDING_SCHEMA,
 			registry_deployment: node.into(),
-			bindings: config.normalize(node)?,
+			bindings,
 		});
 		Ok(())
 	}
@@ -550,7 +591,10 @@ impl Entry {
 				[false, true].into_iter().any(|previous_scratch_tools| {
 					config
 						.normalize_mode(node, mode, previous_scratch_tools)
-						.is_ok_and(|expected| upgraded(node, expected) == saved_bindings)
+						.is_ok_and(|mut expected| {
+							self.pin_discovery(&mut expected, Some(saved));
+							upgraded(node, expected) == saved_bindings
+						})
 				})
 			};
 			if !(0..4 * HISTORICAL_DEFAULT_SETS).any(matches) {
@@ -560,7 +604,9 @@ impl Entry {
 			}
 			return Ok(saved_bindings);
 		}
-		config.normalize(node)
+		let mut bindings = config.normalize(node)?;
+		self.pin_discovery(&mut bindings, None);
+		Ok(bindings)
 	}
 
 	/// Whether this Agent version pins the builtin Tool that can select Thread Attachments.
@@ -607,6 +653,9 @@ fn upgraded(node: &str, mut bindings: Vec<NormalizedBinding>) -> Vec<NormalizedB
 				(target.id.as_str(), target.version.as_str()),
 				("aidash.task_create" | "aidash.task_delegate", "1.2.0")
 					| ("aidash.subnode_task", "1.3.0")
+					// The Duty tools' 1.2.0 names the saved Topology kind that
+					// Playbooks replaced (#1497), so it resolves to today's (#1518).
+					| ("aidash.duty_create" | "aidash.duty_update", "1.2.0")
 			) {
 			target.version =
 				QualifiedRef::builtin(node, target.id.trim_start_matches("aidash.")).version;
@@ -650,6 +699,7 @@ fn attachment_selection_tool(identity: &QualifiedRef, narrow: &Narrowing, node: 
 pub struct QualifiedRef {
 	pub registry_deployment: String,
 	pub id: String,
+	#[serde(default = "super::latest_version")]
 	pub version: String,
 }
 /// The immutable revisions published before Working Area file access was retired.
@@ -701,12 +751,14 @@ impl QualifiedRef {
 			version: match operation {
 				"subnode_task" => "1.4.0",
 				"workspace_read" | "task_create" | "task_delegate" | "memory_mutate"
-				| "file_read" => "1.3.0",
+				| "file_read" | "duty_create" | "duty_update" | "agent_discover"
+				| "goal_propose" | "topology_check" | "topology_apply" => "1.3.0",
 				"workspace_search" | "workspace_message" | "thread_read" | "file_search"
-				| "duty_create" | "duty_update" | "agent_discover" => "1.2.0",
+				| "task_plan_apply" => "1.2.0",
 				"workspace_observe" | "thread_observe" | "thread_search" | "thread_message"
 				| "attachment_copy" | "task_assign" | "workspace_wait" | "human_request"
-				| "skill_read" | "goal_propose" | "work_handoff" => "1.1.0",
+				| "skill_read" | "work_handoff" | "pass" | "playbook_read" | "work_return"
+				| "queue_enqueue" => "1.1.0",
 				_ => "1.0.0",
 			}
 			.into(),

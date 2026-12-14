@@ -69,7 +69,7 @@ pub async fn application_with(
 	let mut settings = settings_for(&runtime.config.database_url);
 	settings.deployment.id = runtime.config.deployment.to_string();
 	settings.deployment.endpoint = runtime.config.endpoint.clone();
-	settings.deployment.api_token = runtime.config.api_token.clone();
+
 	settings.deployment.web_dir = runtime.config.web_dir.clone();
 	settings.deployment.lease_seconds = runtime.config.lease_seconds;
 	let connection = runtime.store.pool.connection();
@@ -227,7 +227,7 @@ fn application_context(
 		let mut settings = settings_for(&runtime.config.database_url);
 		settings.deployment.id = runtime.config.deployment.to_string();
 		settings.deployment.endpoint = runtime.config.endpoint.clone();
-		settings.deployment.api_token = runtime.config.api_token.clone();
+
 		settings.deployment.web_dir = runtime.config.web_dir.clone();
 		settings.deployment.lease_seconds = runtime.config.lease_seconds;
 		let connection = runtime.store.pool.connection();
@@ -296,7 +296,10 @@ fn application_client(
 			client
 				.set_header(
 					"Authorization",
-					&format!("Bearer {}", runtime.await.federation.config.api_token),
+					&format!(
+						"Bearer {}",
+						super::administrator_token(&runtime.await.federation.store.pool).await
+					),
 				)
 				.await
 				.unwrap();

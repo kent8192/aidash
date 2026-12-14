@@ -80,6 +80,7 @@ mod tests {
 		};
 		for id in ["one", "two"] {
 			context.push(ContextEvent::Tool {
+				media: None,
 				call: crate::provider::ToolCall {
 					id: id.into(),
 					name: "tool".into(),

@@ -13,14 +13,10 @@ pub(crate) async fn stop_team(
 	thread: Uuid,
 	reason: &str,
 ) -> Result<Vec<Uuid>> {
-	teams::lock_root(access, thread).await?;
+	teams::require_open_root(access, thread).await?;
 	let Some(mut team) = saved(access, thread).await? else {
 		return Ok(Vec::new());
 	};
-	// An explicit stop supersedes the recovery path for a failed direct team.
-	if thread == source.thread_id {
-		team.runtime.orphaned_by = None;
-	}
 	stop_locked(
 		access.tx.native_mut(),
 		&f.store,
@@ -29,21 +25,26 @@ pub(crate) async fn stop_team(
 		source.id,
 		&mut team,
 		reason,
+		None,
 	)
 	.await?;
 	let team = saved(access, thread).await?.ok_or(Error::Forbidden)?;
 	unended_runs(&mut **access.tx, &team.runtime).await
 }
 
+/// Stop a loaded team with only the store transaction. A held-work settlement
+/// names the ended holder's Task as `orphan` (ADR 0216): its Run or Node work
+/// has already ended, so only the rest of the team is stopped.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn stop_locked(
-	tx: &mut native::Transaction,
+	tx: &mut crate::database::native::Transaction,
 	store: &crate::store::Store,
 	tenant: &str,
 	thread: Uuid,
 	conductor: Uuid,
 	team: &mut Saved,
 	reason: &str,
+	orphan: Option<Uuid>,
 ) -> Result<()> {
 	plan::node_stops::enqueue(
 		&mut **tx,
@@ -54,23 +55,39 @@ pub(super) async fn stop_locked(
 			.node_tasks
 			.keys()
 			.copied()
-			.filter(|id| Some(*id) != team.runtime.orphaned_by),
+			.filter(|id| Some(*id) != orphan),
 	)
 	.await?;
-	team.runtime.host_dispatches.clear();
-	team.runtime.stopped = Some(reason.into());
-	teams::persist_in(&mut **tx, thread, team).await?;
-	let items = work_queues::close_queues(&mut **tx, thread, reason).await?;
+	let items = work_queues::close_loaded_queues(&mut **tx, thread, team, reason).await?;
+	if team.state.stopped.is_none() {
+		team.change(
+			&mut **tx,
+			topology::journal::Change::Stopped {
+				scope: orphan.map_or(
+					topology::journal::Stop::Subnode,
+					topology::journal::Stop::Orphaned,
+				),
+				reason: reason.into(),
+			},
+			format!("stop:{}", team.revision),
+		)
+		.await?;
+	}
 	let mut runs = Vec::new();
-	for member in team.runtime.members.values() {
-		if Some(member.task) == team.runtime.orphaned_by {
-			continue;
-		}
-		match member.run {
+	let members: Vec<_> = team
+		.runtime
+		.members
+		.values()
+		.chain(team.runtime.draining_members.values())
+		.filter(|member| Some(member.task) != orphan)
+		.map(|member| (member.task, member.run))
+		.collect();
+	for (task, run) in members {
+		match run {
 			Some(run) => runs.push(run),
 			// A seat still awaiting generation has no Run to cancel; ending its
 			// Task withdraws the pending request (#1408).
-			None => teams::end_replaced_task(tx, store, member.task).await?,
+			None => teams::end_replaced_task_in(tx, store, task).await?,
 		}
 	}
 	runs.extend(work_queues::live_runs(&mut **tx, &items).await?);
@@ -103,7 +120,13 @@ pub(crate) async fn discarded(access: &mut Access, thread: Uuid) -> Result<Value
 		.flat_map(|queue| queue.state.items.values())
 		.filter(|item| !item.status.is_terminal())
 		.count();
-	let tasks: Vec<Uuid> = team.runtime.members.values().map(|m| m.task).collect();
+	let tasks: Vec<Uuid> = team
+		.runtime
+		.members
+		.values()
+		.chain(team.runtime.draining_members.values())
+		.map(|m| m.task)
+		.collect();
 	let running_members: i64 = if tasks.is_empty() {
 		0
 	} else {
@@ -144,14 +167,9 @@ pub(crate) async fn unended_runs(
 	let tasks: Vec<Uuid> = runtime
 		.members
 		.values()
+		.chain(runtime.draining_members.values())
 		.map(|member| member.task)
-		.chain(
-			runtime
-				.queues
-				.values()
-				.flat_map(|queue| queue.state.items.values())
-				.filter_map(|item| item.child_task_id),
-		)
+		.chain(work_queues::collect_unended_item_tasks(runtime))
 		.collect();
 	if tasks.is_empty() {
 		return Ok(Vec::new());
@@ -180,20 +198,14 @@ pub(crate) async fn team_running(access: &mut Access, thread: Uuid) -> Result<bo
 	if !team.is_team() || team.runtime.stopped.is_some() {
 		return Ok(false);
 	}
-	let open_items = team
-		.runtime
-		.queues
-		.values()
-		.flat_map(|queue| queue.state.items.values())
-		.any(|item| !item.status.is_terminal());
-	Ok(open_items
+	Ok(team.state.has_unfinished_items()
 		|| !unended_runs(&mut **access.tx, &team.runtime)
 			.await?
 			.is_empty())
 }
 
 /// Close the Work Queues of the teams a Conductor Run conducts when that Run
-/// is cancelled: its own Thread's team and every Task Plan Card. Returns the
+/// is cancelled: its own Thread's team and every planned Subnode. Returns the
 /// child Tasks of the items that were under way, whose Runs the caller
 /// cancels (#1396).
 pub(crate) async fn close_for_cancelled_run(
@@ -219,30 +231,31 @@ pub(crate) async fn close_for_cancelled_run(
 	};
 	let reason = "The Conductor Run was cancelled.";
 	let mut tasks = Vec::new();
-	let threads = std::iter::once(thread).chain(plan::card_threads(&mut *tx, thread).await?);
+	let threads = std::iter::once(thread).chain(plan::subnode_threads(&mut *tx, thread).await?);
 	for thread in threads.collect::<Vec<_>>() {
-		// Most cancelled Runs conduct no queue; only those that do take a
-		// Thread lock here.
-		if has_queues(&mut *tx, thread).await? {
-			tasks.extend(work_queues::close_queues(&mut *tx, thread, reason).await?);
+		if let Some(mut subnode) = super::journal::read(tx, thread).await?
+			&& subnode.state.stopped.is_none()
+		{
+			plan::node_stops::enqueue(
+				tx,
+				&subnode.stream.as_ref().ok_or(Error::Forbidden)?.tenant,
+				thread,
+				run,
+				subnode.runtime.node_tasks.keys().copied(),
+			)
+			.await?;
+			tasks.extend(work_queues::close_loaded_queues(tx, thread, &mut subnode, reason).await?);
+			subnode
+				.change(
+					tx,
+					topology::journal::Change::Stopped {
+						scope: topology::journal::Stop::Parent,
+						reason: reason.into(),
+					},
+					format!("parent-stop:{run}"),
+				)
+				.await?;
 		}
 	}
 	Ok(tasks)
-}
-
-async fn has_queues(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<bool> {
-	let topology: Option<Value> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("topology"))
-			.from(Alias::new("threads"))
-			.and_where(Expr::col("id").eq(Expr::value(thread)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(tx)
-	.await?
-	.flatten();
-	Ok(topology
-		.as_ref()
-		.and_then(|topology| topology["runtime"]["queues"].as_object())
-		.is_some_and(|queues| !queues.is_empty()))
 }

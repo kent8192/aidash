@@ -18,7 +18,7 @@ fn script(source: &str) -> Script {
 
 fn definition() -> Definition {
 	Definition {
-		saved_topology: None,
+		playbook: None,
 		task_model: None,
 		scratch_space_id: None,
 		title: "  GitHub CI duty ".into(),
@@ -40,6 +40,7 @@ fn definition() -> Definition {
 		watcher: Some(Watcher {
 			script: script("print('[]')"),
 			every_seconds: 300,
+			while_busy: super::super::events::WhileBusy::Skip,
 		}),
 	}
 }

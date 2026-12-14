@@ -428,7 +428,7 @@ async fn ensure_duty(
 		thread,
 		Definition {
 			task_model: None,
-			saved_topology: None,
+			playbook: None,
 			title: "Built-in Memory learning".into(),
 			mission:
 				"Learn durable facts from authorized Node sources and maintain the memory bank."

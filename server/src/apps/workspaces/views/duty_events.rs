@@ -3,11 +3,11 @@ use super::super::services::duty_events::{
 	Operation, execute, receive, receive_from_node, sender_retries,
 };
 use crate::apps::identity::services::http_auth::InboundCall;
-use crate::apps::workspaces::serializers::duties::NodeEventInput;
+use crate::apps::workspaces::serializers::duties::{DutyEventsQuery, NodeEventInput};
 use crate::{authorization::identity::Actor, federation::Federation, http::json::Json};
-use aidash_domain::duties::events::TriggerKind;
+use aidash_domain::duties::events::CreateTrigger;
 use reinhardt::http::ViewResult;
-use reinhardt::{Path, Request, Response, StatusCode, delete, get, post};
+use reinhardt::{Path, Query, Request, Response, StatusCode, delete, get, post};
 use uuid::Uuid;
 
 #[get(
@@ -32,9 +32,23 @@ pub async fn create(
 	#[inject] runtime: Federation,
 	#[inject] actor: Actor,
 	Path(id): Path<Uuid>,
-	Json(kind): Json<TriggerKind>,
+	Json(input): Json<CreateTrigger>,
 ) -> ViewResult<Response> {
-	crate::http::json(execute(&runtime, actor, Operation::Create(id, kind)).await)
+	crate::http::json(execute(&runtime, actor, Operation::Create(id, input)).await)
+}
+
+/// Replace only this webhook trigger's signing secret.
+#[post(
+	"/api/duties/{id}/triggers/{trigger}/replace-secret",
+	name = "duty-webhook-replace-secret",
+	auth = "protected"
+)]
+pub async fn replace_secret(
+	#[inject] runtime: Federation,
+	#[inject] actor: Actor,
+	Path((id, trigger)): Path<(Uuid, Uuid)>,
+) -> ViewResult<Response> {
+	crate::http::json(execute(&runtime, actor, Operation::ReplaceSecret(id, trigger)).await)
 }
 
 #[delete(
@@ -55,8 +69,22 @@ pub async fn events(
 	#[inject] runtime: Federation,
 	#[inject] actor: Actor,
 	Path(id): Path<Uuid>,
+	Query(query): Query<DutyEventsQuery>,
 ) -> ViewResult<Response> {
-	crate::http::json(execute(&runtime, actor, Operation::Events(id)).await)
+	crate::http::json(execute(&runtime, actor, Operation::Events(id, query.before_seq)).await)
+}
+
+#[post(
+	"/api/duties/{id}/events/{event}/redeliver",
+	name = "duty-event-redeliver",
+	auth = "protected"
+)]
+pub async fn redeliver(
+	#[inject] runtime: Federation,
+	#[inject] actor: Actor,
+	Path((id, event)): Path<(Uuid, Uuid)>,
+) -> ViewResult<Response> {
+	crate::http::json(execute(&runtime, actor, Operation::Redeliver(id, event)).await)
 }
 
 /// The first of `names` the request carries, as text.
@@ -119,5 +147,14 @@ pub async fn node_event(
 	#[inject] peer: InboundCall,
 	Json(input): Json<NodeEventInput>,
 ) -> ViewResult<Response> {
-	crate::http::json(receive_from_node(&runtime, peer.0, input.trigger_id, input.payload).await)
+	crate::http::json(
+		receive_from_node(
+			&runtime,
+			peer.0,
+			input.trigger_id,
+			input.payload,
+			input.cause,
+		)
+		.await,
+	)
 }

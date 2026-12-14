@@ -226,7 +226,7 @@ pub(crate) fn implementations() -> BTreeMap<String, Arc<dyn Tool>> {
 		),
 		(
 			"drive_search",
-			"Search authorized Drive passages and paths by meaning. The optional node limits the search to one Node Drive.",
+			"Search authorized Drive passages and paths by meaning. The optional node limits the search to one Node Drive. The result has semantic.state: available, or unavailable with a reason (embedding_not_configured or embedding_provider_unbound) when only name and path matches could be returned.",
 			schema::<crate::apps::drives::tools::Search>(),
 		),
 		(

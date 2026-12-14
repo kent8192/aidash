@@ -2,7 +2,7 @@
 {{- $gcip := "" -}}
 {{- if not (kindIs "invalid" .Values.gcip.settings) -}}{{- $gcip = include "aidash.gcip" . -}}{{- end -}}
 {{- if $p.required -}}
-{{- if or (empty .Values.memoryRecovery.existingClaim) (empty $p.historyBucket) (empty $p.archiveBucket) (empty $p.existingSecret) -}}
+{{- if or (empty .Values.memoryRecovery.existingClaim) (empty $p.historyBucket) (empty $p.archiveBucket) -}}
 {{- fail "protected memory requires a ledger claim, distinct history/archive buckets and a maintenance Secret" -}}
 {{- end -}}
 {{- if eq $p.historyBucket $p.archiveBucket -}}{{ fail "memory history and body archives require separate buckets" }}{{- end -}}
@@ -74,14 +74,15 @@ spec:
             - name: {{ printf "memory-%s" $role }}
               image: {{ printf "%s@%s" $root.Values.image.repository $root.Values.image.digest | quote }}
               imagePullPolicy: {{ $root.Values.image.pullPolicy }}
+              command: {{ include "aidash.enrolCommand" (dict "root" $root "role" "memory-recovery") }}
               args:
+                - aidash
                 - memory-recovery
                 - {{ ternary "backup-all" "prune-remote" (eq $role "backup") }}
                 - --directory
                 - {{ $root.Values.memoryRecovery.directory | quote }}
-              envFrom:
-                - secretRef: { name: {{ $p.existingSecret | quote }} }
               env:
+                - { name: DATABASE_URL, value: {{ include "aidash.workloadDatabaseURL" (dict "root" $root "role" "aidash_memory_recovery") | quote }} }
                 - { name: AIDASH_DEPLOYMENT_ID, value: {{ $root.Values.deployment.id | quote }} }
                 - { name: AIDASH_ENDPOINT, value: {{ $root.Values.deployment.endpoint | default (printf "http://%s-backend.%s.svc:8080" $root.Release.Name $root.Release.Namespace) | quote }} }
                 {{- if $gcip }}
@@ -103,6 +104,8 @@ spec:
                 requests: { cpu: 100m, memory: 128Mi }
                 limits: { cpu: "1", memory: 512Mi }
               volumeMounts:
+                {{- include "aidash.materialMounts" $root | nindent 16 }}
+                - {{ include "aidash.enrolmentMount" $root | nindent 18 | trim }}
                 - { name: temporary, mountPath: /tmp }
                 {{- if $gcip }}
                 - { name: gcip, mountPath: /etc/aidash/gcip, readOnly: true }
@@ -115,6 +118,8 @@ spec:
                   {{- end }}
                 {{- end }}
           volumes:
+            {{- include "aidash.materialVolumes" $root | nindent 12 }}
+            - {{ include "aidash.enrolmentVolume" $root | nindent 14 | trim }}
             - name: temporary
               emptyDir: { sizeLimit: 64Mi }
             {{- if $gcip }}

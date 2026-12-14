@@ -80,6 +80,14 @@ impl ApprovalScope for Fake {
 			grant_seconds: 3600,
 		})
 	}
+	async fn fills_person_seat(
+		&mut self,
+		thread: Uuid,
+		assignments: &[aidash_domain::tool::conductor::PersonAssignment],
+	) -> Result<bool> {
+		assert_eq!(thread, self.run.thread_id);
+		Ok(assignments.iter().any(|a| a.seat == "reviewer"))
+	}
 	async fn run_context(&mut self, _: Uuid) -> Result<Run> {
 		if self.thread_gone {
 			return Err(Error::Forbidden);
@@ -326,6 +334,7 @@ fn tool_request(key: &str, arguments: Value) -> ToolCallRequest {
 		read_only: false,
 		host: None,
 		context_revision: None,
+		ask_person: false,
 	}
 }
 
@@ -2903,5 +2912,217 @@ mod home {
 			panic!("a settled read is not asked again")
 		};
 		assert_eq!(view["status"], "blocked");
+	}
+}
+
+/// An External Agent harness's permission request, as the Run's person decides it:
+/// the External Agent is the tool and the mapped Aidash action its operation.
+fn permission_request(key: &str, action: &str, ask_person: bool) -> ToolCallRequest {
+	ToolCallRequest {
+		tool: ToolCallTarget::Registry(aidash_domain::registry::EntityRef {
+			id: "external_agent.codex".into(),
+			version: "acp".into(),
+		}),
+		operation: action.into(),
+		ask_person,
+		..tool_request(key, json!({"harness": "codex", "kind": "execute"}))
+	}
+}
+
+fn permission_rule(action: &str, effect: RuleEffect) -> ApprovalRule {
+	ApprovalRule {
+		id: Uuid::from_u128(77),
+		kind: ApprovalKind::ToolCall,
+		target: RuleTarget::Exact(format!("tool:external_agent.codex#{action}")),
+		effect,
+	}
+}
+
+#[tokio::test]
+async fn an_external_agent_request_is_allowed_by_the_persons_rule_for_its_mapped_action() {
+	let mut scope = advising(
+		empowered(),
+		ApprovalMode::Manual,
+		vec![permission_rule("command", RuleEffect::Allow)],
+	);
+
+	let result = ask(&mut scope, permission_request("job:p1", "command", false)).await;
+
+	let ToolCallApproval::Approved {
+		approval_id: Some(id),
+	} = result
+	else {
+		panic!("the allow rule approves");
+	};
+	assert_eq!(given_by(&scope, id), json!({"rule": Uuid::from_u128(77)}));
+	// The record names the External Agent.
+	assert_eq!(scope.records[&id].data["tool"], "external_agent.codex");
+	assert_eq!(scope.records[&id].data["operation"], "command");
+}
+
+#[tokio::test]
+async fn an_external_agent_request_is_refused_by_a_deny_rule_or_dont_ask() {
+	for (mode, rules) in [
+		(
+			ApprovalMode::Manual,
+			vec![permission_rule("file_write", RuleEffect::Deny)],
+		),
+		(ApprovalMode::DontAsk, vec![]),
+	] {
+		let mut scope = advising(empowered(), mode, rules);
+		let result = ask(
+			&mut scope,
+			permission_request("job:p1", "file_write", false),
+		)
+		.await;
+		assert!(matches!(result, ToolCallApproval::Refused(_)), "{mode:?}");
+	}
+}
+
+#[tokio::test]
+async fn an_external_agent_request_without_a_rule_waits_for_the_person() {
+	let mut scope = advising(empowered(), ApprovalMode::Manual, vec![]);
+
+	let result = ask(&mut scope, permission_request("job:p1", "file_read", false)).await;
+
+	assert!(matches!(result, ToolCallApproval::Pending { .. }));
+}
+
+#[rstest::rstest]
+#[case::bypass(ApprovalMode::Bypass, vec![])]
+#[case::auto(ApprovalMode::Auto, vec![])]
+#[case::allow_rule(ApprovalMode::Manual, vec![permission_rule("ask_person", RuleEffect::Allow)])]
+#[tokio::test]
+async fn a_request_with_no_aidash_equivalent_is_asked_whatever_would_allow_it(
+	#[case] mode: ApprovalMode,
+	#[case] rules: Vec<ApprovalRule>,
+) {
+	let mut scope = advising(empowered(), mode, rules);
+
+	let result = ask(&mut scope, permission_request("job:p1", "ask_person", true)).await;
+
+	assert!(
+		matches!(result, ToolCallApproval::Pending { .. }),
+		"{mode:?}"
+	);
+}
+
+#[tokio::test]
+async fn a_request_with_no_aidash_equivalent_is_still_refused_by_a_deny_rule() {
+	let mut scope = advising(
+		empowered(),
+		ApprovalMode::Bypass,
+		vec![permission_rule("ask_person", RuleEffect::Deny)],
+	);
+
+	let result = ask(&mut scope, permission_request("job:p1", "ask_person", true)).await;
+
+	assert!(matches!(result, ToolCallApproval::Refused(_)));
+}
+
+#[rstest::rstest]
+#[case("task_plan_apply")]
+#[case("topology_apply")]
+#[tokio::test]
+async fn only_the_requester_can_approve_the_exact_playbook_person_assignment(
+	#[case] operation: &str,
+) {
+	let mut scope = tool_scope(
+		json!({"id":"requester","effect":"allow","subjects":{"ids":["alice"]},"actions":["capability.approve",CALL_UNAPPROVED],"resources":{"kinds":["tool"]}}),
+	);
+	scope.run.agent_id = aidash_domain::tool::conductor::ID.into();
+	let request = |seat: &str, person: &str| {
+		let team = json!({"participants":[{"id":seat,"person":person,"why":"Review."}],"threads":[],"entry_points":[seat],"exit_points":[seat],"why_entry_exit":"One review."});
+		let document = if operation == "task_plan_apply" {
+			json!({"revision":0,"operations":[{"operation":"append","task":{"id":"main","deliverable":"Review.","completion_criteria":"Report checked.","topology":team,"approvals":[]}}]})
+		} else {
+			team
+		};
+		let mut req = tool_request("run:1:0", json!({"document":document.to_string()}));
+		req.tool = ToolCallTarget::Registry(aidash_domain::registry::EntityRef {
+			id: format!("aidash.{operation}"),
+			version: "1.0.0".into(),
+		});
+		req.call.name = operation.into();
+		req.operation = operation.into();
+		req
+	};
+	assert_eq!(
+		ask(&mut scope, request("other", "bob")).await,
+		ToolCallApproval::Approved { approval_id: None }
+	);
+	let ToolCallApproval::Pending { approval_id, .. } =
+		ask(&mut scope, request("reviewer", "bob")).await
+	else {
+		panic!("An Open Seat requires approval.")
+	};
+	assert!(!decides_now(&mut scope, approval_id, "bob").await);
+	assert!(decides_now(&mut scope, approval_id, "alice").await);
+	let revision = scope.records[&approval_id].revision;
+	decide(
+		&mut scope,
+		approval_id,
+		ApprovalDecision {
+			idempotency_key: Uuid::new_v4(),
+			expected_revision: revision,
+			choice: ApprovalChoice::AllowOnce,
+			targets: None,
+			expires_at: None,
+		},
+	)
+	.await
+	.unwrap();
+	assert!(
+		matches!(ask(&mut scope,request("reviewer","alice")).await,ToolCallApproval::Pending{approval_id:other,..} if other!=approval_id)
+	);
+	assert_eq!(
+		ask(&mut scope, request("reviewer", "bob")).await,
+		ToolCallApproval::Approved {
+			approval_id: Some(approval_id)
+		}
+	);
+}
+
+#[rstest::rstest]
+#[case::question("QUESTION")]
+#[case::information_request("INFORMATION_REQUEST")]
+fn only_an_observed_answer_from_a_person_counts_as_input(#[case] kind: &str) {
+	use aidash_domain::context::{Context, ContextEvent};
+	let fixture = scope(Value::Null);
+	let mut question = aidash_domain::HumanRequest {
+		id: Uuid::new_v4(),
+		thread_id: fixture.run.thread_id,
+		run_id: fixture.run.id,
+		kind: kind.into(),
+		prompt: "Should I add a check?".into(),
+		response: Some(json!({"answer":"Add a check."})),
+		answered_by: Some("alice".into()),
+		created_at: Utc::now(),
+		answer_by: None,
+	};
+	let observed = |request: &aidash_domain::HumanRequest| {
+		let mut context = Context::default();
+		context.push(ContextEvent::Human {
+			request: request.prompt.clone(),
+			request_kind: request.kind.clone(),
+			response: answer_for_model(request.response.clone().unwrap()),
+		});
+		context
+	};
+	let counts = |request: &aidash_domain::HumanRequest, context: &Context| {
+		observed_question_answer(&fixture.bundle, request, context)
+	};
+	let context = observed(&question);
+	assert!(!counts(&question, &Context::default()));
+	assert!(counts(&question, &context));
+	question.answered_by = Some("system".into());
+	assert!(!counts(&question, &context));
+	question.answered_by = Some("alice".into());
+	question.response = Some(answer_deadline_response());
+	assert!(!counts(&question, &observed(&question)));
+	for decision in ["APPROVAL_REQUIRED", "CONFIRMATION"] {
+		question.kind = decision.into();
+		question.response = Some(json!({"approved":true}));
+		assert!(!counts(&question, &observed(&question)));
 	}
 }

@@ -1,41 +1,45 @@
-//! Settle held work in the same transaction as the holder's terminal Task.
+//! Settle held work in the same transaction as the holder's terminal Task
+//! (ADR 0216). A finished holder's Completion Message goes on as a Host Return
+//! when every destination is unambiguous; otherwise its work is Orphaned Work
+//! and the team fails.
 use super::*;
 use crate::{
 	apps::execution::{models::RunInput, services::input_ledger::closing},
 	store::Store,
 };
 use aidash_domain::{
-	Task, TaskStatus, deliverable::Completion, federation::execution::node_handoff::ConfirmedInput,
+	Task, TaskStatus,
+	deliverable::Completion,
+	federation::execution::node_handoff::{ConfirmedAttachment, ConfirmedInput},
 	run_input::TEAM_NOTICE_PREFIX,
+	topology::journal::{Change as JournalChange, Route as JournalRoute},
 };
 use reinhardt::{db::backends::TransactionExecutor, query::LockType};
 
+async fn card_of(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<Option<Uuid>> {
+	native::query_scalar::<Option<Uuid>>(
+		&Query::select()
+			.column(Alias::new("card_thread_id"))
+			.from("threads")
+			.and_where(Expr::col("id").eq(Expr::value(thread)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(tx)
+	.await
+	.map(Option::flatten)
+}
+
+/// The revision of the work a Participant's Run holds, while it holds any.
 pub(crate) async fn held_work_revision(
 	tx: &mut dyn TransactionExecutor,
 	run: &Run,
 ) -> Result<Option<u64>> {
-	let topology: Option<Value> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("topology"))
-			.from("threads")
-			.and_where(
-				Expr::col("id").in_subquery(
-					Query::select()
-						.column(Alias::new("card_thread_id"))
-						.from("threads")
-						.and_where(Expr::col("id").eq(Expr::value(run.thread_id)))
-						.to_owned(),
-				),
-			)
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(tx)
-	.await?
-	.flatten();
-	let Some(topology) = topology else {
+	let Some(card) = card_of(&mut *tx, run.thread_id).await? else {
 		return Ok(None);
 	};
-	let team: Saved = serde_json::from_value(topology)?;
+	let Some(team) = super::journal::read(tx, card).await? else {
+		return Ok(None);
+	};
 	if team.runtime.stopped.is_some() {
 		return Ok(None);
 	}
@@ -85,30 +89,28 @@ pub(crate) async fn lock_card(
 	let Some(card) = card else {
 		return Ok(None);
 	};
-	let row = native::query(
+	let tenant: Option<String> = native::query_scalar(
 		&Query::select()
-			.columns(["tenant", "topology"].map(Alias::new))
+			.column(Alias::new("tenant"))
 			.from("threads")
 			.and_where(Expr::col("id").eq(Expr::value(card)))
 			.and_where(Expr::col("deleted_at").is_null())
 			.lock(LockType::NoKeyUpdate)
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_optional(&mut *tx)
+	.scalar_optional(&mut *tx)
 	.await?;
-	let Some(row) = row else {
+	let Some(tenant) = tenant else {
 		return Ok(None);
 	};
-	let Some(topology) = row.try_get::<Option<Value>>("topology")? else {
+	let Some(team) = super::journal::read(tx, card).await? else {
 		return Ok(None);
 	};
-	Ok(Some(LockedCard {
-		card,
-		tenant: row.try_get("tenant")?,
-		team: serde_json::from_value(topology)?,
-	}))
+	Ok(Some(LockedCard { card, tenant, team }))
 }
 
+/// Settle the work `task` held when it ended. A successful completion with
+/// final text tries a Host Return; anything left held fails the team.
 pub(crate) async fn ended(
 	store: &Store,
 	tx: &mut native::Transaction,
@@ -132,8 +134,10 @@ pub(crate) async fn ended(
 	if team.runtime.stopped.is_some() {
 		return Ok(End::Completion);
 	}
+	// Queue item Participants settle inside their item (ADR 0209); only
+	// members and Node seats of the team itself are found here.
 	let holder = if let Some(seat) = team.runtime.node_tasks.get(&task.id) {
-		// A successful Node completion returns through the Home's normal answer_node path.
+		// A successful Node completion returns through the Home's answer_node path.
 		if !team.runtime.work.holds_node_work(task.id)
 			|| completion.is_some_and(|c| !c.failed() && !c.text.trim().is_empty())
 		{
@@ -148,35 +152,19 @@ pub(crate) async fn ended(
 		return Ok(End::Completion);
 	};
 
-	team.runtime.last_change_at = Some(chrono::Utc::now());
-	if let Some(completion) = completion.filter(|c| !c.failed() && !c.text.trim().is_empty())
-		&& host_return(
-			store,
-			tx,
-			&mut team,
-			card,
-			conductor,
-			&holder,
-			ConfirmedInput {
-				thread: task.thread_id,
-				message: completion.message_id,
-				attachments: Vec::new(),
-			},
-		)
-		.await?
-	{
-		if teams::is_settled(&team) && plan::card_name(&mut **tx, conductor, card).await?.is_some()
-		{
-			Box::pin(teams::complete_returned_members(
-				store,
-				tx,
-				&mut team,
-				Some(task.id),
-			))
-			.await?;
+	if let Some(completion) = completion.filter(|c| !c.failed() && !c.text.trim().is_empty()) {
+		// A Node cannot read an unpinned attachment, so the files on the
+		// Completion Message travel with it (#1521 decision 9).
+		let input = ConfirmedInput {
+			thread: task.thread_id,
+			message: completion.message_id,
+			attachments: message_attachments(&mut **tx, completion.message_id).await?,
+		};
+		if host_return(store, tx, &mut team, card, &tenant, task, &holder, input).await? {
+			team.persist_in(&mut **tx, card).await?;
+			Box::pin(teams::complete_returned_members_of_thread(store, tx, card)).await?;
+			return Ok(End::HostReturn);
 		}
-		teams::persist_in(&mut **tx, card, &team).await?;
-		return Ok(End::HostReturn);
 	}
 	let detail = failure
 		.or_else(|| completion.and_then(|c| c.outcome_reason.as_deref()))
@@ -188,7 +176,7 @@ pub(crate) async fn ended(
 			None => "harness_failure",
 		});
 	let last = if let Some(c) = completion {
-		format!(" Completion Message {}.", c.message_id)
+		format!("Completion Message {}.", c.message_id)
 	} else if let Some(run) = run {
 		let last: Option<Uuid> = native::query_scalar(
 			&Query::select()
@@ -203,7 +191,7 @@ pub(crate) async fn ended(
 		)
 		.scalar_optional(&mut **tx)
 		.await?;
-		last.map(|id| format!(" Last Message {id}."))
+		last.map(|id| format!("Last Message {id}."))
 			.unwrap_or_default()
 	} else {
 		String::new()
@@ -211,14 +199,24 @@ pub(crate) async fn ended(
 	let reason = if completion.is_some_and(|c| !c.failed() && c.text.trim().is_empty()) {
 		"ended without work_return and without a final message".to_owned()
 	} else {
-		format!("{holder} ended while holding work.{last} {detail}")
+		// The ids come first, so a long detail cannot cut them off.
+		format!("{holder} ended while holding work. {last} {detail}")
 			.chars()
 			.take(aidash_domain::goal::MAX_REASON_CHARACTERS)
 			.collect()
 	};
-	team.runtime.orphaned_by = Some(task.id);
 	let stop = format!("{holder} ended while holding work. See Task {}.", task.id);
-	stops::stop_locked(tx, store, &tenant, card, conductor, &mut team, &stop).await?;
+	stops::stop_locked(
+		tx,
+		store,
+		&tenant,
+		card,
+		conductor,
+		&mut team,
+		&stop,
+		Some(task.id),
+	)
+	.await?;
 	// A Node may have been dispatched after the Conductor began waiting.
 	// Its Task is then absent from the wait's original list of Tasks.
 	if team.runtime.node_tasks.contains_key(&task.id) {
@@ -230,11 +228,7 @@ pub(crate) async fn ended(
 					.status
 					.is_terminal())
 		{
-			let thread = if receiver.is_local(store.deployment.as_str()) {
-				receiver.thread_id
-			} else {
-				card
-			};
+			let thread = work_queues::notice_thread(&mut **tx, &receiver, card).await?;
 			work_queues::deliver_notice_in(
 				store,
 				tx,
@@ -242,6 +236,7 @@ pub(crate) async fn ended(
 				conductor,
 				&stop,
 				format!("{TEAM_NOTICE_PREFIX}orphaned:{}", task.id),
+				team.cause(),
 			)
 			.await?;
 		}
@@ -249,12 +244,16 @@ pub(crate) async fn ended(
 	Ok(End::Orphaned(reason))
 }
 
+/// Journal the Host Return and deliver its notices through the same path as
+/// a settled Work Queue item. Returns whether no piece stayed with `holder`.
+#[allow(clippy::too_many_arguments)]
 async fn host_return(
 	store: &Store,
 	tx: &mut native::Transaction,
 	team: &mut Saved,
 	card: Uuid,
-	conductor: Uuid,
+	tenant: &str,
+	task: &Task,
 	holder: &str,
 	input: ConfirmedInput,
 ) -> Result<bool> {
@@ -262,164 +261,66 @@ async fn host_return(
 	let reference = json!({"returned_by":"host","completion_message_id":message,
 		"notice":"Ended without work_return; the host returned its last message."})
 	.to_string();
-	let Some((work, notices)) =
-		team.runtime
-			.work
-			.host_return(&team.document, holder, &reference, &input)
-	else {
+	let max_rounds = crate::apps::identity::repositories::execution_settings::topology_max_rounds(
+		&mut **tx, tenant,
+	)
+	.await?;
+	let (event, notices) = team
+		.append(
+			&mut **tx,
+			JournalChange::Routed(JournalRoute::HostReturned {
+				from: holder.into(),
+				text: reference,
+				input,
+				max_rounds: u64::from(max_rounds),
+			}),
+			format!("host-return:{message}"),
+			Some(task.id),
+			chrono::Utc::now(),
+		)
+		.await?;
+	if matches!(event.change, JournalChange::Refused(_)) {
 		return Ok(false);
-	};
-	// Each routable piece still goes back to its giver even if a different
-	// piece has no route. Any piece left behind fails the whole team.
-	let mut delivered = !work.unfinished(holder);
-	team.runtime.work = work;
+	}
+	// Each routable piece still reaches its receiver even if another piece
+	// has no route. Any piece left behind fails the whole team.
+	let delivered = !team.runtime.work.unfinished(holder);
 	for (index, notice) in notices.into_iter().enumerate() {
-		let key = format!("{TEAM_NOTICE_PREFIX}host-return:{message}:{index}");
-		let mut sender = team
-			.runtime
-			.members
-			.get(holder)
-			.and_then(|member| member.run);
-		let mut receiver = Some(conductor);
-		if let Some(who) = &notice.recipient {
-			if let Some(member) = team.runtime.members.get_mut(who) {
-				let task = goals::task(&mut **tx, member.task, false).await?;
-				if task.status.is_terminal() {
-					delivered = false;
-					continue;
-				}
-				member.returned = false;
-				receiver = member.run;
-			} else {
-				// Only a Node has no local member. Its new child Task belongs to
-				// the Conductor, since the holder's Task is ending.
-				sender = Some(conductor);
-				receiver = None;
-			}
-		}
-		if let Some(receiver) = receiver {
-			let receiver = RunInput::locked_run(&mut **tx, receiver).await?;
-			if closing(&receiver)
-				|| (receiver.is_local(store.deployment.as_str())
-					&& goals::task(&mut **tx, receiver.task_id, false)
-						.await?
-						.status
-						.is_terminal())
-			{
-				delivered = false;
-				continue;
-			}
-			// A system notice carries only this Completion Message reference.
-			// Earlier, buffered Participant answers keep normal publication checks.
-			if notice.messages.iter().all(|part| part == &reference) {
-				let thread = if receiver.is_local(store.deployment.as_str()) {
-					receiver.thread_id
-				} else {
-					card
-				};
-				for i in 0..notice.messages.len() {
-					work_queues::deliver_notice_in(
-						store,
-						tx,
-						thread,
-						receiver.id,
-						&reference,
-						format!("{key}:{i}"),
-					)
-					.await?;
-				}
-				continue;
-			}
-		}
-		let Some(sender) = sender else {
-			delivered = false;
-			continue;
-		};
-		let savepoint = "host_return";
-		tx.savepoint(savepoint).await?;
-		let dispatch = Box::pin(dispatch(store, tx, team, card, sender, notice, &key)).await;
-		if dispatch.is_err() {
-			tx.rollback_to_savepoint(savepoint).await?;
-		}
-		tx.release_savepoint(savepoint).await?;
-		delivered &= match dispatch {
-			Ok(sent) => sent,
-			Err(
-				Error::Forbidden
-				| Error::Unauthorized
-				| Error::Refused(_)
-				| Error::NotFound(_)
-				| Error::Invalid(_),
-			) => false,
-			Err(error) => return Err(error),
-		};
+		teams::deliver_queue_notice(
+			store,
+			tx,
+			team,
+			card,
+			notice,
+			format!("{TEAM_NOTICE_PREFIX}host-return:{message}:{index}"),
+		)
+		.await?;
 	}
 	Ok(delivered)
 }
 
-/// Use normal team delivery for pending generation, buffered answers and
-/// Node handoffs. Borrow the transaction so delivery commits with its source.
-async fn dispatch(
-	store: &Store,
-	tx: &mut native::Transaction,
-	team: &mut Saved,
-	card: Uuid,
-	sender: Uuid,
-	notice: topology::team::Notice,
-	key: &str,
-) -> Result<bool> {
-	let Some(bound) = store.in_process.get() else {
-		return Ok(false);
-	};
-	let run = RunInput::locked_run(&mut **tx, sender).await?;
-	let Some(grant) = super::super::grant(store, &run.metadata()).await? else {
-		return Ok(false);
-	};
-	let identity = grant.identity();
-	identity.check_binding(&store.pool).await?;
-	let snapshot = identity.lock_with_mode(tx, false).await?;
-	let mut access = Access::from_transaction(
-		tx.lend(),
-		&store.pool,
-		store.deployment.as_str(),
-		Some(crate::apps::federation::remote::services::wire::Wire::of_store(store)),
-		&identity,
-		snapshot,
-	);
-	let result: Result<()> = async {
-		aidash_application::authorization::execution::bind_worker(
-			&mut crate::bootstrap::execution_grant_scope(&mut access),
-			&run.metadata(),
-			&grant.into(),
-			true,
-		)
-		.await?;
-		let root = crate::apps::workspaces::repositories::conducted::latest_root(&mut access, card)
-			.await?
-			.ok_or(Error::Forbidden)?;
-		let handoffs = teams::deliver(
-			&mut access,
-			&bound.federation(store.clone()),
-			team,
-			&run,
-			&root,
-			key,
-			vec![notice],
-			None,
-			&[],
-		)
-		.await?;
-		for handoff in handoffs {
-			let dispatch: node_returns::Dispatch = serde_json::from_value(handoff)?;
-			team.runtime
-				.host_dispatches
-				.insert(dispatch.task_id, node_returns::Pending::new(dispatch));
-		}
-		Ok(())
-	}
-	.await;
-	tx.restore(access.return_transaction());
-	result.map(|()| true)
+async fn message_attachments(
+	tx: &mut dyn TransactionExecutor,
+	message: Uuid,
+) -> Result<Vec<ConfirmedAttachment>> {
+	let rows = native::query(
+		&Query::select()
+			.columns(["id", "sha256"].map(Alias::new))
+			.from("channel_attachments")
+			.and_where(Expr::col("message_id").eq(Expr::value(message)))
+			.order_by(Alias::new("position"), reinhardt::query::Order::Asc)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(tx)
+	.await?;
+	rows.iter()
+		.map(|row| {
+			Ok(ConfirmedAttachment {
+				id: row.try_get("id")?,
+				sha256: row.try_get("sha256")?,
+			})
+		})
+		.collect()
 }
 
 pub(crate) async fn failed(

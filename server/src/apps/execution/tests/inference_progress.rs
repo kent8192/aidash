@@ -382,7 +382,7 @@ async fn dashboard_projections_omit_inference_markers(
 	}
 	let (status, body) = request(
 		&c.app,
-		&c.f.config.api_token,
+		&common::administrator_token(&c.f.store.pool).await,
 		"GET",
 		thread.as_str(),
 		serde_json::Value::Null,

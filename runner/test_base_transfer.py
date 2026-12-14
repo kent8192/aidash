@@ -11,7 +11,7 @@ from unittest import TestCase
 from uuid import uuid4
 
 from base_transfer import materialize
-from control import Handler
+from handler_fixture import Handler
 from task_pods import TaskPods
 
 TOKEN = 'runner-token'

@@ -37,7 +37,7 @@ async fn the_home_opens_a_live_preview_on_its_hosting_node(#[future(awt)] scoped
 	let p = scoped_pair;
 	p.step().await;
 	p.step().await;
-	let host_node = host_previews(&p).await;
+	let mut host_node = host_previews(&p).await;
 	let pod = MockServiceWorker::new();
 	pod.handle(rest::get("/").respond(MockResponse::text("remote preview")));
 	pod.start().await;
@@ -83,6 +83,18 @@ async fn the_home_opens_a_live_preview_on_its_hosting_node(#[future(awt)] scoped
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let address = listener.local_addr().unwrap();
 	let (stop, stopping) = tokio::sync::watch::channel(false);
+	let pool = sqlx::PgPool::connect(&common::with_login(
+		&host_node.config.database_url,
+		"aidash_preview",
+	))
+	.await
+	.unwrap();
+	host_node.store =
+		aidash_server::store::Store::from_pool(pool, host_node.config.deployment.clone())
+			.await
+			.unwrap()
+			.with_dashboard_policy(host_node.config.dashboard_policy())
+			.with_preview(Some("localhost".to_owned()), Some(3000));
 	let gateway = tokio::spawn(aidash_integrations::preview::serve(
 		listener,
 		aidash_server::capabilities::federation_preview_gateway_for_test(host_node, "localhost"),

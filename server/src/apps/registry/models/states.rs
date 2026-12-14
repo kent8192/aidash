@@ -31,9 +31,9 @@ pub enum DefinitionKind {
 	#[model_enum(value = "external_service")]
 	#[serde(rename = "external_service")]
 	ExternalService,
-	#[model_enum(value = "topology")]
-	#[serde(rename = "topology")]
-	Topology,
+	#[model_enum(value = "playbook")]
+	#[serde(rename = "playbook")]
+	Playbook,
 	#[model_enum(value = "external_agent")]
 	#[serde(rename = "external_agent")]
 	ExternalAgent,
@@ -64,7 +64,7 @@ impl DefinitionKind {
 		Self::Embedding,
 		Self::Source,
 		Self::ExternalService,
-		Self::Topology,
+		Self::Playbook,
 		Self::ExternalAgent,
 	];
 }

@@ -30,8 +30,6 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use uuid::Uuid;
 
-const DEPLOYMENT_ADMINISTRATOR: &str = "deployment-administrator-execution-fixture";
-
 #[derive(Debug, PartialEq)]
 struct Coverage {
 	id: Uuid,
@@ -156,7 +154,10 @@ impl Cloud {
 			None => {
 				request = request.header(
 					"authorization",
-					format!("Bearer {DEPLOYMENT_ADMINISTRATOR}"),
+					format!(
+						"Bearer {}",
+						common::administrator_token(&self.federation.store.pool).await
+					),
 				);
 			}
 		}

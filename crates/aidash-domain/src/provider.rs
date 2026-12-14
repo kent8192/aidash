@@ -249,10 +249,13 @@ pub struct ModelRequest {
 	/// Stage. Absent for ordinary inference, whose body stays unchanged.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub response_format: Option<Value>,
-	/// Resolved, authorized input for this inference only. Never persist bytes
-	/// in the durable context or serialize them with the request metadata.
+	/// Resolved, authorized input for this inference. History holds only references.
+	/// The bytes are resolved again under current authority on the next request.
 	#[serde(skip)]
 	pub content_parts: Vec<ContentPart>,
+	/// The positions in content_parts that belong to each projected history item.
+	#[serde(skip)]
+	pub media_anchors: std::collections::BTreeMap<crate::media::MediaKey, std::ops::Range<usize>>,
 	/// Present on Run step requests. The transport derives the Tenant Cache Salt.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub cache_scope: Option<crate::projection::CacheScope>,
@@ -545,6 +548,28 @@ impl ContentPart {
 		Ok(part)
 	}
 
+	pub fn memory_bytes(&self) -> usize {
+		match self {
+			Self::Text(_) => 0,
+			Self::Image { bytes, .. } | Self::Audio { bytes, .. } => bytes.len(),
+			Self::EncodedImage { base64, .. } => base64.len(),
+		}
+	}
+
+	pub fn route_format(&self) -> Option<&str> {
+		match self {
+			Self::Text(_) => None,
+			Self::Image { media_type, .. } | Self::EncodedImage { media_type, .. } => {
+				Some(media_type)
+			}
+			Self::Audio { format, .. } => Some(format),
+		}
+	}
+
+	pub fn is_image(&self) -> bool {
+		matches!(self, Self::Image { .. } | Self::EncodedImage { .. })
+	}
+
 	fn openrouter(&self) -> Value {
 		match self {
 			Self::Text(text) => json!({"type":"text","text":text}),
@@ -750,6 +775,7 @@ impl ModelRequest {
 		let mut body = self.body(
 			self.content_parts.iter().map(ContentPart::openrouter),
 			self.cache_breakpoints,
+			false,
 		);
 		for message in body["messages"].as_array_mut().into_iter().flatten() {
 			if let Some(object) = message.as_object_mut() {
@@ -769,7 +795,9 @@ impl ModelRequest {
 
 	fn estimate_body(&self, parts: &[ContentPart]) -> Result<Value> {
 		let mut body = match self.input_format {
-			InputFormat::Chat => self.body(parts.iter().map(ContentPart::estimate_frame), true),
+			InputFormat::Chat => {
+				self.body(parts.iter().map(ContentPart::estimate_frame), true, false)
+			}
 			InputFormat::Responses => {
 				responses::estimate_input_body(self, parts.iter().map(ContentPart::estimate_frame))?
 			}
@@ -792,7 +820,12 @@ impl ModelRequest {
 		Ok(body)
 	}
 
-	fn body(&self, parts: impl Iterator<Item = Value>, breakpoints: bool) -> Value {
+	fn body(
+		&self,
+		parts: impl Iterator<Item = Value>,
+		breakpoints: bool,
+		inline_tool_media: bool,
+	) -> Value {
 		let breakpoints = breakpoints && self.context.caches();
 		let system = if breakpoints {
 			json!([{"type":"text","text":self.instructions,"cache_control":cache_control()}])
@@ -802,7 +835,12 @@ impl ModelRequest {
 		let mut messages = vec![json!({"role":"system","content":system})];
 		match &self.context {
 			ModelContext::Native(native) => {
-				messages.extend(native.chat_messages(parts, breakpoints));
+				messages.extend(native.chat_messages(
+					parts,
+					&self.media_anchors,
+					breakpoints,
+					inline_tool_media,
+				));
 			}
 			ModelContext::Sampling(sample) => {
 				messages.extend(
@@ -925,8 +963,7 @@ impl ModelRequest {
 		if let ModelContext::Native(native) = &self.context {
 			crate::projection::native::check_model_turns(&native.history)?;
 		}
-		// No media count or size is checked beforehand: a provider that refuses
-		// the size says so as `provider_input_too_large` (#1168 decision 12).
+		// Run admission enforces the model's declared limits and the worker budget.
 		for part in &self.content_parts {
 			part.validate()?;
 		}
@@ -1029,7 +1066,11 @@ impl ModelRequest {
 				}
 			})
 			.collect::<Vec<_>>();
-		crate::registry::rules::digest(&json!({"request":self,"media":media}))
+		let mut identity = json!({"request":self,"media":media});
+		if !self.media_anchors.is_empty() {
+			identity["media_anchors"] = json!(self.media_anchors.iter().collect::<Vec<_>>());
+		}
+		crate::registry::rules::digest(&identity)
 	}
 }
 

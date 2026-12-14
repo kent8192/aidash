@@ -77,7 +77,7 @@ impl SemanticMemoryReadSession for NativeReads<'_> {
 		&mut self,
 		run: Uuid,
 	) -> Result<Option<aidash_domain::semantic::Failure>> {
-		crate::apps::knowledge::repositories::memory_reads::invalidity(
+		crate::apps::knowledge::repositories::memory_reads::walk_invalidity(
 			&mut crate::semantic::service::Lease::Inherited(self.access),
 			run,
 		)
@@ -85,7 +85,7 @@ impl SemanticMemoryReadSession for NativeReads<'_> {
 		.map_err(Into::into)
 	}
 	async fn native_reads_visible(&mut self, run: Uuid) -> Result<bool> {
-		crate::apps::knowledge::repositories::memory_reads::visible(
+		crate::apps::knowledge::repositories::memory_reads::walk_visible(
 			&mut crate::semantic::service::Lease::Inherited(self.access),
 			run,
 		)

@@ -1,8 +1,9 @@
 //! Atomic input admission, history import, and message binding.
 use super::{Run, RunInput};
+use crate::apps::execution::repositories::work_queue_signals::sibling_item_publisher;
 use crate::apps::execution::serializers::run_inputs::RunInput as InputContract;
 use crate::apps::execution::services::input_ledger::{
-	closing, context_size, input_size, reference_size, require_admission,
+	closing, context_size, input_size, reference_size, require_admission, summarized_input_frontier,
 };
 use crate::apps::workspaces::models::{Message, Task, states::TaskStatus};
 use crate::apps::workspaces::serializers::entities::{
@@ -18,8 +19,8 @@ use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::Model;
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::{
-	Alias, Condition, Expr, ExprTrait, IntoIden, LockType, OnConflict, PostgresQueryBuilder, Query,
-	QueryStatementBuilder, SimpleExpr,
+	Alias, Condition, Expr, ExprTrait, IntoIden, LockBehavior, LockType, OnConflict,
+	PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
 };
 use uuid::Uuid;
 
@@ -28,6 +29,7 @@ pub(crate) const BACKGROUND_EXIT_PREFIX: &str = "background_exit:";
 enum Publication {
 	Append { publisher: Option<Uuid> },
 	Existing(Uuid),
+	TopologyRequest(Uuid),
 	Team(Uuid),
 }
 
@@ -128,12 +130,18 @@ impl RunInput {
 
 	async fn with_budget(
 		tx: &mut dyn TransactionExecutor,
-		run: Uuid,
+		run: &RunContract,
 		limit: usize,
 	) -> Result<(Vec<InputContract>, usize)> {
-		let mut inputs = Self::for_run(tx, run).await?;
+		let mut inputs = Self::for_run(tx, run.id).await?;
+		let summarized_through = summarized_input_frontier(run);
 		let mut used = 0_usize;
 		for input in &mut inputs {
+			// The harness pages strictly past the committed summary boundary;
+			// exclude only entries covered by both summary and observed frontier.
+			if input.seq <= summarized_through {
+				continue;
+			}
 			if !input.reference_only
 				&& used.saturating_add(input_size(&input.sender, &input.content)) > limit
 				&& let Some(message) = input.message_id
@@ -141,7 +149,7 @@ impl RunInput {
 				let (sql, values) = Query::update()
 					.table(Alias::new("run_inputs"))
 					.value_expr(Alias::new("reference_only"), Expr::value(true))
-					.and_where(Expr::col("run_id").eq(Expr::value(run)))
+					.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
 					.and_where(Expr::col("idempotency_key").eq(Expr::value(&input.idempotency_key)))
 					.and_where(Expr::col("message_id").eq(Expr::value(message)))
 					.build(PostgresQueryBuilder);
@@ -169,12 +177,33 @@ impl RunInput {
 		tx: &mut dyn TransactionExecutor,
 		run: Uuid,
 	) -> Result<RunContract> {
-		let (sql, values) = Query::select()
-			.column(Alias::new("id"))
+		Self::locked_run_with(tx, run, None).await
+	}
+
+	/// A Work Queue may already hold another Run or the global event lock.
+	/// Preserve the database error so the transaction owner can retry the
+	/// whole operation. A contended receiver is never absent (ADR 0215).
+	pub(crate) async fn queue_receiver(
+		tx: &mut dyn TransactionExecutor,
+		run: Uuid,
+	) -> Result<RunContract> {
+		Self::locked_run_with(tx, run, Some(LockBehavior::Nowait)).await
+	}
+
+	async fn locked_run_with(
+		tx: &mut dyn TransactionExecutor,
+		run: Uuid,
+		behavior: Option<LockBehavior>,
+	) -> Result<RunContract> {
+		let mut row = Query::select();
+		row.column(Alias::new("id"))
 			.from(Alias::new("task_executions"))
 			.and_where(Expr::col("id").eq(Expr::value(run)))
-			.lock(LockType::NoKeyUpdate)
-			.build(PostgresQueryBuilder);
+			.lock(LockType::NoKeyUpdate);
+		if let Some(behavior) = behavior {
+			row.lock_behavior(behavior);
+		}
+		let (sql, values) = row.build(PostgresQueryBuilder);
 		tx.fetch_optional(&sql, convert_values(values))
 			.await?
 			.ok_or_else(|| Error::NotFound("run".into()))?;
@@ -251,11 +280,15 @@ impl RunInput {
 				.build(PostgresQueryBuilder);
 			tx.execute(&sql, convert_values(values)).await?;
 		}
-		let (_, used) = Self::with_budget(tx, run_id, limit).await?;
+		let (_, used) = Self::with_budget(tx, &run, limit).await?;
 		let reference_only = used.saturating_add(input_size(sender, content)) > limit;
 		if reference_only {
 			match publication {
-				Publication::Team(message) if reference_size(sender, message) <= limit => (),
+				Publication::Team(message) | Publication::TopologyRequest(message)
+					if reference_size(sender, message) <= limit =>
+				{
+					()
+				}
 				Publication::Team(_) => {
 					return Err(Error::Invalid(format!(
 						"Recipient Run {run_id} cannot fit a team message reference. Retain the source result and retry with a recipient that has enough input capacity."
@@ -297,7 +330,9 @@ impl RunInput {
 						.await?
 						.id
 				}
-				Publication::Existing(id) | Publication::Team(id) => id,
+				Publication::Existing(id)
+				| Publication::TopologyRequest(id)
+				| Publication::Team(id) => id,
 			};
 			Self::bind_message(tx, run_id, key, message).await?;
 		}
@@ -407,6 +442,43 @@ impl RunInput {
 		Ok(())
 	}
 
+	/// Graph edits already have a durable, person-authored Thread record.
+	/// When inline space runs out, require the Conductor to read that record
+	/// before completing. Keep the normal channel key and sender for replay.
+	pub(crate) async fn admit_topology_request(
+		tx: &mut dyn TransactionExecutor,
+		node: &str,
+		run: &RunContract,
+		message: &MessageContract,
+		limit: usize,
+	) -> Result<()> {
+		if run.thread_id != message.thread_id
+			|| !run.is_local(node)
+			|| run.agent_id != aidash_domain::tool::conductor::ID
+			|| message.run_id.is_some()
+		{
+			return Err(Error::Conflict(
+				"execution cannot accept this Topology Request".into(),
+			));
+		}
+		let key = format!(
+			"{}{}",
+			aidash_domain::run_input::CHANNEL_MESSAGE_PREFIX,
+			message.id
+		);
+		Self::admit_with_media(
+			tx,
+			node,
+			run.id,
+			(&message.sender, &message.content, &key),
+			limit,
+			false,
+			Publication::TopologyRequest(message.id),
+		)
+		.await?;
+		Ok(())
+	}
+
 	/// Admit what another Run writes to `run`. Its copy in `run`'s Thread names
 	/// the writing Run, as that Run's own messages do.
 	pub(crate) async fn team_message(
@@ -497,40 +569,56 @@ impl RunInput {
 		.await
 	}
 
-	/// A file publication may be read by its publisher and the Runs to which
-	/// it was delivered. The normal Thread and message policies still apply.
+	/// File publications, team notices and messages from another Work Queue
+	/// item require a delivery to this Run. The caller handles the publisher
+	/// itself and still checks the normal Thread and message policies.
 	pub(crate) async fn exchange_visible(
 		tx: &mut dyn TransactionExecutor,
 		run: Uuid,
 		message: &MessageContract,
 	) -> Result<bool> {
-		let denied = Query::select()
+		let denied = Self::undelivered_exchanges(run)
 			.expr(Expr::val(true))
-			.from("messages")
 			.and_where(Expr::col("id").eq(Expr::value(message.id)))
 			.and_where(Expr::col("thread_id").eq(Expr::value(message.thread_id)))
-			.cond_where(
-				Condition::any()
-					.add(Expr::col("idempotency_key").like("team-file-source:%"))
-					.add(
-						Expr::col("idempotency_key")
-							.like(format!("{TEAM_NOTICE_PREFIX}%{TEAM_FILE_EXCHANGE_SUFFIX}")),
-					),
-			)
-			.and_where(
-				Expr::exists(
-					Self::delivered_inputs(run)
-						.expr(Expr::val(1))
-						.and_where(Expr::col(("messages", "id")).eq(Expr::value(message.id)))
-						.to_owned(),
-				)
-				.not(),
-			)
 			.to_string(PostgresQueryBuilder);
 		Ok(!crate::database::native::query_scalar::<bool>(&denied)
 			.scalar_optional(tx)
 			.await?
 			.unwrap_or(false))
+	}
+
+	/// The single-record and walk readers must recognize the same publications
+	/// and the same kinds of delivery. The caller restricts the message keys.
+	pub(crate) fn undelivered_exchanges(run: Uuid) -> reinhardt::query::SelectStatement {
+		let delivered = Query::select()
+			.expr(Expr::val(1))
+			.from("run_inputs")
+			.and_where(Expr::col(("run_inputs", "run_id")).eq(Expr::value(run)))
+			.and_where(Expr::col(("run_inputs", "message_id")).equals(("messages", "id")))
+			.cond_where(
+				Condition::any()
+					.add(
+						Expr::col(("run_inputs", "idempotency_key"))
+							.like(format!("{CONFIRMED_PLAN_INPUT_PREFIX}%")),
+					)
+					.add(
+						Expr::col(("run_inputs", "idempotency_key"))
+							.like(format!("{TEAM_NOTICE_PREFIX}%")),
+					),
+			)
+			.to_owned();
+		Query::select()
+			.from("messages")
+			.cond_where(
+				Condition::any()
+					.add(Expr::exists(sibling_item_publisher(run)))
+					.add(Expr::col("idempotency_key").like("team-file-source:%"))
+					.add(Expr::col("idempotency_key").like("wq-file-source:%"))
+					.add(Expr::col("idempotency_key").like(format!("{TEAM_NOTICE_PREFIX}%"))),
+			)
+			.and_where(Expr::exists(delivered).not())
+			.to_owned()
 	}
 
 	pub(crate) async fn admit_from_run(
@@ -610,7 +698,7 @@ impl RunInput {
 		// Hold one run lock across the entire history batch and new admission.
 		let run = Self::locked_run(tx, run_id).await?;
 		for (key, message) in messages {
-			let (inputs, used) = Self::with_budget(tx, run_id, limit).await?;
+			let (inputs, used) = Self::with_budget(tx, &run, limit).await?;
 			let previous = inputs.iter().find(|input| input.idempotency_key == *key);
 			if previous.is_none() && closing(&run) {
 				return Err(Error::Conflict(

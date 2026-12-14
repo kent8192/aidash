@@ -1,11 +1,14 @@
 //! Pure domain state machine for Work Queues, congestion-driven dynamic scaling,
 //! circuit breaking, per-item output isolation, and ACP External Agent
 //! concurrency and Shared Outage contracts (ADR 0193).
+pub mod delivery;
+pub mod execution;
+
 use super::{QueueItemInput, QueueItemSpec};
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Default initial concurrency for slow-start dynamic scaling.
 pub const DEFAULT_INITIAL_CONCURRENCY: u32 = 4;
@@ -75,6 +78,7 @@ pub fn normalize_item(input: &QueueItemInput, index: usize) -> QueueItemSpec {
 				instruction: format!("Process input: {value}"),
 				inputs: vec![value.clone()],
 				completion_criteria: None,
+				evidence_requirements: vec![],
 			}
 		}
 	}
@@ -288,7 +292,10 @@ impl AimdScaler {
 			let hold = congestion
 				.retry_after_until
 				.map_or(floor, |until| (until - now).max(floor));
-			self.decrease_holdoff_until = Some(now + hold);
+			self.decrease_holdoff_until = Some(
+				now.checked_add_signed(hold)
+					.unwrap_or(DateTime::<Utc>::MAX_UTC),
+			);
 			self.reset_round(now);
 			return ScalingChange::Decreased {
 				from,
@@ -447,16 +454,48 @@ impl QueueItemStatus {
 	}
 }
 
+fn is_zero(value: &u32) -> bool {
+	*value == 0
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct QueuePass {
+	pub choice: Option<super::team::LoopChoice>,
+	pub content: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct QueueItemRecord {
+	/// The first entry also identifies the receiver of an older single-entry item.
+	/// Before per-item routing only the enclosing queue slot stored the receiver.
+	#[serde(default)]
+	pub entry: String,
+	#[serde(default)]
+	pub entries: BTreeSet<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub wave_name: Option<String>,
 	pub item_id: String,
 	pub wave: String,
 	pub spec: QueueItemSpec,
 	pub output_dir: String,
 	pub status: QueueItemStatus,
+	/// Park a corrective handoff without occupying a slot or closing its wave.
+	#[serde(default)]
+	pub awaiting_correction: bool,
+	#[serde(default)]
+	pub judgment_hold: bool,
 	pub attempts: u32,
+	/// How many times the item went back to Pending because its Task waited out
+	/// Pod capacity (#1503 decision 11). Kept apart from `attempts` so a
+	/// capacity return is neither a retry nor a circuit-breaker failure, and so
+	/// the next dispatch still gets a fresh Task.
+	#[serde(default, skip_serializing_if = "is_zero")]
+	pub capacity_returns: u32,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub child_task_id: Option<uuid::Uuid>,
+	/// Only this attempt may decide the route of its completed wave.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub pass: Option<QueuePass>,
 	/// The Task of the Participant that enqueued this item. The item's Task
 	/// Layer starts from a snapshot of that Task's Layer (#1386); items from a
 	/// Topology `source` have none and start from the Space Base.
@@ -470,8 +509,53 @@ pub struct QueueItemRecord {
 	pub acp: Option<AcpItemMetadata>,
 }
 
+/// A Participant in the selected item, with no message contents.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct QueueParticipant {
+	pub id: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub task_id: Option<uuid::Uuid>,
+	pub status: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub wait_reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct QueueEvent {
+	pub seq: u64,
+	pub operation: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub from: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub to: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub thread: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub round: Option<u64>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub request_id: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub reason: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ManifestEntry {
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub deliveries: Vec<delivery::DeliveryView>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub wave_name: Option<String>,
+	#[serde(default)]
+	pub attempts: u32,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub wait_reason: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub revision: Option<i64>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub participants: Vec<QueueParticipant>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub history: Vec<QueueEvent>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub topology: Option<serde_json::Value>,
 	pub item_id: String,
 	pub wave: String,
 	pub status: QueueItemStatus,
@@ -505,6 +589,8 @@ pub struct AggregatedManifest {
 /// Live summary exposed to Graph View / Card Topology API.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WorkQueueSummary {
+	#[serde(default)]
+	pub capacity_waiting: bool,
 	pub queue: String,
 	pub current_wave: Option<String>,
 	pub total: usize,
@@ -562,8 +648,31 @@ impl WorkQueueState {
 	/// Enqueue a wave of structured items from an authorized upstream producer.
 	pub fn enqueue_wave(
 		&mut self,
+		entry: &str,
 		wave_name: Option<String>,
 		specs: Vec<QueueItemSpec>,
+	) -> Result<(String, Vec<String>), String> {
+		self.enqueue_entries(BTreeSet::from([entry.to_owned()]), wave_name, specs)
+	}
+
+	/// Validate the entire submission before changing the queue. A rejected
+	/// final submission must leave the Feeder free to correct and resubmit it.
+	pub fn enqueue_entries(
+		&mut self,
+		entries: BTreeSet<String>,
+		wave_name: Option<String>,
+		specs: Vec<QueueItemSpec>,
+	) -> Result<(String, Vec<String>), String> {
+		self.enqueue_identified(entries, wave_name, specs, uuid::Uuid::new_v4())
+	}
+
+	/// A Journal replay must use the same wave identity as the admitted operation.
+	pub(super) fn enqueue_identified(
+		&mut self,
+		entries: BTreeSet<String>,
+		wave_name: Option<String>,
+		specs: Vec<QueueItemSpec>,
+		wave_id: uuid::Uuid,
 	) -> Result<(String, Vec<String>), String> {
 		if self.stopped {
 			return Err("This Work Queue has been stopped.".into());
@@ -571,14 +680,11 @@ impl WorkQueueState {
 		if specs.is_empty() {
 			return Err("Provide at least one item to enqueue.".into());
 		}
-		if self.wave_counter == 0 {
-			self.scaler.start_within(specs.len());
-		}
-		self.wave_counter = self.wave_counter.saturating_add(1);
-		let wave = wave_name
-			.filter(|w| !w.trim().is_empty())
-			.unwrap_or_else(|| format!("wave-{}", self.wave_counter));
+		let entry = entries.first().ok_or("Provide at least one queue entry.")?;
+		let wave = wave_id.to_string();
+		let wave_name = wave_name.filter(|w| !w.trim().is_empty());
 		let mut added = Vec::with_capacity(specs.len());
+		let mut batch = BTreeMap::new();
 		for spec in specs {
 			if spec.instruction.trim().is_empty() {
 				return Err(format!(
@@ -588,23 +694,30 @@ impl WorkQueueState {
 			}
 			let output_dir = item_output_dir(&self.queue, &spec.item_id)
 				.map_err(|e| format!("{e} ({:?})", spec.item_id))?;
-			if self.items.contains_key(&spec.item_id) {
+			if self.items.contains_key(&spec.item_id) || batch.contains_key(&spec.item_id) {
 				return Err(format!(
 					"Duplicate item_id {:?} in Work Queue {:?}.",
 					spec.item_id, self.queue
 				));
 			}
 			added.push(spec.item_id.clone());
-			self.items.insert(
+			batch.insert(
 				spec.item_id.clone(),
 				QueueItemRecord {
+					entry: entry.clone(),
+					entries: entries.clone(),
 					item_id: spec.item_id.clone(),
 					wave: wave.clone(),
+					wave_name: wave_name.clone(),
 					spec,
 					output_dir,
 					status: QueueItemStatus::Pending,
+					awaiting_correction: false,
+					judgment_hold: false,
 					attempts: 0,
+					capacity_returns: 0,
 					child_task_id: None,
+					pass: None,
 					source_task_id: None,
 					summary: None,
 					error: None,
@@ -612,6 +725,11 @@ impl WorkQueueState {
 				},
 			);
 		}
+		if self.wave_counter == 0 {
+			self.scaler.start_within(batch.len());
+		}
+		self.wave_counter = self.wave_counter.saturating_add(1);
+		self.items.extend(batch);
 		self.current_wave = Some(wave.clone());
 		Ok((wave, added))
 	}
@@ -627,7 +745,11 @@ impl WorkQueueState {
 		}
 		self.items
 			.values()
-			.filter(|item| item.status == QueueItemStatus::Pending)
+			.filter(|item| {
+				item.status == QueueItemStatus::Pending
+					&& !item.awaiting_correction
+					&& !item.judgment_hold
+			})
 			.count()
 	}
 
@@ -651,6 +773,16 @@ impl WorkQueueState {
 	/// Select the next batch of Pending item IDs up to the dynamic concurrency window.
 	/// A Soft Limit never reaches the queue (ADR 0143).
 	pub fn next_dispatch_batch(&mut self, admission: DispatchAdmission) -> Vec<String> {
+		self.take_pending(admission, usize::MAX)
+	}
+
+	/// Start just the first eligible item. The remaining slots stay available for a
+	/// subsequent dispatch with fresh admission checks (ADR 0215).
+	pub fn next_dispatch_item(&mut self, admission: DispatchAdmission) -> Option<String> {
+		self.take_pending(admission, 1).pop()
+	}
+
+	fn take_pending(&mut self, admission: DispatchAdmission, maximum: usize) -> Vec<String> {
 		if self.stopped
 			|| self.circuit_breaker.tripped
 			|| self.sign_in_hold.is_some()
@@ -673,8 +805,12 @@ impl WorkQueueState {
 		let ids: Vec<String> = self
 			.items
 			.values()
-			.filter(|item| item.status == QueueItemStatus::Pending)
-			.take(slots)
+			.filter(|item| {
+				item.status == QueueItemStatus::Pending
+					&& !item.awaiting_correction
+					&& !item.judgment_hold
+			})
+			.take(slots.min(maximum))
 			.map(|item| item.item_id.clone())
 			.collect();
 		for id in &ids {
@@ -697,6 +833,9 @@ impl WorkQueueState {
 
 	pub fn bind_child_task(&mut self, item_id: &str, task_id: uuid::Uuid) {
 		if let Some(item) = self.items.get_mut(item_id) {
+			if item.child_task_id != Some(task_id) {
+				item.pass = None;
+			}
 			item.child_task_id = Some(task_id);
 		}
 	}
@@ -738,21 +877,42 @@ impl WorkQueueState {
 		}
 	}
 
+	/// An item whose Task waited out Pod capacity returns to Pending as
+	/// "capacity" (#1503 decision 11). The capacity return is not a retry and
+	/// never reaches the circuit breaker: the item unbinds the child Task that
+	/// waited and the next dispatch works on a fresh one.
+	pub fn record_capacity_return(&mut self, item_id: &str) {
+		if self.stopped {
+			return;
+		}
+		if let Some(item) = self.items.get_mut(item_id)
+			&& !item.status.is_terminal()
+		{
+			item.status = QueueItemStatus::Pending;
+			item.error = Some("capacity".into());
+			item.child_task_id = None;
+			item.pass = None;
+			item.attempts = item.attempts.saturating_sub(1);
+			item.capacity_returns = item.capacity_returns.saturating_add(1);
+		}
+	}
+
 	/// Record a logical item failure (e.g., corrupt file or unmet Goal). Does not halt siblings
-	/// unless the initial consecutive-failure circuit breaker trips.
-	pub fn record_logical_failure(&mut self, item_id: &str, error: String) -> bool {
+	/// unless the initial consecutive-failure circuit breaker trips. Returns the
+	/// IDs newly cancelled by this failure, which have no Task left to settle them.
+	pub fn record_logical_failure(&mut self, item_id: &str, error: String) -> Vec<String> {
 		match self.items.get_mut(item_id) {
 			Some(item) if !item.status.is_terminal() => {
 				item.status = QueueItemStatus::Failed;
 				item.error = Some(error.clone());
 			}
-			_ => return self.circuit_breaker.tripped,
+			_ => return Vec::new(),
 		}
-		let tripped = self.circuit_breaker.on_logical_failure(&error);
-		if tripped {
-			self.cancel_pending("Circuit breaker tripped.");
+		if self.circuit_breaker.on_logical_failure(&error) {
+			self.cancel_pending("Circuit breaker tripped.")
+		} else {
+			Vec::new()
 		}
-		tripped
 	}
 
 	/// Record a Fold path conflict on one item without halting siblings.
@@ -860,13 +1020,16 @@ impl WorkQueueState {
 		running_tasks
 	}
 
-	fn cancel_pending(&mut self, reason: &str) {
+	fn cancel_pending(&mut self, reason: &str) -> Vec<String> {
+		let mut cancelled = Vec::new();
 		for item in self.items.values_mut() {
 			if item.status == QueueItemStatus::Pending {
 				item.status = QueueItemStatus::Cancelled;
 				item.error = Some(reason.into());
+				cancelled.push(item.item_id.clone());
 			}
 		}
+		cancelled
 	}
 
 	pub fn wave_complete(&self, wave: &str) -> bool {
@@ -934,6 +1097,7 @@ impl WorkQueueState {
 			items.push(item.to_manifest_entry());
 		}
 		WorkQueueSummary {
+			capacity_waiting: false,
 			queue: self.queue.clone(),
 			current_wave: self.current_wave.clone(),
 			total: self.items.len(),
@@ -957,6 +1121,19 @@ impl WorkQueueState {
 impl QueueItemRecord {
 	pub fn to_manifest_entry(&self) -> ManifestEntry {
 		ManifestEntry {
+			deliveries: Vec::new(),
+			wave_name: self.wave_name.clone(),
+			attempts: self.attempts,
+			wait_reason: if self.judgment_hold && !self.status.is_terminal() {
+				Some("Judgment Hold".into())
+			} else {
+				(self.awaiting_correction && !self.status.is_terminal())
+					.then(|| "Waiting for a corrective Back Pass".into())
+			},
+			revision: None,
+			participants: Vec::new(),
+			history: Vec::new(),
+			topology: None,
 			item_id: self.item_id.clone(),
 			wave: self.wave.clone(),
 			status: self.status,
@@ -979,15 +1156,68 @@ mod tests {
 			instruction: format!("Analyze {id}"),
 			inputs: vec![format!("docs/{id}.pdf")],
 			completion_criteria: Some("Verified markdown report".into()),
+			evidence_requirements: vec![],
 		}
+	}
+
+	#[test]
+	fn judgment_hold_never_redispatches_work_or_strands_a_healthy_sibling() {
+		let mut queue = WorkQueueState::new("ocr", Some(1));
+		let (wave, _) = queue
+			.enqueue_wave("reader", None, vec![spec("a"), spec("b")])
+			.unwrap();
+		assert_eq!(queue.next_dispatch_batch(admit(t(0))), ["a"]);
+		let item = queue.items.get_mut("a").unwrap();
+		item.status = QueueItemStatus::Pending;
+		item.judgment_hold = true;
+		let mut restored: WorkQueueState =
+			serde_json::from_value(serde_json::to_value(&queue).unwrap()).unwrap();
+		assert_eq!(restored.running_count(), 0);
+		assert_eq!(restored.runnable_count(), 1);
+		assert_eq!(restored.next_dispatch_batch(admit(t(1))), ["b"]);
+		restored.record_success("b", Some("verified".into()), None);
+		assert!(!restored.wave_complete(&wave));
+		assert!(restored.next_dispatch_batch(admit(t(2))).is_empty());
+		assert_eq!(restored.items["a"].attempts, 1);
+		assert_eq!(
+			restored.items["a"]
+				.to_manifest_entry()
+				.wait_reason
+				.as_deref(),
+			Some("Judgment Hold")
+		);
+	}
+
+	#[test]
+	fn corrective_wait_releases_its_slot_without_completing_the_wave() {
+		let mut queue = WorkQueueState::new("review", Some(1));
+		let (wave, _) = queue
+			.enqueue_wave("reviewer", None, vec![spec("a"), spec("b")])
+			.unwrap();
+		assert_eq!(queue.next_dispatch_batch(admit(t(0))), ["a"]);
+		let item = queue.items.get_mut("a").unwrap();
+		item.status = QueueItemStatus::Pending;
+		item.awaiting_correction = true;
+		let mut restored: WorkQueueState =
+			serde_json::from_value(serde_json::to_value(&queue).unwrap()).unwrap();
+		assert_eq!(restored.running_count(), 0);
+		assert_eq!(restored.runnable_count(), 1);
+		assert_eq!(restored.next_dispatch_batch(admit(t(1))), ["b"]);
+		restored.record_success("b", Some("verified".into()), None);
+		assert!(!restored.wave_complete(&wave));
+		assert!(restored.next_dispatch_batch(admit(t(2))).is_empty());
+		restored.items.get_mut("a").unwrap().awaiting_correction = false;
+		assert_eq!(restored.next_dispatch_batch(admit(t(3))), ["a"]);
 	}
 
 	#[test]
 	fn enqueued_items_remember_the_task_whose_layer_they_start_from() {
 		// Arrange
 		let mut q = WorkQueueState::new("issue-deep-dive", None);
-		let (_, added) = q.enqueue_wave(None, vec![spec("a"), spec("b")]).unwrap();
-		let (_, sourced) = q.enqueue_wave(None, vec![spec("c")]).unwrap();
+		let (_, added) = q
+			.enqueue_wave("worker", None, vec![spec("a"), spec("b")])
+			.unwrap();
+		let (_, sourced) = q.enqueue_wave("worker", None, vec![spec("c")]).unwrap();
 		let hub = uuid::Uuid::new_v4();
 		// Act
 		q.set_source_task(&sourced, hub);
@@ -1126,8 +1356,12 @@ mod tests {
 	fn dispatch_is_held_until_retry_after_even_inside_the_holdoff() {
 		let mut q = WorkQueueState::new("q", None);
 		// Four runnable items keep the start at 4, so one Throttle halves it to 2.
-		q.enqueue_wave(None, vec![spec("a"), spec("b"), spec("c"), spec("d")])
-			.unwrap();
+		q.enqueue_wave(
+			"worker",
+			None,
+			vec![spec("a"), spec("b"), spec("c"), spec("d")],
+		)
+		.unwrap();
 		q.evaluate(congested(Some(t(120))), t(0));
 		assert!(q.next_dispatch_batch(admit(t(119))).is_empty());
 		assert_eq!(q.next_dispatch_batch(admit(t(120))).len(), 2);
@@ -1151,8 +1385,12 @@ mod tests {
 		assert_eq!(scaler.current_limit, 4);
 		assert_eq!(scaler.responses_in_round, 0);
 		let mut q = WorkQueueState::new("q", None);
-		q.enqueue_wave(None, (0..6).map(|i| spec(&format!("i{i}"))).collect())
-			.unwrap();
+		q.enqueue_wave(
+			"worker",
+			None,
+			(0..6).map(|i| spec(&format!("i{i}"))).collect(),
+		)
+		.unwrap();
 		assert!(!q.window_full());
 		q.next_dispatch_batch(admit(t(0)));
 		assert!(q.window_full());
@@ -1223,7 +1461,7 @@ mod tests {
 	#[test]
 	fn capacity_wait_and_budget_refusal_block_dispatch() {
 		let mut q = WorkQueueState::new("q", None);
-		q.enqueue_wave(None, vec![spec("a")]).unwrap();
+		q.enqueue_wave("worker", None, vec![spec("a")]).unwrap();
 		let mut admission = admit(t(0));
 		admission.capacity_waiting = true;
 		assert!(q.next_dispatch_batch(admission).is_empty());
@@ -1234,10 +1472,43 @@ mod tests {
 	}
 
 	#[test]
+	fn a_capacity_return_requeues_without_a_retry_or_a_circuit_break() {
+		let mut q = WorkQueueState::new("q", None);
+		q.enqueue_wave("worker", None, vec![spec("a"), spec("b")])
+			.unwrap();
+		let batch = q.next_dispatch_batch(admit(t(0)));
+		assert_eq!(batch, vec!["a", "b"]);
+		let child = uuid::Uuid::new_v4();
+		q.bind_child_task("a", child);
+		q.items.get_mut("a").unwrap().pass = Some(QueuePass {
+			choice: Some(crate::topology::team::LoopChoice::Continue),
+			content: "Revise".into(),
+		});
+		for returns in 1..=6 {
+			q.record_capacity_return("a");
+			assert_eq!(q.items["a"].status, QueueItemStatus::Pending);
+			assert_eq!(q.items["a"].error.as_deref(), Some("capacity"));
+			assert_eq!(q.items["a"].child_task_id, None);
+			assert_eq!(q.items["a"].attempts, 0);
+			assert_eq!(q.items["a"].capacity_returns, returns);
+			assert!(q.items["a"].pass.is_none());
+			assert!(!q.circuit_breaker.tripped);
+			// The next dispatch is a real attempt, and it gets a fresh Task.
+			assert_eq!(q.next_dispatch_batch(admit(t(0))), vec!["a"]);
+			assert_eq!(q.items["a"].attempts, 1);
+		}
+		assert_eq!(q.items["b"].status, QueueItemStatus::Running);
+	}
+
+	#[test]
 	fn item_outcomes_leave_the_concurrency_limit_alone() {
 		let mut q = WorkQueueState::new("q", None);
-		q.enqueue_wave(None, (0..4).map(|i| spec(&format!("i{i}"))).collect())
-			.unwrap();
+		q.enqueue_wave(
+			"worker",
+			None,
+			(0..4).map(|i| spec(&format!("i{i}"))).collect(),
+		)
+		.unwrap();
 		let batch = q.next_dispatch_batch(admit(t(0)));
 		assert_eq!(batch.len(), 4);
 		q.record_success("i0", None, None);
@@ -1249,15 +1520,57 @@ mod tests {
 	}
 
 	#[test]
+	fn identical_wave_names_do_not_merge_submissions_after_restore() {
+		let mut q = WorkQueueState::new("ocr", None);
+		let entries = BTreeSet::from(["left".to_string(), "right".to_string()]);
+		let name = Some("proof".to_string());
+		let (first, _) = q
+			.enqueue_entries(entries.clone(), name.clone(), vec![spec("p1")])
+			.unwrap();
+		let (second, _) = q
+			.enqueue_entries(entries.clone(), name, vec![spec("p2")])
+			.unwrap();
+		let mut restored: WorkQueueState =
+			serde_json::from_value(serde_json::to_value(q).unwrap()).unwrap();
+		restored.next_dispatch_batch(admit(t(0)));
+		restored.record_success("p2", Some("second page".into()), None);
+		assert!(restored.wave_complete(&second));
+		assert!(!restored.wave_complete(&first));
+		assert_eq!(restored.items["p2"].entries, entries);
+		let result = restored.manifest(&second);
+		assert_eq!(result.total, 1);
+		assert_eq!(result.items[0].item_id, "p2");
+		assert_eq!(result.items[0].wave_name.as_deref(), Some("proof"));
+	}
+
+	#[test]
+	fn duplicate_in_batch_does_not_consume_the_first_submission() {
+		let mut q = WorkQueueState::new("ocr", None);
+		assert!(
+			q.enqueue_wave("reader", None, vec![spec("p1"), spec("p1")])
+				.is_err()
+		);
+		assert_eq!(q.summary().total, 0);
+		assert!(q.current_wave.is_none());
+		q.enqueue_wave("reader", None, vec![spec("p1"), spec("p2")])
+			.unwrap();
+		assert_eq!(q.next_dispatch_batch(admit(t(0))).len(), 2);
+	}
+
+	#[test]
 	fn multi_wave_best_effort_and_fold_conflict_preserve_siblings() {
 		let mut q = WorkQueueState::new("issue-deep-dive", None);
 		let (w1, _) = q
 			.enqueue_wave(
+				"worker",
 				Some("wave-1".into()),
 				vec![spec("issue-1"), spec("issue-2"), spec("issue-3")],
 			)
 			.unwrap();
-		assert_eq!(w1, "wave-1");
+		assert_eq!(
+			q.items.values().next().unwrap().wave_name.as_deref(),
+			Some("wave-1")
+		);
 		let batch = q.next_dispatch_batch(admit(t(0)));
 		assert_eq!(batch, vec!["issue-1", "issue-2", "issue-3"]);
 		q.record_success("issue-1", Some("ok".into()), None);
@@ -1265,8 +1578,8 @@ mod tests {
 		let batch2 = q.next_dispatch_batch(admit(t(0)));
 		assert!(batch2.is_empty());
 		q.record_fold_conflict("issue-3", "shared path collision".into());
-		assert!(q.wave_complete("wave-1"));
-		let manifest = q.manifest("wave-1");
+		assert!(q.wave_complete(&w1));
+		let manifest = q.manifest(&w1);
 		assert_eq!(manifest.completed, 1);
 		assert_eq!(manifest.failed, 1);
 		assert_eq!(manifest.fold_conflicts, 1);
@@ -1274,33 +1587,41 @@ mod tests {
 
 		// Wave 2 enqueued by hub after reviewing Wave 1
 		let (w2, _) = q
-			.enqueue_wave(Some("wave-2".into()), vec![spec("sku-deep-dive")])
+			.enqueue_wave("worker", Some("wave-2".into()), vec![spec("sku-deep-dive")])
 			.unwrap();
-		assert_eq!(w2, "wave-2");
-		assert!(!q.wave_complete("wave-2"));
+		assert_ne!(w1, w2);
+		assert!(!q.wave_complete(&w2));
 	}
 
 	#[test]
 	fn initial_consecutive_failures_trip_circuit_breaker() {
 		let mut q = WorkQueueState::new("ingest-docs", None);
 		let items = (1..=8).map(|i| spec(&format!("doc-{i:02}"))).collect();
-		q.enqueue_wave(None, items).unwrap();
+		q.enqueue_wave("worker", None, items).unwrap();
 		for i in 1..=5 {
 			let id = format!("doc-{i:02}");
 			q.items.get_mut(&id).unwrap().status = QueueItemStatus::Running;
-			let tripped = q.record_logical_failure(&id, "bad schema".into());
-			assert_eq!(tripped, i == 5);
+			let cancelled = q.record_logical_failure(&id, "bad schema".into());
+			if i == 5 {
+				assert_eq!(cancelled, ["doc-06", "doc-07", "doc-08"]);
+			} else {
+				assert!(cancelled.is_empty());
+			}
 		}
 		assert!(q.circuit_breaker.tripped);
 		assert_eq!(q.runnable_count(), 0);
-		assert_eq!(q.manifest("wave-1").cancelled, 3);
+		assert_eq!(q.manifest(q.current_wave.as_ref().unwrap()).cancelled, 3);
+		assert!(
+			q.record_logical_failure("doc-05", "replay".into())
+				.is_empty()
+		);
 	}
 
 	#[test]
 	fn acp_sign_in_coalesces_and_allowance_parks_without_tripping_breaker() {
 		let mut q = WorkQueueState::new("slide-sections", None);
 		let items = (1..=6).map(|i| spec(&format!("ch-{i:02}"))).collect();
-		q.enqueue_wave(None, items).unwrap();
+		q.enqueue_wave("worker", None, items).unwrap();
 		let profile = AcpProfileKey {
 			requester: "alice".into(),
 			harness: "claude-code".into(),
@@ -1327,10 +1648,35 @@ mod tests {
 	}
 
 	#[test]
+	fn a_retried_item_cannot_inherit_the_previous_childs_loop_decision() {
+		let mut q = WorkQueueState::new("checks", None);
+		q.enqueue_wave("review", None, vec![spec("draft")]).unwrap();
+		assert_eq!(q.next_dispatch_batch(admit(t(0))), ["draft"]);
+		let first = uuid::Uuid::new_v4();
+		q.bind_child_task("draft", first);
+		let pass = QueuePass {
+			choice: Some(crate::topology::team::LoopChoice::Continue),
+			content: "Revise".into(),
+		};
+		q.items.get_mut("draft").unwrap().pass = Some(pass.clone());
+		q = serde_json::from_value(serde_json::to_value(q).unwrap()).unwrap();
+		q.bind_child_task("draft", first);
+		assert_eq!(q.items["draft"].pass, Some(pass));
+		q.record_transient_failure("draft", "Disconnected".into());
+		assert_eq!(q.next_dispatch_batch(admit(t(1))), ["draft"]);
+		q.bind_child_task("draft", uuid::Uuid::new_v4());
+		assert!(q.items["draft"].pass.is_none());
+	}
+
+	#[test]
 	fn close_cancels_pending_and_returns_running_child_tasks() {
 		let mut q = WorkQueueState::new("slide-sections", None);
-		q.enqueue_wave(None, vec![spec("ch-01"), spec("ch-02"), spec("ch-03")])
-			.unwrap();
+		q.enqueue_wave(
+			"worker",
+			None,
+			vec![spec("ch-01"), spec("ch-02"), spec("ch-03")],
+		)
+		.unwrap();
 		let batch = q.next_dispatch_batch(admit(t(0)));
 		let t1 = uuid::Uuid::new_v4();
 		let t2 = uuid::Uuid::new_v4();
@@ -1339,18 +1685,19 @@ mod tests {
 		let running = q.close("User stopped flow");
 		assert_eq!(running.len(), 2);
 		assert!(running.contains(&t1) && running.contains(&t2));
-		assert_eq!(q.manifest("wave-1").cancelled, 3);
+		assert_eq!(q.manifest(q.current_wave.as_ref().unwrap()).cancelled, 3);
 		// A closed queue dispatches and accepts nothing more.
 		assert!(q.next_dispatch_batch(admit(t(0))).is_empty());
 		assert_eq!(q.runnable_count(), 0);
-		assert!(q.enqueue_wave(None, vec![spec("ch-04")]).is_err());
+		assert!(q.enqueue_wave("worker", None, vec![spec("ch-04")]).is_err());
 	}
 	#[test]
 	fn the_start_is_lowered_to_the_runnable_count_of_the_first_wave() {
 		let mut q = WorkQueueState::new("q", None);
-		q.enqueue_wave(None, vec![spec("a"), spec("b")]).unwrap();
+		q.enqueue_wave("worker", None, vec![spec("a"), spec("b")])
+			.unwrap();
 		assert_eq!(q.scaler.effective_limit(), 2);
-		q.enqueue_wave(None, vec![spec("c"), spec("d"), spec("e")])
+		q.enqueue_wave("worker", None, vec![spec("c"), spec("d"), spec("e")])
 			.unwrap();
 		assert_eq!(q.scaler.effective_limit(), 2, "only the start is lowered");
 	}
@@ -1358,12 +1705,13 @@ mod tests {
 	#[test]
 	fn a_late_settlement_cannot_revive_a_cancelled_item() {
 		let mut q = WorkQueueState::new("q", None);
-		q.enqueue_wave(None, vec![spec("a"), spec("b")]).unwrap();
+		q.enqueue_wave("worker", None, vec![spec("a"), spec("b")])
+			.unwrap();
 		q.next_dispatch_batch(admit(t(0)));
 		q.close("User stopped flow");
 		q.record_success("a", Some("late".into()), None);
 		q.record_transient_failure("b", "late".into());
-		assert_eq!(q.manifest("wave-1").cancelled, 2);
+		assert_eq!(q.manifest(q.current_wave.as_ref().unwrap()).cancelled, 2);
 		assert_eq!(q.circuit_breaker.successes, 0);
 		assert_eq!(q.runnable_count(), 0);
 	}

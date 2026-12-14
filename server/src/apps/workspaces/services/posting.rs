@@ -44,14 +44,20 @@ pub(crate) async fn deliver(
 	use serde_json::json;
 
 	let thread = task.thread_id;
+	// A failed conducted Thread stays writable. Only a separate Goal retry
+	// can restart its sole Root Task (ADR 0173).
+	if task.status == aidash_domain::TaskStatus::Failed
+		&& crate::apps::workspaces::models::Thread::lock_for_task(&mut **lease.tx(), thread).await?
+	{
+		return Ok(false);
+	}
 	let continuation = task.status.is_terminal();
 	if !continuation && crate::apps::execution::services::input_ledger::closing(&current) {
 		return Ok(false);
 	}
 	let run = if continuation {
 		endpoints::readable_thread(lease.access_mut(), thread).await?;
-		// A Node target and a conducted Thread both continue with the
-		// current Run's Agent.
+		// A direct Thread continues with the current Run's Agent.
 		let agent = EntityRef {
 			id: current.agent_id,
 			version: current.agent_version,

@@ -659,6 +659,9 @@ pub fn builtin_reach(name: &str) -> Option<ToolReach> {
 		| "duty_delete"
 		| "duty_list"
 		| "duty_notify"
+		| "event_emit"
+		| "event_cancel"
+		| "playbook_draft"
 		| "node_create"
 		| "node_delete"
 		| "setting_request"
@@ -672,7 +675,9 @@ pub fn builtin_reach(name: &str) -> Option<ToolReach> {
 		// Site Sign-in is never loaded for a Federation-delegated Run (ADR 0163, 0164).
 		op if crate::browser::is_browser_tool(op) => ToolReach::Never,
 		op if crate::topology::team::TOOLS.contains(&op) => ToolReach::ReceiverAgents,
-		"goal_propose" | "topology_search" => ToolReach::Never,
+		"goal_propose" | "topology_search" | "playbook_search" | "playbook_read" => {
+			ToolReach::Never
+		}
 		op if super::configurator::TOOLS.contains(&op) => ToolReach::Never,
 		_ => return None,
 	})
@@ -990,14 +995,18 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			behavior.effect = ToolEffect::ReadOnly;
 			behavior.authority_change = true;
 		}
-		"topology_search" | "topology_check" | "task_plan_read" => {
-			behavior.effect = ToolEffect::ReadOnly
-		}
+		"topology_search"
+		| "playbook_search"
+		| "playbook_read"
+		| "topology_check"
+		| "task_plan_read"
+		| "queue_delivery_read"
+		| "queue_wave_read" => behavior.effect = ToolEffect::ReadOnly,
 		"task_plan_apply" | "task_plan_observe" => {
 			behavior.effect = ToolEffect::Idempotent;
 			behavior.continuation = Continuation::Wait;
 		}
-		"task_plan_confirm" | "task_plan_reject" | "team_stop" => {
+		"task_plan_confirm" | "task_plan_reject" | "team_stop" | "playbook_draft" => {
 			behavior.effect = ToolEffect::Idempotent
 		}
 		"goal_propose" | "topology_apply" => {
@@ -1007,7 +1016,7 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			behavior.effect = ToolEffect::Unsafe;
 			behavior.tool_call_approval = true;
 		}
-		"write_note" => {}
+		"write_note" | "queue_delivery_decide" => {}
 		"ask" | "pass" | "work_return" | "work_handoff" | "topology_request" | "queue_enqueue" => {
 			behavior.effect = ToolEffect::Idempotent;
 			behavior.continuation = Continuation::Wait;
@@ -1029,6 +1038,11 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			behavior.effect = ToolEffect::Unsafe;
 			behavior.tool_call_approval = true;
 			contract.disclosure = DisclosureBoundary::External;
+		}
+		// Delayed emit and cancellation cannot replay safely against firing,
+		// replacement, or cancellation on the same `(node, topic, key)`.
+		"event_emit" | "event_cancel" => {
+			behavior.effect = ToolEffect::Unsafe;
 		}
 		_ => return None,
 	}
@@ -1110,11 +1124,16 @@ pub const ALL_BUILTINS: &[&str] = &[
 	"duty_delete",
 	"duty_list",
 	"duty_notify",
+	"event_emit",
+	"event_cancel",
 	"node_create",
 	"node_delete",
 	"aidash_api",
 	"goal_propose",
 	"topology_search",
+	"playbook_search",
+	"playbook_read",
+	"playbook_draft",
 	"topology_check",
 	"topology_apply",
 	"task_plan_read",
@@ -1129,6 +1148,9 @@ pub const ALL_BUILTINS: &[&str] = &[
 	"write_note",
 	"topology_request",
 	"queue_enqueue",
+	"queue_delivery_read",
+	"queue_delivery_decide",
+	"queue_wave_read",
 	"work_handoff",
 	"aidash_api_catalog",
 	"tenant_overview",
@@ -1425,9 +1447,28 @@ mod tests {
 				"write_note",
 				"work_return",
 				"topology_request",
-				"queue_enqueue"
+				"queue_enqueue",
+				"queue_delivery_read",
+				"queue_delivery_decide",
+				"queue_wave_read"
 			])
 		);
+		for name in ["queue_delivery_read", "queue_wave_read"] {
+			let contract = builtin_contract(name).unwrap();
+			assert_eq!(contract.behavior.effect, ToolEffect::ReadOnly, "{name}");
+			assert_eq!(
+				contract.behavior.continuation,
+				Continuation::Ordinary,
+				"{name}"
+			);
+			assert!(!contract.behavior.tool_call_approval, "{name}");
+			assert_eq!(contract.disclosure, DisclosureBoundary::Home, "{name}");
+		}
+		let decide = builtin_contract("queue_delivery_decide").unwrap();
+		assert_eq!(decide.behavior.effect, ToolEffect::Idempotent);
+		assert_eq!(decide.behavior.continuation, Continuation::Ordinary);
+		assert!(!decide.behavior.tool_call_approval);
+		assert_eq!(decide.disclosure, DisclosureBoundary::Home);
 		assert_eq!(
 			by_reach(ToolReach::People),
 			sorted(vec!["human_request", "connection_request"])
@@ -1470,6 +1511,9 @@ mod tests {
 					"duty_delete",
 					"duty_list",
 					"duty_notify",
+					"event_emit",
+					"event_cancel",
+					"playbook_draft",
 					"node_create",
 					"setting_request",
 					"node_delete",
@@ -1482,7 +1526,12 @@ mod tests {
 				.chain(crate::browser::FORWARDED_TOOLS.iter().copied())
 				.chain([crate::browser::HANDOVER_TOOL])
 				.chain(crate::tool::configurator::TOOLS.iter().copied())
-				.chain(["goal_propose", "topology_search"])
+				.chain([
+					"goal_propose",
+					"topology_search",
+					"playbook_search",
+					"playbook_read"
+				])
 				.chain([crate::external_agent::TOOL])
 				.collect()
 			)

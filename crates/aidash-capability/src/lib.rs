@@ -9,6 +9,7 @@ pub mod connection;
 pub mod federation;
 mod jws;
 pub mod tenant_secret;
+pub mod webhook;
 
 pub const TOKEN_TTL_SECS: u64 = 60;
 pub const TOKEN_TYPE: &str = "aidash-capability+jwt";

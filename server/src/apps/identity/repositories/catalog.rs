@@ -2,6 +2,7 @@
 use crate::{
 	Result,
 	authorization::access::Access,
+	database::gateway_locks,
 	registry::{EntityRef, Entry},
 };
 use aidash_application::ports::catalog::CatalogScope;
@@ -20,155 +21,58 @@ fn agent_tail_matches(tail: &str, reference: &EntityRef) -> bool {
 
 async fn document(access: &mut Access, reference: &EntityRef) -> Result<Option<Value>> {
 	if aidash_application::registry::system::builtin_reference(reference) {
-		return system_document(access, reference).await.map(Some);
+		return system_document(access, reference, None).await.map(Some);
 	}
-	if (reference.id.starts_with("aidash.") || reference.id.starts_with("provider.openrouter."))
-		&& let Some(expected) =
-			crate::bootstrap::pinned_system_declarations(&access.node_id, reference)?
-				.into_iter()
-				.next()
-	{
-		if aidash_application::registry::system::is_preinstalled(&expected) {
+	let declared =
+		crate::bootstrap::system_declaration(&access.node_id, &reference.id, &reference.version)?;
+	if let Some(expected) = &declared {
+		if aidash_application::registry::system::is_preinstalled(expected) {
 			let settings =
 				super::execution_settings::get(&mut **access.tx, &access.identity.tenant).await?;
 			if settings.disabled_preinstalled_tools.contains(&reference.id) {
 				return Ok(None);
 			}
 		}
-		if aidash_application::registry::system::can_admit_without_catalog_approval(&expected) {
-			return system_document(access, reference).await.map(Some);
+		if aidash_application::registry::system::can_admit_without_catalog_approval(expected) {
+			return system_document(access, reference, declared).await.map(Some);
 		}
 	}
 	let node = access.catalog_node().await?;
-	let query = if access.inherited_lease {
-		Query::select()
-			.column((Alias::new("r"), Alias::new("metadata")))
-			.from_as(Alias::new("authorization_catalog"), Alias::new("c"))
-			.join(
-				JoinType::InnerJoin,
-				TableRef::table_alias(Alias::new("registry"), Alias::new("r")),
-				Condition::all()
-					.add(
-						reinhardt::query::SimpleExpr::from(Expr::col((
-							Alias::new("r"),
-							Alias::new("tenant"),
-						)))
-						.eq(Expr::col((Alias::new("c"), Alias::new("tenant")))),
-					)
-					.add(
-						reinhardt::query::SimpleExpr::from(Expr::col((
-							Alias::new("r"),
-							Alias::new("id"),
-						)))
-						.eq(Expr::col((Alias::new("c"), Alias::new("entry_id")))),
-					)
-					.add(
-						reinhardt::query::SimpleExpr::from(Expr::col((
-							Alias::new("r"),
-							Alias::new("version"),
-						)))
-						.eq(Expr::col((Alias::new("c"), Alias::new("entry_version")))),
-					),
-			)
-			.and_where(
-				Condition::all()
-					.add(
-						reinhardt::query::SimpleExpr::from(Expr::col((
-							Alias::new("c"),
-							Alias::new("tenant"),
-						)))
-						.eq(Expr::cust("$1")),
-					)
-					.add(
-						reinhardt::query::SimpleExpr::from(Expr::col((
-							Alias::new("c"),
-							Alias::new("entry_id"),
-						)))
-						.eq(Expr::cust("$2")),
-					)
-					.add(
-						reinhardt::query::SimpleExpr::from(Expr::col((
-							Alias::new("c"),
-							Alias::new("entry_version"),
-						)))
-						.eq(Expr::cust("$3")),
-					)
-					.add(Expr::col((Alias::new("c"), Alias::new("enabled"))))
-					.add(
-						reinhardt::query::SimpleExpr::from(Expr::col((
-							Alias::new("c"),
-							Alias::new("node"),
-						)))
-						.eq(Expr::cust("$4")),
-					),
-			)
-			.to_string(PostgresQueryBuilder)
-	} else {
-		Query::select()
-			.column((Alias::new("r"), Alias::new("metadata")))
-			.from_as(Alias::new("authorization_catalog"), Alias::new("c"))
-			.join(
-				JoinType::InnerJoin,
-				TableRef::table_alias(Alias::new("registry"), Alias::new("r")),
-				Condition::all()
-					.add(
-						reinhardt::query::SimpleExpr::from(Expr::col((
-							Alias::new("r"),
-							Alias::new("tenant"),
-						)))
-						.eq(Expr::col((Alias::new("c"), Alias::new("tenant")))),
-					)
-					.add(
-						reinhardt::query::SimpleExpr::from(Expr::col((
-							Alias::new("r"),
-							Alias::new("id"),
-						)))
-						.eq(Expr::col((Alias::new("c"), Alias::new("entry_id")))),
-					)
-					.add(
-						reinhardt::query::SimpleExpr::from(Expr::col((
-							Alias::new("r"),
-							Alias::new("version"),
-						)))
-						.eq(Expr::col((Alias::new("c"), Alias::new("entry_version")))),
-					),
-			)
-			.and_where(
-				Condition::all()
-					.add(
-						reinhardt::query::SimpleExpr::from(Expr::col((
-							Alias::new("c"),
-							Alias::new("tenant"),
-						)))
-						.eq(Expr::cust("$1")),
-					)
-					.add(
-						reinhardt::query::SimpleExpr::from(Expr::col((
-							Alias::new("c"),
-							Alias::new("entry_id"),
-						)))
-						.eq(Expr::cust("$2")),
-					)
-					.add(
-						reinhardt::query::SimpleExpr::from(Expr::col((
-							Alias::new("c"),
-							Alias::new("entry_version"),
-						)))
-						.eq(Expr::cust("$3")),
-					)
-					.add(Expr::col((Alias::new("c"), Alias::new("enabled"))))
-					.add(
-						reinhardt::query::SimpleExpr::from(Expr::col((
-							Alias::new("c"),
-							Alias::new("node"),
-						)))
-						.eq(Expr::cust("$4")),
-					),
-			)
-			.lock(LockType::Share)
-			.lock_tables([Alias::new("c")])
-			.to_string(PostgresQueryBuilder)
-	};
+	let mut query = Query::select()
+		.column((Alias::new("r"), Alias::new("metadata")))
+		.from_as(Alias::new("authorization_catalog"), Alias::new("c"))
+		.join(
+			JoinType::InnerJoin,
+			TableRef::table_alias(Alias::new("registry"), Alias::new("r")),
+			Condition::all()
+				.add(Expr::col(("r", "tenant")).equals(("c", "tenant")))
+				.add(Expr::col(("r", "id")).equals(("c", "entry_id")))
+				.add(Expr::col(("r", "version")).equals(("c", "entry_version"))),
+		)
+		.and_where(Expr::col(("c", "tenant")).eq(Expr::cust("$1")))
+		.and_where(Expr::col(("c", "entry_id")).eq(Expr::cust("$2")))
+		.and_where(Expr::col(("c", "entry_version")).eq(Expr::cust("$3")))
+		.and_where(Expr::col(("c", "node")).eq(Expr::cust("$4")))
+		.and_where(Expr::col(("c", "enabled")))
+		.to_owned();
+	if !access.inherited_lease {
+		if gateway_locks::deployment(&access.tx) {
+			query.lock(LockType::Share).lock_tables([Alias::new("c")]);
+		} else if !gateway_locks::found(
+			&mut **access.tx,
+			"public.aidash_lock_catalog_approval(?, ?, ?)",
+			vec![
+				Expr::value(node.as_str()).into(),
+				Expr::value(reference.id.as_str()).into(),
+				Expr::value(reference.version.as_str()).into(),
+			],
+		)
+		.await?
+		{
+			return Ok(None);
+		}
+	}
+	let query = query.to_string(PostgresQueryBuilder);
 	let document: Option<Value> = crate::database::native::query_scalar(&query)
 		.bind(&access.identity.tenant)
 		.bind(&reference.id)
@@ -177,6 +81,11 @@ async fn document(access: &mut Access, reference: &EntityRef) -> Result<Option<V
 		.scalar_optional(&mut **access.tx)
 		.await?;
 
+	if document.is_some()
+		&& let Some(entry) = declared
+	{
+		return Ok(Some(serde_json::to_value(entry)?));
+	}
 	Ok(document)
 }
 async fn documents(access: &mut Access) -> Result<Vec<Value>> {
@@ -292,6 +201,20 @@ async fn documents(access: &mut Access) -> Result<Vec<Value>> {
 		.scalar_all(&mut **access.tx)
 		.await?;
 
+	// Hold the build's declarations across the read even if a concurrent
+	// request for another Deployment replaces the shared cache.
+	let pinned = crate::bootstrap::pinned_system_catalog(&access.node_id)?;
+	// The join proves the approved version exists, including historical
+	// versions that the current build no longer lists by default.
+	for document in &mut documents {
+		if let (Some(id), Some(version)) = (document["id"].as_str(), document["version"].as_str())
+			&& let Some(entry) = pinned
+				.iter()
+				.find(|entry| entry.id == id && entry.version == version)
+		{
+			*document = serde_json::to_value(entry)?;
+		}
+	}
 	let validation = crate::bootstrap::registry_validation();
 	let mut declared =
 		aidash_application::registry::system::declarations(&validation, &access.node_id)?;
@@ -304,15 +227,11 @@ async fn documents(access: &mut Access) -> Result<Vec<Value>> {
 		!aidash_application::registry::system::is_preinstalled(entry)
 			|| aidash_application::registry::system::can_admit_without_catalog_approval(entry)
 	}) {
-		let reference = EntityRef {
-			id: entry.id,
-			version: entry.version,
-		};
-		let document = system_document(access, &reference).await?;
+		let reference = EntityRef::from(&entry);
 		if !documents.iter().any(|existing| {
-			existing["id"] == document["id"] && existing["version"] == document["version"]
+			existing["id"] == reference.id && existing["version"] == reference.version
 		}) {
-			documents.push(document);
+			documents.push(system_document(access, &reference, Some(entry)).await?);
 		}
 	}
 	let disabled = super::execution_settings::get(&mut **access.tx, &access.identity.tenant)
@@ -326,33 +245,36 @@ async fn documents(access: &mut Access) -> Result<Vec<Value>> {
 	Ok(documents)
 }
 
-/// Reserved spelling alone is insufficient: persisted bytes must match Node composition.
-async fn system_document(access: &mut Access, reference: &EntityRef) -> Result<Value> {
+/// A reserved name needs a declaration from this build and a registered row.
+async fn system_document(
+	access: &mut Access,
+	reference: &EntityRef,
+	declared: Option<Entry>,
+) -> Result<Value> {
 	if let Some(definition) = aidash_domain::registry::bindings::memory_defaults::definition(
 		&reference.id,
 		&reference.version,
 	)? {
 		return Ok(serde_json::to_value(definition)?);
 	}
-	let expected = crate::bootstrap::pinned_system_declarations(&access.node_id, reference)?;
-	if expected.is_empty() {
-		return Err(crate::Error::Forbidden);
-	}
-	let entry: Entry = if let Some(entry) = access.state_definition(reference) {
-		entry?
+	let entry = match declared {
+		Some(entry) => entry,
+		None => crate::bootstrap::system_declaration(
+			&access.node_id,
+			&reference.id,
+			&reference.version,
+		)?
+		.ok_or(crate::Error::Forbidden)?,
+	};
+	if let Some(stored) = access.state_definition(reference) {
+		stored?;
 	} else {
-		let stored = crate::apps::registry::models::transaction_records::definition(
+		crate::apps::registry::models::transaction_records::definition(
 			&mut **access.tx,
 			&reference.id,
 			&reference.version,
 		)
 		.await?;
-		serde_json::from_value(stored.metadata.0)?
-	};
-	if !expected.contains(&entry) {
-		return Err(crate::Error::Conflict(
-			"system declaration bytes differ from admitted Node composition".into(),
-		));
 	}
 	Ok(serde_json::to_value(entry)?)
 }

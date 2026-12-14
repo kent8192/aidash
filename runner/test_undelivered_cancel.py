@@ -10,7 +10,8 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from control import ActivityAggregate, Handler, Rejected, Runner
+from control import ActivityAggregate, Rejected, Runner
+from handler_fixture import Handler
 
 INSTANCE = "original-runner"
 DIGEST = "immutable-intent"

@@ -1,5 +1,7 @@
 # Admit commands by Execution Pod capacity
 
+[ADR 0210](0210-task-layer-storage-grows-with-use.md) adds storage checks for new writes and keeps inspection and cleanup available during a capacity wait.
+
 Decided on 2026-11-30 for #1184 and related issues.
 
 Command Admission counts foreground commands and Python cells per allocation. The cap is the smaller of two per CPU and one per 512 MiB. Both memory and thread use must be below 80% of their ceilings. Background processes and previews contribute to measured use. The Pod publishes use once per second. Queueing releases worker and database capacity. Report queue delay separately from execution time.

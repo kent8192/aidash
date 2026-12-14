@@ -115,3 +115,46 @@ spec:
 {{- end -}}
 {{- $budget -}}
 {{- end -}}
+
+{{- define "aidash.enrolmentVolume" -}}
+name: workload-enrolment
+projected:
+  sources:
+    - serviceAccountToken:
+        path: token
+        audience: {{ printf "aidash-workload-issuer:%s:%s" .Release.Namespace .Release.Name | quote }}
+        expirationSeconds: 600
+{{- end -}}
+{{- define "aidash.enrolmentMount" -}}
+name: workload-enrolment
+mountPath: /run/aidash/enrolment
+readOnly: true
+{{- end -}}
+
+{{- define "aidash.enrolCommand" -}}
+{{- list "python3" "-I" "/opt/aidash/workload_enrol.py" "--workload" .role "--cell" .root.Values.workloadCertificates.cell "--issuer" (printf "%s-workload-issuer" .root.Release.Name) "--" | toJson -}}
+{{- end -}}
+{{- define "aidash.materialMounts" -}}
+- { name: workload, mountPath: /run/aidash/workload }
+- { name: workload-trust, mountPath: /run/aidash/trust, readOnly: true }
+{{- end -}}
+{{- define "aidash.materialVolumes" -}}
+- { name: workload, emptyDir: { medium: Memory, sizeLimit: 1Mi } }
+- { name: workload-trust, configMap: { name: {{ .Release.Name }}-workload-trust } }
+{{- end -}}
+{{- define "aidash.workloadDatabaseURL" -}}
+{{- $config := .root.Values.workloadCertificates -}}
+{{- $prefix := ternary (printf "%s-environment" $config.environmentRelease) .root.Release.Name (ne $config.environmentRelease "") -}}
+{{- $service := default (printf "%s-postgres.%s.svc" $prefix .root.Release.Namespace) $config.postgresService -}}
+{{- printf "postgres://%s@%s:5432/%s?sslmode=verify-full&sslrootcert=/run/aidash/workload/ca.pem&sslcert=/run/aidash/workload/tls.crt&sslkey=/run/aidash/workload/tls.key" .role $service $config.databaseName -}}
+{{- end -}}
+
+{{- define "aidash.workloadNatsURL" -}}
+{{- $settings := .Values.workloadCertificates -}}
+{{- $prefix := ternary (printf "%s-environment" $settings.environmentRelease) .Release.Name (ne $settings.environmentRelease "") -}}
+{{- printf "tls://%s:4222" (default (printf "%s-nats.%s.svc" $prefix .Release.Namespace) $settings.natsService) -}}
+{{- end -}}
+
+{{- define "aidash.workloadReady" -}}
+exec: { command: [python3, -I, /opt/aidash/workload_enrol.py, --ready, {{ . | toString | quote }}] }
+{{- end -}}

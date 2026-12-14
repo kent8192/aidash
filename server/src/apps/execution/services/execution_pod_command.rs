@@ -146,19 +146,19 @@ async fn try_place(
 	use crate::apps::execution::repositories::task_pods;
 	use reinhardt::db::orm::Model;
 	let mut settings = pod_settings(&space, &tenant, policy, image)?;
+	task_pods::cluster::largest_free_bytes(store).await;
 	let mut tx = store
 		.control_pool
 		.begin(&TenancyScope::tenant(&tenant)?)
 		.await?;
-	settings.task_capacity = Some(
-		crate::apps::identity::repositories::execution_settings::task_pod_capacity(
-			&mut *tx,
-			&tenant,
-			&policy.task_pods,
-		)
-		.await?
-		.capacity,
-	);
+	let effective = crate::apps::identity::repositories::execution_settings::task_pod_capacity(
+		&mut *tx,
+		&tenant,
+		&policy.task_pods,
+	)
+	.await?;
+	settings.task_capacity = Some(effective.capacity);
+	settings.task_reservation = effective.reservation;
 	let layers = TaskLayer::objects()
 		.filter(TaskLayer::field_scratch_space_id().eq(id))
 		.filter(TaskLayer::field_task_id().eq(task))
@@ -169,7 +169,29 @@ async fn try_place(
 		return Err(Error::NotFound("Task Layer in Scratch Space".into()));
 	}
 	if let Some(bytes) = bytes {
-		task_pods::expand(&mut *tx, &tenant, id, task, bytes, settings.capacity_bytes).await?;
+		tx.commit().await?;
+		// The authorized Layer belongs to this Tenant. Its backing pool
+		// can also carry reservations from other Tenants.
+		let mut reservation = store
+			.control_pool
+			.begin(&TenancyScope::Deployment(
+				aidash_application::tenancy::DeploymentScopeReason::CapabilityMaintenance,
+			))
+			.await?;
+		task_pods::expand(
+			&mut *reservation,
+			&tenant,
+			id,
+			task,
+			bytes,
+			settings.capacity_bytes,
+		)
+		.await?;
+		reservation.commit().await?;
+		tx = store
+			.control_pool
+			.begin(&TenancyScope::tenant(&tenant)?)
+			.await?;
 	}
 	let Some(binding) = task_pods::place(store, &mut tx, &tenant, id, task, &settings).await?
 	else {
@@ -184,7 +206,7 @@ async fn try_place(
 			error => Err(error),
 		};
 	};
-	settings.use_task_capacity(binding.capacity);
+	settings.use_task_placement(&binding);
 	tx.commit().await?;
 	let runner = task_pods::bound_runner(store, &tenant, binding).await?;
 	ensure_output(&runner, &settings).await.map(Ok)
@@ -240,6 +262,7 @@ pub(crate) fn pod_settings(
 		cpu,
 		cpu_millis: Some(settings.cpu_millis),
 		task_capacity: None,
+		task_reservation: Default::default(),
 		memory_bytes: settings.memory_bytes,
 		capacity_bytes: settings.capacity_bytes,
 		docker_enabled: settings.docker_enabled,
@@ -281,7 +304,6 @@ async fn ensure_output(
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use aidash_application::ports::Credentials;
 	use aidash_integrations::runner::RunnerHttp;
 	use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
 	use serde_json::{Value, json};
@@ -289,13 +311,6 @@ mod tests {
 		Arc,
 		atomic::{AtomicUsize, Ordering},
 	};
-
-	struct Keys;
-	impl Credentials for Keys {
-		fn resolve(&self, _: &str) -> aidash_application::Result<String> {
-			Ok("runner-key".into())
-		}
-	}
 
 	#[test]
 	fn settings_use_current_limits_and_never_round_cpu_above_the_space_limit() {
@@ -399,12 +414,12 @@ mod tests {
 				}),
 		);
 		server.start().await;
+		let secure = aidash_integrations::runner::fixture::Fixture::new(&server.url()).await;
 		let runner = RunnerHttp {
 			directory: None,
 			placement: None,
-			endpoint: server.url(),
-			credential_env: "test".into(),
-			credentials: Arc::new(Keys),
+			endpoint: secure.endpoint.clone(),
+			tls: secure.tls(),
 		};
 		let settings = ExecutionPodSettings {
 			fallback_images: Vec::new(),
@@ -414,6 +429,7 @@ mod tests {
 			cpu: 2,
 			cpu_millis: None,
 			task_capacity: None,
+			task_reservation: Default::default(),
 			memory_bytes: 1024,
 			capacity_bytes: 2048,
 			docker_enabled: false,

@@ -67,7 +67,16 @@ pub(crate) async fn definition(
 	id: &str,
 	version: &str,
 ) -> Result<Definition> {
-	definition_where(tx, Expr::cust(SCOPE_TENANT).into(), id, version).await
+	if !crate::database::gateway_locks::found(
+		tx,
+		"public.aidash_lock_definition(?, ?)",
+		vec![Expr::value(id).into(), Expr::value(version).into()],
+	)
+	.await?
+	{
+		return Err(Error::NotFound(format!("entity {id}@{version}")));
+	}
+	definition_where(tx, Expr::cust(SCOPE_TENANT).into(), id, version, false).await
 }
 
 /// A definition of a named Tenant, for work in a Deployment Scope that acts
@@ -78,7 +87,7 @@ pub(crate) async fn definition_of(
 	id: &str,
 	version: &str,
 ) -> Result<Definition> {
-	definition_where(tx, Expr::value(tenant).into(), id, version).await
+	definition_where(tx, Expr::value(tenant).into(), id, version, true).await
 }
 
 async fn definition_where(
@@ -86,8 +95,10 @@ async fn definition_where(
 	tenant: SimpleExpr,
 	id: &str,
 	version: &str,
+	direct_lock: bool,
 ) -> Result<Definition> {
-	let (sql, values) = Query::select()
+	let mut selection = Query::select();
+	selection
 		.column(ColumnRef::Asterisk)
 		.from(Alias::new(Definition::table_name()))
 		.and_where(Expr::col("tenant").eq(tenant))
@@ -99,9 +110,11 @@ async fn definition_where(
 			),
 		)
 		.and_where(Expr::col("id").eq(Expr::value(id)))
-		.and_where(Expr::col("version").eq(Expr::value(version)))
-		.lock(LockType::Share)
-		.build(PostgresQueryBuilder);
+		.and_where(Expr::col("version").eq(Expr::value(version)));
+	if direct_lock {
+		selection.lock(LockType::Share);
+	}
+	let (sql, values) = selection.build(PostgresQueryBuilder);
 	let row = tx
 		.fetch_optional(&sql, convert_values(values))
 		.await?
@@ -154,6 +167,37 @@ pub(crate) async fn insert_definition(
 		));
 	}
 	Ok(inserted)
+}
+
+/// Overwrites a system declaration's stored bytes with the running build's.
+/// Only startup seeding calls this (ADR 0202); Tenant registration never does.
+pub(crate) async fn replace_definition(
+	tx: &mut dyn TransactionExecutor,
+	entry: &Entry,
+) -> Result<()> {
+	let (sql, values) = Query::update()
+		.table(Alias::new(Definition::table_name()))
+		.value(Alias::new("kind"), Expr::value(&entry.kind))
+		.value(
+			Alias::new("metadata"),
+			Expr::value(serde_json::to_value(entry)?),
+		)
+		.and_where(Expr::col("tenant").eq(Expr::cust(SCOPE_TENANT)))
+		.and_where(Expr::col("id").eq(Expr::value(&entry.id)))
+		.and_where(Expr::col("version").eq(Expr::value(&entry.version)))
+		.build(PostgresQueryBuilder);
+	if tx
+		.execute(&sql, convert_values(values))
+		.await?
+		.rows_affected
+		!= 1
+	{
+		return Err(Error::NotFound(format!(
+			"entity {}@{}",
+			entry.id, entry.version
+		)));
+	}
+	Ok(())
 }
 
 pub(crate) async fn documents(

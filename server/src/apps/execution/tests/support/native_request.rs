@@ -89,13 +89,19 @@ pub fn captured_context(body: &Value) -> Value {
 	json!({"snapshot":snapshot,"history":history})
 }
 
-/// Native Chat requests send current media after attachments and Model Turns.
+/// Chat requests carry media at their history anchors.
 #[allow(dead_code)] // Some integration targets inspect only the envelope data.
-pub fn current_chat_parts(request: &Value) -> &[Value] {
+pub fn chat_media_parts(request: &Value) -> Vec<&Value> {
 	request["messages"]
 		.as_array()
-		.and_then(|messages| messages.last())
-		.and_then(|message| message["content"].as_array())
-		.map(Vec::as_slice)
-		.unwrap_or_default()
+		.into_iter()
+		.flatten()
+		.filter_map(|message| message["content"].as_array())
+		.filter(|parts| {
+			parts
+				.iter()
+				.any(|part| matches!(part["type"].as_str(), Some("image_url" | "input_audio")))
+		})
+		.flatten()
+		.collect()
 }

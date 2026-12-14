@@ -260,10 +260,12 @@ fn native_requests_preserve_all_messages_calls_results_and_media_in_order() {
 			reasoning: None,
 		},
 		NativeMessage::Tool {
+			media: Vec::new(),
 			tool_call_id: "call-a".into(),
 			envelope: envelope(NativeSource::Tool, json!({"found":"first"})),
 		},
 		NativeMessage::Tool {
+			media: Vec::new(),
 			tool_call_id: "call-b".into(),
 			envelope: envelope(NativeSource::Tool, json!({"found":"second"})),
 		},
@@ -277,6 +279,7 @@ fn native_requests_preserve_all_messages_calls_results_and_media_in_order() {
 			reasoning: None,
 		},
 		NativeMessage::Data {
+			media: Vec::new(),
 			envelope: envelope(NativeSource::ModelMediaObservation, json!("observed image")),
 		},
 	];
@@ -367,6 +370,7 @@ fn plan_requests_replay_only_reasoning_with_encrypted_content() {
 			}),
 		},
 		NativeMessage::Tool {
+			media: Vec::new(),
 			tool_call_id: "call-a".into(),
 			envelope: envelope(NativeSource::Tool, json!({"found":"first"})),
 		},
@@ -1013,6 +1017,7 @@ async fn native_streamed_tool_steps_resume_with_the_complete_observable_history(
 		});
 		for call in result.tool_calls {
 			native.history.push(NativeMessage::Tool {
+				media: Vec::new(),
 				tool_call_id: call.id,
 				envelope: envelope(NativeSource::Tool, json!({"result":call.arguments})),
 			});

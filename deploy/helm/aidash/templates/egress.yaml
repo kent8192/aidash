@@ -4,11 +4,10 @@
 {{- $_ := include "aidash.egressSettings" . -}}
 {{- $profile := include "aidash.capabilityProfile" . -}}
 {{- $provider := "" -}}
-{{- if not (kindIs "invalid" .Values.providerCredentials.settings) -}}
+{{- if and (kindIs "map" .Values.providerCredentials.settings) (eq (get (.Values.providerCredentials.settings.store | default dict) "kind") "secret_manager") -}}
 {{- $provider = include "aidash.providerCredentials" . -}}
 {{- end -}}
 {{- $app := printf "%s-aidash" .Release.Name -}}
-{{- $secret := required "server.existingSecret or existingSecret is required" (.Values.server.existingSecret | default .Values.existingSecret) -}}
 {{- $image := printf "%s:%s" .Values.image.repository .Values.image.tag -}}
 {{- with .Values.image.digest -}}{{- $image = printf "%s@%s" $.Values.image.repository . -}}{{- end -}}
 {{- $groups := merge (dict "shared" (dict "clusterIP" $e.clusterIP)) $e.ipGroups -}}
@@ -52,13 +51,14 @@ spec:
         checksum/settings: {{ printf "%s\n%s\n%s" $profile $provider (toJson $.Values.deployment.settings) | sha256sum }}
     spec:
       hostNetwork: false
-      serviceAccountName: {{ $app }}-server
+      serviceAccountName: {{ $app }}-egress-gateway
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: {{ $.Values.terminationGracePeriodSeconds }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
         runAsGroup: 10001
+        fsGroup: 10001
         seccompProfile: { type: RuntimeDefault }
       {{- with $.Values.image.pullSecrets }}
       imagePullSecrets: {{ toYaml . | nindent 8 }}
@@ -79,21 +79,20 @@ spec:
         - name: egress
           image: {{ $image | quote }}
           imagePullPolicy: {{ $.Values.image.pullPolicy }}
-          args: ["egress-gateway"]
+          command: {{ include "aidash.enrolCommand" (dict "root" $ "role" "egress-gateway") }}
+          args: [aidash, "egress-gateway"]
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities: { drop: [ALL] }
-          envFrom:
-            - secretRef: { name: {{ $secret | quote }} }
           env:
+            - { name: DATABASE_URL, value: {{ include "aidash.workloadDatabaseURL" (dict "root" $ "role" "aidash_egress") | quote }} }
             - { name: AIDASH_DEPLOYMENT_ID, value: {{ $.Values.deployment.id | quote }} }
+            - { name: AIDASH_SECRET_ATTACHER_HOST, value: {{ printf "%s-backend" $.Release.Name | quote }} }
             - { name: AIDASH_EGRESS_IP_GROUP, value: {{ $group | quote }} }
             - { name: AIDASH_CAPABILITY_PROFILE, value: /etc/aidash/capability-profile/profile.json }
             {{- include "aidash.telemetryEnv" (dict "root" $ "service" "aidash-egress" "metricExportIntervalMs" $.Values.telemetry.metricExportIntervalMs) | nindent 12 }}
             - { name: AIDASH_DATABASE_STATEMENT_TIMEOUT_SECONDS, value: {{ $.Values.database.statementTimeoutSeconds | int64 | toString | quote }} }
-            - name: AIDASH_CORE_RUNNER_TOKEN
-              valueFrom: { secretKeyRef: { name: {{ $.Values.execution.runner.existingSecret | quote }}, key: {{ $.Values.execution.runner.tokenKey | quote }} } }
             {{- if $provider }}
             - { name: AIDASH_PROVIDER_CREDENTIAL_SETTINGS, value: /etc/aidash/provider-credentials/settings.json }
             {{- end }}
@@ -102,12 +101,16 @@ spec:
             {{- end }}
           ports:
             - { name: egress, containerPort: {{ $e.port | int }} }
-          readinessProbe: { tcpSocket: { port: egress }, periodSeconds: 3 }
+          readinessProbe:
+            {{- include "aidash.workloadReady" $e.port | nindent 12 }}
+            periodSeconds: 3
           livenessProbe: { tcpSocket: { port: egress }, periodSeconds: 10 }
           resources:
             requests: { cpu: 100m, memory: 2Gi }
             limits: { memory: 2Gi }
           volumeMounts:
+            {{- include "aidash.materialMounts" $ | nindent 12 }}
+            - {{ include "aidash.enrolmentMount" $ | nindent 14 | trim }}
             - { name: tmp, mountPath: /tmp }
             - { name: capability-profile, mountPath: /etc/aidash/capability-profile, readOnly: true }
             {{- if $provider }}
@@ -117,6 +120,8 @@ spec:
             - { name: deployment-settings, mountPath: /etc/aidash/deployment-settings, readOnly: true }
             {{- end }}
       volumes:
+        {{- include "aidash.materialVolumes" $ | nindent 8 }}
+        - {{ include "aidash.enrolmentVolume" $ | nindent 10 | trim }}
         - { name: tmp, emptyDir: { sizeLimit: 64Mi } }
         - { name: capability-profile, configMap: { name: {{ $app }}-capability-profile } }
         {{- if $provider }}

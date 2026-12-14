@@ -1,13 +1,13 @@
-//! Runner HTTP admits TLS, loopback, or an explicitly configured cluster Service,
-//! with rotating credentials, no proxy and endpoint-appropriate timeouts.
+//! Runner HTTP uses the current Workload key, leaf chain and Deployment trust bundle.
+#[cfg(any(test, feature = "test-support"))]
+pub mod fixture;
+mod tls;
 use aidash_application::upstream::Service;
-use aidash_application::{
-	Error, Result,
-	ports::{Credentials, capabilities::runner::RunnerTransport},
-};
+use aidash_application::{Error, Result, ports::capabilities::runner::RunnerTransport};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
+pub use tls::RunnerTls;
 pub struct BoundTaskPod {
 	pub placement: aidash_application::scratch::space_base::TaskPlacement,
 	pub tenant: String,
@@ -17,8 +17,7 @@ pub struct RunnerHttp {
 	pub directory: Option<Arc<dyn aidash_application::scratch::space_base::TaskPodDirectory>>,
 	pub placement: Option<BoundTaskPod>,
 	pub endpoint: String,
-	pub credential_env: String,
-	pub credentials: Arc<dyn Credentials>,
+	pub tls: RunnerTls,
 }
 const MAX_RUNNER_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 impl RunnerHttp {
@@ -28,35 +27,14 @@ impl RunnerHttp {
 		path: &str,
 		body: Option<&Value>,
 	) -> Result<(reqwest::StatusCode, Value)> {
-		let url = reqwest::Url::parse(&self.endpoint)
-			.map_err(|_| Error::Invalid("invalid runner endpoint".into()))?;
-		if url.scheme() != "https"
-			&& !(url.scheme() == "http"
-				&& url.host_str().is_some_and(|host| {
-					matches!(host, "127.0.0.1" | "[::1]") || host.ends_with(".svc.cluster.local")
-				})) {
-			return Err(Error::Invalid(
-				"runner transport requires TLS, loopback or a cluster Service".into(),
-			));
-		}
-		let token = self
-			.credentials
-			.resolve(&self.credential_env)
-			.map_err(|_| {
-				Error::Conflict("RUNTIME_UNAVAILABLE: runner credential unavailable".into())
-			})?;
-		let client = reqwest::Client::builder()
-			.no_proxy()
-			.timeout(Duration::from_secs(if path.starts_with("/v2/pods/") {
-				1900
-			} else if path.starts_with("/v2/") {
-				30
-			} else {
-				10
-			}))
-			.redirect(reqwest::redirect::Policy::none())
-			.build()
-			.map_err(crate::http_error)?;
+		let client = self.tls.client(&self.endpoint).await?;
+		let timeout = Duration::from_secs(if path.starts_with("/v2/pods/") {
+			1900
+		} else if path.starts_with("/v2/") {
+			30
+		} else {
+			10
+		});
 		let method = reqwest::Method::from_bytes(method.as_bytes())
 			.map_err(|_| Error::Invalid("invalid runner method".into()))?;
 		let mut request = client
@@ -64,7 +42,7 @@ impl RunnerHttp {
 				method,
 				format!("{}{path}", self.endpoint.trim_end_matches('/')),
 			)
-			.bearer_auth(token);
+			.timeout(timeout);
 		if let Some(body) = body {
 			request = request.json(body);
 		}

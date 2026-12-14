@@ -21,6 +21,8 @@ pub(crate) struct Runtime {
 	pub(crate) ensure_error: Mutex<Option<ExecutionPodError>>,
 	/// Scratch Space files by path, which file reads, writes and manifests use.
 	pub(crate) files: Mutex<std::collections::BTreeMap<String, Vec<u8>>>,
+	/// Empty directories exist even though no file path has their prefix.
+	pub(crate) empty_directories: std::collections::BTreeSet<String>,
 	/// Answers the next file call with `pod_unavailable` this many times.
 	pub(crate) unavailable: Mutex<u32>,
 	/// Answers the next file call with `file_helper_failed`: the exec failed on a running Pod.
@@ -30,6 +32,7 @@ pub(crate) struct Runtime {
 	pub(crate) stale: Mutex<u32>,
 	pub(crate) writes: Mutex<Vec<FileWriteRequest>>,
 	pub(crate) manifests: Mutex<Vec<FileManifestRequest>>,
+	pub(crate) directories: Mutex<std::collections::BTreeSet<String>>,
 	pub(crate) search: Mutex<Option<FileSearchResult>>,
 	pub(crate) searches: Mutex<Vec<FileSearchRequest>>,
 	pub(crate) patches: Mutex<Vec<FilePatchRequest>>,
@@ -249,6 +252,22 @@ impl ExecutionPodRuntime for Runtime {
 		self.available()?;
 		self.manifests.lock().unwrap().push(request.clone());
 		let files = self.files.lock().unwrap();
+		// A missing root is a Runner error. A real empty directory returns
+		// a successful manifest containing zero regular files.
+		if !request.missing_ok
+			&& request.root != "."
+			&& !files.contains_key(&request.root)
+			&& !files
+				.keys()
+				.any(|path| path.starts_with(&format!("{}/", request.root)))
+			&& !self.directories.lock().unwrap().contains(&request.root)
+		{
+			return Err(ExecutionPodError::Remote {
+				code: ExecutionPodErrorCode::FileNotFound,
+				message: "No such file".into(),
+				call: None,
+			});
+		}
 		let mut listed: Vec<ManifestFile> = files
 			.iter()
 			.filter(|(path, _)| {
@@ -256,14 +275,26 @@ impl ExecutionPodRuntime for Runtime {
 					|| **path == request.root
 					|| path.starts_with(&format!("{}/", request.root))
 			})
-			// Paths after the earlier page's last one, in this fake's path order.
-			.filter(|(path, _)| request.after.as_ref().is_none_or(|after| *path > after))
 			.map(|(path, bytes)| ManifestFile {
 				path: path.clone(),
 				size: bytes.len() as u64,
 				sha256: format!("{:x}", sha2::Sha256::digest(bytes)),
 			})
 			.collect();
+		if listed.is_empty()
+			&& request.root != "."
+			&& !request.missing_ok
+			&& !self.empty_directories.contains(&request.root)
+		{
+			return Err(ExecutionPodError::Remote {
+				code: ExecutionPodErrorCode::FileNotFound,
+				message: "No such file".into(),
+				call: None,
+			});
+		}
+		if let Some(after) = &request.after {
+			listed.retain(|file| file.path > *after);
+		}
 		let truncated = request
 			.max_files
 			.is_some_and(|limit| listed.len() > limit as usize);
@@ -332,6 +363,7 @@ pub(crate) fn context(runtime: Arc<Runtime>) -> PodContext {
 			cpu: 1,
 			cpu_millis: None,
 			task_capacity: None,
+			task_reservation: Default::default(),
 			memory_bytes: 1,
 			capacity_bytes: 1,
 			docker_enabled: false,
@@ -1135,4 +1167,79 @@ async fn a_row_withdrawn_before_the_send_is_never_sent() {
 	let context = context(runtime.clone());
 	submit(&repository, &pending, &context).await.unwrap();
 	assert!(runtime.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn pre_dispatch_storage_hold_defers_once_and_resumes_without_replay() {
+	let mut prepared = operation(SHELL, "prepared");
+	prepared.state = "prepared".into();
+	let (repository, runtime) = repository(prepared);
+	*repository.context_error.lock().unwrap() =
+		Some(Error::TaskPodCapacityPending(crate::CapacityPending {
+			reason: "node storage pressure".into(),
+			waited_seconds: 65,
+		}));
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	{
+		let waiting = repository.operation.lock().unwrap();
+		assert_eq!(waiting.state, "prepared");
+		assert_eq!(waiting.result["waiting_reason"], "node storage pressure");
+		assert!(runtime.requests.lock().unwrap().is_empty());
+	}
+
+	runtime.reply(Ok(reply("running")));
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	{
+		let active = repository.operation.lock().unwrap();
+		assert_eq!(active.state, "running");
+		assert!(active.result.get("waiting_reason").is_none());
+		assert_eq!(runtime.requests.lock().unwrap().len(), 1);
+	}
+}
+
+#[tokio::test]
+async fn submitted_pre_dispatch_refusal_defers_and_clears_reason_on_dispatch() {
+	let mut submitted = operation(SHELL, "submitted");
+	submitted.result = json!({
+		"dispatch_pending": true,
+		"pod_admission_pending": true,
+		"runner_acknowledged": true,
+	});
+	let (repository, runtime) = repository(submitted);
+	*repository.context_error.lock().unwrap() =
+		Some(Error::TaskPodCapacityPending(crate::CapacityPending {
+			reason: "task layer ceiling reached".into(),
+			waited_seconds: 90,
+		}));
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	{
+		let waiting = repository.operation.lock().unwrap();
+		assert_eq!(waiting.state, "submitted");
+		assert_eq!(waiting.result["dispatch_pending"], true);
+		assert_eq!(waiting.result["pod_admission_pending"], true);
+		assert_eq!(
+			waiting.result["waiting_reason"],
+			"task layer ceiling reached"
+		);
+		assert!(runtime.requests.lock().unwrap().is_empty());
+	}
+
+	runtime.reply(Ok(reply("running")));
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	let active = repository.operation.lock().unwrap();
+	assert_eq!(active.state, "running");
+	assert!(active.result.get("waiting_reason").is_none());
+	assert_eq!(runtime.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn running_receipt_harvest_and_stop_continue_without_deferral() {
+	let running = operation(SHELL, "running");
+	let (repository, runtime) = repository(running);
+	let mut finished = reply("completed");
+	finished.exit_code = Some(0);
+	runtime.reply(Ok(finished));
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	let saved = repository.operation.lock().unwrap().clone();
+	assert_eq!(saved.state, "completed");
 }

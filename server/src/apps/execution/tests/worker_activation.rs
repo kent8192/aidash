@@ -67,9 +67,9 @@ impl Process {
 				f,
 				database.as_str(),
 				directory,
+				mode,
 				if mode == "server" { 0 } else { 2 },
 			))
-			.env("DATABASE_URL", database.as_str())
 			.env("AIDASH_DEPLOYMENT_ID", f.config.deployment.as_str())
 			.env("AIDASH_ENDPOINT", &f.config.endpoint)
 			.env(
@@ -80,8 +80,7 @@ impl Process {
 					.unwrap()[0]
 					.to_string(),
 			)
-			.env("AIDASH_API_TOKEN", &f.config.api_token)
-			.env("NATS_URL", &f.config.nats_url)
+
 			.env("AIDASH_ACTIVATION_NAMESPACE", schema)
 			.env("AIDASH_ACTIVATION_BOOTSTRAP", "false")
 			.env("AIDASH_WORKER_SLOTS", "2")
@@ -1247,16 +1246,82 @@ async fn killed_after_ack_recovers_only_after_real_lease_expiry(
 	cleanup(f, &url, &schema).await;
 }
 
-struct NatsContainer(String);
-impl Drop for NatsContainer {
-	fn drop(&mut self) {
-		let _ = std::process::Command::new("docker")
-			.args(["rm", "--force", &self.0])
-			.stdout(std::process::Stdio::null())
-			.stderr(std::process::Stdio::null())
-			.status();
-	}
+#[rstest::fixture]
+async fn remapped_broker() -> CertifiedNats {
+	// When no DNS SAN matches, NATS can still authenticate by subject DN.
+	CertifiedNats::start(
+		json!({
+			"port":4222, "jetstream":{"store_dir":"/tmp/jetstream"},
+			"authorization":{"users":[{"user":"CN=server"}]}
+		}),
+		false,
+	)
+	.await
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn event_bus_rejects_an_authenticated_non_dns_mapping(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+	#[future(awt)] remapped_broker: CertifiedNats,
+) {
+	let runtime = runtime.await;
+	let (mut f, url, schema) = runtime.parts();
+	f.config.nats_url = remapped_broker.url("server");
+	assert_eq!(remapped_broker.reported_server_user().await, "CN=server");
+	let result = tokio::time::timeout(
+		Duration::from_secs(10),
+		aidash_server::bus::EventBus::run(f.clone()),
+	)
+	.await
+	.expect("the event bus must stop on the wrong authenticated user");
+	assert!(matches!(result, Err(aidash_server::Error::Invalid(_))));
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn event_bus_retries_a_dropped_connection_and_starts_consuming(
+	#[from(activation_runtime)] runtime: common::RuntimeFuture,
+	#[from(nats_outage_proxy)]
+	#[with(runtime.clone())]
+	proxy: NatsOutageFuture,
+) {
+	let runtime = runtime.await;
+	let (mut f, url, schema) = runtime.parts();
+	let proxy = proxy.await;
+	let client = aidash_integrations::nats::connection::connect(&f.config.nats_url)
+		.await
+		.unwrap();
+	let context = async_nats::jetstream::new(client);
+	// Each runtime shares the fixture broker. Observe only this deployment's consumer.
+	let node = Uuid::new_v4().simple();
+	f.config.deployment =
+		aidash_domain::nodes::DeploymentId::parse(&format!("aidash://{node}")).unwrap();
+	f.config.nats_url.clone_from(&proxy.endpoint);
+	let stream_name = format!("AIDASH_{node}");
+	let recovered = async {
+		proxy.dropped.notified().await;
+		proxy.online.send_replace(true);
+		loop {
+			if let Ok(stream) = context.get_stream(&stream_name).await
+				&& let Ok(info) = stream.consumer_info("execution").await
+				&& info.num_waiting > 0
+			{
+				return info;
+			}
+			tokio::time::sleep(Duration::from_millis(50)).await;
+		}
+	};
+	let info = tokio::select! {
+		result = aidash_server::bus::EventBus::run(f.clone()) => panic!("outage stopped event bus: {result:?}"),
+		outcome = tokio::time::timeout(Duration::from_secs(20), recovered) => outcome.expect("consumer after broker recovery"),
+	};
+	assert_eq!(info.config.filter_subject, format!("aidash.{node}.events"));
+	context.delete_stream(&stream_name).await.unwrap();
+	cleanup(f, &url, &schema).await;
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn scoped_credentials_deny_server_pull_and_validate_without_resetting_consumer(
@@ -1264,6 +1329,21 @@ async fn scoped_credentials_deny_server_pull_and_validate_without_resetting_cons
 ) {
 	use futures_util::StreamExt;
 	let fixture = scoped_nats.await;
+	for identity in [
+		"worker-cell-b",
+		"activity",
+		"memory-recovery",
+		"egress-gateway",
+		"preview-gateway",
+	] {
+		let url = fixture._container.url(identity);
+		assert!(
+			aidash_integrations::nats::connection::connect(&url)
+				.await
+				.is_err(),
+			"{identity} mapped to a NATS user"
+		);
+	}
 	let nats_operator = fixture.nats_operator.clone();
 	let operator_url = fixture.operator_url.clone();
 	let server_url = fixture.server_url.clone();
@@ -1623,7 +1703,7 @@ async fn child_runtime(
 			endpoint: "http://127.0.0.1:8080".into(),
 			database_url: database,
 			nats_url: "nats://127.0.0.1:1".into(),
-			api_token: "fixture".into(),
+
 			web_dir: "web/dist".into(),
 			lease_seconds: 30,
 			tenancy: aidash_domain::identity::tenancy::TenancyRules::of(
@@ -1716,6 +1796,7 @@ struct NatsOutageProxy {
 	_environment: Arc<TestEnvironment>,
 	endpoint: String,
 	online: tokio::sync::watch::Sender<bool>,
+	dropped: Arc<tokio::sync::Notify>,
 	task: tokio::task::JoinHandle<()>,
 }
 impl Drop for NatsOutageProxy {
@@ -1750,15 +1831,22 @@ fn nats_outage_proxy(
 		let nats = reqwest::Url::parse(&environment.nats_url).unwrap();
 		let upstream = format!("{}:{}", nats.host_str().unwrap(), nats.port().unwrap());
 		let listener = nats_proxy_listener.await;
-		let endpoint = format!("nats://{}", listener.local_addr().unwrap());
+		let mut endpoint = nats.clone();
+		endpoint
+			.set_port(Some(listener.local_addr().unwrap().port()))
+			.unwrap();
+		let endpoint = endpoint.to_string();
 		let online = broker_online;
 		let mut status = online.subscribe();
+		let dropped = Arc::new(tokio::sync::Notify::new());
+		let report_drop = dropped.clone();
 		let proxy = tokio::spawn(async move {
 			// Aborting the fixture task drops this JoinSet and cancels every live bridge.
 			let mut connections = tokio::task::JoinSet::new();
 			loop {
 				let (mut client, _) = listener.accept().await.unwrap();
 				if !*status.borrow_and_update() {
+					report_drop.notify_one();
 					continue;
 				}
 				let upstream = upstream.clone();
@@ -1776,6 +1864,7 @@ fn nats_outage_proxy(
 			_environment: environment,
 			endpoint,
 			online,
+			dropped,
 			task: proxy,
 		})
 	}
@@ -1954,22 +2043,16 @@ fn initial_command(
 	async move {
 		let prepared = prepared_activation.await;
 		let f = &prepared.runtime.federation;
-		let url = prepared.runtime.url.as_str();
 		let schema = prepared.runtime.schema.as_str();
 		let directory = prepared.directory.path.as_path();
 		let mode = mode.as_str();
 
-		let mut database = reqwest::Url::parse(url).unwrap();
-		database
-			.query_pairs_mut()
-			.append_pair("options", &format!("-c application_name={schema}"));
 		let log = directory.join(format!("{mode}-{ordinal}.log"));
 		let file = std::fs::File::create(&log).unwrap();
 		let executable = &binary.executable;
 		let mut cmd = std::process::Command::new(executable);
 		cmd.args([mode])
 			.envs(environment.await)
-			.env("DATABASE_URL", database.as_str())
 			.env("AIDASH_DEPLOYMENT_ID", f.config.deployment.as_str())
 			.env("AIDASH_ENDPOINT", &f.config.endpoint)
 			.env(
@@ -1980,8 +2063,7 @@ fn initial_command(
 					.unwrap()[0]
 					.to_string(),
 			)
-			.env("AIDASH_API_TOKEN", &f.config.api_token)
-			.env("NATS_URL", &f.config.nats_url)
+
 			.env("AIDASH_ACTIVATION_NAMESPACE", schema)
 			.env("AIDASH_ACTIVATION_BOOTSTRAP", "false")
 			.env("AIDASH_WORKER_SLOTS", "2")
@@ -2072,7 +2154,7 @@ struct ScopedNats {
 	next: String,
 	directory: PathBuf,
 	_directory: tempfile::TempDir,
-	_container: NatsContainer,
+	_container: CertifiedNats,
 	_serial: tokio::sync::MutexGuard<'static, ()>,
 }
 #[rstest::fixture]
@@ -2095,66 +2177,17 @@ async fn scoped_nats(
 	let node = "aidash://permissions";
 	let (stream, subject) = Broker::names(node, &settings);
 	let next = format!("$JS.API.CONSUMER.MSG.NEXT.{stream}.workers-v1");
-	// Public local-only fixture credentials. Permissions are scoped to one exact
-	// activation stream; no wildcard crosses Node scopes or grants provisioning.
-	let config = format!(
-		r#"
-port: 4222
-jetstream {{ store_dir: "/tmp/jetstream" }}
-authorization {{ users: [
- {{ user: "operator", password: "fixture-operator" }},
- {{ user: "server", password: "fixture-server", permissions: {{
-   publish: {{ allow: ["{subject}","$JS.API.STREAM.INFO.{stream}"] }}, subscribe: {{allow:["_INBOX.>"]}}
- }} }},
- {{ user: "worker", password: "fixture-worker", permissions: {{
-   publish: {{ allow: ["{subject}","$JS.API.STREAM.INFO.{stream}","$JS.API.CONSUMER.INFO.{stream}.workers-v1","{next}","$JS.ACK.{stream}.workers-v1.>"] }}, subscribe: {{allow:["_INBOX.>"]}}
- }} }}
-] }}
-"#
-	);
-	let path = directory.join("nats.conf");
-	std::fs::write(&path, config).unwrap();
-	let output = std::process::Command::new("docker")
-		.args([
-			"run",
-			"--detach",
-			"--rm",
-			"--name",
-			&name,
-			"--publish",
-			"127.0.0.1::4222",
-			"--volume",
-			&format!("{}:/etc/nats/auth.conf:ro", path.display()),
-			"nats:2.12-alpine",
-			"--config",
-			"/etc/nats/auth.conf",
-		])
-		.output()
-		.unwrap();
-	assert!(output.status.success(), "start scoped NATS fixture");
-	let _container = NatsContainer(name.clone());
-	let port = std::process::Command::new("docker")
-		.args(["port", &name, "4222/tcp"])
-		.output()
-		.unwrap();
-	let address = String::from_utf8(port.stdout).unwrap().trim().to_owned();
-	let operator_url = format!("nats://operator:fixture-operator@{address}");
-	let server_url = format!("nats://server:fixture-server@{address}");
-	let worker_url = format!("nats://worker:fixture-worker@{address}");
+	let container = CertifiedNats::for_cell(node, &settings.namespace).await;
+	let operator_url = container.url("migration");
+	let server_url = container.url("server");
+	let worker_url = container.url("worker");
 	let start = Instant::now();
 	let nats_operator = loop {
 		if let Ok(broker) = Broker::provision(&operator_url, node, &settings).await {
 			break broker;
 		}
 		if start.elapsed() >= Duration::from_secs(10) {
-			let logs = std::process::Command::new("docker")
-				.args(["logs", &name])
-				.output()
-				.unwrap();
-			panic!(
-				"scoped NATS setup failed: {}",
-				String::from_utf8_lossy(&logs.stderr)
-			);
+			panic!("scoped NATS did not provision the activation stream");
 		}
 		tokio::time::sleep(Duration::from_millis(50)).await;
 	};
@@ -2170,7 +2203,7 @@ authorization {{ users: [
 		next,
 		directory,
 		_directory: temp_dir,
-		_container,
+		_container: container,
 		_serial: serial,
 	}
 }
@@ -2184,6 +2217,7 @@ fn initial_environment(
 ) -> InitialEnvironmentFuture {
 	use futures_util::FutureExt;
 	let worker_count = if mode == "server" { 0 } else { 2 };
+	let mode = mode.to_owned();
 	async move {
 		let prepared = prepared_activation.await;
 		let f = &prepared.runtime.federation;
@@ -2192,51 +2226,13 @@ fn initial_environment(
 			"options",
 			&format!("-c application_name={}", prepared.runtime.schema),
 		);
-		let database_url = database.as_str();
-		let directory = prepared.directory.path.as_path();
-
-		let mut settings = settings_for(database_url);
-		let database = reqwest::Url::parse(database_url).unwrap();
-		settings
-			.core
-			.databases
-			.get_mut("default")
-			.unwrap()
-			.options
-			.extend(
-				database
-					.query_pairs()
-					.map(|(key, value)| (key.to_string(), value.to_string())),
-			);
-		settings.deployment.id = f.config.deployment.to_string();
-		settings.deployment.endpoint = f.config.endpoint.clone();
-		settings.deployment.api_token = f.config.api_token.clone();
-		settings.deployment.nats_url = f.config.nats_url.clone();
-		settings.deployment.web_dir = f.config.web_dir.clone();
-		settings.deployment.background_enabled = true;
-		settings.deployment.worker_count = worker_count;
-		settings.dashboard.oidc = f.config.oidc.clone();
-		// A child process must reach the same Keyless fixtures (ADR 0036).
-		settings.keyless_endpoints.permitted_private_origins = f.store.keyless.permitted_origins();
-		settings.deployment.hosted_model_origins = f.store.keyless.hosted_origins();
-		let destination = directory.join(format!("settings-{}", Uuid::new_v4()));
-		std::fs::create_dir_all(&destination).unwrap();
-		std::fs::write(destination.join("base.toml"), process_settings(&settings)).unwrap();
-		let listen = reqwest::Url::parse(&f.config.endpoint)
-			.unwrap()
-			.socket_addrs(|| None)
-			.unwrap();
-		assert_eq!(listen.len(), 1, "fixture must advertise one local listener");
-		vec![
-			// Multi-process fixtures need bounded executors even on high-core hosts.
-			("TOKIO_WORKER_THREADS", "2".into()),
-			(
-				"REINHARDT_SETTINGS_DIR",
-				destination.to_string_lossy().into_owned(),
-			),
-			("REINHARDT_ENV", "container".into()),
-			("AIDASH_LISTEN", listen[0].to_string()),
-		]
+		native_process_environment(
+			f,
+			database.as_str(),
+			&prepared.directory.path,
+			&mode,
+			worker_count,
+		)
 	}
 	.boxed()
 }

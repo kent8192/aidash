@@ -2,26 +2,31 @@ import { createHash, randomUUID } from "node:crypto";
 import { readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { expect, test } from "@playwright/test";
-import { installBearerDashboard } from "./auth-fixture";
+import {
+  deploymentAdministratorToken,
+  installBearerDashboard,
+} from "./auth-fixture";
 import { acceptanceSubject } from "./tenant-fixture";
 import type { ChannelAttachment, NodeRecord } from "../src/generated/models";
 
 // Only a Tenant Administrator adds Nodes, and only a browser Mapping can be one
 // (#484, ADR 0102): neither the Deployment Administrator nor a Bearer subject
 // can, so the live stack has no way to create the second Node yet.
-const administrator = { authorization: "Bearer acceptance-access-token" };
+function administratorHeaders() {
+  return { authorization: `Bearer ${deploymentAdministratorToken()}` };
+}
 
 test("a Deployment Administrator cannot add or list a Tenant's Nodes", async ({
   request,
 }) => {
   const subject = acceptanceSubject();
   const added = await request.post(`/api/tenants/${subject.tenant}/nodes`, {
-    headers: administrator,
+    headers: administratorHeaders(),
     data: { label: `Lab ${randomUUID().slice(0, 8)}` },
   });
   expect(added.status(), await added.text()).toBe(403);
   const listed = await request.get(`/api/tenants/${subject.tenant}/nodes`, {
-    headers: administrator,
+    headers: administratorHeaders(),
   });
   expect(listed.status(), await listed.text()).toBe(403);
   const own = await request.post(`/api/tenants/${subject.tenant}/nodes`, {
@@ -58,7 +63,7 @@ test("an isolated Node retains real attachment bytes until a normal worker purge
   const subject = { authorization: `Bearer ${fixture.subject.token}` };
   const nodes = async (): Promise<NodeRecord[]> => {
     const response = await request.get(managementPath, {
-      headers: administrator,
+      headers: administratorHeaders(),
     });
     expect(response.status()).toBe(200);
     return response.json();
@@ -161,7 +166,7 @@ test("an isolated Node retains real attachment bytes until a normal worker purge
 
   // Existing UI session shell only: all /api calls retain real DA authority.
   // No Subject Mapping, actual OIDC login or additional authority is supplied.
-  await installBearerDashboard(page, "acceptance-access-token");
+  await installBearerDashboard(page, deploymentAdministratorToken());
   await page.addInitScript(() =>
     localStorage.setItem("aidash-locale", "en-US"),
   );
@@ -207,21 +212,6 @@ test("an isolated Node retains real attachment bytes until a normal worker purge
   };
   await openManagement();
   const target = page.locator(`[data-lifecycle-node="${fixture.target}"]`);
-  const mutation = (node: string, action: string) =>
-    page
-      .waitForResponse(
-        (response) =>
-          new URL(response.url()).pathname ===
-            `${tenantPath}/${node}/${action}` &&
-          response.request().method() === "POST",
-      )
-      // Playwright discards a page response's body once the page navigates or
-      // renders again. Read it as soon as the response arrives, before the
-      // caller clicks through to the next view.
-      .then(async (response) => ({
-        response,
-        body: (await response.json()) as NodeRecord,
-      }));
   const administer = async (node: string, action: string, data?: object) => {
     const response = await request.post(`${tenantPath}/${node}/${action}`, {
       headers: tenantAdministrator,
@@ -241,7 +231,7 @@ test("an isolated Node retains real attachment bytes until a normal worker purge
     const refused = await request.post(
       `${tenantPath}/${fixture.target}/${action}`,
       {
-        headers: administrator,
+        headers: administratorHeaders(),
         data:
           action === "deletion" ? { confirmation: fixture.target } : undefined,
       },
@@ -310,14 +300,23 @@ test("an isolated Node retains real attachment bytes until a normal worker purge
   await purgeDialog
     .getByLabel("Type the Node name to confirm")
     .fill(fixture.target);
-  const purging = mutation(fixture.target, "purge");
+  const purging = page.waitForResponse(
+    (response) =>
+      new URL(response.url()).pathname ===
+        `${tenantPath}/${fixture.target}/purge` &&
+      response.request().method() === "POST",
+  );
   await purgeDialog
     .getByRole("button", { name: "Purge Node permanently", exact: true })
     .click();
-  const accepted = await purging;
-  expect(accepted.response.status()).toBe(200);
-  const requested = accepted.body;
+  expect((await purging).status()).toBe(200);
+  // Chromium can discard the POST body. Read the committed deletion before
+  // handing the cycle to the worker.
+  const requested = (await nodes()).find(
+    (node) => node.name === fixture.target,
+  )!;
   expect(requested.state).toBe("deleting");
+  expect(requested.deletion!.purge_step).toBeTruthy();
   expect(requested.deletion!.id).toBe(secondDeletion.deletion!.id);
   expect(requested.deletion!.purge_after).toBe(
     secondDeletion.deletion!.purge_after,

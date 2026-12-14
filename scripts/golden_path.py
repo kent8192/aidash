@@ -28,21 +28,21 @@ import urllib.request
 import uuid
 
 import tool_call_approvals
+from administrator_fixture import administrator_identity, issue_administrator
 from oidc_fixture import IdentityProvider, oidc_environment, tenant_administrator
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-TOKEN = "acceptance-access-token"
 
 
 # Leave room for heavily loaded CI runners to serve authorized reads (#404).
 API_TIMEOUT = 60
 
 
-def api_request(base, path, body=None, token=TOKEN, headers=None, timeout=API_TIMEOUT):
+def api_request(base, path, body=None, token=None, headers=None, timeout=API_TIMEOUT):
     request = urllib.request.Request(
         base + path,
         data=None if body is None else json.dumps(body).encode(),
-        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json", **(headers or {})},
+        headers={"Content-Type": "application/json", **({"Authorization": f"Bearer {token}"} if token else {}), **(headers or {})},
     )
     with urllib.request.urlopen(request, timeout=timeout) as response:
         return json.load(response)
@@ -63,7 +63,7 @@ def host_credential_issuer(manage, env):
     A Deployment Administrator holds no Tenant authority, so the first
     credential of a Tenant comes from the host: the command opens the
     Deployment's database with `env` (the server's own settings) and never goes
-    through HTTP or the shared `api_token`.
+    through HTTP.
     """
     def issue(tenant, subject):
         output = subprocess.run([str(manage), "issue-subject-credential", "--tenant", tenant, "--subject", subject,
@@ -79,7 +79,7 @@ def host_issuer_env(manage, env):
 
 
 def tenant_subject(base, label, subject, issue, agents=(), subject_kind="user", extra_subjects=None,
-                   *, preserve_seeded_subjects=False):
+                   *, administrator_token, preserve_seeded_subjects=False):
     """Create a Tenant whose policy lets its subjects do anything, and issue `subject` a credential.
 
     Only Tenant subjects register definitions and run work (#371). The
@@ -94,9 +94,9 @@ def tenant_subject(base, label, subject, issue, agents=(), subject_kind="user", 
     Fixtures using the Conductor preserve the subjects and their groups and
     roles installed when the Tenant was created.
     """
-    tenant = api_request(base, "/api/tenants", {"label": label})["name"]
+    tenant = api_request(base, "/api/tenants", {"label": label}, token=administrator_token)["name"]
     policy_path = f"/api/authorization/{tenant}"
-    initial = api_request(base, policy_path)["bundle"] if preserve_seeded_subjects else {}
+    initial = api_request(base, policy_path, token=administrator_token)["bundle"] if preserve_seeded_subjects else {}
 
     def replace(subjects, revision):
         bundle = {
@@ -106,13 +106,13 @@ def tenant_subject(base, label, subject, issue, agents=(), subject_kind="user", 
             "policies": [{"id": "fixture-work", "effect": "allow", "subjects": {"any": True},
                           "actions": ["*"], "resources": {"kinds": ["*"]}}],
         }
-        api_request(base, policy_path, {"expected_revision": revision, "bundle": bundle})
+        api_request(base, policy_path, {"expected_revision": revision, "bundle": bundle}, token=administrator_token)
 
     # A non-user subject names its owning Node. Before any credential exists the
     # Deployment Administrator reads it from the deleted-Node view purge uses.
     owner = None
     if subject_kind != "user":
-        owner = next(row for row in api_request(base, f"/api/tenants/{tenant}/nodes?include_deleted=true")
+        owner = next(row for row in api_request(base, f"/api/tenants/{tenant}/nodes?include_deleted=true", token=administrator_token)
                      if row["default"])["name"]
     subjects = {
         **initial.get("subjects", {}),
@@ -124,7 +124,7 @@ def tenant_subject(base, label, subject, issue, agents=(), subject_kind="user", 
     if agents:
         node, address = default_node(base, tenant, token=credential["token"])
         subjects.update({(agent if "/agents/" in agent else f"{address}/agents/{agent}"): {"kind": "agent", "node": node} for agent in agents})
-        replace(subjects, api_request(base, policy_path)["revision"])
+        replace(subjects, api_request(base, policy_path, token=administrator_token)["revision"])
     return tenant, credential
 
 
@@ -282,7 +282,7 @@ def approve_fixture_tool_calls(base, token):
             tool_call_approvals.decide(lambda path, body: api_request(base, path, body, token=token), card, True)
 
 
-def diagnose(base, token, tenant, thread, database):
+def diagnose(base, token, tenant, thread, database, psql):
     """Print a stalled Thread's Runs and human requests from the database, then its Tenant's state through the API."""
     def show(label, value):
         print(f"--- {label}: {json.dumps(value, ensure_ascii=False)}", flush=True)
@@ -425,6 +425,7 @@ class Fixture:
         self.requests = collections.Counter()
         self.lock = threading.Lock()
         self.remote_effect_started = threading.Event()
+        self.release_interrupted_effect = threading.Event()
         self.provider_calls = collections.Counter()
 
     def infer(self, body):
@@ -448,19 +449,27 @@ class Fixture:
             else:
                 text = "Plugin completed: " + json.dumps(next(result for name, result in tools if name == "research_lookup"))
         elif current["identity"]["agent_id"] == "coordinator":
+            children = {child["id"]: child for child in thread["tasks"] if child["parent_id"] == task["id"]}
+            completed = {child["title"] for child in children.values() if child["status"] == "COMPLETED"}
+            delegated = {event["call"]["arguments"]["task_id"] for event in history if event["call"]["name"] == "task_delegate"}
+            # Finish both sibling Runs before starting the tool call that the
+            # Worker crash will interrupt.
+            pending = [
+                result for name, result in tools
+                if name == "task_create" and result["id"] not in delegated
+                and (result["title"] != "Actix" or {"Axum", "Rocket"} <= completed)
+            ]
             if not any(name == "agent_discover" for name, _ in tools):
                 call("agent_discover", {"capability": "web.search", "language": "ja"})
             elif not any(name == "task_create" for name, _ in tools):
                 for framework in ["Axum", "Actix", "Rocket"]:
                     call("task_create", {"title": framework, "description": f"Research {framework} and cite findings", "requirements": {"capability": "web.search", "language": "ja"}})
-            elif not any(name == "task_delegate" for name, _ in tools):
-                for name, result in tools:
-                    if name == "task_create":
-                        call("task_delegate", {"task_id": result["id"], "node_id": self.node_b if result["title"] == "Actix" else self.node_a, "agent": {"id": "researcher", "version": "1.0.0"}})
-            elif any(child["status"] != "COMPLETED" for child in thread["tasks"] if child["parent_id"] == task["id"]):
+            elif pending:
+                for result in pending:
+                    call("task_delegate", {"task_id": result["id"], "node_id": self.node_b if result["title"] == "Actix" else self.node_a, "agent": {"id": "researcher", "version": "1.0.0"}})
+            elif any(child["status"] != "COMPLETED" for child in children.values()):
                 call("task_wait", {"seconds": 2})
             else:
-                children = {child["id"] for child in thread["tasks"] if child["parent_id"] == task["id"]}
                 results = {}
                 for reference in thread["messages"]:
                     message, offset = message_read_state(history, reference["id"])
@@ -471,7 +480,7 @@ class Fixture:
                     if completion and completion["task_id"] in children:
                         results[completion["task_id"]] = message["content"]
                 if not calls:
-                    assert results.keys() == children, "Every child Task must have a readable Completion Message"
+                    assert results.keys() == children.keys(), "Every child Task must have a readable Completion Message"
                     text = "Axum・Actix・Rocketの調査が完了しました。各エージェントの成果物を統合しました。\n\n" + "\n".join(results.values())
         elif current["identity"]["agent_id"] == "aidash.conductor":
             text = "The default Node received the request."
@@ -524,17 +533,6 @@ class Fixture:
                 elif self.path == "/research":
                     key = self.headers.get("Idempotency-Key")
                     assert key, "Tool adapter must propagate an idempotency key"
-                    if body["topic"] == "Actix" and key not in fixture.effects:
-                        # Let the other two results return and persist first, so
-                        # a Worker kill on a shared Node leaves exactly this
-                        # invocation uncertain. The adapter times out after 10 s.
-                        deadline = time.monotonic() + 3
-                        while time.monotonic() < deadline:
-                            with fixture.lock:
-                                if {"Axum", "Rocket"} <= {effect["topic"] for effect in fixture.effects.values()}:
-                                    break
-                            time.sleep(0.1)
-                        time.sleep(1)
                     with fixture.lock:
                         fixture.requests[key] += 1
                         first = key not in fixture.effects
@@ -542,7 +540,7 @@ class Fixture:
                         result = fixture.effects[key]
                     if body["topic"] == "Actix" and first:
                         fixture.remote_effect_started.set()
-                        time.sleep(4)
+                        fixture.release_interrupted_effect.wait()
                 else:
                     result = fixture.infer(body)
                 payload = json.dumps(result).encode()
@@ -558,27 +556,16 @@ class Fixture:
         return Handler
 
 
-def psql(db, query):
-    return subprocess.check_output(["docker", "compose", "exec", "-T", "postgres", "psql", "-U", "aidash", "-d", db, "-tA", "-v", "ON_ERROR_STOP=1", "-c", query], cwd=ROOT, text=True).strip()
+OWNER_LOGIN = "aidash_owner"
+SERVER_LOGIN = "aidash_server"
+WORKER_LOGIN = "aidash_worker"
 
 
-# Compose's init script creates these logins (#262). Migrations run as the owner
-# of every table; servers and workers as the role row-level security binds.
-OWNER_LOGIN = "aidash_owner:aidash-owner-local"
-SERVER_LOGIN = "aidash_server:aidash-server-local"
-
-
-def database_url(login, database):
-    return f"postgres://{login}@127.0.0.1:{os.environ.get('AIDASH_POSTGRES_PORT', '54370')}/{database}"
-
-
-def provision(database):
-    """Create a database as a deployment does: owned by aidash_owner, with the
-    superuser-only extensions and the server role's default privileges."""
+def provision(database, psql):
+    """Create a disposable database with the installed workload roles and extensions."""
     psql("aidash_a", f"CREATE DATABASE {database} OWNER aidash_owner TEMPLATE template0")
-    psql(database, "CREATE EXTENSION pg_jsonschema WITH SCHEMA public; CREATE EXTENSION vector; "
-         "ALTER DEFAULT PRIVILEGES FOR ROLE aidash_owner GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO aidash_server; "
-         "ALTER DEFAULT PRIVILEGES FOR ROLE aidash_owner GRANT USAGE, SELECT ON SEQUENCES TO aidash_server")
+    psql(database, (ROOT / "deploy/postgres/workload-roles.sql").read_text())
+    psql(database, "CREATE EXTENSION pg_jsonschema WITH SCHEMA public; CREATE EXTENSION vector")
     # PGroonga's crash-safe worker starts asynchronously; each psql call is a
     # fresh backend, and a failed start is remembered only by its own backend.
     deadline = time.monotonic() + 30
@@ -598,7 +585,8 @@ class NatsProxy(socketserver.ThreadingTCPServer):
 
     daemon_threads = True
 
-    def __init__(self):
+    def __init__(self, upstream_port):
+        self.upstream_port = upstream_port
         super().__init__(("127.0.0.1", 0), NatsForwarder, bind_and_activate=False)
         self.server_bind()
         self.started = False
@@ -633,7 +621,7 @@ def forward(client, upstream_port):
 
 class NatsForwarder(socketserver.BaseRequestHandler):
     def handle(self):
-        forward(self.request, int(os.environ.get("AIDASH_NATS_PORT", "42270")))
+        forward(self.request, self.server.upstream_port)
 
 
 class KeylessFixtureProxy(socketserver.ThreadingTCPServer):
@@ -688,12 +676,48 @@ def main():
     mode.add_argument("--dashboard", action="store_true", help="Submit the golden path goal through Chromium instead of the API")
     mode.add_argument("--browser-suite", action="store_true", help="Run the browser suite, except @golden-path specs, after the setup alone")
     args = parser.parse_args()
+    from workload_fixture import prepare_services
+
+    run_id = uuid.uuid4().hex[:12]
+    with tempfile.TemporaryDirectory(prefix="aidash-golden-workloads-") as temporary:
+        workload_root = pathlib.Path(temporary).resolve()
+        prepare_services(workload_root, workers=True)
+        environment = {
+            **os.environ, "AIDASH_TEST_PKI": str(workload_root),
+            "AIDASH_POSTGRES_PORT": os.environ.get("AIDASH_POSTGRES_PORT", "0"),
+            "AIDASH_NATS_PORT": os.environ.get("AIDASH_NATS_PORT", "0"),
+            "AIDASH_FIXTURE_DATABASE": "aidash_a",
+        }
+        compose = ["docker", "compose", "-f", str(ROOT / "tests/fixtures/compose.yaml"),
+                   "-p", f"aidash-acceptance-{run_id}"]
+
+        def psql(database, query):
+            return subprocess.check_output(
+                [*compose, "exec", "-T", "postgres", "psql", "-U", "aidash", "-d", database,
+                 "-tA", "-v", "ON_ERROR_STOP=1", "-c", query], cwd=ROOT, env=environment, text=True,
+            ).strip()
+
+        def port(service, internal):
+            addresses = subprocess.check_output([*compose, "port", service, str(internal)],
+                                                cwd=ROOT, env=environment, text=True)
+            return int(addresses.splitlines()[0].rsplit(":", 1)[1])
+
+        try:
+            subprocess.run([*compose, "up", "--build", "-d", "--wait", "postgres", "nats"],
+                           cwd=ROOT, env=environment, check=True)
+            run_acceptance(args, run_id, psql, workload_root, port("postgres", 5432), port("nats", 4222))
+        finally:
+            subprocess.run([*compose, "down", "--volumes"], cwd=ROOT, env=environment, check=False)
+
+
+def run_acceptance(args, run_id, psql, workload_root, database_port, nats_port):
+    from workload_fixture import issuer_environment
+
     revision = runpy.run_path(str(ROOT / "scripts/core-capability-evidence.py"))["revision"]
     source = revision()
     binary_sha256 = hashlib.sha256(pathlib.Path(args.binary).read_bytes()).hexdigest()
     query_helper = pathlib.Path(args.binary).resolve().parent / "manage"
     queries = json.loads(subprocess.check_output([str(query_helper), "diagnostics", "acceptance"], text=True))
-    run_id = uuid.uuid4().hex[:12]
     db_a, db_b = f"aidash_e2e_{run_id}_a", f"aidash_e2e_{run_id}_b"
     node_a, node_b = f"aidash://acceptance-{run_id}-a", f"aidash://acceptance-{run_id}-b"
     port_a = int(os.environ.get("AIDASH_E2E_PORT_A", "18080"))
@@ -712,16 +736,22 @@ def main():
     # journal. Sharing storage would let either worker erase the other's objects
     # as orphans, including attachments retained during Node deletion.
     profiles = {}
+    workloads = {}
     for node in (node_a, node_b):
         directory = pathlib.Path(profile_directory.name) / hashlib.sha256(node.encode()).hexdigest()
         directory.mkdir()
         profile = directory / "profile.json"
         profile.write_text(json.dumps({"admission": True, "storage": str(directory / "storage")}))
         profiles[node] = profile
+        workloads[node] = {
+            OWNER_LOGIN: issuer_environment(workload_root, directory / "migration"),
+            SERVER_LOGIN: issuer_environment(workload_root, directory / "server"),
+            WORKER_LOGIN: {"AIDASH_WORKLOAD_DIR": str(workload_root / "worker")},
+        }
     # Each Node uses a disposable PostgreSQL Provider Credential Store.
     # The private OIDC issuer lets this script log in as a Tenant Administrator:
     # Node Registrations and Peer Mappings need a browser Mapping, which neither
-    # the shared api_token nor a Subject Credential can stand in for (#484).
+    # a Deployment Administrator token nor a Subject Credential can stand in for (#484).
     issuer = IdentityProvider(pathlib.Path(profile_directory.name))
     issuer.__enter__()
     # A session outlives the whole run, however long the browser phase takes.
@@ -769,9 +799,11 @@ def main():
                                 *(f"http://127.0.0.1:{socket_.getsockname()[1]}" for socket_ in scoped_proxy_sockets),
                                 *(f"http://127.0.0.1:{port}" for port in browser_provider_ports)])
     stream_events = []
-    nats_proxy = NatsProxy()
+    nats_proxy = NatsProxy(nats_port)
     # Each Node's Tenant subject credential, by base URL.
     tokens = {}
+    administrator_tokens = {}
+    framework_keys = {}
 
     approval_stop = threading.Event()
     local_approvals = threading.Event()
@@ -823,7 +855,9 @@ def main():
     key_directories = {}
 
     def node_env(node, database, port, login, keyed=True):
-        env = {**os.environ, "DATABASE_URL": database_url(login, database), "NATS_URL": f"nats://127.0.0.1:{nats_proxy.server_address[1]}", "AIDASH_DEPLOYMENT_ID": node, "AIDASH_ENDPOINT": f"http://127.0.0.1:{port}", "AIDASH_LISTEN": f"127.0.0.1:{port}", "AIDASH_API_TOKEN": TOKEN, "AIDASH_WEB_DIR": str(ROOT / "web/dist"), "AIDASH_KEYLESS_PRIVATE_ORIGINS": keyless_origins}
+        env = {**os.environ, **workloads[node][login],
+               "DATABASE_URL": f"postgres://{login}@127.0.0.1:{database_port}/{database}?sslmode=verify-full",
+               "NATS_URL": f"tls://127.0.0.1:{nats_proxy.server_address[1]}", "AIDASH_DEPLOYMENT_ID": node, "AIDASH_ENDPOINT": f"http://127.0.0.1:{port}", "AIDASH_LISTEN": f"127.0.0.1:{port}", "REINHARDT_SECRET_KEY": framework_keys.setdefault(node, secrets.token_hex(32)), "AIDASH_WEB_DIR": str(ROOT / "web/dist"), "AIDASH_KEYLESS_PRIVATE_ORIGINS": keyless_origins}
         # Browser fixtures create audit/history pages in bursts alongside UI polling.
         env["AIDASH_API_RATE_BURST"] = os.environ.get("AIDASH_API_RATE_BURST", "1000")
         env["AIDASH_CAPABILITY_PROFILE"] = str(profiles[node])
@@ -848,13 +882,14 @@ def main():
     def administrator(base, tenant, subject):
         """A Tenant Administrator session: `subject` of `tenant` on the Node at `base`, through a browser Mapping."""
         port = int(base.rsplit(":", 1)[1])
-        return tenant_administrator(base, f"https://127.0.0.1:{port}", issuer, TOKEN, tenant, subject)
+        return tenant_administrator(base, f"https://127.0.0.1:{port}", issuer, administrator_tokens[base], tenant, subject)
 
     def browser(grep_args):
         for proxy in browser_provider_proxies:
             proxy.start()
         browser_report = logs / "browser-report.json"
         browser_env = {**os.environ, "PLAYWRIGHT_JSON_OUTPUT_FILE": str(browser_report), "AIDASH_E2E_URL": base_a, "AIDASH_E2E_REMOTE_URL": base_b, "AIDASH_E2E_KEYLESS_PORTS": ",".join(map(str, browser_provider_ports)), "AIDASH_E2E_KEYLESS_UPSTREAMS": keyless_upstreams.name, "AIDASH_E2E_TOKEN": tokens[base_a], "AIDASH_E2E_TENANT": tenant_a, "AIDASH_E2E_SUBJECT": "alice", **host_issuer_env(pathlib.Path(args.binary).resolve().parent / "manage", node_env(node_a, db_a, port_a, SERVER_LOGIN))}
+        browser_env["AIDASH_E2E_DEPLOYMENT_ADMINISTRATOR_TOKEN"] = administrator_tokens[base_a]
         lifecycle_stop = threading.Event()
         lifecycle_errors = []
         lifecycle_thread = None
@@ -867,6 +902,7 @@ def main():
             # (ADR 0102): a Tenant Administrator acts through its browser Mapping.
             lifecycle_tenant, lifecycle_subject = tenant_subject(
                 base_a, f"Node lifecycle {run_id}", "lifecycle-member", issue_a,
+                administrator_token=administrator_tokens[base_a],
                 extra_subjects={"lifecycle-administrator": {"kind": "user", "node": None}},
                 preserve_seeded_subjects=True)
             lifecycle_administrator = administrator(base_a, lifecycle_tenant, "lifecycle-administrator")
@@ -895,7 +931,7 @@ def main():
                     requested = json.loads(request_path.read_text())
                     assert requested["tenant"] == lifecycle_tenant and requested["node"] == target, "Wrong lifecycle target"
                     path = f"/api/tenants/{lifecycle_tenant}/nodes?include_deleted=true&offset=0&limit=25"
-                    row = next(row for row in api_request(base_a, path, timeout=5) if row["name"] == target)
+                    row = next(row for row in api_request(base_a, path, token=administrator_tokens[base_a], timeout=5) if row["name"] == target)
                     # A browser signal is not a receipt: reread the committed exact
                     # deletion cycle from the actual owning database before launch.
                     assert row["state"] == "deleting" and row["deletion"]["purge_step"] is not None, "Purge request not committed"
@@ -912,7 +948,7 @@ def main():
                     while not lifecycle_stop.is_set() and time.monotonic() < deadline:
                         if child.poll() is not None:
                             raise RuntimeError("Owned lifecycle worker exited before purge")
-                        row = next(row for row in api_request(base_a, path, timeout=5) if row["name"] == target)
+                        row = next(row for row in api_request(base_a, path, token=administrator_tokens[base_a], timeout=5) if row["name"] == target)
                         if row["state"] == "purged":
                             assert row["retained_storage_bytes"] == 0 and row["deletion"]["purged_at"], "Incomplete purge projection"
                             evidence.update({"state": "purged", "retained_storage_bytes": 0, "purged_at": row["deletion"]["purged_at"]})
@@ -959,7 +995,8 @@ def main():
         return json.loads(browser_report.read_text())["stats"]["expected"]
 
     def launch(node, database, port, mode):
-        env = node_env(node, database, port, SERVER_LOGIN)
+        login = WORKER_LOGIN if mode == "worker" else SERVER_LOGIN
+        env = node_env(node, database, port, login)
         log = open(logs / f"{database}-{mode}-{len(children)}.log", "w")
         files.append(log)
         child = subprocess.Popen([args.binary, mode], cwd=ROOT, env=env, stdout=log, stderr=log)
@@ -982,8 +1019,8 @@ def main():
     try:
         # Create isolated databases; application schema belongs to the native
         # history, which only the owner applies before the servers start.
-        provision(db_a)
-        provision(db_b)
+        provision(db_a, psql)
+        provision(db_b, psql)
         for node, database, port in [(node_a, db_a, port_a), (node_b, db_b, port_b)]:
             # Work from a Node of another Deployment runs under the strictest
             # Data Protection Level, which no Tenant Keyless endpoint meets
@@ -998,10 +1035,14 @@ def main():
         wait_for(lambda: api_request(base_a, "/health"), label="Node A")
         wait_for(lambda: api_request(base_b, "/health"), label="Node B")
         manage = pathlib.Path(args.binary).resolve().parent / "manage"
+        for base, node, database, port in [(base_a, node_a, db_a, port_a), (base_b, node_b, db_b, port_b)]:
+            environment = node_env(node, database, port, SERVER_LOGIN)
+            identity = administrator_identity(lambda sql, database=database: psql(database, sql), environment["AIDASH_OIDC_ISSUER"])
+            administrator_tokens[base] = issue_administrator(manage, identity, environment, ROOT)
         issue_a = host_credential_issuer(manage, node_env(node_a, db_a, port_a, SERVER_LOGIN))
         issue_b = host_credential_issuer(manage, node_env(node_b, db_b, port_b, SERVER_LOGIN))
-        tenant_a, subject_a = tenant_subject(base_a, "golden-research", "alice", issue_a)
-        tenant_b, subject_b = tenant_subject(base_b, "golden-plugins", "bob", issue_b)
+        tenant_a, subject_a = tenant_subject(base_a, "golden-research", "alice", issue_a, administrator_token=administrator_tokens[base_a])
+        tenant_b, subject_b = tenant_subject(base_b, "golden-plugins", "bob", issue_b, administrator_token=administrator_tokens[base_b])
         tokens.update({base_a: subject_a["token"], base_b: subject_b["token"]})
         tenants = {base_a: tenant_a, base_b: tenant_b}
         _, address_a = default_node(base_a, tenant_a, tokens[base_a])
@@ -1058,13 +1099,10 @@ def main():
         else:
             created = start_agent(base_a, "Rustフレームワークの競合調査", "Rust製Webフレームワークについて競合調査して", "coordinator")
         thread = created["id"]
-        # Reaching Actix takes the coordinator's delegation and the Axum
-        # researcher's whole Run first, each step authorized for a Tenant
-        # subject, and the two researchers share a Working Area, so they run
-        # one after the other. Like scoped recovery (#321), this waits for
-        # progress, not a latency bound.
+        # The coordinator waits for both sibling Runs before delegating Actix.
+        # Like scoped recovery (#321), this waits for progress, not a latency bound.
         if not fixture.remote_effect_started.wait(300):
-            diagnose(base_a, tokens[base_a], tenant_a, thread, db_a)
+            diagnose(base_a, tokens[base_a], tenant_a, thread, db_a, psql)
             raise AssertionError("The Actix research tool was never invoked")
 
         def actix_run():
@@ -1073,7 +1111,10 @@ def main():
 
         worker_a.kill()
         worker_a.wait(timeout=10)
+        fixture.release_interrupted_effect.set()
         print("Killed Node A worker after the Actix tool effect, before result persistence", flush=True)
+        tasks = api_request(base_a, f"/api/threads/{thread}", token=tokens[base_a])["tasks"]
+        assert {"Axum", "Rocket"} <= {task["title"] for task in tasks if task["status"] == "COMPLETED"}
         worker_a = launch(node_a, db_a, port_a, "worker")
         before = wait_for(actix_run, label="Actix research run")
         reconciled_key = reconcile_uncertain_http(base_a, before["id"], lambda: dict(fixture.effects), tokens[base_a])
@@ -1086,10 +1127,11 @@ def main():
                 return False
             return snapshot if len(snapshot["tasks"]) == 4 and all(t["status"] == "COMPLETED" for t in snapshot["tasks"]) else False
 
-        # The rest of the research, Actix's recovery, Rocket's whole Run and the
-        # coordinator's synthesis, is twenty-odd authorized steps; on a CI runner
-        # each takes 10-20 s (#404).
-        snapshot = wait_for(complete, timeout=600, label="all four tasks and Completion Messages")
+        try:
+            snapshot = wait_for(complete, timeout=600, label="all four tasks and Completion Messages")
+        except AssertionError:
+            diagnose(base_a, tokens[base_a], tenant_a, thread, db_a, psql)
+            raise
         recovered = wait_for(lambda: completed_run(base_a, before["id"], tokens[base_a]), label="same durable research run")
         assert recovered["id"] == before["id"]
         assert any(e["kind"] == "execution.recovered" and e["data"].get("run_id") == recovered["id"] for e in api_request(base_a, "/api/events", token=tokens[base_a])["events"])
@@ -1137,7 +1179,7 @@ def main():
                         lambda: launch(node_b, db_b, port_b, "worker"),
                         lambda: {"admissions": int(psql(db_b, queries["remote_admissions"])),
                                  "bindings": int(psql(db_a, queries["remote_bindings"]))},
-                        scoped_proxy_sockets, issue_a, issue_b, administrator)
+                        scoped_proxy_sockets, issue_a, issue_b, administrator, administrator_tokens)
         report = {"node_a": base_a, "node_b": base_b, "node_ids": [node_a, node_b], "thread_id": thread, "tasks": len(snapshot["tasks"]), "completion_messages": len(completion_messages(snapshot)), "external_effects": len(fixture.effects), "tool_requests": dict(fixture.requests), "provider_calls": dict(fixture.provider_calls), "recovered_run_id": recovered["id"], "sse_events": len(stream_events), "database_a": db_a, "database_b": db_b, "goal_entry": "dashboard" if args.dashboard else "api", "nats_outage_startup_and_recovery": "passed", "events_queued_during_outage": pending_events, "additional_plugins": plugin_runs}
         report.update(source=source, binary_sha256=binary_sha256, scoped_remote_execution=scoped)
         local_approvals.set()
@@ -1154,6 +1196,7 @@ def main():
                 time.sleep(1)
     finally:
         approval_stop.set()
+        fixture.release_interrupted_effect.set()
         for child in children:
             if child.poll() is None:
                 child.send_signal(signal.SIGTERM)

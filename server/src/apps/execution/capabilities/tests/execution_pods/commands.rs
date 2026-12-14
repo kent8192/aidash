@@ -11,6 +11,87 @@ fn shell_input(command: &str) -> Value {
 
 #[rstest::rstest]
 #[tokio::test]
+async fn a_rolling_update_pins_the_local_shell_only_with_catalog_approval(#[future] pod: Pod) {
+	use aidash_domain::registry::rules::digest;
+	use common::{expect, get};
+
+	let p = pod.await;
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let shell =
+		p.f.registry
+			.get(&tenant, "aidash.shell", "1.1.0")
+			.await
+			.unwrap();
+	let mut other = shell.clone();
+	other
+		.description
+		.insert("en".into(), "Shell from another Pod".into());
+	common::store_other_build_declaration(&p.f.store, &other).await;
+
+	let approval = async |enabled: bool, revision: i64| {
+		expect(
+			p.post(
+				"/api/authorization/acme/catalog",
+				json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"scope":"node",
+				"entry":{"id":shell.id,"version":shell.version},
+				"enabled":enabled,"expected_revision":revision,"carry_over":false}),
+			)
+			.await,
+			200,
+		);
+	};
+	let path = "/api/registry/aidash.shell/1.1.0";
+	let list_shell = async || {
+		let tools = expect(get(&p.app, &p.token, "/api/registry?kind=tool").await, 200);
+		tools
+			.as_array()
+			.unwrap()
+			.iter()
+			.filter(|entry| entry["id"] == shell.id && entry["version"] == shell.version)
+			.cloned()
+			.collect::<Vec<_>>()
+	};
+
+	// The fixture Agent binds the shell bundle. Its approval cannot replace
+	// the approval for the shell operation itself.
+	approval(false, 1).await;
+	expect(get(&p.app, &p.token, path).await, 403);
+	assert!(list_shell().await.is_empty());
+	expect(
+		p.post(
+			&format!("/api/tasks/{}/delegate", p.task),
+			json!({"node_id":p.f.config.deployment,"agent":{"id":"research","version":"1.1.0"}}),
+		)
+		.await,
+		403,
+	);
+	assert!(p.f.store.runs(&TEST_FIXTURE).await.unwrap().is_empty());
+
+	approval(true, 2).await;
+	let single = expect(get(&p.app, &p.token, path).await, 200);
+	assert_eq!(single, json!(shell));
+	assert_eq!(list_shell().await, [single]);
+	let run = p.admit().await;
+	let snapshot = run.context.binding_snapshot.unwrap();
+	let pinned = snapshot
+		.definitions
+		.iter()
+		.find(|entry| entry.identity.id == shell.id)
+		.unwrap();
+	assert_eq!(pinned.definition, shell);
+	assert_eq!(pinned.digest, digest(&json!(shell)));
+	assert_eq!(
+		p.f.registry
+			.get(&tenant, &shell.id, &shell.version)
+			.await
+			.unwrap(),
+		other
+	);
+	p.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn a_command_ensures_the_pod_and_records_what_the_runner_ran(#[future] pod: Pod) {
 	// Arrange
 	let p = pod.await;
@@ -60,10 +141,8 @@ async fn a_command_ensures_the_pod_and_records_what_the_runner_ran(#[future] pod
 		.calls_to(format!("/v3/tasks/{}/commands/submit", run.task_id))
 		.first()
 		.unwrap();
-	assert_eq!(
-		call.headers.get("authorization").map(String::as_str),
-		Some("Bearer aidash-command-cleanup-fixture")
-	);
+	assert!(!call.headers.contains_key("authorization"));
+	assert!(!p.runner_fixture.peers().is_empty());
 	// The persisted row holds the Runner's acknowledgement, not the credential.
 	let (state, result) = p.operation(&operation).await;
 	assert_eq!(state, "completed");
@@ -373,6 +452,74 @@ async fn a_full_queue_retains_the_first_refusal_until_the_same_operation_runs(#[
 	p.close().await;
 }
 
+/// ADR 0181: a released placement cannot settle a pending dispatch by retrying it.
+#[rstest::rstest]
+#[case::submitted(false)]
+#[case::cancelling(true)]
+#[tokio::test]
+async fn losing_a_pod_settles_the_pending_dispatch_without_resubmission(
+	#[case] cancel: bool,
+	#[future] pod: Pod,
+) {
+	use reinhardt::query::{
+		Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	};
+
+	let p = pod.await;
+	let run = p.admit().await;
+	p.runner.lock().submit_error = Some(refusal(429, "queue_full"));
+	let worker = CapabilityWorker::start(&p);
+	let (status, admitted) = p.shell(run.id, shell_input("echo queued")).await;
+	assert_eq!(status, 200, "{admitted}");
+	let operation = &admitted["operation_id"];
+	tokio::time::timeout(Duration::from_secs(20), async {
+		while p.operation(operation).await.1["admission_wait_since"].is_null() {
+			tokio::time::sleep(Duration::from_millis(50)).await;
+		}
+	})
+	.await
+	.expect("the Runner refused the queued dispatch");
+	worker.stop().await;
+	if cancel {
+		let (status, body) = p
+			.post(
+				&format!("/api/executions/{}/shell/cancel", run.id),
+				json!({"operation_id": operation}),
+			)
+			.await;
+		assert_eq!(status, 200, "{body}");
+	}
+	let (state, pending) = p.operation(operation).await;
+	assert_eq!(state, if cancel { "cancelling" } else { "submitted" });
+	assert_eq!(pending["runner_acknowledged"], true);
+	assert_eq!(pending["dispatch_pending"], true);
+	let submits = p.runner.calls("/v2/commands/submit");
+
+	// Simulate a released placement between two complete worker passes.
+	let deletion = Query::delete()
+		.from_table("execution_task_pods")
+		.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
+		.to_string(PostgresQueryBuilder);
+	let deleted = sqlx::query(&deletion)
+		.execute(p.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(deleted.rows_affected(), 1);
+	let worker = CapabilityWorker::start(&p);
+	let result = p.operation_until(operation, "uncertain").await;
+	assert_eq!(result["error"]["code"], "EXECUTION_UNVERIFIED");
+	assert_eq!(result["execution_fence"], pending["execution_fence"]);
+	assert_eq!(result["termination_confirmed"], false);
+	assert_eq!(result["effects_may_have_occurred"], true);
+	assert!(result.get("dispatch_pending").is_none());
+	assert!(result.get("pod_admission_pending").is_none());
+	let polled = p.poll(run.id, operation).await;
+	assert_eq!(polled["status"], "uncertain");
+	worker.stop().await;
+	assert_eq!(p.runner.calls("/v2/commands/submit"), submits);
+	p.close().await;
+}
+
 /// #766: a cancel that arrives while the submit's reply is lost. The Runner
 /// does not hold the command, so the server asks it to refuse the id. Once
 /// refused the command never ran; without an answer nothing is proven.
@@ -637,7 +784,7 @@ async fn a_conducted_skill_author_can_load_and_read_the_bound_package_with_a_nar
 				.history
 				.iter()
 				.find_map(|entry| match &entry.event {
-					ContextEvent::Tool { call, result } if call.name == name => {
+					ContextEvent::Tool { call, result, .. } if call.name == name => {
 						Some(result.clone())
 					}
 					_ => None,
@@ -825,7 +972,7 @@ async fn document_create_and_document_read_complete_through_async_pod_operation_
 					.history
 					.iter()
 					.find_map(|entry| match &entry.event {
-						ContextEvent::Tool { call, result } if call.name == name => {
+						ContextEvent::Tool { call, result, .. } if call.name == name => {
 							Some(result.clone())
 						}
 						_ => None,
@@ -995,7 +1142,7 @@ async fn a_bound_working_agent_executes_quick_validate_via_shell_and_preserves_s
 					.history
 					.iter()
 					.find_map(|entry| match &entry.event {
-						ContextEvent::Tool { call, result } if call.name == name => {
+						ContextEvent::Tool { call, result, .. } if call.name == name => {
 							Some(result.clone())
 						}
 						_ => None,

@@ -39,7 +39,6 @@ secret_key = "demo-data-fixture-secret-key-not-for-production-at-least-50-bytes"
 [deployment]
 id = {DEPLOYMENT:?}
 endpoint = "http://127.0.0.1:8080"
-api_token = "demo-data-fixture-token-at-least-16"
 [demo_data]
 enabled = {enabled}
 "#

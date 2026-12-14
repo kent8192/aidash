@@ -38,6 +38,11 @@ pub struct Registry {
 	tenant_secrets: bool,
 }
 impl Registry {
+	pub(crate) fn with_pool(mut self, pool: Pool) -> Self {
+		self.pool = pool;
+		self
+	}
+
 	/// Share the Store's permitted origins, which tests extend after startup.
 	pub fn with_keyless_origins(
 		mut self,
@@ -437,6 +442,11 @@ impl DefinitionWriter for CarryingSeed<'_> {
 		}
 		Ok(inserted)
 	}
+	async fn replace_system_definition(&mut self, entry: &Entry) -> aidash_application::Result<()> {
+		sql::SqlScope(self.tx)
+			.replace_system_definition(entry)
+			.await
+	}
 }
 
 pub(crate) struct OrmScope<'a, E: OrmExecutor> {
@@ -492,6 +502,11 @@ impl<E: OrmExecutor> DefinitionWriter for OrmScope<'_, E> {
 	async fn insert_definition(&mut self, entry: &Entry) -> aidash_application::Result<bool> {
 		marketplace_recalls::check_acquisition(self.db, self.tenant.as_str(), entry).await?;
 		records::insert_definition(self.db, self.tenant, entry)
+			.await
+			.map_err(Into::into)
+	}
+	async fn replace_system_definition(&mut self, entry: &Entry) -> aidash_application::Result<()> {
+		records::replace_definition(self.db, self.tenant, entry)
 			.await
 			.map_err(Into::into)
 	}
@@ -587,6 +602,11 @@ impl DefinitionWriter for NativeScope<'_> {
 	async fn insert_definition(&mut self, entry: &Entry) -> aidash_application::Result<bool> {
 		marketplace_recalls::check_acquisition_native(self.0, entry).await?;
 		transaction_records::insert_definition(self.0, entry)
+			.await
+			.map_err(Into::into)
+	}
+	async fn replace_system_definition(&mut self, entry: &Entry) -> aidash_application::Result<()> {
+		transaction_records::replace_definition(self.0, entry)
 			.await
 			.map_err(Into::into)
 	}
@@ -746,3 +766,7 @@ async fn private_documents<E: OrmExecutor>(
 }
 
 pub mod marketplace_recalls;
+
+#[cfg(test)]
+#[path = "repositories/system_declarations_tests.rs"]
+mod system_declarations_tests;

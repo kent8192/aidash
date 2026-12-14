@@ -13,7 +13,6 @@ use aidash_application::{
 	ports::{ModelProvider, execution::*},
 };
 use aidash_domain::{
-	media::ModelMedia,
 	model::ModelConfig,
 	provider::{
 		ContentPart, ModelRequest, ModelResponse, ToolCall,
@@ -773,6 +772,51 @@ impl ExecutionHome for NativeHome {
 			.map_err(Into::into)
 	}
 
+	async fn node_handoff_origin(&self) -> Result<Option<NodeHandoffOrigin>> {
+		use aidash_application::ports::authorization::peer::PeerAdmissionRecords;
+		use aidash_domain::federation::execution::Description;
+
+		if self.0.local() {
+			return Ok(None);
+		}
+		let f = &self.0.federation;
+		let run = &self.0.run;
+		let Some(record) = crate::bootstrap::peer_admission_records(&f.store)
+			.record(run.id)
+			.await?
+		else {
+			return Ok(None);
+		};
+		let description: Description = serde_json::from_value(record.description.clone())?;
+		if !record.matches_run(run, &description) {
+			return Err(aidash_application::Error::Forbidden);
+		}
+		let Some(handoff) = description.node_handoff else {
+			return Ok(None);
+		};
+		// Identical Tenant names on different Deployments confer no trust.
+		let sibling =
+			f.tenant_of_node_address(&record.source_node)
+				.await?
+				.as_deref() == Some(record.tenant.as_str());
+		Ok(Some(if sibling {
+			NodeHandoffOrigin::SameTenant
+		} else {
+			NodeHandoffOrigin::OtherTenant { goal: handoff.goal }
+		}))
+	}
+
+	async fn pending_playbook_omissions(&self) -> Result<Vec<String>> {
+		let authority = self
+			.0
+			.authority
+			.as_ref()
+			.ok_or(aidash_application::Error::Forbidden)?;
+		Ok(authority
+			.pending_playbook_omissions(self.0.run.thread_id)
+			.await?)
+	}
+
 	async fn task(&self) -> Result<Task> {
 		let mut task = Home::task(&self.0).await?;
 		if self.0.run.agent_id == aidash_domain::tool::conductor::ID && self.0.local() {
@@ -785,8 +829,10 @@ impl ExecutionHome for NativeHome {
 			if !context.references.is_empty() {
 				task.requirements["referenced_threads"] = serde_json::to_value(context.references)?;
 			}
-			if let Some(choice) = context.saved_topology {
-				task.requirements["saved_topology"] = choice;
+			// A chosen Playbook reaches the Conductor as reference material,
+			// apart from the requester's instructions (contract section 3).
+			if let Some(envelopes) = context.playbook_envelopes {
+				task.requirements["playbooks"] = envelopes;
 			}
 		}
 		Ok(task)
@@ -1078,9 +1124,9 @@ impl ExecutionAuthority for Authority<'_> {
 			.await
 			.map_err(Into::into)
 	}
-	async fn model_media(&self, selections: &[ModelMedia]) -> Result<Vec<ContentPart>> {
+	async fn model_media(&self, request: MediaRequest<'_>) -> Result<Vec<ContentPart>> {
 		self.guard
-			.model_media(&self.federation.store, selections)
+			.model_media(&self.federation.store, request)
 			.await
 			.map_err(Into::into)
 	}
@@ -1551,6 +1597,9 @@ impl ExecutionEnvironment for Environment<'_> {
 		super::goal_evidence::collect(
 			&self.federation.store,
 			&self.run_store.scope,
+			self.authority
+				.as_ref()
+				.map(|authority| authority.guard.authority()),
 			run,
 			goal,
 			attachments,
@@ -2210,6 +2259,32 @@ impl aidash_application::ports::bindings::BindingResolver for Environment<'_> {
 						&& binding.alias.as_deref() == Some(name.as_str())
 				})
 			});
+		}
+		// A Node executor acts as a recipient only for results in its own
+		// authenticated admission. The Home checks the Task and route on use.
+		if !run.is_local(self.federation.store.deployment.as_str()) {
+			use aidash_application::ports::authorization::peer::PeerAdmissionRecords;
+			if let Some(record) = crate::bootstrap::peer_admission_records(&self.federation.store)
+				.record(run.id)
+				.await?
+			{
+				let desc: aidash_domain::federation::execution::Description =
+					serde_json::from_value(record.description.clone())?;
+				if record.matches_run(&run.metadata(), &desc)
+					&& desc
+						.node_handoff
+						.is_some_and(|route| !route.delivery_refs.is_empty())
+				{
+					for name in ["queue_delivery_read", "queue_delivery_decide"] {
+						if tools.contains_key(name) {
+							return Err(aidash_application::Error::Conflict(format!(
+								"Delivery tool alias is already bound: {name}"
+							)));
+						}
+						tools.insert(name.to_owned(), providers.coordination_tool(run, name)?);
+					}
+				}
+			}
 		}
 		// Last, so the coordination and journal tools added above are filtered too.
 		self.authority
