@@ -4,7 +4,8 @@
 //! like `classification/comparison.rs`: Community's unit tests run it on
 //! Community's migrations, and the Enterprise build's tests run it on theirs.
 use aidash_server::database::classification::{Classification, Table};
-use aidash_server::database::policy::{disable, enable};
+#[path = "template.rs"]
+mod template;
 use regex::Regex;
 use reinhardt::db::migrations::{FilesystemSource, Migration, MigrationSource, Operation};
 use std::collections::BTreeSet;
@@ -68,10 +69,7 @@ pub fn assert_policy_migrations_run_the_rendered_template(
 			policies += 1;
 			let tables = tables.iter().map(String::as_str).collect::<Vec<_>>();
 			let label = format!("{}.{}", migration.app_label, migration.name);
-			let forward = enable(&tables);
-			let backward = disable(&tables);
-			assert_eq!(sql, forward, "{label}");
-			assert_eq!(reverse_sql, Some(backward.as_str()), "{label} reversed");
+			template::assert_template(&label, &tables, sql, reverse_sql);
 			for table in tables {
 				if !covered.insert(table.to_owned()) {
 					// This migration drops and recreates these undeployed object
