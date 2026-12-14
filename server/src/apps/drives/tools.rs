@@ -85,7 +85,7 @@ async fn read(store: &Store, access: &mut Access, run: &Run, input: Value) -> Re
 	};
 	let prefix = input.snapshot_prefix.unwrap_or(false);
 	let pin = prefix || input.pin_snapshot.unwrap_or(false);
-	let node = NodeName::parse(&location.node)?;
+	let node = store.deployment.parse_tool_node(&location.node)?;
 	let (mut drive, grant) = db::drive(access, &node, false).await?;
 	let version = if pin {
 		// Pinning contends with retention. Release that lock before loading a
@@ -106,7 +106,8 @@ async fn read(store: &Store, access: &mut Access, run: &Run, input: Value) -> Re
 			.0
 	};
 	if prefix {
-		return super::dependencies::prefix(access, run, &drive, &grant, &location, version).await;
+		return super::dependencies::prefix(access, run, &drive, &grant, &location.path, version)
+			.await;
 	}
 	let path = aidash_domain::drive::path(&location.path)?;
 	let Some(entry) = db::find_file(access, &drive, &grant, path, Some(version)).await? else {
@@ -154,7 +155,7 @@ async fn read(store: &Store, access: &mut Access, run: &Run, input: Value) -> Re
 				input.visual.unwrap_or_default(),
 				model.require_media_types(["image/png"]).is_err(),
 			)?;
-			page_image(store, access, &grant, &entry, &location, &target).await
+			page_image(store, access, &grant, &entry, &node, &target).await
 		}
 		Representation::Metadata => Ok(serde_json::to_value(entry.file)?),
 		Representation::Text => {
@@ -264,7 +265,7 @@ async fn page_image(
 	access: &mut Access,
 	grant: &db::Grant,
 	entry: &db::Entry,
-	location: &aidash_domain::drive::FileLocation,
+	node: &NodeName,
 	target: &aidash_domain::capabilities::extraction::PageTarget,
 ) -> Result<Value> {
 	use crate::apps::execution::capabilities::services::extraction;
@@ -281,7 +282,7 @@ async fn page_image(
 			aidash_domain::media::PageImageSelection {
 				page_image,
 				page: target.page,
-				source_path: format!("Drive {}:{}", location.node, entry.file.path),
+				source_path: format!("Drive {node}:{}", entry.file.path),
 				visual: (target.visual != Default::default()).then(|| target.visual.clone()),
 				source_digest: entry.file.digest.clone(),
 				drive_entry: Some(entry.id),

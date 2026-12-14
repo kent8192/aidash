@@ -82,6 +82,10 @@ pub(crate) fn run_model(run: &aidash_domain::Run) -> Result<aidash_domain::model
 }
 #[async_trait]
 impl ToolOperations for Operations {
+	fn deployment(&self) -> aidash_domain::nodes::DeploymentId {
+		self.0.store.deployment.clone()
+	}
+
 	async fn journal_query(
 		&self,
 		code: &str,
