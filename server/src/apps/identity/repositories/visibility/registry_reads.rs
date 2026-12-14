@@ -13,7 +13,7 @@ use aidash_domain::{
 	registry::{EntityRef, Entry},
 };
 use async_trait::async_trait;
-use reinhardt::query::{Expr, QueryStatementBuilder as _, SimpleExpr};
+use reinhardt::query::{Expr, ExprTrait as _, QueryStatementBuilder as _, SimpleExpr};
 use serde_json::Value;
 use uuid::Uuid;
 #[async_trait]
@@ -98,6 +98,11 @@ impl RegistryReadScope for Reads<'_> {
 							"(run_id = ?)".to_owned(),
 							vec![Expr::value(query_bind_1.to_owned()).into()],
 						))
+						.and_where(
+							Expr::col("run_only")
+								.eq(false)
+								.or(Expr::value(self.access.checks_own_discovery(run))),
+						)
 						.order_by_expr(
 							reinhardt::query::SimpleExpr::from(reinhardt::query::Expr::col(
 								reinhardt::query::Alias::new("node_id"),
@@ -191,9 +196,11 @@ impl RegistryReadScope for NativeReads<'_> {
 			.map_err(Into::into)
 	}
 	async fn dependencies(&mut self, run: Uuid) -> Result<Vec<RegistryJournalRow>> {
+		let include_run_only = self.access.checks_own_discovery(run);
 		crate::apps::identity::models::AuthorizationRunRemoteRead::for_run(
 			self.access.tx.as_mut(),
 			run,
+			include_run_only,
 		)
 		.await
 		.map_err(Into::into)

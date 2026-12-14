@@ -11,7 +11,6 @@ pub struct Config {
 	pub endpoint: String,
 	pub database_url: String,
 	pub nats_url: String,
-	pub api_token: String,
 	pub web_dir: String,
 	pub lease_seconds: i32,
 	pub tenancy: aidash_domain::identity::tenancy::TenancyRules,
@@ -205,7 +204,6 @@ impl Config {
 			endpoint: node.endpoint.clone(),
 			database_url: database.to_url(),
 			nats_url: node.nats_url.clone(),
-			api_token: node.api_token.clone(),
 			web_dir: web_dir.to_string_lossy().into_owned(),
 			lease_seconds: node.lease_seconds,
 			tenancy: settings.tenancy.rules(settings.deployment.offering),
@@ -261,8 +259,6 @@ pub fn secret(name: &str) -> Result<String> {
 	env::var(name)
 		.map_err(|_| Error::Invalid(format!("credential reference {name} is not configured")))
 }
-
-pub(crate) use aidash_domain::configuration::same_secret;
 
 pub use crate::apps::federation::peer::serializers::identity::{
 	DeploymentIdentity, DeploymentKeyIdentity,

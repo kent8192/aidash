@@ -55,6 +55,7 @@ fn model() -> ModelConfig {
 		reasoning_effort: None,
 		context_window: 128000,
 		provider_max_output_tokens: 8192,
+		max_images_per_request: None,
 		modalities: vec!["text".into(), "image".into(), "audio".into()],
 		media_routes: vec![routes(vec!["image/png".into(), "mp3".into()])],
 		provider_route: None,
@@ -127,6 +128,17 @@ fn selected_audio_uses_wav_when_only_a_shared_route_accepts_it(mut model: ModelC
 		let selected = route_selected_renditions(&model, &selections, &parts).unwrap();
 		assert!(selected.iter().any(|item| matches!(item, ModelMedia::ThreadAttachment(value) if value.attachment_id == id(4) && value.wav)));
 		assert!(selected.iter().any(|item| matches!(item, ModelMedia::ThreadAttachment(value) if value.attachment_id == id(6) && !value.wav)));
+
+		let audio_index = usize::from(reversed);
+		let recorded = if reversed {
+			&selected[audio_index]
+		} else {
+			&audio
+		};
+		let replayed = replay_wav(&model, recorded, &audio_parts, &["image/png"])
+			.unwrap_or_else(|| recorded.clone());
+		assert_eq!(replayed, selected[audio_index]);
+		assert!(replay_wav(&model, &audio, &audio_parts, &[]).is_none());
 	}
 }
 #[derive(Default)]
@@ -539,6 +551,10 @@ fn file_scope() -> FileScope {
 		thread_attachments: BTreeMap::new(),
 	}
 }
+async fn selected(scope: &mut FileScope, selections: &[ModelMedia]) -> Result<Vec<ContentPart>> {
+	super::selected(scope, MediaRequest::Selected(selections)).await
+}
+
 fn selection(scope: &FileScope, file_id: Uuid) -> ModelMedia {
 	ModelMedia::File(Selection {
 		file_id,
@@ -842,6 +858,7 @@ async fn escaped_attachment_labels_keep_the_selected_batch_within_dispatch_headr
 		context: aidash_domain::provider::ModelContext::Native(
 			aidash_domain::projection::native::native_context(&Default::default(), &Value::Null),
 		),
+		media_anchors: Default::default(),
 		content_parts: batch.parts,
 		..Default::default()
 	};
@@ -1083,4 +1100,30 @@ async fn selected_media_past_worker_memory_are_refused_before_they_are_read(
 		"{error:?}"
 	);
 	assert_eq!(file_scope.calls, vec![("snapshot", Uuid::nil())]);
+}
+
+#[rstest]
+#[tokio::test]
+async fn registered_image_cap_defers_whole_run_messages(mut scope: Scope, mut model: ModelConfig) {
+	model.max_images_per_request = Some(1);
+	scope.rows.insert(id(2), vec![image()]);
+	let batch = load(
+		&mut scope,
+		id(10),
+		&[(1, id(1), 128000), (2, id(2), 128000)],
+		&model,
+	)
+	.await
+	.unwrap();
+	assert_eq!(batch.through_seq, Some(1));
+	assert!(batch.has_more);
+	assert_eq!(batch.references.len(), 2);
+	for (seq, reference) in &batch.references {
+		assert_eq!(*seq, 1);
+		assert!(matches!(
+			&reference.selection,
+			ModelMedia::ThreadAttachment(selection) if selection.message_id == id(1)
+		));
+	}
+	assert_eq!(batch.parts.iter().filter(|part| part.is_image()).count(), 1);
 }

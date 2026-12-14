@@ -451,6 +451,19 @@ impl MappingAccess for AccessScope {
 		subject: &str,
 	) -> Result<Option<Mapping>> {
 		let result: NativeResult<Option<PeerMapping>> = async {
+			if !crate::database::gateway_locks::found(
+				&mut **self.access.tx,
+				"public.aidash_lock_peer_mapping(?, ?, ?)",
+				vec![
+					Expr::value(node.as_str()).into(),
+					Expr::value(source.to_string()).into(),
+					Expr::value(subject).into(),
+				],
+			)
+			.await?
+			{
+				return Ok(None);
+			}
 			crate::database::native::query_as(
 				&Query::select()
 					.expr(SimpleExpr::from(Expr::col(reinhardt::query::ColumnRef::Asterisk)))
@@ -465,7 +478,7 @@ impl MappingAccess for AccessScope {
 							Expr::value(subject.to_owned()).into(),
 						],
 					))
-					.lock(LockType::Share)
+
 					.to_string(PostgresQueryBuilder),
 			)
 			.fetch_optional(&mut **self.access.tx)

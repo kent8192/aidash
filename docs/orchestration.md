@@ -50,19 +50,16 @@ context without `config.toml` fails the build instead of falling back to the
 network. A build without the context is unchanged. The image's toolchain and the
 dashboard's npm packages still come from the network.
 
-Provision a namespace and an existing Secret for each node. The Secret supplies
-`DATABASE_URL`, `NATS_URL`, `AIDASH_API_TOKEN`, and each required `AIDASH_SECRET_*`
-variable. Mount each node's Deployment Key file where `deployment.key.file` points. Model
-and embedding credentials must exist on every server and worker that can use
-them. Keep actual secret values outside Helm values and Git. A projected
-ServiceAccount token is used by the server's optional Kubernetes observer; the
-opt-in execution Runner has its own scoped account. Server and worker have
-separate ServiceAccounts for Workload Identity annotations.
+Provision a namespace and an application Secret for each Deployment. The Secret carries
+`REINHARDT_SECRET_KEY` and the provider keys the installation uses. PostgreSQL and NATS
+authenticate server, worker and migration with their individual Workload Certificates.
+Provision the root and public trust as described in the [chart README](../deploy/helm/aidash/README.md).
+Mount the separate Deployment Key at `deployment.key.file` when configured.
 
-Servers and workers do not change the schema and refuse to start until every
-migration is applied. Before each install or upgrade, apply migrations as the
-owner role with the release's image. Keep the owner's `DATABASE_URL`, which names
-the `aidash_owner` login, in its own Secret, separate from the runtime Secret.
+The ordinary server opens its enrolment listener first. PostgreSQL and NATS enrol
+through that listener. The release's migration Job self-issues, applies native migrations
+as the owner and provisions JetStream. The server checks every configured schema ledger
+every five seconds and opens application traffic when they match.
 
 On an upgrade, old servers and workers must not write while the schema changes.
 Scale both roles to zero and wait for their Pods to drain before migrating; the
@@ -79,27 +76,16 @@ for node in node-a node-b; do
 done
 ```
 
-Then migrate each node's database:
-
-```sh
-for node in node-a node-b; do
-  kubectl -n aidash run "$node-migrate" --rm -i --restart=Never \
-    --image=your-registry/aidash:0.1.0 --overrides "$(cat <<JSON
-{"spec":{"containers":[{"name":"$node-migrate","image":"your-registry/aidash:0.1.0",
- "args":["migrate"],"envFrom":[{"secretRef":{"name":"$node-owner"}}]}]}}
-JSON
-)"
-done
-```
+Install the revision, including its migration Job.
 
 ```sh
 helm upgrade --install node-a deploy/helm/aidash --namespace aidash \
-  --set deployment.id=aidash://node-a --set existingSecret=node-a-secrets \
+  --set deployment.id=aidash://node-a --set existingSecret=node-a-secrets --set workloadCertificates.rootKeySecret=node-a-root \
   --set image.repository=your-registry/aidash --set image.tag=0.1.0 \
   --set frontend.image.repository=your-registry/aidash-frontend \
   --set frontend.image.tag=0.1.0 --wait
 helm upgrade --install node-b deploy/helm/aidash --namespace aidash \
-  --set deployment.id=aidash://node-b --set existingSecret=node-b-secrets \
+  --set deployment.id=aidash://node-b --set existingSecret=node-b-secrets --set workloadCertificates.rootKeySecret=node-b-root \
   --set image.repository=your-registry/aidash --set image.tag=0.1.0 \
   --set frontend.image.repository=your-registry/aidash-frontend \
   --set frontend.image.tag=0.1.0 --wait
@@ -141,22 +127,14 @@ CREATE EXTENSION pg_jsonschema WITH SCHEMA public;
 The migration calls `public.jsonschema_is_valid(json)` directly and fails if the
 extension is unavailable; it does not substitute partial JSON shape checks.
 Ensure the Aidash database roles can execute that public function. Migrations
-run as `aidash_owner`, which owns every table; servers and workers run as
-`aidash_server`, which holds only DML and refuses to start as a superuser, a
-`BYPASSRLS` role or an owner of database objects (see the README's database
-roles). The local PostgreSQL image installs the pinned extension package. On an
-empty data directory, when `AIDASH_OWNER_PASSWORD` and `AIDASH_SERVER_PASSWORD`
-are set, its init scripts create both roles and, in `aidash_a`, `aidash_b` and
-`aidash_test`, transfer ownership to `aidash_owner`, create the three extensions
-and grant the server's default privileges. An existing local volume created
-before these roles must be recreated. The Helm chart uses externally managed
-databases, so provision these prerequisites on those databases separately. For a
-non-Compose database, run `aidash setup-roles --superuser-url <url>` once.
-Save the printed server and migration owner URLs securely. Existing role
-passwords stay unchanged unless `--owner-password` or `--server-password` is
-provided. The command also creates the required extensions; the PostgreSQL
-image or package must provide them. `local-dev-db` and `migrate` check for
-`pg_jsonschema` 0.3.4.
+run as `aidash_owner`, which owns the application tables. The `aidash_server` and
+`aidash_worker` logins inherit DML through the `aidash_dml` group. The gateway
+logins have grants for their own queries. The image provisions roles, extensions,
+peer-only local administration and verified certificate login. External PostgreSQL
+operators can use the role DDL in `deploy/postgres/workload-roles.sql`, the HBA
+and DN mappings in `deploy/postgres/start.py` and the post-migration grants in
+`deploy/postgres/gateway-grants.sql`. The server checks PostgreSQL 17's
+`SYSTEM_USER` on every new pool connection.
 
 The bundled PostgreSQL image applies `pgroonga_crash_safer` preloading and
 `pgroonga.enable_crash_safe=on` on every server start, including retained data
@@ -166,10 +144,9 @@ These settings support the single-primary recovery profile described in
 [native memory recovery](memory-recovery.md).
 
 NATS must enable JetStream and persist its storage directory. Its connection URL
-comes from the Secret. A broker outage leaves a durable PostgreSQL outbox;
+uses the Cell Service DNS name and the `tls` scheme. A broker outage leaves a durable PostgreSQL outbox;
 readiness depends on PostgreSQL so agents can continue durable work during that
-outage. Configure authentication/TLS for both backends according to your cluster
-boundary. Size PostgreSQL connection capacity for all server/worker replicas and
+outage. The broker validates the chain and maps the DNS SAN to the Workload user. Size PostgreSQL connection capacity for all server/worker replicas and
 their isolated recovery pools; do not assume a fixed total connection budget.
 
 Semantic memory (contract (b) in [architecture](architecture.md#memory-contracts))

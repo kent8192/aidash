@@ -1,0 +1,1260 @@
+import { test, expect, type Page } from "@playwright/test";
+import type { Snapshot } from "../src/topology/api";
+import type { Topology } from "../src/topology/document";
+import { setup } from "./collaboration-fixture";
+const member = (id: string) => ({
+  id,
+  agent: id + "@1",
+  why: "Expertise",
+});
+const doc = {
+  participants: [member("writer"), member("reviewer")],
+  threads: [
+    {
+      id: "handover",
+      participants: ["writer", "reviewer"],
+      writers: ["writer", "reviewer"],
+      ask: [],
+      pass: [["writer", "reviewer"]],
+      why: "Independent review",
+    },
+  ],
+  entry_points: ["writer"],
+  exit_points: ["reviewer"],
+  why_entry_exit: "Publish after review",
+} satisfies Topology;
+/** A valid Playbook: two seats, one Task, and an independent check. */
+const playbookDoc = (openSeat = false) => ({
+  description: "Turn the books in the Thread into Skills.",
+  inputs: [{ name: "books", description: "The PDF files, one per book." }],
+  goal_example: "Every book has a Skill.",
+  tasks: [
+    {
+      id: "write",
+      deliverable: "One Skill per book.",
+      completion_criteria: "Every book has a Skill.",
+      dependencies: [],
+      topology: {
+        participants: [
+          {
+            id: "writer",
+            kind: "agent",
+            ref: "researcher",
+            why: "Writes",
+            instruction: "Keep page markers.",
+          },
+          openSeat
+            ? {
+                id: "checker",
+                kind: "any",
+                description: "Checks a Skill folder.",
+                why: "Independent check",
+              }
+            : {
+                id: "checker",
+                kind: "agent",
+                ref: "researcher",
+                why: "Independent check",
+              },
+        ],
+        threads: [
+          {
+            id: "handover",
+            participants: ["writer", "checker"],
+            writers: ["writer", "checker"],
+            ask: [],
+            pass: [["writer", "checker"]],
+            why: "Hand the Skill to the check",
+          },
+        ],
+        entry_points: ["writer"],
+        exit_points: ["checker"],
+        why_entry_exit: "Work leaves after the check",
+        load_balancing: [],
+      },
+    },
+  ],
+});
+const snapshot = {
+  conducted: true,
+  conductor: {
+    state: "awake",
+    model: null,
+    cost_nanocredits: 0,
+    goal: { goal: "Publish findings" },
+  },
+  participants: [
+    {
+      id: "writer",
+      state: "awake",
+      current_work: { id: "t", title: "Draft report", status: "RUNNING" },
+      cost_nanocredits: 12,
+      open_questions: 1,
+    },
+  ],
+  topology: { revision: 1, document: doc },
+  can_write: true,
+  thread_ids: { handover: "nested" },
+} satisfies Snapshot;
+async function open(page: Page, initial: Snapshot = snapshot) {
+  await setup(page, {
+    subject: true,
+    locale: "en-US",
+    threadCard: { card_number: 17, conducted: true },
+  });
+  await page.route("**/api/threads/thread-one/topology", (r) =>
+    r.fulfill({ json: initial }),
+  );
+  await page.goto("/collaboration?channel=thread-one");
+  await page.getByRole("tab", { name: "Graph View" }).click();
+}
+test("Thread URL opens its Card, graph, work, reasons and linked Thread", async ({
+  page,
+}) => {
+  await open(page);
+  await expect(page.getByText("T-17", { exact: true })).toBeVisible();
+  await expect(
+    page.getByText("Publish findings", { exact: false }),
+  ).toBeVisible();
+  await page
+    .getByRole("list", { name: "Participant lanes" })
+    .getByRole("button", { name: "writer" })
+    .click();
+  await expect(
+    page.getByText("Reference · writer@1", { exact: true }),
+  ).toBeVisible();
+  await expect(page.getByRole("link", { name: "Open Thread" })).toHaveAttribute(
+    "href",
+    "/collaboration?channel=nested",
+  );
+});
+test("two Graph Views wait for Retry-After and recover in place", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  const other = await browser.newPage({ baseURL });
+  try {
+    await Promise.all(
+      [page, other].map(async (view) => {
+        await setup(view, {
+          subject: true,
+          locale: "en-US",
+          threadCard: { card_number: 17, conducted: true },
+        });
+        let refusedAt: number | undefined;
+        let recovered = false;
+        await view.route("**/api/threads/thread-one/topology", (route) => {
+          if (refusedAt === undefined) {
+            refusedAt = Date.now();
+            return route.fulfill({
+              status: 429,
+              headers: { "Retry-After": "3" },
+              json: { error: "rate limited" },
+            });
+          }
+          if (!recovered)
+            expect(Date.now() - refusedAt).toBeGreaterThanOrEqual(2900);
+          recovered = true;
+          return route.fulfill({ json: snapshot });
+        });
+        await view.goto("/collaboration?channel=thread-one");
+        await view.getByRole("tab", { name: "Graph View" }).click();
+        await expect(
+          view.getByRole("list", { name: "Participant lanes" }),
+        ).toBeVisible();
+        expect(recovered).toBe(true);
+      }),
+    );
+  } finally {
+    await other.close();
+  }
+});
+test("replay steps from before the team and drops frames when access changes", async ({
+  page,
+}) => {
+  await open(page);
+  let denied = false;
+  await page.route("**/api/threads/thread-one/topology/history", (r) =>
+    denied
+      ? r.fulfill({ status: 403, json: { error: "forbidden" } })
+      : r.fulfill({
+          json: {
+            started_at: "2026-01-01T00:00:00Z",
+            initial: { ...snapshot, topology: null },
+            events: [
+              {
+                id: "e",
+                kind: "topology_update",
+                at: "2026-01-01T00:00:10Z",
+                summary: "Team assembled",
+                request: "Bring in a reviewer",
+                reasons: ["Review before delivery"],
+                snapshot,
+              },
+              {
+                id: "loop",
+                kind: "topology_update",
+                at: "2026-01-01T00:00:20Z",
+                summary: "Review can return for three rounds",
+                snapshot: {
+                  ...snapshot,
+                  topology: {
+                    revision: 2,
+                    document: {
+                      ...doc,
+                      threads: [
+                        {
+                          ...doc.threads[0],
+                          pass: [
+                            ["writer", "reviewer"],
+                            ["reviewer", "writer"],
+                          ],
+                          back: [
+                            {
+                              pair: ["reviewer", "writer"],
+                              rounds: 3,
+                              control: "break_continue",
+                            },
+                          ],
+                        },
+                      ],
+                    },
+                  },
+                },
+              },
+            ],
+            next_cursor: null,
+          },
+        }),
+  );
+  await page.getByRole("button", { name: "Replay", exact: true }).click();
+  await expect(page.getByRole("slider")).toBeVisible();
+  await expect(
+    page.getByRole("list", { name: "Participant lanes" }),
+  ).toHaveCount(0);
+  await page.getByRole("button", { name: "Next event" }).click();
+  await expect(page.getByText("Bring in a reviewer")).toBeVisible();
+  await expect(page.getByText("Review before delivery")).toBeVisible();
+  await page.getByRole("button", { name: "Next event" }).click();
+  await expect(
+    page.getByText(
+      "Pass reviewer → writer (Back Pass · ×3 · Break / continue)",
+      { exact: false },
+    ),
+  ).toBeVisible();
+  await expect(page.locator('[data-topology-thread="handover"]')).toHaveClass(
+    "text-primary",
+  );
+  await page.getByRole("button", { name: "Previous event" }).click();
+  denied = true;
+  await expect(page.getByText("Bring in a reviewer")).toHaveCount(0);
+});
+test("editor reapplies onto a newer revision before sending one reasoned message", async ({
+  page,
+}) => {
+  await open(page);
+  await page.getByRole("button", { name: "Edit topology" }).click();
+  const field = page.getByLabel("Topology document");
+  await page.getByText("Participants and Threads", { exact: true }).click();
+  await page.getByLabel("Edit item").selectOption("p/writer");
+  const reference = page.getByLabel("Reference");
+  await reference.fill("writer@2");
+  await reference.press("Tab");
+  expect(JSON.parse(await field.inputValue()).participants[0].agent).toBe(
+    "writer@2",
+  );
+  const send = page.getByRole("button", { name: "Send Topology Request" });
+  await expect(send).toBeDisabled();
+  await page
+    .getByLabel("Reason for the request")
+    .fill("Coordinate the deadline");
+  const latest = structuredClone(snapshot);
+  latest.topology.revision = 2;
+  latest.topology.document.participants[1].why = "New review requirement";
+  await page.route("**/api/threads/thread-one/topology", (r) =>
+    r.fulfill({ json: latest }),
+  );
+  const posts: Record<string, unknown>[] = [];
+  await page.route("**/api/threads/thread-one/topology/requests", (r) => {
+    expect(r.request().headers()["content-type"]).toBe("application/json");
+    posts.push(r.request().postDataJSON());
+    return r.fulfill({ json: {} });
+  });
+  await send.click();
+  await expect(
+    page.getByRole("alert").filter({ hasText: "latest revision" }),
+  ).toBeVisible();
+  expect(posts).toHaveLength(0);
+  expect(JSON.parse(await field.inputValue()).participants[1].why).toBe(
+    "New review requirement",
+  );
+  await send.click();
+  await expect(field).toHaveCount(0);
+  expect(posts).toHaveLength(1);
+  expect(posts[0]).toMatchObject({
+    expected_revision: 2,
+    reason: "Coordinate the deadline",
+  });
+});
+test("drawing Threads and editing a Back Pass sends the written graph", async ({
+  page,
+}) => {
+  const draft: Topology = {
+    ...doc,
+    participants: [
+      ...doc.participants,
+      member("publisher"),
+      member("observer"),
+    ],
+    threads: [],
+    exit_points: ["publisher"],
+  };
+  await open(page, { ...snapshot, topology: { revision: 1, document: draft } });
+  await page.getByRole("button", { name: "Edit topology" }).click();
+  const editor = page.locator("details").filter({
+    has: page.getByText("Participants and Threads", { exact: true }),
+  });
+  await editor.getByText("Participants and Threads", { exact: true }).click();
+  const graph = editor.getByLabel("Topology drawing");
+  const node = (id: string) =>
+    graph.locator(
+      `[data-topology-target="participant"][data-topology-id="${id}"]`,
+    );
+  await node("writer").dragTo(node("reviewer"));
+  await expect(editor.getByLabel("Edit item")).toHaveValue("t/thread-1");
+  const edge = graph.locator('[data-topology-thread="thread-1"]');
+  await expect(edge.locator("circle")).toHaveCount(0);
+  await node("publisher").dragTo(
+    graph.getByRole("button", { name: "thread-1" }),
+  );
+  const point = edge.locator("circle");
+  await expect(point).toBeVisible();
+  const bounds = await point.boundingBox();
+  if (!bounds) throw new Error("Thread point has no position");
+  const observer = await node("observer").boundingBox();
+  if (!observer) throw new Error("Observer node has no position");
+  await page.mouse.move(
+    observer.x + observer.width / 2,
+    observer.y + observer.height / 2,
+  );
+  await page.mouse.down();
+  await page.mouse.move(
+    bounds.x + bounds.width / 2,
+    bounds.y + bounds.height / 2,
+    { steps: 5 },
+  );
+  await page.mouse.up();
+  await expect(
+    editor
+      .getByRole("group", { name: "Participants", exact: true })
+      .getByLabel("observer"),
+  ).toBeChecked();
+
+  const ask = editor.getByRole("group", { name: "Ask", exact: true });
+  await ask.getByLabel("Ask · From").selectOption("writer");
+  await ask.getByLabel("Ask · To").selectOption("observer");
+  await ask.getByRole("button", { name: "Add", exact: true }).click();
+  await expect(
+    edge.locator("title").filter({ hasText: "Ask writer → observer" }),
+  ).toHaveCount(2);
+
+  const pass = editor.getByRole("group", { name: "Pass", exact: true });
+  for (const [from, to] of [
+    ["writer", "reviewer"],
+    ["reviewer", "writer"],
+    ["reviewer", "publisher"],
+  ]) {
+    await pass.getByLabel("Pass · From").selectOption(from);
+    await pass.getByLabel("Pass · To").selectOption(to);
+    await pass.getByRole("button", { name: "Add", exact: true }).click();
+  }
+  const closing = pass.getByRole("group", { name: "reviewer → writer" });
+  await closing.getByLabel("Back Pass").check();
+  const rounds = closing.getByLabel("Rounds (blank for unbounded)");
+  const control = closing.getByLabel("Loop control");
+  await expect(control).toHaveValue("fixed");
+  await rounds.fill("3");
+  await rounds.press("Tab");
+  await control.selectOption("break_continue");
+  await expect(edge).toContainText("↶3 ⎋");
+  await control.selectOption("fixed");
+  await rounds.fill("");
+  await rounds.press("Tab");
+  await expect(control).toHaveValue("break_continue");
+  await expect(control).toBeDisabled();
+  await expect(edge).toContainText("↶∞ ⎋");
+  await editor
+    .getByLabel("Reason", { exact: true })
+    .fill("Revise the draft before publishing");
+
+  let request: { document: Topology } | undefined;
+  await page.route(
+    "**/api/threads/thread-one/topology/requests",
+    async (route) => {
+      request = route.request().postDataJSON();
+      await route.fulfill({ json: {} });
+    },
+  );
+  await page.getByLabel("Reason for the request").fill("Add an editorial loop");
+  await page.getByRole("button", { name: "Send Topology Request" }).click();
+  await expect
+    .poll(() => request?.document)
+    .toEqual({
+      ...draft,
+      threads: [
+        {
+          id: "thread-1",
+          participants: ["writer", "reviewer", "publisher", "observer"],
+          writers: ["writer", "reviewer"],
+          ask: [["writer", "observer"]],
+          pass: [
+            ["writer", "reviewer"],
+            ["reviewer", "writer"],
+            ["reviewer", "publisher"],
+          ],
+          wake: "named",
+          back: [{ pair: ["reviewer", "writer"], control: "break_continue" }],
+          why: "Revise the draft before publishing",
+        },
+      ],
+    });
+});
+test("save the current revision as a Registry draft", async ({ page }) => {
+  await open(page);
+  let payload: unknown;
+  await page.route("**/api/threads/thread-one/drafts", (r) => {
+    payload = r.request().postDataJSON();
+    return r.fulfill({ json: { id: "independent-review", version: "1.0.0" } });
+  });
+  await page
+    .getByText("Save as Playbook draft", { exact: true })
+    .first()
+    .click();
+  const form = page.locator("form").filter({
+    has: page.getByRole("button", { name: "Save as Playbook draft" }),
+  });
+  await form.getByLabel("Name", { exact: true }).fill("Independent review");
+  await form.getByLabel("Description").fill("For reports");
+  await form.getByRole("button").click();
+  await expect(form.getByRole("status")).toContainText(
+    "independent-review@1.0.0",
+  );
+  expect(payload).toEqual({
+    revision: 1,
+    name: "Independent review",
+    description: "For reports",
+  });
+});
+test("an empty conducted Thread allows a writer to design the first team", async ({
+  page,
+}) => {
+  await open(page, { ...snapshot, topology: null, participants: [] });
+  await expect(
+    page.getByRole("list", { name: "Participant lanes" }),
+  ).toHaveCount(0);
+  await page.getByRole("button", { name: "Edit topology" }).click();
+  await page.getByLabel("Topology document").fill(JSON.stringify(doc));
+  await page
+    .getByLabel("Reason for the request")
+    .fill("Two reviewers requested");
+  let request: unknown;
+  await page.route("**/api/threads/thread-one/topology/requests", (r) => {
+    request = r.request().postDataJSON();
+    return r.fulfill({ json: {} });
+  });
+  await page.getByRole("button", { name: "Send Topology Request" }).click();
+  await expect
+    .poll(() => request)
+    .toMatchObject({ expected_revision: 0, document: doc });
+});
+test("a missing Conductor model links to the editable Tenant default", async ({
+  page,
+}) => {
+  await setup(page, {
+    subject: true,
+    locale: "en-US",
+    tenantActions: ["tenant.update"],
+  });
+  await page.route("**/api/threads", (r) =>
+    r.request().method() === "POST"
+      ? r.fulfill({ status: 422, json: { code: "task_model_required" } })
+      : r.fallback(),
+  );
+  let stored: unknown = null;
+  await page.route("**/api/tenants/*/conductor-model", (r) => {
+    if (r.request().method() === "PUT")
+      stored = r.request().postDataJSON().task_model;
+    return r.fulfill({ json: { task_model: stored } });
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "New request", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog
+    .getByRole("textbox", { name: "Request", exact: true })
+    .fill("Review this report");
+  await dialog
+    .getByRole("button", { name: "Send request", exact: true })
+    .click();
+  await dialog
+    .getByRole("link", { name: "Default Conductor model in Tenant settings" })
+    .click();
+  await page.getByLabel("Conductor model ID", { exact: true }).fill("analyst");
+  await page.getByLabel("Conductor model version").fill("1.0.0");
+  await page
+    .locator("#conductor-model")
+    .getByRole("button", { name: "Save", exact: true })
+    .click();
+  await expect
+    .poll(() => stored)
+    .toEqual({
+      model: { id: "analyst", version: "1.0.0" },
+      reasoning_effort: null,
+    });
+});
+test("Registry authoring reads a Playbook and registers the document for approval", async ({
+  page,
+}) => {
+  await setup(page, { subject: true, locale: "en-US" });
+  await page.goto("/settings?view=registry");
+  await page
+    .getByRole("button", { name: "Register entity", exact: true })
+    .click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Entity type").selectOption("playbook");
+  const playbook = playbookDoc();
+  const invalid = structuredClone(playbook);
+  Object.assign(invalid.tasks[0], { required_byproducts: ["../private"] });
+  await dialog.getByLabel("Playbook document").fill(JSON.stringify(invalid));
+  await dialog
+    .getByLabel("Description", { exact: true })
+    .fill("Turn books into Skills");
+  await page.route(
+    "**/api/registry",
+    (route) =>
+      route.fulfill({
+        status: 400,
+        json: {
+          error: "Invalid document",
+          violations: [
+            {
+              code: "invalid_required_byproduct",
+              path: "/tasks/write/required_byproducts",
+              message: "Use a relative Node Drive path.",
+            },
+          ],
+        },
+      }),
+    { times: 1 },
+  );
+  await dialog
+    .getByRole("button", { name: "Register entity", exact: true })
+    .click();
+  await expect(
+    dialog.getByRole("group", { name: /Task · write/ }),
+  ).toContainText("Use a relative Node Drive path.");
+  await dialog.getByLabel("Playbook document").fill(JSON.stringify(playbook));
+  await expect(
+    dialog.getByRole("group", { name: /Task · write/ }),
+  ).toBeVisible();
+  await dialog
+    .getByLabel("Description", { exact: true })
+    .fill("Turn books into Skills");
+  let body: unknown;
+  await page.route("**/api/registry", (r) => {
+    if (r.request().method() !== "POST") return r.fallback();
+    body = r.request().postDataJSON();
+    return r.fulfill({ json: { id: "books", version: "1.0.0" } });
+  });
+  await dialog
+    .getByRole("button", { name: "Register entity", exact: true })
+    .click();
+  await expect
+    .poll(() => body)
+    .toMatchObject({ kind: "playbook", config: playbook });
+});
+test("the Duty history reads its pinned Playbook in full", async ({ page }) => {
+  await setup(page, { subject: true, locale: "en-US" });
+  const duty = {
+    id: "daily",
+    title: "Daily report",
+    thread_id: "thread-one",
+    mission: "Check reports",
+    procedure: "Review",
+    agent: { id: "researcher", version: "1.0.0" },
+    status: "active",
+    requester: "alice",
+    mine: true,
+    trigger: null,
+    playbook: { id: "books", version: "1.0.0" },
+  };
+  await page.route("**/api/duties?scope=mine", (r) =>
+    r.fulfill({ json: [duty] }),
+  );
+  await page.route("**/api/duties/daily", (r) =>
+    r.fulfill({ json: { duty, ticks: [] } }),
+  );
+  await page.route("**/api/registry/books/1.0.0", (r) =>
+    r.fulfill({
+      json: {
+        id: "books",
+        version: "1.0.0",
+        kind: "playbook",
+        name: { en: "Books to Skills" },
+        description: { en: "Turn books into Skills" },
+        capabilities: [],
+        tags: [],
+        languages: ["en"],
+        skills: [],
+        schema: {},
+        config: playbookDoc(),
+      },
+    }),
+  );
+  await page.goto("/settings?view=schedules");
+  await page.getByRole("button", { name: "Daily report", exact: true }).click();
+  const reading = page.getByRole("region", { name: "Playbook" });
+  await expect(reading).toContainText("One Skill per book.");
+  await expect(reading).toContainText("Every book has a Skill.");
+  await expect(reading).toContainText("Writes");
+});
+test("large teams render one node and lane for every Participant", async ({
+  page,
+}) => {
+  const members = Array.from({ length: 81 }, (_, i) => ({
+    ...member("reviewer"),
+    id: "slot" + i,
+  }));
+  const parallel = {
+    ...doc,
+    participants: members,
+    threads: [],
+    entry_points: members.map((p) => p.id),
+    exit_points: members.map((p) => p.id),
+  };
+  await open(page, {
+    ...snapshot,
+    topology: { revision: 2, document: parallel },
+  });
+  await expect(
+    page.getByLabel("Topology drawing").getByRole("button"),
+  ).toHaveCount(81);
+  await expect(
+    page.getByRole("list", { name: "Participant lanes" }).getByRole("listitem"),
+  ).toHaveCount(81);
+});
+test("Work Queue badges render live metrics and drill down into child item tasks", async ({
+  page,
+}) => {
+  const queuedDoc: Topology = {
+    participants: [
+      { id: "hub", agent: "em@1.0.0", why: "Coordinate waves" },
+      {
+        id: "slide_author",
+        external_agent: "claude-code-slides@1.0.0",
+        why: "Author slides",
+      },
+      { id: "fact_checker", agent: "checker@1.0.0", why: "Verify figures" },
+    ],
+    threads: [
+      {
+        id: "hub-author",
+        participants: ["hub", "slide_author"],
+        writers: ["hub", "slide_author"],
+        ask: [],
+        pass: [["hub", "slide_author"]],
+        why: "Dispatch",
+      },
+      {
+        id: "author-check",
+        participants: ["slide_author", "fact_checker"],
+        writers: ["slide_author", "fact_checker"],
+        ask: [],
+        pass: [["slide_author", "fact_checker"]],
+        why: "Review",
+      },
+      {
+        id: "check-hub",
+        participants: ["fact_checker", "hub"],
+        writers: ["fact_checker", "hub"],
+        ask: [],
+        pass: [["fact_checker", "hub"]],
+        back: [{ pair: ["fact_checker", "hub"], rounds: 1 }],
+        why: "Return reviewed work",
+      },
+    ],
+    entry_points: ["hub"],
+    exit_points: ["hub"],
+    why_entry_exit: "EM owns integration",
+    load_balancing: [
+      {
+        queue: "slide-sections",
+        members: ["slide_author", "fact_checker"],
+        scaling: { mode: "dynamic" },
+        completion_criteria: "Each chapter section is drafted",
+        why: "Dynamic scaling per chapter",
+      },
+    ],
+  };
+  await open(page, {
+    ...snapshot,
+    topology: { revision: 3, document: queuedDoc },
+    // The ceiling is a person's control outside the document (ADR 0193).
+    queue_limits: [
+      {
+        queue: "slide-sections",
+        max_concurrency: 6,
+        why_limit: "Protect ACP quota",
+        revision: 2,
+        updated_by: "alice",
+        updated_at: "2026-12-07T00:00:00Z",
+      },
+    ],
+    work_queues: [
+      {
+        queue: "slide-sections",
+        current_wave: "wave-1",
+        total: 3,
+        pending: 0,
+        running: 1,
+        waiting_outage: 0,
+        completed: 1,
+        failed: 1,
+        fold_conflicts: 0,
+        cancelled: 0,
+        current_concurrency: 2,
+        max_concurrency: 6,
+        circuit_broken: false,
+        items: [
+          {
+            item_id: "ch-01",
+            wave: "wave-1",
+            status: "completed",
+            output_dir: "/work/queues/slide-sections/ch-01/",
+            child_task_id: "task-01",
+            summary: "Completed chapter 1",
+            acp: {
+              exchange_id: "ex-123",
+              harness: "claude-code",
+              findings_ref: "/work/queues/slide-sections/ch-01/findings.md",
+            },
+          },
+          {
+            item_id: "ch-02",
+            wave: "wave-1",
+            status: "failed",
+            output_dir: "/work/queues/slide-sections/ch-02/",
+            error: "Missing source table",
+          },
+        ],
+      },
+    ],
+  });
+  await expect(
+    page.getByText("External Agent", { exact: false }),
+  ).toBeVisible();
+  const badge = page.getByRole("button", {
+    name: /Work Queue: slide-sections/,
+  });
+  await expect(badge).toContainText("1/3");
+  await expect(badge).toContainText("Concurrency 2/6");
+  await badge.click();
+  const panel = page.getByRole("region", {
+    name: "Work Queue · slide-sections",
+  });
+  await expect(panel).toContainText("ch-01");
+  await expect(panel).toContainText("ex-123");
+  await expect(panel).toContainText("Missing source table");
+  await expect(panel).toContainText("Set by alice");
+  await page.getByRole("button", { name: "Edit topology" }).click();
+  await page.getByText("Participants and Threads", { exact: true }).click();
+  await page.getByLabel("Edit item").selectOption("q/slide-sections");
+  const members = page.getByRole("group", {
+    name: "Participants",
+    exact: true,
+  });
+  await expect(members.getByLabel("slide_author")).toBeChecked();
+  await expect(members.getByLabel("fact_checker")).toBeChecked();
+  await members.getByLabel("fact_checker").uncheck();
+  const edited: Topology = JSON.parse(
+    await page.getByLabel("Topology document").inputValue(),
+  );
+  expect(edited.load_balancing?.[0].members).toEqual(["slide_author"]);
+});
+
+test("the Task plan reveals exact dependencies and submits a structural draft", async ({
+  page,
+}) => {
+  await open(page, {
+    ...snapshot,
+    topology: null,
+    task_plan: {
+      plan: {
+        revision: 3,
+        entries: {
+          sources: {
+            execution: "running",
+            task: {
+              id: "sources",
+              deliverable: "Source records",
+              completion_criteria: "Signed records",
+              dependencies: [],
+            },
+          },
+          ledger: {
+            execution: "finished",
+            task: {
+              id: "ledger",
+              parent: "sources",
+              deliverable: "Exact ledger",
+              completion_criteria: "Readable exact version",
+              dependencies: [],
+            },
+          },
+          verify: {
+            execution: "running",
+            task: {
+              id: "verify",
+              deliverable: "Verify the ledger",
+              completion_criteria: "Every entry checked",
+              dependencies: [
+                {
+                  producer: "ledger",
+                  result: "Signed ledger",
+                  confirmed_by: "conductor",
+                  version: "ledger-message",
+                },
+              ],
+            },
+          },
+        },
+      },
+      proposals: [],
+      observations: [],
+      results: [],
+    },
+  });
+  await expect(page.getByRole("heading", { name: "Exact ledger" })).toHaveCount(
+    0,
+  );
+  await expect(
+    page.getByRole("button", { name: "sources → verify Signed ledger" }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "sources Expand" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Exact ledger" }),
+  ).toBeVisible();
+  await page
+    .getByRole("button", { name: "ledger → verify Signed ledger" })
+    .click();
+  await expect(page.getByText("ledger-message")).toBeVisible();
+
+  await page.route(
+    "**/api/threads/thread-one/topology/requests",
+    async (route) => {
+      const task = route.request().postDataJSON().document.operations[0].task;
+      if (task.topology?.shape) {
+        await route.fulfill({
+          json: {
+            message_id: "rejected",
+            plan_review: {
+              status: "refused",
+              violations: [
+                {
+                  code: "shape_removed",
+                  path: "/operations/0/task/topology/shape",
+                  message: "Rewrite using threads and back.",
+                },
+              ],
+            },
+          },
+        });
+        return;
+      }
+      expect(route.request().postDataJSON()).toMatchObject({
+        expected_revision: 3,
+        task_plan: true,
+        document: {
+          revision: 3,
+          operations: [
+            {
+              operation: "append",
+              task: {
+                id: "summary",
+                parent: "sources",
+                deliverable: "Summary",
+                completion_criteria: "Cites the ledger",
+              },
+            },
+          ],
+        },
+      });
+      await route.fulfill({
+        json: {
+          message_id: "sent",
+          plan_review: { status: "draft", reviewing: "prior-review" },
+        },
+      });
+    },
+  );
+  const plan = page.getByRole("region", { name: "Task plan" });
+  await plan.getByText("Propose Task plan changes").click();
+  await plan.getByLabel("Task ID").fill("summary");
+  await plan.getByLabel("Parent Task").selectOption("sources");
+  await plan.getByLabel("Deliverable").fill("Summary");
+  await plan.getByLabel("Completion criteria").fill("Cites the ledger");
+  await plan.getByRole("button", { name: "Draft Task" }).click();
+  await plan.getByLabel("Reason").fill("The source material is ready.");
+  const editor = plan.locator("textarea");
+  const draft = await editor.inputValue();
+  const legacy = JSON.parse(draft);
+  legacy[0].task.topology = { shape: "one" };
+  await editor.fill(JSON.stringify(legacy));
+  await plan.getByRole("button", { name: "Send proposal" }).click();
+  await expect(plan.getByRole("status")).toContainText("shape_removed");
+  await expect(plan.getByRole("status")).toContainText(
+    "/operations/0/task/topology/shape",
+  );
+  await expect(plan.getByRole("status")).toContainText(
+    "Rewrite using threads and back.",
+  );
+  await expect(editor).toHaveValue(JSON.stringify(legacy));
+  await expect(plan.getByLabel("Reason")).toHaveValue(
+    "The source material is ready.",
+  );
+  await editor.fill(draft);
+  await plan.getByRole("button", { name: "Send proposal" }).click();
+  await expect(plan.getByRole("status")).toContainText("prior-review");
+});
+
+test("Thread start offers Playbooks and refuses as-written use with the reason", async ({
+  page,
+}) => {
+  await setup(page, {
+    subject: true,
+    locale: "en-US",
+    playbooks: [
+      { id: "books", name: "Books to Skills", config: playbookDoc() },
+      { id: "open", name: "Open Seats", config: playbookDoc(true) },
+    ],
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "New request", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  const asWritten = dialog.getByRole("radio", { name: "Use it as written" });
+  await dialog.getByRole("checkbox", { name: /Books to Skills/ }).check();
+  await expect(asWritten).toBeEnabled();
+  await dialog.getByRole("checkbox", { name: /Open Seats/ }).check();
+  await expect(asWritten).toBeDisabled();
+  await expect(
+    dialog.getByText("Only one Playbook can be used as written."),
+  ).toBeVisible();
+  await dialog.getByRole("checkbox", { name: /Open Seats/ }).uncheck();
+  await dialog.getByRole("checkbox", { name: /Books to Skills/ }).uncheck();
+  await dialog.getByRole("checkbox", { name: /Open Seats/ }).check();
+  await expect(asWritten).toBeDisabled();
+  await expect(
+    dialog.getByText(/cannot run as written: write\/checker/),
+  ).toBeVisible();
+  await expect(dialog.getByText(/Open Seats/).first()).toBeVisible();
+});
+
+test("Thread start sends the chosen Playbook and as-written use", async ({
+  page,
+}) => {
+  await setup(page, {
+    subject: true,
+    locale: "en-US",
+    playbooks: [
+      { id: "books", name: "Books to Skills", config: playbookDoc() },
+    ],
+  });
+  let body: Record<string, unknown> | undefined;
+  await page.route("**/api/threads", (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    body = route.request().postDataJSON();
+    return route.fulfill({ json: { id: "thread-new" } });
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "New request", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog
+    .getByRole("textbox", { name: "Request", exact: true })
+    .fill("Turn these books into Skills");
+  await dialog.getByRole("checkbox", { name: /Books to Skills/ }).check();
+  await dialog.getByRole("radio", { name: "Use it as written" }).check();
+  await dialog
+    .getByRole("button", { name: "Send request", exact: true })
+    .click();
+  await expect
+    .poll(() => body)
+    .toMatchObject({
+      request: "Turn these books into Skills",
+      playbooks: [{ id: "books", version: "1.0.0" }],
+      playbook_use: "as_written",
+    });
+});
+
+test("Duty form offers only Playbooks without Open Seats and sends one", async ({
+  page,
+}) => {
+  await setup(page, {
+    subject: true,
+    locale: "en-US",
+    playbooks: [
+      { id: "books", name: "Books to Skills", config: playbookDoc() },
+      { id: "open", name: "Open Seats", config: playbookDoc(true) },
+    ],
+  });
+  let body: Record<string, unknown> | undefined;
+  await page.route("**/api/threads/thread-one/duties", (route) => {
+    if (route.request().method() !== "POST") return route.fulfill({ json: [] });
+    body = route.request().postDataJSON();
+    return route.fulfill({ json: { id: "daily" } });
+  });
+  await page.goto("/collaboration?channel=thread-one");
+  await page.getByRole("tab", { name: "Duties" }).click();
+  await page
+    .getByRole("button", { name: "Register a Duty", exact: true })
+    .click();
+  const form = page
+    .locator("form")
+    .filter({ has: page.getByLabel("Mission (asked of every Task)") });
+  await form.getByLabel("Name", { exact: true }).fill("Daily");
+  await form
+    .getByLabel("Mission (asked of every Task)")
+    .fill("Check the reports");
+  await form.getByLabel("Agent ID").fill("researcher");
+  await form.getByLabel("Version").fill("1.0.0");
+  const playbook = form.getByLabel("Playbook", { exact: true });
+  await expect(playbook.locator("option")).toHaveCount(2);
+  await expect(playbook).not.toContainText("Open Seats");
+  await playbook.selectOption("books@1.0.0");
+  await form.getByRole("button", { name: "Save", exact: true }).click();
+  await expect
+    .poll(() => body)
+    .toMatchObject({
+      title: "Daily",
+      playbook: { id: "books", version: "1.0.0" },
+    });
+});
+
+test("Playbook editor shows each violation on its Task and refuses to save", async ({
+  page,
+}) => {
+  await setup(page, { subject: true, locale: "en-US" });
+  await page.goto("/settings?view=registry");
+  await page
+    .getByRole("button", { name: "Register entity", exact: true })
+    .click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Entity type").selectOption("playbook");
+  await dialog
+    .getByLabel("Playbook document")
+    .fill(JSON.stringify(playbookDoc()));
+  const task = dialog.getByRole("group", { name: /Task · write/ });
+  await expect(task.getByLabel("Deliverable")).toHaveValue(
+    "One Skill per book.",
+  );
+  await task.getByLabel("Deliverable").fill("");
+  await task.getByLabel("Deliverable").blur();
+  await expect(
+    task.getByRole("list", { name: "Task violations" }),
+  ).toContainText("Name the deliverable.");
+  await dialog.getByLabel("Name", { exact: true }).fill("Books to Skills");
+  await dialog
+    .getByLabel("Description", { exact: true })
+    .fill("Turn books into Skills");
+  let posted = false;
+  await page.route("**/api/registry", (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    posted = true;
+    return route.fulfill({ json: { id: "books", version: "1.0.0" } });
+  });
+  await dialog
+    .getByRole("button", { name: "Register entity", exact: true })
+    .click();
+  await expect(
+    dialog.getByText("Fix the Playbook violations before saving."),
+  ).toBeVisible();
+  expect(posted).toBe(false);
+});
+
+test("Playbook editor adds a Task and an Open Seat", async ({ page }) => {
+  await setup(page, { subject: true, locale: "en-US" });
+  await page.goto("/settings?view=registry");
+  await page
+    .getByRole("button", { name: "Register entity", exact: true })
+    .click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Entity type").selectOption("playbook");
+  const field = dialog.getByLabel("Playbook document");
+  await field.fill(JSON.stringify(playbookDoc()));
+  const tasks = dialog.getByRole("group", { name: /^Tasks/ });
+  await tasks.getByLabel("New Task ID").fill("review");
+  await tasks.getByRole("button", { name: "Add Task" }).click();
+  await expect(dialog.getByLabel("Task", { exact: true })).toHaveValue("1");
+  await dialog.getByText("Participants and Threads", { exact: true }).click();
+  await dialog.getByLabel("New item ID").fill("helper");
+  await dialog.getByRole("button", { name: "Add seat" }).click();
+  await dialog.getByLabel("Edit item").selectOption("p/helper");
+  await dialog.getByLabel("Seat description").fill("Helps the writer");
+  await dialog.getByLabel("Seat reason").fill("One helper per Task");
+  const document = JSON.parse(await field.inputValue());
+  expect(document.tasks).toHaveLength(2);
+  expect(document.tasks[1].id).toBe("review");
+  expect(
+    document.tasks[1].topology.participants.some(
+      (seat: { id: string; kind: string }) =>
+        seat.id === "helper" && seat.kind === "any",
+    ),
+  ).toBe(true);
+});
+
+test("a Playbook version is read in full and exported as one file", async ({
+  page,
+}) => {
+  await setup(page, {
+    subject: true,
+    locale: "en-US",
+    playbooks: [
+      { id: "books", name: "Books to Skills", config: playbookDoc() },
+    ],
+  });
+  await page.goto("/settings?view=registry");
+  await page.locator('[data-registry-kind="all"]').click();
+  await page
+    .locator(".entity-card")
+    .filter({ hasText: "Books to Skills" })
+    .click();
+  const reading = page.getByRole("region", { name: "Playbook" });
+  await expect(reading).toContainText(
+    "Turn the books in the Thread into Skills.",
+  );
+  await expect(reading).toContainText("Every book has a Skill.");
+  await expect(reading).toContainText("One Skill per book.");
+  await expect(reading).toContainText("Keep page markers.");
+  const [download] = await Promise.all([
+    page.waitForEvent("download"),
+    page.getByRole("button", { name: "Export Playbook" }).click(),
+  ]);
+  expect(download.suggestedFilename()).toBe("books-1.0.0.json");
+});
+
+test("Playbook import sends the file and lists the missing Agents", async ({
+  page,
+}) => {
+  await setup(page, { subject: true, locale: "en-US" });
+  await page.goto("/settings?view=registry");
+  await page
+    .getByRole("button", { name: "Register entity", exact: true })
+    .click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Entity type").selectOption("playbook");
+  const ghost = playbookDoc();
+  ghost.tasks[0].topology.participants[0].ref = "ghost-writer@2.0.0";
+  ghost.tasks[0].topology.participants[1].ref = "ghost-checker@2.0.0";
+  const file = (config: unknown) => ({
+    id: "books",
+    version: "1.0.0",
+    name: { en: "Books to Skills" },
+    description: { en: "Turn books into Skills" },
+    config,
+  });
+  let missing = true;
+  let posted: unknown;
+  await page.route("**/api/registry/playbooks/import", (route) => {
+    posted = route.request().postDataJSON();
+    if (!missing)
+      return route.fulfill({ json: { id: "books", version: "1.0.0" } });
+    missing = false;
+    return route.fulfill({
+      status: 400,
+      json: {
+        error: "The Playbook recommends Agents this Node does not have.",
+        violations: [
+          {
+            rule: "marketplace",
+            code: "agent_missing",
+            path: "/tasks/write/topology/participants/writer/ref",
+            message: "ghost-writer is not approved on this Node.",
+          },
+          {
+            rule: "marketplace",
+            code: "agent_missing",
+            path: "/tasks/write/topology/participants/checker/ref",
+            message: "ghost-checker is not approved on this Node.",
+          },
+        ],
+      },
+    });
+  });
+  await dialog.getByLabel("Import Playbook").setInputFiles({
+    name: "ghost.json",
+    mimeType: "application/json",
+    buffer: Buffer.from(JSON.stringify(file(ghost))),
+  });
+  await expect(dialog.getByText("The import is refused.")).toBeVisible();
+  const agents = dialog.getByRole("list", {
+    name: "Missing recommended Agents",
+  });
+  await expect(agents).toContainText("ghost-writer@2.0.0");
+  await expect(agents).toContainText("write/writer");
+  await expect(agents).toContainText("ghost-checker@2.0.0");
+  await expect(agents).toContainText("write/checker");
+  await dialog.getByLabel("Import Playbook").setInputFiles({
+    name: "books.json",
+    mimeType: "application/json",
+    buffer: Buffer.from(JSON.stringify(file(ghost))),
+  });
+  await expect(
+    dialog.getByText(/Playbook imported into the Registry/),
+  ).toBeVisible();
+  await expect(dialog.getByText(/not approved/)).toBeVisible();
+  expect(posted).toMatchObject({ id: "books", config: ghost });
+});
+
+for (const [id, source] of [
+  ["ad", "b"],
+  ["bc", "a"],
+]) {
+  test(`dragging to crossing Thread ${id} extends only that Thread`, async ({
+    page,
+  }) => {
+    const draft: Topology = {
+      ...doc,
+      participants: ["a", "b", "c", "d"].map(member),
+      entry_points: ["a", "b"],
+      exit_points: ["c", "d"],
+      threads: ["ad", "bc"].map((name) => ({
+        ...doc.threads[0],
+        id: name,
+        participants: [...name],
+        writers: [...name],
+        pass: [[name[0], name[1]]],
+      })),
+    };
+    await open(page, {
+      ...snapshot,
+      topology: { revision: 1, document: draft },
+    });
+    await page.getByRole("button", { name: "Edit topology" }).click();
+    const editor = page.locator("details").filter({
+      has: page.getByText("Participants and Threads", { exact: true }),
+    });
+    await editor.getByText("Participants and Threads", { exact: true }).click();
+    const graph = editor.getByLabel("Topology drawing");
+    await graph
+      .locator(
+        `[data-topology-target="participant"][data-topology-id="${source}"]`,
+      )
+      .dragTo(graph.getByRole("button", { name: id, exact: true }), {
+        timeout: 5000,
+      });
+    await expect(editor.getByLabel("Edit item")).toHaveValue("t/" + id);
+    await expect(
+      graph.locator(`[data-topology-thread="${id}"] circle`),
+    ).toHaveCount(1);
+    await expect(graph.locator("[data-topology-thread] circle")).toHaveCount(1);
+  });
+}

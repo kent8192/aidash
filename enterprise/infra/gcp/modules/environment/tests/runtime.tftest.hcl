@@ -18,6 +18,14 @@ variables {
   }
 }
 
+override_resource {
+  target = google_service_account.egress
+  values = {
+    name  = "projects/aidash-fixture/serviceAccounts/fixture-egress@aidash-fixture.iam.gserviceaccount.com"
+    email = "fixture-egress@aidash-fixture.iam.gserviceaccount.com"
+  }
+}
+
 run "running_pool_and_workload_identities" {
   command = apply
   override_resource {

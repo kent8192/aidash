@@ -40,7 +40,7 @@ pub struct DutyRecord {
 	#[field(null = true)]
 	pub task_model: Option<Json<aidash_domain::TaskModel>>,
 	#[field(null = true)]
-	pub saved_topology: Option<Json<aidash_domain::registry::EntityRef>>,
+	pub playbook: Option<Json<aidash_domain::registry::EntityRef>>,
 	/// The named Scratch Space its Tasks work in; None for the Node's default
 	/// space (#1274).
 	#[field(null = true)]
@@ -153,6 +153,9 @@ pub struct DutyTriggerRecord {
 	pub created_at: DateTime<Utc>,
 	#[field(field_type = "text")]
 	pub created_by: String,
+	/// Numeric Secret Manager version published for a managed webhook.
+	#[field(field_type = "text", null = true)]
+	pub webhook_secret_version: Option<String>,
 }
 
 /// One event a Duty received (#1011). Its payload is data of the Duty's

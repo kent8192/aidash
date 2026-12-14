@@ -1,4 +1,5 @@
 //! Bounded, read-only Kubernetes adapter with rotating service-account credentials.
+mod enrolment;
 use crate::{Error, Result};
 use aidash_application::ports::DeploymentObserver;
 use aidash_application::upstream::Service;
@@ -51,8 +52,8 @@ impl Kubernetes {
 								error.to_string(),
 							)
 						})?;
-					builder = builder.add_root_certificate(
-						reqwest::Certificate::from_pem(&ca).map_err(crate::http_error)?,
+					builder = builder.tls_certs_only(
+						reqwest::Certificate::from_pem_bundle(&ca).map_err(crate::http_error)?,
 					);
 				}
 				builder.build().map_err(crate::http_error)

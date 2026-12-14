@@ -1,7 +1,10 @@
 use crate::endpoint::{EndpointFixture, endpoint};
+use crate::native_database::postgres;
 use aidash_server::{Result, bus::EventBus};
-use reinhardt::test::fixtures::nats_container;
-use reinhardt::test::testcontainers::{ContainerAsync, GenericImage};
+#[path = "nats.rs"]
+mod nats;
+use nats::{CertifiedNats, certified_nats};
+
 use rstest::fixture;
 use std::future::Future;
 use tokio::task::JoinHandle;
@@ -9,18 +12,19 @@ use tokio::task::JoinHandle;
 pub struct BusFixture {
 	pub app: EndpointFixture,
 	pub bus: EventBus,
-	_broker: ContainerAsync<GenericImage>,
+	_broker: CertifiedNats,
 }
 
 #[fixture]
 pub fn event_bus(
 	#[future] endpoint: EndpointFixture,
-	#[future] nats_container: (ContainerAsync<GenericImage>, u16, String),
+	#[future] certified_nats: CertifiedNats,
 ) -> impl Future<Output = BusFixture> {
 	let endpoint = Box::pin(endpoint);
-	let nats_container = Box::pin(nats_container);
+	let broker = Box::pin(certified_nats);
 	async move {
-		let (broker, _port, url) = nats_container.await;
+		let broker = broker.await;
+		let url = broker.url("server");
 		let app = endpoint.await;
 		let bus = EventBus::connect(&url, app.runtime.config.deployment.as_str())
 			.await

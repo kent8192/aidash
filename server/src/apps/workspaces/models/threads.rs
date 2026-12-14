@@ -55,7 +55,7 @@ pub struct Thread {
 	#[field(null = true)]
 	pub task_plan: Option<reinhardt::db::orm::Json<serde_json::Value>>,
 	#[field(null = true)]
-	pub saved_topology: Option<reinhardt::db::orm::Json<serde_json::Value>>,
+	pub playbooks: Option<reinhardt::db::orm::Json<serde_json::Value>>,
 	#[field(null = true)]
 	pub reference_snapshots: Option<reinhardt::db::orm::Json<serde_json::Value>>,
 }

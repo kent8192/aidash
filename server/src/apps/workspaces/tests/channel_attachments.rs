@@ -4,8 +4,9 @@ use crate::endpoint::{EndpointFixture, endpoint};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-/// Uploads `bytes` through tus 1.0 (ADR 0168), in parts of at most 8 MiB,
-/// and returns the upload id.
+#[path = "../../execution/tests/support/tus.rs"]
+mod tus;
+
 pub(crate) async fn tus_upload(
 	app: &EndpointFixture,
 	token: &str,
@@ -13,52 +14,8 @@ pub(crate) async fn tus_upload(
 	media_type: &str,
 	bytes: &[u8],
 ) -> String {
-	use base64::Engine as _;
-	let encode = |value: &str| base64::engine::general_purpose::STANDARD.encode(value);
 	let client = client_for(&app.server.url, token).await;
-	let created = client
-		.request(http::Method::POST, "/api/uploads")
-		.header("Tus-Resumable", "1.0.0")
-		.header("Upload-Length", bytes.len().to_string())
-		.header(
-			"Upload-Metadata",
-			format!(
-				"filename {},filetype {},sha256 {}",
-				encode(filename),
-				encode(media_type),
-				encode(&aidash_server::capabilities::objects::digest(bytes))
-			),
-		)
-		.send()
-		.await
-		.unwrap();
-	assert_eq!(
-		created.status_code(),
-		201,
-		"{}",
-		String::from_utf8_lossy(created.body())
-	);
-	let location = created.header("Location").unwrap().to_owned();
-	let mut offset = 0;
-	for part in bytes.chunks(8 * 1024 * 1024) {
-		let sent = client
-			.request(http::Method::PATCH, &location)
-			.header("Tus-Resumable", "1.0.0")
-			.header("Upload-Offset", offset.to_string())
-			.header("Content-Type", "application/offset+octet-stream")
-			.body(bytes::Bytes::copy_from_slice(part))
-			.send()
-			.await
-			.unwrap();
-		assert_eq!(
-			sent.status_code(),
-			204,
-			"{}",
-			String::from_utf8_lossy(sent.body())
-		);
-		offset += part.len();
-	}
-	location.strip_prefix("/api/uploads/").unwrap().to_owned()
+	tus::tus_upload(&client, filename, media_type, bytes).await
 }
 
 /// Attaches a finished upload to the Thread.
@@ -119,7 +76,8 @@ async fn attachment_upload_is_idempotent_and_download_requires_current_message_a
 		token: alice,
 		thread,
 	} = Box::pin(scoped_channel).await;
-	let deployment_administrator = app.runtime.config.api_token.clone();
+	let deployment_administrator =
+		crate::endpoint::administrator_token(&app.runtime.store.pool).await;
 	let upload_id = tus_upload(
 		&app,
 		&alice,
@@ -945,7 +903,7 @@ async fn posted_images_enter_the_index_with_the_description_only_their_writer_ed
 	policy["subjects"]["bob"] = json!({"kind":"user"});
 	let (status, changed) = request(
 		&app,
-		&app.runtime.config.api_token.clone(),
+		&crate::endpoint::administrator_token(&app.runtime.store.pool).await,
 		"POST",
 		"/api/authorization/acme",
 		json!({"expected_revision":1,"bundle":policy}),
@@ -1284,7 +1242,7 @@ async fn backfill_pages_past_images_the_configuring_person_cannot_read(
 	policy["policies"].as_array_mut().unwrap().push(json!({"id":"hide-bob","effect":"deny","subjects":{"ids":["alice"]},"actions":["message.read"],"resources":{"kinds":["message"]},"condition":{"op":"eq","left":{"source":"resource","path":"/sender"},"right":{"source":"literal","value":"bob"}}}));
 	let (status, changed) = request(
 		&app,
-		&app.runtime.config.api_token.clone(),
+		&crate::endpoint::administrator_token(&app.runtime.store.pool).await,
 		"POST",
 		"/api/authorization/acme",
 		json!({"expected_revision":1,"bundle":policy}),
@@ -1470,7 +1428,7 @@ async fn a_description_edit_requeues_an_image_its_writer_could_not_index(
 	policy["policies"].as_array_mut().unwrap().push(json!({"id":"bob-cannot-index","effect":"deny","subjects":{"ids":["bob"]},"actions":["semantic.write"],"resources":{"kinds":["*"]}}));
 	let (status, changed) = request(
 		&app,
-		&app.runtime.config.api_token.clone(),
+		&crate::endpoint::administrator_token(&app.runtime.store.pool).await,
 		"POST",
 		"/api/authorization/acme",
 		json!({"expected_revision":1,"bundle":policy}),

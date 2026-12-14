@@ -81,7 +81,7 @@ fn the_eligible_starter_may_answer() {
 }
 
 #[rstest]
-#[case::api_token(Some(alice(None)), started())]
+#[case::subject_credential(Some(alice(None)), started())]
 #[case::another_person(Some(alice(Some(Uuid::from_u128(6)))), started())]
 #[case::no_starter_recorded(Some(alice(Some(PERSON))), session(json!({})))]
 #[case::starter_is_another_subject(Some(alice(Some(PERSON))), session(json!({"starter_identity":PERSON,"starter_subject":"bob"})))]

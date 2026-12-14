@@ -46,7 +46,7 @@ def select_resources(m, bootstrap, environments, pool, service):
     bindings = env['gcip']['tenant_bindings']
     def tenant(label):
         return next(key for key, value in bindings.items() if value == label)
-    return dict(server=env['server_service_account'], worker=env['worker_service_account'],
+    return dict(server=env['server_service_account'], worker=env['worker_service_account'], egress=env['egress_service_account'],
         node=pool['config']['serviceAccount'], node_pool_service_account=pool['config']['serviceAccount'],
         node_pool=env['node_pool'], broker=config['broker_service_accounts']['test'], deploy=config['deploy_service_account'],
         control=f'aidash-sandbox-control@{app}.iam.gserviceaccount.com', delegate_target=f'aidash-sandbox-target@{app}.iam.gserviceaccount.com', own_tenant=tenant('sandbox-own'),
@@ -207,7 +207,7 @@ class Controls:
         # These KSAs are the workload-identity subjects bound by the applied
         # environment root (app Helm release). The egress label is an observed
         # policy input, never the source of the expected access decision.
-        workload_accounts = {'app-aidash-server': 'server', 'app-aidash-worker': 'worker'}
+        workload_accounts = {'app-aidash-server': 'server', 'app-aidash-worker': 'worker', 'app-aidash-egress-gateway': 'egress'}
         def expected_role(namespace, pod):
             labels = pod['metadata'].get('labels', {})
             if namespace != 'aidash-test' or 'aidash.run/runner' in labels:
@@ -221,7 +221,7 @@ class Controls:
             role = expected_role(namespace, pod)
             allowed = role is not None
             component = labels.get('app.kubernetes.io/component')
-            require(not allowed or component == role or (role == 'server' and component == 'egress'),
+            require(not allowed or component == role,
                     'workload role and service account disagree')
             label_matches = (labels.get('aidash.run/metadata-server') == 'allowed' if allowed
                              else 'aidash.run/metadata-server' not in labels)

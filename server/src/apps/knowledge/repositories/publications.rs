@@ -12,12 +12,19 @@ use uuid::Uuid;
 /// immutable source identity remains necessary for transitive body purge.
 pub(crate) async fn retained_source(lease: &mut Lease<'_>, id: Uuid) -> Result<(Uuid, i64)> {
 	let row = native::query(
-		&Query::select()
-			.columns(["source_id", "source_revision"].map(Alias::new))
-			.from(Alias::new("memory_publications"))
-			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
+		&crate::database::gateway_locks::select(
+			lease.tx(),
+			Query::select()
+				.columns(["source_id", "source_revision"].map(Alias::new))
+				.from(Alias::new("memory_publications"))
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.to_owned(),
+			LockType::Share,
+			"public.aidash_lock_publication(?)",
+			vec![Expr::value(id).into()],
+		)
+		.await?
+		.to_string(PostgresQueryBuilder),
 	)
 	.fetch_optional(&mut **lease.tx())
 	.await?
@@ -27,12 +34,19 @@ pub(crate) async fn retained_source(lease: &mut Lease<'_>, id: Uuid) -> Result<(
 
 pub(crate) async fn source(lease: &mut Lease<'_>, id: Uuid, revision: i64) -> Result<(Uuid, i64)> {
 	let row = native::query(
-		&Query::select()
-			.column(ColumnRef::Asterisk)
-			.from(Alias::new("memory_publications"))
-			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
+		&crate::database::gateway_locks::select(
+			lease.tx(),
+			Query::select()
+				.column(ColumnRef::Asterisk)
+				.from(Alias::new("memory_publications"))
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.to_owned(),
+			LockType::Share,
+			"public.aidash_lock_publication(?)",
+			vec![Expr::value(id).into()],
+		)
+		.await?
+		.to_string(PostgresQueryBuilder),
 	)
 	.fetch_optional(&mut **lease.tx())
 	.await?
@@ -52,12 +66,19 @@ pub(crate) async fn check(
 	reader: Option<Uuid>,
 ) -> Result<()> {
 	let row = native::query(
-		&Query::select()
-			.column(ColumnRef::Asterisk)
-			.from(Alias::new("memory_publications"))
-			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
+		&crate::database::gateway_locks::select(
+			lease.tx(),
+			Query::select()
+				.column(ColumnRef::Asterisk)
+				.from(Alias::new("memory_publications"))
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.to_owned(),
+			LockType::Share,
+			"public.aidash_lock_publication(?)",
+			vec![Expr::value(id).into()],
+		)
+		.await?
+		.to_string(PostgresQueryBuilder),
 	)
 	.fetch_optional(&mut **lease.tx())
 	.await?

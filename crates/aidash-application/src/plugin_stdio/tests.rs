@@ -340,6 +340,7 @@ impl StdioPluginHost for Host {
 				cpu: 1,
 				cpu_millis: None,
 				task_capacity: None,
+				task_reservation: Default::default(),
 				memory_bytes: 1,
 				capacity_bytes: 1,
 				docker_enabled: false,

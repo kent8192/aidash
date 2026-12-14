@@ -33,7 +33,7 @@ export function DefaultConductorModel({
         const fd = new FormData(e.currentTarget),
           id = String(fd.get("id")).trim(),
           version = String(fd.get("version")).trim();
-        if (Boolean(id) !== Boolean(version)) {
+        if (!id && version) {
           setNotice(t("topBoth"));
           return;
         }
@@ -43,10 +43,11 @@ export function DefaultConductorModel({
             tenant,
             id
               ? {
-                  model: { id, version },
+                  model: version ? { id, version } : { id },
                   reasoning_effort:
                     selected?.model.id === id &&
-                    selected.model.version === version
+                    (selected.model.version ?? "latest") ===
+                      (version || "latest")
                       ? selected.reasoning_effort
                       : null,
                 }
@@ -72,7 +73,12 @@ export function DefaultConductorModel({
       <Field label={t("topModelVersion")}>
         <Input
           name="version"
-          defaultValue={selected?.model.version ?? ""}
+          defaultValue={
+            selected?.model.version === "latest"
+              ? ""
+              : (selected?.model.version ?? "")
+          }
+          placeholder="latest"
           readOnly={!canUpdate}
         />
       </Field>

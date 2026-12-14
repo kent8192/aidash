@@ -1,6 +1,14 @@
 //! Operations available to the built-in Conductor of a conducted Thread.
 pub const ID: &str = "aidash.conductor";
-pub const VERSION: &str = "0.1.4";
+pub const VERSION: &str = "0.1.9";
+pub const REGISTRY_VERSION: &str = "0.1.8";
+pub const PLAYBOOK_VERSION: &str = "0.1.7";
+/// The first Conductor using written Threads.
+pub const THREADS_VERSION: &str = "0.1.6";
+pub const QUEUE_SIZING_VERSION: &str = "0.1.5";
+/// The first release with deferred page reading for request intake. Kept with
+/// its own guide text so Runs and Registry rows pinned to it stay valid.
+pub const INTAKE_VERSION: &str = "0.1.4";
 pub const TOPOLOGY_VERSION: &str = "0.1.3";
 pub const TASK_PLAN_TOOLS: &[&str] = &[
 	"task_plan_read",
@@ -13,8 +21,13 @@ pub const TASK_PLAN_TOOLS: &[&str] = &[
 pub const HANDOFF_VERSION: &str = "0.1.2";
 pub const PLANNING_VERSION: &str = "0.1.1";
 pub const PREVIOUS_VERSION: &str = "0.1.0";
-pub const SUPPORTED_VERSIONS: [&str; 5] = [
+pub const SUPPORTED_VERSIONS: [&str; 10] = [
 	VERSION,
+	REGISTRY_VERSION,
+	PLAYBOOK_VERSION,
+	THREADS_VERSION,
+	QUEUE_SIZING_VERSION,
+	INTAKE_VERSION,
 	TOPOLOGY_VERSION,
 	HANDOFF_VERSION,
 	PLANNING_VERSION,
@@ -24,7 +37,35 @@ pub const SUPPORTED_VERSIONS: [&str; 5] = [
 pub fn supports_version(version: &str) -> bool {
 	SUPPORTED_VERSIONS.contains(&version)
 }
+
+/// Versions with deferred exposure, the Task Plan and request-intake tools.
+pub fn is_intake_version(version: &str) -> bool {
+	matches!(
+		version,
+		VERSION
+			| REGISTRY_VERSION
+			| PLAYBOOK_VERSION
+			| THREADS_VERSION
+			| QUEUE_SIZING_VERSION
+			| INTAKE_VERSION
+	)
+}
+
+/// The tools the current Conductor version binds. `playbook_search` and
+/// `playbook_read` replace the former `topology_search` (contract section 3).
 pub const TOOLS: &[&str] = &[
+	"goal_propose",
+	"playbook_search",
+	"playbook_read",
+	"playbook_draft",
+	"topology_check",
+	"topology_apply",
+	"work_handoff",
+];
+
+/// The tools the pinned earlier Conductor versions bound. Their declarations
+/// must keep their exact bytes, so they keep `topology_search`.
+pub const LEGACY_TOOLS: &[&str] = &[
 	"goal_propose",
 	"topology_search",
 	"topology_check",
@@ -32,11 +73,27 @@ pub const TOOLS: &[&str] = &[
 	"work_handoff",
 ];
 
+/// Registry selection was developed alongside Playbooks. Its earlier
+/// guide still uses the saved Topology tools.
+pub fn uses_playbooks(version: &str) -> bool {
+	matches!(version, PLAYBOOK_VERSION | VERSION)
+}
+
+/// The tools one Conductor version binds.
+pub fn tools_for(version: &str) -> &'static [&'static str] {
+	if uses_playbooks(version) {
+		TOOLS
+	} else {
+		LEGACY_TOOLS
+	}
+}
+
 /// Operations a peer must consent to for a receiving team.
 pub const TEAM_TOOLS: &[&str] = &["topology_check", "topology_apply", "work_handoff"];
 
 pub fn allows(operation: &str) -> bool {
 	TOOLS.contains(&operation)
+		|| LEGACY_TOOLS.contains(&operation)
 		|| TASK_PLAN_TOOLS.contains(&operation)
 		|| matches!(
 			operation,
@@ -60,7 +117,10 @@ pub fn allows(operation: &str) -> bool {
 pub fn remote_exclusion(operation: &str) -> Option<&'static str> {
 	match operation {
 		"goal_propose" => Some("The receiving Conductor keeps the agreed Goal."),
-		"topology_search" => Some("The receiving Conductor designs its own team."),
+		"topology_search" | "playbook_search" | "playbook_read" => {
+			Some("The receiving Conductor designs its own team.")
+		}
+		"playbook_draft" => Some("A draft belongs to the Thread's home Registry."),
 		_ => None,
 	}
 }
@@ -96,6 +156,39 @@ fn planned_tasks(document: &str) -> impl Iterator<Item = crate::topology::task_p
 		})
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct PersonAssignment {
+	pub task: Option<String>,
+	pub seat: String,
+	pub person: String,
+}
+
+/// Extract the actual people named by an apply call, including replacements.
+pub fn person_assignments(document: &str, planned: bool) -> Vec<PersonAssignment> {
+	let mut people = Vec::new();
+	let mut collect = |task: Option<String>, team: crate::topology::Topology| {
+		for participant in team.participants {
+			if let crate::topology::Participant::Person { id, person, .. } = participant {
+				people.push(PersonAssignment {
+					task: task.clone(),
+					seat: id,
+					person,
+				});
+			}
+		}
+	};
+	if planned {
+		for task in planned_tasks(document) {
+			if let Some(team) = task.topology {
+				collect(Some(task.id), team);
+			}
+		}
+	} else if let Ok(team) = crate::topology::decode(document) {
+		collect(None, team);
+	}
+	people
+}
+
 /// A planned Node or External Agent seat uses the same exact-call approval as
 /// a Topology seat (ADR 0193).
 pub fn plan_names_grants(document: &str) -> bool {
@@ -116,6 +209,7 @@ pub fn plan_names_grants(document: &str) -> bool {
 /// of the receiving Card are never copied into that approval.
 pub fn approval_summary(arguments: &serde_json::Value) -> String {
 	use crate::topology::Participant;
+	let mut people = std::collections::BTreeSet::new();
 	let mut nodes = std::collections::BTreeSet::new();
 	let mut external_agents = std::collections::BTreeSet::new();
 	let mut writers = std::collections::BTreeMap::new();
@@ -146,7 +240,10 @@ pub fn approval_summary(arguments: &serde_json::Value) -> String {
 					Participant::ExternalAgent { external_agent, .. } => {
 						external_agents.insert(external_agent);
 					}
-					Participant::Agent { .. } | Participant::Person { .. } => {}
+					Participant::Person { person, .. } => {
+						people.insert(person);
+					}
+					Participant::Agent { .. } => {}
 				}
 			}
 		}
@@ -154,7 +251,7 @@ pub fn approval_summary(arguments: &serde_json::Value) -> String {
 	inputs.retain(|_, versions| !versions.is_empty());
 	format!(
 		"Approve this receiving team's grants and writing rights once? {}",
-		serde_json::json!({"nodes":nodes,"external_agents":external_agents,"writers":writers,"confirmed_messages":inputs,"call_digest":crate::registry::rules::digest(arguments)})
+		serde_json::json!({"people":people,"nodes":nodes,"external_agents":external_agents,"writers":writers,"confirmed_messages":inputs,"call_digest":crate::registry::rules::digest(arguments)})
 	)
 }
 
@@ -162,12 +259,19 @@ pub fn approval_summary(arguments: &serde_json::Value) -> String {
 pub fn permits(agent: &str, version: &str, operation: &str) -> bool {
 	if agent == ID {
 		supports_version(version)
-			&& (allows(operation)
-				|| (version == VERSION
-					&& (crate::registry::bindings::EXPOSURE_TOOLS.contains(&operation)
-						|| operation == crate::registry::bindings::SKILL_ASSET_READ)))
+			&& ((allows(operation)
+				// Each version keeps the tool set it was declared with.
+				&& if uses_playbooks(version) {
+					operation != "topology_search"
+				} else {
+					!matches!(operation, "playbook_search" | "playbook_read" | "playbook_draft")
+				}) || (is_intake_version(version)
+				&& (crate::registry::bindings::EXPOSURE_TOOLS.contains(&operation)
+					|| operation == crate::registry::bindings::SKILL_ASSET_READ)))
 	} else {
-		!TOOLS.contains(&operation) && !TASK_PLAN_TOOLS.contains(&operation)
+		!TOOLS.contains(&operation)
+			&& !LEGACY_TOOLS.contains(&operation)
+			&& !TASK_PLAN_TOOLS.contains(&operation)
 	}
 }
 
@@ -184,7 +288,7 @@ pub fn permits_tool(
 	}
 	match descriptor.preinstalled_effect() {
 		Some(effect) => {
-			version == VERSION
+			is_intake_version(version)
 				&& descriptor.tier != super::providers::ToolTier::Provider
 				&& effect == super::ToolEffect::ReadOnly
 				&& contract.behavior.effect == super::ToolEffect::ReadOnly
@@ -203,7 +307,7 @@ mod tests {
 	#[test]
 	fn a_receiving_approval_names_the_onward_node_without_copying_private_instructions() {
 		let node = "aidash://receiver/peer";
-		let document = serde_json::json!({"participants":[{"id":"exit","node":node,"why":"supplier"}],"shape":{"one":"exit","why":"supplier"},"threads":[],"entry_points":["exit"],"exit_points":["exit"],"why_entry_exit":"supplier"});
+		let document = serde_json::json!({"participants":[{"id":"exit","node":node,"why":"supplier"}],"threads":[],"entry_points":["exit"],"exit_points":["exit"],"why_entry_exit":"supplier"});
 		let args = serde_json::json!({"document":document.to_string()});
 		let summary = approval_summary(&args);
 		assert!(summary.contains(node));
@@ -215,7 +319,7 @@ mod tests {
 		// A Node seat needs an approval; the same seat in a document the
 		// validation refuses does not, because the refusal grants nothing.
 		let node = "aidash://receiver/peer";
-		let valid = serde_json::json!({"participants":[{"id":"exit","node":node,"why":"supplier"}],"shape":{"one":"exit","why":"supplier"},"threads":[],"entry_points":["exit"],"exit_points":["exit"],"why_entry_exit":"supplier"});
+		let valid = serde_json::json!({"participants":[{"id":"exit","node":node,"why":"supplier"}],"threads":[],"entry_points":["exit"],"exit_points":["exit"],"why_entry_exit":"supplier"});
 		assert!(!grants_nothing(&valid.to_string()));
 		let mut refused = valid.clone();
 		refused["unknown_field"] = serde_json::json!(true);
@@ -230,7 +334,7 @@ mod tests {
 			"id":"audit", "deliverable":"The audit", "completion_criteria":"Signed result",
 			"topology":{
 				"participants":[{"id":"seat","node":"aidash://receiver/audit","why":"Local evidence"}],
-				"shape":{"one":"seat","why":"One owner"},"threads":[],"entry_points":["seat"],"exit_points":["seat"],"why_entry_exit":"Own the audit"
+				"threads":[],"entry_points":["seat"],"exit_points":["seat"],"why_entry_exit":"Own the audit"
 			}
 		});
 		let change = |task| {

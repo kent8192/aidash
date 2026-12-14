@@ -912,7 +912,8 @@ pub fn search(
 		.filter(|(score, _)| tokens.is_empty() || *score > 0)
 		.collect::<Vec<_>>();
 	scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.alias.cmp(&b.1.alias)));
-	let offset = match cursor {
+	// Strict model outputs fill an omitted cursor with "": that is the first page.
+	let offset = match cursor.filter(|cursor| !cursor.trim().is_empty()) {
 		None => 0,
 		Some(cursor) => cursor
 			.parse::<usize>()

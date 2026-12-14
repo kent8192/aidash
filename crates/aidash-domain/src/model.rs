@@ -62,6 +62,9 @@ pub struct ModelConfig {
 	/// Maximum completion size supported by the provider.
 	pub provider_max_output_tokens: u32,
 	pub modalities: Vec<String>,
+	/// Maximum images accepted in one request. Omitted when the route has no declared cap.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub max_images_per_request: Option<u32>,
 	/// Administrator-approved evidence for exact OpenRouter route tags. The
 	/// catalog and ZDR APIs are checked again before every media inference.
 	#[serde(default)]
@@ -579,12 +582,11 @@ impl ModelConfig {
 		&self,
 		parts: &[crate::provider::ContentPart],
 	) -> bool {
-		self.has_current_media_route(parts.iter().filter_map(|part| match part {
-			crate::provider::ContentPart::Image { media_type, .. }
-			| crate::provider::ContentPart::EncodedImage { media_type, .. } => Some(media_type.as_str()),
-			crate::provider::ContentPart::Audio { format, .. } => Some(format.as_str()),
-			crate::provider::ContentPart::Text(_) => None,
-		}))
+		self.has_current_media_route(
+			parts
+				.iter()
+				.filter_map(crate::provider::ContentPart::route_format),
+		)
 	}
 
 	/// Whether a current route accepts `media_type` (an image MIME type or an
@@ -593,7 +595,7 @@ impl ModelConfig {
 		self.has_current_media_route([media_type])
 	}
 
-	fn has_current_media_route<'a>(&self, formats: impl IntoIterator<Item = &'a str>) -> bool {
+	pub fn has_current_media_route<'a>(&self, formats: impl IntoIterator<Item = &'a str>) -> bool {
 		let formats: Vec<_> = formats.into_iter().collect();
 		if formats.is_empty() || self.uses_plan_connection() {
 			return true;

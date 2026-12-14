@@ -245,6 +245,16 @@ async fn publish(
 		}
 		Err(error) => return Err(error),
 	};
+	// Files the Task wrote outside the Fold Scope are not published; name them
+	// in the Completion Message instead of dropping them silently (#1448).
+	let not_folded = scope.not_folded(
+		entries
+			.iter()
+			.filter(|(_, e)| matches!(e, Entry::File { .. }))
+			.map(|(p, _)| p.as_str()),
+		children,
+		&rules,
+	);
 	let mut changes: BTreeMap<_, _> = changes(&scope, ancestor, &entries, &rules)
 		.into_iter()
 		.map(|(p, entry)| (p, Change::Upper(entry)))
@@ -437,6 +447,9 @@ async fn publish(
 		.await?;
 	}
 	layer.cleanup_receipt = Some(reinhardt::db::orm::Json(serde_json::to_value(receipt)?));
+	if let Some(notice) = aidash_domain::scratch::fold::not_folded_notice(&not_folded) {
+		report.push_str(&notice);
+	}
 	Ok(accepted)
 }
 

@@ -57,6 +57,10 @@ fn scope() -> Scope {
 			created_at: now,
 		},
 		message: Message {
+			causing_event: None,
+			dedup_key: None,
+			trace_id: None,
+
 			id: Uuid::from_u128(13),
 			thread_id: thread,
 			sender: "saved-sender".into(),

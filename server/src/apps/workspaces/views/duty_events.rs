@@ -37,6 +37,20 @@ pub async fn create(
 	crate::http::json(execute(&runtime, actor, Operation::Create(id, kind)).await)
 }
 
+/// Replace only this webhook trigger's signing secret.
+#[post(
+	"/api/duties/{id}/triggers/{trigger}/replace-secret",
+	name = "duty-webhook-replace-secret",
+	auth = "protected"
+)]
+pub async fn replace_secret(
+	#[inject] runtime: Federation,
+	#[inject] actor: Actor,
+	Path((id, trigger)): Path<(Uuid, Uuid)>,
+) -> ViewResult<Response> {
+	crate::http::json(execute(&runtime, actor, Operation::ReplaceSecret(id, trigger)).await)
+}
+
 #[delete(
 	"/api/duties/{id}/triggers/{trigger}",
 	name = "duty-trigger-delete",

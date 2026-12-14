@@ -12,6 +12,41 @@ use uuid::Uuid;
 // with many files still owns its object locks.
 static UPLOAD_CLEANUP: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
+/// Serialize verified publication and cross-Cell adoption with local collection.
+/// Return the size already charged to this Cell, if present.
+pub(crate) async fn lock_blob(
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	digest: &str,
+) -> Result<Option<i64>> {
+	use reinhardt::query::IntoIden;
+	let lock = format!("core-blob:{tenant}:{digest}");
+	crate::database::native::query(
+		&Query::select()
+			.expr(SimpleExpr::FunctionCall(
+				"pg_advisory_xact_lock".into_iden(),
+				vec![SimpleExpr::FunctionCall(
+					"hashtextextended".into_iden(),
+					vec![Expr::value(lock).into(), Expr::value(0_i64).into()],
+				)],
+			))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **tx)
+	.await?;
+	let size = crate::database::native::query_scalar(
+		&Query::select()
+			.column("size")
+			.from("core_blobs")
+			.and_where(Expr::col("tenant").eq(tenant))
+			.and_where(Expr::col("digest").eq(digest))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **tx)
+	.await?;
+	Ok(size)
+}
+
 struct ObjectReservation<'a> {
 	id: Uuid,
 	area: Option<Uuid>,
@@ -156,27 +191,7 @@ impl PendingObject {
 		// The digest lock serializes writers without holding a Tenant quota row
 		// while the object store receives bytes.
 		let mut blob_tx = self.pool.begin(&TenancyScope::tenant(&tenant)?).await?;
-		let lock = format!("core-blob:{tenant}:{hash}");
-		crate::database::native::query(
-			&Query::select()
-				.expr(SimpleExpr::CustomWithExpr(
-					"(pg_advisory_xact_lock(hashtextextended(?, 0)))".into(),
-					vec![Expr::value(lock).into()],
-				))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut *blob_tx)
-		.await?;
-		let existing: Option<i64> = crate::database::native::query_scalar(
-			&Query::select()
-				.column(Alias::new("size"))
-				.from(Alias::new("core_blobs"))
-				.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(&tenant)))
-				.and_where(Expr::col(Alias::new("digest")).eq(Expr::value(&hash)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_optional(&mut *blob_tx)
-		.await?;
+		let existing = lock_blob(&mut blob_tx, &tenant, &hash).await?;
 		let store = self.runtime.blob_store().await?;
 		if let Some(size) = existing {
 			if size != self.size as i64 {

@@ -13,7 +13,7 @@ pub struct TenantExecutionSettings {
 	pub lease_recovery_limit: i32,
 	#[field(default = 365)]
 	pub archived_thread_retention_days: i32,
-	/// The person-owned maximum `rounds` a Topology ring or loop may choose,
+	/// The Tenant rounds ceiling for bounded and unbounded Back Passes,
 	/// 1 to 1000, 32 by default (ADR 0193).
 	#[field(default = 32)]
 	pub topology_max_rounds: i32,

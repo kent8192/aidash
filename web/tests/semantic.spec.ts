@@ -1,5 +1,6 @@
 import { test, expect } from "@playwright/test";
 import {
+  deploymentAdministratorToken,
   installBearerDashboard,
   selectDashboardLanguage,
 } from "./auth-fixture";
@@ -24,11 +25,11 @@ test("semantic dashboard configures, searches, reconfigures and deletes persiste
   const id = `semantic-${randomUUID()}`;
   const tenant = await createTenant(
     request,
-    "acceptance-access-token",
+    deploymentAdministratorToken(),
     `tenant-${id}`,
   );
   const policy = await request.post(`/api/authorization/${tenant}`, {
-    headers: { authorization: "Bearer acceptance-access-token" },
+    headers: { authorization: `Bearer ${deploymentAdministratorToken()}` },
     data: {
       expected_revision: 1,
       bundle: {

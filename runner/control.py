@@ -9,8 +9,7 @@ import base64
 from datetime import datetime
 import fcntl
 import hashlib
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import hmac
+from http.server import BaseHTTPRequestHandler
 import json
 import os
 from pathlib import Path
@@ -29,6 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from allocation_usage import AllocationJournal, FINALIZER
 from runner_journal import Rejected, identity, save, sync_directory
 import runner_log
+import workload_tls
 from runner_log import get_logger
 from execution_pod import (ExecutionPodController, ExecutionPodError, PodStartupWait, preview_ingress_from_legacy,
                            v2_network_policy, v2_preview_ingress, quantity_bytes)
@@ -49,6 +49,9 @@ DOCUMENT_COMMAND = re.compile(r"python -I /opt/aidash/(extract\.py( --count| [1-
 # sandbox volume, never in memory; a stage that would pass this share of that
 # volume is refused by name, like an Execution Pod command (runner_disk_full).
 RUNNER_DISK_LIMIT_PERCENT = 90
+# Execution Pod admission re-probes after a failure (#1477).
+ADMISSION_RETRY_SECONDS = 10
+ADMISSION_RETRY_MAX_SECONDS = 300
 # A declared output is one file directly under /work.
 OUTPUT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 # The collector returns at most this much of a file per read.
@@ -154,6 +157,7 @@ class Runner(AllocationJournal):
     # Set once the startup isolation proof passes. Without it the Runner takes
     # no new work and restarts nothing it recovered; stops and status still work.
     proven = False
+    _pending_admission_probe = None
 
     def __init__(self, config):
         self.config = config
@@ -190,9 +194,6 @@ class Runner(AllocationJournal):
             save(identity_path, str(uuid.uuid4()))
         self.instance = json.loads(identity_path.read_bytes())
         self.initialize_allocations(fresh_instance=fresh_instance)
-        self.token = os.environ[config["token_env"]]
-        if len(self.token) < 32:
-            raise ValueError("runner token must have at least 32 characters")
         # A Kubernetes namespace is an RFC 1123 label, which may be one character.
         if not re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?", config["namespace"]):
             raise ValueError("invalid dedicated namespace")
@@ -249,7 +250,7 @@ class Runner(AllocationJournal):
         self.task_admission_waiting = False
         if self.proven:
             self.activate_execution_pods()
-            if self.task_admission_waiting:
+            if self.execution_pods.config.get('enabled') and not self.execution_pods.admitted:
                 threading.Thread(target=self.retry_task_admission, daemon=True).start()
         else:
             # Execution Pods stay unadmitted: commands already running are watched, none are accepted.
@@ -450,6 +451,50 @@ class Runner(AllocationJournal):
         return subprocess.run(self.command + arguments, stdin=source or subprocess.DEVNULL, stdout=destination or subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL, env=self.environment, timeout=timeout, check=True)
 
+    def kube_stream(self, arguments, request, destination, relay, timeout=45):
+        """Run the fixed ACP helper with stdin kept open after the job line.
+
+        Every stdout line goes to `destination` except permission requests,
+        which go to `relay.request(frame)`. `relay.opened(send)` hands over the
+        function that writes one answer line to the helper's stdin, and
+        `relay.closed()` is called when the helper ends.
+        """
+        proc = subprocess.Popen(self.command + arguments, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, env=self.environment)
+        stdin_lock = threading.Lock()
+
+        def send(line):
+            with stdin_lock:
+                proc.stdin.write(line + b'\n')
+                proc.stdin.flush()
+
+        watchdog = threading.Timer(timeout, proc.kill)
+        watchdog.daemon = True
+        watchdog.start()
+        try:
+            relay.opened(send)
+            send(request)
+            for line in iter(lambda: proc.stdout.readline(8 * 1048576 + 1), b''):
+                frame = relay.frame(line)
+                if frame is None:
+                    destination.write(line)
+                else:
+                    relay.request(frame)
+            proc.wait()
+        finally:
+            watchdog.cancel()
+            relay.closed()
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            for stream in (proc.stdin, proc.stdout):
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        if proc.returncode:
+            raise subprocess.CalledProcessError(proc.returncode, arguments)
+
     def kube_json(self, arguments, data=None):
         return json.loads(self.kube(arguments, data).stdout)
 
@@ -490,20 +535,42 @@ class Runner(AllocationJournal):
                     self.execution_pods.config[key] = config[key]
 
     def retry_task_admission(self):
-        while self.task_admission_waiting:
-            time.sleep(10)
+        """Probe again until admission passes (#1477). A failure at startup may be
+        a dependency that is not ready yet, such as the egress gateway, so every
+        failure is retried; nothing is accepted until a probe passes. A full node
+        cache keeps the short pace; other failures back off to five minutes."""
+        delay = ADMISSION_RETRY_SECONDS
+        while self.execution_pods.config.get('enabled') and not self.execution_pods.admitted:
+            time.sleep(delay)
             self.activate_execution_pods()
+            delay = (ADMISSION_RETRY_SECONDS if self.task_admission_waiting
+                     else min(delay * 2, ADMISSION_RETRY_MAX_SECONDS))
+
+    def _cleanup_admission_probe(self):
+        from task_pods import allocation_key
+
+        if self._pending_admission_probe is None:
+            return
+        controller, binding = self._pending_admission_probe
+        try:
+            controller.delete(allocation_key(binding))
+            self.task_pods.forget(binding)
+        except Exception as failure:
+            detail = str(failure) or type(failure).__name__
+            raise RuntimeError('admission cleanup failed: ' + detail) from failure
+        self._pending_admission_probe = None
 
     def activate_execution_pods(self):
         """Enable Task Pods after a disposable placement passes admission."""
         config = self.execution_pods.config
-        self.execution_pods.admission_error = 'Execution Pods are disabled'
         if not config.get('enabled'):
+            self.execution_pods.admission_error = 'Execution Pods are disabled'
             return
         from task_layer import EMPTY_MANIFEST
-        from task_pods import allocation_key
+        from task_pods import allocation_key, select_image_source
         try:
-            from task_pods import select_image_source
+            # Finish retiring the previous probe before allocating any new resources.
+            self._cleanup_admission_probe()
             config['resolved_image_source'] = select_image_source(self, config)
             self.execution_pods.sweep_canaries()
             if config.get('allow_docker'):
@@ -522,7 +589,6 @@ class Runner(AllocationJournal):
                            pod_generation=1, task_generation=1, scratch_space_id=str(uuid.uuid4()),
                            base_manifest=EMPTY_MANIFEST, manifest_bytes=2)
             scratch_id = allocation_key(binding)
-            controller = None
             error = None
             cache_full = False
             try:
@@ -532,8 +598,9 @@ class Runner(AllocationJournal):
                             'capacity_bytes': config.get('admission_capacity_bytes', 5 << 30),
                             'docker_enabled': False}
                 # The disposable startup admission precedes the server's lease loop.
-                self.task_pods.deadlines[(allocation, 1)] = int(time.time()) + 1900
                 controller = self.task_pods.controller(binding)
+                self._pending_admission_probe = controller, binding
+                self.task_pods.deadlines[(allocation, 1)] = int(time.time()) + 1900
                 controller.admitted = True  # Only the disposable probe may run before admission.
                 deadline = time.monotonic() + 300
                 while True:
@@ -549,13 +616,10 @@ class Runner(AllocationJournal):
                 error = str(failure) or type(failure).__name__
                 cache_full = isinstance(failure, ExecutionPodError) and failure.code == 'node_cache_full'
             try:
-                if controller:
-                    controller.delete(scratch_id)
-                    self.task_pods.forget(binding)
-            except Exception as failure:
+                self._cleanup_admission_probe()
+            except RuntimeError as failure:
                 cache_full = False
-                detail = str(failure) or type(failure).__name__
-                error = (error + '; ' if error else '') + 'admission cleanup failed: ' + detail
+                error = (error + '; ' if error else '') + str(failure)
                 break
             if not error or cache_full:
                 break
@@ -1083,6 +1147,27 @@ class Runner(AllocationJournal):
                           container_name=container_name, cpu=settings['cpu'],
                           memory_bytes=settings['memory_bytes'], capacity_bytes=settings['capacity_bytes'],
                           **fields)
+
+    def guard_pod_usage(self, pod, container_name, container_id, epoch):
+        """Read the Pod cgroup counters through the node guard (D3).
+
+        The reservation controller calls this every 10 s for a live Task Pod, so
+        it carries no profile fields: ``v2_usage`` only proves the Sentry binding
+        and reads the host cgroup.
+        """
+        name = pod['metadata']['name']
+        if not re.fullmatch(r'scratch-[0-9a-f]{48}', name):
+            raise ValueError('invalid Scratch Space Pod name')
+        area = str(uuid.UUID(hex=name[8:40]))
+        entries = pod['spec']['initContainers'] if container_name == 'helpers' else pod['spec']['containers']
+        image = next(item['image'] for item in entries if item['name'] == container_name)
+        if image != self.execution_pods.config['helper_image']:
+            raise ValueError('Execution Pod helper image differs from the verified image')
+        record = {'operation_id': area, 'area_id': area, 'pod_uid': pod['metadata']['uid'],
+                  'container_id': container_id, 'epoch': epoch, 'image': image,
+                  'cluster_node': pod['spec']['nodeName']}
+        return self.guard(record, 'v2_usage', protocol='aidash-runner/2', pod_name=name,
+                          container_name=container_name)
 
     def terminate_execution_pod(self, guard):
         name = guard['pod_name']
@@ -1829,10 +1914,12 @@ class Runner(AllocationJournal):
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
+    def authorize(self):
+        workload_tls.authorize(self.connection, self.command, self.path)
+
     def handle_request(self):
         runner = self.server.runner
-        if not hmac.compare_digest(self.headers.get("Authorization", ""), "Bearer " + runner.token):
-            raise Rejected(401, "runner authentication required")
+        self.authorize()
         path = urlsplit(self.path).path
         if path == '/v3/external-agent-jobs' or path.startswith('/v3/external-agent-jobs/'):
             return self.external_agent_job(runner, path)
@@ -1872,6 +1959,8 @@ class Handler(BaseHTTPRequestHandler):
             batch = json.loads(self.rfile.read(size))
             for row in batch['pods']:
                 runner.task_pods.confirm((identity(row['pod_id']), row['generation']), batch['expires_at'])
+            for row in batch.get('retire', []):
+                runner.task_pods.retire(identity(row['pod_id']), row['generation'])
             return {'confirmed': True}
         if self.command == 'POST' and path == '/v3/task-pool/reconcile':
             size = int(self.headers.get('Content-Length', '0'))
@@ -1989,7 +2078,7 @@ class Handler(BaseHTTPRequestHandler):
                 return jobs.input_chunk(operation, file_id, offset, data)
             if self.command == 'GET' and transfer_kind == 'artifacts':
                 return jobs.output_chunk(operation, file_id, offset)
-        match = re.fullmatch(r'/v3/external-agent-jobs/([0-9a-f-]{36})(/cancel|/ack|/auth|/auth/callback|/start)?', path)
+        match = re.fullmatch(r'/v3/external-agent-jobs/([0-9a-f-]{36})(/cancel|/ack|/auth|/auth/callback|/start|/permissions/[0-9A-Za-z_-]{1,64})?', path)
         if match:
             if self.command == 'GET' and match[2] is None:
                 return jobs.status(match[1])
@@ -2001,6 +2090,12 @@ class Handler(BaseHTTPRequestHandler):
                     raise Rejected(413, 'External Agent callback request limit')
                 payload = json.loads(self.rfile.read(size))
                 return jobs.deliver_auth_callback(match[1], payload.get('callback_url'))
+            if self.command == 'POST' and match[2] and match[2].startswith('/permissions/'):
+                size = int(self.headers.get('Content-Length', '0'))
+                if not 0 < size <= 4096:
+                    raise Rejected(413, 'External Agent permission answer limit')
+                payload = json.loads(self.rfile.read(size))
+                return jobs.answer_permission(match[1], match[2][len('/permissions/'):], payload.get('answer'))
             if self.command == 'POST' and match[2] == '/start':
                 return jobs.commit_inputs(match[1])
             if self.command == 'POST' and match[2] == '/cancel':
@@ -2019,7 +2114,11 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/v2/pods/stop':
             return controller.stop(request['scratch_space_id'])
         if path == '/v2/pods/delete':
-            return controller.delete(request['scratch_space_id'])
+            # Only the server's Task Layer cleanup retries a pending purge.
+            # Admission and local maintenance call delete directly and wait.
+            return controller.delete(
+                request['scratch_space_id'], defer_storage='claim_name' in controller.config
+            )
         if path == '/v2/commands/submit':
             return controller.submit_command(request)
         if path == '/v2/commands/result':
@@ -2134,8 +2233,7 @@ class Handler(BaseHTTPRequestHandler):
         # unread bytes are parsed as the next request (or reset the peer).
         unread = self.command == 'PATCH'
         try:
-            if not hmac.compare_digest(self.headers.get('Authorization', ''), 'Bearer ' + self.server.runner.token):
-                raise Rejected(401, 'runner authentication required')
+            self.authorize()
             match = re.fullmatch(r'/v3/spaces/([0-9A-Fa-f-]{36})/base/blobs/([0-9a-f]{64})', urlsplit(self.path).path)
             if match is None:
                 raise Rejected(404, 'runner route unavailable')
@@ -2232,7 +2330,8 @@ def main():
         profile = json.loads(Path(os.environ["AIDASH_CAPABILITY_PROFILE"]).read_bytes())
         config = dict(profile, **profile["runner"])
         runner = Runner(config)
-        server = ThreadingHTTPServer((config["listen_host"], config["listen_port"]), Handler)
+        server = workload_tls.WorkloadServer((config["listen_host"], config["listen_port"]), Handler,
+                                            os.environ.get("AIDASH_WORKLOAD_DIR", "/run/aidash/workload"))
         server.runner = runner
         server.serve_forever()
     except BaseException:

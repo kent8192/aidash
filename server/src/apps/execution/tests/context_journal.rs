@@ -286,7 +286,7 @@ async fn export_tracks_cross_run_reads_and_refuses_them_without_run_read(
 	policy["policies"].as_array_mut().unwrap().push(json!({"id":"deny-journal-run-read","effect":"deny","subjects":{"any":true},"actions":["run.read"],"resources":{"kinds":["run"]}}));
 	let (status, body) = request(
 		&app,
-		&f.config.api_token,
+		&common::administrator_token(&f.store.pool).await,
 		"POST",
 		"/api/authorization/acme",
 		json!({"expected_revision":1,"bundle":policy}),

@@ -408,6 +408,12 @@ impl ExecutionAdmissionSession for Admission<'_> {
 		.await
 		.map_err(Into::into)
 	}
+	async fn latest_executor(&mut self, agent: &EntityRef) -> Result<EntityRef> {
+		let entry =
+			crate::authorization::catalog::resolve(self.access, agent, "agent", "agent.execute")
+				.await?;
+		Ok(EntityRef::from(&entry))
+	}
 	async fn executable_entry(&mut self, agent: &EntityRef) -> Result<Entry> {
 		catalog::entry(self.access, agent, "agent.execute")
 			.await
@@ -434,6 +440,13 @@ impl ExecutionAdmissionSession for Admission<'_> {
 		task_model: Option<&aidash_domain::TaskModel>,
 		entry: &Entry,
 	) -> Result<aidash_domain::registry::bindings::BindingSnapshot> {
+		let mut selected = task_model.cloned();
+		if entry.config["model"].is_null()
+			&& let Some(model) = &mut selected
+		{
+			crate::authorization::catalog::pin_task_model(self.access, model).await?;
+		}
+		let task_model = selected.as_ref();
 		let caller = if entry.id == aidash_domain::tool::conductor::ID {
 			self.access.subjects.clone()
 		} else {

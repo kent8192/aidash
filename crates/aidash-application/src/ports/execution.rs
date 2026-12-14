@@ -113,6 +113,7 @@ impl ToolSlots {
 	}
 }
 pub struct HumanMediaBatch {
+	pub references: Vec<(i64, aidash_domain::media::MediaReference)>,
 	pub parts: Vec<ContentPart>,
 	pub through_seq: Option<i64>,
 	pub has_more: bool,
@@ -488,6 +489,14 @@ pub trait ExecutionCatalog: Send + Sync {
 	fn skill_instructions(&self, entry: &Entry) -> Result<String>;
 	fn content_digest(&self, content: &str) -> String;
 }
+/// The receiving Node's view of a handoff. The Goal comes from the admitted
+/// grant and remains authoritative even when the sending Tenant is different.
+#[derive(Clone)]
+pub enum NodeHandoffOrigin {
+	SameTenant,
+	OtherTenant { goal: String },
+}
+
 #[async_trait]
 pub trait ExecutionHome: Send + Sync {
 	async fn human_request(
@@ -519,7 +528,15 @@ pub trait ExecutionHome: Send + Sync {
 
 	fn local(&self) -> bool;
 	fn has_local_authority(&self) -> bool;
+	/// Homes without a verified Node handoff report no origin.
+	async fn node_handoff_origin(&self) -> Result<Option<NodeHandoffOrigin>> {
+		Ok(None)
+	}
 	async fn task(&self) -> Result<Task>;
+	/// Reasons still needed before the Conductor can finish an adapted Playbook.
+	async fn pending_playbook_omissions(&self) -> Result<Vec<String>> {
+		Ok(Vec::new())
+	}
 	async fn claim(&self, task: &Task, agent: &Entry) -> Result<Task>;
 	async fn transition(&self, next: TaskStatus) -> Result<Task>;
 	async fn read_record(&self, kind: &str, id: &str) -> Result<Value>;
@@ -650,6 +667,23 @@ pub trait InferenceReservation: Send {
 	/// one can abort.
 	async fn abort(self: Box<Self>) -> Result<()>;
 }
+
+/// First delivery must match the selection. Replay can omit a replaced Scratch version.
+#[derive(Clone, Copy)]
+pub enum MediaRequest<'a> {
+	Selected(&'a [aidash_domain::media::ModelMedia]),
+	Replay(&'a aidash_domain::media::ModelMedia),
+}
+
+impl<'a> MediaRequest<'a> {
+	pub fn selections(self) -> &'a [aidash_domain::media::ModelMedia] {
+		match self {
+			Self::Selected(selections) => selections,
+			Self::Replay(selection) => std::slice::from_ref(selection),
+		}
+	}
+}
+
 #[async_trait]
 pub trait ExecutionAuthority: Send + Sync {
 	fn is_remote(&self) -> bool;
@@ -729,10 +763,7 @@ pub trait ExecutionAuthority: Send + Sync {
 		approval: Uuid,
 		settlement: crate::ports::capabilities::approvals::Settlement,
 	) -> Result<bool>;
-	async fn model_media(
-		&self,
-		selections: &[aidash_domain::media::ModelMedia],
-	) -> Result<Vec<ContentPart>>;
+	async fn model_media(&self, request: MediaRequest<'_>) -> Result<Vec<ContentPart>>;
 	async fn human_message_media(
 		&self,
 		messages: &[(i64, Uuid, usize)],

@@ -637,7 +637,6 @@ test("a Tool call approval shows the exact call and is allowed once, for this Ru
         name: "topology_apply",
         arguments: {
           document: JSON.stringify({
-            shape: { one: "review", why: "Focused review" },
             participants: [
               {
                 id: "review",

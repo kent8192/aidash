@@ -31,6 +31,11 @@ impl ToolOperations for Operations {
 		"aidash://fixture".parse().unwrap()
 	}
 
+	async fn conduct(&self, operation: &str, input: Value, _key: &str) -> Result<Value> {
+		self.record("conduct");
+		Ok(json!({"operation":operation,"input":input}))
+	}
+
 	async fn journal_query(
 		&self,
 		code: &str,
@@ -576,6 +581,12 @@ async fn journal_fallback_searches_and_reads_only_the_requested_range(fixture: F
 		.unwrap();
 	assert_eq!(first["results"].as_array().unwrap().len(), 20);
 	assert_eq!(first["next_cursor"], "20");
+	// Strict model outputs send an omitted cursor as "": the first page.
+	let blank = search
+		.invoke(&ctx, json!({"query":"repeated","cursor":""}), "")
+		.await
+		.unwrap();
+	assert_eq!(blank, first);
 	let second = search
 		.invoke(
 			&ctx,
@@ -722,7 +733,8 @@ async fn agent_discovery_ignores_blank_filters(
 	#[case] expected_query: Option<&str>,
 ) {
 	let tool = builtins().remove("agent_discover").unwrap();
-	let input = json!({"query":query,"capability":"","language":"","tag":" ","model":""});
+	let input =
+		json!({"query":query,"capability":"","language":"","tag":" ","model":"","skill":" "});
 	let context = ToolContext {
 		run: &fixture.run,
 		operations: &fixture.operations,
@@ -734,6 +746,7 @@ async fn agent_discovery_ignores_blank_filters(
 	assert!(search.language.is_none());
 	assert!(search.tag.is_none());
 	assert!(search.model.is_none());
+	assert!(search.skill.is_none());
 	assert_eq!(
 		*fixture.operations.calls.lock().unwrap(),
 		["agent.discover"]
@@ -746,7 +759,7 @@ fn conducted_discovery_offers_filters_that_registry_search_accepts() {
 	let spec = tool.declaration();
 	let filters = spec.parameters["properties"].as_object().unwrap();
 	assert!(!filters.is_empty());
-	assert!(!filters.contains_key("skill"));
+	assert!(filters.contains_key("skill"));
 	for field in filters.keys() {
 		let input = json!({(field):"example"});
 		super::check_call_arguments("test", &spec.parameters, &input).unwrap();
@@ -758,25 +771,109 @@ fn conducted_discovery_offers_filters_that_registry_search_accepts() {
 }
 
 #[test]
-fn conducted_goal_can_omit_the_topology_but_cannot_name_an_empty_one() {
+fn conducted_goal_can_omit_playbooks_but_cannot_name_an_empty_one() {
 	let tool = builtins().remove("goal_propose").unwrap();
 	let schema = tool.declaration().parameters;
 	for input in [
 		json!({"goal":"Publish the report"}),
-		json!({"goal":"Publish the report","saved_topology":null}),
-		json!({"goal":"Publish the report","saved_topology":{"id":"report-team","version":"1.0.0"}}),
+		json!({"goal":"Publish the report","playbooks":[]}),
+		json!({"goal":"Publish the report","playbooks":[{"id":"report-team","version":"1.0.0"}]}),
 	] {
 		super::check_call_arguments("test", &schema, &input).unwrap();
 	}
 	for input in [
-		json!({"goal":"Publish the report","saved_topology":{"id":"","version":""}}),
-		json!({"goal":"Publish the report","saved_topology":{"id":"report-team"}}),
+		json!({"goal":"Publish the report","playbooks":[{"id":"","version":""}]}),
+		json!({"goal":"Publish the report","playbooks":[{"version":"1.0.0"}]}),
+		json!({"goal":"Publish the report","playbooks":[{"id":"a"},{"id":"b"},{"id":"c"},{"id":"d"}]}),
 	] {
 		assert!(matches!(
 			super::check_call_arguments("test", &schema, &input),
 			Err(Error::Invalid(_))
 		));
 	}
+}
+
+#[test]
+fn playbook_read_and_goal_propose_accept_implicit_latest_and_exact_versions() {
+	let tools = builtins();
+	let read = &tools["playbook_read"].schema;
+	let propose = &tools["goal_propose"].schema;
+	for (reference, valid) in [
+		(json!({"id":"report-team"}), true),
+		(json!({"id":"report-team","version":"latest"}), true),
+		(
+			json!({"id":"report-team","version":"2.0.0-rc.1+build.7"}),
+			true,
+		),
+		(json!({"id":"report-team","version":"2.x"}), false),
+		(json!({"id":""}), false),
+	] {
+		let input = json!({"goal":"Publish the report","playbooks":[reference]});
+		assert_eq!(
+			super::check_call_arguments("test", read, &reference).is_ok(),
+			valid,
+			"{reference}"
+		);
+		assert_eq!(
+			super::check_call_arguments("test", propose, &input).is_ok(),
+			valid,
+			"{input}"
+		);
+	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn each_conductor_invokes_only_its_published_selection_tools(mut fixture: Fixture) {
+	use aidash_domain::tool::conductor::{ID, PLAYBOOK_VERSION, REGISTRY_VERSION, VERSION};
+	fixture.run.agent_id = ID.into();
+	let tools = builtins();
+	let saved = json!({"goal":"Review","saved_topology":{"id":"review","version":"1.2.3"}});
+	let implicit = json!({"goal":"Review","playbooks":[{"id":"review"}]});
+	let exact = json!({"goal":"Review","playbooks":[{"id":"review","version":"1.2.3"}]});
+	for (version, operation, input, allowed) in [
+		(
+			REGISTRY_VERSION,
+			"topology_search",
+			json!({"query":"Review"}),
+			true,
+		),
+		(REGISTRY_VERSION, "goal_propose", saved.clone(), true),
+		(REGISTRY_VERSION, "goal_propose", exact.clone(), false),
+		(PLAYBOOK_VERSION, "goal_propose", exact, true),
+		(PLAYBOOK_VERSION, "goal_propose", implicit.clone(), false),
+		(
+			PLAYBOOK_VERSION,
+			"playbook_read",
+			json!({"id":"review"}),
+			false,
+		),
+		(VERSION, "topology_search", json!({"query":"Review"}), false),
+		(VERSION, "goal_propose", saved, false),
+		(VERSION, "goal_propose", implicit, true),
+		(VERSION, "playbook_read", json!({"id":"review"}), true),
+	] {
+		fixture.run.agent_version = version.into();
+		let context = ToolContext {
+			run: &fixture.run,
+			operations: &fixture.operations,
+		};
+		let result = tools[operation]
+			.invoke(&context, input.clone(), "select")
+			.await;
+		if allowed {
+			assert_eq!(
+				result.unwrap(),
+				json!({"operation":operation,"input":input})
+			);
+		} else {
+			assert!(
+				matches!(result, Err(Error::Invalid(_) | Error::Forbidden)),
+				"{version}: {operation}"
+			);
+		}
+	}
+	assert_eq!(*fixture.operations.calls.lock().unwrap(), ["conduct"; 5]);
 }
 
 #[test]
@@ -1884,4 +1981,26 @@ fn an_incomplete_attachment_upload_says_what_it_had() {
 		super::check_call_arguments("reference_upload", &schema, &input),
 		Err(Error::Invalid(m)) if m.ends_with("the call had only thread and filename")
 	));
+}
+
+#[test]
+fn a_blank_or_null_participant_asks_the_requester() {
+	use serde_json::json;
+	for omitted in [
+		json!({}),
+		json!({"participant": null}),
+		json!({"participant": ""}),
+		json!({"participant": "  "}),
+	] {
+		assert_eq!(
+			super::named_participant(&omitted).unwrap(),
+			None,
+			"{omitted}"
+		);
+	}
+	assert_eq!(
+		super::named_participant(&json!({"participant": "reviewer"})).unwrap(),
+		Some("reviewer")
+	);
+	assert!(super::named_participant(&json!({"participant": 7})).is_err());
 }

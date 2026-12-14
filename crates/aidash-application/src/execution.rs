@@ -147,6 +147,7 @@ pub fn message_read_range_for(
 	let ContextEvent::Tool {
 		call,
 		result: output,
+		..
 	} = event
 	else {
 		return None;
@@ -799,13 +800,14 @@ pub fn choose_inference_media(
 	model: &ModelConfig,
 ) -> (Vec<aidash_domain::provider::ContentPart>, bool) {
 	let mut combined = selected_parts;
-	combined.extend(human_parts.iter().cloned());
+	let selected_count = combined.len();
+	combined.extend(human_parts);
 	let defer_selected = human_batch_present
 		&& (media_request_headroom(headroom, &combined, model).is_err()
 			|| !model.has_current_media_route_for_parts(&combined));
 	(
 		if defer_selected {
-			human_parts
+			combined.split_off(selected_count)
 		} else {
 			combined
 		},
@@ -818,6 +820,7 @@ pub fn media_request_headroom(
 	parts: &[aidash_domain::provider::ContentPart],
 	model: &ModelConfig,
 ) -> Result<()> {
+	media::check_limits(model, parts)?;
 	let request = media::run_media_budget_request(model, Vec::new());
 	request
 		.ensure_fits_with_parts(headroom, parts)
@@ -842,6 +845,7 @@ pub fn encoded_run_message_reservation(messages: &[Value]) -> usize {
 			tools: Vec::new(),
 			max_output_tokens: 0,
 			response_format: None,
+			media_anchors: Default::default(),
 			content_parts: Vec::new(),
 			cache_scope: None,
 			cache_breakpoints: false,
@@ -871,6 +875,7 @@ pub fn check_model_media_headroom(
 ) -> Result<()> {
 	let request = media::run_media_budget_request(model, parts);
 	request.validate()?;
+	media::check_limits(model, &request.content_parts)?;
 	if !model.has_current_media_route_for_parts(&request.content_parts) {
 		return Err(Error::Invalid(format!(
 			"recipient model {} has no current media route for every selected format",

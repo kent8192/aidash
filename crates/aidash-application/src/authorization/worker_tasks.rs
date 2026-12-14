@@ -34,6 +34,7 @@ fn block_kind(block: &ReadBlock) -> String {
 		ReadBlock::Definition(_) => "definition".into(),
 		ReadBlock::RemoteRead => "read from another Node".into(),
 		ReadBlock::SemanticRead => "semantic".into(),
+		ReadBlock::Memory { .. } => "Built-in Memory fact".into(),
 	}
 }
 /// The real reason for a refusal of the Run's own Task. A Run may hear it: the

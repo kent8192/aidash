@@ -17,6 +17,23 @@ fn scratch_read(path: &str, offset: Option<u64>, max_bytes: Option<usize>) -> Sc
 }
 
 #[tokio::test]
+async fn a_snapshot_rejects_empty_and_nonempty_directories_as_invalid() {
+	let runtime = Arc::new(Runtime {
+		empty_directories: ["empty".into()].into(),
+		..Runtime::default()
+	});
+	runtime.file("reports/report.txt", b"report");
+	let context = context(runtime);
+	for path in ["empty", "reports"] {
+		let result = snapshot_file(&context, path).await;
+		assert!(
+			matches!(&result, Err(Error::Invalid(message)) if *message == format!("{path} is not a regular Scratch Space file")),
+			"{path}: {result:?}"
+		);
+	}
+}
+
+#[tokio::test]
 async fn a_read_stops_before_a_cut_character_and_continues_from_there() {
 	let runtime = Arc::new(Runtime::default());
 	runtime.file("notes/é.txt", "abé".as_bytes());
@@ -128,6 +145,16 @@ async fn a_line_search_runs_one_slice_and_keeps_the_runners_matches() {
 	assert_eq!(request.max_results as usize, SEARCH_RESULTS);
 	assert_eq!(request.seconds, 5);
 	assert_eq!(request.after, None);
+	// Strict model outputs send an omitted cursor as "": the first page.
+	search(
+		&context,
+		line_search(Some(SEARCH_RESULTS + 1), Some(String::new())),
+		limits(32_768),
+	)
+	.await
+	.unwrap();
+	assert_eq!(runtime.searches.lock().unwrap()[1].after, None);
+	runtime.searches.lock().unwrap().remove(1);
 	assert!(!request.regex);
 	assert_eq!(request.path.as_deref(), Some("src"));
 	assert_eq!(result["matches"][0]["path"], "src/main.rs");

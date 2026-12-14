@@ -253,3 +253,29 @@ pub(super) async fn blob_exists(
 		.to_owned();
 	Ok(!rows::<serde_json::Value>(tx, &query).await?.is_empty())
 }
+
+/// Independent collectors cannot see the other Cell's objects. Retain one
+/// shared reference per digest in each catalog, regardless of upload count.
+pub(super) async fn retain_shared(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	digest: &str,
+) -> Result<()> {
+	let (sql, values) = Query::insert()
+		.into_table("core_blob_references")
+		.columns(["id", "tenant", "digest", "holder_kind", "holder_id"])
+		.values_panic([
+			Value::from(Uuid::new_v4()),
+			tenant.to_owned().into(),
+			digest.to_owned().into(),
+			"cell_attachment".into(),
+			"shared".into(),
+		])
+		.on_conflict(
+			reinhardt::query::OnConflict::columns(["tenant", "digest", "holder_kind", "holder_id"])
+				.do_nothing(),
+		)
+		.build(PostgresQueryBuilder);
+	tx.execute(&sql, convert_values(values)).await?;
+	Ok(())
+}

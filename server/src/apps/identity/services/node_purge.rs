@@ -20,6 +20,7 @@ use reinhardt::query::{
 	Alias, Expr, ExprTrait, LockType, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use uuid::Uuid;
+pub(crate) mod copy;
 mod objects;
 mod preflight;
 mod roles;
@@ -169,8 +170,8 @@ pub async fn run_step(store: &Store, deletion: &NodeDeletion, step: PurgeStep) -
 			));
 		}
 		crate::transactions::gate::read_in(&mut tx).await?;
-		let mut owners = owners(deletion, &snapshot);
-		roles::resolve(&mut *tx, store, &mut owners).await?;
+		let mut owners = owners(&deletion.tenant, &deletion.node, &snapshot);
+		roles::resolve(&mut *tx, &store.deployment, &mut owners).await?;
 		// Prospective policy and all cross-owner references are checked before the
 		// first file unlink, not merely when a later FK DELETE happens to fail.
 		preflight::check(&mut *tx, &owners, &snapshot).await?;
@@ -241,22 +242,21 @@ pub async fn run_step(store: &Store, deletion: &NodeDeletion, step: PurgeStep) -
 		}
 	}
 }
-fn owners<'a>(deletion: &'a NodeDeletion, snapshot: &Snapshot) -> Owners<'a> {
+fn owners<'a>(tenant: &'a str, node: &'a str, snapshot: &Snapshot) -> Owners<'a> {
 	Owners {
 		journals: Vec::new(),
 		home_journals: Vec::new(),
 		remote_usage: Vec::new(),
 		dispatches: Vec::new(),
 		retained_registrations: Vec::new(),
-		tenant: &deletion.tenant,
-		node: &deletion.node,
+		tenant,
+		node,
 		subjects: snapshot
 			.bundle
 			.subjects
 			.iter()
 			.filter(|(_, s)| {
-				s.kind != SubjectKind::User
-					&& s.node.as_ref().is_some_and(|n| n.as_str() == deletion.node)
+				s.kind != SubjectKind::User && s.node.as_ref().is_some_and(|n| n.as_str() == node)
 			})
 			.map(|(name, _)| name.clone())
 			.collect(),

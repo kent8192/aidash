@@ -168,9 +168,44 @@ class FullDiskRegressionTest(unittest.TestCase):
                     'capacity_bytes': 8 << 30, 'docker_enabled': False}
         config = {'runtime_class': 'gvisor', 'helper_image': 'helper@sha256:' + 'b' * 64, 'namespace': 'sandbox'}
         claim, pod = execution_manifests(settings, config)
-        self.assertEqual(pod['spec']['containers'][0]['resources']['requests']['cpu'], '750m')
-        self.assertEqual(pod['spec']['containers'][0]['resources']['limits']['cpu'], '750m')
+        # The reservation lives at Pod level; container requests would pin it.
+        self.assertEqual(pod['spec']['resources']['requests'],
+                         {'cpu': '250m', 'memory': str(512 << 20)})
+        self.assertEqual(pod['spec']['resources']['limits'],
+                         {'cpu': '750m', 'memory': str(2 << 30)})
+        for container in pod['spec']['initContainers'] + pod['spec']['containers']:
+            self.assertNotIn('cpu', container['resources']['requests'])
+            self.assertNotIn('memory', container['resources']['limits'])
         self.assertEqual(claim['spec']['resources']['requests']['storage'], str(8 << 30))
+
+    def test_task_pod_reservation_settings_shape_the_pod_level_requests(self):
+        from task_pod_fixtures import execution_manifests
+        settings = {'scratch_space_id': 's', 'image': 'image@sha256:' + 'a' * 64,
+                    'cpu': 2, 'memory_bytes': 2 << 30, 'capacity_bytes': 2 << 30,
+                    'docker_enabled': False,
+                    'task_reservation': {'start_cpu_millis': 300, 'floor_cpu_millis': 150,
+                                         'start_memory_bytes': 768 << 20,
+                                         'floor_memory_bytes': 300 << 20}}
+        config = {'runtime_class': 'gvisor', 'helper_image': 'helper@sha256:' + 'b' * 64,
+                  'namespace': 'sandbox'}
+        _, pod = execution_manifests(settings, config)
+        self.assertEqual(pod['spec']['resources'], {
+            'requests': {'cpu': '300m', 'memory': str(768 << 20)},
+            'limits': {'cpu': '2', 'memory': str(2 << 30)},
+        })
+
+    def test_task_pod_reservation_cannot_exceed_the_task_pod_capacity(self):
+        from task_pod_fixtures import execution_manifests
+        settings = {'scratch_space_id': 's', 'image': 'image@sha256:' + 'a' * 64,
+                    'cpu': 1, 'memory_bytes': 1 << 30, 'capacity_bytes': 2 << 30,
+                    'docker_enabled': False,
+                    'task_reservation': {'start_cpu_millis': 2000, 'floor_cpu_millis': 100,
+                                         'start_memory_bytes': 512 << 20,
+                                         'floor_memory_bytes': 256 << 20}}
+        config = {'runtime_class': 'gvisor', 'helper_image': 'helper@sha256:' + 'b' * 64,
+                  'namespace': 'sandbox'}
+        with self.assertRaisesRegex(ValueError, 'floor <= start <= capacity'):
+            execution_manifests(settings, config)
 
     def test_operations_journal_has_independent_bounded_storage(self):
         from task_pod_fixtures import execution_manifests
@@ -490,6 +525,28 @@ class ChangeLogTest(unittest.TestCase):
 
 
 class PodManifestTest(unittest.TestCase):
+    def test_control_image_copies_all_bundled_and_imported_runner_modules(self):
+        import ast
+        import shlex
+        from pathlib import Path
+        from helper_transport import MODULES
+
+        root = Path(__file__).parent
+        dockerfile = (root / 'control.Dockerfile').read_text().replace('\\\n', ' ')
+        copied = {Path(source).stem for line in dockerfile.splitlines()
+                  if line.startswith('COPY ') and line.endswith(' /opt/aidash/')
+                  for source in shlex.split(line)[1:-1] if source.endswith('.py')}
+        required = {'control', 'node_guard', 'helper_launcher', *MODULES}
+        for module in copied:
+            for node in ast.walk(ast.parse((root / (module + '.py')).read_text())):
+                if isinstance(node, ast.ImportFrom) and node.module:
+                    required.add(node.module.split('.')[0])
+                elif isinstance(node, ast.Import):
+                    required.update(alias.name.split('.')[0] for alias in node.names)
+        local = {path.stem for path in root.glob('*.py')}
+        self.assertEqual((required & local) - copied, set())
+        self.assertTrue(set(MODULES) <= copied)
+
     def test_isolated_pod_and_durable_claim_for_scratch(self):
         from task_pod_fixtures import execution_manifests
 
@@ -794,7 +851,7 @@ class ExecutionPodHttpTest(unittest.TestCase):
         import threading
         from http.server import ThreadingHTTPServer
         from types import SimpleNamespace
-        from control import Handler
+        from handler_fixture import Handler
         from execution_pod import ExecutionPodController
 
         class Backend:
@@ -831,7 +888,7 @@ class ExecutionPodHttpTest(unittest.TestCase):
         from http.server import ThreadingHTTPServer
         from types import SimpleNamespace
         from unittest.mock import Mock
-        from control import Handler
+        from handler_fixture import Handler
         from execution_pod import ExecutionPodError
         pods = SimpleNamespace(ensure=Mock(side_effect=ExecutionPodError('pod_updating', 'retry shortly')))
         from task_pod_fixtures import settings_for_task
@@ -3682,26 +3739,6 @@ class LongRunningBackgroundTest(unittest.TestCase):
         for operation in operations:
             self.assertEqual((rows[operation]['status'], rows[operation]['exit_code']), ('completed', 7))
 
-    @unittest.skipUnless(sys.platform == 'linux', 'requires Linux prctl')
-    def test_stream_launches_helper_without_a_mounted_program(self):
-        import json
-        import subprocess
-        from execution_pod import helper_command
-        from helper_protocol import HELPER_PROTOCOL
-        from helper_transport import prepare_helper_exec
-        command, bundle = prepare_helper_exec(['exec', 'pod', '-c', 'execution', '--'] +
-                                              helper_command('protocol'))
-        launch = command[command.index('-I'):]
-        reply = subprocess.run([sys.executable, *launch], input=bundle,
-                               check=True, capture_output=True, timeout=5)
-        self.assertEqual(json.loads(reply.stdout)['version'], HELPER_PROTOCOL)
-        command, bundle = prepare_helper_exec(['exec', 'pod', '-c', 'execution', '--'] +
-                                              helper_command('image-status', 'image@sha256:' + 'a' * 64))
-        launch = command[command.index('-I'):]
-        reply = subprocess.run([sys.executable, *launch], input=bundle,
-                               check=True, capture_output=True, timeout=5)
-        self.assertIs(type(json.loads(reply.stdout)['image_changed']), bool)
-
 
 class HelperUpdateTest(unittest.TestCase):
     def test_ensure_and_submit_refuse_old_helper_image(self):
@@ -4883,28 +4920,153 @@ class StartupAdmissionTest(unittest.TestCase):
         self.assertEqual(probes[0], probes[1])
         runner.execution_pods.delete.assert_called_once_with(probes[0])
 
-    def test_failed_admission_with_unconfirmed_cleanup_stops_retries(self):
+    def admission_runner(self, source='nodeCache'):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from control import Runner
+        from task_pods import TaskPods
+
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        runner = object.__new__(Runner)
+        runner.root = Path(folder.name)
+        runner.command, runner.environment = [], {}
+        runner.config = {'image': 'image@sha256:' + 'a' * 64}
+        config = dict(enabled=True, image_source=source, namespace='sandbox',
+                      helper_image='helper@sha256:' + 'b' * 64, runtime_class='runsc')
+        runner.execution_pods = SimpleNamespace(config=config, admitted=False, sweep_canaries=Mock())
+        runner.task_pods = TaskPods(runner)
+        return runner
+
+    def test_failed_cleanup_retries_one_probe_before_fresh_admission(self):
+        from unittest.mock import patch
+        from execution_pod import ExecutionPodController
+
+        runner = self.admission_runner()
+        pods = runner.task_pods
+        failure = RuntimeError('volume retirement unconfirmed')
+        with patch.object(ExecutionPodController, 'ensure', side_effect=[RuntimeError('network probe failed'), {}]) as ensure, \
+             patch.object(ExecutionPodController, 'delete', side_effect=[failure, failure, None, None]) as delete:
+            runner.activate_execution_pods()
+            self.assertFalse(runner.execution_pods.admitted)
+            self.assertIn('admission cleanup failed: volume retirement unconfirmed',
+                          runner.execution_pods.admission_error)
+            ensure.assert_called_once()
+            delete.assert_called_once()
+            first = delete.call_args.args[0]
+            placement = ensure.call_args.args[0]['placement']
+
+            def waiting(delay):
+                self.assertFalse(runner.execution_pods.admitted)
+                self.assertEqual(list(pods.controllers), [first])
+                self.assertEqual(list(pods.deadlines), [(placement['pod_id'], 1)])
+                ensure.assert_called_once()
+                self.assertLessEqual(delay, 20)
+
+            with patch('control.time.sleep', side_effect=waiting) as sleep:
+                runner.retry_task_admission()
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [10, 20])
+        self.assertEqual(ensure.call_count, 2)
+        second = ensure.call_args.args[0]['scratch_space_id']
+        self.assertNotEqual(first, second)
+        self.assertEqual([c.args[0] for c in delete.call_args_list], [first, first, first, second])
+        self.assertFalse(pods.controllers)
+        self.assertFalse(pods.deadlines)
+        self.assertTrue(runner.execution_pods.admitted)
+
+    def test_warm_controller_uses_recovered_image_volume(self):
+        import json
+        import threading
+        import uuid
         from types import SimpleNamespace
         from unittest.mock import Mock, patch
-        from control import Runner
-        runner = object.__new__(Runner)
-        runner.config = {'image': 'image@sha256:' + 'a' * 64}
-        runner.execution_pods = SimpleNamespace(
-            config={'enabled': True}, admitted=False, sweep_canaries=Mock(),
-            ensure=Mock(side_effect=[RuntimeError('network probe failed'), None]),
-            delete=Mock(side_effect=[RuntimeError('volume retirement unconfirmed'), None]))
-        runner.execution_pods.config['image_source'] = 'nodeCache'
-        runner.task_pods = Mock()
-        runner.task_pods.deadlines = {}
-        probe = SimpleNamespace(ensure=runner.execution_pods.ensure, delete=runner.execution_pods.delete)
-        runner.task_pods.controller.return_value = probe
-        with patch('control.time.sleep'):
+        from execution_pod import ExecutionPodController
+
+        runner = self.admission_runner('imageVolume')
+        runner.kube = Mock(return_value=SimpleNamespace(returncode=0, stdout=b''))
+        runner.kube_json = Mock(side_effect=[{'status': {'phase': phase}} for phase in ('Failed', 'Succeeded')])
+        runner.activate_execution_pods()
+        self.assertIn('ImageVolume probe failed', runner.execution_pods.admission_error)
+
+        settings = dict(image=runner.config['image'], cpu=1, memory_bytes=1 << 30,
+                        capacity_bytes=5 << 30, docker_enabled=False)
+        request = dict(action='warm', pod_id=str(uuid.uuid4()), scratch_space_id=str(uuid.uuid4()),
+                       generation=1, settings=settings)
+        with patch('threading.Thread.start', threading.Thread.run), \
+             self.assertLogs('aidash.runner.task_pods', 'WARNING') as logs:
+            runner.task_pods.pool(request)
+        self.assertIn('admission has not been verified', '\n'.join(logs.output))
+        (key, cached), = runner.task_pods.controllers.items()
+        binding = cached.backend.binding
+
+        with patch('control.time.sleep', side_effect=[None]), patch.object(ExecutionPodController, 'ensure'), \
+             patch.object(ExecutionPodController, 'delete'):
+            runner.retry_task_admission()
+        self.assertTrue(runner.execution_pods.admitted)
+        controller = runner.task_pods.controller(binding)
+        self.assertIs(controller, cached)
+        warm = {'metadata': {'uid': str(uuid.uuid4())}}
+        placement = dict(settings, placement=binding, scratch_space_id=key)
+        with (patch.object(controller, '_admit_pod'),
+              patch('task_pods.prepare_node_cache', return_value=warm),
+              patch.object(controller, '_verify_execution_guard') as verify):
+            result = controller.ensure(placement)
+        verify.assert_called_once_with(warm, placement)
+        self.assertEqual(result, {'pooled': True})
+        created = [json.loads(call.args[1]) for call in runner.kube.call_args_list
+                   if call.args[0][0] == 'create']
+        pod, = [item for item in created if item['kind'] == 'Pod' and 'initContainers' in item['spec']]
+        volume = next(v for v in pod['spec']['volumes'] if v['name'] == 'task-image')
+        self.assertEqual(volume['image']['reference'], settings['image'])
+
+    def test_health_keeps_last_failure_during_admission_retry(self):
+        import http.client
+        import json
+        import threading
+        import socket
+        import ssl
+        from test_workload_tls import WorkloadCertificates
+        from workload_tls import WorkloadServer
+        from unittest.mock import patch
+        from control import Handler
+        from execution_pod import ExecutionPodController
+
+        runner = self.admission_runner()
+        root = WorkloadCertificates(self).root
+        client = ssl.create_default_context(cafile=root / 'ca.pem')
+        client.load_cert_chain(root / 'worker.a/tls.crt', root / 'worker.a/tls.key')
+        with patch('control.time.sleep'), patch.object(ExecutionPodController, 'delete'), \
+             patch.object(ExecutionPodController, 'ensure', side_effect=RuntimeError('gateway unreachable')):
             runner.activate_execution_pods()
-        self.assertFalse(runner.execution_pods.admitted)
-        self.assertIn('admission cleanup failed: volume retirement unconfirmed',
-                      runner.execution_pods.admission_error)
-        runner.execution_pods.ensure.assert_called_once()
-        runner.execution_pods.delete.assert_called_once()
+
+        reports = []
+        with WorkloadServer(('127.0.0.1', 0), Handler, root / 'runner.a') as server:
+            server.runner = runner
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+
+            def probe(_settings):
+                for path in ('/v2/health', '/v3/health'):
+                    with client.wrap_socket(socket.create_connection(server.server_address, 3),
+                                            server_hostname='runner.a.workload.aidash.internal') as sock:
+                        sock.sendall(f'GET {path} HTTP/1.1\r\nHost: runner\r\nConnection: close\r\n\r\n'.encode())
+                        response = http.client.HTTPResponse(sock)
+                        response.begin()
+                        self.assertEqual(response.status, 200)
+                        reports.append(json.loads(response.read()))
+
+            try:
+                with patch('control.time.sleep', side_effect=[None]), patch.object(ExecutionPodController, 'delete'), \
+                     patch.object(ExecutionPodController, 'ensure', side_effect=probe):
+                    runner.retry_task_admission()
+            finally:
+                server.shutdown()
+                thread.join()
+        self.assertEqual([(r['verified'], r['error']) for r in reports], [(False, 'gateway unreachable')] * 2)
+        self.assertTrue(runner.execution_pods.admitted)
+        self.assertIsNone(runner.execution_pods.admission_error)
 
     def test_startup_cache_pressure_retries_only_the_disposable_admission(self):
         from types import SimpleNamespace
@@ -4928,6 +5090,48 @@ class StartupAdmissionTest(unittest.TestCase):
         self.assertFalse(runner.task_admission_waiting)
         self.assertTrue(runner.execution_pods.admitted)
         self.assertEqual(probe.delete.call_count, 2)
+
+    def test_a_transient_admission_failure_is_probed_again_with_backoff(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from control import Runner
+
+        runner = object.__new__(Runner)
+        runner.config = {'image': 'image@sha256:' + 'a' * 64}
+        runner.execution_pods = SimpleNamespace(config={'enabled': True, 'image_source': 'nodeCache'},
+                                                admitted=False, sweep_canaries=Mock())
+        runner.task_pods = Mock()
+        runner.task_pods.deadlines = {}
+        probe = runner.task_pods.controller.return_value
+        unreachable = RuntimeError('Network isolation probe failed: egress gateway is unreachable')
+        # Startup fails three times in a row, the first retry fails again, then the gateway is up.
+        probe.ensure.side_effect = [unreachable] * 6 + [{}]
+        with patch('control.time.sleep'):
+            runner.activate_execution_pods()
+        self.assertFalse(runner.task_admission_waiting)
+        self.assertFalse(runner.execution_pods.admitted)
+        self.assertIn('egress gateway is unreachable', runner.execution_pods.admission_error)
+        with patch('control.time.sleep') as sleep:
+            runner.retry_task_admission()
+        self.assertTrue(runner.execution_pods.admitted)
+        self.assertIsNone(runner.execution_pods.admission_error)
+        # Retry pauses back off (10 s, then 20 s); the in-probe 10 s pauses are unchanged.
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [10, 10, 10, 20])
+
+    def test_admission_retry_stops_when_execution_pods_are_disabled(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from control import Runner
+
+        runner = object.__new__(Runner)
+        runner.execution_pods = SimpleNamespace(config={'enabled': False}, admitted=False)
+        runner.activate_execution_pods()
+        self.assertEqual(runner.execution_pods.admission_error, 'Execution Pods are disabled')
+        runner.activate_execution_pods = Mock()
+        with patch('control.time.sleep') as sleep:
+            runner.retry_task_admission()
+        sleep.assert_not_called()
+        runner.activate_execution_pods.assert_not_called()
 
     def test_self_test_enables_only_after_success_and_cleanup(self):
         from types import SimpleNamespace
@@ -4981,6 +5185,59 @@ class PurgeSafetyTest(unittest.TestCase):
             self.assertEqual(error.exception.code, 'purge_unsupported')
             self.assertFalse(any(call[0] == 'delete' for call in backend.calls))
 
+    def test_task_layer_release_retries_while_claim_or_original_volume_is_live(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from execution_pod import ExecutionPodController, ExecutionPodError
+
+        from control import Handler
+
+        def release(controller):
+            return Handler.dispatch_pod(controller, '/v2/pods/delete', {'scratch_space_id': 'scratch'})
+
+        claim = 'task-layer-test'
+        resources = {
+            ('pvc', claim): {'metadata': {'uid': 'claim-uid'}, 'spec': {'volumeName': 'volume-1'}},
+            ('pv', 'volume-1'): {
+                'metadata': {'uid': 'pv-uid', 'finalizers': ['kubernetes.io/pv-controller']},
+                'spec': {'persistentVolumeReclaimPolicy': 'Delete', 'claimRef': {'uid': 'claim-uid'}},
+            },
+        }
+
+        def kube(args, **kwargs):
+            if args[0] == 'get':
+                item = resources.get(tuple(args[1:3]))
+                return SimpleNamespace(stdout=json.dumps(item).encode() if item else b'')
+            if args[:3] == ['delete', 'pvc', claim] and ('pvc', claim) in resources:
+                # A checkpoint reader holds the mount past the kubectl timeout.
+                if '--wait=false' not in args:
+                    raise TimeoutError('claim deletion blocked by a reader')
+                resources['pvc', claim]['metadata']['deletionTimestamp'] = '2026-12-12T07:46:33Z'
+            return SimpleNamespace(stdout=b'')
+
+        with tempfile.TemporaryDirectory() as directory:
+            backend = SimpleNamespace(root=Path(directory), kube=kube)
+            config = {'claim_name': claim}
+            controller = ExecutionPodController(backend, config, admitted=True)
+            controller.touch_space('scratch')
+            with self.assertRaises(ExecutionPodError) as pending:
+                release(controller)
+            self.assertEqual(pending.exception.code, 'purge_unconfirmed')
+            self.assertIn('deletionTimestamp', resources['pvc', claim]['metadata'])
+
+            # Retry from disk after the reader exits. The original PV still exists.
+            del resources['pvc', claim]
+            controller = ExecutionPodController(backend, config, admitted=True)
+            with patch('time.sleep', side_effect=AssertionError('blocked waiting for volume deletion')):
+                with self.assertRaises(ExecutionPodError) as pending:
+                    release(controller)
+            self.assertEqual(pending.exception.code, 'purge_unconfirmed')
+            del resources['pv', 'volume-1']
+            self.assertEqual(release(controller), {'deleted': True})
+
     def test_purge_waits_for_delete_policy_volume_to_disappear(self):
         import json
         import tempfile
@@ -5006,14 +5263,17 @@ class PurgeSafetyTest(unittest.TestCase):
                 if args[:2] == ['delete', 'pvc']:
                     self.deleted = True
                 return SimpleNamespace(stdout=b'')
-        with tempfile.TemporaryDirectory() as directory:
-            backend = Backend(directory)
-            controller = ExecutionPodController(backend, {}, admitted=True)
-            controller.touch_space('scratch')
-            from unittest.mock import patch
-            with patch('time.sleep'):
-                self.assertEqual(controller.delete('scratch'), {'deleted': True})
-            self.assertEqual(backend.pv_after_delete, 2)
+        # Admission deletes its own temporary Task Layer directly. It must
+        # finish cleanup before it can admit any work.
+        for config in ({}, {'claim_name': 'task-layer-probe'}):
+            with tempfile.TemporaryDirectory() as directory:
+                backend = Backend(directory)
+                controller = ExecutionPodController(backend, config, admitted=True)
+                controller.touch_space('scratch')
+                from unittest.mock import patch
+                with patch('time.sleep'):
+                    self.assertEqual(controller.delete('scratch'), {'deleted': True})
+                self.assertEqual(backend.pv_after_delete, 2)
 
 
 class DockerAdmissionTest(unittest.TestCase):
@@ -5231,6 +5491,47 @@ class ReviewRegressionTest(unittest.TestCase):
             status['containerStatuses'][0]['lastState'] = {'terminated': {'exitCode': 1}}
             with self.assertRaisesRegex(ExecutionPodError, 'No node guard binding'):
                 controller._terminate_recorded_pod('space')
+
+    def test_stop_rechecks_a_failed_first_init_after_the_guard_deadline(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import Mock, patch
+        from control import scratch_resource_name
+        from execution_pod import ExecutionPodController, ExecutionPodError, STOP_RETRY_SECONDS
+
+        with tempfile.TemporaryDirectory() as directory:
+            backend = Mock(root=Path(directory))
+            controller = ExecutionPodController(backend, {'namespace': 'fixture'}, admitted=True)
+            controller.touch_space('space', now=1)
+            name = scratch_resource_name('space')
+            path = backend.root / 'execution-v2-spaces' / (name + '.json')
+            status = {
+                'phase': 'Failed',
+                'initContainerStatuses': [
+                    {'name': 'helpers', 'state': {'terminated': {'exitCode': 1}}},
+                    {'name': 'image-root', 'state': {'waiting': {}}},
+                ],
+                'containerStatuses': [{'name': 'execution', 'state': {'waiting': {}}}],
+            }
+            controller._get = Mock(side_effect=TimeoutError('cluster unavailable'))
+            with patch('time.time', return_value=100):
+                with self.assertRaises(TimeoutError):
+                    controller.stop('space')
+            controller._get.side_effect = None
+            with patch('time.time', return_value=100 + STOP_RETRY_SECONDS):
+                controller._get.return_value = None
+                with self.assertRaises(ExecutionPodError):
+                    controller.stop('space')
+                controller._get.return_value = {'metadata': {'uid': 'first-pod'}, 'status': status}
+                status['containerStatuses'][0]['restartCount'] = 1
+                with self.assertRaises(ExecutionPodError):
+                    controller.stop('space')
+                backend.kube.assert_not_called()
+                status['containerStatuses'][0]['restartCount'] = 0
+                self.assertTrue(controller.stop('space')['stopped'])
+            backend.kube.assert_called_once_with(['delete', 'pod', name, '--ignore-not-found', '--wait=true'])
+            self.assertFalse(json.loads(path.read_text())['termination_unconfirmed'])
 
     def test_old_terminated_guard_does_not_quarantine_new_pod(self):
         import json

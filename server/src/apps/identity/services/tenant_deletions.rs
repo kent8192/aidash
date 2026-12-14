@@ -51,8 +51,8 @@ impl From<TenantDeletion> for TenantDeletionView {
 
 /// Who deletes or restores a Tenant.
 enum Steward {
-	/// The bearer token (no origin) or a browser session holding a grant.
-	DeploymentAdministrator(Option<BrowserOrigin>),
+	/// A named Deployment Administrator.
+	DeploymentAdministrator(BrowserOrigin),
 	/// A subject of the Tenant acting through its Mapping.
 	TenantAdministrator(Arc<TenantAdministrator>),
 }
@@ -62,7 +62,7 @@ impl Steward {
 		match self {
 			Self::DeploymentAdministrator(origin) => DeletionActor {
 				kind: deletion::Actor::DeploymentAdministrator,
-				identity: origin.as_ref().map(|origin| origin.identity_id),
+				identity: Some(origin.identity_id),
 			},
 			Self::TenantAdministrator(administrator) => DeletionActor {
 				kind: deletion::Actor::TenantAdministrator,
@@ -73,14 +73,9 @@ impl Steward {
 
 	fn administration_actor(&self) -> AdministrationActor {
 		match self {
-			Self::DeploymentAdministrator(None) => {
-				AdministrationActor::DeploymentAdministratorBearer
-			}
-			Self::DeploymentAdministrator(Some(origin)) => {
-				AdministrationActor::DeploymentAdministrator {
-					identity: origin.identity_id,
-				}
-			}
+			Self::DeploymentAdministrator(origin) => AdministrationActor::DeploymentAdministrator {
+				identity: origin.identity_id,
+			},
 			Self::TenantAdministrator(administrator) => {
 				AdministrationActor::TenantAdministrator(administrator.clone())
 			}
@@ -110,9 +105,7 @@ impl Steward {
 	) -> Result<()> {
 		match self {
 			Self::DeploymentAdministrator(origin) => {
-				if let Some(origin) = origin {
-					origin.require_deployment_administrator(tx, true).await?;
-				}
+				origin.require_deployment_administrator(tx, true).await?;
 				if !Tenant::exists(tx, tenant).await? {
 					return Err(Error::NotFound("tenant".into()));
 				}
@@ -182,7 +175,9 @@ impl TenantDeletions {
 		aidash_domain::policy::identifier(&tenant)?;
 		deletion::confirm(&tenant, &input.confirmation)?;
 		let steward = match (actor, origin) {
-			(Actor::DeploymentAdministrator, origin) => Steward::DeploymentAdministrator(origin),
+			(Actor::DeploymentAdministrator, Some(origin)) => {
+				Steward::DeploymentAdministrator(origin)
+			}
 			(Actor::Subject(identity), Some(origin)) => {
 				identity.check_binding(&self.runtime.store.pool).await?;
 				Steward::TenantAdministrator(self.tenant_administrator(identity, &origin, &tenant)?)
@@ -305,7 +300,7 @@ impl TenantDeletions {
 		if !matches!(actor, Actor::DeploymentAdministrator) {
 			return Err(Error::Forbidden);
 		}
-		let steward = Steward::DeploymentAdministrator(origin);
+		let steward = Steward::DeploymentAdministrator(origin.ok_or(Error::Forbidden)?);
 		let f = &self.runtime;
 		let result = f
 			.store
@@ -348,11 +343,8 @@ impl TenantDeletions {
 		let f = &self.runtime;
 		let desktop = crate::apps::identity::repositories::desktop::access_token(headers).is_some();
 		if !desktop && let Some(token) = bearer(headers) {
-			return if crate::config::same_secret(token, &f.config.api_token) {
-				Ok(Steward::DeploymentAdministrator(None))
-			} else {
-				Err(Error::Unauthorized)
-			};
+			let origin = super::deployment_administrator_token::origin(f, token).await?;
+			return Ok(Steward::DeploymentAdministrator(origin));
 		}
 		let config = required_config(f)?;
 		let session = session_from_headers(f, headers).await?;
@@ -364,8 +356,8 @@ impl TenantDeletions {
 			.and_then(|value| value.to_str().ok())
 			.ok_or(Error::Forbidden)?;
 		if selector == "deployment_administrator" {
-			return Ok(Steward::DeploymentAdministrator(Some(
-				BrowserOrigin::unmapped(config, &session),
+			return Ok(Steward::DeploymentAdministrator(BrowserOrigin::unmapped(
+				config, &session,
 			)));
 		}
 		let (named, id) = aidash_domain::identity::credentials::parse_mapping_selector(selector)
@@ -391,7 +383,7 @@ impl TenantDeletions {
 			..origin
 		};
 		let identity = SubjectIdentity {
-			http_session: Some(origin.session.clone()),
+			http_session: Some(origin.session()?.clone()),
 			credential_id: mapping.credential_id(),
 			tenant: mapping.tenant,
 			subject: mapping.subject,

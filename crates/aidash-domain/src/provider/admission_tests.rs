@@ -9,6 +9,7 @@ fn request() -> ModelRequest {
 		tools: vec![],
 		max_output_tokens: 12,
 		response_format: None,
+		media_anchors: Default::default(),
 		content_parts: vec![
 			ContentPart::Text("abc".into()),
 			ContentPart::Image {

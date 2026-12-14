@@ -586,7 +586,7 @@ async fn forced_disconnect_and_losing_the_mapping_revoke_the_grant_at_the_issuer
 	let mapping = context.rsplit(':').next().unwrap();
 	let (status, body) = common::request(
 		&t.browser.app,
-		&t.f.config.api_token,
+		&common::administrator_token(&t.f.store.pool).await,
 		"POST",
 		&format!("/api/dashboard/mappings/{mapping}/disable"),
 		json!({"expected_revision": 1}),

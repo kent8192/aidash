@@ -267,10 +267,10 @@ impl TenantAdministrations {
 		.await;
 		access.finish(result).await?;
 		let scope = TenancyScope::tenant(&tenant)?;
-		let queued_running = f
-			.store
-			.pool
-			.atomic(&scope, async |tx| {
+		let queued_running = crate::apps::execution::models::subnode_journal::batch::transaction!(
+			&f.store.pool,
+			&scope,
+			async |tx| {
 				use reinhardt::query::{
 					Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query,
 					QueryStatementBuilder as _,
@@ -288,13 +288,14 @@ impl TenantAdministrations {
 					return Ok(Vec::new());
 				};
 				crate::authorization::execution::conductor::work_queues::close_queues(
-					tx,
+					&mut **tx,
 					root_thread_id,
 					"Flow stopped by user",
 				)
 				.await
-			})
-			.await?;
+			},
+		)
+		.await?;
 		for child_task_id in queued_running {
 			let runs = f
 				.store

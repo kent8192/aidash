@@ -1,4 +1,5 @@
-import { SavedPreview } from "./topology/saved";
+import { PlaybookPreview } from "./topology/playbook-view";
+import { editablePlaybook, openSeats } from "./topology/playbook";
 import { useTaskModel } from "./task-model-fields";
 import type { State } from "./types";
 import type { TaskModelFields, TaskModel } from "./task-model";
@@ -481,7 +482,7 @@ function DutyHistory({
   return (
     <div className="grid gap-2 rounded-md border border-border p-3">
       <p className="whitespace-pre-wrap text-sm">{duty.mission}</p>
-      {duty.saved_topology && <SavedPreview reference={duty.saved_topology} />}
+      {duty.playbook && <PlaybookPreview reference={duty.playbook} />}
       {duty.procedure && (
         <p className="whitespace-pre-wrap text-xs text-faint">
           {duty.procedure}
@@ -593,7 +594,7 @@ type DutyTrigger = {
 };
 
 /** A Duty's triggers besides the clock and the events they brought (#1011).
- *  A webhook's signing secret is shown once, when it is added. */
+ *  A webhook's signing secret is shown once, on creation or replacement. */
 function DutyTriggers({
   duty,
   canEdit,
@@ -636,6 +637,7 @@ function DutyTriggers({
         webhook: "webhook",
         completed: "別の職務の仕事が終わったとき",
         addWebhook: "webhook を追加",
+        replaceSecret: "署名用シークレットを交換",
         addCompleted: "追加",
         source: "元の職務の ID",
         nodeEvent: "別のノードからのイベント",
@@ -653,6 +655,7 @@ function DutyTriggers({
         webhook: "webhook",
         completed: "When another Duty's Task ends",
         addWebhook: "Add a webhook",
+        replaceSecret: "Replace signing secret",
         addCompleted: "Add",
         source: "Source Duty ID",
         nodeEvent: "Event from another Node",
@@ -684,6 +687,24 @@ function DutyTriggers({
                 ? `${trigger.node_id ?? ""} · ${trigger.id}${trigger.from_node ? ` ← ${trigger.from_node}` : ""}`
                 : (trigger.url ?? trigger.source_duty_id)}
             </span>
+            {canEdit && trigger.kind === "webhook" && (
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() =>
+                  void change(async () => {
+                    setCreated(null);
+                    const replaced = await apiFetch<DutyTrigger>(
+                      `/api/duties/${duty}/triggers/${trigger.id}/replace-secret`,
+                      { method: "POST" },
+                    );
+                    setCreated(replaced);
+                  })
+                }
+              >
+                {words.replaceSecret}
+              </Button>
+            )}
             {canEdit && (
               <Button
                 size="sm"
@@ -817,10 +838,17 @@ function DutyEditor({
     run: (action: (fields: TaskModelFields) => Promise<void>) => Promise<void>,
   ) => void;
 }) {
-  const { locale } = useI18n();
+  const { locale, t, entityName } = useI18n();
   const words = copy[locale];
   const [form, setForm] = useState(initial);
   const [tried, setTried] = useState(false);
+  // A Duty always runs its Playbook as written, so an Open Seat cannot be
+  // offered here (contract §3).
+  const dutyPlaybooks = data.registry.filter((entry) => {
+    if (String(entry.kind) !== "playbook") return false;
+    const doc = editablePlaybook(entry.config);
+    return doc !== null && openSeats(doc).length === 0;
+  });
   const taskModel = useTaskModel(
     data,
     data.registry.find(
@@ -838,7 +866,6 @@ function DutyEditor({
   const problems = formProblems(form);
   const set = <K extends keyof DutyForm>(key: K, value: DutyForm[K]) =>
     setForm((current) => ({ ...current, [key]: value }));
-  const { t } = useI18n();
   // A Duty's Tasks may work in a named Scratch Space of its Node (#1274).
   const home = useQuery({
     queryKey: ["thread", thread],
@@ -894,6 +921,24 @@ function DutyEditor({
           onChange={(event) => set("goal", event.target.value)}
         />
       </Field>
+      <Field label={t("dutyPlaybook")}>
+        <NativeSelect
+          aria-label={t("dutyPlaybook")}
+          value={form.playbook}
+          onChange={(event) => set("playbook", event.target.value)}
+        >
+          <option value="">{t("playbookDutyNone")}</option>
+          {dutyPlaybooks.map((entry) => (
+            <option
+              key={entry.id + "@" + entry.version}
+              value={entry.id + "@" + entry.version}
+            >
+              {entityName(entry)} · {entry.version}
+            </option>
+          ))}
+        </NativeSelect>
+      </Field>
+      <Hint>{t("playbookDutyHelp")}</Hint>
       <div className="grid gap-3 sm:grid-cols-2">
         <Field label={words.agentId}>
           <Input

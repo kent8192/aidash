@@ -22,7 +22,7 @@ fn keep_step_state(run: &mut Run, request: &ModelRequest) {
 		.rev()
 		.take_while(|message| match message {
 			NativeMessage::StepState { .. } => true,
-			NativeMessage::Data { envelope } => {
+			NativeMessage::Data { envelope, .. } => {
 				envelope.source == aidash_domain::projection::native::Source::Evidence
 			}
 			_ => false,
@@ -36,7 +36,7 @@ fn keep_step_state(run: &mut Run, request: &ModelRequest) {
 					harness: harness.as_ref().map(|harness| harness.content.clone()),
 				})
 			}
-			NativeMessage::Data { envelope } => {
+			NativeMessage::Data { envelope, .. } => {
 				let mut items = Vec::new();
 				for (key, value) in envelope.content.as_object().unwrap() {
 					match value {

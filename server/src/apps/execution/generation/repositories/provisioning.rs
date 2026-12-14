@@ -118,6 +118,7 @@ impl GenerationProvisioning for NativeProvisioning {
 			)
 			.await?;
 		}
+		crate::apps::execution::models::subnode_journal::batch::begin(&mut **access.tx).await?;
 		Ok(Box::new(Activation {
 			runtime: self.runtime.clone(),
 			access,
@@ -134,6 +135,7 @@ impl GenerationProvisioning for NativeProvisioning {
 			.begin(&TenancyScope::tenant(&job.tenant)?)
 			.await?;
 		Authorization::load_with_mode(&mut transaction, &job.tenant, true).await?;
+		crate::apps::execution::models::subnode_journal::batch::begin(&mut *transaction).await?;
 		Ok(Box::new(Terminal {
 			runtime: self.runtime.clone(),
 			transaction,
@@ -228,13 +230,15 @@ impl GenerationPublication for Activation {
 #[async_trait]
 impl GenerationActivationSession for Activation {
 	async fn finish(
-		self: Box<Self>,
+		mut self: Box<Self>,
 		result: aidash_application::Result<()>,
 	) -> aidash_application::Result<()> {
-		self.access
-			.finish(result.map_err(Error::from))
-			.await
-			.map_err(Into::into)
+		let result = crate::apps::execution::models::subnode_journal::batch::finish(
+			&mut **self.access.tx,
+			result.map_err(Error::from),
+		)
+		.await;
+		self.access.finish(result).await.map_err(Into::into)
 	}
 }
 #[async_trait]
@@ -427,10 +431,12 @@ impl GenerationTerminalSession for Terminal {
 		.map_err(Into::into)
 	}
 	async fn finish(
-		self: Box<Self>,
+		mut self: Box<Self>,
 		result: aidash_application::Result<()>,
 	) -> aidash_application::Result<()> {
 		result?;
+		crate::apps::execution::models::subnode_journal::batch::flush(&mut *self.transaction)
+			.await?;
 		self.transaction.commit().await.map_err(Into::into)
 	}
 }

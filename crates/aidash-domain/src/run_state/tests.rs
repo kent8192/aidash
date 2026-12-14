@@ -693,6 +693,10 @@ fn pending_saved_before_the_thread_rename_still_decodes() {
 			panic!("the saved file selection is kept: {state:?}");
 		};
 		assert_eq!(file.thread_id, Some(thread.parse().unwrap()));
+		assert_eq!(
+			json!(state.selected_media)[0]["expected_digest"],
+			"sha256:0"
+		);
 	};
 
 	// Thinking.

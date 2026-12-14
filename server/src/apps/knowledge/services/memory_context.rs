@@ -100,7 +100,7 @@ pub(crate) async fn retrieve(
 		return Ok(Context::status(None));
 	}
 	crate::apps::execution::services::task_evidence::record(lease.tx(), run, task).await?;
-	let binding = bindings::load(&mut **lease.tx(), &run.metadata())
+	let binding = bindings::load(lease.tx(), &run.metadata())
 		.await?
 		.ok_or_else(|| {
 			Error::Conflict("enabled memory requires a Home-issued participant".into())

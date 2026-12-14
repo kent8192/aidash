@@ -319,13 +319,10 @@ impl Nodes {
 				f.store
 					.pool
 					.atomic(&TenancyScope::tenant(&tenant)?, async |tx| {
-						let actor = if let Some(origin) = &origin {
-							origin.require_deployment_administrator(tx, true).await?;
-							AdministrationActor::DeploymentAdministrator {
-								identity: origin.identity_id,
-							}
-						} else {
-							AdministrationActor::DeploymentAdministratorBearer
+						let origin = origin.as_ref().ok_or(Error::Forbidden)?;
+						origin.require_deployment_administrator(tx, true).await?;
+						let actor = AdministrationActor::DeploymentAdministrator {
+							identity: origin.identity_id,
 						};
 						crate::apps::identity::models::AuthorizationBundle::lock_snapshot(
 							tx, &tenant, true,

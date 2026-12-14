@@ -229,6 +229,8 @@ eligible reduction can fit, it prevents inference I/O and pauses the Run with
 the typed reason `context_unreducible`.
 Every registered model requires `provider_max_output_tokens`. OpenRouter imports this value from the catalog. Local model operators enter the endpoint’s maximum. Planning keeps a Reply Room of one quarter of the model window, up to the provider maximum. Each inference request, including a Summary Stage request, can use the full remaining space up to the provider maximum.
 
+Set `max_images_per_request` to the maximum number of images the model accepts in one request. An absent value leaves the image count uncapped.
+
 A model definition may set `reasoning_passback: false` to stop a route from
 recording and resending the provider's reasoning (#942). Omitting it means
 `true`. A Run's model version is immutable, so the choice holds for the whole

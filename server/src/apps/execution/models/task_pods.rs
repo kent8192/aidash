@@ -137,6 +137,38 @@ pub struct TaskPod {
 	pub memory_bytes: i64,
 	#[field]
 	pub storage_bytes: i64,
+	/// CPU the Pod's requests started at: what the Scratch Space budget counts
+	/// for this Pod (#1503 decision 8).
+	#[field(null = true)]
+	pub start_cpu_millis: Option<i32>,
+	/// Memory the Pod's requests started at (#1503 decision 8).
+	#[field(null = true)]
+	pub start_memory_bytes: Option<i64>,
+	#[field(null = true)]
+	pub floor_cpu_millis: Option<i32>,
+	#[field(null = true)]
+	pub floor_memory_bytes: Option<i64>,
+	/// The Pod's current requests as its Runner last reported them (#1503).
+	#[field(null = true)]
+	pub reservation_cpu_millis: Option<i32>,
+	/// The Pod's current memory request as its Runner last reported it (#1503).
+	#[field(null = true)]
+	pub reservation_memory_bytes: Option<i64>,
+	/// When this incarnation first reported Ready; an incarnation that stayed
+	/// Ready for ten minutes resets the placement backoff (#1503 decision 12).
+	#[field(null = true)]
+	pub ready_since: Option<DateTime<Utc>>,
+	/// The delay between this Task's consecutive placements; it doubles per
+	/// early end up to five minutes (#1503 decision 12).
+	#[field]
+	pub placement_backoff_ms: i64,
+	/// The earliest time this Task's next placement may start (#1503 decision 12).
+	#[field(null = true)]
+	pub next_placement_at: Option<DateTime<Utc>>,
+	/// When the Runner confirmed this Pod no longer exists: a lost row stops
+	/// occupying the budget at once instead of after six minutes (#1503 D15).
+	#[field(null = true)]
+	pub gone_at: Option<DateTime<Utc>>,
 	#[field(null = true)]
 	pub lease_expires_at: Option<DateTime<Utc>>,
 	#[field]

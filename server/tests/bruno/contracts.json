@@ -16735,11 +16735,22 @@
               "manifest": {
                 "$ref": "#/components/schemas/Package"
               },
+              "recall": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/MarketplaceRecall"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The Recall of this exact version, shown to everyone who reads it."
+              },
               "summary": {
                 "$ref": "#/components/schemas/MarketplaceSummary"
               }
             },
-            "required": ["summary", "manifest", "audience"],
+            "required": ["summary", "manifest", "audience", "recall"],
             "type": "object"
           },
           "MarketplaceProjection": {
@@ -16763,6 +16774,20 @@
               }
             },
             "required": ["contract", "tenant", "installation", "revision"],
+            "type": "object"
+          },
+          "MarketplaceRecall": {
+            "description": "The public part of a Recall: why and when the version was stopped.",
+            "properties": {
+              "reason": {
+                "type": "string"
+              },
+              "recalled_at": {
+                "format": "date-time",
+                "type": "string"
+              }
+            },
+            "required": ["reason", "recalled_at"],
             "type": "object"
           },
           "MarketplaceSummary": {
@@ -20051,6 +20076,10 @@
             "properties": {
               "allowed": {
                 "type": "boolean"
+              },
+              "document_digest": {
+                "description": "The digest of the Playbook document this preview showed. A publication\nrequest must echo it, and a digest that does not match the stored\ndocument is refused (contract section 6). Absent for every other kind.",
+                "type": ["string", "null"]
               },
               "version": {
                 "type": ["string", "null"]
@@ -51809,6 +51838,7 @@
                 "type": "integer"
               },
               "cpu_millis": {
+                "description": "Budget in millicores for Task Pods' starting CPU requests.",
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
@@ -51838,6 +51868,7 @@
                 "uniqueItems": true
               },
               "memory_bytes": {
+                "description": "Budget in bytes for Task Pods' starting memory requests.",
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
@@ -52215,6 +52246,7 @@
                 "type": "integer"
               },
               "cpu_millis": {
+                "description": "Budget in millicores for Task Pods' starting CPU requests.",
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
@@ -52244,6 +52276,7 @@
                 "uniqueItems": true
               },
               "memory_bytes": {
+                "description": "Budget in bytes for Task Pods' starting memory requests.",
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
@@ -52571,6 +52604,7 @@
                 "type": "integer"
               },
               "cpu_millis": {
+                "description": "Budget in millicores for Task Pods' starting CPU requests.",
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
@@ -52600,6 +52634,7 @@
                 "uniqueItems": true
               },
               "memory_bytes": {
+                "description": "Budget in bytes for Task Pods' starting memory requests.",
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
@@ -57114,6 +57149,16 @@
                 "format": "int32",
                 "type": "integer"
               },
+              "playbook": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "procedure": {
                 "description": "The checklist its Agent follows on every Task.",
                 "type": "string"
@@ -57136,16 +57181,6 @@
                   }
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
-              },
-              "saved_topology": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/EntityRef"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
               },
               "scratch_space_id": {
                 "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
@@ -57236,7 +57271,7 @@
               "procedure",
               "goal",
               "agent",
-              "saved_topology",
+              "playbook",
               "task_model",
               "trigger",
               "approval_mode",
@@ -57298,6 +57333,11 @@
               {
                 "description": "The pinned Agent version can no longer be started.",
                 "enum": ["agent_version_unusable"],
+                "type": "string"
+              },
+              {
+                "description": "The Playbook version was recalled; no new Task starts with it.",
+                "enum": ["playbook_unusable"],
                 "type": "string"
               },
               {
@@ -57589,6 +57629,16 @@
                 "format": "int32",
                 "type": "integer"
               },
+              "playbook": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "procedure": {
                 "description": "The checklist its Agent follows on every Task.",
                 "type": "string"
@@ -57611,16 +57661,6 @@
                   }
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
-              },
-              "saved_topology": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/EntityRef"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
               },
               "scratch_space_id": {
                 "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
@@ -57711,7 +57751,7 @@
               "procedure",
               "goal",
               "agent",
-              "saved_topology",
+              "playbook",
               "task_model",
               "trigger",
               "approval_mode",
@@ -57773,6 +57813,11 @@
               {
                 "description": "The pinned Agent version can no longer be started.",
                 "enum": ["agent_version_unusable"],
+                "type": "string"
+              },
+              {
+                "description": "The Playbook version was recalled; no new Task starts with it.",
+                "enum": ["playbook_unusable"],
                 "type": "string"
               },
               {
@@ -58061,6 +58106,16 @@
                 "format": "int32",
                 "type": "integer"
               },
+              "playbook": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "procedure": {
                 "description": "The checklist its Agent follows on every Task.",
                 "type": "string"
@@ -58083,16 +58138,6 @@
                   }
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
-              },
-              "saved_topology": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/EntityRef"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
               },
               "scratch_space_id": {
                 "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
@@ -58183,7 +58228,7 @@
               "procedure",
               "goal",
               "agent",
-              "saved_topology",
+              "playbook",
               "task_model",
               "trigger",
               "approval_mode",
@@ -58245,6 +58290,11 @@
               {
                 "description": "The pinned Agent version can no longer be started.",
                 "enum": ["agent_version_unusable"],
+                "type": "string"
+              },
+              {
+                "description": "The Playbook version was recalled; no new Task starts with it.",
+                "enum": ["playbook_unusable"],
                 "type": "string"
               },
               {
@@ -58439,6 +58489,11 @@
               {
                 "description": "The pinned Agent version can no longer be started.",
                 "enum": ["agent_version_unusable"],
+                "type": "string"
+              },
+              {
+                "description": "The Playbook version was recalled; no new Task starts with it.",
+                "enum": ["playbook_unusable"],
                 "type": "string"
               },
               {
@@ -58710,6 +58765,16 @@
                 "format": "int32",
                 "type": "integer"
               },
+              "playbook": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "procedure": {
                 "description": "The checklist its Agent follows on every Task.",
                 "type": "string"
@@ -58732,16 +58797,6 @@
                   }
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
-              },
-              "saved_topology": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/EntityRef"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
               },
               "scratch_space_id": {
                 "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
@@ -58832,7 +58887,7 @@
               "procedure",
               "goal",
               "agent",
-              "saved_topology",
+              "playbook",
               "task_model",
               "trigger",
               "approval_mode",
@@ -58894,6 +58949,11 @@
               {
                 "description": "The pinned Agent version can no longer be started.",
                 "enum": ["agent_version_unusable"],
+                "type": "string"
+              },
+              {
+                "description": "The Playbook version was recalled; no new Task starts with it.",
+                "enum": ["playbook_unusable"],
                 "type": "string"
               },
               {
@@ -59310,6 +59370,16 @@
                 "format": "int32",
                 "type": "integer"
               },
+              "playbook": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "procedure": {
                 "description": "The checklist its Agent follows on every Task.",
                 "type": "string"
@@ -59332,16 +59402,6 @@
                   }
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
-              },
-              "saved_topology": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/EntityRef"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
               },
               "scratch_space_id": {
                 "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
@@ -59432,7 +59492,7 @@
               "procedure",
               "goal",
               "agent",
-              "saved_topology",
+              "playbook",
               "task_model",
               "trigger",
               "approval_mode",
@@ -59494,6 +59554,11 @@
               {
                 "description": "The pinned Agent version can no longer be started.",
                 "enum": ["agent_version_unusable"],
+                "type": "string"
+              },
+              {
+                "description": "The Playbook version was recalled; no new Task starts with it.",
+                "enum": ["playbook_unusable"],
                 "type": "string"
               },
               {
@@ -59782,6 +59847,16 @@
                 "format": "int32",
                 "type": "integer"
               },
+              "playbook": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "procedure": {
                 "description": "The checklist its Agent follows on every Task.",
                 "type": "string"
@@ -59804,16 +59879,6 @@
                   }
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
-              },
-              "saved_topology": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/EntityRef"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
               },
               "scratch_space_id": {
                 "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
@@ -59904,7 +59969,7 @@
               "procedure",
               "goal",
               "agent",
-              "saved_topology",
+              "playbook",
               "task_model",
               "trigger",
               "approval_mode",
@@ -59966,6 +60031,11 @@
               {
                 "description": "The pinned Agent version can no longer be started.",
                 "enum": ["agent_version_unusable"],
+                "type": "string"
+              },
+              {
+                "description": "The Playbook version was recalled; no new Task starts with it.",
+                "enum": ["playbook_unusable"],
                 "type": "string"
               },
               {
@@ -60254,6 +60324,16 @@
                 "format": "int32",
                 "type": "integer"
               },
+              "playbook": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "procedure": {
                 "description": "The checklist its Agent follows on every Task.",
                 "type": "string"
@@ -60276,16 +60356,6 @@
                   }
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
-              },
-              "saved_topology": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/EntityRef"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
               },
               "scratch_space_id": {
                 "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
@@ -60376,7 +60446,7 @@
               "procedure",
               "goal",
               "agent",
-              "saved_topology",
+              "playbook",
               "task_model",
               "trigger",
               "approval_mode",
@@ -60438,6 +60508,11 @@
               {
                 "description": "The pinned Agent version can no longer be started.",
                 "enum": ["agent_version_unusable"],
+                "type": "string"
+              },
+              {
+                "description": "The Playbook version was recalled; no new Task starts with it.",
+                "enum": ["playbook_unusable"],
                 "type": "string"
               },
               {
@@ -60726,6 +60801,16 @@
                 "format": "int32",
                 "type": "integer"
               },
+              "playbook": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "procedure": {
                 "description": "The checklist its Agent follows on every Task.",
                 "type": "string"
@@ -60748,16 +60833,6 @@
                   }
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
-              },
-              "saved_topology": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/EntityRef"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
               },
               "scratch_space_id": {
                 "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
@@ -60848,7 +60923,7 @@
               "procedure",
               "goal",
               "agent",
-              "saved_topology",
+              "playbook",
               "task_model",
               "trigger",
               "approval_mode",
@@ -60910,6 +60985,11 @@
               {
                 "description": "The pinned Agent version can no longer be started.",
                 "enum": ["agent_version_unusable"],
+                "type": "string"
+              },
+              {
+                "description": "The Playbook version was recalled; no new Task starts with it.",
+                "enum": ["playbook_unusable"],
                 "type": "string"
               },
               {
@@ -61268,15 +61348,25 @@
               "memory_source": {
                 "$ref": "#/components/schemas/PodCapacitySource"
               },
+              "reservation": {
+                "$ref": "#/components/schemas/TaskPodReservation",
+                "description": "What the Pod's requests start at and may shrink to, inside `capacity`."
+              },
+              "reservation_source": {
+                "$ref": "#/components/schemas/PodCapacitySource",
+                "description": "The highest scope that set any part of the reservation: built-in,\nDeployment or Tenant."
+              },
               "storage_source": {
                 "$ref": "#/components/schemas/PodCapacitySource"
               }
             },
             "required": [
               "capacity",
+              "reservation",
               "cpu_source",
               "memory_source",
-              "storage_source"
+              "storage_source",
+              "reservation_source"
             ],
             "type": "object"
           },
@@ -61309,7 +61399,27 @@
                 "minimum": 0,
                 "type": ["integer", "null"]
               },
+              "floor_cpu_millis": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "floor_memory_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
               "memory_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "start_cpu_millis": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "start_memory_bytes": {
                 "format": "uint64",
                 "minimum": 0,
                 "type": ["integer", "null"]
@@ -61320,7 +61430,15 @@
                 "type": ["integer", "null"]
               }
             },
-            "required": ["cpu_millis", "memory_bytes", "storage_bytes"],
+            "required": [
+              "cpu_millis",
+              "memory_bytes",
+              "storage_bytes",
+              "start_cpu_millis",
+              "floor_cpu_millis",
+              "start_memory_bytes",
+              "floor_memory_bytes"
+            ],
             "type": "object"
           },
           "PodCapacitySource": {
@@ -61342,6 +61460,38 @@
               }
             },
             "required": ["id", "name", "description"],
+            "type": "object"
+          },
+          "TaskPodReservation": {
+            "description": "The CPU and memory a Task Pod's requests start at, and the floor it may\nshrink to while its Runner follows what the Pod actually uses (#1503).\n\nThe Task Pod capacity stays the ceiling: the reservation never exceeds it.",
+            "properties": {
+              "floor_cpu_millis": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "floor_memory_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "start_cpu_millis": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "start_memory_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "start_cpu_millis",
+              "floor_cpu_millis",
+              "start_memory_bytes",
+              "floor_memory_bytes"
+            ],
             "type": "object"
           },
           "TenantExecutionSettings": {
@@ -61398,7 +61548,7 @@
                 "$ref": "#/components/schemas/PodCapacityOverride"
               },
               "topology_max_rounds": {
-                "description": "The person-owned maximum `rounds` a Topology ring or loop may choose\n(ADR 0193); 32 until a person changes it.",
+                "description": "The Tenant rounds ceiling for bounded and unbounded Back Passes.\nIt defaults to 32 until a person changes it.",
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
@@ -61456,15 +61606,25 @@
               "memory_source": {
                 "$ref": "#/components/schemas/PodCapacitySource"
               },
+              "reservation": {
+                "$ref": "#/components/schemas/TaskPodReservation",
+                "description": "What the Pod's requests start at and may shrink to, inside `capacity`."
+              },
+              "reservation_source": {
+                "$ref": "#/components/schemas/PodCapacitySource",
+                "description": "The highest scope that set any part of the reservation: built-in,\nDeployment or Tenant."
+              },
               "storage_source": {
                 "$ref": "#/components/schemas/PodCapacitySource"
               }
             },
             "required": [
               "capacity",
+              "reservation",
               "cpu_source",
               "memory_source",
-              "storage_source"
+              "storage_source",
+              "reservation_source"
             ],
             "type": "object"
           },
@@ -61497,7 +61657,27 @@
                 "minimum": 0,
                 "type": ["integer", "null"]
               },
+              "floor_cpu_millis": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "floor_memory_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
               "memory_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "start_cpu_millis": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "start_memory_bytes": {
                 "format": "uint64",
                 "minimum": 0,
                 "type": ["integer", "null"]
@@ -61508,7 +61688,15 @@
                 "type": ["integer", "null"]
               }
             },
-            "required": ["cpu_millis", "memory_bytes", "storage_bytes"],
+            "required": [
+              "cpu_millis",
+              "memory_bytes",
+              "storage_bytes",
+              "start_cpu_millis",
+              "floor_cpu_millis",
+              "start_memory_bytes",
+              "floor_memory_bytes"
+            ],
             "type": "object"
           },
           "PodCapacitySource": {
@@ -61530,6 +61718,38 @@
               }
             },
             "required": ["id", "name", "description"],
+            "type": "object"
+          },
+          "TaskPodReservation": {
+            "description": "The CPU and memory a Task Pod's requests start at, and the floor it may\nshrink to while its Runner follows what the Pod actually uses (#1503).\n\nThe Task Pod capacity stays the ceiling: the reservation never exceeds it.",
+            "properties": {
+              "floor_cpu_millis": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "floor_memory_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "start_cpu_millis": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "start_memory_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "start_cpu_millis",
+              "floor_cpu_millis",
+              "start_memory_bytes",
+              "floor_memory_bytes"
+            ],
             "type": "object"
           },
           "TenantExecutionSettings": {
@@ -61586,7 +61806,7 @@
                 "$ref": "#/components/schemas/PodCapacityOverride"
               },
               "topology_max_rounds": {
-                "description": "The person-owned maximum `rounds` a Topology ring or loop may choose\n(ADR 0193); 32 until a person changes it.",
+                "description": "The Tenant rounds ceiling for bounded and unbounded Back Passes.\nIt defaults to 32 until a person changes it.",
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
@@ -61656,7 +61876,7 @@
                 "type": ["string", "null"]
               },
               "secret": {
-                "description": "The webhook's signing secret, shown once when it is created.",
+                "description": "The webhook's signing secret, shown once on creation or replacement.",
                 "type": ["string", "null"]
               },
               "url": {
@@ -61719,7 +61939,7 @@
                 "type": ["string", "null"]
               },
               "secret": {
-                "description": "The webhook's signing secret, shown once when it is created.",
+                "description": "The webhook's signing secret, shown once on creation or replacement.",
                 "type": ["string", "null"]
               },
               "url": {
@@ -61769,6 +61989,66 @@
         },
         "schema": {
           "$ref": "#/components/schemas/DeletedView"
+        }
+      }
+    },
+    "source": "server/src/apps/workspaces/views/duty_events.rs",
+    "uuid_parameters": ["id", "trigger"]
+  },
+  {
+    "json": false,
+    "method": "POST",
+    "name": "duty-webhook-replace-secret",
+    "path": "/api/duties/{id}/triggers/{trigger}/replace-secret",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "TriggerView": {
+            "description": "A Duty Trigger as its Duty's page shows it.",
+            "properties": {
+              "created_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "created_by": {
+                "type": "string"
+              },
+              "duty_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "node_id": {
+                "description": "Where another Node sends a `node_event` trigger's events: the Duty's\nNode, which a sender names with the trigger's id (#1013).",
+                "type": ["string", "null"]
+              },
+              "secret": {
+                "description": "The webhook's signing secret, shown once on creation or replacement.",
+                "type": ["string", "null"]
+              },
+              "url": {
+                "description": "Where a webhook trigger receives events.",
+                "type": ["string", "null"]
+              }
+            },
+            "required": [
+              "id",
+              "duty_id",
+              "created_at",
+              "created_by",
+              "url",
+              "secret",
+              "node_id"
+            ],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/TriggerView"
         }
       }
     },
@@ -62723,10 +63003,7 @@
                 "format": "uuid",
                 "type": "string"
               },
-              "requester": {
-                "type": "string"
-              },
-              "saved_topology": {
+              "playbook": {
                 "anyOf": [
                   {
                     "$ref": "#/components/schemas/EntityRef"
@@ -62735,6 +63012,9 @@
                     "type": "null"
                   }
                 ]
+              },
+              "requester": {
+                "type": "string"
               },
               "spend": {
                 "anyOf": [
@@ -62760,7 +63040,7 @@
               "title",
               "requester",
               "agent",
-              "saved_topology",
+              "playbook",
               "state"
             ],
             "type": "object"
@@ -63606,6 +63886,16 @@
                 "format": "int32",
                 "type": "integer"
               },
+              "playbook": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "procedure": {
                 "description": "The checklist its Agent follows on every Task.",
                 "type": "string"
@@ -63628,16 +63918,6 @@
                   }
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
-              },
-              "saved_topology": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/EntityRef"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
               },
               "scratch_space_id": {
                 "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
@@ -63728,7 +64008,7 @@
               "procedure",
               "goal",
               "agent",
-              "saved_topology",
+              "playbook",
               "task_model",
               "trigger",
               "approval_mode",
@@ -63790,6 +64070,11 @@
               {
                 "description": "The pinned Agent version can no longer be started.",
                 "enum": ["agent_version_unusable"],
+                "type": "string"
+              },
+              {
+                "description": "The Playbook version was recalled; no new Task starts with it.",
+                "enum": ["playbook_unusable"],
                 "type": "string"
               },
               {
@@ -64185,6 +64470,16 @@
                 "format": "int32",
                 "type": "integer"
               },
+              "playbook": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "procedure": {
                 "description": "The checklist its Agent follows on every Task.",
                 "type": "string"
@@ -64207,16 +64502,6 @@
                   }
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
-              },
-              "saved_topology": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/EntityRef"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
               },
               "scratch_space_id": {
                 "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
@@ -64307,7 +64592,7 @@
               "procedure",
               "goal",
               "agent",
-              "saved_topology",
+              "playbook",
               "task_model",
               "trigger",
               "approval_mode",
@@ -64369,6 +64654,11 @@
               {
                 "description": "The pinned Agent version can no longer be started.",
                 "enum": ["agent_version_unusable"],
+                "type": "string"
+              },
+              {
+                "description": "The Playbook version was recalled; no new Task starts with it.",
+                "enum": ["playbook_unusable"],
                 "type": "string"
               },
               {
@@ -64699,6 +64989,16 @@
                 "format": "int32",
                 "type": "integer"
               },
+              "playbook": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "procedure": {
                 "description": "The checklist its Agent follows on every Task.",
                 "type": "string"
@@ -64721,16 +65021,6 @@
                   }
                 ],
                 "description": "The script that decides what each event no Task booked does (#1011)."
-              },
-              "saved_topology": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/EntityRef"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
               },
               "scratch_space_id": {
                 "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
@@ -64821,7 +65111,7 @@
               "procedure",
               "goal",
               "agent",
-              "saved_topology",
+              "playbook",
               "task_model",
               "trigger",
               "approval_mode",
@@ -64883,6 +65173,11 @@
               {
                 "description": "The pinned Agent version can no longer be started.",
                 "enum": ["agent_version_unusable"],
+                "type": "string"
+              },
+              {
+                "description": "The Playbook version was recalled; no new Task starts with it.",
+                "enum": ["playbook_unusable"],
                 "type": "string"
               },
               {
@@ -67794,6 +68089,60 @@
     "responses": {
       "200": {
         "definitions": {
+          "Departure": {
+            "additionalProperties": false,
+            "description": "One place where the Task Plan departs from a Playbook.",
+            "properties": {
+              "description": {
+                "description": "What changed, in one short sentence.",
+                "type": "string"
+              },
+              "key": {
+                "description": "The stable key of the change, such as `seat_replaced:write/writer`. The\nConductor's reason and the stored record are keyed by it.",
+                "type": "string"
+              },
+              "playbook": {
+                "$ref": "#/components/schemas/EntityRef",
+                "description": "The Playbook the change belongs to, with the version the Thread uses."
+              },
+              "reason": {
+                "description": "The Conductor's reason, 1 to 500 characters, when one is stored. A\nchange without a reason is refused by the apply path.",
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["key", "playbook", "description", "reason"],
+            "type": "object"
+          },
+          "EntityRef": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "version"],
+            "type": "object"
+          },
+          "FilledSeat": {
+            "properties": {
+              "description": {
+                "type": "string"
+              },
+              "key": {
+                "type": "string"
+              },
+              "playbook": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "seat": {
+                "$ref": "#/components/schemas/SeatAssignment"
+              }
+            },
+            "required": ["key", "playbook", "description", "seat"],
+            "type": "object"
+          },
           "Kanban": {
             "properties": {
               "doing": {
@@ -67891,11 +68240,19 @@
                 "minimum": 0,
                 "type": ["integer", "null"]
               },
+              "playbooks": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/PlaybookView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "How the Thread uses its Playbooks, or `null` when it uses none\n(contract section 8). It is the same object the plan view carries."
+              },
               "requester": {
                 "type": "string"
-              },
-              "shape": {
-                "type": ["string", "null"]
               },
               "tasks_by_status": {
                 "additionalProperties": {
@@ -67929,7 +68286,8 @@
               "open_approvals",
               "tasks_by_status",
               "last_changed_at",
-              "closed_at"
+              "closed_at",
+              "playbooks"
             ],
             "type": "object"
           },
@@ -67951,6 +68309,105 @@
               }
             },
             "required": ["cards", "next_cursor"],
+            "type": "object"
+          },
+          "ParticipantKind": {
+            "enum": ["agent", "external_agent", "person", "node"],
+            "type": "string"
+          },
+          "PendingTask": {
+            "properties": {
+              "playbook": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "status": {
+                "$ref": "#/components/schemas/PendingTaskStatus"
+              },
+              "task": {
+                "type": "string"
+              }
+            },
+            "required": ["playbook", "task", "status"],
+            "type": "object"
+          },
+          "PendingTaskStatus": {
+            "enum": ["not_started", "left_out"],
+            "type": "string"
+          },
+          "PlaybookItem": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "version", "name"],
+            "type": "object"
+          },
+          "PlaybookUse": {
+            "description": "How a Thread uses the Playbooks recorded on it. Adapted is the default:\nthe Conductor designs the Task Plan and the Playbooks are reference\nmaterial. As written keeps the structure and the host runs it.",
+            "oneOf": [
+              {
+                "description": "The Conductor designs the Task Plan; the Playbooks are reference material.",
+                "enum": ["adapted"],
+                "type": "string"
+              },
+              {
+                "description": "The host keeps the Playbook's structure and runs it.",
+                "enum": ["as_written"],
+                "type": "string"
+              }
+            ]
+          },
+          "PlaybookView": {
+            "description": "The Playbook projection shared by the Task Plan and the Kanban card.",
+            "properties": {
+              "departures": {
+                "items": {
+                  "$ref": "#/components/schemas/Departure"
+                },
+                "type": "array"
+              },
+              "items": {
+                "items": {
+                  "$ref": "#/components/schemas/PlaybookItem"
+                },
+                "type": "array"
+              },
+              "seat_filled": {
+                "items": {
+                  "$ref": "#/components/schemas/FilledSeat"
+                },
+                "type": "array"
+              },
+              "tasks": {
+                "items": {
+                  "$ref": "#/components/schemas/PendingTask"
+                },
+                "type": "array"
+              },
+              "use": {
+                "$ref": "#/components/schemas/PlaybookUse"
+              }
+            },
+            "required": ["use", "items", "departures", "seat_filled", "tasks"],
+            "type": "object"
+          },
+          "SeatAssignment": {
+            "properties": {
+              "kind": {
+                "$ref": "#/components/schemas/ParticipantKind"
+              },
+              "ref": {
+                "type": "string"
+              }
+            },
+            "required": ["kind", "ref"],
             "type": "object"
           },
           "ThreadEnding": {
@@ -68162,34 +68619,55 @@
             "required": ["requester", "harness"],
             "type": "object"
           },
-          "Board": {
-            "additionalProperties": false,
-            "properties": {
-              "entry_points": {
-                "description": "Local interfaces when composition hides the points from the root.",
-                "items": {
-                  "type": "string"
+          "BackPass": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "control": {
+                    "$ref": "#/components/schemas/LoopControl"
+                  },
+                  "pair": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 2,
+                    "minItems": 2,
+                    "type": "array"
+                  },
+                  "rounds": {
+                    "format": "uint64",
+                    "maximum": 18446744073709551615,
+                    "minimum": 1,
+                    "type": "integer"
+                  }
                 },
-                "type": ["array", "null"]
+                "required": ["pair", "rounds"],
+                "type": "object"
               },
-              "exit_points": {
-                "items": {
-                  "type": "string"
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "control": {
+                    "enum": ["break_continue"],
+                    "type": "string"
+                  },
+                  "pair": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 2,
+                    "minItems": 2,
+                    "type": "array"
+                  },
+                  "rounds": {
+                    "type": "null"
+                  }
                 },
-                "type": ["array", "null"]
-              },
-              "members": {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "wake": {
-                "$ref": "#/components/schemas/Wake"
+                "required": ["pair"],
+                "type": "object"
               }
-            },
-            "required": ["members", "wake"],
-            "type": "object"
+            ]
           },
           "CardParticipantActivity": {
             "anyOf": [
@@ -68213,6 +68691,30 @@
                 "type": "object"
               }
             ]
+          },
+          "Departure": {
+            "additionalProperties": false,
+            "description": "One place where the Task Plan departs from a Playbook.",
+            "properties": {
+              "description": {
+                "description": "What changed, in one short sentence.",
+                "type": "string"
+              },
+              "key": {
+                "description": "The stable key of the change, such as `seat_replaced:write/writer`. The\nConductor's reason and the stored record are keyed by it.",
+                "type": "string"
+              },
+              "playbook": {
+                "$ref": "#/components/schemas/EntityRef",
+                "description": "The Playbook the change belongs to, with the version the Thread uses."
+              },
+              "reason": {
+                "description": "The Conductor's reason, 1 to 500 characters, when one is stored. A\nchange without a reason is refused by the apply path.",
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["key", "playbook", "description", "reason"],
+            "type": "object"
           },
           "Edit": {
             "properties": {
@@ -68257,6 +68759,24 @@
               }
             },
             "required": ["path", "sha256", "bytes"],
+            "type": "object"
+          },
+          "FilledSeat": {
+            "properties": {
+              "description": {
+                "type": "string"
+              },
+              "key": {
+                "type": "string"
+              },
+              "playbook": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "seat": {
+                "$ref": "#/components/schemas/SeatAssignment"
+              }
+            },
+            "required": ["key", "playbook", "description", "seat"],
             "type": "object"
           },
           "Judgment": {
@@ -68318,6 +68838,13 @@
                 "minLength": 1,
                 "type": "string"
               },
+              "members": {
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1,
+                "type": "array"
+              },
               "queue": {
                 "type": "string"
               },
@@ -68347,24 +68874,12 @@
                 "type": "string"
               }
             },
-            "required": ["queue", "completion_criteria", "why"],
+            "required": ["queue", "members", "completion_criteria", "why"],
             "type": "object"
           },
-          "Loop": {
-            "additionalProperties": false,
-            "properties": {
-              "body": {
-                "$ref": "#/components/schemas/Shape"
-              },
-              "rounds": {
-                "format": "uint64",
-                "maximum": 18446744073709551615,
-                "minimum": 1,
-                "type": "integer"
-              }
-            },
-            "required": ["body", "rounds"],
-            "type": "object"
+          "LoopControl": {
+            "enum": ["fixed", "break_continue"],
+            "type": "string"
           },
           "ManifestEntry": {
             "properties": {
@@ -68404,56 +68919,9 @@
             "required": ["item_id", "wave", "status", "output_dir"],
             "type": "object"
           },
-          "Mesh": {
-            "additionalProperties": false,
-            "properties": {
-              "entry_points": {
-                "description": "Local interfaces when composition hides the points from the root.",
-                "items": {
-                  "type": "string"
-                },
-                "type": ["array", "null"]
-              },
-              "exit_points": {
-                "items": {
-                  "type": "string"
-                },
-                "type": ["array", "null"]
-              },
-              "members": {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "pairs": {
-                "items": {
-                  "items": {
-                    "type": "string"
-                  },
-                  "maxItems": 2,
-                  "minItems": 2,
-                  "type": "array"
-                },
-                "type": ["array", "null"]
-              }
-            },
-            "required": ["members", "pairs"],
-            "type": "object"
-          },
-          "ParallelSpec": {
-            "anyOf": [
-              {
-                "items": {
-                  "$ref": "#/components/schemas/Shape"
-                },
-                "minItems": 2,
-                "type": "array"
-              },
-              {
-                "$ref": "#/components/schemas/QueuedShape"
-              }
-            ]
+          "ParticipantKind": {
+            "enum": ["agent", "external_agent", "person", "node"],
+            "type": "string"
           },
           "ParticipantWork": {
             "properties": {
@@ -68469,6 +68937,89 @@
               }
             },
             "required": ["id", "title", "status"],
+            "type": "object"
+          },
+          "PendingTask": {
+            "properties": {
+              "playbook": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "status": {
+                "$ref": "#/components/schemas/PendingTaskStatus"
+              },
+              "task": {
+                "type": "string"
+              }
+            },
+            "required": ["playbook", "task", "status"],
+            "type": "object"
+          },
+          "PendingTaskStatus": {
+            "enum": ["not_started", "left_out"],
+            "type": "string"
+          },
+          "PlaybookItem": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "version", "name"],
+            "type": "object"
+          },
+          "PlaybookUse": {
+            "description": "How a Thread uses the Playbooks recorded on it. Adapted is the default:\nthe Conductor designs the Task Plan and the Playbooks are reference\nmaterial. As written keeps the structure and the host runs it.",
+            "oneOf": [
+              {
+                "description": "The Conductor designs the Task Plan; the Playbooks are reference material.",
+                "enum": ["adapted"],
+                "type": "string"
+              },
+              {
+                "description": "The host keeps the Playbook's structure and runs it.",
+                "enum": ["as_written"],
+                "type": "string"
+              }
+            ]
+          },
+          "PlaybookView": {
+            "description": "The Playbook projection shared by the Task Plan and the Kanban card.",
+            "properties": {
+              "departures": {
+                "items": {
+                  "$ref": "#/components/schemas/Departure"
+                },
+                "type": "array"
+              },
+              "items": {
+                "items": {
+                  "$ref": "#/components/schemas/PlaybookItem"
+                },
+                "type": "array"
+              },
+              "seat_filled": {
+                "items": {
+                  "$ref": "#/components/schemas/FilledSeat"
+                },
+                "type": "array"
+              },
+              "tasks": {
+                "items": {
+                  "$ref": "#/components/schemas/PendingTask"
+                },
+                "type": "array"
+              },
+              "use": {
+                "$ref": "#/components/schemas/PlaybookUse"
+              }
+            },
+            "required": ["use", "items", "departures", "seat_filled", "tasks"],
             "type": "object"
           },
           "QueueItemInput": {
@@ -68561,237 +69112,21 @@
               }
             ]
           },
-          "QueuedShape": {
-            "additionalProperties": false,
-            "properties": {
-              "body": {
-                "$ref": "#/components/schemas/Shape"
-              },
-              "queue": {
-                "type": "string"
-              }
-            },
-            "required": ["queue", "body"],
-            "type": "object"
-          },
-          "Ring": {
-            "additionalProperties": false,
-            "properties": {
-              "order": {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "rounds": {
-                "format": "uint64",
-                "maximum": 18446744073709551615,
-                "minimum": 1,
-                "type": "integer"
-              }
-            },
-            "required": ["order", "rounds"],
-            "type": "object"
-          },
           "ScalingMode": {
             "enum": ["dynamic"],
             "type": "string"
           },
-          "Shape": {
-            "anyOf": [
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "one": {
-                    "type": "string"
-                  },
-                  "why": {
-                    "maxLength": 500,
-                    "minLength": 1,
-                    "type": "string"
-                  }
-                },
-                "required": ["one", "why"],
-                "type": "object"
+          "SeatAssignment": {
+            "properties": {
+              "kind": {
+                "$ref": "#/components/schemas/ParticipantKind"
               },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "chain": {
-                    "items": {
-                      "type": "string"
-                    },
-                    "type": "array"
-                  },
-                  "why": {
-                    "maxLength": 500,
-                    "minLength": 1,
-                    "type": "string"
-                  }
-                },
-                "required": ["chain", "why"],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "star": {
-                    "$ref": "#/components/schemas/Star"
-                  },
-                  "why": {
-                    "maxLength": 500,
-                    "minLength": 1,
-                    "type": "string"
-                  }
-                },
-                "required": ["star", "why"],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "tree": {
-                    "$ref": "#/components/schemas/Tree"
-                  },
-                  "why": {
-                    "maxLength": 500,
-                    "minLength": 1,
-                    "type": "string"
-                  }
-                },
-                "required": ["tree", "why"],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "ring": {
-                    "$ref": "#/components/schemas/Ring"
-                  },
-                  "why": {
-                    "maxLength": 500,
-                    "minLength": 1,
-                    "type": "string"
-                  }
-                },
-                "required": ["ring", "why"],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "mesh": {
-                    "$ref": "#/components/schemas/Mesh"
-                  },
-                  "why": {
-                    "maxLength": 500,
-                    "minLength": 1,
-                    "type": "string"
-                  }
-                },
-                "required": ["mesh", "why"],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "board": {
-                    "$ref": "#/components/schemas/Board"
-                  },
-                  "why": {
-                    "maxLength": 500,
-                    "minLength": 1,
-                    "type": "string"
-                  }
-                },
-                "required": ["board", "why"],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "series": {
-                    "items": {
-                      "$ref": "#/components/schemas/Shape"
-                    },
-                    "minItems": 2,
-                    "type": "array"
-                  },
-                  "why": {
-                    "maxLength": 500,
-                    "minLength": 1,
-                    "type": "string"
-                  }
-                },
-                "required": ["series", "why"],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "parallel": {
-                    "$ref": "#/components/schemas/ParallelSpec"
-                  },
-                  "why": {
-                    "maxLength": 500,
-                    "minLength": 1,
-                    "type": "string"
-                  }
-                },
-                "required": ["parallel", "why"],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "substitute": {
-                    "$ref": "#/components/schemas/Substitute"
-                  },
-                  "why": {
-                    "maxLength": 500,
-                    "minLength": 1,
-                    "type": "string"
-                  }
-                },
-                "required": ["substitute", "why"],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "loop": {
-                    "$ref": "#/components/schemas/Loop"
-                  },
-                  "why": {
-                    "maxLength": 500,
-                    "minLength": 1,
-                    "type": "string"
-                  }
-                },
-                "required": ["loop", "why"],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "overlay": {
-                    "items": {
-                      "$ref": "#/components/schemas/Shape"
-                    },
-                    "maxItems": 2,
-                    "minItems": 2,
-                    "type": "array"
-                  },
-                  "why": {
-                    "maxLength": 500,
-                    "minLength": 1,
-                    "type": "string"
-                  }
-                },
-                "required": ["overlay", "why"],
-                "type": "object"
+              "ref": {
+                "type": "string"
               }
-            ]
+            },
+            "required": ["kind", "ref"],
+            "type": "object"
           },
           "SharedOutageHold": {
             "description": "ADR 0184 Shared Outage hold (e.g. ACP subscription allowance exhaustion or provider outage).",
@@ -68830,48 +69165,6 @@
             "required": ["profile", "request_id"],
             "type": "object"
           },
-          "Star": {
-            "additionalProperties": false,
-            "properties": {
-              "hub": {
-                "type": "string"
-              },
-              "spokes": {
-                "items": {
-                  "$ref": "#/components/schemas/StarSpoke"
-                },
-                "type": "array"
-              }
-            },
-            "required": ["hub", "spokes"],
-            "type": "object"
-          },
-          "StarSpoke": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "$ref": "#/components/schemas/QueuedShape"
-              }
-            ]
-          },
-          "Substitute": {
-            "additionalProperties": false,
-            "properties": {
-              "in": {
-                "$ref": "#/components/schemas/Shape"
-              },
-              "replace": {
-                "type": "string"
-              },
-              "with": {
-                "$ref": "#/components/schemas/Shape"
-              }
-            },
-            "required": ["in", "replace", "with"],
-            "type": "object"
-          },
           "TaskGoalDetail": {
             "properties": {
               "edits": {
@@ -68906,6 +69199,23 @@
               }
             },
             "required": ["model", "reasoning_effort"],
+            "type": "object"
+          },
+          "TaskPlanSnapshot": {
+            "additionalProperties": true,
+            "properties": {
+              "playbooks": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/PlaybookView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": ["playbooks"],
             "type": "object"
           },
           "TaskStatus": {
@@ -68954,12 +69264,21 @@
               },
               "rounds_cap": {
                 "default": 0,
-                "description": "The person-owned maximum rounds a Topology ring or loop may choose\n(ADR 0193). The Graph View shows it and never raises it itself.",
+                "description": "The Tenant rounds ceiling for bounded and unbounded Back Passes.",
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
               },
-              "task_plan": {},
+              "task_plan": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskPlanSnapshot"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "thread_ids": {
                 "additionalProperties": {
                   "format": "uuid",
@@ -69101,9 +69420,6 @@
                 },
                 "type": "array"
               },
-              "shape": {
-                "$ref": "#/components/schemas/Shape"
-              },
               "threads": {
                 "items": {
                   "$ref": "#/components/schemas/TopologyThread"
@@ -69118,7 +69434,6 @@
             },
             "required": [
               "participants",
-              "shape",
               "threads",
               "entry_points",
               "exit_points",
@@ -69228,6 +69543,12 @@
                 },
                 "type": "array"
               },
+              "back": {
+                "items": {
+                  "$ref": "#/components/schemas/BackPass"
+                },
+                "type": "array"
+              },
               "id": {
                 "type": "string"
               },
@@ -69271,25 +69592,6 @@
               }
             },
             "required": ["id", "participants", "writers", "ask", "pass", "why"],
-            "type": "object"
-          },
-          "Tree": {
-            "additionalProperties": false,
-            "properties": {
-              "children": {
-                "additionalProperties": {
-                  "items": {
-                    "type": "string"
-                  },
-                  "type": "array"
-                },
-                "type": "object"
-              },
-              "root": {
-                "type": "string"
-              }
-            },
-            "required": ["root", "children"],
             "type": "object"
           },
           "Verdict": {
@@ -69519,34 +69821,55 @@
             "required": ["requester", "harness"],
             "type": "object"
           },
-          "Board": {
-            "additionalProperties": false,
-            "properties": {
-              "entry_points": {
-                "description": "Local interfaces when composition hides the points from the root.",
-                "items": {
-                  "type": "string"
+          "BackPass": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "control": {
+                    "$ref": "#/components/schemas/LoopControl"
+                  },
+                  "pair": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 2,
+                    "minItems": 2,
+                    "type": "array"
+                  },
+                  "rounds": {
+                    "format": "uint64",
+                    "maximum": 18446744073709551615,
+                    "minimum": 1,
+                    "type": "integer"
+                  }
                 },
-                "type": ["array", "null"]
+                "required": ["pair", "rounds"],
+                "type": "object"
               },
-              "exit_points": {
-                "items": {
-                  "type": "string"
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "control": {
+                    "enum": ["break_continue"],
+                    "type": "string"
+                  },
+                  "pair": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 2,
+                    "minItems": 2,
+                    "type": "array"
+                  },
+                  "rounds": {
+                    "type": "null"
+                  }
                 },
-                "type": ["array", "null"]
-              },
-              "members": {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "wake": {
-                "$ref": "#/components/schemas/Wake"
+                "required": ["pair"],
+                "type": "object"
               }
-            },
-            "required": ["members", "wake"],
-            "type": "object"
+            ]
           },
           "CardParticipantActivity": {
             "anyOf": [
@@ -69570,6 +69893,30 @@
                 "type": "object"
               }
             ]
+          },
+          "Departure": {
+            "additionalProperties": false,
+            "description": "One place where the Task Plan departs from a Playbook.",
+            "properties": {
+              "description": {
+                "description": "What changed, in one short sentence.",
+                "type": "string"
+              },
+              "key": {
+                "description": "The stable key of the change, such as `seat_replaced:write/writer`. The\nConductor's reason and the stored record are keyed by it.",
+                "type": "string"
+              },
+              "playbook": {
+                "$ref": "#/components/schemas/EntityRef",
+                "description": "The Playbook the change belongs to, with the version the Thread uses."
+              },
+              "reason": {
+                "description": "The Conductor's reason, 1 to 500 characters, when one is stored. A\nchange without a reason is refused by the apply path.",
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["key", "playbook", "description", "reason"],
+            "type": "object"
           },
           "Edit": {
             "properties": {
@@ -69614,6 +69961,24 @@
               }
             },
             "required": ["path", "sha256", "bytes"],
+            "type": "object"
+          },
+          "FilledSeat": {
+            "properties": {
+              "description": {
+                "type": "string"
+              },
+              "key": {
+                "type": "string"
+              },
+              "playbook": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "seat": {
+                "$ref": "#/components/schemas/SeatAssignment"
+              }
+            },
+            "required": ["key", "playbook", "description", "seat"],
             "type": "object"
           },
           "HistoryPage": {
@@ -69697,6 +70062,13 @@
                 "minLength": 1,
                 "type": "string"
               },
+              "members": {
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1,
+                "type": "array"
+              },
               "queue": {
                 "type": "string"
               },
@@ -69726,24 +70098,12 @@
                 "type": "string"
               }
             },
-            "required": ["queue", "completion_criteria", "why"],
+            "required": ["queue", "members", "completion_criteria", "why"],
             "type": "object"
           },
-          "Loop": {
-            "additionalProperties": false,
-            "properties": {
-              "body": {
-                "$ref": "#/components/schemas/Shape"
-              },
-              "rounds": {
-                "format": "uint64",
-                "maximum": 18446744073709551615,
-                "minimum": 1,
-                "type": "integer"
-              }
-            },
-            "required": ["body", "rounds"],
-            "type": "object"
+          "LoopControl": {
+            "enum": ["fixed", "break_continue"],
+            "type": "string"
           },
           "ManifestEntry": {
             "properties": {
@@ -69825,56 +70185,9 @@
             ],
             "type": "object"
           },
-          "Mesh": {
-            "additionalProperties": false,
-            "properties": {
-              "entry_points": {
-                "description": "Local interfaces when composition hides the points from the root.",
-                "items": {
-                  "type": "string"
-                },
-                "type": ["array", "null"]
-              },
-              "exit_points": {
-                "items": {
-                  "type": "string"
-                },
-                "type": ["array", "null"]
-              },
-              "members": {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "pairs": {
-                "items": {
-                  "items": {
-                    "type": "string"
-                  },
-                  "maxItems": 2,
-                  "minItems": 2,
-                  "type": "array"
-                },
-                "type": ["array", "null"]
-              }
-            },
-            "required": ["members", "pairs"],
-            "type": "object"
-          },
-          "ParallelSpec": {
-            "anyOf": [
-              {
-                "items": {
-                  "$ref": "#/components/schemas/Shape"
-                },
-                "minItems": 2,
-                "type": "array"
-              },
-              {
-                "$ref": "#/components/schemas/QueuedShape"
-              }
-            ]
+          "ParticipantKind": {
+            "enum": ["agent", "external_agent", "person", "node"],
+            "type": "string"
           },
           "ParticipantWork": {
             "properties": {
@@ -69890,6 +70203,89 @@
               }
             },
             "required": ["id", "title", "status"],
+            "type": "object"
+          },
+          "PendingTask": {
+            "properties": {
+              "playbook": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "status": {
+                "$ref": "#/components/schemas/PendingTaskStatus"
+              },
+              "task": {
+                "type": "string"
+              }
+            },
+            "required": ["playbook", "task", "status"],
+            "type": "object"
+          },
+          "PendingTaskStatus": {
+            "enum": ["not_started", "left_out"],
+            "type": "string"
+          },
+          "PlaybookItem": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "version", "name"],
+            "type": "object"
+          },
+          "PlaybookUse": {
+            "description": "How a Thread uses the Playbooks recorded on it. Adapted is the default:\nthe Conductor designs the Task Plan and the Playbooks are reference\nmaterial. As written keeps the structure and the host runs it.",
+            "oneOf": [
+              {
+                "description": "The Conductor designs the Task Plan; the Playbooks are reference material.",
+                "enum": ["adapted"],
+                "type": "string"
+              },
+              {
+                "description": "The host keeps the Playbook's structure and runs it.",
+                "enum": ["as_written"],
+                "type": "string"
+              }
+            ]
+          },
+          "PlaybookView": {
+            "description": "The Playbook projection shared by the Task Plan and the Kanban card.",
+            "properties": {
+              "departures": {
+                "items": {
+                  "$ref": "#/components/schemas/Departure"
+                },
+                "type": "array"
+              },
+              "items": {
+                "items": {
+                  "$ref": "#/components/schemas/PlaybookItem"
+                },
+                "type": "array"
+              },
+              "seat_filled": {
+                "items": {
+                  "$ref": "#/components/schemas/FilledSeat"
+                },
+                "type": "array"
+              },
+              "tasks": {
+                "items": {
+                  "$ref": "#/components/schemas/PendingTask"
+                },
+                "type": "array"
+              },
+              "use": {
+                "$ref": "#/components/schemas/PlaybookUse"
+              }
+            },
+            "required": ["use", "items", "departures", "seat_filled", "tasks"],
             "type": "object"
           },
           "QueueItemInput": {
@@ -69982,237 +70378,21 @@
               }
             ]
           },
-          "QueuedShape": {
-            "additionalProperties": false,
-            "properties": {
-              "body": {
-                "$ref": "#/components/schemas/Shape"
-              },
-              "queue": {
-                "type": "string"
-              }
-            },
-            "required": ["queue", "body"],
-            "type": "object"
-          },
-          "Ring": {
-            "additionalProperties": false,
-            "properties": {
-              "order": {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "rounds": {
-                "format": "uint64",
-                "maximum": 18446744073709551615,
-                "minimum": 1,
-                "type": "integer"
-              }
-            },
-            "required": ["order", "rounds"],
-            "type": "object"
-          },
           "ScalingMode": {
             "enum": ["dynamic"],
             "type": "string"
           },
-          "Shape": {
-            "anyOf": [
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "one": {
-                    "type": "string"
-                  },
-                  "why": {
-                    "maxLength": 500,
-                    "minLength": 1,
-                    "type": "string"
-                  }
-                },
-                "required": ["one", "why"],
-                "type": "object"
+          "SeatAssignment": {
+            "properties": {
+              "kind": {
+                "$ref": "#/components/schemas/ParticipantKind"
               },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "chain": {
-                    "items": {
-                      "type": "string"
-                    },
-                    "type": "array"
-                  },
-                  "why": {
-                    "maxLength": 500,
-                    "minLength": 1,
-                    "type": "string"
-                  }
-                },
-                "required": ["chain", "why"],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "star": {
-                    "$ref": "#/components/schemas/Star"
-                  },
-                  "why": {
-                    "maxLength": 500,
-                    "minLength": 1,
-                    "type": "string"
-                  }
-                },
-                "required": ["star", "why"],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "tree": {
-                    "$ref": "#/components/schemas/Tree"
-                  },
-                  "why": {
-                    "maxLength": 500,
-                    "minLength": 1,
-                    "type": "string"
-                  }
-                },
-                "required": ["tree", "why"],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "ring": {
-                    "$ref": "#/components/schemas/Ring"
-                  },
-                  "why": {
-                    "maxLength": 500,
-                    "minLength": 1,
-                    "type": "string"
-                  }
-                },
-                "required": ["ring", "why"],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "mesh": {
-                    "$ref": "#/components/schemas/Mesh"
-                  },
-                  "why": {
-                    "maxLength": 500,
-                    "minLength": 1,
-                    "type": "string"
-                  }
-                },
-                "required": ["mesh", "why"],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "board": {
-                    "$ref": "#/components/schemas/Board"
-                  },
-                  "why": {
-                    "maxLength": 500,
-                    "minLength": 1,
-                    "type": "string"
-                  }
-                },
-                "required": ["board", "why"],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "series": {
-                    "items": {
-                      "$ref": "#/components/schemas/Shape"
-                    },
-                    "minItems": 2,
-                    "type": "array"
-                  },
-                  "why": {
-                    "maxLength": 500,
-                    "minLength": 1,
-                    "type": "string"
-                  }
-                },
-                "required": ["series", "why"],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "parallel": {
-                    "$ref": "#/components/schemas/ParallelSpec"
-                  },
-                  "why": {
-                    "maxLength": 500,
-                    "minLength": 1,
-                    "type": "string"
-                  }
-                },
-                "required": ["parallel", "why"],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "substitute": {
-                    "$ref": "#/components/schemas/Substitute"
-                  },
-                  "why": {
-                    "maxLength": 500,
-                    "minLength": 1,
-                    "type": "string"
-                  }
-                },
-                "required": ["substitute", "why"],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "loop": {
-                    "$ref": "#/components/schemas/Loop"
-                  },
-                  "why": {
-                    "maxLength": 500,
-                    "minLength": 1,
-                    "type": "string"
-                  }
-                },
-                "required": ["loop", "why"],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "overlay": {
-                    "items": {
-                      "$ref": "#/components/schemas/Shape"
-                    },
-                    "maxItems": 2,
-                    "minItems": 2,
-                    "type": "array"
-                  },
-                  "why": {
-                    "maxLength": 500,
-                    "minLength": 1,
-                    "type": "string"
-                  }
-                },
-                "required": ["overlay", "why"],
-                "type": "object"
+              "ref": {
+                "type": "string"
               }
-            ]
+            },
+            "required": ["kind", "ref"],
+            "type": "object"
           },
           "SharedOutageHold": {
             "description": "ADR 0184 Shared Outage hold (e.g. ACP subscription allowance exhaustion or provider outage).",
@@ -70251,48 +70431,6 @@
             "required": ["profile", "request_id"],
             "type": "object"
           },
-          "Star": {
-            "additionalProperties": false,
-            "properties": {
-              "hub": {
-                "type": "string"
-              },
-              "spokes": {
-                "items": {
-                  "$ref": "#/components/schemas/StarSpoke"
-                },
-                "type": "array"
-              }
-            },
-            "required": ["hub", "spokes"],
-            "type": "object"
-          },
-          "StarSpoke": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "$ref": "#/components/schemas/QueuedShape"
-              }
-            ]
-          },
-          "Substitute": {
-            "additionalProperties": false,
-            "properties": {
-              "in": {
-                "$ref": "#/components/schemas/Shape"
-              },
-              "replace": {
-                "type": "string"
-              },
-              "with": {
-                "$ref": "#/components/schemas/Shape"
-              }
-            },
-            "required": ["in", "replace", "with"],
-            "type": "object"
-          },
           "TaskGoalDetail": {
             "properties": {
               "edits": {
@@ -70327,6 +70465,23 @@
               }
             },
             "required": ["model", "reasoning_effort"],
+            "type": "object"
+          },
+          "TaskPlanSnapshot": {
+            "additionalProperties": true,
+            "properties": {
+              "playbooks": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/PlaybookView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": ["playbooks"],
             "type": "object"
           },
           "TaskStatus": {
@@ -70375,12 +70530,21 @@
               },
               "rounds_cap": {
                 "default": 0,
-                "description": "The person-owned maximum rounds a Topology ring or loop may choose\n(ADR 0193). The Graph View shows it and never raises it itself.",
+                "description": "The Tenant rounds ceiling for bounded and unbounded Back Passes.",
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
               },
-              "task_plan": {},
+              "task_plan": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskPlanSnapshot"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "thread_ids": {
                 "additionalProperties": {
                   "format": "uuid",
@@ -70522,9 +70686,6 @@
                 },
                 "type": "array"
               },
-              "shape": {
-                "$ref": "#/components/schemas/Shape"
-              },
               "threads": {
                 "items": {
                   "$ref": "#/components/schemas/TopologyThread"
@@ -70539,7 +70700,6 @@
             },
             "required": [
               "participants",
-              "shape",
               "threads",
               "entry_points",
               "exit_points",
@@ -70649,6 +70809,12 @@
                 },
                 "type": "array"
               },
+              "back": {
+                "items": {
+                  "$ref": "#/components/schemas/BackPass"
+                },
+                "type": "array"
+              },
               "id": {
                 "type": "string"
               },
@@ -70692,25 +70858,6 @@
               }
             },
             "required": ["id", "participants", "writers", "ask", "pass", "why"],
-            "type": "object"
-          },
-          "Tree": {
-            "additionalProperties": false,
-            "properties": {
-              "children": {
-                "additionalProperties": {
-                  "items": {
-                    "type": "string"
-                  },
-                  "type": "array"
-                },
-                "type": "object"
-              },
-              "root": {
-                "type": "string"
-              }
-            },
-            "required": ["root", "children"],
             "type": "object"
           },
           "Verdict": {
@@ -72621,9 +72768,150 @@
     "responses": {
       "200": {
         "definitions": {
+          "Departure": {
+            "additionalProperties": false,
+            "description": "One place where the Task Plan departs from a Playbook.",
+            "properties": {
+              "description": {
+                "description": "What changed, in one short sentence.",
+                "type": "string"
+              },
+              "key": {
+                "description": "The stable key of the change, such as `seat_replaced:write/writer`. The\nConductor's reason and the stored record are keyed by it.",
+                "type": "string"
+              },
+              "playbook": {
+                "$ref": "#/components/schemas/EntityRef",
+                "description": "The Playbook the change belongs to, with the version the Thread uses."
+              },
+              "reason": {
+                "description": "The Conductor's reason, 1 to 500 characters, when one is stored. A\nchange without a reason is refused by the apply path.",
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["key", "playbook", "description", "reason"],
+            "type": "object"
+          },
+          "EntityRef": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "version"],
+            "type": "object"
+          },
+          "FilledSeat": {
+            "properties": {
+              "description": {
+                "type": "string"
+              },
+              "key": {
+                "type": "string"
+              },
+              "playbook": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "seat": {
+                "$ref": "#/components/schemas/SeatAssignment"
+              }
+            },
+            "required": ["key", "playbook", "description", "seat"],
+            "type": "object"
+          },
           "KanbanColumn": {
             "enum": ["planning", "your_turn", "doing", "stuck", "ended"],
             "type": "string"
+          },
+          "ParticipantKind": {
+            "enum": ["agent", "external_agent", "person", "node"],
+            "type": "string"
+          },
+          "PendingTask": {
+            "properties": {
+              "playbook": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "status": {
+                "$ref": "#/components/schemas/PendingTaskStatus"
+              },
+              "task": {
+                "type": "string"
+              }
+            },
+            "required": ["playbook", "task", "status"],
+            "type": "object"
+          },
+          "PendingTaskStatus": {
+            "enum": ["not_started", "left_out"],
+            "type": "string"
+          },
+          "PlaybookItem": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "version", "name"],
+            "type": "object"
+          },
+          "PlaybookUse": {
+            "description": "How a Thread uses the Playbooks recorded on it. Adapted is the default:\nthe Conductor designs the Task Plan and the Playbooks are reference\nmaterial. As written keeps the structure and the host runs it.",
+            "oneOf": [
+              {
+                "description": "The Conductor designs the Task Plan; the Playbooks are reference material.",
+                "enum": ["adapted"],
+                "type": "string"
+              },
+              {
+                "description": "The host keeps the Playbook's structure and runs it.",
+                "enum": ["as_written"],
+                "type": "string"
+              }
+            ]
+          },
+          "PlaybookView": {
+            "description": "The Playbook projection shared by the Task Plan and the Kanban card.",
+            "properties": {
+              "departures": {
+                "items": {
+                  "$ref": "#/components/schemas/Departure"
+                },
+                "type": "array"
+              },
+              "items": {
+                "items": {
+                  "$ref": "#/components/schemas/PlaybookItem"
+                },
+                "type": "array"
+              },
+              "seat_filled": {
+                "items": {
+                  "$ref": "#/components/schemas/FilledSeat"
+                },
+                "type": "array"
+              },
+              "tasks": {
+                "items": {
+                  "$ref": "#/components/schemas/PendingTask"
+                },
+                "type": "array"
+              },
+              "use": {
+                "$ref": "#/components/schemas/PlaybookUse"
+              }
+            },
+            "required": ["use", "items", "departures", "seat_filled", "tasks"],
+            "type": "object"
           },
           "ScratchCardDuty": {
             "description": "The Duty a Card belongs to.",
@@ -72709,11 +72997,19 @@
                 "minimum": 0,
                 "type": ["integer", "null"]
               },
+              "playbooks": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/PlaybookView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "How the Thread uses its Playbooks, or `null` when it uses none\n(contract section 8). It is the same object the plan view carries."
+              },
               "requester": {
                 "type": "string"
-              },
-              "shape": {
-                "type": ["string", "null"]
               },
               "tasks_by_status": {
                 "additionalProperties": {
@@ -72748,6 +73044,7 @@
               "tasks_by_status",
               "last_changed_at",
               "closed_at",
+              "playbooks",
               "duty"
             ],
             "type": "object"
@@ -72789,6 +73086,18 @@
               "total",
               "running_tasks"
             ],
+            "type": "object"
+          },
+          "SeatAssignment": {
+            "properties": {
+              "kind": {
+                "$ref": "#/components/schemas/ParticipantKind"
+              },
+              "ref": {
+                "type": "string"
+              }
+            },
+            "required": ["kind", "ref"],
             "type": "object"
           },
           "ThreadEnding": {
@@ -73260,6 +73569,1072 @@
         },
         "schema": {
           "$ref": "#/components/schemas/Applied"
+        }
+      }
+    },
+    "source": "server/src/apps/workspaces/views/management.rs",
+    "uuid_parameters": ["id"]
+  },
+  {
+    "json": false,
+    "method": "POST",
+    "name": "thread-send-hold-lift",
+    "path": "/api/threads/{id}/topology/send-holds/{hold}/lift",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "SendHoldLifted": {
+            "properties": {
+              "lifted": {
+                "type": "boolean"
+              }
+            },
+            "required": ["lifted"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/SendHoldLifted"
+        }
+      }
+    },
+    "source": "server/src/apps/workspaces/views/management.rs",
+    "uuid_parameters": ["id"]
+  },
+  {
+    "json": true,
+    "method": "POST",
+    "name": "marketplace-playbook-recall",
+    "path": "/api/marketplace/packages/{key}/recall",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "MarketplacePlaybookRecall": {
+            "description": "A Recall of one exact Playbook version (contract section 8): no new Thread\nor Duty Task starts it, it leaves the search, and running Threads continue.",
+            "properties": {
+              "package_id": {
+                "description": "The version key includes its repository and publisher.",
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "recalled_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["package_id", "version", "reason", "recalled_at"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/MarketplacePlaybookRecall"
+        }
+      }
+    },
+    "source": "server/src/apps/marketplace/views/management.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": true,
+    "method": "POST",
+    "name": "registry-playbook-import",
+    "path": "/api/registry/playbooks/import",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "AgentNormalization": {
+            "additionalProperties": false,
+            "description": "Read-only registration metadata is compiled by the Node before publication.",
+            "properties": {
+              "bindings": {
+                "items": {
+                  "$ref": "#/components/schemas/NormalizedBinding"
+                },
+                "type": "array"
+              },
+              "registry_deployment": {
+                "type": "string"
+              },
+              "schema_version": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": ["schema_version", "registry_deployment", "bindings"],
+            "type": "object"
+          },
+          "Binding3": {
+            "additionalProperties": false,
+            "properties": {
+              "alias": {
+                "type": ["string", "null"]
+              },
+              "exposure": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/BindingExposure"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Only valid for Tools, bundles and Skills under the `deferred@1` policy."
+              },
+              "kind": {
+                "$ref": "#/components/schemas/BindingKind"
+              },
+              "members": {
+                "description": "An empty member list binds the entire bundle. IDs are unique within a bundle.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "narrow": {
+                "$ref": "#/components/schemas/Narrowing"
+              },
+              "target": {
+                "$ref": "#/components/schemas/QualifiedRef"
+              }
+            },
+            "required": ["kind", "target", "narrow"],
+            "type": "object"
+          },
+          "BindingExposure": {
+            "description": "Per-Binding exposure under `deferred@1`. Absent means Deferred.",
+            "enum": ["eager", "deferred"],
+            "type": "string"
+          },
+          "BindingKind": {
+            "enum": [
+              "tool",
+              "bundle",
+              "skill",
+              "memory",
+              "source",
+              "decider",
+              "external_service"
+            ],
+            "type": "string"
+          },
+          "BindingOrigin": {
+            "description": "Only the registration resolver creates provenance; it is absent from writable Bindings.",
+            "enum": [
+              "required",
+              "default",
+              "explicit",
+              "skill_support",
+              "companion"
+            ],
+            "type": "string"
+          },
+          "Concurrency": {
+            "description": "Whether a tool's calls may share a Tool Batch. Registry configuration can\nonly lower a provider's declaration, never raise it.",
+            "oneOf": [
+              {
+                "description": "Every call runs alone, in the model's order.",
+                "enum": ["sequential"],
+                "type": "string"
+              },
+              {
+                "description": "Read-only calls whose provider derives Resource Claims and an output bound.",
+                "enum": ["shared_read"],
+                "type": "string"
+              }
+            ]
+          },
+          "EntityRef": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "version"],
+            "type": "object"
+          },
+          "MarketplaceProjection": {
+            "additionalProperties": false,
+            "properties": {
+              "contract": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "installation": {
+                "type": "string"
+              },
+              "revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "tenant": {
+                "type": "string"
+              }
+            },
+            "required": ["contract", "tenant", "installation", "revision"],
+            "type": "object"
+          },
+          "Narrowing": {
+            "additionalProperties": false,
+            "description": "No effect, replay, approval or disclosure field is accepted here. Concurrency\nsafety may only be lowered; a claim above the provider's is rejected.",
+            "properties": {
+              "allowed_hosts": {
+                "items": {
+                  "type": "string"
+                },
+                "type": ["array", "null"],
+                "uniqueItems": true
+              },
+              "concurrency": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Concurrency"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "decision": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Restrictions"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "limits": {
+                "additionalProperties": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "object"
+              },
+              "provider_tool": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Parameters"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Provider-owned tools take immutable Binding parameters, never model arguments."
+              },
+              "scope": {
+                "additionalProperties": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array",
+                  "uniqueItems": true
+                },
+                "type": "object"
+              }
+            },
+            "type": "object"
+          },
+          "NormalizedBinding": {
+            "additionalProperties": false,
+            "properties": {
+              "binding": {
+                "$ref": "#/components/schemas/Binding3"
+              },
+              "origin": {
+                "$ref": "#/components/schemas/BindingOrigin"
+              }
+            },
+            "required": ["binding", "origin"],
+            "type": "object"
+          },
+          "Parameters": {
+            "additionalProperties": false,
+            "description": "Binding-owned configuration, copied into the immutable Binding snapshot.\nNo default is deserialized: an author must explicitly pin every spending cap.",
+            "properties": {
+              "max_tool_calls": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "parameters": {}
+            },
+            "required": ["max_tool_calls", "parameters"],
+            "type": "object"
+          },
+          "QualifiedRef": {
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "registry_deployment": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["registry_deployment", "id", "version"],
+            "type": "object"
+          },
+          "RegistrationCarryResult": {
+            "properties": {
+              "carried": {
+                "type": "boolean"
+              },
+              "changed": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "node": {
+                "type": "string"
+              },
+              "source_version": {
+                "type": ["string", "null"]
+              },
+              "unapproved_dependencies": {
+                "items": {
+                  "$ref": "#/components/schemas/EntityRef"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "node",
+              "source_version",
+              "changed",
+              "unapproved_dependencies",
+              "carried"
+            ],
+            "type": "object"
+          },
+          "RegistryCreateResult": {
+            "description": "The registered definition and the result of carrying each Node's approval.",
+            "properties": {
+              "binding_normalization": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/AgentNormalization"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "capabilities": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "carry_results": {
+                "items": {
+                  "$ref": "#/components/schemas/RegistrationCarryResult"
+                },
+                "type": "array"
+              },
+              "config": {
+                "additionalProperties": true,
+                "default": {},
+                "type": "object"
+              },
+              "description": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "id": {
+                "type": "string"
+              },
+              "installation": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/MarketplaceProjection"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "kind": {
+                "type": "string"
+              },
+              "languages": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "name": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "schema": {
+                "default": {}
+              },
+              "tags": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "version",
+              "kind",
+              "name",
+              "description",
+              "capabilities",
+              "tags",
+              "languages",
+              "schema",
+              "config",
+              "carry_results"
+            ],
+            "type": "object"
+          },
+          "Restrictions": {
+            "additionalProperties": false,
+            "description": "What a Binding may tighten. A lower threshold takes the conservative action\nat a lower probability. Approval reads `threshold` and `max_calls_per_run`;\nsource selection also uses `forbid_apply`.",
+            "properties": {
+              "forbid_apply": {
+                "default": false,
+                "type": "boolean"
+              },
+              "max_calls_per_run": {
+                "description": "A lower per-Run call limit than the Decider version declares.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "preserve_recent": {
+                "default": 6,
+                "description": "Events, or on the Native Projection Version Model Turns, never classified.",
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "threshold": {
+                "default": "3fe0000000000000",
+                "description": "The probability at which an answer takes the conservative action; lower\nis stricter. A Route's own threshold is intersected in when it is asked.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "threshold",
+              "preserve_recent",
+              "forbid_apply",
+              "max_calls_per_run"
+            ],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/RegistryCreateResult"
+        }
+      },
+      "400": {
+        "definitions": {
+          "PlaybookRefusal": {
+            "properties": {
+              "error": {
+                "type": "string"
+              },
+              "violations": {
+                "items": {
+                  "$ref": "#/components/schemas/Violation"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["error", "violations"],
+            "type": "object"
+          },
+          "Rule": {
+            "enum": [
+              "form",
+              "entry_exit",
+              "reachability",
+              "carriers",
+              "cycles",
+              "expansion",
+              "people_and_nodes",
+              "boards",
+              "simple_passing",
+              "named_entities",
+              "authority",
+              "models",
+              "work_queues",
+              "rounds"
+            ],
+            "type": "string"
+          },
+          "Violation": {
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              },
+              "rule": {
+                "$ref": "#/components/schemas/Rule"
+              }
+            },
+            "required": ["rule", "code", "path", "message"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/PlaybookRefusal"
+        }
+      }
+    },
+    "source": "server/src/apps/registry/views/management.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": true,
+    "method": "POST",
+    "name": "thread-playbook-draft",
+    "path": "/api/threads/{id}/drafts",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "AgentNormalization": {
+            "additionalProperties": false,
+            "description": "Read-only registration metadata is compiled by the Node before publication.",
+            "properties": {
+              "bindings": {
+                "items": {
+                  "$ref": "#/components/schemas/NormalizedBinding"
+                },
+                "type": "array"
+              },
+              "registry_deployment": {
+                "type": "string"
+              },
+              "schema_version": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": ["schema_version", "registry_deployment", "bindings"],
+            "type": "object"
+          },
+          "Binding3": {
+            "additionalProperties": false,
+            "properties": {
+              "alias": {
+                "type": ["string", "null"]
+              },
+              "exposure": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/BindingExposure"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Only valid for Tools, bundles and Skills under the `deferred@1` policy."
+              },
+              "kind": {
+                "$ref": "#/components/schemas/BindingKind"
+              },
+              "members": {
+                "description": "An empty member list binds the entire bundle. IDs are unique within a bundle.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "narrow": {
+                "$ref": "#/components/schemas/Narrowing"
+              },
+              "target": {
+                "$ref": "#/components/schemas/QualifiedRef"
+              }
+            },
+            "required": ["kind", "target", "narrow"],
+            "type": "object"
+          },
+          "BindingExposure": {
+            "description": "Per-Binding exposure under `deferred@1`. Absent means Deferred.",
+            "enum": ["eager", "deferred"],
+            "type": "string"
+          },
+          "BindingKind": {
+            "enum": [
+              "tool",
+              "bundle",
+              "skill",
+              "memory",
+              "source",
+              "decider",
+              "external_service"
+            ],
+            "type": "string"
+          },
+          "BindingOrigin": {
+            "description": "Only the registration resolver creates provenance; it is absent from writable Bindings.",
+            "enum": [
+              "required",
+              "default",
+              "explicit",
+              "skill_support",
+              "companion"
+            ],
+            "type": "string"
+          },
+          "Concurrency": {
+            "description": "Whether a tool's calls may share a Tool Batch. Registry configuration can\nonly lower a provider's declaration, never raise it.",
+            "oneOf": [
+              {
+                "description": "Every call runs alone, in the model's order.",
+                "enum": ["sequential"],
+                "type": "string"
+              },
+              {
+                "description": "Read-only calls whose provider derives Resource Claims and an output bound.",
+                "enum": ["shared_read"],
+                "type": "string"
+              }
+            ]
+          },
+          "EntityRef": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "version"],
+            "type": "object"
+          },
+          "MarketplaceProjection": {
+            "additionalProperties": false,
+            "properties": {
+              "contract": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "installation": {
+                "type": "string"
+              },
+              "revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "tenant": {
+                "type": "string"
+              }
+            },
+            "required": ["contract", "tenant", "installation", "revision"],
+            "type": "object"
+          },
+          "Narrowing": {
+            "additionalProperties": false,
+            "description": "No effect, replay, approval or disclosure field is accepted here. Concurrency\nsafety may only be lowered; a claim above the provider's is rejected.",
+            "properties": {
+              "allowed_hosts": {
+                "items": {
+                  "type": "string"
+                },
+                "type": ["array", "null"],
+                "uniqueItems": true
+              },
+              "concurrency": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Concurrency"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "decision": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Restrictions"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "limits": {
+                "additionalProperties": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "object"
+              },
+              "provider_tool": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Parameters"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Provider-owned tools take immutable Binding parameters, never model arguments."
+              },
+              "scope": {
+                "additionalProperties": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array",
+                  "uniqueItems": true
+                },
+                "type": "object"
+              }
+            },
+            "type": "object"
+          },
+          "NormalizedBinding": {
+            "additionalProperties": false,
+            "properties": {
+              "binding": {
+                "$ref": "#/components/schemas/Binding3"
+              },
+              "origin": {
+                "$ref": "#/components/schemas/BindingOrigin"
+              }
+            },
+            "required": ["binding", "origin"],
+            "type": "object"
+          },
+          "Parameters": {
+            "additionalProperties": false,
+            "description": "Binding-owned configuration, copied into the immutable Binding snapshot.\nNo default is deserialized: an author must explicitly pin every spending cap.",
+            "properties": {
+              "max_tool_calls": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "parameters": {}
+            },
+            "required": ["max_tool_calls", "parameters"],
+            "type": "object"
+          },
+          "QualifiedRef": {
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "registry_deployment": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["registry_deployment", "id", "version"],
+            "type": "object"
+          },
+          "RegistrationCarryResult": {
+            "properties": {
+              "carried": {
+                "type": "boolean"
+              },
+              "changed": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "node": {
+                "type": "string"
+              },
+              "source_version": {
+                "type": ["string", "null"]
+              },
+              "unapproved_dependencies": {
+                "items": {
+                  "$ref": "#/components/schemas/EntityRef"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "node",
+              "source_version",
+              "changed",
+              "unapproved_dependencies",
+              "carried"
+            ],
+            "type": "object"
+          },
+          "RegistryCreateResult": {
+            "description": "The registered definition and the result of carrying each Node's approval.",
+            "properties": {
+              "binding_normalization": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/AgentNormalization"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "capabilities": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "carry_results": {
+                "items": {
+                  "$ref": "#/components/schemas/RegistrationCarryResult"
+                },
+                "type": "array"
+              },
+              "config": {
+                "additionalProperties": true,
+                "default": {},
+                "type": "object"
+              },
+              "description": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "id": {
+                "type": "string"
+              },
+              "installation": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/MarketplaceProjection"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "kind": {
+                "type": "string"
+              },
+              "languages": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "name": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "schema": {
+                "default": {}
+              },
+              "tags": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "version",
+              "kind",
+              "name",
+              "description",
+              "capabilities",
+              "tags",
+              "languages",
+              "schema",
+              "config",
+              "carry_results"
+            ],
+            "type": "object"
+          },
+          "Restrictions": {
+            "additionalProperties": false,
+            "description": "What a Binding may tighten. A lower threshold takes the conservative action\nat a lower probability. Approval reads `threshold` and `max_calls_per_run`;\nsource selection also uses `forbid_apply`.",
+            "properties": {
+              "forbid_apply": {
+                "default": false,
+                "type": "boolean"
+              },
+              "max_calls_per_run": {
+                "description": "A lower per-Run call limit than the Decider version declares.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "preserve_recent": {
+                "default": 6,
+                "description": "Events, or on the Native Projection Version Model Turns, never classified.",
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "threshold": {
+                "default": "3fe0000000000000",
+                "description": "The probability at which an answer takes the conservative action; lower\nis stricter. A Route's own threshold is intersected in when it is asked.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "threshold",
+              "preserve_recent",
+              "forbid_apply",
+              "max_calls_per_run"
+            ],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/RegistryCreateResult"
+        }
+      },
+      "202": {
+        "definitions": {
+          "DraftPending": {
+            "properties": {
+              "pending": {
+                "type": "boolean"
+              }
+            },
+            "required": ["pending"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/DraftPending"
+        }
+      },
+      "400": {
+        "definitions": {
+          "PlaybookRefusal": {
+            "properties": {
+              "error": {
+                "type": "string"
+              },
+              "violations": {
+                "items": {
+                  "$ref": "#/components/schemas/Violation"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["error", "violations"],
+            "type": "object"
+          },
+          "Rule": {
+            "enum": [
+              "form",
+              "entry_exit",
+              "reachability",
+              "carriers",
+              "cycles",
+              "expansion",
+              "people_and_nodes",
+              "boards",
+              "simple_passing",
+              "named_entities",
+              "authority",
+              "models",
+              "work_queues",
+              "rounds"
+            ],
+            "type": "string"
+          },
+          "Violation": {
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              },
+              "rule": {
+                "$ref": "#/components/schemas/Rule"
+              }
+            },
+            "required": ["rule", "code", "path", "message"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/PlaybookRefusal"
+        }
+      },
+      "409": {
+        "definitions": {
+          "DraftConflict": {
+            "properties": {
+              "error": {
+                "type": "string"
+              }
+            },
+            "required": ["error"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/DraftConflict"
         }
       }
     },

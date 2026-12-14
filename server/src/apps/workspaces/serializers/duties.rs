@@ -36,7 +36,7 @@ pub(crate) struct DutyView {
 	pub procedure: String,
 	pub goal: Option<String>,
 	pub agent: Option<EntityRef>,
-	pub saved_topology: Option<EntityRef>,
+	pub playbook: Option<EntityRef>,
 	pub task_model: Option<aidash_domain::TaskModel>,
 	/// When it wakes by the clock, if it does.
 	pub trigger: Option<Trigger>,
@@ -106,7 +106,7 @@ impl DutyView {
 			procedure: definition.procedure,
 			goal: definition.goal,
 			agent: definition.agent,
-			saved_topology: definition.saved_topology,
+			playbook: definition.playbook,
 			task_model: definition.task_model,
 			trigger: definition.trigger,
 			approval_mode: definition.approval_mode,

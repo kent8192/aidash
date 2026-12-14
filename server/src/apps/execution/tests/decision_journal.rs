@@ -260,6 +260,7 @@ async fn leased(f: &Federation, _app: &TestApplication, token: &str) -> (Run, Uu
 		.expect("leased Run");
 	for index in 0..10 {
 		run.context.push(ContextEvent::Tool {
+			media: None,
 			call: ToolCall {
 				id: format!("call{index}"),
 				name: "safe_tool".into(),
