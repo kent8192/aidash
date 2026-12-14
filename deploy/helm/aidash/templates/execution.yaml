@@ -295,6 +295,10 @@ rules:
   - apiGroups: [storage.k8s.io]
     resources: [csistoragecapacities]
     verbs: [list]
+  - apiGroups: [storage.k8s.io]
+    resources: [storageclasses]
+    resourceNames: [{{ $e.pods.storageClassName | quote }}]
+    verbs: [get]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

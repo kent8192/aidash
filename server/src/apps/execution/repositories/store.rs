@@ -11,6 +11,7 @@ use crate::apps::workspaces::models::{
 };
 use crate::apps::workspaces::serializers::tasks::TaskPage;
 use crate::apps::workspaces::services::snapshots;
+use crate::authorization::execution::conductor::settlement;
 use crate::database::native::Pool;
 use crate::{
 	Error, Result,
@@ -2481,6 +2482,7 @@ impl Store {
 		abandon: &[Uuid],
 	) -> Result<(Task, aidash_domain::deliverable::Completion)> {
 		nonempty(key, "idempotency key")?;
+		let card = settlement::lock_card(&mut **tx, id).await?;
 		let t: Task = {
 			let query_bind_1 = id;
 			aidash_server::database::query_as(
@@ -2536,6 +2538,25 @@ impl Store {
 			}
 			return Ok((t, replay));
 		}
+		let mut completion = completion.clone();
+		let end = Box::pin(settlement::ended(
+			self,
+			tx,
+			card,
+			&t,
+			publication.run,
+			Some(&completion),
+			None,
+		))
+		.await?;
+		if let settlement::End::Orphaned(reason) = &end {
+			if !completion.failed() {
+				completion.harness_failure = Some(reason.clone());
+				completion.outcome_reason = Some(reason.clone());
+			} else if completion.outcome_reason.is_none() {
+				completion.outcome_reason = Some(reason.clone());
+			}
+		}
 		let impossible = completion.failed();
 		if t.parent_id.is_none()
 			&& !impossible
@@ -2561,7 +2582,9 @@ impl Store {
 					"A could_not completion cannot carry a verdict".into(),
 				));
 			}
-		} else if let Some(goal) = &t.goal {
+		} else if let Some(goal) = &t.goal
+			&& (matches!(end, settlement::End::Completion) || completion.verdict.is_some())
+		{
 			let detail =
 				crate::apps::workspaces::repositories::goals::detail(&mut **tx, &t).await?;
 			let run_id = publication.run.or(remote_run_fence.map(|fence| fence.0));
@@ -2640,7 +2663,6 @@ impl Store {
 				.await?
 			};
 		}
-		let mut completion = completion.clone();
 		if !impossible && remote_run_fence.is_none() {
 			super::task_pods::fold::complete(self, tx, &t, &mut completion.text).await?;
 		} else if impossible {
@@ -3861,9 +3883,12 @@ impl Store {
 		.await? }
 		.ok_or_else(|| Error::Conflict("worker lease lost".into()))?;
 		let mut saved = saved;
-		// A Run that ended, or that resumes thinking past a failed call to wait for a
-		// connection, never comes back to its started calls (#1195).
-		let moved_on = kind == "execution.failure_deferred_for_connection";
+		// A new input can discard a response while its tool waits for capacity.
+		// Thinking uses a fresh response epoch, so those calls cannot resume
+		// under the old keys, just as after connection recovery (#1195).
+		let moved_on = kind == "execution.failure_deferred_for_connection"
+			|| (kind == "execution.message_received"
+				&& matches!(&saved.state, RunState::Thinking(_)));
 		if (saved.phase().is_terminal() || moved_on)
 			&& let Some(error) =
 				InvocationRecord::close_unrecorded(tx.as_mut(), saved.id, moved_on).await?
@@ -3997,6 +4022,7 @@ impl Store {
 		let mut tx = self.pool.begin(scope).await?;
 		crate::transactions::gate::read_in(&mut tx).await?;
 		RunRecord::worker_context(tx.as_mut()).await?;
+		let card = settlement::lock_card(&mut *tx, run.task_id).await?;
 		let valid: Option<Uuid> = {
 			let query_bind_1 = run.id;
 			let query_bind_2 = worker;
@@ -4087,7 +4113,7 @@ impl Store {
 					| crate::domain::TaskStatus::Cancelled
 					| crate::domain::TaskStatus::Abandoned
 			) {
-				let task: Task = {
+				let mut task: Task = {
 					let query_bind_1 = run.task_id;
 					aidash_server::database::query_as(
 						&reinhardt::query::Query::update()
@@ -4110,6 +4136,15 @@ impl Store {
 					.fetch_one(&mut *tx)
 					.await?
 				};
+				settlement::failed(
+					self,
+					&mut tx,
+					card,
+					&mut task,
+					Some(run.id),
+					Some("cancelled"),
+				)
+				.await?;
 				self.event(&mut tx, Some(run.thread_id), "task.updated", json!(task))
 					.await?;
 				self.propagate_item_terminal(&mut tx, &task).await?;

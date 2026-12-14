@@ -938,6 +938,13 @@ pub mod skip {
 	/// A Budget covering the Duty is at its Hard Limit; `budget: <id>` names
 	/// it (#1012).
 	pub const BUDGET: &str = "budget";
+	/// A pending event's Trigger was removed before decision (#1656).
+	pub const TRIGGER_REMOVED: &str = "the trigger was removed";
+	/// The event chain exceeded the maximum hop depth (#1656).
+	pub const CHAIN_TOO_DEEP: &str = "chain too deep";
+	/// A Task of the receiving Duty caused the event and its trigger does not
+	/// take its own events (#1656 decision 9).
+	pub const OWN_EVENT: &str = "caused by the Duty's own Task";
 }
 
 /// Consecutive failures after one more settled tick, and whether the Duty

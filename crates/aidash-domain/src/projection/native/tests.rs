@@ -703,6 +703,57 @@ fn goal_feedback_survives_turns_with_tools() {
 }
 
 #[test]
+fn a_saved_summary_closes_its_requirement_before_the_next_model_turn() {
+	let marker = ContextEvent::RunMessageSummaryRequired {
+		through_seq: 577,
+		max_bytes: None,
+		reason: None,
+	};
+	let mut run = context(vec![marker.clone()]);
+	let catch_up = json!({
+		"agent_state": {"phase": "THINKING"},
+		HARNESS_REQUIREMENTS: {"turn_instructions": ["Return only the updated summary."]},
+	});
+	assert!(record_step_state(&mut run, &catch_up));
+	let previous = run.history.clone();
+
+	// The harness commits the summary without appending an Assistant event.
+	run.run_message_summary = "Continue the independent review.".into();
+	run.run_message_summary_seq = 577;
+	let ordinary = json!({
+		"agent_state": {"phase": "THINKING"},
+		HARNESS_REQUIREMENTS: {"turn_instructions": ["Resume the task."]},
+	});
+	let pending = request_messages_unrecorded(&run, &ordinary);
+	assert!(record_step_state(&mut run, &ordinary));
+	let recorded = request_messages_unrecorded(&run, &ordinary);
+	assert_eq!(pending, recorded);
+	assert_eq!(run.history[..previous.len()], previous);
+	let last = recorded.last().unwrap();
+	let harness: Envelope =
+		serde_json::from_str(last["content"][1]["text"].as_str().unwrap()).unwrap();
+	assert_eq!(harness.trust, Trust::Aidash);
+	assert_eq!(harness.content, ordinary[HARNESS_REQUIREMENTS]);
+}
+
+#[test]
+fn a_saved_summary_leaves_later_and_unrelated_requirements_open() {
+	let summary = |through_seq| ContextEvent::RunMessageSummaryRequired {
+		through_seq,
+		max_bytes: None,
+		reason: None,
+	};
+	let read = ContextEvent::RunMessageReadRequired {
+		message_ids: vec![uuid::Uuid::from_u128(1)],
+	};
+	let mut run = context(vec![summary(2), read.clone(), summary(4)]);
+	run.run_message_summary = "Check the first two inputs.".into();
+	run.run_message_summary_seq = 3;
+	let native = native_context(&run, &json!({"agent_state": {"step": 2}}));
+	assert_eq!(last_state(&native)["markers"], json!([read, summary(4)]));
+}
+
+#[test]
 fn a_turn_that_renders_nothing_answers_no_marker() {
 	// Arrange: the response's only call was deferred before it ran.
 	let marker = ContextEvent::RunMessageSummaryRequired {

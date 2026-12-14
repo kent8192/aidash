@@ -8,6 +8,8 @@ A Scratch Space no longer has one Execution Pod. Each running Task gets its own 
 
 ## Storage
 
+[ADR 0210](0210-task-layer-storage-grows-with-use.md) amends the Task Layer rule below. The default 20 GiB is the ceiling. Adaptive allocation starts at 2 GiB by default.
+
 - **Image.** The Space's image is the Pod's read-only rootfs and is no longer copied into a volume.
 - **Task Layer.** Each Task Layer is its own ReadWriteOnce volume, 20 GiB by default and expandable within the Space's capacity. The Task sees the image and the Space Base under it.
 - **Space Base.** The Space Base is a content-addressed manifest (path to digest) in the Tenant blob store. It reuses Drive blobs but is not visible to users. Each node keeps a read-only cache of 200 GiB, evicting unused versions first. A Pod mounts only its own Space's directory of that cache.

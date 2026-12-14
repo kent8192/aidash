@@ -14,6 +14,34 @@ from runner_log import get_logger
 
 log = get_logger('task_pods')
 
+STORAGE_SAMPLE_INTERVAL_SECONDS = 10
+STORAGE_SAMPLE_TTL_SECONDS = 30
+LOCAL_STORAGE_DRIVERS = frozenset(('topolvm.io', 'local.csi.openebs.io', 'local', 'hostPath'))
+POOL_ATTRIBUTE_KEYS = frozenset((
+    'topolvm.io/device-class', 'device-class', 'pool', 'poolName', 'vgName', 'storagePool',
+))
+
+
+ADOPT_PLACEMENT = (
+    '/v2/pods/ensure',
+    '/v2/pods/delete',
+    '/v2/runs/stop',
+    '/v2/runs/stop_sessions',
+    '/v2/layer/checkpoint',
+    '/v2/layer/quiesce',
+)
+
+
+def confirms_layer_owner(owner, binding, deadline):
+    # ADR 0194 allows the server to move this Layer to a successor Task.
+    # Its directory checked the new owner in the same lookup as the lease.
+    return owner == {
+        'fence': {k: binding[k] for k in ('pod_id', 'pod_generation', 'task_id', 'task_generation')},
+        'layer_id': binding['layer_id'],
+        'scratch_space_id': binding['scratch_space_id'],
+        'expires_at': deadline,
+    }
+
 
 def placement(value, task):
     # The server sends the Pod's recorded capacity with every placement.
@@ -193,8 +221,9 @@ class TaskBackend:
         return getattr(self.runner, name)
 
     def prepare_helper_exec(self, arguments):
-        from execution_pod import base_command
+        from execution_pod import base_command, helper_command, stale_generation
 
+        original = arguments
         arguments, bundle = self.runner.prepare_helper_exec(arguments)
         if arguments[:1] == ['exec'] and '--' in arguments and '-c' in arguments:
             if arguments[arguments.index('-c') + 1] == 'execution':
@@ -202,6 +231,20 @@ class TaskBackend:
                 deadline = self.runner.task_pods.deadlines.get(
                     (self.binding['pod_id'], self.binding['pod_generation']), 0
                 )
+                # A refused streamed listener closes stdout without a port.
+                # Check the original probe before the launcher hides its entry
+                # point. The Pod still checks both fences at execution time.
+                now = time.time()
+                if deadline <= now:
+                    command = original[original.index('--') + 1:]
+                    probe = helper_command('probe')
+                    if command == helper_command('ingress-listen') or command[:len(probe)] == probe:
+                        raise stale_generation(
+                            'lease_expired', 'Task Pod lease has expired',
+                            pod_id=self.binding['pod_id'],
+                            requested_pod_generation=self.binding['pod_generation'],
+                            lease_expires_at=deadline, now=int(now),
+                        )
                 guard = base_command(
                     'fenced-exec', json.dumps(self.binding, sort_keys=True), str(deadline)
                 )
@@ -277,6 +320,8 @@ class TaskPods:
         self.orphans_deleted = 0
         self.resize_blocked = {}
         self.infeasible_seen = set()
+        self.storage_samples = {}
+        self.storage_lock = threading.Lock()
 
     def confirm(self, key, deadline):
         from execution_pod import stale_generation
@@ -313,6 +358,8 @@ class TaskPods:
             if not retirement(journal, generation):
                 save(journal / 'retire.json', {'uid': uid, 'generation': generation, 'reason': 'pod_lost'})
             self.deadlines.pop((pod, generation), None)
+        with self.storage_lock:
+            self.storage_samples.pop((pod, generation), None)
 
     def controller(self, binding):
         from execution_pod import ExecutionPodController
@@ -327,7 +374,7 @@ class TaskPods:
                 controller = self.controllers[key] = ExecutionPodController(backend, config)
             # A warm request can cache a controller before the image probe succeeds.
             admitted = pods.admitted
-            if admitted:
+            if admitted and 'resolved_image_source' in pods.config:
                 controller.config['resolved_image_source'] = pods.config['resolved_image_source']
             controller.admitted = admitted
             return controller
@@ -377,9 +424,17 @@ class TaskPods:
 
     def request(self, task, path, body, dispatch):
         from execution_pod import stale_generation
+        from layer_checkpoint import reclaim_waiting_release
         from runner_journal import save
 
         binding = placement(body['placement'], task)
+        # Keep this authenticated server assertion out of the placement marker
+        # and never pass it on to an execution container.
+        owner = None
+        if 'confirmed_layer_owner' in body:
+            body = body.copy()
+            owner = body.pop('confirmed_layer_owner')
+        inspection = path == '/v2/layer/checkpoint' and body.get('inspect_only') is True
         logical = binding['scratch_space_id']
         if body.get('scratch_space_id', logical) != logical:
             raise ValueError('Scratch Space differs from Task placement')
@@ -396,11 +451,43 @@ class TaskPods:
                     retired_pod_generation=retired,
                 )
             key = (pod, binding['pod_generation'])
+            # claim-task and fenced-exec must keep using the exact placement
+            # linked inside this Pod. Journal storage separately per generation.
+            expansion = None
+            if previous and 'capacity' in previous and 'capacity' in binding:
+                requested = binding['capacity']['storage_bytes']
+                capacity = dict(previous['capacity'], storage_bytes=requested)
+                if binding == dict(previous, capacity=capacity):
+                    record = marker.parent / allocation_key(binding) / 'storage.json'
+                    current = (json.loads(record.read_bytes()) if record.exists()
+                               else previous['capacity']['storage_bytes'])
+                    if requested < current or (requested > current and path != '/v2/pods/ensure'):
+                        raise stale_generation(
+                            'placement_storage_changed', 'Task Pod storage reservation has changed',
+                            **fence_detail(binding, previous),
+                        )
+                    if (path == '/v2/pods/ensure' and 'capacity_bytes' in body
+                            and body['capacity_bytes'] != requested):
+                        raise ValueError('Task Layer expansion differs from reservation')
+                    if requested > current:
+                        if 'capacity_bytes' not in body:
+                            raise ValueError('Task Layer expansion requires a size')
+                        expansion = (record, requested)
+                    binding = previous
+                    body = dict(body, placement=previous)
             if previous and previous != binding:
                 same_layer = (
                     previous['layer_id'] == binding['layer_id']
                     and previous['scratch_space_id'] == logical
-                    and previous['task_id'] in (None, task)
+                    and previous['pod_id'] == pod
+                    and (
+                        previous['task_id'] in (None, task)
+                        or (
+                            path in ADOPT_PLACEMENT
+                            and ('inspect_only' not in body or inspection)
+                            and confirms_layer_owner(owner, binding, body.get('lease_expires_at'))
+                        )
+                    )
                 )
                 next_generation = binding['pod_generation'] > previous[
                     'pod_generation'
@@ -418,13 +505,31 @@ class TaskPods:
                         **fence_detail(binding, previous),
                         same_layer=same_layer, next_generation=next_generation, pool_claim=pool_claim,
                     )
+            if path == '/v2/layer/checkpoint' and 'inspect_only' in body and type(body['inspect_only']) is not bool:
+                raise ValueError('invalid inspect_only flag')
+            # An ended Task must inspect before capture, even when its successor
+            # never ran. Keep the marker and the old writer intact for adoption.
+            if inspection:
+                import layer_checkpoint
+
+                if body.get('snapshot') is True:
+                    raise ValueError('inspect_only cannot be combined with snapshot')
+                # Runners predating the inventory protocol treat this as a write.
+                if not callable(getattr(layer_checkpoint, 'inspect_archive_state', None)):
+                    raise ValueError('checkpoint inspection is unavailable')
+                self.confirm(key, body['lease_expires_at'])
+                return dispatch(
+                    self.controller(binding), path, dict(body, scratch_space_id=allocation_key(binding)),
+                )
             if path == '/v2/layer/checkpoint' and previous is None and body.get('snapshot') is not True:
                 self.confirm(key, body['lease_expires_at'])
                 controller = self.controller(binding)
-                if controller._get('pvc', controller.config['claim_name']) is None:
+                stint = str(UUID(body['stint_id']))
+                checkpoints = marker.parent / 'checkpoints'
+                has_files = (checkpoints / (stint + '.tar')).exists() or (checkpoints / (stint + '.json')).exists()
+                if not has_files and controller._get('pvc', controller.config['claim_name']) is None:
                     # The Stint can end before the first Pod ensure. Without a
                     # mounted Layer or an existing claim, there are no bytes to upload.
-                    UUID(body['stint_id'])
                     return {'local': False}
             if path == '/v2/layer/prune-chunk':
                 from base_transfer import receive
@@ -433,12 +538,29 @@ class TaskPods:
                 return receive(self.staging(binding), path, body)
             if path in ('/v2/files/usage', '/v2/layer/prune'):
                 from control import scratch_resource_name
+                if path == '/v2/layer/prune':
+                    if 'confirm_missing' in body and type(body['confirm_missing']) is not bool:
+                        raise ValueError('invalid confirm_missing flag')
+                    if body.get('confirm_missing') is True:
+                        if 'digest' in body or set(body) - {'placement', 'lease_expires_at', 'confirm_missing', 'scratch_space_id'}:
+                            raise ValueError('confirm_missing must only include placement and confirm_missing')
                 controller = self.controller(binding)
                 allocation = allocation_key(binding)
                 if not controller._get('pod', scratch_resource_name(allocation)):
+                    expected_names = [scratch_resource_name(allocation)]
+                    if path == '/v2/layer/prune' and previous and previous != binding:
+                        prev_name = scratch_resource_name(allocation_key(previous))
+                        expected_names.append(prev_name)
+                        if controller._get('pod', prev_name):
+                            raise ValueError('Task Layer still has an execution writer')
                     self.confirm(key, body['lease_expires_at'])
                     route = '/v2/layer/usage' if path == '/v2/files/usage' else path
-                    return dispatch(controller, route, dict(body, scratch_space_id=allocation))
+                    local = dict(body, scratch_space_id=allocation)
+                    if path == '/v2/layer/prune':
+                        local['_has_placement_marker'] = previous is not None
+                        if body.get('confirm_missing') is True:
+                            local['_expected_pod_names'] = expected_names
+                    return dispatch(controller, route, local)
                 if path == '/v2/layer/prune':
                     raise ValueError('Task Pod must stop before pruning')
             receipt = None
@@ -469,14 +591,7 @@ class TaskPods:
                 and path == '/v2/pods/ensure'
             )
             if previous != binding:
-                if not claim and path not in (
-                    '/v2/pods/ensure',
-                    '/v2/pods/delete',
-                    '/v2/runs/stop',
-                    '/v2/runs/stop_sessions',
-                    '/v2/layer/checkpoint',
-                    '/v2/layer/quiesce',
-                ):
+                if not claim and path not in ADOPT_PLACEMENT:
                     refuse_stale(
                         path, pod, previous, binding,
                         'the route may not adopt a newer placement',
@@ -490,6 +605,9 @@ class TaskPods:
                     if not (marker.parent / allocation_key(previous) / 'stopped.json').exists():
                         self.controller(previous).stop(allocation_key(previous), reason='pod_lost')
                     self.forget(previous)
+                    # The fence above now refuses every request at the older
+                    # placement, so nothing can read or release its archive.
+                    reclaim_waiting_release(marker.parent, previous)
                 marker.parent.mkdir(exist_ok=True, mode=0o700)
                 save(marker, binding)
             else:
@@ -502,6 +620,21 @@ class TaskPods:
                     'stopped_pod_needs_new_generation', 'Stopped Task Pod requires a new generation',
                     **fence_detail(binding, previous),
                 )
+            if expansion:
+                # The server has committed the reservation. A failed resize
+                # can retry ensure at that size, including after a restart.
+                save(*expansion)
+            elif path == '/v2/pods/ensure' and 'capacity_bytes' in body:
+                storage_record = marker.parent / allocation_key(binding) / 'storage.json'
+                if storage_record.exists():
+                    committed = json.loads(storage_record.read_bytes())
+                    if body['capacity_bytes'] < committed:
+                        raise stale_generation(
+                            'placement_storage_changed', 'Task Pod storage reservation has changed',
+                            **fence_detail(binding, previous),
+                            requested_storage_bytes=body['capacity_bytes'],
+                            current_storage_bytes=committed,
+                        )
             local = dict(body, scratch_space_id=allocation_key(binding))
             local.pop('lease_expires_at')
             if path != '/v2/pods/ensure':
@@ -514,6 +647,10 @@ class TaskPods:
                     settings, placement=binding, scratch_space_id=allocation_key(binding)
                 )
             result = dispatch(controller, path, local)
+            if path == '/v2/pods/delete' and isinstance(result, dict) and result.get('deleted') is True:
+                # An unconfirmed purge raises and keeps the archive for the
+                # server's retry with this placement.
+                reclaim_waiting_release(marker.parent, binding)
             if receipt and result.get('cleared') is True:
                 receipt.parent.mkdir(mode=0o700, exist_ok=True)
                 save(receipt, ticket)
@@ -571,21 +708,24 @@ class TaskPods:
                     current_task_id=previous['task_id'],
                     scratch_space_matches=previous['scratch_space_id'] == space,
                 )
+            tombstone = marker.parent / 'retired.json'
+            last = json.loads(tombstone.read_bytes()) if tombstone.exists() else 0
             if body['action'] == 'retire':
+                # Only a completed delete records this generation. Its original
+                # termination evidence may already have been collected.
+                if last == generation:
+                    return {'retired': True}
                 if previous:
                     self.controller(previous).delete(allocation_key(previous))
                     self.forget(previous)
                 marker.parent.mkdir(mode=0o700, exist_ok=True)
-                tombstone = marker.parent / 'retired.json'
-                last = json.loads(tombstone.read_bytes()) if tombstone.exists() else 0
                 save(tombstone, max(last, generation))
                 return {'retired': True}
-            tombstone = marker.parent / 'retired.json'
-            if tombstone.exists() and json.loads(tombstone.read_bytes()) >= generation:
+            if last >= generation:
                 raise stale_generation(
                     'pool_allocation_retired', 'pool allocation retired',
                     pod_id=pod, requested_pod_generation=generation,
-                    retired_pod_generation=json.loads(tombstone.read_bytes()),
+                    retired_pod_generation=last,
                 )
             if job in self.pool_workers:
                 return {'accepted': True}
@@ -616,7 +756,512 @@ class TaskPods:
     def forget(self, binding):
         with self.controllers_lock:
             self.controllers.pop(allocation_key(binding), None)
-        self.deadlines.pop((binding['pod_id'], binding['pod_generation']), None)
+        key = (binding['pod_id'], binding['pod_generation'])
+        self.deadlines.pop(key, None)
+        with self.storage_lock:
+            self.storage_samples.pop(key, None)
+
+    def _has_live_lease(self, pod_id, generation, now=None):
+        current = time.time() if now is None else now
+        with self.lease_locks[pod_id]:
+            return self.deadlines.get((pod_id, generation), 0) > current
+
+    @staticmethod
+    def _pod_claim_name(pod):
+        for volume in (pod.get('spec') or {}).get('volumes') or []:
+            if volume.get('name') == 'scratch':
+                return (volume.get('persistentVolumeClaim') or {}).get('claimName')
+        return None
+
+    def _verify_live_pod_and_claim(self, pod, binding, *, claim=None, pv=None, now=None):
+        """Verify live Pod UID, placement, lease, mounted scratch claim, and bound PV."""
+        from execution_pod import quantity_bytes
+
+        current = time.time() if now is None else now
+        meta = pod.get('metadata') or {}
+        uid = meta.get('uid')
+        if not uid or meta.get('deletionTimestamp'):
+            return None
+        status = pod.get('status') or {}
+        if status.get('phase') != 'Running':
+            return None
+        pod_id, generation, layer_id = binding['pod_id'], binding['pod_generation'], binding['layer_id']
+        if not self._has_live_lease(pod_id, generation, current):
+            return None
+        journal = self.root / pod_id / allocation_key(binding)
+        if any((journal / name).exists() for name in ('stopped.json', 'evicted.json', 'retire.json')):
+            return None
+        if retirement(journal, generation) is not None or not observe_uid(journal, uid):
+            return None
+        identity = self._placement_identity(pod)
+        if identity is None or pod_identity(identity) != pod_identity(binding):
+            return None
+        expected_claim = 'task-layer-' + layer_id
+        if self._pod_claim_name(pod) != expected_claim:
+            return None
+        if claim is None:
+            claim = self.runner.kube_json(['get', 'pvc', expected_claim, '-o', 'json'])
+        if not isinstance(claim, dict):
+            return None
+        claim_meta = claim.get('metadata') or {}
+        claim_uid = claim_meta.get('uid')
+        if not claim_uid or claim_meta.get('deletionTimestamp') or claim_meta.get('name') != expected_claim:
+            return None
+        claim_layer = (claim_meta.get('labels') or {}).get('aidash.run/task-layer')
+        if claim_layer is not None and claim_layer != layer_id:
+            return None
+        claim_status = claim.get('status') or {}
+        if claim_status.get('phase') != 'Bound':
+            return None
+        claim_spec = claim.get('spec') or {}
+        volume_name = claim_spec.get('volumeName')
+        if not volume_name:
+            return None
+        try:
+            requested_bytes = int(quantity_bytes(claim_spec['resources']['requests']['storage']))
+            provisioned_bytes = int(quantity_bytes(claim_status['capacity']['storage']))
+        except (KeyError, ValueError, TypeError):
+            return None
+        if requested_bytes <= 0 or provisioned_bytes <= 0:
+            return None
+        if pv is None:
+            pv = self.runner.kube_json(['get', 'pv', volume_name, '-o', 'json'])
+        if not isinstance(pv, dict):
+            return None
+        claim_ref = (pv.get('spec') or {}).get('claimRef') or {}
+        if claim_ref.get('uid') != claim_uid:
+            return None
+        if claim_ref.get('name') and claim_ref.get('name') != expected_claim:
+            return None
+        return {
+            'pod_uid': uid,
+            'journal': journal,
+            'claim_name': expected_claim,
+            'claim_uid': claim_uid,
+            'volume_name': volume_name,
+            'claim': claim,
+            'pv': pv,
+            'requested_bytes': requested_bytes,
+            'provisioned_bytes': provisioned_bytes,
+            'pool_id': pv_pool_id(pv, claim, pod),
+        }
+
+    def sample_storage(self, live=None, claims=None, pvs=None, now=None):
+        """Sample host statvfs usage via node_guard every 10s, separate from lease renewal."""
+        now = time.time() if now is None else now
+        if not hasattr(self.runner, 'guard_storage_usage'):
+            return
+        pods_config = getattr(getattr(self.runner, 'execution_pods', None), 'config', {})
+        if pods_config.get('node_guard_enabled') is False:
+            return
+        if live is None:
+            live = self.runner.kube_json(['get', 'pods', '-l', 'aidash.run/task-layer', '-o', 'json'])
+        items = [pod for pod in live.get('items', []) if isinstance(pod, dict)]
+        if not items:
+            with self.storage_lock:
+                self.storage_samples.clear()
+            return
+        if claims is None:
+            claims_list = self.runner.kube_json(['get', 'pvc', '-l', 'aidash.run/task-layer', '-o', 'json'])
+            claims_by_name = {
+                c['metadata']['name']: c
+                for c in claims_list.get('items', [])
+                if isinstance(c, dict) and c.get('metadata', {}).get('name')
+            }
+        else:
+            claims_by_name = claims
+        seen_keys = set()
+        for pod in items:
+            binding, _ = self._bound_pod(pod)
+            if binding is None:
+                continue
+            key = (binding['pod_id'], binding['pod_generation'])
+            seen_keys.add(key)
+            claim_name = 'task-layer-' + binding['layer_id']
+            claim = claims_by_name.get(claim_name)
+            pv = None
+            if isinstance(claim, dict):
+                vol = (claim.get('spec') or {}).get('volumeName')
+                if pvs is not None and vol:
+                    pv = pvs.get(vol)
+            try:
+                verified = self._verify_live_pod_and_claim(pod, binding, claim=claim, pv=pv, now=now)
+            except Exception as exc:
+                log.warning('Task Layer claim verification failed: ' + str(exc))
+                verified = None
+            if verified is None:
+                with self.storage_lock:
+                    self.storage_samples.pop(key, None)
+                continue
+            status = pod.get('status') or {}
+            execution = next(
+                (item for item in status.get('containerStatuses') or []
+                 if item.get('name') == 'execution'),
+                None,
+            )
+            if not execution or 'running' not in (execution.get('state') or {}):
+                with self.storage_lock:
+                    self.storage_samples.pop(key, None)
+                continue
+            container_id = str(execution.get('containerID', '')).removeprefix('containerd://')
+            try:
+                epoch = int((pod.get('metadata', {}).get('annotations') or {}).get('aidash.run/epoch', '0'))
+            except (TypeError, ValueError):
+                epoch = 0
+            if len(container_id) != 64 or epoch < 1 or not (pod.get('spec') or {}).get('nodeName'):
+                with self.storage_lock:
+                    self.storage_samples.pop(key, None)
+                continue
+            with self.storage_lock:
+                existing = self.storage_samples.get(key)
+                if existing and (
+                    existing['pod_uid'] != verified['pod_uid']
+                    or existing['layer_id'] != binding['layer_id']
+                    or existing['claim_uid'] != verified['claim_uid']
+                    or existing['volume_name'] != verified['volume_name']
+                ):
+                    self.storage_samples.pop(key, None)
+            try:
+                usage = self.runner.guard_storage_usage(
+                    pod, 'execution', container_id, epoch, verified['volume_name']
+                )
+            except Exception as exc:
+                log.warning('Task Layer storage usage guard failed: ' + str(exc))
+                continue
+            if (not isinstance(usage, dict)
+                    or usage.get('volume_name') != verified['volume_name']
+                    or any(type(usage.get(field)) is not int for field in ('capacity_bytes', 'used_bytes', 'available_bytes'))
+                    or usage['capacity_bytes'] <= 0
+                    or usage['used_bytes'] < 0
+                    or usage['available_bytes'] < 0):
+                log.warning('Task Layer storage usage guard returned invalid sample')
+                continue
+            sample_now = time.time() if now is None else now
+            entry = {
+                'pod_id': binding['pod_id'],
+                'generation': binding['pod_generation'],
+                'layer_id': binding['layer_id'],
+                'pod_uid': verified['pod_uid'],
+                'claim_name': verified['claim_name'],
+                'claim_uid': verified['claim_uid'],
+                'volume_name': verified['volume_name'],
+                'pool_id': verified['pool_id'],
+                'observed_at': int(sample_now),
+                'sampled_at': sample_now,
+                'capacity_bytes': usage['capacity_bytes'],
+                'used_bytes': usage['used_bytes'],
+                'available_bytes': usage['available_bytes'],
+                'requested_bytes': verified['requested_bytes'],
+                'provisioned_bytes': verified['provisioned_bytes'],
+            }
+            with self.storage_lock:
+                self.storage_samples[key] = entry
+        with self.storage_lock:
+            for key in list(self.storage_samples):
+                sample = self.storage_samples[key]
+                age = now - sample['sampled_at']
+                if key not in seen_keys or age < 0 or age > STORAGE_SAMPLE_TTL_SECONDS:
+                    self.storage_samples.pop(key, None)
+
+    def storage_layers(self, csi_listing, storage_class, *, live=None, claims=None, pvs=None, nodes=None, now=None):
+        """Return verified fresh cached storage samples joined with pool free capacity."""
+        now = time.time() if now is None else now
+        with self.storage_lock:
+            snapshot = {
+                key: dict(sample)
+                for key, sample in self.storage_samples.items()
+                if 0 <= now - sample['sampled_at'] <= STORAGE_SAMPLE_TTL_SECONDS
+            }
+        if not snapshot:
+            return []
+        try:
+            if live is None:
+                live = self.runner.kube_json(['get', 'pods', '-l', 'aidash.run/task-layer', '-o', 'json'])
+            pods_by_name = {
+                p['metadata']['name']: p
+                for p in live.get('items', [])
+                if isinstance(p, dict) and p.get('metadata', {}).get('name')
+            }
+            if claims is None:
+                claims_list = self.runner.kube_json(['get', 'pvc', '-l', 'aidash.run/task-layer', '-o', 'json'])
+                claims_by_name = {
+                    c['metadata']['name']: c
+                    for c in claims_list.get('items', [])
+                    if isinstance(c, dict) and c.get('metadata', {}).get('name')
+                }
+            else:
+                claims_by_name = claims
+        except Exception as exc:
+            log.warning('Task Layer live inventory check failed: ' + str(exc))
+            return []
+        nodes_by_name = None
+        if csi_listing is not None:
+            if nodes is not None:
+                nodes_by_name = nodes
+            else:
+                try:
+                    node_list = self.runner.kube_json(['get', 'nodes', '-o', 'json'])
+                    nodes_by_name = {
+                        n['metadata']['name']: (n.get('metadata') or {}).get('labels') or {}
+                        for n in node_list.get('items', [])
+                        if isinstance(n, dict) and n.get('metadata', {}).get('name')
+                    }
+                except Exception:
+                    nodes_by_name = None
+        from control import scratch_resource_name
+
+        layers = []
+        for _, sample in sorted(snapshot.items()):
+            marker = self.root / sample['pod_id'] / 'placement.json'
+            try:
+                binding = json.loads(marker.read_bytes())
+            except (OSError, ValueError, TypeError):
+                continue
+            if (binding.get('pod_id'), binding.get('pod_generation'), binding.get('layer_id')) != (
+                sample['pod_id'], sample['generation'], sample['layer_id']
+            ):
+                continue
+            pod = pods_by_name.get(scratch_resource_name(allocation_key(binding)))
+            if pod is None:
+                continue
+            claim = claims_by_name.get(sample['claim_name'])
+            if claim is None:
+                continue
+            pv = pvs.get(sample['volume_name']) if pvs is not None else None
+            try:
+                verified = self._verify_live_pod_and_claim(pod, binding, claim=claim, pv=pv, now=now)
+            except Exception:
+                continue
+            if (verified is None
+                    or verified['pod_uid'] != sample['pod_uid']
+                    or verified['claim_uid'] != sample['claim_uid']
+                    or verified['volume_name'] != sample['volume_name']
+                    or verified['pool_id'] != sample['pool_id']):
+                continue
+            free_bytes = pool_free_bytes(
+                verified['pv'], verified['claim'], pod, csi_listing, storage_class,
+                nodes_by_name=nodes_by_name,
+            )
+            layers.append({
+                'pod_id': sample['pod_id'],
+                'generation': sample['generation'],
+                'layer_id': sample['layer_id'],
+                'claim_uid': sample['claim_uid'],
+                'pool_id': sample['pool_id'],
+                'free_bytes': free_bytes,
+                'observed_at': sample['observed_at'],
+                'capacity_bytes': sample['capacity_bytes'],
+                'used_bytes': sample['used_bytes'],
+                'available_bytes': sample['available_bytes'],
+                'requested_bytes': verified['requested_bytes'],
+                'provisioned_bytes': verified['provisioned_bytes'],
+            })
+        return layers
+
+    def expand(self, body):
+        """Idempotently expand a live Task Layer PVC under same-generation fence protection."""
+        from control import scratch_resource_name
+        from execution_pod import (
+            ExecutionPodController, ExecutionPodError, quantity_bytes, stale_generation,
+            unprovisionable, volume_refusal,
+        )
+        from runner_journal import save
+
+        expected_fields = {'pod_id', 'generation', 'layer_id', 'claim_uid', 'pool_id', 'target_bytes'}
+        if not isinstance(body, dict) or set(body) != expected_fields:
+            raise ValueError('complete Task Layer expansion payload required')
+        pod_id = body['pod_id']
+        layer_id = body['layer_id']
+        for name, value in (('pod_id', pod_id), ('layer_id', layer_id)):
+            if not isinstance(value, str) or str(UUID(value)) != value:
+                raise ValueError(f'invalid {name}')
+        generation = body['generation']
+        if type(generation) is not int or not 1 <= generation <= (1 << 63) - 1:
+            raise ValueError('invalid generation')
+        claim_uid = body['claim_uid']
+        pool_id = body['pool_id']
+        if not isinstance(claim_uid, str) or not claim_uid:
+            raise ValueError('invalid claim_uid')
+        if not isinstance(pool_id, str) or not pool_id:
+            raise ValueError('invalid pool_id')
+        target_bytes = body['target_bytes']
+        if type(target_bytes) is not int or target_bytes <= 0:
+            raise ValueError('target_bytes must be a positive integer')
+        max_capacity = self.runner.execution_pods.config.get('max_capacity_bytes')
+        if type(max_capacity) is int and max_capacity > 0 and target_bytes > max_capacity:
+            raise ValueError('target_bytes exceeds the Deployment ceiling')
+
+        now = time.time()
+        with self.locks[pod_id]:
+            marker = self.root / pod_id / 'placement.json'
+            tombstone = marker.parent / 'retired.json'
+            retired = json.loads(tombstone.read_bytes()) if tombstone.exists() else None
+            if retired is not None and retired >= generation:
+                raise stale_generation(
+                    'placement_retired', 'Task Pod placement retired',
+                    pod_id=pod_id, requested_pod_generation=generation,
+                    retired_pod_generation=retired,
+                )
+            previous = json.loads(marker.read_bytes()) if marker.exists() else None
+            if previous is None:
+                raise stale_generation(
+                    'placement_missing', 'Task Pod placement does not exist',
+                    pod_id=pod_id, requested_pod_generation=generation, layer_id=layer_id,
+                )
+            if previous['pod_generation'] != generation or previous['layer_id'] != layer_id:
+                raise stale_generation(
+                    'placement_changed', 'Task Pod placement has changed',
+                    pod_id=pod_id,
+                    requested_pod_generation=generation,
+                    current_pod_generation=previous['pod_generation'],
+                    layer_id=layer_id,
+                    current_layer_id=previous['layer_id'],
+                )
+            journal = marker.parent / allocation_key(previous)
+            if (any((journal / name).exists() for name in ('stopped.json', 'evicted.json', 'retire.json'))
+                    or retirement(journal, generation) is not None):
+                raise stale_generation(
+                    'pod_ended', 'Task Pod is stopped or retired',
+                    pod_id=pod_id, requested_pod_generation=generation, layer_id=layer_id,
+                )
+            if not self._has_live_lease(pod_id, generation, now):
+                raise stale_generation(
+                    'lease_expired', 'Task Pod lease has expired',
+                    pod_id=pod_id, requested_pod_generation=generation, now=int(now),
+                )
+            controller = self.controller(previous)
+            pod_name = scratch_resource_name(allocation_key(previous))
+            pod = controller._get('pod', pod_name)
+            if (not pod or pod.get('metadata', {}).get('deletionTimestamp')
+                    or (pod.get('status') or {}).get('phase') != 'Running'
+                    or not observe_uid(journal, (pod.get('metadata') or {}).get('uid'))):
+                raise stale_generation(
+                    'pod_unavailable', 'Live Task Pod is unavailable for expansion',
+                    pod_id=pod_id, requested_pod_generation=generation, layer_id=layer_id,
+                )
+            identity = self._placement_identity(pod)
+            expected_claim = 'task-layer-' + layer_id
+            if (identity is None or pod_identity(identity) != pod_identity(previous)
+                    or self._pod_claim_name(pod) != expected_claim):
+                raise stale_generation(
+                    'placement_changed', 'Live Pod placement does not match Task Layer',
+                    pod_id=pod_id, requested_pod_generation=generation, layer_id=layer_id,
+                )
+            claim = controller._get('pvc', expected_claim)
+            if not claim or (claim.get('metadata') or {}).get('deletionTimestamp'):
+                raise stale_generation(
+                    'claim_missing', 'Task Layer claim is unavailable',
+                    pod_id=pod_id, requested_pod_generation=generation, layer_id=layer_id,
+                )
+            actual_claim_uid = (claim.get('metadata') or {}).get('uid')
+            if actual_claim_uid != claim_uid:
+                raise stale_generation(
+                    'claim_identity_changed', 'Task Layer claim identity has changed',
+                    pod_id=pod_id, requested_pod_generation=generation, layer_id=layer_id,
+                    requested_claim_uid=claim_uid, current_claim_uid=actual_claim_uid,
+                )
+            claim_status = claim.get('status') or {}
+            volume_name = (claim.get('spec') or {}).get('volumeName')
+            if claim_status.get('phase') != 'Bound' or not volume_name:
+                raise ExecutionPodError('pod_unavailable', 'Task Layer claim is not bound')
+            pv = controller._get('pv', volume_name)
+            claim_ref = ((pv or {}).get('spec') or {}).get('claimRef') or {}
+            if not pv or claim_ref.get('uid') != claim_uid:
+                raise stale_generation(
+                    'claim_identity_changed', 'Bound persistent volume does not match claim',
+                    pod_id=pod_id, requested_pod_generation=generation, layer_id=layer_id,
+                    requested_claim_uid=claim_uid,
+                )
+            actual_pool_id = pv_pool_id(pv, claim, pod)
+            if actual_pool_id != pool_id:
+                raise stale_generation(
+                    'pool_identity_changed', 'Task Layer pool identity has changed',
+                    pod_id=pod_id, requested_pod_generation=generation, layer_id=layer_id,
+                    requested_pool_id=pool_id, current_pool_id=actual_pool_id,
+                )
+            spec_bytes = int(quantity_bytes(claim['spec']['resources']['requests']['storage']))
+            status_bytes = int(quantity_bytes((claim_status.get('capacity') or {}).get('storage', spec_bytes)))
+            storage_path = journal / 'storage.json'
+            had_storage_record = storage_path.exists()
+            prior_recorded = json.loads(storage_path.read_bytes()) if had_storage_record else None
+            effective_recorded = prior_recorded if had_storage_record else (previous.get('capacity') or {}).get('storage_bytes')
+            if ((effective_recorded is not None and target_bytes < effective_recorded)
+                    or target_bytes < spec_bytes):
+                raise stale_generation(
+                    'placement_storage_changed', 'Task Layer expansion cannot shrink or trail current reservation',
+                    pod_id=pod_id, requested_pod_generation=generation, layer_id=layer_id,
+                    target_bytes=target_bytes,
+                    current_storage_bytes=max(effective_recorded or 0, spec_bytes),
+                )
+            journal.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if spec_bytes >= target_bytes:
+                if not had_storage_record or prior_recorded != target_bytes:
+                    save(storage_path, target_bytes)
+                return {
+                    'pod_id': pod_id,
+                    'generation': generation,
+                    'layer_id': layer_id,
+                    'claim_uid': claim_uid,
+                    'pool_id': pool_id,
+                    'target_bytes': target_bytes,
+                    'requested_bytes': spec_bytes,
+                    'provisioned_bytes': status_bytes,
+                }
+            # Persist the server-committed reservation before patching the PVC so a
+            # crash or lost API reply reconciles the same target on retry.
+            unresolved = had_storage_record and prior_recorded == target_bytes
+            save(storage_path, target_bytes)
+            # Compare the UID and resource version on the write too. A claim
+            # recreated or expanded between GET and PATCH must never be touched.
+            patch = {'metadata': {'uid': claim_uid},
+                     'spec': {'resources': {'requests': {'storage': str(target_bytes)}}}}
+            version = claim.get('metadata', {}).get('resourceVersion')
+            if version:
+                patch['metadata']['resourceVersion'] = version
+            try:
+                patched = controller.backend.kube(
+                    ['patch', 'pvc', expected_claim, '--type=merge', '-p', json.dumps(patch), '-o', 'json']
+                )
+            except Exception as error:
+                if not unresolved and ExecutionPodController._delete_refused(error):
+                    if had_storage_record:
+                        save(storage_path, prior_recorded)
+                    else:
+                        storage_path.unlink(missing_ok=True)
+                    # Return a confirmed, unallocated refusal to the reservation
+                    # owner. Never give this receipt for an ambiguous prior PATCH.
+                    if unprovisionable(str(error)):
+                        confirmed = controller._get('pvc', expected_claim)
+                        if (confirmed and confirmed['metadata']['uid'] == claim_uid
+                                and int(quantity_bytes(confirmed['spec']['resources']['requests']['storage'])) == spec_bytes
+                                and int(quantity_bytes(confirmed['status']['capacity']['storage'])) == status_bytes):
+                            return dict(body, rejected=True, requested_bytes=spec_bytes,
+                                        provisioned_bytes=status_bytes)
+                if unprovisionable(str(error)):
+                    raise ExecutionPodError(
+                        'volume_unprovisionable', volume_refusal({'capacity_bytes': target_bytes}, str(error))
+                    ) from None
+                raise
+            stdout = getattr(patched, 'stdout', b'') or b''
+            updated = json.loads(stdout) if stdout.strip() else controller._get('pvc', expected_claim)
+            if isinstance(updated, dict):
+                actual_requested = int(quantity_bytes(updated['spec']['resources']['requests']['storage']))
+                actual_provisioned = int(quantity_bytes(
+                    ((updated.get('status') or {}).get('capacity') or {}).get('storage', status_bytes)
+                ))
+            else:
+                actual_requested = target_bytes
+                actual_provisioned = status_bytes
+            return {
+                'pod_id': pod_id,
+                'generation': generation,
+                'layer_id': layer_id,
+                'claim_uid': claim_uid,
+                'pool_id': pool_id,
+                'target_bytes': target_bytes,
+                'requested_bytes': actual_requested,
+                'provisioned_bytes': actual_provisioned,
+            }
 
     def space_staging(self, space):
         return self.root / 'base-transfer' / space
@@ -1205,8 +1850,20 @@ class TaskPods:
                         log.warning('Task Pod idle check failed: ' + str(exc))
                 time.sleep(30)
 
+        def storage():
+            # Separate from lease renewal: host statvfs guard calls must never
+            # delay renewals past the server's 30-second lease.
+            while True:
+                started = time.monotonic()
+                try:
+                    self.sample_storage()
+                except Exception as exc:
+                    log.warning('Task Pod storage sampling failed: ' + str(exc))
+                time.sleep(max(0.1, STORAGE_SAMPLE_INTERVAL_SECONDS - (time.monotonic() - started)))
+
         Thread(target=monitor, name='task-pod-leases', daemon=True).start()
         Thread(target=reservation, name='task-pod-reservation', daemon=True).start()
+        Thread(target=storage, name='task-pod-storage', daemon=True).start()
         Thread(target=idle, name='task-pod-idle', daemon=True).start()
 
 
@@ -1413,3 +2070,221 @@ def prepare_node_cache(backend, config, pod_name, settings, check_startup):
         ['exec', pod_name, '-c', 'execution', '--']
         + base_command('claim-task', json.dumps(binding, sort_keys=True))
     )
+
+
+def _label_selector_matches(selector, labels):
+    """Evaluate a Kubernetes LabelSelector (matchLabels / matchExpressions) against node labels."""
+    if not selector:
+        return True
+    if not isinstance(selector, dict):
+        return False
+    labels = labels or {}
+    for key, expected in (selector.get('matchLabels') or {}).items():
+        if labels.get(key) != expected:
+            return False
+    for expr in selector.get('matchExpressions') or []:
+        key = expr.get('key')
+        operator = expr.get('operator')
+        values = expr.get('values') or []
+        if operator == 'In':
+            if key not in labels or labels[key] not in values:
+                return False
+        elif operator == 'NotIn':
+            if key in labels and labels[key] in values:
+                return False
+        elif operator == 'Exists':
+            if key not in labels:
+                return False
+        elif operator == 'DoesNotExist':
+            if key in labels:
+                return False
+        else:
+            return False
+    return True
+
+
+def _node_selector_terms_match(terms, node_name, node_labels):
+    """Evaluate PV nodeAffinity.required.nodeSelectorTerms against a Pod's scheduled node."""
+    if not terms:
+        return True
+    labels = node_labels or {}
+    for term in terms:
+        if not isinstance(term, dict):
+            continue
+        ok = True
+        for expr in term.get('matchExpressions') or []:
+            key = expr.get('key')
+            operator = expr.get('operator')
+            values = expr.get('values') or []
+            if operator == 'In':
+                if key not in labels or labels[key] not in values:
+                    ok = False
+                    break
+            elif operator == 'NotIn':
+                if key in labels and labels[key] in values:
+                    ok = False
+                    break
+            elif operator == 'Exists':
+                if key not in labels:
+                    ok = False
+                    break
+            elif operator == 'DoesNotExist':
+                if key in labels:
+                    ok = False
+                    break
+            elif operator in ('Gt', 'Lt') and len(values) == 1:
+                try:
+                    actual = int(labels[key])
+                    bound = int(values[0])
+                except (KeyError, ValueError, TypeError):
+                    ok = False
+                    break
+                if (operator == 'Gt' and actual <= bound) or (operator == 'Lt' and actual >= bound):
+                    ok = False
+                    break
+            else:
+                ok = False
+                break
+        if not ok:
+            continue
+        for field in term.get('matchFields') or []:
+            key = field.get('key')
+            operator = field.get('operator')
+            values = field.get('values') or []
+            if key != 'metadata.name' or not node_name:
+                ok = False
+                break
+            if operator == 'In' and node_name not in values:
+                ok = False
+                break
+            if operator == 'NotIn' and node_name in values:
+                ok = False
+                break
+            if operator not in ('In', 'NotIn'):
+                ok = False
+                break
+        if ok:
+            return True
+    return False
+
+
+def _pv_inferred_labels(pv, node_name):
+    """Infer unambiguous single-value topology labels from a PV's nodeAffinity when Node objects are absent."""
+    labels = {}
+    if node_name:
+        labels['kubernetes.io/hostname'] = node_name
+    terms = ((pv.get('spec') or {}).get('nodeAffinity') or {}).get('required', {}).get('nodeSelectorTerms') or []
+    if len(terms) == 1 and isinstance(terms[0], dict):
+        for expr in terms[0].get('matchExpressions') or []:
+            values = expr.get('values') or []
+            if expr.get('operator') == 'In' and len(values) == 1 and isinstance(expr.get('key'), str):
+                labels[expr['key']] = str(values[0])
+    return labels
+
+
+def pv_pool_id(pv, claim, pod):
+    """Derive a deterministic physical storage pool identifier from the bound PV."""
+    import hashlib
+
+    spec = (pv or {}).get('spec') or {}
+    storage_class = (
+        spec.get('storageClassName')
+        or ((claim or {}).get('spec') or {}).get('storageClassName')
+        or ''
+    )
+    csi = spec.get('csi') or {}
+    driver = csi.get('driver') or ('local' if 'local' in spec else 'hostPath' if 'hostPath' in spec else '')
+    attrs = csi.get('volumeAttributes') or {}
+    pool_attrs = {
+        key: attrs[key]
+        for key in sorted(attrs)
+        if key in POOL_ATTRIBUTE_KEYS and isinstance(attrs[key], str) and attrs[key]
+    }
+    terms = ((spec.get('nodeAffinity') or {}).get('required') or {}).get('nodeSelectorTerms') or []
+    canonical_terms = []
+    scope_parts = []
+    for term in terms:
+        if not isinstance(term, dict):
+            continue
+        exprs = []
+        for kind in ('matchExpressions', 'matchFields'):
+            for expr in term.get(kind) or []:
+                key = expr.get('key', '')
+                op = expr.get('operator', '')
+                vals = tuple(sorted(str(v) for v in (expr.get('values') or ())))
+                exprs.append((kind, key, op, vals))
+                if op == 'In' and len(vals) == 1:
+                    scope_parts.append(f'{key}={vals[0]}')
+        if exprs:
+            canonical_terms.append(tuple(sorted(exprs)))
+    canonical_terms.sort()
+    if not canonical_terms and driver in LOCAL_STORAGE_DRIVERS:
+        node_name = ((pod or {}).get('spec') or {}).get('nodeName')
+        if node_name:
+            canonical_terms.append((('node', 'kubernetes.io/hostname', 'In', (node_name,)),))
+            scope_parts.append(f'node={node_name}')
+    descriptor = {
+        'storage_class': storage_class,
+        'driver': driver,
+        'attributes': pool_attrs,
+        'topology': canonical_terms,
+    }
+    digest = hashlib.sha256(json.dumps(descriptor, sort_keys=True, separators=(',', ':')).encode()).hexdigest()[:16]
+    scope = ','.join(sorted(set(scope_parts))) if scope_parts else 'cluster'
+    if len(scope) > 48:
+        scope = scope[:48]
+    return f'{storage_class}:{driver}:{scope}:{digest}'
+
+
+def pool_free_bytes(pv, claim, pod, csi_listing, storage_class, *, nodes_by_name=None):
+    """Return the CSIStorageCapacity free bytes for the bound PV's physical pool only."""
+    from execution_pod import quantity_bytes
+
+    if not isinstance(csi_listing, dict):
+        return None
+    spec = (pv or {}).get('spec') or {}
+    effective_class = (
+        spec.get('storageClassName')
+        or ((claim or {}).get('spec') or {}).get('storageClassName')
+        or storage_class
+    )
+    if not effective_class:
+        return None
+    node_name = ((pod or {}).get('spec') or {}).get('nodeName')
+    pv_terms = ((spec.get('nodeAffinity') or {}).get('required') or {}).get('nodeSelectorTerms') or []
+    driver = ((spec.get('csi') or {}).get('driver')
+              or ('local' if 'local' in spec else 'hostPath' if 'hostPath' in spec else ''))
+    local_driver = driver in LOCAL_STORAGE_DRIVERS
+    if nodes_by_name is not None and node_name in nodes_by_name:
+        node_labels = nodes_by_name[node_name]
+    else:
+        node_labels = _pv_inferred_labels(pv, node_name)
+    if pv_terms and not _node_selector_terms_match(pv_terms, node_name, node_labels):
+        return None
+    matches = []
+    for item in csi_listing.get('items', ()):
+        if not isinstance(item, dict) or item.get('storageClassName') != effective_class:
+            continue
+        selector = item.get('nodeTopology') or {}
+        has_selector = bool(selector.get('matchLabels') or selector.get('matchExpressions'))
+        if (pv_terms or local_driver) and not has_selector:
+            continue
+        if has_selector and not _label_selector_matches(selector, node_labels):
+            continue
+        if local_driver and nodes_by_name and len(nodes_by_name) > 1:
+            matched_nodes = [
+                name for name, labels in nodes_by_name.items()
+                if _label_selector_matches(selector, labels)
+            ]
+            if matched_nodes != [node_name]:
+                continue
+        raw_capacity = item.get('capacity')
+        if raw_capacity is None:
+            return None
+        try:
+            matches.append(int(quantity_bytes(raw_capacity)))
+        except (ValueError, TypeError):
+            return None
+    if len(matches) != 1:
+        return None
+    return matches[0]

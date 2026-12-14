@@ -4,7 +4,9 @@
 mod tests;
 mod work_queues;
 
-pub(crate) use work_queues::{filter_current_queues, record_queues};
+pub(crate) use work_queues::{
+	filter_current_queues, filter_current_queues_for_card, record_queues,
+};
 
 use super::topology::{
 	CardTopology, Conductor, NodeActivity, Participant, ParticipantActivity, State, TeamDocument,
@@ -93,6 +95,9 @@ fn initial(conducted: bool) -> CardTopology {
 		// A historical frame cannot recover a limit that has since changed.
 		queue_limits: vec![],
 		rounds_cap: aidash_domain::topology::DEFAULT_MAX_ROUNDS as u32,
+		migrations: vec![],
+		work_pieces: vec![],
+		migration_mode: conducted.then_some(aidash_domain::topology::migration::Mode::Automatic),
 	}
 }
 fn member_state(phase: &str, kind: &str) -> State {
@@ -332,6 +337,11 @@ async fn frame(
 		frame.task_plan =
 			crate::authorization::execution::conductor::plan::replay(access, id, revision).await?;
 	}
+	if conducted {
+		frame.migration_mode =
+			Some(super::topology_requests::migration_mode_at(access, id, Some(sequence)).await?);
+		frame.migrations = super::topology::migrations_up_to(access, id, Some(sequence)).await?;
+	}
 	let update: Option<Event> = crate::database::query_as(
 		&Query::select()
 			.column(ColumnRef::Asterisk)
@@ -350,6 +360,9 @@ async fn frame(
 			return Ok(frame);
 		}
 		let update = &topology.data;
+		if let Some(pieces) = update.get("work_pieces").filter(|value| !value.is_null()) {
+			frame.work_pieces = serde_json::from_value(pieces.clone())?;
+		}
 		frame.thread_ids = Some(Default::default());
 		if let Some(links) = update["links"].as_object() {
 			for (name, value) in links {
@@ -554,6 +567,12 @@ async fn frame(
 	Ok(frame)
 }
 
+fn strip_migration_details(content: &str) -> String {
+	content
+		.split_once(super::topology_requests::PROPOSED_MIGRATION_MARKER)
+		.map_or_else(|| content.to_owned(), |(head, _)| head.to_owned())
+}
+
 pub(crate) async fn history(
 	access: &mut Access,
 	id: Uuid,
@@ -723,7 +742,7 @@ pub(crate) async fn history(
 					access, id, request_id,
 				)
 				.await?
-				.map(|message| message.content)
+				.map(|message| strip_migration_details(&message.content))
 			} else {
 				None
 			}
@@ -758,4 +777,247 @@ pub(crate) async fn history(
 		events: marks,
 		next_cursor,
 	})
+}
+
+#[cfg(test)]
+mod migration_tests {
+	use super::{
+		super::{
+			topology::test_fixtures::{FixtureEnv, doc_with_handoff},
+			topology_requests::{MIGRATION_MODE_EVENT_KIND, PROPOSED_MIGRATION_MARKER},
+		},
+		*,
+	};
+	use crate::{
+		apps::execution::{
+			models::event_records,
+			test_database::{DatabaseFuture, database},
+		},
+		database::native,
+	};
+	use aidash_domain::topology::migration::{Mode, PieceRef};
+	use rstest::rstest;
+	use serde_json::json;
+
+	async fn seed_replay_history(
+		env: &FixtureEnv,
+		tx: &mut native::Transaction,
+		card_id: Uuid,
+		run_id: Uuid,
+	) {
+		let doc_v1 = doc_with_handoff(&["writer_a"]);
+		let doc_v2 = doc_with_handoff(&["writer_a", "writer_b"]);
+		let req_msg = env
+			.append_message(
+				tx,
+				card_id,
+				"alice",
+				&format!(
+					"Person edit summary{PROPOSED_MIGRATION_MARKER}SECRET_MAPPING_INSTRUCTION"
+				),
+				None,
+			)
+			.await;
+
+		env.store
+			.event(
+				tx,
+				Some(card_id),
+				MIGRATION_MODE_EVENT_KIND,
+				json!({"mode": "fixed", "by": "alice", "message_id": req_msg.id}),
+			)
+			.await
+			.unwrap();
+		env.store
+			.event(
+				tx,
+				Some(card_id),
+				"topology.requested",
+				json!({
+					"message_id": req_msg.id,
+					"summary": "Lock topology and move work",
+					"reason": "Need deterministic ownership",
+					"expected_revision": 1,
+					"document": doc_v2,
+					"changes": [],
+					"migration": {
+						"id": "mig-1",
+						"reason": "Move piece to writer_b",
+						"evidence": "SECRET_EVIDENCE",
+						"mappings": [{
+							"sources": ["p1"],
+							"destinations": [{
+								"holder": "writer_b",
+								"instruction": "SECRET_MAPPING_INSTRUCTION"
+							}]
+						}]
+					},
+					"migration_mode": "fixed",
+					"approve_migration": true
+				}),
+			)
+			.await
+			.unwrap();
+		event_records::append(
+			&mut **tx,
+			Some(card_id),
+			"topology.updated",
+			json!({
+				"run_id": run_id,
+				"revision": 1,
+				"links": {},
+				"reasons": [],
+				"document": doc_v1,
+				"runs": {},
+				"request": req_msg.id,
+				"work_pieces": [{"id": "p1", "holder": "writer_a"}]
+			}),
+		)
+		.await
+		.unwrap();
+		event_records::append(
+			&mut **tx,
+			Some(card_id),
+			"topology.updated",
+			json!({
+				"run_id": run_id,
+				"revision": 2,
+				"links": {},
+				"reasons": [],
+				"document": doc_v2,
+				"runs": {},
+				"migration": {
+					"id": "mig-1",
+					"reason": "Move piece to writer_b",
+					"evidence": "SECRET_EVIDENCE",
+					"from_revision": 1,
+					"to_revision": 2,
+					"status": "completed",
+					"mappings": [{
+						"sources": ["p1"],
+						"destinations": [{
+							"holder": "writer_b",
+							"instruction": "SECRET_MAPPING_INSTRUCTION"
+						}]
+					}]
+				},
+				"work_pieces": [{"id": "p1", "holder": "writer_b"}]
+			}),
+		)
+		.await
+		.unwrap();
+	}
+
+	#[test]
+	fn strip_migration_details_drops_proposed_migration_suffix() {
+		assert_eq!(
+			strip_migration_details(&format!(
+				"Person edit summary{PROPOSED_MIGRATION_MARKER}SECRET_MAPPING_INSTRUCTION"
+			)),
+			"Person edit summary"
+		);
+		assert_eq!(
+			strip_migration_details("Plain request summary"),
+			"Plain request summary"
+		);
+	}
+
+	#[rstest]
+	#[tokio::test]
+	async fn replay_projects_mode_work_pieces_and_redacts_private_details(
+		#[from(database)] database: DatabaseFuture,
+	) {
+		let database = database.await;
+		let env = FixtureEnv::new(&database, "replay-mig-hist").await;
+
+		let mut tx = env.begin().await;
+		let (card_id, run) = env
+			.seed_conducted_card(&mut tx, "Migration Replay Card")
+			.await;
+		seed_replay_history(&env, &mut tx, card_id, run.id).await;
+		tx.commit().await.unwrap();
+
+		let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
+		let res = history(
+			&mut access,
+			card_id,
+			HistoryQuery {
+				cursor: None,
+				limit: Some(50),
+			},
+		)
+		.await;
+		let page = access.finish(res).await.unwrap();
+
+		assert_eq!(page.initial.migration_mode, Some(Mode::Automatic));
+		assert!(page.initial.migrations.is_empty());
+		assert!(page.initial.work_pieces.is_empty());
+		assert_eq!(page.events.len(), 3);
+
+		assert_eq!(page.events[0].kind, "topology_request");
+		assert_eq!(page.events[0].snapshot.migration_mode, Some(Mode::Fixed));
+		assert!(page.events[0].snapshot.migrations.is_empty());
+
+		assert_eq!(page.events[1].kind, "topology_update");
+		assert_eq!(
+			page.events[1].request.as_deref(),
+			Some("Person edit summary")
+		);
+		assert_eq!(
+			page.events[1].snapshot.work_pieces,
+			vec![PieceRef {
+				id: "p1".into(),
+				holder: "writer_a".into(),
+			}]
+		);
+		assert!(page.events[1].snapshot.migrations.is_empty());
+
+		assert_eq!(page.events[2].kind, "topology_update");
+		assert_eq!(page.events[2].snapshot.migrations.len(), 1);
+		assert_eq!(page.events[2].snapshot.migrations[0].id, "mig-1");
+		assert_eq!(
+			page.events[2].snapshot.work_pieces,
+			vec![PieceRef {
+				id: "p1".into(),
+				holder: "writer_b".into(),
+			}]
+		);
+
+		let serialized = serde_json::to_string(&page).unwrap();
+		assert!(!serialized.contains("SECRET_MAPPING_INSTRUCTION"));
+		assert!(!serialized.contains("SECRET_EVIDENCE"));
+	}
+
+	#[rstest]
+	#[tokio::test]
+	async fn replay_omits_hidden_topology_updates_when_run_is_denied(
+		#[from(database)] database: DatabaseFuture,
+	) {
+		let database = database.await;
+		let env = FixtureEnv::new(&database, "replay-mig-hide").await;
+
+		let mut tx = env.begin().await;
+		let (card_id, run) = env.seed_conducted_card(&mut tx, "Hidden Replay Card").await;
+		seed_replay_history(&env, &mut tx, card_id, run.id).await;
+		tx.commit().await.unwrap();
+
+		env.hide_run_from(1, "bob", run.id).await;
+		let mut access = Access::begin(&env.store, &env.bob).await.unwrap();
+		let res = history(
+			&mut access,
+			card_id,
+			HistoryQuery {
+				cursor: None,
+				limit: Some(50),
+			},
+		)
+		.await;
+		let page = access.finish(res).await.unwrap();
+
+		assert_eq!(page.events.len(), 1);
+		assert_eq!(page.events[0].kind, "topology_request");
+		assert_eq!(page.events[0].snapshot.migration_mode, Some(Mode::Fixed));
+		assert!(page.events[0].snapshot.migrations.is_empty());
+		assert!(page.events[0].snapshot.work_pieces.is_empty());
+	}
 }

@@ -519,7 +519,10 @@ pub(super) async fn start_task(
 					binding,
 					id: Uuid::new_v4(),
 				};
-				let observed = fold::effective_work(store, &mut tx, tenant, &snapshot).await;
+				let pending_patch = fold::uninstalled_patch(&layer)?;
+				let observed =
+					fold::effective_work(store, &mut tx, tenant, &snapshot, pending_patch.as_ref())
+						.await;
 				let released = snapshot.release().await;
 				let read = match observed {
 					Ok(read) => released.map(|()| read),
@@ -617,6 +620,10 @@ pub(super) async fn start_task(
 					layer.boot_patch = None;
 				} else {
 					patch(store, &mut tx, &mut layer, next_patch).await?;
+				}
+				if layer.released_at.is_some() {
+					layer.restore_bytes =
+						fold::compute_restore_bytes(store, &mut tx, tenant, &layer).await?;
 				}
 			}
 			layer.task_generation = layer

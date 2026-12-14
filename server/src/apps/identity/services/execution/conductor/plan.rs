@@ -2,6 +2,8 @@
 //! and each participating Subnode gets its execution state from its Journal.
 #[path = "plan/authoring.rs"]
 pub(crate) mod authoring;
+#[path = "plan/migration.rs"]
+mod migration;
 #[path = "plan/node_stops.rs"]
 pub(crate) mod node_stops;
 
@@ -44,6 +46,8 @@ struct Proposal {
 	reviewer: Option<Uuid>,
 	reason: String,
 	change: Change,
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	migrations: BTreeMap<String, topology::migration::Plan>,
 	status: ProposalStatus,
 }
 
@@ -241,7 +245,10 @@ async fn refresh(tx: &mut dyn TransactionExecutor, state: &mut State) -> Result<
 			continue;
 		};
 		let team = read_team(tx, *stream).await?;
-		entry.execution = if team.state.stopped.is_some() {
+		entry.execution = if team.state.orphaned_by.is_some() {
+			// Orphaned Work failed the team; its other work is being stopped (ADR 0216).
+			Execution::Failed
+		} else if team.state.stopped.is_some() {
 			if terminal(tx, &team.runtime).await?
 				&& stops::unended_runs(tx, &team.runtime).await?.is_empty()
 			{
@@ -527,6 +534,41 @@ pub(crate) async fn require_finished(tx: &mut dyn TransactionExecutor, thread: U
 	Ok(())
 }
 
+async fn member_details(access: &mut Access, root: Uuid, card: Uuid) -> Result<Vec<Value>> {
+	let team = read_team(&mut **access.tx, card).await?;
+	let local = team.runtime.members.values().map(|member| {
+		(
+			member.task,
+			format!("{}@{}", member.agent.id, member.agent.version),
+		)
+	});
+	let nodes = team
+		.runtime
+		.node_tasks
+		.iter()
+		.map(|(id, seat)| (*id, seat.clone()));
+	let mut details = Vec::new();
+	let identity = access.identity.clone();
+	let subjects = access.subjects.clone();
+	let mut reader = access.publisher_view(identity, subjects).await?;
+	for (id, agent) in local.chain(nodes) {
+		let task = goals::task(&mut **reader.tx, id, false).await?;
+		reader.context = json!({"thread_id":root,"subnode_read_threads":[card,task.thread_id]});
+		if !reader.allowed(task.thread_id, "thread.read").await?
+			|| !reader.task_visible(&task).await?
+		{
+			continue;
+		}
+		let completion = goals::completion_message_id(&mut **reader.tx, &task).await?;
+		details.push(json!({
+			"task_id":id,"agent":agent,"status":task.status,"outcome":task.outcome,
+			"outcome_reason":task.outcome_reason,"thread_id":task.thread_id,
+			"completion_message_id":completion,
+		}));
+	}
+	Ok(details)
+}
+
 #[derive(Serialize, schemars::JsonSchema)]
 pub(crate) struct TaskPlanSnapshot {
 	playbooks: Option<PlaybookView>,
@@ -550,7 +592,32 @@ pub(crate) async fn view(access: &mut Access, thread: Uuid) -> Result<TaskPlanSn
 			);
 		}
 	}
+	let recoveries =
+		super::work_queues::expert::plan_recoveries(access, thread, &state.subnodes).await?;
+	let cards = state.subnodes.clone();
 	let mut projection = project(access, thread, state).await?;
+	// The plan owner follows each member's outcome and Completion Message (#1521).
+	if access.thread(thread).await?.attributes["owner"] == access.identity.subject {
+		let ids: Vec<String> = projection
+			.fields
+			.get("plan")
+			.and_then(|plan| plan["entries"].as_object())
+			.map(|entries| entries.keys().cloned().collect())
+			.unwrap_or_default();
+		for id in ids {
+			let members = match cards.get(&id) {
+				Some(&card) => json!(member_details(access, thread, card).await?),
+				None => json!([]),
+			};
+			if let Some(entry) = projection
+				.fields
+				.get_mut("plan")
+				.and_then(|plan| plan["entries"].get_mut(&id))
+			{
+				entry["members"] = members;
+			}
+		}
+	}
 	// A stopping entry names the Runs it still waits for (#1408).
 	for (id, runs) in unended {
 		if let Some(entry) = projection
@@ -561,6 +628,22 @@ pub(crate) async fn view(access: &mut Access, thread: Uuid) -> Result<TaskPlanSn
 			entry["unended_runs"] = json!(runs);
 		}
 	}
+	for (id, list) in recoveries.entries {
+		if let Some(entry) = projection
+			.fields
+			.get_mut("plan")
+			.and_then(|plan| plan["entries"].get_mut(&id))
+		{
+			entry["expert_recoveries"] = json!(list);
+		}
+	}
+	projection
+		.fields
+		.insert("expert_recoveries".into(), json!(recoveries.all));
+	let work_pieces = migration::work_pieces(&mut **access.tx, &projection.fields).await?;
+	projection
+		.fields
+		.insert("work_pieces".into(), json!(work_pieces));
 	projection.fields.insert(
 		"observations".into(),
 		json!(observations(access, thread).await?),
@@ -718,8 +801,10 @@ pub(crate) async fn propose(
 	if let Some(prior) = state.proposals.iter().find(|proposal| proposal.id == id) {
 		return Ok(json!({"proposal":id,"status":prior.status}));
 	}
-	let change = match topology::task_plan::decode_change(&serde_json::to_string(&change)?) {
-		Ok(change) => change,
+	let (change, migrations) = match topology::task_plan::decode_change_with_migrations(
+		&serde_json::to_string(&change)?,
+	) {
+		Ok(decoded) => decoded,
 		Err(violations) => return Ok(json!({"status":"refused","violations":violations})),
 	};
 	if change.revision != state.plan.revision {
@@ -741,6 +826,7 @@ pub(crate) async fn propose(
 		reviewer: (status == ProposalStatus::Reviewing).then_some(reviewer),
 		reason: reason.into(),
 		change,
+		migrations,
 		status,
 	});
 	write(access, thread, &state).await?;
@@ -1346,15 +1432,17 @@ async fn apply_next_group(
 		return Ok(result);
 	}
 	let mut state = read(&mut **access.tx, run.thread_id).await?;
-	let change = match origin {
-		ApplyOrigin::Host => serde_json::from_str(document)?,
-		ApplyOrigin::Conductor => match topology::task_plan::decode_change(document) {
-			Ok(change) => change,
-			Err(violations) => return Ok(json!({"violations":violations})),
-		},
+	let (change, migrations) = match origin {
+		ApplyOrigin::Host => (serde_json::from_str(document)?, BTreeMap::new()),
+		ApplyOrigin::Conductor => {
+			match topology::task_plan::decode_change_with_migrations(document) {
+				Ok(decoded) => decoded,
+				Err(violations) => return Ok(json!({"violations":violations})),
+			}
+		}
 	};
 	let departure_reasons = super::departure_reasons(&input)?;
-	if change.operations.is_empty() && input["proposal"].is_null() {
+	if change.operations.is_empty() && migrations.is_empty() && input["proposal"].is_null() {
 		if change.revision != state.plan.revision {
 			return Err(Error::Conflict("The Task Plan revision changed.".into()));
 		}
@@ -1417,10 +1505,17 @@ async fn apply_next_group(
 				"There is no active work or Duty observation to wait on.".into(),
 			));
 		}
-		return Ok(json!({
+		let recoveries =
+			super::work_queues::expert::plan_recoveries(access, run.thread_id, &state.subnodes)
+				.await?;
+		let mut response = json!({
 			"revision":state.plan.revision,"violations":[],
 			"team_tasks":tasks,"team_wait":true,"wait_seconds":3600
-		}));
+		});
+		if !recoveries.all.is_empty() {
+			response["expert_recoveries"] = json!(recoveries.all);
+		}
+		return Ok(response);
 	}
 	recover_review(&mut state, run.id);
 	let proposal = input
@@ -1447,7 +1542,11 @@ async fn apply_next_group(
 			"This Task Plan proposal is no longer open.".into(),
 		));
 	}
-	let transition = match state.plan.transition(change) {
+	let migrated_tasks: BTreeSet<String> = migrations.keys().cloned().collect();
+	let transition = match state
+		.plan
+		.transition_with_migrations(change, &migrated_tasks)
+	{
 		Ok(value) => value,
 		Err(violations) => return Ok(json!({"violations":violations})),
 	};
@@ -1508,6 +1607,13 @@ async fn apply_next_group(
 			"This Thread's own team is still running. Stop it with team_stop, or add its work to the Task Plan, before starting Tasks.".into(),
 		));
 	}
+	for id in migrations.keys() {
+		if !transition.reconfigure.contains(id) {
+			return Err(Error::Refused(format!(
+				"Task {id} is not eligible for migration."
+			)));
+		}
+	}
 	let mut checked = BTreeMap::new();
 	let mut violations = Vec::new();
 	for id in transition.admit.iter().chain(&transition.reconfigure) {
@@ -1519,10 +1625,21 @@ async fn apply_next_group(
 			None
 		};
 		let (errors, team) = check(access, &f.store, &mut topology, Some((f, run))).await?;
+		let valid = errors.is_empty();
 		violations.extend(errors.into_iter().map(|mut error| {
 			error.path = format!("/tasks/{id}/topology{}", error.path);
 			error
 		}));
+		if let Some(plan) = migrations.get(id.as_str()) {
+			if transition.admit.contains(id) {
+				return Err(Error::Refused(format!(
+					"Task {id} has not started yet and cannot migrate work."
+				)));
+			}
+			if valid {
+				migration::check_task(id, previous.as_ref(), &topology, plan)?;
+			}
+		}
 		require_approvals(access, run.thread_id, task).await?;
 		let messages = evidence(access, run.thread_id, &state, task).await?;
 		let node_inputs = if topology.participants.iter().any(|seat| {
@@ -1560,16 +1677,17 @@ async fn apply_next_group(
 	}
 	for id in transition.stop {
 		let entry = &state.plan.entries[&id];
-		let subnode = state.subnodes[&id];
-		stop_task(
-			access,
-			f,
-			run,
-			subnode,
-			&id,
-			entry.stop_reason.as_deref().ok_or(Error::Forbidden)?,
-		)
-		.await?;
+		if let Some(&subnode) = state.subnodes.get(&id) {
+			stop_task(
+				access,
+				f,
+				run,
+				subnode,
+				&id,
+				entry.stop_reason.as_deref().ok_or(Error::Forbidden)?,
+			)
+			.await?;
+		}
 	}
 	let root_context = access.context.clone();
 	let root_subjects = access.subjects.clone();
@@ -1590,6 +1708,9 @@ async fn apply_next_group(
 		let revision = previous.as_ref().map_or(0, |team| team.revision);
 		let operation = format!("{key}:{id}");
 		let mut apply = json!({"revision":revision,"document":serde_json::to_string(&document)?});
+		if let Some(plan) = migrations.get(id.as_str()) {
+			apply["migration"] = serde_json::to_value(plan)?;
+		}
 		if origin == ApplyOrigin::Host
 			&& let Some(written) = input
 				.get("playbook_instructions")
@@ -2386,5 +2507,52 @@ mod tests {
 		assert_eq!(seconds_ago(chrono::Utc::now(), entry.started_at), None);
 		let at = chrono::Utc::now() - chrono::Duration::seconds(90);
 		assert_eq!(seconds_ago(chrono::Utc::now(), Some(at)), Some(90));
+	}
+
+	#[test]
+	fn proposal_preserves_optional_task_migrations_and_reports_retired_open_waits() {
+		let state: State = serde_json::from_value(json!({
+			"plan": {"revision": 2, "entries": {
+				"old": {"task": {
+					"id": "old",
+					"deliverable": "Draft",
+					"completion_criteria": "Complete"
+				}, "execution": "stopped", "retired": "Split across tasks"}
+			}},
+			"cards": {},
+			"results": []
+		}))
+		.unwrap();
+		let proposal: Proposal = serde_json::from_value(json!({
+			"id": Uuid::from_u128(9),
+			"author": "alice",
+			"reason": "Rebalance work",
+			"status": "reviewing",
+			"change": {"revision": 2, "operations": [{
+				"operation": "append",
+				"task": {
+					"id": "follow",
+					"deliverable": "Review",
+					"completion_criteria": "Approved",
+					"dependencies": [{"producer": "old", "result": "draft", "confirmed_by": "conductor"}]
+				}
+			}]},
+			"migrations": {
+				"active": {
+					"id": "mig-proposal",
+					"reason": "Move piece",
+					"evidence": "Queue wait",
+					"mappings": [{
+						"sources": ["piece-1-0"],
+						"destinations": [{"holder": "b", "instruction": "Continue"}]
+					}]
+				}
+			}
+		}))
+		.unwrap();
+		assert!(proposal.migrations.contains_key("active"));
+		let waits = proposal_waits(&state, &proposal);
+		assert_eq!(waits.len(), 1);
+		assert_eq!(waits[0].status, ResultWait::ProducerEnded);
 	}
 }

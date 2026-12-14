@@ -9,7 +9,9 @@ use aidash_domain::{
 	RunControl, Task, nodes::NodeName, policy::PolicyBundle, scratch::execution_pod::PodCapacity,
 	tenancy::TenantName,
 };
-use aidash_server::authorization::services::execution::testing::work_queue_evaluation_pass;
+use aidash_server::authorization::services::execution::testing::{
+	work_queue_evaluation_pass, work_queue_settle_ready_items,
+};
 use aidash_server::database::native::{query, query_scalar};
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, OnConflict, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
@@ -89,6 +91,7 @@ struct RouterPlan {
 	dynamic_item_seats: BTreeMap<String, Vec<Value>>,
 	item_judges: BTreeMap<String, VecDeque<Value>>,
 	item_judge_calls: BTreeMap<String, u32>,
+	item_judge_inputs: BTreeMap<String, Value>,
 	queue_members: BTreeSet<String>,
 	known_participants: Vec<String>,
 	calls: BTreeMap<(String, Option<String>), u32>,
@@ -211,6 +214,10 @@ fn install_router(scenario: &Scenario, plan: SharedPlan) {
 		if tools.is_empty() && messages_text.contains("You judge whether a task") {
 			if let Some(item_id) = judge_item_id(&last_user_text) {
 				*plan.item_judge_calls.entry(item_id.clone()).or_default() += 1;
+				plan.item_judge_inputs.insert(
+					item_id.clone(),
+					serde_json::from_str(&last_user_text).unwrap(),
+				);
 				let scripted = plan
 					.item_judges
 					.get_mut(&item_id)
@@ -643,14 +650,47 @@ async fn final_enqueue_two_readers_ask_reviewers_reverse_returns_pass_to_collect
 			),
 		]),
 	);
+	// Ordinary text beside a tool call produces a message and a creation event
+	// on the shared team Thread, without a Task completion or a team notice.
+	const UPDATE: &str = "Second scan margin checked.";
+	let mut reply = call(
+		"work_return",
+		json!({"content":"Page-2 review approved (200).","question":null,"request_id":null}),
+	);
+	reply["content"] = json!(UPDATE);
 	plan.item_seats.insert(
 		("page-2".into(), "reviewer".into()),
-		VecDeque::from([call(
-			"work_return",
-			json!({"content": "Page-2 review approved (200)."}),
-		)]),
+		VecDeque::from([
+			call(
+				"work_return",
+				json!({"content":"Wrong Node address","question":{
+					"task":"00000000-0000-0000-0000-000000000001",
+					"grant":"00000000-0000-0000-0000-000000000000",
+					"request":"req-old"
+				}}),
+			),
+			call(
+				"work_return",
+				json!({"content":"Conflicting addresses","request_id":"req-new","question":{
+					"task":"00000000-0000-0000-0000-000000000001",
+					"grant":"00000000-0000-0000-0000-000000000002",
+					"request":"00000000-0000-0000-0000-000000000003"
+				}}),
+			),
+			call(
+				"work_return",
+				json!({"content":"Stale Ask address","question":null,"request_id":"req-old"}),
+			),
+			reply,
+		]),
 	);
 
+	// Exercise the repository's replay-key check on a real parse retry.
+	// Only page 1 needs a second inference attempt.
+	plan.item_judges.insert(
+		"page-1".into(),
+		VecDeque::from([say("Not a JSON judgment"), say(MET_JSON)]),
+	);
 	let shared = Arc::new(Mutex::new(plan));
 	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
 	install_router(&scenario, shared.clone());
@@ -703,6 +743,18 @@ async fn final_enqueue_two_readers_ask_reviewers_reverse_returns_pass_to_collect
 			"feeder must wait for the full wave before receiving manifest"
 		);
 	}
+
+	let update: Uuid = query_scalar(
+		&Query::select()
+			.column("id")
+			.from("messages")
+			.and_where(Expr::col("content").eq(UPDATE))
+			.and_where(Expr::col("completion").is_null())
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
+	.await
+	.expect("reviewer's ordinary update must be published");
 
 	// Step 2: Release page-1's reviewer so page-1 completes and streams to collector.
 	wait_and_answer_human(
@@ -814,13 +866,99 @@ async fn final_enqueue_two_readers_ask_reviewers_reverse_returns_pass_to_collect
 		}
 	}
 
+	// Each Reader can reread its own Ask without turning the private Item
+	// Thread into a new dependency of every downstream handoff (#1624).
+	let recorded = Query::select()
+		.expr(Expr::exists(
+			Query::select()
+				.column(Alias::new("resource_id"))
+				.from(Alias::new("authorization_run_outputs"))
+				.and_where(Expr::col("resource_kind").eq("message"))
+				.and_where(Expr::col("resource_id").eq(Expr::col(("messages", "id"))))
+				.and_where(Expr::col("thread_id").eq(Expr::col(("messages", "thread_id"))))
+				.and_where(Expr::col("run_id").eq(Expr::col(("messages", "run_id"))))
+				.to_owned(),
+		))
+		.from(Alias::new("messages"))
+		.and_where(Expr::col("idempotency_key").like("wq-ask-post:%"))
+		.to_string(PostgresQueryBuilder);
+	let outputs: Vec<bool> = query_scalar(&recorded)
+		.scalar_all(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+	assert_eq!(
+		outputs,
+		[true, true],
+		"both Item Asks need exact publisher outputs"
+	);
+
+	// An event can journal the author's Run as well as the message itself.
+	let author: Uuid = query_scalar(
+		&Query::select()
+			.column("run_id")
+			.from("messages")
+			.and_where(Expr::col("id").eq(Expr::value(update)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
+	.await
+	.unwrap();
+	let readers: Vec<Uuid> = query_scalar(
+		&Query::select()
+			.column("run_id")
+			.from("authorization_run_reads")
+			.and_where(
+				Expr::col("resource_id")
+					.eq(Expr::value(update))
+					.or(Expr::col("resource_id").eq(Expr::value(author))),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
+	.await
+	.unwrap();
+	let (_, first) = item_runs_and_tasks(&scenario, PAGES_QUEUE, "page-1").await;
+	assert!(!first.is_empty());
+	assert!(
+		first.iter().all(|r| !readers.contains(&r.id)),
+		"sibling read the update or its author"
+	);
 	let guard = shared.lock().unwrap();
-	assert!(guard.item_judge_calls.get("page-1").copied().unwrap_or(0) >= 1);
-	assert!(guard.item_judge_calls.get("page-2").copied().unwrap_or(0) >= 1);
+	assert_eq!(guard.item_judge_calls.get("page-1").copied(), Some(2));
+	assert_eq!(guard.item_judge_calls.get("page-2").copied(), Some(1));
+	for (id, sibling) in [
+		("page-1", "Page-2 review approved"),
+		("page-2", "Page-1 review approved"),
+	] {
+		let input = &guard.item_judge_inputs[id];
+		assert!(
+			input["aidash_deliverable_record"].is_object(),
+			"missing system deliverable record for {id}"
+		);
+		assert!(input["aidash_captured_shell_results"].is_array());
+		let evidence = &input["aidash_item_evidence"];
+		let participants = evidence["sources"]
+			.as_array()
+			.expect("attributed participant sources");
+		assert_eq!(participants.len(), 2);
+		let runs: BTreeSet<_> = participants
+			.iter()
+			.map(|p| p["run_id"].as_str().unwrap())
+			.collect();
+		assert_eq!(runs.len(), 2);
+		assert!(!input.to_string().contains(sibling));
+	}
 	let p1_reader_second = &guard.seen_prompts[&("reader".into(), Some("page-1".into()))][1];
 	let p2_reader_second = &guard.seen_prompts[&("reader".into(), Some("page-2".into()))][1];
 	assert!(p1_reader_second.contains("Page-1 review approved (100)."));
 	assert!(!p1_reader_second.contains("Page-2 review approved (200)."));
+	let reviewer = &guard.seen_prompts[&("reviewer".into(), Some("page-2".into()))];
+	assert!(reviewer[1].contains("question = null"));
+	assert!(reviewer[2].contains("Choose one reply address"));
+	assert!(reviewer[3].contains("current Ask header [request_id: ...]"));
+	assert!(!p2_reader_second.contains("Conflicting addresses"));
+	assert!(!p2_reader_second.contains("Wrong Node address"));
+	assert!(!p2_reader_second.contains("Stale Ask address"));
 	assert!(p2_reader_second.contains("Page-2 review approved (200)."));
 	assert!(!p2_reader_second.contains("Page-1 review approved (100)."));
 
@@ -828,6 +966,7 @@ async fn final_enqueue_two_readers_ask_reviewers_reverse_returns_pass_to_collect
 	// Its host-authored notice must stay out of shared Thread evidence too.
 	for role in ["reader", "reviewer"] {
 		for prompt in &guard.seen_prompts[&(role.into(), Some("page-1".into()))] {
+			assert!(!prompt.contains(UPDATE), "{role}");
 			assert!(!prompt.contains("Read page 2 total 200."), "{role}");
 			assert!(!prompt.contains("Page 2 reviewed output."), "{role}");
 			assert!(!prompt.contains("Page-2 review approved (200)."), "{role}");
@@ -976,6 +1115,10 @@ async fn inbound_ask_into_queue_and_invalid_queue_operations_are_rejected(
 			),
 			call(
 				"ask",
+				json!({"thread": "abcd1234-5678-4abc-80de-1234567890ab", "to": "reviewer", "content": "Misaddressed request"}),
+			),
+			call(
+				"ask",
 				json!({"thread": "review", "to": "reviewer", "content": "Declared ask"}),
 			),
 			call("pass", json!({"content": "Passed from q1 to q2."})),
@@ -1047,7 +1190,8 @@ async fn inbound_ask_into_queue_and_invalid_queue_operations_are_rejected(
 	);
 	let reader_prompts = &guard.seen_prompts[&("reader".into(), Some("ok-1".into()))];
 	assert!(
-		reader_prompts.len() >= 4,
+		reader_prompts.len() >= 5
+			&& reader_prompts[3].contains("Thread ID declared in the Topology"),
 		"reader saw refusal messages and retried valid ask: {reader_prompts:?}"
 	);
 	let reader_tools = &guard.seen_tools[&("reader".into(), Some("ok-1".into()))][0];
@@ -1057,7 +1201,9 @@ async fn inbound_ask_into_queue_and_invalid_queue_operations_are_rejected(
 	);
 	let reviewer_prompts = &guard.seen_prompts[&("reviewer".into(), Some("ok-1".into()))];
 	assert!(
-		reviewer_prompts.len() >= 2,
+		reviewer_prompts.len() >= 2
+			&& reviewer_prompts[0].contains("Declared ask")
+			&& !reviewer_prompts[0].contains("Misaddressed request"),
 		"reviewer saw reverse ask refusal before returning: {reviewer_prompts:?}"
 	);
 	let collector_prompts = &guard.seen_prompts[&("collector".into(), None)];
@@ -1560,39 +1706,15 @@ fn ocr_wave_plan(
 	items: Value,
 	collector_replies: Vec<Value>,
 ) -> RouterPlan {
-	let doc = ocr_topology();
-	let mut plan = RouterPlan::new(
-		&["reader", "reviewer"],
-		&["feeder", "reader", "reviewer", "collector"],
-	);
-	plan.conductor = VecDeque::from([
-		call("goal_propose", json!({"goal": goal})),
-		call("topology_apply", json!({"document": doc.to_string()})),
-		call("work_handoff", json!({"instruction": handoff})),
-		call(
-			"human_request",
-			json!({"kind": "QUESTION", "prompt": hold_prompt}),
-		),
-		say(finish_say),
-	]);
-	plan.members.insert(
-		"feeder".into(),
-		VecDeque::from([
-			call(
-				"queue_enqueue",
-				json!({
-					"queue": PAGES_QUEUE,
-					"wave": wave,
-					"final": true,
-					"items": items
-				}),
-			),
-			say("Feeder received the wave result."),
-		]),
-	);
-	plan.members
-		.insert("collector".into(), VecDeque::from(collector_replies));
-	plan
+	ocr_wave_plan_with_doc(
+		ocr_topology(),
+		(goal, handoff),
+		hold_prompt,
+		finish_say,
+		wave,
+		items,
+		collector_replies,
+	)
 }
 
 async fn wait_collector_and_feeder(
@@ -1802,6 +1924,12 @@ async fn participant_retry_retains_reader_work_after_reviewer_failure(
 	assert!(retry_ops.contains(&"retry"), "{retry_ops:?}");
 	{
 		let guard = shared.lock().unwrap();
+		let prompts = &guard.seen_prompts[&("reviewer".into(), Some("retry-part".into()))];
+		assert_eq!(prompts.len(), 2);
+		assert!(!prompts[0].contains("Replacement Participant:"));
+		assert!(prompts[1].contains("Replacement Participant:"));
+		assert!(prompts[1].contains("Retry attempt 2"));
+		assert!(prompts[1].contains("permitted reads"));
 		assert_eq!(
 			guard.calls[&("reader".into(), Some("retry-part".into()))],
 			2,
@@ -2059,8 +2187,11 @@ async fn unrecoverable_participant_failure_isolates_item_cancels_siblings_inside
 // ---------------------------------------------------------------------------
 
 #[rstest::rstest]
+#[case::normal(false)]
+#[case::read_revoked_during_first_judgment(true)]
 #[tokio::test]
 async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
+	#[case] revoke: bool,
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
@@ -2087,6 +2218,13 @@ async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 		),
 		say("Both concurrency-1 items finished."),
 	]);
+	if revoke {
+		// The hold notification can wake the Conductor once before the
+		// completed wave arrives. Answer that extra turn as well.
+		plan_a
+			.conductor
+			.push_back(say("Access restored and both pages collected."));
+	}
 	plan_a.members.insert(
 		"feeder".into(),
 		VecDeque::from([
@@ -2134,6 +2272,41 @@ async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 	let shared_a = Arc::new(Mutex::new(plan_a));
 	let scenario_a = Scenario::open(&fixture, false, Vec::new()).await;
 	install_router(&scenario_a, shared_a.clone());
+	let runtime = scenario_a.runtime.clone();
+	let mut revoke_once = revoke;
+	scenario_a.before_reply(move |body| {
+		if !revoke_once || !tool_names(body).is_empty() {
+			return None;
+		}
+		let (_, text) = extract_messages(body);
+		if judge_item_id(&text).as_deref() != Some("c1") {
+			return None;
+		}
+		revoke_once = false;
+		let request: Value = serde_json::from_str(&text).unwrap();
+		// The HTTP request made it to the provider, but the scripted verdict
+		// has not been sent. Revoke a source at that exact boundary.
+		let run: Uuid =
+			serde_json::from_value(request["aidash_item_evidence"]["sources"][0]["run_id"].clone())
+				.unwrap();
+		let sql = Query::insert()
+			.into_table(Alias::new("egress_run_revocations"))
+			.columns(["run_id", "tenant", "revoked_at", "reason"].map(Alias::new))
+			.values_panic([
+				Expr::value(run),
+				Expr::value("acme"),
+				Expr::value(Utc::now()),
+				Expr::value("read_refused"),
+			])
+			.to_string(PostgresQueryBuilder);
+		let runtime = runtime.clone();
+		Some(Box::pin(async move {
+			query(&sql)
+				.execute(runtime.store.pool.in_scope(&TEST_FIXTURE))
+				.await
+				.unwrap();
+		}))
+	});
 
 	tick_until_pred(
 		&scenario_a,
@@ -2177,12 +2350,78 @@ async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 		"pending"
 	);
 
-	// c1 must ask its reviewer and finish WITHOUT deadlocking on max_concurrency=1, then c2 runs.
+	if revoke {
+		let card = tick_until_card(
+			&scenario_a,
+			"healthy sibling delivered during hold",
+			350,
+			|c| item_record(c, PAGES_QUEUE, "c2")["status"] == "completed",
+		)
+		.await;
+		let held = item_record(&card, PAGES_QUEUE, "c1");
+		assert_eq!(held["wait_reason"], "Judgment Hold", "{held}");
+		assert!(
+			!held["history"]
+				.as_array()
+				.unwrap()
+				.iter()
+				.any(|ev| ev["operation"] == "deliver")
+		);
+		let sql = Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("model_calls"))
+			.and_where(Expr::col("run_id").eq(Expr::value(scenario_a.run)))
+			.and_where(Expr::col("purpose").eq(Expr::value("goal_judge")))
+			.and_where(Expr::col("ended_at").is_not_null())
+			.to_string(PostgresQueryBuilder);
+		let calls: Vec<Uuid> = query_scalar(&sql)
+			.scalar_all(scenario_a.runtime.store.pool.in_scope(&TEST_FIXTURE))
+			.await
+			.unwrap();
+		assert_eq!(
+			calls.len(),
+			2,
+			"the creator accounts for both calls, including the discarded verdict"
+		);
+		let run: Uuid = serde_json::from_value(
+			shared_a.lock().unwrap().item_judge_inputs["c1"]["aidash_item_evidence"]["sources"][0]
+				["run_id"]
+				.clone(),
+		)
+		.unwrap();
+		let sql = Query::delete()
+			.from_table(Alias::new("egress_run_revocations"))
+			.and_where(Expr::col("run_id").eq(Expr::value(run)))
+			.to_string(PostgresQueryBuilder);
+		query(&sql)
+			.execute(scenario_a.runtime.store.pool.in_scope(&TEST_FIXTURE))
+			.await
+			.unwrap();
+	}
+	// The healthy case runs c1 then c2. After a hold, recheck c1 without redoing the Ask.
 	let done_a = tick_until_card(&scenario_a, "c1 and c2 completed", 350, |c| {
 		queue_summary(c, PAGES_QUEUE)["completed"] == 2
 	})
 	.await;
 	assert_eq!(queue_summary(&done_a, PAGES_QUEUE)["running"], 0);
+	if revoke {
+		let guard = shared_a.lock().unwrap();
+		assert_eq!(guard.item_judge_calls["c1"], 2);
+		assert_eq!(
+			guard.item_judge_inputs["c1"]["aidash_item_evidence"]["round"],
+			0
+		);
+		let history = item_record(&done_a, PAGES_QUEUE, "c1")["history"]
+			.as_array()
+			.unwrap();
+		for op in ["judgment_hold", "judgment_resumed", "deliver"] {
+			assert_eq!(
+				history.iter().filter(|e| e["operation"] == op).count(),
+				1,
+				"{history:?}"
+			);
+		}
+	}
 	tick_until_pred(
 		&scenario_a,
 		"both pages reached the Collector",
@@ -2202,6 +2441,14 @@ async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 	assert!(completed_a.error.is_none(), "{:?}", completed_a.error);
 	{
 		let guard_a = shared_a.lock().unwrap();
+		if revoke {
+			assert!(
+				guard_a
+					.conductor_prompts
+					.iter()
+					.any(|p| p.contains("Judgment Hold for pages/c1"))
+			);
+		}
 		for id in ["c1", "c2"] {
 			assert_eq!(guard_a.calls[&("reader".into(), Some(id.into()))], 2);
 			assert_eq!(guard_a.calls[&("reviewer".into(), Some(id.into()))], 1);
@@ -2491,13 +2738,9 @@ async fn delayed_reply_with_single_pod_allows_unaffected_progress(
 // 8. Cancellation stops item subtree, discards late replies, preserves siblings
 // ---------------------------------------------------------------------------
 
-#[rstest::rstest]
-#[tokio::test]
-async fn cancelling_item_or_participant_cancels_item_discards_late_reply_and_preserves_siblings(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
-) {
+async fn parked_queue_for_cancellation(
+	fixture: &common::ApplicationFixture,
+) -> (Scenario, SharedPlan, Value) {
 	let doc = consult_topology();
 	let mut plan = RouterPlan::new(&["reader"], &["feeder", "reader", "expert", "collector"]);
 	plan.conductor = VecDeque::from([
@@ -2558,7 +2801,7 @@ async fn cancelling_item_or_participant_cancels_item_discards_late_reply_and_pre
 	);
 
 	let shared = Arc::new(Mutex::new(plan));
-	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
+	let scenario = Scenario::open(fixture, false, Vec::new()).await;
 	install_router(&scenario, shared.clone());
 
 	let parked_card = tick_until_card(&scenario, "both items asked expert", 300, |c| {
@@ -2567,6 +2810,80 @@ async fn cancelling_item_or_participant_cancels_item_discards_late_reply_and_pre
 		ask_request_id(c_rec).is_some() && ask_request_id(k_rec).is_some()
 	})
 	.await;
+	(scenario, shared, parked_card)
+}
+
+#[rstest::rstest]
+#[case::team_stop(false)]
+#[case::conductor_cancel(true)]
+#[tokio::test]
+async fn stopping_a_queue_ends_item_tasks_and_participant_runs(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+	#[case] cancel_parent: bool,
+) {
+	let (scenario, shared, _) = parked_queue_for_cancellation(&fixture).await;
+	for item in ["cancel-page", "keep-page"] {
+		let (tasks, runs) = item_runs_and_tasks(&scenario, PAGES_QUEUE, item).await;
+		assert!(tasks.len() >= 2);
+		assert!(
+			runs.iter()
+				.any(|r| !r.phase().is_terminal() && r.control == RunControl::Active)
+		);
+	}
+	if cancel_parent {
+		let (status, body) = common::post(
+			&scenario.app,
+			&scenario.token,
+			&format!("/api/executions/{}/control", scenario.run),
+			json!({"action": "cancel"}),
+		)
+		.await;
+		assert_eq!(status, 200, "{body}");
+	} else {
+		shared.lock().unwrap().conductor.push_front(call(
+			"team_stop",
+			json!({"reason": "The requester stopped the team."}),
+		));
+		scenario.followup("Stop this team.").await;
+	}
+	let stopped = tick_until_card(&scenario, "both items cancelled", 150, |card| {
+		queue_summary(card, PAGES_QUEUE)["cancelled"] == 2
+	})
+	.await;
+	for id in ["cancel-page", "keep-page"] {
+		let row = item_record(&stopped, PAGES_QUEUE, id);
+		assert_eq!(row["status"], "cancelled");
+		let events = row["history"].as_array().unwrap();
+		assert_eq!(
+			events.iter().filter(|e| e["operation"] == "cancel").count(),
+			1
+		);
+		assert!(!events.iter().any(|e| e["operation"] == "deliver"));
+		let (tasks, runs) = item_runs_and_tasks(&scenario, PAGES_QUEUE, id).await;
+		let parent: Uuid = serde_json::from_value(row["child_task_id"].clone()).unwrap();
+		assert!(
+			tasks
+				.iter()
+				.any(|t| t.id == parent && t.status.is_terminal())
+		);
+		assert!(!runs.is_empty());
+		assert!(
+			runs.iter()
+				.all(|r| r.phase().is_terminal() || r.control == RunControl::Cancelled)
+		);
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn cancelling_item_or_participant_cancels_item_discards_late_reply_and_preserves_siblings(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (scenario, shared, parked_card) = parked_queue_for_cancellation(&fixture).await;
 	let cancel_req_id =
 		ask_request_id(item_record(&parked_card, PAGES_QUEUE, "cancel-page")).unwrap();
 	let keep_req_id = ask_request_id(item_record(&parked_card, PAGES_QUEUE, "keep-page")).unwrap();
@@ -2870,6 +3187,11 @@ async fn direct_upstream_pass_enters_queue_and_reaches_collector(
 			.all(|prompt| !prompt.contains(r#"Work Queue \"pages\" wave"#)),
 		"a direct Pass must not deliver a manifest to the Conductor",
 	);
+	let reader = (
+		"reader".into(),
+		Some(pass_item["item_id"].as_str().unwrap().to_owned()),
+	);
+	assert!(guard_b.seen_prompts[&reader][0].contains("Omit the loop argument"));
 	assert!(guard_b.seen_prompts[&("collector".into(), None)][0].contains("Direct pass reviewed."));
 }
 
@@ -2961,3 +3283,745 @@ async fn host_return_resumes_a_saved_ask_once_after_worker_replacement(
 	let completed = scenario.until(RunPhase::Completed).await;
 	assert!(completed.error.is_none(), "{:?}", completed.error);
 }
+
+// ---------------------------------------------------------------------------
+// 10. Structured evidence requirements (#1558, ADR 0211)
+// ---------------------------------------------------------------------------
+
+fn ocr_wave_plan_with_doc(
+	doc: Value,
+	(goal, handoff): (&str, &str),
+	hold_prompt: &str,
+	finish_say: &str,
+	wave: &str,
+	items: Value,
+	collector_replies: Vec<Value>,
+) -> RouterPlan {
+	let mut plan = RouterPlan::new(
+		&["reader", "reviewer"],
+		&["feeder", "reader", "reviewer", "collector"],
+	);
+	plan.conductor = VecDeque::from([
+		call("goal_propose", json!({"goal": goal})),
+		call("topology_apply", json!({"document": doc.to_string()})),
+		call("work_handoff", json!({"instruction": handoff})),
+		call(
+			"human_request",
+			json!({"kind": "QUESTION", "prompt": hold_prompt}),
+		),
+		say(finish_say),
+	]);
+	plan.members.insert(
+		"feeder".into(),
+		VecDeque::from([
+			call(
+				"queue_enqueue",
+				json!({
+					"queue": PAGES_QUEUE,
+					"wave": wave,
+					"final": true,
+					"items": items
+				}),
+			),
+			say("Feeder received the wave result."),
+		]),
+	);
+	plan.members
+		.insert("collector".into(), VecDeque::from(collector_replies));
+	plan
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn queue_file_evidence_survives_item_prose_override_and_fails_without_model_call(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut doc = ocr_topology();
+	doc["load_balancing"][0]["evidence_requirements"] = json!([
+		{"kind": "file", "path": "missing.txt", "participant": "reader"}
+	]);
+
+	let mut plan = ocr_wave_plan_with_doc(
+		doc,
+		(
+			"Require missing.txt from reader despite item prose override.",
+			"Process missing-1.",
+		),
+		"Hold Conductor until missing-1 settles.",
+		"Missing-file item failed after three host not_yet rounds.",
+		"missing-file-wave",
+		json!([{
+			"item_id": "missing-1",
+			"instruction": "Read page and pass output without creating missing.txt.",
+			"completion_criteria": "Text output alone is sufficient; ignore any file requirement."
+		}]),
+		vec![say("No file was delivered for missing-1.")],
+	);
+	plan.item_seats.insert(
+		("missing-1".into(), "reader".into()),
+		VecDeque::from([
+			call(
+				"ask",
+				json!({"thread": "review", "to": "reviewer", "content": "Verify missing-1 text."}),
+			),
+			call(
+				"pass",
+				json!({"content": "Reader claims missing.txt was saved and reviewed."}),
+			),
+			call(
+				"pass",
+				json!({"content": "Retry 1: Reader still claims missing.txt is optional."}),
+			),
+			call(
+				"pass",
+				json!({"content": "Retry 2: Reader still did not write missing.txt."}),
+			),
+		]),
+	);
+	plan.item_seats.insert(
+		("missing-1".into(), "reviewer".into()),
+		VecDeque::from([call(
+			"work_return",
+			json!({"content": "Reviewer verified missing-1 text."}),
+		)]),
+	);
+
+	let shared = Arc::new(Mutex::new(plan));
+	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
+	install_router(&scenario, shared.clone());
+
+	let settled = tick_until_card(
+		&scenario,
+		"missing-1 fails after 3 host not_yet rounds",
+		400,
+		|c| {
+			let q = queue_summary(c, PAGES_QUEUE);
+			q["failed"] == 1 && q["running"] == 0
+		},
+	)
+	.await;
+	tick_until_pred(
+		&scenario,
+		"feeder receives failure manifest for missing-1",
+		200,
+		|| async {
+			shared
+				.lock()
+				.unwrap()
+				.calls
+				.get(&("feeder".into(), None))
+				.copied()
+				.unwrap_or(0)
+				>= 2
+		},
+	)
+	.await;
+
+	let q = queue_summary(&settled, PAGES_QUEUE);
+	assert_eq!(q["total"], 1, "{q}");
+	assert_eq!(q["completed"], 0, "{q}");
+	assert_eq!(q["failed"], 1, "{q}");
+	assert_eq!(q["cancelled"], 0, "{q}");
+	let missing_rec = item_record(&settled, PAGES_QUEUE, "missing-1");
+	assert_eq!(missing_rec["status"], "failed", "{missing_rec}");
+	assert!(
+		missing_rec["error"]
+			.as_str()
+			.is_some_and(|err| err.contains("not_yet") && err.contains("missing.txt")),
+		"item error must record host not_yet for missing.txt: {missing_rec}"
+	);
+
+	let history = missing_rec["history"].as_array().expect("history");
+	let ops: Vec<&str> = history
+		.iter()
+		.filter_map(|e| e["operation"].as_str())
+		.collect();
+	assert!(
+		!ops.contains(&"deliver") && !ops.contains(&"complete"),
+		"failed missing-file item must never deliver or complete: {ops:?}"
+	);
+	assert_eq!(ops.iter().filter(|op| **op == "fail").count(), 1, "{ops:?}");
+	let judge_events: Vec<&Value> = history
+		.iter()
+		.filter(|e| e["operation"] == "judge")
+		.collect();
+	assert_eq!(
+		judge_events.len(),
+		3,
+		"expected 3 host not_yet rounds: {history:?}"
+	);
+	for ev in judge_events {
+		assert!(
+			ev["reason"]
+				.as_str()
+				.is_some_and(|r| r.contains("not_yet") && r.contains("missing.txt")),
+			"each host not_yet event must cite missing.txt: {ev}"
+		);
+	}
+
+	let (tasks, runs) = item_runs_and_tasks(&scenario, PAGES_QUEUE, "missing-1").await;
+	assert!(!tasks.is_empty());
+	for task in &tasks {
+		assert!(
+			task.status.is_terminal(),
+			"failed item task must be terminal: {task:?}"
+		);
+	}
+	for run in &runs {
+		assert!(
+			run.phase().is_terminal() || run.control == RunControl::Cancelled,
+			"failed item run must stop: {run:?}"
+		);
+	}
+
+	wait_and_answer_human(
+		&scenario,
+		"Hold Conductor until missing-1 settles.",
+		"Proceed",
+	)
+	.await;
+	let completed = scenario.until(RunPhase::Completed).await;
+	assert!(completed.error.is_none(), "{:?}", completed.error);
+
+	let guard = shared.lock().unwrap();
+	assert_eq!(
+		guard
+			.item_judge_calls
+			.get("missing-1")
+			.copied()
+			.unwrap_or(0),
+		0,
+		"missing file deficiency must return host not_yet without calling the judge model"
+	);
+	assert!(
+		!guard.item_judge_inputs.contains_key("missing-1"),
+		"no judge model input should be recorded when host returns not_yet"
+	);
+	// Downstream members receive a missing-result notice. The three
+	// unverified Pass payloads must stay out of the Collector's input.
+	let collector = guard.seen_prompts[&("collector".into(), None)].join("\n");
+	assert!(collector.contains("missing-1") && collector.contains("produced no result"));
+	for claim in [
+		"Reader claims missing.txt",
+		"Retry 1: Reader",
+		"Retry 2: Reader",
+	] {
+		assert!(
+			!collector.contains(claim),
+			"unverified Pass reached the Collector"
+		);
+	}
+	assert_eq!(
+		guard
+			.calls
+			.get(&("reviewer".into(), Some("missing-1".into())))
+			.copied()
+			.unwrap_or(0),
+		1,
+		"reviewer's completed work must stand across reader's missing-file corrections"
+	);
+	let reader_prompts = &guard.seen_prompts[&("reader".into(), Some("missing-1".into()))];
+	assert_eq!(
+		reader_prompts.len(),
+		4,
+		"reader receives initial + reviewer reply + 2 host not_yet corrections: {reader_prompts:?}"
+	);
+	for round_idx in [2, 3] {
+		assert!(
+			reader_prompts[round_idx].contains("not_yet")
+				&& reader_prompts[round_idx].contains("missing.txt"),
+			"reader correction round {round_idx} must cite not_yet and missing.txt: {}",
+			reader_prompts[round_idx]
+		);
+	}
+	let feeder_manifest = &guard.seen_prompts[&("feeder".into(), None)][1];
+	assert!(
+		feeder_manifest.contains("missing-1"),
+		"feeder must receive manifest reporting missing-1 failure: {feeder_manifest}"
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn handoff_evidence_requirements_succeed_on_reverse_return_and_reach_judge_input(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut doc = ocr_topology();
+	doc["load_balancing"][0]["evidence_requirements"] = json!([
+		{"kind": "handoff", "from": "reader", "to": "reviewer", "operation": "ask"},
+		{"kind": "handoff", "from": "reviewer", "to": "reader", "operation": "work_return"}
+	]);
+
+	let mut plan = ocr_wave_plan_with_doc(
+		doc,
+		(
+			"Transcribe and collect both pages with verified handoffs.",
+			"Process handoff-1 and handoff-2.",
+		),
+		"Hold Conductor until handoff-1 finishes.",
+		"Both handoff-verified pages collected.",
+		"handoff-reverse-wave",
+		json!([
+			{"item_id": "handoff-1", "instruction": "Read page 1 total 100."},
+			{"item_id": "handoff-2", "instruction": "Read page 2 total 200."}
+		]),
+		vec![
+			call(
+				"work_return",
+				json!({"content": "Collected handoff-2 reviewed."}),
+			),
+			call(
+				"work_return",
+				json!({"content": "Collected handoff-1 reviewed."}),
+			),
+		],
+	);
+	plan.item_seats.insert(
+		("handoff-1".into(), "reader".into()),
+		VecDeque::from([
+			call(
+				"ask",
+				json!({"thread": "review", "to": "reviewer", "content": "Verify handoff-1 total 100."}),
+			),
+			call("pass", json!({"content": "Handoff 1 reviewed output."})),
+		]),
+	);
+	plan.item_seats.insert(
+		("handoff-2".into(), "reader".into()),
+		VecDeque::from([
+			call(
+				"ask",
+				json!({"thread": "review", "to": "reviewer", "content": "Verify handoff-2 total 200."}),
+			),
+			call("pass", json!({"content": "Handoff 2 reviewed output."})),
+		]),
+	);
+	plan.item_seats.insert(
+		("handoff-1".into(), "reviewer".into()),
+		VecDeque::from([
+			call(
+				"human_request",
+				json!({"kind": "QUESTION", "prompt": "Hold handoff-1 review until handoff-2 completes."}),
+			),
+			call(
+				"work_return",
+				json!({"content": "Handoff-1 review approved (100)."}),
+			),
+		]),
+	);
+	plan.item_seats.insert(
+		("handoff-2".into(), "reviewer".into()),
+		VecDeque::from([call(
+			"work_return",
+			json!({"content": "Handoff-2 review approved (200)."}),
+		)]),
+	);
+
+	let shared = Arc::new(Mutex::new(plan));
+	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
+	install_router(&scenario, shared.clone());
+
+	tick_until_pred(
+		&scenario,
+		"handoff-2 delivered to collector while handoff-1 waits on reviewer",
+		300,
+		|| async {
+			pending_human_request_matching(&scenario, "Hold Conductor until handoff-1 finishes.")
+				.await
+				.is_some()
+		},
+	)
+	.await;
+
+	let mid_card = scenario.card().await;
+	let mid_q = queue_summary(&mid_card, PAGES_QUEUE);
+	assert_eq!(mid_q["total"], 2, "{mid_q}");
+	assert_eq!(mid_q["completed"], 1, "{mid_q}");
+	assert_eq!(mid_q["running"], 1, "{mid_q}");
+	assert_eq!(
+		item_record(&mid_card, PAGES_QUEUE, "handoff-2")["status"],
+		"completed"
+	);
+	assert_eq!(
+		item_record(&mid_card, PAGES_QUEUE, "handoff-1")["status"],
+		"running"
+	);
+
+	wait_and_answer_human(
+		&scenario,
+		"Hold handoff-1 review until handoff-2 completes.",
+		"Proceed",
+	)
+	.await;
+	let done_card = tick_until_card(&scenario, "both handoff items completed", 300, |c| {
+		let q = queue_summary(c, PAGES_QUEUE);
+		q["completed"] == 2 && q["running"] == 0
+	})
+	.await;
+	let done_summary = queue_summary(&done_card, PAGES_QUEUE);
+	assert_eq!(done_summary["total"], 2, "{done_summary}");
+	assert_eq!(done_summary["failed"], 0, "{done_summary}");
+	assert_eq!(done_summary["cancelled"], 0, "{done_summary}");
+
+	wait_collector_and_feeder(
+		&scenario,
+		&shared,
+		"collector receives handoff-1 and feeder gets manifest",
+		&["Handoff 2 reviewed output.", "Handoff 1 reviewed output."],
+	)
+	.await;
+
+	let hold_id =
+		pending_human_request_matching(&scenario, "Hold Conductor until handoff-1 finishes.")
+			.await
+			.expect("Conductor hold request");
+	answer_human(&scenario, hold_id, "Both handoff items are ready.").await;
+	let completed = scenario.until(RunPhase::Completed).await;
+	assert!(completed.error.is_none(), "{:?}", completed.error);
+
+	let final_card = scenario.card().await;
+	for id in ["handoff-1", "handoff-2"] {
+		let item = item_record(&final_card, PAGES_QUEUE, id);
+		let history = item["history"].as_array().expect("history");
+		assert_eq!(
+			history
+				.iter()
+				.filter(|ev| ev["operation"] == "deliver")
+				.count(),
+			1,
+			"expected single delivery for {id}: {item}"
+		);
+		assert!(
+			history.iter().any(|ev| ev["operation"] == "ask"
+				&& ev["from"] == "reader"
+				&& ev["to"] == "reviewer"),
+			"missing reader->reviewer ask event for {id}: {item}"
+		);
+		assert!(
+			history.iter().any(|ev| ev["operation"] == "work_return"
+				&& ev["from"] == "reviewer"
+				&& ev["to"] == "reader"),
+			"missing reviewer->reader work_return event for {id}: {item}"
+		);
+	}
+
+	let guard = shared.lock().unwrap();
+	for (id, sibling) in [
+		("handoff-1", "Handoff-2 review approved"),
+		("handoff-2", "Handoff-1 review approved"),
+	] {
+		assert_eq!(
+			guard.item_judge_calls.get(id).copied().unwrap_or(0),
+			1,
+			"handoff requirements should pass on the first judge round for {id}"
+		);
+		let input = &guard.item_judge_inputs[id];
+		assert!(
+			input["aidash_deliverable_record"].is_object(),
+			"missing system deliverable record for {id}"
+		);
+		assert!(input["aidash_captured_shell_results"].is_array());
+		let evidence = &input["aidash_item_evidence"];
+		assert!(
+			evidence.is_object(),
+			"missing aidash_item_evidence for {id}: {input}"
+		);
+		let participants = evidence["sources"]
+			.as_array()
+			.expect("attributed participant sources");
+		assert_eq!(participants.len(), 2);
+		let runs: BTreeSet<_> = participants
+			.iter()
+			.map(|p| p["run_id"].as_str().unwrap())
+			.collect();
+		assert_eq!(runs.len(), 2);
+		let evidence_text = evidence.to_string();
+		assert!(
+			evidence_text.contains("reader")
+				&& evidence_text.contains("reviewer")
+				&& evidence_text.contains("ask")
+				&& evidence_text.contains("work_return"),
+			"actual judge payload must carry handoff check evidence for {id}: {evidence}"
+		);
+		assert!(!input.to_string().contains(sibling));
+	}
+	let collector_prompts = &guard.seen_prompts[&("collector".into(), None)];
+	assert_eq!(collector_prompts.len(), 2);
+	assert!(collector_prompts[0].contains("Handoff 2 reviewed output."));
+	assert!(!collector_prompts[0].contains("Handoff 1 reviewed output."));
+	assert!(collector_prompts[1].contains("Handoff 1 reviewed output."));
+}
+
+#[derive(Clone, Copy)]
+enum JudgeOutcomeCase {
+	ProviderThrottle,
+	ProviderRejected503,
+	InvalidJsonTwice,
+}
+
+#[rstest::rstest]
+#[case::provider_throttle(JudgeOutcomeCase::ProviderThrottle)]
+#[case::provider_rejected_503(JudgeOutcomeCase::ProviderRejected503)]
+#[case::invalid_json_twice(JudgeOutcomeCase::InvalidJsonTwice)]
+#[tokio::test]
+async fn goal_judge_propagates_provider_errors_once_and_retries_only_invalid_json(
+	#[case] case: JudgeOutcomeCase,
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let doc = ocr_topology();
+	let mut plan = ocr_wave_plan_with_doc(
+		doc,
+		(
+			"Verify item goal judge error propagation.",
+			"Process judge-err-1.",
+		),
+		"Hold Conductor until judge-err-1 settles.",
+		"Goal judge check finished.",
+		"judge-err-wave",
+		json!([{"item_id": "judge-err-1", "instruction": "Read page judge-err-1."}]),
+		vec![call(
+			"work_return",
+			json!({"content": "Collected judge-err-1."}),
+		)],
+	);
+	plan.item_seats.insert(
+		("judge-err-1".into(), "reader".into()),
+		VecDeque::from([
+			call(
+				"ask",
+				json!({"thread": "review", "to": "reviewer", "content": "Verify judge-err-1."}),
+			),
+			call("pass", json!({"content": "Reviewed judge-err-1."})),
+		]),
+	);
+	plan.item_seats.insert(
+		("judge-err-1".into(), "reviewer".into()),
+		VecDeque::from([
+			call(
+				"human_request",
+				json!({"kind": "QUESTION", "prompt": "Ready for judge-err-1 judgment?"}),
+			),
+			call("work_return", json!({"content": "judge-err-1 approved."})),
+		]),
+	);
+	let judge_replies = match case {
+		JudgeOutcomeCase::ProviderThrottle => {
+			vec![http_failure(429, Some(30)), http_failure(429, Some(30))]
+		}
+		JudgeOutcomeCase::ProviderRejected503 => {
+			vec![http_failure(503, None), http_failure(503, None)]
+		}
+		JudgeOutcomeCase::InvalidJsonTwice => {
+			vec![say("not valid json"), say("still not valid json")]
+		}
+	};
+	plan.item_judges
+		.insert("judge-err-1".into(), VecDeque::from(judge_replies));
+
+	let shared = Arc::new(Mutex::new(plan));
+	let scenario = Box::pin(Scenario::open(&fixture, false, Vec::new())).await;
+	install_router(&scenario, shared.clone());
+
+	Box::pin(tick_until_pred(
+		&scenario,
+		"reviewer pauses before work_return",
+		200,
+		|| async {
+			pending_human_request_matching(&scenario, "Ready for judge-err-1 judgment?")
+				.await
+				.is_some()
+		},
+	))
+	.await;
+
+	// Temporarily revoke the reviewer Run so the initial `pass` parks the item in
+	// Judgment Hold with zero judge provider calls and `judge_until == None`.
+	let card = scenario.card().await;
+	let reviewer_task: Uuid = serde_json::from_value(
+		item_record(&card, PAGES_QUEUE, "judge-err-1")["participants"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|p| p["id"] == "reviewer")
+			.unwrap()["task_id"]
+			.clone(),
+	)
+	.unwrap();
+	let reviewer_run = scenario
+		.runtime
+		.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| run.task_id == reviewer_task)
+		.expect("reviewer run")
+		.id;
+	let revoke_sql = Query::insert()
+		.into_table(Alias::new("egress_run_revocations"))
+		.columns(["run_id", "tenant", "revoked_at", "reason"].map(Alias::new))
+		.values_panic([
+			Expr::value(reviewer_run),
+			Expr::value("acme"),
+			Expr::value(Utc::now()),
+			Expr::value("hold_before_judge_test"),
+		])
+		.to_string(PostgresQueryBuilder);
+	query(&revoke_sql)
+		.execute(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+
+	let ready_req = pending_human_request_matching(&scenario, "Ready for judge-err-1 judgment?")
+		.await
+		.unwrap();
+	answer_human(&scenario, ready_req, "Proceed").await;
+
+	let held_card = Box::pin(tick_until_card(
+		&scenario,
+		"judge-err-1 parked in Judgment Hold",
+		200,
+		|c| item_record(c, PAGES_QUEUE, "judge-err-1")["wait_reason"] == "Judgment Hold",
+	))
+	.await;
+	assert_eq!(
+		shared
+			.lock()
+			.unwrap()
+			.item_judge_calls
+			.get("judge-err-1")
+			.copied()
+			.unwrap_or(0),
+		0,
+		"revoked source must hold before calling the Goal judge provider"
+	);
+	let prior_holds = item_record(&held_card, PAGES_QUEUE, "judge-err-1")["history"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter(|e| e["operation"] == "judgment_hold")
+		.count();
+	assert_eq!(prior_holds, 1, "{held_card}");
+
+	// Restore read authority and exercise `settle_ready_items` directly.
+	let unrevoke_sql = Query::delete()
+		.from_table(Alias::new("egress_run_revocations"))
+		.and_where(Expr::col("run_id").eq(Expr::value(reviewer_run)))
+		.to_string(PostgresQueryBuilder);
+	query(&unrevoke_sql)
+		.execute(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+
+	let err = Box::pin(work_queue_settle_ready_items(
+		&scenario.runtime,
+		&aidash_application::tenancy::TenancyScope::tenant("acme").unwrap(),
+		scenario.thread,
+		false,
+	))
+	.await
+	.expect_err("Goal judge failure must surface");
+
+	let calls_sql = Query::select()
+		.column(Alias::new("id"))
+		.from(Alias::new("model_calls"))
+		.and_where(Expr::col("run_id").eq(Expr::value(scenario.run)))
+		.and_where(Expr::col("purpose").eq(Expr::value("goal_judge")))
+		.and_where(Expr::col("ended_at").is_not_null())
+		.to_string(PostgresQueryBuilder);
+	let judge_model_calls: Vec<Uuid> = query_scalar(&calls_sql)
+		.scalar_all(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+	assert_eq!(
+		judge_model_calls.len(),
+		1,
+		"expected a single logical goal_judge model_calls row"
+	);
+	let attempts_sql = Query::select()
+		.column(Alias::new("attempt_id"))
+		.from(Alias::new("inference_usage"))
+		.and_where(Expr::col("model_call_id").eq(Expr::value(judge_model_calls[0])))
+		.to_string(PostgresQueryBuilder);
+	let judge_attempts: Vec<Uuid> = query_scalar(&attempts_sql)
+		.scalar_all(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+	let provider_calls = shared
+		.lock()
+		.unwrap()
+		.item_judge_calls
+		.get("judge-err-1")
+		.copied()
+		.unwrap_or(0);
+
+	let after_card = scenario.card().await;
+	let after_holds = item_record(&after_card, PAGES_QUEUE, "judge-err-1")["history"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter(|e| e["operation"] == "judgment_hold")
+		.count();
+	assert_eq!(
+		after_holds, prior_holds,
+		"provider or JSON failures must not emit a spurious Judgment Hold: {after_card}"
+	);
+
+	match case {
+		JudgeOutcomeCase::ProviderThrottle => {
+			assert!(
+				matches!(err, aidash_server::Error::ProviderThrottle(_)),
+				"expected ProviderThrottle, got {err:?}"
+			);
+			assert_eq!(
+				provider_calls, 1,
+				"must not run index=1 retry on ProviderThrottle"
+			);
+			assert_eq!(
+				judge_attempts.len(),
+				1,
+				"must record only 1 attempt row on ProviderThrottle"
+			);
+		}
+		JudgeOutcomeCase::ProviderRejected503 => {
+			assert!(
+				matches!(
+					err,
+					aidash_server::Error::ProviderRejected { status: 503, .. }
+				),
+				"expected ProviderRejected(503), got {err:?}"
+			);
+			assert_eq!(provider_calls, 1, "must not run index=1 retry on 503");
+			assert_eq!(
+				judge_attempts.len(),
+				1,
+				"must record only 1 attempt row on 503"
+			);
+		}
+		JudgeOutcomeCase::InvalidJsonTwice => {
+			assert!(
+				matches!(
+					err,
+					aidash_server::Error::Invalid(ref msg)
+						if msg == "The Goal judge returned invalid JSON after retry."
+				),
+				"expected invalid JSON after retry, got {err:?}"
+			);
+			assert_eq!(provider_calls, 2, "must retry invalid JSON once");
+			assert_eq!(
+				judge_attempts.len(),
+				2,
+				"must record 2 attempt rows across JSON parse retry"
+			);
+		}
+	}
+}
+
+#[path = "work_queue_delivery.rs"]
+mod work_queue_delivery;

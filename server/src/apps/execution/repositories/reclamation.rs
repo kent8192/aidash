@@ -193,7 +193,8 @@ let ids: Vec<Uuid> = {
 
 /// Every table whose rows keep a Tenant blob by its `digest`. A blob none of
 /// them names is collected.
-pub(crate) const BLOB_OWNERS: [&str; 10] = [
+pub(crate) const BLOB_OWNERS: [&str; 11] = [
+	"execution_layer_captures",
 	"execution_layer_checkpoints",
 	"execution_space_base_versions",
 	"execution_space_base_blobs",

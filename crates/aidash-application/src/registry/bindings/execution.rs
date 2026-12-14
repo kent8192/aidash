@@ -255,6 +255,17 @@ fn agent_specification(
 	{
 		spec.description = description.into();
 	}
+	// A Drive search accepts scope=drive. A read instead selects the file
+	// directly. Describe this after any agent-specific wording is applied.
+	if binding.identity.id == "aidash.file_read"
+		&& binding.definition.config["transport"].is_null()
+		&& spec.parameters.pointer("/properties/drive").is_some()
+		&& spec.parameters.pointer("/properties/scope").is_some()
+	{
+		spec.description.push_str(
+			" For a Drive read, set drive and use scope = null. Only file_search uses scope = drive.",
+		);
+	}
 	aidash_domain::tool::contract::describe_scratch_paths(&binding.identity, &mut spec);
 	spec
 }

@@ -157,6 +157,10 @@ pub(crate) struct DetailView {
 	/// Saved versions of its Router and Watcher with their authors, newest
 	/// first (#1011).
 	pub script_versions: Vec<Version>,
+	/// Pending events currently waiting in this Duty's durable intake (#1656).
+	pub waiting_count: u64,
+	/// When the oldest currently pending event was received, if any (#1656).
+	pub oldest_waiting_at: Option<DateTime<Utc>>,
 	pub may_edit: bool,
 	pub may_administer: bool,
 }
@@ -174,9 +178,17 @@ impl DetailView {
 			newer_agent_version: detail.newer_agent_version,
 			template_update,
 			script_versions,
+			waiting_count: 0,
+			oldest_waiting_at: None,
 			may_edit: detail.may_edit,
 			may_administer: detail.may_administer,
 		}
+	}
+
+	pub fn with_waiting(mut self, (count, oldest): (u64, Option<DateTime<Utc>>)) -> Self {
+		self.waiting_count = count;
+		self.oldest_waiting_at = oldest;
+		self
 	}
 }
 
@@ -234,6 +246,14 @@ pub(crate) struct DutyListQuery {
 	pub scope: ListScope,
 }
 
+/// Optional sequence cursor for paging older Duty events (#1656).
+#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DutyEventsQuery {
+	#[serde(default)]
+	pub before_seq: Option<i64>,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SuccessorInput {
@@ -261,6 +281,23 @@ pub(crate) struct NodeEventInput {
 	/// The event, JSON of at most 256 KiB, which the Duty reads as data.
 	#[serde(default)]
 	pub payload: serde_json::Value,
+	/// The Duty Task chain the sending Run belongs to (#1656 decision 9). Only
+	/// a sender of the receiving Tenant names one; another Tenant's is ignored.
+	#[serde(default)]
+	pub cause: Option<NodeEventCause>,
+}
+
+/// Where a `duty_notify` event came from in a chain of Duty Tasks, so the
+/// receiver applies the loop guard: no events from a Duty's own Tasks unless
+/// its trigger opts in, and none past depth 8 (#1656 decision 9).
+#[derive(Debug, Clone, serde::Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NodeEventCause {
+	#[serde(default)]
+	pub cause_task_id: Option<Uuid>,
+	#[serde(default)]
+	pub cause_duty_id: Option<Uuid>,
+	pub chain_depth: i32,
 }
 
 /// What a webhook request did (#1011).

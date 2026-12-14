@@ -30428,6 +30428,17 @@
                 "format": "uuid",
                 "type": ["string", "null"]
               },
+              "held_work_notices": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "held_work_revision": {
+                "description": "A new delivery or movement of held work starts a new notice count.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
               "home_poll": {
                 "$ref": "#/components/schemas/HomePollBackoff"
               },
@@ -35401,6 +35412,17 @@
                 "description": "The single Entry Point Task whose return may wake this Conductor.",
                 "format": "uuid",
                 "type": ["string", "null"]
+              },
+              "held_work_notices": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "held_work_revision": {
+                "description": "A new delivery or movement of held work starts a new notice count.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
               },
               "home_poll": {
                 "$ref": "#/components/schemas/HomePollBackoff"
@@ -50520,6 +50542,17 @@
                 "format": "uuid",
                 "type": ["string", "null"]
               },
+              "held_work_notices": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "held_work_revision": {
+                "description": "A new delivery or movement of held work starts a new notice count.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
               "home_poll": {
                 "$ref": "#/components/schemas/HomePollBackoff"
               },
@@ -55379,6 +55412,17 @@
                 "format": "uuid",
                 "type": ["string", "null"]
               },
+              "held_work_notices": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "held_work_revision": {
+                "description": "A new delivery or movement of held work starts a new notice count.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
               "home_poll": {
                 "$ref": "#/components/schemas/HomePollBackoff"
               },
@@ -57637,10 +57681,34 @@
               },
               "script": {
                 "$ref": "#/components/schemas/Script"
+              },
+              "while_busy": {
+                "$ref": "#/components/schemas/WhileBusy",
+                "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
               }
             },
-            "required": ["script", "every_seconds"],
+            "required": ["script", "every_seconds", "while_busy"],
             "type": "object"
+          },
+          "WhileBusy": {
+            "description": "What a Duty does when an event arrives while a Run of the Duty is already\nopen (#1656).",
+            "oneOf": [
+              {
+                "description": "Skip the event immediately when it reaches decision (existing behavior).",
+                "enum": ["skip"],
+                "type": "string"
+              },
+              {
+                "description": "Keep the event pending until the Duty is free.",
+                "enum": ["all"],
+                "type": "string"
+              },
+              {
+                "description": "Only for `topic` triggers: coalesce pending events with the same key.",
+                "enum": ["latest_per_key"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -58119,10 +58187,34 @@
               },
               "script": {
                 "$ref": "#/components/schemas/Script"
+              },
+              "while_busy": {
+                "$ref": "#/components/schemas/WhileBusy",
+                "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
               }
             },
-            "required": ["script", "every_seconds"],
+            "required": ["script", "every_seconds", "while_busy"],
             "type": "object"
+          },
+          "WhileBusy": {
+            "description": "What a Duty does when an event arrives while a Run of the Duty is already\nopen (#1656).",
+            "oneOf": [
+              {
+                "description": "Skip the event immediately when it reaches decision (existing behavior).",
+                "enum": ["skip"],
+                "type": "string"
+              },
+              {
+                "description": "Keep the event pending until the Duty is free.",
+                "enum": ["all"],
+                "type": "string"
+              },
+              {
+                "description": "Only for `topic` triggers: coalesce pending events with the same key.",
+                "enum": ["latest_per_key"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -58598,10 +58690,34 @@
               },
               "script": {
                 "$ref": "#/components/schemas/Script"
+              },
+              "while_busy": {
+                "$ref": "#/components/schemas/WhileBusy",
+                "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
               }
             },
-            "required": ["script", "every_seconds"],
+            "required": ["script", "every_seconds", "while_busy"],
             "type": "object"
+          },
+          "WhileBusy": {
+            "description": "What a Duty does when an event arrives while a Run of the Duty is already\nopen (#1656).",
+            "oneOf": [
+              {
+                "description": "Skip the event immediately when it reaches decision (existing behavior).",
+                "enum": ["skip"],
+                "type": "string"
+              },
+              {
+                "description": "Keep the event pending until the Duty is free.",
+                "enum": ["all"],
+                "type": "string"
+              },
+              {
+                "description": "Only for `topic` triggers: coalesce pending events with the same key.",
+                "enum": ["latest_per_key"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -58791,6 +58907,11 @@
                 "description": "A newer version of its Agent the Requester could move it to.",
                 "type": ["string", "null"]
               },
+              "oldest_waiting_at": {
+                "description": "When the oldest currently pending event was received, if any (#1656).",
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
               "script_versions": {
                 "description": "Saved versions of its Router and Watcher with their authors, newest\nfirst (#1011).",
                 "items": {
@@ -58815,6 +58936,12 @@
                   "$ref": "#/components/schemas/Tick"
                 },
                 "type": "array"
+              },
+              "waiting_count": {
+                "description": "Pending events currently waiting in this Duty's durable intake (#1656).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
               }
             },
             "required": [
@@ -58823,6 +58950,8 @@
               "newer_agent_version",
               "template_update",
               "script_versions",
+              "waiting_count",
+              "oldest_waiting_at",
               "may_edit",
               "may_administer"
             ],
@@ -59387,10 +59516,34 @@
               },
               "script": {
                 "$ref": "#/components/schemas/Script"
+              },
+              "while_busy": {
+                "$ref": "#/components/schemas/WhileBusy",
+                "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
               }
             },
-            "required": ["script", "every_seconds"],
+            "required": ["script", "every_seconds", "while_busy"],
             "type": "object"
+          },
+          "WhileBusy": {
+            "description": "What a Duty does when an event arrives while a Run of the Duty is already\nopen (#1656).",
+            "oneOf": [
+              {
+                "description": "Skip the event immediately when it reaches decision (existing behavior).",
+                "enum": ["skip"],
+                "type": "string"
+              },
+              {
+                "description": "Keep the event pending until the Duty is free.",
+                "enum": ["all"],
+                "type": "string"
+              },
+              {
+                "description": "Only for `topic` triggers: coalesce pending events with the same key.",
+                "enum": ["latest_per_key"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -59866,10 +60019,34 @@
               },
               "script": {
                 "$ref": "#/components/schemas/Script"
+              },
+              "while_busy": {
+                "$ref": "#/components/schemas/WhileBusy",
+                "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
               }
             },
-            "required": ["script", "every_seconds"],
+            "required": ["script", "every_seconds", "while_busy"],
             "type": "object"
+          },
+          "WhileBusy": {
+            "description": "What a Duty does when an event arrives while a Run of the Duty is already\nopen (#1656).",
+            "oneOf": [
+              {
+                "description": "Skip the event immediately when it reaches decision (existing behavior).",
+                "enum": ["skip"],
+                "type": "string"
+              },
+              {
+                "description": "Keep the event pending until the Duty is free.",
+                "enum": ["all"],
+                "type": "string"
+              },
+              {
+                "description": "Only for `topic` triggers: coalesce pending events with the same key.",
+                "enum": ["latest_per_key"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -60345,10 +60522,34 @@
               },
               "script": {
                 "$ref": "#/components/schemas/Script"
+              },
+              "while_busy": {
+                "$ref": "#/components/schemas/WhileBusy",
+                "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
               }
             },
-            "required": ["script", "every_seconds"],
+            "required": ["script", "every_seconds", "while_busy"],
             "type": "object"
+          },
+          "WhileBusy": {
+            "description": "What a Duty does when an event arrives while a Run of the Duty is already\nopen (#1656).",
+            "oneOf": [
+              {
+                "description": "Skip the event immediately when it reaches decision (existing behavior).",
+                "enum": ["skip"],
+                "type": "string"
+              },
+              {
+                "description": "Keep the event pending until the Duty is free.",
+                "enum": ["all"],
+                "type": "string"
+              },
+              {
+                "description": "Only for `topic` triggers: coalesce pending events with the same key.",
+                "enum": ["latest_per_key"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -60824,10 +61025,34 @@
               },
               "script": {
                 "$ref": "#/components/schemas/Script"
+              },
+              "while_busy": {
+                "$ref": "#/components/schemas/WhileBusy",
+                "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
               }
             },
-            "required": ["script", "every_seconds"],
+            "required": ["script", "every_seconds", "while_busy"],
             "type": "object"
+          },
+          "WhileBusy": {
+            "description": "What a Duty does when an event arrives while a Run of the Duty is already\nopen (#1656).",
+            "oneOf": [
+              {
+                "description": "Skip the event immediately when it reaches decision (existing behavior).",
+                "enum": ["skip"],
+                "type": "string"
+              },
+              {
+                "description": "Keep the event pending until the Duty is free.",
+                "enum": ["all"],
+                "type": "string"
+              },
+              {
+                "description": "Only for `topic` triggers: coalesce pending events with the same key.",
+                "enum": ["latest_per_key"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -61303,10 +61528,34 @@
               },
               "script": {
                 "$ref": "#/components/schemas/Script"
+              },
+              "while_busy": {
+                "$ref": "#/components/schemas/WhileBusy",
+                "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
               }
             },
-            "required": ["script", "every_seconds"],
+            "required": ["script", "every_seconds", "while_busy"],
             "type": "object"
+          },
+          "WhileBusy": {
+            "description": "What a Duty does when an event arrives while a Run of the Duty is already\nopen (#1656).",
+            "oneOf": [
+              {
+                "description": "Skip the event immediately when it reaches decision (existing behavior).",
+                "enum": ["skip"],
+                "type": "string"
+              },
+              {
+                "description": "Keep the event pending until the Duty is free.",
+                "enum": ["all"],
+                "type": "string"
+              },
+              {
+                "description": "Only for `topic` triggers: coalesce pending events with the same key.",
+                "enum": ["latest_per_key"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -62065,6 +62314,9 @@
           "TriggerView": {
             "description": "A Duty Trigger as its Duty's page shows it.",
             "properties": {
+              "allow_own_events": {
+                "type": "boolean"
+              },
               "created_at": {
                 "format": "date-time",
                 "type": "string"
@@ -62091,11 +62343,16 @@
               "url": {
                 "description": "Where a webhook trigger receives events.",
                 "type": ["string", "null"]
+              },
+              "while_busy": {
+                "$ref": "#/components/schemas/WhileBusy"
               }
             },
             "required": [
               "id",
               "duty_id",
+              "while_busy",
+              "allow_own_events",
               "created_at",
               "created_by",
               "url",
@@ -62103,6 +62360,26 @@
               "node_id"
             ],
             "type": "object"
+          },
+          "WhileBusy": {
+            "description": "What a Duty does when an event arrives while a Run of the Duty is already\nopen (#1656).",
+            "oneOf": [
+              {
+                "description": "Skip the event immediately when it reaches decision (existing behavior).",
+                "enum": ["skip"],
+                "type": "string"
+              },
+              {
+                "description": "Keep the event pending until the Duty is free.",
+                "enum": ["all"],
+                "type": "string"
+              },
+              {
+                "description": "Only for `topic` triggers: coalesce pending events with the same key.",
+                "enum": ["latest_per_key"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -62128,6 +62405,9 @@
           "TriggerView": {
             "description": "A Duty Trigger as its Duty's page shows it.",
             "properties": {
+              "allow_own_events": {
+                "type": "boolean"
+              },
               "created_at": {
                 "format": "date-time",
                 "type": "string"
@@ -62154,11 +62434,16 @@
               "url": {
                 "description": "Where a webhook trigger receives events.",
                 "type": ["string", "null"]
+              },
+              "while_busy": {
+                "$ref": "#/components/schemas/WhileBusy"
               }
             },
             "required": [
               "id",
               "duty_id",
+              "while_busy",
+              "allow_own_events",
               "created_at",
               "created_by",
               "url",
@@ -62166,6 +62451,26 @@
               "node_id"
             ],
             "type": "object"
+          },
+          "WhileBusy": {
+            "description": "What a Duty does when an event arrives while a Run of the Duty is already\nopen (#1656).",
+            "oneOf": [
+              {
+                "description": "Skip the event immediately when it reaches decision (existing behavior).",
+                "enum": ["skip"],
+                "type": "string"
+              },
+              {
+                "description": "Keep the event pending until the Duty is free.",
+                "enum": ["all"],
+                "type": "string"
+              },
+              {
+                "description": "Only for `topic` triggers: coalesce pending events with the same key.",
+                "enum": ["latest_per_key"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -62216,6 +62521,9 @@
           "TriggerView": {
             "description": "A Duty Trigger as its Duty's page shows it.",
             "properties": {
+              "allow_own_events": {
+                "type": "boolean"
+              },
               "created_at": {
                 "format": "date-time",
                 "type": "string"
@@ -62242,11 +62550,16 @@
               "url": {
                 "description": "Where a webhook trigger receives events.",
                 "type": ["string", "null"]
+              },
+              "while_busy": {
+                "$ref": "#/components/schemas/WhileBusy"
               }
             },
             "required": [
               "id",
               "duty_id",
+              "while_busy",
+              "allow_own_events",
               "created_at",
               "created_by",
               "url",
@@ -62254,6 +62567,26 @@
               "node_id"
             ],
             "type": "object"
+          },
+          "WhileBusy": {
+            "description": "What a Duty does when an event arrives while a Run of the Duty is already\nopen (#1656).",
+            "oneOf": [
+              {
+                "description": "Skip the event immediately when it reaches decision (existing behavior).",
+                "enum": ["skip"],
+                "type": "string"
+              },
+              {
+                "description": "Keep the event pending until the Duty is free.",
+                "enum": ["all"],
+                "type": "string"
+              },
+              {
+                "description": "Only for `topic` triggers: coalesce pending events with the same key.",
+                "enum": ["latest_per_key"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -62269,31 +62602,65 @@
     "method": "GET",
     "name": "duty-events",
     "path": "/api/duties/{id}/events",
-    "query_parameters": [],
+    "query_parameters": ["before_seq"],
     "responses": {
       "200": {
         "definitions": {
           "DutyEvent": {
             "description": "One event a Duty received.",
             "properties": {
+              "attempts": {
+                "format": "int32",
+                "type": "integer"
+              },
+              "cause_duty_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "cause_task_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "chain_depth": {
+                "format": "int32",
+                "type": "integer"
+              },
               "duty_id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "event_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "event_key": {
+                "type": ["string", "null"]
               },
               "id": {
                 "format": "uuid",
                 "type": "string"
               },
+              "next_retry_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
               "outcome": {
                 "$ref": "#/components/schemas/EventOutcome"
               },
               "payload": {},
+              "payload_visible": {
+                "type": "boolean"
+              },
               "reason": {
                 "type": ["string", "null"]
               },
               "received_at": {
                 "format": "date-time",
                 "type": "string"
+              },
+              "redelivered_from": {
+                "format": "uuid",
+                "type": ["string", "null"]
               },
               "router": {
                 "anyOf": [
@@ -62306,8 +62673,18 @@
                 ],
                 "description": "What the Duty's Router decided, once it has (#1011 D3)."
               },
+              "seq": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "source": {
+                "$ref": "#/components/schemas/EventSource"
+              },
               "task_id": {
                 "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "topic": {
                 "type": ["string", "null"]
               },
               "trigger_id": {
@@ -62319,8 +62696,14 @@
               "id",
               "duty_id",
               "trigger_id",
+              "seq",
+              "source",
+              "event_id",
+              "chain_depth",
+              "attempts",
               "received_at",
               "payload",
+              "payload_visible",
               "outcome",
               "reason",
               "task_id"
@@ -62330,6 +62713,21 @@
           "EventOutcome": {
             "description": "What became of one event.",
             "oneOf": [
+              {
+                "description": "Recorded in `duty_events` and waiting to be decided (#1656).",
+                "enum": ["pending"],
+                "type": "string"
+              },
+              {
+                "description": "Replaced by a newer event with the same key under `latest_per_key` (#1656).",
+                "enum": ["superseded"],
+                "type": "string"
+              },
+              {
+                "description": "Filtered out before starting a Task (#1656).",
+                "enum": ["filtered"],
+                "type": "string"
+              },
               {
                 "description": "It started a new Task of the Duty.",
                 "enum": ["started"],
@@ -62366,6 +62764,18 @@
                 "type": "string"
               }
             ]
+          },
+          "EventSource": {
+            "description": "How an event entered a Duty's durable intake (#1656).",
+            "enum": [
+              "webhook",
+              "duty_completed",
+              "node_event",
+              "watcher",
+              "topic",
+              "delayed"
+            ],
+            "type": "string"
           },
           "RouterAction": {
             "description": "What a Router decided about one event.",
@@ -62472,6 +62882,21 @@
           "EventOutcome": {
             "description": "What became of one event.",
             "oneOf": [
+              {
+                "description": "Recorded in `duty_events` and waiting to be decided (#1656).",
+                "enum": ["pending"],
+                "type": "string"
+              },
+              {
+                "description": "Replaced by a newer event with the same key under `latest_per_key` (#1656).",
+                "enum": ["superseded"],
+                "type": "string"
+              },
+              {
+                "description": "Filtered out before starting a Task (#1656).",
+                "enum": ["filtered"],
+                "type": "string"
+              },
               {
                 "description": "It started a new Task of the Duty.",
                 "enum": ["started"],
@@ -63644,6 +64069,21 @@
             "description": "What became of one event.",
             "oneOf": [
               {
+                "description": "Recorded in `duty_events` and waiting to be decided (#1656).",
+                "enum": ["pending"],
+                "type": "string"
+              },
+              {
+                "description": "Replaced by a newer event with the same key under `latest_per_key` (#1656).",
+                "enum": ["superseded"],
+                "type": "string"
+              },
+              {
+                "description": "Filtered out before starting a Task (#1656).",
+                "enum": ["filtered"],
+                "type": "string"
+              },
+              {
                 "description": "It started a new Task of the Duty.",
                 "enum": ["started"],
                 "type": "string"
@@ -63898,10 +64338,34 @@
               },
               "script": {
                 "$ref": "#/components/schemas/Script"
+              },
+              "while_busy": {
+                "$ref": "#/components/schemas/WhileBusy",
+                "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
               }
             },
-            "required": ["script", "every_seconds"],
+            "required": ["script", "every_seconds", "while_busy"],
             "type": "object"
+          },
+          "WhileBusy": {
+            "description": "What a Duty does when an event arrives while a Run of the Duty is already\nopen (#1656).",
+            "oneOf": [
+              {
+                "description": "Skip the event immediately when it reaches decision (existing behavior).",
+                "enum": ["skip"],
+                "type": "string"
+              },
+              {
+                "description": "Keep the event pending until the Duty is free.",
+                "enum": ["all"],
+                "type": "string"
+              },
+              {
+                "description": "Only for `topic` triggers: coalesce pending events with the same key.",
+                "enum": ["latest_per_key"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -64392,10 +64856,34 @@
               },
               "script": {
                 "$ref": "#/components/schemas/Script"
+              },
+              "while_busy": {
+                "$ref": "#/components/schemas/WhileBusy",
+                "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
               }
             },
-            "required": ["script", "every_seconds"],
+            "required": ["script", "every_seconds", "while_busy"],
             "type": "object"
+          },
+          "WhileBusy": {
+            "description": "What a Duty does when an event arrives while a Run of the Duty is already\nopen (#1656).",
+            "oneOf": [
+              {
+                "description": "Skip the event immediately when it reaches decision (existing behavior).",
+                "enum": ["skip"],
+                "type": "string"
+              },
+              {
+                "description": "Keep the event pending until the Duty is free.",
+                "enum": ["all"],
+                "type": "string"
+              },
+              {
+                "description": "Only for `topic` triggers: coalesce pending events with the same key.",
+                "enum": ["latest_per_key"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -64978,10 +65466,34 @@
               },
               "script": {
                 "$ref": "#/components/schemas/Script"
+              },
+              "while_busy": {
+                "$ref": "#/components/schemas/WhileBusy",
+                "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
               }
             },
-            "required": ["script", "every_seconds"],
+            "required": ["script", "every_seconds", "while_busy"],
             "type": "object"
+          },
+          "WhileBusy": {
+            "description": "What a Duty does when an event arrives while a Run of the Duty is already\nopen (#1656).",
+            "oneOf": [
+              {
+                "description": "Skip the event immediately when it reaches decision (existing behavior).",
+                "enum": ["skip"],
+                "type": "string"
+              },
+              {
+                "description": "Keep the event pending until the Duty is free.",
+                "enum": ["all"],
+                "type": "string"
+              },
+              {
+                "description": "Only for `topic` triggers: coalesce pending events with the same key.",
+                "enum": ["latest_per_key"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -65499,10 +66011,34 @@
               },
               "script": {
                 "$ref": "#/components/schemas/Script"
+              },
+              "while_busy": {
+                "$ref": "#/components/schemas/WhileBusy",
+                "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
               }
             },
-            "required": ["script", "every_seconds"],
+            "required": ["script", "every_seconds", "while_busy"],
             "type": "object"
+          },
+          "WhileBusy": {
+            "description": "What a Duty does when an event arrives while a Run of the Duty is already\nopen (#1656).",
+            "oneOf": [
+              {
+                "description": "Skip the event immediately when it reaches decision (existing behavior).",
+                "enum": ["skip"],
+                "type": "string"
+              },
+              {
+                "description": "Keep the event pending until the Duty is free.",
+                "enum": ["all"],
+                "type": "string"
+              },
+              {
+                "description": "Only for `topic` triggers: coalesce pending events with the same key.",
+                "enum": ["latest_per_key"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -68825,6 +69361,24 @@
     "responses": {
       "200": {
         "definitions": {
+          "AcceptanceRequirement": {
+            "additionalProperties": false,
+            "properties": {
+              "recipients": {
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1,
+                "type": "array"
+              },
+              "require_evidence": {
+                "default": false,
+                "type": "boolean"
+              }
+            },
+            "required": ["recipients", "require_evidence"],
+            "type": "object"
+          },
           "AcpItemMetadata": {
             "description": "ACP-specific provenance retained in the aggregated Work Queue manifest (#1321's ACP delegation ADR + ADR 0193).",
             "properties": {
@@ -68933,6 +69487,52 @@
               }
             ]
           },
+          "DecisionState": {
+            "enum": ["undecided", "on_hold", "accepted", "rejected"],
+            "type": "string"
+          },
+          "DeliveryReason": {
+            "enum": [
+              "unconfirmed_reply",
+              "access",
+              "missing_output",
+              "mismatch",
+              "human_review",
+              "other"
+            ],
+            "type": "string"
+          },
+          "DeliveryView": {
+            "description": "Safe to use for Graph View after checking the viewer's current access.\nThe reference, operation keys, raw request addresses and free text stay private.",
+            "properties": {
+              "evidence": {
+                "$ref": "#/components/schemas/EvidenceStatus"
+              },
+              "reason": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DeliveryReason"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "recipient": {
+                "type": "string"
+              },
+              "state": {
+                "$ref": "#/components/schemas/DecisionState"
+              },
+              "version": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": ["recipient", "state", "version", "evidence"],
+            "type": "object"
+          },
           "Departure": {
             "additionalProperties": false,
             "description": "One place where the Task Plan departs from a Playbook.",
@@ -68986,6 +69586,10 @@
             },
             "required": ["id", "version"],
             "type": "object"
+          },
+          "EvidenceStatus": {
+            "enum": ["verified", "absent", "unverifiable"],
+            "type": "string"
           },
           "FileDigest": {
             "properties": {
@@ -69075,6 +69679,17 @@
           "LoadBalancing": {
             "additionalProperties": false,
             "properties": {
+              "acceptance": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/AcceptanceRequirement"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "A downstream Goal condition evaluated after judgment and Fold."
+              },
               "completion_criteria": {
                 "description": "What done means for an item of this queue; an item's own\n`completion_criteria` overrides it (#1403).",
                 "maxLength": 500,
@@ -69145,6 +69760,12 @@
               "child_task_id": {
                 "format": "uuid",
                 "type": ["string", "null"]
+              },
+              "deliveries": {
+                "items": {
+                  "$ref": "#/components/schemas/DeliveryView"
+                },
+                "type": "array"
               },
               "error": {
                 "type": ["string", "null"]
@@ -69595,6 +70216,22 @@
                   }
                 ]
               },
+              "migration_mode": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TopologyMigrationMode"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "migrations": {
+                "items": {
+                  "$ref": "#/components/schemas/ThreadTopologyMigration"
+                },
+                "type": "array"
+              },
               "participants": {
                 "items": {
                   "$ref": "#/components/schemas/CardParticipantActivity"
@@ -69647,6 +70284,12 @@
                     "type": "null"
                   }
                 ]
+              },
+              "work_pieces": {
+                "items": {
+                  "$ref": "#/components/schemas/TopologyWorkPiece"
+                },
+                "type": "array"
               },
               "work_queues": {
                 "items": {
@@ -69733,6 +70376,93 @@
             "enum": ["awake", "asleep", "waiting_on_person", "failed"],
             "type": "string"
           },
+          "ThreadTopologyMigration": {
+            "properties": {
+              "from_revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "id": {
+                "type": "string"
+              },
+              "mappings": {
+                "default": [],
+                "items": {
+                  "$ref": "#/components/schemas/ThreadTopologyMigrationMapping"
+                },
+                "type": "array"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              },
+              "to_revision": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "id",
+              "reason",
+              "from_revision",
+              "to_revision",
+              "mappings",
+              "status"
+            ],
+            "type": "object"
+          },
+          "ThreadTopologyMigrationDestination": {
+            "properties": {
+              "holder": {
+                "type": "string"
+              },
+              "units": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["holder"],
+            "type": "object"
+          },
+          "ThreadTopologyMigrationMapping": {
+            "properties": {
+              "destinations": {
+                "default": [],
+                "items": {
+                  "$ref": "#/components/schemas/ThreadTopologyMigrationDestination"
+                },
+                "type": "array"
+              },
+              "overlap_reason": {
+                "type": ["string", "null"]
+              },
+              "retire_reason": {
+                "type": ["string", "null"]
+              },
+              "select_holder": {
+                "type": ["string", "null"]
+              },
+              "sources": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "units": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["sources", "destinations"],
+            "type": "object"
+          },
           "ThreadTopologyRevision": {
             "properties": {
               "document": {
@@ -69793,6 +70523,10 @@
               "why_entry_exit"
             ],
             "type": "object"
+          },
+          "TopologyMigrationMode": {
+            "enum": ["automatic", "approval_required", "fixed"],
+            "type": "string"
           },
           "TopologyParticipant": {
             "anyOf": [
@@ -69948,6 +70682,18 @@
               }
             },
             "required": ["id", "participants", "writers", "ask", "pass", "why"],
+            "type": "object"
+          },
+          "TopologyWorkPiece": {
+            "properties": {
+              "holder": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "holder"],
             "type": "object"
           },
           "Verdict": {
@@ -70147,6 +70893,24 @@
     "responses": {
       "200": {
         "definitions": {
+          "AcceptanceRequirement": {
+            "additionalProperties": false,
+            "properties": {
+              "recipients": {
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1,
+                "type": "array"
+              },
+              "require_evidence": {
+                "default": false,
+                "type": "boolean"
+              }
+            },
+            "required": ["recipients", "require_evidence"],
+            "type": "object"
+          },
           "AcpItemMetadata": {
             "description": "ACP-specific provenance retained in the aggregated Work Queue manifest (#1321's ACP delegation ADR + ADR 0193).",
             "properties": {
@@ -70255,6 +71019,52 @@
               }
             ]
           },
+          "DecisionState": {
+            "enum": ["undecided", "on_hold", "accepted", "rejected"],
+            "type": "string"
+          },
+          "DeliveryReason": {
+            "enum": [
+              "unconfirmed_reply",
+              "access",
+              "missing_output",
+              "mismatch",
+              "human_review",
+              "other"
+            ],
+            "type": "string"
+          },
+          "DeliveryView": {
+            "description": "Safe to use for Graph View after checking the viewer's current access.\nThe reference, operation keys, raw request addresses and free text stay private.",
+            "properties": {
+              "evidence": {
+                "$ref": "#/components/schemas/EvidenceStatus"
+              },
+              "reason": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DeliveryReason"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "recipient": {
+                "type": "string"
+              },
+              "state": {
+                "$ref": "#/components/schemas/DecisionState"
+              },
+              "version": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": ["recipient", "state", "version", "evidence"],
+            "type": "object"
+          },
           "Departure": {
             "additionalProperties": false,
             "description": "One place where the Task Plan departs from a Playbook.",
@@ -70308,6 +71118,10 @@
             },
             "required": ["id", "version"],
             "type": "object"
+          },
+          "EvidenceStatus": {
+            "enum": ["verified", "absent", "unverifiable"],
+            "type": "string"
           },
           "FileDigest": {
             "properties": {
@@ -70419,6 +71233,17 @@
           "LoadBalancing": {
             "additionalProperties": false,
             "properties": {
+              "acceptance": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/AcceptanceRequirement"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "A downstream Goal condition evaluated after judgment and Fold."
+              },
               "completion_criteria": {
                 "description": "What done means for an item of this queue; an item's own\n`completion_criteria` overrides it (#1403).",
                 "maxLength": 500,
@@ -70489,6 +71314,12 @@
               "child_task_id": {
                 "format": "uuid",
                 "type": ["string", "null"]
+              },
+              "deliveries": {
+                "items": {
+                  "$ref": "#/components/schemas/DeliveryView"
+                },
+                "type": "array"
               },
               "error": {
                 "type": ["string", "null"]
@@ -70981,6 +71812,22 @@
                   }
                 ]
               },
+              "migration_mode": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TopologyMigrationMode"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "migrations": {
+                "items": {
+                  "$ref": "#/components/schemas/ThreadTopologyMigration"
+                },
+                "type": "array"
+              },
               "participants": {
                 "items": {
                   "$ref": "#/components/schemas/CardParticipantActivity"
@@ -71033,6 +71880,12 @@
                     "type": "null"
                   }
                 ]
+              },
+              "work_pieces": {
+                "items": {
+                  "$ref": "#/components/schemas/TopologyWorkPiece"
+                },
+                "type": "array"
               },
               "work_queues": {
                 "items": {
@@ -71119,6 +71972,93 @@
             "enum": ["awake", "asleep", "waiting_on_person", "failed"],
             "type": "string"
           },
+          "ThreadTopologyMigration": {
+            "properties": {
+              "from_revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "id": {
+                "type": "string"
+              },
+              "mappings": {
+                "default": [],
+                "items": {
+                  "$ref": "#/components/schemas/ThreadTopologyMigrationMapping"
+                },
+                "type": "array"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              },
+              "to_revision": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "id",
+              "reason",
+              "from_revision",
+              "to_revision",
+              "mappings",
+              "status"
+            ],
+            "type": "object"
+          },
+          "ThreadTopologyMigrationDestination": {
+            "properties": {
+              "holder": {
+                "type": "string"
+              },
+              "units": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["holder"],
+            "type": "object"
+          },
+          "ThreadTopologyMigrationMapping": {
+            "properties": {
+              "destinations": {
+                "default": [],
+                "items": {
+                  "$ref": "#/components/schemas/ThreadTopologyMigrationDestination"
+                },
+                "type": "array"
+              },
+              "overlap_reason": {
+                "type": ["string", "null"]
+              },
+              "retire_reason": {
+                "type": ["string", "null"]
+              },
+              "select_holder": {
+                "type": ["string", "null"]
+              },
+              "sources": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "units": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["sources", "destinations"],
+            "type": "object"
+          },
           "ThreadTopologyRevision": {
             "properties": {
               "document": {
@@ -71179,6 +72119,10 @@
               "why_entry_exit"
             ],
             "type": "object"
+          },
+          "TopologyMigrationMode": {
+            "enum": ["automatic", "approval_required", "fixed"],
+            "type": "string"
           },
           "TopologyParticipant": {
             "anyOf": [
@@ -71334,6 +72278,18 @@
               }
             },
             "required": ["id", "participants", "writers", "ask", "pass", "why"],
+            "type": "object"
+          },
+          "TopologyWorkPiece": {
+            "properties": {
+              "holder": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "holder"],
             "type": "object"
           },
           "Verdict": {
@@ -72515,6 +73471,12 @@
         "definitions": {
           "LayerUsage": {
             "properties": {
+              "allocated_bytes": {
+                "description": "The full Space charge, including an outstanding growth reservation.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
               "discarded_at": {
                 "format": "date-time",
                 "type": ["string", "null"]
@@ -72532,6 +73494,20 @@
               "may_discard": {
                 "type": "boolean"
               },
+              "offloaded": {
+                "type": "boolean"
+              },
+              "readable_version": {
+                "type": ["boolean", "null"]
+              },
+              "storage_ceiling_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "storage_notice": {
+                "type": ["string", "null"]
+              },
               "task_id": {
                 "format": "uuid",
                 "type": "string"
@@ -72545,17 +73521,30 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": ["integer", "null"]
+              },
+              "volume_reason": {
+                "type": ["string", "null"]
+              },
+              "volume_status": {
+                "type": ["string", "null"]
               }
             },
             "required": [
               "layer_id",
               "task_id",
               "used_bytes",
+              "allocated_bytes",
+              "storage_ceiling_bytes",
+              "storage_notice",
+              "offloaded",
               "may_clear",
               "unsaved",
               "may_discard",
               "discarded_at",
-              "discarded_by"
+              "discarded_by",
+              "volume_status",
+              "volume_reason",
+              "readable_version"
             ],
             "type": "object"
           }
@@ -75138,5 +76127,576 @@
     },
     "source": "server/src/apps/workspaces/views/management.rs",
     "uuid_parameters": ["id"]
+  },
+  {
+    "json": true,
+    "method": "POST",
+    "name": "peer-topology-migration-apply",
+    "path": "/federation/v0.1/scoped/execution/topology-migrations/apply",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "TopologyMigrationParticipantPhase": {
+            "description": "Durable phase on a participating Node for one Topology Migration.",
+            "oneOf": [
+              {
+                "properties": {
+                  "phase": {
+                    "enum": ["prepared"],
+                    "type": "string"
+                  },
+                  "prepared_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  }
+                },
+                "required": ["phase", "prepared_at"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "phase": {
+                    "enum": ["refused"],
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "refused_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  }
+                },
+                "required": ["phase", "reason", "refused_at"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "applied_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "local_stop_preserved": {
+                    "type": "boolean"
+                  },
+                  "phase": {
+                    "enum": ["committed"],
+                    "type": "string"
+                  }
+                },
+                "required": ["phase", "applied_at", "local_stop_preserved"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "phase": {
+                    "enum": ["aborted"],
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "resumed_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  }
+                },
+                "required": ["phase", "reason", "resumed_at"],
+                "type": "object"
+              }
+            ]
+          },
+          "TopologyMigrationParticipantRecord": {
+            "description": "Durable participant-side record of a prepared or settled migration share.",
+            "properties": {
+              "coordinator": {
+                "type": "string"
+              },
+              "grant_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "migration_id": {
+                "type": "string"
+              },
+              "participant": {
+                "type": "string"
+              },
+              "paused_pieces": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array",
+                "uniqueItems": true
+              },
+              "phase": {
+                "$ref": "#/components/schemas/TopologyMigrationParticipantPhase"
+              },
+              "plan_digest": {
+                "type": "string"
+              },
+              "stop_tasks": {
+                "items": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "type": "array",
+                "uniqueItems": true
+              },
+              "task_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              }
+            },
+            "required": [
+              "migration_id",
+              "coordinator",
+              "participant",
+              "plan_digest",
+              "paused_pieces",
+              "stop_tasks",
+              "grant_id",
+              "phase"
+            ],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/TopologyMigrationParticipantRecord"
+        }
+      }
+    },
+    "source": "server/src/apps/identity/views/execution.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": true,
+    "method": "POST",
+    "name": "peer-topology-migration-outcome",
+    "path": "/federation/v0.1/scoped/execution/topology-migrations/outcome",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "TopologyMigrationOutcome": {
+            "description": "Coordinator decision returned to an authenticated participant on re-read.",
+            "oneOf": [
+              {
+                "properties": {
+                  "outcome": {
+                    "enum": ["pending"],
+                    "type": "string"
+                  }
+                },
+                "required": ["outcome"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "decided_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "outcome": {
+                    "enum": ["committed"],
+                    "type": "string"
+                  }
+                },
+                "required": ["outcome", "decided_at"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "decided_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "outcome": {
+                    "enum": ["aborted"],
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                },
+                "required": ["outcome", "reason", "decided_at"],
+                "type": "object"
+              }
+            ]
+          },
+          "TopologyMigrationRereadResponse": {
+            "additionalProperties": false,
+            "description": "Coordinator-to-participant re-read reply.",
+            "properties": {
+              "migration_id": {
+                "type": "string"
+              },
+              "outcome": {
+                "$ref": "#/components/schemas/TopologyMigrationOutcome"
+              },
+              "plan_digest": {
+                "type": "string"
+              }
+            },
+            "required": ["migration_id", "plan_digest", "outcome"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/TopologyMigrationRereadResponse"
+        }
+      }
+    },
+    "source": "server/src/apps/identity/views/execution.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": true,
+    "method": "POST",
+    "name": "peer-topology-migration-prepare",
+    "path": "/federation/v0.1/scoped/execution/topology-migrations/prepare",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "TopologyMigrationNodeReadiness": {
+            "description": "Readiness reported by an affected Node during preparation.",
+            "oneOf": [
+              {
+                "properties": {
+                  "status": {
+                    "enum": ["pending"],
+                    "type": "string"
+                  }
+                },
+                "required": ["status"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "prepared_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "prepared_digest": {
+                    "type": "string"
+                  },
+                  "status": {
+                    "enum": ["ready"],
+                    "type": "string"
+                  }
+                },
+                "required": ["status", "prepared_digest", "prepared_at"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "reason": {
+                    "type": "string"
+                  },
+                  "refused_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "status": {
+                    "enum": ["refused"],
+                    "type": "string"
+                  }
+                },
+                "required": ["status", "reason", "refused_at"],
+                "type": "object"
+              }
+            ]
+          },
+          "TopologyMigrationPrepareResponse": {
+            "additionalProperties": false,
+            "description": "Participant-to-coordinator readiness reply.",
+            "properties": {
+              "migration_id": {
+                "type": "string"
+              },
+              "participant": {
+                "type": "string"
+              },
+              "plan_digest": {
+                "type": "string"
+              },
+              "readiness": {
+                "$ref": "#/components/schemas/TopologyMigrationNodeReadiness"
+              }
+            },
+            "required": [
+              "migration_id",
+              "participant",
+              "plan_digest",
+              "readiness"
+            ],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/TopologyMigrationPrepareResponse"
+        }
+      }
+    },
+    "source": "server/src/apps/identity/views/execution.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "POST",
+    "name": "duty-event-redeliver",
+    "path": "/api/duties/{id}/events/{event}/redeliver",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "DutyEvent": {
+            "description": "One event a Duty received.",
+            "properties": {
+              "attempts": {
+                "format": "int32",
+                "type": "integer"
+              },
+              "cause_duty_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "cause_task_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "chain_depth": {
+                "format": "int32",
+                "type": "integer"
+              },
+              "duty_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "event_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "event_key": {
+                "type": ["string", "null"]
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "next_retry_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "outcome": {
+                "$ref": "#/components/schemas/EventOutcome"
+              },
+              "payload": {},
+              "payload_visible": {
+                "type": "boolean"
+              },
+              "reason": {
+                "type": ["string", "null"]
+              },
+              "received_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "redelivered_from": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "router": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/RouterAction"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "What the Duty's Router decided, once it has (#1011 D3)."
+              },
+              "seq": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "source": {
+                "$ref": "#/components/schemas/EventSource"
+              },
+              "task_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "topic": {
+                "type": ["string", "null"]
+              },
+              "trigger_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "duty_id",
+              "trigger_id",
+              "seq",
+              "source",
+              "event_id",
+              "chain_depth",
+              "attempts",
+              "received_at",
+              "payload",
+              "payload_visible",
+              "outcome",
+              "reason",
+              "task_id"
+            ],
+            "type": "object"
+          },
+          "EventOutcome": {
+            "description": "What became of one event.",
+            "oneOf": [
+              {
+                "description": "Recorded in `duty_events` and waiting to be decided (#1656).",
+                "enum": ["pending"],
+                "type": "string"
+              },
+              {
+                "description": "Replaced by a newer event with the same key under `latest_per_key` (#1656).",
+                "enum": ["superseded"],
+                "type": "string"
+              },
+              {
+                "description": "Filtered out before starting a Task (#1656).",
+                "enum": ["filtered"],
+                "type": "string"
+              },
+              {
+                "description": "It started a new Task of the Duty.",
+                "enum": ["started"],
+                "type": "string"
+              },
+              {
+                "description": "It woke the Task that booked it.",
+                "enum": ["delivered"],
+                "type": "string"
+              },
+              {
+                "description": "It started nothing; the reason says why.",
+                "enum": ["skipped"],
+                "type": "string"
+              },
+              {
+                "description": "Starting its Task was refused, or its Router failed; the reason says why.",
+                "enum": ["failed"],
+                "type": "string"
+              },
+              {
+                "description": "The Duty's Router is deciding what it does (#1011 D3).",
+                "enum": ["routing"],
+                "type": "string"
+              },
+              {
+                "description": "The Router dropped it, or a Watcher reported more than a run may.",
+                "enum": ["dropped"],
+                "type": "string"
+              },
+              {
+                "description": "The Router did the work itself.",
+                "enum": ["acted"],
+                "type": "string"
+              }
+            ]
+          },
+          "EventSource": {
+            "description": "How an event entered a Duty's durable intake (#1656).",
+            "enum": [
+              "webhook",
+              "duty_completed",
+              "node_event",
+              "watcher",
+              "topic",
+              "delayed"
+            ],
+            "type": "string"
+          },
+          "RouterAction": {
+            "description": "What a Router decided about one event.",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "description": "Nothing more happens. (Struct variants, so `deny_unknown_fields`\nrefuses extra fields beside the tag.)",
+                "properties": {
+                  "action": {
+                    "enum": ["drop"],
+                    "type": "string"
+                  }
+                },
+                "required": ["action"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "The script did the work itself.",
+                "properties": {
+                  "action": {
+                    "enum": ["act"],
+                    "type": "string"
+                  }
+                },
+                "required": ["action"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Start a model Task in the Duty's Thread. The Task keeps the Duty's\nown title; the Router's title and description reach the Agent only\nas data, beside the event they were computed from.",
+                "properties": {
+                  "action": {
+                    "enum": ["task"],
+                    "type": "string"
+                  },
+                  "description": {
+                    "default": "",
+                    "type": "string"
+                  },
+                  "title": {
+                    "type": "string"
+                  }
+                },
+                "required": ["action", "title", "description"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Hand the input to an open Task of the Duty and wake it.",
+                "properties": {
+                  "action": {
+                    "enum": ["deliver"],
+                    "type": "string"
+                  },
+                  "input": {
+                    "type": "string"
+                  },
+                  "task_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": ["action", "task_id", "input"],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/DutyEvent"
+        }
+      }
+    },
+    "source": "server/src/apps/workspaces/views/duty_events.rs",
+    "uuid_parameters": ["event", "id"]
   }
 ]

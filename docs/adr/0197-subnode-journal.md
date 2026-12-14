@@ -4,6 +4,8 @@ status: accepted
 
 # A Subnode Journal records the life of one team
 
+[ADR 0215](0215-work-queues-can-start-items-in-smaller-groups.md) defines single-item Work Queue dispatch, replay of earlier full batches and retries when the Card or a receiving Run is busy.
+
 ## Decision
 
 Append one stream per Subnode. The Journal event is also the message delivered

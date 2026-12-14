@@ -14,11 +14,13 @@ fn ocr_doc() -> Topology {
 		&[("feeder", "reader"), ("reader", "collector")],
 	);
 	doc.load_balancing = vec![LoadBalancing {
+		acceptance: None,
 		queue: "ocr".into(),
 		members: vec!["reader".into(), "reviewer".into()],
 		source: None,
 		scaling: None,
 		completion_criteria: "Verify OCR reading.".into(),
+		evidence_requirements: vec![],
 		why: "Process each page independently.".into(),
 	}];
 	doc
@@ -45,19 +47,23 @@ fn cross_queue_loop_doc(rounds: u64, control: Option<LoopControl>) -> Topology {
 	});
 	doc.load_balancing = vec![
 		LoadBalancing {
+			acceptance: None,
 			queue: "ocr_q".into(),
 			members: vec!["ocr".into()],
 			source: None,
 			scaling: None,
 			completion_criteria: "Read page.".into(),
+			evidence_requirements: vec![],
 			why: "OCR stage.".into(),
 		},
 		LoadBalancing {
+			acceptance: None,
 			queue: "tr_q".into(),
 			members: vec!["trans".into(), "rev".into()],
 			source: None,
 			scaling: None,
 			completion_criteria: "Translate and review page.".into(),
+			evidence_requirements: vec![],
 			why: "Translation stage.".into(),
 		},
 	];
@@ -73,6 +79,12 @@ fn independent_items_isolate_ocr_asks_and_deliver_on_opposite_reply_order() {
 	assert!(team::tools(&doc, "reader").contains(&"pass"));
 	assert!(!team::tools(&doc, "reader").contains(&"queue_enqueue"));
 	assert!(team::tools(&doc, "reviewer").contains(&"work_return"));
+
+	let collector = team::tools(&doc, "collector");
+	assert!(collector.contains(&"queue_delivery_read"), "{collector:?}");
+	assert!(collector.contains(&"queue_delivery_decide"));
+	assert!(team::tools(&doc, "feeder").contains(&"queue_wave_read"));
+	assert!(!team::tools(&doc, "reviewer").contains(&"queue_delivery_decide"));
 
 	let mut parent = Work::default();
 	parent.handoff(&doc, "Two pages").unwrap();
@@ -101,6 +113,32 @@ fn independent_items_isolate_ocr_asks_and_deliver_on_opposite_reply_order() {
 			messages: vec!["page 2".into()],
 		}]
 	);
+
+	// A workspace UUID is not the declared link. Keep the work available
+	// for an explicit correction without disclosing any other route.
+	let before = serde_json::to_value(&item1).unwrap();
+	let wrong_thread = item1
+		.ask(
+			&doc,
+			"reader",
+			"abcd1234-5678-4abc-80de-1234567890ab",
+			"reviewer",
+			"check page 1",
+		)
+		.unwrap_err();
+	assert_eq!(serde_json::to_value(&item1).unwrap(), before);
+	assert!(
+		wrong_thread.contains("Thread ID declared in the Topology"),
+		"{wrong_thread}"
+	);
+	assert!(!wrong_thread.contains("link-0"));
+	assert_eq!(
+		item1
+			.ask(&doc, "reader", "link-0", "feeder", "unlinked")
+			.unwrap_err(),
+		wrong_thread
+	);
+	assert_eq!(serde_json::to_value(&item1).unwrap(), before);
 
 	// Both items ask their own reviewer independently.
 	assert_eq!(
@@ -206,6 +244,11 @@ fn shared_outside_expert_requires_request_id_and_routes_opposite_reply_order() {
 	// Implicit reply without request_id must be rejected when multiple requests are open.
 	assert!(work.answer(&doc, "expert", "implicit").is_err());
 
+	// The hint must not reveal how many other requests are held or their addresses.
+	let ambiguous = work
+		.answer_request(&doc, "expert", "stale", "wrong address")
+		.unwrap_err();
+
 	// Opposite reply order: answer req-2 first, waking only r2.
 	let reply2 = work
 		.answer_request(&doc, "expert", "req-2", "ans-2")
@@ -219,7 +262,15 @@ fn shared_outside_expert_requires_request_id_and_routes_opposite_reply_order() {
 	);
 	assert_eq!(work.waiting_for("r1"), ["expert"]);
 	assert!(work.waiting_for("r2").is_empty());
-	assert!(work.answer_request(&doc, "expert", "req-2", "dup").is_err());
+	let refusal = work
+		.answer_request(&doc, "expert", "req-2", "dup")
+		.unwrap_err();
+	assert_eq!(refusal, ambiguous);
+	assert!(refusal.contains("current Ask header [request_id: ...]"));
+	assert!(refusal.contains("question set to null"));
+	assert!(!refusal.contains("req-1") && !refusal.contains("req-2"));
+	assert_eq!(work.held_requests("expert").len(), 1);
+	assert_eq!(work.waiting_for("r1"), ["expert"]);
 
 	// Only req-1 remains; explicit or unambiguous answer wakes r1.
 	let reply1 = work
@@ -234,6 +285,31 @@ fn shared_outside_expert_requires_request_id_and_routes_opposite_reply_order() {
 	);
 	assert!(work.waiting_for("r1").is_empty());
 
+	assert_eq!(
+		work.answer_request(&doc, "expert", "req-1", "nothing held")
+			.unwrap_err(),
+		"No delivered work is ready for this Participant."
+	);
+
+	// A later Ask from the same requester still needs its own address.
+	work.ask_request(&doc, "r1", "link-0", "expert", "q3", "req-3")
+		.unwrap();
+	assert_eq!(
+		work.answer_request(&doc, "expert", "req-1", "stale")
+			.unwrap_err(),
+		refusal
+	);
+	assert_eq!(work.waiting_for("r1"), ["expert"]);
+	assert_eq!(
+		work.answer_request(&doc, "expert", "req-3", "ans-3")
+			.unwrap(),
+		[team::Notice {
+			recipient: Some("r1".into()),
+			messages: vec!["ans-3".into()],
+		}]
+	);
+	assert!(work.held_requests("expert").is_empty());
+
 	// Also confirm queue exit asking an outside expert validates cleanly.
 	doc = flow(
 		&["feeder", "exit", "expert", "collector"],
@@ -243,11 +319,13 @@ fn shared_outside_expert_requires_request_id_and_routes_opposite_reply_order() {
 		&[("feeder", "exit"), ("exit", "collector")],
 	);
 	doc.load_balancing = vec![LoadBalancing {
+		acceptance: None,
 		queue: "q".into(),
 		members: vec!["exit".into()],
 		source: None,
 		scaling: None,
 		completion_criteria: "Done.".into(),
+		evidence_requirements: vec![],
 		why: "Single exit asks outside expert.".into(),
 	}];
 	assert!(validate(&doc, &ALL_PARTICIPANTS).is_empty());
@@ -269,11 +347,13 @@ fn multi_entry_fan_out_and_internal_join_isolate_across_items() {
 		],
 	);
 	doc.load_balancing = vec![LoadBalancing {
+		acceptance: None,
 		queue: "dual".into(),
 		members: vec!["left".into(), "right".into(), "merger".into()],
 		source: None,
 		scaling: None,
 		completion_criteria: "Merge both branches.".into(),
+		evidence_requirements: vec![],
 		why: "Parallel item branches.".into(),
 	}];
 	assert!(validate(&doc, &ALL_PARTICIPANTS).is_empty());
@@ -327,11 +407,13 @@ fn release_for_final_enqueue_wakes_blocked_join() {
 		],
 	);
 	doc.load_balancing = vec![LoadBalancing {
+		acceptance: None,
 		queue: "work".into(),
 		members: vec!["worker".into()],
 		source: None,
 		scaling: None,
 		completion_criteria: "Finish.".into(),
+		evidence_requirements: vec![],
 		why: "Queue feeds collector.".into(),
 	}];
 	assert!(validate(&doc, &ALL_PARTICIPANTS).is_empty());
@@ -465,11 +547,13 @@ fn settle_bound_to_and_held_rounds_preserve_asker_and_lap_counts() {
 		control: None,
 	});
 	doc.load_balancing = vec![LoadBalancing {
+		acceptance: None,
 		queue: "q".into(),
 		members: vec!["worker".into()],
 		source: None,
 		scaling: None,
 		completion_criteria: "Work.".into(),
+		evidence_requirements: vec![],
 		why: "Queue.".into(),
 	}];
 	assert!(validate(&doc, &ALL_PARTICIPANTS).is_empty());
@@ -651,11 +735,13 @@ fn runtime_and_cross_boundary_deadlock_detection_catches_cycles_without_false_po
 		],
 	);
 	cross_doc.load_balancing = vec![LoadBalancing {
+		acceptance: None,
 		queue: "ocr".into(),
 		members: vec!["reader".into()],
 		source: None,
 		scaling: None,
 		completion_criteria: "Read.".into(),
+		evidence_requirements: vec![],
 		why: "Queue.".into(),
 	}];
 	// Validation catches the cross-boundary ask_join_stall too!
@@ -824,4 +910,318 @@ fn staged_output_reaches_the_collector_once_after_settlement() {
 		}]
 	);
 	assert!(parent.held_by("collector"));
+}
+
+#[test]
+fn only_current_routed_answers_follow_the_result_across_restart() {
+	use work_queue::{
+		QueueEvent,
+		delivery::{Delivery, EvidenceStatus},
+	};
+	let doc = ocr_doc();
+	let members = doc.load_balancing[0].members.iter().cloned().collect();
+	let entries = BTreeSet::from(["reader".to_owned()]);
+	let mut work = Work::default();
+	work.start_item(&doc, &entries, "read").unwrap();
+	let mut history = Vec::new();
+	for (id, method) in [("first", "work_return"), ("second", "host_return")] {
+		work.ask_request(&doc, "reader", "link-0", "reviewer", "verify", id)
+			.unwrap();
+		if id == "second" {
+			assert!(
+				work.answer_request(&doc, "reviewer", "first", "late")
+					.is_err()
+			);
+		}
+		work.answer_request(&doc, "reviewer", id, "private")
+			.unwrap();
+		for (operation, from, to) in [
+			("ask", "reader", "reviewer"),
+			(method, "reviewer", "reader"),
+		] {
+			history.push(QueueEvent {
+				seq: history.len() as u64 + 1,
+				operation: operation.into(),
+				from: Some(from.into()),
+				to: Some(to.into()),
+				request_id: Some(id.into()),
+				..Default::default()
+			});
+		}
+		work = serde_json::from_value(serde_json::to_value(&work).unwrap()).unwrap();
+	}
+	let text = "no reply? request_id: unrelated";
+	let pass = work.pass(&doc, "reader", text, None, 32).unwrap();
+	let mut out = work.stage_exit(&members, &pass, text);
+	let reference = uuid::Uuid::new_v4();
+	let mut calls = 0;
+	out.label_results(|who, ids| {
+		calls += 1;
+		assert_eq!(who, "collector");
+		let delivery = Delivery::new(who.into(), ids.cloned());
+		let evidence = delivery.evidence(&history);
+		assert_eq!(evidence.status, EvidenceStatus::Verified);
+		assert_eq!(
+			evidence
+				.replies
+				.iter()
+				.map(|r| (r.ask, r.method.as_str()))
+				.collect::<Vec<_>>(),
+			[(1, "work_return"), (3, "host_return")]
+		);
+		assert_eq!(
+			delivery.evidence(&history[..3]).status,
+			EvidenceStatus::Unverifiable
+		);
+		reference
+	});
+	assert_eq!(calls, 1);
+	let mut parent = Work::default();
+	let notices = parent.settle_outside(&doc, "page", out);
+	assert_eq!(
+		notices[0].messages,
+		[format!("delivery_ref: {reference}\n{text}")]
+	);
+	assert!(parent.take_released_results("reviewer").is_empty());
+	assert_eq!(parent.take_released_results("collector"), [reference]);
+	assert!(parent.take_released_results("collector").is_empty());
+}
+
+#[test]
+fn correction_keeps_history_and_counts_each_delivery_once() {
+	use work_queue::delivery::{
+		Action, Counts, Decision, DecisionState, Delivery, Destination, Reason,
+	};
+	let make = |who: &str| {
+		let mut d = Delivery::new(who.to_owned(), Some(BTreeSet::new()));
+		d.destination = Destination::Member {
+			task: uuid::Uuid::new_v4(),
+			message: uuid::Uuid::new_v4(),
+		};
+		d
+	};
+	let accept = Decision {
+		decision: Action::Accept,
+		reason: None,
+		explanation: None,
+	};
+	let hold = Decision {
+		decision: Action::Hold,
+		reason: Some(Reason::UnconfirmedReply),
+		explanation: None,
+	};
+	let selected = BTreeSet::from(["translator".to_owned()]);
+	let mut totals = Counts::default();
+	for page in 0..100 {
+		let mut translator = make("translator");
+		translator.decide(0, accept.clone()).unwrap();
+		let mut archive = make("archive");
+		archive
+			.decide(
+				0,
+				if page < 95 {
+					accept.clone()
+				} else {
+					hold.clone()
+				},
+			)
+			.unwrap();
+		totals.count_item([&translator, &archive].into_iter(), &selected);
+	}
+	assert_eq!(
+		(totals.deliveries, totals.accepted, totals.on_hold),
+		(200, 195, 5)
+	);
+	assert_eq!(
+		(totals.accepted_items, totals.selected_accepted_items),
+		(95, 100)
+	);
+	let mut d = make("archive");
+	d.decide(0, hold.clone()).unwrap();
+	d.decide(1, accept.clone()).unwrap();
+	assert!(d.decide(1, hold.clone()).is_err());
+	assert!(
+		d.decide(
+			2,
+			Decision {
+				decision: Action::Reject,
+				..accept.clone()
+			}
+		)
+		.is_err()
+	);
+	let reject = Decision {
+		decision: Action::Reject,
+		reason: Some(Reason::Mismatch),
+		explanation: Some("private".into()),
+	};
+	d.decide(2, reject.clone()).unwrap();
+	let saved: Delivery = serde_json::from_value(serde_json::to_value(&d).unwrap()).unwrap();
+	assert_eq!(saved.state(), DecisionState::Rejected);
+	assert_eq!(saved.decisions, [hold, accept, reject]);
+	assert!(
+		!serde_json::to_string(&saved.view(saved.evidence(&[]).status))
+			.unwrap()
+			.contains("private")
+	);
+}
+
+#[test]
+fn a_downstream_goal_can_require_verified_acceptance_without_blocking_item_completion() {
+	use work_queue::{
+		delivery::{Action, Decision, Delivery, Destination},
+		execution::{ItemExecution, ItemPhase},
+	};
+	let mut doc = ocr_doc();
+	doc.load_balancing[0].acceptance = Some(AcceptanceRequirement {
+		recipients: vec!["collector".into()],
+		require_evidence: true,
+	});
+	assert!(validate(&doc, &ALL_PARTICIPANTS).is_empty());
+	let mut item = ItemExecution::new("page", 1, BTreeSet::from(["reader".into()]));
+	item.document = Some(doc.clone());
+	item.phase = ItemPhase::Completed;
+	assert!(!item.acceptance_met("ocr"));
+	let id = uuid::Uuid::new_v4();
+	let mut delivered = Delivery::new("collector".into(), Some(BTreeSet::new()));
+	delivered.destination = Destination::Member {
+		task: uuid::Uuid::new_v4(),
+		message: uuid::Uuid::new_v4(),
+	};
+	item.deliveries.insert(id, delivered);
+	assert!(item.needs_follow_up("ocr"));
+	item.deliveries
+		.get_mut(&id)
+		.unwrap()
+		.decide(
+			0,
+			Decision {
+				decision: Action::Accept,
+				reason: None,
+				explanation: None,
+			},
+		)
+		.unwrap();
+	assert!(!item.acceptance_met("ocr"));
+	item.deliveries.get_mut(&id).unwrap().verified_at_acceptance = true;
+	assert!(item.acceptance_met("ocr"));
+	assert!(!item.needs_follow_up("ocr"));
+	assert_eq!(item.phase, ItemPhase::Completed);
+	doc.load_balancing[0]
+		.acceptance
+		.as_mut()
+		.unwrap()
+		.recipients = vec!["reviewer".into()];
+	assert!(
+		validate(&doc, &ALL_PARTICIPANTS)
+			.iter()
+			.any(|v| v.code == "invalid_acceptance_recipient")
+	);
+}
+
+#[test]
+fn grouped_results_keep_separate_references_without_trusting_quoted_addresses() {
+	let doc = ocr_doc();
+	let members = doc.load_balancing[0].members.iter().cloned().collect();
+	let mut staged = Work::default();
+	for page in ["first", "second"] {
+		let mut work = Work::default();
+		work.start_item(&doc, &BTreeSet::from(["reader".into()]), page)
+			.unwrap();
+		let pass = work.pass(&doc, "reader", page, None, 32).unwrap();
+		staged.stage_outputs(work.stage_exit(&members, &pass, page));
+	}
+	let mut refs = Vec::new();
+	staged.label_results(|_, answers| {
+		assert_eq!(answers, Some(&BTreeSet::new()));
+		let id = uuid::Uuid::new_v4();
+		refs.push(id);
+		id
+	});
+	let mut parent = Work::default();
+	let notices = parent.settle_outside(&doc, "page", staged);
+	assert_eq!(notices.len(), 1);
+	assert_eq!(notices[0].messages.len(), 2);
+	assert_ne!(refs[0], refs[1]);
+	assert_eq!(parent.take_released_results("collector"), refs);
+}
+
+#[test]
+fn a_node_delivery_is_acknowledged_only_for_the_reserved_task_and_key() {
+	use crate::topology::work_queue::delivery::{Delivery, Destination};
+	let task = uuid::Uuid::new_v4();
+	let other = uuid::Uuid::new_v4();
+	let mut d = Delivery::new("collector".into(), Some(BTreeSet::new()));
+	d.destination = Destination::Node {
+		key: "joined".into(),
+		task: None,
+		delivered: false,
+	};
+	assert!(!d.acknowledge_node("joined", task));
+	d.reserve_node("unrelated", other);
+	d.reserve_node("joined", task);
+	d.reserve_node("joined", other);
+	assert!(!d.acknowledge_node("unrelated", task));
+	assert!(!d.acknowledge_node("joined", other));
+	assert!(!d.delivered());
+	assert!(d.acknowledge_node("joined", task));
+	assert!(!d.acknowledge_node("joined", task));
+	assert!(d.delivered());
+}
+
+#[test]
+fn fixed_back_pass_splits_corrective_pieces_from_forward_pieces() {
+	// A fixed Back Pass is uncontrolled, so one Pass selects both rev -> ocr
+	// and rev -> done. Only the corrective piece may leave before judgment.
+	let doc = cross_queue_loop_doc(2, None);
+	let tr_members: BTreeSet<String> = doc.load_balancing[1].members.iter().cloned().collect();
+	let tr_entries = BTreeSet::from(["trans".to_string()]);
+
+	let mut item = Work::default();
+	item.start_item(&doc, &tr_entries, "translate").unwrap();
+	item.pass(&doc, "trans", "check", None, 32).unwrap();
+	let pass = item.pass(&doc, "rev", "reviewed", None, 32).unwrap();
+	let mut outside = item.stage_exit(&tr_members, &pass, "reviewed");
+	assert!(outside.unfinished("ocr"));
+	assert!(outside.unfinished("done"));
+
+	let back = outside.split_holders(&BTreeSet::from(["ocr".to_string()]));
+	assert!(back.unfinished("ocr"));
+	assert!(!back.unfinished("done"));
+	assert!(outside.unfinished("done"));
+	assert!(!outside.unfinished("ocr"));
+}
+
+#[test]
+fn an_ask_passed_out_of_an_item_is_caught_but_ordinary_work_leaves() {
+	let doc = flow(
+		&["a", "b", "c"],
+		&["a"],
+		&["c"],
+		&[("a", "b")],
+		&[("a", "b"), ("b", "c")],
+	);
+	let members = BTreeSet::from(["a".to_string(), "b".to_string()]);
+	let entries = BTreeSet::from(["a".to_string()]);
+
+	// Ordinary work leaving the item is staged as before.
+	let mut work = Work::default();
+	work.start_item(&doc, &entries, "go").unwrap();
+	work.pass(&doc, "a", "step", None, 32).unwrap();
+	let before = work.clone();
+	let pass = work.pass(&doc, "b", "done", None, 32).unwrap();
+	assert_eq!(work.forwarded_ask_outside(&before, &members, &pass), None);
+
+	// stage_exit keeps an open Ask in the item, so c would never hear of it.
+	let mut work = Work::default();
+	work.start_item(&doc, &entries, "go").unwrap();
+	work.ask_request(&doc, "a", "link-0", "b", "check", "req-1")
+		.unwrap();
+	let before = work.clone();
+	let pass = work.pass(&doc, "b", "forwarded", None, 32).unwrap();
+	assert_eq!(
+		work.forwarded_ask_outside(&before, &members, &pass)
+			.as_deref(),
+		Some("c")
+	);
 }

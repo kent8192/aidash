@@ -147,7 +147,6 @@ pub(crate) async fn request(
 	work_queues::deliver_notice_in(
 		&f.store,
 		&mut **access.tx,
-		thread,
 		run.id,
 		&notice,
 		notice_key.clone(),

@@ -5,7 +5,7 @@ use crate::{
 	Error as NativeError, Result as NativeResult,
 	apps::{
 		execution::{
-			repositories::scope_egress::ScratchAuthority,
+			repositories::{scope_egress::ScratchAuthority, task_pods::PlacementWait},
 			services::execution_pod_command::pod_settings,
 		},
 		workspaces::repositories::scratch,
@@ -28,7 +28,7 @@ use aidash_application::{
 use aidash_domain::{RunMetadata, scratch::ScratchSpace};
 use async_trait::async_trait;
 use reinhardt::query::{
-	Alias, Condition, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query,
+	Alias, Condition, Expr, ExprTrait as _, JoinType, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder as _,
 };
 use serde_json::Value;
@@ -53,6 +53,33 @@ fn policy(store: &Store) -> NativeResult<ScratchOperatorPolicy> {
 					.into(),
 			)
 		})
+}
+
+/// A prepared command has a placement but may still need its first ensure.
+pub(crate) async fn has_prepared_command(
+	executor: impl crate::database::native::Executor,
+	task: Uuid,
+) -> NativeResult<bool> {
+	let sql = Query::select()
+		.column("id")
+		.from("core_operations")
+		.and_where(
+			Expr::col("run_id").in_subquery(
+				Query::select()
+					.column("id")
+					.from("task_executions")
+					.and_where(Expr::col("task_id").eq(Expr::value(task)))
+					.to_owned(),
+			),
+		)
+		.and_where(Expr::col("state").eq("prepared"))
+		.and_where(Expr::cust(POD_ROWS))
+		.limit(1)
+		.to_string(PostgresQueryBuilder);
+	Ok(crate::database::native::query_scalar::<Uuid>(&sql)
+		.scalar_optional(executor)
+		.await?
+		.is_some())
 }
 
 /// Whether the Read Recheck has marked this Run revoked (ADR 0136). A marked
@@ -102,6 +129,7 @@ async fn context(
 		.begin(&TenancyScope::tenant(tenant)?)
 		.await?;
 	let mut cluster = None;
+	let mut requested = settings.clone();
 	// The Runner sizes the Pod's requests from this; an existing Pod gets the
 	// current policy even though only a new placement stores the capacity.
 	let effective = crate::apps::identity::repositories::execution_settings::task_pod_capacity(
@@ -117,7 +145,7 @@ async fn context(
 		// the cluster cannot provision one (#1384 decision 12).
 		use crate::apps::execution::{
 			models::task_pods::TaskPod,
-			repositories::task_pods::{cluster as storage, place},
+			repositories::task_pods::{cluster as storage, try_place},
 		};
 		use reinhardt::db::orm::Model as _;
 		let has_pod = !TaskPod::objects()
@@ -127,82 +155,98 @@ async fn context(
 			.await
 			.map_err(reinhardt::core::exception::Error::from)?
 			.is_empty();
+		let mut target = effective.capacity;
 		if !has_pod {
-			cluster = storage::refusal(
-				cluster_free,
-				settings.task_capacity.unwrap_or_default().storage_bytes,
-			);
+			target.storage_bytes =
+				crate::apps::execution::repositories::task_pods::storage::fresh_bytes(
+					store,
+					&mut placement_tx,
+					tenant,
+					space.id,
+					task,
+					target.storage_bytes,
+				)
+				.await?;
+			cluster = storage::refusal(cluster_free, target.storage_bytes);
 		}
-		if cluster.is_some() {
-			None
+		requested.task_capacity = Some(target);
+		if let Some(reason) = cluster {
+			Err(PlacementWait::Cluster(reason))
 		} else {
-			place(store, &mut placement_tx, tenant, space.id, task, &settings).await?
+			try_place(store, &mut placement_tx, tenant, space.id, task, &settings).await?
 		}
 	} else {
-		Some(
-			crate::apps::execution::repositories::task_pods::existing(
-				&mut *placement_tx,
-				space.id,
-				task,
-			)
-			.await?,
+		Ok(crate::apps::execution::repositories::task_pods::existing(
+			&mut *placement_tx,
+			space.id,
+			task,
 		)
+		.await?)
 	};
 	let mut live_blocked = std::collections::HashSet::new();
-	if binding.is_none() && allocate {
+	if matches!(
+		binding,
+		Err(PlacementWait::Budget | PlacementWait::Cluster(_))
+	) {
 		use crate::apps::execution::repositories::task_pods::{
-			cluster as storage, place, wait_release,
+			cluster as storage, try_place, wait_release,
 		};
+		let cluster_wide = matches!(binding, Err(PlacementWait::Cluster(_)));
 		placement_tx.rollback().await?;
 		let release = wait_release::release_for_capacity(
 			store,
 			tenant,
 			space.id,
 			task,
-			cluster.is_some(),
-			Some(&settings),
+			cluster_wide,
+			Some(&requested),
 		)
 		.await?;
 		live_blocked = release.live_blocked;
-		if release.released_any && cluster.is_some() {
-			let free = storage::largest_free_bytes(store).await;
-			cluster = storage::refusal(
+		if release.released_any && cluster_wide {
+			let free = storage::refresh(store).await;
+			binding = Err(storage::refusal(
 				free,
-				settings.task_capacity.unwrap_or_default().storage_bytes,
-			);
+				requested.task_capacity.unwrap_or_default().storage_bytes,
+			)
+			.map_or(PlacementWait::Budget, PlacementWait::Cluster));
 		}
 		placement_tx = store
 			.control_pool
 			.begin(&TenancyScope::tenant(tenant)?)
 			.await?;
-		if release.released_any && cluster.is_none() {
-			binding = place(store, &mut placement_tx, tenant, space.id, task, &settings).await?;
+		if release.released_any && matches!(binding, Err(PlacementWait::Budget)) {
+			binding =
+				try_place(store, &mut placement_tx, tenant, space.id, task, &settings).await?;
 		}
 	}
-	let Some(binding) = binding else {
-		let cluster_wide = cluster.is_some();
-		let error = capacity_wait_with_live(
-			&mut placement_tx,
-			tenant,
-			space.id,
-			task,
-			&settings,
-			policy,
-			cluster,
-			&live_blocked,
-		)
-		.await?;
-		placement_tx.commit().await?;
-		crate::apps::execution::repositories::task_pods::wait_release::notify_unresolvable(
-			store,
-			tenant,
-			space.id,
-			task,
-			&live_blocked,
-			cluster_wide,
-		)
-		.await?;
-		return Err(error);
+	let binding = match binding {
+		Ok(placed) => placed,
+		Err(wait) => {
+			let cluster_wide = matches!(wait, PlacementWait::Cluster(_));
+			let error = capacity_wait_with_live(
+				&mut placement_tx,
+				tenant,
+				space.id,
+				task,
+				&requested,
+				policy,
+				wait,
+				&live_blocked,
+			)
+			.await?;
+			placement_tx.commit().await?;
+			crate::apps::execution::repositories::task_pods::wait_release::notify_unresolvable(
+				store,
+				tenant,
+				space.id,
+				task,
+				&live_blocked,
+				cluster_wide,
+			)
+			.await?;
+			return Err(error);
+		}
 	};
 	// The requested capacity is used only to select a new placement. Compare
 	// the placed settings on both dispatch and settlement.
@@ -278,6 +322,16 @@ pub(crate) async fn recheck_attachment_space(
 		return Err(aidash_application::Error::Conflict(
 			"Task Scratch Space changed".into(),
 		));
+	}
+	// A replacement Pod can serve the same Scratch Space. Publish only the
+	// bytes or Goal evidence read under the current placement and authority.
+	// Forbidden pauses the Run for a resume. A Conflict here would not retry:
+	// the worker classifies it as `ExecutionFailure::Other` and fails the Run.
+	if pod.settings != current.settings
+		|| pod.credential != current.credential
+		|| pod.runtime.execution_fence() != current.runtime.execution_fence()
+	{
+		return Err(aidash_application::Error::Forbidden);
 	}
 	Ok(())
 }
@@ -553,6 +607,15 @@ impl PodOperationRepository for Repository<'_> {
 		let space = scratch::hold_for_use(&mut *tx, &operation.tenant, space_id)
 			.await?
 			.ok_or_else(|| NativeError::NotFound("Scratch Space".into()))?;
+		tx.commit().await?;
+		let defer_for_storage = !operation.run_finished
+			&& !operation.run_cancelled
+			&& !operation.admission_disabled
+			&& (operation.state == "prepared"
+				|| aidash_application::capabilities::pod::is_pre_dispatch_refused(operation));
+		if defer_for_storage {
+			require_writable_storage(self.store, &operation.tenant, task).await?;
+		}
 		let result = context(
 			self.store,
 			&policy,
@@ -563,7 +626,6 @@ impl PodOperationRepository for Repository<'_> {
 			operation.state == "prepared",
 		)
 		.await?;
-		tx.commit().await?;
 		Ok(result)
 	}
 
@@ -624,7 +686,24 @@ impl PodOperationRepository for Repository<'_> {
 			return Ok(false);
 		}
 		let mut result = result.clone();
-		if result["dispatch_pending"] == true && prior["runner_acknowledged"] == true {
+		if state == "uncertain" && result["dispatch_pending"] == true {
+			// Losing the placement ends the original dispatch. Keep the intent
+			// through the receipt checks above, then retire its retry markers.
+			if prior["dispatch_pending"] != true
+				|| prior["execution_fence"] != result["execution_fence"]
+			{
+				tx.commit().await?;
+				return Ok(false);
+			}
+			let object = result
+				.as_object_mut()
+				.expect("dispatch intent is an object");
+			object.remove("dispatch_pending");
+			object.remove("pod_admission_pending");
+			object.remove("waiting_reason");
+			object.insert("effects_may_have_occurred".into(), Value::Bool(true));
+			object.insert("termination_confirmed".into(), Value::Bool(false));
+		} else if result["dispatch_pending"] == true && prior["runner_acknowledged"] == true {
 			// The dispatch intent already exists. Update only pre-dispatch
 			// metadata while the row is still pending, preserving any receipt.
 			if expected != "submitted" || state != expected || prior["dispatch_pending"] != true {
@@ -714,6 +793,170 @@ impl PodOperationRepository for Repository<'_> {
 	}
 }
 
+/// Return pending hold details when writes to `task`'s Task Layer are on hold.
+pub(crate) async fn storage_write_hold(
+	store: &Store,
+	tenant: &str,
+	task: Uuid,
+) -> NativeResult<Option<aidash_application::CapacityPending>> {
+	let Some(reason) =
+		crate::apps::execution::repositories::task_pods::storage::write_hold(store, tenant, task)
+			.await?
+	else {
+		return Ok(None);
+	};
+	let mut tx = store
+		.control_pool
+		.begin(&TenancyScope::tenant(tenant)?)
+		.await?;
+	let waited_seconds =
+		crate::apps::execution::repositories::task_pods::waits::storage_wait(&mut tx, task)
+			.await?
+			.map(|wait| {
+				(chrono::Utc::now() - wait.since)
+					.to_std()
+					.unwrap_or_default()
+					.as_secs()
+			})
+			.unwrap_or(0);
+	tx.commit().await?;
+	Ok(Some(aidash_application::CapacityPending {
+		reason,
+		waited_seconds,
+	}))
+}
+
+/// Defer new writers when `task`'s Task Layer storage writes are held, while
+/// keeping wait/reason state updated and notifying the Conductor past deadline.
+pub(crate) async fn require_writable_storage(
+	store: &Store,
+	tenant: &str,
+	task: Uuid,
+) -> NativeResult<()> {
+	let Some(pending) = storage_write_hold(store, tenant, task).await? else {
+		return Ok(());
+	};
+	if let Ok(settings) = policy(store)
+		&& pending.waited_seconds >= settings.task_pods.capacity_wait().as_secs()
+	{
+		let space = {
+			let mut tx = store
+				.control_pool
+				.begin(&TenancyScope::tenant(tenant)?)
+				.await?;
+			let space = crate::database::native::query_scalar::<Uuid>(
+				&Query::select()
+					.column("scratch_space_id")
+					.from("execution_task_layers")
+					.and_where(Expr::col("task_id").eq(Expr::value(task)))
+					.limit(1)
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut *tx)
+			.await?;
+			tx.commit().await?;
+			space.unwrap_or_else(Uuid::nil)
+		};
+		crate::apps::execution::repositories::task_pods::wait_release::notify_unresolvable(
+			store,
+			tenant,
+			space,
+			task,
+			&std::collections::HashSet::new(),
+			true,
+		)
+		.await?;
+	}
+	Err(NativeError::TaskPodCapacityPending(pending))
+}
+
+/// Return whether writes to `run`'s Task Layer are on hold, typed for `aidash_application`.
+pub(crate) async fn run_storage_write_hold(
+	store: &Store,
+	tenant: &str,
+	run: &RunMetadata,
+) -> Result<Option<aidash_application::CapacityPending>> {
+	storage_write_hold(store, tenant, run.task_id)
+		.await
+		.map_err(Into::into)
+}
+
+/// Defer new writers on `task`'s Task Layer when storage writes are held, typed
+/// for `aidash_application`.
+pub(crate) async fn require_app_writable_storage(
+	store: &Store,
+	tenant: &str,
+	task: Uuid,
+) -> Result<()> {
+	require_writable_storage(store, tenant, task)
+		.await
+		.map_err(Into::into)
+}
+
+async fn work_begun(
+	tx: &mut crate::database::native::Transaction,
+	task: Uuid,
+) -> NativeResult<bool> {
+	let has_layer_work = crate::database::native::query(
+		&Query::select()
+			.column("id")
+			.from("execution_task_layers")
+			.and_where(Expr::col("task_id").eq(Expr::value(task)))
+			.cond_where(
+				Condition::any()
+					.add(Expr::col("last_stint_id").is_not_null())
+					.add(Expr::col("retained_version_id").is_not_null())
+					.add(Expr::col("released_at").is_not_null())
+					.add(Expr::col("result_version_id").is_not_null()),
+			)
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(&mut **tx)
+	.await?
+	.is_some();
+	if has_layer_work {
+		return Ok(true);
+	}
+	let has_command = crate::database::native::query(
+		&Query::select()
+			.column(("core_operations", "id"))
+			.from("core_operations")
+			.join(
+				JoinType::InnerJoin,
+				"task_executions",
+				Expr::col(("task_executions", "id")).equals(("core_operations", "run_id")),
+			)
+			.and_where(Expr::col(("task_executions", "task_id")).eq(Expr::value(task)))
+			.cond_where(
+				Condition::any()
+					.add(Expr::col(("core_operations", "state")).is_in([
+						"running",
+						"completed",
+						"failed",
+						"cancelled",
+						"uncertain",
+					]))
+					.add(
+						Expr::col(("core_operations", "result"))
+							.binary(
+								reinhardt::query::BinOper::PgOperator(
+									reinhardt::query::types::PgBinOper::JsonGetByIndex,
+								),
+								Expr::value("runner_acknowledged"),
+							)
+							.eq(Expr::value(serde_json::json!(true))),
+					),
+			)
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(&mut **tx)
+	.await?
+	.is_some();
+	Ok(has_command)
+}
+
 /// Record why `task` waits for room for its Task Pod and say so; once it has
 /// waited longer than the Deployment allows, end the tool call instead
 /// (#1384 decisions 10 and 11). The Run goes on, and a later call waits
@@ -735,7 +978,7 @@ pub(crate) async fn capacity_wait(
 		task,
 		settings,
 		policy,
-		cluster,
+		cluster.map_or(PlacementWait::Budget, PlacementWait::Cluster),
 		&std::collections::HashSet::new(),
 	)
 	.await
@@ -749,14 +992,14 @@ pub(crate) async fn capacity_wait_with_live(
 	task: Uuid,
 	settings: &aidash_application::ports::capabilities::execution_pod::ExecutionPodSettings,
 	policy: &ScratchOperatorPolicy,
-	cluster: Option<String>,
+	wait: PlacementWait,
 	live_blocked: &std::collections::HashSet<Uuid>,
 ) -> NativeResult<NativeError> {
 	use crate::apps::execution::repositories::task_pods::waits::{self, WaitKind};
-	let kind = if cluster.is_some() {
-		WaitKind::Cluster
-	} else {
-		WaitKind::Budget
+	let (kind, cluster) = match wait {
+		PlacementWait::Budget => (WaitKind::Budget, None),
+		PlacementWait::Cluster(reason) => (WaitKind::Cluster, Some(reason)),
+		PlacementWait::Checkpoint => (WaitKind::Checkpoint, None),
 	};
 	let wait = waits::record_with_live(
 		tx,
@@ -774,6 +1017,19 @@ pub(crate) async fn capacity_wait_with_live(
 		.unwrap_or_default();
 	let limit = policy.task_pods.capacity_wait();
 	if waited >= limit {
+		let keep_alive =
+			waits::storage_wait(tx, task).await?.is_some() || work_begun(tx, task).await?;
+		if keep_alive {
+			// Initial placement returns Queue items on deadline, but once work
+			// has begun (or storage is held) keep the Task, conversation, and
+			// Layer intact without returning to the Work Queue.
+			return Ok(NativeError::TaskPodCapacityPending(
+				aidash_application::CapacityPending {
+					reason: wait.reason,
+					waited_seconds: waited.as_secs(),
+				},
+			));
+		}
 		// Only a placed Task can be stuck provisioning. A cluster storage
 		// refusal happens before placement and does not take the Space lock.
 		if kind == WaitKind::Budget {
@@ -810,6 +1066,31 @@ pub(crate) async fn capacity_wait_with_live(
 			waited_seconds: waited.as_secs(),
 		},
 	))
+}
+
+#[cfg(test)]
+pub(crate) async fn test_placement(
+	store: &Store,
+	space: Uuid,
+	run: Uuid,
+	task: Uuid,
+) -> NativeResult<()> {
+	let mut tx = store.pool.begin(&TenancyScope::tenant("acme")?).await?;
+	let space = scratch::hold_for_use(&mut *tx, "acme", space)
+		.await?
+		.unwrap();
+	context(
+		store,
+		&ScratchOperatorPolicy::default(),
+		&space,
+		"acme",
+		run,
+		task,
+		true,
+	)
+	.await?;
+	tx.commit().await?;
+	Ok(())
 }
 
 #[cfg(test)]
