@@ -834,6 +834,32 @@ async fn final_enqueue_two_readers_ask_reviewers_reverse_returns_pass_to_collect
 		}
 	}
 
+	// Each Reader can reread its own Ask without turning the private Item
+	// Thread into a new dependency of every downstream handoff (#1624).
+	let recorded = Query::select()
+		.expr(Expr::exists(
+			Query::select()
+				.column(Alias::new("resource_id"))
+				.from(Alias::new("authorization_run_outputs"))
+				.and_where(Expr::col("resource_kind").eq("message"))
+				.and_where(Expr::col("resource_id").eq(Expr::col(("messages", "id"))))
+				.and_where(Expr::col("thread_id").eq(Expr::col(("messages", "thread_id"))))
+				.and_where(Expr::col("run_id").eq(Expr::col(("messages", "run_id"))))
+				.to_owned(),
+		))
+		.from(Alias::new("messages"))
+		.and_where(Expr::col("idempotency_key").like("wq-ask-post:%"))
+		.to_string(PostgresQueryBuilder);
+	let outputs: Vec<bool> = query_scalar(&recorded)
+		.scalar_all(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+	assert_eq!(
+		outputs,
+		[true, true],
+		"both Item Asks need exact publisher outputs"
+	);
+
 	let guard = shared.lock().unwrap();
 	assert_eq!(guard.item_judge_calls.get("page-1").copied(), Some(2));
 	assert_eq!(guard.item_judge_calls.get("page-2").copied(), Some(1));

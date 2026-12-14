@@ -3060,13 +3060,13 @@ async fn participate_in_item_inner(
 			};
 
 			if let Some(&link_thread) = item_links.get(written) {
-				let _ = Message::append_caused(
-					&mut **access.tx,
-					link_thread,
+				teams::post_to_thread(
+					access,
+					run,
 					&sender_subject,
+					link_thread,
 					&delivered_text,
 					&format!("wq-ask-post:{key}:{link_thread}"),
-					Some(run.id),
 					state.cause(),
 				)
 				.await?;
@@ -3517,13 +3517,13 @@ async fn participate_in_item_inner(
 					continue;
 				}
 				if let Some(&link_thread) = item_links.get(thread_name) {
-					let _ = Message::append_caused(
-						&mut **access.tx,
-						link_thread,
+					teams::post_to_thread(
+						access,
+						run,
 						&sender_subject,
+						link_thread,
 						text,
 						&format!("wq-pass-post:{key}:{link_thread}"),
-						Some(run.id),
 						state.cause(),
 					)
 					.await?;
@@ -3588,13 +3588,13 @@ async fn participate_in_item_inner(
 			let recipients =
 				note_recipients(thread, who, &named).map_err(|e| Error::Refused(e.into()))?;
 			if let Some(&link_thread) = item_links.get(written) {
-				let _ = Message::append_caused(
-					&mut **access.tx,
-					link_thread,
+				teams::post_to_thread(
+					access,
+					run,
 					&sender_subject,
+					link_thread,
 					text,
 					&format!("wq-note:{key}:{link_thread}"),
-					Some(run.id),
 					state.cause(),
 				)
 				.await?;

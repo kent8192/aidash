@@ -2015,7 +2015,7 @@ async fn stage_and_archive_exchange(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn post_to_thread(
+pub(super) async fn post_to_thread(
 	access: &mut Access,
 	run: &Run,
 	sender: &str,
