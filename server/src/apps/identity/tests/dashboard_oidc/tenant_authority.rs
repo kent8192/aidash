@@ -2974,6 +2974,49 @@ async fn configurator_configures_and_reuses_a_tenant_scratch_space(
 		.await
 		.unwrap();
 	let duty = api.invoke(&context, json!({"method":"POST","path":format!("/api/threads/{}/duties",thread["id"].as_str().unwrap()),"body":{"title":"Report","mission":"Use the prepared workspace","agent":{"id":"reporter","version":"1.0.0"},"trigger":{"kind":"interval","every_seconds":3600}}}),"duty").await.unwrap();
+	let duty_id = duty["id"].as_str().unwrap();
+	let topic_trigger = api
+		.invoke(
+			&context,
+			json!({
+				"method": "POST",
+				"path": format!("/api/duties/{duty_id}/triggers"),
+				"body": {
+					"kind": "topic",
+					"node": t.node,
+					"topic": "deployments",
+					"while_busy": "latest_per_key"
+				}
+			}),
+			"topic-trigger",
+		)
+		.await
+		.unwrap();
+	let trig_id = topic_trigger["id"].clone();
+	assert_eq!(topic_trigger["kind"], "topic");
+	assert_eq!(topic_trigger["node"], t.node);
+	assert_eq!(topic_trigger["topic"], "deployments");
+	assert_eq!(topic_trigger["while_busy"], "latest_per_key");
+	let (trig_status, listed_triggers) =
+		t.d.as_person(
+			&t.alice,
+			"GET",
+			&format!("/api/duties/{duty_id}/triggers"),
+			Some(&t.alice_context),
+			Value::Null,
+		)
+		.await;
+	assert_eq!(trig_status, 200);
+	let found = listed_triggers
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|row| row["id"] == trig_id)
+		.expect("created topic trigger must be listed via product API");
+	assert_eq!(found["kind"], "topic");
+	assert_eq!(found["node"], t.node);
+	assert_eq!(found["topic"], "deployments");
+	assert_eq!(found["while_busy"], "latest_per_key");
 	let duty_thread = api
 		.invoke(
 			&context,

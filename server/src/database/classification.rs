@@ -498,7 +498,7 @@ pub const TABLES: &[Table] = &[
 	table("workspaces", "duty_script_versions", TenantOwned),
 	table("workspaces", "duty_script_runs", TenantOwned),
 	table("workspaces", "duty_deliveries", TenantOwned),
-	table("workspaces", "duty_pending_events", TenantOwned),
+	table("workspaces", "duty_delayed_events", TenantOwned),
 	table("workspaces", "duty_webhook_secret_deletions", TenantOwned),
 	table("workspaces", "duty_plan_waits", TenantOwned),
 	table("workspaces", "scratch_spaces", TenantOwned),

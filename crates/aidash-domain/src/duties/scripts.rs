@@ -130,6 +130,10 @@ pub struct Watcher {
 	pub script: Script,
 	/// Seconds between two runs: one minute to one year.
 	pub every_seconds: i64,
+	/// What the Duty does with Watcher events that arrive while a Run of the
+	/// Duty is open (#1656). Only `skip` and `all` are allowed on a Watcher.
+	#[serde(default)]
+	pub while_busy: super::events::WhileBusy,
 }
 
 impl Watcher {
@@ -139,6 +143,11 @@ impl Watcher {
 			return Err(Error::Invalid(format!(
 				"a Watcher runs every {MIN_WATCHER_SECONDS} seconds to one year"
 			)));
+		}
+		if matches!(self.while_busy, super::events::WhileBusy::LatestPerKey) {
+			return Err(Error::Invalid(
+				"while_busy = latest_per_key is only supported on topic triggers".into(),
+			));
 		}
 		Ok(())
 	}

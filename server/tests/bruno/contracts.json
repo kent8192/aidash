@@ -782,6 +782,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -1495,6 +1497,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -2671,6 +2675,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -6075,6 +6081,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -6431,6 +6439,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -7178,6 +7188,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -7395,6 +7407,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -10047,6 +10060,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -10323,6 +10338,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -10644,6 +10661,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -10710,6 +10729,10 @@
           },
           "Message": {
             "properties": {
+              "causing_event": {
+                "format": "int64",
+                "type": ["integer", "null"]
+              },
               "completion": {
                 "anyOf": [
                   {
@@ -10726,6 +10749,9 @@
               "created_at": {
                 "format": "date-time",
                 "type": "string"
+              },
+              "dedup_key": {
+                "type": ["string", "null"]
               },
               "id": {
                 "format": "uuid",
@@ -10745,6 +10771,10 @@
               "thread_id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "trace_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
               }
             },
             "required": [
@@ -11139,6 +11169,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -11295,6 +11327,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -11646,6 +11680,10 @@
           },
           "Message": {
             "properties": {
+              "causing_event": {
+                "format": "int64",
+                "type": ["integer", "null"]
+              },
               "completion": {
                 "anyOf": [
                   {
@@ -11662,6 +11700,9 @@
               "created_at": {
                 "format": "date-time",
                 "type": "string"
+              },
+              "dedup_key": {
+                "type": ["string", "null"]
               },
               "id": {
                 "format": "uuid",
@@ -11681,6 +11722,10 @@
               "thread_id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "trace_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
               }
             },
             "required": [
@@ -11963,6 +12008,10 @@
           },
           "Message": {
             "properties": {
+              "causing_event": {
+                "format": "int64",
+                "type": ["integer", "null"]
+              },
               "completion": {
                 "anyOf": [
                   {
@@ -11979,6 +12028,9 @@
               "created_at": {
                 "format": "date-time",
                 "type": "string"
+              },
+              "dedup_key": {
+                "type": ["string", "null"]
               },
               "id": {
                 "format": "uuid",
@@ -11998,6 +12050,10 @@
               "thread_id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "trace_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
               }
             },
             "required": [
@@ -12218,6 +12274,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -12407,6 +12465,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -12854,6 +12914,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -13042,6 +13103,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -13489,6 +13552,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -14047,6 +14111,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -14533,6 +14598,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -15022,6 +15088,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -15290,6 +15357,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -15703,6 +15772,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -16337,6 +16407,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -16616,6 +16687,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -17004,6 +17077,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -17392,6 +17466,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -17563,6 +17638,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -17886,6 +17963,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -18159,6 +18237,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -18482,6 +18562,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -18653,6 +18734,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -18976,6 +19059,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -19144,6 +19228,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -19467,6 +19553,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -19687,6 +19774,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -20010,6 +20099,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -20076,6 +20166,9 @@
             "properties": {
               "allowed": {
                 "type": "boolean"
+              },
+              "document": {
+                "description": "Exact Playbook config in the outgoing manifest."
               },
               "document_digest": {
                 "description": "The digest of the Playbook document this preview showed. A publication\nrequest must echo it, and a digest that does not match the stored\ndocument is refused (contract section 6). Absent for every other kind.",
@@ -20215,6 +20308,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -20344,6 +20439,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -20533,6 +20629,7 @@
       "language",
       "model",
       "query",
+      "skill",
       "tag"
     ],
     "responses": {
@@ -20852,6 +20949,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -21228,6 +21326,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -21700,6 +21799,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -22010,6 +22110,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -22139,6 +22241,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -22942,6 +23045,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -26424,6 +26529,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -26645,6 +26751,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -26862,6 +26970,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -28488,6 +28597,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -28670,6 +28780,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -29496,6 +29608,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -29780,7 +29894,7 @@
           },
           "ModelFileSelection": {
             "additionalProperties": false,
-            "description": "A one-inference file reference can additionally name a creator-owned Subnode Area.",
+            "description": "A file reference can additionally name a creator-owned Subnode Area.",
             "properties": {
               "area_id": {
                 "format": "uuid",
@@ -29820,7 +29934,7 @@
                 "$ref": "#/components/schemas/PageImageSelection"
               }
             ],
-            "description": "One input selected for a model request. A file selection keeps its stored\nshape."
+            "description": "An input selected for the Run's model. A file selection keeps its stored shape."
           },
           "ModelResponse": {
             "additionalProperties": false,
@@ -30148,6 +30262,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -31422,6 +31537,7 @@
                 "type": "integer"
               },
               "inferred_selected_media": {
+                "description": "First delivery in this response. Anchored selections replay from history after a correction.",
                 "items": {
                   "$ref": "#/components/schemas/ModelMedia"
                 },
@@ -32111,6 +32227,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -32889,6 +33007,16 @@
                     "enum": ["tool"],
                     "type": "string"
                   },
+                  "media": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/MediaReference"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
                   "result": {}
                 },
                 "required": ["kind", "call", "result"],
@@ -33364,6 +33492,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -33726,6 +33856,17 @@
               "listed": {
                 "description": "Whether the item is one entry of a list rather than a whole field.",
                 "type": "boolean"
+              },
+              "media": {
+                "items": {
+                  "$ref": "#/components/schemas/MediaReference"
+                },
+                "type": "array"
+              },
+              "media_message_seq": {
+                "description": "Original Run message number when a Journal marker replaces the message.",
+                "format": "int64",
+                "type": ["integer", "null"]
               }
             },
             "required": ["key", "digest", "content"],
@@ -34320,6 +34461,23 @@
             "required": ["contract", "tenant", "installation", "revision"],
             "type": "object"
           },
+          "MediaReference": {
+            "additionalProperties": false,
+            "description": "An immutable read reference plus the label and modality needed if it cannot be replayed.",
+            "properties": {
+              "audio": {
+                "type": "boolean"
+              },
+              "name": {
+                "type": "string"
+              },
+              "selection": {
+                "$ref": "#/components/schemas/ModelMedia"
+              }
+            },
+            "required": ["selection", "name"],
+            "type": "object"
+          },
           "MessageReadCoverage": {
             "additionalProperties": false,
             "properties": {
@@ -34464,7 +34622,7 @@
           },
           "ModelFileSelection": {
             "additionalProperties": false,
-            "description": "A one-inference file reference can additionally name a creator-owned Subnode Area.",
+            "description": "A file reference can additionally name a creator-owned Subnode Area.",
             "properties": {
               "area_id": {
                 "format": "uuid",
@@ -34504,7 +34662,7 @@
                 "$ref": "#/components/schemas/PageImageSelection"
               }
             ],
-            "description": "One input selected for a model request. A file selection keeps its stored\nshape."
+            "description": "An input selected for the Run's model. A file selection keeps its stored shape."
           },
           "ModelResponse": {
             "additionalProperties": false,
@@ -35026,6 +35184,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -36789,6 +36948,7 @@
                 "type": "integer"
               },
               "inferred_selected_media": {
+                "description": "First delivery in this response. Anchored selections replay from history after a correction.",
                 "items": {
                   "$ref": "#/components/schemas/ModelMedia"
                 },
@@ -38194,6 +38354,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -39159,6 +39321,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -39356,6 +39520,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -39958,6 +40124,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -40612,6 +40780,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -40686,6 +40856,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -45621,6 +45793,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -45742,6 +45916,9 @@
                   "type": "string"
                 },
                 "type": "object"
+              },
+              "playbook": {
+                "description": "Full config of this exact readable Playbook, covered by the entry digest."
               },
               "previous_version": {
                 "description": "The earlier approved version used for the consent comparison, if visible.",
@@ -45889,6 +46066,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -46193,6 +46372,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -46338,6 +46519,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -46483,6 +46666,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -46645,6 +46830,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -46807,6 +46994,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -49935,7 +50124,7 @@
           },
           "ModelFileSelection": {
             "additionalProperties": false,
-            "description": "A one-inference file reference can additionally name a creator-owned Subnode Area.",
+            "description": "A file reference can additionally name a creator-owned Subnode Area.",
             "properties": {
               "area_id": {
                 "format": "uuid",
@@ -49975,7 +50164,7 @@
                 "$ref": "#/components/schemas/PageImageSelection"
               }
             ],
-            "description": "One input selected for a model request. A file selection keeps its stored\nshape."
+            "description": "An input selected for the Run's model. A file selection keeps its stored shape."
           },
           "ModelResponse": {
             "additionalProperties": false,
@@ -51171,6 +51360,7 @@
                 "type": "integer"
               },
               "inferred_selected_media": {
+                "description": "First delivery in this response. Anchored selections replay from history after a correction.",
                 "items": {
                   "$ref": "#/components/schemas/ModelMedia"
                 },
@@ -53117,6 +53307,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -54791,7 +54983,7 @@
           },
           "ModelFileSelection": {
             "additionalProperties": false,
-            "description": "A one-inference file reference can additionally name a creator-owned Subnode Area.",
+            "description": "A file reference can additionally name a creator-owned Subnode Area.",
             "properties": {
               "area_id": {
                 "format": "uuid",
@@ -54831,7 +55023,7 @@
                 "$ref": "#/components/schemas/PageImageSelection"
               }
             ],
-            "description": "One input selected for a model request. A file selection keeps its stored\nshape."
+            "description": "An input selected for the Run's model. A file selection keeps its stored shape."
           },
           "ModelResponse": {
             "additionalProperties": false,
@@ -56027,6 +56219,7 @@
                 "type": "integer"
               },
               "inferred_selected_media": {
+                "description": "First delivery in this response. Anchored selections replay from history after a correction.",
                 "items": {
                   "$ref": "#/components/schemas/ModelMedia"
                 },
@@ -57306,6 +57499,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -57442,10 +57637,34 @@
               },
               "script": {
                 "$ref": "#/components/schemas/Script"
+              },
+              "while_busy": {
+                "$ref": "#/components/schemas/WhileBusy",
+                "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
               }
             },
-            "required": ["script", "every_seconds"],
+            "required": ["script", "every_seconds", "while_busy"],
             "type": "object"
+          },
+          "WhileBusy": {
+            "description": "What a Duty does when an event arrives while a Run of the Duty is already\nopen (#1656).",
+            "oneOf": [
+              {
+                "description": "Skip the event immediately when it reaches decision (existing behavior).",
+                "enum": ["skip"],
+                "type": "string"
+              },
+              {
+                "description": "Keep the event pending until the Duty is free.",
+                "enum": ["all"],
+                "type": "string"
+              },
+              {
+                "description": "Only for `topic` triggers: coalesce pending events with the same key.",
+                "enum": ["latest_per_key"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -57786,6 +58005,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -57922,10 +58143,34 @@
               },
               "script": {
                 "$ref": "#/components/schemas/Script"
+              },
+              "while_busy": {
+                "$ref": "#/components/schemas/WhileBusy",
+                "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
               }
             },
-            "required": ["script", "every_seconds"],
+            "required": ["script", "every_seconds", "while_busy"],
             "type": "object"
+          },
+          "WhileBusy": {
+            "description": "What a Duty does when an event arrives while a Run of the Duty is already\nopen (#1656).",
+            "oneOf": [
+              {
+                "description": "Skip the event immediately when it reaches decision (existing behavior).",
+                "enum": ["skip"],
+                "type": "string"
+              },
+              {
+                "description": "Keep the event pending until the Duty is free.",
+                "enum": ["all"],
+                "type": "string"
+              },
+              {
+                "description": "Only for `topic` triggers: coalesce pending events with the same key.",
+                "enum": ["latest_per_key"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -58263,6 +58508,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -58399,10 +58646,34 @@
               },
               "script": {
                 "$ref": "#/components/schemas/Script"
+              },
+              "while_busy": {
+                "$ref": "#/components/schemas/WhileBusy",
+                "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
               }
             },
-            "required": ["script", "every_seconds"],
+            "required": ["script", "every_seconds", "while_busy"],
             "type": "object"
+          },
+          "WhileBusy": {
+            "description": "What a Duty does when an event arrives while a Run of the Duty is already\nopen (#1656).",
+            "oneOf": [
+              {
+                "description": "Skip the event immediately when it reaches decision (existing behavior).",
+                "enum": ["skip"],
+                "type": "string"
+              },
+              {
+                "description": "Keep the event pending until the Duty is free.",
+                "enum": ["all"],
+                "type": "string"
+              },
+              {
+                "description": "Only for `topic` triggers: coalesce pending events with the same key.",
+                "enum": ["latest_per_key"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -58592,6 +58863,11 @@
                 "description": "A newer version of its Agent the Requester could move it to.",
                 "type": ["string", "null"]
               },
+              "oldest_waiting_at": {
+                "description": "When the oldest currently pending event was received, if any (#1656).",
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
               "script_versions": {
                 "description": "Saved versions of its Router and Watcher with their authors, newest\nfirst (#1011).",
                 "items": {
@@ -58616,6 +58892,12 @@
                   "$ref": "#/components/schemas/Tick"
                 },
                 "type": "array"
+              },
+              "waiting_count": {
+                "description": "Pending events currently waiting in this Duty's durable intake (#1656).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
               }
             },
             "required": [
@@ -58624,6 +58906,8 @@
               "newer_agent_version",
               "template_update",
               "script_versions",
+              "waiting_count",
+              "oldest_waiting_at",
               "may_edit",
               "may_administer"
             ],
@@ -58922,6 +59206,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -59186,10 +59472,34 @@
               },
               "script": {
                 "$ref": "#/components/schemas/Script"
+              },
+              "while_busy": {
+                "$ref": "#/components/schemas/WhileBusy",
+                "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
               }
             },
-            "required": ["script", "every_seconds"],
+            "required": ["script", "every_seconds", "while_busy"],
             "type": "object"
+          },
+          "WhileBusy": {
+            "description": "What a Duty does when an event arrives while a Run of the Duty is already\nopen (#1656).",
+            "oneOf": [
+              {
+                "description": "Skip the event immediately when it reaches decision (existing behavior).",
+                "enum": ["skip"],
+                "type": "string"
+              },
+              {
+                "description": "Keep the event pending until the Duty is free.",
+                "enum": ["all"],
+                "type": "string"
+              },
+              {
+                "description": "Only for `topic` triggers: coalesce pending events with the same key.",
+                "enum": ["latest_per_key"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -59527,6 +59837,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -59663,10 +59975,34 @@
               },
               "script": {
                 "$ref": "#/components/schemas/Script"
+              },
+              "while_busy": {
+                "$ref": "#/components/schemas/WhileBusy",
+                "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
               }
             },
-            "required": ["script", "every_seconds"],
+            "required": ["script", "every_seconds", "while_busy"],
             "type": "object"
+          },
+          "WhileBusy": {
+            "description": "What a Duty does when an event arrives while a Run of the Duty is already\nopen (#1656).",
+            "oneOf": [
+              {
+                "description": "Skip the event immediately when it reaches decision (existing behavior).",
+                "enum": ["skip"],
+                "type": "string"
+              },
+              {
+                "description": "Keep the event pending until the Duty is free.",
+                "enum": ["all"],
+                "type": "string"
+              },
+              {
+                "description": "Only for `topic` triggers: coalesce pending events with the same key.",
+                "enum": ["latest_per_key"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -60004,6 +60340,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -60140,10 +60478,34 @@
               },
               "script": {
                 "$ref": "#/components/schemas/Script"
+              },
+              "while_busy": {
+                "$ref": "#/components/schemas/WhileBusy",
+                "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
               }
             },
-            "required": ["script", "every_seconds"],
+            "required": ["script", "every_seconds", "while_busy"],
             "type": "object"
+          },
+          "WhileBusy": {
+            "description": "What a Duty does when an event arrives while a Run of the Duty is already\nopen (#1656).",
+            "oneOf": [
+              {
+                "description": "Skip the event immediately when it reaches decision (existing behavior).",
+                "enum": ["skip"],
+                "type": "string"
+              },
+              {
+                "description": "Keep the event pending until the Duty is free.",
+                "enum": ["all"],
+                "type": "string"
+              },
+              {
+                "description": "Only for `topic` triggers: coalesce pending events with the same key.",
+                "enum": ["latest_per_key"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -60481,6 +60843,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -60617,10 +60981,34 @@
               },
               "script": {
                 "$ref": "#/components/schemas/Script"
+              },
+              "while_busy": {
+                "$ref": "#/components/schemas/WhileBusy",
+                "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
               }
             },
-            "required": ["script", "every_seconds"],
+            "required": ["script", "every_seconds", "while_busy"],
             "type": "object"
+          },
+          "WhileBusy": {
+            "description": "What a Duty does when an event arrives while a Run of the Duty is already\nopen (#1656).",
+            "oneOf": [
+              {
+                "description": "Skip the event immediately when it reaches decision (existing behavior).",
+                "enum": ["skip"],
+                "type": "string"
+              },
+              {
+                "description": "Keep the event pending until the Duty is free.",
+                "enum": ["all"],
+                "type": "string"
+              },
+              {
+                "description": "Only for `topic` triggers: coalesce pending events with the same key.",
+                "enum": ["latest_per_key"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -60958,6 +61346,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -61094,10 +61484,34 @@
               },
               "script": {
                 "$ref": "#/components/schemas/Script"
+              },
+              "while_busy": {
+                "$ref": "#/components/schemas/WhileBusy",
+                "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
               }
             },
-            "required": ["script", "every_seconds"],
+            "required": ["script", "every_seconds", "while_busy"],
             "type": "object"
+          },
+          "WhileBusy": {
+            "description": "What a Duty does when an event arrives while a Run of the Duty is already\nopen (#1656).",
+            "oneOf": [
+              {
+                "description": "Skip the event immediately when it reaches decision (existing behavior).",
+                "enum": ["skip"],
+                "type": "string"
+              },
+              {
+                "description": "Keep the event pending until the Duty is free.",
+                "enum": ["all"],
+                "type": "string"
+              },
+              {
+                "description": "Only for `topic` triggers: coalesce pending events with the same key.",
+                "enum": ["latest_per_key"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -61856,6 +62270,9 @@
           "TriggerView": {
             "description": "A Duty Trigger as its Duty's page shows it.",
             "properties": {
+              "allow_own_events": {
+                "type": "boolean"
+              },
               "created_at": {
                 "format": "date-time",
                 "type": "string"
@@ -61882,11 +62299,16 @@
               "url": {
                 "description": "Where a webhook trigger receives events.",
                 "type": ["string", "null"]
+              },
+              "while_busy": {
+                "$ref": "#/components/schemas/WhileBusy"
               }
             },
             "required": [
               "id",
               "duty_id",
+              "while_busy",
+              "allow_own_events",
               "created_at",
               "created_by",
               "url",
@@ -61894,6 +62316,26 @@
               "node_id"
             ],
             "type": "object"
+          },
+          "WhileBusy": {
+            "description": "What a Duty does when an event arrives while a Run of the Duty is already\nopen (#1656).",
+            "oneOf": [
+              {
+                "description": "Skip the event immediately when it reaches decision (existing behavior).",
+                "enum": ["skip"],
+                "type": "string"
+              },
+              {
+                "description": "Keep the event pending until the Duty is free.",
+                "enum": ["all"],
+                "type": "string"
+              },
+              {
+                "description": "Only for `topic` triggers: coalesce pending events with the same key.",
+                "enum": ["latest_per_key"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -61919,6 +62361,9 @@
           "TriggerView": {
             "description": "A Duty Trigger as its Duty's page shows it.",
             "properties": {
+              "allow_own_events": {
+                "type": "boolean"
+              },
               "created_at": {
                 "format": "date-time",
                 "type": "string"
@@ -61945,11 +62390,16 @@
               "url": {
                 "description": "Where a webhook trigger receives events.",
                 "type": ["string", "null"]
+              },
+              "while_busy": {
+                "$ref": "#/components/schemas/WhileBusy"
               }
             },
             "required": [
               "id",
               "duty_id",
+              "while_busy",
+              "allow_own_events",
               "created_at",
               "created_by",
               "url",
@@ -61957,6 +62407,26 @@
               "node_id"
             ],
             "type": "object"
+          },
+          "WhileBusy": {
+            "description": "What a Duty does when an event arrives while a Run of the Duty is already\nopen (#1656).",
+            "oneOf": [
+              {
+                "description": "Skip the event immediately when it reaches decision (existing behavior).",
+                "enum": ["skip"],
+                "type": "string"
+              },
+              {
+                "description": "Keep the event pending until the Duty is free.",
+                "enum": ["all"],
+                "type": "string"
+              },
+              {
+                "description": "Only for `topic` triggers: coalesce pending events with the same key.",
+                "enum": ["latest_per_key"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -62007,6 +62477,9 @@
           "TriggerView": {
             "description": "A Duty Trigger as its Duty's page shows it.",
             "properties": {
+              "allow_own_events": {
+                "type": "boolean"
+              },
               "created_at": {
                 "format": "date-time",
                 "type": "string"
@@ -62033,11 +62506,16 @@
               "url": {
                 "description": "Where a webhook trigger receives events.",
                 "type": ["string", "null"]
+              },
+              "while_busy": {
+                "$ref": "#/components/schemas/WhileBusy"
               }
             },
             "required": [
               "id",
               "duty_id",
+              "while_busy",
+              "allow_own_events",
               "created_at",
               "created_by",
               "url",
@@ -62045,6 +62523,26 @@
               "node_id"
             ],
             "type": "object"
+          },
+          "WhileBusy": {
+            "description": "What a Duty does when an event arrives while a Run of the Duty is already\nopen (#1656).",
+            "oneOf": [
+              {
+                "description": "Skip the event immediately when it reaches decision (existing behavior).",
+                "enum": ["skip"],
+                "type": "string"
+              },
+              {
+                "description": "Keep the event pending until the Duty is free.",
+                "enum": ["all"],
+                "type": "string"
+              },
+              {
+                "description": "Only for `topic` triggers: coalesce pending events with the same key.",
+                "enum": ["latest_per_key"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -62060,31 +62558,65 @@
     "method": "GET",
     "name": "duty-events",
     "path": "/api/duties/{id}/events",
-    "query_parameters": [],
+    "query_parameters": ["before_seq"],
     "responses": {
       "200": {
         "definitions": {
           "DutyEvent": {
             "description": "One event a Duty received.",
             "properties": {
+              "attempts": {
+                "format": "int32",
+                "type": "integer"
+              },
+              "cause_duty_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "cause_task_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "chain_depth": {
+                "format": "int32",
+                "type": "integer"
+              },
               "duty_id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "event_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "event_key": {
+                "type": ["string", "null"]
               },
               "id": {
                 "format": "uuid",
                 "type": "string"
               },
+              "next_retry_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
               "outcome": {
                 "$ref": "#/components/schemas/EventOutcome"
               },
               "payload": {},
+              "payload_visible": {
+                "type": "boolean"
+              },
               "reason": {
                 "type": ["string", "null"]
               },
               "received_at": {
                 "format": "date-time",
                 "type": "string"
+              },
+              "redelivered_from": {
+                "format": "uuid",
+                "type": ["string", "null"]
               },
               "router": {
                 "anyOf": [
@@ -62097,8 +62629,18 @@
                 ],
                 "description": "What the Duty's Router decided, once it has (#1011 D3)."
               },
+              "seq": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "source": {
+                "$ref": "#/components/schemas/EventSource"
+              },
               "task_id": {
                 "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "topic": {
                 "type": ["string", "null"]
               },
               "trigger_id": {
@@ -62110,8 +62652,14 @@
               "id",
               "duty_id",
               "trigger_id",
+              "seq",
+              "source",
+              "event_id",
+              "chain_depth",
+              "attempts",
               "received_at",
               "payload",
+              "payload_visible",
               "outcome",
               "reason",
               "task_id"
@@ -62121,6 +62669,21 @@
           "EventOutcome": {
             "description": "What became of one event.",
             "oneOf": [
+              {
+                "description": "Recorded in `duty_events` and waiting to be decided (#1656).",
+                "enum": ["pending"],
+                "type": "string"
+              },
+              {
+                "description": "Replaced by a newer event with the same key under `latest_per_key` (#1656).",
+                "enum": ["superseded"],
+                "type": "string"
+              },
+              {
+                "description": "Filtered out before starting a Task (#1656).",
+                "enum": ["filtered"],
+                "type": "string"
+              },
               {
                 "description": "It started a new Task of the Duty.",
                 "enum": ["started"],
@@ -62157,6 +62720,18 @@
                 "type": "string"
               }
             ]
+          },
+          "EventSource": {
+            "description": "How an event entered a Duty's durable intake (#1656).",
+            "enum": [
+              "webhook",
+              "duty_completed",
+              "node_event",
+              "watcher",
+              "topic",
+              "delayed"
+            ],
+            "type": "string"
           },
           "RouterAction": {
             "description": "What a Router decided about one event.",
@@ -62263,6 +62838,21 @@
           "EventOutcome": {
             "description": "What became of one event.",
             "oneOf": [
+              {
+                "description": "Recorded in `duty_events` and waiting to be decided (#1656).",
+                "enum": ["pending"],
+                "type": "string"
+              },
+              {
+                "description": "Replaced by a newer event with the same key under `latest_per_key` (#1656).",
+                "enum": ["superseded"],
+                "type": "string"
+              },
+              {
+                "description": "Filtered out before starting a Task (#1656).",
+                "enum": ["filtered"],
+                "type": "string"
+              },
               {
                 "description": "It started a new Task of the Duty.",
                 "enum": ["started"],
@@ -63158,6 +63748,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -63433,6 +64025,21 @@
             "description": "What became of one event.",
             "oneOf": [
               {
+                "description": "Recorded in `duty_events` and waiting to be decided (#1656).",
+                "enum": ["pending"],
+                "type": "string"
+              },
+              {
+                "description": "Replaced by a newer event with the same key under `latest_per_key` (#1656).",
+                "enum": ["superseded"],
+                "type": "string"
+              },
+              {
+                "description": "Filtered out before starting a Task (#1656).",
+                "enum": ["filtered"],
+                "type": "string"
+              },
+              {
                 "description": "It started a new Task of the Duty.",
                 "enum": ["started"],
                 "type": "string"
@@ -63687,10 +64294,34 @@
               },
               "script": {
                 "$ref": "#/components/schemas/Script"
+              },
+              "while_busy": {
+                "$ref": "#/components/schemas/WhileBusy",
+                "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
               }
             },
-            "required": ["script", "every_seconds"],
+            "required": ["script", "every_seconds", "while_busy"],
             "type": "object"
+          },
+          "WhileBusy": {
+            "description": "What a Duty does when an event arrives while a Run of the Duty is already\nopen (#1656).",
+            "oneOf": [
+              {
+                "description": "Skip the event immediately when it reaches decision (existing behavior).",
+                "enum": ["skip"],
+                "type": "string"
+              },
+              {
+                "description": "Keep the event pending until the Duty is free.",
+                "enum": ["all"],
+                "type": "string"
+              },
+              {
+                "description": "Only for `topic` triggers: coalesce pending events with the same key.",
+                "enum": ["latest_per_key"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -64043,6 +64674,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -64179,10 +64812,34 @@
               },
               "script": {
                 "$ref": "#/components/schemas/Script"
+              },
+              "while_busy": {
+                "$ref": "#/components/schemas/WhileBusy",
+                "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
               }
             },
-            "required": ["script", "every_seconds"],
+            "required": ["script", "every_seconds", "while_busy"],
             "type": "object"
+          },
+          "WhileBusy": {
+            "description": "What a Duty does when an event arrives while a Run of the Duty is already\nopen (#1656).",
+            "oneOf": [
+              {
+                "description": "Skip the event immediately when it reaches decision (existing behavior).",
+                "enum": ["skip"],
+                "type": "string"
+              },
+              {
+                "description": "Keep the event pending until the Duty is free.",
+                "enum": ["all"],
+                "type": "string"
+              },
+              {
+                "description": "Only for `topic` triggers: coalesce pending events with the same key.",
+                "enum": ["latest_per_key"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -64627,6 +65284,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -64763,10 +65422,34 @@
               },
               "script": {
                 "$ref": "#/components/schemas/Script"
+              },
+              "while_busy": {
+                "$ref": "#/components/schemas/WhileBusy",
+                "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
               }
             },
-            "required": ["script", "every_seconds"],
+            "required": ["script", "every_seconds", "while_busy"],
             "type": "object"
+          },
+          "WhileBusy": {
+            "description": "What a Duty does when an event arrives while a Run of the Duty is already\nopen (#1656).",
+            "oneOf": [
+              {
+                "description": "Skip the event immediately when it reaches decision (existing behavior).",
+                "enum": ["skip"],
+                "type": "string"
+              },
+              {
+                "description": "Keep the event pending until the Duty is free.",
+                "enum": ["all"],
+                "type": "string"
+              },
+              {
+                "description": "Only for `topic` triggers: coalesce pending events with the same key.",
+                "enum": ["latest_per_key"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -65146,6 +65829,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -65282,10 +65967,34 @@
               },
               "script": {
                 "$ref": "#/components/schemas/Script"
+              },
+              "while_busy": {
+                "$ref": "#/components/schemas/WhileBusy",
+                "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
               }
             },
-            "required": ["script", "every_seconds"],
+            "required": ["script", "every_seconds", "while_busy"],
             "type": "object"
+          },
+          "WhileBusy": {
+            "description": "What a Duty does when an event arrives while a Run of the Duty is already\nopen (#1656).",
+            "oneOf": [
+              {
+                "description": "Skip the event immediately when it reaches decision (existing behavior).",
+                "enum": ["skip"],
+                "type": "string"
+              },
+              {
+                "description": "Keep the event pending until the Duty is free.",
+                "enum": ["all"],
+                "type": "string"
+              },
+              {
+                "description": "Only for `topic` triggers: coalesce pending events with the same key.",
+                "enum": ["latest_per_key"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -65375,6 +66084,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -65449,6 +66160,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -65870,6 +66583,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -66000,6 +66715,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -66114,6 +66831,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -66161,6 +66880,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -66688,6 +67409,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -66998,6 +67721,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -68119,6 +68844,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -68343,6 +69070,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -68483,6 +69212,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -68545,6 +69276,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -68738,6 +69471,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -68967,6 +69702,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -69128,6 +69865,21 @@
             "required": ["kind", "ref"],
             "type": "object"
           },
+          "SendHoldView": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "participant": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "participant", "reason"],
+            "type": "object"
+          },
           "SharedOutageHold": {
             "description": "ADR 0184 Shared Outage hold (e.g. ACP subscription allowance exhaustion or provider outage).",
             "properties": {
@@ -69233,6 +69985,9 @@
           },
           "ThreadCardTopology": {
             "properties": {
+              "can_lift_send_hold": {
+                "type": "boolean"
+              },
               "can_write": {
                 "type": "boolean"
               },
@@ -69268,6 +70023,12 @@
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "send_holds": {
+                "items": {
+                  "$ref": "#/components/schemas/SendHoldView"
+                },
+                "type": "array"
               },
               "task_plan": {
                 "anyOf": [
@@ -69309,6 +70070,7 @@
               "topology",
               "can_write",
               "participants",
+              "can_lift_send_hold",
               "rounds_cap"
             ],
             "type": "object"
@@ -69509,6 +70271,9 @@
               {
                 "additionalProperties": false,
                 "properties": {
+                  "agent": {
+                    "type": ["string", "null"]
+                  },
                   "id": {
                     "type": "string"
                   },
@@ -69940,6 +70705,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -70233,6 +71000,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -70394,6 +71163,21 @@
             "required": ["kind", "ref"],
             "type": "object"
           },
+          "SendHoldView": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "participant": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "participant", "reason"],
+            "type": "object"
+          },
           "SharedOutageHold": {
             "description": "ADR 0184 Shared Outage hold (e.g. ACP subscription allowance exhaustion or provider outage).",
             "properties": {
@@ -70499,6 +71283,9 @@
           },
           "ThreadCardTopology": {
             "properties": {
+              "can_lift_send_hold": {
+                "type": "boolean"
+              },
               "can_write": {
                 "type": "boolean"
               },
@@ -70534,6 +71321,12 @@
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "send_holds": {
+                "items": {
+                  "$ref": "#/components/schemas/SendHoldView"
+                },
+                "type": "array"
               },
               "task_plan": {
                 "anyOf": [
@@ -70575,6 +71368,7 @@
               "topology",
               "can_write",
               "participants",
+              "can_lift_send_hold",
               "rounds_cap"
             ],
             "type": "object"
@@ -70775,6 +71569,9 @@
               {
                 "additionalProperties": false,
                 "properties": {
+                  "agent": {
+                    "type": ["string", "null"]
+                  },
                   "id": {
                     "type": "string"
                   },
@@ -71146,6 +71943,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -71488,6 +72287,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -71617,6 +72418,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -72433,6 +73235,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -72658,6 +73462,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -72798,6 +73604,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -72858,6 +73666,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -73759,6 +74569,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -73888,6 +74700,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -74086,7 +74899,6 @@
               "reachability",
               "carriers",
               "cycles",
-              "expansion",
               "people_and_nodes",
               "boards",
               "simple_passing",
@@ -74243,6 +75055,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -74372,6 +75186,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -74586,7 +75401,6 @@
               "reachability",
               "carriers",
               "cycles",
-              "expansion",
               "people_and_nodes",
               "boards",
               "simple_passing",
@@ -74640,5 +75454,261 @@
     },
     "source": "server/src/apps/workspaces/views/management.rs",
     "uuid_parameters": ["id"]
+  },
+  {
+    "json": false,
+    "method": "POST",
+    "name": "duty-event-redeliver",
+    "path": "/api/duties/{id}/events/{event}/redeliver",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "DutyEvent": {
+            "description": "One event a Duty received.",
+            "properties": {
+              "attempts": {
+                "format": "int32",
+                "type": "integer"
+              },
+              "cause_duty_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "cause_task_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "chain_depth": {
+                "format": "int32",
+                "type": "integer"
+              },
+              "duty_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "event_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "event_key": {
+                "type": ["string", "null"]
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "next_retry_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "outcome": {
+                "$ref": "#/components/schemas/EventOutcome"
+              },
+              "payload": {},
+              "payload_visible": {
+                "type": "boolean"
+              },
+              "reason": {
+                "type": ["string", "null"]
+              },
+              "received_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "redelivered_from": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "router": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/RouterAction"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "What the Duty's Router decided, once it has (#1011 D3)."
+              },
+              "seq": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "source": {
+                "$ref": "#/components/schemas/EventSource"
+              },
+              "task_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "topic": {
+                "type": ["string", "null"]
+              },
+              "trigger_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "duty_id",
+              "trigger_id",
+              "seq",
+              "source",
+              "event_id",
+              "chain_depth",
+              "attempts",
+              "received_at",
+              "payload",
+              "payload_visible",
+              "outcome",
+              "reason",
+              "task_id"
+            ],
+            "type": "object"
+          },
+          "EventOutcome": {
+            "description": "What became of one event.",
+            "oneOf": [
+              {
+                "description": "Recorded in `duty_events` and waiting to be decided (#1656).",
+                "enum": ["pending"],
+                "type": "string"
+              },
+              {
+                "description": "Replaced by a newer event with the same key under `latest_per_key` (#1656).",
+                "enum": ["superseded"],
+                "type": "string"
+              },
+              {
+                "description": "Filtered out before starting a Task (#1656).",
+                "enum": ["filtered"],
+                "type": "string"
+              },
+              {
+                "description": "It started a new Task of the Duty.",
+                "enum": ["started"],
+                "type": "string"
+              },
+              {
+                "description": "It woke the Task that booked it.",
+                "enum": ["delivered"],
+                "type": "string"
+              },
+              {
+                "description": "It started nothing; the reason says why.",
+                "enum": ["skipped"],
+                "type": "string"
+              },
+              {
+                "description": "Starting its Task was refused, or its Router failed; the reason says why.",
+                "enum": ["failed"],
+                "type": "string"
+              },
+              {
+                "description": "The Duty's Router is deciding what it does (#1011 D3).",
+                "enum": ["routing"],
+                "type": "string"
+              },
+              {
+                "description": "The Router dropped it, or a Watcher reported more than a run may.",
+                "enum": ["dropped"],
+                "type": "string"
+              },
+              {
+                "description": "The Router did the work itself.",
+                "enum": ["acted"],
+                "type": "string"
+              }
+            ]
+          },
+          "EventSource": {
+            "description": "How an event entered a Duty's durable intake (#1656).",
+            "enum": [
+              "webhook",
+              "duty_completed",
+              "node_event",
+              "watcher",
+              "topic",
+              "delayed"
+            ],
+            "type": "string"
+          },
+          "RouterAction": {
+            "description": "What a Router decided about one event.",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "description": "Nothing more happens. (Struct variants, so `deny_unknown_fields`\nrefuses extra fields beside the tag.)",
+                "properties": {
+                  "action": {
+                    "enum": ["drop"],
+                    "type": "string"
+                  }
+                },
+                "required": ["action"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "The script did the work itself.",
+                "properties": {
+                  "action": {
+                    "enum": ["act"],
+                    "type": "string"
+                  }
+                },
+                "required": ["action"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Start a model Task in the Duty's Thread. The Task keeps the Duty's\nown title; the Router's title and description reach the Agent only\nas data, beside the event they were computed from.",
+                "properties": {
+                  "action": {
+                    "enum": ["task"],
+                    "type": "string"
+                  },
+                  "description": {
+                    "default": "",
+                    "type": "string"
+                  },
+                  "title": {
+                    "type": "string"
+                  }
+                },
+                "required": ["action", "title", "description"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Hand the input to an open Task of the Duty and wake it.",
+                "properties": {
+                  "action": {
+                    "enum": ["deliver"],
+                    "type": "string"
+                  },
+                  "input": {
+                    "type": "string"
+                  },
+                  "task_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": ["action", "task_id", "input"],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/DutyEvent"
+        }
+      }
+    },
+    "source": "server/src/apps/workspaces/views/duty_events.rs",
+    "uuid_parameters": ["event", "id"]
   }
 ]

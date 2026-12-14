@@ -740,6 +740,36 @@ pub mod tool {
 		#[serde(default)]
 		pub payload: serde_json::Value,
 	}
+
+	/// Emit an event on a topic of a Node in this Tenant (#1656, ADR 0214).
+	#[derive(Debug, Clone, Deserialize, JsonSchema)]
+	#[serde(deny_unknown_fields)]
+	pub struct EventEmit {
+		/// Topic name on the target Node (1 to 256 bytes).
+		pub topic: String,
+		/// Target Node name in this Tenant; defaults to the calling Run's Node.
+		#[serde(default)]
+		pub node: Option<String>,
+		/// The event payload: JSON of at most 256 KiB. The receiving Duty reads it as data.
+		#[serde(default)]
+		pub payload: serde_json::Value,
+		/// Correlation / deduplication key for `latest_per_key` or Delayed Event upserts.
+		#[serde(default)]
+		pub key: Option<String>,
+		/// Optional RFC 3339 timestamp to schedule a Delayed Event (#1656).
+		#[serde(default)]
+		pub deliver_at: Option<chrono::DateTime<chrono::Utc>>,
+	}
+
+	/// Cancel a scheduled Delayed Event identified by `(node, topic, key)` (#1656).
+	#[derive(Debug, Clone, Deserialize, JsonSchema)]
+	#[serde(deny_unknown_fields)]
+	pub struct EventCancel {
+		pub topic: String,
+		#[serde(default)]
+		pub node: Option<String>,
+		pub key: String,
+	}
 }
 
 #[cfg(test)]
