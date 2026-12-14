@@ -880,3 +880,45 @@ async fn peer_tool_discovery_reads_the_receivers_current_allowance_and_block(
 	}
 	p.close().await;
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn remote_run_thread_read_normalizes_empty_and_current_selectors_while_refusing_unrelated(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	let run = p.run().await;
+	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	let unrelated_thread = Uuid::new_v4();
+	{
+		let mut calls = p.model.material_calls.lock().await;
+		calls.push_back(("thread_read".into(), json!({"kind":"task","id":p.task})));
+		calls.push_back((
+			"thread_read".into(),
+			json!({"kind":"task","id":p.task,"thread_id":""}),
+		));
+		calls.push_back((
+			"thread_read".into(),
+			json!({"kind":"task","id":p.task,"thread_id":run.thread_id}),
+		));
+		calls.push_back((
+			"thread_read".into(),
+			json!({"kind":"task","id":p.task,"thread_id":unrelated_thread}),
+		));
+	}
+	for round in 1..=3 {
+		let read = read_result(&p, round).await;
+		assert!(
+			read["content"]
+				.as_str()
+				.is_some_and(|content| content.contains(&task.title)),
+			"round {round}: {read}"
+		);
+	}
+	let refused = read_result(&p, 4).await;
+	assert!(
+		refused["error"].is_string(),
+		"unrelated thread must refuse without retrying locally: {refused}"
+	);
+	p.close().await;
+}

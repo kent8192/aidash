@@ -117,6 +117,7 @@ struct State {
 	requests: Mutex<Vec<ModelRequest>>,
 	workspace_events: Mutex<Vec<ThreadEvent>>,
 	/// The Task Plan activity the store reports for a Conductor Run.
+	held_work_revision: Mutex<Option<u64>>,
 	plan_activity: Mutex<Option<aidash_application::ports::execution::PlanActivity>>,
 	/// How many older events the store left out of `workspace_events`.
 	events_dropped: AtomicU64,
@@ -437,6 +438,9 @@ fn unexpected(operation: &str) -> ! {
 
 #[async_trait]
 impl ExecutionStore for Backend {
+	async fn held_work_revision(&self, _: &Run) -> Result<Option<u64>> {
+		Ok(*self.0.held_work_revision.lock().unwrap())
+	}
 	async fn task_plan_activity(
 		&self,
 		_: &Run,
@@ -1022,11 +1026,47 @@ impl ExecutionHome for Backend {
 		offset: usize,
 		maximum: usize,
 	) -> Result<Value> {
-		let _ = (kind, id, offset, maximum);
 		if self.0.fitting_denial == Some("thread_read") {
 			return Err(Error::Forbidden);
 		}
+		if !self.0.messages.is_empty() || kind == "task" {
+			self.record("home.read_record_chunk");
+			let record = self.read_record(kind, id).await?;
+			return Ok(aidash_domain::context::observation::chunk_record(
+				record, kind, id, offset, maximum,
+			)?);
+		}
+		let _ = (offset, maximum);
 		unexpected("ExecutionHome.read_record_chunk")
+	}
+	async fn read_subnode_record_chunk(
+		&self,
+		thread: Uuid,
+		kind: &str,
+		id: &str,
+		offset: usize,
+		maximum: usize,
+	) -> Result<Value> {
+		self.record("home.read_subnode_record_chunk");
+		let current_thread = self.task_value().thread_id;
+		if thread != current_thread
+			&& let Some(message) = self
+				.0
+				.messages
+				.iter()
+				.find(|message| message.id.to_string() == id && message.thread_id == thread)
+		{
+			return Ok(aidash_domain::context::observation::chunk_record(
+				json!(message),
+				kind,
+				id,
+				offset,
+				maximum,
+			)?);
+		}
+		Err(Error::Invalid(format!(
+			"{kind} {id} is not in the Thread this call reads. To read a Subnode this Run created, pass its thread_id. Do not repeat this call unchanged."
+		)))
 	}
 	async fn observation(&self, offset: usize, limit: usize) -> Result<Value> {
 		let _ = (offset, limit);
@@ -1884,6 +1924,7 @@ fn fixture() -> Fixture {
 		semantic_failure: Mutex::new(None),
 		requests: Mutex::new(vec![]),
 		workspace_events: Mutex::new(vec![]),
+		held_work_revision: Mutex::new(None),
 		plan_activity: Mutex::new(None),
 		events_dropped: AtomicU64::new(0),
 		owned_tasks_pending: AtomicBool::new(false),
@@ -3173,6 +3214,7 @@ fn summary_dependencies_keep_a_message_whose_read_result_jev_truncated() {
 
 #[rstest]
 fn only_message_reads_among_thread_records_are_summarizable() {
+	let thread_id = Uuid::from_u128(3);
 	let mut tools = Tools::new();
 	tools.insert("renamed_reader".into(), Arc::new(RecordReader));
 	tools.insert("renamed_observer".into(), Arc::new(Observer));
@@ -3187,21 +3229,30 @@ fn only_message_reads_among_thread_records_are_summarizable() {
 		)
 	};
 	let message = json!({"kind":"message","id":Uuid::from_u128(7)});
-	assert!(summarizable(&event("renamed_reader", message), &tools));
+	assert!(summarizable(
+		&event("renamed_reader", message),
+		&tools,
+		thread_id
+	));
 	// Each of these records is filtered on its own, and a summary rechecks
 	// only message sources, so the events stay verbatim.
 	for kind in ["task", "event", "thread"] {
 		let record = json!({"kind":kind,"id":Uuid::from_u128(8)});
 		assert!(
-			!summarizable(&event("renamed_reader", record), &tools),
+			!summarizable(&event("renamed_reader", record), &tools, thread_id),
 			"{kind}"
 		);
 	}
 	assert!(!summarizable(
 		&event("renamed_observer", json!({"offset":0,"limit":20})),
-		&tools
+		&tools,
+		thread_id
 	));
-	assert!(summarizable(&event("read", json!({"path":"a"})), &tools));
+	assert!(summarizable(
+		&event("read", json!({"path":"a"})),
+		&tools,
+		thread_id
+	));
 }
 
 #[rstest]
@@ -6124,6 +6175,177 @@ async fn a_woken_shell_can_finish_when_poll_is_not_model_visible(mut fixture: Fi
 }
 
 #[rstest]
+#[case::apply("task_plan_apply")]
+#[case::observe("task_plan_observe")]
+#[tokio::test]
+async fn new_input_keeps_plan_changes_without_running_the_rest_of_the_turn(
+	mut fixture: Fixture,
+	#[case] operation: &str,
+) {
+	fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
+	respond(
+		&mut fixture.run,
+		vec![
+			call("plan", operation, json!({})),
+			call("stale", "thread_message", json!({"content":"stale"})),
+		],
+	);
+	let changes = json!([{
+		"task_id":Uuid::new_v4(), "status":"COMPLETED",
+		"thread_id":Uuid::new_v4(), "completion_message_id":Uuid::new_v4()
+	}]);
+	fixture.run.state.tool_mut().unwrap().wait_result = Some(json!({
+		"reason":"thread_event","changes":changes,"dropped_changes":2,"open_tasks":0
+	}));
+	fixture.backend.add_input("Please check the transcription.");
+	let observed = fixture.run.observed_input_seq;
+	advance_sources(&mut fixture).await.unwrap();
+	assert!(matches!(fixture.run.state, RunState::Thinking(_)));
+	assert_eq!(fixture.run.observed_input_seq, observed);
+	assert!(fixture.backend.0.invocations.lock().unwrap().is_empty());
+	let mut results = fixture
+		.run
+		.context
+		.events()
+		.filter_map(|event| match event {
+			ContextEvent::Tool { call, result, .. } => Some((call, result)),
+			_ => None,
+		});
+	let (call, result) = results.next().expect("completed plan wait");
+	assert_eq!(call.id, "plan");
+	assert_eq!(result["changes"], changes);
+	assert_eq!(result["dropped_changes"], 2);
+	assert!(results.next().is_none());
+}
+
+#[rstest]
+#[case::missing("work_return", "COMPLETED", false, None)]
+#[case::unfinished("work_return", "STARTED", false, Some("returned"))]
+#[case::refused("work_return", "COMPLETED", true, Some("returned"))]
+#[case::wrong_action("work_return", "COMPLETED", false, Some("passed"))]
+#[case::ordinary_wait("workspace_wait", "COMPLETED", false, Some("returned"))]
+fn team_wait_never_infers_acceptance(
+	#[case] name: &str,
+	#[case] status: &str,
+	#[case] agent_refusal: bool,
+	#[case] action: Option<&str>,
+) {
+	let invocation = InvocationOutcome {
+		agent_refusal,
+		status: status.into(),
+		result: action.map(|a| json!({"team_wait":true, "status":a})),
+		uncertain_reason: None,
+		retrying: false,
+		unexecuted: false,
+	};
+	let contract = aidash_domain::tool::builtin_contract(name).unwrap();
+	assert_eq!(
+		super::team_action_status(&contract.identity, &invocation),
+		None
+	);
+}
+
+#[rstest]
+#[case::return_deadline("work_return", "returned", false)]
+#[case::pass_before_deadline("pass", "passed", true)]
+#[case::ask_before_deadline("ask", "asked", true)]
+#[tokio::test]
+async fn team_wait_reports_the_committed_action_and_wake_reason(
+	mut fixture: Fixture,
+	#[case] name: &str,
+	#[case] status: &str,
+	#[case] early: bool,
+) {
+	let tool = Scripted::new(
+		ToolSpec {
+			name: name.into(),
+			description: "Team action".into(),
+			parameters: json!({"type":"object"}),
+		},
+		name,
+	);
+	*tool.outputs.lock().unwrap() = [json!({
+		"team_wait":true, "wait_seconds":3600, "status":status, "private":"not for replay"
+	})]
+	.into();
+	Arc::get_mut(&mut fixture.backend.0)
+		.unwrap()
+		.custom
+		.insert(name.into(), tool.clone());
+	respond(&mut fixture.run, vec![call("call-1", name, json!({}))]);
+	advance_sources(&mut fixture).await.unwrap();
+	assert!(fixture.run.recovery.team_wait);
+	let RunState::Waiting(wait) = &mut fixture.run.state else {
+		panic!("expected team wait")
+	};
+	let WaitingState::TaskWait { wake_at, .. } = wait.as_mut() else {
+		panic!("expected task wait")
+	};
+	if early {
+		fixture
+			.backend
+			.0
+			.workspace_events
+			.lock()
+			.unwrap()
+			.push(ThreadEvent {
+				thread_id: None,
+				completion_message_id: None,
+				generation: 1,
+				task_id: Uuid::new_v4(),
+				status: "RUNNING".into(),
+				outcome: None,
+				outcome_reason: None,
+				duty_event: Some(json!({"kind":"event"})),
+			});
+	} else {
+		*wake_at = chrono::Utc::now() - chrono::Duration::seconds(1);
+	}
+	advance_sources(&mut fixture).await.unwrap();
+	advance_sources(&mut fixture).await.unwrap();
+	let result = fixture
+		.run
+		.context
+		.events()
+		.find_map(|event| match event {
+			ContextEvent::Tool { call, result, .. } if call.name == name => Some(result),
+			_ => None,
+		})
+		.expect("team result in model context");
+	assert_eq!(tool.invocations(), 1);
+	assert_eq!(
+		result["reason"],
+		if early { "duty_event" } else { "ceiling" }
+	);
+	assert_eq!(
+		result["changes"].as_array().unwrap().len(),
+		usize::from(early)
+	);
+	assert_eq!(result["status"], status);
+	for key in ["wait_seconds", "team_wait", "private"] {
+		assert!(result.get(key).is_none());
+	}
+	advance_sources(&mut fixture).await.unwrap();
+	advance_sources(&mut fixture).await.unwrap();
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	assert_eq!(requests.len(), 1);
+	let body = requests[0].input_body();
+	let reply = body["messages"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|m| m["role"] == "tool" && m["tool_call_id"] == "call-1")
+		.expect("the resumed tool reply reaches the next model request");
+	let content = reply["content"].as_str().expect("text tool result");
+	assert!(content.contains(status), "{content}");
+	assert!(
+		content.contains(if early { "duty_event" } else { "ceiling" }),
+		"{content}"
+	);
+	assert!(!content.contains("not for replay"));
+}
+
+#[rstest]
 #[tokio::test]
 async fn thread_wait_keeps_a_task_event_that_arrived_before_wait_commit(mut fixture: Fixture) {
 	let wait = Scripted::new(
@@ -6139,6 +6361,8 @@ async fn thread_wait_keeps_a_task_event_that_arrived_before_wait_commit(mut fixt
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	state.custom.insert("workspace_wait".into(), wait);
 	state.workspace_events.lock().unwrap().push(ThreadEvent {
+		thread_id: None,
+		completion_message_id: None,
 		generation: 42,
 		task_id: task,
 		status: "COMPLETED".into(),
@@ -6178,6 +6402,8 @@ async fn thread_wait_returns_a_booked_duty_event_as_data(mut fixture: Fixture) {
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	state.custom.insert("workspace_wait".into(), wait);
 	state.workspace_events.lock().unwrap().push(ThreadEvent {
+		thread_id: None,
+		completion_message_id: None,
 		generation: 7,
 		task_id: Uuid::nil(),
 		status: "duty_event".into(),
@@ -6371,6 +6597,8 @@ async fn a_wake_says_how_many_older_changes_it_left_out(mut fixture: Fixture) {
 	state.custom.insert("workspace_wait".into(), wait);
 	state.events_dropped.store(8, Ordering::Release);
 	state.workspace_events.lock().unwrap().push(ThreadEvent {
+		thread_id: None,
+		completion_message_id: None,
 		generation: 42,
 		task_id: task,
 		status: "COMPLETED".into(),
@@ -6432,6 +6660,8 @@ async fn remote_wait_result_reports_fingerprint_change_without_task_details(mut 
 	state.remote_home = true;
 	state.custom.insert("workspace_wait".into(), wait);
 	state.workspace_events.lock().unwrap().push(ThreadEvent {
+		thread_id: None,
+		completion_message_id: None,
 		generation: 2,
 		task_id: Uuid::new_v4(),
 		status: "COMPLETED".into(),
@@ -7024,6 +7254,179 @@ async fn fitted_reads_return_the_argument_error(
 		json!({"error":message})
 	);
 	assert!(fixture.backend.0.invocations.lock().unwrap().is_empty());
+}
+
+#[rstest]
+#[case::thread_read_empty("thread_read", "thread_id", Some(json!("")))]
+#[case::thread_read_null("thread_read", "thread_id", Some(Value::Null))]
+#[case::thread_read_nil("thread_read", "thread_id", Some(json!(Uuid::nil())))]
+#[case::thread_read_current("thread_read", "thread_id", Some(json!("CURRENT")))]
+#[case::thread_read_omitted("thread_read", "thread_id", None)]
+#[case::workspace_read_empty("workspace_read", "workspace_id", Some(json!("")))]
+#[case::workspace_read_current("workspace_read", "workspace_id", Some(json!("CURRENT")))]
+#[tokio::test]
+async fn fitted_thread_read_routes_empty_omitted_and_current_selectors_without_repeat_pause(
+	mut fixture: Fixture,
+	#[case] tool_name: &'static str,
+	#[case] selector_key: &str,
+	#[case] selector: Option<Value>,
+) {
+	run_message_catch_up(&mut fixture);
+	Arc::get_mut(&mut fixture.backend.0).unwrap().tools = vec![tool_name];
+	let message_id = fixture.backend.0.messages[0].id;
+	let current_thread = fixture.run.thread_id;
+	let mut args = json!({"kind": "message", "id": message_id});
+	if let Some(value) = selector {
+		args[selector_key] = if value.as_str() == Some("CURRENT") {
+			json!(current_thread)
+		} else {
+			value
+		};
+	}
+	respond(&mut fixture.run, vec![call("read", tool_name, args)]);
+	let tool_state = fixture.run.state.tool_mut().unwrap();
+	tool_state.request_window = 120_000;
+	tool_state.run_message_catchup = true;
+	tool_state.included_input_seq = 2;
+	tool_state.run_message_summary_end_seq = 2;
+	tool_state.required_run_message_reads = vec![message_id];
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.control, RunControl::Active);
+	assert!(fixture.run.recovery.repeated_refusal.is_none());
+	let (event, saved) = last_write(&fixture);
+	assert_eq!(event, "execution.tool_recorded");
+	let result = original_tool_result(&fixture, &saved);
+	assert!(
+		result["content"]
+			.as_str()
+			.is_some_and(|text| text.contains("Also include the rollback steps.")),
+		"{result}"
+	);
+	assert!(
+		fixture
+			.backend
+			.calls()
+			.iter()
+			.all(|c| *c != "home.read_subnode_record_chunk"),
+		"{:?}",
+		fixture.backend.calls()
+	);
+	assert!(fixture.backend.calls().contains(&"home.read_record_chunk"));
+}
+
+#[rstest]
+#[tokio::test]
+async fn fitted_thread_read_routes_subnode_and_preserves_unrelated_refusal_without_local_retry(
+	mut fixture: Fixture,
+) {
+	run_message(&mut fixture);
+	let subnode_thread = Uuid::new_v4();
+	let subnode_message_id = Uuid::new_v4();
+	let own_message_id = fixture.backend.0.messages[0].id;
+	{
+		let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+		state.messages.push(Message {
+			causing_event: None,
+			dedup_key: None,
+			trace_id: None,
+			completion: None,
+			id: subnode_message_id,
+			thread_id: subnode_thread,
+			sender: "subnode-leader".into(),
+			content: "Subnode finding".into(),
+			idempotency_key: Some("sub-msg".into()),
+			created_at: fixture.run.updated_at,
+			run_id: None,
+		});
+	}
+	respond(
+		&mut fixture.run,
+		vec![call(
+			"read-subnode",
+			"thread_read",
+			json!({"kind": "message", "id": subnode_message_id, "thread_id": subnode_thread}),
+		)],
+	);
+	let tool = fixture.run.state.tool_mut().unwrap();
+	tool.request_window = 120_000;
+	tool.included_input_seq = 2;
+	advance_sources(&mut fixture).await.unwrap();
+	let (_, saved) = last_write(&fixture);
+	let subnode_result = original_tool_result(&fixture, &saved);
+	assert!(
+		subnode_result["content"]
+			.as_str()
+			.is_some_and(|text| text.contains("Subnode finding")),
+		"{subnode_result}"
+	);
+
+	// An unrelated Thread ID must still refuse without retrying on the current Thread.
+	let unrelated_thread = Uuid::new_v4();
+	fixture.backend.0.calls.lock().unwrap().clear();
+	respond(
+		&mut fixture.run,
+		vec![call(
+			"read-unrelated",
+			"thread_read",
+			json!({"kind": "message", "id": own_message_id, "thread_id": unrelated_thread}),
+		)],
+	);
+	{
+		let tool_state = fixture.run.state.tool_mut().unwrap();
+		tool_state.response_epoch = 1;
+		tool_state.included_input_seq = 2;
+		tool_state.request_window = 120_000;
+	}
+	advance_sources(&mut fixture).await.unwrap();
+	let (_, saved) = last_write(&fixture);
+	let refusal = original_tool_result(&fixture, &saved);
+	assert!(
+		refusal["error"]
+			.as_str()
+			.is_some_and(|msg| msg.contains("is not in the Thread this call reads")),
+		"{refusal}"
+	);
+	assert!(
+		!fixture.backend.calls().contains(&"home.read_record_chunk"),
+		"unrelated target refusal must never retry locally: {:?}",
+		fixture.backend.calls()
+	);
+	assert!(
+		fixture
+			.backend
+			.calls()
+			.contains(&"home.read_subnode_record_chunk")
+	);
+
+	// Non-UUID string still rejects without touching Home.
+	fixture.backend.0.calls.lock().unwrap().clear();
+	respond(
+		&mut fixture.run,
+		vec![call(
+			"read-invalid",
+			"thread_read",
+			json!({"kind": "message", "id": own_message_id, "thread_id": "not-a-uuid"}),
+		)],
+	);
+	{
+		let tool_state = fixture.run.state.tool_mut().unwrap();
+		tool_state.response_epoch = 2;
+		tool_state.included_input_seq = 2;
+		tool_state.request_window = 120_000;
+	}
+	advance_sources(&mut fixture).await.unwrap();
+	let (_, saved) = last_write(&fixture);
+	assert_eq!(
+		original_tool_result(&fixture, &saved),
+		json!({"error": "invalid thread id"})
+	);
+	assert!(
+		!fixture.backend.calls().contains(&"home.read_record_chunk")
+			&& !fixture
+				.backend
+				.calls()
+				.contains(&"home.read_subnode_record_chunk")
+	);
 }
 
 #[rstest]
@@ -7633,6 +8036,187 @@ async fn catch_up_steps_carry_no_breakpoints() {
 	);
 }
 
+#[rstest]
+#[tokio::test]
+async fn next_catch_up_turn_reads_channel_record_instead_of_replaying_summarized_inputs(
+	mut fixture: Fixture,
+) {
+	// Arrange: prior inputs through 185 are both summarized and observed, and
+	// a new follow-up channel message (with attachments on the Thread record)
+	// arrives at sequence 186.
+	let id_185 = Uuid::from_u128(0x185);
+	let id_186 = Uuid::from_u128(0x186);
+	let key_185 = format!(
+		"{}{id_185}",
+		aidash_domain::run_input::CHANNEL_MESSAGE_PREFIX
+	);
+	let key_186 = format!(
+		"{}{id_186}",
+		aidash_domain::run_input::CHANNEL_MESSAGE_PREFIX
+	);
+	let thread_id = fixture.run.thread_id;
+	let created_at = fixture.run.updated_at;
+	{
+		let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+		state.tools = default_tools();
+		state.human_media_pending = false;
+		state.media_resolver =
+			Some(|_| panic!("channel-message attachments must stay on the Thread record"));
+		state.inputs = Mutex::new(vec![
+			RunInput {
+				seq: 185,
+				sender: "human".into(),
+				content: "Already summarized input 185.".into(),
+				idempotency_key: key_185.clone(),
+				message_id: Some(id_185),
+				reference_only: false,
+				is_data: false,
+			},
+			RunInput {
+				seq: 186,
+				sender: "human".into(),
+				content: "Please inspect the three attached Markdown files.".into(),
+				idempotency_key: key_186.clone(),
+				message_id: Some(id_186),
+				reference_only: false,
+				is_data: false,
+			},
+		]);
+		state.messages = vec![
+			Message {
+				causing_event: None,
+				dedup_key: None,
+				trace_id: None,
+				completion: None,
+				id: id_185,
+				thread_id,
+				sender: "human".into(),
+				content: "Already summarized input 185.".into(),
+				idempotency_key: Some(key_185),
+				created_at,
+				run_id: None,
+			},
+			Message {
+				causing_event: None,
+				dedup_key: None,
+				trace_id: None,
+				completion: None,
+				id: id_186,
+				thread_id,
+				sender: "human".into(),
+				content: "Please inspect the three attached Markdown files.".into(),
+				idempotency_key: Some(key_186),
+				created_at,
+				run_id: None,
+			},
+		];
+	}
+	fixture.run.context.run_message_summary = "Summary of inputs through 185.".into();
+	fixture.run.context.run_message_summary_seq = 185;
+	fixture.run.observed_input_seq = 185;
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+
+	// Act 1: the next Thinking step enters catch-up for seq 186 only.
+	advance_sources(&mut fixture).await.unwrap();
+
+	// Assert 1: seq 185 is not replayed; seq 186 requires thread_read.
+	{
+		let requests = fixture.backend.0.requests.lock().unwrap();
+		assert_eq!(requests.len(), 1);
+		let catch_up = &requests[0];
+		assert_eq!(tool_names(catch_up), ["thread_read"]);
+		let state = step_state(catch_up);
+		assert!(
+			state["turn_instructions"]
+				.to_string()
+				.contains("Run-message catch-up")
+		);
+		let run_messages = state["run_messages"].as_array().unwrap();
+		assert_eq!(run_messages.len(), 1);
+		assert_eq!(run_messages[0]["seq"], 186);
+		assert_eq!(run_messages[0]["record"]["id"], json!(id_186));
+		assert_eq!(run_messages[0]["requires_thread_read"], true);
+		assert!(!state.to_string().contains("Already summarized input 185."));
+	}
+	assert_eq!(fixture.run.observed_input_seq, 185);
+	let tool = fixture.run.state.tool_mut().unwrap();
+	assert!(tool.run_message_catchup);
+	assert_eq!(tool.run_message_summary_end_seq, 186);
+	assert_eq!(tool.required_run_message_reads, vec![id_186]);
+
+	// Act 2: after thread_read covers id_186, commit the updated catch-up summary.
+	tool.references_read_at_inference = true;
+	tool.response.text = "Summary through 186 including Markdown attachments.".into();
+	let coverage = aidash_domain::context::MessageReadCoverage {
+		total_chars: 48,
+		ranges: vec![[0, 48]],
+	};
+	fixture
+		.run
+		.context
+		.message_read_coverage
+		.insert(id_186, coverage.clone());
+	fixture
+		.run
+		.context
+		.message_inference_coverage
+		.insert(id_186, coverage);
+	advance_sources(&mut fixture).await.unwrap();
+
+	assert_eq!(
+		fixture.run.context.run_message_summary,
+		"Summary through 186 including Markdown attachments."
+	);
+	assert_eq!(fixture.run.context.run_message_summary_seq, 186);
+	assert!(
+		!fixture
+			.run
+			.context
+			.message_read_coverage
+			.contains_key(&id_186)
+	);
+	assert!(matches!(fixture.run.state, RunState::Thinking(_)));
+
+	// Act 3: the following normal turn observes seq 186 and carries the new summary.
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.observed_input_seq, 186);
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	assert_eq!(requests.len(), 2);
+	let normal = &requests[1];
+	let ModelContext::Native(native) = &normal.context else {
+		panic!("expected Native context");
+	};
+	// Earlier steps remain in history. Only the new step must omit the page.
+	let current = native
+		.history
+		.iter()
+		.rev()
+		.find_map(|message| match message {
+			aidash_domain::projection::native::NativeMessage::StepState { state, harness } => {
+				Some((state, harness))
+			}
+			_ => None,
+		})
+		.expect("current step");
+	for envelope in std::iter::once(current.0).chain(current.1.iter()) {
+		assert!(
+			envelope.content.get("run_messages").is_none(),
+			"{:?}",
+			envelope.source
+		);
+	}
+	let summary = native
+		.attachments
+		.iter()
+		.find(|env| env.source == aidash_domain::projection::native::Source::RunMessageSummary)
+		.expect("run_message_summary attachment");
+	assert_eq!(summary.revision, Some(186));
+	assert_eq!(
+		summary.content,
+		json!("Summary through 186 including Markdown attachments.")
+	);
+}
+
 mod unassigned;
 
 mod duty_script;
@@ -8209,20 +8793,24 @@ async fn arguments_outside_the_schema_are_a_rejected_call(
 	assert_ne!(fixture.run.phase(), RunPhase::Failed);
 }
 
-/// A call that gives none of the selectors a tool needs is a Rejected Call from the rule in the
+/// A call with missing or conflicting selectors is a Rejected Call from the rule in the
 /// schema the model was shown: the model gets a message built from the rule, no invocation starts
 /// and the Run goes on (#1420, #1422).
 #[rstest]
 #[case::empty(json!({}), "invalid arguments: file_read needs one of path, drive or file_id; the call had none")]
 #[case::null(json!({"path":null,"drive":null,"file_id":null}), "invalid arguments: file_read needs one of path, drive or file_id; the call had none")]
+#[case::drive_with_scope(
+	json!({"drive":{"node":"books","path":"volume.pdf"},"scope":"drive"}),
+	"invalid arguments: for a Drive read, set drive and leave scope, path, file_id and attachment_id null. Only file_search uses scope = drive."
+)]
 #[tokio::test]
-async fn a_call_without_a_required_selector_is_a_rejected_call(
+async fn invalid_file_read_selectors_are_a_rejected_call(
 	mut fixture: Fixture,
 	#[case] arguments: Value,
 	#[case] expected: &str,
 ) {
 	// Arrange: `Advertised` fails the test if the call is ever invoked.
-	let mut parameters = json!({"type":"object","properties":{"path":{"type":"string"},"drive":{"type":"object"},"file_id":{"type":"string"},"offset":{"type":"integer"}},"additionalProperties":false});
+	let mut parameters = json!({"type":"object","properties":{"path":{"type":"string"},"drive":{"type":"object"},"scope":{"type":["string","null"]},"file_id":{"type":"string"},"offset":{"type":"integer"}},"additionalProperties":false});
 	aidash_application::tools::with_selector_rule("file_read", &mut parameters);
 	Arc::get_mut(&mut fixture.backend.0)
 		.unwrap()
@@ -8417,6 +9005,8 @@ async fn handoff_waits_for_its_entry_point_without_inference(
 		.lock()
 		.unwrap()
 		.push(ThreadEvent {
+			thread_id: None,
+			completion_message_id: None,
 			generation: 1,
 			task_id: Uuid::new_v4(),
 			status: "COMPLETED".into(),
@@ -8439,6 +9029,8 @@ async fn handoff_waits_for_its_entry_point_without_inference(
 		.lock()
 		.unwrap()
 		.push(ThreadEvent {
+			thread_id: None,
+			completion_message_id: None,
 			generation: 2,
 			task_id: child,
 			status: "COMPLETED".into(),
@@ -8662,6 +9254,8 @@ async fn a_team_wait_without_news_keeps_its_first_ceiling(mut fixture: Fixture) 
 		.lock()
 		.unwrap()
 		.push(ThreadEvent {
+			thread_id: None,
+			completion_message_id: None,
 			generation: 3,
 			task_id: member,
 			status: "RUNNING".into(),

@@ -729,6 +729,9 @@ pub struct FilePatchRequest {
 	pub claim_id: uuid::Uuid,
 	/// Only the original admission can apply the patch. Retries reconcile its receipt.
 	pub apply: bool,
+	/// Require the Runner to independently validate a cleanup-only patch.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub delete_only: bool,
 	pub patch: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

@@ -1,0 +1,933 @@
+use super::*;
+use aidash_application::ports::{InferenceProgressSink, ModelProvider, bindings::BindingResolver};
+use aidash_domain::{
+	context::sources::{RetrievalKey, RetrievalScope},
+	media::{MediaReference, ModelMedia, PageImageSelection},
+	provider::{ContentPart, ModelRequest, ModelResponse, ToolCall, usage::*},
+	registry::{EntityRef, Entry},
+	run_input::RunInput,
+};
+use async_trait::async_trait;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex};
+
+fn page(path: &str, page: u32, source_digest: &str, page_image: &str) -> PageImageSelection {
+	PageImageSelection {
+		visual: None,
+		thread_attachment: None,
+		page_image: page_image.into(),
+		page,
+		source_path: path.into(),
+		source_digest: source_digest.into(),
+		drive_entry: None,
+		reference_document: None,
+	}
+}
+
+fn push_page_read(context: &mut Context, selection: &PageImageSelection) {
+	let epoch = context.journal.head as i64 + 1;
+	let id = format!("read-{epoch}");
+	context.push(ContextEvent::Assistant {
+		provider_activity: vec![],
+		epoch,
+		text: String::new(),
+		calls: vec![id.clone()],
+		reasoning: None,
+	});
+	context.push(ContextEvent::Tool {
+		call: ToolCall {
+			id,
+			name: "file_read".into(),
+			arguments: json!({"path": selection.source_path, "page": selection.page, "representation": "page_image"}),
+		},
+		result: json!({"status": "completed"}),
+		media: Some(Box::new(MediaReference {
+			selection: ModelMedia::PageImage(selection.clone()),
+			name: format!("Page {} of {}", selection.page, selection.source_path),
+			audio: false,
+		})),
+	});
+}
+
+enum MediaOutcome {
+	RealImage,
+	TextOnlyOmission,
+}
+
+#[derive(Clone)]
+struct HarnessBackend(Arc<HarnessState>);
+
+struct HarnessState {
+	token: Uuid,
+	task: Mutex<Task>,
+	modalities: Mutex<Vec<&'static str>>,
+	max_images_per_request: Mutex<Option<usize>>,
+	media_outcome: Mutex<MediaOutcome>,
+	infer_outcomes: Mutex<VecDeque<Result<ModelResponse>>>,
+	deny_resume: Mutex<bool>,
+	deny_source_after_dispatch: Mutex<bool>,
+	fail_save_event: Mutex<Option<&'static str>>,
+	requests: Mutex<Vec<ModelRequest>>,
+	writes: Mutex<Vec<(String, Run)>>,
+	inputs: Mutex<Vec<RunInput>>,
+	journal: Mutex<Vec<(Uuid, aidash_domain::context::HistoryEntry)>>,
+}
+
+impl HarnessBackend {
+	fn new(run: &Run) -> Self {
+		let now = run.updated_at;
+		Self(Arc::new(HarnessState {
+			token: run.lease_owner.expect("fixture lease token"),
+			task: Mutex::new(Task {
+				id: run.task_id,
+				thread_id: run.thread_id,
+				title: "OCR item".into(),
+				description: "Read page image".into(),
+				status: TaskStatus::Open,
+				goal: None,
+				outcome: None,
+				outcome_reason: None,
+				requirements: json!({}),
+				owner: None,
+				created_by: "human".into(),
+				dependencies: vec![],
+				parent_id: None,
+				task_model: None,
+				started_by_duty: None,
+				revision: 0,
+				created_at: now,
+			}),
+			modalities: Mutex::new(vec!["text", "image"]),
+			max_images_per_request: Mutex::new(None),
+			media_outcome: Mutex::new(MediaOutcome::RealImage),
+			infer_outcomes: Mutex::new(VecDeque::new()),
+			deny_resume: Mutex::new(false),
+			deny_source_after_dispatch: Mutex::new(false),
+			fail_save_event: Mutex::new(None),
+			requests: Mutex::new(vec![]),
+			writes: Mutex::new(vec![]),
+			inputs: Mutex::new(vec![]),
+			journal: Mutex::new(vec![]),
+		}))
+	}
+
+	fn model_entry(&self) -> Entry {
+		let now = chrono::Utc::now();
+		let modalities = self.0.modalities.lock().unwrap().clone();
+		let max_images = *self.0.max_images_per_request.lock().unwrap();
+		let mut config = json!({
+			"provider": "openrouter",
+			"model_id": "fixture",
+			"endpoint": "https://example.com",
+			"context_window": 128_000,
+			"provider_max_output_tokens": 4096,
+			"cost": {},
+			"modalities": modalities,
+			"media_routes": [{
+				"tag": "image/png",
+				"formats": ["image/png"],
+				"source": "test",
+				"verified_at": now - chrono::Duration::hours(1),
+				"expires_at": now + chrono::Duration::hours(1)
+			}]
+		});
+		if let Some(limit) = max_images {
+			config["max_images_per_request"] = json!(limit);
+		}
+		serde_json::from_value(json!({
+			"id": "model",
+			"version": "1.0.0",
+			"kind": "model",
+			"name": {"en": "model"},
+			"description": {"en": "Fixture"},
+			"config": config
+		}))
+		.unwrap()
+	}
+}
+
+struct NoVisibility;
+
+#[async_trait]
+impl ExecutionVisibility for NoVisibility {
+	async fn suspend(&mut self) -> Result<()> {
+		Ok(())
+	}
+	async fn resume(&mut self) -> Result<()> {
+		Ok(())
+	}
+}
+
+#[async_trait]
+impl BindingResolver for HarnessBackend {
+	async fn tools(&self, _: &Run) -> Result<Tools> {
+		Ok(BTreeMap::new())
+	}
+}
+
+#[async_trait]
+impl ExecutionCatalog for HarnessBackend {
+	async fn get_for_run(&self, _: &Run, id: &str, _: &str) -> Result<Entry> {
+		if id == "model" {
+			return Ok(self.model_entry());
+		}
+		Ok(serde_json::from_value(json!({
+			"id": id,
+			"version": "1.0.0",
+			"kind": "agent",
+			"name": {"en": id},
+			"description": {"en": "Fixture"},
+			"config": {}
+		}))
+		.unwrap())
+	}
+	fn skill_instructions(&self, _: &Entry) -> Result<String> {
+		Ok(String::new())
+	}
+	fn content_digest(&self, content: &str) -> String {
+		aidash_domain::registry::rules::digest(&json!(content))
+	}
+}
+
+#[async_trait]
+impl ExecutionStore for HarnessBackend {
+	async fn workspace_events(&self, _: &Run, _: i64) -> Result<ThreadEvents> {
+		Ok(ThreadEvents::default())
+	}
+	async fn unfinished_owned_tasks(&self, _: &Run) -> Result<u64> {
+		Ok(0)
+	}
+	async fn save_run(&self, run: &Run, token: Uuid, event: &str) -> Result<()> {
+		assert_eq!(token, self.0.token);
+		if self
+			.0
+			.fail_save_event
+			.lock()
+			.unwrap()
+			.take_if(|kind| *kind == event)
+			.is_some()
+		{
+			return Err(Error::Unavailable("save failed".into()));
+		}
+		self.0
+			.writes
+			.lock()
+			.unwrap()
+			.push((event.to_owned(), run.clone()));
+		Ok(())
+	}
+	async fn start_inference(&self, _: &Run, _: Uuid, _: InferenceAttemptId) -> Result<()> {
+		Ok(())
+	}
+	async fn append_inference_progress(
+		&self,
+		_: &Run,
+		_: Uuid,
+		_: InferenceAttemptId,
+		_: &[aidash_domain::provider::progress::InferenceProgress],
+	) -> Result<()> {
+		Ok(())
+	}
+	async fn finish_inference(
+		&self,
+		_: &Run,
+		_: Uuid,
+		_: InferenceAttemptId,
+		_: ProgressOutcome,
+	) -> Result<()> {
+		Ok(())
+	}
+	async fn emit(&self, thread: Option<Uuid>, kind: &str, data: Value) -> Result<Event> {
+		Ok(Event {
+			sequence: 1,
+			id: Uuid::new_v4(),
+			node: None,
+			thread_id: thread,
+			kind: kind.into(),
+			data,
+			created_at: chrono::Utc::now(),
+		})
+	}
+	async fn run_inputs(&self, _: Uuid) -> Result<Vec<RunInput>> {
+		Ok(self.0.inputs.lock().unwrap().clone())
+	}
+	async fn begin_final_completion(&self, _: &Run, _: Uuid) -> Result<bool> {
+		Ok(true)
+	}
+	async fn human_request(&self, _: &Run, _: &str, _: &str, _: &str) -> Result<HumanRequest> {
+		unreachable!()
+	}
+	async fn human_request_by_id(&self, _: Uuid) -> Result<HumanRequest> {
+		unreachable!()
+	}
+	async fn invocation_start(
+		&self,
+		_: &Run,
+		_: Uuid,
+		_: &str,
+		_: &str,
+		_: &Value,
+		_: bool,
+	) -> Result<InvocationOutcome> {
+		unreachable!()
+	}
+	async fn invocation_start_batch(
+		&self,
+		_: &Run,
+		_: Uuid,
+		_: &[BatchInvocation<'_>],
+	) -> Result<Vec<InvocationOutcome>> {
+		unreachable!()
+	}
+	async fn finish_tool_result(
+		&self,
+		_: &Run,
+		_: Uuid,
+		_: &str,
+		output: &Value,
+		_: bool,
+	) -> Result<Value> {
+		Ok(output.clone())
+	}
+	async fn reconciliation_request(&self, _: &mut Run, _: Uuid, _: &str, _: &str) -> Result<()> {
+		Ok(())
+	}
+	async fn record_usage_dispatch(&self, _: &Run, _: Uuid, _: &UsageDispatch) -> Result<()> {
+		Ok(())
+	}
+	async fn complete_usage_record(&self, _: &Run, _: Uuid, _: &UsageOutcome) -> Result<()> {
+		Ok(())
+	}
+	async fn run_message_has_media(&self, _: &[Uuid]) -> Result<bool> {
+		Ok(false)
+	}
+	async fn context_journal(
+		&self,
+		run: Uuid,
+		from: u64,
+		through: u64,
+	) -> Result<Vec<aidash_domain::context::HistoryEntry>> {
+		Ok(self
+			.0
+			.journal
+			.lock()
+			.unwrap()
+			.iter()
+			.filter(|(id, entry)| *id == run && (from..=through).contains(&entry.seq))
+			.map(|(_, entry)| entry.clone())
+			.collect())
+	}
+	async fn journal_context(&self, run: &Run, _: Uuid) -> Result<()> {
+		let mut journal = self.0.journal.lock().unwrap();
+		let head = journal
+			.iter()
+			.filter(|(id, _)| *id == run.id)
+			.map(|(_, entry)| entry.seq)
+			.max()
+			.unwrap_or(0);
+		let appended: Vec<_> = run.context.unjournaled(head).cloned().collect();
+		journal.extend(appended.into_iter().map(|entry| (run.id, entry)));
+		Ok(())
+	}
+	async fn begin_compaction(
+		&self,
+		_: &Run,
+		_: Uuid,
+		_: &aidash_domain::context::recovery::Attempt,
+		_: u32,
+	) -> Result<()> {
+		Ok(())
+	}
+	async fn settle_compaction(
+		&self,
+		_: &Run,
+		_: Uuid,
+		_: Uuid,
+		_: &aidash_domain::context::recovery::Settlement,
+	) -> Result<()> {
+		Ok(())
+	}
+	async fn adopt_compaction(
+		&self,
+		_: &Run,
+		_: Uuid,
+		_: Uuid,
+		_: &aidash_domain::context::recovery::Settlement,
+	) -> Result<()> {
+		Ok(())
+	}
+}
+
+#[async_trait]
+impl ExecutionHome for HarnessBackend {
+	fn local(&self) -> bool {
+		true
+	}
+	fn has_local_authority(&self) -> bool {
+		true
+	}
+	async fn task(&self) -> Result<Task> {
+		Ok(self.0.task.lock().unwrap().clone())
+	}
+	async fn claim(&self, _: &Task, _: &Entry) -> Result<Task> {
+		Ok(self.0.task.lock().unwrap().clone())
+	}
+	async fn transition(&self, next: TaskStatus) -> Result<Task> {
+		let mut task = self.0.task.lock().unwrap();
+		task.status = next;
+		Ok(task.clone())
+	}
+	async fn read_record(&self, _: &str, id: &str) -> Result<Value> {
+		let id: Uuid = id.parse().unwrap();
+		let inputs = self.0.inputs.lock().unwrap();
+		let input = inputs
+			.iter()
+			.find(|input| input.message_id == Some(id))
+			.expect("run input");
+		Ok(json!(Message {
+			causing_event: None,
+			dedup_key: None,
+			trace_id: None,
+			id,
+			thread_id: self.0.task.lock().unwrap().thread_id,
+			sender: input.sender.clone(),
+			content: input.content.clone(),
+			completion: None,
+			idempotency_key: Some(input.idempotency_key.clone()),
+			created_at: "2026-10-02T00:00:00Z".parse().unwrap(),
+			run_id: None,
+		}))
+	}
+	async fn read_record_chunk(&self, _: &str, _: &str, _: usize, _: usize) -> Result<Value> {
+		unreachable!()
+	}
+	async fn observation(&self, _: usize, _: usize) -> Result<Value> {
+		Ok(json!({}))
+	}
+	async fn step_observation(&self, _: usize, _: usize) -> Result<Value> {
+		Ok(json!({}))
+	}
+	async fn observation_fitted(
+		&self,
+		_: usize,
+		_: usize,
+		_: &ObservationFit<'_>,
+	) -> Result<Option<(usize, Value)>> {
+		unreachable!()
+	}
+	async fn child_summary(&self, _: Uuid) -> Result<ChildTaskSummary> {
+		Ok(ChildTaskSummary::default())
+	}
+	async fn complete(
+		&self,
+		_: &str,
+		completion: &aidash_domain::deliverable::Completion,
+		_: &[Uuid],
+	) -> Result<aidash_domain::deliverable::Completion> {
+		Ok(completion.clone())
+	}
+	async fn abandon_unassigned(&self, _: Uuid, _: &[Uuid]) -> Result<Vec<Uuid>> {
+		Ok(vec![])
+	}
+	async fn report(&self, _: &str, _: &str, _: Value) -> Result<()> {
+		Ok(())
+	}
+	async fn response_message(&self, _: Uuid, _: i64, _: &str, _: &str) -> Result<()> {
+		Ok(())
+	}
+}
+
+#[async_trait]
+impl InferenceReservation for HarnessBackend {
+	async fn settle(self: Box<Self>, _: &ModelResponse) -> Result<()> {
+		Ok(())
+	}
+	async fn abort(self: Box<Self>) -> Result<()> {
+		Ok(())
+	}
+}
+
+#[async_trait]
+impl ExecutionAuthority for HarnessBackend {
+	fn is_remote(&self) -> bool {
+		false
+	}
+	async fn action(&self, _: &str, _: &str, _: Uuid) -> Result<()> {
+		Ok(())
+	}
+	async fn inference(&self) -> Result<()> {
+		Ok(())
+	}
+	async fn tool(&self, _: &ToolCall, _: &aidash_domain::tool::ToolContract) -> Result<()> {
+		Ok(())
+	}
+	async fn human_read(&self, _: Uuid) -> Result<()> {
+		Ok(())
+	}
+	async fn tool_call_approval(
+		&self,
+		_: &Run,
+		_: aidash_application::ports::capabilities::approvals::ToolCallRequest,
+	) -> Result<aidash_application::ports::capabilities::approvals::ToolCallApproval> {
+		unreachable!()
+	}
+	async fn approval_mode(
+		&self,
+		_: &Run,
+	) -> Result<Option<aidash_domain::approval_rules::ApprovalMode>> {
+		Ok(None)
+	}
+	async fn answer_deadline(&self, _: &Run) -> Result<Option<i64>> {
+		Ok(None)
+	}
+	async fn approval_judgement(
+		&self,
+		_: &Run,
+		_: Uuid,
+	) -> Result<Option<aidash_application::ports::capabilities::approvals::JudgeRequest>> {
+		Ok(None)
+	}
+	async fn settle_judgement(
+		&self,
+		_: &Run,
+		_: Uuid,
+		_: aidash_application::capabilities::approvals::Settlement,
+	) -> Result<bool> {
+		Ok(true)
+	}
+	async fn model_media(&self, request: MediaRequest<'_>) -> Result<Vec<ContentPart>> {
+		let mut parts = Vec::new();
+		for selection in request.selections() {
+			let label = match selection {
+				ModelMedia::PageImage(page) => {
+					format!("Page {} of {}", page.page, page.source_path)
+				}
+				_ => "Selected media".into(),
+			};
+			parts.push(ContentPart::Text(label));
+			if matches!(
+				*self.0.media_outcome.lock().unwrap(),
+				MediaOutcome::RealImage
+			) {
+				parts.push(ContentPart::Image {
+					media_type: "image/png".into(),
+					bytes: b"\x89PNG\r\n\x1a\nfixture".to_vec(),
+				});
+			}
+		}
+		Ok(parts)
+	}
+	async fn human_message_media(
+		&self,
+		_: &[(i64, Uuid, usize)],
+		_: &ModelConfig,
+	) -> Result<HumanMediaBatch> {
+		Ok(HumanMediaBatch {
+			references: vec![],
+			parts: vec![],
+			through_seq: None,
+			has_more: false,
+		})
+	}
+	async fn admit_inference(
+		&self,
+		_: Uuid,
+		_: &ModelRequest,
+	) -> Result<Option<Box<dyn InferenceReservation>>> {
+		Ok(Some(Box::new(self.clone())))
+	}
+	async fn suspend(&self) -> Result<()> {
+		Ok(())
+	}
+	async fn recheck_inference(&self) -> Result<()> {
+		Ok(())
+	}
+	async fn resume(&self) -> Result<()> {
+		if *self.0.deny_resume.lock().unwrap() {
+			return Err(Error::Forbidden);
+		}
+		Ok(())
+	}
+}
+
+#[async_trait]
+impl ModelProvider for HarnessBackend {
+	async fn infer(
+		&self,
+		request: ModelRequest,
+		_: &dyn InferenceProgressSink,
+	) -> Result<ModelResponse> {
+		self.0.requests.lock().unwrap().push(request);
+		if let Some(outcome) = self.0.infer_outcomes.lock().unwrap().pop_front() {
+			return outcome;
+		}
+		Ok(ModelResponse {
+			text: "Completed".into(),
+			input_tokens: 100,
+			output_tokens: 10,
+			usage_complete: true,
+			reported: ReportedUsage {
+				input_tokens: Some(100),
+				output_tokens: Some(10),
+				..Default::default()
+			},
+			..Default::default()
+		})
+	}
+}
+
+#[async_trait]
+impl ExecutionEnvironment for HarnessBackend {
+	fn node_id(&self) -> &str {
+		"aidash://fixture"
+	}
+	fn store(&self) -> &dyn ExecutionStore {
+		self
+	}
+	fn catalog(&self) -> &dyn ExecutionCatalog {
+		self
+	}
+	fn authority(&self) -> Option<&dyn ExecutionAuthority> {
+		Some(self)
+	}
+	fn home(&self, _: &Run) -> Box<dyn ExecutionHome> {
+		Box::new(self.clone())
+	}
+	fn agent(&self, _: &Entry) -> Result<ExecutionAgent> {
+		Ok(ExecutionAgent {
+			reference_files: 0,
+			model: EntityRef {
+				id: "model".into(),
+				version: "1.0.0".into(),
+			},
+			instructions: "Do the task".into(),
+			knowledge_digest: None,
+			tools: vec![],
+			skills: vec![],
+			conversation_memory: false,
+			context_policy: None,
+			tool_parallelism: 1,
+			harness_contract: Default::default(),
+			prompt_cache: Default::default(),
+		})
+	}
+	fn provider(&self, _: ModelConfig) -> Result<Arc<dyn ModelProvider>> {
+		Ok(Arc::new(self.clone()))
+	}
+	fn binding_resolver(&self) -> &dyn BindingResolver {
+		self
+	}
+	fn context_source_plan(&self, _: &Run) -> Result<Vec<PlannedContextSource>> {
+		Ok(vec![])
+	}
+	async fn context_source(
+		&self,
+		_: &Run,
+		_: &ContextSourceHandle,
+		_: Uuid,
+		_: ContextSourceFrame<'_>,
+	) -> SemanticContextRead {
+		unreachable!()
+	}
+	async fn recheck_source_observation(&self, _: &Run, _: &Value) -> Result<()> {
+		if *self.0.deny_source_after_dispatch.lock().unwrap() {
+			return Err(Error::Forbidden);
+		}
+		Ok(())
+	}
+	async fn direct_skills(&self, _: &Run) -> Result<Vec<aidash_domain::exposure::DirectSkill>> {
+		Ok(vec![])
+	}
+	async fn direct_skill_body(&self, _: &Run, _: Uuid, _: &str) -> Result<Option<String>> {
+		Ok(None)
+	}
+	async fn source_revision(&self, _: &ContextSourceHandle, _: &Run) -> Result<Option<i64>> {
+		Ok(None)
+	}
+	async fn cache_scope(&self, _: &Run) -> Result<aidash_domain::projection::CacheScope> {
+		Ok(aidash_domain::projection::CacheScope {
+			tenant: "tenant-a".into(),
+			key_version: 1,
+		})
+	}
+	async fn retrieval_scope(&self, _: &Run) -> Result<RetrievalScope> {
+		Ok(RetrievalScope {
+			tenant: "tenant-a".into(),
+			subject: "alice".into(),
+			authorization_revision: Some(1),
+			index_revision: Some(1),
+			participant_revision: Some(1),
+			corpus_digest: None,
+		})
+	}
+	async fn source_retrieval_key(
+		&self,
+		_: &Run,
+		_: &str,
+		_: ContextSourceFrame<'_>,
+	) -> Result<RetrievalKey> {
+		unreachable!()
+	}
+	async fn run_message_limit(&self, _: &Run) -> Result<usize> {
+		Ok(16_000)
+	}
+	async fn run_request_headroom(&self, _: &Run) -> Result<usize> {
+		Ok(16_000)
+	}
+	async fn deliver_run_messages(&self, _: &Run) -> Result<()> {
+		Ok(())
+	}
+	async fn reconcile_run_messages(&self, _: &Run) -> Result<()> {
+		Ok(())
+	}
+	async fn require_terminal_safe_delivery(&self, _: &Run) -> Result<()> {
+		Ok(())
+	}
+	async fn transition_terminal_run_messages(&self, _: &Run, _: TaskStatus) -> Result<()> {
+		Ok(())
+	}
+	async fn wait_for_inference_interruption(
+		&self,
+		_: Uuid,
+		_: i64,
+	) -> Result<InferenceInterruption> {
+		std::future::pending().await
+	}
+	async fn summary_dependencies_current(
+		&self,
+		_: &Run,
+		_: &aidash_domain::context::summary::SummaryDependencies,
+	) -> Result<bool> {
+		Ok(true)
+	}
+}
+
+fn fixture_run(selected_media: Vec<ModelMedia>) -> (Run, HarnessBackend) {
+	let now = "2026-10-02T00:00:00Z".parse().unwrap();
+	let token = Uuid::new_v4();
+	let run = Run {
+		id: Uuid::new_v4(),
+		task_id: Uuid::new_v4(),
+		thread_id: Uuid::new_v4(),
+		node: "brave-otter-k3m9q2xa".parse().unwrap(),
+		home_node: "aidash://fixture".into(),
+		agent_id: "agent".into(),
+		agent_version: "1.0.0".into(),
+		state_version: StateVersion::default(),
+		state: RunState::Thinking(ThinkingState {
+			selected_media,
+			..Default::default()
+		}),
+		recovery: RecoveryState::default(),
+		control: RunControl::Active,
+		context: Context::default(),
+		step: 1,
+		revision: 0,
+		observed_input_seq: 0,
+		ledger_worker_ready: true,
+		control_revision: 0,
+		control_source: Default::default(),
+		error: None,
+		lease_owner: Some(token),
+		lease_until: Some(now),
+		updated_at: now,
+	};
+	let backend = HarnessBackend::new(&run);
+	(run, backend)
+}
+
+#[tokio::test]
+async fn accepted_inference_persists_actual_page_image_and_deduplicates_replays() {
+	let p1 = page("docs/book.pdf", 1, "src-v1", "img-1");
+	let (mut run, backend) = fixture_run(vec![ModelMedia::PageImage(p1.clone())]);
+	push_page_read(&mut run.context, &p1);
+	let token = run.lease_owner.unwrap();
+
+	Executor::new(&backend)
+		.advance(&mut run, token, &mut NoVisibility)
+		.await
+		.unwrap();
+
+	assert_eq!(run.context.accepted_page_images, vec![p1.clone()]);
+	let saved = backend.0.writes.lock().unwrap().last().unwrap().clone();
+	assert_eq!(saved.0, "model.completed");
+	assert_eq!(saved.1.context.accepted_page_images, vec![p1.clone()]);
+
+	// A second turn replaying p1 and adding p2 keeps p1 once and adds p2.
+	let p2 = page("docs/book.pdf", 2, "src-v1", "img-2");
+	push_page_read(&mut run.context, &p2);
+	run.state = RunState::Thinking(ThinkingState {
+		selected_media: vec![ModelMedia::PageImage(p2.clone())],
+		..Default::default()
+	});
+	Executor::new(&backend)
+		.advance(&mut run, token, &mut NoVisibility)
+		.await
+		.unwrap();
+
+	assert_eq!(run.context.accepted_page_images, vec![p1, p2]);
+}
+
+#[tokio::test]
+async fn text_only_omissions_and_unsupported_models_do_not_record_page_images() {
+	let p1 = page("docs/book.pdf", 1, "src-v1", "img-1");
+
+	// Text-only omission returned instead of image bytes.
+	let (mut run, backend) = fixture_run(vec![ModelMedia::PageImage(p1.clone())]);
+	push_page_read(&mut run.context, &p1);
+	*backend.0.media_outcome.lock().unwrap() = MediaOutcome::TextOnlyOmission;
+	let token = run.lease_owner.unwrap();
+	Executor::new(&backend)
+		.advance(&mut run, token, &mut NoVisibility)
+		.await
+		.unwrap();
+	assert!(run.context.accepted_page_images.is_empty());
+
+	// Replay on a text-only model emits MediaOmission::Unsupported text, not an image.
+	let (mut run, backend) = fixture_run(vec![]);
+	push_page_read(&mut run.context, &p1);
+	*backend.0.modalities.lock().unwrap() = vec!["text"];
+	let token = run.lease_owner.unwrap();
+	Executor::new(&backend)
+		.advance(&mut run, token, &mut NoVisibility)
+		.await
+		.unwrap();
+	assert!(run.context.accepted_page_images.is_empty());
+
+	// Limit eviction during replay leaves out older pages (`MediaOmission::Limit`): only delivered pages count.
+	let p2 = page("docs/book.pdf", 2, "src-v1", "img-2");
+	let (mut run, backend) = fixture_run(vec![ModelMedia::PageImage(p2.clone())]);
+	push_page_read(&mut run.context, &p1);
+	push_page_read(&mut run.context, &p2);
+	*backend.0.max_images_per_request.lock().unwrap() = Some(1);
+	let token = run.lease_owner.unwrap();
+	Executor::new(&backend)
+		.advance(&mut run, token, &mut NoVisibility)
+		.await
+		.unwrap();
+	assert_eq!(run.context.accepted_page_images, vec![p2]);
+
+	// Run-message catch-up defers selected media without recording; next turn delivers and records.
+	let (mut run, backend) = fixture_run(vec![ModelMedia::PageImage(p1.clone())]);
+	push_page_read(&mut run.context, &p1);
+	run.context.run_message_summary_seq = 0;
+	let msg_id = Uuid::new_v4();
+	backend.0.inputs.lock().unwrap().push(RunInput {
+		seq: 1,
+		sender: "human".into(),
+		content: "x".repeat(20_000),
+		idempotency_key: msg_id.to_string(),
+		message_id: Some(msg_id),
+		reference_only: true,
+		is_data: false,
+	});
+	// Trigger catch-up via a prior summary sequence and a pending input.
+	run.context.run_message_summary_seq = 1;
+	backend.0.inputs.lock().unwrap()[0].seq = 2;
+	let token = run.lease_owner.unwrap();
+	Executor::new(&backend)
+		.advance(&mut run, token, &mut NoVisibility)
+		.await
+		.unwrap();
+	assert!(run.context.accepted_page_images.is_empty());
+}
+
+#[tokio::test]
+async fn compaction_and_recovery_preserve_accepted_page_images() {
+	let p1 = page("docs/book.pdf", 1, "src-v1", "img-1");
+	let (mut run, backend) = fixture_run(vec![ModelMedia::PageImage(p1.clone())]);
+	push_page_read(&mut run.context, &p1);
+	let token = run.lease_owner.unwrap();
+	Executor::new(&backend)
+		.advance(&mut run, token, &mut NoVisibility)
+		.await
+		.unwrap();
+	assert_eq!(run.context.accepted_page_images, vec![p1.clone()]);
+
+	// Offload tool results and round-trip through RawRun-like JSON recovery.
+	aidash_application::context::offload::batch(&mut run.context, 256, 500, 0, 0, 2, |ctx| {
+		serde_json::to_vec(&ctx.history).unwrap().len()
+	});
+	let restored: Run = serde_json::from_value(serde_json::to_value(&run).unwrap()).unwrap();
+	assert_eq!(restored.context.accepted_page_images, vec![p1]);
+}
+
+#[tokio::test]
+async fn failed_inferences_authority_revocations_and_failed_saves_never_record_provenance() {
+	let p1 = page("docs/book.pdf", 1, "src-v1", "img-1");
+
+	// 1. Provider rejection before retry: failed attempt must not record; retry succeeds and records.
+	let (mut run, backend) = fixture_run(vec![ModelMedia::PageImage(p1.clone())]);
+	push_page_read(&mut run.context, &p1);
+	let token = run.lease_owner.unwrap();
+	backend
+		.0
+		.infer_outcomes
+		.lock()
+		.unwrap()
+		.push_back(Err(Error::ProviderRejected {
+			status: 503,
+			reason: "temporary outage".into(),
+		}));
+	assert!(
+		Executor::new(&backend)
+			.advance(&mut run, token, &mut NoVisibility)
+			.await
+			.is_err()
+	);
+	assert!(run.context.accepted_page_images.is_empty());
+
+	Executor::new(&backend)
+		.advance(&mut run, token, &mut NoVisibility)
+		.await
+		.unwrap();
+	assert_eq!(run.context.accepted_page_images, vec![p1.clone()]);
+
+	// 2. Post-inference authority revocation (guard.resume fails).
+	let (mut run, backend) = fixture_run(vec![ModelMedia::PageImage(p1.clone())]);
+	push_page_read(&mut run.context, &p1);
+	*backend.0.deny_resume.lock().unwrap() = true;
+	let token = run.lease_owner.unwrap();
+	assert!(
+		Executor::new(&backend)
+			.advance(&mut run, token, &mut NoVisibility)
+			.await
+			.is_err()
+	);
+	assert!(run.context.accepted_page_images.is_empty());
+
+	// 3. Post-inference source recheck failure.
+	let (mut run, backend) = fixture_run(vec![ModelMedia::PageImage(p1.clone())]);
+	push_page_read(&mut run.context, &p1);
+	*backend.0.deny_source_after_dispatch.lock().unwrap() = true;
+	let token = run.lease_owner.unwrap();
+	assert!(
+		Executor::new(&backend)
+			.advance(&mut run, token, &mut NoVisibility)
+			.await
+			.is_err()
+	);
+	assert!(run.context.accepted_page_images.is_empty());
+
+	// 4. Uncommitted model.completed Run save rolls back accepted_page_images.
+	let (mut run, backend) = fixture_run(vec![ModelMedia::PageImage(p1.clone())]);
+	push_page_read(&mut run.context, &p1);
+	*backend.0.fail_save_event.lock().unwrap() = Some("model.completed");
+	let token = run.lease_owner.unwrap();
+	assert!(
+		Executor::new(&backend)
+			.advance(&mut run, token, &mut NoVisibility)
+			.await
+			.is_err()
+	);
+	assert!(run.context.accepted_page_images.is_empty());
+	assert!(
+		!backend
+			.0
+			.writes
+			.lock()
+			.unwrap()
+			.iter()
+			.any(|(event, _)| event == "model.completed")
+	);
+}

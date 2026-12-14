@@ -83,6 +83,18 @@ impl ExecutionStore for RunStore {
 		tx.commit().await?;
 		Ok(u64::try_from(pending).unwrap_or_default())
 	}
+	async fn held_work_revision(&self, run: &Run) -> Result<Option<u64>> {
+		if run.agent_id == aidash_domain::tool::conductor::ID {
+			return Ok(None);
+		}
+		let mut tx = self.store.pool.begin(&self.scope).await?;
+		let held = crate::authorization::execution::conductor::settlement::held_work_revision(
+			&mut *tx, run,
+		)
+		.await?;
+		tx.commit().await?;
+		Ok(held)
+	}
 	async fn task_plan_activity(&self, run: &Run) -> Result<Option<PlanActivity>> {
 		if run.agent_id != aidash_domain::tool::conductor::ID {
 			return Ok(None);
@@ -132,6 +144,9 @@ impl ExecutionStore for RunStore {
 			.await
 			.map_err(crate::Error::from)?;
 		let mut events = Vec::with_capacity(rows.len());
+		// A Task may be reopened and fail again before this wake. Only its
+		// newest activation can refer to the Task's current completion key.
+		let mut seen = std::collections::BTreeSet::new();
 		for row in rows {
 			let generation: i64 = row
 				.get("generation")
@@ -169,6 +184,8 @@ impl ExecutionStore for RunStore {
 					events.push(ThreadEvent {
 						generation,
 						task_id: Uuid::nil(),
+						thread_id: None,
+						completion_message_id: None,
 						status: "duty_event".into(),
 						outcome: None,
 						outcome_reason: None,
@@ -187,17 +204,30 @@ impl ExecutionStore for RunStore {
 				.map_err(|_| aidash_application::Error::Invalid("invalid thread task".into()))?;
 			let task =
 				crate::apps::workspaces::repositories::goals::task(&mut *tx, task_id, false).await;
-			let (outcome, outcome_reason) = match task {
+			let newest = seen.insert(task_id);
+			let (thread_id, completion_message_id, outcome, outcome_reason) = match task {
 				Ok(task)
-					if task.status.as_str() == status
-						&& matches!(status, "FAILED" | "COMPLETED") =>
+					if newest && task.status.as_str() == status && task.status.is_terminal() =>
 				{
-					(task.outcome, task.outcome_reason)
+					let message =
+						crate::apps::workspaces::repositories::goals::completion_message_id(
+							&mut *tx, &task,
+						)
+						.await?;
+					(
+						Some(task.thread_id),
+						message,
+						task.outcome,
+						task.outcome_reason,
+					)
 				}
-				Ok(_) | Err(crate::Error::Forbidden) => (None, None),
+				Ok(task) => (Some(task.thread_id), None, None, None),
+				Err(crate::Error::Forbidden) => (None, None, None, None),
 				Err(error) => return Err(error.into()),
 			};
 			events.push(ThreadEvent {
+				thread_id,
+				completion_message_id,
 				generation,
 				task_id,
 				status: status.to_owned(),
@@ -2246,6 +2276,32 @@ impl aidash_application::ports::bindings::BindingResolver for Environment<'_> {
 						&& binding.alias.as_deref() == Some(name.as_str())
 				})
 			});
+		}
+		// A Node executor acts as a recipient only for results in its own
+		// authenticated admission. The Home checks the Task and route on use.
+		if !run.is_local(self.federation.store.deployment.as_str()) {
+			use aidash_application::ports::authorization::peer::PeerAdmissionRecords;
+			if let Some(record) = crate::bootstrap::peer_admission_records(&self.federation.store)
+				.record(run.id)
+				.await?
+			{
+				let desc: aidash_domain::federation::execution::Description =
+					serde_json::from_value(record.description.clone())?;
+				if record.matches_run(&run.metadata(), &desc)
+					&& desc
+						.node_handoff
+						.is_some_and(|route| !route.delivery_refs.is_empty())
+				{
+					for name in ["queue_delivery_read", "queue_delivery_decide"] {
+						if tools.contains_key(name) {
+							return Err(aidash_application::Error::Conflict(format!(
+								"Delivery tool alias is already bound: {name}"
+							)));
+						}
+						tools.insert(name.to_owned(), providers.coordination_tool(run, name)?);
+					}
+				}
+			}
 		}
 		// Last, so the coordination and journal tools added above are filtered too.
 		self.authority

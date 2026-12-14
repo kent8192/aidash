@@ -80,6 +80,27 @@ pub(super) async fn copy_part(
 	marker: bool,
 ) -> Result<String> {
 	let runner = crate::bootstrap::operation_runner(store)?;
+	let downloaded = download_part(&runner, binding, stint, part, marker).await?;
+	store_part(store, tx, &layer.tenant, downloaded).await
+}
+
+/// A verified Runner part held in a local temporary file, not yet stored.
+pub(super) struct Downloaded {
+	digest: Digest,
+	hash: String,
+	bytes: u64,
+	file: tokio::fs::File,
+}
+
+/// Download and verify a part without touching the database, so callers can
+/// keep Runner I/O outside their row locks (#1578).
+pub(super) async fn download_part(
+	runner: &RunnerHttp,
+	binding: &TaskPlacement,
+	stint: Uuid,
+	part: Part,
+	marker: bool,
+) -> Result<Downloaded> {
 	let digest = parse_digest(&part.digest)?;
 	let mut file = tokio::fs::File::from_std(tempfile::tempfile()?);
 	let mut sha = Sha256::new();
@@ -102,8 +123,30 @@ pub(super) async fn copy_part(
 		return Err(Error::Invalid("Task Layer checksum mismatch".into()));
 	}
 	file.rewind().await?;
-	bases::store_content(store, tx, &layer.tenant, digest, part.bytes, Box::pin(file)).await?;
-	Ok(part.digest)
+	Ok(Downloaded {
+		digest,
+		hash: part.digest,
+		bytes: part.bytes,
+		file,
+	})
+}
+
+pub(super) async fn store_part(
+	store: &Store,
+	tx: &mut Transaction,
+	tenant: &str,
+	part: Downloaded,
+) -> Result<String> {
+	bases::store_content(
+		store,
+		tx,
+		tenant,
+		part.digest,
+		part.bytes,
+		Box::pin(part.file),
+	)
+	.await?;
+	Ok(part.hash)
 }
 
 pub(super) async fn history(tx: &mut Transaction, layer: &TaskLayer) -> Result<Vec<LayerCapture>> {

@@ -393,3 +393,47 @@ async fn unresolved_publish_fails_a_could_not_task_and_keeps_the_declaration() {
 	assert_eq!(fixture.backend.0.requests.lock().unwrap().len(), 1);
 	assert!(fixture.backend.0.goal_verdicts.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn held_work_gets_two_notices_then_finishes_without_a_goal_judgment() {
+	let mut fixture = goal_fixture();
+	for revision in [1, 1, 2, 2] {
+		*fixture.backend.0.held_work_revision.lock().unwrap() = Some(revision);
+		respond(&mut fixture.run, vec![]);
+		advance_sources(&mut fixture).await.unwrap();
+		assert_eq!(last_write(&fixture).0, "execution.held_work_notice");
+		assert_eq!(fixture.backend.task_value().status, TaskStatus::Running);
+	}
+	respond(&mut fixture.run, vec![]);
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.phase(), RunPhase::Completed);
+	assert!(fixture.backend.0.goal_verdicts.lock().unwrap().is_empty());
+	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn held_work_recovery_keeps_the_committed_failure_instead_of_the_draft() {
+	let mut fixture = goal_fixture();
+	let reason = "ended without work_return and without a final message";
+	{
+		let mut task = fixture.backend.0.task.lock().unwrap();
+		task.status = TaskStatus::Failed;
+		task.outcome_reason = Some(reason.into());
+	}
+	respond(&mut fixture.run, vec![]);
+	fixture.run.state.tool_mut().unwrap().finalizing = true;
+	fixture.run.recovery.held_work_revision = Some(1);
+	fixture.run.context.final_completion =
+		Some(Box::new(aidash_domain::deliverable::Completion::new(
+			fixture.run.task_id,
+			&fixture.run.completion_key(),
+			String::new(),
+			None,
+		)));
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.phase(), RunPhase::Failed);
+	let published = fixture.run.context.final_completion.as_ref().unwrap();
+	assert!(published.failed());
+	assert_eq!(published.outcome_reason.as_deref(), Some(reason));
+	assert!(fixture.backend.0.published.lock().unwrap().is_empty());
+}

@@ -334,7 +334,8 @@ fn child_of(queue: &Value, item_id: &str) -> Uuid {
 		.unwrap_or_else(|_| panic!("item {item_id} has no child Task in {queue}"))
 }
 
-/// The Runs of the queue's dispatched items, by item id.
+/// These queues have exactly one Participant per item. The host-owned Item
+/// Task has no Run. Signals come from the Participant Task underneath it.
 async fn item_runs(s: &Scenario, queue: &Value) -> BTreeMap<String, Run> {
 	let tasks: BTreeMap<Uuid, String> = queue["items"]
 		.as_array()
@@ -343,7 +344,7 @@ async fn item_runs(s: &Scenario, queue: &Value) -> BTreeMap<String, Run> {
 		.filter(|item| item["child_task_id"].is_string())
 		.map(|item| {
 			(
-				serde_json::from_value(item["child_task_id"].clone()).unwrap(),
+				serde_json::from_value(item["participants"][0]["task_id"].clone()).unwrap(),
 				item["item_id"].as_str().unwrap().to_owned(),
 			)
 		})
@@ -379,6 +380,70 @@ async fn put_limit(s: &Scenario, body: Value) -> (u16, Value) {
 
 #[rstest::rstest]
 #[tokio::test]
+async fn planned_queue_notices_bind_messages_in_the_conductors_thread(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let document = json!({"revision":0,"operations":[{"operation":"append","task":{
+		"id":"batch","deliverable":"Processed items","completion_criteria":"Every item is processed.",
+		"topology":queue_document(1),"dependencies":[]
+	}}]});
+	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
+	let plan = Plan {
+		conductor: VecDeque::from([
+			call("goal_propose", json!({"goal":"Process every item."})),
+			call("task_plan_apply", json!({"document":document.to_string()})),
+		]),
+		..Plan::default()
+	};
+	scenario.respond_with(serve(Arc::new(Mutex::new(plan))));
+	let worker = worker(&scenario);
+	let store = &scenario.runtime.store;
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+	let inputs = loop {
+		let inputs = store.run_inputs(&TEST_FIXTURE, scenario.run).await.unwrap();
+		if inputs.iter().any(|i| i.content == "Task batch finished.") {
+			break inputs;
+		}
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"{}",
+			scenario.card().await
+		);
+		tick(&worker).await;
+	};
+	let card = scenario.card().await;
+	let team: Uuid = serde_json::from_value(card["task_plan"]["cards"]["batch"].clone()).unwrap();
+	assert_ne!(team, scenario.thread);
+	let home = store
+		.snapshot(&TEST_FIXTURE, scenario.thread)
+		.await
+		.unwrap();
+	assert!(inputs.iter().any(|i| i.content.starts_with("Work Queue ")));
+	// Every team notice the Conductor receives, including queue notices without
+	// a recipient (#1530), must be readable from its own Thread.
+	for input in &inputs {
+		let queue_notice =
+			input.content.starts_with("Work Queue ") || input.content == "Task batch finished.";
+		if !queue_notice && !input.idempotency_key.starts_with("team-notice:") {
+			continue;
+		}
+		if queue_notice {
+			assert_eq!(input.sender, "system");
+		}
+		assert!(
+			home.messages
+				.iter()
+				.any(|m| input.binds_message(scenario.thread, m)),
+			"unreadable notice in input {}",
+			input.seq
+		);
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn a_queue_starts_with_four_items_in_flight_and_the_rest_pending(
 	#[future(awt)]
 	#[from(common::native_application)]
@@ -393,7 +458,18 @@ async fn a_queue_starts_with_four_items_in_flight_and_the_rest_pending(
 	assert!(q["max_concurrency"].is_null(), "{q}");
 	// Card summary fields that are not about concurrency (S13).
 	assert_eq!(q["queue"], QUEUE);
-	assert_eq!(q["current_wave"], "wave-1", "{q}");
+	let wave = q["current_wave"]
+		.as_str()
+		.expect("the source has a wave ID");
+	assert!(Uuid::parse_str(wave).is_ok(), "{q}");
+	assert!(
+		q["items"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.all(|item| item["wave"] == wave),
+		"{q}"
+	);
 	for field in [
 		"waiting_outage",
 		"completed",
@@ -417,6 +493,7 @@ async fn a_queue_starts_with_four_items_in_flight_and_the_rest_pending(
 	assert_eq!(tasks.len(), 4, "four distinct child Tasks: {q}");
 	let runs = item_runs(&s, &q).await;
 	assert_eq!(runs.len(), 4, "only running items have a Run");
+	assert!(runs.values().all(|run| !tasks.contains(&run.task_id)));
 	assert_eq!(in_flight(&runs), 4);
 	for item in q["items"].as_array().unwrap() {
 		assert_eq!(
@@ -867,8 +944,9 @@ async fn an_item_waiting_for_pod_capacity_halves_the_queue_and_stops_new_starts(
 ) {
 	let (s, _) = open_queue(&fixture, 12, None).await;
 	let q = queue(&s).await;
-	let waiting_task = child_of(&q, "i01");
-	let waiting_run = item_runs(&s, &q).await["i01"].id;
+	let runs = item_runs(&s, &q).await;
+	let waiting_task = runs["i01"].task_id;
+	let waiting_run = runs["i01"].id;
 	// Keep the fixture's provider from completing the item whose Pod is waiting.
 	use reinhardt::query::{
 		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder,
@@ -913,9 +991,11 @@ async fn a_pod_capacity_return_requeues_the_item_with_a_fresh_child(
 	fixture: common::ApplicationFixture,
 ) {
 	let (s, _) = open_queue(&fixture, 1, None).await;
-	let old_task = child_of(&queue(&s).await, "i01");
+	let prior = queue(&s).await;
+	let old_task = child_of(&prior, "i01");
+	let old_worker = item_runs(&s, &prior).await["i01"].task_id;
 	// Seed the marker the placement deadline writes before the child settles.
-	pod_capacity_wait(&s, old_task, "returned").await;
+	pod_capacity_wait(&s, old_worker, "returned").await;
 	let pending = tick_until_queue(&s, "the item returned for capacity", |q| {
 		n(q, "pending") == 1
 	})
@@ -927,6 +1007,7 @@ async fn a_pod_capacity_return_requeues_the_item_with_a_fresh_child(
 	let retried = queue(&s).await;
 	assert_eq!(n(&retried, "running"), 1, "{retried}");
 	assert_ne!(child_of(&retried, "i01"), old_task);
+	assert_ne!(item_runs(&s, &retried).await["i01"].task_id, old_worker);
 	settled(&s, 1).await;
 }
 

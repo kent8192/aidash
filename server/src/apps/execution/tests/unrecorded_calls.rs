@@ -1,6 +1,6 @@
 //! A started call whose Run will never come back to it becomes an Unrecorded Call (#1195):
-//! when the Run ends, and when it resumes thinking past a failed call to wait for a
-//! connection. A Run that can come back to the call keeps it `STARTED`.
+//! when the Run ends or resumes thinking past a call. A Run that can come back to
+//! the call keeps it `STARTED`.
 use super::Store;
 use super::targeted_leases::run_fixtures::{self, run};
 use crate::apps::execution::models::{
@@ -252,4 +252,35 @@ async fn a_run_that_can_come_back_to_its_calls_keeps_them_started(
 	// Assert
 	assert_eq!(world.statuses().await, ["STARTED", "STARTED"]);
 	assert_eq!(world.error().await, None);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_new_input_that_discards_a_response_closes_only_unfinished_calls(
+	#[future] database: DatabaseFixture,
+	run: Record,
+) {
+	let world = world(database.await, run).await;
+	world
+		.store
+		.invocation_finish(
+			&TEST_FIXTURE,
+			&world.run().await,
+			world.worker,
+			&world.key("safe"),
+			&json!({"result":"recorded"}),
+		)
+		.await
+		.unwrap();
+
+	world
+		.save(
+			RunState::Thinking(Default::default()),
+			None,
+			"execution.message_received",
+		)
+		.await;
+
+	assert_eq!(world.statuses().await, ["UNRECORDED", "COMPLETED"]);
+	assert_eq!(world.error().await.as_deref(), Some(MOVED_ON));
 }

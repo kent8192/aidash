@@ -536,17 +536,30 @@ export function checkDocument(text: string, maxRounds?: number): string[] {
             errors.push(
               path + ": A Work Queue needs incoming and outgoing passes.",
             );
+          for (const entry of d.entry_points) {
+            if (members.has(entry) && !entries.has(entry))
+              errors.push(
+                `${path}: Entry Point ${entry} must be an entry of Work Queue ${lb.queue}.`,
+              );
+          }
           if (
-            asks.some(
-              ([a, b]) =>
-                (members.has(a) && !members.has(b) && !exits.has(a)) ||
-                (!members.has(a) && members.has(b) && !entries.has(b)),
-            )
+            lb.source != null &&
+            !d.entry_points.some((entry) => entries.has(entry))
           )
             errors.push(
-              path +
-                ": Pairs must cross the Work Queue boundary through its entries or exits.",
+              `${path}/source: Choose a queue entry as a Topology Entry Point for ${lb.queue}.`,
             );
+          for (const [a, b] of asks) {
+            if (!members.has(a) && members.has(b)) {
+              errors.push(
+                `${path}: Outside ask ${a} → ${b} cannot enter Work Queue ${lb.queue} (pairs must cross the Work Queue boundary by Pass or exit Ask); use a Pass or queue_enqueue to submit new work.`,
+              );
+            } else if (members.has(a) && !members.has(b) && !exits.has(a)) {
+              errors.push(
+                `${path}: Ask ${a} → ${b} must cross the Work Queue boundary through its exits.`,
+              );
+            }
+          }
           for (const thread of d.threads) {
             if (
               (thread.participants.length >= 3 || thread.wake) &&

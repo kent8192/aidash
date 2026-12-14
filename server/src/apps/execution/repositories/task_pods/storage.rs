@@ -1,0 +1,396 @@
+//! Adaptive Task Layer storage (ADR 0210). Decisions are durable before a
+//! request crosses the Runner boundary. Neither polling nor PVC growth holds
+//! the Space lock, so lease renewal and command completion can still run.
+use super::*;
+use crate::database::native::Transaction;
+use aidash_application::{
+	ports::capabilities::runner::RunnerTransport,
+	tenancy::{DeploymentScopeReason, TenancyScope},
+};
+use aidash_domain::scratch::{
+	execution_pod::{EffectivePodCapacity, PodCapacityPolicy},
+	layer_storage::{History, Policy, Sample},
+};
+use reinhardt::{
+	db::orm::Json,
+	query::{Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::VecDeque;
+
+pub(super) mod reconcile;
+pub(crate) use reconcile::tick;
+
+#[derive(Clone, Copy, Debug, Deserialize, Default)]
+#[serde(default)]
+pub(super) struct Profile {
+	pub adaptive: bool,
+	pub minimum_bytes: u64,
+	pub unit_bytes: u64,
+}
+
+impl Profile {
+	pub(super) fn policy(self, effective: &EffectivePodCapacity, ceiling: u64) -> Option<Policy> {
+		if !self.adaptive || self.unit_bytes == 0 || !effective.adaptive_storage {
+			return None;
+		}
+		Policy::new(
+			effective.floor_storage_bytes.min(ceiling),
+			effective.start_storage_bytes.min(ceiling),
+			ceiling,
+			self.minimum_bytes.max(1),
+			self.unit_bytes.max(1),
+		)
+	}
+}
+
+#[derive(Default, Clone, Debug, Deserialize, Serialize)]
+#[serde(default)]
+struct State {
+	generation: i64,
+	claim_uid: String,
+	readings: VecDeque<(i64, u64)>,
+	peak: u64,
+	mounted_capacity: u64,
+	pool_free: Option<u64>,
+	unit: u64,
+	held: bool,
+	short_since: Option<i64>,
+	hold_since: Option<i64>,
+	clear_since: Option<i64>,
+	pending: Option<Increase>,
+	notice: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct Increase {
+	since: i64,
+	last_attempt: i64,
+	previous_capacity: u64,
+	target: u64,
+}
+
+impl State {
+	fn read(layer: &TaskLayer) -> Result<Self> {
+		Ok(layer
+			.storage_state
+			.as_ref()
+			.map(|j| serde_json::from_value(j.0.clone()))
+			.transpose()?
+			.unwrap_or_default())
+	}
+
+	fn save(&self, layer: &mut TaskLayer) -> Result<()> {
+		layer.storage_state = Some(Json(serde_json::to_value(self)?));
+		Ok(())
+	}
+}
+
+pub(super) fn notice(layer: &TaskLayer) -> Result<Option<String>> {
+	if layer.released_at.is_some() {
+		return Ok(None);
+	}
+	Ok(State::read(layer)?.notice)
+}
+
+pub(crate) async fn write_hold(store: &Store, tenant: &str, task: Uuid) -> Result<Option<String>> {
+	let mut tx = store
+		.control_pool
+		.begin(&TenancyScope::tenant(tenant)?)
+		.await?;
+	let layer = TaskLayer::objects()
+		.filter(TaskLayer::field_tenant().eq(tenant.to_owned()))
+		.filter(TaskLayer::field_task_id().eq(task))
+		.filter(TaskLayer::field_released_at().is_null())
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(DbError::from)?
+		.pop();
+	let Some(layer) = layer else {
+		tx.commit().await?;
+		return Ok(None);
+	};
+	let state = State::read(&layer)?;
+	if !state.held {
+		tx.commit().await?;
+		return Ok(None);
+	}
+	// Only reconcile clears a hold, and it reads only leased Pods. Without one,
+	// holding would also block the placement of the replacement that can
+	// measure and release the hold. The new Pod's readings set it again.
+	let leased = !TaskPod::objects()
+		.filter(TaskPod::field_layer_id().eq(Some(layer.id)))
+		.filter(TaskPod::field_task_id().eq(Some(task)))
+		.filter(TaskPod::field_lease_expires_at().gt(Some(Utc::now())))
+		.limit(1)
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(DbError::from)?
+		.is_empty();
+	tx.commit().await?;
+	Ok(leased.then(|| {
+		state
+			.notice
+			.unwrap_or_else(|| "Task Layer is waiting for writable space".into())
+	}))
+}
+
+/// Pin old Layers before the process can accept settings changes. A previous
+/// operator may have expanded one above today's default.
+pub(crate) async fn pin_existing(store: &Store, policy: &PodCapacityPolicy) -> Result<()> {
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
+	let mut tx = store.pool.begin(&scope).await?;
+	let mut ceilings = std::collections::HashMap::new();
+	loop {
+		let rows = TaskLayer::objects()
+			.filter(TaskLayer::field_storage_ceiling_bytes().is_null())
+			.order_by(&["id"])
+			.limit(128)
+			.select_for_update()
+			.all_with_executor(&mut *tx)
+			.await
+			.map_err(DbError::from)?;
+		if rows.is_empty() {
+			tx.commit().await?;
+			return Ok(());
+		}
+		for mut layer in rows {
+			let ceiling = match ceilings.get(&layer.tenant) {
+				Some(n) => *n,
+				None => {
+					let effective =
+						crate::apps::identity::repositories::execution_settings::task_pod_capacity(
+							&mut *tx,
+							&layer.tenant,
+							policy,
+						)
+						.await?;
+					let n = effective.capacity.storage_bytes as i64;
+					ceilings.insert(layer.tenant.clone(), n);
+					n
+				}
+			};
+			layer.storage_ceiling_bytes = Some(layer.storage_bytes.max(ceiling));
+			TaskLayer::objects()
+				.save_with_executor(&mut *tx, &layer)
+				.await
+				.map_err(DbError::from)?;
+		}
+	}
+}
+
+pub(super) async fn effective(
+	store: &Store,
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+) -> Result<EffectivePodCapacity> {
+	let Some(runtime) = store.in_process.get() else {
+		return Ok(PodCapacityPolicy::default().describe(&Default::default()));
+	};
+	crate::apps::identity::repositories::execution_settings::task_pod_capacity(
+		tx,
+		tenant,
+		&runtime.config.scratch_policy.task_pods,
+	)
+	.await
+}
+
+/// Use the journal's actual Participant identity. Queue names are local to a
+/// Topology. Unrelated Tasks, including other uses of the Agent, share nothing.
+async fn history_key(tx: &mut Transaction, task: Uuid) -> Result<Option<String>> {
+	use crate::apps::identity::services::execution::conductor::{journal, work_queues};
+	if super::super::work_queue_signals::queue_item_root(tx, task)
+		.await?
+		.is_none()
+	{
+		return Ok(None);
+	}
+	let row = crate::database::native::query(
+		&Query::select()
+			.columns([("threads", "card_thread_id"), ("tasks", "thread_id")])
+			.from("tasks")
+			.inner_join(
+				"threads",
+				Expr::col(("tasks", "thread_id")).equals(("threads", "id")),
+			)
+			.and_where(Expr::col(("tasks", "id")).eq(Expr::value(task)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(&mut **tx)
+	.await?;
+	let card = row
+		.try_get::<Option<Uuid>>("card_thread_id")?
+		.unwrap_or(row.try_get("thread_id")?);
+	let Some(saved) = journal::read(&mut **tx, card).await? else {
+		return Ok(None);
+	};
+	let Some((queue, _, participant)) = work_queues::participant_location(&saved.runtime, task)
+	else {
+		return Ok(None);
+	};
+	Ok(Some(serde_json::to_string(&(
+		card,
+		saved.subnode,
+		queue,
+		participant,
+	))?))
+}
+
+// The first Layer in a group owns its bounded history. The Space lock
+// serializes observations and placements for all Participants of the queue.
+async fn history(
+	tx: &mut dyn TransactionExecutor,
+	space: Uuid,
+	key: &str,
+) -> Result<Option<(TaskLayer, History)>> {
+	let Some(layer) = TaskLayer::objects()
+		.filter(TaskLayer::field_scratch_space_id().eq(space))
+		.filter(TaskLayer::field_history_key().eq(Some(key.to_owned())))
+		.filter(TaskLayer::field_storage_history().is_not_null())
+		.limit(1)
+		.select_for_update()
+		.all_with_executor(tx)
+		.await
+		.map_err(DbError::from)?
+		.pop()
+	else {
+		return Ok(None);
+	};
+	let h = serde_json::from_value(
+		layer
+			.storage_history
+			.as_ref()
+			.ok_or(Error::Forbidden)?
+			.0
+			.clone(),
+	)?;
+	Ok(Some((layer, h)))
+}
+
+#[derive(Debug)]
+pub(super) struct Size {
+	pub bytes: u64,
+	pub ceiling: u64,
+	pub history_key: Option<String>,
+	pub warm: u64,
+}
+
+pub(super) async fn size(
+	store: &Store,
+	tx: &mut Transaction,
+	tenant: &str,
+	space: Uuid,
+	task: Uuid,
+	configured: u64,
+	layer: Option<&TaskLayer>,
+) -> Result<Size> {
+	let ceiling = layer
+		.and_then(|l| l.storage_ceiling_bytes)
+		.map_or(configured, |n| n as u64);
+	let fixed = Size {
+		bytes: ceiling,
+		ceiling,
+		history_key: None,
+		warm: ceiling,
+	};
+	let Some(profile) = cluster::profile(store) else {
+		return Ok(fixed);
+	};
+	let settings = effective(store, &mut **tx, tenant).await?;
+	let Some(policy) = profile.policy(&settings, ceiling) else {
+		return Ok(fixed);
+	};
+	let key = if let Some(row) = layer {
+		row.history_key.clone()
+	} else {
+		history_key(tx, task).await?
+	};
+	let bytes = if let Some(row) = layer {
+		let Some(saved) = row.restore_bytes else {
+			// A pre-migration archive without a measured footprint needs its
+			// last known allocation. Do not guess from the compressed size.
+			return Ok(Size {
+				bytes: row.storage_bytes as u64,
+				warm: policy.floor,
+				history_key: key,
+				ceiling,
+			});
+		};
+		policy.restore(saved as u64,State::read(row)?.peak).ok_or_else(|| Error::TaskPodCapacityPending(
+            aidash_application::CapacityPending{
+                reason:format!("Task Layer restore needs at least {saved} bytes plus filesystem overhead, ceiling {ceiling} bytes. The saved copy has been retained."),
+                waited_seconds:0,
+            }
+        ))?
+	} else if let Some(key) = &key
+		&& let Some((_, h)) = history(&mut **tx, space, key).await?
+	{
+		h.start(policy)
+	} else {
+		policy.start
+	};
+	Ok(Size {
+		bytes,
+		ceiling,
+		history_key: key,
+		warm: policy.floor,
+	})
+}
+
+pub(crate) async fn fresh_bytes(
+	store: &Store,
+	tx: &mut Transaction,
+	tenant: &str,
+	space: Uuid,
+	task: Uuid,
+	configured: u64,
+) -> Result<u64> {
+	lock_space(&mut **tx, tenant, space).await?;
+	let layer = TaskLayer::objects()
+		.filter(TaskLayer::field_task_id().eq(task))
+		.filter(TaskLayer::field_scratch_space_id().eq(space))
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(DbError::from)?
+		.pop();
+	Ok(
+		size(store, tx, tenant, space, task, configured, layer.as_ref())
+			.await?
+			.bytes,
+	)
+}
+
+pub(super) fn restoring(layer: &mut TaskLayer) -> Result<()> {
+	layer.storage_pool = None;
+	layer.pending_bytes = None;
+	State {
+		peak: State::read(layer)?.peak,
+		..State::default()
+	}
+	.save(layer)
+}
+
+/// Keep room for a running writer ahead of fresh placements. A Layer
+/// already at its ceiling cannot benefit from stopping unrelated starts.
+pub(super) async fn under_pressure(tx: &mut dyn TransactionExecutor, space: Uuid) -> Result<bool> {
+	for layer in TaskLayer::objects()
+		.filter(TaskLayer::field_scratch_space_id().eq(space))
+		.filter(TaskLayer::field_released_at().is_null())
+		.filter(TaskLayer::field_storage_state().is_not_null())
+		.all_with_executor(tx)
+		.await
+		.map_err(DbError::from)?
+	{
+		let state = State::read(&layer)?;
+		if state.short_since.is_some()
+			&& state
+				.readings
+				.back()
+				.is_some_and(|(at, _)| Utc::now().timestamp() - at <= 30)
+		{
+			return Ok(true);
+		}
+	}
+	Ok(false)
+}

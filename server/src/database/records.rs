@@ -29,6 +29,12 @@ fn text<T: serde::de::DeserializeOwned>(row: &PgRow, column: &str) -> NativeResu
 }
 
 macro_rules! record {
+    // Opt in when the decoder reads exactly the named columns, including
+    // special fields decoded from their same-named text columns.
+    ($columns:ident => $name:ident { $($field:ident),* $(,)? } $(, $special:ident = $value:expr)*) => {
+        pub const $columns: &[&str] = &[$(stringify!($field),)* $(stringify!($special),)*];
+        record!($name { $($field),* } $(, $special = $value)*);
+    };
     ($name:ident { $($field:ident),* $(,)? } $(, $special:ident = $value:expr)*) => {
         impl Record for $name {
             fn decode(row: &PgRow) -> NativeResult<Self> {
@@ -122,7 +128,7 @@ record!(
 		.map_err(Error::from)
 );
 record!(
-	RunMetadata {
+	RUN_METADATA_COLUMNS => RunMetadata {
 		id,
 		task_id,
 		thread_id,

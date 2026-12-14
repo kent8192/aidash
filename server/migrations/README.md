@@ -1,5 +1,13 @@
 # Aidash native migration history
 
+For #1606, `registry/0126_queue_wave_read` extends the PostgreSQL descriptor
+validator after `registry/0125_playbook_definition_lock`. The registered
+`queue_wave_read` operation uses the Conductor provider and the existing
+task plan read contract. The two recipient operations are intrinsic.
+Reinhardt has no typed operation for PostgreSQL function bodies. The reverse
+migration checks every Tenant and refuses to remove the validator while
+any registered tool uses the operation.
+
 For #1289, `execution/0296_tenant_references` and
 `workspaces/0141_tenant_references` add direct foreign keys to `tenants(name)`
 for Task capacity waits, Task Layer sources, External Agent exchanges, Duty plan

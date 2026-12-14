@@ -160,9 +160,14 @@ impl Step {
 			(stint, self.tenant.as_deref(), self.guard.as_ref())
 			&& self.run.recovery.task_layer_stint != Some(stint)
 		{
-			guard
-				.mount_task_layer(&self.federation.store, tenant, true)
-				.await?;
+			mount_with_capacity_release(
+				guard,
+				&self.federation.store,
+				self.run.task_id,
+				tenant,
+				true,
+			)
+			.await?;
 			for instruction in
 				super::task_pods::stint::start(&self.federation.store, &self.run, tenant, stint)
 					.await?
@@ -172,12 +177,51 @@ impl Step {
 					.context
 					.push(ContextEvent::TaskLayerNotice { stint, instruction });
 			}
-			guard
-				.mount_task_layer(&self.federation.store, tenant, false)
-				.await?;
+			mount_with_capacity_release(
+				guard,
+				&self.federation.store,
+				self.run.task_id,
+				tenant,
+				false,
+			)
+			.await?;
 			self.run.recovery.task_layer_stint = Some(stint);
 		}
 		Ok(())
+	}
+}
+
+async fn mount_with_capacity_release(
+	guard: &Guard,
+	store: &Store,
+	task_id: Uuid,
+	tenant: &str,
+	first: bool,
+) -> Result<()> {
+	use aidash_application::ports::capabilities::execution_pod::ExecutionPodErrorCode;
+	match guard.mount_task_layer(store, tenant, first).await {
+		Ok(()) => Ok(()),
+		Err(error)
+			if matches!(
+				error,
+				NativeError::Runner(ref refusal)
+					if matches!(
+						refusal.code,
+						ExecutionPodErrorCode::PodUnavailable
+							| ExecutionPodErrorCode::VolumeUnprovisionable
+							| ExecutionPodErrorCode::StartupTimeout
+					)
+			) && super::task_pods::wait_release::release_for_task_outage(
+				store, tenant, task_id,
+			)
+			.await? =>
+		{
+			guard
+				.mount_task_layer(store, tenant, first)
+				.await
+				.map_err(Into::into)
+		}
+		Err(error) => Err(error.into()),
 	}
 }
 #[async_trait]

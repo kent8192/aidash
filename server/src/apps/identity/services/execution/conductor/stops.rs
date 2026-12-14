@@ -17,25 +17,56 @@ pub(crate) async fn stop_team(
 	let Some(mut team) = saved(access, thread).await? else {
 		return Ok(Vec::new());
 	};
-	plan::node_stops::enqueue(
-		&mut **access.tx,
+	stop_locked(
+		access.tx.native_mut(),
+		&f.store,
 		&access.identity.tenant,
 		thread,
 		source.id,
-		team.runtime.node_tasks.keys().copied(),
+		&mut team,
+		reason,
+		None,
 	)
 	.await?;
-	let items: Vec<_> = team
-		.runtime
-		.queues
-		.values_mut()
-		.flat_map(|q| q.state.close(reason))
-		.collect();
+	let team = saved(access, thread).await?.ok_or(Error::Forbidden)?;
+	unended_runs(&mut **access.tx, &team.runtime).await
+}
+
+/// Stop a loaded team with only the store transaction. A held-work settlement
+/// names the ended holder's Task as `orphan` (ADR 0216): its Run or Node work
+/// has already ended, so only the rest of the team is stopped.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn stop_locked(
+	tx: &mut crate::database::native::Transaction,
+	store: &crate::store::Store,
+	tenant: &str,
+	thread: Uuid,
+	conductor: Uuid,
+	team: &mut Saved,
+	reason: &str,
+	orphan: Option<Uuid>,
+) -> Result<()> {
+	plan::node_stops::enqueue(
+		&mut **tx,
+		tenant,
+		thread,
+		conductor,
+		team.runtime
+			.node_tasks
+			.keys()
+			.copied()
+			.filter(|id| Some(*id) != orphan),
+	)
+	.await?;
+	let items = work_queues::close_loaded_queues(&mut **tx, thread, team, reason).await?;
 	if team.state.stopped.is_none() {
 		team.change(
-			&mut **access.tx,
+			&mut **tx,
 			topology::journal::Change::Stopped {
-				scope: topology::journal::Stop::Subnode,
+				scope: orphan.map_or(
+					topology::journal::Stop::Subnode,
+					topology::journal::Stop::Orphaned,
+				),
 				reason: reason.into(),
 			},
 			format!("stop:{}", team.revision),
@@ -43,30 +74,36 @@ pub(crate) async fn stop_team(
 		.await?;
 	}
 	let mut runs = Vec::new();
-	for member in team.runtime.members.values() {
-		match member.run {
+	let members: Vec<_> = team
+		.runtime
+		.members
+		.values()
+		.chain(team.runtime.draining_members.values())
+		.filter(|member| Some(member.task) != orphan)
+		.map(|member| (member.task, member.run))
+		.collect();
+	for (task, run) in members {
+		match run {
 			Some(run) => runs.push(run),
 			// A seat still awaiting generation has no Run to cancel; ending its
 			// Task withdraws the pending request (#1408).
-			None => teams::end_replaced_task(access, f, member.task).await?,
+			None => teams::end_replaced_task_in(tx, store, task).await?,
 		}
 	}
-	runs.extend(work_queues::live_runs(&mut **access.tx, &items).await?);
+	runs.extend(work_queues::live_runs(&mut **tx, &items).await?);
 	runs.sort_unstable();
 	runs.dedup();
 	for run in runs {
-		let current =
-			crate::apps::execution::models::RunInput::locked_run(&mut **access.tx, run).await?;
+		let current = crate::apps::execution::models::RunInput::locked_run(&mut **tx, run).await?;
 		if !current.metadata().phase.is_terminal()
 			&& current.control != aidash_domain::RunControl::Cancelled
 		{
-			f.store
-				.control_in(&mut access.tx, run, aidash_domain::RunControlAction::Cancel)
+			store
+				.control_in(tx, run, aidash_domain::RunControlAction::Cancel)
 				.await?;
 		}
 	}
-	let team = saved(access, thread).await?.ok_or(Error::Forbidden)?;
-	unended_runs(&mut **access.tx, &team.runtime).await
+	Ok(())
 }
 
 /// The running work a stop of the team on `thread` discards: its open Work
@@ -83,7 +120,13 @@ pub(crate) async fn discarded(access: &mut Access, thread: Uuid) -> Result<Value
 		.flat_map(|queue| queue.state.items.values())
 		.filter(|item| !item.status.is_terminal())
 		.count();
-	let tasks: Vec<Uuid> = team.runtime.members.values().map(|m| m.task).collect();
+	let tasks: Vec<Uuid> = team
+		.runtime
+		.members
+		.values()
+		.chain(team.runtime.draining_members.values())
+		.map(|m| m.task)
+		.collect();
 	let running_members: i64 = if tasks.is_empty() {
 		0
 	} else {
@@ -124,14 +167,9 @@ pub(crate) async fn unended_runs(
 	let tasks: Vec<Uuid> = runtime
 		.members
 		.values()
+		.chain(runtime.draining_members.values())
 		.map(|member| member.task)
-		.chain(
-			runtime
-				.queues
-				.values()
-				.flat_map(|queue| queue.state.items.values())
-				.filter_map(|item| item.child_task_id),
-		)
+		.chain(work_queues::collect_unended_item_tasks(runtime))
 		.collect();
 	if tasks.is_empty() {
 		return Ok(Vec::new());
@@ -206,13 +244,7 @@ pub(crate) async fn close_for_cancelled_run(
 				subnode.runtime.node_tasks.keys().copied(),
 			)
 			.await?;
-			tasks.extend(
-				subnode
-					.runtime
-					.queues
-					.values_mut()
-					.flat_map(|q| q.state.close(reason)),
-			);
+			tasks.extend(work_queues::close_loaded_queues(tx, thread, &mut subnode, reason).await?);
 			subnode
 				.change(
 					tx,

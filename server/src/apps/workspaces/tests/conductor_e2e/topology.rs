@@ -236,7 +236,7 @@ fn script_participants_then(
 ) {
 	let mut queues: HashMap<String, VecDeque<Value>> = scripts
 		.into_iter()
-		.map(|(id, script)| (format!("Your Participant id is {id}."), script.into()))
+		.map(|(id, script)| (id.to_owned(), script.into()))
 		.collect();
 	let mut default: VecDeque<Value> = default.into();
 	scenario.respond_with(move |request| {
@@ -249,11 +249,15 @@ fn script_participants_then(
 		}
 		let text = request["messages"].to_string();
 		// A request may quote other Participants' ids; its own comes first.
-		let own = queues
-			.iter_mut()
-			.filter_map(|(marker, queue)| text.find(marker.as_str()).map(|at| (at, queue)))
-			.min_by_key(|(at, _)| *at);
-		if let Some((_, queue)) = own {
+		let own = ["Your Participant id is ", "Participant ID: "]
+			.into_iter()
+			.filter_map(|marker| text.split_once(marker))
+			.min_by_key(|(before, _)| before.len())
+			.and_then(|(_, tail)| {
+				tail.split(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '_' | '-'))
+					.next()
+			});
+		if let Some(queue) = own.and_then(|id| queues.get_mut(id)) {
 			return Some(queue.pop_front().unwrap_or_else(|| idle.clone()));
 		}
 		Some(default.pop_front().unwrap_or_else(|| idle.clone()))
@@ -2510,10 +2514,21 @@ async fn breaking_at_an_exit_point_returns_work_to_the_conductor(
 	.await;
 }
 
+fn guide_finish_queue() -> Value {
+	guide_teams()
+		.into_iter()
+		.find(|team| {
+			team["load_balancing"]
+				.as_array()
+				.is_some_and(|queues| queues.iter().any(|q| q["members"] == json!(["finish"])))
+		})
+		.expect("guide example with a queued finish seat")
+}
+
 fn guide_teams() -> Vec<Value> {
 	include_str!(concat!(
 		env!("CARGO_MANIFEST_DIR"),
-		"/../crates/aidash-application/src/registry/system/conducting-guide-0.1.7.txt"
+		"/../crates/aidash-application/src/registry/system/conducting-guide-0.1.10.txt"
 	))
 	.split("```json\n")
 	.skip(1)
@@ -2538,7 +2553,8 @@ async fn guide_examples_pass_live_model_checks(
 	fixture: common::ApplicationFixture,
 ) {
 	let teams = guide_teams();
-	assert_eq!(teams.len(), 4);
+	let count = teams.len();
+	assert_eq!(count, 5);
 	let mut script = vec![call("goal_propose", json!({"goal":"Check example teams."}))];
 	for team in teams {
 		script.push(call("topology_check", json!({"document":team.to_string()})));
@@ -2546,7 +2562,7 @@ async fn guide_examples_pass_live_model_checks(
 	script.push(ask_user("Which team should run?"));
 	let scenario = Scenario::open(&fixture, false, script).await;
 	scenario.until(RunPhase::Waiting).await;
-	for index in 1..=4 {
+	for index in 1..=count {
 		let result = result_of(&scenario, index);
 		assert!(
 			result.contains("violations") && violations(&result).is_empty(),
@@ -2606,7 +2622,7 @@ async fn guide_break_dispatches_a_queue_item_then_collect_returns_to_the_conduct
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let team = guide_teams().pop().unwrap();
+	let team = guide_finish_queue();
 	let scenario = Scenario::open(
 		&fixture,
 		false,
@@ -2820,7 +2836,11 @@ async fn source_queue_keeps_the_selected_entry_for_the_next_batch(
 	let card = tick_until(&scenario, |c| c["work_queues"][0]["completed"] == 2).await;
 	let runs = scenario.runtime.store.runs(&TEST_FIXTURE).await.unwrap();
 	for item in card["work_queues"][0]["items"].as_array().unwrap() {
-		let task: Uuid = serde_json::from_value(item["child_task_id"].clone()).unwrap();
+		let host: Uuid = serde_json::from_value(item["child_task_id"].clone()).unwrap();
+		assert!(!runs.iter().any(|run| run.task_id == host));
+		let participant = &item["participants"][0];
+		assert_eq!(participant["id"], "b");
+		let task: Uuid = serde_json::from_value(participant["task_id"].clone()).unwrap();
 		assert_eq!(
 			runs.iter().find(|r| r.task_id == task).unwrap().agent_id,
 			"selected"
@@ -3027,7 +3047,7 @@ async fn a_queued_reviewer_that_could_not_choose_fails_without_passing(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let mut team = guide_teams().pop().unwrap();
+	let mut team = guide_finish_queue();
 	team["load_balancing"][0]["members"] = json!(["review", "finish"]);
 	let scenario = Scenario::open(
 		&fixture,
@@ -3067,8 +3087,19 @@ async fn a_queued_reviewer_that_could_not_choose_fails_without_passing(
 	let store = &scenario.runtime.store;
 	let task = store.task(&TEST_FIXTURE, id).await.unwrap();
 	assert_eq!(task.status, aidash_domain::TaskStatus::Failed);
+	// The host owns the failed Item Task. Its child made the declaration.
+	let reviewer = item["participants"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|participant| participant["id"] == "review")
+		.expect("the Reviewer ran");
+	let reviewer_id = serde_json::from_value(reviewer["task_id"].clone()).unwrap();
+	let child = store.task(&TEST_FIXTURE, reviewer_id).await.unwrap();
+	assert_eq!(child.parent_id, Some(task.id));
+	assert_eq!(child.status, aidash_domain::TaskStatus::Failed);
 	assert_eq!(
-		task.outcome,
+		child.outcome,
 		Some(aidash_domain::goal::TaskOutcome::CouldNot)
 	);
 	let inputs = store.run_inputs(&TEST_FIXTURE, scenario.run).await.unwrap();
@@ -3103,10 +3134,13 @@ async fn the_breaker_releases_the_sixth_review_without_starting_its_task(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
+	// One Pass to several entries now starts one item. Six independent
+	// drafts must each submit their own Pass to exercise the breaker.
+	let leads = ["lead-a", "lead-b", "lead-c", "lead-d", "lead-e", "lead-f"];
 	let reviewers = ["a", "b", "c", "d", "e", "f"];
 	let mut links = Vec::new();
-	for reviewer in reviewers {
-		for (from, to) in [("lead", reviewer), (reviewer, "collect")] {
+	for (lead, reviewer) in leads.into_iter().zip(reviewers) {
+		for (from, to) in [(lead, reviewer), (reviewer, "collect")] {
 			links.push(thread(
 				&format!("{from}-{to}"),
 				&[from, to],
@@ -3116,9 +3150,9 @@ async fn the_breaker_releases_the_sixth_review_without_starting_its_task(
 		}
 	}
 	let mut team = doc(
-		&["lead", "a", "b", "c", "d", "e", "f", "collect"],
+		&[leads.as_slice(), reviewers.as_slice(), &["collect"]].concat(),
 		json!(links),
-		&["lead"],
+		&leads,
 		&["collect"],
 	);
 	team["load_balancing"] = json!([{
@@ -3151,10 +3185,18 @@ async fn the_breaker_releases_the_sixth_review_without_starting_its_task(
 	});
 	script_participants(
 		&scenario,
-		vec![(
-			"lead",
-			vec![call("pass", json!({"content":"First draft."}))],
-		)],
+		leads
+			.into_iter()
+			.map(|lead| {
+				(
+					lead,
+					vec![call(
+						"pass",
+						json!({"content": format!("Draft from {lead}.")}),
+					)],
+				)
+			})
+			.collect(),
 		failures.collect(),
 	);
 	let root = tick_until(&scenario, |c| c["task_plan"]["cards"]["review"].is_string()).await;
@@ -3232,7 +3274,7 @@ async fn a_queued_reviewer_must_choose_before_the_wave_routes(
 	fixture: common::ApplicationFixture,
 	#[case] again: bool,
 ) {
-	let mut team = guide_teams().pop().unwrap();
+	let mut team = guide_finish_queue();
 	team["load_balancing"][0]["members"] = json!(["review", "finish"]);
 	let verdict = say(r#"{"verdict":"met","reason":"The draft was checked."}"#);
 	let script = vec![
@@ -3253,7 +3295,6 @@ async fn a_queued_reviewer_must_choose_before_the_wave_routes(
 				"pass",
 				json!({"loop":"continue","content":"Revise the draft."}),
 			),
-			say("Needs revision."),
 			call(
 				"pass",
 				json!({"loop":"continue","content":"Exhausted retry."}),
@@ -3265,7 +3306,6 @@ async fn a_queued_reviewer_must_choose_before_the_wave_routes(
 			"pass",
 			json!({"loop":"break","content":"Finish the review."}),
 		),
-		say("Ready for checks."),
 		say("Final checks done."),
 	]);
 	// The ceiling notification can wake the Conductor before or after the
@@ -3301,7 +3341,9 @@ async fn a_queued_reviewer_must_choose_before_the_wave_routes(
 	.await;
 	assert_eq!(
 		card["work_queues"][0]["completed"],
-		if again { 3 } else { 2 },
+		// Review and finish are two Participants in one item. Continuing
+		// to the outside drafter starts a second item on its next Pass.
+		if again { 2 } else { 1 },
 		"{card}"
 	);
 	let saw = |seat: &str, body: &str| {

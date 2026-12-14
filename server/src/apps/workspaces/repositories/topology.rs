@@ -1,5 +1,9 @@
 //! Card reads share one authorization transaction with the Thread snapshot.
-use crate::{Error, Result, authorization::access::Access, database::native};
+use crate::{
+	Error, Result,
+	authorization::{access::Access, execution::conductor::work_queues::WorkQueueRuntime},
+	database::native,
+};
 use aidash_domain::{
 	RunControl, RunMetadata, RunPhase, Task, TaskModel, TaskStatus, ThreadSnapshot,
 };
@@ -107,6 +111,43 @@ pub(crate) struct TeamDocument {
 	pub document: aidash_domain::topology::Topology,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "ThreadTopologyMigrationDestination")]
+pub(crate) struct MigrationDestinationView {
+	pub holder: String,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub units: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "ThreadTopologyMigrationMapping")]
+pub(crate) struct MigrationMappingView {
+	#[serde(default)]
+	pub sources: Vec<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub select_holder: Option<String>,
+	#[serde(default)]
+	pub destinations: Vec<MigrationDestinationView>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub units: Vec<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub overlap_reason: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub retire_reason: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "ThreadTopologyMigration")]
+pub(crate) struct MigrationView {
+	pub id: String,
+	pub reason: String,
+	pub from_revision: i64,
+	pub to_revision: i64,
+	#[serde(default)]
+	pub mappings: Vec<MigrationMappingView>,
+	pub status: String,
+}
+
 #[derive(Serialize, JsonSchema)]
 #[schemars(rename = "ThreadCardTopology")]
 pub(crate) struct CardTopology {
@@ -131,6 +172,12 @@ pub(crate) struct CardTopology {
 	pub rounds_cap: u32,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub task_plan: Option<crate::authorization::execution::conductor::plan::TaskPlanSnapshot>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub migrations: Vec<MigrationView>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub work_pieces: Vec<aidash_domain::topology::migration::PieceRef>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub migration_mode: Option<aidash_domain::topology::migration::Mode>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -291,12 +338,7 @@ struct TeamRuntime {
 	#[serde(default)]
 	node_tasks: BTreeMap<Uuid, String>,
 	#[serde(default)]
-	queues: BTreeMap<String, QueueSummaryState>,
-}
-
-#[derive(Deserialize)]
-struct QueueSummaryState {
-	state: aidash_domain::topology::work_queue::WorkQueueState,
+	queues: BTreeMap<String, WorkQueueRuntime>,
 }
 
 #[derive(Deserialize)]
@@ -511,6 +553,43 @@ async fn local_activity(
 	}))
 }
 
+const MIGRATION_HISTORY_LIMIT: u64 = 200;
+
+/// Project recorded migrations up to `sequence`, dropping private fields such
+/// as mapping instructions and filtering every event by current visibility.
+pub(super) async fn migrations_up_to(
+	access: &mut Access,
+	thread: Uuid,
+	sequence: Option<i64>,
+) -> Result<Vec<MigrationView>> {
+	let mut query = Query::select();
+	query
+		.column(ColumnRef::Asterisk)
+		.from(Alias::new("events"))
+		.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+		.and_where(Expr::col("kind").eq("topology.updated"));
+	if let Some(seq) = sequence {
+		query.and_where(Expr::col("sequence").lte(seq));
+	}
+	query
+		.order_by(Alias::new("sequence"), Order::Desc)
+		.limit(MIGRATION_HISTORY_LIMIT);
+	let events: Vec<aidash_domain::Event> =
+		crate::database::query_as(&query.to_string(PostgresQueryBuilder))
+			.fetch_all(&mut **access.tx)
+			.await?;
+	let mut visible = Vec::new();
+	for event in events.into_iter().rev() {
+		if !event.data["migration"].is_object() || !access.event_visible(&event).await? {
+			continue;
+		}
+		visible.push(serde_json::from_value::<MigrationView>(
+			event.data["migration"].clone(),
+		)?);
+	}
+	Ok(visible)
+}
+
 pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> {
 	let missing = || Error::NotFound("Thread".into());
 	if !access
@@ -557,10 +636,15 @@ pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> 
 		queue_limits: vec![],
 		rounds_cap: aidash_domain::topology::DEFAULT_MAX_ROUNDS as u32,
 		task_plan: None,
+		migrations: vec![],
+		work_pieces: vec![],
+		migration_mode: None,
 	};
 	if !conducted {
 		return Ok(card);
 	}
+	card.migration_mode = Some(super::topology_requests::migration_mode(access, id).await?);
+	card.migrations = migrations_up_to(access, id, None).await?;
 	card.rounds_cap = crate::apps::identity::repositories::execution_settings::topology_max_rounds(
 		&mut **access.tx,
 		&access.identity.tenant,
@@ -604,6 +688,7 @@ pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> 
 				Err(error) => return Err(error),
 			}
 		}
+		card.work_pieces = team.runtime.work.pieces();
 		let value = serde_json::to_value(team)?;
 		let saved: AppliedTeam = serde_json::from_value(value)?;
 		let mut links = BTreeMap::new();
@@ -680,8 +765,10 @@ pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> 
 			.runtime
 			.queues
 			.values()
-			.map(|q| q.state.summary())
+			.map(WorkQueueRuntime::summary)
 			.collect();
+		super::topology_history::filter_current_queues_for_card(access, id, &mut card.work_queues)
+			.await?;
 		card.thread_ids = Some(links);
 		card.topology = Some(TeamDocument {
 			revision: saved.revision,
@@ -689,4 +776,211 @@ pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> 
 		});
 	}
 	Ok(card)
+}
+
+#[cfg(test)]
+#[path = "topology_test_fixtures.rs"]
+pub(super) mod test_fixtures;
+
+#[cfg(test)]
+mod tests {
+	use super::{
+		super::topology_requests::MIGRATION_MODE_EVENT_KIND,
+		test_fixtures::{FixtureEnv, doc_with_handoff},
+		*,
+	};
+	use crate::apps::execution::{
+		models::event_records,
+		test_database::{DatabaseFuture, database},
+	};
+	use aidash_domain::topology::migration::{Mode, PieceRef};
+	use rstest::rstest;
+	use serde_json::json;
+
+	fn updated_payload(
+		run_id: Uuid,
+		revision: i64,
+		doc: &serde_json::Value,
+		migration_id: &str,
+	) -> serde_json::Value {
+		json!({
+			"run_id": run_id,
+			"revision": revision,
+			"links": {},
+			"reasons": [],
+			"document": doc,
+			"runs": {},
+			"migration": {
+				"id": migration_id,
+				"reason": "Split remaining chapters",
+				"evidence": "PRIVATE_EVIDENCE_ANSWER",
+				"from_revision": revision - 1,
+				"to_revision": revision,
+				"status": "completed",
+				"mappings": [{
+					"sources": ["piece-2-0"],
+					"units": ["ch1", "ch2"],
+					"destinations": [{
+						"holder": "writer_b",
+						"instruction": "PRIVATE_MAPPING_INSTRUCTION",
+						"units": ["ch1", "ch2"]
+					}]
+				}]
+			}
+		})
+	}
+
+	#[rstest]
+	#[tokio::test]
+	async fn read_projects_current_migration_work_pieces_and_mode_with_redaction(
+		#[from(database)] database: DatabaseFuture,
+	) {
+		let database = database.await;
+		let env = FixtureEnv::new(&database, "topology-read-mig").await;
+		let doc = doc_with_handoff(&["writer_a", "writer_b"]);
+
+		let mut tx = env.begin().await;
+		let (card_id, run) = env
+			.seed_conducted_card(&mut tx, "Migration Read Card")
+			.await;
+		env.seed_saved_topology(&mut tx, card_id, run.id, &doc, Some("SECRET_HANDOFF_BODY"))
+			.await;
+		env.store
+			.event(
+				&mut tx,
+				Some(card_id),
+				MIGRATION_MODE_EVENT_KIND,
+				json!({"mode": "approval_required", "by": "alice"}),
+			)
+			.await
+			.unwrap();
+		event_records::append(
+			&mut *tx,
+			Some(card_id),
+			"topology.updated",
+			updated_payload(run.id, 2, &doc, "mig-1"),
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+
+		let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
+		let res = read(&mut access, card_id).await;
+		let card = access.finish(res).await.unwrap();
+
+		assert_eq!(card.migration_mode, Some(Mode::ApprovalRequired));
+		assert_eq!(
+			card.work_pieces,
+			vec![PieceRef {
+				id: "piece-2-0".into(),
+				holder: "writer_a".into(),
+			}]
+		);
+		assert_eq!(card.migrations.len(), 1);
+		assert_eq!(card.migrations[0].id, "mig-1");
+		assert_eq!(card.migrations[0].from_revision, 1);
+		assert_eq!(card.migrations[0].to_revision, 2);
+		assert_eq!(card.migrations[0].status, "completed");
+		assert_eq!(
+			card.migrations[0].mappings[0].destinations[0].holder,
+			"writer_b"
+		);
+
+		let serialized = serde_json::to_string(&card).unwrap();
+		assert!(!serialized.contains("PRIVATE_MAPPING_INSTRUCTION"));
+		assert!(!serialized.contains("PRIVATE_EVIDENCE_ANSWER"));
+		assert!(!serialized.contains("SECRET_HANDOFF_BODY"));
+	}
+
+	#[rstest]
+	#[tokio::test]
+	async fn read_filters_hidden_migration_events_while_keeping_card_mode(
+		#[from(database)] database: DatabaseFuture,
+	) {
+		let database = database.await;
+		let env = FixtureEnv::new(&database, "topology-read-hide").await;
+		let doc = doc_with_handoff(&["writer_a", "writer_b"]);
+
+		let mut tx = env.begin().await;
+		let (card_id, run) = env
+			.seed_conducted_card(&mut tx, "Hidden Migration Card")
+			.await;
+		env.seed_saved_topology(&mut tx, card_id, run.id, &doc, None)
+			.await;
+		env.store
+			.event(
+				&mut tx,
+				Some(card_id),
+				MIGRATION_MODE_EVENT_KIND,
+				json!({"mode": "approval_required", "by": "alice"}),
+			)
+			.await
+			.unwrap();
+		event_records::append(
+			&mut *tx,
+			Some(card_id),
+			"topology.updated",
+			updated_payload(run.id, 2, &doc, "mig-hidden"),
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+
+		env.hide_run_from(1, "bob", run.id).await;
+		let mut access = Access::begin(&env.store, &env.bob).await.unwrap();
+		let res = read(&mut access, card_id).await;
+		let card = access.finish(res).await.unwrap();
+
+		assert!(card.migrations.is_empty());
+		assert_eq!(card.migration_mode, Some(Mode::ApprovalRequired));
+	}
+
+	#[rstest]
+	#[tokio::test]
+	async fn migrations_up_to_respects_sequence_cutoff(#[from(database)] database: DatabaseFuture) {
+		let database = database.await;
+		let env = FixtureEnv::new(&database, "topology-mig-seq").await;
+		let doc = doc_with_handoff(&["writer_a", "writer_b"]);
+
+		let mut tx = env.begin().await;
+		let (card_id, run) = env
+			.seed_conducted_card(&mut tx, "Sequence Cutoff Card")
+			.await;
+		let first = env
+			.store
+			.event(
+				&mut tx,
+				Some(card_id),
+				"topology.updated",
+				updated_payload(run.id, 2, &doc, "mig-1"),
+			)
+			.await
+			.unwrap();
+		env.store
+			.event(
+				&mut tx,
+				Some(card_id),
+				"topology.updated",
+				updated_payload(run.id, 3, &doc, "mig-2"),
+			)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+
+		let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
+		let at_first = migrations_up_to(&mut access, card_id, Some(first.sequence))
+			.await
+			.unwrap();
+		let all = migrations_up_to(&mut access, card_id, None).await.unwrap();
+		access.finish(Ok::<_, Error>(())).await.unwrap();
+
+		assert_eq!(
+			at_first.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+			vec!["mig-1"]
+		);
+		assert_eq!(
+			all.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+			vec!["mig-1", "mig-2"]
+		);
+	}
 }

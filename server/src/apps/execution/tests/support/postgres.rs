@@ -33,69 +33,73 @@ fn restart_port() -> std::net::TcpListener {
 
 #[fixture]
 pub fn postgres_container(#[default(false)] keep_port: bool) -> PostgresFuture {
-	Box::pin(async move {
-		let certificates = pki::provision();
-		let files = certificates.path().join("postgres");
-		let hba = "local all all trust\nhostssl all all all cert clientname=DN map=workloads\nhost all all all reject\n";
-		let ident = concat!(
-			"workloads \"CN=fixture-admin\" aidash\n",
-			"workloads \"CN=migration\" aidash_owner\n",
-			"workloads \"CN=server\" aidash_server\n",
-			"workloads \"CN=worker,OU=default\" aidash_worker\n",
-			"workloads \"CN=egress-gateway,OU=default\" aidash_egress\n",
-			"workloads \"CN=preview-gateway,OU=default\" aidash_preview\n",
-			"workloads \"CN=memory-recovery,OU=default\" aidash_memory_recovery\n",
-			"workloads \"CN=activity,OU=default\" aidash_observer\n",
-			"workloads CN=schema_probe schema_probe\nworkloads CN=member_probe member_probe\nworkloads CN=grant_probe grant_probe\nworkloads CN=scoped_fixture scoped_fixture\n"
-		);
-		let mut image = GenericImage::new("aidash-orm-test-postgres", "17-pg-jsonschema-0.3.4")
+	Box::pin(async move { start_with_certificates(pki::provision(), keep_port).await })
+}
+
+pub(crate) async fn start_with_certificates(
+	certificates: tempfile::TempDir,
+	keep_port: bool,
+) -> PostgresInstance {
+	let files = certificates.path().join("postgres");
+	let hba = "local all all trust\nhostssl all all all cert clientname=DN map=workloads\nhost all all all reject\n";
+	let ident = concat!(
+		"workloads \"CN=fixture-admin\" aidash\n",
+		"workloads \"CN=migration\" aidash_owner\n",
+		"workloads \"CN=server\" aidash_server\n",
+		"workloads \"CN=worker,OU=default\" aidash_worker\n",
+		"workloads \"CN=egress-gateway,OU=default\" aidash_egress\n",
+		"workloads \"CN=preview-gateway,OU=default\" aidash_preview\n",
+		"workloads \"CN=memory-recovery,OU=default\" aidash_memory_recovery\n",
+		"workloads \"CN=activity,OU=default\" aidash_observer\n",
+		"workloads CN=schema_probe schema_probe\nworkloads CN=member_probe member_probe\nworkloads CN=grant_probe grant_probe\nworkloads CN=scoped_fixture scoped_fixture\n"
+	);
+	let mut image = GenericImage::new("aidash-orm-test-postgres", "17-pg-jsonschema-0.3.4")
             .with_exposed_port(5432.tcp())
             .with_wait_for(WaitFor::message_on_stderr("listening on IPv4 address \"0.0.0.0\", port 5432"))
             .with_entrypoint("/bin/sh")
-            .with_cmd(["-ec", "chown postgres /tmp/tls.key && chmod 600 /tmp/tls.key && exec aidash-postgres-entrypoint postgres -c max_connections=400 -c max_worker_processes=256 -c ssl=on -c ssl_ca_file=/tmp/ca.pem -c ssl_cert_file=/tmp/tls.crt -c ssl_key_file=/tmp/tls.key -c hba_file=/tmp/hba -c ident_file=/tmp/ident"])
+            .with_cmd(["-ec", "chown postgres /tmp/ca.pem /tmp/tls.crt /tmp/tls.key /tmp/hba /tmp/ident && chmod 644 /tmp/ca.pem /tmp/tls.crt /tmp/hba /tmp/ident && chmod 600 /tmp/tls.key && exec aidash-postgres-entrypoint postgres -c max_connections=400 -c max_worker_processes=256 -c ssl=on -c ssl_ca_file=/tmp/ca.pem -c ssl_cert_file=/tmp/tls.crt -c ssl_key_file=/tmp/tls.key -c hba_file=/tmp/hba -c ident_file=/tmp/ident"])
             .with_env_var("POSTGRES_USER", ADMIN).with_env_var("POSTGRES_DB", "aidash")
             .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
             .with_copy_to("/tmp/hba", hba.as_bytes().to_vec()).with_copy_to("/tmp/ident", ident.as_bytes().to_vec())
             .with_startup_timeout(Duration::from_secs(120));
-		for name in ["ca.pem", "tls.key", "tls.crt"] {
-			image = image.with_copy_to(format!("/tmp/{name}"), files.join(name));
-		}
-		if keep_port {
-			image = image.with_mapped_port(restart_port().local_addr().unwrap().port(), 5432.tcp());
-		}
-		let container = image.start().await.unwrap();
-		let port = container.get_host_port_ipv4(5432).await.unwrap();
-		let url = pki::database_url(
-			reqwest::Url::parse(&format!("postgres://127.0.0.1:{port}/aidash")).unwrap(),
-			certificates.path(),
-			ADMIN,
-		);
-		let pool = tokio::time::timeout(Duration::from_secs(30), async {
-			loop {
-				if let Ok(pool) = PgPool::connect(&url).await {
-					break pool;
-				}
-				tokio::time::sleep(Duration::from_millis(100)).await;
+	for name in ["ca.pem", "tls.key", "tls.crt"] {
+		image = image.with_copy_to(format!("/tmp/{name}"), files.join(name));
+	}
+	if keep_port {
+		image = image.with_mapped_port(restart_port().local_addr().unwrap().port(), 5432.tcp());
+	}
+	let container = image.start().await.unwrap();
+	let port = container.get_host_port_ipv4(5432).await.unwrap();
+	let url = pki::database_url(
+		reqwest::Url::parse(&format!("postgres://127.0.0.1:{port}/aidash")).unwrap(),
+		certificates.path(),
+		ADMIN,
+	);
+	let pool = tokio::time::timeout(Duration::from_secs(30), async {
+		loop {
+			if let Ok(pool) = PgPool::connect(&url).await {
+				break pool;
 			}
-		})
-		.await
-		.expect("certificate-authenticated fixture PostgreSQL readiness");
-		sqlx::raw_sql(include_str!(
-			"../../../../../../deploy/postgres/workload-roles.sql"
-		))
-		.execute(&pool)
-		.await
-		.unwrap();
-		(
-			CertifiedPostgres {
-				container,
-				_certificates: certificates,
-			},
-			Arc::new(pool),
-			port,
-			url,
-		)
+			tokio::time::sleep(Duration::from_millis(100)).await;
+		}
 	})
+	.await
+	.expect("certificate-authenticated fixture PostgreSQL readiness");
+	sqlx::raw_sql(include_str!(
+		"../../../../../../deploy/postgres/workload-roles.sql"
+	))
+	.execute(&pool)
+	.await
+	.unwrap();
+	(
+		CertifiedPostgres {
+			container,
+			_certificates: certificates,
+		},
+		Arc::new(pool),
+		port,
+		url,
+	)
 }
 
 /// The container's bootstrap superuser, used only to provision fixtures.
