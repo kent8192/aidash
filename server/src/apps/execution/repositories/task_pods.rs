@@ -2,7 +2,8 @@
 use super::super::models::task_pods::{SpaceBaseVersion, TaskLayer, TaskPod};
 use crate::{Error, Result, store::Store};
 use aidash_application::{
-	ports::capabilities::execution_pod::ExecutionPodSettings, scratch::space_base::TaskPlacement,
+	ports::capabilities::execution_pod::ExecutionPodSettings,
+	scratch::space_base::{PodStart, TaskPlacement},
 };
 use aidash_domain::scratch::{
 	execution_pod::{ExecutionFence, LEASE_DURATION, PodCapacity, TaskPodReservation},
@@ -673,43 +674,60 @@ pub(crate) async fn try_place(
 	Ok(Ok(to_binding(pod, &applied.rows.layer, version)?))
 }
 
-/// Wait until the server saw the placed Pod run (#1731 contract: a Stint
-/// starts only on a Pod the server saw Running). The outbox sends the
-/// Runner its `EnsurePod`; the observation poll sees it start.
-pub(crate) async fn await_running(store: &Store, placement: &TaskPlacement) -> Result<()> {
+/// Whether the server saw the placed Pod run (#1731 contract: a command
+/// runs only on a Pod the server saw Running). A Pod still starting gets its
+/// `EnsurePod` and an observation poll here once: the background loops may
+/// be busy or, in a test, not running. Never waits.
+pub(crate) async fn pod_start(store: &Store, placement: &TaskPlacement) -> Result<PodStart> {
+	let seen = seen_start(store, placement).await?;
+	if seen != PodStart::Starting {
+		return Ok(seen);
+	}
+	if let Err(error) = outbox::run_layer_now(store, placement.layer_id).await {
+		tracing::debug!(%error, layer_id = %placement.layer_id, "Task Pod request deferred");
+	}
+	if let Err(error) = observations::poll(store).await {
+		tracing::debug!(%error, "Task Pod observation poll failed");
+	}
+	seen_start(store, placement).await
+}
+
+async fn seen_start(store: &Store, placement: &TaskPlacement) -> Result<PodStart> {
 	use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
-	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1800);
 	let generation = i64::try_from(placement.fence.pod_generation.get())
 		.map_err(|_| Error::Conflict("stale Task Pod generation".into()))?;
+	let mut tx = store.control_pool.begin(&scope).await?;
+	let pod = TaskPod::objects()
+		.filter(TaskPod::field_id().eq(placement.fence.pod_id))
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(DbError::from)?
+		.pop();
+	tx.commit().await?;
+	Ok(match pod {
+		Some(pod) if pod.generation == generation => match PodState::parse(&pod.state) {
+			Some(PodState::Running) => PodStart::Running,
+			Some(PodState::Provisioning) => PodStart::Starting,
+			_ => PodStart::Replaced,
+		},
+		_ => PodStart::Replaced,
+	})
+}
+
+/// Wait until the server saw the placed Pod run, for a caller that is not a
+/// tool call and holds no transaction (a Thread wipe).
+pub(crate) async fn await_running(store: &Store, placement: &TaskPlacement) -> Result<()> {
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1800);
 	loop {
-		// Send this Layer's `EnsurePod` and read the Runner's answer here as
-		// well: the background loops may be busy or, in a test, not running.
-		if let Err(error) = outbox::run_layer_now(store, placement.layer_id).await {
-			tracing::debug!(%error, layer_id = %placement.layer_id, "Task Pod request deferred");
-		}
-		if let Err(error) = observations::poll(store).await {
-			tracing::debug!(%error, "Task Pod observation poll failed");
-		}
-		let mut tx = store.control_pool.begin(&scope).await?;
-		let pod = TaskPod::objects()
-			.filter(TaskPod::field_id().eq(placement.fence.pod_id))
-			.all_with_executor(&mut *tx)
-			.await
-			.map_err(DbError::from)?
-			.pop();
-		tx.commit().await?;
-		match pod {
-			Some(pod) if pod.generation == generation => match PodState::parse(&pod.state) {
-				Some(PodState::Running) => return Ok(()),
-				Some(PodState::Provisioning) => {}
-				_ => {
-					return Err(Error::Conflict(
-						"The Task's Pod stopped before it started.".into(),
-					));
-				}
-			},
-			_ => return Err(Error::Conflict("stale Task Pod generation".into())),
+		match pod_start(store, placement).await? {
+			PodStart::Running => return Ok(()),
+			PodStart::Starting => {}
+			PodStart::Replaced => {
+				return Err(Error::Conflict(
+					"The Task's Pod was replaced before it started.".into(),
+				));
+			}
 		}
 		if tokio::time::Instant::now() >= deadline {
 			return Err(Error::Conflict(
@@ -818,6 +836,10 @@ impl aidash_application::scratch::space_base::TaskPodDirectory for Store {
 
 	async fn extend_staging_leases(&self, space: Uuid) -> aidash_application::Result<()> {
 		extend_staging(self, space).await.map_err(Into::into)
+	}
+
+	async fn pod_start(&self, placement: &TaskPlacement) -> aidash_application::Result<PodStart> {
+		pod_start(self, placement).await.map_err(Into::into)
 	}
 }
 

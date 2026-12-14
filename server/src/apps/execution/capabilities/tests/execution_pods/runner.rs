@@ -442,11 +442,13 @@ impl FakeRunner {
 					claim
 				}
 			};
+			// Like the Runner, take the generations from the placement: the
+			// worker's own ensure names them only there.
 			state.pods.insert(
 				id,
 				json!({
-					"pod_id": placement["pod_id"], "generation": body["pod_generation"],
-					"task_layer_id": layer, "task_generation": body["task_generation"],
+					"pod_id": placement["pod_id"], "generation": placement["pod_generation"],
+					"task_layer_id": layer, "task_generation": placement["task_generation"],
 					"claim_uid": claim, "ready": true,
 				}),
 			);

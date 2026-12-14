@@ -523,6 +523,21 @@ impl ExecutionPodRuntime for RunnerHttp {
 		}
 		Ok(receipt)
 	}
+	async fn started(&self) -> Result<bool> {
+		use aidash_application::scratch::space_base::PodStart;
+		let (Some(directory), Some(bound)) = (&self.directory, &self.placement) else {
+			return Ok(true);
+		};
+		match directory.pod_start(&bound.placement).await? {
+			PodStart::Running => Ok(true),
+			PodStart::Starting => Ok(false),
+			PodStart::Replaced => Err(ExecutionPodError::Remote {
+				code: ExecutionPodErrorCode::StaleGeneration,
+				message: "The Task Pod was replaced before it started".into(),
+				call: None,
+			}),
+		}
+	}
 	async fn execute(&self, request: &CommandRequest) -> Result<CommandResult> {
 		self.pod_call("/v2/commands/submit", request).await
 	}

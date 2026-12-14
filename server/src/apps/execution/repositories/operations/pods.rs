@@ -253,8 +253,10 @@ async fn context(
 	settings.task_capacity = None;
 	settings.use_task_placement(&binding);
 	placement_tx.commit().await?;
-	// A Stint's commands run only on a Pod the server saw Running (#1731).
-	crate::apps::execution::repositories::task_pods::await_running(store, &binding).await?;
+	// The outbox sends the Pod's `EnsurePod`; a command waits for the server
+	// to see it Running in its prepared step (#1731), not here, where the
+	// caller holds the Scratch Space.
+	crate::apps::execution::repositories::task_pods::outbox::wake();
 	let authority = ScratchAuthority::new(store.clone(), policy.clone());
 	let credential = authority.credential(tenant, space.id, run).await?;
 	// Only the Agent Browser needs it; without one, browser tools refuse and every other Pod
