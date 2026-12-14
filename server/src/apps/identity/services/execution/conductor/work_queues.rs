@@ -1651,7 +1651,7 @@ async fn deliver_pending_item_work_inner(
 			if !task_row.status.is_terminal()
 				&& let Some(run_id) = existing.run
 			{
-				let run_row = RunInput::locked_run(&mut **access.tx, run_id).await?;
+				let run_row = RunInput::queue_receiver(&mut **access.tx, run_id).await?;
 				if !run_row.metadata().phase.is_terminal()
 					&& run_row.control != aidash_domain::RunControl::Cancelled
 				{
@@ -1802,7 +1802,7 @@ async fn deliver_pending_item_work_inner(
 		if let Some(run_id) = child_run
 			&& let Some(rp) = &role_prompt
 		{
-			let mut run = RunInput::locked_run(&mut **access.tx, run_id).await?;
+			let mut run = RunInput::queue_receiver(&mut **access.tx, run_id).await?;
 			run.context.role_prompt = Some(rp.clone());
 			native::query(
 				&Query::update()
@@ -1865,7 +1865,7 @@ pub(super) async fn deliver_item_notice_in(
 	publisher: Option<Uuid>,
 	cause: Option<(i64, &str, Uuid)>,
 ) -> Result<()> {
-	let _receiver = RunInput::locked_run(&mut **tx, run_id).await?;
+	let _receiver = RunInput::queue_receiver(&mut **tx, run_id).await?;
 	let limit = 1_048_576_usize.max(content.len().saturating_add(4096));
 	let (message, _) =
 		Message::append_caused(&mut **tx, thread_id, sender, content, key, publisher, cause)
@@ -1991,7 +1991,7 @@ pub(crate) async fn complete_item_participants_in_tx(
 			)
 			.await?;
 		if let Some(run_id) = part.run {
-			let current = RunInput::locked_run(&mut **tx, run_id).await?;
+			let current = RunInput::queue_receiver(&mut **tx, run_id).await?;
 			if !current.metadata().phase.is_terminal()
 				&& current.control != aidash_domain::RunControl::Cancelled
 			{
@@ -2022,7 +2022,7 @@ pub(crate) async fn terminate_item_participants_in_tx(
 				.await?;
 		}
 		if let Some(run_id) = part.run {
-			let current = RunInput::locked_run(&mut **tx, run_id).await?;
+			let current = RunInput::queue_receiver(&mut **tx, run_id).await?;
 			// FailureDelivery still owns the Run lease while it records this
 			// terminal Task. Cancelling it here would invalidate its final write.
 			if task.status.is_terminal() && current.state.failure_delivery() {
@@ -5615,7 +5615,7 @@ async fn notify_run_caused(
 	key: String,
 	cause: Option<(i64, &str, Uuid)>,
 ) -> Result<()> {
-	let receiver = RunInput::locked_run(&mut **tx, run_id).await?;
+	let receiver = RunInput::queue_receiver(&mut **tx, run_id).await?;
 	if crate::apps::execution::services::input_ledger::closing(&receiver) {
 		return Ok(());
 	}
@@ -6312,6 +6312,10 @@ pub(crate) async fn live_runs(
 	.await?;
 	Ok(runs)
 }
+
+#[cfg(test)]
+#[path = "work_queues/receiver_contention.rs"]
+mod receiver_contention;
 
 #[cfg(test)]
 mod tests {
