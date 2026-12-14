@@ -62,7 +62,6 @@ SELECT jsonb_set(
                             FROM jsonb_array_elements(metadata #> '{config,participants}')
                                 WITH ORDINALITY AS t(p, ordinality)
                         ),
-                        'shape', metadata #> '{config,shape}',
                         'threads', jsonb_strip_nulls(metadata #> '{config,threads}'),
                         'entry_points', metadata #> '{config,entry_points}',
                         'exit_points', metadata #> '{config,exit_points}',

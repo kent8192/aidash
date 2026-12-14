@@ -804,6 +804,13 @@ async fn reverse_task_executions(
 	{
 		renamed.push(source.get_migration(app, name).await.unwrap());
 	}
+	// Reverse the replacement before dropping execution's original lock function.
+	renamed.push(
+		source
+			.get_migration("registry", "0125_playbook_definition_lock")
+			.await
+			.unwrap(),
+	);
 	executor.rollback_migrations(&renamed).await.unwrap();
 }
 
@@ -916,7 +923,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
-	assert_eq!(head("registry"), ["0124_event_emit_tools"]);
+	assert_eq!(head("registry"), ["0125_playbook_definition_lock"]);
 	assert_eq!(head("identity"), ["0180_cell_generation"]);
 	assert_eq!(head("execution"), ["0293_egress_attachment_deadline"]);
 	assert_eq!(
@@ -7306,6 +7313,7 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0122_model_image_cap"),
 	("registry", "0123_playbook_draft_tool"),
 	("registry", "0124_event_emit_tools"),
+	("registry", "0125_playbook_definition_lock"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
 	("execution", "0204_drive_copy_contract"),
@@ -11228,6 +11236,7 @@ async fn saved_topologies_become_one_task_playbooks(#[future] fresh_database: Mi
 			("registry", "0121_playbook_tools"),
 			("registry", "0123_playbook_draft_tool"),
 			("registry", "0124_event_emit_tools"),
+			("registry", "0125_playbook_definition_lock"),
 			("workspaces", "0097_playbooks"),
 			("workspaces", "0098_duty_playbook_halt"),
 			("workspaces", "0137_merge_webhook_secrets_and_findings"),
@@ -11243,10 +11252,17 @@ async fn saved_topologies_become_one_task_playbooks(#[future] fresh_database: Mi
 	let pool = fixture.connection.clone().into_postgres().unwrap();
 	let books = json!({
 		"participants": [
-			{"id": "writer", "agent": "research@1.0.0", "why": "Write one Skill per book."}
+			{"id": "intake", "agent": "research@1.0.0", "why": "Send each book for writing."},
+			{"id": "writer", "agent": "research@1.0.0", "why": "Write one Skill per book."},
+			{"id": "collector", "agent": "research@1.0.0", "why": "Collect the finished Skills."}
 		],
-		"threads": [],
-		"entry_points": ["writer"], "exit_points": ["writer"],
+		"threads": [
+			{"id":"submit","participants":["intake","writer"],"writers":["intake","writer"],
+			 "ask":[],"pass":[["intake","writer"]],"why":"Send each book to the queue."},
+			{"id":"deliver","participants":["writer","collector"],"writers":["writer","collector"],
+			 "ask":[],"pass":[["writer","collector"]],"why":"Deliver each finished Skill."}
+		],
+		"entry_points": ["intake"], "exit_points": ["collector"],
 		"why_entry_exit": "The writer takes a book and returns its Skill.",
 		"load_balancing": [{
 			"queue": "books", "members": ["writer"], "source": {"items": ["one.pdf"]},
