@@ -2871,6 +2871,20 @@ connection: None,
 					// fresh response_epoch for idempotency keys. A call a person declined is
 					// answered first: the response is discarded, but the decision is not.
 					let mut context = run.context.clone();
+					// The operation was admitted before the correction. Its poll
+					// already ran under the Run's authority. Keep that outcome at
+					// the original call without admitting the rest of the response.
+					let pending = run.state.tool()?;
+					if let Some(result) = &pending.wait_result
+						&& result["kind"] == "shell"
+						&& matches!(
+							result["status"].as_str(),
+							Some("completed" | "failed" | "cancelled" | "withdrawn" | "uncertain")
+						)
+						&& let Some(call) = pending.response.tool_calls.get(pending.cursor)
+					{
+						context.push(ContextEvent::tool(call.clone(), result.clone()));
+					}
 					deliver_declined_calls(run, &mut context)?;
 					let next_pending = stale_media_pending(
 						&mut context,
