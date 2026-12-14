@@ -1219,7 +1219,10 @@ impl ExecutionEnvironment for Environment<'_> {
 							== aidash_domain::registry::bindings::memory_defaults::VERSION
 				})
 			});
-		if !builtin {
+		// Start recall reads banks on the Run's Home. A Run executing here for
+		// another Home has none to read, so it starts without a recall rather
+		// than failing on the shared recall's Home-only refusal (#1450).
+		if !builtin || !run.is_local(self.federation.store.deployment.as_str()) {
 			return Ok(None);
 		}
 		let mut text = format!("{}\n{}", task.title, task.description);

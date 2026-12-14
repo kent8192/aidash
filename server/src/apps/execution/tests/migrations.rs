@@ -486,6 +486,7 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0244_external_agent_sign_in"),
 	("execution", "0245_external_agent_sign_in_state"),
 	("execution", "0246_model_relations"),
+	("execution", "0247_external_agent_exchange_tenant"),
 ];
 
 /// Reversing the whole graph grows with the history; the bound only catches a
@@ -665,9 +666,9 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
-	assert_eq!(head("registry"), ["0109_model_compaction_threshold"]);
+	assert_eq!(head("registry"), ["0110_external_agent_descriptor"]);
 	assert_eq!(head("identity"), ["0131_model_relations"]);
-	assert_eq!(head("execution"), ["0246_model_relations"]);
+	assert_eq!(head("execution"), ["0247_external_agent_exchange_tenant"]);
 	assert_eq!(head("knowledge"), ["0073_model_relations"]);
 	assert_eq!(head("workspaces"), ["0075_model_relations"]);
 	assert_eq!(head("marketplace"), ["0012_model_relations"]);
@@ -963,12 +964,15 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0247_policy_probe")
+		.get_migration("execution", "0248_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
-		vec![("execution".to_owned(), "0246_model_relations".to_owned())]
+		vec![(
+			"execution".to_owned(),
+			"0247_external_agent_exchange_tenant".to_owned()
+		)]
 	);
 	assert!(generated.operations.is_empty());
 }
