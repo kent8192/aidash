@@ -171,6 +171,40 @@ async fn small_start_reserves_once_and_waits_for_the_mount_before_resuming(
 			.unwrap()
 			.is_some()
 	);
+	// A Pod without a live lease is never reconciled, so its hold cannot clear.
+	// It must not block the writer that places the replacement Pod.
+	let set_lease = async |at: Option<chrono::DateTime<Utc>>| {
+		let mut tx = store.control_pool.begin(&scope).await.unwrap();
+		let mut pod = TaskPod::objects()
+			.filter(TaskPod::field_id().eq(placed.fence.pod_id))
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap()
+			.pop()
+			.unwrap();
+		let prior = pod.lease_expires_at;
+		pod.lease_expires_at = at;
+		TaskPod::objects()
+			.save_with_executor(&mut *tx, &pod)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+		prior
+	};
+	let lease = set_lease(Some(Utc::now() - chrono::Duration::seconds(1))).await;
+	assert!(
+		storage::write_hold(&store, "acme", task)
+			.await
+			.unwrap()
+			.is_none()
+	);
+	set_lease(lease).await;
+	assert!(
+		storage::write_hold(&store, "acme", task)
+			.await
+			.unwrap()
+			.is_some()
+	);
 	report(0, 3, 3, 2950);
 	poll().await;
 	assert!(

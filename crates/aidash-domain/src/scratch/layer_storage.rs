@@ -191,18 +191,20 @@ impl Sample {
 
 	/// Returns whether writable space is at or below 512 MiB or exhaustion is
 	/// predicted within 60 seconds, requiring writes to hold when growth cannot
-	/// provide room.
+	/// provide room. A filesystem under 1.5 GiB holds at a third of its capacity.
 	pub fn urgent(&self) -> bool {
 		self.valid()
-			&& (self.available <= URGENT_AVAILABLE_BYTES
+			&& (self.available <= URGENT_AVAILABLE_BYTES.min(self.capacity / 3)
 				|| self.exhaustion_secs() <= URGENT_EXHAUSTION_SECS)
 	}
 
 	/// Returns whether this measurement satisfies the resume criteria (more than
-	/// 768 MiB writable and no predicted exhaustion within 120 seconds).
+	/// 768 MiB writable and no predicted exhaustion within 120 seconds). A
+	/// filesystem under 1.5 GiB resumes above half its capacity, so a small
+	/// fixed volume that held can still resume once files are deleted.
 	pub fn recovered(&self) -> bool {
 		self.valid()
-			&& self.available > RECOVERED_AVAILABLE_BYTES
+			&& self.available > RECOVERED_AVAILABLE_BYTES.min(self.capacity / 2)
 			&& self.exhaustion_secs() > RECOVERED_EXHAUSTION_SECS
 	}
 }
@@ -517,6 +519,37 @@ mod tests {
 		};
 		assert_eq!(exhaust_121.exhaustion_secs(), 121);
 		assert!(exhaust_121.recovered());
+
+		// A 512 MiB filesystem holds at a third and resumes above half its
+		// capacity, so emptying it can release a hold.
+		let small = Sample {
+			capacity: 512 * MIB,
+			used: 512 * MIB - 171 * MIB,
+			available: 171 * MIB,
+			prior_used: None,
+			elapsed_secs: 0,
+		};
+		assert!(!small.urgent());
+		let small_low = Sample {
+			used: small.used + MIB,
+			available: 170 * MIB,
+			..small
+		};
+		assert!(small_low.urgent());
+		assert!(!small_low.recovered());
+		let small_half = Sample {
+			used: 256 * MIB,
+			available: 256 * MIB,
+			..small
+		};
+		assert!(!small_half.recovered());
+		let small_empty = Sample {
+			used: 0,
+			available: 500 * MIB,
+			..small
+		};
+		assert!(!small_empty.urgent());
+		assert!(small_empty.recovered());
 
 		// Net decrease treats rate as zero.
 		let decreasing = Sample {

@@ -107,10 +107,29 @@ pub(crate) async fn write_hold(store: &Store, tenant: &str, task: Uuid) -> Resul
 		.await
 		.map_err(DbError::from)?
 		.pop();
-	tx.commit().await?;
-	let Some(layer) = layer else { return Ok(None) };
+	let Some(layer) = layer else {
+		tx.commit().await?;
+		return Ok(None);
+	};
 	let state = State::read(&layer)?;
-	Ok(state.held.then(|| {
+	if !state.held {
+		tx.commit().await?;
+		return Ok(None);
+	}
+	// Only reconcile clears a hold, and it reads only leased Pods. Without one,
+	// holding would also block the placement of the replacement that can
+	// measure and release the hold. The new Pod's readings set it again.
+	let leased = !TaskPod::objects()
+		.filter(TaskPod::field_layer_id().eq(Some(layer.id)))
+		.filter(TaskPod::field_task_id().eq(Some(task)))
+		.filter(TaskPod::field_lease_expires_at().gt(Some(Utc::now())))
+		.limit(1)
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(DbError::from)?
+		.is_empty();
+	tx.commit().await?;
+	Ok(leased.then(|| {
 		state
 			.notice
 			.unwrap_or_else(|| "Task Layer is waiting for writable space".into())

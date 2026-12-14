@@ -66,7 +66,7 @@ Hold new writes when growth cannot provide room and either writable space is at 
 
 On the affected Layer, allow file reads and searches, process inspection and stop, result collection and a dedicated file deletion operation. Deletion requires the existing write authority and stays within the Task's Layer. Defer file creation, edits and arbitrary shell or Python commands. Even a command intended only to inspect files can write to the Layer.
 
-Resume automatically after two consecutive measurements ten seconds apart each show more than 768 MiB writable and no predicted exhaustion within 120 seconds. The wider margin prevents repeated stops and starts. Continue with the same Task, Layer and conversation. Admit deferred commands once and never replay failed commands.
+Resume automatically after two consecutive measurements ten seconds apart each show more than 768 MiB writable and no predicted exhaustion within 120 seconds. The wider margin prevents repeated stops and starts. A filesystem smaller than 1.5 GiB uses a third of its capacity in place of 512 MiB and half of it in place of 768 MiB, so a small volume that held can resume. Continue with the same Task, Layer and conversation. Admit deferred commands once and never replay failed commands.
 
 Apply the existing capacity wait deadline (ten minutes by default). The distinction for [Work Queues](0193-work-queues-separate-dynamic-parallelism-from-topology-and-agents.md) is whether work has begun.
 

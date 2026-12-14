@@ -428,6 +428,19 @@ impl RunStdio {
 			return Err(Setup::new(STDIO_UNAVAILABLE));
 		};
 		if old == next {
+			// In-place Task Layer growth keeps the fence but changes the placed
+			// capacity, and the Runner refuses the earlier one. The same Pod
+			// generation still runs the sessions, so adopt the new placement
+			// without restarting them.
+			let mut state = entry.state.lock().await;
+			let resized = !state.closed
+				&& state.pod.as_ref().is_some_and(|pod| {
+					pod.runtime.execution_fence() == Some(old)
+						&& pod.settings.capacity() != current.settings.capacity()
+				});
+			if resized {
+				state.pod = Some(current);
+			}
 			return Ok(());
 		}
 		if old.pod_id != next.pod_id
