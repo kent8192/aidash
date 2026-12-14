@@ -40,7 +40,7 @@ pub async fn get(
 		)),
 		actor => crate::authorization::execution::management::get(runtime, actor, id)
 			.await
-			.map(|management| ManagementView::Subject(Box::new(management))),
+			.map(|run| ManagementView::Subject(Box::new(run))),
 	})
 }
 #[reinhardt::post(

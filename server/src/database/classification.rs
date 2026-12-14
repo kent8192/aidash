@@ -221,6 +221,8 @@ pub const TABLES: &[Table] = &[
 	table("execution", "inference_progress", TenantOwned),
 	table("execution", "inference_usage", TenantOwned),
 	table("execution", "model_calls", TenantOwned),
+	// external ACP agent exchanges, owned by their Run
+	table("execution", "external_agent_exchanges", TenantOwned),
 	table("execution", "invocations", TenantOwned),
 	// recorded ends of Research account holders' agreements (ADR 0058)
 	table("execution", "run_activations", TenantOwned),

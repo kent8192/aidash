@@ -166,6 +166,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "run_provider_credentials"
 		| "run_plan_connections"
 		| "run_context_events"
+		| "external_agent_exchanges"
 		| "run_activations"
 		| "inference_progress"
 		| "memory_closing_prefixes"
