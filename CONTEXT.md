@@ -1256,6 +1256,10 @@ _Avoid_: Run, Item Task
 A group of Work Queue Items from one submission whose outcomes appear together in one manifest. Two waves can have the same display name and different submitters.
 _Avoid_: Batch, concurrency limit
 
+**Work Queue Dispatch** (ADR 0215):
+The start of one eligible Work Queue Item, including delivery to all its entries. A Work Queue Wave can span several dispatches.
+_Avoid_: Work Queue Wave, concurrency limit
+
 **Work Queue concurrency** (ADRs 0193 and 0209):
 The number of items running at the same time in one Work Queue. An item with several active Participants counts once.
 _Avoid_: Run count, Pod count

@@ -255,7 +255,14 @@ pub enum Change {
 		key: String,
 		delivery: Option<Box<PendingNode>>,
 	},
-	/// The batch selected by the queue policy, paired with fresh child Tasks.
+	/// One eligible item, replayed against the queue at this position (ADR 0215).
+	ItemDispatched {
+		queue: String,
+		item: String,
+		task: Uuid,
+		budget_refused: bool,
+	},
+	/// The complete batch selected under the original admission rule.
 	Taken {
 		queue: String,
 		tasks: BTreeMap<String, Uuid>,
