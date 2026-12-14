@@ -645,10 +645,24 @@ async fn final_enqueue_two_readers_ask_reviewers_reverse_returns_pass_to_collect
 	);
 	plan.item_seats.insert(
 		("page-2".into(), "reviewer".into()),
-		VecDeque::from([call(
-			"work_return",
-			json!({"content": "Page-2 review approved (200)."}),
-		)]),
+		VecDeque::from([
+			call(
+				"work_return",
+				json!({"content":"Wrong Node address","question":{
+					"task":"00000000-0000-0000-0000-000000000001",
+					"grant":"00000000-0000-0000-0000-000000000000",
+					"request":"req-old"
+				}}),
+			),
+			call(
+				"work_return",
+				json!({"content":"Stale Ask address","question":null,"request_id":"req-old"}),
+			),
+			call(
+				"work_return",
+				json!({"content":"Page-2 review approved (200).","question":null,"request_id":null}),
+			),
+		]),
 	);
 
 	// Exercise the repository's replay-key check on a real parse retry.
@@ -827,6 +841,11 @@ async fn final_enqueue_two_readers_ask_reviewers_reverse_returns_pass_to_collect
 	let p2_reader_second = &guard.seen_prompts[&("reader".into(), Some("page-2".into()))][1];
 	assert!(p1_reader_second.contains("Page-1 review approved (100)."));
 	assert!(!p1_reader_second.contains("Page-2 review approved (200)."));
+	let reviewer = &guard.seen_prompts[&("reviewer".into(), Some("page-2".into()))];
+	assert!(reviewer[1].contains("question = null"));
+	assert!(reviewer[2].contains("current Ask"));
+	assert!(!p2_reader_second.contains("Wrong Node address"));
+	assert!(!p2_reader_second.contains("Stale Ask address"));
 	assert!(p2_reader_second.contains("Page-2 review approved (200)."));
 	assert!(!p2_reader_second.contains("Page-1 review approved (100)."));
 

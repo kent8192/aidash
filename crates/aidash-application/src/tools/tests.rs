@@ -2038,8 +2038,51 @@ async fn queue_enqueue_rejects_non_boolean_final(fixture: Fixture, #[case] input
 }
 
 #[rstest]
+#[tokio::test]
+async fn work_return_keeps_local_asks_separate_from_node_questions(fixture: Fixture) {
+	let tool = builtins().remove("work_return").unwrap();
+	let spec = tool.specification();
+	assert!(spec.description.contains("question = null"));
+	assert!(spec.description.contains("current Ask"));
+	assert!(
+		spec.parameters["properties"]["question"]["description"]
+			.as_str()
+			.unwrap()
+			.contains("Node")
+	);
+	assert!(
+		tool.declaration().parameters["properties"]["question"]
+			.get("description")
+			.is_none()
+	);
+	let ctx = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+	let invalid = json!({"content":"Review","question":{"task":"00000000-0000-0000-0000-000000000001","grant":"00000000-0000-0000-0000-000000000000","request":"req-old"}});
+	let Err(Error::Invalid(reason)) = tool.invoke(&ctx, invalid, "wrong-address").await else {
+		panic!("an Ask token must never be forwarded as a Node question");
+	};
+	assert!(reason.contains("request_id"));
+	assert!(fixture.operations.calls.lock().unwrap().is_empty());
+	let reply = json!({"content":"Review","question":null,"request_id":"req-new","files":null,"result":null,"continue_work":null});
+	super::check_call_arguments("work_return", &spec.parameters, &reply).unwrap();
+	tool.invoke(&ctx, reply, "correct-address").await.unwrap();
+	let calls = fixture.operations.inputs.lock().unwrap();
+	assert_eq!(calls.len(), 1);
+	assert_eq!(
+		calls[0].1["input"],
+		json!({"content":"Review","request_id":"req-new"})
+	);
+}
+
+#[rstest]
 #[case::omitted(json!({"content": "Reviewed."}), json!({"content": "Reviewed."}))]
 #[case::request_id(json!({"content": "Reviewed.", "request_id": "req-2"}), json!({"content": "Reviewed.", "request_id": "req-2"}))]
+#[case::node_question(
+	json!({"content":"Reviewed.", "request_id":null, "question":{"task":"00000000-0000-0000-0000-000000000001","grant":"00000000-0000-0000-0000-000000000002","request":"00000000-0000-0000-0000-000000000003"}}),
+	json!({"content":"Reviewed.", "question":{"task":"00000000-0000-0000-0000-000000000001","grant":"00000000-0000-0000-0000-000000000002","request":"00000000-0000-0000-0000-000000000003"}})
+)]
 #[case::null_request_id(json!({"content": "Reviewed.", "request_id": null}), json!({"content": "Reviewed."}))]
 #[tokio::test]
 async fn work_return_accepts_optional_request_id(

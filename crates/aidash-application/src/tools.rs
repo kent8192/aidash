@@ -597,9 +597,21 @@ impl Builtin {
 		let mut parameters = self.schema.clone();
 		arguments::nullable_optional_properties(&mut parameters);
 		arguments::with_selector_rule(self.name, &mut parameters);
+		let description = if self.name == "work_return" {
+			// These instructions belong to the model view, not the pinned declaration.
+			parameters["properties"]["question"]["description"] = serde_json::json!(
+				"Only for an open question from a receiving Node. Copy its exact task, grant and request UUIDs. Use null for an ordinary Ask."
+			);
+			format!(
+				"{} For an ordinary reply use question = null. Copy request_id from the current Ask, even when the same participant asks again. Never reuse a previous reply address.",
+				self.description
+			)
+		} else {
+			self.description.into()
+		};
 		ToolSpec {
 			name: self.name.into(),
-			description: self.description.into(),
+			description,
 			parameters,
 		}
 	}
@@ -622,6 +634,17 @@ impl Builtin {
 			self.name,
 		) {
 			return Err(Error::Forbidden);
+		}
+		// A queue Ask token cannot name a Node question. Refuse the explicit
+		// address before dispatch, even if an ordinary reply would be unambiguous.
+		if self.name == "work_return"
+			&& input["question"]["request"]
+				.as_str()
+				.is_some_and(|id| id.starts_with("req-"))
+		{
+			return Err(Error::Invalid(
+				"For an ordinary Ask use question = null and put the current Ask's identifier in request_id. Only a receiving Node question uses a UUID in question.request.".into(),
+			));
 		}
 		// Never turn an explicitly invalid reply address into an implicit reply.
 		if self.name == "work_return"
