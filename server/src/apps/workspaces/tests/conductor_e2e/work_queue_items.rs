@@ -846,7 +846,7 @@ async fn final_enqueue_two_readers_ask_reviewers_reverse_returns_pass_to_collect
 	let reviewer = &guard.seen_prompts[&("reviewer".into(), Some("page-2".into()))];
 	assert!(reviewer[1].contains("question = null"));
 	assert!(reviewer[2].contains("Choose one reply address"));
-	assert!(reviewer[3].contains("current Ask"));
+	assert!(reviewer[3].contains("current Ask header [request_id: ...]"));
 	assert!(!p2_reader_second.contains("Conflicting addresses"));
 	assert!(!p2_reader_second.contains("Wrong Node address"));
 	assert!(!p2_reader_second.contains("Stale Ask address"));
