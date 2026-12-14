@@ -77,6 +77,7 @@ pub fn normalize_item(input: &QueueItemInput, index: usize) -> QueueItemSpec {
 				instruction: format!("Process input: {value}"),
 				inputs: vec![value.clone()],
 				completion_criteria: None,
+				evidence_requirements: vec![],
 			}
 		}
 	}
@@ -465,6 +466,8 @@ pub struct QueuePass {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct QueueItemRecord {
 	/// The first entry also identifies the receiver of an older single-entry item.
+	/// Before per-item routing only the enclosing queue slot stored the receiver.
+	#[serde(default)]
 	pub entry: String,
 	#[serde(default)]
 	pub entries: BTreeSet<String>,
@@ -478,6 +481,8 @@ pub struct QueueItemRecord {
 	/// Park a corrective handoff without occupying a slot or closing its wave.
 	#[serde(default)]
 	pub awaiting_correction: bool,
+	#[serde(default)]
+	pub judgment_hold: bool,
 	pub attempts: u32,
 	/// How many times the item went back to Pending because its Task waited out
 	/// Pod capacity (#1503 decision 11). Kept apart from `attempts` so a
@@ -705,6 +710,7 @@ impl WorkQueueState {
 					output_dir,
 					status: QueueItemStatus::Pending,
 					awaiting_correction: false,
+					judgment_hold: false,
 					attempts: 0,
 					capacity_returns: 0,
 					child_task_id: None,
@@ -736,7 +742,11 @@ impl WorkQueueState {
 		}
 		self.items
 			.values()
-			.filter(|item| item.status == QueueItemStatus::Pending && !item.awaiting_correction)
+			.filter(|item| {
+				item.status == QueueItemStatus::Pending
+					&& !item.awaiting_correction
+					&& !item.judgment_hold
+			})
 			.count()
 	}
 
@@ -760,6 +770,16 @@ impl WorkQueueState {
 	/// Select the next batch of Pending item IDs up to the dynamic concurrency window.
 	/// A Soft Limit never reaches the queue (ADR 0143).
 	pub fn next_dispatch_batch(&mut self, admission: DispatchAdmission) -> Vec<String> {
+		self.take_pending(admission, usize::MAX)
+	}
+
+	/// Start just the first eligible item. The remaining slots stay available for a
+	/// subsequent dispatch with fresh admission checks (ADR 0215).
+	pub fn next_dispatch_item(&mut self, admission: DispatchAdmission) -> Option<String> {
+		self.take_pending(admission, 1).pop()
+	}
+
+	fn take_pending(&mut self, admission: DispatchAdmission, maximum: usize) -> Vec<String> {
 		if self.stopped
 			|| self.circuit_breaker.tripped
 			|| self.sign_in_hold.is_some()
@@ -782,8 +802,12 @@ impl WorkQueueState {
 		let ids: Vec<String> = self
 			.items
 			.values()
-			.filter(|item| item.status == QueueItemStatus::Pending && !item.awaiting_correction)
-			.take(slots)
+			.filter(|item| {
+				item.status == QueueItemStatus::Pending
+					&& !item.awaiting_correction
+					&& !item.judgment_hold
+			})
+			.take(slots.min(maximum))
 			.map(|item| item.item_id.clone())
 			.collect();
 		for id in &ids {
@@ -1096,8 +1120,12 @@ impl QueueItemRecord {
 		ManifestEntry {
 			wave_name: self.wave_name.clone(),
 			attempts: self.attempts,
-			wait_reason: (self.awaiting_correction && !self.status.is_terminal())
-				.then(|| "Waiting for a corrective Back Pass".into()),
+			wait_reason: if self.judgment_hold && !self.status.is_terminal() {
+				Some("Judgment Hold".into())
+			} else {
+				(self.awaiting_correction && !self.status.is_terminal())
+					.then(|| "Waiting for a corrective Back Pass".into())
+			},
 			revision: None,
 			participants: Vec::new(),
 			history: Vec::new(),
@@ -1124,7 +1152,36 @@ mod tests {
 			instruction: format!("Analyze {id}"),
 			inputs: vec![format!("docs/{id}.pdf")],
 			completion_criteria: Some("Verified markdown report".into()),
+			evidence_requirements: vec![],
 		}
+	}
+
+	#[test]
+	fn judgment_hold_never_redispatches_work_or_strands_a_healthy_sibling() {
+		let mut queue = WorkQueueState::new("ocr", Some(1));
+		let (wave, _) = queue
+			.enqueue_wave("reader", None, vec![spec("a"), spec("b")])
+			.unwrap();
+		assert_eq!(queue.next_dispatch_batch(admit(t(0))), ["a"]);
+		let item = queue.items.get_mut("a").unwrap();
+		item.status = QueueItemStatus::Pending;
+		item.judgment_hold = true;
+		let mut restored: WorkQueueState =
+			serde_json::from_value(serde_json::to_value(&queue).unwrap()).unwrap();
+		assert_eq!(restored.running_count(), 0);
+		assert_eq!(restored.runnable_count(), 1);
+		assert_eq!(restored.next_dispatch_batch(admit(t(1))), ["b"]);
+		restored.record_success("b", Some("verified".into()), None);
+		assert!(!restored.wave_complete(&wave));
+		assert!(restored.next_dispatch_batch(admit(t(2))).is_empty());
+		assert_eq!(restored.items["a"].attempts, 1);
+		assert_eq!(
+			restored.items["a"]
+				.to_manifest_entry()
+				.wait_reason
+				.as_deref(),
+			Some("Judgment Hold")
+		);
 	}
 
 	#[test]

@@ -79,6 +79,11 @@ pub struct PassResult {
 	pub ceilings_reached: BTreeSet<RoundCeilingReached>,
 }
 
+pub(super) const UNLINKED_ASK: &str = concat!(
+	"Use the Thread ID declared in the Topology (threads[].id). ",
+	"Check that you can write there and that the Thread allows you to ask this recipient."
+);
+
 pub const CIRCULAR_WAIT: &str = "This ask would create a circular wait.";
 
 impl Work {
@@ -477,6 +482,25 @@ impl Work {
 		self.ask_inner(doc, from, thread, to, text, Some(request_id))
 	}
 
+	/// A host correction can replace multiple closed requests in the same round.
+	/// The original Ask route, cycle and holder checks still apply to each one.
+	pub fn correction_request(
+		&mut self,
+		doc: &Topology,
+		from: &str,
+		thread: &str,
+		to: &str,
+		text: &str,
+		id: &str,
+	) -> Result<Vec<Notice>, &'static str> {
+		let waiting = self.waiting.remove(from);
+		let result = self.ask_request(doc, from, thread, to, text, id);
+		if waiting {
+			self.waiting.insert(from.into());
+		}
+		result
+	}
+
 	fn ask_inner(
 		&mut self,
 		doc: &Topology,
@@ -493,7 +517,7 @@ impl Work {
 				&& link.ask.iter().any(|[a, b]| a == from && b == to)
 		});
 		if !declared {
-			return Err("The Thread does not declare this ask pair.");
+			return Err(UNLINKED_ASK);
 		}
 		let edges = routes(doc);
 		let join_blockers: BTreeMap<&str, Vec<&str>> = self
@@ -974,7 +998,7 @@ impl Work {
 			|p: &Piece| ready(p) && request_id.is_none_or(|id| p.request_id.as_deref() == Some(id));
 		if !self.pieces.iter().any(held) {
 			return Err(if request_id.is_some() {
-				"No matching request is ready for this return."
+				"No matching request is ready for this return. Check the current Ask header [request_id: ...]. Copy only its identifier into request_id and retry work_return with question set to null. Each new Ask has its own identifier."
 			} else {
 				"No matching handoff is ready for this return."
 			});

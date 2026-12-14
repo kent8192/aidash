@@ -27,6 +27,7 @@ pub enum ItemPhase {
 	WaitingForCorrection,
 	WaitingForRecovery,
 	ReadyToJudge,
+	JudgmentHold,
 	AwaitingFold,
 	Completed,
 	Failed,
@@ -139,6 +140,42 @@ pub struct ItemSourceLink {
 	pub is_back: bool,
 }
 
+/// A seat can be replaced without replacing the Item Task.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemSource {
+	pub task: Uuid,
+	pub run: Uuid,
+	pub attempt: u32,
+}
+
+impl ItemParticipant {
+	pub fn source(&self) -> Option<ItemSource> {
+		Some(ItemSource {
+			task: self.task,
+			run: self.run?,
+			attempt: self.attempts,
+		})
+	}
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FirstReading {
+	pub participant: String,
+	pub origin: ItemSource,
+	pub image: crate::media::PageImageSelection,
+	pub text: String,
+}
+
+/// A routed answer proves what the outside expert sent, never how they obtained it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RoutedReply {
+	pub sender: String,
+	pub recipient: ItemSource,
+	pub task: Uuid,
+	pub run: Option<Uuid>,
+	pub text: String,
+}
+
 /// Isolated durable runtime state for one Work Queue Item's internal Topology (ADR 0209).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ItemExecution {
@@ -165,6 +202,27 @@ pub struct ItemExecution {
 	pub participants: BTreeMap<String, ItemParticipant>,
 	#[serde(default)]
 	pub participant_outputs: BTreeMap<String, String>,
+	#[serde(default)]
+	pub evidence_requirements: Vec<crate::topology::EvidenceRequirement>,
+	#[serde(default)]
+	pub output_sources: BTreeMap<String, ItemSource>,
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub routed_replies: BTreeMap<String, RoutedReply>,
+	#[serde(default)]
+	pub participant_start: BTreeMap<String, u64>,
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub correction_links: BTreeMap<String, String>,
+	#[serde(default)]
+	pub readings: Vec<FirstReading>,
+	#[serde(default)]
+	pub evidence_history: Vec<serde_json::Value>,
+	#[serde(default)]
+	pub judge_generation: u64,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub judge_until: Option<chrono::DateTime<chrono::Utc>>,
+	#[serde(default)]
+	pub deferred_notices: Vec<PendingItemNotice>,
+
 	#[serde(default)]
 	pub open_requests: Vec<OpenRequest>,
 	#[serde(default)]
@@ -208,6 +266,17 @@ impl ItemExecution {
 			initial_work: None,
 			participants: BTreeMap::new(),
 			participant_outputs: BTreeMap::new(),
+			evidence_requirements: Default::default(),
+			output_sources: Default::default(),
+			routed_replies: Default::default(),
+			participant_start: Default::default(),
+			correction_links: Default::default(),
+			readings: Default::default(),
+			evidence_history: Default::default(),
+			judge_generation: Default::default(),
+			judge_until: None,
+			deferred_notices: Default::default(),
+
 			open_requests: Vec::new(),
 			judge_not_yet_attempts: 0,
 			pending_cross_queue: None,
@@ -218,6 +287,66 @@ impl ItemExecution {
 			last_error: None,
 			pending_notices: Vec::new(),
 		}
+	}
+
+	pub fn record_output(&mut self, name: &str, text: String) {
+		if let Some(origin) = self
+			.participants
+			.get(name)
+			.and_then(ItemParticipant::source)
+		{
+			self.output_sources.insert(name.into(), origin);
+		} else {
+			self.output_sources.remove(name);
+		}
+		self.participant_outputs.insert(name.into(), text);
+	}
+
+	pub fn record_reply(
+		&mut self,
+		request: &str,
+		sender: &str,
+		task: Uuid,
+		run: Option<Uuid>,
+		text: &str,
+	) {
+		if let Some(open) = self
+			.open_requests
+			.iter()
+			.find(|r| r.request_id == request && r.target == sender)
+			&& let Some(recipient) = self
+				.participants
+				.get(&open.asker)
+				.and_then(ItemParticipant::source)
+			&& recipient.task == open.asker_task
+		{
+			self.routed_replies.insert(
+				request.into(),
+				RoutedReply {
+					sender: sender.into(),
+					recipient,
+					task,
+					run,
+					text: text.into(),
+				},
+			);
+		}
+	}
+
+	pub fn replace_participant(&mut self, name: &str) {
+		if let Some(old) = self
+			.participants
+			.get(name)
+			.and_then(ItemParticipant::source)
+		{
+			self.routed_replies
+				.retain(|_, reply| reply.recipient != old);
+		}
+		self.participant_start
+			.insert(name.into(), self.next_seq + 1);
+		self.participant_outputs.remove(name);
+		self.output_sources.remove(name);
+		self.readings.retain(|r| r.participant != name);
 	}
 
 	#[allow(clippy::too_many_arguments)]

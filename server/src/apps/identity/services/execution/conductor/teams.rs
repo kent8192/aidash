@@ -34,7 +34,7 @@ pub(crate) struct Runtime {
 	pub links: BTreeMap<String, Uuid>,
 	pub(crate) work: Work,
 	pub(super) conductor: Option<Uuid>,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "work_queues::deserialize_queues")]
 	pub queues: BTreeMap<String, work_queues::WorkQueueRuntime>,
 	/// Why the team was stopped. A stopped team starts nothing again: its
 	/// queues stay closed and a seat generated later gets no Run (#1408).
@@ -2015,7 +2015,7 @@ async fn stage_and_archive_exchange(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn post_to_thread(
+pub(super) async fn post_to_thread(
 	access: &mut Access,
 	run: &Run,
 	sender: &str,
@@ -4328,7 +4328,10 @@ mod tests {
 			"k".into(),
 			work_queues::PendingNode::Notice {
 				seat: "expert".into(),
-				target: aidash_domain::nodes::NodeAddress::parse("node-a/area-1").unwrap(),
+				target: aidash_domain::nodes::NodeAddress::parse(
+					"aidash://calm-heron/able-oak-abcd1234",
+				)
+				.unwrap(),
 				content: "hi".into(),
 			},
 		);
@@ -4339,7 +4342,10 @@ mod tests {
 			"k".into(),
 			aidash_domain::topology::journal::PendingNode::Notice {
 				seat: "expert".into(),
-				target: aidash_domain::nodes::NodeAddress::parse("node-a/area-1").unwrap(),
+				target: aidash_domain::nodes::NodeAddress::parse(
+					"aidash://calm-heron/able-oak-abcd1234",
+				)
+				.unwrap(),
 				content: "hi".into(),
 			},
 		);
@@ -4347,13 +4353,17 @@ mod tests {
 		state.state.pending_nodes.clear();
 
 		state.runtime.draining_members.insert(
-			"expert".into(),
-			make_member(Uuid::new_v4(), Uuid::new_v4(), "expert", "1.0.0"),
+			"collector".into(),
+			make_member(Uuid::new_v4(), Uuid::new_v4(), "collector", "1.0.0"),
 		);
-		state.runtime.work.handoff_to(&doc, "expert", "work");
+		state.runtime.work.handoff_to(&doc, "collector", "work");
 		assert!(!is_settled(&state));
 
-		state.runtime.work.answer(&doc, "expert", "done").unwrap();
+		state
+			.runtime
+			.work
+			.answer(&doc, "collector", "done")
+			.unwrap();
 		assert!(is_settled(&state));
 	}
 

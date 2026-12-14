@@ -83,3 +83,10 @@ attachment limits protect stored bytes and attachment records. The defaults
 are 256 files and 4 GiB per Completion Message. Deployment Administrators can
 set the Deployment defaults and Tenant overrides through the capacity limit
 settings. Scratch Space command slots retain their existing limits.
+
+## Amendment for Work Queue Items (#1558, 2026-12-13)
+
+[ADR 0211](0211-evidence-for-a-work-queue-item.md) gives an Item Task explicit
+command requirements and a combined record from its Participants. The third
+`not_yet` fails the item. A Judgment Hold uses no round. Other Tasks keep
+the inline code rule, transcript and pause behavior described above.

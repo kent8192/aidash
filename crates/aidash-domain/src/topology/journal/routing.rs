@@ -423,7 +423,7 @@ fn invalid(reason: &str) -> Refusal {
 }
 fn route_refusal(reason: &str) -> Refusal {
 	match reason {
-		"The Thread does not declare this ask pair." => Refusal::Unlinked,
+		team::UNLINKED_ASK => Refusal::Unlinked,
 		"No delivered work is ready for this Participant."
 		| "No matching handoff is ready for this return." => Refusal::StaleHolder,
 		_ => invalid(reason),

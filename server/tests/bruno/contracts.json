@@ -782,6 +782,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -1495,6 +1497,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -2671,6 +2675,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -6075,6 +6081,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -6431,6 +6439,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -7178,6 +7188,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -7395,6 +7407,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -10047,6 +10060,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -10323,6 +10338,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -10644,6 +10661,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -10710,6 +10729,10 @@
           },
           "Message": {
             "properties": {
+              "causing_event": {
+                "format": "int64",
+                "type": ["integer", "null"]
+              },
               "completion": {
                 "anyOf": [
                   {
@@ -10726,6 +10749,9 @@
               "created_at": {
                 "format": "date-time",
                 "type": "string"
+              },
+              "dedup_key": {
+                "type": ["string", "null"]
               },
               "id": {
                 "format": "uuid",
@@ -10745,6 +10771,10 @@
               "thread_id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "trace_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
               }
             },
             "required": [
@@ -11139,6 +11169,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -11295,6 +11327,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -11646,6 +11680,10 @@
           },
           "Message": {
             "properties": {
+              "causing_event": {
+                "format": "int64",
+                "type": ["integer", "null"]
+              },
               "completion": {
                 "anyOf": [
                   {
@@ -11662,6 +11700,9 @@
               "created_at": {
                 "format": "date-time",
                 "type": "string"
+              },
+              "dedup_key": {
+                "type": ["string", "null"]
               },
               "id": {
                 "format": "uuid",
@@ -11681,6 +11722,10 @@
               "thread_id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "trace_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
               }
             },
             "required": [
@@ -11963,6 +12008,10 @@
           },
           "Message": {
             "properties": {
+              "causing_event": {
+                "format": "int64",
+                "type": ["integer", "null"]
+              },
               "completion": {
                 "anyOf": [
                   {
@@ -11979,6 +12028,9 @@
               "created_at": {
                 "format": "date-time",
                 "type": "string"
+              },
+              "dedup_key": {
+                "type": ["string", "null"]
               },
               "id": {
                 "format": "uuid",
@@ -11998,6 +12050,10 @@
               "thread_id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "trace_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
               }
             },
             "required": [
@@ -12218,6 +12274,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -12407,6 +12465,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -12854,6 +12914,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -13042,6 +13103,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -13489,6 +13552,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -14047,6 +14111,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -14533,6 +14598,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -15022,6 +15088,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -15290,6 +15357,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -15703,6 +15772,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -16337,6 +16407,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -16616,6 +16687,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -17004,6 +17077,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -17392,6 +17466,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -17563,6 +17638,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -17886,6 +17963,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -18159,6 +18237,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -18482,6 +18562,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -18653,6 +18734,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -18976,6 +19059,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -19144,6 +19228,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -19467,6 +19553,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -19687,6 +19774,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -20010,6 +20099,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -20076,6 +20166,9 @@
             "properties": {
               "allowed": {
                 "type": "boolean"
+              },
+              "document": {
+                "description": "Exact Playbook config in the outgoing manifest."
               },
               "document_digest": {
                 "description": "The digest of the Playbook document this preview showed. A publication\nrequest must echo it, and a digest that does not match the stored\ndocument is refused (contract section 6). Absent for every other kind.",
@@ -20215,6 +20308,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -20344,6 +20439,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -20533,6 +20629,7 @@
       "language",
       "model",
       "query",
+      "skill",
       "tag"
     ],
     "responses": {
@@ -20852,6 +20949,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -21228,6 +21326,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -21700,6 +21799,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -22010,6 +22110,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -22139,6 +22241,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -22942,6 +23045,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -26424,6 +26529,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -26645,6 +26751,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -26862,6 +26970,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -28488,6 +28597,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -28670,6 +28780,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -29496,6 +29608,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -29780,7 +29894,7 @@
           },
           "ModelFileSelection": {
             "additionalProperties": false,
-            "description": "A one-inference file reference can additionally name a creator-owned Subnode Area.",
+            "description": "A file reference can additionally name a creator-owned Subnode Area.",
             "properties": {
               "area_id": {
                 "format": "uuid",
@@ -29820,7 +29934,7 @@
                 "$ref": "#/components/schemas/PageImageSelection"
               }
             ],
-            "description": "One input selected for a model request. A file selection keeps its stored\nshape."
+            "description": "An input selected for the Run's model. A file selection keeps its stored shape."
           },
           "ModelResponse": {
             "additionalProperties": false,
@@ -30148,6 +30262,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -31422,6 +31537,7 @@
                 "type": "integer"
               },
               "inferred_selected_media": {
+                "description": "First delivery in this response. Anchored selections replay from history after a correction.",
                 "items": {
                   "$ref": "#/components/schemas/ModelMedia"
                 },
@@ -32111,6 +32227,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -32889,6 +33007,16 @@
                     "enum": ["tool"],
                     "type": "string"
                   },
+                  "media": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/MediaReference"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
                   "result": {}
                 },
                 "required": ["kind", "call", "result"],
@@ -33364,6 +33492,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -33726,6 +33856,17 @@
               "listed": {
                 "description": "Whether the item is one entry of a list rather than a whole field.",
                 "type": "boolean"
+              },
+              "media": {
+                "items": {
+                  "$ref": "#/components/schemas/MediaReference"
+                },
+                "type": "array"
+              },
+              "media_message_seq": {
+                "description": "Original Run message number when a Journal marker replaces the message.",
+                "format": "int64",
+                "type": ["integer", "null"]
               }
             },
             "required": ["key", "digest", "content"],
@@ -34320,6 +34461,23 @@
             "required": ["contract", "tenant", "installation", "revision"],
             "type": "object"
           },
+          "MediaReference": {
+            "additionalProperties": false,
+            "description": "An immutable read reference plus the label and modality needed if it cannot be replayed.",
+            "properties": {
+              "audio": {
+                "type": "boolean"
+              },
+              "name": {
+                "type": "string"
+              },
+              "selection": {
+                "$ref": "#/components/schemas/ModelMedia"
+              }
+            },
+            "required": ["selection", "name"],
+            "type": "object"
+          },
           "MessageReadCoverage": {
             "additionalProperties": false,
             "properties": {
@@ -34464,7 +34622,7 @@
           },
           "ModelFileSelection": {
             "additionalProperties": false,
-            "description": "A one-inference file reference can additionally name a creator-owned Subnode Area.",
+            "description": "A file reference can additionally name a creator-owned Subnode Area.",
             "properties": {
               "area_id": {
                 "format": "uuid",
@@ -34504,7 +34662,7 @@
                 "$ref": "#/components/schemas/PageImageSelection"
               }
             ],
-            "description": "One input selected for a model request. A file selection keeps its stored\nshape."
+            "description": "An input selected for the Run's model. A file selection keeps its stored shape."
           },
           "ModelResponse": {
             "additionalProperties": false,
@@ -35026,6 +35184,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -36789,6 +36948,7 @@
                 "type": "integer"
               },
               "inferred_selected_media": {
+                "description": "First delivery in this response. Anchored selections replay from history after a correction.",
                 "items": {
                   "$ref": "#/components/schemas/ModelMedia"
                 },
@@ -38194,6 +38354,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -39159,6 +39321,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -39356,6 +39520,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -39958,6 +40124,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -40612,6 +40780,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -40686,6 +40856,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -45621,6 +45793,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -45742,6 +45916,9 @@
                   "type": "string"
                 },
                 "type": "object"
+              },
+              "playbook": {
+                "description": "Full config of this exact readable Playbook, covered by the entry digest."
               },
               "previous_version": {
                 "description": "The earlier approved version used for the consent comparison, if visible.",
@@ -45889,6 +46066,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -46193,6 +46372,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -46338,6 +46519,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -46483,6 +46666,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -46645,6 +46830,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -46807,6 +46994,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -49935,7 +50124,7 @@
           },
           "ModelFileSelection": {
             "additionalProperties": false,
-            "description": "A one-inference file reference can additionally name a creator-owned Subnode Area.",
+            "description": "A file reference can additionally name a creator-owned Subnode Area.",
             "properties": {
               "area_id": {
                 "format": "uuid",
@@ -49975,7 +50164,7 @@
                 "$ref": "#/components/schemas/PageImageSelection"
               }
             ],
-            "description": "One input selected for a model request. A file selection keeps its stored\nshape."
+            "description": "An input selected for the Run's model. A file selection keeps its stored shape."
           },
           "ModelResponse": {
             "additionalProperties": false,
@@ -51171,6 +51360,7 @@
                 "type": "integer"
               },
               "inferred_selected_media": {
+                "description": "First delivery in this response. Anchored selections replay from history after a correction.",
                 "items": {
                   "$ref": "#/components/schemas/ModelMedia"
                 },
@@ -53117,6 +53307,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -54791,7 +54983,7 @@
           },
           "ModelFileSelection": {
             "additionalProperties": false,
-            "description": "A one-inference file reference can additionally name a creator-owned Subnode Area.",
+            "description": "A file reference can additionally name a creator-owned Subnode Area.",
             "properties": {
               "area_id": {
                 "format": "uuid",
@@ -54831,7 +55023,7 @@
                 "$ref": "#/components/schemas/PageImageSelection"
               }
             ],
-            "description": "One input selected for a model request. A file selection keeps its stored\nshape."
+            "description": "An input selected for the Run's model. A file selection keeps its stored shape."
           },
           "ModelResponse": {
             "additionalProperties": false,
@@ -56027,6 +56219,7 @@
                 "type": "integer"
               },
               "inferred_selected_media": {
+                "description": "First delivery in this response. Anchored selections replay from history after a correction.",
                 "items": {
                   "$ref": "#/components/schemas/ModelMedia"
                 },
@@ -57306,6 +57499,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -57786,6 +57981,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -58263,6 +58460,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -58922,6 +59121,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -59527,6 +59728,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -60004,6 +60207,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -60481,6 +60686,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -60958,6 +61165,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -63158,6 +63367,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -64043,6 +64254,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -64627,6 +64840,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -65146,6 +65361,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -65375,6 +65592,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -65449,6 +65668,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -65870,6 +66091,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -66000,6 +66223,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -66114,6 +66339,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -66161,6 +66388,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -66688,6 +66917,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -66998,6 +67229,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -68119,6 +68352,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -68343,6 +68578,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -68483,6 +68720,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -68545,6 +68784,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -68738,6 +68979,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -68893,6 +69136,12 @@
                   }
                 ]
               },
+              "attempts": {
+                "default": 0,
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
               "child_task_id": {
                 "format": "uuid",
                 "type": ["string", "null"]
@@ -68900,11 +69149,27 @@
               "error": {
                 "type": ["string", "null"]
               },
+              "history": {
+                "items": {
+                  "$ref": "#/components/schemas/QueueEvent"
+                },
+                "type": "array"
+              },
               "item_id": {
                 "type": "string"
               },
               "output_dir": {
                 "type": "string"
+              },
+              "participants": {
+                "items": {
+                  "$ref": "#/components/schemas/QueueParticipant"
+                },
+                "type": "array"
+              },
+              "revision": {
+                "format": "int64",
+                "type": ["integer", "null"]
               },
               "status": {
                 "$ref": "#/components/schemas/QueueItemStatus"
@@ -68912,11 +69177,18 @@
               "summary": {
                 "type": ["string", "null"]
               },
+              "topology": {},
+              "wait_reason": {
+                "type": ["string", "null"]
+              },
               "wave": {
                 "type": "string"
+              },
+              "wave_name": {
+                "type": ["string", "null"]
               }
             },
-            "required": ["item_id", "wave", "status", "output_dir"],
+            "required": ["attempts", "item_id", "wave", "status", "output_dir"],
             "type": "object"
           },
           "ParticipantKind": {
@@ -68967,6 +69239,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -69022,6 +69296,40 @@
             "required": ["use", "items", "departures", "seat_filled", "tasks"],
             "type": "object"
           },
+          "QueueEvent": {
+            "properties": {
+              "from": {
+                "type": ["string", "null"]
+              },
+              "operation": {
+                "type": "string"
+              },
+              "reason": {
+                "type": ["string", "null"]
+              },
+              "request_id": {
+                "type": ["string", "null"]
+              },
+              "round": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "seq": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "thread": {
+                "type": ["string", "null"]
+              },
+              "to": {
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["seq", "operation"],
+            "type": "object"
+          },
           "QueueItemInput": {
             "anyOf": [
               {
@@ -69066,6 +69374,26 @@
               "cancelled"
             ],
             "type": "string"
+          },
+          "QueueParticipant": {
+            "description": "A Participant in the selected item, with no message contents.",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              },
+              "task_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "wait_reason": {
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["id", "status"],
+            "type": "object"
           },
           "QueueScaling": {
             "additionalProperties": false,
@@ -69126,6 +69454,21 @@
               }
             },
             "required": ["kind", "ref"],
+            "type": "object"
+          },
+          "SendHoldView": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "participant": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "participant", "reason"],
             "type": "object"
           },
           "SharedOutageHold": {
@@ -69233,6 +69576,9 @@
           },
           "ThreadCardTopology": {
             "properties": {
+              "can_lift_send_hold": {
+                "type": "boolean"
+              },
               "can_write": {
                 "type": "boolean"
               },
@@ -69268,6 +69614,12 @@
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "send_holds": {
+                "items": {
+                  "$ref": "#/components/schemas/SendHoldView"
+                },
+                "type": "array"
               },
               "task_plan": {
                 "anyOf": [
@@ -69309,6 +69661,7 @@
               "topology",
               "can_write",
               "participants",
+              "can_lift_send_hold",
               "rounds_cap"
             ],
             "type": "object"
@@ -69509,6 +69862,9 @@
               {
                 "additionalProperties": false,
                 "properties": {
+                  "agent": {
+                    "type": ["string", "null"]
+                  },
                   "id": {
                     "type": "string"
                   },
@@ -69670,6 +70026,10 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "capacity_waiting": {
+                "default": false,
+                "type": "boolean"
+              },
               "circuit_broken": {
                 "type": "boolean"
               },
@@ -69752,6 +70112,7 @@
               }
             },
             "required": [
+              "capacity_waiting",
               "queue",
               "current_wave",
               "total",
@@ -69940,6 +70301,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -70117,6 +70480,12 @@
                   }
                 ]
               },
+              "attempts": {
+                "default": 0,
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
               "child_task_id": {
                 "format": "uuid",
                 "type": ["string", "null"]
@@ -70124,11 +70493,27 @@
               "error": {
                 "type": ["string", "null"]
               },
+              "history": {
+                "items": {
+                  "$ref": "#/components/schemas/QueueEvent"
+                },
+                "type": "array"
+              },
               "item_id": {
                 "type": "string"
               },
               "output_dir": {
                 "type": "string"
+              },
+              "participants": {
+                "items": {
+                  "$ref": "#/components/schemas/QueueParticipant"
+                },
+                "type": "array"
+              },
+              "revision": {
+                "format": "int64",
+                "type": ["integer", "null"]
               },
               "status": {
                 "$ref": "#/components/schemas/QueueItemStatus"
@@ -70136,11 +70521,18 @@
               "summary": {
                 "type": ["string", "null"]
               },
+              "topology": {},
+              "wait_reason": {
+                "type": ["string", "null"]
+              },
               "wave": {
                 "type": "string"
+              },
+              "wave_name": {
+                "type": ["string", "null"]
               }
             },
-            "required": ["item_id", "wave", "status", "output_dir"],
+            "required": ["attempts", "item_id", "wave", "status", "output_dir"],
             "type": "object"
           },
           "Mark": {
@@ -70233,6 +70625,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -70288,6 +70682,40 @@
             "required": ["use", "items", "departures", "seat_filled", "tasks"],
             "type": "object"
           },
+          "QueueEvent": {
+            "properties": {
+              "from": {
+                "type": ["string", "null"]
+              },
+              "operation": {
+                "type": "string"
+              },
+              "reason": {
+                "type": ["string", "null"]
+              },
+              "request_id": {
+                "type": ["string", "null"]
+              },
+              "round": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "seq": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "thread": {
+                "type": ["string", "null"]
+              },
+              "to": {
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["seq", "operation"],
+            "type": "object"
+          },
           "QueueItemInput": {
             "anyOf": [
               {
@@ -70332,6 +70760,26 @@
               "cancelled"
             ],
             "type": "string"
+          },
+          "QueueParticipant": {
+            "description": "A Participant in the selected item, with no message contents.",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              },
+              "task_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "wait_reason": {
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["id", "status"],
+            "type": "object"
           },
           "QueueScaling": {
             "additionalProperties": false,
@@ -70392,6 +70840,21 @@
               }
             },
             "required": ["kind", "ref"],
+            "type": "object"
+          },
+          "SendHoldView": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "participant": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "participant", "reason"],
             "type": "object"
           },
           "SharedOutageHold": {
@@ -70499,6 +70962,9 @@
           },
           "ThreadCardTopology": {
             "properties": {
+              "can_lift_send_hold": {
+                "type": "boolean"
+              },
               "can_write": {
                 "type": "boolean"
               },
@@ -70534,6 +71000,12 @@
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "send_holds": {
+                "items": {
+                  "$ref": "#/components/schemas/SendHoldView"
+                },
+                "type": "array"
               },
               "task_plan": {
                 "anyOf": [
@@ -70575,6 +71047,7 @@
               "topology",
               "can_write",
               "participants",
+              "can_lift_send_hold",
               "rounds_cap"
             ],
             "type": "object"
@@ -70775,6 +71248,9 @@
               {
                 "additionalProperties": false,
                 "properties": {
+                  "agent": {
+                    "type": ["string", "null"]
+                  },
                   "id": {
                     "type": "string"
                   },
@@ -70936,6 +71412,10 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "capacity_waiting": {
+                "default": false,
+                "type": "boolean"
+              },
               "circuit_broken": {
                 "type": "boolean"
               },
@@ -71018,6 +71498,7 @@
               }
             },
             "required": [
+              "capacity_waiting",
               "queue",
               "current_wave",
               "total",
@@ -71146,6 +71627,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -71488,6 +71971,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -71617,6 +72102,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -72433,6 +72919,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -72658,6 +73146,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -72798,6 +73288,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -72858,6 +73350,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -73759,6 +74253,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -73888,6 +74384,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -74086,7 +74583,6 @@
               "reachability",
               "carriers",
               "cycles",
-              "expansion",
               "people_and_nodes",
               "boards",
               "simple_passing",
@@ -74243,6 +74739,8 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
                 "type": "string"
               }
             },
@@ -74372,6 +74870,7 @@
                 "type": "string"
               },
               "version": {
+                "default": "latest",
                 "type": "string"
               }
             },
@@ -74586,7 +75085,6 @@
               "reachability",
               "carriers",
               "cycles",
-              "expansion",
               "people_and_nodes",
               "boards",
               "simple_passing",

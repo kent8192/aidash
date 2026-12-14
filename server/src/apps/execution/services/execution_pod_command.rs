@@ -146,6 +146,7 @@ async fn try_place(
 	use crate::apps::execution::repositories::task_pods;
 	use reinhardt::db::orm::Model;
 	let mut settings = pod_settings(&space, &tenant, policy, image)?;
+	task_pods::cluster::largest_free_bytes(store).await;
 	let mut tx = store
 		.control_pool
 		.begin(&TenancyScope::tenant(&tenant)?)
@@ -168,7 +169,29 @@ async fn try_place(
 		return Err(Error::NotFound("Task Layer in Scratch Space".into()));
 	}
 	if let Some(bytes) = bytes {
-		task_pods::expand(&mut *tx, &tenant, id, task, bytes, settings.capacity_bytes).await?;
+		tx.commit().await?;
+		// The authorized Layer belongs to this Tenant. Its backing pool
+		// can also carry reservations from other Tenants.
+		let mut reservation = store
+			.control_pool
+			.begin(&TenancyScope::Deployment(
+				aidash_application::tenancy::DeploymentScopeReason::CapabilityMaintenance,
+			))
+			.await?;
+		task_pods::expand(
+			&mut *reservation,
+			&tenant,
+			id,
+			task,
+			bytes,
+			settings.capacity_bytes,
+		)
+		.await?;
+		reservation.commit().await?;
+		tx = store
+			.control_pool
+			.begin(&TenancyScope::tenant(&tenant)?)
+			.await?;
 	}
 	let Some(binding) = task_pods::place(store, &mut tx, &tenant, id, task, &settings).await?
 	else {

@@ -236,7 +236,7 @@ fn script_participants_then(
 ) {
 	let mut queues: HashMap<String, VecDeque<Value>> = scripts
 		.into_iter()
-		.map(|(id, script)| (format!("Your Participant id is {id}."), script.into()))
+		.map(|(id, script)| (id.to_owned(), script.into()))
 		.collect();
 	let mut default: VecDeque<Value> = default.into();
 	scenario.respond_with(move |request| {
@@ -249,11 +249,15 @@ fn script_participants_then(
 		}
 		let text = request["messages"].to_string();
 		// A request may quote other Participants' ids; its own comes first.
-		let own = queues
-			.iter_mut()
-			.filter_map(|(marker, queue)| text.find(marker.as_str()).map(|at| (at, queue)))
-			.min_by_key(|(at, _)| *at);
-		if let Some((_, queue)) = own {
+		let own = ["Your Participant id is ", "Participant ID: "]
+			.into_iter()
+			.filter_map(|marker| text.split_once(marker))
+			.min_by_key(|(before, _)| before.len())
+			.and_then(|(_, tail)| {
+				tail.split(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '_' | '-'))
+					.next()
+			});
+		if let Some(queue) = own.and_then(|id| queues.get_mut(id)) {
 			return Some(queue.pop_front().unwrap_or_else(|| idle.clone()));
 		}
 		Some(default.pop_front().unwrap_or_else(|| idle.clone()))
@@ -3083,8 +3087,19 @@ async fn a_queued_reviewer_that_could_not_choose_fails_without_passing(
 	let store = &scenario.runtime.store;
 	let task = store.task(&TEST_FIXTURE, id).await.unwrap();
 	assert_eq!(task.status, aidash_domain::TaskStatus::Failed);
+	// The host owns the failed Item Task. Its child made the declaration.
+	let reviewer = item["participants"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|participant| participant["id"] == "review")
+		.expect("the Reviewer ran");
+	let reviewer_id = serde_json::from_value(reviewer["task_id"].clone()).unwrap();
+	let child = store.task(&TEST_FIXTURE, reviewer_id).await.unwrap();
+	assert_eq!(child.parent_id, Some(task.id));
+	assert_eq!(child.status, aidash_domain::TaskStatus::Failed);
 	assert_eq!(
-		task.outcome,
+		child.outcome,
 		Some(aidash_domain::goal::TaskOutcome::CouldNot)
 	);
 	let inputs = store.run_inputs(&TEST_FIXTURE, scenario.run).await.unwrap();
