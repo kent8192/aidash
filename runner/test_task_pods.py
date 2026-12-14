@@ -772,6 +772,174 @@ class TaskPodTests(TestCase):
         scratch = next(v for v in created[0]['spec']['volumes'] if v['name'] == 'scratch')
         self.assertEqual(scratch['persistentVolumeClaim']['claimName'], claim_name)
 
+    def test_fold_during_deferred_purge_preserves_waiting_snapshot(self):
+        import itertools
+        import tarfile
+        from unittest.mock import Mock
+        from uuid import UUID, uuid5
+        from control import Handler, scratch_resource_name
+        from execution_pod import ExecutionPodController, ExecutionPodError
+        from runner_journal import save
+
+        manager = TaskPods(SimpleNamespace(root=self.root))
+        row = binding()
+        key = allocation_key(row)
+        journal = manager.root / row['pod_id'] / key
+        journal.mkdir(parents=True)
+        save(journal.parent / 'placement.json', row)
+        backend = Mock(root=journal, binding=row, command=[], environment=None)
+        controller = ExecutionPodController(backend, dict(claim_name='task-layer-' + row['layer_id']))
+        manager.controller = lambda _: controller
+        claim = dict(metadata=dict(uid='claim'), spec=dict(volumeName='volume'))
+        volume = dict(metadata=dict(uid='original', finalizers=['kubernetes.io/pv-controller']),
+                      spec=dict(claimRef=dict(uid='claim'), persistentVolumeReclaimPolicy='Delete'))
+        resources = {'pvc': claim, 'pv': volume}
+        controller._get = lambda kind, _: resources.get(kind)
+        controller._stop = Mock()
+        controller._terminate_recorded_pod = Mock()
+        backend.kube.side_effect = lambda args: resources.pop(args[1], None)
+
+        def request(route, **fields):
+            body = dict(placement=row, lease_expires_at=int(time.time()) + 25, **fields)
+            return manager.request(row['task_id'], '/v2/' + route, body, Handler.dispatch_pod)
+
+        def capture(stint):
+            return request('layer/checkpoint', stint_id=stint, snapshot=True)
+
+        # Same name as the release owner in wait_release.rs. Only the Kubernetes
+        # reader is simulated. Capture, deletion, journaling and reads use the Runner.
+        original = str(uuid5(UUID(row['layer_id']), f"waiting-release:{row['pod_id']}:1:1"))
+        payload = b'edited by reviewer'
+        source = self.root / 'upper.tar'
+        with tarfile.open(source, 'w') as tar:
+            member = tarfile.TarInfo('work/review.md')
+            member.size = len(payload)
+            tar.addfile(member, io.BytesIO(payload))
+        with patch('layer_checkpoint.archive_command', return_value=nullcontext((['cat', str(source)], None))):
+            expected = capture(original)
+        with patch('time.monotonic', itertools.count(0, 121).__next__), self.assertRaises(ExecutionPodError) as error:
+            request('pods/delete')
+        self.assertEqual(error.exception.code, 'purge_unconfirmed')
+        self.assertNotIn('pvc', resources)
+        state = journal / 'execution-v2-spaces' / (scratch_resource_name(key) + '.json')
+        pending = state.read_bytes()
+
+        fold = str(uuid4())
+        self.assertEqual(capture(fold), expected)
+        self.assertEqual(capture(fold), expected)
+        page = request('layer/manifest', stint_id=fold, offset=0)
+        entry, = page['entries']
+        self.assertEqual(entry['path'], 'work/review.md')
+        content = request('layer/read', stint_id=fold, offset=entry['offset'], limit=entry['size'])
+        self.assertEqual(base64.b64decode(content['data']), payload)
+        request('layer/release', stint_id=fold)
+        self.assertEqual(state.read_bytes(), pending)
+        self.assertEqual(capture(original), expected)
+        self.assertEqual(request('layer/manifest', stint_id=original, offset=0), page)
+        resources.clear()
+        self.assertTrue(request('pods/delete')['deleted'])
+        # A confirmed purge reclaims the owner archive even if the server never
+        # comes back to release it (the Task woke or ended first).
+        self.assertFalse(list((journal.parent / 'checkpoints').glob('*')))
+        request('layer/release', stint_id=original)
+        self.assertFalse(list((journal.parent / 'checkpoints').glob('*.tar')))
+
+    def test_newer_generation_reclaims_retained_waiting_snapshot(self):
+        from layer_checkpoint import waiting_release_archive
+        from runner_journal import save
+
+        manager = TaskPods(SimpleNamespace(root=self.root))
+        row = binding()
+        folder = manager.root / row['pod_id']
+        (folder / allocation_key(row)).mkdir(parents=True)
+        (folder / allocation_key(row) / 'stopped.json').write_text('{}')
+        save(folder / 'placement.json', row)
+        owned = waiting_release_archive(folder, row)
+        owned.parent.mkdir()
+        owned.write_bytes(b'tree')
+        save(owned.with_suffix('.json'), dict(local=True))
+        other = owned.parent / (str(uuid4()) + '.tar')
+        other.write_bytes(b'fold')
+        manager.controller = lambda _: SimpleNamespace(backend=SimpleNamespace(root=folder))
+
+        def quiesce(placement):
+            body = dict(placement=placement, lease_expires_at=int(time.time()) + 25)
+            return manager.request(row['task_id'], '/v2/layer/quiesce', body, lambda *_: {'quiescent': True})
+
+        quiesce(row)
+        self.assertTrue(owned.exists())
+        # The Task woke on this placement; when that incarnation ends, the next
+        # generation adopts the Pod and captures its own tree.
+        quiesce(dict(row, pod_generation=2, task_generation=2))
+        self.assertFalse(owned.exists())
+        self.assertFalse(owned.with_suffix('.json').exists())
+        self.assertTrue(other.exists())
+
+    def test_waiting_snapshot_requires_exact_generation_and_pending_purge(self):
+        from uuid import UUID, uuid5
+        from control import scratch_resource_name
+        from layer_checkpoint import checkpoint
+        from runner_journal import save
+
+        row = dict(binding(), pod_generation=2, task_generation=3)
+        key = allocation_key(row)
+        backend = SimpleNamespace(binding=row, root=self.root / key)
+        state = backend.root / 'execution-v2-spaces' / (scratch_resource_name(key) + '.json')
+        state.parent.mkdir(parents=True)
+        pending = dict(scratch_space_id=key, purging=True, purged=False, volume=dict(uid='pv', name='layer'))
+        save(state, pending)
+        controller = SimpleNamespace(backend=backend, config={'claim_name': 'layer'}, _get=lambda *_: None)
+        archives = self.root / 'checkpoints'
+        archives.mkdir()
+        owner = str(uuid5(UUID(row['layer_id']), f"waiting-release:{row['pod_id']}:2:3"))
+        payload = b'original'
+        data = archives / (owner + '.tar')
+        data.write_bytes(payload)
+        save(archives / (owner + '.json'), dict(local=True, bytes=len(payload), digest=sha(payload)))
+        target = str(uuid4())
+        request = dict(stint_id=target, scratch_space_id=key, snapshot=True)
+
+        def capture():
+            return checkpoint(controller, '/v2/layer/checkpoint', request)
+
+        for changes in (dict(pod_generation=3), dict(task_generation=4), dict(layer_id=str(uuid4())),
+                        dict(pod_id=str(uuid4()))):
+            backend.binding = dict(row, **changes)
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, 'volume unavailable'):
+                capture()
+        backend.binding = row
+        for changes in (dict(purging=False), dict(purged=True), dict(volume=None), dict(scratch_space_id='other')):
+            save(state, dict(pending, **changes))
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, 'volume unavailable'):
+                capture()
+        save(state, pending)
+        for bad in (b'truncated', b'modified'):
+            data.write_bytes(bad)
+            with self.assertRaisesRegex(ValueError, 'integrity'):
+                capture()
+        handle = archives / (target + '.tar')
+        self.assertFalse(handle.exists())
+        data.write_bytes(payload)
+        # A receipt with archive identity must name the owner. The Fold
+        # receipt must name its own Stint without changing the owner's.
+        receipt = archives / (owner + '.json')
+        original = json.loads(receipt.read_bytes())
+        identified = dict(original, layer_id=row['layer_id'], stint_id=owner)
+        for bad in ({'layer_id': str(uuid4())}, {'stint_id': str(uuid4())}):
+            save(receipt, dict(identified, **bad))
+            with self.subTest(identity=bad), self.assertRaisesRegex(ValueError, 'identity'):
+                capture()
+            self.assertFalse(handle.exists())
+        save(receipt, identified)
+        handle.hardlink_to(data)  # Simulate a crash before the new receipt was published.
+        self.assertEqual(capture(), original)
+        self.assertEqual(capture(), original)
+        self.assertEqual(json.loads(receipt.read_bytes()), identified)
+        self.assertEqual(json.loads((archives / (target + '.json')).read_bytes()),
+                         dict(identified, stint_id=target))
+        checkpoint(controller, '/v2/layer/release', dict(request, stint_id=owner))
+        self.assertEqual(handle.read_bytes(), payload)
+
     def test_stopped_layer_checkpoint_uses_a_fenced_read_only_reader(self):
         from layer_checkpoint import archive_command
 
