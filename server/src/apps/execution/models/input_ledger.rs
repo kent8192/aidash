@@ -526,11 +526,25 @@ impl RunInput {
 		run: Uuid,
 		message: &MessageContract,
 	) -> Result<bool> {
+		let denied = Self::undelivered_exchanges(run)
+			.expr(Expr::val(true))
+			.and_where(Expr::col("id").eq(Expr::value(message.id)))
+			.and_where(Expr::col("thread_id").eq(Expr::value(message.thread_id)))
+			.to_string(PostgresQueryBuilder);
+		Ok(!crate::database::native::query_scalar::<bool>(&denied)
+			.scalar_optional(tx)
+			.await?
+			.unwrap_or(false))
+	}
+
+	/// The single-record and walk readers must recognize the same publications
+	/// and the same kinds of delivery. The caller restricts the message keys.
+	pub(crate) fn undelivered_exchanges(run: Uuid) -> reinhardt::query::SelectStatement {
 		let delivered = Query::select()
 			.expr(Expr::val(1))
 			.from("run_inputs")
 			.and_where(Expr::col(("run_inputs", "run_id")).eq(Expr::value(run)))
-			.and_where(Expr::col(("run_inputs", "message_id")).eq(Expr::value(message.id)))
+			.and_where(Expr::col(("run_inputs", "message_id")).equals(("messages", "id")))
 			.cond_where(
 				Condition::any()
 					.add(
@@ -543,11 +557,8 @@ impl RunInput {
 					),
 			)
 			.to_owned();
-		let denied = Query::select()
-			.expr(Expr::val(true))
+		Query::select()
 			.from("messages")
-			.and_where(Expr::col("id").eq(Expr::value(message.id)))
-			.and_where(Expr::col("thread_id").eq(Expr::value(message.thread_id)))
 			.cond_where(
 				Condition::any()
 					.add(Expr::col("idempotency_key").like("team-file-source:%"))
@@ -555,11 +566,7 @@ impl RunInput {
 					.add(Expr::col("idempotency_key").like(format!("{TEAM_NOTICE_PREFIX}%"))),
 			)
 			.and_where(Expr::exists(delivered).not())
-			.to_string(PostgresQueryBuilder);
-		Ok(!crate::database::native::query_scalar::<bool>(&denied)
-			.scalar_optional(tx)
-			.await?
-			.unwrap_or(false))
+			.to_owned()
 	}
 
 	pub(crate) async fn admit_from_run(
