@@ -497,6 +497,25 @@ impl Work {
 		self.ask_inner(doc, from, thread, to, text, Some(request_id))
 	}
 
+	/// A host correction can replace multiple closed requests in the same round.
+	/// The original Ask route, cycle and holder checks still apply to each one.
+	pub fn correction_request(
+		&mut self,
+		doc: &Topology,
+		from: &str,
+		thread: &str,
+		to: &str,
+		text: &str,
+		id: &str,
+	) -> Result<Vec<Notice>, &'static str> {
+		let waiting = self.waiting.remove(from);
+		let result = self.ask_request(doc, from, thread, to, text, id);
+		if waiting {
+			self.waiting.insert(from.into());
+		}
+		result
+	}
+
 	fn ask_inner(
 		&mut self,
 		doc: &Topology,

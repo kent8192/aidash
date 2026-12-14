@@ -429,8 +429,17 @@ pub async fn ensure(context: &PodContext) -> std::result::Result<(), ExecutionPo
 	context.ensure().await.map(|_| ())
 }
 
+/// Return whether a submitted Pod command was refused prior to Runner dispatch
+/// and may still wait before sending.
+pub fn is_pre_dispatch_refused(operation: &PodOperation) -> bool {
+	operation.state == "submitted"
+		&& operation.result["dispatch_pending"] == true
+		&& (operation.result["pod_admission_pending"] == true
+			|| !operation.result["admission_wait_since"].is_null())
+}
+
 /// Record why the command waits. #1384 bounds the wait with the Deployment's
-/// capacity wait limit.
+/// capacity wait limit; storage holds keep the existing pre-dispatch state.
 async fn waiting_for_capacity(
 	repository: &dyn PodOperationRepository,
 	operation: &PodOperation,
@@ -440,7 +449,12 @@ async fn waiting_for_capacity(
 	if result.get("waiting_reason").and_then(Value::as_str) != Some(reason) {
 		result.insert("waiting_reason".into(), json!(reason));
 		repository
-			.save(operation.id, "prepared", "prepared", &Value::Object(result))
+			.save(
+				operation.id,
+				&operation.state,
+				&operation.state,
+				&Value::Object(result),
+			)
 			.await?;
 	}
 	Ok(())
@@ -699,9 +713,13 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 			.await?;
 		return Ok(());
 	}
+	let defer_for_capacity = !operation.run_finished
+		&& !operation.run_cancelled
+		&& !operation.admission_disabled
+		&& (operation.state == "prepared" || is_pre_dispatch_refused(&operation));
 	let context = match repository.context(&operation).await {
 		Ok(context) => context,
-		Err(Error::TaskPodCapacityPending(pending)) if operation.state == "prepared" => {
+		Err(Error::TaskPodCapacityPending(pending)) if defer_for_capacity => {
 			return waiting_for_capacity(repository, &operation, &pending.reason).await;
 		}
 		// The Task waited longer than the Deployment allows (#1384 decision 11).

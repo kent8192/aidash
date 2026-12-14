@@ -62,7 +62,9 @@ struct Scenario {
 /// Chooses a reply from the request body, or `None` to fall back to the script.
 /// Concurrent Work Queue items reach the provider in no fixed order, so a test
 /// that runs several at once matches on the request instead of a FIFO script.
-type Responder = Arc<Mutex<Option<Box<dyn FnMut(&Value) -> Option<Value> + Send>>>>;
+type BeforeReply = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
+type ChosenReply = (Option<Value>, Option<BeforeReply>);
+type Responder = Arc<Mutex<Option<Box<dyn FnMut(&Value) -> ChosenReply + Send>>>>;
 
 /// A scripted provider failure instead of a message: answered with `status`
 /// and, when given, a Retry-After header in seconds.
@@ -281,13 +283,17 @@ impl Scenario {
 				upstream_fixtures::reply(move |request: reinhardt::Request| {
 					let body: Value = request.json().unwrap();
 					capture.lock().unwrap().push(body.clone());
-					let chosen = chooser
+					let (chosen, before) = chooser
 						.lock()
 						.unwrap()
 						.as_mut()
-						.and_then(|choose| choose(&body));
+						.map(|choose| choose(&body))
+						.unwrap_or_default();
 					let response = chosen.or_else(|| replies.lock().unwrap().pop_front());
 					async move {
+						if let Some(action) = before {
+							action.await;
+						}
 						let Some(message) = response else {
 							return reinhardt::Response::internal_server_error();
 						};
@@ -441,9 +447,21 @@ impl Scenario {
 	}
 
 	/// Let `choose` answer provider requests ahead of the script.
-	fn respond_with(&self, choose: impl FnMut(&Value) -> Option<Value> + Send + 'static) {
-		*self.responder.lock().unwrap() = Some(Box::new(choose));
+	fn respond_with(&self, mut choose: impl FnMut(&Value) -> Option<Value> + Send + 'static) {
+		*self.responder.lock().unwrap() = Some(Box::new(move |body| (choose(body), None)));
 	}
+
+	/// Execute a fixture change after selection and before the HTTP response.
+	/// Awaiting it outside the router lock keeps the provider's I/O driver free.
+	fn before_reply(&self, mut action: impl FnMut(&Value) -> Option<BeforeReply> + Send + 'static) {
+		let mut guard = self.responder.lock().unwrap();
+		let mut choose = guard.take().expect("install the scripted router first");
+		*guard = Some(Box::new(move |body| {
+			let (reply, _) = choose(body);
+			(reply, action(body))
+		}));
+	}
+
 	async fn card(&self) -> Value {
 		let (status, card) = common::get(
 			&self.app,

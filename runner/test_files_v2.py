@@ -459,3 +459,51 @@ def test_final_write_publishes_when_staging_is_on_another_filesystem(tmp_path, m
     assert (scratch / 'dir' / 'book.pdf').read_bytes() == b'pdf-bytes'
     assert [p.name for p in (scratch / 'dir').iterdir()] == ['book.pdf']
     assert not list((tmp_path / 'state').glob('*.tmp'))
+
+
+def test_patch_deletes_large_file_without_allocating_scratch_space(tmp_path, monkeypatch):
+    import errno
+    import files_v2
+
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
+    large = scratch / 'oversized.bin'
+    # Sparse 20 MiB file exceeds the 16 MiB update/read patch cap.
+    with open(large, 'wb') as handle:
+        handle.truncate((20 << 20) + 128)
+    (scratch / 'small.txt').write_text('keep')
+
+    service = FileService(scratch, tmp_path / 'state')
+    real_rename = files_v2.os.rename
+
+    def enospc_rename(*_args, **_kwargs):
+        raise OSError(errno.ENOSPC, 'No space left on device')
+
+    monkeypatch.setattr(files_v2.os, 'rename', enospc_rename)
+    result = service.patch({
+        'run_id': 'run-1',
+        'claim_id': str(uuid.uuid4()),
+        'apply': True,
+        'patch': '*** Begin Patch\n*** Delete File: oversized.bin\n*** End Patch',
+    })
+    assert result == {'changed': ['oversized.bin']}
+    assert not large.exists()
+    assert (scratch / 'small.txt').read_text() == 'keep'
+    monkeypatch.setattr(files_v2.os, 'rename', real_rename)
+
+
+def test_patch_delete_only_flag_rejects_adds_and_updates(tmp_path):
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
+    (scratch / 'a.txt').write_text('hello\n')
+    service = FileService(scratch, tmp_path / 'state')
+
+    with pytest.raises(ValueError, match='delete_only'):
+        service.patch({
+            'run_id': 'run-1',
+            'claim_id': str(uuid.uuid4()),
+            'apply': True,
+            'delete_only': True,
+            'patch': '*** Begin Patch\n*** Delete File: a.txt\n*** Add File: b.txt\n+x\n*** End Patch',
+        })
+    assert (scratch / 'a.txt').read_text() == 'hello\n'

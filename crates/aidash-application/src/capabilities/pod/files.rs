@@ -500,8 +500,16 @@ pub async fn patch(
 ) -> Result<Value> {
 	// Every path the patch names is checked here as well as by the Runner: a
 	// patch that names one outside the Scratch Space is refused whole.
-	aidash_domain::capabilities::patch::parse(&patch)?;
+	let edits = aidash_domain::capabilities::patch::parse(&patch)?;
+	let delete_only = !edits.is_empty()
+		&& edits.iter().all(|edit| {
+			matches!(
+				edit.change,
+				aidash_domain::capabilities::patch::Change::Delete
+			)
+		});
 	let request = FilePatchRequest {
+		delete_only,
 		scratch_space_id: context.scratch_space_id().to_owned(),
 		run_id: run_id.to_owned(),
 		claim_id,

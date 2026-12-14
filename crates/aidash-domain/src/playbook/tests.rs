@@ -768,3 +768,70 @@ fn playbook_start_order_combines_parent_and_required_results() {
 		"/tasks/a",
 	);
 }
+
+#[test]
+fn playbook_keeps_reusable_evidence_checks_and_refuses_concrete_input_pages() {
+	let mut value = playbook(vec![task(
+		"main",
+		chain(
+			vec![
+				agent_seat("feeder", "feeder@1"),
+				agent_seat("reader", "reader@1"),
+				agent_seat("reviewer", "reviewer@1"),
+				agent_seat("collector", "collector@1"),
+			],
+			&["feeder", "reader", "collector"],
+		),
+	)]);
+	let team = &mut value["tasks"][0]["topology"];
+	team["threads"] = json!([
+		{"id":"feed","participants":["feeder","reader"],"writers":["feeder","reader"],"ask":[],"pass":[["feeder","reader"]],"why":"Feed the queue."},
+		{"id":"collect","participants":["reader","collector"],"writers":["reader","collector"],"ask":[],"pass":[["reader","collector"]],"why":"Collect output."}
+	]);
+	team["threads"].as_array_mut().unwrap().push(json!({
+		"id": "ask-review",
+		"participants": ["reader", "reviewer"],
+		"writers": ["reader", "reviewer"],
+		"ask": [["reader", "reviewer"]],
+		"pass": [],
+		"why": "Reader asks reviewer to check the draft."
+	}));
+	team["load_balancing"] = json!([{
+		"queue": "pages",
+		"members": ["reader", "reviewer"],
+		"completion_criteria": "Each page is transcribed and verified.",
+		"why": "One item per page.",
+		"evidence_requirements": [
+			{"kind": "file", "path": "page.txt", "participant": "reader"},
+			{"kind": "read_back", "path": "page.txt", "participant": "reader"},
+			{"kind": "command", "command": "ocr-verify page.txt", "participant": "reviewer"},
+			{"kind": "handoff", "from": "reader", "to": "reviewer", "operation": "ask"}
+		]
+	}]);
+	assert!(errors(&value).is_empty(), "{:#?}", errors(&value));
+
+	// Concrete input page checks cannot be hardcoded in a Playbook.
+	for concrete in [
+		json!({"kind": "page_image", "source": "books/secret.pdf", "page": 1, "participant": "reader"}),
+		json!({"kind": "independent_reading", "source": "books/secret.pdf", "page": 1, "participants": ["reader", "reviewer"]}),
+	] {
+		let mut bad = value.clone();
+		bad["tasks"][0]["topology"]["load_balancing"][0]["evidence_requirements"]
+			.as_array_mut()
+			.unwrap()
+			.push(concrete);
+		let violations = errors(&bad);
+		has(
+			&violations,
+			Rule::WorkQueues,
+			"playbook_concrete_evidence_input",
+			"/tasks/main/topology/load_balancing/0/evidence_requirements/4",
+		);
+		assert!(
+			decode(&bad)
+				.publication_violations(|_| true, &[])
+				.iter()
+				.any(|v| v.code == "playbook_concrete_evidence_input")
+		);
+	}
+}

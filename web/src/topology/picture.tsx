@@ -20,8 +20,11 @@ import {
 } from "./document";
 import { TopologyGraph } from "./graph";
 import {
+  countJudgmentHolds,
   formatWaveLabel,
   itemJoinParticipants,
+  itemJudgmentState,
+  latestEvidenceCheck,
   resolveSelectedItem,
   resolveSelectedQueue,
   sortedItemHistory,
@@ -99,12 +102,14 @@ function WorkQueueBadge({
   onClick: () => void;
 }) {
   const { t } = useI18n();
+  const judgmentHoldCount = summary ? countJudgmentHolds(summary.items) : 0;
   const hasHold =
     summary?.circuit_broken ||
     !!summary?.sign_in_hold ||
     !!summary?.outage_hold ||
     !!summary?.capacity_waiting ||
-    (summary?.waiting_outage ?? 0) > 0;
+    (summary?.waiting_outage ?? 0) > 0 ||
+    judgmentHoldCount > 0;
   return (
     <button
       type="button"
@@ -152,6 +157,11 @@ function WorkQueueBadge({
               : ""}
           </span>
           {summary.capacity_waiting && <span>· {t("wqCapacityWaiting")}</span>}
+          {judgmentHoldCount > 0 && (
+            <span>
+              · {t("wqJudgmentHold")} {judgmentHoldCount}
+            </span>
+          )}
           {summary.circuit_broken && <span>· {t("wqCircuitBroken")}</span>}
           {summary.sign_in_hold && <span>· {t("wqSignInRequired")}</span>}
           {(summary.outage_hold || summary.waiting_outage > 0) && (
@@ -178,6 +188,8 @@ function WorkQueueItemDetails({
   );
   const history = sortedItemHistory(item.history);
   const joins = item.topology ? itemJoinParticipants(item.topology) : [];
+  const judgmentState = itemJudgmentState(item);
+  const evidenceCheck = latestEvidenceCheck(item);
   return (
     <div
       role="region"
@@ -204,6 +216,26 @@ function WorkQueueItemDetails({
         {item.wait_reason && (
           <p>
             {t("wqWaitReason")}: {item.wait_reason}
+          </p>
+        )}
+        {judgmentState?.status === "held" && (
+          <p className="text-destructive">
+            {t("wqJudgmentHold")}
+            {judgmentState.holdEvent.reason &&
+              `: ${judgmentState.holdEvent.reason}`}
+          </p>
+        )}
+        {judgmentState?.status === "resumed" && (
+          <p className="text-primary">
+            {t("wqJudgmentResumed")}
+            {judgmentState.resumedEvent.reason &&
+              `: ${judgmentState.resumedEvent.reason}`}
+          </p>
+        )}
+        {evidenceCheck && (
+          <p className="text-muted-foreground">
+            {t("wqEvidenceVerification")}:{" "}
+            {evidenceCheck.reason ?? t("wqOp_evidence_checked")}
           </p>
         )}
         {item.summary && <p>{item.summary}</p>}
@@ -388,6 +420,9 @@ export function TopologyPicture({
   const queueLimit = resolvedQueue
     ? queueLimits.find((limit) => limit.queue === selectedQueue)
     : undefined;
+  const judgmentHoldCount = queueSummary
+    ? countJudgmentHolds(queueSummary.items)
+    : 0;
   const expandedItem = resolveSelectedItem(selectedItemId, queueSummary);
   const choose = (id: string) => {
     select(id);
@@ -563,6 +598,11 @@ export function TopologyPicture({
               {t("wqCapacityWaiting")}
             </p>
           )}
+          {judgmentHoldCount > 0 && (
+            <p className="text-xs text-destructive" role="status">
+              {t("wqJudgmentHold")}: {judgmentHoldCount}
+            </p>
+          )}
           {queueSummary?.circuit_broken && (
             <p className="text-xs text-destructive" role="alert">
               {t("wqCircuitBroken")}
@@ -589,6 +629,8 @@ export function TopologyPicture({
             <ul aria-label={t("wqItems")} className="divide-y rounded border">
               {queueSummary.items.map((item) => {
                 const isSelected = expandedItem?.item_id === item.item_id;
+                const judgmentState = itemJudgmentState(item);
+                const evidenceCheck = latestEvidenceCheck(item);
                 return (
                   <li key={item.item_id} className="space-y-1 p-2 text-xs">
                     <div className="flex flex-wrap items-center gap-2">
@@ -598,8 +640,18 @@ export function TopologyPicture({
                         {formatWaveLabel(item.wave, item.wave_name)}
                       </span>
                       <span className="rounded border px-1 py-0.5">
-                        {t("wqStatus_" + item.status)}
+                        {translateItemLabel(t, "wqStatus_", item.status)}
                       </span>
+                      {judgmentState?.status === "held" && (
+                        <span className="rounded border border-destructive/60 bg-destructive/10 px-1 py-0.5 text-destructive">
+                          {t("wqJudgmentHold")}
+                        </span>
+                      )}
+                      {judgmentState?.status === "resumed" && (
+                        <span className="rounded border border-primary/40 bg-primary/10 px-1 py-0.5 text-primary">
+                          {t("wqJudgmentResumed")}
+                        </span>
+                      )}
                       {item.attempts != null && (
                         <span>
                           {t("wqAttempts")}: {item.attempts}
@@ -638,6 +690,28 @@ export function TopologyPicture({
                     {item.wait_reason && (
                       <p className="text-muted-foreground">
                         {t("wqWaitReason")}: {item.wait_reason}
+                      </p>
+                    )}
+                    {judgmentState?.status === "held" &&
+                      judgmentState.holdEvent.reason &&
+                      judgmentState.holdEvent.reason !== item.wait_reason && (
+                        <p className="text-destructive">
+                          {t("wqJudgmentHold")}:{" "}
+                          {judgmentState.holdEvent.reason}
+                        </p>
+                      )}
+                    {judgmentState?.status === "resumed" &&
+                      judgmentState.resumedEvent.reason &&
+                      judgmentState.resumedEvent.reason !==
+                        item.wait_reason && (
+                        <p className="text-muted-foreground">
+                          {t("wqJudgmentResumed")}:{" "}
+                          {judgmentState.resumedEvent.reason}
+                        </p>
+                      )}
+                    {evidenceCheck?.reason && (
+                      <p className="text-muted-foreground">
+                        {t("wqEvidenceVerification")}: {evidenceCheck.reason}
                       </p>
                     )}
                     {item.summary && <p>{item.summary}</p>}

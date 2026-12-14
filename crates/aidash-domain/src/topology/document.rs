@@ -1,3 +1,4 @@
+use super::evidence::EvidenceRequirement;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -169,6 +170,11 @@ pub struct LoadBalancing {
 	/// `completion_criteria` overrides it (#1403).
 	#[schemars(length(min = 1, max = 500))]
 	pub completion_criteria: String,
+	/// Structured evidence requirements verified by Aidash for every item
+	/// in this queue (ADR 0211, #1558).
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	#[schemars(length(max = 64))]
+	pub evidence_requirements: Vec<EvidenceRequirement>,
 	#[schemars(length(min = 1, max = 500))]
 	pub why: String,
 }
@@ -181,6 +187,36 @@ impl LoadBalancing {
 			.as_deref()
 			.filter(|own| !own.trim().is_empty())
 			.unwrap_or(&self.completion_criteria)
+	}
+
+	/// Combined structured evidence requirements for `item` (queue requirements
+	/// plus additive item requirements, deduplicated in first-seen order).
+	pub fn effective_evidence(&self, item: &QueueItemSpec) -> Vec<EvidenceRequirement> {
+		let mut checks = super::evidence::effective_evidence(
+			&self.evidence_requirements,
+			&item.evidence_requirements,
+		);
+		if let [input] = item.inputs.as_slice() {
+			for check in &mut checks {
+				if let EvidenceRequirement::IndependentReading { source, .. }
+				| EvidenceRequirement::PageImage { source, .. } = check
+					&& source == "$input"
+				{
+					source.clone_from(input);
+				}
+			}
+		}
+		checks
+	}
+
+	/// Validate effective evidence requirements for a single item against `doc`,
+	/// including bounded safe fields, declared routes, and independent reader reachability.
+	pub fn validate_item_evidence(
+		&self,
+		doc: &Topology,
+		spec: &QueueItemSpec,
+	) -> Result<(), String> {
+		super::evidence::validate_item_evidence(self, doc, spec)
 	}
 }
 
@@ -208,6 +244,9 @@ pub struct QueueItemSpec {
 	pub inputs: Vec<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub completion_criteria: Option<String>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	#[schemars(length(max = 64))]
+	pub evidence_requirements: Vec<EvidenceRequirement>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]

@@ -1208,6 +1208,13 @@ impl WorkerAuthority {
 				if let Some(cached) = sessions::cached(access, key, &digest).await? {
 					return Ok(cached);
 				}
+				let tenant = access.identity.tenant.clone();
+				crate::apps::execution::repositories::operations::pods::require_app_writable_storage(
+					store,
+					&tenant,
+					run.task_id,
+				)
+				.await?;
 				let (media_type, content) = match remote_attachment {
 					Some((_, content)) => (
 						serde_json::from_value::<String>(record["attachment"]["media_type"].clone())?,
@@ -2066,6 +2073,13 @@ impl WorkerAuthority {
 				access.finish(result).await?;
 			}
 		}
+		let preview_tenant = self.access.read().await.identity.tenant.clone();
+		crate::apps::execution::repositories::operations::pods::require_app_writable_storage(
+			store,
+			&preview_tenant,
+			run.task_id,
+		)
+		.await?;
 		let pending = {
 			let outer = self.access.read().await;
 			let mut access = Access::under_lease(&outer).await?;
