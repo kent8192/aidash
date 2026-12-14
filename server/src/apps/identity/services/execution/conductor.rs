@@ -1416,7 +1416,7 @@ async fn invoke(
 		"task_plan_apply" => return plan::apply(access, f, run, input, key).await,
 		"task_plan_read" => {
 			return Ok(serde_json::to_value(
-				plan::view(access, run.thread_id).await?,
+				Box::pin(plan::view(access, run.thread_id)).await?,
 			)?);
 		}
 		"task_plan_confirm" => return plan::confirm(access, f, run, input).await,

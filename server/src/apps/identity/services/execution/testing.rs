@@ -223,6 +223,19 @@ impl super::StepAuthority {
 		result
 	}
 
+	/// `task_plan_read` preparation (`plan::view`) under the Run's lease,
+	/// excluding tool dispatch and receipt persistence.
+	#[doc(hidden)]
+	pub async fn plan_view(&self, f: &Federation, run: &Run) -> Result<serde_json::Value> {
+		let mut access = self.0.access.write().await;
+		super::refresh_access_for_run(&mut access, &f.store, run).await?;
+		let result = Box::pin(conductor::plan::view(&mut access, run.thread_id)).await;
+		if access.tx.is_active() {
+			access.suspend().await?;
+		}
+		Ok(serde_json::to_value(result?)?)
+	}
+
 	/// `team_stop` as the Conductor Run calls it.
 	pub async fn team_stop(
 		&self,
@@ -290,4 +303,17 @@ pub async fn replace_projected_topology(
 		.await?;
 	tx.commit().await?;
 	Ok(())
+}
+
+#[doc(hidden)]
+pub fn on_next_member_check(
+	root: Uuid,
+	hook: Box<dyn FnOnce() -> futures_util::future::BoxFuture<'static, ()> + Send>,
+) {
+	conductor::plan::on_next_member_check(root, hook);
+}
+
+#[doc(hidden)]
+pub fn force_next_plan_read_timeout(root: Uuid) {
+	conductor::plan::force_next_plan_read_timeout(root);
 }

@@ -1216,3 +1216,1281 @@ async fn a_document_that_carries_a_limit_is_refused_with_the_rule(
 			.is_none_or(Vec::is_empty)
 	);
 }
+
+// Both entry points must reconstruct a cold plan without reading the same
+// Subnode history again for each field. Include the size reported in #1671.
+#[rstest::rstest]
+#[case::small(1, 1, false)]
+#[case::many_tool_first(9, 215, true)]
+#[case::many_api_first(9, 215, false)]
+#[tokio::test]
+async fn first_plan_read_fetches_the_journals_once(
+	#[case] entries: usize,
+	#[case] items: usize,
+	#[case] tool_first: bool,
+	#[future(awt)]
+	// Keep the authenticated HTTP handler on the SQL recorder's thread.
+	#[from(common::direct_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use crate::statements::recorded;
+	use aidash_server::authorization::services::execution::StepAuthority;
+
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Process all batches."})),
+			call(
+				"human_request",
+				json!({"kind":"QUESTION","prompt":"Which report?"}),
+			),
+		],
+	)
+	.await;
+	let root = scenario.until(RunPhase::Waiting).await;
+	let authority = StepAuthority::begin(&scenario.runtime, &root)
+		.await
+		.unwrap();
+	let operations: Vec<_> = (0..entries)
+		.map(|i| {
+			let count = items / entries + usize::from(i < items % entries);
+			json!({"operation":"append","task":{
+				"id":format!("batch-{i}"),"deliverable":format!("Processed batch {i}"),
+				"completion_criteria":"Every item is processed.",
+				"topology":queue_document(count),"dependencies":[]
+			}})
+		})
+		.collect();
+	let plan = json!({"revision":0,"operations":operations});
+	let applied = authority
+		.task_plan_call(
+			&scenario.runtime,
+			&root,
+			"task_plan_apply",
+			json!({"document":plan.to_string()}),
+			"start-batches",
+		)
+		.await
+		.unwrap();
+	assert_eq!(applied["violations"], json!([]), "{applied}");
+
+	let mut counts = Vec::new();
+	for tool in [tool_first, !tool_first] {
+		let start = std::time::Instant::now();
+		let (read, statements) = if tool {
+			let (result, statements) = recorded(authority.task_plan_call(
+				&scenario.runtime,
+				&root,
+				"task_plan_read",
+				json!({}),
+				"read-batches",
+			))
+			.await;
+			(result.unwrap(), statements)
+		} else {
+			let (mut card, statements) = recorded(scenario.card()).await;
+			(card["task_plan"].take(), statements)
+		};
+		let journals = statements
+			.iter()
+			.filter(|sql| sql.contains("subnode_journal_events"))
+			.count();
+		eprintln!(
+			"plan entries={entries} items={items} tool={tool} sql={} journals={journals} elapsed={:?}",
+			statements.len(),
+			start.elapsed()
+		);
+		let activity = read["activity"].as_array().expect("plan activity");
+		assert_eq!(activity.len(), entries);
+		let mut total = 0;
+		for task in activity {
+			let name = task["task"].as_str().unwrap();
+			let entry = &read["plan"]["entries"][name];
+			assert_eq!(entry["execution"], "running");
+			assert!(!entry["members"].as_array().unwrap().is_empty(), "{entry}");
+			for field in ["left", "running", "done"] {
+				total += task["queue"][field].as_u64().unwrap();
+			}
+		}
+		assert_eq!(total, items as u64);
+		counts.push((tool, journals, statements.len()));
+	}
+	for (tool, journals, statements) in counts {
+		// One batch plus the root team's independent Card read.
+		let journal_limit = if tool { 2 } else { 3 };
+		assert!(
+			(1..=journal_limit).contains(&journals),
+			"tool={tool} journal reads={journals}"
+		);
+		// On this fixture the API issued 331 / 1379 statements and the
+		// execution lease plus tool issued 690 / 1746. Allow headroom for
+		// unrelated policy checks while guarding the full read.
+		let limit = match (entries, tool) {
+			(1, false) => 400,
+			(1, true) => 800,
+			(_, false) => 1600,
+			(_, true) => 2000,
+		};
+		assert!(statements <= limit, "tool={tool} SQL count={statements}");
+	}
+}
+
+/// Topology document with `count` local Participants (without queue items) so
+/// Task Plan reads evaluate member disclosure across every Participant.
+fn team_document(count: usize) -> Value {
+	let participants: Vec<Value> = (0..count)
+		.map(
+			|i| json!({"id": format!("p{i}"), "agent": "research@1.0.0", "why": format!("Participant {i}")}),
+		)
+		.collect();
+	let mut threads = Vec::new();
+	for i in 1..count {
+		let prev = format!("p{}", i - 1);
+		let curr = format!("p{i}");
+		threads.push(json!({
+			"id": format!("hop-{i}"),
+			"participants": [prev, curr],
+			"writers": [prev, curr],
+			"ask": [],
+			"pass": [[prev, curr]],
+			"why": format!("Handoff {i}"),
+		}));
+	}
+	let exit = format!("p{}", count - 1);
+	json!({
+		"participants": participants,
+		"threads": threads,
+		"entry_points": ["p0"],
+		"exit_points": [exit],
+		"why_entry_exit": "Measure Participant and upstream provenance reuse"
+	})
+}
+
+struct UpstreamSource {
+	run_id: Uuid,
+	thread_id: Uuid,
+	message_id: Uuid,
+	file_id: Uuid,
+}
+
+async fn insert_upstream_source(
+	s: &Scenario,
+	root: &Run,
+	thread_id: Uuid,
+	owner_subject: &str,
+	with_drive_and_binding: bool,
+) -> UpstreamSource {
+	let driver = s.runtime.store.pool.fixture_driver();
+	let node: String = sqlx::query_scalar("SELECT node FROM threads WHERE id = $1")
+		.bind(thread_id)
+		.fetch_one(driver)
+		.await
+		.unwrap();
+	let parent_id: Option<Uuid> = sqlx::query_scalar(
+		"SELECT id FROM tasks WHERE thread_id = $1 AND parent_id IS NULL LIMIT 1",
+	)
+	.bind(thread_id)
+	.fetch_optional(driver)
+	.await
+	.unwrap();
+	let task_id = Uuid::new_v4();
+	let run_id = Uuid::new_v4();
+	let message_id = Uuid::new_v4();
+	let file_id = Uuid::new_v4();
+	sqlx::query(
+		"INSERT INTO tasks (id,tenant,thread_id,parent_id,title,description,status,revision,created_by) \
+		 VALUES ($1,'acme',$2,$3,'Upstream','Source Task','COMPLETED',1,$4)",
+	)
+	.bind(task_id)
+	.bind(thread_id)
+	.bind(parent_id)
+	.bind(owner_subject)
+	.execute(driver)
+	.await
+	.unwrap();
+	let binding = if with_drive_and_binding {
+		json!({"binding_snapshot": {
+			"schema_version": 1,
+			"agent": {
+				"registry_deployment": root.home_node.rsplit('/').nth(1).unwrap_or("aidash://local"),
+				"id": "research",
+				"version": "1.0.0"
+			},
+			"remote": false,
+			"bindings": [],
+			"definitions": [],
+			"agent_plugins": []
+		}})
+	} else {
+		json!({})
+	};
+	sqlx::query(
+		"INSERT INTO task_executions \
+		 (id,tenant,task_id,thread_id,node,home_node,agent_id,agent_version,phase,pending,context,revision) \
+		 VALUES ($1,'acme',$2,$3,$4,$5,'research','1.0.0','COMPLETED','null'::jsonb,$6,1)",
+	)
+	.bind(run_id)
+	.bind(task_id)
+	.bind(thread_id)
+	.bind(root.node.as_str())
+	.bind(&root.home_node)
+	.bind(binding)
+	.execute(driver)
+	.await
+	.unwrap();
+	sqlx::query(
+		"INSERT INTO messages (id,tenant,thread_id,sender,content,idempotency_key,run_id) \
+		 VALUES ($1,'acme',$2,$3,'Upstream evidence',$4,$5)",
+	)
+	.bind(message_id)
+	.bind(thread_id)
+	.bind(owner_subject)
+	.bind(format!("upstream-msg:{message_id}"))
+	.bind(run_id)
+	.execute(driver)
+	.await
+	.unwrap();
+	sqlx::query(
+		"INSERT INTO authorization_run_reads (run_id,tenant,thread_id,resource_kind,resource_id) \
+		 VALUES ($1,'acme',$2,'message',$3)",
+	)
+	.bind(run_id)
+	.bind(thread_id)
+	.bind(message_id)
+	.execute(driver)
+	.await
+	.unwrap();
+	if with_drive_and_binding {
+		let existing: Option<(Uuid, i64)> =
+			sqlx::query_as("SELECT id, head FROM drives WHERE node = $1")
+				.bind(&node)
+				.fetch_optional(driver)
+				.await
+				.unwrap();
+		let (drive_id, version) = match existing {
+			Some((id, head)) => {
+				let next = head + 1;
+				sqlx::query("UPDATE drives SET closed = false, head = $2 WHERE id = $1")
+					.bind(id)
+					.bind(next)
+					.execute(driver)
+					.await
+					.unwrap();
+				(id, next)
+			}
+			None => {
+				let id = Uuid::new_v4();
+				sqlx::query(
+					"INSERT INTO drives (id,tenant,node,closed,head) VALUES ($1,'acme',$2,false,1)",
+				)
+				.bind(id)
+				.bind(&node)
+				.execute(driver)
+				.await
+				.unwrap();
+				(id, 1)
+			}
+		};
+		sqlx::query(
+			"INSERT INTO drive_versions (id,tenant,drive_id,version,author,created_at,change_count,task_id,run_id) \
+			 VALUES ($1,'acme',$2,$3,$4,clock_timestamp(),1,$5,$6)",
+		)
+		.bind(Uuid::new_v4())
+		.bind(drive_id)
+		.bind(version)
+		.bind(owner_subject)
+		.bind(task_id)
+		.bind(run_id)
+		.execute(driver)
+		.await
+		.unwrap();
+		let digest = "a".repeat(64);
+		sqlx::query(
+			"INSERT INTO core_blobs (tenant,digest,size) VALUES ('acme',$1,4) ON CONFLICT DO NOTHING",
+		)
+		.bind(&digest)
+		.execute(driver)
+		.await
+		.unwrap();
+		sqlx::query(
+			"INSERT INTO drive_entries \
+			 (id,tenant,drive_id,path,digest,size,media_type,added_in_version,indexed) \
+			 VALUES ($1,'acme',$2,$3,$4,4,'text/plain',$5,false)",
+		)
+		.bind(file_id)
+		.bind(drive_id)
+		.bind(format!("file-{file_id}.txt"))
+		.bind(&digest)
+		.bind(version)
+		.execute(driver)
+		.await
+		.unwrap();
+		sqlx::query(
+			"INSERT INTO drive_run_reads (id,tenant,thread_id,run_id,entry_id) VALUES ($1,'acme',$2,$3,$4)",
+		)
+		.bind(Uuid::new_v4())
+		.bind(thread_id)
+		.bind(run_id)
+		.bind(file_id)
+		.execute(driver)
+		.await
+		.unwrap();
+	}
+	UpstreamSource {
+		run_id,
+		thread_id,
+		message_id,
+		file_id,
+	}
+}
+
+async fn ensure_member_run(
+	driver: &sqlx::PgPool,
+	root_node: &str,
+	root_home: &str,
+	task_id: Uuid,
+	thread_id: Uuid,
+) -> Uuid {
+	if let Some(existing) =
+		sqlx::query_scalar::<_, Uuid>("SELECT id FROM task_executions WHERE task_id = $1 LIMIT 1")
+			.bind(task_id)
+			.fetch_optional(driver)
+			.await
+			.unwrap()
+	{
+		return existing;
+	}
+	let member_run = Uuid::new_v4();
+	sqlx::query(
+		"INSERT INTO task_executions \
+		 (id,tenant,task_id,thread_id,node,home_node,agent_id,agent_version,phase,pending,revision) \
+		 VALUES ($1,'acme',$2,$3,$4,$5,'research','1.0.0','COMPLETED','null'::jsonb,1)",
+	)
+	.bind(member_run)
+	.bind(task_id)
+	.bind(thread_id)
+	.bind(root_node)
+	.bind(root_home)
+	.execute(driver)
+	.await
+	.unwrap();
+	member_run
+}
+
+async fn attach_member_upstream(
+	s: &Scenario,
+	root: &Run,
+	member_task_id: Uuid,
+	member_thread_id: Uuid,
+	upstream: &UpstreamSource,
+) -> Uuid {
+	let driver = s.runtime.store.pool.fixture_driver();
+	let member_run = ensure_member_run(
+		driver,
+		root.node.as_str(),
+		&root.home_node,
+		member_task_id,
+		member_thread_id,
+	)
+	.await;
+	sqlx::query(
+		"INSERT INTO authorization_run_outputs (run_id,tenant,thread_id,resource_kind,resource_id) \
+		 VALUES ($1,'acme',$2,'task',$3) ON CONFLICT DO NOTHING",
+	)
+	.bind(member_run)
+	.bind(member_thread_id)
+	.bind(member_task_id)
+	.execute(driver)
+	.await
+	.unwrap();
+	sqlx::query(
+		"INSERT INTO authorization_run_reads (run_id,tenant,thread_id,resource_kind,resource_id) \
+		 VALUES ($1,'acme',$2,'run',$3)",
+	)
+	.bind(member_run)
+	.bind(upstream.thread_id)
+	.bind(upstream.run_id)
+	.execute(driver)
+	.await
+	.unwrap();
+	member_run
+}
+
+async fn setup_plan_scenario(
+	fixture: common::ApplicationFixture,
+	participants: usize,
+) -> (
+	Scenario,
+	Run,
+	aidash_server::authorization::services::execution::StepAuthority,
+	Uuid,
+	Vec<(Uuid, Uuid)>,
+) {
+	use aidash_server::authorization::services::execution::StepAuthority;
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Verify task plan reads."})),
+			call(
+				"human_request",
+				json!({"kind":"QUESTION","prompt":"Ready?"}),
+			),
+		],
+	)
+	.await;
+	let root = scenario.until(RunPhase::Waiting).await;
+	let authority = StepAuthority::begin(&scenario.runtime, &root)
+		.await
+		.unwrap();
+	let plan = json!({
+		"revision": 0,
+		"operations": [{
+			"operation": "append",
+			"task": {
+				"id": "team-task",
+				"deliverable": "Team deliverable",
+				"completion_criteria": "All participants checked.",
+				"topology": team_document(participants),
+				"dependencies": []
+			}
+		}]
+	});
+	let applied = authority
+		.task_plan_call(
+			&scenario.runtime,
+			&root,
+			"task_plan_apply",
+			json!({"document": plan.to_string()}),
+			"apply-team",
+		)
+		.await
+		.unwrap();
+	assert_eq!(applied["violations"], json!([]), "{applied}");
+	let initial = authority
+		.task_plan_call(
+			&scenario.runtime,
+			&root,
+			"task_plan_read",
+			json!({}),
+			"initial-read",
+		)
+		.await
+		.unwrap();
+	let card = Uuid::parse_str(initial["cards"]["team-task"].as_str().unwrap()).unwrap();
+	let members = initial["plan"]["entries"]["team-task"]["members"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|m| {
+			(
+				Uuid::parse_str(m["task_id"].as_str().unwrap()).unwrap(),
+				Uuid::parse_str(m["thread_id"].as_str().unwrap()).unwrap(),
+			)
+		})
+		.collect();
+	(scenario, root, authority, card, members)
+}
+
+#[derive(Clone, Copy)]
+enum PlanShape {
+	Small,
+	SharedUpstream,
+	DistinctSources,
+}
+
+#[derive(Debug)]
+struct PathMetrics {
+	sql: usize,
+	journals: usize,
+	drive_fetches: usize,
+	message_fetches: usize,
+	prep_elapsed: std::time::Duration,
+	e2e_elapsed: std::time::Duration,
+}
+
+async fn measure_plan_shape(
+	fixture: common::ApplicationFixture,
+	shape: PlanShape,
+) -> (PathMetrics, PathMetrics) {
+	use crate::statements::recorded;
+	let participants = match shape {
+		PlanShape::Small => 1,
+		PlanShape::SharedUpstream | PlanShape::DistinctSources => 6,
+	};
+	let (scenario, root, authority, card, members) =
+		setup_plan_scenario(fixture, participants).await;
+	let owner: String =
+		sqlx::query_scalar("SELECT owner_subject FROM authorization_threads WHERE thread_id = $1")
+			.bind(scenario.thread)
+			.fetch_one(scenario.runtime.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	match shape {
+		PlanShape::Small => {}
+		PlanShape::SharedUpstream => {
+			let shared = insert_upstream_source(&scenario, &root, card, &owner, true).await;
+			for &(task_id, thread_id) in &members {
+				attach_member_upstream(&scenario, &root, task_id, thread_id, &shared).await;
+			}
+		}
+		PlanShape::DistinctSources => {
+			for &(task_id, thread_id) in &members {
+				let distinct = insert_upstream_source(&scenario, &root, card, &owner, true).await;
+				attach_member_upstream(&scenario, &root, task_id, thread_id, &distinct).await;
+			}
+		}
+	}
+
+	let prep_start = std::time::Instant::now();
+	let (prep_val, prep_sql) = recorded(authority.plan_view(&scenario.runtime, &root)).await;
+	let prep_elapsed = prep_start.elapsed();
+	let prep_val = prep_val.unwrap();
+	assert_eq!(
+		prep_val["plan"]["entries"]["team-task"]["members"]
+			.as_array()
+			.unwrap()
+			.len(),
+		participants
+	);
+
+	let tool_start = std::time::Instant::now();
+	let (tool_val, tool_sql) = recorded(authority.task_plan_call(
+		&scenario.runtime,
+		&root,
+		"task_plan_read",
+		json!({}),
+		"measure-tool",
+	))
+	.await;
+	let tool_elapsed = tool_start.elapsed();
+	let tool_val = tool_val.unwrap();
+	assert_eq!(
+		tool_val["plan"]["entries"]["team-task"]["members"]
+			.as_array()
+			.unwrap()
+			.len(),
+		participants
+	);
+
+	let api_start = std::time::Instant::now();
+	let (card_val, api_sql) = recorded(scenario.card()).await;
+	let api_elapsed = api_start.elapsed();
+	assert_eq!(
+		card_val["task_plan"]["plan"]["entries"]["team-task"]["members"]
+			.as_array()
+			.unwrap()
+			.len(),
+		participants
+	);
+
+	let summarize = |stmts: &[String], prep_elapsed, e2e_elapsed| PathMetrics {
+		sql: stmts.len(),
+		journals: stmts
+			.iter()
+			.filter(|s| s.contains("subnode_journal_events"))
+			.count(),
+		drive_fetches: stmts.iter().filter(|s| s.contains("drive_entries")).count(),
+		message_fetches: stmts
+			.iter()
+			.filter(|s| s.contains("FROM \"messages\""))
+			.count(),
+		prep_elapsed,
+		e2e_elapsed,
+	};
+	let prep_journals = prep_sql
+		.iter()
+		.filter(|s| s.contains("subnode_journal_events"))
+		.count();
+	eprintln!(
+		"prep shape={participants} sql={} journals={prep_journals} elapsed={prep_elapsed:?}",
+		prep_sql.len()
+	);
+	(
+		summarize(&tool_sql, prep_elapsed, tool_elapsed),
+		summarize(&api_sql, prep_elapsed, api_elapsed),
+	)
+}
+
+// ADR 0116 § Verifying Task Plan reads: compare small plan, many-Participant
+// shared-upstream plan, and distinct-sources plan across both entry points.
+#[rstest::rstest]
+#[tokio::test]
+async fn plan_reads_compare_small_shared_upstream_and_distinct_sources(
+	#[future(awt)]
+	#[from(common::direct_application)]
+	small_fixture: common::ApplicationFixture,
+	#[future(awt)]
+	#[from(common::direct_application)]
+	shared_fixture: common::ApplicationFixture,
+	#[future(awt)]
+	#[from(common::direct_application)]
+	distinct_fixture: common::ApplicationFixture,
+) {
+	let (small_tool, small_api) = measure_plan_shape(small_fixture, PlanShape::Small).await;
+	let (shared_tool, shared_api) =
+		measure_plan_shape(shared_fixture, PlanShape::SharedUpstream).await;
+	let (distinct_tool, distinct_api) =
+		measure_plan_shape(distinct_fixture, PlanShape::DistinctSources).await;
+	eprintln!(
+		"small:    tool={small_tool:?} api={small_api:?}\n\
+		 shared:   tool={shared_tool:?} api={shared_api:?}\n\
+		 distinct: tool={distinct_tool:?} api={distinct_api:?}"
+	);
+
+	// Measured cold baseline: small=(665 tool, 320 api), shared=(1167 tool, 929 api),
+	// distinct=(1762 tool, 1634 api). Keep ~15-20% headroom as regression ceilings.
+	for (label, m, max_sql, max_journals) in [
+		("small_tool", &small_tool, 800, 2),
+		("small_api", &small_api, 400, 3),
+		("shared_tool", &shared_tool, 1350, 2),
+		("shared_api", &shared_api, 1100, 3),
+		("distinct_tool", &distinct_tool, 2000, 2),
+		("distinct_api", &distinct_api, 1850, 3),
+	] {
+		assert!(m.journals <= max_journals, "{label}: {m:?}");
+		assert!(m.sql <= max_sql, "{label}: {m:?}");
+		eprintln!("{label}: prep={:?} e2e={:?}", m.prep_elapsed, m.e2e_elapsed);
+	}
+	assert!(
+		shared_tool.drive_fetches <= 2 && shared_api.drive_fetches <= 2,
+		"shared drive_entries must not scale with 6 participants: tool={shared_tool:?} api={shared_api:?}"
+	);
+	assert!(
+		shared_tool.message_fetches <= 2 && shared_api.message_fetches <= 2,
+		"shared message fetches must not scale with 6 participants: tool={shared_tool:?} api={shared_api:?}"
+	);
+	assert!(
+		shared_tool.sql <= distinct_tool.sql && shared_api.sql <= distinct_api.sql,
+		"shared upstream must not issue more SQL than distinct sources: shared=({shared_tool:?},{shared_api:?}) distinct=({distinct_tool:?},{distinct_api:?})"
+	);
+}
+
+// ADR 0116 § What one read may cache & § Verifying Task Plan reads:
+// revoke a shared source before the read and between two Participant checks.
+#[rstest::rstest]
+#[tokio::test]
+async fn plan_reads_reflect_revocation_before_and_between_participant_checks(
+	#[future(awt)]
+	#[from(common::direct_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use aidash_server::authorization::services::execution::testing::on_next_member_check;
+
+	let (scenario, root, authority, card, members) = setup_plan_scenario(fixture, 2).await;
+	let driver = scenario.runtime.store.pool.fixture_driver();
+	let owner: String =
+		sqlx::query_scalar("SELECT owner_subject FROM authorization_threads WHERE thread_id = $1")
+			.bind(scenario.thread)
+			.fetch_one(driver)
+			.await
+			.unwrap();
+	let shared = insert_upstream_source(&scenario, &root, card, &owner, true).await;
+	let file_id = shared.file_id;
+	for &(task_id, thread_id) in &members {
+		attach_member_upstream(&scenario, &root, task_id, thread_id, &shared).await;
+	}
+
+	// Deny `node.administer` so `private/<other>/...` paths on the shared Drive
+	// entry deny reads cleanly without taking any `authorization_threads` row lock.
+	let admin_token = common::administrator_token(&scenario.runtime.store.pool).await;
+	let (status, mut bundle) =
+		common::get(&scenario.app, &admin_token, "/api/authorization/acme").await;
+	assert_eq!(status, 200, "{bundle}");
+	let mut policy = bundle["bundle"].take();
+	policy["policies"].as_array_mut().unwrap().push(json!({
+		"id": "revocation-requires-readable-drive-path",
+		"effect": "deny",
+		"subjects": {"any": true},
+		"actions": ["node.administer"],
+		"resources": {"kinds": ["node"]}
+	}));
+	common::replace_policy(&scenario.runtime.store, "acme", policy).await;
+
+	// Helper to restore or revoke read access to the shared Drive entry.
+	let set_entry_revoked = |revoked: bool| {
+		let driver = driver.clone();
+		let path = if revoked {
+			"private/revoked-owner/shared.txt"
+		} else {
+			"shared.txt"
+		};
+		async move {
+			sqlx::query("UPDATE drive_entries SET path = $2 WHERE id = $1")
+				.bind(file_id)
+				.bind(path)
+				.execute(&driver)
+				.await
+				.unwrap();
+		}
+	};
+
+	for use_tool in [true, false] {
+		set_entry_revoked(false).await;
+		// First check passes with both members visible.
+		let visible = if use_tool {
+			authority
+				.task_plan_call(
+					&scenario.runtime,
+					&root,
+					"task_plan_read",
+					json!({}),
+					"before-revoke",
+				)
+				.await
+				.unwrap()["plan"]["entries"]["team-task"]["members"]
+				.clone()
+		} else {
+			scenario.card().await["task_plan"]["plan"]["entries"]["team-task"]["members"].clone()
+		};
+		assert_eq!(visible.as_array().unwrap().len(), 2, "tool={use_tool}");
+
+		// 1) Revocation BETWEEN Participant 0 and Participant 1 checks.
+		let hook_driver = driver.clone();
+		on_next_member_check(
+			scenario.thread,
+			Box::new(move || {
+				Box::pin(async move {
+					sqlx::query(
+						"UPDATE drive_entries SET path = 'private/revoked-owner/shared.txt' WHERE id = $1",
+					)
+					.bind(file_id)
+					.execute(&hook_driver)
+					.await
+					.unwrap();
+				})
+			}),
+		);
+		let mid_read = if use_tool {
+			authority
+				.task_plan_call(
+					&scenario.runtime,
+					&root,
+					"task_plan_read",
+					json!({}),
+					"mid-revoke",
+				)
+				.await
+				.unwrap()["plan"]["entries"]["team-task"]["members"]
+				.clone()
+		} else {
+			scenario.card().await["task_plan"]["plan"]["entries"]["team-task"]["members"].clone()
+		};
+		assert!(
+			!mid_read.as_array().unwrap().is_empty(),
+			"Participant A already passed before revocation (tool={use_tool}): {mid_read}"
+		);
+
+		// Very next read in the same Run / API must immediately hide both members.
+		let after_mid = if use_tool {
+			authority
+				.task_plan_call(
+					&scenario.runtime,
+					&root,
+					"task_plan_read",
+					json!({}),
+					"next-read-after-revoke",
+				)
+				.await
+				.unwrap()["plan"]["entries"]["team-task"]["members"]
+				.clone()
+		} else {
+			scenario.card().await["task_plan"]["plan"]["entries"]["team-task"]["members"].clone()
+		};
+		assert_eq!(
+			after_mid.as_array().unwrap().len(),
+			0,
+			"next read must reflect withdrawal immediately (tool={use_tool}): {after_mid}"
+		);
+
+		// 2) Revocation BEFORE a fresh read starts must hide both members immediately.
+		let pre_revoked = if use_tool {
+			authority
+				.task_plan_call(
+					&scenario.runtime,
+					&root,
+					"task_plan_read",
+					json!({}),
+					"revoked-before-read",
+				)
+				.await
+				.unwrap()["plan"]["entries"]["team-task"]["members"]
+				.clone()
+		} else {
+			scenario.card().await["task_plan"]["plan"]["entries"]["team-task"]["members"].clone()
+		};
+		assert_eq!(
+			pre_revoked.as_array().unwrap().len(),
+			0,
+			"pre-revoked read must return zero visible members (tool={use_tool}): {pre_revoked}"
+		);
+	}
+}
+
+// ADR 0116 § What one read may cache & § Verifying Task Plan reads:
+// restricted upstream reads hide new deliveries / results, and reopening a Task
+// never mixes status, outcome, outcome_reason, and completion_message_id across attempts.
+#[rstest::rstest]
+#[tokio::test]
+async fn plan_reads_hide_restricted_deliveries_and_never_mix_reopened_attempts(
+	#[future(awt)]
+	#[from(common::direct_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use aidash_server::authorization::services::execution::testing::on_next_member_check;
+
+	let (scenario, root, authority, card, members) = setup_plan_scenario(fixture, 2).await;
+	let driver = scenario.runtime.store.pool.fixture_driver();
+	let owner: String =
+		sqlx::query_scalar("SELECT owner_subject FROM authorization_threads WHERE thread_id = $1")
+			.bind(scenario.thread)
+			.fetch_one(driver)
+			.await
+			.unwrap();
+
+	let (p0_task, p0_thread) = members[0];
+	let (p1_task, p1_thread) = members[1];
+	let clean = insert_upstream_source(&scenario, &root, card, &owner, true).await;
+	let restricted = insert_upstream_source(&scenario, &root, card, "restricted-owner", true).await;
+
+	// Deny access to `restricted` message/drive sources for all subjects.
+	let admin_token = common::administrator_token(&scenario.runtime.store.pool).await;
+	let (status, mut bundle) =
+		common::get(&scenario.app, &admin_token, "/api/authorization/acme").await;
+	assert_eq!(status, 200, "{bundle}");
+	let mut policy = bundle["bundle"].take();
+	policy["policies"].as_array_mut().unwrap().push(json!({
+		"id": "deny-restricted-source",
+		"effect": "deny",
+		"subjects": {"any": true},
+		"actions": ["*"],
+		"resources": {
+			"kinds": ["message", "drive_file"],
+			"ids": [restricted.message_id, restricted.file_id]
+		}
+	}));
+	common::replace_policy(&scenario.runtime.store, "acme", policy).await;
+
+	// Complete Participant 0 cleanly (attempt 1) and deliver a clean result.
+	let msg_a1 = Uuid::new_v4();
+	let run_a1 = ensure_member_run(
+		driver,
+		root.node.as_str(),
+		&root.home_node,
+		p0_task,
+		p0_thread,
+	)
+	.await;
+	let insert_completion = |msg_id: Uuid,
+	                         task_id: Uuid,
+	                         thread_id: Uuid,
+	                         run_id: Uuid,
+	                         key: &str,
+	                         outcome: &str,
+	                         reason: &str| {
+		let driver = driver.clone();
+		let sender = owner.clone();
+		let key = key.to_owned();
+		let outcome = outcome.to_owned();
+		let reason = reason.to_owned();
+		async move {
+			sqlx::query(
+				"INSERT INTO messages (id,tenant,thread_id,sender,content,idempotency_key,run_id,completion) \
+				 VALUES ($1,'acme',$2,$3,'Delivered',$4,$5,$6)",
+			)
+			.bind(msg_id)
+			.bind(thread_id)
+			.bind(&sender)
+			.bind(&key)
+			.bind(run_id)
+			.bind(json!({"task_id": task_id, "outcome": outcome}))
+			.execute(&driver)
+			.await
+			.unwrap();
+			sqlx::query(
+				"UPDATE tasks SET status = 'COMPLETED', outcome = $2, outcome_reason = $3, completion_key = $4, revision = revision + 1 WHERE id = $1",
+			)
+			.bind(task_id)
+			.bind(&outcome)
+			.bind(&reason)
+			.bind(&key)
+			.execute(&driver)
+			.await
+			.unwrap();
+		}
+	};
+
+	insert_completion(
+		msg_a1,
+		p0_task,
+		p0_thread,
+		run_a1,
+		"attempt-1",
+		"done",
+		"First attempt succeeded",
+	)
+	.await;
+	sqlx::query(
+		"INSERT INTO authorization_run_outputs (run_id,tenant,thread_id,resource_kind,resource_id) \
+		 VALUES ($1,'acme',$2,'task',$3), ($1,'acme',$2,'message',$4) ON CONFLICT DO NOTHING",
+	)
+	.bind(run_a1)
+	.bind(p0_thread)
+	.bind(p0_task)
+	.bind(msg_a1)
+	.execute(driver)
+	.await
+	.unwrap();
+
+	// 1) Attempt 1 -> Reopen -> Attempt 2: both entry points must report
+	// consistent status, outcome, outcome_reason, and completion_message_id.
+	for use_tool in [true, false] {
+		let read = if use_tool {
+			authority
+				.task_plan_call(
+					&scenario.runtime,
+					&root,
+					"task_plan_read",
+					json!({}),
+					"read-attempt-1",
+				)
+				.await
+				.unwrap()
+		} else {
+			scenario.card().await["task_plan"].clone()
+		};
+		let m0 = read["plan"]["entries"]["team-task"]["members"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|m| m["task_id"] == json!(p0_task))
+			.unwrap()
+			.clone();
+		assert_eq!(m0["status"], "COMPLETED", "tool={use_tool}: {m0}");
+		assert_eq!(m0["outcome"], "done", "tool={use_tool}: {m0}");
+		assert_eq!(
+			m0["outcome_reason"], "First attempt succeeded",
+			"tool={use_tool}: {m0}"
+		);
+		assert_eq!(
+			m0["completion_message_id"],
+			json!(msg_a1),
+			"tool={use_tool}: {m0}"
+		);
+	}
+
+	sqlx::query(
+		"UPDATE tasks SET status = 'RUNNING', outcome = NULL, outcome_reason = NULL, completion_key = NULL, revision = revision + 1 WHERE id = $1",
+	)
+	.bind(p0_task)
+	.execute(driver)
+	.await
+	.unwrap();
+	for use_tool in [true, false] {
+		let read = if use_tool {
+			authority
+				.task_plan_call(
+					&scenario.runtime,
+					&root,
+					"task_plan_read",
+					json!({}),
+					"read-reopened",
+				)
+				.await
+				.unwrap()
+		} else {
+			scenario.card().await["task_plan"].clone()
+		};
+		let m0 = read["plan"]["entries"]["team-task"]["members"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|m| m["task_id"] == json!(p0_task))
+			.unwrap()
+			.clone();
+		assert_eq!(m0["status"], "RUNNING", "tool={use_tool}: {m0}");
+		assert!(m0["outcome"].is_null(), "tool={use_tool}: {m0}");
+		assert!(m0["outcome_reason"].is_null(), "tool={use_tool}: {m0}");
+		assert!(
+			m0["completion_message_id"].is_null(),
+			"stale attempt 1 completion_message_id leaked (tool={use_tool}): {m0}"
+		);
+	}
+
+	let msg_a2 = Uuid::new_v4();
+	insert_completion(
+		msg_a2,
+		p0_task,
+		p0_thread,
+		run_a1,
+		"attempt-2",
+		"could_not",
+		"Second attempt could not finish",
+	)
+	.await;
+	sqlx::query(
+		"INSERT INTO authorization_run_outputs (run_id,tenant,thread_id,resource_kind,resource_id) \
+		 VALUES ($1,'acme',$2,'message',$3)",
+	)
+	.bind(run_a1)
+	.bind(p0_thread)
+	.bind(msg_a2)
+	.execute(driver)
+	.await
+	.unwrap();
+	for use_tool in [true, false] {
+		let read = if use_tool {
+			authority
+				.task_plan_call(
+					&scenario.runtime,
+					&root,
+					"task_plan_read",
+					json!({}),
+					"read-attempt-2",
+				)
+				.await
+				.unwrap()
+		} else {
+			scenario.card().await["task_plan"].clone()
+		};
+		let m0 = read["plan"]["entries"]["team-task"]["members"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|m| m["task_id"] == json!(p0_task))
+			.unwrap()
+			.clone();
+		assert_eq!(m0["status"], "COMPLETED", "tool={use_tool}: {m0}");
+		assert_eq!(m0["outcome"], "could_not", "tool={use_tool}: {m0}");
+		assert_eq!(
+			m0["outcome_reason"], "Second attempt could not finish",
+			"tool={use_tool}: {m0}"
+		);
+		assert_eq!(
+			m0["completion_message_id"],
+			json!(msg_a2),
+			"tool={use_tool}: {m0}"
+		);
+	}
+
+	// 2) Hook: while checking Participant 0, upstream `clean.run_id` reads the restricted
+	// drive_file and produces Participant 1's completion message.
+	let hook_driver = driver.clone();
+	let clean_run = clean.run_id;
+	let restricted_thread = restricted.thread_id;
+	let restricted_file = restricted.file_id;
+	let p1_msg = Uuid::new_v4();
+	let hook_owner = owner.clone();
+	let root_node = root.node.clone();
+	let root_home = root.home_node.clone();
+	on_next_member_check(
+		scenario.thread,
+		Box::new(move || {
+			Box::pin(async move {
+				let run_b = ensure_member_run(
+					&hook_driver,
+					root_node.as_str(),
+					&root_home,
+					p1_task,
+					p1_thread,
+				)
+				.await;
+				sqlx::query(
+					"INSERT INTO drive_run_reads (id,tenant,thread_id,run_id,entry_id) VALUES ($1,'acme',$2,$3,$4)",
+				)
+				.bind(Uuid::new_v4())
+				.bind(restricted_thread)
+				.bind(clean_run)
+				.bind(restricted_file)
+				.execute(&hook_driver)
+				.await
+				.unwrap();
+				sqlx::query(
+					"INSERT INTO authorization_run_reads (run_id,tenant,thread_id,resource_kind,resource_id) \
+					 VALUES ($1,'acme',$2,'run',$3)",
+				)
+				.bind(run_b)
+				.bind(clean_thread_of(restricted_thread, clean_run, &hook_driver).await)
+				.bind(clean_run)
+				.execute(&hook_driver)
+				.await
+				.unwrap();
+				sqlx::query(
+					"INSERT INTO messages (id,tenant,thread_id,sender,content,idempotency_key,run_id,completion) \
+					 VALUES ($1,'acme',$2,$3,'Restricted delivery','b-1',$4,$5)",
+				)
+				.bind(p1_msg)
+				.bind(p1_thread)
+				.bind(&hook_owner)
+				.bind(run_b)
+				.bind(json!({"task_id": p1_task, "outcome": "done"}))
+				.execute(&hook_driver)
+				.await
+				.unwrap();
+				sqlx::query(
+					"INSERT INTO authorization_run_outputs (run_id,tenant,thread_id,resource_kind,resource_id) \
+					 VALUES ($1,'acme',$2,'task',$3), ($1,'acme',$2,'message',$4) ON CONFLICT DO NOTHING",
+				)
+				.bind(run_b)
+				.bind(p1_thread)
+				.bind(p1_task)
+				.bind(p1_msg)
+				.execute(&hook_driver)
+				.await
+				.unwrap();
+			})
+		}),
+	);
+
+	// Both entry points must hide Participant 1 (whose upstream read the restricted file)
+	// and never include any restricted result in `results`.
+	for use_tool in [true, false] {
+		let read = if use_tool {
+			authority
+				.task_plan_call(
+					&scenario.runtime,
+					&root,
+					"task_plan_read",
+					json!({}),
+					"check-restricted",
+				)
+				.await
+				.unwrap()
+		} else {
+			scenario.card().await["task_plan"].clone()
+		};
+		let ms = read["plan"]["entries"]["team-task"]["members"]
+			.as_array()
+			.unwrap();
+		assert!(
+			ms.iter().all(|m| m["task_id"] != json!(p1_task)),
+			"restricted p1 must remain hidden (tool={use_tool}): {ms:?}"
+		);
+		if use_tool {
+			assert_eq!(ms.len(), 1, "p0 stays visible with attempt 2: {ms:?}");
+			assert_eq!(ms[0]["task_id"], json!(p0_task));
+			assert_eq!(ms[0]["completion_message_id"], json!(msg_a2));
+		}
+		assert!(
+			read["results"]
+				.as_array()
+				.is_none_or(|results| results.iter().all(|r| r["version"] != json!(p1_msg))),
+			"{read}"
+		);
+	}
+
+	// Attempting to confirm Participant 1's restricted delivery must be refused.
+	let refused = authority
+		.task_plan_call(
+			&scenario.runtime,
+			&root,
+			"task_plan_confirm",
+			json!({"task": "team-task", "result": "blocked-output", "message": p1_msg}),
+			"confirm-restricted",
+		)
+		.await;
+	assert!(
+		refused.is_err(),
+		"restricted delivery confirmation must fail: {refused:?}"
+	);
+}
+
+async fn clean_thread_of(_fallback: Uuid, run_id: Uuid, driver: &sqlx::PgPool) -> Uuid {
+	sqlx::query_scalar("SELECT thread_id FROM task_executions WHERE id = $1")
+		.bind(run_id)
+		.fetch_one(driver)
+		.await
+		.unwrap()
+}
+
+// ADR 0116 § Verifying Task Plan reads: a database timeout must fail loudly and
+// remain clearly distinguishable from a successful read of an empty plan.
+#[rstest::rstest]
+#[tokio::test]
+async fn plan_reads_distinguish_timeout_from_empty_plan(
+	#[future(awt)]
+	#[from(common::direct_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use aidash_server::authorization::services::execution::{
+		StepAuthority, testing::force_next_plan_read_timeout,
+	};
+
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Confirm empty vs timeout."})),
+			call(
+				"human_request",
+				json!({"kind":"QUESTION","prompt":"Proceed?"}),
+			),
+		],
+	)
+	.await;
+	let root = scenario.until(RunPhase::Waiting).await;
+	let authority = StepAuthority::begin(&scenario.runtime, &root)
+		.await
+		.unwrap();
+
+	// 1) Normal reads on an empty plan succeed on both entry points.
+	let (status, ok_api) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{}/topology", scenario.thread),
+	)
+	.await;
+	assert_eq!(status, 200, "{ok_api}");
+	assert_eq!(ok_api["task_plan"]["plan"]["entries"], json!({}));
+
+	let ok_tool = authority
+		.task_plan_call(
+			&scenario.runtime,
+			&root,
+			"task_plan_read",
+			json!({}),
+			"empty-ok",
+		)
+		.await
+		.unwrap();
+	assert_eq!(ok_tool["plan"]["entries"], json!({}));
+
+	// 2) Forced DB statement_timeout fails HTTP API and tool rather than returning {}.
+	force_next_plan_read_timeout(scenario.thread);
+	let (timeout_status, timeout_body) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{}/topology", scenario.thread),
+	)
+	.await;
+	assert!(
+		timeout_status >= 500,
+		"API timeout must fail with 5xx, got {timeout_status}: {timeout_body}"
+	);
+
+	force_next_plan_read_timeout(scenario.thread);
+	let timeout_tool = authority
+		.task_plan_call(
+			&scenario.runtime,
+			&root,
+			"task_plan_read",
+			json!({}),
+			"empty-timeout",
+		)
+		.await;
+	assert!(
+		timeout_tool.is_err(),
+		"tool timeout must fail loudly instead of returning empty plan: {timeout_tool:?}"
+	);
+
+	// 3) Next read without timeout recovers cleanly.
+	let (recovery_status, recovered) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{}/topology", scenario.thread),
+	)
+	.await;
+	assert_eq!(recovery_status, 200, "{recovered}");
+	assert_eq!(recovered["task_plan"]["plan"]["entries"], json!({}));
+}

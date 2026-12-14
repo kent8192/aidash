@@ -9,6 +9,8 @@ use serde_json::json;
 mod common;
 #[path = "conductor_scenarios.rs"]
 mod scenarios;
+#[path = "../../execution/tests/support/statements.rs"]
+mod statements;
 
 // Full Tenant fixture for the authorized dashboard projection.
 use crate::common as state_fixture;

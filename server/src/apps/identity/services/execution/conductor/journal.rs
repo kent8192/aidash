@@ -1,12 +1,13 @@
 //! Map one stream to the conductor's runtime view. Physical Subnode IDs
 //! identify the execution authority allocated by Management for a document.
 use super::*;
-use crate::apps::execution::models::subnode_journal::{Append, Stream};
+use crate::apps::execution::models::subnode_journal::{Append, JournalEvent, Stream};
 use aidash_domain::topology::{
 	journal::{self, Change, Command, Event},
 	team::Notice,
 };
 use reinhardt::db::backends::TransactionExecutor;
+use std::collections::BTreeSet;
 
 pub(super) async fn stream(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<Stream> {
 	let row = native::query(
@@ -36,6 +37,73 @@ pub(super) async fn stream(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Re
 pub(crate) async fn read(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<Option<Saved>> {
 	let stream = stream(tx, thread).await?;
 	let rows = stream.rows(tx).await?;
+	reconstruct(stream, rows)
+}
+
+/// Resolve the Card trace once for sibling Subnodes. Restore each distinct
+/// Journal once, including transaction-local appends, before projecting it.
+pub(super) async fn read_many(
+	tx: &mut dyn TransactionExecutor,
+	threads: BTreeSet<Uuid>,
+) -> Result<BTreeMap<Uuid, Saved>> {
+	if threads.is_empty() {
+		return Ok(BTreeMap::new());
+	}
+	let records = native::query(
+		&Query::select()
+			.columns(["id", "tenant", "node", "card_thread_id"].map(Alias::new))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").is_in(threads.iter().copied().map(Expr::value)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(&mut *tx)
+	.await?;
+	let mut traces = BTreeMap::new();
+	let mut streams = BTreeMap::new();
+	let mut tenants = BTreeMap::<String, BTreeSet<Uuid>>::new();
+	for row in records {
+		let subnode: Uuid = row.try_get("id")?;
+		let tenant: String = row.try_get("tenant")?;
+		let local = row
+			.try_get::<Option<Uuid>>("card_thread_id")?
+			.unwrap_or(subnode);
+		let card = match traces.entry(local) {
+			std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+			std::collections::btree_map::Entry::Vacant(entry) => *entry.insert(
+				nodes::arrival_in(tx, local)
+					.await?
+					.and_then(|route| route.trace_id)
+					.unwrap_or(local),
+			),
+		};
+		tenants.entry(tenant.clone()).or_default().insert(subnode);
+		streams.insert(
+			subnode,
+			Stream {
+				tenant,
+				node: row.try_get("node")?,
+				card,
+				subnode,
+			},
+		);
+	}
+	if streams.len() != threads.len() {
+		return Err(Error::NotFound("Subnode Thread".into()));
+	}
+	let mut teams = BTreeMap::new();
+	for (tenant, ids) in tenants {
+		let mut rows = Stream::rows_for(tx, &tenant, &ids).await?;
+		for id in ids {
+			let stream = streams.remove(&id).expect("grouped stream");
+			let team = reconstruct(stream, rows.remove(&id).unwrap_or_default())?
+				.ok_or_else(|| Error::NotFound("Subnode Journal".into()))?;
+			teams.insert(id, team);
+		}
+	}
+	Ok(teams)
+}
+
+fn reconstruct(stream: Stream, rows: Vec<JournalEvent>) -> Result<Option<Saved>> {
 	let physical = rows
 		.iter()
 		.rev()
@@ -101,12 +169,13 @@ pub(crate) async fn read(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Resu
 			);
 		}
 	}
-	let slots = topology::team::queued_slots(&applied.document);
+	let mut slots: BTreeMap<_, _> = topology::team::queued_slots(&applied.document)
+		.into_iter()
+		.map(|slot| (slot.queue.clone(), slot))
+		.collect();
 	for (name, q) in &state.queues {
 		let slot = slots
-			.iter()
-			.find(|s| &s.queue == name)
-			.cloned()
+			.remove(name)
 			.unwrap_or_else(|| topology::team::QueuedSlot {
 				queue: name.clone(),
 				members: Default::default(),
