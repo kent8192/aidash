@@ -79,6 +79,11 @@ pub struct PassResult {
 	pub ceilings_reached: BTreeSet<RoundCeilingReached>,
 }
 
+pub(super) const UNLINKED_ASK: &str = concat!(
+	"Use the Thread ID declared in the Topology (threads[].id). ",
+	"Check that you can write there and that the Thread allows you to ask this recipient."
+);
+
 pub const CIRCULAR_WAIT: &str = "This ask would create a circular wait.";
 
 impl Work {
@@ -493,7 +498,7 @@ impl Work {
 				&& link.ask.iter().any(|[a, b]| a == from && b == to)
 		});
 		if !declared {
-			return Err("The Thread does not declare this ask pair.");
+			return Err(UNLINKED_ASK);
 		}
 		let edges = routes(doc);
 		let join_blockers: BTreeMap<&str, Vec<&str>> = self

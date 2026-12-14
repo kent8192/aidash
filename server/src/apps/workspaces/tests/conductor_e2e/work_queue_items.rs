@@ -1027,6 +1027,10 @@ async fn inbound_ask_into_queue_and_invalid_queue_operations_are_rejected(
 			),
 			call(
 				"ask",
+				json!({"thread": "abcd1234-5678-4abc-80de-1234567890ab", "to": "reviewer", "content": "Misaddressed request"}),
+			),
+			call(
+				"ask",
 				json!({"thread": "review", "to": "reviewer", "content": "Declared ask"}),
 			),
 			call("pass", json!({"content": "Passed from q1 to q2."})),
@@ -1098,7 +1102,8 @@ async fn inbound_ask_into_queue_and_invalid_queue_operations_are_rejected(
 	);
 	let reader_prompts = &guard.seen_prompts[&("reader".into(), Some("ok-1".into()))];
 	assert!(
-		reader_prompts.len() >= 4,
+		reader_prompts.len() >= 5
+			&& reader_prompts[3].contains("Thread ID declared in the Topology"),
 		"reader saw refusal messages and retried valid ask: {reader_prompts:?}"
 	);
 	let reader_tools = &guard.seen_tools[&("reader".into(), Some("ok-1".into()))][0];
@@ -1108,7 +1113,9 @@ async fn inbound_ask_into_queue_and_invalid_queue_operations_are_rejected(
 	);
 	let reviewer_prompts = &guard.seen_prompts[&("reviewer".into(), Some("ok-1".into()))];
 	assert!(
-		reviewer_prompts.len() >= 2,
+		reviewer_prompts.len() >= 2
+			&& reviewer_prompts[0].contains("Declared ask")
+			&& !reviewer_prompts[0].contains("Misaddressed request"),
 		"reviewer saw reverse ask refusal before returning: {reviewer_prompts:?}"
 	);
 	let collector_prompts = &guard.seen_prompts[&("collector".into(), None)];
