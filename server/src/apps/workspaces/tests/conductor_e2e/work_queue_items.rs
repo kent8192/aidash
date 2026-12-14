@@ -656,6 +656,14 @@ async fn final_enqueue_two_readers_ask_reviewers_reverse_returns_pass_to_collect
 			),
 			call(
 				"work_return",
+				json!({"content":"Conflicting addresses","request_id":"req-new","question":{
+					"task":"00000000-0000-0000-0000-000000000001",
+					"grant":"00000000-0000-0000-0000-000000000002",
+					"request":"00000000-0000-0000-0000-000000000003"
+				}}),
+			),
+			call(
+				"work_return",
 				json!({"content":"Stale Ask address","question":null,"request_id":"req-old"}),
 			),
 			call(
@@ -869,7 +877,9 @@ async fn final_enqueue_two_readers_ask_reviewers_reverse_returns_pass_to_collect
 	assert!(!p1_reader_second.contains("Page-2 review approved (200)."));
 	let reviewer = &guard.seen_prompts[&("reviewer".into(), Some("page-2".into()))];
 	assert!(reviewer[1].contains("question = null"));
-	assert!(reviewer[2].contains("current Ask"));
+	assert!(reviewer[2].contains("Choose one reply address"));
+	assert!(reviewer[3].contains("current Ask header [request_id: ...]"));
+	assert!(!p2_reader_second.contains("Conflicting addresses"));
 	assert!(!p2_reader_second.contains("Wrong Node address"));
 	assert!(!p2_reader_second.contains("Stale Ask address"));
 	assert!(p2_reader_second.contains("Page-2 review approved (200)."));

@@ -2060,10 +2060,28 @@ async fn work_return_keeps_local_asks_separate_from_node_questions(fixture: Fixt
 		run: &fixture.run,
 	};
 	let invalid = json!({"content":"Review","question":{"task":"00000000-0000-0000-0000-000000000001","grant":"00000000-0000-0000-0000-000000000000","request":"req-old"}});
-	let Err(Error::Invalid(reason)) = tool.invoke(&ctx, invalid, "wrong-address").await else {
-		panic!("an Ask token must never be forwarded as a Node question");
-	};
-	assert!(reason.contains("request_id"));
+	let mixed = json!({"content":"Review","request_id":"req-new","question":{
+		"task":"00000000-0000-0000-0000-000000000001",
+		"grant":"00000000-0000-0000-0000-000000000002",
+		"request":"00000000-0000-0000-0000-000000000003"
+	}});
+	for (key, input) in [("two-addresses", mixed), ("wrong-address", invalid)] {
+		let check = super::check_call_arguments("work_return", &spec.parameters, &input);
+		let call = tool.invoke(&ctx, input, key).await;
+		assert!(
+			fixture.operations.calls.lock().unwrap().is_empty(),
+			"{key} reached team dispatch"
+		);
+		for error in [check.unwrap_err(), call.unwrap_err()] {
+			let Error::Invalid(reason) = error else {
+				panic!("{key} must be a rejected call")
+			};
+			assert!(
+				reason.contains("request_id") && reason.contains("question"),
+				"{reason}"
+			);
+		}
+	}
 	assert!(fixture.operations.calls.lock().unwrap().is_empty());
 	let reply = json!({"content":"Review","question":null,"request_id":"req-new","files":null,"result":null,"continue_work":null});
 	super::check_call_arguments("work_return", &spec.parameters, &reply).unwrap();

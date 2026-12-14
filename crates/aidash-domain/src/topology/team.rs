@@ -979,7 +979,7 @@ impl Work {
 			|p: &Piece| ready(p) && request_id.is_none_or(|id| p.request_id.as_deref() == Some(id));
 		if !self.pieces.iter().any(held) {
 			return Err(if request_id.is_some() {
-				"No matching request is ready for this return. Copy request_id from the current Ask. Each new Ask has its own identifier."
+				"No matching request is ready for this return. Check the current Ask header [request_id: ...]. Copy only its identifier into request_id and retry work_return with question set to null. Each new Ask has its own identifier."
 			} else {
 				"No matching handoff is ready for this return."
 			});

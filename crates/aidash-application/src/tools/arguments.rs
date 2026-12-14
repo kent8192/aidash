@@ -120,11 +120,47 @@ fn given_alternative(fields: &[&str]) -> Value {
 	})
 }
 
+/// A handoff may omit both fields. An addressed reply has a single destination
+/// even when one of the two addresses would otherwise be usable.
+pub(super) fn work_return_address_error(input: &Value) -> Option<&'static str> {
+	let question = &input["question"];
+	if !question.is_null() && !input["request_id"].is_null() {
+		return Some(
+			"Choose one reply address. For an ordinary Ask use its current request_id and question = null. For a receiving Node question use question and request_id = null.",
+		);
+	}
+	question["request"].as_str().filter(|id| id.starts_with("req-")).map(|_|
+		"For an ordinary Ask use question = null and put the current Ask's identifier in request_id. Only a receiving Node question uses a UUID in question.request."
+	)
+}
+
 /// Add the selector rule of `operation` to the top level of the model-facing `parameters`.
 /// The rule lives in the schema the model is shown, not in a Registry declaration, so no tool
 /// version changes. An alternative naming a field the schema does not declare is left out,
 /// and a schema that already has the rule's keyword is left alone.
 pub fn with_selector_rule(operation: &str, parameters: &mut Value) {
+	if operation == "work_return"
+		&& parameters["properties"]["request_id"].is_object()
+		&& parameters["properties"]["question"].is_object()
+		&& parameters.get("not").is_none()
+	{
+		// JSON Schema's UUID format can be annotation-only. Exclude the
+		// local Ask prefix explicitly, including for pinned core schemas.
+		parameters["not"] = serde_json::json!({"anyOf": [
+			given_alternative(&["request_id", "question"]),
+			{"required": ["question"], "properties": {"question": {
+				"type": "object", "required": ["request"],
+				"properties": {"request": {"type": "string", "pattern": "^req-"}}
+			}}}
+		]});
+		parameters["properties"]["request_id"]["description"] = serde_json::json!(
+			"For an ordinary Ask copy its current request_id (req-…) here and set question to null. Use null for a receiving Node question."
+		);
+		parameters["properties"]["question"]["description"] = serde_json::json!(
+			"Only for an open question from a receiving Node. Copy its exact task, grant and request UUIDs. Use null for an ordinary Ask."
+		);
+		return;
+	}
 	let Some((selection, alternatives)) = selector_alternatives(operation) else {
 		return;
 	};
@@ -180,6 +216,11 @@ fn list(items: &[String], last: &str) -> String {
 /// The message for a call that breaks the schema's selector rule, built from the rule itself.
 /// `None` when the schema has no selector rule or the call satisfies it.
 fn selector_error(tool: &str, schema: &Value, input: &Value) -> Option<String> {
+	if tool == "work_return"
+		&& let Some(message) = work_return_address_error(input)
+	{
+		return Some(message.into());
+	}
 	let (selection, alternatives) = read_selector_rule(schema)?;
 	let object = input.as_object()?;
 	let given = |field: &str| object.get(field).is_some_and(|value| !value.is_null());
