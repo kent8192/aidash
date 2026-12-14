@@ -1036,6 +1036,7 @@ async fn hand_over_clears_completed_participant_result_before_reopening(
 
 mod adaptive_storage;
 mod final_completion;
+mod lease_isolation;
 mod retry;
 mod unsaved_layers;
 
@@ -1138,12 +1139,12 @@ async fn staging_extends_a_live_provisioning_lease_and_never_revives_a_lapsed_on
 	assert_eq!(lease().await, Some(soon));
 }
 
-/// Lease renewal and expiry touch Pods by id. They must first wait for the Space
-/// lock that placement holds, otherwise a Pod row held here and a Space-wide row
-/// lock held there form a cycle (#1459).
+/// A contended Space is excluded before expiry takes any row locks (#1459).
 #[rstest::rstest]
 #[tokio::test]
-async fn lease_paths_take_the_space_lock_before_pod_rows(#[future] database: DatabaseFixture) {
+async fn expiry_pass_skips_busy_spaces_before_locking_pod_rows(
+	#[future] database: DatabaseFixture,
+) {
 	let db = database.await;
 	let scope = db.tenant("acme").await;
 	let store = Store::from_pool(
@@ -1198,19 +1199,17 @@ async fn lease_paths_take_the_space_lock_before_pod_rows(#[future] database: Dat
 	lock_space(&mut *placement, "acme", space).await.unwrap();
 	let mut lease = store.control_pool.begin(&scope).await.unwrap();
 	let pods = [pod];
-	{
-		let waiting = lock_pod_spaces(&mut *lease, &pods);
-		tokio::pin!(waiting);
-		// The Space lock is held, so the lease path must still be waiting. A slow
-		// machine can only make this check pass more easily, never fail it.
-		assert!(
-			tokio::time::timeout(std::time::Duration::from_millis(300), &mut waiting)
-				.await
-				.is_err()
-		);
-		placement.commit().await.unwrap();
-		waiting.await.unwrap();
-	}
+	let skipped = tokio::time::timeout(
+		std::time::Duration::from_secs(5),
+		lock_pod_spaces(&mut *lease, &pods),
+	)
+	.await
+	.unwrap()
+	.unwrap();
+	assert!(skipped.is_empty());
+	placement.commit().await.unwrap();
+	let locked = lock_pod_spaces(&mut *lease, &pods).await.unwrap();
+	assert!(locked.contains(&pods[0].id));
 	lease.commit().await.unwrap();
 }
 mod stint_rebase;

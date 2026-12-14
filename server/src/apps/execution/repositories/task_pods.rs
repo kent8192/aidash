@@ -217,21 +217,90 @@ pub(super) async fn lock_space(
 	Ok(())
 }
 
-/// Take the Space locks of every listed Pod in one global order (tenant, then
-/// Space). Paths that touch Pods of several Spaces in one transaction must call
-/// this before the first row lock so they cannot wait on each other in a cycle.
-pub(super) async fn lock_pod_spaces(
+async fn try_lock_space(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	space: Uuid,
+) -> Result<bool> {
+	use reinhardt::query::{
+		Expr, PostgresQueryBuilder, Query, QueryStatementBuilder as _, SimpleExpr,
+	};
+	crate::database::native::query_scalar::<bool>(
+		&Query::select()
+			.expr(SimpleExpr::CustomWithExpr(
+				"pg_try_advisory_xact_lock(hashtextextended(?, 0))".into(),
+				vec![Expr::value(format!("task-pods:{tenant}:{space}")).into()],
+			))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *tx)
+	.await
+}
+
+/// Take available Space locks in the same order as placement, before locking
+/// any Pod rows (#1459). Keep busy Spaces out of the multi-row transaction.
+async fn lock_pod_spaces(
 	tx: &mut dyn TransactionExecutor,
 	pods: &[TaskPod],
-) -> Result<()> {
-	let spaces: std::collections::BTreeSet<_> = pods
-		.iter()
-		.map(|p| (p.tenant.as_str(), p.scratch_space_id))
-		.collect();
-	for (tenant, space) in spaces {
-		lock_space(&mut *tx, tenant, space).await?;
+) -> Result<std::collections::BTreeSet<Uuid>> {
+	let mut groups = std::collections::BTreeMap::new();
+	for pod in pods {
+		groups
+			.entry((pod.tenant.as_str(), pod.scratch_space_id))
+			.or_insert_with(Vec::new)
+			.push(pod.id);
 	}
-	Ok(())
+	let mut locked = std::collections::BTreeSet::new();
+	for ((tenant, space), ids) in groups {
+		if try_lock_space(&mut *tx, tenant, space).await? {
+			locked.extend(ids);
+		}
+	}
+	Ok(locked)
+}
+
+/// When cleanup owns the Space, only advance a live deadline. No reservation,
+/// Task Layer, wait or incarnation changes are safe here. The transaction takes
+/// a single uncontended row and never waits for the Space or a second Pod.
+async fn renew_while_busy(
+	store: &Store,
+	scope: &aidash_application::tenancy::TenancyScope,
+	row: &Renewal,
+	at: DateTime<Utc>,
+) -> Result<bool> {
+	if row.gone || row.ended.is_some() {
+		return Ok(false);
+	}
+	let mut tx = store.pool.begin(scope).await?;
+	let Some(mut pod) = TaskPod::objects()
+		.filter(TaskPod::field_id().eq(row.pod_id))
+		.filter(TaskPod::field_generation().eq(row.generation))
+		.select_for_update()
+		.skip_locked()
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(DbError::from)?
+		.pop()
+	else {
+		return Ok(false);
+	};
+	let now = Utc::now();
+	let Some(deadline) = pod.lease_expires_at.filter(|deadline| *deadline > now) else {
+		return Ok(false);
+	};
+	let extended = at + LEASE_DURATION;
+	if extended <= now {
+		return Ok(false);
+	}
+	if extended > deadline {
+		pod.lease_expires_at = Some(extended);
+		TaskPod::objects()
+			.save_with_executor(&mut *tx, &pod)
+			.await
+			.map_err(DbError::from)?;
+	}
+	tx.commit().await?;
+	Ok(true)
 }
 
 async fn lock_thread_space(
@@ -1030,16 +1099,19 @@ pub(crate) async fn maintain(store: &Store) -> Result<()> {
 		.all_with_executor(&mut *tx)
 		.await
 		.map_err(DbError::from)?;
-	lock_pod_spaces(&mut *tx, &due).await?;
-	let expired = TaskPod::objects()
-		.filter(TaskPod::field_lease_expires_at().lte(Some(now)))
-		.order_by(&["id"])
-		.select_for_update()
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(DbError::from)?;
-	for mut pod in expired {
-		end_incarnation(&mut *tx, &mut pod, "lost").await?;
+	let locked = lock_pod_spaces(&mut *tx, &due).await?;
+	if !locked.is_empty() {
+		let expired = TaskPod::objects()
+			.filter(TaskPod::field_id().is_in(locked.into_iter().collect::<Vec<_>>()))
+			.filter(TaskPod::field_lease_expires_at().lte(Some(now)))
+			.order_by(&["id"])
+			.select_for_update()
+			.all_with_executor(&mut *tx)
+			.await
+			.map_err(DbError::from)?;
+		for mut pod in expired {
+			end_incarnation(&mut *tx, &mut pod, "lost").await?;
+		}
 	}
 	tx.commit().await?;
 	let reply = crate::bootstrap::operation_runner(store)?
@@ -1061,12 +1133,12 @@ pub(crate) async fn maintain(store: &Store) -> Result<()> {
 		.all_with_executor(&mut *tx)
 		.await
 		.map_err(DbError::from)?;
-	lock_pod_spaces(&mut *tx, &reported).await?;
+	let locked = lock_pod_spaces(&mut *tx, &reported).await?;
 	batch.pods.sort_by_key(|p| p.pod_id);
 	let mut confirmed = Vec::new();
 	let mut retire = Vec::new();
 	for row in &batch.pods {
-		if renew(&mut tx, row, at).await? {
+		if locked.contains(&row.pod_id) && renew(&mut tx, row, at).await? {
 			confirmed.push(serde_json::json!({"pod_id":row.pod_id,"generation":row.generation}));
 		} else if !row.gone
 			&& row.ended.is_none()
@@ -1079,6 +1151,17 @@ pub(crate) async fn maintain(store: &Store) -> Result<()> {
 		}
 	}
 	tx.commit().await?;
+	// Never hold a Pod from a busy Space while acquiring other Space locks.
+	for row in &batch.pods {
+		if !locked.contains(&row.pod_id)
+			&& reported
+				.iter()
+				.any(|pod| pod.id == row.pod_id && pod.generation == row.generation)
+			&& renew_while_busy(store, &scope, row, at).await?
+		{
+			confirmed.push(serde_json::json!({"pod_id":row.pod_id,"generation":row.generation}));
+		}
+	}
 	if !confirmed.is_empty() || !retire.is_empty() {
 		crate::bootstrap::operation_runner(store)?
 			.request(
