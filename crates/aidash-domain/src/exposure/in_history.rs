@@ -258,8 +258,8 @@ impl ExposureState {
 		}
 		let touches = self.pending.iter().any(|update| {
 			provider_owned(match update {
-				ExposureUpdate::Load(loaded) => &loaded.alias,
-				ExposureUpdate::Unload { alias } => alias,
+				ExposureUpdate::Load(loaded) => loaded.alias.as_str(),
+				ExposureUpdate::Unload { alias } => alias.as_str(),
 			})
 		});
 		if touches {
