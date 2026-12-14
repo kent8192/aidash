@@ -72046,6 +72046,9 @@
               "may_discard": {
                 "type": "boolean"
               },
+              "readable_version": {
+                "type": ["boolean", "null"]
+              },
               "task_id": {
                 "format": "uuid",
                 "type": "string"
@@ -72059,6 +72062,12 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": ["integer", "null"]
+              },
+              "volume_reason": {
+                "type": ["string", "null"]
+              },
+              "volume_status": {
+                "type": ["string", "null"]
               }
             },
             "required": [
@@ -72069,7 +72078,10 @@
               "unsaved",
               "may_discard",
               "discarded_at",
-              "discarded_by"
+              "discarded_by",
+              "volume_status",
+              "volume_reason",
+              "readable_version"
             ],
             "type": "object"
           }
