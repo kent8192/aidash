@@ -650,14 +650,47 @@ async fn final_enqueue_two_readers_ask_reviewers_reverse_returns_pass_to_collect
 			),
 		]),
 	);
+	// Ordinary text beside a tool call produces a message and a creation event
+	// on the shared team Thread, without a Task completion or a team notice.
+	const UPDATE: &str = "Second scan margin checked.";
+	let mut reply = call(
+		"work_return",
+		json!({"content":"Page-2 review approved (200).","question":null,"request_id":null}),
+	);
+	reply["content"] = json!(UPDATE);
 	plan.item_seats.insert(
 		("page-2".into(), "reviewer".into()),
-		VecDeque::from([call(
-			"work_return",
-			json!({"content": "Page-2 review approved (200)."}),
-		)]),
+		VecDeque::from([
+			call(
+				"work_return",
+				json!({"content":"Wrong Node address","question":{
+					"task":"00000000-0000-0000-0000-000000000001",
+					"grant":"00000000-0000-0000-0000-000000000000",
+					"request":"req-old"
+				}}),
+			),
+			call(
+				"work_return",
+				json!({"content":"Conflicting addresses","request_id":"req-new","question":{
+					"task":"00000000-0000-0000-0000-000000000001",
+					"grant":"00000000-0000-0000-0000-000000000002",
+					"request":"00000000-0000-0000-0000-000000000003"
+				}}),
+			),
+			call(
+				"work_return",
+				json!({"content":"Stale Ask address","question":null,"request_id":"req-old"}),
+			),
+			reply,
+		]),
 	);
 
+	// Exercise the repository's replay-key check on a real parse retry.
+	// Only page 1 needs a second inference attempt.
+	plan.item_judges.insert(
+		"page-1".into(),
+		VecDeque::from([say("Not a JSON judgment"), say(MET_JSON)]),
+	);
 	let shared = Arc::new(Mutex::new(plan));
 	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
 	install_router(&scenario, shared.clone());
@@ -710,6 +743,18 @@ async fn final_enqueue_two_readers_ask_reviewers_reverse_returns_pass_to_collect
 			"feeder must wait for the full wave before receiving manifest"
 		);
 	}
+
+	let update: Uuid = query_scalar(
+		&Query::select()
+			.column("id")
+			.from("messages")
+			.and_where(Expr::col("content").eq(UPDATE))
+			.and_where(Expr::col("completion").is_null())
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
+	.await
+	.expect("reviewer's ordinary update must be published");
 
 	// Step 2: Release page-1's reviewer so page-1 completes and streams to collector.
 	wait_and_answer_human(
@@ -821,9 +866,66 @@ async fn final_enqueue_two_readers_ask_reviewers_reverse_returns_pass_to_collect
 		}
 	}
 
+	// Each Reader can reread its own Ask without turning the private Item
+	// Thread into a new dependency of every downstream handoff (#1624).
+	let recorded = Query::select()
+		.expr(Expr::exists(
+			Query::select()
+				.column(Alias::new("resource_id"))
+				.from(Alias::new("authorization_run_outputs"))
+				.and_where(Expr::col("resource_kind").eq("message"))
+				.and_where(Expr::col("resource_id").eq(Expr::col(("messages", "id"))))
+				.and_where(Expr::col("thread_id").eq(Expr::col(("messages", "thread_id"))))
+				.and_where(Expr::col("run_id").eq(Expr::col(("messages", "run_id"))))
+				.to_owned(),
+		))
+		.from(Alias::new("messages"))
+		.and_where(Expr::col("idempotency_key").like("wq-ask-post:%"))
+		.to_string(PostgresQueryBuilder);
+	let outputs: Vec<bool> = query_scalar(&recorded)
+		.scalar_all(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+	assert_eq!(
+		outputs,
+		[true, true],
+		"both Item Asks need exact publisher outputs"
+	);
+
+	// An event can journal the author's Run as well as the message itself.
+	let author: Uuid = query_scalar(
+		&Query::select()
+			.column("run_id")
+			.from("messages")
+			.and_where(Expr::col("id").eq(Expr::value(update)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
+	.await
+	.unwrap();
+	let readers: Vec<Uuid> = query_scalar(
+		&Query::select()
+			.column("run_id")
+			.from("authorization_run_reads")
+			.and_where(
+				Expr::col("resource_id")
+					.eq(Expr::value(update))
+					.or(Expr::col("resource_id").eq(Expr::value(author))),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
+	.await
+	.unwrap();
+	let (_, first) = item_runs_and_tasks(&scenario, PAGES_QUEUE, "page-1").await;
+	assert!(!first.is_empty());
+	assert!(
+		first.iter().all(|r| !readers.contains(&r.id)),
+		"sibling read the update or its author"
+	);
 	let guard = shared.lock().unwrap();
-	assert!(guard.item_judge_calls.get("page-1").copied().unwrap_or(0) >= 1);
-	assert!(guard.item_judge_calls.get("page-2").copied().unwrap_or(0) >= 1);
+	assert_eq!(guard.item_judge_calls.get("page-1").copied(), Some(2));
+	assert_eq!(guard.item_judge_calls.get("page-2").copied(), Some(1));
 	for (id, sibling) in [
 		("page-1", "Page-2 review approved"),
 		("page-2", "Page-1 review approved"),
@@ -850,6 +952,13 @@ async fn final_enqueue_two_readers_ask_reviewers_reverse_returns_pass_to_collect
 	let p2_reader_second = &guard.seen_prompts[&("reader".into(), Some("page-2".into()))][1];
 	assert!(p1_reader_second.contains("Page-1 review approved (100)."));
 	assert!(!p1_reader_second.contains("Page-2 review approved (200)."));
+	let reviewer = &guard.seen_prompts[&("reviewer".into(), Some("page-2".into()))];
+	assert!(reviewer[1].contains("question = null"));
+	assert!(reviewer[2].contains("Choose one reply address"));
+	assert!(reviewer[3].contains("current Ask header [request_id: ...]"));
+	assert!(!p2_reader_second.contains("Conflicting addresses"));
+	assert!(!p2_reader_second.contains("Wrong Node address"));
+	assert!(!p2_reader_second.contains("Stale Ask address"));
 	assert!(p2_reader_second.contains("Page-2 review approved (200)."));
 	assert!(!p2_reader_second.contains("Page-1 review approved (100)."));
 
@@ -857,6 +966,7 @@ async fn final_enqueue_two_readers_ask_reviewers_reverse_returns_pass_to_collect
 	// Its host-authored notice must stay out of shared Thread evidence too.
 	for role in ["reader", "reviewer"] {
 		for prompt in &guard.seen_prompts[&(role.into(), Some("page-1".into()))] {
+			assert!(!prompt.contains(UPDATE), "{role}");
 			assert!(!prompt.contains("Read page 2 total 200."), "{role}");
 			assert!(!prompt.contains("Page 2 reviewed output."), "{role}");
 			assert!(!prompt.contains("Page-2 review approved (200)."), "{role}");
@@ -1005,6 +1115,10 @@ async fn inbound_ask_into_queue_and_invalid_queue_operations_are_rejected(
 			),
 			call(
 				"ask",
+				json!({"thread": "abcd1234-5678-4abc-80de-1234567890ab", "to": "reviewer", "content": "Misaddressed request"}),
+			),
+			call(
+				"ask",
 				json!({"thread": "review", "to": "reviewer", "content": "Declared ask"}),
 			),
 			call("pass", json!({"content": "Passed from q1 to q2."})),
@@ -1076,7 +1190,8 @@ async fn inbound_ask_into_queue_and_invalid_queue_operations_are_rejected(
 	);
 	let reader_prompts = &guard.seen_prompts[&("reader".into(), Some("ok-1".into()))];
 	assert!(
-		reader_prompts.len() >= 4,
+		reader_prompts.len() >= 5
+			&& reader_prompts[3].contains("Thread ID declared in the Topology"),
 		"reader saw refusal messages and retried valid ask: {reader_prompts:?}"
 	);
 	let reader_tools = &guard.seen_tools[&("reader".into(), Some("ok-1".into()))][0];
@@ -1086,7 +1201,9 @@ async fn inbound_ask_into_queue_and_invalid_queue_operations_are_rejected(
 	);
 	let reviewer_prompts = &guard.seen_prompts[&("reviewer".into(), Some("ok-1".into()))];
 	assert!(
-		reviewer_prompts.len() >= 2,
+		reviewer_prompts.len() >= 2
+			&& reviewer_prompts[0].contains("Declared ask")
+			&& !reviewer_prompts[0].contains("Misaddressed request"),
 		"reviewer saw reverse ask refusal before returning: {reviewer_prompts:?}"
 	);
 	let collector_prompts = &guard.seen_prompts[&("collector".into(), None)];
@@ -2621,13 +2738,9 @@ async fn delayed_reply_with_single_pod_allows_unaffected_progress(
 // 8. Cancellation stops item subtree, discards late replies, preserves siblings
 // ---------------------------------------------------------------------------
 
-#[rstest::rstest]
-#[tokio::test]
-async fn cancelling_item_or_participant_cancels_item_discards_late_reply_and_preserves_siblings(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
-) {
+async fn parked_queue_for_cancellation(
+	fixture: &common::ApplicationFixture,
+) -> (Scenario, SharedPlan, Value) {
 	let doc = consult_topology();
 	let mut plan = RouterPlan::new(&["reader"], &["feeder", "reader", "expert", "collector"]);
 	plan.conductor = VecDeque::from([
@@ -2688,7 +2801,7 @@ async fn cancelling_item_or_participant_cancels_item_discards_late_reply_and_pre
 	);
 
 	let shared = Arc::new(Mutex::new(plan));
-	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
+	let scenario = Scenario::open(fixture, false, Vec::new()).await;
 	install_router(&scenario, shared.clone());
 
 	let parked_card = tick_until_card(&scenario, "both items asked expert", 300, |c| {
@@ -2697,6 +2810,80 @@ async fn cancelling_item_or_participant_cancels_item_discards_late_reply_and_pre
 		ask_request_id(c_rec).is_some() && ask_request_id(k_rec).is_some()
 	})
 	.await;
+	(scenario, shared, parked_card)
+}
+
+#[rstest::rstest]
+#[case::team_stop(false)]
+#[case::conductor_cancel(true)]
+#[tokio::test]
+async fn stopping_a_queue_ends_item_tasks_and_participant_runs(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+	#[case] cancel_parent: bool,
+) {
+	let (scenario, shared, _) = parked_queue_for_cancellation(&fixture).await;
+	for item in ["cancel-page", "keep-page"] {
+		let (tasks, runs) = item_runs_and_tasks(&scenario, PAGES_QUEUE, item).await;
+		assert!(tasks.len() >= 2);
+		assert!(
+			runs.iter()
+				.any(|r| !r.phase().is_terminal() && r.control == RunControl::Active)
+		);
+	}
+	if cancel_parent {
+		let (status, body) = common::post(
+			&scenario.app,
+			&scenario.token,
+			&format!("/api/executions/{}/control", scenario.run),
+			json!({"action": "cancel"}),
+		)
+		.await;
+		assert_eq!(status, 200, "{body}");
+	} else {
+		shared.lock().unwrap().conductor.push_front(call(
+			"team_stop",
+			json!({"reason": "The requester stopped the team."}),
+		));
+		scenario.followup("Stop this team.").await;
+	}
+	let stopped = tick_until_card(&scenario, "both items cancelled", 150, |card| {
+		queue_summary(card, PAGES_QUEUE)["cancelled"] == 2
+	})
+	.await;
+	for id in ["cancel-page", "keep-page"] {
+		let row = item_record(&stopped, PAGES_QUEUE, id);
+		assert_eq!(row["status"], "cancelled");
+		let events = row["history"].as_array().unwrap();
+		assert_eq!(
+			events.iter().filter(|e| e["operation"] == "cancel").count(),
+			1
+		);
+		assert!(!events.iter().any(|e| e["operation"] == "deliver"));
+		let (tasks, runs) = item_runs_and_tasks(&scenario, PAGES_QUEUE, id).await;
+		let parent: Uuid = serde_json::from_value(row["child_task_id"].clone()).unwrap();
+		assert!(
+			tasks
+				.iter()
+				.any(|t| t.id == parent && t.status.is_terminal())
+		);
+		assert!(!runs.is_empty());
+		assert!(
+			runs.iter()
+				.all(|r| r.phase().is_terminal() || r.control == RunControl::Cancelled)
+		);
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn cancelling_item_or_participant_cancels_item_discards_late_reply_and_preserves_siblings(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (scenario, shared, parked_card) = parked_queue_for_cancellation(&fixture).await;
 	let cancel_req_id =
 		ask_request_id(item_record(&parked_card, PAGES_QUEUE, "cancel-page")).unwrap();
 	let keep_req_id = ask_request_id(item_record(&parked_card, PAGES_QUEUE, "keep-page")).unwrap();
@@ -3000,6 +3187,11 @@ async fn direct_upstream_pass_enters_queue_and_reaches_collector(
 			.all(|prompt| !prompt.contains(r#"Work Queue \"pages\" wave"#)),
 		"a direct Pass must not deliver a manifest to the Conductor",
 	);
+	let reader = (
+		"reader".into(),
+		Some(pass_item["item_id"].as_str().unwrap().to_owned()),
+	);
+	assert!(guard_b.seen_prompts[&reader][0].contains("Omit the loop argument"));
 	assert!(guard_b.seen_prompts[&("collector".into(), None)][0].contains("Direct pass reviewed."));
 }
 

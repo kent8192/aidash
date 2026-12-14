@@ -135,7 +135,7 @@ Something a Run read, recorded with the Run: a Task, Message, memory record or d
 _Avoid_: provenance, taint, dependency (unqualified)
 
 **Unconfirmed item**:
-An item left out of a list, search or tool result because a Node holding one of its Read dependencies did not answer. The response says how many there are for each Node; it is not a refusal, and the item can still turn out to be refused once that Node answers.
+An item withheld because a Node holding one of its Read dependencies did not answer. Once the Node answers, the reader may gain access or receive a refusal.
 _Avoid_: hidden item, omitted item, missing item
 
 ### Bring your own key (BYOK)
@@ -336,6 +336,9 @@ A prerequisite that names a result one Task needs from another, such as a delive
 
 **Task Plan** (ADR 0177):
 The committed Tasks, Topologies and Task Dependencies through which a Root Task pursues its Goal.
+
+**Task Plan read** (ADR 0116):
+One view of a Root Task's plan and progress under the reader's authority. A person can see a partial view while a dependency remains unconfirmed, but the Conductor needs a complete view of the information it may read.
 
 **Unassigned Task**:
 An open Task that nobody is working on or can start: none of its Runs is under way, no other Node has taken it and no generated specialist awaits approval for it, or it has been handed over but waits on another Unassigned Task. When only Unassigned Tasks are left under a Run's Task, the Run tells its model about each one once. If the model gives a final answer again, those created by Runs of that Task are abandoned as it completes, and a person is asked about any others.
@@ -1279,6 +1282,10 @@ _Avoid_: image access, review of a draft
 **Work Queue Wave** (ADR 0209):
 A group of Work Queue Items from one submission whose outcomes appear together in one manifest. Two waves can have the same display name and different submitters.
 _Avoid_: Batch, concurrency limit
+
+**Work Queue Dispatch** (ADR 0215):
+The start of one eligible Work Queue Item, including delivery to all its entries. A Work Queue Wave can span several dispatches.
+_Avoid_: Work Queue Wave, concurrency limit
 
 **Work Queue concurrency** (ADRs 0193 and 0209):
 The number of items running at the same time in one Work Queue. An item with several active Participants counts once.

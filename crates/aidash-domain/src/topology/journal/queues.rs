@@ -24,6 +24,7 @@ impl State {
 			| QueuePassRecorded { queue, .. }
 			| QueueDelivered { queue, .. }
 			| JudgmentHold { queue, .. }
+			| ItemDispatched { queue, .. }
 			| Taken { queue, .. }
 			| Settled { queue, .. }
 			| Evaluated { queue, .. }
@@ -190,6 +191,28 @@ impl State {
 				} else {
 					QueueItemStatus::Running
 				};
+			}
+			ItemDispatched {
+				item,
+				task,
+				budget_refused,
+				..
+			} => {
+				let first = q.state.next_dispatch_item(DispatchAdmission {
+					budget_refused: *budget_refused,
+					capacity_waiting: q.capacity_waiting,
+					now,
+				});
+				if first.as_ref() != Some(item) {
+					return Err(Refusal::Invalid(
+						"Dispatch must start the first eligible queue item".into(),
+					));
+				}
+				if !self.used_tasks.insert(*task) {
+					return Err(Refusal::DuplicateTask);
+				}
+				q.state.bind_child_task(item, *task);
+				q.last_evaluated_at.get_or_insert(now);
 			}
 			Taken {
 				tasks,

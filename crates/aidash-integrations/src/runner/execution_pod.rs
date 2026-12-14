@@ -228,9 +228,11 @@ impl RunnerHttp {
 		{
 			return Err(aidash_application::Error::Forbidden.into());
 		}
-		let deadline_at = if let Some(directory) = &self.directory {
-			let cleanup =
-				matches!(
+		// Ownership comes only from the authoritative directory on this request.
+		fields.remove("confirmed_layer_owner");
+		let deadline_at =
+			if let Some(directory) = &self.directory {
+				let cleanup = matches!(
 					path,
 					"/v2/pods/delete"
 						| "/v2/pods/stop" | "/v2/files/clear-status"
@@ -243,10 +245,29 @@ impl RunnerHttp {
 						| "/v2/layer/prune-chunk"
 						| "/v2/files/usage"
 				);
-			directory.expires_at(binding.fence, cleanup).await?
-		} else {
-			(chrono::Utc::now() + chrono::Duration::seconds(30)).timestamp()
-		};
+				let expires = directory.expires_at(binding, cleanup).await?;
+				if matches!(
+					path,
+					"/v2/pods/ensure"
+						| "/v2/pods/delete"
+						| "/v2/runs/stop" | "/v2/runs/stop_sessions"
+						| "/v2/layer/checkpoint"
+						| "/v2/layer/quiesce"
+				) {
+					fields.insert(
+						"confirmed_layer_owner".into(),
+						json!({
+							"fence": binding.fence,
+							"layer_id": binding.layer_id,
+							"scratch_space_id": binding.scratch_space_id,
+							"expires_at": expires,
+						}),
+					);
+				}
+				expires
+			} else {
+				(chrono::Utc::now() + chrono::Duration::seconds(30)).timestamp()
+			};
 		fields.insert("lease_expires_at".into(), json!(deadline_at));
 		fields.insert(
 			"placement".into(),

@@ -105,6 +105,32 @@ fn independent_items_isolate_ocr_asks_and_deliver_on_opposite_reply_order() {
 		}]
 	);
 
+	// A workspace UUID is not the declared link. Keep the work available
+	// for an explicit correction without disclosing any other route.
+	let before = serde_json::to_value(&item1).unwrap();
+	let wrong_thread = item1
+		.ask(
+			&doc,
+			"reader",
+			"abcd1234-5678-4abc-80de-1234567890ab",
+			"reviewer",
+			"check page 1",
+		)
+		.unwrap_err();
+	assert_eq!(serde_json::to_value(&item1).unwrap(), before);
+	assert!(
+		wrong_thread.contains("Thread ID declared in the Topology"),
+		"{wrong_thread}"
+	);
+	assert!(!wrong_thread.contains("link-0"));
+	assert_eq!(
+		item1
+			.ask(&doc, "reader", "link-0", "feeder", "unlinked")
+			.unwrap_err(),
+		wrong_thread
+	);
+	assert_eq!(serde_json::to_value(&item1).unwrap(), before);
+
 	// Both items ask their own reviewer independently.
 	assert_eq!(
 		item1
@@ -209,6 +235,11 @@ fn shared_outside_expert_requires_request_id_and_routes_opposite_reply_order() {
 	// Implicit reply without request_id must be rejected when multiple requests are open.
 	assert!(work.answer(&doc, "expert", "implicit").is_err());
 
+	// The hint must not reveal how many other requests are held or their addresses.
+	let ambiguous = work
+		.answer_request(&doc, "expert", "stale", "wrong address")
+		.unwrap_err();
+
 	// Opposite reply order: answer req-2 first, waking only r2.
 	let reply2 = work
 		.answer_request(&doc, "expert", "req-2", "ans-2")
@@ -222,7 +253,15 @@ fn shared_outside_expert_requires_request_id_and_routes_opposite_reply_order() {
 	);
 	assert_eq!(work.waiting_for("r1"), ["expert"]);
 	assert!(work.waiting_for("r2").is_empty());
-	assert!(work.answer_request(&doc, "expert", "req-2", "dup").is_err());
+	let refusal = work
+		.answer_request(&doc, "expert", "req-2", "dup")
+		.unwrap_err();
+	assert_eq!(refusal, ambiguous);
+	assert!(refusal.contains("current Ask header [request_id: ...]"));
+	assert!(refusal.contains("question set to null"));
+	assert!(!refusal.contains("req-1") && !refusal.contains("req-2"));
+	assert_eq!(work.held_requests("expert").len(), 1);
+	assert_eq!(work.waiting_for("r1"), ["expert"]);
 
 	// Only req-1 remains; explicit or unambiguous answer wakes r1.
 	let reply1 = work
@@ -236,6 +275,31 @@ fn shared_outside_expert_requires_request_id_and_routes_opposite_reply_order() {
 		}]
 	);
 	assert!(work.waiting_for("r1").is_empty());
+
+	assert_eq!(
+		work.answer_request(&doc, "expert", "req-1", "nothing held")
+			.unwrap_err(),
+		"No delivered work is ready for this Participant."
+	);
+
+	// A later Ask from the same requester still needs its own address.
+	work.ask_request(&doc, "r1", "link-0", "expert", "q3", "req-3")
+		.unwrap();
+	assert_eq!(
+		work.answer_request(&doc, "expert", "req-1", "stale")
+			.unwrap_err(),
+		refusal
+	);
+	assert_eq!(work.waiting_for("r1"), ["expert"]);
+	assert_eq!(
+		work.answer_request(&doc, "expert", "req-3", "ans-3")
+			.unwrap(),
+		[team::Notice {
+			recipient: Some("r1".into()),
+			messages: vec!["ans-3".into()],
+		}]
+	);
+	assert!(work.held_requests("expert").is_empty());
 
 	// Also confirm queue exit asking an outside expert validates cleanly.
 	doc = flow(
