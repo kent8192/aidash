@@ -123,7 +123,15 @@ pub(crate) async fn ensure(
 		return Ok(settings);
 	}
 	if bank.participant.is_none() {
-		super::units::authorize(lease, bank, "memory.configure").await?;
+		// The bank has no settings yet, so its provider decides whether it is
+		// Built-in Memory, which never waits on the external memory engine.
+		use aidash_domain::registry::bindings::memory_defaults;
+		if provider.id == memory_defaults::MEMORY_ID && provider.version == memory_defaults::VERSION
+		{
+			super::units::authorize_initial_builtin(lease, bank, "memory.configure").await?;
+		} else {
+			super::units::authorize(lease, bank, "memory.configure").await?;
+		}
 	}
 	set(lease, bank, provider, 0).await
 }
