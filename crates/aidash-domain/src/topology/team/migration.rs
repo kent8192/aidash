@@ -914,7 +914,7 @@ mod tests {
 			&["b"],
 			vec![
 				thread("ab", &["a", "b"], &[], &[("a", "b")]),
-				thread("an", &["a", "n"], &[], &[("a", "n")]),
+				thread("an", &["a", "n"], &[("a", "n")], &[]),
 			],
 		);
 		let err = work
