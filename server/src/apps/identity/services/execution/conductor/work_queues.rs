@@ -1393,6 +1393,7 @@ async fn dispatch_queue_batch_at(
 	// is already Running there, so it does not stop the fresh items of the
 	// same batch from being admitted. A reused Task cannot be expressed yet.
 	let mut all_fresh = true;
+	let mut resumed_correction = false;
 	let mut spawned = Vec::with_capacity(items_to_spawn.len());
 	for SpawnItem {
 		entries,
@@ -1424,6 +1425,7 @@ async fn dispatch_queue_batch_at(
 			&& let Some(exec) = q.executions.get_mut(&item_id)
 			&& exec.phase == ItemPhase::WaitingForCorrection
 		{
+			resumed_correction = true;
 			if let Some(rec) = q.state.items.get_mut(&item_id) {
 				// This is the same attempt, admitted again after yielding its slot.
 				rec.attempts = rec.attempts.saturating_sub(1);
@@ -1545,9 +1547,25 @@ async fn dispatch_queue_batch_at(
 		taken.insert(item_id, item_task_id);
 		spawned.push(item_task_id);
 	}
+	let first_taken = taken.values().next().copied();
+	// With a resumed correction in the batch, append only when the Journal's
+	// own admission picks exactly the fresh items; otherwise skip as before.
+	let journal_admits = !resumed_correction
+		|| state.state.queues.get(queue_name).is_some_and(|q| {
+			let mut journal = q.state.clone();
+			journal
+				.next_dispatch_batch(DispatchAdmission {
+					budget_refused,
+					capacity_waiting: q.capacity_waiting,
+					now,
+				})
+				.iter()
+				.eq(taken.keys())
+		});
 	if state.stream.is_some()
 		&& all_fresh
-		&& let Some(&first_taken) = taken.values().next()
+		&& journal_admits
+		&& let Some(first_taken) = first_taken
 	{
 		// Key on the first fresh Task: a resumed correction's Task already
 		// keyed an earlier `Taken`.
@@ -2459,18 +2477,34 @@ async fn settle_ended_bound_item_in_tx(
 		.settle_queue(&state.document, &item, &content, u64::from(max_rounds))
 		.map_err(|e| Error::Refused(e.into()))?;
 	// The Journal refuses delivery into a stopped queue or to a stopped
-	// Participant. A stop must still succeed, so drop the work as before.
-	if state.stream.is_some()
-		&& (state
-			.state
-			.queues
-			.get(queue_name)
-			.is_some_and(|q| q.state.stopped)
-			|| pass
-				.notices
+	// Participant, and a notice needs a live seat. A stop must still
+	// succeed, so drop the work as before in those cases.
+	let undeliverable = |id: &String| {
+		!(state.runtime.members.contains_key(id)
+			|| state.runtime.draining_members.contains_key(id)
+			|| state
+				.document
+				.participants
 				.iter()
-				.filter_map(|notice| notice.recipient.as_ref())
-				.any(|id| state.state.inactive_participants.contains(id)))
+				.any(|p| p.id() == id.as_str() && matches!(p, Participant::Node { .. })))
+	};
+	if state.runtime.stopped.is_some()
+		|| pass
+			.notices
+			.iter()
+			.filter_map(|notice| notice.recipient.as_ref())
+			.any(undeliverable)
+		|| (state.stream.is_some()
+			&& (state
+				.state
+				.queues
+				.get(queue_name)
+				.is_some_and(|q| q.state.stopped)
+				|| pass
+					.notices
+					.iter()
+					.filter_map(|notice| notice.recipient.as_ref())
+					.any(|id| state.state.inactive_participants.contains(id))))
 	{
 		state.runtime.work.drop_bound_item(item_id);
 		return Ok(false);

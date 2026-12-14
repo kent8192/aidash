@@ -814,6 +814,13 @@ async fn prepare_judge_call(
 		)
 		.scalar_all(&mut **access.tx)
 		.await?;
+		// Both attempts of this round already ran. Do not pay for two more
+		// on every evaluation.
+		if attempt_index == 0 && known.iter().all(|id| persisted.contains(id)) {
+			return Err(Error::Invalid(
+				"The Goal judge returned invalid JSON after retry.".into(),
+			));
+		}
 		if persisted.contains(&attempt_id) {
 			attempt_id = Uuid::new_v4();
 		}
