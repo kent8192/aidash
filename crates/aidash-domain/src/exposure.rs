@@ -311,10 +311,40 @@ pub struct ExposureState {
 	/// advertised; these take effect with the next inference.
 	#[serde(skip_serializing_if = "Vec::is_empty")]
 	pub pending: Vec<ExposureUpdate>,
+	/// How this Run delivers Load/Unload to the model, fixed once when the
+	/// Run first builds a request (ADR 0188). Absent means head rebuild.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub delivery: Option<ExposureDelivery>,
+	/// The Request Head's exposure content of an in-history Run: what the
+	/// instructions and the top-level tools carry until the next rewrite.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub head: Option<HeadSnapshot>,
+	/// Capabilities whose definition became visible in an Exposure Entry since
+	/// the last head rewrite. Budgets count them with the head.
+	#[serde(skip_serializing_if = "Vec::is_empty")]
+	pub appended: Vec<Appended>,
+	/// Counts head rewrites. An Exposure Entry belongs to one head and leaves
+	/// the Context Projection when the head changes.
+	#[serde(skip_serializing_if = "is_zero")]
+	pub head_generation: u32,
+	/// The provider refused Exposure Entries, so the Run rebuilds its head
+	/// for the rest of its life (ADR 0188).
+	#[serde(skip_serializing_if = "std::ops::Not::not")]
+	pub fallback: bool,
+}
+fn is_zero(value: &u32) -> bool {
+	*value == 0
 }
 impl ExposureState {
 	pub fn is_empty(&self) -> bool {
-		self.loaded.is_empty() && self.unloaded_eager.is_empty() && self.pending.is_empty()
+		self.loaded.is_empty()
+			&& self.unloaded_eager.is_empty()
+			&& self.pending.is_empty()
+			&& self.delivery.is_none()
+			&& self.head.is_none()
+			&& self.appended.is_empty()
+			&& self.head_generation == 0
+			&& !self.fallback
 	}
 	/// Idempotent: loading a present alias and unloading an absent one are no-ops.
 	pub fn apply(&mut self, update: &ExposureUpdate) {
@@ -330,6 +360,18 @@ impl ExposureState {
 					self.loaded.remove(index);
 				}
 				self.loaded.push(loaded.clone());
+				// An in-history Run shows a loaded definition once: where it
+				// was not already visible, the next Exposure Entry carries it.
+				if self.in_history()
+					&& self.head.is_some()
+					&& !self.is_visible(&loaded.alias, &loaded.digest)
+				{
+					self.appended.push(Appended {
+						alias: loaded.alias.clone(),
+						kind: loaded.kind,
+						digest: loaded.digest.clone(),
+					});
+				}
 			}
 			ExposureUpdate::Unload { alias } => {
 				self.loaded.retain(|l| &l.alias != alias);
@@ -373,6 +415,12 @@ pub struct ExposureUsage {
 	pub skill_bytes: usize,
 	/// `(alias, digest)` of every exposed capability, by alias.
 	pub exposed: Vec<(String, String)>,
+	/// How the Run delivered Load/Unload; absent for head rebuild.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub delivery: Option<ExposureDelivery>,
+	/// The Run fell back from Exposure Entries to head rebuild (ADR 0188).
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub fallback: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -745,54 +793,76 @@ fn registry_body(
 	Ok(body)
 }
 
+/// Tool names, resident Skills and their bytes, counted once each.
+#[derive(Debug, Default)]
+pub struct ExposureSet {
+	pub tools: BTreeSet<String>,
+	pub skills: Vec<String>,
+	pub schema_bytes: usize,
+	pub skill_bytes: usize,
+}
+impl ExposureSet {
+	pub fn add(&mut self, capability: &Capability) {
+		match capability.kind {
+			CapabilityKind::Tool => {
+				if self.tools.insert(capability.alias.clone()) {
+					self.schema_bytes += capability.definition_bytes
+						- capability.companion_bytes.iter().sum::<usize>();
+					for (companion, bytes) in capability
+						.companions
+						.iter()
+						.zip(&capability.companion_bytes)
+					{
+						if self.tools.insert(companion.clone()) {
+							self.schema_bytes += bytes;
+						}
+					}
+				}
+			}
+			CapabilityKind::Skill => {
+				if !self.skills.contains(&capability.alias) {
+					self.skills.push(capability.alias.clone());
+					self.skill_bytes += capability.definition_bytes;
+				}
+			}
+		}
+	}
+}
+
 /// The Exposure set and index of one request.
 pub fn select(
 	budgets: &DeferredBudgets,
 	catalog: &[Capability],
 	state: &ExposureState,
 ) -> Result<Selection> {
-	let mut tools = BTreeSet::new();
-	let mut skills = Vec::new();
-	let mut usage = ExposureUsage::default();
-	let mut expose = |capability: &Capability, usage: &mut ExposureUsage| match capability.kind {
-		CapabilityKind::Tool => {
-			if tools.insert(capability.alias.clone()) {
-				usage.schema_bytes +=
-					capability.definition_bytes - capability.companion_bytes.iter().sum::<usize>();
-				for (companion, bytes) in capability
-					.companions
-					.iter()
-					.zip(&capability.companion_bytes)
-				{
-					if tools.insert(companion.clone()) {
-						usage.schema_bytes += bytes;
-					}
-				}
-			}
-		}
-		CapabilityKind::Skill => {
-			if !skills.contains(&capability.alias) {
-				skills.push(capability.alias.clone());
-				usage.skill_bytes += capability.definition_bytes;
-			}
-		}
-	};
+	let mut set = ExposureSet::default();
 	for capability in catalog
 		.iter()
 		.filter(|c| c.mandatory || c.eager && !state.unloaded_eager.contains(&c.alias))
 	{
-		expose(capability, &mut usage);
+		set.add(capability);
 	}
-	if usage.schema_bytes > budgets.schema_bytes || usage.skill_bytes > budgets.skill_bytes {
+	if set.schema_bytes > budgets.schema_bytes || set.skill_bytes > budgets.skill_bytes {
 		return Err(Error::Invalid(
 			"mandatory and eager exposure exceeds the deferred budgets".into(),
 		));
 	}
 	for loaded in &state.loaded {
 		if let Some(capability) = find(catalog, &loaded.alias).filter(|c| current(c, loaded)) {
-			expose(capability, &mut usage);
+			set.add(capability);
 		}
 	}
+	let ExposureSet {
+		tools,
+		skills,
+		schema_bytes,
+		skill_bytes,
+	} = set;
+	let mut usage = ExposureUsage {
+		schema_bytes,
+		skill_bytes,
+		..ExposureUsage::default()
+	};
 	let exposed = |capability: &&Capability| match capability.kind {
 		CapabilityKind::Tool => tools.contains(&capability.alias),
 		CapabilityKind::Skill => skills.contains(&capability.alias),
@@ -964,6 +1034,9 @@ pub fn load(
 	};
 	let required = used(&select(budgets, catalog, &next)?);
 	let budget = budgets.for_kind(capability.kind);
+	// What the model still sees counts, not only what it may call. A load
+	// that fits only after the head is rewritten is allowed: the rewrite
+	// drops the definitions unloaded since the last one (Head Rebase).
 	if required > budget {
 		let exposed = catalog
 			.iter()
@@ -1130,6 +1203,9 @@ fn escaped_len(text: &str) -> usize {
 		})
 		.sum()
 }
+
+mod in_history;
+pub use in_history::*;
 
 #[cfg(test)]
 mod tests;

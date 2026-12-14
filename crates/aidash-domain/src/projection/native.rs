@@ -151,7 +151,17 @@ pub enum NativeMessage {
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		harness: Option<Envelope>,
 	},
+	/// A Load or Unload of an in-history Run, sent where it took effect. A
+	/// transport renders it per route; the text forms are
+	/// [`crate::exposure::ExposureEntry::chat_text`] and its parts.
+	Exposure {
+		entry: crate::exposure::ExposureEntry,
+	},
 }
+
+/// Internal key on a rendered Exposure message that carries the Entry itself.
+/// Never sent on the wire.
+pub const EXPOSURE_KEY: &str = "_exposure";
 
 /// A complete Native request context: Run-stable attachments, then history
 /// rendered as whole Model Turns and recorded step states, any trailing
@@ -474,8 +484,11 @@ pub fn native_context(context: &Context, pinned: &Value) -> NativeContext {
 	if !projected.step.is_empty() {
 		pinned["context_sources"] = json!(projected.step);
 	}
-	let (mut history, markers) =
-		render_history(&context.history, context.reasoning_withheld_from_seq);
+	let (mut history, markers) = render_history(
+		&context.history,
+		context.reasoning_withheld_from_seq,
+		context.exposure.visible_generation(),
+	);
 	if let Some(state) = pending_step_state(context, &pinned, &markers) {
 		history.push(step_message(&state).expect("a step state event"));
 	}
@@ -546,7 +559,11 @@ pub fn summary_continuation(
 		.iter()
 		.position(|entry| entry.seq > through_seq)
 		.unwrap_or(context.history.len());
-	let (history, _) = render_history(&context.history[..end], context.reasoning_withheld_from_seq);
+	let (history, _) = render_history(
+		&context.history[..end],
+		context.reasoning_withheld_from_seq,
+		context.exposure.visible_generation(),
+	);
 	NativeContext {
 		revision: context.native_revision,
 		run_message_summary: trailing_summary(context, None),
@@ -577,7 +594,11 @@ fn pending_step_state(
 /// so it is journaled and later requests send it at the same position.
 /// Returns whether it recorded one. Only Native Runs record step states.
 pub fn record_step_state(context: &mut Context, pinned: &Value) -> bool {
-	let (_, markers) = render_history(&context.history, context.reasoning_withheld_from_seq);
+	let (_, markers) = render_history(
+		&context.history,
+		context.reasoning_withheld_from_seq,
+		context.exposure.visible_generation(),
+	);
 	let Some(state) = pending_step_state(context, pinned, &markers) else {
 		return false;
 	};
@@ -740,6 +761,7 @@ pub fn rendered_step_runs(entries: &[HistoryEntry]) -> Vec<Vec<usize>> {
 fn render_history(
 	entries: &[HistoryEntry],
 	withheld_from_seq: Option<u64>,
+	visible_generation: Option<u32>,
 ) -> (Vec<NativeMessage>, Vec<&ContextEvent>) {
 	let mut history = Vec::new();
 	let mut markers = Vec::new();
@@ -762,6 +784,7 @@ fn render_history(
 				&entries[index],
 				&mut history,
 				&mut markers,
+				visible_generation,
 				&mut pending_group,
 			);
 			index += 1;
@@ -839,6 +862,7 @@ fn render_history(
 				&entries[index],
 				&mut history,
 				&mut markers,
+				visible_generation,
 				&mut pending_group,
 			);
 		}
@@ -951,6 +975,7 @@ fn single<'a>(
 	entry: &'a HistoryEntry,
 	history: &mut Vec<NativeMessage>,
 	markers: &mut Vec<&'a ContextEvent>,
+	visible_generation: Option<u32>,
 	pending_group: &mut Option<(u64, u64)>,
 ) {
 	if is_grouped_entry(&entry.event) {
@@ -1055,6 +1080,14 @@ fn single<'a>(
 		ContextEvent::Evidence { items } => {
 			flush_group(pending_group, history);
 			history.push(evidence_message(items));
+		}
+		ContextEvent::ExposureEntry { entry } => {
+			if visible_generation == Some(entry.generation) {
+				flush_group(pending_group, history);
+				history.push(NativeMessage::Exposure {
+					entry: entry.clone(),
+				});
+			}
 		}
 		// Only reached for an Assistant event without a turn, which cannot happen.
 		ContextEvent::Assistant { .. } => {}
@@ -1284,6 +1317,13 @@ impl NativeMessage {
 				{"type": "text", "text": state.text()},
 				{"type": "text", "text": harness.text()},
 			]}),
+			// Role `user`: a `system` message may be hoisted into the Request
+			// Head by a router (ADR 0188).
+			// The marker lets the Responses encoder re-render the Entry as items;
+			// Chat strips it before sending.
+			Self::Exposure { entry } => {
+				json!({"role": "user", "content": entry.chat_text(), EXPOSURE_KEY: entry})
+			}
 		}
 	}
 }
@@ -1318,6 +1358,7 @@ pub fn check_model_turns(history: &[NativeMessage]) -> Result<()> {
 			NativeMessage::Human { .. }
 			| NativeMessage::Data { .. }
 			| NativeMessage::StepState { .. }
+			| NativeMessage::Exposure { .. }
 			| NativeMessage::ProviderActivity { .. } => index += 1,
 		}
 	}

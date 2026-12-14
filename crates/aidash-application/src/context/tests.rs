@@ -27,6 +27,8 @@ fn request_check_reserves_completion_tokens() {
 		content_parts: vec![],
 		cache_scope: None,
 		cache_breakpoints: false,
+		tool_choice_none: false,
+		in_history_exposure: false,
 		routing_run: None,
 		disable_provider_transforms: false,
 		input_format: Default::default(),

@@ -6,6 +6,7 @@ use crate::{
 };
 use rstest::rstest;
 
+mod in_history;
 mod plugin_tools;
 
 const NODE: &str = "aidash://node-a";

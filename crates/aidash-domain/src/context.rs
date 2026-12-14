@@ -577,6 +577,35 @@ pub struct RequestBudget<'a> {
 	pub estimate: crate::provider::estimate::EstimateSnapshot,
 }
 
+/// The upstream tool a binding pins when it is a provider-owned tool, one the
+/// provider runs inside the model request.
+fn provider_tool_of(
+	binding: &crate::registry::bindings::ResolvedBinding,
+) -> Option<crate::tool::provider_tools::PinnedTool> {
+	let tool = binding.definition.config["provider"]
+		.as_str()
+		.and_then(crate::tool::provider_tools::declaration)?;
+	let parameters = binding.narrow.provider_tool.as_ref()?;
+	Some(crate::tool::provider_tools::PinnedTool {
+		tool_type: tool.tool_type.into(),
+		binding: parameters.clone(),
+	})
+}
+
+/// Whether `alias` names a provider-owned tool of the snapshot. The provider
+/// enables such a tool only from the request's own provider tool list, so an
+/// in-history Run rewrites its head to load or unload one (ADR 0188).
+pub fn is_provider_owned(
+	snapshot: &crate::registry::bindings::BindingSnapshot,
+	alias: &str,
+) -> bool {
+	snapshot.bindings.iter().any(|binding| {
+		binding.excluded_reason.is_none()
+			&& binding.alias.as_deref() == Some(alias)
+			&& provider_tool_of(binding).is_some()
+	})
+}
+
 impl RequestBudget<'_> {
 	pub fn request(&self, context: &Context, pinned: &Value) -> crate::provider::ModelRequest {
 		let context_sources = &context.source_contributions;
@@ -591,15 +620,8 @@ impl RequestBudget<'_> {
 				{
 					continue;
 				}
-				if let Some(tool) = binding.definition.config["provider"]
-					.as_str()
-					.and_then(crate::tool::provider_tools::declaration)
-					&& let Some(parameters) = &binding.narrow.provider_tool
-				{
-					provider_tools.push(crate::tool::provider_tools::PinnedTool {
-						tool_type: tool.tool_type.into(),
-						binding: parameters.clone(),
-					});
+				if let Some(pinned) = provider_tool_of(binding) {
+					provider_tools.push(pinned);
 					tools.retain(|spec| Some(spec.name.as_str()) != binding.alias.as_deref());
 				}
 			}
@@ -619,6 +641,11 @@ impl RequestBudget<'_> {
 			cache_scope: Some(scope.clone()),
 			// Set per step by the harness; salted estimates count it either way.
 			cache_breakpoints: false,
+			tool_choice_none: false,
+			// An in-history head travels with the context, so every request
+			// built from it (the step's and its Summary Stage continuation)
+			// uses the same wire layout and shares its prefix (ADR 0188).
+			in_history_exposure: context.exposure.head_view().is_some(),
 			routing_run: None,
 			disable_provider_transforms: false,
 			input_format: self.input_format,
@@ -959,6 +986,13 @@ pub enum ContextEvent {
 	/// compaction removes it.
 	Evidence {
 		items: Vec<EvidenceItem>,
+	},
+	/// What a Load or Unload changed for an in-history Run (ADR 0188),
+	/// recorded where the step that made it ended. It renders only while the
+	/// Request Head it was appended to is current; the Context Journal keeps
+	/// it for good.
+	ExposureEntry {
+		entry: crate::exposure::ExposureEntry,
 	},
 }
 

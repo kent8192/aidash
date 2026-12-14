@@ -652,8 +652,20 @@ One Accepted Response together with every tool call it made and the result of ea
 _Avoid_: round trip, step (a step can contain no Model Turn)
 
 **Stable Prefix**:
-The leading bytes of a model request that stay identical across the steps of one Run: the Tenant Cache Salt, instructions, the tool definitions in the Exposure set, Run-stable context and all earlier history. Changing the Exposure set or a resident Skill body ends it at that point.
+The leading bytes of a model request that stay identical across the steps of one Run, up to the first change in the Request Head or in earlier history. They start with the Tenant Cache Salt and include the instructions, the tool definitions of the Request Head, Run-stable context and all earlier history. On a route that rebuilds its head, a Load, an Unload or a resident Skill body change ends it; on a route that appends Exposure Entries, only a Head Rebase or compaction does.
 _Avoid_: system prompt (it is only part of the Stable Prefix), cached prompt
+
+**Request Head**:
+Everything a model request carries before its first conversation item: the Tenant Cache Salt, the instructions with the capability index, and the tool definitions. A Run that appends Exposure Entries keeps its Request Head fixed between Head Rebases and compactions.
+_Avoid_: system prompt, preamble
+
+**Exposure Entry**:
+An item appended to a Run's history where a Load or Unload takes effect, right after the tool outputs of the step that made it. It carries the definitions of newly loaded tools, newly loaded Skill bodies and notices of unavailable or available-again capabilities. It stays in the Context Journal; a Head Rebase or compaction drops it from the Context Projection.
+_Avoid_: tool update message, exposure event
+
+**Head Rebase**:
+Rewriting a Run's Request Head from its current Exposure set, without summarizing, when a Load would exceed a budget that counts everything the model still sees. Earlier Exposure Entries leave the Context Projection and the Load then proceeds, at the cost of one cache miss.
+_Avoid_: re-prime, cache reset
 
 **Cache Scope**:
 The set of requests that may share a provider's cached prefix. It is never wider than one Tenant.
@@ -762,7 +774,7 @@ A Run's model bringing a Discoverable capability into the Exposure set of its la
 _Avoid_: Activate, enable, install
 
 **Unload**:
-A Run's model removing a loaded capability or Skill body from the Exposure set of its later requests. Mandatory exposure cannot be unloaded.
+A Run's model removing a loaded capability or Skill body from the Exposure set of its later requests: calls to it are refused before dispatch. Where Exposure Entries carry changes, the definition stays visible until the next Request Head rewrite and frees no budget before then. Mandatory exposure cannot be unloaded.
 _Avoid_: Deactivate, disable, evict
 
 **Mandatory exposure**:
