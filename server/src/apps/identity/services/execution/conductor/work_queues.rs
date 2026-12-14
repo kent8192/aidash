@@ -1346,6 +1346,16 @@ async fn dispatch_queue_batch_at(
 		.find(|lb| lb.queue == queue_name)
 		.ok_or(Error::Forbidden)?
 		.clone();
+	cancel_items_failing_evidence(
+		access,
+		f,
+		state,
+		queue_name,
+		&balancing,
+		budget_refused,
+		now,
+	)
+	.await?;
 	let items_to_spawn: Vec<SpawnItem> = {
 		let queue_rt = state
 			.runtime
@@ -1436,9 +1446,6 @@ async fn dispatch_queue_batch_at(
 			}
 			continue;
 		}
-		balancing
-			.validate_item_evidence(&state.document, &spec)
-			.map_err(Error::Invalid)?;
 		let primary_entry = entries.iter().next().cloned().unwrap_or_default();
 		let item_instruction = item_task_instruction(
 			queue_name,
@@ -1601,6 +1608,103 @@ struct SpawnItem {
 	source_task: Option<Uuid>,
 	existing_item_task: Option<Uuid>,
 	criteria: String,
+}
+
+/// A revision reaches items that have not started (ADR 0211), so it can add an
+/// evidence requirement an enqueued item cannot meet. Cancel only those items, with
+/// the reason, and let the rest of the batch start. `Taken` replays the admission
+/// order from the journal, so they leave the queue before the batch is chosen.
+async fn cancel_items_failing_evidence(
+	access: &mut Access,
+	f: &Federation,
+	state: &mut Saved,
+	queue_name: &str,
+	balancing: &aidash_domain::topology::LoadBalancing,
+	budget_refused: bool,
+	now: DateTime<Utc>,
+) -> Result<()> {
+	let mut attempted = BTreeSet::new();
+	loop {
+		let invalid: Vec<(String, BTreeSet<String>, String)> = {
+			let Some(queue_rt) = state.runtime.queues.get(queue_name) else {
+				return Ok(());
+			};
+			let mut proposed = queue_rt.state.clone();
+			let ids = proposed.next_dispatch_batch(DispatchAdmission {
+				budget_refused,
+				capacity_waiting: queue_rt.capacity_waiting,
+				now,
+			});
+			ids.into_iter()
+				.filter(|id| {
+					// A resumed attempt keeps the document it started under.
+					!queue_rt.executions.get(id).is_some_and(|exec| {
+						matches!(
+							exec.phase,
+							ItemPhase::WaitingForRecovery | ItemPhase::WaitingForCorrection
+						)
+					})
+				})
+				.filter_map(|id| {
+					let rec = proposed.items.get(&id)?;
+					let error = balancing
+						.validate_item_evidence(&state.document, &rec.spec)
+						.err()?;
+					let entries = if rec.entries.is_empty() {
+						[rec.entry.clone()].into_iter().collect()
+					} else {
+						rec.entries.clone()
+					};
+					Some((id, entries, error))
+				})
+				.collect()
+		};
+		if invalid.is_empty() {
+			return Ok(());
+		}
+		for (item_id, entries, error) in invalid {
+			if !attempted.insert(item_id.clone()) {
+				// Cancellation left the item runnable; refuse as before rather than loop.
+				return Err(Error::Invalid(error));
+			}
+			let reason = format!("The current Topology rejects this item's evidence: {error}");
+			let revision = state.revision;
+			if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
+				let exec = queue_rt
+					.executions
+					.entry(item_id.clone())
+					.or_insert_with(|| ItemExecution::new(item_id.clone(), revision, entries));
+				// A record left by an earlier attempt would make the cancel a no-op.
+				if exec.phase.is_terminal() {
+					exec.phase = ItemPhase::Pending;
+				}
+			}
+			cancel_item_in_tx(
+				&f.store,
+				access.tx.native_mut(),
+				state,
+				Uuid::nil(),
+				queue_name,
+				&item_id,
+				&reason,
+			)
+			.await?;
+			if let Some(conductor) = state.runtime.conductor {
+				notify_run_caused(
+					&f.store,
+					access.tx.native_mut(),
+					conductor,
+					&format!("Work Queue {queue_name:?} item {item_id:?} was cancelled. {reason}"),
+					format!(
+						"{}wq-item-evidence:{queue_name}:{item_id}",
+						aidash_domain::run_input::TEAM_NOTICE_PREFIX
+					),
+					state.cause(),
+				)
+				.await?;
+			}
+		}
+	}
 }
 
 pub(crate) fn deliver_pending_item_work<'a>(

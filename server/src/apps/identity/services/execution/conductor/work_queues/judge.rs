@@ -1074,6 +1074,22 @@ async fn apply_judgment_and_dispatch(
 				decision
 			};
 			let was_held = candidate.exec.phase == ItemPhase::JudgmentHold;
+			// The slot check for a held item ran under an earlier lock. A sibling may
+			// have taken the freed slot during inference; resuming would be refused as
+			// StaleHolder. Discard the verdict and recheck once a slot frees.
+			let decision = if was_held
+				&& matches!(decision, Decision::Verdict(_))
+				&& state
+					.runtime
+					.queues
+					.get(&candidate.queue_name)
+					.is_some_and(|q| {
+						q.state.running_count() >= q.state.scaler.effective_limit() as usize
+					}) {
+				&Decision::Changed
+			} else {
+				decision
+			};
 			let park = matches!(decision, Decision::Hold(_));
 			if state.stream.is_some() && !matches!(decision, Decision::Changed) && park != was_held
 			{
