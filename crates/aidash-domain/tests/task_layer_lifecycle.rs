@@ -1,0 +1,766 @@
+//! Model test of the Task Layer lifecycle (#1731).
+//!
+//! The reference side only decides which events may happen next: how the
+//! Task progresses and how many faults are left. The system under test runs
+//! the production reducer (`lifecycle::next`) against a small simulated world
+//! (Kubernetes, one node at a time, a blob store and a stateless Runner) that
+//! carries out the reducer's commands and reports back, in any order.
+//!
+//! Properties:
+//! 1. an ended Task eventually returns its storage reservation;
+//! 2. generations only increase, and at most one unfenced Pod runs;
+//! 3. a volume is never deleted while it holds changes no saved copy has,
+//!    unless a person discarded it;
+//! 4. a Runner restart at any moment loses nothing: unless the volume
+//!    vanished or a person discarded the Layer, the last write the server
+//!    allowed is what the Layer keeps;
+//! 5. every state that is not final has a way out (the drain terminates).
+use aidash_domain::scratch::lifecycle::{
+	self, Command, Event, Layer, LayerState, Observation, ObservationKind, PodEndReason, Slot,
+};
+use chrono::{DateTime, Duration, Utc};
+use proptest::prelude::*;
+use proptest::test_runner::Config;
+use proptest_state_machine::{ReferenceStateMachine, StateMachineTest, prop_state_machine};
+use std::{
+	collections::{BTreeMap, VecDeque},
+	num::NonZeroU64,
+};
+use uuid::Uuid;
+
+const LAYER: Uuid = Uuid::from_u128(0x1a);
+const FIRST_TASK: Uuid = Uuid::from_u128(0x7a);
+const POD: Uuid = Uuid::from_u128(0x90);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TaskPhase {
+	Running,
+	Waiting,
+	Ended,
+}
+
+#[derive(Clone, Debug)]
+struct Plan {
+	task: TaskPhase,
+	hand_overs: u8,
+	node_losses: u8,
+	vanishes: u8,
+	thread_deleted: bool,
+}
+
+#[derive(Clone, Debug)]
+enum Transition {
+	Place,
+	Wait,
+	End { stop_after: i64 },
+	HandOver,
+	StintEnd,
+	Write,
+	Deliver(usize),
+	Advance(i64),
+	RunnerRestart,
+	LosePod { reported: bool },
+	LoseNode,
+	VanishVolume,
+	FailSnapshot { counted: bool },
+	GrowthWanted { fits: bool },
+	RefuseGrowth,
+	Sample { urgent: bool, recovered: bool },
+	Discard,
+	SaveAgain,
+	DeleteThread,
+}
+
+struct Plans;
+
+impl ReferenceStateMachine for Plans {
+	type State = Plan;
+	type Transition = Transition;
+
+	fn init_state() -> BoxedStrategy<Plan> {
+		Just(Plan {
+			task: TaskPhase::Running,
+			hand_overs: 1,
+			node_losses: 1,
+			vanishes: 1,
+			thread_deleted: false,
+		})
+		.boxed()
+	}
+
+	fn transitions(plan: &Plan) -> BoxedStrategy<Transition> {
+		let mut choices: Vec<(u32, BoxedStrategy<Transition>)> = vec![
+			(12, (0usize..8).prop_map(Transition::Deliver).boxed()),
+			(5, (1i64..120).prop_map(Transition::Advance).boxed()),
+			(2, Just(Transition::RunnerRestart).boxed()),
+			(
+				2,
+				any::<bool>()
+					.prop_map(|reported| Transition::LosePod { reported })
+					.boxed(),
+			),
+			(
+				2,
+				any::<bool>()
+					.prop_map(|counted| Transition::FailSnapshot { counted })
+					.boxed(),
+			),
+			(3, Just(Transition::Write).boxed()),
+			(
+				1,
+				any::<bool>()
+					.prop_map(|fits| Transition::GrowthWanted { fits })
+					.boxed(),
+			),
+			(1, Just(Transition::RefuseGrowth).boxed()),
+			(
+				1,
+				(any::<bool>(), any::<bool>())
+					.prop_map(|(urgent, recovered)| Transition::Sample { urgent, recovered })
+					.boxed(),
+			),
+			(1, Just(Transition::Discard).boxed()),
+			(1, Just(Transition::SaveAgain).boxed()),
+		];
+		if !plan.thread_deleted {
+			match plan.task {
+				TaskPhase::Running => {
+					choices.push((3, Just(Transition::Place).boxed()));
+					choices.push((2, Just(Transition::Wait).boxed()));
+					choices.push((2, Just(Transition::StintEnd).boxed()));
+					choices.push((
+						2,
+						(0i64..90)
+							.prop_map(|stop_after| Transition::End { stop_after })
+							.boxed(),
+					));
+				}
+				TaskPhase::Waiting => {
+					choices.push((3, Just(Transition::Place).boxed()));
+					choices.push((
+						1,
+						(0i64..90)
+							.prop_map(|stop_after| Transition::End { stop_after })
+							.boxed(),
+					));
+				}
+				TaskPhase::Ended => {}
+			}
+			if plan.hand_overs > 0 {
+				choices.push((1, Just(Transition::HandOver).boxed()));
+			}
+			choices.push((1, Just(Transition::DeleteThread).boxed()));
+		}
+		if plan.node_losses > 0 {
+			choices.push((1, Just(Transition::LoseNode).boxed()));
+		}
+		if plan.vanishes > 0 {
+			choices.push((1, Just(Transition::VanishVolume).boxed()));
+		}
+		prop::strategy::Union::new_weighted(choices).boxed()
+	}
+
+	fn preconditions(plan: &Plan, transition: &Transition) -> bool {
+		match transition {
+			Transition::Place => !plan.thread_deleted && plan.task != TaskPhase::Ended,
+			Transition::Wait | Transition::StintEnd => {
+				!plan.thread_deleted && plan.task == TaskPhase::Running
+			}
+			Transition::End { .. } => !plan.thread_deleted && plan.task != TaskPhase::Ended,
+			Transition::HandOver => !plan.thread_deleted && plan.hand_overs > 0,
+			Transition::DeleteThread => !plan.thread_deleted,
+			Transition::LoseNode => plan.node_losses > 0,
+			Transition::VanishVolume => plan.vanishes > 0,
+			_ => true,
+		}
+	}
+
+	fn apply(mut plan: Plan, transition: &Transition) -> Plan {
+		match transition {
+			Transition::Place => plan.task = TaskPhase::Running,
+			Transition::Wait => plan.task = TaskPhase::Waiting,
+			Transition::End { .. } => plan.task = TaskPhase::Ended,
+			Transition::HandOver => {
+				plan.hand_overs -= 1;
+				plan.task = TaskPhase::Running;
+			}
+			Transition::DeleteThread => {
+				plan.thread_deleted = true;
+				plan.task = TaskPhase::Ended;
+			}
+			Transition::LoseNode => plan.node_losses -= 1,
+			Transition::VanishVolume => plan.vanishes -= 1,
+			_ => {}
+		}
+		plan
+	}
+}
+
+/// A Kubernetes Pod in the simulated world.
+#[derive(Clone, Debug)]
+struct WorldPod {
+	generation: NonZeroU64,
+	uid: String,
+	node: u32,
+	alive: bool,
+}
+
+/// What reaches the server later. `Observe` comes from the Runner's watch
+/// and dies with a restarted Runner; `Server` is the answer to a server call,
+/// which the server's outbox repeats until it gets one.
+#[derive(Clone, Debug)]
+enum Reaction {
+	/// Kubernetes ends a Pod some time after it was asked to; a restarted
+	/// Runner does not undo that.
+	Kill {
+		generation: NonZeroU64,
+		reason: PodEndReason,
+	},
+	Observe(Observation),
+	Server(Event),
+}
+
+/// The simulated world plus the server state, run with the production reducer.
+#[derive(Clone, Debug)]
+struct Harness {
+	slot: Slot,
+	now: DateTime<Utc>,
+	pods: Vec<WorldPod>,
+	/// The volume's claim and content version.
+	volume: Option<(String, u32)>,
+	/// Digest -> content version.
+	blob: BTreeMap<String, u32>,
+	queue: VecDeque<Reaction>,
+	node: u32,
+	serial: u32,
+	content: u32,
+	reservation: i64,
+	fail_next: Option<bool>,
+	want_place: bool,
+	tasks: u128,
+	max_pod_generation: u64,
+	max_task_generation: u64,
+	/// The Task each Pod generation served; a fence serves one Task.
+	served: BTreeMap<NonZeroU64, Uuid>,
+	/// The content of the last write a Stint made; 0 is the Space Base.
+	written: u32,
+	/// The volume vanished, so property 4 does not apply.
+	lossy: bool,
+}
+
+impl Harness {
+	fn new() -> Self {
+		Self {
+			slot: Slot::new(Layer::new(LAYER, FIRST_TASK)),
+			now: DateTime::UNIX_EPOCH,
+			pods: Vec::new(),
+			volume: None,
+			blob: BTreeMap::new(),
+			queue: VecDeque::new(),
+			node: 0,
+			serial: 0,
+			content: 0,
+			reservation: 1,
+			fail_next: None,
+			want_place: false,
+			tasks: FIRST_TASK.as_u128(),
+			max_pod_generation: 0,
+			max_task_generation: 0,
+			served: BTreeMap::new(),
+			written: 0,
+			lossy: false,
+		}
+	}
+
+	fn observation(&self, generation: Option<NonZeroU64>, kind: ObservationKind) -> Reaction {
+		Reaction::Observe(Observation {
+			pod_generation: generation,
+			task_generation: Some(self.slot.layer.task_generation),
+			observed_at: self.now,
+			kind,
+		})
+	}
+
+	/// The answer to a command the server's outbox carries out.
+	fn answer(&self, kind: ObservationKind) -> Reaction {
+		match self.observation(None, kind) {
+			Reaction::Observe(observation) => Reaction::Server(Event::Observed(observation)),
+			server => server,
+		}
+	}
+
+	/// Apply one server event. A refused placement is retried later, as the
+	/// server's placement loop does; other refusals are dropped.
+	fn server(&mut self, event: Event) {
+		let had_volume = self.slot.layer.has_volume;
+		match lifecycle::next(&self.slot, &event, self.now) {
+			Ok(step) => {
+				self.slot = step.slot;
+				if !had_volume && self.slot.layer.has_volume {
+					self.reservation += 1;
+				}
+				for command in step.commands {
+					self.execute(command);
+				}
+			}
+			Err(_) if matches!(event, Event::Place { .. }) => self.want_place = true,
+			Err(_) => {}
+		}
+		if self.want_place && !matches!(event, Event::Place { .. }) {
+			let ready = !self.slot.layer.task_ended
+				&& matches!(
+					self.slot.layer.state,
+					LayerState::Active | LayerState::Stowed
+				);
+			if ready {
+				self.want_place = false;
+				self.server(Event::Place { pod_id: POD });
+			}
+		}
+		self.check();
+	}
+
+	fn execute(&mut self, command: Command) {
+		match command {
+			Command::EnsurePod {
+				claim_uid: Some(claim),
+				..
+			} if self.volume.as_ref().is_none_or(|(have, _)| *have != claim) => {
+				// The Runner refuses rather than mount a blank volume.
+				let reaction = self.answer(ObservationKind::VolumeGone {
+					claim_uid: Some(claim),
+				});
+				self.queue.push_back(reaction);
+			}
+			Command::EnsurePod {
+				pod_generation,
+				restore,
+				fresh,
+				..
+			} => {
+				self.serial += 1;
+				let uid = format!("u{}", self.serial);
+				self.pods.push(WorldPod {
+					generation: pod_generation,
+					uid: uid.clone(),
+					node: self.node,
+					alive: true,
+				});
+				if self.volume.is_none() {
+					let content = match (&restore, fresh) {
+						(Some(digest), _) => self.blob[digest],
+						(None, _) => 0,
+					};
+					self.volume = Some((format!("c{}", self.serial), content));
+				}
+				let claim = self.volume.as_ref().map(|(claim, _)| claim.clone());
+				let reaction = self.observation(
+					Some(pod_generation),
+					ObservationKind::PodStarted {
+						uid,
+						node: format!("n{}", self.node),
+						ready: true,
+						claim_uid: claim,
+					},
+				);
+				self.queue.push_back(reaction);
+			}
+			Command::StopPod { pod_generation } | Command::DeletePod { pod_generation } => {
+				let reason = if matches!(command, Command::StopPod { .. }) {
+					PodEndReason::Stopped
+				} else {
+					PodEndReason::Lost
+				};
+				let alive = self
+					.pods
+					.iter()
+					.any(|pod| pod.generation == pod_generation && pod.alive);
+				let reaction = if alive {
+					Reaction::Kill {
+						generation: pod_generation,
+						reason,
+					}
+				} else {
+					// Nothing runs under that generation: the call itself
+					// answers that it is gone.
+					Reaction::Server(Event::Observed(Observation {
+						pod_generation: Some(pod_generation),
+						task_generation: Some(self.slot.layer.task_generation),
+						observed_at: self.now,
+						kind: ObservationKind::PodGone {
+							uid: String::new(),
+							reason,
+						},
+					}))
+				};
+				self.queue.push_back(reaction);
+			}
+			Command::TakeSnapshot { checkpoint, .. } => match (&self.volume, self.fail_next.take())
+			{
+				(None, _) => {
+					// The Runner answers `layer_gone`; the server names the
+					// claim it knows.
+					let claim_uid = self.slot.layer.claim_uid.clone();
+					let reaction = self.answer(ObservationKind::VolumeGone { claim_uid });
+					self.queue.push_back(reaction);
+				}
+				(Some(_), Some(counted)) => {
+					self.queue.push_back(Reaction::Server(Event::SaveFailed {
+						checkpoint,
+						counted,
+					}))
+				}
+				(Some((_, content)), None) => {
+					let digest = format!("v{content}");
+					self.blob.insert(digest.clone(), *content);
+					let reaction = self.answer(ObservationKind::SnapshotUploaded {
+						checkpoint,
+						digest,
+						bytes: 1,
+					});
+					self.queue.push_back(reaction);
+				}
+			},
+			Command::VerifyCopy { checkpoint, digest } => {
+				let present = self.blob.contains_key(&digest);
+				self.queue.push_back(Reaction::Server(Event::CopyChecked {
+					checkpoint,
+					present,
+				}));
+			}
+			Command::DeleteVolume { claim_uid } => {
+				// Deleting by Layer label is idempotent: a volume that is not
+				// there is gone. The answer names the claim the server asked about.
+				if let Some((_, content)) = self.volume.take() {
+					// Property 3. Content 0 is the Space Base: nothing to lose.
+					assert!(
+						content == 0
+							|| self.slot.layer.discarded
+							|| self.blob.values().any(|v| *v == content),
+						"deleted a volume at content {content} with copies {:?}",
+						self.blob
+					);
+				}
+				let reaction = self.answer(ObservationKind::VolumeGone { claim_uid });
+				self.queue.push_back(reaction);
+			}
+			Command::ExpandVolume { target } => {
+				let reaction = self.answer(ObservationKind::VolumeResized { bytes: target });
+				self.queue.push_back(reaction);
+			}
+			Command::ReturnReservation => self.reservation -= 1,
+			Command::ForgetPod
+			| Command::WithdrawGrowth
+			| Command::NoticeFreshStart
+			| Command::Warn { .. }
+			| Command::ForgetLayer => {}
+		}
+	}
+
+	/// What a freshly started Runner reports from its full listing.
+	fn listing(&mut self) {
+		let mut reactions = Vec::new();
+		for pod in &self.pods {
+			let kind = if pod.alive {
+				ObservationKind::PodStarted {
+					uid: pod.uid.clone(),
+					node: format!("n{}", pod.node),
+					ready: true,
+					claim_uid: self.volume.as_ref().map(|(claim, _)| claim.clone()),
+				}
+			} else {
+				ObservationKind::PodGone {
+					uid: pod.uid.clone(),
+					reason: PodEndReason::Lost,
+				}
+			};
+			reactions.push(self.observation(Some(pod.generation), kind));
+		}
+		// The server diffs the listed claims against the one it knows; a
+		// claim it never saw cannot be missing yet.
+		let listed = self.volume.as_ref().map(|(claim, _)| claim.as_str());
+		if let Some(known) = self.slot.layer.claim_uid.clone()
+			&& listed != Some(known.as_str())
+		{
+			reactions.push(self.observation(
+				None,
+				ObservationKind::VolumeGone {
+					claim_uid: Some(known),
+				},
+			));
+		}
+		self.queue.extend(reactions);
+	}
+
+	fn deliver(&mut self, index: usize) {
+		if self.queue.is_empty() {
+			return;
+		}
+		let index = index % self.queue.len();
+		let reaction = self.queue.remove(index).expect("in range");
+		match reaction {
+			Reaction::Kill { generation, reason } => {
+				let alive = self
+					.pods
+					.iter_mut()
+					.find(|pod| pod.generation == generation && pod.alive);
+				if let Some(pod) = alive {
+					pod.alive = false;
+					let uid = pod.uid.clone();
+					let reaction = self
+						.observation(Some(generation), ObservationKind::PodGone { uid, reason });
+					self.queue.push_back(reaction);
+				}
+			}
+			Reaction::Observe(observation) => self.server(Event::Observed(observation)),
+			Reaction::Server(event) => self.server(event),
+		}
+	}
+
+	fn advance(&mut self, seconds: i64) {
+		self.now += Duration::seconds(seconds);
+		self.server(Event::Tick);
+	}
+
+	/// Properties 2 and the reservation balance, after every step.
+	fn check(&mut self) {
+		if let Some(pod) = &self.slot.pod {
+			let generation = pod.generation.get();
+			assert!(
+				generation >= self.max_pod_generation,
+				"Pod generation went back"
+			);
+			self.max_pod_generation = generation;
+			let unfenced = self
+				.pods
+				.iter()
+				.filter(|p| p.alive && p.generation == pod.generation)
+				.count();
+			assert!(unfenced <= 1, "{unfenced} unfenced Pods run");
+			if pod.state.live()
+				&& let Some(task) = pod.task_id
+			{
+				let first = *self.served.entry(pod.generation).or_insert(task);
+				assert_eq!(
+					first, task,
+					"generation {} served two Tasks",
+					pod.generation
+				);
+			}
+		}
+		// A quiet slot may copy and delete its volume: no sandbox may write.
+		if self.slot.pod.as_ref().is_none_or(lifecycle::Pod::quiet) {
+			let running: Vec<_> = self.pods.iter().filter(|pod| pod.alive).collect();
+			assert!(running.is_empty(), "quiet while {running:?} run");
+		}
+		let generation = self.slot.layer.task_generation.get();
+		assert!(
+			generation >= self.max_task_generation,
+			"Task generation went back"
+		);
+		self.max_task_generation = generation;
+		assert_eq!(
+			self.reservation,
+			i64::from(self.slot.layer.has_volume),
+			"the reservation must follow the volume"
+		);
+	}
+
+	fn step(&mut self, transition: &Transition) {
+		match transition {
+			Transition::Place => self.server(Event::Place { pod_id: POD }),
+			Transition::Wait => self.server(Event::Wait),
+			Transition::End { stop_after } => self.server(Event::TaskEnded {
+				stop_at: self.now + Duration::seconds(*stop_after),
+			}),
+			Transition::HandOver => {
+				self.tasks += 1;
+				self.server(Event::HandedOver {
+					task_id: Uuid::from_u128(self.tasks),
+				});
+			}
+			Transition::StintEnd => {
+				self.serial += 1;
+				self.server(Event::StintEnded {
+					stint_id: Uuid::from_u128(u128::from(self.serial)),
+				});
+			}
+			Transition::Write => {
+				// Only a Stint writes, and Stints run in a Pod the server
+				// saw start.
+				let writer = self.slot.pod.as_ref().is_some_and(|known| {
+					known.state == lifecycle::PodState::Running
+						&& self
+							.pods
+							.iter()
+							.any(|pod| pod.alive && pod.generation == known.generation)
+				});
+				if writer && let Some((_, content)) = &mut self.volume {
+					self.content += 1;
+					*content = 1000 + self.content;
+					self.written = *content;
+				}
+			}
+			Transition::Deliver(index) => self.deliver(*index),
+			Transition::Advance(seconds) => self.advance(*seconds),
+			Transition::RunnerRestart => {
+				// Watch reports in flight are lost; the new Runner lists the
+				// world. Answers to server calls are repeated by the outbox.
+				self.queue.retain(|r| !matches!(r, Reaction::Observe(_)));
+				self.listing();
+			}
+			Transition::LosePod { reported } => {
+				if let Some(pod) = self.pods.iter_mut().rev().find(|pod| pod.alive) {
+					pod.alive = false;
+					let (generation, uid) = (pod.generation, pod.uid.clone());
+					if *reported {
+						let reaction = self.observation(
+							Some(generation),
+							ObservationKind::PodGone {
+								uid,
+								reason: PodEndReason::Oom,
+							},
+						);
+						self.queue.push_back(reaction);
+					}
+				}
+			}
+			Transition::LoseNode => {
+				let node = self.node;
+				for pod in &mut self.pods {
+					if pod.node == node {
+						pod.alive = false;
+					}
+				}
+				self.node += 1;
+				let reaction = self.observation(
+					None,
+					ObservationKind::NodeGone {
+						node: format!("n{node}"),
+					},
+				);
+				self.queue.push_back(reaction);
+			}
+			Transition::VanishVolume => {
+				if let Some((claim, _)) = self.volume.take() {
+					self.lossy = true;
+					let reaction = self.observation(
+						None,
+						ObservationKind::VolumeGone {
+							claim_uid: Some(claim),
+						},
+					);
+					self.queue.push_back(reaction);
+				}
+			}
+			Transition::FailSnapshot { counted } => self.fail_next = Some(*counted),
+			Transition::GrowthWanted { fits } => self.server(Event::GrowthWanted {
+				target: 2,
+				fits: *fits,
+			}),
+			Transition::RefuseGrowth => self.server(Event::GrowthRefused),
+			Transition::Sample { urgent, recovered } => self.server(Event::Sample {
+				urgent: *urgent,
+				recovered: *recovered,
+			}),
+			Transition::Discard => self.server(Event::Discard),
+			Transition::SaveAgain => self.server(Event::SaveAgain),
+			Transition::DeleteThread => self.server(Event::ThreadDeleted),
+		}
+	}
+
+	/// Faults stop, the Task ends, a person retries an Unsaved Layer, and the
+	/// world answers everything. Properties 1 and 5: this settles.
+	fn drain(&mut self) {
+		self.fail_next = None;
+		self.want_place = false;
+		if !self.slot.layer.task_ended {
+			self.server(Event::TaskEnded { stop_at: self.now });
+		}
+		for round in 0..2_000 {
+			if self.slot.layer.state == LayerState::Unsaved {
+				self.server(Event::SaveAgain);
+			}
+			if self.queue.is_empty() {
+				if self.settled() {
+					return;
+				}
+				// The Runner's periodic full listing recovers lost reports.
+				if round % 5 == 4 {
+					self.listing();
+				}
+				self.advance(61);
+			} else {
+				self.deliver(0);
+			}
+		}
+		panic!("did not settle: {:#?}", self.slot);
+	}
+
+	fn settled(&self) -> bool {
+		self.slot.layer.state == LayerState::Released
+			&& self.volume.is_none()
+			&& !self.pods.iter().any(|pod| pod.alive)
+			&& self.slot.pod.as_ref().is_none_or(lifecycle::Pod::quiet)
+	}
+}
+
+impl StateMachineTest for Harness {
+	type SystemUnderTest = Self;
+	type Reference = Plans;
+
+	fn init_test(_: &Plan) -> Self {
+		Self::new()
+	}
+
+	fn apply(mut harness: Self, _: &Plan, transition: Transition) -> Self {
+		harness.step(&transition);
+		harness
+	}
+
+	fn teardown(mut harness: Self, _: Plan) {
+		harness.drain();
+		assert_eq!(harness.reservation, 0, "property 1");
+		let layer = &harness.slot.layer;
+		if harness.lossy || layer.discarded {
+			return;
+		}
+		let kept = harness
+			.slot
+			.newest_saved()
+			.and_then(|copy| copy.digest.as_ref())
+			.map_or(0, |digest| harness.blob[digest]);
+		assert_eq!(
+			(layer.outcome, kept),
+			(
+				Some(
+					if harness.written == 0 && kept == 0 && harness.slot.newest_saved().is_none() {
+						lifecycle::Outcome::Missing
+					} else {
+						lifecycle::Outcome::Saved
+					}
+				),
+				harness.written
+			),
+			"property 4"
+		);
+	}
+}
+
+fn cases() -> u32 {
+	std::env::var("PROPTEST_CASES")
+		.ok()
+		.and_then(|value| value.parse().ok())
+		.unwrap_or(2_000)
+}
+
+prop_state_machine! {
+	#![proptest_config(Config {
+		cases: cases(),
+		max_shrink_iters: 4_096,
+		..Config::default()
+	})]
+
+	#[test]
+	fn task_layer_lifecycle(sequential 1..60 => Harness);
+}

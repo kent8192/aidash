@@ -354,8 +354,8 @@ impl WaitGraph {
 					found = Some((start, edge));
 					break;
 				}
-				if !parent.contains_key(&v) {
-					parent.insert(v, (start, edge));
+				if let std::collections::btree_map::Entry::Vacant(slot) = parent.entry(v) {
+					slot.insert((start, edge));
 					todo.push_back(v);
 				}
 			}
@@ -370,8 +370,8 @@ impl WaitGraph {
 						found = Some((u, edge));
 						break;
 					}
-					if !parent.contains_key(&v) {
-						parent.insert(v, (u, edge));
+					if let std::collections::btree_map::Entry::Vacant(slot) = parent.entry(v) {
+						slot.insert((u, edge));
 						todo.push_back(v);
 					}
 				}

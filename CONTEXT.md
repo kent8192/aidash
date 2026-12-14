@@ -1496,6 +1496,18 @@ _Avoid_: Fold, Space Base
 A volume that no Pod is using and whose storage claim is confirmed absent after the Task ends. The Task Layer can still have saved checkpoints.
 _Avoid_: lost checkpoint (a capture that can be retried), discarded layer (a person's decision)
 
+**Runner observation** (#1731, ADR 0195, ADR 0217):
+Something the Runner saw happen to an Execution Pod, a Task Layer volume or a Cluster Node and reported, such as a Pod that started, a volume that is gone or a copy that finished uploading. It says what happened, never what state follows; the server decides that. A report about an earlier incarnation is dropped.
+_Avoid_: Runner fact (a fact is Built-in Memory), Runner state, status update
+
+**Stow** (#1731):
+To free a Task Layer's volume while its Task waits, after saving a copy of it. The Task continues from that copy when it runs again.
+_Avoid_: Release (final, after the Task ends), offload, reclaim
+
+**Release** (#1731):
+To free a Task Layer's volume for good after its Task ended, once a copy is saved or a person discarded the changes. The saved copy stays until a Thread participant clears it or the Thread is deleted.
+_Avoid_: Stow (while the Task waits), prune, delete (the copy stays)
+
 **Space Base** (#1240):
 The content of a Scratch Space that every Task in it sees, read-only: what completed Tasks Folded there, on top of the Space's image. A Task sees the version that was current when it started, and takes in newer changes it did not touch itself at the start of each Stint.
 _Avoid_: shared directory, base image (the image alone), snapshot (fine in prose)

@@ -361,7 +361,7 @@ impl State {
 				if !notices
 					.iter()
 					.filter_map(|n| n.recipient.as_deref())
-					.all(|id| active(id))
+					.all(active)
 				{
 					return Err(Refusal::Stopped);
 				}

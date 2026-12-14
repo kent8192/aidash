@@ -1,0 +1,898 @@
+//! The state machines of a Task's execution storage (#1731).
+//!
+//! The server's database is the only source of truth for these states, and
+//! [`next`] is the only function that changes them. It takes the whole
+//! [`Slot`] of one Task Layer (its Pod, checkpoints and storage growth) and
+//! one [`Event`], and returns the new slot plus the [`Command`]s the server
+//! must carry out. The Runner reports [`Observation`]s and decides nothing.
+//!
+//! Four machines live in a slot. Their relations are guards in this file:
+//! - a volume may go only after a copy taken once no sandbox can write
+//!   (`Pod::quiet`) is saved, or after a person discarded the Layer;
+//! - a Task that ends stops its Pod at its stop time;
+//! - growth is withdrawn when the Layer leaves `Active`;
+//! - the reservation follows the volume and is returned when it is gone.
+pub mod layer;
+pub mod observation;
+pub mod pod;
+
+pub use layer::{
+	Checkpoint, CheckpointState, Layer, LayerState, Outcome, Purpose, SAVE_ATTEMPTS, Storage,
+	StorageState,
+};
+pub use observation::{CheckpointKey, Observation, ObservationKind, PodEndReason};
+pub use pod::{Incarnation, Pod, PodState};
+
+use chrono::{DateTime, Duration, Utc};
+use serde::{Deserialize, Serialize};
+use std::num::NonZeroU64;
+use uuid::Uuid;
+
+/// A state that waits for an outside report this long is reported once per
+/// Layer (#1731 R2-Q4).
+pub const WAIT_WARNING: Duration = Duration::minutes(10);
+
+/// One Task Layer with everything whose state depends on it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Slot {
+	pub layer: Layer,
+	pub pod: Option<Pod>,
+	/// In capture order; the last one for a Task generation is its newest.
+	pub checkpoints: Vec<Checkpoint>,
+	pub storage: Storage,
+	/// The phase the slot entered last and when; warnings count from here.
+	pub phase: Option<(Phase, DateTime<Utc>)>,
+	pub warned: bool,
+}
+
+/// The states that decide whether a slot is waiting for an outside report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Phase {
+	pub layer: LayerState,
+	pub pod: Option<PodState>,
+	pub retiring: bool,
+	pub storage: StorageState,
+}
+
+impl Phase {
+	fn waits(self) -> bool {
+		matches!(
+			self.layer,
+			LayerState::Saving | LayerState::Recovering | LayerState::Releasing
+		) || matches!(self.pod, Some(PodState::Provisioning | PodState::Draining))
+			|| self.retiring
+			|| self.storage == StorageState::Growing
+	}
+}
+
+/// Something the server decided or learned.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Event {
+	/// The Task needs its Pod. `pod_id` names the row to create if none exists.
+	Place {
+		pod_id: Uuid,
+	},
+	/// The Task waits; Stow the Layer to free its storage.
+	Wait,
+	/// The Task ended. Its Pod stops at `stop_at` (ADR 0181).
+	TaskEnded {
+		stop_at: DateTime<Utc>,
+	},
+	/// A Participant replaced under the same id continues in this Layer
+	/// (ADR 0194).
+	HandedOver {
+		task_id: Uuid,
+	},
+	/// A Stint ended; capture its checkpoint.
+	StintEnded {
+		stint_id: Uuid,
+	},
+	/// A snapshot request failed. `counted` is false when the Runner was
+	/// unreachable.
+	SaveFailed {
+		checkpoint: CheckpointKey,
+		counted: bool,
+	},
+	/// The blob store answered whether a recorded copy is there.
+	CopyChecked {
+		checkpoint: CheckpointKey,
+		present: bool,
+	},
+	/// A person asks an Unsaved Layer to try again.
+	SaveAgain,
+	/// A person discards an Unsaved or Recovering Layer.
+	Discard,
+	/// The Thread was deleted.
+	ThreadDeleted,
+	/// The storage policy wants `target` bytes; `fits` says whether the pool
+	/// and the Space have room now.
+	GrowthWanted {
+		target: u64,
+		fits: bool,
+	},
+	/// The Runner definitively refused the growth.
+	GrowthRefused,
+	/// A storage sample: `urgent` holds writes, `recovered` may lift the hold.
+	Sample {
+		urgent: bool,
+		recovered: bool,
+	},
+	/// Server clock.
+	Tick,
+	Observed(Observation),
+}
+
+impl Event {
+	pub fn name(&self) -> &'static str {
+		match self {
+			Self::Place { .. } => "place",
+			Self::Wait => "wait",
+			Self::TaskEnded { .. } => "task_ended",
+			Self::HandedOver { .. } => "handed_over",
+			Self::StintEnded { .. } => "stint_ended",
+			Self::SaveFailed { .. } => "save_failed",
+			Self::CopyChecked { .. } => "copy_checked",
+			Self::SaveAgain => "save_again",
+			Self::Discard => "discard",
+			Self::ThreadDeleted => "thread_deleted",
+			Self::GrowthWanted { .. } => "growth_wanted",
+			Self::GrowthRefused => "growth_refused",
+			Self::Sample { .. } => "sample",
+			Self::Tick => "tick",
+			Self::Observed(_) => "observed",
+		}
+	}
+}
+
+/// Work the server carries out after committing the new slot.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Command {
+	/// Start an incarnation. `claim_uid` names the volume it must mount; the
+	/// Runner refuses with `layer_gone` rather than make a blank one in its
+	/// place. Without a claim it makes the volume: from `restore`, the copy a
+	/// Stowed Layer starts from, or from the Space Base.
+	EnsurePod {
+		pod_generation: NonZeroU64,
+		task_generation: NonZeroU64,
+		claim_uid: Option<String>,
+		restore: Option<String>,
+		fresh: bool,
+	},
+	StopPod {
+		pod_generation: NonZeroU64,
+	},
+	/// Delete an incarnation that ended without proof it stopped.
+	DeletePod {
+		pod_generation: NonZeroU64,
+	},
+	/// Delete a quiet Warm Pod row.
+	ForgetPod,
+	TakeSnapshot {
+		checkpoint: CheckpointKey,
+		task_generation: NonZeroU64,
+	},
+	VerifyCopy {
+		checkpoint: CheckpointKey,
+		digest: String,
+	},
+	DeleteVolume {
+		claim_uid: Option<String>,
+	},
+	ExpandVolume {
+		target: u64,
+	},
+	/// Give back the growth increment that was never confirmed.
+	WithdrawGrowth,
+	/// The volume is gone; its storage reservation returns to the Space.
+	ReturnReservation,
+	/// The next Stint starts from the Space Base because no copy exists.
+	NoticeFreshStart,
+	/// The slot waited `WAIT_WARNING` in `phase`.
+	Warn {
+		phase: Phase,
+		since: DateTime<Utc>,
+	},
+	/// Delete the Layer row; the Thread is gone.
+	ForgetLayer,
+}
+
+/// A report the reducer dropped. Counted, not warned about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Ignored {
+	/// About an older generation or claim.
+	Stale,
+	/// Already applied.
+	Duplicate,
+	/// Not about this slot.
+	Unrelated,
+	/// Impossible in this state; a sign of a Runner fault.
+	Unexpected,
+}
+
+/// A server event that the transition table does not allow.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{event} is not allowed while the Task Layer is {state}", state = .state.as_str())]
+pub struct Refusal {
+	pub event: &'static str,
+	pub state: LayerState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Step {
+	pub slot: Slot,
+	pub commands: Vec<Command>,
+	pub ignored: Option<Ignored>,
+}
+
+impl Slot {
+	pub fn new(layer: Layer) -> Self {
+		Self {
+			layer,
+			pod: None,
+			checkpoints: Vec::new(),
+			storage: Storage::default(),
+			phase: None,
+			warned: false,
+		}
+	}
+
+	pub fn current_phase(&self) -> Phase {
+		Phase {
+			layer: self.layer.state,
+			pod: self.pod.as_ref().map(|pod| pod.state),
+			retiring: self
+				.pod
+				.as_ref()
+				.is_some_and(|pod| !pod.retiring.is_empty()),
+			storage: self.storage.state,
+		}
+	}
+
+	fn pod_quiet(&self) -> bool {
+		self.pod.as_ref().is_none_or(Pod::quiet)
+	}
+
+	fn checkpoint_mut(&mut self, key: CheckpointKey) -> Option<&mut Checkpoint> {
+		self.checkpoints.iter_mut().find(|c| c.key == key)
+	}
+
+	/// The newest copy in the blob store.
+	pub fn newest_saved(&self) -> Option<&Checkpoint> {
+		self.checkpoints
+			.iter()
+			.rev()
+			.find(|c| c.state == CheckpointState::Saved)
+	}
+
+	fn final_key(&self) -> CheckpointKey {
+		CheckpointKey::Final(self.layer.task_generation)
+	}
+}
+
+/// Apply one event to a slot.
+pub fn next(slot: &Slot, event: &Event, now: DateTime<Utc>) -> Result<Step, Refusal> {
+	let mut run = Run {
+		slot: slot.clone(),
+		commands: Vec::new(),
+		ignored: None,
+		now,
+	};
+	run.apply(event)?;
+	run.settle();
+	run.track_phase(matches!(event, Event::Tick));
+	Ok(Step {
+		slot: run.slot,
+		commands: run.commands,
+		ignored: run.ignored,
+	})
+}
+
+struct Run {
+	slot: Slot,
+	commands: Vec<Command>,
+	ignored: Option<Ignored>,
+	now: DateTime<Utc>,
+}
+
+impl Run {
+	fn refuse(&self, event: &Event) -> Refusal {
+		Refusal {
+			event: event.name(),
+			state: self.slot.layer.state,
+		}
+	}
+
+	fn ignore(&mut self, why: Ignored) {
+		self.ignored.get_or_insert(why);
+	}
+
+	fn apply(&mut self, event: &Event) -> Result<(), Refusal> {
+		let state = self.slot.layer.state;
+		match event {
+			Event::Place { pod_id } => {
+				if self.slot.layer.task_ended
+					|| !matches!(state, LayerState::Active | LayerState::Stowed)
+				{
+					return Err(self.refuse(event));
+				}
+				self.place(*pod_id);
+			}
+			Event::Wait => match state {
+				LayerState::Active if !self.slot.layer.task_ended => {
+					self.slot.layer.state = LayerState::Saving;
+					self.slot.layer.purpose = Some(Purpose::Stow);
+					self.with_pod(Pod::drain);
+				}
+				LayerState::Stowed | LayerState::Saving => self.ignore(Ignored::Duplicate),
+				_ => return Err(self.refuse(event)),
+			},
+			Event::TaskEnded { stop_at } => self.task_ended(*stop_at),
+			Event::HandedOver { task_id } => self.hand_over(*task_id),
+			Event::StintEnded { stint_id } => {
+				// A Stint ran in a Pod that reported its volume.
+				let layer = &self.slot.layer;
+				if !(layer.has_volume && layer.claim_uid.is_some() && state == LayerState::Active) {
+					self.ignore(Ignored::Unexpected);
+				} else {
+					let key = CheckpointKey::Stint(*stint_id);
+					if self.slot.checkpoints.iter().any(|c| c.key == key) {
+						self.ignore(Ignored::Duplicate);
+					} else {
+						let mut checkpoint = Checkpoint::pending(key);
+						checkpoint.request(self.now);
+						self.slot.checkpoints.push(checkpoint);
+						self.commands.push(Command::TakeSnapshot {
+							checkpoint: key,
+							task_generation: self.slot.layer.task_generation,
+						});
+					}
+				}
+			}
+			Event::SaveFailed {
+				checkpoint,
+				counted,
+			} => self.save_failed(*checkpoint, *counted),
+			Event::CopyChecked {
+				checkpoint,
+				present,
+			} => self.copy_checked(*checkpoint, *present),
+			Event::SaveAgain => {
+				if state != LayerState::Unsaved {
+					return Err(self.refuse(event));
+				}
+				self.slot.layer.state = LayerState::Saving;
+				let key = self.slot.final_key();
+				if let Some(checkpoint) = self.slot.checkpoint_mut(key) {
+					checkpoint.state = CheckpointState::Pending;
+					checkpoint.attempts = 0;
+					checkpoint.requested = false;
+					checkpoint.retry_at = None;
+				}
+			}
+			Event::Discard => {
+				if !matches!(state, LayerState::Unsaved | LayerState::Recovering) {
+					return Err(self.refuse(event));
+				}
+				self.slot.layer.discarded = true;
+			}
+			Event::ThreadDeleted => {
+				self.slot.layer.thread_deleted = true;
+				self.slot.layer.discarded = true;
+				if !self.slot.layer.task_ended {
+					self.task_ended(self.now);
+				}
+			}
+			Event::GrowthWanted { target, fits } => {
+				let running = self
+					.slot
+					.pod
+					.as_ref()
+					.is_some_and(|pod| pod.state == PodState::Running);
+				if state != LayerState::Active || !running {
+					self.ignore(Ignored::Unexpected);
+				} else if self.slot.storage.state == StorageState::Growing {
+					self.ignore(Ignored::Duplicate);
+				} else if *fits {
+					self.slot.storage.state = StorageState::Growing;
+					self.slot.storage.target = Some(*target);
+					self.commands
+						.push(Command::ExpandVolume { target: *target });
+				} else {
+					self.slot.storage.state = StorageState::Short;
+					self.slot.storage.target = Some(*target);
+				}
+			}
+			Event::GrowthRefused => {
+				if self.slot.storage.state == StorageState::Growing {
+					self.withdraw_growth();
+				} else {
+					self.ignore(Ignored::Duplicate);
+				}
+			}
+			Event::Sample { urgent, recovered } => {
+				let storage = &mut self.slot.storage;
+				if *urgent {
+					storage.held = true;
+					storage.clear_since = None;
+				} else if *recovered && storage.held {
+					let since = *storage.clear_since.get_or_insert(self.now);
+					if self.now - since >= layer::HOLD_CLEARS_AFTER {
+						storage.held = false;
+						storage.clear_since = None;
+					}
+				} else {
+					storage.clear_since = None;
+				}
+			}
+			Event::Tick => self.tick(),
+			Event::Observed(observation) => self.observe(observation),
+		}
+		Ok(())
+	}
+
+	fn with_pod(&mut self, change: impl FnOnce(&mut Pod, &mut pod::PodEffects)) {
+		let Some(pod) = self.slot.pod.as_mut() else {
+			return;
+		};
+		let mut effects = pod::PodEffects::default();
+		change(pod, &mut effects);
+		self.absorb(effects);
+	}
+
+	fn absorb(&mut self, effects: pod::PodEffects) {
+		self.commands.extend(effects.commands);
+		if let Some(why) = effects.ignored {
+			self.ignore(why);
+		}
+		if effects.ended {
+			// The Task fence follows the Pod's (ADR 0181).
+			self.slot.layer.task_generation = self.slot.layer.task_generation.saturating_add(1);
+		}
+	}
+
+	fn place(&mut self, pod_id: Uuid) {
+		let task_id = self.slot.layer.task_id;
+		let pod = self
+			.slot
+			.pod
+			.get_or_insert_with(|| Pod::new(pod_id, Some(task_id)));
+		if pod.place(task_id).is_err() {
+			self.ignore(Ignored::Duplicate);
+			return;
+		}
+		let pod_generation = pod.generation;
+		let layer = &mut self.slot.layer;
+		let (restore, fresh) = if layer.state == LayerState::Stowed {
+			layer.state = LayerState::Active;
+			layer.has_volume = true;
+			layer.claim_uid = None;
+			let restore = layer.restore.take();
+			let fresh = restore.is_none();
+			(restore, fresh)
+		} else {
+			(None, false)
+		};
+		self.commands.push(Command::EnsurePod {
+			pod_generation,
+			task_generation: layer.task_generation,
+			claim_uid: layer.claim_uid.clone(),
+			restore,
+			fresh,
+		});
+	}
+
+	fn task_ended(&mut self, stop_at: DateTime<Utc>) {
+		let layer = &mut self.slot.layer;
+		if layer.task_ended {
+			self.ignore(Ignored::Duplicate);
+			return;
+		}
+		layer.task_ended = true;
+		match layer.state {
+			LayerState::Active => {
+				layer.state = LayerState::Saving;
+				layer.purpose = Some(Purpose::End);
+			}
+			LayerState::Stowed => {
+				layer.state = LayerState::Released;
+				layer.outcome = Some(match (layer.discarded, &layer.restore) {
+					(true, _) => Outcome::Discarded,
+					(false, Some(_)) => Outcome::Saved,
+					(false, None) => Outcome::Missing,
+				});
+			}
+			LayerState::Saving
+			| LayerState::Unsaved
+			| LayerState::Recovering
+			| LayerState::Releasing => layer.purpose = Some(Purpose::End),
+			LayerState::Released => {}
+		}
+		let now = self.now;
+		self.with_pod(|pod, effects| {
+			pod.stop_at = Some(stop_at);
+			pod.tick(now, effects);
+		});
+	}
+
+	fn hand_over(&mut self, task_id: Uuid) {
+		self.with_pod(|pod, effects| {
+			if pod.state.live() {
+				pod.end(PodState::Stopped, false, effects);
+			}
+			pod.task_id = Some(task_id);
+			pod.stop_at = None;
+		});
+		let newest = self.slot.newest_saved().and_then(|c| c.digest.clone());
+		let layer = &mut self.slot.layer;
+		layer.task_id = task_id;
+		layer.task_generation = layer.task_generation.saturating_add(1);
+		layer.task_ended = false;
+		layer.purpose = None;
+		layer.outcome = None;
+		let keeps_volume = layer.has_volume
+			&& matches!(
+				layer.state,
+				LayerState::Active | LayerState::Saving | LayerState::Unsaved
+			);
+		if keeps_volume {
+			layer.state = LayerState::Active;
+		} else {
+			if layer.state != LayerState::Stowed {
+				layer.restore = newest;
+			}
+			// A volume still being deleted is left to finish; its report
+			// no longer matches a claim or this Task generation, so its
+			// reservation returns now.
+			if layer.has_volume {
+				self.commands.push(Command::ReturnReservation);
+			}
+			let layer = &mut self.slot.layer;
+			layer.claim_uid = None;
+			layer.has_volume = false;
+			layer.state = LayerState::Stowed;
+			if layer.restore.is_none() {
+				self.commands.push(Command::NoticeFreshStart);
+			}
+		}
+	}
+
+	fn save_failed(&mut self, key: CheckpointKey, counted: bool) {
+		let now = self.now;
+		let final_key = self.slot.final_key();
+		let saving = self.slot.layer.state == LayerState::Saving;
+		let Some(checkpoint) = self.slot.checkpoint_mut(key) else {
+			self.ignore(Ignored::Stale);
+			return;
+		};
+		if checkpoint.state != CheckpointState::Pending || !checkpoint.requested {
+			self.ignore(Ignored::Duplicate);
+			return;
+		}
+		checkpoint.requested = false;
+		if !counted {
+			checkpoint.retry_at = Some(now + layer::UNCOUNTED_RETRY);
+			return;
+		}
+		checkpoint.attempts += 1;
+		checkpoint.state = CheckpointState::Lost;
+		checkpoint.retry_at = Some(now + layer::save_backoff(checkpoint.attempts));
+		if key == final_key && saving && checkpoint.attempts >= SAVE_ATTEMPTS {
+			checkpoint.retry_at = None;
+			self.slot.layer.state = LayerState::Unsaved;
+		}
+	}
+
+	fn copy_checked(&mut self, key: CheckpointKey, present: bool) {
+		if self.slot.layer.state != LayerState::Recovering {
+			self.ignore(Ignored::Duplicate);
+			return;
+		}
+		let Some(checkpoint) = self.slot.checkpoint_mut(key) else {
+			self.ignore(Ignored::Stale);
+			return;
+		};
+		if present {
+			let digest = checkpoint.digest.clone();
+			self.resolve_recovery(digest);
+		} else {
+			checkpoint.state = CheckpointState::Missing;
+			checkpoint.digest = None;
+			self.verify_newest();
+		}
+	}
+
+	/// Ask the blob store about the newest recorded copy, or give up.
+	fn verify_newest(&mut self) {
+		match self.slot.newest_saved() {
+			Some(checkpoint) => {
+				let command = Command::VerifyCopy {
+					checkpoint: checkpoint.key,
+					digest: checkpoint.digest.clone().unwrap_or_default(),
+				};
+				self.commands.push(command);
+			}
+			None => self.resolve_recovery(None),
+		}
+	}
+
+	/// The lost volume's newest copy is `digest`, or nothing.
+	fn resolve_recovery(&mut self, digest: Option<String>) {
+		let layer = &mut self.slot.layer;
+		if layer.task_ended || layer.discarded {
+			layer.state = LayerState::Released;
+			layer.outcome = Some(match (&digest, layer.discarded) {
+				(_, true) => Outcome::Discarded,
+				(Some(_), false) => Outcome::Saved,
+				(None, false) => Outcome::Missing,
+			});
+		} else {
+			layer.state = LayerState::Stowed;
+			if digest.is_none() {
+				self.commands.push(Command::NoticeFreshStart);
+			}
+			layer.restore = digest;
+		}
+		layer.purpose = None;
+	}
+
+	fn withdraw_growth(&mut self) {
+		self.slot.storage.state = StorageState::Steady;
+		self.slot.storage.target = None;
+		self.commands.push(Command::WithdrawGrowth);
+	}
+
+	fn tick(&mut self) {
+		let now = self.now;
+		self.with_pod(|pod, effects| pod.tick(now, effects));
+		let has_volume = self.slot.layer.has_volume;
+		let task_generation = self.slot.layer.task_generation;
+		let final_key = self.slot.final_key();
+		let mut requests = Vec::new();
+		for checkpoint in &mut self.slot.checkpoints {
+			checkpoint.expire_request(now);
+			let due = !checkpoint.requested
+				&& matches!(
+					checkpoint.state,
+					CheckpointState::Pending | CheckpointState::Lost
+				) && checkpoint.retry_at.is_some_and(|at| at <= now);
+			// A final copy waits for the Pod to be quiet; `settle` asks.
+			if !due || checkpoint.key == final_key {
+				continue;
+			}
+			if has_volume {
+				checkpoint.request(now);
+				requests.push(Command::TakeSnapshot {
+					checkpoint: checkpoint.key,
+					task_generation,
+				});
+			} else {
+				checkpoint.state = CheckpointState::Missing;
+			}
+		}
+		self.commands.extend(requests);
+	}
+
+	fn observe(&mut self, observation: &Observation) {
+		let now = self.now;
+		match &observation.kind {
+			ObservationKind::PodStarted { claim_uid, .. } => {
+				let before = self.slot.pod.as_ref().map(|pod| pod.generation);
+				self.with_pod(|pod, effects| {
+					pod.observe(observation.pod_generation, &observation.kind, now, effects);
+				});
+				let applied = self.ignored.is_none() && before.is_some();
+				if applied
+					&& self.slot.layer.has_volume
+					&& let Some(claim) = claim_uid
+				{
+					self.slot.layer.claim_uid = Some(claim.clone());
+				}
+				if self.slot.pod.is_none() {
+					self.ignore(Ignored::Unrelated);
+				}
+			}
+			ObservationKind::PodGone { .. }
+			| ObservationKind::TerminationConfirmed { .. }
+			| ObservationKind::NodeGone { .. } => {
+				if self.slot.pod.is_none() {
+					self.ignore(Ignored::Unrelated);
+				}
+				self.with_pod(|pod, effects| {
+					pod.observe(observation.pod_generation, &observation.kind, now, effects);
+				});
+			}
+			ObservationKind::VolumeGone { claim_uid } => {
+				self.volume_gone(claim_uid.as_deref(), observation.task_generation);
+			}
+			ObservationKind::SnapshotUploaded {
+				checkpoint, digest, ..
+			} => {
+				if let CheckpointKey::Final(generation) = checkpoint
+					&& *generation != self.slot.layer.task_generation
+				{
+					self.ignore(Ignored::Stale);
+					return;
+				}
+				let Some(entry) = self.slot.checkpoint_mut(*checkpoint) else {
+					self.ignore(Ignored::Stale);
+					return;
+				};
+				if entry.state == CheckpointState::Saved {
+					self.ignore(Ignored::Duplicate);
+					return;
+				}
+				entry.state = CheckpointState::Saved;
+				entry.digest = Some(digest.clone());
+				entry.requested = false;
+				entry.retry_at = None;
+			}
+			ObservationKind::VolumeResized { bytes } => {
+				let storage = &self.slot.storage;
+				if storage.state == StorageState::Growing
+					&& storage.target.is_some_and(|target| *bytes >= target)
+				{
+					self.slot.storage.state = StorageState::Steady;
+					self.slot.storage.target = None;
+				} else {
+					self.ignore(Ignored::Duplicate);
+				}
+			}
+			ObservationKind::OrphanObserved { .. } => self.ignore(Ignored::Unrelated),
+		}
+	}
+
+	fn volume_gone(&mut self, claim: Option<&str>, task_generation: Option<NonZeroU64>) {
+		let layer = &mut self.slot.layer;
+		if !layer.has_volume {
+			self.ignore(Ignored::Duplicate);
+			return;
+		}
+		// A report naming a claim counts only for the claim this Layer knows;
+		// one the server never saw may be an earlier volume. A report with no
+		// claim answers the server's own request, made in this Task
+		// generation; an older one may be about a volume a hand-over left.
+		let stale = match claim {
+			Some(_) => layer.claim_uid.as_deref() != claim,
+			None => task_generation != Some(layer.task_generation),
+		};
+		if stale {
+			self.ignore(Ignored::Stale);
+			return;
+		}
+		layer.has_volume = false;
+		layer.claim_uid = None;
+		self.commands.push(Command::ReturnReservation);
+		match layer.state {
+			LayerState::Releasing => {
+				let saved = self.slot.newest_saved().and_then(|c| c.digest.clone());
+				let layer = &mut self.slot.layer;
+				if layer.purpose == Some(Purpose::Stow) && !layer.task_ended {
+					layer.state = LayerState::Stowed;
+					if saved.is_none() {
+						self.commands.push(Command::NoticeFreshStart);
+					}
+					layer.restore = saved;
+				} else {
+					layer.state = LayerState::Released;
+					layer.outcome = Some(match (layer.discarded, saved) {
+						(true, _) => Outcome::Discarded,
+						(false, Some(_)) => Outcome::Saved,
+						(false, None) => Outcome::Missing,
+					});
+				}
+				layer.purpose = None;
+			}
+			LayerState::Active | LayerState::Saving | LayerState::Unsaved => {
+				layer.state = LayerState::Recovering;
+				for checkpoint in &mut self.slot.checkpoints {
+					if checkpoint.state != CheckpointState::Saved {
+						checkpoint.state = CheckpointState::Missing;
+						checkpoint.requested = false;
+						checkpoint.retry_at = None;
+					}
+				}
+				if self.slot.layer.discarded {
+					self.resolve_recovery(None);
+				} else {
+					self.verify_newest();
+				}
+			}
+			LayerState::Stowed | LayerState::Recovering | LayerState::Released => {}
+		}
+	}
+
+	/// Guards between the machines, applied after every event.
+	fn settle(&mut self) {
+		// A sandbox needs its volume.
+		if !self.slot.layer.has_volume {
+			self.with_pod(Pod::drain);
+		}
+		let quiet = self.slot.pod_quiet();
+		let layer_state = self.slot.layer.state;
+		if layer_state == LayerState::Saving && self.slot.layer.purpose == Some(Purpose::Stow) {
+			self.with_pod(Pod::drain);
+		}
+		if layer_state == LayerState::Saving
+			&& quiet && !self.slot.layer.discarded
+			&& self.slot.layer.claim_uid.is_none()
+		{
+			// No sandbox ever reported this volume, so no Stint wrote to it and
+			// there is nothing new to save. Delete whatever carries its label.
+			self.slot.layer.state = LayerState::Releasing;
+			self.commands
+				.push(Command::DeleteVolume { claim_uid: None });
+		} else if layer_state == LayerState::Saving && quiet && !self.slot.layer.discarded {
+			let key = self.slot.final_key();
+			let task_generation = self.slot.layer.task_generation;
+			let now = self.now;
+			if self.slot.checkpoint_mut(key).is_none() {
+				self.slot.checkpoints.push(Checkpoint::pending(key));
+			}
+			let checkpoint = self.slot.checkpoint_mut(key).expect("pushed above");
+			let due = checkpoint.retry_at.is_none_or(|at| at <= now);
+			match checkpoint.state {
+				CheckpointState::Pending | CheckpointState::Lost
+					if !checkpoint.requested && due =>
+				{
+					checkpoint.request(now);
+					self.commands.push(Command::TakeSnapshot {
+						checkpoint: key,
+						task_generation,
+					});
+				}
+				CheckpointState::Saved => {
+					self.slot.layer.state = LayerState::Releasing;
+					self.commands.push(Command::DeleteVolume {
+						claim_uid: self.slot.layer.claim_uid.clone(),
+					});
+				}
+				_ => {}
+			}
+		}
+		let layer = &self.slot.layer;
+		if layer.discarded
+			&& quiet && !matches!(
+			layer.state,
+			LayerState::Releasing | LayerState::Released | LayerState::Recovering
+		) {
+			if layer.has_volume {
+				self.slot.layer.state = LayerState::Releasing;
+				self.slot.layer.purpose = Some(Purpose::End);
+				self.commands.push(Command::DeleteVolume {
+					claim_uid: self.slot.layer.claim_uid.clone(),
+				});
+			} else {
+				self.slot.layer.state = LayerState::Released;
+				self.slot.layer.outcome = Some(Outcome::Discarded);
+			}
+		}
+		if self.slot.layer.state != LayerState::Active
+			&& self.slot.storage.state != StorageState::Steady
+		{
+			self.withdraw_growth();
+		}
+		if self.slot.layer.state == LayerState::Released && self.slot.layer.thread_deleted {
+			self.commands.push(Command::ForgetLayer);
+		}
+	}
+
+	fn track_phase(&mut self, tick: bool) {
+		let phase = self.slot.current_phase();
+		match self.slot.phase {
+			Some((previous, since)) if previous == phase => {
+				if tick && phase.waits() && !self.slot.warned && self.now - since >= WAIT_WARNING {
+					self.slot.warned = true;
+					self.commands.push(Command::Warn { phase, since });
+				}
+			}
+			_ => {
+				self.slot.phase = Some((phase, self.now));
+				self.slot.warned = false;
+			}
+		}
+	}
+}
+
+#[cfg(test)]
+mod tests;

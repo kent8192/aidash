@@ -1455,8 +1455,10 @@ mod independent_reading_tests {
 		let serialized = serde_json::to_value(&default).unwrap();
 		assert!(serialized.get("independent_pages").is_none());
 
-		let mut active = Context::default();
-		active.independent_pages = vec![("docs/scan.pdf".into(), 2)];
+		let active = Context {
+			independent_pages: vec![("docs/scan.pdf".into(), 2)],
+			..Context::default()
+		};
 		assert!(active.is_independent_reading());
 		let stored = serde_json::to_value(&active).unwrap();
 		assert_eq!(stored["independent_pages"], json!([["docs/scan.pdf", 2]]));
