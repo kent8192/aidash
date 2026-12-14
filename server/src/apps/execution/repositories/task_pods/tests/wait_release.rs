@@ -606,6 +606,58 @@ async fn released_layer_rebases_cleanly_at_next_stint_and_replaces_pod(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn waiting_release_skips_a_run_locked_by_a_worker(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let rig = Rig::new(
+		&db,
+		StubState {
+			quiescent: true,
+			..Default::default()
+		},
+	)
+	.await;
+	let reader = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	let reviewer = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	let run = rig.insert_run(reader.id, "reader", "WAITING", None).await;
+	let _reviewer = rig
+		.insert_run(reviewer.id, "reviewer", "THINKING", Some(Uuid::new_v4()))
+		.await;
+	rig.place_task(reader.id).await.expect("reader placed");
+	let mut worker = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	crate::database::native::query(
+		&Query::select()
+			.column("id")
+			.from("task_executions")
+			.and_where(Expr::col("id").eq(Expr::value(run)))
+			.lock(reinhardt::query::LockType::Update)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(&mut *worker)
+	.await
+	.unwrap()
+	.expect("the worker holds the reader Run");
+	let release = || {
+		super::super::wait_release::release_for_capacity(
+			&rig.store,
+			"acme",
+			rig.space,
+			reviewer.id,
+			false,
+			Some(&rig.settings),
+		)
+	};
+	let skipped = tokio::time::timeout(std::time::Duration::from_secs(5), release())
+		.await
+		.expect("release must not wait for the worker lock")
+		.unwrap();
+	assert!(!skipped.released_any);
+	assert!(rig.runner.lock().unwrap().deleted_spaces.is_empty());
+	worker.commit().await.unwrap();
+	assert!(release().await.unwrap().released_any);
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn live_process_blocks_release_identifies_holder_and_notifies_conductor_once(
 	#[future] database: DatabaseFixture,
 ) {
