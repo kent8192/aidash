@@ -28,15 +28,16 @@ pub(super) fn obligation(data: serde_json::Value) -> Result<Obligation> {
 		run_revision: record.run_revision,
 		state: record.state,
 		publication_epoch: record.publication_epoch,
+		reason: record.reason,
 	})
 }
 
-fn request_statement(id: Uuid, run_id: Uuid) -> reinhardt::query::InsertStatement {
+fn request_statement(id: Uuid, run_id: Uuid, reason: &str) -> reinhardt::query::InsertStatement {
 	let select = Query::select()
 		.expr(Expr::value(id))
 		.column(a("id"))
 		.column(a("revision"))
-		.expr(Expr::value("handoff"))
+		.expr(Expr::value(reason))
 		.column(a("tenant"))
 		.from(a("task_executions"))
 		.and_where(Expr::col("id").eq(Expr::value(run_id)))
@@ -61,7 +62,7 @@ pub async fn request_in(
 ) -> Result<Uuid> {
 	let id = Uuid::new_v4();
 	if crate::database::native::query(
-		&request_statement(id, run_id).to_string(PostgresQueryBuilder),
+		&request_statement(id, run_id, "handoff").to_string(PostgresQueryBuilder),
 	)
 	.execute(&mut **tx)
 	.await?
@@ -73,9 +74,38 @@ pub async fn request_in(
 	Ok(id)
 }
 
+/// Insert activation obligations for every existing Run in `run_ids` inside the
+/// caller's transaction (for example, an outage transition in `outages.rs`).
+pub(crate) async fn request_many_in(
+	tx: &mut dyn TransactionExecutor,
+	run_ids: &[Uuid],
+	reason: &str,
+) -> Result<u64> {
+	if run_ids.is_empty() {
+		return Ok(0);
+	}
+	let select = Query::select()
+		.column(a("id"))
+		.column(a("revision"))
+		.expr(Expr::value(reason))
+		.column(a("tenant"))
+		.from(a("task_executions"))
+		.and_where(Expr::col("id").is_in(run_ids.iter().copied().map(Expr::value)))
+		.to_owned();
+	let (sql, values) = Query::insert()
+		.into_table(a("run_activations"))
+		.columns([a("run_id"), a("run_revision"), a("reason"), a("tenant")])
+		.from_subquery(select)
+		.build(PostgresQueryBuilder);
+	Ok(tx
+		.execute(&sql, convert_values(values))
+		.await?
+		.rows_affected)
+}
+
 async fn request_native(tx: &mut dyn TransactionExecutor, run_id: Uuid) -> Result<Uuid> {
 	let id = Uuid::new_v4();
-	let (sql, values) = request_statement(id, run_id).build(PostgresQueryBuilder);
+	let (sql, values) = request_statement(id, run_id, "handoff").build(PostgresQueryBuilder);
 	if tx
 		.execute(&sql, convert_values(values))
 		.await?
@@ -475,6 +505,7 @@ async fn claim(store: &Store) -> Result<Box<dyn TransactionExecutor>> {
 }
 
 pub(super) async fn recover(store: &Store, seconds: i32) -> Result<Option<(Run, Uuid)>> {
+	let _ = crate::apps::execution::repositories::outages::expire_releases(&store.pool).await;
 	let mut tx = claim(store).await?;
 	let token = Uuid::new_v4();
 	let mut cursor = store.recovery_cursors.execution.lock().await;
@@ -501,6 +532,7 @@ pub(super) async fn recover(store: &Store, seconds: i32) -> Result<Option<(Run, 
 }
 
 pub(super) async fn observe(store: &Store) -> Result<()> {
+	let _ = crate::apps::execution::repositories::outages::expire_releases(&store.pool).await;
 	let (sql, values) = Query::select()
 		.expr_as(
 			Func::count(Expr::col(reinhardt::query::ColumnRef::Asterisk).into()),

@@ -4363,7 +4363,90 @@ connection: None,
 						run.recovery.home_poll.observe(true);
 						resume.into_state()
 					}
-					WaitingState::Outage { service, resume, .. } => {
+					WaitingState::Outage {
+						service,
+						started_at,
+						wake_at,
+						cadence,
+						cause,
+						asked,
+						outage_id: Some(id),
+						resume,
+					} => {
+						let now = chrono::Utc::now();
+						match store.outage_turn(run.id, &id, now).await? {
+							aidash_application::ports::activation::OutageTurn::Now => {
+								crate::recovery::restore_outage_wait(run, &service);
+								resume.into_state()
+							}
+							turn @ (aidash_application::ports::activation::OutageTurn::At { .. }
+							| aidash_application::ports::activation::OutageTurn::Wait { .. }) => {
+								if let aidash_application::ports::activation::OutageTurn::Wait {
+									ref kind,
+								} = turn
+								{
+									metrics::counter!(
+										"aidash_outage_futile_wakes_total",
+										"kind" => kind.clone()
+									)
+									.increment(1);
+								}
+								let deadline =
+									started_at + aidash_domain::run_state::OUTAGE_BOUND;
+								if now >= deadline {
+									return Err(Error::Port(Box::new(
+										aidash_application::recovery::DependencyWait {
+											service,
+											reason: cause
+												.unwrap_or_else(|| "unavailable".to_owned()),
+											asked,
+											outage_id: Some(id),
+											started_at,
+											next_try: now,
+										},
+									)));
+								}
+								let next = match turn {
+									aidash_application::ports::activation::OutageTurn::At {
+										due,
+										..
+									} => due.min(deadline),
+									aidash_application::ports::activation::OutageTurn::Wait {
+										..
+									} => cadence
+										.safety_net_wake(&service, started_at, now)
+										.unwrap_or(deadline),
+									aidash_application::ports::activation::OutageTurn::Now => {
+										unreachable!()
+									}
+								};
+								if next > wake_at {
+									run.state = RunState::Waiting(Box::new(WaitingState::Outage {
+										service,
+										started_at,
+										wake_at: next,
+										cadence,
+										cause,
+										asked,
+										outage_id: Some(id),
+										resume,
+									}));
+									store
+										.save_run(run, token, "execution.outage_waiting")
+										.await?;
+								} else {
+									store.release_lease(run.id, token).await?;
+								}
+								return Ok(());
+							}
+						}
+					}
+					WaitingState::Outage {
+						service,
+						outage_id: None,
+						resume,
+						..
+					} => {
 						crate::recovery::restore_outage_wait(run, &service);
 						resume.into_state()
 					}

@@ -51,21 +51,31 @@ pub async fn due(
 	now: DateTime<Utc>,
 	node: &str,
 ) -> Result<Option<DateTime<Utc>>> {
+	Ok(due_with_outage(scope, raw, now, node).await?.0)
+}
+
+async fn due_with_outage(
+	scope: &mut dyn SchedulingScope,
+	raw: &RawRun,
+	now: DateTime<Utc>,
+	node: &str,
+) -> Result<(Option<DateTime<Utc>>, Option<String>)> {
 	let m = &raw.metadata;
 	if m.phase.is_terminal() || m.control == RunControl::Paused {
-		return Ok(None);
+		return Ok((None, None));
 	}
 	if let Some(until) = m.lease_until.filter(|d| *d > now) {
-		return Ok(Some(until));
+		return Ok((Some(until), None));
 	}
 	if m.control == RunControl::Cancelled {
-		return Ok(Some(now));
+		return Ok((Some(now), None));
 	}
 	let Ok((state, recovery)) = aidash_domain::run_state::decode(m.phase, raw.pending.clone())
 	else {
-		return Ok(Some(now));
+		return Ok((Some(now), None));
 	};
 	let retry_at = recovery.retry.map(|r| r.at).filter(|d| *d > now);
+	let mut outage_kind = None;
 	let due = match &state {
 		RunState::Waiting(wait) => {
 			if let WaitingState::TaskWait {
@@ -147,6 +157,25 @@ pub async fn due(
 					}
 					_ => Some(now),
 				}
+			} else if let WaitingState::Outage {
+				wake_at, outage_id, ..
+			} = wait.as_ref()
+			{
+				if let Some(id) = outage_id.as_deref() {
+					match scope.outage_turn(m.id, id, now).await? {
+						OutageTurn::Now => Some(now),
+						OutageTurn::At { due, kind } => {
+							outage_kind = Some(kind);
+							Some(due)
+						}
+						OutageTurn::Wait { kind } => {
+							outage_kind = Some(kind);
+							Some(*wake_at)
+						}
+					}
+				} else {
+					Some(*wake_at)
+				}
 			} else if m.is_local(node) && matches!(wait.as_ref(), WaitingState::Dependencies { .. })
 			{
 				if scope.dependencies_ready(m.task_id).await? {
@@ -165,7 +194,7 @@ pub async fn due(
 	} else {
 		due
 	};
-	Ok(due.map(|d| retry_at.map_or(d, |r| d.max(r))))
+	Ok((due.map(|d| retry_at.map_or(d, |r| d.max(r))), outage_kind))
 }
 
 /// Targeted notification and keyset recovery share exactly the same eligibility path.
@@ -411,7 +440,14 @@ pub async fn claim(repository: &dyn ActivationRepository, envelope: &Envelope) -
 		scope.commit().await?;
 		return Ok(Handoff::Recorded);
 	}
-	let due = due(scope.as_mut(), &refreshed, now, repository.node_id()).await?;
+	let (due, outage_kind) =
+		due_with_outage(scope.as_mut(), &refreshed, now, repository.node_id()).await?;
+	if row.reason == "outage"
+		&& due.is_some_and(|d| d > now)
+		&& let Some(kind) = outage_kind
+	{
+		metrics::counter!("aidash_outage_futile_wakes_total", "kind" => kind).increment(1);
+	}
 	scope.defer(row.id, due).await?;
 	scope.commit().await?;
 	metrics::counter!("aidash_activation_deferred_total").increment(1);

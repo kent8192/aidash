@@ -69,6 +69,7 @@ fn obligation_binding_requires_both_run_and_generation(envelope: Envelope) {
 		run_revision: 5,
 		state: "pending".into(),
 		publication_epoch: 3,
+		reason: "handoff".into(),
 	};
 	// Act / Assert
 	assert!(row.matches(&envelope));

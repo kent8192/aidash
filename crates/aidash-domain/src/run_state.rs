@@ -299,6 +299,9 @@ pub enum WaitingState {
 		/// The manager or operator the representative asked for help.
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		asked: Option<String>,
+		/// The shared dependency outage row (`dependency_outages.id`) when coordinated.
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		outage_id: Option<String>,
 		resume: ResumeState,
 	},
 	/// A Run waits in `task_wait` for its Tasks, input, or a ceiling (#1008).
@@ -428,6 +431,43 @@ pub enum OutageCadence {
 }
 
 impl OutageCadence {
+	/// Map a shared dependency kind and outage reason to its ADR 0184 cadence.
+	pub fn for_dependency(_kind: &str, reason: &str) -> Self {
+		if reason == "plan_allowance" {
+			Self::PlanAllowance
+		} else {
+			Self::Service
+		}
+	}
+
+	/// Base safety-net interval in seconds for this cadence and dependency kind.
+	pub fn safety_net_seconds(self, service: &str) -> i64 {
+		match self {
+			Self::PlanAllowance | Self::Budget => 3600,
+			Self::Service if matches!(service, "Execution Pod" | "Runner") => 30,
+			Self::Service => 300,
+		}
+	}
+
+	/// Safety-net wake time with ±20% jitter, bounded by the 24-hour Outage Bound.
+	pub fn safety_net_wake(
+		self,
+		service: &str,
+		started_at: DateTime<Utc>,
+		now: DateTime<Utc>,
+	) -> Option<DateTime<Utc>> {
+		if let Self::Budget = self {
+			return Some(now + chrono::Duration::hours(1));
+		}
+		let deadline = started_at + OUTAGE_BOUND;
+		if now >= deadline {
+			return None;
+		}
+		let seconds = self.safety_net_seconds(service);
+		let permille = 800 + (Uuid::new_v4().as_u128() % 401) as i64;
+		Some((now + chrono::Duration::milliseconds(seconds * permille)).min(deadline))
+	}
+
 	/// The deadline is fixed from the first failed attempt, including lease retries.
 	pub fn next_wake(self, started_at: DateTime<Utc>, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
 		if let Self::Budget = self {

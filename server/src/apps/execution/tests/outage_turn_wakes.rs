@@ -1,0 +1,1006 @@
+//! Server integration tests for #1709 / ADR 0216: Runs waiting on a shared
+//! Outage sleep until it is their turn, with bounded events/revisions, durable
+//! wake obligations on `dependency_outages` transitions, and safe recovery across
+//! worker restarts, dropped publications, and representative cancellation.
+#![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
+#[path = "support/fixtures.rs"]
+mod common;
+
+use aidash_application::{
+	Error, Result,
+	plan_connections::{Authorization, ExchangeRequest, Issued, RefreshFailure, Service},
+	provider_credentials::{KeyMaterialReader, Store as SecretStore},
+	tenancy::TEST_FIXTURE,
+};
+use aidash_domain::{
+	Run, RunControl, RunPhase, RunState, WaitingState,
+	plan_connections::{PlanModel, SCOPES},
+	run_state::OutageCadence,
+};
+use aidash_server::{
+	activation::{Broker, Settings},
+	apps::identity::repositories::plan_connections::NativeRepository,
+	federation::Federation,
+	harness::Harness,
+};
+use async_trait::async_trait;
+use reinhardt::query::{
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+};
+use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
+use secrecy::SecretString;
+use serde_json::{Value, json};
+use std::{
+	collections::BTreeMap,
+	sync::{
+		Arc, Mutex,
+		atomic::{AtomicBool, AtomicUsize, Ordering},
+	},
+	time::{Duration, Instant},
+};
+use tokio::sync::Notify;
+use uuid::Uuid;
+
+fn a(name: &str) -> Alias {
+	Alias::new(name)
+}
+
+fn completion_sse() -> MockResponse {
+	let completed = json!({
+		"type": "response.completed",
+		"response": {
+			"status": "completed",
+			"output": [{"type": "message", "content": [{"type": "output_text", "text": "Recovered."}]}],
+			"usage": {"input_tokens": 10, "output_tokens": 3}
+		}
+	});
+	MockResponse::text(format!("data: {completed}\n\n"))
+		.with_header("content-type", "text/event-stream")
+}
+
+fn completion_chat() -> MockResponse {
+	MockResponse::json(json!({
+		"choices": [{"finish_reason": "stop", "message": {"content": "Recovered"}}],
+		"usage": {"prompt_tokens": 3, "completion_tokens": 2}
+	}))
+}
+
+#[derive(Default)]
+struct MemorySecretStore {
+	versions: Mutex<BTreeMap<String, Vec<Option<String>>>>,
+}
+
+#[async_trait]
+impl SecretStore for MemorySecretStore {
+	fn resource(&self, id: Uuid) -> String {
+		format!("memory/{id}")
+	}
+	async fn create(&self, _: &str, id: Uuid) -> Result<()> {
+		self.versions
+			.lock()
+			.unwrap()
+			.insert(self.resource(id), vec![]);
+		Ok(())
+	}
+	async fn create_plan(&self, _: &str, id: Uuid) -> Result<()> {
+		self.versions
+			.lock()
+			.unwrap()
+			.insert(self.plan_resource(id), vec![]);
+		Ok(())
+	}
+	async fn add_version(&self, _: &str, resource: &str, key: &SecretString) -> Result<String> {
+		use secrecy::ExposeSecret;
+		let mut versions = self.versions.lock().unwrap();
+		let entry = versions
+			.get_mut(resource)
+			.ok_or_else(|| Error::NotFound("resource".into()))?;
+		entry.push(Some(key.expose_secret().to_owned()));
+		Ok(format!("{resource}/versions/{}", entry.len()))
+	}
+	async fn versions(&self, _: &str, resource: &str) -> Result<Vec<String>> {
+		let versions = self.versions.lock().unwrap();
+		let entry = versions
+			.get(resource)
+			.ok_or_else(|| Error::NotFound("resource".into()))?;
+		Ok(entry
+			.iter()
+			.enumerate()
+			.filter(|(_, value)| value.is_some())
+			.map(|(n, _)| format!("{resource}/versions/{}", n + 1))
+			.collect())
+	}
+	async fn disable(&self, _: &str, _: &str) -> Result<()> {
+		Ok(())
+	}
+	async fn destroy(&self, _: &str, version: &str) -> Result<()> {
+		let (resource, n) = version.rsplit_once("/versions/").unwrap();
+		let n: usize = n.parse().unwrap();
+		if let Some(entry) = self.versions.lock().unwrap().get_mut(resource) {
+			entry[n - 1] = None;
+		}
+		Ok(())
+	}
+	async fn delete(&self, _: &str, resource: &str) -> Result<()> {
+		self.versions.lock().unwrap().remove(resource);
+		Ok(())
+	}
+}
+
+#[async_trait]
+impl KeyMaterialReader for MemorySecretStore {
+	async fn read(&self, _: &str, resource: &str, version: &str) -> Result<SecretString> {
+		let (pinned, n) = version.rsplit_once("/versions/").unwrap();
+		assert_eq!(pinned, resource);
+		let n: usize = n.parse().unwrap();
+		self.versions
+			.lock()
+			.unwrap()
+			.get(resource)
+			.and_then(|entry| entry.get(n - 1).cloned().flatten())
+			.map(SecretString::from)
+			.ok_or_else(|| Error::NotFound("version".into()))
+	}
+}
+
+#[derive(Default)]
+struct StaticPlanAuth;
+
+#[async_trait]
+impl Authorization for StaticPlanAuth {
+	async fn exchange(&self, _: ExchangeRequest<'_>) -> Result<Issued> {
+		unreachable!("direct connect fixture does not exchange codes")
+	}
+	async fn verify_id_token(&self, _: &SecretString, _: &str, _: &str) -> Result<String> {
+		Ok("chatgpt-account-outage".into())
+	}
+	async fn refresh(
+		&self,
+		_: &str,
+		_: &SecretString,
+	) -> std::result::Result<Issued, RefreshFailure> {
+		Ok(Issued {
+			access_token: "plan-access-2".into(),
+			refresh_token: "plan-refresh-2".into(),
+			id_token: None,
+			expires_in: 3600,
+			scope: Some(SCOPES.into()),
+			earliest_refresh_at: None,
+		})
+	}
+	async fn revoke(&self, _: &str, _: &SecretString) -> Result<()> {
+		Ok(())
+	}
+	async fn models(&self, _: &SecretString) -> Result<Vec<PlanModel>> {
+		Ok(vec![])
+	}
+}
+
+async fn install_plan_connection(
+	f: &mut Federation,
+	tenant: &str,
+	subject: &str,
+	model_id: &str,
+	openai_url: &str,
+) -> String {
+	aidash_integrations::inference::responses::plan_endpoint_for_test::redirect(
+		model_id, openai_url,
+	);
+	let secrets = Arc::new(MemorySecretStore::default());
+	let plan_service = Arc::new(Service {
+		repository: Arc::new(NativeRepository {
+			pool: f.store.control_pool.clone(),
+			node: f.store.deployment.to_string(),
+		}),
+		store: secrets.clone(),
+		reader: secrets,
+		authorization: Arc::new(StaticPlanAuth),
+	});
+	f.store.plan_connections = Some(plan_service.clone());
+	f.registry = f.registry.clone().with_plan_connections(true);
+
+	let db = f.store.pool.fixture_driver();
+	let identity = Uuid::new_v4();
+	sqlx::query(
+		&Query::insert()
+			.into_table(a("dashboard_identities"))
+			.columns(["id", "issuer", "subject", "last_valid_at"].map(a))
+			.from_subquery(
+				Query::select()
+					.expr(Expr::val(identity))
+					.expr(Expr::val("https://accounts.google.com"))
+					.expr(Expr::val(format!("sub-{identity}")))
+					.expr(Expr::cust("clock_timestamp()"))
+					.to_owned(),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(db)
+	.await
+	.unwrap();
+	sqlx::query(
+		&Query::insert()
+			.into_table(a("dashboard_mappings"))
+			.columns(["id", "identity_id", "tenant", "subject", "enabled"].map(a))
+			.from_subquery(
+				Query::select()
+					.expr(Expr::val(Uuid::new_v4()))
+					.expr(Expr::val(identity))
+					.expr(Expr::val(tenant))
+					.expr(Expr::val(subject))
+					.expr(Expr::val(true))
+					.to_owned(),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(db)
+	.await
+	.unwrap();
+
+	let connection_id = Uuid::new_v4();
+	let resource = format!("memory/plan/{connection_id}");
+	sqlx::query(
+		&Query::insert()
+			.into_table(a("plan_connections"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"subject",
+					"provider",
+					"state",
+					"account_id",
+					"identity_id",
+					"scope",
+					"secret_resource",
+					"access_token_version",
+					"refresh_token_version",
+					"expires_at",
+					"earliest_refresh_at",
+					"models",
+					"revision",
+				]
+				.map(a),
+			)
+			.values_panic::<_, reinhardt::query::Value>([
+				connection_id.into(),
+				tenant.into(),
+				subject.into(),
+				"chatgpt".into(),
+				"connected".into(),
+				"chatgpt-account-outage".into(),
+				identity.into(),
+				SCOPES.into(),
+				resource.clone().into(),
+				format!("{resource}/versions/1").into(),
+				format!("{resource}/versions/2").into(),
+				(chrono::Utc::now() + chrono::Duration::hours(1)).into(),
+				(chrono::Utc::now() + chrono::Duration::hours(1)).into(),
+				json!([]).into(),
+				1_i64.into(),
+			])
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(db)
+	.await
+	.unwrap();
+	let plan_store = f.store.plan_connections.as_ref().unwrap();
+	plan_store
+		.store
+		.create_plan(tenant, connection_id)
+		.await
+		.unwrap();
+	let access_ver = plan_store
+		.store
+		.add_version(tenant, &resource, &SecretString::from("plan-access-1"))
+		.await
+		.unwrap();
+	let refresh_ver = plan_store
+		.store
+		.add_version(tenant, &resource, &SecretString::from("plan-refresh-1"))
+		.await
+		.unwrap();
+	sqlx::query(
+		"UPDATE plan_connections SET access_token_version = $1, refresh_token_version = $2 WHERE id = $3",
+	)
+	.bind(access_ver)
+	.bind(refresh_ver)
+	.bind(connection_id)
+	.execute(db)
+	.await
+	.unwrap();
+
+	let agent_id = format!("plan-agent-{}", Uuid::new_v4().simple());
+	let model: aidash_server::registry::Entry = serde_json::from_value(json!({
+		"id": format!("plan-model-{}", Uuid::new_v4().simple()),
+		"version": "1.0.0",
+		"kind": "model",
+		"name": {"en": "Plan model"},
+		"description": {"en": "Plan allowance test"},
+		"config": {
+			"provider": "chatgpt",
+			"model_id": model_id,
+			"endpoint": "https://api.openai.com/v1",
+			"plan_connection": "chatgpt",
+			"context_window": 128000,
+			"provider_max_output_tokens": 1024,
+			"modalities": ["text"],
+			"cost": {}
+		}
+	}))
+	.unwrap();
+	let agent: aidash_server::registry::Entry = serde_json::from_value(json!({
+		"id": agent_id,
+		"version": "1.0.0",
+		"kind": "agent",
+		"name": {"en": "Plan agent"},
+		"description": {"en": "Plan allowance test"},
+		"config": {
+			"model": {"id": model.id, "version": "1.0.0"},
+			"projection_version": "native",
+			"instructions": "Answer concisely.",
+			"bindings": [],
+			"remove_default": ["file_search", "file_read"]
+		}
+	}))
+	.unwrap();
+	let tenant_name = aidash_domain::tenancy::TenantName::new(tenant).unwrap();
+	f.registry.register(&tenant_name, model).await.unwrap();
+	f.registry
+		.register(&tenant_name, agent.clone())
+		.await
+		.unwrap();
+	common::approve_agent(f, tenant, &agent).await;
+	agent_id
+}
+
+async fn start_worker_pool(
+	f: &Federation,
+	schema: &str,
+	slots: usize,
+	recovery_ms: u64,
+) -> (
+	tokio::sync::watch::Sender<bool>,
+	tokio::task::JoinHandle<()>,
+) {
+	let worker = Harness {
+		federation: f.for_workers().await.unwrap(),
+	};
+	let settings = Settings {
+		namespace: schema.to_owned(),
+		slots,
+		recovery: Duration::from_millis(recovery_ms),
+		fallback: Duration::from_millis(recovery_ms),
+		status: Duration::from_millis(250),
+		..Default::default()
+	};
+	let (stop, stopping) = tokio::sync::watch::channel(false);
+	let handle = tokio::spawn(async move {
+		let _ = worker.run_worker_with_settings(settings, stopping).await;
+	});
+	(stop, handle)
+}
+
+async fn stop_worker_pool(
+	stop: tokio::sync::watch::Sender<bool>,
+	handle: tokio::task::JoinHandle<()>,
+) {
+	stop.send_replace(true);
+	let _ = tokio::time::timeout(Duration::from_secs(10), handle).await;
+}
+
+async fn wait_for_runs<F>(f: &Federation, expected: usize, predicate: F) -> Vec<Run>
+where
+	F: Fn(&[Run]) -> bool,
+{
+	let start = Instant::now();
+	loop {
+		let runs = f.store.runs(&TEST_FIXTURE).await.unwrap();
+		if runs.len() == expected && predicate(&runs) {
+			return runs;
+		}
+		assert!(
+			start.elapsed() < Duration::from_secs(45),
+			"timed out waiting for {expected} runs (have {}); states: {:?}",
+			runs.len(),
+			runs.iter()
+				.map(|r| (r.id, r.phase(), r.control, r.revision, r.lease_owner))
+				.collect::<Vec<_>>()
+		);
+		tokio::time::sleep(Duration::from_millis(50)).await;
+	}
+}
+
+async fn event_count(f: &Federation, run_id: Uuid, kind: &str) -> i64 {
+	sqlx::query_scalar("SELECT count(*) FROM events WHERE kind = $1 AND data->>'run_id' = $2")
+		.bind(kind)
+		.bind(run_id.to_string())
+		.fetch_one(f.store.pool.fixture_driver())
+		.await
+		.unwrap()
+}
+
+async fn open_representative(f: &Federation) -> Uuid {
+	let rep: String = sqlx::query_scalar(
+		"SELECT state #>> '{open,representative}' FROM dependency_outages WHERE state->>'open' IS NOT NULL LIMIT 1",
+	)
+	.fetch_one(f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	Uuid::parse_str(&rep).unwrap()
+}
+
+/// 1. Amplification bound: 20 members through a simulated 1 h plan-allowance
+/// Outage; events and revision growth stay within a per-member constant.
+#[rstest::rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn twenty_members_through_one_hour_plan_allowance_outage_have_bounded_events_and_revisions(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+	#[from(common::native_application)]
+	#[with(Default::default(), aidash_server::sse::Service::new(Default::default()), Arc::new(|router| router), runtime.clone())]
+	fixture: common::ApplicationFuture,
+) {
+	let fixture = fixture.await;
+	let (mut f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application.clone();
+
+	let openai = MockServiceWorker::new();
+	openai.start().await;
+	let exhausted = Arc::new(AtomicBool::new(true));
+	let calls = Arc::new(AtomicUsize::new(0));
+	let exhausted_flag = exhausted.clone();
+	let call_counter = calls.clone();
+	openai.handle(rest::post("/responses").respond_with(move |_| {
+		call_counter.fetch_add(1, Ordering::SeqCst);
+		if exhausted_flag.load(Ordering::SeqCst) {
+			return MockResponse::json(json!({"error":{
+				"code":"subscription_sharing_usage_limit_exceeded","message":"limit detail"
+			}}))
+			.with_status(429);
+		}
+		completion_sse()
+	}));
+
+	let model_id = format!("gpt-amp-{}", Uuid::new_v4().simple());
+	let agent_id = install_plan_connection(&mut f, "acme", "alice", &model_id, &openai.url()).await;
+	app.context.set_singleton(f.clone());
+	let (_, token, _) = common::bootstrap(&f, &app, &openai.url()).await;
+
+	let broker = Broker::provision(
+		&f.config.nats_url,
+		f.config.deployment.as_str(),
+		&Settings {
+			namespace: schema.clone(),
+			..Default::default()
+		},
+	)
+	.await
+	.unwrap();
+
+	for i in 0..20 {
+		common::start_agent_on_node(
+			&app,
+			&token,
+			"acme",
+			&format!("Plan outage {i}"),
+			"Answer",
+			None,
+			&agent_id,
+		)
+		.await;
+	}
+
+	let (stop, handle) = start_worker_pool(&f, &schema, 4, 200).await;
+
+	// All 20 Runs must enter WaitingState::Outage (PlanAllowance, ~1h wake_at).
+	let runs = wait_for_runs(&f, 20, |runs| {
+		runs.iter().all(|r| {
+			matches!(&r.state, RunState::Waiting(w) if matches!(w.as_ref(), WaitingState::Outage { cadence: OutageCadence::PlanAllowance, outage_id: Some(_), .. }))
+		})
+	})
+	.await;
+	assert_eq!(
+		calls.load(Ordering::SeqCst),
+		1,
+		"only representative probed"
+	);
+
+	let snapshot_revs: BTreeMap<Uuid, i64> = runs.iter().map(|r| (r.id, r.revision)).collect();
+	// Let recovery scans and deferred obligations run for 1.5s while the 1h outage stays open.
+	tokio::time::sleep(Duration::from_millis(1500)).await;
+	assert_eq!(
+		calls.load(Ordering::SeqCst),
+		1,
+		"non-representatives must not probe while sleeping"
+	);
+	let mid_runs = f.store.runs(&TEST_FIXTURE).await.unwrap();
+	for r in &mid_runs {
+		assert_eq!(
+			r.revision, snapshot_revs[&r.id],
+			"futile scans must not bump revision for run {}",
+			r.id
+		);
+	}
+
+	// Recover the provider and advance ONLY the representative's due/wake_at
+	// (the 19 members still sleep on their ~1h safety net).
+	exhausted.store(false, Ordering::SeqCst);
+	let rep_id = open_representative(&f).await;
+	let mut rep_run = mid_runs.into_iter().find(|r| r.id == rep_id).unwrap();
+	common::advance_provider_retry(&f.store, &mut rep_run, false).await;
+
+	let completed = wait_for_runs(&f, 20, |runs| {
+		runs.iter().all(|r| r.phase() == RunPhase::Completed)
+	})
+	.await;
+	assert_eq!(calls.load(Ordering::SeqCst), 21);
+
+	for r in &completed {
+		let waiting_events = event_count(&f, r.id, "execution.outage_waiting").await;
+		let resumed_events = event_count(&f, r.id, "execution.outage_resumed").await;
+		assert!(
+			waiting_events <= 2,
+			"run {} emitted {waiting_events} outage_waiting events",
+			r.id
+		);
+		assert_eq!(
+			resumed_events, 1,
+			"run {} emitted {resumed_events} outage_resumed events",
+			r.id
+		);
+		assert!(
+			r.revision <= 12,
+			"run {} revision inflated to {}",
+			r.id,
+			r.revision
+		);
+	}
+
+	stop_worker_pool(stop, handle).await;
+	broker
+		.context
+		.delete_stream(&broker.stream_name)
+		.await
+		.unwrap();
+	common::cleanup(f, &url, &schema).await;
+}
+
+/// 2. Worker restart while the cohort is calling: remaining members still reach
+/// Release and complete.
+#[rstest::rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn worker_restart_while_cohort_is_calling_still_completes_all_members(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+	#[from(common::native_application)]
+	#[with(Default::default(), aidash_server::sse::Service::new(Default::default()), Arc::new(|router| router), runtime.clone())]
+	fixture: common::ApplicationFuture,
+) {
+	let fixture = fixture.await;
+	let (mut f, url, schema) = fixture.runtime.parts();
+	f.config.lease_seconds = 3;
+	let app = fixture.application.clone();
+	app.context.set_singleton(f.clone());
+
+	let server = MockServiceWorker::new();
+	server.start().await;
+
+	#[derive(Clone, Copy, PartialEq, Eq)]
+	enum Mode {
+		Down,
+		HoldCohort,
+		Open,
+	}
+	let mode = Arc::new(Mutex::new(Mode::Down));
+	let cohort_entered = Arc::new(AtomicUsize::new(0));
+	let release_barrier = Arc::new(Notify::new());
+	let calls = Arc::new(AtomicUsize::new(0));
+
+	let mode_h = mode.clone();
+	let entered_h = cohort_entered.clone();
+	let barrier_h = release_barrier.clone();
+	let calls_h = calls.clone();
+	server.handle(rest::post("/v1/chat/completions").respond_with(move |_| {
+		let call = calls_h.fetch_add(1, Ordering::SeqCst);
+		let current = *mode_h.lock().unwrap();
+		match current {
+			Mode::Down => MockResponse::json(json!({"error":{"message":"down"}})).with_status(503),
+			Mode::HoldCohort => {
+				// First call in HoldCohort is the representative's probe (succeeds to open Release).
+				if call == 1 {
+					completion_chat()
+				} else {
+					entered_h.fetch_add(1, Ordering::SeqCst);
+					let notified = barrier_h.notified();
+					tokio::task::block_in_place(|| {
+						tokio::runtime::Handle::current().block_on(async {
+							let _ = tokio::time::timeout(Duration::from_secs(15), notified).await;
+						});
+					});
+					completion_chat()
+				}
+			}
+			Mode::Open => completion_chat(),
+		}
+	}));
+
+	let (_, token, _) = common::bootstrap(&f, &app, &server.url()).await;
+	let broker = Broker::provision(
+		&f.config.nats_url,
+		f.config.deployment.as_str(),
+		&Settings {
+			namespace: schema.clone(),
+			..Default::default()
+		},
+	)
+	.await
+	.unwrap();
+
+	for i in 0..10 {
+		common::start_agent_on_node(
+			&app,
+			&token,
+			"acme",
+			&format!("Restart member {i}"),
+			"Reply",
+			None,
+			"research",
+		)
+		.await;
+	}
+
+	let (stop1, handle1) = start_worker_pool(&f, &schema, 4, 200).await;
+	let runs = wait_for_runs(&f, 10, |runs| {
+		runs.iter().all(|r| {
+			matches!(&r.state, RunState::Waiting(w) if matches!(w.as_ref(), WaitingState::Outage { outage_id: Some(_), .. }))
+		})
+	})
+	.await;
+
+	// Let the representative succeed and hold the first cohort mid-call.
+	*mode.lock().unwrap() = Mode::HoldCohort;
+	let rep_id = open_representative(&f).await;
+	let mut rep_run = runs.into_iter().find(|r| r.id == rep_id).unwrap();
+	common::advance_provider_retry(&f.store, &mut rep_run, false).await;
+
+	let start = Instant::now();
+	while cohort_entered.load(Ordering::SeqCst) < 2 {
+		assert!(
+			start.elapsed() < Duration::from_secs(20),
+			"cohort did not start calling"
+		);
+		tokio::time::sleep(Duration::from_millis(25)).await;
+	}
+
+	// Simulate worker crash/restart while cohort members are mid-call.
+	*mode.lock().unwrap() = Mode::Open;
+	handle1.abort();
+	drop(stop1);
+	release_barrier.notify_waiters();
+	// Wait for the 3-second worker leases to expire before starting the replacement worker.
+	tokio::time::sleep(Duration::from_secs(4)).await;
+
+	let (stop2, handle2) = start_worker_pool(&f, &schema, 4, 200).await;
+	let completed = wait_for_runs(&f, 10, |runs| {
+		runs.iter().all(|r| r.phase() == RunPhase::Completed)
+	})
+	.await;
+	assert_eq!(completed.len(), 10);
+
+	stop_worker_pool(stop2, handle2).await;
+	broker
+		.context
+		.delete_stream(&broker.stream_name)
+		.await
+		.unwrap();
+	common::cleanup(f, &url, &schema).await;
+}
+
+/// 3. Dropped `run_activations` publication: the `due` scan alone wakes the
+/// next representative and the cohort.
+#[rstest::rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dropped_run_activations_publication_still_wakes_representative_and_cohort_via_due_scan(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+	#[from(common::native_application)]
+	#[with(Default::default(), aidash_server::sse::Service::new(Default::default()), Arc::new(|router| router), runtime.clone())]
+	fixture: common::ApplicationFuture,
+) {
+	let fixture = fixture.await;
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application.clone();
+
+	let server = MockServiceWorker::new();
+	server.start().await;
+	let healthy = Arc::new(AtomicBool::new(false));
+	let healthy_h = healthy.clone();
+	server.handle(rest::post("/v1/chat/completions").respond_with(move |_| {
+		if healthy_h.load(Ordering::SeqCst) {
+			completion_chat()
+		} else {
+			MockResponse::json(json!({"error":{"message":"down"}})).with_status(503)
+		}
+	}));
+
+	let (_, token, _) = common::bootstrap(&f, &app, &server.url()).await;
+	let broker = Broker::provision(
+		&f.config.nats_url,
+		f.config.deployment.as_str(),
+		&Settings {
+			namespace: schema.clone(),
+			..Default::default()
+		},
+	)
+	.await
+	.unwrap();
+
+	for i in 0..7 {
+		common::start_agent_on_node(
+			&app,
+			&token,
+			"acme",
+			&format!("Dropped wake {i}"),
+			"Reply",
+			None,
+			"research",
+		)
+		.await;
+	}
+
+	let directory = tempfile::tempdir().unwrap();
+	let pause_file = directory.path().join("pause-consumers");
+	let worker = Harness {
+		federation: f.for_workers().await.unwrap(),
+	};
+	let settings = Settings {
+		namespace: schema.clone(),
+		slots: 2,
+		recovery: Duration::from_millis(200),
+		fallback: Duration::from_millis(200),
+		status: Duration::from_millis(250),
+		test_pause_file: Some(pause_file.clone()),
+		..Default::default()
+	};
+	let (stop, stopping) = tokio::sync::watch::channel(false);
+	let handle = tokio::spawn(async move {
+		let _ = worker.run_worker_with_settings(settings, stopping).await;
+	});
+
+	wait_for_runs(&f, 7, |runs| {
+		runs.iter().all(|r| {
+			matches!(&r.state, RunState::Waiting(w) if matches!(w.as_ref(), WaitingState::Outage { outage_id: Some(_), .. }))
+		})
+	})
+	.await;
+
+	// Pause NATS consumers so outage wake publications are dropped (purged from JetStream).
+	std::fs::write(&pause_file, b"pause").unwrap();
+	let rep_id = open_representative(&f).await;
+
+	// Make `open.due` due now, cancel the representative, and ensure the next
+	// representative's `outage` row is published & purged from NATS.
+	sqlx::query(
+		"UPDATE dependency_outages SET state = jsonb_set(state, '{open,due}', to_jsonb(clock_timestamp())) WHERE state->>'open' IS NOT NULL",
+	)
+	.execute(f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	let (status, _) = common::request(
+		&app,
+		&token,
+		"POST",
+		&format!("/api/runs/{rep_id}/control"),
+		json!({"action": "cancel"}),
+	)
+	.await;
+	assert_eq!(status, 200);
+
+	// Wait until the `outage` activation row is published to NATS, then purge the stream
+	// so NATS delivery is dropped and only the `due` recovery scan can wake the Run.
+	let start = Instant::now();
+	loop {
+		let published: i64 = sqlx::query_scalar(
+			"SELECT count(*) FROM run_activations WHERE reason = 'outage' AND published_at IS NOT NULL",
+		)
+		.fetch_one(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+		if published >= 1 {
+			break;
+		}
+		assert!(start.elapsed() < Duration::from_secs(10));
+		tokio::time::sleep(Duration::from_millis(25)).await;
+	}
+	broker
+		.context
+		.get_stream(&broker.stream_name)
+		.await
+		.unwrap()
+		.purge()
+		.await
+		.unwrap();
+
+	// Mark all `outage` obligations as already published in a future epoch so
+	// the publisher doesn't republish them while recovery scan handles them.
+	healthy.store(true, Ordering::SeqCst);
+	// Also test dropped cohort wakes by letting the `due` scan drive everything:
+	// keep consumers paused so NO NATS messages are ever delivered from here on!
+	let completed = wait_for_runs(&f, 7, |runs| {
+		runs.iter()
+			.filter(|r| r.id == rep_id)
+			.all(|r| r.phase() == RunPhase::Cancelled)
+			&& runs
+				.iter()
+				.filter(|r| r.id != rep_id)
+				.all(|r| r.phase() == RunPhase::Completed)
+	})
+	.await;
+	assert_eq!(completed.len(), 7);
+
+	std::fs::remove_file(&pause_file).unwrap();
+	stop_worker_pool(stop, handle).await;
+	broker
+		.context
+		.delete_stream(&broker.stream_name)
+		.await
+		.unwrap();
+	common::cleanup(f, &url, &schema).await;
+}
+
+/// 4. Representative cancel: the named next representative (earliest `joined`)
+/// probes within seconds and no other member wakes.
+#[rstest::rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn representative_cancel_wakes_only_earliest_joined_next_representative_within_seconds(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+	#[from(common::native_application)]
+	#[with(Default::default(), aidash_server::sse::Service::new(Default::default()), Arc::new(|router| router), runtime.clone())]
+	fixture: common::ApplicationFuture,
+) {
+	let fixture = fixture.await;
+	let (mut f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application.clone();
+
+	let openai = MockServiceWorker::new();
+	openai.start().await;
+	let calls = Arc::new(AtomicUsize::new(0));
+	let calls_h = calls.clone();
+	openai.handle(rest::post("/responses").respond_with(move |_| {
+		calls_h.fetch_add(1, Ordering::SeqCst);
+		MockResponse::json(json!({"error":{
+			"code":"subscription_sharing_usage_limit_exceeded","message":"limit detail"
+		}}))
+		.with_status(429)
+	}));
+
+	let model_id = format!("gpt-cancel-{}", Uuid::new_v4().simple());
+	let agent_id = install_plan_connection(&mut f, "acme", "alice", &model_id, &openai.url()).await;
+	app.context.set_singleton(f.clone());
+	let (_, token, _) = common::bootstrap(&f, &app, &openai.url()).await;
+
+	let broker = Broker::provision(
+		&f.config.nats_url,
+		f.config.deployment.as_str(),
+		&Settings {
+			namespace: schema.clone(),
+			..Default::default()
+		},
+	)
+	.await
+	.unwrap();
+
+	for i in 0..6 {
+		common::start_agent_on_node(
+			&app,
+			&token,
+			"acme",
+			&format!("Cancel rep {i}"),
+			"Answer",
+			None,
+			&agent_id,
+		)
+		.await;
+	}
+
+	let (stop, handle) = start_worker_pool(&f, &schema, 2, 200).await;
+	let before_cancel = wait_for_runs(&f, 6, |runs| {
+		runs.iter().all(|r| {
+			matches!(&r.state, RunState::Waiting(w) if matches!(w.as_ref(), WaitingState::Outage { cadence: OutageCadence::PlanAllowance, outage_id: Some(_), .. }))
+		})
+	})
+	.await;
+	assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+	let rep_id = open_representative(&f).await;
+	// Determine the earliest-joined non-representative member from dependency_outages.
+	let joined_json: Value = sqlx::query_scalar(
+		"SELECT state #> '{open,joined}' FROM dependency_outages WHERE state->>'open' IS NOT NULL LIMIT 1",
+	)
+	.fetch_one(f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	let next_rep = joined_json
+		.as_object()
+		.unwrap()
+		.iter()
+		.filter_map(|(id, ts)| {
+			let uuid = Uuid::parse_str(id).ok()?;
+			if uuid == rep_id {
+				return None;
+			}
+			let at = serde_json::from_value::<chrono::DateTime<chrono::Utc>>(ts.clone()).ok()?;
+			Some((at, uuid))
+		})
+		.min()
+		.unwrap()
+		.1;
+
+	// Set open.due to now so the next representative is immediately eligible to probe on handoff.
+	sqlx::query(
+		"UPDATE dependency_outages SET state = jsonb_set(state, '{open,due}', to_jsonb(clock_timestamp())) WHERE state->>'open' IS NOT NULL",
+	)
+	.execute(f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+
+	let revs_before: BTreeMap<Uuid, i64> =
+		before_cancel.iter().map(|r| (r.id, r.revision)).collect();
+	let cancel_at = Instant::now();
+	let (status, _) = common::request(
+		&app,
+		&token,
+		"POST",
+		&format!("/api/runs/{rep_id}/control"),
+		json!({"action": "cancel"}),
+	)
+	.await;
+	assert_eq!(status, 200);
+
+	// The named next representative must probe within seconds.
+	while calls.load(Ordering::SeqCst) < 2 {
+		assert!(
+			cancel_at.elapsed() < Duration::from_secs(5),
+			"next representative did not probe within 5s"
+		);
+		tokio::time::sleep(Duration::from_millis(25)).await;
+	}
+	wait_for_runs(&f, 6, |runs| {
+		runs.iter()
+			.find(|r| r.id == next_rep)
+			.is_some_and(|r| r.revision > revs_before[&next_rep] && r.lease_owner.is_none())
+	})
+	.await;
+
+	// Give any stray wakes a moment, then verify no other member woke.
+	tokio::time::sleep(Duration::from_millis(500)).await;
+	assert_eq!(
+		calls.load(Ordering::SeqCst),
+		2,
+		"only next representative probed"
+	);
+	assert_eq!(open_representative(&f).await, next_rep);
+	let after = f.store.runs(&TEST_FIXTURE).await.unwrap();
+	for r in &after {
+		if r.id != rep_id && r.id != next_rep {
+			assert_eq!(
+				r.revision, revs_before[&r.id],
+				"bystander run {} woke unexpectedly",
+				r.id
+			);
+			assert_eq!(event_count(&f, r.id, "execution.outage_resumed").await, 0);
+		}
+	}
+	let outage_wakes: Vec<Uuid> =
+		sqlx::query_scalar("SELECT run_id FROM run_activations WHERE reason = 'outage'")
+			.fetch_all(f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert_eq!(outage_wakes, vec![next_rep]);
+
+	stop_worker_pool(stop, handle).await;
+	broker
+		.context
+		.delete_stream(&broker.stream_name)
+		.await
+		.unwrap();
+	common::cleanup(f, &url, &schema).await;
+}

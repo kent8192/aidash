@@ -602,6 +602,7 @@ async fn submit(
 					asked: None,
 					started_at,
 					next_try: now + chrono::Duration::seconds(10),
+					outage_id: None,
 				})));
 			}
 			if code == ExecutionPodErrorCode::PodUnavailable {

@@ -348,6 +348,23 @@ impl ExecutionStore for RunStore {
 			.map(|_| ())
 			.map_err(Into::into)
 	}
+	async fn outage_turn(
+		&self,
+		run: Uuid,
+		outage_id: &str,
+		now: chrono::DateTime<chrono::Utc>,
+	) -> Result<aidash_application::ports::activation::OutageTurn> {
+		self.store
+			.outage_turn(&self.scope, run, outage_id, now)
+			.await
+			.map_err(Into::into)
+	}
+	async fn release_lease(&self, run: Uuid, token: Uuid) -> Result<()> {
+		self.store
+			.release_lease(&self.scope, run, token)
+			.await
+			.map_err(Into::into)
+	}
 	async fn closing_prefix_enabled(&self, run: &Run) -> Result<bool> {
 		Ok(crate::apps::knowledge::repositories::closing_prefixes::enabled(self, run.id).await?)
 	}

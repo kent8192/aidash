@@ -360,6 +360,10 @@ name = "providers"
 path = "src/apps/execution/tests/provider_suite.rs"
 
 [[test]]
+name = "outage_turn_wakes"
+path = "src/apps/execution/tests/outage_turn_wakes.rs"
+
+[[test]]
 name = "record_constraints"
 path = "src/apps/execution/tests/record_constraints.rs"
 

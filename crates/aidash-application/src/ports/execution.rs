@@ -12,6 +12,7 @@ use aidash_domain::{
 	*,
 };
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc};
 use uuid::Uuid;
@@ -178,6 +179,19 @@ pub trait ExecutionStore: Send + Sync {
 	/// accepted, in the same transaction. When the stale-input check rejects the
 	/// save, the pending attempt is closed as discarded instead.
 	async fn save_run(&self, run: &Run, token: Uuid, event: &str) -> Result<()>;
+	/// Whether a Run waiting on a shared Outage may take its turn now.
+	async fn outage_turn(
+		&self,
+		_run: Uuid,
+		_outage_id: &str,
+		_now: DateTime<Utc>,
+	) -> Result<crate::ports::activation::OutageTurn> {
+		Ok(crate::ports::activation::OutageTurn::Now)
+	}
+	/// Release the worker lease without bumping revision or emitting an event.
+	async fn release_lease(&self, _run: Uuid, _token: Uuid) -> Result<()> {
+		Ok(())
+	}
 	/// Closing Extraction keeps a prefix only for Runs whose Requester opted in.
 	async fn closing_prefix_enabled(&self, _run: &Run) -> Result<bool> {
 		Ok(false)

@@ -44,39 +44,46 @@ struct ProviderRelease {
 	/// When a cohort slot was granted but its member has not called yet.
 	#[serde(default)]
 	idle: BTreeMap<Uuid, Time>,
+	/// Reason of the outage that opened this release (for safety-net cadence).
+	#[serde(default)]
+	reason: Option<String>,
 }
 
 impl ProviderRelease {
-	fn new(since: Time, members: BTreeSet<Uuid>) -> Self {
+	fn new(since: Time, members: BTreeSet<Uuid>, reason: Option<String>) -> Self {
 		let mut release = Self {
 			since,
 			members,
 			cohort: BTreeMap::new(),
 			confirmed: BTreeSet::new(),
 			idle: BTreeMap::new(),
+			reason,
 		};
 		release.select_cohort(since);
 		release
 	}
 
-	fn select_cohort(&mut self, now: Time) {
+	fn select_cohort(&mut self, now: Time) -> Vec<Uuid> {
 		if self.cohort.is_empty() {
-			for id in self.members.iter().take(5) {
-				self.cohort.insert(*id, None);
-				self.idle.insert(*id, now);
+			let selected: Vec<Uuid> = self.members.iter().take(5).copied().collect();
+			for &id in &selected {
+				self.cohort.insert(id, None);
+				self.idle.insert(id, now);
 			}
+			return selected;
 		}
+		Vec::new()
 	}
 
-	fn remove(&mut self, run: Uuid, now: Time) {
+	fn remove(&mut self, run: Uuid, now: Time) -> Vec<Uuid> {
 		self.members.remove(&run);
 		self.cohort.remove(&run);
 		self.idle.remove(&run);
-		self.select_cohort(now);
+		self.select_cohort(now)
 	}
 
 	/// A slot may not hold the next group for more than a minute without a call.
-	fn expire(&mut self, now: Time) {
+	fn expire(&mut self, now: Time) -> Vec<Uuid> {
 		let expired: Vec<Uuid> = self
 			.cohort
 			.iter()
@@ -91,7 +98,7 @@ impl ProviderRelease {
 			self.cohort.remove(&run);
 			self.idle.remove(&run);
 		}
-		self.select_cohort(now);
+		self.select_cohort(now)
 	}
 
 	fn holds(&self, run: Uuid, lease: Uuid) -> bool {
@@ -112,9 +119,91 @@ fn read_release<'de, D: serde::Deserializer<'de>>(
 	Ok(
 		Option::<Stored>::deserialize(d)?.map(|stored| match stored {
 			Stored::Cohort(release) => release,
-			Stored::Window((since, _, members)) => ProviderRelease::new(since, members),
+			Stored::Window((since, _, members)) => ProviderRelease::new(since, members, None),
 		}),
 	)
+}
+
+fn next_representative(open: &Open, excluding: Option<Uuid>) -> Option<Uuid> {
+	open.members
+		.iter()
+		.copied()
+		.filter(|id| Some(*id) != excluding)
+		.min_by_key(|id| (open.joined.get(id).copied().unwrap_or(open.started), *id))
+}
+
+async fn wake_runs(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	kind: &str,
+	transition: &'static str,
+	runs: &[Uuid],
+) -> Result<()> {
+	if runs.is_empty() {
+		return Ok(());
+	}
+	crate::apps::execution::activation::repositories::durable::request_many_in(tx, runs, "outage")
+		.await?;
+	metrics::counter!(
+		"aidash_outage_wakes_total",
+		"kind" => kind.to_owned(),
+		"transition" => transition
+	)
+	.increment(runs.len() as u64);
+	Ok(())
+}
+
+struct Wake {
+	runs: Vec<Uuid>,
+	transition: &'static str,
+}
+
+pub(crate) fn turn_for_state(
+	value: &serde_json::Value,
+	kind: &str,
+	run: Uuid,
+	now: Time,
+) -> Result<aidash_application::ports::activation::OutageTurn> {
+	use aidash_application::ports::activation::OutageTurn;
+	let state: State = serde_json::from_value(value.clone())?;
+	if let Some(open) = &state.open {
+		if open.members.contains(&run) {
+			return Ok(if open.representative == run {
+				let due = open.lease.map_or(open.due, |(_, expiry)| expiry);
+				if due <= now {
+					OutageTurn::Now
+				} else {
+					OutageTurn::At {
+						due,
+						kind: kind.to_owned(),
+					}
+				}
+			} else {
+				OutageTurn::Wait {
+					kind: kind.to_owned(),
+				}
+			});
+		}
+		if state.release.is_none() {
+			return Ok(OutageTurn::Now);
+		}
+	}
+	if let Some(release) = &state.release {
+		if release.confirmed.contains(&run) || !release.members.contains(&run) {
+			return Ok(OutageTurn::Now);
+		}
+		return Ok(match release.cohort.get(&run) {
+			Some(None) => OutageTurn::Now,
+			Some(Some((_, until))) if *until <= now => OutageTurn::Now,
+			Some(Some((_, until))) => OutageTurn::At {
+				due: *until,
+				kind: kind.to_owned(),
+			},
+			None => OutageTurn::Wait {
+				kind: kind.to_owned(),
+			},
+		});
+	}
+	Ok(OutageTurn::Now)
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -162,6 +251,14 @@ impl Gate {
 	}
 
 	async fn change<T: Send>(&self, change: impl FnOnce(&mut State) -> T + Send) -> Result<T> {
+		self.change_with_wakes(|state| (change(state), Vec::new()))
+			.await
+	}
+
+	async fn change_with_wakes<T: Send>(
+		&self,
+		change: impl FnOnce(&mut State) -> (T, Vec<Wake>) + Send,
+	) -> Result<T> {
 		let scope = TenancyScope::tenant(&self.tenant)?;
 		let mut tx = self.pool.begin(&scope).await?;
 		let load = || {
@@ -201,10 +298,13 @@ impl Gate {
 		}
 		let row = row.ok_or_else(|| crate::Error::Conflict("dependency scope changed".into()))?;
 		let mut state: State = serde_json::from_value(row.state.0.clone())?;
-		let result = change(&mut state);
+		let (result, wakes) = change(&mut state);
 		let updated = serde_json::to_value(state)?;
 		if updated != row.state.0 {
 			save_state(&mut *tx, &self.id, updated).await?;
+		}
+		for wake in wakes {
+			wake_runs(&mut *tx, self.kind, wake.transition, &wake.runs).await?;
 		}
 		tx.commit().await?;
 		Ok(result)
@@ -221,9 +321,31 @@ impl Gate {
 			service: self.kind.into(),
 			reason: reason.to_owned(),
 			asked: asked.map(str::to_owned),
+			outage_id: Some(self.id.clone()),
 			started_at,
 			next_try,
 		}
+	}
+
+	fn probe_at(&self, now: Time, reason: &str, attempt: u32, minimum: Duration) -> Time {
+		let seconds = if reason == "plan_allowance" {
+			3600
+		} else if attempt <= 5 {
+			1_i64 << attempt
+		} else if matches!(self.kind, "Execution Pod" | "Runner") {
+			30
+		} else {
+			300
+		};
+		let permille = 800 + (Uuid::new_v4().as_u128() % 401) as i64;
+		now + minimum.max(Duration::milliseconds(seconds * permille))
+	}
+
+	fn safety_net_wake(&self, now: Time, reason: &str) -> Time {
+		let cadence = aidash_domain::run_state::OutageCadence::for_dependency(self.kind, reason);
+		let seconds = cadence.safety_net_seconds(self.kind);
+		let permille = 800 + (Uuid::new_v4().as_u128() % 401) as i64;
+		now + Duration::milliseconds(seconds * permille)
 	}
 
 	/// How long a representative lease survives without a renewal. The probe
@@ -239,7 +361,7 @@ impl Gate {
 
 	pub(super) async fn admit(&self, timeout: Duration) -> aidash_application::Result<Ticket> {
 		let decision = self
-			.change(|state| {
+			.change_with_wakes(|state| {
 				let now = Utc::now();
 				if let Some(open) = &mut state.open {
 					let since = *open.joined.entry(self.run).or_insert(
@@ -251,20 +373,22 @@ impl Gate {
 					);
 					open.members.insert(self.run);
 					let due = open.lease.map_or(open.due, |(_, expiry)| expiry);
-					// Give the elected Run two seconds to claim a due retry. A cancelled
-					// or stopped worker cannot strand the other Runs.
-					let eligible = if open.representative == self.run {
-						due
-					} else {
-						due + Duration::seconds(2)
-					};
-					if now < eligible {
-						return Err(self.wait(
-							&open.reason,
-							since,
-							eligible.min(now + Duration::seconds(30)),
-							open.asked.as_deref(),
-						));
+					if open.representative != self.run {
+						return (
+							Err(self.wait(
+								&open.reason,
+								since,
+								self.safety_net_wake(now, &open.reason),
+								open.asked.as_deref(),
+							)),
+							Vec::new(),
+						);
+					}
+					if now < due {
+						return (
+							Err(self.wait(&open.reason, since, due, open.asked.as_deref())),
+							Vec::new(),
+						);
 					}
 					let lease = Uuid::new_v4();
 					let span = if self.kind == "Provider" {
@@ -275,51 +399,95 @@ impl Gate {
 					};
 					open.lease = Some((lease, now + span));
 					open.representative = self.run;
-					return Ok(Ticket {
-						generation: state.generation,
-						lease: Some(lease),
-					});
+					return (
+						Ok(Ticket {
+							generation: state.generation,
+							lease: Some(lease),
+						}),
+						Vec::new(),
+					);
 				}
 				if let Some(release) = &mut state.release {
-					release.expire(now);
+					let mut newly_selected = release.expire(now);
 					if release.members.is_empty() {
 						state.release = None;
-						return Ok(Ticket {
-							generation: state.generation,
-							lease: None,
-						});
+						return (
+							Ok(Ticket {
+								generation: state.generation,
+								lease: None,
+							}),
+							Vec::new(),
+						);
 					}
 					if release.confirmed.contains(&self.run) {
-						return Ok(Ticket {
-							generation: state.generation,
-							lease: None,
-						});
+						let wakes = if newly_selected.is_empty() {
+							Vec::new()
+						} else {
+							vec![Wake {
+								runs: newly_selected,
+								transition: "cohort",
+							}]
+						};
+						return (
+							Ok(Ticket {
+								generation: state.generation,
+								lease: None,
+							}),
+							wakes,
+						);
 					}
 					release.members.insert(self.run);
-					release.select_cohort(now);
+					newly_selected.extend(release.select_cohort(now));
 					if let Some(slot) = release.cohort.get_mut(&self.run)
 						&& slot.is_none_or(|(_, until)| until <= now)
 					{
 						let lease = Uuid::new_v4();
 						*slot = Some((lease, now + timeout + Duration::seconds(5)));
 						release.idle.remove(&self.run);
-						return Ok(Ticket {
-							generation: state.generation,
-							lease: Some(lease),
-						});
+						newly_selected.retain(|id| *id != self.run);
+						let wakes = if newly_selected.is_empty() {
+							Vec::new()
+						} else {
+							vec![Wake {
+								runs: newly_selected,
+								transition: "cohort",
+							}]
+						};
+						return (
+							Ok(Ticket {
+								generation: state.generation,
+								lease: Some(lease),
+							}),
+							wakes,
+						);
 					}
-					// Wake on the next group change, or after ten seconds.
-					return Err(self.wait(
-						"resuming",
-						release.since,
-						now + Duration::seconds(10),
-						None,
-					));
+					let next_try = match release.cohort.get(&self.run) {
+						Some(Some((_, until))) => *until,
+						_ => self
+							.safety_net_wake(now, release.reason.as_deref().unwrap_or("resuming")),
+					};
+					let reason = if release.reason.as_deref() == Some("plan_allowance") {
+						"plan_allowance"
+					} else {
+						"resuming"
+					};
+					let wakes = if newly_selected.is_empty() {
+						Vec::new()
+					} else {
+						vec![Wake {
+							runs: newly_selected,
+							transition: "cohort",
+						}]
+					};
+					return (Err(self.wait(reason, release.since, next_try, None)), wakes);
 				}
-				Ok(Ticket {
-					generation: state.generation,
-					lease: None,
-				})
+				(
+					Ok(Ticket {
+						generation: state.generation,
+						lease: None,
+					}),
+					Vec::new(),
+				)
 			})
 			.await?;
 		decision.map_err(|wait| aidash_application::Error::Port(Box::new(wait)))
@@ -413,17 +581,7 @@ impl Gate {
 							.map(|_| "operator")
 					})
 					.map(str::to_owned);
-				let seconds = if reason == "plan_allowance" {
-					3600
-				} else if open.attempt <= 5 {
-					1_i64 << open.attempt
-				} else if matches!(self.kind, "Execution Pod" | "Runner") {
-					30
-				} else {
-					300
-				};
-				let permille = 800 + (Uuid::new_v4().as_u128() % 401) as i64;
-				open.due = now + minimum.max(Duration::milliseconds(seconds * permille));
+				open.due = self.probe_at(now, reason, open.attempt, minimum);
 			} else if minimum > Duration::zero() {
 				open.due = open.due.max(now + minimum);
 			}
@@ -434,7 +592,7 @@ impl Gate {
 					if open.representative == self.run {
 						open.due
 					} else {
-						open.due.min(now + Duration::seconds(30))
+						self.safety_net_wake(now, &open.reason)
 					}
 					.max(now + Duration::milliseconds(100)),
 					open.asked.as_deref(),
@@ -447,33 +605,63 @@ impl Gate {
 	pub(super) async fn answered(&self, ticket: Ticket) {
 		let Some(lease) = ticket.lease else { return };
 		let result = self
-			.change(|state| {
+			.change_with_wakes(|state| {
 				if state.generation != ticket.generation {
-					return;
+					return ((), Vec::new());
 				}
+				let now = Utc::now();
 				if let Some(release) = &mut state.release {
 					if release.holds(self.run, lease) {
 						// The first resumed call answered: this member leaves the
 						// confirmation group whether or not it succeeded.
 						release.confirmed.insert(self.run);
-						release.remove(self.run, Utc::now());
+						let newly_selected = release.remove(self.run, now);
 						if release.members.is_empty() {
 							state.release = None;
 						}
+						let wakes = if newly_selected.is_empty() {
+							Vec::new()
+						} else {
+							vec![Wake {
+								runs: newly_selected,
+								transition: "cohort",
+							}]
+						};
+						return ((), wakes);
 					}
-					return;
+					return ((), Vec::new());
 				}
 				if state.open.as_ref().and_then(|o| o.lease).map(|v| v.0) != Some(lease) {
-					return;
+					return ((), Vec::new());
 				}
 				let mut open = state.open.take().expect("lease matched");
 				state.generation += 1;
 				open.members.remove(&self.run);
+				open.joined.remove(&self.run);
 				if self.kind == "Provider" && !open.members.is_empty() {
-					let mut release = ProviderRelease::new(Utc::now(), open.members);
+					let mut release = ProviderRelease::new(now, open.members, Some(open.reason));
 					release.confirmed.insert(self.run);
+					let cohort: Vec<Uuid> = release.cohort.keys().copied().collect();
 					state.release = Some(release);
+					return (
+						(),
+						vec![Wake {
+							runs: cohort,
+							transition: "recovery",
+						}],
+					);
 				}
+				if !open.members.is_empty() {
+					let members: Vec<Uuid> = open.members.into_iter().collect();
+					return (
+						(),
+						vec![Wake {
+							runs: members,
+							transition: "recovery",
+						}],
+					);
+				}
+				((), Vec::new())
 			})
 			.await;
 		if let Err(error) = result {
@@ -635,26 +823,48 @@ impl Gate {
 	pub(super) async fn yield_retry(&self, ticket: Ticket) {
 		if let Some(lease) = ticket.lease {
 			let result = self
-				.change(|state| {
+				.change_with_wakes(|state| {
+					let now = Utc::now();
 					if state.generation == ticket.generation
 						&& let Some(release) = &mut state.release
 						&& release.holds(self.run, lease)
 					{
 						// No provider call happened, so this member does not confirm
 						// the stage and does not hold its slot for the next group.
-						release.remove(self.run, Utc::now());
+						let newly_selected = release.remove(self.run, now);
 						if release.members.is_empty() {
 							state.release = None;
 						}
-						return;
+						let wakes = if newly_selected.is_empty() {
+							Vec::new()
+						} else {
+							vec![Wake {
+								runs: newly_selected,
+								transition: "cohort",
+							}]
+						};
+						return ((), wakes);
 					}
 					if let Some(open) = &mut state.open
 						&& state.generation == ticket.generation
 						&& open.lease.map(|(id, _)| id) == Some(lease)
 					{
 						open.lease = None;
-						open.due = Utc::now() + Duration::seconds(2);
+						open.due = now + Duration::seconds(2);
+						if open.representative == self.run
+							&& let Some(next) = next_representative(open, Some(self.run))
+						{
+							open.representative = next;
+							return (
+								(),
+								vec![Wake {
+									runs: vec![next],
+									transition: "representative",
+								}],
+							);
+						}
 					}
+					((), Vec::new())
 				})
 				.await;
 			if let Err(error) = result {
@@ -696,7 +906,7 @@ impl Gate {
 					started: now,
 					reason: reason.to_owned(),
 					attempt: 1,
-					due: now + Duration::seconds(30),
+					due: self.probe_at(now, reason, 1, Duration::zero()),
 					representative: self.run,
 					lease: None,
 					members,
@@ -705,9 +915,22 @@ impl Gate {
 				});
 			}
 			let open = state.open.as_mut().expect("outage opened");
+			let since =
+				*open
+					.joined
+					.entry(self.run)
+					.or_insert(if open.members.contains(&self.run) {
+						open.started
+					} else {
+						now
+					});
 			open.members.insert(self.run);
-			let since = *open.joined.entry(self.run).or_insert(now);
-			self.wait(&open.reason, since, open.due, open.asked.as_deref())
+			let next_try = if open.representative == self.run {
+				open.due
+			} else {
+				self.safety_net_wake(now, &open.reason)
+			};
+			self.wait(&open.reason, since, next_try, open.asked.as_deref())
 		})
 		.await
 	}
@@ -967,6 +1190,80 @@ async fn save_state(
 	Ok(())
 }
 
+/// Count parked Runs in open or releasing dependency outages per kind.
+pub(crate) async fn parked_counts(
+	pool: &crate::database::native::Pool,
+	scope: DeploymentScopeReason,
+) -> Result<BTreeMap<String, usize>> {
+	use reinhardt::query::{Condition, Expr, ExprTrait as _};
+	let mut tx = pool.begin(&TenancyScope::Deployment(scope)).await?;
+	let sql = Query::select()
+		.columns(["kind", "state"].map(Alias::new))
+		.from(Alias::new("dependency_outages"))
+		.cond_where(
+			Condition::any()
+				.add(Expr::cust("state->>'open'").is_not_null())
+				.add(Expr::cust("state->>'release'").is_not_null()),
+		)
+		.to_string(PostgresQueryBuilder);
+	let rows: Vec<(String, serde_json::Value)> = crate::database::native::query_as(&sql)
+		.columns(&["kind", "state"])
+		.fetch_all(&mut *tx)
+		.await?;
+	tx.commit().await?;
+	let mut counts = BTreeMap::new();
+	for (kind, value) in rows {
+		let state: State = serde_json::from_value(value)?;
+		let parked = state.open.as_ref().map_or(0, |open| open.members.len())
+			+ state
+				.release
+				.as_ref()
+				.map_or(0, |release| release.members.len());
+		*counts.entry(kind).or_insert(0) += parked;
+	}
+	Ok(counts)
+}
+
+/// Expire idle (60 s) or expired cohort slots in `ProviderRelease` and wake the
+/// newly selected cohort Runs inside the same transaction.
+pub(crate) async fn expire_releases(pool: &crate::database::native::Pool) -> Result<()> {
+	use reinhardt::query::{Expr, ExprTrait as _, LockBehavior, LockType};
+	let mut tx = pool
+		.begin(&TenancyScope::Deployment(
+			aidash_application::tenancy::DeploymentScopeReason::ActivationClaim,
+		))
+		.await?;
+	let sql = Query::select()
+		.columns(["id", "kind", "state"].map(Alias::new))
+		.from(Alias::new(DependencyOutage::table_name()))
+		.and_where(Expr::cust("state->>'release'").is_not_null())
+		.lock(LockType::Update)
+		.lock_behavior(LockBehavior::SkipLocked)
+		.to_string(PostgresQueryBuilder);
+	let rows: Vec<(String, String, serde_json::Value)> = crate::database::native::query_as(&sql)
+		.columns(&["id", "kind", "state"])
+		.fetch_all(&mut *tx)
+		.await?;
+	let now = Utc::now();
+	for (id, kind, value) in rows {
+		let mut state: State = serde_json::from_value(value.clone())?;
+		let mut newly_selected = Vec::new();
+		if let Some(release) = &mut state.release {
+			newly_selected = release.expire(now);
+			if release.members.is_empty() {
+				state.release = None;
+			}
+		}
+		let updated = serde_json::to_value(state)?;
+		if updated != value {
+			save_state(&mut *tx, &id, updated).await?;
+			wake_runs(&mut *tx, &kind, "cohort", &newly_selected).await?;
+		}
+	}
+	tx.commit().await?;
+	Ok(())
+}
+
 /// Release a paused or cancelled Run in the same transaction as the control
 /// decision. Lock matching dependencies in stable order across cascades.
 pub(super) async fn detach(
@@ -976,7 +1273,7 @@ pub(super) async fn detach(
 	use reinhardt::query::{Expr, LockType, Order, SimpleExpr};
 	let member = serde_json::json!([run]);
 	let sql = Query::select()
-		.columns(["id", "state"].map(Alias::new))
+		.columns(["id", "kind", "state"].map(Alias::new))
 		.from(Alias::new(DependencyOutage::table_name()))
 		.and_where(SimpleExpr::CustomWithExpr(
 			"((state->'open'->'members') @> ?::jsonb OR COALESCE(state->'release'->'members', state->'release'->2) @> ?::jsonb)".into(),
@@ -988,19 +1285,25 @@ pub(super) async fn detach(
 		.order_by(Alias::new("id"), Order::Asc)
 		.lock(LockType::Update)
 		.to_string(PostgresQueryBuilder);
-	let rows: Vec<(String, serde_json::Value)> = crate::database::native::query_as(&sql)
-		.columns(&["id", "state"])
+	let rows: Vec<(String, String, serde_json::Value)> = crate::database::native::query_as(&sql)
+		.columns(&["id", "kind", "state"])
 		.fetch_all(&mut *tx)
 		.await?;
-	for (id, value) in rows {
+	let now = Utc::now();
+	for (id, kind, value) in rows {
 		let mut state: State = serde_json::from_value(value)?;
+		let mut wakes = Vec::new();
 		if let Some(open) = &mut state.open {
 			open.members.remove(&run);
 			open.joined.remove(&run);
-			if let Some(next) = open.members.first().copied() {
+			if let Some(next) = next_representative(open, None) {
 				if open.representative == run {
 					open.representative = next;
 					open.lease = None;
+					wakes.push(Wake {
+						runs: vec![next],
+						transition: "representative",
+					});
 				}
 			} else {
 				state.open = None;
@@ -1008,12 +1311,21 @@ pub(super) async fn detach(
 			}
 		}
 		if let Some(release) = &mut state.release {
-			release.remove(run, Utc::now());
+			let newly_selected = release.remove(run, now);
 			if release.members.is_empty() {
 				state.release = None;
 			}
+			if !newly_selected.is_empty() {
+				wakes.push(Wake {
+					runs: newly_selected,
+					transition: "cohort",
+				});
+			}
 		}
 		save_state(tx, &id, serde_json::to_value(state)?).await?;
+		for wake in wakes {
+			wake_runs(tx, &kind, wake.transition, &wake.runs).await?;
+		}
 	}
 	Ok(())
 }

@@ -906,6 +906,7 @@ async fn a_reached_plan_usage_limit_waits_an_hour_instead_of_failing(
 				service: "Provider".into(),
 				reason: "plan_allowance".into(),
 				asked: None,
+				outage_id: None,
 				started_at: now,
 				next_try: now + chrono::Duration::hours(1),
 			})

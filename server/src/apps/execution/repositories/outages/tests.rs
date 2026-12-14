@@ -40,12 +40,18 @@ async fn shared_retry_survives_restart_and_releases_provider_runs_in_waves(
 		.unwrap()
 		.unwrap();
 	assert!(wait.next_try >= wait.started_at + Duration::seconds(60));
+	let before_member_fail = Utc::now();
 	let member_wait = others[1]
 		.failed(concurrent, "rate_limit", Duration::seconds(60))
 		.await
 		.unwrap()
 		.unwrap();
-	assert!(member_wait.next_try <= Utc::now() + Duration::seconds(30));
+	let delay = member_wait.next_try - before_member_fail;
+	assert!(
+		delay >= Duration::seconds(235) && delay <= Duration::seconds(365),
+		"expected 5-minute safety net (±20% jitter), got {delay}"
+	);
+	assert_eq!(member_wait.outage_id.as_deref(), Some(first.id.as_str()));
 	let joined =
 		futures_util::future::join_all(others.iter().map(|gate| gate.admit(timeout))).await;
 	assert!(joined.into_iter().all(|result| matches!(result, Err(aidash_application::Error::Port(source)) if source.is::<DependencyWait>())));
@@ -262,4 +268,101 @@ async fn an_idle_confirmation_slot_and_a_prevented_retry_do_not_stall_the_next_g
 		.await
 		.unwrap();
 	assert!(waiting.admit(timeout).await.is_ok());
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn detach_names_earliest_joined_representative_and_arrival_election_is_gone(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	database.tenant("acme").await;
+	let pool = database.pool().await;
+	let first = Gate::new(&pool, "acme", "Provider", &["rep-order"], Uuid::new_v4());
+	let second = Gate::new(
+		&pool,
+		"acme",
+		"Provider",
+		&["rep-order"],
+		Uuid::from_u128(u128::MAX - 1),
+	);
+	let third = Gate::new(
+		&pool,
+		"acme",
+		"Provider",
+		&["rep-order"],
+		Uuid::from_u128(1),
+	);
+	let timeout = Duration::seconds(10);
+	let t0 = first.admit(timeout).await.unwrap();
+	first
+		.failed(t0, "unavailable", Duration::seconds(1))
+		.await
+		.unwrap();
+	// `second` joins before `third`, even though `third` has the smaller UUID.
+	assert!(second.admit(timeout).await.is_err());
+	tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+	assert!(third.admit(timeout).await.is_err());
+
+	// Even past `due + 2s`, non-representatives cannot take over by arrival order.
+	first
+		.change(|state| {
+			state.open.as_mut().unwrap().due = Utc::now() - Duration::seconds(10);
+		})
+		.await
+		.unwrap();
+	assert!(second.admit(timeout).await.is_err());
+	assert!(third.admit(timeout).await.is_err());
+
+	// Detaching `first` names `second` (earliest `joined`), not `third` (lowest UUID).
+	let mut tx = pool
+		.begin(&TenancyScope::tenant("acme").unwrap())
+		.await
+		.unwrap();
+	detach(&mut *tx, first.run).await.unwrap();
+	tx.commit().await.unwrap();
+	let rows = list(&pool, DeploymentScopeReason::DeploymentAdministratorList)
+		.await
+		.unwrap();
+	assert_eq!(rows[0].representative, second.run);
+	assert!(third.admit(timeout).await.is_err());
+	assert!(second.admit(timeout).await.is_ok());
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn refused_uses_adr_0184_cadence_for_representative_and_members(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	database.tenant("acme").await;
+	let pool = database.pool().await;
+	let rep = Gate::new(
+		&pool,
+		"acme",
+		"Execution Pod",
+		&["pod-refused"],
+		Uuid::new_v4(),
+	);
+	let member = Gate::new(
+		&pool,
+		"acme",
+		"Execution Pod",
+		&["pod-refused"],
+		Uuid::new_v4(),
+	);
+	let before = Utc::now();
+	let rep_wait = rep.refused("pod_unavailable").await.unwrap();
+	let rep_delay = rep_wait.next_try - before;
+	assert!(
+		rep_delay >= Duration::milliseconds(1500) && rep_delay <= Duration::milliseconds(2500),
+		"expected ~2s initial Pod retry, got {rep_delay}"
+	);
+	let before_member = Utc::now();
+	let member_wait = member.refused("pod_unavailable").await.unwrap();
+	let member_delay = member_wait.next_try - before_member;
+	assert!(
+		member_delay >= Duration::seconds(23) && member_delay <= Duration::seconds(37),
+		"expected ~30s Pod safety net, got {member_delay}"
+	);
 }

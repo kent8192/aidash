@@ -95,21 +95,45 @@ impl Harness {
 		&self,
 		stopping: tokio::sync::watch::Receiver<bool>,
 	) -> Result<()> {
-		let activation = crate::bootstrap::activation_driver(
-			self.federation.clone(),
-			crate::activation::Settings::from_env()?,
-			true,
-		);
-		aidash_harness::execution::run_worker(
+		self.run_worker_with_settings(crate::activation::Settings::from_env()?, stopping)
+			.await
+	}
+
+	/// Run the activation publisher, terminal delivery, and `settings.slots`
+	/// worker slots using explicit activation settings instead of env vars.
+	pub async fn run_worker_with_settings(
+		&self,
+		settings: crate::activation::Settings,
+		stopping: tokio::sync::watch::Receiver<bool>,
+	) -> Result<()> {
+		let slots = settings.slots.max(1);
+		let activation =
+			crate::bootstrap::activation_driver(self.federation.clone(), settings, true);
+		let repository: Arc<dyn aidash_application::ports::activation::ActivationRepository> =
+			Arc::new(crate::bootstrap::activation_repository(self.clone()));
+		let terminal: Arc<dyn aidash_application::ports::execution::terminal::TerminalRepository> =
+			Arc::new(crate::bootstrap::terminal_repository(&self.federation));
+		let leases: Arc<dyn aidash_application::ports::execution::worker::WorkerLeases> =
+			Arc::new(crate::bootstrap::worker_leases(&self.federation.store));
+		let mut workers = tokio::task::JoinSet::new();
+		for _ in 1..slots {
+			let activation = activation.clone();
+			let repository = repository.clone();
+			let stopping = stopping.clone();
+			workers.spawn(async move { activation.worker(repository, stopping).await });
+		}
+		let result = aidash_harness::execution::run_worker(
 			activation,
-			Arc::new(crate::bootstrap::activation_repository(self.clone())),
-			Arc::new(crate::bootstrap::terminal_repository(&self.federation)),
-			Arc::new(crate::bootstrap::worker_leases(&self.federation.store)),
+			repository,
+			terminal,
+			leases,
 			self.federation.config.lease_seconds,
 			stopping,
 		)
-		.await
-		.map_err(Into::into)
+		.await;
+		workers.abort_all();
+		while workers.join_next().await.is_some() {}
+		result.map_err(Into::into)
 	}
 }
 

@@ -102,6 +102,7 @@ async fn wait_outage(
 			cadence: every,
 			cause: current_cause,
 			asked: current_asked,
+			outage_id: current_outage_id,
 			..
 		} = wait.as_mut()
 		{
@@ -111,6 +112,7 @@ async fn wait_outage(
 			*every = cadence;
 			*current_cause = cause;
 			*current_asked = asked;
+			*current_outage_id = None;
 		} else {
 			// Activation wakes a wait no earlier than its retry (`activation::due`).
 			run.recovery.retry = Some(RetryState {
@@ -127,6 +129,7 @@ async fn wait_outage(
 			cadence,
 			cause,
 			asked,
+			outage_id: None,
 		})?;
 	}
 	store.save(run, token, "execution.outage_waiting").await?;
@@ -401,15 +404,22 @@ pub async fn recover(
 				cadence: current_cadence,
 				cause,
 				asked,
+				outage_id,
 				..
 			} = existing.as_mut()
 			{
+				let same_outage = outage_id.is_some() && *outage_id == wait.outage_id;
+				if same_outage && at <= *wake_at {
+					store.release_lease(&current, token).await?;
+					return Ok(false);
+				}
 				*waiting_for = service.into();
 				*started_at = wait.started_at;
 				*wake_at = at;
 				*current_cadence = cadence;
 				*cause = Some(wait.reason.clone());
 				*asked = wait.asked.clone();
+				*outage_id = wait.outage_id.clone();
 			} else {
 				current.recovery.retry = Some(RetryState { count: 0, at });
 			}
@@ -422,6 +432,7 @@ pub async fn recover(
 				cadence,
 				cause: Some(wait.reason.clone()),
 				asked: wait.asked.clone(),
+				outage_id: wait.outage_id.clone(),
 			})?;
 		}
 		store
