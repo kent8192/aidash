@@ -1881,15 +1881,32 @@ async fn explicit_memory_tools_apply_node_and_source_authority_to_another_person
 			.await
 			.unwrap();
 	let source_model = entry.config["model"].clone();
+	// A new Node already carries the Deployment-scoped approvals copied at its
+	// creation; approve only what it lacks, at the revision it holds.
+	let (status, catalog) = common::get(
+		&b.app,
+		&b.token,
+		&format!("/api/authorization/acme/catalog?node={sibling}"),
+	)
+	.await;
+	assert_eq!(status, 200, "{catalog}");
 	for dependency in [
 		source_model,
 		json!({"id":"research","version":AGENT_VERSION}),
 	] {
+		let current = catalog.as_array().unwrap().iter().find(|approval| {
+			approval["entry_id"] == dependency["id"]
+				&& approval["entry_version"] == dependency["version"]
+		});
+		if current.is_some_and(|approval| approval["enabled"] == true) {
+			continue;
+		}
+		let revision = current.map_or(json!(0), |approval| approval["revision"].clone());
 		let (status, approved) = common::post(
 			&b.app,
 			&b.token,
 			"/api/authorization/acme/catalog",
-			json!({"node":sibling,"entry":dependency,"expected_revision":0,"enabled":true}),
+			json!({"node":sibling,"entry":dependency,"expected_revision":revision,"enabled":true}),
 		)
 		.await;
 		assert_eq!(status, 200, "{approved}");
