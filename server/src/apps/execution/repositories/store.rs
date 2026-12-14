@@ -3703,7 +3703,6 @@ impl Store {
 			.collect())
 	}
 	pub async fn lease_run(&self, worker: Uuid, seconds: i32) -> Result<Option<Run>> {
-		let _ = super::outages::expire_releases(&self.pool).await;
 		let scope = &TenancyScope::Deployment(DeploymentScopeReason::ActivationClaim);
 		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
 		let mut cursor = self.recovery_cursors.execution.lock().await;

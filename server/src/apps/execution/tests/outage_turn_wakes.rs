@@ -399,6 +399,34 @@ async fn install_plan_connection(
 	agent_id
 }
 
+async fn start_worker_pool_with_settings(
+	f: &Federation,
+	settings: Settings,
+	slots: usize,
+) -> (
+	tokio::sync::watch::Sender<bool>,
+	tokio::task::JoinHandle<()>,
+) {
+	let worker = Harness {
+		federation: f.for_workers().await.unwrap(),
+	};
+	let (stop, stopping) = tokio::sync::watch::channel(false);
+	let handle = tokio::spawn(async move {
+		let mut workers = tokio::task::JoinSet::new();
+		for _ in 0..slots.max(1) {
+			let worker = worker.clone();
+			let mut single = settings.clone();
+			single.slots = 1;
+			let stopping = stopping.clone();
+			workers.spawn(async move {
+				let _ = worker.run_worker_with_settings(single, stopping).await;
+			});
+		}
+		while workers.join_next().await.is_some() {}
+	});
+	(stop, handle)
+}
+
 async fn start_worker_pool(
 	f: &Federation,
 	schema: &str,
@@ -408,22 +436,15 @@ async fn start_worker_pool(
 	tokio::sync::watch::Sender<bool>,
 	tokio::task::JoinHandle<()>,
 ) {
-	let worker = Harness {
-		federation: f.for_workers().await.unwrap(),
-	};
 	let settings = Settings {
 		namespace: schema.to_owned(),
-		slots,
+		slots: 1,
 		recovery: Duration::from_millis(recovery_ms),
 		fallback: Duration::from_millis(recovery_ms),
 		status: Duration::from_millis(250),
 		..Default::default()
 	};
-	let (stop, stopping) = tokio::sync::watch::channel(false);
-	let handle = tokio::spawn(async move {
-		let _ = worker.run_worker_with_settings(settings, stopping).await;
-	});
-	(stop, handle)
+	start_worker_pool_with_settings(f, settings, slots).await
 }
 
 async fn stop_worker_pool(
@@ -836,22 +857,16 @@ async fn dropped_run_activations_publication_still_wakes_representative_and_coho
 
 	let directory = tempfile::tempdir().unwrap();
 	let pause_file = directory.path().join("pause-consumers");
-	let worker = Harness {
-		federation: f.for_workers().await.unwrap(),
-	};
 	let settings = Settings {
 		namespace: schema.clone(),
-		slots: 4,
+		slots: 1,
 		recovery: Duration::from_millis(200),
 		fallback: Duration::from_millis(200),
 		status: Duration::from_millis(250),
 		test_pause_file: Some(pause_file.clone()),
 		..Default::default()
 	};
-	let (stop, stopping) = tokio::sync::watch::channel(false);
-	let handle = tokio::spawn(async move {
-		let _ = worker.run_worker_with_settings(settings, stopping).await;
-	});
+	let (stop, handle) = start_worker_pool_with_settings(&f, settings, 4).await;
 
 	wait_for_runs(&f, 4, |runs| {
 		runs.iter().all(|r| {

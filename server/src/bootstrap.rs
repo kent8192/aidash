@@ -923,6 +923,34 @@ impl RuntimeTasks {
 			)),
 		);
 		if worker_count > 0 {
+			let pool = federation.store.pool.clone();
+			let mut stopping = receiver.clone();
+			tasks.spawn_service(
+				"dependency release sweep",
+				runtime_task(async move {
+					loop {
+						if *stopping.borrow() {
+							return Ok(());
+						}
+						let delay_ms = 8_000 + (uuid::Uuid::new_v4().as_u128() % 4_001) as u64;
+						tokio::select! {
+							_ = stopping.changed() => {}
+							_ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {
+								if let Err(error) =
+									crate::apps::execution::repositories::outages::expire_releases(
+										&pool,
+									)
+									.await
+								{
+									tracing::warn!(%error, "dependency release sweep failed");
+								}
+							}
+						}
+					}
+				}),
+			);
+		}
+		if worker_count > 0 {
 			let harness = Harness {
 				federation: worker_runtime.clone(),
 			};

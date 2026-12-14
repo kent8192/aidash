@@ -505,7 +505,6 @@ async fn claim(store: &Store) -> Result<Box<dyn TransactionExecutor>> {
 }
 
 pub(super) async fn recover(store: &Store, seconds: i32) -> Result<Option<(Run, Uuid)>> {
-	let _ = crate::apps::execution::repositories::outages::expire_releases(&store.pool).await;
 	let mut tx = claim(store).await?;
 	let token = Uuid::new_v4();
 	let mut cursor = store.recovery_cursors.execution.lock().await;
@@ -532,7 +531,6 @@ pub(super) async fn recover(store: &Store, seconds: i32) -> Result<Option<(Run, 
 }
 
 pub(super) async fn observe(store: &Store) -> Result<()> {
-	let _ = crate::apps::execution::repositories::outages::expire_releases(&store.pool).await;
 	let (sql, values) = Query::select()
 		.expr_as(
 			Func::count(Expr::col(reinhardt::query::ColumnRef::Asterisk).into()),
