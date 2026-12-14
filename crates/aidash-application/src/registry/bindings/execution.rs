@@ -209,6 +209,23 @@ pub fn validate_bound_input(binding: &ResolvedBinding, input: &Value) -> Result<
 				identity.id, identity.version,
 			))
 		})?;
+		// A malformed selector is a correctable call, not evidence that a Skill changed.
+		// Leave well-formed digests to the provider's exact comparison with the pin.
+		let config = &binding.definition.config;
+		if config["provider"] == "core.skills@1" {
+			let requested = match config["operation"].as_str() {
+				Some("skill_load") => input.get("expected_digest"),
+				Some("skill_read") if input.get("skill").is_none() => input.get("digest"),
+				_ => None,
+			};
+			if let Some(value) = requested
+				&& !value
+					.as_str()
+					.is_some_and(aidash_domain::registry::rules::valid_digest)
+			{
+				return Err(Error::Invalid("INVALID_SKILL_DIGEST".into()));
+			}
+		}
 	}
 	Ok(())
 }
