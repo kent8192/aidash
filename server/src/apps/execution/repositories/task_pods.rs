@@ -1068,10 +1068,10 @@ pub(crate) mod pool;
 impl aidash_application::scratch::space_base::TaskPodDirectory for Store {
 	async fn expires_at(
 		&self,
-		fence: ExecutionFence,
+		placement: &TaskPlacement,
 		cleanup: bool,
 	) -> aidash_application::Result<i64> {
-		current_deadline(self, fence, cleanup)
+		current_deadline(self, placement, cleanup)
 			.await
 			.map_err(Into::into)
 	}
@@ -1541,7 +1541,8 @@ pub(crate) async fn purge_space(
 	Ok(())
 }
 
-async fn current_deadline(store: &Store, fence: ExecutionFence, cleanup: bool) -> Result<i64> {
+async fn current_deadline(store: &Store, placement: &TaskPlacement, cleanup: bool) -> Result<i64> {
+	let fence = placement.fence;
 	use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 	use reinhardt::query::{
 		Expr, ExprTrait as _, JoinType, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
@@ -1558,6 +1559,18 @@ async fn current_deadline(store: &Store, fence: ExecutionFence, cleanup: bool) -
 				Expr::col(("execution_task_pods", "layer_id"))
 					.equals(("execution_task_layers", "id")),
 			)
+			.and_where(
+				Expr::col(("execution_task_pods", "scratch_space_id"))
+					.eq(Expr::value(placement.scratch_space_id)),
+			)
+			.and_where(
+				Expr::col(("execution_task_layers", "id")).eq(Expr::value(placement.layer_id)),
+			)
+			.and_where(
+				Expr::col(("execution_task_layers", "scratch_space_id"))
+					.eq(Expr::value(placement.scratch_space_id)),
+			)
+			.and_where(Expr::col(("execution_task_pods", "task_id")).eq(Expr::value(fence.task_id)))
 			.and_where(Expr::col(("execution_task_pods", "id")).eq(Expr::value(fence.pod_id)))
 			.and_where(
 				Expr::col(("execution_task_pods", "generation"))

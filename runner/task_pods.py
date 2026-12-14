@@ -15,6 +15,27 @@ from runner_log import get_logger
 log = get_logger('task_pods')
 
 
+ADOPT_PLACEMENT = (
+    '/v2/pods/ensure',
+    '/v2/pods/delete',
+    '/v2/runs/stop',
+    '/v2/runs/stop_sessions',
+    '/v2/layer/checkpoint',
+    '/v2/layer/quiesce',
+)
+
+
+def confirms_layer_owner(owner, binding, deadline):
+    # ADR 0194 allows the server to move this Layer to a successor Task.
+    # Its directory checked the new owner in the same lookup as the lease.
+    return owner == {
+        'fence': {k: binding[k] for k in ('pod_id', 'pod_generation', 'task_id', 'task_generation')},
+        'layer_id': binding['layer_id'],
+        'scratch_space_id': binding['scratch_space_id'],
+        'expires_at': deadline,
+    }
+
+
 def placement(value, task):
     # The server sends the Pod's recorded capacity with every placement.
     if not isinstance(value, dict) or (set(value) - {'patch', 'inherited', 'capacity'}) != {
@@ -380,6 +401,13 @@ class TaskPods:
         from runner_journal import save
 
         binding = placement(body['placement'], task)
+        # Keep this authenticated server assertion out of the placement marker
+        # and never pass it on to an execution container.
+        owner = None
+        if 'confirmed_layer_owner' in body:
+            body = body.copy()
+            owner = body.pop('confirmed_layer_owner')
+        inspection = path == '/v2/layer/checkpoint' and body.get('inspect_only') is True
         logical = binding['scratch_space_id']
         if body.get('scratch_space_id', logical) != logical:
             raise ValueError('Scratch Space differs from Task placement')
@@ -400,7 +428,15 @@ class TaskPods:
                 same_layer = (
                     previous['layer_id'] == binding['layer_id']
                     and previous['scratch_space_id'] == logical
-                    and previous['task_id'] in (None, task)
+                    and previous['pod_id'] == pod
+                    and (
+                        previous['task_id'] in (None, task)
+                        or (
+                            path in ADOPT_PLACEMENT
+                            and ('inspect_only' not in body or inspection)
+                            and confirms_layer_owner(owner, binding, body.get('lease_expires_at'))
+                        )
+                    )
                 )
                 next_generation = binding['pod_generation'] > previous[
                     'pod_generation'
@@ -418,6 +454,20 @@ class TaskPods:
                         **fence_detail(binding, previous),
                         same_layer=same_layer, next_generation=next_generation, pool_claim=pool_claim,
                     )
+            # An ended Task must inspect before capture, even when its successor
+            # never ran. Keep the marker and the old writer intact for adoption.
+            if inspection:
+                import layer_checkpoint
+
+                if body.get('snapshot') is True:
+                    raise ValueError('inspect_only cannot be combined with snapshot')
+                # Runners predating the inventory protocol treat this as a write.
+                if not callable(getattr(layer_checkpoint, 'inspect_archive_state', None)):
+                    raise ValueError('checkpoint inspection is unavailable')
+                self.confirm(key, body['lease_expires_at'])
+                return dispatch(
+                    self.controller(binding), path, dict(body, scratch_space_id=allocation_key(binding)),
+                )
             if path == '/v2/layer/checkpoint' and previous is None and body.get('snapshot') is not True:
                 self.confirm(key, body['lease_expires_at'])
                 controller = self.controller(binding)
@@ -469,14 +519,7 @@ class TaskPods:
                 and path == '/v2/pods/ensure'
             )
             if previous != binding:
-                if not claim and path not in (
-                    '/v2/pods/ensure',
-                    '/v2/pods/delete',
-                    '/v2/runs/stop',
-                    '/v2/runs/stop_sessions',
-                    '/v2/layer/checkpoint',
-                    '/v2/layer/quiesce',
-                ):
+                if not claim and path not in ADOPT_PLACEMENT:
                     refuse_stale(
                         path, pod, previous, binding,
                         'the route may not adopt a newer placement',
