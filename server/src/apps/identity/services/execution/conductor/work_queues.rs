@@ -1580,6 +1580,19 @@ fn status_without_host_return(exec: &ItemExecution, name: &str) -> Option<ItemPa
 	}
 }
 
+fn item_completion_key(task: Uuid, attempt: u32) -> String {
+	format!("wq-item-complete:{task}:{attempt}")
+}
+
+// Message idempotency keys are unique across Threads, while queue names
+// and item IDs are local to a Card. Keep the notice type prefix intact.
+fn item_notice_key(card: Uuid, queue: &str, item: &str, event: &str, index: usize) -> String {
+	format!(
+		"{}{event}:{card}:{queue}:{item}:{index}",
+		aidash_domain::run_input::TEAM_NOTICE_PREFIX
+	)
+}
+
 /// A capacity return leaves `attempts` where it was, so the key also carries
 /// the return count to ask for a fresh Item Task (#1503 D11).
 fn item_task_key(key: &str, queue_name: &str, item_id: &str, capacity_returns: u32) -> String {
@@ -2328,9 +2341,12 @@ async fn settle_circuit_cancelled_items_in_tx(
 						state,
 						root_thread_id,
 						notice,
-						format!(
-							"{}queue:{queue_name}:{cancelled_id}:{index}",
-							aidash_domain::run_input::TEAM_NOTICE_PREFIX
+						item_notice_key(
+							root_thread_id,
+							queue_name,
+							cancelled_id,
+							"queue-cancel",
+							index,
 						),
 					)
 					.await?;
@@ -2571,10 +2587,7 @@ pub(crate) async fn fail_item_in_tx(
 	};
 
 	if let Some(conductor) = state.runtime.conductor {
-		let key = format!(
-			"{}wq-item-fail:{queue_name}:{item_id}",
-			aidash_domain::run_input::TEAM_NOTICE_PREFIX
-		);
+		let key = item_notice_key(root_thread_id, queue_name, item_id, "wq-item-fail", 0);
 		let msg = format!(
 			"Work Queue {:?} item {:?} failed (no result produced): {}",
 			queue_name, item_id, reason
@@ -2584,7 +2597,7 @@ pub(crate) async fn fail_item_in_tx(
 	if let Some(waiter) = waiter_name
 		&& let Some(run_id) = state.runtime.members.get(&waiter).and_then(|m| m.run)
 	{
-		let key = format!("wq-missing-result:{queue_name}:{item_id}");
+		let key = format!("wq-missing-result:{root_thread_id}:{queue_name}:{item_id}");
 		let msg = format!(
 			"Work Queue {:?} item {:?} (wave {}) failed without a result: {}",
 			queue_name, item_id, wave_id, reason
@@ -3495,7 +3508,7 @@ async fn participate_in_item_inner(
 					.or_else(|| item_links.get(&stop.thread))
 					.ok_or(Error::Forbidden)?;
 				let notice = stop.message();
-				let key = format!("queue-ceiling:{queue_name}:{item_id}:{index}");
+				let key = format!("queue-ceiling:{root}:{queue_name}:{item_id}:{index}");
 				Message::append_caused(
 					&mut **access.tx,
 					thread,
@@ -5022,7 +5035,7 @@ async fn settle_in_tx_inner(
 						thread,
 						"system",
 						&content,
-						&format!("queue-pass:{w_item_id}:{thread}"),
+						&format!("queue-pass:{root_thread_id}:{queue_name}:{w_item_id}:{thread}"),
 						None,
 						state.cause(),
 					)
@@ -5035,7 +5048,8 @@ async fn settle_in_tx_inner(
 						.get(&stop.thread)
 						.ok_or(Error::Forbidden)?;
 					let notice = stop.message();
-					let key = format!("queue-ceiling:{w_item_id}:{i}");
+					let key =
+						format!("queue-wave-ceiling:{root_thread_id}:{queue_name}:{w_item_id}:{i}");
 					Message::append_caused(
 						&mut **tx,
 						thread,
@@ -5074,9 +5088,12 @@ async fn settle_in_tx_inner(
 						&mut state,
 						root_thread_id,
 						notice,
-						format!(
-							"{}queue:{queue_name}:{w_item_id}:{index}",
-							aidash_domain::run_input::TEAM_NOTICE_PREFIX
+						item_notice_key(
+							root_thread_id,
+							&queue_name,
+							w_item_id,
+							"queue-wave",
+							index,
 						),
 					)
 					.await?;
@@ -5312,7 +5329,7 @@ async fn settle_in_tx_inner(
 					"Work Queue {:?} item {:?} did not settle: {err}",
 					queue_name, item_id
 				),
-				format!("wq-fold-fail:{queue_name}:{item_id}"),
+				format!("wq-fold-fail:{root_thread_id}:{queue_name}:{item_id}"),
 				state.cause(),
 			)
 			.await?;
@@ -5443,10 +5460,7 @@ async fn settle_in_tx_inner(
 				&mut state,
 				root_thread_id,
 				notice,
-				format!(
-					"{}queue:{queue_name}:{item_id}:{index}",
-					aidash_domain::run_input::TEAM_NOTICE_PREFIX
-				),
+				item_notice_key(root_thread_id, &queue_name, &item_id, "queue", index),
 			)
 			.await?;
 		}
@@ -5506,7 +5520,7 @@ async fn settle_in_tx_inner(
 					thread,
 					"system",
 					&content,
-					&format!("queue-pass:{item_id}:{thread}"),
+					&format!("queue-pass:{root_thread_id}:{queue_name}:{item_id}:{thread}"),
 					None,
 					state.cause(),
 				)
@@ -5519,7 +5533,7 @@ async fn settle_in_tx_inner(
 					.get(&stop.thread)
 					.ok_or(Error::Forbidden)?;
 				let notice = stop.message();
-				let key = format!("queue-ceiling:{item_id}:{i}");
+				let key = format!("queue-wave-ceiling:{root_thread_id}:{queue_name}:{item_id}:{i}");
 				Message::append_caused(
 					&mut **tx,
 					thread,
@@ -5558,10 +5572,7 @@ async fn settle_in_tx_inner(
 					&mut state,
 					root_thread_id,
 					notice,
-					format!(
-						"{}queue:{queue_name}:{item_id}:{index}",
-						aidash_domain::run_input::TEAM_NOTICE_PREFIX
-					),
+					item_notice_key(root_thread_id, &queue_name, &item_id, "queue-wave", index),
 				)
 				.await?;
 			}
@@ -6399,6 +6410,35 @@ mod tests {
 		assert!(
 			sql.contains(r#""status" IN ('OPEN', 'CLAIMED', 'RUNNING')"#),
 			"{sql}"
+		);
+	}
+
+	#[test]
+	fn repeated_page_names_are_independent_across_cards() {
+		let first = Uuid::from_u128(1);
+		let second = Uuid::from_u128(2);
+		assert_eq!(
+			item_completion_key(first, 1),
+			format!("wq-item-complete:{first}:1")
+		);
+		assert_ne!(
+			item_completion_key(first, 1),
+			item_completion_key(second, 1)
+		);
+		assert_ne!(item_completion_key(first, 1), item_completion_key(first, 2));
+		let notice = |card, kind| item_notice_key(card, "pages", "page-1", kind, 0);
+		for kind in ["wq-item-fail", "queue", "queue-wave", "queue-cancel"] {
+			assert!(notice(first, kind).starts_with(aidash_domain::run_input::TEAM_NOTICE_PREFIX));
+			assert_eq!(
+				notice(first, kind),
+				format!("team-notice:{kind}:{first}:pages:page-1:0")
+			);
+			assert_ne!(notice(first, kind), notice(second, kind));
+		}
+		assert_ne!(notice(first, "queue"), notice(first, "queue-wave"));
+		assert_ne!(
+			notice(first, "queue"),
+			item_notice_key(first, "pages", "page-1", "queue", 1)
 		);
 	}
 
