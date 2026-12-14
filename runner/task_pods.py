@@ -214,8 +214,9 @@ class TaskBackend:
         return getattr(self.runner, name)
 
     def prepare_helper_exec(self, arguments):
-        from execution_pod import base_command
+        from execution_pod import base_command, helper_command, stale_generation
 
+        original = arguments
         arguments, bundle = self.runner.prepare_helper_exec(arguments)
         if arguments[:1] == ['exec'] and '--' in arguments and '-c' in arguments:
             if arguments[arguments.index('-c') + 1] == 'execution':
@@ -223,6 +224,20 @@ class TaskBackend:
                 deadline = self.runner.task_pods.deadlines.get(
                     (self.binding['pod_id'], self.binding['pod_generation']), 0
                 )
+                # A refused streamed listener closes stdout without a port.
+                # Check the original probe before the launcher hides its entry
+                # point. The Pod still checks both fences at execution time.
+                now = time.time()
+                if deadline <= now:
+                    command = original[original.index('--') + 1:]
+                    probe = helper_command('probe')
+                    if command == helper_command('ingress-listen') or command[:len(probe)] == probe:
+                        raise stale_generation(
+                            'lease_expired', 'Task Pod lease has expired',
+                            pod_id=self.binding['pod_id'],
+                            requested_pod_generation=self.binding['pod_generation'],
+                            lease_expires_at=deadline, now=int(now),
+                        )
                 guard = base_command(
                     'fenced-exec', json.dumps(self.binding, sort_keys=True), str(deadline)
                 )
