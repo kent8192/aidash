@@ -2077,8 +2077,6 @@ fn in_history_request() -> ModelRequest {
 	let mut request = request();
 	request.in_history_exposure = true;
 	request.context = ModelContext::Native(NativeContext {
-		revision: Default::default(),
-		run_message_summary: None,
 		standalone: false,
 		attachments: vec![],
 		history: vec![
