@@ -161,5 +161,17 @@ pub(super) async fn flush(
 	for exchange in &exchanges {
 		deliver(store, tx, run_id, exchange, state.cause()).await?;
 	}
+	// Keep the references: a replacement Run for this Participant receives them again.
+	if let Some(exec) = state
+		.runtime
+		.queues
+		.get_mut(queue)
+		.and_then(|q| q.executions.get_mut(item))
+	{
+		exec.delivered_files
+			.entry(recipient.to_owned())
+			.or_default()
+			.extend(exchanges);
+	}
 	Ok(())
 }

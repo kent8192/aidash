@@ -340,6 +340,29 @@ impl Work {
 		self.wake(doc)
 	}
 
+	/// An outside holder this Pass handed an open Ask to. Its reply could never
+	/// route back into the item, so the caller refuses the Pass. A separate Ask
+	/// an outside expert already held before the Pass does not count.
+	pub fn forwarded_ask_outside(
+		&self,
+		before: &Work,
+		members: &BTreeSet<String>,
+		pass: &PassResult,
+	) -> Option<String> {
+		let open_asks = |work: &Work, holder: &str| {
+			work.pieces
+				.iter()
+				.filter(|p| p.holder == holder && p.request_id.is_some() && p.asker.is_some())
+				.count()
+		};
+		pass.destinations
+			.values()
+			.flatten()
+			.filter(|holder| !members.contains(*holder))
+			.find(|holder| open_asks(self, holder.as_str()) > open_asks(before, holder.as_str()))
+			.cloned()
+	}
+
 	/// The ordinary Pass wakes its recipients immediately. Stage only the
 	/// destinations of this Pass. An outside expert holding a separate Ask
 	/// remains in this item until its reply arrives.

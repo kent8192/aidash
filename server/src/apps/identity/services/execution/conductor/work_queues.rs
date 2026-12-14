@@ -2450,6 +2450,7 @@ fn reset_execution_for_capacity_return(exec: &mut ItemExecution) {
 	exec.held_outside = Default::default();
 	exec.links.clear();
 	exec.files.clear();
+	exec.delivered_files.clear();
 	exec.pending_cross_queue = None;
 	exec.last_exit_participant = None;
 	exec.judge_not_yet_attempts = 0;
@@ -3869,10 +3870,22 @@ async fn participate_in_item_inner(
 					.get_mut(&queue_name)
 					.and_then(|q| q.executions.get_mut(&item_id))
 					.ok_or(Error::Forbidden)?;
+				let before = exec.work.clone();
 				let pass_res = exec
 					.work
 					.pass(&pinned_doc, who, text, choice, u64::from(max_rounds))
 					.map_err(|e| Error::Refused(e.into()))?;
+				// stage_exit keeps an open Ask in the item, so its outside
+				// holder would never be told. Refuse before consuming the work.
+				if let Some(holder) =
+					exec.work
+						.forwarded_ask_outside(&before, &item_members, &pass_res)
+				{
+					exec.work = before;
+					return Err(Error::Refused(format!(
+						"This Pass would hand an open Ask to {holder:?}, outside Work Queue {queue_name:?} item {item_id:?}. Its answer could not return into the item. Reply to the asker, or pass to a Participant inside the item."
+					)));
+				}
 				let outside = exec.work.stage_exit(&item_members, &pass_res, text);
 
 				// Inspect cross-queue / downstream pass routes leaving this queue's member set.

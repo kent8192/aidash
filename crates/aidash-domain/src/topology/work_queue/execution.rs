@@ -196,6 +196,10 @@ pub struct ItemExecution {
 	pub links: BTreeMap<String, Uuid>,
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
 	pub files: BTreeMap<String, Vec<Exchange>>,
+	/// Exchanges already delivered to a Participant's current Run. A replacement
+	/// Run cannot read them, so it receives them again under its own key.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub delivered_files: BTreeMap<String, Vec<Exchange>>,
 	pub phase: ItemPhase,
 	#[serde(default)]
 	pub work: Work,
@@ -308,6 +312,7 @@ impl ItemExecution {
 			playbook_instructions: BTreeMap::new(),
 			links: BTreeMap::new(),
 			files: BTreeMap::new(),
+			delivered_files: BTreeMap::new(),
 			entries,
 			phase: ItemPhase::Pending,
 			work: Default::default(),
@@ -393,6 +398,13 @@ impl ItemExecution {
 		}
 		self.participant_start
 			.insert(name.into(), self.next_seq + 1);
+		// Exchanges are visible only to the Run they were delivered to. Queue
+		// them again, ahead of any still undelivered, for the replacement Run.
+		if let Some(mut replay) = self.delivered_files.remove(name) {
+			let pending = self.files.entry(name.into()).or_default();
+			replay.append(pending);
+			*pending = replay;
+		}
 		self.participant_outputs.remove(name);
 		self.output_sources.remove(name);
 		self.readings.retain(|r| r.participant != name);
@@ -427,5 +439,34 @@ impl ItemExecution {
 			request_id,
 			reason,
 		});
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn exchange(source: Uuid) -> Exchange {
+		Exchange {
+			source,
+			thread: Uuid::new_v4(),
+			publisher: Uuid::new_v4(),
+			sender: "agent:a".into(),
+		}
+	}
+
+	#[test]
+	fn a_replacement_run_receives_every_exchange_its_predecessor_received() {
+		let (delivered, waiting) = (Uuid::new_v4(), Uuid::new_v4());
+		let mut exec = ItemExecution::new("i1", 1, BTreeSet::from(["ocr".to_owned()]));
+		exec.delivered_files
+			.insert("ocr".into(), vec![exchange(delivered)]);
+		exec.files.insert("ocr".into(), vec![exchange(waiting)]);
+
+		exec.replace_participant("ocr");
+
+		let queued: Vec<_> = exec.files["ocr"].iter().map(|e| e.source).collect();
+		assert_eq!(queued, [delivered, waiting]);
+		assert!(exec.delivered_files.is_empty());
 	}
 }
