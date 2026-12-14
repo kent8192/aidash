@@ -535,6 +535,7 @@ impl Entry {
 				&& !matches!(
 					self.version.as_str(),
 					conductor::VERSION
+						| conductor::MIGRATION_VERSION
 						| conductor::ASK_VERIFICATION_VERSION
 						| conductor::WORK_QUEUE_ITEMS_VERSION
 						| conductor::DISCOVERY_VERSION

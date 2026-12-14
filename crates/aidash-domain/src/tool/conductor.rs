@@ -1,6 +1,9 @@
 //! Operations available to the built-in Conductor of a conducted Thread.
 pub const ID: &str = "aidash.conductor";
-pub const VERSION: &str = "0.1.12";
+pub const VERSION: &str = "0.1.13";
+/// Topology Migration planning (ADR 0213), before held-work settlement
+/// through Host Return and Orphaned Work (ADR 0216).
+pub const MIGRATION_VERSION: &str = "0.1.12";
 /// Post-delivery Ask verification (ADR 0212), before Topology Migration.
 pub const ASK_VERIFICATION_VERSION: &str = "0.1.11";
 /// Per-item Work Queue execution, before post-delivery Ask verification.
@@ -31,8 +34,9 @@ pub const TASK_PLAN_TOOLS: &[&str] = &[
 pub const HANDOFF_VERSION: &str = "0.1.2";
 pub const PLANNING_VERSION: &str = "0.1.1";
 pub const PREVIOUS_VERSION: &str = "0.1.0";
-pub const SUPPORTED_VERSIONS: [&str; 13] = [
+pub const SUPPORTED_VERSIONS: [&str; 14] = [
 	VERSION,
+	MIGRATION_VERSION,
 	ASK_VERIFICATION_VERSION,
 	WORK_QUEUE_ITEMS_VERSION,
 	DISCOVERY_VERSION,
@@ -58,6 +62,7 @@ pub fn uses_playbooks(version: &str) -> bool {
 	matches!(
 		version,
 		VERSION
+			| MIGRATION_VERSION
 			| ASK_VERIFICATION_VERSION
 			| WORK_QUEUE_ITEMS_VERSION
 			| DISCOVERY_VERSION
@@ -70,6 +75,7 @@ pub fn is_intake_version(version: &str) -> bool {
 	matches!(
 		version,
 		VERSION
+			| MIGRATION_VERSION
 			| ASK_VERIFICATION_VERSION
 			| WORK_QUEUE_ITEMS_VERSION
 			| DISCOVERY_VERSION
@@ -291,7 +297,10 @@ pub fn permits(agent: &str, version: &str, operation: &str) -> bool {
 				} else {
 					!matches!(operation, "playbook_search" | "playbook_read" | "playbook_draft")
 				}
-				&& (matches!(version, VERSION | ASK_VERIFICATION_VERSION)
+				&& (matches!(
+					version,
+					VERSION | MIGRATION_VERSION | ASK_VERIFICATION_VERSION
+				)
 					|| operation != "queue_wave_read"))
 				|| (is_intake_version(version)
 					&& (crate::registry::bindings::EXPOSURE_TOOLS.contains(&operation)
@@ -430,7 +439,8 @@ mod tests {
 
 	#[test]
 	fn work_queue_items_version_keeps_pinned_playbooks_and_threads_versions_supported() {
-		assert_eq!(VERSION, "0.1.12");
+		assert_eq!(VERSION, "0.1.13");
+		assert_eq!(MIGRATION_VERSION, "0.1.12");
 		assert_eq!(ASK_VERIFICATION_VERSION, "0.1.11");
 		assert_eq!(WORK_QUEUE_ITEMS_VERSION, "0.1.10");
 		assert_eq!(DISCOVERY_VERSION, "0.1.9");
@@ -439,6 +449,7 @@ mod tests {
 		assert_eq!(THREADS_VERSION, "0.1.6");
 		for version in [
 			VERSION,
+			MIGRATION_VERSION,
 			ASK_VERIFICATION_VERSION,
 			WORK_QUEUE_ITEMS_VERSION,
 			DISCOVERY_VERSION,
@@ -451,6 +462,7 @@ mod tests {
 		}
 		for version in [
 			VERSION,
+			MIGRATION_VERSION,
 			ASK_VERIFICATION_VERSION,
 			WORK_QUEUE_ITEMS_VERSION,
 			DISCOVERY_VERSION,
@@ -464,7 +476,10 @@ mod tests {
 			assert!(!permits(ID, version, "topology_search"), "{version}");
 			assert_eq!(
 				permits(ID, version, "queue_wave_read"),
-				matches!(version, VERSION | ASK_VERIFICATION_VERSION)
+				matches!(
+					version,
+					VERSION | MIGRATION_VERSION | ASK_VERIFICATION_VERSION
+				)
 			);
 		}
 		for op in ["queue_delivery_read", "queue_delivery_decide"] {

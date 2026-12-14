@@ -439,6 +439,8 @@ fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 	let roles = configurator::definitions(NODE).unwrap();
 	let agents = agents::definitions(NODE).unwrap();
 	let conductor = conductor::definitions(NODE).unwrap();
+	let migration_conductor =
+		conductor::definitions_for_version(NODE, conductor::MIGRATION_VERSION).unwrap();
 	let ask_verification_conductor =
 		conductor::definitions_for_version(NODE, conductor::ASK_VERIFICATION_VERSION).unwrap();
 	let work_queue_items_conductor =
@@ -471,6 +473,7 @@ fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 		roles.as_slice(),
 		agents.as_slice(),
 		conductor.as_slice(),
+		migration_conductor.as_slice(),
 		ask_verification_conductor.as_slice(),
 		work_queue_items_conductor.as_slice(),
 		discovery_conductor.as_slice(),
@@ -606,6 +609,7 @@ fn the_first_playbook_conductor_keeps_its_node_only_topology_schemas() {
 			(conductor::DISCOVERY_VERSION, "1.2.0", true),
 			(conductor::WORK_QUEUE_ITEMS_VERSION, "1.2.0", true),
 			(conductor::ASK_VERIFICATION_VERSION, "1.2.0", true),
+			(conductor::MIGRATION_VERSION, latest, true),
 			(conductor::VERSION, latest, true),
 		] {
 			let conductor = &declarations[&format!("{}@{version}", conductor::ID)];
@@ -618,7 +622,9 @@ fn the_first_playbook_conductor_keeps_its_node_only_topology_schemas() {
 			assert_eq!(binding["target"]["version"], expected);
 			let entry = &declarations[&format!("{id}@{expected}")];
 			assert!(builtin_reference(&EntityRef::from(entry)));
-			let description = if name == "topology_apply" && version == conductor::VERSION {
+			let description = if name == "topology_apply"
+				&& matches!(version, conductor::VERSION | conductor::MIGRATION_VERSION)
+			{
 				assert!(entry.description["en"].contains("topology_check ($defs.Topology)"));
 				&declarations["aidash.topology_check@1.3.0"].description["en"]
 			} else {
@@ -670,6 +676,12 @@ fn playbook_versions_are_optional_only_in_the_new_registry_tools() {
 		),
 		(
 			conductor::ASK_VERIFICATION_VERSION,
+			"1.1.0",
+			"1.3.0",
+			json!(["id"]),
+		),
+		(
+			conductor::MIGRATION_VERSION,
 			"1.1.0",
 			"1.3.0",
 			json!(["id"]),
@@ -1697,7 +1709,7 @@ fn migration_keeps_the_prior_conductors_input_room_for_graph_edits() {
 				.sum::<usize>()
 	};
 	let prior = bytes(conductor::ASK_VERIFICATION_VERSION, "1.2.0");
-	let current = bytes(conductor::VERSION, "1.3.0");
+	let current = bytes(conductor::MIGRATION_VERSION, "1.3.0");
 	assert!(
 		current <= prior,
 		"Guide and tools grew from {prior} to {current} bytes"

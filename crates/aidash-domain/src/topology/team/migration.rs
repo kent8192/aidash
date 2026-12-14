@@ -234,6 +234,7 @@ impl Work {
 					node_task,
 					queue_item,
 					request_id: template.request_id.clone(),
+					host_message: None,
 					holder: dest.holder.clone(),
 					asker: template.asker.clone(),
 					ask_thread: template.ask_thread.clone(),

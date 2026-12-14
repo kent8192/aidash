@@ -1347,13 +1347,16 @@ _Avoid_: leader, exitpoint
 To hand work to a neighbouring Participant and get its result back. Declaring an Ask gives the sender the choice to use it.
 _Avoid_: delegate (a Remote Grant, or a policy subject's delegation), call
 
-**Host Return** (ADRs 0209 and 0212):
-The host's handoff of a Participant's final answer on its behalf when the destination is unambiguous. It answers an Ask only when the host returns the answer to that Ask's requester.
+**Host Return** (ADRs 0209, 0212 and 0216):
+The host's handoff of a Participant's final answer on its behalf when the destination is unambiguous. It answers an Ask only when the host returns the answer to that Ask's requester. After two reminders, a Participant that finishes successfully with a nonempty Completion Message has it sent once per piece of work still held: an Ask goes back to its asker, other work goes to the Conductor from an Exit Point or along the only available Pass route. A Node receiver gets the Message and its attachments pinned. The Conductor still decides whether to confirm a result.
 _Avoid_: automatic approval, implicit review
 
 **Pass** (from stage 2):
 To hand work on to a neighbouring Participant and be done with it; the receiver carries it towards an Exit Point.
 _Avoid_: forward, relay
+
+**Orphaned Work** (ADR 0216):
+Work left with a holder whose Run failed or was cancelled, or whose successful end left no final text or no unambiguous Host Return route. The team fails and the host stops the rest of its work. A Run still under Lease Recovery has not ended.
 
 **Topology Request** (from stage 2):
 A request to the Conductor to change a Subnode's Topology, with its reason. A Participant sends one from inside the Subnode; a person sends one by editing the Graph View.

@@ -41,7 +41,7 @@ const CREATOR_THREAD_BOUNDARY: &str = "That record is in the Thread of the Agent
 
 pub(crate) fn wrong_thread(kind: &str, id: Uuid) -> crate::Error {
 	crate::Error::Invalid(format!(
-		"{kind} {id} is not in the Thread this call reads. To read a Subnode this Run created, pass its thread_id. Do not repeat this call unchanged."
+		"{kind} {id} is not in the Thread this call reads. Pass the thread_id of a Subnode this Run created or a member of your Task Plan. Do not repeat this call unchanged."
 	))
 }
 

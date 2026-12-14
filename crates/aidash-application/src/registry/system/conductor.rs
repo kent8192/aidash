@@ -4,9 +4,9 @@ use aidash_domain::registry::{
 	bindings::{QualifiedRef, builtin_agents},
 };
 pub use aidash_domain::tool::conductor::{
-	ASK_VERIFICATION_VERSION, DISCOVERY_VERSION, ID, INTAKE_VERSION, PLAYBOOK_VERSION,
-	QUEUE_SIZING_VERSION, REGISTRY_VERSION, THREADS_VERSION, TOPOLOGY_VERSION, VERSION,
-	WORK_QUEUE_ITEMS_VERSION,
+	ASK_VERIFICATION_VERSION, DISCOVERY_VERSION, ID, INTAKE_VERSION, MIGRATION_VERSION,
+	PLAYBOOK_VERSION, QUEUE_SIZING_VERSION, REGISTRY_VERSION, THREADS_VERSION, TOPOLOGY_VERSION,
+	VERSION, WORK_QUEUE_ITEMS_VERSION,
 };
 use aidash_domain::{
 	exposure::ExposurePolicy,
@@ -15,17 +15,55 @@ use aidash_domain::{
 use serde_json::json;
 pub const GUIDE: &str = "aidash.conducting-guide";
 
+/// Every pinned Conductor this release declares, newest first. Registry
+/// reads, startup seeding and Run-only subjects all use this list.
+pub(super) const INSTALLED: [&str; 11] = [
+	VERSION,
+	MIGRATION_VERSION,
+	ASK_VERIFICATION_VERSION,
+	WORK_QUEUE_ITEMS_VERSION,
+	DISCOVERY_VERSION,
+	REGISTRY_VERSION,
+	PLAYBOOK_VERSION,
+	THREADS_VERSION,
+	QUEUE_SIZING_VERSION,
+	INTAKE_VERSION,
+	TOPOLOGY_VERSION,
+];
+
+pub(super) fn installed_definitions(node: &str) -> crate::Result<Vec<Entry>> {
+	let mut entries = Vec::with_capacity(2 * INSTALLED.len());
+	for version in INSTALLED {
+		entries.extend(definitions_for_version(node, version)?);
+	}
+	Ok(entries)
+}
+
 pub fn definitions(node: &str) -> crate::Result<[Entry; 2]> {
 	definitions_for_version(node, VERSION)
 }
+
+const SETTLEMENT_ANCHOR: &str = "When work returns, compare the exact confirmed results with the current Goal. If the Goal is met, give your final answer with the result and checks. If more work is ready, commit its next group. If a decision requires the person, ask them. Report unresolved conditions as unresolved. When an environment fails, inspect the outcome and the conditions for a safe retry before requesting more work.\n";
 
 pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Result<[Entry; 2]> {
 	let guide_text = include_str!("conducting-guide.md");
 	let mut instructions = if matches!(
 		version,
-		VERSION | ASK_VERIFICATION_VERSION | WORK_QUEUE_ITEMS_VERSION
+		VERSION | MIGRATION_VERSION | ASK_VERIFICATION_VERSION | WORK_QUEUE_ITEMS_VERSION
 	) {
-		include_str!("conducting-guide-0.1.10.txt").to_owned()
+		let guide = include_str!("conducting-guide-0.1.10.txt");
+		if version == VERSION {
+			// Held-work settlement follows the paragraph on returned work (ADR 0216).
+			let (before, after) = guide
+				.split_once(SETTLEMENT_ANCHOR)
+				.expect("the Conducting guide explains returned work");
+			format!(
+				"{before}{SETTLEMENT_ANCHOR}\n{}{after}",
+				include_str!("conducting-settlement.md")
+			)
+		} else {
+			guide.to_owned()
+		}
 	} else if matches!(version, DISCOVERY_VERSION | REGISTRY_VERSION) {
 		// Only the current Registry guide uses written Threads. Preserve
 		// the earlier Registry guide and all pre-Registry releases.
@@ -96,10 +134,13 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 	) {
 		instructions.push_str(include_str!("conducting-request-research.md"));
 	}
-	if matches!(version, VERSION | ASK_VERIFICATION_VERSION) {
+	if matches!(
+		version,
+		VERSION | MIGRATION_VERSION | ASK_VERIFICATION_VERSION
+	) {
 		instructions.push_str("\n## Check downstream acceptance\nUse queue_wave_read with the queue and the host-assigned wave ID. A completed item can have undecided, held or rejected deliveries. If a later Goal needs specific recipients to accept, declare load_balancing[].acceptance with recipients and optional require_evidence. Never put that condition in the sending item's completion criteria. Only the recipient can use queue_delivery_read and queue_delivery_decide. An answered Ask establishes routing, not correctness. Act on a blocked requirement by revising the plan.\n");
 	}
-	if version == VERSION {
+	if matches!(version, VERSION | MIGRATION_VERSION) {
 		instructions.push_str(r#"
 ## Plan work migration across Topologies
 Reconsider the team on a material change, blocked work or repeated failure. Weigh handoff cost, time and quality. Let Work Queues scale first.
@@ -120,7 +161,10 @@ Honor Graph View mappings and migration_mode. In automatic mode obtain approval 
 		exposure = ExposurePolicy::Deferred(aidash_domain::exposure::DeferredBudgets {
 			// Keep the schema-bearing tools eager and leave room for a
 			// discoverable tool beside the Conductor's initial tool set.
-			schema_bytes: if matches!(version, VERSION | ASK_VERIFICATION_VERSION) {
+			schema_bytes: if matches!(
+				version,
+				VERSION | MIGRATION_VERSION | ASK_VERIFICATION_VERSION
+			) {
 				56_000
 			} else if matches!(
 				version,
@@ -136,7 +180,7 @@ Honor Graph View mappings and migration_mode. In automatic mode obtain approval 
 			},
 			skill_bytes: if matches!(
 				version,
-				VERSION | ASK_VERIFICATION_VERSION | WORK_QUEUE_ITEMS_VERSION
+				VERSION | MIGRATION_VERSION | ASK_VERIFICATION_VERSION | WORK_QUEUE_ITEMS_VERSION
 			) {
 				56_000
 			} else {
@@ -156,14 +200,17 @@ Honor Graph View mappings and migration_mode. In automatic mode obtain approval 
 			.map(|target| json!({"kind":"tool","target":target})),
 		);
 	}
-	let wave_read: &[&str] = if matches!(version, VERSION | ASK_VERIFICATION_VERSION) {
+	let wave_read: &[&str] = if matches!(
+		version,
+		VERSION | MIGRATION_VERSION | ASK_VERIFICATION_VERSION
+	) {
 		&["queue_wave_read"]
 	} else {
 		&[]
 	};
 	for &name in tools_for(version).iter().chain(plan_tools).chain(wave_read) {
 		let mut target = QualifiedRef::builtin(node, name);
-		if version == VERSION {
+		if matches!(version, VERSION | MIGRATION_VERSION) {
 			if matches!(name, "topology_check" | "topology_apply") {
 				target.version = "1.3.0".into();
 			}
@@ -271,6 +318,7 @@ mod tests {
 			(DISCOVERY_VERSION, "1.3.0", "1.3.0"),
 			(WORK_QUEUE_ITEMS_VERSION, "1.3.0", "1.3.0"),
 			(ASK_VERIFICATION_VERSION, "1.3.0", "1.3.0"),
+			(MIGRATION_VERSION, "1.3.0", "1.3.0"),
 			(VERSION, "1.3.0", "1.3.0"),
 		] {
 			let [_, mut agent] = definitions_for_version(node, version).unwrap();
@@ -306,7 +354,24 @@ mod tests {
 		assert!(ask_text.starts_with(include_str!("conducting-guide-0.1.10.txt")));
 		assert!(ask_text.contains("## Check downstream acceptance"));
 		assert!(!ask_text.contains("## Plan work migration across Topologies"));
-		assert!(text.starts_with(ask_text));
+		let [migration, _] = definitions_for_version("aidash://test", MIGRATION_VERSION).unwrap();
+		let migration_text = migration.config["instructions"].as_str().unwrap();
+		assert!(migration_text.starts_with(ask_text));
+		assert!(!migration_text.contains("## Follow a Participant’s final message"));
+		// The held-work settlement release only inserts its section (ADR 0216).
+		assert_eq!(
+			text,
+			migration_text.replacen(
+				SETTLEMENT_ANCHOR,
+				&format!(
+					"{SETTLEMENT_ANCHOR}\n{}",
+					include_str!("conducting-settlement.md")
+				),
+				1
+			)
+		);
+		assert!(text.contains("`completion_message_id`"));
+		assert!(text.contains("Orphaned Work"));
 		assert!(text.contains("## Plan work migration across Topologies"));
 		assert!(text.contains("work_pieces"));
 		assert!(text.contains("migration_mode"));
@@ -483,7 +548,13 @@ mod tests {
 			definitions_for_version(node, WORK_QUEUE_ITEMS_VERSION).unwrap();
 		let [ask_verification, ask_verification_agent] =
 			definitions_for_version(node, ASK_VERIFICATION_VERSION).unwrap();
+		let [migration, migration_agent] =
+			definitions_for_version(node, MIGRATION_VERSION).unwrap();
 		let [current, current_agent] = definitions(node).unwrap();
+		assert_eq!(current.version, "0.1.13");
+		let mut expected = migration_agent.config.clone();
+		expected["bindings"][0]["target"]["version"] = json!(VERSION);
+		assert_eq!(current_agent.config, expected);
 		assert_eq!(
 			previous.config["instructions"],
 			include_str!("conducting-guide.md")
@@ -562,6 +633,7 @@ mod tests {
 			(discovery, discovery_agent),
 			(work_queue_items, work_queue_items_agent),
 			(ask_verification, ask_verification_agent),
+			(migration, migration_agent),
 			(current, current_agent),
 		] {
 			assert_eq!(
