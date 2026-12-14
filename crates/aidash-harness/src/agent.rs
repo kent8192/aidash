@@ -4954,10 +4954,13 @@ async fn prepare_tool_result(
 			) else {
 				return Ok(PreparedResult::Skip);
 			};
-			let output = if let Some(thread) = record_thread(call) {
-				let thread = thread
-					.parse()
-					.map_err(|_| Error::Invalid("invalid thread id".into()))?;
+			let kind = match kind {
+				"workspace" => "thread",
+				kind => kind,
+			};
+			let output = if let Some(thread) =
+				aidash_application::tools::thread_read_subnode(run.thread_id, &call.arguments)?
+			{
 				home.read_subnode_record_chunk(thread, kind, id, budget.offset, budget.requested)
 					.await?
 			} else {

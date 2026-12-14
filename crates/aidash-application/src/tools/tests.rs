@@ -190,12 +190,45 @@ impl ToolOperations for Operations {
 	}
 	async fn read_record_chunk(
 		&self,
-		_kind: &str,
-		_id: &str,
-		_offset: usize,
-		_maximum: usize,
+		kind: &str,
+		id: &str,
+		offset: usize,
+		maximum: usize,
 	) -> Result<Value> {
-		panic!("unexpected tool effect: read_record_chunk")
+		self.record("thread.read_record_chunk");
+		self.inputs.lock().unwrap().push((
+			"current".into(),
+			json!({"kind":kind,"id":id,"offset":offset,"maximum":maximum}),
+		));
+		Ok(json!({
+			"route": "current",
+			"kind": kind,
+			"id": id,
+			"offset": offset,
+			"maximum": maximum,
+		}))
+	}
+	async fn read_subnode_record_chunk(
+		&self,
+		thread: Uuid,
+		kind: &str,
+		id: &str,
+		offset: usize,
+		maximum: usize,
+	) -> Result<Value> {
+		self.record("thread.read_subnode_record_chunk");
+		self.inputs.lock().unwrap().push((
+			"subnode".into(),
+			json!({"thread":thread,"kind":kind,"id":id,"offset":offset,"maximum":maximum}),
+		));
+		Ok(json!({
+			"route": "subnode",
+			"thread": thread,
+			"kind": kind,
+			"id": id,
+			"offset": offset,
+			"maximum": maximum,
+		}))
 	}
 
 	async fn thread_search(&self, input: Value) -> Result<Value> {
@@ -915,6 +948,99 @@ fn scratch_configuration_preserves_the_explicit_default_image() {
 	arguments::omit_optional_placeholders(&tool.schema, &mut input);
 	validate_arguments(&tool.schema, &input).unwrap();
 	assert_eq!(input, json!({"execution_image":null,"expected_revision":3}));
+}
+
+#[rstest]
+#[case::thread_read_omitted("thread_read", "thread_id", "message", None, "current")]
+#[case::thread_read_null("thread_read", "thread_id", "message", Some(Value::Null), "current")]
+#[case::thread_read_empty("thread_read", "thread_id", "message", Some(json!("")), "current")]
+#[case::thread_read_nil("thread_read", "thread_id", "message", Some(json!(Uuid::nil())), "current")]
+#[case::thread_read_current("thread_read", "thread_id", "message", Some(json!("CURRENT")), "current")]
+#[case::thread_read_subnode("thread_read", "thread_id", "message", Some(json!("SUBNODE")), "subnode")]
+#[case::workspace_read_omitted("workspace_read", "workspace_id", "workspace", None, "current")]
+#[case::workspace_read_null(
+	"workspace_read",
+	"workspace_id",
+	"workspace",
+	Some(Value::Null),
+	"current"
+)]
+#[case::workspace_read_empty("workspace_read", "workspace_id", "workspace", Some(json!("")), "current")]
+#[case::workspace_read_nil("workspace_read", "workspace_id", "workspace", Some(json!(Uuid::nil())), "current")]
+#[case::workspace_read_current("workspace_read", "workspace_id", "workspace", Some(json!("CURRENT")), "current")]
+#[case::workspace_read_subnode("workspace_read", "workspace_id", "message", Some(json!("SUBNODE")), "subnode")]
+#[tokio::test]
+async fn thread_read_and_alias_route_current_empty_omitted_and_subnode_selectors(
+	fixture: Fixture,
+	#[case] tool_name: &str,
+	#[case] selector_key: &str,
+	#[case] kind: &str,
+	#[case] selector: Option<Value>,
+	#[case] expected_route: &str,
+) {
+	let tool = builtins().remove(tool_name).unwrap();
+	let ctx = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+	let subnode_thread = Uuid::new_v4();
+	let record_id = Uuid::new_v4();
+	let mut input = json!({"kind": kind, "id": record_id});
+	if let Some(value) = selector {
+		let resolved = match value.as_str() {
+			Some("CURRENT") => json!(fixture.run.thread_id),
+			Some("SUBNODE") => json!(subnode_thread),
+			_ => value,
+		};
+		input[selector_key] = resolved;
+	}
+	let result = tool.invoke(&ctx, input, "read-key").await.unwrap();
+	assert_eq!(result["route"], expected_route, "{result}");
+	assert_eq!(
+		result["kind"],
+		if kind == "workspace" { "thread" } else { kind }
+	);
+	if expected_route == "subnode" {
+		assert_eq!(result["thread"], json!(subnode_thread));
+		assert_eq!(
+			*fixture.operations.calls.lock().unwrap(),
+			["thread.read_subnode_record_chunk"]
+		);
+	} else {
+		assert_eq!(
+			*fixture.operations.calls.lock().unwrap(),
+			["thread.read_record_chunk"]
+		);
+	}
+}
+
+#[rstest]
+#[case("thread_read", "thread_id")]
+#[case("workspace_read", "workspace_id")]
+#[tokio::test]
+async fn thread_read_and_alias_reject_non_uuid_selectors(
+	fixture: Fixture,
+	#[case] tool_name: &str,
+	#[case] selector_key: &str,
+) {
+	let tool = builtins().remove(tool_name).unwrap();
+	let ctx = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+	let err = tool
+		.invoke(
+			&ctx,
+			json!({"kind": "message", "id": Uuid::new_v4(), selector_key: "not-a-uuid"}),
+			"bad-key",
+		)
+		.await
+		.unwrap_err();
+	assert!(
+		matches!(err, Error::Invalid(ref m) if m == "invalid thread id"),
+		"{err:?}"
+	);
+	assert!(fixture.operations.calls.lock().unwrap().is_empty());
 }
 
 /// A schema mismatch names the field and what the schema expects, never the value.
