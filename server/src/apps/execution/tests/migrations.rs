@@ -6,8 +6,8 @@ use aidash_server::apps::workspaces::models::Thread;
 use deployment::{deployment_command, deployment_command_excluding};
 use reinhardt::db::backends::DatabaseConnection as BackendConnection;
 use reinhardt::db::migrations::{
-	DatabaseMigrationExecutor, DatabaseMigrationRecorder, FilesystemSource, MigrationPlan,
-	MigrationSource, SqlDialect, build_state_from_files,
+	DatabaseMigrationExecutor, DatabaseMigrationRecorder, FilesystemSource, Migration,
+	MigrationPlan, MigrationSource, SqlDialect, build_state_from_files,
 };
 use reinhardt::db::orm::Model;
 use reinhardt::db::orm::connection::DatabaseConnectionLease;
@@ -485,19 +485,30 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0243_external_agent_history_state"),
 	("execution", "0244_external_agent_sign_in"),
 	("execution", "0245_external_agent_sign_in_state"),
+	("execution", "0246_model_relations"),
 ];
 
 /// Reversing the whole graph grows with the history; the bound only catches a
 /// hung reversal, so it is generous (#1016).
 const REVERSE_TO_ZERO: Duration = Duration::from_secs(120);
 
+// Read one snapshot per rollback. FilesystemSource::get_migration parses
+// every file on each call, including for a lookup by name.
+fn migration_in(history: &[Migration], app: &str, name: &str) -> Migration {
+	history
+		.iter()
+		.find(|m| m.app_label == app && m.name == name)
+		.unwrap_or_else(|| panic!("missing migration {app}.{name}"))
+		.clone()
+}
+
 /// Reverses the rename of `runs` (#1009), and the Stint trigger that names the
 /// renamed table, as a dependency-ordered rollback would, so an earlier
 /// migration that names the table can be rolled back alone on a full history.
 async fn reverse_task_executions(
-	executor: &mut reinhardt::db::migrations::DatabaseMigrationExecutor,
-	source: &FilesystemSource,
-) {
+	fixture: &MigrationFixture,
+	history: Vec<Migration>,
+) -> DatabaseMigrationExecutor {
 	let mut renamed = Vec::new();
 	for name in [
 		"0150_task_executions",
@@ -526,22 +537,25 @@ async fn reverse_task_executions(
 		"0186_handover_previews_state",
 		"0187_plugin_data_file_count",
 	] {
-		renamed.push(source.get_migration("execution", name).await.unwrap());
+		renamed.push(migration_in(&history, "execution", name));
 	}
 	for &(app, name) in GOAL_MIGRATIONS
 		.iter()
 		.filter(|(app, name)| *app == "execution" || *name == "0034_completion_settlement_v2")
 		.chain(DRIVE_MIGRATIONS)
 	{
-		renamed.push(source.get_migration(app, name).await.unwrap());
+		renamed.push(migration_in(&history, app, name));
 	}
 	for &(app, name) in SCRATCH_MIGRATIONS
 		.iter()
 		.filter(|(app, _)| *app == "execution")
 	{
-		renamed.push(source.get_migration(app, name).await.unwrap());
+		renamed.push(migration_in(&history, app, name));
 	}
+	let mut executor =
+		DatabaseMigrationExecutor::new(fixture.connection.clone()).with_migration_history(history);
 	executor.rollback_migrations(&renamed).await.unwrap();
+	executor
 }
 
 const DRIVE_MIGRATIONS: &[(&str, &str)] = &[
@@ -558,6 +572,7 @@ const DRIVE_MIGRATIONS: &[(&str, &str)] = &[
 	("knowledge", "0070_memory_learning_enrollments"),
 	("knowledge", "0071_closing_inference_prefixes"),
 	("knowledge", "0072_memory_deletion_replay_fences"),
+	("knowledge", "0073_model_relations"),
 ];
 
 async fn history_size() -> usize {
@@ -651,10 +666,11 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
 	assert_eq!(head("registry"), ["0108_memory_query_descriptors"]);
-	assert_eq!(head("identity"), ["0130_goal_judge_model"]);
-	assert_eq!(head("execution"), ["0245_external_agent_sign_in_state"]);
-	assert_eq!(head("knowledge"), ["0072_memory_deletion_replay_fences"]);
-	assert_eq!(head("workspaces"), ["0074_task_outcome"]);
+	assert_eq!(head("identity"), ["0131_model_relations"]);
+	assert_eq!(head("execution"), ["0246_model_relations"]);
+	assert_eq!(head("knowledge"), ["0073_model_relations"]);
+	assert_eq!(head("workspaces"), ["0075_model_relations"]);
+	assert_eq!(head("marketplace"), ["0012_model_relations"]);
 	// Assert: retain the physical graph, model snapshots, and all supported tables.
 	assert!(
 		migrations
@@ -666,7 +682,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		161
+		166
 	);
 	let tables = migrations
 		.iter()
@@ -947,15 +963,12 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0246_policy_probe")
+		.get_migration("execution", "0247_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
-		vec![(
-			"execution".to_owned(),
-			"0245_external_agent_sign_in_state".to_owned()
-		)]
+		vec![("execution".to_owned(), "0246_model_relations".to_owned())]
 	);
 	assert!(generated.operations.is_empty());
 }
@@ -1312,12 +1325,12 @@ async fn nonempty_generation_reads_sql_assets_and_replays_only_logical_state(
 	let generated = after
 		.iter()
 		.find(|migration| {
-			migration.app_label == "workspaces" && migration.name == "0075_task_description_probe"
+			migration.app_label == "workspaces" && migration.name == "0076_task_description_probe"
 		})
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
-		vec![("workspaces".to_owned(), "0074_task_outcome".to_owned())]
+		vec![("workspaces".to_owned(), "0075_model_relations".to_owned())]
 	);
 	assert_eq!(generated.operations.len(), 1);
 	let reinhardt::db::migrations::Operation::AlterColumn {
@@ -1666,7 +1679,7 @@ async fn preserved_baseline_does_not_generate_table_recreation(
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		161
+		166
 	);
 }
 
@@ -2754,14 +2767,14 @@ async fn subsequent_native_migrations_can_rollback_to_the_complete_baseline(
 		fixture
 			.directory
 			.path()
-			.join("migrations/marketplace/0012_reversible_probe.rs"),
+			.join("migrations/marketplace/0013_reversible_probe.rs"),
 		r#"
 // reinhardt-migration-source: 1
 use reinhardt::db::migrations::prelude::*;
 use reinhardt::db::migrations::FieldType;
 pub(super) fn migration() -> Migration {
-    Migration::new("0012_reversible_probe", "marketplace")
-        .add_dependency("marketplace", "0011_tenant_owned_row_level_security")
+    Migration::new("0013_reversible_probe", "marketplace")
+        .add_dependency("marketplace", "0012_model_relations")
         .add_operation(Operation::CreateTable {
             name: "rollback_probe".to_string(),
             columns: vec![ColumnDefinition::new("id", FieldType::Integer).with_primary_key(true)],
@@ -2774,13 +2787,9 @@ pub(super) fn migration() -> Migration {
 	fixture.migrate().await;
 	let extended = recorded_keys(&fixture.connection).await;
 	assert_eq!(extended.len(), before.len() + 1);
-	assert!(extended.contains(&("marketplace".into(), "0012_reversible_probe".into())));
+	assert!(extended.contains(&("marketplace".into(), "0013_reversible_probe".into())));
 	let mut command = deployment_command(&fixture.url, fixture.directory.path());
-	command.args([
-		"migrate",
-		"marketplace",
-		"0011_tenant_owned_row_level_security",
-	]);
+	command.args(["migrate", "marketplace", "0012_model_relations"]);
 	// Act
 	let output = tokio::time::timeout(Duration::from_secs(35), command.output())
 		.await
@@ -2877,28 +2886,30 @@ async fn compaction_storage_cutover_preserves_approval_tables_and_reverses(
         .unwrap();
 		assert_eq!(actual, exists, "{table}.{column}");
 	}
-	let source =
-		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"));
-	let state = source
-		.get_migration("execution", "0124_remove_compaction_decision_storage_state")
-		.await
-		.unwrap();
-	let database = source
-		.get_migration("execution", "0123_remove_compaction_decision_storage")
-		.await
-		.unwrap();
-	let generated_state = source
-		.get_migration("execution", "0126_remove_generated_compaction_state")
-		.await
-		.unwrap();
-	let generated_database = source
-		.get_migration("execution", "0125_remove_generated_compaction")
-		.await
-		.unwrap();
-	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone())
-		.with_migration_history(source.all_migrations().await.unwrap());
+	let history =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+			.all_migrations()
+			.await
+			.unwrap();
+	let state = migration_in(
+		&history,
+		"execution",
+		"0124_remove_compaction_decision_storage_state",
+	);
+	let database = migration_in(
+		&history,
+		"execution",
+		"0123_remove_compaction_decision_storage",
+	);
+	let generated_state = migration_in(
+		&history,
+		"execution",
+		"0126_remove_generated_compaction_state",
+	);
+	let generated_database =
+		migration_in(&history, "execution", "0125_remove_generated_compaction");
 	// Their reversals recreate foreign keys to `runs`.
-	reverse_task_executions(&mut executor, &source).await;
+	let mut executor = reverse_task_executions(&fixture, history).await;
 	executor
 		.rollback_migrations(&[database, state, generated_database, generated_state])
 		.await
@@ -2953,20 +2964,15 @@ async fn generated_summary_storage_cutover_reverses(#[future] fresh_database: Mi
 			.await
 			.unwrap();
 	assert!(present.is_none());
-	let source =
-		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"));
-	let database = source
-		.get_migration("execution", "0127_remove_generated_summary")
-		.await
-		.unwrap();
-	let state = source
-		.get_migration("execution", "0128_remove_generated_summary_state")
-		.await
-		.unwrap();
-	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone())
-		.with_migration_history(source.all_migrations().await.unwrap());
+	let history =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+			.all_migrations()
+			.await
+			.unwrap();
+	let database = migration_in(&history, "execution", "0127_remove_generated_summary");
+	let state = migration_in(&history, "execution", "0128_remove_generated_summary_state");
 	// Its reversal recreates a foreign key to `runs`.
-	reverse_task_executions(&mut executor, &source).await;
+	let mut executor = reverse_task_executions(&fixture, history).await;
 	executor
 		.rollback_migrations(&[database, state])
 		.await
@@ -5782,115 +5788,6 @@ async fn node_administration_audit_preserves_permanent_tenant_ownership(
 	pool.close().await;
 }
 
-/// The migrations that dissolve the Workspace into Threads (#1008) and every
-/// migration that depends on them (the `task_executions` rename, #1009).
-const THREAD_MIGRATIONS: &[(&str, &str)] = &[
-	("workspaces", "0049_threads"),
-	("workspaces", "0050_threads_state"),
-	("workspaces", "0060_duty_template"),
-	("workspaces", "0061_duty_template_check"),
-	("workspaces", "0062_task_duty_script"),
-	("workspaces", "0063_duty_deliveries"),
-	("workspaces", "0064_duty_deliveries_row_level_security"),
-	("workspaces", "0065_duty_pending_events"),
-	("workspaces", "0066_deleted_duty_flow_ancestry"),
-	("workspaces", "0067_task_duty_start"),
-	("workspaces", "0068_task_models"),
-	("workspaces", "0071_node_scratch_spaces"),
-	("workspaces", "0072_default_scratch_index"),
-	("workspaces", "0073_thread_scratch_wipes"),
-	("workspaces", "0074_task_outcome"),
-	("execution", "0148_threads"),
-	("execution", "0149_threads_state"),
-	("identity", "0110_threads"),
-	("identity", "0111_thread_member_policy"),
-	("identity", "0112_budget_lineage"),
-	("identity", "0113_budget_notice_delivery"),
-	("identity", "0114_policy_revision_backfill"),
-	("identity", "0115_suspension_resume_refusal"),
-	("identity", "0118_mcp_client_sign_in"),
-	("identity", "0119_model_approval_scope"),
-	("identity", "0120_oauth_client_provider"),
-	("identity", "0124_site_signins"),
-	("identity", "0125_site_signins_rls"),
-	("identity", "0126_site_signins_state"),
-	("identity", "0127_tenant_embedding_settings"),
-	("identity", "0128_tenant_embedding_settings_rls"),
-	("identity", "0129_tenant_embedding_settings_guard"),
-	("knowledge", "0058_threads"),
-	("knowledge", "0059_threads_state"),
-	("knowledge", "0060_engine_job_error_detail"),
-	("knowledge", "0061_keyless_openai_compatible"),
-	("knowledge", "0062_thread_index_fallback"),
-	("knowledge", "0063_deletion_marks"),
-	("knowledge", "0064_memory_read_source_lifetime"),
-	("federation", "0030_threads"),
-	("federation", "0031_transaction_parts"),
-	("federation", "0032_transaction_parts_state"),
-	("execution", "0150_task_executions"),
-	("execution", "0151_task_executions_state"),
-	("execution", "0152_stint_leases"),
-	("execution", "0153_area_queue_sleep"),
-	("execution", "0154_worker_stints"),
-	("execution", "0155_model_calls"),
-	("execution", "0156_model_call_state"),
-	("execution", "0157_stdio_session_recheck"),
-	("execution", "0160_stdio_session_model_state"),
-	("execution", "0161_generation_subnode_cleanup"),
-	("execution", "0162_scope_host_debits"),
-	("execution", "0163_scope_host_debit_state"),
-	("execution", "0164_model_call_recovery"),
-	("execution", "0165_background_time_limit"),
-	("execution", "0166_scope_connection_debits"),
-	("registry", "0098_prune_definition_fields"),
-	("registry", "0099_thread_target_kinds"),
-	("registry", "0100_registry_kind_check"),
-	("registry", "0101_registry_kind_state"),
-	("registry", "0102_thread_target_kind_state"),
-	("execution", "0167_activation_stream_position"),
-	("execution", "0168_activation_stream_model_state"),
-	("execution", "0169_auxiliary_dispatch_deployment"),
-	("execution", "0170_setting_requests"),
-	("execution", "0171_setting_requests_state"),
-	("execution", "0172_artifact_file_retention"),
-	("execution", "0185_handover_previews"),
-	("execution", "0186_handover_previews_state"),
-	("execution", "0187_plugin_data_file_count"),
-	("execution", "0197_unorder_runs"),
-	("execution", "0198_unordered_run_bindings"),
-	("execution", "0199_unpin_live_previews"),
-	("execution", "0200_detach_run_area_bindings"),
-	("execution", "0201_retire_area_holds"),
-	("registry", "0103_reference_document_texts"),
-	("registry", "0104_reference_document_text_state"),
-	("registry", "0105_task_outcome_tool"),
-	("registry", "0106_reply_room"),
-	("registry", "0107_reply_room_state"),
-	("registry", "0108_memory_query_descriptors"),
-	("execution", "0202_tus_uploads"),
-	("execution", "0203_tus_upload_model_state"),
-	("execution", "0204_drive_copy_contract"),
-	("execution", "0205_capacity_limits"),
-	("execution", "0206_capacity_limits_state"),
-	("execution", "0207_dependency_outages"),
-	("execution", "0208_dependency_outages_state"),
-	("execution", "0220_drive_read_dependencies"),
-	("execution", "0221_drive_read_dependencies_state"),
-	("execution", "0225_task_execution_pods"),
-	("execution", "0226_task_execution_pod_state"),
-	("execution", "0235_task_layer_fold"),
-	("execution", "0236_task_layer_fold_state"),
-	("execution", "0237_completion_fold_leftovers"),
-	("execution", "0238_completion_fold_leftovers_state"),
-	("execution", "0239_completion_attachment_limits"),
-	("execution", "0240_generation_actual_usage"),
-	("execution", "0241_generation_actual_usage_state"),
-	("execution", "0242_external_agent_history"),
-	("execution", "0243_external_agent_history_state"),
-	("execution", "0244_external_agent_sign_in"),
-	("execution", "0245_external_agent_sign_in_state"),
-];
-
 struct SourceLifetimeMigration {
 	app: &'static str,
 	physical: &'static str,
@@ -5961,16 +5858,18 @@ async fn node_purge_source_lifetime_migrations_round_trip_without_weakening_prov
 	// The Thread migrations (#1008) and the `task_executions` rename (#1009)
 	// rename tables these reversals name, so the round trip runs on the
 	// history just before them.
-	let before_threads = migrations
-		.iter()
-		.filter(|m| {
-			let key = (m.app_label.as_str(), m.name.as_str());
-			!THREAD_MIGRATIONS.contains(&key)
-				&& !GOAL_MIGRATIONS.contains(&key)
-				&& !DRIVE_MIGRATIONS.contains(&key)
-		})
-		.cloned()
-		.collect::<Vec<_>>();
+	// Registry pruning is a separate root. Follow the dependency graph
+	// from both roots so later state snapshots stay with their parents.
+	let mut plan = MigrationPlan::new();
+	plan.migrations = migrations;
+	plan.sort().unwrap();
+	let before_threads = history_before(
+		&plan,
+		&[
+			("workspaces", "0049_threads"),
+			("registry", "0098_prune_definition_fields"),
+		],
+	);
 	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone());
 	executor.apply_migrations(&before_threads).await.unwrap();
 	let pool = fixture.connection.clone().into_postgres().unwrap();

@@ -206,7 +206,7 @@ async fn recover_tenant(
 						None::<chrono::DateTime<chrono::Utc>>,
 					)
 						.into(),
-					(DemoReservation::field_spent_by(), None::<uuid::Uuid>).into(),
+					(DemoReservation::field_spent_by_id(), None::<uuid::Uuid>).into(),
 				];
 				DemoReservation::objects()
 					.filter(DemoReservation::field_id().eq(earlier.id))
@@ -221,9 +221,9 @@ async fn recover_tenant(
 			// for the first eligible identity to sign in again.
 			let id = match &holders[..] {
 				[(id, true)] => Some(*id),
-				_ => reservation.spent_by.filter(|id| holders.contains(&(*id, true))),
+				_ => reservation.spent_by_id.filter(|id| holders.contains(&(*id, true))),
 			};
-			if id.is_none() && reservation.spent_by.is_some() {
+			if id.is_none() && reservation.spent_by_id.is_some() {
 				return Err(Error::Conflict("the reservation was already spent and its identity cannot be identified uniquely by email".into()));
 			}
 			if id.is_some() && policy.is_none() {
@@ -242,7 +242,7 @@ async fn recover_tenant(
 			} else {
 				false
 			};
-			let already_mapped = id.is_some() && reservation.spent_by == id && has_mapping;
+			let already_mapped = id.is_some() && reservation.spent_by_id == id && has_mapping;
 			if reservation.spent_at.is_some() && !already_mapped {
 				let fields: Vec<FieldAssignment> = vec![
 					(
@@ -250,7 +250,7 @@ async fn recover_tenant(
 						None::<chrono::DateTime<chrono::Utc>>,
 					)
 						.into(),
-					(DemoReservation::field_spent_by(), None::<uuid::Uuid>).into(),
+					(DemoReservation::field_spent_by_id(), None::<uuid::Uuid>).into(),
 				];
 				DemoReservation::objects()
 					.filter(DemoReservation::field_id().eq(reservation.id))

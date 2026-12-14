@@ -2,6 +2,7 @@
 //! never deleted: purge clears only the label, so a Tenant name is never reused.
 
 use chrono::{DateTime, Utc};
+use reinhardt::db::associations::ForeignKeyField;
 use reinhardt::model;
 use serde::{Deserialize, Serialize};
 
@@ -27,8 +28,14 @@ pub struct Tenant {
 	pub created_by_kind: String,
 	/// The creating External Identity: the Tenant Creator, or the Deployment
 	/// Administrator's own identity when one acted through a browser session.
-	#[field(null = true)]
-	pub created_by_identity: Option<uuid::Uuid>,
+	#[rel(
+		foreign_key,
+		db_column = "created_by_identity",
+		db_constraint = "tenants_created_by_identity_fkey",
+		db_index = false,
+		null = true
+	)]
+	pub created_by_identity: ForeignKeyField<crate::apps::identity::models::DashboardIdentity>,
 }
 
 use crate::Result;

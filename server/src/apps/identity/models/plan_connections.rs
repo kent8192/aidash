@@ -115,8 +115,14 @@ pub struct RunPlanConnection {
 	pub subject: String,
 	#[field(field_type = "text")]
 	pub provider: String,
-	#[field]
-	pub plan_connection_id: Uuid,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant", "subject", "provider"],
+		db_constraint = "run_plan_connections_owner_target",
+		db_index = false,
+		on_delete = Cascade
+	)]
+	pub plan_connection: ForeignKeyField<PlanConnection>,
 	/// The External Identity the connection served at admission.
 	#[rel(
 		foreign_key,

@@ -220,6 +220,37 @@ class FileRuleTests(unittest.TestCase):
         for check in (static_checks.check_mod_rs, static_checks.check_clippy_alignment, static_checks.check_markers):
             self.assertEqual(check(tree.root), [], check.__name__)
 
+    def test_only_persisted_fields_need_orm_attributes(self):
+        model = """#[model(
+    app_label = "orders",
+    table_name = "orders",
+)]
+pub struct Order {
+    #[field(primary_key = true)]
+    pub id: Uuid,
+    #[rel(
+        foreign_key,
+        shared_fields = ["tenant"],
+    )]
+    pub buyer: ForeignKeyField<Customer>,
+    #[field]
+    #[serde(default)]
+    pub(crate) tenant: String,
+}
+struct Receipt {
+    id: Uuid,
+}
+#[model_config(app_label = "orders")]
+struct Item {
+    #[serde(default)]
+    price: Option<i64>,
+}"""
+        tree = self.tree().write("enterprise/server/src/models.rs", model).commit()
+        [error] = static_checks.check_model_fields(tree.root)
+        self.assertIn("annotate price", error)
+        tree.write("enterprise/server/src/models.rs", model.replace("    price:", "    #[field]\n    price:"))
+        self.assertEqual(static_checks.check_model_fields(tree.root), [])
+
     def test_mod_rs_is_rejected(self):
         tree = self.tree().write("src/store/mod.rs", "\n").commit()
         self.assertEqual(len(static_checks.check_mod_rs(tree.root)), 1)
