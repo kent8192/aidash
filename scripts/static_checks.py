@@ -379,7 +379,55 @@ def check_runner_codes(root):
     return errors
 
 
-FLATTENED = re.compile(r"^\s*External\(\s*String\s*\)\s*,")
+OBSERVATIONS = "crates/aidash-domain/src/scratch/lifecycle/observation.rs"
+
+
+def check_observation_kinds(root):
+    """Every Runner observation kind has a row in the server's transition table (ADR 0217)."""
+    source = (root / OBSERVATIONS).read_text()
+    listed = re.search(r"OBSERVATION_KINDS: &\[&str\] = &\[(.*?)\];", source, re.S)
+    known = set(re.findall(r'"([a-z_]+)"', listed.group(1))) if listed else set()
+    errors = []
+    for path in sorted((root / "runner").glob("*.py")):
+        if path.name.startswith("test"):
+            continue
+        for node in ast.walk(ast.parse(path.read_text())):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                    and node.func.id == "_observation" and node.args
+                    and isinstance(node.args[0], ast.Constant) and node.args[0].value not in known):
+                errors.append(
+                    f"{path.relative_to(root)}:{node.lineno}: add the observation kind "
+                    f"{node.args[0].value!r} to OBSERVATION_KINDS and the transition table in {OBSERVATIONS}"
+                )
+    return errors
+
+
+# The Runner is stateless for Task Pods and Task Layers (ADR 0217): these files
+# keep no placement, incarnation, claim, storage binding, purge record or
+# waiting-release archive of their own. Kubernetes labels and the server do.
+TASK_POD_FILES = ("runner/task_pods.py", "runner/task_layer.py", "runner/layer_checkpoint.py")
+TASK_POD_STATE_FILES = {
+    "placement.json", "incarnation", "claim.json", "storage.json", "execution-v2-spaces", "waiting-release",
+}
+
+
+def check_runner_task_pod_state(root):
+    """The Runner journal holds operations only; no Task Pod or Task Layer state (ADR 0217)."""
+    errors = []
+    for name in TASK_POD_FILES:
+        path = root / name
+        if not path.is_file():
+            continue
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.Constant) and node.value in TASK_POD_STATE_FILES:
+                errors.append(
+                    f"{name}:{node.lineno}: do not keep {node.value!r} in the Runner journal; report a Runner "
+                    "observation or read the server's values and the Kubernetes labels (ADR 0217)"
+                )
+    return errors
+
+
+FLATTENED =re.compile(r"^\s*External\(\s*String\s*\)\s*,")
 
 
 def check_flattened_errors(root):
@@ -414,6 +462,8 @@ def check_provenance_projection(root):
 CHECKS = {
     "provenance-projection": check_provenance_projection,
     "runner-codes": check_runner_codes,
+    "observation-kinds": check_observation_kinds,
+    "runner-task-pod-state": check_runner_task_pod_state,
     "flattened-errors": check_flattened_errors,
     "migrations": check_migrations,
     "boundaries": check_boundaries,

@@ -80,6 +80,31 @@ class RunnerCodeTests(unittest.TestCase):
         self.assertIn("changed", static_checks.check_runner_codes(tree.root)[0])
 
 
+class ObservationKindTests(unittest.TestCase):
+    def test_a_new_kind_needs_a_row_in_the_table(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(static_checks.OBSERVATIONS,
+                   'pub const OBSERVATION_KINDS: &[&str] = &[\n\t"pod_started",\n\t"pod_gone",\n];')
+        tree.write("runner/watch.py", "_observation('pod_gone', now, uid=uid)")
+        self.assertEqual(static_checks.check_observation_kinds(tree.root), [])
+        tree.write("runner/watch.py", "_observation('pod_running', now, uid=uid)")
+        self.assertIn("pod_running", static_checks.check_observation_kinds(tree.root)[0])
+
+
+class RunnerTaskPodStateTests(unittest.TestCase):
+    def test_task_pod_files_keep_no_state_of_their_own(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write("runner/task_pods.py", "journal = root / 'operations'")
+        self.assertEqual(static_checks.check_runner_task_pod_state(tree.root), [])
+        tree.write("runner/task_pods.py", "marker = root / pod / 'placement.json'")
+        tree.write("runner/layer_checkpoint.py", "receipt = root / 'claim.json'")
+        errors = static_checks.check_runner_task_pod_state(tree.root)
+        self.assertEqual(len(errors), 2)
+        self.assertIn("placement.json", errors[0])
+
+
 class MigrationTests(unittest.TestCase):
     def tree(self, head="0002_b", count=1, probe="0003", parent="0002_b"):
         tree = Tree()
