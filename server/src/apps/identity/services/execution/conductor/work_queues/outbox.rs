@@ -1673,26 +1673,31 @@ async fn reconcile_inner(
 		.map(|(name, _)| name.clone())
 		.collect();
 	for queue_name in queue_names {
-		let candidate_items: Vec<String> =
-			state
-				.runtime
-				.queues
-				.get(&queue_name)
-				.map(|q| {
-					q.executions
-						.iter()
-						.filter(|(_, exec)| {
-							exec.phase == ItemPhase::Completed
+		let candidate_items: Vec<String> = state
+			.runtime
+			.queues
+			.get(&queue_name)
+			.map(|q| {
+				q.executions
+					.iter()
+					.filter(|(_, exec)| {
+						// A cancelled or failed item can still hold a notice
+						// deferred while its recipient was unavailable (for
+						// example a circuit breaker tripping while the
+						// collector restarts). Nothing else retries it, and
+						// `settled` waits on it, so reconcile it here too.
+						(exec.phase.is_terminal() && !exec.pending_notices.is_empty())
+							|| (exec.phase == ItemPhase::Completed
 								&& (item_has_pending_delivery(exec)
 									|| exec.deliveries.values().any(|d| {
 										matches!(d.destination, Destination::Member { .. })
 									}) || (exec.deliveries.is_empty()
-									&& !legacy_deliver_recipients(exec).is_empty()))
-						})
-						.map(|(id, _)| id.clone())
-						.collect()
-				})
-				.unwrap_or_default();
+									&& !legacy_deliver_recipients(exec).is_empty())))
+					})
+					.map(|(id, _)| id.clone())
+					.collect()
+			})
+			.unwrap_or_default();
 		if candidate_items.is_empty() {
 			continue;
 		}
@@ -1730,13 +1735,13 @@ async fn reconcile_inner(
 		}
 
 		// Load ledger after pending-notice reconciliation so newly bound
-		// `Destination::Member` deliveries are recognized immediately.
+		// `Destination::Member` deliveries are recognized immediately. Legacy
+		// reconstruction only applies to completed items.
 		let item_refs: Vec<&str> = candidate_items
 			.iter()
 			.filter(|id| {
-				state.runtime.queues[&queue_name].executions[*id]
-					.deliveries
-					.is_empty()
+				let exec = &state.runtime.queues[&queue_name].executions[*id];
+				exec.phase == ItemPhase::Completed && exec.deliveries.is_empty()
 			})
 			.map(String::as_str)
 			.collect();
@@ -1861,7 +1866,9 @@ mod tests {
 		topology::{
 			ALL_PARTICIPANTS, QueueItemSpec, Topology, parse as parse_topology,
 			team::QueuedSlot,
-			work_queue::{DispatchAdmission, WorkQueueState, delivery::DeliveryView},
+			work_queue::{
+				DispatchAdmission, QueueItemStatus, WorkQueueState, delivery::DeliveryView,
+			},
 		},
 	};
 	use reinhardt::query::Func;
@@ -2888,5 +2895,73 @@ mod tests {
 			assert!(settled(&saved.document, &saved.runtime));
 			access.finish(Ok(())).await.unwrap();
 		}
+	}
+
+	#[rstest::rstest]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn reconcile_delivers_notice_held_on_cancelled_item_after_recipient_recovers(
+		#[future] database: DatabaseFixture,
+	) {
+		let fx = OutboxFixture::new(database.await).await;
+		let item_thread = fx.create_thread("ItemThread").await;
+		let collector_thread = fx.create_thread("CollectorThread").await;
+		let (collector_task, collector_run) = fx
+			.seed_member_run(collector_thread, "collector", SeedState::Live)
+			.await;
+		let (item_task, _) = fx
+			.seed_member_run(item_thread, "item", SeedState::TerminalFailed)
+			.await;
+
+		let mut saved = empty_saved(collector_topology(), None);
+		saved.runtime.members.insert(
+			"collector".into(),
+			test_member(collector_task, Some(collector_run)),
+		);
+		let delivery_id = add_completed_item(
+			&mut saved,
+			"pages",
+			"worker",
+			"p1",
+			"w1",
+			item_task,
+			"collector",
+		);
+		{
+			// A circuit breaker cancelled the item, then a pass notice was held
+			// because the collector could not receive it at that moment.
+			let q = saved.runtime.queues.get_mut("pages").unwrap();
+			q.state.items.get_mut("p1").unwrap().status = QueueItemStatus::Cancelled;
+			let exec = q.executions.get_mut("p1").unwrap();
+			exec.phase = ItemPhase::Cancelled;
+			exec.pending_notices.push(PendingItemNotice {
+				recipient: Some("collector".into()),
+				messages: vec![format!("delivery_ref: {delivery_id}\npage 1 done")],
+			});
+			exec.deliveries
+				.get_mut(&delivery_id)
+				.unwrap()
+				.waiting_for_evidence = true;
+		}
+		assert!(!settled(&saved.document, &saved.runtime));
+
+		let mut access = Access::begin(&fx.store, &fx.identity).await.unwrap();
+		let changed = reconcile(&mut access, &fx.store, fx.card_id, &mut saved)
+			.await
+			.unwrap();
+		assert!(changed);
+		assert_eq!(run_input_count(&mut **access.tx, collector_run).await, 1);
+
+		let repeated = reconcile(&mut access, &fx.store, fx.card_id, &mut saved)
+			.await
+			.unwrap();
+		assert!(!repeated);
+		assert_eq!(run_input_count(&mut **access.tx, collector_run).await, 1);
+
+		let exec = &saved.runtime.queues["pages"].executions["p1"];
+		assert_eq!(exec.phase, ItemPhase::Cancelled);
+		assert!(exec.pending_notices.is_empty());
+		assert!(exec.deliveries[&delivery_id].delivered());
+		assert!(settled(&saved.document, &saved.runtime));
+		access.finish(Ok(())).await.unwrap();
 	}
 }

@@ -141,6 +141,24 @@ impl Work {
 					}
 				}
 			}
+			// A Node seat has no local Run to receive a handoff; apply would
+			// refuse it after the check passed. Refuse it here instead.
+			for dest in &mapping.destinations {
+				let to_node = doc
+					.participants
+					.iter()
+					.any(|p| p.id() == dest.holder && p.kind() == ParticipantKind::Node);
+				if to_node
+					&& source_pieces
+						.iter()
+						.any(|piece| piece.holder != dest.holder)
+				{
+					return Err(format!(
+						"Destination holder {:?} is a Node; a migration cannot hand work to a Node. Give the work to a local Participant, which can delegate it to the Node.",
+						dest.holder
+					));
+				}
+			}
 
 			let template = source_pieces[0];
 			if source_pieces[1..].iter().any(|piece| {
@@ -881,6 +899,36 @@ mod tests {
 			)
 			.unwrap_err();
 		assert!(err.contains("Person"));
+		assert_eq!(serde_json::to_value(&work).unwrap(), snapshot);
+
+		// 2b. Destination Node is refused at check time without mutation:
+		//     a Node seat has no local Run to receive the handoff.
+		let node_doc = make_doc(
+			vec![
+				agent("a"),
+				json!({"id": "n", "node": "aidash://peer/brave-otter-k3m9q2xa", "why": "standard"}),
+				agent("b"),
+			],
+			&["a"],
+			&["b"],
+			vec![
+				thread("ab", &["a", "b"], &[], &[("a", "b")]),
+				thread("an", &["a", "n"], &[], &[("a", "n")]),
+			],
+		);
+		let err = work
+			.migrate(
+				&node_doc,
+				&plan(
+					"mig-node-destination",
+					vec![mapping(
+						vec![piece_id.as_str()],
+						vec![dest("n", "handle remotely", vec![])],
+					)],
+				),
+			)
+			.unwrap_err();
+		assert!(err.contains("is a Node"));
 		assert_eq!(serde_json::to_value(&work).unwrap(), snapshot);
 
 		// 3. Circular wait created by moving an Ask onto a waiting ancestor.

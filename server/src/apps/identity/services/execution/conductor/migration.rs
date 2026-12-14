@@ -223,12 +223,10 @@ impl Handoff {
 		}
 		for (holder, targets) in routes {
 			let old = &self.sources[&holder];
-			if runtime.work.unfinished(&holder)
-				|| runtime
-					.members
-					.get(&holder)
-					.is_some_and(|m| m.run == Some(old.id))
-			{
+			// Remaining work, not a retained seat, decides who answers: a
+			// holder kept in the Topology after all its work moved must not
+			// keep the pending human question for that work.
+			if runtime.work.unfinished(&holder) {
 				continue;
 			}
 			if let Some(&to) = targets.first() {
