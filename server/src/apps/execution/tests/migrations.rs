@@ -851,7 +851,11 @@ async fn reverse_task_executions(
 		renamed.push(migration_in(&history, app, name));
 	}
 	// Reverse the replacement before dropping execution's original lock function.
-	renamed.push(migration_in(&history, "registry", "0125_playbook_definition_lock"));
+	renamed.push(migration_in(
+		&history,
+		"registry",
+		"0125_playbook_definition_lock",
+	));
 	let mut executor =
 		DatabaseMigrationExecutor::new(fixture.connection.clone()).with_migration_history(history);
 	executor.rollback_migrations(&renamed).await.unwrap();
@@ -973,13 +977,22 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 		head("registry"),
 		["0127_merge_topology_and_compaction_threshold"]
 	);
-	assert_eq!(head("identity"), ["0181_merge_topology_and_model_relations"]);
-	assert_eq!(head("execution"), ["0298_merge_topology_and_model_relations"]);
+	assert_eq!(
+		head("identity"),
+		["0181_merge_topology_and_model_relations"]
+	);
+	assert_eq!(
+		head("execution"),
+		["0298_merge_topology_and_model_relations"]
+	);
 	assert_eq!(
 		head("knowledge"),
 		["0074_merge_topology_and_model_relations"]
 	);
-	assert_eq!(head("workspaces"), ["0142_merge_topology_and_model_relations"]);
+	assert_eq!(
+		head("workspaces"),
+		["0142_merge_topology_and_model_relations"]
+	);
 	assert_eq!(
 		head("marketplace"),
 		["0013_merge_topology_and_model_relations"]

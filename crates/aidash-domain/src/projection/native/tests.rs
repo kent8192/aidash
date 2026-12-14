@@ -1938,7 +1938,12 @@ fn summary_continuation_prefix_matches_grouped_history() {
 	run.push(tool("b"));
 	let through_seq = run.history[3].seq;
 	let pinned = json!({"task": {"id": "t"}});
-	let main = native_context(&run, &pinned).chat_messages(std::iter::empty(), &Default::default(), false, false);
+	let main = native_context(&run, &pinned).chat_messages(
+		std::iter::empty(),
+		&Default::default(),
+		false,
+		false,
+	);
 	let continuation = summary_continuation(
 		&run,
 		&pinned,

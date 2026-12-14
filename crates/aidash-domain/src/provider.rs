@@ -815,7 +815,8 @@ impl ModelRequest {
 	fn estimate_body(&self, parts: &[ContentPart]) -> Result<Value> {
 		let mut body = match self.input_format {
 			InputFormat::Chat => {
-				let mut body = self.body(parts.iter().map(ContentPart::estimate_frame), true, false);
+				let mut body =
+					self.body(parts.iter().map(ContentPart::estimate_frame), true, false);
 				for message in body["messages"].as_array_mut().into_iter().flatten() {
 					if let Some(object) = message.as_object_mut() {
 						object.remove(crate::projection::native::EXPOSURE_KEY);
