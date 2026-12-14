@@ -2384,13 +2384,9 @@ async fn delayed_reply_with_concurrency_one_and_single_pod_allows_unaffected_pro
 // 8. Cancellation stops item subtree, discards late replies, preserves siblings
 // ---------------------------------------------------------------------------
 
-#[rstest::rstest]
-#[tokio::test]
-async fn cancelling_item_or_participant_cancels_item_discards_late_reply_and_preserves_siblings(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
-) {
+async fn parked_queue_for_cancellation(
+	fixture: &common::ApplicationFixture,
+) -> (Scenario, SharedPlan, Value) {
 	let doc = consult_topology();
 	let mut plan = RouterPlan::new(&["reader"], &["feeder", "reader", "expert", "collector"]);
 	plan.conductor = VecDeque::from([
@@ -2451,7 +2447,7 @@ async fn cancelling_item_or_participant_cancels_item_discards_late_reply_and_pre
 	);
 
 	let shared = Arc::new(Mutex::new(plan));
-	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
+	let scenario = Scenario::open(fixture, false, Vec::new()).await;
 	install_router(&scenario, shared.clone());
 
 	let parked_card = tick_until_card(&scenario, "both items asked expert", 300, |c| {
@@ -2460,6 +2456,80 @@ async fn cancelling_item_or_participant_cancels_item_discards_late_reply_and_pre
 		ask_request_id(c_rec).is_some() && ask_request_id(k_rec).is_some()
 	})
 	.await;
+	(scenario, shared, parked_card)
+}
+
+#[rstest::rstest]
+#[case::team_stop(false)]
+#[case::conductor_cancel(true)]
+#[tokio::test]
+async fn stopping_a_queue_ends_item_tasks_and_participant_runs(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+	#[case] cancel_parent: bool,
+) {
+	let (scenario, shared, _) = parked_queue_for_cancellation(&fixture).await;
+	for item in ["cancel-page", "keep-page"] {
+		let (tasks, runs) = item_runs_and_tasks(&scenario, PAGES_QUEUE, item).await;
+		assert!(tasks.len() >= 2);
+		assert!(
+			runs.iter()
+				.any(|r| !r.phase().is_terminal() && r.control == RunControl::Active)
+		);
+	}
+	if cancel_parent {
+		let (status, body) = common::post(
+			&scenario.app,
+			&scenario.token,
+			&format!("/api/executions/{}/control", scenario.run),
+			json!({"action": "cancel"}),
+		)
+		.await;
+		assert_eq!(status, 200, "{body}");
+	} else {
+		shared.lock().unwrap().conductor.push_front(call(
+			"team_stop",
+			json!({"reason": "The requester stopped the team."}),
+		));
+		scenario.followup("Stop this team.").await;
+	}
+	let stopped = tick_until_card(&scenario, "both items cancelled", 150, |card| {
+		queue_summary(card, PAGES_QUEUE)["cancelled"] == 2
+	})
+	.await;
+	for id in ["cancel-page", "keep-page"] {
+		let row = item_record(&stopped, PAGES_QUEUE, id);
+		assert_eq!(row["status"], "cancelled");
+		let events = row["history"].as_array().unwrap();
+		assert_eq!(
+			events.iter().filter(|e| e["operation"] == "cancel").count(),
+			1
+		);
+		assert!(!events.iter().any(|e| e["operation"] == "deliver"));
+		let (tasks, runs) = item_runs_and_tasks(&scenario, PAGES_QUEUE, id).await;
+		let parent: Uuid = serde_json::from_value(row["child_task_id"].clone()).unwrap();
+		assert!(
+			tasks
+				.iter()
+				.any(|t| t.id == parent && t.status.is_terminal())
+		);
+		assert!(!runs.is_empty());
+		assert!(
+			runs.iter()
+				.all(|r| r.phase().is_terminal() || r.control == RunControl::Cancelled)
+		);
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn cancelling_item_or_participant_cancels_item_discards_late_reply_and_preserves_siblings(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (scenario, shared, parked_card) = parked_queue_for_cancellation(&fixture).await;
 	let cancel_req_id =
 		ask_request_id(item_record(&parked_card, PAGES_QUEUE, "cancel-page")).unwrap();
 	let keep_req_id = ask_request_id(item_record(&parked_card, PAGES_QUEUE, "keep-page")).unwrap();
