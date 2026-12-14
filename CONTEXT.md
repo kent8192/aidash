@@ -701,7 +701,7 @@ A provider response saying it cannot take the request now: 429, a 503 with Retry
 _Avoid_: rate limit error, outage (that is a Shared Outage)
 
 **Outage Wait**:
-A Run waiting without a worker for a dependency to recover. Budget waits and Sleep belong to the individual Run. Attempts during a service outage incur no charge and consume no turn. After 24 hours of outage the Run pauses for a person to resume it.
+A Run waiting without a worker for a dependency to recover. It sleeps until it is its turn: the Outage ends, it becomes the representative, or it gets a place in the group released after recovery. Budget waits and Sleep belong to the individual Run. Attempts during a service outage incur no charge and consume no turn. After 24 hours of outage the Run pauses for a person to resume it.
 
 **Command Admission**:
 The check that an Execution Pod has a foreground command slot and enough free memory and threads to start work.
