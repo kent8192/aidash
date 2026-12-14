@@ -942,6 +942,9 @@ pub mod skip {
 	pub const TRIGGER_REMOVED: &str = "the trigger was removed";
 	/// The event chain exceeded the maximum hop depth (#1656).
 	pub const CHAIN_TOO_DEEP: &str = "chain too deep";
+	/// A Task of the receiving Duty caused the event and its trigger does not
+	/// take its own events (#1656 decision 9).
+	pub const OWN_EVENT: &str = "caused by the Duty's own Task";
 }
 
 /// Consecutive failures after one more settled tick, and whether the Duty

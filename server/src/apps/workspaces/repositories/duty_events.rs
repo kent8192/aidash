@@ -999,6 +999,41 @@ pub(crate) async fn head_pending_event(
 	.await
 }
 
+/// Ids of `duty`'s due `pending` events whose trigger is one of `triggers`, in
+/// `seq` order (`LIMIT limit`, unlocked). Finds the `skip` events queued behind
+/// a held head (#1656 decision 22).
+pub(crate) async fn due_pending_for_triggers(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	duty: Uuid,
+	triggers: &[Uuid],
+	now: DateTime<Utc>,
+	limit: u64,
+) -> Result<Vec<Uuid>> {
+	if triggers.is_empty() {
+		return Ok(Vec::new());
+	}
+	native::query_scalar(
+		&Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("duty_events"))
+			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+			.and_where(Expr::col("duty_id").eq(Expr::value(duty)))
+			.and_where(Expr::col("trigger_id").is_in(triggers.iter().copied().map(Expr::value)))
+			.and_where(Expr::col("outcome").eq("pending"))
+			.and_where(
+				Condition::any()
+					.add(Expr::col("next_retry_at").is_null())
+					.add(Expr::col("next_retry_at").lte(Expr::value(now))),
+			)
+			.order_by(Alias::new("seq"), Order::Asc)
+			.limit(limit)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(&mut *tx)
+	.await
+}
+
 /// Upserts one scheduled Delayed Event keyed on `(tenant, node, topic, event_key)`
 /// (#1656), enforcing `retained_bytes` for any positive byte delta.
 #[allow(clippy::too_many_arguments)]

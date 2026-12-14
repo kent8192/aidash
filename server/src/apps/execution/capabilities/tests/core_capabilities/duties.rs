@@ -5396,6 +5396,65 @@ async fn while_busy_all_queues_concurrent_events_in_order_and_exposes_waiting_co
 
 #[rstest::rstest]
 #[tokio::test]
+async fn a_waiting_all_event_does_not_hold_back_a_skip_event_behind_it(
+	#[future] capability_fixture: CoreFixture,
+) {
+	// #1656 decision 22: `skip` events are skipped at once with their reason
+	// even while an `all` event waits at the head of the Duty's queue.
+	let c = capability_fixture.await;
+	let thread = thread(&c).await;
+	let mut body = definition("Mixed triggers", 3600);
+	body.as_object_mut().unwrap().remove("trigger");
+	let duty = register(&c, thread, body).await;
+	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
+	let queued = add_trigger(&c, id, json!({"kind": "webhook", "while_busy": "all"})).await;
+	let skipping = add_trigger(&c, id, json!({"kind": "webhook"})).await;
+	assert_eq!(skipping["while_busy"], "skip");
+	let (queued_url, queued_secret) = (queued["url"].as_str().unwrap(), queued["secret"].as_str());
+	let (skip_url, skip_secret) = (
+		skipping["url"].as_str().unwrap(),
+		skipping["secret"].as_str(),
+	);
+
+	let (s1, r1) = send_event(&c, queued_url, queued_secret, br#"{"n":1}"#).await;
+	assert_eq!(s1, 200, "{r1}");
+	assert_eq!(r1["outcome"], "started");
+	let (s2, r2) = send_event(&c, queued_url, queued_secret, br#"{"n":2}"#).await;
+	assert_eq!(s2, 200, "{r2}");
+	assert_eq!(r2["outcome"], "pending");
+	let (s3, r3) = send_event(&c, skip_url, skip_secret, br#"{"n":3}"#).await;
+	assert_eq!(s3, 200, "{r3}");
+	assert_eq!(r3["outcome"], "skipped");
+
+	let events = events_of(&c, id).await;
+	let ev3 = events
+		.iter()
+		.find(|e| e["payload"] == json!({"n": 3}))
+		.unwrap();
+	assert_eq!(ev3["reason"], "overlap");
+	let task1: Uuid = serde_json::from_value(
+		events
+			.iter()
+			.find(|e| e["payload"] == json!({"n": 1}))
+			.unwrap()["task_id"]
+			.clone(),
+	)
+	.unwrap();
+	finish_task(&c, task1).await;
+	pass(&c.f, Utc::now()).await.unwrap();
+	let events = events_of(&c, id).await;
+	for (n, outcome) in [(2, "started"), (3, "skipped")] {
+		let event = events
+			.iter()
+			.find(|e| e["payload"] == json!({"n": n}))
+			.unwrap();
+		assert_eq!(event["outcome"], outcome, "{event}");
+	}
+	c.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn out_of_order_booking_wakes_run_and_deleted_trigger_skips_at_head(
 	#[future] capability_fixture: CoreFixture,
 ) {

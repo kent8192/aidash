@@ -281,6 +281,23 @@ pub(crate) struct NodeEventInput {
 	/// The event, JSON of at most 256 KiB, which the Duty reads as data.
 	#[serde(default)]
 	pub payload: serde_json::Value,
+	/// The Duty Task chain the sending Run belongs to (#1656 decision 9). Only
+	/// a sender of the receiving Tenant names one; another Tenant's is ignored.
+	#[serde(default)]
+	pub cause: Option<NodeEventCause>,
+}
+
+/// Where a `duty_notify` event came from in a chain of Duty Tasks, so the
+/// receiver applies the loop guard: no events from a Duty's own Tasks unless
+/// its trigger opts in, and none past depth 8 (#1656 decision 9).
+#[derive(Debug, Clone, serde::Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NodeEventCause {
+	#[serde(default)]
+	pub cause_task_id: Option<Uuid>,
+	#[serde(default)]
+	pub cause_duty_id: Option<Uuid>,
+	pub chain_depth: i32,
 }
 
 /// What a webhook request did (#1011).

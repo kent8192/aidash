@@ -131,7 +131,10 @@ before decision:
   with `overlap` when a Task is open, or with the halt/budget reason). `all`
   keeps events `pending` in `seq` order while the Duty is busy, halted,
   stopped, or over its Budget (even before handing to a Router), and processes
-  them in order once the Duty can run again. `latest_per_key` (accepted **only**
+  them in order once the Duty can run again. A waiting `all` or
+  `latest_per_key` event never holds back a `skip` event behind it: that one
+  is still skipped at once with its reason (a Duty with a Router excepted,
+  which takes every event in order). `latest_per_key` (accepted **only**
   on `topic` Triggers) behaves like `all` for waiting and coalesces older
   `pending` events with the same `key` to `superseded` at head and before the
   Router. Time triggers retain their existing `duty_ticks` overlap and catch-up
@@ -358,7 +361,12 @@ person at the root of the Run's chain, like `duty_create`. It sends from the
 Run's Node: to a Node of the same Tenant as that person, whom the Tenant's
 policy judges there, and to a Node of another Tenant as the Node, which that
 Tenant must have registered. A Run that arrived through Federation sends
-none.
+none. To a Node of the same Tenant it also sends the Run's Duty cause and hop
+depth, so the receiving trigger applies the same loop guard as `event_emit`:
+no events from the Duty's own Tasks unless `allow_own_events`, recorded as
+skipped with the reason "caused by the Duty's own Task", and no event past
+depth 8. An event to another Tenant carries no cause, so a loop across Tenants
+is bounded only by each Duty's Budget.
 
 `event_emit` and `event_cancel` (under `core.duties@1`, bound explicitly like
 `duty_notify`) emit durable `topic` or `delayed` events inside the Tenant after
