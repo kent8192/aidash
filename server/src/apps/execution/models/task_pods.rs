@@ -191,6 +191,10 @@ pub struct TaskLayer {
 	/// and release under #1577).
 	#[field(field_type = "text", null = true)]
 	pub volume_status: Option<String>,
+	/// Why preservation of a missing volume is blocked, from its last failed
+	/// attempt. A person may then discard the Layer (#1710).
+	#[field(field_type = "text", null = true)]
+	pub preservation_blocked: Option<String>,
 }
 
 #[model(app_label = "execution", table_name = "execution_task_pods")]

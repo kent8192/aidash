@@ -62,3 +62,29 @@ export function showUnsavedNotice(
 ): boolean {
   return layer.unsaved && !layer.discarded_at && !layer.volume_status;
 }
+
+/** Why preserving a missing volume is blocked; retries continue (#1710). */
+export function preservationBlockedText(
+  t: (key: string) => string,
+  layer: Pick<LayerUsage, "volume_status" | "preservation_blocked">,
+): string | null {
+  const reason = layer.preservation_blocked?.trim();
+  if (layer.volume_status !== "preserving" || !reason) return null;
+  return t("scratchLayerPreservationBlocked").replace("{reason}", reason);
+}
+
+/** A discarded missing volume keeps what preservation copied (#1710). */
+export function discardKeys(layer: Pick<LayerUsage, "volume_status">): {
+  confirm: string;
+  discarded: string;
+} {
+  return layer.volume_status
+    ? {
+        confirm: "scratchLayerDiscardPreservingConfirm",
+        discarded: "scratchLayerDiscardedPreserved",
+      }
+    : {
+        confirm: "scratchLayerDiscardConfirm",
+        discarded: "scratchLayerDiscarded",
+      };
+}

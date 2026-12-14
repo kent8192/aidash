@@ -140,3 +140,42 @@ test("showUnsavedNotice suppresses generic unsaved notice when volume_status or 
     false,
   );
 });
+
+test("preservationBlockedText shows a blocked preservation reason only while preserving (#1710)", async () => {
+  const { preservationBlockedText, discardKeys } = await import(
+    "../src/scratch-layers.ts"
+  );
+  for (const name of Object.keys(locales)) {
+    const t = makeTranslator(name);
+    const text = preservationBlockedText(t, {
+      volume_status: "preserving",
+      preservation_blocked: "A prior Runner archive location is unconfirmed",
+    });
+    assert.ok(
+      text.includes("A prior Runner archive location is unconfirmed"),
+      text,
+    );
+    assert.equal(
+      preservationBlockedText(t, {
+        volume_status: "missing",
+        preservation_blocked: "stale",
+      }),
+      null,
+    );
+    assert.equal(
+      preservationBlockedText(t, {
+        volume_status: "preserving",
+        preservation_blocked: " ",
+      }),
+      null,
+    );
+  }
+  assert.equal(
+    discardKeys({ volume_status: "preserving" }).confirm,
+    "scratchLayerDiscardPreservingConfirm",
+  );
+  assert.equal(
+    discardKeys({ volume_status: null }).discarded,
+    "scratchLayerDiscarded",
+  );
+});

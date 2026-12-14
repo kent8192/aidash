@@ -116,3 +116,24 @@ On the OCR rig, 100 Tasks with a Task Layer ended between 21:02 JST on December 
 - Interrupt preservation, verify that the reservation remains and the reason is visible, then restore access to the store. Check that a returning claim or a changed placement stops release.
 - For a previously saved archive, make one copy location unreachable. Verify that the reservation remains. Then confirm the archive is absent at every location. Verify that both the original save and the later loss survive release, and that the missing archive cannot authorize a restart.
 - Replace the Runner and run garbage collection. Verify the original digests of the saved bytes and their associated versions. Check that an incomplete archive survives in the Tenant's storage but cannot be read as a file or used to restart. Verify that an unknown historical base remains unknown.
+
+## Amendment (2026-12-14, [#1710](https://github.com/kent8192/aidash/issues/1710))
+
+On the OCR rig, 9 ended Task Layers (180 GiB) stayed in preservation indefinitely. Each had a checkpoint or capture from a Pod that an earlier restart had replaced. The Runner keeps a Runner archive in a separate folder for each Pod. Preservation searched only the current Pod's folder, so it could neither find nor rule out a copy in the earlier folder, and it retried indefinitely.
+
+### A replaced Pod is another copy location
+
+- **A saved Stint is settled by the Tenant's copy.** If the Tenant's storage holds the saved checkpoint's bytes and their hash matches, preservation does not search the replaced Pod. The Runner would hold the same bytes.
+- **Search the replaced Pod's folder for any other Stint it recorded.** The server identifies the Pod and its recorded generation, taken from the checkpoint or capture. The Runner answers from that folder in read-only mode, even after the Pod retired. Found bytes are imported like any other Runner archive.
+- **The Runner refuses a folder that names another Task Layer.** If the folder's placement names another Task Layer or a newer request than it recorded, the Runner returns a typed refusal. The lookup is then unconfirmed.
+- **A folder or file that is gone confirms absence.** This includes a folder that the Runner's garbage collection removed and a recreated journal. The Stint is recorded as uncaptured, or as a subsequent loss if it was saved before.
+
+### A blocked preservation is shown and a person can end it
+
+When preservation fails, the Task Layer keeps its reservation and retries as before. The failure reason appears in the Scratch Space's Task Layer list. It also appears in the capacity-wait reason of every Task that waits for the Task Layer's room. While it is blocked, the person who could discard an unsaved Task Layer under the #1402 amendment can discard this one. The discard releases the reservation. It keeps everything already preserved, which stays readable. Material not yet preserved is given up. No timeout changes the state of a blocked Task Layer, because discarding data remains a person's decision.
+
+### Verification
+
+- Replace a Task's Pod once, then remove the claim after the Task ends. The reservation is released without a manual database change.
+- Leave an unsaved archive in the replaced Pod's folder. It reaches the Tenant's storage before release.
+- Make the replaced Pod's folder name another Task Layer. Check that the reservation stays and that the reason is visible. Check that a person's discard then releases the reservation and keeps the preserved copies readable.

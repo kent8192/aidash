@@ -1492,6 +1492,10 @@ _Avoid_: Task Pod reservation (CPU and memory), bytes used
 A copy of a Task Layer's changes captured for a particular Stint, relative to the Space Base and any inherited version in use at capture. A verified checkpoint may predate the Task's last write.
 _Avoid_: Fold, Space Base
 
+**Runner archive** (#1710):
+The copy of a Task Layer checkpoint that the Runner keeps for each Task Pod. It is separate from the checkpoint saved in the Tenant's storage. It can outlive the Pod's replacement, so a replaced Pod's Runner archives still count as a copy location.
+_Avoid_: checkpoint (the Tenant's copy), snapshot
+
 **Missing Task Layer volume** (#1577):
 A volume that no Pod is using and whose storage claim is confirmed absent after the Task ends. The Task Layer can still have saved checkpoints.
 _Avoid_: lost checkpoint (a capture that can be retried), discarded layer (a person's decision)

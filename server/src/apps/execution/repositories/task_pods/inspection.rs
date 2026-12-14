@@ -25,13 +25,22 @@ pub(crate) struct LayerUsage {
 	pub discarded_by: Option<String>,
 	pub volume_status: Option<String>,
 	pub volume_reason: Option<String>,
+	/// Why preserving the missing volume is blocked, from its last attempt.
+	/// Retries continue; a person may discard the Layer meanwhile (#1710).
+	pub preservation_blocked: Option<String>,
 	pub readable_version: Option<bool>,
 }
 
 /// A saved archive covers one Stint. It cannot establish the last write.
 /// Only a file tree already available to the read path counts as readable.
 pub(super) fn reason(layer: &TaskLayer) -> Option<&'static str> {
-	Some(match layer.volume_status.as_deref()? {
+	let status = layer.volume_status.as_deref()?;
+	if layer.discarded_at.is_some() {
+		return Some(
+			"The Task Layer volume is missing. A person discarded what could not be preserved, and its storage reservation was released.",
+		);
+	}
+	Some(match status {
 		"preserving" => {
 			"The Task Layer volume is missing. Storage stays reserved until preservation and the final checks succeed."
 		}
@@ -161,8 +170,8 @@ pub(crate) async fn list(
 			let participant = ended
 				&& access.allowed(thread, "thread.read").await?
 				&& access.allowed(thread, "message.create").await?;
-			let open = layer.volume_status.is_none()
-				&& layer.unsaved_at.is_some()
+			let open = ((layer.volume_status.is_none() && layer.unsaved_at.is_some())
+				|| super::unsaved::stuck(&layer))
 				&& layer.released_at.is_none()
 				&& layer.discarded_at.is_none();
 			let may_clear =
@@ -215,6 +224,7 @@ pub(crate) async fn list(
 					discarded_at: layer.discarded_at,
 					discarded_by: layer.discarded_by,
 					volume_status: layer.volume_status,
+					preservation_blocked: layer.preservation_blocked,
 				})
 			},
 		)

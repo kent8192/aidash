@@ -3,6 +3,7 @@
 from collections import defaultdict
 import json
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -29,6 +30,14 @@ ADOPT_PLACEMENT = (
     '/v2/runs/stop_sessions',
     '/v2/layer/checkpoint',
     '/v2/layer/quiesce',
+)
+# An ended handed-over Layer is pruned, or its replaced Pods searched, before
+# any adopting request reaches it. These routes accept the server-confirmed
+# successor without adopting the placement (#1710).
+OWNER_CONFIRMED_ENDED = (
+    '/v2/layer/prune-chunk',
+    '/v2/layer/prune',
+    '/v2/layer/prior',
 )
 
 
@@ -361,6 +370,65 @@ class TaskPods:
         with self.storage_lock:
             self.storage_samples.pop((pod, generation), None)
 
+    def prior_archive(self, binding, body):
+        """Inspect or read a replaced Pod's Runner archive of the same Task Layer (#1710).
+
+        The replaced Pod's folder stays read-only: no marker, lease or Pod
+        changes, and a retirement tombstone does not hide its archives. A
+        folder that is gone is a confirmed absence; a marker naming another
+        Layer is a typed refusal.
+        """
+        from execution_pod import stale_generation
+        from layer_checkpoint import inspect_archive_state, read_archive_chunk
+
+        if set(body) - {'placement', 'lease_expires_at', 'scratch_space_id', 'action',
+                        'pod_id', 'pod_generation', 'stint_id', 'offset', 'limit', 'marker'}:
+            raise ValueError('unexpected prior archive field')
+        prior = str(UUID(body['pod_id']))
+        if prior == binding['pod_id']:
+            raise ValueError('prior archive must name a replaced Pod')
+        generation = body['pod_generation']
+        if type(generation) is not int or generation < 1:
+            raise ValueError('invalid prior Pod generation')
+        stint = str(UUID(body['stint_id']))
+        action = body.get('action')
+        if action not in ('inspect', 'read'):
+            raise ValueError('invalid prior archive action')
+        folder = self.root / prior
+        try:
+            info = folder.lstat()
+        except FileNotFoundError:
+            if action == 'read':
+                raise ValueError('prior Pod archive is gone') from None
+            return {'pod': 'absent', 'data': None, 'marker': None, 'verified': False}
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError('invalid prior Pod folder')
+        marker = folder / 'placement.json'
+        if marker.is_file():
+            recorded = json.loads(marker.read_bytes())
+            if (recorded.get('layer_id') != binding['layer_id']
+                    or recorded.get('scratch_space_id') != binding['scratch_space_id']
+                    or type(recorded.get('pod_generation')) is not int
+                    or recorded['pod_generation'] < generation):
+                raise stale_generation(
+                    'prior_pod_mismatch', 'The replaced Pod does not hold this Task Layer',
+                    pod_id=prior, requested_pod_generation=generation,
+                    recorded_pod_generation=recorded.get('pod_generation'),
+                    same_layer=recorded.get('layer_id') == binding['layer_id'],
+                )
+        directory = folder / 'checkpoints'
+        if action == 'read':
+            if type(body.get('marker')) is not bool:
+                raise ValueError('invalid checkpoint marker flag')
+            target = directory / (stint + ('.json' if body['marker'] else '.tar'))
+            return {'data': read_archive_chunk(target, body.get('offset'), body.get('limit', 1 << 20))}
+        state = inspect_archive_state(directory, binding['layer_id'], stint)
+        reply = {'pod': 'present', 'data': state['data'], 'marker': state['marker'],
+                 'verified': state['verified']}
+        if state['verified'] and state['versions'] is not None:
+            reply['versions'] = state['versions']
+        return reply
+
     def controller(self, binding):
         from execution_pod import ExecutionPodController
 
@@ -483,7 +551,7 @@ class TaskPods:
                     and (
                         previous['task_id'] in (None, task)
                         or (
-                            path in ADOPT_PLACEMENT
+                            (path in ADOPT_PLACEMENT or path in OWNER_CONFIRMED_ENDED)
                             and ('inspect_only' not in body or inspection)
                             and confirms_layer_owner(owner, binding, body.get('lease_expires_at'))
                         )
@@ -505,6 +573,10 @@ class TaskPods:
                         **fence_detail(binding, previous),
                         same_layer=same_layer, next_generation=next_generation, pool_claim=pool_claim,
                     )
+            if path == '/v2/layer/prior':
+                # Like inspect_only, reading a replaced Pod's archives never adopts a placement.
+                self.confirm(key, body['lease_expires_at'])
+                return self.prior_archive(binding, body)
             if path == '/v2/layer/checkpoint' and 'inspect_only' in body and type(body['inspect_only']) is not bool:
                 raise ValueError('invalid inspect_only flag')
             # An ended Task must inspect before capture, even when its successor
