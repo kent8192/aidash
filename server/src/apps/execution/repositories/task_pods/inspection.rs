@@ -400,7 +400,9 @@ pub(super) async fn system_changes_in(
 	space: Uuid,
 	task: Uuid,
 ) -> Result<Vec<SystemChange>> {
-	let binding = match existing(&mut **tx, space, task).await {
+	// The volume is read wherever the Layer holds it, live or not; a Layer
+	// without one answers from what it inherited.
+	let binding = match super::volume_placement(&mut **tx, space, task).await {
 		Err(Error::NotFound(_)) => {
 			if let Some(layer) = TaskLayer::objects()
 				.filter(TaskLayer::field_scratch_space_id().eq(space))

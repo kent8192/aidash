@@ -1,12 +1,13 @@
 use super::*;
+use crate::apps::execution::models::task_pods::TaskLayerCommand;
 use aidash_application::ports::capabilities::runner::RunnerTransport;
+use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
 struct Runner {
 	layers: Mutex<Vec<Value>>,
-	requests: Mutex<Vec<Value>>,
 }
 
 #[async_trait::async_trait]
@@ -15,20 +16,13 @@ impl RunnerTransport for Runner {
 		&self,
 		method: &str,
 		path: &str,
-		body: Option<&Value>,
+		_body: Option<&Value>,
 	) -> aidash_application::Result<Value> {
 		match (method, path) {
 			("GET", "/v2/storage-capacity") => Ok(json!({
 				"adaptive":true,"unit_bytes":1_u64<<30,"minimum_bytes":1_u64<<30,
 				"largest_free_bytes":4_u64<<30,"layers":self.layers.lock().unwrap().clone(),
 			})),
-			("POST", "/v3/task-pods/expand") => {
-				self.requests.lock().unwrap().push(body.unwrap().clone());
-				// Lost response after the durable reservation.
-				Err(aidash_application::Error::Conflict(
-					"Runner disconnected".into(),
-				))
-			}
 			_ => panic!("unexpected Runner call {method} {path}"),
 		}
 	}
@@ -97,8 +91,41 @@ async fn start(
 		.unwrap()
 		.unwrap();
 	assert_eq!(placed.capacity.storage_bytes, 2 << 30);
+	// Only a running Pod with a lease is reconciled.
+	let generation = placed.fence.pod_generation.get();
+	super::ingest(
+		&mut tx,
+		&placed,
+		&super::pod_report(&placed, generation, super::started(true)),
+	)
+	.await;
 	tx.commit().await.unwrap();
 	(space, task.id, placed)
+}
+
+/// The growth targets the outbox holds, oldest first, by Task Layer. The
+/// outbox sends them to `/v3/task-pods/expand` after the reservation commits.
+async fn expansions(store: &Store) -> Vec<(Uuid, u64)> {
+	let mut tx = store
+		.pool
+		.begin(&TenancyScope::Deployment(
+			DeploymentScopeReason::CapabilityMaintenance,
+		))
+		.await
+		.unwrap();
+	let mut rows = TaskLayerCommand::objects()
+		.filter(TaskLayerCommand::field_id().is_not_null())
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	rows.sort_by_key(|row| row.created_at);
+	rows.into_iter()
+		.filter_map(|row| {
+			let target = row.command.0["ExpandVolume"]["target"].as_u64()?;
+			Some((row.layer_id?, target))
+		})
+		.collect()
 }
 
 #[rstest::rstest]
@@ -214,9 +241,7 @@ async fn small_start_reserves_once_and_waits_for_the_mount_before_resuming(
 			.is_none()
 	);
 	assert_eq!(get().await.storage_bytes, 3 << 30);
-	let calls = runner.requests.lock().unwrap();
-	assert_eq!(calls.len(), 1);
-	assert_eq!(calls[0]["target_bytes"], 3_u64 << 30);
+	assert_eq!(expansions(&store).await, [(placed.layer_id, 3_u64 << 30)]);
 }
 
 #[rstest::rstest]
@@ -260,12 +285,11 @@ async fn competing_spaces_share_pool_slots_and_charge_each_increment_once(
 	storage::reconcile::poll(&store, &runner, &policy)
 		.await
 		.unwrap();
-	let calls = runner.requests.lock().unwrap();
-	assert_eq!(calls.len(), 3);
-	for (call, index) in calls.iter().zip([4, 3, 2]) {
-		assert_eq!(call["layer_id"], json!(placements[index].0.layer_id));
-		assert_eq!(call["target_bytes"], 3_u64 << 30);
-	}
+	let calls = expansions(&store).await;
+	assert_eq!(
+		calls,
+		[4, 3, 2].map(|index| (placements[index].0.layer_id, 3_u64 << 30))
+	);
 }
 
 #[rstest::rstest]

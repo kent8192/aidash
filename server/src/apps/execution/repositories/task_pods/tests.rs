@@ -1050,6 +1050,84 @@ async fn pod_row(tx: &mut crate::database::native::Transaction, id: Uuid) -> Tas
 		.unwrap()
 }
 
+/// Stow `layer` as the outbox and the Runner would: `Wait` drains an Active
+/// Layer's Pod, the Pod stops, the copy is saved and the volume goes. The
+/// Layer ends Stowed.
+async fn stow(tx: &mut crate::database::native::Transaction, layer: Uuid) {
+	use aidash_domain::scratch::lifecycle::Command;
+	let now = Utc::now();
+	let mut rows = lifecycle::load(tx, layer).await.unwrap().unwrap();
+	if rows.layer.state == LayerState::Active.as_str() {
+		lifecycle::apply(tx, layer, &Event::Wait, now)
+			.await
+			.unwrap()
+			.unwrap();
+		rows = lifecycle::load(tx, layer).await.unwrap().unwrap();
+	}
+	let pod = rows.pod.clone().unwrap();
+	let generation = |value: i64| std::num::NonZeroU64::new(value as u64);
+	let observe = |task_generation, kind| {
+		Event::Observed(Observation {
+			pod_id: None,
+			task_layer_id: Some(layer),
+			pod_generation: None,
+			task_generation,
+			observed_at: now,
+			kind,
+		})
+	};
+	let gone = Event::Observed(Observation {
+		pod_id: Some(pod.id),
+		task_layer_id: Some(layer),
+		pod_generation: generation(pod.generation),
+		task_generation: generation(rows.layer.task_generation),
+		observed_at: now,
+		kind: ObservationKind::PodGone {
+			uid: pod.uid.clone().unwrap_or_default(),
+			reason: PodEndReason::Stopped,
+		},
+	});
+	let gone = lifecycle::apply(tx, layer, &gone, now)
+		.await
+		.unwrap()
+		.unwrap();
+	let checkpoint = gone
+		.step
+		.commands
+		.iter()
+		.find_map(|c| match c {
+			Command::TakeSnapshot { checkpoint, .. } => Some(*checkpoint),
+			_ => None,
+		})
+		.expect("the Stow copy is taken once no sandbox writes");
+	let uploaded = observe(
+		Some(gone.step.slot.layer.task_generation),
+		ObservationKind::SnapshotUploaded {
+			checkpoint,
+			digest: Digest::from_bytes([7; 32]).to_string(),
+			bytes: 10,
+		},
+	);
+	let mut step = lifecycle::apply(tx, layer, &uploaded, now)
+		.await
+		.unwrap()
+		.unwrap()
+		.step;
+	if step.slot.layer.state != LayerState::Stowed {
+		let claim_uid = step.slot.layer.claim_uid.clone();
+		let deleted = observe(
+			Some(step.slot.layer.task_generation),
+			ObservationKind::VolumeGone { claim_uid },
+		);
+		step = lifecycle::apply(tx, layer, &deleted, now)
+			.await
+			.unwrap()
+			.unwrap()
+			.step;
+	}
+	assert_eq!(step.slot.layer.state, LayerState::Stowed);
+}
+
 mod adaptive_storage;
 mod final_completion;
 mod machines;
@@ -1267,23 +1345,15 @@ async fn released_layer_placement_uses_reservation_and_drains_spare_pool_pod(
 		.await
 		.unwrap()
 		.unwrap();
-	// Simulate wait_release freeing the Pod/PVC while preserving the released TaskLayer.
-	let mut layer = TaskLayer::objects()
-		.filter(TaskLayer::field_id().eq(first.layer_id))
-		.all_with_executor(&mut *tx)
-		.await
-		.unwrap()
-		.pop()
-		.unwrap();
-	layer.released_at = Some(Utc::now());
-	TaskLayer::objects()
-		.save_with_executor(&mut *tx, &layer)
-		.await
-		.unwrap();
-	TaskPod::objects()
-		.delete_with_executor(&mut *tx, first.fence.pod_id)
-		.await
-		.unwrap();
+	// wait_release stowed the Layer: its Pod and volume are gone, the copy
+	// stays, and the Pod row stays for the next incarnation.
+	ingest(
+		&mut tx,
+		&first,
+		&pod_report(&first, first.fence.pod_generation.get(), started(true)),
+	)
+	.await;
+	stow(&mut tx, first.layer_id).await;
 
 	let now = Utc::now();
 	let spare = TaskPod::build()
@@ -1336,7 +1406,6 @@ async fn released_layer_placement_uses_reservation_and_drains_spare_pool_pod(
 		.pop()
 		.unwrap();
 	assert_eq!(drained.state, "draining");
-	assert!(drained.lease_expires_at.is_none());
 
 	TaskPod::objects()
 		.delete_with_executor(&mut *tx, spare.id)
@@ -1347,7 +1416,7 @@ async fn released_layer_placement_uses_reservation_and_drains_spare_pool_pod(
 		.unwrap()
 		.unwrap();
 	assert_eq!(resumed.layer_id, first.layer_id);
-	assert_ne!(resumed.fence.pod_id, first.fence.pod_id);
+	assert!(resumed.fence.pod_generation > first.fence.pod_generation);
 	assert_eq!(resumed.reservation, Some(reservation));
 	tx.rollback().await.unwrap();
 }

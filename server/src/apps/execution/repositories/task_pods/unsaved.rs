@@ -14,25 +14,28 @@ pub(crate) fn discarded_notice(task: Uuid, by: &str, at: DateTime<Utc>) -> Strin
 	)
 }
 
-/// Whether a person may discard the Layer: it could not be saved, or its
-/// missing volume is being recovered (#1710 decision 4), and nobody
-/// discarded it yet.
+/// Whether a person may discard the Layer: its Task ended, the Layer could
+/// not be saved or its missing volume is being recovered (#1710 decision 4),
+/// and nobody discarded it yet. A running or waiting Task still needs its
+/// Layer; the reducer refuses `Discard` before the Task ended as well.
 pub(crate) fn discardable(layer: &TaskLayer) -> bool {
-	matches!(
-		LayerState::parse(&layer.state),
-		Some(LayerState::Unsaved | LayerState::Recovering)
-	) && !layer.discarded
+	layer.task_ended
+		&& matches!(
+			LayerState::parse(&layer.state),
+			Some(LayerState::Unsaved | LayerState::Recovering)
+		) && !layer.discarded
 }
 
 /// Lock the Layer `layer_id` of Scratch Space `space` for a person's
-/// decision. `administrator` is whether the person administers the Space;
-/// otherwise they must take part in the Layer's Thread.
+/// decision, with its Task row, and answer whether the Task ended.
+/// `administrator` is whether the person administers the Space; otherwise
+/// they must take part in the Layer's Thread.
 async fn decide(
 	access: &mut Access,
 	space: Uuid,
 	layer_id: Uuid,
 	administrator: bool,
-) -> Result<lifecycle::Rows> {
+) -> Result<(lifecycle::Rows, bool)> {
 	let layer = TaskLayer::objects()
 		.filter(TaskLayer::field_id().eq(layer_id))
 		.filter(TaskLayer::field_scratch_space_id().eq(space))
@@ -41,16 +44,18 @@ async fn decide(
 		.map_err(DbError::from)?
 		.pop()
 		.ok_or_else(|| Error::NotFound("Task Layer not found".into()))?;
-	let (thread, _) = inspection::task_info(&mut **access.tx, layer.task_id, false)
+	// Locked, so the Task cannot resume while the decision commits.
+	let (thread, status) = inspection::task_info(&mut **access.tx, layer.task_id, true)
 		.await?
 		.ok_or(Error::Forbidden)?;
 	if !administrator {
 		access.require_thread(thread, "thread.read").await?;
 		access.require_thread(thread, "message.create").await?;
 	}
-	lifecycle::load(&mut access.tx, layer_id)
+	let rows = lifecycle::load(&mut access.tx, layer_id)
 		.await?
-		.ok_or_else(|| Error::NotFound("Task Layer not found".into()))
+		.ok_or_else(|| Error::NotFound("Task Layer not found".into()))?;
+	Ok((rows, status.is_terminal()))
 }
 
 /// Delete the volume of a Layer that could not be saved, on a person's
@@ -63,8 +68,8 @@ pub(crate) async fn discard(
 	layer_id: Uuid,
 	administrator: bool,
 ) -> Result<()> {
-	let mut rows = decide(access, space, layer_id, administrator).await?;
-	if !discardable(&rows.layer) {
+	let (mut rows, ended) = decide(access, space, layer_id, administrator).await?;
+	if !ended || !discardable(&rows.layer) {
 		return Err(Error::Conflict(
 			"Only the Task Layer of an ended Task that could not be saved can be discarded".into(),
 		));

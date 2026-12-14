@@ -956,6 +956,39 @@ pub(crate) async fn existing(
 	Ok(placement)
 }
 
+/// The placement of `task`'s Task Layer while the Layer still holds its
+/// volume, in any state: a read of the volume itself (a checkpoint stream)
+/// needs no live sandbox, so a Layer being saved or released can still be
+/// read. NotFound once the volume is gone.
+pub(crate) async fn volume_placement(
+	tx: &mut dyn TransactionExecutor,
+	space: Uuid,
+	task: Uuid,
+) -> Result<TaskPlacement> {
+	let pod = TaskPod::objects()
+		.filter(TaskPod::field_scratch_space_id().eq(space))
+		.filter(TaskPod::field_task_id().eq(Some(task)))
+		.all_with_executor(tx)
+		.await
+		.map_err(DbError::from)?
+		.pop()
+		.ok_or_else(|| Error::NotFound("Task Pod".into()))?;
+	let held = TaskLayer::objects()
+		.filter(TaskLayer::field_id().eq(pod.layer_id.ok_or(Error::Forbidden)?))
+		.filter(TaskLayer::field_has_volume().eq(true))
+		.filter(TaskLayer::field_lost().eq(false))
+		.limit(1)
+		.all_with_executor(tx)
+		.await
+		.map_err(DbError::from)?
+		.pop()
+		.is_some();
+	if !held {
+		return Err(Error::NotFound("Task Pod".into()));
+	}
+	pinned_placement(tx, &pod).await
+}
+
 mod bases;
 pub(crate) mod cluster;
 pub(crate) mod events;
@@ -1179,36 +1212,67 @@ pub(crate) async fn wipe_thread(
 		|error: aidash_application::ports::capabilities::execution_pod::ExecutionPodError| {
 			Error::from(error)
 		};
-	for prior in lookup(store, Some(space), None, None).await? {
-		let status = reader
-			.thread_wipe_confirmed(&prior, thread, ticket)
-			.await
-			.map_err(external)?;
+	// Every Layer that holds a volume or a copy is checked, whatever its
+	// state; one that cannot be cleared now keeps the wipe from completing.
+	let mut blocked = None;
+	for candidate in wipe_candidates(store, tenant, space).await? {
+		let status = match &candidate.placement {
+			Some(placement) => reader
+				.thread_wipe_confirmed(placement, thread, ticket)
+				.await
+				.map_err(external)?,
+			// Nothing to ask: a volume without a Pod row counts as present
+			// and unwiped, and a Layer without one answers like an absent claim.
+			None => aidash_integrations::runner::ThreadWipeStatus {
+				wiped: false,
+				volume: if candidate.volume {
+					aidash_integrations::runner::VolumePresence::Present
+				} else {
+					aidash_integrations::runner::VolumePresence::Absent
+				},
+			},
+		};
 		let mut tx = store
 			.control_pool
 			.begin(&TenancyScope::tenant(tenant)?)
 			.await?;
-		let need = match lifecycle::load(&mut tx, prior.layer_id).await? {
-			Some(rows) => wipe_need(status, &lifecycle::slot_of(&rows)?),
+		let Some(rows) = lifecycle::load(&mut tx, candidate.layer).await? else {
 			// The Layer is gone, and its copies with it.
-			None => WipeNeed::Done,
+			tx.commit().await?;
+			continue;
 		};
-		match need {
-			WipeNeed::Done => {
+		let slot = lifecycle::slot_of(&rows)?;
+		let need = wipe_need(status, &slot);
+		let prior = match (need, &candidate.placement) {
+			(WipeNeed::Done, _) => {
 				tx.commit().await?;
 				continue;
 			}
-			WipeNeed::StoredCopy => {
+			(WipeNeed::StoredCopy, _) => {
 				tx.commit().await?;
 				// Fail closed: no path clears the Thread's files from a stored
 				// copy, and restoring the copy would bring them back.
-				return Err(Error::Conflict(format!(
+				blocked.get_or_insert(Error::Conflict(format!(
 					"Task Layer {} has no volume, but a stored copy of it may still hold the Thread's files; the wipe waits.",
-					prior.layer_id
+					candidate.layer
 				)));
+				continue;
 			}
-			WipeNeed::Wipe => {}
-		}
+			(WipeNeed::Wipe, Some(placement)) if slot.layer.state == LayerState::Active => {
+				placement.clone()
+			}
+			(WipeNeed::Wipe, _) => {
+				tx.commit().await?;
+				// Only an Active Layer has a sandbox to clear its volume; this
+				// one is being saved, released or recovered (#1731).
+				blocked.get_or_insert(Error::Conflict(format!(
+					"Task Layer {} is {} with its volume; the wipe waits until it is active again or released.",
+					candidate.layer,
+					slot.layer.state.as_str()
+				)));
+				continue;
+			}
+		};
 		let policy = &store
 			.in_process
 			.get()
@@ -1253,7 +1317,52 @@ pub(crate) async fn wipe_thread(
 			.await
 			.map_err(external)?;
 	}
-	Ok(())
+	blocked.map_or(Ok(()), Err)
+}
+
+/// A Task Layer a Thread wipe must check, and the placement to ask the
+/// Runner about when the Layer still has its volume.
+struct WipeCandidate {
+	layer: Uuid,
+	volume: bool,
+	placement: Option<TaskPlacement>,
+}
+
+/// Every Task Layer of the Space that holds a volume or a stored copy (a
+/// restore copy or a saved checkpoint), in any state.
+async fn wipe_candidates(store: &Store, tenant: &str, space: Uuid) -> Result<Vec<WipeCandidate>> {
+	use aidash_application::tenancy::TenancyScope;
+	let mut tx = store
+		.control_pool
+		.begin(&TenancyScope::tenant(tenant)?)
+		.await?;
+	let layers = TaskLayer::objects()
+		.filter(TaskLayer::field_scratch_space_id().eq(space))
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(DbError::from)?;
+	let mut candidates = Vec::new();
+	for layer in layers {
+		let Some(rows) = lifecycle::load(&mut tx, layer.id).await? else {
+			continue;
+		};
+		let slot = lifecycle::slot_of(&rows)?;
+		let copy = slot.layer.restore.is_some() || slot.newest_saved().is_some();
+		if !rows.layer.has_volume && !copy {
+			continue;
+		}
+		let placement = match (&rows.pod, rows.layer.has_volume) {
+			(Some(pod), true) => Some(pinned_placement(&mut *tx, pod).await?),
+			_ => None,
+		};
+		candidates.push(WipeCandidate {
+			layer: layer.id,
+			volume: rows.layer.has_volume,
+			placement,
+		});
+	}
+	tx.commit().await?;
+	Ok(candidates)
 }
 
 /// Called under the Scratch Space wipe transaction. A lost external reply leaves

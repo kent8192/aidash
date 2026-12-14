@@ -533,6 +533,12 @@ async fn a_command_committed_before_a_crash_runs_after_the_restart(
 /// A Runner that only answers the observation poll, with what the test put
 /// in `reply`.
 async fn observation_runner(reply: Arc<Mutex<Value>>) -> String {
+	stub_runner("/v3/task-pods/observations", reply).await
+}
+
+/// A Runner that answers only requests whose path contains `route`, with
+/// what the test put in `reply`; anything else is 404.
+async fn stub_runner(route: &'static str, reply: Arc<Mutex<Value>>) -> String {
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let url = format!("http://{}", listener.local_addr().unwrap());
 	tokio::spawn(async move {
@@ -555,7 +561,7 @@ async fn observation_runner(reply: Arc<Mutex<Value>>) -> String {
 					}
 				}
 				let head = String::from_utf8_lossy(&raw);
-				let (status, body) = if head.contains("/v3/task-pods/observations") {
+				let (status, body) = if head.contains(route) {
 					("200 OK", reply.lock().unwrap().to_string())
 				} else {
 					("404 Not Found", json!({"code": "not_found"}).to_string())
@@ -765,4 +771,115 @@ impl aidash_application::ports::blob_store::BlobStore for GatedBlobs {
 	async fn delete_tenant(&self, tenant: &str) -> aidash_application::Result<()> {
 		self.inner.delete_tenant(tenant).await
 	}
+}
+
+/// A Thread wipe checks every Task Layer that holds a volume or a copy, not
+/// only Active ones. A Layer being saved with its volume, and then the same
+/// Layer Stowed with a saved copy, each keep the wipe from completing: the
+/// first cannot be cleared without a sandbox, the second's copy would bring
+/// the Thread's files back on restore.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_thread_wipe_waits_for_a_saving_volume_and_a_stowed_copy(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	// The volume is there and carries no receipt of this wipe.
+	let reply = Arc::new(Mutex::new(json!({"wiped": false, "volume": "present"})));
+	let endpoint = stub_runner("/files/clear-status", reply.clone()).await;
+	let rig = Rig::new(&db, Some(&endpoint)).await;
+	let wipe = async || {
+		wipe_thread(
+			&rig.store,
+			"acme",
+			rig.space,
+			Uuid::new_v4(),
+			"ticket-1",
+			false,
+			&rig.settings,
+		)
+		.await
+		.expect_err("the wipe must not complete")
+		.to_string()
+	};
+	let task = rig.task().await;
+	let (layer, placed) = rig.place(task).await;
+	let now = lifecycle::clock(Utc::now());
+	rig.step(layer, observed(&placed, started("claim-1"), now), now)
+		.await;
+	let saving = rig.step(layer, Event::Wait, now).await;
+	assert_eq!(saving.step.slot.layer.state, LayerState::Saving);
+	assert!(rig.rows(layer).await.layer.has_volume);
+	let error = wipe().await;
+	assert!(error.contains("is saving with its volume"), "{error}");
+
+	let gone = rig
+		.step(
+			layer,
+			observed(
+				&placed,
+				ObservationKind::PodGone {
+					uid: "uid-1".into(),
+					reason: PodEndReason::Stopped,
+				},
+				now,
+			),
+			now,
+		)
+		.await;
+	let key = gone
+		.step
+		.commands
+		.iter()
+		.find_map(|c| match c {
+			Command::TakeSnapshot { checkpoint, .. } => Some(*checkpoint),
+			_ => None,
+		})
+		.expect("the stow copy is taken once no sandbox writes");
+	let stowed = rig
+		.step(
+			layer,
+			Event::Observed(Observation {
+				pod_id: None,
+				task_layer_id: Some(layer),
+				pod_generation: None,
+				task_generation: Some(gone.step.slot.layer.task_generation),
+				observed_at: now,
+				kind: ObservationKind::SnapshotUploaded {
+					checkpoint: key,
+					digest: Digest::from_bytes([4; 32]).to_string(),
+					bytes: 10,
+				},
+			}),
+			now,
+		)
+		.await;
+	// The volume goes once the copy is saved; the copy stays.
+	let stowed = if stowed.step.slot.layer.state == LayerState::Stowed {
+		stowed
+	} else {
+		rig.step(
+			layer,
+			Event::Observed(Observation {
+				pod_id: None,
+				task_layer_id: Some(layer),
+				pod_generation: None,
+				task_generation: Some(stowed.step.slot.layer.task_generation),
+				observed_at: now,
+				kind: ObservationKind::VolumeGone {
+					claim_uid: Some("claim-1".into()),
+				},
+			}),
+			now,
+		)
+		.await
+	};
+	assert_eq!(stowed.step.slot.layer.state, LayerState::Stowed);
+	assert!(!rig.rows(layer).await.layer.has_volume);
+	assert!(stowed.step.slot.layer.restore.is_some() || stowed.step.slot.newest_saved().is_some());
+	// An absent claim is no proof either: the Runner says so for a Layer
+	// whose copy lives on.
+	*reply.lock().unwrap() = json!({"wiped": false, "volume": "absent"});
+	let error = wipe().await;
+	assert!(error.contains("stored copy"), "{error}");
 }
