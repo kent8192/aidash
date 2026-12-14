@@ -98,6 +98,22 @@ class MigrationTests(unittest.TestCase):
     def test_a_consistent_history_passes(self):
         self.assertEqual(static_checks.check_migrations(self.tree().root), [])
 
+    def test_filesystem_source_needs_inline_operations_and_columns(self):
+        tree = self.tree()
+        path = "server/migrations/execution/0001_a.rs"
+        source = migration("execution", "0001_a")
+        for expr, helper in [
+            ('.add_operation(plain_index("records"))', "plain_index"),
+            ('.add_operation(Operation::AddColumn {\n    column: nullable("id"),\n})', "nullable"),
+        ]:
+            with self.subTest(helper=helper):
+                tree.write(path, source.replace("\n}", "\n" + expr + "\n}"))
+                errors = static_checks.check_migrations(tree.root)
+                self.assertTrue(any(path in e and helper in e for e in errors), errors)
+        inline = '.add_operation(Operation::AddColumn {\n    column: ColumnDefinition::new("id", FieldType::Uuid),\n})'
+        tree.write(path, source.replace("\n}", "\n" + inline + "\n}"))
+        self.assertEqual(static_checks.check_migrations(tree.root), [])
+
     def test_two_migrations_on_one_parent_are_two_heads(self):
         tree = self.tree()
         tree.write("server/migrations/execution/0002_c.rs", migration("execution", "0002_c", ("execution", "0001_a")))
