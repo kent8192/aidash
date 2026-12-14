@@ -364,6 +364,21 @@ impl Work {
 		self.pieces.extend(outputs.pieces);
 	}
 
+	/// Move the pieces held by `holders` into a new `Work`, keeping the rest.
+	/// One Pass can select a Back Pass and a forward pair together; only the
+	/// corrective pieces may leave before the item's Goal judgment.
+	pub fn split_holders(&mut self, holders: &BTreeSet<String>) -> Work {
+		let (split, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pieces)
+			.into_iter()
+			.partition(|piece| holders.contains(&piece.holder));
+		self.pieces = kept;
+		Work {
+			pieces: split,
+			waiting: BTreeSet::new(),
+			answers: BTreeMap::new(),
+		}
+	}
+
 	pub fn take_outside(&mut self, members: &BTreeSet<String>) -> Work {
 		let mut kept = Vec::with_capacity(self.pieces.len());
 		let mut outside = Vec::new();

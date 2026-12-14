@@ -796,8 +796,32 @@ async fn prepare_judge_call(
 			run: Some(judge_run.id),
 			stint,
 		};
-		let (replay_id, attempt_id, prior_attempts) =
+		let (replay_id, mut attempt_id, mut prior_attempts) =
 			judge_attempt_identity(candidate, attempt_index);
+		// An earlier evaluation of this round may have persisted its attempts
+		// and then failed. Reopen that call under a new physical attempt
+		// instead of inserting the same deterministic ID again.
+		let known: Vec<Uuid> = (0_u8..2)
+			.map(|index| judge_attempt_identity(candidate, index).1)
+			.collect();
+		let persisted: Vec<Uuid> = native::query_scalar(
+			&Query::select()
+				.column(Alias::new("attempt_id"))
+				.from(Alias::new("inference_usage"))
+				.and_where(Expr::col("tenant").eq(Expr::value(tenant.clone())))
+				.and_where(Expr::col("attempt_id").is_in(known.iter().copied().map(Expr::value)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_all(&mut **access.tx)
+		.await?;
+		if persisted.contains(&attempt_id) {
+			attempt_id = Uuid::new_v4();
+		}
+		for id in persisted {
+			if !prior_attempts.contains(&id) {
+				prior_attempts.push(id);
+			}
+		}
 		let timeout = std::time::Duration::from_secs(120);
 		let attribution =
 			crate::generation::budget::capture(&mut access, &f.store, judge_run.id, attempt_id)

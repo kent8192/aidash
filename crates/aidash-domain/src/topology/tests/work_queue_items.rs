@@ -889,3 +889,26 @@ fn staged_output_reaches_the_collector_once_after_settlement() {
 	);
 	assert!(parent.held_by("collector"));
 }
+
+#[test]
+fn fixed_back_pass_splits_corrective_pieces_from_forward_pieces() {
+	// A fixed Back Pass is uncontrolled, so one Pass selects both rev -> ocr
+	// and rev -> done. Only the corrective piece may leave before judgment.
+	let doc = cross_queue_loop_doc(2, None);
+	let tr_members: BTreeSet<String> = doc.load_balancing[1].members.iter().cloned().collect();
+	let tr_entries = BTreeSet::from(["trans".to_string()]);
+
+	let mut item = Work::default();
+	item.start_item(&doc, &tr_entries, "translate").unwrap();
+	item.pass(&doc, "trans", "check", None, 32).unwrap();
+	let pass = item.pass(&doc, "rev", "reviewed", None, 32).unwrap();
+	let mut outside = item.stage_exit(&tr_members, &pass, "reviewed");
+	assert!(outside.unfinished("ocr"));
+	assert!(outside.unfinished("done"));
+
+	let back = outside.split_holders(&BTreeSet::from(["ocr".to_string()]));
+	assert!(back.unfinished("ocr"));
+	assert!(!back.unfinished("done"));
+	assert!(outside.unfinished("done"));
+	assert!(!outside.unfinished("ocr"));
+}
