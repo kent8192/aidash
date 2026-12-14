@@ -475,10 +475,9 @@ impl CoordinatorRecord {
 					prepared_digest: existing_digest,
 					..
 				}) = self.readiness.get(from)
+					&& existing_digest == prepared_digest
 				{
-					if existing_digest == prepared_digest {
-						return Ok(());
-					}
+					return Ok(());
 				}
 				self.readiness.insert(from.clone(), readiness);
 			}

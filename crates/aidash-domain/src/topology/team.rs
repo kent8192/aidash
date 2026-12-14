@@ -232,7 +232,8 @@ impl Work {
 	pub fn waiting_for(&self, who: &str) -> Vec<String> {
 		self.pieces
 			.iter()
-			.filter_map(|p| (p.asker.as_deref() == Some(who)).then(|| p.holder.clone()))
+			.filter(|p| p.asker.as_deref() == Some(who))
+			.map(|p| p.holder.clone())
 			.collect::<BTreeSet<_>>()
 			.into_iter()
 			.collect()
@@ -1604,7 +1605,8 @@ pub fn enqueue_entries(doc: &Topology, caller: &str, queue: &str) -> BTreeSet<St
 		.iter()
 		.filter(|thread| thread.writers.iter().any(|w| w == caller))
 		.flat_map(|thread| &thread.pass)
-		.filter_map(|[from, to]| (from == caller && slot.entries.contains(to)).then(|| to.clone()))
+		.filter(|[from, to]| from == caller && slot.entries.contains(to))
+		.map(|[_, to]| to.clone())
 		.collect()
 }
 
