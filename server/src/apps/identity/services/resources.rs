@@ -269,6 +269,9 @@ impl Access {
 		if message.run_id == Some(run) {
 			return Ok(true);
 		}
+		if let Some(delivered) = self.walk_exchange_delivered(run, message) {
+			return Ok(delivered);
+		}
 		crate::apps::execution::models::RunInput::exchange_visible(&mut **self.tx, run, message)
 			.await
 	}

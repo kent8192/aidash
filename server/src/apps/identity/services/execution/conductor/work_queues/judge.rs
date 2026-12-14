@@ -839,25 +839,22 @@ fn judge_attempt_identity(
 	candidate: &JudgeCandidate,
 	attempt_index: u8,
 ) -> (String, Uuid, Vec<Uuid>) {
-	let replay_id = format!(
-		"wq-judge:{}:{}:{}:{}:{}",
-		candidate.queue_name,
-		candidate.item_id,
-		candidate.attempt,
-		candidate.judge_round,
-		attempt_index
+	// A parse retry reopens the first Model Call. Keep its persisted replay
+	// key while allocating a different ID for each physical attempt.
+	let round = format!(
+		"wq-judge:{}:{}:{}:{}",
+		candidate.queue_name, candidate.item_id, candidate.attempt, candidate.judge_round
 	);
-	let attempt_id = Uuid::new_v5(&candidate.item_task_id, replay_id.as_bytes());
-	let prior_attempts = if attempt_index == 0 {
-		vec![]
-	} else {
-		let prev_id = format!(
-			"wq-judge:{}:{}:{}:{}:0",
-			candidate.queue_name, candidate.item_id, candidate.attempt, candidate.judge_round
-		);
-		vec![Uuid::new_v5(&candidate.item_task_id, prev_id.as_bytes())]
-	};
-	(replay_id, attempt_id, prior_attempts)
+	let replay_id = format!("{round}:0");
+	let first = Uuid::new_v5(&candidate.item_task_id, replay_id.as_bytes());
+	if attempt_index == 0 {
+		return (replay_id, first, vec![]);
+	}
+	let attempt_id = Uuid::new_v5(
+		&candidate.item_task_id,
+		format!("{round}:{attempt_index}").as_bytes(),
+	);
+	(replay_id, attempt_id, vec![first])
 }
 
 enum NotYetOutcome {
@@ -1340,14 +1337,21 @@ mod tests {
 		let (r0_key1, r0_id1, r0_prior1) = judge_attempt_identity(&candidate, 1);
 		assert!(r0_prior0.is_empty());
 		assert_eq!(r0_prior1, vec![r0_id0]);
-		assert_ne!(r0_key0, r0_key1);
+		assert_eq!(r0_key0, "wq-judge:pages:page-1:1:0:0");
+		assert_eq!(r0_key0, r0_key1);
+		assert_eq!(r0_id0, Uuid::new_v5(&item_task_id, r0_key0.as_bytes()));
+		assert_eq!(
+			r0_id1,
+			Uuid::new_v5(&item_task_id, b"wq-judge:pages:page-1:1:0:1")
+		);
 		assert_ne!(r0_id0, r0_id1);
 
 		candidate.judge_round = 1;
 		let (r1_key0, r1_id0, r1_prior0) = judge_attempt_identity(&candidate, 0);
-		let (_, r1_id1, r1_prior1) = judge_attempt_identity(&candidate, 1);
+		let (r1_key1, r1_id1, r1_prior1) = judge_attempt_identity(&candidate, 1);
 		assert!(r1_prior0.is_empty());
 		assert_eq!(r1_prior1, vec![r1_id0]);
+		assert_eq!(r1_key0, r1_key1);
 		assert_ne!(r0_key0, r1_key0);
 		assert_ne!(r0_id0, r1_id0);
 		assert_ne!(r0_id1, r1_id1);

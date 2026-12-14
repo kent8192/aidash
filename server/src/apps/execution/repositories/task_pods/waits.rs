@@ -25,6 +25,8 @@ const NAMED_HOLDERS: usize = 10;
 pub(crate) enum WaitKind {
 	/// The Space's own budget is full.
 	Budget,
+	/// The Task is waiting for its own checkpoint before reusing the Pod.
+	Checkpoint,
 	/// The cluster could not provision the Task Layer's volume.
 	Cluster,
 	/// The scheduler reports the Pod Unschedulable.
@@ -42,9 +44,10 @@ pub(crate) enum WaitKind {
 }
 
 impl WaitKind {
-	fn as_str(self) -> &'static str {
+	pub(super) const fn as_str(self) -> &'static str {
 		match self {
 			Self::Budget => "budget",
+			Self::Checkpoint => "checkpoint",
 			Self::Cluster => "cluster",
 			Self::Unschedulable => "unschedulable",
 			Self::ResizeDeferred => "resize_deferred",
@@ -58,6 +61,7 @@ impl WaitKind {
 	fn parse(value: &str) -> Self {
 		match value {
 			"cluster" => Self::Cluster,
+			"checkpoint" => Self::Checkpoint,
 			"unschedulable" => Self::Unschedulable,
 			"resize_deferred" => Self::ResizeDeferred,
 			"evicted" => Self::Evicted,
@@ -71,9 +75,20 @@ impl WaitKind {
 	/// A later placement attempt must not replace this reason: it already says
 	/// why the Task cannot be placed or write.
 	fn holds(self) -> bool {
-		!matches!(self, Self::Budget | Self::Cluster | Self::Backoff)
+		!matches!(
+			self,
+			Self::Budget | Self::Cluster | Self::Checkpoint | Self::Backoff
+		)
 	}
 }
+
+/// These rows keep retry state without requesting resource reclamation,
+/// Work Queue throttling or an unresolved capacity notice.
+pub(crate) const NON_PRESSURE_WAITS: [&str; 3] = [
+	WaitKind::Returned.as_str(),
+	WaitKind::Backoff.as_str(),
+	WaitKind::Checkpoint.as_str(),
+];
 
 /// A Task that is waiting for room for its Task Pod.
 pub(crate) struct CapacityWait {
@@ -200,6 +215,13 @@ pub(crate) async fn record_with_live(
 			since: existing.since,
 			reason: existing.reason.clone(),
 		});
+	}
+	if kind == WaitKind::Checkpoint {
+		let since = existing.map_or_else(Utc::now, |wait| wait.since);
+		let reason =
+			"The Task's Pod cannot be placed until its Task Layer checkpoint is saved.".to_owned();
+		upsert(tx, tenant, task, since, kind, &reason).await?;
+		return Ok(CapacityWait { since, reason });
 	}
 	let now = Utc::now();
 	let pods = TaskPod::objects()
@@ -365,7 +387,12 @@ pub(crate) async fn clear_placement_wait(tx: &mut Transaction, task: Uuid) -> Re
 	clear_kinds(
 		tx,
 		task,
-		[WaitKind::Budget, WaitKind::Cluster, WaitKind::Backoff],
+		[
+			WaitKind::Budget,
+			WaitKind::Cluster,
+			WaitKind::Checkpoint,
+			WaitKind::Backoff,
+		],
 	)
 	.await
 }
@@ -660,7 +687,7 @@ fn describe_with_live(
 		));
 	}
 	if short.is_empty() {
-		return "The Task's Pod cannot be placed until its Task Layer checkpoint is saved.".into();
+		return "The Task is waiting for another placement attempt.".into();
 	}
 	format!(
 		"The Task's Pod does not fit in its Scratch Space: {}. Held by: {}.{hint}",

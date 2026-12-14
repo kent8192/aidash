@@ -500,7 +500,7 @@ pub(crate) async fn hand_over(
 	Ok(true)
 }
 
-/// Returns None when capacity is occupied. A later worker turn can try again.
+/// A wipe can retry any deferred placement without reclaiming other Pods.
 pub(crate) async fn place(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
@@ -509,6 +509,29 @@ pub(crate) async fn place(
 	task: Uuid,
 	settings: &ExecutionPodSettings,
 ) -> Result<Option<TaskPlacement>> {
+	Ok(try_place(store, tx, tenant, space, task, settings)
+		.await?
+		.ok())
+}
+
+/// An expected placement delay. Only resource shortages can benefit from
+/// releasing another Task's Pod.
+pub(crate) enum PlacementWait {
+	Budget,
+	Cluster(String),
+	Checkpoint,
+}
+
+/// Preserve the decision made under the Space lock even if a checkpoint
+/// finishes before the caller records the wait.
+pub(crate) async fn try_place(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	space: Uuid,
+	task: Uuid,
+	settings: &ExecutionPodSettings,
+) -> Result<std::result::Result<TaskPlacement, PlacementWait>> {
 	lock_space(&mut **tx, tenant, space).await?;
 	let now = Utc::now();
 	let mut pods = TaskPod::objects()
@@ -581,7 +604,7 @@ pub(crate) async fn place(
 	)
 	.await?
 	{
-		return Ok(None);
+		return Ok(Err(PlacementWait::Budget));
 	}
 	if existing.is_some_and(|pod| {
 		matches!(pod.state.as_str(), "lost" | "stopped")
@@ -595,7 +618,7 @@ pub(crate) async fn place(
 			"The Task's Pod is waiting out the backoff between consecutive placements after it ended early.",
 		)
 		.await?;
-		return Ok(None);
+		return Ok(Err(PlacementWait::Budget));
 	}
 	let start = settings
 		.task_reservation
@@ -621,7 +644,7 @@ pub(crate) async fn place(
 	if let Some(p) = existing {
 		// Reusing the row would overwrite the old charge before its retirement.
 		if p.state == "lost" && occupies(p, now) {
-			return Ok(None);
+			return Ok(Err(PlacementWait::Budget));
 		}
 		if matches!(p.state.as_str(), "lost" | "stopped") {
 			// The retained volume is already in `occupied`; only the Pod's
@@ -639,7 +662,7 @@ pub(crate) async fn place(
 						.await
 						.map_err(DbError::from)?;
 				}
-				return Ok(None);
+				return Ok(Err(PlacementWait::Budget));
 			}
 		}
 	} else if let Some(spare) = pooled {
@@ -660,7 +683,7 @@ pub(crate) async fn place(
 				.await
 				.map_err(DbError::from)?;
 		}
-		return Ok(None);
+		return Ok(Err(PlacementWait::Budget));
 	}
 	if let Some(id) = existing.and_then(|p| p.layer_id) {
 		use crate::apps::execution::models::task_pods::LayerCheckpoint;
@@ -673,7 +696,7 @@ pub(crate) async fn place(
 			.map_err(DbError::from)?
 			.is_empty()
 		{
-			return Ok(None);
+			return Ok(Err(PlacementWait::Checkpoint));
 		}
 	}
 	let prior = existing.or(pooled);
@@ -803,7 +826,7 @@ pub(crate) async fn place(
 		.pop()
 		.ok_or_else(|| Error::Conflict("pinned Space Base missing".into()))?;
 	waits::clear_placement_wait(tx, task).await?;
-	Ok(Some(to_binding(&p, &layer, version)?))
+	Ok(Ok(to_binding(&p, &layer, version)?))
 }
 
 /// Fence a Pod that never finished provisioning. The caller holds the
@@ -1185,10 +1208,10 @@ pub(crate) mod storage;
 impl aidash_application::scratch::space_base::TaskPodDirectory for Store {
 	async fn expires_at(
 		&self,
-		fence: ExecutionFence,
+		placement: &TaskPlacement,
 		cleanup: bool,
 	) -> aidash_application::Result<i64> {
-		current_deadline(self, fence, cleanup)
+		current_deadline(self, placement, cleanup)
 			.await
 			.map_err(Into::into)
 	}
@@ -1675,7 +1698,8 @@ pub(crate) async fn purge_space(
 	Ok(())
 }
 
-async fn current_deadline(store: &Store, fence: ExecutionFence, cleanup: bool) -> Result<i64> {
+async fn current_deadline(store: &Store, placement: &TaskPlacement, cleanup: bool) -> Result<i64> {
+	let fence = placement.fence;
 	use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 	use reinhardt::query::{
 		Expr, ExprTrait as _, JoinType, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
@@ -1692,6 +1716,18 @@ async fn current_deadline(store: &Store, fence: ExecutionFence, cleanup: bool) -
 				Expr::col(("execution_task_pods", "layer_id"))
 					.equals(("execution_task_layers", "id")),
 			)
+			.and_where(
+				Expr::col(("execution_task_pods", "scratch_space_id"))
+					.eq(Expr::value(placement.scratch_space_id)),
+			)
+			.and_where(
+				Expr::col(("execution_task_layers", "id")).eq(Expr::value(placement.layer_id)),
+			)
+			.and_where(
+				Expr::col(("execution_task_layers", "scratch_space_id"))
+					.eq(Expr::value(placement.scratch_space_id)),
+			)
+			.and_where(Expr::col(("execution_task_pods", "task_id")).eq(Expr::value(fence.task_id)))
 			.and_where(Expr::col(("execution_task_pods", "id")).eq(Expr::value(fence.pod_id)))
 			.and_where(
 				Expr::col(("execution_task_pods", "generation"))

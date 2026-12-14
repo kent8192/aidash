@@ -888,6 +888,39 @@ async fn hand_over_moves_a_live_pod_and_its_layer_to_the_new_task(
 	assert_eq!(pod.state, "lost");
 	assert_eq!(layer.task_id, new);
 	tx.rollback().await.unwrap();
+
+	// A cleanup checkpoint can be the first request after handover.
+	// Only the committed successor may attest ownership of this exact Layer.
+	let mut successor = placed.clone();
+	successor.fence.task_id = new;
+	successor.fence.pod_generation = generation(pod.generation).unwrap();
+	successor.fence.task_generation = generation(layer.task_generation).unwrap();
+	assert!(successor.fence.pod_generation > placed.fence.pod_generation);
+	assert!(successor.fence.task_generation > placed.fence.task_generation);
+	current_deadline(&store, &successor, true).await.unwrap();
+	for invalid in [
+		placed,
+		TaskPlacement {
+			layer_id: Uuid::new_v4(),
+			..successor.clone()
+		},
+		TaskPlacement {
+			scratch_space_id: Uuid::new_v4(),
+			..successor.clone()
+		},
+		TaskPlacement {
+			fence: ExecutionFence {
+				task_id: old,
+				..successor.fence
+			},
+			..successor.clone()
+		},
+	] {
+		assert!(matches!(
+			current_deadline(&store, &invalid, true).await,
+			Err(Error::Conflict(reason)) if reason == "stale Task Pod generation"
+		));
+	}
 }
 
 #[rstest::rstest]
@@ -1527,7 +1560,7 @@ async fn capacity_wait_with_live_preserves_evicted_and_retires_queue_item(
 		waiter.id,
 		&settings,
 		&policy,
-		None,
+		PlacementWait::Budget,
 		&live_blocked,
 	)
 	.await
@@ -1554,7 +1587,7 @@ async fn capacity_wait_with_live_preserves_evicted_and_retires_queue_item(
 		waiter.id,
 		&settings,
 		&policy,
-		None,
+		PlacementWait::Budget,
 		&live_blocked,
 	)
 	.await
@@ -1582,7 +1615,7 @@ async fn capacity_wait_with_live_preserves_evicted_and_retires_queue_item(
 		waiter.id,
 		&settings,
 		&policy,
-		None,
+		PlacementWait::Budget,
 		&live_blocked,
 	)
 	.await

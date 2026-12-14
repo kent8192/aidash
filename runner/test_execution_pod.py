@@ -1177,24 +1177,55 @@ class ScratchCapacityTest(unittest.TestCase):
         self.assertIn('exceeded quota', caught.exception.message)
         self.assertIn(str(4 << 40), caught.exception.message)
 
-    def test_a_pod_waiting_on_an_unprovisionable_volume_says_why(self):
+    def test_only_a_pending_claim_with_its_own_failure_explains_a_startup_error(self):
         import json
         from types import SimpleNamespace
         from execution_pod import ExecutionPodError
 
-        def kube(args, data=None, **_kwargs):
-            if args[:2] == ['get', 'events']:
-                event = {'reason': 'ProvisioningFailed', 'message': 'insufficient capacity in zone a'}
-                return SimpleNamespace(stdout=json.dumps({'items': [event]}).encode(), returncode=0)
-            if args[0] == 'get':
-                return SimpleNamespace(stdout=b'', returncode=0)
-            if args[0] == 'wait':
-                raise RuntimeError('timed out waiting for the condition')
-            return SimpleNamespace(stdout=b'{}', returncode=0)
-        with self.assertRaises(ExecutionPodError) as caught:
-            self._controller(kube).ensure(self.SETTINGS)
-        self.assertEqual(caught.exception.code, 'volume_unprovisionable')
-        self.assertIn('insufficient capacity', caught.exception.message)
+        def diagnose(phase, event_uid):
+            def kube(args, data=None, **_kwargs):
+                if args[:2] == ['get', 'events']:
+                    event = {'reason': 'ProvisioningFailed', 'involvedObject': {'uid': event_uid},
+                             'message': 'insufficient capacity in zone a'}
+                    return SimpleNamespace(stdout=json.dumps({'items': [event]}).encode(), returncode=0)
+                if args[:2] == ['get', 'pvc'] and phase and args[2] == controller.config['claim_name']:
+                    claim = {'metadata': {'uid': 'current'}, 'status': {'phase': phase},
+                             'spec': {'resources': {'requests': {'storage': str(self.SETTINGS['capacity_bytes'])}}}}
+                    if phase == 'Bound':
+                        claim['spec']['volumeName'] = 'pv-current'
+                    return SimpleNamespace(stdout=json.dumps(claim).encode(), returncode=0)
+                if args[0] == 'get':
+                    return SimpleNamespace(stdout=b'', returncode=0)
+                return SimpleNamespace(stdout=b'{}', returncode=0)
+
+            def kube_json(args):
+                if args[:2] == ['get', 'pods']:
+                    return {'items': []}
+                if args[:2] == ['get', 'pod']:
+                    return {'status': {'phase': 'Failed'}}
+                raise AssertionError(args)
+
+            controller = self._controller(kube)
+            controller.backend.kube_json = kube_json
+            with self.assertRaises(ExecutionPodError) as caught:
+                controller.ensure(self.SETTINGS)
+            return caught.exception
+
+        for phase, event_uid, expected in (
+            ('Pending', 'current', 'volume_unprovisionable'),
+            ('Bound', 'current', 'startup_failed'),
+            ('Pending', 'previous', 'startup_failed'),
+            ('Pending', None, 'startup_failed'),
+            (None, 'current', 'startup_failed'),
+        ):
+            with self.subTest(phase=phase, event_uid=event_uid):
+                error = diagnose(phase, event_uid)
+                self.assertEqual(error.code, expected)
+                if expected == 'volume_unprovisionable':
+                    self.assertIn('insufficient capacity', error.message)
+                else:
+                    self.assertNotIn('insufficient capacity', error.message)
+                    self.assertIn('Task Pod ended before cache preparation', error.message)
 
 
 class ExecutionRequestTest(unittest.TestCase):
