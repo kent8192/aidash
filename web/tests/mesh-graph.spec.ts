@@ -20,6 +20,7 @@ async function setup(
 ) {
   const scene = meshScene();
   if (extraThread) {
+    scene.data.next_cursors.tasks = "older-tasks";
     scene.data.threads.push({
       ...scene.data.threads[0],
       id: "other-thread",
@@ -30,6 +31,7 @@ async function setup(
       id: "other-task",
       thread_id: "other-thread",
       title: "Other Task",
+      revision: 2,
     });
     scene.data.events.push({
       ...scene.data.events[0],
@@ -69,6 +71,21 @@ async function setup(
     // A revoked Thread is refused, as the server does.
     if (path === "/api/threads/product-lab" && !data.threads.length)
       return route.fulfill({ status: 404, json: { error: "not found" } });
+    if (path === "/api/threads/other-thread" && extraThread) {
+      const task = data.tasks.find((row) => row.id === "other-task");
+      if (!task) return route.fulfill({ status: 404 });
+      return route.fulfill({
+        json: {
+          thread: data.threads[1],
+          tasks: [
+            { ...task, title: "Stale title", revision: 1 },
+            { ...task, id: "older-task", title: "Older Task" },
+          ],
+          events: [],
+          messages: [],
+        },
+      });
+    }
     const json =
       path === "/api/session"
         ? { access: data.access, node_id: data.deployment.id }
@@ -109,6 +126,111 @@ async function setup(
     },
   };
 }
+
+test("a visible Thread can have Tasks outside the State window", async ({
+  page,
+}) => {
+  const { errors, revoke } = await setup(page, true, true);
+  const scope = page.getByLabel("Graph thread");
+  const labels = page.locator(".mesh-node-label");
+  const older = labels.filter({ hasText: "Older Task" });
+  await scope.selectOption("other-thread");
+  await expect(older).toBeVisible();
+  await expect(labels.filter({ hasText: "Other Task" })).toBeVisible();
+  await expect(labels.filter({ hasText: "Stale title" })).toHaveCount(0);
+  // Both the old and the recent Task must remain independently selectable.
+  await older.click();
+  await labels.filter({ hasText: "Other Task" }).click();
+  await scope.selectOption("product-lab");
+  await expect(older).toHaveCount(0);
+  await scope.selectOption("other-thread");
+  await expect(older).toBeVisible();
+  revoke();
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(older).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test("a refused Thread refresh drops supplemental Tasks even if State still lists the Thread", async ({
+  page,
+}) => {
+  await page.clock.install();
+  const { errors } = await setup(page, true, true);
+  await page.getByLabel("Graph thread").selectOption("other-thread");
+  const older = page
+    .locator(".mesh-node-label")
+    .filter({ hasText: "Older Task" });
+  await expect(older).toBeVisible();
+  await page.route("**/api/threads/other-thread", (route) =>
+    route.fulfill({ status: 404, json: { error: "not found" } }),
+  );
+  await page.clock.fastForward(61_000);
+  await expect(page.getByText(/Some tasks may be missing/)).toBeVisible();
+  await expect(older).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test("the graph rejects a Thread snapshot from another Node", async ({
+  page,
+}) => {
+  const { errors } = await setup(page, true, true);
+  await page.route("**/api/threads/other-thread", (route) =>
+    route.fulfill({
+      json: {
+        thread: { id: "other-thread", node: "another-node" },
+        tasks: [
+          {
+            ...meshScene().data.tasks[0],
+            thread_id: "other-thread",
+            title: "Wrong Node",
+          },
+        ],
+      },
+    }),
+  );
+  await page.getByLabel("Graph thread").selectOption("other-thread");
+  await expect(page.getByText(/Some tasks may be missing/)).toBeVisible();
+  await expect(page.locator(".mesh-graph")).not.toContainText("Wrong Node");
+  expect(errors).toEqual([]);
+});
+
+test("a linked Thread outside State uses one snapshot and drops it on refusal", async ({
+  page,
+}) => {
+  await page.clock.install();
+  const { errors } = await setup(page, true, true);
+  let reads = 0;
+  await page.route("**/api/threads/linked", (route) => {
+    if (++reads > 1)
+      return route.fulfill({ status: 404, json: { error: "not found" } });
+    const { data } = meshScene();
+    return route.fulfill({
+      json: {
+        thread: { ...data.threads[0], id: "linked", title: "Linked Thread" },
+        tasks: [
+          {
+            ...data.tasks[0],
+            id: "linked-task",
+            thread_id: "linked",
+            title: "Linked Task",
+          },
+        ],
+        events: [],
+        messages: [],
+      },
+    });
+  });
+  await page.goto("/graph?channel=linked");
+  const task = page
+    .locator(".mesh-node-label")
+    .filter({ hasText: "Linked Task" });
+  await expect(task).toBeVisible();
+  expect(reads).toBe(1);
+  await page.clock.fastForward(61_000);
+  await expect(task).toHaveCount(0);
+  expect(reads).toBe(2);
+  expect(errors).toEqual([]);
+});
 
 test("inspector follows the selected graph thread", async ({ page }) => {
   const { errors } = await setup(page, true, true);

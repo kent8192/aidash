@@ -5,6 +5,7 @@ import {
   emptyPages,
   landPage,
   mergeEventWindow,
+  mergeThreadTasks,
   mergeWindow,
   olderRows,
   rereadPages,
@@ -25,6 +26,31 @@ test("a fresh window keeps loaded older rows and wins for shared ids", () => {
     { id: "w3", title: "new" },
     { id: "w2", title: "renamed" },
     { id: "w1", title: "older" },
+  ]);
+});
+
+test("a Thread snapshot adds only its own Tasks and keeps the newest revision", () => {
+  const current = { id: "a", thread_id: "one", revision: 2 };
+  const other = { id: "b", thread_id: "two", revision: 1 };
+  const older = { id: "c", thread_id: "one", revision: 1 };
+  const updated = { ...current, revision: 3 };
+  const thread = { id: "one" };
+  assert.deepEqual(
+    mergeThreadTasks([current, other], {
+      thread,
+      tasks: [
+        { ...current, revision: 1 },
+        { ...current, title: "Also revision 2" },
+        { ...other, revision: 2 },
+        { ...other, thread_id: "one", revision: 2 },
+        { ...other, id: "d" },
+        older,
+      ],
+    }),
+    [current, other, older],
+  );
+  assert.deepEqual(mergeThreadTasks([current], { thread, tasks: [updated] }), [
+    updated,
   ]);
 });
 
