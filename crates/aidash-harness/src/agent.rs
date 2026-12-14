@@ -81,6 +81,30 @@ fn observe_tool_result(
 	}
 }
 
+/// The wake reason describes the wait. Only a matching committed team
+/// action can attest to the handoff. Keep all other receipt fields private.
+fn team_action_status(
+	identity: &ToolIdentity,
+	invocation: &InvocationOutcome,
+) -> Option<&'static str> {
+	let ToolIdentity::Builtin(name) = identity else {
+		return None;
+	};
+	if invocation.status != "COMPLETED" || invocation.agent_refusal {
+		return None;
+	}
+	let receipt = invocation.result.as_ref()?;
+	if receipt["team_wait"] != true {
+		return None;
+	}
+	match (name.as_str(), receipt["status"].as_str()?) {
+		("builtin:work_return", "returned") => Some("returned"),
+		("builtin:pass", "passed") => Some("passed"),
+		("builtin:ask", "asked") => Some("asked"),
+		_ => None,
+	}
+}
+
 /// The tool whose effect just ended.
 #[derive(Clone, Copy)]
 struct DeliveredTool<'a> {
@@ -3816,7 +3840,12 @@ connection: None,
 				let waited_output = run.state.tool_mut()?.wait_result.take();
 				let resumed_operation = waited_output.is_some();
 				let mut fixable = invocation.agent_refusal;
-				let mut output = if let Some(output) = waited_output {
+				let mut output = if let Some(mut output) = waited_output {
+					if let Some(status) = team_action_status(&contract.identity, &invocation)
+						&& let Some(wake) = output.as_object_mut()
+					{
+						wake.insert("status".into(), json!(status));
+					}
 					output
 				} else if invocation.status == "COMPLETED" {
 					invocation.result.ok_or_else(|| {
