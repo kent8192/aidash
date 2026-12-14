@@ -566,7 +566,7 @@ pub(crate) async fn try_place(
 	let mut warm = size;
 	if existing.is_none() {
 		if storage::under_pressure(&mut **tx, space).await? {
-			return Ok(None);
+			return Ok(Err(PlacementWait::Budget));
 		}
 		let target = storage::size(
 			store,
@@ -672,7 +672,7 @@ pub(crate) async fn try_place(
 			.storage_bytes
 			.saturating_sub(spare.storage_bytes as u64);
 		if occupied(&pods, now).storage_bytes.saturating_add(extra) > budget.storage_bytes {
-			return Ok(None);
+			return Ok(Err(PlacementWait::Budget));
 		}
 	} else if !budget.can_place(occupied(&pods, now), first) {
 		if existing_layer.is_some()

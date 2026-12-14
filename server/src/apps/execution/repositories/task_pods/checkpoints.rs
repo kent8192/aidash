@@ -59,8 +59,13 @@ struct ClaimedCheckpoint {
 	lost: bool,
 }
 
+/// The next checkpoint the global delivery turn takes.
+pub(super) fn next_event() -> reinhardt::query::SelectStatement {
+	next_event_for(DeliveryTarget::Global, None)
+}
+
 /// The checkpoint selection shared by every delivery turn.
-fn next_event(
+fn next_event_for(
 	target: DeliveryTarget,
 	layer_filter: Option<Uuid>,
 ) -> reinhardt::query::SelectStatement {
@@ -150,7 +155,7 @@ async fn deliver_one(
 	let claimed = {
 		let mut tx = store.control_pool.begin(&scope).await?;
 		let queued = crate::database::native::query_scalar::<Uuid>(
-			&next_event(target, layer_filter).to_string(PostgresQueryBuilder),
+			&next_event_for(target, layer_filter).to_string(PostgresQueryBuilder),
 		)
 		.scalar_optional(&mut *tx)
 		.await?;

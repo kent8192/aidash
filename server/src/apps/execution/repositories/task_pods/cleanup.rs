@@ -179,7 +179,7 @@ pub(super) async fn release_layer(
 			.last()
 			.map_or(layer.last_stint_id.is_some(), |e| e.state != "saved")
 	{
-		return Ok(());
+		return Ok(false);
 	}
 	// A claim can also disappear after the replacement upload was acknowledged.
 	let stint = events.last().map_or(id, |event| event.id);
@@ -188,7 +188,7 @@ pub(super) async fn release_layer(
 		preservation::Claim::Missing => {
 			schedule_preservation(&mut tx, &mut layer).await?;
 			tx.commit().await?;
-			return Ok(());
+			return Ok(false);
 		}
 		preservation::Claim::Unidentified | preservation::Claim::Unbound => {
 			layer.volume_status = Some("unidentified".into());
@@ -198,7 +198,7 @@ pub(super) async fn release_layer(
 				.await
 				.map_err(DbError::from)?;
 			tx.commit().await?;
-			return Ok(());
+			return Ok(false);
 		}
 		preservation::Claim::Legacy | preservation::Claim::Original => {}
 	}
