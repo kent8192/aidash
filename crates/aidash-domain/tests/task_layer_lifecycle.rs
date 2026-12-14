@@ -202,6 +202,8 @@ struct WorldPod {
 	generation: NonZeroU64,
 	uid: String,
 	node: u32,
+	/// The volume it mounted.
+	claim: String,
 	alive: bool,
 }
 
@@ -274,6 +276,8 @@ impl Harness {
 
 	fn observation(&self, generation: Option<NonZeroU64>, kind: ObservationKind) -> Reaction {
 		Reaction::Observe(Observation {
+			pod_id: Some(POD),
+			task_layer_id: Some(LAYER),
 			pod_generation: generation,
 			task_generation: Some(self.slot.layer.task_generation),
 			observed_at: self.now,
@@ -335,25 +339,24 @@ impl Harness {
 			Command::EnsurePod {
 				pod_generation,
 				restore,
-				fresh,
 				..
 			} => {
 				self.serial += 1;
 				let uid = format!("u{}", self.serial);
+				let serial = self.serial;
+				let blob = &self.blob;
+				let (claim, _) = self.volume.get_or_insert_with(|| {
+					let content = restore.as_ref().map_or(0, |digest| blob[digest]);
+					(format!("c{serial}"), content)
+				});
+				let claim = claim.clone();
 				self.pods.push(WorldPod {
 					generation: pod_generation,
 					uid: uid.clone(),
 					node: self.node,
+					claim: claim.clone(),
 					alive: true,
 				});
-				if self.volume.is_none() {
-					let content = match (&restore, fresh) {
-						(Some(digest), _) => self.blob[digest],
-						(None, _) => 0,
-					};
-					self.volume = Some((format!("c{}", self.serial), content));
-				}
-				let claim = self.volume.as_ref().map(|(claim, _)| claim.clone());
 				let reaction = self.observation(
 					Some(pod_generation),
 					ObservationKind::PodStarted {
@@ -384,6 +387,8 @@ impl Harness {
 					// Nothing runs under that generation: the call itself
 					// answers that it is gone.
 					Reaction::Server(Event::Observed(Observation {
+						pod_id: Some(POD),
+						task_layer_id: Some(LAYER),
 						pod_generation: Some(pod_generation),
 						task_generation: Some(self.slot.layer.task_generation),
 						observed_at: self.now,
@@ -466,7 +471,7 @@ impl Harness {
 					uid: pod.uid.clone(),
 					node: format!("n{}", pod.node),
 					ready: true,
-					claim_uid: self.volume.as_ref().map(|(claim, _)| claim.clone()),
+					claim_uid: pod.claim.clone(),
 				}
 			} else {
 				ObservationKind::PodGone {
@@ -735,7 +740,7 @@ impl StateMachineTest for Harness {
 			(
 				Some(
 					if harness.written == 0 && kept == 0 && harness.slot.newest_saved().is_none() {
-						lifecycle::Outcome::Missing
+						lifecycle::Outcome::Empty
 					} else {
 						lifecycle::Outcome::Saved
 					}

@@ -1,0 +1,104 @@
+[
+  {
+    "pod_id": "0b6f1f9c-3d1e-4c55-9d7e-2f8a1c3b4d01",
+    "task_layer_id": "6a2d4e7f-8b9c-4d0e-a1f2-3b4c5d6e7f02",
+    "pod_generation": 3,
+    "task_generation": 2,
+    "observed_at": "2026-12-14T09:00:00Z",
+    "kind": "pod_started",
+    "uid": "8c1e2f3a-4b5c-4d6e-8f70-91a2b3c4d5e6",
+    "node": "gke-aidash-sandbox-7f3a",
+    "ready": true,
+    "claim_uid": "d4e5f6a7-b8c9-4dae-9f01-23456789abcd"
+  },
+  {
+    "pod_id": "0b6f1f9c-3d1e-4c55-9d7e-2f8a1c3b4d01",
+    "task_layer_id": "6a2d4e7f-8b9c-4d0e-a1f2-3b4c5d6e7f02",
+    "pod_generation": 3,
+    "task_generation": 2,
+    "observed_at": "2026-12-14T09:05:00Z",
+    "kind": "pod_gone",
+    "uid": "8c1e2f3a-4b5c-4d6e-8f70-91a2b3c4d5e6",
+    "reason": "oom"
+  },
+  {
+    "pod_id": "0b6f1f9c-3d1e-4c55-9d7e-2f8a1c3b4d01",
+    "task_layer_id": "6a2d4e7f-8b9c-4d0e-a1f2-3b4c5d6e7f02",
+    "pod_generation": 3,
+    "task_generation": 2,
+    "observed_at": "2026-12-14T09:05:01Z",
+    "kind": "termination_confirmed",
+    "uid": "8c1e2f3a-4b5c-4d6e-8f70-91a2b3c4d5e6"
+  },
+  {
+    "pod_id": null,
+    "task_layer_id": "6a2d4e7f-8b9c-4d0e-a1f2-3b4c5d6e7f02",
+    "pod_generation": null,
+    "task_generation": 2,
+    "observed_at": "2026-12-14T09:06:00Z",
+    "kind": "volume_gone",
+    "claim_uid": "d4e5f6a7-b8c9-4dae-9f01-23456789abcd"
+  },
+  {
+    "pod_id": null,
+    "task_layer_id": "6a2d4e7f-8b9c-4d0e-a1f2-3b4c5d6e7f02",
+    "pod_generation": null,
+    "task_generation": 2,
+    "observed_at": "2026-12-14T09:06:30Z",
+    "kind": "volume_gone",
+    "claim_uid": null
+  },
+  {
+    "pod_id": null,
+    "task_layer_id": "6a2d4e7f-8b9c-4d0e-a1f2-3b4c5d6e7f02",
+    "pod_generation": null,
+    "task_generation": 2,
+    "observed_at": "2026-12-14T09:04:00Z",
+    "kind": "snapshot_uploaded",
+    "checkpoint": { "of": "final", "id": 2 },
+    "digest": "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+    "bytes": 52428800
+  },
+  {
+    "pod_id": null,
+    "task_layer_id": "6a2d4e7f-8b9c-4d0e-a1f2-3b4c5d6e7f02",
+    "pod_generation": null,
+    "task_generation": 2,
+    "observed_at": "2026-12-14T09:02:00Z",
+    "kind": "snapshot_uploaded",
+    "checkpoint": {
+      "of": "stint",
+      "id": "1d2c3b4a-5e6f-4a7b-8c9d-0e1f2a3b4c5d"
+    },
+    "digest": "sha256:2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae",
+    "bytes": 1048576
+  },
+  {
+    "pod_id": null,
+    "task_layer_id": "6a2d4e7f-8b9c-4d0e-a1f2-3b4c5d6e7f02",
+    "pod_generation": null,
+    "task_generation": 2,
+    "observed_at": "2026-12-14T09:03:00Z",
+    "kind": "volume_resized",
+    "bytes": 21474836480
+  },
+  {
+    "pod_id": null,
+    "task_layer_id": null,
+    "pod_generation": null,
+    "task_generation": null,
+    "observed_at": "2026-12-14T09:07:00Z",
+    "kind": "node_gone",
+    "node": "gke-aidash-sandbox-7f3a"
+  },
+  {
+    "pod_id": null,
+    "task_layer_id": null,
+    "pod_generation": null,
+    "task_generation": null,
+    "observed_at": "2026-12-14T09:08:00Z",
+    "kind": "orphan_observed",
+    "orphan": "volume",
+    "name": "task-layer-6a2d4e7f"
+  }
+]

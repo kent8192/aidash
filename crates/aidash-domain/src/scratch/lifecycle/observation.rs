@@ -45,12 +45,13 @@ pub enum OrphanKind {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ObservationKind {
-	/// The Pod of this generation runs. Also renews the lease.
+	/// The Pod of this generation runs with the volume `claim_uid` mounted.
+	/// Also renews the lease. Every Execution Pod, a Warm Pod too, has one.
 	PodStarted {
 		uid: String,
 		node: String,
 		ready: bool,
-		claim_uid: Option<String>,
+		claim_uid: String,
 	},
 	/// The Pod of this generation is gone.
 	PodGone { uid: String, reason: PodEndReason },
@@ -101,8 +102,13 @@ impl ObservationKind {
 
 /// One report from the Runner. It names the Pod incarnation and Task
 /// generation it is about; the reducer drops reports about older ones.
+/// The ids come from the object's labels; a node or orphan report has none.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Observation {
+	/// The Execution Pod row.
+	pub pod_id: Option<Uuid>,
+	/// The Task Layer.
+	pub task_layer_id: Option<Uuid>,
 	pub pod_generation: Option<NonZeroU64>,
 	pub task_generation: Option<NonZeroU64>,
 	pub observed_at: DateTime<Utc>,
@@ -134,7 +140,7 @@ mod tests {
 				uid: "u".into(),
 				node: "n".into(),
 				ready: true,
-				claim_uid: None,
+				claim_uid: "c".into(),
 			},
 			ObservationKind::PodGone {
 				uid: "u".into(),
@@ -158,6 +164,8 @@ mod tests {
 		for kind in kinds {
 			assert!(OBSERVATION_KINDS.contains(&kind.code()));
 			let observation = Observation {
+				pod_id: Some(id),
+				task_layer_id: None,
 				pod_generation: NonZeroU64::new(3),
 				task_generation: None,
 				observed_at: DateTime::UNIX_EPOCH,
@@ -169,6 +177,23 @@ mod tests {
 				serde_json::from_value::<Observation>(json).unwrap(),
 				observation
 			);
+		}
+	}
+
+	/// The fixture the Runner's tests also read: the shared wire contract.
+	#[test]
+	fn the_shared_fixture_covers_every_kind() {
+		let fixture = include_str!("../../../tests/fixtures/runner_observations.json");
+		let observations: Vec<Observation> = serde_json::from_str(fixture).unwrap();
+		let mut kinds: Vec<_> = observations.iter().map(|o| o.kind.code()).collect();
+		kinds.sort_unstable();
+		kinds.dedup();
+		let mut listed = OBSERVATION_KINDS.to_vec();
+		listed.sort_unstable();
+		assert_eq!(kinds, listed);
+		let raw: Vec<serde_json::Value> = serde_json::from_str(fixture).unwrap();
+		for (value, observation) in raw.into_iter().zip(&observations) {
+			assert_eq!(serde_json::to_value(observation).unwrap(), value);
 		}
 	}
 

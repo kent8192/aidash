@@ -72,16 +72,34 @@ text_enum!(Purpose { Stow => "stow", End => "end" });
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
+	/// Its newest copy.
 	Saved,
+	/// Nothing: a person discarded it or deleted the Thread.
 	Discarded,
+	/// Only what was saved before its volume vanished, if anything.
 	Missing,
+	/// Nothing, and nothing was lost: no sandbox ever used its volume.
+	Empty,
 }
 
 text_enum!(Outcome {
 	Saved => "saved",
 	Discarded => "discarded",
 	Missing => "missing",
+	Empty => "empty",
 });
+
+impl Outcome {
+	/// The outcome of a Release that keeps `saved`, if any.
+	pub fn of_release(layer: &Layer, saved: bool) -> Self {
+		match (layer.discarded, saved, layer.lost) {
+			(true, _, _) => Self::Discarded,
+			(false, true, _) => Self::Saved,
+			(false, false, true) => Self::Missing,
+			(false, false, false) => Self::Empty,
+		}
+	}
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Layer {
@@ -98,7 +116,11 @@ pub struct Layer {
 	pub discarded: bool,
 	pub thread_deleted: bool,
 	pub has_volume: bool,
+	/// Known once a Pod reports the volume it mounted; a sandbox writes
+	/// only after that.
 	pub claim_uid: Option<String>,
+	/// A volume of this Layer vanished before it was saved.
+	pub lost: bool,
 	/// The copy the next placement restores from, when the Layer is Stowed.
 	pub restore: Option<String>,
 }
@@ -117,6 +139,7 @@ impl Layer {
 			thread_deleted: false,
 			has_volume: true,
 			claim_uid: None,
+			lost: false,
 			restore: None,
 		}
 	}

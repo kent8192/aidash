@@ -328,7 +328,7 @@ mod tests {
 			uid: "u1".into(),
 			node: "n1".into(),
 			ready,
-			claim_uid: None,
+			claim_uid: "c1".into(),
 		}
 	}
 

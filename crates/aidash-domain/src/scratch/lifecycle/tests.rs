@@ -10,9 +10,23 @@ fn at(seconds: i64) -> DateTime<Utc> {
 }
 
 fn observed(slot: &Slot, kind: ObservationKind) -> Event {
+	observed_about(
+		slot.pod.as_ref().map(|pod| pod.generation),
+		slot.layer.task_generation,
+		kind,
+	)
+}
+
+fn observed_about(
+	pod_generation: Option<NonZeroU64>,
+	task_generation: NonZeroU64,
+	kind: ObservationKind,
+) -> Event {
 	Event::Observed(Observation {
-		pod_generation: slot.pod.as_ref().map(|pod| pod.generation),
-		task_generation: Some(slot.layer.task_generation),
+		pod_id: Some(POD),
+		task_layer_id: Some(LAYER),
+		pod_generation,
+		task_generation: Some(task_generation),
 		observed_at: at(0),
 		kind,
 	})
@@ -51,7 +65,7 @@ impl Script {
 				uid: "u1".into(),
 				node: "n1".into(),
 				ready: true,
-				claim_uid: Some("c1".into()),
+				claim_uid: "c1".into(),
 			},
 			1,
 		);
@@ -347,6 +361,9 @@ fn a_hand_over_while_releasing_starts_from_the_copy_or_says_it_starts_fresh() {
 	);
 	assert_eq!(script.slot.layer.state, LayerState::Stowed);
 	assert_eq!(script.slot.layer.restore.as_deref(), Some("f1"));
+	// The volume still being deleted no longer counts against the Space.
+	assert!(script.commands.contains(&Command::ReturnReservation));
+	assert!(!script.commands.contains(&Command::NoticeFreshStart));
 	let ignored = script.see(
 		ObservationKind::VolumeGone {
 			claim_uid: Some("c1".into()),
@@ -480,4 +497,106 @@ fn a_deleted_thread_discards_and_forgets_the_layer() {
 	script.see(ObservationKind::VolumeGone { claim_uid: None }, 4);
 	assert_eq!(script.slot.layer.outcome, Some(Outcome::Discarded));
 	assert!(script.commands.contains(&Command::ForgetLayer));
+}
+
+// Defects the model test found, pinned so that CI's random cases need not
+// find them again.
+
+#[test]
+fn an_unanswered_snapshot_is_asked_again_after_its_deadline() {
+	let mut script = Script::running();
+	script.run(Event::TaskEnded { stop_at: at(2) }, 2);
+	script.stopped(3);
+	assert!(matches!(
+		script.commands[..],
+		[Command::TakeSnapshot { .. }]
+	));
+	let deadline = 3 + layer::ANSWER_DEADLINE.num_seconds();
+	script.run(Event::Tick, deadline - 1);
+	assert!(
+		!script
+			.commands
+			.iter()
+			.any(|c| matches!(c, Command::TakeSnapshot { .. }))
+	);
+	script.run(Event::Tick, deadline);
+	assert!(
+		script
+			.commands
+			.iter()
+			.any(|c| matches!(c, Command::TakeSnapshot { .. }))
+	);
+	assert_eq!(script.slot.checkpoints[0].attempts, 0, "not counted");
+}
+
+#[test]
+fn an_unnamed_report_from_an_earlier_task_generation_is_stale() {
+	let mut script = Script::running();
+	let old = script.slot.layer.task_generation;
+	script.run(
+		Event::HandedOver {
+			task_id: Uuid::from_u128(7),
+		},
+		2,
+	);
+	assert!(script.slot.layer.has_volume);
+	let event = observed_about(None, old, ObservationKind::VolumeGone { claim_uid: None });
+	assert_eq!(script.run(event, 3), Some(Ignored::Stale));
+	assert_eq!(script.slot.layer.state, LayerState::Active);
+}
+
+#[test]
+fn a_second_retiring_incarnation_keeps_the_first() {
+	let mut script = Script::running();
+	let first = script.slot.pod.as_ref().unwrap().generation;
+	script.run(
+		Event::HandedOver {
+			task_id: Uuid::from_u128(7),
+		},
+		2,
+	);
+	script.run(Event::Place { pod_id: POD }, 3);
+	script.see(
+		ObservationKind::PodStarted {
+			uid: "u2".into(),
+			node: "n1".into(),
+			ready: true,
+			claim_uid: "c1".into(),
+		},
+		4,
+	);
+	let second = script.slot.pod.as_ref().unwrap().generation;
+	// The second incarnation's lease lapses before the first is deleted.
+	script.run(Event::Tick, 40);
+	let pod = script.slot.pod.as_ref().unwrap();
+	assert_eq!(pod.retiring.len(), 2);
+	let task_generation = script.slot.layer.task_generation;
+	let gone = ObservationKind::PodGone {
+		uid: "u2".into(),
+		reason: PodEndReason::Lost,
+	};
+	script.run(observed_about(Some(second), task_generation, gone), 41);
+	let pod = script.slot.pod.as_ref().unwrap();
+	assert!(!pod.quiet(), "the first incarnation may still write");
+	assert_eq!(pod.retiring[0].generation, first);
+}
+
+#[test]
+fn a_layer_no_sandbox_used_is_released_empty_without_a_copy() {
+	let mut script = Script::new();
+	script.run(Event::Place { pod_id: POD }, 0);
+	script.run(Event::TaskEnded { stop_at: at(1) }, 1);
+	// The Pod never reported; its incarnation retires unproved.
+	script.see(
+		ObservationKind::PodGone {
+			uid: String::new(),
+			reason: PodEndReason::Stopped,
+		},
+		2,
+	);
+	assert_eq!(script.slot.layer.state, LayerState::Releasing);
+	assert_eq!(script.commands, [Command::DeleteVolume { claim_uid: None }]);
+	script.see(ObservationKind::VolumeGone { claim_uid: None }, 3);
+	assert_eq!(script.slot.layer.outcome, Some(Outcome::Empty));
+	assert!(script.slot.checkpoints.is_empty());
 }

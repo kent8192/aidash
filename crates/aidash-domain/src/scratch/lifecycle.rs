@@ -185,7 +185,8 @@ pub enum Command {
 	WithdrawGrowth,
 	/// The volume is gone; its storage reservation returns to the Space.
 	ReturnReservation,
-	/// The next Stint starts from the Space Base because no copy exists.
+	/// The next Stint starts from the Space Base because the earlier work
+	/// was lost or discarded and no copy exists.
 	NoticeFreshStart,
 	/// The slot waited `WAIT_WARNING` in `phase`.
 	Warn {
@@ -496,11 +497,7 @@ impl Run {
 			}
 			LayerState::Stowed => {
 				layer.state = LayerState::Released;
-				layer.outcome = Some(match (layer.discarded, &layer.restore) {
-					(true, _) => Outcome::Discarded,
-					(false, Some(_)) => Outcome::Saved,
-					(false, None) => Outcome::Missing,
-				});
+				layer.outcome = Some(Outcome::of_release(layer, layer.restore.is_some()));
 			}
 			LayerState::Saving
 			| LayerState::Unsaved
@@ -551,7 +548,7 @@ impl Run {
 			layer.claim_uid = None;
 			layer.has_volume = false;
 			layer.state = LayerState::Stowed;
-			if layer.restore.is_none() {
+			if layer.restore.is_none() && (layer.lost || layer.discarded) {
 				self.commands.push(Command::NoticeFreshStart);
 			}
 		}
@@ -621,11 +618,7 @@ impl Run {
 		let layer = &mut self.slot.layer;
 		if layer.task_ended || layer.discarded {
 			layer.state = LayerState::Released;
-			layer.outcome = Some(match (&digest, layer.discarded) {
-				(_, true) => Outcome::Discarded,
-				(Some(_), false) => Outcome::Saved,
-				(None, false) => Outcome::Missing,
-			});
+			layer.outcome = Some(Outcome::of_release(layer, digest.is_some()));
 		} else {
 			layer.state = LayerState::Stowed;
 			if digest.is_none() {
@@ -674,6 +667,13 @@ impl Run {
 	}
 
 	fn observe(&mut self, observation: &Observation) {
+		if observation
+			.task_layer_id
+			.is_some_and(|id| id != self.slot.layer.id)
+		{
+			self.ignore(Ignored::Unrelated);
+			return;
+		}
 		let now = self.now;
 		match &observation.kind {
 			ObservationKind::PodStarted { claim_uid, .. } => {
@@ -682,11 +682,8 @@ impl Run {
 					pod.observe(observation.pod_generation, &observation.kind, now, effects);
 				});
 				let applied = self.ignored.is_none() && before.is_some();
-				if applied
-					&& self.slot.layer.has_volume
-					&& let Some(claim) = claim_uid
-				{
-					self.slot.layer.claim_uid = Some(claim.clone());
+				if applied && self.slot.layer.has_volume {
+					self.slot.layer.claim_uid = Some(claim_uid.clone());
 				}
 				if self.slot.pod.is_none() {
 					self.ignore(Ignored::Unrelated);
@@ -769,22 +766,19 @@ impl Run {
 				let layer = &mut self.slot.layer;
 				if layer.purpose == Some(Purpose::Stow) && !layer.task_ended {
 					layer.state = LayerState::Stowed;
-					if saved.is_none() {
+					if saved.is_none() && layer.lost {
 						self.commands.push(Command::NoticeFreshStart);
 					}
 					layer.restore = saved;
 				} else {
 					layer.state = LayerState::Released;
-					layer.outcome = Some(match (layer.discarded, saved) {
-						(true, _) => Outcome::Discarded,
-						(false, Some(_)) => Outcome::Saved,
-						(false, None) => Outcome::Missing,
-					});
+					layer.outcome = Some(Outcome::of_release(layer, saved.is_some()));
 				}
 				layer.purpose = None;
 			}
 			LayerState::Active | LayerState::Saving | LayerState::Unsaved => {
 				layer.state = LayerState::Recovering;
+				layer.lost = true;
 				for checkpoint in &mut self.slot.checkpoints {
 					if checkpoint.state != CheckpointState::Saved {
 						checkpoint.state = CheckpointState::Missing;
