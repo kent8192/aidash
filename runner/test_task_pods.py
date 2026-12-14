@@ -1415,6 +1415,19 @@ class MissingTaskLayerTests(TestCase):
                 checkpoint,
             )
 
+        # Once the copies are preserved, the Runner releases both files even
+        # though the claim is gone (#1577).
+        missing = self._controller(manager, b, pvc=None)
+        manager.controller = lambda _: missing
+        released = manager.request(
+            b['task_id'], '/v2/layer/release',
+            dict(placement=b, stint_id=stint, lease_expires_at=int(time.time()) + 25),
+            checkpoint,
+        )
+        self.assertEqual(released, {'released': True})
+        self.assertFalse((checkpoints / (stint + '.tar')).exists())
+        self.assertFalse((checkpoints / (stint + '.json')).exists())
+
     def test_prune_confirm_missing_rechecks_fences_and_refuses_present_pvc(self):
         from execution_pod import ExecutionPodError
         from layer_checkpoint import checkpoint

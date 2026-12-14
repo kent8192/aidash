@@ -321,7 +321,10 @@ pub(super) async fn reconcile(
 			None => true,
 		};
 		if inventory.data.is_some() || inventory.marker.is_some() {
-			if data_durable && marker_durable {
+			// A verified archive's digest is also written to its event before
+			// the Runner copy goes, so a retry no longer needs the inventory.
+			let unrecorded = inventory.verified && event.state != "saved" && event.digest.is_none();
+			if data_durable && marker_durable && !unrecorded {
 				held.push(stint);
 			} else {
 				imported = true;
@@ -372,6 +375,18 @@ pub(super) async fn reconcile(
 	}
 	if imported {
 		// Commit the copies first. The next pass releases the Runner's archives.
+		for event in events.iter_mut() {
+			if event.state == "saved" || event.digest.is_some() {
+				continue;
+			}
+			if let Some((_, digest)) = recovered.iter().find(|(id, _)| *id == event.id) {
+				event.digest = Some(digest.clone());
+				LayerCheckpoint::objects()
+					.save_with_executor(&mut **tx, event)
+					.await
+					.map_err(DbError::from)?;
+			}
+		}
 		return Ok(());
 	}
 	// Check after importing every copy. An archive can also be present on
