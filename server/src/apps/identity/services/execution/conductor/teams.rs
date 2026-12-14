@@ -1714,7 +1714,6 @@ pub(super) async fn deliver_queue_notice(
 	store: &crate::store::Store,
 	tx: &mut crate::database::native::Transaction,
 	state: &mut Saved,
-	root: Uuid,
 	mut notice: Notice,
 	key: String,
 ) -> Result<()> {
@@ -1722,16 +1721,8 @@ pub(super) async fn deliver_queue_notice(
 	let content = notice.messages.join("\n\n");
 	let Some(who) = notice.recipient else {
 		let conductor = state.runtime.conductor.ok_or(Error::Forbidden)?;
-		return work_queues::deliver_notice_in(
-			store,
-			tx,
-			root,
-			conductor,
-			&content,
-			key,
-			state.cause(),
-		)
-		.await;
+		return work_queues::deliver_notice_in(store, tx, conductor, &content, key, state.cause())
+			.await;
 	};
 	if let Some(Participant::Node { node, .. }) =
 		state.document.participants.iter().find(|p| p.id() == who)
@@ -1765,16 +1756,8 @@ pub(super) async fn deliver_queue_notice(
 	let receives_node_inputs = member.receives_node_inputs;
 	let thread = goals::task(&mut **tx, member.task, false).await?.thread_id;
 	let pending = if let Some(run) = member.run {
-		work_queues::deliver_notice_in(
-			store,
-			tx,
-			thread,
-			run,
-			&content,
-			key.clone(),
-			state.cause(),
-		)
-		.await?;
+		work_queues::deliver_notice_in(store, tx, run, &content, key.clone(), state.cause())
+			.await?;
 		None
 	} else {
 		let (message, _) = Message::append_caused(
