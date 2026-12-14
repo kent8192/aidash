@@ -160,7 +160,7 @@ async fn http_claim_persists_owner_authority_for_native_streams_and_disconnect_s
 		"actions":["*"],"resources":{"kinds":["*"]}}]);
 	owner_request(
 		&fixture,
-		&fixture.f.config.api_token,
+		&common::administrator_token(&fixture.f.store.pool).await,
 		"/api/authorization/alpha",
 		json!({"expected_revision":snapshot.revision,"bundle":policy}),
 	)
@@ -488,7 +488,7 @@ async fn an_exhausted_plan_allowance_waits_hourly_until_recovery_or_pause(
 		"actions":["*"],"resources":{"kinds":["*"]}}]);
 	owner_request(
 		&fixture,
-		&fixture.f.config.api_token,
+		&common::administrator_token(&fixture.f.store.pool).await,
 		"/api/authorization/alpha",
 		json!({"expected_revision":snapshot.revision,"bundle":policy}),
 	)

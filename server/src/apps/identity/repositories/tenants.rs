@@ -22,9 +22,9 @@ use uuid::Uuid;
 pub(crate) enum Creator {
 	/// A Tenant Creator: the External Identity receives the first Mapping.
 	Identity(Uuid),
-	/// A Deployment Administrator, through the bearer token (no identity) or a
-	/// browser session. Nobody is mapped into the new Tenant.
-	DeploymentAdministrator(Option<Uuid>),
+	/// A named Deployment Administrator using a Host Access token or browser session.
+	/// Nobody is mapped into the new Tenant.
+	DeploymentAdministrator(Uuid),
 	/// Host Access bootstraps administration.
 	HostAccess,
 }
@@ -39,17 +39,17 @@ impl Creator {
 	}
 	pub(crate) fn identity(self) -> Option<Uuid> {
 		match self {
-			Self::Identity(identity) | Self::DeploymentAdministrator(Some(identity)) => {
-				Some(identity)
-			}
-			Self::DeploymentAdministrator(None) | Self::HostAccess => None,
+			Self::Identity(identity) | Self::DeploymentAdministrator(identity) => Some(identity),
+			Self::HostAccess => None,
 		}
 	}
 	/// The first policy revision's actor.
 	fn revision_actor(self) -> String {
 		match self {
 			Self::Identity(identity) => format!("oidc:{identity}"),
-			Self::DeploymentAdministrator(_) => "deployment_administrator".into(),
+			Self::DeploymentAdministrator(identity) => {
+				format!("deployment_administrator:oidc:{identity}")
+			}
 			Self::HostAccess => "host_access".into(),
 		}
 	}
@@ -233,10 +233,7 @@ pub(crate) async fn create(
 			identity,
 			mapping: None,
 		},
-		Creator::DeploymentAdministrator(None) => {
-			AdministrationActor::DeploymentAdministratorBearer
-		}
-		Creator::DeploymentAdministrator(Some(identity)) => {
+		Creator::DeploymentAdministrator(identity) => {
 			AdministrationActor::DeploymentAdministrator { identity }
 		}
 	};

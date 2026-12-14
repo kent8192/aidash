@@ -22,12 +22,32 @@ pub struct WireRequest {
 }
 
 impl WireRequest {
+	/// Both message content and Responses tool output can carry encoded media.
+	pub fn text_only(body: &serde_json::Value) -> bool {
+		["messages", "input"]
+			.into_iter()
+			.filter_map(|field| body[field].as_array())
+			.flatten()
+			.flat_map(|item| [&item["content"], &item["output"]])
+			.filter_map(serde_json::Value::as_array)
+			.flatten()
+			.all(|part| {
+				matches!(
+					part["type"].as_str(),
+					Some("text" | "input_text" | "output_text")
+				)
+			})
+	}
+
 	/// A replay can learn only from source results actually present in the
 	/// prefix. An offload marker or missing tool output requires reconstruction.
 	pub fn has_tool_results(&self, ids: &[&str]) -> bool {
 		let Ok(body) = serde_json::from_str::<serde_json::Value>(&self.body) else {
 			return false;
 		};
+		if !Self::text_only(&body) {
+			return false;
+		}
 		let (field, id_field, output_field) = match self.wire {
 			crate::model::WireApi::Chat => ("messages", "tool_call_id", "content"),
 			crate::model::WireApi::Responses => ("input", "call_id", "output"),
@@ -70,7 +90,7 @@ impl WireRequest {
 			return Ok(None);
 		}
 		let mut body: serde_json::Value = serde_json::from_str(&self.body)?;
-		if body["model"].as_str() != Some(model) {
+		if body["model"].as_str() != Some(model) || !Self::text_only(&body) {
 			return Ok(None);
 		}
 		let (field, appended) = match wire {
@@ -138,7 +158,7 @@ pub fn eligible_ranges(entries: &[HistoryEntry], coverage: &Coverage) -> Vec<Ran
 
 fn eligible(entry: &HistoryEntry, final_turn: Option<u64>) -> bool {
 	match &entry.event {
-		ContextEvent::Tool { call, result } => {
+		ContextEvent::Tool { call, result, .. } => {
 			!call.name.starts_with("memory_")
 				&& !call.name.starts_with("journal_")
 				&& super::citable_tool_result(result)
@@ -351,6 +371,56 @@ mod tests {
 			),
 		];
 		assert_eq!(eligible_ranges(&entries, &Coverage::default()), [3..=3]);
+	}
+
+	#[test]
+	fn media_bearing_prefixes_are_ineligible_even_with_all_the_text_tool_results() {
+		use crate::model::WireApi;
+		for (wire, mut body) in [
+			(
+				WireApi::Chat,
+				json!({"messages":[
+					{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]},
+					{"role":"tool","tool_call_id":"read","content":"text"}
+				]}),
+			),
+			(
+				WireApi::Chat,
+				json!({"messages":[
+					{"role":"user","content":[{"type":"input_audio","input_audio":{"format":"wav","data":"AA=="}}]},
+					{"role":"tool","tool_call_id":"read","content":"text"}
+				]}),
+			),
+			(
+				WireApi::Responses,
+				json!({"input":[
+					{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AA=="}]},
+					{"type":"function_call_output","call_id":"read","output":"text"}
+				]}),
+			),
+			(
+				WireApi::Responses,
+				json!({"input":[
+					{"type":"function_call_output","call_id":"page","output":[{"type":"input_image","image_url":"data:image/png;base64,AA=="}]},
+					{"type":"function_call_output","call_id":"read","output":"text"}
+				]}),
+			),
+		] {
+			body["model"] = json!("example");
+			let stored = WireRequest {
+				provider: "openrouter".into(),
+				wire,
+				body: body.to_string(),
+				session: None,
+			};
+			assert!(!stored.has_tool_results(&["read"]));
+			assert!(
+				stored
+					.append_user(wire, "openrouter", "example", "extract")
+					.unwrap()
+					.is_none()
+			);
+		}
 	}
 
 	#[test]

@@ -22,13 +22,14 @@ pub(super) async fn runner(
 ) -> Value {
 	let profile = c.f.store.capabilities.0.runner.as_ref().unwrap();
 
-	let mut request = c
-		.http_client
+	let mut request = aidash_integrations::runner::RunnerTls::default()
+		.client(&profile.endpoint)
+		.await
+		.unwrap()
 		.request(
 			method,
 			format!("{}{path}", profile.endpoint.trim_end_matches('/')),
 		)
-		.bearer_auth(std::env::var(&profile.token_env).unwrap())
 		.timeout(std::time::Duration::from_secs(60));
 	if let Some(body) = body {
 		request = request.json(&body);

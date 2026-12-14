@@ -102,11 +102,12 @@ pub fn core_provider(operation: &str) -> Option<&'static str> {
 		crate::external_agent::TOOL => crate::external_agent::PROVIDER,
 		// The Agent Browser's tools and its handover (ADR 0163).
 		op if crate::browser::is_browser_tool(op) => crate::browser::PROVIDER,
-		"duty_create" | "duty_list" | "duty_update" | "duty_delete" | "duty_notify" => {
-			"core.duties@1"
-		}
+		"duty_create" | "duty_list" | "duty_update" | "duty_delete" | "duty_notify"
+		| "event_emit" | "event_cancel" => "core.duties@1",
 		op if super::conductor::TOOLS.contains(&op)
-			|| super::conductor::TASK_PLAN_TOOLS.contains(&op) =>
+			|| super::conductor::LEGACY_TOOLS.contains(&op)
+			|| super::conductor::TASK_PLAN_TOOLS.contains(&op)
+			|| op == "queue_wave_read" =>
 		{
 			"core.conductor@1"
 		}

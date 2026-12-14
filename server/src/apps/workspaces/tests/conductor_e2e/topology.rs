@@ -75,13 +75,9 @@ fn agents(ids: &[&str]) -> Vec<Value> {
 		.collect()
 }
 
-fn doc(ids: &[&str], shape: Value, threads: Value, entry: &[&str], exit: &[&str]) -> Value {
-	json!({"participants":agents(ids),"shape":shape,"threads":threads,
+fn doc(ids: &[&str], threads: Value, entry: &[&str], exit: &[&str]) -> Value {
+	json!({"participants":agents(ids),"threads":threads,
 		"entry_points":entry,"exit_points":exit,"why_entry_exit":"standard"})
-}
-
-fn one_of(id: &str) -> Value {
-	json!({"one":id,"why":"standard"})
 }
 
 fn thread(id: &str, members: &[&str], ask: Value, pass: Value) -> Value {
@@ -240,7 +236,7 @@ fn script_participants_then(
 ) {
 	let mut queues: HashMap<String, VecDeque<Value>> = scripts
 		.into_iter()
-		.map(|(id, script)| (format!("Your Participant id is {id}."), script.into()))
+		.map(|(id, script)| (id.to_owned(), script.into()))
 		.collect();
 	let mut default: VecDeque<Value> = default.into();
 	scenario.respond_with(move |request| {
@@ -253,11 +249,15 @@ fn script_participants_then(
 		}
 		let text = request["messages"].to_string();
 		// A request may quote other Participants' ids; its own comes first.
-		let own = queues
-			.iter_mut()
-			.filter_map(|(marker, queue)| text.find(marker.as_str()).map(|at| (at, queue)))
-			.min_by_key(|(at, _)| *at);
-		if let Some((_, queue)) = own {
+		let own = ["Your Participant id is ", "Participant ID: "]
+			.into_iter()
+			.filter_map(|marker| text.split_once(marker))
+			.min_by_key(|(before, _)| before.len())
+			.and_then(|(_, tail)| {
+				tail.split(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '_' | '-'))
+					.next()
+			});
+		if let Some(queue) = own.and_then(|id| queues.get_mut(id)) {
 			return Some(queue.pop_front().unwrap_or_else(|| idle.clone()));
 		}
 		Some(default.pop_front().unwrap_or_else(|| idle.clone()))
@@ -331,7 +331,7 @@ async fn last_tool(scenario: &Scenario) -> String {
 		.await
 		.unwrap();
 	let last = run.context.events().rev().find_map(|event| match event {
-		aidash_domain::context::ContextEvent::Tool { call, result } => {
+		aidash_domain::context::ContextEvent::Tool { call, result, .. } => {
 			Some(format!("{}: {result:?}", call.name))
 		}
 		_ => None,
@@ -361,35 +361,31 @@ fn requests_mentioning(scenario: &Scenario, needle: &str) -> usize {
 /// (#1271 rules 1-10, decision 32). Rules 11 and 12 and the Node seats have
 /// their own tests, because they need extra Registry entries.
 #[rstest::rstest]
+#[case::form_and_graph(false)]
+#[case::legacy_and_seats(true)]
 #[tokio::test]
 async fn each_validation_rule_refuses_its_document_with_the_rules_message(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
+	#[case] check_legacy_and_seats: bool,
 ) {
 	let mut unknown_field = document();
 	unknown_field["extra"] = json!([]);
 	let mut blank_why = document();
-	blank_why["shape"]["why"] = json!(" ");
+	blank_why["why_entry_exit"] = json!(" ");
 	let mut no_exit = document();
 	no_exit["exit_points"] = json!([]);
-	let mut person_entry = doc(
-		&["worker"],
-		one_of("worker"),
-		json!([]),
-		&["worker"],
-		&["worker"],
-	);
+	let mut person_entry = doc(&["worker"], json!([]), &["worker"], &["worker"]);
 	person_entry["participants"]
 		.as_array_mut()
 		.unwrap()
 		.push(json!({"id":"reviewer","person":"requester","why":"standard"}));
 	person_entry["entry_points"] = json!(["worker", "reviewer"]);
-	let mut missing_thread = star_team(&["b"], "standard");
-	missing_thread["threads"] = json!([]);
+	let mut legacy = document();
+	legacy["shape"] = json!({"one":"worker","why":"standard"});
 	let mut person_receiver = doc(
 		&["a"],
-		one_of("a"),
 		json!([thread("ap", &["a", "p"], json!([["a", "p"]]), json!([]))]),
 		&["a"],
 		&["a"],
@@ -399,12 +395,10 @@ async fn each_validation_rule_refuses_its_document_with_the_rules_message(
 		.unwrap()
 		.push(json!({"id":"p","person":"requester","why":"standard"}));
 	let mut moderator_not_writer = board_team(&["a", "b", "c"], "standard");
-	moderator_not_writer["shape"]["board"]["wake"] = json!({"moderator":"a"});
 	moderator_not_writer["threads"][0]["wake"] = json!({"moderator":"a"});
 	moderator_not_writer["threads"][0]["writers"] = json!(["b", "c"]);
 	let nine = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
 	let mut wake_all = board_team(&nine, "standard");
-	wake_all["shape"]["board"]["wake"] = json!("all");
 	wake_all["threads"][0]["wake"] = json!("all");
 	let mut missing_agent = document();
 	missing_agent["participants"][0]["agent"] = json!("missing@1.0.0");
@@ -416,22 +410,29 @@ async fn each_validation_rule_refuses_its_document_with_the_rules_message(
 	));
 	// Three independent rules break at once: no Exit Point, an unreachable
 	// Participant and an unavailable Agent.
-	let mut together = doc(&["a", "b", "c"], one_of("a"), json!([]), &["a"], &[]);
+	let mut together = doc(&["a", "b", "c"], json!([]), &["a"], &[]);
 	together["participants"][2]["agent"] = json!("missing@1.0.0");
+	let mut no_break_route = doc(
+		&["a", "b"],
+		json!([thread(
+			"ab",
+			&["a", "b"],
+			json!([]),
+			json!([["a", "b"], ["b", "a"]]),
+		)]),
+		&["a"],
+		&["a"],
+	);
+	no_break_route["threads"][0]["back"] =
+		json!([{"pair":["b","a"],"rounds":1,"control":"break_continue"}]);
 
 	// (rule, code, a snippet of the repair text, the refused document)
-	let cases: Vec<(&str, &str, &str, Value)> = vec![
+	let form_and_graph = [
 		(
 			"form",
 			"duplicate_id",
 			"Give each Participant and Thread a unique ID.",
-			doc(
-				&["worker", "worker"],
-				one_of("worker"),
-				json!([]),
-				&["worker"],
-				&["worker"],
-			),
+			doc(&["worker", "worker"], json!([]), &["worker"], &["worker"]),
 		),
 		(
 			"form",
@@ -442,7 +443,7 @@ async fn each_validation_rule_refuses_its_document_with_the_rules_message(
 		(
 			"form",
 			"unknown_field",
-			"Remove the unrecognised field",
+			"Remove the unrecognised field \"extra\". This object accepts:",
 			unknown_field,
 		),
 		(
@@ -461,13 +462,7 @@ async fn each_validation_rule_refuses_its_document_with_the_rules_message(
 			"reachability",
 			"unreachable",
 			"Connect this Participant by work from an Entry Point.",
-			doc(
-				&["worker", "spare"],
-				one_of("worker"),
-				json!([]),
-				&["worker"],
-				&["worker"],
-			),
+			doc(&["worker", "spare"], json!([]), &["worker"], &["worker"]),
 		),
 		(
 			"carriers",
@@ -475,7 +470,6 @@ async fn each_validation_rule_refuses_its_document_with_the_rules_message(
 			"This carrier cannot return the hand-over.",
 			doc(
 				&["a", "b"],
-				one_of("a"),
 				json!([thread("ab", &["a", "b"], json!([]), json!([["a", "b"]]))]),
 				&["a"],
 				&["a"],
@@ -487,7 +481,6 @@ async fn each_validation_rule_refuses_its_document_with_the_rules_message(
 			"Work can cycle among",
 			doc(
 				&["a", "b"],
-				one_of("a"),
 				json!([thread(
 					"ab",
 					&["a", "b"],
@@ -498,23 +491,14 @@ async fn each_validation_rule_refuses_its_document_with_the_rules_message(
 				&["a"],
 			),
 		),
+	];
+	let refused_apply = legacy.to_string();
+	let legacy_and_seats = [
 		(
-			"expansion",
-			"missing_thread",
-			"Add a Thread with a unique id, a why, and these fields",
-			missing_thread,
-		),
-		(
-			"expansion",
-			"unexpected_thread",
-			"is absent from this shape's expansion",
-			doc(
-				&["a", "b"],
-				one_of("a"),
-				json!([thread("ab", &["a", "b"], json!([["a", "b"]]), json!([]))]),
-				&["a"],
-				&["a"],
-			),
+			"form",
+			"shape_removed",
+			"Remove `shape` and write the structure as `threads`",
+			legacy,
 		),
 		(
 			"people_and_nodes",
@@ -535,18 +519,6 @@ async fn each_validation_rule_refuses_its_document_with_the_rules_message(
 			wake_all,
 		),
 		(
-			"simple_passing",
-			"overlay_member",
-			"must already occur in the first part",
-			doc(
-				&["a", "b"],
-				json!({"overlay":[one_of("a"), one_of("b")],"why":"standard"}),
-				json!([]),
-				&["a"],
-				&["a"],
-			),
-		),
-		(
 			"named_entities",
 			"agent_unavailable",
 			"Choose an approved Agent version on this Node.",
@@ -558,26 +530,38 @@ async fn each_validation_rule_refuses_its_document_with_the_rules_message(
 			"Choose an approved Agent version on this Node.",
 			conductor_seat,
 		),
+		(
+			"cycles",
+			"no_break_route",
+			"b closes a break/continue loop but has nowhere to go on break. Give it a pass pair that is not a Back Pass, or make it an Exit Point.",
+			no_break_route,
+		),
 	];
+	// Each script fits the model window with the eager schemas and needs no
+	// summary turn, so every scripted response answers an ordinary model turn.
+	let checks: &[_] = if check_legacy_and_seats {
+		&legacy_and_seats
+	} else {
+		&form_and_graph
+	};
 	let mut script = vec![call("goal_propose", json!({"goal":"Check the report."}))];
 	script.extend(
-		cases.iter().map(|(_, _, _, refused)| {
+		checks.iter().map(|(_, _, _, refused)| {
 			call("topology_check", json!({"document":refused.to_string()}))
 		}),
 	);
-	script.push(call(
-		"topology_check",
-		json!({"document":together.to_string()}),
-	));
-	// The same refusal through `topology_apply` creates nothing.
-	script.push(call(
-		"topology_apply",
-		json!({"document":cases[8].3.to_string()}),
-	));
+	if check_legacy_and_seats {
+		script.push(call(
+			"topology_check",
+			json!({"document":together.to_string()}),
+		));
+		// The same refusal through `topology_apply` creates nothing.
+		script.push(call("topology_apply", json!({"document":refused_apply})));
+	}
 	script.push(ask_user("Which repair should I make?"));
 	let scenario = Scenario::open(&fixture, false, script).await;
 	until_phase(&scenario, RunPhase::Waiting).await;
-	for (index, (rule, code, message, _)) in cases.iter().enumerate() {
+	for (index, (rule, code, message, _)) in checks.iter().enumerate() {
 		let result = result_of(&scenario, index + 1);
 		assert_violation(&result, rule, code, message);
 		assert!(
@@ -585,16 +569,18 @@ async fn each_validation_rule_refuses_its_document_with_the_rules_message(
 			"{result}"
 		);
 	}
-	let together = result_of(&scenario, cases.len() + 1);
-	for (rule, code) in [
-		("entry_exit", "empty_points"),
-		("reachability", "unreachable"),
-		("named_entities", "agent_unavailable"),
-	] {
-		assert_violation(&together, rule, code, "");
+	if check_legacy_and_seats {
+		let together = result_of(&scenario, checks.len() + 1);
+		for (rule, code) in [
+			("entry_exit", "empty_points"),
+			("reachability", "unreachable"),
+			("named_entities", "agent_unavailable"),
+		] {
+			assert_violation(&together, rule, code, "");
+		}
+		let applied = result_of(&scenario, checks.len() + 2);
+		assert_violation(&applied, "form", "shape_removed", "");
 	}
-	let applied = result_of(&scenario, cases.len() + 2);
-	assert_violation(&applied, "expansion", "missing_thread", "");
 	assert!(
 		scenario.card().await["topology"].is_null(),
 		"a refused document applies nothing"
@@ -680,7 +666,7 @@ async fn a_model_less_agent_needs_a_named_model_and_a_pinned_agent_refuses_one(
 	.await;
 	register_agents(&scenario, &[("bare", json!({"model":null}))]).await;
 	scenario.until(RunPhase::Waiting).await;
-	let message = "Name an approved model as id@version.";
+	let message = "Name an approved model, optionally with @version.";
 	assert_violation(
 		&result_of(&scenario, 1),
 		"models",
@@ -733,7 +719,6 @@ async fn a_node_seat_is_a_receiver_only_that_consents_and_is_not_the_home(
 	// `n` gives work (a Node can only receive) and sits on a three-party Thread.
 	let mut giver = doc(
 		&["a"],
-		one_of("a"),
 		json!([
 			thread("an", &["a", "n"], json!([["n", "a"]]), json!([])),
 			thread("board", &["a", "n", "m"], json!([]), json!([])),
@@ -751,7 +736,6 @@ async fn a_node_seat_is_a_receiver_only_that_consents_and_is_not_the_home(
 		.push(json!({"id":"m","agent":"research@1.0.0","why":"standard"}));
 	let mut passed = doc(
 		&["a"],
-		one_of("a"),
 		json!([thread("an", &["a", "n"], json!([]), json!([["a", "n"]]))]),
 		&["a"],
 		&["a"],
@@ -762,7 +746,6 @@ async fn a_node_seat_is_a_receiver_only_that_consents_and_is_not_the_home(
 		.push(seat(&other));
 	let mut cycle = document();
 	cycle["participants"][0] = seat(&home);
-	cycle["shape"] = one_of("n");
 	cycle["entry_points"] = json!(["n"]);
 	cycle["exit_points"] = json!(["n"]);
 	let scenario = Scenario::open(
@@ -884,7 +867,7 @@ async fn team_operations_need_the_goal_then_the_team_and_a_retried_key_replays(
 		.unwrap();
 	assert_eq!(replay, first, "a retried key returns the first result");
 	let mut other = document();
-	other["shape"]["why"] = json!("A different reason.");
+	other["why_entry_exit"] = json!("A different reason.");
 	let reused = authority
 		.team_call(
 			f,
@@ -956,7 +939,7 @@ async fn the_configurators_fixed_topology_refuses_topology_apply(
 /// one with `goal_propose` (ADR 0176).
 #[rstest::rstest]
 #[tokio::test]
-async fn the_conductor_cannot_replace_the_topology_the_requester_chose(
+async fn the_conductor_cannot_replace_the_playbook_the_requester_chose(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
@@ -967,7 +950,7 @@ async fn the_conductor_cannot_replace_the_topology_the_requester_chose(
 		vec![
 			call(
 				"goal_propose",
-				json!({"goal":"Check the report.","saved_topology":{"id":"other-team","version":"1.0.0"}}),
+				json!({"goal":"Check the report.","playbooks":[{"id":"other-team","version":"1.0.0"}]}),
 			),
 			ask_user("Which team should check the report?"),
 		],
@@ -976,7 +959,7 @@ async fn the_conductor_cannot_replace_the_topology_the_requester_chose(
 	.await;
 	scenario.until(RunPhase::Waiting).await;
 	assert!(
-		result_of(&scenario, 0).contains("The requester already chose this Thread's Topology."),
+		result_of(&scenario, 0).contains("The requester already chose this Thread's Playbooks."),
 		"{}",
 		result_of(&scenario, 0)
 	);
@@ -1167,7 +1150,7 @@ async fn a_changed_document_needs_its_request_and_a_new_why(
 	fixture: common::ApplicationFixture,
 ) {
 	let mut reworded = document();
-	reworded["shape"]["why"] = json!("Reworded without a request.");
+	reworded["why_entry_exit"] = json!("Reworded without a request.");
 	let mut retargeted = document();
 	retargeted["participants"][0]["agent"] = json!("alt@1.0.0");
 	let scenario = Scenario::open(
@@ -1232,7 +1215,7 @@ async fn a_changed_document_needs_its_request_and_a_new_why(
 // --------------------------------------------------------------- the runtime
 
 /// Every Run input delivered to the Runs of Participant `id`.
-async fn member_inputs(scenario: &Scenario, id: &str) -> Vec<String> {
+pub(super) async fn member_inputs(scenario: &Scenario, id: &str) -> Vec<String> {
 	let store = &scenario.runtime.store;
 	let marker = format!("Your Participant id is {id}.");
 	let mut inputs = Vec::new();
@@ -1272,7 +1255,7 @@ async fn a_participant_that_could_not_do_its_work_wakes_the_conductor(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let shape = if team {
+	let topology = if team {
 		star_team(&["b"], "The hub checks with b.")
 	} else {
 		document()
@@ -1282,7 +1265,7 @@ async fn a_participant_that_could_not_do_its_work_wakes_the_conductor(
 		false,
 		vec![
 			call("goal_propose", json!({"goal":"Check the report."})),
-			call("topology_apply", json!({"document":shape.to_string()})),
+			call("topology_apply", json!({"document":topology.to_string()})),
 			call("work_handoff", json!({"instruction":"Check the report."})),
 			ask_user("A Participant could not do its work; how should I proceed?"),
 		],
@@ -1331,7 +1314,6 @@ async fn only_an_exit_point_may_return_work_to_the_conductor(
 ) {
 	let team = doc(
 		&["a", "b", "c"],
-		json!({"chain":["a", "b", "c"],"why":"ordered checks"}),
 		json!([
 			thread("to-b", &["a", "b"], json!([]), json!([["a", "b"]])),
 			thread("to-c", &["b", "c"], json!([]), json!([["b", "c"]])),
@@ -1393,7 +1375,6 @@ async fn a_boards_wake_mode_decides_who_hears_a_post(
 	fixture: common::ApplicationFixture,
 ) {
 	let mut team = board_team(&["a", "b", "c", "d"], "Four share one room.");
-	team["shape"]["board"]["wake"] = wake.clone();
 	team["threads"][0]["wake"] = wake;
 	let scenario = Scenario::open(
 		&fixture,
@@ -1489,7 +1470,6 @@ async fn an_ask_that_would_deadlock_is_refused_and_the_conductor_is_told(
 ) {
 	let team = doc(
 		&["a", "b"],
-		json!({"mesh":{"members":["a", "b"]},"why":"standard"}),
 		json!([thread(
 			"link-ab",
 			&["a", "b"],
@@ -1650,13 +1630,15 @@ async fn a_second_goal_does_not_hand_the_request_over_again(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let scenario = Scenario::start(
+	let mut scenario = Scenario::start(
 		&fixture,
 		false,
 		vec![call("goal_propose", json!({"goal":"Check the report."}))],
 		Start::Requester(document()),
 	)
 	.await;
+	// Coverage slows the first hand-over past the default worker lease.
+	scenario.runtime.config.lease_seconds = 300;
 	script_participants(&scenario, vec![], vec![ask_user("Which edition?")]);
 	scenario.advance_until(|run| run.recovery.team_wait).await;
 	tick_until(&scenario, |card| open_questions(card, "worker") == 1).await;
@@ -1711,4 +1693,1719 @@ async fn a_second_goal_does_not_hand_the_request_over_again(
 		scenario.card().await["conductor"]["goal"]["goal"],
 		"Check the report and its dates."
 	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn latest_topology_pins_the_current_stable_carried_approval(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut topology = document();
+	topology["participants"][0]["agent"] = json!("research@latest");
+	let script = || {
+		vec![
+			call("goal_propose", json!({"goal":"Check the report."})),
+			call("topology_apply", json!({"document":topology.to_string()})),
+			ask_user("Which report?"),
+		]
+	};
+	let scenario = Scenario::open(&fixture, false, script()).await;
+	scenario.until(RunPhase::Waiting).await;
+	assert_eq!(
+		scenario.card().await["topology"]["document"]["participants"][0]["agent"],
+		"research@1.0.0"
+	);
+
+	let mut tx = scenario
+		.runtime
+		.store
+		.pool
+		.fixture_driver()
+		.begin()
+		.await
+		.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	let applied:Value=sqlx::query_scalar("SELECT event->'change'->'topology_applied' FROM subnode_journal_events WHERE subnode = $1 AND event->'change' ? 'topology_applied' ORDER BY sequence DESC LIMIT 1")
+ .bind(scenario.thread).fetch_one(&mut *tx).await.unwrap();
+	tx.commit().await.unwrap();
+	assert_eq!(
+		applied["document"]["participants"][0]["agent"],
+		"research@1.0.0"
+	);
+	assert_eq!(applied["bindings"]["worker"]["agent"]["version"], "1.0.0");
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let (status, approval) = common::post(
+		&scenario.app,
+		&scenario.token,
+		"/api/authorization/acme/catalog",
+		json!({"node":node,"entry":{"id":"research","version":"1.0.0"},"enabled":true,
+			"expected_revision":1,"carry_over":true,"scope":"node"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{approval}");
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let mut agent = scenario
+		.runtime
+		.registry
+		.get(&tenant, "research", "1.0.0")
+		.await
+		.unwrap();
+	agent.binding_normalization = None;
+	for version in ["1.1.0", "1.2.0-rc.1"] {
+		agent.version = version.into();
+		let (status, response) = common::post(
+			&scenario.app,
+			&scenario.token,
+			"/api/registry",
+			json!(agent),
+		)
+		.await;
+		assert_eq!(status, 200, "{response}");
+		assert!(
+			response["carry_results"]
+				.as_array()
+				.unwrap()
+				.iter()
+				.any(|result| result["node"].as_str() == Some(node.as_str())
+					&& result["carried"] == true),
+			"{response}"
+		);
+	}
+	assert_eq!(
+		scenario.card().await["topology"]["document"]["participants"][0]["agent"],
+		"research@1.0.0"
+	);
+
+	let mut binding = agent.clone();
+	binding.id = "latest-tool-registration".into();
+	binding.version = "1.0.0".into();
+	binding.config["bindings"][0]["target"]["version"] = json!("latest");
+	let (status, registered) = common::post(
+		&scenario.app,
+		&scenario.token,
+		"/api/registry",
+		json!(binding),
+	)
+	.await;
+	assert_eq!(status, 200, "{registered}");
+	assert_eq!(
+		registered["config"]["bindings"][0]["target"]["version"],
+		"1.0.0"
+	);
+	let stored = scenario
+		.runtime
+		.registry
+		.get(&tenant, &binding.id, &binding.version)
+		.await
+		.unwrap();
+	assert_eq!(stored.config["bindings"][0]["target"]["version"], "1.0.0");
+
+	let admin = common::BrowserMapping::new(&scenario.runtime, "acme", "alice").await;
+	let (status, saved) = admin
+		.send(
+			"PUT",
+			"/api/tenants/acme/conductor-model",
+			json!({"task_model":{"model":{"id":"model"}}}),
+		)
+		.await;
+	assert_eq!(status, 200, "{saved}");
+	assert_eq!(saved["task_model"]["model"]["version"], "latest");
+
+	let (status, opened) = common::post(
+		&scenario.app,
+		&scenario.token,
+		"/api/threads",
+		json!({"request":"Check a second report.","node":node}),
+	)
+	.await;
+	assert_eq!(status, 200, "{opened}");
+	assert_eq!(opened["task"]["task_model"]["model"]["version"], "1.0.0");
+	let thread = serde_json::from_value(opened["id"].clone()).unwrap();
+	let run = scenario
+		.runtime
+		.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|candidate| candidate.thread_id == thread)
+		.unwrap()
+		.id;
+	scenario.responses.lock().unwrap().extend(script());
+	let next = Scenario {
+		thread,
+		run,
+		..scenario
+	};
+	next.until(RunPhase::Waiting).await;
+	assert_eq!(
+		next.card().await["topology"]["document"]["participants"][0]["agent"],
+		"research@1.1.0"
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_named_node_seat_runs_the_receivers_visible_agent(
+	#[future(awt)]
+	#[from(common::native_peer)]
+	home: common::PeerFixture,
+	#[future(awt)]
+	#[from(common::native_peer)]
+	#[with("aidash://named-agent-receiver")]
+	receiver: common::PeerFixture,
+	#[future(awt)]
+	#[from(common::native_peer)]
+	#[with("aidash://discovery-only-peer")]
+	other: common::PeerFixture,
+) {
+	let (a, _, _) = home.runtime.parts();
+	let (c, _, _) = receiver.runtime.parts();
+	let (d, _, _) = other.runtime.parts();
+	let an = NodeAddress::derived(a.config.deployment.as_str(), "acme");
+	let cn = NodeAddress::derived(c.config.deployment.as_str(), "acme");
+	let dn = NodeAddress::derived(d.config.deployment.as_str(), "acme");
+	let selected = |agent| {
+		let mut team = document();
+		team["participants"][0] =
+			json!({"id":"worker","node":cn,"agent":agent,"why":"The receiver owns the work."});
+		team
+	};
+	let mut other_team = document();
+	other_team["participants"][0] =
+		json!({"id":"worker","node":dn,"why":"The other Node can run the work."});
+	let scenario = Scenario::open_on(
+		a.clone(),
+		home.application.clone(),
+		false,
+		false,
+		false,
+		Vec::new(),
+		Start::Design,
+	)
+	.await;
+	let admin = common::BrowserMapping::new(&a, "acme", "alice").await;
+	let (status, sibling) = admin
+		.send(
+			"POST",
+			"/api/tenants/acme/nodes",
+			json!({"label":"Sibling"}),
+		)
+		.await;
+	assert_eq!(status, 201, "{sibling}");
+	let bn = NodeAddress::parse(sibling["address"].as_str().unwrap()).unwrap();
+	aidash_server::authorization::Authorization {
+		pool: a.store.pool.clone(),
+	}
+	.set_catalog(
+		"acme",
+		&bn.node,
+		&aidash_domain::registry::EntityRef {
+			id: "research".into(),
+			version: "1.0.0".into(),
+		},
+		0,
+		true,
+		"fixture",
+	)
+	.await
+	.unwrap();
+	for (peer, app, node) in [
+		(&c, &receiver.application, &cn),
+		(&d, &other.application, &dn),
+	] {
+		peer.store
+			.keyless
+			.declare_hosted_origin_of(&scenario._provider.url)
+			.unwrap();
+		let (policy, _) = common::bootstrap_subject(peer, app, &scenario._provider.url).await;
+		let mut bundle = serde_json::from_value(policy).unwrap();
+		aidash_application::registry::system::install_subjects(&mut bundle, node);
+		let mut policy = json!(bundle);
+		if node == &cn {
+			policy["policies"].as_array_mut().unwrap().push(json!({
+				"id":"c-cannot-discover-d","effect":"deny","subjects":{"any":true},
+				"actions":["federation.discover"],"resources":{"kinds":["node"],"ids":[dn]}
+			}));
+		}
+		common::replace_policy(&peer.store, "acme", policy).await;
+		common::register_pair((&a, &home.application, "acme"), (peer, app, "acme")).await;
+		let credential = common::issued_credential(&peer.store, "acme", "alice").await;
+		let (status, body) = common::set_peer_mapping(peer, "acme", "alice", json!({
+			"node":node.node,"source_node":an,"source_subject":"alice","credential_id":credential["credential"]["id"],
+			"enabled":true,"expected_revision":0
+		})).await;
+		assert_eq!(status, 200, "{body}");
+	}
+	let admin = common::BrowserMapping::new(&d, "acme", "alice").await;
+	let (status, body) = admin
+		.send(
+			"PUT",
+			"/api/tenants/acme/conductor-model",
+			json!({"task_model":{"model":{"id":"model","version":"1.0.0"}}}),
+		)
+		.await;
+	assert_eq!(status, 200, "{body}");
+	for (f, local, other) in [
+		(&a, &an, &cn),
+		(&c, &cn, &an),
+		(&a, &an, &dn),
+		(&d, &dn, &an),
+	] {
+		let admin = common::BrowserMapping::new(f, "acme", "alice").await;
+		let other = other.to_string().replace(':', "%3A").replace('/', "%2F");
+		let path = format!(
+			"/api/tenants/acme/nodes/{}/registrations/{other}/tool-lists",
+			local.node
+		);
+		let (status, body) = admin
+			.send(
+				"PUT",
+				&path,
+				json!({"revision":1,"request":{"tools":["*"],"hosts":[]},"allowance":["*"],"block":[]}),
+			)
+			.await;
+		assert_eq!(status, 200, "{body}");
+	}
+
+	load_agent_discovery(&scenario).await;
+	scenario.responses.lock().unwrap().extend([
+		call("agent_discover", json!({"query":"research"})),
+		call("goal_propose", json!({"goal":"Check the report."})),
+		call(
+			"topology_check",
+			json!({"document": selected("unknown").to_string()}),
+		),
+		call("topology_check", json!({"document":other_team.to_string()})),
+		call(
+			"topology_apply",
+			json!({"document": selected("research").to_string()}),
+		),
+		call("work_handoff", json!({"instruction":"Check the report."})),
+	]);
+	let waiting = scenario
+		.advance_until(|run| common::awaited_tool_call(run).is_some())
+		.await;
+	let (approval, _) = common::awaited_tool_call(&waiting).unwrap();
+	let discovery = waiting
+		.context
+		.events()
+		.find_map(|event| match event {
+			aidash_domain::context::ContextEvent::Tool { call, result, .. }
+				if call.name == "agent_discover" =>
+			{
+				Some(result)
+			}
+			_ => None,
+		})
+		.expect("the Conductor searched its routes without a target");
+	for node in [&bn, &cn, &dn] {
+		assert!(
+			discovery["agents"].as_array().unwrap().iter().any(|card| {
+				card["node_id"].as_str() == Some(node.to_string().as_str())
+					&& card["entity"]["id"] == "research"
+			}),
+			"{node} is missing from {discovery}"
+		);
+	}
+	assert_violation(
+		&result_of(&scenario, 4),
+		"named_entities",
+		"node_agent_unavailable",
+		"visible",
+	);
+	let consented = result_of(&scenario, 5);
+	assert!(
+		violations(&consented).is_empty() && consented.contains("violations"),
+		"D consents before A's person loses discovery permission: {consented}"
+	);
+	let (status, decision) =
+		common::decide_tool_call(&scenario.app, &scenario.token, approval, "allow_once").await;
+	assert_eq!(status, 200, "{decision}");
+	let worker = Harness {
+		federation: a.clone(),
+	};
+	let mut received = None;
+	for _ in 0..45 {
+		let runs = c.store.runs(&TEST_FIXTURE).await.unwrap();
+		if let Some(run) = runs.iter().find(|run| run.agent_id == "research") {
+			assert_eq!(run.agent_version, "1.0.0");
+			let mut receiver_tx = c.store.pool.fixture_driver().begin().await.unwrap();
+			sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+				.execute(&mut *receiver_tx)
+				.await
+				.unwrap();
+			let handoff: Value = sqlx::query_scalar(
+				"SELECT description->'node_handoff' FROM authorization_remote_admissions WHERE id=$1",
+			)
+			.bind(run.id)
+			.fetch_one(&mut *receiver_tx)
+			.await
+			.unwrap();
+			receiver_tx.commit().await.unwrap();
+			assert_eq!(handoff["trace_id"], json!(scenario.thread));
+			let mut home_tx = scenario
+				.runtime
+				.store
+				.pool
+				.fixture_driver()
+				.begin()
+				.await
+				.unwrap();
+			sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+				.execute(&mut *home_tx)
+				.await
+				.unwrap();
+			let cause: Value = sqlx::query_scalar(
+				"SELECT event FROM subnode_journal_events WHERE subnode=$1 AND sequence=$2 AND dedup_key=$3",
+			)
+			.bind(scenario.thread)
+			.bind(handoff["causing_event"].as_i64().unwrap())
+			.bind(handoff["dedup_key"].as_str().unwrap())
+			.fetch_one(&mut *home_tx)
+			.await
+			.unwrap();
+			home_tx.commit().await.unwrap();
+			assert!(cause["change"]["routed"].get("handed_off").is_some());
+			assert_eq!(cause["trace_id"], handoff["trace_id"]);
+
+			assert_eq!(
+				scenario.card().await["topology"]["document"]["participants"][0]["agent"],
+				"research@1.0.0"
+			);
+			assert!(
+				runs.iter()
+					.all(|run| run.agent_id != aidash_domain::tool::conductor::ID)
+			);
+			received = Some(run.id);
+			break;
+		}
+		tick(&worker).await;
+	}
+	let received = received.expect("C starts the named Agent after A discovered D");
+	let receiver_worker = Harness {
+		federation: c.clone(),
+	};
+	let before = scenario.requests.lock().unwrap().len();
+	scenario
+		.responses
+		.lock()
+		.unwrap()
+		.push_back(say("The report was checked."));
+	for _ in 0..45 {
+		if scenario.requests.lock().unwrap().len() > before {
+			break;
+		}
+		tick(&receiver_worker).await;
+	}
+	assert!(
+		scenario.requests.lock().unwrap().len() > before,
+		"C's worker must reach inference"
+	);
+	let repeated: i64 = sqlx::query_scalar("SELECT count(*) FROM authorization_decisions WHERE run_id=$1 AND action='federation.discover' AND resource_id=$2")
+		.bind(received)
+		.bind(dn.to_string())
+		.fetch_one(c.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(repeated, 0, "C never rechecks A's discovery of D");
+
+	// A's person cannot discover D; knowing D's address does not admit it.
+	let administrator = common::administrator_token(&a.store.pool).await;
+	let (status, current) =
+		common::get(&scenario.app, &administrator, "/api/authorization/acme").await;
+	assert_eq!(status, 200, "{current}");
+	let mut policy = current["bundle"].clone();
+	policy["policies"].as_array_mut().unwrap().push(json!({
+		"id":"person-cannot-discover-d","effect":"deny","subjects":{"ids":["alice"]},
+		"actions":["federation.discover"],"resources":{"kinds":["node"],"ids":[dn]}
+	}));
+	common::replace_policy(&a.store, "acme", policy).await;
+	let (status, visible) =
+		common::post(&scenario.app, &scenario.token, "/api/discover", json!({})).await;
+	assert_eq!(status, 200, "{visible}");
+	assert!(
+		visible["agents"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.all(|card| card["node_id"] != dn.to_string())
+	);
+	let (status, opened) = common::post(
+		&scenario.app,
+		&scenario.token,
+		"/api/threads",
+		json!({
+			"request":"Send the next report to the other Node.","node":an.node,
+			"task_model":{"model":{"id":"model","version":"1.0.0"}}
+		}),
+	)
+	.await;
+	assert_eq!(status, 200, "{opened}");
+	let thread = serde_json::from_value(opened["id"].clone()).unwrap();
+	let run = a
+		.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| run.thread_id == thread)
+		.unwrap()
+		.id;
+	let mut replies = VecDeque::from([
+		call("goal_propose", json!({"goal":"Check the next report."})),
+		call("topology_apply", json!({"document":other_team.to_string()})),
+		ask_user("Which Node should check it?"),
+	]);
+	scenario.respond_with(move |request| {
+		if request["messages"]
+			.to_string()
+			.contains("Send the next report to the other Node.")
+		{
+			replies.pop_front()
+		} else {
+			Some(say("The report was checked."))
+		}
+	});
+	let refused = Scenario {
+		thread,
+		run,
+		..scenario
+	};
+	let pending = refused
+		.advance_until(|run| common::awaited_tool_call(run).is_some())
+		.await;
+	let (approval, call) = common::awaited_tool_call(&pending).unwrap();
+	assert_eq!(call.name, "topology_apply");
+	let (status, decision) =
+		common::decide_tool_call(&refused.app, &refused.token, approval, "allow_once").await;
+	assert_eq!(status, 200, "{decision}");
+	let run = refused
+		.advance_until(|run| {
+			run.phase() == RunPhase::Waiting && root_tool_result(run, "topology_apply").is_some()
+		})
+		.await;
+	let result = root_tool_result(&run, "topology_apply").unwrap();
+	assert_violation(
+		&result.to_string(),
+		"named_entities",
+		"node_consent_required",
+		"consents",
+	);
+	assert!(refused.card().await["topology"].is_null());
+	assert!(d.store.runs(&TEST_FIXTURE).await.unwrap().is_empty());
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn send_hold_refuses_the_fourth_send_and_the_requester_can_lift_it(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let team = board_team(&["a", "b", "c"], "Review the report.");
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the report."})),
+			call("topology_apply", json!({"document":team.to_string()})),
+			call("work_handoff", json!({"instruction":"Check the report."})),
+			ask_user("Standing by."),
+		],
+	)
+	.await;
+	let note = || {
+		call(
+			"write_note",
+			json!({"thread":"room","named":["b"],"content":"Same update."}),
+		)
+	};
+	scenario.advance_until(|run| run.recovery.team_wait).await;
+	script_participants_then(
+		&scenario,
+		vec![
+			("a", (0..4).map(|_| note()).collect()),
+			("b", vec![]),
+			("c", vec![]),
+		],
+		vec![],
+		ask_user("Standing by."),
+	);
+	let card = tick_until(&scenario, |card| {
+		card["send_holds"][0]["participant"] == "a"
+	})
+	.await;
+	let id = card["send_holds"][0]["id"].as_str().unwrap();
+	let worker = Harness {
+		federation: scenario.runtime.clone(),
+	};
+	let mut received_count = 0;
+	for _ in 0..80 {
+		received_count = member_inputs(&scenario, "b")
+			.await
+			.iter()
+			.filter(|body| body.as_str() == "Same update.")
+			.count();
+		if received_count == 3 && requests_mentioning(&scenario, "send_held") > 0 {
+			break;
+		}
+		tick(&worker).await;
+	}
+	assert!(requests_mentioning(&scenario, "send_held") > 0);
+	assert_eq!(received_count, 3);
+	let conductor = scenario
+		.runtime
+		.store
+		.run_inputs(&TEST_FIXTURE, scenario.run)
+		.await
+		.unwrap();
+	assert!(
+		conductor
+			.iter()
+			.any(|input| input.content.contains("3 identical note sends to b"))
+	);
+	assert_eq!(card["can_lift_send_hold"], true);
+	let path = format!(
+		"/api/threads/{}/topology/send-holds/{id}/lift",
+		scenario.thread
+	);
+	let (status, child) = common::post(
+		&scenario.app,
+		&scenario.token,
+		"/api/authorization/acme/credentials",
+		json!({"subject":"alice","child":true,"expires_in_seconds":300}),
+	)
+	.await;
+	assert_eq!(status, 200);
+	let (status, refusal) = common::post(
+		&scenario.app,
+		child["token"].as_str().unwrap(),
+		&path,
+		json!({}),
+	)
+	.await;
+	assert_eq!(status, 403, "{refusal}");
+	assert_eq!(scenario.card().await["send_holds"][0]["id"], id);
+	for _ in 0..2 {
+		let (status, body) = common::post(&scenario.app, &scenario.token, &path, json!({})).await;
+		assert_eq!(status, 200, "{body}");
+		assert_eq!(body["lifted"], true);
+	}
+	assert!(scenario.card().await["send_holds"].is_null());
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn send_hold_refusal_does_not_publish_a_person_participants_message(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut team = star_team(&["b"], "Review the report.");
+	team["participants"][1] = json!({"id":"b","person":"requester","why":"Review progress"});
+	team["threads"][0]["ask"] = json!([]);
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the report."})),
+			call("topology_apply", json!({"document":team.to_string()})),
+			call("work_handoff", json!({"instruction":"Check the report."})),
+			ask_user("Standing by."),
+		],
+	)
+	.await;
+	let card = tick_until(&scenario, |card| card["thread_ids"]["link-ab"].is_string()).await;
+	let room = card["thread_ids"]["link-ab"].as_str().unwrap();
+	let path = format!("/api/threads/{room}/channel-messages");
+	for turn in 1..=4 {
+		let (status, body) = common::post(
+			&scenario.app,
+			&scenario.token,
+			&path,
+			json!({
+				"idempotency_key": Uuid::new_v4(), "content":"Checking progress.",
+			}),
+		)
+		.await;
+		if turn < 4 {
+			assert!((200..300).contains(&status), "{status}: {body}");
+		} else {
+			assert!((400..500).contains(&status), "{status}: {body}");
+			assert!(body.to_string().contains("send_held"), "{body}");
+		}
+	}
+	let (status, history) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{room}/message-history"),
+	)
+	.await;
+	assert_eq!(status, 200, "{history}");
+	assert_eq!(
+		history["messages"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.filter(|item| item["message"]["content"] == "Checking progress.")
+			.count(),
+		3
+	);
+
+	let card = scenario.card().await;
+	assert_eq!(card["send_holds"][0]["participant"], "b", "{card}");
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn an_unbounded_back_pass_reports_the_ceiling_and_takes_the_break_path(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut team = doc(
+		&["a", "b", "c"],
+		json!([
+			thread(
+				"draft-review",
+				&["a", "b"],
+				json!([]),
+				json!([["a", "b"], ["b", "a"]])
+			),
+			thread("review-finish", &["b", "c"], json!([]), json!([["b", "c"]])),
+		]),
+		&["a"],
+		&["c"],
+	);
+	team["threads"][0]["back"] = json!([{"pair":["b","a"]}]);
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Review the report."})),
+			call("topology_apply", json!({"document":team.to_string()})),
+			call("work_handoff", json!({"instruction":"Review the report."})),
+			ask_user("The loop reached its limit. Should we revise the workflow?"),
+		],
+	)
+	.await;
+	set_round_ceiling(&scenario).await;
+
+	script_participants(
+		&scenario,
+		vec![
+			(
+				"a",
+				vec![
+					call("pass", json!({"content":"First draft."})),
+					call("pass", json!({"content":"Final draft."})),
+				],
+			),
+			(
+				"b",
+				vec![
+					call("pass", json!({"content":"Missing decision."})),
+					call(
+						"pass",
+						json!({"loop":"continue","content":"Revise the report."}),
+					),
+					call(
+						"pass",
+						json!({"loop":"continue","content":"Exhausted retry."}),
+					),
+					call("pass", json!({"content":"Forward after the limit."})),
+				],
+			),
+			(
+				"c",
+				vec![call("work_return", json!({"content":"Reviewed."}))],
+			),
+		],
+		vec![],
+	);
+
+	let linker = |card: &Value| {
+		card["thread_ids"]["draft-review"]
+			.as_str()
+			.map(str::to_owned)
+	};
+	let card = tick_until(&scenario, |card| {
+		linker(card).is_some()
+			&& scenario.requests.lock().unwrap().iter().any(|request| {
+				let messages = request["messages"].to_string();
+				messages.contains("Your Participant id is c.")
+					&& messages.contains("Forward after the limit.")
+			})
+	})
+	.await;
+	assert!(requests_mentioning(&scenario, "This participant closes a loop.") > 0);
+	assert!(requests_mentioning(&scenario, "rounds are used up") > 0);
+	let stop = "stopped at the Tenant round limit (1)";
+	assert!(requests_mentioning(&scenario, stop) > 0);
+	let link = linker(&card).unwrap();
+	let (status, history) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{link}/message-history"),
+	)
+	.await;
+	assert_eq!(status, 200, "{history}");
+	assert!(history.to_string().contains(stop), "{history}");
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn breaking_at_an_exit_point_returns_work_to_the_conductor(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut team = doc(
+		&["a", "b"],
+		json!([thread(
+			"draft-review",
+			&["a", "b"],
+			json!([]),
+			json!([["a", "b"], ["b", "a"]]),
+		)]),
+		&["a"],
+		&["b"],
+	);
+	team["threads"][0]["back"] = json!([{"pair":["b","a"],"rounds":1,"control":"break_continue"}]);
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Review the report."})),
+			call("topology_apply", json!({"document":team.to_string()})),
+			call("work_handoff", json!({"instruction":"Review the report."})),
+			ask_user("The report is ready. Should we publish it?"),
+		],
+	)
+	.await;
+	script_participants(
+		&scenario,
+		vec![
+			("a", vec![call("pass", json!({"content":"Draft report."}))]),
+			(
+				"b",
+				vec![call(
+					"pass",
+					json!({"loop":"break","content":"Report reviewed and ready."}),
+				)],
+			),
+		],
+		vec![],
+	);
+	tick_until(&scenario, |_| {
+		scenario.requests.lock().unwrap().iter().any(|request| {
+			request["tools"].to_string().contains("goal_propose")
+				&& request["messages"]
+					.to_string()
+					.contains("Report reviewed and ready.")
+		})
+	})
+	.await;
+}
+
+fn guide_finish_queue() -> Value {
+	guide_teams()
+		.into_iter()
+		.find(|team| {
+			team["load_balancing"]
+				.as_array()
+				.is_some_and(|queues| queues.iter().any(|q| q["members"] == json!(["finish"])))
+		})
+		.expect("guide example with a queued finish seat")
+}
+
+fn guide_teams() -> Vec<Value> {
+	include_str!(concat!(
+		env!("CARGO_MANIFEST_DIR"),
+		"/../crates/aidash-application/src/registry/system/conducting-guide-0.1.10.txt"
+	))
+	.split("```json\n")
+	.skip(1)
+	.map(|block| {
+		serde_json::from_str(
+			&block
+				.split_once("\n```")
+				.unwrap()
+				.0
+				.replace("approved-model@1.0.0", "model@1.0.0"),
+		)
+		.unwrap()
+	})
+	.collect()
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn guide_examples_pass_live_model_checks(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let teams = guide_teams();
+	let count = teams.len();
+	assert_eq!(count, 5);
+	let mut script = vec![call("goal_propose", json!({"goal":"Check example teams."}))];
+	for team in teams {
+		script.push(call("topology_check", json!({"document":team.to_string()})));
+	}
+	script.push(ask_user("Which team should run?"));
+	let scenario = Scenario::open(&fixture, false, script).await;
+	scenario.until(RunPhase::Waiting).await;
+	for index in 1..=count {
+		let result = result_of(&scenario, index);
+		assert!(
+			result.contains("violations") && violations(&result).is_empty(),
+			"{result}"
+		);
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn nested_legacy_teams_report_the_rewrite_in_both_plan_tools(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut team = document();
+	team["shape"] = json!({"one":"worker"});
+	let task = json!({"id":"review","deliverable":"Review","completion_criteria":"Checked","topology":team});
+	let draft = json!({"tasks":[task]});
+	let change = json!({"revision":0,"operations":[{"operation":"append","task":task}]});
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Review the draft."})),
+			call(
+				"topology_check",
+				json!({"task_plan":true,"document":draft.to_string()}),
+			),
+			call("task_plan_apply", json!({"document":change.to_string()})),
+			ask_user("Rewrite this plan?"),
+		],
+	)
+	.await;
+	scenario.until(RunPhase::Waiting).await;
+	for (index, path) in [
+		(1, "/tasks/0/topology/shape"),
+		(2, "/operations/0/task/topology/shape"),
+	] {
+		let result = result_of(&scenario, index);
+		assert!(
+			violations(&result).iter().any(|v| v["path"] == path
+				&& v["code"] == "shape_removed"
+				&& v["message"]
+					.as_str()
+					.unwrap()
+					.contains("load_balancing[].members")),
+			"{result}"
+		);
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn guide_break_dispatches_a_queue_item_then_collect_returns_to_the_conductor(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let team = guide_finish_queue();
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Review the draft."})),
+			call("topology_apply", json!({"document":team.to_string()})),
+			call("work_handoff", json!({"instruction":"Draft the report."})),
+			say(r#"{"verdict":"met","reason":"The draft was checked."}"#),
+			ask_user("Publish this report?"),
+		],
+	)
+	.await;
+	script_participants(
+		&scenario,
+		vec![
+			(
+				"draft",
+				vec![call("pass", json!({"content":"First draft."}))],
+			),
+			(
+				"review",
+				vec![call(
+					"pass",
+					json!({"loop":"break","content":"Check the final draft."}),
+				)],
+			),
+			(
+				"collect",
+				vec![call(
+					"work_return",
+					json!({"content":"Collected the checks."}),
+				)],
+			),
+		],
+		vec![say("The draft was checked.")],
+	);
+	let card = tick_until(&scenario, |_| {
+		scenario.requests.lock().unwrap().iter().any(|request| {
+			request["tools"].to_string().contains("goal_propose")
+				&& request["messages"]
+					.to_string()
+					.contains("Collected the checks.")
+		})
+	})
+	.await;
+	assert_eq!(card["work_queues"][0]["completed"], 1, "{card}");
+	let requests = scenario.requests.lock().unwrap();
+	for (seat, text) in [
+		("Participant ID: finish", "Check the final draft."),
+		("Your Participant id is collect.", "wave"),
+	] {
+		assert!(
+			requests.iter().any(|request| {
+				let messages = request["messages"].to_string();
+				messages.contains(seat) && messages.contains(text)
+			}),
+			"{seat} did not receive {text}"
+		);
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn adding_a_pass_without_writer_rights_cannot_publish_to_the_read_only_link(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut team = doc(
+		&["a", "b"],
+		json!([
+			thread("allowed", &["a", "b"], json!([]), json!([["a", "b"]])),
+			thread("restricted", &["a", "b"], json!([]), json!([]))
+		]),
+		&["a"],
+		&["b"],
+	);
+	team["threads"][1]["writers"] = json!(["b"]);
+	let mut revised = team.clone();
+	revised["threads"][1]["why"] = json!("Also publish the draft here.");
+	revised["threads"][1]["pass"] = json!([["a", "b"]]);
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Review the report."})),
+			call("topology_apply", json!({"document":team.to_string()})),
+			call("work_handoff", json!({"instruction":"Review the report."})),
+			call(
+				"topology_request",
+				json!({"reason":"Send a copy to the restricted Thread."}),
+			),
+			call(
+				"work_handoff",
+				json!({"instruction":"Proceed with the permitted review."}),
+			),
+			call("pass", json!({"content":"Confidential draft."})),
+			call("work_return", json!({"content":"Draft checked."})),
+			ask_user("Publish the report?"),
+		],
+	)
+	.await;
+	// Use the Participant's actual request, so the unchanged writers would
+	// otherwise allow the revised document without another approval.
+	let mut change = Some(revised.to_string());
+	scenario.respond_with(move |request| {
+		if !request["tools"].to_string().contains("goal_propose") {
+			return None;
+		}
+		let text = request["messages"].to_string();
+		let id = text.split("Topology Request ").find_map(|tail| {
+			tail.split_once(" from a: Send a copy")?
+				.0
+				.parse::<Uuid>()
+				.ok()
+		})?;
+		Some(call(
+			"topology_apply",
+			json!({"document":change.take()?,"revision":1,"request":id}),
+		))
+	});
+	let card = tick_until(&scenario, |_| {
+		requests_mentioning(&scenario, "Draft checked.") > 0
+	})
+	.await;
+	assert_eq!(card["topology"]["revision"], 1);
+	assert!(requests_mentioning(&scenario, "writer_required") > 0);
+	for (name, published) in [("allowed", true), ("restricted", false)] {
+		let link = card["thread_ids"][name].as_str().unwrap();
+		let (status, history) = common::get(
+			&scenario.app,
+			&scenario.token,
+			&format!("/api/threads/{link}/message-history"),
+		)
+		.await;
+		assert_eq!(status, 200, "{history}");
+		assert_eq!(
+			history.to_string().contains("Confidential draft."),
+			published,
+			"{history}"
+		);
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn source_queue_keeps_the_selected_entry_for_the_next_batch(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut team = doc(
+		&["a", "b", "x", "end", "helper"],
+		json!([
+			thread(
+				"out",
+				&["b", "x"],
+				json!([]),
+				json!([["b", "x"], ["x", "b"]])
+			),
+			thread("in", &["x", "a"], json!([]), json!([["x", "a"]])),
+			thread("result", &["a", "end"], json!([]), json!([["a", "end"]])),
+			thread(
+				"question",
+				&["a", "helper"],
+				json!([["a", "helper"]]),
+				json!([])
+			),
+		]),
+		&["b"],
+		&["end"],
+	);
+	team["participants"][1]["agent"] = json!("selected@1.0.0");
+	team["threads"][0]["back"] = json!([{"pair":["x","b"],"rounds":1}]);
+	team["load_balancing"] = json!([{
+		"queue":"checks","members":["a","b"],"why":"Check separate chapters.",
+		"completion_criteria":"Check the citations.",
+		"source":{"items":[{"item_id":"one","instruction":"Check chapter one."},{"item_id":"two","instruction":"Check chapter two."}]}
+	}]);
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check both chapters."})),
+			call("topology_apply", json!({"document":team.to_string()})),
+			call(
+				"work_handoff",
+				json!({"instruction":"Check the citations."}),
+			),
+			say("First checked."),
+			say(r#"{"verdict":"met","reason":"First checked."}"#),
+			say("Second checked."),
+			say(r#"{"verdict":"met","reason":"Second checked."}"#),
+			ask_user("Both chapters checked. Publish?"),
+		],
+	)
+	.await;
+	register_agents(&scenario, &[("selected", json!({}))]).await;
+	tick_until(&scenario, |card| card["topology"]["revision"] == 1).await;
+	let (status, result) = common::request(
+		&scenario.app,
+		&scenario.token,
+		"PUT",
+		&format!("/api/threads/{}/queues/checks/limit", scenario.thread),
+		json!({"expected_revision":0,"max_concurrency":1,"why_limit":"Process chapters in order."}),
+	)
+	.await;
+	assert_eq!(status, 200, "{result}");
+	scenario.advance_until(|r| r.recovery.team_wait).await;
+	assert_eq!(scenario.card().await["work_queues"][0]["pending"], 1);
+	let card = tick_until(&scenario, |c| c["work_queues"][0]["completed"] == 2).await;
+	let runs = scenario.runtime.store.runs(&TEST_FIXTURE).await.unwrap();
+	for item in card["work_queues"][0]["items"].as_array().unwrap() {
+		let host: Uuid = serde_json::from_value(item["child_task_id"].clone()).unwrap();
+		assert!(!runs.iter().any(|run| run.task_id == host));
+		let participant = &item["participants"][0];
+		assert_eq!(participant["id"], "b");
+		let task: Uuid = serde_json::from_value(participant["task_id"].clone()).unwrap();
+		assert_eq!(
+			runs.iter().find(|r| r.task_id == task).unwrap().agent_id,
+			"selected"
+		);
+	}
+	for id in ["one", "two"] {
+		let requests = scenario.requests.lock().unwrap();
+		let request = requests
+			.iter()
+			.find(|req| {
+				req["messages"]
+					.to_string()
+					.contains(&format!("Item ID: {id}"))
+					&& req["tools"].as_array().is_some_and(|t| !t.is_empty())
+			})
+			.expect("item reached the selected worker");
+		assert!(
+			request["messages"]
+				.to_string()
+				.contains("Participant ID: b")
+		);
+		let tools = request["tools"].as_array().unwrap();
+		assert!(
+			!tools.iter().any(|tool| tool["function"]["name"] == "ask"),
+			"Only a may ask the helper"
+		);
+	}
+}
+
+#[rstest::rstest]
+#[case::reader(false)]
+#[case::downstream_exit(true)]
+#[tokio::test]
+async fn an_ask_reply_from_a_non_writer_is_relayed_by_the_host(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+	#[case] downstream: bool,
+) {
+	let mut origin = thread(
+		"question",
+		&["lead", "reader"],
+		json!([["lead", "reader"]]),
+		json!([]),
+	);
+	origin["writers"] = json!(["lead"]);
+	let mut scripts = vec![(
+		"lead",
+		vec![
+			call(
+				"ask",
+				json!({"thread":"question","to":"reader","content":"Check the amount."}),
+			),
+			call("work_return", json!({"content":"Amount confirmed."})),
+		],
+	)];
+	let answer = "The amount is 120 yen.";
+	let (team, sender) = if downstream {
+		let mut review = thread(
+			"review",
+			&["reader", "expert"],
+			json!([]),
+			json!([["reader", "expert"], ["expert", "reader"]]),
+		);
+		review["back"] =
+			json!([{"pair":["expert","reader"],"rounds":1,"control":"break_continue"}]);
+		scripts.push((
+			"reader",
+			vec![call("pass", json!({"content":"Check the invoice."}))],
+		));
+		scripts.push((
+			"expert",
+			vec![call("pass", json!({"loop":"break","content":answer}))],
+		));
+		(
+			doc(
+				&["lead", "reader", "expert"],
+				json!([origin, review]),
+				&["lead"],
+				&["lead", "expert"],
+			),
+			"expert",
+		)
+	} else {
+		scripts.push((
+			"reader",
+			vec![call("work_return", json!({"content":answer}))],
+		));
+		(
+			doc(&["lead", "reader"], json!([origin]), &["lead"], &["lead"]),
+			"reader",
+		)
+	};
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the invoice."})),
+			call("topology_apply", json!({"document":team.to_string()})),
+			call("work_handoff", json!({"instruction":"Confirm the amount."})),
+			ask_user("Approve the invoice?"),
+		],
+	)
+	.await;
+	script_participants(&scenario, scripts, vec![]);
+	let card = tick_until(&scenario, |_| {
+		scenario.requests.lock().unwrap().iter().any(|request| {
+			let messages = request["messages"].to_string();
+			messages.contains("Your Participant id is lead.") && messages.contains(answer)
+		})
+	})
+	.await;
+	let link = card["thread_ids"]["question"].as_str().unwrap();
+	let (status, history) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{link}/message-history"),
+	)
+	.await;
+	assert_eq!(status, 200, "{history}");
+	let replies: Vec<_> = history["messages"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|item| &item["message"])
+		.filter(|message| message["content"].as_str().unwrap().contains(answer))
+		.collect();
+	assert_eq!(replies.len(), 1, "{history}");
+	assert_eq!(replies[0]["sender"], "system");
+	assert!(replies[0]["run_id"].is_null());
+	let provenance = replies[0]["content"].as_str().unwrap();
+	assert!(
+		provenance.contains(sender) && provenance.contains("Run"),
+		"{provenance}"
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn legacy_plan_proposals_are_refused_before_review_or_wait(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut task = json!({"id":"check","deliverable":"Report","completion_criteria":"Checked","topology":document()});
+	let plan = json!({"revision":0,"operations":[{"operation":"append","task":task}]});
+	task["id"] = json!("legacy");
+	task["topology"]["shape"] = json!({"one":"worker"});
+	let change = json!({"revision":1,"operations":[{"operation":"append","task":task}]});
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the report."})),
+			call("task_plan_apply", json!({"document":plan.to_string()})),
+			ask_user("Review the plan?"),
+		],
+	)
+	.await;
+	let participant = vec![
+		call(
+			"topology_request",
+			json!({"task_plan":change,"reason":"Add an independent review."}),
+		),
+		call("work_return", json!({"content":"Checked."})),
+	];
+	script_participants(&scenario, vec![], participant);
+	let card = tick_until(&scenario, |_| {
+		requests_mentioning(&scenario, "shape_removed") > 0
+	})
+	.await;
+	let is_shape = |v: &Value| {
+		v["code"] == "shape_removed" && v["path"] == "/operations/0/task/topology/shape"
+	};
+	assert!(scenario.requests.lock().unwrap().iter().any(|request| {
+		request["tools"].to_string().contains("work_return")
+			&& request["messages"].as_array().unwrap().iter().any(|m| {
+				m["role"] == "tool"
+					&& violations(m["content"].as_str().unwrap_or(""))
+						.iter()
+						.any(is_shape)
+			})
+	}));
+	assert_eq!(card["task_plan"]["proposals"], json!([]));
+	let (status, posted) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{}/topology/requests", scenario.thread),
+		json!({"expected_revision":1,"task_plan":true,"document":change,"changes":[],
+            "reason":"Check once more.","summary":"Extra check."}),
+	)
+	.await;
+	assert_eq!(status, 200, "{posted}");
+	let review = &posted["plan_review"];
+	assert_eq!(review["status"], "refused", "{posted}");
+	assert!(is_shape(&review["violations"][0]), "{posted}");
+	assert_eq!(scenario.card().await["task_plan"]["proposals"], json!([]));
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_queued_reviewer_that_could_not_choose_fails_without_passing(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut team = guide_finish_queue();
+	team["load_balancing"][0]["members"] = json!(["review", "finish"]);
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Review the draft."})),
+			call("topology_apply", json!({"document":team.to_string()})),
+			call("work_handoff", json!({"instruction":"Draft the report."})),
+			ask_user("Can you provide the missing source?"),
+		],
+	)
+	.await;
+	let reason = "The review source is missing.";
+	script_participants(
+		&scenario,
+		vec![(
+			"draft",
+			vec![call("pass", json!({"content":"First draft."}))],
+		)],
+		vec![
+			call(
+				"task_outcome",
+				json!({"outcome":"could_not","reason":reason}),
+			),
+			say("I could not review the draft."),
+		],
+	);
+	let card = tick_until(&scenario, |card| card["work_queues"][0]["failed"] == 1).await;
+	let queue = &card["work_queues"][0];
+	assert_eq!(queue["running"], 0, "{queue}");
+	assert_eq!(queue["pending"], 0, "{queue}");
+	assert_eq!(queue["total"], 1, "no follow-up item: {queue}");
+	let item = &queue["items"][0];
+	assert_eq!(item["status"], "failed");
+	assert_eq!(item["error"], reason);
+	let id = serde_json::from_value(item["child_task_id"].clone()).unwrap();
+	let store = &scenario.runtime.store;
+	let task = store.task(&TEST_FIXTURE, id).await.unwrap();
+	assert_eq!(task.status, aidash_domain::TaskStatus::Failed);
+	// The host owns the failed Item Task. Its child made the declaration.
+	let reviewer = item["participants"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|participant| participant["id"] == "review")
+		.expect("the Reviewer ran");
+	let reviewer_id = serde_json::from_value(reviewer["task_id"].clone()).unwrap();
+	let child = store.task(&TEST_FIXTURE, reviewer_id).await.unwrap();
+	assert_eq!(child.parent_id, Some(task.id));
+	assert_eq!(child.status, aidash_domain::TaskStatus::Failed);
+	assert_eq!(
+		child.outcome,
+		Some(aidash_domain::goal::TaskOutcome::CouldNot)
+	);
+	let inputs = store.run_inputs(&TEST_FIXTURE, scenario.run).await.unwrap();
+	assert_eq!(
+		inputs
+			.iter()
+			.filter(|input| input.content.contains(reason))
+			.count(),
+		1
+	);
+	for (link, expected) in [("draft-review", 1), ("review-finish", 0)] {
+		let thread = card["thread_ids"][link].as_str().unwrap();
+		let (status, history) = common::get(
+			&scenario.app,
+			&scenario.token,
+			&format!("/api/threads/{thread}/message-history"),
+		)
+		.await;
+		assert_eq!(status, 200, "{history}");
+		assert_eq!(
+			history["messages"].as_array().unwrap().len(),
+			expected,
+			"{history}"
+		);
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn the_breaker_releases_the_sixth_review_without_starting_its_task(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	// One Pass to several entries now starts one item. Six independent
+	// drafts must each submit their own Pass to exercise the breaker.
+	let leads = ["lead-a", "lead-b", "lead-c", "lead-d", "lead-e", "lead-f"];
+	let reviewers = ["a", "b", "c", "d", "e", "f"];
+	let mut links = Vec::new();
+	for (lead, reviewer) in leads.into_iter().zip(reviewers) {
+		for (from, to) in [(lead, reviewer), (reviewer, "collect")] {
+			links.push(thread(
+				&format!("{from}-{to}"),
+				&[from, to],
+				json!([]),
+				json!([[from, to]]),
+			));
+		}
+	}
+	let mut team = doc(
+		&[leads.as_slice(), reviewers.as_slice(), &["collect"]].concat(),
+		json!(links),
+		&leads,
+		&["collect"],
+	);
+	team["load_balancing"] = json!([{
+		"queue":"reviews","members":reviewers,"why":"Review the draft independently.",
+		"completion_criteria":"Check the draft against the source."
+	}]);
+	let plan = json!({"revision":0,"operations":[{"operation":"append","task":{
+		"id":"review","deliverable":"Review the draft.","completion_criteria":"Check all sources.",
+		"topology":team,"dependencies":[]
+	}}]});
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Review the draft."})),
+			call("task_plan_apply", json!({"document":plan.to_string()})),
+			ask_user("Can you provide the missing source?"),
+		],
+	)
+	.await;
+	let reason = "The review source is missing.";
+	let failures = (0..5).flat_map(|_| {
+		[
+			call(
+				"task_outcome",
+				json!({"outcome":"could_not","reason":reason}),
+			),
+			say("I could not review the draft."),
+		]
+	});
+	script_participants(
+		&scenario,
+		leads
+			.into_iter()
+			.map(|lead| {
+				(
+					lead,
+					vec![call(
+						"pass",
+						json!({"content": format!("Draft from {lead}.")}),
+					)],
+				)
+			})
+			.collect(),
+		failures.collect(),
+	);
+	let root = tick_until(&scenario, |c| c["task_plan"]["cards"]["review"].is_string()).await;
+	let card_id = root["task_plan"]["cards"]["review"].as_str().unwrap();
+	let (status, result) = common::request(
+		&scenario.app,
+		&scenario.token,
+		"PUT",
+		&format!("/api/threads/{card_id}/queues/reviews/limit"),
+		json!({"expected_revision":0,"max_concurrency":1,"why_limit":"Share one source reader."}),
+	)
+	.await;
+	assert_eq!(status, 200, "{result}");
+	let root = tick_until(&scenario, |c| {
+		c["task_plan"]["activity"][0]["queue"]["done"] == 6
+	})
+	.await;
+	let (status, card) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{card_id}/topology"),
+	)
+	.await;
+	assert_eq!(status, 200, "{card}");
+	let queue = &card["work_queues"][0];
+	assert_eq!(queue["max_concurrency"], 1);
+	assert_eq!(queue["circuit_broken"], true);
+	assert_eq!(queue["total"], 6);
+	assert_eq!(queue["failed"], 5);
+	assert_eq!(queue["cancelled"], 1);
+	assert_eq!(queue["pending"], 0);
+	assert_eq!(queue["running"], 0);
+	let items = queue["items"].as_array().unwrap();
+	let waves: std::collections::BTreeSet<_> = items
+		.iter()
+		.map(|item| item["wave"].as_str().unwrap())
+		.collect();
+	assert_eq!(waves.len(), 6);
+	for item in items {
+		if item["status"] == "cancelled" {
+			assert!(item["child_task_id"].is_null(), "{item}");
+		} else {
+			assert_eq!(item["status"], "failed", "{item}");
+			assert!(item["child_task_id"].is_string(), "{item}");
+			assert_eq!(item["error"], reason);
+		}
+	}
+	for reviewer in reviewers {
+		let thread = card["thread_ids"][format!("{reviewer}-collect")]
+			.as_str()
+			.unwrap();
+		let (status, history) = common::get(
+			&scenario.app,
+			&scenario.token,
+			&format!("/api/threads/{thread}/message-history"),
+		)
+		.await;
+		assert_eq!(status, 200, "{history}");
+		assert_eq!(history["messages"], json!([]), "{history}");
+	}
+	// A settled queue alone cannot finish a Task while a reviewer still holds work.
+	assert_eq!(
+		root["task_plan"]["plan"]["entries"]["review"]["execution"], "finished",
+		"{root}"
+	);
+}
+
+#[rstest::rstest]
+#[case::early_break(false)]
+#[case::continue_then_exhausted(true)]
+#[tokio::test]
+async fn a_queued_reviewer_must_choose_before_the_wave_routes(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+	#[case] again: bool,
+) {
+	let mut team = guide_finish_queue();
+	team["load_balancing"][0]["members"] = json!(["review", "finish"]);
+	let verdict = say(r#"{"verdict":"met","reason":"The draft was checked."}"#);
+	let script = vec![
+		call("goal_propose", json!({"goal":"Review the draft."})),
+		call("topology_apply", json!({"document":team.to_string()})),
+		call("work_handoff", json!({"instruction":"Draft the report."})),
+		ask_user("Publish this report?"),
+	];
+	let scenario = Scenario::open(&fixture, false, script).await;
+	set_round_ceiling(&scenario).await;
+	let mut children = vec![
+		call("pass", json!({"content":"Missing decision."})),
+		say("The draft is ready without a decision."),
+	];
+	if again {
+		children.extend([
+			call(
+				"pass",
+				json!({"loop":"continue","content":"Revise the draft."}),
+			),
+			call(
+				"pass",
+				json!({"loop":"continue","content":"Exhausted retry."}),
+			),
+		]);
+	}
+	children.extend([
+		call(
+			"pass",
+			json!({"loop":"break","content":"Finish the review."}),
+		),
+		say("Final checks done."),
+	]);
+	// The ceiling notification can wake the Conductor before or after the
+	// next verdict. Match the judge separately from the Conductor script.
+	let mut children = VecDeque::from(children);
+	let mut drafts = VecDeque::from([
+		call("pass", json!({"content":"First draft."})),
+		call("pass", json!({"content":"Final draft."})),
+	]);
+	scenario.respond_with(move |request| {
+		let messages = request["messages"].to_string();
+		if messages.contains("You judge whether a task") {
+			return Some(verdict.clone());
+		}
+		if request["tools"].to_string().contains("goal_propose") {
+			return None;
+		}
+		if messages.contains("Your Participant id is draft.") {
+			return drafts.pop_front();
+		}
+		if messages.contains("Your Participant id is collect.") {
+			return Some(call("work_return", json!({"content":"Collected."})));
+		}
+		children.pop_front()
+	});
+	let card = tick_until(&scenario, |_| {
+		scenario.requests.lock().unwrap().iter().any(|request| {
+			let messages = request["messages"].to_string();
+			messages.contains("Your Participant id is collect.")
+				&& messages.contains("Final checks done.")
+		})
+	})
+	.await;
+	assert_eq!(
+		card["work_queues"][0]["completed"],
+		// Review and finish are two Participants in one item. Continuing
+		// to the outside drafter starts a second item on its next Pass.
+		if again { 2 } else { 1 },
+		"{card}"
+	);
+	let saw = |seat: &str, body: &str| {
+		scenario.requests.lock().unwrap().iter().any(|request| {
+			let messages = request["messages"].to_string();
+			messages.contains(seat) && messages.contains(body)
+		})
+	};
+	assert!(saw(
+		"Participant ID: review",
+		"This participant closes a loop."
+	));
+	assert!(saw(
+		"Participant ID: review",
+		"Before completing this queue item"
+	));
+	assert!(saw("Participant ID: finish", "Finish the review."));
+	assert_eq!(
+		saw("Your Participant id is draft.", "Revise the draft."),
+		again
+	);
+	assert_eq!(saw("Participant ID: review", "rounds are used up"), again);
+	let link = card["thread_ids"]["draft-review"].as_str().unwrap();
+	let (status, history) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{link}/message-history"),
+	)
+	.await;
+	assert_eq!(status, 200, "{history}");
+	let ceiling = "stopped at the Tenant round limit (1)";
+	assert_eq!(history.to_string().contains(ceiling), again, "{history}");
+	let inputs = scenario
+		.runtime
+		.store
+		.run_inputs(&TEST_FIXTURE, scenario.run)
+		.await
+		.unwrap();
+	assert_eq!(
+		inputs
+			.iter()
+			.filter(|input| input.content.contains(ceiling))
+			.count(),
+		usize::from(again)
+	);
+}
+
+async fn set_round_ceiling(scenario: &Scenario) {
+	let admin = common::BrowserMapping::new(&scenario.runtime, "acme", "alice").await;
+	let endpoint = "/api/tenants/acme/execution-settings";
+	let (status, settings) = admin.send("GET", endpoint, Value::Null).await;
+	assert_eq!(status, 200, "{settings}");
+	let (status, settings) = admin
+		.send(
+			"PUT",
+			endpoint,
+			json!({
+				"lease_recovery_limit":settings["lease_recovery_limit"],
+				"expected_revision":settings["revision"],
+				"topology_max_rounds":1
+			}),
+		)
+		.await;
+	assert_eq!(status, 200, "{settings}");
 }

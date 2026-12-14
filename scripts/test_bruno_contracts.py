@@ -6,11 +6,13 @@ from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
 from io import StringIO
 from pathlib import Path
+import subprocess
 import tempfile
 import tomllib
 import unittest
 from unittest.mock import patch
 from bruno_contracts import inventory
+from workload_fixture import prepare_services, issuer_environment
 
 # The executable script uses a hyphen, so load its public evidence reducer explicitly.
 import importlib.util
@@ -216,6 +218,27 @@ class NativeCatalogProjectionTests(unittest.TestCase):
 
 
 class ContractEvidenceTests(unittest.TestCase):
+    def test_disposable_service_certificates_and_process_issuer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "fixture"
+            prepare_services(root)
+            for role in ("postgres", "nats"):
+                material = root / role
+                self.assertFalse((material / "root.key").exists())
+                pem = (material / "tls.crt").read_bytes()
+                boundary = b"-----END CERTIFICATE-----\n"
+                leaf, issuer = pem.split(boundary, 1)
+                (Path(tmp) / "leaf.pem").write_bytes(leaf + boundary)
+                (Path(tmp) / "issuer.pem").write_bytes(issuer)
+                subprocess.run(["openssl", "verify", "-verify_ip", "127.0.0.1", "-CAfile", root / "ca.pem",
+                                "-untrusted", Path(tmp) / "issuer.pem", Path(tmp) / "leaf.pem"],
+                               capture_output=True, check=True)
+            env = issuer_environment(root, Path(tmp) / "server")
+            descriptor = json.loads(Path(env["AIDASH_WORKLOAD_ISSUER_FILE"]).read_text())
+            self.assertEqual(descriptor["root_key"]["file"], str(root / "root.key"))
+            with self.assertRaises(ValueError):
+                prepare_services(root)
+
     def test_missing_store_scenarios_use_a_storeless_self_hosted_deployment(self):
         example = tomllib.loads((API.ROOT / "server/settings/base.example.toml").read_text())
         self.assertEqual(example["deployment"]["offering"], "self-hosted")

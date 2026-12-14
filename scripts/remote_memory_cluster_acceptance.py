@@ -75,7 +75,7 @@ class RemoteMemory(Cluster):
 
     def db(self, node, key, task=None, run=None):
         null = "00000000-0000-0000-0000-000000000000"
-        result = self.kube("exec", "-i", "postgres-0", "--", "psql", "-U", "aidash", "-d", f"tx_{node}",
+        result = self.kube("exec", "-i", f"tx-{node}-postgres-0", "--", "psql", "-U", "aidash", "-d", f"tx_{node}",
             "-qAt", "-v", "ON_ERROR_STOP=1", "-v", f"task={task or null}", "-v", f"run={run or null}",
             "-f", "-", value=self.queries[key] + ";\n", check=False)
         assert result.returncode == 0, (key, result.stderr)
@@ -337,8 +337,8 @@ class RemoteMemory(Cluster):
         record["during_outage"] = during
         record["killed_worker"] = self.kill(1, "worker")
         record["killed_receiver"] = self.kill(1, "server")
-        self.kube("delete", "pod", "postgres-0", "--grace-period=0", "--force", "--wait=true")
-        self.rollout("postgres", "statefulset")
+        for node in (0, 1):
+            self.kube("delete", "pod", f"tx-{node}-postgres-0", "--grace-period=0", "--force", "--wait=true")
         self.scale(0, "server", 1)
         self.scale(1, "server", 1)
         self.peers_ready()

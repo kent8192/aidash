@@ -1,5 +1,6 @@
 import { test, expect } from "@playwright/test";
 import {
+  deploymentAdministratorToken,
   installBearerDashboard,
   selectDashboardLanguage,
 } from "./auth-fixture";
@@ -7,7 +8,7 @@ import {
 test("deployment dashboard shows replica changes, failures and unavailable observations in both languages", async ({
   page,
 }) => {
-  await installBearerDashboard(page, "acceptance-access-token");
+  await installBearerDashboard(page, deploymentAdministratorToken());
   await page.addInitScript(() => {
     localStorage.setItem("aidash-locale", "en-US");
   });

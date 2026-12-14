@@ -21,6 +21,11 @@ pub trait ExecutionAdmissionSession: ExecutionGrantSession {
 	async fn task_resource(&mut self, task: &Task) -> Result<Resource>;
 	async fn require_live_agent(&mut self, task: Uuid, agent: &EntityRef) -> Result<()>;
 	async fn executable_entry(&mut self, agent: &EntityRef) -> Result<Entry>;
+	/// Resolve an executor selector on the Task's Node before it owns the Task.
+	async fn latest_executor(&mut self, _agent: &EntityRef) -> Result<EntityRef> {
+		Err(crate::Error::Forbidden)
+	}
+
 	/// A pinned Decider's current entry, once the Run's subject may invoke it on
 	/// this Node (`decision.invoke`): its Catalog Approval.
 	async fn active_installation(&mut self, entry: &Entry) -> Result<bool>;

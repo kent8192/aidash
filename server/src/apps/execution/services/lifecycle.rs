@@ -3,19 +3,33 @@ use crate::{Error, Result, federation::Federation};
 use reinhardt::di::{KeyedFactoryOutput, SelfKey};
 use reinhardt::server::{HttpServer, ShutdownCoordinator};
 use reinhardt::{Depends, InjectionContext, injectable};
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, task::JoinHandle};
 
 #[derive(Clone)]
 pub struct ProcessLifecycle {
 	pub coordinator: ShutdownCoordinator,
+	workload_directory: PathBuf,
 }
 
 impl ProcessLifecycle {
 	pub fn register(context: &InjectionContext, coordinator: ShutdownCoordinator) {
+		Self::register_with_workload(
+			context,
+			coordinator,
+			aidash_integrations::workload_certificate::directory(),
+		);
+	}
+
+	pub fn register_with_workload(
+		context: &InjectionContext,
+		coordinator: ShutdownCoordinator,
+		workload_directory: PathBuf,
+	) {
 		// Depends resolves the provider output key, rather than the unwrapped type.
 		context.set_singleton(KeyedFactoryOutput::<SelfKey<Self>, Self>::new(Self {
 			coordinator,
+			workload_directory,
 		}));
 	}
 }
@@ -24,6 +38,7 @@ impl ProcessLifecycle {
 pub async fn provide_lifecycle() -> ProcessLifecycle {
 	ProcessLifecycle {
 		coordinator: ShutdownCoordinator::new(Duration::from_secs(30)),
+		workload_directory: aidash_integrations::workload_certificate::directory(),
 	}
 }
 
@@ -46,7 +61,13 @@ pub async fn provide_health(
 
 impl ProcessHealth {
 	pub async fn ready(&self) -> bool {
-		if self.lifecycle.coordinator.is_shutdown() {
+		let seconds = tokio::fs::read(self.lifecycle.workload_directory.join("tls.crt"))
+			.await
+			.ok()
+			.and_then(|pem| aidash_integrations::workload_certificate::seconds_left(&pem).ok())
+			.unwrap_or(0);
+		metrics::gauge!("aidash_workload_certificate_expires_in_seconds").set(seconds as f64);
+		if seconds <= 0 || self.lifecycle.coordinator.is_shutdown() {
 			return false;
 		}
 		// Probe connection capacity outside any Visibility Epoch.

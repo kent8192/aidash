@@ -1,13 +1,10 @@
 //! Authentication and transaction visibility at the HTTP boundary.
+use super::deployment_administrator_token;
 use super::http_auth::{InboundCall, bearer, browser_deployment_administrator_allowed};
 use crate::apps::identity::models::DashboardRegistrationRequest;
 use crate::{
-	Error, Result,
-	authorization::{Authorization, identity::Actor},
-	config::{PROTOCOL_VERSION, same_secret},
-	dashboard_auth,
-	database::visibility::VisibilityEpoch,
-	federation::Federation,
+	Error, Result, authorization::identity::Actor, config::PROTOCOL_VERSION, dashboard_auth,
+	database::visibility::VisibilityEpoch, federation::Federation,
 };
 use aidash_application::{
 	federation::inbound::{Inbound, Proof},
@@ -73,7 +70,7 @@ impl AccessBoundary {
 	}
 	/// A Tenant route: only a Tenant Subject (browser Mapping or Subject
 	/// Credential) is admitted. A Deployment Administrator, whether a browser
-	/// grant context or the shared `api_token` bearer, is refused with 403
+	/// grant context or a Host Access token, is refused with 403
 	/// before the handler runs, so Tenant content never reaches it (#484, #301).
 	pub fn authenticated() -> Self {
 		Self {
@@ -145,19 +142,34 @@ impl AccessBoundary {
 			| Requirement::DeploymentAdministrator => {}
 		}
 		let token = bearer(&request.headers);
+		let mut binding = runtime.store.pool.clone();
 		let actor = if let Some(caller) = request.extensions.get::<super::configurator::Caller>() {
 			Actor::Subject(caller.identity)
-		} else if token.is_some_and(|token| same_secret(token, &runtime.config.api_token)) {
+		} else if let Some(token) =
+			token.filter(|token| deployment_administrator_token::recognizes(token))
+		{
+			let origin = deployment_administrator_token::origin(runtime, token).await?;
+			// Preserve the former bearer route policy. The browser has its own
+			// write allowlist because it acts in an interactive context.
+			if !matches!(
+				self.requirement,
+				Requirement::Administered | Requirement::DeploymentAdministrator
+			) {
+				return Err(Error::Forbidden);
+			}
+			request.extensions.insert(origin);
 			Actor::DeploymentAdministrator
 		} else if request.headers.contains_key(AUTHORIZATION)
 			&& crate::apps::identity::repositories::desktop::access_token(&request.headers)
 				.is_none()
 		{
-			Authorization {
-				pool: runtime.store.pool.clone(),
-			}
-			.authenticate(token.ok_or(Error::Unauthorized)?)
-			.await?
+			let (actor, owner) = super::credential_cells::authenticate(
+				&runtime.store,
+				token.ok_or(Error::Unauthorized)?,
+			)
+			.await?;
+			binding = owner;
+			actor
 		} else {
 			if runtime.config.dashboard_session().is_none() {
 				return Err(Error::Unauthorized);
@@ -177,7 +189,7 @@ impl AccessBoundary {
 			// Even identity-only endpoints that do not open an Access transaction
 			// are new protected operations. User-issued bearer credentials retain
 			// their original source Mapping and must check the common authority.
-			identity.check_binding(&runtime.store.pool).await?;
+			identity.check_binding(&binding).await?;
 		}
 		if matches!(self.requirement, Requirement::DeploymentAdministrator)
 			&& !matches!(actor, Actor::DeploymentAdministrator)

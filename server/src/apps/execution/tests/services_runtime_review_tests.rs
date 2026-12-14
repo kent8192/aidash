@@ -79,6 +79,7 @@ async fn interruption_store(
 	let tool_clients = aidash_integrations::tools::ToolClients::new().unwrap();
 	let keyless = aidash_application::provider_access::KeylessAccess::default();
 	crate::store::Store {
+		cells: Default::default(),
 		capabilities: crate::capabilities::Runtime::new(Default::default()).unwrap(),
 		pool: pool.clone().into(),
 		restoration_pool: pool.clone().into(),
@@ -89,6 +90,7 @@ async fn interruption_store(
 		deployment: aidash_domain::nodes::DeploymentId::parse("aidash://interruption-poll-test")
 			.unwrap(),
 		offering: Default::default(),
+		standalone_gateway: false,
 		semantic_client: http_client.clone(),
 		provider_clients: crate::semantic::backend::clients().unwrap(),
 		tool_clients: tool_clients.clone(),
@@ -115,6 +117,8 @@ async fn interruption_store(
 		admission: std::sync::Arc::new(aidash_application::usage::AlwaysAdmit),
 		provider_credentials: None,
 		tenant_secrets: None,
+		duty_webhook_secrets: None,
+		managed_webhook_secrets: None,
 		oauth_connections: None,
 		site_signins: None,
 		plan_connections: None,

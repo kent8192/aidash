@@ -20,18 +20,30 @@ use uuid::Uuid;
 // module so it reuses this harness (`super::Scenario`, `super::call`, ...).
 #[path = "conductor_e2e/duty_handoff.rs"]
 mod duty_handoff;
+#[path = "conductor_e2e/playbook_authoring.rs"]
+mod playbook_authoring;
+#[path = "conductor_e2e/playbooks.rs"]
+mod playbooks;
 #[path = "conductor_e2e/scaling.rs"]
 mod scaling;
 #[path = "conductor_e2e/stop_recovery.rs"]
 mod stop_recovery;
 #[path = "conductor_e2e/topology.rs"]
 mod topology;
+#[path = "conductor_e2e/work_queue_external_recovery.rs"]
+mod work_queue_external_recovery;
+#[path = "conductor_e2e/work_queue_items.rs"]
+mod work_queue_items;
 
 enum Start {
 	Design,
 	Configurator,
 	Requester(Value),
 	Conductor(Value),
+	/// A Playbook chosen at start with `playbook_use: adapted`.
+	Adapted(Value),
+	/// A registered Playbook document used as written (`true`) or adapted.
+	Playbook(Value, bool),
 }
 
 struct Scenario {
@@ -52,7 +64,9 @@ struct Scenario {
 /// Chooses a reply from the request body, or `None` to fall back to the script.
 /// Concurrent Work Queue items reach the provider in no fixed order, so a test
 /// that runs several at once matches on the request instead of a FIFO script.
-type Responder = Arc<Mutex<Option<Box<dyn FnMut(&Value) -> Option<Value> + Send>>>>;
+type BeforeReply = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
+type ChosenReply = (Option<Value>, Option<BeforeReply>);
+type Responder = Arc<Mutex<Option<Box<dyn FnMut(&Value) -> ChosenReply + Send>>>>;
 
 /// A scripted provider failure instead of a message: answered with `status`
 /// and, when given, a Retry-After header in seconds.
@@ -91,7 +105,7 @@ fn call(name: &str, args: Value) -> Value {
 
 fn root_tool_result<'a>(run: &'a Run, name: &str) -> Option<&'a Value> {
 	run.context.events().rev().find_map(|event| match event {
-		aidash_domain::context::ContextEvent::Tool { call, result } if call.name == name => {
+		aidash_domain::context::ContextEvent::Tool { call, result, .. } if call.name == name => {
 			Some(result)
 		}
 		_ => None,
@@ -129,7 +143,7 @@ fn script_plan_participant(scenario: &Scenario, content: &'static str, result: O
 
 fn document() -> Value {
 	json!({"participants":[{"id":"worker","agent":"research@1.0.0","why":"standard"}],
-		"shape":{"one":"worker","why":"standard"},"threads":[],"entry_points":["worker"],"exit_points":["worker"],"why_entry_exit":"standard"})
+		"threads":[],"entry_points":["worker"],"exit_points":["worker"],"why_entry_exit":"standard"})
 }
 
 /// A board where every member may write: widening adds a member, which adds a
@@ -150,7 +164,6 @@ fn board_team(members: &[&str], why: &str) -> Value {
 		.collect();
 	json!({
 		"participants": participants,
-		"shape":{"board":{"members":members,"wake":"named"},"why":why},
 		"threads":[{
 			"id":"room","participants":members,"writers":members,"ask":asks,"pass":[],
 			"wake":"named","why":why
@@ -178,9 +191,8 @@ fn star_team(spokes: &[&str], why: &str) -> Value {
 		.collect();
 	json!({
 		"participants": participants,
-		"shape":{"star":{"hub":"a","spokes":spokes},"why":why},
 		"threads":threads,
-		"entry_points":["a"],"exit_points":["a"],"why_entry_exit":"standard"
+		"entry_points":["a"],"exit_points":["a"],"why_entry_exit":why
 	})
 }
 
@@ -191,10 +203,9 @@ fn ring_team(rounds: u64) -> Value {
 			{"id":"a","agent":"research@1.0.0","why":"standard"},
 			{"id":"b","agent":"research@1.0.0","why":"standard"}
 		],
-		"shape":{"ring":{"order":["a","b"],"rounds":rounds},"why":"standard"},
 		"threads":[
 			{"id":"link-ab","participants":["a","b"],"writers":["a","b"],"ask":[],"pass":[["a","b"]],"why":"standard"},
-			{"id":"link-ba","participants":["a","b"],"writers":["a","b"],"ask":[],"pass":[["b","a"]],"why":"standard"}
+			{"id":"link-ba","participants":["a","b"],"writers":["a","b"],"ask":[],"pass":[["b","a"]],"back":[{"pair":["b","a"],"rounds":rounds}],"why":"standard"}
 		],
 		"entry_points":["a"],"exit_points":["a"],"why_entry_exit":"standard"
 	})
@@ -274,14 +285,28 @@ impl Scenario {
 				upstream_fixtures::reply(move |request: reinhardt::Request| {
 					let body: Value = request.json().unwrap();
 					capture.lock().unwrap().push(body.clone());
-					let chosen = chooser
+					let (chosen, before) = chooser
 						.lock()
 						.unwrap()
 						.as_mut()
-						.and_then(|choose| choose(&body));
+						.map(|choose| choose(&body))
+						.unwrap_or_default();
 					let response = chosen.or_else(|| replies.lock().unwrap().pop_front());
 					async move {
+						if let Some(action) = before {
+							action.await;
+						}
 						let Some(message) = response else {
+							let tools: Vec<_> = body["tools"]
+								.as_array()
+								.into_iter()
+								.flatten()
+								.filter_map(|tool| tool["function"]["name"].as_str())
+								.collect();
+							eprintln!(
+								"No scripted reply for tools {tools:?}, response format {}",
+								body["response_format"]["json_schema"]["name"]
+							);
 							return reinhardt::Response::internal_server_error();
 						};
 						provider_reply(message)
@@ -335,26 +360,49 @@ impl Scenario {
 		} else {
 			start["task_model"] = model;
 		}
-		if let Start::Requester(doc) | Start::Conductor(doc) = &topology {
-			let picked = matches!(topology, Start::Requester(_));
+		if let Start::Requester(doc)
+		| Start::Conductor(doc)
+		| Start::Adapted(doc)
+		| Start::Playbook(doc, _) = &topology
+		{
+			let picked = matches!(topology, Start::Requester(_) | Start::Playbook(_, true));
+			let adapted = matches!(topology, Start::Adapted(_) | Start::Playbook(_, false));
 			let reference = json!({"id":"report-team","version":"1.0.0"});
-			let entry = json!({"id":"report-team","version":"1.0.0","kind":"topology","name":{"en":"Review"},
-				"description":{"en":"Check a report"},"config":doc});
+			let playbook = if matches!(topology, Start::Playbook(..)) {
+				doc.clone()
+			} else {
+				let team: aidash_domain::topology::Topology =
+					serde_json::from_value(doc.clone()).unwrap();
+				serde_json::to_value(aidash_domain::playbook::Playbook::from_topology(
+					&team,
+					"Check a report",
+				))
+				.unwrap()
+			};
+			let entry = json!({"id":"report-team","version":"1.0.0","kind":"playbook","name":{"en":"Review"},
+				"description":{"en":"Check a report"},"config":playbook});
 			let (status, registered) = common::post(&app, &token, "/api/registry", entry).await;
 			assert_eq!(status, 200, "{registered}");
-			start["saved_topology"] = reference.clone();
-			let (status, denied) = common::post(&app, &token, "/api/threads", start.clone()).await;
-			assert_eq!(status, 403, "{denied}");
+			if picked || adapted {
+				start["playbooks"] = json!([reference.clone()]);
+				start["playbook_use"] = json!(if picked { "as_written" } else { "adapted" });
+			}
+			if picked {
+				let (status, denied) =
+					common::post(&app, &token, "/api/threads", start.clone()).await;
+				assert_eq!(status, 400, "{denied}");
+				assert!(
+					denied.to_string().contains("is not approved"),
+					"the refusal names the reason: {denied}"
+				);
+			}
 			let (status, approved) = common::post(&app,&token,"/api/authorization/acme/catalog/approvals",
 				json!({"node":node.node,"approvals":[{"entry":reference,"expected_revision":0,"enabled":true}]})).await;
 			assert_eq!(status, 200, "{approved}");
 			let (status, found) =
-				common::get(&app, &token, "/api/registry?kind=topology&query=standard").await;
+				common::get(&app, &token, "/api/registry?kind=playbook&query=report").await;
 			assert_eq!(status, 200, "{found}");
 			assert_eq!(found[0]["id"], "report-team");
-			if !picked {
-				start.as_object_mut().unwrap().remove("saved_topology");
-			}
 		}
 		let (status, opened) = if matches!(topology, Start::Configurator) {
 			let admin = common::BrowserMapping::new(&runtime, "acme", "alice").await;
@@ -411,9 +459,21 @@ impl Scenario {
 	}
 
 	/// Let `choose` answer provider requests ahead of the script.
-	fn respond_with(&self, choose: impl FnMut(&Value) -> Option<Value> + Send + 'static) {
-		*self.responder.lock().unwrap() = Some(Box::new(choose));
+	fn respond_with(&self, mut choose: impl FnMut(&Value) -> Option<Value> + Send + 'static) {
+		*self.responder.lock().unwrap() = Some(Box::new(move |body| (choose(body), None)));
 	}
+
+	/// Execute a fixture change after selection and before the HTTP response.
+	/// Awaiting it outside the router lock keeps the provider's I/O driver free.
+	fn before_reply(&self, mut action: impl FnMut(&Value) -> Option<BeforeReply> + Send + 'static) {
+		let mut guard = self.responder.lock().unwrap();
+		let mut choose = guard.take().expect("install the scripted router first");
+		*guard = Some(Box::new(move |body| {
+			let (reply, _) = choose(body);
+			(reply, action(body))
+		}));
+	}
+
 	async fn card(&self) -> Value {
 		let (status, card) = common::get(
 			&self.app,
@@ -456,7 +516,7 @@ impl Scenario {
 			.await
 			.unwrap();
 		let last_tool = run.context.events().rev().find_map(|event| match event {
-			aidash_domain::context::ContextEvent::Tool { call, result } => {
+			aidash_domain::context::ContextEvent::Tool { call, result, .. } => {
 				Some((&call.name, result))
 			}
 			_ => None,
@@ -527,6 +587,53 @@ impl Scenario {
 			.await
 			.unwrap();
 	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn rolling_update_pins_the_local_conducting_guide_for_a_new_run(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use aidash_application::registry::system::conductor;
+	use aidash_domain::registry::rules::digest;
+
+	let scenario = Scenario::open(&fixture, false, vec![]).await;
+	let store = &scenario.runtime.store;
+	let [guide, _] = conductor::definitions(store.deployment.as_str()).unwrap();
+	let mut other = guide.clone();
+	other.config["instructions"] = json!("Guide from another Pod");
+	common::store_other_build_declaration(store, &other).await;
+
+	let (status, opened) = common::post(
+		&scenario.app,
+		&scenario.token,
+		"/api/threads",
+		json!({
+			"request":"Check the updated report.",
+			"node":aidash_domain::nodes::NodeName::derived("acme"),
+			"task_model":{"model":{"id":"model","version":"1.0.0"}}
+		}),
+	)
+	.await;
+	assert_eq!(status, 200, "{opened}");
+	let thread: Uuid = serde_json::from_value(opened["id"].clone()).unwrap();
+	let run = store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| run.thread_id == thread)
+		.unwrap();
+	let snapshot = run.context.binding_snapshot.unwrap();
+	let pinned = snapshot
+		.definitions
+		.iter()
+		.find(|entry| entry.identity.id == conductor::GUIDE)
+		.unwrap();
+	assert_eq!(pinned.definition, guide);
+	assert_eq!(pinned.digest, digest(&json!(guide)));
 }
 
 #[rstest::rstest]
@@ -629,21 +736,40 @@ async fn words_only_closes_without_team_and_reopening_uses_the_same_run(
 	assert!(scenario.card().await["conductor"]["goal"]["goal"].is_null());
 }
 
+async fn load_agent_discovery(scenario: &Scenario) {
+	scenario
+		.responses
+		.lock()
+		.unwrap()
+		.push_back(call("capability_search", json!({"query":"agent_discover"})));
+	let run = scenario
+		.advance_until(|run| root_tool_result(run, "capability_search").is_some())
+		.await;
+	let search = root_tool_result(&run, "capability_search").unwrap();
+	let discovery_tool = search["results"]
+		.as_array()
+		.and_then(|results| {
+			results
+				.iter()
+				.find(|item| item["alias"] == "agent_discover")
+		})
+		.unwrap_or_else(|| panic!("Agent discovery missing from {search}"));
+	scenario.responses.lock().unwrap().push_back(call(
+		"capability_load",
+		json!({"alias":discovery_tool["alias"],"digest":discovery_tool["digest"]}),
+	));
+}
+
 #[rstest::rstest]
 #[tokio::test]
-async fn conductor_discovery_stays_local_until_it_names_a_node(
+async fn conductor_discovery_searches_siblings_without_blocking_work(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
 	use aidash_domain::run_input::TEAM_NOTICE_PREFIX;
 
-	let scenario = Scenario::open(
-		&fixture,
-		false,
-		vec![call("capability_search", json!({"query":"agent_discover"}))],
-	)
-	.await;
+	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
 	let admin = common::BrowserMapping::new(&scenario.runtime, "acme", "alice").await;
 	let (status, sibling) = admin
 		.send(
@@ -671,6 +797,24 @@ async fn conductor_discovery_stays_local_until_it_names_a_node(
 	)
 	.await
 	.unwrap();
+	let (status, registered) = common::post(
+		&scenario.app,
+		&scenario.token,
+		"/api/registry",
+		json!({
+			"id":"sibling-specialist","version":"1.0.0","kind":"agent",
+			"name":{"en":"Sibling specialist"},"description":{"en":"Sibling discovery fixture"},
+			"capabilities":["sibling-specialty"],"config":{"instructions":"Inspect the report."}
+		}),
+	)
+	.await;
+	assert_eq!(status, 200, "{registered}");
+	let (status, approved) = common::post(
+		&scenario.app, &scenario.token, "/api/authorization/acme/catalog/approvals",
+		json!({"node":sibling_name,"approvals":[{"entry":{"id":"sibling-specialist","version":"1.0.0"},"expected_revision":0,"enabled":true}]}),
+	).await;
+	assert_eq!(status, 200, "{approved}");
+
 	let (status, visible) =
 		common::post(&scenario.app, &scenario.token, "/api/discover", json!({})).await;
 	assert_eq!(status, 200, "{visible}");
@@ -682,7 +826,7 @@ async fn conductor_discovery_stays_local_until_it_names_a_node(
 	);
 	let (status, current) = common::get(
 		&scenario.app,
-		&scenario.runtime.config.api_token,
+		&common::administrator_token(&scenario.runtime.store.pool).await,
 		"/api/authorization/acme",
 	)
 	.await;
@@ -698,40 +842,25 @@ async fn conductor_discovery_stays_local_until_it_names_a_node(
 		"resources":{"kinds":["node"],"ids":[sibling["address"]]}
 	}));
 	common::replace_policy(&scenario.runtime.store, "acme", policy).await;
-
-	let searched = scenario
-		.advance_until(|run| root_tool_result(run, "capability_search").is_some())
-		.await;
-	let search = root_tool_result(&searched, "capability_search").unwrap();
-	let entries = search["results"].as_array().unwrap();
-	let discover = entries
-		.iter()
-		.find(|result| result["alias"] == "agent_discover")
-		.unwrap_or_else(|| panic!("Agent discovery missing from {search}"));
+	load_agent_discovery(&scenario).await;
 	scenario.responses.lock().unwrap().extend([
-		call(
-			"capability_load",
-			json!({"alias": discover["alias"], "digest": discover["digest"]}),
-		),
 		call("agent_discover", json!({})),
+		call("agent_discover", json!({"node":sibling["address"]})),
+		call(
+			"agent_discover",
+			json!({"node":sibling["address"],"capability":"sibling-specialty"}),
+		),
 		call("goal_propose", json!({"goal":"Check the report."})),
 		call("topology_apply", json!({"document":document().to_string()})),
-		// Acquire the incompatible read after the team is formed so the test
-		// reaches the handoff check with a saved Topology.
-		call("agent_discover", json!({"node":sibling["address"]})),
 		call("work_handoff", json!({"instruction":"Check the report."})),
-		call(
-			"human_request",
-			json!({"kind":"QUESTION","prompt":"Which report?"}),
-		),
 	]);
 
-	let run = scenario.until(RunPhase::Waiting).await;
+	let run = scenario.advance_until(|run| run.recovery.team_wait).await;
 	let discoveries = run
 		.context
 		.events()
 		.filter_map(|event| match event {
-			aidash_domain::context::ContextEvent::Tool { call, result }
+			aidash_domain::context::ContextEvent::Tool { call, result, .. }
 				if call.name == "agent_discover" =>
 			{
 				Some(result)
@@ -741,33 +870,44 @@ async fn conductor_discovery_stays_local_until_it_names_a_node(
 		.collect::<Vec<_>>();
 	let home =
 		NodeAddress::derived(scenario.runtime.config.deployment.as_str(), "acme").to_string();
-	let [local, targeted] = discoveries.as_slice() else {
-		panic!("Expected two discovery results, got {discoveries:?}");
+	let [default, targeted, specialty] = discoveries.as_slice() else {
+		panic!("Expected three discovery results, got {discoveries:?}");
 	};
-	for (discovery, expected_node) in [(local, json!(home)), (targeted, sibling["address"].clone())]
-	{
-		let agents = discovery["agents"]
-			.as_array()
-			.unwrap_or_else(|| panic!("Agent cards: {discovery}"));
-		assert!(
-			agents
-				.iter()
-				.any(|agent| agent["entity"]["id"] == "research"),
-			"{discovery}"
-		);
-		assert!(
-			agents.iter().all(|agent| agent["node_id"] == expected_node),
-			"{discovery}"
-		);
-	}
+	let cards = default["agents"]
+		.as_array()
+		.expect("default discovery cards");
 	assert!(
-		run.context.events().any(|event| matches!(event,
-			aidash_domain::context::ContextEvent::Tool { call, result }
-				if call.name == "work_handoff"
-					&& result.to_string().contains("Cannot hand work to research@1.0.0")
-		)),
-		"The Conductor must explain the incompatible read before handoff."
+		cards
+			.iter()
+			.any(|card| card["node_id"] == home && card["entity"]["id"] == "research"),
+		"{default}"
 	);
+	assert!(
+		cards
+			.iter()
+			.any(|card| card["node_id"] == sibling["address"]
+				&& card["entity"]["id"] == "sibling-specialist"),
+		"{default}"
+	);
+	let targeted = targeted["agents"]
+		.as_array()
+		.expect("explicit discovery cards");
+	assert!(
+		targeted
+			.iter()
+			.any(|card| card["entity"]["id"] == "research"),
+		"{targeted:?}"
+	);
+	assert!(
+		targeted
+			.iter()
+			.all(|card| card["node_id"] == sibling["address"]),
+		"{targeted:?}"
+	);
+	let cards = specialty["agents"].as_array().unwrap();
+	assert_eq!(cards.len(), 1, "{specialty}");
+	assert_eq!(cards[0]["entity"]["id"], "sibling-specialist");
+	assert_eq!(cards[0]["node_id"], sibling["address"]);
 	assert_eq!(scenario.card().await["topology"]["revision"], 1);
 	let store = &scenario.runtime.store;
 	let runs = store.runs(&TEST_FIXTURE).await.unwrap();
@@ -775,15 +915,19 @@ async fn conductor_discovery_stays_local_until_it_names_a_node(
 		.iter()
 		.find(|run| run.agent_id == "research")
 		.expect("the applied Topology parks its Participant");
-	assert_eq!(member.phase(), RunPhase::Waiting);
+	// MERGE NOTE: the base harness parks a Participant as soon as the Topology
+	// is applied, so a Run with this Agent no longer proves the handoff went
+	// through. The handoff itself is the Conductor's Team Notice, which the
+	// sibling search must not prevent (#1468 Q87, ADR 0201).
+	let handoff_notice = format!("{TEAM_NOTICE_PREFIX}{}:", scenario.run);
 	assert!(
 		store
 			.run_inputs(&TEST_FIXTURE, member.id)
 			.await
 			.unwrap()
 			.iter()
-			.all(|input| !input.idempotency_key.starts_with(TEAM_NOTICE_PREFIX)),
-		"The incompatible handoff delivered work to the parked Participant."
+			.any(|input| input.idempotency_key.starts_with(&handoff_notice)),
+		"The sibling search must not prevent the local handoff."
 	);
 }
 
@@ -851,7 +995,7 @@ async fn applied_team_derives_agent_bindings_and_answers_participant_questions(
 	let team = document();
 	let mut bad = document();
 	bad["participants"][0]["agent"] = json!("missing@1.0.0");
-	bad["shape"]["why"] = json!("");
+	bad["why_entry_exit"] = json!("");
 	let mut missing_ext = document();
 	missing_ext["participants"][0] =
 		json!({"id":"worker","external_agent":"missing-acp@1.0.0","why":"standard"});
@@ -874,10 +1018,7 @@ async fn applied_team_derives_agent_bindings_and_answers_participant_questions(
 		&fixture,
 		false,
 		vec![
-			call(
-				"goal_propose",
-				json!({"goal":"Check the report.","saved_topology":null}),
-			),
+			call("goal_propose", json!({"goal":"Check the report."})),
 			call(
 				"topology_check",
 				json!({"document":missing_ext.to_string()}),
@@ -947,7 +1088,7 @@ async fn applied_team_derives_agent_bindings_and_answers_participant_questions(
 			.unwrap()
 			.iter()
 			.any(|c| c["thread_id"] == json!(scenario.thread)
-				&& c["shape"] == "one"
+				&& c.get("shape").is_none()
 				&& c["why"] == "standard"
 				&& c["participant_count"] == 1),
 		"{board}"
@@ -1030,43 +1171,65 @@ async fn applied_team_derives_agent_bindings_and_answers_participant_questions(
 		.execute(&mut *tx)
 		.await
 		.unwrap();
-	let (mut stored, nested): (Value, Uuid) = sqlx::query_as(
-		"SELECT t.topology, s.thread_id
-         FROM threads t JOIN subnodes s ON s.id = (t.topology->>'subnode')::uuid
-         WHERE t.id = $1",
+	let (sent, matched): (i64,i64) = sqlx::query_as("SELECT count(*),count(j.sequence) FROM messages m LEFT JOIN subnode_journal_events j ON j.subnode=$1 AND j.sequence=m.causing_event AND j.dedup_key=m.dedup_key AND j.card=m.trace_id WHERE m.thread_id IN ($1,$2) AND m.idempotency_key LIKE 'team-notice:%'")
+		.bind(scenario.thread).bind(nested).fetch_one(&mut *tx).await.unwrap();
+	assert!(sent > 0);
+	assert_eq!(
+		sent, matched,
+		"every delivered notice names its event on the Card trace"
+	);
+	let (dispatches, attributed):(i64,i64) = sqlx::query_as("SELECT count(*),count(*) FILTER (WHERE u.subnode_cost->>'card'=$2::uuid::text AND u.subnode_cost->>'requester'=a.root_subject AND u.subnode_cost->>'participant'='worker' AND u.subnode_cost->'model'->>'id'=u.model_id AND u.subnode_cost->'model'->>'version'=u.model_version) FROM inference_usage u JOIN task_executions r ON r.id=u.run_id JOIN authorization_execution a ON a.run_id=r.id WHERE r.task_id=$1")
+		.bind(child).bind(scenario.thread).fetch_one(&mut *tx).await.unwrap();
+	assert!(dispatches > 0);
+	assert_eq!(
+		dispatches, attributed,
+		"each Participant dispatch retains the requester's budget attribution"
+	);
+	tx.commit().await.unwrap();
+	let document = json!({
+		"participants":[
+			{"id":"worker","agent":"research@1.0.0","why":"Checks the report"},
+			{"id":"peer","node":"aidash://peer/brave-otter-k3m9q2xa","why":"External service"},
+			{"id":"reviewer","person":"requester","why":"Owns the request"}
+		],
+		"threads":[
+			{"id":"worker-peer","participants":["worker","peer"],"writers":["worker","peer"],
+			 "ask":[["worker","peer"]],"pass":[],"why":"Ask the external service"},
+			{"id":"worker-reviewer","participants":["worker","reviewer"],"writers":["worker","reviewer"],
+			 "ask":[],"pass":[],"why":"Share progress with the requester"}
+		],
+		"entry_points":["worker"],"exit_points":["worker"],"why_entry_exit":"The worker owns the review"
+	});
+	let links = std::collections::BTreeMap::from([
+		("worker-reviewer".into(), nested),
+		("removed".into(), Uuid::new_v4()),
+	]);
+	aidash_server::authorization::services::execution::testing::replace_projected_topology(
+		&scenario.runtime,
+		scenario.thread,
+		serde_json::from_value(document.clone()).unwrap(),
+		links,
 	)
-	.bind(scenario.thread)
-	.fetch_one(&mut *tx)
 	.await
 	.unwrap();
-	stored["document"]["participants"]
-		.as_array_mut()
-		.unwrap()
-		.extend([
-			json!({"id":"peer","node":"remote","why":"External service"}),
-			json!({"id":"reviewer","person":"requester","why":"Owns the request"}),
-		]);
-	let thread = |name: &str| json!({"id":name,"participants":["worker","peer"],"writers":["worker"],"ask":[],"pass":[],"why":"Updates"});
-	stored["document"]["threads"] = json!([thread("exchange"), thread("missing")]);
-	stored["runtime"] = json!({});
-	stored["runtime"]["links"] =
-		json!({"exchange":nested,"missing":Uuid::new_v4(),"removed":Uuid::new_v4()});
-
-	sqlx::query("UPDATE threads SET topology = $1 WHERE id = $2")
-		.bind(stored)
-		.bind(scenario.thread)
-		.execute(&mut *tx)
-		.await
-		.unwrap();
-	tx.commit().await.unwrap();
 	let projection = scenario.card().await;
 	assert_eq!(projection["participants"][2]["id"], "reviewer");
 	assert_eq!(projection["participants"][2]["open_questions"], 0);
-	assert_eq!(projection["thread_ids"], json!({"exchange":nested}));
+	assert_eq!(projection["thread_ids"], json!({"worker-reviewer":nested}));
 	assert_eq!(
 		projection["participants"][1],
 		json!({"id":"peer","state":"asleep","result":null})
 	);
+	let missing = std::collections::BTreeMap::from([("worker-reviewer".into(), Uuid::new_v4())]);
+	aidash_server::authorization::services::execution::testing::replace_projected_topology(
+		&scenario.runtime,
+		scenario.thread,
+		serde_json::from_value(document).unwrap(),
+		missing,
+	)
+	.await
+	.unwrap();
+	assert_eq!(scenario.card().await["thread_ids"], json!({}));
 	assert_eq!(
 		card["conductor"]["goal"]["verdicts"]
 			.as_array()
@@ -1084,7 +1247,7 @@ async fn participant_result(scenario: &Scenario, name: &str) -> Value {
 		let runs = scenario.runtime.store.runs(&TEST_FIXTURE).await.unwrap();
 		if let Some(run) = runs.iter().find(|run| run.agent_id == "skill-author")
 			&& let Some(result) = run.context.events().find_map(|event| match event {
-				aidash_domain::context::ContextEvent::Tool { call, result }
+				aidash_domain::context::ContextEvent::Tool { call, result, .. }
 					if call.name == name =>
 				{
 					Some(result.clone())
@@ -1350,7 +1513,6 @@ async fn only_a_reader_can_take_the_person_seat_and_receive_a_question(
 		.as_array_mut()
 		.unwrap()
 		.push(json!({"id":"reviewer","person":"requester","why":"The requester must review it."}));
-	team["shape"] = json!({"star":{"hub":"worker","spokes":["reviewer"]},"why":"The worker asks the reviewer."});
 	team["threads"] = json!([{"id":"review","participants":["worker","reviewer"],"writers":["worker","reviewer"],"ask":[],"pass":[],"why":"Review the report."}]);
 	let mut private = team.clone();
 	private["participants"][1]["person"] = json!("bob");
@@ -1419,7 +1581,7 @@ async fn only_a_reader_can_take_the_person_seat_and_receive_a_question(
 			.any(|c| c["thread_id"] == json!(scenario.thread)
 				&& c["open_questions"] == 1
 				&& c["participant_count"] == 2
-				&& c["shape"] == "star")
+				&& c["why"] == "standard")
 	);
 	let (status, answer) = common::post(
 		&scenario.app,
@@ -1434,10 +1596,11 @@ async fn only_a_reader_can_take_the_person_seat_and_receive_a_question(
 }
 
 #[rstest::rstest]
-#[case::conductor(false, false, false)]
-#[case::team_member(true, false, false)]
-#[case::planned_node(false, true, false)]
-#[case::planned_node_with_input(false, true, true)]
+#[case::conductor(false, false, false, false)]
+#[case::team_member(true, false, false, false)]
+#[case::planned_node(false, true, false, false)]
+#[case::planned_node_with_input(false, true, true, false)]
+#[case::queue_to_node(false, false, false, true)]
 #[tokio::test]
 async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	#[future(awt)]
@@ -1450,6 +1613,7 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	#[case] by_member: bool,
 	#[case] planned: bool,
 	#[case] with_input: bool,
+	#[case] via_queue: bool,
 ) {
 	use aidash_domain::tool::conductor;
 	let (a, _, _) = home.runtime.parts();
@@ -1459,17 +1623,28 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	let an = NodeAddress::derived(a.config.deployment.as_str(), "acme");
 	let bn = NodeAddress::derived(b.config.deployment.as_str(), "acme");
 	let goal = "Review only the twelve receipts.";
-	let doc = |node: &NodeAddress| json!({"participants":[{"id":"auditor","node":node,"why":"The supplier keeps the receipts."}],"shape":{"one":"auditor","why":"One supplier owns the records."},"threads":[],"entry_points":["auditor"],"exit_points":["auditor"],"why_entry_exit":"Return the audit."});
+	let doc = |node: &NodeAddress| json!({"participants":[{"id":"auditor","node":node,"why":"The supplier keeps the receipts."}],"threads":[],"entry_points":["auditor"],"exit_points":["auditor"],"why_entry_exit":"Return the audit."});
 	let mut team = doc(&bn);
 	if by_member {
 		team["participants"]
 			.as_array_mut()
 			.unwrap()
 			.push(document()["participants"][0].clone());
-		team["shape"] = json!({"star":{"hub":"worker","spokes":["auditor"]},"why":"The reviewer asks the supplier."});
 		team["threads"] = json!([{"id":"audit","participants":["worker","auditor"],"writers":["worker","auditor"],"ask":[["worker","auditor"]],"pass":[],"why":"Ask for the supplier audit."}]);
 		team["entry_points"] = json!(["worker"]);
 		team["exit_points"] = json!(["worker"]);
+	}
+	if via_queue {
+		team["participants"].as_array_mut().unwrap().extend([
+			document()["participants"][0].clone(),
+			json!({"id":"finish","agent":"research@1.0.0","why":"Check the draft."}),
+		]);
+		team["entry_points"] = json!(["worker"]);
+		team["threads"] = json!([
+			{"id":"checks","participants":["worker","finish"],"writers":["worker"],"ask":[],"pass":[["worker","finish"]],"why":"Submit for checking."},
+			{"id":"audit","participants":["finish","auditor"],"writers":["finish"],"ask":[],"pass":[["finish","auditor"]],"why":"Submit the manifest."}
+		]);
+		team["load_balancing"] = json!([{"queue":"checks","members":["finish"],"completion_criteria":"Check the report.","why":"Independent review."}]);
 	}
 	let mut script = vec![call("goal_propose", json!({"goal":goal}))];
 	if with_input {
@@ -1506,6 +1681,13 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 			"ask",
 			json!({"thread":"audit","to":"auditor","content":"Audit the twelve receipts."}),
 		));
+	}
+	if via_queue {
+		script.extend([
+			call("pass", json!({"content":"Review the twelve receipts."})),
+			say("Verified all receipt amounts."),
+			say(r#"{"verdict":"met","reason":"All amounts were checked."}"#),
+		]);
 	}
 	let scenario = Scenario::open_on(
 		a.clone(),
@@ -1703,6 +1885,17 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	}
 	let received = incoming.expect("receiver starts its Conductor");
 	let child = received.task_id;
+	if via_queue {
+		let source_task = a.store.task(&TEST_FIXTURE, child).await.unwrap();
+		assert!(
+			source_task
+				.description
+				.contains("Verified all receipt amounts."),
+			"{source_task:?}"
+		);
+		assert!(source_task.description.contains("wave"));
+		assert_eq!(scenario.card().await["work_queues"][0]["completed"], 1);
+	}
 	let asker_id = if by_member {
 		let runs = a.store.runs(&TEST_FIXTURE).await.unwrap();
 		runs.iter()
@@ -1969,6 +2162,33 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		saw_cycle,
 		"the receiving Conductor did not see the node_cycle refusal; requests: {requests}"
 	);
+	// Both Deployments call their Tenant "acme". They are separate authorities.
+	let notice = if by_member {
+		"Audit the twelve receipts."
+	} else if via_queue {
+		"Verified all receipt amounts."
+	} else {
+		"Check the twelve receipts."
+	};
+	{
+		let requests = receiver_requests.lock().unwrap();
+		let first = &requests[0];
+		let context = common::captured_context(first);
+		let snapshot = &context["snapshot"];
+		assert_eq!(snapshot["task"]["goal"], goal);
+		assert!(!snapshot["task"].to_string().contains(notice));
+		assert!(
+			snapshot["node_notice"]["description"]
+				.as_str()
+				.unwrap()
+				.contains(notice)
+		);
+		assert!(
+			first["messages"][0]["content"]
+				.to_string()
+				.contains("task.goal")
+		);
+	}
 	let inputs = a.store.run_inputs(&TEST_FIXTURE, asker_id).await.unwrap();
 	let question = inputs
 		.iter()
@@ -2027,7 +2247,44 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		answered,
 		"the asking Participant answered the receiving Conductor"
 	);
-	if by_member {
+	if by_member || via_queue {
+		let expected = if by_member {
+			let mut tx = aidash_server::database::scope::begin_fixture_deployment(
+				a.store.pool.fixture_driver(),
+			)
+			.await
+			.unwrap();
+			let committed = Query::select()
+				.column("event")
+				.from("subnode_journal_events")
+				.and_where(Expr::col("card").eq(Expr::value(scenario.thread)))
+				.to_string(PostgresQueryBuilder);
+			let events: Vec<Value> = sqlx::query_scalar(&committed)
+				.fetch_all(&mut *tx)
+				.await
+				.unwrap();
+			tx.rollback().await.unwrap();
+			let event = events
+				.iter()
+				.find(|event| event["change"]["node_question_answered"]["question"] == json!(child))
+				.expect("the member's answer was committed on the sending Card");
+			json!({"answer":"Use yen.", "causing_event":event["sequence"],
+				"dedup_key":event["dedup_key"], "trace_id":event["trace_id"]})
+		} else {
+			// The Conductor answers the queue's Node question via work_handoff.
+			json!({"answer":"Use yen."})
+		};
+		// Repeat the authenticated remote human_read at the receiving Node.
+		// A fresh Home handle must return exactly the same committed metadata.
+		for _ in 0..2 {
+			let run = b.store.run(&TEST_FIXTURE, run_id).await.unwrap();
+			let delivered = aidash_server::federation::Home::new(b.clone(), run)
+				.human_request_by_id(request)
+				.await
+				.unwrap();
+			assert_eq!(delivered.id, request);
+			assert_eq!(delivered.response.as_ref(), Some(&expected));
+		}
 		receiver_responses.lock().unwrap().extend([
 			say("All twelve receipts use yen."),
 			say(r#"{"verdict":"met","reason":"All twelve receipts were checked."}"#),
@@ -2061,6 +2318,40 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 			returned,
 			"the asking member receives the Node's final result"
 		);
+		assert!(
+			receiver_requests.lock().unwrap().iter().any(|request| {
+				let context = common::captured_context(request);
+				let snapshot = &context["snapshot"];
+				snapshot["task"]["goal"] == goal
+					&& snapshot["node_replies"][0]["response"] == expected
+			}),
+			"the sender's reply must reach the receiver as evidence"
+		);
+		if via_queue {
+			let received = b.store.runs(&TEST_FIXTURE).await.unwrap();
+			assert_eq!(
+				received
+					.iter()
+					.filter(|r| r.agent_id == conductor::ID)
+					.count(),
+				1
+			);
+			let inputs = a
+				.store
+				.run_inputs(&TEST_FIXTURE, scenario.run)
+				.await
+				.unwrap();
+			assert_eq!(
+				inputs
+					.iter()
+					.filter(|input| input
+						.idempotency_key
+						.starts_with("team-notice:node-result:")
+						&& input.content.contains("All twelve receipts use yen."))
+					.count(),
+				1
+			);
+		}
 		let (status, history) = common::get(&aa, &scenario.token, &history_path).await;
 		assert_eq!(status, 200, "{history}");
 		let frames = history["events"].as_array().unwrap();
@@ -2108,7 +2399,6 @@ async fn the_addressed_reader_can_answer_on_the_card_without_control_of_the_work
 		.as_array_mut()
 		.unwrap()
 		.push(json!({"id":"reviewer","person":"bob","why":"Bob can confirm the total."}));
-	team["shape"] = json!({"star":{"hub":"worker","spokes":["reviewer"]},"why":"The worker needs the reviewer."});
 	team["threads"] = json!([{"id":"review","participants":["worker","reviewer"],"writers":["worker","reviewer"],"ask":[],"pass":[],"why":"Confirm the total."}]);
 	let scenario = Scenario::open_on(
 		runtime,
@@ -2168,7 +2458,7 @@ async fn the_addressed_reader_can_answer_on_the_card_without_control_of_the_work
 				.iter()
 				.map(|run| {
 					let tool = run.context.events().rev().find_map(|event| match event {
-						aidash_domain::context::ContextEvent::Tool { call, result } => {
+						aidash_domain::context::ContextEvent::Tool { call, result, .. } => {
 							Some((call.name.clone(), result.clone()))
 						}
 						_ => None,
@@ -2248,7 +2538,6 @@ async fn a_saved_parallel_team_receives_the_same_request_and_goal_at_both_entry_
 	let mut second = doc["participants"][0].clone();
 	second["id"] = json!("reviewer");
 	doc["participants"].as_array_mut().unwrap().push(second);
-	doc["shape"] = json!({"parallel":[{"one":"worker","why":"independent review"},{"one":"reviewer","why":"independent review"}],"why":"Check in parallel"});
 	doc["entry_points"] = json!(["worker", "reviewer"]);
 	doc["exit_points"] = doc["entry_points"].clone();
 	let scenario = Scenario::start(
@@ -2301,7 +2590,6 @@ async fn a_requester_message_reaches_and_wakes_a_conductor_waiting_on_its_team(
 	let mut second = doc["participants"][0].clone();
 	second["id"] = json!("reviewer");
 	doc["participants"].as_array_mut().unwrap().push(second);
-	doc["shape"] = json!({"parallel":[{"one":"worker","why":"independent review"},{"one":"reviewer","why":"independent review"}],"why":"Check in parallel"});
 	doc["entry_points"] = json!(["worker", "reviewer"]);
 	doc["exit_points"] = doc["entry_points"].clone();
 	let scenario = Scenario::start(
@@ -2354,7 +2642,7 @@ async fn a_requester_message_reaches_and_wakes_a_conductor_waiting_on_its_team(
 
 #[rstest::rstest]
 #[tokio::test]
-async fn saved_team_is_approved_then_handed_the_goal_without_a_design_turn(
+async fn saved_team_runs_without_a_design_turn_and_saves_a_one_task_playbook_draft(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
@@ -2384,17 +2672,35 @@ async fn saved_team_is_approved_then_handed_the_goal_without_a_design_turn(
 			.contains("report-team")
 	);
 
-	assert_eq!(card["topology"]["document"]["shape"], doc["shape"]);
+	assert_eq!(card["topology"]["document"], doc);
+	let draft_input = json!({"revision":1,"name":"Review copy","description":"Inspect reports."});
+	let (status, missing) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{}/drafts", Uuid::new_v4()),
+		draft_input.clone(),
+	)
+	.await;
+	assert_eq!(status, 404, "{missing}");
 	let (status, draft) = common::post(
 		&scenario.app,
 		&scenario.token,
-		&format!("/api/threads/{}/topology/drafts", scenario.thread),
-		json!({"revision":1,"name":"Review copy","description":"Inspect reports."}),
+		&format!("/api/threads/{}/drafts", scenario.thread),
+		draft_input,
 	)
 	.await;
 	assert_eq!(status, 200, "{draft}");
-	assert_eq!(draft["kind"], "topology");
-	assert_eq!(draft["config"], card["topology"]["document"]);
+	assert_eq!(draft["kind"], "playbook");
+	let saved = &draft["config"]["tasks"][0];
+	assert_eq!(saved["deliverable"], "Inspect reports.");
+	assert_ne!(saved["completion_criteria"], doc["why_entry_exit"]);
+	let seats = saved["topology"]["participants"].as_array().unwrap();
+	for (seat, original) in seats.iter().zip(doc["participants"].as_array().unwrap()) {
+		assert_ne!(seat["why"], original["why"]);
+		if let Some(agent) = original["agent"].as_str() {
+			assert_eq!(seat["ref"], agent.split('@').next().unwrap());
+		}
+	}
 	let (status, hidden) = common::get(
 		&scenario.app,
 		&scenario.token,
@@ -2434,7 +2740,7 @@ async fn settings_open_the_configurators_fixed_team_only_for_a_mapped_administra
 	assert_eq!(doc["participants"].as_array().unwrap().len(), 1);
 	assert_eq!(doc["participants"][0]["agent"], configurator);
 	assert_eq!(doc["entry_points"], doc["exit_points"]);
-	assert_eq!(doc["shape"]["one"], doc["participants"][0]["id"]);
+	assert_eq!(doc["entry_points"][0], doc["participants"][0]["id"]);
 	assert!(team["participants"][0]["current_work"].is_null());
 	let root = scenario.advance_until(|run| run.recovery.team_wait).await;
 	let task = root.recovery.team_tasks[0];
@@ -2464,7 +2770,9 @@ async fn settings_open_the_configurators_fixed_team_only_for_a_mapped_administra
 		.context
 		.events()
 		.find_map(|event| match event {
-			ContextEvent::Tool { call, result } if call.name == "tenant_overview" => Some(result),
+			ContextEvent::Tool { call, result, .. } if call.name == "tenant_overview" => {
+				Some(result)
+			}
 			_ => None,
 		})
 		.unwrap();
@@ -2480,31 +2788,48 @@ async fn settings_open_the_configurators_fixed_team_only_for_a_mapped_administra
 }
 
 #[rstest::rstest]
+#[case::exact(Some("1.0.0"))]
+#[case::omitted(None)]
 #[tokio::test]
 async fn conductor_can_choose_an_approved_search_result_when_it_writes_the_goal(
+	#[case] version: Option<&str>,
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
+	let mut chosen = json!({"id":"report-team"});
+	if let Some(version) = version {
+		chosen["version"] = json!(version);
+	}
 	let scenario = Scenario::start(
 		&fixture,
 		false,
 		vec![
-			call("topology_search", json!({"query":"standard"})),
+			call("playbook_search", json!({"query":"report"})),
 			call(
 				"goal_propose",
-				json!({"goal":"Explain the report.","saved_topology":{"id":"report-team","version":"1.0.0"}}),
+				json!({"goal":"Explain the report.","playbooks":[chosen]}),
 			),
+			call("topology_apply", json!({"document":document().to_string()})),
+			call("work_handoff", json!({"instruction":"Explain the report."})),
 		],
 		Start::Conductor(document()),
 	)
 	.await;
 	let run = scenario.advance_until(|r| r.recovery.team_wait).await;
-	assert_eq!(scenario.attempts().await, 2);
+	assert_eq!(scenario.attempts().await, 4);
 	assert_eq!(
 		scenario.card().await["participants"][0]["current_work"]["id"],
 		json!(run.recovery.team_tasks[0])
 	);
+	let playbooks: Value = sqlx::query_scalar("SELECT playbooks FROM threads WHERE id = $1")
+		.bind(scenario.thread)
+		.fetch_one(scenario.runtime.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(playbooks["use"], "adapted", "a Conductor pick is adapted");
+	assert_eq!(playbooks["items"][0]["id"], "report-team");
+	assert_eq!(playbooks["items"][0]["version"], "1.0.0");
 	let requests = scenario.requests.lock().unwrap();
 	assert!(requests[1]["messages"].to_string().contains("report-team"));
 }
@@ -2527,11 +2852,6 @@ async fn three_participants_return_a_single_handoff(
 		p["id"] = json!(id);
 		p
 	}));
-	doc["shape"] = if star {
-		json!({"star":{"hub":"lead","spokes":["writer","reviewer"]},"why":"independent checks"})
-	} else {
-		json!({"chain":ids,"why":"ordered checks"})
-	};
 	doc["entry_points"] = json!(["lead"]);
 	doc["exit_points"] = json!([if star { "lead" } else { "reviewer" }]);
 	doc["threads"]=json!((1..3).map(|i|{
@@ -2635,7 +2955,6 @@ async fn a_request_in_a_named_space_keeps_its_team_threads_in_that_space(
 		p["id"] = json!(id);
 		p
 	}));
-	doc["shape"] = json!({"star":{"hub":"lead","spokes":["writer"]},"why":"one check"});
 	doc["entry_points"] = json!(["lead"]);
 	doc["exit_points"] = json!(["lead"]);
 	doc["threads"] = json!([{"id":"to-writer","participants":["lead","writer"],
@@ -2742,11 +3061,18 @@ async fn graph_edit_is_a_request_and_history_starts_before_the_team(
 			.count(),
 		1
 	);
-	let (status, _)=common::post(&scenario.app,&scenario.token,&path,json!({
-        "expected_revision":0,"document":document(),"changes":[{"path":"/shape","before":null,"after":{"one":"worker"}}],
-        "reason":"One reviewer is enough.","summary":"Try one reviewer."
-    })).await;
-	assert_eq!(status, 200);
+	let (status, second) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&path,
+		json!({
+			"expected_revision":0,"document":document(),
+			"changes":[{"path":"/entry_points","before":null,"after":["worker"]}],
+			"reason":"One reviewer is enough.","summary":"Try one reviewer."
+		}),
+	)
+	.await;
+	assert_eq!(status, 200, "{second}");
 	let mut ids = std::collections::BTreeSet::new();
 	let mut cursor = None;
 	let mut requests = 0;
@@ -2805,7 +3131,7 @@ async fn requester_confirms_only_the_exact_graph_edit(
 	assert_eq!(status, 200, "{appr}");
 	let mut doc = json!({
 		"participants":[{"id":"worker","external_agent":"claude-ext@1.0.0","why":"standard"}],
-		"shape":{"one":"worker","why":"standard"},"threads":[],
+		"threads":[],
 		"entry_points":["worker"],"exit_points":["worker"],"why_entry_exit":"standard"
 	});
 	let (status, posted) = common::post(&scenario.app, &scenario.token,
@@ -2816,6 +3142,10 @@ async fn requester_confirms_only_the_exact_graph_edit(
 		doc["participants"][0]["why"] = json!("Altered reason.");
 	}
 	scenario.responses.lock().unwrap().extend([
+		call(
+			"thread_read",
+			json!({"kind":"message","id":posted["message_id"]}),
+		),
 		call("goal_propose", json!({"goal":"Check the report."})),
 		call(
 			"topology_apply",
@@ -2829,6 +3159,14 @@ async fn requester_confirms_only_the_exact_graph_edit(
 			common::awaited_tool_call(r).is_some() || r.phase() == RunPhase::Completed
 		})
 		.await;
+	assert!(
+		waiting.context.events().any(|event| matches!(
+			event,
+			aidash_domain::context::ContextEvent::Tool { call, result, .. }
+				if call.name == "thread_read" && result.to_string().contains("Use external agent.")
+		)),
+		"The Conductor must be able to read the original request"
+	);
 	let awaited = common::awaited_tool_call(&waiting);
 	assert_eq!(
 		awaited.is_some(),
@@ -2837,7 +3175,7 @@ async fn requester_confirms_only_the_exact_graph_edit(
 		awaited.map(|(_, call)| (call.name, call.arguments))
 	);
 	let applied = waiting.context.events().find_map(|event| match event {
-		aidash_domain::context::ContextEvent::Tool { call, result }
+		aidash_domain::context::ContextEvent::Tool { call, result, .. }
 			if call.name == "topology_apply" =>
 		{
 			Some(result.clone())
@@ -2860,17 +3198,17 @@ async fn requester_confirms_only_the_exact_graph_edit(
 }
 
 #[rstest::rstest]
-#[case::tree("tree")]
-#[case::ring("ring")]
-#[case::mesh("mesh")]
+#[case::delegated_ask("delegated ask")]
+#[case::bounded_return("bounded return to entry")]
+#[case::reciprocal_asks("reciprocal asks")]
 #[case::board("board")]
-#[case::parallel("parallel")]
-#[case::parallel_into_one_critic("series")]
-#[case::substituted_spoke("substitute")]
-#[case::loop_body("loop")]
-#[case::overlay("overlay")]
+#[case::independent_entries("independent entries")]
+#[case::two_entries_join("two entries join")]
+#[case::passed_ask("asked work passes before returning")]
+#[case::fixed_back_pass("fixed Back Pass")]
+#[case::ask_then_pass("ask then pass")]
 #[tokio::test]
-async fn composed_team_returns_to_the_conductor(
+async fn written_thread_graph_returns_to_the_conductor(
 	#[case] name: &str,
 	#[future(awt)]
 	#[from(common::native_application)]
@@ -2941,7 +3279,7 @@ async fn participant_request_wakes_conductor_but_busy_member_and_undeclared_pair
 		"/../crates/aidash-domain/src/topology/tests/runtime_cases.json"
 	)))
 	.unwrap();
-	let doc = &cases.iter().find(|c| c["name"] == "tree").unwrap()["document"];
+	let doc = &cases.iter().find(|c| c["name"] == "delegated ask").unwrap()["document"];
 	let scenario = Scenario::open(
 		&fixture,
 		false,
@@ -3006,7 +3344,6 @@ async fn participant_request_wakes_conductor_but_busy_member_and_undeclared_pair
 	assert_eq!(invalid_posts, 0);
 	// The hand-off still held by `a` is the unfinished work the removal must refuse.
 	let mut replacement = document();
-	replacement["shape"]["why"] = json!("The requester asked for one reviewer.");
 	replacement["why_entry_exit"] = json!("All checks would go to the new reviewer.");
 	scenario.responses.lock().unwrap().extend([
 		call(
@@ -3052,17 +3389,16 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 ) {
 	let doc = json!({
 		"participants": [
-			{"id": "worker", "agent": "research@1.0.0", "why": "Summarizes one chapter"}
+			{"id": "worker", "agent": "research@1.0.0", "why": "Summarizes one chapter"},
+			{"id":"boundary","agent":"research@1.0.0","why":"The independent queue can also be fed by the surrounding team."}
 		],
-		"shape": {
-			"parallel": {
-				"queue": "chapters",
-				"body": {"one": "worker", "why": "One worker summarizes each chapter"}
-			},
-			"why": "Fan out chapters through a bounded Work Queue"
-		},
+		"threads": [
+			{"id":"queue-exit","participants":["worker","boundary"],"writers":["worker","boundary"],"ask":[],"pass":[["worker","boundary"]],"why":"Queue exit to the surrounding team."},
+			{"id":"queue-entry","participants":["worker","boundary"],"writers":["worker","boundary"],"ask":[],"pass":[["boundary","worker"]],"back":[{"pair":["boundary","worker"],"rounds":1}],"why":"Queue input from the surrounding team."}
+		],
 		"load_balancing": [{
 			"queue": "chapters",
+			"members":["worker"],
 			"source": {
 				"items": [
 					{"item_id": "ch-1", "instruction": "Summarize chapter 1"},
@@ -3072,7 +3408,6 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 			"completion_criteria": "The chapter summary cites its sections",
 			"why": "Process both chapters concurrently through one worker template"
 		}],
-		"threads": [],
 		"entry_points": ["worker"],
 		"exit_points": ["worker"],
 		"why_entry_exit": "Each queued chapter runs through worker and returns to Conductor"
@@ -3493,6 +3828,7 @@ async fn the_host_commits_and_replays_only_the_next_executable_task_group(
 ) {
 	use aidash_server::authorization::services::execution::StepAuthority;
 
+	enable_duty_webhooks(&fixture.application).await;
 	let scenario = Scenario::open(
 		&fixture,
 		false,
@@ -3513,7 +3849,7 @@ async fn the_host_commits_and_replays_only_the_next_executable_task_group(
 	assert_eq!(root.agent_version, aidash_domain::tool::conductor::VERSION);
 	assert!(root.context.events().any(|event| matches!(
 		event,
-		aidash_domain::context::ContextEvent::Tool { call, result }
+		aidash_domain::context::ContextEvent::Tool { call, result, .. }
 			if call.name == "task_plan_read" && result["plan"]["revision"] == 0
 	)));
 	let authority = StepAuthority::begin(&scenario.runtime, &root)
@@ -3826,10 +4162,7 @@ async fn a_person_writing_during_a_handoff_wakes_the_conductor_once(
 		&fixture,
 		false,
 		vec![
-			call(
-				"goal_propose",
-				json!({"goal":"Check the report.","saved_topology":null}),
-			),
+			call("goal_propose", json!({"goal":"Check the report."})),
 			call("topology_apply", json!({"document":team.to_string()})),
 			call(
 				"work_handoff",
@@ -3960,7 +4293,6 @@ fn star_with_link() -> Value {
 	let mut helper = doc["participants"][0].clone();
 	helper["id"] = json!("helper");
 	doc["participants"].as_array_mut().unwrap().push(helper);
-	doc["shape"] = json!({"star":{"hub":"worker","spokes":["helper"]},"why":"standard"});
 	doc["threads"] = json!([{"id":"exchange","participants":["worker","helper"],
 		"writers":["worker","helper"],"ask":[["worker","helper"]],"pass":[],"why":"standard"}]);
 	doc
@@ -3972,10 +4304,6 @@ fn parallel_without_link() -> Value {
 	let mut helper = doc["participants"][0].clone();
 	helper["id"] = json!("helper");
 	doc["participants"].as_array_mut().unwrap().push(helper);
-	doc["shape"] = json!({"parallel":[
-		{"one":"worker","why":"Independent check"},
-		{"one":"helper","why":"Independent check"}
-	],"why":"Two independent checks"});
 	doc["entry_points"] = json!(["worker", "helper"]);
 	doc["exit_points"] = json!(["worker", "helper"]);
 	doc["why_entry_exit"] = json!("Both independent checks return");
@@ -4174,6 +4502,67 @@ async fn an_update_from_a_stale_revision_is_refused(
 	);
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn topology_migration_records_one_revision_across_retries(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut next = document();
+	next["participants"][0]["why"] = json!("Review the revised source.");
+	let change = json!({
+		"revision":1, "document":next.to_string(),
+		"migration":{"id":"review-again","reason":"Keep the reviewer.",
+			"evidence":"The requester supplied a new draft.","mappings":[]}
+	});
+	let mut conflict = change.clone();
+	conflict["migration"]["reason"] = json!("Changed under the same id.");
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the report."})),
+			call("topology_apply", json!({"document":document().to_string()})),
+			call(
+				"topology_check",
+				json!({"document":next.to_string(),"migration":change["migration"]}),
+			),
+			call("topology_apply", change.clone()),
+			call("topology_apply", change),
+			call("topology_apply", conflict),
+			call(
+				"human_request",
+				json!({"kind":"QUESTION","prompt":"Which chapter is next?"}),
+			),
+		],
+	)
+	.await;
+	let run = scenario.until(RunPhase::Waiting).await;
+	let card = scenario.card().await;
+	assert_eq!(
+		card["topology"]["revision"],
+		2,
+		"{:?}",
+		root_tool_result(&run, "topology_apply")
+	);
+	let migrations = card["migrations"]
+		.as_array()
+		.expect("Card migration history");
+	assert_eq!(migrations.len(), 1);
+	assert_eq!(migrations[0]["id"], "review-again");
+	assert_eq!(migrations[0]["from_revision"], 1);
+	assert_eq!(migrations[0]["to_revision"], 2);
+	assert!(
+		scenario
+			.requests
+			.lock()
+			.unwrap()
+			.iter()
+			.any(|r| r.to_string().contains("different submission"))
+	);
+}
+
 /// A saved two-participant team (`worker` and `reviewer`, both Entry Points)
 /// approved on the Node, with a provider that fails any model request.
 struct SavedTeam {
@@ -4219,16 +4608,15 @@ async fn saved_team(fixture: &common::ApplicationFixture) -> SavedTeam {
 		.as_array_mut()
 		.unwrap()
 		.push(second);
-	duty_document["shape"] = json!({"parallel":[
-		{"one":"worker","why":"independent check"},
-		{"one":"reviewer","why":"independent check"}
-	],"why":"Two independent checks"});
 	duty_document["entry_points"] = json!(["worker", "reviewer"]);
 	duty_document["exit_points"] = duty_document["entry_points"].clone();
 	let reference = json!({"id":"duty-team","version":"1.0.0"});
 	let node = NodeAddress::derived(runtime.config.deployment.as_str(), "acme");
-	let entry = json!({"id":"duty-team","version":"1.0.0","kind":"topology",
-		"name":{"en":"Duty team"},"description":{"en":"Two checks"},"config":duty_document});
+	let team: aidash_domain::topology::Topology =
+		serde_json::from_value(duty_document.clone()).unwrap();
+	let playbook = aidash_domain::playbook::Playbook::from_topology(&team, "Two checks");
+	let entry = json!({"id":"duty-team","version":"1.0.0","kind":"playbook",
+		"name":{"en":"Duty team"},"description":{"en":"Two checks"},"config":playbook});
 	let (status, registered) = common::post(&app, &token, "/api/registry", entry).await;
 	assert_eq!(status, 200, "{registered}");
 	let (status, approved) = common::post(
@@ -4278,7 +4666,7 @@ impl SavedTeam {
 			&self.token,
 			"PATCH",
 			&format!("/api/duties/{id}"),
-			json!({"saved_topology":self.reference,
+			json!({"playbook":self.reference,
 				"task_model":{"model":{"id":"model","version":"1.0.0"}}}),
 		)
 		.await;
@@ -4344,7 +4732,7 @@ impl SavedTeam {
 
 #[rstest::rstest]
 #[tokio::test]
-async fn a_duty_trigger_opens_its_saved_topology_without_a_start_conductor_call(
+async fn a_duty_trigger_opens_its_playbook_without_a_start_conductor_call(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
@@ -4429,6 +4817,12 @@ async fn a_duty_sets_its_approval_mode_on_every_member_thread_of_a_saved_team(
 	}
 }
 
+async fn enable_duty_webhooks(app: &common::TestApplication) {
+	let mut runtime = Federation::inject(&app.context).await.unwrap();
+	common::configure_webhook_store(&mut runtime).await;
+	app.context.set_singleton(runtime);
+}
+
 /// Sends a signed webhook body to the trigger's URL.
 async fn send_event(
 	app: &common::TestApplication,
@@ -4474,6 +4868,9 @@ async fn a_watcher_or_router_on_a_saved_team_dispatches_exactly_once(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
+	if role == "router" {
+		enable_duty_webhooks(&fixture.application).await;
+	}
 	let team = saved_team(&fixture).await;
 	let driver = team.runtime.store.pool.fixture_driver();
 	let script = json!({"language":"python","source":"print('[]')"});
@@ -4587,7 +4984,7 @@ async fn work_handoff_with_a_nil_question_id_is_refused_but_ordinary_handoff_sti
 		.context
 		.events()
 		.filter_map(|event| match event {
-			aidash_domain::context::ContextEvent::Tool { call, result }
+			aidash_domain::context::ContextEvent::Tool { call, result, .. }
 				if call.name == "work_handoff" =>
 			{
 				Some(result.to_string())
@@ -4668,23 +5065,21 @@ async fn a_queued_task_plan_entry_runs_until_its_items_settle(
 		.unwrap();
 	let queued = json!({
 		"participants": [
-			{"id": "worker", "agent": "research@1.0.0", "why": "Summarizes one chapter"}
+			{"id": "worker", "agent": "research@1.0.0", "why": "Summarizes one chapter"},
+			{"id":"boundary","agent":"research@1.0.0","why":"The independent queue can also be fed by the surrounding team."}
 		],
-		"shape": {
-			"parallel": {
-				"queue": "chapters",
-				"body": {"one": "worker", "why": "One worker summarizes each chapter"}
-			},
-			"why": "Fan out chapters through a Work Queue"
-		},
+		"threads": [
+			{"id":"queue-exit","participants":["worker","boundary"],"writers":["worker","boundary"],"ask":[],"pass":[["worker","boundary"]],"why":"Queue exit to the surrounding team."},
+			{"id":"queue-entry","participants":["worker","boundary"],"writers":["worker","boundary"],"ask":[],"pass":[["boundary","worker"]],"back":[{"pair":["boundary","worker"],"rounds":1}],"why":"Queue input from the surrounding team."}
+		],
 		"load_balancing": [{
 			"queue": "chapters",
+			"members":["worker"],
 			"source": {"items": ["ch-1", "ch-2"]},
 			"scaling": {"mode": "dynamic"},
 			"completion_criteria": "The chapter is summarized.",
 			"why": "One child Task per chapter"
 		}],
-		"threads": [],
 		"entry_points": ["worker"],
 		"exit_points": ["worker"],
 		"why_entry_exit": "Each chapter returns to the Conductor"
@@ -4733,9 +5128,16 @@ async fn a_queued_task_plan_entry_runs_until_its_items_settle(
 	let queue = &team_card["work_queues"][0];
 	assert_eq!(queue["total"], 2, "{team_card}");
 	assert_eq!(queue["completed"], 0, "{team_card}");
-	// Item Tasks are never waited on: their results alone do not wake the
-	// Conductor, and a queue-only Task has no member Task to wait on (#1418).
-	assert_eq!(wait["team_tasks"], json!([]), "{wait}");
+	// Only the boundary member's Task is tracked. Item results alone do
+	// not wake the Conductor (#1418).
+	let waited_on = wait["team_tasks"].as_array().unwrap();
+	assert_eq!(waited_on.len(), 1, "{wait}");
+	let items = queue["items"].as_array().unwrap();
+	assert_eq!(items.len(), 2, "{queue}");
+	for item in items {
+		assert!(item["child_task_id"].is_string(), "{item}");
+		assert!(!waited_on.contains(&item["child_task_id"]), "{wait}");
+	}
 	let read = authority
 		.task_plan_call(
 			&scenario.runtime,
@@ -4885,34 +5287,50 @@ async fn a_settled_team_completes_the_members_that_returned_their_work(
 /// stopped worker by applying the same document again: the old Task ends
 /// CANCELLED and a new Task takes the Participant's place (#1384 decision 11).
 #[rstest::rstest]
+#[case::designed_team(None)]
+#[case::migrated_as_written(Some("0.1.5"))]
 #[tokio::test]
 async fn a_one_participant_topology_restarts_its_stopped_worker(
+	#[case] pinned: Option<&str>,
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
 	let team = document();
-	let scenario = Scenario::open(
-		&fixture,
-		false,
-		vec![
-			call("goal_propose", json!({"goal":"Check the report."})),
+	let mut script = vec![call("goal_propose", json!({"goal":"Check the report."}))];
+	let start = if pinned.is_some() {
+		// The migrated saved Topology is a single as-written Task. Proposing
+		// the Goal already hands it to the worker.
+		Start::Requester(team.clone())
+	} else {
+		script.extend([
 			call("topology_apply", json!({"document":team.to_string()})),
 			call("work_handoff", json!({"instruction":"Check the report."})),
-			call(
-				"topology_apply",
-				json!({"document":team.to_string(),"revision":1}),
-			),
-			call(
-				"work_handoff",
-				json!({"instruction":"Check the report again."}),
-			),
-			call("work_return", json!({"content":"Report checked."})),
-			say("The worker checked the report."),
-			say(r#"{"verdict":"met","reason":"The worker checked the report."}"#),
-		],
-	)
-	.await;
+		]);
+		Start::Design
+	};
+	script.extend([
+		call(
+			"topology_apply",
+			json!({"document":team.to_string(),"revision":1}),
+		),
+		call(
+			"work_handoff",
+			json!({"instruction":"Check the report again."}),
+		),
+		call("work_return", json!({"content":"Report checked."})),
+		say("The worker checked the report."),
+		say(r#"{"verdict":"met","reason":"The worker checked the report."}"#),
+	]);
+	let scenario = Scenario::start(&fixture, false, script, start).await;
+	if let Some(version) = pinned {
+		sqlx::query("UPDATE task_executions SET agent_version = $1 WHERE id = $2")
+			.bind(version)
+			.bind(scenario.run)
+			.execute(scenario.runtime.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	}
 	let first = scenario.advance_until(|r| r.recovery.team_wait).await;
 	let old_task = first.recovery.team_tasks[0];
 	let store = &scenario.runtime.store;
@@ -4939,6 +5357,14 @@ async fn a_one_participant_topology_restarts_its_stopped_worker(
 		.await;
 	let new_task = second.recovery.team_tasks[0];
 	assert_ne!(new_task, old_task);
+	if let Some(version) = pinned {
+		assert_eq!(second.agent_version, version);
+		let card = scenario.card().await;
+		assert_eq!(card["topology"]["revision"], 2, "{card}");
+		let playbooks = &card["task_plan"]["playbooks"];
+		assert_eq!(playbooks["use"], "as_written", "{card}");
+		assert_eq!(playbooks["departures"], json!([]), "{card}");
+	}
 	let old = store.task(&TEST_FIXTURE, old_task).await.unwrap();
 	assert_eq!(old.status, aidash_domain::TaskStatus::Cancelled);
 	scenario.until(RunPhase::Completed).await;
@@ -5072,7 +5498,7 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 		if tokio::time::Instant::now() >= deadline {
 			let run = store.run(&TEST_FIXTURE, old_run.id).await.unwrap();
 			let last = run.context.events().rev().find_map(|event| match event {
-				aidash_domain::context::ContextEvent::Tool { call, result } => {
+				aidash_domain::context::ContextEvent::Tool { call, result, .. } => {
 					Some((call.name.clone(), result.clone()))
 				}
 				_ => None,
@@ -5285,23 +5711,21 @@ async fn stopping_a_queued_task_closes_its_work_queue(
 		.unwrap();
 	let queued = json!({
 		"participants": [
-			{"id": "worker", "agent": "research@1.0.0", "why": "Summarizes one chapter"}
+			{"id": "worker", "agent": "research@1.0.0", "why": "Summarizes one chapter"},
+			{"id":"boundary","agent":"research@1.0.0","why":"The independent queue can also be fed by the surrounding team."}
 		],
-		"shape": {
-			"parallel": {
-				"queue": "chapters",
-				"body": {"one": "worker", "why": "One worker summarizes each chapter"}
-			},
-			"why": "Fan out chapters through a Work Queue"
-		},
+		"threads": [
+			{"id":"queue-exit","participants":["worker","boundary"],"writers":["worker","boundary"],"ask":[],"pass":[["worker","boundary"]],"why":"Queue exit to the surrounding team."},
+			{"id":"queue-entry","participants":["worker","boundary"],"writers":["worker","boundary"],"ask":[],"pass":[["boundary","worker"]],"back":[{"pair":["boundary","worker"],"rounds":1}],"why":"Queue input from the surrounding team."}
+		],
 		"load_balancing": [{
 			"queue": "chapters",
+			"members":["worker"],
 			"source": {"items": ["ch-1", "ch-2", "ch-3"]},
 			"scaling": {"mode": "dynamic"},
 			"completion_criteria": "The chapter is summarized.",
 			"why": "One child Task per chapter"
 		}],
-		"threads": [],
 		"entry_points": ["worker"],
 		"exit_points": ["worker"],
 		"why_entry_exit": "Each chapter returns to the Conductor"
@@ -5399,4 +5823,227 @@ async fn stopping_a_queued_task_closes_its_work_queue(
 			assert_eq!(control, "CANCELLED", "item Task {task}");
 		}
 	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn conductor_followup_with_markdown_attachments_succeeds_after_catchup(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let scenario = Scenario::open(&fixture, false, vec![]).await;
+	let ready = scenario.until(RunPhase::Thinking).await;
+	let limit = scenario.runtime.run_message_limit(&ready).await.unwrap();
+
+	let channel_path = format!("/api/threads/{}/channel-messages", scenario.thread);
+	let filler_len = (limit / 4).saturating_sub(78);
+	for index in 0..4 {
+		let (status, posted) = common::post(
+			&scenario.app,
+			&scenario.token,
+			&channel_path,
+			json!({
+				"content": format!("Batch {index}: {}", "a".repeat(filler_len)),
+				"idempotency_key": Uuid::new_v4(),
+			}),
+		)
+		.await;
+		assert_eq!(status, 200, "{posted}");
+	}
+	let initial_inputs = scenario
+		.runtime
+		.store
+		.run_inputs(&TEST_FIXTURE, scenario.run)
+		.await
+		.unwrap();
+	assert_eq!(initial_inputs.len(), 4);
+	let latest_seq = initial_inputs.last().unwrap().seq;
+
+	// Before catch-up, a follow-up that exceeds remaining inline capacity fails.
+	let (status, rejected) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&channel_path,
+		json!({"content":"x".repeat(128),"idempotency_key":Uuid::new_v4()}),
+	)
+	.await;
+	assert_eq!(status, 400, "{rejected}");
+	assert!(
+		rejected
+			.to_string()
+			.contains("run messages exceed the selected model's input limit"),
+		"{rejected}"
+	);
+
+	// Seed a committed summary. Four inline messages still fit one page,
+	// so a new Run would not enter catch-up without a prior summary.
+	let worker = Uuid::new_v4();
+	let mut leased = scenario
+		.runtime
+		.store
+		.lease_run(worker, 30)
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(leased.id, scenario.run);
+	leased.context.run_message_summary = "Summary of the four original requests.".into();
+	leased.context.run_message_summary_seq = latest_seq;
+	leased.observed_input_seq = latest_seq;
+	scenario
+		.runtime
+		.store
+		.save_run(
+			&TEST_FIXTURE,
+			&leased,
+			worker,
+			"execution.message_summarized",
+		)
+		.await
+		.unwrap();
+
+	let thread_str = scenario.thread.to_string();
+	let md_files = [
+		("one.md", b"# One\nFirst markdown attachment." as &[u8]),
+		("two.md", b"# Two\nSecond markdown attachment."),
+		("three.md", b"# Three\nThird markdown attachment."),
+	];
+	let mut attachment_ids = Vec::new();
+	for (name, bytes) in md_files {
+		let (status, attached) = common::tus_attach(
+			&scenario.app,
+			&scenario.token,
+			&thread_str,
+			name,
+			"text/markdown",
+			bytes,
+		)
+		.await;
+		assert_eq!(status, 200, "{attached}");
+		attachment_ids.push(attached["id"].as_str().unwrap().to_owned());
+	}
+
+	let followup_key = Uuid::new_v4();
+	let followup_payload = json!({
+		"content": "Please review these three Markdown attachments.",
+		"idempotency_key": followup_key,
+		"attachment_ids": attachment_ids,
+	});
+	let (status, posted) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&channel_path,
+		followup_payload.clone(),
+	)
+	.await;
+	assert_eq!(status, 200, "{posted}");
+	let (status, replayed) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&channel_path,
+		followup_payload,
+	)
+	.await;
+	assert_eq!(status, 200, "{replayed}");
+	assert_eq!(posted["message"]["id"], replayed["message"]["id"]);
+	let followup_message_id: Uuid =
+		serde_json::from_value(posted["message"]["id"].clone()).unwrap();
+
+	for (att_id, (_, expected_bytes)) in attachment_ids.iter().zip(md_files.iter()) {
+		let download = format!("/api/threads/{}/attachments/{att_id}", scenario.thread);
+		let response = scenario
+			.app
+			.api_http
+			.request(http::Method::GET, &download)
+			.header("Authorization", format!("Bearer {}", scenario.token))
+			.send()
+			.await
+			.unwrap();
+		assert_eq!(response.status_code(), 200, "download {att_id}");
+		assert_eq!(response.body().as_ref(), *expected_bytes);
+	}
+
+	// Oversized follow-ups still respect the model input limit.
+	let (status, oversized) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&channel_path,
+		json!({"content":"z".repeat(limit + 256),"idempotency_key":Uuid::new_v4()}),
+	)
+	.await;
+	assert_eq!(status, 400, "{oversized}");
+	assert!(
+		oversized
+			.to_string()
+			.contains("run messages exceed the selected model's input limit"),
+		"{oversized}"
+	);
+
+	let inputs_after_followup = scenario
+		.runtime
+		.store
+		.run_inputs(&TEST_FIXTURE, scenario.run)
+		.await
+		.unwrap();
+	assert_eq!(inputs_after_followup.len(), 5);
+	for (before, after) in initial_inputs.iter().zip(inputs_after_followup.iter()) {
+		assert_eq!(after.seq, before.seq);
+		assert_eq!(after.idempotency_key, before.idempotency_key);
+		assert_eq!(after.message_id, before.message_id);
+		assert_eq!(after.reference_only, before.reference_only);
+	}
+	let followup_input = &inputs_after_followup[4];
+	assert_eq!(followup_input.message_id, Some(followup_message_id));
+	assert!(!followup_input.reference_only);
+	let followup_seq = followup_input.seq;
+
+	let read_log = Arc::new(Mutex::new(Vec::new()));
+	let seen = read_log.clone();
+	scenario.respond_with(move |body| {
+		let context = common::captured_context(body);
+		let snapshot = &context["snapshot"];
+		if !snapshot["turn_instructions"]
+			.to_string()
+			.contains("Run-message catch-up")
+		{
+			// Catch-up saves the summary. The following ordinary inference
+			// advances observed_input_seq after reading the referenced message.
+			assert_eq!(
+				snapshot["run_message_summary"],
+				"The requester wants the three Markdown attachments reviewed."
+			);
+			return Some(call(
+				"thread_read",
+				json!({"kind":"message","id":followup_message_id}),
+			));
+		}
+		let page = snapshot["run_messages"].as_array().unwrap();
+		assert_eq!(page.len(), 1, "previously summarized inputs replayed");
+		assert_eq!(page[0]["seq"], followup_seq);
+		let mut seen = seen.lock().unwrap();
+		if seen.is_empty() {
+			let id = page[0]["record"]["id"].clone();
+			assert_eq!(id, json!(followup_message_id));
+			seen.push(id);
+			return Some(call(
+				"thread_read",
+				json!({"kind":"message","id":followup_message_id}),
+			));
+		}
+		Some(say(
+			"The requester wants the three Markdown attachments reviewed.",
+		))
+	});
+	let after_next_catchup = scenario
+		.advance_until(|run| {
+			run.observed_input_seq >= followup_seq
+				&& run.context.run_message_summary_seq >= followup_seq
+		})
+		.await;
+	assert_eq!(
+		after_next_catchup.context.run_message_summary_seq,
+		followup_seq
+	);
+	assert_eq!(after_next_catchup.observed_input_seq, followup_seq);
+	assert_eq!(*read_log.lock().unwrap(), [json!(followup_message_id)]);
 }

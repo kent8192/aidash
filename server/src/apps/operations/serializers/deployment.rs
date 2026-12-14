@@ -33,10 +33,7 @@ pub struct DeploymentSettings {
 	pub id: String,
 	#[setting(required)]
 	pub endpoint: String,
-	#[setting(required)]
-	#[validate(length(min = 16))]
-	pub api_token: String,
-	#[setting(default = "String::from(\"nats://127.0.0.1:4222\")")]
+	#[setting(default = "String::from(\"tls://127.0.0.1:4222\")")]
 	pub nats_url: String,
 	#[setting(default = "String::from(\"../web/dist\")")]
 	pub web_dir: String,
@@ -285,13 +282,16 @@ impl SettingsValidation for DeploymentSettings {
 		if let Some(key) = &self.key {
 			key.source().map_err(ValidationError::Constraint)?;
 		}
-		let url = reqwest::Url::parse(&self.nats_url).map_err(|_| {
-			ValidationError::Constraint("deployment.nats_url must be a NATS URL".into())
-		})?;
-		if !matches!(url.scheme(), "nats" | "tls" | "ws" | "wss") || url.host_str().is_none() {
-			return Err(ValidationError::Constraint(
-				"deployment.nats_url must identify a NATS server".into(),
-			));
+		aidash_integrations::nats::connection::validate_address(&self.nats_url).map_err(
+			|error| ValidationError::Constraint(format!("deployment.nats_url: {error}")),
+		)?;
+		if let Some(value) = std::env::var_os("AIDASH_ACTIVATION_NATS_URL") {
+			aidash_integrations::nats::connection::validate_address(
+				value.to_str().unwrap_or_default(),
+			)
+			.map_err(|error| {
+				ValidationError::Constraint(format!("AIDASH_ACTIVATION_NATS_URL: {error}"))
+			})?;
 		}
 		Ok(())
 	}
@@ -321,8 +321,7 @@ mod tests {
 
 	fn settings(extra: serde_json::Value) -> DeploymentSettings {
 		let mut value = json!({
-			"id": "aidash://test", "endpoint": "http://localhost",
-			"api_token": "0123456789abcdef"
+			"id": "aidash://test", "endpoint": "http://localhost"
 		});
 		value
 			.as_object_mut()
@@ -412,5 +411,62 @@ mod tests {
 		assert!(problem(json!({"key": {"file": "a", "kms": "b"}})).contains("both file and kms"));
 		assert!(problem(json!({"key": {}})).contains("must name a file or a kms"));
 		assert!(problem(json!({"key": {"file": "  "}})).contains("must not be blank"));
+	}
+
+	#[test]
+	fn task_pod_storage_policy_validates_defaults_bounds_and_small_ceilings() {
+		let defaults = settings(json!({}));
+		check(&defaults).unwrap();
+		let effective = defaults
+			.task_pods
+			.describe(&aidash_domain::scratch::execution_pod::PodCapacityOverride::default());
+		assert_eq!(effective.capacity.storage_bytes, 20 << 30);
+		assert_eq!(effective.start_storage_bytes, 2 << 30);
+		assert_eq!(effective.floor_storage_bytes, 1 << 30);
+		assert!(effective.adaptive_storage);
+
+		let disabled_by_bound = settings(json!({
+			"task_pods": {
+				"maximum": { "adaptive_storage": false }
+			}
+		}));
+		check(&disabled_by_bound).unwrap();
+		assert!(
+			!disabled_by_bound
+				.task_pods
+				.describe(&Default::default())
+				.adaptive_storage
+		);
+
+		let small_ceiling = settings(json!({
+			"task_pods": {
+				"defaults": { "storage_bytes": 512_u64 << 20 }
+			}
+		}));
+		check(&small_ceiling).unwrap();
+		let small_effective = small_ceiling.task_pods.describe(&Default::default());
+		assert_eq!(small_effective.start_storage_bytes, 512 << 20);
+		assert_eq!(small_effective.floor_storage_bytes, 512 << 20);
+
+		assert!(
+			check(&settings(json!({
+				"task_pods": {
+					"defaults": { "adaptive_storage": true },
+					"maximum": { "adaptive_storage": false }
+				}
+			})))
+			.is_err()
+		);
+		assert!(
+			check(&settings(json!({
+				"task_pods": {
+					"defaults": {
+						"storage_bytes": 4_u64 << 30,
+						"start_storage_bytes": 5_u64 << 30
+					}
+				}
+			})))
+			.is_err()
+		);
 	}
 }

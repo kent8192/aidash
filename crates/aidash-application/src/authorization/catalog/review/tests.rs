@@ -1064,3 +1064,28 @@ async fn a_deployment_wide_submission_may_approve_a_dependency_missing_on_other_
 		ApprovalScope::Deployment
 	);
 }
+
+#[rstest]
+#[tokio::test]
+async fn only_a_readable_playbook_in_an_approvers_review_exposes_the_full_document() {
+	let config = json!({"description":"Check a report.","tasks":[{
+	"id":"main","deliverable":"Report","completion_criteria":"Check the report.",
+	"required_byproducts":["report.txt"],
+	"topology":{"participants":[{"id":"worker","kind":"agent","ref":"writer","why":"Write."}],
+	"threads":[],"entry_points":["worker"],"exit_points":["worker"],"why_entry_exit":"Only writer."}
+	}]});
+	let book = entry("playbook", "reports", config.clone());
+	let mut scope = Fixture::new(vec![book.clone()]);
+	let root = reference("reports");
+	let permitted = review(&mut scope, &root).await.unwrap();
+	assert_eq!(permitted.items[0].playbook.as_ref(), Some(&config));
+	assert_eq!(permitted.items[0].digest, Some(digest(&json!(book))));
+	scope.cannot_approve.insert(key("reports", "1.0.0"));
+	let denied = review(&mut scope, &root).await.unwrap();
+	assert!(denied.items[0].playbook.is_none());
+	scope.unreadable.insert(key("reports", "1.0.0"));
+	assert!(matches!(
+		review(&mut scope, &root).await,
+		Err(Error::Forbidden)
+	));
+}

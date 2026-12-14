@@ -22,6 +22,8 @@ import urllib.error
 import urllib.request
 import uuid
 
+from administrator_fixture import administrator_command, administrator_identity, token_from_output
+from cluster_workload_certificates import provision_root, render
 from oidc_fixture import Issuer, generate_key, oidc_environment, relay_container, tenant_administrator
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -104,11 +106,7 @@ class Cluster:
         self.directory = ROOT / "private" / "transaction-acceptance" / self.namespace
         self.directory.mkdir(parents=True)
         self.env = {**os.environ, "KUBECONFIG": str(pathlib.Path(args.kubeconfig).resolve())}
-        self.token = uuid.uuid4().hex
-        # The PostgreSQL image's init script creates both logins (#262):
-        # migrations run as the owner, servers and workers as the server role.
-        self.owner_password = uuid.uuid4().hex
-        self.server_password = uuid.uuid4().hex
+        self.administrator_tokens = {}
         self.nodes = {}
         self.forwards = {}
         self.forward_lock = threading.RLock()
@@ -131,7 +129,8 @@ class Cluster:
                               input=json.dumps(value) if isinstance(value, dict) else value,
                               capture_output=True, text=True, env=self.env, check=check)
 
-    def install_extensions(self, database):
+    def install_extensions(self, node):
+        database = f"tx_{node}"
         # Commit extension creation, then flush the initial crash-safe catalog
         # before a different backend performs index DDL. Each psql attempt is a fresh backend; only preparing is retryable.
         statements = [
@@ -141,7 +140,7 @@ class Cluster:
         deadline = time.monotonic() + 30
         for statement in statements:
             while True:
-                result = self.kube("exec", "postgres-0", "--", "psql", "-U", "aidash", "-d", database,
+                result = self.kube("exec", f"tx-{node}-postgres-0", "--", "psql", "-U", "aidash", "-d", database,
                     "-v", "ON_ERROR_STOP=1", "-c", statement, check=False)
                 with (self.directory / "extension-bootstrap.log").open("a") as log:
                     log.write(f"{database}: {result.returncode}\n{result.stdout}{result.stderr}\n")
@@ -153,23 +152,6 @@ class Cluster:
 
     def apply(self, value):
         self.kube("apply", "-f", "-", value=value)
-
-    def login_url(self, role, node):
-        password = self.owner_password if role == "owner" else self.server_password
-        return f"postgres://aidash_{role}:{password}@postgres:5432/tx_{node}"
-
-    def provision_database(self, node):
-        """Create a node's database as a deployment does: owned by aidash_owner,
-        with the superuser-only extensions and the server's default privileges."""
-        # CREATE DATABASE and ALTER DEFAULT PRIVILEGES are administrative
-        # fixture DDL not supported by SeaQuery's application-schema builders.
-        self.kube("exec", "-i", "postgres-0", "--", "psql", "-U", "aidash", "-d", "postgres",
-            "-v", "ON_ERROR_STOP=1", "-f", "-", value=f"CREATE DATABASE tx_{node} OWNER aidash_owner;\n")
-        self.install_extensions(f"tx_{node}")
-        self.kube("exec", "-i", "postgres-0", "--", "psql", "-U", "aidash", "-d", f"tx_{node}",
-            "-v", "ON_ERROR_STOP=1", "-f", "-", value=(
-            "ALTER DEFAULT PRIVILEGES FOR ROLE aidash_owner GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO aidash_server;\n"
-            "ALTER DEFAULT PRIVILEGES FOR ROLE aidash_owner GRANT USAGE, SELECT ON SEQUENCES TO aidash_server;\n"))
 
     def provision_deployment_key(self, node):
         """Give a Deployment its own Deployment Key (ADR 0064): the Secret holds the
@@ -249,7 +231,7 @@ class Cluster:
         session = self.administrators.get(node)
         if session is None:
             self.reach_issuer()
-            session = tenant_administrator(self.forward(node), BROWSER_ORIGIN, self.issuer, self.token,
+            session = tenant_administrator(self.forward(node), BROWSER_ORIGIN, self.issuer, self.administrator_tokens[node],
                                            self.nodes[node]["tenant"], ADMINISTRATOR, groups=["administrators"])
             self.administrators[node] = session
         # A rollout replaces the Node's port-forward; the session cookie stays valid.
@@ -260,19 +242,38 @@ class Cluster:
         """Like `api`, as Node `node`'s Tenant Administrator."""
         return self.administrator(node).call("GET" if body is None else "POST", path, body)
 
-    def start_migration(self, node):
-        """Apply the native history as the owner; servers refuse pending migrations."""
-        name = f"tx-{node}-migrate"
-        self.apply({"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": name},
-            "spec": {"backoffLimit": 0, "template": {"spec": {"restartPolicy": "Never",
-            "automountServiceAccountToken": False, "containers": [{"name": "migrate", "image": self.args.image,
-            "imagePullPolicy": "IfNotPresent", "args": ["migrate"],
-            "envFrom": [{"secretRef": {"name": f"tx-{node}"}}],
-            "env": [{"name": "DATABASE_URL", "value": self.login_url("owner", node)},
-                    {"name": "AIDASH_DEPLOYMENT_ID", "value": f"aidash://tx-{node:02}"}]}]}}}})
+    def install_node(self, node, count, namespace_uid):
+        release = f"tx-{node}"
+        provision_root(self.apply, release)
+        origins = [MODEL_FIXTURE_ORIGIN, *(f"http://tx-{peer}:8080" for peer in range(count))]
+        resources = render(release, self.namespace, namespace_uid, self.args.image, self.args.postgres_image,
+                           f"tx_{node}", {"deployment": {"id": f"aidash://tx-{node:02}", "endpoint": f"http://{release}:8080"},
+                                          "existingSecret": release, "worker": {"replicas": 0},
+                                          "frontend": {"enabled": False}, "providerCredentials": {"settings": None},
+                                          "keylessEndpoints": {"permittedPrivateOrigins": origins}})
+        for obj in resources:
+            if obj["kind"] == "Deployment":
+                role = obj["metadata"]["labels"]["app.kubernetes.io/component"]
+                obj["metadata"]["name"] = f"{release}-{role}"
+                template = obj["spec"]["template"]
+                template["metadata"]["labels"].update({"app": release, "role": role})
+                pod = template["spec"]
+                for name, additions in self.key_volumes(node).items():
+                    pod.setdefault(name, []).extend(additions)
+                app = pod["containers"][0]
+                app["volumeMounts"].extend([
+                    {"name": "key", "mountPath": KEY_DIRECTORY, "readOnly": True},
+                    {"name": "settings", "mountPath": SETTINGS_OVERLAY, "subPath": "local.toml"}])
+                app["env"].extend([{"name": "RUST_LOG", "value": "aidash=warn"},
+                                   {"name": "AIDASH_API_RATE_BURST", "value": "100000"},
+                                   {"name": "AIDASH_AUTH_RATE_BURST", "value": "100000"}])
+                if role == "server":
+                    pod["containers"].append(relay_container(self.issuer_port, "oidc:8000", ISSUER_IMAGE))
+            self.apply(obj)
+        self.service(release, 8080, {"app": release, "role": "server"})
 
     def await_migration(self, node):
-        name = f"tx-{node}-migrate"
+        name = f"tx-{node}-migrate-1"
         result = self.kube("wait", "--for=condition=complete", f"job/{name}", "--timeout=600s", check=False)
         log = self.kube("logs", f"job/{name}", check=False)
         (self.directory / f"{name}.log").write_text(log.stdout + log.stderr)
@@ -359,10 +360,10 @@ class Cluster:
             raise
 
     def api(self, node, path, body=None, token=None):
-        """Call Node `node` with the api_token, or with a Subject Credential's `token`."""
+        """Call Node `node` with the Host Access token, or with a Subject Credential's `token`."""
         request = urllib.request.Request(self.forward(node) + path,
             data=None if body is None else json.dumps(body).encode(),
-            headers={"Authorization": f"Bearer {token or self.token}", "Content-Type": "application/json"})
+            headers={"Authorization": f"Bearer {token or self.administrator_tokens[node]}", "Content-Type": "application/json"})
         try:
             with urllib.request.urlopen(request, timeout=10) as response:
                 return response.status, json.load(response)
@@ -380,7 +381,7 @@ class Cluster:
     def issue_credential(self, node, tenant, subject):
         """A Tenant's Subject Credential, minted on the host (#484).
 
-        A Deployment Administrator holds no Tenant authority, so the api_token
+        A Deployment Administrator holds no Tenant authority, so the Host Access token
         cannot issue one over HTTP: the command opens the Node's database with
         the server's own settings. The credentials are issued once, before the
         case loop, so they must outlive the whole run: a lifecycle or coordinator
@@ -398,7 +399,7 @@ class Cluster:
     def admit_members(self, count):
         """Give each Tenant a `MEMBER` with a host-issued Subject Credential.
 
-        The api_token still replaces a Tenant's policy. The bundle keeps
+        The Host Access token still replaces a Tenant's policy. The bundle keeps
         `ADMINISTRATOR`, whom approving the Tenant Administrator created.
         Node 0's `MEMBER` submits every transaction, so each other Node's
         Tenant Administrator maps it to that Node's `PEER_SUBJECT`: a
@@ -459,70 +460,34 @@ class Cluster:
             "selected_partition": getattr(self.args, "partition", None),
             "selected_node_counts": self.args.nodes,
             "mixed_version": "not tested; requires a distinct compatible runtime pair"}, indent=2))
-        postgres = {"name": "postgres", "image": self.args.postgres_image, "imagePullPolicy": "IfNotPresent",
-            "args": ["-c", "max_connections=600"], "env": [{"name": "POSTGRES_USER", "value": "aidash"},
-            {"name": "POSTGRES_PASSWORD", "value": self.token}, {"name": "POSTGRES_DB", "value": "aidash_a"},
-            {"name": "AIDASH_OWNER_PASSWORD", "value": self.owner_password},
-            {"name": "AIDASH_SERVER_PASSWORD", "value": self.server_password}],
-            "ports": [{"containerPort": 5432}], "volumeMounts": [{"name": "data", "mountPath": "/var/lib/postgresql/data"}],
-            "readinessProbe": {"exec": {"command": ["pg_isready", "-h", "127.0.0.1", "-U", "aidash", "-d", "aidash_a"]}, "periodSeconds": 2}}
-        self.apply({"apiVersion": "apps/v1", "kind": "StatefulSet", "metadata": {"name": "postgres"},
-            "spec": {"serviceName": "postgres", "replicas": 1, "selector": {"matchLabels": {"app": "postgres"}},
-            "template": {"metadata": {"labels": {"app": "postgres"}}, "spec": {"containers": [postgres]}},
-            "volumeClaimTemplates": [{"metadata": {"name": "data"}, "spec": {"accessModes": ["ReadWriteOnce"],
-            "resources": {"requests": {"storage": "4Gi"}}}}]}})
-        self.service("postgres", 5432, {"app": "postgres"})
-        self.apply({"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "nats"},
-            "spec": {"replicas": 1, "selector": {"matchLabels": {"app": "nats"}}, "template": {
-            "metadata": {"labels": {"app": "nats"}}, "spec": {"containers": [{"name": "nats",
-            "image": "nats:2.12-alpine", "args": ["-js"], "ports": [{"containerPort": 4222}]}]}}}})
-        self.service("nats", 4222, {"app": "nats"})
-        self.rollout("postgres", "statefulset")
-        self.rollout("nats")
         # Servers read the issuer's discovery document when a person logs in.
         self.provision_issuer()
         # Bind the issuer's local port before any Node forward allocates a port.
         self.reach_issuer()
+        namespace_uid = self.kube("get", "namespace", self.namespace, "-o", "jsonpath={.metadata.uid}").stdout
         for node in range(count):
-            # Each node has its own database; there are no runtime cross-DB reads.
-            self.provision_database(node)
             self.apply({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": f"tx-{node}"},
-                "stringData": {"DATABASE_URL": self.login_url("server", node),
-                "AIDASH_API_TOKEN": self.token, **oidc_environment(self.issuer, BROWSER_ORIGIN, idle_seconds=86400)}})
+                        "stringData": {"REINHARDT_SECRET_KEY": uuid.uuid4().hex + uuid.uuid4().hex,
+                                       **oidc_environment(self.issuer, BROWSER_ORIGIN, idle_seconds=86400)}})
             self.provision_deployment_key(node)
-            self.start_migration(node)
-        # Servers and workers start only once every migration is applied.
+            self.install_node(node, count, namespace_uid)
         for node in range(count):
             self.await_migration(node)
-        for node in range(count):
-            for role, replicas in [("server", 1), ("worker", 0)]:
-                name = f"tx-{node}-{role}"
-                labels = {"app": f"tx-{node}", "role": role}
-                self.apply({"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": name},
-                    "spec": {"replicas": replicas, "selector": {"matchLabels": labels}, "template": {
-                    "metadata": {"labels": labels}, "spec": {"automountServiceAccountToken": False,
-                    **self.key_volumes(node),
-                    "terminationGracePeriodSeconds": 25, "containers": [{"name": "aidash", "image": self.args.image,
-                    "imagePullPolicy": "IfNotPresent", "args": [role], "ports": [{"containerPort": 8080}],
-                    "volumeMounts": [{"name": "key", "mountPath": KEY_DIRECTORY, "readOnly": True},
-                                     {"name": "settings", "mountPath": SETTINGS_OVERLAY, "subPath": "local.toml"}],
-                    "envFrom": [{"secretRef": {"name": f"tx-{node}"}}], "env": [
-                    {"name": "AIDASH_DEPLOYMENT_ID", "value": f"aidash://tx-{node:02}"},
-                    {"name": "AIDASH_ENDPOINT", "value": f"http://tx-{node}:8080"},
-                    {"name": "NATS_URL", "value": "nats://nats:4222"}, {"name": "RUST_LOG", "value": "aidash=warn"},
-                    {"name": "AIDASH_API_RATE_BURST", "value": "100000"}, {"name": "AIDASH_AUTH_RATE_BURST", "value": "100000"},
-                    # The memory suites' Keyless model and embedding fixture is an in-cluster Service.
-                    # Registering another Deployment's Node at its Service needs that origin permitted.
-                    {"name": "AIDASH_KEYLESS_PRIVATE_ORIGINS", "value": ",".join([MODEL_FIXTURE_ORIGIN, *(f"http://tx-{peer}:8080" for peer in range(count))])}],
-                    "resources": {"requests": {"cpu": "50m", "memory": "128Mi"}},
-                    **({"readinessProbe": {"httpGet": {"path": "/health", "port": 8080}, "periodSeconds": 1}} if role == "server" else {})},
-                    *([relay_container(self.issuer_port, "oidc:8000", ISSUER_IMAGE)] if role == "server" else [])]}}}})
-            self.service(f"tx-{node}", 8080, {"app": f"tx-{node}", "role": "server"})
+            self.install_extensions(node)
         for node in range(count):
             self.rollout(f"tx-{node}-server")
             self.ready(node)
         images = [(pod["metadata"]["name"], [c.get("imageID") for c in pod.get("status", {}).get("containerStatuses", [])]) for pod in self.pods("role")]
         (self.directory / "images.json").write_text(json.dumps(images, indent=2))
+        for node in range(count):
+            def execute(sql, node=node):
+                self.kube("exec", f"tx-{node}-postgres-0", "--", "psql", "-U", "aidash", "-d", f"tx_{node}",
+                          "-v", "ON_ERROR_STOP=1", "-c", sql)
+            issuer = oidc_environment(self.issuer, BROWSER_ORIGIN)["AIDASH_OIDC_ISSUER"]
+            identity = administrator_identity(execute, issuer)
+            issued = self.kube("exec", f"deployment/tx-{node}-server", "--", "manage",
+                               *administrator_command(identity))
+            self.administrator_tokens[node] = token_from_output(issued.stdout)
         # Each Deployment has one Tenant, and its default Node is what a transaction names.
         for node in range(count):
             tenant = self.api(node, "/api/tenants", {"label": f"tx-{node}"})[1]["name"]
@@ -557,7 +522,7 @@ class Cluster:
         }
 
     def inspect(self, node, transaction, thread, key):
-        result = self.kube("exec", "-i", "postgres-0", "--", "psql", "-U", "aidash", "-d", f"tx_{node}",
+        result = self.kube("exec", "-i", f"tx-{node}-postgres-0", "--", "psql", "-U", "aidash", "-d", f"tx_{node}",
             "-qAt", "-v", "ON_ERROR_STOP=1", "-v", f"transaction={transaction}", "-v", f"thread={thread}",
             "-f", "-", value=self.queries[key] + ";\n")
         return [json.loads(line) for line in result.stdout.splitlines() if line.strip()]

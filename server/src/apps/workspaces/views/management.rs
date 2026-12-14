@@ -166,6 +166,25 @@ pub async fn save_topology(
 }
 
 #[post(
+	"/api/threads/{id}/drafts",
+	name = "thread-playbook-draft",
+	auth = "protected"
+)]
+pub async fn save_playbook_draft(
+	#[inject] service: Depends<CollaborationManagement>,
+	#[inject] actor: Actor,
+	Path(id): Path<Uuid>,
+	request: Request,
+	Json(input): Json<super::super::serializers::management::SaveTopology>,
+) -> ViewResult<Response> {
+	crate::http::response(
+		service
+			.save_playbook_draft(actor, id, request.headers.clone(), input)
+			.await,
+	)
+}
+
+#[post(
 	"/api/threads/{id}/topology/requests",
 	name = "thread-topology-request",
 	auth = "protected"
@@ -213,4 +232,19 @@ pub async fn topology_history(
 	Query(query): Query<super::super::repositories::topology_history::HistoryQuery>,
 ) -> ViewResult<Response> {
 	crate::http::json(service.topology_history(actor, id, query).await)
+}
+
+#[post(
+	"/api/threads/{id}/topology/send-holds/{hold}/lift",
+	name = "thread-send-hold-lift",
+	auth = "protected"
+)]
+pub async fn lift_send_hold(
+	#[inject] service: Depends<CollaborationManagement>,
+	#[inject] actor: Actor,
+	Path((id, hold)): Path<(Uuid, i64)>,
+) -> ViewResult<Response> {
+	// A negative id names no hold: 0 is never assigned, so it is refused as unknown.
+	let hold = u64::try_from(hold).unwrap_or(0);
+	crate::http::json(service.lift_send_hold(actor, id, hold).await)
 }

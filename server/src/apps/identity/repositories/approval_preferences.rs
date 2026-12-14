@@ -375,7 +375,7 @@ pub(crate) async fn configurator_thread(
 		.and_where(Expr::col(("threads", "tenant")).eq(tenant))
 		.and_where(Expr::col(("threads", "created_by")).eq(subject))
 		.and_where(
-			Expr::col(("threads", "saved_topology")).eq(Expr::value(serde_json::json!(
+			Expr::col(("threads", "playbooks")).eq(Expr::value(serde_json::json!(
 				crate::authorization::execution::conductor::FIXED_CONFIGURATOR
 			))),
 		)

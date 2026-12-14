@@ -79,7 +79,7 @@ pub struct ToolAskTarget {
 	pub call: String,
 	pub key: String,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InspectInput {
 	#[serde(default, skip_serializing_if = "Option::is_none")]

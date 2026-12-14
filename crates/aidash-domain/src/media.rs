@@ -39,7 +39,7 @@ pub struct Selection {
 	pub expected_digest: String,
 }
 
-/// A one-inference file reference can additionally name a creator-owned Subnode Area.
+/// A file reference can additionally name a creator-owned Subnode Area.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ModelFileSelection {
@@ -56,8 +56,7 @@ pub struct ModelFileSelection {
 	pub area_id: Option<Uuid>,
 }
 
-/// One input selected for a model request. A file selection keeps its stored
-/// shape.
+/// An input selected for the Run's model. A file selection keeps its stored shape.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum ModelMedia {
@@ -123,6 +122,17 @@ pub struct ThreadAttachmentSelection {
 impl ModelMedia {
 	/// Scratch Space image selection degrades to metadata when the selected model
 	/// cannot accept images. Other selections retain their existing behavior.
+	pub fn same_source(&self, other: &Self) -> bool {
+		match (self, other) {
+			(Self::ThreadAttachment(left), Self::ThreadAttachment(right)) => {
+				left.attachment_id == right.attachment_id
+					&& left.message_id == right.message_id
+					&& left.expected_digest == right.expected_digest
+			}
+			_ => self == other,
+		}
+	}
+
 	pub fn supported_by(&self, modalities: &[String]) -> bool {
 		!matches!(
 			self,
@@ -160,7 +170,7 @@ pub fn selected_attachment(
 	digest: &str,
 ) -> Option<ThreadAttachmentSelection> {
 	history.iter().rev().find_map(|entry| {
-		let crate::context::ContextEvent::Tool { call, result } = &entry.event else {
+		let crate::context::ContextEvent::Tool { call, result, .. } = &entry.event else {
 			return None;
 		};
 		if !crate::tool::thread_tools::is(&call.name, "thread_read")
@@ -216,6 +226,7 @@ mod tests {
 		crate::context::HistoryEntry {
 			seq: 1,
 			event: crate::context::ContextEvent::Tool {
+				media: None,
 				call: crate::provider::ToolCall {
 					id: "c".into(),
 					name: "workspace_read".into(),
@@ -259,5 +270,234 @@ mod tests {
 
 	fn json_completed(attachment: Uuid) -> serde_json::Value {
 		serde_json::json!({"status":"completed","metadata":{"id":attachment}})
+	}
+}
+
+/// An immutable read reference plus the label and modality needed if it cannot be replayed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MediaReference {
+	pub selection: ModelMedia,
+	pub name: String,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub audio: bool,
+}
+
+#[derive(
+	Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema,
+)]
+pub struct MediaKey {
+	pub seq: u64,
+	pub index: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AnchoredMedia {
+	pub key: MediaKey,
+	pub reference: MediaReference,
+}
+
+/// The oldest history prefix replaced to fit. A delivery deferred past this
+/// boundary still has first claim on space when it is finally admitted.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MediaReplay {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub left_out_through: Option<MediaKey>,
+	#[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+	deferred: std::collections::BTreeSet<MediaKey>,
+}
+
+impl MediaReplay {
+	pub fn is_empty(&self) -> bool {
+		self.left_out_through.is_none()
+	}
+
+	pub fn retains(&self, key: MediaKey) -> bool {
+		self.left_out_through.is_none_or(|through| key > through) || self.deferred.contains(&key)
+	}
+
+	pub fn omit_through(
+		&mut self,
+		through: MediaKey,
+		pending: &std::collections::BTreeSet<MediaKey>,
+	) {
+		self.deferred
+			.retain(|key| *key > through || pending.contains(key));
+		self.deferred.extend(pending.iter().copied().filter(|key| {
+			*key <= through && self.left_out_through.is_none_or(|previous| *key > previous)
+		}));
+		self.left_out_through = Some(
+			self.left_out_through
+				.map_or(through, |previous| previous.max(through)),
+		);
+	}
+}
+
+#[derive(Clone, Copy)]
+pub enum MediaOmission {
+	Unavailable,
+	Limit,
+	Unsupported,
+}
+
+impl MediaReference {
+	pub fn modality(&self) -> &'static str {
+		if self.audio { "audio" } else { "image" }
+	}
+
+	pub fn omission(&self, reason: MediaOmission) -> crate::provider::ContentPart {
+		crate::provider::ContentPart::Text(self.omission_text(reason))
+	}
+
+	pub fn omission_text(&self, reason: MediaOmission) -> String {
+		let kind = self.modality();
+		let name = &self.name;
+		match reason {
+			MediaOmission::Unavailable => format!(
+				"[{name}: {kind} no longer available; its source was removed or your access to it ended]"
+			),
+			MediaOmission::Limit => {
+				// A page image is reread by its page; other media by the read
+				// that selected them.
+				let again = if matches!(self.selection, ModelMedia::PageImage(_)) {
+					"the page"
+				} else {
+					"it"
+				};
+				format!(
+					"[{name}: {kind} left out of this request to fit the model's limits; read {again} again to see it]"
+				)
+			}
+			MediaOmission::Unsupported => {
+				let title = if self.audio { "Audio" } else { "Image" };
+				let plural = if self.audio { "audio" } else { "images" };
+				format!("[{title} omitted: the current model does not read {plural}]")
+			}
+		}
+	}
+}
+
+/// On overflow, replace at least one quarter of resident entries at a time.
+pub fn eviction_start(resident_count: usize, first_excess: usize) -> usize {
+	first_excess.min(resident_count - resident_count.div_ceil(4))
+}
+
+/// Remaining capacity after admission of the new batch.
+#[derive(Clone, Copy)]
+pub struct MediaLimits {
+	pub tokens: usize,
+	pub images: usize,
+	pub bytes: usize,
+}
+
+impl MediaLimits {
+	pub fn admit(&mut self, cost: Self) -> bool {
+		if cost.tokens > self.tokens || cost.images > self.images || cost.bytes > self.bytes {
+			return false;
+		}
+		self.tokens -= cost.tokens;
+		self.images -= cost.images;
+		self.bytes -= cost.bytes;
+		true
+	}
+}
+
+#[cfg(test)]
+mod history_tests {
+	use super::*;
+
+	#[test]
+	fn omission_text_explains_the_cause_at_the_page() {
+		let page = MediaReference {
+			selection: ModelMedia::PageImage(
+				serde_json::from_value(serde_json::json!({
+					"page_image": "image-digest",
+					"page": 12,
+					"source_path": "books/x.pdf",
+					"source_digest": "pdf-digest",
+				}))
+				.unwrap(),
+			),
+			name: "Page 12 of books/x.pdf".into(),
+			audio: false,
+		};
+		let scratch = MediaReference {
+			selection: ModelMedia::ScratchImage(ScratchImageSelection {
+				scratch_path: "plots/a.png".into(),
+				expected_digest: "digest".into(),
+			}),
+			name: "plots/a.png".into(),
+			audio: false,
+		};
+		assert_eq!(
+			scratch.omission_text(MediaOmission::Limit),
+			"[plots/a.png: image left out of this request to fit the model's limits; read it again to see it]"
+		);
+		assert_eq!(
+			page.omission_text(MediaOmission::Unavailable),
+			"[Page 12 of books/x.pdf: image no longer available; its source was removed or your access to it ended]"
+		);
+		assert_eq!(
+			page.omission_text(MediaOmission::Limit),
+			"[Page 12 of books/x.pdf: image left out of this request to fit the model's limits; read the page again to see it]"
+		);
+		assert_eq!(
+			page.omission_text(MediaOmission::Unsupported),
+			"[Image omitted: the current model does not read images]"
+		);
+	}
+
+	#[test]
+	fn deferred_delivery_survives_an_eviction_past_its_anchor() {
+		let key = |seq| MediaKey { seq, index: 0 };
+		let mut replay = MediaReplay::default();
+		replay.omit_through(key(4), &[key(2)].into());
+		let mut replay: MediaReplay =
+			serde_json::from_value(serde_json::to_value(replay).unwrap()).unwrap();
+		assert!(!replay.retains(key(1)));
+		assert!(replay.retains(key(2)));
+		assert!(!replay.retains(key(3)));
+		assert!(replay.retains(key(5)));
+		replay.omit_through(key(2), &Default::default());
+		assert!(!replay.retains(key(2)));
+		assert_eq!(replay.left_out_through, Some(key(4)));
+	}
+
+	#[test]
+	fn limits_evict_an_oldest_suffix_and_advance_in_chunks() {
+		let cost = MediaLimits {
+			tokens: 10,
+			images: 1,
+			bytes: 100,
+		};
+		for capacity in [
+			MediaLimits {
+				tokens: 70,
+				images: 100,
+				bytes: 10_000,
+			},
+			MediaLimits {
+				tokens: 1000,
+				images: 7,
+				bytes: 10_000,
+			},
+			MediaLimits {
+				tokens: 1000,
+				images: 100,
+				bytes: 700,
+			},
+		] {
+			let mut limits = capacity;
+			let mut newest_first = (1..=8).rev();
+			let first_excess = newest_first.position(|_| !limits.admit(cost)).unwrap();
+			assert_eq!(first_excess, 7);
+			let through = (1..=8).rev().nth(eviction_start(8, first_excess)).unwrap();
+			assert_eq!(through, 2);
+			assert_eq!(
+				(1..=8).filter(|seq| *seq > through).collect::<Vec<_>>(),
+				[3, 4, 5, 6, 7, 8]
+			);
+		}
 	}
 }

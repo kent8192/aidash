@@ -110,7 +110,7 @@ async fn state_statement_count_is_bounded_with_denied_provenance_and_human_reque
 	}));
 	let (status, body) = common::request(
 		&app,
-		&f.config.api_token,
+		&common::administrator_token(&f.store.pool).await,
 		"POST",
 		"/api/authorization/acme",
 		json!({"expected_revision":1,"bundle":bundle}),

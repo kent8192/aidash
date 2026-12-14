@@ -13,7 +13,7 @@ from unittest.mock import Mock
 from uuid import uuid4
 
 import runner_log
-from control import Handler
+from handler_fixture import Handler
 from execution_pod import ExecutionPodError, stale_generation
 from runner_log import logfmt_value, parse_traceparent
 from task_pods import TaskPods

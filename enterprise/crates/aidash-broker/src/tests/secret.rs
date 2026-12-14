@@ -47,6 +47,7 @@ const HOST: &str = "upstream.test";
 #[derive(Default)]
 struct SealedSource {
 	reads: AtomicUsize,
+	requested: Mutex<Vec<(String, String)>>,
 	unavailable: AtomicBool,
 	store_unavailable: AtomicBool,
 	payload: Mutex<Vec<u8>>,
@@ -58,8 +59,16 @@ impl SealedSource {
 }
 #[async_trait]
 impl SealedSecretSource for SealedSource {
-	async fn access(&self, _: &str, _: &str) -> Result<Zeroizing<Vec<u8>>, KeyMaterialError> {
+	async fn access(
+		&self,
+		resource: &str,
+		version: &str,
+	) -> Result<Zeroizing<Vec<u8>>, KeyMaterialError> {
 		self.reads.fetch_add(1, Ordering::SeqCst);
+		self.requested
+			.lock()
+			.unwrap()
+			.push((resource.to_owned(), version.to_owned()));
 		if self.store_unavailable.load(Ordering::SeqCst) {
 			return Err(KeyMaterialError::StoreUnavailable);
 		}
@@ -237,6 +246,7 @@ impl SecretFixture {
 				(SERVER_KID.into(), "aidash-server".into()),
 				(WORKER_KID.into(), "aidash-worker".into()),
 			]),
+			webhook_issuers: BTreeMap::from([(SERVER_KID.into(), "aidash-server".into())]),
 			requests_per_second: 100.0,
 			burst: 100,
 			timeout: Duration::from_secs(5),
@@ -1144,4 +1154,164 @@ async fn audits_are_recorded_for_rejected_and_accepted_requests() {
 	assert_eq!(refused["tenant"], "tenant-a");
 	assert_eq!(refused["host"], "other.test");
 	assert_eq!(refused["subject"], "run");
+}
+
+const WEBHOOK_BODY: &[u8] = br#"{ "event": "canary-body-never-logged" }"#;
+const WEBHOOK_SIGNATURE: &str =
+	"sha256=688da223d1841e4a061abf51759f51f3927913565442cdc599e5aa8eb8a3e568";
+
+fn webhook_claims(fixture: &SecretFixture) -> aidash_capability::webhook::Claims {
+	let former = fixture.claims();
+	aidash_capability::webhook::Claims {
+		iss: former.iss,
+		aud: aidash_capability::webhook::audience(&former.aud),
+		iat: former.iat,
+		exp: former.exp,
+		jti: former.jti,
+		kid: former.kid,
+		tenant: former.tenant,
+		trigger: uuid::Uuid::now_v7(),
+		version: "1".into(),
+	}
+}
+
+async fn verify_webhook(
+	fixture: &SecretFixture,
+	token: &str,
+	signature: &str,
+	body: Vec<u8>,
+) -> Response {
+	use aidash_capability::webhook;
+	fixture
+		.broker
+		.clone()
+		.router()
+		.oneshot(
+			Request::builder()
+				.method("POST")
+				.uri(webhook::VERIFY_PATH)
+				.header(webhook::TOKEN_HEADER, token)
+				.header(webhook::SIGNATURE_HEADER, signature)
+				.body(Body::from(body))
+				.unwrap(),
+		)
+		.await
+		.unwrap()
+}
+
+#[tokio::test]
+async fn webhook_checks_the_pinned_version_and_never_returns_any_payload() {
+	use aidash_capability::webhook;
+	let f = SecretFixture::new().await;
+	let mut claims = webhook_claims(&f);
+	let resource = format!(
+		"projects/1234/secrets/aidash-test-tsec-webhook-{}",
+		claims.trigger
+	);
+	let seal = |value: &str| {
+		webhook::seal(&claims.tenant, claims.trigger, &value.to_owned().into())
+			.unwrap()
+			.to_vec()
+	};
+	f.source.payload(seal("fixture-webhook-secret"));
+	let first = webhook::mint(&claims, &f.server_signer).await.unwrap();
+	let token = first.expose_secret();
+	for (body, valid) in [(WEBHOOK_BODY, true), (b"{}", false)] {
+		let response = verify_webhook(&f, token, WEBHOOK_SIGNATURE, body.to_vec()).await;
+		assert_eq!(response.status(), 200);
+		assert_eq!(json_body(response).await, json!({"valid": valid}));
+	}
+	assert_eq!(
+		f.source.requested.lock().unwrap().as_slice(),
+		&[
+			(resource.clone(), "1".into()),
+			(resource.clone(), "1".into())
+		]
+	);
+
+	// An in-flight token naming a disabled old version must bypass the cache.
+	f.source.unavailable.store(true, Ordering::SeqCst);
+	let response = verify_webhook(&f, token, WEBHOOK_SIGNATURE, WEBHOOK_BODY.to_vec()).await;
+	assert_eq!(response.status(), 200);
+	assert_eq!(json_body(response).await, json!({"valid": false}));
+
+	f.source.unavailable.store(false, Ordering::SeqCst);
+	f.source.payload(seal("fixture-webhook-replacement"));
+	claims.version = "2".into();
+	let replacement = webhook::mint(&claims, &f.server_signer).await.unwrap();
+	let replacement_signature =
+		"sha256=6e99d85e44d39ae62f4e49b0f6f61b666840d5938045d16cfc37ff429afdd4c9";
+	for (signature, valid) in [(replacement_signature, true), (WEBHOOK_SIGNATURE, false)] {
+		let response = verify_webhook(
+			&f,
+			replacement.expose_secret(),
+			signature,
+			WEBHOOK_BODY.to_vec(),
+		)
+		.await;
+		assert_eq!(response.status(), 200);
+		assert_eq!(json_body(response).await, json!({"valid": valid}));
+	}
+	assert_eq!(
+		f.source.requested.lock().unwrap().last(),
+		Some(&(resource, "2".into()))
+	);
+
+	f.source.store_unavailable.store(true, Ordering::SeqCst);
+	let response = verify_webhook(
+		&f,
+		replacement.expose_secret(),
+		replacement_signature,
+		WEBHOOK_BODY.to_vec(),
+	)
+	.await;
+	assert_eq!(response.status(), 503);
+	let response = verify_webhook(
+		&f,
+		replacement.expose_secret(),
+		replacement_signature,
+		vec![0; aidash_domain::duties::events::MAX_EVENT_BYTES + 1],
+	)
+	.await;
+	assert_eq!(response.status(), 413);
+}
+
+#[tokio::test]
+async fn webhook_and_tenant_secret_tokens_cannot_cross_operations() {
+	use aidash_capability::webhook;
+	let f = SecretFixture::new().await;
+	let mut claims = webhook_claims(&f);
+	let webhook_token = webhook::mint(&claims, &f.server_signer).await.unwrap();
+	let secret_token = mint_secret(&f.claims(), &f.server_signer).await.unwrap();
+	let response = verify_webhook(
+		&f,
+		secret_token.expose_secret(),
+		WEBHOOK_SIGNATURE,
+		WEBHOOK_BODY.to_vec(),
+	)
+	.await;
+	assert_eq!(response.status(), 401);
+	let response = f
+		.request_token(
+			webhook_token.expose_secret(),
+			"GET",
+			"/v1/forward/api/test",
+			Body::empty(),
+		)
+		.await;
+	assert_eq!(response.status(), 401);
+
+	claims.iss = "aidash-worker".into();
+	claims.kid = WORKER_KID.into();
+	let worker = InMemorySigner::new(WORKER_KID.into(), [9; 32]);
+	let token = webhook::mint(&claims, &worker).await.unwrap();
+	let response = verify_webhook(
+		&f,
+		token.expose_secret(),
+		WEBHOOK_SIGNATURE,
+		WEBHOOK_BODY.to_vec(),
+	)
+	.await;
+	assert_eq!(response.status(), 401);
+	assert_eq!(f.source.reads.load(Ordering::SeqCst), 0);
 }

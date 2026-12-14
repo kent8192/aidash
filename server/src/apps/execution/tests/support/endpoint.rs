@@ -4,8 +4,13 @@ use futures_util::{
 	FutureExt,
 	future::{BoxFuture, Shared},
 };
+#[path = "administrator.rs"]
+mod administrator;
 #[path = "browser_context.rs"]
 mod browser_context;
+#[allow(unused_imports)]
+pub use administrator::{administrator_identity, administrator_token};
+
 #[path = "settings.rs"]
 mod settings;
 #[path = "tenant_roots.rs"]
@@ -32,9 +37,9 @@ fn relax_the_endpoint_request_budget() {
 use std::sync::Arc;
 #[allow(unused_imports)] // Only suites that create Tenants under fixed names use these.
 pub use tenant_roots::{
-	admitted_run, approve_agent, approve_agent_on, default_node, issued_credential, local_run,
-	remote_run, remote_run_in, replace_policy, second_node_in, subject_claim, subject_credential,
-	tenant_root, tenant_root_in, tenant_scope, tenant_token,
+	admitted_run, approve_agent, approve_agent_on, default_node, egress_run, issued_credential,
+	local_run, remote_run, remote_run_in, replace_policy, second_node_in, subject_claim,
+	subject_credential, tenant_root, tenant_root_in, tenant_scope, tenant_token,
 };
 
 #[allow(dead_code)] // Each app suite consumes a different subset of the shared fixture.
@@ -130,7 +135,10 @@ fn endpoint_client(
 			client
 				.set_header(
 					"Authorization",
-					&format!("Bearer {}", endpoint_runtime.await.runtime.config.api_token),
+					&format!(
+						"Bearer {}",
+						administrator_token(&endpoint_runtime.await.runtime.store.pool).await
+					),
 				)
 				.await
 				.unwrap();

@@ -81,9 +81,15 @@ async fn the_preview_gateway_outlives_running_out_of_descriptors(
 	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let address: SocketAddr = listener.local_addr().unwrap();
 	let (stop, stopping) = tokio::sync::watch::channel(false);
+	let pool = sqlx::PgPool::connect(&common::with_login(&url, "aidash_preview"))
+		.await
+		.unwrap();
+	let store = aidash_server::store::Store::from_pool(pool, f.store.deployment.clone())
+		.await
+		.unwrap();
 	let gateway = tokio::spawn(aidash_integrations::preview::serve(
 		listener,
-		aidash_server::capabilities::preview_gateway_for_test(f.store.clone(), "localhost"),
+		aidash_server::capabilities::preview_gateway_for_test(store, "localhost"),
 		stopping,
 	));
 	let host = format!("{}.localhost", PreviewLabel::generate().unwrap().as_str());

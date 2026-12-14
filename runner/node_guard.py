@@ -32,6 +32,7 @@ RUNSC_BINARY = os.environ.get('AIDASH_RUNSC_BINARY', '/usr/local/bin/runsc')
 CTR_BINARY = os.environ.get('AIDASH_CTR_BINARY', '/usr/bin/ctr')
 CGROUP_ROOT = Path(os.environ.get('AIDASH_CGROUP_ROOT', '/sys/fs/cgroup'))
 KUBELET_PODS = Path('/var/lib/kubelet/pods')
+MOUNTINFO = Path('/proc/self/mountinfo')
 SENTRY_BINARIES = tuple(json.loads(os.environ.get('AIDASH_SENTRY_BINARIES',
     '["/usr/local/bin/runsc", "/usr/local/bin/gvisor-bin/gvisor_sentry"]')))
 NAMESPACE = os.environ.get('AIDASH_SANDBOX_NAMESPACE', 'aidash-sandbox')
@@ -326,11 +327,12 @@ def filesystem_capacity(size, page_size):
     return ((size + page_size - 1) // page_size) * page_size
 
 
-def scratch_capacity(pod_uid, requested_bytes):
-    """Prove the single Scratch PVC has a filesystem no larger than its budget."""
+def _find_scratch_mount(pod_uid, volume_name=None):
+    """Locate the single persistent volume directory for a Pod UID without following symlinks."""
     pod_uid = str(uuid.UUID(pod_uid))
-    if type(requested_bytes) is not int or requested_bytes <= 0:
-        raise ValueError('positive Scratch Space capacity required')
+    if volume_name is not None:
+        if not isinstance(volume_name, str) or not re.fullmatch(r'[a-z0-9]([-a-z0-9.]*[a-z0-9])?', volume_name):
+            raise ValueError('invalid persistent volume name')
     root = KUBELET_PODS / pod_uid / 'volumes'
     candidates = []
     for plugin in ('kubernetes.io~csi', 'kubernetes.io~local-volume',
@@ -346,14 +348,57 @@ def scratch_capacity(pod_uid, requested_bytes):
             mount = volume / 'mount' if plugin == 'kubernetes.io~csi' else volume
             if mount.is_symlink() or not mount.is_dir():
                 raise ValueError('unsafe persistent volume mount')
-            candidates.append(mount)
+            candidates.append((volume.name, mount))
     if len(candidates) != 1:
         raise ValueError('exactly one persistent volume required')
-    fs = os.statvfs(candidates[0])
+    found_volume, mount = candidates[0]
+    if volume_name is not None and found_volume != volume_name:
+        raise ValueError('mounted persistent volume does not match bound claim')
+    return found_volume, mount
+
+
+def scratch_capacity(pod_uid, requested_bytes):
+    """Prove the single Scratch PVC has a filesystem no larger than its budget."""
+    if type(requested_bytes) is not int or requested_bytes <= 0:
+        raise ValueError('positive Scratch Space capacity required')
+    _, mount = _find_scratch_mount(pod_uid)
+    fs = os.statvfs(mount)
     capacity = fs.f_blocks * fs.f_frsize
     if capacity <= 0 or capacity > requested_bytes:
         raise ValueError('Scratch Space filesystem capacity is not enforced')
     return capacity
+
+
+def read_storage_usage(pod_uid, volume_name):
+    """Read host-side statvfs usage of a Pod's verified mounted persistent volume."""
+    if not volume_name:
+        raise ValueError('bound persistent volume name required')
+    found_volume, mount = _find_scratch_mount(pod_uid, volume_name=volume_name)
+    if not MOUNTINFO.is_file():
+        raise ValueError('mountinfo unavailable')
+    mount_options = None
+    target = str(mount)
+    for line in MOUNTINFO.read_text().splitlines():
+        parts = line.split()
+        if len(parts) >= 6 and parts[4] == target:
+            mount_options = parts[5].split(',')
+    if mount_options is None:
+        raise ValueError('persistent volume is not mounted')
+    if 'rw' not in mount_options:
+        raise ValueError('persistent volume is not mounted read-write')
+    fs = os.statvfs(mount)
+    capacity_bytes = fs.f_blocks * fs.f_frsize
+    if capacity_bytes <= 0:
+        raise ValueError('persistent volume filesystem capacity unavailable')
+    used_bytes = max(0, (fs.f_blocks - fs.f_bfree) * fs.f_frsize)
+    available_bytes = max(0, fs.f_bavail * fs.f_frsize)
+    return {
+        'volume_name': found_volume,
+        'capacity_bytes': capacity_bytes,
+        'used_bytes': used_bytes,
+        'available_bytes': available_bytes,
+        'sampled_at': time.time(),
+    }
 
 
 def sentry_cgroup(pid):
@@ -362,6 +407,51 @@ def sentry_cgroup(pid):
     if '..' in Path(hierarchy).parts:
         raise ValueError('invalid Sentry cgroup path')
     return CGROUP_ROOT / hierarchy.lstrip('/')
+
+
+def pod_cgroup(sentry, pod_uid):
+    """The Sentry's pod-level ancestor, named after the Kubernetes Pod UID.
+
+    systemd names use the UID with underscores (``pod<uid>.slice``); the cgroupfs
+    driver keeps the dashes (``pod<uid>``).  The Sentry itself sits in the
+    container scope one level below.  Never return an ancestor outside the
+    configured cgroup root.
+    """
+    uid = str(uuid.UUID(pod_uid))
+    systemd = 'pod' + uid.replace('-', '_') + '.slice'
+    cgroupfs = 'pod' + uid
+    for parent in (sentry, *sentry.parents):
+        if not parent.is_relative_to(CGROUP_ROOT):
+            break
+        if parent.name.endswith(systemd) or parent.name == cgroupfs:
+            return parent
+    raise ValueError('execution pod cgroup not found')
+
+
+def read_pod_usage(sentry, pod_uid):
+    """Read the host-side memory and CPU counters of the Pod from its cgroup."""
+    group = pod_cgroup(sentry, pod_uid)
+    memory_current = int((group / 'memory.current').read_text().strip())
+    peak = group / 'memory.peak'
+    memory_peak = int(peak.read_text().strip()) if peak.exists() else memory_current
+    maximum = (group / 'memory.max').read_text().strip()
+    usage = None
+    for line in (group / 'cpu.stat').read_text().splitlines():
+        fields = line.split()
+        if len(fields) == 2 and fields[0] == 'usage_usec':
+            usage = int(fields[1])
+            break
+    if usage is None or memory_current < 0:
+        raise ValueError('execution pod cgroup usage unavailable')
+    return {
+        'memory_current_bytes': memory_current,
+        'memory_peak_bytes': memory_peak,
+        'memory_limit_bytes': None if maximum == 'max' else int(maximum),
+        'cpu_usage_usec': usage,
+        # Informational: the Runner timestamps its own sample ring so a node
+        # clock skew cannot reorder samples.
+        'sampled_at': time.time(),
+    }
 
 
 def pid_counter(directory):
@@ -685,6 +775,16 @@ def handle(request):
             # independently checked by the immutable admission probe.
             result['processes'] = request['processes']
             return result
+        if op == 'v2_usage':
+            if request.get('protocol') != 'aidash-runner/2':
+                raise ValueError('Execution Pod protocol required')
+            return read_pod_usage(sentry_cgroup(state['pid']), pod)
+        if op == 'v2_storage_usage':
+            if request.get('protocol') != 'aidash-runner/2':
+                raise ValueError('Execution Pod protocol required')
+            if state.get('status') not in ('running', 'paused'):
+                raise ValueError('live Execution Pod required')
+            return read_storage_usage(pod, request.get('volume_name'))
         if op == 'status':
             return {'status': state['status'], 'termination_confirmed':state['status']=='stopped'}
         if op == 'freeze':

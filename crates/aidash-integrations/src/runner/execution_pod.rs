@@ -216,6 +216,15 @@ impl RunnerHttp {
 		body: &Value,
 		binding: &aidash_application::scratch::space_base::TaskPlacement,
 	) -> Result<Value> {
+		self.prepare_at_placement(path, body, binding).await?.await
+	}
+
+	async fn prepare_at_placement<'a>(
+		&'a self,
+		path: &str,
+		body: &Value,
+		binding: &aidash_application::scratch::space_base::TaskPlacement,
+	) -> Result<impl Future<Output = Result<Value>> + use<'a>> {
 		let deadline = pod_timeout(path, body);
 		let mut body = body.clone();
 		let fields = body
@@ -228,9 +237,11 @@ impl RunnerHttp {
 		{
 			return Err(aidash_application::Error::Forbidden.into());
 		}
-		let deadline_at = if let Some(directory) = &self.directory {
-			let cleanup =
-				matches!(
+		// Ownership comes only from the authoritative directory on this request.
+		fields.remove("confirmed_layer_owner");
+		let deadline_at =
+			if let Some(directory) = &self.directory {
+				let cleanup = matches!(
 					path,
 					"/v2/pods/delete"
 						| "/v2/pods/stop" | "/v2/files/clear-status"
@@ -243,10 +254,29 @@ impl RunnerHttp {
 						| "/v2/layer/prune-chunk"
 						| "/v2/files/usage"
 				);
-			directory.expires_at(binding.fence, cleanup).await?
-		} else {
-			(chrono::Utc::now() + chrono::Duration::seconds(30)).timestamp()
-		};
+				let expires = directory.expires_at(binding, cleanup).await?;
+				if matches!(
+					path,
+					"/v2/pods/ensure"
+						| "/v2/pods/delete"
+						| "/v2/runs/stop" | "/v2/runs/stop_sessions"
+						| "/v2/layer/checkpoint"
+						| "/v2/layer/quiesce"
+				) {
+					fields.insert(
+						"confirmed_layer_owner".into(),
+						json!({
+							"fence": binding.fence,
+							"layer_id": binding.layer_id,
+							"scratch_space_id": binding.scratch_space_id,
+							"expires_at": expires,
+						}),
+					);
+				}
+				expires
+			} else {
+				(chrono::Utc::now() + chrono::Duration::seconds(30)).timestamp()
+			};
 		fields.insert("lease_expires_at".into(), json!(deadline_at));
 		fields.insert(
 			"placement".into(),
@@ -257,8 +287,8 @@ impl RunnerHttp {
 			binding.fence.task_id,
 			path.trim_start_matches("/v2/")
 		);
-		self.pod_http(&route, &body, deadline, Some(&binding.fence))
-			.await
+		let fence = binding.fence;
+		Ok(async move { self.pod_http(&route, &body, deadline, Some(&fence)).await })
 	}
 
 	/// One Runner request inside its own `runner.call` span, whose context the
@@ -290,37 +320,11 @@ impl RunnerHttp {
 		deadline: Duration,
 		fence: Option<&aidash_domain::scratch::execution_pod::ExecutionFence>,
 	) -> Result<Value> {
-		let url = reqwest::Url::parse(&self.endpoint)
-			.map_err(|_| aidash_application::Error::Invalid("invalid runner endpoint".into()))?;
-		if url.scheme() != "https"
-			&& !(url.scheme() == "http"
-				&& url.host_str().is_some_and(|host| {
-					matches!(host, "127.0.0.1" | "[::1]") || host.ends_with(".svc.cluster.local")
-				})) {
-			return Err(aidash_application::Error::Invalid(
-				"runner transport requires TLS, loopback or a cluster Service".into(),
-			)
-			.into());
-		}
-		let token = self
-			.credentials
-			.resolve(&self.credential_env)
-			.map_err(|_| {
-				aidash_application::Error::Conflict(
-					"RUNTIME_UNAVAILABLE: runner credential unavailable".into(),
-				)
-			})?;
-		let client = reqwest::Client::builder()
-			.no_proxy()
-			.redirect(reqwest::redirect::Policy::none())
-			.build()
-			.map_err(crate::http_error)?;
+		let client = self.tls.client(&self.endpoint).await?;
 
 		let trace = crate::telemetry::traceparent();
 		let (status, value): (_, Value) = tokio::time::timeout(deadline, async {
-			let mut request = client
-				.post(format!("{}{path}", self.endpoint.trim_end_matches('/')))
-				.bearer_auth(token);
+			let mut request = client.post(format!("{}{path}", self.endpoint.trim_end_matches('/')));
 			if let Some(trace) = &trace {
 				request = request.header("traceparent", &trace.header);
 			}
@@ -683,8 +687,7 @@ impl RunnerHttp {
 		.collect();
 		let target = Target {
 			endpoint: self.endpoint.clone(),
-			credential_env: self.credential_env.clone(),
-			credentials: self.credentials.clone(),
+			tls: self.tls.clone(),
 			tenant: bound.tenant.clone(),
 			space: bound.placement.scratch_space_id,
 			blobs: bound.blobs.clone(),
@@ -749,12 +752,57 @@ impl RunnerHttp {
 		&self,
 		binding: &aidash_application::scratch::space_base::TaskPlacement,
 		stint: uuid::Uuid,
+		base: uuid::Uuid,
+		inherited: Option<uuid::Uuid>,
 	) -> Result<Value> {
-		self.at_placement("/v2/layer/checkpoint", &json!({"stint_id":stint}), binding)
-			.await
+		self.at_placement(
+			"/v2/layer/checkpoint",
+			&json!({
+				"stint_id":stint, "versions":{"base":base,"inherited":inherited}
+			}),
+			binding,
+		)
+		.await
 	}
-	/// Prune the Folded Layer's regenerable bytes. `false` reports that the
-	/// Layer volume is already gone, so there is nothing left to retain.
+
+	/// Inspect both sidecars even if the PVC vanished. Never start a reader.
+	pub async fn inspect_checkpoint(
+		&self,
+		binding: &aidash_application::scratch::space_base::TaskPlacement,
+		stint: uuid::Uuid,
+	) -> Result<Value> {
+		self.at_placement(
+			"/v2/layer/checkpoint",
+			&json!({"stint_id":stint,"inspect_only":true}),
+			binding,
+		)
+		.await
+	}
+
+	/// Only the typed refusal confirms absence. A successful prune response is
+	/// insufficient, including from a Runner that does not support this check.
+	pub async fn confirm_missing_layer(
+		&self,
+		binding: &aidash_application::scratch::space_base::TaskPlacement,
+	) -> Result<bool> {
+		match self
+			.at_placement("/v2/layer/prune", &json!({"confirm_missing":true}), binding)
+			.await
+		{
+			Err(ExecutionPodError::Remote {
+				code: ExecutionPodErrorCode::LayerGone,
+				..
+			}) => Ok(true),
+			Err(ExecutionPodError::Remote {
+				code:
+					ExecutionPodErrorCode::LayerPresent | ExecutionPodErrorCode::UnconfirmedLayerVolume,
+				..
+			}) => Ok(false),
+			result => result.map(|_| false),
+		}
+	}
+
+	/// A missing volume still needs preservation and a second check.
 	pub async fn prune_layer(
 		&self,
 		binding: &aidash_application::scratch::space_base::TaskPlacement,
@@ -847,11 +895,33 @@ impl RunnerHttp {
 		offset: u64,
 		limit: u64,
 	) -> Result<Vec<u8>> {
+		self.read_capture(binding, stint, offset, limit, false)
+			.await
+	}
+
+	pub async fn marker_chunk(
+		&self,
+		binding: &aidash_application::scratch::space_base::TaskPlacement,
+		stint: uuid::Uuid,
+		offset: u64,
+	) -> Result<Vec<u8>> {
+		self.read_capture(binding, stint, offset, 1 << 20, true)
+			.await
+	}
+
+	async fn read_capture(
+		&self,
+		binding: &aidash_application::scratch::space_base::TaskPlacement,
+		stint: uuid::Uuid,
+		offset: u64,
+		limit: u64,
+		marker: bool,
+	) -> Result<Vec<u8>> {
 		use base64::{Engine as _, engine::general_purpose::STANDARD};
 		let r = self
 			.at_placement(
 				"/v2/layer/read",
-				&json!({"stint_id":stint,"offset":offset,"limit":limit}),
+				&json!({"stint_id":stint,"offset":offset,"limit":limit,"marker":marker}),
 				binding,
 			)
 			.await?;
@@ -877,18 +947,31 @@ impl RunnerHttp {
 		binding: &aidash_application::scratch::space_base::TaskPlacement,
 		stint: uuid::Uuid,
 	) -> Result<()> {
-		let r = self
-			.at_placement("/v2/layer/release", &json!({"stint_id":stint}), binding)
+		self.prepare_checkpoint_release(binding, stint).await?.await
+	}
+
+	/// Validate the cleanup lease while the placement is still visible.
+	/// Poll the returned request only after committing the saved Layer.
+	pub async fn prepare_checkpoint_release<'a>(
+		&'a self,
+		binding: &aidash_application::scratch::space_base::TaskPlacement,
+		stint: uuid::Uuid,
+	) -> Result<impl Future<Output = Result<()>> + use<'a>> {
+		let request = self
+			.prepare_at_placement("/v2/layer/release", &json!({"stint_id":stint}), binding)
 			.await?;
-		if r["released"] != true {
-			return Err(aidash_application::Error::upstream(
-				Service::Runner,
-				"call Runner",
-				"checkpoint cleanup unconfirmed",
-			)
-			.into());
-		}
-		Ok(())
+		Ok(async move {
+			let r = request.await?;
+			if r["released"] != true {
+				return Err(aidash_application::Error::upstream(
+					Service::Runner,
+					"call Runner",
+					"checkpoint cleanup unconfirmed",
+				)
+				.into());
+			}
+			Ok(())
+		})
 	}
 }
 

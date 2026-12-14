@@ -104,7 +104,7 @@ impl ProviderAuthorizations {
 		let provider = Provider::credential(&provider)?;
 		let origin = origin.ok_or(Error::Forbidden)?;
 		let session = oidc::browser_session_from_headers(f, &headers).await?;
-		if session.id != origin.session.id {
+		if session.id != origin.session()?.id {
 			return Err(Error::Forbidden);
 		}
 		let context = headers
@@ -228,7 +228,7 @@ impl ProviderAuthorizations {
 			pending.context.parse().map_err(|_| Error::Unauthorized)?,
 		);
 		let (actor, origin) = oidc::actor_from_headers(f, &scoped, &Method::GET).await?;
-		if origin.session.id != pending.session_id {
+		if origin.session()?.id != pending.session_id {
 			return Err(Error::Unauthorized);
 		}
 		let target = match pending.expected_revision {

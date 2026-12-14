@@ -31,7 +31,7 @@ pub(crate) async fn has_source(
 	tenant: &str,
 	entry: &Entry,
 ) -> Result<bool> {
-	if entry.kind == "topology" {
+	if entry.kind == "playbook" {
 		return Ok(false);
 	}
 	let rows = AuthorizationCatalog::objects()

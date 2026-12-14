@@ -394,20 +394,30 @@ async fn list_visible(
 	Ok(spaces)
 }
 
-/// Touch the space at most once per minute without locking a foreign key.
+/// A tool can hold the Space for use across a slow operation. Skip a busy
+/// timestamp rather than queuing every Run behind that tool. The next use
+/// retries the touch. The caller has already checked access and state.
 async fn touch(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	id: Uuid,
 	now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
-	let (sql, values) = Query::update()
-		.table(Alias::new("scratch_spaces"))
-		.value(Alias::new("last_used_at"), now)
+	let eligible = Query::select()
+		.column("id")
+		.from("scratch_spaces")
 		.and_where(Expr::col("tenant").eq(tenant.to_owned()))
 		.and_where(Expr::col("id").eq(Expr::value(id)))
 		.and_where(Expr::col("state").eq("active"))
 		.and_where(Expr::col("last_used_at").lt(Expr::value(now - chrono::Duration::minutes(1))))
+		.lock(LockType::NoKeyUpdate)
+		.lock_behavior(reinhardt::query::LockBehavior::SkipLocked)
+		.to_owned();
+	let (sql, values) = Query::update()
+		.table(Alias::new("scratch_spaces"))
+		.value(Alias::new("last_used_at"), now)
+		.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+		.and_where(Expr::col("id").in_subquery(eligible))
 		.build(PostgresQueryBuilder);
 	tx.execute(&sql, convert_values(values)).await?;
 	Ok(())

@@ -118,7 +118,7 @@ impl PlanConnections {
 		)?;
 		PlanAuthorization::build()
 			.state_hash(hex_digest(request.state.expose_secret()))
-			.session_id(origin.session.id)
+			.session_id(origin.session()?.id)
 			.context(context)
 			.tenant(owner.tenant)
 			.subject(owner.subject)
@@ -161,7 +161,7 @@ impl PlanConnections {
 		let state = callback_state(&input.callback_url)?;
 		let pending =
 			PlanAuthorization::consume(&self.runtime.store.pool, hex_digest(&state)).await?;
-		if pending.session_id != origin.session.id
+		if pending.session_id != origin.session()?.id
 			|| pending.tenant != owner.tenant
 			|| pending.subject != owner.subject
 			|| pending.provider != provider.id()

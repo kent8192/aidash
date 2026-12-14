@@ -111,7 +111,7 @@ async fn shared_bank_reader(
 		return Ok(true);
 	}
 	Ok(
-		crate::apps::knowledge::repositories::sharing::get(&mut **lease.tx(), &bank.tenant)
+		crate::apps::knowledge::repositories::sharing::for_lease(lease, &bank.tenant)
 			.await?
 			.0 == SharingScope::TenantAgent,
 	)
@@ -1157,6 +1157,7 @@ impl Models {
 			tools: vec![],
 			max_output_tokens: 0,
 			response_format,
+			media_anchors: Default::default(),
 			content_parts: vec![],
 			cache_scope: None,
 			cache_breakpoints: false,
@@ -1265,11 +1266,11 @@ impl Models {
 			Ok(response) => Some(response),
 			Err(error) => error.terminal_usage(),
 		};
-		let recorded = self
-			.store
-			.control_pool
-			.atomic(&scope, async |tx| {
-				model_calls::finish_auxiliary(tx, model_call, &response).await?;
+		let recorded = crate::apps::execution::models::subnode_journal::batch::transaction!(
+			&self.store.control_pool,
+			&scope,
+			async |tx| {
+				model_calls::finish_auxiliary(&mut **tx, &model_call, &response).await?;
 				let Some(response) = observed else {
 					return Ok(());
 				};
@@ -1299,11 +1300,24 @@ impl Models {
 				.await?
 				.rows_affected();
 				if recorded == 1 {
-					budgets::record_charge(tx, &billing, cost, Utc::now()).await?;
+					budgets::record_charge(&mut **tx, &billing, cost, Utc::now()).await?;
+				}
+				if let Some(run) = owner.run {
+					crate::apps::execution::models::InferenceUsage::record_subnode_spend(
+						&self.store,
+						&mut **tx,
+						run,
+						model_call.id,
+						&aidash_domain::provider::usage::UsageOutcome::Completed(
+							response.reported.clone(),
+						),
+					)
+					.await?;
 				}
 				Ok(())
-			})
-			.await;
+			},
+		)
+		.await;
 		// A truncated or refused answer can carry billable terminal usage.
 		if let Some(observed) = observed {
 			if let Some(attribution) = attribution {

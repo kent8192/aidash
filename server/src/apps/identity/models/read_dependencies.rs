@@ -363,9 +363,13 @@ impl AuthorizationRunRegistryRead {
 	pub(crate) async fn for_run(
 		tx: &mut dyn TransactionExecutor,
 		run: Uuid,
+		include_run_only: bool,
 	) -> Result<Vec<EntityRef>> {
-		Ok(Self::objects()
-			.filter(Self::field_run_id().eq(run))
+		let mut reads = Self::objects().filter(Self::field_run_id().eq(run));
+		if !include_run_only {
+			reads = reads.filter(Self::field_run_only().eq(false));
+		}
+		Ok(reads
 			.order_by(&["entry_id", "entry_version"])
 			.all_with_executor(tx)
 			.await
@@ -383,6 +387,7 @@ impl AuthorizationRunRemoteRead {
 	pub(crate) async fn for_run(
 		tx: &mut dyn TransactionExecutor,
 		run: Uuid,
+		include_run_only: bool,
 	) -> Result<Vec<(String, String, String, String, Value, bool)>> {
 		let (sql, values) = Query::select()
 			.columns(
@@ -398,6 +403,11 @@ impl AuthorizationRunRemoteRead {
 			)
 			.from(Alias::new(Self::table_name()))
 			.and_where(Expr::col("run_id").eq(Expr::value(run)))
+			.and_where(
+				Expr::col("run_only")
+					.eq(false)
+					.or(Expr::value(include_run_only)),
+			)
 			.order_by(Alias::new("node_id"), Order::Asc)
 			.order_by(Alias::new("entry_id"), Order::Asc)
 			.order_by(Alias::new("entry_version"), Order::Asc)

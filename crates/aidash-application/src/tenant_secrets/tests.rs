@@ -225,7 +225,7 @@ fn service_with(store: FakeStore) -> (Service, Repo, FakeStore) {
 			store: Arc::new(store.clone()),
 			reader: Some(Arc::new(store.clone())),
 			calls: None,
-			fingerprint_key: "test-fingerprint-root-key".into(),
+			fingerprint_key: Some("test-fingerprint-root-key".into()),
 			max_per_tenant: 2,
 		},
 		repo,
@@ -257,7 +257,7 @@ fn service_with_calls(store: FakeStore) -> (Service, RecordedGrant, FakeStore) {
 			// A brokered Store is write-only: this reader must never be called.
 			reader: None,
 			calls: Some(Arc::new(FakeCalls(grants.clone()))),
-			fingerprint_key: "test-fingerprint-root-key".into(),
+			fingerprint_key: Some("test-fingerprint-root-key".into()),
 			max_per_tenant: 2,
 		},
 		grants,

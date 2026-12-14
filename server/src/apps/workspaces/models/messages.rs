@@ -12,7 +12,7 @@ use reinhardt::db::orm::execution::convert_values;
 use reinhardt::db::orm::{Model, QueryRow};
 use reinhardt::model;
 use reinhardt::query::{
-	Alias, Expr, OnConflict, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, OnConflict, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -21,6 +21,13 @@ use uuid::Uuid;
 #[model(app_label = "workspaces", table_name = "messages")]
 #[derive(Serialize, Deserialize)]
 pub struct Message {
+	#[field(null = true)]
+	pub causing_event: Option<i64>,
+	#[field(null = true, field_type = "text")]
+	pub dedup_key: Option<String>,
+	#[field(null = true)]
+	pub trace_id: Option<Uuid>,
+
 	#[field(primary_key = true)]
 	pub id: uuid::Uuid,
 	#[field(field_type = "text")]
@@ -174,6 +181,43 @@ impl Message {
 		key: &str,
 		run: Option<Uuid>,
 	) -> Result<(MessageContract, bool)> {
+		Self::append_caused(tx, thread, sender, content, key, run, None).await
+	}
+	pub(crate) fn keyed_id(thread: Uuid, key: &str) -> Uuid {
+		Uuid::new_v5(&thread, key.as_bytes())
+	}
+
+	/// Attach the routing decision to a Message just posted through the Thread API.
+	pub(crate) async fn record_routing(
+		tx: &mut dyn TransactionExecutor,
+		message: &mut MessageContract,
+		event: &aidash_domain::topology::journal::Event,
+	) -> Result<()> {
+		let sequence = i64::try_from(event.sequence)
+			.map_err(|_| Error::Internal("Journal sequence exhausted".into()))?;
+		let (sql, values) = Query::update()
+			.table(Alias::new("messages"))
+			.value(Alias::new("causing_event"), sequence)
+			.value(Alias::new("dedup_key"), event.dedup_key.clone())
+			.value(Alias::new("trace_id"), event.trace_id)
+			.and_where(Expr::col("id").eq(Expr::value(message.id)))
+			.build(PostgresQueryBuilder);
+		tx.execute(&sql, convert_values(values)).await?;
+		message.causing_event = Some(sequence);
+		message.dedup_key = Some(event.dedup_key.clone());
+		message.trace_id = Some(event.trace_id);
+		Ok(())
+	}
+
+	pub(crate) async fn append_caused(
+		tx: &mut dyn TransactionExecutor,
+		thread: Uuid,
+		sender: &str,
+		content: &str,
+		key: &str,
+		run: Option<Uuid>,
+		cause: Option<(i64, &str, Uuid)>,
+	) -> Result<(MessageContract, bool)> {
 		let (sql, values) = Query::insert()
 			.into_table(Alias::new("messages"))
 			.columns([
@@ -184,15 +228,21 @@ impl Message {
 				Alias::new("idempotency_key"),
 				Alias::new("run_id"),
 				Alias::new("tenant"),
+				Alias::new("causing_event"),
+				Alias::new("dedup_key"),
+				Alias::new("trace_id"),
 			])
 			.values_expr(vec![
-				Expr::value(Uuid::new_v4()).into(),
+				Expr::value(Self::keyed_id(thread, key)).into(),
 				Expr::value(thread).into(),
 				Expr::value(sender).into(),
 				Expr::value(content).into(),
 				Expr::value(key).into(),
 				Expr::value(run).into(),
 				crate::database::scope::tenant_of("threads", "id", thread),
+				Expr::value(cause.map(|c| c.0)).into(),
+				Expr::value(cause.map(|c| c.1.to_owned())).into(),
+				Expr::value(cause.map(|c| c.2)).into(),
 			])
 			.expect("one value per column")
 			.on_conflict(
@@ -237,6 +287,10 @@ impl crate::database::Record for Message {
 	fn decode(row: &crate::database::native::Row) -> crate::Result<Self> {
 		Ok(Self {
 			id: row.try_get("id")?,
+			causing_event: row.try_get("causing_event")?,
+			dedup_key: row.try_get("dedup_key")?,
+			trace_id: row.try_get("trace_id")?,
+
 			reopen_status: row.try_get("reopen_status")?,
 			tenant: row.try_get("tenant")?,
 			thread_id: row.try_get("thread_id")?,

@@ -1,5 +1,7 @@
 # A team is a Topology document that the host validates whole
 
+Amended by ADR 0207 (2026-12-11): the document names no shape. The host neither expands nor compares a shape, refuses nothing by stage, and the Graph View draws no region per shape; intended cycles are declared by Back Passes on the Threads.
+
 Decided on 2026-12-01 and 2026-12-02 in the topology grilling (#1271, decisions 20 to 33 and 44 to 58). ADR 0110 gave a Subnode a leader, members and an allowance, and one way for work to move: the leader's Run takes every Task, and members may write to the creator. Agents could work side by side but not with each other. A chain, a critique or a shared board could be imitated only by a coordinating model that relayed everything. Building a team took several calls, and each refusal named one fault: seven attempts on 2026-11-06 and nine in a rehearsal on 2026-11-21 before a team stood.
 
 ## Decisions

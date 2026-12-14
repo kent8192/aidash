@@ -249,7 +249,7 @@ async fn map(fixture: &Fixture, person: Person) -> String {
 	let registration = json_body(&registration);
 	let (status, mapping) = common::request(
 		&fixture.app,
-		&fixture.f.config.api_token,
+		&common::administrator_token(&fixture.f.store.pool).await,
 		"POST",
 		&format!(
 			"/api/dashboard/registrations/{}/approve",
@@ -843,7 +843,7 @@ async fn subject_credentials_and_deployment_administrators_never_reach_them(
 	// Arrange: a Subject Credential for the member who owns the settings.
 	let fixture = Fixture::new(application);
 	let people = people(&fixture).await;
-	let administrator = fixture.f.config.api_token.clone();
+	let administrator = common::administrator_token(&fixture.f.store.pool).await;
 	let credential = common::subject_credential(&fixture.f.store, TENANT, "member").await;
 	let thread = format!("/api/threads/{}/approval-mode", Uuid::new_v4());
 

@@ -83,7 +83,7 @@ async fn install(p: &mut Pair, resource: &str) -> (Value, Value) {
 	for (f, app) in [(&p.a, &p.aa), (&p.b, &p.ba)] {
 		let (_, mut policy) = request(
 			app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"GET",
 			"/api/authorization/acme",
 			Value::Null,
@@ -93,7 +93,7 @@ async fn install(p: &mut Pair, resource: &str) -> (Value, Value) {
 			json!({"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("acme")});
 		let (status, result) = request(
 			app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":policy["revision"],"bundle":policy["bundle"]}),
@@ -477,7 +477,7 @@ async fn remote_personal_mcp_calls_stay_at_home_and_replay_without_credentials_c
 	// and existing replay, while preserving the executor's shared/anonymous option.
 	let (_, mut policy) = request(
 		&p.aa,
-		&p.a.config.api_token,
+		&common::administrator_token(&p.a.store.pool).await,
 		"GET",
 		"/api/authorization/acme",
 		Value::Null,
@@ -488,7 +488,7 @@ async fn remote_personal_mcp_calls_stay_at_home_and_replay_without_credentials_c
 		json!(aidash_domain::nodes::NodeName::derived("acme"));
 	let (status, result) = request(
 		&p.aa,
-		&p.a.config.api_token,
+		&common::administrator_token(&p.a.store.pool).await,
 		"POST",
 		"/api/authorization/acme",
 		json!({"expected_revision":policy["revision"],"bundle":policy["bundle"]}),

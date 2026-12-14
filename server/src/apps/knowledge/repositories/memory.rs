@@ -92,12 +92,12 @@ impl SemanticMemoryReadSession for Memory<'_, '_> {
 		&mut self,
 		run: Uuid,
 	) -> Result<Option<aidash_domain::semantic::Failure>> {
-		super::memory_reads::invalidity(self.entries.lease, run)
+		super::memory_reads::walk_invalidity(self.entries.lease, run)
 			.await
 			.map_err(Into::into)
 	}
 	async fn native_reads_visible(&mut self, run: Uuid) -> Result<bool> {
-		super::memory_reads::visible(self.entries.lease, run)
+		super::memory_reads::walk_visible(self.entries.lease, run)
 			.await
 			.map_err(Into::into)
 	}

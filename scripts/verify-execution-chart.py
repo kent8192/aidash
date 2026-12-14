@@ -76,13 +76,23 @@ nodes:
             images[role] = image
         namespace = args.name
         run(kube + ['create', 'namespace', namespace])
-        token = secrets.token_urlsafe(48)
-        secret = {'apiVersion': 'v1', 'kind': 'Secret', 'metadata': {'name': 'runner', 'namespace': namespace},
-                  'stringData': {'AIDASH_CORE_RUNNER_TOKEN': token}}
-        run(kube + ['create', '-f', '-'], json.dumps(secret).encode())
-        # Server and worker stay at zero replicas, so the capability claim is never bound.
-        values = {'node': {'id': 'aidash://execution-chart-test'}, 'existingSecret': 'runner',
-                  'server': {'replicas': 0}, 'worker': {'replicas': 0}, 'frontend': {'replicas': 0},
+        from workload_fixture import certificates, client as workload_client
+        import base64
+        root, signing_key = certificates(directory)
+        app_image = 'aidash-chart-app:' + args.name
+        run(['docker', 'build', '-t', app_image, ROOT])
+        run(['kind', 'load', 'docker-image', '--name', args.name, app_image])
+        for kind, name, data in [
+            ('ConfigMap', args.name + '-workload-trust', {'ca.pem': root.decode()}),
+            ('Secret', 'workload-root-key', {'root.key': base64.b64encode(signing_key).decode()}),
+            ('Secret', 'runtime', {'REINHARDT_SECRET_KEY': base64.b64encode(secrets.token_bytes(32).hex().encode()).decode()})
+        ]:
+            run(kube + ['create', '-f', '-'], json.dumps({'apiVersion': 'v1', 'kind': kind,
+                'metadata': {'name': name, 'namespace': namespace}, 'data': data}).encode())
+        values = {'deployment': {'id': 'aidash://execution-chart-test'}, 'existingSecret': 'runtime',
+                  'image': {'repository': 'aidash-chart-app', 'tag': args.name},
+                  'server': {'replicas': 1}, 'worker': {'replicas': 0}, 'frontend': {'replicas': 0},
+                  'workloadCertificates': {'postgresService': 'unavailable.invalid', 'natsService': 'unavailable.invalid'},
                   'capabilities': {'storage': {'existingClaim': 'capability-objects'}},
                   'environment': {'nodeSelector': {'aidash.run/local-test': args.name}},
                   'execution': {'createNamespaces': True, 'runtimeClass': {'create': True},
@@ -113,9 +123,8 @@ nodes:
                 time.sleep(.2)
             else:
                 raise RuntimeError('port forward unavailable')
-            request = urllib.request.Request(f'http://127.0.0.1:{match[1]}/v1/health',
-                                             headers={'Authorization': 'Bearer ' + token})
-            with urllib.request.urlopen(request, timeout=15) as response:
+            request = urllib.request.Request(f'https://runner.default.workload.aidash.internal:{match[1]}/v1/health')
+            with workload_client(directory / 'server').open(request, timeout=15) as response:
                 health = json.load(response)
         assert health['verified'] and health['python_verified'], health
         assert health['probe']['resources']['host_tasks'] == 512

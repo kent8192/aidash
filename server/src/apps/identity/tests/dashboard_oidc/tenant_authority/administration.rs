@@ -222,12 +222,24 @@ async fn a_disabled_identity_must_be_restored_before_it_can_receive_a_deployment
 		)
 		.await
 	};
+	// The acting administrator's own grant is listed too; only the person's matters here.
+	let person_grants = async || {
+		let (status, all) = read(grants).await;
+		let own: Vec<Value> = all
+			.as_array()
+			.unwrap()
+			.iter()
+			.filter(|grant| grant["identity_id"] == json!(person.identity))
+			.cloned()
+			.collect();
+		(status, Value::Array(own))
+	};
 	let (status, disabled) = read(&identity).await;
 	assert_eq!(status, 200, "{disabled}");
 	assert_eq!(disabled["id"], json!(person.identity));
 	assert!(disabled["disabled_at"].is_string());
 	assert_eq!(set(0, true).await.0, 403);
-	assert_eq!(read(grants).await, (200, json!([])));
+	assert_eq!(person_grants().await, (200, json!([])));
 	let restored = d
 		.as_deployment_administrator("POST", &restore, Value::Null)
 		.await;
@@ -244,9 +256,9 @@ async fn a_disabled_identity_must_be_restored_before_it_can_receive_a_deployment
 	let enabled = json!({"identity_id":person.identity,"revision":1,"enabled":true});
 	assert_eq!(set(0, true).await, (200, enabled.clone()));
 	assert_eq!(set(0, false).await.0, 409);
-	assert_eq!(read(grants).await, (200, json!([enabled])));
+	assert_eq!(person_grants().await, (200, json!([enabled])));
 	let disabled = json!({"identity_id":person.identity,"revision":2,"enabled":false});
 	assert_eq!(set(1, false).await, (200, disabled.clone()));
-	assert_eq!(read(grants).await, (200, json!([disabled])));
+	assert_eq!(person_grants().await, (200, json!([disabled])));
 	d.finish().await;
 }

@@ -7,9 +7,22 @@ use uuid::Uuid;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeHandoff {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub causing_event: Option<i64>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub dedup_key: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub trace_id: Option<Uuid>,
+
+	/// Result addresses reserved for this exact Node Task by the sending host.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub delivery_refs: Vec<Uuid>,
 	pub path: Vec<NodeAddress>,
 	pub asking_run: Uuid,
 	pub goal: String,
+	/// A named seat pins its approved Agent. Older routes address the Node.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub agent: Option<crate::registry::EntityRef>,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub inputs: Vec<ConfirmedInput>,
 }
@@ -64,9 +77,14 @@ impl NodeHandoff {
 		};
 		path.push(target.clone());
 		let handoff = Self {
+			causing_event: None,
+			dedup_key: None,
+			trace_id: None,
+			delivery_refs: Vec::new(),
 			path,
 			asking_run,
 			goal: goal.into(),
+			agent: None,
 			inputs: Vec::new(),
 		};
 		handoff.validate(&source, &target, Some(goal))?;
@@ -133,8 +151,11 @@ pub fn require_target(
 ) -> Result<()> {
 	match handoff {
 		Some(route)
-			if agent.id == crate::tool::conductor::ID
-				&& crate::tool::conductor::supports_version(&agent.version) =>
+			if route.agent.as_ref().map_or_else(
+				|| agent.id == crate::tool::conductor::ID
+					&& crate::tool::conductor::supports_version(&agent.version),
+				|named| named == agent && !agent.is_latest() && agent.id != crate::tool::conductor::ID,
+			) =>
 		{
 			route.validate(
 				&NodeAddress::parse(source)?,
@@ -144,7 +165,7 @@ pub fn require_target(
 		}
 		None if agent.id != crate::tool::conductor::ID => Ok(()),
 		_ => Err(Error::Invalid(
-			"Only a Node handoff may start its receiving Conductor.".into(),
+			"A Node handoff must keep its chosen executor, and only a Node handoff may start its receiving Conductor.".into(),
 		)),
 	}
 }

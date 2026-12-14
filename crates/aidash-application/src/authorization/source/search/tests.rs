@@ -142,6 +142,9 @@ fn task() -> Task {
 }
 fn message() -> Message {
 	Message {
+		causing_event: None,
+		dedup_key: None,
+		trace_id: None,
 		id: Uuid::from_u128(5),
 		thread_id: task().thread_id,
 		sender: "requester".into(),

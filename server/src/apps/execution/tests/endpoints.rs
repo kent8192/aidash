@@ -260,7 +260,7 @@ async fn deployment_administrators_and_other_tenants_read_no_events_or_event_str
 	let (member, _) = crate::endpoint::tenant_member(&app).await;
 	let id = event_thread(&app, "Private to the Tenant").await;
 	let other = crate::endpoint::tenant_token(&app.runtime.store, "globex").await;
-	let administrator = &app.runtime.config.api_token;
+	let administrator = &crate::endpoint::administrator_token(&app.runtime.store.pool).await;
 	let stream = format!("{}/api/events/stream?thread_id={id}", app.server.url);
 
 	// Act and Assert: the shared bearer is refused on event reads.

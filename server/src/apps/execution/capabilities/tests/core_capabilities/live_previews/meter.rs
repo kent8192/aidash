@@ -30,7 +30,7 @@ async fn pod_time_includes_serving_a_preview_after_the_run_completes(
 	let pod = pod_web_server().await;
 	let port = port_of(&pod);
 	let runner = preview_runner(format!("127.0.0.1:{port}")).await;
-	let mut store = runner_store(&c, &runner);
+	let (mut store, _runner_tls) = runner_store(&c, &runner).await;
 	let mut federation = offer_previews(&c);
 	federation.store = store.clone();
 	c.app.context.set_singleton(federation);

@@ -117,7 +117,7 @@ impl Slot {
 			TriggerKind::Webhook => Some(Self::Webhook),
 			TriggerKind::DutyCompleted { .. } => Some(Self::DutyCompleted),
 			TriggerKind::NodeEvent { .. } => Some(Self::NodeEvent),
-			TriggerKind::Watcher => None,
+			TriggerKind::Watcher | TriggerKind::Topic { .. } => None,
 		}
 	}
 }
@@ -442,7 +442,7 @@ impl Template {
 	/// pick for an Agent without its own model.
 	pub fn definition(&self, agent: EntityRef, task_model: Option<crate::TaskModel>) -> Definition {
 		Definition {
-			saved_topology: None,
+			playbook: None,
 			task_model,
 			title: self.title.trim().to_owned(),
 			mission: self.mission.clone(),

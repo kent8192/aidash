@@ -62,6 +62,9 @@ pub struct TaskPlacement {
 	pub scratch_space_id: uuid::Uuid,
 	pub layer_id: uuid::Uuid,
 	pub capacity: aidash_domain::scratch::execution_pod::PodCapacity,
+	/// Sent as settings.task_reservation. The Runner validates placement keys separately.
+	#[serde(skip)]
+	pub reservation: Option<aidash_domain::scratch::execution_pod::TaskPodReservation>,
 	pub base_manifest: String,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub patch: Option<LayerPatch>,
@@ -73,11 +76,9 @@ pub struct TaskPlacement {
 /// Resolve existing placements for monitoring and cleanup without creating a new Pod.
 #[async_trait::async_trait]
 pub trait TaskPodDirectory: Send + Sync {
-	async fn expires_at(
-		&self,
-		fence: aidash_domain::scratch::execution_pod::ExecutionFence,
-		cleanup: bool,
-	) -> Result<i64>;
+	/// Check both generations and ownership of this exact Layer in its Scratch
+	/// Space before issuing a lease, including for stopped-Pod cleanup.
+	async fn expires_at(&self, placement: &TaskPlacement, cleanup: bool) -> Result<i64>;
 
 	async fn placements(
 		&self,
