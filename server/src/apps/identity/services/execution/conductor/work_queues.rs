@@ -1220,7 +1220,6 @@ pub(crate) async fn enqueue(
 			&f.store,
 			access.tx.native_mut(),
 			state,
-			card_thread_id,
 			notice,
 			format!(
 				"{}enqueue-release:{}:{index}",
@@ -2820,7 +2819,6 @@ async fn settle_ended_bound_item_in_tx(
 				store,
 				tx,
 				state,
-				root_thread_id,
 				notice,
 				item_notice_key(root_thread_id, queue_name, item_id, event, index),
 			)
@@ -3630,7 +3628,6 @@ async fn participate_in_item_inner(
 							&f.store,
 							access.tx.native_mut(),
 							state,
-							root,
 							notice,
 							format!(
 								"{}wq-ext-ask:{key}:{idx}",
@@ -6180,17 +6177,10 @@ async fn notify_run_caused(
 	if crate::apps::execution::services::input_ledger::closing(&receiver) {
 		return Ok(());
 	}
+	let thread = notice_thread(&mut **tx, store.deployment.as_str(), &receiver).await?;
 	let limit = 1_048_576_usize.max(content.len().saturating_add(4096));
-	let (message, _) = Message::append_caused(
-		&mut **tx,
-		receiver.thread_id,
-		"system",
-		content,
-		&key,
-		None,
-		cause,
-	)
-	.await?;
+	let (message, _) =
+		Message::append_caused(&mut **tx, thread, "system", content, &key, None, cause).await?;
 	RunInput::team_message(
 		&mut **tx,
 		store.deployment.as_str(),
@@ -6210,30 +6200,45 @@ async fn notify_run_caused(
 	Ok(())
 }
 
-/// Put a system notice into `root_thread_id` and admit it to the input ledger
-/// of `run_id`, which a team wait treats as a reason to wake.
-#[allow(dead_code)]
+/// The Thread where a system notice for `run` must live so the Run can read
+/// it (#1530). A local Run reads its own Thread. A remote Run's Thread belongs
+/// to another Deployment, so its notices go to the local Thread that admitted
+/// it. A Card or member Thread is never a valid destination for another Run.
+pub(super) async fn notice_thread(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	deployment: &str,
+	run: &aidash_domain::Run,
+) -> Result<Uuid> {
+	if run.is_local(deployment) {
+		return Ok(run.thread_id);
+	}
+	native::query_scalar(
+		&Query::select()
+			.column("id")
+			.from("threads")
+			.and_where(Expr::col("incoming_admission").eq(Expr::value(run.id)))
+			.and_where(Expr::col("deleted_at").is_null())
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *tx)
+	.await
+}
+
+/// Put a system notice into the receiving Run's Thread and admit it to the
+/// input ledger of `run_id`, which a team wait treats as a reason to wake.
 pub(super) async fn deliver_notice_in(
 	store: &Store,
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
-	root_thread_id: Uuid,
 	run_id: Uuid,
 	content: &str,
 	key: String,
 	cause: Option<(i64, &str, Uuid)>,
 ) -> Result<()> {
-	let _receiver = RunInput::locked_run(&mut *tx, run_id).await?;
+	let receiver = RunInput::locked_run(&mut *tx, run_id).await?;
+	let thread = notice_thread(&mut *tx, store.deployment.as_str(), &receiver).await?;
 	let limit = 1_048_576_usize.max(content.len().saturating_add(4096));
-	let (message, _) = Message::append_caused(
-		&mut *tx,
-		root_thread_id,
-		"system",
-		content,
-		&key,
-		None,
-		cause,
-	)
-	.await?;
+	let (message, _) =
+		Message::append_caused(&mut *tx, thread, "system", content, &key, None, cause).await?;
 	RunInput::team_message(
 		&mut *tx,
 		store.deployment.as_str(),

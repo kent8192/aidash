@@ -930,15 +930,7 @@ async fn deliver_member_notice_with_attachments(
 		for exchange in &exchanges {
 			files::deliver(store, tx, member.run_id, exchange, state.cause()).await?;
 		}
-		teams::deliver_queue_notice(
-			store,
-			tx,
-			state,
-			target_scope.root_thread_id,
-			notice,
-			key.clone(),
-		)
-		.await?;
+		teams::deliver_queue_notice(store, tx, state, notice, key.clone()).await?;
 		Ok::<_, Error>(())
 	}
 	.await;
@@ -1024,7 +1016,6 @@ async fn try_deliver_conductor_notice(
 		store,
 		tx,
 		state,
-		root_thread_id,
 		notice,
 		card_notice_key(root_thread_id, base_key),
 	)
@@ -1143,7 +1134,6 @@ async fn process_one_item_notice(
 			store,
 			tx,
 			state,
-			root_thread_id,
 			notice,
 			card_notice_key(root_thread_id, base_key),
 		)
@@ -1398,7 +1388,7 @@ async fn deliver_or_defer_pass_notices_inner(
 			let prior = state.state.clone();
 			tx.savepoint("wq_outbox_node").await?;
 			let key = card_notice_key(root_thread_id, &base_key);
-			match teams::deliver_queue_notice(store, tx, state, root_thread_id, notice, key).await {
+			match teams::deliver_queue_notice(store, tx, state, notice, key).await {
 				Ok(()) => tx.release_savepoint("wq_outbox_node").await?,
 				Err(err) => {
 					let _ = tx.rollback_to_savepoint("wq_outbox_node").await;
