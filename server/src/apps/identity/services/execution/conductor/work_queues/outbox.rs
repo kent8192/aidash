@@ -451,7 +451,7 @@ enum RecipientCheck {
 	Ready {
 		task_id: Uuid,
 		thread_id: Uuid,
-		run: Run,
+		run: Box<Run>,
 	},
 	Hold {
 		code: &'static str,
@@ -674,7 +674,7 @@ async fn inspect_recipient(
 	Ok(RecipientCheck::Ready {
 		task_id: member.task,
 		thread_id: task.thread_id,
-		run,
+		run: Box::new(run),
 	})
 }
 
@@ -943,13 +943,12 @@ async fn deliver_member_notice_with_attachments(
 					.queues
 					.get_mut(target_scope.queue_name)
 					.and_then(|q| q.executions.get_mut(item))
+					&& let Some(sent) = exec.files.remove(&who)
 				{
-					if let Some(sent) = exec.files.remove(&who) {
-						exec.delivered_files
-							.entry(who.clone())
-							.or_default()
-							.extend(sent);
-					}
+					exec.delivered_files
+						.entry(who.clone())
+						.or_default()
+						.extend(sent);
 				}
 				let msg_id = Message::keyed_id(member.thread_id, &key);
 				bind_item_deliveries(
@@ -1834,7 +1833,7 @@ pub(super) async fn legacy_recovery_cards(
 		.await?;
 	let cache = legacy_recovery_cache()
 		.lock()
-		.map_or_else(|e| e.into_inner(), |g| g);
+		.unwrap_or_else(|e| e.into_inner());
 	let mut cards = Vec::new();
 	for row in rows {
 		let id: Uuid = row.try_get("id")?;
@@ -2375,8 +2374,10 @@ mod tests {
 					.unwrap();
 				}
 				SeedState::Finalizing => {
-					let mut tool_call = ToolCallState::default();
-					tool_call.finalizing = true;
+					let tool_call = ToolCallState {
+						finalizing: true,
+						..Default::default()
+					};
 					let pending = encode(
 						&RunState::ToolCall(Box::new(tool_call)),
 						&Default::default(),

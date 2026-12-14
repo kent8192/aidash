@@ -11659,7 +11659,7 @@ async fn task_layer_storage_migration_preserves_rows_and_roundtrips_columns_and_
 	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone())
 		.with_migration_history(all_migrations);
 	executor
-		.rollback_migrations(&[migration.clone()])
+		.rollback_migrations(std::slice::from_ref(&migration))
 		.await
 		.unwrap();
 

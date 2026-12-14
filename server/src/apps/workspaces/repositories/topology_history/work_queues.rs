@@ -1233,9 +1233,9 @@ async fn filter_current_queues_inner(
 					if inferred_card.is_none() {
 						inferred_card = cache.card_of_task_id(access, id).await?;
 					}
-					if !tasks.contains_key(&id) {
+					if let std::collections::btree_map::Entry::Vacant(e) = tasks.entry(id) {
 						if let Some((task, true)) = cache.task_visible(access, id).await? {
-							tasks.insert(id, task);
+							e.insert(task);
 						} else {
 							participant.task_id = None;
 							hidden = true;
@@ -1832,9 +1832,9 @@ impl ReplayCache {
 		)
 		.fetch_all(&mut **access.tx)
 		.await?;
-		let handoff = handoffs.into_iter().find(|event| {
-			event.data["revision"].to_string() == revision && event.data["seat"] == seat
-		});
+		let handoff = handoffs
+			.into_iter()
+			.find(|event| event.data["revision"] == revision && event.data["seat"] == seat);
 		self.node_handoffs_at.insert(key, handoff.clone());
 		Ok(handoff)
 	}
