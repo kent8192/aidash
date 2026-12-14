@@ -344,7 +344,7 @@ class TaskPods:
             info = folder.lstat()
         except FileNotFoundError:
             if action == 'read':
-                raise ValueError('prior Pod archive is gone')
+                raise ValueError('prior Pod archive is gone') from None
             return {'pod': 'absent', 'data': None, 'marker': None, 'verified': False}
         if not stat.S_ISDIR(info.st_mode):
             raise ValueError('invalid prior Pod folder')
