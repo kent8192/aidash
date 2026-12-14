@@ -396,6 +396,30 @@ class TaskPods:
                     retired_pod_generation=retired,
                 )
             key = (pod, binding['pod_generation'])
+            # claim-task and fenced-exec must keep using the exact placement
+            # linked inside this Pod. Journal storage separately per generation.
+            expansion = None
+            if previous and 'capacity' in previous and 'capacity' in binding:
+                requested = binding['capacity']['storage_bytes']
+                capacity = dict(previous['capacity'], storage_bytes=requested)
+                if binding == dict(previous, capacity=capacity):
+                    record = marker.parent / allocation_key(binding) / 'storage.json'
+                    current = (json.loads(record.read_bytes()) if record.exists()
+                               else previous['capacity']['storage_bytes'])
+                    if requested < current or (requested > current and path != '/v2/pods/ensure'):
+                        raise stale_generation(
+                            'placement_storage_changed', 'Task Pod storage reservation has changed',
+                            **fence_detail(binding, previous),
+                        )
+                    if (path == '/v2/pods/ensure' and 'capacity_bytes' in body
+                            and body['capacity_bytes'] != requested):
+                        raise ValueError('Task Layer expansion differs from reservation')
+                    if requested > current:
+                        if 'capacity_bytes' not in body:
+                            raise ValueError('Task Layer expansion requires a size')
+                        expansion = (record, requested)
+                    binding = previous
+                    body = dict(body, placement=previous)
             if previous and previous != binding:
                 same_layer = (
                     previous['layer_id'] == binding['layer_id']
@@ -418,13 +442,27 @@ class TaskPods:
                         **fence_detail(binding, previous),
                         same_layer=same_layer, next_generation=next_generation, pool_claim=pool_claim,
                     )
+            if path == '/v2/layer/checkpoint':
+                if 'inspect_only' in body and type(body['inspect_only']) is not bool:
+                    raise ValueError('invalid inspect_only flag')
+                if body.get('inspect_only') is True:
+                    if body.get('snapshot') is True:
+                        raise ValueError('inspect_only cannot be combined with snapshot')
+                    self.confirm(key, body['lease_expires_at'])
+                    return dispatch(
+                        self.controller(binding),
+                        path,
+                        dict(body, scratch_space_id=allocation_key(binding)),
+                    )
             if path == '/v2/layer/checkpoint' and previous is None and body.get('snapshot') is not True:
                 self.confirm(key, body['lease_expires_at'])
                 controller = self.controller(binding)
-                if controller._get('pvc', controller.config['claim_name']) is None:
+                stint = str(UUID(body['stint_id']))
+                checkpoints = marker.parent / 'checkpoints'
+                has_files = (checkpoints / (stint + '.tar')).exists() or (checkpoints / (stint + '.json')).exists()
+                if not has_files and controller._get('pvc', controller.config['claim_name']) is None:
                     # The Stint can end before the first Pod ensure. Without a
                     # mounted Layer or an existing claim, there are no bytes to upload.
-                    UUID(body['stint_id'])
                     return {'local': False}
             if path == '/v2/layer/prune-chunk':
                 from base_transfer import receive
@@ -433,12 +471,29 @@ class TaskPods:
                 return receive(self.staging(binding), path, body)
             if path in ('/v2/files/usage', '/v2/layer/prune'):
                 from control import scratch_resource_name
+                if path == '/v2/layer/prune':
+                    if 'confirm_missing' in body and type(body['confirm_missing']) is not bool:
+                        raise ValueError('invalid confirm_missing flag')
+                    if body.get('confirm_missing') is True:
+                        if 'digest' in body or set(body) - {'placement', 'lease_expires_at', 'confirm_missing', 'scratch_space_id'}:
+                            raise ValueError('confirm_missing must only include placement and confirm_missing')
                 controller = self.controller(binding)
                 allocation = allocation_key(binding)
                 if not controller._get('pod', scratch_resource_name(allocation)):
+                    expected_names = [scratch_resource_name(allocation)]
+                    if path == '/v2/layer/prune' and previous and previous != binding:
+                        prev_name = scratch_resource_name(allocation_key(previous))
+                        expected_names.append(prev_name)
+                        if controller._get('pod', prev_name):
+                            raise ValueError('Task Layer still has an execution writer')
                     self.confirm(key, body['lease_expires_at'])
                     route = '/v2/layer/usage' if path == '/v2/files/usage' else path
-                    return dispatch(controller, route, dict(body, scratch_space_id=allocation))
+                    local = dict(body, scratch_space_id=allocation)
+                    if path == '/v2/layer/prune':
+                        local['_has_placement_marker'] = previous is not None
+                        if body.get('confirm_missing') is True:
+                            local['_expected_pod_names'] = expected_names
+                    return dispatch(controller, route, local)
                 if path == '/v2/layer/prune':
                     raise ValueError('Task Pod must stop before pruning')
             receipt = None
@@ -502,6 +557,10 @@ class TaskPods:
                     'stopped_pod_needs_new_generation', 'Stopped Task Pod requires a new generation',
                     **fence_detail(binding, previous),
                 )
+            if expansion:
+                # The server has committed the reservation. A failed resize
+                # can retry ensure at that size, including after a restart.
+                save(*expansion)
             local = dict(body, scratch_space_id=allocation_key(binding))
             local.pop('lease_expires_at')
             if path != '/v2/pods/ensure':
@@ -571,21 +630,24 @@ class TaskPods:
                     current_task_id=previous['task_id'],
                     scratch_space_matches=previous['scratch_space_id'] == space,
                 )
+            tombstone = marker.parent / 'retired.json'
+            last = json.loads(tombstone.read_bytes()) if tombstone.exists() else 0
             if body['action'] == 'retire':
+                # Only a completed delete records this generation. Its original
+                # termination evidence may already have been collected.
+                if last == generation:
+                    return {'retired': True}
                 if previous:
                     self.controller(previous).delete(allocation_key(previous))
                     self.forget(previous)
                 marker.parent.mkdir(mode=0o700, exist_ok=True)
-                tombstone = marker.parent / 'retired.json'
-                last = json.loads(tombstone.read_bytes()) if tombstone.exists() else 0
                 save(tombstone, max(last, generation))
                 return {'retired': True}
-            tombstone = marker.parent / 'retired.json'
-            if tombstone.exists() and json.loads(tombstone.read_bytes()) >= generation:
+            if last >= generation:
                 raise stale_generation(
                     'pool_allocation_retired', 'pool allocation retired',
                     pod_id=pod, requested_pod_generation=generation,
-                    retired_pod_generation=json.loads(tombstone.read_bytes()),
+                    retired_pod_generation=last,
                 )
             if job in self.pool_workers:
                 return {'accepted': True}

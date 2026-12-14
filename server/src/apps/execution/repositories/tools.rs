@@ -82,6 +82,10 @@ pub(crate) fn run_model(run: &aidash_domain::Run) -> Result<aidash_domain::model
 }
 #[async_trait]
 impl ToolOperations for Operations {
+	fn deployment(&self) -> aidash_domain::nodes::DeploymentId {
+		self.0.store.deployment.clone()
+	}
+
 	async fn journal_query(
 		&self,
 		code: &str,
@@ -170,6 +174,25 @@ impl ToolOperations for Operations {
 			// An event leaves for another Node's Duty (#1013); it needs the
 			// Federation transport, not a Duty of this Node.
 			return crate::apps::workspaces::services::duty_events::notify(
+				&self.0.home.federation,
+				&self.0.run,
+				input,
+			)
+			.await
+			.map_err(Into::into);
+		}
+		if operation == "event_emit" {
+			return crate::apps::workspaces::services::duty_events::emit(
+				&self.0.home.federation,
+				&self.0.run,
+				key,
+				input,
+			)
+			.await
+			.map_err(Into::into);
+		}
+		if operation == "event_cancel" {
+			return crate::apps::workspaces::services::duty_events::cancel(
 				&self.0.home.federation,
 				&self.0.run,
 				input,

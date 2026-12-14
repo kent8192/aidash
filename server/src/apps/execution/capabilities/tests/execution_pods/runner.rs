@@ -44,7 +44,11 @@ pub struct State {
 	pub refuse: Option<bool>,
 	/// The Runner restarted and lost its journal: every lookup is unknown.
 	pub forgot: bool,
+	/// A one-shot refusal of a chunk after a successful manifest.
+	pub read_error: Option<(u16, Value)>,
 	pub next_manifest_error: Option<(u16, Value)>,
+	/// Signal a read after the worker has obtained its placement lease.
+	pub read_started: Option<tokio::sync::oneshot::Sender<()>>,
 	/// The manifest says more files exist than it lists.
 	pub manifest_truncated: bool,
 	/// Entries the manifest lists after the real ones; a later entry for a
@@ -70,6 +74,7 @@ pub struct State {
 	pub model_requests: Vec<Value>,
 	/// The Scratch Space of each `/v2/pods/delete` the Runner accepted.
 	pub deleted_pods: Vec<Value>,
+	pub missing_layer: Option<String>,
 }
 
 impl State {
@@ -373,8 +378,27 @@ impl FakeRunner {
 			);
 			reply(json!({"protocol":"aidash-runner/3","pod":"pod-1","claim":"claim-1"}))
 		});
-		self.route("/v2/layer/checkpoint", |_, body| {
+		self.route("/v2/layer/checkpoint", |state, body| {
+			if body["inspect_only"] == true {
+				let missing = state
+					.missing_layer
+					.as_ref()
+					.is_some_and(|id| body["placement"]["layer_id"].as_str() == Some(id.as_str()));
+				let claim = if missing { "missing" } else { "original" };
+				return reply(json!({"claim":claim,"data":null,"marker":null,"verified":false}));
+			}
 			reply(json!({"local":body["snapshot"] == true}))
+		});
+		self.route("/v2/layer/prune", |state, body| {
+			if body["confirm_missing"] == true
+				&& state
+					.missing_layer
+					.as_ref()
+					.is_some_and(|id| body["placement"]["layer_id"].as_str() == Some(id.as_str()))
+			{
+				return error(refusal(409, "layer_gone"));
+			}
+			error(refusal(409, "layer_present"))
 		});
 		self.route("/v2/layer/manifest", |_, _| {
 			reply(json!({"entries":[],"next":null}))
@@ -542,9 +566,15 @@ impl FakeRunner {
 				"truncated": state.manifest_truncated}))
 		});
 		self.route("/v2/files/read", |state, body| {
+			if let Some(answer) = state.read_error.take() {
+				return error(answer);
+			}
 			let Some(bytes) = state.files.get(body["path"].as_str().unwrap_or_default()) else {
 				return error(refusal(409, "file_error"));
 			};
+			if let Some(started) = state.read_started.take() {
+				let _ = started.send(());
+			}
 			let offset = body["offset"].as_u64().unwrap_or(0) as usize;
 			let limit = body["limit"].as_u64().unwrap_or(0) as usize;
 			let end = bytes.len().min(offset + limit);

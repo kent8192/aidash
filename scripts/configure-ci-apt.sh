@@ -24,3 +24,12 @@ Acquire::Retries "3";
 Acquire::http::Timeout "30";
 Acquire::https::Timeout "30";
 APT
+
+# These jobs install distribution packages only. A failing third-party index
+# on the hosted image must not block Ubuntu's signed archives (run 48913392840).
+if [[ ${RUNNER_ENVIRONMENT:-} == github-hosted && -s $ubuntu_sources ]]; then
+  sudo tee /etc/apt/apt.conf.d/99-aidash-ci-archives >/dev/null <<'APT'
+Dir::Etc::sourcelist "sources.list.d/ubuntu.sources";
+Dir::Etc::sourceparts "-";
+APT
+fi

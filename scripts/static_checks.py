@@ -21,6 +21,8 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 NEW = re.compile(r'Migration::new\(\s*"([^"]+)"\s*,\s*"([^"]+)"\s*,?\s*\)')
 DEPENDENCY = re.compile(r'\.add_dependency\(\s*"([^"]+)"\s*,\s*"([^"]+)"\s*,?\s*\)')
 STATE_ONLY = re.compile(r"\.state_only\(\s*true\s*\)")
+# Reinhardt reads these expressions from disk without evaluating Rust functions.
+MIGRATION_HELPER = re.compile(r"(?m)^[ \t]*(?:\.add_operation\(|column:)\s*([a-z_]\w*)\s*\(")
 MIGRATIONS_TEST = "server/src/apps/execution/tests/migrations.rs"
 
 
@@ -33,6 +35,11 @@ def migration_graph(root):
         if found is None:
             errors.append(f"{path.relative_to(root)}: no Migration::new(name, app)")
             continue
+        for helper in sorted(set(MIGRATION_HELPER.findall(text))):
+            errors.append(
+                f"{path.relative_to(root)}: FilesystemSource cannot evaluate {helper}(). "
+                "Inline the operation or column definition."
+            )
         name, app = found.groups()
         if (path.parent.name, path.stem) != (app, name):
             errors.append(
@@ -95,7 +102,58 @@ def check_migrations(root):
                 "on the same parent. Renumber the later one onto the other's head."
             )
     errors += check_migrations_test(root, graph, by_app)
+    errors += check_tenant_references(root)
+    errors += check_migration_sql_comments(root)
     return errors
+
+
+def check_migration_sql_comments(root):
+    """Reject C-style '//' comments in migration SQL assets, which PostgreSQL rejects."""
+    errors = []
+    for path in sorted((root / "server" / "migrations").glob("*/sql/**/*.sql")):
+        for number, line in enumerate(path.read_text().splitlines(), 1):
+            if line.lstrip().startswith("//"):
+                errors.append(
+                    f"{path.relative_to(root)}:{number}: PostgreSQL rejects '//' comments in SQL; use '--'"
+                )
+    return errors
+
+
+def check_tenant_references(root):
+    """Catch missing declarations before the startup suite checks the live catalog."""
+    classification = root / "server/src/database/classification.rs"
+    if not classification.exists():
+        return []
+    text = classification.read_text()
+    owned = set(re.findall(r'table\(\s*"\w+",\s*"(\w+)",\s*TenantOwned\b', text))
+    owned.update(re.findall(r'(?:audit|tombstone)\(\s*"\w+",\s*"(\w+)"', text))
+    rooted = set()
+    migrations = root / "server/migrations"
+    for path in sorted(migrations.glob("*/*.rs")):
+        source = path.read_text()
+        if STATE_ONLY.search(source):
+            continue
+        for operation in source.split("Operation::")[1:]:
+            rename = re.match(r'RenameTable\s*\{\s*old_name:\s*"(\w+)"[^,]*,\s*new_name:\s*"(\w+)"', operation)
+            if rename and rename[1] in rooted:
+                rooted.add(rename[2])
+            table = re.match(r'(?:CreateTable\s*\{\s*name|AddConstraintDefinition\s*\{\s*table):\s*"(\w+)"', operation)
+            if not table:
+                continue
+            for key in re.findall(r"Constraint::ForeignKey\s*\{([^}]+)\}", operation):
+                if (
+                    re.search(r'\bcolumns:\s*vec!\[\s*"tenant"\.(?:into|to_owned)\(\),?\s*\]', key)
+                    and re.search(r'referenced_table:\s*"tenants"', key)
+                    and re.search(r'referenced_columns:\s*vec!\[\s*"name"\.(?:into|to_owned)\(\),?\s*\]', key)
+                ):
+                    rooted.add(table[1])
+    # Historical migrations also supplied foreign keys as forward SQL assets.
+    for path in migrations.glob("*/sql/forward/*.sql"):
+        rooted.update(re.findall(
+            r"ALTER TABLE (?:public\.)?(\w+)\s+ADD CONSTRAINT \w+ FOREIGN KEY \(tenant\) REFERENCES (?:public\.)?tenants\(name\)",
+            path.read_text(),
+        ))
+    return [f"{name}: missing tenant foreign key to tenants(name)" for name in sorted(owned - rooted)]
 
 
 def check_migrations_test(root, graph, by_app):
