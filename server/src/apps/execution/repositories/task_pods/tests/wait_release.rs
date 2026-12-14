@@ -399,6 +399,73 @@ async fn pending_checkpoint(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn checkpoint_pass_advances_one_due_waiter_beyond_a_failing_backlog(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let mut rig = Rig::new(&db, StubState::default()).await;
+	rig.settings.capacity_bytes = 200 << 30;
+	rig.settings.cpu = 8;
+	rig.settings.memory_bytes = 16 << 30;
+	let now = Utc::now();
+	let mut events = Vec::new();
+	// One failing global head, one other background save, one waiter in
+	// backoff and two eligible waiters. Only the first eligible waiter may advance.
+	for (index, minutes) in [-30, -29, 30, -20, -19].into_iter().enumerate() {
+		let task = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+		let run = rig.insert_run(task.id, "reader", "TOOL_CALL", None).await;
+		let pod = rig.place_task(task.id).await.unwrap();
+		let mut event = pending_checkpoint(&rig, run, &pod).await;
+		event.retry_at = now + chrono::Duration::minutes(minutes);
+		if index > 0 {
+			event.state = "uploaded".into();
+			event.digest = Some("a".repeat(64));
+		}
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		LayerCheckpoint::objects()
+			.save_with_executor(&mut *tx, &event)
+			.await
+			.unwrap();
+		if index >= 2 {
+			waits::record(
+				&mut tx,
+				"acme",
+				rig.space,
+				task.id,
+				&rig.settings,
+				None,
+				waits::WaitKind::Checkpoint,
+			)
+			.await
+			.unwrap();
+		}
+		tx.commit().await.unwrap();
+		events.push(event);
+	}
+
+	// The stub omits the pending archive's size. The failed global attempt
+	// must keep its retry and still leave the waiter its own delivery turn.
+	let failure = checkpoints::deliver(&rig.store).await.unwrap_err();
+	assert!(failure.to_string().contains("archive size"), "{failure:?}");
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let rows = LayerCheckpoint::objects()
+		.filter(LayerCheckpoint::field_scratch_space_id().eq(rig.space))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap();
+	let saved = |i: usize| rows.iter().find(|row| row.id == events[i].id).unwrap();
+	assert_eq!(saved(0).state, "pending");
+	assert!(saved(0).retry_at > now);
+	assert_eq!(saved(1).state, "uploaded");
+	assert_eq!(saved(2).state, "uploaded");
+	assert!(saved(2).retry_at > now + chrono::Duration::minutes(29));
+	assert_eq!(saved(3).state, "saved");
+	assert_eq!(saved(4).state, "uploaded");
+	tx.commit().await.unwrap();
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn pending_checkpoint_retries_without_capacity_pressure(#[future] database: DatabaseFixture) {
 	use crate::apps::execution::repositories::{operations::pods, work_queue_signals};
 	let db = database.await;

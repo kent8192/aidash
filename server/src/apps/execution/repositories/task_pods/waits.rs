@@ -42,7 +42,7 @@ pub(crate) enum WaitKind {
 }
 
 impl WaitKind {
-	const fn as_str(self) -> &'static str {
+	pub(super) const fn as_str(self) -> &'static str {
 		match self {
 			Self::Budget => "budget",
 			Self::Checkpoint => "checkpoint",
