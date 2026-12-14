@@ -1,5 +1,9 @@
-//! Reconcile mounted filesystems independently of Pod lease renewal.
+//! Reconcile mounted filesystems independently of Pod lease renewal. The
+//! readings feed the storage machine (`Sample`, `GrowthWanted`,
+//! `VolumeResized`); the outbox sends the growth request and turns a
+//! definitive refusal into `GrowthRefused` (#1731).
 use super::*;
+use aidash_domain::scratch::lifecycle::{Observation, ObservationKind, StorageState};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Deserialize)]
@@ -54,11 +58,6 @@ impl Reading {
 			&& self.provisioned_bytes >= inc.target
 			&& self.capacity_bytes > inc.previous_capacity
 	}
-
-	fn request(&self, target: u64) -> serde_json::Value {
-		json!({"pod_id":self.pod_id,"generation":self.generation,"layer_id":self.layer_id,
-            "claim_uid":self.claim_uid,"pool_id":self.pool_id,"target_bytes":target})
-	}
 }
 
 impl State {
@@ -76,7 +75,6 @@ impl State {
 			self.generation = r.generation;
 			self.claim_uid = r.claim_uid.clone();
 			self.readings.clear();
-			self.clear_since = None;
 		}
 		if let Some(&(prev, _)) = self.readings.back() {
 			if r.observed_at <= prev {
@@ -84,27 +82,12 @@ impl State {
 			}
 			if r.observed_at - prev > 30 {
 				self.readings.clear();
-				self.clear_since = None;
 			}
 		}
 		let sample = r.sample(self);
 		self.readings.push_back((r.observed_at, sample.used));
 		self.readings.retain(|(at, _)| r.observed_at - *at <= 45);
 		self.peak = self.peak.max(sample.used);
-		if sample.urgent() {
-			self.held = true;
-			self.hold_since.get_or_insert(r.observed_at);
-		}
-		if self.held && sample.recovered() {
-			let prior = *self.clear_since.get_or_insert(r.observed_at);
-			if r.observed_at - prior >= 10 {
-				self.held = false;
-				self.hold_since = None;
-				self.clear_since = None;
-			}
-		} else {
-			self.clear_since = None;
-		}
 		Some(sample)
 	}
 
@@ -228,7 +211,6 @@ pub(in crate::apps::execution::repositories::task_pods) async fn poll(
 	for (_, pod, reading) in work {
 		if let Err(error) = reconcile(
 			store,
-			runner,
 			&pod,
 			reading.as_ref(),
 			profile,
@@ -256,7 +238,7 @@ async fn pool_room(
 	let reservations = TaskLayer::objects()
 		.filter(TaskLayer::field_storage_pool().eq(Some(pool.to_owned())))
 		.filter(TaskLayer::field_pending_bytes().is_not_null())
-		.filter(TaskLayer::field_released_at().is_null())
+		.filter(TaskLayer::field_has_volume().eq(true))
 		.all_with_executor(tx)
 		.await
 		.map_err(DbError::from)?;
@@ -302,7 +284,6 @@ async fn learn(
 #[allow(clippy::too_many_arguments)]
 async fn reconcile(
 	store: &Store,
-	runner: &impl RunnerTransport,
 	found: &TaskPod,
 	reading: Option<&Reading>,
 	profile: Profile,
@@ -312,7 +293,7 @@ async fn reconcile(
 ) -> Result<()> {
 	let tenant = &found.tenant;
 	let space = found.scratch_space_id;
-	let Some(task) = found.task_id else {
+	let (Some(task), Some(layer_id)) = (found.task_id, found.layer_id) else {
 		return Ok(());
 	};
 	let mut tx = store.pool.begin(&scope()).await?;
@@ -322,77 +303,96 @@ async fn reconcile(
 	else {
 		return Ok(());
 	};
-	lock_space(&mut *tx, tenant, space).await?;
+	let Some(mut rows) = lifecycle::load(&mut tx, layer_id).await? else {
+		return Ok(());
+	};
 	let pods = TaskPod::objects()
 		.filter(TaskPod::field_scratch_space_id().eq(space))
-		.select_for_update()
 		.all_with_executor(&mut *tx)
 		.await
 		.map_err(DbError::from)?;
-	let Some(mut pod) = pods
-		.iter()
-		.find(|p| {
-			p.id == found.id
-				&& p.task_id == Some(task)
-				&& p.generation == found.generation
-				&& p.layer_id == found.layer_id
-				&& p.lease_expires_at.is_some_and(|d| d > Utc::now())
-		})
-		.cloned()
-	else {
+	let current = rows.pod.as_ref().is_some_and(|p| {
+		p.id == found.id
+			&& p.task_id == Some(task)
+			&& p.generation == found.generation
+			&& p.lease_expires_at.is_some_and(|d| d > Utc::now())
+	});
+	if !current
+		|| rows.layer.task_id != task
+		|| rows.layer.tenant != *tenant
+		|| rows.layer.state != LayerState::Active.as_str()
+	{
 		return Ok(());
-	};
-	let Some(mut layer) = TaskLayer::objects()
-		.filter(TaskLayer::field_id().eq(pod.layer_id.ok_or(Error::Forbidden)?))
-		.filter(TaskLayer::field_task_id().eq(task))
-		.filter(TaskLayer::field_tenant().eq(tenant.clone()))
-		.filter(TaskLayer::field_released_at().is_null())
-		.select_for_update()
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(DbError::from)?
-		.pop()
-	else {
-		return Ok(());
-	};
-	let mut state = State::read(&layer)?;
-	if layer.storage_bytes != pod.storage_bytes {
+	}
+	let mut state = State::read(&rows.layer)?;
+	let growing = rows.layer.storage_phase == StorageState::Growing.as_str();
+	if !growing {
+		// The storage machine withdrew or confirmed it.
+		state.pending = None;
+	}
+	let pod_bytes = rows.pod.as_ref().map_or(0, |p| p.storage_bytes);
+	if rows.layer.storage_bytes != pod_bytes {
 		return Err(Error::Conflict("Task Layer allocation mismatch".into()));
 	}
 	let settings = effective(store, &mut *tx, tenant).await?;
-	let ceiling = layer.storage_ceiling_bytes.unwrap_or(layer.storage_bytes) as u64;
+	let ceiling = rows
+		.layer
+		.storage_ceiling_bytes
+		.unwrap_or(rows.layer.storage_bytes) as u64;
 	let policy = profile.policy(&settings, ceiling);
 	let deadline = config.task_pods.capacity_wait().as_secs() as i64;
-	let mut request = None;
+	let mut events = Vec::new();
 	let mut reclaim = false;
 	let mut notice = None;
 	let mut used = None;
 	if let Some(r) = reading {
 		if r.requested_bytes > ceiling
-			|| r.requested_bytes > pod.storage_bytes as u64
-			|| (state.pending.is_some() && layer.storage_pool.as_deref() != Some(&r.pool_id))
+			|| r.requested_bytes > pod_bytes as u64
+			|| (growing && rows.layer.storage_pool.as_deref() != Some(&r.pool_id))
 		{
 			return Ok(());
 		}
 		let Some(sample) = state.record(r) else {
 			return Ok(());
 		};
-		layer.storage_pool = Some(r.pool_id.clone());
+		events.push(Event::Sample {
+			urgent: sample.urgent(),
+			recovered: sample.recovered(),
+		});
+		rows.layer.storage_pool = Some(r.pool_id.clone());
 		state.mounted_capacity = sample.capacity;
 		state.pool_free = r.free_bytes;
 		state.unit = profile.unit_bytes;
 		used = Some(sample.used);
-		if state
-			.pending
-			.as_ref()
-			.is_some_and(|pending| r.confirmed(pending))
+		let mut growing = growing;
+		if growing
+			&& state
+				.pending
+				.as_ref()
+				.is_some_and(|pending| r.confirmed(pending))
 		{
+			// The volume holds the target: what the Runner measured.
+			events.push(Event::Observed(Observation {
+				pod_id: Some(found.id),
+				task_layer_id: Some(layer_id),
+				pod_generation: u64::try_from(found.generation)
+					.ok()
+					.and_then(NonZeroU64::new),
+				task_generation: u64::try_from(rows.layer.task_generation)
+					.ok()
+					.and_then(NonZeroU64::new),
+				observed_at: DateTime::from_timestamp(r.observed_at, 0).unwrap_or_else(Utc::now),
+				kind: ObservationKind::VolumeResized {
+					bytes: r.provisioned_bytes,
+				},
+			}));
 			state.pending = None;
-			layer.pending_bytes = None;
+			rows.layer.pending_bytes = None;
+			growing = false;
 		}
-		let current = pod.storage_bytes as u64;
+		let current = pod_bytes as u64;
 		state.short_since = state.short_since.filter(|_| sample.needs_growth());
-		if state.pending.is_none() && sample.needs_growth() {
+		if !growing && sample.needs_growth() {
 			if current >= ceiling
 				|| policy.is_some_and(|p| {
 					ceiling - current < p.unit && ceiling / p.unit <= current / p.unit
@@ -419,37 +419,42 @@ async fn reconcile(
 				)?;
 				let available = limits
 					.capacity_bytes
-					.saturating_sub(occupied(&pods, Utc::now()).storage_bytes);
+					.saturating_sub(occupied(&pods).storage_bytes);
 				let free = room.min(available);
 				let target = policy.grow(current, free, sample);
 				if count < 2
 					&& let Some(target) = target
 				{
+					// The reservation is durable before the request crosses
+					// the Runner boundary; the outbox sends it (ADR 0210).
 					state.pending = Some(Increase {
 						since: now,
 						last_attempt: 0,
 						previous_capacity: sample.capacity,
 						target,
 					});
-					layer.pending_bytes = Some((target - current) as i64);
-					pod.storage_bytes = target as i64;
-					layer.storage_bytes = pod.storage_bytes;
-					TaskPod::objects()
-						.save_with_executor(&mut *tx, &pod)
-						.await
-						.map_err(DbError::from)?;
+					rows.layer.pending_bytes = Some((target - current) as i64);
+					rows.layer.storage_bytes = target as i64;
+					if let Some(pod) = rows.pod.as_mut() {
+						pod.storage_bytes = target as i64;
+					}
+					events.push(Event::GrowthWanted { target, fits: true });
 					state.short_since = None;
 				} else {
 					state.short_since.get_or_insert(now);
-					if target.is_none() {
+					if let Some(target) = target {
+						events.push(Event::GrowthWanted {
+							target,
+							fits: false,
+						});
+						notice = Some(
+							"Waiting for an expansion slot in the volume's physical pool.".into(),
+						);
+					} else {
 						// The warm pool controller sees short_since and drains
 						// unused volumes before any Task needs offloading.
 						reclaim = pods.iter().all(|p| p.task_id.is_some());
 						notice=Some("Waiting for storage in the Scratch Space or the volume's physical pool.".into());
-					} else {
-						notice = Some(
-							"Waiting for an expansion slot in the volume's physical pool.".into(),
-						);
 					}
 				}
 			} else {
@@ -457,26 +462,33 @@ async fn reconcile(
 				notice=Some("Automatic growth suspended until storage pool capacity and online expansion are available.".into());
 			}
 		}
-		if let Some(pending) = &mut state.pending {
-			if r.requested_bytes < pending.target && now - pending.last_attempt >= 30 {
-				request = Some(r.request(pending.target));
-				pending.last_attempt = now;
-			}
-			if now - pending.since >= 120 {
-				notice = Some(format!(
-					"Still waiting for the mounted Task Layer to grow to {}. Its reservation is retained.",
-					waits::gib(pending.target)
-				));
-			}
+		if let Some(pending) = &state.pending
+			&& now - pending.since >= 120
+		{
+			notice = Some(format!(
+				"Still waiting for the mounted Task Layer to grow to {}. Its reservation is retained.",
+				waits::gib(pending.target)
+			));
 		}
 	} else {
-		if !settings.adaptive_storage && state.pending.is_none() && !state.held {
+		if !settings.adaptive_storage && !growing && !rows.layer.storage_held {
 			return Ok(());
 		}
 		state.readings.clear();
-		state.clear_since = None;
 		state.short_since = None;
 		notice=Some("Automatic growth suspended. No trustworthy mounted filesystem measurement for 30 seconds.".into());
+	}
+	let mut woke = false;
+	for event in &events {
+		let applied = lifecycle::apply_rows(&mut tx, rows, event, Utc::now()).await?;
+		woke |= !applied.step.commands.is_empty();
+		rows = applied.rows;
+	}
+	let held = rows.layer.storage_held;
+	if held {
+		state.hold_since.get_or_insert(now);
+	} else {
+		state.hold_since = None;
 	}
 	let overdue = state
 		.hold_since
@@ -484,14 +496,15 @@ async fn reconcile(
 		.chain(state.pending.as_ref().map(|p| p.since))
 		.any(|since| now - since >= deadline);
 	if overdue {
-		tracing::error!(%space,%task,layer=%layer.id,"Task Layer expansion exceeded the capacity wait deadline. Administrator assistance required");
+		tracing::error!(%space,%task,layer=%layer_id,"Task Layer expansion exceeded the capacity wait deadline. Administrator assistance required");
 	}
-	if state.held {
+	if held {
 		let reason=notice.get_or_insert_with(||"Task Layer low on writable space. New writes are waiting. Reads, deletion and result collection remain available.".into());
 		waits::record_storage(&mut tx, tenant, task, reason).await?;
 	} else {
 		waits::clear_storage(&mut tx, task).await?;
 	}
+	let mut layer = rows.layer;
 	if let Some(policy) = policy {
 		learn(
 			&mut *tx,
@@ -509,20 +522,13 @@ async fn reconcile(
 		.await
 		.map_err(DbError::from)?;
 	tx.commit().await?;
-	if let Some(body) = request {
-		let answer = runner
-			.request("POST", "/v3/task-pods/expand", Some(&body))
-			.await?;
-		if answer["rejected"] == true
-			&& let Some(r) = reading
-		{
-			release_failed(store, &pod, r, &answer).await?;
-		}
+	if woke {
+		outbox::wake();
 	}
 	if reclaim && reclaimed.insert(space) {
 		wait_release::reclaim_storage(store, tenant, space, task).await?;
 	}
-	if overdue && state.held {
+	if overdue && held {
 		wait_release::notify_unresolvable(
 			store,
 			tenant,
@@ -533,80 +539,6 @@ async fn reconcile(
 		)
 		.await?;
 	}
-	Ok(())
-}
-
-/// Accept only a definitive refusal for this exact still-pending request.
-/// Lost replies, timeouts, and a CSI resize still in progress keep the charge.
-async fn release_failed(
-	store: &Store,
-	found: &TaskPod,
-	r: &Reading,
-	answer: &serde_json::Value,
-) -> Result<()> {
-	let mut tx = store.pool.begin(&scope()).await?;
-	lock_space(&mut *tx, &found.tenant, found.scratch_space_id).await?;
-	let Some(mut pod) = TaskPod::objects()
-		.filter(TaskPod::field_id().eq(found.id))
-		.filter(TaskPod::field_generation().eq(found.generation))
-		.select_for_update()
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(DbError::from)?
-		.pop()
-	else {
-		return Ok(());
-	};
-	let Some(mut layer) = TaskLayer::objects()
-		.filter(TaskLayer::field_id().eq(r.layer_id))
-		.filter(TaskLayer::field_released_at().is_null())
-		.select_for_update()
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(DbError::from)?
-		.pop()
-	else {
-		return Ok(());
-	};
-	let mut state = State::read(&layer)?;
-	let (Some(inc), Some(delta)) = (&state.pending, layer.pending_bytes) else {
-		return Ok(());
-	};
-	let previous = layer.storage_bytes - delta;
-	if pod.layer_id != Some(layer.id)
-		|| pod.storage_bytes != layer.storage_bytes
-		|| delta <= 0
-		|| state.claim_uid != r.claim_uid
-		|| answer["claim_uid"] != r.claim_uid
-		|| answer["target_bytes"] != inc.target
-		|| answer["requested_bytes"] != previous
-		|| answer["provisioned_bytes"]
-			.as_i64()
-			.is_none_or(|v| v > previous)
-	{
-		return Ok(());
-	}
-	state.pending = None;
-	layer.pending_bytes = None;
-	layer.storage_bytes = previous;
-	pod.storage_bytes = previous;
-	state.notice(
-		&mut layer,
-		Some(
-			"The storage provider refused expansion. Only the unallocated increase was released."
-				.into(),
-		),
-	)?;
-	state.save(&mut layer)?;
-	TaskLayer::objects()
-		.save_with_executor(&mut *tx, &layer)
-		.await
-		.map_err(DbError::from)?;
-	TaskPod::objects()
-		.save_with_executor(&mut *tx, &pod)
-		.await
-		.map_err(DbError::from)?;
-	tx.commit().await?;
 	Ok(())
 }
 

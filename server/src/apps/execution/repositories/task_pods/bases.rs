@@ -75,6 +75,61 @@ pub(super) async fn store_content(
 	Ok(())
 }
 
+/// Register a blob already published under `digest` (a streamed snapshot,
+/// #1731) as a Tenant blob, under the same content lock as collection. The
+/// caller records the row that names it in this transaction.
+pub(super) async fn register_content(
+	store: &Store,
+	tx: &mut Transaction,
+	tenant: &str,
+	digest: Digest,
+	bytes: u64,
+) -> Result<()> {
+	lock_content(tx, tenant, digest).await?;
+	let size = i64::try_from(bytes).map_err(|_| Error::Invalid("blob size overflow".into()))?;
+	let hash = digest.to_string();
+	let prior = crate::database::native::query_scalar::<i64>(
+		&Query::select()
+			.column("size")
+			.from("core_blobs")
+			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+			.and_where(Expr::col("digest").eq(hash.clone()))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **tx)
+	.await?;
+	if prior.is_some_and(|n| n != size) {
+		return Err(Error::Conflict("blob size changed".into()));
+	}
+	// Collection may have removed an unreferenced copy before the lock.
+	if !store
+		.capabilities
+		.blob_store()
+		.await?
+		.exists(tenant, digest)
+		.await?
+	{
+		return Err(Error::Conflict("the stored snapshot disappeared".into()));
+	}
+	if prior.is_none() {
+		store
+			.capabilities
+			.adjust_quota_tx(tx, tenant, size, "used_bytes", false, 0)
+			.await?;
+		crate::database::native::query(
+			&Query::insert()
+				.into_table("core_blobs")
+				.columns(["tenant", "digest", "size"])
+				.values(vec![tenant.to_owned().into(), hash.into(), size.into()])
+				.map_err(Error::Invalid)?
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut **tx)
+		.await?;
+	}
+	Ok(())
+}
+
 pub(super) async fn install(
 	store: &Store,
 	tx: &mut Transaction,
@@ -274,15 +329,6 @@ fn unreferenced_version_filter(space: Uuid) -> reinhardt::query::DeleteStatement
 				.to_owned(),
 		));
 	stmt
-}
-
-pub(super) async fn collect_versions(tx: &mut dyn TransactionExecutor, space: Uuid) -> Result<()> {
-	crate::database::native::query(
-		&unreferenced_version_filter(space).to_string(PostgresQueryBuilder),
-	)
-	.execute(tx)
-	.await?;
-	Ok(())
 }
 
 pub(super) async fn collect_version(

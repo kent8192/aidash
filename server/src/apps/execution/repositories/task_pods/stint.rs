@@ -362,7 +362,6 @@ pub(super) async fn children(
 			continue;
 		}
 		child.result_version_id = None;
-		child.pruned_generation = None;
 		TaskLayer::objects()
 			.save_with_executor(&mut **tx, &child)
 			.await
@@ -437,6 +436,28 @@ pub(crate) async fn start(
 	start_task(store, run.task_id, tenant, stint).await
 }
 
+/// The report a successful quiesce stands for: the Runner stopped `pod`.
+fn quiesced(pod: &TaskPod, task_generation: i64) -> Result<Event> {
+	use aidash_domain::scratch::lifecycle::{Observation, ObservationKind, PodEndReason};
+	let generation = |value: i64| {
+		u64::try_from(value)
+			.ok()
+			.and_then(NonZeroU64::new)
+			.ok_or_else(|| Error::Conflict("Task Pod generation out of range".into()))
+	};
+	Ok(Event::Observed(Observation {
+		pod_id: Some(pod.id),
+		task_layer_id: pod.layer_id,
+		pod_generation: Some(generation(pod.generation)?),
+		task_generation: Some(generation(task_generation)?),
+		observed_at: Utc::now(),
+		kind: ObservationKind::PodGone {
+			uid: pod.uid.clone().unwrap_or_default(),
+			reason: PodEndReason::Stopped,
+		},
+	}))
+}
+
 pub(super) async fn start_task(
 	store: &Store,
 	task_id: Uuid,
@@ -480,7 +501,7 @@ pub(super) async fn start_task(
 		.map_err(DbError::from)?
 		.pop()
 		.ok_or(Error::Forbidden)?;
-	if pod.is_none() && layer.released_at.is_none() {
+	if pod.is_none() && layer.has_volume {
 		return Ok(Vec::new());
 	}
 	let current = base(store, &mut tx, tenant, space).await?;
@@ -492,14 +513,17 @@ pub(super) async fn start_task(
 		Vec::new()
 	};
 	if layer.last_stint_id != Some(stint) && (current.id != previous || !waiting.is_empty()) {
-		let mut pod = pod;
-		let read = if let Some(ref mut live_pod) = pod {
+		let read = if let Some(live_pod) = &pod {
 			let binding = pinned_placement(&mut *tx, live_pod).await?;
 			let runner = crate::bootstrap::operation_runner(store)?;
 			if !matches!(live_pod.state.as_str(), "stopped" | "lost") {
 				match runner.quiesce_layer(&binding).await {
 					Ok(true) => {
-						end_incarnation(&mut *tx, live_pod, "stopped").await?;
+						// The Runner stopped the idle Pod: a report like any
+						// other `pod_gone`, so the Pod machine ends the
+						// incarnation and advances the fence.
+						let event = quiesced(live_pod, layer.task_generation)?;
+						lifecycle::apply(&mut tx, layer.id, &event, Utc::now()).await?;
 						tx.commit().await?;
 						return Box::pin(start_task(store, task_id, tenant, stint)).await;
 					}
@@ -514,20 +538,11 @@ pub(super) async fn start_task(
 				}
 			}
 			if notices.is_empty() {
-				let snapshot = Snapshot {
-					runner,
-					binding,
-					id: Uuid::new_v4(),
-				};
+				let snapshot = Snapshot::new(runner, binding, Uuid::new_v4());
 				let pending_patch = fold::uninstalled_patch(&layer)?;
-				let observed =
+				let read =
 					fold::effective_work(store, &mut tx, tenant, &snapshot, pending_patch.as_ref())
 						.await;
-				let released = snapshot.release().await;
-				let read = match observed {
-					Ok(read) => released.map(|()| read),
-					Err(error) => Err(error),
-				};
 				match read {
 					Ok(read) => Some(read),
 					Err(error) if runner_side(&error) => {
@@ -600,7 +615,9 @@ pub(super) async fn start_task(
 					.await?
 					.notices,
 			);
-			if let Some(ref mut live_pod) = pod {
+			if pod.is_some() {
+				// The Pod is stopped here: a live one was quiesced above or
+				// pinned the Layer. Its next incarnation mounts the new lowers.
 				let mut projected = next_lower;
 				for (p, d) in diff(&lower, &observed) {
 					if let Some(d) = d {
@@ -610,9 +627,6 @@ pub(super) async fn start_task(
 					}
 				}
 				patch(store, &mut tx, &mut layer, diff(&projected, &next)).await?;
-				// A stopped incarnation may already have an offline reader journal for
-				// its prior placement. Fence that binding before changing the lowers.
-				end_incarnation(&mut *tx, live_pod, "stopped").await?;
 			} else {
 				let next_patch = diff(&next_lower, &next);
 				if next_patch.is_empty() {
@@ -621,15 +635,11 @@ pub(super) async fn start_task(
 				} else {
 					patch(store, &mut tx, &mut layer, next_patch).await?;
 				}
-				if layer.released_at.is_some() {
+				if !layer.has_volume {
 					layer.restore_bytes =
 						fold::compute_restore_bytes(store, &mut tx, tenant, &layer).await?;
 				}
 			}
-			layer.task_generation = layer
-				.task_generation
-				.checked_add(1)
-				.ok_or_else(|| Error::Conflict("Task generation exhausted".into()))?;
 		}
 	}
 	layer.last_stint_id = Some(stint);

@@ -1,7 +1,6 @@
 //! Inspect and clear Task-affine layers under the Scratch Space access transaction.
 use super::*;
 use crate::authorization::access::Access;
-use aidash_application::ports::capabilities::execution_pod::ExecutionPodRuntime;
 use aidash_domain::TaskStatus;
 use futures_util::{StreamExt as _, stream};
 
@@ -23,31 +22,47 @@ pub(crate) struct LayerUsage {
 	pub may_discard: bool,
 	pub discarded_at: Option<chrono::DateTime<chrono::Utc>>,
 	pub discarded_by: Option<String>,
+	/// `preserving` while a missing volume's newest copy is verified, then
+	/// `missing`; absent while the volume is fine (#1710). A Layer that no
+	/// sandbox used ends `empty`, which is not a fault and has no status.
 	pub volume_status: Option<String>,
 	pub volume_reason: Option<String>,
-	/// Why preserving the missing volume is blocked, from its last attempt.
-	/// Retries continue; a person may discard the Layer meanwhile (#1710).
+	/// Kept for readers of the earlier shape; the Layer machine retries a
+	/// missing volume's checks without a block reason (#1731).
 	pub preservation_blocked: Option<String>,
 	pub readable_version: Option<bool>,
 }
 
 /// A saved archive covers one Stint. It cannot establish the last write.
 /// Only a file tree already available to the read path counts as readable.
+/// A fault only when a volume vanished before it was saved: a Layer that no
+/// sandbox used released with outcome `empty`, and nothing was lost.
 pub(super) fn reason(layer: &TaskLayer) -> Option<&'static str> {
-	let status = layer.volume_status.as_deref()?;
-	if layer.discarded_at.is_some() {
+	if !layer.lost {
+		return None;
+	}
+	if layer.discarded {
 		return Some(
 			"The Task Layer volume is missing. A person discarded what could not be preserved, and its storage reservation was released.",
 		);
 	}
-	Some(match status {
-		"preserving" => {
-			"The Task Layer volume is missing. Storage stays reserved until preservation and the final checks succeed."
-		}
-		"unidentified" => {
-			"The claim returned, but its original volume could not be verified. Capture and release are paused."
+	Some(match LayerState::parse(&layer.state) {
+		Some(LayerState::Recovering) => {
+			"The Task Layer volume is missing. Storage stays reserved until its newest saved copy is verified."
 		}
 		_ => "The Task Layer volume is missing. Its storage reservation was released.",
+	})
+}
+
+/// The volume status of the earlier read shape, derived from the state.
+pub(super) fn volume_status(layer: &TaskLayer) -> Option<String> {
+	if !layer.lost {
+		return None;
+	}
+	Some(if layer.state == LayerState::Recovering.as_str() {
+		"preserving".into()
+	} else {
+		"missing".into()
 	})
 }
 
@@ -158,7 +173,7 @@ pub(crate) async fn list(
 	let mut layers = Vec::new();
 	for layer in stored {
 		let binding = match pods.remove(&layer.id) {
-			Some(pod) if layer.volume_status.is_none() => {
+			Some(pod) if layer.has_volume && !layer.lost => {
 				Some(pinned_placement(&mut **access.tx, &pod).await?)
 			}
 			_ => None,
@@ -170,17 +185,13 @@ pub(crate) async fn list(
 			let participant = ended
 				&& access.allowed(thread, "thread.read").await?
 				&& access.allowed(thread, "message.create").await?;
-			let open = ((layer.volume_status.is_none() && layer.unsaved_at.is_some())
-				|| super::unsaved::stuck(&layer))
-				&& layer.released_at.is_none()
-				&& layer.discarded_at.is_none();
-			let may_clear =
-				participant && (layer.volume_status.is_none() || layer.released_at.is_some());
+			let open = super::unsaved::discardable(&layer);
+			let may_clear = participant && layer.state == LayerState::Released.as_str();
 			(may_clear, ended && open && (administrator || participant))
 		} else {
 			(false, false)
 		};
-		let readable_version = if layer.volume_status.is_some() {
+		let readable_version = if layer.lost {
 			readable(store, &mut **access.tx, &layer)
 				.await
 				.ok()
@@ -203,7 +214,7 @@ pub(crate) async fn list(
 						.await
 						.ok()
 						.map(|bytes| bytes.saturating_add(retained)),
-					None if layer.volume_status.is_some() && layer.released_at.is_none() => None,
+					None if layer.lost && layer.state != LayerState::Released.as_str() => None,
 					None => Some(retained),
 				};
 				Ok::<_, Error>(LayerUsage {
@@ -215,16 +226,15 @@ pub(crate) async fn list(
 					allocated_bytes,
 					storage_ceiling_bytes: layer.storage_ceiling_bytes.map(|n| n as u64),
 					storage_notice: storage::notice(&layer)?,
-					offloaded: layer.released_at.is_some()
-						&& layer.restore_bytes.is_some()
-						&& layer.discarded_at.is_none(),
+					offloaded: layer.state == LayerState::Stowed.as_str()
+						&& layer.restore.is_some(),
 					may_clear,
-					unsaved: layer.unsaved_at.is_some(),
+					unsaved: layer.state == LayerState::Unsaved.as_str(),
 					may_discard,
+					volume_status: volume_status(&layer),
 					discarded_at: layer.discarded_at,
 					discarded_by: layer.discarded_by,
-					volume_status: layer.volume_status,
-					preservation_blocked: layer.preservation_blocked,
+					preservation_blocked: None,
 				})
 			},
 		)
@@ -265,13 +275,8 @@ pub(super) async fn task_info(
 	.transpose()
 }
 
-pub(crate) async fn clear(
-	store: &Store,
-	access: &mut Access,
-	space: Uuid,
-	task: Uuid,
-) -> Result<()> {
-	let (thread, status) = task_info(&mut **access.tx, task, true)
+pub(crate) async fn clear(access: &mut Access, space: Uuid, task: Uuid) -> Result<()> {
+	let (thread, status) = task_info(&mut **access.tx, task, false)
 		.await?
 		.ok_or(Error::Forbidden)?;
 	access.require_thread(thread, "thread.read").await?;
@@ -281,8 +286,6 @@ pub(crate) async fn clear(
 			"Only an ended Task Layer can be cleared".into(),
 		));
 	}
-	let tenant = access.identity.tenant.clone();
-	lock_space(&mut **access.tx, &tenant, space).await?;
 	use reinhardt::query::{
 		Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 	};
@@ -303,89 +306,59 @@ pub(crate) async fn clear(
 	} else {
 		false
 	};
-	purge(store, &mut **access.tx, &tenant, space, task, preserve).await
+	purge(&mut access.tx, space, task, preserve).await
 }
 
+/// Forget the Released Layer of an ended Task (ADR 0180): its rows and
+/// stored copies go, or, when `preserve_result` and its parent still needs
+/// the Folded result, only the copies. Refused while the Layer is still being
+/// saved or released.
 pub(super) async fn purge(
-	store: &Store,
-	tx: &mut dyn TransactionExecutor,
-	tenant: &str,
+	tx: &mut crate::database::native::Transaction,
 	space: Uuid,
 	task: Uuid,
 	preserve_result: bool,
 ) -> Result<()> {
-	let pod = TaskPod::objects()
-		.filter(TaskPod::field_scratch_space_id().eq(space))
-		.filter(TaskPod::field_task_id().eq(Some(task)))
-		.select_for_update()
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(DbError::from)?
-		.pop();
-	if let Some(pod) = pod {
-		let held = TaskLayer::objects()
-			.filter(TaskLayer::field_id().eq(pod.layer_id.ok_or(Error::Forbidden)?))
-			.all_with_executor(tx)
-			.await
-			.map_err(DbError::from)?
-			.pop()
-			.ok_or(Error::Forbidden)?;
-		if held.volume_status.is_some() {
-			return Err(Error::Conflict(
-				"Waiting for Task Layer preservation and volume verification".into(),
-			));
-		}
-		let binding = pinned_placement(&mut *tx, &pod).await?;
-		bound_runner(store, tenant, binding)
-			.await?
-			.delete(&space.to_string())
-			.await
-			.map_err(Error::from)?;
-		TaskPod::objects()
-			.delete_with_executor(&mut *tx, pod.id)
-			.await
-			.map_err(DbError::from)?;
-	}
-	if let Some(mut layer) = TaskLayer::objects()
+	let Some(found) = TaskLayer::objects()
 		.filter(TaskLayer::field_scratch_space_id().eq(space))
 		.filter(TaskLayer::field_task_id().eq(task))
-		.select_for_update()
-		.all_with_executor(tx)
+		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?
 		.pop()
+	else {
+		return Ok(());
+	};
+	let Some(mut rows) = lifecycle::load(tx, found.id).await? else {
+		return Ok(());
+	};
+	if preserve_result
+		&& rows.layer.result_version_id.is_some()
+		&& rows.layer.result_parked != Some(true)
 	{
-		if preserve_result && layer.result_version_id.is_some() && layer.result_parked != Some(true)
-		{
-			use reinhardt::query::{
-				Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
-			};
-			for table in ["execution_layer_captures", "execution_layer_checkpoints"] {
-				crate::database::native::query(
-					&Query::delete()
-						.from_table(table)
-						.and_where(Expr::col("layer_id").eq(Expr::value(layer.id)))
-						.to_string(PostgresQueryBuilder),
-				)
-				.execute(&mut *tx)
-				.await?;
-			}
-			layer.stint_delta = None;
-			layer.volume_status = None;
-			layer.retained_version_id = None;
-			layer.retained_bytes = None;
-			TaskLayer::objects()
-				.save_with_executor(tx, &layer)
-				.await
-				.map_err(DbError::from)?;
-		} else {
-			TaskLayer::objects()
-				.delete_with_executor(tx, layer.id)
-				.await
-				.map_err(DbError::from)?;
-		}
-		bases::collect_versions(tx, space).await?;
+		use reinhardt::query::{
+			Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+		};
+		lifecycle::forget_copies(tx, &rows).await?;
+		crate::database::native::query(
+			&Query::delete()
+				.from_table("execution_layer_captures")
+				.and_where(Expr::col("layer_id").eq(Expr::value(rows.layer.id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut **tx)
+		.await?;
+		rows.layer.stint_delta = None;
+		rows.layer.retained_version_id = None;
+		rows.layer.retained_bytes = None;
+		TaskLayer::objects()
+			.save_with_executor(&mut **tx, &rows.layer)
+			.await
+			.map_err(DbError::from)?;
+	} else {
+		lifecycle::forget_released(tx, rows).await?;
 	}
+	bases::collect_versions(&mut **tx, space).await?;
 	Ok(())
 }
 
@@ -437,7 +410,7 @@ pub(super) async fn system_changes_in(
 				.map_err(DbError::from)?
 				.pop()
 			{
-				if layer.discarded_at.is_none()
+				if !layer.discarded
 					&& let Some(inherited_id) = layer.inherited_version_id
 				{
 					let inherited = stint::version(tx, inherited_id).await?;
@@ -475,15 +448,12 @@ pub(super) async fn system_changes_in(
 		}
 		result => result?,
 	};
-	let snapshot = super::snapshot::Snapshot {
-		runner: crate::bootstrap::operation_runner(store)?,
+	let snapshot = super::snapshot::Snapshot::new(
+		crate::bootstrap::operation_runner(store)?,
 		binding,
-		id: Uuid::new_v4(),
-	};
-	let entries = snapshot.entries().await;
-	let release = snapshot.release().await;
-	let entries = entries?;
-	release?;
+		Uuid::new_v4(),
+	);
+	let entries = snapshot.entries().await?;
 	Ok(entries
 		.into_iter()
 		.filter(|(p, _)| is_system_change_path(p))

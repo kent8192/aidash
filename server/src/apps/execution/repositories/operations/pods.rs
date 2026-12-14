@@ -253,6 +253,8 @@ async fn context(
 	settings.task_capacity = None;
 	settings.use_task_placement(&binding);
 	placement_tx.commit().await?;
+	// A Stint's commands run only on a Pod the server saw Running (#1731).
+	crate::apps::execution::repositories::task_pods::await_running(store, &binding).await?;
 	let authority = ScratchAuthority::new(store.clone(), policy.clone());
 	let credential = authority.credential(tenant, space.id, run).await?;
 	// Only the Agent Browser needs it; without one, browser tools refuse and every other Pod
@@ -906,7 +908,7 @@ async fn work_begun(
 				Condition::any()
 					.add(Expr::col("last_stint_id").is_not_null())
 					.add(Expr::col("retained_version_id").is_not_null())
-					.add(Expr::col("released_at").is_not_null())
+					.add(Expr::col("has_volume").eq(Expr::value(false)))
 					.add(Expr::col("result_version_id").is_not_null()),
 			)
 			.limit(1)

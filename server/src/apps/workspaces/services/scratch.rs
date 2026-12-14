@@ -300,7 +300,6 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 			Operation::ClearLayer(id, task) => {
 				app::read(&mut scope, id, now).await?;
 				crate::apps::execution::repositories::task_pods::inspection::clear(
-					&f.store,
 					scope.access,
 					id,
 					task,
@@ -312,7 +311,6 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 				let space = app::read(&mut scope, id, now).await?;
 				let administrator = administers(&mut scope, &space).await;
 				crate::apps::execution::repositories::task_pods::unsaved::discard(
-					&f.store,
 					scope.access,
 					id,
 					layer,

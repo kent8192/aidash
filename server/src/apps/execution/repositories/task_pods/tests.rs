@@ -1,6 +1,7 @@
 use super::*;
 use crate::apps::execution::test_database::{DatabaseFixture, database};
 use aidash_application::scratch::space_base::SpaceBaseRepository;
+use aidash_domain::scratch::lifecycle::{Observation, ObservationKind, PodEndReason};
 use aidash_domain::{capabilities::Digest, nodes::DeploymentId};
 use reinhardt::query::{
 	Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
@@ -116,48 +117,15 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 	assert_eq!(Some(a.clone()), b);
 	assert!(allocate(Uuid::new_v4()).await.is_none());
 	let mut tx = store.control_pool.begin(&scope).await.unwrap();
-	assert!(
-		!renew(
-			&mut tx,
-			&Renewal {
-				pod_id: a.fence.pod_id,
-				generation: 7,
-				..Default::default()
-			},
-			Utc::now()
-		)
-		.await
-		.unwrap()
-	);
-	assert!(
-		renew(
-			&mut tx,
-			&Renewal {
-				pod_id: a.fence.pod_id,
-				generation: 1,
-				ready: true,
-				..Default::default()
-			},
-			Utc::now()
-		)
-		.await
-		.unwrap()
-	);
-	assert!(
-		!renew(
-			&mut tx,
-			&Renewal {
-				pod_id: a.fence.pod_id,
-				generation: 1,
-				ready: false,
-				ended: Some(PodEnd::Stopped),
-				..Default::default()
-			},
-			Utc::now()
-		)
-		.await
-		.unwrap()
-	);
+	// The server never issued generation 7: the report is ignored.
+	ingest(&mut tx, &a, &pod_report(&a, 7, started(true))).await;
+	assert_eq!(pod_row(&mut tx, a.fence.pod_id).await.state, "provisioning");
+	ingest(&mut tx, &a, &pod_report(&a, 1, started(true))).await;
+	assert_eq!(pod_row(&mut tx, a.fence.pod_id).await.state, "running");
+	ingest(&mut tx, &a, &pod_report(&a, 1, gone(PodEndReason::Stopped))).await;
+	let stopped = pod_row(&mut tx, a.fence.pod_id).await;
+	assert_eq!(stopped.state, "stopped");
+	assert_eq!(stopped.generation, 2);
 	tx.commit().await.unwrap();
 	{
 		let mut tx = store.control_pool.begin(&scope).await.unwrap();
@@ -230,30 +198,13 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 		.await
 		.unwrap();
 	tx.commit().await.unwrap();
-	// Cancellation before the capacity deadline also fences a Pending Pod.
-	{
-		let mut tx = store.control_pool.begin(&scope).await.unwrap();
-		task.status = aidash_domain::TaskStatus::Cancelled;
-		stint::park_pending(&mut tx, &task).await.unwrap();
-		let stale = Renewal {
-			pod_id: resumed.fence.pod_id,
-			generation: 2,
-			..Default::default()
-		};
-		assert!(!renew(&mut tx, &stale, Utc::now()).await.unwrap());
-		tx.rollback().await.unwrap();
-	}
 	// A Pending queue item must give its slot to the next child after the
-	// deadline, even if the Runner keeps sending its original renewal.
+	// deadline: the Layer is stowed and its Pod drains.
 	{
 		let mut tx = store.control_pool.begin(&scope).await.unwrap();
-		let mut pending = Renewal {
-			pod_id: resumed.fence.pod_id,
-			generation: 2,
-			capacity: Some(PodCapacityReport::Unschedulable),
-			..Default::default()
-		};
-		assert!(renew(&mut tx, &pending, Utc::now()).await.unwrap());
+		let mut pending = pod_report(&resumed, 2, started(false));
+		pending.capacity = Some(Some(PodCapacityReport::Unschedulable));
+		ingest(&mut tx, &resumed, &pending).await;
 		crate::apps::execution::repositories::work_queue_signals::mark_work_queue_item(
 			&mut tx, "acme", first_task,
 		)
@@ -278,18 +229,24 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 		assert!(
 			matches!(refusal, Error::Conflict(message) if message.contains("TASK_CAPACITY_EXHAUSTED"))
 		);
-		assert!(!renew(&mut tx, &pending, Utc::now()).await.unwrap());
+		assert_eq!(
+			pod_row(&mut tx, resumed.fence.pod_id).await.state,
+			"draining"
+		);
 		let fresh = Uuid::new_v4();
 		assert!(
 			place(&store, &mut tx, "acme", space, fresh, &settings)
 				.await
 				.unwrap()
-				.is_none()
+				.is_none(),
+			"a draining Pod still holds its room"
 		);
-		pending.ended = Some(PodEnd::Lost);
-		pending.gone = true;
-		pending.capacity = None;
-		assert!(!renew(&mut tx, &pending, Utc::now()).await.unwrap());
+		ingest(
+			&mut tx,
+			&resumed,
+			&pod_report(&resumed, 2, gone(PodEndReason::Lost)),
+		)
+		.await;
 		assert!(waits::take_returned(&mut tx, first_task).await.unwrap());
 		assert!(
 			place(&store, &mut tx, "acme", space, fresh, &settings)
@@ -299,16 +256,16 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 		);
 		tx.rollback().await.unwrap();
 	}
-	// Apply reports in the exact wire shape sent by the Runner.
+	// Apply snapshot facts as the poll does.
 	let mut tx = store.control_pool.begin(&scope).await.unwrap();
 	let pod_id = resumed.fence.pod_id;
-	let mut report: Renewal = serde_json::from_value(serde_json::json!({
-		"pod_id": pod_id, "generation": 2, "ready": false,
-		"reservation": {"cpu_millis": 600, "memory_bytes": 805306368},
-		"capacity": "unschedulable",
-	}))
-	.unwrap();
-	assert!(renew(&mut tx, &report, Utc::now()).await.unwrap());
+	let mut report = pod_report(&resumed, 2, started(false));
+	report.reservation = Some(observations::Reservation {
+		cpu_millis: 600,
+		memory_bytes: 805306368,
+	});
+	report.capacity = Some(Some(PodCapacityReport::Unschedulable));
+	ingest(&mut tx, &resumed, &report).await;
 	assert!(
 		waits::blocks_placement(&mut tx, first_task, true)
 			.await
@@ -320,21 +277,15 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 			.unwrap()
 			.is_none()
 	);
-	let pod = TaskPod::objects()
-		.filter(TaskPod::field_id().eq(pod_id))
-		.all_with_executor(&mut *tx)
-		.await
-		.unwrap()
-		.pop()
-		.unwrap();
+	let pod = pod_row(&mut tx, pod_id).await;
 	assert_eq!(pod.reservation_cpu_millis, Some(600));
 	assert_eq!(pod.reservation_memory_bytes, Some(768 << 20));
 	assert_eq!(pod.start_cpu_millis, Some(1000));
 	assert_eq!(pod.start_memory_bytes, Some(2 << 30));
 
-	report.capacity = Some(PodCapacityReport::ResizeDeferred);
-	report.ready = true;
-	assert!(renew(&mut tx, &report, Utc::now()).await.unwrap());
+	report.observation = pod_report(&resumed, 2, started(true)).observation;
+	report.capacity = Some(Some(PodCapacityReport::ResizeDeferred));
+	ingest(&mut tx, &resumed, &report).await;
 	assert!(
 		place(&store, &mut tx, "acme", space, first_task, &settings)
 			.await
@@ -358,8 +309,8 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 			.as_deref(),
 		Some("resize_deferred")
 	);
-	report.capacity = None;
-	assert!(renew(&mut tx, &report, Utc::now()).await.unwrap());
+	report.capacity = Some(None);
+	ingest(&mut tx, &resumed, &report).await;
 	assert_eq!(
 		crate::database::native::query_scalar::<String>(&wait_kind(first_task))
 			.scalar_optional(&mut *tx)
@@ -368,16 +319,14 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 		None
 	);
 
-	report.ready = false;
-	report.ended = Some(PodEnd::StartupFailed);
-	assert!(!renew(&mut tx, &report, Utc::now()).await.unwrap());
-	let mut pod = TaskPod::objects()
-		.filter(TaskPod::field_id().eq(pod_id))
-		.all_with_executor(&mut *tx)
-		.await
-		.unwrap()
-		.pop()
-		.unwrap();
+	// The Pod is gone without a stop request: lost, with the first backoff.
+	ingest(
+		&mut tx,
+		&resumed,
+		&pod_report(&resumed, 2, gone(PodEndReason::Lost)),
+	)
+	.await;
+	let mut pod = pod_row(&mut tx, pod_id).await;
 	assert_eq!(pod.state, "lost");
 	assert_eq!(pod.generation, 3);
 	assert_eq!(pod.placement_backoff_ms, 10_000);
@@ -387,87 +336,54 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 			.unwrap()
 			.is_none()
 	);
-	let smaller = ExecutionPodSettings {
-		task_reservation: Default::default(),
-		..settings.clone()
-	};
-	let competing = Uuid::new_v4();
-	pod.next_placement_at = Some(Utc::now() - chrono::Duration::seconds(1));
-	TaskPod::objects()
-		.save_with_executor(&mut *tx, &pod)
-		.await
-		.unwrap();
-	assert!(
-		place(&store, &mut tx, "acme", space, first_task, &smaller)
-			.await
-			.unwrap()
-			.is_none()
-	);
-	assert!(
-		place(&store, &mut tx, "acme", space, competing, &smaller)
-			.await
-			.unwrap()
-			.is_none()
-	);
-	// An eviction can arrive after the lease has already been fenced.
-	report.ended = Some(PodEnd::Lost);
-	report.capacity = Some(PodCapacityReport::Evicted);
-	assert!(!renew(&mut tx, &report, Utc::now()).await.unwrap());
-	assert!(
-		place(&store, &mut tx, "acme", space, first_task, &settings)
-			.await
-			.unwrap()
-			.is_none()
-	);
-	let mut gone: Renewal = serde_json::from_value(serde_json::json!({
-		"pod_id": pod_id, "generation": 1, "ended": "lost", "gone": true,
-	}))
-	.unwrap();
-	assert!(!renew(&mut tx, &gone, Utc::now()).await.unwrap());
-	assert!(
-		waits::blocks_placement(&mut tx, first_task, false)
-			.await
-			.unwrap()
-	);
-	gone.generation = 2;
-	assert!(!renew(&mut tx, &gone, Utc::now()).await.unwrap());
+	// Reports about the ended generation are stale and record nothing.
+	let mut late = pod_report(&resumed, 2, started(false));
+	late.capacity = Some(Some(PodCapacityReport::Evicted));
+	ingest(&mut tx, &resumed, &late).await;
 	assert!(
 		!waits::blocks_placement(&mut tx, first_task, false)
 			.await
 			.unwrap()
 	);
-	let gone_pod = TaskPod::objects()
-		.filter(TaskPod::field_id().eq(pod_id))
-		.all_with_executor(&mut *tx)
+	// The end was proved, so the room returns at once (a competitor fills
+	// it below).
+	let competing = Uuid::new_v4();
+	assert!(!occupies(&pod));
+	pod.next_placement_at = Some(Utc::now() - chrono::Duration::seconds(1));
+	TaskPod::objects()
+		.save_with_executor(&mut *tx, &pod)
 		.await
-		.unwrap()
-		.pop()
 		.unwrap();
-	assert!(gone_pod.gone_at.is_some());
-	assert!(!occupies(&gone_pod, Utc::now()));
 	let replacement = place(&store, &mut tx, "acme", space, first_task, &settings)
 		.await
 		.unwrap()
 		.unwrap();
 	assert_eq!(replacement.fence.pod_generation.get(), 3);
-	assert!(!renew(&mut tx, &gone, Utc::now()).await.unwrap());
 	assert_eq!(
 		existing(&mut *tx, space, first_task).await.unwrap().fence,
 		replacement.fence
 	);
-	report.generation = 3;
-	assert!(!renew(&mut tx, &report, Utc::now()).await.unwrap());
-	let evicted = TaskPod::objects()
-		.filter(TaskPod::field_id().eq(pod_id))
-		.all_with_executor(&mut *tx)
-		.await
-		.unwrap()
-		.pop()
-		.unwrap();
+	// An evicted Pod holds placement while the Runner still lists it
+	// (#1503 decision 10); its end clears the hold and the backoff doubles.
+	let mut evicted = pod_report(&replacement, 3, started(false));
+	evicted.capacity = Some(Some(PodCapacityReport::Evicted));
+	ingest(&mut tx, &replacement, &evicted).await;
+	assert!(
+		waits::blocks_placement(&mut tx, first_task, false)
+			.await
+			.unwrap()
+	);
+	ingest(
+		&mut tx,
+		&replacement,
+		&pod_report(&replacement, 3, gone(PodEndReason::Evicted)),
+	)
+	.await;
+	let evicted = pod_row(&mut tx, pod_id).await;
 	assert_eq!(evicted.state, "lost");
 	assert_eq!(evicted.placement_backoff_ms, 20_000);
 	assert!(
-		waits::blocks_placement(&mut tx, first_task, false)
+		!waits::blocks_placement(&mut tx, first_task, false)
 			.await
 			.unwrap()
 	);
@@ -514,7 +430,12 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 
 	// Another Task can fill the Space during the delay after confirmed retirement.
 	let mut tx = store.control_pool.begin(&scope).await.unwrap();
-	renew(&mut tx, &gone, Utc::now()).await.unwrap();
+	ingest(
+		&mut tx,
+		&resumed,
+		&pod_report(&resumed, 2, gone(PodEndReason::Lost)),
+	)
+	.await;
 	let record = async |tx: &mut crate::database::native::Transaction| {
 		waits::record(
 			tx,
@@ -679,13 +600,13 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 		expected.to_string()
 	);
 	assert!(
-		expand(&mut *tx, "acme", space, second_task, 21 << 30, 40 << 30)
+		expand(&mut tx, "acme", space, second_task, 21 << 30, 40 << 30)
 			.await
 			.is_err()
 	);
 	// Space capacity cannot override a Layer's own 20 GiB ceiling.
 	assert!(matches!(
-		expand(&mut *tx, "acme", space, second_task, 21 << 30, 41 << 30).await,
+		expand(&mut tx, "acme", space, second_task, 21 << 30, 41 << 30).await,
 		Err(Error::Invalid(_))
 	));
 
@@ -722,7 +643,12 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 		.ready_since(None)
 		.placement_backoff_ms(0)
 		.next_placement_at(None)
-		.gone_at(None)
+		.uid(Some("warm-uid".into()))
+		.node(Some("node-1".into()))
+		.ready(true)
+		.stop_at(None)
+		.retiring(reinhardt::db::orm::Json(serde_json::json!([])))
+		.ensured_at(None)
 		.lease_expires_at(Some(now + LEASE_DURATION))
 		.last_active_at(now)
 		.finish();
@@ -749,16 +675,18 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 	assert_eq!(claimed.fence.task_id, third);
 
 	// Simulate a stopped allocation made under a previous larger Pod policy.
-	let mut retained = TaskPod::objects()
-		.filter(TaskPod::field_id().eq(spare))
-		.all_with_executor(&mut *tx)
-		.await
-		.unwrap()
-		.pop()
-		.unwrap();
-	end_incarnation(&mut *tx, &mut retained, "stopped")
-		.await
-		.unwrap();
+	ingest(
+		&mut tx,
+		&claimed,
+		&pod_report(
+			&claimed,
+			claimed.fence.pod_generation.get(),
+			gone(PodEndReason::Stopped),
+		),
+	)
+	.await;
+	let mut retained = pod_row(&mut tx, spare).await;
+	assert_eq!(retained.state, "stopped");
 	retained.cpu_millis = 2000;
 	retained.memory_bytes = 3 << 30;
 	TaskPod::objects()
@@ -885,7 +813,9 @@ async fn hand_over_moves_a_live_pod_and_its_layer_to_the_new_task(
 		.unwrap();
 	assert_eq!(pod.task_id, Some(new));
 	assert_eq!(pod.layer_id, Some(placed.layer_id));
-	assert_eq!(pod.state, "lost");
+	// The old incarnation stops; the new Task starts its own.
+	assert_eq!(pod.state, "stopped");
+	assert!(pod.generation > i64::try_from(placed.fence.pod_generation.get()).unwrap());
 	assert_eq!(layer.task_id, new);
 	tx.rollback().await.unwrap();
 
@@ -1067,184 +997,64 @@ async fn hand_over_clears_completed_participant_result_before_reopening(
 	);
 }
 
-mod adaptive_storage;
-mod final_completion;
-mod lease_isolation;
-mod retry;
-mod unsaved_layers;
-
-#[rstest::rstest]
-#[tokio::test]
-async fn staging_extends_a_live_provisioning_lease_and_never_revives_a_lapsed_one(
-	#[future] database: DatabaseFixture,
-) {
-	use aidash_application::scratch::space_base::TaskPodDirectory as _;
-	let db = database.await;
-	let scope = db.tenant("acme").await;
-	let mut store = Store::from_pool(
-		db.connection.clone().into_postgres().unwrap(),
-		DeploymentId::parse("aidash://staging-lease").unwrap(),
-	)
-	.await
-	.unwrap();
-	let root = tempfile::tempdir().unwrap();
-	store.capabilities = store
-		.capabilities
-		.clone()
-		.with_blob_store(std::sync::Arc::new(
-			aidash_integrations::blob_store::LocalBlobStore::new(root.path()).unwrap(),
-		));
-	let mut tx = store.control_pool.begin(&scope).await.unwrap();
-	let space = crate::database::native::query_scalar::<Uuid>(
-		&Query::select()
-			.column("id")
-			.from("scratch_spaces")
-			.and_where(Expr::col("is_default").eq(true))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_one(&mut *tx)
-	.await
-	.unwrap();
-	tx.commit().await.unwrap();
-	let settings = ExecutionPodSettings {
-		fallback_images: Vec::new(),
-		command_slots: 8,
-		scratch_space_id: space.to_string(),
-		image: format!("host/image@sha256:{}", "a".repeat(64)),
-		cpu: 1,
-		cpu_millis: None,
-		task_capacity: None,
-		task_reservation: Default::default(),
-		memory_bytes: 2 << 30,
-		capacity_bytes: 40 << 30,
-		docker_enabled: false,
-		tenant_id: Some("acme".into()),
-	};
-	let mut tx = store.control_pool.begin(&scope).await.unwrap();
-	let placed = place(&store, &mut tx, "acme", space, Uuid::new_v4(), &settings)
-		.await
-		.unwrap()
-		.expect("one Task Pod fits");
-	tx.commit().await.unwrap();
-	let set_lease = async |lease: Option<DateTime<Utc>>| {
-		let mut tx = store.control_pool.begin(&scope).await.unwrap();
-		let mut pod = TaskPod::objects()
-			.filter(TaskPod::field_id().eq(placed.fence.pod_id))
-			.all_with_executor(&mut *tx)
-			.await
-			.unwrap()
-			.pop()
-			.unwrap();
-		pod.state = "provisioning".into();
-		pod.lease_expires_at = lease;
-		TaskPod::objects()
-			.save_with_executor(&mut *tx, &pod)
-			.await
-			.unwrap();
-		tx.commit().await.unwrap();
-	};
-	let lease = async || {
-		let mut tx = store.control_pool.begin(&scope).await.unwrap();
-		let pod = TaskPod::objects()
-			.filter(TaskPod::field_id().eq(placed.fence.pod_id))
-			.all_with_executor(&mut *tx)
-			.await
-			.unwrap()
-			.pop()
-			.unwrap();
-		tx.commit().await.unwrap();
-		pod.lease_expires_at
-	};
-	// Postgres keeps microseconds, so compare at that precision.
-	let micros =
-		|at: DateTime<Utc>| DateTime::from_timestamp_micros(at.timestamp_micros()).unwrap();
-	let soon = micros(Utc::now() + chrono::Duration::seconds(3));
-	set_lease(Some(soon)).await;
-	store.extend_staging_leases(space).await.unwrap();
-	assert!(lease().await.unwrap() > soon + chrono::Duration::seconds(20));
-	let lapsed = micros(Utc::now() - chrono::Duration::seconds(5));
-	set_lease(Some(lapsed)).await;
-	store.extend_staging_leases(space).await.unwrap();
-	assert_eq!(lease().await, Some(lapsed));
-	// Another Space's Pods are not touched.
-	set_lease(Some(soon)).await;
-	store.extend_staging_leases(Uuid::new_v4()).await.unwrap();
-	assert_eq!(lease().await, Some(soon));
+/// A snapshot fact about `placed`'s Pod at `generation`, as the poll makes it.
+fn pod_report(
+	placed: &TaskPlacement,
+	generation: u64,
+	kind: ObservationKind,
+) -> observations::Report {
+	observations::Report::of(Observation {
+		pod_id: Some(placed.fence.pod_id),
+		task_layer_id: Some(placed.layer_id),
+		pod_generation: std::num::NonZeroU64::new(generation),
+		task_generation: Some(placed.fence.task_generation),
+		observed_at: Utc::now(),
+		kind,
+	})
 }
 
-/// A contended Space is excluded before expiry takes any row locks (#1459).
-#[rstest::rstest]
-#[tokio::test]
-async fn expiry_pass_skips_busy_spaces_before_locking_pod_rows(
-	#[future] database: DatabaseFixture,
+/// Apply `report` to `placed`'s slot in `tx`, as the poll does.
+async fn ingest(
+	tx: &mut crate::database::native::Transaction,
+	placed: &TaskPlacement,
+	report: &observations::Report,
 ) {
-	let db = database.await;
-	let scope = db.tenant("acme").await;
-	let store = Store::from_pool(
-		db.connection.clone().into_postgres().unwrap(),
-		DeploymentId::parse("aidash://pod-lock-order").unwrap(),
-	)
-	.await
-	.unwrap();
-	let mut seed = store.control_pool.begin(&scope).await.unwrap();
-	let space = crate::database::native::query_scalar::<Uuid>(
-		&Query::select()
-			.column("id")
-			.from("scratch_spaces")
-			.and_where(Expr::col("is_default").eq(true))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_one(&mut *seed)
-	.await
-	.unwrap();
-	let pod = TaskPod::build()
-		.id(Uuid::new_v4())
-		.tenant("acme".to_owned())
-		.scratch_space_id(space)
-		.layer_id(None)
-		.task_id(None)
-		.generation(1)
-		.state("provisioning".to_owned())
-		.image("host/image".to_owned())
-		.cpu_millis(1000)
-		.memory_bytes(1 << 30)
-		.storage_bytes(20 << 30)
-		.start_cpu_millis(Some(250))
-		.floor_cpu_millis(None)
-		.start_memory_bytes(Some(512 << 20))
-		.floor_memory_bytes(None)
-		.reservation_cpu_millis(Some(250))
-		.reservation_memory_bytes(Some(512 << 20))
-		.ready_since(None)
-		.placement_backoff_ms(0)
-		.next_placement_at(None)
-		.gone_at(None)
-		.lease_expires_at(Some(Utc::now()))
-		.last_active_at(Utc::now())
-		.finish();
-	TaskPod::objects()
-		.insert_with_executor(&mut *seed, &pod)
+	observations::ingest(tx, Some(placed.layer_id), Some(placed.fence.pod_id), report)
 		.await
 		.unwrap();
-	seed.commit().await.unwrap();
-
-	let mut placement = store.control_pool.begin(&scope).await.unwrap();
-	lock_space(&mut *placement, "acme", space).await.unwrap();
-	let mut lease = store.control_pool.begin(&scope).await.unwrap();
-	let pods = [pod];
-	let skipped = tokio::time::timeout(
-		std::time::Duration::from_secs(5),
-		lock_pod_spaces(&mut *lease, &pods),
-	)
-	.await
-	.unwrap()
-	.unwrap();
-	assert!(skipped.is_empty());
-	placement.commit().await.unwrap();
-	let locked = lock_pod_spaces(&mut *lease, &pods).await.unwrap();
-	assert!(locked.contains(&pods[0].id));
-	lease.commit().await.unwrap();
 }
+
+fn started(ready: bool) -> ObservationKind {
+	ObservationKind::PodStarted {
+		uid: "u1".into(),
+		node: "n1".into(),
+		ready,
+		claim_uid: "c1".into(),
+	}
+}
+
+fn gone(reason: PodEndReason) -> ObservationKind {
+	ObservationKind::PodGone {
+		uid: "u1".into(),
+		reason,
+	}
+}
+
+async fn pod_row(tx: &mut crate::database::native::Transaction, id: Uuid) -> TaskPod {
+	TaskPod::objects()
+		.filter(TaskPod::field_id().eq(id))
+		.all_with_executor(&mut **tx)
+		.await
+		.unwrap()
+		.pop()
+		.unwrap()
+}
+
+mod adaptive_storage;
+mod final_completion;
+mod machines;
+mod retry;
+
 mod stint_rebase;
 mod wait_release;
 
@@ -1271,49 +1081,128 @@ fn reservation_pod(state: &str, start_cpu_millis: i32, start_memory_bytes: i64) 
 		.ready_since(None)
 		.placement_backoff_ms(0)
 		.next_placement_at(None)
-		.gone_at(None)
+		.uid(None)
+		.node(None)
+		.ready(false)
+		.stop_at(None)
+		.retiring(reinhardt::db::orm::Json(serde_json::json!([])))
+		.ensured_at(None)
 		.lease_expires_at(None)
 		.last_active_at(Utc::now())
 		.finish()
 }
 
+/// A Pod row holds its requests while an incarnation may still run: a live
+/// one, or one that ended without proof that it stopped (ADR 0217).
 #[test]
-fn the_budget_counts_the_start_reservation_and_a_lost_pod_for_six_minutes() {
-	let now = Utc::now();
+fn the_budget_counts_live_and_retiring_incarnations() {
 	let live = reservation_pod("running", 250, 512 << 20);
 	let stopped = reservation_pod("stopped", 1000, 2 << 30);
-	let mut lost = reservation_pod("lost", 500, 1 << 30);
-	lost.last_active_at = now - chrono::Duration::minutes(1);
-	let mut gone = reservation_pod("lost", 750, 3 << 30);
-	gone.last_active_at = now - chrono::Duration::minutes(1);
-	gone.gone_at = Some(now);
-	let mut expired = reservation_pod("lost", 400, 2 << 30);
-	expired.last_active_at = now - chrono::Duration::minutes(7);
+	// Lost with proof: the Runner saw the Pod object leave.
+	let proved = reservation_pod("lost", 750, 3 << 30);
+	// Lost without proof: a lapsed lease, so the old incarnation retires.
+	let mut retiring = reservation_pod("lost", 500, 1 << 30);
+	retiring.retiring =
+		reinhardt::db::orm::Json(serde_json::json!([{"generation": 1, "uid": "u1", "node": "n1"}]));
 
-	assert!(!occupies(&stopped, now));
-	assert!(!occupies(&gone, now));
-	assert!(!occupies(&expired, now));
-	let used = occupied(&[live, stopped, lost, gone, expired], now);
+	assert!(occupies(&live));
+	assert!(!occupies(&stopped));
+	assert!(!occupies(&proved));
+	assert!(occupies(&retiring));
+	let used = occupied(&[live, stopped, proved, retiring]);
 	assert_eq!(used.cpu_millis, 250 + 500);
 	assert_eq!(used.memory_bytes, (512 << 20) + (1 << 30));
-	// Every row keeps its storage, stopped and lost included.
-	assert_eq!(used.storage_bytes, 5 * (20 << 30));
+	// Every row keeps its storage until the volume is gone.
+	assert_eq!(used.storage_bytes, 4 * (20 << 30));
 }
 
 #[test]
-fn a_smaller_replacement_and_competitor_must_wait_for_lost_capacity() {
-	let now = Utc::now();
+fn a_smaller_replacement_and_competitor_must_wait_for_a_retiring_incarnation() {
 	let mut lost = reservation_pod("lost", 500, 1 << 30);
-	lost.last_active_at = now;
+	lost.retiring =
+		reinhardt::db::orm::Json(serde_json::json!([{"generation": 1, "uid": null, "node": null}]));
 	let budget = PodCapacity {
 		cpu_millis: 1000,
 		memory_bytes: 1 << 30,
 		storage_bytes: 40 << 30,
 	};
 	let smaller = reservation(&reservation_pod("running", 250, 512 << 20));
-	let pods = [lost];
-	assert!(!budget.can_place(occupied(&pods, now), smaller));
-	assert!(budget.can_place(occupied(&pods, now + LOST_BUDGET_WINDOW), smaller));
+	assert!(!budget.can_place(occupied(std::slice::from_ref(&lost)), smaller));
+	// The proof that it stopped returns the room.
+	lost.retiring = reinhardt::db::orm::Json(serde_json::json!([]));
+	assert!(budget.can_place(occupied(&[lost]), smaller));
+}
+
+/// The Runner no longer counts an absent volume as wiped: a stored copy of
+/// the Layer may still hold the Thread's files, and a restore would bring
+/// them back. The server decides from the Layer's copies.
+#[test]
+fn an_absent_volume_counts_as_wiped_only_without_a_stored_copy() {
+	use aidash_domain::scratch::lifecycle::{
+		Checkpoint, CheckpointKey, CheckpointState, Layer, LayerState, Slot,
+	};
+	use aidash_integrations::runner::{ThreadWipeStatus, VolumePresence};
+	let absent = ThreadWipeStatus {
+		wiped: false,
+		volume: VolumePresence::Absent,
+	};
+	let unwiped = ThreadWipeStatus {
+		wiped: false,
+		volume: VolumePresence::Present,
+	};
+	let receipt = ThreadWipeStatus {
+		wiped: true,
+		volume: VolumePresence::Present,
+	};
+	let bare = Slot::new(Layer::new(Uuid::new_v4(), Uuid::new_v4()));
+	assert_eq!(
+		wipe_need(absent, &bare),
+		WipeNeed::Done,
+		"nothing holds the files"
+	);
+	assert_eq!(wipe_need(unwiped, &bare), WipeNeed::Wipe);
+	assert_eq!(wipe_need(receipt, &bare), WipeNeed::Done);
+
+	let checkpoint = |state| {
+		let mut checkpoint = Checkpoint::pending(CheckpointKey::Stint(Uuid::new_v4()));
+		checkpoint.state = state;
+		checkpoint.digest = (state == CheckpointState::Saved).then(|| "d1".to_owned());
+		checkpoint
+	};
+	let mut saved = bare.clone();
+	saved.checkpoints.push(checkpoint(CheckpointState::Saved));
+	assert_eq!(wipe_need(absent, &saved), WipeNeed::StoredCopy);
+	assert_eq!(wipe_need(receipt, &saved), WipeNeed::Done);
+	// A snapshot that failed or vanished is no copy.
+	let mut failed = bare.clone();
+	failed.checkpoints.push(checkpoint(CheckpointState::Lost));
+	failed
+		.checkpoints
+		.push(checkpoint(CheckpointState::Missing));
+	assert_eq!(wipe_need(absent, &failed), WipeNeed::Done);
+	// A Stowed Layer starts again from its copy.
+	let mut stowed = bare;
+	stowed.layer.state = LayerState::Stowed;
+	stowed.layer.has_volume = false;
+	stowed.layer.restore = Some("d1".into());
+	assert_eq!(wipe_need(absent, &stowed), WipeNeed::StoredCopy);
+}
+
+/// Insert `layer` as the Layer machine leaves an ended Task's Layer whose
+/// copy was saved before its volume was deleted.
+async fn insert_released(
+	tx: &mut crate::database::native::Transaction,
+	layer: TaskLayer,
+) -> TaskLayer {
+	let mut layer = lifecycle::insert_without_volume(tx, layer).await.unwrap();
+	layer.state = "released".into();
+	layer.outcome = Some("saved".into());
+	layer.task_ended = true;
+	TaskLayer::objects()
+		.save_with_executor(&mut **tx, &layer)
+		.await
+		.unwrap();
+	layer
 }
 
 #[test]
@@ -1323,43 +1212,6 @@ fn backoff_starts_at_ten_seconds_doubles_and_caps_at_five_minutes() {
 	assert_eq!(next_backoff(40_000), 80_000);
 	assert_eq!(next_backoff(200_000), 300_000);
 	assert_eq!(next_backoff(300_000), 300_000);
-}
-
-#[test]
-fn every_renewal_field_the_runner_sends_parses() {
-	let pod = Uuid::new_v4();
-	let batch: RenewalBatch = serde_json::from_value(serde_json::json!({
-		"observed_at": 1,
-		"warm_pool_size": 2,
-		"pods": [
-			{"pod_id": pod, "generation": 3, "ready": true,
-			 "reservation": {"cpu_millis": 250, "memory_bytes": 536870912}},
-			{"pod_id": pod, "generation": 3, "ready": false,
-			 "capacity": "unschedulable"},
-			{"pod_id": pod, "generation": 3, "ready": false,
-			 "capacity": "resize_deferred"},
-			{"pod_id": pod, "generation": 3, "ready": false,
-			 "ended": "lost", "capacity": "evicted"},
-			{"pod_id": pod, "generation": 3, "ready": false,
-			 "ended": "startup_failed"},
-			{"pod_id": pod, "generation": 3, "ready": false,
-			 "ended": "stopped", "gone": true},
-			{"pod_id": pod, "generation": 3}
-		]
-	}))
-	.unwrap();
-	let pods = batch.pods;
-	assert_eq!(pods[0].reservation.unwrap().cpu_millis, 250);
-	assert_eq!(pods[0].reservation.unwrap().memory_bytes, 512 << 20);
-	assert_eq!(pods[1].capacity, Some(PodCapacityReport::Unschedulable));
-	assert_eq!(pods[2].capacity, Some(PodCapacityReport::ResizeDeferred));
-	assert_eq!(pods[3].ended, Some(PodEnd::Lost));
-	assert_eq!(pods[3].capacity, Some(PodCapacityReport::Evicted));
-	assert_eq!(pods[4].ended, Some(PodEnd::StartupFailed));
-	assert!(pods[5].gone && pods[5].ended == Some(PodEnd::Stopped));
-	assert!(pods[6].ended.is_none() && pods[6].capacity.is_none() && !pods[6].gone);
-	// The lowercase spelling of the variant is not the wire value.
-	assert!(serde_json::from_value::<PodEnd>(serde_json::json!("startupfailed")).is_err());
 }
 
 #[rstest::rstest]
@@ -1455,7 +1307,12 @@ async fn released_layer_placement_uses_reservation_and_drains_spare_pool_pod(
 		.ready_since(None)
 		.placement_backoff_ms(0)
 		.next_placement_at(None)
-		.gone_at(None)
+		.uid(Some("warm-uid".into()))
+		.node(Some("node-1".into()))
+		.ready(true)
+		.stop_at(None)
+		.retiring(reinhardt::db::orm::Json(serde_json::json!([])))
+		.ensured_at(None)
 		.lease_expires_at(Some(now + LEASE_DURATION))
 		.last_active_at(now)
 		.finish();
