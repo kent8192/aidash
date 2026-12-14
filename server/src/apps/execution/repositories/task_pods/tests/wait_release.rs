@@ -13,12 +13,12 @@ use std::sync::Arc;
 
 fn pending_for_phase(phase: &str) -> Value {
 	use aidash_domain::run_state::{
-		ReadyState, ResumeState, RunState, ThinkingState, ToolCallState, WaitingState, encode,
+		ReadyState, ResumeState, RunState, ThinkingState, WaitingState, encode,
 	};
 	let state = match phase {
 		"READY" => RunState::Ready(ReadyState::default()),
 		"THINKING" => RunState::Thinking(ThinkingState::default()),
-		"TOOL_CALL" => RunState::ToolCall(Box::new(ToolCallState::default())),
+		"TOOL_CALL" => RunState::ToolCall(Box::default()),
 		"WAITING" => RunState::Waiting(Box::new(WaitingState::TaskWait {
 			wake_at: Utc::now() + chrono::Duration::minutes(30),
 			cursor: 0,

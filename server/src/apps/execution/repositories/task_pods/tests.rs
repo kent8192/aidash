@@ -102,7 +102,7 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 		.create_thread(&scope, "alice", "Pod placement")
 		.await
 		.unwrap();
-	let mut task = final_completion::running(&store, &scope, thread.id, None).await;
+	let task = final_completion::running(&store, &scope, thread.id, None).await;
 	let first_task = task.id;
 	let allocate = async |task| {
 		let mut tx = store.control_pool.begin(&scope).await.unwrap();

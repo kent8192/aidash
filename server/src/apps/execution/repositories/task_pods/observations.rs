@@ -22,9 +22,12 @@ static WAKE: LazyLock<Notify> = LazyLock::new(Notify::new);
 /// without one and the Runner returns everything it holds.
 static CURSOR: LazyLock<Mutex<Option<(Uuid, u64)>>> = LazyLock::new(|| Mutex::new(None));
 
+/// A node's uid and boot id.
+type NodeIdentity = (Option<String>, Option<String>);
+
 /// Each node's uid and boot id from the last complete snapshot, to notice a
 /// node that came back as another machine.
-static NODES: LazyLock<Mutex<HashMap<String, (Option<String>, Option<String>)>>> =
+static NODES: LazyLock<Mutex<HashMap<String, NodeIdentity>>> =
 	LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// The Warm Pod count the Runner asked for in its last poll reply. The

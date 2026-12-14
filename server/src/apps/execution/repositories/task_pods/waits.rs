@@ -837,7 +837,6 @@ mod tests {
 
 	#[test]
 	fn describe_with_live_reports_live_holder_with_reservation_and_lost_retirement() {
-		let now = Utc::now();
 		let blocker = Uuid::new_v4();
 		let waiter = Uuid::new_v4();
 		let card = Uuid::new_v4();

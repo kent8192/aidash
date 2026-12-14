@@ -331,16 +331,12 @@ fn unreferenced_version_filter(space: Uuid) -> reinhardt::query::DeleteStatement
 	stmt
 }
 
-pub(super) async fn collect_version(
-	tx: &mut dyn TransactionExecutor,
-	space: Uuid,
-	id: Uuid,
-) -> Result<()> {
-	let mut stmt = unreferenced_version_filter(space);
-	stmt.and_where(Expr::col("id").eq(Expr::value(id)));
-	crate::database::native::query(&stmt.to_string(PostgresQueryBuilder))
-		.execute(tx)
-		.await?;
+pub(super) async fn collect_versions(tx: &mut dyn TransactionExecutor, space: Uuid) -> Result<()> {
+	crate::database::native::query(
+		&unreferenced_version_filter(space).to_string(PostgresQueryBuilder),
+	)
+	.execute(tx)
+	.await?;
 	Ok(())
 }
 

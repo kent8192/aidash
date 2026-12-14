@@ -1071,31 +1071,6 @@ pub(crate) async fn capacity_wait_with_live(
 }
 
 #[cfg(test)]
-pub(crate) async fn test_placement(
-	store: &Store,
-	space: Uuid,
-	run: Uuid,
-	task: Uuid,
-) -> NativeResult<()> {
-	let mut tx = store.pool.begin(&TenancyScope::tenant("acme")?).await?;
-	let space = scratch::hold_for_use(&mut *tx, "acme", space)
-		.await?
-		.unwrap();
-	context(
-		store,
-		&ScratchOperatorPolicy::default(),
-		&space,
-		"acme",
-		run,
-		task,
-		true,
-	)
-	.await?;
-	tx.commit().await?;
-	Ok(())
-}
-
-#[cfg(test)]
 mod tests {
 	#[test]
 	fn pod_rows_are_selected_by_their_recorded_runtime() {

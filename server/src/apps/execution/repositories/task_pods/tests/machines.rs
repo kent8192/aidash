@@ -6,7 +6,7 @@ use super::{final_completion::running, *};
 use crate::apps::execution::models::task_pods::TaskLayerCommand;
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::scratch::lifecycle::{
-	CheckpointKey, Command, Observation, ObservationKind, PodEndReason, Slot,
+	CheckpointKey, Command, Observation, ObservationKind, Outcome, PodEndReason, Slot,
 };
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
