@@ -683,16 +683,19 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 			.await
 			.is_err()
 	);
-	expand(&mut *tx, "acme", space, second_task, 21 << 30, 41 << 30)
-		.await
-		.unwrap();
+	// Space capacity cannot override a Layer's own 20 GiB ceiling.
+	assert!(matches!(
+		expand(&mut *tx, "acme", space, second_task, 21 << 30, 41 << 30).await,
+		Err(Error::Invalid(_))
+	));
+
 	assert_eq!(
 		existing(&mut *tx, space, second_task)
 			.await
 			.unwrap()
 			.capacity
 			.storage_bytes,
-		21 << 30
+		20 << 30
 	);
 	tx.commit().await.unwrap();
 	let mut tx = store.control_pool.begin(&scope).await.unwrap();
@@ -885,9 +888,188 @@ async fn hand_over_moves_a_live_pod_and_its_layer_to_the_new_task(
 	assert_eq!(pod.state, "lost");
 	assert_eq!(layer.task_id, new);
 	tx.rollback().await.unwrap();
+
+	// A cleanup checkpoint can be the first request after handover.
+	// Only the committed successor may attest ownership of this exact Layer.
+	let mut successor = placed.clone();
+	successor.fence.task_id = new;
+	successor.fence.pod_generation = generation(pod.generation).unwrap();
+	successor.fence.task_generation = generation(layer.task_generation).unwrap();
+	assert!(successor.fence.pod_generation > placed.fence.pod_generation);
+	assert!(successor.fence.task_generation > placed.fence.task_generation);
+	current_deadline(&store, &successor, true).await.unwrap();
+	for invalid in [
+		placed,
+		TaskPlacement {
+			layer_id: Uuid::new_v4(),
+			..successor.clone()
+		},
+		TaskPlacement {
+			scratch_space_id: Uuid::new_v4(),
+			..successor.clone()
+		},
+		TaskPlacement {
+			fence: ExecutionFence {
+				task_id: old,
+				..successor.fence
+			},
+			..successor.clone()
+		},
+	] {
+		assert!(matches!(
+			current_deadline(&store, &invalid, true).await,
+			Err(Error::Conflict(reason)) if reason == "stale Task Pod generation"
+		));
+	}
 }
 
+#[rstest::rstest]
+#[case::pending(false)]
+#[case::parked(true)]
+#[tokio::test]
+async fn hand_over_clears_completed_participant_result_before_reopening(
+	#[case] parked: bool,
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	db.tenant("acme").await;
+	let mut store = Store::from_pool(
+		db.connection.clone().into_postgres().unwrap(),
+		DeploymentId::parse("aidash://handover-reopen").unwrap(),
+	)
+	.await
+	.unwrap();
+	let blobs = tempfile::tempdir().unwrap();
+	store.capabilities = store
+		.capabilities
+		.clone()
+		.with_blob_store(std::sync::Arc::new(
+			aidash_integrations::blob_store::LocalBlobStore::new(blobs.path()).unwrap(),
+		));
+	let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+	let thread = store
+		.create_thread(&scope, "alice", "Reopen")
+		.await
+		.unwrap();
+	let space = thread.scratch_space_id;
+	let item = final_completion::running(&store, &scope, thread.id, None).await;
+	let old = final_completion::running(&store, &scope, thread.id, Some(item.id)).await;
+	let new = final_completion::running(&store, &scope, thread.id, Some(item.id)).await;
+	let settings = ExecutionPodSettings {
+		fallback_images: Vec::new(),
+		command_slots: 8,
+		scratch_space_id: space.to_string(),
+		image: format!("host/image@sha256:{}", "a".repeat(64)),
+		cpu: 1,
+		cpu_millis: None,
+		task_capacity: None,
+		task_reservation: Default::default(),
+		memory_bytes: 2 << 30,
+		capacity_bytes: 40 << 30,
+		docker_enabled: false,
+		tenant_id: Some("acme".into()),
+	};
+	let mut tx = store.control_pool.begin(&scope).await.unwrap();
+	let placed = place(&store, &mut tx, "acme", space, old.id, &settings)
+		.await
+		.unwrap()
+		.unwrap();
+	let bytes = b"first completion";
+	let digest = Digest::from_bytes(sha2::Sha256::digest(bytes).into());
+	bases::store_content(
+		&store,
+		&mut tx,
+		"acme",
+		digest,
+		bytes.len() as u64,
+		Box::pin(std::io::Cursor::new(bytes)),
+	)
+	.await
+	.unwrap();
+	let result_version = bases::version(
+		&store,
+		&mut tx,
+		"acme",
+		space,
+		&SpaceBaseManifest::new([("out.txt".into(), digest)].into()).unwrap(),
+		false,
+	)
+	.await
+	.unwrap();
+	let mut layer = TaskLayer::objects()
+		.filter(TaskLayer::field_id().eq(placed.layer_id))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+	layer.result_version_id = Some(result_version.id);
+	// A fresh completion is pending until park_pending marks it true.
+	layer.result_parked = None;
+	layer.completion_sequence = Some(42);
+	layer.cleanup_receipt = Some(reinhardt::db::orm::Json(serde_json::json!({"out.txt": {}})));
+	TaskLayer::objects()
+		.save_with_executor(&mut *tx, &layer)
+		.await
+		.unwrap();
+	assert_eq!(
+		stint::pending(&mut tx, space, item.id).await.unwrap().len(),
+		1
+	);
+	if parked {
+		stint::park_pending(&mut tx, &item).await.unwrap();
+		assert!(
+			stint::pending(&mut tx, space, item.id)
+				.await
+				.unwrap()
+				.is_empty()
+		);
+	}
+	assert!(hand_over(&mut tx, old.id, new.id).await.unwrap());
+	tx.commit().await.unwrap();
+
+	let mut tx = store.control_pool.begin(&scope).await.unwrap();
+	let moved = TaskLayer::objects()
+		.filter(TaskLayer::field_id().eq(placed.layer_id))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+	assert_eq!(moved.task_id, new.id);
+	assert!(moved.result_version_id.is_none());
+	assert!(moved.result_parked.is_none());
+	assert!(moved.completion_sequence.is_none());
+	assert!(moved.cleanup_receipt.is_none());
+	let moved_pod = TaskPod::objects()
+		.filter(TaskPod::field_id().eq(placed.fence.pod_id))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+	assert_eq!(moved_pod.task_id, Some(new.id));
+	assert_eq!(moved_pod.placement_backoff_ms, 0);
+	assert!(moved_pod.next_placement_at.is_none());
+	assert!(
+		stint::pending(&mut tx, space, item.id)
+			.await
+			.unwrap()
+			.is_empty()
+	);
+	assert!(
+		SpaceBaseVersion::objects()
+			.filter(SpaceBaseVersion::field_id().eq(result_version.id))
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap()
+			.is_empty()
+	);
+}
+
+mod adaptive_storage;
 mod final_completion;
+mod lease_isolation;
 mod retry;
 mod unsaved_layers;
 
@@ -899,12 +1081,19 @@ async fn staging_extends_a_live_provisioning_lease_and_never_revives_a_lapsed_on
 	use aidash_application::scratch::space_base::TaskPodDirectory as _;
 	let db = database.await;
 	let scope = db.tenant("acme").await;
-	let store = Store::from_pool(
+	let mut store = Store::from_pool(
 		db.connection.clone().into_postgres().unwrap(),
 		DeploymentId::parse("aidash://staging-lease").unwrap(),
 	)
 	.await
 	.unwrap();
+	let root = tempfile::tempdir().unwrap();
+	store.capabilities = store
+		.capabilities
+		.clone()
+		.with_blob_store(std::sync::Arc::new(
+			aidash_integrations::blob_store::LocalBlobStore::new(root.path()).unwrap(),
+		));
 	let mut tx = store.control_pool.begin(&scope).await.unwrap();
 	let space = crate::database::native::query_scalar::<Uuid>(
 		&Query::select()
@@ -983,12 +1172,12 @@ async fn staging_extends_a_live_provisioning_lease_and_never_revives_a_lapsed_on
 	assert_eq!(lease().await, Some(soon));
 }
 
-/// Lease renewal and expiry touch Pods by id. They must first wait for the Space
-/// lock that placement holds, otherwise a Pod row held here and a Space-wide row
-/// lock held there form a cycle (#1459).
+/// A contended Space is excluded before expiry takes any row locks (#1459).
 #[rstest::rstest]
 #[tokio::test]
-async fn lease_paths_take_the_space_lock_before_pod_rows(#[future] database: DatabaseFixture) {
+async fn expiry_pass_skips_busy_spaces_before_locking_pod_rows(
+	#[future] database: DatabaseFixture,
+) {
 	let db = database.await;
 	let scope = db.tenant("acme").await;
 	let store = Store::from_pool(
@@ -1043,22 +1232,21 @@ async fn lease_paths_take_the_space_lock_before_pod_rows(#[future] database: Dat
 	lock_space(&mut *placement, "acme", space).await.unwrap();
 	let mut lease = store.control_pool.begin(&scope).await.unwrap();
 	let pods = [pod];
-	{
-		let waiting = lock_pod_spaces(&mut *lease, &pods);
-		tokio::pin!(waiting);
-		// The Space lock is held, so the lease path must still be waiting. A slow
-		// machine can only make this check pass more easily, never fail it.
-		assert!(
-			tokio::time::timeout(std::time::Duration::from_millis(300), &mut waiting)
-				.await
-				.is_err()
-		);
-		placement.commit().await.unwrap();
-		waiting.await.unwrap();
-	}
+	let skipped = tokio::time::timeout(
+		std::time::Duration::from_secs(5),
+		lock_pod_spaces(&mut *lease, &pods),
+	)
+	.await
+	.unwrap()
+	.unwrap();
+	assert!(skipped.is_empty());
+	placement.commit().await.unwrap();
+	let locked = lock_pod_spaces(&mut *lease, &pods).await.unwrap();
+	assert!(locked.contains(&pods[0].id));
 	lease.commit().await.unwrap();
 }
 mod stint_rebase;
+mod wait_release;
 
 /// A Pod row with a reservation the budget and the backoff read (#1503).
 fn reservation_pod(state: &str, start_cpu_millis: i32, start_memory_bytes: i64) -> TaskPod {
@@ -1172,4 +1360,426 @@ fn every_renewal_field_the_runner_sends_parses() {
 	assert!(pods[6].ended.is_none() && pods[6].capacity.is_none() && !pods[6].gone);
 	// The lowercase spelling of the variant is not the wire value.
 	assert!(serde_json::from_value::<PodEnd>(serde_json::json!("startupfailed")).is_err());
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn released_layer_placement_uses_reservation_and_drains_spare_pool_pod(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	db.tenant("acme").await;
+	let mut store = Store::from_pool(
+		db.connection.clone().into_postgres().unwrap(),
+		DeploymentId::parse("aidash://released-layer-pool").unwrap(),
+	)
+	.await
+	.unwrap();
+	let blobs = tempfile::tempdir().unwrap();
+	store.capabilities = store
+		.capabilities
+		.clone()
+		.with_blob_store(std::sync::Arc::new(
+			aidash_integrations::blob_store::LocalBlobStore::new(blobs.path()).unwrap(),
+		));
+	let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+	let thread = store
+		.create_thread(&scope, "alice", "Released Layer Pool")
+		.await
+		.unwrap();
+	let space = thread.scratch_space_id;
+	let task = final_completion::running(&store, &scope, thread.id, None).await;
+	let reservation = aidash_domain::scratch::execution_pod::TaskPodReservation {
+		start_cpu_millis: 500,
+		floor_cpu_millis: 250,
+		start_memory_bytes: 1 << 30,
+		floor_memory_bytes: 512 << 20,
+	};
+	let settings = ExecutionPodSettings {
+		fallback_images: Vec::new(),
+		command_slots: 8,
+		scratch_space_id: space.to_string(),
+		image: format!("host/image@sha256:{}", "a".repeat(64)),
+		cpu: 1,
+		cpu_millis: None,
+		task_capacity: None,
+		task_reservation: reservation,
+		memory_bytes: 2 << 30,
+		capacity_bytes: 20 << 30,
+		docker_enabled: false,
+		tenant_id: Some("acme".into()),
+	};
+
+	let mut tx = store.control_pool.begin(&scope).await.unwrap();
+	let first = place(&store, &mut tx, "acme", space, task.id, &settings)
+		.await
+		.unwrap()
+		.unwrap();
+	// Simulate wait_release freeing the Pod/PVC while preserving the released TaskLayer.
+	let mut layer = TaskLayer::objects()
+		.filter(TaskLayer::field_id().eq(first.layer_id))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+	layer.released_at = Some(Utc::now());
+	TaskLayer::objects()
+		.save_with_executor(&mut *tx, &layer)
+		.await
+		.unwrap();
+	TaskPod::objects()
+		.delete_with_executor(&mut *tx, first.fence.pod_id)
+		.await
+		.unwrap();
+
+	let now = Utc::now();
+	let spare = TaskPod::build()
+		.id(Uuid::new_v4())
+		.tenant("acme".to_owned())
+		.scratch_space_id(space)
+		.layer_id(None)
+		.task_id(None)
+		.generation(1)
+		.state("pooled".to_owned())
+		.image(settings.image.clone())
+		.cpu_millis(1000)
+		.memory_bytes(2 << 30)
+		.storage_bytes(20 << 30)
+		.start_cpu_millis(Some(500))
+		.floor_cpu_millis(Some(250))
+		.start_memory_bytes(Some(1 << 30))
+		.floor_memory_bytes(Some(512 << 20))
+		.reservation_cpu_millis(Some(500))
+		.reservation_memory_bytes(Some(1 << 30))
+		.ready_since(None)
+		.placement_backoff_ms(0)
+		.next_placement_at(None)
+		.gone_at(None)
+		.lease_expires_at(Some(now + LEASE_DURATION))
+		.last_active_at(now)
+		.finish();
+	TaskPod::objects()
+		.insert_with_executor(&mut *tx, &spare)
+		.await
+		.unwrap();
+
+	// Resuming a released Layer must not claim the pooled Pod; it drains it instead.
+	assert!(
+		place(&store, &mut tx, "acme", space, task.id, &settings)
+			.await
+			.unwrap()
+			.is_none()
+	);
+	let drained = TaskPod::objects()
+		.filter(TaskPod::field_id().eq(spare.id))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+	assert_eq!(drained.state, "draining");
+	assert!(drained.lease_expires_at.is_none());
+
+	TaskPod::objects()
+		.delete_with_executor(&mut *tx, spare.id)
+		.await
+		.unwrap();
+	let resumed = place(&store, &mut tx, "acme", space, task.id, &settings)
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(resumed.layer_id, first.layer_id);
+	assert_ne!(resumed.fence.pod_id, first.fence.pod_id);
+	assert_eq!(resumed.reservation, Some(reservation));
+	tx.rollback().await.unwrap();
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn capacity_wait_with_live_preserves_evicted_and_retires_queue_item(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::apps::execution::repositories::operations::pods::capacity_wait_with_live;
+	let db = database.await;
+	db.tenant("acme").await;
+	let mut store = Store::from_pool(
+		db.connection.clone().into_postgres().unwrap(),
+		DeploymentId::parse("aidash://wait-live-kind").unwrap(),
+	)
+	.await
+	.unwrap();
+	let blobs = tempfile::tempdir().unwrap();
+	store.capabilities = store
+		.capabilities
+		.clone()
+		.with_blob_store(std::sync::Arc::new(
+			aidash_integrations::blob_store::LocalBlobStore::new(blobs.path()).unwrap(),
+		));
+	let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+	let thread = store
+		.create_thread(&scope, "alice", "Live Blocker WaitKind")
+		.await
+		.unwrap();
+	let space = thread.scratch_space_id;
+	let holder = final_completion::running(&store, &scope, thread.id, None).await;
+	let waiter = final_completion::running(&store, &scope, thread.id, None).await;
+	let settings = ExecutionPodSettings {
+		fallback_images: Vec::new(),
+		command_slots: 8,
+		scratch_space_id: space.to_string(),
+		image: format!("host/image@sha256:{}", "a".repeat(64)),
+		cpu: 1,
+		cpu_millis: None,
+		task_capacity: None,
+		task_reservation: Default::default(),
+		memory_bytes: 2 << 30,
+		capacity_bytes: 20 << 30,
+		docker_enabled: false,
+		tenant_id: Some("acme".into()),
+	};
+
+	let mut tx = store.control_pool.begin(&scope).await.unwrap();
+	let _holder_pod = place(&store, &mut tx, "acme", space, holder.id, &settings)
+		.await
+		.unwrap()
+		.unwrap();
+	crate::apps::execution::repositories::work_queue_signals::mark_work_queue_item(
+		&mut tx, "acme", waiter.id,
+	)
+	.await
+	.unwrap();
+	let mut policy = crate::config::ScratchOperatorPolicy::default();
+	policy.task_pods.capacity_wait_minutes = Some(1);
+	let live_blocked = std::collections::HashSet::from([holder.id]);
+
+	let pending = capacity_wait_with_live(
+		&mut tx,
+		"acme",
+		space,
+		waiter.id,
+		&settings,
+		&policy,
+		PlacementWait::Budget,
+		&live_blocked,
+	)
+	.await
+	.unwrap();
+	assert!(matches!(
+		pending,
+		Error::TaskPodCapacityPending(ref p) if p.reason.contains("live process prevents release")
+	));
+
+	// An Evicted reason holds against a later Budget wait check.
+	waits::record_reported(
+		&mut tx,
+		"acme",
+		waiter.id,
+		waits::WaitKind::Evicted,
+		"The Task's Pod was evicted or ended under memory pressure.",
+	)
+	.await
+	.unwrap();
+	let held = capacity_wait_with_live(
+		&mut tx,
+		"acme",
+		space,
+		waiter.id,
+		&settings,
+		&policy,
+		PlacementWait::Budget,
+		&live_blocked,
+	)
+	.await
+	.unwrap();
+	assert!(matches!(
+		held,
+		Error::TaskPodCapacityPending(ref p) if p.reason.contains("evicted")
+	));
+
+	// Once the deadline expires, a queue item transitions to WaitKind::Returned.
+	crate::database::native::query(
+		&Query::update()
+			.table("execution_task_capacity_waits")
+			.value("since", Utc::now() - chrono::Duration::minutes(2))
+			.and_where(Expr::col("task_id").eq(Expr::value(waiter.id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	let exhausted = capacity_wait_with_live(
+		&mut tx,
+		"acme",
+		space,
+		waiter.id,
+		&settings,
+		&policy,
+		PlacementWait::Budget,
+		&live_blocked,
+	)
+	.await
+	.unwrap();
+	assert!(matches!(
+		exhausted,
+		Error::Conflict(ref message) if message.contains("TASK_CAPACITY_EXHAUSTED") && message.contains("returns to its Work Queue")
+	));
+	assert!(
+		waits::returned_reason(&mut tx, waiter.id)
+			.await
+			.unwrap()
+			.is_some()
+	);
+	tx.rollback().await.unwrap();
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn storage_wait_holds_work_queue_and_started_work_keeps_layer_past_deadline(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::apps::execution::repositories::{
+		operations::pods::capacity_wait, work_queue_signals,
+	};
+	let db = database.await;
+	db.tenant("acme").await;
+	let mut store = Store::from_pool(
+		db.connection.clone().into_postgres().unwrap(),
+		DeploymentId::parse("aidash://storage-wait").unwrap(),
+	)
+	.await
+	.unwrap();
+	let blobs = tempfile::tempdir().unwrap();
+	store.capabilities = store
+		.capabilities
+		.clone()
+		.with_blob_store(std::sync::Arc::new(
+			aidash_integrations::blob_store::LocalBlobStore::new(blobs.path()).unwrap(),
+		));
+	let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+	let thread = store
+		.create_thread(&scope, "alice", "Storage Hold Queue Test")
+		.await
+		.unwrap();
+	let space = thread.scratch_space_id;
+	let holder = final_completion::running(&store, &scope, thread.id, None).await;
+	let worker = final_completion::running(&store, &scope, thread.id, None).await;
+	let settings = ExecutionPodSettings {
+		fallback_images: Vec::new(),
+		command_slots: 8,
+		scratch_space_id: space.to_string(),
+		image: format!("host/image@sha256:{}", "a".repeat(64)),
+		cpu: 1,
+		cpu_millis: None,
+		task_capacity: None,
+		task_reservation: Default::default(),
+		memory_bytes: 2 << 30,
+		capacity_bytes: 40 << 30,
+		docker_enabled: false,
+		tenant_id: Some("acme".into()),
+	};
+
+	let mut tx = store.control_pool.begin(&scope).await.unwrap();
+	work_queue_signals::mark_work_queue_item(&mut tx, "acme", worker.id)
+		.await
+		.unwrap();
+	let _holder_pod = place(&store, &mut tx, "acme", space, holder.id, &settings)
+		.await
+		.unwrap()
+		.unwrap();
+	// Both volumes fill the Space. The worker has already used its Layer.
+	let placed = place(&store, &mut tx, "acme", space, worker.id, &settings)
+		.await
+		.unwrap()
+		.unwrap();
+	let mut layer = TaskLayer::objects()
+		.filter(TaskLayer::field_id().eq(placed.layer_id))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+	layer.last_stint_id = Some(Uuid::new_v4());
+	TaskLayer::objects()
+		.save_with_executor(&mut *tx, &layer)
+		.await
+		.unwrap();
+
+	let mut policy = crate::config::ScratchOperatorPolicy::default();
+	policy.task_pods.capacity_wait_minutes = Some(1);
+	let wait = waits::record_storage(&mut tx, "acme", worker.id, "node storage pressure")
+		.await
+		.unwrap();
+	assert_eq!(wait.reason, "node storage pressure");
+	assert!(
+		!waits::blocks_placement(&mut tx, worker.id, true)
+			.await
+			.unwrap()
+	);
+
+	let now = Utc::now();
+	let held = work_queue_signals::queue_signals(
+		&mut tx,
+		"acme",
+		&[worker.id],
+		now - chrono::Duration::minutes(1),
+		now,
+	)
+	.await
+	.unwrap();
+	assert!(
+		held.capacity_waiting,
+		"storage wait must hold Work Queue dispatch"
+	);
+
+	// Even past the placement deadline, a Task that has begun work stays alive.
+	crate::database::native::query(
+		&Query::update()
+			.table("execution_task_capacity_waits")
+			.value("since", Utc::now() - chrono::Duration::minutes(2))
+			.and_where(Expr::col("task_id").eq(Expr::value(worker.id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	let still_waiting = capacity_wait(&mut tx, "acme", space, worker.id, &settings, &policy, None)
+		.await
+		.unwrap();
+	assert!(matches!(
+		still_waiting,
+		Error::TaskPodCapacityPending(ref pending) if pending.reason == "node storage pressure"
+	));
+	assert!(
+		waits::returned_reason(&mut tx, worker.id)
+			.await
+			.unwrap()
+			.is_none(),
+		"started work must never return to the Work Queue"
+	);
+
+	let retained = existing(&mut *tx, space, worker.id).await.unwrap();
+	assert_eq!(retained.layer_id, placed.layer_id);
+	assert_eq!(retained.fence, placed.fence);
+	waits::clear_storage(&mut tx, worker.id).await.unwrap();
+	assert!(
+		waits::storage_wait(&mut tx, worker.id)
+			.await
+			.unwrap()
+			.is_none()
+	);
+	let resumed = work_queue_signals::queue_signals(
+		&mut tx,
+		"acme",
+		&[worker.id],
+		now - chrono::Duration::minutes(1),
+		now,
+	)
+	.await
+	.unwrap();
+	assert!(
+		!resumed.capacity_waiting,
+		"clearing storage wait must resume Work Queue dispatch"
+	);
+	tx.rollback().await.unwrap();
 }

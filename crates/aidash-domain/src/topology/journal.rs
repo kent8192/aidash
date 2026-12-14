@@ -103,6 +103,8 @@ pub enum Route {
 	},
 	Answered {
 		from: String,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		request_id: Option<String>,
 		node_task: Option<Uuid>,
 		text: String,
 	},
@@ -176,12 +178,29 @@ pub enum Stop {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Change {
+	/// A host transaction can advance several items together (fan-out, cancellation,
+	/// or transfer between queues). All affected rows share one sequence.
+	ItemsAdvanced(Box<ItemProgress>),
+	NodeMigration(Box<super::migration::nodes::Event>),
+	/// The same pinned seat continues. Pending replies and deliveries still
+	/// belong to its work and must survive replacement of its terminal Run.
+	MemberRestarted {
+		participant: String,
+		previous: Uuid,
+		task: Uuid,
+		run: Uuid,
+	},
 	MemberTaskEnded {
 		participant: String,
 		task: Uuid,
 	},
 	QueuesClosed {
 		reason: String,
+	},
+	/// The same transaction applies the document after departing members leave.
+	WorkMigrated {
+		record: Box<super::migration::Record>,
+		document: Box<Topology>,
 	},
 	TopologyApplied(Box<AppliedTopology>),
 	PlaybookInstructions {
@@ -250,7 +269,21 @@ pub enum Change {
 		key: String,
 		delivery: Option<Box<PendingNode>>,
 	},
-	/// The batch selected by the queue policy, paired with fresh child Tasks.
+	/// Park or resume this exact Item Task without ending the wave or charging a retry.
+	JudgmentHold {
+		queue: String,
+		item: String,
+		task: Uuid,
+		held: bool,
+	},
+	/// One eligible item, replayed against the queue at this position (ADR 0215).
+	ItemDispatched {
+		queue: String,
+		item: String,
+		task: Uuid,
+		budget_refused: bool,
+	},
+	/// The complete batch selected under the original admission rule.
 	Taken {
 		queue: String,
 		tasks: BTreeMap<String, Uuid>,
@@ -307,7 +340,20 @@ pub enum Refusal {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ItemProgress {
+	pub revision: u64,
+	/// Queue metadata with just the changed rows and executions.
+	pub queues: BTreeMap<String, Queue>,
+	pub work: Option<Work>,
+	pub draining: Option<BTreeMap<String, (Member, ParticipantBinding)>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Queue {
+	#[serde(default)]
+	pub executions: BTreeMap<String, execution::ItemExecution>,
+	#[serde(default)]
+	pub wave_waiters: BTreeMap<String, Option<String>>,
 	pub state: WorkQueueState,
 	pub waiter: Option<String>,
 	pub capacity_waiting: bool,
@@ -323,8 +369,17 @@ pub struct State {
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
 	pub playbook_instructions: BTreeMap<String, String>,
 	pub members: BTreeMap<String, Member>,
+	#[serde(default)]
+	pub draining: BTreeMap<String, (Member, ParticipantBinding)>,
 	pub queues: BTreeMap<String, Queue>,
 	pub work: Work,
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub migrations: BTreeMap<String, super::migration::Record>,
+	#[serde(
+		default,
+		skip_serializing_if = "super::migration::nodes::State::is_empty"
+	)]
+	pub node_migrations: super::migration::nodes::State,
 	pub stopped: Option<String>,
 	pub inactive_participants: BTreeSet<String>,
 	pub pending_node_stops: BTreeSet<Uuid>,
@@ -491,6 +546,8 @@ impl State {
 			self.send_holds
 				.insert(hold.participant.clone(), hold.clone());
 		}
+		// Replay assigns the same identities to work created before ADR 0213.
+		self.work.identify(event.sequence);
 		self.trace_id = Some(event.trace_id);
 		self.sequence = event.sequence;
 		self.seen.insert(event.dedup_key.clone(), event.sequence);
@@ -555,6 +612,27 @@ impl State {
 				self.send_counts.remove(&participant);
 				self.lifted.insert(participant);
 			}
+			MemberRestarted {
+				participant,
+				previous,
+				task,
+				run,
+			} => {
+				if self.stopped.is_some() {
+					return Err(Refusal::Stopped);
+				}
+				let m = self.member(participant)?;
+				if m.task != *previous || m.run.is_none() || m.run == Some(*run) {
+					return Err(Refusal::StaleHolder);
+				}
+				self.reserve(*task)?;
+				let m = self.member(participant)?;
+				m.task = *task;
+				m.run = Some(*run);
+				m.returned = false;
+				m.receives_node_inputs = false;
+				m.pending.clear();
+			}
 			MemberTaskEnded { participant, task } => {
 				let m = self
 					.members
@@ -585,8 +663,37 @@ impl State {
 					self.node_tasks.remove(task);
 				}
 			}
+			NodeMigration(event) => self
+				.node_migrations
+				.apply(event)
+				.map_err(Refusal::Invalid)?,
 			_ if self.stopped.is_some() => return Err(Refusal::Stopped),
+			WorkMigrated { record, document } => {
+				if self.topology.is_none()
+					|| self.revision != record.from_revision
+					|| self.migrations.contains_key(&record.plan.id)
+				{
+					return Err(Refusal::StaleHolder);
+				}
+				let pieces = self.work.pieces();
+				let checked = record
+					.plan
+					.clone()
+					.resolve(&pieces)
+					.map_err(Refusal::Invalid)?;
+				if record.plan != checked || record.sources != checked.selected(&pieces) {
+					return Err(Refusal::StaleHolder);
+				}
+				let notices = self
+					.work
+					.migrate(document, &record.plan)
+					.map_err(Refusal::Invalid)?;
+				self.migrations
+					.insert(record.plan.id.clone(), record.as_ref().clone());
+				return Ok(notices);
+			}
 			TopologyApplied(applied) => self.replace(applied, now)?,
+			ItemsAdvanced(progress) => self.advance_items(progress, now)?,
 			PlaybookInstructions { instructions } => {
 				let document = self.document()?;
 				if instructions
@@ -775,5 +882,134 @@ impl State {
 			}
 		}
 		Ok(())
+	}
+}
+
+#[cfg(test)]
+mod migration_tests {
+	use super::*;
+	use crate::topology::migration::{Plan, Record};
+
+	fn submit(state: &State, change: Change, sender_task: Option<Uuid>) -> Decision {
+		decide(
+			state,
+			Command {
+				sender_task,
+				expected_sequence: state.sequence,
+				cause: (state.sequence > 0).then_some(state.sequence),
+				dedup_key: format!("event-{}", state.sequence),
+				trace_id: Uuid::nil(),
+				at: Utc::now(),
+				change,
+			},
+		)
+		.unwrap()
+	}
+
+	fn push(events: &mut Vec<Event>, change: Change) {
+		match submit(&fold(&*events).unwrap(), change, None) {
+			Decision::Accepted { event, .. } => events.push(event),
+			Decision::Refused { reason, .. } => panic!("unexpected refusal {reason:?}"),
+			Decision::Duplicate => panic!("unexpected duplicate"),
+		}
+	}
+
+	#[test]
+	fn host_rebinds_a_terminal_seat_without_losing_work_or_admitting_the_old_task() {
+		let mut events = Vec::new();
+		let document: Topology = serde_json::from_value(serde_json::json!({
+			"participants":[{"id":"writer","agent":"author@1.0.0","why":"Draft the report."}],
+			"entry_points":["writer"],"exit_points":["writer"],"threads":[],
+			"why_entry_exit":"The writer drafts and returns the report."
+		}))
+		.unwrap();
+		let applied = AppliedTopology {
+			document: document.clone(),
+			conductor: Uuid::new_v4(),
+			links: Default::default(),
+			limits: Default::default(),
+			bindings: Default::default(),
+		};
+		let task = Uuid::new_v4();
+		push(
+			&mut events,
+			Change::TopologyApplied(Box::new(applied.clone())),
+		);
+		push(
+			&mut events,
+			Change::ParticipantJoined {
+				participant: "writer".into(),
+				task,
+			},
+		);
+		push(
+			&mut events,
+			Change::RunBound {
+				participant: "writer".into(),
+				run: Uuid::new_v4(),
+			},
+		);
+		push(
+			&mut events,
+			Change::Routed(Route::HandedOff {
+				text: "Draft a report".into(),
+			}),
+		);
+		let before = fold(&events).unwrap();
+		let work = before.work.pieces();
+		assert_eq!(work.len(), 1);
+		let replacement = Uuid::new_v4();
+		let restart = Change::MemberRestarted {
+			participant: "writer".into(),
+			previous: task,
+			task: replacement,
+			run: Uuid::new_v4(),
+		};
+		assert!(matches!(
+			submit(&before, restart.clone(), Some(task)),
+			Decision::Refused { .. }
+		));
+		push(&mut events, restart.clone());
+		let rebound = fold(&events).unwrap();
+		assert_eq!(rebound.members["writer"].task, replacement);
+		assert_eq!(rebound.work.pieces(), work);
+		assert!(matches!(
+			submit(&rebound, restart, None),
+			Decision::Refused {
+				reason: Refusal::StaleHolder,
+				..
+			}
+		));
+		let migration = Change::WorkMigrated {
+			record: Box::new(Record {
+				plan: Plan {
+					id: "retry".into(),
+					reason: "Continue the original work".into(),
+					evidence: "Recovery exhausted".into(),
+					mappings: Vec::new(),
+				},
+				signature: "original".into(),
+				reorganization: "retry-writer".into(),
+				from_revision: 1,
+				sources: Vec::new(),
+			}),
+			document: Box::new(document),
+		};
+		assert!(matches!(
+			submit(&rebound, migration.clone(), Some(replacement)),
+			Decision::Refused { .. }
+		));
+		push(&mut events, migration.clone());
+		push(&mut events, Change::TopologyApplied(Box::new(applied)));
+		let stored: Vec<Event> =
+			serde_json::from_slice(&serde_json::to_vec(&events).unwrap()).unwrap();
+		let after = fold(&stored).unwrap();
+		assert_eq!(after.revision, 2);
+		assert_eq!(after.migrations["retry"].signature, "original");
+		assert_eq!(after.work.pieces(), work);
+		assert!(matches!(
+			submit(&after, migration, None),
+			Decision::Refused { .. }
+		));
 	}
 }

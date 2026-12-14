@@ -505,6 +505,50 @@ def largest_free_bytes(listing, storage_class):
     return largest
 
 
+def minimum_storage_bytes(listing, storage_class):
+    """The largest positive minimumVolumeSize published for `storage_class`, if any."""
+    minimum = None
+    for item in listing.get('items', ()):
+        if not isinstance(item, dict) or item.get('storageClassName') != storage_class:
+            continue
+        value = item.get('minimumVolumeSize')
+        if value is None:
+            continue
+        try:
+            parsed = int(quantity_bytes(value))
+        except ValueError:
+            continue
+        if parsed > 0:
+            minimum = parsed if minimum is None else max(minimum, parsed)
+    return minimum
+
+
+def trustworthy_csi_pool_capacity(listing, storage_class, provisioner=''):
+    """Whether CSIStorageCapacity publishes usable pool capacity for `storage_class`."""
+    if not isinstance(listing, dict) or not storage_class:
+        return False
+    local_provisioner = provisioner in ('topolvm.io', 'local.csi.openebs.io')
+    valid = 0
+    for item in listing.get('items', ()):
+        if not isinstance(item, dict) or item.get('storageClassName') != storage_class:
+            continue
+        raw_capacity = item.get('capacity')
+        if raw_capacity is None:
+            continue
+        try:
+            capacity = int(quantity_bytes(raw_capacity))
+        except ValueError:
+            continue
+        if capacity < 0:
+            continue
+        if local_provisioner:
+            selector = item.get('nodeTopology') or {}
+            if not (selector.get('matchLabels') or selector.get('matchExpressions')):
+                return False
+        valid += 1
+    return valid > 0
+
+
 def quantity_bytes(value):
     """Parse a Kubernetes storage quantity without losing precision."""
     import re
@@ -633,6 +677,8 @@ class ExecutionPodController:
         self.journal_index = None
         self.session_index = None
         self.journal_metadata = {}
+        self._sc_expansion_verified = None
+        self._csi_pool_verified = None
 
     def _ensure_journal_index(self):
         """Rebuild the per-Space index once from the durable journals at startup."""
@@ -927,21 +973,80 @@ class ExecutionPodController:
                     over_memory=sum(s['memory_bytes'] * 100 >= 80 * s['memory_limit'] for s in samples))
 
     def storage_capacity(self):
-        """The largest Task Layer volume the cluster can still provision (#1384 decision 12).
-
-        Drivers such as TopoLVM publish CSIStorageCapacity per node; a volume
-        lands on one node, so the largest free amount bounds the next volume.
-        None when the class is not set, the driver publishes nothing or the
-        objects cannot be read: the server then admits as before.
-        """
+        """Return cluster storage capacity, adaptive support, and fresh cached Task Layer samples."""
         import json
+        import time
+
+        default_unit = 1 << 30
+        unit_bytes = self.config.get('storage_unit_bytes', default_unit)
+        min_bytes = self.config.get('storage_minimum_bytes', default_unit)
+        if type(unit_bytes) is not int or unit_bytes <= 0:
+            raise ValueError('storage_unit_bytes must be a positive integer')
+        if type(min_bytes) is not int or min_bytes <= 0:
+            raise ValueError('storage_minimum_bytes must be a positive integer')
+        task_pods = getattr(self.backend, 'task_pods', None)
         storage_class = self.config.get('storage_class')
         if not storage_class:
-            return {'largest_free_bytes': None}
-        result = self.backend.kube(['get', 'csistoragecapacities.storage.k8s.io', '-A', '-o', 'json'], check=False)
-        if result.returncode:
-            return {'largest_free_bytes': None}
-        return {'largest_free_bytes': largest_free_bytes(json.loads(result.stdout), storage_class)}
+            layers = task_pods.storage_layers(None, None) if task_pods is not None else []
+            return {
+                'largest_free_bytes': None,
+                'adaptive': False,
+                'minimum_bytes': min_bytes,
+                'unit_bytes': unit_bytes,
+                'layers': layers,
+            }
+        now = time.monotonic()
+        sc_result = self.backend.kube(
+            ['get', 'storageclass', storage_class, '-o', 'json', '--ignore-not-found'],
+            check=False,
+        )
+        if sc_result.returncode == 0:
+            stdout = (getattr(sc_result, 'stdout', b'') or b'').strip()
+            if stdout:
+                sc = json.loads(stdout)
+                provisioner = sc.get('provisioner', '')
+                online_expansion = (
+                    sc.get('allowVolumeExpansion') is True
+                    and provisioner != 'kubernetes.io/no-provisioner'
+                )
+            else:
+                provisioner = ''
+                online_expansion = False
+            self._sc_expansion_verified = (online_expansion, provisioner, now)
+        elif self._sc_expansion_verified is not None and now - self._sc_expansion_verified[2] <= 300:
+            online_expansion, provisioner, _ = self._sc_expansion_verified
+        else:
+            online_expansion, provisioner = False, ''
+
+        csi_result = self.backend.kube(
+            ['get', 'csistoragecapacities.storage.k8s.io', '-A', '-o', 'json'],
+            check=False,
+        )
+        if csi_result.returncode == 0:
+            csi_listing = json.loads(csi_result.stdout)
+            largest = largest_free_bytes(csi_listing, storage_class)
+            csi_min = minimum_storage_bytes(csi_listing, storage_class)
+            if csi_min is not None:
+                min_bytes = max(min_bytes, csi_min)
+            csi_trustworthy = trustworthy_csi_pool_capacity(csi_listing, storage_class, provisioner)
+            self._csi_pool_verified = (csi_trustworthy, now)
+        else:
+            csi_listing = None
+            largest = None
+            csi_trustworthy = (
+                self._csi_pool_verified is not None
+                and now - self._csi_pool_verified[1] <= 300
+                and self._csi_pool_verified[0]
+            )
+        adaptive = bool(self.config.get('node_guard_enabled') and online_expansion and csi_trustworthy)
+        layers = task_pods.storage_layers(csi_listing, storage_class) if task_pods is not None else []
+        return {
+            'largest_free_bytes': largest,
+            'adaptive': adaptive,
+            'minimum_bytes': min_bytes,
+            'unit_bytes': unit_bytes,
+            'layers': layers,
+        }
 
     def _retire_lost_node(self, scratch, name, pod, state):
         """Only move a CSI disk after the guard proves the original writer stopped."""
@@ -1341,6 +1446,8 @@ print(json.dumps(r))'''
                 spoof_seen = node_seen['seen'] or canary_seen.stdout.strip() == b'true'
             verify_network_probe(report, docker=settings['docker_enabled'], spoof_seen=spoof_seen)
         except Exception as error:
+            if isinstance(error, ExecutionPodError) and error.code == 'stale_generation':
+                raise
             raise ExecutionPodError('admission_failed', 'Network isolation probe failed: ' + str(error)) from error
         finally:
             if listener is not None:
@@ -1686,7 +1793,7 @@ print(json.dumps(r))'''
         except Exception as error:
             detail = str(error).strip() or type(error).__name__
             # A Pod that waited on a volume the cluster could not provision says so.
-            refusal = self._claim_refusal(self.config.get('claim_name', name))
+            refusal = self._claim_refusal(name)
             self._log_canary_failure(name, settings)
             try:
                 self.stop(settings['scratch_space_id'])
@@ -1698,18 +1805,34 @@ print(json.dumps(r))'''
             raise ExecutionPodError('startup_failed', 'Execution Pod did not become ready: ' + detail[-2000:]) from error
         return self._pod_receipt(name, requested_image)
 
-    def _claim_refusal(self, name):
-        """The cluster's last ProvisioningFailed message for this Scratch Space's claim, if any."""
+    def _claim_refusal(self, pod_name):
+        """Explain a startup failure only while this claim is still waiting for storage."""
         import json
+        name = self.config.get('claim_name', pod_name)
         try:
             result = self.backend.kube(['get', 'events', '-o', 'json', '--field-selector',
                                         'involvedObject.kind=PersistentVolumeClaim,involvedObject.name=' + name
                                         + ',reason=ProvisioningFailed'], check=False)
             items = json.loads(result.stdout or b'{}').get('items', [])
+            if not items or result.returncode:
+                return None
+            # Events outlive successful provisioning and even replacement of a
+            # same-named PVC. Read the current identity after the event list.
+            claim = self._get('pvc', name)
+            if not claim or claim.get('status', {}).get('phase') != 'Pending':
+                return None
+            metadata = claim.get('metadata', {})
+            uid = metadata.get('uid')
+            if not uid or metadata.get('deletionTimestamp'):
+                return None
+            for item in reversed(items):
+                if (isinstance(item, dict) and item.get('reason') == 'ProvisioningFailed'
+                        and item.get('involvedObject', {}).get('uid') == uid and item.get('message')):
+                    return item['message']
         except Exception:
+            # A missing diagnosis must preserve the original startup error.
             return None
-        messages = [item.get('message') for item in items if isinstance(item, dict) and item.get('message')]
-        return messages[-1] if messages else None
+        return None
 
     def _log_canary_failure(self, name, settings):
         # Keep disposable admission diagnostics in the Runner log before cleanup.
@@ -1843,7 +1966,9 @@ print(json.dumps(r))'''
 
         try:
             since = prior.get('stop_requested_at')
-            if since is not None and time.time() >= since + STOP_RETRY_SECONDS:
+            # A Pod that failed before guard registration can still prove it
+            # never started a writer through its container statuses.
+            if prior.get('guard') and since is not None and time.time() >= since + STOP_RETRY_SECONDS:
                 raise ExecutionPodError('termination_unconfirmed', 'Node guard retry window expired')
             self._terminate_recorded_pod(scratch_space_id)
         except Exception:
@@ -2114,7 +2239,7 @@ print(json.dumps(r))'''
             state['termination_unconfirmed'] = True
             save(path, state)
 
-    def delete(self, scratch_space_id):
+    def delete(self, scratch_space_id, *, defer_storage=False):
         import json
         import time
         from concurrent.futures import wait
@@ -2139,7 +2264,7 @@ print(json.dumps(r))'''
             if pending:
                 raise ExecutionPodError('purge_unconfirmed', 'Command workers have not finished')
         with self._space_lock(scratch_space_id):
-            result = self._delete(scratch_space_id)
+            result = self._delete(scratch_space_id, defer_storage=defer_storage)
             self._purge_local_state(scratch_space_id)
             return result
 
@@ -2182,14 +2307,15 @@ print(json.dumps(r))'''
         if claim and claim.get('spec', {}).get('volumeName'):
             verify_or_record_claim(self, claim)
 
-    def _delete(self, scratch_space_id):
+    def _delete(self, scratch_space_id, *, defer_storage=False):
         import json
         import time
         from control import scratch_resource_name
         name = scratch_resource_name(scratch_space_id)
         path = self.backend.root / 'execution-v2-spaces' / (name + '.json')
         state = json.loads(path.read_bytes()) if path.exists() else {}
-        claim = self._get('pvc', self.config.get('claim_name', name))
+        claim_name = self.config.get('claim_name', name)
+        claim = self._get('pvc', claim_name)
         volume = self._volume_for_purge(claim) if claim and claim.get('spec', {}).get('volumeName') else None
         if volume:
             self._record_volume(scratch_space_id, volume)
@@ -2201,7 +2327,13 @@ print(json.dumps(r))'''
         self._terminate_recorded_pod(scratch_space_id)
         self.backend.kube(['delete', 'pod', name, '--ignore-not-found', '--wait=true'])
         self._clear_space_unconfirmed(scratch_space_id)
-        self.backend.kube(['delete', 'pvc', self.config.get('claim_name', name), '--ignore-not-found', '--wait=true'])
+        # Task Layer cleanup holds the Space lock that other Pods need to
+        # renew their leases. Recheck on the next pass while a reader holds
+        # the claim or the provisioner is still deleting its volume.
+        wait = '--wait=false' if defer_storage else '--wait=true'
+        self.backend.kube(['delete', 'pvc', claim_name, '--ignore-not-found', wait])
+        if defer_storage and self._get('pvc', claim_name):
+            raise ExecutionPodError('purge_unconfirmed', 'Task Layer claim deletion is pending')
         if volume:
             deadline = time.monotonic() + 120
             while time.monotonic() < deadline:
@@ -2209,6 +2341,8 @@ print(json.dumps(r))'''
                 if not current or current.get('metadata', {}).get('uid') != volume['uid']:
                     self._mark_purged(scratch_space_id)
                     return {'deleted': True}
+                if defer_storage:
+                    break
                 time.sleep(.5)
             raise ExecutionPodError('purge_unconfirmed', 'Persistent volume deletion was not confirmed')
         if state.get('guard') and not state.get('purged'):

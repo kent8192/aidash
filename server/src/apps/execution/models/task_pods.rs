@@ -110,6 +110,35 @@ pub struct TaskLayer {
 	pub discarded_at: Option<DateTime<Utc>>,
 	#[field(field_type = "text", null = true)]
 	pub discarded_by: Option<String>,
+	/// Effective storage setting recorded as the growth ceiling when the Layer
+	/// is created or backfilled; preserved across restarts, restores, and
+	/// settings changes (#1578, ADR 0210).
+	#[field(null = true)]
+	pub storage_ceiling_bytes: Option<i64>,
+	/// Calculated target allocation for restoring a reclaimed Layer onto a
+	/// fresh volume (#1578, ADR 0210).
+	#[field(null = true)]
+	pub restore_bytes: Option<i64>,
+	/// Adaptive volume measurement, growth, hold, and reclamation state
+	/// (#1578, ADR 0210).
+	#[field(null = true)]
+	pub storage_state: Option<Json<Value>>,
+	/// Physical storage pool backing this Layer's volume, used to coordinate
+	/// concurrent expansions across Scratch Spaces (#1578, ADR 0210).
+	#[field(field_type = "text", null = true, index = true)]
+	pub storage_pool: Option<String>,
+	/// Unsettled storage increment reserved for an in-flight expansion; `None`
+	/// means no expansion increment is pending (#1578, ADR 0210).
+	#[field(null = true)]
+	pub pending_bytes: Option<i64>,
+	/// Recent usage history summary carried for adaptive sizing decisions
+	/// (#1578, ADR 0210).
+	#[field(null = true)]
+	pub storage_history: Option<Json<Value>>,
+	/// Key scoping adaptive starting-size history to a Participant within its
+	/// Work Queue (#1578, ADR 0210).
+	#[field(field_type = "text", null = true, index = true)]
+	pub history_key: Option<String>,
 	/// Status of the Layer's storage volume (for missing-volume detection
 	/// and release under #1577).
 	#[field(field_type = "text", null = true)]

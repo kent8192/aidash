@@ -186,3 +186,103 @@ fn playbook_one_team_save_removes_personal_references_and_execution_text() {
 	let json = serde_json::to_string(&draft).unwrap();
 	assert!(!json.contains("alice") && !json.contains("other/private"));
 }
+
+#[test]
+fn playbook_draft_preserves_reusable_evidence_and_strips_concrete_inputs_and_items() {
+	let plan: ActivePlan = serde_json::from_value(json!({
+		"revision": 1,
+		"entries": {
+			"ocr": {
+				"task": {
+					"id": "ocr",
+					"deliverable": "Private 2026 ledger transcription",
+					"completion_criteria": "Verify private-ledger.pdf pages.",
+					"topology": {
+						"participants": [
+							{"id": "feeder", "agent": "feeder@1.0.0", "why": "Private feeder note"},
+							{"id": "reader", "agent": "reader@1.0.0", "why": "Private reader note"},
+							{"id": "reviewer", "agent": "reviewer@1.0.0", "why": "Private reviewer note"},
+							{"id": "collector", "agent": "collector@1.0.0", "why": "Private collector note"}
+						],
+						"threads": [
+							{
+								"id":"feed","participants":["feeder","reader"],"writers":["feeder","reader"],"ask":[],"pass":[["feeder","reader"]],"why":"Feed pages."},
+                            {"id":"collect","participants":["reviewer","collector"],"writers":["reviewer","collector"],"ask":[],"pass":[["reviewer","collector"]],"why":"Release results."},
+                            {"id": "review",
+								"participants": ["reader", "reviewer"],
+								"writers": ["reader", "reviewer"],
+								"ask": [["reader", "reviewer"]],
+								"pass": [["reader","reviewer"]],
+								"why": "Private ask note"
+							}
+						],
+						"entry_points": ["feeder"],
+						"exit_points": ["collector"],
+						"why_entry_exit": "Private entry exit",
+						"load_balancing": [{
+							"queue": "pages",
+							"members": ["reader", "reviewer"],
+							"source": {
+								"items": [{
+									"item_id": "secret-item-1",
+									"instruction": "Read private-secret-input.pdf page 1",
+									"inputs": ["private-secret-input.pdf"],
+									"evidence_requirements": [
+										{"kind": "file", "path": "secret-item-output.txt"}
+									]
+								}]
+							},
+							"completion_criteria": "Private queue criteria",
+							"why": "Private queue reason",
+							"evidence_requirements": [
+								{"kind": "file", "path": "page.txt", "participant": "reader"},
+								{"kind": "command", "command": "check-page", "participant": "reviewer"},
+								{"kind": "handoff", "from": "reader", "to": "reviewer", "operation": "ask"},
+								{"kind": "page_image", "source": "private-secret-input.pdf", "page": 1, "participant": "reader"},
+								{"kind": "independent_reading", "source": "private-secret-input.pdf", "page": 1, "participants": ["reader", "reviewer"]}
+							]
+						}]
+					}
+				}
+			}
+		}
+	}))
+	.unwrap();
+
+	let structure = draft_structure(&plan).unwrap();
+	let encoded = serde_json::to_value(&structure).unwrap();
+	let encoded_str = encoded.to_string();
+	for concrete in [
+		"private-secret-input.pdf",
+		"secret-item-1",
+		"secret-item-output.txt",
+	] {
+		assert!(
+			!encoded_str.contains(concrete),
+			"{concrete} escaped into draft: {encoded_str}"
+		);
+	}
+	let kept = encoded["tasks"][0]["topology"]["load_balancing"][0]["evidence_requirements"]
+		.as_array()
+		.unwrap();
+	assert_eq!(kept.len(), 5, "{kept:#?}");
+	assert_eq!(kept[3]["source"], "$input");
+	assert_eq!(kept[4]["source"], "$input");
+	assert_eq!(kept[4]["participants"], json!(["reader", "reviewer"]));
+	assert_eq!(kept[0]["kind"], "file");
+	assert_eq!(kept[1]["kind"], "command");
+	assert_eq!(kept[2]["kind"], "handoff");
+
+	let team_only = draft_team(
+		plan.entries["ocr"].task.topology.as_ref().unwrap(),
+		"Reusable OCR pipeline.",
+	);
+	assert!(
+		team_only.violations().is_empty(),
+		"{:#?}",
+		team_only.violations()
+	);
+	let team_json = serde_json::to_string(&team_only).unwrap();
+	assert!(!team_json.contains("private-secret-input.pdf"));
+	assert!(team_json.contains("check-page"));
+}

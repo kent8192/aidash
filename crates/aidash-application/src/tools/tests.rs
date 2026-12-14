@@ -27,9 +27,8 @@ impl Operations {
 }
 #[async_trait]
 impl ToolOperations for Operations {
-	async fn conduct(&self, operation: &str, input: Value, _key: &str) -> Result<Value> {
-		self.record("conduct");
-		Ok(json!({"operation":operation,"input":input}))
+	fn deployment(&self) -> aidash_domain::nodes::DeploymentId {
+		"aidash://fixture".parse().unwrap()
 	}
 
 	async fn journal_query(
@@ -225,6 +224,15 @@ impl ToolOperations for Operations {
 		self.record("memory.recall");
 		Err(Error::SemanticUnavailable)
 	}
+	async fn memory_query(
+		&self,
+		_key: &str,
+		query: &aidash_domain::memory::SourceQuery,
+		_mode: crate::memory::SourceQueryMode,
+	) -> Result<Value> {
+		self.record("memory.query");
+		Ok(json!(query))
+	}
 	async fn human_request(&self, kind: &str, prompt: &str, key: &str) -> Result<HumanRequest> {
 		self.record("human.request");
 		self.inputs.lock().unwrap().push((
@@ -245,6 +253,14 @@ impl ToolOperations for Operations {
 	}
 	async fn binding_specifications(&self) -> Result<BTreeMap<String, ToolSpec>> {
 		panic!("unexpected tool effect: binding_specifications")
+	}
+	async fn conduct(&self, operation: &str, input: Value, key: &str) -> Result<Value> {
+		self.record("conduct");
+		self.inputs.lock().unwrap().push((
+			key.to_owned(),
+			json!({"operation": operation, "input": input}),
+		));
+		Ok(json!({"operation": operation, "input": input}))
 	}
 	async fn direct_skills(&self) -> Result<Vec<aidash_domain::exposure::DirectSkill>> {
 		panic!("unexpected tool effect: direct_skills")
@@ -355,6 +371,36 @@ async fn builtin_memory_failures_are_tool_data(mut fixture: Fixture) {
 		.await
 		.unwrap();
 	assert_eq!(result["error"]["kind"], "memory_unavailable");
+}
+
+#[rstest]
+#[case("memory_repl", json!({"code":"list()", "max_tokens":100}))]
+#[case("memory_semantic_search", json!({"text":"question", "max_tokens":100}))]
+#[tokio::test]
+async fn memory_queries_resolve_nodes_on_the_executing_deployment(
+	mut fixture: Fixture,
+	#[case] tool: &str,
+	#[case] mut input: Value,
+) {
+	fixture.run.home_node = "aidash://other/silent-owl-0civ1vjb".into();
+	let ctx = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+	input["node"] = json!(fixture.run.home_node);
+	let error = builtins()[tool]
+		.invoke(&ctx, input.clone(), "foreign")
+		.await
+		.unwrap_err();
+	assert!(
+		error
+			.to_string()
+			.contains("only use Nodes of this Deployment")
+	);
+	assert!(fixture.operations.calls.lock().unwrap().is_empty());
+	input["node"] = json!("aidash://fixture/silent-owl-0civ1vjb");
+	let query = builtins()[tool].invoke(&ctx, input, "local").await.unwrap();
+	assert_eq!(query["node"], "silent-owl-0civ1vjb");
 }
 
 #[rstest]
@@ -782,7 +828,10 @@ fn playbook_read_and_goal_propose_accept_implicit_latest_and_exact_versions() {
 #[rstest]
 #[tokio::test]
 async fn each_conductor_invokes_only_its_published_selection_tools(mut fixture: Fixture) {
-	use aidash_domain::tool::conductor::{ID, PLAYBOOK_VERSION, REGISTRY_VERSION, VERSION};
+	use aidash_domain::tool::conductor::{
+		ASK_VERIFICATION_VERSION, DISCOVERY_VERSION, ID, PLAYBOOK_VERSION, REGISTRY_VERSION,
+		VERSION, WORK_QUEUE_ITEMS_VERSION,
+	};
 	fixture.run.agent_id = ID.into();
 	let tools = builtins();
 	let saved = json!({"goal":"Review","saved_topology":{"id":"review","version":"1.2.3"}});
@@ -804,6 +853,32 @@ async fn each_conductor_invokes_only_its_published_selection_tools(mut fixture: 
 			"playbook_read",
 			json!({"id":"review"}),
 			false,
+		),
+		(
+			DISCOVERY_VERSION,
+			"topology_search",
+			json!({"query":"Review"}),
+			false,
+		),
+		(DISCOVERY_VERSION, "goal_propose", saved.clone(), false),
+		(DISCOVERY_VERSION, "goal_propose", implicit.clone(), true),
+		(
+			DISCOVERY_VERSION,
+			"playbook_read",
+			json!({"id":"review"}),
+			true,
+		),
+		(
+			WORK_QUEUE_ITEMS_VERSION,
+			"goal_propose",
+			implicit.clone(),
+			true,
+		),
+		(
+			ASK_VERIFICATION_VERSION,
+			"goal_propose",
+			implicit.clone(),
+			true,
 		),
 		(VERSION, "topology_search", json!({"query":"Review"}), false),
 		(VERSION, "goal_propose", saved, false),
@@ -830,7 +905,7 @@ async fn each_conductor_invokes_only_its_published_selection_tools(mut fixture: 
 			);
 		}
 	}
-	assert_eq!(*fixture.operations.calls.lock().unwrap(), ["conduct"; 5]);
+	assert_eq!(*fixture.operations.calls.lock().unwrap(), ["conduct"; 9]);
 }
 
 #[test]
@@ -1831,7 +1906,14 @@ async fn setting_request_only_admits_valid_forms_from_the_configurator(mut fixtu
 	assert!(fixture.operations.calls.lock().unwrap().is_empty());
 	let result = builtin.invoke(&ctx, form.clone(), "form").await.unwrap();
 	assert!(result["human_request_id"].is_string());
+	let purge = json!({"kind":"purge","label":"Purge Node",
+		"target":{"type":"node","node":"aidash://fixture/silent-owl-0civ1vjb"}});
+	builtin.invoke(&ctx, purge, "purge").await.unwrap();
 	let inputs = fixture.operations.inputs.lock().unwrap();
+	assert_eq!(
+		inputs[1].1["prompt"]["target"]["node"],
+		"silent-owl-0civ1vjb"
+	);
 	assert_eq!(inputs[0].1["kind"], "SETTING_REQUEST");
 	assert_eq!(inputs[0].1["prompt"], form);
 }
@@ -1890,6 +1972,35 @@ fn the_file_read_selector_rule_rejects_a_call_without_a_selector() {
 		json!({"path":"a.txt"}),
 		"one of path, drive or file_id",
 	);
+}
+
+#[rstest]
+#[case::scope("scope", "drive")]
+#[case::path("path", "local.pdf")]
+#[case::file("file_id", "reference")]
+#[case::attachment("attachment_id", "attachment")]
+fn drive_reads_exclude_other_non_null_selectors(#[case] field: &str, #[case] value: &str) {
+	let mut schema = json!({"type":"object","properties":{
+		"drive":{"type":["object","null"]}, "scope":{"type":["string","null"]},
+		"path":{"type":["string","null"]}, "file_id":{"type":["string","null"]},
+		"attachment_id":{"type":["string","null"]}, "page":{"type":"integer"}
+	}});
+	super::with_selector_rule("file_read", &mut schema);
+	let mut input = json!({"drive":{"node":"books","path":"volume.pdf"},"page":164});
+	super::check_call_arguments("file_read", &schema, &input).unwrap();
+	input[field] = json!(value);
+	assert!(
+		matches!(super::check_call_arguments("file_read", &schema, &input),
+		Err(Error::Invalid(message)) if message.contains("leave scope"))
+	);
+	input[field] = Value::Null;
+	super::check_call_arguments("file_read", &schema, &input).unwrap();
+	super::check_call_arguments(
+		"file_read",
+		&schema,
+		&json!({"drive":null, "scope":"reference_documents", "file_id":"ref"}),
+	)
+	.unwrap();
 }
 
 fn selector_rule_rejects_and_accepts(name: &str, schema: &Value, valid: Value, needs: &str) {
@@ -1953,4 +2064,571 @@ fn a_blank_or_null_participant_asks_the_requester() {
 		Some("reviewer")
 	);
 	assert!(super::named_participant(&json!({"participant": 7})).is_err());
+}
+
+#[rstest]
+#[case::omitted(json!({"queue": "pages", "items": ["p1"]}), json!({"queue": "pages", "items": ["p1"]}))]
+#[case::final_false(json!({"queue": "pages", "items": ["p1"], "final": false}), json!({"queue": "pages", "items": ["p1"], "final": false}))]
+#[case::final_true(json!({"queue": "pages", "items": ["p1"], "final": true}), json!({"queue": "pages", "items": ["p1"], "final": true}))]
+#[case::final_null(json!({"queue": "pages", "items": ["p1"], "final": null}), json!({"queue": "pages", "items": ["p1"]}))]
+#[tokio::test]
+async fn queue_enqueue_accepts_optional_final_default_false(
+	fixture: Fixture,
+	#[case] input: Value,
+	#[case] forwarded: Value,
+) {
+	let tool = builtins().remove("queue_enqueue").unwrap();
+	assert_eq!(tool.schema["properties"]["final"]["type"], "boolean");
+	assert_eq!(tool.schema["properties"]["final"]["default"], false);
+	assert!(
+		!tool.schema["required"]
+			.as_array()
+			.unwrap()
+			.contains(&json!("final"))
+	);
+	assert!(tool.description.contains("default false"));
+	assert!(
+		tool.description
+			.contains("Not available inside a Work Queue Item")
+	);
+
+	let spec = tool.specification().parameters;
+	super::check_call_arguments("queue_enqueue", &spec, &input).unwrap();
+
+	let ctx = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+	tool.invoke(&ctx, input, "enqueue-key").await.unwrap();
+	assert_eq!(*fixture.operations.calls.lock().unwrap(), ["conduct"]);
+	let inputs = fixture.operations.inputs.lock().unwrap();
+	assert_eq!(inputs[0].0, "enqueue-key");
+	assert_eq!(inputs[0].1["operation"], "queue_enqueue");
+	assert_eq!(inputs[0].1["input"], forwarded);
+}
+
+#[rstest]
+#[case::string_final(json!({"queue": "pages", "items": ["p1"], "final": "true"}))]
+#[case::integer_final(json!({"queue": "pages", "items": ["p1"], "final": 1}))]
+#[tokio::test]
+async fn queue_enqueue_rejects_non_boolean_final(fixture: Fixture, #[case] input: Value) {
+	let tool = builtins().remove("queue_enqueue").unwrap();
+	let spec = tool.specification().parameters;
+	assert!(matches!(
+		super::check_call_arguments("queue_enqueue", &spec, &input),
+		Err(Error::Invalid(_))
+	));
+	let ctx = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+	assert!(matches!(
+		tool.invoke(&ctx, input, "enqueue-key").await,
+		Err(Error::Invalid(_))
+	));
+	assert!(fixture.operations.calls.lock().unwrap().is_empty());
+}
+
+#[rstest]
+#[tokio::test]
+async fn work_return_keeps_local_asks_separate_from_node_questions(fixture: Fixture) {
+	let tool = builtins().remove("work_return").unwrap();
+	let spec = tool.specification();
+	assert!(spec.description.contains("question = null"));
+	assert!(spec.description.contains("current Ask"));
+	assert!(
+		spec.parameters["properties"]["question"]["description"]
+			.as_str()
+			.unwrap()
+			.contains("Node")
+	);
+	assert!(
+		tool.declaration().parameters["properties"]["question"]
+			.get("description")
+			.is_none()
+	);
+	let ctx = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+	let invalid = json!({"content":"Review","question":{"task":"00000000-0000-0000-0000-000000000001","grant":"00000000-0000-0000-0000-000000000000","request":"req-old"}});
+	let mixed = json!({"content":"Review","request_id":"req-new","question":{
+		"task":"00000000-0000-0000-0000-000000000001",
+		"grant":"00000000-0000-0000-0000-000000000002",
+		"request":"00000000-0000-0000-0000-000000000003"
+	}});
+	for (key, input) in [("two-addresses", mixed), ("wrong-address", invalid)] {
+		let check = super::check_call_arguments("work_return", &spec.parameters, &input);
+		let call = tool.invoke(&ctx, input, key).await;
+		assert!(
+			fixture.operations.calls.lock().unwrap().is_empty(),
+			"{key} reached team dispatch"
+		);
+		for error in [check.unwrap_err(), call.unwrap_err()] {
+			let Error::Invalid(reason) = error else {
+				panic!("{key} must be a rejected call")
+			};
+			assert!(
+				reason.contains("request_id") && reason.contains("question"),
+				"{reason}"
+			);
+		}
+	}
+	assert!(fixture.operations.calls.lock().unwrap().is_empty());
+	let reply = json!({"content":"Review","question":null,"request_id":"req-new","files":null,"result":null,"continue_work":null});
+	super::check_call_arguments("work_return", &spec.parameters, &reply).unwrap();
+	tool.invoke(&ctx, reply, "correct-address").await.unwrap();
+	let calls = fixture.operations.inputs.lock().unwrap();
+	assert_eq!(calls.len(), 1);
+	assert_eq!(
+		calls[0].1["input"],
+		json!({"content":"Review","request_id":"req-new"})
+	);
+}
+
+#[rstest]
+#[case::omitted(json!({"content": "Reviewed."}), json!({"content": "Reviewed."}))]
+#[case::request_id(json!({"content": "Reviewed.", "request_id": "req-2"}), json!({"content": "Reviewed.", "request_id": "req-2"}))]
+#[case::node_question(
+	json!({"content":"Reviewed.", "request_id":null, "question":{"task":"00000000-0000-0000-0000-000000000001","grant":"00000000-0000-0000-0000-000000000002","request":"00000000-0000-0000-0000-000000000003"}}),
+	json!({"content":"Reviewed.", "question":{"task":"00000000-0000-0000-0000-000000000001","grant":"00000000-0000-0000-0000-000000000002","request":"00000000-0000-0000-0000-000000000003"}})
+)]
+#[case::null_request_id(json!({"content": "Reviewed.", "request_id": null}), json!({"content": "Reviewed."}))]
+#[tokio::test]
+async fn work_return_accepts_optional_request_id(
+	fixture: Fixture,
+	#[case] input: Value,
+	#[case] forwarded: Value,
+) {
+	let tool = builtins().remove("work_return").unwrap();
+	assert_eq!(tool.schema["properties"]["request_id"]["type"], "string");
+	assert_eq!(tool.schema["properties"]["request_id"]["minLength"], 1);
+	assert!(
+		!tool.schema["required"]
+			.as_array()
+			.unwrap()
+			.contains(&json!("request_id"))
+	);
+	assert!(tool.description.contains("request_id"));
+
+	let spec = tool.specification().parameters;
+	super::check_call_arguments("work_return", &spec, &input).unwrap();
+
+	let ctx = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+	tool.invoke(&ctx, input, "return-key").await.unwrap();
+	assert_eq!(*fixture.operations.calls.lock().unwrap(), ["conduct"]);
+	let inputs = fixture.operations.inputs.lock().unwrap();
+	assert_eq!(inputs[0].0, "return-key");
+	assert_eq!(inputs[0].1["operation"], "work_return");
+	assert_eq!(inputs[0].1["input"], forwarded);
+}
+
+#[rstest]
+#[case::empty_request_id(json!({"content": "Reviewed.", "request_id": ""}))]
+#[case::non_string(json!({"content": "Reviewed.", "request_id": 42}))]
+#[tokio::test]
+async fn work_return_rejects_invalid_request_id(fixture: Fixture, #[case] input: Value) {
+	let tool = builtins().remove("work_return").unwrap();
+	let spec = tool.specification().parameters;
+	assert!(matches!(
+		super::check_call_arguments("work_return", &spec, &input),
+		Err(Error::Invalid(_))
+	));
+	let ctx = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+	assert!(matches!(
+		tool.invoke(&ctx, input, "return-key").await,
+		Err(Error::Invalid(_))
+	));
+	assert!(fixture.operations.calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn ask_description_forbids_outside_ask_into_a_work_queue() {
+	let tool = builtins().remove("ask").unwrap();
+	assert!(
+		tool.description
+			.contains("outside Ask into a Work Queue is forbidden")
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn queue_delivery_read_validates_uuid_and_forbids_conductor(mut fixture: Fixture) {
+	let tool = builtins().remove("queue_delivery_read").unwrap();
+	let spec = tool.specification().parameters;
+	let delivery_ref = Uuid::new_v4().to_string();
+	let valid = json!({"delivery_ref": delivery_ref});
+	super::check_call_arguments("queue_delivery_read", &spec, &valid).unwrap();
+
+	for invalid in [
+		json!({}),
+		json!({"delivery_ref": "not-a-uuid"}),
+		json!({"delivery_ref": delivery_ref, "extra": true}),
+	] {
+		assert!(matches!(
+			super::check_call_arguments("queue_delivery_read", &spec, &invalid),
+			Err(Error::Invalid(_))
+		));
+	}
+
+	let worker_ctx = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+	tool.invoke(&worker_ctx, valid.clone(), "delivery-read-key")
+		.await
+		.unwrap();
+	let inputs = fixture.operations.inputs.lock().unwrap();
+	assert_eq!(inputs[0].0, "delivery-read-key");
+	assert_eq!(inputs[0].1["operation"], "queue_delivery_read");
+	assert_eq!(inputs[0].1["input"], valid);
+	drop(inputs);
+
+	fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
+	fixture.run.agent_version = aidash_domain::tool::conductor::VERSION.into();
+	let conductor_ctx = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+	assert!(matches!(
+		tool.invoke(&conductor_ctx, valid, "delivery-read-cond")
+			.await,
+		Err(Error::Forbidden)
+	));
+}
+
+#[rstest]
+#[case::accept_minimal(
+	json!({"delivery_ref": "11111111-1111-4111-8111-111111111111", "expected_version": 0, "decision": "accept"}),
+	json!({"delivery_ref": "11111111-1111-4111-8111-111111111111", "expected_version": 0, "decision": "accept"})
+)]
+#[case::hold_with_reason_and_explanation(
+	json!({
+		"delivery_ref": "11111111-1111-4111-8111-111111111111",
+		"expected_version": 2,
+		"decision": "hold",
+		"reason": "unconfirmed_reply",
+		"explanation": "Ask answer could not be matched."
+	}),
+	json!({
+		"delivery_ref": "11111111-1111-4111-8111-111111111111",
+		"expected_version": 2,
+		"decision": "hold",
+		"reason": "unconfirmed_reply",
+		"explanation": "Ask answer could not be matched."
+	})
+)]
+#[case::null_optional_fields_omitted(
+	json!({
+		"delivery_ref": "11111111-1111-4111-8111-111111111111",
+		"expected_version": 1,
+		"decision": "reject",
+		"reason": "mismatch",
+		"explanation": null
+	}),
+	json!({
+		"delivery_ref": "11111111-1111-4111-8111-111111111111",
+		"expected_version": 1,
+		"decision": "reject",
+		"reason": "mismatch"
+	})
+)]
+#[tokio::test]
+async fn queue_delivery_decide_validates_wire_contract_and_uses_call_key(
+	mut fixture: Fixture,
+	#[case] input: Value,
+	#[case] forwarded: Value,
+) {
+	let tool = builtins().remove("queue_delivery_decide").unwrap();
+	let spec = tool.specification().parameters;
+	super::check_call_arguments("queue_delivery_decide", &spec, &input).unwrap();
+
+	let worker_ctx = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+	tool.invoke(&worker_ctx, input.clone(), "decide-op-key")
+		.await
+		.unwrap();
+	let inputs = fixture.operations.inputs.lock().unwrap();
+	assert_eq!(inputs[0].0, "decide-op-key");
+	assert_eq!(inputs[0].1["operation"], "queue_delivery_decide");
+	assert_eq!(inputs[0].1["input"], forwarded);
+	drop(inputs);
+
+	fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
+	fixture.run.agent_version = aidash_domain::tool::conductor::VERSION.into();
+	let conductor_ctx = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+	assert!(matches!(
+		tool.invoke(&conductor_ctx, input, "decide-cond-key").await,
+		Err(Error::Forbidden)
+	));
+}
+
+#[rstest]
+#[case::negative_version(json!({"delivery_ref": "11111111-1111-4111-8111-111111111111", "expected_version": -1, "decision": "accept"}))]
+#[case::bad_decision(json!({"delivery_ref": "11111111-1111-4111-8111-111111111111", "expected_version": 0, "decision": "approve"}))]
+#[case::bad_reason(json!({"delivery_ref": "11111111-1111-4111-8111-111111111111", "expected_version": 0, "decision": "hold", "reason": "unknown"}))]
+#[case::long_explanation(json!({"delivery_ref": "11111111-1111-4111-8111-111111111111", "expected_version": 0, "decision": "hold", "explanation": "x".repeat(1025)}))]
+#[tokio::test]
+async fn queue_delivery_decide_rejects_invalid_inputs(fixture: Fixture, #[case] input: Value) {
+	let tool = builtins().remove("queue_delivery_decide").unwrap();
+	let spec = tool.specification().parameters;
+	assert!(matches!(
+		super::check_call_arguments("queue_delivery_decide", &spec, &input),
+		Err(Error::Invalid(_))
+	));
+	let ctx = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+	assert!(matches!(
+		tool.invoke(&ctx, input, "decide-bad-key").await,
+		Err(Error::Invalid(_))
+	));
+	assert!(fixture.operations.calls.lock().unwrap().is_empty());
+}
+
+#[rstest]
+#[tokio::test]
+async fn queue_wave_read_allows_feeder_and_current_conductor_only(mut fixture: Fixture) {
+	use aidash_domain::tool::conductor::{ID, VERSION, WORK_QUEUE_ITEMS_VERSION};
+
+	let tool = builtins().remove("queue_wave_read").unwrap();
+	let spec = tool.specification().parameters;
+	let with_recipients = json!({"queue": "pages", "wave": "w-1", "recipients": ["collector"]});
+	super::check_call_arguments("queue_wave_read", &spec, &with_recipients).unwrap();
+	let without_recipients = json!({"queue": "pages", "wave": "w-1", "recipients": null});
+	super::check_call_arguments("queue_wave_read", &spec, &without_recipients).unwrap();
+
+	for invalid in [
+		json!({"queue": "pages"}),
+		json!({"queue": "InvalidQueue", "wave": "w-1"}),
+		json!({"queue": "pages", "wave": ""}),
+		json!({"queue": "pages", "wave": "w-1", "recipients": [""]}),
+	] {
+		assert!(matches!(
+			super::check_call_arguments("queue_wave_read", &spec, &invalid),
+			Err(Error::Invalid(_))
+		));
+	}
+
+	let worker_ctx = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+	tool.invoke(&worker_ctx, without_recipients, "wave-worker")
+		.await
+		.unwrap();
+	let inputs = fixture.operations.inputs.lock().unwrap();
+	assert_eq!(inputs[0].1["operation"], "queue_wave_read");
+	assert_eq!(
+		inputs[0].1["input"],
+		json!({"queue": "pages", "wave": "w-1"})
+	);
+	drop(inputs);
+
+	fixture.run.agent_id = ID.into();
+	fixture.run.agent_version = VERSION.into();
+	let conductor_ctx = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+	tool.invoke(&conductor_ctx, with_recipients.clone(), "wave-cond")
+		.await
+		.unwrap();
+
+	fixture.run.agent_version = WORK_QUEUE_ITEMS_VERSION.into();
+	let prior_ctx = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+	assert!(matches!(
+		tool.invoke(&prior_ctx, with_recipients, "wave-prior").await,
+		Err(Error::Forbidden)
+	));
+}
+
+#[rstest]
+#[case("topology_check")]
+#[case("topology_apply")]
+#[tokio::test]
+async fn topology_tools_validate_and_forward_optional_migration(
+	mut fixture: Fixture,
+	#[case] name: &str,
+) {
+	use aidash_domain::tool::conductor::{ID, VERSION};
+
+	fixture.run.agent_id = ID.into();
+	fixture.run.agent_version = VERSION.into();
+	let tool = builtins().remove(name).unwrap();
+	let spec = tool.specification().parameters;
+	let ctx = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+
+	let full_migration = json!({
+		"id": "mig-1",
+		"reason": "Split overloaded drafting piece across three writers",
+		"evidence": "Writer stalled on chapter 3 review ask",
+		"mappings": [
+			{
+				"sources": ["piece-1"],
+				"destinations": [
+					{"holder": "writer-b", "instruction": "Draft chapters 1-3", "units": ["ch-1", "ch-2", "ch-3"]},
+					{"holder": "writer-c", "instruction": "Draft chapters 4-9", "units": ["ch-4..9"]}
+				],
+				"units": ["ch-1", "ch-2", "ch-3", "ch-4..9"],
+				"overlap_reason": null,
+				"retire_reason": null,
+				"select_holder": null
+			},
+			{
+				"sources": [],
+				"destinations": [],
+				"select_holder": "writer-a",
+				"retire_reason": "Obsolete duplicate draft",
+				"overlap_reason": "Intentional parallel verification check"
+			}
+		]
+	});
+
+	let without_migration = json!({"document": "{}"});
+	let null_migration = json!({"document": "{}", "migration": null});
+	let with_migration = json!({"document": "{}", "migration": full_migration});
+
+	for payload in [&without_migration, &null_migration, &with_migration] {
+		super::check_call_arguments(name, &spec, payload).unwrap();
+	}
+
+	tool.invoke(&ctx, null_migration, "mig-null").await.unwrap();
+	tool.invoke(&ctx, with_migration, "mig-full").await.unwrap();
+
+	let inputs = fixture.operations.inputs.lock().unwrap();
+	assert_eq!(inputs[0].1["operation"], name);
+	assert_eq!(inputs[0].1["input"], json!({"document": "{}"}));
+	assert_eq!(inputs[1].1["operation"], name);
+	assert_eq!(
+		inputs[1].1["input"]["migration"],
+		json!({
+			"id": "mig-1",
+			"reason": "Split overloaded drafting piece across three writers",
+			"evidence": "Writer stalled on chapter 3 review ask",
+			"mappings": [
+				{
+					"sources": ["piece-1"],
+					"destinations": [
+						{"holder": "writer-b", "instruction": "Draft chapters 1-3", "units": ["ch-1", "ch-2", "ch-3"]},
+						{"holder": "writer-c", "instruction": "Draft chapters 4-9", "units": ["ch-4..9"]}
+					],
+					"units": ["ch-1", "ch-2", "ch-3", "ch-4..9"]
+				},
+				{
+					"sources": [],
+					"destinations": [],
+					"select_holder": "writer-a",
+					"retire_reason": "Obsolete duplicate draft",
+					"overlap_reason": "Intentional parallel verification check"
+				}
+			]
+		})
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn topology_migration_rejects_invalid_or_approval_fields_and_is_absent_from_task_plan_apply(
+	mut fixture: Fixture,
+) {
+	use aidash_domain::tool::conductor::{ID, VERSION};
+
+	fixture.run.agent_id = ID.into();
+	fixture.run.agent_version = VERSION.into();
+	let ctx = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+
+	for name in ["topology_check", "topology_apply"] {
+		let tool = builtins().remove(name).unwrap();
+		let spec = tool.specification().parameters;
+		for invalid in [
+			json!({"document": "{}", "migration": {"id": "", "reason": "r", "evidence": "e", "mappings": []}}),
+			json!({"document": "{}", "migration": {"id": "m1", "reason": "r", "mappings": []}}),
+			json!({"document": "{}", "migration": {"id": "m1", "reason": "r", "evidence": "e", "mappings": [], "approve_migration": true}}),
+			json!({"document": "{}", "migration": {"id": "m1", "reason": "r", "evidence": "e", "mappings": [{"sources": "piece-1", "destinations": []}]}}),
+		] {
+			assert!(matches!(
+				super::check_call_arguments(name, &spec, &invalid),
+				Err(Error::Invalid(_))
+			));
+			assert!(matches!(
+				tool.invoke(&ctx, invalid, "bad-mig").await,
+				Err(Error::Invalid(_))
+			));
+		}
+	}
+
+	let plan_apply = builtins().remove("task_plan_apply").unwrap();
+	let plan_spec = plan_apply.specification().parameters;
+	assert!(plan_apply.schema["properties"].get("migration").is_none());
+	let disallowed = json!({
+		"document": "{}",
+		"migration": {"id": "m1", "reason": "r", "evidence": "e", "mappings": []}
+	});
+	assert!(matches!(
+		super::check_call_arguments("task_plan_apply", &plan_spec, &disallowed),
+		Err(Error::Invalid(_))
+	));
+	assert!(matches!(
+		plan_apply.invoke(&ctx, disallowed, "plan-mig").await,
+		Err(Error::Invalid(_))
+	));
+	assert!(fixture.operations.calls.lock().unwrap().is_empty());
+}
+
+#[rstest]
+#[case("topology_check")]
+#[case("topology_apply")]
+#[tokio::test]
+async fn prior_conductors_reject_migration_while_accepting_legacy_calls(
+	mut fixture: Fixture,
+	#[case] name: &str,
+) {
+	use aidash_domain::tool::conductor::{ASK_VERIFICATION_VERSION, ID, WORK_QUEUE_ITEMS_VERSION};
+
+	fixture.run.agent_id = ID.into();
+	let tool = builtins().remove(name).unwrap();
+	for version in [ASK_VERIFICATION_VERSION, WORK_QUEUE_ITEMS_VERSION] {
+		fixture.run.agent_version = version.into();
+		let ctx = ToolContext {
+			operations: &fixture.operations,
+			run: &fixture.run,
+		};
+		let with_migration = json!({
+			"document": "{}",
+			"migration": {"id": "m1", "reason": "r", "evidence": "e", "mappings": []}
+		});
+		assert!(matches!(
+			tool.invoke(&ctx, with_migration, "legacy-mig").await,
+			Err(Error::Invalid(_))
+		));
+		tool.invoke(&ctx, json!({"document": "{}"}), "legacy-ok")
+			.await
+			.unwrap();
+	}
+	assert_eq!(
+		*fixture.operations.calls.lock().unwrap(),
+		["conduct", "conduct"]
+	);
 }

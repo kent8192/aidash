@@ -8,6 +8,7 @@ use aidash_application::ports::capabilities::reclamation::ReclamationRepository 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use reinhardt_test::msw::{InterceptedRequest, MockResponse, MockServiceWorker, rest};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use tokio::io::AsyncReadExt as _;
 
@@ -49,6 +50,10 @@ struct RunnerPlan {
 	checkpoint: CheckpointReply,
 	prune: PruneReply,
 	prior: PriorReply,
+	releases: usize,
+	/// The 1-based release call that fails once, after earlier calls removed
+	/// their archives.
+	fail_release: Option<usize>,
 }
 
 struct MissingRig {
@@ -176,10 +181,24 @@ fn register_runner_routes(worker: &MockServiceWorker, plan: &Arc<Mutex<RunnerPla
 		},
 	));
 
-	worker.handle(
-		rest::post("/v3/tasks/:task/layer/release")
-			.respond_with(|_: &InterceptedRequest| MockResponse::json(json!({"released": true}))),
-	);
+	let p = plan.clone();
+	worker.handle(rest::post("/v3/tasks/:task/layer/release").respond_with(
+		move |_: &InterceptedRequest| {
+			let mut plan = p.lock().unwrap();
+			plan.releases += 1;
+			if plan.fail_release == Some(plan.releases) {
+				return unavailable();
+			}
+			// The Runner deletes the archive and its marker.
+			if matches!(
+				plan.checkpoint,
+				CheckpointReply::MissingVerified { .. } | CheckpointReply::MissingUnverified { .. }
+			) {
+				plan.checkpoint = CheckpointReply::Missing;
+			}
+			MockResponse::json(json!({"released": true}))
+		},
+	));
 
 	let p = plan.clone();
 	worker.handle(
@@ -224,6 +243,8 @@ impl MissingRig {
 			checkpoint,
 			prune,
 			prior: PriorReply::Absent,
+			releases: 0,
+			fail_release: None,
 		}));
 		let worker = MockServiceWorker::new();
 		register_runner_routes(&worker, &plan);
@@ -447,6 +468,32 @@ impl MissingRig {
 			.collect()
 	}
 
+	/// Distinct Stints the Runner was asked to release, failed calls included.
+	fn released_stints(&self) -> BTreeSet<String> {
+		self.route_calls("/v3/tasks/:task/layer/release")
+			.into_iter()
+			.filter_map(|body| body["stint_id"].as_str().map(str::to_owned))
+			.collect()
+	}
+
+	async fn retry_cleanup_now(&self, layer_id: Uuid) {
+		let mut retry = self.f.layer(layer_id).await;
+		assert!(retry.prune_retry_at.is_some());
+		retry.prune_retry_at = Some(Utc::now());
+		let mut tx = self
+			.f
+			.store
+			.control_pool
+			.begin(&self.f.scope)
+			.await
+			.unwrap();
+		TaskLayer::objects()
+			.save_with_executor(&mut *tx, &retry)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+	}
+
 	async fn assert_preserving(&self, layer_id: Uuid, event_id: Uuid, expected_event: &str) {
 		let layer = self.f.layer(layer_id).await;
 		assert_eq!(layer.volume_status.as_deref(), Some("preserving"));
@@ -603,8 +650,11 @@ async fn actual_prune_encountering_layer_gone_transitions_to_preserving_then_rel
 }
 
 #[rstest::rstest]
+#[case::released(false)]
+#[case::release_interrupted(true)]
 #[tokio::test]
 async fn missing_volume_with_verified_marker_and_archive_recovers_both_before_release(
+	#[case] interrupted: bool,
 	#[future] database: DatabaseFixture,
 ) {
 	let db = database.await;
@@ -649,9 +699,32 @@ async fn missing_volume_with_verified_marker_and_archive_recovers_both_before_re
 	checkpoints::deliver(&rig.f.store).await.unwrap();
 	rig.assert_preserving(layer.id, pending_id, "pending").await;
 
+	// The first pass only commits the Tenant copies and the recovered digest;
+	// the Runner keeps its own copies.
+	cleanup::deliver(&rig.f.store).await.unwrap();
+	rig.assert_preserving(layer.id, pending_id, "pending").await;
+	assert!(rig.released_stints().is_empty());
+	assert_eq!(
+		rig.checkpoint_row(pending_id).await.digest.as_deref(),
+		Some(archive_digest.to_string().as_str())
+	);
+	if interrupted {
+		// The first release removes its archive, then the transaction rolls
+		// back. The retry finds no Runner copy and still keeps the recovery.
+		rig.plan.lock().unwrap().fail_release = Some(2);
+		assert!(cleanup::deliver(&rig.f.store).await.is_err());
+		rig.assert_preserving(layer.id, pending_id, "pending").await;
+		rig.retry_cleanup_now(layer.id).await;
+	}
+
 	cleanup::deliver(&rig.f.store).await.unwrap();
 	rig.assert_released(layer.id, saved_id, saved_digest, saved_bytes)
 		.await;
+	// The fixture reports the same archive for every Stint.
+	assert_eq!(
+		rig.released_stints(),
+		BTreeSet::from([saved_id.to_string(), pending_id.to_string()])
+	);
 	let mut tx = store.control_pool.begin(&rig.f.scope).await.unwrap();
 	bases::collect_versions(&mut *tx, layer.scratch_space_id)
 		.await
@@ -722,8 +795,15 @@ async fn missing_volume_with_unverified_archive_preserves_material_without_marki
 
 	checkpoints::deliver(&rig.f.store).await.unwrap();
 	cleanup::deliver(&rig.f.store).await.unwrap();
+	rig.assert_preserving(layer.id, pending_id, "pending").await;
+	assert!(rig.released_stints().is_empty());
+	cleanup::deliver(&rig.f.store).await.unwrap();
 	rig.assert_released(layer.id, saved_id, saved_digest, saved_bytes)
 		.await;
+	assert_eq!(
+		rig.released_stints(),
+		BTreeSet::from([saved_id.to_string(), pending_id.to_string()])
+	);
 	assert_eq!(rig.checkpoint_row(pending_id).await.state, "missing");
 	assert!(rig.captures(layer.id).await.iter().any(|c| {
 		c.stint_id == pending_id
@@ -985,8 +1065,10 @@ async fn a_replaced_pods_unsaved_stint_is_looked_up_in_its_folder_before_release
 		};
 	}
 
-	cleanup::deliver(&rig.f.store).await.unwrap();
-	cleanup::deliver(&rig.f.store).await.unwrap();
+	// Preservation commits an imported copy before a later pass releases.
+	for _ in 0..3 {
+		cleanup::deliver(&rig.f.store).await.unwrap();
+	}
 
 	rig.assert_released(layer.id, saved_id, saved_digest, saved_bytes)
 		.await;

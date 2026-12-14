@@ -597,9 +597,17 @@ impl Builtin {
 		let mut parameters = self.schema.clone();
 		arguments::nullable_optional_properties(&mut parameters);
 		arguments::with_selector_rule(self.name, &mut parameters);
+		let description = if self.name == "work_return" {
+			format!(
+				"{} For an ordinary reply use question = null. Copy request_id from the current Ask, even when the same participant asks again. Never reuse a previous reply address.",
+				self.description
+			)
+		} else {
+			self.description.into()
+		};
 		ToolSpec {
 			name: self.name.into(),
-			description: self.description.into(),
+			description,
 			parameters,
 		}
 	}
@@ -620,8 +628,25 @@ impl Builtin {
 			&ctx.run.agent_id,
 			&ctx.run.agent_version,
 			self.name,
-		) {
+		) && !(ctx.operations.is_remote_receiver()
+			&& matches!(self.name, "queue_delivery_read" | "queue_delivery_decide"))
+		{
 			return Err(Error::Forbidden);
+		}
+		if self.name == "work_return"
+			&& let Some(message) = arguments::work_return_address_error(&input)
+		{
+			return Err(Error::Invalid(message.into()));
+		}
+		// Never turn an explicitly invalid reply address into an implicit reply.
+		if self.name == "work_return"
+			&& input["request_id"]
+				.as_str()
+				.is_some_and(|id| id.trim().is_empty())
+		{
+			return Err(Error::Invalid(
+				"request_id must identify an open request".into(),
+			));
 		}
 		let schema = conductor::invocation_schema(self, ctx.run);
 		arguments::omit_optional_placeholders(schema, &mut input);
@@ -1085,6 +1110,10 @@ impl Builtin {
 			}
 			"memory_repl" | "memory_semantic_search" => {
 				use crate::memory::SourceQueryMode;
+				if let Some(Value::String(node)) = input.get_mut("node") {
+					let deployment = ctx.operations.deployment();
+					*node = deployment.parse_tool_node(node)?.into_string();
+				}
 				let (query, mode) = if self.name == "memory_repl" {
 					let input: MemoryReplInput = parse_memory_arguments(&self.schema, &input)?;
 					(input.query()?, SourceQueryMode::Lookup)
@@ -1122,11 +1151,19 @@ impl Builtin {
 				Ok(json!({"human_request_id":request.id}))
 			}
 			"setting_request" => {
-				use aidash_domain::setting_requests::{Form, KIND, is_tenant_configurator};
+				use aidash_domain::setting_requests::{Form, KIND, Purge, is_tenant_configurator};
 				if !is_tenant_configurator(&ctx.run.agent_id) {
 					return Err(Error::Forbidden);
 				}
-				let form: Form = serde_json::from_value(input)?;
+				let mut form: Form = serde_json::from_value(input)?;
+				if let Form::Purge {
+					target: Purge::Node { node },
+					..
+				} = &mut form
+				{
+					let deployment = ctx.operations.deployment();
+					*node = deployment.parse_tool_node(node)?.into_string();
+				}
 				form.validate()?;
 				let request = ctx
 					.operations
@@ -1158,9 +1195,8 @@ impl Builtin {
 			| "capability_load"
 			| "capability_unload"
 			| "skill_asset_read" => exposure::invoke(self.name, ctx, input).await,
-			"duty_create" | "duty_list" | "duty_update" | "duty_delete" | "duty_notify" => {
-				ctx.operations.duty(key, self.name, input).await
-			}
+			"duty_create" | "duty_list" | "duty_update" | "duty_delete" | "duty_notify"
+			| "event_emit" | "event_cancel" => ctx.operations.duty(key, self.name, input).await,
 			op if aidash_domain::tool::conductor::tools_for(&ctx.run.agent_version)
 				.contains(&op)
 				|| aidash_domain::tool::conductor::TASK_PLAN_TOOLS.contains(&op)
@@ -1468,6 +1504,20 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 			schema: json!(schemars::schema_for!(crate::duties::tool::Notify)),
 		},
 		Builtin {
+			name: "event_emit",
+			contract: aidash_domain::tool::builtin_contract("event_emit")
+				.expect("declared builtin"),
+			description: "Emit a durable event on a topic of a Node in this Tenant. Defaults to the Run's Node. Optionally set key (for latest_per_key or Delayed Events) and deliver_at (RFC 3339 timestamp to schedule a Delayed Event). Receiving Duties read the payload as data.",
+			schema: json!(schemars::schema_for!(crate::duties::tool::EventEmit)),
+		},
+		Builtin {
+			name: "event_cancel",
+			contract: aidash_domain::tool::builtin_contract("event_cancel")
+				.expect("declared builtin"),
+			description: "Cancel a pending Delayed Event identified by topic, key, and optional Node name (defaulting to the Run's Node).",
+			schema: json!(schemars::schema_for!(crate::duties::tool::EventCancel)),
+		},
+		Builtin {
 			name: "connection_request",
 			contract: aidash_domain::tool::builtin_contract("connection_request")
 				.expect("declared builtin"),
@@ -1540,7 +1590,7 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 
 pub mod agent_plugin;
 mod arguments;
-mod conductor;
+pub(crate) mod conductor;
 pub mod configurator;
 pub mod exposure;
 /// The person Participant a `human_request` names. `null` and a blank string

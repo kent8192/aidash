@@ -56,6 +56,11 @@ pub(crate) async fn release(store: &Store) -> Result<()> {
 			.and_where(Expr::col("pruned_generation").equals("task_generation"))
 			.and_where(Expr::col("released_at").is_null())
 			.and_where(Expr::col("discarded_at").is_null())
+			.and_where(
+				Expr::col("prune_retry_at")
+					.is_null()
+					.or(Expr::col("prune_retry_at").lte(Expr::value(Utc::now()))),
+			)
 			.and_where(Expr::col("volume_status").is_null())
 			.and_where(untouched.or(Expr::exists(saved)))
 			.order_by(("execution_task_layers", "last_active_at"), Order::Asc)
@@ -71,13 +76,29 @@ pub(crate) async fn release(store: &Store) -> Result<()> {
 	let task: Uuid = row.try_get("task_id")?;
 	let tenant: String = row.try_get("tenant")?;
 	let space: Uuid = row.try_get("scratch_space_id")?;
+	drop(tx);
+	release_layer(store, &tenant, space, id, task).await?;
+	Ok(())
+}
+
+/// Release a specific ended Task Layer if it is pruned and saved (or untouched).
+/// Returns `true` if the Pod/PVC was deleted.
+pub(super) async fn release_layer(
+	store: &Store,
+	tenant: &str,
+	space: Uuid,
+	id: Uuid,
+	task: Uuid,
+) -> Result<bool> {
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
+	let mut tx = store.control_pool.begin(&scope).await?;
 	if !inspection::task_info(&mut *tx, task, true)
 		.await?
 		.is_some_and(|(_, s)| s.is_terminal())
 	{
-		return Ok(());
+		return Ok(false);
 	}
-	lock_space(&mut *tx, &tenant, space).await?;
+	lock_space(&mut *tx, tenant, space).await?;
 	let Some(pod) = TaskPod::objects()
 		.filter(TaskPod::field_layer_id().eq(Some(id)))
 		.filter(TaskPod::field_task_id().eq(Some(task)))
@@ -88,7 +109,7 @@ pub(crate) async fn release(store: &Store) -> Result<()> {
 		.pop()
 		.filter(|pod| matches!(pod.state.as_str(), "stopped" | "lost"))
 	else {
-		return Ok(());
+		return Ok(false);
 	};
 	let Some(mut layer) = TaskLayer::objects()
 		.filter(TaskLayer::field_id().eq(id))
@@ -100,6 +121,7 @@ pub(crate) async fn release(store: &Store) -> Result<()> {
 		.filter(|layer| {
 			layer.released_at.is_none()
 				&& layer.discarded_at.is_none()
+				&& layer.unsaved_at.is_none()
 				&& layer.volume_status.is_none()
 				&& layer.task_id == task
 				&& layer.tenant == tenant
@@ -107,8 +129,41 @@ pub(crate) async fn release(store: &Store) -> Result<()> {
 				&& layer.pruned_generation == Some(layer.task_generation)
 		})
 	else {
-		return Ok(());
+		return Ok(false);
 	};
+	let checkpoints = LayerCheckpoint::objects()
+		.filter(LayerCheckpoint::field_layer_id().eq(id))
+		.select_for_update()
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(DbError::from)?;
+	let untouched = layer.last_stint_id.is_none() && checkpoints.is_empty();
+	let newest = checkpoints.iter().max_by_key(|c| (c.ended_at, c.id));
+	if !untouched
+		&& !newest.is_some_and(|c| {
+			c.state == "saved"
+				&& c.pod_id == pod.id
+				&& c.pod_generation == pod.generation
+				&& c.task_generation == layer.task_generation
+		}) {
+		return Ok(false);
+	}
+	// A saved row proves a previous upload. Recheck the bytes at deletion,
+	// including a prior restore whose recorded footprint can now be stale.
+	match fold::verify_pruned_layer(store, &mut tx, tenant, &layer, newest).await {
+		Ok(bytes) => layer.restore_bytes = Some(bytes),
+		Err(error) => {
+			tracing::warn!(%error, layer_id = %id, "Retaining unverifiable Task Layer");
+			layer.prune_retry_at = Some(Utc::now() + chrono::Duration::seconds(15));
+			TaskLayer::objects()
+				.save_with_executor(&mut *tx, &layer)
+				.await
+				.map_err(DbError::from)?;
+			tx.commit().await?;
+			return Ok(false);
+		}
+	}
+	layer.prune_retry_at = None;
 	let binding = pinned_placement(&mut *tx, &pod).await?;
 	let mut events = LayerCheckpoint::objects()
 		.filter(LayerCheckpoint::field_layer_id().eq(id))
@@ -124,7 +179,7 @@ pub(crate) async fn release(store: &Store) -> Result<()> {
 			.last()
 			.map_or(layer.last_stint_id.is_some(), |e| e.state != "saved")
 	{
-		return Ok(());
+		return Ok(false);
 	}
 	// A claim can also disappear after the replacement upload was acknowledged.
 	let stint = events.last().map_or(id, |event| event.id);
@@ -133,7 +188,7 @@ pub(crate) async fn release(store: &Store) -> Result<()> {
 		preservation::Claim::Missing => {
 			schedule_preservation(&mut tx, &mut layer).await?;
 			tx.commit().await?;
-			return Ok(());
+			return Ok(false);
 		}
 		preservation::Claim::Unidentified | preservation::Claim::Unbound => {
 			layer.volume_status = Some("unidentified".into());
@@ -143,12 +198,12 @@ pub(crate) async fn release(store: &Store) -> Result<()> {
 				.await
 				.map_err(DbError::from)?;
 			tx.commit().await?;
-			return Ok(());
+			return Ok(false);
 		}
 		preservation::Claim::Legacy | preservation::Claim::Original => {}
 	}
 	use aidash_application::ports::capabilities::execution_pod::ExecutionPodRuntime as _;
-	bound_runner(store, &tenant, binding)
+	bound_runner(store, tenant, binding)
 		.await?
 		.delete(&space.to_string())
 		.await
@@ -162,8 +217,33 @@ pub(crate) async fn release(store: &Store) -> Result<()> {
 		.save_with_executor(&mut *tx, &layer)
 		.await
 		.map_err(DbError::from)?;
+	let freed_bytes = pod.storage_bytes.max(0) as u64;
+	let restore_bytes = layer.restore_bytes;
 	tx.commit().await?;
-	Ok(())
+	metrics::counter!(
+		"aidash_task_layer_offloads_total",
+		"tier" => "terminal_saved",
+		"outcome" => "released"
+	)
+	.increment(1);
+	metrics::counter!(
+		"aidash_task_layer_offload_freed_bytes_total",
+		"tier" => "terminal_saved"
+	)
+	.increment(freed_bytes);
+	if let Some(bytes) = restore_bytes {
+		metrics::histogram!("aidash_task_layer_offload_restore_bytes").record(bytes as f64);
+	}
+	tracing::info!(
+		task_id = %task,
+		layer_id = %id,
+		pod_id = %pod.id,
+		scratch_space_id = %space,
+		freed_bytes,
+		?restore_bytes,
+		"Released ended Task Layer volume"
+	);
+	Ok(true)
 }
 
 /// The reason a person reads on the Scratch Space page. Only server-written
@@ -263,14 +343,27 @@ pub(crate) async fn deliver(store: &Store) -> Result<()> {
 	let task: Uuid = row.try_get("task_id")?;
 	let tenant: String = row.try_get("tenant")?;
 	let space: Uuid = row.try_get("scratch_space_id")?;
+	drop(tx);
+	deliver_layer(store, id, task, &tenant, space).await
+}
+
+pub(super) async fn deliver_layer(
+	store: &Store,
+	id: Uuid,
+	task: Uuid,
+	tenant: &str,
+	space: Uuid,
+) -> Result<()> {
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
+	let mut tx = store.control_pool.begin(&scope).await?;
 	if !inspection::task_info(&mut *tx, task, true)
 		.await?
 		.is_some_and(|(_, s)| s.is_terminal())
 	{
 		return Ok(());
 	}
-	lock_space(&mut *tx, &tenant, space).await?;
-	if let Err(error) = prune(store, &mut tx, id, task, &tenant, space).await {
+	lock_space(&mut *tx, tenant, space).await?;
+	if let Err(error) = prune(store, &mut tx, id, task, tenant, space).await {
 		tx.rollback().await?;
 		let mut retry = store.control_pool.begin(&scope).await?;
 		query(

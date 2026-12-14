@@ -10,6 +10,26 @@ use uuid::Uuid;
 
 /// The largest event body a webhook delivers, in bytes.
 pub const MAX_EVENT_BYTES: usize = 256 * 1024;
+/// The longest topic name allowed on a Topic Trigger or emitted event (#1656).
+pub const MAX_TOPIC_BYTES: usize = 256;
+/// The longest correlation key allowed on an emitted or delayed event (#1656).
+pub const MAX_KEY_BYTES: usize = 256;
+/// Maximum hops in a Duty -> event -> Duty chain before intake skips (#1656).
+pub const MAX_CHAIN_DEPTH: i32 = 8;
+
+/// Trims an optional event key, treats an empty string as `None`, and enforces
+/// the `MAX_KEY_BYTES` bound used by unique/supersession indexes (#1656).
+pub fn normalize_event_key(raw: Option<&str>) -> Result<Option<String>> {
+	let Some(trimmed) = raw.map(str::trim).filter(|k| !k.is_empty()) else {
+		return Ok(None);
+	};
+	if trimmed.len() > MAX_KEY_BYTES {
+		return Err(Error::Invalid(format!(
+			"event key must be at most {MAX_KEY_BYTES} bytes"
+		)));
+	}
+	Ok(Some(trimmed.to_owned()))
+}
 
 /// What wakes a Duty besides its time trigger.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -31,6 +51,8 @@ pub enum TriggerKind {
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		from_node: Option<String>,
 	},
+	/// A durable subscription to events emitted on a Node's topic (#1656, ADR 0214).
+	Topic { node: String, topic: String },
 }
 
 impl TriggerKind {
@@ -40,21 +62,41 @@ impl TriggerKind {
 			Self::DutyCompleted { .. } => "duty_completed",
 			Self::Watcher => "watcher",
 			Self::NodeEvent { .. } => "node_event",
+			Self::Topic { .. } => "topic",
+		}
+	}
+
+	/// Trims stored text fields (such as a `topic` trigger name) before persistence.
+	pub fn normalize(&mut self) {
+		if let Self::Topic { topic, .. } = self {
+			*topic = topic.trim().to_owned();
 		}
 	}
 
 	/// Checks what a person asks for: a `node_event` trigger's `from_node`
-	/// must be a Node address.
+	/// must be a Node address, and a `topic` trigger requires a Node name and
+	/// non-empty topic.
 	pub fn validate(&self) -> Result<()> {
-		if let Self::NodeEvent {
-			from_node: Some(node),
-		} = self
-		{
-			crate::nodes::NodeAddress::parse(node).map_err(|_| {
-				Error::Invalid(
-					"from_node must be a Node address such as aidash://deployment/node".into(),
-				)
-			})?;
+		match self {
+			Self::NodeEvent {
+				from_node: Some(node),
+			} => {
+				crate::nodes::NodeAddress::parse(node).map_err(|_| {
+					Error::Invalid(
+						"from_node must be a Node address such as aidash://deployment/node".into(),
+					)
+				})?;
+			}
+			Self::Topic { node, topic } => {
+				crate::nodes::NodeName::parse(node)?;
+				let topic = topic.trim();
+				if topic.is_empty() || topic.len() > MAX_TOPIC_BYTES {
+					return Err(Error::Invalid(format!(
+						"topic trigger requires a topic of 1 to {MAX_TOPIC_BYTES} bytes"
+					)));
+				}
+			}
+			_ => {}
 		}
 		Ok(())
 	}
@@ -78,8 +120,72 @@ impl TriggerKind {
 			Self::NodeEvent { from_node } => from_node.as_deref().is_none_or(|node| {
 				crate::nodes::NodeAddress::parse(node).is_ok_and(|node| node == *sender)
 			}),
-			Self::Webhook | Self::DutyCompleted { .. } | Self::Watcher => false,
+			Self::Webhook | Self::DutyCompleted { .. } | Self::Watcher | Self::Topic { .. } => {
+				false
+			}
 		}
+	}
+}
+
+/// What a Duty does when an event arrives while a Run of the Duty is already
+/// open (#1656).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WhileBusy {
+	/// Skip the event immediately when it reaches decision (existing behavior).
+	#[default]
+	Skip,
+	/// Keep the event pending until the Duty is free.
+	All,
+	/// Only for `topic` triggers: coalesce pending events with the same key.
+	LatestPerKey,
+}
+
+impl WhileBusy {
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Skip => "skip",
+			Self::All => "all",
+			Self::LatestPerKey => "latest_per_key",
+		}
+	}
+
+	pub fn parse(value: &str) -> Result<Self> {
+		Ok(match value {
+			"skip" => Self::Skip,
+			"all" => Self::All,
+			"latest_per_key" => Self::LatestPerKey,
+			other => return Err(Error::Invalid(format!("unknown while_busy mode {other}"))),
+		})
+	}
+}
+
+/// Request body to attach a Trigger to a Duty (#1011, #1656).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CreateTrigger {
+	#[serde(flatten)]
+	pub kind: TriggerKind,
+	#[serde(default)]
+	pub while_busy: WhileBusy,
+	#[serde(default)]
+	pub allow_own_events: bool,
+}
+
+impl CreateTrigger {
+	pub fn normalize(&mut self) {
+		self.kind.normalize();
+	}
+
+	pub fn validate(&self) -> Result<()> {
+		self.kind.validate()?;
+		if matches!(self.while_busy, WhileBusy::LatestPerKey)
+			&& !matches!(self.kind, TriggerKind::Topic { .. })
+		{
+			return Err(Error::Invalid(
+				"while_busy = latest_per_key is only supported on topic triggers".into(),
+			));
+		}
+		Ok(())
 	}
 }
 
@@ -102,14 +208,69 @@ pub struct DutyTrigger {
 	pub duty_id: Uuid,
 	#[serde(flatten)]
 	pub kind: TriggerKind,
+	pub while_busy: WhileBusy,
+	pub allow_own_events: bool,
 	pub created_at: DateTime<Utc>,
 	pub created_by: String,
+}
+
+/// How an event entered a Duty's durable intake (#1656).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EventSource {
+	Webhook,
+	DutyCompleted,
+	NodeEvent,
+	Watcher,
+	Topic,
+	Delayed,
+}
+
+impl EventSource {
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Webhook => "webhook",
+			Self::DutyCompleted => "duty_completed",
+			Self::NodeEvent => "node_event",
+			Self::Watcher => "watcher",
+			Self::Topic => "topic",
+			Self::Delayed => "delayed",
+		}
+	}
+
+	pub fn parse(value: &str) -> Result<Self> {
+		Ok(match value {
+			"webhook" => Self::Webhook,
+			"duty_completed" => Self::DutyCompleted,
+			"node_event" => Self::NodeEvent,
+			"watcher" => Self::Watcher,
+			"topic" => Self::Topic,
+			"delayed" => Self::Delayed,
+			other => return Err(Error::Invalid(format!("unknown event source {other}"))),
+		})
+	}
+
+	pub fn from_trigger_kind(kind: &TriggerKind) -> Self {
+		match kind {
+			TriggerKind::Webhook => Self::Webhook,
+			TriggerKind::DutyCompleted { .. } => Self::DutyCompleted,
+			TriggerKind::Watcher => Self::Watcher,
+			TriggerKind::NodeEvent { .. } => Self::NodeEvent,
+			TriggerKind::Topic { .. } => Self::Topic,
+		}
+	}
 }
 
 /// What became of one event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum EventOutcome {
+	/// Recorded in `duty_events` and waiting to be decided (#1656).
+	Pending,
+	/// Replaced by a newer event with the same key under `latest_per_key` (#1656).
+	Superseded,
+	/// Filtered out before starting a Task (#1656).
+	Filtered,
 	/// It started a new Task of the Duty.
 	Started,
 	/// It woke the Task that booked it.
@@ -129,6 +290,9 @@ pub enum EventOutcome {
 impl EventOutcome {
 	pub fn as_str(self) -> &'static str {
 		match self {
+			Self::Pending => "pending",
+			Self::Superseded => "superseded",
+			Self::Filtered => "filtered",
 			Self::Started => "started",
 			Self::Delivered => "delivered",
 			Self::Skipped => "skipped",
@@ -141,6 +305,9 @@ impl EventOutcome {
 
 	pub fn parse(value: &str) -> Result<Self> {
 		Ok(match value {
+			"pending" => Self::Pending,
+			"superseded" => Self::Superseded,
+			"filtered" => Self::Filtered,
 			"started" => Self::Started,
 			"delivered" => Self::Delivered,
 			"skipped" => Self::Skipped,
@@ -159,8 +326,26 @@ pub struct DutyEvent {
 	pub id: Uuid,
 	pub duty_id: Uuid,
 	pub trigger_id: Uuid,
+	pub seq: i64,
+	pub source: EventSource,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub topic: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub event_key: Option<String>,
+	pub event_id: Uuid,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub cause_task_id: Option<Uuid>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub cause_duty_id: Option<Uuid>,
+	pub chain_depth: i32,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub redelivered_from: Option<Uuid>,
+	pub attempts: i32,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub next_retry_at: Option<DateTime<Utc>>,
 	pub received_at: DateTime<Utc>,
 	pub payload: Value,
+	pub payload_visible: bool,
 	pub outcome: EventOutcome,
 	pub reason: Option<String>,
 	pub task_id: Option<Uuid>,
@@ -217,6 +402,41 @@ pub fn routed_task_description(
 			"router": {"title": title, "description": description},
 		}),
 	)
+}
+
+/// [`task_description`] / [`routed_task_description`] extended for durable
+/// `topic` and `delayed` events (#1656 Section H): names `source`, `topic`,
+/// `key`, `event_id` (and `deliver_at` for `delayed`), preserving the existing
+/// format for webhook/watcher/`duty_completed`/`node_event` sources.
+pub fn event_task_description(
+	mission: &str,
+	event: &DutyEvent,
+	trigger: &TriggerKind,
+	router: Option<(&str, &str)>,
+) -> String {
+	if !matches!(event.source, EventSource::Topic | EventSource::Delayed) {
+		return match router {
+			Some(decision) => routed_task_description(mission, trigger, &event.payload, decision),
+			None => task_description(mission, trigger, &event.payload),
+		};
+	}
+	let mut data = serde_json::Map::new();
+	data.insert("trigger".into(), serde_json::json!(trigger.as_str()));
+	data.insert("source".into(), serde_json::json!(event.source.as_str()));
+	data.insert("topic".into(), serde_json::json!(event.topic));
+	data.insert("key".into(), serde_json::json!(event.event_key));
+	data.insert("event_id".into(), serde_json::json!(event.event_id));
+	if event.source == EventSource::Delayed {
+		data.insert("deliver_at".into(), serde_json::json!(event.received_at));
+	}
+	data.insert("payload".into(), event.payload.clone());
+	if let Some((title, description)) = router {
+		data.insert(
+			"router".into(),
+			serde_json::json!({"title": title, "description": description}),
+		);
+	}
+	described(mission, Value::Object(data))
 }
 
 fn described(mission: &str, event: Value) -> String {

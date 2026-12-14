@@ -32,6 +32,9 @@ pub fn install_subjects(
 		aidash_domain::identity::tenant_administration::default_agent_groups(bundle);
 	for (agent, version) in [
 		(conductor::ID, conductor::VERSION),
+		(conductor::ID, conductor::ASK_VERIFICATION_VERSION),
+		(conductor::ID, conductor::WORK_QUEUE_ITEMS_VERSION),
+		(conductor::ID, conductor::DISCOVERY_VERSION),
 		(conductor::ID, conductor::REGISTRY_VERSION),
 		(conductor::ID, conductor::PLAYBOOK_VERSION),
 		(conductor::ID, conductor::THREADS_VERSION),
@@ -80,6 +83,7 @@ pub fn operations() -> impl Iterator<Item = &'static str> {
 		.chain(JOURNAL_TOOLS.iter().copied())
 		.chain(NODE_TOOLS.iter().copied())
 		.chain(NOTIFY_TOOLS.iter().copied())
+		.chain(EVENT_TOOLS.iter().copied())
 		.chain(aidash_domain::tool::configurator::TOOLS.iter().copied())
 		.chain(aidash_domain::tool::conductor::TOOLS.iter().copied())
 		// The pinned 0.1.3/0.1.4 Conductors still bind `topology_search`.
@@ -90,6 +94,7 @@ pub fn operations() -> impl Iterator<Item = &'static str> {
 				.filter(|name| !aidash_domain::tool::conductor::TOOLS.contains(name)),
 		)
 		.chain(aidash_domain::tool::conductor::TASK_PLAN_TOOLS.iter().copied())
+		.chain(["queue_wave_read"])
 		// The Workspace tools the Thread tools replace (#1008): saved Agent
 		// versions pin them, so they stay declared with their original bytes.
 		.chain(aidash_domain::tool::thread_tools::WORKSPACE_TOOLS)
@@ -98,6 +103,10 @@ pub fn operations() -> impl Iterator<Item = &'static str> {
 /// Sending an event to another Node's Duty (#1013). An Agent definition binds
 /// it explicitly; it is not a default tool, so no saved Agent changes.
 pub const NOTIFY_TOOLS: &[&str] = &["duty_notify"];
+
+/// Topic & Delayed Event tools under `core.duties@1` (#1656). Bound
+/// explicitly so `DEFAULT_TOOLS` and saved Agents stay untouched.
+pub const EVENT_TOOLS: &[&str] = &["event_emit", "event_cancel"];
 
 /// The `core.nodes@1` operations (#1012, ADR 0143). An Agent definition binds
 /// them explicitly, like the Subnode tools: they are not default tools, so
@@ -595,21 +604,44 @@ fn legacy_conducted_tool_entries(
 				entry.schema = prior_goal.parameters.clone();
 			}
 			id if descriptions.contains_key(id) => {
-				let mut playbook = entry.clone();
+				let prior_description = match id {
+					"aidash.topology_check" => {
+						Some(crate::tools::conductor::topology_check_description_1_2_0().to_owned())
+					}
+					"aidash.topology_apply" => {
+						Some(crate::tools::conductor::topology_apply_description_1_2_0().to_owned())
+					}
+					_ => None,
+				};
+				let base_1_2_0 = if let Some(description) = prior_description {
+					let mut prior = entry.clone();
+					prior.version = "1.2.0".into();
+					prior.description.insert("en".into(), description);
+					prior.schema["properties"]
+						.as_object_mut()
+						.expect("tool properties")
+						.remove("migration");
+					legacy.push(prior.clone());
+					prior
+				} else {
+					entry.clone()
+				};
+				let mut playbook = base_1_2_0.clone();
 				playbook.version = "1.1.0".into();
 				playbook.description.insert(
 					"en".into(),
-					entry.description["en"].replace(&participant, &prior_participant),
+					base_1_2_0.description["en"].replace(&participant, &prior_participant),
 				);
 				legacy.push(playbook);
 				entry.version = "1.0.0".into();
 				entry
 					.description
 					.insert("en".into(), descriptions[id].clone());
-				entry.schema["properties"]
+				let properties = entry.schema["properties"]
 					.as_object_mut()
-					.expect("tool properties")
-					.remove("departure_reasons");
+					.expect("tool properties");
+				properties.remove("departure_reasons");
+				properties.remove("migration");
 			}
 			_ => continue,
 		}
@@ -672,6 +704,18 @@ pub fn declarations(validation: &DefinitionValidation, node: &str) -> Result<Vec
 	declared.extend(configurator::definitions(node)?);
 	declared.extend(agents::definitions(node)?);
 	declared.extend(conductor::definitions(node)?);
+	declared.extend(conductor::definitions_for_version(
+		node,
+		conductor::ASK_VERIFICATION_VERSION,
+	)?);
+	declared.extend(conductor::definitions_for_version(
+		node,
+		conductor::WORK_QUEUE_ITEMS_VERSION,
+	)?);
+	declared.extend(conductor::definitions_for_version(
+		node,
+		conductor::DISCOVERY_VERSION,
+	)?);
 	declared.extend(conductor::definitions_for_version(
 		node,
 		conductor::REGISTRY_VERSION,
@@ -875,6 +919,18 @@ pub async fn seed(
 		.chain(conductor::definitions(node)?)
 		.chain(conductor::definitions_for_version(
 			node,
+			conductor::ASK_VERIFICATION_VERSION,
+		)?)
+		.chain(conductor::definitions_for_version(
+			node,
+			conductor::WORK_QUEUE_ITEMS_VERSION,
+		)?)
+		.chain(conductor::definitions_for_version(
+			node,
+			conductor::DISCOVERY_VERSION,
+		)?)
+		.chain(conductor::definitions_for_version(
+			node,
 			conductor::REGISTRY_VERSION,
 		)?)
 		.chain(conductor::definitions_for_version(
@@ -1046,26 +1102,31 @@ pub fn builtin_reference(reference: &aidash_domain::registry::EntityRef) -> bool
 					| "aidash.goal_propose"
 					| "aidash.duty_create"
 					| "aidash.duty_update"
-			)) || (reference.version == "1.3.0" && reference.id == "aidash.subnode_task")
-		|| (matches!(
+					| "aidash.topology_check"
+					| "aidash.topology_apply"
+			)) || (reference.version == "1.3.0"
+		&& matches!(
 			reference.id.as_str(),
-			"aidash.workspace_read"
-				| "aidash.workspace_search"
-				| "aidash.workspace_message"
-				| "aidash.memory_mutate"
-				| "aidash.subnode_task"
-				| "aidash.task_create"
-				| "aidash.task_delegate"
-				| "aidash.duty_create"
-				| "aidash.duty_update"
-				| "aidash.goal_propose"
-				| "aidash.topology_check"
-				| "aidash.topology_apply"
-				| "aidash.task_plan_apply"
-				| "aidash.task_assign"
-				| "aidash.workspace_wait"
-				| "aidash.agent_discover"
-		) && reference.version == "1.1.0")
+			"aidash.subnode_task" | "aidash.topology_check" | "aidash.topology_apply"
+		)) || (matches!(
+		reference.id.as_str(),
+		"aidash.workspace_read"
+			| "aidash.workspace_search"
+			| "aidash.workspace_message"
+			| "aidash.memory_mutate"
+			| "aidash.subnode_task"
+			| "aidash.task_create"
+			| "aidash.task_delegate"
+			| "aidash.duty_create"
+			| "aidash.duty_update"
+			| "aidash.goal_propose"
+			| "aidash.topology_check"
+			| "aidash.topology_apply"
+			| "aidash.task_plan_apply"
+			| "aidash.task_assign"
+			| "aidash.workspace_wait"
+			| "aidash.agent_discover"
+	) && reference.version == "1.1.0")
 		|| (reference.version == "1.0.1"
 			&& matches!(
 				reference.id.as_str(),

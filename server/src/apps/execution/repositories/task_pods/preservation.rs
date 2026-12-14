@@ -121,6 +121,27 @@ pub(super) async fn copy_part(
 	marker: bool,
 ) -> Result<String> {
 	let runner = crate::bootstrap::operation_runner(store)?;
+	let downloaded = download_part(&runner, binding, stint, part, marker).await?;
+	store_part(store, tx, &layer.tenant, downloaded).await
+}
+
+/// A verified Runner part held in a local temporary file, not yet stored.
+pub(super) struct Downloaded {
+	digest: Digest,
+	hash: String,
+	bytes: u64,
+	file: tokio::fs::File,
+}
+
+/// Download and verify a part without touching the database, so callers can
+/// keep Runner I/O outside their row locks (#1578).
+pub(super) async fn download_part(
+	runner: &RunnerHttp,
+	binding: &TaskPlacement,
+	stint: Uuid,
+	part: Part,
+	marker: bool,
+) -> Result<Downloaded> {
 	let digest = parse_digest(&part.digest)?;
 	let mut file = tokio::fs::File::from_std(tempfile::tempfile()?);
 	let mut sha = Sha256::new();
@@ -147,8 +168,30 @@ pub(super) async fn copy_part(
 		return Err(Error::Invalid("Task Layer checksum mismatch".into()));
 	}
 	file.rewind().await?;
-	bases::store_content(store, tx, &layer.tenant, digest, part.bytes, Box::pin(file)).await?;
-	Ok(part.digest)
+	Ok(Downloaded {
+		digest,
+		hash: part.digest,
+		bytes: part.bytes,
+		file,
+	})
+}
+
+pub(super) async fn store_part(
+	store: &Store,
+	tx: &mut Transaction,
+	tenant: &str,
+	part: Downloaded,
+) -> Result<String> {
+	bases::store_content(
+		store,
+		tx,
+		tenant,
+		part.digest,
+		part.bytes,
+		Box::pin(part.file),
+	)
+	.await?;
+	Ok(part.hash)
 }
 
 pub(super) async fn history(tx: &mut Transaction, layer: &TaskLayer) -> Result<Vec<LayerCapture>> {
@@ -276,6 +319,30 @@ async fn verify_versions(
 	Ok(())
 }
 
+/// A Runner part may be released only after an earlier transaction committed
+/// its Tenant copy and the stored bytes still verify. A lost copy is imported
+/// again instead.
+async fn durable(
+	store: &Store,
+	layer: &TaskLayer,
+	committed: &HashSet<(Uuid, String)>,
+	checked: &mut HashSet<String>,
+	stint: Uuid,
+	part: &Part,
+) -> Result<bool> {
+	if !committed.contains(&(stint, part.digest.clone())) {
+		return Ok(false);
+	}
+	if checked.contains(&part.digest) {
+		return Ok(true);
+	}
+	if !available(store, &layer.tenant, &part.digest).await? {
+		return Ok(false);
+	}
+	checked.insert(part.digest.clone());
+	Ok(true)
+}
+
 /// A missing indication schedules this work. It never authorizes a release.
 /// The caller holds Task, space, placement, Layer and event locks for both
 /// observations, so that a handover cannot reuse a previous decision.
@@ -283,6 +350,11 @@ async fn verify_versions(
 /// The Runner keeps each Pod's archives apart, so a replaced Pod is one more
 /// copy location (#1710). A Stint it saved is settled by the Tenant's copy;
 /// any other Stint it recorded is looked up in its folder.
+///
+/// A copy made in this transaction can still roll back, so a pass that imports
+/// a Runner archive commits only the copy. The next pass finds the copy in the
+/// committed history, finishes the release and then releases the Runner's
+/// archives (#1577).
 pub(super) async fn reconcile(
 	store: &Store,
 	tx: &mut Transaction,
@@ -292,7 +364,16 @@ pub(super) async fn reconcile(
 ) -> Result<()> {
 	let runner = crate::bootstrap::operation_runner(store)?;
 	let mut captures = history(tx, layer).await?;
-	let mut held = Held::default();
+	let committed: HashSet<(Uuid, String)> = captures
+		.iter()
+		.filter_map(|c| Some((c.stint_id, c.digest.clone()?)))
+		.collect();
+	let mut copies = HashSet::new();
+	let mut recovered = Vec::new();
+	// Stints whose Runner archive is already durable in Tenant storage.
+	let mut held = Vec::new();
+	let mut imported = false;
+	let mut checked = HashSet::new();
 	let mut stints: BTreeSet<_> = events.iter().map(|e| e.id).collect();
 	stints.extend(captures.iter().map(|c| c.stint_id));
 	stints.extend(layer.last_stint_id);
@@ -300,26 +381,38 @@ pub(super) async fn reconcile(
 	if stints.is_empty() {
 		stints.insert(layer.id);
 	}
-	for &stint in &stints {
+	for stint in stints {
 		let inventory = inspect(&runner, binding, stint).await?;
 		if inventory.claim != Claim::Missing {
 			return returned(tx, layer, inventory.claim).await;
 		}
 		let event = events.iter().find(|e| e.id == stint);
-		let archive = Archive {
-			data: inventory.data,
-			marker: inventory.marker,
-			verified: inventory.verified,
-			versions: inventory.versions,
-		};
 		let Some(event) = event else {
-			if archive.data.is_some() || archive.marker.is_some() {
+			if inventory.data.is_some() || inventory.marker.is_some() {
 				return Err(Error::Conflict(
 					"Task Layer archive lacks a Stint record".into(),
 				));
 			}
 			continue;
 		};
+		let data_durable = match &inventory.data {
+			Some(part) => durable(store, layer, &committed, &mut checked, stint, part).await?,
+			None => true,
+		};
+		let marker_durable = match &inventory.marker {
+			Some(part) => durable(store, layer, &committed, &mut checked, stint, part).await?,
+			None => true,
+		};
+		if inventory.data.is_some() || inventory.marker.is_some() {
+			// A verified archive's digest is also written to its event before
+			// the Runner copy goes, so a retry no longer needs the inventory.
+			let unrecorded = inventory.verified && event.state != "saved" && event.digest.is_none();
+			if data_durable && marker_durable && !unrecorded {
+				held.push(stint);
+			} else {
+				imported = true;
+			}
+		}
 		if let Some(digest) = &event.digest {
 			remember(
 				tx,
@@ -328,22 +421,45 @@ pub(super) async fn reconcile(
 			)
 			.await?;
 		}
-		absorb(
-			store,
-			tx,
-			layer,
-			binding,
-			None,
-			event,
-			archive,
-			&mut captures,
-			&mut held,
-		)
-		.await?;
+		if let Some(data) = inventory.data {
+			let digest = if data_durable {
+				data.digest
+			} else {
+				copy_part(store, tx, layer, binding, None, stint, data, false).await?
+			};
+			copies.insert(digest.clone());
+			let (kind, versions) = if inventory.verified {
+				recovered.push((stint, digest.clone()));
+				("verified", inventory.versions)
+			} else {
+				("unverified_archive", None)
+			};
+			remember(
+				tx,
+				&mut captures,
+				record(event, kind, Some(digest), versions),
+			)
+			.await?;
+		}
+		if let Some(marker) = inventory.marker {
+			let digest = if marker_durable {
+				marker.digest
+			} else {
+				copy_part(store, tx, layer, binding, None, stint, marker, true).await?
+			};
+			copies.insert(digest.clone());
+			let kind = if inventory.verified {
+				"marker"
+			} else {
+				"unverified_marker"
+			};
+			remember(tx, &mut captures, record(event, kind, Some(digest), None)).await?;
+		}
 	}
-	let mut stored = Stored::default();
+	// A replaced Pod's archives stay in its folder; only the current Pod's
+	// are released after the Tenant copy commits (#1710).
 	for (stint, prior) in prior_pods(binding, events, &captures) {
-		if settled(store, &layer.tenant, &mut stored, stint, events, &captures).await? {
+		if settled(store, layer, &mut checked, stint, events, &captures).await? {
 			continue;
 		}
 		let Some(archive) = inspect_prior(&runner, binding, prior, stint).await? else {
@@ -357,18 +473,49 @@ pub(super) async fn reconcile(
 			}
 			continue;
 		};
-		absorb(
-			store,
-			tx,
-			layer,
-			binding,
-			Some(prior),
-			event,
-			archive,
-			&mut captures,
-			&mut held,
-		)
-		.await?;
+		for (part, marker) in [(archive.data, false), (archive.marker, true)] {
+			let Some(part) = part else {
+				continue;
+			};
+			let digest = if durable(store, layer, &committed, &mut checked, stint, &part).await? {
+				part.digest
+			} else {
+				imported = true;
+				copy_part(store, tx, layer, binding, Some(prior), stint, part, marker).await?
+			};
+			copies.insert(digest.clone());
+			let (kind, versions) = match (marker, archive.verified) {
+				(false, true) => {
+					recovered.push((stint, digest.clone()));
+					("verified", archive.versions)
+				}
+				(false, false) => ("unverified_archive", None),
+				(true, true) => ("marker", None),
+				(true, false) => ("unverified_marker", None),
+			};
+			remember(
+				tx,
+				&mut captures,
+				record(event, kind, Some(digest), versions),
+			)
+			.await?;
+		}
+	}
+	if imported {
+		// Commit the copies first. The next pass releases the Runner's archives.
+		for event in events.iter_mut() {
+			if event.state == "saved" || event.digest.is_some() {
+				continue;
+			}
+			if let Some((_, digest)) = recovered.iter().find(|(id, _)| *id == event.id) {
+				event.digest = Some(digest.clone());
+				LayerCheckpoint::objects()
+					.save_with_executor(&mut **tx, event)
+					.await
+					.map_err(DbError::from)?;
+			}
+		}
+		return Ok(());
 	}
 	// Check after importing every copy. An archive can also be present on
 	// another Stint under the same content address.
@@ -377,21 +524,23 @@ pub(super) async fn reconcile(
 		let Some(hash) = &capture.digest else {
 			continue;
 		};
-		if stored.has(store, &layer.tenant, hash).await? {
+		if checked.contains(hash) {
 			continue;
 		}
-		if held.copies.contains(hash) || capture.kind != "verified" {
+		if available(store, &layer.tenant, hash).await? {
+			checked.insert(hash.clone());
+		} else if copies.contains(hash) || capture.kind != "verified" {
 			return Err(Error::Conflict(
 				"Task Layer preservation unconfirmed".into(),
 			));
+		} else {
+			let mut loss = capture.clone();
+			loss.id = Uuid::new_v4();
+			loss.kind = "subsequent_loss".into();
+			loss.captured_at = Utc::now();
+			losses.push(loss);
 		}
-		let mut loss = capture.clone();
-		loss.id = Uuid::new_v4();
-		loss.kind = "subsequent_loss".into();
-		loss.captured_at = Utc::now();
-		losses.push(loss);
 	}
-	let recovered = held.recovered;
 	verify_versions(store, tx, layer, &captures).await?;
 	if !runner
 		.confirm_missing_layer(binding)
@@ -442,29 +591,15 @@ pub(super) async fn reconcile(
 		.save_with_executor(&mut **tx, layer)
 		.await
 		.map_err(DbError::from)?;
-	Ok(())
-}
-
-/// What preservation has copied into the Tenant's storage so far.
-#[derive(Default)]
-struct Held {
-	copies: HashSet<String>,
-	recovered: Vec<(Uuid, String)>,
-}
-
-/// Each digest's presence in the Tenant's storage, read once.
-#[derive(Default)]
-struct Stored(std::collections::HashMap<String, bool>);
-
-impl Stored {
-	async fn has(&mut self, store: &Store, tenant: &str, hash: &str) -> Result<bool> {
-		if let Some(&known) = self.0.get(hash) {
-			return Ok(known);
-		}
-		let present = available(store, tenant, hash).await?;
-		self.0.insert(hash.to_owned(), present);
-		Ok(present)
+	// Release the Runner copies last. A failure rolls the release back and
+	// the cleanup retry repeats it; the Tenant copies were committed earlier.
+	for stint in held {
+		runner
+			.release_checkpoint(binding, stint)
+			.await
+			.map_err(Error::from)?;
 	}
+	Ok(())
 }
 
 /// The Stints a replaced Pod recorded, with that Pod and the generation it
@@ -498,8 +633,8 @@ fn prior_pods(
 /// settled by a verified capture there.
 async fn settled(
 	store: &Store,
-	tenant: &str,
-	stored: &mut Stored,
+	layer: &TaskLayer,
+	checked: &mut HashSet<String>,
 	stint: Uuid,
 	events: &[LayerCheckpoint],
 	captures: &[LayerCapture],
@@ -512,48 +647,17 @@ async fn settled(
 			.find(|c| c.stint_id == stint && c.kind == "verified" && c.digest.is_some())
 			.and_then(|c| c.digest.as_deref()),
 	};
-	match digest {
-		Some(hash) => stored.has(store, tenant, hash).await,
-		None => Ok(false),
+	let Some(hash) = digest else {
+		return Ok(false);
+	};
+	if checked.contains(hash) {
+		return Ok(true);
 	}
-}
-
-/// Copy one Stint's Runner archive and its marker into the Tenant's storage.
-#[allow(clippy::too_many_arguments)]
-async fn absorb(
-	store: &Store,
-	tx: &mut Transaction,
-	layer: &TaskLayer,
-	binding: &TaskPlacement,
-	prior: Option<PriorPod>,
-	event: &LayerCheckpoint,
-	archive: Archive,
-	captures: &mut Vec<LayerCapture>,
-	held: &mut Held,
-) -> Result<()> {
-	let stint = event.id;
-	if let Some(data) = archive.data {
-		let digest = copy_part(store, tx, layer, binding, prior, stint, data, false).await?;
-		held.copies.insert(digest.clone());
-		let (kind, versions) = if archive.verified {
-			held.recovered.push((stint, digest.clone()));
-			("verified", archive.versions)
-		} else {
-			("unverified_archive", None)
-		};
-		remember(tx, captures, record(event, kind, Some(digest), versions)).await?;
+	if !available(store, &layer.tenant, hash).await? {
+		return Ok(false);
 	}
-	if let Some(marker) = archive.marker {
-		let digest = copy_part(store, tx, layer, binding, prior, stint, marker, true).await?;
-		held.copies.insert(digest.clone());
-		let kind = if archive.verified {
-			"marker"
-		} else {
-			"unverified_marker"
-		};
-		remember(tx, captures, record(event, kind, Some(digest), None)).await?;
-	}
-	Ok(())
+	checked.insert(hash.to_owned());
+	Ok(true)
 }
 
 async fn returned(tx: &mut Transaction, layer: &mut TaskLayer, claim: Claim) -> Result<()> {

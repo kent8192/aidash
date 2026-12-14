@@ -118,23 +118,70 @@ pub(crate) async fn queue_item_root(tx: &mut Transaction, task: Uuid) -> Result<
 
 /// Whether the Run's Task belongs to a Work Queue item's Task tree.
 pub(crate) async fn run_is_queue_item(executor: impl Executor, run: Uuid) -> Result<bool> {
+	let found: Vec<Present> = rows(executor, &item_run(run)).await?;
+	Ok(!found.is_empty())
+}
+
+/// A Participant may share a Thread with another Item, including when both
+/// use the same Agent. Keep the other Item's instructions out of its reads.
+pub(crate) async fn is_sibling_item_task(
+	executor: impl Executor,
+	run: Uuid,
+	task: Uuid,
+) -> Result<bool> {
 	let found: Vec<Present> = rows(
 		executor,
-		Query::select()
-			.expr_as(Expr::value(1_i64), Alias::new("present"))
-			.from_as(Alias::new("task_executions"), Alias::new("r"))
-			.join(
-				JoinType::InnerJoin,
-				TableRef::table_alias(Alias::new("tasks"), Alias::new("t")),
-				Condition::all()
-					.add(Expr::col(("t", "id")).equals(("r", "task_id")))
-					.add(Expr::col(("t", "tenant")).equals(("r", "tenant"))),
-			)
-			.and_where(Expr::col(("r", "id")).eq(Expr::value(run)))
-			.and_where(Expr::col(("t", "work_queue_item_task_id")).is_not_null()),
+		sibling_item_tasks(run).and_where(Expr::col(("candidate", "id")).eq(Expr::value(task))),
 	)
 	.await?;
 	Ok(!found.is_empty())
+}
+
+/// An ordinary Agent update can name its publisher without a Task completion.
+/// Correlate the stored message with its publisher in the delivery query so
+/// this check adds no round trip per message or creation event.
+pub(crate) fn sibling_item_publisher(run: Uuid) -> reinhardt::query::SelectStatement {
+	sibling_item_tasks(run)
+		.join(
+			JoinType::InnerJoin,
+			TableRef::table_alias(Alias::new("task_executions"), Alias::new("publisher")),
+			Condition::all()
+				.add(Expr::col(("publisher", "task_id")).equals(("candidate", "id")))
+				.add(Expr::col(("publisher", "tenant")).equals(("candidate", "tenant"))),
+		)
+		.and_where(Expr::col(("publisher", "id")).equals(("messages", "run_id")))
+		.and_where(Expr::col(("publisher", "tenant")).equals(("messages", "tenant")))
+		.to_owned()
+}
+
+fn sibling_item_tasks(run: Uuid) -> reinhardt::query::SelectStatement {
+	item_run(run)
+		.join(
+			JoinType::InnerJoin,
+			TableRef::table_alias(Alias::new("tasks"), Alias::new("candidate")),
+			Expr::col(("candidate", "tenant")).equals(("t", "tenant")),
+		)
+		.and_where(
+			Expr::col(("candidate", "work_queue_item_task_id"))
+				.ne(Expr::col(("t", "work_queue_item_task_id"))),
+		)
+		.to_owned()
+}
+
+fn item_run(run: Uuid) -> reinhardt::query::SelectStatement {
+	Query::select()
+		.expr_as(Expr::value(1_i64), Alias::new("present"))
+		.from_as(Alias::new("task_executions"), Alias::new("r"))
+		.join(
+			JoinType::InnerJoin,
+			TableRef::table_alias(Alias::new("tasks"), Alias::new("t")),
+			Condition::all()
+				.add(Expr::col(("t", "id")).equals(("r", "task_id")))
+				.add(Expr::col(("t", "tenant")).equals(("r", "tenant"))),
+		)
+		.and_where(Expr::col(("r", "id")).eq(Expr::value(run)))
+		.and_where(Expr::col(("t", "work_queue_item_task_id")).is_not_null())
+		.to_owned()
 }
 
 /// Record a Throttle on the Run's pending Inference Attempt. A Run has at most
@@ -207,8 +254,8 @@ fn in_trees(
 ///   among those recorded since `since` minus ten seconds and those whose
 ///   `Retry-After` has not ended.
 /// - `capacity_waiting` is true while any item Task has a row in
-///   `execution_task_capacity_waits` for a capacity reason. A return or
-///   placement backoff holds no new queue work (#1503 decisions 11 and 12).
+///   `execution_task_capacity_waits` for a capacity reason. A return, placement backoff or
+///   checkpoint retry holds no new queue work (#1503 decisions 11 and 12).
 /// - `scheduling_delayed` is true for an item Run in `READY`, `THINKING` or
 ///   `TOOL_CALL`, not paused, no live lease, last written over 10 s ago, and
 ///   without a recovery retry still ahead. Waiting Runs are not counted: their
@@ -283,7 +330,7 @@ pub(crate) async fn queue_signals(
 				.add(Expr::col(("t", "tenant")).equals(("a", "tenant"))),
 		)
 		.and_where(Expr::col(("a", "tenant")).eq(Expr::value(tenant.to_owned())))
-		.and_where(Expr::col(("a", "kind")).is_not_in(["returned", "backoff"]))
+		.and_where(Expr::col(("a", "kind")).is_not_in(super::task_pods::waits::NON_PRESSURE_WAITS))
 		.and_where(
 			Expr::col(("t", "work_queue_item_task_id"))
 				.is_in(item_task_ids.iter().copied().map(Expr::value)),

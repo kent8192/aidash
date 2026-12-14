@@ -1,6 +1,5 @@
-//! Where a Scratch Space read goes when it is not the Run's own Task Layer
-//! (#1384 decisions 2 to 4): the Space Base for a Run that has written nothing,
-//! or the Task Layer of a Task the Run names and may read.
+//! Scratch Space reads from the Space Base, a live Task Layer, or its saved
+//! tree after release (#1384 decisions 2 to 4 and 6).
 use super::*;
 use aidash_application::{
 	capabilities::pod::version::{StoredFile, StoredTree},
@@ -33,11 +32,21 @@ pub(crate) async fn scratch_source(
 	let space =
 		crate::apps::execution::repositories::operations::pods::run_space(store, access, run)
 			.await?;
-	let tenant = access.identity.tenant.clone();
-	let Some(named) = named else {
-		if holds_layer(&mut **access.tx, space, run.task_id).await? {
+	let other = match named {
+		Some(name) => {
+			let target = resolve(access, space, run, name).await?;
+			(target != run.task_id).then_some((target, name))
+		}
+		None => None,
+	};
+	let Some((target, named)) = other else {
+		if let Some(layer) = task_layer(&mut **access.tx, space, run.task_id).await? {
+			if layer.released_at.is_some() || layer.discarded_at.is_some() {
+				return saved_layer(store, access, &layer).await;
+			}
 			return Ok(ScratchSource::Own);
 		}
+		let tenant = access.identity.tenant.clone();
 		let version = current_base(&mut **access.tx, space).await?;
 		let unfolded = unfolded(access, space, run).await?;
 		let read = json!({
@@ -55,10 +64,6 @@ pub(crate) async fn scratch_source(
 			unfolded,
 		});
 	};
-	let target = resolve(access, space, run, named).await?;
-	if target == run.task_id {
-		return Ok(ScratchSource::Own);
-	}
 	let thread = task_thread(&mut **access.tx, target)
 		.await?
 		.ok_or_else(|| missing(named))?;
@@ -85,19 +90,23 @@ pub(crate) async fn scratch_source(
 			unfolded: Vec::new(),
 		});
 	}
-	let Some(layer) = TaskLayer::objects()
-		.filter(TaskLayer::field_scratch_space_id().eq(space))
-		.filter(TaskLayer::field_task_id().eq(target))
-		.all_with_executor(&mut **access.tx)
-		.await
-		.map_err(|e| crate::Error::from(DbError::from(e)))?
-		.pop()
-	else {
+	let Some(layer) = task_layer(&mut **access.tx, space, target).await? else {
 		return Err(Error::NotFound(format!(
 			"Task {target} has no Task Layer in this Scratch Space; it has written nothing here."
 		))
 		.into());
 	};
+	saved_layer(store, access, &layer).await
+}
+
+async fn saved_layer(
+	store: &Store,
+	access: &mut crate::authorization::access::Access,
+	layer: &TaskLayer,
+) -> aidash_application::Result<ScratchSource> {
+	let tenant = &access.identity.tenant;
+	let target = layer.task_id;
+	let space = layer.scratch_space_id;
 	// A person discarded a Layer that could not be saved: no copy exists. A
 	// discarded missing volume still reads what preservation kept (#1710).
 	if let (None, Some(at), Some(by)) = (
@@ -110,9 +119,9 @@ pub(crate) async fn scratch_source(
 	// A stopped or released Layer is read from its last saved tree; one that
 	// never saved anything shows what it started from.
 	let tx = access.tx.native_mut();
-	let notice = inspection::reason(&layer);
+	let notice = inspection::reason(layer);
 	let version = if let Some(reason) = notice {
-		inspection::readable(store, &mut **tx, &layer)
+		inspection::readable(store, &mut **tx, layer)
 			.await?
 			.ok_or_else(|| {
 				Error::NotFound(format!(
@@ -120,14 +129,14 @@ pub(crate) async fn scratch_source(
 				))
 			})?
 	} else {
-		match fold::recovered_version(store, tx, &tenant, space, &layer).await? {
+		match fold::recovered_version(store, tx, tenant, space, layer).await? {
 			Some(version) => version,
 			None => stint::version(tx, layer.base_version_id).await?,
 		}
 	};
-	let files = stored_files(store, &mut **access.tx, &tenant, &version).await?;
+	let files = stored_files(store, &mut **access.tx, tenant, &version).await?;
 	Ok(ScratchSource::Elsewhere {
-		context: Box::new(stored(store, &tenant, space, files).await?),
+		context: Box::new(stored(store, tenant, space, files).await?),
 		read: json!({
 			"source": "task_layer",
 			"task": target,
@@ -149,15 +158,19 @@ fn missing(named: &str) -> Error {
 	Error::NotFound(format!("Task {named} is unavailable."))
 }
 
-async fn holds_layer(tx: &mut dyn TransactionExecutor, space: Uuid, task: Uuid) -> Result<bool> {
-	Ok(!TaskLayer::objects()
+async fn task_layer(
+	tx: &mut dyn TransactionExecutor,
+	space: Uuid,
+	task: Uuid,
+) -> Result<Option<TaskLayer>> {
+	Ok(TaskLayer::objects()
 		.filter(TaskLayer::field_scratch_space_id().eq(space))
 		.filter(TaskLayer::field_task_id().eq(task))
 		.limit(1)
 		.all_with_executor(tx)
 		.await
 		.map_err(DbError::from)?
-		.is_empty())
+		.pop())
 }
 
 async fn current_base(
@@ -333,10 +346,46 @@ async fn stored_files(
 		version.manifest_bytes as u64,
 	)
 	.await?;
+	let keys: Vec<String> = files
+		.values()
+		.map(ToString::to_string)
+		.collect::<std::collections::BTreeSet<String>>()
+		.into_iter()
+		.collect();
+	let sizes = blob_sizes(tx, tenant, &keys).await?;
+	Ok(files
+		.into_iter()
+		.filter_map(|(path, digest): (String, Digest)| {
+			let size = *sizes.get(&digest.to_string())?;
+			Some((
+				path,
+				StoredFile {
+					digest,
+					size: size as u64,
+				},
+			))
+		})
+		.collect())
+}
+
+/// Snapshot metadata for one regular file inside a persisted [`TaskLayer`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TaskLayerFileLookup {
+	Found {
+		version: String,
+		sha256: String,
+		size: u64,
+	},
+	Missing,
+	Unavailable,
+}
+
+async fn blob_sizes(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	keys: &[String],
+) -> Result<BTreeMap<String, i64>> {
 	let mut sizes: BTreeMap<String, i64> = BTreeMap::new();
-	let keys: std::collections::BTreeSet<String> =
-		files.values().map(ToString::to_string).collect();
-	let keys: Vec<String> = keys.into_iter().collect();
 	for batch in keys.chunks(512) {
 		let rows = crate::database::native::query(
 			&Query::select()
@@ -352,19 +401,106 @@ async fn stored_files(
 			sizes.insert(row.try_get("digest")?, row.try_get("size")?);
 		}
 	}
-	Ok(files
-		.into_iter()
-		.filter_map(|(path, digest): (String, Digest)| {
-			let size = *sizes.get(&digest.to_string())?;
-			Some((
-				path,
-				StoredFile {
-					digest,
-					size: size as u64,
-				},
-			))
-		})
-		.collect())
+	Ok(sizes)
+}
+
+async fn found_digest_stat(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	version_id: Uuid,
+	digest: Digest,
+) -> Result<TaskLayerFileLookup> {
+	let sha256 = digest.to_string();
+	let sizes = blob_sizes(tx, tenant, std::slice::from_ref(&sha256)).await?;
+	let Some(&size) = sizes.get(&sha256) else {
+		return Ok(TaskLayerFileLookup::Unavailable);
+	};
+	let Ok(size) = u64::try_from(size) else {
+		return Ok(TaskLayerFileLookup::Unavailable);
+	};
+	Ok(TaskLayerFileLookup::Found {
+		version: format!("{version_id}:{sha256}"),
+		sha256,
+		size,
+	})
+}
+
+async fn load_version_files(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	version_id: Uuid,
+) -> Result<Option<super::fold::Files>> {
+	let version = match super::stint::version(tx, version_id).await {
+		Ok(v) => v,
+		Err(Error::NotFound(_)) => return Ok(None),
+		Err(error) => return Err(error),
+	};
+	match super::fold::load_base(
+		store,
+		tenant,
+		&version.digest,
+		version.manifest_bytes as u64,
+	)
+	.await
+	{
+		Ok(files) => Ok(Some(files)),
+		Err(Error::NotFound(_)) => Ok(None),
+		Err(error) => Err(error),
+	}
+}
+
+/// Inspect one regular file inside a persisted [`TaskLayer`] without mutating state.
+pub(crate) async fn task_layer_file_stat(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	layer: &TaskLayer,
+	path: &str,
+) -> Result<TaskLayerFileLookup> {
+	if layer.discarded_at.is_some() || (layer.unsaved_at.is_some() && layer.released_at.is_none()) {
+		return Ok(TaskLayerFileLookup::Unavailable);
+	}
+	if let Some(version_id) = layer.result_version_id.or(layer.retained_version_id) {
+		let Some(files) = load_version_files(store, tx, tenant, version_id).await? else {
+			return Ok(TaskLayerFileLookup::Unavailable);
+		};
+		let Some(&digest) = files.get(path) else {
+			return Ok(TaskLayerFileLookup::Missing);
+		};
+		return found_digest_stat(tx, tenant, version_id, digest).await;
+	}
+	if layer.released_at.is_some()
+		|| (layer.last_stint_id.is_none()
+			&& (layer.patch_version_id.is_some() || layer.inherited_version_id.is_some()))
+	{
+		let Some(ancestor) = load_version_files(store, tx, tenant, layer.base_version_id).await?
+		else {
+			return Ok(TaskLayerFileLookup::Unavailable);
+		};
+		let (work, special) =
+			match super::fold::recovered_work(store, tx, tenant, layer, &ancestor).await {
+				Ok(recovered) => recovered,
+				Err(Error::NotFound(_)) => return Ok(TaskLayerFileLookup::Unavailable),
+				Err(error) => return Err(error),
+			};
+		if special.contains(path) {
+			return Ok(TaskLayerFileLookup::Missing);
+		}
+		let Some(&digest) = work.get(path) else {
+			return Ok(TaskLayerFileLookup::Missing);
+		};
+		let version_id = layer.patch_version_id.unwrap_or(layer.base_version_id);
+		return found_digest_stat(tx, tenant, version_id, digest).await;
+	}
+	if layer.last_stint_id.is_none()
+		&& layer.patch_version_id.is_none()
+		&& layer.inherited_version_id.is_none()
+		&& layer.released_at.is_none()
+	{
+		return Ok(TaskLayerFileLookup::Missing);
+	}
+	Ok(TaskLayerFileLookup::Unavailable)
 }
 
 async fn stored(

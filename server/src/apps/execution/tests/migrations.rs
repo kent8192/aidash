@@ -218,6 +218,9 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0136_webhook_secret_version"),
 	("workspaces", "0137_merge_webhook_secrets_and_findings"),
 	("workspaces", "0138_webhook_secret_deletions"),
+	("workspaces", "0139_durable_event_intake"),
+	("workspaces", "0140_durable_event_intake_checks"),
+	("workspaces", "0141_tenant_references"),
 	("workspaces", "0074_task_outcome"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
@@ -303,8 +306,9 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0293_egress_attachment_deadline"),
 	("execution", "0294_task_layer_captures"),
 	("execution", "0295_task_layer_captures_state"),
-	("execution", "0296_task_layer_preservation_blocked"),
-	("execution", "0297_task_layer_preservation_blocked_state"),
+	("execution", "0296_tenant_references"),
+	("execution", "0297_task_layer_storage"),
+	("execution", "0298_task_layer_preservation_blocked"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -444,6 +448,9 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0136_webhook_secret_version"),
 	("workspaces", "0137_merge_webhook_secrets_and_findings"),
 	("workspaces", "0138_webhook_secret_deletions"),
+	("workspaces", "0139_durable_event_intake"),
+	("workspaces", "0140_durable_event_intake_checks"),
+	("workspaces", "0141_tenant_references"),
 	("workspaces", "0074_task_outcome"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
@@ -529,8 +536,9 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0293_egress_attachment_deadline"),
 	("execution", "0294_task_layer_captures"),
 	("execution", "0295_task_layer_captures_state"),
-	("execution", "0296_task_layer_preservation_blocked"),
-	("execution", "0297_task_layer_preservation_blocked_state"),
+	("execution", "0296_tenant_references"),
+	("execution", "0297_task_layer_storage"),
+	("execution", "0298_task_layer_preservation_blocked"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -631,6 +639,9 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0136_webhook_secret_version"),
 	("workspaces", "0137_merge_webhook_secrets_and_findings"),
 	("workspaces", "0138_webhook_secret_deletions"),
+	("workspaces", "0139_durable_event_intake"),
+	("workspaces", "0140_durable_event_intake_checks"),
+	("workspaces", "0141_tenant_references"),
 	("workspaces", "0074_task_outcome"),
 	("workspaces", "0069_task_goals"),
 	("workspaces", "0070_completion_messages"),
@@ -698,6 +709,9 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0136_webhook_secret_version"),
 	("workspaces", "0137_merge_webhook_secrets_and_findings"),
 	("workspaces", "0138_webhook_secret_deletions"),
+	("workspaces", "0139_durable_event_intake"),
+	("workspaces", "0140_durable_event_intake_checks"),
+	("workspaces", "0141_tenant_references"),
 	("workspaces", "0074_task_outcome"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
@@ -752,8 +766,9 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0293_egress_attachment_deadline"),
 	("execution", "0294_task_layer_captures"),
 	("execution", "0295_task_layer_captures_state"),
-	("execution", "0296_task_layer_preservation_blocked"),
-	("execution", "0297_task_layer_preservation_blocked_state"),
+	("execution", "0296_tenant_references"),
+	("execution", "0297_task_layer_storage"),
+	("execution", "0298_task_layer_preservation_blocked"),
 ];
 
 /// Reversing the whole graph grows with the history; the bound only catches a
@@ -810,6 +825,13 @@ async fn reverse_task_executions(
 	{
 		renamed.push(source.get_migration(app, name).await.unwrap());
 	}
+	// Reverse the replacement before dropping execution's original lock function.
+	renamed.push(
+		source
+			.get_migration("registry", "0125_playbook_definition_lock")
+			.await
+			.unwrap(),
+	);
 	executor.rollback_migrations(&renamed).await.unwrap();
 }
 
@@ -922,17 +944,14 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
-	assert_eq!(head("registry"), ["0123_playbook_draft_tool"]);
+	assert_eq!(head("registry"), ["0126_queue_wave_read"]);
 	assert_eq!(head("identity"), ["0180_cell_generation"]);
-	assert_eq!(
-		head("execution"),
-		["0297_task_layer_preservation_blocked_state"]
-	);
+	assert_eq!(head("execution"), ["0298_task_layer_preservation_blocked"]);
 	assert_eq!(
 		head("knowledge"),
 		["0073_merge_topology_and_memory_learning"]
 	);
-	assert_eq!(head("workspaces"), ["0138_webhook_secret_deletions"]);
+	assert_eq!(head("workspaces"), ["0141_tenant_references"]);
 	// Assert: retain the physical graph, model snapshots, and all supported tables.
 	assert!(
 		migrations
@@ -944,7 +963,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		173
+		172
 	);
 	let tables = migrations
 		.iter()
@@ -2186,14 +2205,14 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0298_policy_probe")
+		.get_migration("execution", "0299_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
 		vec![(
 			"execution".to_owned(),
-			"0297_task_layer_preservation_blocked_state".to_owned()
+			"0298_task_layer_preservation_blocked".to_owned()
 		)]
 	);
 	assert!(generated.operations.is_empty());
@@ -2312,6 +2331,9 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("workspaces", "0136_webhook_secret_version"),
 			("workspaces", "0137_merge_webhook_secrets_and_findings"),
 			("workspaces", "0138_webhook_secret_deletions"),
+			("workspaces", "0139_durable_event_intake"),
+			("workspaces", "0140_durable_event_intake_checks"),
+			("workspaces", "0141_tenant_references"),
 			("workspaces", "0074_task_outcome"),
 			("execution", "0148_threads"),
 			("execution", "0149_threads_state"),
@@ -2397,8 +2419,9 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0293_egress_attachment_deadline"),
 			("execution", "0294_task_layer_captures"),
 			("execution", "0295_task_layer_captures_state"),
-			("execution", "0296_task_layer_preservation_blocked"),
-			("execution", "0297_task_layer_preservation_blocked_state"),
+			("execution", "0296_tenant_references"),
+			("execution", "0297_task_layer_storage"),
+			("execution", "0298_task_layer_preservation_blocked"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -2623,10 +2646,7 @@ async fn nonempty_generation_reads_sql_assets_and_replays_only_logical_state(
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
-		vec![(
-			"workspaces".to_owned(),
-			"0138_webhook_secret_deletions".to_owned()
-		)]
+		vec![("workspaces".to_owned(), "0141_tenant_references".to_owned())]
 	);
 	assert_eq!(generated.operations.len(), 1);
 	let reinhardt::db::migrations::Operation::AlterColumn {
@@ -2997,7 +3017,7 @@ async fn preserved_baseline_does_not_generate_table_recreation(
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		173
+		172
 	);
 }
 
@@ -4376,6 +4396,9 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("workspaces", "0136_webhook_secret_version"),
 			("workspaces", "0137_merge_webhook_secrets_and_findings"),
 			("workspaces", "0138_webhook_secret_deletions"),
+			("workspaces", "0139_durable_event_intake"),
+			("workspaces", "0140_durable_event_intake_checks"),
+			("workspaces", "0141_tenant_references"),
 			("workspaces", "0074_task_outcome"),
 			("execution", "0148_threads"),
 			("execution", "0149_threads_state"),
@@ -4461,8 +4484,9 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0293_egress_attachment_deadline"),
 			("execution", "0294_task_layer_captures"),
 			("execution", "0295_task_layer_captures_state"),
-			("execution", "0296_task_layer_preservation_blocked"),
-			("execution", "0297_task_layer_preservation_blocked_state"),
+			("execution", "0296_tenant_references"),
+			("execution", "0297_task_layer_storage"),
+			("execution", "0298_task_layer_preservation_blocked"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -7223,6 +7247,9 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0136_webhook_secret_version"),
 	("workspaces", "0137_merge_webhook_secrets_and_findings"),
 	("workspaces", "0138_webhook_secret_deletions"),
+	("workspaces", "0139_durable_event_intake"),
+	("workspaces", "0140_durable_event_intake_checks"),
+	("workspaces", "0141_tenant_references"),
 	("workspaces", "0074_task_outcome"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
@@ -7310,6 +7337,9 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0121_playbook_tools"),
 	("registry", "0122_model_image_cap"),
 	("registry", "0123_playbook_draft_tool"),
+	("registry", "0124_event_emit_tools"),
+	("registry", "0125_playbook_definition_lock"),
+	("registry", "0126_queue_wave_read"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
 	("execution", "0204_drive_copy_contract"),
@@ -7363,8 +7393,9 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0293_egress_attachment_deadline"),
 	("execution", "0294_task_layer_captures"),
 	("execution", "0295_task_layer_captures_state"),
-	("execution", "0296_task_layer_preservation_blocked"),
-	("execution", "0297_task_layer_preservation_blocked_state"),
+	("execution", "0296_tenant_references"),
+	("execution", "0297_task_layer_storage"),
+	("execution", "0298_task_layer_preservation_blocked"),
 ];
 
 struct SourceLifetimeMigration {
@@ -8015,8 +8046,9 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0293_egress_attachment_deadline"),
 			("execution", "0294_task_layer_captures"),
 			("execution", "0295_task_layer_captures_state"),
-			("execution", "0296_task_layer_preservation_blocked"),
-			("execution", "0297_task_layer_preservation_blocked_state"),
+			("execution", "0296_tenant_references"),
+			("execution", "0297_task_layer_storage"),
+			("execution", "0298_task_layer_preservation_blocked"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8079,6 +8111,9 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("workspaces", "0136_webhook_secret_version"),
 			("workspaces", "0137_merge_webhook_secrets_and_findings"),
 			("workspaces", "0138_webhook_secret_deletions"),
+			("workspaces", "0139_durable_event_intake"),
+			("workspaces", "0140_durable_event_intake_checks"),
+			("workspaces", "0141_tenant_references"),
 			("workspaces", "0074_task_outcome"),
 		])
 		.await;
@@ -8240,8 +8275,9 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0293_egress_attachment_deadline"),
 			("execution", "0294_task_layer_captures"),
 			("execution", "0295_task_layer_captures_state"),
-			("execution", "0296_task_layer_preservation_blocked"),
-			("execution", "0297_task_layer_preservation_blocked_state"),
+			("execution", "0296_tenant_references"),
+			("execution", "0297_task_layer_storage"),
+			("execution", "0298_task_layer_preservation_blocked"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8304,6 +8340,9 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("workspaces", "0136_webhook_secret_version"),
 			("workspaces", "0137_merge_webhook_secrets_and_findings"),
 			("workspaces", "0138_webhook_secret_deletions"),
+			("workspaces", "0139_durable_event_intake"),
+			("workspaces", "0140_durable_event_intake_checks"),
+			("workspaces", "0141_tenant_references"),
 			("workspaces", "0074_task_outcome"),
 		])
 		.await;
@@ -8473,8 +8512,9 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0293_egress_attachment_deadline"),
 			("execution", "0294_task_layer_captures"),
 			("execution", "0295_task_layer_captures_state"),
-			("execution", "0296_task_layer_preservation_blocked"),
-			("execution", "0297_task_layer_preservation_blocked_state"),
+			("execution", "0296_tenant_references"),
+			("execution", "0297_task_layer_storage"),
+			("execution", "0298_task_layer_preservation_blocked"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8537,6 +8577,9 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("workspaces", "0136_webhook_secret_version"),
 			("workspaces", "0137_merge_webhook_secrets_and_findings"),
 			("workspaces", "0138_webhook_secret_deletions"),
+			("workspaces", "0139_durable_event_intake"),
+			("workspaces", "0140_durable_event_intake_checks"),
+			("workspaces", "0141_tenant_references"),
 			("workspaces", "0074_task_outcome"),
 		])
 		.await;
@@ -8712,6 +8755,9 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("workspaces", "0136_webhook_secret_version"),
 			("workspaces", "0137_merge_webhook_secrets_and_findings"),
 			("workspaces", "0138_webhook_secret_deletions"),
+			("workspaces", "0139_durable_event_intake"),
+			("workspaces", "0140_durable_event_intake_checks"),
+			("workspaces", "0141_tenant_references"),
 			("workspaces", "0074_task_outcome"),
 		])
 		.await;
@@ -9156,8 +9202,9 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
 			("execution", "0293_egress_attachment_deadline"),
 			("execution", "0294_task_layer_captures"),
 			("execution", "0295_task_layer_captures_state"),
-			("execution", "0296_task_layer_preservation_blocked"),
-			("execution", "0297_task_layer_preservation_blocked_state"),
+			("execution", "0296_tenant_references"),
+			("execution", "0297_task_layer_storage"),
+			("execution", "0298_task_layer_preservation_blocked"),
 		])
 		.await;
 	let surviving: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM channel_attachments ORDER BY id")
@@ -9304,8 +9351,9 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0293_egress_attachment_deadline"),
 			("execution", "0294_task_layer_captures"),
 			("execution", "0295_task_layer_captures_state"),
-			("execution", "0296_task_layer_preservation_blocked"),
-			("execution", "0297_task_layer_preservation_blocked_state"),
+			("execution", "0296_tenant_references"),
+			("execution", "0297_task_layer_storage"),
+			("execution", "0298_task_layer_preservation_blocked"),
 		])
 		.await;
 	let tenant = "area-sleep";
@@ -9434,8 +9482,9 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0293_egress_attachment_deadline"),
 			("execution", "0294_task_layer_captures"),
 			("execution", "0295_task_layer_captures_state"),
-			("execution", "0296_task_layer_preservation_blocked"),
-			("execution", "0297_task_layer_preservation_blocked_state"),
+			("execution", "0296_tenant_references"),
+			("execution", "0297_task_layer_storage"),
+			("execution", "0298_task_layer_preservation_blocked"),
 		])
 		.await;
 	let asleep: Vec<bool> =
@@ -9564,8 +9613,9 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0293_egress_attachment_deadline"),
 			("execution", "0294_task_layer_captures"),
 			("execution", "0295_task_layer_captures_state"),
-			("execution", "0296_task_layer_preservation_blocked"),
-			("execution", "0297_task_layer_preservation_blocked_state"),
+			("execution", "0296_tenant_references"),
+			("execution", "0297_task_layer_storage"),
+			("execution", "0298_task_layer_preservation_blocked"),
 		])
 		.await;
 	fixture.tenant_root("area-merge").await;
@@ -9806,8 +9856,9 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0293_egress_attachment_deadline"),
 			("execution", "0294_task_layer_captures"),
 			("execution", "0295_task_layer_captures_state"),
-			("execution", "0296_task_layer_preservation_blocked"),
-			("execution", "0297_task_layer_preservation_blocked_state"),
+			("execution", "0296_tenant_references"),
+			("execution", "0297_task_layer_storage"),
+			("execution", "0298_task_layer_preservation_blocked"),
 		])
 		.await;
 
@@ -9963,8 +10014,9 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0293_egress_attachment_deadline"),
 			("execution", "0294_task_layer_captures"),
 			("execution", "0295_task_layer_captures_state"),
-			("execution", "0296_task_layer_preservation_blocked"),
-			("execution", "0297_task_layer_preservation_blocked_state"),
+			("execution", "0296_tenant_references"),
+			("execution", "0297_task_layer_storage"),
+			("execution", "0298_task_layer_preservation_blocked"),
 		])
 		.await;
 	fixture.tenant_root("thread-policy").await;
@@ -10658,8 +10710,9 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0293_egress_attachment_deadline"),
 			("execution", "0294_task_layer_captures"),
 			("execution", "0295_task_layer_captures_state"),
-			("execution", "0296_task_layer_preservation_blocked"),
-			("execution", "0297_task_layer_preservation_blocked_state"),
+			("execution", "0296_tenant_references"),
+			("execution", "0297_task_layer_storage"),
+			("execution", "0298_task_layer_preservation_blocked"),
 		])
 		.await;
 	let tenant = "call-owner";
@@ -11190,6 +11243,8 @@ async fn unreadable_topologies_are_dropped(#[future] fresh_database: MigrationFi
 			("workspaces", "0136_webhook_secret_version"),
 			("workspaces", "0137_merge_webhook_secrets_and_findings"),
 			("workspaces", "0138_webhook_secret_deletions"),
+			("workspaces", "0139_durable_event_intake"),
+			("workspaces", "0140_durable_event_intake_checks"),
 		])
 		.await;
 	let tenant = "old-topology";
@@ -11265,10 +11320,15 @@ async fn saved_topologies_become_one_task_playbooks(#[future] fresh_database: Mi
 			("registry", "0120_playbooks_state"),
 			("registry", "0121_playbook_tools"),
 			("registry", "0123_playbook_draft_tool"),
+			("registry", "0124_event_emit_tools"),
+			("registry", "0125_playbook_definition_lock"),
+			("registry", "0126_queue_wave_read"),
 			("workspaces", "0097_playbooks"),
 			("workspaces", "0098_duty_playbook_halt"),
 			("workspaces", "0137_merge_webhook_secrets_and_findings"),
 			("workspaces", "0138_webhook_secret_deletions"),
+			("workspaces", "0139_durable_event_intake"),
+			("workspaces", "0140_durable_event_intake_checks"),
 		])
 		.await;
 	let tenant = "playbook-migration";
@@ -11278,10 +11338,17 @@ async fn saved_topologies_become_one_task_playbooks(#[future] fresh_database: Mi
 	let pool = fixture.connection.clone().into_postgres().unwrap();
 	let books = json!({
 		"participants": [
-			{"id": "writer", "agent": "research@1.0.0", "why": "Write one Skill per book."}
+			{"id": "intake", "agent": "research@1.0.0", "why": "Send each book for writing."},
+			{"id": "writer", "agent": "research@1.0.0", "why": "Write one Skill per book."},
+			{"id": "collector", "agent": "research@1.0.0", "why": "Collect the finished Skills."}
 		],
-		"threads": [],
-		"entry_points": ["writer"], "exit_points": ["writer"],
+		"threads": [
+			{"id":"submit","participants":["intake","writer"],"writers":["intake","writer"],
+			 "ask":[],"pass":[["intake","writer"]],"why":"Send each book to the queue."},
+			{"id":"deliver","participants":["writer","collector"],"writers":["writer","collector"],
+			 "ask":[],"pass":[["writer","collector"]],"why":"Deliver each finished Skill."}
+		],
+		"entry_points": ["intake"], "exit_points": ["collector"],
 		"why_entry_exit": "The writer takes a book and returns its Skill.",
 		"load_balancing": [{
 			"queue": "books", "members": ["writer"], "source": {"items": ["one.pdf"]},
@@ -11496,6 +11563,8 @@ async fn playbook_tool_rollback_checks_registered_operations_as_a_scoped_role(
 	for (operation, name) in [
 		("playbook_search", "0121_playbook_tools"),
 		("playbook_draft", "0123_playbook_draft_tool"),
+		("event_emit", "0124_event_emit_tools"),
+		("queue_wave_read", "0126_queue_wave_read"),
 	] {
 		let entry = entries
 			.iter()
@@ -11534,4 +11603,643 @@ async fn playbook_tool_rollback_checks_registered_operations_as_a_scoped_role(
 		assert!(error.to_string().contains(name), "{error}");
 		tx.rollback().await.unwrap();
 	}
+}
+
+/// Adaptive Task Layer storage (#1578, ADR 0210) adds the seven nullable
+/// fields and query indexes on `execution_task_layers`, keeps pre-upgrade rows
+/// intact with `NULL` values for the new columns, matches the registered
+/// `TaskLayer` ORM model state, and reverses cleanly.
+#[rstest]
+#[tokio::test]
+async fn task_layer_storage_migration_preserves_rows_and_roundtrips_columns_and_indexes(
+	#[future] fresh_database: MigrationFixture,
+) {
+	const TABLE: &str = "execution_task_layers";
+	use reinhardt::db::migrations::ProjectState;
+
+	// Arrange: migrate just before 0297_task_layer_storage and seed an
+	// existing TaskLayer row without the new columns.
+	let fixture = fresh_database.await;
+	fixture
+		.migrate_excluding(&[("execution", "0297_task_layer_storage")])
+		.await;
+	let tenant = "layer-storage";
+	fixture.tenant_root(tenant).await;
+	let space = fixture.scratch_space(tenant).await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let base_id = Uuid::new_v4();
+	let legacy_layer_id = Uuid::new_v4();
+	let legacy_task_id = Uuid::new_v4();
+	let legacy_storage_bytes = 21_474_836_480_i64;
+	{
+		let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+			.await
+			.unwrap();
+		let base = Query::insert()
+			.into_table(Alias::new("execution_space_base_versions"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"scratch_space_id",
+					"digest",
+					"manifest_bytes",
+					"is_current",
+					"created_at",
+				]
+				.map(Alias::new),
+			)
+			.values_panic::<_, reinhardt::query::Value>([
+				base_id.into(),
+				tenant.into(),
+				space.into(),
+				format!("sha256:{}", "ab".repeat(32)).into(),
+				0_i64.into(),
+				true.into(),
+				chrono::Utc::now().into(),
+			])
+			.to_string(PostgresQueryBuilder);
+		let layer = Query::insert()
+			.into_table(Alias::new("execution_task_layers"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"scratch_space_id",
+					"task_id",
+					"task_generation",
+					"base_version_id",
+					"storage_bytes",
+					"last_active_at",
+				]
+				.map(Alias::new),
+			)
+			.values_panic::<_, reinhardt::query::Value>([
+				legacy_layer_id.into(),
+				tenant.into(),
+				space.into(),
+				legacy_task_id.into(),
+				1_i64.into(),
+				base_id.into(),
+				legacy_storage_bytes.into(),
+				chrono::Utc::now().into(),
+			])
+			.to_string(PostgresQueryBuilder);
+		for statement in [base, layer] {
+			sqlx::query(&statement).execute(&mut *tx).await.unwrap();
+		}
+		tx.commit().await.unwrap();
+	}
+
+	// Act: upgrade to head (applying 0297_task_layer_storage).
+	fixture.migrate().await;
+
+	// Assert: the migration-built logical state matches the registered TaskLayer
+	// ORM model schema, and query indexes exist for history_key and storage_pool.
+	let source = FilesystemSource::new(fixture.directory.path().join("migrations"));
+	let all_migrations = source.all_migrations().await.unwrap();
+	let logical = build_state_from_files(&source).await.unwrap();
+	let registered = ProjectState::from_global_registry();
+	let columns = |model: &reinhardt::db::migrations::ModelState| {
+		model
+			.fields
+			.iter()
+			.map(|(name, field)| {
+				(
+					name.clone(),
+					reinhardt::db::migrations::ColumnDefinition::from_field_state(name, field),
+				)
+			})
+			.collect::<BTreeMap<_, _>>()
+	};
+	assert_eq!(
+		columns(logical.find_model_by_table(TABLE).unwrap()),
+		columns(registered.find_model_by_table(TABLE).unwrap()),
+		"generated logical migration state must match the registered TaskLayer schema"
+	);
+	let index_query = Query::select()
+		.column("indexdef")
+		.from(("pg_catalog", "pg_indexes"))
+		.and_where(Expr::col("schemaname").eq("public"))
+		.and_where(Expr::col("tablename").eq(TABLE))
+		.to_string(PostgresQueryBuilder);
+	let indexes: Vec<String> = sqlx::query_scalar(&index_query)
+		.fetch_all(&pool)
+		.await
+		.unwrap();
+	assert!(
+		indexes
+			.iter()
+			.any(|def| def.contains("(history_key)") && !def.starts_with("CREATE UNIQUE")),
+		"expected non-unique query index on history_key: {indexes:?}"
+	);
+	assert!(
+		indexes
+			.iter()
+			.any(|def| def.contains("(storage_pool)") && !def.starts_with("CREATE UNIQUE")),
+		"expected non-unique query index on storage_pool: {indexes:?}"
+	);
+
+	let expected = [
+		"history_key",
+		"pending_bytes",
+		"restore_bytes",
+		"storage_ceiling_bytes",
+		"storage_history",
+		"storage_pool",
+		"storage_state",
+	];
+	// The old allocation must survive with all seven adaptive fields unset.
+	{
+		let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+			.await
+			.unwrap();
+		let mut legacy = Query::select();
+		legacy
+			.column("storage_bytes")
+			.from(TABLE)
+			.and_where(Expr::col("id").eq(Expr::value(legacy_layer_id)));
+		for field in expected {
+			legacy.and_where(Expr::col(field).is_null());
+		}
+		let kept: i64 = sqlx::query_scalar(&legacy.to_string(PostgresQueryBuilder))
+			.fetch_one(&mut *tx)
+			.await
+			.unwrap();
+		assert_eq!(kept, legacy_storage_bytes);
+		tx.rollback().await.unwrap();
+	}
+	// Act: roll back 0297_task_layer_storage and verify the new columns and
+	// indexes are removed without losing the pre-existing TaskLayer row, then
+	// reapply to confirm full round-trip idempotency.
+	let migration = source
+		.get_migration("execution", "0297_task_layer_storage")
+		.await
+		.unwrap();
+	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone())
+		.with_migration_history(all_migrations);
+	executor
+		.rollback_migrations(&[migration.clone()])
+		.await
+		.unwrap();
+
+	let column_query = Query::select()
+		.expr(Expr::col("column_name").cast_as(Alias::new("text")))
+		.from(("information_schema", "columns"))
+		.and_where(Expr::col("table_schema").eq("public"))
+		.and_where(Expr::col("table_name").eq(TABLE))
+		.and_where(Expr::col("column_name").is_in(expected))
+		.order_by("column_name", reinhardt::query::Order::Asc)
+		.to_string(PostgresQueryBuilder);
+	let remaining_columns: Vec<String> = sqlx::query_scalar(&column_query)
+		.fetch_all(&pool)
+		.await
+		.unwrap();
+	assert!(
+		remaining_columns.is_empty(),
+		"rollback must drop all seven columns: {remaining_columns:?}"
+	);
+	let remaining_indexes: Vec<String> = sqlx::query_scalar(&index_query)
+		.fetch_all(&pool)
+		.await
+		.unwrap();
+	assert!(
+		remaining_indexes
+			.iter()
+			.all(|definition| !definition.contains("history_key")
+				&& !definition.contains("storage_pool")),
+		"rollback must drop storage_pool and history_key indexes: {remaining_indexes:?}"
+	);
+	{
+		let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+			.await
+			.unwrap();
+		let lookup = Query::select()
+			.column("storage_bytes")
+			.from(TABLE)
+			.and_where(Expr::col("id").eq(Expr::value(legacy_layer_id)))
+			.to_string(PostgresQueryBuilder);
+		let kept_bytes: i64 = sqlx::query_scalar(&lookup)
+			.fetch_one(&mut *tx)
+			.await
+			.unwrap();
+		assert_eq!(kept_bytes, legacy_storage_bytes);
+		tx.rollback().await.unwrap();
+	}
+
+	executor.apply_migrations(&[migration]).await.unwrap();
+	let restored_columns: Vec<String> = sqlx::query_scalar(&column_query)
+		.fetch_all(&pool)
+		.await
+		.unwrap();
+	assert_eq!(restored_columns, expected);
+}
+
+/// Populated two-Tenant upgrade and rollback through `0139` and `0140`: keeps
+/// historical `duty_events`, migrates Watcher and completion `duty_pending_events`
+/// rows into ordered `pending` rows, drops `duty_pending_events`, and restores
+/// it with its policy and pending rows on rollback (#1656).
+#[rstest]
+#[tokio::test]
+async fn durable_event_intake_migrates_populated_pending_and_reverses(
+	#[future] fresh_database: MigrationFixture,
+) {
+	use reinhardt::db::orm::{QueryRow, execution::convert_values};
+	use reinhardt::query::IntoValue;
+
+	let fixture = fresh_database.await;
+	fixture
+		.migrate_excluding(&[
+			("workspaces", "0139_durable_event_intake"),
+			("workspaces", "0140_durable_event_intake_checks"),
+		])
+		.await;
+	let fixture_pool =
+		aidash_server::database::scope::test_fixture_driver(fixture.url.parse().unwrap(), 4);
+	let scoped_connection =
+		aidash_server::database::native::Pool::from(fixture_pool.clone()).connection();
+
+	struct SeededTenant {
+		tenant: &'static str,
+		target_duty: Uuid,
+		webhook_trigger: Uuid,
+		completed_trigger: Uuid,
+		legacy_id: Uuid,
+		watcher_pending_id: Uuid,
+		completion_pending_id: Uuid,
+		watcher_at: chrono::DateTime<chrono::Utc>,
+		completion_at: chrono::DateTime<chrono::Utc>,
+	}
+
+	let base = chrono::Utc::now();
+	let mut seeded = Vec::new();
+	for (offset_secs, tenant) in [(0_i64, "intake-a"), (1_i64, "intake-b")] {
+		fixture.tenant_root(tenant).await;
+		let scratch = fixture.scratch_space(tenant).await;
+		let node = aidash_domain::nodes::NodeName::derived(tenant).to_string();
+		let now = base + chrono::TimeDelta::seconds(offset_secs * 20);
+		let thread_id = Uuid::now_v7();
+		let source_duty = Uuid::now_v7();
+		let target_duty = Uuid::now_v7();
+		let webhook_trigger = Uuid::now_v7();
+		let completed_trigger = Uuid::now_v7();
+		let legacy_id = Uuid::now_v7();
+		let watcher_pending_id = Uuid::now_v7();
+		let completion_pending_id = Uuid::now_v7();
+		let legacy_at = now - chrono::TimeDelta::seconds(10);
+		let watcher_at = now - chrono::TimeDelta::seconds(5);
+		let completion_at = now - chrono::TimeDelta::seconds(2);
+
+		let mut tx = scoped_connection.begin().await.unwrap();
+		let (sql, args) = Query::insert()
+			.into_table(Alias::new("threads"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"node",
+					"scratch_space_id",
+					"title",
+					"created_by",
+					"created_at",
+					"revision",
+				]
+				.map(Alias::new),
+			)
+			.values_panic([
+				IntoValue::into_value(thread_id),
+				IntoValue::into_value(tenant),
+				IntoValue::into_value(node.as_str()),
+				IntoValue::into_value(scratch),
+				IntoValue::into_value("Duty thread"),
+				IntoValue::into_value("alice"),
+				IntoValue::into_value(now),
+				IntoValue::into_value(0_i64),
+			])
+			.build(PostgresQueryBuilder);
+		tx.execute(&sql, convert_values(args)).await.unwrap();
+
+		for (duty_id, name) in [(source_duty, "Source"), (target_duty, "Target")] {
+			let (sql, args) = Query::insert()
+				.into_table(Alias::new("duties"))
+				.columns(
+					[
+						"id",
+						"tenant",
+						"thread_id",
+						"origin_thread_id",
+						"requester",
+						"credential_id",
+						"title",
+						"mission",
+						"procedure",
+						"agent_id",
+						"agent_version",
+						"max_lateness_seconds",
+						"pause_after_failures",
+						"anchor",
+						"consecutive_failures",
+						"revision",
+						"created_at",
+						"updated_at",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					IntoValue::into_value(duty_id),
+					IntoValue::into_value(tenant),
+					IntoValue::into_value(thread_id),
+					IntoValue::into_value(Some(thread_id)),
+					IntoValue::into_value("alice"),
+					IntoValue::into_value(Uuid::now_v7()),
+					IntoValue::into_value(name),
+					IntoValue::into_value("Do work"),
+					IntoValue::into_value(""),
+					IntoValue::into_value(Some("reporter")),
+					IntoValue::into_value(Some("1.0.0")),
+					IntoValue::into_value(3600_i64),
+					IntoValue::into_value(3_i32),
+					IntoValue::into_value(now),
+					IntoValue::into_value(0_i32),
+					IntoValue::into_value(0_i64),
+					IntoValue::into_value(now),
+					IntoValue::into_value(now),
+				])
+				.build(PostgresQueryBuilder);
+			tx.execute(&sql, convert_values(args)).await.unwrap();
+		}
+
+		for (trig_id, kind, source_id) in [
+			(webhook_trigger, "webhook", None),
+			(completed_trigger, "duty_completed", Some(source_duty)),
+		] {
+			let (sql, args) = Query::insert()
+				.into_table(Alias::new("duty_triggers"))
+				.columns(
+					[
+						"id",
+						"tenant",
+						"thread_id",
+						"duty_id",
+						"kind",
+						"source_duty_id",
+						"created_at",
+						"created_by",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					IntoValue::into_value(trig_id),
+					IntoValue::into_value(tenant),
+					IntoValue::into_value(thread_id),
+					IntoValue::into_value(target_duty),
+					IntoValue::into_value(kind),
+					IntoValue::into_value(source_id),
+					IntoValue::into_value(now),
+					IntoValue::into_value("alice"),
+				])
+				.build(PostgresQueryBuilder);
+			tx.execute(&sql, convert_values(args)).await.unwrap();
+		}
+
+		let (sql, args) = Query::insert()
+			.into_table(Alias::new("duty_events"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"thread_id",
+					"duty_id",
+					"trigger_id",
+					"received_at",
+					"payload",
+					"outcome",
+				]
+				.map(Alias::new),
+			)
+			.values_panic([
+				IntoValue::into_value(legacy_id),
+				IntoValue::into_value(tenant),
+				IntoValue::into_value(thread_id),
+				IntoValue::into_value(target_duty),
+				IntoValue::into_value(webhook_trigger),
+				IntoValue::into_value(legacy_at),
+				IntoValue::into_value(json!({"legacy": true})),
+				IntoValue::into_value("started"),
+			])
+			.build(PostgresQueryBuilder);
+		tx.execute(&sql, convert_values(args)).await.unwrap();
+
+		for (ev_id, trig_id, received_at, payload) in [
+			(watcher_pending_id, None, watcher_at, json!({"watch": 1})),
+			(
+				completion_pending_id,
+				Some(completed_trigger),
+				completion_at,
+				json!({"done": 1}),
+			),
+		] {
+			let (sql, args) = Query::insert()
+				.into_table(Alias::new("duty_pending_events"))
+				.columns(
+					[
+						"id",
+						"tenant",
+						"duty_id",
+						"trigger_id",
+						"received_at",
+						"payload",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					IntoValue::into_value(ev_id),
+					IntoValue::into_value(tenant),
+					IntoValue::into_value(target_duty),
+					IntoValue::into_value(trig_id),
+					IntoValue::into_value(received_at),
+					IntoValue::into_value(payload),
+				])
+				.build(PostgresQueryBuilder);
+			tx.execute(&sql, convert_values(args)).await.unwrap();
+		}
+		tx.commit().await.unwrap();
+
+		seeded.push(SeededTenant {
+			tenant,
+			target_duty,
+			webhook_trigger,
+			completed_trigger,
+			legacy_id,
+			watcher_pending_id,
+			completion_pending_id,
+			watcher_at,
+			completion_at,
+		});
+	}
+
+	// Upgrade through 0139 + 0140 and verify per-Tenant rows, sources, JSON, and chronology under Deployment Scope.
+	fixture.migrate_excluding(&[]).await;
+	let mut tx = scoped_connection.begin().await.unwrap();
+	let mut prev_seq = 0_i64;
+	for s in &seeded {
+		let (sql, args) = Query::select()
+			.columns(["id", "trigger_id", "seq", "source", "outcome", "payload"].map(Alias::new))
+			.from(Alias::new("duty_events"))
+			.and_where(Expr::col("tenant").eq(s.tenant))
+			.order_by(Alias::new("seq"), reinhardt::query::Order::Asc)
+			.build(PostgresQueryBuilder);
+		let rows: Vec<_> = tx
+			.fetch_all(&sql, convert_values(args))
+			.await
+			.unwrap()
+			.into_iter()
+			.map(QueryRow::from_backend_row)
+			.collect();
+		assert_eq!(rows.len(), 3, "expected 3 events for {}", s.tenant);
+		let seq0 = rows[0].get::<i64>("seq").unwrap();
+		let seq1 = rows[1].get::<i64>("seq").unwrap();
+		let seq2 = rows[2].get::<i64>("seq").unwrap();
+		assert!(prev_seq < seq0 && seq0 < seq1 && seq1 < seq2);
+		prev_seq = seq2;
+
+		assert_eq!(rows[0].get::<Uuid>("id").unwrap(), s.legacy_id);
+		assert_eq!(
+			rows[0].get::<Uuid>("trigger_id").unwrap(),
+			s.webhook_trigger
+		);
+		assert_eq!(rows[0].get::<String>("outcome").unwrap(), "started");
+		assert_eq!(rows[0].data["payload"], json!({"legacy": true}));
+
+		assert_eq!(rows[1].get::<Uuid>("id").unwrap(), s.watcher_pending_id);
+		assert_eq!(rows[1].get::<Uuid>("trigger_id").unwrap(), s.target_duty);
+		assert_eq!(rows[1].get::<String>("source").unwrap(), "watcher");
+		assert_eq!(rows[1].get::<String>("outcome").unwrap(), "pending");
+		assert_eq!(rows[1].data["payload"], json!({"watch": 1}));
+
+		assert_eq!(rows[2].get::<Uuid>("id").unwrap(), s.completion_pending_id);
+		assert_eq!(
+			rows[2].get::<Uuid>("trigger_id").unwrap(),
+			s.completed_trigger
+		);
+		assert_eq!(rows[2].get::<String>("source").unwrap(), "duty_completed");
+		assert_eq!(rows[2].get::<String>("outcome").unwrap(), "pending");
+		assert_eq!(rows[2].data["payload"], json!({"done": 1}));
+	}
+	tx.commit().await.unwrap();
+
+	// rollback_migrations iterates `migrations.iter().rev()`, so &[m0139, m0140] reverses 0140 then 0139.
+	let source =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"));
+	let mut executor =
+		reinhardt::db::migrations::DatabaseMigrationExecutor::new(fixture.connection.clone());
+	let m0139 = source
+		.get_migration("workspaces", "0139_durable_event_intake")
+		.await
+		.unwrap();
+	let m0140 = source
+		.get_migration("workspaces", "0140_durable_event_intake_checks")
+		.await
+		.unwrap();
+	executor.rollback_migrations(&[m0139, m0140]).await.unwrap();
+
+	let mut tx = scoped_connection.begin().await.unwrap();
+	for s in &seeded {
+		let (pending_sql, pending_args) = Query::select()
+			.columns(["id", "duty_id", "trigger_id", "received_at", "payload"].map(Alias::new))
+			.from(Alias::new("duty_pending_events"))
+			.and_where(Expr::col("tenant").eq(s.tenant))
+			.order_by(Alias::new("received_at"), reinhardt::query::Order::Asc)
+			.build(PostgresQueryBuilder);
+		let pending_rows: Vec<_> = tx
+			.fetch_all(&pending_sql, convert_values(pending_args))
+			.await
+			.unwrap()
+			.into_iter()
+			.map(QueryRow::from_backend_row)
+			.collect();
+		assert_eq!(pending_rows.len(), 2, "restored pending for {}", s.tenant);
+		assert_eq!(
+			pending_rows[0].get::<Uuid>("id").unwrap(),
+			s.watcher_pending_id
+		);
+		assert_eq!(
+			pending_rows[0].get::<Uuid>("duty_id").unwrap(),
+			s.target_duty
+		);
+		assert!(pending_rows[0].data["trigger_id"].is_null());
+		assert_eq!(pending_rows[0].data["payload"], json!({"watch": 1}));
+		let restored_watcher_at: chrono::DateTime<chrono::Utc> =
+			pending_rows[0].get("received_at").unwrap();
+		assert_eq!(
+			restored_watcher_at.timestamp_micros(),
+			s.watcher_at.timestamp_micros()
+		);
+
+		assert_eq!(
+			pending_rows[1].get::<Uuid>("id").unwrap(),
+			s.completion_pending_id
+		);
+		assert_eq!(
+			pending_rows[1].get::<Uuid>("duty_id").unwrap(),
+			s.target_duty
+		);
+		assert_eq!(
+			pending_rows[1].get::<Uuid>("trigger_id").unwrap(),
+			s.completed_trigger
+		);
+		assert_eq!(pending_rows[1].data["payload"], json!({"done": 1}));
+		let restored_completion_at: chrono::DateTime<chrono::Utc> =
+			pending_rows[1].get("received_at").unwrap();
+		assert_eq!(
+			restored_completion_at.timestamp_micros(),
+			s.completion_at.timestamp_micros()
+		);
+
+		let (hist_sql, hist_args) = Query::select()
+			.columns(["id", "outcome", "payload"].map(Alias::new))
+			.from(Alias::new("duty_events"))
+			.and_where(Expr::col("tenant").eq(s.tenant))
+			.build(PostgresQueryBuilder);
+		let hist_rows: Vec<_> = tx
+			.fetch_all(&hist_sql, convert_values(hist_args))
+			.await
+			.unwrap()
+			.into_iter()
+			.map(QueryRow::from_backend_row)
+			.collect();
+		assert_eq!(hist_rows.len(), 1);
+		assert_eq!(hist_rows[0].get::<Uuid>("id").unwrap(), s.legacy_id);
+		assert_eq!(hist_rows[0].get::<String>("outcome").unwrap(), "started");
+		assert_eq!(hist_rows[0].data["payload"], json!({"legacy": true}));
+	}
+
+	// Verify restored forced RLS and tenant_isolation policy on duty_pending_events.
+	let (rls_sql, rls_args) = Query::select()
+		.columns(["relrowsecurity", "relforcerowsecurity"].map(Alias::new))
+		.from(Alias::new("pg_class"))
+		.and_where(Expr::col("relname").eq("duty_pending_events"))
+		.build(PostgresQueryBuilder);
+	let rls = QueryRow::from_backend_row(
+		tx.fetch_one(&rls_sql, convert_values(rls_args))
+			.await
+			.unwrap(),
+	)
+	.data;
+	assert_eq!(rls["relrowsecurity"], json!(true));
+	assert_eq!(rls["relforcerowsecurity"], json!(true));
+
+	let (pol_sql, pol_args) = Query::select()
+		.column(Alias::new("policyname"))
+		.from(Alias::new("pg_policies"))
+		.and_where(Expr::col("tablename").eq("duty_pending_events"))
+		.and_where(Expr::col("policyname").eq("tenant_isolation"))
+		.build(PostgresQueryBuilder);
+	let pol = tx
+		.fetch_all(&pol_sql, convert_values(pol_args))
+		.await
+		.unwrap();
+	assert_eq!(pol.len(), 1, "tenant_isolation policy must be restored");
+	tx.commit().await.unwrap();
+	fixture_pool.close().await;
 }

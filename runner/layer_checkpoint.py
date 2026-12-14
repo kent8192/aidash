@@ -17,13 +17,43 @@ import time
 from uuid import UUID, uuid5
 
 
+def _version(info):
+    return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_size
+
+
+def _uninitialized(parent, upper):
+    # Pod startup can create empty mount points before it creates upper.
+    before = _version(os.fstat(parent))
+    entries = set(os.listdir(parent))
+    if upper in entries:
+        return False
+    observed = {}
+    if '.space-reserve' in entries:
+        reserve = os.stat('.space-reserve', dir_fd=parent, follow_symlinks=False)
+        if not stat.S_ISREG(reserve.st_mode):
+            return False
+        observed['.space-reserve'] = _version(reserve)
+        entries.remove('.space-reserve')
+    if not entries <= {'lost+found', 'operation-output', 'operations', 'image-root', 'scratch'}:
+        return False
+    for name in entries:
+        child = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        try:
+            observed[name] = _version(os.fstat(child))
+            if os.listdir(child):
+                return False
+        finally:
+            os.close(child)
+    for name, expected in observed.items():
+        if _version(os.stat(name, dir_fd=parent, follow_symlinks=False)) != expected:
+            return False
+    return _version(os.fstat(parent)) == before
+
+
 def archive(root, output, *, allow_uninitialized=False):
     """PAX keeps file metadata and xattrs; overlay whiteouts are device entries."""
     links = {}
     observed = {}
-
-    def version(info):
-        return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_size
 
     def header(path, info):
         item = tarfile.TarInfo(path)
@@ -42,19 +72,19 @@ def archive(root, output, *, allow_uninitialized=False):
     # never redirect a privileged snapshot read through a different parent.
     def visit(tar, parent, name, path):
         info = os.stat(name, dir_fd=parent, follow_symlinks=False)
-        observed[path] = version(info)
+        observed[path] = _version(info)
         item = header(path, info)
         if stat.S_ISREG(info.st_mode):
             flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
             with os.fdopen(os.open(name, flags, dir_fd=parent), 'rb') as source:
-                if version(os.fstat(source.fileno())) != version(info):
+                if _version(os.fstat(source.fileno())) != _version(info):
                     raise ValueError('Task Layer changed during snapshot')
                 key = info.st_dev, info.st_ino
                 first = links.get(key)
                 if first is not None:
                     item.type = tarfile.LNKTYPE
                     item.linkname, offset, prior = first
-                    if prior != version(info):
+                    if prior != _version(info):
                         raise ValueError('Task Layer hard link changed during snapshot')
                     item.pax_headers.update({'AIDASH.file_offset': str(offset),
                                              'AIDASH.file_size': str(info.st_size)})
@@ -65,20 +95,20 @@ def archive(root, output, *, allow_uninitialized=False):
                     tar.addfile(item, source)
                     if info.st_nlink > 1:
                         offset = tar.offset - ((item.size + 511) // 512) * 512
-                        links[key] = path, offset, version(info)
-                if version(os.fstat(source.fileno())) != version(info):
+                        links[key] = path, offset, _version(info)
+                if _version(os.fstat(source.fileno())) != _version(info):
                     raise ValueError('Task Layer changed during snapshot')
         elif stat.S_ISDIR(info.st_mode):
             fd = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
             try:
-                if version(os.fstat(fd)) != version(info):
+                if _version(os.fstat(fd)) != _version(info):
                     raise ValueError('Task Layer changed during snapshot')
                 item.type = tarfile.DIRTYPE
                 attributes(item, fd)
                 tar.addfile(item)
                 for child in sorted(os.listdir(fd)):
                     visit(tar, fd, child, path + '/' + child)
-                if version(os.fstat(fd)) != version(info):
+                if _version(os.fstat(fd)) != _version(info):
                     raise ValueError('Task Layer changed during snapshot')
             finally:
                 os.close(fd)
@@ -94,21 +124,21 @@ def archive(root, output, *, allow_uninitialized=False):
             else:
                 return
             tar.addfile(item)
-        if version(os.stat(name, dir_fd=parent, follow_symlinks=False)) != version(info):
+        if _version(os.stat(name, dir_fd=parent, follow_symlinks=False)) != _version(info):
             raise ValueError('Task Layer changed during snapshot')
 
     def verify(parent, name, path):
         info = os.stat(name, dir_fd=parent, follow_symlinks=False)
-        if observed.get(path) != version(info):
+        if observed.get(path) != _version(info):
             raise ValueError('Task Layer changed during snapshot')
         if stat.S_ISDIR(info.st_mode):
             child = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
             try:
-                if version(os.fstat(child)) != version(info):
+                if _version(os.fstat(child)) != _version(info):
                     raise ValueError('Task Layer changed during snapshot')
                 for entry in os.listdir(child):
                     verify(child, entry, path + '/' + entry)
-                if version(os.fstat(child)) != version(info):
+                if _version(os.fstat(child)) != _version(info):
                     raise ValueError('Task Layer changed during snapshot')
             finally:
                 os.close(child)
@@ -116,14 +146,10 @@ def archive(root, output, *, allow_uninitialized=False):
     root = Path(root)
     parent = os.open(root.parent, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        if allow_uninitialized:
-            entries = set(os.listdir(parent))
-            if root.name not in entries and entries <= {'lost+found', '.space-reserve'}:
-                # A failed first startup can stop before the upper exists. An
-                # initialized layer has other state and must still have an upper.
-                with tarfile.open(fileobj=output, mode='w|', format=tarfile.PAX_FORMAT):
-                    pass
-                return
+        if allow_uninitialized and _uninitialized(parent, root.name):
+            with tarfile.open(fileobj=output, mode='w|', format=tarfile.PAX_FORMAT):
+                pass
+            return
         with tarfile.open(fileobj=output, mode='w|', format=tarfile.PAX_FORMAT) as tar:
             visit(tar, parent, root.name, '.')
         # Every recorded inode version must span the instant between the two walks.
@@ -662,12 +688,22 @@ def prune_layer(volume, receipt):
                         if hashlib.file_digest(src, 'sha256').hexdigest() == content:
                             os.unlink(name, dir_fd=parent)
         os.fsync(parent)
-    # A stopped Task can rebuild this read-only lower from its pinned manifest.
-    inherited = volume / 'inherited'
-    if inherited.is_dir() and not inherited.is_symlink():
-        shutil.rmtree(inherited)
-    upper = os.open(volume / 'upper', os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
+        upper = os.open(volume / 'upper', os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        if not paths:
+            parent = os.open(volume, os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                if _uninitialized(parent, 'upper'):
+                    return
+            finally:
+                os.close(parent)
+        raise
+    try:
+        # A stopped Task can rebuild this read-only lower from its pinned manifest.
+        inherited = volume / 'inherited'
+        if inherited.is_dir() and not inherited.is_symlink():
+            shutil.rmtree(inherited)
         visit(upper, '')
     finally:
         os.close(upper)
@@ -761,6 +797,80 @@ def never_bound(backend, claim):
     return True
 
 
+def waiting_release_archive(folder, binding):
+    """Name the archive wait_release::release_snapshot_id keeps for this placement."""
+    key = 'waiting-release:{pod_id}:{pod_generation}:{task_generation}'.format(**binding)
+    return folder / 'checkpoints' / (str(uuid5(UUID(binding['layer_id']), key)) + '.tar')
+
+
+def reclaim_waiting_release(folder, binding):
+    """Drop a retained release archive once its placement can no longer use it.
+
+    The server retries a deferred purge with the same placement and releases
+    the archive itself after a confirmed delete. A Task that wakes or ends
+    first never comes back for it. TaskPods calls this when a newer generation
+    adopts the Pod (the woken incarnation ended; the fence then refuses the old
+    placement) or when a delete is confirmed (Ended Task Layer cleanup or
+    another release path removes the Task Pod row). An unconfirmed purge keeps
+    the archive, so the only copy survives while deletion is pending.
+    """
+    from runner_journal import sync_directory
+
+    if binding.get('task_id') is None:
+        return
+    data = waiting_release_archive(folder, binding)
+    marker = data.with_suffix('.json')
+    if data.exists() or marker.exists():
+        data.unlink(missing_ok=True)
+        marker.unlink(missing_ok=True)
+        sync_directory(data.parent)
+
+
+def _snapshot_during_purge(backend, space, data, marker):
+    """Give a Fold its own handle to the waiting owner's immutable archive."""
+    from control import scratch_resource_name
+    from runner_journal import save
+
+    # TaskPods holds the Pod lock and has checked the placement and lease.
+    # The purge record belongs to this incarnation, even after a restart.
+    journal = backend.root / 'execution-v2-spaces' / (scratch_resource_name(space) + '.json')
+    if not journal.is_file():
+        return None
+    state = json.loads(journal.read_bytes())
+    volume = state.get('volume') or {}
+    if (state.get('scratch_space_id') != space or state.get('purging') is not True
+            or state.get('purged') is not False or not volume.get('uid') or not volume.get('name')):
+        return None
+
+    # Match wait_release::release_snapshot_id. Never search older generations.
+    binding = backend.binding
+    archive_path = waiting_release_archive(backend.root.parent, binding)
+    owner = archive_path.stem
+    receipt = data.with_name(owner + '.json')
+    if archive_path == data or not archive_path.is_file() or not receipt.is_file():
+        return None
+    result = json.loads(receipt.read_bytes())
+    identified = 'layer_id' in result or 'stint_id' in result
+    if identified and (result.get('layer_id') != binding['layer_id'] or result.get('stint_id') != owner):
+        raise ValueError('waiting snapshot identity mismatch')
+    with archive_path.open('rb') as source:
+        if (result.get('local') is not True or result.get('bytes') != os.fstat(source.fileno()).st_size
+                or result.get('digest') != hashlib.file_digest(source, 'sha256').hexdigest()):
+            raise ValueError('waiting snapshot integrity check failed')
+
+    # Releases unlink only their own names. Retry a crash between link and
+    # marker publication only if the existing file is the same archive.
+    try:
+        os.link(archive_path, data)
+    except FileExistsError:
+        if not archive_path.samefile(data):
+            raise
+    # Older receipts have no identity. Preserve their format and keep the
+    # owner's receipt intact when the two Stints share the archive.
+    save(marker, dict(result, stint_id=data.stem) if identified else result)
+    return {k: result[k] for k in ('local', 'digest', 'bytes', 'versions') if k in result}
+
+
 def checkpoint(controller, route, request):
     from control import scratch_resource_name
     from execution_pod import ExecutionPodError
@@ -827,6 +937,10 @@ def checkpoint(controller, route, request):
         return reply
     versions = _parse_versions(request['versions']) if 'versions' in request else None
     claim = controller._get('pvc', controller.config['claim_name'])
+    if claim is None and request.get('snapshot') is True:
+        retained = _snapshot_during_purge(backend, request['scratch_space_id'], data, marker)
+        if retained is not None:
+            return retained
     if claim is None and request.get('snapshot') is not True:
         raise ExecutionPodError('layer_gone', 'Task Layer volume no longer exists')
     if not claim or not claim.get('spec', {}).get('volumeName'):

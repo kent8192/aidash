@@ -122,6 +122,7 @@ impl Model for JournalModel {
 				let from = w.holder.unwrap();
 				w.holder = (from != "a").then_some("a");
 				Change::Routed(Route::Answered {
+					request_id: None,
 					from: from.into(),
 					node_task: None,
 					text: "reviewed".into(),
@@ -202,6 +203,7 @@ impl Model for JournalModel {
 						.filter(|id| Some(*id) != w.holder)
 						.any(|id| {
 							let change = Change::Routed(Route::Answered {
+								request_id: None,
 								from: id.into(),
 								node_task: None,
 								text: "stale".into(),
