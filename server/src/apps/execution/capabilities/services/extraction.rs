@@ -199,6 +199,74 @@ fn cache_id(tenant: &str, digest: &str) -> Uuid {
 	)
 }
 
+async fn cache_lock(tx: &mut crate::database::native::Transaction, lock: String) -> Result<()> {
+	use reinhardt::query::{Expr, PostgresQueryBuilder, Query, QueryStatementBuilder as _};
+	crate::database::native::query(
+		&Query::select()
+			.expr(reinhardt::query::SimpleExpr::CustomWithExpr(
+				"(pg_advisory_xact_lock(hashtextextended(?, 0)))".to_owned(),
+				vec![Expr::value(lock).into()],
+			))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **tx)
+	.await?;
+	Ok(())
+}
+
+/// Only equal targets wait for each other to draw. A nonlocking probe
+/// decides whether to render early. Never publish from this snapshot.
+async fn claim_page(
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	id: Uuid,
+	key: &str,
+) -> Result<bool> {
+	use reinhardt::query::{
+		Expr, ExprTrait as _, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+		SimpleExpr,
+	};
+	cache_lock(tx, format!("page-images:{id}:{key}")).await?;
+	let image = SimpleExpr::FunctionCall(
+		"jsonb_extract_path".into_iden(),
+		vec![
+			Expr::col("data").into(),
+			Expr::value("images").into(),
+			Expr::value(key).into(),
+		],
+	);
+	let found = crate::database::native::query_scalar::<Uuid>(
+		&Query::select()
+			.column("id")
+			.from("core_records")
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.and_where(Expr::col("tenant").eq(tenant))
+			.and_where(Expr::col("kind").eq("page_images"))
+			.and_where(image.is_not_null())
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **tx)
+	.await?;
+	Ok(found.is_some())
+}
+
+async fn draw_page(
+	store: &Store,
+	tenant: &str,
+	source: &mut BlobSource,
+	target: &use_cases::rules::PageTarget,
+) -> Result<(use_cases::rules::RenderSummary, Collected)> {
+	let transport = runner(store).await?;
+	let shot = OneShot {
+		transport: &transport,
+		tenant,
+	};
+	let original = source.original.clone();
+	let mut sink = Collected::default();
+	let summary = use_cases::render_once(&shot, source, &original, target, &mut sink).await?;
+	Ok((summary, sink))
+}
+
 /// Draw one page on the Runner, or reuse the image drawn before, and keep it as
 /// an object the reading Tenant owns: it counts against the Tenant's storage
 /// like any capability object, and the object reclamation removes it once it
@@ -218,24 +286,16 @@ pub(crate) async fn render_page(
 	} else {
 		aidash_domain::registry::rules::digest(&json!([target, PAGE_IMAGE_DPI]))
 	};
+	let drawn = if claim_page(access.tx.native_mut(), &tenant, id, &key).await? {
+		None
+	} else {
+		Some(draw_page(store, &tenant, source, target).await?)
+	};
+	// Serialize only the document read/modify/write. A sibling may have
+	// inserted the first record or published more pages during our render.
+	cache_lock(access.tx.native_mut(), format!("page-images:{id}")).await?;
 	let expires_at = chrono::Utc::now()
 		+ chrono::Duration::seconds(store.capabilities.0.recovery_seconds as i64);
-	// Serialize drawing one document's pages in this Tenant, so two Runs that
-	// draw its first page never insert the same cache record twice.
-	{
-		use reinhardt::query::{Expr, PostgresQueryBuilder, Query, QueryStatementBuilder as _};
-		let lock = format!("page-images:{id}");
-		crate::database::native::query(
-			&Query::select()
-				.expr(reinhardt::query::SimpleExpr::CustomWithExpr(
-					"(pg_advisory_xact_lock(hashtextextended(?, 0)))".to_owned(),
-					vec![Expr::value(lock).into()],
-				))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut **access.tx)
-		.await?;
-	}
 	let cached = match records::get(access, id, "page_images").await {
 		Ok(record) => Some(record),
 		Err(Error::NotFound(_)) => None,
@@ -265,14 +325,11 @@ pub(crate) async fn render_page(
 			));
 		}
 	}
-	let transport = runner(store).await?;
-	let shot = OneShot {
-		transport: &transport,
-		tenant: &tenant,
+	// A previously cached image may have been reclaimed since the probe.
+	let (summary, sink) = match drawn {
+		Some(result) => result,
+		None => draw_page(store, &tenant, source, target).await?,
 	};
-	let original = source.original.clone();
-	let mut sink = Collected::default();
-	let summary = use_cases::render_once(&shot, source, &original, target, &mut sink).await?;
 	if target.visual.list_sheets {
 		return Ok(aidash_domain::capabilities::extraction::PageView::Sheets(
 			summary.sheets,
@@ -359,4 +416,75 @@ pub(crate) async fn page_image(store: &Store, tenant: &str, digest: &str) -> Res
 		return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
 	}
 	Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::apps::execution::test_database::{DatabaseFixture, database};
+	use std::time::Duration;
+	use tokio::time::timeout;
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn page_cache_parallelism(#[future] database: DatabaseFixture) {
+		let db = database.await;
+		let scope = db.tenant("acme").await;
+		let pool = db.pool().await;
+		let id = cache_id("acme", "document");
+		let mut first = pool.begin(&scope).await.unwrap();
+		let mut second = pool.begin(&scope).await.unwrap();
+		let mut duplicate = pool.begin(&scope).await.unwrap();
+		assert!(!claim_page(&mut first, "acme", id, "1@150").await.unwrap());
+
+		// Leave page 1 drawing. A different miss must reach the Runner.
+		assert!(
+			!timeout(
+				Duration::from_secs(3),
+				claim_page(&mut second, "acme", id, "2@150")
+			)
+			.await
+			.expect("a different page waited for page 1")
+			.unwrap()
+		);
+		let same = claim_page(&mut duplicate, "acme", id, "1@150");
+		tokio::pin!(same);
+		assert!(
+			timeout(Duration::from_millis(200), &mut same)
+				.await
+				.is_err()
+		);
+		// Publish the first render before releasing its target lock. The
+		// waiting reader must see the hit, not launch a second render.
+		use reinhardt::query::{Alias, PostgresQueryBuilder, Query, QueryStatementBuilder as _};
+		cache_lock(&mut first, format!("page-images:{id}"))
+			.await
+			.unwrap();
+		crate::database::native::query(
+			&Query::insert()
+				.into_table(Alias::new("core_records"))
+				.columns(["id", "tenant", "owner", "kind", "state", "data"].map(Alias::new))
+				.values(vec![
+					id.into(),
+					"acme".into(),
+					"reader".into(),
+					"page_images".into(),
+					"ready".into(),
+					json!({"images":{"1@150":{"page":1}}}).into(),
+				])
+				.unwrap()
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *first)
+		.await
+		.unwrap();
+		first.commit().await.unwrap();
+		assert!(
+			timeout(Duration::from_secs(3), same)
+				.await
+				.unwrap()
+				.unwrap()
+		);
+		assert!(!claim_page(&mut second, "acme", id, "3@150").await.unwrap());
+	}
 }

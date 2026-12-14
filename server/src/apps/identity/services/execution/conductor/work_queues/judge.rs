@@ -868,6 +868,8 @@ async fn prepare_judge_call(
 			cache_scope: None,
 			cache_breakpoints: false,
 			disable_provider_transforms: true,
+			tool_choice_none: false,
+			in_history_exposure: false,
 			estimate: Default::default(),
 		};
 		request

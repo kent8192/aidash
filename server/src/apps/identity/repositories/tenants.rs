@@ -96,7 +96,7 @@ pub(crate) async fn creations(
 	let created = || {
 		Tenant::objects()
 			.filter(Tenant::field_created_by_kind().eq("identity".to_owned()))
-			.filter(Tenant::field_created_by_identity().eq(Some(identity)))
+			.filter(Tenant::field_created_by_identity_id().eq(Some(identity)))
 			.filter(Tenant::field_personal().eq(false))
 	};
 	// A Tenant still in its grace period counts; a purged one frees its slot.

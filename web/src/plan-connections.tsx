@@ -2,7 +2,10 @@ import {
   selfHostedPlanConnections,
   planConnectionApi,
 } from "@slots/plan-connections";
-import type { PlanConnectionStatus } from "./generated/models";
+import type {
+  PlanAuthorizationCompleted,
+  PlanConnectionStatus,
+} from "./generated/models";
 import { useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Button } from "./components/ui/button";
@@ -10,6 +13,7 @@ import { Input } from "./components/ui/input";
 import { Alert, Hint, Notice } from "./components/patterns";
 import { Field, useI18n } from "./ui";
 import { desktop, desktopAvailable } from "./desktop";
+import { watchAuthorization } from "./plan-authorization";
 import {
   dashboardContext,
   transportGeneration,
@@ -133,9 +137,10 @@ export function PlanConnectionsPage({
   const { locale, t } = useI18n();
   const ja = locale === "ja-JP";
   const status = usePlanConnection(tenant, subject);
-  const [pending, setPending] = useState<{ authorizationUrl: string } | null>(
-    null,
-  );
+  const [pending, setPending] = useState<{
+    authorizationUrl: string;
+    listening: boolean;
+  } | null>(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
@@ -185,6 +190,8 @@ export function PlanConnectionsPage({
       owner: JSON.stringify(ownerKey(tenant, subject)),
       generation: transportGeneration(),
       signal: lifetime.current.signal,
+      popup: null as Window | null,
+      authorization: null as ReturnType<typeof watchAuthorization> | null,
     };
   };
   type Attempt = ReturnType<typeof begin>;
@@ -193,54 +200,43 @@ export function PlanConnectionsPage({
     flow.generation === transportGeneration() &&
     flow.owner === JSON.stringify(ownerKey(tenant, subject)) &&
     !flow.signal.aborted;
-  const complete = async (callbackUrl: string, flow: Attempt) => {
-    if (!holds(flow)) return;
-    setBusy(true);
-    try {
-      const result = await planConnectionApi.complete(
-        tenant,
-        { callback_url: callbackUrl },
-        { signal: flow.signal },
-      );
-      if (!holds(flow)) return;
-      setPending(null);
-      setMessage(
-        result.outcome === "connected" || result.outcome === "reconnected"
+  const settle = async (result: PlanAuthorizationCompleted, flow: Attempt) => {
+    setError("");
+    setPending(null);
+    setMessage(
+      result.outcome === "connected" || result.outcome === "reconnected"
+        ? ja
+          ? "ChatGPT Plan を接続しました。"
+          : "ChatGPT plan connected."
+        : result.outcome === "denied"
           ? ja
-            ? "ChatGPT Plan を接続しました。"
-            : "ChatGPT plan connected."
-          : result.outcome === "denied"
+            ? "接続は許可されませんでした。"
+            : "Connection was declined."
+          : result.outcome === "plan_usage_not_granted"
             ? ja
-              ? "接続は許可されませんでした。"
-              : "Connection was declined."
-            : result.outcome === "plan_usage_not_granted"
-              ? ja
-                ? "Plan の使用が許可されていません。再接続して許可してください。"
-                : "Plan usage was not granted. Reconnect to grant access."
-              : ja
-                ? "接続を完了できませんでした。もう一度お試しください。"
-                : "Could not complete the connection. Try again.",
-      );
-      await status.refetch();
-      if (result.outcome === "connected" || result.outcome === "reconnected")
-        await onDecision?.("done");
-      else if (result.outcome === "denied") await onDecision?.("decline");
-    } catch {
-      if (holds(flow))
-        setError(
-          ja
-            ? "接続を完了できませんでした。再接続してお試しください。"
-            : "Could not complete the connection. Reconnect and try again.",
-        );
-    } finally {
-      if (holds(flow)) setBusy(false);
-    }
+              ? "Plan の使用が許可されていません。再接続して許可してください。"
+              : "Plan usage was not granted. Reconnect to grant access."
+            : ja
+              ? "接続を完了できませんでした。もう一度お試しください。"
+              : "Could not complete the connection. Try again.",
+    );
+    await status.refetch();
+    if (flow.id !== attempt.current) return;
+    if (result.outcome === "connected" || result.outcome === "reconnected")
+      await onDecision?.("done");
+    else if (result.outcome === "denied") await onDecision?.("decline");
   };
+  const failed = () =>
+    setError(
+      ja
+        ? "接続を完了できませんでした。再接続してお試しください。"
+        : "Could not complete the connection. Reconnect and try again.",
+    );
   const connect = async () => {
     const flow = begin();
     activeFlow.current = flow;
     setBusy(true);
-    setPending({ authorizationUrl: "" });
+    setPending({ authorizationUrl: "", listening: false });
     try {
       let port: number | undefined;
       if (desktopAvailable()) {
@@ -259,17 +255,85 @@ export function PlanConnectionsPage({
       );
       if (!holds(flow)) return;
       if (listener.current) {
-        setPending({ authorizationUrl: "" });
+        setPending({ authorizationUrl: "", listening: false });
         const callbackUrl = await desktop.planWait(
           listener.current,
           started.authorization_url,
         );
         if (!holds(flow)) return;
         listener.current = null;
-        await complete(callbackUrl, flow);
+        const result = await planConnectionApi.complete(
+          tenant,
+          { callback_url: callbackUrl },
+          { signal: flow.signal },
+        );
+        if (holds(flow)) await settle(result, flow);
+        if (holds(flow)) setBusy(false);
       } else {
-        setPending({ authorizationUrl: started.authorization_url });
+        setPending({
+          authorizationUrl: started.authorization_url,
+          listening: started.listening,
+        });
         setBusy(false);
+        flow.authorization = watchAuthorization(
+          planConnectionApi,
+          tenant,
+          started,
+          flow.signal,
+          {
+            current: () => holds(flow),
+            busy: setBusy,
+            failed,
+            completed(result) {
+              lifetime.current.abort();
+              activeFlow.current = null;
+              void settle(result, flow)
+                .catch(() => {
+                  if (flow.id === attempt.current) failed();
+                })
+                .finally(() => {
+                  if (flow.id === attempt.current) setBusy(false);
+                });
+            },
+            conflict() {
+              cancel();
+              void status.refetch();
+              setError(
+                ja
+                  ? "この認可は終了しました。接続状態を確認してください。"
+                  : "This authorization has ended. Check your connection status.",
+              );
+            },
+            expired() {
+              cancel();
+              setError(
+                ja
+                  ? "認可が期限切れになりました。もう一度接続してください。"
+                  : "The authorization expired. Connect again.",
+              );
+            },
+          },
+        );
+        if (started.listening) {
+          const origin = new URL(started.redirect_uri).origin;
+          window.addEventListener(
+            "message",
+            (event) => {
+              if (
+                holds(flow) &&
+                flow.popup &&
+                event.source === flow.popup &&
+                event.origin === origin &&
+                event.data?.type === "aidash.plan" &&
+                event.data.attempt_id === started.attempt_id &&
+                typeof event.data.receipt === "string" &&
+                /^[a-f0-9]{64}$/.test(event.data.receipt)
+              )
+                flow.authorization?.receive(event.data.receipt);
+            },
+            { signal: flow.signal },
+          );
+        }
       }
     } catch {
       if (holds(flow)) {
@@ -282,6 +346,44 @@ export function PlanConnectionsPage({
       }
     }
   };
+  const pasteForm = (
+    <>
+      <Hint>
+        {ja
+          ? "同意後に開く 127.0.0.1 のページのアドレスを下に貼り付けてください。接続エラーが表示されても使えます。URL は一度だけ使え、保存されません。"
+          : "After consent, paste the address of the 127.0.0.1 page below, even if it shows a connection error. The URL is single-use and is never saved."}
+      </Hint>
+      <form
+        className="grid gap-3"
+        onSubmit={(event) => {
+          event.preventDefault();
+          const form = event.currentTarget;
+          const callbackUrl = String(
+            new FormData(form).get("callback_url") ?? "",
+          ).trim();
+          form.reset();
+          setError("");
+          const flow = activeFlow.current;
+          flow?.authorization?.paste(callbackUrl);
+        }}
+      >
+        <Field label={ja ? "コールバック URL" : "Callback URL"}>
+          <Input
+            name="callback_url"
+            type="password"
+            autoComplete="off"
+            required
+            maxLength={8192}
+            spellCheck={false}
+            disabled={busy}
+          />
+        </Field>
+        <Button type="submit" disabled={busy}>
+          {ja ? "接続を完了" : "Complete connection"}
+        </Button>
+      </form>
+    </>
+  );
   const connection = status.data?.connection;
   const warning = status.data ? guidance(status.data, ja, t) : "";
   return (
@@ -402,45 +504,36 @@ export function PlanConnectionsPage({
               <a
                 className="text-brand underline"
                 href={pending.authorizationUrl}
+                onClick={(event) => {
+                  const flow = activeFlow.current;
+                  if (!pending.listening || !flow || !holds(flow)) return;
+                  flow.popup = window.open(pending.authorizationUrl, "_blank");
+                  if (flow.popup) event.preventDefault();
+                }}
                 target="_blank"
                 rel="noopener noreferrer"
               >
                 {ja ? "ブラウザで続ける" : "Continue in browser"}
               </a>
-              <Hint>
-                {ja
-                  ? "同意後に開く 127.0.0.1 のページは接続エラーになります。そのアドレスを下に貼り付けてください。URL は一度だけ使え、保存されません。"
-                  : "After consent, the 127.0.0.1 page will show a connection error. Paste that page's address below. The URL is single-use and is never saved."}
-              </Hint>
-              <form
-                className="grid gap-3"
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  const form = event.currentTarget;
-                  const callbackUrl = String(
-                    new FormData(form).get("callback_url") ?? "",
-                  ).trim();
-                  form.reset();
-                  setError("");
-                  const flow = activeFlow.current;
-                  if (flow) void complete(callbackUrl, flow);
-                }}
-              >
-                <Field label={ja ? "コールバック URL" : "Callback URL"}>
-                  <Input
-                    name="callback_url"
-                    type="password"
-                    autoComplete="off"
-                    required
-                    maxLength={8192}
-                    spellCheck={false}
-                    disabled={busy}
-                  />
-                </Field>
-                <Button type="submit" disabled={busy}>
-                  {ja ? "接続を完了" : "Complete connection"}
-                </Button>
-              </form>
+              {pending.listening ? (
+                <>
+                  <Hint role="status">
+                    {ja
+                      ? "ブラウザで許可すると、自動で接続を完了します。この画面のままお待ちください。"
+                      : "Approve in the browser and Aidash completes the connection automatically. Keep this page open."}
+                  </Hint>
+                  <details>
+                    <summary className="cursor-pointer text-sm">
+                      {ja
+                        ? "自動で完了しない場合（別のマシンのブラウザなど）"
+                        : "Not completing automatically? (for example, a browser on another machine)"}
+                    </summary>
+                    <div className="mt-3 grid gap-3">{pasteForm}</div>
+                  </details>
+                </>
+              ) : (
+                pasteForm
+              )}
             </>
           ) : (
             <Hint role="status">

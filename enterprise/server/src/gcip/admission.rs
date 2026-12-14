@@ -31,6 +31,7 @@ pub struct GcipAdmission {
 	/// The Tenant a Tenant Binding restricted it to; none for the Shared Pool.
 	#[field(field_type = "text", null = true)]
 	pub tenant: Option<String>,
+	#[field]
 	pub admitted_at: DateTime<Utc>,
 }
 

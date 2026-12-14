@@ -195,7 +195,7 @@ pub(crate) async fn retake(store: &Store) -> Result<()> {
 					.id(stint)
 					.tenant(layer.tenant.clone())
 					.scratch_space_id(layer.scratch_space_id)
-					.layer_id(id)
+					.layer(id)
 					.pod_id(pod.id)
 					.pod_generation(pod.generation)
 					.task_generation(layer.task_generation)

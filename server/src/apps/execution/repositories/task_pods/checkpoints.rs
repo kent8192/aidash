@@ -60,6 +60,7 @@ struct ClaimedCheckpoint {
 }
 
 /// The next checkpoint the global delivery turn takes.
+#[cfg(test)]
 pub(super) fn next_event() -> reinhardt::query::SelectStatement {
 	next_event_for(DeliveryTarget::Global, None)
 }

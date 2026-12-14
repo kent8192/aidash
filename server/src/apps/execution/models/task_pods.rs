@@ -1,5 +1,6 @@
 //! Tenant-owned Task placements, persistent layers and immutable base versions.
 use chrono::{DateTime, Utc};
+use reinhardt::db::associations::ForeignKeyField;
 use reinhardt::{db::orm::Json, model};
 use serde_json::Value;
 use uuid::Uuid;
@@ -11,8 +12,14 @@ pub struct SpaceBaseVersion {
 	pub id: Uuid,
 	#[field(field_type = "text")]
 	pub tenant: String,
-	#[field]
-	pub scratch_space_id: Uuid,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "execution_space_base_versions_space_fk",
+		db_index = false,
+		on_delete = Cascade
+	)]
+	pub scratch_space: ForeignKeyField<crate::apps::workspaces::models::ScratchSpace>,
 	#[field(field_type = "text")]
 	pub digest: String,
 	#[field]
@@ -32,8 +39,14 @@ pub struct SpaceBaseBlob {
 	pub tenant: String,
 	#[field]
 	pub scratch_space_id: Uuid,
-	#[field]
-	pub version_id: Uuid,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant", "scratch_space_id"],
+		db_constraint = "execution_space_base_blobs_version_fk",
+		db_index = false,
+		on_delete = Cascade
+	)]
+	pub version: ForeignKeyField<SpaceBaseVersion>,
 	#[field(field_type = "text")]
 	pub digest: String,
 }
@@ -51,30 +64,65 @@ pub struct TaskLayer {
 	pub task_id: Uuid,
 	#[field]
 	pub task_generation: i64,
-	#[field]
-	pub base_version_id: Uuid,
-	#[field(null = true)]
-	pub space_ancestor_id: Option<Uuid>,
-	#[field(null = true)]
-	pub result_version_id: Option<Uuid>,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant", "scratch_space_id"],
+		db_constraint = "execution_task_layers_base_fk",
+		db_index = false
+	)]
+	pub base_version: ForeignKeyField<SpaceBaseVersion>,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant", "scratch_space_id"],
+		db_constraint = "task_layer_space_ancestor_fk",
+		db_index = false,
+		null = true
+	)]
+	pub space_ancestor: ForeignKeyField<SpaceBaseVersion>,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant", "scratch_space_id"],
+		db_constraint = "task_layer_result_version_fk",
+		db_index = false,
+		null = true
+	)]
+	pub result_version: ForeignKeyField<SpaceBaseVersion>,
 	#[field(null = true)]
 	pub result_parked: Option<bool>,
 	#[field(null = true)]
 	pub completion_sequence: Option<i64>,
-	#[field(null = true)]
-	pub retained_version_id: Option<Uuid>,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant", "scratch_space_id"],
+		db_constraint = "task_layer_retained_version_fk",
+		db_index = false,
+		null = true
+	)]
+	pub retained_version: ForeignKeyField<SpaceBaseVersion>,
 	#[field(null = true)]
 	pub retained_bytes: Option<i64>,
 	#[field(null = true)]
 	pub last_stint_id: Option<Uuid>,
 	#[field(null = true)]
 	pub stint_notices: Option<Json<Value>>,
-	#[field(null = true)]
-	pub inherited_version_id: Option<Uuid>,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant", "scratch_space_id"],
+		db_constraint = "task_layer_inherited_version_fk",
+		db_index = false,
+		null = true
+	)]
+	pub inherited_version: ForeignKeyField<SpaceBaseVersion>,
 	#[field(null = true)]
 	pub inherited_snapshot: Option<Json<Value>>,
-	#[field(null = true)]
-	pub patch_version_id: Option<Uuid>,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant", "scratch_space_id"],
+		db_constraint = "task_layer_patch_version_fk",
+		db_index = false,
+		null = true
+	)]
+	pub patch_version: ForeignKeyField<SpaceBaseVersion>,
 	#[field(null = true)]
 	pub boot_patch: Option<Json<Value>>,
 	#[field(null = true)]
@@ -154,8 +202,14 @@ pub struct TaskPod {
 	pub tenant: String,
 	#[field]
 	pub scratch_space_id: Uuid,
-	#[field(null = true)]
-	pub layer_id: Option<Uuid>,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant", "scratch_space_id", "task_id"],
+		db_constraint = "execution_task_pods_layer_fk",
+		db_index = false,
+		null = true
+	)]
+	pub layer: ForeignKeyField<TaskLayer>,
 	#[field(null = true)]
 	pub task_id: Option<Uuid>,
 	#[field]
@@ -217,8 +271,14 @@ pub struct LayerCheckpoint {
 	pub tenant: String,
 	#[field]
 	pub scratch_space_id: Uuid,
-	#[field]
-	pub layer_id: Uuid,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "execution_layer_checkpoints_layer_id_fk",
+		db_index = false,
+		on_delete = Cascade
+	)]
+	pub layer: ForeignKeyField<TaskLayer>,
 	#[field]
 	pub pod_id: Uuid,
 	#[field]

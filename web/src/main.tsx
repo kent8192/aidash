@@ -55,7 +55,7 @@ const Configuration = lazy(() =>
 );
 
 import type { TenantState, HumanRequest, Thread } from "./types";
-import { mergeWindow } from "./window-pages";
+import { mergeThreadTasks, mergeWindow } from "./window-pages";
 import { useWindowPages } from "./use-window-pages";
 
 const noThreads: Thread[] = [];
@@ -547,50 +547,50 @@ function Dashboard({
       },
     };
   }, [state.isError, state.data, olderThreads, threadCursor, humanCursor]);
+  const outsideWindow = Boolean(
+    projected &&
+      route.channel &&
+      !projected.threads.some((row) => row.id === route.channel),
+  );
   const selectedThread = useQuery({
     queryKey: ["thread", route.channel],
-    queryFn: () => threadGet(route.channel),
-    enabled: Boolean(
-      projected &&
-        route.channel &&
-        !projected.threads.some((row) => row.id === route.channel),
-    ),
+    queryFn: ({ signal }) => threadGet(route.channel, undefined, { signal }),
+    enabled: outsideWindow,
+    refetchInterval: route.section === "graph" ? 60_000 : false,
+    retry: route.section === "graph" ? false : 1,
   });
   // React Query keeps the last snapshot after a failed re-read (for example
   // 403 once access is withdrawn), so a failed snapshot counts as none: it
   // must not move the Node or bring the Thread, its Tasks and Artifacts
   // back into State.
-  const selectedSnapshot = selectedThread.isError
-    ? undefined
-    : selectedThread.data;
+  const selectedSnapshot =
+    outsideWindow &&
+    !selectedThread.isError &&
+    selectedThread.data?.thread?.id === route.channel
+      ? selectedThread.data
+      : undefined;
   useEffect(() => {
     const thread = selectedSnapshot?.thread;
     if (
       thread &&
-      thread.id === route.channel &&
       thread.node !== remembered.selected?.name &&
       remembered.nodes.some((node) => node.name === thread.node)
     ) {
       remembered.select(thread.node);
     }
-  }, [selectedSnapshot, route.channel, remembered]);
+  }, [selectedSnapshot, remembered]);
   const everything = useMemo(() => {
     const snapshot = selectedSnapshot;
     if (
       !projected ||
       !snapshot ||
-      snapshot.thread.node !== remembered.selected?.name ||
-      projected.threads.some((row) => row.id === snapshot.thread.id)
+      snapshot.thread.node !== remembered.selected?.name
     )
       return projected;
     return {
       ...projected,
       threads: [...projected.threads, snapshot.thread],
-      tasks: [
-        ...new Map(
-          [...projected.tasks, ...snapshot.tasks].map((row) => [row.id, row]),
-        ).values(),
-      ],
+      tasks: mergeThreadTasks(projected.tasks, snapshot),
     };
   }, [projected, selectedSnapshot, remembered.selected?.name]);
   const channelNode = route.channel

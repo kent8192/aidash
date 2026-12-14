@@ -24,6 +24,8 @@ use uuid::Uuid;
 #[async_trait]
 pub trait HomeScope: Send + Sized {
 	fn identity(&self) -> ExecutionPrincipal;
+	/// Whether the acting identity is a human user (`SubjectKind::User`), not an Agent or Service.
+	fn is_human(&self) -> bool;
 	fn resource(&self, kind: &str, id: Uuid, attributes: Value) -> Resource;
 	async fn task_read(&mut self, id: Uuid) -> Result<Task>;
 	/// Load the Task for control, locking it for mutation when requested.

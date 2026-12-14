@@ -165,6 +165,8 @@ pub enum Error {
 	RemoteSemantic(crate::semantic::remote::Failure),
 	#[error("{0}")]
 	Context(aidash_domain::context::recovery::Failure),
+	#[error("The Summary Allowance is exhausted")]
+	SummaryExhausted(aidash_domain::context::recovery::SummaryBlock),
 	#[error("every Decider Route is unavailable")]
 	DeciderOutage,
 	#[error("the provider reported that the request exceeded its context window")]
@@ -350,7 +352,9 @@ impl Error {
 					crate::database::visibility::VISIBILITY_CHANGED_CODE
 				),
 			),
-			Self::Context(_) => (StatusCode::CONFLICT, self.to_string()),
+			Self::Context(_) | Self::SummaryExhausted(_) => {
+				(StatusCode::CONFLICT, self.to_string())
+			}
 			Self::DeciderOutage | Self::NodeUnreachable { .. } => {
 				(StatusCode::SERVICE_UNAVAILABLE, self.to_string())
 			}
@@ -795,6 +799,7 @@ impl From<aidash_application::Error> for Error {
 			ApplicationError::Context(reason) | ApplicationError::TerminalResponse(reason, _) => {
 				Self::Context(reason)
 			}
+			ApplicationError::SummaryExhausted(block) => Self::SummaryExhausted(block),
 			ApplicationError::ContextOverflow => Self::ContextOverflow,
 			ApplicationError::DeciderOutage => Self::DeciderOutage,
 			ApplicationError::ProjectionRetired(reason) => Self::ProjectionRetired(reason),
@@ -1003,6 +1008,7 @@ impl From<Error> for aidash_application::Error {
 			Error::Json(error) => Self::Json(error),
 			Error::RemoteSemantic(reason) => Self::RemoteSemantic(reason),
 			Error::Context(reason) => Self::Context(reason),
+			Error::SummaryExhausted(block) => Self::SummaryExhausted(block),
 			Error::DeciderOutage => Self::DeciderOutage,
 			Error::ContextOverflow => Self::ContextOverflow,
 			Error::ProjectionRetired(reason) => Self::ProjectionRetired(reason),

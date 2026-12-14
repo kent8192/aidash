@@ -192,6 +192,7 @@ struct State {
 	/// Maximum completion size reported by the provider.
 	summarizer_output_tokens: u32,
 	summarizer_window: usize,
+	compaction_threshold: Option<Value>,
 	/// Attempt identifiers of summary reservations, one per physical call.
 	summary_reservations: Mutex<Vec<Uuid>>,
 	summary_estimate_diagnostics: Option<Value>,
@@ -367,6 +368,11 @@ impl Backend {
 		let mut config = json!({
 			"provider":"openrouter","model_id":"fixture","endpoint":"http://fixture.invalid/v1","context_window":window,"provider_max_output_tokens":output,"modalities":["text"],"cost":{}
 		});
+		if id == "model"
+			&& let Some(threshold) = &self.0.compaction_threshold
+		{
+			config["compaction_threshold"] = threshold.clone();
+		}
 		if id == "model" && self.0.model_reasoning {
 			config["reasoning_effort"] = json!("medium");
 		}
@@ -756,6 +762,7 @@ impl ExecutionStore for Backend {
 	async fn calibration_samples(
 		&self,
 		upstream_model: &str,
+		_projection: aidash_domain::projection::ProjectionVersion,
 	) -> Result<Vec<aidash_domain::provider::estimate::CalibrationSample>> {
 		assert_eq!(
 			self.entry("model").config["model_id"].as_str(),
@@ -822,7 +829,7 @@ impl ExecutionStore for Backend {
 		run: &Run,
 		token: Uuid,
 		attempt: &Attempt,
-		call_budget: u32,
+		allowance: aidash_domain::context::recovery::SummaryAllowance,
 	) -> Result<()> {
 		assert_eq!(token, self.0.token);
 		assert_eq!(attempt.run_id, run.id);
@@ -835,10 +842,19 @@ impl ExecutionStore for Backend {
 			.iter()
 			.filter(|(a, _)| a.run_id == run.id && a.stage == attempt.stage)
 			.count();
-		if spent >= call_budget as usize {
-			return Err(aidash_application::Error::Context(
-				aidash_domain::context::recovery::Failure::SummaryUnavailable,
-			));
+		if !allowance.permits(spent as u64, run.recovery.manual_summary) {
+			use aidash_domain::context::recovery::{SummaryBlock, SummaryExhaustion};
+			return Err(Error::SummaryExhausted(SummaryBlock {
+				details: SummaryExhaustion {
+					pause_id: Uuid::new_v4(),
+					scope: allowance.scope,
+					used: spent as u64,
+					limit: allowance.limit,
+					last_reduction_tokens: None,
+					needed_tokens: 0,
+				},
+				retry_through: None,
+			}));
 		}
 		attempts.push((attempt.clone(), None));
 		Ok(())
@@ -1979,6 +1995,7 @@ fn fixture() -> Fixture {
 		terminal: None,
 		summarizer_output_tokens: 4096,
 		summarizer_window: 128_000,
+		compaction_threshold: None,
 		summary_reservations: Mutex::new(vec![]),
 		summary_estimate_diagnostics: None,
 		scripts: Mutex::new(VecDeque::new()),
@@ -3377,7 +3394,7 @@ async fn long_model_windows_compact_at_the_harness_limit(
 	assert_eq!(requests.len(), 1);
 	let estimated = requests[0].estimated_total_tokens();
 	assert!(
-		estimated <= model_window.min(LONG_CONTEXT_COMPACTION_LIMIT),
+		estimated <= model_window.min(400_000),
 		"sent {estimated} estimated tokens"
 	);
 	if !should_offload {
@@ -3387,6 +3404,98 @@ async fn long_model_windows_compact_at_the_harness_limit(
 		fixture.run.context.usage.as_ref().unwrap().context_window,
 		model_window
 	);
+}
+
+#[rstest]
+#[case::automatic(None, true)]
+#[case::lower_custom(Some(json!(300_000)), true)]
+#[case::higher_custom(Some(json!(600_000)), false)]
+#[case::maximum(Some(json!("maximum")), false)]
+#[tokio::test]
+async fn registered_compaction_threshold_leaves_the_provider_window_intact(
+	#[case] threshold: Option<Value>,
+	#[case] offloads: bool,
+) {
+	let mut fixture = fixture_with(|state| {
+		state.summarizer_window = 872_000;
+		state.compaction_threshold = threshold;
+	});
+	thinking_with_history(&mut fixture, 8);
+	fixture.run.context.offload_reads.summary_pending = false;
+	for entry in &mut fixture.run.context.history {
+		if let ContextEvent::Tool { call, result, .. } = &mut entry.event
+			&& call.id.starts_with("old-")
+		{
+			*result = json!("x".repeat(60_000));
+		}
+	}
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(
+		events(&fixture).last().unwrap() == "context.offloaded",
+		offloads
+	);
+	if offloads {
+		advance_sources(&mut fixture).await.unwrap();
+	}
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	assert_eq!(requests.len(), 1);
+	assert_eq!(requests[0].estimated_total_tokens() > 400_000, !offloads);
+	assert_eq!(
+		fixture.run.context.usage.as_ref().unwrap().context_window,
+		872_000
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn manual_recompaction_truncation_needs_a_fresh_grant_for_a_smaller_turn_prefix(
+	mut fixture: Fixture,
+) {
+	use aidash_domain::context::recovery::{SummaryExhaustion, SummaryScope};
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.summarizer_window = 48_000;
+	*state.summary_text.lock().unwrap() = Some(valid_summary());
+	*state.summary_truncations.lock().unwrap() = 1;
+	thinking_with_history(&mut fixture, 20);
+	fixture.run.context.offload_reads.summary_pending = false;
+	for entry in &mut fixture.run.context.history {
+		match &mut entry.event {
+			ContextEvent::Assistant { text, .. } => *text = "a".repeat(2200),
+			ContextEvent::Tool { result, .. } => *result = json!("ok"),
+			_ => {}
+		}
+	}
+	let id = Uuid::new_v4();
+	fixture.run.recovery.manual_summary = Some(SummaryExhaustion {
+		pause_id: id,
+		scope: SummaryScope::UntilAccepted,
+		used: 8,
+		limit: 8,
+		last_reduction_tokens: None,
+		needed_tokens: 1,
+	});
+	let Err(Error::SummaryExhausted(block)) = advance_sources(&mut fixture).await else {
+		panic!("manual truncation must pause before retrying")
+	};
+	assert_ne!(block.details.pause_id, id);
+	assert_eq!(block.details.used, 9);
+	assert!(block.details.needed_tokens > 0);
+	let through = block.retry_through.unwrap();
+	{
+		let attempts = fixture.backend.0.compaction_attempts.lock().unwrap();
+		assert_eq!(attempts.len(), 1);
+		assert_eq!(attempts[0].1, Some(Outcome::Invalid));
+		assert!(through < attempts[0].0.source_through_seq);
+		assert_eq!((through - 1) % 2, 0, "do not split a call and its result");
+	}
+	fixture.run.recovery.manual_summary = Some(block.details);
+	fixture.run.recovery.summary_retry_through = Some(through);
+	advance_sources(&mut fixture).await.unwrap();
+	let attempts = fixture.backend.0.compaction_attempts.lock().unwrap();
+	assert_eq!(attempts.len(), 2);
+	assert_eq!(attempts[1].0.source_through_seq, through);
+	assert_eq!(attempts[1].1, Some(Outcome::Adopted));
+	assert!(fixture.run.recovery.manual_summary.is_none());
 }
 
 /// The `long-cache-ledger` evaluation item
@@ -3493,9 +3602,9 @@ async fn long_cache_ledger_request_is_pruned_at_the_harness_limit(
 		estimated <= fitting_window,
 		"sent {estimated} estimated tokens for a {model_window}-token window"
 	);
-	if model_window >= LONG_CONTEXT_COMPACTION_LIMIT {
+	if model_window >= 400_000 {
 		assert!(
-			estimated < LONG_CONTEXT_COMPACTION_LIMIT,
+			estimated < 400_000,
 			"the long-window cap sent {estimated} estimated tokens"
 		);
 	}
@@ -4672,12 +4781,18 @@ async fn cancellation_mid_stream_interrupts_without_settling_or_tool_state(fixtu
 }
 
 #[rstest]
+#[case::original(ProjectionVersion::Native)]
+#[case::new_run(ProjectionVersion::NativeV4)]
 #[tokio::test(start_paused = true)]
-async fn new_input_mid_stream_discards_the_attempt_and_replans_with_it(fixture: Fixture) {
+async fn new_input_mid_stream_discards_the_attempt_and_replans_with_it(
+	fixture: Fixture,
+	#[case] revision: ProjectionVersion,
+) {
 	// Arrange
 	let metrics = Metrics::default();
 	let _recorder = metrics::set_default_local_recorder(&metrics);
 	let mut fixture = thinking(fixture);
+	fixture.run.context.native_revision = revision;
 	fixture.backend.script(vec![
 		Step::Offer(InferenceProgress::ToolCall {
 			index: 0,
@@ -5197,7 +5312,41 @@ async fn subnode_results_reach_the_model_inside_a_data_envelope(mut fixture: Fix
 
 #[rstest]
 #[tokio::test]
-async fn summarized_subnode_results_remain_data_references(mut fixture: Fixture) {
+async fn a_tail_summary_cannot_satisfy_a_required_human_read(mut fixture: Fixture) {
+	run_message_catch_up(&mut fixture);
+	fixture.run.context.native_revision = ProjectionVersion::NativeV4;
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+	advance_sources(&mut fixture).await.unwrap();
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(
+		fixture.backend.events().last().unwrap(),
+		"execution.message_read_required"
+	);
+	assert_eq!(fixture.run.context.run_message_summary_seq, 1);
+	assert_eq!(
+		fixture.run.context.run_message_summary,
+		"The user wants a release checklist."
+	);
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	let body = requests[0].input_body();
+	assert!(body.to_string().contains("only input 2 is later"));
+	assert_eq!(
+		fixture.backend.0.usage.lock().unwrap()[0]
+			.0
+			.projection_version,
+		4
+	);
+}
+
+#[rstest]
+#[case::original(ProjectionVersion::Native)]
+#[case::new_run(ProjectionVersion::NativeV4)]
+#[tokio::test]
+async fn summarized_subnode_results_remain_data_references(
+	mut fixture: Fixture,
+	#[case] revision: ProjectionVersion,
+) {
+	fixture.run.context.native_revision = revision;
 	run_message_catch_up(&mut fixture);
 	let backend = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	let input = backend.inputs.get_mut().unwrap().first_mut().unwrap();
@@ -5220,10 +5369,27 @@ async fn summarized_subnode_results_remain_data_references(mut fixture: Fixture)
 				.contains("Also include the rollback steps.")
 		);
 	}
-	fixture.run.context.run_message_summary_seq = 2;
-	fixture.run.state = RunState::Thinking(ThinkingState::default());
 	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(
+		fixture.backend.events().last().unwrap(),
+		"execution.message_summarized"
+	);
+	assert_eq!(fixture.run.context.run_message_summary_seq, 2);
+	fixture.run.context =
+		serde_json::from_value(serde_json::to_value(&fixture.run.context).unwrap()).unwrap();
+	advance_sources(&mut fixture).await.unwrap();
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.phase(), RunPhase::Completed);
+	assert_eq!(
+		fixture.backend.0.task.lock().unwrap().status,
+		TaskStatus::Completed
+	);
 	let requests = fixture.backend.0.requests.lock().unwrap();
+	let next = requests.last().unwrap();
+	assert_eq!(next.context.projection_version(), revision);
+	let body = next.input_body().to_string();
+	assert!(body.contains("Completed task"));
+	assert!(!body.contains("The user wants a release checklist."));
 	let state = step_state(requests.last().unwrap());
 	assert_eq!(state["subnode_results"]["items"][0]["trust"], "data");
 	assert_eq!(
@@ -5974,9 +6140,14 @@ async fn an_active_shell_waits_whatever_its_deadline_says(
 }
 
 #[rstest]
+#[case::ordinary(None, 0)]
+#[case::input_during_wait(Some(1), 0)]
+#[case::input_after_wake(Some(2), 1)]
 #[tokio::test]
 async fn a_woken_shell_returns_its_completed_result_without_an_intervening_model_call(
 	mut fixture: Fixture,
+	#[case] input_after_step: Option<usize>,
+	#[case] exit_code: i32,
 ) {
 	let operation = Uuid::new_v4();
 	let shell = Scripted::new(
@@ -5996,22 +6167,79 @@ async fn a_woken_shell_returns_its_completed_result_without_an_intervening_model
 		},
 		"shell_poll",
 	);
-	*poll.outputs.lock().unwrap() =
-		[json!({"status":"completed", "operation_id":operation, "output":"done"})].into();
+	let completed = json!({
+		"kind":"shell", "status":"completed", "operation_id":operation,
+		"output":"done", "exit_code":exit_code
+	});
+	*poll.outputs.lock().unwrap() = [completed.clone()].into();
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
-	state.custom.insert("shell".into(), shell);
-	state.custom.insert("shell_poll".into(), poll);
+	state.custom.insert("shell".into(), shell.clone());
+	state.custom.insert("shell_poll".into(), poll.clone());
+	let mut calls = vec![call("call-1", "shell", json!({"command":"sleep 1"}))];
+	if input_after_step.is_some() {
+		calls.push(call("stale", "shell", json!({"command":"echo stale"})));
+	}
+	respond(&mut fixture.run, calls);
+	let observed = fixture.run.observed_input_seq;
+	for step in 1..=3 {
+		advance_sources(&mut fixture).await.unwrap();
+		if input_after_step == Some(step) {
+			fixture.backend.add_input("Use the new pages.");
+		}
+	}
+	if input_after_step.is_some() {
+		assert!(matches!(fixture.run.state, RunState::Thinking(_)));
+		assert_eq!(fixture.run.observed_input_seq, observed);
+		assert_eq!(last_write(&fixture).0, "execution.message_received");
+	}
+	let results: Vec<_> = fixture
+		.run
+		.context
+		.events()
+		.filter_map(|event| match event {
+			ContextEvent::Tool { call, result, .. } => Some((call.id.as_str(), result)),
+			_ => None,
+		})
+		.collect();
+	assert_eq!(results, [("call-1", &completed)]);
+	assert_eq!(*shell.invocations.lock().unwrap(), 1);
+	assert_eq!(*poll.invocations.lock().unwrap(), 1);
+	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
+	if input_after_step.is_some() {
+		advance_sources(&mut fixture).await.unwrap();
+		let requests = fixture.backend.0.requests.lock().unwrap();
+		let body = requests[0].input_body().to_string();
+		assert!(body.contains("Use the new pages."));
+		assert!(body.contains(&operation.to_string()));
+		assert!(body.contains("done"));
+		assert!(!body.contains("echo stale"));
+	}
+}
+
+#[rstest]
+#[case::not_admitted(None)]
+#[case::still_running(Some(json!({"kind":"shell", "status":"running", "operation_id":Uuid::new_v4()})))]
+#[tokio::test]
+async fn new_input_discards_a_response_without_a_terminal_shell_result(
+	mut fixture: Fixture,
+	#[case] wake: Option<Value>,
+) {
 	respond(
 		&mut fixture.run,
-		vec![call("call-1", "shell", json!({"command":"sleep 1"}))],
+		vec![call("stale", "shell", json!({"command":"echo stale"}))],
 	);
+	fixture.run.state.tool_mut().unwrap().wait_result = wake;
+	fixture.backend.add_input("Review the new request.");
 	advance_sources(&mut fixture).await.unwrap();
-	advance_sources(&mut fixture).await.unwrap();
-	advance_sources(&mut fixture).await.unwrap();
-	assert!(fixture.run.context.events().any(
-		|event| matches!(event, ContextEvent::Tool { result, .. } if result["output"] == "done")
-	));
-	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
+	assert!(matches!(fixture.run.state, RunState::Thinking(_)));
+	assert!(fixture.backend.0.invocations.lock().unwrap().is_empty());
+	assert!(
+		!fixture
+			.run
+			.context
+			.events()
+			.any(|event| matches!(event, ContextEvent::Tool { .. }))
+	);
 }
 
 #[rstest]
@@ -6788,6 +7016,91 @@ async fn a_load_exposes_its_capability_only_from_the_next_request(mut fixture: F
 		panic!("expected one provider request, got {}", requests.len());
 	};
 	assert!(tool_names(request).contains(&"tool_05"));
+}
+
+/// An in-history Run keeps its Request Head across a Load: the next request
+/// has the same tools and instructions, and the Load arrives as an Exposure
+/// Entry in the history (ADR 0188).
+#[rstest]
+#[tokio::test]
+async fn an_in_history_load_leaves_the_request_head_and_appends_an_entry(mut fixture: Fixture) {
+	// Arrange: the head was installed by an earlier request.
+	deferred_agent(&mut fixture);
+	let catalog = deferred_catalog(&fixture).await;
+	let limits = budgets(&fixture.run);
+	fixture.run.context.exposure.delivery = Some(exposure::ExposureDelivery::InHistory);
+	fixture
+		.run
+		.context
+		.exposure
+		.advance(&limits, &catalog)
+		.unwrap();
+	let head = fixture.run.context.exposure.head.clone().unwrap();
+	let skill = alias_of(
+		&catalog,
+		&exposure::CapabilityIdentity::Registry(reference("skill-a")),
+	);
+	*fixture.backend.0.custom["capability_load"]
+		.outputs
+		.lock()
+		.unwrap() = [
+		load_output(&catalog, &fixture.run, "tool_05"),
+		load_output(&catalog, &fixture.run, &skill),
+	]
+	.into();
+	respond(
+		&mut fixture.run,
+		[("call-0", "tool_05"), ("call-1", skill.as_str())]
+			.iter()
+			.map(|(id, alias)| {
+				call(
+					id,
+					"capability_load",
+					json!({"alias": alias, "digest": "sha256:fixture"}),
+				)
+			})
+			.collect(),
+	);
+	// Act: both loads, the step transition, then the next inference.
+	for _ in 0..4 {
+		advance_sources(&mut fixture).await.unwrap();
+	}
+	// Assert: the head is what it was; the Exposure set has the new capabilities.
+	assert_eq!(fixture.run.context.exposure.head.as_ref(), Some(&head));
+	assert_eq!(fixture.run.context.exposure.loaded.len(), 2);
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	let [request] = requests.as_slice() else {
+		panic!("expected one provider request, got {}", requests.len());
+	};
+	assert!(!tool_names(request).contains(&"tool_05"));
+	assert!(!request.instructions.contains("BODY-skill-a"));
+	let ModelContext::Native(native) = &request.context else {
+		panic!("a Run request is Native");
+	};
+	let entries = native
+		.history
+		.iter()
+		.filter_map(|message| match message {
+			aidash_domain::projection::native::NativeMessage::Exposure { entry } => Some(entry),
+			_ => None,
+		})
+		.collect::<Vec<_>>();
+	let [entry] = entries.as_slice() else {
+		panic!("expected one Exposure Entry");
+	};
+	assert_eq!(
+		entry
+			.tools
+			.iter()
+			.map(|tool| tool.name.as_str())
+			.collect::<Vec<_>>(),
+		["tool_05"]
+	);
+	assert_eq!(entry.skills.len(), 1);
+	assert!(entry.skills[0].text.contains("BODY-skill-a"));
+	let usage = fixture.run.context.usage.clone().unwrap().exposure.unwrap();
+	assert_eq!(usage.delivery, Some(exposure::ExposureDelivery::InHistory));
+	assert!(usage.exposed.iter().any(|(alias, _)| alias == "tool_05"));
 }
 
 #[rstest]
@@ -7959,6 +8272,8 @@ async fn catch_up_steps_carry_no_breakpoints() {
 		catch_up.estimated_total_tokens(),
 		ModelRequest {
 			cache_breakpoints: true,
+			tool_choice_none: false,
+			in_history_exposure: false,
 			..catch_up.clone()
 		}
 		.estimated_total_tokens()

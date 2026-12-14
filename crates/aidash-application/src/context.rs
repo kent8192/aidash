@@ -115,7 +115,7 @@ pub fn compact(
 	// Compaction rewrites history the provider already cached, so this is the
 	// one step that also drops the reasoning of older Model Turns (#942).
 	let reasoning_dropped = drop_old_reasoning(&mut candidate, fitting);
-	let older = offload::batch(
+	let (older, older_changed) = offload::batch_with_changes(
 		&mut candidate,
 		fitting.budget.window,
 		fitting.policy.offload_target_permille,
@@ -125,13 +125,17 @@ pub fn compact(
 		|value| fitting.size(value),
 	);
 	batch.ranges.extend(older.ranges);
-	// Keeping a larger arrival window can leave the newest turn too large
-	// even after older results have been offloaded.
-	if intake_window > fitting.budget.window && !fitting.fits(&candidate) {
+	// Offloading older material can still leave the newest turn's results
+	// over the fitting window even when intake and fitting windows are equal (#1661).
+	if !fitting.fits(&candidate) {
 		let newest = offload::newest_results(&mut candidate, step, |value| fitting.fits(value));
 		batch.ranges.extend(newest.ranges);
 	}
-	if !batch.ranges.is_empty() || reasoning_dropped {
+	batch
+		.ranges
+		.sort_by_key(|range| (range.from_seq, range.through_seq));
+	batch.ranges.dedup();
+	if !batch.ranges.is_empty() || reasoning_dropped || older_changed {
 		candidate.compactions = candidate.compactions.saturating_add(1);
 	}
 	if fitting.fits(&candidate) {
@@ -381,6 +385,8 @@ pub fn summary_request(plan: &SummaryPlan, pinned: &Value, max_tokens: u32) -> M
 		content_parts: vec![],
 		cache_scope: None,
 		cache_breakpoints: false,
+		tool_choice_none: false,
+		in_history_exposure: false,
 		routing_run: None,
 		// Recovery owns context reduction for every projection.
 		disable_provider_transforms: true,

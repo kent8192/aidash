@@ -569,3 +569,369 @@ fn a_main_request_with_provider_tools_is_never_continued() {
 	}];
 	assert!(super::super::continue_request(with_provider_tools, &plan, &pinned, 2048).is_none());
 }
+
+#[test]
+fn equal_window_offloads_newest_turn_results_after_saving_and_reconstructing() {
+	// Arrange: one Model Turn whose two tool results each fit intake's 25%
+	// share alone, while together with instructions and reply room they exceed
+	// the equal fitting window.
+	let mut context = Context::default();
+	context.push(ContextEvent::Assistant {
+		provider_activity: vec![],
+		epoch: 1,
+		text: String::new(),
+		calls: vec!["big".into(), "small".into()],
+		reasoning: None,
+	});
+	context.push(ContextEvent::tool(call("big"), json!("b".repeat(16_000))));
+	context.push(ContextEvent::tool(call("small"), json!("s".repeat(4_000))));
+	context.journal.inferred_through = context.journal.head;
+
+	let pinned = json!({"task": {"id": "t", "description": "Fit equal window"}});
+	let policy = recovery_policy(true);
+	let instructions = "i".repeat(75_000);
+	let window = 100_000;
+	let budget = RequestBudget {
+		input_format: Default::default(),
+		window,
+		instructions: &instructions,
+		tools: &[],
+		reply_room: 4_000,
+		projection: &NATIVE,
+		estimate: Default::default(),
+	};
+	let fitting = Fitting {
+		budget: &budget,
+		pinned: &pinned,
+		policy: &policy,
+	};
+	assert!(!fitting.fits(&context));
+	assert!(
+		budget
+			.request(&context, &pinned)
+			.ensure_fits(window)
+			.is_err()
+	);
+
+	// Act: equal intake and fitting windows still offload only the largest
+	// eligible result of the newest turn until the request fits.
+	let Compaction::Offloaded {
+		context: offloaded,
+		batch,
+	} = super::super::compact(&context, &fitting, window, 1).unwrap()
+	else {
+		panic!("expected newest-turn offload to fit the equal window");
+	};
+
+	// Assert: exact new range, call/result pairing intact, smaller result kept.
+	assert_eq!(
+		batch.ranges,
+		vec![super::super::offload::JournalRange {
+			from_seq: 2,
+			through_seq: 2,
+		}]
+	);
+	assert!(matches!(
+		&offloaded.history[1].event,
+		ContextEvent::Tool { call, result, .. } if call.id == "big" && super::super::offload::is_marker(result)
+	));
+	assert!(matches!(
+		&offloaded.history[2].event,
+		ContextEvent::Tool { call, result, .. } if call.id == "small" && result == &json!("s".repeat(4_000))
+	));
+
+	// Save and reconstruct the durable context and verify request fitting.
+	let reconstructed: Context =
+		serde_json::from_value(serde_json::to_value(&*offloaded).unwrap()).unwrap();
+	assert!(fitting.fits(&reconstructed));
+	let request = budget.request(&reconstructed, &pinned);
+	request.ensure_fits(window).unwrap();
+	let aidash_domain::provider::ModelContext::Native(native) = &request.context else {
+		panic!("expected native request");
+	};
+	check_model_turns(&native.history).unwrap();
+	assert!(matches!(
+		super::super::compact(&reconstructed, &fitting, window, 2).unwrap(),
+		Compaction::Fits
+	));
+}
+
+#[rstest::rstest]
+#[case::without_summary(false)]
+#[case::with_summary(true)]
+fn grouped_old_step_states_and_evidence_fit_and_survive_reconstruction(#[case] with_summary: bool) {
+	// Arrange: 150 historical steps whose states and evidence are below the
+	// individual marker size or already offloaded, plus one Model Turn and
+	// latest state.
+	let mut context = Context::default();
+	let mut tasks = Vec::new();
+	for step in 0..150 {
+		tasks.push(json!({"title": format!("task-{step}"), "note": "n".repeat(120)}));
+		let mut step_pinned = json!({
+			"task": {"description": "Ship the release"},
+			"agent_state": {"step": step, "note": "s".repeat(120)},
+			"thread": {"tasks": tasks.clone()},
+		});
+		aidash_domain::projection::native::record_step_state(&mut context, &step_pinned);
+		aidash_domain::projection::native::record_evidence(
+			&mut context,
+			&mut step_pinned,
+			usize::MAX,
+		);
+		if with_summary {
+			let id = format!("turn-{step}");
+			context.push(ContextEvent::Assistant {
+				provider_activity: vec![],
+				epoch: step as i64,
+				text: String::new(),
+				calls: vec![id.clone()],
+				reasoning: None,
+			});
+			context.push(ContextEvent::tool(call(&id), json!("ok")));
+		}
+	}
+	if !with_summary {
+		context.push(ContextEvent::Assistant {
+			provider_activity: vec![],
+			epoch: 150,
+			text: String::new(),
+			calls: vec!["latest-turn".into()],
+			reasoning: None,
+		});
+		context.push(ContextEvent::tool(call("latest-turn"), json!("ok")));
+	}
+	context.journal.inferred_through = context.journal.head;
+
+	if with_summary {
+		// Absorb the first 149 turns into an Execution Summary, leaving their
+		// historical step states and evidence outside the summary and one
+		// remaining Model Turn after it.
+		let summary_pinned = json!({"task": {"description": "Ship the release"}});
+		let big_budget = budget(1_000_000);
+		let policy = recovery_policy(true);
+		let big_fitting = Fitting {
+			budget: &big_budget,
+			pinned: &summary_pinned,
+			policy: &policy,
+		};
+		let mut plan = *super::super::summary_plan(context.clone(), &big_fitting).unwrap();
+		// Keep only 1 turn out of the 150 turns so 1 turn remains after summary.
+		plan.absorbed = native_summary_candidates(&context, 1);
+		let (adopted, _) = summary_candidate(
+			&plan,
+			&summary_text(&[], &[], &[]),
+			Default::default(),
+			summarizer(),
+			1024,
+			&big_fitting,
+		)
+		.unwrap();
+		context = adopted;
+	}
+
+	// Pre-offload the oldest StepState so we also verify no re-offloads.
+	let pre_offloaded_seq = context.history[0].seq;
+	if let ContextEvent::StepState { state, .. } = &mut context.history[0].event {
+		*state = super::super::offload::marker(pre_offloaded_seq, state);
+	}
+
+	let latest_pinned = json!({
+		"task": {"description": "Ship the release"},
+		"agent_state": {"step": 149, "note": "s".repeat(120)},
+		"thread": {"tasks": tasks},
+	});
+	// Size the window above the grouped + latest request, but well below the
+	// baseline ungrouped history and individual headless markers.
+	let baseline_tokens = budget(usize::MAX)
+		.request(&context, &latest_pinned)
+		.estimated_total_tokens();
+	let window = baseline_tokens / 2;
+	assert!(baseline_tokens > window);
+	let budget = budget(window);
+	let policy = recovery_policy(true);
+	let fitting = Fitting {
+		budget: &budget,
+		pinned: &latest_pinned,
+		policy: &policy,
+	};
+	assert!(!fitting.fits(&context));
+
+	// Act
+	let Compaction::Offloaded {
+		context: offloaded,
+		batch,
+	} = super::super::compact(&context, &fitting, window, 150).unwrap()
+	else {
+		panic!("expected historical state/evidence reduction to fit");
+	};
+
+	// Assert: exact newly offloaded seqs, no re-offloads, latest state intact.
+	assert!(!batch.ranges.is_empty());
+	assert!(batch.ranges.iter().all(|r| r.from_seq == r.through_seq));
+	assert!(!batch.ranges.iter().any(|r| r.from_seq == pre_offloaded_seq));
+
+	let mut reconstructed: Context =
+		serde_json::from_value(serde_json::to_value(&*offloaded).unwrap()).unwrap();
+	assert!(fitting.fits(&reconstructed));
+	let request = budget.request(&reconstructed, &latest_pinned);
+	request.ensure_fits(window).unwrap();
+	let aidash_domain::provider::ModelContext::Native(native) = &request.context else {
+		panic!("expected native request");
+	};
+	check_model_turns(&native.history).unwrap();
+	assert!(native.history.iter().any(|msg| matches!(
+		msg,
+		NativeMessage::Data { envelope, .. }
+			if envelope.content["contract"] == aidash_domain::context::offload::RANGE_MARKER_CONTRACT
+	)));
+
+	// Latest state, evidence digests, and delivery status stay consistent.
+	assert!(!aidash_domain::projection::native::record_step_state(
+		&mut reconstructed,
+		&latest_pinned
+	));
+	let mut probe_pinned = latest_pinned.clone();
+	assert_eq!(
+		aidash_domain::projection::native::record_evidence(
+			&mut reconstructed,
+			&mut probe_pinned,
+			usize::MAX
+		),
+		0
+	);
+	assert_eq!(reconstructed.history.len(), offloaded.history.len());
+	let delivered = aidash_domain::projection::native::delivered_evidence(
+		&reconstructed,
+		&latest_pinned,
+		"thread",
+	)
+	.unwrap();
+	assert_eq!(delivered["tasks"][0], Value::Null);
+	assert!(matches!(
+		super::super::compact(&reconstructed, &fitting, window, 151).unwrap(),
+		Compaction::Fits
+	));
+}
+
+#[test]
+fn mandatory_content_over_window_pauses_with_context_unreducible() {
+	let mut context = Context::default();
+	let mut pinned = json!({
+		"task": {"description": "Mandatory"},
+		"agent_state": {"step": 1},
+		"run_messages": [{"seq": 1, "content": "m".repeat(5_000)}],
+	});
+	aidash_domain::projection::native::record_step_state(&mut context, &pinned);
+	aidash_domain::projection::native::record_evidence(&mut context, &mut pinned, usize::MAX);
+	context.push(ContextEvent::Assistant {
+		provider_activity: vec![],
+		epoch: 1,
+		text: String::new(),
+		calls: vec!["only".into()],
+		reasoning: None,
+	});
+	context.push(ContextEvent::tool(call("only"), json!("r".repeat(20_000))));
+	// Even after newest tool offload, mandatory instructions + reply room +
+	// un-inferred run_messages exceed the window, and no older turn exists.
+	let instructions = "i".repeat(30_000);
+	let window = 20_000;
+	let budget = RequestBudget {
+		input_format: Default::default(),
+		window,
+		instructions: &instructions,
+		tools: &[],
+		reply_room: 4_000,
+		projection: &NATIVE,
+		estimate: Default::default(),
+	};
+	let policy = recovery_policy(true);
+	let fitting = Fitting {
+		budget: &budget,
+		pinned: &pinned,
+		policy: &policy,
+	};
+	let before = context.clone();
+	assert!(matches!(
+		super::super::compact(&context, &fitting, window, 1),
+		Err(Error::Context(Failure::ContextUnreducible))
+	));
+	assert_eq!(json!(context), json!(before));
+}
+
+#[test]
+fn equal_windows_recover_one_result_after_the_summary_without_changing_reply_room() {
+	let pinned = json!({"task":{"description":"Continue the task plan"}});
+	let mut policy = recovery_policy(true);
+	policy.preserve_recent = 1;
+	let mut budget = budget(272_000);
+	budget.reply_room = 68_000;
+	budget.instructions = "";
+	let fitting = Fitting {
+		budget: &budget,
+		pinned: &pinned,
+		policy: &policy,
+	};
+	let plan = super::super::summary_plan(turns(8), &fitting).unwrap();
+	let (mut context, _) = summary_candidate(
+		&plan,
+		&summary_text(&[], &[], &[]),
+		Default::default(),
+		summarizer(),
+		1024,
+		&fitting,
+	)
+	.unwrap();
+	// Replace the single recent turn with a fresh task-plan read.
+	let through = context
+		.execution_summary
+		.as_ref()
+		.unwrap()
+		.source
+		.through_seq;
+	context.history.retain(|entry| entry.seq <= through);
+	context.journal.head = through;
+	context.journal.inferred_through = through;
+	context.push(ContextEvent::Assistant {
+		provider_activity: vec![],
+		epoch: 9,
+		text: "Check progress".into(),
+		calls: vec!["plan".into()],
+		reasoning: None,
+	});
+	let original = json!("z".repeat(32_000));
+	context.push(ContextEvent::tool(call("plan"), original.clone()));
+	assert!(
+		super::super::offload::intake(&mut context.clone(), budget.window, 1, 108)
+			.ranges
+			.is_empty()
+	);
+	let padding = "p".repeat(budget.window + 1 - fitting.size(&context));
+	budget.instructions = &padding;
+	let fitting = Fitting {
+		budget: &budget,
+		pinned: &pinned,
+		policy: &policy,
+	};
+	assert_eq!(fitting.size(&context), budget.window + 1);
+	let Compaction::Offloaded {
+		context: reduced,
+		batch,
+	} = super::super::compact(&context, &fitting, budget.window, 108).unwrap()
+	else {
+		panic!("the last result must be eligible")
+	};
+	assert_eq!(batch.ranges.len(), 1);
+	assert_eq!(batch.ranges[0].from_seq, through + 2);
+	assert_eq!(batch.ranges[0].through_seq, through + 2);
+	assert_eq!(rendered_turns(&reduced), vec![vec!["plan".to_owned()]]);
+	assert_eq!(reduced.execution_summary, context.execution_summary);
+	assert!(
+		matches!(context.events().last(), Some(ContextEvent::Tool {result,..}) if result == &original)
+	);
+	assert!(fitting.fits(&reduced));
+	assert_eq!(budget.request(&reduced, &pinned).max_output_tokens, 68_000);
+	assert!(matches!(
+		super::super::compact(&reduced, &fitting, budget.window, 108),
+		Ok(Compaction::Fits)
+	));
+}

@@ -19,6 +19,7 @@ pub struct TenantExecutionSettings {
 	pub topology_max_rounds: i32,
 	#[field(null = true)]
 	pub disabled_preinstalled_tools: Option<reinhardt::db::orm::Json<serde_json::Value>>,
+	#[field(null = true)]
 	pub task_pod: Option<reinhardt::db::orm::Json<serde_json::Value>>,
 	#[field]
 	pub revision: i64,

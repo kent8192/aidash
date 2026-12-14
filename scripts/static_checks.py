@@ -5,7 +5,7 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|runner-codes|flattened-errors|migrations|boundaries|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|runner-codes|flattened-errors|migrations|model-fields|boundaries|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
 """
 
 import argparse
@@ -257,6 +257,33 @@ def tracked(root, *pathspecs):
     return [name for name in output.decode().split("\0") if name]
 
 
+MODEL = re.compile(r"^\s*#\[(?:reinhardt::)?model(?:_config)?\b")
+MODEL_FIELD = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?((?:r#)?\w+)\s*:(?!:)")
+
+
+def check_model_fields(root):
+    """Require explicit Reinhardt attributes, including on private and nullable fields."""
+    errors = []
+    for name in tracked(root, "server/src/*.rs", "enterprise/*/src/*.rs", "crates/*/src/*.rs"):
+        source = (root / name).read_text()
+        if "model" not in source:
+            continue
+        in_model = annotated = False
+        for number, line in enumerate(source.splitlines(), 1):
+            if MODEL.match(line):
+                in_model, annotated = True, False
+            elif in_model:
+                if line.strip().startswith("}"):
+                    in_model = False
+                elif re.match(r"^\s*#\[(?:field|rel)\b", line):
+                    annotated = True
+                elif field := MODEL_FIELD.match(line):
+                    if not annotated:
+                        errors.append(f"{name}:{number}: annotate {field[1]} with #[field] or #[rel]")
+                    annotated = False
+    return errors
+
+
 def check_mod_rs(root):
     return [
         f"{name}: use module.rs with a sibling module/ directory, not module/mod.rs (AGENTS.md)"
@@ -390,6 +417,7 @@ CHECKS = {
     "flattened-errors": check_flattened_errors,
     "migrations": check_migrations,
     "boundaries": check_boundaries,
+    "model-fields": check_model_fields,
     "mod-rs": check_mod_rs,
     "route-middleware": check_route_middleware,
     "clippy-alignment": check_clippy_alignment,

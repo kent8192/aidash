@@ -7,6 +7,9 @@ use std::time::Duration;
 
 /// Streaming applies to model configs that do not choose explicitly.
 pub const STREAMING_DEFAULT: bool = true;
+/// Default ordinary-inference compaction ceiling in tokens when
+/// `compaction_threshold` is omitted (ADR 0125).
+pub const AUTOMATIC_COMPACTION_THRESHOLD: usize = 400_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -59,6 +62,12 @@ pub struct ModelConfig {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub reasoning_passback: Option<bool>,
 	pub context_window: usize,
+	/// Compaction Threshold for ordinary Run inference (ADR 0125). Omitted
+	/// means Automatic (`min(400_000, context_window)`), `"maximum"` means the
+	/// entire `context_window`, and a positive integer sets a custom ceiling up
+	/// to `context_window`.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub compaction_threshold: Option<CompactionThreshold>,
 	/// Maximum completion size supported by the provider.
 	pub provider_max_output_tokens: u32,
 	pub modalities: Vec<String>,
@@ -97,6 +106,49 @@ pub enum WireApi {
 	Responses,
 }
 
+/// Configured Compaction Threshold for ordinary Run inference (ADR 0125).
+/// Omitting the field selects Automatic (`min(400_000, context_window)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(from = "CompactionThresholdWire", into = "CompactionThresholdWire")]
+#[schemars(with = "CompactionThresholdWire")]
+pub enum CompactionThreshold {
+	/// Compact only at the Registered Context Window.
+	Maximum,
+	/// Explicit positive token count up to and including `context_window`.
+	Custom(usize),
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+enum CompactionThresholdWire {
+	Named(CompactionThresholdName),
+	Custom(usize),
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum CompactionThresholdName {
+	Maximum,
+}
+
+impl From<CompactionThresholdWire> for CompactionThreshold {
+	fn from(value: CompactionThresholdWire) -> Self {
+		match value {
+			CompactionThresholdWire::Named(CompactionThresholdName::Maximum) => Self::Maximum,
+			CompactionThresholdWire::Custom(tokens) => Self::Custom(tokens),
+		}
+	}
+}
+
+impl From<CompactionThreshold> for CompactionThresholdWire {
+	fn from(value: CompactionThreshold) -> Self {
+		match value {
+			CompactionThreshold::Maximum => Self::Named(CompactionThresholdName::Maximum),
+			CompactionThreshold::Custom(tokens) => Self::Custom(tokens),
+		}
+	}
+}
+
 /// A model route's declared prompt-caching behavior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -121,6 +173,25 @@ pub const EXPLICIT_CACHE_PREFIXES: &[&str] = &["anthropic/", "openai/gpt-5.6", "
 /// The prefixes above whose provider also writes through the last message of
 /// every unmarked request, at the same premium. Their requests use explicit mode.
 const EXPLICIT_ONLY_CACHE_PREFIXES: &[&str] = &["openai/gpt-5.6", "openai/gpt-6"];
+
+/// A wire route that could carry Exposure Entries instead of rebuilding the
+/// Request Head (ADR 0188). Each has its own live probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExposureRoute {
+	/// The ChatGPT plan backend, through the Responses API.
+	ChatGptPlan,
+	/// OpenRouter's Responses API.
+	OpenRouterResponses,
+	/// OpenRouter Chat Completions with an `anthropic/` model.
+	OpenRouterChatAnthropic,
+	/// OpenRouter Chat Completions with any other model family.
+	OpenRouterChat,
+}
+
+/// Routes whose live probe confirmed cache reads past the Request Head and
+/// correct calls to appended tools. A route stays off until it is listed; its
+/// Runs then keep rebuilding the head on every Load and Unload.
+pub const IN_HISTORY_EXPOSURE_ROUTES: &[ExposureRoute] = &[];
 
 /// OpenRouter's normalized reasoning levels; omission retains the model default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -460,6 +531,31 @@ impl ModelConfig {
 		Ok(())
 	}
 
+	/// The Exposure Entry route this model's requests take, if any. A Keyless
+	/// endpoint has none.
+	pub fn exposure_route(&self) -> Option<ExposureRoute> {
+		if self.uses_plan_connection() {
+			return Some(ExposureRoute::ChatGptPlan);
+		}
+		if !self.is_openrouter() {
+			return None;
+		}
+		Some(if self.wire_api == Some(WireApi::Responses) {
+			ExposureRoute::OpenRouterResponses
+		} else if self.model_id.starts_with("anthropic/") {
+			ExposureRoute::OpenRouterChatAnthropic
+		} else {
+			ExposureRoute::OpenRouterChat
+		})
+	}
+
+	/// Whether Runs on this model deliver Load/Unload as Exposure Entries.
+	/// Off for every route until its probe passes (ADR 0188).
+	pub fn supports_in_history_exposure(&self) -> bool {
+		self.exposure_route()
+			.is_some_and(|route| IN_HISTORY_EXPOSURE_ROUTES.contains(&route))
+	}
+
 	/// Whether this route may receive `cache_control` breakpoints. Only an
 	/// OpenRouter route does; a Keyless endpoint never receives them (#1169).
 	pub fn accepts_cache_breakpoints(&self) -> bool {
@@ -717,6 +813,36 @@ impl ModelConfig {
 	pub fn reply_room(&self, window: usize) -> u32 {
 		self.provider_max_output_tokens
 			.min(u32::try_from(window / 4).unwrap_or(u32::MAX))
+	}
+
+	/// Validate that a custom Compaction Threshold is a positive integer within
+	/// the Registered Context Window (ADR 0125).
+	pub fn validate_compaction_threshold(&self) -> Result<()> {
+		if let Some(CompactionThreshold::Custom(tokens)) = self.compaction_threshold
+			&& (tokens == 0 || tokens > self.context_window)
+		{
+			return Err(Error::Invalid(format!(
+				"model {} compaction_threshold ({tokens}) must be between 1 and context_window ({})",
+				self.model_id, self.context_window
+			)));
+		}
+		Ok(())
+	}
+
+	/// Resolved ordinary-inference Compaction Threshold in tokens, bounded by
+	/// `context_window` (ADR 0125).
+	pub fn compaction_threshold(&self) -> usize {
+		match self.compaction_threshold {
+			None => self.context_window.min(AUTOMATIC_COMPACTION_THRESHOLD),
+			Some(CompactionThreshold::Maximum) => self.context_window,
+			Some(CompactionThreshold::Custom(tokens)) => {
+				if self.context_window == 0 {
+					0
+				} else {
+					tokens.clamp(1, self.context_window)
+				}
+			}
+		}
 	}
 }
 

@@ -12094,3 +12094,211 @@ async fn cross_node_run_pins_another_node_role_prompt_when_enabled(
 	);
 	p.close().await;
 }
+
+#[path = "support/summary_allowance.rs"]
+mod summary_allowance;
+
+async fn pause_remote_for_summary_exhaustion(
+	p: &Pair,
+	pause_id: Uuid,
+	scope: &str,
+	control_source: &str,
+) {
+	summary_allowance::pause_for_summary_exhaustion(
+		&p.b,
+		p.admission,
+		pause_id,
+		scope,
+		control_source,
+	)
+	.await;
+}
+async fn receiver_manual_recompaction_events(p: &Pair) -> Vec<Value> {
+	summary_allowance::manual_recompaction_events(&p.b, p.admission).await
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn federated_manual_recompaction_preserves_exhaustion_and_enforces_requester_and_peer_checks(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	p.step().await;
+	let pause_id = Uuid::new_v4();
+	pause_remote_for_summary_exhaustion(&p, pause_id, "until_accepted", "system").await;
+
+	// Home status exposes summary_exhaustion on RemoteExecutionActivation when paused for it.
+	let (status, listed) = request(
+		&p.aa,
+		&p.token,
+		"GET",
+		&format!("/api/tasks/{}/remote-executions", p.task),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{listed}");
+	let execution = &listed[0]["execution"];
+	assert_eq!(execution["context_reason"], "summary_allowance_exhausted");
+	assert_eq!(execution["summary_exhaustion"]["pause_id"], json!(pause_id));
+	assert_eq!(execution["summary_exhaustion"]["scope"], "until_accepted");
+
+	let control_path = format!("/api/tasks/{}/remote-grants/{}/control", p.task, p.grant);
+
+	// Agents, non-requesters, and Deployment Administrators are rejected on Home before peer RPC.
+	let node = common::default_node(&p.a.store, "acme").await;
+	let mut policy = p.source_policy.clone();
+	policy["subjects"]["agent-caller"] = json!({"kind": "agent", "node": node.node});
+	policy["subjects"]["bob"] = json!({"kind": "user"});
+	common::replace_policy(&p.a.store, "acme", policy).await;
+	let agent_token = common::subject_credential(&p.a.store, "acme", "agent-caller").await;
+	let bob_token = common::subject_credential(&p.a.store, "acme", "bob").await;
+	let deployment_token = common::administrator_token(&p.a.store.pool).await;
+	for caller_token in [&agent_token, &bob_token, &deployment_token] {
+		let (status, body) = request(
+			&p.aa,
+			caller_token,
+			"POST",
+			&control_path,
+			json!({"action": {"recompact": {"pause_id": pause_id}}}),
+		)
+		.await;
+		assert_eq!(status, 403, "{body}");
+	}
+	assert!(receiver_manual_recompaction_events(&p).await.is_empty());
+
+	// Peer rejects tool_ask alongside recompact.
+	let receiver = common::default_node(&p.b.store, "acme").await;
+	let peer_path = format!(
+		"/federation/v0.1/scoped/execution/admissions/{}/control",
+		p.admission
+	);
+	let (status, body) = common::peer_request(
+		&p.ba,
+		(&p.a, "acme"),
+		&receiver,
+		"",
+		&peer_path,
+		json!({
+			"grant_id": p.grant,
+			"action": {"recompact": {"pause_id": pause_id}},
+			"tool_ask": {"call": "call-0", "key": "task_delegate"}
+		}),
+	)
+	.await;
+	assert_eq!(status, 400, "{body}");
+
+	// Receiver Safety Stop blocks Home manual recompaction (same as Resume).
+	let revision = p.run().await.control_revision;
+	let admin_token = format!(
+		"Bearer {}",
+		common::administrator_token(&p.b.store.pool).await
+	);
+	let op = Uuid::new_v4().to_string();
+	let stop = common::http_response(
+		&p.ba,
+		"POST",
+		&format!("/api/executions/{}/management", p.admission),
+		&[
+			("authorization", &admin_token),
+			("content-type", "application/json"),
+			("idempotency-key", &op),
+		],
+		&serde_json::to_vec(&json!({
+			"tenant": "acme",
+			"action": "pause",
+			"expected_control_revision": revision,
+			"reason": "stop receiver"
+		}))
+		.unwrap(),
+	)
+	.await;
+	assert_eq!(stop.status_code(), 200);
+	let (status, body) = request(
+		&p.aa,
+		&p.token,
+		"POST",
+		&control_path,
+		json!({"action": {"recompact": {"pause_id": pause_id}}}),
+	)
+	.await;
+	assert_eq!(status, 409, "{body}");
+	assert!(receiver_manual_recompaction_events(&p).await.is_empty());
+
+	// Restore system pause: explicit run scope and stale pause_id are rejected.
+	let explicit_pause = Uuid::new_v4();
+	pause_remote_for_summary_exhaustion(&p, explicit_pause, "run", "system").await;
+	let (status, body) = request(
+		&p.aa,
+		&p.token,
+		"POST",
+		&control_path,
+		json!({"action": {"recompact": {"pause_id": explicit_pause}}}),
+	)
+	.await;
+	assert_eq!(status, 409, "{body}");
+	assert!(receiver_manual_recompaction_events(&p).await.is_empty());
+
+	pause_remote_for_summary_exhaustion(&p, pause_id, "until_accepted", "system").await;
+	let (status, body) = request(
+		&p.aa,
+		&p.token,
+		"POST",
+		&control_path,
+		json!({"action": {"recompact": {"pause_id": Uuid::new_v4()}}}),
+	)
+	.await;
+	assert_eq!(status, 409, "{body}");
+	assert!(receiver_manual_recompaction_events(&p).await.is_empty());
+
+	// Ordinary remote resume grants no manual recompaction.
+	let (status, ordinary) = request(
+		&p.aa,
+		&p.token,
+		"POST",
+		&control_path,
+		json!({"action": "resume"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{ordinary}");
+	assert_eq!(ordinary["control"], "ACTIVE");
+	assert!(ordinary.get("summary_exhaustion").is_none(), "{ordinary}");
+	assert!(receiver_manual_recompaction_events(&p).await.is_empty());
+	assert!(p.run().await.recovery.manual_summary.is_none());
+
+	// Valid human recompact resumes, clears summary_exhaustion, audits once, and rejects replay.
+	pause_remote_for_summary_exhaustion(&p, pause_id, "until_accepted", "system").await;
+	let (status, activation) = request(
+		&p.aa,
+		&p.token,
+		"POST",
+		&control_path,
+		json!({"action": {"recompact": {"pause_id": pause_id}}}),
+	)
+	.await;
+	assert_eq!(status, 200, "{activation}");
+	assert_eq!(activation["control"], "ACTIVE");
+	assert!(
+		activation.get("summary_exhaustion").is_none(),
+		"{activation}"
+	);
+	assert_eq!(
+		p.run().await.recovery.manual_summary.map(|g| g.pause_id),
+		Some(pause_id)
+	);
+	let audited = receiver_manual_recompaction_events(&p).await;
+	assert_eq!(audited.len(), 1, "{audited:?}");
+	assert_eq!(audited[0]["run_id"], json!(p.admission));
+	assert_eq!(audited[0]["pause_id"], json!(pause_id));
+
+	let (status, replay) = request(
+		&p.aa,
+		&p.token,
+		"POST",
+		&control_path,
+		json!({"action": {"recompact": {"pause_id": pause_id}}}),
+	)
+	.await;
+	assert_eq!(status, 409, "{replay}");
+	assert_eq!(receiver_manual_recompaction_events(&p).await.len(), 1);
+	p.close().await;
+}

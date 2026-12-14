@@ -661,7 +661,7 @@ _Avoid_: ingress, reverse proxy (unqualified), tunnel
 ### Model-facing context
 
 **Projection Version**:
-The immutable rule for rendering a Context Projection into the bytes of a model request. Native is the only active version and is the default when omitted. Historical definitions keep their Legacy or Ordered pins, and admission and dispatch refuse those pins with `projection_retired`. An Agent definition names it, it is copied into the Run's Binding snapshot, and it never changes during the Run. It is separate from the State Version, which versions persisted state.
+The immutable rule for rendering a Context Projection into the bytes of a model request. An Agent definition selects Native, the only active family, explicitly or by omission. The Binding snapshot retains that choice. Admission fixes its numbered revision for the lifetime of the Run. Existing Runs with no revision keep Native 3. Historical definitions keep their Legacy or Ordered pins, and admission and dispatch refuse those pins with `projection_retired`. It is separate from the State Version, which versions persisted state.
 _Avoid_: prompt version, layout version, protocol version
 
 **Harness Contract**:
@@ -677,8 +677,20 @@ One Accepted Response together with every tool call it made and the result of ea
 _Avoid_: round trip, step (a step can contain no Model Turn)
 
 **Stable Prefix**:
-The leading bytes of a model request that stay identical across the steps of one Run: the Tenant Cache Salt, instructions, the tool definitions in the Exposure set, Run-stable context and all earlier history. Changing the Exposure set or a resident Skill body ends it at that point.
+The leading bytes of a model request that stay identical across the steps of one Run, up to the first change in the Request Head or in earlier history. They start with the Tenant Cache Salt and include the instructions, the tool definitions of the Request Head, Run-stable context and all earlier history. On a route that rebuilds its head, a Load, an Unload or a resident Skill body change ends it; on a route that appends Exposure Entries, only a Head Rebase or compaction does.
 _Avoid_: system prompt (it is only part of the Stable Prefix), cached prompt
+
+**Request Head**:
+Everything a model request carries before its first conversation item: the Tenant Cache Salt, the instructions with the capability index, and the tool definitions. A Run that appends Exposure Entries keeps its Request Head fixed between Head Rebases and compactions.
+_Avoid_: system prompt, preamble
+
+**Exposure Entry**:
+An item appended to a Run's history where a Load or Unload takes effect, right after the tool outputs of the step that made it. It carries the definitions of newly loaded tools, newly loaded Skill bodies and notices of unavailable or available-again capabilities. It stays in the Context Journal; a Head Rebase or compaction drops it from the Context Projection.
+_Avoid_: tool update message, exposure event
+
+**Head Rebase**:
+Rewriting a Run's Request Head from its current Exposure set, without summarizing, when a Load would exceed a budget that counts everything the model still sees. Earlier Exposure Entries leave the Context Projection and the Load then proceeds, at the cost of one cache miss.
+_Avoid_: re-prime, cache reset
 
 **Cache Scope**:
 The set of requests that may share a provider's cached prefix. It is never wider than one Tenant.
@@ -791,7 +803,7 @@ A Run's model bringing a Discoverable capability into the Exposure set of its la
 _Avoid_: Activate, enable, install
 
 **Unload**:
-A Run's model removing a loaded capability or Skill body from the Exposure set of its later requests. Mandatory exposure cannot be unloaded.
+A Run's model removing a loaded capability or Skill body from the Exposure set of its later requests: calls to it are refused before dispatch. Where Exposure Entries carry changes, the definition stays visible until the next Request Head rewrite and frees no budget before then. Mandatory exposure cannot be unloaded.
 _Avoid_: Deactivate, disable, evict
 
 **Mandatory exposure**:
@@ -809,15 +821,19 @@ The append-only, sequence-numbered record of every context event in a Run. It is
 _Avoid_: History log, transcript
 
 **Context Projection**:
-The lossy view of the Context Journal that a Run sends to its model: Offloaded Results in place of their content, an optional Execution Summary, and the verbatim recent tail. Message coverage, read dependencies and pending execution state never derive from it.
+The view of the Context Journal a Run sends to its model. It can include recent Model Turns, Offloaded Results, an Execution Summary and references to earlier states and evidence, while message coverage, read dependencies and pending execution state remain independent of it.
 _Avoid_: Context (unqualified), saved context, prompt history
 
 **Context Policy**:
 The versioned rule, fixed with a Run's Binding snapshot, that decides how an oversized Context Projection is reduced: first by Offloaded Results, then by the Summary Stage, and the Run pauses only when neither makes the request fit. No model decides what is kept.
 _Avoid_: Compaction settings, compactor config
 
+**Registered Context Window**:
+The context window selected for a model version in the Registry. A Run's Binding snapshot fixes that choice even when the provider offers a larger window.
+_Avoid_: Compaction Threshold, provider maximum
+
 **Compaction Threshold**:
-The Request Estimate above which a Run reduces its Context Projection. The estimate includes Reply Room, and the threshold can rise to fit required request content within the model's context window.
+The limit on the Request Estimate, including Reply Room, above which a Run reduces its Context Projection for ordinary inference. The selected threshold can equal the Registered Context Window or be lower.
 _Avoid_: Model context window, provider token count
 
 **Reply Room**:
@@ -826,6 +842,18 @@ The part of the context window compaction keeps free for the model’s reply. It
 **Summary Stage**:
 The pipeline step that folds older Context Journal events into the Execution Summary with the Agent's own model, once Offloaded Results are not enough. Goal, people's words and tool outcomes are copied from the Context Journal rather than written by the model; an item without support is dropped, and an item of the previous summary is never dropped.
 _Avoid_: Summarization fallback, auto-summary
+
+**Run Message Summary**:
+The cumulative account of the user's goal, constraints, corrections and open requests through a particular Run input sequence. A later correction changes only the affected part of that account, and the account grants no authority or proof of a required read.
+_Avoid_: Execution Summary, summary (unqualified)
+
+**Summary Allowance**:
+The number of automatic Summary Stage calls available until the Run's next accepted ordinary inference. An explicit allowance covers all Summary Stage attempts over the Run's lifetime.
+_Avoid_: Summary Budget, token limit
+
+**Manual Recompaction**:
+A person's authorization for one additional Summary Stage dispatch on a specific Run paused after exhausting its default Summary Allowance.
+_Avoid_: Resume, allowance reset
 
 **Execution Summary**:
 The bounded, structured summary in a Context Projection. It records intent, constraints, decisions, unresolved work and references, the exact journal range it covers and that range's source dependencies.

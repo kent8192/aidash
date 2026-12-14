@@ -627,6 +627,14 @@ pub struct RecoveryState {
 	/// Typed context-recovery reason for a paused Run; cleared on resume.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub context_reason: Option<crate::context::recovery::Failure>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub summary_exhaustion: Option<crate::context::recovery::SummaryExhaustion>,
+	/// One person-authorized dispatch, fenced by the consumption count.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub manual_summary: Option<crate::context::recovery::SummaryExhaustion>,
+	/// End of a whole-turn prefix after a truncated summary.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub summary_retry_through: Option<u64>,
 	/// The common Account suspension that paused this Run.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub account_suspension_epoch: Option<u64>,
@@ -947,7 +955,7 @@ impl Run {
 				"Bindings must be admitted before Run activation".into(),
 			));
 		}
-		self.context.binding_snapshot = Some(Box::new(snapshot));
+		self.context.install_binding(snapshot);
 		Ok(())
 	}
 	pub fn phase(&self) -> RunPhase {

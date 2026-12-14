@@ -175,6 +175,8 @@ fn ignores_sampling_requests_and_out_of_bounds_ranges() {
 			history: vec![],
 			volatile: "{}".into(),
 			harness: None,
+			revision: Default::default(),
+			run_message_summary: None,
 		}),
 		content_parts: vec![image_part()],
 		media_anchors: [(key, 0..1)].into(),

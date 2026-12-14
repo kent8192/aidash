@@ -213,7 +213,7 @@ async fn write_members(
 		let row = MemberRecord::build()
 			.id(Uuid::new_v4())
 			.tenant(tenant.to_owned())
-			.space_id(space.id)
+			.space(space.id)
 			.subject(subject.clone())
 			.finish();
 		MemberRecord::objects()

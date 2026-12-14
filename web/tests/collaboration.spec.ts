@@ -4819,3 +4819,451 @@ test("DutyHistory shows waiting summary, loads older events via before_seq, guar
     list.getByRole("button", { name: "Add topic trigger", exact: true }),
   ).toBeEnabled();
 });
+test("local default summary exhaustion shows diagnostics, disables bulk resume, and sends manual_recompaction on control (#1634)", async ({
+  page,
+}) => {
+  const pauseId = "9f7c1f1a-44c0-4a91-8a5c-100000000001";
+  const { submissions, errors } = await setup(page, {
+    subject: true,
+    locale: "en-US",
+    contextPause: {
+      reason: "summary_allowance_exhausted",
+      exhaustion: {
+        pause_id: pauseId,
+        scope: "until_accepted",
+        used: 8,
+        limit: 8,
+        last_reduction_tokens: 12340,
+        needed_tokens: 4500,
+      },
+    },
+  });
+  await page.goto("/collaboration?channel=thread-one");
+  await page
+    .getByRole("button", { name: "Show channel status", exact: true })
+    .click();
+  await expect(
+    page.getByRole("button", {
+      name: "Resume runs in this channel",
+      exact: true,
+    }),
+  ).toBeDisabled();
+  await page.keyboard.press("Escape");
+  await page
+    .getByRole("button", { name: "Execution history", exact: true })
+    .click();
+  await page
+    .getByRole("dialog")
+    .getByRole("button")
+    .filter({ hasText: "Researcher" })
+    .click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("Until next accepted inference (default)");
+  await expect(dialog).toContainText("12,340 tokens");
+  await expect(dialog).toContainText("4,500 tokens");
+  await expect(dialog).toContainText("can authorize one more call");
+  await expect(
+    dialog.getByRole("button", { name: "Resume", exact: true }),
+  ).toBeDisabled();
+  const recompact = dialog.getByRole("button", {
+    name: "Request manual recompaction",
+    exact: true,
+  });
+  await expect(recompact).toBeEnabled();
+  await recompact.click();
+  await expect
+    .poll(() =>
+      submissions.filter(
+        (item) => item.path === "/api/executions/run-0/control",
+      ),
+    )
+    .toEqual([
+      {
+        path: "/api/executions/run-0/control",
+        body: { action: "resume", manual_recompaction: pauseId },
+      },
+    ]);
+  expect(errors).toEqual([]);
+});
+
+test("local explicit summary exhaustion offers no manual recompaction and keeps ordinary resume disabled (#1634)", async ({
+  page,
+}) => {
+  const { errors } = await setup(page, {
+    subject: true,
+    locale: "en-US",
+    contextPause: {
+      reason: "summary_allowance_exhausted",
+      exhaustion: {
+        pause_id: "9f7c1f1a-44c0-4a91-8a5c-100000000002",
+        scope: "run",
+        used: 4,
+        limit: 4,
+        last_reduction_tokens: null,
+        needed_tokens: 2100,
+      },
+    },
+  });
+  await page.goto("/collaboration?channel=thread-one");
+  await page
+    .getByRole("button", { name: "Execution history", exact: true })
+    .click();
+  await page
+    .getByRole("dialog")
+    .getByRole("button")
+    .filter({ hasText: "Researcher" })
+    .click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("Run lifetime (explicit)");
+  await expect(dialog).toContainText("No previous summary");
+  await expect(dialog).toContainText("2,100 tokens");
+  await expect(
+    dialog.getByRole("button", { name: "Request manual recompaction" }),
+  ).toHaveCount(0);
+  await expect(
+    dialog.getByRole("button", { name: "Resume", exact: true }),
+  ).toBeDisabled();
+  await expect(
+    dialog.getByRole("button", { name: "Cancel", exact: true }),
+  ).toBeEnabled();
+  expect(errors).toEqual([]);
+});
+
+test("local legacy summary_unavailable preserves ordinary Resume with no manual recompaction grant (#1634)", async ({
+  page,
+}) => {
+  const { submissions, errors } = await setup(page, {
+    subject: true,
+    locale: "en-US",
+    contextPause: { reason: "summary_unavailable" },
+  });
+  await page.goto("/collaboration?channel=thread-one");
+  await page
+    .getByRole("button", { name: "Show channel status", exact: true })
+    .click();
+  await expect(
+    page.getByRole("button", {
+      name: "Resume runs in this channel",
+      exact: true,
+    }),
+  ).toBeEnabled();
+  await page.keyboard.press("Escape");
+  await page
+    .getByRole("button", { name: "Execution history", exact: true })
+    .click();
+  await page
+    .getByRole("dialog")
+    .getByRole("button")
+    .filter({ hasText: "Researcher" })
+    .click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("Summary Stage is unavailable");
+  await expect(
+    dialog.getByRole("button", { name: "Request manual recompaction" }),
+  ).toHaveCount(0);
+  const resume = dialog.getByRole("button", { name: "Resume", exact: true });
+  await expect(resume).toBeEnabled();
+  await resume.click();
+  await expect
+    .poll(() =>
+      submissions.filter(
+        (item) => item.path === "/api/executions/run-0/control",
+      ),
+    )
+    .toEqual([
+      {
+        path: "/api/executions/run-0/control",
+        body: { action: "resume" },
+      },
+    ]);
+  expect(errors).toEqual([]);
+});
+
+test("management for a hidden Run shows diagnostics only to a controller (#1634)", async ({
+  page,
+}) => {
+  const { errors } = await setup(page, {
+    subject: true,
+    locale: "en-US",
+  });
+  const pauseId = "9f7c1f1a-44c0-4a91-8a5c-100000000003";
+  let mayControl = false;
+  let scope: "until_accepted" | "run" = "until_accepted";
+  await page.route("**/api/executions/run-0**", (route) => {
+    if (!new URL(route.request().url()).pathname.endsWith("/management")) {
+      return route.fulfill({ status: 403, json: { error: "forbidden" } });
+    }
+    return route.fulfill({
+      json: {
+        id: "run-0",
+        phase: "THINKING",
+        control: "PAUSED",
+        control_source: "tenant",
+        may_control: mayControl,
+        semantic_reason: null,
+        context_reason: "summary_allowance_exhausted",
+        summary_exhaustion: {
+          pause_id: pauseId,
+          scope,
+          used: 8,
+          limit: 8,
+          last_reduction_tokens: 3400,
+          needed_tokens: 1200,
+        },
+      },
+    });
+  });
+  await page.goto("/collaboration?channel=thread-one");
+  await page
+    .getByRole("button", { name: "Execution history", exact: true })
+    .click();
+  await page
+    .getByRole("dialog")
+    .getByRole("button")
+    .filter({ hasText: "Researcher" })
+    .click();
+  const panel = page.getByRole("region", { name: "Execution management" });
+  await expect(panel).toBeVisible();
+  await expect(panel).not.toContainText("3,400 tokens");
+  await expect(
+    panel.getByRole("button", { name: "Request manual recompaction" }),
+  ).toHaveCount(0);
+
+  mayControl = true;
+  await expect(panel).toContainText("3,400 tokens", { timeout: 6000 });
+  await expect(panel).toContainText("1,200 tokens");
+  await expect(panel).toContainText("Resume from the original Home node");
+  await expect(
+    panel.getByRole("button", { name: "Request manual recompaction" }),
+  ).toHaveCount(0);
+
+  scope = "run";
+  await expect(panel).toContainText("Run lifetime (explicit)", {
+    timeout: 6000,
+  });
+  await expect(panel).not.toContainText("Resume from the original Home node");
+  expect(errors).toEqual([]);
+});
+
+for (const locale of ["ja-JP", "en-US"] as const) {
+  test(`remote execution diagnostics and manual recompaction respect scope, legacy resume, and authorization in ${locale} (#1634)`, async ({
+    page,
+  }) => {
+    const ja = locale === "ja-JP";
+    const { errors } = await setup(page, { subject: true, locale });
+    const pauseId = "9f7c1f1a-44c0-4a91-8a5c-100000000010";
+    const grant = {
+      id: "4191ce62-a1a8-42d6-9926-bd32f5e0dc34",
+      task_id: "task-0",
+      node_id: "aidash://remote",
+      agent: { id: "researcher", version: "1.0.0" },
+      expires_at: new Date(Date.now() + 3600000).toISOString(),
+      revoked: false,
+    };
+    const execution: Record<string, unknown> = {
+      grant_id: grant.id,
+      admission_id: "829cb342-d2c8-43e4-99c2-0dbe96bc4f70",
+      run_id: "829cb342-d2c8-43e4-99c2-0dbe96bc4f70",
+      phase: "THINKING",
+      control: "PAUSED",
+      error: "The context Summary Allowance is exhausted",
+      context_reason: "summary_allowance_exhausted",
+      summary_exhaustion: {
+        pause_id: pauseId,
+        scope: "until_accepted",
+        used: 8,
+        limit: 8,
+        last_reduction_tokens: 6400,
+        needed_tokens: 1800,
+      },
+    };
+    let view: "requester" | "holder" = "requester";
+    const semantic = {
+      state: "ready",
+      reason: null,
+      operation_id: "c8cf392a-f1d4-42e1-8261-a003d1422660",
+      retry_count: 0,
+      retry_at: null,
+      result_count: 0,
+      truncated: false,
+      retrieved_at: new Date().toISOString(),
+      recovery: null,
+    };
+    const controls: unknown[] = [];
+    await page.route("**/api/tasks/task-0/remote-**", async (route) => {
+      const path = new URL(route.request().url()).pathname;
+      if (path.endsWith("/remote-executions")) {
+        if (view === "holder") {
+          return route.fulfill({
+            json: [
+              {
+                view: "holder",
+                grant: {
+                  id: grant.id,
+                  node_id: grant.node_id,
+                  agent: grant.agent,
+                },
+                execution: {
+                  control: "PAUSED",
+                  declinable_call: {
+                    call: "call-1",
+                    tool: "task_delegate",
+                    kind: "other_node",
+                  },
+                },
+              },
+            ],
+          });
+        }
+        return route.fulfill({
+          json: [
+            {
+              view: "requester",
+              grant,
+              execution,
+              semantic,
+              unavailable: false,
+            },
+          ],
+        });
+      }
+      if (path.endsWith("/control")) {
+        const body = route.request().postDataJSON();
+        controls.push(body);
+        execution.control = "ACTIVE";
+        execution.context_reason = null;
+        execution.summary_exhaustion = null;
+        execution.error = null;
+        return route.fulfill({ json: execution });
+      }
+      return route.fallback();
+    });
+
+    await page.goto("/collaboration?channel=thread-one");
+    await page
+      .getByRole("button", {
+        name: ja ? "タスクと成果物" : "Tasks and results",
+        exact: true,
+      })
+      .click();
+    await page
+      .getByRole("dialog")
+      .getByRole("button")
+      .filter({ hasText: "Collect evidence" })
+      .click();
+    const panel = page.getByRole("region", {
+      name: ja ? "遠隔実行" : "Remote execution",
+      exact: true,
+    });
+    const refresh = panel.getByRole("button", {
+      name: ja ? "状態を再読み込み" : "Refresh status",
+      exact: true,
+    });
+
+    // 1. Default exhaustion: shows diagnostics, no ordinary resume, offers manual recompaction.
+    await expect(panel).toContainText(
+      ja
+        ? "次の通常推論が受理されるまで（既定）"
+        : "Until next accepted inference (default)",
+    );
+    await expect(panel).toContainText(ja ? "6,400 トークン" : "6,400 tokens");
+    await expect(panel).toContainText(ja ? "1,800 トークン" : "1,800 tokens");
+    await expect(
+      panel.getByRole("button", {
+        name: ja ? "権限を再確認して再開" : "Recheck authority and resume",
+      }),
+    ).toHaveCount(0);
+    await panel
+      .getByRole("button", {
+        name: ja ? "手動再圧縮を要求" : "Request manual recompaction",
+        exact: true,
+      })
+      .click();
+    await expect
+      .poll(() => controls)
+      .toEqual([{ action: { recompact: { pause_id: pauseId } } }]);
+
+    // 2. Explicit exhaustion: shows diagnostics, offers neither manual recompaction nor resume.
+    execution.control = "PAUSED";
+    execution.context_reason = "summary_allowance_exhausted";
+    execution.summary_exhaustion = {
+      pause_id: pauseId,
+      scope: "run",
+      used: 5,
+      limit: 5,
+      last_reduction_tokens: null,
+      needed_tokens: 900,
+    };
+    await refresh.click();
+    await expect(panel).toContainText(
+      ja ? "Run 通算（明示設定）" : "Run lifetime (explicit)",
+    );
+    await expect(panel).toContainText(ja ? "900 トークン" : "900 tokens");
+    await expect(
+      panel.getByRole("button", {
+        name: ja ? "手動再圧縮を要求" : "Request manual recompaction",
+      }),
+    ).toHaveCount(0);
+    await expect(
+      panel.getByRole("button", {
+        name: ja ? "権限を再確認して再開" : "Recheck authority and resume",
+      }),
+    ).toHaveCount(0);
+
+    // 3. Revoked grant: unauthorized requester sees no manual recompaction on default exhaustion.
+    grant.revoked = true;
+    execution.summary_exhaustion = {
+      pause_id: pauseId,
+      scope: "until_accepted",
+      used: 8,
+      limit: 8,
+      last_reduction_tokens: 1000,
+      needed_tokens: 500,
+    };
+    await refresh.click();
+    await expect(
+      panel.getByRole("button", {
+        name: ja ? "手動再圧縮を要求" : "Request manual recompaction",
+      }),
+    ).toHaveCount(0);
+    grant.revoked = false;
+
+    // 4. Legacy summary_unavailable: preserves ordinary Resume with no recompact action.
+    execution.context_reason = "summary_unavailable";
+    execution.summary_exhaustion = null;
+    execution.error = null;
+    await refresh.click();
+    await expect(
+      panel.getByRole("button", {
+        name: ja ? "手動再圧縮を要求" : "Request manual recompaction",
+      }),
+    ).toHaveCount(0);
+    await panel
+      .getByRole("button", {
+        name: ja ? "権限を再確認して再開" : "Recheck authority and resume",
+        exact: true,
+      })
+      .click();
+    await expect
+      .poll(() => controls)
+      .toEqual([
+        { action: { recompact: { pause_id: pauseId } } },
+        { action: "resume" },
+      ]);
+
+    // 5. Decline-only holder sees neither diagnostics nor recompaction/resume actions.
+    view = "holder";
+    await refresh.click();
+    await expect(
+      panel.getByRole("button", {
+        name: ja ? "手動再圧縮を要求" : "Request manual recompaction",
+      }),
+    ).toHaveCount(0);
+    await expect(
+      panel.getByRole("button", {
+        name: ja ? "権限を再確認して再開" : "Recheck authority and resume",
+      }),
+    ).toHaveCount(0);
+    expect(errors).toEqual([]);
+  });
+}

@@ -4,8 +4,11 @@
 //! `OffloadBatch::ranges` is the stable hand-off for Journal Query and memory
 //! extraction; callers may pass it to their post-offload hook after persistence.
 
-use aidash_domain::context::{Context, ContextEvent};
-use serde_json::{Value, json};
+pub use aidash_domain::context::offload::{
+	MARKER_READ, grouped_marker, headless_marker, is_grouped_marker, is_marker, marker,
+};
+use aidash_domain::context::{Context, ContextEvent, HistoryEntry};
+use serde_json::Value;
 
 /// An inclusive Context Journal range whose original remains retrievable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,40 +138,22 @@ pub fn note_journal_result(
 	}
 }
 
-/// Marker content is tool data. It never suggests invoking the original tool.
-const MARKER_READ: &str =
-	"Use Journal Query or its search and range-read fallback to read this result.";
-pub fn marker(seq: u64, original: &Value) -> Value {
-	let text = original
-		.as_str()
-		.map(str::to_owned)
-		.unwrap_or_else(|| original.to_string());
-	let head: String = text.chars().take(300).collect();
-	json!({
-		"contract": "aidash.context.offloaded-result/1",
-		"journal": {"from_seq": seq, "through_seq": seq},
-		"read": MARKER_READ,
-		"head": head
-	})
-}
-
-pub fn is_marker(value: &Value) -> bool {
-	let Some(fields) = value.as_object() else {
-		return false;
-	};
-	let Some(range) = fields.get("journal").and_then(Value::as_object) else {
-		return false;
-	};
-	fields.len() == 4
-		&& range.len() == 2
-		&& value["contract"] == "aidash.context.offloaded-result/1"
-		&& value["read"] == MARKER_READ
-		&& value["head"]
-			.as_str()
-			.is_some_and(|head| head.chars().count() <= 300)
-		&& value["journal"]["from_seq"]
-			.as_u64()
-			.is_some_and(|seq| seq > 0 && value["journal"]["through_seq"].as_u64() == Some(seq))
+fn entry_has_offloaded_marker(event: &ContextEvent) -> bool {
+	match event {
+		ContextEvent::StepState { state, harness } => {
+			is_marker(state) || harness.as_ref().is_some_and(is_marker)
+		}
+		ContextEvent::Evidence { items } => items.iter().any(|item| {
+			item.digest
+				!= aidash_domain::context::EvidenceItem::digest(
+					&item.key,
+					item.field.as_deref(),
+					&item.content,
+				)
+		}),
+		ContextEvent::Tool { result, .. } => is_marker(result),
+		_ => false,
+	}
 }
 
 /// Offload one journaled result. Its Tool Call and position are retained.
@@ -180,7 +165,24 @@ fn replace(context: &mut Context, index: usize, batch: &mut OffloadBatch) -> boo
 		.history
 		.iter()
 		.rposition(|entry| matches!(entry.event, ContextEvent::StepState { .. }));
+	replace_at(context, index, latest_state, batch)
+}
+
+fn replace_at(
+	context: &mut Context,
+	index: usize,
+	latest_state: Option<usize>,
+	batch: &mut OffloadBatch,
+) -> bool {
 	let entry = &mut context.history[index];
+	if matches!(
+		entry.event,
+		ContextEvent::Evidence { .. } | ContextEvent::StepState { .. }
+	) && entry.seq > context.journal.inferred_through
+	{
+		return false;
+	}
+	let was_offloaded = entry_has_offloaded_marker(&entry.event);
 	let seq = entry.seq;
 	let mut shrink = |value: &mut Value| {
 		if is_marker(value) {
@@ -216,10 +218,12 @@ fn replace(context: &mut Context, index: usize, batch: &mut OffloadBatch) -> boo
 	if !matches!(entry.event, ContextEvent::Tool { .. }) {
 		if replaced {
 			context.offloaded.get_or_insert_default();
-			batch.ranges.push(JournalRange {
-				from_seq: seq,
-				through_seq: seq,
-			});
+			if !was_offloaded {
+				batch.ranges.push(JournalRange {
+					from_seq: seq,
+					through_seq: seq,
+				});
+			}
 		}
 		return replaced;
 	}
@@ -243,6 +247,120 @@ fn replace(context: &mut Context, index: usize, batch: &mut OffloadBatch) -> boo
 		through_seq: entry.seq,
 	});
 	true
+}
+
+fn shorten_entry_preview(entry: &mut HistoryEntry) -> bool {
+	let seq = entry.seq;
+	let shorten = |value: &mut Value| -> bool {
+		if !is_marker(value) || is_grouped_marker(value) {
+			return false;
+		}
+		let Some(head) = value.get("head").and_then(Value::as_str) else {
+			return false;
+		};
+		let limit = aidash_domain::context::offload::SHORT_MARKER_HEAD_CHARS;
+		if head.chars().count() <= limit {
+			return false;
+		}
+		let short: String = head.chars().take(limit).collect();
+		*value =
+			aidash_domain::context::offload::marker_with_head(seq, &Value::String(short), limit);
+		true
+	};
+	match &mut entry.event {
+		ContextEvent::StepState { state, harness } => {
+			let shrunk = shorten(state);
+			shrunk | harness.as_mut().is_some_and(shorten)
+		}
+		ContextEvent::Evidence { items } => items
+			.iter_mut()
+			.map(|item| shorten(&mut item.content))
+			.collect::<Vec<_>>()
+			.contains(&true),
+		_ => false,
+	}
+}
+
+fn omit_entry_preview(context: &mut Context, index: usize, batch: &mut OffloadBatch) -> bool {
+	let was_offloaded = entry_has_offloaded_marker(&context.history[index].event);
+	let entry = &mut context.history[index];
+	let seq = entry.seq;
+	let omit = |value: &mut Value| -> bool {
+		if is_grouped_marker(value) {
+			return false;
+		}
+		if is_marker(value) {
+			if value.get("head").is_none() {
+				return false;
+			}
+			*value = headless_marker(seq);
+			return true;
+		}
+		let replacement = headless_marker(seq);
+		if replacement.to_string().len() >= value.to_string().len() {
+			return false;
+		}
+		*value = replacement;
+		true
+	};
+	let omitted = match &mut entry.event {
+		ContextEvent::StepState { state, harness } => {
+			let shrunk = omit(state);
+			shrunk | harness.as_mut().is_some_and(omit)
+		}
+		ContextEvent::Evidence { items } => items
+			.iter_mut()
+			.map(|item| omit(&mut item.content))
+			.collect::<Vec<_>>()
+			.contains(&true),
+		_ => false,
+	};
+	if omitted {
+		context.offloaded.get_or_insert_default();
+		if !was_offloaded {
+			batch.ranges.push(JournalRange {
+				from_seq: seq,
+				through_seq: seq,
+			});
+		}
+	}
+	omitted
+}
+
+fn group_entry(context: &mut Context, index: usize, batch: &mut OffloadBatch) -> bool {
+	let was_offloaded = entry_has_offloaded_marker(&context.history[index].event);
+	let entry = &mut context.history[index];
+	let seq = entry.seq;
+	let grouped = grouped_marker(seq);
+	let mark = |value: &mut Value| -> bool {
+		if is_grouped_marker(value) {
+			return false;
+		}
+		*value = grouped.clone();
+		true
+	};
+	let updated = match &mut entry.event {
+		ContextEvent::StepState { state, harness } => {
+			let marked = mark(state);
+			marked | harness.as_mut().is_some_and(mark)
+		}
+		ContextEvent::Evidence { items } => items
+			.iter_mut()
+			.map(|item| mark(&mut item.content))
+			.collect::<Vec<_>>()
+			.contains(&true),
+		_ => false,
+	};
+	if updated {
+		context.offloaded.get_or_insert_default();
+		if !was_offloaded {
+			batch.ranges.push(JournalRange {
+				from_seq: seq,
+				through_seq: seq,
+			});
+		}
+	}
+	updated
 }
 
 /// Offload newly received results exceeding their share of the window,
@@ -303,12 +421,44 @@ pub fn batch(
 	protected_tail_permille: u16,
 	preserve_recent: usize,
 	step: u32,
-	mut size: impl FnMut(&Context) -> usize,
+	size: impl FnMut(&Context) -> usize,
 ) -> OffloadBatch {
+	batch_with_changes(
+		context,
+		window,
+		target_permille,
+		protected_tail_permille,
+		preserve_recent,
+		step,
+		size,
+	)
+	.0
+}
+
+pub(super) fn batch_with_changes(
+	context: &mut Context,
+	window: usize,
+	target_permille: u16,
+	protected_tail_permille: u16,
+	preserve_recent: usize,
+	step: u32,
+	mut size: impl FnMut(&Context) -> usize,
+) -> (OffloadBatch, bool) {
 	let mut result = OffloadBatch::default();
+	let mut changed = false;
 	let target = window.saturating_mul(usize::from(target_permille)) / 1000;
+	let mut current_size = size(context);
+	if current_size <= target {
+		return (result, false);
+	}
 	let turns = aidash_domain::projection::native::model_turns(&context.history);
 	let newest = turns.iter().flatten().max().copied();
+	let latest_state = context
+		.history
+		.iter()
+		.rposition(|entry| matches!(entry.event, ContextEvent::StepState { .. }));
+	let first_turn = turns.iter().position(Option::is_some);
+	let tail_limit = window.saturating_mul(usize::from(protected_tail_permille)) / 1000;
 	let mut protected_size = 0usize;
 	// `preserve_recent` counts Model Turns, as the policy and the Summary
 	// Stage do; an event outside a turn counts alone.
@@ -323,18 +473,23 @@ pub fn batch(
 		let same_turn = turns[index].is_some() && turns[index] == current;
 		// Native step states and evidence sit between turns; they are
 		// protected with the tail around them but take no turn's place.
+		// Historical states/evidence before the oldest turn are outside the tail.
 		let between_turns = matches!(
 			context.history[index].event,
 			ContextEvent::StepState { .. } | ContextEvent::Evidence { .. }
 		);
+		let historical_between_turns = between_turns
+			&& context.history[index].seq <= context.journal.inferred_through
+			&& (protected_count >= preserve_recent || first_turn.is_none_or(|first| index < first));
+		if historical_between_turns {
+			break;
+		}
 		if !same_turn && !between_turns && protected_count >= preserve_recent {
 			break;
 		}
 		let bytes = serde_json::to_string(&context.history[index].event).expect("history is JSON");
 		let tokens = context.estimate.current().tokens_for_bytes(bytes.len());
-		if protected_size.saturating_add(tokens)
-			> window.saturating_mul(usize::from(protected_tail_permille)) / 1000
-		{
+		if protected_size.saturating_add(tokens) > tail_limit {
 			break;
 		}
 		protected[index] = true;
@@ -344,19 +499,100 @@ pub fn batch(
 		}
 		protected_size += tokens;
 	}
-	for (index, kept) in protected.into_iter().enumerate() {
-		if size(context) <= target {
+	for (index, kept) in protected.iter().copied().enumerate() {
+		if current_size <= target {
 			break;
 		}
 		if !kept
 			&& !context
 				.offload_reads
 				.protects(context.history[index].seq, step)
+			&& replace_at(context, index, latest_state, &mut result)
 		{
-			replace(context, index, &mut result);
+			changed = true;
+			current_size = size(context);
 		}
 	}
+
+	// Delivery is a property of the original entry. Neither a covering
+	// summary nor a shorter marker is evidence of acceptance.
+	let eligible = |index: usize| {
+		let entry = &context.history[index];
+		matches!(
+			entry.event,
+			ContextEvent::StepState { .. } | ContextEvent::Evidence { .. }
+		) && !protected[index]
+			&& latest_state != Some(index)
+			&& entry.seq <= context.journal.inferred_through
+			&& !context.offload_reads.protects(entry.seq, step)
+	};
+	let eligible: Vec<_> = (0..context.history.len()).map(eligible).collect();
+	for omit in [false, true] {
+		for (index, &can_reduce) in eligible.iter().enumerate() {
+			if current_size <= target {
+				break;
+			}
+			if !can_reduce {
+				continue;
+			}
+			let reduced = if omit {
+				omit_entry_preview(context, index, &mut result)
+			} else {
+				shorten_entry_preview(&mut context.history[index])
+			};
+			if reduced {
+				context.offloaded.get_or_insert_default();
+				changed = true;
+				current_size = size(context);
+			}
+		}
+	}
+
+	if current_size > target {
+		use aidash_domain::projection::native::{is_grouped_entry, rendered_step_runs};
+		// Measure each contiguous group as one replacement. An isolated
+		// range reference can cost more than the data it would replace.
+		'runs: for run in rendered_step_runs(&context.history) {
+			for indices in run.split(|&i| !eligible[i]) {
+				let mut originals = Vec::new();
+				let initial_ranges = result.ranges.len();
+				let offloaded = context.offloaded.clone();
+				for &index in indices {
+					let event = &context.history[index].event;
+					if is_grouped_entry(event) {
+						continue;
+					}
+					let original = event.clone();
+					if group_entry(context, index, &mut result) {
+						originals.push((index, original));
+					}
+				}
+				if originals.is_empty() {
+					continue;
+				}
+				let reduced = size(context);
+				if reduced >= current_size {
+					for (index, event) in originals {
+						context.history[index].event = event;
+					}
+					result.ranges.truncate(initial_ranges);
+					context.offloaded = offloaded;
+					continue;
+				}
+				changed = true;
+				current_size = reduced;
+				if current_size <= target {
+					break 'runs;
+				}
+			}
+		}
+	}
+
 	result
+		.ranges
+		.sort_by_key(|range| (range.from_seq, range.through_seq));
+	result.ranges.dedup();
+	(result, changed)
 }
 
 /// Make room in an over-budget request by offloading the largest results
@@ -403,6 +639,7 @@ pub(super) fn newest_results(
 mod tests {
 	use super::*;
 	use aidash_domain::provider::ToolCall;
+	use serde_json::json;
 
 	fn call(id: &str) -> ToolCall {
 		ToolCall {
@@ -463,6 +700,7 @@ mod tests {
 			tasks.push(task(n));
 			step(&mut context, phase, &tasks);
 			turn(&mut context, &format!("call-{n}"), 10);
+			context.journal.inferred_through = context.journal.head;
 		}
 		let latest = context
 			.history
@@ -806,12 +1044,34 @@ mod tests {
 	}
 
 	#[test]
+	fn batch_sizes_an_unchanged_request_once() {
+		let mut context = Context::default();
+		for id in ["a", "b", "c"] {
+			turn(&mut context, id, 40);
+		}
+		turn(&mut context, "newest", 4000);
+		let mut estimates = 0;
+		let batch = batch(&mut context, 1000, 700, 250, 1, 0, |candidate| {
+			estimates += 1;
+			size(candidate)
+		});
+		assert!(batch.ranges.is_empty());
+		assert!(size(&context) > 700);
+		assert_eq!(estimates, 1);
+	}
+
+	#[test]
 	fn batch_offloads_oldest_until_target_and_keeps_newest_turn() {
 		let mut context = Context::default();
 		for id in ["a", "b", "c", "d"] {
 			turn(&mut context, id, 4000);
 		}
-		let batch = batch(&mut context, 3500, 700, 250, 1, 0, size);
+		let mut estimates = 0;
+		let batch = batch(&mut context, 3500, 700, 250, 1, 0, |candidate| {
+			estimates += 1;
+			size(candidate)
+		});
+		assert_eq!(estimates, 3);
 		assert_eq!(
 			batch.ranges.iter().map(|r| r.from_seq).collect::<Vec<_>>(),
 			vec![2, 4]
@@ -848,5 +1108,196 @@ mod tests {
 		assert!(!note_journal_read(&mut context, original, 2, 4, &policy));
 		assert!(intake(&mut context, 1000, 1, 7).ranges.is_empty());
 		assert_eq!(intake(&mut context, 1000, 1, 8).ranges.len(), 1);
+	}
+
+	#[test]
+	fn batch_shortens_and_omits_oldest_previews_before_grouping() {
+		let mut context = Context::default();
+		for n in 0..8 {
+			let mut pinned = json!({
+				"agent_state": {"phase": format!("{n}:{}", "s".repeat(1200))},
+				"thread": {"tasks": [{"title": format!("{n}:{}", "t".repeat(1200))}]},
+			});
+			aidash_domain::projection::native::record_step_state(&mut context, &pinned);
+			aidash_domain::projection::native::record_evidence(
+				&mut context,
+				&mut pinned,
+				usize::MAX,
+			);
+		}
+		context.journal.inferred_through = context.journal.head;
+		turn(&mut context, "newest", 10);
+
+		// Start from a history of individually offloaded entries.
+		let mut first = OffloadBatch::default();
+		for index in 0..16 {
+			replace(&mut context, index, &mut first);
+		}
+		assert_eq!(first.ranges.len(), 15);
+		let first_marker_head = match &context.history[0].event {
+			ContextEvent::StepState { state, .. } => state["head"].as_str().unwrap().len(),
+			_ => panic!("expected step state"),
+		};
+		assert_eq!(first_marker_head, 300);
+
+		// Tighter target forces preview shortening/omission on oldest entries
+		// without re-offloading any sequence or grouping when omission suffices.
+		let current = whole(&context);
+		let tight_window = ((current - 300) * 1000 / 700).max(100);
+		let (second, changed) =
+			batch_with_changes(&mut context, tight_window, 700, 50, 1, 2, whole);
+		assert!(changed);
+		assert!(
+			second.ranges.is_empty(),
+			"already-offloaded entries must not be re-emitted: {:?}",
+			second.ranges
+		);
+		match &context.history[0].event {
+			ContextEvent::StepState { state, .. } => {
+				assert!(is_marker(state));
+				assert!(!is_grouped_marker(state));
+				assert!(
+					state
+						.get("head")
+						.and_then(Value::as_str)
+						.is_none_or(|head| head.chars().count() < 300)
+				);
+			}
+			_ => panic!("expected step state"),
+		}
+		// Newest eligible state before latest keeps its 300-char preview when
+		// shortening oldest entries already reached target.
+		match &context.history[12].event {
+			ContextEvent::StepState { state, .. } => {
+				assert_eq!(state["head"].as_str().map(|s| s.chars().count()), Some(300));
+			}
+			_ => panic!("expected step state"),
+		}
+	}
+
+	#[test]
+	fn batch_groups_old_step_states_and_evidence_and_preserves_protected_entries() {
+		let mut context = Context::default();
+		// 20 old steps with small states and evidence (some already offloaded,
+		// some small verbatim, plus one read-protected entry).
+		for n in 0..20 {
+			let mut pinned = json!({
+				"agent_state": {"step": n, "note": "x".repeat(40)},
+				"thread": {"tasks": [{"title": format!("task-{n}")}]},
+			});
+			aidash_domain::projection::native::record_step_state(&mut context, &pinned);
+			aidash_domain::projection::native::record_evidence(
+				&mut context,
+				&mut pinned,
+				usize::MAX,
+			);
+		}
+		// Pre-offload seq 1 so we verify no re-offload occurs for already-offloaded seqs.
+		let first = &mut context.history[0];
+		if let ContextEvent::StepState { state, .. } = &mut first.event {
+			*state = marker(first.seq, state);
+		}
+		// Protect seq 5 (step 2's StepState) via ReadGuard immunity.
+		let protected_seq = context.history[4].seq;
+		let policy = aidash_domain::context::policy::Effective::of(None);
+		note_journal_read(
+			&mut context,
+			JournalRange {
+				from_seq: 1,
+				through_seq: 1,
+			},
+			protected_seq,
+			10,
+			&policy,
+		);
+		context.journal.inferred_through = context.journal.head;
+
+		// Add an input awaiting its first inference (seq > inferred_through)
+		// and a latest StepState, plus one Model Turn.
+		let mut awaiting = json!({
+			"agent_state": {"step": 21},
+			"run_messages": [{"seq": 1, "content": "awaiting inference"}],
+		});
+		aidash_domain::projection::native::record_evidence(&mut context, &mut awaiting, usize::MAX);
+		let awaiting_seq = context.history.last().unwrap().seq;
+		aidash_domain::projection::native::record_step_state(&mut context, &awaiting);
+		let latest_state_seq = context.history.last().unwrap().seq;
+		turn(&mut context, "final", 10);
+
+		let native_size = |ctx: &Context| -> usize {
+			aidash_domain::projection::native::native_context(ctx, &json!({}))
+				.history
+				.iter()
+				.map(|msg| serde_json::to_string(msg).unwrap().len() / 4)
+				.sum()
+		};
+		let before = native_size(&context);
+		// Budget exactly the two reducible ranges and the protected entries.
+		let mut expected = context.clone();
+		for index in (0..40).filter(|&i| i != 4) {
+			group_entry(&mut expected, index, &mut OffloadBatch::default());
+		}
+		let target = native_size(&expected);
+		let (first, changed) =
+			batch_with_changes(&mut context, target, 1000, 50, 1, 10, native_size);
+		assert!(changed);
+		assert!(
+			native_size(&context) <= target,
+			"actual {} target {target}",
+			native_size(&context)
+		);
+		assert!(native_size(&context) < before);
+		// Seq 1 was already offloaded; protected_seq, awaiting_seq, and latest_state_seq stay intact.
+		assert!(
+			first
+				.ranges
+				.iter()
+				.all(|range| range.from_seq == range.through_seq)
+		);
+		assert!(!first.ranges.iter().any(|range| range.from_seq == 1));
+		assert!(
+			!first
+				.ranges
+				.iter()
+				.any(|range| range.from_seq == protected_seq)
+		);
+		assert!(
+			!first
+				.ranges
+				.iter()
+				.any(|range| range.from_seq == awaiting_seq)
+		);
+		assert!(
+			!first
+				.ranges
+				.iter()
+				.any(|range| range.from_seq == latest_state_seq)
+		);
+
+		assert!(matches!(
+			&context.history[0].event,
+			ContextEvent::StepState { state, .. } if is_grouped_marker(state)
+		));
+		assert!(matches!(
+			&context.history[4].event,
+			ContextEvent::StepState { state, .. } if !is_marker(state)
+		));
+		assert!(context.history.iter().any(|entry| {
+			entry.seq == awaiting_seq
+				&& matches!(&entry.event, ContextEvent::Evidence { items } if !is_marker(&items[0].content))
+		}));
+		assert!(context.history.iter().any(|entry| {
+			entry.seq == latest_state_seq
+				&& matches!(&entry.event, ContextEvent::StepState { state, .. } if !is_marker(state))
+		}));
+
+		// Running batch again, even with a tighter target, makes no resizes or
+		// re-offloads for unchanged entries.
+		let snapshot = context.clone();
+		let (repeat, repeat_changed) =
+			batch_with_changes(&mut context, 100, 700, 50, 1, 10, native_size);
+		assert!(repeat.ranges.is_empty());
+		assert!(!repeat_changed);
+		assert_eq!(context.history, snapshot.history);
 	}
 }

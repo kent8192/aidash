@@ -363,14 +363,11 @@ impl ExecutionStore for RunStore {
 	async fn calibration_samples(
 		&self,
 		upstream_model: &str,
+		projection: aidash_domain::projection::ProjectionVersion,
 	) -> Result<Vec<aidash_domain::provider::estimate::CalibrationSample>> {
-		Store::calibration_samples(
-			&self.store,
-			upstream_model,
-			aidash_domain::projection::ProjectionVersion::Native.number(),
-		)
-		.await
-		.map_err(Into::into)
+		Store::calibration_samples(&self.store, upstream_model, projection.number())
+			.await
+			.map_err(Into::into)
 	}
 	async fn save_run(&self, run: &Run, token: Uuid, event: &str) -> Result<()> {
 		Store::save_run(&self.store, &self.scope, run, token, event)
@@ -687,9 +684,9 @@ impl ExecutionStore for RunStore {
 		run: &Run,
 		token: Uuid,
 		attempt: &aidash_domain::context::recovery::Attempt,
-		call_budget: u32,
+		allowance: aidash_domain::context::recovery::SummaryAllowance,
 	) -> Result<()> {
-		Store::begin_compaction(&self.store, &self.scope, run, token, attempt, call_budget)
+		Store::begin_compaction(&self.store, &self.scope, run, token, attempt, allowance)
 			.await
 			.map_err(Into::into)
 	}
