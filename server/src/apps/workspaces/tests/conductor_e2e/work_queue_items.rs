@@ -2938,6 +2938,11 @@ async fn direct_upstream_pass_enters_queue_and_reaches_collector(
 			.all(|prompt| !prompt.contains(r#"Work Queue \"pages\" wave"#)),
 		"a direct Pass must not deliver a manifest to the Conductor",
 	);
+	let reader = (
+		"reader".into(),
+		Some(pass_item["item_id"].as_str().unwrap().to_owned()),
+	);
+	assert!(guard_b.seen_prompts[&reader][0].contains("Omit the loop argument"));
 	assert!(guard_b.seen_prompts[&("collector".into(), None)][0].contains("Direct pass reviewed."));
 }
 

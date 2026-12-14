@@ -1787,12 +1787,7 @@ async fn deliver_pending_item_work_inner(
 				"\n\nPlaybook instruction for seat {recipient}\n\n{written}"
 			);
 		}
-		if pinned_doc.threads.iter().flat_map(|t| &t.back).any(|back| {
-			back.pair[0] == recipient
-				&& back.control() == aidash_domain::topology::LoopControl::BreakContinue
-		}) {
-			request_text.push_str("\n\nThis participant closes a loop. Call pass with loop set to continue or break before finishing.");
-		}
+		request_text.push_str(pass_instruction(&pinned_doc, &recipient));
 		let mut management = Management {
 			access,
 			federation: f,
@@ -2159,6 +2154,20 @@ fn cancel_execution_for_circuit_breaker(exec: &mut ItemExecution) {
 	}
 }
 
+fn closes_choice_loop(doc: &Topology, who: &str) -> bool {
+	doc.threads.iter().flat_map(|t| &t.back).any(|back| {
+		back.pair[0] == who && back.control() == aidash_domain::topology::LoopControl::BreakContinue
+	})
+}
+
+fn pass_instruction(doc: &Topology, who: &str) -> &'static str {
+	if closes_choice_loop(doc, who) {
+		"\n\nThis participant closes a loop. Call pass with loop set to continue or break before finishing."
+	} else {
+		"\n\nWhen calling pass, supply only content. Omit the loop argument for this participant."
+	}
+}
+
 fn missing_loop_choice_for_participant(
 	exec: &ItemExecution,
 	doc: &Topology,
@@ -2172,10 +2181,7 @@ fn missing_loop_choice_for_participant(
 	if !held.is_empty() && held.iter().all(|req| req.asker.is_some()) {
 		return None;
 	}
-	let closes_loop = doc.threads.iter().flat_map(|t| &t.back).any(|back| {
-		back.pair[0] == who && back.control() == aidash_domain::topology::LoopControl::BreakContinue
-	});
-	if !closes_loop {
+	if !closes_choice_loop(doc, who) {
 		return None;
 	}
 	let Err(reason) = exec.work.clone().pass(doc, who, "check", None, max_rounds) else {
@@ -7480,6 +7486,21 @@ mod tests {
 		assert_eq!(q.executions["review-6"].phase, ItemPhase::Cancelled);
 		assert!(!runtime.work.unfinished("worker"));
 		assert!(settled(&doc, &runtime));
+	}
+
+	#[test]
+	fn pass_instruction_matches_the_receiving_participants_back_pass() {
+		let ordinary = pass_instruction(&multi_member_queue_doc(), "reader");
+		assert!(ordinary.contains("Omit the loop argument"));
+
+		let mut doc = queued_doc();
+		assert_eq!(pass_instruction(&doc, "worker"), ordinary);
+		doc.threads[0].back[0].control = Some(topology::LoopControl::BreakContinue);
+		doc.exit_points.push("worker".into());
+		assert_eq!(pass_instruction(&doc, "lead"), ordinary);
+		let closer = pass_instruction(&doc, "worker");
+		assert!(closer.contains("continue or break"));
+		assert!(!closer.contains("Omit the loop argument"));
 	}
 
 	#[test]
