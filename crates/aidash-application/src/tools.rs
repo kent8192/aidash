@@ -597,9 +597,17 @@ impl Builtin {
 		let mut parameters = self.schema.clone();
 		arguments::nullable_optional_properties(&mut parameters);
 		arguments::with_selector_rule(self.name, &mut parameters);
+		let description = if self.name == "work_return" {
+			format!(
+				"{} For an ordinary reply use question = null. Copy request_id from the current Ask, even when the same participant asks again. Never reuse a previous reply address.",
+				self.description
+			)
+		} else {
+			self.description.into()
+		};
 		ToolSpec {
 			name: self.name.into(),
-			description: self.description.into(),
+			description,
 			parameters,
 		}
 	}
@@ -624,6 +632,11 @@ impl Builtin {
 			&& matches!(self.name, "queue_delivery_read" | "queue_delivery_decide"))
 		{
 			return Err(Error::Forbidden);
+		}
+		if self.name == "work_return"
+			&& let Some(message) = arguments::work_return_address_error(&input)
+		{
+			return Err(Error::Invalid(message.into()));
 		}
 		// Never turn an explicitly invalid reply address into an implicit reply.
 		if self.name == "work_return"

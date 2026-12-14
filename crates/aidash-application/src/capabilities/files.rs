@@ -439,6 +439,11 @@ async fn prepare_pod_file(
 				Some(value) => return Ok(Prepared::Replay(value)),
 				None => {
 					aidash_domain::capabilities::patch::parse(&patch)?;
+					if aidash_domain::capabilities::patch::parse_delete_only(&patch).is_err()
+						&& let Some(pending) = scope.storage_write_hold(run).await?
+					{
+						return Err(Error::TaskPodCapacityPending(pending));
+					}
 					// Under the request's advisory lock, reserve the principal's key.
 					// A string UUID is the pending claim; the completed result is an object.
 					let claim = Uuid::new_v4();

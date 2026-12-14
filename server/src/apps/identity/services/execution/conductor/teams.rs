@@ -34,7 +34,7 @@ pub(crate) struct Runtime {
 	pub links: BTreeMap<String, Uuid>,
 	pub(crate) work: Work,
 	pub(super) conductor: Option<Uuid>,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "work_queues::deserialize_queues")]
 	pub queues: BTreeMap<String, work_queues::WorkQueueRuntime>,
 	/// Why the team was stopped. A stopped team starts nothing again: its
 	/// queues stay closed and a seat generated later gets no Run (#1408).
@@ -2141,7 +2141,7 @@ async fn stage_and_archive_exchange(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn post_to_thread(
+pub(super) async fn post_to_thread(
 	access: &mut Access,
 	run: &Run,
 	sender: &str,

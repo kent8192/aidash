@@ -80,7 +80,7 @@ pub(super) async fn deliver(
 	exchange: &Exchange,
 	cause: Option<(i64, &str, Uuid)>,
 ) -> Result<()> {
-	let run = RunInput::locked_run(&mut **tx, receiver).await?;
+	let run = RunInput::queue_receiver(&mut **tx, receiver).await?;
 	let key = format!(
 		"{}item-files:{}:{receiver}{}",
 		aidash_domain::run_input::TEAM_NOTICE_PREFIX,

@@ -329,6 +329,7 @@ fn form<'a>(doc: &'a Topology, host: &Support<'_>) -> Check<'a> {
 				"State what done means for an item of this queue in 1 to 500 characters, including some non-whitespace text.",
 			);
 		}
+		super::evidence::validate_queue_form(lb, &path, &c.kinds, &mut c.errors);
 		if let Some(source) = &lb.source {
 			match source {
 				QueueSource::Items { items } => {
@@ -520,4 +521,5 @@ fn structure(doc: &Topology, c: &mut Check<'_>) {
 		}
 	}
 	relations::check(doc, c);
+	super::evidence::check_topology(doc, &c.kinds, &mut c.errors);
 }

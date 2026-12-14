@@ -3,6 +3,7 @@ import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "./components/ui/button";
 import { Input } from "./components/ui/input";
+import { NativeSelect } from "./components/ui/native-select";
 import {
   tenantExecutionSettings,
   tenantExecutionSettingsUpdate,
@@ -13,24 +14,47 @@ import type { TenantExecutionSettings } from "./generated/models";
 import { Alert, Hint, Loading } from "./components/patterns";
 import { ApiError } from "./transport";
 import { Field, Panel, useI18n } from "./ui";
+import {
+  DEFAULT_FLOOR_STORAGE_BYTES,
+  DEFAULT_START_STORAGE_BYTES,
+  TASK_POD_RESOURCE_FIELDS,
+  effectiveTaskPodField,
+  parseTaskPodForm,
+  type TaskPodRawInput,
+  type TaskPodStateSnapshot,
+} from "./execution-settings-model";
 
-const resources = [
-  { field: "cpu_millis", source: "cpu_source", unit: 1, label: "taskPodCpu" },
-  {
-    field: "memory_bytes",
-    source: "memory_source",
-    unit: 1 << 20,
-    label: "taskPodMemory",
-  },
-  {
-    field: "storage_bytes",
-    source: "storage_source",
-    unit: 1 << 20,
-    label: "taskPodStorage",
-  },
-] as const;
+type NormalizedExecutionSettings = TenantExecutionSettings &
+  TaskPodStateSnapshot;
 
-/** The Tenant's Lease Recovery limit (#1009) and Preinstalled tools switch (#1359).
+function normalizeExecutionSettings(
+  data: TenantExecutionSettings,
+): NormalizedExecutionSettings {
+  const storageCeiling = data.task_pod.capacity.storage_bytes;
+  const fallbackStart = Math.min(DEFAULT_START_STORAGE_BYTES, storageCeiling);
+  const fallbackFloor = Math.min(DEFAULT_FLOOR_STORAGE_BYTES, fallbackStart);
+  return {
+    ...data,
+    disabled_preinstalled_tools: data.disabled_preinstalled_tools ?? [],
+    preinstalled_tools: data.preinstalled_tools ?? [],
+    task_pod: {
+      ...data.task_pod,
+      start_storage_bytes: data.task_pod.start_storage_bytes ?? fallbackStart,
+      floor_storage_bytes: data.task_pod.floor_storage_bytes ?? fallbackFloor,
+      adaptive_storage: data.task_pod.adaptive_storage ?? true,
+      start_storage_source: data.task_pod.start_storage_source ?? "built_in",
+      floor_storage_source: data.task_pod.floor_storage_source ?? "built_in",
+      adaptive_storage_source:
+        data.task_pod.adaptive_storage_source ?? "built_in",
+    },
+    task_pod_override: data.task_pod_override ?? {},
+    task_pod_minimum: data.task_pod_minimum ?? {},
+    task_pod_maximum: data.task_pod_maximum ?? {},
+  };
+}
+
+/** The Tenant's Lease Recovery limit (#1009), Task Pod capacity/storage
+ *  settings (#1578), and Preinstalled tools switch (#1359).
  *  Every member reads them; `canUpdate` comes from `tenant.update`. */
 export function ExecutionSettings({
   tenant,
@@ -51,15 +75,10 @@ export function ExecutionSettings({
     queryFn: () => tenantExecutionSettings(encodeURIComponent(tenant)),
     retry: false,
   });
-  // An older server may answer without the Preinstalled tool lists (#1359);
-  // default them so the rest of the panel still works.
+  // An older server may answer without the Preinstalled tool lists (#1359) or
+  // adaptive storage fields (#1578); default them so the rest of the panel still works.
   const current = !query.isError
-    ? query.data && {
-        ...query.data,
-        disabled_preinstalled_tools:
-          query.data.disabled_preinstalled_tools ?? [],
-        preinstalled_tools: query.data.preinstalled_tools ?? [],
-      }
+    ? query.data && normalizeExecutionSettings(query.data)
     : undefined;
   return (
     <Panel title={t("executionSettings")}>
@@ -76,14 +95,11 @@ export function ExecutionSettings({
           current={current}
           canUpdate={canUpdate}
           busy={busy}
-          onSave={(limit, maxRounds, taskPod, disabled) => {
+          onSave={(limit, maxRounds, rawTaskPod, disabled) => {
             if (busy || !canUpdate) return;
-            if (
-              Object.values(taskPod).some(
-                (value) => !Number.isSafeInteger(value) || value <= 0,
-              )
-            ) {
-              setError(t("taskPodInvalidSize"));
+            const parsed = parseTaskPodForm(rawTaskPod, current);
+            if (!parsed.ok) {
+              setError(t(parsed.error));
               return;
             }
             setBusy(true);
@@ -92,7 +108,7 @@ export function ExecutionSettings({
             void tenantExecutionSettingsUpdate(encodeURIComponent(tenant), {
               lease_recovery_limit: limit,
               topology_max_rounds: maxRounds,
-              task_pod: taskPod,
+              task_pod: parsed.taskPod,
               disabled_preinstalled_tools: disabled,
               expected_revision: current.revision,
             })
@@ -142,13 +158,13 @@ function ExecutionSettingsForm({
   busy,
   onSave,
 }: {
-  current: TenantExecutionSettings;
+  current: NormalizedExecutionSettings;
   canUpdate: boolean;
   busy: boolean;
   onSave: (
     leaseRecoveryLimit: number,
     topologyMaxRounds: number,
-    taskPod: Record<string, number>,
+    taskPod: TaskPodRawInput,
     disabledTools: string[],
   ) => void;
 }) {
@@ -165,6 +181,11 @@ function ExecutionSettingsForm({
       return Array.from(next).sort();
     });
   };
+  const minimum = current.task_pod_minimum ?? {};
+  const maximum = current.task_pod_maximum ?? {};
+  const adaptiveDisabledByDeployment = maximum.adaptive_storage === false;
+  const adaptiveRequiredByDeployment = minimum.adaptive_storage === true;
+  const adaptiveOverride = current.task_pod_override.adaptive_storage;
   return (
     <form
       className="grid min-w-0 gap-4"
@@ -173,12 +194,14 @@ function ExecutionSettingsForm({
         const data = new FormData(event.currentTarget);
         const limit = Number(data.get("lease_recovery_limit"));
         const maxRounds = Number(data.get("topology_max_rounds"));
-        const taskPod = Object.fromEntries(
-          resources.flatMap(({ field, unit }) => {
-            const value = String(data.get(field) ?? "").trim();
-            return value ? [[field, Math.round(Number(value) * unit)]] : [];
-          }),
-        );
+        const taskPod: TaskPodRawInput = {
+          cpu_millis: String(data.get("cpu_millis") ?? ""),
+          memory_bytes: String(data.get("memory_bytes") ?? ""),
+          storage_bytes: String(data.get("storage_bytes") ?? ""),
+          start_storage_bytes: String(data.get("start_storage_bytes") ?? ""),
+          floor_storage_bytes: String(data.get("floor_storage_bytes") ?? ""),
+          adaptive_storage: String(data.get("adaptive_storage") ?? ""),
+        };
         onSave(limit, maxRounds, taskPod, disabled);
       }}
     >
@@ -212,9 +235,12 @@ function ExecutionSettingsForm({
       </div>
       <fieldset className="grid min-w-0 gap-3 sm:grid-cols-3">
         <legend className="mb-2 text-sm font-medium">{t("taskPodSize")}</legend>
-        {resources.map(({ field, source, unit, label }) => {
+        {TASK_POD_RESOURCE_FIELDS.map(({ field, source, unit, label }) => {
           const configured = current.task_pod_override[field];
-          const effective = current.task_pod.capacity[field] / unit;
+          const effective =
+            effectiveTaskPodField(current.task_pod, field) / unit;
+          const minBound = minimum[field];
+          const maxBound = maximum[field];
           return (
             <div key={field} className="space-y-1">
               {canUpdate ? (
@@ -236,9 +262,51 @@ function ExecutionSettingsForm({
                 {number.format(effective)} ·{" "}
                 {t("taskPodSource_" + current.task_pod[source])}
               </Hint>
+              {(minBound != null || maxBound != null) && (
+                <Hint>
+                  {t("taskPodDeploymentBounds")}:{" "}
+                  {minBound != null ? number.format(minBound / unit) : "—"} –{" "}
+                  {maxBound != null ? number.format(maxBound / unit) : "—"}
+                </Hint>
+              )}
             </div>
           );
         })}
+        <div className="space-y-1">
+          {canUpdate ? (
+            <Field label={t("taskPodAdaptiveStorage")}>
+              <NativeSelect
+                name="adaptive_storage"
+                defaultValue={
+                  adaptiveOverride == null ? "" : String(adaptiveOverride)
+                }
+                disabled={busy}
+              >
+                <option value="">{t("taskPodAdaptiveInherit")}</option>
+                <option value="true" disabled={adaptiveDisabledByDeployment}>
+                  {t("taskPodAdaptiveEnabled")}
+                </option>
+                <option value="false" disabled={adaptiveRequiredByDeployment}>
+                  {t("taskPodAdaptiveDisabled")}
+                </option>
+              </NativeSelect>
+            </Field>
+          ) : (
+            <p className="text-sm font-medium">{t("taskPodAdaptiveStorage")}</p>
+          )}
+          <Hint>
+            {current.task_pod.adaptive_storage
+              ? t("taskPodAdaptiveEnabled")
+              : t("taskPodAdaptiveDisabled")}{" "}
+            · {t("taskPodSource_" + current.task_pod.adaptive_storage_source)}
+          </Hint>
+          {adaptiveDisabledByDeployment && (
+            <Hint>{t("taskPodAdaptiveDisabledByDeployment")}</Hint>
+          )}
+          {adaptiveRequiredByDeployment && (
+            <Hint>{t("taskPodAdaptiveRequiredByDeployment")}</Hint>
+          )}
+        </div>
       </fieldset>
       {current.preinstalled_tools.length > 0 && (
         <fieldset

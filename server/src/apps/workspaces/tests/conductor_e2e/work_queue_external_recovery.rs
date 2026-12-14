@@ -518,14 +518,9 @@ async fn seat_queue_notices_for_item(
 	hits
 }
 
-async fn item_completion_message_exists(
-	s: &Scenario,
-	item_task: &Task,
-	queue: &str,
-	item_id: &str,
-	attempt: u32,
-) -> bool {
-	let key = format!("wq-item-complete:{queue}:{item_id}:{attempt}");
+async fn item_completion_message_exists(s: &Scenario, item_task: &Task, attempt: u32) -> bool {
+	// Completion keys are scoped to the item Task and attempt (#1569).
+	let key = format!("wq-item-complete:{}:{attempt}", item_task.id);
 	let sql = Query::select()
 		.column(Alias::new("id"))
 		.from(Alias::new("messages"))
@@ -1009,7 +1004,7 @@ async fn exhausted_collector_holds_outstanding_delivery_across_restart_while_sib
 		.unwrap();
 	assert_eq!(p1_task.status, TaskStatus::Completed, "{p1_task:?}");
 	assert!(
-		item_completion_message_exists(&scenario, &p1_task, PAGES_QUEUE, "p1", 1).await,
+		item_completion_message_exists(&scenario, &p1_task, 1).await,
 		"keyed completion message for p1 must exist"
 	);
 
@@ -1444,7 +1439,7 @@ async fn cancelled_or_missing_collector_blocks_delivery_without_replaying_to_oth
 		.await
 		.unwrap();
 	assert_eq!(p1_task.status, TaskStatus::Completed);
-	assert!(item_completion_message_exists(&scenario, &p1_task, PAGES_QUEUE, "p1", 1).await);
+	assert!(item_completion_message_exists(&scenario, &p1_task, 1).await);
 
 	assert!(
 		seat_queue_notices_for_item(

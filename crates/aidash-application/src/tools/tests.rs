@@ -1924,6 +1924,35 @@ fn the_file_read_selector_rule_rejects_a_call_without_a_selector() {
 	);
 }
 
+#[rstest]
+#[case::scope("scope", "drive")]
+#[case::path("path", "local.pdf")]
+#[case::file("file_id", "reference")]
+#[case::attachment("attachment_id", "attachment")]
+fn drive_reads_exclude_other_non_null_selectors(#[case] field: &str, #[case] value: &str) {
+	let mut schema = json!({"type":"object","properties":{
+		"drive":{"type":["object","null"]}, "scope":{"type":["string","null"]},
+		"path":{"type":["string","null"]}, "file_id":{"type":["string","null"]},
+		"attachment_id":{"type":["string","null"]}, "page":{"type":"integer"}
+	}});
+	super::with_selector_rule("file_read", &mut schema);
+	let mut input = json!({"drive":{"node":"books","path":"volume.pdf"},"page":164});
+	super::check_call_arguments("file_read", &schema, &input).unwrap();
+	input[field] = json!(value);
+	assert!(
+		matches!(super::check_call_arguments("file_read", &schema, &input),
+		Err(Error::Invalid(message)) if message.contains("leave scope"))
+	);
+	input[field] = Value::Null;
+	super::check_call_arguments("file_read", &schema, &input).unwrap();
+	super::check_call_arguments(
+		"file_read",
+		&schema,
+		&json!({"drive":null, "scope":"reference_documents", "file_id":"ref"}),
+	)
+	.unwrap();
+}
+
 fn selector_rule_rejects_and_accepts(name: &str, schema: &Value, valid: Value, needs: &str) {
 	let fields = schema["properties"].as_object().unwrap();
 	let expected = format!("invalid arguments: {name} needs {needs}; the call had none");
@@ -2051,8 +2080,69 @@ async fn queue_enqueue_rejects_non_boolean_final(fixture: Fixture, #[case] input
 }
 
 #[rstest]
+#[tokio::test]
+async fn work_return_keeps_local_asks_separate_from_node_questions(fixture: Fixture) {
+	let tool = builtins().remove("work_return").unwrap();
+	let spec = tool.specification();
+	assert!(spec.description.contains("question = null"));
+	assert!(spec.description.contains("current Ask"));
+	assert!(
+		spec.parameters["properties"]["question"]["description"]
+			.as_str()
+			.unwrap()
+			.contains("Node")
+	);
+	assert!(
+		tool.declaration().parameters["properties"]["question"]
+			.get("description")
+			.is_none()
+	);
+	let ctx = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+	let invalid = json!({"content":"Review","question":{"task":"00000000-0000-0000-0000-000000000001","grant":"00000000-0000-0000-0000-000000000000","request":"req-old"}});
+	let mixed = json!({"content":"Review","request_id":"req-new","question":{
+		"task":"00000000-0000-0000-0000-000000000001",
+		"grant":"00000000-0000-0000-0000-000000000002",
+		"request":"00000000-0000-0000-0000-000000000003"
+	}});
+	for (key, input) in [("two-addresses", mixed), ("wrong-address", invalid)] {
+		let check = super::check_call_arguments("work_return", &spec.parameters, &input);
+		let call = tool.invoke(&ctx, input, key).await;
+		assert!(
+			fixture.operations.calls.lock().unwrap().is_empty(),
+			"{key} reached team dispatch"
+		);
+		for error in [check.unwrap_err(), call.unwrap_err()] {
+			let Error::Invalid(reason) = error else {
+				panic!("{key} must be a rejected call")
+			};
+			assert!(
+				reason.contains("request_id") && reason.contains("question"),
+				"{reason}"
+			);
+		}
+	}
+	assert!(fixture.operations.calls.lock().unwrap().is_empty());
+	let reply = json!({"content":"Review","question":null,"request_id":"req-new","files":null,"result":null,"continue_work":null});
+	super::check_call_arguments("work_return", &spec.parameters, &reply).unwrap();
+	tool.invoke(&ctx, reply, "correct-address").await.unwrap();
+	let calls = fixture.operations.inputs.lock().unwrap();
+	assert_eq!(calls.len(), 1);
+	assert_eq!(
+		calls[0].1["input"],
+		json!({"content":"Review","request_id":"req-new"})
+	);
+}
+
+#[rstest]
 #[case::omitted(json!({"content": "Reviewed."}), json!({"content": "Reviewed."}))]
 #[case::request_id(json!({"content": "Reviewed.", "request_id": "req-2"}), json!({"content": "Reviewed.", "request_id": "req-2"}))]
+#[case::node_question(
+	json!({"content":"Reviewed.", "request_id":null, "question":{"task":"00000000-0000-0000-0000-000000000001","grant":"00000000-0000-0000-0000-000000000002","request":"00000000-0000-0000-0000-000000000003"}}),
+	json!({"content":"Reviewed.", "question":{"task":"00000000-0000-0000-0000-000000000001","grant":"00000000-0000-0000-0000-000000000002","request":"00000000-0000-0000-0000-000000000003"}})
+)]
 #[case::null_request_id(json!({"content": "Reviewed.", "request_id": null}), json!({"content": "Reviewed."}))]
 #[tokio::test]
 async fn work_return_accepts_optional_request_id(

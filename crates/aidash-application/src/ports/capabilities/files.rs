@@ -99,6 +99,13 @@ pub trait FileScopePort: Send {
 	) -> Result<Option<super::pod_operations::PodContext>> {
 		self.pod(run).await
 	}
+	/// Return the pending reason when writes to this Task's Layer are on hold.
+	async fn storage_write_hold(
+		&mut self,
+		_run: &RunMetadata,
+	) -> Result<Option<crate::CapacityPending>> {
+		Ok(None)
+	}
 	async fn authorize(&mut self, area: &Area, action: &str) -> Result<()>;
 	async fn execute(
 		&mut self,

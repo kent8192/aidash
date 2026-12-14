@@ -15,7 +15,7 @@ pub mod scope;
 pub mod setup_roles;
 pub mod visibility;
 pub(crate) mod workload;
-pub use records::Record;
+pub use records::{RUN_METADATA_COLUMNS, Record};
 mod projections;
 pub use projections::query_as;
 use uuid::Uuid;

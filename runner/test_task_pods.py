@@ -239,6 +239,45 @@ class TaskPodTests(TestCase):
         with self.assertRaises(ValueError):
             placement(changed, str(uuid4()))
 
+    def test_expand_layer_preserves_claim_and_generation(self):
+        from execution_pod import ExecutionPodError
+        from unittest.mock import Mock
+
+        original = dict(binding(), capacity=dict(cpu_millis=1000, memory_bytes=2 << 30, storage_bytes=1 << 30))
+        grown = dict(original, capacity=dict(original['capacity'], storage_bytes=2 << 30))
+        controller = Mock(backend=SimpleNamespace(root=self.root / 'controller'))
+        dispatch = Mock(return_value={})
+        runner = SimpleNamespace(root=self.root)
+
+        def send(value, path='/v2/pods/ensure', lease=25):
+            # Reopen the journal to exercise recovery between calls.
+            manager = TaskPods(runner)
+            manager.controller = Mock(return_value=controller)
+            body = dict(placement=value, lease_expires_at=int(time.time()) + lease)
+            if path == '/v2/pods/ensure':
+                body['capacity_bytes'] = value['capacity']['storage_bytes']
+            manager.request(value['task_id'], path, body, dispatch)
+            manager.controller.assert_called_once_with(original)
+
+        send(original)
+        (self.root / 'task-pods' / original['pod_id'] / allocation_key(original)).mkdir()
+        with self.assertRaises(ExecutionPodError):
+            send(grown, '/v2/commands/submit')
+        with self.assertRaises(ExecutionPodError):
+            send(grown, lease=-5)
+        send(original)
+        send(grown)
+        request = dispatch.call_args.args[2]
+        self.assertEqual(request['capacity_bytes'], 2 << 30)
+        self.assertEqual(request['placement'], original)
+        send(grown, '/v2/commands/submit')
+        for changed in (original, dict(grown, capacity=dict(grown['capacity'], cpu_millis=2000)),
+                        dict(grown, task_id=str(uuid4())), dict(grown, layer_id=str(uuid4()))):
+            with self.assertRaises(ExecutionPodError):
+                send(changed)
+        controller.stop.assert_not_called()
+        self.assertEqual(dispatch.call_count, 4)
+
     def test_placement_accepts_legacy_bindings_and_validates_capacity(self):
         task = binding()
         capacity = {'cpu_millis': 1000, 'memory_bytes': 2 << 30, 'storage_bytes': 10 << 30}
@@ -277,6 +316,95 @@ class TaskPodTests(TestCase):
             {'placement': task, 'lease_expires_at': int(time.time()) + 30, **body},
             lambda _controller, _path, _body: {'quiescent': True},
         )
+
+    def test_verified_successor_can_inspect_before_adopting_an_ended_layer(self):
+        from execution_pod import ExecutionPodError
+
+        old = binding()
+        manager, stopped = self.quiesce_manager()
+        self.send(manager, '/v2/pods/ensure', old)
+        marker = manager.root / old['pod_id'] / 'placement.json'
+        before = marker.read_bytes()
+        successor = dict(old, task_id=str(uuid4()), pod_generation=3, task_generation=3)
+        deadline = int(time.time()) + 30
+        owner = dict(
+            fence={k: successor[k] for k in ('pod_id', 'pod_generation', 'task_id', 'task_generation')},
+            layer_id=old['layer_id'], scratch_space_id=old['scratch_space_id'], expires_at=deadline,
+        )
+        request = dict(
+            placement=successor, confirmed_layer_owner=owner, lease_expires_at=deadline,
+            inspect_only=True, stint_id=str(uuid4()),
+        )
+        inspected = []
+
+        def inspect(controller, route, body):
+            self.assertNotIn('confirmed_layer_owner', body)
+            self.assertTrue(body['inspect_only'])
+            inspected.append(body['stint_id'])
+            return {'claim': 'missing'}
+
+        def call(**changes):
+            return manager.request(
+                successor['task_id'], '/v2/layer/checkpoint', dict(request, **changes), inspect,
+            )
+
+        # An older checkpoint handler must never interpret inspection as capture.
+        with patch('layer_checkpoint.inspect_archive_state', None, create=True):
+            with self.assertRaises((ValueError, ExecutionPodError)):
+                call()
+        with patch('layer_checkpoint.inspect_archive_state', create=True):
+            for changes in (
+                dict(confirmed_layer_owner=None), dict(confirmed_layer_owner=dict(owner, expires_at=1)),
+                dict(confirmed_layer_owner=dict(owner, layer_id=str(uuid4()))),
+                dict(confirmed_layer_owner=dict(owner, scratch_space_id=str(uuid4()))),
+                dict(confirmed_layer_owner=dict(owner, fence={})), dict(snapshot=True),
+                dict(inspect_only=1), dict(lease_expires_at=1, confirmed_layer_owner=dict(owner, expires_at=1)),
+            ):
+                with self.subTest(changes=changes), self.assertRaises((ValueError, ExecutionPodError)):
+                    call(**changes)
+            self.assertEqual(call(), {'claim': 'missing'})
+
+        self.assertEqual(inspected, [request['stint_id']])
+        self.assertEqual(marker.read_bytes(), before)
+        self.assertEqual(stopped, [])
+
+    def test_handover_requires_verified_ownership_and_an_adopting_route(self):
+        from execution_pod import ExecutionPodError
+
+        original = binding()
+        manager, stopped = self.quiesce_manager()
+        self.send(manager, '/v2/pods/ensure', original)
+        successor = dict(original, task_id=str(uuid4()), pod_generation=3, task_generation=3)
+        deadline = int(time.time()) + 30
+
+        def send(task, path='/v2/layer/checkpoint', expires=deadline, **changes):
+            owner = dict(
+                fence={k: task[k] for k in ('pod_id', 'pod_generation', 'task_id', 'task_generation')},
+                layer_id=task['layer_id'], scratch_space_id=task['scratch_space_id'], expires_at=expires,
+            )
+            owner.update(changes)
+            return self.send(manager, path, task, lease_expires_at=expires, confirmed_layer_owner=owner)
+
+        for invalid in (
+            dict(successor, task_generation=1), dict(successor, pod_generation=1),
+            dict(successor, layer_id=str(uuid4())), dict(successor, scratch_space_id=str(uuid4())),
+        ):
+            with self.subTest(placement=invalid), self.assertRaises(ExecutionPodError):
+                send(invalid)
+        for changes in (
+            dict(path='/v2/layer/read'), dict(path='/v2/layer/release'), dict(path='/v2/files/write'),
+            dict(fence={}), dict(expires=1), dict(expires_at=1), dict(layer_id=str(uuid4())),
+        ):
+            with self.subTest(changes=changes), self.assertRaises(ExecutionPodError):
+                send(successor, **changes)
+        self.assertEqual(stopped, [])
+        self.assertEqual(send(successor), {'quiescent': True})
+        self.assertEqual(stopped, [(allocation_key(original), {'reason': 'pod_lost'})])
+        marker = self.root / 'task-pods' / original['pod_id'] / 'placement.json'
+        self.assertEqual(json.loads(marker.read_bytes()), successor)
+        with self.assertRaises(ExecutionPodError):
+            send(original)
+        self.assertEqual(json.loads(marker.read_bytes()), successor)
 
     def test_quiesce_adopts_a_newer_placement_of_the_same_layer_and_stops_the_old_pod(self):
         task = binding()
@@ -396,6 +524,62 @@ class TaskPodTests(TestCase):
         assert manager.pool(dict(row, action='retire')) == {'retired': True}
         with self.assertRaisesRegex(ExecutionPodError, 'retired'):
             manager.pool(dict(row, action='warm'))
+
+    def test_probe_refuses_expired_placement_without_accepting_missing_evidence(self):
+        import sys
+
+        from execution_pod import ExecutionPodController, ExecutionPodError, v2_network_policy
+        from task_pods import TaskBackend
+
+        row = binding()
+        key = (row['pod_id'], row['pod_generation'])
+        config = dict(
+            namespace='test', proxy_namespace='test', proxy_selector={'app': 'proxy'},
+            proxy_endpoint='https://10.0.0.1:443', helper_image='helper',
+        )
+        policy = v2_network_policy(config)
+        pod = dict(
+            metadata=dict(name='target', labels=policy['spec']['podSelector']['matchLabels']),
+            spec=dict(nodeName='node'),
+            status=dict(podIP='10.0.0.2', hostIP='10.0.0.3'),
+        )
+        deleted = []
+        marker = self.root / 'listener-started'
+
+        def kube(args, *_args, **_kwargs):
+            if args[:2] == ['get', 'networkpolicies']:
+                reply = {'items': [policy]}
+            elif args[:2] == ['get', 'pod']:
+                reply = {'status': {'podIP': '10.0.0.4'}}
+            elif args[0] == 'exec':
+                reply = dict(peer=True, node=True, metadata=True, internet=True, gateway=True)
+            elif args[0] == 'delete':
+                deleted.append(args[1])
+                return
+            else:
+                return
+            return SimpleNamespace(stdout=json.dumps(reply).encode())
+
+        # A refused listener exits without a JSON port. The admission wrapper
+        # must distinguish a stale placement from missing evidence on a live one.
+        runner = SimpleNamespace(
+            command=[sys.executable, '-I', '-c', 'import sys; open(sys.argv[1], "w").close()', str(marker)],
+            environment={}, task_pods=SimpleNamespace(deadlines={}),
+            prepare_helper_exec=lambda args: (args, b''), kube=kube,
+            guard_execution_pod=lambda *a, **kw: dict(port=8080, reachable=True),
+        )
+        controller = ExecutionPodController(TaskBackend(runner, row, self.root), config)
+        for deadline, expected in ((100, 'stale_generation'), (125, 'admission_failed')):
+            with self.subTest(deadline=deadline), patch('task_pods.time.time', return_value=100):
+                runner.task_pods.deadlines[key] = deadline
+                deleted.clear()
+                with self.assertRaises(ExecutionPodError) as raised:
+                    controller._verify_network_pod(pod, {'docker_enabled': False}, 'container', 1)
+                self.assertEqual(raised.exception.code, expected, str(raised.exception))
+                self.assertEqual(marker.exists(), deadline > 100)
+                self.assertEqual(deleted, ['pod', 'networkpolicy'])
+                if deadline == 100:
+                    self.assertEqual(raised.exception.detail['reason'], 'lease_expired')
 
     def test_lease_confirmation_rejects_expired_and_unbounded_deadlines(self):
         from execution_pod import ExecutionPodError

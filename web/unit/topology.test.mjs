@@ -13,8 +13,12 @@ import {
   reapply,
 } from "../src/topology/edit-model.ts";
 import {
+  countJudgmentHolds,
   formatWaveLabel,
+  isTerminalQueueItemStatus,
   itemJoinParticipants,
+  itemJudgmentState,
+  latestEvidenceCheck,
   resolveSelectedItem,
   resolveSelectedQueue,
   sortedItemHistory,
@@ -679,6 +683,9 @@ test("Work Queue view helpers format waves, detect joins, sort history, and drop
 test("Work Queue item localization keys exist in both en-US and ja-JP", () => {
   const required = [
     "wqCapacityWaiting",
+    "wqJudgmentHold",
+    "wqJudgmentResumed",
+    "wqEvidenceVerification",
     "wqFoldConflicts",
     "wqCancelled",
     "wqAttempts",
@@ -708,6 +715,10 @@ test("Work Queue item localization keys exist in both en-US and ja-JP", () => {
     "wqOp_host_return",
     "wqOp_complete",
     "wqOp_cancel",
+    "wqOp_judge",
+    "wqOp_judgment_hold",
+    "wqOp_judgment_resumed",
+    "wqOp_evidence_checked",
   ];
   for (const name of ["en-US", "ja-JP"]) {
     const locale = JSON.parse(
@@ -1238,4 +1249,94 @@ test("Graph View, Editor, and Replay render migration mode, work_pieces, source 
   assert.match(replayHtml, /Topology migration/);
   assert.match(replayHtml, /Hand off chapter 3 to b/);
   assert.match(replayHtml, /Awaiting approval/);
+});
+
+test("Work Queue judgment hold, resumption, and evidence verification helpers handle unsorted and terminal states", () => {
+  assert.equal(isTerminalQueueItemStatus("pending"), false);
+  assert.equal(isTerminalQueueItemStatus("running"), false);
+  assert.equal(isTerminalQueueItemStatus("completed"), true);
+  assert.equal(isTerminalQueueItemStatus("failed"), true);
+  assert.equal(isTerminalQueueItemStatus("fold_conflict"), true);
+  assert.equal(isTerminalQueueItemStatus("cancelled"), true);
+
+  const redacted = { status: "pending", history: [] };
+  assert.equal(itemJudgmentState(redacted), null);
+  assert.equal(latestEvidenceCheck(redacted), undefined);
+
+  const heldUnsorted = {
+    status: "pending",
+    history: [
+      {
+        seq: 3,
+        operation: "judgment_hold",
+        reason: "Waiting for access decision",
+      },
+      { seq: 1, operation: "dispatch" },
+      { seq: 2, operation: "evidence_checked", reason: "1/2 verified" },
+    ],
+  };
+  assert.deepEqual(itemJudgmentState(heldUnsorted), {
+    status: "held",
+    holdEvent: {
+      seq: 3,
+      operation: "judgment_hold",
+      reason: "Waiting for access decision",
+    },
+  });
+  assert.equal(latestEvidenceCheck(heldUnsorted)?.reason, "1/2 verified");
+
+  const resumed = {
+    status: "running",
+    history: [
+      ...heldUnsorted.history,
+      {
+        seq: 4,
+        operation: "judgment_resumed",
+        reason: "Access restored",
+      },
+      { seq: 5, operation: "evidence_checked", reason: "2/2 verified" },
+    ],
+  };
+  assert.deepEqual(itemJudgmentState(resumed), {
+    status: "resumed",
+    holdEvent: {
+      seq: 3,
+      operation: "judgment_hold",
+      reason: "Waiting for access decision",
+    },
+    resumedEvent: {
+      seq: 4,
+      operation: "judgment_resumed",
+      reason: "Access restored",
+    },
+  });
+  assert.equal(latestEvidenceCheck(resumed)?.reason, "2/2 verified");
+
+  const reheld = {
+    status: "pending",
+    history: [
+      ...resumed.history,
+      {
+        seq: 6,
+        operation: "judgment_hold",
+        reason: "Source node unreachable",
+      },
+    ],
+  };
+  assert.equal(itemJudgmentState(reheld)?.status, "held");
+  assert.equal(
+    itemJudgmentState(reheld)?.holdEvent.reason,
+    "Source node unreachable",
+  );
+
+  const cancelledAfterHold = {
+    status: "cancelled",
+    history: heldUnsorted.history,
+  };
+  assert.equal(itemJudgmentState(cancelledAfterHold), null);
+
+  assert.equal(
+    countJudgmentHolds([redacted, heldUnsorted, resumed, cancelledAfterHold]),
+    1,
+  );
 });

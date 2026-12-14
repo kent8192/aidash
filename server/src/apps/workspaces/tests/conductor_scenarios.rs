@@ -64,7 +64,9 @@ struct Scenario {
 /// Chooses a reply from the request body, or `None` to fall back to the script.
 /// Concurrent Work Queue items reach the provider in no fixed order, so a test
 /// that runs several at once matches on the request instead of a FIFO script.
-type Responder = Arc<Mutex<Option<Box<dyn FnMut(&Value) -> Option<Value> + Send>>>>;
+type BeforeReply = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
+type ChosenReply = (Option<Value>, Option<BeforeReply>);
+type Responder = Arc<Mutex<Option<Box<dyn FnMut(&Value) -> ChosenReply + Send>>>>;
 
 /// A scripted provider failure instead of a message: answered with `status`
 /// and, when given, a Retry-After header in seconds.
@@ -283,13 +285,17 @@ impl Scenario {
 				upstream_fixtures::reply(move |request: reinhardt::Request| {
 					let body: Value = request.json().unwrap();
 					capture.lock().unwrap().push(body.clone());
-					let chosen = chooser
+					let (chosen, before) = chooser
 						.lock()
 						.unwrap()
 						.as_mut()
-						.and_then(|choose| choose(&body));
+						.map(|choose| choose(&body))
+						.unwrap_or_default();
 					let response = chosen.or_else(|| replies.lock().unwrap().pop_front());
 					async move {
+						if let Some(action) = before {
+							action.await;
+						}
 						let Some(message) = response else {
 							let tools: Vec<_> = body["tools"]
 								.as_array()
@@ -453,9 +459,21 @@ impl Scenario {
 	}
 
 	/// Let `choose` answer provider requests ahead of the script.
-	fn respond_with(&self, choose: impl FnMut(&Value) -> Option<Value> + Send + 'static) {
-		*self.responder.lock().unwrap() = Some(Box::new(choose));
+	fn respond_with(&self, mut choose: impl FnMut(&Value) -> Option<Value> + Send + 'static) {
+		*self.responder.lock().unwrap() = Some(Box::new(move |body| (choose(body), None)));
 	}
+
+	/// Execute a fixture change after selection and before the HTTP response.
+	/// Awaiting it outside the router lock keeps the provider's I/O driver free.
+	fn before_reply(&self, mut action: impl FnMut(&Value) -> Option<BeforeReply> + Send + 'static) {
+		let mut guard = self.responder.lock().unwrap();
+		let mut choose = guard.take().expect("install the scripted router first");
+		*guard = Some(Box::new(move |body| {
+			let (reply, _) = choose(body);
+			(reply, action(body))
+		}));
+	}
+
 	async fn card(&self) -> Value {
 		let (status, card) = common::get(
 			&self.app,
@@ -5805,4 +5823,227 @@ async fn stopping_a_queued_task_closes_its_work_queue(
 			assert_eq!(control, "CANCELLED", "item Task {task}");
 		}
 	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn conductor_followup_with_markdown_attachments_succeeds_after_catchup(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let scenario = Scenario::open(&fixture, false, vec![]).await;
+	let ready = scenario.until(RunPhase::Thinking).await;
+	let limit = scenario.runtime.run_message_limit(&ready).await.unwrap();
+
+	let channel_path = format!("/api/threads/{}/channel-messages", scenario.thread);
+	let filler_len = (limit / 4).saturating_sub(78);
+	for index in 0..4 {
+		let (status, posted) = common::post(
+			&scenario.app,
+			&scenario.token,
+			&channel_path,
+			json!({
+				"content": format!("Batch {index}: {}", "a".repeat(filler_len)),
+				"idempotency_key": Uuid::new_v4(),
+			}),
+		)
+		.await;
+		assert_eq!(status, 200, "{posted}");
+	}
+	let initial_inputs = scenario
+		.runtime
+		.store
+		.run_inputs(&TEST_FIXTURE, scenario.run)
+		.await
+		.unwrap();
+	assert_eq!(initial_inputs.len(), 4);
+	let latest_seq = initial_inputs.last().unwrap().seq;
+
+	// Before catch-up, a follow-up that exceeds remaining inline capacity fails.
+	let (status, rejected) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&channel_path,
+		json!({"content":"x".repeat(128),"idempotency_key":Uuid::new_v4()}),
+	)
+	.await;
+	assert_eq!(status, 400, "{rejected}");
+	assert!(
+		rejected
+			.to_string()
+			.contains("run messages exceed the selected model's input limit"),
+		"{rejected}"
+	);
+
+	// Seed a committed summary. Four inline messages still fit one page,
+	// so a new Run would not enter catch-up without a prior summary.
+	let worker = Uuid::new_v4();
+	let mut leased = scenario
+		.runtime
+		.store
+		.lease_run(worker, 30)
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(leased.id, scenario.run);
+	leased.context.run_message_summary = "Summary of the four original requests.".into();
+	leased.context.run_message_summary_seq = latest_seq;
+	leased.observed_input_seq = latest_seq;
+	scenario
+		.runtime
+		.store
+		.save_run(
+			&TEST_FIXTURE,
+			&leased,
+			worker,
+			"execution.message_summarized",
+		)
+		.await
+		.unwrap();
+
+	let thread_str = scenario.thread.to_string();
+	let md_files = [
+		("one.md", b"# One\nFirst markdown attachment." as &[u8]),
+		("two.md", b"# Two\nSecond markdown attachment."),
+		("three.md", b"# Three\nThird markdown attachment."),
+	];
+	let mut attachment_ids = Vec::new();
+	for (name, bytes) in md_files {
+		let (status, attached) = common::tus_attach(
+			&scenario.app,
+			&scenario.token,
+			&thread_str,
+			name,
+			"text/markdown",
+			bytes,
+		)
+		.await;
+		assert_eq!(status, 200, "{attached}");
+		attachment_ids.push(attached["id"].as_str().unwrap().to_owned());
+	}
+
+	let followup_key = Uuid::new_v4();
+	let followup_payload = json!({
+		"content": "Please review these three Markdown attachments.",
+		"idempotency_key": followup_key,
+		"attachment_ids": attachment_ids,
+	});
+	let (status, posted) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&channel_path,
+		followup_payload.clone(),
+	)
+	.await;
+	assert_eq!(status, 200, "{posted}");
+	let (status, replayed) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&channel_path,
+		followup_payload,
+	)
+	.await;
+	assert_eq!(status, 200, "{replayed}");
+	assert_eq!(posted["message"]["id"], replayed["message"]["id"]);
+	let followup_message_id: Uuid =
+		serde_json::from_value(posted["message"]["id"].clone()).unwrap();
+
+	for (att_id, (_, expected_bytes)) in attachment_ids.iter().zip(md_files.iter()) {
+		let download = format!("/api/threads/{}/attachments/{att_id}", scenario.thread);
+		let response = scenario
+			.app
+			.api_http
+			.request(http::Method::GET, &download)
+			.header("Authorization", format!("Bearer {}", scenario.token))
+			.send()
+			.await
+			.unwrap();
+		assert_eq!(response.status_code(), 200, "download {att_id}");
+		assert_eq!(response.body().as_ref(), *expected_bytes);
+	}
+
+	// Oversized follow-ups still respect the model input limit.
+	let (status, oversized) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&channel_path,
+		json!({"content":"z".repeat(limit + 256),"idempotency_key":Uuid::new_v4()}),
+	)
+	.await;
+	assert_eq!(status, 400, "{oversized}");
+	assert!(
+		oversized
+			.to_string()
+			.contains("run messages exceed the selected model's input limit"),
+		"{oversized}"
+	);
+
+	let inputs_after_followup = scenario
+		.runtime
+		.store
+		.run_inputs(&TEST_FIXTURE, scenario.run)
+		.await
+		.unwrap();
+	assert_eq!(inputs_after_followup.len(), 5);
+	for (before, after) in initial_inputs.iter().zip(inputs_after_followup.iter()) {
+		assert_eq!(after.seq, before.seq);
+		assert_eq!(after.idempotency_key, before.idempotency_key);
+		assert_eq!(after.message_id, before.message_id);
+		assert_eq!(after.reference_only, before.reference_only);
+	}
+	let followup_input = &inputs_after_followup[4];
+	assert_eq!(followup_input.message_id, Some(followup_message_id));
+	assert!(!followup_input.reference_only);
+	let followup_seq = followup_input.seq;
+
+	let read_log = Arc::new(Mutex::new(Vec::new()));
+	let seen = read_log.clone();
+	scenario.respond_with(move |body| {
+		let context = common::captured_context(body);
+		let snapshot = &context["snapshot"];
+		if !snapshot["turn_instructions"]
+			.to_string()
+			.contains("Run-message catch-up")
+		{
+			// Catch-up saves the summary. The following ordinary inference
+			// advances observed_input_seq after reading the referenced message.
+			assert_eq!(
+				snapshot["run_message_summary"],
+				"The requester wants the three Markdown attachments reviewed."
+			);
+			return Some(call(
+				"thread_read",
+				json!({"kind":"message","id":followup_message_id}),
+			));
+		}
+		let page = snapshot["run_messages"].as_array().unwrap();
+		assert_eq!(page.len(), 1, "previously summarized inputs replayed");
+		assert_eq!(page[0]["seq"], followup_seq);
+		let mut seen = seen.lock().unwrap();
+		if seen.is_empty() {
+			let id = page[0]["record"]["id"].clone();
+			assert_eq!(id, json!(followup_message_id));
+			seen.push(id);
+			return Some(call(
+				"thread_read",
+				json!({"kind":"message","id":followup_message_id}),
+			));
+		}
+		Some(say(
+			"The requester wants the three Markdown attachments reviewed.",
+		))
+	});
+	let after_next_catchup = scenario
+		.advance_until(|run| {
+			run.observed_input_seq >= followup_seq
+				&& run.context.run_message_summary_seq >= followup_seq
+		})
+		.await;
+	assert_eq!(
+		after_next_catchup.context.run_message_summary_seq,
+		followup_seq
+	);
+	assert_eq!(after_next_catchup.observed_input_seq, followup_seq);
+	assert_eq!(*read_log.lock().unwrap(), [json!(followup_message_id)]);
 }

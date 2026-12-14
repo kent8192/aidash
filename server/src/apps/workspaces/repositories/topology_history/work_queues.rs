@@ -914,6 +914,9 @@ fn summarize_ledger_event(event: &mut QueueLedgerEvent) {
 			let mut failed = 0usize;
 			let mut cancelled = 0usize;
 			let mut other = 0usize;
+			let mut judgment_held = 0usize;
+			let mut judgment_resumed = 0usize;
+			let mut evidence_checked = 0usize;
 			for item in &q.items {
 				match item.status {
 					Some(QueueItemStatus::Pending) => pending += 1,
@@ -928,6 +931,27 @@ fn summarize_ledger_event(event: &mut QueueLedgerEvent) {
 					}
 					Some(QueueItemStatus::Cancelled) => cancelled += 1,
 					None => other += 1,
+				}
+				if item
+					.history_added
+					.iter()
+					.any(|ev| ev.event.operation == "judgment_hold")
+				{
+					judgment_held += 1;
+				}
+				if item
+					.history_added
+					.iter()
+					.any(|ev| ev.event.operation == "judgment_resumed")
+				{
+					judgment_resumed += 1;
+				}
+				if item
+					.history_added
+					.iter()
+					.any(|ev| ev.event.operation == "evidence_checked")
+				{
+					evidence_checked += 1;
 				}
 			}
 			let mut item_parts = Vec::new();
@@ -951,6 +975,15 @@ fn summarize_ledger_event(event: &mut QueueLedgerEvent) {
 			}
 			if other > 0 {
 				item_parts.push(format!("{other} updated"));
+			}
+			if judgment_held > 0 {
+				item_parts.push(format!("{judgment_held} judgment hold"));
+			}
+			if judgment_resumed > 0 {
+				item_parts.push(format!("{judgment_resumed} judgment resumed"));
+			}
+			if evidence_checked > 0 {
+				item_parts.push(format!("{evidence_checked} evidence checked"));
 			}
 			if !item_parts.is_empty() {
 				details.push(item_parts.join(", "));
@@ -2648,5 +2681,172 @@ mod tests {
 		};
 		state.apply(&ev3, true);
 		assert_eq!(state.queues["ocr"].items["p1"].deliveries, vec![d_accept]);
+	}
+
+	#[test]
+	fn judgment_hold_resumed_and_evidence_checked_summarize_safely_and_redact_private_text() {
+		let mut state = LedgerState::default();
+		let mut topologies = BTreeMap::new();
+		let mut entry = sample_entry("p1", QueueItemStatus::Running);
+		let first_history = classify_history(&entry.history, &[]);
+		let d0 = diff_item(
+			None,
+			&entry,
+			SafeError::None,
+			&first_history,
+			&mut state.known_topologies,
+			&mut topologies,
+		);
+		let mut first_event = QueueLedgerEvent {
+			conductor_run_id: None,
+			summary: String::new(),
+			has_failure: false,
+			reasons: Vec::new(),
+			topologies,
+			queues: vec![QueueDelta {
+				queue: "ocr".into(),
+				items: vec![d0],
+				..QueueDelta::default()
+			}],
+			removed_queues: Vec::new(),
+		};
+		summarize_ledger_event(&mut first_event);
+		state.apply(&first_event, true);
+
+		// Step 2: item enters Judgment Hold with Pending status and evidence count summary.
+		entry.status = QueueItemStatus::Pending;
+		entry.wait_reason = Some("Waiting for access decision".into());
+		entry.history.push(QueueEvent {
+			seq: 2,
+			operation: "evidence_checked".into(),
+			from: None,
+			to: None,
+			thread: None,
+			round: None,
+			request_id: None,
+			reason: Some("1/2 verified; 1 unavailable".into()),
+		});
+		entry.history.push(QueueEvent {
+			seq: 3,
+			operation: "judgment_hold".into(),
+			from: None,
+			to: None,
+			thread: None,
+			round: None,
+			request_id: None,
+			reason: Some("Waiting for access decision".into()),
+		});
+
+		let mut topologies_2 = BTreeMap::new();
+		let h2 = classify_history(&entry.history, &[]);
+		let d2 = diff_item(
+			Some(&state.queues["ocr"].items["p1"]),
+			&entry,
+			SafeError::None,
+			&h2,
+			&mut state.known_topologies,
+			&mut topologies_2,
+		);
+		let mut hold_event = QueueLedgerEvent {
+			conductor_run_id: None,
+			summary: String::new(),
+			has_failure: false,
+			reasons: Vec::new(),
+			topologies: topologies_2,
+			queues: vec![QueueDelta {
+				queue: "ocr".into(),
+				items: vec![d2],
+				..QueueDelta::default()
+			}],
+			removed_queues: Vec::new(),
+		};
+		summarize_ledger_event(&mut hold_event);
+		assert!(!hold_event.has_failure);
+		assert!(hold_event.reasons.is_empty());
+		assert!(hold_event.summary.contains("1 pending"));
+		assert!(hold_event.summary.contains("1 judgment hold"));
+		assert!(hold_event.summary.contains("1 evidence checked"));
+		assert!(!hold_event.summary.contains("p1"));
+		state.apply(&hold_event, true);
+
+		// Step 3: access restored, judgment resumed and evidence rechecked.
+		entry.status = QueueItemStatus::Running;
+		entry.wait_reason = Some("Waiting for Goal Judge".into());
+		entry.history.push(QueueEvent {
+			seq: 4,
+			operation: "judgment_resumed".into(),
+			from: None,
+			to: None,
+			thread: None,
+			round: None,
+			request_id: None,
+			reason: Some("Required access restored".into()),
+		});
+		entry.history.push(QueueEvent {
+			seq: 5,
+			operation: "evidence_checked".into(),
+			from: None,
+			to: None,
+			thread: None,
+			round: None,
+			request_id: None,
+			reason: Some("2/2 verified".into()),
+		});
+
+		let mut topologies_3 = BTreeMap::new();
+		let h3 = classify_history(&entry.history, &[]);
+		let d3 = diff_item(
+			Some(&state.queues["ocr"].items["p1"]),
+			&entry,
+			SafeError::None,
+			&h3,
+			&mut state.known_topologies,
+			&mut topologies_3,
+		);
+		let mut resume_event = QueueLedgerEvent {
+			conductor_run_id: None,
+			summary: String::new(),
+			has_failure: false,
+			reasons: Vec::new(),
+			topologies: topologies_3,
+			queues: vec![QueueDelta {
+				queue: "ocr".into(),
+				items: vec![d3],
+				..QueueDelta::default()
+			}],
+			removed_queues: Vec::new(),
+		};
+		summarize_ledger_event(&mut resume_event);
+		assert!(!resume_event.has_failure);
+		assert!(resume_event.summary.contains("1 running"));
+		assert!(resume_event.summary.contains("1 judgment resumed"));
+		assert!(resume_event.summary.contains("1 evidence checked"));
+		assert!(!resume_event.summary.contains("1 judgment hold"));
+
+		// Any history reason matching a private message is still redacted into reason_ref.
+		let msg_id = Uuid::new_v4();
+		let candidates = vec![CandidateMessage {
+			id: msg_id,
+			content: "PRIVATE_SOURCE_PATH_SECRET".into(),
+			outcome_reason: None,
+			verdict_reason: None,
+			harness_failure: None,
+		}];
+		let leaked_history = classify_history(
+			&[QueueEvent {
+				seq: 1,
+				operation: "judgment_hold".into(),
+				from: None,
+				to: None,
+				thread: None,
+				round: None,
+				request_id: None,
+				reason: Some("PRIVATE_SOURCE_PATH_SECRET".into()),
+			}],
+			&candidates,
+		);
+		let serialized = serde_json::to_string(&leaked_history).unwrap();
+		assert!(!serialized.contains("PRIVATE_SOURCE_PATH_SECRET"));
+		assert!(leaked_history[0].reason_ref.is_some());
 	}
 }

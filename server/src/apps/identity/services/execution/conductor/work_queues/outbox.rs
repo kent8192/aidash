@@ -1456,8 +1456,6 @@ async fn deliver_or_defer_pass_notices_inner(
 /// is never evidence for this delivery.
 async fn legacy_recovery_body(
 	tx: &mut dyn TransactionExecutor,
-	queue_name: &str,
-	item_id: &str,
 	attempts: u32,
 	source_task: Option<Uuid>,
 	delivery_id: Uuid,
@@ -1465,7 +1463,7 @@ async fn legacy_recovery_body(
 	let Some(task) = source_task else {
 		return Ok(None);
 	};
-	let key = format!("wq-item-complete:{queue_name}:{item_id}:{attempts}");
+	let key = super::item_completion_key(task, attempts);
 	let content: Option<String> = native::query_scalar(
 		&Query::select()
 			.column(("messages", "content"))
@@ -1602,15 +1600,8 @@ async fn recover_legacy_item(
 			d.waiting_for_evidence = true;
 			changed = true;
 		}
-		let Some(body) = legacy_recovery_body(
-			&mut **tx,
-			queue_name,
-			item_id,
-			attempts,
-			source_task,
-			delivery_id,
-		)
-		.await?
+		let Some(body) =
+			legacy_recovery_body(&mut **tx, attempts, source_task, delivery_id).await?
 		else {
 			notify_conductor_blocker(
 				store,
@@ -2057,6 +2048,7 @@ mod tests {
 					instruction: "ocr".into(),
 					inputs: vec![],
 					completion_criteria: None,
+					evidence_requirements: vec![],
 				}],
 			)
 			.unwrap();
@@ -2463,6 +2455,7 @@ mod tests {
 					instruction: format!("process {item_id}"),
 					inputs: vec![],
 					completion_criteria: None,
+					evidence_requirements: vec![],
 				}],
 			)
 			.unwrap();
@@ -2849,7 +2842,7 @@ mod tests {
 				item_thread,
 				"system",
 				"legacy completion payload",
-				"wq-item-complete:pages:p2:1",
+				&super::super::item_completion_key(item_task, 1),
 				None,
 				None,
 			)
