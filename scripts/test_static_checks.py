@@ -98,6 +98,46 @@ class MigrationTests(unittest.TestCase):
     def test_a_consistent_history_passes(self):
         self.assertEqual(static_checks.check_migrations(self.tree().root), [])
 
+    def test_tenant_owned_table_needs_a_direct_physical_reference(self):
+        tree = self.tree()
+        tree.write(
+            "server/src/database/classification.rs",
+            'table("execution", "waits", TenantOwned), table("execution", "locks", DeploymentWide),',
+        )
+        table = 'Operation::CreateTable { name: "waits".into(), constraints: vec![] }'
+        key = """Operation::AddConstraintDefinition {
+            table: "waits".into(),
+            constraint: Constraint::ForeignKey {
+                columns: vec!["tenant".into()],
+                referenced_table: "tenants".into(),
+                referenced_columns: vec!["name".into()],
+            },
+        }"""
+        tree.write("server/migrations/execution/0002_b.rs", migration(
+            "execution", "0002_b", ("execution", "0001_a"), state_only=True
+        ) + key)
+        source = migration("execution", "0001_a") + table
+        path = "server/migrations/execution/0001_a.rs"
+        tree.write(path, source + key.replace('"tenants"', '"tasks"'))
+        self.assertEqual(static_checks.check_migrations(tree.root), [
+            "waits: missing tenant foreign key to tenants(name)"
+        ])
+        tree.write(path, source + key)
+        self.assertEqual(static_checks.check_migrations(tree.root), [])
+
+    def test_tenant_reference_validation_runs_in_deployment_scope(self):
+        # PostgreSQL scans existing rows under forced RLS to validate these keys.
+        for app, name in (("execution", "0296_tenant_references"), ("workspaces", "0141_tenant_references")):
+            with self.subTest(app=app):
+                root = ROOT / "server/migrations" / app
+                source = (root / f"{name}.rs").read_text()
+                before_keys, keys, _ = source.partition("Operation::AddConstraintDefinition")
+                self.assertTrue(keys)
+                self.assertIn(".atomic(true)", before_keys)
+                asset = f"sql/forward/{name}.sql"
+                self.assertIn(f'include_str!("{asset}")', before_keys)
+                self.assertEqual((root / asset).read_text().strip(), "SET LOCAL aidash.scope = 'deployment';")
+
     def test_filesystem_source_needs_inline_operations_and_columns(self):
         tree = self.tree()
         path = "server/migrations/execution/0001_a.rs"
