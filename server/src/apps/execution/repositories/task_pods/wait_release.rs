@@ -814,6 +814,8 @@ async fn release_waiting_or_paused_holder(
 		None
 	};
 	// A worker can wake up or hold the Run lock between capture and revalidation.
+	// The Runner drops a retained archive once a newer generation adopts
+	// the Pod or a delete is confirmed (layer_checkpoint.reclaim_waiting_release).
 	let still_idle = if verified.is_some() {
 		idle_holder_tier(&mut tx, holder.task_id).await?.is_some()
 	} else {
