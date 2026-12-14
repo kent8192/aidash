@@ -97,7 +97,7 @@ pub struct ManagementQuery {
 #[derive(Serialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum ManagementView {
-	Subject(RunManagement),
+	Subject(Box<RunManagement>),
 	Administrator(super::safety_stop::RunControlFacts),
 }
 
@@ -105,7 +105,7 @@ pub enum ManagementView {
 #[derive(Serialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum ManagementResult {
-	Subject(RunManagement),
+	Subject(Box<RunManagement>),
 	Administrator(aidash_application::safety_stop::Receipt),
 }
 
