@@ -654,8 +654,42 @@ class TaskPodTests(TestCase):
         self.assertEqual(request('layer/manifest', stint_id=original, offset=0), page)
         resources.clear()
         self.assertTrue(request('pods/delete')['deleted'])
+        # A confirmed purge reclaims the owner archive even if the server never
+        # comes back to release it (the Task woke or ended first).
+        self.assertFalse(list((journal.parent / 'checkpoints').glob('*')))
         request('layer/release', stint_id=original)
         self.assertFalse(list((journal.parent / 'checkpoints').glob('*.tar')))
+
+    def test_newer_generation_reclaims_retained_waiting_snapshot(self):
+        from layer_checkpoint import waiting_release_archive
+        from runner_journal import save
+
+        manager = TaskPods(SimpleNamespace(root=self.root))
+        row = binding()
+        folder = manager.root / row['pod_id']
+        (folder / allocation_key(row)).mkdir(parents=True)
+        (folder / allocation_key(row) / 'stopped.json').write_text('{}')
+        save(folder / 'placement.json', row)
+        owned = waiting_release_archive(folder, row)
+        owned.parent.mkdir()
+        owned.write_bytes(b'tree')
+        save(owned.with_suffix('.json'), dict(local=True))
+        other = owned.parent / (str(uuid4()) + '.tar')
+        other.write_bytes(b'fold')
+        manager.controller = lambda _: SimpleNamespace(backend=SimpleNamespace(root=folder))
+
+        def quiesce(placement):
+            body = dict(placement=placement, lease_expires_at=int(time.time()) + 25)
+            return manager.request(row['task_id'], '/v2/layer/quiesce', body, lambda *_: {'quiescent': True})
+
+        quiesce(row)
+        self.assertTrue(owned.exists())
+        # The Task woke on this placement; when that incarnation ends, the next
+        # generation adopts the Pod and captures its own tree.
+        quiesce(dict(row, pod_generation=2, task_generation=2))
+        self.assertFalse(owned.exists())
+        self.assertFalse(owned.with_suffix('.json').exists())
+        self.assertTrue(other.exists())
 
     def test_waiting_snapshot_requires_exact_generation_and_pending_purge(self):
         from uuid import UUID, uuid5

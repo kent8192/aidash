@@ -433,6 +433,35 @@ def never_bound(backend, claim):
     return True
 
 
+def waiting_release_archive(folder, binding):
+    """Name the archive wait_release::release_snapshot_id keeps for this placement."""
+    key = 'waiting-release:{pod_id}:{pod_generation}:{task_generation}'.format(**binding)
+    return folder / 'checkpoints' / (str(uuid5(UUID(binding['layer_id']), key)) + '.tar')
+
+
+def reclaim_waiting_release(folder, binding):
+    """Drop a retained release archive once its placement can no longer use it.
+
+    The server retries a deferred purge with the same placement and releases
+    the archive itself after a confirmed delete. A Task that wakes or ends
+    first never comes back for it. TaskPods calls this when a newer generation
+    adopts the Pod (the woken incarnation ended; the fence then refuses the old
+    placement) or when a delete is confirmed (Ended Task Layer cleanup or
+    another release path removes the Task Pod row). An unconfirmed purge keeps
+    the archive, so the only copy survives while deletion is pending.
+    """
+    from runner_journal import sync_directory
+
+    if binding.get('task_id') is None:
+        return
+    data = waiting_release_archive(folder, binding)
+    marker = data.with_suffix('.json')
+    if data.exists() or marker.exists():
+        data.unlink(missing_ok=True)
+        marker.unlink(missing_ok=True)
+        sync_directory(data.parent)
+
+
 def _snapshot_during_purge(backend, space, data, marker):
     """Give a Fold its own handle to the waiting owner's immutable archive."""
     from control import scratch_resource_name
@@ -451,9 +480,8 @@ def _snapshot_during_purge(backend, space, data, marker):
 
     # Match wait_release::release_snapshot_id. Never search older generations.
     binding = backend.binding
-    key = 'waiting-release:{pod_id}:{pod_generation}:{task_generation}'.format(**binding)
-    owner = str(uuid5(UUID(binding['layer_id']), key))
-    archive_path = data.with_name(owner + '.tar')
+    archive_path = waiting_release_archive(backend.root.parent, binding)
+    owner = archive_path.stem
     receipt = data.with_name(owner + '.json')
     if archive_path == data or not archive_path.is_file() or not receipt.is_file():
         return None

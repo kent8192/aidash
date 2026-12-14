@@ -515,6 +515,8 @@ async fn release_waiting_holder(store: &Store, holder: &HolderCandidate) -> Resu
 	};
 	// A worker can wake up or hold the Run lock between capture and
 	// revalidation. An earlier purge may already have removed the PVC.
+	// The Runner drops a retained archive once a newer generation adopts
+	// the Pod or a delete is confirmed (layer_checkpoint.reclaim_waiting_release).
 	let retain_snapshot = verified.is_some() && !is_waiting_idle(&mut tx, holder.task_id).await?;
 	let Some((pod, mut layer)) = verified.filter(|_| !retain_snapshot) else {
 		if let Some(id) = captured_inherited_id {

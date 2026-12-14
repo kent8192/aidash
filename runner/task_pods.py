@@ -377,6 +377,7 @@ class TaskPods:
 
     def request(self, task, path, body, dispatch):
         from execution_pod import stale_generation
+        from layer_checkpoint import reclaim_waiting_release
         from runner_journal import save
 
         binding = placement(body['placement'], task)
@@ -490,6 +491,9 @@ class TaskPods:
                     if not (marker.parent / allocation_key(previous) / 'stopped.json').exists():
                         self.controller(previous).stop(allocation_key(previous), reason='pod_lost')
                     self.forget(previous)
+                    # The fence above now refuses every request at the older
+                    # placement, so nothing can read or release its archive.
+                    reclaim_waiting_release(marker.parent, previous)
                 marker.parent.mkdir(exist_ok=True, mode=0o700)
                 save(marker, binding)
             else:
@@ -514,6 +518,10 @@ class TaskPods:
                     settings, placement=binding, scratch_space_id=allocation_key(binding)
                 )
             result = dispatch(controller, path, local)
+            if path == '/v2/pods/delete' and isinstance(result, dict) and result.get('deleted') is True:
+                # An unconfirmed purge raises and keeps the archive for the
+                # server's retry with this placement.
+                reclaim_waiting_release(marker.parent, binding)
             if receipt and result.get('cleared') is True:
                 receipt.parent.mkdir(mode=0o700, exist_ok=True)
                 save(receipt, ticket)
