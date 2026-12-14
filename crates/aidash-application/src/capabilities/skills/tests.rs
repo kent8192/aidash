@@ -332,6 +332,57 @@ mod exposure {
 			denied: BTreeSet::new(),
 		}
 	}
+	#[rstest::rstest]
+	#[case::load("skill_load", "expected_digest", "SKILL.md", 1)]
+	#[case::read("skill_read", "digest", "guide.md", 0)]
+	#[tokio::test]
+	async fn correcting_a_skill_digest_still_requires_the_listed_pin(
+		#[case] operation: &str,
+		#[case] field: &str,
+		#[case] path: &str,
+		#[case] updates: usize,
+	) {
+		use crate::registry::bindings::execution::validate_bound_input;
+		use aidash_domain::registry::rules::digest;
+
+		let mut skill = metadata();
+		skill.digest = digest(&json!("pinned"));
+		let mut scope = scope(false, &skill);
+		let run = run();
+		let binding = scope.snapshot.operation(operation).unwrap().clone();
+		let mut input = json!({"skill_id":skill.skill_id});
+		if operation == "skill_read" {
+			input["path"] = json!(path);
+		}
+		input[field] = json!("sha256:??");
+		assert!(matches!(validate_bound_input(&binding, &input),
+			Err(Error::Invalid(code)) if code == "INVALID_SKILL_DIGEST"));
+
+		input[field] = json!(digest(&json!("stale")));
+		validate_bound_input(&binding, &input).unwrap();
+		assert!(
+			matches!(invoke(&mut scope, &run, operation, input.clone()).await,
+			Err(Error::Conflict(code)) if code == "SKILL_CONTENT_CHANGED")
+		);
+		assert!(scope.reads.is_empty());
+		assert_eq!(scope.updates, 0);
+
+		let listed = invoke(&mut scope, &run, "skill_list", json!({}))
+			.await
+			.unwrap();
+		assert_eq!(listed["skills"][0]["skill_id"], input["skill_id"]);
+		input[field] = listed["skills"][0]["digest"].clone();
+		validate_bound_input(&binding, &input).unwrap();
+		let result = invoke(&mut scope, &run, operation, input).await.unwrap();
+		assert_eq!(result["path"], path);
+		assert_eq!(
+			result["content"],
+			std::str::from_utf8(&scope.files[path]).unwrap()
+		);
+		assert_eq!(scope.reads.len(), 1);
+		assert_eq!(scope.updates, updates);
+	}
+
 	#[tokio::test]
 	async fn rejected_skill_pages_keep_the_remaining_skills_reachable() {
 		let mut scope = scope(false, &metadata());

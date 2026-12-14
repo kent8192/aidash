@@ -1,5 +1,6 @@
 //! Tenant-owned Duty records (#1011, ADR 0142; from the Schedules of #557).
 use chrono::{DateTime, Utc};
+use reinhardt::db::associations::ForeignKeyField;
 use reinhardt::{db::orm::Json, model};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -13,8 +14,15 @@ pub struct DutyRecord {
 	#[field(field_type = "text")]
 	pub tenant: String,
 	/// The Duty's own Thread (#1008, ADR 0140).
-	#[field]
-	pub thread_id: Uuid,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "duties_thread_fkey",
+		db_index = false,
+		on_delete = Cascade,
+		on_update = Restrict
+	)]
+	pub thread: ForeignKeyField<crate::apps::workspaces::models::Thread>,
 	/// The Thread it was registered from; None before #1008.
 	#[field(null = true)]
 	pub origin_thread_id: Option<Uuid>,
@@ -105,10 +113,24 @@ pub struct DutyTickRecord {
 	pub id: Uuid,
 	#[field(field_type = "text")]
 	pub tenant: String,
-	#[field]
-	pub duty_id: Uuid,
-	#[field]
-	pub thread_id: Uuid,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "schedule_ticks_schedule_fkey",
+		db_index = false,
+		on_delete = Cascade,
+		on_update = Restrict
+	)]
+	pub duty: ForeignKeyField<DutyRecord>,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "duty_ticks_thread_fkey",
+		db_index = false,
+		on_delete = Cascade,
+		on_update = Restrict
+	)]
+	pub thread: ForeignKeyField<crate::apps::workspaces::models::Thread>,
 	#[field]
 	pub scheduled_at: DateTime<Utc>,
 	#[field]
@@ -135,16 +157,38 @@ pub struct DutyTriggerRecord {
 	pub id: Uuid,
 	#[field(field_type = "text")]
 	pub tenant: String,
-	#[field]
-	pub thread_id: Uuid,
-	#[field]
-	pub duty_id: Uuid,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "duty_triggers_thread_fkey",
+		db_index = false,
+		on_delete = Cascade,
+		on_update = Restrict
+	)]
+	pub thread: ForeignKeyField<crate::apps::workspaces::models::Thread>,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "duty_triggers_duty_fkey",
+		db_index = false,
+		on_delete = Cascade,
+		on_update = Restrict
+	)]
+	pub duty: ForeignKeyField<DutyRecord>,
 	/// `webhook`, `duty_completed` or `node_event`.
 	#[field(field_type = "text")]
 	pub kind: String,
 	/// The Duty whose Tasks ending wakes this one, for `duty_completed`.
-	#[field(null = true)]
-	pub source_duty_id: Option<Uuid>,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "duty_triggers_source_fkey",
+		db_index = false,
+		null = true,
+		on_delete = Cascade,
+		on_update = Restrict
+	)]
+	pub source_duty: ForeignKeyField<DutyRecord>,
 	/// The only Node a `node_event` trigger takes events from, if one is
 	/// named (#1013).
 	#[field(null = true, field_type = "text")]
@@ -179,10 +223,24 @@ pub struct DutyEventRecord {
 	pub id: Uuid,
 	#[field(field_type = "text")]
 	pub tenant: String,
-	#[field]
-	pub thread_id: Uuid,
-	#[field]
-	pub duty_id: Uuid,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "duty_events_thread_fkey",
+		db_index = false,
+		on_delete = Cascade,
+		on_update = Restrict
+	)]
+	pub thread: ForeignKeyField<crate::apps::workspaces::models::Thread>,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "duty_events_duty_fkey",
+		db_index = false,
+		on_delete = Cascade,
+		on_update = Restrict
+	)]
+	pub duty: ForeignKeyField<DutyRecord>,
 	#[field]
 	pub trigger_id: Uuid,
 	#[field]
@@ -240,10 +298,24 @@ pub struct DutyBookingRecord {
 	pub id: Uuid,
 	#[field(field_type = "text")]
 	pub tenant: String,
-	#[field]
-	pub thread_id: Uuid,
-	#[field]
-	pub trigger_id: Uuid,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "duty_bookings_thread_fkey",
+		db_index = false,
+		on_delete = Cascade,
+		on_update = Restrict
+	)]
+	pub thread: ForeignKeyField<crate::apps::workspaces::models::Thread>,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "duty_bookings_trigger_fkey",
+		db_index = false,
+		on_delete = Cascade,
+		on_update = Restrict
+	)]
+	pub trigger: ForeignKeyField<DutyTriggerRecord>,
 	#[field]
 	pub task_id: Uuid,
 	#[field]
@@ -261,8 +333,15 @@ pub struct DutyScriptVersionRecord {
 	pub id: Uuid,
 	#[field(field_type = "text")]
 	pub tenant: String,
-	#[field]
-	pub duty_id: Uuid,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "duty_script_versions_duty_fkey",
+		db_index = false,
+		on_delete = Cascade,
+		on_update = Restrict
+	)]
+	pub duty: ForeignKeyField<DutyRecord>,
 	/// `router` or `watcher`.
 	#[field(field_type = "text")]
 	pub role: String,
@@ -290,8 +369,15 @@ pub struct DutyScriptRunRecord {
 	pub task_id: Uuid,
 	#[field(field_type = "text")]
 	pub tenant: String,
-	#[field]
-	pub duty_id: Uuid,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "duty_script_runs_duty_fkey",
+		db_index = false,
+		on_delete = Cascade,
+		on_update = Restrict
+	)]
+	pub duty: ForeignKeyField<DutyRecord>,
 	/// `router` or `watcher`.
 	#[field(field_type = "text")]
 	pub role: String,

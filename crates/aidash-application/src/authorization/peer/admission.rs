@@ -6,7 +6,8 @@ use crate::{
 	},
 };
 use aidash_domain::{
-	RunControl, RunMetadata, TaskStatus,
+	RunControl, RunMetadata, RunPhase, TaskStatus,
+	context::recovery::{Failure as ContextFailure, SummaryExhaustion},
 	federation::execution::{
 		Described, Description,
 		admission::{
@@ -15,7 +16,9 @@ use aidash_domain::{
 		},
 	},
 	nodes::NodeName,
+	policy::SubjectKind,
 	registry::{AgentConfig, EntityRef},
+	run_state::RecoveryState,
 	semantic::{Failure, remote::VERSION},
 };
 use serde_json::json;
@@ -34,6 +37,20 @@ async fn finish<S: PeerAdmissionScope, T>(scope: S, result: Result<T>) -> Result
 			))
 		}
 	}
+}
+fn summary_exhaustion(
+	control: RunControl,
+	phase: RunPhase,
+	recovery: Option<&RecoveryState>,
+) -> Option<SummaryExhaustion> {
+	if control != RunControl::Paused || phase.is_terminal() {
+		return None;
+	}
+	let recovery = recovery?;
+	if recovery.context_reason != Some(ContextFailure::SummaryAllowanceExhausted) {
+		return None;
+	}
+	recovery.summary_exhaustion
 }
 fn semantic_failure(error: &Error) -> Failure {
 	match error {
@@ -428,6 +445,7 @@ pub async fn activate<R: PeerAdmissionRepository>(
 			control: run.control.into(),
 			semantic_reason: run.recovery.semantic_reason,
 			context_reason: run.recovery.context_reason,
+			summary_exhaustion: summary_exhaustion(run.control, run.phase(), Some(&run.recovery)),
 			error: run.error,
 			declinable_call: None,
 		})
@@ -469,6 +487,9 @@ pub async fn status<R: PeerAdmissionRepository>(
 			.as_ref()
 			.and_then(|r| r.recovery.as_ref())
 			.and_then(|r| r.context_reason),
+		summary_exhaustion: run
+			.as_ref()
+			.and_then(|r| summary_exhaustion(r.control, r.phase(), r.recovery.as_ref())),
 		declinable_call: run.as_ref().and_then(|r| r.declinable_call.clone()),
 		error: run.and_then(|r| {
 			r.error
@@ -516,11 +537,22 @@ pub async fn control<R: PeerAdmissionRepository>(
 	};
 	if matches!(
 		action,
-		RemoteExecutionControl::Resume | RemoteExecutionControl::ResumeGoal { .. }
+		RemoteExecutionControl::Resume
+			| RemoteExecutionControl::ResumeGoal { .. }
+			| RemoteExecutionControl::Recompact { .. }
 	) {
 		let (scope, _) = worker_lease(repository, &run.metadata)
 			.await?
 			.ok_or(Error::Forbidden)?;
+		if matches!(action, RemoteExecutionControl::Recompact { .. })
+			&& !scope
+				.bundle()
+				.subjects
+				.get(&scope.identity().subject)
+				.is_some_and(|s| s.kind == SubjectKind::User)
+		{
+			return finish(scope, Err(Error::Forbidden)).await;
+		}
 		finish(scope, Ok(())).await?
 	};
 	let run = if matches!(action, RemoteExecutionControl::Cancel)
@@ -539,6 +571,7 @@ pub async fn control<R: PeerAdmissionRepository>(
 		control: run.control.into(),
 		semantic_reason: run.recovery.as_ref().and_then(|r| r.semantic_reason),
 		context_reason: run.recovery.as_ref().and_then(|r| r.context_reason),
+		summary_exhaustion: summary_exhaustion(run.control, run.phase(), run.recovery.as_ref()),
 		declinable_call: run.declinable_call.clone(),
 		error: run
 			.error
@@ -593,6 +626,7 @@ pub async fn decline_call<R: PeerAdmissionRepository>(
 			control: run.control.into(),
 			semantic_reason: run.recovery.as_ref().and_then(|r| r.semantic_reason),
 			context_reason: run.recovery.as_ref().and_then(|r| r.context_reason),
+			summary_exhaustion: summary_exhaustion(run.control, run.phase(), run.recovery.as_ref()),
 			declinable_call: None,
 			error: run
 				.error

@@ -31,9 +31,16 @@ pub struct Account {
 }
 ```
 
-- Add `#[field]` to every model field. Use field options such as
-  `primary_key`, `max_length`, `default`, and `null` when the schema needs
-  them; do not leave a persisted field without the attribute.
+- Annotate every persisted field. Use `#[field]` for scalar columns, with
+  options such as `primary_key`, `max_length`, `default`, and `null` as needed.
+- Declare a foreign key with `#[rel(foreign_key, ...)]` on a
+  `ForeignKeyField<Parent>`. Match the constraint name, shared columns,
+  nullability and referential actions in PostgreSQL. Use `db_column` if the
+  stored name differs from the generated `<relation>_id`.
+- Keep a scalar for an identifier without a database constraint, a primary
+  key, a generated column, or a column used in another relation's
+  `shared_fields`. Reinhardt's relation stores one parent key after any
+  shared columns. Keep other composite keys in the physical migrations.
 - Keep `app_label` stable after migrations are published. Changing it moves
   the model to another migration history.
 - Treat `table_name` as a database contract. A rename needs an intentional

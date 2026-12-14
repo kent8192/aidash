@@ -1214,6 +1214,9 @@ pub(crate) async fn enqueue(
 		(wave_id, added)
 	};
 
+	// A new wave moves the feeder's held work, so its turn-end reminders
+	// start again (ADR 0216). A receipt replay never reaches this point.
+	preview.enqueued(caller);
 	state.runtime.work = preview;
 	for (index, notice) in release_notices.into_iter().enumerate() {
 		teams::deliver_queue_notice(
@@ -6298,6 +6301,9 @@ async fn prepare_node_deliveries(
 					.ok_or(Error::Forbidden)
 			})
 			.transpose()?;
+		// A Host Return reaching a Node pins each Completion Message and its
+		// files (ADR 0216). Read them before NodeBound marks the pieces sent.
+		let inputs = state.runtime.work.node_inputs(&seat, Some(&key), &[]);
 		let (task, model) = nodes::handoff(
 			access,
 			f,
@@ -6308,7 +6314,7 @@ async fn prepare_node_deliveries(
 			&content,
 			&seat,
 			state.revision,
-			&[],
+			&inputs,
 			deliveries::node_references(&state.runtime, &key),
 			state.cause(),
 			agent.as_ref(),

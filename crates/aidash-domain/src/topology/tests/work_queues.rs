@@ -77,6 +77,9 @@ fn queue_members_determine_entries_exits_and_upstream() {
 		assert!(!team::can_enqueue(&doc, id, "docs"));
 		assert!(!team::tools(&doc, id).contains(&"work_return"));
 	}
+	for id in ["lead", "a", "b"] {
+		assert!(team::tools(&doc, id).contains(&"task_outcome"));
+	}
 }
 
 #[test]

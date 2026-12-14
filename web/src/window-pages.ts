@@ -1,3 +1,5 @@
+import type { Task, Thread } from "./generated/models";
+
 /**
  * Rows of a fresh `/api/state` window joined with the older rows that
  * "show more" loaded beyond it (#664). The fresh window comes first and wins
@@ -9,6 +11,24 @@ export function mergeWindow<T extends { id: string }>(
 ): T[] {
   const ids = new Set(fresh.map((row) => row.id));
   return [...fresh, ...older.filter((row) => !ids.has(row.id))];
+}
+
+/** A Thread may have Tasks beyond State's window, or older copies of Tasks in it. */
+export function mergeThreadTasks(
+  fresh: readonly Task[],
+  snapshot: { thread: Pick<Thread, "id">; tasks: readonly Task[] },
+): Task[] {
+  const tasks = new Map(fresh.map((task) => [task.id, task]));
+  for (const task of snapshot.tasks) {
+    if (task.thread_id !== snapshot.thread.id) continue;
+    const current = tasks.get(task.id);
+    if (
+      !current ||
+      (task.thread_id === current.thread_id && task.revision > current.revision)
+    )
+      tasks.set(task.id, task);
+  }
+  return [...tasks.values()];
 }
 
 /** Event snapshots and their continuations form one chronological stream. */

@@ -3,6 +3,7 @@
 //! signed in.
 
 use chrono::{DateTime, Utc};
+use reinhardt::db::associations::ForeignKeyField;
 use reinhardt::model;
 use serde::{Deserialize, Serialize};
 
@@ -53,6 +54,12 @@ pub struct DemoReservation {
 	#[field(null = true)]
 	pub spent_at: Option<DateTime<Utc>>,
 	/// The External Identity the reservation was spent on.
-	#[field(null = true)]
-	pub spent_by: Option<uuid::Uuid>,
+	#[rel(
+		foreign_key,
+		db_column = "spent_by",
+		db_constraint = "demo_reservations_spent_by_fkey",
+		db_index = false,
+		null = true
+	)]
+	pub spent_by: ForeignKeyField<crate::apps::identity::models::DashboardIdentity>,
 }

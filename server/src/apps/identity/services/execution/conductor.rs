@@ -11,6 +11,8 @@ pub(crate) mod participants;
 #[path = "conductor/plan.rs"]
 pub(crate) mod plan;
 
+#[path = "conductor/settlement.rs"]
+pub(crate) mod settlement;
 #[path = "conductor/stops.rs"]
 pub(crate) mod stops;
 #[path = "conductor/teams.rs"]
@@ -1675,6 +1677,7 @@ async fn team_operation(
 					.members
 					.values()
 					.map(|m| m.task)
+					.chain(state.runtime.node_tasks.keys().copied())
 					.collect::<Vec<_>>()
 			);
 			output["team_wait"] = json!(true);

@@ -325,7 +325,7 @@ impl MissingRig {
 			.id(stint)
 			.tenant("acme".to_owned())
 			.scratch_space_id(layer.scratch_space_id)
-			.layer_id(layer.id)
+			.layer(layer.id)
 			.pod_id(pod.id)
 			.pod_generation(pod.generation)
 			.task_generation(layer.task_generation)

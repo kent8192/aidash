@@ -100,10 +100,10 @@ pub(super) fn invocation_schema<'a>(
 	run: &'a aidash_domain::Run,
 ) -> &'a serde_json::Value {
 	use aidash_domain::tool::conductor::{
-		ASK_VERIFICATION_VERSION, DISCOVERY_VERSION, ID, PLAYBOOK_VERSION, VERSION,
-		WORK_QUEUE_ITEMS_VERSION, uses_playbooks,
+		ASK_VERIFICATION_VERSION, DISCOVERY_VERSION, ID, MIGRATION_VERSION, PLAYBOOK_VERSION,
+		VERSION, WORK_QUEUE_ITEMS_VERSION, uses_playbooks,
 	};
-	if run.agent_id != ID || run.agent_version == VERSION {
+	if run.agent_id != ID || matches!(run.agent_version.as_str(), VERSION | MIGRATION_VERSION) {
 		return &tool.schema;
 	}
 	let current_selection = matches!(

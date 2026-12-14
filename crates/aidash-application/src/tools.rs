@@ -1024,14 +1024,7 @@ impl Builtin {
 				}
 				let offset = input["offset"].as_u64().unwrap_or(0) as usize;
 				let maximum = input["max_chars"].as_u64().unwrap_or(8000) as usize;
-				// `workspace_read` names a Subnode's Thread `workspace_id`.
-				if let Some(thread) = input["thread_id"]
-					.as_str()
-					.or_else(|| input["workspace_id"].as_str())
-				{
-					let thread = thread
-						.parse()
-						.map_err(|_| Error::Invalid("invalid thread id".into()))?;
+				if let Some(thread) = thread_read_subnode(ctx.run.thread_id, &input)? {
 					ctx.operations
 						.read_subnode_record_chunk(thread, kind, id, offset, maximum)
 						.await
@@ -1611,6 +1604,30 @@ mod tests;
 /// Validate a primitive elicitation form answer through the tool argument validator.
 pub fn validate_form_answer(schema: &Value, content: &Value) -> Result<()> {
 	validate_arguments(schema, content)
+}
+
+/// Resolve an optional Subnode Thread selector (`thread_id`, or `workspace_id` on pinned
+/// `workspace_read`). Under ADR 0186, `null`, an empty string (invalid as a UUID), `nil` UUID,
+/// and the Run's own current Thread UUID all select the authorized current-Thread read (`None`).
+pub fn thread_read_subnode(
+	current_thread: uuid::Uuid,
+	input: &Value,
+) -> Result<Option<uuid::Uuid>> {
+	fn selector<'a>(input: &'a Value, field: &str) -> Result<Option<&'a str>> {
+		match input.get(field) {
+			None | Some(Value::Null) => Ok(None),
+			Some(Value::String(value)) if value.is_empty() => Ok(None),
+			Some(Value::String(value)) => Ok(Some(value.as_str())),
+			Some(_) => Err(Error::Invalid("invalid thread id".into())),
+		}
+	}
+	let Some(raw) = selector(input, "thread_id")?.or(selector(input, "workspace_id")?) else {
+		return Ok(None);
+	};
+	let thread: uuid::Uuid = raw
+		.parse()
+		.map_err(|_| Error::Invalid("invalid thread id".into()))?;
+	Ok((!thread.is_nil() && thread != current_thread).then_some(thread))
 }
 
 /// Check the optional `expected_sha256` of `attachment_copy` against the stored digest.

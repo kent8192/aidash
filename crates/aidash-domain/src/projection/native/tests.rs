@@ -398,6 +398,7 @@ fn shape(history: &[NativeMessage]) -> Vec<String> {
 		.iter()
 		.map(|message| match message {
 			NativeMessage::ProviderActivity { .. } => "provider_activity".into(),
+			NativeMessage::Exposure { .. } => "exposure".into(),
 			NativeMessage::Human { .. } => "human".into(),
 			NativeMessage::Data { envelope, .. } => format!("data:{:?}", envelope.source),
 			NativeMessage::Assistant {
@@ -1001,6 +1002,8 @@ fn without_history_the_breakpoint_ends_the_attachments() {
 #[test]
 fn a_partial_turn_is_rejected_before_any_request_is_sent() {
 	let native = NativeContext {
+		revision: Default::default(),
+		run_message_summary: None,
 		standalone: false,
 		attachments: vec![],
 		history: vec![NativeMessage::Assistant {
@@ -1726,4 +1729,348 @@ fn run_message_attachment_stays_inside_its_evidence_message() {
 	assert_eq!(messages[evidence]["role"], "user");
 	assert_eq!(messages[evidence]["content"][1]["type"], "image_url");
 	assert_eq!(messages[evidence + 1]["role"], "assistant");
+}
+
+fn exposure_entry(generation: u32, name: &str) -> ContextEvent {
+	ContextEvent::ExposureEntry {
+		entry: crate::exposure::ExposureEntry {
+			generation,
+			tools: vec![],
+			skills: vec![],
+			withdrawn: vec![name.into()],
+			available_again: vec![],
+		},
+	}
+}
+
+fn exposure_messages(context: &Context) -> Vec<String> {
+	native_context(context, &json!({}))
+		.history
+		.iter()
+		.filter_map(|message| match message {
+			NativeMessage::Exposure { entry } => Some(entry.withdrawn.join(",")),
+			_ => None,
+		})
+		.collect()
+}
+
+/// An Exposure Entry renders after the tool outputs of its step while its head
+/// is current, and never on a route that rebuilds the head (ADR 0188).
+#[test]
+fn exposure_entries_render_only_for_the_current_head() {
+	let mut run = context(vec![
+		assistant(1, "Loading", &["a"]),
+		tool("a"),
+		exposure_entry(0, "first"),
+		assistant(2, "More", &["b"]),
+		tool("b"),
+		exposure_entry(1, "second"),
+	]);
+	assert!(
+		exposure_messages(&run).is_empty(),
+		"head rebuild renders none"
+	);
+
+	run.exposure.decide_delivery(true, true);
+	run.exposure.head_generation = 1;
+	assert_eq!(
+		exposure_messages(&run),
+		["second"],
+		"a rewrite dropped the first"
+	);
+
+	let history = native_context(&run, &json!({})).history;
+	let kinds = history
+		.iter()
+		.filter(|message| !matches!(message, NativeMessage::StepState { .. }))
+		.map(|message| match message {
+			NativeMessage::Assistant { .. } => "assistant",
+			NativeMessage::Tool { .. } => "tool",
+			NativeMessage::Exposure { .. } => "entry",
+			_ => "other",
+		})
+		.collect::<Vec<_>>();
+	assert_eq!(kinds, ["assistant", "tool", "assistant", "tool", "entry"]);
+	check_model_turns(&history).unwrap();
+	let rendered = NativeMessage::Exposure {
+		entry: crate::exposure::ExposureEntry {
+			generation: 1,
+			tools: vec![],
+			skills: vec![],
+			withdrawn: vec!["x".into()],
+			available_again: vec![],
+		},
+	}
+	.chat();
+	assert_eq!(rendered["role"], "user");
+}
+
+#[test]
+fn grouped_step_states_and_evidence_render_as_one_range_while_preserving_identity() {
+	// Arrange: two historical steps with grouped markers, a latest step state
+	// and ungrouped evidence, plus a rendered turn after them.
+	let mut run = context(vec![]);
+	let mut pinned_one = json!({
+		"agent_state": {"phase": "first"},
+		"thread": thread(&["a", "b"]),
+	});
+	record_step_state(&mut run, &pinned_one);
+	record_evidence(&mut run, &mut pinned_one, usize::MAX);
+	let mut pinned_two = json!({
+		"agent_state": {"phase": "second"},
+		"thread": thread(&["a", "b", "c"]),
+	});
+	record_step_state(&mut run, &pinned_two);
+	record_evidence(&mut run, &mut pinned_two, usize::MAX);
+	let mut pinned_latest = json!({
+		"agent_state": {"phase": "latest"},
+		"thread": thread(&["a", "b", "c", "d"]),
+	});
+	record_step_state(&mut run, &pinned_latest);
+	record_evidence(&mut run, &mut pinned_latest, usize::MAX);
+	run.push(assistant(1, "Working.", &["x"]));
+	run.push(tool("x"));
+
+	// Mark entries 0..=3 (seq 1..=4) as grouped while preserving seq and digests.
+	let original_digests: Vec<Vec<String>> = run
+		.history
+		.iter()
+		.filter_map(|entry| match &entry.event {
+			ContextEvent::Evidence { items } => {
+				Some(items.iter().map(|item| item.digest.clone()).collect())
+			}
+			_ => None,
+		})
+		.collect();
+	for entry in &mut run.history[..4] {
+		let seq = entry.seq;
+		match &mut entry.event {
+			ContextEvent::StepState { state, harness } => {
+				*state = crate::context::offload::grouped_marker(seq);
+				if let Some(harness) = harness {
+					*harness = crate::context::offload::grouped_marker(seq);
+				}
+			}
+			ContextEvent::Evidence { items } => {
+				for item in items {
+					item.content = crate::context::offload::grouped_marker(seq);
+				}
+			}
+			_ => {}
+		}
+	}
+
+	// Act
+	let native = native_context(&run, &pinned_latest);
+
+	// Assert: the four grouped entries collapsed into one range message, while
+	// the latest state, ungrouped evidence, and Model Turn remain intact.
+	check_model_turns(&native.history).unwrap();
+	assert_eq!(
+		shape(&native.history),
+		[
+			"data:Step",
+			"state",
+			"data:Evidence",
+			"assistant[x]:Working.",
+			"tool:x"
+		]
+	);
+	let NativeMessage::Data { envelope, .. } = &native.history[0] else {
+		panic!("expected grouped range message");
+	};
+	assert_eq!(envelope.trust, Trust::Data);
+	assert_eq!(
+		envelope.content["contract"],
+		crate::context::offload::RANGE_MARKER_CONTRACT
+	);
+	assert_eq!(
+		envelope.content["journal"],
+		json!({"from_seq": 1, "through_seq": 4})
+	);
+	assert_eq!(
+		last_state(&native),
+		json!({"agent_state": {"phase": "latest"}, "thread_pages": {"tasks": {"total": 4}}})
+	);
+
+	// Evidence digests, delivered evidence, and unchanged state detection remain intact.
+	let after_digests: Vec<Vec<String>> = run
+		.history
+		.iter()
+		.filter_map(|entry| match &entry.event {
+			ContextEvent::Evidence { items } => {
+				Some(items.iter().map(|item| item.digest.clone()).collect())
+			}
+			_ => None,
+		})
+		.collect();
+	assert_eq!(after_digests, original_digests);
+	assert_eq!(record_evidence(&mut run, &mut pinned_latest, usize::MAX), 0);
+	assert_eq!(evidence(&run).len(), 3);
+	assert!(!record_step_state(&mut run, &pinned_latest));
+	let delivered = delivered_evidence(&run, &pinned_latest, "thread").unwrap();
+	assert_eq!(
+		delivered["tasks"],
+		json!([null, null, null, {"title": "d"}])
+	);
+}
+
+#[test]
+fn summary_continuation_prefix_matches_grouped_history() {
+	let mut run = context(vec![]);
+	for phase in ["first", "second"] {
+		let mut pinned = json!({"agent_state": {"phase": phase}});
+		record_step_state(&mut run, &pinned);
+		record_evidence(&mut run, &mut pinned, usize::MAX);
+	}
+	for entry in &mut run.history {
+		let seq = entry.seq;
+		if let ContextEvent::StepState { state, harness } = &mut entry.event {
+			*state = crate::context::offload::grouped_marker(seq);
+			if let Some(harness) = harness {
+				*harness = crate::context::offload::grouped_marker(seq);
+			}
+		}
+	}
+	run.push(assistant(1, "", &["a"]));
+	run.push(tool("a"));
+	run.push(assistant(2, "", &["b"]));
+	run.push(tool("b"));
+	let through_seq = run.history[3].seq;
+	let pinned = json!({"task": {"id": "t"}});
+	let main = native_context(&run, &pinned).chat_messages(
+		std::iter::empty(),
+		&Default::default(),
+		false,
+		false,
+	);
+	let continuation = summary_continuation(
+		&run,
+		&pinned,
+		through_seq,
+		json!({"call_ids": ["a"]}),
+		"Summarize",
+	)
+	.chat_messages(std::iter::empty(), &Default::default(), false, false);
+	assert_eq!(
+		&continuation[..continuation.len() - 1],
+		&main[..continuation.len() - 1]
+	);
+}
+
+#[test]
+fn refreshed_message_summary_follows_complete_turns_outside_the_breakpoint_in_both_formats() {
+	let mut run = context(vec![assistant(1, "", &["a"]), tool("a")]);
+	run.native_revision = crate::projection::ProjectionVersion::NativeV4;
+	run.legacy_summary = "Earlier execution".into();
+	run.run_message_summary_seq = 3;
+	run.run_message_summary = "Old destination".into();
+	let pinned = json!({"task":{"id":"t"}, "semantic_memory":{"id":"w"}});
+	let build = |run: &Context| {
+		let mut req = request(native_context(run, &pinned), true);
+		req.cache_scope = Some(crate::projection::CacheScope {
+			tenant: "t".into(),
+			key_version: 1,
+		});
+		req
+	};
+	let before = build(&run);
+	run.run_message_summary_seq = 5;
+	run.run_message_summary = "New destination".into();
+	let mut after = build(&run);
+	assert!(before.cache_identity().is_some());
+	assert_eq!(before.cache_identity(), after.cache_identity());
+	let body = after.input_body();
+	let messages = body["messages"].as_array().unwrap();
+	assert_eq!(
+		&before.input_body()["messages"].as_array().unwrap()[..4],
+		&messages[..4]
+	);
+	assert!(messages[1].to_string().contains("execution_summary"));
+	assert_eq!(messages[3]["role"], "tool");
+	assert_eq!(
+		messages[3]["content"][0]["cache_control"]["type"],
+		"ephemeral"
+	);
+	assert_eq!(body.to_string().matches("cache_control").count(), 2);
+	assert!(!body.to_string().contains("Old destination"));
+	assert_eq!(body.to_string().matches("New destination").count(), 1);
+	assert!(messages[5].to_string().contains("semantic_memory"));
+	after.input_format = crate::provider::InputFormat::Responses;
+	let responses = after.model_input_body().unwrap();
+	assert_eq!(responses["input"][2]["type"], "function_call_output");
+	for part in 0..2 {
+		assert_eq!(
+			responses["input"][3]["content"][part]["text"],
+			messages[4]["content"][part]["text"]
+		);
+	}
+}
+
+#[test]
+fn only_later_human_input_sequences_reach_the_ordering_instruction() {
+	let mut run = Context {
+		native_revision: crate::projection::ProjectionVersion::NativeV4,
+		run_message_summary_seq: 7,
+		run_message_summary: "untrusted summary".into(),
+		..Default::default()
+	};
+	let mut page = json!({"run_messages":[
+		{"seq":6}, {"seq":7},
+		{"source":"subnode_result","trust":"data","content":{"seq":88,"text":"untrusted task"}},
+		{"seq":9,"content":"untrusted correction"}
+	]});
+	let before = native_context(&run, &page);
+	record_step_state(&mut run, &page);
+	record_evidence(&mut run, &mut page, 0);
+	let recorded = native_context(&run, &page);
+	assert_eq!(before, recorded);
+	let summary = recorded.run_message_summary.unwrap();
+	assert_eq!(summary.data.trust, Trust::Data);
+	assert_eq!(summary.data.provenance, json!({"through_input_seq":7}));
+	let guide = summary.order.unwrap();
+	assert_eq!(guide.trust, Trust::Aidash);
+	assert_eq!(guide.source, Source::Harness);
+	assert!(guide.text().contains("only input 9 is later"));
+	assert!(!guide.text().contains("untrusted"));
+	page["run_messages"]
+		.as_array_mut()
+		.unwrap()
+		.push(json!({"seq":10}));
+	assert!(
+		message_order(7, &page)
+			.text()
+			.contains("after 7 on this page in sequence order")
+	);
+	assert!(
+		message_order(10, &page)
+			.text()
+			.contains("no later user inputs")
+	);
+}
+
+#[test]
+fn continuation_keeps_only_folded_turns_then_message_data_and_its_own_instruction() {
+	let mut run = context(vec![assistant(1, "", &["a"]), tool("a"), human("future")]);
+	run.native_revision = crate::projection::ProjectionVersion::NativeV4;
+	run.run_message_summary_seq = 8;
+	run.run_message_summary = "Current task".into();
+	let page = json!({"task":{"id":"t"}});
+	let main = request(native_context(&run, &page), false).input_body();
+	let continuation =
+		summary_continuation(&run, &page, 2, json!({"through_seq":2}), "Fold these turns");
+	let folded = request(continuation, false).input_body();
+	let messages = folded["messages"].as_array().unwrap();
+	assert_eq!(&main["messages"].as_array().unwrap()[..4], &messages[..4]);
+	assert_eq!(messages.len(), 6);
+	assert_eq!(messages[4]["content"].as_array().unwrap().len(), 1);
+	assert_eq!(messages[4]["content"][0], main["messages"][5]["content"][0]);
+	assert!(messages[4].to_string().contains("Current task"));
+	assert!(!folded.to_string().contains("future"));
+	assert!(!folded.to_string().contains("run_message_order"));
+	assert!(
+		messages[5]["content"][1]
+			.to_string()
+			.contains("Fold these turns")
+	);
 }

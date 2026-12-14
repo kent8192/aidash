@@ -83,6 +83,18 @@ impl ExecutionStore for RunStore {
 		tx.commit().await?;
 		Ok(u64::try_from(pending).unwrap_or_default())
 	}
+	async fn held_work_revision(&self, run: &Run) -> Result<Option<u64>> {
+		if run.agent_id == aidash_domain::tool::conductor::ID {
+			return Ok(None);
+		}
+		let mut tx = self.store.pool.begin(&self.scope).await?;
+		let held = crate::authorization::execution::conductor::settlement::held_work_revision(
+			&mut *tx, run,
+		)
+		.await?;
+		tx.commit().await?;
+		Ok(held)
+	}
 	async fn task_plan_activity(&self, run: &Run) -> Result<Option<PlanActivity>> {
 		if run.agent_id != aidash_domain::tool::conductor::ID {
 			return Ok(None);
@@ -132,6 +144,9 @@ impl ExecutionStore for RunStore {
 			.await
 			.map_err(crate::Error::from)?;
 		let mut events = Vec::with_capacity(rows.len());
+		// A Task may be reopened and fail again before this wake. Only its
+		// newest activation can refer to the Task's current completion key.
+		let mut seen = std::collections::BTreeSet::new();
 		for row in rows {
 			let generation: i64 = row
 				.get("generation")
@@ -169,6 +184,8 @@ impl ExecutionStore for RunStore {
 					events.push(ThreadEvent {
 						generation,
 						task_id: Uuid::nil(),
+						thread_id: None,
+						completion_message_id: None,
 						status: "duty_event".into(),
 						outcome: None,
 						outcome_reason: None,
@@ -187,17 +204,30 @@ impl ExecutionStore for RunStore {
 				.map_err(|_| aidash_application::Error::Invalid("invalid thread task".into()))?;
 			let task =
 				crate::apps::workspaces::repositories::goals::task(&mut *tx, task_id, false).await;
-			let (outcome, outcome_reason) = match task {
+			let newest = seen.insert(task_id);
+			let (thread_id, completion_message_id, outcome, outcome_reason) = match task {
 				Ok(task)
-					if task.status.as_str() == status
-						&& matches!(status, "FAILED" | "COMPLETED") =>
+					if newest && task.status.as_str() == status && task.status.is_terminal() =>
 				{
-					(task.outcome, task.outcome_reason)
+					let message =
+						crate::apps::workspaces::repositories::goals::completion_message_id(
+							&mut *tx, &task,
+						)
+						.await?;
+					(
+						Some(task.thread_id),
+						message,
+						task.outcome,
+						task.outcome_reason,
+					)
 				}
-				Ok(_) | Err(crate::Error::Forbidden) => (None, None),
+				Ok(task) => (Some(task.thread_id), None, None, None),
+				Err(crate::Error::Forbidden) => (None, None, None, None),
 				Err(error) => return Err(error.into()),
 			};
 			events.push(ThreadEvent {
+				thread_id,
+				completion_message_id,
 				generation,
 				task_id,
 				status: status.to_owned(),
@@ -333,14 +363,11 @@ impl ExecutionStore for RunStore {
 	async fn calibration_samples(
 		&self,
 		upstream_model: &str,
+		projection: aidash_domain::projection::ProjectionVersion,
 	) -> Result<Vec<aidash_domain::provider::estimate::CalibrationSample>> {
-		Store::calibration_samples(
-			&self.store,
-			upstream_model,
-			aidash_domain::projection::ProjectionVersion::Native.number(),
-		)
-		.await
-		.map_err(Into::into)
+		Store::calibration_samples(&self.store, upstream_model, projection.number())
+			.await
+			.map_err(Into::into)
 	}
 	async fn save_run(&self, run: &Run, token: Uuid, event: &str) -> Result<()> {
 		Store::save_run(&self.store, &self.scope, run, token, event)
@@ -657,9 +684,9 @@ impl ExecutionStore for RunStore {
 		run: &Run,
 		token: Uuid,
 		attempt: &aidash_domain::context::recovery::Attempt,
-		call_budget: u32,
+		allowance: aidash_domain::context::recovery::SummaryAllowance,
 	) -> Result<()> {
-		Store::begin_compaction(&self.store, &self.scope, run, token, attempt, call_budget)
+		Store::begin_compaction(&self.store, &self.scope, run, token, attempt, allowance)
 			.await
 			.map_err(Into::into)
 	}

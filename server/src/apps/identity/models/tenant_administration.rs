@@ -324,7 +324,7 @@ impl TenantAdministrator {
 				.all_with_db(tx)
 				.await?
 				.into_iter()
-				.filter_map(|tenant| tenant.created_by_identity)
+				.filter_map(|tenant| tenant.created_by_identity_id)
 				.filter(|identity| ids.contains(identity)),
 		);
 		Ok(chose)

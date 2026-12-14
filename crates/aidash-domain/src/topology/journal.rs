@@ -120,6 +120,15 @@ pub enum Route {
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		queue_key: Option<String>,
 	},
+	/// The host sent a finished holder's Completion Message on its behalf
+	/// (ADR 0216). Pieces without a unique destination stay held.
+	HostReturned {
+		from: String,
+		text: String,
+		input: crate::federation::execution::node_handoff::ConfirmedInput,
+		#[serde(default = "default_max_rounds")]
+		max_rounds: u64,
+	},
 }
 
 fn default_max_rounds() -> u64 {
@@ -169,10 +178,16 @@ pub enum Outcome {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Stop {
-	Item { queue: String, item: String },
+	Item {
+		queue: String,
+		item: String,
+	},
 	Participant(String),
 	Subnode,
 	Parent,
+	/// The holder whose Run ended with this Task left Orphaned Work, so the
+	/// whole team failed (ADR 0216).
+	Orphaned(Uuid),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -381,6 +396,9 @@ pub struct State {
 	)]
 	pub node_migrations: super::migration::nodes::State,
 	pub stopped: Option<String>,
+	/// The Task whose end left Orphaned Work and failed the team (ADR 0216).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub orphaned_by: Option<Uuid>,
 	pub inactive_participants: BTreeSet<String>,
 	pub pending_node_stops: BTreeSet<Uuid>,
 	#[serde(default)]
@@ -816,7 +834,10 @@ impl State {
 
 	fn stop(&mut self, scope: &Stop, reason: &str) -> Result<(), Refusal> {
 		match scope {
-			Stop::Parent | Stop::Subnode => {
+			Stop::Parent | Stop::Subnode | Stop::Orphaned(_) => {
+				if let Stop::Orphaned(task) = scope {
+					self.orphaned_by = Some(*task);
+				}
 				self.stopped = Some(reason.into());
 				self.work = Work::default();
 				self.pending_nodes.clear();

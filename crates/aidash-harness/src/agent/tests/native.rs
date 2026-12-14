@@ -628,14 +628,11 @@ async fn native_offloading_keeps_calls_and_original_journal_results(mut fixture:
 		NativeMessage::Tool { envelope, .. } if aidash_application::context::offload::is_marker(&envelope.content))));
 }
 
-/// Evidence admitted in the step that offloads it is journaled with its
-/// original bytes, not with the marker that replaces it (#942).
+/// Offloading other history must journal new evidence in full (#942).
+/// Only a later compaction may replace it, after delivery (#1661).
 #[rstest]
 #[tokio::test]
-async fn evidence_offloaded_in_its_own_step_is_journaled_whole(mut fixture: Fixture) {
-	// Arrange: a Run over its window whose older turns hold nothing worth
-	// offloading, and a small protected tail, so this step's new thread
-	// evidence is the one item compaction offloads.
+async fn evidence_is_journaled_whole_and_only_offloaded_after_delivery(mut fixture: Fixture) {
 	let large = "q".repeat(60_000);
 	{
 		let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
@@ -661,15 +658,22 @@ async fn evidence_offloaded_in_its_own_step_is_journaled_whole(mut fixture: Fixt
 			calls: vec![id.clone()],
 			reasoning: None,
 		});
-		fixture
-			.run
-			.context
-			.push(result(&id, "read", json!({"path": id}), json!("ok")));
+		fixture.run.context.push(result(
+			&id,
+			"read",
+			json!({"path": id}),
+			if i == 0 {
+				json!("x".repeat(20_000))
+			} else {
+				json!("ok")
+			},
+		));
 	}
 	fixture.run.context.journal.inferred_through = fixture.run.context.journal.head;
 	// Act
 	advance_sources(&mut fixture).await.unwrap();
-	// Assert: the projection holds a marker for it, the Journal the original.
+	assert_eq!(events(&fixture).last().unwrap(), "context.offloaded");
+	// The evidence still awaits its first ordinary inference.
 	let notes = |history: &[aidash_domain::context::HistoryEntry]| {
 		history
 			.iter()
@@ -681,6 +685,26 @@ async fn evidence_offloaded_in_its_own_step_is_journaled_whole(mut fixture: Fixt
 			.filter(|item| item.field.as_deref() == Some("notes"))
 			.collect::<Vec<_>>()
 	};
+	let pending = notes(&fixture.run.context.history);
+	assert_eq!(pending.len(), 1);
+	assert!(!aidash_application::context::offload::is_marker(
+		&pending[0].content
+	));
+
+	// Model a subsequent checkpoint with these inputs accepted and a new tail.
+	for i in 40..48 {
+		let id = format!("next-{i}");
+		fixture
+			.run
+			.context
+			.push(turn_event(i, std::slice::from_ref(&id)));
+		fixture
+			.run
+			.context
+			.push(result(&id, "read", json!({"path": id}), json!("ok")));
+	}
+	fixture.run.context.journal.inferred_through = fixture.run.context.journal.head;
+	advance_sources(&mut fixture).await.unwrap();
 	let projected = notes(&fixture.run.context.history);
 	assert_eq!(projected.len(), 1, "{:?}", events(&fixture));
 	assert!(aidash_application::context::offload::is_marker(
@@ -696,6 +720,8 @@ async fn evidence_offloaded_in_its_own_step_is_journaled_whole(mut fixture: Fixt
 	// The Journal holds the bytes the item was admitted with, as its digest
 	// attests, not the marker.
 	let original = &journaled[0];
+	assert_eq!(original.content, pending[0].content);
+	assert_eq!(original.digest, projected[0].digest);
 	assert!(!aidash_application::context::offload::is_marker(
 		&original.content
 	));
@@ -960,24 +986,38 @@ async fn a_summary_that_acts_is_never_adopted(mut fixture: Fixture, #[case] tool
 }
 
 #[rstest]
+#[case::journal_evidence(false)]
+#[case::trailing_summary(true)]
 #[tokio::test]
 async fn withdrawing_a_source_only_the_continuation_rendered_discards_the_summary(
 	mut fixture: Fixture,
+	#[case] summarized: bool,
 ) {
-	// Arrange: a Run message admitted as evidence before the folded turns;
-	// the summary folds no read of it.
-	let message = Uuid::from_u128(0x77);
-	native_summary_due(
-		&mut fixture,
-		vec![ContextEvent::Evidence {
-			items: vec![aidash_domain::context::EvidenceItem::new(
-				"run_messages",
-				None,
-				true,
-				json!({"seq": 1, "record": {"kind": "message", "id": message}}),
-			)],
-		}],
-	);
+	// The folded tool calls never read this message. Only one source in
+	// each request can put it in the dependency set.
+	let message = if summarized {
+		run_message(&mut fixture);
+		native_summary_due(&mut fixture, vec![]);
+		fixture.run.context.native_revision = ProjectionVersion::NativeV4;
+		fixture.run.context.run_message_summary = "Keep release instructions.".into();
+		fixture.run.context.run_message_summary_seq = 2;
+		fixture.run.observed_input_seq = 2;
+		fixture.backend.0.messages[0].id
+	} else {
+		let message = Uuid::from_u128(0x77);
+		native_summary_due(
+			&mut fixture,
+			vec![ContextEvent::Evidence {
+				items: vec![aidash_domain::context::EvidenceItem::new(
+					"run_messages",
+					None,
+					true,
+					json!({"seq": 1, "record": {"kind": "message", "id": message}}),
+				)],
+			}],
+		);
+		message
+	};
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	state.summary_checks_before_revocation = Some(0);
 	state.revoked_message = Some(message);

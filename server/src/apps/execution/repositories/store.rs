@@ -11,6 +11,7 @@ use crate::apps::workspaces::models::{
 };
 use crate::apps::workspaces::serializers::tasks::TaskPage;
 use crate::apps::workspaces::services::snapshots;
+use crate::authorization::execution::conductor::settlement;
 use crate::database::native::Pool;
 use crate::{
 	Error, Result,
@@ -1835,12 +1836,8 @@ impl Store {
 					.load(std::sync::atomic::Ordering::Relaxed)
 					.then(|| Pinned::new(requester, Position::for_agent(&agent.id)))
 			});
-			let context = crate::context::Context {
-				role_prompt,
-				binding_snapshot: Some(Box::new(snapshot)),
-				standing_instructions: Some(standing).filter(|standing| !standing.is_empty()),
-				..Default::default()
-			};
+			let mut context = crate::context::Context::admitted(snapshot, standing);
+			context.role_prompt = role_prompt;
 			// Persist the local execution with the claim; no crash can strand a
 			// claimed task between the control API and its worker queue.
 			{
@@ -2481,6 +2478,7 @@ impl Store {
 		abandon: &[Uuid],
 	) -> Result<(Task, aidash_domain::deliverable::Completion)> {
 		nonempty(key, "idempotency key")?;
+		let card = settlement::lock_card(&mut **tx, id).await?;
 		let t: Task = {
 			let query_bind_1 = id;
 			aidash_server::database::query_as(
@@ -2536,6 +2534,25 @@ impl Store {
 			}
 			return Ok((t, replay));
 		}
+		let mut completion = completion.clone();
+		let end = Box::pin(settlement::ended(
+			self,
+			tx,
+			card,
+			&t,
+			publication.run,
+			Some(&completion),
+			None,
+		))
+		.await?;
+		if let settlement::End::Orphaned(reason) = &end {
+			if !completion.failed() {
+				completion.harness_failure = Some(reason.clone());
+				completion.outcome_reason = Some(reason.clone());
+			} else if completion.outcome_reason.is_none() {
+				completion.outcome_reason = Some(reason.clone());
+			}
+		}
 		let impossible = completion.failed();
 		if t.parent_id.is_none()
 			&& !impossible
@@ -2561,7 +2578,9 @@ impl Store {
 					"A could_not completion cannot carry a verdict".into(),
 				));
 			}
-		} else if let Some(goal) = &t.goal {
+		} else if let Some(goal) = &t.goal
+			&& (matches!(end, settlement::End::Completion) || completion.verdict.is_some())
+		{
 			let detail =
 				crate::apps::workspaces::repositories::goals::detail(&mut **tx, &t).await?;
 			let run_id = publication.run.or(remote_run_fence.map(|fence| fence.0));
@@ -2640,7 +2659,6 @@ impl Store {
 				.await?
 			};
 		}
-		let mut completion = completion.clone();
 		if !impossible && remote_run_fence.is_none() {
 			super::task_pods::fold::complete(self, tx, &t, &mut completion.text).await?;
 		} else if impossible {
@@ -3971,7 +3989,7 @@ impl Store {
 		let suspension = reason
 			.strip_prefix("account_suspended:")
 			.and_then(|value| value.parse::<u64>().ok());
-		let recovery = suspension.map(|epoch| ("account_suspension_epoch", json!(epoch)));
+		let recovery = suspension.map(|epoch| json!({"account_suspension_epoch": epoch}));
 		let reason = if suspension.is_some() {
 			"account_suspended"
 		} else {
@@ -4000,6 +4018,7 @@ impl Store {
 		let mut tx = self.pool.begin(scope).await?;
 		crate::transactions::gate::read_in(&mut tx).await?;
 		RunRecord::worker_context(tx.as_mut()).await?;
+		let card = settlement::lock_card(&mut *tx, run.task_id).await?;
 		let valid: Option<Uuid> = {
 			let query_bind_1 = run.id;
 			let query_bind_2 = worker;
@@ -4090,7 +4109,7 @@ impl Store {
 					| crate::domain::TaskStatus::Cancelled
 					| crate::domain::TaskStatus::Abandoned
 			) {
-				let task: Task = {
+				let mut task: Task = {
 					let query_bind_1 = run.task_id;
 					aidash_server::database::query_as(
 						&reinhardt::query::Query::update()
@@ -4113,6 +4132,15 @@ impl Store {
 					.fetch_one(&mut *tx)
 					.await?
 				};
+				settlement::failed(
+					self,
+					&mut tx,
+					card,
+					&mut task,
+					Some(run.id),
+					Some("cancelled"),
+				)
+				.await?;
 				self.event(&mut tx, Some(run.thread_id), "task.updated", json!(task))
 					.await?;
 				self.propagate_item_terminal(&mut tx, &task).await?;
@@ -4279,6 +4307,31 @@ impl Store {
 			.await
 	}
 
+	pub(crate) async fn recompact_in(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+		id: Uuid,
+		pause_id: Uuid,
+	) -> Result<RunInspection> {
+		self.recompact_in_executor(&mut **tx, id, pause_id).await
+	}
+
+	pub(crate) async fn recompact_in_executor(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		id: Uuid,
+		pause_id: Uuid,
+	) -> Result<RunInspection> {
+		self.control_in_as_with_recompaction(
+			tx,
+			id,
+			RunControlAction::Resume,
+			ControlSource::Tenant,
+			Some(pause_id),
+		)
+		.await
+	}
+
 	/// Applies a control decision and records who made it: the control revision
 	/// increases and the control source is replaced, even when control itself
 	/// keeps its value (a Safety Stop of an already paused Run).
@@ -4288,6 +4341,18 @@ impl Store {
 		id: Uuid,
 		action: RunControlAction,
 		source: ControlSource,
+	) -> Result<RunInspection> {
+		self.control_in_as_with_recompaction(tx, id, action, source, None)
+			.await
+	}
+
+	async fn control_in_as_with_recompaction(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		id: Uuid,
+		action: RunControlAction,
+		source: ControlSource,
+		manual_recompaction: Option<Uuid>,
 	) -> Result<RunInspection> {
 		// A cancelled Conductor Run closes the Work Queues of the teams it
 		// conducts first, taking their Thread locks in the Conductor's order
@@ -4301,7 +4366,8 @@ impl Store {
 			Vec::new()
 		};
 		// Finish locking the cascade before `execution.control` takes the
-		// event lock. Descendant updates below use the single-Run control path.
+		// event lock. Descendant updates below use the single-Run control path
+		// and never cascade manual recompaction grants.
 		let (cascade, reason) = match action {
 			RunControlAction::Cancel => {
 				super::subnodes::lock_for_end(tx, id).await?;
@@ -4319,7 +4385,9 @@ impl Store {
 			RunControlAction::Resume => (super::subnodes::lock_for_resume(tx, id).await?, None),
 			RunControlAction::Pause => (false, None),
 		};
-		let run = self.control_one_in_as(tx, id, action, source).await?;
+		let run = self
+			.control_one_in_as_with_recompaction(tx, id, action, source, manual_recompaction)
+			.await?;
 		if cascade {
 			self.subnode_control_in(tx, id, action, source, reason)
 				.await?;
@@ -4346,6 +4414,25 @@ impl Store {
 		action: RunControlAction,
 		source: ControlSource,
 	) -> Result<RunInspection> {
+		self.control_one_in_as_with_recompaction(tx, id, action, source, None)
+			.await
+	}
+
+	async fn control_one_in_as_with_recompaction(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		id: Uuid,
+		action: RunControlAction,
+		source: ControlSource,
+		manual_recompaction: Option<Uuid>,
+	) -> Result<RunInspection> {
+		if manual_recompaction.is_some()
+			&& (action != RunControlAction::Resume || source != ControlSource::Tenant)
+		{
+			return Err(Error::Invalid(
+				"manual recompaction requires a Tenant resume".into(),
+			));
+		}
 		let control = action.control();
 		let mut resumed_pending = None;
 		let mut semantic_retry = None;
@@ -4366,7 +4453,12 @@ impl Store {
 				.fetch_one(&mut *tx)
 				.await?
 			};
-			resumed_pending = raw.resumed_pending()?;
+			resumed_pending = raw.resumed_pending_with_recompaction(manual_recompaction)?;
+			if manual_recompaction.is_some() && resumed_pending.is_none() {
+				return Err(Error::Conflict(
+					"run is not paused for manual recompaction".into(),
+				));
+			}
 			semantic_retry = raw.manual_semantic_retry()?;
 		}
 		// Control-plane updates are emitted by upgraded code and must remain
@@ -4434,6 +4526,16 @@ impl Store {
 				thread,
 				"semantic.manual_retry",
 				json!({"run_id":id,"cycle":cycle,"cause":reason,"reason":"authorized_resume"}),
+			)
+			.await?;
+		}
+		if let Some(pause_id) = manual_recompaction {
+			event_records::append_run(
+				tx,
+				id,
+				thread,
+				"execution.manual_recompaction",
+				json!({"run_id":id,"pause_id":pause_id}),
 			)
 			.await?;
 		}
@@ -6094,7 +6196,7 @@ impl Store {
 			worker,
 			&reason.to_string(),
 			"execution.semantic_blocked",
-			Some(("semantic_reason", serde_json::to_value(reason)?)),
+			Some(json!({"semantic_reason":reason})),
 			None,
 		)
 		.await
@@ -6112,7 +6214,12 @@ impl Store {
 			worker,
 			&reason.to_string(),
 			"execution.context_blocked",
-			Some(("context_reason", serde_json::to_value(reason)?)),
+			Some(json!({
+				"context_reason":reason,
+				"summary_exhaustion":run.recovery.summary_exhaustion,
+				"summary_retry_through":run.recovery.summary_retry_through,
+				"manual_summary":null,
+			})),
 			None,
 		)
 		.await
@@ -6176,7 +6283,7 @@ impl Store {
 }
 
 impl Store {
-	/// `recovery_reason` names a typed `pending.recovery` field recorded only
+	/// `recovery_reason` merges typed fields into `pending.recovery` only
 	/// when this pause, rather than a Deployment Administrator, stops an active Run.
 	async fn pause_for_execution_reason(
 		&self,
@@ -6184,7 +6291,7 @@ impl Store {
 		worker: Uuid,
 		reason: &str,
 		event_kind: &str,
-		recovery_reason: Option<(&'static str, Value)>,
+		recovery_reason: Option<Value>,
 		refusal: Option<&aidash_domain::tool::AuthorityRefusal>,
 	) -> Result<()> {
 		let run = run.into();
@@ -6219,18 +6326,23 @@ impl Store {
 						);
 						return Ok(());
 					}
-					Some(("paused_call", serde_json::to_value(paused)?))
+					Some(json!({"paused_call":paused}))
 				}
 				None => None,
 			},
 			(reason, _) => reason,
 		};
-		let (query_bind_4, query_bind_5, query_bind_6) = match recovery_reason {
-			Some((field, value)) => (true, format!("{{recovery,{field}}}"), value),
-			None => (false, "{recovery}".to_owned(), Value::Null),
+		// Patch only the worker's diagnostics. Control and input processing
+		// may have changed unrelated pending fields since the worker read them.
+		let pending = match recovery_reason {
+			Some(fields) => SimpleExpr::CustomWithExpr(
+				"(CASE WHEN control='ACTIVE' THEN jsonb_set(pending, '{recovery}', COALESCE(pending->'recovery', '{}'::jsonb) || ?::jsonb, true) ELSE pending END)".to_owned(),
+				vec![Expr::value(fields).into()],
+			),
+			None => Expr::col("pending").into(),
 		};
 		let changed = { let query_bind_1 = run.id; let query_bind_2 = worker; let query_bind_3 = reason; crate::database::native::query(&reinhardt::query::Query::update()
-				.table(reinhardt::query::Alias::new("task_executions")).value_expr(reinhardt::query::Alias::new("pending"), SimpleExpr::CustomWithExpr("(CASE WHEN ? AND control='ACTIVE' THEN jsonb_set(pending, ?::text[], ?::jsonb, true) ELSE pending END)".to_owned(), vec![Expr::value(query_bind_4).into(), Expr::value(query_bind_5).into(), Expr::value(query_bind_6).into()])).value_expr(reinhardt::query::Alias::new("control"), reinhardt::query::Expr::cust(
+				.table(reinhardt::query::Alias::new("task_executions")).value_expr(reinhardt::query::Alias::new("pending"), pending).value_expr(reinhardt::query::Alias::new("control"), reinhardt::query::Expr::cust(
 						"CASE WHEN control = 'CANCELLED' THEN control ELSE 'PAUSED' END",
 					)).value_expr(reinhardt::query::Alias::new("error"), SimpleExpr::CustomWithExpr("(CASE WHEN control = 'PAUSED' AND error IS DISTINCT FROM 'identity status unavailable' THEN error ELSE ? END)".to_owned(), vec![Expr::value(query_bind_3.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("revision"), reinhardt::query::Expr::cust("revision + 1")).value_expr(reinhardt::query::Alias::new("updated_at"), reinhardt::query::Expr::cust("CURRENT_TIMESTAMP")).value_expr(reinhardt::query::Alias::new("lease_owner"), reinhardt::query::Expr::cust("NULL")).value_expr(reinhardt::query::Alias::new("lease_until"), reinhardt::query::Expr::cust("NULL"))
 				.and_where(SimpleExpr::CustomWithExpr("(id = ? AND lease_owner = ? AND lease_until > CURRENT_TIMESTAMP)".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into(), Expr::value(query_bind_2.to_owned()).into()]))

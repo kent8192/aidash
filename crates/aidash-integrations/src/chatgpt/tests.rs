@@ -358,10 +358,11 @@ async fn model_lists_require_reported_output_and_default_missing_context() {
 		(
 			StatusCode::OK,
 			json!({"models":[
-				{"slug":"gpt-fixture","display_name":"GPT Fixture","visibility":"list","context_window":400000,"max_output_tokens":128000},
+				{"slug":"gpt-fixture","display_name":"GPT Fixture","visibility":"list","context_window":400000,"max_context_window":872000,"max_output_tokens":128000},
 				{"slug":"gpt-hidden","display_name":"Hidden","visibility":"hide"},
-				{"slug":"unknown-output","visibility":"list"},
+				{"slug":"unknown-output","visibility":"list","context_window":272000,"max_context_window":872000},
 				{"slug":"gpt-mini","visibility":"list","max_output_tokens":8192},
+				{"slug":"gpt-capped","visibility":"list","max_context_window":64000,"max_output_tokens":8192},
 				{"slug":"bad/../slug","display_name":"Bad","visibility":"list"}
 			]}),
 		),
@@ -379,6 +380,7 @@ async fn model_lists_require_reported_output_and_default_missing_context() {
 				slug: "gpt-fixture".into(),
 				display_name: "GPT Fixture".into(),
 				context_window: 400_000,
+				max_context_window: Some(872_000),
 				max_output_tokens: 128_000,
 				defaulted: false,
 			},
@@ -386,6 +388,15 @@ async fn model_lists_require_reported_output_and_default_missing_context() {
 				slug: "gpt-mini".into(),
 				display_name: "gpt-mini".into(),
 				context_window: DEFAULT_CONTEXT_WINDOW,
+				max_context_window: None,
+				max_output_tokens: 8192,
+				defaulted: true,
+			},
+			PlanModel {
+				slug: "gpt-capped".into(),
+				display_name: "gpt-capped".into(),
+				context_window: 64_000,
+				max_context_window: Some(64_000),
 				max_output_tokens: 8192,
 				defaulted: true,
 			},

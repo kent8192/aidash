@@ -75,11 +75,23 @@ pub struct GenerationRequest {
 	#[field]
 	pub retired_catalog_revision: Option<i64>,
 
-	#[field]
-	pub local_task_id: Option<uuid::Uuid>,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "generation_requests_local_task_id_fkey",
+		db_index = false,
+		null = true
+	)]
+	pub local_task: ForeignKeyField<crate::apps::workspaces::models::Task>,
 
-	#[field]
-	pub local_thread_id: Option<uuid::Uuid>,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "generation_requests_local_thread_id_fkey",
+		db_index = false,
+		null = true
+	)]
+	pub local_thread: ForeignKeyField<crate::apps::identity::models::AuthorizationThread>,
 }
 
 impl GenerationRequest {

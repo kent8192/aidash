@@ -245,7 +245,10 @@ async fn refresh(tx: &mut dyn TransactionExecutor, state: &mut State) -> Result<
 			continue;
 		};
 		let team = read_team(tx, *stream).await?;
-		entry.execution = if team.state.stopped.is_some() {
+		entry.execution = if team.state.orphaned_by.is_some() {
+			// Orphaned Work failed the team; its other work is being stopped (ADR 0216).
+			Execution::Failed
+		} else if team.state.stopped.is_some() {
 			if terminal(tx, &team.runtime).await?
 				&& stops::unended_runs(tx, &team.runtime).await?.is_empty()
 			{
@@ -531,6 +534,41 @@ pub(crate) async fn require_finished(tx: &mut dyn TransactionExecutor, thread: U
 	Ok(())
 }
 
+async fn member_details(access: &mut Access, root: Uuid, card: Uuid) -> Result<Vec<Value>> {
+	let team = read_team(&mut **access.tx, card).await?;
+	let local = team.runtime.members.values().map(|member| {
+		(
+			member.task,
+			format!("{}@{}", member.agent.id, member.agent.version),
+		)
+	});
+	let nodes = team
+		.runtime
+		.node_tasks
+		.iter()
+		.map(|(id, seat)| (*id, seat.clone()));
+	let mut details = Vec::new();
+	let identity = access.identity.clone();
+	let subjects = access.subjects.clone();
+	let mut reader = access.publisher_view(identity, subjects).await?;
+	for (id, agent) in local.chain(nodes) {
+		let task = goals::task(&mut **reader.tx, id, false).await?;
+		reader.context = json!({"thread_id":root,"subnode_read_threads":[card,task.thread_id]});
+		if !reader.allowed(task.thread_id, "thread.read").await?
+			|| !reader.task_visible(&task).await?
+		{
+			continue;
+		}
+		let completion = goals::completion_message_id(&mut **reader.tx, &task).await?;
+		details.push(json!({
+			"task_id":id,"agent":agent,"status":task.status,"outcome":task.outcome,
+			"outcome_reason":task.outcome_reason,"thread_id":task.thread_id,
+			"completion_message_id":completion,
+		}));
+	}
+	Ok(details)
+}
+
 #[derive(Serialize, schemars::JsonSchema)]
 pub(crate) struct TaskPlanSnapshot {
 	playbooks: Option<PlaybookView>,
@@ -556,7 +594,30 @@ pub(crate) async fn view(access: &mut Access, thread: Uuid) -> Result<TaskPlanSn
 	}
 	let recoveries =
 		super::work_queues::expert::plan_recoveries(access, thread, &state.subnodes).await?;
+	let cards = state.subnodes.clone();
 	let mut projection = project(access, thread, state).await?;
+	// The plan owner follows each member's outcome and Completion Message (#1521).
+	if access.thread(thread).await?.attributes["owner"] == access.identity.subject {
+		let ids: Vec<String> = projection
+			.fields
+			.get("plan")
+			.and_then(|plan| plan["entries"].as_object())
+			.map(|entries| entries.keys().cloned().collect())
+			.unwrap_or_default();
+		for id in ids {
+			let members = match cards.get(&id) {
+				Some(&card) => json!(member_details(access, thread, card).await?),
+				None => json!([]),
+			};
+			if let Some(entry) = projection
+				.fields
+				.get_mut("plan")
+				.and_then(|plan| plan["entries"].get_mut(&id))
+			{
+				entry["members"] = members;
+			}
+		}
+	}
 	// A stopping entry names the Runs it still waits for (#1408).
 	for (id, runs) in unended {
 		if let Some(entry) = projection

@@ -67,6 +67,15 @@ which the host uses to build their one-Agent team on each invocation.
 `workspaces/0084_duty_scratch_space` adds the named Scratch Space a Duty's
 Tasks work in (#1274, #724). Null, as on every existing row, keeps them in the
 Node's default space. No foreign key: a deleted named space keeps its row.
+`execution/0246_model_relations`, `identity/0131_model_relations`,
+`knowledge/0073_model_relations`, `marketplace/0012_model_relations`,
+`workspaces/0075_model_relations` and Enterprise `billing/0007_model_relations`
+record existing PostgreSQL foreign keys in Reinhardt's model state.
+The Workspace snapshot also records `ON UPDATE RESTRICT` for the Scratch
+Space keys on Threads and Conversations. All six migrations are state-only.
+The [ORM guide](../instructions/ORM_GUIDANCE.md) covers the columns that
+must stay scalar.
+
 `execution/0244_external_agent_sign_in` (after `0243_external_agent_history_state`) adds `EXTERNAL_AGENT_SIGN_IN` to `human_requests_kind_check` for External Agent OAuth loopback-relay sign-in (ADR 0187). `execution/0245_external_agent_sign_in_state` records the matching `HumanRequestKind` model state.
 
 For #1497 and #1499, `marketplace/0012_playbook_recalls` adds the

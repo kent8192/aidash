@@ -1,5 +1,6 @@
 //! Home-owned invocation metadata for Runs whose executable state lives on another Node.
 use chrono::{DateTime, Utc};
+use reinhardt::db::associations::ForeignKeyField;
 use reinhardt::{db::orm::Json, model};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -11,8 +12,14 @@ pub struct RemoteConnectionCall {
 	pub id: Uuid,
 	#[field(field_type = "text")]
 	pub tenant: String,
-	#[field]
-	pub grant_id: Uuid,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "remote_connection_calls_grant_fkey",
+		db_index = false,
+		on_delete = Cascade
+	)]
+	pub grant: ForeignKeyField<crate::apps::federation::remote::models::AuthorizationRemoteGrant>,
 	#[field]
 	pub admission_id: Uuid,
 	#[field(field_type = "text")]

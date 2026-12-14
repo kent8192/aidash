@@ -232,11 +232,11 @@ pub struct AgentBindings {
 	pub remove_default: Vec<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub exposure: Option<ExposurePolicy>,
-	/// Projection Version this Agent version's Runs render with (ADR 0015).
+	/// Projection family for this Agent version's Runs (ADR 0015).
 	/// Omitted means Native and is not serialized, so existing definitions,
 	/// their digests and Binding snapshots stay byte-identical.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	#[schemars(with = "Option<crate::projection::ProjectionVersion>")]
+	#[schemars(with = "Option<crate::projection::ProjectionFamily>")]
 	pub projection_version: Option<crate::projection::ProjectionPin>,
 	/// Harness Contract this Agent version's Runs render with (#531). Omitted
 	/// means `structured@4` and is not serialized, like `projection_version`.
@@ -535,6 +535,7 @@ impl Entry {
 				&& !matches!(
 					self.version.as_str(),
 					conductor::VERSION
+						| conductor::MIGRATION_VERSION
 						| conductor::ASK_VERIFICATION_VERSION
 						| conductor::WORK_QUEUE_ITEMS_VERSION
 						| conductor::DISCOVERY_VERSION

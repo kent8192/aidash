@@ -196,6 +196,7 @@ impl State {
 			| Route::Asked { from, .. }
 			| Route::Passed { from, .. }
 			| Route::Answered { from, .. }
+			| Route::HostReturned { from, .. }
 			| Route::Note { from, .. } => Some(from),
 			Route::NoteRead { participant, .. } | Route::NodeBound { participant, .. } => {
 				Some(participant)
@@ -345,6 +346,33 @@ impl State {
 					self.last_change_at = Some(now);
 				}
 				result
+			}
+			Route::HostReturned {
+				from,
+				text,
+				input,
+				max_rounds,
+			} => {
+				let Some((next, notices)) =
+					self.work.host_return(doc, from, text, input, *max_rounds)
+				else {
+					return Err(Refusal::StaleHolder);
+				};
+				if !notices
+					.iter()
+					.filter_map(|n| n.recipient.as_deref())
+					.all(|id| active(id))
+				{
+					return Err(Refusal::Stopped);
+				}
+				if !next.unfinished(from)
+					&& let Some(member) = self.members.get_mut(from)
+				{
+					member.returned = true;
+				}
+				self.work = next;
+				self.last_change_at = Some(now);
+				Ok(notices)
 			}
 			Route::Note {
 				from,

@@ -123,6 +123,13 @@ pub struct Context {
 	pub source_deliveries: Vec<source::SourceDelivery>,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub source_selections: Vec<source::SelectionEvidence>,
+	/// Fixed alongside the Binding snapshot at admission. Before #1627 the
+	/// only active projection was Native 3, so old contexts omit this field.
+	#[serde(
+		default,
+		skip_serializing_if = "crate::projection::ProjectionVersion::is_original_native"
+	)]
+	pub native_revision: crate::projection::ProjectionVersion,
 	/// Installed before activation and retained through every execution boundary.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub binding_snapshot: Option<Box<crate::registry::bindings::BindingSnapshot>>,
@@ -236,6 +243,8 @@ struct StoredContext {
 	source_deliveries: Vec<source::SourceDelivery>,
 	#[serde(default)]
 	source_selections: Vec<source::SelectionEvidence>,
+	#[serde(default)]
+	native_revision: crate::projection::ProjectionVersion,
 	#[serde(default)]
 	binding_snapshot: Option<Box<crate::registry::bindings::BindingSnapshot>>,
 	#[serde(default)]
@@ -373,6 +382,7 @@ impl<'de> Deserialize<'de> for Context {
 			source_contributions: stored.source_contributions,
 			source_deliveries: stored.source_deliveries,
 			source_selections: stored.source_selections,
+			native_revision: stored.native_revision,
 			binding_snapshot: stored.binding_snapshot,
 			legacy_summary: stored.legacy_summary.unwrap_or_default(),
 			execution_summary: stored.execution_summary,
@@ -410,6 +420,25 @@ impl<'de> Deserialize<'de> for Context {
 }
 
 impl Context {
+	/// Install a new Run's immutable rendering policy with its capabilities.
+	/// Loading or rechecking an existing binding never calls this.
+	pub fn admitted(
+		snapshot: crate::registry::bindings::BindingSnapshot,
+		standing: crate::standing_instructions::StandingInstructions,
+	) -> Self {
+		let mut context = Self {
+			standing_instructions: Some(standing).filter(|standing| !standing.is_empty()),
+			..Default::default()
+		};
+		context.install_binding(snapshot);
+		context
+	}
+
+	pub(crate) fn install_binding(&mut self, snapshot: crate::registry::bindings::BindingSnapshot) {
+		self.binding_snapshot = Some(Box::new(snapshot));
+		self.native_revision = crate::projection::ProjectionVersion::NativeV4;
+	}
+
 	/// Append an event to the projection with the next Context Journal sequence.
 	pub fn push(&mut self, event: ContextEvent) {
 		self.journal.head += 1;
@@ -728,6 +757,35 @@ pub struct RequestBudget<'a> {
 	pub estimate: crate::provider::estimate::EstimateSnapshot,
 }
 
+/// The upstream tool a binding pins when it is a provider-owned tool, one the
+/// provider runs inside the model request.
+fn provider_tool_of(
+	binding: &crate::registry::bindings::ResolvedBinding,
+) -> Option<crate::tool::provider_tools::PinnedTool> {
+	let tool = binding.definition.config["provider"]
+		.as_str()
+		.and_then(crate::tool::provider_tools::declaration)?;
+	let parameters = binding.narrow.provider_tool.as_ref()?;
+	Some(crate::tool::provider_tools::PinnedTool {
+		tool_type: tool.tool_type.into(),
+		binding: parameters.clone(),
+	})
+}
+
+/// Whether `alias` names a provider-owned tool of the snapshot. The provider
+/// enables such a tool only from the request's own provider tool list, so an
+/// in-history Run rewrites its head to load or unload one (ADR 0188).
+pub fn is_provider_owned(
+	snapshot: &crate::registry::bindings::BindingSnapshot,
+	alias: &str,
+) -> bool {
+	snapshot.bindings.iter().any(|binding| {
+		binding.excluded_reason.is_none()
+			&& binding.alias.as_deref() == Some(alias)
+			&& provider_tool_of(binding).is_some()
+	})
+}
+
 impl RequestBudget<'_> {
 	pub fn request(&self, context: &Context, pinned: &Value) -> crate::provider::ModelRequest {
 		let isolated = context.is_independent_reading();
@@ -759,24 +817,25 @@ impl RequestBudget<'_> {
 				{
 					continue;
 				}
-				if let Some(tool) = binding.definition.config["provider"]
-					.as_str()
-					.and_then(crate::tool::provider_tools::declaration)
-					&& let Some(parameters) = &binding.narrow.provider_tool
-				{
+				if let Some(pinned) = provider_tool_of(binding) {
 					// OpenRouter runs these calls inside inference and cannot
 					// pause for approval of a particular effect.
-					if tool.is_read_only() {
-						provider_tools.push(crate::tool::provider_tools::PinnedTool {
-							tool_type: tool.tool_type.into(),
-							binding: parameters.clone(),
-						});
+					let read_only = binding.definition.config["provider"]
+						.as_str()
+						.and_then(crate::tool::provider_tools::declaration)
+						.is_some_and(|tool| tool.is_read_only());
+					if read_only {
+						provider_tools.push(pinned);
 					}
 					tools.retain(|spec| Some(spec.name.as_str()) != binding.alias.as_deref());
 				}
 			}
 		}
 		let RequestProjection::Native(scope) = self.projection;
+		// An in-history head travels with the context, so every request
+		// built from it (the step's and its Summary Stage continuation)
+		// uses the same wire layout and shares its prefix (ADR 0188).
+		let in_history_exposure = context.exposure.head_view().is_some();
 		let context = crate::provider::ModelContext::Native(
 			crate::projection::native::native_context(effective_context, effective_pinned),
 		);
@@ -792,6 +851,8 @@ impl RequestBudget<'_> {
 			cache_scope: Some(scope.clone()),
 			// Set per step by the harness; salted estimates count it either way.
 			cache_breakpoints: false,
+			tool_choice_none: false,
+			in_history_exposure,
 			routing_run: None,
 			disable_provider_transforms: false,
 			input_format: self.input_format,
@@ -1134,6 +1195,13 @@ pub enum ContextEvent {
 	/// compaction removes it.
 	Evidence {
 		items: Vec<EvidenceItem>,
+	},
+	/// What a Load or Unload changed for an in-history Run (ADR 0188),
+	/// recorded where the step that made it ended. It renders only while the
+	/// Request Head it was appended to is current; the Context Journal keeps
+	/// it for good.
+	ExposureEntry {
+		entry: crate::exposure::ExposureEntry,
 	},
 }
 

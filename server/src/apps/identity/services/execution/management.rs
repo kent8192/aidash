@@ -28,6 +28,9 @@ pub struct RunManagement {
 	pub semantic_recovery: Option<aidash_domain::semantic::recovery::Recovery>,
 	/// Typed context-recovery pause reason; cleared on resume.
 	pub context_reason: Option<aidash_domain::context::recovery::Failure>,
+	/// Details of a `summary_allowance_exhausted` pause, present only while paused for it.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub summary_exhaustion: Option<aidash_domain::context::recovery::SummaryExhaustion>,
 	/// The tool call a paused Run stopped on, only for a caller who may decline it. Never file
 	/// content: the tool and the kind of refusal.
 	#[serde(skip_serializing_if = "Option::is_none")]
@@ -39,6 +42,10 @@ pub struct RunManagement {
 impl From<RunInspection> for RunManagement {
 	fn from(run: RunInspection) -> Self {
 		let recoverable = run.control != RunControl::Cancelled && !run.phase.is_terminal();
+		let paused_for_exhaustion = run.control == RunControl::Paused
+			&& !run.phase.is_terminal()
+			&& run.recovery.as_ref().and_then(|r| r.context_reason)
+				== Some(aidash_domain::context::recovery::Failure::SummaryAllowanceExhausted);
 		Self {
 			id: run.id,
 			may_control: true,
@@ -58,6 +65,11 @@ impl From<RunInspection> for RunManagement {
 				})
 			}),
 			context_reason: run.recovery.as_ref().and_then(|r| r.context_reason),
+			summary_exhaustion: run
+				.recovery
+				.as_ref()
+				.filter(|_| paused_for_exhaustion)
+				.and_then(|r| r.summary_exhaustion),
 			declinable_call: None,
 			memory_cleanup: None,
 		}

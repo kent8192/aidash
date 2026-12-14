@@ -144,7 +144,7 @@ pub(crate) async fn require_delivery_history(access: &mut Access, root: Uuid) ->
 	Ok(())
 }
 
-pub(super) async fn parent_thread(access: &mut Access, thread: Uuid) -> Result<Option<Uuid>> {
+pub(crate) async fn parent_thread(access: &mut Access, thread: Uuid) -> Result<Option<Uuid>> {
 	native::query_scalar::<Option<Uuid>>(
 		&Query::select()
 			.column(Alias::new("card_thread_id"))
@@ -246,6 +246,16 @@ pub(super) async fn link(
 /// decision 5). Cancelling the Run alone left the Task RUNNING, so it never
 /// Folded, never pruned and kept its volume. A completed Task keeps its status.
 pub(super) async fn end_replaced_task(access: &mut Access, f: &Federation, id: Uuid) -> Result<()> {
+	end_replaced_task_in(access.tx.native_mut(), &f.store, id).await
+}
+
+/// `end_replaced_task` with only the store transaction, as a held-work
+/// settlement has when the holder's Task ends (ADR 0216).
+pub(super) async fn end_replaced_task_in(
+	tx: &mut native::Transaction,
+	store: &crate::store::Store,
+	id: Uuid,
+) -> Result<()> {
 	let task: aidash_domain::Task = crate::database::query_as(
 		&Query::select()
 			.column(reinhardt::query::ColumnRef::Asterisk)
@@ -253,7 +263,7 @@ pub(super) async fn end_replaced_task(access: &mut Access, f: &Federation, id: U
 			.and_where(Expr::col("id").eq(Expr::value(id)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_one(&mut **access.tx)
+	.fetch_one(&mut **tx)
 	.await?;
 	if task.status.is_terminal() {
 		return Ok(());
@@ -262,9 +272,9 @@ pub(super) async fn end_replaced_task(access: &mut Access, f: &Federation, id: U
 		.owner
 		.clone()
 		.unwrap_or_else(|| task.created_by.clone());
-	f.store
+	store
 		.transition_in(
-			access.tx.native_mut(),
+			tx,
 			task.id,
 			task.revision,
 			&owner,
@@ -489,6 +499,7 @@ async fn conduct_inner(
 		}
 		let mut team_tasks: Vec<Uuid> = state.runtime.members.values().map(|m| m.task).collect();
 		team_tasks.extend(queue_tasks);
+		team_tasks.extend(state.runtime.node_tasks.keys().copied());
 		let result = json!({"team_wait":true,"dispatch":dispatch,"team_tasks":team_tasks,"wait_seconds":3600});
 		record_work(access, f, &state, run, "Work handed to the Entry Points").await?;
 		return super::record_receipt(access, run, op, input, key, result).await;
@@ -1408,7 +1419,8 @@ async fn deliver(
 				&notice.messages.join("\n\n"),
 				who,
 				state.revision,
-				node_inputs,
+				// A Host Return pins its Completion Message for the Node (ADR 0216).
+				&state.runtime.work.node_inputs(who, None, node_inputs),
 				references,
 				state.cause_at(route_sequence),
 				agent.as_ref(),
@@ -2699,6 +2711,9 @@ async fn participate_inner(
 		));
 	}
 	let mut state = saved(access, root).await?.ok_or(Error::Forbidden)?;
+	if state.runtime.stopped.is_some() {
+		return Err(Error::Refused("This team has stopped.".into()));
+	}
 	// Only a member of the Topology's live Subnode, in its Thread, may act.
 	native::query(
 		&Query::select()
@@ -4440,10 +4455,12 @@ mod tests {
 			size_bytes: 256,
 			position: 0,
 			content: None,
+			object: reinhardt::db::associations::ForeignKeyField::new(),
 			object_id: Some(Uuid::new_v4()),
 			width: None,
 			height: None,
 			duration_ms: None,
+			wav_object: reinhardt::db::associations::ForeignKeyField::new(),
 			wav_object_id: None,
 			wav_sha256: None,
 			wav_size_bytes: None,

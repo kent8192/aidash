@@ -15,6 +15,17 @@ pub async fn resume(repository: &dyn RunControlRepository, id: Uuid) -> Result<R
 	repository.notify();
 	Ok(run)
 }
+pub async fn recompact(
+	repository: &dyn RunControlRepository,
+	id: Uuid,
+	pause_id: Uuid,
+) -> Result<RunInspection> {
+	let mut scope = repository.begin().await?;
+	let result = recompact_in(scope.as_mut(), id, pause_id).await;
+	let run = scope.finish(result).await?;
+	repository.notify();
+	Ok(run)
+}
 /// Whether the caller may control `id`, committing the authority read.
 pub async fn authorize_run(
 	repository: &dyn RunControlRepository,
@@ -116,6 +127,20 @@ pub async fn resume_in(scope: &mut dyn RunControlScope, id: Uuid) -> Result<RunI
 	let credential = scope.identity().credential_id;
 	scope.update_credential(id, credential).await?;
 	scope.resume_run(id).await
+}
+
+pub async fn recompact_in(
+	scope: &mut dyn RunControlScope,
+	id: Uuid,
+	pause_id: Uuid,
+) -> Result<RunInspection> {
+	if !scope.is_human() {
+		return Err(Error::Forbidden);
+	}
+	authorize_resume(scope, id).await?;
+	let credential = scope.identity().credential_id;
+	scope.update_credential(id, credential).await?;
+	scope.recompact_run(id, pause_id).await
 }
 
 /// The local permissions a resume of `id` needs: the Thread, `run.control`, being the

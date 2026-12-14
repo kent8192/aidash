@@ -4,8 +4,8 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0298_task_layer_preservation_blocked", "execution")
-		.add_dependency("execution", "0297_task_layer_storage")
+	Migration::new("0299_task_layer_preservation_blocked", "execution")
+		.add_dependency("execution", "0298_merge_topology_and_model_relations")
 		.atomic(true)
 		.add_operation(Operation::AddColumn {
 			table: "execution_task_layers".into(),

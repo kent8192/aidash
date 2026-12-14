@@ -229,7 +229,7 @@ async fn spent_by_another(tx: &mut AtomicTransaction, email: &str, identity: Uui
 	Ok(DemoReservation::objects()
 		.filter(DemoReservation::field_email().eq(email.to_owned()))
 		.filter(DemoReservation::field_source().eq("host_access".to_owned()))
-		.filter(DemoReservation::field_spent_by().ne(Some(identity)))
+		.filter(DemoReservation::field_spent_by_id().ne(Some(identity)))
 		.exists_with_db(tx)
 		.await?)
 }

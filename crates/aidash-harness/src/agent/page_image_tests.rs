@@ -334,7 +334,7 @@ impl ExecutionStore for HarnessBackend {
 		_: &Run,
 		_: Uuid,
 		_: &aidash_domain::context::recovery::Attempt,
-		_: u32,
+		_: aidash_domain::context::recovery::SummaryAllowance,
 	) -> Result<()> {
 		Ok(())
 	}
