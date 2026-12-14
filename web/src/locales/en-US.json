@@ -1690,5 +1690,7 @@
   "playbookLeftOut": "left out, no reason given",
   "playbookSeatsFilled": "Seats the Conductor filled",
   "playbookImportedRegistered": "Playbook imported into the Registry",
-  "playbookNotApproved": "not approved"
+  "playbookNotApproved": "not approved",
+  "planEmpty": "No tasks in this plan yet.",
+  "planUnconfirmedWarning": "Some information could not be confirmed. This plan may be incomplete."
 }

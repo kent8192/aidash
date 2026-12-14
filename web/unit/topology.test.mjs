@@ -697,3 +697,206 @@ test("Work Queue item localization keys exist in both en-US and ja-JP", () => {
     for (const key of required) assert.ok(locale[key], `${name}: ${key}`);
   }
 });
+
+test("unconfirmed Task Plan reads show one generic warning, keep confirmed views & stop controls, disable edits/proposals, and recover cleanly", async () => {
+  const { bundleForTest } = await import("./bundle-for-test.mjs");
+  const { isPlanUnconfirmed, planControlPermissions, planDisplayState } =
+    await import("../src/topology/task-plan-model.ts");
+  const { renderTaskPlan, renderThreadTopology } = await bundleForTest(
+    import.meta.url,
+    {
+      entryPoints: [
+        new URL("./task-plan-render.tsx", import.meta.url).pathname,
+      ],
+    },
+  );
+
+  // 1. Disclosure boundary & control permissions model
+  assert.equal(
+    isPlanUnconfirmed({ unconfirmed: false }, { unconfirmed: false }),
+    false,
+  );
+  assert.equal(isPlanUnconfirmed({ unconfirmed: true }, undefined), true);
+  assert.equal(isPlanUnconfirmed(undefined, { unconfirmed: true }), true);
+  assert.equal(planDisplayState(0, true), "warning");
+  assert.equal(planDisplayState(0, false), "empty");
+  assert.equal(planDisplayState(2, true), "entries");
+
+  const restricted = planControlPermissions({
+    canWrite: true,
+    canSave: true,
+    unconfirmed: true,
+  });
+  assert.deepEqual(restricted, {
+    canViewConfirmed: true,
+    canStopRunningWork: true,
+    canEditStructure: false,
+    canEditDependencies: false,
+    canSubmitProposals: false,
+    canSaveDraft: false,
+  });
+
+  // When warning is suppressed (disclosure boundary), controls remain unlocked for authorized editors.
+  const unlocked = planControlPermissions({
+    canWrite: true,
+    canSave: true,
+    unconfirmed: false,
+  });
+  assert.deepEqual(unlocked, {
+    canViewConfirmed: true,
+    canStopRunningWork: true,
+    canEditStructure: true,
+    canEditDependencies: true,
+    canSubmitProposals: true,
+    canSaveDraft: true,
+  });
+
+  const makeEntry = (id, producer) => ({
+    task: {
+      id,
+      deliverable: `Deliver ${id}`,
+      completion_criteria: `Done ${id}`,
+      dependencies: producer
+        ? [
+            {
+              producer,
+              result: "out",
+              confirmed_by: "conductor",
+              version: "msg-1",
+            },
+          ]
+        : [],
+    },
+    execution: "running",
+  });
+
+  const partialSnapshot = {
+    plan: {
+      revision: 3,
+      entries: {
+        alpha: makeEntry("alpha"),
+        beta: makeEntry("beta", "alpha"),
+      },
+    },
+    proposals: [],
+    observations: [],
+    results: [],
+    playbooks: null,
+    unconfirmed: true,
+  };
+
+  // 2. Partial plan with confirmed entries: renders confirmed entries + 1 generic warning (no Node/Task/count leaks), disables edit/dep/proposal controls.
+  const partialHtml = renderTaskPlan({
+    snapshot: partialSnapshot,
+    canWrite: true,
+    canSave: true,
+    locale: "en-US",
+  });
+  assert.match(
+    partialHtml,
+    /Some information could not be confirmed\. This plan may be incomplete\./,
+  );
+  assert.match(partialHtml, /Deliver alpha/);
+  assert.match(partialHtml, /Deliver beta/);
+  assert.doesNotMatch(partialHtml, /secret-node|hidden-task|\b2 items\b/i);
+  assert.doesNotMatch(partialHtml, /data-testid="task-plan-empty"/);
+  assert.match(partialHtml, /<button[^>]*disabled=""[^>]*>Connect from here/);
+  assert.match(partialHtml, /<button[^>]*disabled=""[^>]*>Draft Task/);
+  assert.match(partialHtml, /<button[^>]*disabled=""[^>]*>Draft dependency/);
+  assert.match(partialHtml, /<button[^>]*disabled=""[^>]*>Send proposal/);
+  assert.doesNotMatch(partialHtml, /Save as Playbook draft/);
+
+  // 3. Japanese locale check
+  const partialJaHtml = renderTaskPlan({
+    snapshot: partialSnapshot,
+    canWrite: true,
+    canSave: false,
+    locale: "ja-JP",
+  });
+  assert.match(
+    partialJaHtml,
+    /一部の情報を確認できませんでした。このプランは不完全な可能性があります。/,
+  );
+
+  // 4. 0 visible entries + warning: shows warning instead of empty plan message.
+  const emptyPartialHtml = renderTaskPlan({
+    snapshot: {
+      ...partialSnapshot,
+      plan: { revision: 3, entries: {} },
+    },
+    canWrite: true,
+    canSave: true,
+  });
+  assert.match(emptyPartialHtml, /data-testid="task-plan-unconfirmed"/);
+  assert.doesNotMatch(emptyPartialHtml, /data-testid="task-plan-empty"/);
+
+  // 5. 0 visible entries + confirmed (no warning): shows empty plan message, no warning.
+  const emptyConfirmedHtml = renderTaskPlan({
+    snapshot: {
+      ...partialSnapshot,
+      plan: { revision: 3, entries: {} },
+      unconfirmed: false,
+    },
+    canWrite: true,
+    canSave: true,
+  });
+  assert.doesNotMatch(
+    emptyConfirmedHtml,
+    /data-testid="task-plan-unconfirmed"/,
+  );
+  assert.match(emptyConfirmedHtml, /data-testid="task-plan-empty"/);
+
+  // 6. Recovery on next complete read: warning clears and editing/proposal/draft controls re-enable.
+  const recoveredHtml = renderTaskPlan({
+    snapshot: {
+      ...partialSnapshot,
+      unconfirmed: false,
+    },
+    canWrite: true,
+    canSave: true,
+  });
+  assert.doesNotMatch(recoveredHtml, /data-testid="task-plan-unconfirmed"/);
+  assert.match(recoveredHtml, /Save as Playbook draft/);
+  assert.doesNotMatch(recoveredHtml, /<button[^>]*disabled[^>]*>Send proposal/);
+
+  // 7. ThreadTopology integration: disables Edit topology button when unconfirmed, clears on complete read.
+  const topologyBase = {
+    conducted: true,
+    conductor: null,
+    topology: {
+      revision: 1,
+      document: {
+        participants: [{ kind: "agent", id: "worker", agent: "a@1" }],
+        threads: [],
+        entry_points: ["worker"],
+        exit_points: ["worker"],
+      },
+    },
+    participants: [],
+    can_write: true,
+    task_plan: partialSnapshot,
+    unconfirmed: true,
+  };
+  const topoPartial = renderThreadTopology({
+    snapshot: topologyBase,
+    canSave: true,
+  });
+  assert.match(
+    topoPartial,
+    /<button[^>]*disabled=""[^>]*>Edit topology<\/button>/,
+  );
+  assert.match(topoPartial, /data-testid="task-plan-unconfirmed"/);
+  const topoCleared = renderThreadTopology({
+    snapshot: {
+      ...topologyBase,
+      unconfirmed: false,
+      task_plan: { ...partialSnapshot, unconfirmed: false },
+    },
+    canSave: true,
+  });
+  assert.doesNotMatch(
+    topoCleared,
+    /<button[^>]*disabled[^>]*>Edit topology<\/button>/,
+  );
+  assert.doesNotMatch(topoCleared, /data-testid="task-plan-unconfirmed"/);
+});

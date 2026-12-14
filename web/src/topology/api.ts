@@ -173,6 +173,7 @@ export type TaskPlanSnapshot = {
     released: boolean;
   }[];
   results: { task: string; name: string; version: string; by: Confirmer }[];
+  unconfirmed?: boolean;
   /** The Playbooks this Thread used and each change from them (#1497 §4). */
   playbooks: PlaybookPlanView | null;
 };
@@ -194,6 +195,7 @@ export type Snapshot = {
   rounds_cap?: number;
   can_write?: boolean;
   task_plan?: TaskPlanSnapshot;
+  unconfirmed?: boolean;
   thread_ids?: Record<string, string>;
 };
 const base = (id: string) =>

@@ -1690,5 +1690,7 @@
   "playbookLeftOut": "理由なく除外",
   "playbookSeatsFilled": "Conductor が埋めたシート",
   "playbookImportedRegistered": "プレイブックを Registry に読み込みました",
-  "playbookNotApproved": "未承認"
+  "playbookNotApproved": "未承認",
+  "planEmpty": "このプランにはまだタスクがありません。",
+  "planUnconfirmedWarning": "一部の情報を確認できませんでした。このプランは不完全な可能性があります。"
 }
