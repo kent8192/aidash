@@ -1680,7 +1680,7 @@ print(json.dumps(r))'''
         except Exception as error:
             detail = str(error).strip() or type(error).__name__
             # A Pod that waited on a volume the cluster could not provision says so.
-            refusal = self._claim_refusal(self.config.get('claim_name', name))
+            refusal = self._claim_refusal(name)
             self._log_canary_failure(name, settings)
             try:
                 self.stop(settings['scratch_space_id'])
@@ -1692,18 +1692,34 @@ print(json.dumps(r))'''
             raise ExecutionPodError('startup_failed', 'Execution Pod did not become ready: ' + detail[-2000:]) from error
         return self._pod_receipt(name, requested_image)
 
-    def _claim_refusal(self, name):
-        """The cluster's last ProvisioningFailed message for this Scratch Space's claim, if any."""
+    def _claim_refusal(self, pod_name):
+        """Explain a startup failure only while this claim is still waiting for storage."""
         import json
+        name = self.config.get('claim_name', pod_name)
         try:
             result = self.backend.kube(['get', 'events', '-o', 'json', '--field-selector',
                                         'involvedObject.kind=PersistentVolumeClaim,involvedObject.name=' + name
                                         + ',reason=ProvisioningFailed'], check=False)
             items = json.loads(result.stdout or b'{}').get('items', [])
+            if not items or result.returncode:
+                return None
+            # Events outlive successful provisioning and even replacement of a
+            # same-named PVC. Read the current identity after the event list.
+            claim = self._get('pvc', name)
+            if not claim or claim.get('status', {}).get('phase') != 'Pending':
+                return None
+            metadata = claim.get('metadata', {})
+            uid = metadata.get('uid')
+            if not uid or metadata.get('deletionTimestamp'):
+                return None
+            for item in reversed(items):
+                if (isinstance(item, dict) and item.get('reason') == 'ProvisioningFailed'
+                        and item.get('involvedObject', {}).get('uid') == uid and item.get('message')):
+                    return item['message']
         except Exception:
+            # A missing diagnosis must preserve the original startup error.
             return None
-        messages = [item.get('message') for item in items if isinstance(item, dict) and item.get('message')]
-        return messages[-1] if messages else None
+        return None
 
     def _log_canary_failure(self, name, settings):
         # Keep disposable admission diagnostics in the Runner log before cleanup.
