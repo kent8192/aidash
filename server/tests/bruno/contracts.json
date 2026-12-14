@@ -73427,6 +73427,12 @@
         "definitions": {
           "LayerUsage": {
             "properties": {
+              "allocated_bytes": {
+                "description": "The full Space charge, including an outstanding growth reservation.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
               "discarded_at": {
                 "format": "date-time",
                 "type": ["string", "null"]
@@ -73444,8 +73450,19 @@
               "may_discard": {
                 "type": "boolean"
               },
+              "offloaded": {
+                "type": "boolean"
+              },
               "readable_version": {
                 "type": ["boolean", "null"]
+              },
+              "storage_ceiling_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "storage_notice": {
+                "type": ["string", "null"]
               },
               "task_id": {
                 "format": "uuid",
@@ -73472,6 +73489,10 @@
               "layer_id",
               "task_id",
               "used_bytes",
+              "allocated_bytes",
+              "storage_ceiling_bytes",
+              "storage_notice",
+              "offloaded",
               "may_clear",
               "unsaved",
               "may_discard",
