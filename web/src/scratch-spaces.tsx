@@ -155,7 +155,10 @@ function TaskLayers({ space }: { space: string }) {
               layer.allocated_bytes != null && (
                 <Hint>
                   {t("scratchLayerAllocated")
-                    .replace("{allocated}", layer.allocated_bytes.toLocaleString())
+                    .replace(
+                      "{allocated}",
+                      layer.allocated_bytes.toLocaleString(),
+                    )
                     .replace(
                       "{ceiling}",
                       layer.storage_ceiling_bytes.toLocaleString(),
