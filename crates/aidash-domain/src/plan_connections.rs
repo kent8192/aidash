@@ -473,6 +473,9 @@ pub struct PlanModel {
 	/// Context window for the Registry form. `defaulted` indicates that the
 	/// provider omitted the window and [`DEFAULT_CONTEXT_WINDOW`] was used.
 	pub context_window: usize,
+	/// Maximum context window reported by the provider, when known.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub max_context_window: Option<usize>,
 	pub max_output_tokens: u32,
 	pub defaulted: bool,
 }

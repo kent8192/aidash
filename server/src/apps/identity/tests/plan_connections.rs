@@ -186,6 +186,7 @@ impl Authorization for FakeOpenAi {
 			slug: "gpt-5.5".into(),
 			display_name: "GPT-5.5".into(),
 			context_window: 400_000,
+			max_context_window: None,
 			max_output_tokens: 128_000,
 			defaulted: false,
 		}])

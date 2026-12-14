@@ -46,8 +46,11 @@ pub(crate) struct DeclineCallInput {
 	pub(crate) rest_of_run: bool,
 }
 #[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ControlInput {
 	pub(crate) action: crate::domain::RunControlAction,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub(crate) manual_recompaction: Option<Uuid>,
 }
 impl ControlInput {
 	/// Whether `request` starts work again rather than stops it, for the
@@ -56,10 +59,12 @@ impl ControlInput {
 	/// ever a request that says so.
 	pub(crate) fn starts_work(request: &reinhardt::Request) -> bool {
 		serde_json::from_slice::<Self>(request.body()).map_or(true, |input| {
-			!matches!(
-				input.action,
-				crate::domain::RunControlAction::Pause | crate::domain::RunControlAction::Cancel
-			)
+			input.manual_recompaction.is_some()
+				|| !matches!(
+					input.action,
+					crate::domain::RunControlAction::Pause
+						| crate::domain::RunControlAction::Cancel
+				)
 		})
 	}
 }

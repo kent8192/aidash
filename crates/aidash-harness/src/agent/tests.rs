@@ -188,6 +188,7 @@ struct State {
 	/// Maximum completion size reported by the provider.
 	summarizer_output_tokens: u32,
 	summarizer_window: usize,
+	compaction_threshold: Option<Value>,
 	/// Attempt identifiers of summary reservations, one per physical call.
 	summary_reservations: Mutex<Vec<Uuid>>,
 	summary_estimate_diagnostics: Option<Value>,
@@ -361,6 +362,11 @@ impl Backend {
 		let mut config = json!({
 			"provider":"openrouter","model_id":"fixture","endpoint":"http://fixture.invalid/v1","context_window":window,"provider_max_output_tokens":output,"modalities":["text"],"cost":{}
 		});
+		if id == "model"
+			&& let Some(threshold) = &self.0.compaction_threshold
+		{
+			config["compaction_threshold"] = threshold.clone();
+		}
 		if id == "model" && self.0.model_reasoning {
 			config["reasoning_effort"] = json!("medium");
 		}
@@ -808,7 +814,7 @@ impl ExecutionStore for Backend {
 		run: &Run,
 		token: Uuid,
 		attempt: &Attempt,
-		call_budget: u32,
+		allowance: aidash_domain::context::recovery::SummaryAllowance,
 	) -> Result<()> {
 		assert_eq!(token, self.0.token);
 		assert_eq!(attempt.run_id, run.id);
@@ -821,10 +827,19 @@ impl ExecutionStore for Backend {
 			.iter()
 			.filter(|(a, _)| a.run_id == run.id && a.stage == attempt.stage)
 			.count();
-		if spent >= call_budget as usize {
-			return Err(aidash_application::Error::Context(
-				aidash_domain::context::recovery::Failure::SummaryUnavailable,
-			));
+		if !allowance.permits(spent as u64, run.recovery.manual_summary) {
+			use aidash_domain::context::recovery::{SummaryBlock, SummaryExhaustion};
+			return Err(Error::SummaryExhausted(SummaryBlock {
+				details: SummaryExhaustion {
+					pause_id: Uuid::new_v4(),
+					scope: allowance.scope,
+					used: spent as u64,
+					limit: allowance.limit,
+					last_reduction_tokens: None,
+					needed_tokens: 0,
+				},
+				retry_through: None,
+			}));
 		}
 		attempts.push((attempt.clone(), None));
 		Ok(())
@@ -1918,6 +1933,7 @@ fn fixture() -> Fixture {
 		terminal: None,
 		summarizer_output_tokens: 4096,
 		summarizer_window: 128_000,
+		compaction_threshold: None,
 		summary_reservations: Mutex::new(vec![]),
 		summary_estimate_diagnostics: None,
 		scripts: Mutex::new(VecDeque::new()),
@@ -3304,7 +3320,7 @@ async fn long_model_windows_compact_at_the_harness_limit(
 	assert_eq!(requests.len(), 1);
 	let estimated = requests[0].estimated_total_tokens();
 	assert!(
-		estimated <= model_window.min(LONG_CONTEXT_COMPACTION_LIMIT),
+		estimated <= model_window.min(400_000),
 		"sent {estimated} estimated tokens"
 	);
 	if !should_offload {
@@ -3314,6 +3330,98 @@ async fn long_model_windows_compact_at_the_harness_limit(
 		fixture.run.context.usage.as_ref().unwrap().context_window,
 		model_window
 	);
+}
+
+#[rstest]
+#[case::automatic(None, true)]
+#[case::lower_custom(Some(json!(300_000)), true)]
+#[case::higher_custom(Some(json!(600_000)), false)]
+#[case::maximum(Some(json!("maximum")), false)]
+#[tokio::test]
+async fn registered_compaction_threshold_leaves_the_provider_window_intact(
+	#[case] threshold: Option<Value>,
+	#[case] offloads: bool,
+) {
+	let mut fixture = fixture_with(|state| {
+		state.summarizer_window = 872_000;
+		state.compaction_threshold = threshold;
+	});
+	thinking_with_history(&mut fixture, 8);
+	fixture.run.context.offload_reads.summary_pending = false;
+	for entry in &mut fixture.run.context.history {
+		if let ContextEvent::Tool { call, result, .. } = &mut entry.event
+			&& call.id.starts_with("old-")
+		{
+			*result = json!("x".repeat(60_000));
+		}
+	}
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(
+		events(&fixture).last().unwrap() == "context.offloaded",
+		offloads
+	);
+	if offloads {
+		advance_sources(&mut fixture).await.unwrap();
+	}
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	assert_eq!(requests.len(), 1);
+	assert_eq!(requests[0].estimated_total_tokens() > 400_000, !offloads);
+	assert_eq!(
+		fixture.run.context.usage.as_ref().unwrap().context_window,
+		872_000
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn manual_recompaction_truncation_needs_a_fresh_grant_for_a_smaller_turn_prefix(
+	mut fixture: Fixture,
+) {
+	use aidash_domain::context::recovery::{SummaryExhaustion, SummaryScope};
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.summarizer_window = 48_000;
+	*state.summary_text.lock().unwrap() = Some(valid_summary());
+	*state.summary_truncations.lock().unwrap() = 1;
+	thinking_with_history(&mut fixture, 20);
+	fixture.run.context.offload_reads.summary_pending = false;
+	for entry in &mut fixture.run.context.history {
+		match &mut entry.event {
+			ContextEvent::Assistant { text, .. } => *text = "a".repeat(2200),
+			ContextEvent::Tool { result, .. } => *result = json!("ok"),
+			_ => {}
+		}
+	}
+	let id = Uuid::new_v4();
+	fixture.run.recovery.manual_summary = Some(SummaryExhaustion {
+		pause_id: id,
+		scope: SummaryScope::UntilAccepted,
+		used: 8,
+		limit: 8,
+		last_reduction_tokens: None,
+		needed_tokens: 1,
+	});
+	let Err(Error::SummaryExhausted(block)) = advance_sources(&mut fixture).await else {
+		panic!("manual truncation must pause before retrying")
+	};
+	assert_ne!(block.details.pause_id, id);
+	assert_eq!(block.details.used, 9);
+	assert!(block.details.needed_tokens > 0);
+	let through = block.retry_through.unwrap();
+	{
+		let attempts = fixture.backend.0.compaction_attempts.lock().unwrap();
+		assert_eq!(attempts.len(), 1);
+		assert_eq!(attempts[0].1, Some(Outcome::Invalid));
+		assert!(through < attempts[0].0.source_through_seq);
+		assert_eq!((through - 1) % 2, 0, "do not split a call and its result");
+	}
+	fixture.run.recovery.manual_summary = Some(block.details);
+	fixture.run.recovery.summary_retry_through = Some(through);
+	advance_sources(&mut fixture).await.unwrap();
+	let attempts = fixture.backend.0.compaction_attempts.lock().unwrap();
+	assert_eq!(attempts.len(), 2);
+	assert_eq!(attempts[1].0.source_through_seq, through);
+	assert_eq!(attempts[1].1, Some(Outcome::Adopted));
+	assert!(fixture.run.recovery.manual_summary.is_none());
 }
 
 /// The `long-cache-ledger` evaluation item
@@ -3420,9 +3528,9 @@ async fn long_cache_ledger_request_is_pruned_at_the_harness_limit(
 		estimated <= fitting_window,
 		"sent {estimated} estimated tokens for a {model_window}-token window"
 	);
-	if model_window >= LONG_CONTEXT_COMPACTION_LIMIT {
+	if model_window >= 400_000 {
 		assert!(
-			estimated < LONG_CONTEXT_COMPACTION_LIMIT,
+			estimated < 400_000,
 			"the long-window cap sent {estimated} estimated tokens"
 		);
 	}

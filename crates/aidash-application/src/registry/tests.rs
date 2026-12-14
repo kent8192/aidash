@@ -1305,3 +1305,33 @@ async fn stored_texts_are_read_only_when_the_set_could_be_sent_whole() {
 		Err(Error::Conflict(_))
 	));
 }
+
+#[rstest]
+#[case::chatgpt(json!({"provider":"chatgpt","model_id":"gpt-fixture","endpoint":"https://api.openai.com/v1","plan_connection":"chatgpt","context_window":272_000,"provider_max_output_tokens":128_000,"modalities":["text"],"cost":{}}))]
+#[case::openrouter(json!({"provider":"openrouter","model_id":"openai/gpt-5.4","endpoint":"https://openrouter.ai/api/v1","provider_credential":"openrouter","context_window":272_000,"provider_max_output_tokens":128_000,"modalities":["text"],"cost":{}}))]
+#[case::keyless(json!({"provider":"openai_compatible","model_id":"fixture","endpoint":"https://example.test/v1","context_window":272_000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}))]
+fn registry_validates_compaction_threshold_across_all_model_providers(#[case] base: Value) {
+	let validator = validation()
+		.with_provider_credentials(true)
+		.with_plan_connections(true);
+	for threshold in [
+		None,
+		Some(Value::Null),
+		Some(json!("maximum")),
+		Some(json!(1)),
+		Some(json!(272_000)),
+	] {
+		let mut entry = definition("compaction-ok", "model", base.clone());
+		if let Some(value) = threshold {
+			entry.config["compaction_threshold"] = value;
+		}
+		validator.validate_in(&entry, true).unwrap();
+		validator.validate_in(&entry, false).unwrap();
+	}
+	for invalid in [json!(0), json!(272_001), json!("automatic"), json!(-1)] {
+		let mut entry = definition("compaction-bad", "model", base.clone());
+		entry.config["compaction_threshold"] = invalid;
+		assert!(validator.validate_in(&entry, true).is_err());
+		assert!(validator.validate_in(&entry, false).is_err());
+	}
+}

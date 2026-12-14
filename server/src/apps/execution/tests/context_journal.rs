@@ -8,7 +8,7 @@ use aidash_application::ports::journal_export::JournalSource;
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_domain::context::{
 	ContextEvent, HistoryEntry, JournalCursor,
-	recovery::{Attempt, Failure, Outcome, Settlement, Stage},
+	recovery::{Attempt, Outcome, Settlement, Stage, SummaryAllowance, SummaryScope},
 };
 use aidash_server::{domain::Run, federation::Federation, store::Store};
 use common::{
@@ -111,6 +111,18 @@ async fn outcomes(store: &Store, run: Uuid) -> Vec<(Uuid, Option<String>, bool)>
 		})
 		.collect()
 }
+
+fn lifetime(limit: u32) -> SummaryAllowance {
+	SummaryAllowance {
+		scope: SummaryScope::Run,
+		limit,
+	}
+}
+
+const DEFAULT: SummaryAllowance = SummaryAllowance {
+	scope: SummaryScope::UntilAccepted,
+	limit: 8,
+};
 
 fn attempt(run: &Run, from: u64, through: u64) -> Attempt {
 	Attempt {
@@ -391,27 +403,38 @@ async fn begin_compaction_abandons_open_attempts_and_enforces_the_call_budget(
 	let second = attempt(&run, 1, 3);
 	let exhausted = attempt(&run, 1, 3);
 	// Act
-	ExecutionStore::begin_compaction(&f.store.for_run(TEST_FIXTURE), &run, worker, &first, 2)
-		.await
-		.unwrap();
-	ExecutionStore::begin_compaction(&f.store.for_run(TEST_FIXTURE), &run, worker, &second, 2)
-		.await
-		.unwrap();
+	ExecutionStore::begin_compaction(
+		&f.store.for_run(TEST_FIXTURE),
+		&run,
+		worker,
+		&first,
+		lifetime(2),
+	)
+	.await
+	.unwrap();
+	ExecutionStore::begin_compaction(
+		&f.store.for_run(TEST_FIXTURE),
+		&run,
+		worker,
+		&second,
+		lifetime(2),
+	)
+	.await
+	.unwrap();
 	let refused = ExecutionStore::begin_compaction(
 		&f.store.for_run(TEST_FIXTURE),
 		&run,
 		worker,
 		&exhausted,
-		2,
+		lifetime(2),
 	)
 	.await;
 	// Assert: the spent budget is typed, and every earlier attempt is settled.
 	assert!(
 		matches!(
 			refused,
-			Err(aidash_application::Error::Context(
-				Failure::SummaryUnavailable
-			))
+			Err(aidash_application::Error::SummaryExhausted(ref block))
+				if block.details.scope == SummaryScope::Run && block.details.used == 2 && block.details.limit == 2
 		),
 		"{refused:?}"
 	);
@@ -429,7 +452,7 @@ async fn begin_compaction_abandons_open_attempts_and_enforces_the_call_budget(
 			&run,
 			Uuid::new_v4(),
 			&attempt(&run, 1, 3),
-			9
+			lifetime(9)
 		)
 		.await,
 		Err(aidash_application::Error::Conflict(_))
@@ -474,9 +497,15 @@ async fn adoption_requires_an_open_attempt_and_its_journaled_range(
 	));
 	// The journal does not cover the attempt's source range.
 	let beyond = attempt(&run, 1, 9);
-	ExecutionStore::begin_compaction(&f.store.for_run(TEST_FIXTURE), &run, worker, &beyond, 9)
-		.await
-		.unwrap();
+	ExecutionStore::begin_compaction(
+		&f.store.for_run(TEST_FIXTURE),
+		&run,
+		worker,
+		&beyond,
+		lifetime(9),
+	)
+	.await
+	.unwrap();
 	assert!(matches!(
 		ExecutionStore::adopt_compaction(
 			&f.store.for_run(TEST_FIXTURE),
@@ -509,7 +538,7 @@ async fn adoption_requires_an_open_attempt_and_its_journaled_range(
 		&run,
 		worker,
 		&insufficient,
-		9,
+		lifetime(9),
 	)
 	.await
 	.unwrap();
@@ -540,9 +569,15 @@ async fn adoption_requires_an_open_attempt_and_its_journaled_range(
 	));
 	// Act: an open attempt whose range is journaled.
 	let accepted = attempt(&run, 1, 2);
-	ExecutionStore::begin_compaction(&f.store.for_run(TEST_FIXTURE), &run, worker, &accepted, 9)
-		.await
-		.unwrap();
+	ExecutionStore::begin_compaction(
+		&f.store.for_run(TEST_FIXTURE),
+		&run,
+		worker,
+		&accepted,
+		lifetime(9),
+	)
+	.await
+	.unwrap();
 	ExecutionStore::adopt_compaction(
 		&f.store.for_run(TEST_FIXTURE),
 		&compacted,
@@ -915,6 +950,60 @@ async fn provider_warning_approval_persists_its_exact_disclosure(
 			"1.0.0"
 		)
 	);
+	f.store
+		.release_lease(&TEST_FIXTURE, run.id, worker)
+		.await
+		.unwrap();
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn default_summary_allowance_releases_proven_pre_dispatch_failures(
+	#[future(awt)]
+	#[from(native_application)]
+	fixture: ApplicationFixture,
+) {
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application.clone();
+	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (mut run, worker) = leased(&f, &app, &token).await;
+	project(&mut run, 3, 0);
+	f.store
+		.save_run(&TEST_FIXTURE, &run, worker, "execution.sources_observed")
+		.await
+		.unwrap();
+	let store = f.store.for_run(TEST_FIXTURE);
+	// All eight reservations close before dispatch. No new lease or acceptance intervenes.
+	for _ in 0..8 {
+		let next = attempt(&run, 1, 3);
+		store
+			.begin_compaction(&run, worker, &next, DEFAULT)
+			.await
+			.unwrap();
+		store
+			.settle_compaction(
+				&run,
+				worker,
+				next.id,
+				&Settlement {
+					outcome: Outcome::Unavailable,
+					reason: None,
+					candidate_digest: None,
+					after_tokens: None,
+				},
+			)
+			.await
+			.unwrap();
+	}
+	let ninth = attempt(&run, 1, 3);
+	store
+		.begin_compaction(&run, worker, &ninth, DEFAULT)
+		.await
+		.unwrap();
+	let recorded = outcomes(&f.store, run.id).await;
+	assert_eq!(recorded.len(), 9);
+	assert!(recorded.contains(&(ninth.id, None, false)));
 	f.store
 		.release_lease(&TEST_FIXTURE, run.id, worker)
 		.await

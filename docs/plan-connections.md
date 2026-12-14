@@ -60,6 +60,19 @@ plan. Deployment Administrators have no separate execution or connection path.
 Choose ChatGPT in the Registry model form and select a model available to your
 connection. The picker requires the provider's reported maximum output and
 flags a default context window for review when the catalog omits it.
+Start with the provider's default, choose its reported maximum, or enter
+a custom token count. If the provider omits `max_context_window`, the
+picker marks it unknown and still accepts a custom window. When the maximum
+is known the selected window cannot exceed it.
+
+The Compaction Threshold controls when ordinary inference reduces history.
+Automatic uses the smaller of 400,000 tokens and the selected window.
+Maximum uses the full selected window. Custom accepts a positive integer up
+to and including that window. For example, a 272,000-token window accepts
+272,000 and rejects 272,001 even if the provider offers 872,000 tokens.
+The threshold includes Reply Room. These choices also apply to OpenRouter
+and Keyless models. New model versions leave existing Runs on their pins.
+
 The Run's owner still needs an eligible connection to that model.
 Plan model availability depends on that connection and the provider. The model
 source is `plan_connection: "chatgpt"`; do not combine it

@@ -665,7 +665,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
-	assert_eq!(head("registry"), ["0108_memory_query_descriptors"]);
+	assert_eq!(head("registry"), ["0109_model_compaction_threshold"]);
 	assert_eq!(head("identity"), ["0131_model_relations"]);
 	assert_eq!(head("execution"), ["0246_model_relations"]);
 	assert_eq!(head("knowledge"), ["0073_model_relations"]);
