@@ -121,7 +121,7 @@ pub(super) async fn copy_part(
 	marker: bool,
 ) -> Result<String> {
 	let runner = crate::bootstrap::operation_runner(store)?;
-	let downloaded = download_part(&runner, binding, stint, part, marker).await?;
+	let downloaded = download_part(&runner, binding, prior, stint, part, marker).await?;
 	store_part(store, tx, &layer.tenant, downloaded).await
 }
 
@@ -135,9 +135,11 @@ pub(super) struct Downloaded {
 
 /// Download and verify a part without touching the database, so callers can
 /// keep Runner I/O outside their row locks (#1578).
+/// `prior` reads the archive a replaced Pod left on the Runner (#1710).
 pub(super) async fn download_part(
 	runner: &RunnerHttp,
 	binding: &TaskPlacement,
+	prior: Option<PriorPod>,
 	stint: Uuid,
 	part: Part,
 	marker: bool,

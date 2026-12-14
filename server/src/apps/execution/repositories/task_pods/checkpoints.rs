@@ -296,7 +296,7 @@ async fn acquire(store: &Store, claimed: &ClaimedCheckpoint) -> Result<AcquiredC
 		Ok(meta) => {
 			let part: preservation::Part = serde_json::from_value(meta.clone())?;
 			let versions = serde_json::from_value(meta["versions"].clone())?;
-			let part = preservation::download_part(&runner, binding, id, part, false).await?;
+			let part = preservation::download_part(&runner, binding, None, id, part, false).await?;
 			Ok(AcquiredCheckpoint::Uploaded { part, versions })
 		}
 	}
