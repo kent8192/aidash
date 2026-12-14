@@ -35,3 +35,9 @@ A Conductor's `topology_apply` restart has three faults. It dissolved the old te
 When a Task Layer volume is missing under [ADR 0180](0180-each-task-writes-to-its-own-task-layer-and-folds-on-completion.md), allow an otherwise eligible `from: "previous"` restart only if the existing restart mechanism can establish that the available version includes the Task's last write. A preserved archive, a `saved` status or a matching generation alone cannot establish this. An older copy can bring back a file the Task deleted in its last Stint.
 
 If the final state is uncertain, refuse both an implicit and an explicit `previous` restart. Explain the missing volume, say whether a readable version is available and offer `from: "fresh"` to start from the Space Base. Only an explicit choice of `fresh` starts over. It leaves the old Task Layer subject to the same preservation rules.
+
+## Amendment (2026-12-14, [#1710](https://github.com/kent8192/aidash/issues/1710))
+
+A hand-over keeps the Pod and gives its Task Layer to a new Task at newer generations. Under [#1639](https://github.com/kent8192/aidash/issues/1639), the Runner accepts the changed Task only when the server confirms, in the same lookup as the lease, that the new Task owns this exact Task Layer, and only on routes that adopt the placement. A cancelled successor's layer, however, is pruned, and its replaced Pods are searched, before any adopting request reaches it. Those routes were refused as `placement_not_successor` indefinitely, so the reservation was never released.
+
+Pruning and the search of a replaced Pod's Runner archives now carry the same confirmation. The Runner accepts the confirmed successor on them without adopting the placement. An unconfirmed Task change, another Task Layer or a placement that is not newer is still refused.

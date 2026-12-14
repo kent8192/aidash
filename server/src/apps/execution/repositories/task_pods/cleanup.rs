@@ -246,6 +246,26 @@ pub(super) async fn release_layer(
 	Ok(true)
 }
 
+/// The reason a person reads on the Scratch Space page. Only server-written
+/// refusals and the Runner's fence refusals are shown as they are; any other
+/// failure, whose text can name internal endpoints, is shown by kind. The
+/// caller still returns the full error to the worker's log.
+fn blocked_reason(error: &Error) -> String {
+	use aidash_application::ports::capabilities::execution_pod::ExecutionPodErrorCode;
+	let text = match error {
+		Error::Conflict(text) | Error::Invalid(text) => text.clone(),
+		Error::Runner(refusal) if refusal.code == ExecutionPodErrorCode::StaleGeneration => {
+			format!("The Runner refused the request: {}", refusal.message)
+		}
+		Error::Runner(refusal) => format!("The Runner refused the request ({}).", refusal.code),
+		_ => "The Runner or the Tenant's storage could not be reached.".into(),
+	};
+	match text.char_indices().nth(500) {
+		Some((end, _)) => format!("{}…", &text[..end]),
+		None => text,
+	}
+}
+
 async fn schedule_preservation(tx: &mut Transaction, layer: &mut TaskLayer) -> Result<()> {
 	layer.volume_status = Some("preserving".into());
 	layer.prune_retry_at = None;
@@ -353,6 +373,21 @@ pub(super) async fn deliver_layer(
 				.and_where(Expr::col("id").eq(Expr::value(id)))
 				.and_where(Expr::col("task_id").eq(Expr::value(task)))
 				.and_where(Expr::col("released_at").is_null())
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *retry)
+		.await?;
+		// A missing volume's preservation shows why it is blocked; a person may
+		// then discard the Layer (#1710 decision 4).
+		query(
+			&Query::update()
+				.table("execution_task_layers")
+				.value("preservation_blocked", blocked_reason(&error))
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.and_where(Expr::col("task_id").eq(Expr::value(task)))
+				.and_where(Expr::col("released_at").is_null())
+				.and_where(Expr::col("discarded_at").is_null())
+				.and_where(Expr::col("volume_status").eq(Expr::value("preserving")))
 				.to_string(PostgresQueryBuilder),
 		)
 		.execute(&mut *retry)

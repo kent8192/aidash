@@ -107,8 +107,13 @@ async fn saved_layer(
 	let tenant = &access.identity.tenant;
 	let target = layer.task_id;
 	let space = layer.scratch_space_id;
-	// A person discarded a Layer that could not be saved: no copy exists.
-	if let (Some(at), Some(by)) = (layer.discarded_at, layer.discarded_by.as_deref()) {
+	// A person discarded a Layer that could not be saved: no copy exists. A
+	// discarded missing volume still reads what preservation kept (#1710).
+	if let (None, Some(at), Some(by)) = (
+		layer.volume_status.as_deref(),
+		layer.discarded_at,
+		layer.discarded_by.as_deref(),
+	) {
 		return Err(Error::NotFound(unsaved::discarded_notice(target, by, at)).into());
 	}
 	// A stopped or released Layer is read from its last saved tree; one that

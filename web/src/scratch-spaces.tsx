@@ -7,6 +7,8 @@ import {
 } from "./scratch-settings";
 import { systemChangeRows } from "./system-changes";
 import {
+  discardKeys,
+  preservationBlockedText,
   readableVersionText,
   showUnsavedNotice,
   volumeStatusNotice,
@@ -108,9 +110,8 @@ function TaskLayers({ space }: { space: string }) {
       setClearing(false);
     }
   }
-  async function discard(layer: string, id: string) {
-    if (!window.confirm(t("scratchLayerDiscardConfirm").replace("{task}", id)))
-      return;
+  async function discard(layer: string, id: string, confirm: string) {
+    if (!window.confirm(t(confirm).replace("{task}", id))) return;
     setClearing(true);
     setFailed(false);
     try {
@@ -131,6 +132,8 @@ function TaskLayers({ space }: { space: string }) {
       {layers.data?.map((layer) => {
         const volumeStatus = volumeStatusNotice(t, layer);
         const readableText = readableVersionText(t, layer);
+        const blockedText = preservationBlockedText(t, layer);
+        const keys = discardKeys(layer);
         return (
           <div key={layer.task_id}>
             <code>{layer.task_id}</code>
@@ -173,13 +176,14 @@ function TaskLayers({ space }: { space: string }) {
               ) : (
                 <Hint>{volumeStatus.text}</Hint>
               ))}
+            {blockedText && <Notice>{blockedText}</Notice>}
             {readableText && <Hint>{readableText}</Hint>}
             {showUnsavedNotice(layer) && (
               <Notice>{t("scratchLayerUnsaved")}</Notice>
             )}
             {layer.discarded_at && (
               <Hint>
-                {t("scratchLayerDiscarded")
+                {t(keys.discarded)
                   .replace("{by}", layer.discarded_by ?? "")
                   .replace(
                     "{at}",
@@ -190,7 +194,9 @@ function TaskLayers({ space }: { space: string }) {
             {layer.may_discard && (
               <Button
                 disabled={clearing}
-                onClick={() => void discard(layer.layer_id, layer.task_id)}
+                onClick={() =>
+                  void discard(layer.layer_id, layer.task_id, keys.confirm)
+                }
               >
                 {t("scratchLayerDiscard")}
               </Button>

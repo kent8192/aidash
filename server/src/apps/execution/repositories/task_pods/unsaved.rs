@@ -279,6 +279,15 @@ pub(super) async fn record_failure(
 	Ok(true)
 }
 
+/// A missing volume whose preservation keeps failing. A person may discard it
+/// while retries continue (#1710 decision 4).
+pub(crate) fn stuck(layer: &TaskLayer) -> bool {
+	layer.volume_status.as_deref() == Some("preserving")
+		&& layer.preservation_blocked.is_some()
+		&& layer.released_at.is_none()
+		&& layer.discarded_at.is_none()
+}
+
 /// Delete the volume of an ended Task's Layer that could not be saved, on a
 /// person's decision (#1402 decisions 8 to 10). The Layer row stays, marked
 /// discarded, so a read of it can say so. `administrator` is whether the person
@@ -316,9 +325,9 @@ pub(crate) async fn discard(
 		.map_err(DbError::from)?
 		.pop()
 		.ok_or_else(|| Error::NotFound("Task Layer not found".into()))?;
+	let stuck = stuck(&layer);
 	if !status.is_terminal()
-		|| layer.unsaved_at.is_none()
-		|| layer.volume_status.is_some()
+		|| !((layer.unsaved_at.is_some() && layer.volume_status.is_none()) || stuck)
 		|| layer.released_at.is_some()
 		|| layer.discarded_at.is_some()
 	{
@@ -326,7 +335,42 @@ pub(crate) async fn discard(
 			"Only the Task Layer of an ended Task that could not be saved can be discarded".into(),
 		));
 	}
-	if let Some(pod) = TaskPod::objects()
+	if stuck {
+		// The volume was found missing. Still ask the Runner to delete the
+		// Pod's resources in case the claim returned, but a Runner that keeps
+		// refusing must not block the person's decision. What preservation
+		// already copied stays (#1710 decision 4).
+		if let Some(pod) = TaskPod::objects()
+			.filter(TaskPod::field_layer_id().eq(Some(layer_id)))
+			.select_for_update()
+			.all_with_executor(&mut **access.tx)
+			.await
+			.map_err(DbError::from)?
+			.pop()
+		{
+			let binding = pinned_placement(&mut **access.tx, &pod).await?;
+			use aidash_application::ports::capabilities::execution_pod::ExecutionPodRuntime as _;
+			if let Err(error) = bound_runner(store, &tenant, binding)
+				.await?
+				.delete(&space.to_string())
+				.await
+			{
+				tracing::warn!(
+					layer = %layer_id,
+					%error,
+					"discarding a stuck Task Layer without a confirmed Runner delete"
+				);
+			}
+			TaskPod::objects()
+				.delete_with_executor(&mut **access.tx, pod.id)
+				.await
+				.map_err(DbError::from)?;
+		}
+		layer.volume_status = Some("missing".into());
+		layer.released_at = Some(Utc::now());
+		layer.prune_retry_at = None;
+		layer.preservation_blocked = None;
+	} else if let Some(pod) = TaskPod::objects()
 		.filter(TaskPod::field_layer_id().eq(Some(layer_id)))
 		.select_for_update()
 		.all_with_executor(&mut **access.tx)
