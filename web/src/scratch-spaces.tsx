@@ -138,6 +138,25 @@ function TaskLayers({ space }: { space: string }) {
           >
             {t("scratchLayerChanges")}
           </Button>
+          {layer.offloaded ? (
+            <Hint>{t("scratchLayerOffloaded")}</Hint>
+          ) : (
+            layer.storage_ceiling_bytes != null &&
+            layer.allocated_bytes != null && (
+              <Hint>
+                {t("scratchLayerAllocated")
+                  .replace(
+                    "{allocated}",
+                    layer.allocated_bytes.toLocaleString(),
+                  )
+                  .replace(
+                    "{ceiling}",
+                    layer.storage_ceiling_bytes.toLocaleString(),
+                  )}
+              </Hint>
+            )
+          )}
+          {layer.storage_notice && <Notice>{layer.storage_notice}</Notice>}
           {layer.unsaved && !layer.discarded_at && (
             <Notice>{t("scratchLayerUnsaved")}</Notice>
           )}

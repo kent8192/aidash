@@ -112,9 +112,12 @@ impl StdioPluginHost for StdioHost {
 	// Each read runs in its own short transaction under the Run's lease, committed before any
 	// Pod call.
 	async fn pod(&self) -> Result<Option<StdioPod>> {
+		use crate::apps::execution::repositories::operations::{pod_sessions, pods};
+		let tenant = self.access.read().await.identity.tenant.clone();
+		pods::require_app_writable_storage(&self.store, &tenant, self.run.metadata().task_id)
+			.await?;
 		let outer = self.access.read().await;
 		let mut access = Access::under_lease(&outer).await?;
-		use crate::apps::execution::repositories::operations::{pod_sessions, pods};
 		let result = async {
 			let context =
 				pods::tool_context(&self.store, &mut access, &self.run.metadata()).await?;

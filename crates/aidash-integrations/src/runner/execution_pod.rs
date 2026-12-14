@@ -216,6 +216,15 @@ impl RunnerHttp {
 		body: &Value,
 		binding: &aidash_application::scratch::space_base::TaskPlacement,
 	) -> Result<Value> {
+		self.prepare_at_placement(path, body, binding).await?.await
+	}
+
+	async fn prepare_at_placement<'a>(
+		&'a self,
+		path: &str,
+		body: &Value,
+		binding: &aidash_application::scratch::space_base::TaskPlacement,
+	) -> Result<impl Future<Output = Result<Value>> + use<'a>> {
 		let deadline = pod_timeout(path, body);
 		let mut body = body.clone();
 		let fields = body
@@ -278,8 +287,8 @@ impl RunnerHttp {
 			binding.fence.task_id,
 			path.trim_start_matches("/v2/")
 		);
-		self.pod_http(&route, &body, deadline, Some(&binding.fence))
-			.await
+		let fence = binding.fence;
+		Ok(async move { self.pod_http(&route, &body, deadline, Some(&fence)).await })
 	}
 
 	/// One Runner request inside its own `runner.call` span, whose context the
@@ -871,18 +880,31 @@ impl RunnerHttp {
 		binding: &aidash_application::scratch::space_base::TaskPlacement,
 		stint: uuid::Uuid,
 	) -> Result<()> {
-		let r = self
-			.at_placement("/v2/layer/release", &json!({"stint_id":stint}), binding)
+		self.prepare_checkpoint_release(binding, stint).await?.await
+	}
+
+	/// Validate the cleanup lease while the placement is still visible.
+	/// Poll the returned request only after committing the saved Layer.
+	pub async fn prepare_checkpoint_release<'a>(
+		&'a self,
+		binding: &aidash_application::scratch::space_base::TaskPlacement,
+		stint: uuid::Uuid,
+	) -> Result<impl Future<Output = Result<()>> + use<'a>> {
+		let request = self
+			.prepare_at_placement("/v2/layer/release", &json!({"stint_id":stint}), binding)
 			.await?;
-		if r["released"] != true {
-			return Err(aidash_application::Error::upstream(
-				Service::Runner,
-				"call Runner",
-				"checkpoint cleanup unconfirmed",
-			)
-			.into());
-		}
-		Ok(())
+		Ok(async move {
+			let r = request.await?;
+			if r["released"] != true {
+				return Err(aidash_application::Error::upstream(
+					Service::Runner,
+					"call Runner",
+					"checkpoint cleanup unconfirmed",
+				)
+				.into());
+			}
+			Ok(())
+		})
 	}
 }
 

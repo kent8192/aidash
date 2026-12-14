@@ -114,6 +114,28 @@ pub fn parse(text: &str) -> Result<Vec<Edit>> {
 	}
 	Ok(edits)
 }
+
+/// Positively prove that every operation in `text` deletes an existing file and
+/// neither adds nor modifies any file, returning the deleted paths in order.
+pub fn parse_delete_only(text: &str) -> Result<Vec<String>> {
+	let edits = parse(text)?;
+	if edits.is_empty() {
+		return Err(malformed());
+	}
+	let mut paths = Vec::with_capacity(edits.len());
+	for edit in edits {
+		match edit.change {
+			Change::Delete => paths.push(edit.path),
+			Change::Add(_) | Change::Update(_) => {
+				return Err(Error::Invalid(format!(
+					"PATCH_DELETE_ONLY_REQUIRED: {} cannot add or modify files during a storage write hold",
+					edit.path
+				)));
+			}
+		}
+	}
+	Ok(paths)
+}
 pub fn update(text: &str, chunks: Vec<Chunk>, path: &str) -> Result<String> {
 	let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
 	let mut from = 0;
