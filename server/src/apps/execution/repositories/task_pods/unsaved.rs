@@ -105,6 +105,7 @@ pub(crate) async fn retake(store: &Store) -> Result<()> {
 			.and_where(Expr::col(("execution_task_pods", "state")).is_in(["stopped", "lost"]))
 			.and_where(Expr::col("pruned_generation").equals("task_generation"))
 			.and_where(Expr::col("released_at").is_null())
+			.and_where(Expr::col("volume_status").is_null())
 			.and_where(Expr::col("unsaved_at").is_null())
 			.and_where(Expr::col("discarded_at").is_null())
 			.and_where(
@@ -158,6 +159,7 @@ pub(crate) async fn retake(store: &Store) -> Result<()> {
 	events.sort_by_key(|e| (e.ended_at, e.id));
 	let now = Utc::now();
 	if layer.released_at.is_some()
+		|| layer.volume_status.is_some()
 		|| layer.unsaved_at.is_some()
 		|| layer.discarded_at.is_some()
 		|| layer.pruned_generation != Some(layer.task_generation)
@@ -250,7 +252,7 @@ pub(super) async fn record_failure(
 	let Some(failures) = layer.retake_attempts else {
 		return Ok(false);
 	};
-	if event.state != "pending" || layer.retake_at.is_some() {
+	if layer.volume_status.is_some() || event.state != "pending" || layer.retake_at.is_some() {
 		return Ok(false);
 	}
 	let now = Utc::now();
@@ -316,6 +318,7 @@ pub(crate) async fn discard(
 		.ok_or_else(|| Error::NotFound("Task Layer not found".into()))?;
 	if !status.is_terminal()
 		|| layer.unsaved_at.is_none()
+		|| layer.volume_status.is_some()
 		|| layer.released_at.is_some()
 		|| layer.discarded_at.is_some()
 	{

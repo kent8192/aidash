@@ -1,23 +1,27 @@
 //! Deliver durable Stint-end events, including pauses initiated outside the harness.
+use super::preservation::{self, Claim};
 use super::*;
 use crate::apps::execution::models::task_pods::LayerCheckpoint;
+use aidash_application::ports::capabilities::execution_pod::{
+	ExecutionPodError, ExecutionPodErrorCode,
+};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
-use aidash_domain::capabilities::Digest;
 use reinhardt::query::{
 	Expr, ExprTrait as _, LockBehavior, LockType, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder as _,
 };
-use sha2::{Digest as _, Sha256};
-use tokio::io::{AsyncSeekExt as _, AsyncWriteExt as _};
 
 pub(super) fn next_event() -> reinhardt::query::SelectStatement {
-	// A released Layer keeps its checkpoint history but no longer has a Pod
-	// for delivery. Leave an unexpected missing Pod on a live Layer visible.
-	let released = Query::select()
+	// A released, discarded, or missing Layer keeps its checkpoint history but
+	// no longer takes delivery turns; preservation owns a missing volume.
+	// Leave an unexpected missing Pod on a live Layer visible.
+	let active = Query::select()
 		.expr(Expr::value(1))
 		.from("execution_task_layers")
 		.and_where(Expr::col("id").equals(("event", "layer_id")))
-		.and_where(Expr::col("released_at").is_not_null())
+		.and_where(Expr::col("volume_status").is_null())
+		.and_where(Expr::col("released_at").is_null())
+		.and_where(Expr::col("discarded_at").is_null())
 		.to_owned();
 	let earlier = Query::select()
 		.expr(Expr::value(1))
@@ -37,7 +41,7 @@ pub(super) fn next_event() -> reinhardt::query::SelectStatement {
 		.from_as("execution_layer_checkpoints", "event")
 		.and_where(Expr::col("state").is_in(["pending", "uploaded"]))
 		.and_where(Expr::col("retry_at").lte(Expr::value(Utc::now())))
-		.and_where(Expr::not_exists(released))
+		.and_where(Expr::exists(active))
 		.and_where(Expr::not_exists(earlier))
 		.order_by("retry_at", Order::Asc)
 		.limit(1)
@@ -104,85 +108,125 @@ async fn deliver_event(
 		.map_err(DbError::from)?
 		.pop()
 		.ok_or(Error::Forbidden)?;
-	let version = SpaceBaseVersion::objects()
-		.filter(SpaceBaseVersion::field_id().eq(layer.base_version_id))
-		.all_with_executor(&mut **tx)
-		.await
-		.map_err(DbError::from)?
-		.pop()
-		.ok_or(Error::Forbidden)?;
-	let captured_generation = layer.task_generation;
-	let binding = to_binding(&pod, &layer, version)?;
+	if layer.volume_status.is_some() || layer.released_at.is_some() || layer.discarded_at.is_some()
+	{
+		return Ok(());
+	}
+	if event.tenant != layer.tenant
+		|| event.scratch_space_id != layer.scratch_space_id
+		|| pod.tenant != layer.tenant
+		|| pod.scratch_space_id != layer.scratch_space_id
+		|| pod.task_id != Some(layer.task_id)
+		|| pod.layer_id != Some(layer.id)
+	{
+		return Err(Error::Forbidden);
+	}
+	let binding = pinned_placement(&mut **tx, &pod).await?;
 	let runner = crate::bootstrap::operation_runner(store)?;
-	let external =
-		|e: aidash_application::ports::capabilities::execution_pod::ExecutionPodError| {
-			Error::from(e)
-		};
+	let ended = matches!(pod.state.as_str(), "stopped" | "lost")
+		&& inspection::task_info(&mut **tx, layer.task_id, false)
+			.await?
+			.is_some_and(|(_, status)| status.is_terminal());
+	if ended {
+		// A cached archive can mask the missing claim, even during an upload
+		// acknowledgement. Inspect before releasing any Runner copy.
+		match preservation::inspect(&runner, &binding, id).await?.claim {
+			Claim::Missing => return defer(tx, &layer, &binding, "preserving").await,
+			Claim::Unbound => return Err(Error::Conflict("Task Layer claim is unbound".into())),
+			Claim::Unidentified => return defer(tx, &layer, &binding, "unidentified").await,
+			Claim::Legacy | Claim::Original => {}
+		}
+	}
 	let same_generation =
 		layer.task_generation == event.task_generation && pod.generation == event.pod_generation;
 	if event.state == "uploaded" {
 		runner
 			.release_checkpoint(&binding, id)
 			.await
-			.map_err(external)?;
+			.map_err(Error::from)?;
 		event.state = "saved".into();
 	} else if !same_generation && pod.state != "stopped" {
 		event.state = "lost".into();
 	} else {
-		let meta = runner.checkpoint(&binding, id).await.map_err(external)?;
-		if meta["local"] == false {
-			event.state = "network".into();
-		} else {
-			let bytes = meta["bytes"]
-				.as_u64()
-				.ok_or_else(|| Error::Invalid("missing archive size".into()))?;
-			let digest: Digest = meta["digest"]
-				.as_str()
-				.and_then(|s| s.parse().ok())
-				.ok_or_else(|| Error::Invalid("invalid archive digest".into()))?;
-			let mut file = tokio::fs::File::from_std(tempfile::tempfile()?);
-			let mut sha = Sha256::new();
-			let mut offset = 0;
-			while offset < bytes {
-				let chunk = runner
-					.checkpoint_chunk(&binding, id, offset)
+		preservation::pin_inputs(store, &layer, &binding, &event).await?;
+		match runner
+			.checkpoint(
+				&binding,
+				id,
+				layer.base_version_id,
+				layer.inherited_version_id,
+			)
+			.await
+		{
+			Err(ExecutionPodError::Remote {
+				code: ExecutionPodErrorCode::LayerGone,
+				..
+			}) if ended => {
+				return defer(tx, &layer, &binding, "preserving").await;
+			}
+			Err(error) => return Err(Error::from(error)),
+			Ok(meta) if meta["local"] == false => event.state = "network".into(),
+			Ok(meta) => {
+				let part = serde_json::from_value(meta.clone())?;
+				let versions = serde_json::from_value(meta["versions"].clone())?;
+				let digest =
+					preservation::copy_part(store, tx, &layer, &binding, id, part, false).await?;
+				let mut captures = preservation::history(tx, &layer).await?;
+				preservation::remember(
+					tx,
+					&mut captures,
+					preservation::record(&event, "verified", Some(digest.clone()), versions),
+				)
+				.await?;
+				// Reload under lock so a concurrent lease loss cannot restore an old generation.
+				layer = TaskLayer::objects()
+					.filter(TaskLayer::field_id().eq(event.layer_id))
+					.select_for_update()
+					.all_with_executor(&mut **tx)
 					.await
-					.map_err(external)?;
-				if chunk.is_empty() || chunk.len() as u64 > bytes - offset {
-					return Err(Error::Invalid("truncated Task Layer archive".into()));
+					.map_err(DbError::from)?
+					.pop()
+					.ok_or(Error::Forbidden)?;
+				if generation(layer.task_generation)? == binding.fence.task_generation
+					&& layer.task_id == binding.fence.task_id
+				{
+					layer.stint_delta = Some(digest.clone());
+					TaskLayer::objects()
+						.save_with_executor(&mut **tx, &layer)
+						.await
+						.map_err(DbError::from)?;
 				}
-				offset += chunk.len() as u64;
-				sha.update(&chunk);
-				file.write_all(&chunk).await?;
+				event.state = "uploaded".into();
+				event.digest = Some(digest);
 			}
-			if Digest::from_bytes(sha.finalize().into()) != digest {
-				return Err(Error::Invalid("Task Layer checksum mismatch".into()));
-			}
-			file.rewind().await?;
-			bases::store_content(store, tx, &event.tenant, digest, bytes, Box::pin(file)).await?;
-			// Reload under lock so a concurrent lease loss cannot restore an old generation.
-			layer = TaskLayer::objects()
-				.filter(TaskLayer::field_id().eq(event.layer_id))
-				.select_for_update()
-				.all_with_executor(&mut **tx)
-				.await
-				.map_err(DbError::from)?
-				.pop()
-				.ok_or(Error::Forbidden)?;
-			if layer.task_generation == captured_generation {
-				layer.stint_delta = Some(digest.to_string());
-				TaskLayer::objects()
-					.save_with_executor(&mut **tx, &layer)
-					.await
-					.map_err(DbError::from)?;
-			}
-			event.state = "uploaded".into();
-			event.digest = Some(digest.to_string());
 		}
 	}
 	LayerCheckpoint::objects()
 		.save_with_executor(&mut **tx, &event)
 		.await
 		.map_err(DbError::from)?;
+	Ok(())
+}
+
+async fn defer(
+	tx: &mut crate::database::native::Transaction,
+	layer: &TaskLayer,
+	binding: &TaskPlacement,
+	status: &str,
+) -> Result<()> {
+	lock_generation(&mut **tx, &layer.tenant, binding.fence).await?;
+	crate::database::native::query(
+		&Query::update()
+			.table("execution_task_layers")
+			.value("volume_status", status.to_owned())
+			.value("prune_retry_at", Option::<DateTime<Utc>>::None)
+			.and_where(Expr::col("id").eq(Expr::value(layer.id)))
+			.and_where(Expr::col("task_id").eq(Expr::value(layer.task_id)))
+			.and_where(Expr::col("released_at").is_null())
+			.and_where(Expr::col("discarded_at").is_null())
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **tx)
+	.await?;
 	Ok(())
 }

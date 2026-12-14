@@ -574,8 +574,11 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(#[future
 /// and its newest checkpoint is saved, release frees the room and the wait
 /// ends in the Task's own Pod.
 #[rstest::rstest]
+#[case::saved(false)]
+#[case::missing_after_prune(true)]
 #[tokio::test]
 async fn a_task_waits_for_room_naming_the_holder_until_the_ended_layer_is_released(
+	#[case] missing: bool,
 	#[future] pod: Pod,
 ) {
 	let p = pod.await;
@@ -673,7 +676,8 @@ async fn a_task_waits_for_room_naming_the_holder_until_the_ended_layer_is_releas
 	.unwrap();
 	assert_eq!(held, 0, "no Pod was placed for the waiting Task");
 
-	// The holder ends with a saved checkpoint: release frees its room.
+	// End the holder after pruning. Let the ordinary worker either delete the
+	// saved volume or confirm the pending replacement has lost its claim.
 	worker.stop().await;
 	let first = Ended {
 		layer: sqlx::query_scalar("SELECT id FROM execution_task_layers WHERE task_id = $1")
@@ -685,9 +689,49 @@ async fn a_task_waits_for_room_naming_the_holder_until_the_ended_layer_is_releas
 		space,
 	};
 	p.end(&first).await;
-	p.checkpoint(&first, "saved", 1).await;
+	if missing {
+		p.runner.lock().missing_layer = Some(first.layer.to_string());
+		p.checkpoint(&first, "pending", 1).await;
+	} else {
+		p.checkpoint(&first, "saved", 1).await;
+	}
 	let _worker = CapabilityWorker::start(&p);
 	p.wait_for(&first, |state| state.0).await;
+	if missing {
+		assert!(p.runner.lock().deleted_pods.is_empty());
+		assert!(
+			p.runner
+				.bodies("/v2/layer/prune")
+				.iter()
+				.any(|b| b["confirm_missing"] == true
+					&& b["placement"]["layer_id"] == first.layer.to_string())
+		);
+		let (status, layers) = request(
+			&p.app,
+			&p.token,
+			"GET",
+			&format!("/api/scratch-spaces/{space}/layers"),
+			Value::Null,
+		)
+		.await;
+		assert_eq!(status, 200, "{layers}");
+		let holder = layers
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|entry| entry["layer_id"] == first.layer.to_string())
+			.unwrap();
+		assert_eq!(holder["volume_status"], "missing");
+		assert!(
+			holder["volume_reason"]
+				.as_str()
+				.unwrap()
+				.contains("released")
+		);
+		assert_eq!(holder["readable_version"], false);
+		assert_eq!(holder["unsaved"], false);
+		assert_eq!(holder["may_discard"], false);
+	}
 	// The caller retries as the error says; the freed room takes the Pod.
 	let (status, admitted) = p.shell(second_run.id, second_input).await;
 	assert_eq!(status, 200, "{admitted}");

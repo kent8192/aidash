@@ -155,6 +155,7 @@ pub const TABLES: &[Table] = &[
 	table("execution", "execution_task_pods", TenantOwned),
 	table("execution", "execution_task_layers", TenantOwned),
 	table("execution", "execution_space_base_blobs", TenantOwned),
+	table("execution", "execution_layer_captures", TenantOwned),
 	table("execution", "execution_layer_checkpoints", TenantOwned),
 	table("execution", "execution_task_layer_sources", TenantOwned),
 	table("execution", "execution_task_capacity_waits", TenantOwned),

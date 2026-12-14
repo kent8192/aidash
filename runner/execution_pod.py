@@ -1499,6 +1499,10 @@ print(json.dumps(r))'''
                     raise
                 raise ExecutionPodError('volume_unprovisionable', volume_refusal(settings, str(error))) from None
         else:
+            from layer_checkpoint import claim_identity_path, verify_or_record_claim
+            claim_path = claim_identity_path(self.backend)
+            if claim_path and (existing_claim.get('spec', {}).get('volumeName') or claim_path.exists()):
+                verify_or_record_claim(self, existing_claim)
             current = existing_claim['spec']['resources']['requests']['storage']
             if 'placement' in settings and quantity_bytes(current) < settings['capacity_bytes']:
                 patch = {'spec': {'resources': {'requests': {'storage': str(settings['capacity_bytes'])}}}}
@@ -1640,6 +1644,7 @@ print(json.dumps(r))'''
                 if settings['placement']['task_id'] is None:
                     self._verify_execution_guard(warm, settings)
                     save(self.backend.root / 'pool-ready.json', warm['metadata']['uid'])
+                    self._ensure_claim_recorded()
                     return {'pooled': True}
             # Run requests can retry a pending allocation. Startup canaries are
             # retired between attempts, so allow the first mount to finish.
@@ -1662,6 +1667,7 @@ print(json.dumps(r))'''
                                  if item.get('name') == 'image-root'), None)
             self.touch_space(settings['scratch_space_id'])
             self._set_admitted_uid(settings['scratch_space_id'], uid, actual_image)
+            self._ensure_claim_recorded()
         except PodStartupWait:
             self._log_canary_failure(name, settings)
             raise
@@ -2169,6 +2175,15 @@ print(json.dumps(r))'''
             self.foreground_jobs.pop(scratch_space_id, None)
             self.viewers.pop(scratch_space_id, None)
 
+    def _ensure_claim_recorded(self):
+        from layer_checkpoint import claim_identity_path, verify_or_record_claim
+        claim_path = claim_identity_path(self.backend)
+        if claim_path is None or claim_path.exists() or not self.config.get('claim_name'):
+            return
+        claim = self._get('pvc', self.config['claim_name'])
+        if claim and claim.get('spec', {}).get('volumeName'):
+            verify_or_record_claim(self, claim)
+
     def _delete(self, scratch_space_id, *, defer_storage=False):
         import json
         import time
@@ -2228,6 +2243,8 @@ print(json.dumps(r))'''
             raise ExecutionPodError('purge_unsupported', 'Persistent volume deletion finalizer is unavailable')
         if not metadata.get('uid'):
             raise ExecutionPodError('purge_unconfirmed', 'Persistent volume UID is unavailable')
+        from layer_checkpoint import verify_or_record_claim
+        verify_or_record_claim(self, claim, pv=volume)
         return {'name': volume_name, 'uid': metadata['uid']}
 
     def _record_volume(self, scratch_space_id, volume):

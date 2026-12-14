@@ -230,7 +230,7 @@ pub(super) async fn replace(
 }
 
 pub(super) async fn collect_versions(tx: &mut dyn TransactionExecutor, space: Uuid) -> Result<()> {
-	// A layer pins its exact versions until that layer is deleted or rebased.
+	// A rebase can move a live Layer. Its older captures still pin their exact versions.
 	crate::database::native::query(
 		&Query::delete()
 			.from_table("execution_space_base_versions")
@@ -253,6 +253,24 @@ pub(super) async fn collect_versions(tx: &mut dyn TransactionExecutor, space: Uu
 								.equals(("execution_space_base_versions", "id")))
 							.or(Expr::col(("execution_task_layers", "result_version_id"))
 								.equals(("execution_space_base_versions", "id"))),
+					)
+					.to_owned(),
+			))
+			.and_where(Expr::not_exists(
+				Query::select()
+					.expr(Expr::value(1))
+					.from("execution_layer_captures")
+					.and_where(
+						Expr::col(("execution_layer_captures", "tenant"))
+							.equals(("execution_space_base_versions", "tenant")),
+					)
+					.and_where(
+						Expr::col(("execution_layer_captures", "base_version_id"))
+							.equals(("execution_space_base_versions", "id"))
+							.or(
+								Expr::col(("execution_layer_captures", "inherited_version_id"))
+									.equals(("execution_space_base_versions", "id")),
+							),
 					)
 					.to_owned(),
 			))

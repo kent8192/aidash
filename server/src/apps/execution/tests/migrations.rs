@@ -6,6 +6,8 @@ mod deployment;
 mod gateway_row_locks;
 #[path = "support/moved_channel.rs"]
 mod moved_channel;
+#[path = "../../../database/policy/assets.rs"]
+mod policy_assets;
 #[path = "support/settings.rs"]
 mod settings;
 use aidash_server::apps::workspaces::models::Thread;
@@ -301,6 +303,8 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0291_journal_tenant_roots"),
 	("execution", "0292_egress_service_version"),
 	("execution", "0293_egress_attachment_deadline"),
+	("execution", "0294_task_layer_captures"),
+	("execution", "0295_task_layer_captures_state"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -525,6 +529,8 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0291_journal_tenant_roots"),
 	("execution", "0292_egress_service_version"),
 	("execution", "0293_egress_attachment_deadline"),
+	("execution", "0294_task_layer_captures"),
+	("execution", "0295_task_layer_captures_state"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -748,6 +754,8 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0291_journal_tenant_roots"),
 	("execution", "0292_egress_service_version"),
 	("execution", "0293_egress_attachment_deadline"),
+	("execution", "0294_task_layer_captures"),
+	("execution", "0295_task_layer_captures_state"),
 ];
 
 /// Reversing the whole graph grows with the history; the bound only catches a
@@ -925,7 +933,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
 	assert_eq!(head("registry"), ["0125_playbook_definition_lock"]);
 	assert_eq!(head("identity"), ["0180_cell_generation"]);
-	assert_eq!(head("execution"), ["0293_egress_attachment_deadline"]);
+	assert_eq!(head("execution"), ["0295_task_layer_captures_state"]);
 	assert_eq!(
 		head("knowledge"),
 		["0073_merge_topology_and_memory_learning"]
@@ -942,7 +950,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		171
+		172
 	);
 	let tables = migrations
 		.iter()
@@ -1023,17 +1031,11 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 						})
 						.collect::<Vec<_>>();
 					assert!(!tables.is_empty(), "{}: {sql}", migration.name);
-					assert_eq!(
-						sql.as_str(),
-						aidash_server::database::policy::enable(&tables),
-						"{}",
-						migration.name
-					);
-					assert_eq!(
+					policy_assets::assert_template(
+						&format!("{}.{}", migration.app_label, migration.name),
+						&tables,
+						sql,
 						reverse_sql.as_deref(),
-						Some(aidash_server::database::policy::disable(&tables).as_str()),
-						"{} reversed",
-						migration.name
 					);
 				} else if (migration.app_label.as_str(), migration.name.as_str())
 					== ("registry", "0068_reject_new_compaction_deciders")
@@ -2190,14 +2192,14 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0294_policy_probe")
+		.get_migration("execution", "0296_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
 		vec![(
 			"execution".to_owned(),
-			"0293_egress_attachment_deadline".to_owned()
+			"0295_task_layer_captures_state".to_owned()
 		)]
 	);
 	assert!(generated.operations.is_empty());
@@ -2401,6 +2403,8 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0291_journal_tenant_roots"),
 			("execution", "0292_egress_service_version"),
 			("execution", "0293_egress_attachment_deadline"),
+			("execution", "0294_task_layer_captures"),
+			("execution", "0295_task_layer_captures_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -2999,7 +3003,7 @@ async fn preserved_baseline_does_not_generate_table_recreation(
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		171
+		172
 	);
 }
 
@@ -4463,6 +4467,8 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0291_journal_tenant_roots"),
 			("execution", "0292_egress_service_version"),
 			("execution", "0293_egress_attachment_deadline"),
+			("execution", "0294_task_layer_captures"),
+			("execution", "0295_task_layer_captures_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -7365,6 +7371,8 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0291_journal_tenant_roots"),
 	("execution", "0292_egress_service_version"),
 	("execution", "0293_egress_attachment_deadline"),
+	("execution", "0294_task_layer_captures"),
+	("execution", "0295_task_layer_captures_state"),
 ];
 
 struct SourceLifetimeMigration {
@@ -8013,6 +8021,8 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0291_journal_tenant_roots"),
 			("execution", "0292_egress_service_version"),
 			("execution", "0293_egress_attachment_deadline"),
+			("execution", "0294_task_layer_captures"),
+			("execution", "0295_task_layer_captures_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8236,6 +8246,8 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0291_journal_tenant_roots"),
 			("execution", "0292_egress_service_version"),
 			("execution", "0293_egress_attachment_deadline"),
+			("execution", "0294_task_layer_captures"),
+			("execution", "0295_task_layer_captures_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8467,6 +8479,8 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0291_journal_tenant_roots"),
 			("execution", "0292_egress_service_version"),
 			("execution", "0293_egress_attachment_deadline"),
+			("execution", "0294_task_layer_captures"),
+			("execution", "0295_task_layer_captures_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -9150,6 +9164,8 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
 			("execution", "0291_journal_tenant_roots"),
 			("execution", "0292_egress_service_version"),
 			("execution", "0293_egress_attachment_deadline"),
+			("execution", "0294_task_layer_captures"),
+			("execution", "0295_task_layer_captures_state"),
 		])
 		.await;
 	let surviving: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM channel_attachments ORDER BY id")
@@ -9294,6 +9310,8 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0291_journal_tenant_roots"),
 			("execution", "0292_egress_service_version"),
 			("execution", "0293_egress_attachment_deadline"),
+			("execution", "0294_task_layer_captures"),
+			("execution", "0295_task_layer_captures_state"),
 		])
 		.await;
 	let tenant = "area-sleep";
@@ -9420,6 +9438,8 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0291_journal_tenant_roots"),
 			("execution", "0292_egress_service_version"),
 			("execution", "0293_egress_attachment_deadline"),
+			("execution", "0294_task_layer_captures"),
+			("execution", "0295_task_layer_captures_state"),
 		])
 		.await;
 	let asleep: Vec<bool> =
@@ -9546,6 +9566,8 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0291_journal_tenant_roots"),
 			("execution", "0292_egress_service_version"),
 			("execution", "0293_egress_attachment_deadline"),
+			("execution", "0294_task_layer_captures"),
+			("execution", "0295_task_layer_captures_state"),
 		])
 		.await;
 	fixture.tenant_root("area-merge").await;
@@ -9784,6 +9806,8 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0291_journal_tenant_roots"),
 			("execution", "0292_egress_service_version"),
 			("execution", "0293_egress_attachment_deadline"),
+			("execution", "0294_task_layer_captures"),
+			("execution", "0295_task_layer_captures_state"),
 		])
 		.await;
 
@@ -9937,6 +9961,8 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0291_journal_tenant_roots"),
 			("execution", "0292_egress_service_version"),
 			("execution", "0293_egress_attachment_deadline"),
+			("execution", "0294_task_layer_captures"),
+			("execution", "0295_task_layer_captures_state"),
 		])
 		.await;
 	fixture.tenant_root("thread-policy").await;
@@ -10628,6 +10654,8 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0291_journal_tenant_roots"),
 			("execution", "0292_egress_service_version"),
 			("execution", "0293_egress_attachment_deadline"),
+			("execution", "0294_task_layer_captures"),
+			("execution", "0295_task_layer_captures_state"),
 		])
 		.await;
 	let tenant = "call-owner";

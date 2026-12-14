@@ -329,6 +329,7 @@ pub(crate) async fn hand_over(
 			.map_err(DbError::from)?
 			.pop()
 		{
+			inspection::require_complete(&layer)?;
 			record_layer_source(tx, &layer.tenant, to, from).await?;
 		}
 		return Ok(false);
@@ -369,6 +370,7 @@ pub(crate) async fn hand_over(
 		.map_err(DbError::from)?
 		.pop()
 		.ok_or_else(|| Error::Conflict("Task Layer missing".into()))?;
+	inspection::require_complete(&layer)?;
 	if layer.released_at.is_some() {
 		record_layer_source(tx, &layer.tenant, to, from).await?;
 		return Ok(false);
@@ -1181,6 +1183,7 @@ pub(crate) mod cleanup;
 pub(crate) mod cluster;
 pub(crate) mod fold;
 pub(crate) mod inspection;
+mod preservation;
 mod snapshot;
 pub(crate) mod stint;
 pub(crate) mod unsaved;
@@ -1565,6 +1568,7 @@ fn new_layer(
 		.storage_bytes(storage_bytes)
 		.last_active_at(Utc::now())
 		.stint_delta(None)
+		.volume_status(None)
 		.released_at(None)
 		.retake_attempts(None)
 		.retake_at(None)

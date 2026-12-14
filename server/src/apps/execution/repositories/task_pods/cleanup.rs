@@ -56,6 +56,7 @@ pub(crate) async fn release(store: &Store) -> Result<()> {
 			.and_where(Expr::col("pruned_generation").equals("task_generation"))
 			.and_where(Expr::col("released_at").is_null())
 			.and_where(Expr::col("discarded_at").is_null())
+			.and_where(Expr::col("volume_status").is_null())
 			.and_where(untouched.or(Expr::exists(saved)))
 			.order_by(("execution_task_layers", "last_active_at"), Order::Asc)
 			.limit(1)
@@ -96,11 +97,56 @@ pub(crate) async fn release(store: &Store) -> Result<()> {
 		.await
 		.map_err(DbError::from)?
 		.pop()
-		.filter(|layer| layer.released_at.is_none() && layer.task_id == task)
+		.filter(|layer| {
+			layer.released_at.is_none()
+				&& layer.discarded_at.is_none()
+				&& layer.volume_status.is_none()
+				&& layer.task_id == task
+				&& layer.tenant == tenant
+				&& layer.scratch_space_id == space
+				&& layer.pruned_generation == Some(layer.task_generation)
+		})
 	else {
 		return Ok(());
 	};
 	let binding = pinned_placement(&mut *tx, &pod).await?;
+	let mut events = LayerCheckpoint::objects()
+		.filter(LayerCheckpoint::field_layer_id().eq(id))
+		.select_for_update()
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(DbError::from)?;
+	events.sort_by_key(|e| (e.ended_at, e.id));
+	if events
+		.iter()
+		.any(|e| matches!(e.state.as_str(), "pending" | "uploaded"))
+		|| events
+			.last()
+			.map_or(layer.last_stint_id.is_some(), |e| e.state != "saved")
+	{
+		return Ok(());
+	}
+	// A claim can also disappear after the replacement upload was acknowledged.
+	let stint = events.last().map_or(id, |event| event.id);
+	let runner = crate::bootstrap::operation_runner(store)?;
+	match preservation::inspect(&runner, &binding, stint).await?.claim {
+		preservation::Claim::Missing => {
+			schedule_preservation(&mut tx, &mut layer).await?;
+			tx.commit().await?;
+			return Ok(());
+		}
+		preservation::Claim::Unidentified | preservation::Claim::Unbound => {
+			layer.volume_status = Some("unidentified".into());
+			layer.prune_retry_at = Some(Utc::now() + chrono::Duration::seconds(15));
+			TaskLayer::objects()
+				.save_with_executor(&mut *tx, &layer)
+				.await
+				.map_err(DbError::from)?;
+			tx.commit().await?;
+			return Ok(());
+		}
+		preservation::Claim::Legacy | preservation::Claim::Original => {}
+	}
 	use aidash_application::ports::capabilities::execution_pod::ExecutionPodRuntime as _;
 	bound_runner(store, &tenant, binding)
 		.await?
@@ -120,9 +166,22 @@ pub(crate) async fn release(store: &Store) -> Result<()> {
 	Ok(())
 }
 
+async fn schedule_preservation(tx: &mut Transaction, layer: &mut TaskLayer) -> Result<()> {
+	layer.volume_status = Some("preserving".into());
+	layer.prune_retry_at = None;
+	TaskLayer::objects()
+		.save_with_executor(&mut **tx, layer)
+		.await
+		.map_err(DbError::from)?;
+	Ok(())
+}
+
 pub(crate) async fn deliver(store: &Store) -> Result<()> {
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
 	let mut tx = store.control_pool.begin(&scope).await?;
+	let network = unsaved::newest()
+		.and_where(Expr::col(("newest", "state")).eq("network"))
+		.to_owned();
 	let busy = Query::select()
 		.expr(Expr::value(1))
 		.from("execution_layer_checkpoints")
@@ -154,17 +213,23 @@ pub(crate) async fn deliver(store: &Store) -> Result<()> {
 				"FAILED",
 			]))
 			.and_where(Expr::col(("execution_task_pods", "state")).is_in(["stopped", "lost"]))
+			.and_where(Expr::col("released_at").is_null())
+			.and_where(Expr::col("discarded_at").is_null())
 			.and_where(
-				Expr::col("pruned_generation")
-					.is_null()
-					.or(Expr::col("pruned_generation").ne(Expr::col("task_generation"))),
+				Expr::col("volume_status")
+					.is_not_null()
+					.or(Expr::col("pruned_generation")
+						.is_null()
+						.or(Expr::col("pruned_generation").ne(Expr::col("task_generation")))
+						.or(Expr::col("unsaved_at").is_not_null())
+						.or(Expr::exists(network))
+						.and(Expr::not_exists(busy))),
 			)
 			.and_where(
 				Expr::col("prune_retry_at")
 					.is_null()
 					.or(Expr::col("prune_retry_at").lte(Expr::value(Utc::now()))),
 			)
-			.and_where(Expr::not_exists(busy))
 			.order_by(("execution_task_layers", "last_active_at"), Order::Asc)
 			.limit(1)
 			.to_string(PostgresQueryBuilder),
@@ -185,7 +250,7 @@ pub(crate) async fn deliver(store: &Store) -> Result<()> {
 		return Ok(());
 	}
 	lock_space(&mut *tx, &tenant, space).await?;
-	if let Err(error) = prune(store, &mut tx, id).await {
+	if let Err(error) = prune(store, &mut tx, id, task, &tenant, space).await {
 		tx.rollback().await?;
 		let mut retry = store.control_pool.begin(&scope).await?;
 		query(
@@ -193,6 +258,8 @@ pub(crate) async fn deliver(store: &Store) -> Result<()> {
 				.table("execution_task_layers")
 				.value("prune_retry_at", Utc::now() + chrono::Duration::seconds(15))
 				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.and_where(Expr::col("task_id").eq(Expr::value(task)))
+				.and_where(Expr::col("released_at").is_null())
 				.to_string(PostgresQueryBuilder),
 		)
 		.execute(&mut *retry)
@@ -204,7 +271,14 @@ pub(crate) async fn deliver(store: &Store) -> Result<()> {
 	Ok(())
 }
 
-async fn prune(store: &Store, tx: &mut Transaction, id: Uuid) -> Result<()> {
+async fn prune(
+	store: &Store,
+	tx: &mut Transaction,
+	id: Uuid,
+	task: Uuid,
+	tenant: &str,
+	space: Uuid,
+) -> Result<()> {
 	let Some(pod) = TaskPod::objects()
 		.filter(TaskPod::field_layer_id().eq(Some(id)))
 		.select_for_update()
@@ -226,7 +300,15 @@ async fn prune(store: &Store, tx: &mut Transaction, id: Uuid) -> Result<()> {
 		return Ok(());
 	};
 	if !matches!(pod.state.as_str(), "stopped" | "lost")
-		|| layer.pruned_generation == Some(layer.task_generation)
+		|| pod.task_id != Some(task)
+		|| layer.task_id != task
+		|| layer.tenant != tenant
+		|| pod.tenant != tenant
+		|| layer.scratch_space_id != space
+		|| pod.scratch_space_id != space
+		|| layer.released_at.is_some()
+		|| layer.discarded_at.is_some()
+		|| layer.prune_retry_at.is_some_and(|at| at > Utc::now())
 	{
 		return Ok(());
 	}
@@ -238,11 +320,44 @@ async fn prune(store: &Store, tx: &mut Transaction, id: Uuid) -> Result<()> {
 		.map_err(DbError::from)?;
 	if events
 		.iter()
+		.any(|e| e.tenant != tenant || e.scratch_space_id != space)
+	{
+		return Err(Error::Forbidden);
+	}
+	let binding = pinned_placement(&mut **tx, &pod).await?;
+	if layer.volume_status.is_some() {
+		return preservation::reconcile(store, tx, &mut layer, &binding, &mut events).await;
+	}
+	if events
+		.iter()
 		.any(|e| matches!(e.state.as_str(), "pending" | "uploaded"))
 	{
 		return Ok(());
 	}
-	let binding = pinned_placement(&mut **tx, &pod).await?;
+	if layer.pruned_generation == Some(layer.task_generation) {
+		// Network volumes and exhausted retakes have no queued delivery left
+		// to notice a missing PVC. Recheck a retained claim at a bounded rate.
+		let newest = events.iter().max_by_key(|e| (e.ended_at, e.id));
+		if layer.unsaved_at.is_some() || newest.is_some_and(|event| event.state == "network") {
+			let runner = crate::bootstrap::operation_runner(store)?;
+			if preservation::inspect(
+				&runner,
+				&binding,
+				newest.map_or(layer.last_stint_id.unwrap_or(id), |event| event.id),
+			)
+			.await?
+			.claim == preservation::Claim::Missing
+			{
+				return schedule_preservation(tx, &mut layer).await;
+			}
+			layer.prune_retry_at = Some(Utc::now() + chrono::Duration::minutes(5));
+			TaskLayer::objects()
+				.save_with_executor(&mut **tx, &layer)
+				.await
+				.map_err(DbError::from)?;
+		}
+		return Ok(());
+	}
 	// The parent's next Stint can still refuse a child's paths. Remove only
 	// regenerable trees until it has classified each path.
 	let receipt = if layer.result_version_id.is_some() {
@@ -250,7 +365,7 @@ async fn prune(store: &Store, tx: &mut Transaction, id: Uuid) -> Result<()> {
 	} else {
 		layer
 			.cleanup_receipt
-			.take()
+			.clone()
 			.map(|r| r.0)
 			.unwrap_or_else(|| serde_json::json!({}))
 	};
@@ -258,49 +373,32 @@ async fn prune(store: &Store, tx: &mut Transaction, id: Uuid) -> Result<()> {
 		.prune_layer(&binding, &receipt)
 		.await
 		.map_err(Error::from)?;
-	// The Layer volume is gone, so there is no private data left to carry into a
-	// replacement checkpoint. Retire the generation and drop the archive records:
-	// retrying instead would fail on every pass and, because deliver() takes the
-	// oldest Layer, block every other Layer's cleanup.
 	if !pruned {
-		for event in events {
-			LayerCheckpoint::objects()
-				.delete_with_executor(&mut **tx, event.id)
-				.await
-				.map_err(DbError::from)?;
-		}
-		// Nothing is left to save or to retake, and the Pod row only holds
-		// capacity for a volume that no longer exists (#1402).
-		TaskPod::objects()
-			.delete_with_executor(&mut **tx, pod.id)
-			.await
-			.map_err(DbError::from)?;
-		layer.released_at = Some(Utc::now());
-		layer.stint_delta = None;
-		layer.pruned_generation = Some(layer.task_generation);
-		layer.prune_retry_at = None;
-		TaskLayer::objects()
-			.save_with_executor(&mut **tx, &layer)
-			.await
-			.map_err(DbError::from)?;
-		return Ok(());
+		// Keep the receipt in case the original claim returns.
+		return schedule_preservation(tx, &mut layer).await;
+	}
+	if layer.result_version_id.is_none() {
+		layer.cleanup_receipt = None;
 	}
 	// Replace the old archive with a checkpoint of the remaining private data.
 	events.sort_by_key(|e| (e.ended_at, e.id));
 	if let Some(mut last) = events.pop() {
-		last.digest = None;
+		// Keep the previous copy rooted until the replacement is durable.
+		if let Some(digest) = last.digest.take() {
+			let mut captures = preservation::history(tx, &layer).await?;
+			preservation::remember(
+				tx,
+				&mut captures,
+				preservation::record(&last, "verified", Some(digest), None),
+			)
+			.await?;
+		}
 		last.state = "pending".into();
 		last.task_generation = layer.task_generation;
 		last.pod_generation = pod.generation;
 		last.retry_at = Utc::now();
 		LayerCheckpoint::objects()
 			.save_with_executor(&mut **tx, &last)
-			.await
-			.map_err(DbError::from)?;
-	}
-	for event in events {
-		LayerCheckpoint::objects()
-			.delete_with_executor(&mut **tx, event.id)
 			.await
 			.map_err(DbError::from)?;
 	}

@@ -7,6 +7,11 @@ import {
 } from "./scratch-settings";
 import { systemChangeRows } from "./system-changes";
 import {
+  readableVersionText,
+  showUnsavedNotice,
+  volumeStatusNotice,
+} from "./scratch-layers";
+import {
   useInfiniteQuery,
   useQuery,
   useQueryClient,
@@ -123,66 +128,82 @@ function TaskLayers({ space }: { space: string }) {
       {layers.isSuccess && !layers.data.length && (
         <Hint>{t("scratchLayersEmpty")}</Hint>
       )}
-      {layers.data?.map((layer) => (
-        <div key={layer.task_id}>
-          <code>{layer.task_id}</code>
-          {" · "}
-          {layer.used_bytes == null
-            ? t("scratchLayerSizeUnknown")
-            : t("scratchLayerBytes").replace(
-                "{bytes}",
-                layer.used_bytes.toLocaleString(),
-              )}
-          <Button
-            onClick={() => setTask(task === layer.task_id ? "" : layer.task_id)}
-          >
-            {t("scratchLayerChanges")}
-          </Button>
-          {layer.unsaved && !layer.discarded_at && (
-            <Notice>{t("scratchLayerUnsaved")}</Notice>
-          )}
-          {layer.discarded_at && (
-            <Hint>
-              {t("scratchLayerDiscarded")
-                .replace("{by}", layer.discarded_by ?? "")
-                .replace("{at}", new Date(layer.discarded_at).toLocaleString())}
-            </Hint>
-          )}
-          {layer.may_discard && (
+      {layers.data?.map((layer) => {
+        const volumeStatus = volumeStatusNotice(t, layer);
+        const readableText = readableVersionText(t, layer);
+        return (
+          <div key={layer.task_id}>
+            <code>{layer.task_id}</code>
+            {" · "}
+            {layer.used_bytes == null
+              ? t("scratchLayerSizeUnknown")
+              : t("scratchLayerBytes").replace(
+                  "{bytes}",
+                  layer.used_bytes.toLocaleString(),
+                )}
             <Button
-              disabled={clearing}
-              onClick={() => void discard(layer.layer_id, layer.task_id)}
+              onClick={() =>
+                setTask(task === layer.task_id ? "" : layer.task_id)
+              }
             >
-              {t("scratchLayerDiscard")}
+              {t("scratchLayerChanges")}
             </Button>
-          )}
-          {layer.may_clear && (
-            <Button
-              disabled={clearing}
-              onClick={() => void clear(layer.task_id)}
-            >
-              {t("scratchLayerClear")}
-            </Button>
-          )}
-          {layer.task_id === task && changes.isLoading && (
-            <Hint>{t("scratchLayerLoading")}</Hint>
-          )}
-          {layer.task_id === task &&
-            changes.data &&
-            (changes.data.length ? (
-              <ul>
-                {changes.data.map((change) => (
-                  <li key={change.path}>
-                    {change.removed ? "− " : ""}
-                    <code>{change.path}</code>
-                  </li>
-                ))}
-              </ul>
-            ) : (
-              <Hint>{t("scratchLayerNoChanges")}</Hint>
-            ))}
-        </div>
-      ))}
+            {volumeStatus &&
+              (volumeStatus.tone === "notice" ? (
+                <Notice>{volumeStatus.text}</Notice>
+              ) : (
+                <Hint>{volumeStatus.text}</Hint>
+              ))}
+            {readableText && <Hint>{readableText}</Hint>}
+            {showUnsavedNotice(layer) && (
+              <Notice>{t("scratchLayerUnsaved")}</Notice>
+            )}
+            {layer.discarded_at && (
+              <Hint>
+                {t("scratchLayerDiscarded")
+                  .replace("{by}", layer.discarded_by ?? "")
+                  .replace(
+                    "{at}",
+                    new Date(layer.discarded_at).toLocaleString(),
+                  )}
+              </Hint>
+            )}
+            {layer.may_discard && (
+              <Button
+                disabled={clearing}
+                onClick={() => void discard(layer.layer_id, layer.task_id)}
+              >
+                {t("scratchLayerDiscard")}
+              </Button>
+            )}
+            {layer.may_clear && (
+              <Button
+                disabled={clearing}
+                onClick={() => void clear(layer.task_id)}
+              >
+                {t("scratchLayerClear")}
+              </Button>
+            )}
+            {layer.task_id === task && changes.isLoading && (
+              <Hint>{t("scratchLayerLoading")}</Hint>
+            )}
+            {layer.task_id === task &&
+              changes.data &&
+              (changes.data.length ? (
+                <ul>
+                  {changes.data.map((change) => (
+                    <li key={change.path}>
+                      {change.removed ? "− " : ""}
+                      <code>{change.path}</code>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <Hint>{t("scratchLayerNoChanges")}</Hint>
+              ))}
+          </div>
+        );
+      })}
       {(layers.isError || (task && changes.isError) || failed) && (
         <Notice role="alert">{t("scratchLayerError")}</Notice>
       )}

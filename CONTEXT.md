@@ -1347,8 +1347,20 @@ The CPU and memory one Task's Execution Pod is counted as using when Pods are pl
 _Avoid_: Task Pod capacity (the ceiling), allocation, request (the Kubernetes field that carries it)
 
 **Task Layer** (#1240):
-Where everything one Task writes in its Scratch Space goes, including installed system packages. It starts from its parent Task's layer, or from the Space Base for a Root Task, and no other Task can change it; a Task that replaces a Participant's Task in a Topology restart continues in that Task's layer (#1384). Anyone who can read a Task's Card can read its layer. When the Task completes, its changes are Folded; when it fails or is cancelled, they are not. What could not be Folded stays as a stored copy, and its volume is freed, until a participant of the Thread clears it or the Thread is deleted; nothing removes it on a timer. A layer whose copy could not be saved keeps its volume until a person discards it.
+The part of a Scratch Space where one Task writes its changes, including installed system packages. It starts from its parent's layer or, for a Root Task, from the Space Base. Only that Task can change it. Anyone who can read the Task's Card can inspect the available files. Only completed Tasks Fold their changes. A replacement Participant can continue the previous Task's work when its final state is known (#1384, #1577). A stored copy of what could not be Folded stays until a Thread participant clears it or the Thread is deleted. A volume that still holds unsaved changes stays until they are saved or a person discards it. Nothing removes a layer on a timer.
 _Avoid_: sandbox, overlay, working copy, Working Area (removed), scratch directory
+
+**Task Layer storage reservation** (#1577):
+The amount of a Scratch Space's storage budget set aside for a Task Layer. It still counts after the Execution Pod stops while the Task Layer awaits preservation and release.
+_Avoid_: Task Pod reservation (CPU and memory), bytes used
+
+**Task Layer checkpoint** (#1577):
+A copy of a Task Layer's changes captured for a particular Stint, relative to the Space Base and any inherited version in use at capture. A verified checkpoint may predate the Task's last write.
+_Avoid_: Fold, Space Base
+
+**Missing Task Layer volume** (#1577):
+A volume that no Pod is using and whose storage claim is confirmed absent after the Task ends. The Task Layer can still have saved checkpoints.
+_Avoid_: lost checkpoint (a capture that can be retried), discarded layer (a person's decision)
 
 **Space Base** (#1240):
 The content of a Scratch Space that every Task in it sees, read-only: what completed Tasks Folded there, on top of the Space's image. A Task sees the version that was current when it started, and takes in newer changes it did not touch itself at the start of each Stint.

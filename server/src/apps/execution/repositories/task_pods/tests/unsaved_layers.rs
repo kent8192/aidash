@@ -186,7 +186,7 @@ impl Fixture {
 			.scratch_space_id(layer.scratch_space_id)
 			.layer_id(layer.id)
 			.pod_id(pod.id)
-			.pod_generation(1)
+			.pod_generation(pod.generation)
 			.task_generation(layer.task_generation)
 			.ended_at(ended)
 			.retry_at(ended)
@@ -447,3 +447,5 @@ async fn a_layer_without_any_checkpoint_gets_one_and_saved_ones_are_left_alone(
 	assert_eq!(f.states(network.id).await, ["network"]);
 	assert!(f.layer(saved.id).await.retake_attempts.is_none());
 }
+
+mod missing_volumes;

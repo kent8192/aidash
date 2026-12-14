@@ -722,12 +722,57 @@ impl RunnerHttp {
 		&self,
 		binding: &aidash_application::scratch::space_base::TaskPlacement,
 		stint: uuid::Uuid,
+		base: uuid::Uuid,
+		inherited: Option<uuid::Uuid>,
 	) -> Result<Value> {
-		self.at_placement("/v2/layer/checkpoint", &json!({"stint_id":stint}), binding)
-			.await
+		self.at_placement(
+			"/v2/layer/checkpoint",
+			&json!({
+				"stint_id":stint, "versions":{"base":base,"inherited":inherited}
+			}),
+			binding,
+		)
+		.await
 	}
-	/// Prune the Folded Layer's regenerable bytes. `false` reports that the
-	/// Layer volume is already gone, so there is nothing left to retain.
+
+	/// Inspect both sidecars even if the PVC vanished. Never start a reader.
+	pub async fn inspect_checkpoint(
+		&self,
+		binding: &aidash_application::scratch::space_base::TaskPlacement,
+		stint: uuid::Uuid,
+	) -> Result<Value> {
+		self.at_placement(
+			"/v2/layer/checkpoint",
+			&json!({"stint_id":stint,"inspect_only":true}),
+			binding,
+		)
+		.await
+	}
+
+	/// Only the typed refusal confirms absence. A successful prune response is
+	/// insufficient, including from a Runner that does not support this check.
+	pub async fn confirm_missing_layer(
+		&self,
+		binding: &aidash_application::scratch::space_base::TaskPlacement,
+	) -> Result<bool> {
+		match self
+			.at_placement("/v2/layer/prune", &json!({"confirm_missing":true}), binding)
+			.await
+		{
+			Err(ExecutionPodError::Remote {
+				code: ExecutionPodErrorCode::LayerGone,
+				..
+			}) => Ok(true),
+			Err(ExecutionPodError::Remote {
+				code:
+					ExecutionPodErrorCode::LayerPresent | ExecutionPodErrorCode::UnconfirmedLayerVolume,
+				..
+			}) => Ok(false),
+			result => result.map(|_| false),
+		}
+	}
+
+	/// A missing volume still needs preservation and a second check.
 	pub async fn prune_layer(
 		&self,
 		binding: &aidash_application::scratch::space_base::TaskPlacement,
@@ -820,11 +865,33 @@ impl RunnerHttp {
 		offset: u64,
 		limit: u64,
 	) -> Result<Vec<u8>> {
+		self.read_capture(binding, stint, offset, limit, false)
+			.await
+	}
+
+	pub async fn marker_chunk(
+		&self,
+		binding: &aidash_application::scratch::space_base::TaskPlacement,
+		stint: uuid::Uuid,
+		offset: u64,
+	) -> Result<Vec<u8>> {
+		self.read_capture(binding, stint, offset, 1 << 20, true)
+			.await
+	}
+
+	async fn read_capture(
+		&self,
+		binding: &aidash_application::scratch::space_base::TaskPlacement,
+		stint: uuid::Uuid,
+		offset: u64,
+		limit: u64,
+		marker: bool,
+	) -> Result<Vec<u8>> {
 		use base64::{Engine as _, engine::general_purpose::STANDARD};
 		let r = self
 			.at_placement(
 				"/v2/layer/read",
-				&json!({"stint_id":stint,"offset":offset,"limit":limit}),
+				&json!({"stint_id":stint,"offset":offset,"limit":limit,"marker":marker}),
 				binding,
 			)
 			.await?;
