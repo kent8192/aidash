@@ -1593,3 +1593,100 @@ async fn another_runs_throttle_retries_no_sooner_than_retry_after_and_counts_att
 	assert_eq!(retry.count, 1);
 	assert_eq!(retry.at, now + chrono::Duration::seconds(20));
 }
+
+#[rstest]
+#[tokio::test]
+async fn tool_retry_follows_outage_cadence_past_five_retries_and_pauses_after_24h(
+	repository: Repository,
+	now: DateTime<Utc>,
+) {
+	let mut current_time = now;
+	for (count, expected_secs) in [
+		(1_u32, 2_i64),
+		(2, 4),
+		(3, 8),
+		(4, 16),
+		(5, 32),
+		(6, 300),
+		(7, 300),
+	] {
+		let retrying = recover(
+			&repository,
+			repository.token,
+			ExecutionFailure::ToolRetry {
+				count,
+				retry_after: None,
+				message: "peer silent".into(),
+			},
+			current_time,
+		)
+		.await
+		.unwrap();
+		assert!(
+			retrying,
+			"attempt {count} must continue past 5 short retries"
+		);
+		let run = repository.run.lock().unwrap();
+		let run = run.as_ref().unwrap();
+		let retry = run.recovery.retry.as_ref().unwrap();
+		assert_eq!(retry.count, count);
+		let min_at = current_time + chrono::Duration::milliseconds(expected_secs * 800);
+		let max_at = current_time + chrono::Duration::milliseconds(expected_secs * 1200);
+		assert!(
+			retry.at >= min_at && retry.at <= max_at,
+			"attempt {count}: retry.at {} outside [{min_at}, {max_at}]",
+			retry.at
+		);
+		assert_eq!(
+			run.recovery.outage.as_ref().map(|o| o.started_at),
+			Some(now),
+			"outage started_at stays anchored across retries"
+		);
+		current_time = retry.at;
+	}
+
+	// Retry-After longer than jittered backoff is respected.
+	let retry_after_now = now + chrono::Duration::hours(1);
+	let retrying = recover(
+		&repository,
+		repository.token,
+		ExecutionFailure::ToolRetry {
+			count: 8,
+			retry_after: Some(std::time::Duration::from_secs(600)),
+			message: "peer silent".into(),
+		},
+		retry_after_now,
+	)
+	.await
+	.unwrap();
+	assert!(retrying);
+	{
+		let run = repository.run.lock().unwrap();
+		let retry = run.as_ref().unwrap().recovery.retry.as_ref().unwrap();
+		assert!(retry.at >= retry_after_now + chrono::Duration::seconds(600));
+	}
+
+	// Reaching the 24-hour outage bound pauses the Run instead of retrying forever.
+	let at_bound = now + aidash_domain::run_state::OUTAGE_BOUND - chrono::Duration::seconds(10);
+	let paused = !recover(
+		&repository,
+		repository.token,
+		ExecutionFailure::ToolRetry {
+			count: 9,
+			retry_after: None,
+			message: "peer silent".into(),
+		},
+		at_bound,
+	)
+	.await
+	.unwrap();
+	assert!(paused, "exceeding 24h OUTAGE_BOUND must pause the Run");
+	let writes = repository.writes.lock().unwrap();
+	assert_eq!(
+		writes.last(),
+		Some(&Write::Pause(
+			"peer silent".into(),
+			"execution.service_unavailable".into()
+		))
+	);
+}

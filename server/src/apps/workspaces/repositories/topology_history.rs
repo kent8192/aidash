@@ -93,6 +93,7 @@ fn initial(conducted: bool) -> CardTopology {
 		// A historical frame cannot recover a limit that has since changed.
 		queue_limits: vec![],
 		rounds_cap: aidash_domain::topology::DEFAULT_MAX_ROUNDS as u32,
+		unconfirmed: false,
 	}
 }
 fn member_state(phase: &str, kind: &str) -> State {
@@ -331,6 +332,9 @@ async fn frame(
 	{
 		frame.task_plan =
 			crate::authorization::execution::conductor::plan::replay(access, id, revision).await?;
+		if let Some(plan) = &frame.task_plan {
+			frame.unconfirmed |= plan.unconfirmed;
+		}
 	}
 	let update: Option<Event> = crate::database::query_as(
 		&Query::select()

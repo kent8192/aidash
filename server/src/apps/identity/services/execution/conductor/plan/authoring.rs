@@ -68,7 +68,8 @@ pub(crate) async fn request(
 		return Ok(false);
 	}
 	let owner = access.thread(thread).await?.attributes["owner"] == access.identity.subject;
-	if !owner && visible_cards(access, &state.subnodes).await?.len() != state.subnodes.len() {
+	if !owner && visible_cards(access, thread, &state.subnodes).await?.len() != state.subnodes.len()
+	{
 		return Err(Error::Forbidden);
 	}
 	let (run, task) = channels::root_execution_in(access, thread)
@@ -239,7 +240,9 @@ pub(crate) async fn complete(
 		let owner = requester.thread(run.thread_id).await?.attributes["owner"]
 			== requester.identity.subject;
 		if !owner
-			&& visible_cards(&mut requester, &state.subnodes).await?.len() != state.subnodes.len()
+			&& visible_cards(&mut requester, run.thread_id, &state.subnodes)
+				.await?
+				.len() != state.subnodes.len()
 		{
 			return Err(Error::Forbidden);
 		}

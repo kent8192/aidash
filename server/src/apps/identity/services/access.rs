@@ -360,6 +360,15 @@ impl DerefMut for AccessTransaction {
 	}
 }
 
+/// Outcome of checking one row or Participant Read dependency against access
+/// policy and silent-Node disclosure boundaries (ADR 0116 / ADR 0133).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RowVisibility {
+	Visible,
+	Hidden,
+	Unconfirmed(String),
+}
+
 /// Where an authority's silent-Node and denial counts stood when a call began
 /// (see [`Access::call_mark`]).
 #[derive(Clone, Copy, Default)]
@@ -2079,6 +2088,28 @@ impl Access {
 		std::mem::take(&mut self.unconfirmed)
 	}
 	/// A list loop's row begins.
+	pub(crate) async fn classify_row(&mut self, outcome: Result<bool>) -> Result<RowVisibility> {
+		match outcome {
+			Ok(true) => Ok(RowVisibility::Visible),
+			Ok(false) | Err(Error::Forbidden | Error::NotFound(_)) => {
+				Ok(match self.take_row_silence() {
+					Some(node) => RowVisibility::Unconfirmed(node),
+					None => RowVisibility::Hidden,
+				})
+			}
+			Err(Error::NodeUnreachable { node, .. }) => {
+				let resource =
+					self.resource("node", &node, serde_json::json!({ "remote_node": node }));
+				if self.decide(&resource, "federation.discover").await? {
+					Ok(RowVisibility::Unconfirmed(node))
+				} else {
+					Ok(RowVisibility::Hidden)
+				}
+			}
+			Err(error) => Err(error),
+		}
+	}
+
 	pub(crate) fn begin_row(&mut self) {
 		// A prior row may have cached a partial pass before a peer fell silent.
 		// Recheck each following row under the same authority; the silence memory

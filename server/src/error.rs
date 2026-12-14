@@ -119,6 +119,8 @@ pub enum Error {
 	MediaDecoderBusy,
 	#[error("media decoding exceeded 20 seconds")]
 	MediaDecodeTimeout,
+	#[error("{0}")]
+	ReadTimeout(String),
 	#[error(transparent)]
 	DependencyWait(aidash_application::recovery::DependencyWait),
 	#[error(transparent)]
@@ -321,7 +323,7 @@ impl Error {
 			| Self::MediaDecoderBusy
 			| Self::PodOutage(_)
 			| Self::McpSessionMemoryShort(_) => (StatusCode::SERVICE_UNAVAILABLE, self.to_string()),
-			Self::MediaDecodeTimeout | Self::RunnerTimeout(_) => {
+			Self::MediaDecodeTimeout | Self::RunnerTimeout(_) | Self::ReadTimeout(_) => {
 				(StatusCode::GATEWAY_TIMEOUT, self.to_string())
 			}
 			Self::IdentityStatusUnavailable
@@ -462,6 +464,7 @@ impl Error {
 			}
 			Self::MediaDecoderBusy => json!({"error": message, "code": "media_decoder_busy"}),
 			Self::MediaDecodeTimeout => json!({"error": message, "code": "media_decode_timeout"}),
+			Self::ReadTimeout(_) => json!({"error": message, "code": "read_timeout"}),
 			Self::PodOutage(outage) => json!({"error":message,"code":outage.code.to_string()}),
 			Self::RunnerTimeout(_) => {
 				json!({"error": message, "code": aidash_application::ports::capabilities::execution_pod::RunnerTimeout::CODE})
@@ -998,6 +1001,7 @@ impl From<Error> for aidash_application::Error {
 			Error::DependencyWait(error) => Self::Port(Box::new(error)),
 			Error::PodOutage(error) => Self::Port(Box::new(error)),
 			Error::RunnerTimeout(error) => Self::Port(Box::new(error)),
+			Error::ReadTimeout(message) => Self::Unavailable(message),
 			Error::McpListing(error) => error.into(),
 			Error::McpSessionMemoryShort(error) => Self::Port(Box::new(error)),
 			Error::Json(error) => Self::Json(error),

@@ -580,6 +580,7 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 		NativeError::MediaDecoderBusy | NativeError::MediaDecodeTimeout => {
 			ExecutionFailure::ServiceOutage("Media decoder".into())
 		}
+		NativeError::ReadTimeout(message) => ExecutionFailure::Other(message.clone()),
 		NativeError::McpSessionMemoryShort(_) => {
 			ExecutionFailure::ServiceOutage("MCP endpoint".into())
 		}

@@ -1146,7 +1146,7 @@ pub(crate) async fn record_queues(
 pub(crate) async fn filter_current_queues(
 	access: &mut Access,
 	queues: &mut [WorkQueueSummary],
-) -> Result<()> {
+) -> Result<bool> {
 	let mut cache = ReplayCache::default();
 	let now = Utc::now();
 	for item in queues.iter_mut().flat_map(|q| &mut q.items) {
@@ -1199,7 +1199,7 @@ pub(crate) async fn filter_current_queues(
 			}
 		}
 	}
-	Ok(())
+	Ok(cache.unconfirmed)
 }
 
 #[derive(Default)]
@@ -1211,6 +1211,7 @@ pub(super) struct ReplayCache {
 	task_messages: BTreeMap<Uuid, Vec<Message>>,
 	message_rows: BTreeMap<Uuid, Message>,
 	messages: BTreeMap<Uuid, bool>,
+	pub(super) unconfirmed: bool,
 }
 
 impl ReplayCache {
@@ -1218,7 +1219,16 @@ impl ReplayCache {
 		if let Some(&allowed) = self.threads.get(&thread) {
 			return Ok(allowed);
 		}
-		let allowed = readable(access, thread).await?;
+		access.begin_row();
+		let outcome = readable(access, thread).await;
+		let allowed = match access.classify_row(outcome).await? {
+			crate::authorization::access::RowVisibility::Visible => true,
+			crate::authorization::access::RowVisibility::Unconfirmed(_) => {
+				self.unconfirmed = true;
+				false
+			}
+			crate::authorization::access::RowVisibility::Hidden => false,
+		};
 		self.threads.insert(thread, allowed);
 		Ok(allowed)
 	}
@@ -1248,7 +1258,18 @@ impl ReplayCache {
 		.fetch_optional(&mut **access.tx)
 		.await?;
 		let visible = match run {
-			Some(run) => access.run_visible(&run).await?,
+			Some(run) => {
+				access.begin_row();
+				let outcome = access.run_visible(&run).await;
+				match access.classify_row(outcome).await? {
+					crate::authorization::access::RowVisibility::Visible => true,
+					crate::authorization::access::RowVisibility::Unconfirmed(_) => {
+						self.unconfirmed = true;
+						false
+					}
+					crate::authorization::access::RowVisibility::Hidden => false,
+				}
+			}
 			None => false,
 		};
 		self.runs.insert(run_id, visible);
@@ -1274,8 +1295,20 @@ impl ReplayCache {
 		.await?;
 		let entry = match task {
 			Some(task) => {
-				let visible = self.thread_readable(access, task.thread_id).await?
-					&& access.task_visible(&task).await?;
+				let visible = if self.thread_readable(access, task.thread_id).await? {
+					access.begin_row();
+					let outcome = access.task_visible(&task).await;
+					match access.classify_row(outcome).await? {
+						crate::authorization::access::RowVisibility::Visible => true,
+						crate::authorization::access::RowVisibility::Unconfirmed(_) => {
+							self.unconfirmed = true;
+							false
+						}
+						crate::authorization::access::RowVisibility::Hidden => false,
+					}
+				} else {
+					false
+				};
 				Some((task, visible))
 			}
 			None => None,
@@ -1308,8 +1341,20 @@ impl ReplayCache {
 			for task in rows {
 				ids.push(task.id);
 				if !self.tasks.contains_key(&task.id) {
-					let visible = self.thread_readable(access, task.thread_id).await?
-						&& access.task_visible(&task).await?;
+					let visible = if self.thread_readable(access, task.thread_id).await? {
+						access.begin_row();
+						let outcome = access.task_visible(&task).await;
+						match access.classify_row(outcome).await? {
+							crate::authorization::access::RowVisibility::Visible => true,
+							crate::authorization::access::RowVisibility::Unconfirmed(_) => {
+								self.unconfirmed = true;
+								false
+							}
+							crate::authorization::access::RowVisibility::Hidden => false,
+						}
+					} else {
+						false
+					};
 					self.tasks.insert(task.id, Some((task, visible)));
 				}
 			}
@@ -1331,8 +1376,20 @@ impl ReplayCache {
 		if let Some(&cached) = self.messages.get(&msg.id) {
 			return Ok(cached);
 		}
-		let visible = self.thread_readable(access, msg.thread_id).await?
-			&& access.message_visible(msg).await?;
+		let visible = if self.thread_readable(access, msg.thread_id).await? {
+			access.begin_row();
+			let outcome = access.message_visible(msg).await;
+			match access.classify_row(outcome).await? {
+				crate::authorization::access::RowVisibility::Visible => true,
+				crate::authorization::access::RowVisibility::Unconfirmed(_) => {
+					self.unconfirmed = true;
+					false
+				}
+				crate::authorization::access::RowVisibility::Hidden => false,
+			}
+		} else {
+			false
+		};
 		self.messages.insert(msg.id, visible);
 		Ok(visible)
 	}
