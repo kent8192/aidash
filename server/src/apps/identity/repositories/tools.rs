@@ -487,6 +487,9 @@ fn resolve_conducted_authority(
 		);
 		let mut tools = aidash_domain::topology::team::tools(doc, &id);
 		tools.retain(|&tool| tool != "queue_enqueue");
+		// Routed tools replace the default Subnode coordination set. The
+		// Participant still declares its own outcome, including could_not.
+		tools.push("task_outcome");
 		return (allowance, Some(tools));
 	}
 	(fallback, None)
@@ -519,92 +522,77 @@ mod tests {
 		}
 	}
 
+	fn agent(id: &str, why: &str) -> aidash_domain::topology::Participant {
+		aidash_domain::topology::Participant::Agent {
+			id: id.into(),
+			agent: format!("{id}@1.0.0"),
+			why: why.into(),
+			model: None,
+		}
+	}
+
+	fn pass(id: &str, from: &str, to: &str) -> aidash_domain::topology::Thread {
+		aidash_domain::topology::Thread {
+			id: id.into(),
+			participants: vec![from.into(), to.into()],
+			writers: vec![from.into()],
+			ask: vec![],
+			pass: vec![[from.into(), to.into()]],
+			back: vec![],
+			wake: None,
+			why: format!("{from} sends the page to {to}."),
+		}
+	}
+
 	fn doc_v1() -> Topology {
-		serde_json::from_value(json!({
-			"participants": [
-				{"id": "feeder", "agent": "feeder@1.0.0", "why": "Submits work"},
-				{"id": "reader", "agent": "reader@1.0.0", "why": "Reads item"},
-				{"id": "reviewer", "agent": "reviewer@1.0.0", "why": "Reviews item"},
-				{"id": "collector", "agent": "collector@1.0.0", "why": "Collects and forwards"},
-				{"id": "sink", "agent": "sink@1.0.0", "why": "Final exit"},
-			],
-			"threads": [
-				{
-					"id": "intake",
-					"why": "Feeder hands items to queue",
-					"participants": ["feeder", "reader"],
-					"writers": ["feeder"],
-					"pass": [["feeder", "reader"]],
-				},
-				{
-					"id": "internal_review",
-					"why": "Reader asks reviewer inside queue",
-					"participants": ["reader", "reviewer"],
-					"writers": ["reader", "reviewer"],
-					"ask": [["reader", "reviewer"]],
-				},
-				{
-					"id": "out",
-					"why": "Queue delivers to collector",
-					"participants": ["reader", "collector"],
-					"writers": ["reader"],
-					"pass": [["reader", "collector"]],
-				},
-				{
-					"id": "downstream",
-					"why": "Collector passes to final sink",
-					"participants": ["collector", "sink"],
-					"writers": ["collector"],
-					"pass": [["collector", "sink"]],
-				},
-			],
-			"load_balancing": [
-				{
-					"queue": "pages",
-					"members": ["reader", "reviewer"],
-					"completion_criteria": "Read and review page.",
-				}
-			],
-			"entry_points": ["feeder"],
-			"exit_points": ["sink"],
-		}))
-		.unwrap()
+		let mut doc = doc_v2();
+		doc.participants.extend([
+			agent("reviewer", "Review the transcription."),
+			agent("collector", "Collect reviewed pages."),
+		]);
+		doc.threads = vec![
+			pass("intake", "feeder", "reader"),
+			aidash_domain::topology::Thread {
+				id: "internal_review".into(),
+				participants: vec!["reader".into(), "reviewer".into()],
+				writers: vec!["reader".into(), "reviewer".into()],
+				ask: vec![["reader".into(), "reviewer".into()]],
+				pass: vec![],
+				back: vec![],
+				wake: None,
+				why: "The reader asks the reviewer inside the item.".into(),
+			},
+			pass("out", "reader", "collector"),
+			pass("downstream", "collector", "sink"),
+		];
+		doc.load_balancing[0].members.push("reviewer".into());
+		doc.load_balancing[0].completion_criteria = "Read and review the page.".into();
+		doc
 	}
 
 	fn doc_v2() -> Topology {
-		serde_json::from_value(json!({
-			"participants": [
-				{"id": "feeder", "agent": "feeder@1.0.0", "why": "Submits work"},
-				{"id": "reader", "agent": "reader@1.0.0", "why": "Reads item"},
-				{"id": "sink", "agent": "sink@1.0.0", "why": "Final exit"},
+		Topology {
+			participants: vec![
+				agent("feeder", "Submit pages."),
+				agent("reader", "Read a page."),
+				agent("sink", "Accept the output."),
 			],
-			"threads": [
-				{
-					"id": "intake",
-					"why": "Feeder hands items to queue",
-					"participants": ["feeder", "reader"],
-					"writers": ["feeder"],
-					"pass": [["feeder", "reader"]],
-				},
-				{
-					"id": "out",
-					"why": "Reader delivers directly to sink",
-					"participants": ["reader", "sink"],
-					"writers": ["reader"],
-					"pass": [["reader", "sink"]],
-				},
+			threads: vec![
+				pass("intake", "feeder", "reader"),
+				pass("out", "reader", "sink"),
 			],
-			"load_balancing": [
-				{
-					"queue": "pages",
-					"members": ["reader"],
-					"completion_criteria": "Read page.",
-				}
-			],
-			"entry_points": ["feeder"],
-			"exit_points": ["sink"],
-		}))
-		.unwrap()
+			load_balancing: vec![aidash_domain::topology::LoadBalancing {
+				queue: "pages".into(),
+				members: vec!["reader".into()],
+				source: None,
+				scaling: None,
+				completion_criteria: "Read the page.".into(),
+				why: "Process pages independently.".into(),
+			}],
+			entry_points: vec!["feeder".into()],
+			exit_points: vec!["sink".into()],
+			why_entry_exit: "The feeder submits pages and the sink accepts the output.".into(),
+		}
 	}
 
 	fn saved_from(doc: Topology, revision: i64) -> Saved {
@@ -612,8 +600,6 @@ mod tests {
 			"document": doc,
 			"revision": revision,
 			"subnode": null,
-			"key": "k",
-			"runtime": {},
 		}))
 		.unwrap()
 	}
@@ -759,6 +745,7 @@ mod tests {
 		assert_eq!(resolved_allowance, revoked_allowance);
 		let tools = routed.expect("queued participant gets pinned routed tools");
 		// In v1, reader has ask to reviewer; in v2, ask was removed.
+		assert!(tools.contains(&"task_outcome"));
 		assert!(tools.contains(&"ask"));
 		assert!(tools.contains(&"pass"));
 		assert!(!tools.contains(&"queue_enqueue"));

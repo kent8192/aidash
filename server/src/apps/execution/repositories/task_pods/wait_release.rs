@@ -1,5 +1,6 @@
 //! Reclaim Task Pods held by waiting team participants under capacity pressure
 //! without interrupting live processes (ADR 0209 Q38).
+use super::super::operations::pods::has_prepared_command;
 use super::*;
 use crate::apps::execution::models::RunInput;
 use crate::apps::execution::models::task_pods::{TaskLayer, TaskPod};
@@ -98,14 +99,26 @@ async fn is_waiting_idle(tx: &mut Transaction, task: Uuid) -> Result<bool> {
 	) {
 		return Ok(false);
 	}
+	// Pick the latest Run before attempting the lock. SKIP LOCKED on the
+	// ordered history itself would fall through to an older waiting Run.
 	let row = query(
 		&Query::select()
 			.columns(["phase", "control", "lease_owner"])
 			.from("task_executions")
-			.and_where(Expr::col("task_id").eq(Expr::value(task)))
-			.order_by("created_at", Order::Desc)
-			.limit(1)
+			.and_where(
+				Expr::col("id").in_subquery(
+					Query::select()
+						.column("id")
+						.from("task_executions")
+						.and_where(Expr::col("task_id").eq(Expr::value(task)))
+						.order_by("created_at", Order::Desc)
+						.order_by("id", Order::Desc)
+						.limit(1)
+						.to_owned(),
+				),
+			)
 			.lock(reinhardt::query::LockType::Update)
+			.lock_behavior(reinhardt::query::LockBehavior::SkipLocked)
 			.to_string(PostgresQueryBuilder),
 	)
 	.fetch_optional(&mut **tx)
@@ -395,6 +408,11 @@ async fn release_waiting_holder(store: &Store, holder: &HolderCandidate) -> Resu
 			|| layer.discarded_at.is_some()
 			|| !is_waiting_idle(&mut tx, holder.task_id).await?
 		{
+			return Ok(ReleaseStep::Skipped);
+		}
+		// WAITING may mean that the first command is queued. Quiescing before
+		// ensure can create a Runner placement marker without its Layer volume.
+		if pod.state == "provisioning" && has_prepared_command(&mut *tx, holder.task_id).await? {
 			return Ok(ReleaseStep::Skipped);
 		}
 		let initial_state = pod.state.clone();
@@ -728,7 +746,7 @@ pub(crate) async fn notify_unresolvable(
 				.columns(["since", "reason"])
 				.from("execution_task_capacity_waits")
 				.and_where(Expr::col("task_id").eq(Expr::value(waiting_task)))
-				.and_where(Expr::col("kind").is_not_in(["returned", "backoff"]))
+				.and_where(Expr::col("kind").is_not_in(waits::NON_PRESSURE_WAITS))
 				.to_string(PostgresQueryBuilder),
 		)
 		.fetch_optional(&mut *tx)
@@ -871,6 +889,9 @@ pub(crate) async fn release_for_task_outage(
 	Ok(outcome.released_any)
 }
 
+/// A completed Task can retain a capacity wait or a submitted operation.
+const ENDED_TASKS: [&str; 4] = ["COMPLETED", "FAILED", "CANCELLED", "ABANDONED"];
+
 /// Periodic background pass checking K8s Pod admission stalls (`pod_admission_pending`)
 /// and waiting capacity waits across Spaces.
 pub(crate) async fn maintain(store: &Store) -> Result<()> {
@@ -897,6 +918,7 @@ pub(crate) async fn maintain(store: &Store) -> Result<()> {
 				"threads",
 				Expr::col(("threads", "id")).equals(("tasks", "thread_id")),
 			)
+			.and_where(Expr::col(("tasks", "status")).is_not_in(ENDED_TASKS))
 			.and_where(Expr::col(("core_operations", "state")).eq("submitted"))
 			.and_where(Expr::cust(
 				"(core_operations.result->>'pod_admission_pending')::boolean IS TRUE",
@@ -921,9 +943,10 @@ pub(crate) async fn maintain(store: &Store) -> Result<()> {
 				"threads",
 				Expr::col(("threads", "id")).equals(("tasks", "thread_id")),
 			)
+			.and_where(Expr::col(("tasks", "status")).is_not_in(ENDED_TASKS))
 			.and_where(
 				Expr::col(("execution_task_capacity_waits", "kind"))
-					.is_not_in(["returned", "backoff"]),
+					.is_not_in(waits::NON_PRESSURE_WAITS),
 			)
 			.to_string(PostgresQueryBuilder),
 	)

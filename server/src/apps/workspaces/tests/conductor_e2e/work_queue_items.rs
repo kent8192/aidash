@@ -78,6 +78,7 @@ fn consult_topology() -> Value {
 #[derive(Default)]
 struct RouterPlan {
 	conductor: VecDeque<Value>,
+	requested_revision: Option<String>,
 	conductor_judge: VecDeque<Value>,
 	conductor_calls: u32,
 	conductor_prompts: Vec<String>,
@@ -222,7 +223,21 @@ fn install_router(scenario: &Scenario, plan: SharedPlan) {
 		}
 		if tools.iter().any(|name| name == "goal_propose") {
 			plan.conductor_calls += 1;
+			let request = messages_text.split("Topology Request ").find_map(|tail| {
+				tail.split_once(" from collector: Revise the queue rationale")?
+					.0
+					.parse::<Uuid>()
+					.ok()
+			});
 			plan.conductor_prompts.push(messages_text);
+			if let Some(id) = request
+				&& let Some(document) = plan.requested_revision.take()
+			{
+				return Some(call(
+					"topology_apply",
+					json!({"document":document,"revision":1,"request":id}),
+				));
+			}
 			return plan.conductor.pop_front();
 		}
 		let participant = participant_from_text(&messages_text, &plan.known_participants)?;
@@ -289,7 +304,14 @@ async fn tick_until_card(
 		{
 			return card;
 		}
-		tick(&worker).await;
+		// The server runs the queue evaluator alongside the worker. Drive
+		// it when the worker has no activation, including after FailureDelivery.
+		if !Box::pin(worker.worker_once()).await.unwrap() {
+			Box::pin(work_queue_evaluation_pass(&s.runtime, Utc::now()))
+				.await
+				.unwrap();
+			tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+		}
 	}
 	panic!("card never reached {what}: {}", s.card().await);
 }
@@ -304,7 +326,7 @@ where
 		if done().await {
 			return;
 		}
-		tick(&worker).await;
+		Box::pin(tick(&worker)).await;
 	}
 	panic!("never reached: {what}; card={}", s.card().await);
 }
@@ -623,12 +645,40 @@ async fn final_enqueue_two_readers_ask_reviewers_reverse_returns_pass_to_collect
 	);
 	plan.item_seats.insert(
 		("page-2".into(), "reviewer".into()),
-		VecDeque::from([call(
-			"work_return",
-			json!({"content": "Page-2 review approved (200)."}),
-		)]),
+		VecDeque::from([
+			call(
+				"work_return",
+				json!({"content":"Wrong Node address","question":{
+					"task":"00000000-0000-0000-0000-000000000001",
+					"grant":"00000000-0000-0000-0000-000000000000",
+					"request":"req-old"
+				}}),
+			),
+			call(
+				"work_return",
+				json!({"content":"Conflicting addresses","request_id":"req-new","question":{
+					"task":"00000000-0000-0000-0000-000000000001",
+					"grant":"00000000-0000-0000-0000-000000000002",
+					"request":"00000000-0000-0000-0000-000000000003"
+				}}),
+			),
+			call(
+				"work_return",
+				json!({"content":"Stale Ask address","question":null,"request_id":"req-old"}),
+			),
+			call(
+				"work_return",
+				json!({"content":"Page-2 review approved (200).","question":null,"request_id":null}),
+			),
+		]),
 	);
 
+	// Exercise the repository's replay-key check on a real parse retry.
+	// Only page 1 needs a second inference attempt.
+	plan.item_judges.insert(
+		"page-1".into(),
+		VecDeque::from([say("Not a JSON judgment"), say(MET_JSON)]),
+	);
 	let shared = Arc::new(Mutex::new(plan));
 	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
 	install_router(&scenario, shared.clone());
@@ -792,15 +842,58 @@ async fn final_enqueue_two_readers_ask_reviewers_reverse_returns_pass_to_collect
 		}
 	}
 
+	// Each Reader can reread its own Ask without turning the private Item
+	// Thread into a new dependency of every downstream handoff (#1624).
+	let recorded = Query::select()
+		.expr(Expr::exists(
+			Query::select()
+				.column(Alias::new("resource_id"))
+				.from(Alias::new("authorization_run_outputs"))
+				.and_where(Expr::col("resource_kind").eq("message"))
+				.and_where(Expr::col("resource_id").eq(Expr::col(("messages", "id"))))
+				.and_where(Expr::col("thread_id").eq(Expr::col(("messages", "thread_id"))))
+				.and_where(Expr::col("run_id").eq(Expr::col(("messages", "run_id"))))
+				.to_owned(),
+		))
+		.from(Alias::new("messages"))
+		.and_where(Expr::col("idempotency_key").like("wq-ask-post:%"))
+		.to_string(PostgresQueryBuilder);
+	let outputs: Vec<bool> = query_scalar(&recorded)
+		.scalar_all(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+	assert_eq!(
+		outputs,
+		[true, true],
+		"both Item Asks need exact publisher outputs"
+	);
+
 	let guard = shared.lock().unwrap();
-	assert!(guard.item_judge_calls.get("page-1").copied().unwrap_or(0) >= 1);
-	assert!(guard.item_judge_calls.get("page-2").copied().unwrap_or(0) >= 1);
+	assert_eq!(guard.item_judge_calls.get("page-1").copied(), Some(2));
+	assert_eq!(guard.item_judge_calls.get("page-2").copied(), Some(1));
 	let p1_reader_second = &guard.seen_prompts[&("reader".into(), Some("page-1".into()))][1];
 	let p2_reader_second = &guard.seen_prompts[&("reader".into(), Some("page-2".into()))][1];
 	assert!(p1_reader_second.contains("Page-1 review approved (100)."));
 	assert!(!p1_reader_second.contains("Page-2 review approved (200)."));
+	let reviewer = &guard.seen_prompts[&("reviewer".into(), Some("page-2".into()))];
+	assert!(reviewer[1].contains("question = null"));
+	assert!(reviewer[2].contains("Choose one reply address"));
+	assert!(reviewer[3].contains("current Ask header [request_id: ...]"));
+	assert!(!p2_reader_second.contains("Conflicting addresses"));
+	assert!(!p2_reader_second.contains("Wrong Node address"));
+	assert!(!p2_reader_second.contains("Stale Ask address"));
 	assert!(p2_reader_second.contains("Page-2 review approved (200)."));
 	assert!(!p2_reader_second.contains("Page-1 review approved (100)."));
+
+	// Page 2 has already reached the Collector by the time page 1 resumes.
+	// Its host-authored notice must stay out of shared Thread evidence too.
+	for role in ["reader", "reviewer"] {
+		for prompt in &guard.seen_prompts[&(role.into(), Some("page-1".into()))] {
+			assert!(!prompt.contains("Read page 2 total 200."), "{role}");
+			assert!(!prompt.contains("Page 2 reviewed output."), "{role}");
+			assert!(!prompt.contains("Page-2 review approved (200)."), "{role}");
+		}
+	}
 
 	let collector_prompts = &guard.seen_prompts[&("collector".into(), None)];
 	assert_eq!(
@@ -944,6 +1037,10 @@ async fn inbound_ask_into_queue_and_invalid_queue_operations_are_rejected(
 			),
 			call(
 				"ask",
+				json!({"thread": "abcd1234-5678-4abc-80de-1234567890ab", "to": "reviewer", "content": "Misaddressed request"}),
+			),
+			call(
+				"ask",
 				json!({"thread": "review", "to": "reviewer", "content": "Declared ask"}),
 			),
 			call("pass", json!({"content": "Passed from q1 to q2."})),
@@ -969,6 +1066,12 @@ async fn inbound_ask_into_queue_and_invalid_queue_operations_are_rejected(
 	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
 	install_router(&scenario, shared.clone());
 
+	// Drive the two queues through both judgements and the Collector before
+	// using the short single-Run completion budget.
+	tick_until_card(&scenario, "the downstream queue completed", 180, |card| {
+		queue_summary(card, "q2")["completed"] == 1
+	})
+	.await;
 	let completed = scenario.until(RunPhase::Completed).await;
 	assert!(completed.error.is_none(), "{:?}", completed.error);
 
@@ -995,6 +1098,13 @@ async fn inbound_ask_into_queue_and_invalid_queue_operations_are_rejected(
 	);
 
 	let guard = shared.lock().unwrap();
+	assert!(
+		guard
+			.conductor_prompts
+			.iter()
+			.all(|prompt| !prompt.contains(r#"Work Queue \"q2\" wave"#)),
+		"cross-queue passes must not wake the Conductor with a second manifest",
+	);
 	let feeder_prompts = &guard.seen_prompts[&("feeder".into(), None)];
 	assert!(
 		feeder_prompts.len() >= 2 && feeder_prompts[1].contains("Invalid Work Queue item_id"),
@@ -1002,7 +1112,8 @@ async fn inbound_ask_into_queue_and_invalid_queue_operations_are_rejected(
 	);
 	let reader_prompts = &guard.seen_prompts[&("reader".into(), Some("ok-1".into()))];
 	assert!(
-		reader_prompts.len() >= 4,
+		reader_prompts.len() >= 5
+			&& reader_prompts[3].contains("Thread ID declared in the Topology"),
 		"reader saw refusal messages and retried valid ask: {reader_prompts:?}"
 	);
 	let reader_tools = &guard.seen_tools[&("reader".into(), Some("ok-1".into()))][0];
@@ -1012,7 +1123,9 @@ async fn inbound_ask_into_queue_and_invalid_queue_operations_are_rejected(
 	);
 	let reviewer_prompts = &guard.seen_prompts[&("reviewer".into(), Some("ok-1".into()))];
 	assert!(
-		reviewer_prompts.len() >= 2,
+		reviewer_prompts.len() >= 2
+			&& reviewer_prompts[0].contains("Declared ask")
+			&& !reviewer_prompts[0].contains("Misaddressed request"),
 		"reviewer saw reverse ask refusal before returning: {reviewer_prompts:?}"
 	);
 	let collector_prompts = &guard.seen_prompts[&("collector".into(), None)];
@@ -1212,12 +1325,12 @@ async fn outside_expert_holding_multiple_item_asks_rejects_ambiguous_return_and_
 
 #[rstest::rstest]
 #[tokio::test]
-async fn current_auth_checks_gate_card_replay_and_mid_item_revocations(
+async fn current_auth_checks_gate_card_and_replay_after_revision(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	// Part A: Bob reads Card and Replay across a revision change, then loses read access.
+	// A Node-readable Card does not grant access to the owner's Conductor Run.
 	let (runtime, _, _) = fixture.runtime.parts();
 	let scenario = Scenario::open_on(
 		runtime,
@@ -1244,16 +1357,9 @@ async fn current_auth_checks_gate_card_replay_and_mid_item_revocations(
 		),
 		call("topology_apply", json!({"document": doc_v1.to_string()})),
 		call("work_handoff", json!({"instruction": "Submit auth-1."})),
-		call(
-			"topology_apply",
-			json!({"document": doc_v2.to_string(), "revision": 1}),
-		),
-		call(
-			"human_request",
-			json!({"kind": "QUESTION", "prompt": "Keep card open while checking auth."}),
-		),
 		say("Auth check complete."),
 	]);
+	plan.requested_revision = Some(doc_v2.to_string());
 	plan.members.insert(
 		"feeder".into(),
 		VecDeque::from([
@@ -1271,7 +1377,13 @@ async fn current_auth_checks_gate_card_replay_and_mid_item_revocations(
 	);
 	plan.members.insert(
 		"collector".into(),
-		VecDeque::from([call("work_return", json!({"content": "Collected auth-1."}))]),
+		VecDeque::from([
+			call(
+				"topology_request",
+				json!({"reason": "Revise the queue rationale after the first review."}),
+			),
+			call("work_return", json!({"content": "Collected auth-1."})),
+		]),
 	);
 	plan.item_seats.insert(
 		("auth-1".into(), "reader".into()),
@@ -1290,16 +1402,11 @@ async fn current_auth_checks_gate_card_replay_and_mid_item_revocations(
 	let shared = Arc::new(Mutex::new(plan));
 	install_router(&scenario, shared);
 
-	tick_until_pred(
-		&scenario,
-		"Conductor holds after rev 2 topology_apply",
-		300,
-		|| async {
-			pending_human_request_matching(&scenario, "Keep card open while checking auth.")
-				.await
-				.is_some()
-		},
-	)
+	// Stop driving the worker immediately after the edit. A private question
+	// to Alice would itself affect whether Bob can inspect the Conductor Run.
+	tick_until_card(&scenario, "revision 2 after the review", 160, |card| {
+		card["topology"]["revision"] == 2
+	})
 	.await;
 
 	let bob = common::issued_credential(&scenario.runtime.store, "acme", "bob").await;
@@ -1319,43 +1426,70 @@ async fn current_auth_checks_gate_card_replay_and_mid_item_revocations(
 		"{bob_card}"
 	);
 
+	let run_path = format!("/api/executions/{}", scenario.run);
+	let (status, owner_run) = common::get(&scenario.app, &scenario.token, &run_path).await;
+	assert_eq!(status, 200, "{owner_run}");
+	let (status, bob_run) = common::get(&scenario.app, bob_token, &run_path).await;
+	assert_eq!(status, 403, "{bob_run}");
 	let (status, bob_history) = common::get(&scenario.app, bob_token, &history_path).await;
 	assert_eq!(status, 200, "{bob_history}");
-	let saw_queue_frame = bob_history["events"].as_array().unwrap().iter().any(|ev| {
-		ev["snapshot"]["work_queues"].as_array().is_some_and(|qs| {
-			qs.iter().any(|q| {
-				q["queue"] == PAGES_QUEUE
-					&& q["items"]
-						.as_array()
-						.is_some_and(|items| items.iter().any(|it| it["item_id"] == "auth-1"))
-			})
-		})
-	});
+	let frames = bob_history["events"].as_array().unwrap();
+	assert!(!frames.is_empty());
 	assert!(
-		saw_queue_frame,
-		"Replay must project work_queues with auth-1 while Bob has access: {bob_history}"
+		frames.iter().all(|frame| {
+			frame["snapshot"]["work_queues"]
+				.as_array()
+				.is_none_or(Vec::is_empty)
+		}),
+		"Replay must exclude queues from a hidden Conductor Run"
 	);
 
 	// Revoke Bob's read access: both live Card and historical Replay must deny immediately.
 	set_card_node_readable(&scenario, false).await;
 	let (status, denied_card) = common::get(&scenario.app, bob_token, &card_path).await;
-	assert_eq!(status, 404, "{denied_card}");
+	assert!(matches!(status, 403 | 404), "{status} {denied_card}");
+	assert!(!denied_card.to_string().contains("auth-1"));
 	let (status, denied_history) = common::get(&scenario.app, bob_token, &history_path).await;
-	assert_eq!(status, 404, "{denied_history}");
+	assert!(matches!(status, 403 | 404), "{status} {denied_history}");
+	assert!(!denied_history.to_string().contains("auth-1"));
 
 	let (status, owner_card) = common::get(&scenario.app, &scenario.token, &card_path).await;
 	assert_eq!(status, 200, "{owner_card}");
 	let (status, owner_history) = common::get(&scenario.app, &scenario.token, &history_path).await;
 	assert_eq!(status, 200, "{owner_history}");
 
-	let hold_id = pending_human_request_matching(&scenario, "Keep card open while checking auth.")
-		.await
-		.unwrap();
-	answer_human(&scenario, hold_id, "Finish").await;
+	let frames = owner_history["events"].as_array().unwrap();
+	for revision in [1, 2] {
+		assert!(
+			frames.iter().any(|frame| {
+				let snapshot = &frame["snapshot"];
+				snapshot["topology"]["revision"] == revision
+					&& snapshot["work_queues"].as_array().is_some_and(|queues| {
+						queues.iter().any(|queue| {
+							queue["queue"] == PAGES_QUEUE
+								&& queue["items"].as_array().is_some_and(|items| {
+									items.iter().any(|item| {
+										item["item_id"] == "auth-1" && item["revision"] == 1
+									})
+								})
+						})
+					})
+			}),
+			"the owner must see the original item at revision {revision}: {owner_history}"
+		);
+	}
+
 	let completed_a = scenario.until(RunPhase::Completed).await;
 	assert!(completed_a.error.is_none(), "{:?}", completed_a.error);
+}
 
-	// Part B: Mid-item catalog revocation takes effect immediately on a running item.
+#[rstest::rstest]
+#[tokio::test]
+async fn mid_item_revocation_prevents_review_and_delivery(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
 	let mut revoked_doc = ocr_topology();
 	revoked_doc["participants"][2]["agent"] = json!("revoked-reviewer@1.0.0");
 	let mut plan_b = RouterPlan::new(
@@ -1485,51 +1619,105 @@ async fn current_auth_checks_gate_card_replay_and_mid_item_revocations(
 // 5. Recoverable retries preserve Reader work; 3-attempt limit fails item
 // ---------------------------------------------------------------------------
 
-#[rstest::rstest]
-#[tokio::test]
-async fn recoverable_retry_retains_reader_work_and_three_attempt_limit_fails_item(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
-) {
-	// Part A: Run-level recovery (503) on reviewer recovers without re-running reader.
+fn ocr_wave_plan(
+	goal: &str,
+	handoff: &str,
+	hold_prompt: &str,
+	finish_say: &str,
+	wave: &str,
+	items: Value,
+	collector_replies: Vec<Value>,
+) -> RouterPlan {
 	let doc = ocr_topology();
-	let mut plan_a = RouterPlan::new(
+	let mut plan = RouterPlan::new(
 		&["reader", "reviewer"],
 		&["feeder", "reader", "reviewer", "collector"],
 	);
-	plan_a.conductor = VecDeque::from([
-		call(
-			"goal_propose",
-			json!({"goal": "Recover transient reviewer error."}),
-		),
+	plan.conductor = VecDeque::from([
+		call("goal_propose", json!({"goal": goal})),
 		call("topology_apply", json!({"document": doc.to_string()})),
-		call("work_handoff", json!({"instruction": "Process retry-ok."})),
-		say("Recovered item collected."),
+		call("work_handoff", json!({"instruction": handoff})),
+		call(
+			"human_request",
+			json!({"kind": "QUESTION", "prompt": hold_prompt}),
+		),
+		say(finish_say),
 	]);
-	plan_a.members.insert(
+	plan.members.insert(
 		"feeder".into(),
 		VecDeque::from([
 			call(
 				"queue_enqueue",
 				json!({
 					"queue": PAGES_QUEUE,
-					"wave": "retry-wave-a",
+					"wave": wave,
 					"final": true,
-					"items": [{"item_id": "retry-ok", "instruction": "Read page and ask reviewer."}]
+					"items": items
 				}),
 			),
-			say("Feeder finished."),
+			say("Feeder received the wave result."),
 		]),
 	);
-	plan_a.members.insert(
-		"collector".into(),
-		VecDeque::from([call(
+	plan.members
+		.insert("collector".into(), VecDeque::from(collector_replies));
+	plan
+}
+
+async fn wait_collector_and_feeder(
+	scenario: &Scenario,
+	shared: &SharedPlan,
+	what: &str,
+	collector_needles: &[&str],
+) {
+	tick_until_pred(scenario, what, 250, || async {
+		let guard = shared.lock().unwrap();
+		let feeder_done = guard
+			.calls
+			.get(&("feeder".into(), None))
+			.copied()
+			.unwrap_or(0)
+			>= 2;
+		let collector_called = guard
+			.calls
+			.get(&("collector".into(), None))
+			.copied()
+			.unwrap_or(0)
+			>= 1;
+		let collector_saw_all = guard
+			.seen_prompts
+			.get(&("collector".into(), None))
+			.is_some_and(|prompts| {
+				let joined = prompts.join("\n");
+				collector_needles
+					.iter()
+					.all(|needle| joined.contains(needle))
+			});
+		feeder_done && collector_called && collector_saw_all
+	})
+	.await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn recoverable_run_retry_retains_reader_work_after_reviewer_503(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	// Part A: Run-level recovery (503 with Retry-After) on reviewer recovers without re-running reader.
+	let mut plan = ocr_wave_plan(
+		"Recover transient reviewer error.",
+		"Process retry-ok.",
+		"Hold Conductor until retry-ok settles.",
+		"Recovered item collected.",
+		"retry-wave-a",
+		json!([{"item_id": "retry-ok", "instruction": "Read page and ask reviewer."}]),
+		vec![call(
 			"work_return",
 			json!({"content": "Collected retry-ok."}),
-		)]),
+		)],
 	);
-	plan_a.item_seats.insert(
+	plan.item_seats.insert(
 		("retry-ok".into(), "reader".into()),
 		VecDeque::from([
 			call(
@@ -1542,42 +1730,53 @@ async fn recoverable_retry_retains_reader_work_and_three_attempt_limit_fails_ite
 			),
 		]),
 	);
-	plan_a.item_seats.insert(
+	plan.item_seats.insert(
 		("retry-ok".into(), "reviewer".into()),
 		VecDeque::from([
 			http_failure(503, Some(1)),
 			call("work_return", json!({"content": "Reviewed after 503."})),
 		]),
 	);
-	let shared_a = Arc::new(Mutex::new(plan_a));
-	let scenario_a = Scenario::open(&fixture, false, Vec::new()).await;
-	install_router(&scenario_a, shared_a.clone());
+	let shared = Arc::new(Mutex::new(plan));
+	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
+	install_router(&scenario, shared.clone());
 
-	let worker_a = harness(&scenario_a);
-	for _ in 0..250 {
-		let run = scenario_a
-			.runtime
-			.store
-			.run(&TEST_FIXTURE, scenario_a.run)
-			.await
-			.unwrap();
-		if run.phase() == RunPhase::Completed {
-			break;
-		}
-		tick(&worker_a).await;
-	}
-	assert_eq!(
-		scenario_a
-			.runtime
-			.store
-			.run(&TEST_FIXTURE, scenario_a.run)
-			.await
-			.unwrap()
-			.phase(),
-		RunPhase::Completed
+	let done = tick_until_card(&scenario, "retry-ok completed", 300, |c| {
+		let q = queue_summary(c, PAGES_QUEUE);
+		q["completed"] == 1 && q["running"] == 0
+	})
+	.await;
+	wait_collector_and_feeder(
+		&scenario,
+		&shared,
+		"collector collects retry-ok and feeder finishes",
+		&["Passed retry-ok after recovery."],
+	)
+	.await;
+	wait_and_answer_human(
+		&scenario,
+		"Hold Conductor until retry-ok settles.",
+		"Finish",
+	)
+	.await;
+	let completed = scenario.until(RunPhase::Completed).await;
+	assert!(completed.error.is_none(), "{:?}", completed.error);
+
+	let retry_ok_rec = item_record(&done, PAGES_QUEUE, "retry-ok");
+	assert_eq!(retry_ok_rec["attempts"], 1, "{retry_ok_rec}");
+	let retry_ok_ops: Vec<&str> = retry_ok_rec["history"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter_map(|e| e["operation"].as_str())
+		.collect();
+	assert!(
+		!retry_ok_ops.contains(&"retry_scheduled"),
+		"{retry_ok_ops:?}"
 	);
+	assert!(!retry_ok_ops.contains(&"retry"), "{retry_ok_ops:?}");
 	{
-		let guard = shared_a.lock().unwrap();
+		let guard = shared.lock().unwrap();
 		assert_eq!(
 			guard.calls[&("reader".into(), Some("retry-ok".into()))],
 			2,
@@ -1588,48 +1787,30 @@ async fn recoverable_retry_retains_reader_work_and_three_attempt_limit_fails_ite
 			2
 		);
 	}
+}
 
+#[rstest::rstest]
+#[tokio::test]
+async fn participant_retry_retains_reader_work_after_reviewer_failure(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
 	// Part B: Item-level Participant retry (`retry_participant_in_item`) retries only reviewer
 	// when reviewer's Run ends via FailureDelivery, retaining reader's completed transcription.
-	let mut plan_b = RouterPlan::new(
-		&["reader", "reviewer"],
-		&["feeder", "reader", "reviewer", "collector"],
-	);
-	plan_b.conductor = VecDeque::from([
-		call(
-			"goal_propose",
-			json!({"goal": "Retry only failed reviewer inside item."}),
-		),
-		call("topology_apply", json!({"document": doc.to_string()})),
-		call(
-			"work_handoff",
-			json!({"instruction": "Process retry-part."}),
-		),
-		say("Participant-retried item collected."),
-	]);
-	plan_b.members.insert(
-		"feeder".into(),
-		VecDeque::from([
-			call(
-				"queue_enqueue",
-				json!({
-					"queue": PAGES_QUEUE,
-					"wave": "retry-wave-part",
-					"final": true,
-					"items": [{"item_id": "retry-part", "instruction": "Read page and ask reviewer."}]
-				}),
-			),
-			say("Feeder finished."),
-		]),
-	);
-	plan_b.members.insert(
-		"collector".into(),
-		VecDeque::from([call(
+	let mut plan = ocr_wave_plan(
+		"Retry only failed reviewer inside item.",
+		"Process retry-part.",
+		"Hold Conductor until retry-part settles.",
+		"Participant-retried item collected.",
+		"retry-wave-part",
+		json!([{"item_id": "retry-part", "instruction": "Read page and ask reviewer."}]),
+		vec![call(
 			"work_return",
 			json!({"content": "Collected retry-part."}),
-		)]),
+		)],
 	);
-	plan_b.item_seats.insert(
+	plan.item_seats.insert(
 		("retry-part".into(), "reader".into()),
 		VecDeque::from([
 			call(
@@ -1642,7 +1823,7 @@ async fn recoverable_retry_retains_reader_work_and_three_attempt_limit_fails_ite
 			),
 		]),
 	);
-	plan_b.item_seats.insert(
+	plan.item_seats.insert(
 		("retry-part".into(), "reviewer".into()),
 		VecDeque::from([
 			http_failure(400, None),
@@ -1652,17 +1833,32 @@ async fn recoverable_retry_retains_reader_work_and_three_attempt_limit_fails_ite
 			),
 		]),
 	);
-	let shared_b = Arc::new(Mutex::new(plan_b));
-	let scenario_b = Scenario::open(&fixture, false, Vec::new()).await;
-	install_router(&scenario_b, shared_b.clone());
+	let shared = Arc::new(Mutex::new(plan));
+	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
+	install_router(&scenario, shared.clone());
 
-	let done_b = tick_until_card(&scenario_b, "retry-part completed", 300, |c| {
-		queue_summary(c, PAGES_QUEUE)["completed"] == 1
+	let done = tick_until_card(&scenario, "retry-part completed", 300, |c| {
+		let q = queue_summary(c, PAGES_QUEUE);
+		q["completed"] == 1 && q["running"] == 0
 	})
 	.await;
-	let completed_b = scenario_b.until(RunPhase::Completed).await;
-	assert!(completed_b.error.is_none(), "{:?}", completed_b.error);
-	let retry_part_rec = item_record(&done_b, PAGES_QUEUE, "retry-part");
+	wait_collector_and_feeder(
+		&scenario,
+		&shared,
+		"collector collects retry-part and feeder finishes",
+		&["Passed retry-part after participant retry."],
+	)
+	.await;
+	wait_and_answer_human(
+		&scenario,
+		"Hold Conductor until retry-part settles.",
+		"Finish",
+	)
+	.await;
+	let completed = scenario.until(RunPhase::Completed).await;
+	assert!(completed.error.is_none(), "{:?}", completed.error);
+
+	let retry_part_rec = item_record(&done, PAGES_QUEUE, "retry-part");
 	assert_eq!(retry_part_rec["attempts"], 2, "{retry_part_rec}");
 	let retry_ops: Vec<&str> = retry_part_rec["history"]
 		.as_array()
@@ -1673,7 +1869,7 @@ async fn recoverable_retry_retains_reader_work_and_three_attempt_limit_fails_ite
 	assert!(retry_ops.contains(&"retry_scheduled"), "{retry_ops:?}");
 	assert!(retry_ops.contains(&"retry"), "{retry_ops:?}");
 	{
-		let guard = shared_b.lock().unwrap();
+		let guard = shared.lock().unwrap();
 		assert_eq!(
 			guard.calls[&("reader".into(), Some("retry-part".into()))],
 			2,
@@ -1684,54 +1880,32 @@ async fn recoverable_retry_retains_reader_work_and_three_attempt_limit_fails_ite
 			2
 		);
 	}
+}
 
+#[rstest::rstest]
+#[tokio::test]
+async fn repeated_participant_failures_stop_at_three_attempts_without_blocking_sibling(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
 	// Part C: Repeated failures hit the 3-attempt ceiling while sibling completes.
-	let mut plan_c = RouterPlan::new(
-		&["reader", "reviewer"],
-		&["feeder", "reader", "reviewer", "collector"],
-	);
-	plan_c.conductor = VecDeque::from([
-		call(
-			"goal_propose",
-			json!({"goal": "Handle 3-attempt ceiling without blocking sibling."}),
-		),
-		call("topology_apply", json!({"document": doc.to_string()})),
-		call(
-			"work_handoff",
-			json!({"instruction": "Process good-page and bad-page."}),
-		),
-		call(
-			"human_request",
-			json!({"kind": "QUESTION", "prompt": "Hold Conductor until 3-attempt wave settles."}),
-		),
-		say("Completed good-page despite bad-page failure."),
-	]);
-	plan_c.members.insert(
-		"feeder".into(),
-		VecDeque::from([
-			call(
-				"queue_enqueue",
-				json!({
-					"queue": PAGES_QUEUE,
-					"wave": "retry-wave-c",
-					"final": true,
-					"items": [
-						{"item_id": "bad-page", "instruction": "Fail repeatedly."},
-						{"item_id": "good-page", "instruction": "Succeed normally."}
-					]
-				}),
-			),
-			say("Feeder received wave settlement."),
+	let mut plan = ocr_wave_plan(
+		"Handle 3-attempt ceiling without blocking sibling.",
+		"Process good-page and bad-page.",
+		"Hold Conductor until 3-attempt wave settles.",
+		"Completed good-page despite bad-page failure.",
+		"retry-wave-c",
+		json!([
+			{"item_id": "bad-page", "instruction": "Fail repeatedly."},
+			{"item_id": "good-page", "instruction": "Succeed normally."}
 		]),
+		vec![
+			call("work_return", json!({"content": "Collected good-page."})),
+			call("work_return", json!({"content": "Collected good-page."})),
+		],
 	);
-	plan_c.members.insert(
-		"collector".into(),
-		VecDeque::from([call(
-			"work_return",
-			json!({"content": "Collected good-page."}),
-		)]),
-	);
-	plan_c.item_seats.insert(
+	plan.item_seats.insert(
 		("good-page".into(), "reader".into()),
 		VecDeque::from([
 			call(
@@ -1741,12 +1915,12 @@ async fn recoverable_retry_retains_reader_work_and_three_attempt_limit_fails_ite
 			call("pass", json!({"content": "Good-page reviewed."})),
 		]),
 	);
-	plan_c.item_seats.insert(
+	plan.item_seats.insert(
 		("good-page".into(), "reviewer".into()),
 		VecDeque::from([call("work_return", json!({"content": "Good-page OK."}))]),
 	);
 	// Exactly 3 item attempts allowed; supply 4 failures to prove it stops at attempt 3.
-	plan_c.item_seats.insert(
+	plan.item_seats.insert(
 		("bad-page".into(), "reader".into()),
 		VecDeque::from([
 			http_failure(400, None),
@@ -1755,25 +1929,21 @@ async fn recoverable_retry_retains_reader_work_and_three_attempt_limit_fails_ite
 			http_failure(400, None),
 		]),
 	);
-	let shared_c = Arc::new(Mutex::new(plan_c));
-	let scenario_c = Scenario::open(&fixture, false, Vec::new()).await;
-	install_router(&scenario_c, shared_c.clone());
+	let shared = Arc::new(Mutex::new(plan));
+	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
+	install_router(&scenario, shared.clone());
 
-	let settled = tick_until_card(&scenario_c, "good completed and bad failed", 400, |c| {
+	let settled = tick_until_card(&scenario, "good completed and bad failed", 400, |c| {
 		let q = queue_summary(c, PAGES_QUEUE);
 		q["completed"] == 1 && q["failed"] == 1 && q["running"] == 0
 	})
 	.await;
-	tick_until_pred(&scenario_c, "collector collects good-page", 200, || async {
-		shared_c
-			.lock()
-			.unwrap()
-			.calls
-			.get(&("collector".into(), None))
-			.copied()
-			.unwrap_or(0)
-			>= 1
-	})
+	wait_collector_and_feeder(
+		&scenario,
+		&shared,
+		"collector collects good-page and notes bad-page",
+		&["Good-page reviewed.", "produced no result"],
+	)
 	.await;
 	let q_c = queue_summary(&settled, PAGES_QUEUE);
 	assert_eq!(q_c["total"], 2, "{q_c}");
@@ -1789,22 +1959,35 @@ async fn recoverable_retry_retains_reader_work_and_three_attempt_limit_fails_ite
 		.iter()
 		.filter_map(|e| e["operation"].as_str())
 		.collect();
-	assert!(bad_ops.contains(&"retry_scheduled"), "{bad_ops:?}");
-	assert!(bad_ops.contains(&"retry"), "{bad_ops:?}");
-	assert!(bad_ops.contains(&"fail"), "{bad_ops:?}");
+	for (operation, count) in [("retry_scheduled", 2), ("retry", 2), ("fail", 1)] {
+		assert_eq!(
+			bad_ops.iter().filter(|op| **op == operation).count(),
+			count,
+			"{bad_ops:?}"
+		);
+	}
+	let (_, attempts) = item_runs_and_tasks(&scenario, PAGES_QUEUE, "bad-page").await;
+	assert_eq!(attempts.len(), 3);
+	for run in attempts {
+		assert_eq!(
+			run.phase(),
+			RunPhase::Failed,
+			"the failed Run must finish its own failure delivery"
+		);
+	}
 	assert_eq!(
-		shared_c.lock().unwrap().calls[&("reader".into(), Some("bad-page".into()))],
+		shared.lock().unwrap().calls[&("reader".into(), Some("bad-page".into()))],
 		3,
 		"must execute exactly 3 attempts and never a 4th"
 	);
 	wait_and_answer_human(
-		&scenario_c,
+		&scenario,
 		"Hold Conductor until 3-attempt wave settles.",
 		"Finish",
 	)
 	.await;
-	let completed_c = scenario_c.until(RunPhase::Completed).await;
-	assert!(completed_c.error.is_none(), "{:?}", completed_c.error);
+	let completed = scenario.until(RunPhase::Completed).await;
+	assert!(completed.error.is_none(), "{:?}", completed.error);
 }
 
 // ---------------------------------------------------------------------------
@@ -1818,51 +2001,20 @@ async fn unrecoverable_participant_failure_isolates_item_cancels_siblings_inside
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let doc = ocr_topology();
-	let mut plan = RouterPlan::new(
-		&["reader", "reviewer"],
-		&["feeder", "reader", "reviewer", "collector"],
-	);
-	plan.conductor = VecDeque::from([
-		call(
-			"goal_propose",
-			json!({"goal": "Handle failed item without stalling ok-page."}),
-		),
-		call("topology_apply", json!({"document": doc.to_string()})),
-		call(
-			"work_handoff",
-			json!({"instruction": "Process fail-page and ok-page."}),
-		),
-		call(
-			"human_request",
-			json!({"kind": "QUESTION", "prompt": "Hold Conductor until failure wave settles."}),
-		),
-		say("Ok-page delivered; fail-page reported."),
-	]);
-	plan.members.insert(
-		"feeder".into(),
-		VecDeque::from([
-			call(
-				"queue_enqueue",
-				json!({
-					"queue": PAGES_QUEUE,
-					"wave": "failure-wave",
-					"final": true,
-					"items": [
-						{"item_id": "fail-page", "instruction": "Read corrupt scan."},
-						{"item_id": "ok-page", "instruction": "Read valid scan."}
-					]
-				}),
-			),
-			say("Feeder noted fail-page failure."),
+	let mut plan = ocr_wave_plan(
+		"Handle failed item without stalling ok-page.",
+		"Process fail-page and ok-page.",
+		"Hold Conductor until failure wave settles.",
+		"Ok-page delivered; fail-page reported.",
+		"failure-wave",
+		json!([
+			{"item_id": "fail-page", "instruction": "Read corrupt scan."},
+			{"item_id": "ok-page", "instruction": "Read valid scan."}
 		]),
-	);
-	plan.members.insert(
-		"collector".into(),
-		VecDeque::from([call(
-			"work_return",
-			json!({"content": "Collected ok-page."}),
-		)]),
+		vec![
+			call("work_return", json!({"content": "Collected ok-page."})),
+			call("work_return", json!({"content": "Collected ok-page."})),
+		],
 	);
 	plan.item_seats.insert(
 		("fail-page".into(), "reader".into()),
@@ -1910,16 +2062,12 @@ async fn unrecoverable_participant_failure_isolates_item_cancels_siblings_inside
 		},
 	)
 	.await;
-	tick_until_pred(&scenario, "collector collects ok-page", 200, || async {
-		shared
-			.lock()
-			.unwrap()
-			.calls
-			.get(&("collector".into(), None))
-			.copied()
-			.unwrap_or(0)
-			>= 1
-	})
+	wait_collector_and_feeder(
+		&scenario,
+		&shared,
+		"collector collects ok-page and notes fail-page",
+		&["Ok-page verified output.", "produced no result"],
+	)
 	.await;
 
 	let q = queue_summary(&settled, PAGES_QUEUE);
@@ -1980,12 +2128,11 @@ async fn unrecoverable_participant_failure_isolates_item_cancels_siblings_inside
 
 #[rstest::rstest]
 #[tokio::test]
-async fn delayed_reply_with_concurrency_one_and_single_pod_allows_unaffected_progress(
+async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	// Part A: Concurrency limit = 1 still allows internal reader -> reviewer ask!
 	let doc = ocr_topology();
 	let mut plan_a = RouterPlan::new(
 		&["reader", "reviewer"],
@@ -2002,6 +2149,10 @@ async fn delayed_reply_with_concurrency_one_and_single_pod_allows_unaffected_pro
 			json!({"kind": "QUESTION", "prompt": "Ready to hand off with limit 1?"}),
 		),
 		call("work_handoff", json!({"instruction": "Process c1 and c2."})),
+		call(
+			"human_request",
+			json!({"kind":"QUESTION","prompt":"Keep the Card open for c2."}),
+		),
 		say("Both concurrency-1 items finished."),
 	]);
 	plan_a.members.insert(
@@ -2100,6 +2251,21 @@ async fn delayed_reply_with_concurrency_one_and_single_pod_allows_unaffected_pro
 	})
 	.await;
 	assert_eq!(queue_summary(&done_a, PAGES_QUEUE)["running"], 0);
+	tick_until_pred(
+		&scenario_a,
+		"both pages reached the Collector",
+		200,
+		|| async {
+			shared_a
+				.lock()
+				.unwrap()
+				.calls
+				.get(&("collector".into(), None))
+				.copied() == Some(2)
+		},
+	)
+	.await;
+	wait_and_answer_human(&scenario_a, "Keep the Card open for c2.", "Finish").await;
 	let completed_a = scenario_a.until(RunPhase::Completed).await;
 	assert!(completed_a.error.is_none(), "{:?}", completed_a.error);
 	{
@@ -2111,9 +2277,18 @@ async fn delayed_reply_with_concurrency_one_and_single_pod_allows_unaffected_pro
 		let collector_text = guard_a.seen_prompts[&("collector".into(), None)].join("\n");
 		assert!(collector_text.contains("Reviewed c1.") && collector_text.contains("Reviewed c2."));
 	}
+}
 
-	// Part B: Delayed reply + single available Pod capacity check blocks pending dispatch,
-	// lets running unaffected sibling progress, and resumes dispatch once capacity clears.
+#[rstest::rstest]
+#[tokio::test]
+async fn delayed_reply_with_single_pod_allows_unaffected_progress(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let doc = ocr_topology();
+	// A delayed reply and a single available Pod block pending dispatch,
+	// while the running sibling can still finish.
 	let mut plan_b = RouterPlan::new(
 		&["reader", "reviewer"],
 		&["feeder", "reader", "reviewer", "collector"],
@@ -2384,13 +2559,9 @@ async fn delayed_reply_with_concurrency_one_and_single_pod_allows_unaffected_pro
 // 8. Cancellation stops item subtree, discards late replies, preserves siblings
 // ---------------------------------------------------------------------------
 
-#[rstest::rstest]
-#[tokio::test]
-async fn cancelling_item_or_participant_cancels_item_discards_late_reply_and_preserves_siblings(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
-) {
+async fn parked_queue_for_cancellation(
+	fixture: &common::ApplicationFixture,
+) -> (Scenario, SharedPlan, Value) {
 	let doc = consult_topology();
 	let mut plan = RouterPlan::new(&["reader"], &["feeder", "reader", "expert", "collector"]);
 	plan.conductor = VecDeque::from([
@@ -2451,7 +2622,7 @@ async fn cancelling_item_or_participant_cancels_item_discards_late_reply_and_pre
 	);
 
 	let shared = Arc::new(Mutex::new(plan));
-	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
+	let scenario = Scenario::open(fixture, false, Vec::new()).await;
 	install_router(&scenario, shared.clone());
 
 	let parked_card = tick_until_card(&scenario, "both items asked expert", 300, |c| {
@@ -2460,6 +2631,80 @@ async fn cancelling_item_or_participant_cancels_item_discards_late_reply_and_pre
 		ask_request_id(c_rec).is_some() && ask_request_id(k_rec).is_some()
 	})
 	.await;
+	(scenario, shared, parked_card)
+}
+
+#[rstest::rstest]
+#[case::team_stop(false)]
+#[case::conductor_cancel(true)]
+#[tokio::test]
+async fn stopping_a_queue_ends_item_tasks_and_participant_runs(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+	#[case] cancel_parent: bool,
+) {
+	let (scenario, shared, _) = parked_queue_for_cancellation(&fixture).await;
+	for item in ["cancel-page", "keep-page"] {
+		let (tasks, runs) = item_runs_and_tasks(&scenario, PAGES_QUEUE, item).await;
+		assert!(tasks.len() >= 2);
+		assert!(
+			runs.iter()
+				.any(|r| !r.phase().is_terminal() && r.control == RunControl::Active)
+		);
+	}
+	if cancel_parent {
+		let (status, body) = common::post(
+			&scenario.app,
+			&scenario.token,
+			&format!("/api/executions/{}/control", scenario.run),
+			json!({"action": "cancel"}),
+		)
+		.await;
+		assert_eq!(status, 200, "{body}");
+	} else {
+		shared.lock().unwrap().conductor.push_front(call(
+			"team_stop",
+			json!({"reason": "The requester stopped the team."}),
+		));
+		scenario.followup("Stop this team.").await;
+	}
+	let stopped = tick_until_card(&scenario, "both items cancelled", 150, |card| {
+		queue_summary(card, PAGES_QUEUE)["cancelled"] == 2
+	})
+	.await;
+	for id in ["cancel-page", "keep-page"] {
+		let row = item_record(&stopped, PAGES_QUEUE, id);
+		assert_eq!(row["status"], "cancelled");
+		let events = row["history"].as_array().unwrap();
+		assert_eq!(
+			events.iter().filter(|e| e["operation"] == "cancel").count(),
+			1
+		);
+		assert!(!events.iter().any(|e| e["operation"] == "deliver"));
+		let (tasks, runs) = item_runs_and_tasks(&scenario, PAGES_QUEUE, id).await;
+		let parent: Uuid = serde_json::from_value(row["child_task_id"].clone()).unwrap();
+		assert!(
+			tasks
+				.iter()
+				.any(|t| t.id == parent && t.status.is_terminal())
+		);
+		assert!(!runs.is_empty());
+		assert!(
+			runs.iter()
+				.all(|r| r.phase().is_terminal() || r.control == RunControl::Cancelled)
+		);
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn cancelling_item_or_participant_cancels_item_discards_late_reply_and_preserves_siblings(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (scenario, shared, parked_card) = parked_queue_for_cancellation(&fixture).await;
 	let cancel_req_id =
 		ask_request_id(item_record(&parked_card, PAGES_QUEUE, "cancel-page")).unwrap();
 	let keep_req_id = ask_request_id(item_record(&parked_card, PAGES_QUEUE, "keep-page")).unwrap();
@@ -2555,12 +2800,12 @@ async fn cancelling_item_or_participant_cancels_item_discards_late_reply_and_pre
 
 #[rstest::rstest]
 #[tokio::test]
-async fn same_name_waves_and_upstream_pass_entry_keep_distinct_wave_ids(
+async fn same_name_waves_keep_distinct_wave_ids(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	// Part A: Two waves with identical display name `daily-ocr` (`final: false` then `final: true`).
+	// Two waves with identical display name `daily-ocr` (`final: false` then `final: true`).
 	let doc = ocr_topology();
 	let mut plan_a = RouterPlan::new(
 		&["reader", "reviewer"],
@@ -2650,19 +2895,46 @@ async fn same_name_waves_and_upstream_pass_entry_keep_distinct_wave_ids(
 	assert_eq!(w1["wave_name"], "daily-ocr", "{w1}");
 	assert_eq!(w2["wave_name"], "daily-ocr", "{w2}");
 	wait_and_answer_human(&scenario_a, "Wait for both wave manifests.", "Done").await;
+	// The first manifest can wake the Feeder before the second item settles.
+	// Let it consume both inputs before the Conductor closes the Card.
+	tick_until_pred(
+		&scenario_a,
+		"Feeder resumed after both manifests",
+		100,
+		|| async {
+			shared_a
+				.lock()
+				.unwrap()
+				.calls
+				.get(&("feeder".into(), None))
+				.copied() == Some(4)
+		},
+	)
+	.await;
 	wait_and_answer_human(&scenario_a, "Wait for wave 2 before closing.", "Finish").await;
 	let completed_a = scenario_a.until(RunPhase::Completed).await;
 	assert!(completed_a.error.is_none(), "{:?}", completed_a.error);
 	{
 		let guard_a = shared_a.lock().unwrap();
 		let feeder_text = guard_a.seen_prompts[&("feeder".into(), None)].join("\n");
-		assert!(
-			feeder_text.contains(&w1_wave) && feeder_text.contains(&w2_wave),
-			"feeder must receive manifests for both unique wave IDs: {feeder_text}"
-		);
+		for wave in [&w1_wave, &w2_wave] {
+			assert!(
+				feeder_text.contains(&format!(r#"{wave}\" settled"#)),
+				"Feeder did not receive the manifest for {wave}"
+			);
+		}
 	}
+}
 
-	// Part B: Direct upstream `pass` into queue runs the same internal ask/pass flow.
+#[rstest::rstest]
+#[tokio::test]
+async fn direct_upstream_pass_enters_queue_and_reaches_collector(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let doc = ocr_topology();
+	// Direct upstream `pass` into queue runs the same internal ask/pass flow.
 	let mut plan_b = RouterPlan::new(
 		&["reader", "reviewer"],
 		&["feeder", "reader", "reviewer", "collector"],
@@ -2729,5 +3001,106 @@ async fn same_name_waves_and_upstream_pass_entry_keep_distinct_wave_ids(
 	let completed_b = scenario_b.until(RunPhase::Completed).await;
 	assert!(completed_b.error.is_none(), "{:?}", completed_b.error);
 	let guard_b = shared_b.lock().unwrap();
+	assert!(
+		guard_b
+			.conductor_prompts
+			.iter()
+			.all(|prompt| !prompt.contains(r#"Work Queue \"pages\" wave"#)),
+		"a direct Pass must not deliver a manifest to the Conductor",
+	);
+	let reader = (
+		"reader".into(),
+		Some(pass_item["item_id"].as_str().unwrap().to_owned()),
+	);
+	assert!(guard_b.seen_prompts[&reader][0].contains("Omit the loop argument"));
 	assert!(guard_b.seen_prompts[&("collector".into(), None)][0].contains("Direct pass reviewed."));
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn host_return_resumes_a_saved_ask_once_after_worker_replacement(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut plan = ocr_wave_plan(
+		"Verify one transcription.",
+		"Review page h1.",
+		"Wait for the reviewed transcription.",
+		"Review received.",
+		"host-return",
+		json!([{"item_id": "h1", "instruction": "Check line seven."}]),
+		vec![call("work_return", json!({"content": "Collected h1."}))],
+	);
+	plan.item_seats.insert(
+		("h1".into(), "reader".into()),
+		VecDeque::from([
+			call(
+				"ask",
+				json!({"thread":"review", "to":"reviewer", "content":"Check line seven."}),
+			),
+			call("pass", json!({"content":"Verified line seven."})),
+		]),
+	);
+	plan.item_seats.insert(
+		("h1".into(), "reviewer".into()),
+		VecDeque::from([say("Line seven matches the image.")]),
+	);
+	let shared = Arc::new(Mutex::new(plan));
+	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
+	install_router(&scenario, shared.clone());
+
+	// Stop the first worker after the Ask commits. Each tick_until_card
+	// invocation constructs a new Harness against the same database.
+	let parked = tick_until_card(&scenario, "saved Ask", 150, |card| {
+		ask_request_id(item_record(card, PAGES_QUEUE, "h1")).is_some()
+	})
+	.await;
+	let request = ask_request_id(item_record(&parked, PAGES_QUEUE, "h1")).unwrap();
+	Box::pin(work_queue_evaluation_pass(&scenario.runtime, Utc::now()))
+		.await
+		.unwrap();
+	tick_until_card(&scenario, "host return and delivery", 180, |card| {
+		queue_summary(card, PAGES_QUEUE)["completed"] == 1
+	})
+	.await;
+	Box::pin(work_queue_evaluation_pass(&scenario.runtime, Utc::now()))
+		.await
+		.unwrap();
+	wait_collector_and_feeder(
+		&scenario,
+		&shared,
+		"verified transcription",
+		&["Verified line seven."],
+	)
+	.await;
+	let card = scenario.card().await;
+	let history = item_record(&card, PAGES_QUEUE, "h1")["history"]
+		.as_array()
+		.unwrap();
+	for operation in ["ask", "host_return", "pass", "deliver"] {
+		assert_eq!(
+			history
+				.iter()
+				.filter(|event| event["operation"] == operation)
+				.count(),
+			1,
+			"{operation} in {history:?}"
+		);
+	}
+	let reply = history
+		.iter()
+		.find(|event| event["operation"] == "host_return")
+		.unwrap();
+	assert_eq!(reply["request_id"], request, "{reply}");
+	{
+		let guard = shared.lock().unwrap();
+		assert_eq!(guard.calls[&("reviewer".into(), Some("h1".into()))], 1);
+		let reader = &guard.seen_prompts[&("reader".into(), Some("h1".into()))];
+		assert_eq!(reader.len(), 2);
+		assert!(reader[1].contains("Line seven matches the image."));
+	}
+	wait_and_answer_human(&scenario, "Wait for the reviewed transcription.", "Finish").await;
+	let completed = scenario.until(RunPhase::Completed).await;
+	assert!(completed.error.is_none(), "{:?}", completed.error);
 }

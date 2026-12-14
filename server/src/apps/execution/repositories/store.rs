@@ -1998,12 +1998,40 @@ impl Store {
 		let task = self
 			.transition_item_task_in(tx, id, revision, owner, next)
 			.await?;
-		if next == TaskStatus::Cancelled
-			&& super::work_queue_signals::queue_item_root(tx, id)
+		self.propagate_item_terminal(tx, &task).await?;
+		Ok(task)
+	}
+
+	// Worker cleanup and remote reconciliation can write a terminal status
+	// without publishing a Completion. Record that transition in the same
+	// transaction so the evaluator can recover the affected Participant.
+	async fn propagate_item_terminal(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+		task: &Task,
+	) -> Result<()> {
+		use crate::authorization::execution::conductor::work_queues;
+		if !matches!(task.status, TaskStatus::Cancelled | TaskStatus::Failed)
+			|| super::work_queue_signals::queue_item_root(tx, task.id)
 				.await?
-				.is_some()
+				.is_none()
 		{
-			crate::authorization::execution::conductor::work_queues::on_task_cancelled_in_tx(
+			return Ok(());
+		}
+		if task.status == TaskStatus::Failed {
+			// FailureDelivery has no model answer. Only the failure classification
+			// is used here, never publish an answer or copy private Run diagnostics.
+			let mut failure = aidash_domain::deliverable::Completion::new(
+				task.id,
+				"failure-delivery",
+				String::new(),
+				None,
+			);
+			failure.harness_failure =
+				Some("Participant Run failed before publishing a result.".into());
+			work_queues::settle_in_tx(self, tx, task, Some(&failure)).await?;
+		} else {
+			work_queues::on_task_cancelled_in_tx(
 				self,
 				tx,
 				task.thread_id,
@@ -2012,7 +2040,7 @@ impl Store {
 			)
 			.await?;
 		}
-		Ok(task)
+		Ok(())
 	}
 
 	/// The queue controller already owns the Card state when it transitions
@@ -3833,9 +3861,12 @@ impl Store {
 		.await? }
 		.ok_or_else(|| Error::Conflict("worker lease lost".into()))?;
 		let mut saved = saved;
-		// A Run that ended, or that resumes thinking past a failed call to wait for a
-		// connection, never comes back to its started calls (#1195).
-		let moved_on = kind == "execution.failure_deferred_for_connection";
+		// A new input can discard a response while its tool waits for capacity.
+		// Thinking uses a fresh response epoch, so those calls cannot resume
+		// under the old keys, just as after connection recovery (#1195).
+		let moved_on = kind == "execution.failure_deferred_for_connection"
+			|| (kind == "execution.message_received"
+				&& matches!(&saved.state, RunState::Thinking(_)));
 		if (saved.phase().is_terminal() || moved_on)
 			&& let Some(error) =
 				InvocationRecord::close_unrecorded(tx.as_mut(), saved.id, moved_on).await?
@@ -4084,6 +4115,7 @@ impl Store {
 				};
 				self.event(&mut tx, Some(run.thread_id), "task.updated", json!(task))
 					.await?;
+				self.propagate_item_terminal(&mut tx, &task).await?;
 			}
 			phase
 		} else {
@@ -5456,6 +5488,7 @@ impl Store {
 		super::task_pods::stint::park_pending(tx, &updated).await?;
 		self.event(tx, Some(updated.thread_id), "task.updated", json!(updated))
 			.await?;
+		self.propagate_item_terminal(tx, &updated).await?;
 		Ok(updated)
 	}
 	pub(crate) async fn run_message_delivery_in(
