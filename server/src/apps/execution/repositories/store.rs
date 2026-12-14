@@ -3861,9 +3861,12 @@ impl Store {
 		.await? }
 		.ok_or_else(|| Error::Conflict("worker lease lost".into()))?;
 		let mut saved = saved;
-		// A Run that ended, or that resumes thinking past a failed call to wait for a
-		// connection, never comes back to its started calls (#1195).
-		let moved_on = kind == "execution.failure_deferred_for_connection";
+		// A new input can discard a response while its tool waits for capacity.
+		// Thinking uses a fresh response epoch, so those calls cannot resume
+		// under the old keys, just as after connection recovery (#1195).
+		let moved_on = kind == "execution.failure_deferred_for_connection"
+			|| (kind == "execution.message_received"
+				&& matches!(&saved.state, RunState::Thinking(_)));
 		if (saved.phase().is_terminal() || moved_on)
 			&& let Some(error) =
 				InvocationRecord::close_unrecorded(tx.as_mut(), saved.id, moved_on).await?

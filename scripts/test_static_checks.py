@@ -239,6 +239,17 @@ class FileRuleTests(unittest.TestCase):
         self.assertEqual(static_checks.check_markers(tree.root), [])
 
 
+class ProvenanceTests(unittest.TestCase):
+    def test_provenance_must_not_load_executable_runs(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(static_checks.PROVENANCE, "models::Run::read_in(\n    tx, id, Some(thread))")
+        [error] = static_checks.check_provenance_projection(tree.root)
+        self.assertIn("metadata", error)
+        tree.write(static_checks.PROVENANCE, "source_run_metadata(access, id, thread).await")
+        self.assertEqual(static_checks.check_provenance_projection(tree.root), [])
+
+
 class FlattenedErrorTests(unittest.TestCase):
     def tree(self):
         tree = Tree()

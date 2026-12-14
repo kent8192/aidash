@@ -5,7 +5,7 @@ use crate::{
 	Error as NativeError, Result as NativeResult,
 	apps::{
 		execution::{
-			repositories::scope_egress::ScratchAuthority,
+			repositories::{scope_egress::ScratchAuthority, task_pods::PlacementWait},
 			services::execution_pod_command::pod_settings,
 		},
 		workspaces::repositories::scratch,
@@ -53,6 +53,33 @@ fn policy(store: &Store) -> NativeResult<ScratchOperatorPolicy> {
 					.into(),
 			)
 		})
+}
+
+/// A prepared command has a placement but may still need its first ensure.
+pub(crate) async fn has_prepared_command(
+	executor: impl crate::database::native::Executor,
+	task: Uuid,
+) -> NativeResult<bool> {
+	let sql = Query::select()
+		.column("id")
+		.from("core_operations")
+		.and_where(
+			Expr::col("run_id").in_subquery(
+				Query::select()
+					.column("id")
+					.from("task_executions")
+					.and_where(Expr::col("task_id").eq(Expr::value(task)))
+					.to_owned(),
+			),
+		)
+		.and_where(Expr::col("state").eq("prepared"))
+		.and_where(Expr::cust(POD_ROWS))
+		.limit(1)
+		.to_string(PostgresQueryBuilder);
+	Ok(crate::database::native::query_scalar::<Uuid>(&sql)
+		.scalar_optional(executor)
+		.await?
+		.is_some())
 }
 
 /// Whether the Read Recheck has marked this Run revoked (ADR 0136). A marked
@@ -117,7 +144,7 @@ async fn context(
 		// the cluster cannot provision one (#1384 decision 12).
 		use crate::apps::execution::{
 			models::task_pods::TaskPod,
-			repositories::task_pods::{cluster as storage, place},
+			repositories::task_pods::{cluster as storage, try_place},
 		};
 		use reinhardt::db::orm::Model as _;
 		let has_pod = !TaskPod::objects()
@@ -133,76 +160,83 @@ async fn context(
 				settings.task_capacity.unwrap_or_default().storage_bytes,
 			);
 		}
-		if cluster.is_some() {
-			None
+		if let Some(reason) = cluster {
+			Err(PlacementWait::Cluster(reason))
 		} else {
-			place(store, &mut placement_tx, tenant, space.id, task, &settings).await?
+			try_place(store, &mut placement_tx, tenant, space.id, task, &settings).await?
 		}
 	} else {
-		Some(
-			crate::apps::execution::repositories::task_pods::existing(
-				&mut *placement_tx,
-				space.id,
-				task,
-			)
-			.await?,
+		Ok(crate::apps::execution::repositories::task_pods::existing(
+			&mut *placement_tx,
+			space.id,
+			task,
 		)
+		.await?)
 	};
 	let mut live_blocked = std::collections::HashSet::new();
-	if binding.is_none() && allocate {
+	if matches!(
+		binding,
+		Err(PlacementWait::Budget | PlacementWait::Cluster(_))
+	) {
 		use crate::apps::execution::repositories::task_pods::{
-			cluster as storage, place, wait_release,
+			cluster as storage, try_place, wait_release,
 		};
+		let cluster_wide = matches!(binding, Err(PlacementWait::Cluster(_)));
 		placement_tx.rollback().await?;
 		let release = wait_release::release_for_capacity(
 			store,
 			tenant,
 			space.id,
 			task,
-			cluster.is_some(),
+			cluster_wide,
 			Some(&settings),
 		)
 		.await?;
 		live_blocked = release.live_blocked;
-		if release.released_any && cluster.is_some() {
+		if release.released_any && cluster_wide {
 			let free = storage::largest_free_bytes(store).await;
-			cluster = storage::refusal(
+			binding = Err(storage::refusal(
 				free,
 				settings.task_capacity.unwrap_or_default().storage_bytes,
-			);
+			)
+			.map_or(PlacementWait::Budget, PlacementWait::Cluster));
 		}
 		placement_tx = store
 			.control_pool
 			.begin(&TenancyScope::tenant(tenant)?)
 			.await?;
-		if release.released_any && cluster.is_none() {
-			binding = place(store, &mut placement_tx, tenant, space.id, task, &settings).await?;
+		if release.released_any && matches!(binding, Err(PlacementWait::Budget)) {
+			binding =
+				try_place(store, &mut placement_tx, tenant, space.id, task, &settings).await?;
 		}
 	}
-	let Some(binding) = binding else {
-		let cluster_wide = cluster.is_some();
-		let error = capacity_wait_with_live(
-			&mut placement_tx,
-			tenant,
-			space.id,
-			task,
-			&settings,
-			policy,
-			cluster,
-			&live_blocked,
-		)
-		.await?;
-		placement_tx.commit().await?;
-		crate::apps::execution::repositories::task_pods::wait_release::notify_unresolvable(
-			store,
-			tenant,
-			space.id,
-			task,
-			&live_blocked,
-			cluster_wide,
-		)
-		.await?;
-		return Err(error);
+	let binding = match binding {
+		Ok(placed) => placed,
+		Err(wait) => {
+			let cluster_wide = matches!(wait, PlacementWait::Cluster(_));
+			let error = capacity_wait_with_live(
+				&mut placement_tx,
+				tenant,
+				space.id,
+				task,
+				&settings,
+				policy,
+				wait,
+				&live_blocked,
+			)
+			.await?;
+			placement_tx.commit().await?;
+			crate::apps::execution::repositories::task_pods::wait_release::notify_unresolvable(
+				store,
+				tenant,
+				space.id,
+				task,
+				&live_blocked,
+				cluster_wide,
+			)
+			.await?;
+			return Err(error);
+		}
 	};
 	// The requested capacity is used only to select a new placement. Compare
 	// the placed settings on both dispatch and settlement.
@@ -735,7 +769,7 @@ pub(crate) async fn capacity_wait(
 		task,
 		settings,
 		policy,
-		cluster,
+		cluster.map_or(PlacementWait::Budget, PlacementWait::Cluster),
 		&std::collections::HashSet::new(),
 	)
 	.await
@@ -749,14 +783,14 @@ pub(crate) async fn capacity_wait_with_live(
 	task: Uuid,
 	settings: &aidash_application::ports::capabilities::execution_pod::ExecutionPodSettings,
 	policy: &ScratchOperatorPolicy,
-	cluster: Option<String>,
+	wait: PlacementWait,
 	live_blocked: &std::collections::HashSet<Uuid>,
 ) -> NativeResult<NativeError> {
 	use crate::apps::execution::repositories::task_pods::waits::{self, WaitKind};
-	let kind = if cluster.is_some() {
-		WaitKind::Cluster
-	} else {
-		WaitKind::Budget
+	let (kind, cluster) = match wait {
+		PlacementWait::Budget => (WaitKind::Budget, None),
+		PlacementWait::Cluster(reason) => (WaitKind::Cluster, Some(reason)),
+		PlacementWait::Checkpoint => (WaitKind::Checkpoint, None),
 	};
 	let wait = waits::record_with_live(
 		tx,
@@ -810,6 +844,31 @@ pub(crate) async fn capacity_wait_with_live(
 			waited_seconds: waited.as_secs(),
 		},
 	))
+}
+
+#[cfg(test)]
+pub(crate) async fn test_placement(
+	store: &Store,
+	space: Uuid,
+	run: Uuid,
+	task: Uuid,
+) -> NativeResult<()> {
+	let mut tx = store.pool.begin(&TenancyScope::tenant("acme")?).await?;
+	let space = scratch::hold_for_use(&mut *tx, "acme", space)
+		.await?
+		.unwrap();
+	context(
+		store,
+		&ScratchOperatorPolicy::default(),
+		&space,
+		"acme",
+		run,
+		task,
+		true,
+	)
+	.await?;
+	tx.commit().await?;
+	Ok(())
 }
 
 #[cfg(test)]

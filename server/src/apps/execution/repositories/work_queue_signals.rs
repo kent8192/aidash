@@ -254,8 +254,8 @@ fn in_trees(
 ///   among those recorded since `since` minus ten seconds and those whose
 ///   `Retry-After` has not ended.
 /// - `capacity_waiting` is true while any item Task has a row in
-///   `execution_task_capacity_waits` for a capacity reason. A return or
-///   placement backoff holds no new queue work (#1503 decisions 11 and 12).
+///   `execution_task_capacity_waits` for a capacity reason. A return, placement backoff or
+///   checkpoint retry holds no new queue work (#1503 decisions 11 and 12).
 /// - `scheduling_delayed` is true for an item Run in `READY`, `THINKING` or
 ///   `TOOL_CALL`, not paused, no live lease, last written over 10 s ago, and
 ///   without a recovery retry still ahead. Waiting Runs are not counted: their
@@ -330,7 +330,7 @@ pub(crate) async fn queue_signals(
 				.add(Expr::col(("t", "tenant")).equals(("a", "tenant"))),
 		)
 		.and_where(Expr::col(("a", "tenant")).eq(Expr::value(tenant.to_owned())))
-		.and_where(Expr::col(("a", "kind")).is_not_in(["returned", "backoff"]))
+		.and_where(Expr::col(("a", "kind")).is_not_in(super::task_pods::waits::NON_PRESSURE_WAITS))
 		.and_where(
 			Expr::col(("t", "work_queue_item_task_id"))
 				.is_in(item_task_ids.iter().copied().map(Expr::value)),
