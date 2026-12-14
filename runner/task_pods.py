@@ -365,7 +365,16 @@ class TaskPods:
     # Kubernetes -------------------------------------------------------------
 
     def _get(self, kind, name):
-        result = self.runner.kube(['get', kind, name, '-o', 'json', '--ignore-not-found'])
+        """The object, or None only when the API answers 404 Not Found.
+
+        `--ignore-not-found` turns exactly a 404 into an empty answer; any
+        other failure exits non-zero and raises, so a transient API error is
+        never read as an absent object.
+        """
+        result = self.runner.kube(['get', kind, name, '-o', 'json', '--ignore-not-found'], check=True)
+        if result.returncode:
+            raise RuntimeError(f'reading {kind}/{name} failed: '
+                               + bytes(result.stderr or b'').decode(errors='replace')[-2000:])
         return json.loads(result.stdout) if result.stdout.strip() else None
 
     def _list(self, kind, selector):
@@ -918,10 +927,15 @@ class TaskPods:
             if path == '/v2/files/clear-status':
                 if ticket is None:
                     raise ValueError('Thread wipe ticket required')
+                # A fact, not a decision: a missing claim says nothing about
+                # stored copies (a Stowed Layer has no claim, but restoring its
+                # copy brings the Thread's files back), so only this ticket's
+                # receipt on a present claim is a wipe.
                 claim = self._get('pvc', claim_name)
-                # Without the volume no file of the Thread is left.
-                return claim is None or ((claim.get('metadata') or {}).get('annotations') or {}).get(
-                    THREAD_WIPE + thread) == ticket
+                if claim is None:
+                    return {'wiped': False, 'volume': 'absent'}
+                receipt = ((claim.get('metadata') or {}).get('annotations') or {}).get(THREAD_WIPE + thread)
+                return {'wiped': receipt == ticket, 'volume': 'present'}
             # A generation that ended in this Runner life never reaches a Pod
             # again, even one the watch cache has not dropped yet.
             ended_here = (pod_id, number) in self.watch.ended

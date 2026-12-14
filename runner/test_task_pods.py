@@ -613,19 +613,76 @@ class TaskPodTests(TestCase):
         def send(route, dispatch):
             return manager.request(row['task_id'], '/v2/files/' + route, request, dispatch)
 
-        self.assertFalse(send('clear-status', None))
+        self.assertEqual(send('clear-status', None), {'wiped': False, 'volume': 'present'})
         with patch.object(manager, 'controller', return_value=object()):
             self.assertEqual(send('clear-thread', lambda *_: {'cleared': True}), {'cleared': True})
         # The receipt is a claim annotation: it outlives the Pod generation and the Runner object.
         request['placement'] = dict(row, pod_generation=2, task_generation=2)
         manager = TaskPods(cluster)
-        self.assertTrue(send('clear-status', None))
+        self.assertEqual(send('clear-status', None), {'wiped': True, 'volume': 'present'})
         request['wipe_ticket'] = '124'
-        self.assertFalse(send('clear-status', None))
-        # Without the volume no file of the Thread is left.
-        cluster.claims.clear()
-        self.assertTrue(send('clear-status', None))
+        self.assertEqual(send('clear-status', None), {'wiped': False, 'volume': 'present'})
         self.assertEqual(cluster.files(), [])
+
+    def wipe_status(self, cluster, row, ticket='123', thread=None):
+        request = dict(placement=row, thread_id=thread or str(uuid4()), wipe_ticket=ticket,
+                       lease_expires_at=int(time.time()) + 25)
+        return TaskPods(cluster).request(row['task_id'], '/v2/files/clear-status', request, None)
+
+    def test_thread_wipe_status_is_wiped_only_for_this_tickets_receipt(self):
+        from task_pods import THREAD_WIPE
+
+        cluster = FakeKube(self.root)
+        row = binding()
+        thread = str(uuid4())
+        claim = cluster.claim(row)
+        claim['metadata']['annotations'] = {THREAD_WIPE + thread: '123'}
+        self.assertEqual(self.wipe_status(cluster, row, '123', thread), {'wiped': True, 'volume': 'present'})
+
+    def test_thread_wipe_status_is_not_wiped_without_or_with_another_receipt(self):
+        from task_pods import THREAD_WIPE
+
+        cluster = FakeKube(self.root)
+        row = binding()
+        thread = str(uuid4())
+        claim = cluster.claim(row)
+        self.assertEqual(self.wipe_status(cluster, row, '123', thread), {'wiped': False, 'volume': 'present'})
+        claim['metadata']['annotations'] = {THREAD_WIPE + thread: '122', THREAD_WIPE + str(uuid4()): '123'}
+        self.assertEqual(self.wipe_status(cluster, row, '123', thread), {'wiped': False, 'volume': 'present'})
+
+    def test_thread_wipe_status_of_an_absent_claim_is_never_wiped(self):
+        # A Stowed Layer has no claim, but its stored copy still holds the
+        # Thread's files: an absent claim is reported, never read as a wipe.
+        cluster = FakeKube(self.root)
+        row = binding()
+        self.assertEqual(self.wipe_status(cluster, row), {'wiped': False, 'volume': 'absent'})
+
+    def test_thread_wipe_status_raises_on_an_api_error_instead_of_reading_absent(self):
+        cluster = FakeKube(self.root)
+        row = binding()
+        cluster.claim(row)
+        real = cluster.kube
+        failure = SimpleNamespace(returncode=1, stdout=b'',
+                                  stderr=b'Error from server (InternalError): etcdserver: request timed out')
+
+        def failing(arguments, *args, check=True, **kwargs):
+            if arguments[:2] == ['get', 'pvc']:
+                if check:
+                    raise RuntimeError(failure.stderr.decode())
+                return failure
+            return real(arguments, *args, check=check, **kwargs)
+
+        with patch.object(cluster, 'kube', failing):
+            with self.assertRaisesRegex(RuntimeError, 'InternalError'):
+                self.wipe_status(cluster, row)
+
+        # A runner whose wrapper does not raise still never turns the failure into "absent".
+        def ignoring(arguments, *args, check=True, **kwargs):
+            return failure if arguments[:2] == ['get', 'pvc'] else real(arguments, *args, check=check, **kwargs)
+
+        with patch.object(cluster, 'kube', ignoring):
+            with self.assertRaisesRegex(RuntimeError, 'reading pvc/task-layer-'):
+                self.wipe_status(cluster, row)
 
     def test_checkpoint_before_the_first_ensure_streams_only_a_layer_that_exists(self):
         from execution_pod import ExecutionPodError
