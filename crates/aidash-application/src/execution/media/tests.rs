@@ -54,6 +54,7 @@ fn model() -> ModelConfig {
 		stream_stall_timeout_secs: None,
 		reasoning_effort: None,
 		context_window: 128000,
+		compaction_threshold: None,
 		provider_max_output_tokens: 8192,
 		modalities: vec!["text".into(), "image".into(), "audio".into()],
 		media_routes: vec![routes(vec!["image/png".into(), "mp3".into()])],

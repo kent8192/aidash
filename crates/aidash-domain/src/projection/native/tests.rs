@@ -1502,6 +1502,154 @@ fn changed_page_counts_record_a_new_step_state() {
 }
 
 #[test]
+fn grouped_step_states_and_evidence_render_as_one_range_while_preserving_identity() {
+	// Arrange: two historical steps with grouped markers, a latest step state
+	// and ungrouped evidence, plus a rendered turn after them.
+	let mut run = context(vec![]);
+	let mut pinned_one = json!({
+		"agent_state": {"phase": "first"},
+		"thread": thread(&["a", "b"]),
+	});
+	record_step_state(&mut run, &pinned_one);
+	record_evidence(&mut run, &mut pinned_one, usize::MAX);
+	let mut pinned_two = json!({
+		"agent_state": {"phase": "second"},
+		"thread": thread(&["a", "b", "c"]),
+	});
+	record_step_state(&mut run, &pinned_two);
+	record_evidence(&mut run, &mut pinned_two, usize::MAX);
+	let mut pinned_latest = json!({
+		"agent_state": {"phase": "latest"},
+		"thread": thread(&["a", "b", "c", "d"]),
+	});
+	record_step_state(&mut run, &pinned_latest);
+	record_evidence(&mut run, &mut pinned_latest, usize::MAX);
+	run.push(assistant(1, "Working.", &["x"]));
+	run.push(tool("x"));
+
+	// Mark entries 0..=3 (seq 1..=4) as grouped while preserving seq and digests.
+	let original_digests: Vec<Vec<String>> = run
+		.history
+		.iter()
+		.filter_map(|entry| match &entry.event {
+			ContextEvent::Evidence { items } => {
+				Some(items.iter().map(|item| item.digest.clone()).collect())
+			}
+			_ => None,
+		})
+		.collect();
+	for entry in &mut run.history[..4] {
+		let seq = entry.seq;
+		match &mut entry.event {
+			ContextEvent::StepState { state, harness } => {
+				*state = crate::context::offload::grouped_marker(seq);
+				if let Some(harness) = harness {
+					*harness = crate::context::offload::grouped_marker(seq);
+				}
+			}
+			ContextEvent::Evidence { items } => {
+				for item in items {
+					item.content = crate::context::offload::grouped_marker(seq);
+				}
+			}
+			_ => {}
+		}
+	}
+
+	// Act
+	let native = native_context(&run, &pinned_latest);
+
+	// Assert: the four grouped entries collapsed into one range message, while
+	// the latest state, ungrouped evidence, and Model Turn remain intact.
+	check_model_turns(&native.history).unwrap();
+	assert_eq!(
+		shape(&native.history),
+		[
+			"data:Step",
+			"state",
+			"data:Evidence",
+			"assistant[x]:Working.",
+			"tool:x"
+		]
+	);
+	let NativeMessage::Data { envelope } = &native.history[0] else {
+		panic!("expected grouped range message");
+	};
+	assert_eq!(envelope.trust, Trust::Data);
+	assert_eq!(
+		envelope.content["contract"],
+		crate::context::offload::RANGE_MARKER_CONTRACT
+	);
+	assert_eq!(
+		envelope.content["journal"],
+		json!({"from_seq": 1, "through_seq": 4})
+	);
+	assert_eq!(
+		last_state(&native),
+		json!({"agent_state": {"phase": "latest"}, "thread_pages": {"tasks": {"total": 4}}})
+	);
+
+	// Evidence digests, delivered evidence, and unchanged state detection remain intact.
+	let after_digests: Vec<Vec<String>> = run
+		.history
+		.iter()
+		.filter_map(|entry| match &entry.event {
+			ContextEvent::Evidence { items } => {
+				Some(items.iter().map(|item| item.digest.clone()).collect())
+			}
+			_ => None,
+		})
+		.collect();
+	assert_eq!(after_digests, original_digests);
+	assert_eq!(record_evidence(&mut run, &mut pinned_latest, usize::MAX), 0);
+	assert_eq!(evidence(&run).len(), 3);
+	assert!(!record_step_state(&mut run, &pinned_latest));
+	let delivered = delivered_evidence(&run, &pinned_latest, "thread").unwrap();
+	assert_eq!(
+		delivered["tasks"],
+		json!([null, null, null, {"title": "d"}])
+	);
+}
+
+#[test]
+fn summary_continuation_prefix_matches_grouped_history() {
+	let mut run = context(vec![]);
+	for phase in ["first", "second"] {
+		let mut pinned = json!({"agent_state": {"phase": phase}});
+		record_step_state(&mut run, &pinned);
+		record_evidence(&mut run, &mut pinned, usize::MAX);
+	}
+	for entry in &mut run.history {
+		let seq = entry.seq;
+		if let ContextEvent::StepState { state, harness } = &mut entry.event {
+			*state = crate::context::offload::grouped_marker(seq);
+			if let Some(harness) = harness {
+				*harness = crate::context::offload::grouped_marker(seq);
+			}
+		}
+	}
+	run.push(assistant(1, "", &["a"]));
+	run.push(tool("a"));
+	run.push(assistant(2, "", &["b"]));
+	run.push(tool("b"));
+	let through_seq = run.history[3].seq;
+	let pinned = json!({"task": {"id": "t"}});
+	let main = native_context(&run, &pinned).chat_messages(std::iter::empty(), false);
+	let continuation = summary_continuation(
+		&run,
+		&pinned,
+		through_seq,
+		json!({"call_ids": ["a"]}),
+		"Summarize",
+	)
+	.chat_messages(std::iter::empty(), false);
+	assert_eq!(
+		&continuation[..continuation.len() - 1],
+		&main[..continuation.len() - 1]
+	);
+}
+
+#[test]
 fn refreshed_message_summary_follows_complete_turns_outside_the_breakpoint_in_both_formats() {
 	let mut run = context(vec![assistant(1, "", &["a"]), tool("a")]);
 	run.native_revision = crate::projection::ProjectionVersion::NativeV4;

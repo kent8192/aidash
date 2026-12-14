@@ -472,6 +472,7 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 		// also reports invariant and allowance violations, which never retry.
 		NativeError::RemoteSemantic(reason) => ExecutionFailure::Semantic(*reason),
 		NativeError::Context(reason) => ExecutionFailure::Context(*reason),
+		NativeError::SummaryExhausted(block) => ExecutionFailure::SummaryExhausted(*block),
 		NativeError::ProjectionRetired(reason) => {
 			ExecutionFailure::ProjectionRetired(reason.clone())
 		}

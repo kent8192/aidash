@@ -152,6 +152,9 @@ impl HomeScope for SourceSession {
 	fn identity(&self) -> ExecutionPrincipal {
 		principal()
 	}
+	fn is_human(&self) -> bool {
+		true
+	}
 	fn resource(&self, kind: &str, id: Uuid, attributes: Value) -> Resource {
 		Resource {
 			tenant: "tenant".into(),

@@ -409,6 +409,7 @@ impl Authorization for FakeAuthorization {
 			slug: "gpt-fixture".into(),
 			display_name: "GPT Fixture".into(),
 			context_window: 128_000,
+			max_context_window: None,
 			max_output_tokens: 16_384,
 			defaulted: true,
 		}])

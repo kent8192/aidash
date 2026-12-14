@@ -248,9 +248,34 @@ impl RawRun {
 	/// retry schedule while retaining the execution state. A pause after a Node
 	/// did not answer clears its retry schedule and count the same way.
 	pub fn resumed_pending(&self) -> crate::Result<Option<Value>> {
+		self.resumed_pending_with_recompaction(None)
+	}
+
+	/// The caller holds the individual Run row lock and has authorized Resume.
+	pub fn resumed_pending_with_recompaction(
+		&self,
+		pause_id: Option<Uuid>,
+	) -> crate::Result<Option<Value>> {
+		use crate::context::recovery::{Failure, SummaryScope};
 		let (state, mut recovery) = decode(self.phase, self.pending.clone())?;
 		if !state.failure_delivery() {
 			self.decode()?;
+		}
+		if let Some(id) = pause_id {
+			let grant = recovery
+				.summary_exhaustion
+				.filter(|pause| {
+					self.control == RunControl::Paused
+						&& !self.phase.is_terminal()
+						&& recovery.context_reason == Some(Failure::SummaryAllowanceExhausted)
+						&& pause.pause_id == id
+						&& pause.scope == SummaryScope::UntilAccepted
+						&& pause.used >= u64::from(pause.limit)
+				})
+				.ok_or_else(|| {
+					crate::Error::Conflict("no matching renewable Summary Allowance pause".into())
+				})?;
+			recovery.manual_summary = Some(grant);
 		}
 		if self.control != RunControl::Paused {
 			return Ok(None);
@@ -265,6 +290,7 @@ impl RawRun {
 			recovery.retry = None;
 			recovery.semantic_reason = None;
 			recovery.context_reason = None;
+			recovery.summary_exhaustion = None;
 			recovery.decision_cycle = recovery.decision_cycle.saturating_add(1);
 			recovery.decider_retry = 0;
 			recovery.node_retry = 0;

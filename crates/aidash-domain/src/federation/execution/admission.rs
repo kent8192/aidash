@@ -55,19 +55,22 @@ impl From<crate::RunControl> for RemoteExecutionControlState {
 		}
 	}
 }
-#[derive(Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RemoteExecutionControl {
 	Pause,
 	Resume,
 	Cancel,
 	ResumeGoal { message_id: Uuid },
+	Recompact { pause_id: Uuid },
 }
 impl RemoteExecutionControl {
 	pub fn action(&self) -> crate::RunControlAction {
 		match self {
 			Self::Pause => crate::RunControlAction::Pause,
-			Self::Resume | Self::ResumeGoal { .. } => crate::RunControlAction::Resume,
+			Self::Resume | Self::ResumeGoal { .. } | Self::Recompact { .. } => {
+				crate::RunControlAction::Resume
+			}
 			Self::Cancel => crate::RunControlAction::Cancel,
 		}
 	}
@@ -200,6 +203,10 @@ pub struct Activation {
 	/// without the field keep their exact wire shape.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub context_reason: Option<crate::context::recovery::Failure>,
+	/// Details of a `summary_allowance_exhausted` pause. Omitted when absent
+	/// or when the Run is not paused for that reason.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub summary_exhaustion: Option<crate::context::recovery::SummaryExhaustion>,
 	/// The tool call a paused Run stopped on that its Home may decline: the key, the tool and the
 	/// kind of refusal, never the action, the subject or the receiver's own sentence (#763).
 	#[serde(default, skip_serializing_if = "Option::is_none")]

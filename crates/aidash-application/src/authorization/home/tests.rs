@@ -56,6 +56,7 @@ struct State {
 	/// The Home events written for a declined call.
 	declined: Vec<Value>,
 	requests: Vec<(String, Value)>,
+	non_human: bool,
 }
 #[derive(Clone, Default)]
 struct Repository {
@@ -300,6 +301,9 @@ impl HomeScope for Scope {
 	fn identity(&self) -> ExecutionPrincipal {
 		principal()
 	}
+	fn is_human(&self) -> bool {
+		!self.repository.state.lock().unwrap().non_human
+	}
 	fn resource(&self, kind: &str, id: Uuid, attributes: Value) -> Resource {
 		Resource {
 			tenant: "tenant".into(),
@@ -372,7 +376,12 @@ impl HomeScope for Scope {
 		Ok(())
 	}
 	async fn requester_grant(&mut self, _: Uuid, _: Uuid) -> Result<Option<Grant>> {
-		Ok(Some(grant(self.repository.state.lock().unwrap().semantic)))
+		let state = self.repository.state.lock().unwrap();
+		// The repository filters requester grants by the signed-in subject.
+		Ok(state
+			.grant_root
+			.is_none_or(|root| root == "requester")
+			.then(|| grant(state.semantic)))
 	}
 	async fn binding(&mut self, grant: Uuid) -> Result<Option<HomeBinding>> {
 		let changed = self.repository.state.lock().unwrap().binding_changed;
@@ -1423,4 +1432,84 @@ async fn a_person_answers_a_sleeping_remote_run_after_its_grants_lifetime() {
 	.await;
 	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
 	assert!(!repository.calls().contains(&"answer_human".to_owned()));
+}
+
+#[rstest]
+#[tokio::test]
+async fn recompact_rechecks_semantic_authority_forwards_pause_id_and_preserves_exhaustion() {
+	let pause_id = Uuid::from_u128(88);
+	let exhaustion: aidash_domain::context::recovery::SummaryExhaustion =
+		serde_json::from_value(json!({
+			"pause_id": pause_id,
+			"scope": "until_accepted",
+			"used": 8,
+			"limit": 8,
+			"last_reduction_tokens": 900,
+			"needed_tokens": 3100
+		}))
+		.unwrap();
+	let repository = Repository::default();
+	{
+		let mut state = repository.state.lock().unwrap();
+		state.semantic = true;
+		state.replies.push(json!({
+			"grant_id": Uuid::from_u128(4),
+			"admission_id": Uuid::from_u128(5),
+			"run_id": Uuid::from_u128(5),
+			"phase": RemoteExecutionPhase::Thinking,
+			"control": RemoteExecutionControlState::Paused,
+			"error": null,
+			"context_reason": "summary_allowance_exhausted",
+			"summary_exhaustion": exhaustion
+		}));
+	}
+	let activation = control(
+		&repository,
+		task().id,
+		Uuid::from_u128(4),
+		RemoteExecutionControl::Recompact { pause_id },
+	)
+	.await
+	.unwrap();
+	assert_eq!(activation.summary_exhaustion, Some(exhaustion));
+	let calls = repository.calls();
+	let reset = calls.iter().position(|c| c == "resume_semantic").unwrap();
+	let rpc = calls.iter().position(|c| c.ends_with("/control")).unwrap();
+	assert!(reset < rpc);
+	assert!(calls.contains(&"task.read".into()));
+	let requests = repository.state.lock().unwrap().requests.clone();
+	let (_, body) = requests.last().unwrap();
+	assert_eq!(body["action"], json!({"recompact": {"pause_id": pause_id}}));
+}
+
+#[rstest]
+#[case::agent(true, false, false)]
+#[case::administrator(false, true, false)]
+#[case::non_requester(false, false, true)]
+#[tokio::test]
+async fn recompact_rejects_agents_administrators_and_non_requesters_before_peer_rpc(
+	#[case] non_human: bool,
+	#[case] administrator: bool,
+	#[case] non_requester: bool,
+) {
+	let mut repository = Repository::default();
+	repository.deployment_administrator = administrator;
+	{
+		let mut state = repository.state.lock().unwrap();
+		state.non_human = non_human;
+		if non_requester {
+			state.grant_root = Some("other");
+		}
+	}
+	let result = control(
+		&repository,
+		task().id,
+		Uuid::from_u128(4),
+		RemoteExecutionControl::Recompact {
+			pause_id: Uuid::from_u128(88),
+		},
+	)
+	.await;
+	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+	assert!(repository.state.lock().unwrap().requests.is_empty());
 }

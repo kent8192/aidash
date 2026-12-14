@@ -386,6 +386,8 @@ struct ListedModel {
 	#[serde(default)]
 	context_window: Option<u64>,
 	#[serde(default)]
+	max_context_window: Option<u64>,
+	#[serde(default)]
 	max_output_tokens: Option<u64>,
 }
 
@@ -401,12 +403,21 @@ fn listed(list: ModelList) -> Vec<PlanModel> {
 				.context_window
 				.and_then(|tokens| usize::try_from(tokens).ok())
 				.filter(|tokens| *tokens >= 2048);
+			let max_context_window = model
+				.max_context_window
+				.and_then(|tokens| usize::try_from(tokens).ok())
+				.filter(|tokens| *tokens >= 2048);
 			let max_output_tokens = model
 				.max_output_tokens
 				.and_then(|tokens| u32::try_from(tokens).ok())
 				.filter(|tokens| *tokens > 0)?;
 			let defaulted = context_window.is_none();
-			let context_window = context_window.unwrap_or(DEFAULT_CONTEXT_WINDOW);
+			let context_window = context_window.unwrap_or_else(|| {
+				max_context_window.map_or(DEFAULT_CONTEXT_WINDOW, |max| {
+					DEFAULT_CONTEXT_WINDOW.min(max)
+				})
+			});
+			let max_context_window = max_context_window.filter(|max| *max >= context_window);
 			Some(PlanModel {
 				display_name: model
 					.display_name
@@ -414,6 +425,7 @@ fn listed(list: ModelList) -> Vec<PlanModel> {
 					.unwrap_or_else(|| model.slug.clone()),
 				slug: model.slug,
 				context_window,
+				max_context_window,
 				max_output_tokens,
 				defaulted,
 			})

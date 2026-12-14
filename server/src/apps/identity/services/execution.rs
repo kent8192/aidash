@@ -3577,6 +3577,21 @@ pub async fn resume(f: &Federation, identity: &SubjectIdentity, id: Uuid) -> Res
 	.map_err(Into::into)
 }
 
+pub async fn recompact(
+	f: &Federation,
+	identity: &SubjectIdentity,
+	id: Uuid,
+	pause_id: Uuid,
+) -> Result<RunInspection> {
+	aidash_application::authorization::runs::recompact(
+		&crate::bootstrap::run_control_repository(f, identity),
+		id,
+		pause_id,
+	)
+	.await
+	.map_err(Into::into)
+}
+
 /// The Runs `identity` started that an Account suspension paused, in Run
 /// order, for its owner to resume them together (#876 decision 17).
 pub async fn suspension_paused(f: &Federation, identity: &SubjectIdentity) -> Result<Vec<Uuid>> {

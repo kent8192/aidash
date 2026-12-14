@@ -280,3 +280,79 @@ async fn searching_the_journal_and_reading_distinct_pages_does_not_request_a_sum
 	assert!(!done.context.offload_reads.summary_pending);
 	l.close().await;
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn manual_recompaction_resumes_the_same_run_after_eight_failed_dispatches(
+	#[future(awt)]
+	#[from(common::runtime)]
+	runtime: RuntimeFixture,
+) {
+	let l = LongRun::new(runtime, json!({})).await;
+	let run = l.delegate().await;
+	let control = format!("/api/executions/{}/control", run.id);
+	talkative(&l, 10);
+	l.reply(json!({"role":"assistant","content":"Finished"}), 1);
+	for _ in 0..8 {
+		l.summaries
+			.lock()
+			.unwrap()
+			.push_back(json!("invalid summary"));
+	}
+	for count in 1..=8 {
+		l.context_paused(run.id, Failure::SummaryInvalid).await;
+		assert_eq!(l.summary_calls().len(), count);
+		let (status, body) =
+			common::post(&l.app, &l.token, &control, json!({"action":"resume"})).await;
+		assert_eq!(status, 200, "{body}");
+	}
+	let paused = l
+		.context_paused(run.id, Failure::SummaryAllowanceExhausted)
+		.await;
+	let details = paused.recovery.summary_exhaustion.unwrap();
+	assert_eq!(details.used, 8);
+	assert_eq!(details.limit, 8);
+	assert!(details.needed_tokens > 0);
+	assert_eq!(l.summary_calls().len(), 8);
+	assert_eq!(attempts(&l, run.id).await.len(), 8);
+	let journal = l.journal(run.id).await;
+	let request = json!({"action":"resume", "manual_recompaction":details.pause_id});
+	let (first, duplicate) = tokio::join!(
+		common::post(&l.app, &l.token, &control, request.clone()),
+		common::post(&l.app, &l.token, &control, request),
+	);
+	assert!(
+		matches!((first.0, duplicate.0), (200, 409) | (409, 200)),
+		"{first:?} {duplicate:?}"
+	);
+	let resumed = l.run(run.id).await;
+	assert_eq!(resumed.control, RunControl::Active);
+	assert_eq!(resumed.recovery.manual_summary, Some(details));
+	assert_eq!(
+		resumed.context.binding_snapshot,
+		paused.context.binding_snapshot
+	);
+	let done = l.complete(run.id).await;
+	assert!(done.recovery.manual_summary.is_none());
+	assert!(done.context.execution_summary.is_some());
+	assert!(l.journal(run.id).await.starts_with(&journal));
+	let events = l.events(run.id).await;
+	assert_eq!(
+		events
+			.iter()
+			.filter(|e| *e == "execution.manual_recompaction")
+			.count(),
+		1
+	);
+	let summaries = l.summary_calls().len();
+	assert!(summaries >= 9);
+	assert_eq!(
+		summaries,
+		l.usage(run.id)
+			.await
+			.iter()
+			.filter(|row| row.purpose == "summary")
+			.count()
+	);
+	l.close().await;
+}

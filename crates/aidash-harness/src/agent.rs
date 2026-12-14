@@ -35,8 +35,6 @@ use uuid::Uuid;
 /// Added when the tool is `Unsafe`: its effect may have committed in several steps.
 const PARTLY_HAPPENED: &str = " The call may have partly happened.";
 
-const LONG_CONTEXT_COMPACTION_LIMIT: usize = 400_000;
-
 fn agent_fixable<T>(outcome: &Result<T>) -> bool {
 	matches!(
 		outcome,
@@ -954,7 +952,7 @@ impl<'a> Executor<'a> {
 			record_stage("summary", "unavailable");
 			Error::Context(ContextFailure::SummaryUnavailable)
 		};
-		let Some(summary) = fitting.policy.summary.as_ref() else {
+		let Some(allowance) = fitting.policy.summary_allowance() else {
 			return Err(unavailable());
 		};
 		// Thread records other than messages are filtered one by one, and a
@@ -962,6 +960,11 @@ impl<'a> Executor<'a> {
 		aidash_application::context::retain_summarizable_turns(&mut plan.absorbed, |event| {
 			summarizable(event, tools)
 		});
+		if run.recovery.manual_summary.is_some()
+			&& let Some(through) = run.recovery.summary_retry_through
+		{
+			plan.absorbed.retain(|entry| entry.seq <= through);
+		}
 		// Use the Agent's model pinned in the Run's admission closure.
 		let entry = match self
 			.environment
@@ -1119,14 +1122,22 @@ impl<'a> Executor<'a> {
 			observed_input_seq: run.observed_input_seq,
 			before_tokens: plan.before_tokens as u64,
 		};
-		if let Err(error) = store
-			.begin_compaction(run, token, &attempt, summary.call_budget)
+		let needed_tokens = plan.before_tokens.saturating_sub(fitting.budget.window) as u64;
+		match store
+			.begin_compaction(run, token, &attempt, allowance)
 			.await
 		{
-			if matches!(error, Error::Context(_)) {
-				record_stage("summary", "unavailable");
+			Err(Error::SummaryExhausted(mut block)) => {
+				record_stage("summary", "allowance_exhausted");
+				block.details.needed_tokens = needed_tokens;
+				block.retry_through = if retry_truncated {
+					run.recovery.summary_retry_through
+				} else {
+					Some(last.seq)
+				};
+				return Err(Error::SummaryExhausted(block));
 			}
-			return Err(error);
+			result => result?,
 		}
 		let settlement =
 			|outcome: Outcome, reason: Option<&str>, after: Option<usize>| Settlement {
@@ -1297,6 +1308,20 @@ impl<'a> Executor<'a> {
 								.unwrap_or(plan.absorbed.len())
 						}
 					};
+					// A person authorized one physical dispatch. Preserve the prefix
+					// for the next decision, including when only one turn remains.
+					if let Some(mut details) = run.recovery.manual_summary {
+						details.used = details.used.saturating_add(1);
+						details.pause_id = Uuid::new_v4();
+						details.needed_tokens = needed_tokens;
+						return Err(Error::SummaryExhausted(context::recovery::SummaryBlock {
+							details,
+							retry_through: keep
+								.checked_sub(1)
+								.map(|index| plan.absorbed[index].seq)
+								.or(Some(last.seq)),
+						}));
+					}
 					if keep > 0 && keep < plan.absorbed.len() {
 						plan.absorbed.truncate(keep);
 						return Box::pin(self.summarize(
@@ -1377,6 +1402,8 @@ impl<'a> Executor<'a> {
 					.execution_summary
 					.as_ref()
 					.map(|summary| summary.digest.clone());
+				run.recovery.manual_summary = None;
+				run.recovery.summary_retry_through = None;
 				let previous = std::mem::replace(&mut run.context, candidate);
 				if let Err(error) = store
 					.adopt_compaction(run, token, attempt.id, &adopted)
@@ -2196,10 +2223,10 @@ impl<'a> Executor<'a> {
 					projection: &projection,
 					estimate,
 				};
-				let long_context_limit =
-					(model_cfg.context_window >= LONG_CONTEXT_COMPACTION_LIMIT).then(|| {
+				let threshold = model_cfg.compaction_threshold();
+				let long_context_limit = (threshold < model_cfg.context_window).then(|| {
 						(
-							LONG_CONTEXT_COMPACTION_LIMIT.saturating_sub(media_reservation),
+							threshold.saturating_sub(media_reservation),
 							encoded_run_message_reservation(&run_messages),
 						)
 					});
@@ -2433,7 +2460,7 @@ impl<'a> Executor<'a> {
                         let forced = plan.pruned.offload_reads.summary_pending && plan.before_tokens <= fitting.budget.window;
                         return match Box::pin(self.summarize(run, token, guard, visibility, home.as_ref(), &fitting, &agent.model, agent.harness_contract, *plan, &tools, None, explicit_cache)).await {
                             // Every exit of `summarize` settles its attempt first.
-                            Err(Error::Context(_) | Error::ContextOverflow) if forced => {
+                            Err(Error::Context(_) | Error::SummaryExhausted(_) | Error::ContextOverflow) if forced => {
                                 run.context.offload_reads.release();
                                 store.save_run(run, token, "context.summary_skipped").await
                             }
@@ -2733,6 +2760,8 @@ impl<'a> Executor<'a> {
 				context.journal.inferred_through = context.journal.head;
 				context.offload_reads.notice_pending = false;
 				context.recovery.inference_accepted();
+				run.recovery.manual_summary = None;
+				run.recovery.summary_retry_through = None;
 				if let Some(seq) = media.through_seq {
 					context.media_inferred_seq = context.media_inferred_seq.max(seq);
 				}

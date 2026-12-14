@@ -89,6 +89,15 @@ export function fixture(reference = false) {
     recovery: {
       retry: null,
       semantic_reason: null as string | null,
+      context_reason: null as string | null,
+      summary_exhaustion: null as {
+        pause_id: string;
+        scope: "until_accepted" | "run";
+        used: number;
+        limit: number;
+        last_reduction_tokens?: number | null;
+        needed_tokens: number;
+      } | null,
     },
     state_error: null as string | null,
     observed_input_seq: 0,
@@ -244,6 +253,17 @@ export async function setup(
     runMediaRoutes?: string[][];
     invalidRun?: boolean;
     semanticPause?: string;
+    contextPause?: {
+      reason: string;
+      exhaustion?: {
+        pause_id: string;
+        scope: "until_accepted" | "run";
+        used: number;
+        limit: number;
+        last_reduction_tokens?: number | null;
+        needed_tokens: number;
+      };
+    };
     /** The Run is paused on a call the server offers to decline (#763). */
     declinableCall?: boolean;
     /** Declining fails, as when the Run is no longer paused on that call. */
@@ -336,6 +356,12 @@ export async function setup(
   if (options.semanticPause) {
     data.runs[0].control = "PAUSED";
     data.runs[0].recovery.semantic_reason = options.semanticPause;
+  }
+  if (options.contextPause) {
+    data.runs[0].control = "PAUSED";
+    data.runs[0].recovery.context_reason = options.contextPause.reason;
+    data.runs[0].recovery.summary_exhaustion =
+      options.contextPause.exhaustion ?? null;
   }
   let declinable: Record<string, string> | null = options.declinableCall
     ? { call: "run-0:3:0", tool: "task_delegate", kind: "policy" }
@@ -838,6 +864,10 @@ export async function setup(
       );
       if (controlled) {
         controlled.control = body.action === "pause" ? "PAUSED" : "ACTIVE";
+        if (controlled.control === "ACTIVE") {
+          controlled.recovery.context_reason = null;
+          controlled.recovery.summary_exhaustion = null;
+        }
         return route.fulfill({ json: controlled });
       }
       if (path === "/api/executions/run-0/message")
