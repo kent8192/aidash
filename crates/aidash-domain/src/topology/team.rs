@@ -1264,31 +1264,41 @@ pub struct QueuedSlot {
 
 /// Derive the queue's interfaces from pass pairs crossing its member boundary.
 pub fn queued_slots(doc: &Topology) -> Vec<QueuedSlot> {
-	doc.load_balancing
-		.iter()
-		.map(|queue| {
-			let mut slot = QueuedSlot {
-				queue: queue.queue.clone(),
-				members: queue.members.iter().cloned().collect(),
-				entries: BTreeSet::new(),
-				exits: BTreeSet::new(),
-				upstream: BTreeSet::new(),
-			};
-			for [from, to] in doc.threads.iter().flat_map(|thread| &thread.pass) {
-				match (slot.members.contains(from), slot.members.contains(to)) {
-					(false, true) => {
-						slot.entries.insert(to.clone());
-						slot.upstream.insert(from.clone());
-					}
-					(true, false) => {
-						slot.exits.insert(from.clone());
-					}
-					_ => {}
-				}
+	// Index both ends of a pass once. Keep document order and handle shared
+	// members even while validating an untrusted document.
+	let mut by_member = BTreeMap::<&str, Vec<usize>>::new();
+	let mut slots = Vec::with_capacity(doc.load_balancing.len());
+	for queue in &doc.load_balancing {
+		for member in &queue.members {
+			by_member
+				.entry(member.as_str())
+				.or_default()
+				.push(slots.len());
+		}
+		slots.push(QueuedSlot {
+			queue: queue.queue.clone(),
+			members: queue.members.iter().cloned().collect(),
+			entries: BTreeSet::new(),
+			exits: BTreeSet::new(),
+			upstream: BTreeSet::new(),
+		});
+	}
+	for [from, to] in doc.threads.iter().flat_map(|thread| &thread.pass) {
+		for &index in by_member.get(from.as_str()).into_iter().flatten() {
+			let slot = &mut slots[index];
+			if !slot.members.contains(to) {
+				slot.exits.insert(from.clone());
 			}
-			slot
-		})
-		.collect()
+		}
+		for &index in by_member.get(to.as_str()).into_iter().flatten() {
+			let slot = &mut slots[index];
+			if !slot.members.contains(from) {
+				slot.entries.insert(to.clone());
+				slot.upstream.insert(from.clone());
+			}
+		}
+	}
+	slots
 }
 
 /// Upstream feeders outside all Work Queues may enqueue waves into a Work Queue.

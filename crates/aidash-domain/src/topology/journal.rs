@@ -469,10 +469,15 @@ fn check_pinned_binding(
 
 impl State {
 	pub fn apply(&mut self, event: &Event) -> Result<(), Refusal> {
-		let mut next = self.clone();
-		next.append(event)?;
-		*self = next;
+		*self = self.clone().appended(event)?;
 		Ok(())
+	}
+
+	/// Advance a private replay in place. A failure consumes the partial
+	/// state. Callers retaining the previous state can use `apply` instead.
+	pub fn appended(mut self, event: &Event) -> Result<Self, Refusal> {
+		self.append(event)?;
+		Ok(self)
 	}
 
 	fn check_identity(&self, trace: Uuid, key: &str) -> Result<(), Refusal> {

@@ -965,3 +965,76 @@ fn replay_keeps_distinct_waves_and_item_work_across_interleaved_updates() {
 	}
 	assert_eq!(step(&mut state, stale).1, Some(Refusal::StaleHolder));
 }
+
+/// One row changes per event. An unchanged sibling must survive every delta,
+/// and a refusal after a valid update must not leak a partially updated queue.
+#[test]
+fn replay_sparse_item_progress_preserves_siblings_and_rolls_back_bad_deltas() {
+	for count in [1, 215] {
+		let (initial, mut events) = setup(count);
+		let mut delta = initial.queues["q"].clone();
+		let records = std::mem::take(&mut delta.state.items);
+		for (id, row) in records {
+			let sequence = events.last().unwrap().sequence + 1;
+			let mut queue = delta.clone();
+			let mut updated = row;
+			updated.status = Status::Completed;
+			queue.state.items.insert(id, updated);
+			events.push(Event {
+				sequence,
+				cause: Some(sequence - 1),
+				dedup_key: format!("item-{sequence}"),
+				trace_id: initial.trace_id.unwrap(),
+				at: DateTime::UNIX_EPOCH,
+				sender_task: None,
+				change: Change::ItemsAdvanced(Box::new(ItemProgress {
+					revision: initial.revision,
+					queues: BTreeMap::from([("q".into(), queue)]),
+					work: None,
+					draining: None,
+				})),
+				send_hold: None,
+				additional_send_holds: vec![],
+			});
+		}
+		let start = std::time::Instant::now();
+		let mut rebuilt = fold(&events).unwrap();
+		eprintln!("replay items={count} elapsed={:?}", start.elapsed());
+		let rows = &rebuilt.queues["q"].state.items;
+		assert_eq!(rows.len(), count);
+		assert!(rows.values().all(|row| row.status == Status::Completed));
+
+		let mut invalid = events.last().unwrap().clone();
+		invalid.sequence += 1;
+		invalid.dedup_key = "invalid".into();
+		let Change::ItemsAdvanced(progress) = &mut invalid.change else {
+			unreachable!()
+		};
+		let changes = &mut progress.queues.get_mut("q").unwrap().state.items;
+		changes.first_entry().unwrap().get_mut().attempts += 1;
+		changes.insert("wrong-key".into(), rows["0"].clone());
+		let before = serde_json::to_value(&rebuilt).unwrap();
+		assert!(matches!(rebuilt.apply(&invalid), Err(Refusal::StaleHolder)));
+		assert_eq!(serde_json::to_value(&rebuilt).unwrap(), before);
+	}
+}
+
+#[test]
+fn a_pass_between_queues_is_an_exit_and_an_entry_in_document_order() {
+	let (state, _) = setup(0);
+	let mut doc = state.topology.unwrap().document;
+	let mut next = doc.load_balancing[0].clone();
+	next.queue = "checker".into();
+	next.members = vec!["c".into()];
+	doc.load_balancing.push(next);
+
+	let slots = topology::team::queued_slots(&doc);
+	assert_eq!(slots.len(), 2);
+	assert_eq!(slots[0].queue, "q");
+	assert_eq!(slots[0].entries, ["d".to_owned()].into());
+	assert_eq!(slots[0].exits, ["d".to_owned()].into());
+	assert_eq!(slots[1].queue, "checker");
+	assert_eq!(slots[1].upstream, ["d".to_owned()].into());
+	assert_eq!(slots[1].entries, ["c".to_owned()].into());
+	assert!(slots[1].exits.is_empty());
+}
