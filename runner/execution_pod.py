@@ -1837,7 +1837,9 @@ print(json.dumps(r))'''
 
         try:
             since = prior.get('stop_requested_at')
-            if since is not None and time.time() >= since + STOP_RETRY_SECONDS:
+            # A Pod that failed before guard registration can still prove it
+            # never started a writer through its container statuses.
+            if prior.get('guard') and since is not None and time.time() >= since + STOP_RETRY_SECONDS:
                 raise ExecutionPodError('termination_unconfirmed', 'Node guard retry window expired')
             self._terminate_recorded_pod(scratch_space_id)
         except Exception:
