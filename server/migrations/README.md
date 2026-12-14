@@ -1,5 +1,11 @@
 # Aidash native migration history
 
+For #1289, `execution/0296_tenant_references` and
+`workspaces/0141_tenant_references` add direct foreign keys to `tenants(name)`
+for Task capacity waits, Task Layer sources, External Agent exchanges, Duty plan
+waits, Task Plan node stops, and Task Plan revisions. PostgreSQL validates
+existing rows. Reversal removes only these six constraints.
+
 For #1428, `workspaces/0095_drop_unreadable_topologies` sets `threads.topology`
 to NULL where a Work Queue lacks `completion_criteria`, which #1403 made
 required. Those documents no longer read, and the Work Queue evaluation failed
@@ -65,6 +71,11 @@ For #1498, `registry/0123_playbook_draft_tool` follows both
 `registry/0121_playbook_tools` and `registry/0122_model_image_cap`. It admits
 `playbook_draft` in the PostgreSQL descriptor validator. Replacing the function
 requires SQL DDL. Reversal is refused while the operation is registered.
+
+For #1663, `registry/0125_playbook_definition_lock` updates the lock function
+from `execution/0285_gateway_row_locks` to recognize the Registry kind created
+by `registry/0119_playbooks`. PostgreSQL preserves the function's owner and
+grants across `CREATE OR REPLACE FUNCTION`. Reversal restores the old predicate.
 
 For #1497, `registry/0119_playbooks` renames the Registry kind `topology` to
 `playbook` and rewrites every saved Topology definition as a one-Task Playbook

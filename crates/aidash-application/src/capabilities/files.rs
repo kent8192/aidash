@@ -5,9 +5,9 @@ use super::pod::files as pod_files;
 use crate::{
 	Error, Result,
 	ports::capabilities::{
-		execution_pod::ManifestFile,
+		execution_pod::{self, ManifestFile},
 		files::{Action, FileScopePort, ScratchSource, VerifiedFile},
-		pod_operations::PodContext,
+		pod_operations::{PodAdmission, PodContext},
 	},
 };
 use aidash_domain::capabilities::extraction::{
@@ -176,7 +176,7 @@ pub async fn invoke(
 	if scratch && matches!(name, "file_read" | "file_search") {
 		let named = input["task"].as_str().map(str::to_owned);
 		if let ScratchSource::Elsewhere {
-			context,
+			mut context,
 			read,
 			unfolded,
 		} = scope
@@ -187,6 +187,7 @@ pub async fn invoke(
 				"Scratch source access was denied",
 			))? {
 			require_scratch_read(scope, run, &area).await?;
+			context.admission = Some(std::sync::Arc::new(InspectionOnly));
 			let limits = scope.limits()?;
 			let mut value = if name == "file_read" {
 				pod_files::read(&context, parse(input)?, limits.read_bytes).await
@@ -532,6 +533,24 @@ impl DeferredPodFile {
 	}
 }
 
+/// A read of another Task may inspect its live Pod, but cannot start one
+/// or adopt a replacement generation on that Task's behalf.
+struct InspectionOnly;
+
+#[async_trait::async_trait]
+impl PodAdmission for InspectionOnly {
+	async fn ensure(&self, _: &PodContext) -> execution_pod::Result<execution_pod::PodReceipt> {
+		Err(stale_task_read().into())
+	}
+}
+
+fn stale_task_read() -> Error {
+	Error::Conflict(
+		"STALE_TASK_POD_READ: Task Pod placement changed. Submit a new file read or search to resolve the current placement, or verify the published attachment in its Thread."
+			.into(),
+	)
+}
+
 /// A stale fenced read has no effects to recover. Finish this invocation
 /// with a recoverable tool result so the Run can use a current placement or
 /// verify an already published attachment.
@@ -542,10 +561,7 @@ fn stale_read(error: Error) -> Error {
 			.downcast_ref::<PodOutage>()
 			.is_some_and(|outage| outage.code == ExecutionPodErrorCode::StaleGeneration)
 	{
-		return Error::Conflict(
-			"STALE_TASK_POD_READ: Task Pod placement changed. Submit a new file read or search to resolve the current placement, or verify the published attachment in its Thread."
-				.into(),
-		);
+		return stale_task_read();
 	}
 	error
 }

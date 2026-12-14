@@ -339,7 +339,8 @@ async fn check_handoff_visibility(
 			)));
 		}
 	}
-	let visible = if view.decide(&source_thread, "thread.read").await? {
+	let sender_thread_visible = view.decide(&source_thread, "thread.read").await?;
+	let visible = if sender_thread_visible {
 		match view.run_reads_visible(source.id).await {
 			Err(Error::Forbidden) => false,
 			other => other?,
@@ -374,7 +375,8 @@ async fn check_handoff_visibility(
 				receiver.id, receiver.version
 			)));
 		}
-		None => "a recorded read dependency".into(),
+		None if !sender_thread_visible => "the sender's Thread".into(),
+		None => "a recorded read of the sender's Run".into(),
 	};
 	Err(Error::Refused(format!(
 		"Cannot hand work to {}@{}: the recipient cannot read {dependency}.",

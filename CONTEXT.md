@@ -404,8 +404,12 @@ An agent hub inside one Tenant, with its own identity. Its agent and service sub
 _Avoid_: cluster node (a machine), Deployment, server, instance
 
 **Node name**:
-The identifier of a Node, assigned by Aidash in the same form as a Tenant name, unique within its Deployment, never changed and never reused. A Node's address combines its Deployment's identity with its Node name and never reveals its Tenant.
+The identifier of a Node, assigned by Aidash in the same form as a Tenant name, unique within its Deployment, never changed and never reused. It is enough to name a Node wherever the thing named stays inside one Deployment, such as a Drive.
 _Avoid_: node ID, Node label
+
+**Node address**:
+The name of a Node that any Deployment can use: its Deployment's identity combined with its Node name. It never reveals the Node's Tenant. Where only a Node of the same Deployment can be meant, an Agent may give either form and means the same Node; an address of another Deployment never names a Node there.
+_Avoid_: node ID, Node URL
 
 **Node label**:
 The human-readable name of a Node, chosen and changed freely by its Tenant Administrators. It never identifies or routes to a Node.
@@ -1132,9 +1136,9 @@ _Avoid_: system prompt, global prompt, company policy (the Tenant's policy decid
 Standing directions for every Agent working in one Node, which only that Node's administrators change. They rank below Tenant Instructions and above the Agent definition's instructions.
 _Avoid_: system prompt, department prompt, Node goal
 
-**Duty Trigger**:
-A condition that wakes a Duty: a time, a request arriving at its webhook, a Watcher's finding, an event from a Node, or the completion of another Duty's Task.
-_Avoid_: Schedule (now one kind of Duty Trigger), cron job, hook
+**Duty Trigger** (#1656; ADR 0214):
+A Duty's subscription to events, narrowed by where they come from, which also says what happens to an event that arrives while the Duty is busy. The sources are a time, a request arriving at its webhook, a Watcher's finding, an event sent in a Node or from another Node, the completion of another Duty's Task and a Delayed Event.
+_Avoid_: Schedule (now one kind of Duty Trigger), cron job, hook, subscription (as a thing apart from a Duty)
 
 **Watcher**:
 A script of a Duty that looks at an outside service on its own schedule and turns what it finds into events for the Duty.
@@ -1143,6 +1147,10 @@ _Avoid_: poller, monitor, Agent (a Watcher uses no model)
 **Router**:
 The script of a Duty that decides, for each event no Task has booked, whether to drop it, act on it itself, give it to an open Task or start a new Task; a Duty without one starts a new Task per event.
 _Avoid_: dispatcher, filter, rule
+
+**Delayed Event** (#1656; ADR 0214):
+An event that carries the time at which it is delivered, once. Sending it again under the same topic and key replaces the one still waiting. Aidash concludes nothing from it: whoever receives it looks at the data then and decides whether something is missing.
+_Avoid_: timer, timeout, reminder, expectation, scheduled event (a time is a Duty Trigger)
 
 **Budget**:
 An optional spending allowance on a Tenant, Node, Duty or person, per month or in total, with an optional Soft Limit that mails chosen recipients and an optional Hard Limit that stops, or puts to sleep, the work it covers. What an Agent creates draws on its creator's Budget.
@@ -1339,8 +1347,20 @@ The CPU and memory one Task's Execution Pod is counted as using when Pods are pl
 _Avoid_: Task Pod capacity (the ceiling), allocation, request (the Kubernetes field that carries it)
 
 **Task Layer** (#1240):
-Where everything one Task writes in its Scratch Space goes, including installed system packages. It starts from its parent Task's layer, or from the Space Base for a Root Task, and no other Task can change it; a Task that replaces a Participant's Task in a Topology restart continues in that Task's layer (#1384). Anyone who can read a Task's Card can read its layer. When the Task completes, its changes are Folded; when it fails or is cancelled, they are not. What could not be Folded stays as a stored copy, and its volume is freed, until a participant of the Thread clears it or the Thread is deleted; nothing removes it on a timer. A layer whose copy could not be saved keeps its volume until a person discards it.
+The part of a Scratch Space where one Task writes its changes, including installed system packages. It starts from its parent's layer or, for a Root Task, from the Space Base. Only that Task can change it. Anyone who can read the Task's Card can inspect the available files. Only completed Tasks Fold their changes. A replacement Participant can continue the previous Task's work when its final state is known (#1384, #1577). A stored copy of what could not be Folded stays until a Thread participant clears it or the Thread is deleted. A volume that still holds unsaved changes stays until they are saved or a person discards it. Nothing removes a layer on a timer.
 _Avoid_: sandbox, overlay, working copy, Working Area (removed), scratch directory
+
+**Task Layer storage reservation** (#1577):
+The amount of a Scratch Space's storage budget set aside for a Task Layer. It still counts after the Execution Pod stops while the Task Layer awaits preservation and release.
+_Avoid_: Task Pod reservation (CPU and memory), bytes used
+
+**Task Layer checkpoint** (#1577):
+A copy of a Task Layer's changes captured for a particular Stint, relative to the Space Base and any inherited version in use at capture. A verified checkpoint may predate the Task's last write.
+_Avoid_: Fold, Space Base
+
+**Missing Task Layer volume** (#1577):
+A volume that no Pod is using and whose storage claim is confirmed absent after the Task ends. The Task Layer can still have saved checkpoints.
+_Avoid_: lost checkpoint (a capture that can be retried), discarded layer (a person's decision)
 
 **Space Base** (#1240):
 The content of a Scratch Space that every Task in it sees, read-only: what completed Tasks Folded there, on top of the Space's image. A Task sees the version that was current when it started, and takes in newer changes it did not touch itself at the start of each Stint.
