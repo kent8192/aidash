@@ -4,6 +4,7 @@
 use super::super::models::{
 	DashboardIdentity, DashboardMapping, plan_connections::PlanConnection as Record,
 };
+use super::super::services::plan_connections::loopback;
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_application::{
 	Error, Result,
@@ -21,6 +22,7 @@ use reinhardt::query::{
 	SimpleExpr,
 };
 use serde_json::json;
+use std::collections::HashSet;
 use uuid::Uuid;
 
 /// Distinct from every other advisory lock namespace in the server.
@@ -34,6 +36,7 @@ pub struct NativeRepository {
 struct NativeScope {
 	tx: Box<dyn TransactionExecutor>,
 	owner: Owner,
+	cancelling: Option<(HashSet<String>, tokio::sync::OwnedMutexGuard<()>)>,
 }
 fn framework(error: impl Into<reinhardt::core::exception::Error>) -> Error {
 	crate::Error::from(error.into()).into()
@@ -165,6 +168,7 @@ impl Repository for NativeRepository {
 		Ok(Box::new(NativeScope {
 			tx,
 			owner: owner.clone(),
+			cancelling: None,
 		}))
 	}
 	async fn owner_of(&self, id: Uuid) -> Result<Option<Owner>> {
@@ -276,6 +280,7 @@ impl Scope for NativeScope {
 		self.event(value, event, actor).await
 	}
 	async fn cancel_attempts(&mut self, provider: Provider) -> Result<()> {
+		let reservation = loopback::lock_owner(&self.owner).await;
 		let (sql, values) = Query::delete()
 			.from_table(Alias::new(
 				super::super::models::plan_connections::PlanAuthorization::table_name(),
@@ -283,15 +288,25 @@ impl Scope for NativeScope {
 			.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(self.owner.tenant.clone())))
 			.and_where(Expr::col(Alias::new("subject")).eq(Expr::value(self.owner.subject.clone())))
 			.and_where(Expr::col(Alias::new("provider")).eq(Expr::value(provider.id())))
+			.returning(["state_hash"])
 			.build(PostgresQueryBuilder);
-		self.tx
-			.execute(&sql, convert_values(values))
+		let deleted = self
+			.tx
+			.fetch_all(&sql, convert_values(values))
 			.await
-			.map_err(crate::Error::from)?;
+			.map_err(crate::Error::from)?
+			.into_iter()
+			.map(|row| row.get::<String>("state_hash").map_err(framework))
+			.collect::<Result<HashSet<_>>>()?;
+		self.cancelling = Some((deleted, reservation));
 		Ok(())
 	}
 	async fn commit(self: Box<Self>) -> Result<()> {
-		Ok(self.tx.commit().await.map_err(crate::Error::from)?)
+		self.tx.commit().await.map_err(crate::Error::from)?;
+		if let Some((deleted, _reservation)) = self.cancelling {
+			loopback::disconnect(&deleted);
+		}
+		Ok(())
 	}
 }
 

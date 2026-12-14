@@ -741,6 +741,7 @@ impl ExecutionStore for Backend {
 	async fn calibration_samples(
 		&self,
 		upstream_model: &str,
+		_projection: aidash_domain::projection::ProjectionVersion,
 	) -> Result<Vec<aidash_domain::provider::estimate::CalibrationSample>> {
 		assert_eq!(
 			self.entry("model").config["model_id"].as_str(),
@@ -4598,12 +4599,18 @@ async fn cancellation_mid_stream_interrupts_without_settling_or_tool_state(fixtu
 }
 
 #[rstest]
+#[case::original(ProjectionVersion::Native)]
+#[case::new_run(ProjectionVersion::NativeV4)]
 #[tokio::test(start_paused = true)]
-async fn new_input_mid_stream_discards_the_attempt_and_replans_with_it(fixture: Fixture) {
+async fn new_input_mid_stream_discards_the_attempt_and_replans_with_it(
+	fixture: Fixture,
+	#[case] revision: ProjectionVersion,
+) {
 	// Arrange
 	let metrics = Metrics::default();
 	let _recorder = metrics::set_default_local_recorder(&metrics);
 	let mut fixture = thinking(fixture);
+	fixture.run.context.native_revision = revision;
 	fixture.backend.script(vec![
 		Step::Offer(InferenceProgress::ToolCall {
 			index: 0,
@@ -5036,7 +5043,41 @@ async fn subnode_results_reach_the_model_inside_a_data_envelope(mut fixture: Fix
 
 #[rstest]
 #[tokio::test]
-async fn summarized_subnode_results_remain_data_references(mut fixture: Fixture) {
+async fn a_tail_summary_cannot_satisfy_a_required_human_read(mut fixture: Fixture) {
+	run_message_catch_up(&mut fixture);
+	fixture.run.context.native_revision = ProjectionVersion::NativeV4;
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+	advance_sources(&mut fixture).await.unwrap();
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(
+		fixture.backend.events().last().unwrap(),
+		"execution.message_read_required"
+	);
+	assert_eq!(fixture.run.context.run_message_summary_seq, 1);
+	assert_eq!(
+		fixture.run.context.run_message_summary,
+		"The user wants a release checklist."
+	);
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	let body = requests[0].input_body();
+	assert!(body.to_string().contains("only input 2 is later"));
+	assert_eq!(
+		fixture.backend.0.usage.lock().unwrap()[0]
+			.0
+			.projection_version,
+		4
+	);
+}
+
+#[rstest]
+#[case::original(ProjectionVersion::Native)]
+#[case::new_run(ProjectionVersion::NativeV4)]
+#[tokio::test]
+async fn summarized_subnode_results_remain_data_references(
+	mut fixture: Fixture,
+	#[case] revision: ProjectionVersion,
+) {
+	fixture.run.context.native_revision = revision;
 	run_message_catch_up(&mut fixture);
 	let backend = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	let input = backend.inputs.get_mut().unwrap().first_mut().unwrap();
@@ -5059,10 +5100,27 @@ async fn summarized_subnode_results_remain_data_references(mut fixture: Fixture)
 				.contains("Also include the rollback steps.")
 		);
 	}
-	fixture.run.context.run_message_summary_seq = 2;
-	fixture.run.state = RunState::Thinking(ThinkingState::default());
 	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(
+		fixture.backend.events().last().unwrap(),
+		"execution.message_summarized"
+	);
+	assert_eq!(fixture.run.context.run_message_summary_seq, 2);
+	fixture.run.context =
+		serde_json::from_value(serde_json::to_value(&fixture.run.context).unwrap()).unwrap();
+	advance_sources(&mut fixture).await.unwrap();
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.phase(), RunPhase::Completed);
+	assert_eq!(
+		fixture.backend.0.task.lock().unwrap().status,
+		TaskStatus::Completed
+	);
 	let requests = fixture.backend.0.requests.lock().unwrap();
+	let next = requests.last().unwrap();
+	assert_eq!(next.context.projection_version(), revision);
+	let body = next.input_body().to_string();
+	assert!(body.contains("Completed task"));
+	assert!(!body.contains("The user wants a release checklist."));
 	let state = step_state(requests.last().unwrap());
 	assert_eq!(state["subnode_results"]["items"][0]["trust"], "data");
 	assert_eq!(
@@ -5812,9 +5870,14 @@ async fn an_active_shell_waits_whatever_its_deadline_says(
 }
 
 #[rstest]
+#[case::ordinary(None, 0)]
+#[case::input_during_wait(Some(1), 0)]
+#[case::input_after_wake(Some(2), 1)]
 #[tokio::test]
 async fn a_woken_shell_returns_its_completed_result_without_an_intervening_model_call(
 	mut fixture: Fixture,
+	#[case] input_after_step: Option<usize>,
+	#[case] exit_code: i32,
 ) {
 	let operation = Uuid::new_v4();
 	let shell = Scripted::new(
@@ -5834,22 +5897,79 @@ async fn a_woken_shell_returns_its_completed_result_without_an_intervening_model
 		},
 		"shell_poll",
 	);
-	*poll.outputs.lock().unwrap() =
-		[json!({"status":"completed", "operation_id":operation, "output":"done"})].into();
+	let completed = json!({
+		"kind":"shell", "status":"completed", "operation_id":operation,
+		"output":"done", "exit_code":exit_code
+	});
+	*poll.outputs.lock().unwrap() = [completed.clone()].into();
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
-	state.custom.insert("shell".into(), shell);
-	state.custom.insert("shell_poll".into(), poll);
+	state.custom.insert("shell".into(), shell.clone());
+	state.custom.insert("shell_poll".into(), poll.clone());
+	let mut calls = vec![call("call-1", "shell", json!({"command":"sleep 1"}))];
+	if input_after_step.is_some() {
+		calls.push(call("stale", "shell", json!({"command":"echo stale"})));
+	}
+	respond(&mut fixture.run, calls);
+	let observed = fixture.run.observed_input_seq;
+	for step in 1..=3 {
+		advance_sources(&mut fixture).await.unwrap();
+		if input_after_step == Some(step) {
+			fixture.backend.add_input("Use the new pages.");
+		}
+	}
+	if input_after_step.is_some() {
+		assert!(matches!(fixture.run.state, RunState::Thinking(_)));
+		assert_eq!(fixture.run.observed_input_seq, observed);
+		assert_eq!(last_write(&fixture).0, "execution.message_received");
+	}
+	let results: Vec<_> = fixture
+		.run
+		.context
+		.events()
+		.filter_map(|event| match event {
+			ContextEvent::Tool { call, result, .. } => Some((call.id.as_str(), result)),
+			_ => None,
+		})
+		.collect();
+	assert_eq!(results, [("call-1", &completed)]);
+	assert_eq!(*shell.invocations.lock().unwrap(), 1);
+	assert_eq!(*poll.invocations.lock().unwrap(), 1);
+	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
+	if input_after_step.is_some() {
+		advance_sources(&mut fixture).await.unwrap();
+		let requests = fixture.backend.0.requests.lock().unwrap();
+		let body = requests[0].input_body().to_string();
+		assert!(body.contains("Use the new pages."));
+		assert!(body.contains(&operation.to_string()));
+		assert!(body.contains("done"));
+		assert!(!body.contains("echo stale"));
+	}
+}
+
+#[rstest]
+#[case::not_admitted(None)]
+#[case::still_running(Some(json!({"kind":"shell", "status":"running", "operation_id":Uuid::new_v4()})))]
+#[tokio::test]
+async fn new_input_discards_a_response_without_a_terminal_shell_result(
+	mut fixture: Fixture,
+	#[case] wake: Option<Value>,
+) {
 	respond(
 		&mut fixture.run,
-		vec![call("call-1", "shell", json!({"command":"sleep 1"}))],
+		vec![call("stale", "shell", json!({"command":"echo stale"}))],
 	);
+	fixture.run.state.tool_mut().unwrap().wait_result = wake;
+	fixture.backend.add_input("Review the new request.");
 	advance_sources(&mut fixture).await.unwrap();
-	advance_sources(&mut fixture).await.unwrap();
-	advance_sources(&mut fixture).await.unwrap();
-	assert!(fixture.run.context.events().any(
-		|event| matches!(event, ContextEvent::Tool { result, .. } if result["output"] == "done")
-	));
-	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
+	assert!(matches!(fixture.run.state, RunState::Thinking(_)));
+	assert!(fixture.backend.0.invocations.lock().unwrap().is_empty());
+	assert!(
+		!fixture
+			.run
+			.context
+			.events()
+			.any(|event| matches!(event, ContextEvent::Tool { .. }))
+	);
 }
 
 #[rstest]

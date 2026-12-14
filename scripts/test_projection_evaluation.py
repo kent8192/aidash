@@ -189,6 +189,18 @@ class EvidenceImportTest(unittest.TestCase):
         self.assertEqual({run["harness_contract"] for run in imported["runs"] if run["arm"] == arm}, {5})
         self.assertEqual({run["harness_contract"] for run in imported["runs"] if run["arm"] != arm}, {1})
 
+        # The same Agent defaults on a new admission use revision 4. Never
+        # pool these observations with revision 3 under the Native family.
+        native = [row for row in export["inference_usage"]
+                  if row["run_id"] in run_ids and row["purpose"] == "main"]
+        self.assertGreater(len(native), 1)
+        for row in native:
+            row["projection_version"] = 4
+        projection.load_evidence(manifest, export)
+        native[0]["projection_version"] = 3
+        with self.assertRaisesRegex(projection.EvidenceError, "Projection Version"):
+            projection.load_evidence(manifest, export)
+
     def test_harness_contract_arm_field_is_numeric_with_a_legacy_default(self):
         for value, expected in ((None, 1), ("legacy@1", 1), ("structured@3", 4), (1, 1), (2, 2), (3, 3), (4, 4), ("2", 2)):
             variant = {"agent_fields": {} if value is None else {"harness_contract": value}}

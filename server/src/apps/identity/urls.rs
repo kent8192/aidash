@@ -457,6 +457,8 @@ pub fn plan_connection_patterns() -> UnifiedRouter {
 			.with_route_middleware(AccessBoundary::authenticated())
 			.endpoint(super::views::plan_connections::complete)
 			.with_route_middleware(AccessBoundary::authenticated())
+			.endpoint(super::views::plan_connections::received)
+			.with_route_middleware(AccessBoundary::authenticated())
 			.endpoint(super::views::plan_connections::disconnect)
 			.with_route_middleware(AccessBoundary::authenticated())
 			.endpoint(super::views::plan_connections::models)

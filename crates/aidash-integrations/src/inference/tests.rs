@@ -187,6 +187,8 @@ fn permitting(endpoint: &str) -> aidash_application::provider_access::KeylessAcc
 fn media_reservation_covers_complete_request_growth() {
 	let history = json!({"history":"quoted \\\"text\\\" and 日本語"});
 	let context = aidash_domain::provider::ModelContext::Native(NativeContext {
+		revision: Default::default(),
+		run_message_summary: None,
 		standalone: false,
 		attachments: Vec::new(),
 		history: Vec::new(),

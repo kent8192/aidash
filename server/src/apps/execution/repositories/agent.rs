@@ -313,14 +313,11 @@ impl ExecutionStore for RunStore {
 	async fn calibration_samples(
 		&self,
 		upstream_model: &str,
+		projection: aidash_domain::projection::ProjectionVersion,
 	) -> Result<Vec<aidash_domain::provider::estimate::CalibrationSample>> {
-		Store::calibration_samples(
-			&self.store,
-			upstream_model,
-			aidash_domain::projection::ProjectionVersion::Native.number(),
-		)
-		.await
-		.map_err(Into::into)
+		Store::calibration_samples(&self.store, upstream_model, projection.number())
+			.await
+			.map_err(Into::into)
 	}
 	async fn save_run(&self, run: &Run, token: Uuid, event: &str) -> Result<()> {
 		Store::save_run(&self.store, &self.scope, run, token, event)

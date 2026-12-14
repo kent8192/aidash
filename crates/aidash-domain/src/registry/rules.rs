@@ -54,6 +54,16 @@ pub fn digest(value: &Value) -> String {
 	format!("sha256:{:x}", Sha256::digest(value.to_string().as_bytes()))
 }
 
+/// Syntax of a Registry digest. Content equality still requires checking the pin.
+pub fn valid_digest(digest: &str) -> bool {
+	digest.strip_prefix("sha256:").is_some_and(|hex| {
+		hex.len() == 64
+			&& hex
+				.bytes()
+				.all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+	})
+}
+
 pub fn overlay_config(target: &mut Value, overrides: &Value) -> Result<()> {
 	let object = overrides
 		.as_object()

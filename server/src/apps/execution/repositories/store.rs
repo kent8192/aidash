@@ -1710,11 +1710,7 @@ impl Store {
 			{
 				standing.duty = duty;
 			}
-			let context = crate::context::Context {
-				binding_snapshot: Some(Box::new(snapshot)),
-				standing_instructions: Some(standing).filter(|standing| !standing.is_empty()),
-				..Default::default()
-			};
+			let context = crate::context::Context::admitted(snapshot, standing);
 			// Persist the local execution with the claim; no crash can strand a
 			// claimed task between the control API and its worker queue.
 			{

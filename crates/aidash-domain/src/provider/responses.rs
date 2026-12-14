@@ -244,6 +244,8 @@ mod tests {
 				parameters: json!({"type":"object"}),
 			}],
 			context: crate::provider::ModelContext::Native(NativeContext {
+				revision: Default::default(),
+				run_message_summary: None,
 				standalone: false,
 				attachments: vec![],
 				history: vec![NativeMessage::Assistant {

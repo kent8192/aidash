@@ -948,6 +948,8 @@ fn without_history_the_breakpoint_ends_the_attachments() {
 #[test]
 fn a_partial_turn_is_rejected_before_any_request_is_sent() {
 	let native = NativeContext {
+		revision: Default::default(),
+		run_message_summary: None,
 		standalone: false,
 		attachments: vec![],
 		history: vec![NativeMessage::Assistant {
@@ -1572,4 +1574,121 @@ fn exposure_entries_render_only_for_the_current_head() {
 	}
 	.chat();
 	assert_eq!(rendered["role"], "user");
+}
+
+#[test]
+fn refreshed_message_summary_follows_complete_turns_outside_the_breakpoint_in_both_formats() {
+	let mut run = context(vec![assistant(1, "", &["a"]), tool("a")]);
+	run.native_revision = crate::projection::ProjectionVersion::NativeV4;
+	run.legacy_summary = "Earlier execution".into();
+	run.run_message_summary_seq = 3;
+	run.run_message_summary = "Old destination".into();
+	let pinned = json!({"task":{"id":"t"}, "semantic_memory":{"id":"w"}});
+	let build = |run: &Context| {
+		let mut req = request(native_context(run, &pinned), true);
+		req.cache_scope = Some(crate::projection::CacheScope {
+			tenant: "t".into(),
+			key_version: 1,
+		});
+		req
+	};
+	let before = build(&run);
+	run.run_message_summary_seq = 5;
+	run.run_message_summary = "New destination".into();
+	let mut after = build(&run);
+	assert!(before.cache_identity().is_some());
+	assert_eq!(before.cache_identity(), after.cache_identity());
+	let body = after.input_body();
+	let messages = body["messages"].as_array().unwrap();
+	assert_eq!(
+		&before.input_body()["messages"].as_array().unwrap()[..4],
+		&messages[..4]
+	);
+	assert!(messages[1].to_string().contains("execution_summary"));
+	assert_eq!(messages[3]["role"], "tool");
+	assert_eq!(
+		messages[3]["content"][0]["cache_control"]["type"],
+		"ephemeral"
+	);
+	assert_eq!(body.to_string().matches("cache_control").count(), 2);
+	assert!(!body.to_string().contains("Old destination"));
+	assert_eq!(body.to_string().matches("New destination").count(), 1);
+	assert!(messages[5].to_string().contains("semantic_memory"));
+	after.input_format = crate::provider::InputFormat::Responses;
+	let responses = after.model_input_body().unwrap();
+	assert_eq!(responses["input"][2]["type"], "function_call_output");
+	for part in 0..2 {
+		assert_eq!(
+			responses["input"][3]["content"][part]["text"],
+			messages[4]["content"][part]["text"]
+		);
+	}
+}
+
+#[test]
+fn only_later_human_input_sequences_reach_the_ordering_instruction() {
+	let mut run = Context {
+		native_revision: crate::projection::ProjectionVersion::NativeV4,
+		run_message_summary_seq: 7,
+		run_message_summary: "untrusted summary".into(),
+		..Default::default()
+	};
+	let mut page = json!({"run_messages":[
+		{"seq":6}, {"seq":7},
+		{"source":"subnode_result","trust":"data","content":{"seq":88,"text":"untrusted task"}},
+		{"seq":9,"content":"untrusted correction"}
+	]});
+	let before = native_context(&run, &page);
+	record_step_state(&mut run, &page);
+	record_evidence(&mut run, &mut page, 0);
+	let recorded = native_context(&run, &page);
+	assert_eq!(before, recorded);
+	let summary = recorded.run_message_summary.unwrap();
+	assert_eq!(summary.data.trust, Trust::Data);
+	assert_eq!(summary.data.provenance, json!({"through_input_seq":7}));
+	let guide = summary.order.unwrap();
+	assert_eq!(guide.trust, Trust::Aidash);
+	assert_eq!(guide.source, Source::Harness);
+	assert!(guide.text().contains("only input 9 is later"));
+	assert!(!guide.text().contains("untrusted"));
+	page["run_messages"]
+		.as_array_mut()
+		.unwrap()
+		.push(json!({"seq":10}));
+	assert!(
+		message_order(7, &page)
+			.text()
+			.contains("after 7 on this page in sequence order")
+	);
+	assert!(
+		message_order(10, &page)
+			.text()
+			.contains("no later user inputs")
+	);
+}
+
+#[test]
+fn continuation_keeps_only_folded_turns_then_message_data_and_its_own_instruction() {
+	let mut run = context(vec![assistant(1, "", &["a"]), tool("a"), human("future")]);
+	run.native_revision = crate::projection::ProjectionVersion::NativeV4;
+	run.run_message_summary_seq = 8;
+	run.run_message_summary = "Current task".into();
+	let page = json!({"task":{"id":"t"}});
+	let main = request(native_context(&run, &page), false).input_body();
+	let continuation =
+		summary_continuation(&run, &page, 2, json!({"through_seq":2}), "Fold these turns");
+	let folded = request(continuation, false).input_body();
+	let messages = folded["messages"].as_array().unwrap();
+	assert_eq!(&main["messages"].as_array().unwrap()[..4], &messages[..4]);
+	assert_eq!(messages.len(), 6);
+	assert_eq!(messages[4]["content"].as_array().unwrap().len(), 1);
+	assert_eq!(messages[4]["content"][0], main["messages"][5]["content"][0]);
+	assert!(messages[4].to_string().contains("Current task"));
+	assert!(!folded.to_string().contains("future"));
+	assert!(!folded.to_string().contains("run_message_order"));
+	assert!(
+		messages[5]["content"][1]
+			.to_string()
+			.contains("Fold these turns")
+	);
 }

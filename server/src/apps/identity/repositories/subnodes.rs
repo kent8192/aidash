@@ -494,14 +494,14 @@ impl aidash_application::ports::subnodes::ManageScope for Management<'_> {
 		caller: Uuid,
 	) -> Result<()> {
 		use crate::apps::execution::models::subnodes::SubnodeMemberRecord;
-		let row = SubnodeMemberRecord {
-			subnode_id: subnode.id.0,
-			tenant: subnode.tenant.clone(),
-			agent_id: agent.id.clone(),
-			agent_version: agent.version.clone(),
-			added_by_run_id: caller,
-			added_at: Utc::now(),
-		};
+		let row = SubnodeMemberRecord::build()
+			.subnode_id(subnode.id.0)
+			.tenant(subnode.tenant.clone())
+			.agent_id(agent.id.clone())
+			.agent_version(agent.version.clone())
+			.added_by_run(caller)
+			.added_at(Utc::now())
+			.finish();
 		SubnodeMemberRecord::objects()
 			.insert_with_executor(self.access.tx.native_mut(), &row)
 			.await

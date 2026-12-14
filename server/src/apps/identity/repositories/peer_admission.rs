@@ -797,11 +797,7 @@ impl PeerAdmissionScope for Owned {
 				self.receiver.as_str(),
 			)
 			.await?;
-			let context = crate::context::Context {
-				binding_snapshot: Some(Box::new(snapshot)),
-				standing_instructions: Some(standing).filter(|standing| !standing.is_empty()),
-				..Default::default()
-			};
+			let context = crate::context::Context::admitted(snapshot, standing);
 			crate::database::native::query(&format!(
 				"{} ON CONFLICT DO NOTHING",
 				Query::insert()

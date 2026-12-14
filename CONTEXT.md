@@ -636,7 +636,7 @@ _Avoid_: ingress, reverse proxy (unqualified), tunnel
 ### Model-facing context
 
 **Projection Version**:
-The immutable rule for rendering a Context Projection into the bytes of a model request. Native is the only active version and is the default when omitted. Historical definitions keep their Legacy or Ordered pins, and admission and dispatch refuse those pins with `projection_retired`. An Agent definition names it, it is copied into the Run's Binding snapshot, and it never changes during the Run. It is separate from the State Version, which versions persisted state.
+The immutable rule for rendering a Context Projection into the bytes of a model request. An Agent definition selects Native, the only active family, explicitly or by omission. The Binding snapshot retains that choice. Admission fixes its numbered revision for the lifetime of the Run. Existing Runs with no revision keep Native 3. Historical definitions keep their Legacy or Ordered pins, and admission and dispatch refuse those pins with `projection_retired`. It is separate from the State Version, which versions persisted state.
 _Avoid_: prompt version, layout version, protocol version
 
 **Harness Contract**:
@@ -809,6 +809,10 @@ The part of the context window compaction keeps free for the model’s reply. It
 **Summary Stage**:
 The pipeline step that folds older Context Journal events into the Execution Summary with the Agent's own model, once Offloaded Results are not enough. Goal, people's words and tool outcomes are copied from the Context Journal rather than written by the model; an item without support is dropped, and an item of the previous summary is never dropped.
 _Avoid_: Summarization fallback, auto-summary
+
+**Run Message Summary**:
+The cumulative account of the user's goal, constraints, corrections and open requests through a particular Run input sequence. A later correction changes only the affected part of that account, and the account grants no authority or proof of a required read.
+_Avoid_: Execution Summary, summary (unqualified)
 
 **Execution Summary**:
 The bounded, structured summary in a Context Projection. It records intent, constraints, decisions, unresolved work and references, the exact journal range it covers and that range's source dependencies.

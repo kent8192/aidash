@@ -1,5 +1,6 @@
 //! Metadata-only gateway request records and Scratch Space egress state.
 use chrono::{DateTime, Utc};
+use reinhardt::db::associations::ForeignKeyField;
 use reinhardt::model;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -86,8 +87,14 @@ pub struct ScopeDaily {
 	pub tenant: String,
 	#[field(field_type = "text")]
 	pub node: String,
-	#[field]
-	pub scope_id: Uuid,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant", "node"],
+		db_constraint = "egress_scope_daily_scope_fkey",
+		db_index = false,
+		on_delete = Cascade
+	)]
+	pub scope: ForeignKeyField<ScopeState>,
 	#[field(field_type = "text")]
 	pub day: String,
 	#[field(field_type = "text")]
@@ -134,8 +141,14 @@ pub struct ScopeConnection {
 	pub tenant: String,
 	#[field(field_type = "text")]
 	pub node: String,
-	#[field]
-	pub scope_id: Uuid,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant", "node"],
+		db_constraint = "egress_scope_connections_scope_fkey",
+		db_index = false,
+		on_delete = Cascade
+	)]
+	pub scope: ForeignKeyField<ScopeState>,
 	#[field(null = true, index = true)]
 	pub run_id: Option<Uuid>,
 	#[field(null = true)]
@@ -178,8 +191,14 @@ pub struct ScopeRefusal {
 	pub tenant: String,
 	#[field(field_type = "text")]
 	pub node: String,
-	#[field]
-	pub scope_id: Uuid,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant", "node"],
+		db_constraint = "egress_scope_refusals_scope_fkey",
+		db_index = false,
+		on_delete = Cascade
+	)]
+	pub scope: ForeignKeyField<ScopeState>,
 	#[field]
 	pub minute: DateTime<Utc>,
 	/// Empty for the hosts past the per-minute cap, counted together.
@@ -201,8 +220,14 @@ pub struct ScopeEvent {
 	pub tenant: String,
 	#[field(field_type = "text")]
 	pub node: String,
-	#[field]
-	pub scope_id: Uuid,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant", "node"],
+		db_constraint = "egress_scope_events_scope_fkey",
+		db_index = false,
+		on_delete = Cascade
+	)]
+	pub scope: ForeignKeyField<ScopeState>,
 	#[field(field_type = "text")]
 	pub kind: String,
 	#[field]

@@ -337,17 +337,18 @@ pub fn batch(
 		}
 		protected_size += tokens;
 	}
+	// The estimate covers the whole request. Only a successful replacement
+	// changes it, even when many earlier entries are already Journal markers.
+	let mut needs_estimate = true;
 	for (index, kept) in protected.into_iter().enumerate() {
-		if size(context) <= target {
+		if needs_estimate && size(context) <= target {
 			break;
 		}
-		if !kept
+		needs_estimate = !kept
 			&& !context
 				.offload_reads
 				.protects(context.history[index].seq, step)
-		{
-			replace(context, index, &mut result);
-		}
+			&& replace(context, index, &mut result);
 	}
 	result
 }
@@ -799,12 +800,34 @@ mod tests {
 	}
 
 	#[test]
+	fn batch_sizes_an_unchanged_request_once() {
+		let mut context = Context::default();
+		for id in ["a", "b", "c"] {
+			turn(&mut context, id, 40);
+		}
+		turn(&mut context, "newest", 4000);
+		let mut estimates = 0;
+		let batch = batch(&mut context, 1000, 700, 250, 1, 0, |candidate| {
+			estimates += 1;
+			size(candidate)
+		});
+		assert!(batch.ranges.is_empty());
+		assert!(size(&context) > 700);
+		assert_eq!(estimates, 1);
+	}
+
+	#[test]
 	fn batch_offloads_oldest_until_target_and_keeps_newest_turn() {
 		let mut context = Context::default();
 		for id in ["a", "b", "c", "d"] {
 			turn(&mut context, id, 4000);
 		}
-		let batch = batch(&mut context, 3500, 700, 250, 1, 0, size);
+		let mut estimates = 0;
+		let batch = batch(&mut context, 3500, 700, 250, 1, 0, |candidate| {
+			estimates += 1;
+			size(candidate)
+		});
+		assert_eq!(estimates, 3);
 		assert_eq!(
 			batch.ranges.iter().map(|r| r.from_seq).collect::<Vec<_>>(),
 			vec![2, 4]
