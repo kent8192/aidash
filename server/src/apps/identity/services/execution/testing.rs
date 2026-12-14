@@ -265,6 +265,20 @@ pub async fn work_queue_evaluation_pass(
 	conductor::work_queues::evaluation_pass_at(f, now).await
 }
 
+/// Settle ready Work Queue items on `root_thread_id` directly so E2E tests
+/// can inspect the typed `Result` returned by the Goal Judge settlement path.
+/// Not a production entry point: no route calls it.
+#[doc(hidden)]
+pub async fn work_queue_settle_ready_items(
+	f: &Federation,
+	scope: &aidash_application::tenancy::TenancyScope,
+	root_thread_id: Uuid,
+	nonblocking_lock: bool,
+) -> Result<()> {
+	conductor::work_queues::judge::settle_ready_items(f, scope, root_thread_id, nonblocking_lock)
+		.await
+}
+
 /// Exercise Graph View reads with a resolved remote Participant and physical links.
 pub async fn replace_projected_topology(
 	f: &Federation,

@@ -1779,8 +1779,7 @@ async fn deliver_pending_item_work_inner(
 			Uuid::new_v4().simple()
 		);
 		let part_title = format!("{queue_name}/{item_id}/{recipient}");
-		let mut request_text = format!(
-			"{}\n\nIncoming Work:\n{}",
+		let mut request_text = participant_request(
 			item_task_instruction(
 				queue_name,
 				&recipient,
@@ -1790,7 +1789,8 @@ async fn deliver_pending_item_work_inner(
 				&criteria,
 				&doc_json,
 			),
-			joined
+			&joined,
+			predecessor_task.is_some(),
 		);
 		if let Some(written) = state.runtime.queues[queue_name].executions[item_id]
 			.playbook_instructions
@@ -3844,6 +3844,21 @@ fn resolve_participant_ref(
 	aidash_domain::registry::EntityRef::parse_short(raw)
 		.filter(|reference| !reference.is_latest())
 		.ok_or(Error::Forbidden)
+}
+
+fn participant_request(mut instruction: String, incoming: &str, replacement: bool) -> String {
+	instruction.push_str("\n\nIncoming Work:\n");
+	instruction.push_str(incoming);
+	if replacement {
+		instruction.push_str(
+			"\n\nReplacement Participant: This is a new Run. Feedback may refer to a previous Run. \
+			 Its private history is unavailable and its observations do not count as your evidence. \
+			 Inherited files prove only their presence. Make any required, permitted reads yourself \
+			 within the item limits, even if feedback assumes you already did. If a limit prevents \
+			 a required read, report the conflict. Do not repeat external effects.",
+		);
+	}
+	instruction
 }
 
 fn item_task_instruction(
@@ -6433,6 +6448,20 @@ mod tests {
 		topology::{self, team::can_enqueue, work_queue::QueueItemStatus},
 	};
 	use metrics_exporter_prometheus::PrometheusBuilder;
+
+	#[test]
+	fn replacement_separates_prior_feedback_from_current_evidence() {
+		let feedback = "You already read the image. Use the previous reading.";
+		let first = participant_request("Read once.".into(), feedback, false);
+		assert_eq!(first, format!("Read once.\n\nIncoming Work:\n{feedback}"));
+
+		let next = participant_request("Read once.".into(), feedback, true);
+		assert!(next.starts_with(&first));
+		assert!(next.ends_with("Do not repeat external effects."));
+		assert!(next.contains("new Run"));
+		assert!(next.contains("permitted reads"));
+		assert!(next.contains("item limits"));
+	}
 
 	#[test]
 	fn candidates_share_the_file_name_and_drop_the_work_prefix() {
