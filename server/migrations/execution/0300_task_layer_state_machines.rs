@@ -184,10 +184,21 @@ pub(super) fn migration() -> Migration {
 			column: "gone_at".into(),
 			old_definition: Some(ColumnDefinition::new("gone_at", FieldType::TimestampTz).with_not_null(false)),
 		})
-		// A Pod whose volume is gone holds no storage reservation.
-		.add_operation(Operation::DropConstraint {
+		// A Pod whose volume is gone holds no storage reservation. Each
+		// replaced constraint names its old definition so the migration
+		// reverses.
+		.add_operation(Operation::DropConstraintDefinition {
 			table: "execution_task_pods".into(),
-			constraint_name: "execution_task_pods_valid".into(),
+			constraint: Constraint::Check {
+				name: "execution_task_pods_valid".into(),
+				expression: "generation > 0 AND cpu_millis > 0 AND memory_bytes > 0 AND \
+	                    storage_bytes > 0 AND (task_id IS NULL) = (layer_id IS NULL) AND \
+	                    state IN \
+	                    ('provisioning','pooled','running','draining','stopped','lost') \
+	                    AND (state <> 'pooled' OR task_id IS NULL) AND (state <> 'running' \
+	                    OR task_id IS NOT NULL)"
+					.into(),
+			},
 		})
 		.add_operation(Operation::AddConstraintDefinition {
 			table: "execution_task_pods".into(),
@@ -248,9 +259,17 @@ pub(super) fn migration() -> Migration {
 			mysql_options: None,
 		})
 		// A final copy names no Stint.
-		.add_operation(Operation::DropConstraint {
+		.add_operation(Operation::DropConstraintDefinition {
 			table: "execution_layer_checkpoints".into(),
-			constraint_name: "execution_layer_checkpoints_id_fk".into(),
+			constraint: Constraint::ForeignKey {
+				name: "execution_layer_checkpoints_id_fk".into(),
+				columns: vec!["tenant".into(), "id".into()],
+				referenced_table: "stints".into(),
+				referenced_columns: vec!["tenant".into(), "id".into()],
+				on_delete: ForeignKeyAction::Cascade,
+				on_update: ForeignKeyAction::NoAction,
+				deferrable: None,
+			},
 		})
 		.add_operation(Operation::AddConstraintDefinition {
 			table: "execution_layer_checkpoints".into(),
@@ -264,9 +283,14 @@ pub(super) fn migration() -> Migration {
 					deferrable: None,
 				},
 		})
-		.add_operation(Operation::DropConstraint {
+		.add_operation(Operation::DropConstraintDefinition {
 			table: "execution_layer_checkpoints".into(),
-			constraint_name: "execution_layer_checkpoints_state".into(),
+			constraint: Constraint::Check {
+				name: "execution_layer_checkpoints_state".into(),
+				expression: "state IN ('pending','uploaded','saved','network','lost','missing') AND \
+	                    ((digest IS NOT NULL) = (state IN ('saved','uploaded')))"
+					.into(),
+			},
 		})
 		.add_operation(Operation::AddConstraintDefinition {
 			table: "execution_layer_checkpoints".into(),
@@ -391,10 +415,14 @@ pub(super) fn migration() -> Migration {
 			mysql_options: None,
 			operator_class: None,
 		})
-		// Forced RLS and the Stint-end trigger are PostgreSQL DDL that Reinhardt
-		// Query cannot express.
+		// Forced RLS requires PostgreSQL DDL.
 		.add_operation(Operation::RunSQL {
 			sql: include_str!("sql/forward/0300_task_layer_state_machines.sql").into(),
 			reverse_sql: Some(include_str!("sql/backward/0300_task_layer_state_machines.sql").into()),
+		})
+		// The Stint-end trigger is PostgreSQL DDL that Reinhardt Query cannot express.
+		.add_operation(Operation::RunSQL {
+			sql: include_str!("sql/forward/0300_stint_end_trigger.sql").into(),
+			reverse_sql: Some(include_str!("sql/backward/0300_stint_end_trigger.sql").into()),
 		})
 }
