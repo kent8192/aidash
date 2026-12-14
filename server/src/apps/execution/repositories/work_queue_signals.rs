@@ -131,20 +131,41 @@ pub(crate) async fn is_sibling_item_task(
 ) -> Result<bool> {
 	let found: Vec<Present> = rows(
 		executor,
-		item_run(run)
-			.join(
-				JoinType::InnerJoin,
-				TableRef::table_alias(Alias::new("tasks"), Alias::new("candidate")),
-				Expr::col(("candidate", "tenant")).equals(("t", "tenant")),
-			)
-			.and_where(Expr::col(("candidate", "id")).eq(Expr::value(task)))
-			.and_where(
-				Expr::col(("candidate", "work_queue_item_task_id"))
-					.ne(Expr::col(("t", "work_queue_item_task_id"))),
-			),
+		sibling_item_tasks(run).and_where(Expr::col(("candidate", "id")).eq(Expr::value(task))),
 	)
 	.await?;
 	Ok(!found.is_empty())
+}
+
+/// An ordinary Agent update can name its publisher without a Task completion.
+/// Correlate the stored message with its publisher in the delivery query so
+/// this check adds no round trip per message or creation event.
+pub(crate) fn sibling_item_publisher(run: Uuid) -> reinhardt::query::SelectStatement {
+	sibling_item_tasks(run)
+		.join(
+			JoinType::InnerJoin,
+			TableRef::table_alias(Alias::new("task_executions"), Alias::new("publisher")),
+			Condition::all()
+				.add(Expr::col(("publisher", "task_id")).equals(("candidate", "id")))
+				.add(Expr::col(("publisher", "tenant")).equals(("candidate", "tenant"))),
+		)
+		.and_where(Expr::col(("publisher", "id")).equals(("messages", "run_id")))
+		.and_where(Expr::col(("publisher", "tenant")).equals(("messages", "tenant")))
+		.to_owned()
+}
+
+fn sibling_item_tasks(run: Uuid) -> reinhardt::query::SelectStatement {
+	item_run(run)
+		.join(
+			JoinType::InnerJoin,
+			TableRef::table_alias(Alias::new("tasks"), Alias::new("candidate")),
+			Expr::col(("candidate", "tenant")).equals(("t", "tenant")),
+		)
+		.and_where(
+			Expr::col(("candidate", "work_queue_item_task_id"))
+				.ne(Expr::col(("t", "work_queue_item_task_id"))),
+		)
+		.to_owned()
 }
 
 fn item_run(run: Uuid) -> reinhardt::query::SelectStatement {

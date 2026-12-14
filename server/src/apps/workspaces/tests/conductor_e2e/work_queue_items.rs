@@ -643,6 +643,14 @@ async fn final_enqueue_two_readers_ask_reviewers_reverse_returns_pass_to_collect
 			),
 		]),
 	);
+	// Ordinary text beside a tool call produces a message and a creation event
+	// on the shared team Thread, without a Task completion or a team notice.
+	const UPDATE: &str = "Second scan margin checked.";
+	let mut reply = call(
+		"work_return",
+		json!({"content":"Page-2 review approved (200).","question":null,"request_id":null}),
+	);
+	reply["content"] = json!(UPDATE);
 	plan.item_seats.insert(
 		("page-2".into(), "reviewer".into()),
 		VecDeque::from([
@@ -666,10 +674,7 @@ async fn final_enqueue_two_readers_ask_reviewers_reverse_returns_pass_to_collect
 				"work_return",
 				json!({"content":"Stale Ask address","question":null,"request_id":"req-old"}),
 			),
-			call(
-				"work_return",
-				json!({"content":"Page-2 review approved (200).","question":null,"request_id":null}),
-			),
+			reply,
 		]),
 	);
 
@@ -731,6 +736,18 @@ async fn final_enqueue_two_readers_ask_reviewers_reverse_returns_pass_to_collect
 			"feeder must wait for the full wave before receiving manifest"
 		);
 	}
+
+	let update: Uuid = query_scalar(
+		&Query::select()
+			.column("id")
+			.from("messages")
+			.and_where(Expr::col("content").eq(UPDATE))
+			.and_where(Expr::col("completion").is_null())
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
+	.await
+	.expect("reviewer's ordinary update must be published");
 
 	// Step 2: Release page-1's reviewer so page-1 completes and streams to collector.
 	wait_and_answer_human(
@@ -868,6 +885,37 @@ async fn final_enqueue_two_readers_ask_reviewers_reverse_returns_pass_to_collect
 		"both Item Asks need exact publisher outputs"
 	);
 
+	// An event can journal the author's Run as well as the message itself.
+	let author: Uuid = query_scalar(
+		&Query::select()
+			.column("run_id")
+			.from("messages")
+			.and_where(Expr::col("id").eq(Expr::value(update)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
+	.await
+	.unwrap();
+	let readers: Vec<Uuid> = query_scalar(
+		&Query::select()
+			.column("run_id")
+			.from("authorization_run_reads")
+			.and_where(
+				Expr::col("resource_id")
+					.eq(Expr::value(update))
+					.or(Expr::col("resource_id").eq(Expr::value(author))),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
+	.await
+	.unwrap();
+	let (_, first) = item_runs_and_tasks(&scenario, PAGES_QUEUE, "page-1").await;
+	assert!(!first.is_empty());
+	assert!(
+		first.iter().all(|r| !readers.contains(&r.id)),
+		"sibling read the update or its author"
+	);
 	let guard = shared.lock().unwrap();
 	assert_eq!(guard.item_judge_calls.get("page-1").copied(), Some(2));
 	assert_eq!(guard.item_judge_calls.get("page-2").copied(), Some(1));
@@ -889,6 +937,7 @@ async fn final_enqueue_two_readers_ask_reviewers_reverse_returns_pass_to_collect
 	// Its host-authored notice must stay out of shared Thread evidence too.
 	for role in ["reader", "reviewer"] {
 		for prompt in &guard.seen_prompts[&(role.into(), Some("page-1".into()))] {
+			assert!(!prompt.contains(UPDATE), "{role}");
 			assert!(!prompt.contains("Read page 2 total 200."), "{role}");
 			assert!(!prompt.contains("Page 2 reviewed output."), "{role}");
 			assert!(!prompt.contains("Page-2 review approved (200)."), "{role}");
