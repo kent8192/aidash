@@ -1,0 +1,472 @@
+//! Durable work and delivery state for a single item (ADR 0209).
+use super::QueueEvent;
+use crate::{
+	role_prompts::Pinned as RolePrompt,
+	topology::{Topology, team::Work},
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use uuid::Uuid;
+
+/// Only references cross the Journal. Attachment reads use current access.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Exchange {
+	pub source: Uuid,
+	pub thread: Uuid,
+	pub publisher: Uuid,
+	pub sender: String,
+}
+
+/// Lifecycle phase of one isolated Work Queue Item internal Topology execution (ADR 0209).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemPhase {
+	Pending,
+	Running,
+	ReadyForCrossQueue,
+	WaitingForCorrection,
+	WaitingForRecovery,
+	ReadyToJudge,
+	JudgmentHold,
+	AwaitingFold,
+	Completed,
+	Failed,
+	Cancelled,
+}
+
+impl ItemPhase {
+	pub fn is_terminal(self) -> bool {
+		matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+	}
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemParticipantKind {
+	Agent,
+	ExternalAgent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemParticipantStatus {
+	Waiting,
+	Working,
+	Returned,
+	RetryPending,
+	Completed,
+	Failed,
+	Cancelled,
+}
+
+impl ItemParticipantStatus {
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Waiting => "waiting",
+			Self::Working => "running",
+			Self::Returned => "returned",
+			Self::RetryPending => "retry_pending",
+			Self::Completed => "completed",
+			Self::Failed => "failed",
+			Self::Cancelled => "cancelled",
+		}
+	}
+
+	pub fn is_terminal(self) -> bool {
+		matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+	}
+}
+
+/// A Participant child Task created on demand inside one Work Queue Item.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ItemParticipant {
+	pub name: String,
+	pub kind: ItemParticipantKind,
+	pub task: Uuid,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub run: Option<Uuid>,
+	pub status: ItemParticipantStatus,
+	#[serde(default)]
+	pub attempts: u32,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub wait_reason: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub role_prompt: Option<RolePrompt>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenRequestKind {
+	Internal,
+	ExternalMember,
+	ExternalNode,
+}
+
+/// Active `ask` request originating inside a Work Queue Item, identified by `request_id`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OpenRequest {
+	pub request_id: String,
+	pub asker: String,
+	pub asker_task: Uuid,
+	pub target: String,
+	pub thread: String,
+	pub kind: OpenRequestKind,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub child_task_id: Option<Uuid>,
+}
+
+/// Cross-queue pass or corrective Back Pass staged until the local Item Tasks complete cleanly.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PendingCrossQueue {
+	pub from_queue: String,
+	pub target_queue: String,
+	pub entries: BTreeSet<String>,
+	pub is_back: bool,
+	pub summary: String,
+	pub work: Work,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub source_member: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ItemSourceLink {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub from_queue: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub from_item_id: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub member: Option<String>,
+	#[serde(default)]
+	pub is_back: bool,
+}
+
+/// A seat can be replaced without replacing the Item Task.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemSource {
+	pub task: Uuid,
+	pub run: Uuid,
+	pub attempt: u32,
+}
+
+impl ItemParticipant {
+	pub fn source(&self) -> Option<ItemSource> {
+		Some(ItemSource {
+			task: self.task,
+			run: self.run?,
+			attempt: self.attempts,
+		})
+	}
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FirstReading {
+	pub participant: String,
+	pub origin: ItemSource,
+	pub image: crate::media::PageImageSelection,
+	pub text: String,
+}
+
+/// A routed answer proves what the outside expert sent, never how they obtained it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RoutedReply {
+	pub sender: String,
+	pub recipient: ItemSource,
+	pub task: Uuid,
+	pub run: Option<Uuid>,
+	pub text: String,
+}
+
+/// Isolated durable runtime state for one Work Queue Item's internal Topology (ADR 0209).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ItemExecution {
+	/// References are scoped to this execution, including when a notice batches results.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub deliveries: BTreeMap<Uuid, super::delivery::Delivery>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub submitter_task: Option<Uuid>,
+	pub item_id: String,
+	pub revision: i64,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub document: Option<Topology>,
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub playbook_instructions: BTreeMap<String, String>,
+	#[serde(default)]
+	pub entries: BTreeSet<String>,
+	#[serde(default)]
+	pub links: BTreeMap<String, Uuid>,
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub files: BTreeMap<String, Vec<Exchange>>,
+	/// Exchanges already delivered to a Participant's current Run. A replacement
+	/// Run cannot read them, so it receives them again under its own key.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub delivered_files: BTreeMap<String, Vec<Exchange>>,
+	pub phase: ItemPhase,
+	#[serde(default)]
+	pub work: Work,
+	#[serde(default)]
+	pub held_outside: Work,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub initial_work: Option<Work>,
+	#[serde(default)]
+	pub participants: BTreeMap<String, ItemParticipant>,
+	#[serde(default)]
+	pub participant_outputs: BTreeMap<String, String>,
+	#[serde(default)]
+	pub evidence_requirements: Vec<crate::topology::EvidenceRequirement>,
+	#[serde(default)]
+	pub output_sources: BTreeMap<String, ItemSource>,
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub routed_replies: BTreeMap<String, RoutedReply>,
+	#[serde(default)]
+	pub participant_start: BTreeMap<String, u64>,
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub correction_links: BTreeMap<String, String>,
+	#[serde(default)]
+	pub readings: Vec<FirstReading>,
+	#[serde(default)]
+	pub evidence_history: Vec<serde_json::Value>,
+	#[serde(default)]
+	pub judge_generation: u64,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub judge_until: Option<chrono::DateTime<chrono::Utc>>,
+	#[serde(default)]
+	pub deferred_notices: Vec<PendingItemNotice>,
+
+	#[serde(default)]
+	pub open_requests: Vec<OpenRequest>,
+	#[serde(default)]
+	pub judge_not_yet_attempts: u32,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub pending_cross_queue: Option<PendingCrossQueue>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub last_exit_participant: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub source_link: Option<ItemSourceLink>,
+	#[serde(default)]
+	pub history: Vec<QueueEvent>,
+	#[serde(default)]
+	pub next_seq: u64,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub last_error: Option<String>,
+	#[serde(default)]
+	pub pending_notices: Vec<PendingItemNotice>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PendingItemNotice {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub recipient: Option<String>,
+	pub messages: Vec<String>,
+}
+
+impl ItemExecution {
+	pub fn requirement(&self, queue: &str) -> Option<&crate::topology::AcceptanceRequirement> {
+		self.document
+			.as_ref()?
+			.load_balancing
+			.iter()
+			.find(|q| q.queue == queue)?
+			.acceptance
+			.as_ref()
+	}
+
+	pub fn acceptance_met(&self, queue: &str) -> bool {
+		let Some(required) = self.requirement(queue) else {
+			return true;
+		};
+		required.recipients.iter().all(|name| {
+			let mut matching = self
+				.deliveries
+				.values()
+				.filter(|d| d.recipient == *name)
+				.peekable();
+			matching.peek().is_some()
+				&& matching.all(|d| {
+					d.delivered()
+						&& d.state() == super::delivery::DecisionState::Accepted
+						&& (!required.require_evidence || d.verified_at_acceptance)
+				})
+		})
+	}
+
+	pub fn needs_follow_up(&self, queue: &str) -> bool {
+		self.phase == ItemPhase::Completed
+			&& (self.deliveries.values().any(|d| d.waiting_for_evidence)
+				|| !self.acceptance_met(queue)
+					&& self.deliveries.values().any(|d| {
+						!d.reported_block
+							&& self
+								.requirement(queue)
+								.is_some_and(|r| r.recipients.contains(&d.recipient))
+							&& d.state() != super::delivery::DecisionState::Accepted
+					}))
+	}
+
+	pub fn new(item_id: impl Into<String>, revision: i64, entries: BTreeSet<String>) -> Self {
+		Self {
+			deliveries: BTreeMap::new(),
+			submitter_task: None,
+			item_id: item_id.into(),
+			revision,
+			document: None,
+			playbook_instructions: BTreeMap::new(),
+			links: BTreeMap::new(),
+			files: BTreeMap::new(),
+			delivered_files: BTreeMap::new(),
+			entries,
+			phase: ItemPhase::Pending,
+			work: Default::default(),
+			held_outside: Default::default(),
+			initial_work: None,
+			participants: BTreeMap::new(),
+			participant_outputs: BTreeMap::new(),
+			evidence_requirements: Default::default(),
+			output_sources: Default::default(),
+			routed_replies: Default::default(),
+			participant_start: Default::default(),
+			correction_links: Default::default(),
+			readings: Default::default(),
+			evidence_history: Default::default(),
+			judge_generation: Default::default(),
+			judge_until: None,
+			deferred_notices: Default::default(),
+
+			open_requests: Vec::new(),
+			judge_not_yet_attempts: 0,
+			pending_cross_queue: None,
+			last_exit_participant: None,
+			source_link: None,
+			history: Vec::new(),
+			next_seq: 0,
+			last_error: None,
+			pending_notices: Vec::new(),
+		}
+	}
+
+	pub fn record_output(&mut self, name: &str, text: String) {
+		if let Some(origin) = self
+			.participants
+			.get(name)
+			.and_then(ItemParticipant::source)
+		{
+			self.output_sources.insert(name.into(), origin);
+		} else {
+			self.output_sources.remove(name);
+		}
+		self.participant_outputs.insert(name.into(), text);
+	}
+
+	pub fn record_reply(
+		&mut self,
+		request: &str,
+		sender: &str,
+		task: Uuid,
+		run: Option<Uuid>,
+		text: &str,
+	) {
+		if let Some(open) = self
+			.open_requests
+			.iter()
+			.find(|r| r.request_id == request && r.target == sender)
+			&& let Some(recipient) = self
+				.participants
+				.get(&open.asker)
+				.and_then(ItemParticipant::source)
+			&& recipient.task == open.asker_task
+		{
+			self.routed_replies.insert(
+				request.into(),
+				RoutedReply {
+					sender: sender.into(),
+					recipient,
+					task,
+					run,
+					text: text.into(),
+				},
+			);
+		}
+	}
+
+	pub fn replace_participant(&mut self, name: &str) {
+		if let Some(old) = self
+			.participants
+			.get(name)
+			.and_then(ItemParticipant::source)
+		{
+			self.routed_replies
+				.retain(|_, reply| reply.recipient != old);
+		}
+		self.participant_start
+			.insert(name.into(), self.next_seq + 1);
+		// Exchanges are visible only to the Run they were delivered to. Queue
+		// them again, ahead of any still undelivered, for the replacement Run.
+		if let Some(mut replay) = self.delivered_files.remove(name) {
+			let pending = self.files.entry(name.into()).or_default();
+			replay.append(pending);
+			*pending = replay;
+		}
+		self.participant_outputs.remove(name);
+		self.output_sources.remove(name);
+		self.readings.retain(|r| r.participant != name);
+	}
+
+	#[allow(clippy::too_many_arguments)]
+	pub fn push_event(
+		&mut self,
+		operation: impl Into<String>,
+		from: Option<String>,
+		to: Option<String>,
+		thread: Option<String>,
+		round: Option<u64>,
+		request_id: Option<String>,
+		reason: Option<String>,
+	) {
+		self.next_seq = self.next_seq.max(self.history.len() as u64) + 1;
+		let operation = operation.into();
+		// Graph View and Replay expose routing metadata. Message text stays
+		// on the corresponding Thread, under its own access checks.
+		let reason = match operation.as_str() {
+			"ask" | "work_return" | "pass" | "back_pass" | "write_note" | "host_return" => None,
+			_ => reason,
+		};
+		self.history.push(QueueEvent {
+			seq: self.next_seq,
+			operation,
+			from,
+			to,
+			thread,
+			round,
+			request_id,
+			reason,
+		});
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn exchange(source: Uuid) -> Exchange {
+		Exchange {
+			source,
+			thread: Uuid::new_v4(),
+			publisher: Uuid::new_v4(),
+			sender: "agent:a".into(),
+		}
+	}
+
+	#[test]
+	fn a_replacement_run_receives_every_exchange_its_predecessor_received() {
+		let (delivered, waiting) = (Uuid::new_v4(), Uuid::new_v4());
+		let mut exec = ItemExecution::new("i1", 1, BTreeSet::from(["ocr".to_owned()]));
+		exec.delivered_files
+			.insert("ocr".into(), vec![exchange(delivered)]);
+		exec.files.insert("ocr".into(), vec![exchange(waiting)]);
+
+		exec.replace_participant("ocr");
+
+		let queued: Vec<_> = exec.files["ocr"].iter().map(|e| e.source).collect();
+		assert_eq!(queued, [delivered, waiting]);
+		assert!(exec.delivered_files.is_empty());
+	}
+}

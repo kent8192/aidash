@@ -389,9 +389,10 @@ fn check_break_paths(
 }
 
 /// Every Work Queue body must be a closed subgraph: external threads may only
-/// enter through its entry points and leave through its exit points, and no
-/// board may span across a queue boundary (ADR 0193).
+/// enter through its entry points and leave through its exit points, no ask may
+/// enter from outside, and no board may span across a queue boundary (ADR 0193, ADR 0209).
 fn check_closed_queues(doc: &Topology, c: &mut Check<'_>) {
+	let entry_points: BTreeSet<&str> = doc.entry_points.iter().map(String::as_str).collect();
 	for (i, q) in queued_slots(doc).into_iter().enumerate() {
 		if q.entries.is_empty() || q.exits.is_empty() {
 			c.error(
@@ -403,8 +404,35 @@ fn check_closed_queues(doc: &Topology, c: &mut Check<'_>) {
 					q.queue
 				),
 			);
+		} else {
+			for (ep_idx, ep) in doc.entry_points.iter().enumerate() {
+				if q.members.contains(ep.as_str()) && !q.entries.contains(ep.as_str()) {
+					c.error(
+						Rule::WorkQueues,
+						"queue_boundary_entry",
+						format!("/entry_points/{ep_idx}"),
+						format!(
+							"Topology entry point {ep:?} is inside Work Queue {:?} but is not one of its entry points {:?}.",
+							q.queue, q.entries
+						),
+					);
+				}
+			}
+			if doc.load_balancing[i].source.is_some()
+				&& !q.entries.iter().any(|e| entry_points.contains(e.as_str()))
+			{
+				c.error(
+					Rule::WorkQueues,
+					"queue_source_no_entry",
+					format!("/load_balancing/{i}/source"),
+					format!(
+						"Work Queue {:?} declares a `source` but none of its entry points {:?} are listed in `entry_points`.",
+						q.queue, q.entries
+					),
+				);
+			}
 		}
-		for (i, t) in doc.threads.iter().enumerate() {
+		for (t_idx, t) in doc.threads.iter().enumerate() {
 			let has_in = t
 				.participants
 				.iter()
@@ -416,7 +444,7 @@ fn check_closed_queues(doc: &Topology, c: &mut Check<'_>) {
 			if !(has_in && has_out) {
 				continue;
 			}
-			let path = format!("/threads/{i}");
+			let path = format!("/threads/{t_idx}");
 			if t.participants.len() >= 3 || t.wake.is_some() {
 				c.error(
 					Rule::WorkQueues,
@@ -432,6 +460,17 @@ fn check_closed_queues(doc: &Topology, c: &mut Check<'_>) {
 				for (j, [from, to]) in pairs.iter().enumerate() {
 					let from_in = q.members.contains(from.as_str());
 					let to_in = q.members.contains(to.as_str());
+					if kind == "ask" && !from_in && to_in {
+						c.error(
+							Rule::WorkQueues,
+							"queue_incoming_ask",
+							format!("{path}/ask/{j}"),
+							format!(
+								"{from:?} cannot ask {to:?} inside Work Queue {:?}: the target Participant alone cannot identify an item. Use a pass pair or `queue_enqueue` to submit new work.",
+								q.queue
+							),
+						);
+					}
 					if !from_in && to_in && !q.entries.contains(to.as_str()) {
 						c.error(
 							Rule::WorkQueues,

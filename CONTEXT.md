@@ -135,7 +135,7 @@ Something a Run read, recorded with the Run: a Task, Message, memory record or d
 _Avoid_: provenance, taint, dependency (unqualified)
 
 **Unconfirmed item**:
-An item left out of a list, search or tool result because a Node holding one of its Read dependencies did not answer. The response says how many there are for each Node; it is not a refusal, and the item can still turn out to be refused once that Node answers.
+An item withheld because a Node holding one of its Read dependencies did not answer. Once the Node answers, the reader may gain access or receive a refusal.
 _Avoid_: hidden item, omitted item, missing item
 
 ### Bring your own key (BYOK)
@@ -331,11 +331,14 @@ _Avoid_: plan, edition, level
 One piece of requested work in a Workspace, such as "total last month's sales sheet". A Task may have a parent and depend on other Tasks; it is completed, failed or abandoned as a whole.
 _Avoid_: job, ticket, request (unqualified)
 
-**Task Dependency** (per-Task Topologies, ADR 0177):
-A prerequisite that names a result one Task needs from another, such as a deliverable version or a decision to approve publication. It identifies who confirms that result for the receiving Task.
+**Task Dependency** (ADRs 0177 and 0213):
+A prerequisite that names a result one Task needs from another and who confirms it, such as an editor approving a particular draft for publication. A confirmed version retains its original source even after the producing Task leaves the active plan.
 
 **Task Plan** (ADR 0177):
 The committed Tasks, Topologies and Task Dependencies through which a Root Task pursues its Goal.
+
+**Task Plan read** (ADR 0116):
+One view of a Root Task's plan and progress under the reader's authority. A person can see a partial view while a dependency remains unconfirmed, but the Conductor needs a complete view of the information it may read.
 
 **Unassigned Task**:
 An open Task that nobody is working on or can start: none of its Runs is under way, no other Node has taken it and no generated specialist awaits approval for it, or it has been handed over but waits on another Unassigned Task. When only Unassigned Tasks are left under a Run's Task, the Run tells its model about each one once. If the model gives a final answer again, those created by Runs of that Task are abandoned as it completes, and a person is asked about any others.
@@ -708,7 +711,7 @@ _Avoid_: rate limit error, outage (that is a Shared Outage)
 A Run waiting without a worker for a dependency to recover. Budget waits and Sleep belong to the individual Run. Attempts during a service outage incur no charge and consume no turn. After 24 hours of outage the Run pauses for a person to resume it.
 
 **Command Admission**:
-The check that an Execution Pod has a foreground command slot and enough free memory and threads to start work.
+The check that an Execution Pod has a foreground command slot, enough free memory and threads, and sufficient storage for the kind of command requested. A Task can still inspect its Layer and free space while new writes are on hold.
 
 **System Change**:
 An observed addition, modification or removal in an Execution Pod's writable system files. The record names the active command or lists candidates when commands overlap.
@@ -976,8 +979,8 @@ _Avoid_: Permission rule, Advance Approval, pre-approval, standing approval, all
 How long one person's Runs wait for an answer to their model's question before continuing without one, on the model's own judgment. A person sets it for all their Runs, there is none by default, and it never applies to Completion Reviews, failed subtasks, Unassigned Tasks or reconciling an uncertain tool call.
 _Avoid_: question timeout, Human Request timeout
 
-**Human Request**:
-A Run's request for a person's answer, such as its model's question, an approval its model asks for itself or a request for information, which the Run waits on until it is answered. Tool call approvals and Elicitations are not Human Requests.
+**Human Request** (ADRs 0074 and 0213):
+A question or request for approval that a Run waits for a person to answer, excluding Tool call approvals and Elicitations. When a Topology Migration transfers a request for information, the successor receives the answer and the question keeps its identity and history.
 _Avoid_: human question, prompt, approval card
 
 **Sampling approval**:
@@ -1173,8 +1176,16 @@ The order in which a model resolves conflicting directions: the Harness Contract
 _Avoid_: priority, override order, trust order
 
 **Goal**:
-The completion condition of one Task, supplied by its requester, its Duty's procedure or the Agent that created it. Required shell commands appear as inline code spans in backticks. Aidash checks the publications and newest matching command results when the Agent stops. If those checks pass and the Agent did not declare `could_not`, the Goal judge uses the Aidash record and the transcript to return met, not yet met or impossible.
+The completion condition of one Task, supplied by its requester, its Duty's procedure or the Agent that created it. For an Item Task the Goal covers the combined result and includes any Evidence Requirements.
 _Avoid_: Completion Condition, Duty Goal, Completion Policy, acceptance criteria
+
+**Goal judge** (ADRs 0161 and 0211):
+The separate model that assesses whether a Goal is met, not yet met or impossible when Aidash's checks pass. It uses the working transcript and Aidash's records for an ordinary Task, or the combined result and Item Evidence for an Item Task.
+_Avoid_: Approval Judge, Completion Gate
+
+**Required command** (ADRs 0161 and 0211):
+A shell command whose newest matching execution must succeed for the Goal to be met. An Item Task names it in an Evidence Requirement, while other Tasks name it in an inline code span in the Goal.
+_Avoid_: command example, suggested command
 
 **Completion Message**:
 The Thread message that records a Task's final answer, Deliverable, any declared outcome and reason, and any terminal Goal verdict. A `could_not` declaration produces a Completion Message with the Agent's reason.
@@ -1236,6 +1247,18 @@ A pause on a Participant's sends in one Subnode after repeated identical sends o
 The structure of one Subnode: its Participants, the Threads that link them, who may ask or pass work to whom, the Back Passes that close its intended cycles, its Entry Points and Exit Points, and any Work Queues bound to their members by `load_balancing` declarations. The Conductor writes it as one document, and the written Threads are the whole structure: it names no shape, and the host validates the whole document without checking it against any shape.
 _Avoid_: team structure, Graph View (the picture of it), Cluster Node topology
 
+**Topology Migration** (ADR 0213):
+The Conductor's plan for what happens to existing work whenever a running Topology changes, within one Task or across Tasks in the same Root Task. Work keeps its assignment unless the plan explicitly moves or ends it, and all changes take effect together.
+_Avoid_: migration (unqualified), Topology Request (the request for a change)
+
+**Topology Migration mode** (ADR 0213):
+The Root Task setting that determines when a person must authorize a Topology Migration. Automatic follows the ordinary approval rules, Approval Required calls for a person's decision on each plan, and Fixed keeps the structure in place until a person permits a change.
+_Avoid_: Approval Mode (the separate rules for Agent actions)
+
+**Piece of work** (ADR 0213):
+An assignment that a Participant holds and owes a result for. It can change hands without changing identity, and several pieces can belong to the same Task.
+_Avoid_: Participant (the holder), Task (the whole request or a separately judged part of it)
+
 **Shape** (ADR 0207):
 A named example structure (one, chain, star, tree, ring, mesh, board) that the conducting guide offers the Conductor. It is not part of a Topology, and the host never checks whether a Topology matches one; the Conductor departs from them whenever another structure fits the task better.
 _Avoid_: team type, archetype
@@ -1244,9 +1267,69 @@ _Avoid_: team type, archetype
 A pass pair declared as closing an intended cycle in a Topology. Every cycle contains at least one. It may carry a number of rounds, the most times one piece of work can take it; without one the loop is unbounded. It is either fixed, taken with the holder's other passes until its rounds are used up, or break/continue, where the holder's Agent chooses on each pass to go round again or to leave. An unbounded Back Pass is always break/continue, and the Tenant's round limit stops it as an emergency stop.
 _Avoid_: back edge, loop (the whole cycle), ring
 
-**Work Queue** (ADR 0193, #1403):
-A named queue, bound by its `load_balancing` declaration to member Participants of a Topology, whose structured Task items run as independent child Tasks. Its entries, exits and upstream follow from the pass pairs that cross its members' boundary (ADR 0207). Its concurrency grows with healthy model responses and shrinks on congestion signals, never on how items turn out. Each item succeeds when its Goal is met, taken from the item's own Completion Criteria or else the queue's, and completed items Fold their Task Layers before a combined manifest returns. A stopped Subnode's queues close and dispatch nothing new.
+**Work Queue** (ADRs 0193, 0207 and 0209, #1403):
+A named queue of independent Work Queue Items bound to a set of Participants in a Topology. Passes across the boundary identify its upstream Participants, entries and exits. A stopped Subnode's queues close and dispatch nothing new.
 _Avoid_: Worker Pool, Batch, Job Queue
+
+**Work Queue Item** (ADR 0209):
+One unit of work that runs the queue's internal Topology independently. Its Threads, outstanding Asks, joins and Back Pass rounds belong to that item alone.
+_Avoid_: Participant, Run, wave
+
+**Item Task** (ADRs 0209 and 0211):
+The child Task responsible for one Work Queue Item and its combined result. Its Goal combines the item's written Completion Criteria (the queue's when omitted) with the Evidence Requirements of both the queue and the item.
+_Avoid_: Participant Task, entry Participant
+
+**Participant Task** (ADR 0209):
+The Task of one Participant in a team. Within a Work Queue Item, it belongs to the Item Task and continues across repeated requests to that Participant.
+_Avoid_: Run, Item Task
+
+**Item Evidence** (ADR 0211):
+The records the Goal judge may use to assess one Item Task's combined result. They cover work by its Participants and replies, attachments and deliveries addressed to that item.
+_Avoid_: Decision Evidence, Participant transcript
+
+**Evidence Requirement** (ADR 0211):
+A condition of an Item Task's Goal that Aidash can check against its own records, such as a complete read-back of a particular file version.
+_Avoid_: Completion Gate, model verdict
+
+**Judgment Hold** (ADR 0211):
+A pause in assessing an Item Task because Aidash cannot verify a requirement or present the necessary evidence to the judge. The item stays in its open wave without consuming a correction round.
+_Avoid_: failed item, `not_yet`, Send Hold
+
+**Independent Reading** (ADR 0211):
+A Participant's first transcription of the original Page Image, submitted privately before that Participant receives another reader's transcription. Each reading of the same page comes from a distinct Participant and remains separate from subsequent corrections.
+_Avoid_: image access, review of a draft
+
+**Work Queue Wave** (ADR 0209):
+A group of Work Queue Items from one submission whose outcomes appear together in one manifest. Two waves can have the same display name and different submitters.
+_Avoid_: Batch, concurrency limit
+
+**Work Queue Delivery** (ADR 0212):
+One result from a Work Queue Item reaching one declared downstream recipient. The same result reaching two recipients constitutes two deliveries.
+_Avoid_: Item completion, wave manifest
+
+**Ask Evidence** (ADR 0212):
+Confirmation that Aidash accepted a reply to a particular Ask associated with the delivered result. It distinguishes a Participant's own return from a Host Return.
+_Avoid_: proof of review, proof of correctness
+
+**Recipient Decision** (ADR 0212):
+The recipient's optional choice to accept, hold or reject one Work Queue Delivery. The latest decision expresses the recipient's current judgment.
+_Avoid_: Goal judgment, delivery confirmation
+
+**Delivery Hold** (ADR 0212):
+A Recipient Decision that explicitly defers acceptance of a delivered result. The recipient has the result and still needs to decide whether to accept or reject it.
+_Avoid_: Send Hold, missing delivery, no decision
+
+**Work Queue Dispatch** (ADR 0215):
+The start of one eligible Work Queue Item, including delivery to all its entries. A Work Queue Wave can span several dispatches.
+_Avoid_: Work Queue Wave, concurrency limit
+
+**Work Queue concurrency** (ADRs 0193 and 0209):
+The number of items running at the same time in one Work Queue. An item with several active Participants counts once.
+_Avoid_: Run count, Pod count
+
+**Deadlock** (ADRs 0177 and 0209):
+A cycle of waits in which each party needs another in the cycle to make progress and none can proceed. It can span items, shared Participants and Task Dependencies.
+_Avoid_: slow response, Back Pass, capacity wait
 
 **External Agent** (the ACP delegation ADR proposed in #1321, ADR 0193):
 A Registry-approved ACP harness definition (such as Claude Code, Codex, or Antigravity) that can serve directly as a Topology Participant or inside a Work Queue. Each run executes in an isolated ACP Pod using a snapshot of the requester's signed-in profile and respects subscription allowance waits.
@@ -1261,8 +1344,12 @@ A Participant of a Subnode that returns results to the Conductor.
 _Avoid_: leader, exitpoint
 
 **Ask** (from stage 2):
-To hand work to a neighbouring Participant and get its result back.
+To hand work to a neighbouring Participant and get its result back. Declaring an Ask gives the sender the choice to use it.
 _Avoid_: delegate (a Remote Grant, or a policy subject's delegation), call
+
+**Host Return** (ADRs 0209 and 0212):
+The host's handoff of a Participant's final answer on its behalf when the destination is unambiguous. It answers an Ask only when the host returns the answer to that Ask's requester.
+_Avoid_: automatic approval, implicit review
 
 **Pass** (from stage 2):
 To hand work on to a neighbouring Participant and be done with it; the receiver carries it towards an Exit Point.
@@ -1288,9 +1375,13 @@ _Avoid_: board (a Thread with three or more Participants), dashboard
 One top-level Thread as the Kanban shows it, with a number that counts up within its Node (`T-123`).
 _Avoid_: ticket, approval card
 
-**Graph View** (#1271; from stage 1, its editor from stage 2):
-The picture of one top-level Thread's Conductor, Tasks and Task Dependencies, with each Task's Topology shown inside its region and live activity shown across the view. It opens inside a Card. People can propose changes to Tasks, their dependencies and their Topologies from this view.
+**Graph View** (#1271; from stage 1, its editor from stage 2; ADR 0213):
+The live view inside a Card that shows the top-level Thread's Conductor, Tasks and Task Dependencies, with each Task's active Topology revisions inside its region. People can inspect a Work Queue Item, trace work across revisions and propose changes to Tasks, dependencies, Topologies and assignments.
 _Avoid_: mesh (its former Node-wide form), topology view, Federation graph, Agent relationship graph (the per-Agent view)
+
+**Replay** (ADRs 0175, 0209 and 0212):
+The history of a Card in Graph View, including the Topology, execution state, deliveries and Recipient Decisions of a selected Work Queue Item at a given point in time.
+_Avoid_: rerun, retry
 
 ### Reports
 
@@ -1338,13 +1429,25 @@ _Avoid_: obligation (the pairing rule itself), assertion
 The gVisor-isolated Pod in which one running Task's commands, interpreter sessions, stdio MCP servers and Live previews run, for the Scratch Space that Task works in. A Scratch Space has as many as it has running Tasks, within its capacity, and none while nothing runs. A Pod starts when its Task needs one and stops when the Task waits or ends, unless a Background process started with a time limit or a Live preview is still within its limit. It sees the Space Base read-only and writes only to its Task Layer. It can reach nothing but the Egress gateway, nothing but the Preview gateway reaches it, and no Tenant Secret ever enters it. Where the Deployment allows it, a Scratch Space may instead let several of its Tasks share one Pod, each still writing only to its own Task Layer.
 _Avoid_: the Scratch Space's Pod (a Space has many), sandbox (unqualified), runner pod, container, workstation
 
-**Task Pod capacity** (revised by #1503):
-The most CPU, memory and storage one Task's Execution Pod may use. It does not change while the Pod runs.
-_Avoid_: Scratch Space capacity (the budget for the entire space), Task Pod reservation (what the Pod is counted as using)
+**Warm Pod** (#1578):
+An Execution Pod held ready in a Scratch Space for the next Task. Its empty volume already counts toward the Space's capacity and becomes the Task Layer allocation on assignment.
+_Avoid_: idle Task Pod (already assigned to a Task)
+
+**Task Pod capacity** (revised by #1503 and #1578):
+The limits on CPU, memory and storage for one Task. The CPU and memory limits stay fixed while its Execution Pod runs, and the storage ceiling stays with its Task Layer across Pod restarts and restores.
+_Avoid_: Scratch Space capacity (the budget for the entire Space), Task Pod reservation, Task Layer allocation
 
 **Task Pod reservation**:
-The CPU and memory one Task's Execution Pod is counted as using when Pods are placed. It starts small and follows what the Pod actually uses, between a floor and its Task Pod capacity. Its starting value counts toward the Scratch Space's capacity.
+The CPU and memory reserved for one Task's Execution Pod, adjusted with use between a floor and its Task Pod capacity. The starting reservation counts toward the Scratch Space's capacity.
 _Avoid_: Task Pod capacity (the ceiling), allocation, request (the Kubernetes field that carries it)
+
+**Task Layer allocation** (#1578):
+The storage a Task Layer holds against its Scratch Space's capacity, including unused room on a retained volume. An increase counts while the Layer waits for confirmation, even before the Task can use the extra space.
+_Avoid_: Task Pod reservation (CPU and memory), storage ceiling (the upper bound), usage (what the files occupy)
+
+**Capacity wait** (#1384, #1578):
+A Task's wait for enough resources to start or run its Execution Pod or expand its Task Layer. A Task waiting for more storage after work begins keeps its Layer and conversation.
+_Avoid_: Budget wait (spending), storage ceiling (a limit on one Layer)
 
 **Task Layer** (#1240):
 The part of a Scratch Space where one Task writes its changes, including installed system packages. It starts from its parent's layer or, for a Root Task, from the Space Base. Only that Task can change it. Anyone who can read the Task's Card can inspect the available files. Only completed Tasks Fold their changes. A replacement Participant can continue the previous Task's work when its final state is known (#1384, #1577). A stored copy of what could not be Folded stays until a Thread participant clears it or the Thread is deleted. A volume that still holds unsaved changes stays until they are saved or a person discards it. Nothing removes a layer on a timer.

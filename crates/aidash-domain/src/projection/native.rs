@@ -571,7 +571,7 @@ fn pending_step_state(
 	pinned: &Value,
 	markers: &[&ContextEvent],
 ) -> Option<ContextEvent> {
-	let state = step_state(pinned, markers)?;
+	let state = step_state(pinned, markers, context.run_message_summary_seq)?;
 	let last = context
 		.events()
 		.rev()
@@ -593,9 +593,22 @@ pub fn record_step_state(context: &mut Context, pinned: &Value) -> bool {
 
 /// The step state of `pinned` with the open `markers`, or `None` when it has
 /// nothing to say.
-fn step_state(pinned: &Value, markers: &[&ContextEvent]) -> Option<ContextEvent> {
+fn step_state(
+	pinned: &Value,
+	markers: &[&ContextEvent],
+	summarized_through: i64,
+) -> Option<ContextEvent> {
+	// Catch-up commits the summary outside the Assistant history, so there
+	// is no rendered Model Turn to close its requirement in render_history.
 	let markers = markers
 		.iter()
+		.filter(|marker| {
+			!matches!(
+				marker,
+				ContextEvent::RunMessageSummaryRequired { through_seq, .. }
+					if *through_seq <= summarized_through
+			)
+		})
 		.map(|marker| serde_json::to_value(marker).expect("serializable marker"))
 		.collect::<Vec<_>>();
 	let mut state = serde_json::Map::new();

@@ -1,5 +1,7 @@
 # Each Task writes to its own Task Layer and Folds on completion
 
+[ADR 0210](0210-task-layer-storage-grows-with-use.md) adds the checks for reclaiming a waiting or paused Task's volume while preserving its Layer.
+
 Decided on 2026-12-02 for #1233 and #1240 (decisions 2–4 and 12). Amends [ADR 0162](0162-each-node-has-a-shared-scratch-space.md).
 
 Every Task writes to its own **Task Layer**, over a read-only **Space Base**. This applies to Root Tasks, child Tasks and every item of a fan-out. System changes such as `apt install` stay in the layer, so they have exactly one author.

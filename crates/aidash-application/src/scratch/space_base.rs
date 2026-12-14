@@ -76,11 +76,9 @@ pub struct TaskPlacement {
 /// Resolve existing placements for monitoring and cleanup without creating a new Pod.
 #[async_trait::async_trait]
 pub trait TaskPodDirectory: Send + Sync {
-	async fn expires_at(
-		&self,
-		fence: aidash_domain::scratch::execution_pod::ExecutionFence,
-		cleanup: bool,
-	) -> Result<i64>;
+	/// Check both generations and ownership of this exact Layer in its Scratch
+	/// Space before issuing a lease, including for stopped-Pod cleanup.
+	async fn expires_at(&self, placement: &TaskPlacement, cleanup: bool) -> Result<i64>;
 
 	async fn placements(
 		&self,

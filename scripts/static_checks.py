@@ -368,7 +368,24 @@ def check_flattened_errors(root):
     return errors
 
 
+PROVENANCE = "server/src/apps/identity/repositories/visibility/provenance.rs"
+
+
+def check_provenance_projection(root):
+    """Both read adapters walk producer Runs for metadata only (#1603)."""
+    source = (root / PROVENANCE).read_text()
+    errors = []
+    for match in re.finditer(r"\bRun\s*::\s*read_in\s*\(", source):
+        line = source.count("\n", 0, match.start()) + 1
+        errors.append(
+            f"{PROVENANCE}:{line}: use the shared Run metadata query for provenance checks. "
+            "Loading full Run histories can time out human answers."
+        )
+    return errors
+
+
 CHECKS = {
+    "provenance-projection": check_provenance_projection,
     "runner-codes": check_runner_codes,
     "flattened-errors": check_flattened_errors,
     "migrations": check_migrations,

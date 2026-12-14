@@ -23,6 +23,8 @@ impl State {
 			| QueuePassEnqueued { queue, .. }
 			| QueuePassRecorded { queue, .. }
 			| QueueDelivered { queue, .. }
+			| JudgmentHold { queue, .. }
+			| ItemDispatched { queue, .. }
 			| Taken { queue, .. }
 			| Settled { queue, .. }
 			| Evaluated { queue, .. }
@@ -31,6 +33,16 @@ impl State {
 			_ => return Err(Refusal::UnknownQueue),
 		};
 		let doc = &self.topology.as_ref().ok_or(Refusal::Unlinked)?.document;
+		// Older events store the label only. Their stream position is immutable.
+		let wave_id = Uuid::new_v5(
+			&self.trace_id.ok_or(Refusal::Unlinked)?,
+			format!(
+				"{}:{name}:{}",
+				self.topology.as_ref().ok_or(Refusal::Unlinked)?.conductor,
+				self.sequence
+			)
+			.as_bytes(),
+		);
 		let q = self.queues.get_mut(name).ok_or(Refusal::UnknownQueue)?;
 		if q.state.stopped {
 			return Err(Refusal::Stopped);
@@ -42,25 +54,15 @@ impl State {
 				items,
 				..
 			} => {
-				let slot = queued_slots(doc)
-					.into_iter()
-					.find(|slot| slot.queue == *name)
-					.ok_or(Refusal::UnknownQueue)?;
-				let (entry, source) = if let Some(id) = waiter {
-					let entry = doc
-						.threads
-						.iter()
-						.flat_map(|thread| &thread.pass)
-						.find(|[from, to]| {
-							from == id && !slot.members.contains(from) && slot.entries.contains(to)
-						})
-						.map(|[_, to]| to)
-						.ok_or(Refusal::Unlinked)?;
-					let m = self.members.get(id).ok_or(Refusal::UnknownParticipant)?;
-					if m.stopped {
+				let (entries, source) = if let Some(id) = waiter {
+					let member = self.members.get(id).ok_or(Refusal::UnknownParticipant)?;
+					if member.stopped {
 						return Err(Refusal::Stopped);
 					}
-					(entry, Some(m.task))
+					(
+						crate::topology::team::enqueue_entries(doc, id, name),
+						Some(member.task),
+					)
 				} else {
 					if !doc
 						.load_balancing
@@ -69,20 +71,22 @@ impl State {
 					{
 						return Err(Refusal::Unlinked);
 					}
-					let entry = slot
-						.entries
-						.iter()
-						.find(|id| doc.entry_points.contains(id))
-						.ok_or(Refusal::Unlinked)?;
-					(entry, None)
+					(crate::topology::team::source_entries(doc, name), None)
 				};
-				if self.inactive_participants.contains(entry) {
+				if entries.is_empty() {
+					return Err(Refusal::Unlinked);
+				}
+				if entries
+					.iter()
+					.any(|id| self.inactive_participants.contains(id))
+				{
 					return Err(Refusal::Stopped);
 				}
-				let (_, ids) = q
+				let (wave_id, ids) = q
 					.state
-					.enqueue_wave(entry, wave.clone(), items.clone())
+					.enqueue_identified(entries, wave.clone(), items.clone(), wave_id)
 					.map_err(Refusal::Invalid)?;
+				q.wave_waiters.insert(wave_id, waiter.clone());
 				if let Some(task) = source {
 					q.state.set_source_task(&ids, task);
 				}
@@ -109,7 +113,12 @@ impl State {
 					.map_err(|_| Refusal::StaleHolder)?;
 				let (_, ids) = q
 					.state
-					.enqueue_wave(holder, Some(item.item_id.clone()), vec![item.clone()])
+					.enqueue_identified(
+						BTreeSet::from([holder.clone()]),
+						Some(item.item_id.clone()),
+						vec![item.clone()],
+						wave_id,
+					)
 					.map_err(Refusal::Invalid)?;
 				q.state.set_source_task(&ids, *source);
 			}
@@ -161,6 +170,49 @@ impl State {
 				}
 				self.last_change_at = Some(now);
 				return Ok(pass.notices);
+			}
+			JudgmentHold {
+				item, task, held, ..
+			} => {
+				if !held && q.state.running_count() >= q.state.scaler.effective_limit() as usize {
+					return Err(Refusal::StaleHolder);
+				}
+				let i = q.state.items.get_mut(item).ok_or(Refusal::UnknownItem)?;
+				if i.child_task_id != Some(*task)
+					|| i.status.is_terminal()
+					|| i.judgment_hold == *held
+					|| (*held && i.status != QueueItemStatus::Running)
+				{
+					return Err(Refusal::StaleHolder);
+				}
+				i.judgment_hold = *held;
+				i.status = if *held {
+					QueueItemStatus::Pending
+				} else {
+					QueueItemStatus::Running
+				};
+			}
+			ItemDispatched {
+				item,
+				task,
+				budget_refused,
+				..
+			} => {
+				let first = q.state.next_dispatch_item(DispatchAdmission {
+					budget_refused: *budget_refused,
+					capacity_waiting: q.capacity_waiting,
+					now,
+				});
+				if first.as_ref() != Some(item) {
+					return Err(Refusal::Invalid(
+						"Dispatch must start the first eligible queue item".into(),
+					));
+				}
+				if !self.used_tasks.insert(*task) {
+					return Err(Refusal::DuplicateTask);
+				}
+				q.state.bind_child_task(item, *task);
+				q.last_evaluated_at.get_or_insert(now);
 			}
 			Taken {
 				tasks,
@@ -272,6 +324,112 @@ impl Outcome {
 				reason.clone(),
 			),
 			Outcome::Reconcile(reason) => state.record_acp_unknown_disconnect(item, reason.clone()),
+		}
+		Ok(())
+	}
+}
+
+impl State {
+	/// Rebuild the admitted item delta without repeating dispatch, allocating
+	/// identifiers, or replacing unaffected work in other queues.
+	pub(super) fn advance_items(
+		&mut self,
+		progress: &ItemProgress,
+		now: DateTime<Utc>,
+	) -> Result<(), Refusal> {
+		if progress.revision != self.revision {
+			return Err(Refusal::StaleHolder);
+		}
+		let mut settled = false;
+		for (name, delta) in &progress.queues {
+			let prior = self.queues.get(name).ok_or(Refusal::UnknownQueue)?;
+			if &delta.state.queue != name || delta.state.wave_counter < prior.state.wave_counter {
+				return Err(Refusal::StaleHolder);
+			}
+			if prior.state.stopped && !delta.state.stopped {
+				return Err(Refusal::Stopped);
+			}
+			let mut next = delta.clone();
+			let mut records = prior.state.items.clone();
+			let mut executions = prior.executions.clone();
+			for (id, row) in std::mem::take(&mut next.state.items) {
+				let old = records.get(&id);
+				if row.item_id != id
+					|| old.is_some_and(|o| {
+						o.wave != row.wave || o.status.is_terminal() && o.status != row.status
+					}) {
+					return Err(Refusal::StaleHolder);
+				}
+				if old.is_none() {
+					let slot = queued_slots(self.document()?)
+						.into_iter()
+						.find(|s| s.queue == *name)
+						.ok_or(Refusal::UnknownQueue)?;
+					if row.entries.is_empty()
+						|| !row.entries.is_subset(&slot.entries)
+						|| !row.entries.contains(&row.entry)
+					{
+						return Err(Refusal::Unlinked);
+					}
+					if row
+						.entries
+						.iter()
+						.any(|e| self.inactive_participants.contains(e))
+					{
+						return Err(Refusal::Stopped);
+					}
+				}
+				if let Some(task) = row.child_task_id
+					&& old.and_then(|o| o.child_task_id) != Some(task)
+				{
+					self.reserve(task)?;
+				}
+				settled |= row.status.is_terminal() && old.is_none_or(|o| !o.status.is_terminal());
+				records.insert(id, row);
+			}
+			for (id, exec) in std::mem::take(&mut next.executions) {
+				let row = records.get(&id).ok_or(Refusal::UnknownItem)?;
+				if exec.item_id != id || exec.revision < 0 || exec.revision as u64 > self.revision {
+					return Err(Refusal::StaleHolder);
+				}
+				let doc = exec.document.as_ref().unwrap_or(self.document()?);
+				let slot = queued_slots(doc)
+					.into_iter()
+					.find(|s| s.queue == *name)
+					.ok_or(Refusal::UnknownQueue)?;
+				for (who, participant) in &exec.participants {
+					if !slot.members.contains(who) || &participant.name != who {
+						return Err(Refusal::Unlinked);
+					}
+					if executions
+						.get(&id)
+						.and_then(|e| e.participants.get(who))
+						.is_none_or(|p| p.task != participant.task)
+						&& Some(participant.task) != row.child_task_id
+					{
+						self.reserve(participant.task)?;
+					}
+				}
+				executions.insert(id, exec);
+			}
+			next.state.items = records;
+			next.executions = executions;
+			self.queues.insert(name.clone(), next);
+		}
+		if let Some(work) = &progress.work {
+			self.work.clone_from(work);
+		}
+		if let Some(draining) = &progress.draining {
+			for (member, binding) in draining.values() {
+				if !self.used_tasks.contains(&member.task) {
+					return Err(Refusal::StaleHolder);
+				}
+				check_pinned_binding(&binding.agent, binding.model.as_ref())?;
+			}
+			self.draining.clone_from(draining);
+		}
+		if settled {
+			self.last_change_at = Some(now);
 		}
 		Ok(())
 	}

@@ -140,7 +140,7 @@ impl CopyPhases for Phases<'_> {
 	type Reader = aidash_application::ports::blob_store::BlobReader;
 	async fn admit(&mut self) -> Result<std::result::Result<Box<Admitted>, Value>> {
 		let mut access = self.access.take().ok_or(Error::Forbidden)?;
-		let admitted = match admit(self.store, &mut access, self.run, &self.input).await {
+		let admitted = match admit(self.store, &mut access, self.run, &self.input, true).await {
 			Ok(Admission::Copy(admitted)) => admitted,
 			Ok(Admission::Answer(value)) => return access.finish(Ok(Err(value))).await,
 			Err(error) => return access.finish(Err(error)).await,
@@ -231,7 +231,13 @@ async fn empty(copied: &Admitted, run: &Run) -> Result<u64> {
 
 /// Check the Run, the Drive read authority and the disclosure, and find an
 /// earlier result of the same call.
-async fn admit(store: &Store, access: &mut Access, run: &Run, input: &Copy) -> Result<Admission> {
+async fn admit(
+	store: &Store,
+	access: &mut Access,
+	run: &Run,
+	input: &Copy,
+	check_storage_hold: bool,
+) -> Result<Admission> {
 	use crate::apps::{
 		execution::{
 			capabilities::sessions,
@@ -321,6 +327,9 @@ async fn admit(store: &Store, access: &mut Access, run: &Run, input: &Copy) -> R
 	if let Some(cached) = sessions::cached(access, input.idempotency_key, &digest).await? {
 		return Ok(Admission::Answer(cached));
 	}
+	if check_storage_hold {
+		pods::require_writable_storage(store, &tenant, run.task_id).await?;
+	}
 	Ok(Admission::Copy(Box::new(Admitted {
 		node: drive.node.to_string(),
 		grant,
@@ -343,7 +352,7 @@ async fn complete(
 	written: u64,
 ) -> Result<Value> {
 	use crate::apps::execution::capabilities::sessions;
-	let now = match admit(store, access, run, input).await? {
+	let now = match admit(store, access, run, input, false).await? {
 		Admission::Copy(now) => now,
 		// Another call with the same key finished first, or the copy would now
 		// disclose the file; the caller empties a refused copy.

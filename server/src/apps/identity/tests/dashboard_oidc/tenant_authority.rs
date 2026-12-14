@@ -1958,6 +1958,16 @@ async fn execution_settings_set_the_lease_recovery_limit(
 	assert_eq!(defaults["revision"], 0);
 	assert_eq!(defaults["task_pod"]["capacity"]["cpu_millis"], 1000);
 	assert_eq!(defaults["task_pod"]["cpu_source"], "built_in");
+	assert_eq!(
+		defaults["task_pod"]["capacity"]["storage_bytes"],
+		20_u64 << 30
+	);
+	assert_eq!(defaults["task_pod"]["start_storage_bytes"], 2_u64 << 30);
+	assert_eq!(defaults["task_pod"]["floor_storage_bytes"], 1_u64 << 30);
+	assert_eq!(defaults["task_pod"]["adaptive_storage"], true);
+	assert_eq!(defaults["task_pod"]["start_storage_source"], "built_in");
+	assert_eq!(defaults["task_pod"]["floor_storage_source"], "built_in");
+	assert_eq!(defaults["task_pod"]["adaptive_storage_source"], "built_in");
 	assert_eq!(defaults["disabled_preinstalled_tools"], json!([]));
 	let (status, denied) =
 		t.d.as_person(
@@ -2024,6 +2034,158 @@ async fn execution_settings_set_the_lease_recovery_limit(
 		read["disabled_preinstalled_tools"],
 		json!(["aidash.web_request"])
 	);
+}
+
+/// Adaptive Task Layer storage settings (#1578): Tenant Administrators override
+/// ceiling, initial size, floor and mode within Deployment bounds; small existing
+/// ceilings clamp built-in defaults, and Deployment-disabled adaptive storage
+/// disallows Tenant enabling.
+#[rstest::rstest]
+#[tokio::test]
+async fn execution_settings_enforce_adaptive_storage_and_deployment_bounds(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let mut t = Team::new(runtime).await;
+	let path = format!("/api/tenants/{}/execution-settings", t.tenant);
+
+	// Small existing ceiling without start/floor overrides clamps built-in values.
+	let (status, small) =
+		t.d.as_person(
+			&t.alice,
+			"PUT",
+			&path,
+			Some(&t.alice_context),
+			json!({
+				"lease_recovery_limit": 5,
+				"expected_revision": 0,
+				"task_pod": {"storage_bytes": 512_u64 << 20}
+			}),
+		)
+		.await;
+	assert_eq!(status, 200, "{small}");
+	assert_eq!(
+		small["task_pod"]["capacity"]["storage_bytes"],
+		512_u64 << 20
+	);
+	assert_eq!(small["task_pod"]["start_storage_bytes"], 512_u64 << 20);
+	assert_eq!(small["task_pod"]["floor_storage_bytes"], 512_u64 << 20);
+	assert_eq!(small["task_pod"]["start_storage_source"], "built_in");
+	assert_eq!(small["task_pod"]["floor_storage_source"], "built_in");
+
+	// Reject inverted floor > start and start > ceiling.
+	for bad in [
+		json!({"storage_bytes": 8_u64 << 30, "start_storage_bytes": 2_u64 << 30, "floor_storage_bytes": 3_u64 << 30}),
+		json!({"storage_bytes": 4_u64 << 30, "start_storage_bytes": 5_u64 << 30, "floor_storage_bytes": 1_u64 << 30}),
+		json!({"storage_bytes": 4_u64 << 30, "start_storage_bytes": 2_u64 << 30, "floor_storage_bytes": 0}),
+	] {
+		let (status, rejected) =
+			t.d.as_person(
+				&t.alice,
+				"PUT",
+				&path,
+				Some(&t.alice_context),
+				json!({
+					"lease_recovery_limit": 5,
+					"expected_revision": small["revision"],
+					"task_pod": bad
+				}),
+			)
+			.await;
+		assert_eq!(status, 400, "{rejected}");
+	}
+
+	// Deployment disables adaptive storage and bounds start/floor storage.
+	t.d.federation
+		.config
+		.scratch_policy
+		.task_pods
+		.maximum
+		.adaptive_storage = Some(false);
+	t.d.federation
+		.config
+		.scratch_policy
+		.task_pods
+		.minimum
+		.floor_storage_bytes = Some(512 << 20);
+	t.d.federation
+		.config
+		.scratch_policy
+		.task_pods
+		.maximum
+		.start_storage_bytes = Some(4 << 30);
+	t.d.app = common::application(t.d.federation.clone()).await;
+
+	let (status, read) =
+		t.d.as_person(&t.alice, "GET", &path, Some(&t.alice_context), Value::Null)
+			.await;
+	assert_eq!(status, 200, "{read}");
+	assert_eq!(read["task_pod"]["adaptive_storage"], false);
+	assert_eq!(read["task_pod"]["adaptive_storage_source"], "deployment");
+	assert_eq!(read["task_pod_maximum"]["adaptive_storage"], false);
+	assert_eq!(
+		read["task_pod_minimum"]["floor_storage_bytes"],
+		512_u64 << 20
+	);
+
+	// Tenant cannot enable adaptive storage when Deployment disables it.
+	let (status, denied) =
+		t.d.as_person(
+			&t.alice,
+			"PUT",
+			&path,
+			Some(&t.alice_context),
+			json!({
+				"lease_recovery_limit": 5,
+				"expected_revision": read["revision"],
+				"task_pod": {"storage_bytes": 8_u64 << 30, "adaptive_storage": true}
+			}),
+		)
+		.await;
+	assert_eq!(status, 400, "{denied}");
+
+	// Tenant cannot exceed Deployment start_storage_bytes maximum.
+	let (status, too_high) =
+		t.d.as_person(
+			&t.alice,
+			"PUT",
+			&path,
+			Some(&t.alice_context),
+			json!({
+				"lease_recovery_limit": 5,
+				"expected_revision": read["revision"],
+				"task_pod": {"storage_bytes": 8_u64 << 30, "start_storage_bytes": 6_u64 << 30}
+			}),
+		)
+		.await;
+	assert_eq!(status, 400, "{too_high}");
+
+	// Tenant admin still controls sizes normally within Deployment bounds.
+	let (status, saved) =
+		t.d.as_person(
+			&t.alice,
+			"PUT",
+			&path,
+			Some(&t.alice_context),
+			json!({
+				"lease_recovery_limit": 5,
+				"expected_revision": read["revision"],
+				"task_pod": {
+					"storage_bytes": 8_u64 << 30,
+					"start_storage_bytes": 3_u64 << 30,
+					"floor_storage_bytes": 1_u64 << 30
+				}
+			}),
+		)
+		.await;
+	assert_eq!(status, 200, "{saved}");
+	assert_eq!(saved["task_pod"]["capacity"]["storage_bytes"], 8_u64 << 30);
+	assert_eq!(saved["task_pod"]["start_storage_bytes"], 3_u64 << 30);
+	assert_eq!(saved["task_pod"]["floor_storage_bytes"], 1_u64 << 30);
+	assert_eq!(saved["task_pod"]["adaptive_storage"], false);
+	assert_eq!(saved["task_pod"]["start_storage_source"], "tenant");
+	assert_eq!(saved["task_pod"]["floor_storage_source"], "tenant");
+	assert_eq!(saved["task_pod"]["adaptive_storage_source"], "deployment");
+	t.finish().await;
 }
 
 /// Budgets (#1012): a person sets their own, `budget.manage` sets any, only
