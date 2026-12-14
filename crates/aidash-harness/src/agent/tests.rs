@@ -8138,20 +8138,24 @@ async fn arguments_outside_the_schema_are_a_rejected_call(
 	assert_ne!(fixture.run.phase(), RunPhase::Failed);
 }
 
-/// A call that gives none of the selectors a tool needs is a Rejected Call from the rule in the
+/// A call with missing or conflicting selectors is a Rejected Call from the rule in the
 /// schema the model was shown: the model gets a message built from the rule, no invocation starts
 /// and the Run goes on (#1420, #1422).
 #[rstest]
 #[case::empty(json!({}), "invalid arguments: file_read needs one of path, drive or file_id; the call had none")]
 #[case::null(json!({"path":null,"drive":null,"file_id":null}), "invalid arguments: file_read needs one of path, drive or file_id; the call had none")]
+#[case::drive_with_scope(
+	json!({"drive":{"node":"books","path":"volume.pdf"},"scope":"drive"}),
+	"invalid arguments: for a Drive read, set drive and leave scope, path, file_id and attachment_id null. Only file_search uses scope = drive."
+)]
 #[tokio::test]
-async fn a_call_without_a_required_selector_is_a_rejected_call(
+async fn invalid_file_read_selectors_are_a_rejected_call(
 	mut fixture: Fixture,
 	#[case] arguments: Value,
 	#[case] expected: &str,
 ) {
 	// Arrange: `Advertised` fails the test if the call is ever invoked.
-	let mut parameters = json!({"type":"object","properties":{"path":{"type":"string"},"drive":{"type":"object"},"file_id":{"type":"string"},"offset":{"type":"integer"}},"additionalProperties":false});
+	let mut parameters = json!({"type":"object","properties":{"path":{"type":"string"},"drive":{"type":"object"},"scope":{"type":["string","null"]},"file_id":{"type":"string"},"offset":{"type":"integer"}},"additionalProperties":false});
 	aidash_application::tools::with_selector_rule("file_read", &mut parameters);
 	Arc::get_mut(&mut fixture.backend.0)
 		.unwrap()
