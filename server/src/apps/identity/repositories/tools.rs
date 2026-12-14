@@ -486,6 +486,12 @@ fn resolve_conducted_authority(
 			saved, task_id,
 		);
 		let mut tools = aidash_domain::topology::team::tools(doc, &id);
+		if let Some((queue,item,_))=crate::authorization::execution::conductor::work_queues::participant_location(&saved.runtime,task_id)
+            && saved.runtime.queues[&queue].executions[&item].evidence_requirements.iter().any(|r|
+                matches!(r,aidash_domain::topology::EvidenceRequirement::IndependentReading{participants,..} if participants.contains(&id)))
+            && !tools.contains(&"work_return") {
+            tools.push("work_return");
+        }
 		tools.retain(|&tool| tool != "queue_enqueue");
 		// Routed tools replace the default Subnode coordination set. The
 		// Participant still declares its own outcome, including could_not.
@@ -587,6 +593,7 @@ mod tests {
 				source: None,
 				scaling: None,
 				completion_criteria: "Read the page.".into(),
+				evidence_requirements: vec![],
 				why: "Process pages independently.".into(),
 			}],
 			entry_points: vec!["feeder".into()],

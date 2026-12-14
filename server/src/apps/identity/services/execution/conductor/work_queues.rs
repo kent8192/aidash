@@ -5,6 +5,8 @@ mod deadlock;
 mod files;
 #[path = "work_queues/judge.rs"]
 pub(crate) mod judge;
+#[path = "work_queues/readings.rs"]
+mod readings;
 
 use super::{Access, Error, Federation, Result, Saved, nodes, plan, teams};
 use crate::{
@@ -431,6 +433,19 @@ fn sync_queue<'a>(saved: &'a mut Saved, name: &str) -> Result<&'a mut WorkQueueR
 			rec.awaiting_correction = true;
 		}
 	}
+	for (id, exec) in &cached.executions {
+		if let Some(rec) = cached.state.items.get_mut(id)
+			&& !rec.status.is_terminal()
+		{
+			if exec.phase == ItemPhase::JudgmentHold {
+				rec.status = QueueItemStatus::Pending;
+				rec.judgment_hold = true;
+			} else if rec.judgment_hold {
+				rec.status = QueueItemStatus::Running;
+				rec.judgment_hold = false;
+			}
+		}
+	}
 	cached.waiter.clone_from(&current.waiter);
 	cached.last_evaluated_at = current.last_evaluated_at;
 	cached.capacity_waiting = current.capacity_waiting;
@@ -789,6 +804,7 @@ pub(super) fn enqueue_pass_notices(
 			item_id: item_id.clone(),
 			instruction: messages.join("\n\n"),
 			inputs: vec![],
+			evidence_requirements: vec![],
 			completion_criteria: None,
 		};
 		let mut carried_files = BTreeMap::new();
@@ -947,6 +963,17 @@ pub(crate) async fn enqueue(
 	}
 	let wave = input.get("wave").and_then(Value::as_str).map(str::to_owned);
 	let specs = parse_enqueue_specs(access, f, card_thread_id, input).await?;
+	let queue = state
+		.document
+		.load_balancing
+		.iter()
+		.find(|lb| lb.queue == queue_name)
+		.ok_or(Error::Forbidden)?;
+	for spec in &specs {
+		queue
+			.validate_item_evidence(&state.document, spec)
+			.map_err(Error::Invalid)?;
+	}
 	let entries = enqueue_entries(&state.document, caller, queue_name);
 	if entries.is_empty() {
 		return Err(Error::Forbidden);
@@ -1156,7 +1183,16 @@ pub(crate) async fn handoff_sources(
 
 	for (queue_name, source, entries) in targets {
 		let mut specs = resolve_source(access, f, task.thread_id, &source).await?;
+		let queue = state
+			.document
+			.load_balancing
+			.iter()
+			.find(|lb| lb.queue == queue_name)
+			.ok_or(Error::Forbidden)?;
 		for spec in &mut specs {
+			queue
+				.validate_item_evidence(&state.document, spec)
+				.map_err(Error::Invalid)?;
 			spec.instruction = format!("{}\n\nContext: {}", spec.instruction, handoff_instruction);
 		}
 		let (wave_id, added) = if state.stream.is_some() {
@@ -1340,6 +1376,16 @@ async fn dispatch_queue_batch_at(
 		.find(|lb| lb.queue == queue_name)
 		.ok_or(Error::Forbidden)?
 		.clone();
+	cancel_items_failing_evidence(
+		access,
+		f,
+		state,
+		queue_name,
+		&balancing,
+		budget_refused,
+		now,
+	)
+	.await?;
 	let items_to_spawn: Vec<SpawnItem> = {
 		let queue_rt = state
 			.runtime
@@ -1476,6 +1522,7 @@ async fn dispatch_queue_batch_at(
 				});
 			exec.revision = state.revision;
 			exec.document = Some(pinned_doc.clone());
+			exec.evidence_requirements = balancing.effective_evidence(&spec);
 			// A later Ask must start its recipient with the instructions from
 			// the same revision as the item, even after a Playbook change.
 			exec.playbook_instructions = state
@@ -1521,6 +1568,7 @@ async fn dispatch_queue_batch_at(
 					messages: notice.messages,
 				});
 			}
+			readings::stage(exec);
 			exec.push_event(
 				"start",
 				None,
@@ -1617,6 +1665,102 @@ struct SpawnItem {
 	criteria: String,
 }
 
+/// A revision reaches items that have not started (ADR 0211), so it can add an
+/// evidence requirement an enqueued item cannot meet. Cancel only those items, with
+/// the reason, and let the rest of the batch start. `Taken` replays the admission
+/// order from the journal, so they leave the queue before the batch is chosen.
+async fn cancel_items_failing_evidence(
+	access: &mut Access,
+	f: &Federation,
+	state: &mut Saved,
+	queue_name: &str,
+	balancing: &aidash_domain::topology::LoadBalancing,
+	budget_refused: bool,
+	now: DateTime<Utc>,
+) -> Result<()> {
+	let mut attempted = BTreeSet::new();
+	loop {
+		let invalid: Vec<(String, BTreeSet<String>, String)> = {
+			let Some(queue_rt) = state.runtime.queues.get(queue_name) else {
+				return Ok(());
+			};
+			let mut proposed = queue_rt.state.clone();
+			let ids = proposed.next_dispatch_batch(DispatchAdmission {
+				budget_refused,
+				capacity_waiting: queue_rt.capacity_waiting,
+				now,
+			});
+			ids.into_iter()
+				.filter(|id| {
+					// A resumed attempt keeps the document it started under.
+					!queue_rt.executions.get(id).is_some_and(|exec| {
+						matches!(
+							exec.phase,
+							ItemPhase::WaitingForRecovery | ItemPhase::WaitingForCorrection
+						)
+					})
+				})
+				.filter_map(|id| {
+					let rec = proposed.items.get(&id)?;
+					let error = balancing
+						.validate_item_evidence(&state.document, &rec.spec)
+						.err()?;
+					let entries = if rec.entries.is_empty() {
+						[rec.entry.clone()].into_iter().collect()
+					} else {
+						rec.entries.clone()
+					};
+					Some((id, entries, error))
+				})
+				.collect()
+		};
+		if invalid.is_empty() {
+			return Ok(());
+		}
+		for (item_id, entries, error) in invalid {
+			if !attempted.insert(item_id.clone()) {
+				// Cancellation left the item runnable; refuse as before rather than loop.
+				return Err(Error::Invalid(error));
+			}
+			let reason = format!("The current Topology rejects this item's evidence: {error}");
+			let revision = state.revision;
+			if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
+				let exec = queue_rt
+					.executions
+					.entry(item_id.clone())
+					.or_insert_with(|| ItemExecution::new(item_id.clone(), revision, entries));
+				// A record left by an earlier attempt would make the cancel a no-op.
+				if exec.phase.is_terminal() {
+					exec.phase = ItemPhase::Pending;
+				}
+			}
+			// The journal stream is read from the root Thread, so its subnode is that ID.
+			let root_thread_id = state.stream.as_ref().map_or(Uuid::nil(), |s| s.subnode);
+			cancel_item_in_tx(
+				&f.store,
+				access.tx.native_mut(),
+				state,
+				root_thread_id,
+				queue_name,
+				&item_id,
+				&reason,
+			)
+			.await?;
+			if let Some(conductor) = state.runtime.conductor {
+				notify_run_caused(
+					&f.store,
+					access.tx.native_mut(),
+					conductor,
+					&format!("Work Queue {queue_name:?} item {item_id:?} was cancelled. {reason}"),
+					item_notice_key(root_thread_id, queue_name, &item_id, "wq-item-evidence", 0),
+					state.cause(),
+				)
+				.await?;
+			}
+		}
+	}
+}
+
 pub(crate) fn deliver_pending_item_work<'a>(
 	access: &'a mut Access,
 	f: &'a Federation,
@@ -1690,10 +1834,13 @@ async fn deliver_pending_item_work_inner(
 	let mut delivered_any = false;
 
 	for notice in pending {
-		let Some(recipient) = notice.recipient else {
+		let Some(recipient) = notice.recipient.clone() else {
 			continue;
 		};
 		let joined = notice.messages.join("\n\n");
+		let exec = &state.runtime.queues[queue_name].executions[item_id];
+		let assigned = readings::pages(exec, &recipient);
+		let waiting = readings::waiting(exec, &recipient);
 		let maybe_existing = state.runtime.queues[queue_name].executions[item_id]
 			.participants
 			.get(&recipient)
@@ -1716,6 +1863,19 @@ async fn deliver_pending_item_work_inner(
 		}
 
 		if let Some(run_id) = reuse_live_run {
+			if waiting {
+				let exec = state
+					.runtime
+					.queues
+					.get_mut(queue_name)
+					.and_then(|q| q.executions.get_mut(item_id))
+					.ok_or(Error::Forbidden)?;
+				exec.deferred_notices.push(notice);
+				continue;
+			}
+			if !assigned.is_empty() {
+				readings::release(access, run_id).await?;
+			}
 			let msg_key = format!(
 				"{}wq:{}:{}:{}:{}",
 				aidash_domain::run_input::TEAM_NOTICE_PREFIX,
@@ -1777,8 +1937,7 @@ async fn deliver_pending_item_work_inner(
 			Uuid::new_v4().simple()
 		);
 		let part_title = format!("{queue_name}/{item_id}/{recipient}");
-		let mut request_text = format!(
-			"{}\n\nIncoming Work:\n{}",
+		let mut request_text = participant_request(
 			item_task_instruction(
 				queue_name,
 				&recipient,
@@ -1788,7 +1947,8 @@ async fn deliver_pending_item_work_inner(
 				&criteria,
 				&doc_json,
 			),
-			joined
+			&joined,
+			predecessor_task.is_some(),
 		);
 		if let Some(written) = state.runtime.queues[queue_name].executions[item_id]
 			.playbook_instructions
@@ -1801,6 +1961,11 @@ async fn deliver_pending_item_work_inner(
 			);
 		}
 		request_text.push_str(pass_instruction(&pinned_doc, &recipient));
+		if !assigned.is_empty() {
+			// Only original source selectors cross the first-reading barrier, even on retry.
+			request_text = readings::instruction(&assigned);
+			predecessor_task = None;
+		}
 		let mut management = Management {
 			access,
 			federation: f,
@@ -1850,10 +2015,15 @@ async fn deliver_pending_item_work_inner(
 			)
 		});
 		if let Some(run_id) = child_run
-			&& let Some(rp) = &role_prompt
+			&& (role_prompt.is_some() || !assigned.is_empty())
 		{
 			let mut run = RunInput::queue_receiver(&mut **access.tx, run_id).await?;
-			run.context.role_prompt = Some(rp.clone());
+			if assigned.is_empty() {
+				run.context.role_prompt = role_prompt.clone();
+			} else {
+				run.context.role_prompt = None;
+				run.context.independent_pages = assigned.clone();
+			}
 			native::query(
 				&Query::update()
 					.table(Alias::new("task_executions"))
@@ -1871,6 +2041,12 @@ async fn deliver_pending_item_work_inner(
 			.get_mut(queue_name)
 			.and_then(|q| q.executions.get_mut(item_id))
 		{
+			if maybe_existing.is_some() {
+				exec.replace_participant(&recipient);
+			}
+			if !assigned.is_empty() && !notice.messages.is_empty() {
+				exec.deferred_notices.push(notice);
+			}
 			exec.participants.insert(
 				recipient.clone(),
 				ItemParticipant {
@@ -1885,7 +2061,9 @@ async fn deliver_pending_item_work_inner(
 				},
 			);
 		}
-		if let Some(run_id) = child_run {
+		if let Some(run_id) = child_run
+			&& assigned.is_empty()
+		{
 			files::flush(
 				&f.store,
 				access.tx.native_mut(),
@@ -2124,6 +2302,12 @@ fn reset_execution_for_capacity_return(exec: &mut ItemExecution) {
 	exec.last_error = Some("capacity".into());
 	exec.participants.clear();
 	exec.participant_outputs.clear();
+	exec.output_sources.clear();
+	exec.routed_replies.clear();
+	exec.correction_links.clear();
+	exec.readings.clear();
+	exec.participant_start.clear();
+	exec.deferred_notices.clear();
 	exec.open_requests.clear();
 	exec.pending_notices.clear();
 	exec.work = Default::default();
@@ -2899,6 +3083,26 @@ async fn participate_in_item_inner(
 	let Some((queue_name, item_id, _)) = participant_location(&state.runtime, run.task_id) else {
 		return Err(Error::Forbidden);
 	};
+	let exec = state
+		.runtime
+		.queues
+		.get_mut(&queue_name)
+		.and_then(|q| q.executions.get_mut(&item_id))
+		.ok_or(Error::Forbidden)?;
+	if exec
+		.participants
+		.get(who)
+		.is_none_or(|seat| seat.run != Some(run.id))
+	{
+		return Err(Error::Forbidden);
+	}
+	if readings::waiting(exec, who)
+		|| input
+			.get("independent_reading")
+			.is_some_and(|v| !v.is_null())
+	{
+		return readings::submit(exec, run, who, op, input);
+	}
 	let text = input
 		.get(if op == "topology_request" {
 			"reason"
@@ -3228,8 +3432,7 @@ async fn participate_in_item_inner(
 					.get_mut(&queue_name)
 					.and_then(|q| q.executions.get_mut(&item_id))
 				{
-					exec.participant_outputs
-						.insert(who.to_owned(), text.to_owned());
+					exec.record_output(who, text.to_owned());
 				}
 				return Ok(json!({
 					"status": "continued",
@@ -3274,8 +3477,7 @@ async fn participate_in_item_inner(
 				} else {
 					exec.open_requests.retain(|r| r.target != who);
 				}
-				exec.participant_outputs
-					.insert(who.to_owned(), text.to_owned());
+				exec.record_output(who, text.to_owned());
 				let more = exec.work.held_by(who);
 				if let Some(part) = exec.participants.get_mut(who) {
 					part.status = if more {
@@ -3427,8 +3629,7 @@ async fn participate_in_item_inner(
 					}
 				}
 
-				exec.participant_outputs
-					.insert(who.to_owned(), text.to_owned());
+				exec.record_output(who, text.to_owned());
 				if let Some(part) = exec.participants.get_mut(who) {
 					part.status = ItemParticipantStatus::Returned;
 					part.wait_reason = None;
@@ -3675,6 +3876,7 @@ pub(super) async fn answer_external_item_request(
 		.work
 		.answer_request(doc, who, id, text)
 		.map_err(|e| Error::Refused(e.into()))?;
+	exec.record_reply(id, who, run.task_id, Some(run.id), text);
 	exec.open_requests.retain(|r| &r.request_id != id);
 	exec.push_event(
 		"work_return",
@@ -3755,6 +3957,7 @@ pub(crate) async fn answer_external_node_ask_in_item(
 		.work
 		.answer_request(&doc, seat, &req_id, text)
 		.map_err(|e| Error::Refused(e.into()))?;
+	exec.record_reply(&req_id, seat, node_task_id, None, text);
 	exec.open_requests.retain(|r| r.request_id != req_id);
 	exec.push_event(
 		"work_return",
@@ -3807,6 +4010,21 @@ fn resolve_participant_ref(
 		.ok_or(Error::Forbidden)
 }
 
+fn participant_request(mut instruction: String, incoming: &str, replacement: bool) -> String {
+	instruction.push_str("\n\nIncoming Work:\n");
+	instruction.push_str(incoming);
+	if replacement {
+		instruction.push_str(
+			"\n\nReplacement Participant: This is a new Run. Feedback may refer to a previous Run. \
+			 Its private history is unavailable and its observations do not count as your evidence. \
+			 Inherited files prove only their presence. Make any required, permitted reads yourself \
+			 within the item limits, even if feedback assumes you already did. If a limit prevents \
+			 a required read, report the conflict. Do not repeat external effects.",
+		);
+	}
+	instruction
+}
+
 fn item_task_instruction(
 	queue_name: &str,
 	participant_id: &str,
@@ -3832,6 +4050,13 @@ fn item_task_instruction(
 	}
 	text.push_str("\nCompletion Criteria (your Goal):\n");
 	text.push_str(criteria);
+	if !spec.evidence_requirements.is_empty() {
+		text.push_str("\nAdditional required evidence for this item: ");
+		text.push_str(
+			&serde_json::to_string(&spec.evidence_requirements).expect("serializable requirements"),
+		);
+	}
+	text.push_str("\nMeet every queue and item evidence requirement. Only structured command requirements mandate running a shell command.");
 	text.push_str("\n\nTeam Topology: ");
 	text.push_str(topology_json);
 	text
@@ -4683,7 +4908,14 @@ async fn settle_in_tx_inner(
 				.get_mut(&queue_name)
 				.and_then(|q| q.executions.get_mut(&item_id))
 			{
-				if let Some(status) = status_without_host_return(exec, &participant_name) {
+				if readings::waiting(exec, &participant_name) {
+					// A normal completion can never publish or replace a missing private draft.
+					if let Some(part) = exec.participants.get_mut(&participant_name) {
+						part.status = ItemParticipantStatus::RetryPending;
+					}
+					exec.last_error =
+						Some("The independent first reading was not submitted.".into());
+				} else if let Some(status) = status_without_host_return(exec, &participant_name) {
 					if let Some(part) = exec.participants.get_mut(&participant_name) {
 						part.status = status;
 						if status == ItemParticipantStatus::Completed {
@@ -4712,8 +4944,7 @@ async fn settle_in_tx_inner(
 								} else {
 									exec.open_requests.retain(|r| r.target != participant_name);
 								}
-								exec.participant_outputs
-									.insert(participant_name.clone(), completion.text.clone());
+								exec.record_output(&participant_name, completion.text.clone());
 								exec.push_event(
 									"host_return",
 									Some(participant_name.clone()),
@@ -4797,8 +5028,7 @@ async fn settle_in_tx_inner(
 										exec.held_outside.stage_outputs(outside);
 									}
 									exec.last_exit_participant = Some(participant_name.clone());
-									exec.participant_outputs
-										.insert(participant_name.clone(), completion.text.clone());
+									exec.record_output(&participant_name, completion.text.clone());
 									exec.push_event(
 										"host_return",
 										Some(participant_name.clone()),
@@ -4842,8 +5072,7 @@ async fn settle_in_tx_inner(
 							match exec.work.release(&pinned_doc, &participant_name) {
 								Ok(_) => {
 									exec.last_exit_participant = Some(participant_name.clone());
-									exec.participant_outputs
-										.insert(participant_name.clone(), completion.text.clone());
+									exec.record_output(&participant_name, completion.text.clone());
 									exec.push_event(
 										"host_return",
 										Some(participant_name.clone()),
@@ -6402,6 +6631,20 @@ mod tests {
 	use metrics_exporter_prometheus::PrometheusBuilder;
 
 	#[test]
+	fn replacement_separates_prior_feedback_from_current_evidence() {
+		let feedback = "You already read the image. Use the previous reading.";
+		let first = participant_request("Read once.".into(), feedback, false);
+		assert_eq!(first, format!("Read once.\n\nIncoming Work:\n{feedback}"));
+
+		let next = participant_request("Read once.".into(), feedback, true);
+		assert!(next.starts_with(&first));
+		assert!(next.ends_with("Do not repeat external effects."));
+		assert!(next.contains("new Run"));
+		assert!(next.contains("permitted reads"));
+		assert!(next.contains("item limits"));
+	}
+
+	#[test]
 	fn stopping_a_queue_increments_revisions_of_active_item_tasks() {
 		let task = Uuid::from_u128(42);
 		let sql = cancel_item_tasks_sql(vec![task]);
@@ -6535,6 +6778,7 @@ mod tests {
 			item_id: id.into(),
 			instruction: format!("Author section {id}"),
 			inputs: vec![format!("inputs/{id}.md")],
+			evidence_requirements: vec![],
 			completion_criteria: Some("Verified markdown deliverable".into()),
 		}
 	}

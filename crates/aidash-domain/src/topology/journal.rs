@@ -255,6 +255,13 @@ pub enum Change {
 		key: String,
 		delivery: Option<Box<PendingNode>>,
 	},
+	/// Park or resume this exact Item Task without ending the wave or charging a retry.
+	JudgmentHold {
+		queue: String,
+		item: String,
+		task: Uuid,
+		held: bool,
+	},
 	/// One eligible item, replayed against the queue at this position (ADR 0215).
 	ItemDispatched {
 		queue: String,
