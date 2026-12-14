@@ -53,7 +53,7 @@ record!(Thread {
 	created_at
 });
 record!(
-	Task {
+	TASK_COLUMNS => Task {
 		id,
 		thread_id,
 		title,

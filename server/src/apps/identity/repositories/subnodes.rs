@@ -357,6 +357,7 @@ impl CreateScope for Creation<'_> {
 		let fingerprint = crate::registry::digest(&serde_json::to_value(input)?);
 		SubnodeRecord::insert_active(self.access.tx.native_mut(), &value, key, &fingerprint)
 			.await?;
+		self.access.tx.remember_subnode(run.id, thread_id);
 		self.federation
 			.store
 			.event(

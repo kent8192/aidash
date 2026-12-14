@@ -477,7 +477,19 @@ async fn scripted_subnode_appends_rebuild_each_projection(
 						.await
 						.unwrap();
 					assert_eq!(stream.rows(&mut *tx).await.unwrap().len(), 1);
+					let ids = BTreeSet::from([stream.subnode, Uuid::new_v4()]);
+					let batch = Stream::rows_for(&mut *tx, &stream.tenant, &ids)
+						.await
+						.unwrap();
+					assert_eq!(batch.len(), 1);
+					assert_eq!(batch[&stream.subnode][0].dedup_key, "discard");
 					tx.rollback_to_savepoint("discard_proposal").await.unwrap();
+					assert!(
+						Stream::rows_for(&mut *tx, &stream.tenant, &ids)
+							.await
+							.unwrap()
+							.is_empty()
+					);
 					tx.release_savepoint("discard_proposal").await.unwrap();
 					assert!(stream.rows(&mut *tx).await.unwrap().is_empty());
 				}

@@ -3227,3 +3227,362 @@ async fn one_walk_batches_exchange_delivery_and_repeated_run_metadata(
 		statements.len()
 	);
 }
+
+#[rstest]
+#[tokio::test]
+async fn plan_publishers_reuse_source_rows_but_recheck_their_own_authority(
+	#[future] database: DatabaseFixture,
+) {
+	let f = fixture(database.await, 32).await;
+	f.set_policy(1, Some(("helper", "message.read"))).await;
+	let mut access = f.access().await;
+	access.thread(f.thread).await.unwrap();
+	let mut sources = Some(access.new_plan_sources());
+	let mut counts = Vec::new();
+	for index in 0..3 {
+		let mut subjects = access.subjects.clone();
+		if index == 2 {
+			subjects.push("helper".into());
+		}
+		let mut reader = access
+			.publisher_view(access.identity.clone(), subjects)
+			.await
+			.unwrap();
+		reader.context =
+			json!({"thread_id":f.thread,"subnode_read_threads":[Uuid::new_v4(),f.thread]});
+		reader.read_lookups.plan = sources.take();
+		let (visible, statements) = recorded(reader.run_reads_visible(f.run)).await;
+		assert_eq!(visible.unwrap(), index != 2, "publisher {index}");
+		counts.push(statements.len());
+		sources = reader.read_lookups.plan.take();
+		if index < 2 {
+			assert!(sources.is_some(), "same reader retains the scoped rows");
+		}
+	}
+	assert!(counts[1] < counts[0], "SQL counts {counts:?}");
+	assert!(counts[1] > 0, "each publisher checks current dependencies");
+	assert!(
+		sources.is_none(),
+		"a new subject chain discards the old inputs"
+	);
+	access.finish(Ok(())).await.unwrap();
+
+	f.set_policy(2, Some(("reader", "message.read"))).await;
+	let mut next = f.access().await;
+	next.thread(f.thread).await.unwrap();
+	next.read_lookups.plan = Some(next.new_plan_sources());
+	assert!(!next.run_reads_visible(f.run).await.unwrap());
+	next.finish(Ok(())).await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn plan_sources_are_thread_specific_and_end_at_savepoint_rollback(
+	#[future] database: DatabaseFixture,
+) {
+	use aidash_application::ports::authorization::visibility::provenance::ReadProvenanceScope as _;
+	let f = fixture(database.await, 1).await;
+	let mut access = f.access().await;
+	access.thread(f.thread).await.unwrap();
+	let wrong = Uuid::new_v4();
+	access.tx.savepoint("plan_read").await.unwrap();
+	access.read_lookups.plan = Some(access.new_plan_sources());
+	for thread in [f.thread, wrong] {
+		access.read_lookups.start_walk("plan".into());
+		access
+			.prepare_walk_sources(&[(thread, "run".into(), f.run)])
+			.await
+			.unwrap();
+		let run = crate::bootstrap::run_visibility_scope(&mut access)
+			.source_run(f.run, thread)
+			.await
+			.unwrap();
+		assert_eq!(
+			run.map(|run| run.thread_id),
+			(thread == f.thread).then_some(f.thread)
+		);
+		access.read_lookups.end_walk(true);
+	}
+	assert!(access.plan_sources().is_some());
+	// An open walk keeps its current Thread set. The next walk must see
+	// a sibling created in the same apply, until the savepoint rolls back.
+	let before = access.tx.run_threads("acme", f.run).await.unwrap();
+	assert!(!before.owned.contains(&wrong));
+	access.tx.remember_subnode(f.run, wrong);
+	assert!(!before.owned.contains(&wrong));
+	assert!(
+		access
+			.tx
+			.run_threads("acme", f.run)
+			.await
+			.unwrap()
+			.owned
+			.contains(&wrong)
+	);
+	assert_eq!(
+		access.tx.subnode_creator("acme", wrong).await.unwrap(),
+		Some(f.run)
+	);
+	access.tx.rollback_to_savepoint("plan_read").await.unwrap();
+	assert!(access.plan_sources().is_none());
+	assert!(
+		!access
+			.tx
+			.run_threads("acme", f.run)
+			.await
+			.unwrap()
+			.owned
+			.contains(&wrong)
+	);
+	assert_eq!(
+		access.tx.subnode_creator("acme", wrong).await.unwrap(),
+		None
+	);
+	access.finish(Ok(())).await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn plan_sources_discard_on_tenant_subject_node_and_context_switches(
+	#[future] database: DatabaseFixture,
+) {
+	let f = fixture(database.await, 4).await;
+	let node = aidash_domain::nodes::NodeName::derived("acme").to_string();
+	let file_id = Uuid::new_v4();
+	let version_id = Uuid::new_v4();
+	let existing: Option<(Uuid, i64)> =
+		sqlx::query_as("SELECT id, head FROM drives WHERE node = $1")
+			.bind(&node)
+			.fetch_optional(f.driver())
+			.await
+			.unwrap();
+	let (drive_id, version) = match existing {
+		Some((id, head)) => {
+			let next = head + 1;
+			sqlx::query("UPDATE drives SET closed = false, head = $2 WHERE id = $1")
+				.bind(id)
+				.bind(next)
+				.execute(f.driver())
+				.await
+				.unwrap();
+			(id, next)
+		}
+		None => {
+			let id = Uuid::new_v4();
+			sqlx::query(
+				"INSERT INTO drives (id,tenant,node,closed,head) VALUES ($1,'acme',$2,false,1)",
+			)
+			.bind(id)
+			.bind(&node)
+			.execute(f.driver())
+			.await
+			.unwrap();
+			(id, 1)
+		}
+	};
+	sqlx::query("INSERT INTO drive_versions (id,tenant,drive_id,version,author,created_at,change_count,task_id,run_id) VALUES ($1,'acme',$2,$3,'reader',clock_timestamp(),1,$4,$5)")
+		.bind(version_id)
+		.bind(drive_id)
+		.bind(version)
+		.bind(f.task)
+		.bind(f.run)
+		.execute(f.driver())
+		.await
+		.unwrap();
+	let digest = "a".repeat(64);
+	sqlx::query(
+		"INSERT INTO core_blobs (tenant,digest,size) VALUES ('acme',$1,4) ON CONFLICT DO NOTHING",
+	)
+	.bind(&digest)
+	.execute(f.driver())
+	.await
+	.unwrap();
+	sqlx::query("INSERT INTO drive_entries (id,tenant,drive_id,path,digest,size,media_type,added_in_version,indexed) VALUES ($1,'acme',$2,'shared.txt',$3,4,'text/plain',$4,false)")
+		.bind(file_id)
+		.bind(drive_id)
+		.bind(&digest)
+		.bind(version)
+		.execute(f.driver())
+		.await
+		.unwrap();
+	let binding = json!({"binding_snapshot": {
+		"schema_version": 1,
+		"agent": {
+			"registry_deployment": DEPLOYMENT,
+			"id": "fixture",
+			"version": "1.0.0"
+		},
+		"remote": false,
+		"bindings": [],
+		"definitions": [],
+		"agent_plugins": []
+	}});
+	sqlx::query("UPDATE task_executions SET context = $2 WHERE id = $1")
+		.bind(f.run)
+		.bind(binding)
+		.execute(f.driver())
+		.await
+		.unwrap();
+	sqlx::query(
+		"INSERT INTO drive_run_reads (id,tenant,thread_id,run_id,entry_id) VALUES ($1,'acme',$2,$3,$4)",
+	)
+	.bind(Uuid::new_v4())
+	.bind(f.thread)
+	.bind(f.run)
+	.bind(file_id)
+	.execute(f.driver())
+	.await
+	.unwrap();
+
+	// Also create a second Thread whose publication context switches between
+	// two subnode views so a prior allow never carries across publication contexts.
+	let private_thread = Uuid::new_v4();
+	let scratch = crate::apps::execution::test_database::fixture_scratch_space(
+		f.driver(),
+		"acme",
+		&node,
+		"reader",
+	)
+	.await;
+	sqlx::query("INSERT INTO threads (id,tenant,node,title,revision,scratch_space_id,created_by) VALUES ($1,'acme',$2,'Subnode',1,$3,'reader')")
+		.bind(private_thread)
+		.bind(&node)
+		.bind(scratch)
+		.execute(f.driver())
+		.await
+		.unwrap();
+	sqlx::query(
+		"INSERT INTO authorization_threads (thread_id,tenant,owner_subject) VALUES ($1,'acme','reader')",
+	)
+	.bind(private_thread)
+	.execute(f.driver())
+	.await
+	.unwrap();
+	let denied_context = json!({
+		"tenant": "acme",
+		"subjects": {"reader": {"kind": "user"}, "helper": {"kind": "user"}, "viewer": {"kind": "user"}},
+		"policies": [
+			{"id": "allow-all", "effect": "allow", "subjects": {"any": true}, "actions": ["*"], "resources": {"kinds": ["*"]}},
+			{
+				"id": "only-in-subnode-context",
+				"effect": "deny",
+				"subjects": {"ids": ["reader"]},
+				"actions": ["thread.read"],
+				"resources": {"kinds": ["thread"], "ids": [private_thread]},
+				"condition": {"op": "not_eq", "left": {"source": "environment", "path": "/subnode_scope"}, "right": {"source": "literal", "value": "allowed"}}
+			}
+		]
+	});
+	f.replace_policy(1, denied_context).await;
+
+	let mut access = f.access().await;
+	let node_id = access.node_id.clone();
+	access.thread(f.thread).await.unwrap();
+	let mut sources = Some(access.new_plan_sources());
+
+	// First publisher populates runs, messages, bindings, and drive_file in PlanSources.
+	{
+		let mut reader = access
+			.publisher_view(access.identity.clone(), access.subjects.clone())
+			.await
+			.unwrap();
+		reader.context = json!({"thread_id": f.thread, "subnode_read_threads": [private_thread]});
+		reader.environment =
+			json!({"node_id": &node_id, "transport": "worker", "subnode_scope": "allowed"});
+		reader.read_lookups.plan = sources.take();
+		let allowed = reader.allowed(private_thread, "thread.read").await.unwrap();
+		assert!(allowed, "matching publication context must allow");
+		assert!(reader.run_reads_visible(f.run).await.unwrap());
+		sources = reader.read_lookups.plan.take();
+		let plan = sources.as_ref().expect("same authority keeps PlanSources");
+		assert!(plan.files.contains_key(&file_id));
+		assert!(plan.bindings.contains_key(&f.run));
+	}
+
+	// Second publisher under the same authority reuses DriveSource and BindingSnapshot,
+	// but switching publication context (`subnode_scope` / `subnode_read_threads`)
+	// must NOT carry over the earlier `thread.read` allow.
+	let statements = {
+		let mut reader = access
+			.publisher_view(access.identity.clone(), access.subjects.clone())
+			.await
+			.unwrap();
+		reader.context = json!({"thread_id": f.thread, "subnode_read_threads": [Uuid::new_v4()]});
+		reader.environment =
+			json!({"node_id": &node_id, "transport": "worker", "subnode_scope": "other"});
+		reader.read_lookups.plan = sources.take();
+		let (allowed, stmts) = recorded(async {
+			let allowed = reader.allowed(private_thread, "thread.read").await.unwrap();
+			assert!(reader.run_reads_visible(f.run).await.unwrap());
+			allowed
+		})
+		.await;
+		assert!(
+			!allowed,
+			"earlier publication context allow must not carry over"
+		);
+		sources = reader.read_lookups.plan.take();
+		assert!(sources.is_some());
+		stmts
+	};
+	assert!(
+		!statements
+			.iter()
+			.any(|sql| sql.contains("drive_entries") || sql.contains("binding_snapshot")),
+		"shared drive_entries and binding_snapshot must be reused: {statements:?}"
+	);
+
+	// Tenant, subject, subjects, node, deployment, and credential changes all discard PlanSources.
+	access.read_lookups.plan = sources.take();
+	assert!(access.plan_sources().is_some());
+
+	let saved_tenant = std::mem::replace(&mut access.identity.tenant, "other-tenant".into());
+	assert!(
+		access.plan_sources().is_none(),
+		"tenant change discards PlanSources"
+	);
+	access.identity.tenant = saved_tenant;
+
+	access.read_lookups.plan = Some(access.new_plan_sources());
+	assert!(access.plan_sources().is_some());
+	let saved_subject = std::mem::replace(&mut access.identity.subject, "viewer".into());
+	assert!(
+		access.plan_sources().is_none(),
+		"subject change discards PlanSources"
+	);
+	access.identity.subject = saved_subject;
+
+	access.read_lookups.plan = Some(access.new_plan_sources());
+	access.subjects.push("helper".into());
+	assert!(
+		access.plan_sources().is_none(),
+		"subjects chain change discards PlanSources"
+	);
+	access.subjects.pop();
+
+	access.read_lookups.plan = Some(access.new_plan_sources());
+	let saved_dep = std::mem::replace(&mut access.node_id, "aidash://other".into());
+	assert!(
+		access.plan_sources().is_none(),
+		"deployment change discards PlanSources"
+	);
+	access.node_id = saved_dep;
+
+	access.read_lookups.plan = Some(access.new_plan_sources());
+	access.node = Some(aidash_domain::nodes::NodeName::derived("other-node"));
+	assert!(
+		access.plan_sources().is_none(),
+		"node change discards PlanSources"
+	);
+	access.node = None;
+
+	access.read_lookups.plan = Some(access.new_plan_sources());
+	let saved_cred = std::mem::replace(&mut access.identity.credential_id, Uuid::new_v4());
+	assert!(
+		access.plan_sources().is_none(),
+		"credential change discards PlanSources"
+	);
+	access.identity.credential_id = saved_cred;
+
+	access.finish(Ok(())).await.unwrap();
+}

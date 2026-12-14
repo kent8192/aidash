@@ -81,7 +81,7 @@ use reinhardt::db::{
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn framework(error: impl Into<reinhardt::core::exception::Error>) -> Error {
 	Error::from(error.into())
@@ -107,7 +107,7 @@ pub(crate) enum Append {
 impl Stream {
 	pub(crate) async fn rows(&self, tx: &mut dyn TransactionExecutor) -> Result<Vec<JournalEvent>> {
 		let mut committed = self.committed(tx).await?;
-		let pending = batch::pending(tx, self).await?;
+		let pending = batch::pending(tx, &self.tenant, &BTreeSet::from([self.subnode])).await?;
 		if let Some(first) = pending.first()
 			&& first.sequence != committed.last().map_or(1, |r| r.sequence + 1)
 		{
@@ -125,12 +125,41 @@ impl Stream {
 			.await
 			.map_err(framework)
 	}
+	/// Fetch one tenant's streams in sequence order. The pending suffix belongs
+	/// only to this transaction, up to its current savepoint cursor.
+	pub(crate) async fn rows_for(
+		tx: &mut dyn TransactionExecutor,
+		tenant: &str,
+		subnodes: &BTreeSet<Uuid>,
+	) -> Result<BTreeMap<Uuid, Vec<JournalEvent>>> {
+		let mut by_stream = BTreeMap::<Uuid, Vec<JournalEvent>>::new();
+		for row in JournalEvent::objects()
+			.filter(JournalEvent::field_tenant().eq(tenant.to_owned()))
+			.filter(JournalEvent::field_subnode().is_in(subnodes.iter().copied()))
+			.order_by(&["subnode", "sequence"])
+			.all_with_executor(tx)
+			.await
+			.map_err(framework)?
+		{
+			by_stream.entry(row.subnode).or_default().push(row);
+		}
+		for row in batch::pending(tx, tenant, subnodes).await? {
+			let rows = by_stream.entry(row.subnode).or_default();
+			if row.sequence != rows.last().map_or(1, |r| r.sequence + 1) {
+				return Err(batch::conflict());
+			}
+			rows.push(row);
+		}
+		Ok(by_stream)
+	}
 	pub(crate) fn decode(&self, rows: Vec<JournalEvent>) -> Result<Vec<Event>> {
 		rows.into_iter()
 			.map(|row| {
 				let event: Event = serde_json::from_value(row.event.0)?;
 				if i64::try_from(event.sequence).ok() != Some(row.sequence)
 					|| row.dedup_key != event.dedup_key
+					|| row.tenant != self.tenant
+					|| row.subnode != self.subnode
 					|| row.card != self.card
 					|| self.node != row.node
 					|| event.trace_id != row.card
@@ -171,9 +200,9 @@ impl Stream {
 					.ok_or_else(|| Error::Internal("Missing Journal receipt".into()));
 			}
 		};
-		let mut after = before.clone();
-		after
-			.apply(&event)
+		let after = before
+			.clone()
+			.appended(&event)
 			.map_err(|reason| Error::Internal(format!("Invalid decided event: {reason:?}")))?;
 		let row = JournalEvent {
 			subnode: self.subnode,
