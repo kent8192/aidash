@@ -417,6 +417,21 @@ def inspect_archive_state(directory, layer_id, stint):
     return {'data': data, 'marker': marker, 'verified': verified, 'versions': versions}
 
 
+def read_archive_chunk(target, offset, limit):
+    """One base64 chunk of a checkpoint file, never following a link."""
+    fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, 'rb') as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError('checkpoint path is not a regular file')
+        if type(offset) is not int or not 0 <= offset <= info.st_size:
+            raise ValueError('invalid checkpoint offset')
+        if type(limit) is not int or not 1 <= limit <= 1 << 20:
+            raise ValueError('invalid checkpoint chunk size')
+        source.seek(offset)
+        return base64.b64encode(source.read(limit)).decode('ascii')
+
+
 @contextmanager
 def archive_command(controller, name, stint, action="read-layer", *, require_placement_marker=True):
     from execution_pod import ExecutionPodError, base_command
@@ -799,19 +814,7 @@ def checkpoint(controller, route, request):
         if 'marker' in request and type(request['marker']) is not bool:
             raise ValueError('invalid checkpoint marker flag')
         target = marker if request.get('marker') is True else data
-        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW)
-        with os.fdopen(fd, 'rb') as source:
-            info = os.fstat(source.fileno())
-            if not stat.S_ISREG(info.st_mode):
-                raise ValueError('checkpoint path is not a regular file')
-            offset = request['offset']
-            if type(offset) is not int or not 0 <= offset <= info.st_size:
-                raise ValueError('invalid checkpoint offset')
-            limit = request.get('limit', 1 << 20)
-            if type(limit) is not int or not 1 <= limit <= 1 << 20:
-                raise ValueError('invalid checkpoint chunk size')
-            source.seek(offset)
-            return {'data': base64.b64encode(source.read(limit)).decode('ascii')}
+        return {'data': read_archive_chunk(target, request['offset'], request.get('limit', 1 << 20))}
     existing = inspect_archive_state(directory, backend.binding['layer_id'], stint)
     if existing['verified']:
         reply = {

@@ -1972,7 +1972,7 @@ class Handler(BaseHTTPRequestHandler):
         task_route = re.fullmatch(r'/v3/tasks/([0-9a-f-]{36})/(.+)', path)
         if task_route:
             path = '/v2/' + task_route[2]
-        if self.command == 'POST' and task_route and (path in ('/v2/layer/checkpoint', '/v2/layer/read', '/v2/layer/manifest', '/v2/layer/quiesce', '/v2/layer/prune', '/v2/layer/prune-chunk', '/v2/layer/release') or path in (
+        if self.command == 'POST' and task_route and (path in ('/v2/layer/checkpoint', '/v2/layer/prior', '/v2/layer/read', '/v2/layer/manifest', '/v2/layer/quiesce', '/v2/layer/prune', '/v2/layer/prune-chunk', '/v2/layer/release') or path in (
                 '/v2/pods/ensure', '/v2/pods/stop', '/v2/pods/delete',
                 '/v2/commands/submit', '/v2/commands/result', '/v2/commands/refuse', '/v2/commands/stop',
                 '/v2/runs/cancel', '/v2/runs/stop', '/v2/runs/stop_sessions',

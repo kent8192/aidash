@@ -163,7 +163,8 @@ async fn deliver_event(
 				let part = serde_json::from_value(meta.clone())?;
 				let versions = serde_json::from_value(meta["versions"].clone())?;
 				let digest =
-					preservation::copy_part(store, tx, &layer, &binding, id, part, false).await?;
+					preservation::copy_part(store, tx, &layer, &binding, None, id, part, false)
+						.await?;
 				let mut captures = preservation::history(tx, &layer).await?;
 				preservation::remember(
 					tx,

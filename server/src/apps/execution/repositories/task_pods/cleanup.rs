@@ -166,6 +166,15 @@ pub(crate) async fn release(store: &Store) -> Result<()> {
 	Ok(())
 }
 
+/// The reason a person reads on the Scratch Space page, at most 500 characters.
+fn blocked_reason(error: &Error) -> String {
+	let text = error.to_string();
+	match text.char_indices().nth(500) {
+		Some((end, _)) => format!("{}…", &text[..end]),
+		None => text,
+	}
+}
+
 async fn schedule_preservation(tx: &mut Transaction, layer: &mut TaskLayer) -> Result<()> {
 	layer.volume_status = Some("preserving".into());
 	layer.prune_retry_at = None;
@@ -260,6 +269,21 @@ pub(crate) async fn deliver(store: &Store) -> Result<()> {
 				.and_where(Expr::col("id").eq(Expr::value(id)))
 				.and_where(Expr::col("task_id").eq(Expr::value(task)))
 				.and_where(Expr::col("released_at").is_null())
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *retry)
+		.await?;
+		// A missing volume's preservation shows why it is blocked; a person may
+		// then discard the Layer (#1710 decision 4).
+		query(
+			&Query::update()
+				.table("execution_task_layers")
+				.value("preservation_blocked", blocked_reason(&error))
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.and_where(Expr::col("task_id").eq(Expr::value(task)))
+				.and_where(Expr::col("released_at").is_null())
+				.and_where(Expr::col("discarded_at").is_null())
+				.and_where(Expr::col("volume_status").eq(Expr::value("preserving")))
 				.to_string(PostgresQueryBuilder),
 		)
 		.execute(&mut *retry)

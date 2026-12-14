@@ -1,4 +1,4 @@
-use super::{MAX_RUNNER_RESPONSE_BYTES, RunnerHttp};
+use super::{MAX_RUNNER_RESPONSE_BYTES, PriorPod, RunnerHttp};
 use aidash_application::ports::capabilities::execution_pod::*;
 use aidash_application::upstream::Service;
 use async_trait::async_trait;
@@ -237,6 +237,7 @@ impl RunnerHttp {
 						| "/v2/runs/stop" | "/v2/runs/stop_sessions"
 						| "/v2/background/ended"
 						| "/v2/layer/checkpoint"
+						| "/v2/layer/prior"
 						| "/v2/layer/read" | "/v2/layer/manifest"
 						| "/v2/layer/release"
 						| "/v2/layer/prune"
@@ -912,6 +913,52 @@ impl RunnerHttp {
 				.into()
 			})
 	}
+
+	/// Inspect a replaced Pod's Runner archive of the same Task Layer (#1710).
+	/// The Runner answers `{"pod":"absent"}` when that Pod's folder is gone.
+	pub async fn inspect_prior_checkpoint(
+		&self,
+		binding: &aidash_application::scratch::space_base::TaskPlacement,
+		prior: PriorPod,
+		stint: uuid::Uuid,
+	) -> Result<Value> {
+		self.at_placement(
+			"/v2/layer/prior",
+			&json!({"action":"inspect","pod_id":prior.pod_id,"pod_generation":prior.pod_generation,"stint_id":stint}),
+			binding,
+		)
+		.await
+	}
+
+	/// One chunk of a replaced Pod's archive or its marker (#1710).
+	pub async fn prior_chunk(
+		&self,
+		binding: &aidash_application::scratch::space_base::TaskPlacement,
+		prior: PriorPod,
+		stint: uuid::Uuid,
+		offset: u64,
+		marker: bool,
+	) -> Result<Vec<u8>> {
+		use base64::{Engine as _, engine::general_purpose::STANDARD};
+		let r = self
+			.at_placement(
+				"/v2/layer/prior",
+				&json!({"action":"read","pod_id":prior.pod_id,"pod_generation":prior.pod_generation,"stint_id":stint,"offset":offset,"limit":1 << 20,"marker":marker}),
+				binding,
+			)
+			.await?;
+		let invalid = |detail: &str| -> ExecutionPodError {
+			aidash_application::Error::upstream(Service::Runner, "call Runner", detail).into()
+		};
+		STANDARD
+			.decode(
+				r["data"]
+					.as_str()
+					.ok_or_else(|| invalid("missing checkpoint bytes"))?,
+			)
+			.map_err(|_| invalid("invalid checkpoint encoding"))
+	}
+
 	pub async fn release_checkpoint(
 		&self,
 		binding: &aidash_application::scratch::space_base::TaskPlacement,

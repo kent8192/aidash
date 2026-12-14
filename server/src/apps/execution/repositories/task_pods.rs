@@ -1569,6 +1569,7 @@ fn new_layer(
 		.last_active_at(Utc::now())
 		.stint_delta(None)
 		.volume_status(None)
+		.preservation_blocked(None)
 		.released_at(None)
 		.retake_attempts(None)
 		.retake_at(None)

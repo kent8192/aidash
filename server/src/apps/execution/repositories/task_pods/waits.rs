@@ -192,7 +192,17 @@ pub(crate) async fn record(
 				.into_iter()
 				.map(|layer| layer.id)
 				.collect();
-			describe(&pods, task, settings, &details, &unsaved, now)
+			let blocked = TaskLayer::objects()
+				.filter(TaskLayer::field_scratch_space_id().eq(space))
+				.filter(TaskLayer::field_preservation_blocked().is_not_null())
+				.all_with_executor(&mut **tx)
+				.await
+				.map_err(DbError::from)?
+				.into_iter()
+				.filter(super::unsaved::stuck)
+				.filter_map(|layer| Some((layer.id, layer.preservation_blocked?)))
+				.collect();
+			describe(&pods, task, settings, &details, &unsaved, &blocked, now)
 		}
 	};
 	let since = existing.map_or(now, |wait| wait.since);
@@ -424,6 +434,7 @@ fn describe(
 	settings: &ExecutionPodSettings,
 	details: &HashMap<Uuid, Detail>,
 	unsaved: &HashSet<Uuid>,
+	blocked: &HashMap<Uuid, String>,
 	now: DateTime<Utc>,
 ) -> String {
 	let budget = settings.capacity();
@@ -453,7 +464,11 @@ fn describe(
 						let card = details.get(&id).map_or_else(String::new, |detail| {
 							format!(" (Card /collaboration?channel={})", detail.thread)
 						});
-						if pod.layer_id.is_some_and(|layer| unsaved.contains(&layer)) {
+						if let Some(why) = pod.layer_id.and_then(|layer| blocked.get(&layer)) {
+							format!(
+								"Task {short_id}…{card}: {size} (preservation blocked: {why} — discarding frees {size})"
+							)
+						} else if pod.layer_id.is_some_and(|layer| unsaved.contains(&layer)) {
 							format!(
 								"Task {short_id}…{card}: {size} (could not be saved — discarding frees {size})"
 							)
@@ -516,7 +531,7 @@ fn describe(
 	if more > 0 {
 		named.push(format!("{more} more"));
 	}
-	let hint = if unsaved.is_empty() {
+	let hint = if unsaved.is_empty() && blocked.is_empty() {
 		""
 	} else {
 		" A Task Layer that could not be saved is listed on the Scratch Space page, where a person can discard it."
@@ -566,12 +581,14 @@ mod tests {
 
 	#[test]
 	fn the_reason_says_what_each_holder_is_doing_and_which_layers_were_not_saved() {
-		let (paused, lost) = (Uuid::new_v4(), Uuid::new_v4());
+		let (paused, lost, stuck) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
 		let card = Uuid::new_v4();
-		let (paused_layer, lost_layer) = (Uuid::new_v4(), Uuid::new_v4());
+		let (paused_layer, lost_layer, stuck_layer) =
+			(Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
 		let pods = [
 			pod(paused, paused_layer, "stopped"),
 			pod(lost, lost_layer, "lost"),
+			pod(stuck, stuck_layer, "stopped"),
 		];
 		let since = DateTime::parse_from_rfc3339("2026-12-08T08:21:00Z")
 			.unwrap()
@@ -608,6 +625,10 @@ mod tests {
 			&settings,
 			&details,
 			&HashSet::from([lost_layer]),
+			&HashMap::from([(
+				stuck_layer,
+				"A prior Runner archive location is unconfirmed".to_owned(),
+			)]),
 			Utc::now(),
 		);
 		assert!(
@@ -621,6 +642,13 @@ mod tests {
 			reason.contains(&format!(
 				"Task {}…: 20.0 GiB (could not be saved — discarding frees 20.0 GiB)",
 				&lost.to_string()[..8]
+			)),
+			"{reason}"
+		);
+		assert!(
+			reason.contains(&format!(
+				"Task {}…: 20.0 GiB (preservation blocked: A prior Runner archive location is unconfirmed — discarding frees 20.0 GiB)",
+				&stuck.to_string()[..8]
 			)),
 			"{reason}"
 		);

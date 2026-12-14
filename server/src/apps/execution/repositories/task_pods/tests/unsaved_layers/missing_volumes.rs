@@ -36,10 +36,19 @@ enum PruneReply {
 	Unavailable,
 }
 
+/// What a replaced Pod's folder holds (#1710).
+#[derive(Clone)]
+enum PriorReply {
+	Absent,
+	Verified { data: Vec<u8>, marker: Vec<u8> },
+	Mismatch,
+}
+
 #[derive(Clone)]
 struct RunnerPlan {
 	checkpoint: CheckpointReply,
 	prune: PruneReply,
+	prior: PriorReply,
 }
 
 struct MissingRig {
@@ -136,6 +145,37 @@ fn register_runner_routes(worker: &MockServiceWorker, plan: &Arc<Mutex<RunnerPla
 		},
 	));
 
+	let p = plan.clone();
+	worker.handle(rest::post("/v3/tasks/:task/layer/prior").respond_with(
+		move |req: &InterceptedRequest| {
+			let body = req.body_json::<Value>().unwrap_or(Value::Null);
+			let read = body["action"] == "read";
+			match &p.lock().unwrap().prior {
+				PriorReply::Absent => MockResponse::json(
+					json!({"pod": "absent", "data": null, "marker": null, "verified": false}),
+				),
+				PriorReply::Verified { data, marker } if read => {
+					let is_marker = body.get("marker") == Some(&Value::Bool(true));
+					read_chunk(if is_marker { marker } else { data }, &body)
+				}
+				PriorReply::Verified { data, marker } => MockResponse::json(json!({
+					"pod": "present",
+					"data": {"digest": sha256_hex(data), "bytes": data.len()},
+					"marker": {"digest": sha256_hex(marker), "bytes": marker.len()},
+					"verified": true,
+				})),
+				PriorReply::Mismatch => json_status(
+					409,
+					json!({
+						"code": "stale_generation",
+						"message": "The replaced Pod does not hold this Task Layer",
+						"detail": {"reason": "prior_pod_mismatch"},
+					}),
+				),
+			}
+		},
+	));
+
 	worker.handle(
 		rest::post("/v3/tasks/:task/layer/release")
 			.respond_with(|_: &InterceptedRequest| MockResponse::json(json!({"released": true}))),
@@ -180,7 +220,11 @@ fn register_runner_routes(worker: &MockServiceWorker, plan: &Arc<Mutex<RunnerPla
 impl MissingRig {
 	async fn new(db: &DatabaseFixture, checkpoint: CheckpointReply, prune: PruneReply) -> Self {
 		let mut f = Fixture::new(db).await;
-		let plan = Arc::new(Mutex::new(RunnerPlan { checkpoint, prune }));
+		let plan = Arc::new(Mutex::new(RunnerPlan {
+			checkpoint,
+			prune,
+			prior: PriorReply::Absent,
+		}));
 		let worker = MockServiceWorker::new();
 		register_runner_routes(&worker, &plan);
 		worker.start().await;
@@ -879,4 +923,129 @@ async fn a_network_layer_without_pending_deliveries_can_still_lose_its_claim(
 	assert_eq!(rig.checkpoint_row(event).await.state, "missing");
 	assert!(rig.pod(layer.id).await.is_none());
 	assert!(rig.try_place_competitor().await.is_some());
+}
+
+/// A Pod that an earlier restart replaced; its row is gone (#1710).
+fn replaced(pod: &TaskPod) -> TaskPod {
+	TaskPod {
+		id: Uuid::new_v4(),
+		generation: 1,
+		..pod.clone()
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_replaced_pods_saved_checkpoint_is_settled_by_the_tenant_copy(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = MissingRig::new(&db, CheckpointReply::Missing, PruneReply::LayerGone).await;
+	let (layer, pod) = rig.ended_layer(false).await;
+	let earlier = replaced(&pod);
+	let saved_bytes = b"saved-by-the-replaced-pod";
+	let (saved_id, saved_digest) = rig.save_checkpoint(&layer, &earlier, saved_bytes, 30).await;
+	let lost_id = rig.f.checkpoint(&layer, &pod, "lost", 10).await;
+
+	cleanup::deliver(&rig.f.store).await.unwrap();
+	rig.assert_preserving(layer.id, lost_id, "lost").await;
+	cleanup::deliver(&rig.f.store).await.unwrap();
+
+	rig.assert_released(layer.id, saved_id, saved_digest, saved_bytes)
+		.await;
+	assert!(rig.route_calls("/v3/tasks/:task/layer/prior").is_empty());
+	assert_eq!(rig.checkpoint_row(lost_id).await.state, "missing");
+}
+
+#[rstest::rstest]
+#[case::recovered(true)]
+#[case::absent(false)]
+#[tokio::test]
+async fn a_replaced_pods_unsaved_stint_is_looked_up_in_its_folder_before_release(
+	#[case] recovered: bool,
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = MissingRig::new(&db, CheckpointReply::Missing, PruneReply::LayerGone).await;
+	let (layer, pod) = rig.ended_layer(false).await;
+	let earlier = replaced(&pod);
+	let saved_bytes = b"saved-by-the-current-pod";
+	let (saved_id, saved_digest) = rig.save_checkpoint(&layer, &pod, saved_bytes, 5).await;
+	let lost_id = rig.f.checkpoint(&layer, &earlier, "lost", 30).await;
+	let data = b"archive-left-on-the-replaced-pod".to_vec();
+	let marker = format!(
+		r#"{{"local":true,"layer_id":"{}","stint_id":"{lost_id}"}}"#,
+		layer.id
+	)
+	.into_bytes();
+	if recovered {
+		rig.plan.lock().unwrap().prior = PriorReply::Verified {
+			data: data.clone(),
+			marker: marker.clone(),
+		};
+	}
+
+	cleanup::deliver(&rig.f.store).await.unwrap();
+	cleanup::deliver(&rig.f.store).await.unwrap();
+
+	rig.assert_released(layer.id, saved_id, saved_digest, saved_bytes)
+		.await;
+	let asked = rig.route_calls("/v3/tasks/:task/layer/prior");
+	assert!(asked.iter().any(|b| b["action"] == "inspect"
+		&& b["pod_id"] == earlier.id.to_string()
+		&& b["pod_generation"] == 1
+		&& b["stint_id"] == lost_id.to_string()));
+	let row = rig.checkpoint_row(lost_id).await;
+	let captures = rig.captures(layer.id).await;
+	if recovered {
+		let digest: Digest = sha256_hex(&data).parse().unwrap();
+		assert_eq!(row.state, "saved");
+		assert_eq!(row.digest.as_deref(), Some(digest.to_string().as_str()));
+		assert_eq!(
+			rig.blob_bytes(digest).await.as_deref(),
+			Some(data.as_slice())
+		);
+		assert!(
+			captures
+				.iter()
+				.any(|c| c.stint_id == lost_id && c.kind == "verified" && c.pod_id == earlier.id)
+		);
+	} else {
+		assert_eq!(row.state, "missing");
+		assert!(
+			captures
+				.iter()
+				.any(|c| c.stint_id == lost_id && c.kind == "uncaptured")
+		);
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_refused_prior_lookup_keeps_the_reservation_and_shows_why(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = MissingRig::new(&db, CheckpointReply::Missing, PruneReply::LayerGone).await;
+	let (layer, pod) = rig.ended_layer(false).await;
+	let earlier = replaced(&pod);
+	let lost_id = rig.f.checkpoint(&layer, &earlier, "lost", 30).await;
+	rig.plan.lock().unwrap().prior = PriorReply::Mismatch;
+
+	cleanup::deliver(&rig.f.store).await.unwrap();
+	rig.assert_preserving(layer.id, lost_id, "lost").await;
+	assert!(cleanup::deliver(&rig.f.store).await.is_err());
+
+	rig.assert_preserving(layer.id, lost_id, "lost").await;
+	let blocked = rig.f.layer(layer.id).await;
+	assert!(
+		blocked
+			.preservation_blocked
+			.as_deref()
+			.is_some_and(|why| why.contains("does not hold this Task Layer")),
+		"{:?}",
+		blocked.preservation_blocked
+	);
+	assert!(unsaved::stuck(&blocked));
+	assert!(rig.try_place_competitor().await.is_none());
 }
