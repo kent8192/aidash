@@ -79,7 +79,7 @@ use reinhardt::db::{
 	orm::{Model, execution::convert_values},
 };
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
 };
 use std::collections::BTreeMap;
 
@@ -104,6 +104,17 @@ pub(crate) enum Append {
 	Replay(Event),
 }
 
+pub(crate) fn committed_only_predicate(alias: Option<&str>) -> SimpleExpr {
+	let col = match alias {
+		Some(alias) => format!("{alias}.xmin"),
+		None => "xmin".to_owned(),
+	};
+	Expr::cust(format!(
+		"(pg_current_xact_id_if_assigned() IS NULL OR {col}::text <> ((pg_current_xact_id_if_assigned()::text::numeric % 4294967296)::bigint)::text)"
+	))
+	.into()
+}
+
 impl Stream {
 	pub(crate) async fn rows(&self, tx: &mut dyn TransactionExecutor) -> Result<Vec<JournalEvent>> {
 		let mut committed = self.committed(tx).await?;
@@ -125,7 +136,103 @@ impl Stream {
 			.await
 			.map_err(framework)
 	}
+	pub(crate) async fn committed_range(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		min_sequence: i64,
+		max_sequence: i64,
+	) -> Result<Vec<JournalEvent>> {
+		if max_sequence < min_sequence {
+			return Ok(Vec::new());
+		}
+		let (sql, values) = Query::select()
+			.columns(
+				[
+					"subnode",
+					"tenant",
+					"node",
+					"card",
+					"sequence",
+					"management_subnode",
+					"dedup_key",
+					"event",
+				]
+				.map(Alias::new),
+			)
+			.from(Alias::new("subnode_journal_events"))
+			.and_where(Expr::col("tenant").eq(Expr::value(self.tenant.clone())))
+			.and_where(Expr::col("subnode").eq(Expr::value(self.subnode)))
+			.and_where(Expr::col("sequence").gte(Expr::value(min_sequence)))
+			.and_where(Expr::col("sequence").lte(Expr::value(max_sequence)))
+			.and_where(committed_only_predicate(None))
+			.order_by(Alias::new("sequence"), reinhardt::query::Order::Asc)
+			.build(PostgresQueryBuilder);
+		let rows = tx.fetch_all(&sql, convert_values(values)).await?;
+		rows.into_iter()
+			.map(|row| {
+				let row = reinhardt::db::orm::QueryRow::from_backend_row(row);
+				serde_json::from_value(row.data).map_err(Error::from)
+			})
+			.collect()
+	}
+	pub(crate) async fn uncommitted_rows(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		committed_max: i64,
+		has_active_xid: bool,
+	) -> Result<Vec<JournalEvent>> {
+		let mut rows = if has_active_xid {
+			let (sql, values) = Query::select()
+				.columns(
+					[
+						"subnode",
+						"tenant",
+						"node",
+						"card",
+						"sequence",
+						"management_subnode",
+						"dedup_key",
+						"event",
+					]
+					.map(Alias::new),
+				)
+				.from(Alias::new("subnode_journal_events"))
+				.and_where(Expr::col("tenant").eq(Expr::value(self.tenant.clone())))
+				.and_where(Expr::col("subnode").eq(Expr::value(self.subnode)))
+				.and_where(Expr::col("sequence").gt(Expr::value(committed_max)))
+				.order_by(Alias::new("sequence"), reinhardt::query::Order::Asc)
+				.build(PostgresQueryBuilder);
+			tx.fetch_all(&sql, convert_values(values))
+				.await?
+				.into_iter()
+				.map(|row| {
+					let row = reinhardt::db::orm::QueryRow::from_backend_row(row);
+					serde_json::from_value(row.data).map_err(Error::from)
+				})
+				.collect::<Result<Vec<JournalEvent>>>()?
+		} else {
+			Vec::new()
+		};
+		let pending = batch::pending(tx, self).await?;
+		if let Some(first) = pending.first() {
+			let expected = rows
+				.last()
+				.map_or(committed_max + 1, |row| row.sequence + 1);
+			if first.sequence != expected {
+				return Err(batch::conflict());
+			}
+			rows.extend(pending);
+		}
+		Ok(rows)
+	}
 	pub(crate) fn decode(&self, rows: Vec<JournalEvent>) -> Result<Vec<Event>> {
+		self.decode_with_management(rows)
+			.map(|pairs| pairs.into_iter().map(|(event, _)| event).collect())
+	}
+	pub(crate) fn decode_with_management(
+		&self,
+		rows: Vec<JournalEvent>,
+	) -> Result<Vec<(Event, Option<Uuid>)>> {
 		rows.into_iter()
 			.map(|row| {
 				let event: Event = serde_json::from_value(row.event.0)?;
@@ -137,7 +244,7 @@ impl Stream {
 				{
 					return Err(Error::Internal("Inconsistent Subnode Journal row".into()));
 				}
-				Ok(event)
+				Ok((event, row.management_subnode))
 			})
 			.collect()
 	}

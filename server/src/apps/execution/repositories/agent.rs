@@ -98,8 +98,13 @@ impl ExecutionStore for RunStore {
 				.ok_or(crate::Error::Forbidden)?
 		};
 		let activity =
-			crate::apps::identity::services::execution::conductor::plan::activity(&mut *tx, thread)
-				.await?;
+			crate::apps::identity::services::execution::conductor::plan::activity_cached(
+				&mut *tx,
+				thread,
+				self.store.deployment.as_str(),
+				&self.store.journal_cache,
+			)
+			.await?;
 		tx.commit().await?;
 		Ok(activity)
 	}

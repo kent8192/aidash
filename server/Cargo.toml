@@ -540,3 +540,7 @@ path = "src/apps/registry/tests/domain_definitions.rs"
 [[test]]
 name = "domain_duties"
 path = "src/apps/workspaces/tests/domain_duties.rs"
+
+[[test]]
+name = "journal_hybrid_cache"
+path = "src/apps/workspaces/tests/journal_hybrid_cache.rs"

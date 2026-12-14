@@ -2,6 +2,9 @@
 //! and each participating Subnode gets its execution state from its Journal.
 #[path = "plan/authoring.rs"]
 pub(crate) mod authoring;
+#[cfg(test)]
+#[path = "plan/cache_tests.rs"]
+mod cache_tests;
 #[path = "plan/node_stops.rs"]
 pub(crate) mod node_stops;
 
@@ -148,6 +151,14 @@ struct ConfirmationInput {
 }
 
 async fn read(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<State> {
+	Ok(read_with_teams(tx, thread, None).await?.0)
+}
+
+async fn read_with_teams(
+	tx: &mut dyn TransactionExecutor,
+	thread: Uuid,
+	cache: Option<(&str, &crate::cache::JournalCache)>,
+) -> Result<(State, BTreeMap<Uuid, Option<Saved>>)> {
 	let raw: Option<Value> = native::query_scalar(
 		&Query::select()
 			.column(Alias::new("task_plan"))
@@ -164,8 +175,10 @@ async fn read(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<State> {
 		.transpose()?
 		.unwrap_or_default();
 	state.stored = raw;
-	refresh(tx, &mut state).await?;
-	Ok(state)
+	let subnodes: Vec<Uuid> = state.subnodes.values().copied().collect();
+	let teams = super::journal::load_batch(tx, &subnodes, cache).await?;
+	refresh_with_teams(tx, &mut state, &teams).await?;
+	Ok((state, teams))
 }
 
 async fn write(access: &mut Access, thread: Uuid, state: &State) -> Result<()> {
@@ -235,12 +248,19 @@ async fn terminal(tx: &mut dyn TransactionExecutor, members: &teams::Runtime) ->
 }
 
 /// Read execution from the Subnode. Stopping also waits for physical acknowledgements.
-async fn refresh(tx: &mut dyn TransactionExecutor, state: &mut State) -> Result<()> {
+async fn refresh_with_teams(
+	tx: &mut dyn TransactionExecutor,
+	state: &mut State,
+	teams: &BTreeMap<Uuid, Option<Saved>>,
+) -> Result<()> {
 	for (id, entry) in &mut state.plan.entries {
 		let Some(stream) = state.subnodes.get(id) else {
 			continue;
 		};
-		let team = read_team(tx, *stream).await?;
+		let team = teams
+			.get(stream)
+			.and_then(|saved| saved.as_ref())
+			.ok_or_else(|| Error::NotFound("Subnode Journal".into()))?;
 		entry.execution = if team.state.stopped.is_some() {
 			if terminal(tx, &team.runtime).await?
 				&& stops::unended_runs(tx, &team.runtime).await?.is_empty()
@@ -314,13 +334,34 @@ async fn active_team_tasks(
 	tx: &mut dyn TransactionExecutor,
 	state: &State,
 ) -> Result<BTreeSet<Uuid>> {
+	let subnodes: Vec<Uuid> = state
+		.plan
+		.entries
+		.iter()
+		.filter(|(_, entry)| {
+			entry.retired.is_none()
+				&& matches!(entry.execution, Execution::Running | Execution::Stopping)
+		})
+		.filter_map(|(id, _)| state.subnodes.get(id).copied())
+		.collect();
+	let teams = super::journal::load_batch(tx, &subnodes, None).await?;
+	active_team_tasks_with_teams(state, &teams)
+}
+
+fn active_team_tasks_with_teams(
+	state: &State,
+	teams: &BTreeMap<Uuid, Option<Saved>>,
+) -> Result<BTreeSet<Uuid>> {
 	let mut tasks = BTreeSet::new();
 	for (id, entry) in &state.plan.entries {
 		if entry.retired.is_none()
 			&& matches!(entry.execution, Execution::Running | Execution::Stopping)
 			&& let Some(subnode) = state.subnodes.get(id)
 		{
-			let team = read_team(tx, *subnode).await?;
+			let team = teams
+				.get(subnode)
+				.and_then(|saved| saved.as_ref())
+				.ok_or_else(|| Error::NotFound("Subnode Journal".into()))?;
 			tasks.extend(team.runtime.members.values().map(|member| member.task));
 			tasks.extend(team.runtime.node_tasks.keys().copied());
 		}
@@ -352,9 +393,9 @@ fn seconds_ago(
 }
 
 /// Per-Task times and Work Queue progress of the committed plan (#1418).
-async fn task_activities(
-	tx: &mut dyn TransactionExecutor,
+fn task_activities_with_teams(
 	state: &State,
+	teams: &BTreeMap<Uuid, Option<Saved>>,
 	now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Vec<PlanTaskActivity>> {
 	let mut tasks = Vec::new();
@@ -365,7 +406,10 @@ async fn task_activities(
 		let mut last_change_at = entry.last_change_at;
 		let mut queue = None;
 		if let Some(subnode) = state.subnodes.get(id) {
-			let team = read_team(tx, *subnode).await?;
+			let team = teams
+				.get(subnode)
+				.and_then(|saved| saved.as_ref())
+				.ok_or_else(|| Error::NotFound("Subnode Journal".into()))?;
 			// Work returned and items settled change the team, not the entry.
 			last_change_at = last_change_at.max(team.runtime.last_change_at);
 			if !team.runtime.queues.is_empty() {
@@ -428,21 +472,25 @@ fn not_started(state: &State) -> Vec<String> {
 		.collect()
 }
 
-/// The wait logic's view of the Task Plan on the Conductor's local Card.
-pub(crate) async fn activity(
+/// Cached wait-logic view of the Task Plan on the Conductor's local Card.
+pub(crate) async fn activity_cached(
 	tx: &mut dyn TransactionExecutor,
 	thread: Uuid,
+	deployment: &str,
+	cache: &crate::cache::JournalCache,
 ) -> Result<Option<PlanActivity>> {
-	let state = read(tx, thread).await?;
+	let (state, teams) = read_with_teams(tx, thread, Some((deployment, cache))).await?;
 	if state.plan.entries.is_empty() {
 		return Ok(None);
 	}
 	let now = chrono::Utc::now();
 	Ok(Some(PlanActivity {
 		now,
-		wait_tasks: active_team_tasks(tx, &state).await?.into_iter().collect(),
+		wait_tasks: active_team_tasks_with_teams(&state, &teams)?
+			.into_iter()
+			.collect(),
 		not_started: not_started(&state),
-		tasks: task_activities(tx, &state, now).await?,
+		tasks: task_activities_with_teams(&state, &teams, now)?,
 	}))
 }
 
@@ -535,15 +583,23 @@ pub(crate) struct TaskPlanSnapshot {
 }
 
 pub(crate) async fn view(access: &mut Access, thread: Uuid) -> Result<TaskPlanSnapshot> {
-	let state = read(&mut **access.tx, thread).await?;
+	let (state, teams) = read_with_teams(
+		&mut **access.tx,
+		thread,
+		Some((&access.node_id, &access.journal_cache)),
+	)
+	.await?;
 	let now = chrono::Utc::now();
-	let activity = task_activities(&mut **access.tx, &state, now).await?;
+	let activity = task_activities_with_teams(&state, &teams, now)?;
 	let mut unended = BTreeMap::new();
 	for (id, entry) in &state.plan.entries {
 		if entry.execution == Execution::Stopping
 			&& let Some(subnode) = state.subnodes.get(id)
 		{
-			let team = read_team(&mut **access.tx, *subnode).await?;
+			let team = teams
+				.get(subnode)
+				.and_then(|saved| saved.as_ref())
+				.ok_or_else(|| Error::NotFound("Subnode Journal".into()))?;
 			unended.insert(
 				id.clone(),
 				Box::pin(stops::unended_runs(&mut **access.tx, &team.runtime)).await?,
@@ -2176,10 +2232,15 @@ pub(super) async fn observe(
 	}
 	let id = Uuid::new_v5(&run.id, format!("task-plan-observe:{key}").as_bytes());
 	register_observation(access, id, run.thread_id, run.task_id, run.id, input).await?;
-	let state = read(&mut **access.tx, run.thread_id).await?;
-	let team_tasks = active_team_tasks(&mut **access.tx, &state).await?;
+	let (state, teams) = read_with_teams(
+		&mut **access.tx,
+		run.thread_id,
+		Some((&access.node_id, &access.journal_cache)),
+	)
+	.await?;
+	let team_tasks = active_team_tasks_with_teams(&state, &teams)?;
 	let now = chrono::Utc::now();
-	let activity = task_activities(&mut **access.tx, &state, now).await?;
+	let activity = task_activities_with_teams(&state, &teams, now)?;
 	Ok(json!({
 		"wait_id":id,"team_wait":true,"wait_seconds":3600,"team_tasks":team_tasks,
 		"now":now,"activity":activity

@@ -258,7 +258,13 @@ fn takeover_reason(input: &Value) -> Result<&str> {
 }
 
 pub(crate) async fn saved(access: &mut Access, thread: Uuid) -> Result<Option<Saved>> {
-	journal::read(&mut **access.tx, thread).await
+	journal::read_cached(
+		&mut **access.tx,
+		thread,
+		&access.node_id,
+		&access.journal_cache,
+	)
+	.await
 }
 
 fn format_reference(reference: &EntityRef) -> String {

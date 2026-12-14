@@ -50,6 +50,100 @@ impl Run {
 			.map(|snapshot| *snapshot))
 	}
 
+	/// Look up an admitted Run's immutable `context -> 'binding_snapshot'` in
+	/// the cross-request cache after PostgreSQL verifies that the Run still
+	/// exists and belongs to the expected Tenant, Node, and Thread (ADR 0116).
+	pub(crate) async fn cached_binding_snapshot_in(
+		tx: &mut dyn TransactionExecutor,
+		cache: &crate::cache::JournalCache,
+		deployment: &str,
+		id: Uuid,
+		expected_tenant: &str,
+		expected_node: Option<&str>,
+		expected_thread: Option<Uuid>,
+	) -> Result<Option<serde_json::Value>> {
+		let mut verify = Query::select();
+		verify
+			.column((Alias::new("te"), Alias::new("tenant")))
+			.column((Alias::new("te"), Alias::new("node")))
+			.column((Alias::new("te"), Alias::new("thread_id")))
+			.expr_as(
+				Expr::cust("COALESCE(nn.cell, 'default')"),
+				Alias::new("cell"),
+			)
+			.expr_as(
+				Expr::cust("COALESCE(nn.cell_generation, 0)"),
+				Alias::new("placement_generation"),
+			)
+			.expr_as(
+				Expr::cust(
+					"(pg_current_xact_id_if_assigned() IS NOT NULL AND te.xmin::text = ((pg_current_xact_id_if_assigned()::text::numeric % 4294967296)::bigint)::text)",
+				),
+				Alias::new("uncommitted"),
+			)
+			.from_as(Alias::new(Self::table_name()), Alias::new("te"))
+			.join(
+				reinhardt::query::JoinType::LeftJoin,
+				reinhardt::query::TableRef::table_alias(
+					Alias::new("node_names"),
+					Alias::new("nn"),
+				),
+				Expr::col(("nn", "tenant"))
+					.equals(("te", "tenant"))
+					.and(Expr::col(("nn", "name")).equals(("te", "node"))),
+			)
+			.and_where(Expr::col(("te", "id")).eq(Expr::value(id)));
+		let (sql, values) = verify.build(PostgresQueryBuilder);
+		let Some(row) =
+			crate::database::native::Executor::optional(&mut *tx, &sql, convert_values(values))
+				.await?
+		else {
+			return Ok(None);
+		};
+		let tenant: String = row.try_get("tenant")?;
+		let node: String = row.try_get("node")?;
+		let thread_id: Uuid = row.try_get("thread_id")?;
+		if tenant != expected_tenant
+			|| expected_node.is_some_and(|expected| node != expected)
+			|| expected_thread.is_some_and(|expected| thread_id != expected)
+		{
+			return Ok(None);
+		}
+		let cell: String = row.try_get("cell")?;
+		let placement_generation: i64 = row.try_get("placement_generation")?;
+		let uncommitted: bool = row.try_get("uncommitted")?;
+		let identity = crate::cache::BindingIdentity {
+			deployment: deployment.to_owned(),
+			cell,
+			placement_generation,
+			tenant,
+			node,
+			thread_id,
+			run_id: id,
+		};
+		if !uncommitted && let Some(snapshot) = cache.get_binding_snapshot(&identity).await {
+			return Ok(Some(snapshot));
+		}
+		let snapshot: Option<serde_json::Value> = crate::database::native::query_scalar(
+			&Query::select()
+				.expr(Expr::cust("context -> 'binding_snapshot'"))
+				.from(Alias::new(Self::table_name()))
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(tx)
+		.await?;
+		let Some(snapshot) = snapshot.filter(|value| !value.is_null()) else {
+			return Ok(None);
+		};
+		if !uncommitted {
+			cache
+				.publish_binding_snapshot(&identity, snapshot.clone())
+				.await;
+		}
+		Ok(Some(snapshot))
+	}
+
 	pub(crate) async fn agent_page(
 		tx: &mut dyn TransactionExecutor,
 		agent: &str,
