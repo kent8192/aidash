@@ -8,7 +8,7 @@ use crate::authorization::access::Access;
 use crate::database::native::query;
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use reinhardt::query::{
-	Expr, ExprTrait as _, JoinType, Order, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	Expr, ExprTrait as _, JoinType, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 	SelectStatement,
 };
 
@@ -81,50 +81,47 @@ pub(crate) async fn retake(store: &Store) -> Result<()> {
 		.from("execution_layer_checkpoints")
 		.and_where(Expr::col("layer_id").equals(("execution_task_layers", "id")))
 		.to_owned();
-	let candidate = query(
-		&Query::select()
-			.column(("execution_task_layers", "id"))
-			.from("execution_task_layers")
-			.join(
-				JoinType::InnerJoin,
-				"execution_task_pods",
-				Expr::col(("execution_task_pods", "layer_id"))
-					.equals(("execution_task_layers", "id")),
-			)
-			.join(
-				JoinType::InnerJoin,
-				"tasks",
-				Expr::col(("tasks", "id")).equals(("execution_task_layers", "task_id")),
-			)
-			.and_where(Expr::col(("tasks", "status")).is_in([
-				"COMPLETED",
-				"CANCELLED",
-				"ABANDONED",
-				"FAILED",
-			]))
-			.and_where(Expr::col(("execution_task_pods", "state")).is_in(["stopped", "lost"]))
-			.and_where(Expr::col("pruned_generation").equals("task_generation"))
-			.and_where(Expr::col("released_at").is_null())
-			.and_where(Expr::col("volume_status").is_null())
-			.and_where(Expr::col("unsaved_at").is_null())
-			.and_where(Expr::col("discarded_at").is_null())
-			.and_where(
-				Expr::col("last_stint_id")
-					.is_not_null()
-					.or(Expr::exists(has_any)),
-			)
-			.and_where(
-				Expr::col("retake_at")
-					.is_null()
-					.or(Expr::col("retake_at").lte(Expr::value(Utc::now()))),
-			)
-			.and_where(Expr::not_exists(not_lost))
-			.order_by(("execution_task_layers", "last_active_at"), Order::Asc)
-			.limit(1)
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_optional(&mut *tx)
-	.await?;
+	let mut select = Query::select();
+	select
+		.column(("execution_task_layers", "id"))
+		.from("execution_task_layers")
+		.join(
+			JoinType::InnerJoin,
+			"execution_task_pods",
+			Expr::col(("execution_task_pods", "layer_id")).equals(("execution_task_layers", "id")),
+		)
+		.join(
+			JoinType::InnerJoin,
+			"tasks",
+			Expr::col(("tasks", "id")).equals(("execution_task_layers", "task_id")),
+		)
+		.and_where(Expr::col(("tasks", "status")).is_in([
+			"COMPLETED",
+			"CANCELLED",
+			"ABANDONED",
+			"FAILED",
+		]))
+		.and_where(Expr::col(("execution_task_pods", "state")).is_in(["stopped", "lost"]))
+		.and_where(Expr::col("pruned_generation").equals("task_generation"))
+		.and_where(Expr::col("released_at").is_null())
+		.and_where(Expr::col("volume_status").is_null())
+		.and_where(Expr::col("unsaved_at").is_null())
+		.and_where(Expr::col("discarded_at").is_null())
+		.and_where(
+			Expr::col("last_stint_id")
+				.is_not_null()
+				.or(Expr::exists(has_any)),
+		)
+		.and_where(
+			Expr::col(("execution_task_layers", "retake_at"))
+				.is_null()
+				.or(Expr::col(("execution_task_layers", "retake_at")).lte(Expr::value(Utc::now()))),
+		)
+		.and_where(Expr::not_exists(not_lost));
+	order_by_retry_then_active(&mut select, "retake_at");
+	let candidate = query(&select.limit(1).to_string(PostgresQueryBuilder))
+		.fetch_optional(&mut *tx)
+		.await?;
 	let Some(row) = candidate else {
 		return Ok(());
 	};

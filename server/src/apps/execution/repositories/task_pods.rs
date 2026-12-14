@@ -1378,6 +1378,24 @@ pub(crate) async fn existing(
 	pinned_placement(tx, &pod).await
 }
 
+/// Order Task Layer maintenance candidates so never-retried (`NULL`) layers run
+/// first, due retries rotate fairly by earliest retry timestamp, and ties break
+/// deterministically by activity time and ID (#1708).
+pub(super) fn order_by_retry_then_active(
+	select: &mut reinhardt::query::SelectStatement,
+	retry_column: &'static str,
+) {
+	use reinhardt::query::{Expr, ExprTrait as _, Order};
+	select
+		.order_by_expr(
+			Expr::col(("execution_task_layers", retry_column)).is_null(),
+			Order::Desc,
+		)
+		.order_by(("execution_task_layers", retry_column), Order::Asc)
+		.order_by(("execution_task_layers", "last_active_at"), Order::Asc)
+		.order_by(("execution_task_layers", "id"), Order::Asc);
+}
+
 mod bases;
 pub(crate) mod cleanup;
 pub(crate) mod cluster;
