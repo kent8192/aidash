@@ -2059,3 +2059,109 @@ class MissingTaskLayerTests(TestCase):
                 lambda c, _p, s: c.ensure(s),
             )
         self.assertEqual(err.exception.code, 'unconfirmed_layer_volume')
+
+
+class PriorPodArchiveTests(TestCase):
+    """A replaced Pod's archives and a handed-over Task's placement (#1710)."""
+
+    def setUp(self):
+        self.folder = TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        self.manager = TaskPods(SimpleNamespace(root=Path(self.folder.name)))
+        self.current = binding()
+        self.current.update(pod_generation=5, task_generation=5)
+
+    def ask(self, **fields):
+        body = dict(placement=self.current, lease_expires_at=int(time.time()) + 25, **fields)
+        return self.manager.request(self.current['task_id'], '/v2/layer/prior', body, None)
+
+    def prior_folder(self, generation=3, **changes):
+        from runner_journal import save
+
+        prior = dict(self.current, pod_id=str(uuid4()), pod_generation=generation, **changes)
+        folder = self.manager.root / prior['pod_id']
+        (folder / 'checkpoints').mkdir(parents=True)
+        save(folder / 'placement.json', prior)
+        return prior, folder
+
+    def archive(self, folder, stint, data=b'archive', layer=None):
+        (folder / 'checkpoints' / (stint + '.tar')).write_bytes(data)
+        (folder / 'checkpoints' / (stint + '.json')).write_text(json.dumps({
+            'local': True, 'digest': sha(data), 'bytes': len(data),
+            'layer_id': layer or self.current['layer_id'], 'stint_id': stint,
+        }))
+
+    def test_a_retired_prior_pod_still_shows_and_serves_its_verified_archive(self):
+        prior, folder = self.prior_folder()
+        (folder / 'retired.json').write_text('3')
+        stint = str(uuid4())
+        self.archive(folder, stint)
+        reply = self.ask(action='inspect', pod_id=prior['pod_id'], pod_generation=3, stint_id=stint)
+        self.assertEqual(reply['pod'], 'present')
+        self.assertTrue(reply['verified'])
+        self.assertEqual(reply['data'], {'digest': sha(b'archive'), 'bytes': 7})
+        chunk = self.ask(action='read', pod_id=prior['pod_id'], pod_generation=3, stint_id=stint,
+                         offset=0, marker=False)
+        self.assertEqual(base64.b64decode(chunk['data']), b'archive')
+        # Reading never adopts the current placement or touches the prior marker.
+        self.assertFalse((self.manager.root / self.current['pod_id'] / 'placement.json').exists())
+        self.assertEqual(json.loads((folder / 'placement.json').read_bytes()), prior)
+
+    def test_a_gone_folder_or_missing_files_confirm_absence(self):
+        gone = self.ask(action='inspect', pod_id=str(uuid4()), pod_generation=3, stint_id=str(uuid4()))
+        self.assertEqual(gone, {'pod': 'absent', 'data': None, 'marker': None, 'verified': False})
+        prior, _ = self.prior_folder()
+        empty = self.ask(action='inspect', pod_id=prior['pod_id'], pod_generation=3, stint_id=str(uuid4()))
+        self.assertEqual(empty, {'pod': 'present', 'data': None, 'marker': None, 'verified': False})
+
+    def test_a_prior_marker_of_another_layer_or_an_older_generation_is_refused(self):
+        from execution_pod import ExecutionPodError
+
+        other, _ = self.prior_folder(layer_id=str(uuid4()))
+        older, _ = self.prior_folder(generation=2)
+        for prior, generation in ((other, 3), (older, 3)):
+            with self.assertRaises(ExecutionPodError) as refusal:
+                self.ask(action='inspect', pod_id=prior['pod_id'], pod_generation=generation,
+                         stint_id=str(uuid4()))
+            self.assertEqual(refusal.exception.code, 'stale_generation')
+            self.assertEqual(refusal.exception.detail['reason'], 'prior_pod_mismatch')
+        with self.assertRaises(ValueError):
+            self.ask(action='inspect', pod_id=self.current['pod_id'], pod_generation=3, stint_id=str(uuid4()))
+
+    def test_another_layers_archive_in_the_prior_folder_is_not_verified(self):
+        prior, folder = self.prior_folder()
+        stint = str(uuid4())
+        self.archive(folder, stint, layer=str(uuid4()))
+        reply = self.ask(action='inspect', pod_id=prior['pod_id'], pod_generation=3, stint_id=stint)
+        self.assertFalse(reply['verified'])
+        self.assertIsNotNone(reply['data'])
+
+    def test_a_server_confirmed_handed_over_task_may_search_prior_pods(self):
+        from execution_pod import ExecutionPodError
+        from runner_journal import save
+
+        marker = self.manager.root / self.current['pod_id'] / 'placement.json'
+        marker.parent.mkdir(parents=True)
+        previous = dict(self.current, task_id=str(uuid4()), pod_generation=2, task_generation=2)
+        save(marker, previous)
+        deadline = int(time.time()) + 25
+        owner = dict(
+            fence={k: self.current[k] for k in ('pod_id', 'pod_generation', 'task_id', 'task_generation')},
+            layer_id=self.current['layer_id'], scratch_space_id=self.current['scratch_space_id'],
+            expires_at=deadline,
+        )
+        stint = str(uuid4())
+
+        def ask(**changes):
+            body = dict(placement=self.current, lease_expires_at=deadline, action='inspect',
+                        pod_id=str(uuid4()), pod_generation=1, stint_id=stint, **changes)
+            return self.manager.request(self.current['task_id'], '/v2/layer/prior', body, None)
+
+        # Without the server's ownership assertion a changed Task is refused (#1639).
+        for changes in ({}, dict(confirmed_layer_owner=dict(owner, layer_id=str(uuid4())))):
+            with self.subTest(changes=changes), self.assertRaises(ExecutionPodError) as refusal:
+                ask(**changes)
+            self.assertEqual(refusal.exception.detail['reason'], 'placement_not_successor')
+        self.assertEqual(ask(confirmed_layer_owner=owner)['pod'], 'absent')
+        # Searching never adopts the placement.
+        self.assertEqual(json.loads(marker.read_bytes()), previous)

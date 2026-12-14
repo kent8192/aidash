@@ -159,8 +159,10 @@ async fn upsert(
 	Ok(())
 }
 
-async fn unsaved_layers(tx: &mut Transaction, space: Uuid) -> Result<HashSet<Uuid>> {
-	Ok(TaskLayer::objects()
+/// The layers a person may discard to free room: unsaved ones, and missing
+/// volumes whose preservation is blocked, with why (#1710).
+async fn unsaved_layers(tx: &mut Transaction, space: Uuid) -> Result<Discardable> {
+	let mut found: Discardable = TaskLayer::objects()
 		.filter(TaskLayer::field_scratch_space_id().eq(space))
 		.filter(TaskLayer::field_unsaved_at().is_not_null())
 		.filter(TaskLayer::field_discarded_at().is_null())
@@ -168,9 +170,24 @@ async fn unsaved_layers(tx: &mut Transaction, space: Uuid) -> Result<HashSet<Uui
 		.await
 		.map_err(DbError::from)?
 		.into_iter()
-		.map(|layer| layer.id)
-		.collect())
+		.map(|layer| (layer.id, None))
+		.collect();
+	found.extend(
+		TaskLayer::objects()
+			.filter(TaskLayer::field_scratch_space_id().eq(space))
+			.filter(TaskLayer::field_preservation_blocked().is_not_null())
+			.all_with_executor(&mut **tx)
+			.await
+			.map_err(DbError::from)?
+			.into_iter()
+			.filter(super::unsaved::stuck)
+			.map(|layer| (layer.id, layer.preservation_blocked)),
+	);
+	Ok(found)
 }
+
+/// Discardable layers; a blocked preservation carries its reason.
+type Discardable = HashMap<Uuid, Option<String>>;
 
 /// Say what keeps `task` from being placed, naming what holds the room, and
 /// record when it began to wait. The first wait sets `since`; later ones keep
@@ -558,7 +575,7 @@ fn summarize_holders(
 	pods: &[TaskPod],
 	task: Uuid,
 	details: &HashMap<Uuid, Detail>,
-	unsaved: &HashSet<Uuid>,
+	unsaved: &Discardable,
 	live_blocked: &HashSet<Uuid>,
 ) -> (Vec<String>, &'static str) {
 	let mut holders = Vec::new();
@@ -574,7 +591,12 @@ fn summarize_holders(
 						let card = details.get(&id).map_or_else(String::new, |detail| {
 							format!(" (Card /collaboration?channel={})", detail.thread)
 						});
-						if pod.layer_id.is_some_and(|layer| unsaved.contains(&layer)) {
+						let discardable = pod.layer_id.and_then(|layer| unsaved.get(&layer));
+						if let Some(Some(why)) = discardable {
+							format!(
+								"Task {short_id}…{card}: {size} (preservation blocked: {why} — discarding frees {size})"
+							)
+						} else if discardable.is_some() {
 							format!(
 								"Task {short_id}…{card}: {size} (could not be saved — discarding frees {size})"
 							)
@@ -630,7 +652,7 @@ fn describe(
 	task: Uuid,
 	settings: &ExecutionPodSettings,
 	details: &HashMap<Uuid, Detail>,
-	unsaved: &HashSet<Uuid>,
+	unsaved: &Discardable,
 	now: DateTime<Utc>,
 ) -> String {
 	describe_with_live(pods, task, settings, details, unsaved, &HashSet::new(), now)
@@ -641,7 +663,7 @@ fn describe_with_live(
 	task: Uuid,
 	settings: &ExecutionPodSettings,
 	details: &HashMap<Uuid, Detail>,
-	unsaved: &HashSet<Uuid>,
+	unsaved: &Discardable,
 	live_blocked: &HashSet<Uuid>,
 	now: DateTime<Utc>,
 ) -> String {
@@ -734,12 +756,14 @@ mod tests {
 
 	#[test]
 	fn the_reason_says_what_each_holder_is_doing_and_which_layers_were_not_saved() {
-		let (paused, lost) = (Uuid::new_v4(), Uuid::new_v4());
+		let (paused, lost, stuck) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
 		let card = Uuid::new_v4();
-		let (paused_layer, lost_layer) = (Uuid::new_v4(), Uuid::new_v4());
+		let (paused_layer, lost_layer, stuck_layer) =
+			(Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
 		let pods = [
 			pod(paused, paused_layer, "stopped"),
 			pod(lost, lost_layer, "lost"),
+			pod(stuck, stuck_layer, "stopped"),
 		];
 		let since = DateTime::parse_from_rfc3339("2026-12-08T08:21:00Z")
 			.unwrap()
@@ -775,7 +799,13 @@ mod tests {
 			Uuid::new_v4(),
 			&settings,
 			&details,
-			&HashSet::from([lost_layer]),
+			&HashMap::from([
+				(lost_layer, None),
+				(
+					stuck_layer,
+					Some("A prior Runner archive location is unconfirmed".to_owned()),
+				),
+			]),
 			Utc::now(),
 		);
 		assert!(
@@ -789,6 +819,13 @@ mod tests {
 			reason.contains(&format!(
 				"Task {}…: 20.0 GiB (could not be saved — discarding frees 20.0 GiB)",
 				&lost.to_string()[..8]
+			)),
+			"{reason}"
+		);
+		assert!(
+			reason.contains(&format!(
+				"Task {}…: 20.0 GiB (preservation blocked: A prior Runner archive location is unconfirmed — discarding frees 20.0 GiB)",
+				&stuck.to_string()[..8]
 			)),
 			"{reason}"
 		);
@@ -847,7 +884,7 @@ mod tests {
 			waiter,
 			&settings,
 			&details,
-			&HashSet::new(),
+			&HashMap::new(),
 			&HashSet::from([blocker]),
 			now,
 		);
@@ -864,7 +901,7 @@ mod tests {
 			waiter,
 			&settings,
 			&HashMap::new(),
-			&HashSet::new(),
+			&HashMap::new(),
 			&HashSet::new(),
 			now,
 		);

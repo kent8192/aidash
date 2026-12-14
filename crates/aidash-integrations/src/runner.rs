@@ -81,6 +81,13 @@ impl RunnerTransport for RunnerHttp {
 	}
 }
 mod execution_pod;
+
+/// A replaced Pod whose Runner archives may still hold a Task Layer's Stints (#1710).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PriorPod {
+	pub pod_id: uuid::Uuid,
+	pub pod_generation: i64,
+}
 mod space_base_staging;
 #[cfg(test)]
 mod tests;
