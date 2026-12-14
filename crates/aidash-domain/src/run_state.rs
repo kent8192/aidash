@@ -930,7 +930,7 @@ impl Run {
 				"Bindings must be admitted before Run activation".into(),
 			));
 		}
-		self.context.binding_snapshot = Some(Box::new(snapshot));
+		self.context.install_binding(snapshot);
 		Ok(())
 	}
 	pub fn phase(&self) -> RunPhase {

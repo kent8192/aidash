@@ -237,6 +237,7 @@ pub trait ExecutionStore: Send + Sync {
 	async fn calibration_samples(
 		&self,
 		_upstream_model: &str,
+		_projection: aidash_domain::projection::ProjectionVersion,
 	) -> Result<Vec<aidash_domain::provider::estimate::CalibrationSample>> {
 		Ok(Vec::new())
 	}

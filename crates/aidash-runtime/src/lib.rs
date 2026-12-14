@@ -35,12 +35,14 @@ impl Supervisor {
 		StopToken::new(self.stop.subscribe())
 	}
 
+	// Hand Tokio a pointer for both kinds of task. Moving a large inline
+	// future through the spawn frames can exhaust the startup stack (#1665).
 	pub fn spawn_worker(
 		&mut self,
 		name: &'static str,
 		work: impl Future<Output = Result<()>> + Send + 'static,
 	) {
-		let task = self.workers.spawn(work);
+		let task = self.workers.spawn(Box::pin(work));
 		self.names.insert(task.id(), name);
 	}
 
@@ -49,7 +51,7 @@ impl Supervisor {
 		name: &'static str,
 		work: impl Future<Output = Result<()>> + Send + 'static,
 	) {
-		let task = self.services.spawn(work);
+		let task = self.services.spawn(Box::pin(work));
 		self.names.insert(task.id(), name);
 	}
 

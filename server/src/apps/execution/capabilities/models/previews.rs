@@ -1,5 +1,6 @@
 //! Persistent Preview records, one-time tickets and viewing sessions (ADR 0068).
 use chrono::{DateTime, Utc};
+use reinhardt::db::associations::ForeignKeyField;
 use reinhardt::model;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -45,9 +46,17 @@ pub struct CorePreviewTickets {
 	pub id: Uuid,
 	#[field(field_type = "text")]
 	pub tenant: String,
-	pub preview_id: Uuid,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "core_preview_tickets_preview_fkey",
+		db_index = false,
+		on_delete = Cascade
+	)]
+	pub preview: ForeignKeyField<CorePreviews>,
 	#[field(field_type = "text")]
 	pub subject: String,
+	#[field]
 	pub credential_id: Uuid,
 	#[field(field_type = "text", null = true)]
 	pub peer_sender: Option<String>,
@@ -62,6 +71,7 @@ pub struct CorePreviewTickets {
 	pub origin: String,
 	#[field(field_type = "text")]
 	pub digest: String,
+	#[field]
 	pub expires_at: DateTime<Utc>,
 	#[field(null = true)]
 	pub used_at: Option<DateTime<Utc>>,
@@ -77,9 +87,17 @@ pub struct CorePreviewSessions {
 	pub id: Uuid,
 	#[field(field_type = "text")]
 	pub tenant: String,
-	pub preview_id: Uuid,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "core_preview_sessions_preview_fkey",
+		db_index = false,
+		on_delete = Cascade
+	)]
+	pub preview: ForeignKeyField<CorePreviews>,
 	#[field(field_type = "text")]
 	pub subject: String,
+	#[field]
 	pub credential_id: Uuid,
 	#[field(field_type = "text", null = true)]
 	pub peer_sender: Option<String>,
@@ -96,6 +114,7 @@ pub struct CorePreviewSessions {
 	#[field(default = 0)]
 	pub served_bytes: i64,
 	/// The cookie's `Max-Age`; a stolen value is useless after this instant.
+	#[field]
 	pub expires_at: DateTime<Utc>,
 	#[field(auto_now_add = true)]
 	pub created_at: DateTime<Utc>,

@@ -145,7 +145,7 @@ pub(super) async fn version(
 	let version = SpaceBaseVersion::build()
 		.id(Uuid::new_v4())
 		.tenant(tenant.to_owned())
-		.scratch_space_id(space)
+		.scratch_space(space)
 		.digest(digest.to_string())
 		.manifest_bytes(length as i64)
 		.is_current(current)
@@ -160,7 +160,7 @@ pub(super) async fn version(
 			.id(Uuid::new_v4())
 			.tenant(tenant.to_owned())
 			.scratch_space_id(space)
-			.version_id(version.id)
+			.version(&version)
 			.digest(hash)
 			.finish();
 		SpaceBaseBlob::objects()

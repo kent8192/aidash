@@ -1,5 +1,6 @@
 //! Tenant-owned Scratch Space records.
 use chrono::{DateTime, Utc};
+use reinhardt::db::associations::ForeignKeyField;
 use reinhardt::{db::orm::Json, model};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -52,8 +53,15 @@ pub struct ScratchSpaceMember {
 	pub id: Uuid,
 	#[field(field_type = "text")]
 	pub tenant: String,
-	#[field]
-	pub space_id: Uuid,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "scratch_space_members_space_fkey",
+		db_index = false,
+		on_delete = Cascade,
+		on_update = Restrict
+	)]
+	pub space: ForeignKeyField<ScratchSpace>,
 	#[field(field_type = "text")]
 	pub subject: String,
 }

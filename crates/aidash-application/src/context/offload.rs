@@ -339,7 +339,14 @@ fn group_entry(context: &mut Context, index: usize, batch: &mut OffloadBatch) ->
 		}
 		ContextEvent::Evidence { items } => items
 			.iter_mut()
-			.map(|item| mark(&mut item.content))
+			.map(|item| {
+				let seq = item.run_message_seq();
+				let changed = mark(&mut item.content);
+				if changed && !item.media.is_empty() {
+					item.media_message_seq = seq;
+				}
+				changed
+			})
 			.collect::<Vec<_>>()
 			.contains(&true),
 		_ => false,
@@ -1037,12 +1044,34 @@ mod tests {
 	}
 
 	#[test]
+	fn batch_sizes_an_unchanged_request_once() {
+		let mut context = Context::default();
+		for id in ["a", "b", "c"] {
+			turn(&mut context, id, 40);
+		}
+		turn(&mut context, "newest", 4000);
+		let mut estimates = 0;
+		let batch = batch(&mut context, 1000, 700, 250, 1, 0, |candidate| {
+			estimates += 1;
+			size(candidate)
+		});
+		assert!(batch.ranges.is_empty());
+		assert!(size(&context) > 700);
+		assert_eq!(estimates, 1);
+	}
+
+	#[test]
 	fn batch_offloads_oldest_until_target_and_keeps_newest_turn() {
 		let mut context = Context::default();
 		for id in ["a", "b", "c", "d"] {
 			turn(&mut context, id, 4000);
 		}
-		let batch = batch(&mut context, 3500, 700, 250, 1, 0, size);
+		let mut estimates = 0;
+		let batch = batch(&mut context, 3500, 700, 250, 1, 0, |candidate| {
+			estimates += 1;
+			size(candidate)
+		});
+		assert_eq!(estimates, 3);
 		assert_eq!(
 			batch.ranges.iter().map(|r| r.from_seq).collect::<Vec<_>>(),
 			vec![2, 4]

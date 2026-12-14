@@ -115,21 +115,11 @@ async fn history(
 	birth: i64,
 	now: i64,
 ) -> Result<History> {
-	let query = select(
-		BillingCoveragePeriod::table_name(),
-		&[
-			"id",
-			"tenant",
-			"account_id",
-			"starts_at",
-			"ends_at",
-			"consented_by_administrator",
-			"consented_by_owner",
-		],
-	)
-	.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
-	.to_owned();
-	let coverage = fetch::<BillingCoveragePeriod>(tx, &query).await?;
+	let coverage = BillingCoveragePeriod::objects()
+		.filter(BillingCoveragePeriod::field_tenant().eq(tenant))
+		.all_with_executor(tx)
+		.await
+		.map_err(reinhardt::core::exception::Error::from)?;
 	let mut deletion = deletions(tx, &[tenant.to_owned()]).await?;
 	History::new(
 		coverage,

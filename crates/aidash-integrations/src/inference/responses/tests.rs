@@ -226,6 +226,8 @@ fn envelope(source: NativeSource, content: Value) -> Envelope {
 fn native_request() -> ModelRequest {
 	ModelRequest {
 		context: ModelContext::Native(NativeContext {
+			revision: Default::default(),
+			run_message_summary: None,
 			standalone: false,
 			attachments: vec![envelope(NativeSource::Task, json!("original task"))],
 			history: vec![],

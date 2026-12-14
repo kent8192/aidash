@@ -81,6 +81,13 @@ pub struct Context {
 	pub source_deliveries: Vec<source::SourceDelivery>,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub source_selections: Vec<source::SelectionEvidence>,
+	/// Fixed alongside the Binding snapshot at admission. Before #1627 the
+	/// only active projection was Native 3, so old contexts omit this field.
+	#[serde(
+		default,
+		skip_serializing_if = "crate::projection::ProjectionVersion::is_original_native"
+	)]
+	pub native_revision: crate::projection::ProjectionVersion,
 	/// Installed before activation and retained through every execution boundary.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub binding_snapshot: Option<Box<crate::registry::bindings::BindingSnapshot>>,
@@ -182,6 +189,8 @@ struct StoredContext {
 	source_deliveries: Vec<source::SourceDelivery>,
 	#[serde(default)]
 	source_selections: Vec<source::SelectionEvidence>,
+	#[serde(default)]
+	native_revision: crate::projection::ProjectionVersion,
 	#[serde(default)]
 	binding_snapshot: Option<Box<crate::registry::bindings::BindingSnapshot>>,
 	#[serde(default)]
@@ -311,6 +320,7 @@ impl<'de> Deserialize<'de> for Context {
 			source_contributions: stored.source_contributions,
 			source_deliveries: stored.source_deliveries,
 			source_selections: stored.source_selections,
+			native_revision: stored.native_revision,
 			binding_snapshot: stored.binding_snapshot,
 			legacy_summary: stored.legacy_summary.unwrap_or_default(),
 			execution_summary: stored.execution_summary,
@@ -344,6 +354,25 @@ impl<'de> Deserialize<'de> for Context {
 }
 
 impl Context {
+	/// Install a new Run's immutable rendering policy with its capabilities.
+	/// Loading or rechecking an existing binding never calls this.
+	pub fn admitted(
+		snapshot: crate::registry::bindings::BindingSnapshot,
+		standing: crate::standing_instructions::StandingInstructions,
+	) -> Self {
+		let mut context = Self {
+			standing_instructions: Some(standing).filter(|standing| !standing.is_empty()),
+			..Default::default()
+		};
+		context.install_binding(snapshot);
+		context
+	}
+
+	pub(crate) fn install_binding(&mut self, snapshot: crate::registry::bindings::BindingSnapshot) {
+		self.binding_snapshot = Some(Box::new(snapshot));
+		self.native_revision = crate::projection::ProjectionVersion::NativeV4;
+	}
+
 	/// Append an event to the projection with the next Context Journal sequence.
 	pub fn push(&mut self, event: ContextEvent) {
 		self.journal.head += 1;

@@ -964,7 +964,7 @@ fn new_layer(
 		.scratch_space_id(space)
 		.task_id(task)
 		.task_generation(1)
-		.base_version_id(version.id)
+		.base_version(version.id)
 		.inherited_version_id(inherited.map(|v| v.id))
 		.inherited_snapshot(inherited.map(|v| {
 			reinhardt::db::orm::Json(

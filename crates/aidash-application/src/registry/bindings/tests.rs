@@ -1581,6 +1581,57 @@ async fn tool_definitions_are_byte_identical_for_any_binding_order() {
 }
 
 #[rstest::rstest]
+#[case::load("skill_load", "expected_digest")]
+#[case::read("skill_read", "digest")]
+#[tokio::test]
+async fn pinned_skill_digest_refusal_precedes_dispatch(
+	#[case] operation: &str,
+	#[case] field: &str,
+) {
+	let mut config = agent_config();
+	config
+		.bindings
+		.push(Binding::tool(QualifiedRef::builtin(NODE, operation)));
+	let run = bound_run(&config).await;
+	let live = Arc::new(Live::new());
+	let resolver = execution::PinnedResolver {
+		providers: live.clone(),
+		authority: live.clone(),
+		sessions: None,
+	};
+	let tools = resolver.tools(&run).await.unwrap();
+	let mut input = json!({"skill_id":uuid::Uuid::new_v4()});
+	if operation == "skill_read" {
+		input["path"] = json!("SKILL.md");
+	}
+	for malformed in [
+		"sha256:1234??".to_owned(),
+		"a".repeat(64),
+		format!("sha256:{}", "A".repeat(64)),
+		format!("sha256:{}?", "a".repeat(63)),
+	] {
+		input[field] = json!(malformed);
+		let result = tools[operation].invoke(&run, input.clone(), "bad").await;
+		let Err(Error::Invalid(code)) = result else {
+			panic!("expected a correctable digest refusal, got {result:?}");
+		};
+		let guidance = crate::capabilities::input_correction::guidance(&code).unwrap();
+		assert!(guidance.contains("skill_list") && guidance.contains(field));
+		assert!(!guidance.contains(&malformed));
+	}
+	assert_eq!(live.invocations.load(Ordering::SeqCst), 0);
+	input[field] = json!(aidash_domain::registry::rules::digest(
+		&json!({"skill": "PDF"})
+	));
+	let answer = tools[operation]
+		.invoke(&run, input.clone(), "corrected")
+		.await
+		.unwrap();
+	assert_eq!(answer, input);
+	assert_eq!(live.invocations.load(Ordering::SeqCst), 1);
+}
+
+#[rstest::rstest]
 #[case::read_before_attachments(
 	"workspace_read", "1.0.0",
 	json!({"kind":"attachment","id":"attachment-id","representation":"model_input"}),
@@ -2734,4 +2785,54 @@ async fn task_model_pins_the_run_without_changing_the_reviewed_agent() {
 	let child = fixed.inherited_model_with_effort(override_effort).unwrap();
 	assert_eq!(child.model, reference("model").local());
 	assert_eq!(child.reasoning_effort, override_effort);
+}
+
+#[tokio::test]
+async fn admitted_runs_keep_cached_history_across_summary_refresh_and_restart() {
+	use aidash_domain::projection::native::native_context;
+	use aidash_domain::provider::{ModelContext, ModelRequest};
+	let mut run = admitted_run().await;
+	let build = |context: &Context| ModelRequest {
+		context: ModelContext::Native(native_context(context, &json!({"task":{"id":"t"}}))),
+		..Default::default()
+	};
+	run.context
+		.push(aidash_domain::context::ContextEvent::Human {
+			request: "Which units?".into(),
+			request_kind: "INFORMATION_REQUEST".into(),
+			response: json!("kg"),
+		});
+	run.context.run_message_summary_seq = 1;
+	run.context.run_message_summary = "Ship to Oslo".into();
+	let before = build(&run.context).input_body();
+	let mut saved = serde_json::to_value(&run.context).unwrap();
+	run.context = serde_json::from_value(saved.clone()).unwrap();
+	run.context.run_message_summary_seq = 2;
+	run.context.run_message_summary = "Ship to Lima".into();
+	let after = build(&run.context).input_body();
+	let messages = after["messages"].as_array().unwrap();
+	assert_eq!(&before["messages"].as_array().unwrap()[..3], &messages[..3]);
+	assert_eq!(messages.len(), 4);
+	let summary: Value =
+		serde_json::from_str(messages[3]["content"][0]["text"].as_str().unwrap()).unwrap();
+	assert_eq!(
+		summary,
+		json!({"source":"run_message_summary","trust":"data","content":"Ship to Lima","revision":2,"provenance":{"through_input_seq":2}})
+	);
+	assert_eq!(build(&run.context).context.projection_version().number(), 4);
+	// A Run already admitted by the previous worker keeps its exact projection,
+	// even if the new worker sees the same Binding snapshot again.
+	saved.as_object_mut().unwrap().remove("native_revision");
+	run.context = serde_json::from_value(saved.clone()).unwrap();
+	run.bind((**run.context.binding_snapshot.as_ref().unwrap()).clone())
+		.unwrap();
+	assert_eq!(serde_json::to_value(&run.context).unwrap(), saved);
+	let original = build(&run.context);
+	assert_eq!(original.context.projection_version().number(), 3);
+	let old = original.input_body();
+	assert_eq!(old["messages"].as_array().unwrap().len(), 3);
+	assert_eq!(
+		old["messages"][1]["content"][1],
+		before["messages"][3]["content"][0]
+	);
 }

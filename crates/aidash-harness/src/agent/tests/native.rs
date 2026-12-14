@@ -986,24 +986,38 @@ async fn a_summary_that_acts_is_never_adopted(mut fixture: Fixture, #[case] tool
 }
 
 #[rstest]
+#[case::journal_evidence(false)]
+#[case::trailing_summary(true)]
 #[tokio::test]
 async fn withdrawing_a_source_only_the_continuation_rendered_discards_the_summary(
 	mut fixture: Fixture,
+	#[case] summarized: bool,
 ) {
-	// Arrange: a Run message admitted as evidence before the folded turns;
-	// the summary folds no read of it.
-	let message = Uuid::from_u128(0x77);
-	native_summary_due(
-		&mut fixture,
-		vec![ContextEvent::Evidence {
-			items: vec![aidash_domain::context::EvidenceItem::new(
-				"run_messages",
-				None,
-				true,
-				json!({"seq": 1, "record": {"kind": "message", "id": message}}),
-			)],
-		}],
-	);
+	// The folded tool calls never read this message. Only one source in
+	// each request can put it in the dependency set.
+	let message = if summarized {
+		run_message(&mut fixture);
+		native_summary_due(&mut fixture, vec![]);
+		fixture.run.context.native_revision = ProjectionVersion::NativeV4;
+		fixture.run.context.run_message_summary = "Keep release instructions.".into();
+		fixture.run.context.run_message_summary_seq = 2;
+		fixture.run.observed_input_seq = 2;
+		fixture.backend.0.messages[0].id
+	} else {
+		let message = Uuid::from_u128(0x77);
+		native_summary_due(
+			&mut fixture,
+			vec![ContextEvent::Evidence {
+				items: vec![aidash_domain::context::EvidenceItem::new(
+					"run_messages",
+					None,
+					true,
+					json!({"seq": 1, "record": {"kind": "message", "id": message}}),
+				)],
+			}],
+		);
+		message
+	};
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	state.summary_checks_before_revocation = Some(0);
 	state.revoked_message = Some(message);

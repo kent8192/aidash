@@ -153,3 +153,48 @@ async fn drain_timeout_aborts_uncooperative_workers() {
 	);
 	assert!(released.load(Ordering::SeqCst));
 }
+
+// Startup passes service futures through the supervisor on the caller's stack.
+// A normal small async block won't exercise the large inline handoff (#1665).
+#[rstest::rstest]
+#[case::service(true)]
+#[case::worker(false)]
+fn large_future_starts_on_a_bounded_stack(#[case] service: bool) {
+	std::thread::Builder::new()
+		.stack_size(2 * 1024 * 1024)
+		.spawn(move || {
+			let runtime = tokio::runtime::Builder::new_current_thread()
+				.enable_time()
+				.build()
+				.unwrap();
+			let _entered = runtime.enter();
+			let mut supervisor = Supervisor::new(Duration::from_secs(2));
+			let payload = std::hint::black_box([7_u8; 304 * 1024]);
+			let task = async move {
+				tokio::task::yield_now().await;
+				let last = std::hint::black_box(payload.last()).unwrap();
+				Err(Error::External(format!("large task returned {last}")))
+			};
+
+			if service {
+				supervisor.spawn_service("large service", task);
+			} else {
+				supervisor.spawn_worker("large worker", task);
+			}
+			let error = runtime.block_on(supervisor.run(pending())).unwrap_err();
+
+			let message = error.to_string();
+			assert!(message.contains("large task returned 7"), "{message}");
+			assert!(
+				message.contains(if service {
+					"large service"
+				} else {
+					"large worker"
+				}),
+				"{message}"
+			);
+		})
+		.unwrap()
+		.join()
+		.unwrap();
+}
