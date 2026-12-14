@@ -7697,6 +7697,187 @@ async fn catch_up_steps_carry_no_breakpoints() {
 	);
 }
 
+#[rstest]
+#[tokio::test]
+async fn next_catch_up_turn_reads_channel_record_instead_of_replaying_summarized_inputs(
+	mut fixture: Fixture,
+) {
+	// Arrange: prior inputs through 185 are both summarized and observed, and
+	// a new follow-up channel message (with attachments on the Thread record)
+	// arrives at sequence 186.
+	let id_185 = Uuid::from_u128(0x185);
+	let id_186 = Uuid::from_u128(0x186);
+	let key_185 = format!(
+		"{}{id_185}",
+		aidash_domain::run_input::CHANNEL_MESSAGE_PREFIX
+	);
+	let key_186 = format!(
+		"{}{id_186}",
+		aidash_domain::run_input::CHANNEL_MESSAGE_PREFIX
+	);
+	let thread_id = fixture.run.thread_id;
+	let created_at = fixture.run.updated_at;
+	{
+		let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+		state.tools = default_tools();
+		state.human_media_pending = false;
+		state.media_resolver =
+			Some(|_| panic!("channel-message attachments must stay on the Thread record"));
+		state.inputs = Mutex::new(vec![
+			RunInput {
+				seq: 185,
+				sender: "human".into(),
+				content: "Already summarized input 185.".into(),
+				idempotency_key: key_185.clone(),
+				message_id: Some(id_185),
+				reference_only: false,
+				is_data: false,
+			},
+			RunInput {
+				seq: 186,
+				sender: "human".into(),
+				content: "Please inspect the three attached Markdown files.".into(),
+				idempotency_key: key_186.clone(),
+				message_id: Some(id_186),
+				reference_only: false,
+				is_data: false,
+			},
+		]);
+		state.messages = vec![
+			Message {
+				causing_event: None,
+				dedup_key: None,
+				trace_id: None,
+				completion: None,
+				id: id_185,
+				thread_id,
+				sender: "human".into(),
+				content: "Already summarized input 185.".into(),
+				idempotency_key: Some(key_185),
+				created_at,
+				run_id: None,
+			},
+			Message {
+				causing_event: None,
+				dedup_key: None,
+				trace_id: None,
+				completion: None,
+				id: id_186,
+				thread_id,
+				sender: "human".into(),
+				content: "Please inspect the three attached Markdown files.".into(),
+				idempotency_key: Some(key_186),
+				created_at,
+				run_id: None,
+			},
+		];
+	}
+	fixture.run.context.run_message_summary = "Summary of inputs through 185.".into();
+	fixture.run.context.run_message_summary_seq = 185;
+	fixture.run.observed_input_seq = 185;
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+
+	// Act 1: the next Thinking step enters catch-up for seq 186 only.
+	advance_sources(&mut fixture).await.unwrap();
+
+	// Assert 1: seq 185 is not replayed; seq 186 requires thread_read.
+	{
+		let requests = fixture.backend.0.requests.lock().unwrap();
+		assert_eq!(requests.len(), 1);
+		let catch_up = &requests[0];
+		assert_eq!(tool_names(catch_up), ["thread_read"]);
+		let state = step_state(catch_up);
+		assert!(
+			state["turn_instructions"]
+				.to_string()
+				.contains("Run-message catch-up")
+		);
+		let run_messages = state["run_messages"].as_array().unwrap();
+		assert_eq!(run_messages.len(), 1);
+		assert_eq!(run_messages[0]["seq"], 186);
+		assert_eq!(run_messages[0]["record"]["id"], json!(id_186));
+		assert_eq!(run_messages[0]["requires_thread_read"], true);
+		assert!(!state.to_string().contains("Already summarized input 185."));
+	}
+	assert_eq!(fixture.run.observed_input_seq, 185);
+	let tool = fixture.run.state.tool_mut().unwrap();
+	assert!(tool.run_message_catchup);
+	assert_eq!(tool.run_message_summary_end_seq, 186);
+	assert_eq!(tool.required_run_message_reads, vec![id_186]);
+
+	// Act 2: after thread_read covers id_186, commit the updated catch-up summary.
+	tool.references_read_at_inference = true;
+	tool.response.text = "Summary through 186 including Markdown attachments.".into();
+	let coverage = aidash_domain::context::MessageReadCoverage {
+		total_chars: 48,
+		ranges: vec![[0, 48]],
+	};
+	fixture
+		.run
+		.context
+		.message_read_coverage
+		.insert(id_186, coverage.clone());
+	fixture
+		.run
+		.context
+		.message_inference_coverage
+		.insert(id_186, coverage);
+	advance_sources(&mut fixture).await.unwrap();
+
+	assert_eq!(
+		fixture.run.context.run_message_summary,
+		"Summary through 186 including Markdown attachments."
+	);
+	assert_eq!(fixture.run.context.run_message_summary_seq, 186);
+	assert!(
+		!fixture
+			.run
+			.context
+			.message_read_coverage
+			.contains_key(&id_186)
+	);
+	assert!(matches!(fixture.run.state, RunState::Thinking(_)));
+
+	// Act 3: the following normal turn observes seq 186 and carries the new summary.
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.observed_input_seq, 186);
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	assert_eq!(requests.len(), 2);
+	let normal = &requests[1];
+	let ModelContext::Native(native) = &normal.context else {
+		panic!("expected Native context");
+	};
+	// Earlier steps remain in history. Only the new step must omit the page.
+	let current = native
+		.history
+		.iter()
+		.rev()
+		.find_map(|message| match message {
+			aidash_domain::projection::native::NativeMessage::StepState { state, harness } => {
+				Some((state, harness))
+			}
+			_ => None,
+		})
+		.expect("current step");
+	for envelope in std::iter::once(current.0).chain(current.1.iter()) {
+		assert!(
+			envelope.content.get("run_messages").is_none(),
+			"{:?}",
+			envelope.source
+		);
+	}
+	let summary = native
+		.attachments
+		.iter()
+		.find(|env| env.source == aidash_domain::projection::native::Source::RunMessageSummary)
+		.expect("run_message_summary attachment");
+	assert_eq!(summary.revision, Some(186));
+	assert_eq!(
+		summary.content,
+		json!("Summary through 186 including Markdown attachments.")
+	);
+}
+
 mod unassigned;
 
 mod duty_script;
