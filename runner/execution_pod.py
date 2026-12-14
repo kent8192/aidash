@@ -1221,7 +1221,10 @@ class ExecutionPodController:
                     time.sleep(.2)
                     continue
                 volume = self._volume_for_purge(claim)
-                self._record_volume(settings['scratch_space_id'], volume)
+                if 'placement' not in settings or settings.get('_admission'):
+                    # A Task Layer volume is deleted by the server's release, by
+                    # label and claim UID; it needs no purge record (#1731).
+                    self._record_volume(settings['scratch_space_id'], volume)
                 candidates = [('helpers', status.get('initContainerStatuses', [])),
                               ('execution', status.get('containerStatuses', []))]
                 for container_name, statuses in reversed(candidates):
@@ -1598,6 +1601,11 @@ print(json.dumps(r))'''
             pod['metadata']['annotations']['aidash.run/task-placement'] = json.dumps(settings['placement'], sort_keys=True)
         self._require_space_termination_confirmed(settings['scratch_space_id'])
         existing_claim = self._get('pvc', self.config.get('claim_name', name))
+        named = settings.get('claim_uid') if 'placement' in settings else None
+        if named is not None and (existing_claim is None or existing_claim['metadata'].get('uid') != named
+                                  or existing_claim['metadata'].get('deletionTimestamp')):
+            # The server named the Layer's volume: never mount a blank one in its place (#1731).
+            raise ExecutionPodError('layer_gone', 'The named Task Layer claim no longer exists')
         if existing_claim is None:
             try:
                 self.backend.kube(['create', '-f', '-'], json.dumps(claim).encode())
@@ -1606,10 +1614,9 @@ print(json.dumps(r))'''
                     raise
                 raise ExecutionPodError('volume_unprovisionable', volume_refusal(settings, str(error))) from None
         else:
-            from layer_checkpoint import claim_identity_path, verify_or_record_claim
-            claim_path = claim_identity_path(self.backend)
-            if claim_path and (existing_claim.get('spec', {}).get('volumeName') or claim_path.exists()):
-                verify_or_record_claim(self, existing_claim)
+            if 'placement' in settings and existing_claim.get('spec', {}).get('volumeName'):
+                from layer_checkpoint import verify_claim
+                verify_claim(self, existing_claim)
             current = existing_claim['spec']['resources']['requests']['storage']
             if 'placement' in settings and quantity_bytes(current) < settings['capacity_bytes']:
                 patch = {'spec': {'resources': {'requests': {'storage': str(settings['capacity_bytes'])}}}}
@@ -1750,8 +1757,9 @@ print(json.dumps(r))'''
                     self.backend.kube(['annotate', 'pod', name, 'aidash.run/waiting-reason-'], check=False)
                 if settings['placement']['task_id'] is None:
                     self._verify_execution_guard(warm, settings)
-                    save(self.backend.root / 'pool-ready.json', warm['metadata']['uid'])
-                    self._ensure_claim_recorded()
+                    # The Runner reports a Warm Pod ready from this annotation (#1731).
+                    self.backend.kube(['annotate', 'pod', name, 'aidash.run/pool-ready=' + warm['metadata']['uid'],
+                                       '--overwrite'])
                     return {'pooled': True}
             # Run requests can retry a pending allocation. Startup canaries are
             # retired between attempts, so allow the first mount to finish.
@@ -1774,7 +1782,6 @@ print(json.dumps(r))'''
                                  if item.get('name') == 'image-root'), None)
             self.touch_space(settings['scratch_space_id'])
             self._set_admitted_uid(settings['scratch_space_id'], uid, actual_image)
-            self._ensure_claim_recorded()
         except PodStartupWait:
             self._log_canary_failure(name, settings)
             raise
@@ -1883,36 +1890,17 @@ print(json.dumps(r))'''
         with self._space_lock(scratch_space_id):
             return self._stop(scratch_space_id, reason=reason)
 
-    def _stop_target(self):
-        if hasattr(type(self.backend), 'stop_target'):
-            return self.backend.stop_target()
-        return None
-
     def _stop(self, scratch_space_id, *, reason='stopped'):
         import json
         from control import scratch_resource_name
         name = scratch_resource_name(scratch_space_id)
-        target = self._stop_target()
-        expected_uid = target['uid'] if target else None
+        if hasattr(type(self.backend), 'stopping'):
+            self.backend.stopping(scratch_space_id, reason)
         path = self.backend.root / 'execution-v2-spaces' / (name + '.json')
         prior = json.loads(path.read_bytes()) if path.exists() else {}
-        guard = prior.get('guard')
-        if target:
-            reason = target.get('reason', 'pod_evicted')
-            if not guard and prior.get('admitted_pod_uid'):
-                raise ExecutionPodError('termination_unconfirmed', 'Admitted Pod has no recorded guard')
-            if guard and guard['pod_uid'] != expected_uid:
-                raise ExecutionPodError('termination_unconfirmed', 'Recorded guard belongs to another Pod')
-        self._clear_admitted_uid(scratch_space_id, expected_uid=expected_uid)
+        self._clear_admitted_uid(scratch_space_id)
         self._interrupt_space_commands(scratch_space_id, reason, confirmed=False)
-        if expected_uid and not guard:
-            try:
-                self._retire_before_admission(scratch_space_id, name, path, expected_uid)
-            except Exception:
-                self._mark_space_unconfirmed(scratch_space_id)
-                raise
-        else:
-            self._stop_pod(scratch_space_id, name, path, prior, expected_uid)
+        self._stop_pod(scratch_space_id, name, path, prior)
         self._clear_space_unconfirmed(scratch_space_id)
         self._interrupt_space_commands(scratch_space_id, reason, confirmed=True)
         with self.lock:
@@ -1921,45 +1909,9 @@ print(json.dumps(r))'''
             self.viewers.pop(scratch_space_id, None)
         if queue:
             queue.close(wait=False)
-        if hasattr(self.backend, 'mark_stopped'):
-            self.backend.mark_stopped(reason)
         return {'stopped': True}
 
-    def _retire_before_admission(self, scratch_space_id, name, path, uid):
-        import json
-        from control import save
-
-        current = self._get('pod', name)
-        if not path.exists():
-            self.touch_space(scratch_space_id)
-        state = json.loads(path.read_bytes())
-        # Keep this proof in the generation's journal even after clearing
-        # termination_unconfirmed. The final stopped receipt can also be lost.
-        key = 'unstarted_delete_pod_uid'
-        target = self._undisputed_stop_target(uid, state)
-        if current is None:
-            if state.get(key) == uid or target.get('evicted_before_admission') is True:
-                return
-            raise ExecutionPodError('termination_unconfirmed', 'No deletion or pre-admission eviction confirmed')
-        if (current['metadata']['uid'] != uid
-                or not self.before_admission(current.get('status', {}), allow_evicted=True)):
-            # A conflicting GET supersedes both the list observation and any delete intent.
-            state.pop(key, None)
-            state['eviction_disputed'] = True
-            save(path, state)
-            raise ExecutionPodError('termination_unconfirmed', 'Cannot prove the target Pod never started')
-        self._delete_with_intent(name, path, state, key, uid)
-        self._undisputed_stop_target(uid, state)
-
-    def _undisputed_stop_target(self, uid, state):
-        # The monitor can contradict either proof while GET or DELETE is in flight.
-        target = self._stop_target()
-        if (not target or target['uid'] != uid or state.get('eviction_disputed')
-                or target.get('eviction_disputed')):
-            raise ExecutionPodError('termination_unconfirmed', 'Conflicting Pod observations before retirement')
-        return target
-
-    def _stop_pod(self, scratch_space_id, name, path, prior, expected_uid):
+    def _stop_pod(self, scratch_space_id, name, path, prior):
         import json
         import time
         from control import save
@@ -2009,16 +1961,7 @@ print(json.dumps(r))'''
             save(path, state)
         else:
             try:
-                if expected_uid:
-                    endpoint = '/api/v1/namespaces/' + self.config['namespace'] + '/pods/' + name
-                    current = self._get('pod', name)
-                    if current and current['metadata']['uid'] == expected_uid:
-                        self.backend.kube(['delete', '--raw', endpoint, '-f', '-'],
-                                          json.dumps({'preconditions': {'uid': expected_uid}}).encode(),
-                                          timeout=70)
-                        self.backend.kube(['wait', '--for=delete', 'pod/' + name, '--timeout=60s'], timeout=70)
-                else:
-                    self.backend.kube(['delete', 'pod', name, '--ignore-not-found', '--wait=true'])
+                self.backend.kube(['delete', 'pod', name, '--ignore-not-found', '--wait=true'])
             except Exception:
                 self._mark_space_unconfirmed(scratch_space_id)
                 raise
@@ -2200,7 +2143,8 @@ print(json.dumps(r))'''
         if expected_uid and current and current.get('metadata', {}).get('uid') != expected_uid:
             return
         if current and (not guard or current.get('metadata', {}).get('uid') != guard['pod_uid']):
-            if not self.before_admission(current.get('status', {})):
+            # The Pod object itself proves an eviction before any container ran.
+            if not self.before_admission(current.get('status', {}), allow_evicted=True):
                 raise ExecutionPodError('termination_unconfirmed', 'No node guard binding exists for the running Pod')
         if state.get('termination_unconfirmed') and not guard and not current:
             raise ExecutionPodError('termination_unconfirmed', 'The previous Pod termination cannot be proven')
@@ -2298,15 +2242,6 @@ print(json.dumps(r))'''
             self.foreground_jobs.pop(scratch_space_id, None)
             self.viewers.pop(scratch_space_id, None)
 
-    def _ensure_claim_recorded(self):
-        from layer_checkpoint import claim_identity_path, verify_or_record_claim
-        claim_path = claim_identity_path(self.backend)
-        if claim_path is None or claim_path.exists() or not self.config.get('claim_name'):
-            return
-        claim = self._get('pvc', self.config['claim_name'])
-        if claim and claim.get('spec', {}).get('volumeName'):
-            verify_or_record_claim(self, claim)
-
     def _delete(self, scratch_space_id, *, defer_storage=False):
         import json
         import time
@@ -2366,8 +2301,9 @@ print(json.dumps(r))'''
             raise ExecutionPodError('purge_unsupported', 'Persistent volume deletion finalizer is unavailable')
         if not metadata.get('uid'):
             raise ExecutionPodError('purge_unconfirmed', 'Persistent volume UID is unavailable')
-        from layer_checkpoint import verify_or_record_claim
-        verify_or_record_claim(self, claim, pv=volume)
+        if isinstance(getattr(self.backend, 'binding', None), dict):
+            from layer_checkpoint import verify_claim
+            verify_claim(self, claim, pv=volume)
         return {'name': volume_name, 'uid': metadata['uid']}
 
     def _record_volume(self, scratch_space_id, volume):
@@ -3630,9 +3566,10 @@ print(json.dumps(r))'''
             except Exception:
                 pod = None
             if not pod or pod.get('metadata', {}).get('uid') != record.get('pod_uid'):
-                target = self._stop_target()
-                return bool(target and target.get('reason') == 'pod_oom'
-                            and target['uid'] == record.get('pod_uid'))
+                # The Pod is gone; the watch saw how it ended, if it saw it end.
+                if hasattr(type(self.backend), 'pod_end_reason'):
+                    return self.backend.pod_end_reason(record.get('pod_uid')) == 'oom'
+                return False
             execution = next((c for c in pod.get('status', {}).get('containerStatuses', [])
                               if c.get('name') == 'execution'), {})
             terminated = (execution.get('state', {}).get('terminated')

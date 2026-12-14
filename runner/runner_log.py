@@ -14,14 +14,14 @@ REQUEST_KEYS = ('method', 'path', 'status', 'ms', 'task', 'pod', 'pod_generation
 
 # Successful calls on these routes are polling or bulk transfer: DEBUG, not INFO.
 QUIET_ROUTES = frozenset((
-    '/v1/health', '/v2/health', '/v3/health', '/v3/task-pods/leases', '/v3/task-pods/leases/confirm',
+    '/v1/health', '/v2/health', '/v3/health', '/v3/task-pods/observations',
     '/v2/pods/health', '/v2/viewers/heartbeat', '/v2/capacity-metrics', '/v2/storage-capacity',
 ))
 # Read-only POST endpoints (under /v2/ after the /v3/tasks/<id> prefix is removed) and chunk transfers.
 QUIET_TASK_ROUTES = frozenset((
     '/v2/files/read', '/v2/files/search', '/v2/files/manifest', '/v2/files/usage', '/v2/files/clear-status',
     '/v2/background/list', '/v2/background/log', '/v2/commands/result', '/v2/changes',
-    '/v2/browser/state', '/v2/browser/address', '/v2/layer/read', '/v2/base/has',
+    '/v2/browser/state', '/v2/browser/address', '/v2/base/has',
     '/v2/base/chunk', '/v2/layer/prune-chunk', '/v2/viewers/heartbeat',
 ))
 

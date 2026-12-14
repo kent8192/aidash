@@ -16,7 +16,9 @@ import runner_log
 from handler_fixture import Handler
 from execution_pod import ExecutionPodError, stale_generation
 from runner_log import logfmt_value, parse_traceparent
-from task_pods import TaskPods
+from control import scratch_resource_name
+from task_pod_watch import layer_labels
+from task_pods import TaskPods, allocation_key
 
 TRACE = 'ab' * 16
 SPAN = 'cd' * 8
@@ -89,7 +91,7 @@ class LevelTest(unittest.TestCase):
         self.assertEqual(level('GET', '/v3/health', 503), logging.INFO)
         self.assertEqual(level('POST', '/v3/tasks/x/commands/submit', 200, '/v2/commands/submit'), logging.INFO)
         self.assertEqual(level('GET', '/v2/allocations', 200), logging.DEBUG)
-        self.assertEqual(level('POST', '/v3/task-pods/leases/confirm', 200), logging.DEBUG)
+        self.assertEqual(level('GET', '/v3/task-pods/observations', 200), logging.DEBUG)
         self.assertEqual(level('POST', '/v3/tasks/x/files/read', 200, '/v2/files/read'), logging.DEBUG)
 
     def test_request_line_format(self):
@@ -109,8 +111,8 @@ class LevelTest(unittest.TestCase):
 
 
 class DetailTest(unittest.TestCase):
-    def pods(self, root):
-        runner = SimpleNamespace(root=Path(root), execution_pods=SimpleNamespace(config={}))
+    def pods(self, root, **runner):
+        runner = SimpleNamespace(root=Path(root), execution_pods=SimpleNamespace(config={}), **runner)
         return TaskPods(runner)
 
     def test_lease_expired_detail(self):
@@ -122,16 +124,21 @@ class DetailTest(unittest.TestCase):
         self.assertEqual(failure.exception.detail['requested_pod_generation'], 4)
 
     def test_placement_changed_detail_carries_compared_generations(self):
+        old = fence()
+        new = dict(old, pod_generation=2, task_generation=2)  # not a successor of generation 3
+        # The newer generation's Pod labels are the fence now; no placement file is read (#1731).
+        live = {
+            'metadata': {
+                'name': scratch_resource_name(allocation_key(old)), 'uid': str(uuid4()),
+                'labels': layer_labels(old),
+                'annotations': {'aidash.run/task-placement': json.dumps(old, sort_keys=True)},
+            },
+            'status': {'phase': 'Running'},
+        }
         with TemporaryDirectory() as root:
-            pods = self.pods(root)
-            old = fence()
-            old.update(pod_id=str(uuid4()))
-            new = dict(old, pod_generation=2, task_generation=2)  # not a successor of generation 3
-            marker = Path(root) / 'task-pods' / old['pod_id'] / 'placement.json'
-            marker.parent.mkdir(parents=True)
-            marker.write_text(json.dumps(old))
+            pods = self.pods(root, kube_json=lambda arguments, data=None: {'items': [live]})
             with self.assertRaises(ExecutionPodError) as failure:
-                pods.request(old['task_id'], '/v2/commands/submit', {'placement': new, 'lease_expires_at': 0}, Mock())
+                pods.request(old['task_id'], '/v2/pods/ensure', {'placement': new}, Mock())
         detail = failure.exception.detail
         self.assertEqual(detail['reason'], 'placement_not_successor')
         self.assertEqual((detail['requested_pod_generation'], detail['current_pod_generation']), (2, 3))
@@ -141,9 +148,8 @@ class DetailTest(unittest.TestCase):
         with TemporaryDirectory() as root:
             pods = self.pods(root)
             binding = fence()
-            folder = Path(root) / 'task-pods' / binding['pod_id']
-            folder.mkdir(parents=True)
-            (folder / 'retired.json').write_text('3')
+            # Pool retirement fences late Task calls in memory; nothing is written (#1731).
+            pods.pool_retired[binding['pod_id']] = 3
             with self.assertRaises(ExecutionPodError) as failure:
                 pods.request(binding['task_id'], '/v2/commands/submit', {'placement': binding}, Mock())
         self.assertEqual(failure.exception.detail['reason'], 'placement_retired')
@@ -161,7 +167,7 @@ class HandlerTest(unittest.TestCase):
 
     def setUp(self):
         self.calls = []
-        task_pods = SimpleNamespace(request=self.request, last_renewals={'pods': []})
+        task_pods = SimpleNamespace(request=self.request, observations=lambda boot, after: {'observations': []})
         self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
         self.server.runner = SimpleNamespace(token='t', task_pods=task_pods)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -211,7 +217,8 @@ class HandlerTest(unittest.TestCase):
 
     def test_successful_get_is_debug_and_malformed_traceparent_does_not_fail(self):
         with self.assertLogs('aidash.runner', 'DEBUG') as logs:
-            status, _ = self.call('GET', '/v3/task-pods/leases', None, {'traceparent': 'nonsense'})
+            status, _ = self.call('GET', '/v3/task-pods/observations?boot=&after=0', None,
+                                  {'traceparent': 'nonsense'})
         self.assertEqual(status, 200)
         line = [r for r in logs.records if r.getMessage().startswith('runner_request')][0]
         self.assertEqual(line.levelno, logging.DEBUG)
