@@ -421,11 +421,17 @@ async fn planned_queue_notices_bind_messages_in_the_conductors_thread(
 		.await
 		.unwrap();
 	assert!(inputs.iter().any(|i| i.content.starts_with("Work Queue ")));
-	for input in inputs
-		.iter()
-		.filter(|i| i.content.starts_with("Work Queue ") || i.content == "Task batch finished.")
-	{
-		assert_eq!(input.sender, "system");
+	// Every team notice the Conductor receives, including queue notices without
+	// a recipient (#1530), must be readable from its own Thread.
+	for input in &inputs {
+		let queue_notice =
+			input.content.starts_with("Work Queue ") || input.content == "Task batch finished.";
+		if !queue_notice && !input.idempotency_key.starts_with("team-notice:") {
+			continue;
+		}
+		if queue_notice {
+			assert_eq!(input.sender, "system");
+		}
 		assert!(
 			home.messages
 				.iter()
