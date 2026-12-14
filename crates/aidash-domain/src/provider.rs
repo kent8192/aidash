@@ -131,6 +131,8 @@ impl ModelContext {
 		let mut data = data.clone();
 		data.sort_all_objects();
 		Self::Native(crate::projection::native::NativeContext {
+			revision: Default::default(),
+			run_message_summary: None,
 			standalone: true,
 			attachments: Vec::new(),
 			history: Vec::new(),
@@ -152,7 +154,10 @@ impl ModelContext {
 
 	/// Version recorded for Native inference accounting.
 	pub fn projection_version(&self) -> crate::projection::ProjectionVersion {
-		crate::projection::ProjectionVersion::Native
+		match self {
+			Self::Native(native) => native.revision,
+			Self::Sampling(_) => crate::projection::ProjectionVersion::Native,
+		}
 	}
 
 	/// Whether this context may carry cache breakpoints (ADR 0019).

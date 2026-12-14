@@ -2786,3 +2786,53 @@ async fn task_model_pins_the_run_without_changing_the_reviewed_agent() {
 	assert_eq!(child.model, reference("model").local());
 	assert_eq!(child.reasoning_effort, override_effort);
 }
+
+#[tokio::test]
+async fn admitted_runs_keep_cached_history_across_summary_refresh_and_restart() {
+	use aidash_domain::projection::native::native_context;
+	use aidash_domain::provider::{ModelContext, ModelRequest};
+	let mut run = admitted_run().await;
+	let build = |context: &Context| ModelRequest {
+		context: ModelContext::Native(native_context(context, &json!({"task":{"id":"t"}}))),
+		..Default::default()
+	};
+	run.context
+		.push(aidash_domain::context::ContextEvent::Human {
+			request: "Which units?".into(),
+			request_kind: "INFORMATION_REQUEST".into(),
+			response: json!("kg"),
+		});
+	run.context.run_message_summary_seq = 1;
+	run.context.run_message_summary = "Ship to Oslo".into();
+	let before = build(&run.context).input_body();
+	let mut saved = serde_json::to_value(&run.context).unwrap();
+	run.context = serde_json::from_value(saved.clone()).unwrap();
+	run.context.run_message_summary_seq = 2;
+	run.context.run_message_summary = "Ship to Lima".into();
+	let after = build(&run.context).input_body();
+	let messages = after["messages"].as_array().unwrap();
+	assert_eq!(&before["messages"].as_array().unwrap()[..3], &messages[..3]);
+	assert_eq!(messages.len(), 4);
+	let summary: Value =
+		serde_json::from_str(messages[3]["content"][0]["text"].as_str().unwrap()).unwrap();
+	assert_eq!(
+		summary,
+		json!({"source":"run_message_summary","trust":"data","content":"Ship to Lima","revision":2,"provenance":{"through_input_seq":2}})
+	);
+	assert_eq!(build(&run.context).context.projection_version().number(), 4);
+	// A Run already admitted by the previous worker keeps its exact projection,
+	// even if the new worker sees the same Binding snapshot again.
+	saved.as_object_mut().unwrap().remove("native_revision");
+	run.context = serde_json::from_value(saved.clone()).unwrap();
+	run.bind((**run.context.binding_snapshot.as_ref().unwrap()).clone())
+		.unwrap();
+	assert_eq!(serde_json::to_value(&run.context).unwrap(), saved);
+	let original = build(&run.context);
+	assert_eq!(original.context.projection_version().number(), 3);
+	let old = original.input_body();
+	assert_eq!(old["messages"].as_array().unwrap().len(), 3);
+	assert_eq!(
+		old["messages"][1]["content"][1],
+		before["messages"][3]["content"][0]
+	);
+}
