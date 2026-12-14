@@ -44,7 +44,11 @@ pub struct State {
 	pub refuse: Option<bool>,
 	/// The Runner restarted and lost its journal: every lookup is unknown.
 	pub forgot: bool,
+	/// A one-shot refusal of a chunk after a successful manifest.
+	pub read_error: Option<(u16, Value)>,
 	pub next_manifest_error: Option<(u16, Value)>,
+	/// Signal a read after the worker has obtained its placement lease.
+	pub read_started: Option<tokio::sync::oneshot::Sender<()>>,
 	/// The manifest says more files exist than it lists.
 	pub manifest_truncated: bool,
 	/// Entries the manifest lists after the real ones; a later entry for a
@@ -542,9 +546,15 @@ impl FakeRunner {
 				"truncated": state.manifest_truncated}))
 		});
 		self.route("/v2/files/read", |state, body| {
+			if let Some(answer) = state.read_error.take() {
+				return error(answer);
+			}
 			let Some(bytes) = state.files.get(body["path"].as_str().unwrap_or_default()) else {
 				return error(refusal(409, "file_error"));
 			};
+			if let Some(started) = state.read_started.take() {
+				let _ = started.send(());
+			}
 			let offset = body["offset"].as_u64().unwrap_or(0) as usize;
 			let limit = body["limit"].as_u64().unwrap_or(0) as usize;
 			let end = bytes.len().min(offset + limit);

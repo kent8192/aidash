@@ -244,6 +244,16 @@ pub(crate) async fn recheck_attachment_space(
 			"Task Scratch Space changed".into(),
 		));
 	}
+	// A replacement Pod can serve the same Scratch Space. Publish only the
+	// bytes or Goal evidence read under the current placement and authority.
+	// Forbidden pauses the Run for a resume. A Conflict here would not retry:
+	// the worker classifies it as `ExecutionFailure::Other` and fails the Run.
+	if pod.settings != current.settings
+		|| pod.credential != current.credential
+		|| pod.runtime.execution_fence() != current.runtime.execution_fence()
+	{
+		return Err(aidash_application::Error::Forbidden);
+	}
 	Ok(())
 }
 
