@@ -616,6 +616,47 @@ class AllocationUsageTest(unittest.TestCase):
                 self.assertEqual(diagnostic['status'], 'evidence_unavailable')
                 self.assertTrue(diagnostic['pending_reason'])
 
+    def test_deleting_pod_waits_for_evidence_without_repeated_delete_across_restart(self):
+        # A failed Pod can remain unassigned under the allocation finalizer.
+        running = self.pod.pop('status')
+        self.pod['status'] = {'phase':'Failed'}
+        self.runner.observe_allocation(self.record, self.pod)
+        self.runner.allocation_harvested(self.record)
+        calls = []
+
+        def kube(arguments, data=None, **_):
+            calls.append(arguments[0])
+            if arguments[0] == 'get':
+                return Mock(stdout=json.dumps(self.pod).encode())
+            return Mock(stdout=b'')
+
+        self.runner.kube = kube
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.runner.allocation_housekeeping()
+            self.assertEqual(calls, ['get', 'delete'])
+            self.pod['metadata'].update(deletionTimestamp='2026-10-02T00:02:02Z', resourceVersion='102')
+            self.runner.allocation_housekeeping()
+            self.runner = self.restart()
+            self.runner.kube = kube
+            self.runner.allocation_housekeeping()
+            self.assertEqual(calls, ['get', 'delete', 'get', 'get'])
+            pending = self.runner.allocation_receipts()
+            self.assertEqual(pending['pending_evidence'], 1)
+            self.assertEqual(pending['receipts'], [])
+            self.assertIn(self.uid, self.runner.allocation_watch)
+
+            # Real provider evidence can still arrive after the deletion request.
+            self.pod['metadata']['resourceVersion'] = '103'
+            self.pod['status'].update(running)
+            for status in self.pod['status']['containerStatuses']:
+                status['state'] = {'terminated':{'finishedAt':'2026-10-02T00:02:01Z'}}
+            self.runner.allocation_housekeeping()
+        self.assertEqual(calls[-3:], ['get', 'delete', 'patch'])
+        result = self.runner.allocation_receipts()
+        self.assertEqual(result['pending_evidence'], 0)
+        self.assertEqual([receipt['allocation_id'] for receipt in result['receipts']], [self.uid])
+        self.assertNotIn(self.uid, self.runner.allocation_watch)
+
     def test_delete_barrier_keeps_finalizer_until_provider_stop_is_durable(self):
         self.runner.observe_allocation(self.record, self.pod)
         self.runner.allocation_harvested(self.record)

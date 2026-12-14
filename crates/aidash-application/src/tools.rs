@@ -597,9 +597,17 @@ impl Builtin {
 		let mut parameters = self.schema.clone();
 		arguments::nullable_optional_properties(&mut parameters);
 		arguments::with_selector_rule(self.name, &mut parameters);
+		let description = if self.name == "work_return" {
+			format!(
+				"{} For an ordinary reply use question = null. Copy request_id from the current Ask, even when the same participant asks again. Never reuse a previous reply address.",
+				self.description
+			)
+		} else {
+			self.description.into()
+		};
 		ToolSpec {
 			name: self.name.into(),
-			description: self.description.into(),
+			description,
 			parameters,
 		}
 	}
@@ -620,8 +628,15 @@ impl Builtin {
 			&ctx.run.agent_id,
 			&ctx.run.agent_version,
 			self.name,
-		) {
+		) && !(ctx.operations.is_remote_receiver()
+			&& matches!(self.name, "queue_delivery_read" | "queue_delivery_decide"))
+		{
 			return Err(Error::Forbidden);
+		}
+		if self.name == "work_return"
+			&& let Some(message) = arguments::work_return_address_error(&input)
+		{
+			return Err(Error::Invalid(message.into()));
 		}
 		// Never turn an explicitly invalid reply address into an implicit reply.
 		if self.name == "work_return"
@@ -1009,14 +1024,7 @@ impl Builtin {
 				}
 				let offset = input["offset"].as_u64().unwrap_or(0) as usize;
 				let maximum = input["max_chars"].as_u64().unwrap_or(8000) as usize;
-				// `workspace_read` names a Subnode's Thread `workspace_id`.
-				if let Some(thread) = input["thread_id"]
-					.as_str()
-					.or_else(|| input["workspace_id"].as_str())
-				{
-					let thread = thread
-						.parse()
-						.map_err(|_| Error::Invalid("invalid thread id".into()))?;
+				if let Some(thread) = thread_read_subnode(ctx.run.thread_id, &input)? {
 					ctx.operations
 						.read_subnode_record_chunk(thread, kind, id, offset, maximum)
 						.await
@@ -1095,6 +1103,10 @@ impl Builtin {
 			}
 			"memory_repl" | "memory_semantic_search" => {
 				use crate::memory::SourceQueryMode;
+				if let Some(Value::String(node)) = input.get_mut("node") {
+					let deployment = ctx.operations.deployment();
+					*node = deployment.parse_tool_node(node)?.into_string();
+				}
 				let (query, mode) = if self.name == "memory_repl" {
 					let input: MemoryReplInput = parse_memory_arguments(&self.schema, &input)?;
 					(input.query()?, SourceQueryMode::Lookup)
@@ -1132,11 +1144,19 @@ impl Builtin {
 				Ok(json!({"human_request_id":request.id}))
 			}
 			"setting_request" => {
-				use aidash_domain::setting_requests::{Form, KIND, is_tenant_configurator};
+				use aidash_domain::setting_requests::{Form, KIND, Purge, is_tenant_configurator};
 				if !is_tenant_configurator(&ctx.run.agent_id) {
 					return Err(Error::Forbidden);
 				}
-				let form: Form = serde_json::from_value(input)?;
+				let mut form: Form = serde_json::from_value(input)?;
+				if let Form::Purge {
+					target: Purge::Node { node },
+					..
+				} = &mut form
+				{
+					let deployment = ctx.operations.deployment();
+					*node = deployment.parse_tool_node(node)?.into_string();
+				}
 				form.validate()?;
 				let request = ctx
 					.operations
@@ -1168,9 +1188,8 @@ impl Builtin {
 			| "capability_load"
 			| "capability_unload"
 			| "skill_asset_read" => exposure::invoke(self.name, ctx, input).await,
-			"duty_create" | "duty_list" | "duty_update" | "duty_delete" | "duty_notify" => {
-				ctx.operations.duty(key, self.name, input).await
-			}
+			"duty_create" | "duty_list" | "duty_update" | "duty_delete" | "duty_notify"
+			| "event_emit" | "event_cancel" => ctx.operations.duty(key, self.name, input).await,
 			op if aidash_domain::tool::conductor::tools_for(&ctx.run.agent_version)
 				.contains(&op)
 				|| aidash_domain::tool::conductor::TASK_PLAN_TOOLS.contains(&op)
@@ -1478,6 +1497,20 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 			schema: json!(schemars::schema_for!(crate::duties::tool::Notify)),
 		},
 		Builtin {
+			name: "event_emit",
+			contract: aidash_domain::tool::builtin_contract("event_emit")
+				.expect("declared builtin"),
+			description: "Emit a durable event on a topic of a Node in this Tenant. Defaults to the Run's Node. Optionally set key (for latest_per_key or Delayed Events) and deliver_at (RFC 3339 timestamp to schedule a Delayed Event). Receiving Duties read the payload as data.",
+			schema: json!(schemars::schema_for!(crate::duties::tool::EventEmit)),
+		},
+		Builtin {
+			name: "event_cancel",
+			contract: aidash_domain::tool::builtin_contract("event_cancel")
+				.expect("declared builtin"),
+			description: "Cancel a pending Delayed Event identified by topic, key, and optional Node name (defaulting to the Run's Node).",
+			schema: json!(schemars::schema_for!(crate::duties::tool::EventCancel)),
+		},
+		Builtin {
 			name: "connection_request",
 			contract: aidash_domain::tool::builtin_contract("connection_request")
 				.expect("declared builtin"),
@@ -1550,7 +1583,7 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 
 pub mod agent_plugin;
 mod arguments;
-mod conductor;
+pub(crate) mod conductor;
 pub mod configurator;
 pub mod exposure;
 /// The person Participant a `human_request` names. `null` and a blank string
@@ -1571,6 +1604,30 @@ mod tests;
 /// Validate a primitive elicitation form answer through the tool argument validator.
 pub fn validate_form_answer(schema: &Value, content: &Value) -> Result<()> {
 	validate_arguments(schema, content)
+}
+
+/// Resolve an optional Subnode Thread selector (`thread_id`, or `workspace_id` on pinned
+/// `workspace_read`). Under ADR 0186, `null`, an empty string (invalid as a UUID), `nil` UUID,
+/// and the Run's own current Thread UUID all select the authorized current-Thread read (`None`).
+pub fn thread_read_subnode(
+	current_thread: uuid::Uuid,
+	input: &Value,
+) -> Result<Option<uuid::Uuid>> {
+	fn selector<'a>(input: &'a Value, field: &str) -> Result<Option<&'a str>> {
+		match input.get(field) {
+			None | Some(Value::Null) => Ok(None),
+			Some(Value::String(value)) if value.is_empty() => Ok(None),
+			Some(Value::String(value)) => Ok(Some(value.as_str())),
+			Some(_) => Err(Error::Invalid("invalid thread id".into())),
+		}
+	}
+	let Some(raw) = selector(input, "thread_id")?.or(selector(input, "workspace_id")?) else {
+		return Ok(None);
+	};
+	let thread: uuid::Uuid = raw
+		.parse()
+		.map_err(|_| Error::Invalid("invalid thread id".into()))?;
+	Ok((!thread.is_nil() && thread != current_thread).then_some(thread))
 }
 
 /// Check the optional `expected_sha256` of `attachment_copy` against the stored digest.

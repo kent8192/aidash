@@ -214,6 +214,8 @@ pub enum Error {
 	/// Typed context-recovery pause; never retried as transport.
 	#[error("{0}")]
 	Context(aidash_domain::context::recovery::Failure),
+	#[error("The Summary Allowance is exhausted")]
+	SummaryExhausted(aidash_domain::context::recovery::SummaryBlock),
 	/// Every Decider Route was unavailable in this decision. The step is
 	/// retried a bounded number of times before it pauses as
 	/// `decider_unavailable` (ADR 0066).

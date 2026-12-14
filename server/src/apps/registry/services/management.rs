@@ -109,6 +109,55 @@ impl RegistryManagement {
 					.ok_or_else(|| Error::Invalid("Idempotency-Key must be a UUID".into()))
 			})
 			.transpose()?;
+		if entry.kind == "model"
+			&& let Some(plan_service) = &f.store.plan_connections
+			&& let Ok(model) =
+				serde_json::from_value::<aidash_domain::model::ModelConfig>(entry.config.clone())
+			&& model.uses_plan_connection()
+		{
+			f.registry.validation().validate_in(&entry, true)?;
+			let mut access = Access::begin(&f.store, &identity).await?;
+			let target = if entry.id.is_empty() {
+				format!(
+					"model/{}",
+					aidash_domain::identity::tenant_administration::COLLECTION
+				)
+			} else {
+				format!("model/{}", entry.id)
+			};
+			let resource = access.resource(
+				"registry",
+				target,
+				serde_json::json!({"kind": "model", "id": entry.id, "version": entry.version}),
+			);
+			let authorized = access.require(&resource, "registry.create").await;
+			access.finish(authorized).await?;
+			let owner = aidash_application::plan_connections::Owner {
+				tenant: identity.tenant.clone(),
+				subject: identity.subject.clone(),
+			};
+			match plan_service.models(&owner).await {
+				Ok(models) => {
+					if let Some(reported) =
+						models.iter().find(|listed| listed.slug == model.model_id)
+						&& let Some(max_context_window) = reported.max_context_window
+						&& model.context_window > max_context_window
+					{
+						return Err(Error::Invalid(format!(
+							"model {} context_window ({}) exceeds the provider's reported maximum of {max_context_window}",
+							model.model_id, model.context_window
+						)));
+					}
+				}
+				Err(error) => {
+					tracing::debug!(
+						%error,
+						model_id = %model.model_id,
+						"ChatGPT plan catalog unavailable during model registration; preserving manual context_window fallback"
+					);
+				}
+			}
+		}
 		let mut access = Access::begin(&f.store, &identity).await?;
 		let has_source = crate::apps::identity::repositories::catalog_carry::has_source(
 			&mut access.tx,

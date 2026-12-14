@@ -181,7 +181,7 @@ async fn a_steps_scope_controls_access_to_its_persisted_provider_credential_pin(
 		.run_id(run)
 		.tenant("acme")
 		.provider("openrouter")
-		.provider_credential_id(credential.id)
+		.provider_credential(credential.id)
 		.finish();
 	let mut tx = database.begin_in(&tenant).await;
 	tx.execute(&sql, reinhardt::db::orm::execution::convert_values(values))

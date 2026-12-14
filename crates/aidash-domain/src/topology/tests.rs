@@ -1,4 +1,5 @@
 mod back_passes;
+mod evidence;
 mod joins;
 mod limits;
 mod simulator;
@@ -542,6 +543,165 @@ fn concurrent_handoffs_to_one_node_keep_their_own_returns() {
 	);
 }
 
+fn host_input(id: u128) -> crate::federation::execution::node_handoff::ConfirmedInput {
+	crate::federation::execution::node_handoff::ConfirmedInput {
+		thread: uuid::Uuid::from_u128(id + 100),
+		message: uuid::Uuid::from_u128(id),
+		attachments: vec![
+			crate::federation::execution::node_handoff::ConfirmedAttachment {
+				id: uuid::Uuid::from_u128(id + 200),
+				sha256: format!("{id:064x}"),
+			},
+		],
+	}
+}
+
+#[test]
+fn host_return_to_a_node_pins_each_completion_message_and_its_attachments() {
+	let mut doc = one();
+	doc["participants"] = json!([agent("a"),agent("b"),{"id":"c","node":"aidash://peer/brave-otter-k3m9q2xa","why":"Audit"}]);
+	doc["entry_points"] = json!(["a", "b"]);
+	doc["exit_points"] = json!(["c"]);
+	doc["threads"] = json!([
+		{"id":"ac","participants":["a","c"],"writers":["a","c"],"pass":[["a","c"]],"ask":[],"why":"Read"},
+		{"id":"bc","participants":["b","c"],"writers":["b","c"],"pass":[["b","c"]],"ask":[],"why":"Check"}
+	]);
+	let doc = decode(&doc.to_string()).unwrap();
+	let mut work = team::Work::default();
+	work.handoff(&doc, "request").unwrap();
+	// The join waits for b, so the first Host Return stays buffered.
+	let (waiting, notices) = work
+		.host_return(
+			&doc,
+			"a",
+			"first report",
+			&host_input(1),
+			DEFAULT_MAX_ROUNDS,
+		)
+		.unwrap();
+	assert!(notices.is_empty());
+	assert!(!waiting.unfinished("a"));
+	assert!(waiting.node_inputs("c", None, &[]).is_empty());
+	let restored: team::Work = serde_json::from_value(json!(waiting)).unwrap();
+	let (mut joined, notices) = restored
+		.host_return(
+			&doc,
+			"b",
+			"second report",
+			&host_input(2),
+			DEFAULT_MAX_ROUNDS,
+		)
+		.unwrap();
+	assert_eq!(notices.len(), 1);
+	assert_eq!(notices[0].recipient.as_deref(), Some("c"));
+	assert_eq!(notices[0].messages, ["first report", "second report"]);
+	assert!(joined.node_inputs("a", None, &[]).is_empty());
+	assert_eq!(
+		joined.node_inputs("c", None, &[]),
+		[host_input(1), host_input(2)]
+	);
+	joined
+		.bind_node("c", uuid::Uuid::from_u128(10), None)
+		.unwrap();
+	assert!(joined.node_inputs("c", None, &[]).is_empty());
+
+	// An explicit pass carries no host pin, but releases the buffered one.
+	let mut explicit = restored.clone();
+	explicit
+		.pass(&doc, "b", "checked", None, DEFAULT_MAX_ROUNDS)
+		.unwrap();
+	assert_eq!(explicit.node_inputs("c", None, &[]), [host_input(1)]);
+	assert_eq!(
+		explicit.node_inputs("c", None, &[host_input(1)]),
+		[host_input(1)]
+	);
+}
+
+#[test]
+fn host_return_answers_asks_and_passes_only_to_a_unique_target() {
+	let mut doc = one();
+	doc["participants"] = json!([agent("a"), agent("b"), agent("c")]);
+	doc["entry_points"] = json!(["a", "b"]);
+	doc["exit_points"] = json!(["c"]);
+	doc["threads"] = json!([
+		{"id":"ab","participants":["a","b"],"writers":["a","b"],"ask":[["a","b"]],"pass":[],"why":"Review"},
+		{"id":"bc","participants":["b","c"],"writers":["b","c"],"ask":[],"pass":[["b","c"]],"why":"Publish"}
+	]);
+	let mut doc = decode(&doc.to_string()).unwrap();
+	let mut work = team::Work::default();
+	work.handoff(&doc, "request").unwrap();
+	let a_before = work.held_revision("a").unwrap();
+	let b_before = work.held_revision("b").unwrap();
+	assert!(work.answer(&doc, "b", "premature").is_err());
+	assert_eq!(work.held_revision("b"), Some(b_before));
+	work.ask(&doc, "a", "ab", "b", "review").unwrap();
+	assert_eq!(work.held_revision("a"), Some(a_before));
+	assert_ne!(work.held_revision("b"), Some(b_before));
+	let b_after_ask = work.held_revision("b").unwrap();
+	work.enqueued("b");
+	assert_ne!(work.held_revision("b"), Some(b_after_ask));
+	let (after, notices) = work
+		.host_return(&doc, "b", "report", &host_input(1), DEFAULT_MAX_ROUNDS)
+		.unwrap();
+	assert_eq!(notices.len(), 2);
+	for target in ["a", "c"] {
+		assert!(
+			notices
+				.iter()
+				.any(|n| n.recipient.as_deref() == Some(target) && n.messages == ["report"])
+		);
+	}
+	assert!(!after.unfinished("b"));
+	assert!(after.unfinished("a") && after.unfinished("c"));
+	// A Host Return to an agent seat pins nothing.
+	assert!(after.node_inputs("c", None, &[]).is_empty());
+
+	let mut no_route = doc.clone();
+	no_route.threads.retain(|thread| thread.id != "bc");
+	let (after, notices) = work
+		.host_return(&no_route, "b", "report", &host_input(1), DEFAULT_MAX_ROUNDS)
+		.unwrap();
+	assert_eq!(notices.len(), 1);
+	assert_eq!(notices[0].recipient.as_deref(), Some("a"));
+	assert!(after.unfinished("b"));
+
+	doc.exit_points = vec!["a".into(), "b".into()];
+	let (after, notices) = work
+		.host_return(&doc, "b", "report", &host_input(1), DEFAULT_MAX_ROUNDS)
+		.unwrap();
+	assert_eq!(notices.len(), 1);
+	assert_eq!(notices[0].recipient.as_deref(), Some("a"));
+	let (_, notices) = after
+		.host_return(&doc, "a", "checked", &host_input(2), DEFAULT_MAX_ROUNDS)
+		.unwrap();
+	assert_eq!(notices[0].recipient, None);
+	assert_eq!(notices[0].messages, ["report", "checked"]);
+}
+
+#[test]
+fn host_return_keeps_work_with_several_routes_or_a_loop_choice() {
+	let mut doc = one();
+	doc["participants"] = json!([agent("a"), agent("b"), agent("c")]);
+	doc["exit_points"] = json!(["b", "c"]);
+	doc["threads"] = json!([
+		{"id":"ab","participants":["a","b"],"writers":["a","b"],"ask":[],"pass":[["a","b"]],"why":"Check"},
+		{"id":"ac","participants":["a","c"],"writers":["a","c"],"ask":[],"pass":[["a","c"]],"why":"Read"}
+	]);
+	let doc = decode(&doc.to_string()).unwrap();
+	let mut work = team::Work::default();
+	work.handoff(&doc, "request").unwrap();
+	let (after, notices) = work
+		.host_return(&doc, "a", "report", &host_input(1), DEFAULT_MAX_ROUNDS)
+		.unwrap();
+	assert!(notices.is_empty());
+	assert!(after.unfinished("a"));
+	assert!(
+		team::Work::default()
+			.host_return(&doc, "a", "report", &host_input(1), DEFAULT_MAX_ROUNDS)
+			.is_none()
+	);
+}
+
 fn queued(item: Value) -> Value {
 	json!({"participants":[agent("ocr")],
 		"threads":[],"entry_points":["ocr"],"exit_points":["ocr"],"why_entry_exit":"standard",
@@ -645,7 +805,7 @@ fn unknown_fields_list_what_the_object_accepts() {
 		.unwrap();
 	assert_eq!(
 		message,
-		"Remove the unrecognised field \"payload\". This object accepts: item_id, instruction, completion_criteria, inputs."
+		"Remove the unrecognised field \"payload\". This object accepts: item_id, instruction, completion_criteria, evidence_requirements, inputs."
 	);
 	let e = errors(&json!({"participants":[agent("a")],"threads":[],
 		"entry_points":["a"],"exit_points":["a"],"why_entry_exit":"standard","extra":1}));

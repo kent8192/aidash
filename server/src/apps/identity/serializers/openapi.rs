@@ -824,6 +824,9 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		contracts.request::<_, plan::Complete>(document, v::complete)?;
 		contracts.response::<_, plan::Completed>(document, v::complete, 200, "application/json")?;
 		contracts.path(document, v::complete, &["String", "String"])?;
+		contracts.request::<_, plan::Poll>(document, v::received)?;
+		contracts.response::<_, plan::Received>(document, v::received, 200, "application/json")?;
+		contracts.path(document, v::received, &["String", "String"])?;
 		contracts.request::<_, plan::Disconnect>(document, v::disconnect)?;
 		contracts.response::<_, aidash_application::plan_connections::Disconnection>(
 			document,
@@ -1382,6 +1385,37 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 			views::peer_execution::control,
 		)?;
 	contracts.path(document, views::peer_execution::control, &["Uuid"])?;
+	use aidash_domain::topology::migration::nodes as migration;
+	contracts.request::<_, migration::PrepareRequest>(
+		document,
+		views::execution::topology_migration_prepare,
+	)?;
+	contracts.response::<_, migration::PrepareResponse>(
+		document,
+		views::execution::topology_migration_prepare,
+		200,
+		"application/json",
+	)?;
+	contracts.request::<_, migration::ApplyDecisionRequest>(
+		document,
+		views::execution::topology_migration_apply,
+	)?;
+	contracts.response::<_, migration::ParticipantRecord>(
+		document,
+		views::execution::topology_migration_apply,
+		200,
+		"application/json",
+	)?;
+	contracts.request::<_, migration::RereadRequest>(
+		document,
+		views::execution::topology_migration_outcome,
+	)?;
+	contracts.response::<_, migration::RereadResponse>(
+		document,
+		views::execution::topology_migration_outcome,
+		200,
+		"application/json",
+	)?;
 	contracts.response::<_, aidash_domain::federation::execution::admission::Declined>(
 		document,
 		views::peer_execution::decline_call,

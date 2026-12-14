@@ -1,30 +1,6 @@
 use super::*;
 use crate::topology::{Participant, team};
 
-fn same_participant(first: &Participant, next: &Participant) -> bool {
-	match (first, next) {
-		(Participant::Agent { agent: a, .. }, Participant::Agent { agent: b, .. }) => a == b,
-		(Participant::Person { person: a, .. }, Participant::Person { person: b, .. }) => a == b,
-		(
-			Participant::ExternalAgent {
-				external_agent: a, ..
-			},
-			Participant::ExternalAgent {
-				external_agent: b, ..
-			},
-		) => a == b,
-		(
-			Participant::Node {
-				node: a, agent: x, ..
-			},
-			Participant::Node {
-				node: b, agent: y, ..
-			},
-		) => a == b && x == y,
-		_ => false,
-	}
-}
-
 impl State {
 	/// A replacement may reuse a Participant name. Only its current Task
 	/// (or a running item Task at this queue entry) may write under that name.
@@ -193,7 +169,7 @@ impl State {
 				.filter(|first| {
 					!doc.participants
 						.iter()
-						.any(|next| first.id() == next.id() && same_participant(first, next))
+						.any(|next| first.same_identity(next))
 				})
 				.map(|member| member.id().to_owned())
 				.collect::<Vec<_>>();
@@ -220,6 +196,7 @@ impl State {
 			| Route::Asked { from, .. }
 			| Route::Passed { from, .. }
 			| Route::Answered { from, .. }
+			| Route::HostReturned { from, .. }
 			| Route::Note { from, .. } => Some(from),
 			Route::NoteRead { participant, .. } | Route::NodeBound { participant, .. } => {
 				Some(participant)
@@ -370,6 +347,33 @@ impl State {
 				}
 				result
 			}
+			Route::HostReturned {
+				from,
+				text,
+				input,
+				max_rounds,
+			} => {
+				let Some((next, notices)) =
+					self.work.host_return(doc, from, text, input, *max_rounds)
+				else {
+					return Err(Refusal::StaleHolder);
+				};
+				if !notices
+					.iter()
+					.filter_map(|n| n.recipient.as_deref())
+					.all(|id| active(id))
+				{
+					return Err(Refusal::Stopped);
+				}
+				if !next.unfinished(from)
+					&& let Some(member) = self.members.get_mut(from)
+				{
+					member.returned = true;
+				}
+				self.work = next;
+				self.last_change_at = Some(now);
+				Ok(notices)
+			}
 			Route::Note {
 				from,
 				thread,
@@ -423,7 +427,7 @@ fn invalid(reason: &str) -> Refusal {
 }
 fn route_refusal(reason: &str) -> Refusal {
 	match reason {
-		"The Thread does not declare this ask pair." => Refusal::Unlinked,
+		team::UNLINKED_ASK => Refusal::Unlinked,
 		"No delivered work is ready for this Participant."
 		| "No matching handoff is ready for this return." => Refusal::StaleHolder,
 		_ => invalid(reason),

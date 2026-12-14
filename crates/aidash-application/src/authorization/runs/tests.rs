@@ -21,6 +21,7 @@ struct State {
 	grant: Option<ExecutionGrant>,
 	principal: ExecutionPrincipal,
 	visible: bool,
+	is_human: bool,
 	block: Option<RunReadsBlock>,
 	/// What the Run's reads say against it, apart from whether the reader may read the Run.
 	stop: Option<RunReadsBlock>,
@@ -33,6 +34,7 @@ struct State {
 	credential: Option<Uuid>,
 	committed: bool,
 	declined: Option<String>,
+	recompact_pause_id: Option<Uuid>,
 }
 struct Repository(Arc<Mutex<State>>);
 struct Scope {
@@ -104,6 +106,7 @@ fn repository() -> Repository {
 			credential_id: id(9),
 		},
 		visible: true,
+		is_human: true,
 		block: None,
 		stop: None,
 		use_block: None,
@@ -115,6 +118,7 @@ fn repository() -> Repository {
 		credential: None,
 		committed: false,
 		declined: None,
+		recompact_pause_id: None,
 	})))
 }
 #[async_trait]
@@ -142,6 +146,9 @@ impl RunControlScope for Scope {
 	}
 	fn identity(&self) -> ExecutionPrincipal {
 		self.state.lock().unwrap().principal.clone()
+	}
+	fn is_human(&self) -> bool {
+		self.state.lock().unwrap().is_human
 	}
 	fn set_context(&mut self, context: Value) {
 		self.state.lock().unwrap().context = Some(context);
@@ -227,6 +234,18 @@ impl RunControlScope for Scope {
 		if pending {
 			std::future::pending::<()>().await;
 		}
+		run.metadata.control = RunControl::Active;
+		run.metadata.revision += 1;
+		Ok(run)
+	}
+	async fn recompact_run(&mut self, key: Uuid, pause_id: Uuid) -> Result<RunInspection> {
+		assert_eq!(key, id(1));
+		let mut run = {
+			let mut state = self.state.lock().unwrap();
+			state.record("recompact")?;
+			state.recompact_pause_id = Some(pause_id);
+			state.raw.clone().unwrap().inspect()
+		};
 		run.metadata.control = RunControl::Active;
 		run.metadata.revision += 1;
 		Ok(run)
@@ -775,6 +794,93 @@ async fn the_use_recheck_runs_only_for_someone_who_may_resume(
 		Err(Error::Forbidden)
 	));
 	assert!(!repository.0.lock().unwrap().calls.contains(&"use".into()));
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_authorized_human_recompact_runs_resume_checks_and_commits_before_notify(
+	repository: Repository,
+) {
+	let pause_id = id(55);
+	let run = recompact(&repository, id(1), pause_id).await.unwrap();
+	assert_eq!(run.control, RunControl::Active);
+	assert_eq!(run.revision, 8);
+	let state = repository.0.lock().unwrap();
+	assert_eq!(state.recompact_pause_id, Some(pause_id));
+	assert_eq!(state.credential, Some(id(9)));
+	assert!(state.committed);
+	assert_eq!(
+		state.calls,
+		vec![
+			"begin",
+			"run",
+			"thread",
+			"thread.read",
+			"visible",
+			"run.control",
+			"grant_lock",
+			"use",
+			"credential",
+			"recompact",
+			"commit",
+			"notify",
+		]
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn recompact_rejects_agents_without_reading_or_mutating_the_run(repository: Repository) {
+	repository.0.lock().unwrap().is_human = false;
+	let result = recompact(&repository, id(1), id(55)).await;
+	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+	let state = repository.0.lock().unwrap();
+	assert!(!state.committed);
+	assert_eq!(state.recompact_pause_id, None);
+	assert_eq!(state.credential, None);
+	assert_eq!(state.calls, vec!["begin", "rollback"]);
+}
+
+#[rstest]
+#[case::no_control("run.control")]
+#[case::not_the_root("subject")]
+#[tokio::test]
+async fn recompact_enforces_the_same_authorization_and_read_checks_as_resume(
+	repository: Repository,
+	#[case] boundary: &'static str,
+) {
+	{
+		let mut state = repository.0.lock().unwrap();
+		match boundary {
+			"run.control" => state.deny = Some("run.control"),
+			"subject" => state.grant.as_mut().unwrap().root_subject = "other".into(),
+			_ => panic!("unexpected boundary"),
+		}
+	}
+	assert!(matches!(
+		recompact(&repository, id(1), id(55)).await,
+		Err(Error::Forbidden)
+	));
+	let state = repository.0.lock().unwrap();
+	assert!(!state.committed);
+	assert_eq!(state.recompact_pause_id, None);
+	assert!(!state.calls.contains(&"recompact".into()));
+}
+
+#[rstest]
+#[tokio::test]
+async fn recompact_reports_read_blocks_like_ordinary_resume(repository: Repository) {
+	{
+		let mut state = repository.0.lock().unwrap();
+		state.visible = false;
+		state.block = Some(withdrawn());
+	}
+	let result = recompact(&repository, id(1), id(55)).await;
+	assert!(matches!(result, Err(Error::ResumeBlocked(block)) if block == withdrawn()));
+	let state = repository.0.lock().unwrap();
+	assert!(!state.committed);
+	assert_eq!(state.recompact_pause_id, None);
+	assert!(!state.calls.contains(&"recompact".into()));
 }
 #[rstest]
 #[tokio::test]

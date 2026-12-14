@@ -4,6 +4,7 @@ use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_server::database::classification::{self, Classification, TABLES};
 use aidash_server::database::purge::{self, Reference};
 use aidash_server::database::{native, runtime};
+use reinhardt::db::migrations::{FieldState, ForeignKeyAction, ModelState, global_registry};
 use rstest::rstest;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -36,18 +37,40 @@ struct ForeignKey {
 	columns: Vec<String>,
 	parent: String,
 	parent_columns: Vec<String>,
+	on_delete: ForeignKeyAction,
+	on_update: ForeignKeyAction,
+}
+
+fn referential_action(code: &str) -> ForeignKeyAction {
+	match code {
+		"a" => ForeignKeyAction::NoAction,
+		"r" => ForeignKeyAction::Restrict,
+		"c" => ForeignKeyAction::Cascade,
+		"n" => ForeignKeyAction::SetNull,
+		"d" => ForeignKeyAction::SetDefault,
+		_ => panic!("unknown PostgreSQL foreign key action {code}"),
+	}
 }
 
 async fn foreign_keys(pool: &sqlx::PgPool) -> Vec<ForeignKey> {
 	// Catalog introspection that Reinhardt Query has no builder for.
-	type Row = (String, String, Vec<String>, String, Vec<String>);
+	type Row = (
+		String,
+		String,
+		Vec<String>,
+		String,
+		Vec<String>,
+		String,
+		String,
+	);
 	let rows: Vec<Row> = sqlx::query_as(
 		"SELECT child.relname::text, c.conname::text, \
 		 ARRAY(SELECT a.attname::text FROM unnest(c.conkey) WITH ORDINALITY k(n, o) \
 		 JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.n ORDER BY k.o), \
 		 parent.relname::text, \
 		 ARRAY(SELECT a.attname::text FROM unnest(c.confkey) WITH ORDINALITY k(n, o) \
-		 JOIN pg_attribute a ON a.attrelid = c.confrelid AND a.attnum = k.n ORDER BY k.o) \
+		 JOIN pg_attribute a ON a.attrelid = c.confrelid AND a.attnum = k.n ORDER BY k.o), \
+		 c.confdeltype::text, c.confupdtype::text \
 		 FROM pg_constraint c \
 		 JOIN pg_class child ON child.oid = c.conrelid \
 		 JOIN pg_class parent ON parent.oid = c.confrelid \
@@ -58,15 +81,97 @@ async fn foreign_keys(pool: &sqlx::PgPool) -> Vec<ForeignKey> {
 	.unwrap();
 	rows.into_iter()
 		.map(
-			|(table, name, columns, parent, parent_columns)| ForeignKey {
+			|(table, name, columns, parent, parent_columns, delete, update)| ForeignKey {
 				table,
 				name,
 				columns,
 				parent,
 				parent_columns,
+				on_delete: referential_action(&delete),
+				on_update: referential_action(&update),
 			},
 		)
 		.collect()
+}
+
+/// Compare the registered relations with the actual constraints, including keys
+/// whose physical migration runs independently of Reinhardt's model state.
+fn check_model_relations(keys: &[ForeignKey]) {
+	let models = global_registry()
+		.try_get_models()
+		.unwrap()
+		.into_iter()
+		.map(|model| (model.table_name.clone(), model.to_model_state()))
+		.collect::<BTreeMap<_, _>>();
+	assert!(!models.is_empty());
+	for model in models.values() {
+		for constraint in &model.constraints {
+			let Some(fk) = &constraint.foreign_key_info else {
+				continue;
+			};
+			let name = &constraint.name;
+			let key = keys
+				.iter()
+				.find(|key| key.table == model.table_name && key.name == *name)
+				.unwrap_or_else(|| panic!("missing PostgreSQL key {}.{name}", model.table_name));
+			assert_eq!(constraint.fields, key.columns, "{name}");
+			assert_eq!(fk.referenced_table, key.parent, "{name}");
+			assert_eq!(fk.referenced_columns, key.parent_columns, "{name}");
+			assert_eq!(fk.on_delete, key.on_delete, "{name}");
+			assert_eq!(fk.on_update, key.on_update, "{name}");
+		}
+	}
+
+	for key in keys {
+		let (Some(child), Some(parent)) = (models.get(&key.table), models.get(&key.parent)) else {
+			continue;
+		};
+		if let Some(field) = relation_field(key, child, parent) {
+			assert_eq!(
+				field
+					.foreign_key
+					.as_ref()
+					.and_then(|fk| fk.constraint_name.as_ref()),
+				Some(&key.name),
+				"declare {}.{} with #[rel]",
+				key.table,
+				field.name
+			);
+		}
+	}
+}
+
+/// Reinhardt stores one parent PK after any shared scalar columns.
+fn relation_field<'a>(
+	key: &ForeignKey,
+	child: &'a ModelState,
+	parent: &ModelState,
+) -> Option<&'a FieldState> {
+	let is_primary =
+		|field: &FieldState| field.params.get("primary_key").is_some_and(|v| v == "true");
+	let (column, shared) = key.columns.split_last()?;
+	let field = child.fields.get(column)?;
+	if column == "tenant" || is_primary(field) || field.generated.is_some() {
+		return None;
+	}
+	let mut primary = parent.fields.values().filter(|f| is_primary(f));
+	let pk = primary.next()?;
+	if primary.next().is_some() || key.parent_columns.split_last() != Some((&pk.name, shared)) {
+		return None;
+	}
+	// A shared column cannot itself be a relation, e.g. scratch_space_id
+	// qualifies each Task Layer's references to Space Base versions.
+	for name in shared {
+		if child.fields.get(name)?.foreign_key.is_some() {
+			return None;
+		}
+	}
+	let is_shared = child
+		.fields
+		.values()
+		.filter_map(|f| f.foreign_key.as_ref())
+		.any(|fk| fk.shared_columns.iter().any(|(local, _)| local == column));
+	(!is_shared).then_some(field)
 }
 
 #[rstest]
@@ -98,6 +203,7 @@ async fn tenant_owned_tables_reference_the_tenant_root_and_agree_with_their_pare
 	.unwrap();
 	let not_null = not_null.into_iter().collect::<BTreeMap<_, _>>();
 	let keys = foreign_keys(&pool).await;
+	check_model_relations(&keys);
 	// Assert: every Tenant-owned table names its Tenant, and the Tenant root
 	// record survives purge as a tombstone for it to reference.
 	let mut unrooted = Vec::new();

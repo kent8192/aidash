@@ -1,5 +1,6 @@
 //! Persistent Run-scoped Subnodes, membership, and Tenant limits.
 use chrono::{DateTime, Utc};
+use reinhardt::db::associations::ForeignKeyField;
 use reinhardt::{db::orm::Json, model};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -14,8 +15,14 @@ pub struct SubnodeRecord {
 	pub tenant: String,
 	#[field(field_type = "text")]
 	pub node: String,
-	#[field]
-	pub creator_run_id: Uuid,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "subnodes_creator_run_fkey",
+		db_index = false,
+		on_delete = Cascade
+	)]
+	pub creator_run: ForeignKeyField<crate::apps::execution::models::Run>,
 	#[field]
 	pub creator_task_id: Uuid,
 	#[field(field_type = "text")]
@@ -28,8 +35,13 @@ pub struct SubnodeRecord {
 	pub leader_agent_version: Option<String>,
 	#[field]
 	pub allowance: Json<Value>,
-	#[field]
-	pub thread_id: Uuid,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "subnodes_thread_fkey",
+		db_index = false
+	)]
+	pub thread: ForeignKeyField<crate::apps::workspaces::models::Thread>,
 	#[field(field_type = "text", null = true)]
 	pub title: Option<String>,
 	#[field(field_type = "text")]
@@ -114,8 +126,13 @@ pub struct SubnodeMemberRecord {
 	pub tenant: String,
 	#[field(primary_key = true, field_type = "text")]
 	pub agent_version: String,
-	#[field]
-	pub added_by_run_id: Uuid,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "subnode_members_added_by_fkey",
+		db_index = false
+	)]
+	pub added_by_run: ForeignKeyField<crate::apps::execution::models::Run>,
 	#[field]
 	pub added_at: DateTime<Utc>,
 }
@@ -229,39 +246,39 @@ impl SubnodeRecord {
 		{
 			return Err(Error::Invalid("new Subnode must be active".into()));
 		}
-		let row = Self {
-			id: value.id.0,
-			tenant: value.tenant.clone(),
-			node: value.node.clone(),
-			creator_run_id: value.creator_run_id,
-			creator_task_id: value.creator_task_id,
-			creator_agent_id: value.creator_agent.id.clone(),
-			creator_agent_version: value.creator_agent.version.clone(),
-			leader_agent_id: value.leader.as_ref().map(|agent| agent.id.clone()),
-			leader_agent_version: value.leader.as_ref().map(|agent| agent.version.clone()),
-			allowance: Json(serde_json::to_value(&value.allowance)?),
-			thread_id: value.thread_id,
-			title: value.title.clone(),
-			state: "active".into(),
-			created_at: value.created_at,
-			ended_at: None,
-			ended_reason: None,
-			creation_key: key.into(),
-			creation_fingerprint: fingerprint.into(),
-		};
+		let row = Self::build()
+			.id(value.id.0)
+			.tenant(value.tenant.clone())
+			.node(value.node.clone())
+			.creator_run(value.creator_run_id)
+			.creator_task_id(value.creator_task_id)
+			.creator_agent_id(value.creator_agent.id.clone())
+			.creator_agent_version(value.creator_agent.version.clone())
+			.leader_agent_id(value.leader.as_ref().map(|agent| agent.id.clone()))
+			.leader_agent_version(value.leader.as_ref().map(|agent| agent.version.clone()))
+			.allowance(Json(serde_json::to_value(&value.allowance)?))
+			.thread(value.thread_id)
+			.title(value.title.clone())
+			.state("active".to_owned())
+			.created_at(value.created_at)
+			.ended_at(None)
+			.ended_reason(None)
+			.creation_key(key.to_owned())
+			.creation_fingerprint(fingerprint.to_owned())
+			.finish();
 		Self::objects()
 			.insert_with_executor(tx, &row)
 			.await
 			.map_err(framework)?;
 		for member in &value.members {
-			let row = SubnodeMemberRecord {
-				subnode_id: value.id.0,
-				tenant: value.tenant.clone(),
-				agent_id: member.agent_id.clone(),
-				agent_version: member.agent_version.clone(),
-				added_by_run_id: member.added_by_run_id,
-				added_at: member.added_at,
-			};
+			let row = SubnodeMemberRecord::build()
+				.subnode_id(value.id.0)
+				.tenant(value.tenant.clone())
+				.agent_id(member.agent_id.clone())
+				.agent_version(member.agent_version.clone())
+				.added_by_run(member.added_by_run_id)
+				.added_at(member.added_at)
+				.finish();
 			SubnodeMemberRecord::objects()
 				.insert_with_executor(tx, &row)
 				.await

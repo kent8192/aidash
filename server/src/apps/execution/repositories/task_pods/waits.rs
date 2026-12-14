@@ -25,6 +25,8 @@ const NAMED_HOLDERS: usize = 10;
 pub(crate) enum WaitKind {
 	/// The Space's own budget is full.
 	Budget,
+	/// The Task is waiting for its own checkpoint before reusing the Pod.
+	Checkpoint,
 	/// The cluster could not provision the Task Layer's volume.
 	Cluster,
 	/// The scheduler reports the Pod Unschedulable.
@@ -37,39 +39,56 @@ pub(crate) enum WaitKind {
 	Backoff,
 	/// A Work Queue item waited out the deadline and goes back to its queue.
 	Returned,
+	/// Task Layer writes are held while node pressure clears or a ceiling is hit.
+	Storage,
 }
 
 impl WaitKind {
-	fn as_str(self) -> &'static str {
+	pub(super) const fn as_str(self) -> &'static str {
 		match self {
 			Self::Budget => "budget",
+			Self::Checkpoint => "checkpoint",
 			Self::Cluster => "cluster",
 			Self::Unschedulable => "unschedulable",
 			Self::ResizeDeferred => "resize_deferred",
 			Self::Evicted => "evicted",
 			Self::Backoff => "backoff",
 			Self::Returned => "returned",
+			Self::Storage => "storage",
 		}
 	}
 
 	fn parse(value: &str) -> Self {
 		match value {
 			"cluster" => Self::Cluster,
+			"checkpoint" => Self::Checkpoint,
 			"unschedulable" => Self::Unschedulable,
 			"resize_deferred" => Self::ResizeDeferred,
 			"evicted" => Self::Evicted,
 			"backoff" => Self::Backoff,
 			"returned" => Self::Returned,
+			"storage" => Self::Storage,
 			_ => Self::Budget,
 		}
 	}
 
 	/// A later placement attempt must not replace this reason: it already says
-	/// why the Task cannot be placed.
+	/// why the Task cannot be placed or write.
 	fn holds(self) -> bool {
-		!matches!(self, Self::Budget | Self::Cluster | Self::Backoff)
+		!matches!(
+			self,
+			Self::Budget | Self::Cluster | Self::Checkpoint | Self::Backoff
+		)
 	}
 }
+
+/// These rows keep retry state without requesting resource reclamation,
+/// Work Queue throttling or an unresolved capacity notice.
+pub(crate) const NON_PRESSURE_WAITS: [&str; 3] = [
+	WaitKind::Returned.as_str(),
+	WaitKind::Backoff.as_str(),
+	WaitKind::Checkpoint.as_str(),
+];
 
 /// A Task that is waiting for room for its Task Pod.
 pub(crate) struct CapacityWait {
@@ -140,8 +159,10 @@ async fn upsert(
 	Ok(())
 }
 
-async fn unsaved_layers(tx: &mut Transaction, space: Uuid) -> Result<HashSet<Uuid>> {
-	Ok(TaskLayer::objects()
+/// The layers a person may discard to free room: unsaved ones, and missing
+/// volumes whose preservation is blocked, with why (#1710).
+async fn unsaved_layers(tx: &mut Transaction, space: Uuid) -> Result<Discardable> {
+	let mut found: Discardable = TaskLayer::objects()
 		.filter(TaskLayer::field_scratch_space_id().eq(space))
 		.filter(TaskLayer::field_unsaved_at().is_not_null())
 		.filter(TaskLayer::field_discarded_at().is_null())
@@ -149,9 +170,24 @@ async fn unsaved_layers(tx: &mut Transaction, space: Uuid) -> Result<HashSet<Uui
 		.await
 		.map_err(DbError::from)?
 		.into_iter()
-		.map(|layer| layer.id)
-		.collect())
+		.map(|layer| (layer.id, None))
+		.collect();
+	found.extend(
+		TaskLayer::objects()
+			.filter(TaskLayer::field_scratch_space_id().eq(space))
+			.filter(TaskLayer::field_preservation_blocked().is_not_null())
+			.all_with_executor(&mut **tx)
+			.await
+			.map_err(DbError::from)?
+			.into_iter()
+			.filter(super::unsaved::stuck)
+			.map(|layer| (layer.id, layer.preservation_blocked)),
+	);
+	Ok(found)
 }
+
+/// Discardable layers; a blocked preservation carries its reason.
+type Discardable = HashMap<Uuid, Option<String>>;
 
 /// Say what keeps `task` from being placed, naming what holds the room, and
 /// record when it began to wait. The first wait sets `since`; later ones keep
@@ -196,6 +232,13 @@ pub(crate) async fn record_with_live(
 			since: existing.since,
 			reason: existing.reason.clone(),
 		});
+	}
+	if kind == WaitKind::Checkpoint {
+		let since = existing.map_or_else(Utc::now, |wait| wait.since);
+		let reason =
+			"The Task's Pod cannot be placed until its Task Layer checkpoint is saved.".to_owned();
+		upsert(tx, tenant, task, since, kind, &reason).await?;
+		return Ok(CapacityWait { since, reason });
 	}
 	let now = Utc::now();
 	let pods = TaskPod::objects()
@@ -243,6 +286,21 @@ pub(crate) async fn record_with_live(
 	Ok(CapacityWait { since, reason })
 }
 
+fn preserves_existing_on_report(existing: WaitKind, incoming: WaitKind) -> bool {
+	matches!(existing, WaitKind::Evicted | WaitKind::Returned)
+		|| (existing == WaitKind::Backoff && incoming == WaitKind::Backoff)
+		|| (existing == WaitKind::Storage
+			&& !matches!(incoming, WaitKind::Evicted | WaitKind::Returned))
+}
+
+fn kind_blocks_placement(kind: WaitKind, has_live_pod: bool) -> bool {
+	match kind {
+		WaitKind::Evicted | WaitKind::Returned => true,
+		WaitKind::Unschedulable | WaitKind::ResizeDeferred => has_live_pod,
+		_ => false,
+	}
+}
+
 /// Record a reason the node itself reported, or the placement backoff
 /// (#1503 decisions 9, 10 and 12). A later, weaker placement attempt keeps it.
 pub(crate) async fn record_reported(
@@ -254,14 +312,65 @@ pub(crate) async fn record_reported(
 ) -> Result<()> {
 	let now = Utc::now();
 	let existing = current(tx, task).await?;
-	if existing.as_ref().is_some_and(|wait| {
-		matches!(wait.kind, WaitKind::Evicted | WaitKind::Returned)
-			|| (wait.kind == WaitKind::Backoff && kind == WaitKind::Backoff)
-	}) {
+	if existing
+		.as_ref()
+		.is_some_and(|wait| preserves_existing_on_report(wait.kind, kind))
+	{
 		return Ok(());
 	}
 	let since = existing.map_or(now, |wait| wait.since);
 	upsert(tx, tenant, task, since, kind, reason).await
+}
+
+/// Record or refresh a Task Layer storage write hold wait for `task`.
+///
+/// Preserves the existing `WaitKind::Storage` wait's `since` timestamp so
+/// work queues and notices keep the full wait duration, and never overwrites
+/// `WaitKind::Returned`.
+pub(crate) async fn record_storage(
+	tx: &mut Transaction,
+	tenant: &str,
+	task: Uuid,
+	reason: &str,
+) -> Result<CapacityWait> {
+	let now = Utc::now();
+	let existing = current(tx, task).await?;
+	if let Some(returned) = existing
+		.as_ref()
+		.filter(|wait| wait.kind == WaitKind::Returned)
+	{
+		return Ok(CapacityWait {
+			since: returned.since,
+			reason: returned.reason.clone(),
+		});
+	}
+	let since = existing
+		.as_ref()
+		.filter(|wait| wait.kind == WaitKind::Storage)
+		.map_or(now, |wait| wait.since);
+	upsert(tx, tenant, task, since, WaitKind::Storage, reason).await?;
+	Ok(CapacityWait {
+		since,
+		reason: reason.to_owned(),
+	})
+}
+
+/// Clear a Task Layer storage write hold wait for `task` when writes resume.
+///
+/// Leaves non-storage waits untouched.
+pub(crate) async fn clear_storage(tx: &mut Transaction, task: Uuid) -> Result<()> {
+	clear_kinds(tx, task, [WaitKind::Storage]).await
+}
+
+/// Return the active Task Layer storage write hold wait for `task`, if any.
+pub(crate) async fn storage_wait(tx: &mut Transaction, task: Uuid) -> Result<Option<CapacityWait>> {
+	Ok(current(tx, task)
+		.await?
+		.filter(|wait| wait.kind == WaitKind::Storage)
+		.map(|wait| CapacityWait {
+			since: wait.since,
+			reason: wait.reason,
+		}))
 }
 
 /// The wait ends once the Task is placed.
@@ -295,7 +404,12 @@ pub(crate) async fn clear_placement_wait(tx: &mut Transaction, task: Uuid) -> Re
 	clear_kinds(
 		tx,
 		task,
-		[WaitKind::Budget, WaitKind::Cluster, WaitKind::Backoff],
+		[
+			WaitKind::Budget,
+			WaitKind::Cluster,
+			WaitKind::Checkpoint,
+			WaitKind::Backoff,
+		],
 	)
 	.await
 }
@@ -380,11 +494,7 @@ pub(super) async fn blocks_placement(
 ) -> Result<bool> {
 	Ok(current(tx, task)
 		.await?
-		.is_some_and(|wait| match wait.kind {
-			WaitKind::Evicted | WaitKind::Returned => true,
-			WaitKind::Unschedulable | WaitKind::ResizeDeferred => has_live_pod,
-			_ => false,
-		}))
+		.is_some_and(|wait| kind_blocks_placement(wait.kind, has_live_pod)))
 }
 
 /// What a Task holding room is doing, for the reason a waiting Task reads.
@@ -465,7 +575,7 @@ fn summarize_holders(
 	pods: &[TaskPod],
 	task: Uuid,
 	details: &HashMap<Uuid, Detail>,
-	unsaved: &HashSet<Uuid>,
+	unsaved: &Discardable,
 	live_blocked: &HashSet<Uuid>,
 ) -> (Vec<String>, &'static str) {
 	let mut holders = Vec::new();
@@ -481,7 +591,12 @@ fn summarize_holders(
 						let card = details.get(&id).map_or_else(String::new, |detail| {
 							format!(" (Card /collaboration?channel={})", detail.thread)
 						});
-						if pod.layer_id.is_some_and(|layer| unsaved.contains(&layer)) {
+						let discardable = pod.layer_id.and_then(|layer| unsaved.get(&layer));
+						if let Some(Some(why)) = discardable {
+							format!(
+								"Task {short_id}…{card}: {size} (preservation blocked: {why} — discarding frees {size})"
+							)
+						} else if discardable.is_some() {
 							format!(
 								"Task {short_id}…{card}: {size} (could not be saved — discarding frees {size})"
 							)
@@ -537,7 +652,7 @@ fn describe(
 	task: Uuid,
 	settings: &ExecutionPodSettings,
 	details: &HashMap<Uuid, Detail>,
-	unsaved: &HashSet<Uuid>,
+	unsaved: &Discardable,
 	now: DateTime<Utc>,
 ) -> String {
 	describe_with_live(pods, task, settings, details, unsaved, &HashSet::new(), now)
@@ -548,7 +663,7 @@ fn describe_with_live(
 	task: Uuid,
 	settings: &ExecutionPodSettings,
 	details: &HashMap<Uuid, Detail>,
-	unsaved: &HashSet<Uuid>,
+	unsaved: &Discardable,
 	live_blocked: &HashSet<Uuid>,
 	now: DateTime<Utc>,
 ) -> String {
@@ -594,7 +709,7 @@ fn describe_with_live(
 		));
 	}
 	if short.is_empty() {
-		return "The Task's Pod cannot be placed until its Task Layer checkpoint is saved.".into();
+		return "The Task is waiting for another placement attempt.".into();
 	}
 	format!(
 		"The Task's Pod does not fit in its Scratch Space: {}. Held by: {}.{hint}",
@@ -641,12 +756,14 @@ mod tests {
 
 	#[test]
 	fn the_reason_says_what_each_holder_is_doing_and_which_layers_were_not_saved() {
-		let (paused, lost) = (Uuid::new_v4(), Uuid::new_v4());
+		let (paused, lost, stuck) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
 		let card = Uuid::new_v4();
-		let (paused_layer, lost_layer) = (Uuid::new_v4(), Uuid::new_v4());
+		let (paused_layer, lost_layer, stuck_layer) =
+			(Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
 		let pods = [
 			pod(paused, paused_layer, "stopped"),
 			pod(lost, lost_layer, "lost"),
+			pod(stuck, stuck_layer, "stopped"),
 		];
 		let since = DateTime::parse_from_rfc3339("2026-12-08T08:21:00Z")
 			.unwrap()
@@ -682,7 +799,13 @@ mod tests {
 			Uuid::new_v4(),
 			&settings,
 			&details,
-			&HashSet::from([lost_layer]),
+			&HashMap::from([
+				(lost_layer, None),
+				(
+					stuck_layer,
+					Some("A prior Runner archive location is unconfirmed".to_owned()),
+				),
+			]),
 			Utc::now(),
 		);
 		assert!(
@@ -696,6 +819,13 @@ mod tests {
 			reason.contains(&format!(
 				"Task {}…: 20.0 GiB (could not be saved — discarding frees 20.0 GiB)",
 				&lost.to_string()[..8]
+			)),
+			"{reason}"
+		);
+		assert!(
+			reason.contains(&format!(
+				"Task {}…: 20.0 GiB (preservation blocked: A prior Runner archive location is unconfirmed — discarding frees 20.0 GiB)",
+				&stuck.to_string()[..8]
 			)),
 			"{reason}"
 		);
@@ -754,7 +884,7 @@ mod tests {
 			waiter,
 			&settings,
 			&details,
-			&HashSet::new(),
+			&HashMap::new(),
 			&HashSet::from([blocker]),
 			now,
 		);
@@ -771,7 +901,7 @@ mod tests {
 			waiter,
 			&settings,
 			&HashMap::new(),
-			&HashSet::new(),
+			&HashMap::new(),
 			&HashSet::new(),
 			now,
 		);
@@ -779,5 +909,28 @@ mod tests {
 			retiring.contains("waiting for its lost Pod to retire"),
 			"{retiring}"
 		);
+	}
+
+	#[test]
+	fn storage_wait_kind_holds_but_does_not_block_placement() {
+		assert_eq!(
+			WaitKind::parse(WaitKind::Storage.as_str()),
+			WaitKind::Storage
+		);
+		assert!(WaitKind::Storage.holds());
+		assert!(!kind_blocks_placement(WaitKind::Storage, false));
+		assert!(!kind_blocks_placement(WaitKind::Storage, true));
+		assert!(preserves_existing_on_report(
+			WaitKind::Storage,
+			WaitKind::Unschedulable
+		));
+		assert!(preserves_existing_on_report(
+			WaitKind::Storage,
+			WaitKind::Backoff
+		));
+		assert!(!preserves_existing_on_report(
+			WaitKind::Storage,
+			WaitKind::Evicted
+		));
 	}
 }

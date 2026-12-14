@@ -292,7 +292,7 @@ impl Saved {
 
 	/// Commit the item transition and its access-filtered Replay projection on
 	/// the same transaction and sequence as the participating Task changes.
-	pub(super) async fn persist_in(
+	pub(crate) async fn persist_in(
 		&mut self,
 		tx: &mut dyn TransactionExecutor,
 		card: Uuid,
@@ -492,32 +492,20 @@ pub(crate) async fn record_spend(
 		use crate::apps::execution::models::RunInput;
 		let id = state.runtime.conductor.ok_or(Error::Forbidden)?;
 		let conductor = RunInput::locked_run(tx, id).await?;
-		let source = if conductor.is_local(store.deployment.as_str()) {
-			conductor.thread_id
-		} else {
-			native::query_scalar(
-				&Query::select()
-					.column("id")
-					.from("threads")
-					.and_where(Expr::col("incoming_admission").eq(Expr::value(id)))
-					.and_where(Expr::col("deleted_at").is_null())
-					.to_string(PostgresQueryBuilder),
-			)
-			.scalar_one(&mut *tx)
-			.await?
-		};
 		let key = format!("team-notice:send-hold:{thread}:{}:{index}", event.sequence);
 		let cause = state.cause_at(event.sequence);
 		let content = notice.messages.join("\n\n");
 		if crate::apps::execution::services::input_ledger::closing(&conductor) {
 			// A late provider report still contributes spend. The notice remains
 			// on the Thread if the original Conductor Run has already ended.
+			let source =
+				work_queues::notice_thread(tx, store.deployment.as_str(), &conductor).await?;
 			crate::apps::workspaces::models::Message::append_caused(
 				&mut *tx, source, "system", &content, &key, None, cause,
 			)
 			.await?;
 		} else {
-			work_queues::deliver_notice_in(store, tx, source, id, &content, key, cause).await?;
+			work_queues::deliver_notice_in(store, tx, id, &content, key, cause).await?;
 		}
 	}
 	Ok(())

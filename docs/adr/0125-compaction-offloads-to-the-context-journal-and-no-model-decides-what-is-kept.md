@@ -45,3 +45,60 @@ Native step states and evidence lie outside Model Turns, so the Summary Stage ne
 Models with a context window of at least 400,000 tokens use a Compaction Threshold of 400,000 for ordinary Run inference. The Request Estimate includes reserved output and media. Required request content can raise the threshold within the provider window, and a provider overflow can lower the available window.
 
 The arrival allowance for tool results still derives from the provider window. This lets the model see a newly fetched result in full when it fits after older material is offloaded. If the request remains oversized after that pass, the harness can offload results from the newest Model Turn, largest first, until the request fits. Its calls and the references to their results stay in the projection.
+
+## Amendment (2026-12-13, #1634)
+
+A long Run exhausted its eight attempts after six adopted summaries, one failure before dispatch and one failure after dispatch. A lifetime ceiling stopped the Run even though ordinary inference kept advancing. The default Summary Allowance guards against repeated calls while trying to reach the next ordinary inference (ADRs 0143 and 0146). Money Budgets still apply to every call.
+
+The Run starts with eight calls and gets a fresh eight only when it records an Accepted Response for an ordinary Run step. Adopting a summary, resuming the Run or replacing a worker leaves the count unchanged. Multiple summaries needed to fit the same request share that allowance.
+
+Reserve a place before dispatch so concurrent retries cannot spend it twice. Each durable provider dispatch consumes one place, including a failed call or a retry. Count historical attempts whose dispatch status is unknown. Release a reservation only once the attempt has closed with proof that it never reached dispatch. Keep every attempt and Usage Record. A released reservation grants no authority to retry a denied read.
+
+An explicit `summary.call_budget` keeps its original meaning. Every attempt, including a failure before dispatch, counts against a single limit for the Run's lifetime. Apply the renewable rule only when the pinned policy establishes that the default was used. Treat ambiguous stored policies as explicit, even when the value is eight.
+
+Apply the same accounting to existing Runs with a confirmed default. Reconstruct consumption since the last accepted ordinary inference from durable records, including all attempts since admission if none has been accepted. Preserve the original journal, provider accounting, model binding, approvals and source checks.
+
+An upgrade leaves paused Runs paused. If recalculation restores an allowance, show that Resume is available and wait for the person to act. A previous `summary_unavailable` pause can also reflect missing approval or provider failure. Recheck the cause and current authority on Resume.
+
+When a required summary would exceed the allowance, pause with `summary_allowance_exhausted`. Report the scope, usage and limit, how much the last summary saved, and how much more space the request needs. Distinguish this pause from a missing approval, a denied source or a provider failure.
+
+After default exhaustion, only the person authorized to resume the individual Run can request Manual Recompaction. Apply the same checks for local and remote Runs as for their respective Resume actions. Audit the action and bind it to that Run and pause so concurrent clicks and retransmissions authorize at most one dispatch. Agents, bulk actions and ordinary or automatic Resume grant no extra calls. An explicit lifetime limit cannot be extended.
+
+One authorization covers one provider dispatch, even if the output is truncated. On truncation, pause again and use a smaller range of whole Model Turns for the next separately authorized attempt when possible. Every call remains subject to authority, disclosure and spending checks. Continue the same Run if the request fits, and renew the default allowance only after ordinary inference succeeds.
+
+## Amendment (2026-12-13, #1661)
+
+A Run with one Model Turn after its Execution Summary had no older turn left to summarize. Later, even replacing its latest tool result could not make the request fit. The previews for prior states and evidence had accumulated outside the turns that summaries absorb.
+
+Historical step states and evidence outside the protected tail become eligible for grouping once they have reached an accepted ordinary inference. No Execution Summary is required. Its coverage describes Model Turns and cannot establish delivery of the state or evidence between them.
+
+Bound the space that those entries occupy in the Context Projection, including the references themselves. Keep the usual previews of up to 300 characters until compaction is necessary. Use the existing `offload_target`, by default 70% of the fitting window, as the target for the complete request. Shorten or omit the oldest previews first, then group references into Context Journal ranges if individual markers still take too much space. Keep the originals discoverable through Journal Query. Grouping affects only the model's view and never expands the scope of Built-in Memory extraction.
+
+Preserve the latest state, inputs awaiting their first inference and protected read-backs. Keep each evidence identity, delivery status and read dependency independently of what the model sees. A range in the projection grants no read access and establishes no evidence of delivery.
+
+If reducing older material still leaves the request too large, offload eligible results from the latest Model Turn, largest first, only until the request fits. This applies even when the result intake and fitting windows are equal. Keep the turn, its calls and their matching result references. The grouped intake rule remains unchanged. Preserve Journal originals and Reply Room, and pause with `context_unreducible` if mandatory content still cannot fit after all eligible reductions.
+
+### Model registration
+
+For a ChatGPT Plan Connection, offer the provider's default context window (initial selection), its reported maximum and a custom token count. Reject a window above a known provider maximum. When the provider omits the maximum, show that it is unknown, omit the maximum preset and keep manual entry available. The provider must still report its maximum output tokens for registration (ADR 0169).
+
+ChatGPT, OpenRouter and Keyless model registration all offer the same independent choice of Compaction Threshold for ordinary inference. Pin the choice to the model version. Existing Runs keep their window and compaction settings.
+
+| Setting             | Compaction Threshold                                                     |
+| ------------------- | ------------------------------------------------------------------------ |
+| Automatic (default) | The smaller of 400,000 tokens and the Registered Context Window          |
+| Maximum             | The entire Registered Context Window                                     |
+| Custom              | A positive token count up to and including the Registered Context Window |
+
+For every model, **Compaction Threshold ≤ Registered Context Window**. Validate the selected window and threshold together in the form and in the Registry, including after installation overrides. Recompute Automatic and Maximum from the selected window. Reject a custom threshold that exceeds it, even when the provider offers a larger window. For example, choosing a window of 272,000 permits a threshold of 272,000 and rejects 272,001.
+
+The Request Estimate already includes Reply Room, so a request exactly at the threshold still fits. Required inputs can raise the effective threshold only within the available window. Media and provider overflow still reduce available space as in the #1318 amendment.
+
+For example, assume a provider maximum output of 128,000 tokens, no media or overflow, and no adjustment for required inputs or deferred reads. The estimated input includes instructions, tools and history. Reply Room is computed from the available window before applying the threshold.
+
+| Registered Context Window | Setting              | Threshold | Reply Room | Largest estimated input before compaction |
+| ------------------------: | -------------------- | --------: | ---------: | ----------------------------------------: |
+|                   272,000 | Automatic or Maximum |   272,000 |     68,000 |                                   204,000 |
+|                   400,000 | Automatic or Maximum |   400,000 |    100,000 |                                   300,000 |
+|                   872,000 | Automatic            |   400,000 |    128,000 |                                   272,000 |
+|                   872,000 | Maximum              |   872,000 |    128,000 |                                   744,000 |

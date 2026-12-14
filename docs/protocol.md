@@ -52,7 +52,7 @@ The queue does not detect cross-Node wait cycles. The Home can cancel a waiting 
 
 ### Node events
 
-`POST /federation/v0.1/scoped/duty-events` with `{"trigger_id":"<uuid>","payload":<JSON>}` delivers an event to a `node_event` Duty Trigger of a Duty on the receiving Node (#1013, ADR 0142). The sending Node and subject come from the Federation token, never the body. A sender of the receiving Node's Tenant names its subject, whom the Tenant's policy must allow `node.use` on the receiving Node; a sender of another Tenant needs this Tenant's Node Registration, and, when it names a subject, that subject's Peer Mapping. A sibling Node that names no subject is refused with 403. Per Duty, a trigger that names the sending Node (`from_node`) takes its events. An open trigger takes only a same-Tenant sender whose subject may read the Duty (its Requester or successor, `thread.read` on its Thread, or `duty.administer`), and never another Tenant's Node. An unknown trigger, a trigger of another kind or Node, one that names another sender, and an open trigger the sender may not use answer 404 alike. The payload is at most 256 KiB of JSON and is recorded as `{"from_node": <sender>, "data": <payload>}`. The answer is the event's receipt, `{"event_id","outcome"}`, as for a webhook. The event is input, never a requester: the Duty starts or wakes its Task as its own Requester, and the sender's identity never reaches that Task's authority.
+`POST /federation/v0.1/scoped/duty-events` with `{"trigger_id":"<uuid>","payload":<JSON>}` (and, from a sender of the same Tenant, an optional `"cause":{"cause_task_id","cause_duty_id","chain_depth"}` for the Duty loop guard of #1656, ignored from another Tenant) delivers an event to a `node_event` Duty Trigger of a Duty on the receiving Node (#1013, ADR 0142). The sending Node and subject come from the Federation token, never the body. A sender of the receiving Node's Tenant names its subject, whom the Tenant's policy must allow `node.use` on the receiving Node; a sender of another Tenant needs this Tenant's Node Registration, and, when it names a subject, that subject's Peer Mapping. A sibling Node that names no subject is refused with 403. Per Duty, a trigger that names the sending Node (`from_node`) takes its events. An open trigger takes only a same-Tenant sender whose subject may read the Duty (its Requester or successor, `thread.read` on its Thread, or `duty.administer`), and never another Tenant's Node. An unknown trigger, a trigger of another kind or Node, one that names another sender, and an open trigger the sender may not use answer 404 alike. The payload is at most 256 KiB of JSON and is recorded as `{"from_node": <sender>, "data": <payload>}`. The answer is the event's receipt, `{"event_id","outcome"}`, as for a webhook. The event is input, never a requester: the Duty starts or wakes its Task as its own Requester, and the sender's identity never reaches that Task's authority.
 
 The builtin `duty_notify` (`core.duties@1`) sends one such event from a local Run's Node: to a Node of its own Tenant as the person at the root of the Run's chain, and to a Node of another Tenant as the Node itself. It is a Tool call approval of that person; a Run that arrived through Federation or whose chain starts at no person sends none. The receiver does not deduplicate events.
 
@@ -341,15 +341,53 @@ the defaults for the Native pipeline.
 | `reread_summary_threshold` | 3       | 2–100    | Repeated reads that request a Summary Stage and notify the Agent |
 | `overflow_retries`         | 2       | 0–4      | Retries after a proven provider Context Overflow                 |
 | `overflow_shrink`          | 0.75    | 0.5–0.9  | Factor applied to the effective window per retry                 |
-| `summary.call_budget`      | 8       | 1–64     | Summary calls per Run, including failed attempts                 |
+| `summary.call_budget`      | omitted | 1–64     | When set, count every attempt against a lifetime limit           |
+
+By default, a Run can dispatch eight summaries before its next accepted
+ordinary response. Each provider dispatch consumes one call, even on failure
+or truncation. A closed attempt with proof of no dispatch releases its
+reservation. Historical attempts with unknown dispatch status count. Only
+an accepted ordinary response renews the allowance. Summary adoption, lease
+replacement and Resume leave it unchanged. An explicit limit, including
+eight, counts even attempts that did not reach the provider.
+
+A required summary that exceeds the limit pauses the Run with
+`summary_allowance_exhausted`. Its `summary_exhaustion` gives the
+`pause_id`, `scope` (`until_accepted` or `run`), `used`, `limit`,
+`last_reduction_tokens` (null when unavailable) and `needed_tokens`.
+For a default allowance, a person authorized to resume that Run can send
+`{"action":"resume","manual_recompaction":"<pause_id>"}` to
+`POST /api/executions/{id}/control`. The corresponding remote control
+action is `{"action":{"recompact":{"pause_id":"<pause_id>"}}}`.
+The server rechecks Resume authority, records `execution.manual_recompaction`
+and permits one additional dispatch for that pause. A stale or duplicate
+pause ID confers no new authority. A truncated manual call pauses again
+and the next authorization uses a smaller whole-turn prefix when possible.
+A legacy `summary_unavailable` pause remains paused until Resume rechecks
+the current allowance and authority.
+
+The model's optional `compaction_threshold` applies to ordinary inference.
+Omit it to use the smaller of 400,000 tokens and `context_window`. Set it to
+`"maximum"` for the full window or supply an integer in
+`1..=context_window`. Registration and installation overrides validate the
+pair. The request estimate includes Reply Room and fits at equality. A
+smaller threshold leaves the model binding and result intake window intact.
 
 Large tool results are journaled before their projection becomes a short
-Offloaded Result marker. The marker retains the first 300 characters of the
-result as data, identifies its Journal sequence, and points to Journal Query
-or its fallback; the original call remains paired with it.
-If the request still does not fit, older results are offloaded in a batch. The
-latest Native Model Turn stays intact, and the protected tail is bounded by
-size as well as count. The Context Journal remains the source of the original.
+Offloaded Result marker. The marker initially retains up to 300 characters
+and points to the original Journal sequence. If the request still exceeds
+the fitting window, the worker offloads older results in a batch. It shortens
+and then omits the oldest previews of previously delivered step states and
+evidence outside the protected tail. If individual markers still cost too
+much, the projection groups them into Journal ranges. Each evidence identity,
+read dependency and delivery status remains independent. Journal ranges in
+the projection confer no authority and do not expand memory extraction.
+
+If the request still exceeds the window, the worker replaces eligible results
+in the latest Model Turn with markers, largest first, stopping as soon as
+the request fits. This also applies when intake and fitting windows are equal.
+The latest state, pending inputs, protected read-backs, calls and corresponding
+result references remain available.
 
 If offloading is insufficient, the Summary Stage uses the Agent's own pinned
 model and ordinary inference authority and allowance. Code copies the goal from

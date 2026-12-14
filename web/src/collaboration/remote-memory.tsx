@@ -14,6 +14,7 @@ import { Alert, Facts, Hint, formClass } from "../components/patterns";
 import { Field, useI18n } from "../ui";
 import type { RunManagement } from "../generated/models";
 import { collaborationCopy } from "./copy";
+import { ContextRecoveryDiagnostics } from "./context-recovery";
 import { DeclineCall } from "./decline-call";
 import { offeredDecline } from "./decline-call-model";
 import type { Submit } from "../forms";
@@ -96,6 +97,9 @@ export function RemoteRunManagement({
           {semanticReasons[state.semantic_reason][ja ? 1 : 0]}
         </Hint>
       )}
+      {state.may_control && !terminal && (
+        <ContextRecoveryDiagnostics state={state} control={state.control} />
+      )}
       {state.may_control && state.memory_cleanup && (
         <CleanupMessage state={state.memory_cleanup.state} />
       )}
@@ -140,6 +144,8 @@ export function RemoteRunManagement({
         resumeElsewhere &&
         state.control === "PAUSED" &&
         !terminal &&
+        state.summary_exhaustion?.scope !== "run" &&
+        state.context_reason !== "context_unreducible" &&
         (!state.semantic_recovery ||
           state.semantic_recovery.actions.includes(
             "retry_unchanged_binding",

@@ -103,7 +103,7 @@ async fn demo_inputs_are_validated_before_writes_and_people_load_additively(
 			let records = DemoReservation::objects().all().all_with_db(tx).await?;
 			Ok(records
 				.into_iter()
-				.map(|row| (row.email, (row.tenant, row.subject, row.spent_by)))
+				.map(|row| (row.email, (row.tenant, row.subject, row.spent_by_id)))
 				.collect::<BTreeMap<_, _>>())
 		})
 		.await

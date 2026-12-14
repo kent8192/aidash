@@ -75,7 +75,27 @@ fn build(
 		.as_array()
 		.ok_or_else(|| Error::Invalid("model request has no messages".into()))?;
 	let mut input = Vec::new();
+	// An in-history Run sends its head tools as the first `additional_tools`
+	// item, so the top-level `tools` stays empty and the Request Head never
+	// changes (ADR 0188). The adapter puts the instructions item before it.
+	if request.in_history_exposure && !request.tools.is_empty() {
+		input.push(additional_tools(&request.tools, namespaced));
+	}
 	for message in messages.iter().skip(1) {
+		if request.in_history_exposure
+			&& let Some(entry) = exposure_entry(message)?
+		{
+			if !entry.tools.is_empty() {
+				input.push(additional_tools(&entry.tools, namespaced));
+			}
+			let notices = entry.notice_text();
+			if !notices.is_empty() {
+				input.push(
+					json!({"role":"developer","content":[{"type":"input_text","text":notices}]}),
+				);
+			}
+			continue;
+		}
 		if replay_activity {
 			for item in message["_provider_activity"]
 				.as_array()
@@ -134,47 +154,84 @@ fn build(
 		}
 	}
 	let mut body = json!({"instructions":request.instructions,"input":input});
-	if !request.tools.is_empty() {
-		let tools = request.tools.iter().map(|tool| {
-			let mut definition = json!({"type":"function","name":tool.name,"description":tool.description,"parameters":tool.parameters});
-			let optional = match tool.name.as_str() {
-				"goal_propose" if tool.parameters["properties"].get("playbooks").is_some() => "playbooks",
-				"goal_propose" => "saved_topology",
-				"task_plan_apply" | "topology_apply"
-					if tool.parameters["properties"].get("departure_reasons").is_some() => "departure_reasons",
-				"work_handoff" => "question",
-				_ => return definition,
-			};
-			if namespaced {
-				let nullable = tool.parameters["properties"][optional]["anyOf"]
-					.as_array()
-					.is_some_and(|alternatives| alternatives.iter().any(|schema| schema["type"] == "null"));
-				if nullable && let Some(required) = definition["parameters"]["required"].as_array_mut() {
-					required.push(json!(optional));
-					definition["strict"] = json!(true);
-				} else {
-					// The deployed 1.0.0 schemas did not accept explicit null.
-					definition["strict"] = json!(false);
-				}
-			}
-			definition
-		}).collect::<Vec<_>>();
-		body["tools"] = if namespaced {
-			json!([{
-				"type":"namespace",
-				"name":TOOL_NAMESPACE,
-				"description":"Tools of this Aidash agent.",
-				"tools":tools,
-			}])
-		} else {
-			json!(tools)
-		};
+	if !request.tools.is_empty() && !request.in_history_exposure {
+		body["tools"] = tool_list(&request.tools, namespaced);
+	}
+	if request.tool_choice_none && (!request.tools.is_empty()) {
+		body["tool_choice"] = json!("none");
 	}
 	crate::tool::provider_tools::append(&mut body, &request.provider_tools);
 	if let Some(format) = &request.response_format {
 		body["text"] = json!({"format":text_format(format)?});
 	}
 	Ok(body)
+}
+
+/// Function tools in the Responses shape, in the Aidash namespace for the
+/// plan route and flat for OpenRouter.
+fn tool_list(specs: &[super::ToolSpec], namespaced: bool) -> Value {
+	let tools = specs.iter().map(|tool| {
+		let mut definition = json!({"type":"function","name":tool.name,"description":tool.description,"parameters":tool.parameters});
+		// A migration can omit untouched mappings and choose between
+		// explicit sources and a selector. Requiring every schema field
+		// would make an ordinary replacement impossible.
+		if namespaced
+			&& matches!(tool.name.as_str(), "topology_apply" | "topology_check")
+			&& tool.parameters["properties"].get("migration").is_some()
+		{
+			definition["strict"] = json!(false);
+			return definition;
+		}
+		let optional = match tool.name.as_str() {
+			"goal_propose" if tool.parameters["properties"].get("playbooks").is_some() => "playbooks",
+			"goal_propose" => "saved_topology",
+			"task_plan_apply" | "topology_apply"
+				if tool.parameters["properties"].get("departure_reasons").is_some() => "departure_reasons",
+			"work_handoff" => "question",
+			_ => return definition,
+		};
+		if namespaced {
+			let nullable = tool.parameters["properties"][optional]["anyOf"]
+				.as_array()
+				.is_some_and(|alternatives| alternatives.iter().any(|schema| schema["type"] == "null"));
+			if nullable && let Some(required) = definition["parameters"]["required"].as_array_mut() {
+				required.push(json!(optional));
+				definition["strict"] = json!(true);
+			} else {
+				// The deployed 1.0.0 schemas did not accept explicit null.
+				definition["strict"] = json!(false);
+			}
+		}
+		definition
+	}).collect::<Vec<_>>();
+	if namespaced {
+		json!([{
+			"type":"namespace",
+			"name":TOOL_NAMESPACE,
+			"description":"Tools of this Aidash agent.",
+			"tools":tools,
+		}])
+	} else {
+		json!(tools)
+	}
+}
+
+/// An `additional_tools` input item, the shape pi-ai's
+/// `openai-codex-responses` sends. A later item adds or redefines tools and
+/// removes none.
+fn additional_tools(specs: &[super::ToolSpec], namespaced: bool) -> Value {
+	json!({"type":"additional_tools","tools":tool_list(specs, namespaced)})
+}
+
+/// The Exposure Entry a rendered chat message carries, if it is one.
+fn exposure_entry(message: &Value) -> Result<Option<crate::exposure::ExposureEntry>> {
+	message
+		.get(crate::projection::native::EXPOSURE_KEY)
+		.map(|entry| {
+			serde_json::from_value(entry.clone())
+				.map_err(|error| Error::Invalid(format!("invalid Exposure Entry: {error}")))
+		})
+		.transpose()
 }
 
 fn content(value: &Value) -> Result<Vec<Value>> {
@@ -231,6 +288,8 @@ mod tests {
 				parameters: json!({"type":"object"}),
 			}],
 			context: crate::provider::ModelContext::Native(NativeContext {
+				revision: Default::default(),
+				run_message_summary: None,
 				standalone: false,
 				attachments: vec![],
 				history: vec![NativeMessage::Assistant {

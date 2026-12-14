@@ -14,7 +14,19 @@ import {
   useRemoteTaskModel,
   taskModelError,
 } from "./task-model-fields";
-import { needsTaskModel, modelDefinitionConfig } from "./task-model";
+import {
+  needsTaskModel,
+  modelDefinitionConfig,
+  parsePositiveInt,
+  contextWindowValidation,
+  compactionThresholdValidation,
+  type CompactionThresholdMode,
+  type CompactionThreshold,
+} from "./task-model";
+import {
+  CompactionThresholdField,
+  formatThresholdError,
+} from "./compaction-threshold-field";
 import { useTaskPickerPages } from "./task-picker-pages";
 import { contextSourceConfiguration } from "./context-source-model";
 import { selfHostedPlanConnections } from "@slots/plan-connections";
@@ -53,7 +65,7 @@ import { AgentDocuments, type DocumentInput } from "./agent-documents";
 import { AgentPluginImport } from "./agent-plugin-import";
 import { agentPlugins } from "./agent-plugins";
 import type { ReferenceDocument } from "./generated/models";
-import { useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { EntityConfiguration } from "./entity-configuration";
 import { useNodes } from "./nodes";
@@ -543,6 +555,28 @@ export function EntityForm({
   const [embeddingImage, setEmbeddingImage] = useState(true);
   const [modelName, setModelName] = useState("");
   const [customModelName, setCustomModelName] = useState<string | null>(null);
+  const [openRouterWindow, setOpenRouterWindow] = useState<number | null>(null);
+  const [planWindow, setPlanWindow] = useState<number | null>(null);
+  const [keylessWindowRaw, setKeylessWindowRaw] = useState("128000");
+  const [keylessWindowAttempted, setKeylessWindowAttempted] = useState(false);
+  const keylessWindowRef = useRef<HTMLInputElement>(null);
+  const keylessWindow = parsePositiveInt(keylessWindowRaw);
+  const keylessWindowError =
+    keylessWindow === null ? t("modelContextWindowInvalid") : null;
+  const showKeylessWindowError =
+    keylessWindowError !== null &&
+    (keylessWindowRaw.trim() !== "" || keylessWindowAttempted);
+  const isPlanModelSource =
+    selfHostedPlanConnections &&
+    modelSource === "chatgpt" &&
+    data.access.kind === "subject";
+  const isKeylessModelSource =
+    modelSource !== "openrouter" && !isPlanModelSource;
+  useEffect(() => {
+    if (kind === "model" && isKeylessModelSource) {
+      keylessWindowRef.current?.setCustomValidity(keylessWindowError ?? "");
+    }
+  }, [kind, isKeylessModelSource, keylessWindowError]);
   const [defaultName] = useState(() => {
     const adjectives = [
       "calm",
@@ -585,41 +619,89 @@ export function EntityForm({
         const s = (k: string) => String(d.get(k) ?? "");
         let config: Record<string, unknown>;
         try {
-          if (kind === "model" && !s("model_id"))
-            throw new Error(t("modelChoose"));
-          config =
-            kind === "agent"
-              ? {
-                  model: s("model") ? ref(s("model")) : null,
-                  instructions: s("instructions"),
-                  ...(s("reference_embedding")
-                    ? { reference_embedding: ref(s("reference_embedding")) }
-                    : {}),
-                  // Omitted lets registration turn caching on where it works.
-                  ...(s("prompt_cache")
-                    ? { prompt_cache: s("prompt_cache") }
-                    : {}),
-                  ...core,
-                  ...pluginConfig,
-                }
-              : kind === "model"
-                ? modelDefinitionConfig(
-                    modelSource,
-                    {
-                      model_id: s("model_id"),
-                      endpoint: s("endpoint"),
-                      reasoning_effort: s("reasoning_effort") || null,
-                      context_window: Number(s("context_window")),
-                      provider_max_output_tokens: Number(
-                        s("provider_max_output_tokens"),
-                      ),
-                      modalities: JSON.parse(s("modalities")),
-                      media_routes: JSON.parse(s("media_routes") || "[]"),
-                      cost: JSON.parse(s("cost")),
-                    },
-                    s("wire_api"),
-                    s("cache_mode"),
-                  )
+          if (kind === "model") {
+            if (!s("model_id")) throw new Error(t("modelChoose"));
+            const maxWindow =
+              modelSource === "chatgpt" && s("max_context_window")
+                ? parsePositiveInt(s("max_context_window"))
+                : null;
+            const windowCheck = contextWindowValidation(
+              s("context_window"),
+              maxWindow,
+            );
+            if (windowCheck.error === "invalid" || windowCheck.value === null) {
+              throw new Error(t("modelContextWindowInvalid"));
+            }
+            if (windowCheck.error === "exceeds_max" && maxWindow !== null) {
+              throw new Error(
+                t("modelContextWindowExceedsMax").replace(
+                  "{max}",
+                  maxWindow.toLocaleString(locale),
+                ),
+              );
+            }
+            const modeRaw = s("compaction_threshold_mode");
+            const thresholdMode: CompactionThresholdMode =
+              modeRaw === "maximum" || modeRaw === "custom" ? modeRaw : "auto";
+            const thresholdCheck = compactionThresholdValidation(
+              thresholdMode,
+              s("compaction_threshold_custom"),
+              windowCheck.value,
+            );
+            const thresholdError = formatThresholdError(
+              thresholdCheck.error,
+              windowCheck.value,
+              t,
+              locale,
+            );
+            if (thresholdError) throw new Error(thresholdError);
+            const modelConfigInput: {
+              model_id: string;
+              endpoint: string;
+              reasoning_effort: string | null;
+              context_window: number;
+              compaction_threshold?: CompactionThreshold;
+              provider_max_output_tokens: number;
+              modalities: unknown;
+              media_routes: unknown;
+              cost: unknown;
+            } = {
+              model_id: s("model_id"),
+              endpoint: s("endpoint"),
+              reasoning_effort: s("reasoning_effort") || null,
+              context_window: windowCheck.value,
+              ...(thresholdCheck.value !== undefined
+                ? { compaction_threshold: thresholdCheck.value }
+                : {}),
+              provider_max_output_tokens: Number(
+                s("provider_max_output_tokens"),
+              ),
+              modalities: JSON.parse(s("modalities")),
+              media_routes: JSON.parse(s("media_routes") || "[]"),
+              cost: JSON.parse(s("cost")),
+            };
+            config = modelDefinitionConfig(
+              modelSource,
+              modelConfigInput,
+              s("wire_api"),
+              s("cache_mode"),
+            );
+          } else {
+            config =
+              kind === "agent"
+                ? {
+                    model: s("model") ? ref(s("model")) : null,
+                    instructions: s("instructions"),
+                    ...(s("reference_embedding")
+                      ? { reference_embedding: ref(s("reference_embedding")) }
+                      : {}),
+                    // Omitted lets registration turn caching on where it works.
+                    ...(s("prompt_cache")
+                      ? { prompt_cache: s("prompt_cache") }
+                      : {}),
+                    ...core,
+                    ...pluginConfig,
+                  }
                 : kind === "embedding"
                   ? {
                       provider: s("embedding_provider"),
@@ -637,6 +719,7 @@ export function EntityForm({
                         : ["text"],
                     }
                   : JSON.parse(s("config"));
+          }
           const declaration =
             kind === "source" ? contextSourceConfiguration(d) : undefined;
           if (declaration) config.context_source = declaration;
@@ -723,6 +806,10 @@ export function EntityForm({
               setKind(e.target.value);
               setModelName("");
               setCustomModelName(null);
+              setOpenRouterWindow(null);
+              setPlanWindow(null);
+              setKeylessWindowRaw("128000");
+              setKeylessWindowAttempted(false);
             }}
           >
             {[
@@ -888,6 +975,10 @@ export function EntityForm({
                   setModelSource(event.target.value);
                   setModelName("");
                   setCustomModelName(null);
+                  setOpenRouterWindow(null);
+                  setPlanWindow(null);
+                  setKeylessWindowRaw("128000");
+                  setKeylessWindowAttempted(false);
                 }}
               >
                 <option value="openrouter">
@@ -908,6 +999,7 @@ export function EntityForm({
               {modelSource === "openrouter" ? (
                 <OpenRouterModelPicker
                   onNameChange={setModelName}
+                  onContextWindowChange={setOpenRouterWindow}
                   tenant={
                     data.access.kind === "subject"
                       ? data.access.tenant
@@ -919,13 +1011,12 @@ export function EntityForm({
                       : undefined
                   }
                 />
-              ) : selfHostedPlanConnections &&
-                modelSource === "chatgpt" &&
-                data.access.kind === "subject" ? (
+              ) : isPlanModelSource && data.access.kind === "subject" ? (
                 <PlanModelPicker
                   tenant={data.access.tenant}
                   subject={data.access.subject}
                   onNameChange={setModelName}
+                  onContextWindowChange={setPlanWindow}
                 />
               ) : (
                 <>
@@ -948,11 +1039,18 @@ export function EntityForm({
                   <div className={pairClass}>
                     <Field label={t("contextWindow")}>
                       <Input
+                        ref={keylessWindowRef}
                         name="context_window"
                         type="number"
                         min={1}
+                        step={1}
                         required
-                        defaultValue={128000}
+                        aria-invalid={showKeylessWindowError || undefined}
+                        value={keylessWindowRaw}
+                        onChange={(event) =>
+                          setKeylessWindowRaw(event.target.value)
+                        }
+                        onInvalid={() => setKeylessWindowAttempted(true)}
                       />
                     </Field>
                     <Field label={t("modelMaxOutputTokens")}>
@@ -964,10 +1062,22 @@ export function EntityForm({
                       />
                     </Field>
                   </div>
+                  {showKeylessWindowError && (
+                    <Alert>{keylessWindowError}</Alert>
+                  )}
                   <input type="hidden" name="modalities" value='["text"]' />
                   <input type="hidden" name="cost" value="{}" />
                 </>
               )}
+              <CompactionThresholdField
+                contextWindow={
+                  modelSource === "openrouter"
+                    ? openRouterWindow
+                    : isPlanModelSource
+                      ? planWindow
+                      : keylessWindow
+                }
+              />
             </div>
           </>
         ) : kind === "embedding" ? (

@@ -1934,6 +1934,23 @@ async fn the_registry_accepts_a_valid_playbook(#[future] endpoint: EndpointFixtu
 		200,
 	);
 	assert_eq!(listed[0]["id"], "good-playbook", "{listed}");
+
+	tenant(&fixture, "globex").await;
+	let globex = credential(&fixture, "globex", "owner").await;
+	let (mismatched_version, _) = approve(
+		&owner,
+		"acme",
+		json!([approval("good-playbook", "2.0.0", true)]),
+	)
+	.await;
+	assert_eq!(mismatched_version, 404);
+	let (wrong_tenant, _) = approve(
+		&globex,
+		"globex",
+		json!([approval("good-playbook", "1.0.0", true)]),
+	)
+	.await;
+	assert_eq!(wrong_tenant, 404);
 }
 
 fn playbook_file(config: Value) -> Value {

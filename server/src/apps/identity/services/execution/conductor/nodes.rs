@@ -172,6 +172,7 @@ pub(super) async fn handoff(
 	seat: &str,
 	revision: i64,
 	inputs: &[ConfirmedInput],
+	delivery_refs: Vec<Uuid>,
 	cause: Option<(i64, &str, Uuid)>,
 	agent: Option<&EntityRef>,
 ) -> Result<(Task, Option<TaskModel>)> {
@@ -199,6 +200,7 @@ pub(super) async fn handoff(
 	let mut route =
 		NodeHandoff::to_node(prior.as_ref(), source.clone(), target.clone(), run.id, goal)?;
 	route.inputs = inputs.to_vec();
+	route.delivery_refs = delivery_refs;
 	if let Some((sequence, key, trace)) = cause {
 		route.causing_event = Some(sequence);
 		route.dedup_key = Some(key.into());

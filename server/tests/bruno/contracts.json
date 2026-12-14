@@ -59,6 +59,7 @@
               "decider_calls_exhausted",
               "decider_unavailable",
               "summary_unavailable",
+              "summary_allowance_exhausted",
               "summary_invalid",
               "overflow_retries_exhausted",
               "output_truncated",
@@ -282,6 +283,17 @@
                   }
                 ],
                 "description": "The exact semantic cause and its authorized next actions while the Run\ncan still be recovered; absent for a cancelled or finished Run."
+              },
+              "summary_exhaustion": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SummaryExhaustion"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Details of a `summary_allowance_exhausted` pause, present only while paused for it."
               }
             },
             "required": [
@@ -342,6 +354,52 @@
                 "type": "string"
               }
             ]
+          },
+          "SummaryExhaustion": {
+            "description": "A snapshot of a single pause. A manual grant admits only the next dispatch\nat precisely this consumption count, even across worker replacement.",
+            "properties": {
+              "last_reduction_tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "limit": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "needed_tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "pause_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "scope": {
+                "$ref": "#/components/schemas/SummaryScope"
+              },
+              "used": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "pause_id",
+              "scope",
+              "used",
+              "limit",
+              "last_reduction_tokens",
+              "needed_tokens"
+            ],
+            "type": "object"
+          },
+          "SummaryScope": {
+            "description": "Only a confirmed default renews on accepted ordinary inference.",
+            "enum": ["until_accepted", "run"],
+            "type": "string"
           }
         },
         "schema": {
@@ -412,6 +470,7 @@
               "decider_calls_exhausted",
               "decider_unavailable",
               "summary_unavailable",
+              "summary_allowance_exhausted",
               "summary_invalid",
               "overflow_retries_exhausted",
               "output_truncated",
@@ -604,6 +663,17 @@
                   }
                 ],
                 "description": "The exact semantic cause and its authorized next actions while the Run\ncan still be recovered; absent for a cancelled or finished Run."
+              },
+              "summary_exhaustion": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SummaryExhaustion"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Details of a `summary_allowance_exhausted` pause, present only while paused for it."
               }
             },
             "required": [
@@ -714,6 +784,52 @@
                 "type": "string"
               }
             ]
+          },
+          "SummaryExhaustion": {
+            "description": "A snapshot of a single pause. A manual grant admits only the next dispatch\nat precisely this consumption count, even across worker replacement.",
+            "properties": {
+              "last_reduction_tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "limit": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "needed_tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "pause_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "scope": {
+                "$ref": "#/components/schemas/SummaryScope"
+              },
+              "used": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "pause_id",
+              "scope",
+              "used",
+              "limit",
+              "last_reduction_tokens",
+              "needed_tokens"
+            ],
+            "type": "object"
+          },
+          "SummaryScope": {
+            "description": "Only a confirmed default renews on accepted ordinary inference.",
+            "enum": ["until_accepted", "run"],
+            "type": "string"
           }
         },
         "schema": {
@@ -1764,6 +1880,17 @@
                     "type": "null"
                   }
                 ]
+              },
+              "summary_exhaustion": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SummaryExhaustion"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Details of a `summary_allowance_exhausted` pause. Omitted when absent\nor when the Run is not paused for that reason."
               }
             },
             "required": [
@@ -1789,6 +1916,7 @@
               "decider_calls_exhausted",
               "decider_unavailable",
               "summary_unavailable",
+              "summary_allowance_exhausted",
               "summary_invalid",
               "overflow_retries_exhausted",
               "output_truncated",
@@ -1890,6 +2018,52 @@
                 "type": "string"
               }
             ]
+          },
+          "SummaryExhaustion": {
+            "description": "A snapshot of a single pause. A manual grant admits only the next dispatch\nat precisely this consumption count, even across worker replacement.",
+            "properties": {
+              "last_reduction_tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "limit": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "needed_tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "pause_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "scope": {
+                "$ref": "#/components/schemas/SummaryScope"
+              },
+              "used": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "pause_id",
+              "scope",
+              "used",
+              "limit",
+              "last_reduction_tokens",
+              "needed_tokens"
+            ],
+            "type": "object"
+          },
+          "SummaryScope": {
+            "description": "Only a confirmed default renews on accepted ordinary inference.",
+            "enum": ["until_accepted", "run"],
+            "type": "string"
           }
         },
         "schema": {
@@ -1964,6 +2138,17 @@
                     "type": "null"
                   }
                 ]
+              },
+              "summary_exhaustion": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SummaryExhaustion"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Details of a `summary_allowance_exhausted` pause. Omitted when absent\nor when the Run is not paused for that reason."
               }
             },
             "required": [
@@ -1989,6 +2174,7 @@
               "decider_calls_exhausted",
               "decider_unavailable",
               "summary_unavailable",
+              "summary_allowance_exhausted",
               "summary_invalid",
               "overflow_retries_exhausted",
               "output_truncated",
@@ -2090,6 +2276,52 @@
                 "type": "string"
               }
             ]
+          },
+          "SummaryExhaustion": {
+            "description": "A snapshot of a single pause. A manual grant admits only the next dispatch\nat precisely this consumption count, even across worker replacement.",
+            "properties": {
+              "last_reduction_tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "limit": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "needed_tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "pause_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "scope": {
+                "$ref": "#/components/schemas/SummaryScope"
+              },
+              "used": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "pause_id",
+              "scope",
+              "used",
+              "limit",
+              "last_reduction_tokens",
+              "needed_tokens"
+            ],
+            "type": "object"
+          },
+          "SummaryScope": {
+            "description": "Only a confirmed default renews on accepted ordinary inference.",
+            "enum": ["until_accepted", "run"],
+            "type": "string"
           }
         },
         "schema": {
@@ -2199,6 +2431,17 @@
                     "type": "null"
                   }
                 ]
+              },
+              "summary_exhaustion": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SummaryExhaustion"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Details of a `summary_allowance_exhausted` pause. Omitted when absent\nor when the Run is not paused for that reason."
               }
             },
             "required": [
@@ -2224,6 +2467,7 @@
               "decider_calls_exhausted",
               "decider_unavailable",
               "summary_unavailable",
+              "summary_allowance_exhausted",
               "summary_invalid",
               "overflow_retries_exhausted",
               "output_truncated",
@@ -2325,6 +2569,52 @@
                 "type": "string"
               }
             ]
+          },
+          "SummaryExhaustion": {
+            "description": "A snapshot of a single pause. A manual grant admits only the next dispatch\nat precisely this consumption count, even across worker replacement.",
+            "properties": {
+              "last_reduction_tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "limit": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "needed_tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "pause_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "scope": {
+                "$ref": "#/components/schemas/SummaryScope"
+              },
+              "used": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "pause_id",
+              "scope",
+              "used",
+              "limit",
+              "last_reduction_tokens",
+              "needed_tokens"
+            ],
+            "type": "object"
+          },
+          "SummaryScope": {
+            "description": "Only a confirmed default renews on accepted ordinary inference.",
+            "enum": ["until_accepted", "run"],
+            "type": "string"
           }
         },
         "schema": {
@@ -2398,6 +2688,7 @@
               "decider_calls_exhausted",
               "decider_unavailable",
               "summary_unavailable",
+              "summary_allowance_exhausted",
               "summary_invalid",
               "overflow_retries_exhausted",
               "output_truncated",
@@ -2505,6 +2796,17 @@
                     "type": "null"
                   }
                 ]
+              },
+              "summary_exhaustion": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SummaryExhaustion"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Details of a `summary_allowance_exhausted` pause, present only while paused for it."
               }
             },
             "required": [
@@ -2567,6 +2869,52 @@
                 "type": "string"
               }
             ]
+          },
+          "SummaryExhaustion": {
+            "description": "A snapshot of a single pause. A manual grant admits only the next dispatch\nat precisely this consumption count, even across worker replacement.",
+            "properties": {
+              "last_reduction_tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "limit": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "needed_tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "pause_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "scope": {
+                "$ref": "#/components/schemas/SummaryScope"
+              },
+              "used": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "pause_id",
+              "scope",
+              "used",
+              "limit",
+              "last_reduction_tokens",
+              "needed_tokens"
+            ],
+            "type": "object"
+          },
+          "SummaryScope": {
+            "description": "Only a confirmed default renews on accepted ordinary inference.",
+            "enum": ["until_accepted", "run"],
+            "type": "string"
           }
         },
         "schema": {
@@ -2641,6 +2989,7 @@
               "decider_calls_exhausted",
               "decider_unavailable",
               "summary_unavailable",
+              "summary_allowance_exhausted",
               "summary_invalid",
               "overflow_retries_exhausted",
               "output_truncated",
@@ -3026,6 +3375,17 @@
                     "type": "null"
                   }
                 ]
+              },
+              "summary_exhaustion": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SummaryExhaustion"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Details of a `summary_allowance_exhausted` pause, present only while paused for it."
               }
             },
             "required": [
@@ -3346,6 +3706,52 @@
                 "type": "string"
               }
             ]
+          },
+          "SummaryExhaustion": {
+            "description": "A snapshot of a single pause. A manual grant admits only the next dispatch\nat precisely this consumption count, even across worker replacement.",
+            "properties": {
+              "last_reduction_tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "limit": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "needed_tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "pause_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "scope": {
+                "$ref": "#/components/schemas/SummaryScope"
+              },
+              "used": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "pause_id",
+              "scope",
+              "used",
+              "limit",
+              "last_reduction_tokens",
+              "needed_tokens"
+            ],
+            "type": "object"
+          },
+          "SummaryScope": {
+            "description": "Only a confirmed default renews on accepted ordinary inference.",
+            "enum": ["until_accepted", "run"],
+            "type": "string"
           }
         },
         "schema": {
@@ -3380,6 +3786,7 @@
               "decider_calls_exhausted",
               "decider_unavailable",
               "summary_unavailable",
+              "summary_allowance_exhausted",
               "summary_invalid",
               "overflow_retries_exhausted",
               "output_truncated",
@@ -3487,6 +3894,17 @@
                     "type": "null"
                   }
                 ]
+              },
+              "summary_exhaustion": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SummaryExhaustion"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Details of a `summary_allowance_exhausted` pause, present only while paused for it."
               }
             },
             "required": [
@@ -3549,6 +3967,52 @@
                 "type": "string"
               }
             ]
+          },
+          "SummaryExhaustion": {
+            "description": "A snapshot of a single pause. A manual grant admits only the next dispatch\nat precisely this consumption count, even across worker replacement.",
+            "properties": {
+              "last_reduction_tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "limit": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "needed_tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "pause_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "scope": {
+                "$ref": "#/components/schemas/SummaryScope"
+              },
+              "used": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "pause_id",
+              "scope",
+              "used",
+              "limit",
+              "last_reduction_tokens",
+              "needed_tokens"
+            ],
+            "type": "object"
+          },
+          "SummaryScope": {
+            "description": "Only a confirmed default renews on accepted ordinary inference.",
+            "enum": ["until_accepted", "run"],
+            "type": "string"
           }
         },
         "schema": {
@@ -29351,6 +29815,7 @@
               "decider_calls_exhausted",
               "decider_unavailable",
               "summary_unavailable",
+              "summary_allowance_exhausted",
               "summary_invalid",
               "overflow_retries_exhausted",
               "output_truncated",
@@ -30428,6 +30893,17 @@
                 "format": "uuid",
                 "type": ["string", "null"]
               },
+              "held_work_notices": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "held_work_revision": {
+                "description": "A new delivery or movement of held work starts a new notice count.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
               "home_poll": {
                 "$ref": "#/components/schemas/HomePollBackoff"
               },
@@ -30436,6 +30912,17 @@
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "manual_summary": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SummaryExhaustion"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "One person-authorized dispatch, fenced by the consumption count."
               },
               "node_retry": {
                 "description": "Retries of the current step after another Node did not answer a check\n(#751). A retry asks again, so it is reset once the step saves anything\nelse.",
@@ -30509,6 +30996,22 @@
                   "$ref": "#/components/schemas/StandingDecline"
                 },
                 "type": "array"
+              },
+              "summary_exhaustion": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SummaryExhaustion"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "summary_retry_through": {
+                "description": "End of a whole-turn prefix after a truncated summary.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
               },
               "task_layer_stint": {
                 "description": "The Stint whose layer reconciliation and notices were saved with this Run.",
@@ -31171,6 +31674,52 @@
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
+          },
+          "SummaryExhaustion": {
+            "description": "A snapshot of a single pause. A manual grant admits only the next dispatch\nat precisely this consumption count, even across worker replacement.",
+            "properties": {
+              "last_reduction_tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "limit": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "needed_tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "pause_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "scope": {
+                "$ref": "#/components/schemas/SummaryScope"
+              },
+              "used": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "pause_id",
+              "scope",
+              "used",
+              "limit",
+              "last_reduction_tokens",
+              "needed_tokens"
+            ],
+            "type": "object"
+          },
+          "SummaryScope": {
+            "description": "Only a confirmed default renews on accepted ordinary inference.",
+            "enum": ["until_accepted", "run"],
+            "type": "string"
           },
           "Task": {
             "properties": {
@@ -32420,6 +32969,23 @@
             "required": ["schema_version", "registry_deployment", "bindings"],
             "type": "object"
           },
+          "Appended": {
+            "additionalProperties": false,
+            "description": "A capability whose definition an Exposure Entry made visible.",
+            "properties": {
+              "alias": {
+                "type": "string"
+              },
+              "digest": {
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/components/schemas/CapabilityKind"
+              }
+            },
+            "required": ["alias", "kind", "digest"],
+            "type": "object"
+          },
           "ApprovalRef": {
             "description": "Where the approval a Run waits for is decided.",
             "oneOf": [
@@ -33252,6 +33818,21 @@
                 },
                 "required": ["kind", "items"],
                 "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "What a Load or Unload changed for an in-history Run (ADR 0188),\nrecorded where the step that made it ended. It renders only while the\nRequest Head it was appended to is current; the Context Journal keeps\nit for good.",
+                "properties": {
+                  "entry": {
+                    "$ref": "#/components/schemas/ExposureEntry"
+                  },
+                  "kind": {
+                    "enum": ["exposure_entry"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "entry"],
+                "type": "object"
               }
             ]
           },
@@ -33267,6 +33848,7 @@
               "decider_calls_exhausted",
               "decider_unavailable",
               "summary_unavailable",
+              "summary_allowance_exhausted",
               "summary_invalid",
               "overflow_retries_exhausted",
               "output_truncated",
@@ -33586,6 +34168,21 @@
               "schema",
               "config"
             ],
+            "type": "object"
+          },
+          "EntrySkill": {
+            "additionalProperties": false,
+            "description": "One resident Skill body inside an Exposure Entry.",
+            "properties": {
+              "alias": {
+                "type": "string"
+              },
+              "text": {
+                "description": "The resident block, exactly as the head would carry it.",
+                "type": "string"
+              }
+            },
+            "required": ["alias", "text"],
             "type": "object"
           },
           "EstimateView": {
@@ -33921,10 +34518,103 @@
             ],
             "type": "object"
           },
+          "ExposureDelivery": {
+            "description": "How a Run delivers Load/Unload to the model.",
+            "oneOf": [
+              {
+                "description": "Today's behaviour: every change rebuilds the Request Head.",
+                "enum": ["head_rebuild"],
+                "type": "string"
+              },
+              {
+                "description": "Changes are appended to the conversation as Exposure Entries.",
+                "enum": ["in_history"],
+                "type": "string"
+              }
+            ]
+          },
+          "ExposureEntry": {
+            "additionalProperties": false,
+            "description": "The history item appended where a Load or Unload takes effect. Recorded\nonce in the Context Journal and rendered from these bytes ever after.",
+            "properties": {
+              "available_again": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "generation": {
+                "description": "The head generation the Entry belongs to. It leaves the Context\nProjection once the head is rewritten.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "skills": {
+                "items": {
+                  "$ref": "#/components/schemas/EntrySkill"
+                },
+                "type": "array"
+              },
+              "tools": {
+                "items": {
+                  "$ref": "#/components/schemas/ToolSpec"
+                },
+                "type": "array"
+              },
+              "withdrawn": {
+                "description": "Capabilities the model may no longer call.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["generation"],
+            "type": "object"
+          },
           "ExposureState": {
             "additionalProperties": false,
             "description": "Durable Exposure set changes of one Run, in load order.",
             "properties": {
+              "appended": {
+                "description": "Capabilities whose definition became visible in an Exposure Entry since\nthe last head rewrite. Budgets count them with the head.",
+                "items": {
+                  "$ref": "#/components/schemas/Appended"
+                },
+                "type": "array"
+              },
+              "delivery": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ExposureDelivery"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "How this Run delivers Load/Unload to the model, fixed once when the\nRun first builds a request (ADR 0188). Absent means head rebuild."
+              },
+              "fallback": {
+                "description": "The provider refused Exposure Entries, so the Run rebuilds its head\nfor the rest of its life (ADR 0188).",
+                "type": "boolean"
+              },
+              "head": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/HeadSnapshot"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The Request Head's exposure content of an in-history Run: what the\ninstructions and the top-level tools carry until the next rewrite."
+              },
+              "head_generation": {
+                "description": "Counts head rewrites. An Exposure Entry belongs to one head and leaves\nthe Context Projection when the head changes.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
               "loaded": {
                 "default": [],
                 "items": {
@@ -33987,12 +34677,27 @@
           "ExposureUsage": {
             "additionalProperties": false,
             "properties": {
+              "delivery": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ExposureDelivery"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "How the Run delivered Load/Unload; absent for head rebuild."
+              },
               "exposed": {
                 "description": "`(alias, digest)` of every exposed capability, by alias.",
                 "items": {
                   "type": "array"
                 },
                 "type": "array"
+              },
+              "fallback": {
+                "description": "The Run fell back from Exposure Entries to head rebuild (ADR 0188).",
+                "type": "boolean"
               },
               "metadata_bytes": {
                 "format": "uint",
@@ -34077,6 +34782,51 @@
               }
             },
             "required": ["component", "outcome", "reason", "detail"],
+            "type": "object"
+          },
+          "HeadSnapshot": {
+            "additionalProperties": false,
+            "description": "What the Request Head of an in-history Run carries.",
+            "properties": {
+              "exposed": {
+                "description": "`(alias, digest)` of every capability the head shows.",
+                "items": {
+                  "type": "array"
+                },
+                "type": "array"
+              },
+              "index": {
+                "description": "The capability index, frozen until the next rewrite.",
+                "type": "string"
+              },
+              "index_omitted": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "skills": {
+                "description": "Skills whose bodies the instructions carry, eager first.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "tools": {
+                "description": "Tool names sent in the top-level tool list, including companions.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array",
+                "uniqueItems": true
+              }
+            },
+            "required": [
+              "tools",
+              "skills",
+              "exposed",
+              "index",
+              "index_omitted"
+            ],
             "type": "object"
           },
           "HistoryEntry": {
@@ -35402,6 +36152,17 @@
                 "format": "uuid",
                 "type": ["string", "null"]
               },
+              "held_work_notices": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "held_work_revision": {
+                "description": "A new delivery or movement of held work starts a new notice count.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
               "home_poll": {
                 "$ref": "#/components/schemas/HomePollBackoff"
               },
@@ -35410,6 +36171,17 @@
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "manual_summary": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SummaryExhaustion"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "One person-authorized dispatch, fenced by the consumption count."
               },
               "node_retry": {
                 "description": "Retries of the current step after another Node did not answer a check\n(#751). A retry asks again, so it is reset once the step saves anything\nelse.",
@@ -35483,6 +36255,22 @@
                   "$ref": "#/components/schemas/StandingDecline"
                 },
                 "type": "array"
+              },
+              "summary_exhaustion": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SummaryExhaustion"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "summary_retry_through": {
+                "description": "End of a whole-turn prefix after a truncated summary.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
               },
               "task_layer_stint": {
                 "description": "The Stint whose layer reconciliation and notices were saved with this Run.",
@@ -36609,6 +37397,47 @@
             "required": ["message_ids", "tool_call_ids"],
             "type": "object"
           },
+          "SummaryExhaustion": {
+            "description": "A snapshot of a single pause. A manual grant admits only the next dispatch\nat precisely this consumption count, even across worker replacement.",
+            "properties": {
+              "last_reduction_tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "limit": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "needed_tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "pause_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "scope": {
+                "$ref": "#/components/schemas/SummaryScope"
+              },
+              "used": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "pause_id",
+              "scope",
+              "used",
+              "limit",
+              "last_reduction_tokens",
+              "needed_tokens"
+            ],
+            "type": "object"
+          },
           "SummaryItem": {
             "additionalProperties": false,
             "properties": {
@@ -36649,6 +37478,11 @@
             },
             "required": ["model", "definition_digest"],
             "type": "object"
+          },
+          "SummaryScope": {
+            "description": "Only a confirmed default renews on accepted ordinary inference.",
+            "enum": ["until_accepted", "run"],
+            "type": "string"
           },
           "SummarySource": {
             "additionalProperties": false,
@@ -37091,6 +37925,19 @@
             ],
             "type": "object"
           },
+          "ToolSpec": {
+            "properties": {
+              "description": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "parameters": {}
+            },
+            "required": ["name", "description", "parameters"],
+            "type": "object"
+          },
           "UnassignedTask": {
             "description": "An open child Task that nobody is working on or can start.",
             "properties": {
@@ -37505,6 +38352,7 @@
               "decider_calls_exhausted",
               "decider_unavailable",
               "summary_unavailable",
+              "summary_allowance_exhausted",
               "summary_invalid",
               "overflow_retries_exhausted",
               "output_truncated",
@@ -37686,6 +38534,17 @@
                   }
                 ],
                 "description": "The exact semantic cause and its authorized next actions while the Run\ncan still be recovered; absent for a cancelled or finished Run."
+              },
+              "summary_exhaustion": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SummaryExhaustion"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Details of a `summary_allowance_exhausted` pause, present only while paused for it."
               }
             },
             "required": [
@@ -37746,6 +38605,52 @@
                 "type": "string"
               }
             ]
+          },
+          "SummaryExhaustion": {
+            "description": "A snapshot of a single pause. A manual grant admits only the next dispatch\nat precisely this consumption count, even across worker replacement.",
+            "properties": {
+              "last_reduction_tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "limit": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "needed_tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "pause_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "scope": {
+                "$ref": "#/components/schemas/SummaryScope"
+              },
+              "used": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "pause_id",
+              "scope",
+              "used",
+              "limit",
+              "last_reduction_tokens",
+              "needed_tokens"
+            ],
+            "type": "object"
+          },
+          "SummaryScope": {
+            "description": "Only a confirmed default renews on accepted ordinary inference.",
+            "enum": ["until_accepted", "run"],
+            "type": "string"
           }
         },
         "schema": {
@@ -44165,16 +45070,34 @@
         "definitions": {
           "PlanAuthorizationStarted": {
             "properties": {
+              "attempt_id": {
+                "description": "Opaque identifier of this pending authorization. It conveys no authority.",
+                "type": "string"
+              },
               "authorization_url": {
                 "description": "OpenAI's consent page; the system or dashboard browser opens it.",
                 "type": "string"
               },
+              "expires_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "listening": {
+                "description": "Whether to poll for a receipt from the callback browser.",
+                "type": "boolean"
+              },
               "redirect_uri": {
-                "description": "Where the browser lands after consent. For a paste, nothing listens\nthere and the owner copies the address from the browser.",
+                "description": "The exact loopback address the provider must use after consent.",
                 "type": "string"
               }
             },
-            "required": ["authorization_url", "redirect_uri"],
+            "required": [
+              "attempt_id",
+              "expires_at",
+              "authorization_url",
+              "redirect_uri",
+              "listening"
+            ],
             "type": "object"
           }
         },
@@ -44323,6 +45246,159 @@
   },
   {
     "json": true,
+    "method": "POST",
+    "name": "plan-authorization-received",
+    "offerings": ["self-hosted"],
+    "path": "/api/tenants/{tenant}/plan-connections/{provider}/authorizations/received",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "PlanAuthorizationCompleted": {
+            "properties": {
+              "connection": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/PlanConnectionMetadata"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The owner's connection after the attempt, if any."
+              },
+              "outcome": {
+                "$ref": "#/components/schemas/PlanAuthorizationOutcome"
+              }
+            },
+            "required": ["outcome", "connection"],
+            "type": "object"
+          },
+          "PlanAuthorizationOutcome": {
+            "oneOf": [
+              {
+                "enum": ["connected", "reconnected", "denied", "failed"],
+                "type": "string"
+              },
+              {
+                "description": "The grant lacked `chatgpt.tokens.use.direct`. Its tokens were revoked;\nonly the issued client and account are kept, so enabling plan usage\nlater reauthorizes the same client (OpenAI's recovery guidance).",
+                "enum": ["plan_usage_not_granted"],
+                "type": "string"
+              }
+            ]
+          },
+          "PlanAuthorizationReceived": {
+            "description": "What the server's loopback listener received for this session.",
+            "properties": {
+              "completed": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/PlanAuthorizationCompleted"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The completed attempt, or `null` while waiting for a valid receipt."
+              }
+            },
+            "required": ["completed"],
+            "type": "object"
+          },
+          "PlanConnectionMetadata": {
+            "properties": {
+              "connected_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "provider": {
+                "$ref": "#/components/schemas/Provider"
+              },
+              "refresh_expires_at": {
+                "description": "When the connection needs reconnection unless a call refreshes it.",
+                "format": "date-time",
+                "type": "string"
+              },
+              "refreshed_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "state": {
+                "$ref": "#/components/schemas/PlanConnectionState",
+                "description": "Effective state, including the connecting identity's current Mapping\neligibility. The stored grant state is preserved while identity use pauses."
+              },
+              "subject": {
+                "type": "string"
+              },
+              "tenant": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "tenant",
+              "subject",
+              "provider",
+              "state",
+              "connected_at",
+              "refreshed_at",
+              "refresh_expires_at",
+              "revision"
+            ],
+            "type": "object"
+          },
+          "PlanConnectionState": {
+            "oneOf": [
+              {
+                "description": "Usable by Runs whose delegation chain starts at the owner.",
+                "enum": ["active"],
+                "type": "string"
+              },
+              {
+                "description": "A refresh was rejected, or OpenAI confirmed that the grant ended. The\nowner must connect again; the Plan Tokens are already discarded.",
+                "enum": ["needs_reconnection"],
+                "type": "string"
+              },
+              {
+                "description": "OpenAI reports that the owner's plan or thread is not eligible.\nReconnecting does not help, so the owner is not asked to.",
+                "enum": ["ineligible"],
+                "type": "string"
+              }
+            ]
+          },
+          "Provider": {
+            "description": "Catalog IDs are portable; Provider Credential and Plan Connection IDs never\nenter Registry configuration.",
+            "oneOf": [
+              {
+                "enum": ["openrouter"],
+                "type": "string"
+              },
+              {
+                "description": "OpenAI's Responses API billed to a subject's ChatGPT plan (#159).",
+                "enum": ["chatgpt"],
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/PlanAuthorizationReceived"
+        }
+      }
+    },
+    "source": "server/src/apps/identity/views/plan_connections.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": true,
     "method": "DELETE",
     "name": "plan-connection-disconnect",
     "offerings": ["self-hosted"],
@@ -44374,6 +45450,12 @@
               },
               "display_name": {
                 "type": "string"
+              },
+              "max_context_window": {
+                "description": "Maximum context window reported by the provider, when known.",
+                "format": "uint",
+                "minimum": 0,
+                "type": ["integer", "null"]
               },
               "max_output_tokens": {
                 "format": "uint32",
@@ -49940,6 +51022,7 @@
               "decider_calls_exhausted",
               "decider_unavailable",
               "summary_unavailable",
+              "summary_allowance_exhausted",
               "summary_invalid",
               "overflow_retries_exhausted",
               "output_truncated",
@@ -50520,6 +51603,17 @@
                 "format": "uuid",
                 "type": ["string", "null"]
               },
+              "held_work_notices": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "held_work_revision": {
+                "description": "A new delivery or movement of held work starts a new notice count.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
               "home_poll": {
                 "$ref": "#/components/schemas/HomePollBackoff"
               },
@@ -50528,6 +51622,17 @@
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "manual_summary": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SummaryExhaustion"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "One person-authorized dispatch, fenced by the consumption count."
               },
               "node_retry": {
                 "description": "Retries of the current step after another Node did not answer a check\n(#751). A retry asks again, so it is reset once the step saves anything\nelse.",
@@ -50601,6 +51706,22 @@
                   "$ref": "#/components/schemas/StandingDecline"
                 },
                 "type": "array"
+              },
+              "summary_exhaustion": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SummaryExhaustion"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "summary_retry_through": {
+                "description": "End of a whole-turn prefix after a truncated summary.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
               },
               "task_layer_stint": {
                 "description": "The Stint whose layer reconciliation and notices were saved with this Run.",
@@ -51165,6 +52286,52 @@
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
+          },
+          "SummaryExhaustion": {
+            "description": "A snapshot of a single pause. A manual grant admits only the next dispatch\nat precisely this consumption count, even across worker replacement.",
+            "properties": {
+              "last_reduction_tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "limit": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "needed_tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "pause_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "scope": {
+                "$ref": "#/components/schemas/SummaryScope"
+              },
+              "used": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "pause_id",
+              "scope",
+              "used",
+              "limit",
+              "last_reduction_tokens",
+              "needed_tokens"
+            ],
+            "type": "object"
+          },
+          "SummaryScope": {
+            "description": "Only a confirmed default renews on accepted ordinary inference.",
+            "enum": ["until_accepted", "run"],
+            "type": "string"
           },
           "TerminalState": {
             "additionalProperties": false,
@@ -53588,6 +54755,7 @@
               "decider_calls_exhausted",
               "decider_unavailable",
               "summary_unavailable",
+              "summary_allowance_exhausted",
               "summary_invalid",
               "overflow_retries_exhausted",
               "output_truncated",
@@ -53769,6 +54937,17 @@
                   }
                 ],
                 "description": "The exact semantic cause and its authorized next actions while the Run\ncan still be recovered; absent for a cancelled or finished Run."
+              },
+              "summary_exhaustion": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SummaryExhaustion"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Details of a `summary_allowance_exhausted` pause, present only while paused for it."
               }
             },
             "required": [
@@ -53829,6 +55008,52 @@
                 "type": "string"
               }
             ]
+          },
+          "SummaryExhaustion": {
+            "description": "A snapshot of a single pause. A manual grant admits only the next dispatch\nat precisely this consumption count, even across worker replacement.",
+            "properties": {
+              "last_reduction_tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "limit": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "needed_tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "pause_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "scope": {
+                "$ref": "#/components/schemas/SummaryScope"
+              },
+              "used": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "pause_id",
+              "scope",
+              "used",
+              "limit",
+              "last_reduction_tokens",
+              "needed_tokens"
+            ],
+            "type": "object"
+          },
+          "SummaryScope": {
+            "description": "Only a confirmed default renews on accepted ordinary inference.",
+            "enum": ["until_accepted", "run"],
+            "type": "string"
           }
         },
         "schema": {
@@ -53860,6 +55085,7 @@
               "decider_calls_exhausted",
               "decider_unavailable",
               "summary_unavailable",
+              "summary_allowance_exhausted",
               "summary_invalid",
               "overflow_retries_exhausted",
               "output_truncated",
@@ -53967,6 +55193,17 @@
                     "type": "null"
                   }
                 ]
+              },
+              "summary_exhaustion": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SummaryExhaustion"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Details of a `summary_allowance_exhausted` pause, present only while paused for it."
               }
             },
             "required": [
@@ -54029,6 +55266,52 @@
                 "type": "string"
               }
             ]
+          },
+          "SummaryExhaustion": {
+            "description": "A snapshot of a single pause. A manual grant admits only the next dispatch\nat precisely this consumption count, even across worker replacement.",
+            "properties": {
+              "last_reduction_tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "limit": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "needed_tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "pause_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "scope": {
+                "$ref": "#/components/schemas/SummaryScope"
+              },
+              "used": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "pause_id",
+              "scope",
+              "used",
+              "limit",
+              "last_reduction_tokens",
+              "needed_tokens"
+            ],
+            "type": "object"
+          },
+          "SummaryScope": {
+            "description": "Only a confirmed default renews on accepted ordinary inference.",
+            "enum": ["until_accepted", "run"],
+            "type": "string"
           }
         },
         "schema": {
@@ -54103,6 +55386,17 @@
                     "type": "null"
                   }
                 ]
+              },
+              "summary_exhaustion": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SummaryExhaustion"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Details of a `summary_allowance_exhausted` pause. Omitted when absent\nor when the Run is not paused for that reason."
               }
             },
             "required": [
@@ -54128,6 +55422,7 @@
               "decider_calls_exhausted",
               "decider_unavailable",
               "summary_unavailable",
+              "summary_allowance_exhausted",
               "summary_invalid",
               "overflow_retries_exhausted",
               "output_truncated",
@@ -54245,6 +55540,52 @@
                 "type": "string"
               }
             ]
+          },
+          "SummaryExhaustion": {
+            "description": "A snapshot of a single pause. A manual grant admits only the next dispatch\nat precisely this consumption count, even across worker replacement.",
+            "properties": {
+              "last_reduction_tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "limit": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "needed_tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "pause_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "scope": {
+                "$ref": "#/components/schemas/SummaryScope"
+              },
+              "used": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "pause_id",
+              "scope",
+              "used",
+              "limit",
+              "last_reduction_tokens",
+              "needed_tokens"
+            ],
+            "type": "object"
+          },
+          "SummaryScope": {
+            "description": "Only a confirmed default renews on accepted ordinary inference.",
+            "enum": ["until_accepted", "run"],
+            "type": "string"
           }
         },
         "schema": {
@@ -54799,6 +56140,7 @@
               "decider_calls_exhausted",
               "decider_unavailable",
               "summary_unavailable",
+              "summary_allowance_exhausted",
               "summary_invalid",
               "overflow_retries_exhausted",
               "output_truncated",
@@ -55379,6 +56721,17 @@
                 "format": "uuid",
                 "type": ["string", "null"]
               },
+              "held_work_notices": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "held_work_revision": {
+                "description": "A new delivery or movement of held work starts a new notice count.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
               "home_poll": {
                 "$ref": "#/components/schemas/HomePollBackoff"
               },
@@ -55387,6 +56740,17 @@
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "manual_summary": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SummaryExhaustion"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "One person-authorized dispatch, fenced by the consumption count."
               },
               "node_retry": {
                 "description": "Retries of the current step after another Node did not answer a check\n(#751). A retry asks again, so it is reset once the step saves anything\nelse.",
@@ -55460,6 +56824,22 @@
                   "$ref": "#/components/schemas/StandingDecline"
                 },
                 "type": "array"
+              },
+              "summary_exhaustion": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SummaryExhaustion"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "summary_retry_through": {
+                "description": "End of a whole-turn prefix after a truncated summary.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
               },
               "task_layer_stint": {
                 "description": "The Stint whose layer reconciliation and notices were saved with this Run.",
@@ -56024,6 +57404,52 @@
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
+          },
+          "SummaryExhaustion": {
+            "description": "A snapshot of a single pause. A manual grant admits only the next dispatch\nat precisely this consumption count, even across worker replacement.",
+            "properties": {
+              "last_reduction_tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "limit": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "needed_tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "pause_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "scope": {
+                "$ref": "#/components/schemas/SummaryScope"
+              },
+              "used": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "pause_id",
+              "scope",
+              "used",
+              "limit",
+              "last_reduction_tokens",
+              "needed_tokens"
+            ],
+            "type": "object"
+          },
+          "SummaryScope": {
+            "description": "Only a confirmed default renews on accepted ordinary inference.",
+            "enum": ["until_accepted", "run"],
+            "type": "string"
           },
           "TerminalState": {
             "additionalProperties": false,
@@ -57637,10 +59063,34 @@
               },
               "script": {
                 "$ref": "#/components/schemas/Script"
+              },
+              "while_busy": {
+                "$ref": "#/components/schemas/WhileBusy",
+                "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
               }
             },
-            "required": ["script", "every_seconds"],
+            "required": ["script", "every_seconds", "while_busy"],
             "type": "object"
+          },
+          "WhileBusy": {
+            "description": "What a Duty does when an event arrives while a Run of the Duty is already\nopen (#1656).",
+            "oneOf": [
+              {
+                "description": "Skip the event immediately when it reaches decision (existing behavior).",
+                "enum": ["skip"],
+                "type": "string"
+              },
+              {
+                "description": "Keep the event pending until the Duty is free.",
+                "enum": ["all"],
+                "type": "string"
+              },
+              {
+                "description": "Only for `topic` triggers: coalesce pending events with the same key.",
+                "enum": ["latest_per_key"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -58119,10 +59569,34 @@
               },
               "script": {
                 "$ref": "#/components/schemas/Script"
+              },
+              "while_busy": {
+                "$ref": "#/components/schemas/WhileBusy",
+                "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
               }
             },
-            "required": ["script", "every_seconds"],
+            "required": ["script", "every_seconds", "while_busy"],
             "type": "object"
+          },
+          "WhileBusy": {
+            "description": "What a Duty does when an event arrives while a Run of the Duty is already\nopen (#1656).",
+            "oneOf": [
+              {
+                "description": "Skip the event immediately when it reaches decision (existing behavior).",
+                "enum": ["skip"],
+                "type": "string"
+              },
+              {
+                "description": "Keep the event pending until the Duty is free.",
+                "enum": ["all"],
+                "type": "string"
+              },
+              {
+                "description": "Only for `topic` triggers: coalesce pending events with the same key.",
+                "enum": ["latest_per_key"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -58598,10 +60072,34 @@
               },
               "script": {
                 "$ref": "#/components/schemas/Script"
+              },
+              "while_busy": {
+                "$ref": "#/components/schemas/WhileBusy",
+                "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
               }
             },
-            "required": ["script", "every_seconds"],
+            "required": ["script", "every_seconds", "while_busy"],
             "type": "object"
+          },
+          "WhileBusy": {
+            "description": "What a Duty does when an event arrives while a Run of the Duty is already\nopen (#1656).",
+            "oneOf": [
+              {
+                "description": "Skip the event immediately when it reaches decision (existing behavior).",
+                "enum": ["skip"],
+                "type": "string"
+              },
+              {
+                "description": "Keep the event pending until the Duty is free.",
+                "enum": ["all"],
+                "type": "string"
+              },
+              {
+                "description": "Only for `topic` triggers: coalesce pending events with the same key.",
+                "enum": ["latest_per_key"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -58791,6 +60289,11 @@
                 "description": "A newer version of its Agent the Requester could move it to.",
                 "type": ["string", "null"]
               },
+              "oldest_waiting_at": {
+                "description": "When the oldest currently pending event was received, if any (#1656).",
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
               "script_versions": {
                 "description": "Saved versions of its Router and Watcher with their authors, newest\nfirst (#1011).",
                 "items": {
@@ -58815,6 +60318,12 @@
                   "$ref": "#/components/schemas/Tick"
                 },
                 "type": "array"
+              },
+              "waiting_count": {
+                "description": "Pending events currently waiting in this Duty's durable intake (#1656).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
               }
             },
             "required": [
@@ -58823,6 +60332,8 @@
               "newer_agent_version",
               "template_update",
               "script_versions",
+              "waiting_count",
+              "oldest_waiting_at",
               "may_edit",
               "may_administer"
             ],
@@ -59387,10 +60898,34 @@
               },
               "script": {
                 "$ref": "#/components/schemas/Script"
+              },
+              "while_busy": {
+                "$ref": "#/components/schemas/WhileBusy",
+                "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
               }
             },
-            "required": ["script", "every_seconds"],
+            "required": ["script", "every_seconds", "while_busy"],
             "type": "object"
+          },
+          "WhileBusy": {
+            "description": "What a Duty does when an event arrives while a Run of the Duty is already\nopen (#1656).",
+            "oneOf": [
+              {
+                "description": "Skip the event immediately when it reaches decision (existing behavior).",
+                "enum": ["skip"],
+                "type": "string"
+              },
+              {
+                "description": "Keep the event pending until the Duty is free.",
+                "enum": ["all"],
+                "type": "string"
+              },
+              {
+                "description": "Only for `topic` triggers: coalesce pending events with the same key.",
+                "enum": ["latest_per_key"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -59866,10 +61401,34 @@
               },
               "script": {
                 "$ref": "#/components/schemas/Script"
+              },
+              "while_busy": {
+                "$ref": "#/components/schemas/WhileBusy",
+                "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
               }
             },
-            "required": ["script", "every_seconds"],
+            "required": ["script", "every_seconds", "while_busy"],
             "type": "object"
+          },
+          "WhileBusy": {
+            "description": "What a Duty does when an event arrives while a Run of the Duty is already\nopen (#1656).",
+            "oneOf": [
+              {
+                "description": "Skip the event immediately when it reaches decision (existing behavior).",
+                "enum": ["skip"],
+                "type": "string"
+              },
+              {
+                "description": "Keep the event pending until the Duty is free.",
+                "enum": ["all"],
+                "type": "string"
+              },
+              {
+                "description": "Only for `topic` triggers: coalesce pending events with the same key.",
+                "enum": ["latest_per_key"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -60345,10 +61904,34 @@
               },
               "script": {
                 "$ref": "#/components/schemas/Script"
+              },
+              "while_busy": {
+                "$ref": "#/components/schemas/WhileBusy",
+                "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
               }
             },
-            "required": ["script", "every_seconds"],
+            "required": ["script", "every_seconds", "while_busy"],
             "type": "object"
+          },
+          "WhileBusy": {
+            "description": "What a Duty does when an event arrives while a Run of the Duty is already\nopen (#1656).",
+            "oneOf": [
+              {
+                "description": "Skip the event immediately when it reaches decision (existing behavior).",
+                "enum": ["skip"],
+                "type": "string"
+              },
+              {
+                "description": "Keep the event pending until the Duty is free.",
+                "enum": ["all"],
+                "type": "string"
+              },
+              {
+                "description": "Only for `topic` triggers: coalesce pending events with the same key.",
+                "enum": ["latest_per_key"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -60824,10 +62407,34 @@
               },
               "script": {
                 "$ref": "#/components/schemas/Script"
+              },
+              "while_busy": {
+                "$ref": "#/components/schemas/WhileBusy",
+                "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
               }
             },
-            "required": ["script", "every_seconds"],
+            "required": ["script", "every_seconds", "while_busy"],
             "type": "object"
+          },
+          "WhileBusy": {
+            "description": "What a Duty does when an event arrives while a Run of the Duty is already\nopen (#1656).",
+            "oneOf": [
+              {
+                "description": "Skip the event immediately when it reaches decision (existing behavior).",
+                "enum": ["skip"],
+                "type": "string"
+              },
+              {
+                "description": "Keep the event pending until the Duty is free.",
+                "enum": ["all"],
+                "type": "string"
+              },
+              {
+                "description": "Only for `topic` triggers: coalesce pending events with the same key.",
+                "enum": ["latest_per_key"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -61303,10 +62910,34 @@
               },
               "script": {
                 "$ref": "#/components/schemas/Script"
+              },
+              "while_busy": {
+                "$ref": "#/components/schemas/WhileBusy",
+                "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
               }
             },
-            "required": ["script", "every_seconds"],
+            "required": ["script", "every_seconds", "while_busy"],
             "type": "object"
+          },
+          "WhileBusy": {
+            "description": "What a Duty does when an event arrives while a Run of the Duty is already\nopen (#1656).",
+            "oneOf": [
+              {
+                "description": "Skip the event immediately when it reaches decision (existing behavior).",
+                "enum": ["skip"],
+                "type": "string"
+              },
+              {
+                "description": "Keep the event pending until the Duty is free.",
+                "enum": ["all"],
+                "type": "string"
+              },
+              {
+                "description": "Only for `topic` triggers: coalesce pending events with the same key.",
+                "enum": ["latest_per_key"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -61548,10 +63179,26 @@
         "definitions": {
           "EffectivePodCapacity": {
             "properties": {
+              "adaptive_storage": {
+                "description": "Whether fresh Task Layer volumes start small and grow with use (ADR 0210).",
+                "type": "boolean"
+              },
+              "adaptive_storage_source": {
+                "$ref": "#/components/schemas/PodCapacitySource"
+              },
               "capacity": {
                 "$ref": "#/components/schemas/PodCapacity"
               },
               "cpu_source": {
+                "$ref": "#/components/schemas/PodCapacitySource"
+              },
+              "floor_storage_bytes": {
+                "description": "Minimum Task Layer storage allocation in adaptive mode, at most `start_storage_bytes`.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "floor_storage_source": {
                 "$ref": "#/components/schemas/PodCapacitySource"
               },
               "memory_source": {
@@ -61565,6 +63212,15 @@
                 "$ref": "#/components/schemas/PodCapacitySource",
                 "description": "The highest scope that set any part of the reservation: built-in,\nDeployment or Tenant."
               },
+              "start_storage_bytes": {
+                "description": "Initial Task Layer storage allocation in adaptive mode, inside `capacity.storage_bytes`.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "start_storage_source": {
+                "$ref": "#/components/schemas/PodCapacitySource"
+              },
               "storage_source": {
                 "$ref": "#/components/schemas/PodCapacitySource"
               }
@@ -61572,10 +63228,16 @@
             "required": [
               "capacity",
               "reservation",
+              "start_storage_bytes",
+              "floor_storage_bytes",
+              "adaptive_storage",
               "cpu_source",
               "memory_source",
               "storage_source",
-              "reservation_source"
+              "reservation_source",
+              "start_storage_source",
+              "floor_storage_source",
+              "adaptive_storage_source"
             ],
             "type": "object"
           },
@@ -61603,6 +63265,9 @@
           "PodCapacityOverride": {
             "additionalProperties": false,
             "properties": {
+              "adaptive_storage": {
+                "type": ["boolean", "null"]
+              },
               "cpu_millis": {
                 "format": "uint32",
                 "minimum": 0,
@@ -61614,6 +63279,11 @@
                 "type": ["integer", "null"]
               },
               "floor_memory_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "floor_storage_bytes": {
                 "format": "uint64",
                 "minimum": 0,
                 "type": ["integer", "null"]
@@ -61633,6 +63303,11 @@
                 "minimum": 0,
                 "type": ["integer", "null"]
               },
+              "start_storage_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
               "storage_bytes": {
                 "format": "uint64",
                 "minimum": 0,
@@ -61646,7 +63321,10 @@
               "start_cpu_millis",
               "floor_cpu_millis",
               "start_memory_bytes",
-              "floor_memory_bytes"
+              "floor_memory_bytes",
+              "start_storage_bytes",
+              "floor_storage_bytes",
+              "adaptive_storage"
             ],
             "type": "object"
           },
@@ -61753,6 +63431,14 @@
               "task_pod": {
                 "$ref": "#/components/schemas/EffectivePodCapacity"
               },
+              "task_pod_maximum": {
+                "$ref": "#/components/schemas/PodCapacityOverride",
+                "description": "Deployment maximum bounds on Task Pod overrides (`adaptive_storage: false`\ndisallows enabling adaptive Task Layer storage)."
+              },
+              "task_pod_minimum": {
+                "$ref": "#/components/schemas/PodCapacityOverride",
+                "description": "Deployment minimum bounds on Task Pod overrides (null fields use built-in limits)."
+              },
               "task_pod_override": {
                 "$ref": "#/components/schemas/PodCapacityOverride"
               },
@@ -61776,6 +63462,8 @@
               "topology_max_rounds",
               "task_pod",
               "task_pod_override",
+              "task_pod_minimum",
+              "task_pod_maximum",
               "disabled_preinstalled_tools",
               "preinstalled_tools",
               "completion_attachment_files",
@@ -61806,10 +63494,26 @@
         "definitions": {
           "EffectivePodCapacity": {
             "properties": {
+              "adaptive_storage": {
+                "description": "Whether fresh Task Layer volumes start small and grow with use (ADR 0210).",
+                "type": "boolean"
+              },
+              "adaptive_storage_source": {
+                "$ref": "#/components/schemas/PodCapacitySource"
+              },
               "capacity": {
                 "$ref": "#/components/schemas/PodCapacity"
               },
               "cpu_source": {
+                "$ref": "#/components/schemas/PodCapacitySource"
+              },
+              "floor_storage_bytes": {
+                "description": "Minimum Task Layer storage allocation in adaptive mode, at most `start_storage_bytes`.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "floor_storage_source": {
                 "$ref": "#/components/schemas/PodCapacitySource"
               },
               "memory_source": {
@@ -61823,6 +63527,15 @@
                 "$ref": "#/components/schemas/PodCapacitySource",
                 "description": "The highest scope that set any part of the reservation: built-in,\nDeployment or Tenant."
               },
+              "start_storage_bytes": {
+                "description": "Initial Task Layer storage allocation in adaptive mode, inside `capacity.storage_bytes`.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "start_storage_source": {
+                "$ref": "#/components/schemas/PodCapacitySource"
+              },
               "storage_source": {
                 "$ref": "#/components/schemas/PodCapacitySource"
               }
@@ -61830,10 +63543,16 @@
             "required": [
               "capacity",
               "reservation",
+              "start_storage_bytes",
+              "floor_storage_bytes",
+              "adaptive_storage",
               "cpu_source",
               "memory_source",
               "storage_source",
-              "reservation_source"
+              "reservation_source",
+              "start_storage_source",
+              "floor_storage_source",
+              "adaptive_storage_source"
             ],
             "type": "object"
           },
@@ -61861,6 +63580,9 @@
           "PodCapacityOverride": {
             "additionalProperties": false,
             "properties": {
+              "adaptive_storage": {
+                "type": ["boolean", "null"]
+              },
               "cpu_millis": {
                 "format": "uint32",
                 "minimum": 0,
@@ -61872,6 +63594,11 @@
                 "type": ["integer", "null"]
               },
               "floor_memory_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "floor_storage_bytes": {
                 "format": "uint64",
                 "minimum": 0,
                 "type": ["integer", "null"]
@@ -61891,6 +63618,11 @@
                 "minimum": 0,
                 "type": ["integer", "null"]
               },
+              "start_storage_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
               "storage_bytes": {
                 "format": "uint64",
                 "minimum": 0,
@@ -61904,7 +63636,10 @@
               "start_cpu_millis",
               "floor_cpu_millis",
               "start_memory_bytes",
-              "floor_memory_bytes"
+              "floor_memory_bytes",
+              "start_storage_bytes",
+              "floor_storage_bytes",
+              "adaptive_storage"
             ],
             "type": "object"
           },
@@ -62011,6 +63746,14 @@
               "task_pod": {
                 "$ref": "#/components/schemas/EffectivePodCapacity"
               },
+              "task_pod_maximum": {
+                "$ref": "#/components/schemas/PodCapacityOverride",
+                "description": "Deployment maximum bounds on Task Pod overrides (`adaptive_storage: false`\ndisallows enabling adaptive Task Layer storage)."
+              },
+              "task_pod_minimum": {
+                "$ref": "#/components/schemas/PodCapacityOverride",
+                "description": "Deployment minimum bounds on Task Pod overrides (null fields use built-in limits)."
+              },
               "task_pod_override": {
                 "$ref": "#/components/schemas/PodCapacityOverride"
               },
@@ -62034,6 +63777,8 @@
               "topology_max_rounds",
               "task_pod",
               "task_pod_override",
+              "task_pod_minimum",
+              "task_pod_maximum",
               "disabled_preinstalled_tools",
               "preinstalled_tools",
               "completion_attachment_files",
@@ -62065,6 +63810,9 @@
           "TriggerView": {
             "description": "A Duty Trigger as its Duty's page shows it.",
             "properties": {
+              "allow_own_events": {
+                "type": "boolean"
+              },
               "created_at": {
                 "format": "date-time",
                 "type": "string"
@@ -62091,11 +63839,16 @@
               "url": {
                 "description": "Where a webhook trigger receives events.",
                 "type": ["string", "null"]
+              },
+              "while_busy": {
+                "$ref": "#/components/schemas/WhileBusy"
               }
             },
             "required": [
               "id",
               "duty_id",
+              "while_busy",
+              "allow_own_events",
               "created_at",
               "created_by",
               "url",
@@ -62103,6 +63856,26 @@
               "node_id"
             ],
             "type": "object"
+          },
+          "WhileBusy": {
+            "description": "What a Duty does when an event arrives while a Run of the Duty is already\nopen (#1656).",
+            "oneOf": [
+              {
+                "description": "Skip the event immediately when it reaches decision (existing behavior).",
+                "enum": ["skip"],
+                "type": "string"
+              },
+              {
+                "description": "Keep the event pending until the Duty is free.",
+                "enum": ["all"],
+                "type": "string"
+              },
+              {
+                "description": "Only for `topic` triggers: coalesce pending events with the same key.",
+                "enum": ["latest_per_key"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -62128,6 +63901,9 @@
           "TriggerView": {
             "description": "A Duty Trigger as its Duty's page shows it.",
             "properties": {
+              "allow_own_events": {
+                "type": "boolean"
+              },
               "created_at": {
                 "format": "date-time",
                 "type": "string"
@@ -62154,11 +63930,16 @@
               "url": {
                 "description": "Where a webhook trigger receives events.",
                 "type": ["string", "null"]
+              },
+              "while_busy": {
+                "$ref": "#/components/schemas/WhileBusy"
               }
             },
             "required": [
               "id",
               "duty_id",
+              "while_busy",
+              "allow_own_events",
               "created_at",
               "created_by",
               "url",
@@ -62166,6 +63947,26 @@
               "node_id"
             ],
             "type": "object"
+          },
+          "WhileBusy": {
+            "description": "What a Duty does when an event arrives while a Run of the Duty is already\nopen (#1656).",
+            "oneOf": [
+              {
+                "description": "Skip the event immediately when it reaches decision (existing behavior).",
+                "enum": ["skip"],
+                "type": "string"
+              },
+              {
+                "description": "Keep the event pending until the Duty is free.",
+                "enum": ["all"],
+                "type": "string"
+              },
+              {
+                "description": "Only for `topic` triggers: coalesce pending events with the same key.",
+                "enum": ["latest_per_key"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -62216,6 +64017,9 @@
           "TriggerView": {
             "description": "A Duty Trigger as its Duty's page shows it.",
             "properties": {
+              "allow_own_events": {
+                "type": "boolean"
+              },
               "created_at": {
                 "format": "date-time",
                 "type": "string"
@@ -62242,11 +64046,16 @@
               "url": {
                 "description": "Where a webhook trigger receives events.",
                 "type": ["string", "null"]
+              },
+              "while_busy": {
+                "$ref": "#/components/schemas/WhileBusy"
               }
             },
             "required": [
               "id",
               "duty_id",
+              "while_busy",
+              "allow_own_events",
               "created_at",
               "created_by",
               "url",
@@ -62254,6 +64063,26 @@
               "node_id"
             ],
             "type": "object"
+          },
+          "WhileBusy": {
+            "description": "What a Duty does when an event arrives while a Run of the Duty is already\nopen (#1656).",
+            "oneOf": [
+              {
+                "description": "Skip the event immediately when it reaches decision (existing behavior).",
+                "enum": ["skip"],
+                "type": "string"
+              },
+              {
+                "description": "Keep the event pending until the Duty is free.",
+                "enum": ["all"],
+                "type": "string"
+              },
+              {
+                "description": "Only for `topic` triggers: coalesce pending events with the same key.",
+                "enum": ["latest_per_key"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -62269,31 +64098,65 @@
     "method": "GET",
     "name": "duty-events",
     "path": "/api/duties/{id}/events",
-    "query_parameters": [],
+    "query_parameters": ["before_seq"],
     "responses": {
       "200": {
         "definitions": {
           "DutyEvent": {
             "description": "One event a Duty received.",
             "properties": {
+              "attempts": {
+                "format": "int32",
+                "type": "integer"
+              },
+              "cause_duty_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "cause_task_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "chain_depth": {
+                "format": "int32",
+                "type": "integer"
+              },
               "duty_id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "event_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "event_key": {
+                "type": ["string", "null"]
               },
               "id": {
                 "format": "uuid",
                 "type": "string"
               },
+              "next_retry_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
               "outcome": {
                 "$ref": "#/components/schemas/EventOutcome"
               },
               "payload": {},
+              "payload_visible": {
+                "type": "boolean"
+              },
               "reason": {
                 "type": ["string", "null"]
               },
               "received_at": {
                 "format": "date-time",
                 "type": "string"
+              },
+              "redelivered_from": {
+                "format": "uuid",
+                "type": ["string", "null"]
               },
               "router": {
                 "anyOf": [
@@ -62306,8 +64169,18 @@
                 ],
                 "description": "What the Duty's Router decided, once it has (#1011 D3)."
               },
+              "seq": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "source": {
+                "$ref": "#/components/schemas/EventSource"
+              },
               "task_id": {
                 "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "topic": {
                 "type": ["string", "null"]
               },
               "trigger_id": {
@@ -62319,8 +64192,14 @@
               "id",
               "duty_id",
               "trigger_id",
+              "seq",
+              "source",
+              "event_id",
+              "chain_depth",
+              "attempts",
               "received_at",
               "payload",
+              "payload_visible",
               "outcome",
               "reason",
               "task_id"
@@ -62330,6 +64209,21 @@
           "EventOutcome": {
             "description": "What became of one event.",
             "oneOf": [
+              {
+                "description": "Recorded in `duty_events` and waiting to be decided (#1656).",
+                "enum": ["pending"],
+                "type": "string"
+              },
+              {
+                "description": "Replaced by a newer event with the same key under `latest_per_key` (#1656).",
+                "enum": ["superseded"],
+                "type": "string"
+              },
+              {
+                "description": "Filtered out before starting a Task (#1656).",
+                "enum": ["filtered"],
+                "type": "string"
+              },
               {
                 "description": "It started a new Task of the Duty.",
                 "enum": ["started"],
@@ -62366,6 +64260,18 @@
                 "type": "string"
               }
             ]
+          },
+          "EventSource": {
+            "description": "How an event entered a Duty's durable intake (#1656).",
+            "enum": [
+              "webhook",
+              "duty_completed",
+              "node_event",
+              "watcher",
+              "topic",
+              "delayed"
+            ],
+            "type": "string"
           },
           "RouterAction": {
             "description": "What a Router decided about one event.",
@@ -62472,6 +64378,21 @@
           "EventOutcome": {
             "description": "What became of one event.",
             "oneOf": [
+              {
+                "description": "Recorded in `duty_events` and waiting to be decided (#1656).",
+                "enum": ["pending"],
+                "type": "string"
+              },
+              {
+                "description": "Replaced by a newer event with the same key under `latest_per_key` (#1656).",
+                "enum": ["superseded"],
+                "type": "string"
+              },
+              {
+                "description": "Filtered out before starting a Task (#1656).",
+                "enum": ["filtered"],
+                "type": "string"
+              },
               {
                 "description": "It started a new Task of the Duty.",
                 "enum": ["started"],
@@ -63644,6 +65565,21 @@
             "description": "What became of one event.",
             "oneOf": [
               {
+                "description": "Recorded in `duty_events` and waiting to be decided (#1656).",
+                "enum": ["pending"],
+                "type": "string"
+              },
+              {
+                "description": "Replaced by a newer event with the same key under `latest_per_key` (#1656).",
+                "enum": ["superseded"],
+                "type": "string"
+              },
+              {
+                "description": "Filtered out before starting a Task (#1656).",
+                "enum": ["filtered"],
+                "type": "string"
+              },
+              {
                 "description": "It started a new Task of the Duty.",
                 "enum": ["started"],
                 "type": "string"
@@ -63898,10 +65834,34 @@
               },
               "script": {
                 "$ref": "#/components/schemas/Script"
+              },
+              "while_busy": {
+                "$ref": "#/components/schemas/WhileBusy",
+                "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
               }
             },
-            "required": ["script", "every_seconds"],
+            "required": ["script", "every_seconds", "while_busy"],
             "type": "object"
+          },
+          "WhileBusy": {
+            "description": "What a Duty does when an event arrives while a Run of the Duty is already\nopen (#1656).",
+            "oneOf": [
+              {
+                "description": "Skip the event immediately when it reaches decision (existing behavior).",
+                "enum": ["skip"],
+                "type": "string"
+              },
+              {
+                "description": "Keep the event pending until the Duty is free.",
+                "enum": ["all"],
+                "type": "string"
+              },
+              {
+                "description": "Only for `topic` triggers: coalesce pending events with the same key.",
+                "enum": ["latest_per_key"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -64392,10 +66352,34 @@
               },
               "script": {
                 "$ref": "#/components/schemas/Script"
+              },
+              "while_busy": {
+                "$ref": "#/components/schemas/WhileBusy",
+                "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
               }
             },
-            "required": ["script", "every_seconds"],
+            "required": ["script", "every_seconds", "while_busy"],
             "type": "object"
+          },
+          "WhileBusy": {
+            "description": "What a Duty does when an event arrives while a Run of the Duty is already\nopen (#1656).",
+            "oneOf": [
+              {
+                "description": "Skip the event immediately when it reaches decision (existing behavior).",
+                "enum": ["skip"],
+                "type": "string"
+              },
+              {
+                "description": "Keep the event pending until the Duty is free.",
+                "enum": ["all"],
+                "type": "string"
+              },
+              {
+                "description": "Only for `topic` triggers: coalesce pending events with the same key.",
+                "enum": ["latest_per_key"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -64978,10 +66962,34 @@
               },
               "script": {
                 "$ref": "#/components/schemas/Script"
+              },
+              "while_busy": {
+                "$ref": "#/components/schemas/WhileBusy",
+                "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
               }
             },
-            "required": ["script", "every_seconds"],
+            "required": ["script", "every_seconds", "while_busy"],
             "type": "object"
+          },
+          "WhileBusy": {
+            "description": "What a Duty does when an event arrives while a Run of the Duty is already\nopen (#1656).",
+            "oneOf": [
+              {
+                "description": "Skip the event immediately when it reaches decision (existing behavior).",
+                "enum": ["skip"],
+                "type": "string"
+              },
+              {
+                "description": "Keep the event pending until the Duty is free.",
+                "enum": ["all"],
+                "type": "string"
+              },
+              {
+                "description": "Only for `topic` triggers: coalesce pending events with the same key.",
+                "enum": ["latest_per_key"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -65499,10 +67507,34 @@
               },
               "script": {
                 "$ref": "#/components/schemas/Script"
+              },
+              "while_busy": {
+                "$ref": "#/components/schemas/WhileBusy",
+                "description": "What the Duty does with Watcher events that arrive while a Run of the\nDuty is open (#1656). Only `skip` and `all` are allowed on a Watcher."
               }
             },
-            "required": ["script", "every_seconds"],
+            "required": ["script", "every_seconds", "while_busy"],
             "type": "object"
+          },
+          "WhileBusy": {
+            "description": "What a Duty does when an event arrives while a Run of the Duty is already\nopen (#1656).",
+            "oneOf": [
+              {
+                "description": "Skip the event immediately when it reaches decision (existing behavior).",
+                "enum": ["skip"],
+                "type": "string"
+              },
+              {
+                "description": "Keep the event pending until the Duty is free.",
+                "enum": ["all"],
+                "type": "string"
+              },
+              {
+                "description": "Only for `topic` triggers: coalesce pending events with the same key.",
+                "enum": ["latest_per_key"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -68825,6 +70857,24 @@
     "responses": {
       "200": {
         "definitions": {
+          "AcceptanceRequirement": {
+            "additionalProperties": false,
+            "properties": {
+              "recipients": {
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1,
+                "type": "array"
+              },
+              "require_evidence": {
+                "default": false,
+                "type": "boolean"
+              }
+            },
+            "required": ["recipients", "require_evidence"],
+            "type": "object"
+          },
           "AcpItemMetadata": {
             "description": "ACP-specific provenance retained in the aggregated Work Queue manifest (#1321's ACP delegation ADR + ADR 0193).",
             "properties": {
@@ -68933,6 +70983,52 @@
               }
             ]
           },
+          "DecisionState": {
+            "enum": ["undecided", "on_hold", "accepted", "rejected"],
+            "type": "string"
+          },
+          "DeliveryReason": {
+            "enum": [
+              "unconfirmed_reply",
+              "access",
+              "missing_output",
+              "mismatch",
+              "human_review",
+              "other"
+            ],
+            "type": "string"
+          },
+          "DeliveryView": {
+            "description": "Safe to use for Graph View after checking the viewer's current access.\nThe reference, operation keys, raw request addresses and free text stay private.",
+            "properties": {
+              "evidence": {
+                "$ref": "#/components/schemas/EvidenceStatus"
+              },
+              "reason": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DeliveryReason"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "recipient": {
+                "type": "string"
+              },
+              "state": {
+                "$ref": "#/components/schemas/DecisionState"
+              },
+              "version": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": ["recipient", "state", "version", "evidence"],
+            "type": "object"
+          },
           "Departure": {
             "additionalProperties": false,
             "description": "One place where the Task Plan departs from a Playbook.",
@@ -68986,6 +71082,165 @@
             },
             "required": ["id", "version"],
             "type": "object"
+          },
+          "EvidenceRequirement": {
+            "description": "A structured, verifiable requirement checked against Aidash-observed records\nfor a Work Queue item (ADR 0211).",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "description": "A required output file path, optionally attributed to a specific Participant.",
+                "properties": {
+                  "kind": {
+                    "enum": ["file"],
+                    "type": "string"
+                  },
+                  "participant": {
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": ["string", "null"]
+                  },
+                  "path": {
+                    "maxLength": 1024,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "path"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "A verified read-back of the submitted file version.",
+                "properties": {
+                  "kind": {
+                    "enum": ["read_back"],
+                    "type": "string"
+                  },
+                  "participant": {
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": ["string", "null"]
+                  },
+                  "path": {
+                    "maxLength": 1024,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "path"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "A shell command whose latest eligible run must succeed.",
+                "properties": {
+                  "command": {
+                    "maxLength": 2000,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["command"],
+                    "type": "string"
+                  },
+                  "participant": {
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": ["string", "null"]
+                  }
+                },
+                "required": ["kind", "command"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "An accepted model request carrying the exact source page as an image.",
+                "properties": {
+                  "kind": {
+                    "enum": ["page_image"],
+                    "type": "string"
+                  },
+                  "page": {
+                    "format": "uint32",
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "participant": {
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "source": {
+                    "maxLength": 1024,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "source", "page", "participant"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Isolated first readings of the same source page by distinct Participants.",
+                "properties": {
+                  "kind": {
+                    "enum": ["independent_reading"],
+                    "type": "string"
+                  },
+                  "page": {
+                    "format": "uint32",
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "participants": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 64,
+                    "minItems": 2,
+                    "type": "array"
+                  },
+                  "source": {
+                    "maxLength": 1024,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "source", "page", "participants"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "A declared Ask, Return, or Pass handoff recorded on this item's route.",
+                "properties": {
+                  "from": {
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["handoff"],
+                    "type": "string"
+                  },
+                  "operation": {
+                    "maxLength": 64,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "to": {
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "from", "to", "operation"],
+                "type": "object"
+              }
+            ]
+          },
+          "EvidenceStatus": {
+            "enum": ["verified", "absent", "unverifiable"],
+            "type": "string"
           },
           "FileDigest": {
             "properties": {
@@ -69075,11 +71330,30 @@
           "LoadBalancing": {
             "additionalProperties": false,
             "properties": {
+              "acceptance": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/AcceptanceRequirement"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "A downstream Goal condition evaluated after judgment and Fold."
+              },
               "completion_criteria": {
                 "description": "What done means for an item of this queue; an item's own\n`completion_criteria` overrides it (#1403).",
                 "maxLength": 500,
                 "minLength": 1,
                 "type": "string"
+              },
+              "evidence_requirements": {
+                "description": "Structured evidence requirements verified by Aidash for every item\nin this queue (ADR 0211, #1558).",
+                "items": {
+                  "$ref": "#/components/schemas/EvidenceRequirement"
+                },
+                "maxItems": 64,
+                "type": "array"
               },
               "members": {
                 "items": {
@@ -69145,6 +71419,12 @@
               "child_task_id": {
                 "format": "uuid",
                 "type": ["string", "null"]
+              },
+              "deliveries": {
+                "items": {
+                  "$ref": "#/components/schemas/DeliveryView"
+                },
+                "type": "array"
               },
               "error": {
                 "type": ["string", "null"]
@@ -69345,6 +71625,13 @@
             "properties": {
               "completion_criteria": {
                 "type": ["string", "null"]
+              },
+              "evidence_requirements": {
+                "items": {
+                  "$ref": "#/components/schemas/EvidenceRequirement"
+                },
+                "maxItems": 64,
+                "type": "array"
               },
               "inputs": {
                 "items": {
@@ -69595,6 +71882,22 @@
                   }
                 ]
               },
+              "migration_mode": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TopologyMigrationMode"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "migrations": {
+                "items": {
+                  "$ref": "#/components/schemas/ThreadTopologyMigration"
+                },
+                "type": "array"
+              },
               "participants": {
                 "items": {
                   "$ref": "#/components/schemas/CardParticipantActivity"
@@ -69647,6 +71950,12 @@
                     "type": "null"
                   }
                 ]
+              },
+              "work_pieces": {
+                "items": {
+                  "$ref": "#/components/schemas/TopologyWorkPiece"
+                },
+                "type": "array"
               },
               "work_queues": {
                 "items": {
@@ -69733,6 +72042,93 @@
             "enum": ["awake", "asleep", "waiting_on_person", "failed"],
             "type": "string"
           },
+          "ThreadTopologyMigration": {
+            "properties": {
+              "from_revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "id": {
+                "type": "string"
+              },
+              "mappings": {
+                "default": [],
+                "items": {
+                  "$ref": "#/components/schemas/ThreadTopologyMigrationMapping"
+                },
+                "type": "array"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              },
+              "to_revision": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "id",
+              "reason",
+              "from_revision",
+              "to_revision",
+              "mappings",
+              "status"
+            ],
+            "type": "object"
+          },
+          "ThreadTopologyMigrationDestination": {
+            "properties": {
+              "holder": {
+                "type": "string"
+              },
+              "units": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["holder"],
+            "type": "object"
+          },
+          "ThreadTopologyMigrationMapping": {
+            "properties": {
+              "destinations": {
+                "default": [],
+                "items": {
+                  "$ref": "#/components/schemas/ThreadTopologyMigrationDestination"
+                },
+                "type": "array"
+              },
+              "overlap_reason": {
+                "type": ["string", "null"]
+              },
+              "retire_reason": {
+                "type": ["string", "null"]
+              },
+              "select_holder": {
+                "type": ["string", "null"]
+              },
+              "sources": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "units": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["sources", "destinations"],
+            "type": "object"
+          },
           "ThreadTopologyRevision": {
             "properties": {
               "document": {
@@ -69793,6 +72189,10 @@
               "why_entry_exit"
             ],
             "type": "object"
+          },
+          "TopologyMigrationMode": {
+            "enum": ["automatic", "approval_required", "fixed"],
+            "type": "string"
           },
           "TopologyParticipant": {
             "anyOf": [
@@ -69948,6 +72348,18 @@
               }
             },
             "required": ["id", "participants", "writers", "ask", "pass", "why"],
+            "type": "object"
+          },
+          "TopologyWorkPiece": {
+            "properties": {
+              "holder": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "holder"],
             "type": "object"
           },
           "Verdict": {
@@ -70147,6 +72559,24 @@
     "responses": {
       "200": {
         "definitions": {
+          "AcceptanceRequirement": {
+            "additionalProperties": false,
+            "properties": {
+              "recipients": {
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1,
+                "type": "array"
+              },
+              "require_evidence": {
+                "default": false,
+                "type": "boolean"
+              }
+            },
+            "required": ["recipients", "require_evidence"],
+            "type": "object"
+          },
           "AcpItemMetadata": {
             "description": "ACP-specific provenance retained in the aggregated Work Queue manifest (#1321's ACP delegation ADR + ADR 0193).",
             "properties": {
@@ -70255,6 +72685,52 @@
               }
             ]
           },
+          "DecisionState": {
+            "enum": ["undecided", "on_hold", "accepted", "rejected"],
+            "type": "string"
+          },
+          "DeliveryReason": {
+            "enum": [
+              "unconfirmed_reply",
+              "access",
+              "missing_output",
+              "mismatch",
+              "human_review",
+              "other"
+            ],
+            "type": "string"
+          },
+          "DeliveryView": {
+            "description": "Safe to use for Graph View after checking the viewer's current access.\nThe reference, operation keys, raw request addresses and free text stay private.",
+            "properties": {
+              "evidence": {
+                "$ref": "#/components/schemas/EvidenceStatus"
+              },
+              "reason": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DeliveryReason"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "recipient": {
+                "type": "string"
+              },
+              "state": {
+                "$ref": "#/components/schemas/DecisionState"
+              },
+              "version": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": ["recipient", "state", "version", "evidence"],
+            "type": "object"
+          },
           "Departure": {
             "additionalProperties": false,
             "description": "One place where the Task Plan departs from a Playbook.",
@@ -70308,6 +72784,165 @@
             },
             "required": ["id", "version"],
             "type": "object"
+          },
+          "EvidenceRequirement": {
+            "description": "A structured, verifiable requirement checked against Aidash-observed records\nfor a Work Queue item (ADR 0211).",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "description": "A required output file path, optionally attributed to a specific Participant.",
+                "properties": {
+                  "kind": {
+                    "enum": ["file"],
+                    "type": "string"
+                  },
+                  "participant": {
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": ["string", "null"]
+                  },
+                  "path": {
+                    "maxLength": 1024,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "path"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "A verified read-back of the submitted file version.",
+                "properties": {
+                  "kind": {
+                    "enum": ["read_back"],
+                    "type": "string"
+                  },
+                  "participant": {
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": ["string", "null"]
+                  },
+                  "path": {
+                    "maxLength": 1024,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "path"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "A shell command whose latest eligible run must succeed.",
+                "properties": {
+                  "command": {
+                    "maxLength": 2000,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["command"],
+                    "type": "string"
+                  },
+                  "participant": {
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": ["string", "null"]
+                  }
+                },
+                "required": ["kind", "command"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "An accepted model request carrying the exact source page as an image.",
+                "properties": {
+                  "kind": {
+                    "enum": ["page_image"],
+                    "type": "string"
+                  },
+                  "page": {
+                    "format": "uint32",
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "participant": {
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "source": {
+                    "maxLength": 1024,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "source", "page", "participant"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Isolated first readings of the same source page by distinct Participants.",
+                "properties": {
+                  "kind": {
+                    "enum": ["independent_reading"],
+                    "type": "string"
+                  },
+                  "page": {
+                    "format": "uint32",
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "participants": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 64,
+                    "minItems": 2,
+                    "type": "array"
+                  },
+                  "source": {
+                    "maxLength": 1024,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "source", "page", "participants"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "A declared Ask, Return, or Pass handoff recorded on this item's route.",
+                "properties": {
+                  "from": {
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["handoff"],
+                    "type": "string"
+                  },
+                  "operation": {
+                    "maxLength": 64,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "to": {
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "from", "to", "operation"],
+                "type": "object"
+              }
+            ]
+          },
+          "EvidenceStatus": {
+            "enum": ["verified", "absent", "unverifiable"],
+            "type": "string"
           },
           "FileDigest": {
             "properties": {
@@ -70419,11 +73054,30 @@
           "LoadBalancing": {
             "additionalProperties": false,
             "properties": {
+              "acceptance": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/AcceptanceRequirement"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "A downstream Goal condition evaluated after judgment and Fold."
+              },
               "completion_criteria": {
                 "description": "What done means for an item of this queue; an item's own\n`completion_criteria` overrides it (#1403).",
                 "maxLength": 500,
                 "minLength": 1,
                 "type": "string"
+              },
+              "evidence_requirements": {
+                "description": "Structured evidence requirements verified by Aidash for every item\nin this queue (ADR 0211, #1558).",
+                "items": {
+                  "$ref": "#/components/schemas/EvidenceRequirement"
+                },
+                "maxItems": 64,
+                "type": "array"
               },
               "members": {
                 "items": {
@@ -70489,6 +73143,12 @@
               "child_task_id": {
                 "format": "uuid",
                 "type": ["string", "null"]
+              },
+              "deliveries": {
+                "items": {
+                  "$ref": "#/components/schemas/DeliveryView"
+                },
+                "type": "array"
               },
               "error": {
                 "type": ["string", "null"]
@@ -70732,6 +73392,13 @@
               "completion_criteria": {
                 "type": ["string", "null"]
               },
+              "evidence_requirements": {
+                "items": {
+                  "$ref": "#/components/schemas/EvidenceRequirement"
+                },
+                "maxItems": 64,
+                "type": "array"
+              },
               "inputs": {
                 "items": {
                   "type": "string"
@@ -70981,6 +73648,22 @@
                   }
                 ]
               },
+              "migration_mode": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TopologyMigrationMode"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "migrations": {
+                "items": {
+                  "$ref": "#/components/schemas/ThreadTopologyMigration"
+                },
+                "type": "array"
+              },
               "participants": {
                 "items": {
                   "$ref": "#/components/schemas/CardParticipantActivity"
@@ -71033,6 +73716,12 @@
                     "type": "null"
                   }
                 ]
+              },
+              "work_pieces": {
+                "items": {
+                  "$ref": "#/components/schemas/TopologyWorkPiece"
+                },
+                "type": "array"
               },
               "work_queues": {
                 "items": {
@@ -71119,6 +73808,93 @@
             "enum": ["awake", "asleep", "waiting_on_person", "failed"],
             "type": "string"
           },
+          "ThreadTopologyMigration": {
+            "properties": {
+              "from_revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "id": {
+                "type": "string"
+              },
+              "mappings": {
+                "default": [],
+                "items": {
+                  "$ref": "#/components/schemas/ThreadTopologyMigrationMapping"
+                },
+                "type": "array"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              },
+              "to_revision": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "id",
+              "reason",
+              "from_revision",
+              "to_revision",
+              "mappings",
+              "status"
+            ],
+            "type": "object"
+          },
+          "ThreadTopologyMigrationDestination": {
+            "properties": {
+              "holder": {
+                "type": "string"
+              },
+              "units": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["holder"],
+            "type": "object"
+          },
+          "ThreadTopologyMigrationMapping": {
+            "properties": {
+              "destinations": {
+                "default": [],
+                "items": {
+                  "$ref": "#/components/schemas/ThreadTopologyMigrationDestination"
+                },
+                "type": "array"
+              },
+              "overlap_reason": {
+                "type": ["string", "null"]
+              },
+              "retire_reason": {
+                "type": ["string", "null"]
+              },
+              "select_holder": {
+                "type": ["string", "null"]
+              },
+              "sources": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "units": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["sources", "destinations"],
+            "type": "object"
+          },
           "ThreadTopologyRevision": {
             "properties": {
               "document": {
@@ -71179,6 +73955,10 @@
               "why_entry_exit"
             ],
             "type": "object"
+          },
+          "TopologyMigrationMode": {
+            "enum": ["automatic", "approval_required", "fixed"],
+            "type": "string"
           },
           "TopologyParticipant": {
             "anyOf": [
@@ -71334,6 +74114,18 @@
               }
             },
             "required": ["id", "participants", "writers", "ask", "pass", "why"],
+            "type": "object"
+          },
+          "TopologyWorkPiece": {
+            "properties": {
+              "holder": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "holder"],
             "type": "object"
           },
           "Verdict": {
@@ -72515,6 +75307,12 @@
         "definitions": {
           "LayerUsage": {
             "properties": {
+              "allocated_bytes": {
+                "description": "The full Space charge, including an outstanding growth reservation.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
               "discarded_at": {
                 "format": "date-time",
                 "type": ["string", "null"]
@@ -72532,6 +75330,20 @@
               "may_discard": {
                 "type": "boolean"
               },
+              "offloaded": {
+                "type": "boolean"
+              },
+              "readable_version": {
+                "type": ["boolean", "null"]
+              },
+              "storage_ceiling_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "storage_notice": {
+                "type": ["string", "null"]
+              },
               "task_id": {
                 "format": "uuid",
                 "type": "string"
@@ -72545,17 +75357,30 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": ["integer", "null"]
+              },
+              "volume_reason": {
+                "type": ["string", "null"]
+              },
+              "volume_status": {
+                "type": ["string", "null"]
               }
             },
             "required": [
               "layer_id",
               "task_id",
               "used_bytes",
+              "allocated_bytes",
+              "storage_ceiling_bytes",
+              "storage_notice",
+              "offloaded",
               "may_clear",
               "unsaved",
               "may_discard",
               "discarded_at",
-              "discarded_by"
+              "discarded_by",
+              "volume_status",
+              "volume_reason",
+              "readable_version"
             ],
             "type": "object"
           }
@@ -75138,5 +77963,576 @@
     },
     "source": "server/src/apps/workspaces/views/management.rs",
     "uuid_parameters": ["id"]
+  },
+  {
+    "json": true,
+    "method": "POST",
+    "name": "peer-topology-migration-apply",
+    "path": "/federation/v0.1/scoped/execution/topology-migrations/apply",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "TopologyMigrationParticipantPhase": {
+            "description": "Durable phase on a participating Node for one Topology Migration.",
+            "oneOf": [
+              {
+                "properties": {
+                  "phase": {
+                    "enum": ["prepared"],
+                    "type": "string"
+                  },
+                  "prepared_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  }
+                },
+                "required": ["phase", "prepared_at"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "phase": {
+                    "enum": ["refused"],
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "refused_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  }
+                },
+                "required": ["phase", "reason", "refused_at"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "applied_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "local_stop_preserved": {
+                    "type": "boolean"
+                  },
+                  "phase": {
+                    "enum": ["committed"],
+                    "type": "string"
+                  }
+                },
+                "required": ["phase", "applied_at", "local_stop_preserved"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "phase": {
+                    "enum": ["aborted"],
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "resumed_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  }
+                },
+                "required": ["phase", "reason", "resumed_at"],
+                "type": "object"
+              }
+            ]
+          },
+          "TopologyMigrationParticipantRecord": {
+            "description": "Durable participant-side record of a prepared or settled migration share.",
+            "properties": {
+              "coordinator": {
+                "type": "string"
+              },
+              "grant_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "migration_id": {
+                "type": "string"
+              },
+              "participant": {
+                "type": "string"
+              },
+              "paused_pieces": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array",
+                "uniqueItems": true
+              },
+              "phase": {
+                "$ref": "#/components/schemas/TopologyMigrationParticipantPhase"
+              },
+              "plan_digest": {
+                "type": "string"
+              },
+              "stop_tasks": {
+                "items": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "type": "array",
+                "uniqueItems": true
+              },
+              "task_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              }
+            },
+            "required": [
+              "migration_id",
+              "coordinator",
+              "participant",
+              "plan_digest",
+              "paused_pieces",
+              "stop_tasks",
+              "grant_id",
+              "phase"
+            ],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/TopologyMigrationParticipantRecord"
+        }
+      }
+    },
+    "source": "server/src/apps/identity/views/execution.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": true,
+    "method": "POST",
+    "name": "peer-topology-migration-outcome",
+    "path": "/federation/v0.1/scoped/execution/topology-migrations/outcome",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "TopologyMigrationOutcome": {
+            "description": "Coordinator decision returned to an authenticated participant on re-read.",
+            "oneOf": [
+              {
+                "properties": {
+                  "outcome": {
+                    "enum": ["pending"],
+                    "type": "string"
+                  }
+                },
+                "required": ["outcome"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "decided_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "outcome": {
+                    "enum": ["committed"],
+                    "type": "string"
+                  }
+                },
+                "required": ["outcome", "decided_at"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "decided_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "outcome": {
+                    "enum": ["aborted"],
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                },
+                "required": ["outcome", "reason", "decided_at"],
+                "type": "object"
+              }
+            ]
+          },
+          "TopologyMigrationRereadResponse": {
+            "additionalProperties": false,
+            "description": "Coordinator-to-participant re-read reply.",
+            "properties": {
+              "migration_id": {
+                "type": "string"
+              },
+              "outcome": {
+                "$ref": "#/components/schemas/TopologyMigrationOutcome"
+              },
+              "plan_digest": {
+                "type": "string"
+              }
+            },
+            "required": ["migration_id", "plan_digest", "outcome"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/TopologyMigrationRereadResponse"
+        }
+      }
+    },
+    "source": "server/src/apps/identity/views/execution.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": true,
+    "method": "POST",
+    "name": "peer-topology-migration-prepare",
+    "path": "/federation/v0.1/scoped/execution/topology-migrations/prepare",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "TopologyMigrationNodeReadiness": {
+            "description": "Readiness reported by an affected Node during preparation.",
+            "oneOf": [
+              {
+                "properties": {
+                  "status": {
+                    "enum": ["pending"],
+                    "type": "string"
+                  }
+                },
+                "required": ["status"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "prepared_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "prepared_digest": {
+                    "type": "string"
+                  },
+                  "status": {
+                    "enum": ["ready"],
+                    "type": "string"
+                  }
+                },
+                "required": ["status", "prepared_digest", "prepared_at"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "reason": {
+                    "type": "string"
+                  },
+                  "refused_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "status": {
+                    "enum": ["refused"],
+                    "type": "string"
+                  }
+                },
+                "required": ["status", "reason", "refused_at"],
+                "type": "object"
+              }
+            ]
+          },
+          "TopologyMigrationPrepareResponse": {
+            "additionalProperties": false,
+            "description": "Participant-to-coordinator readiness reply.",
+            "properties": {
+              "migration_id": {
+                "type": "string"
+              },
+              "participant": {
+                "type": "string"
+              },
+              "plan_digest": {
+                "type": "string"
+              },
+              "readiness": {
+                "$ref": "#/components/schemas/TopologyMigrationNodeReadiness"
+              }
+            },
+            "required": [
+              "migration_id",
+              "participant",
+              "plan_digest",
+              "readiness"
+            ],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/TopologyMigrationPrepareResponse"
+        }
+      }
+    },
+    "source": "server/src/apps/identity/views/execution.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "POST",
+    "name": "duty-event-redeliver",
+    "path": "/api/duties/{id}/events/{event}/redeliver",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "DutyEvent": {
+            "description": "One event a Duty received.",
+            "properties": {
+              "attempts": {
+                "format": "int32",
+                "type": "integer"
+              },
+              "cause_duty_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "cause_task_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "chain_depth": {
+                "format": "int32",
+                "type": "integer"
+              },
+              "duty_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "event_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "event_key": {
+                "type": ["string", "null"]
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "next_retry_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "outcome": {
+                "$ref": "#/components/schemas/EventOutcome"
+              },
+              "payload": {},
+              "payload_visible": {
+                "type": "boolean"
+              },
+              "reason": {
+                "type": ["string", "null"]
+              },
+              "received_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "redelivered_from": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "router": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/RouterAction"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "What the Duty's Router decided, once it has (#1011 D3)."
+              },
+              "seq": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "source": {
+                "$ref": "#/components/schemas/EventSource"
+              },
+              "task_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "topic": {
+                "type": ["string", "null"]
+              },
+              "trigger_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "duty_id",
+              "trigger_id",
+              "seq",
+              "source",
+              "event_id",
+              "chain_depth",
+              "attempts",
+              "received_at",
+              "payload",
+              "payload_visible",
+              "outcome",
+              "reason",
+              "task_id"
+            ],
+            "type": "object"
+          },
+          "EventOutcome": {
+            "description": "What became of one event.",
+            "oneOf": [
+              {
+                "description": "Recorded in `duty_events` and waiting to be decided (#1656).",
+                "enum": ["pending"],
+                "type": "string"
+              },
+              {
+                "description": "Replaced by a newer event with the same key under `latest_per_key` (#1656).",
+                "enum": ["superseded"],
+                "type": "string"
+              },
+              {
+                "description": "Filtered out before starting a Task (#1656).",
+                "enum": ["filtered"],
+                "type": "string"
+              },
+              {
+                "description": "It started a new Task of the Duty.",
+                "enum": ["started"],
+                "type": "string"
+              },
+              {
+                "description": "It woke the Task that booked it.",
+                "enum": ["delivered"],
+                "type": "string"
+              },
+              {
+                "description": "It started nothing; the reason says why.",
+                "enum": ["skipped"],
+                "type": "string"
+              },
+              {
+                "description": "Starting its Task was refused, or its Router failed; the reason says why.",
+                "enum": ["failed"],
+                "type": "string"
+              },
+              {
+                "description": "The Duty's Router is deciding what it does (#1011 D3).",
+                "enum": ["routing"],
+                "type": "string"
+              },
+              {
+                "description": "The Router dropped it, or a Watcher reported more than a run may.",
+                "enum": ["dropped"],
+                "type": "string"
+              },
+              {
+                "description": "The Router did the work itself.",
+                "enum": ["acted"],
+                "type": "string"
+              }
+            ]
+          },
+          "EventSource": {
+            "description": "How an event entered a Duty's durable intake (#1656).",
+            "enum": [
+              "webhook",
+              "duty_completed",
+              "node_event",
+              "watcher",
+              "topic",
+              "delayed"
+            ],
+            "type": "string"
+          },
+          "RouterAction": {
+            "description": "What a Router decided about one event.",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "description": "Nothing more happens. (Struct variants, so `deny_unknown_fields`\nrefuses extra fields beside the tag.)",
+                "properties": {
+                  "action": {
+                    "enum": ["drop"],
+                    "type": "string"
+                  }
+                },
+                "required": ["action"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "The script did the work itself.",
+                "properties": {
+                  "action": {
+                    "enum": ["act"],
+                    "type": "string"
+                  }
+                },
+                "required": ["action"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Start a model Task in the Duty's Thread. The Task keeps the Duty's\nown title; the Router's title and description reach the Agent only\nas data, beside the event they were computed from.",
+                "properties": {
+                  "action": {
+                    "enum": ["task"],
+                    "type": "string"
+                  },
+                  "description": {
+                    "default": "",
+                    "type": "string"
+                  },
+                  "title": {
+                    "type": "string"
+                  }
+                },
+                "required": ["action", "title", "description"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Hand the input to an open Task of the Duty and wake it.",
+                "properties": {
+                  "action": {
+                    "enum": ["deliver"],
+                    "type": "string"
+                  },
+                  "input": {
+                    "type": "string"
+                  },
+                  "task_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": ["action", "task_id", "input"],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/DutyEvent"
+        }
+      }
+    },
+    "source": "server/src/apps/workspaces/views/duty_events.rs",
+    "uuid_parameters": ["event", "id"]
   }
 ]

@@ -43,6 +43,40 @@ fn node_names_refuse_other_forms(#[case] value: &str) {
 	assert!(NodeName::parse(value).is_err(), "{value}");
 }
 
+#[rstest]
+#[case::name("silent-owl-0civ1vjb")]
+#[case::local_address("aidash://books/silent-owl-0civ1vjb")]
+fn tool_nodes_accept_both_local_forms(#[case] value: &str) {
+	let deployment = DeploymentId::parse("aidash://books").unwrap();
+	assert_eq!(
+		deployment.parse_tool_node(value).unwrap(),
+		"silent-owl-0civ1vjb"
+	);
+}
+
+#[rstest]
+#[case::foreign(
+	"aidash://other/silent-owl-0civ1vjb",
+	"This tool can only use Nodes of this Deployment. Use another way to reach a Node of another Deployment."
+)]
+#[case::wrong_scheme(
+	"https://books/silent-owl-0civ1vjb",
+	r#"pass the Node name "silent-owl-0civ1vjb", not its address"#
+)]
+#[case::extra_segment(
+	"aidash://books/extra/silent-owl-0civ1vjb",
+	r#"pass the Node name "silent-owl-0civ1vjb", not its address"#
+)]
+#[case::missing_name("aidash://books/",
+	r#"a Node name is <adjective>-<noun>-<8 characters>. Pass the Node name, for example "able-oak-abcd1234"."#)]
+fn invalid_tool_nodes_explain_the_next_step(#[case] value: &str, #[case] message: &str) {
+	let deployment = DeploymentId::parse("aidash://books").unwrap();
+	assert_eq!(
+		deployment.parse_tool_node(value),
+		Err(Error::Invalid(message.into()))
+	);
+}
+
 #[test]
 fn node_addresses_round_trip() {
 	let address = NodeAddress::parse("aidash://brave-otter/able-oak-abcd1234").unwrap();

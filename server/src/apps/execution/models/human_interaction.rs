@@ -1,4 +1,8 @@
 //! Human requests and their answers on caller-owned native transactions.
+mod handover;
+#[cfg(test)]
+mod tests;
+
 use super::HumanRequest;
 use crate::apps::execution::serializers::human_requests::HumanRequest as Contract;
 use crate::{Error, Result};
@@ -233,6 +237,17 @@ impl HumanRequest {
 		Ok(serde_json::from_value(
 			QueryRow::from_backend_row(row).data,
 		)?)
+	}
+
+	/// Transfer pending or unconsumed in-flight information questions from
+	/// `from_run` to `to_run` inside an authorized atomic local handoff before
+	/// ending `from_run` (ADR 0213).
+	pub(crate) async fn transfer_questions(
+		tx: &mut dyn TransactionExecutor,
+		from_run: Uuid,
+		to_run: Uuid,
+	) -> Result<()> {
+		handover::transfer_questions(tx, from_run, to_run).await
 	}
 }
 
