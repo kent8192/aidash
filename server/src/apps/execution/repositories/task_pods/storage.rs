@@ -119,10 +119,9 @@ pub(crate) async fn write_hold(store: &Store, tenant: &str, task: Uuid) -> Resul
 
 /// Pin old Layers before the process can accept settings changes. A previous
 /// operator may have expanded one above today's default.
-pub(crate) async fn pin_existing(
-	tx: &mut dyn TransactionExecutor,
-	policy: &PodCapacityPolicy,
-) -> Result<()> {
+pub(crate) async fn pin_existing(store: &Store, policy: &PodCapacityPolicy) -> Result<()> {
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
+	let mut tx = store.pool.begin(&scope).await?;
 	let mut ceilings = std::collections::HashMap::new();
 	loop {
 		let rows = TaskLayer::objects()
@@ -130,10 +129,11 @@ pub(crate) async fn pin_existing(
 			.order_by(&["id"])
 			.limit(128)
 			.select_for_update()
-			.all_with_executor(tx)
+			.all_with_executor(&mut *tx)
 			.await
 			.map_err(DbError::from)?;
 		if rows.is_empty() {
+			tx.commit().await?;
 			return Ok(());
 		}
 		for mut layer in rows {
@@ -142,7 +142,7 @@ pub(crate) async fn pin_existing(
 				None => {
 					let effective =
 						crate::apps::identity::repositories::execution_settings::task_pod_capacity(
-							tx,
+							&mut *tx,
 							&layer.tenant,
 							policy,
 						)
@@ -154,7 +154,7 @@ pub(crate) async fn pin_existing(
 			};
 			layer.storage_ceiling_bytes = Some(layer.storage_bytes.max(ceiling));
 			TaskLayer::objects()
-				.save_with_executor(tx, &layer)
+				.save_with_executor(&mut *tx, &layer)
 				.await
 				.map_err(DbError::from)?;
 		}

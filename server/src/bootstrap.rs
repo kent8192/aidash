@@ -164,12 +164,12 @@ async fn initialize_as(
 				&config.scratch_policy.task_pods,
 			)
 			.await?;
+			tx.commit().await?;
 			crate::apps::execution::repositories::task_pods::storage::pin_existing(
-				&mut *tx,
+				&store,
 				&config.scratch_policy.task_pods,
 			)
 			.await?;
-			tx.commit().await?;
 			store
 		}
 		DatabaseSource::Provided(connection) => {
