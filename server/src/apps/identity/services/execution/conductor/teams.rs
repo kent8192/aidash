@@ -562,6 +562,7 @@ async fn conduct_inner(
 	// for the same id takes over its Layer unless the Conductor asked for a
 	// fresh start (#1384 decision 5).
 	let mut replaced: BTreeMap<String, Uuid> = BTreeMap::new();
+	let mut layer_notices = Vec::new();
 	let fresh = input["from"].as_str() == Some("fresh");
 	let mut pending_instructions = BTreeMap::new();
 	if let Some(mut state) = previous {
@@ -859,17 +860,26 @@ async fn conduct_inner(
 				None,
 			)
 			.await?;
-		if !fresh
-			&& let Some(&old) = replaced.get(&id)
+		if let Some(&old) = replaced.get(&id)
 			&& old != child
-			&& !completed(management.access, old).await?
 		{
-			crate::apps::execution::repositories::task_pods::hand_over(
-				management.access.tx.native_mut(),
-				old,
-				child,
-			)
-			.await?;
+			use crate::apps::execution::repositories::task_pods;
+			if let Some(notice) =
+				task_pods::inspection::restart_notice(&f.store, &mut **management.access.tx, old)
+					.await?
+			{
+				if !fresh {
+					return Err(Error::Conflict(format!(
+						"Participant {id} cannot continue from Task {old}. {notice} Final writes cannot be verified. Choose from: \"fresh\" to start from the Space Base."
+					)));
+				}
+				layer_notices.push(
+					json!({"participant": id, "task_id":old, "reason":notice,"from":"fresh"}),
+				);
+			}
+			if !fresh && !completed(management.access, old).await? {
+				task_pods::hand_over(management.access.tx.native_mut(), old, child).await?;
+			}
 		}
 		let receiver: Option<Uuid> = native::query_scalar(
 			&Query::select()
@@ -970,7 +980,10 @@ async fn conduct_inner(
 	let instructions = serde_json::from_value::<Option<_>>(input["playbook_instructions"].clone())?
 		.unwrap_or(pending_instructions);
 	runtime.started_at.get_or_insert_with(chrono::Utc::now);
-	let result = handoff.result(revision + 1);
+	let mut result = handoff.result(revision + 1);
+	if !layer_notices.is_empty() && result.is_object() {
+		result["task_layers"] = json!(layer_notices);
+	}
 	let mut state = Saved {
 		document: doc,
 		revision: revision + 1,

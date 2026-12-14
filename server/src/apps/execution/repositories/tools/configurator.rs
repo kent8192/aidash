@@ -4,7 +4,7 @@ mod review;
 use crate::{
 	Error, Result, apps::identity::services::configurator::Caller, federation::Federation,
 };
-use aidash_application::tools::configurator::route;
+use aidash_application::tools::configurator::{normalize_nodes, route};
 use aidash_domain::{Run, tool::configurator::permits};
 use futures_util::StreamExt;
 use reinhardt::{InjectionContext, Request, http::Handler};
@@ -480,11 +480,17 @@ fn append(config: &mut Value, field: &str, value: Value) -> Result<()> {
 	Ok(())
 }
 
-pub(super) async fn execute(f: &Federation, run: &Run, name: &str, input: Value) -> Result<Value> {
+pub(super) async fn execute(
+	f: &Federation,
+	run: &Run,
+	name: &str,
+	mut input: Value,
+) -> Result<Value> {
 	let api = Api {
 		runtime: f,
 		caller: Caller::from_run(f, run).await?,
 	};
+	normalize_nodes(&f.store.deployment, name, &mut input)?;
 	match name {
 		"aidash_api" => {
 			api.call(

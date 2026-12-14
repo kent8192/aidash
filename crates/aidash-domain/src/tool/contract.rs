@@ -659,6 +659,8 @@ pub fn builtin_reach(name: &str) -> Option<ToolReach> {
 		| "duty_delete"
 		| "duty_list"
 		| "duty_notify"
+		| "event_emit"
+		| "event_cancel"
 		| "playbook_draft"
 		| "node_create"
 		| "node_delete"
@@ -1037,6 +1039,11 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			behavior.tool_call_approval = true;
 			contract.disclosure = DisclosureBoundary::External;
 		}
+		// Delayed emit and cancellation cannot replay safely against firing,
+		// replacement, or cancellation on the same `(node, topic, key)`.
+		"event_emit" | "event_cancel" => {
+			behavior.effect = ToolEffect::Unsafe;
+		}
 		_ => return None,
 	}
 	Some(contract)
@@ -1117,6 +1124,8 @@ pub const ALL_BUILTINS: &[&str] = &[
 	"duty_delete",
 	"duty_list",
 	"duty_notify",
+	"event_emit",
+	"event_cancel",
 	"node_create",
 	"node_delete",
 	"aidash_api",
@@ -1502,6 +1511,8 @@ mod tests {
 					"duty_delete",
 					"duty_list",
 					"duty_notify",
+					"event_emit",
+					"event_cancel",
 					"playbook_draft",
 					"node_create",
 					"setting_request",

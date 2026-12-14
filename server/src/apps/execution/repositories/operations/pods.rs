@@ -323,6 +323,16 @@ pub(crate) async fn recheck_attachment_space(
 			"Task Scratch Space changed".into(),
 		));
 	}
+	// A replacement Pod can serve the same Scratch Space. Publish only the
+	// bytes or Goal evidence read under the current placement and authority.
+	// Forbidden pauses the Run for a resume. A Conflict here would not retry:
+	// the worker classifies it as `ExecutionFailure::Other` and fails the Run.
+	if pod.settings != current.settings
+		|| pod.credential != current.credential
+		|| pod.runtime.execution_fence() != current.runtime.execution_fence()
+	{
+		return Err(aidash_application::Error::Forbidden);
+	}
 	Ok(())
 }
 
@@ -676,7 +686,24 @@ impl PodOperationRepository for Repository<'_> {
 			return Ok(false);
 		}
 		let mut result = result.clone();
-		if result["dispatch_pending"] == true && prior["runner_acknowledged"] == true {
+		if state == "uncertain" && result["dispatch_pending"] == true {
+			// Losing the placement ends the original dispatch. Keep the intent
+			// through the receipt checks above, then retire its retry markers.
+			if prior["dispatch_pending"] != true
+				|| prior["execution_fence"] != result["execution_fence"]
+			{
+				tx.commit().await?;
+				return Ok(false);
+			}
+			let object = result
+				.as_object_mut()
+				.expect("dispatch intent is an object");
+			object.remove("dispatch_pending");
+			object.remove("pod_admission_pending");
+			object.remove("waiting_reason");
+			object.insert("effects_may_have_occurred".into(), Value::Bool(true));
+			object.insert("termination_confirmed".into(), Value::Bool(false));
+		} else if result["dispatch_pending"] == true && prior["runner_acknowledged"] == true {
 			// The dispatch intent already exists. Update only pre-dispatch
 			// metadata while the row is still pending, preserving any receipt.
 			if expected != "submitted" || state != expected || prior["dispatch_pending"] != true {

@@ -185,3 +185,139 @@ fn only_a_trigger_that_names_its_sender_names_it() {
 	assert!(!open.names(&partner));
 	assert!(!TriggerKind::Webhook.names(&partner));
 }
+
+#[rstest]
+fn durable_intake_outcomes_sources_and_modes_round_trip() {
+	for outcome in [
+		EventOutcome::Pending,
+		EventOutcome::Superseded,
+		EventOutcome::Filtered,
+	] {
+		assert_eq!(EventOutcome::parse(outcome.as_str()).unwrap(), outcome);
+	}
+	for source in [
+		EventSource::Webhook,
+		EventSource::DutyCompleted,
+		EventSource::NodeEvent,
+		EventSource::Watcher,
+		EventSource::Topic,
+		EventSource::Delayed,
+	] {
+		assert_eq!(EventSource::parse(source.as_str()).unwrap(), source);
+	}
+	for mode in [WhileBusy::Skip, WhileBusy::All, WhileBusy::LatestPerKey] {
+		assert_eq!(WhileBusy::parse(mode.as_str()).unwrap(), mode);
+	}
+}
+
+#[rstest]
+fn create_trigger_restricts_latest_per_key_to_topic_triggers() {
+	let node = crate::nodes::NodeName::derived("intake-node").to_string();
+	let topic_latest: CreateTrigger = serde_json::from_value(serde_json::json!({
+		"kind": "topic",
+		"node": node,
+		"topic": "builds",
+		"while_busy": "latest_per_key",
+		"allow_own_events": true
+	}))
+	.unwrap();
+	assert!(topic_latest.validate().is_ok());
+	assert!(topic_latest.allow_own_events);
+
+	for kind in [
+		TriggerKind::Webhook,
+		TriggerKind::DutyCompleted {
+			source_duty_id: Uuid::new_v4(),
+		},
+		TriggerKind::NodeEvent { from_node: None },
+	] {
+		let trigger = CreateTrigger {
+			kind,
+			while_busy: WhileBusy::LatestPerKey,
+			allow_own_events: false,
+		};
+		assert!(trigger.validate().is_err());
+	}
+
+	let default_webhook: CreateTrigger =
+		serde_json::from_value(serde_json::json!({"kind": "webhook"})).unwrap();
+	assert_eq!(default_webhook.while_busy, WhileBusy::Skip);
+	assert!(!default_webhook.allow_own_events);
+	assert!(default_webhook.validate().is_ok());
+}
+
+#[rstest]
+fn event_task_description_formats_topic_and_delayed_with_metadata() {
+	let node = crate::nodes::NodeName::derived("topic-node").to_string();
+	let now = DateTime::parse_from_rfc3339("2026-12-01T12:00:00Z")
+		.unwrap()
+		.with_timezone(&Utc);
+	let event_id = Uuid::new_v4();
+	let delayed = DutyEvent {
+		id: Uuid::new_v4(),
+		duty_id: Uuid::new_v4(),
+		trigger_id: Uuid::new_v4(),
+		seq: 1,
+		source: EventSource::Delayed,
+		topic: Some("timeouts".into()),
+		event_key: Some("order-42".into()),
+		event_id,
+		cause_task_id: None,
+		cause_duty_id: None,
+		chain_depth: 1,
+		redelivered_from: None,
+		attempts: 0,
+		next_retry_at: None,
+		received_at: now,
+		payload: serde_json::json!({"order": 42}),
+		payload_visible: true,
+		outcome: EventOutcome::Pending,
+		reason: None,
+		task_id: None,
+		router: None,
+	};
+	let kind = TriggerKind::Topic {
+		node,
+		topic: "timeouts".into(),
+	};
+	let desc = event_task_description("Handle timeouts.", &delayed, &kind, None);
+	let (_, body) = desc.split_once("<event trust=\"data\">\n").unwrap();
+	let parsed: Value = serde_json::from_str(body.strip_suffix("\n</event>").unwrap()).unwrap();
+	assert_eq!(parsed["source"], "delayed");
+	assert_eq!(parsed["topic"], "timeouts");
+	assert_eq!(parsed["key"], "order-42");
+	assert_eq!(parsed["event_id"], event_id.to_string());
+	assert!(parsed["deliver_at"].is_string());
+	assert_eq!(parsed["payload"]["order"], 42);
+}
+
+#[rstest]
+fn topic_and_event_key_trim_and_enforce_256_bytes() {
+	let node = crate::nodes::NodeName::derived("trim-node").to_string();
+	let mut trigger: CreateTrigger = serde_json::from_value(serde_json::json!({
+		"kind": "topic",
+		"node": node,
+		"topic": "  builds  "
+	}))
+	.unwrap();
+	trigger.normalize();
+	assert!(trigger.validate().is_ok());
+	assert_eq!(
+		trigger.kind,
+		TriggerKind::Topic {
+			node,
+			topic: "builds".into(),
+		}
+	);
+
+	assert_eq!(normalize_event_key(None).unwrap(), None);
+	assert_eq!(normalize_event_key(Some("   ")).unwrap(), None);
+	assert_eq!(
+		normalize_event_key(Some("  corr-1  ")).unwrap(),
+		Some("corr-1".to_owned())
+	);
+	let max_key = "k".repeat(MAX_KEY_BYTES);
+	assert_eq!(normalize_event_key(Some(&max_key)).unwrap(), Some(max_key));
+	let too_long = "k".repeat(MAX_KEY_BYTES + 1);
+	assert!(normalize_event_key(Some(&too_long)).is_err());
+}

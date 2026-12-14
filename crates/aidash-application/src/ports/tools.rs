@@ -258,6 +258,9 @@ pub trait ToolOperations: Send + Sync {
 	fn is_remote_receiver(&self) -> bool {
 		false
 	}
+	/// The Deployment executing the tool, which may differ from the Run's Home.
+	fn deployment(&self) -> aidash_domain::nodes::DeploymentId;
+
 	/// Execute one cell in this Run's isolated Journal Query session.
 	async fn journal_query(
 		&self,

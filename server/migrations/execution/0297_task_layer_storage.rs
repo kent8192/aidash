@@ -7,8 +7,8 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0294_task_layer_storage", "execution")
-		.add_dependency("execution", "0293_egress_attachment_deadline")
+	Migration::new("0297_task_layer_storage", "execution")
+		.add_dependency("execution", "0296_tenant_references")
 		.atomic(true)
 		.add_operation(Operation::AddColumn {
 			table: "execution_task_layers".into(),

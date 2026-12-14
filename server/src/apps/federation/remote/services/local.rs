@@ -410,7 +410,10 @@ async fn dispatch(
 			};
 			let input = input!(body, NodeEventInput);
 			respond(
-				boxed(|| receive_from_node(&f, admitted, input.trigger_id, input.payload)).await,
+				boxed(|| {
+					receive_from_node(&f, admitted, input.trigger_id, input.payload, input.cause)
+				})
+				.await,
 			)
 		}
 		(

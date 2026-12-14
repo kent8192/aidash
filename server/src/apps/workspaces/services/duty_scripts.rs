@@ -19,7 +19,7 @@ use aidash_domain::{
 	TaskStatus,
 	duties::{
 		Duty, Halt, Tick, TickStatus,
-		events::{self, DutyEvent, EventOutcome, TriggerKind},
+		events::{self, DutyEvent, EventOutcome, EventSource, TriggerKind},
 		scripts::{self, Invocation, Role, RouterAction, Script},
 	},
 };
@@ -251,7 +251,16 @@ async fn watcher_failed(
 			EventOutcome::Failed,
 			format!("Watcher: {reason}"),
 		);
-		event_repository::insert_event(&mut tx, tenant, duty.thread_id, &event, None).await
+		event_repository::insert_event(
+			&mut tx,
+			tenant,
+			duty.thread_id,
+			&event,
+			None,
+			event_repository::StorageCheck::Unchecked,
+		)
+		.await?;
+		Ok(())
 	}
 	.await;
 	match result {
@@ -304,12 +313,25 @@ fn script_event(
 	outcome: EventOutcome,
 	reason: String,
 ) -> DutyEvent {
+	let id = Uuid::now_v7();
 	DutyEvent {
-		id: Uuid::now_v7(),
+		id,
 		duty_id: duty.id,
 		trigger_id: duty.id,
+		seq: 0,
+		source: EventSource::Watcher,
+		topic: None,
+		event_key: None,
+		event_id: id,
+		cause_task_id: None,
+		cause_duty_id: None,
+		chain_depth: 0,
+		redelivered_from: None,
+		attempts: 0,
+		next_retry_at: None,
 		received_at: now,
 		payload: Value::Null,
+		payload_visible: true,
 		outcome,
 		reason: Some(reason),
 		task_id: None,
@@ -390,12 +412,24 @@ async fn settle(f: &Federation, script: &repository::Ended, now: DateTime<Utc>) 
 							duty.thread_id,
 							&event,
 							None,
+							event_repository::StorageCheck::Unchecked,
 						)
 						.await?;
 					}
 					for payload in found.events {
-						event_repository::enqueue(lease.tx(), tenant, duty.id, None, now, payload)
-							.await?;
+						event_repository::enqueue(
+							lease.tx(),
+							tenant,
+							duty.thread_id,
+							duty.id,
+							None,
+							EventSource::Watcher,
+							None,
+							now,
+							payload,
+							None,
+						)
+						.await?;
 					}
 				}
 				Err(reason) => {
@@ -411,6 +445,7 @@ async fn settle(f: &Federation, script: &repository::Ended, now: DateTime<Utc>) 
 						duty.thread_id,
 						&event,
 						None,
+						event_repository::StorageCheck::Unchecked,
 					)
 					.await?;
 				}
@@ -463,8 +498,15 @@ async fn settle_failed(
 					EventOutcome::Failed,
 					format!("Watcher: {reason}"),
 				);
-				event_repository::insert_event(&mut tx, tenant, duty.thread_id, &event, None)
-					.await?;
+				event_repository::insert_event(
+					&mut tx,
+					tenant,
+					duty.thread_id,
+					&event,
+					None,
+					event_repository::StorageCheck::Unchecked,
+				)
+				.await?;
 			}
 		}
 		Ok(true)
@@ -523,11 +565,11 @@ async fn decide(
 			if let Some(reason) = super::duties::budget_skip(lease, &tenant, duty, now).await? {
 				(EventOutcome::Skipped, Some(reason), None, None)
 			} else {
-				let description = events::routed_task_description(
+				let description = events::event_task_description(
 					&duty.definition.mission,
+					&event,
 					&kind,
-					&event.payload,
-					(title, description),
+					Some((title, description)),
 				);
 				// The Task keeps the Duty's own title: a Router often copies
 				// event fields (a pull request title, a mail subject) into

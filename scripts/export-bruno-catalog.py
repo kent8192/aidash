@@ -122,6 +122,7 @@ ADDITIONS = {
     ("GET", "/api/tenants/{tenant}/org-chart"): ("org-chart", "org_chart"),
     ("POST", "/api/tenants/{tenant}/flows/{root_task}/stop"): ("flow-stop", "org_chart"),
     ("POST", "/federation/v0.1/scoped/duty-events"): ("duty-node-event", "duty_events"),
+    ("POST", "/api/duties/{id}/events/{event}/redeliver"): ("duty-event-redeliver", "server/src/apps/workspaces/views/duty_events.rs"),
 }
 # An existing method/path whose stale catalog spelling predates both normal
 # native exports. This migration is exact; arbitrary name drift still fails.

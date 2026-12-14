@@ -230,7 +230,7 @@ pub(super) async fn replace(
 }
 
 fn unreferenced_version_filter(space: Uuid) -> reinhardt::query::DeleteStatement {
-	// A layer pins its exact versions until that layer is deleted or rebased.
+	// A rebase can move a live Layer. Its older captures still pin their exact versions.
 	let mut stmt = Query::delete();
 	stmt.from_table("execution_space_base_versions")
 		.and_where(Expr::col("scratch_space_id").eq(Expr::value(space)))
@@ -252,6 +252,24 @@ fn unreferenced_version_filter(space: Uuid) -> reinhardt::query::DeleteStatement
 							.equals(("execution_space_base_versions", "id")))
 						.or(Expr::col(("execution_task_layers", "result_version_id"))
 							.equals(("execution_space_base_versions", "id"))),
+				)
+				.to_owned(),
+		))
+		.and_where(Expr::not_exists(
+			Query::select()
+				.expr(Expr::value(1))
+				.from("execution_layer_captures")
+				.and_where(
+					Expr::col(("execution_layer_captures", "tenant"))
+						.equals(("execution_space_base_versions", "tenant")),
+				)
+				.and_where(
+					Expr::col(("execution_layer_captures", "base_version_id"))
+						.equals(("execution_space_base_versions", "id"))
+						.or(
+							Expr::col(("execution_layer_captures", "inherited_version_id"))
+								.equals(("execution_space_base_versions", "id")),
+						),
 				)
 				.to_owned(),
 		));
