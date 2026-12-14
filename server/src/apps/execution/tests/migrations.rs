@@ -11248,7 +11248,10 @@ async fn saved_topologies_become_one_task_playbooks(#[future] fresh_database: Mi
 			("registry", "0125_playbook_definition_lock"),
 			("registry", "0126_queue_wave_read"),
 			("registry", "0127_merge_topology_and_compaction_threshold"),
-			("registry", "0128_merge_topology_and_external_agent_descriptor"),
+			(
+				"registry",
+				"0128_merge_topology_and_external_agent_descriptor",
+			),
 			("workspaces", "0097_playbooks"),
 			("workspaces", "0098_duty_playbook_halt"),
 			("workspaces", "0137_merge_webhook_secrets_and_findings"),
