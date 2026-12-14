@@ -242,6 +242,9 @@ async fn small_start_reserves_once_and_waits_for_the_mount_before_resuming(
 			.unwrap()
 			.is_some()
 	);
+	// The hold lifts after ten recovered seconds on the server's clock: the
+	// Layer machine times it from the first recovered sample it applied.
+	tokio::time::sleep(std::time::Duration::from_secs(10)).await;
 	report(0, 3, 3, 2950);
 	poll().await;
 	assert!(

@@ -67,9 +67,11 @@ impl Pod {
 		.unwrap()
 	}
 
-	/// A Layer that could not be saved: its Pod stopped and five attempts at
-	/// the final copy failed, so the Layer machine left it Unsaved.
+	/// A Layer that could not be saved: its Task ended, its Pod stopped and
+	/// five attempts at the final copy failed, so the Layer machine left it
+	/// Unsaved.
 	async fn unsaved(&self, ended: &Ended) {
+		self.end(ended).await;
 		self.runner.lock().pods.clear();
 		let pool = self.f.store.pool.fixture_driver();
 		sqlx::query(
@@ -816,22 +818,34 @@ async fn waiting_participant_releases_pod_for_reviewer_and_resumes_layer_e2e(#[f
 			.fetch_one(pool)
 			.await
 			.unwrap();
-	let reader_pod_id: Uuid =
-		sqlx::query_scalar("SELECT id FROM execution_task_pods WHERE task_id = $1")
+	let (reader_pod_id, running_generation): (Uuid, i64) =
+		sqlx::query_as("SELECT id, generation FROM execution_task_pods WHERE task_id = $1")
 			.bind(first_run.task_id)
 			.fetch_one(pool)
 			.await
 			.unwrap();
 
-	// Reviewer requests a Pod in the same Scratch Space: reader's idle Pod releases cleanly.
+	// Reviewer requests a Pod in the same Scratch Space: the reader's idle
+	// Layer is stowed. The Layer machine drains its Pod and the outbox saves
+	// the copy and frees the volume after the request (#1731), so the
+	// reviewer retries as the capacity wait says until the room is free.
 	let second_run = delegate_task_in_new_thread(&p, "Reviewer").await;
-	let (status, admitted) = p
-		.shell(
-			second_run.id,
-			json!({"idempotency_key":Uuid::new_v4(),"command":"echo reviewer","expected_revision":1,"timeout_seconds":30}),
-		)
-		.await;
-	assert_eq!(status, 200, "{admitted}");
+	let input = json!({"idempotency_key":Uuid::new_v4(),"command":"echo reviewer","expected_revision":1,"timeout_seconds":30});
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+	let admitted = loop {
+		let (status, admitted) = p.shell(second_run.id, input.clone()).await;
+		if status == 200 {
+			break admitted;
+		}
+		assert_eq!(status, 503, "{admitted}");
+		assert_eq!(admitted["error"]["code"], "TASK_POD_CAPACITY_PENDING");
+		assert_eq!(admitted["error"]["retryable"], true, "{admitted}");
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"the reader's Layer never freed its room: {admitted}"
+		);
+		tokio::time::sleep(Duration::from_millis(200)).await;
+	};
 	let done = p
 		.poll_until(second_run.id, &admitted["operation_id"], &["completed"])
 		.await;
@@ -840,20 +854,24 @@ async fn waiting_participant_releases_pod_for_reviewer_and_resumes_layer_e2e(#[f
 	// The reader's volume was deleted after its copy was saved: the Layer is
 	// Stowed and starts again from that copy (#1731).
 	assert!(p.runner.calls("/v2/layer/release") >= 1);
-	let (stowed, restore_present, live_pods, generation): (bool, bool, i64, i64) = sqlx::query_as(
-		"SELECT l.state = 'stowed', l.restore IS NOT NULL,
+	let (stowed, restore, live_pods, generation): (bool, Option<String>, i64, i64) =
+		sqlx::query_as(
+			"SELECT l.state = 'stowed', l.restore,
 		 (SELECT count(*) FROM execution_task_pods WHERE task_id = l.task_id
 		  AND state IN ('provisioning', 'pooled', 'running', 'draining')),
 		 (SELECT generation FROM execution_task_pods WHERE id = $2)
 		 FROM execution_task_layers l WHERE l.id = $1",
-	)
-	.bind(reader_layer_id)
-	.bind(reader_pod_id)
-	.fetch_one(pool)
-	.await
-	.unwrap();
-	assert!(stowed && restore_present);
+		)
+		.bind(reader_layer_id)
+		.bind(reader_pod_id)
+		.fetch_one(pool)
+		.await
+		.unwrap();
+	assert!(stowed);
+	let restore = restore.expect("the Stow saved a copy");
 	assert_eq!(live_pods, 0);
+	// The stopped incarnation advanced the fence: the next one runs past it.
+	assert!(generation > running_generation);
 
 	// Cleanly end the reviewer's Pod so the reader can boot a fresh Pod on its preserved Layer.
 	let second_ended = Ended {
@@ -901,8 +919,15 @@ async fn waiting_participant_releases_pod_for_reviewer_and_resumes_layer_e2e(#[f
 	.await
 	.unwrap();
 	assert!(
-		resumed_generation > generation,
-		"a new incarnation restored the copy"
+		resumed_generation >= generation && resumed_generation > running_generation,
+		"the reader resumed in a later incarnation of its Pod row"
+	);
+	assert!(
+		p.runner
+			.bodies("/v2/pods/ensure")
+			.iter()
+			.any(|body| body["restore"] == restore.as_str()),
+		"the new incarnation restored the saved copy"
 	);
 	assert!(active);
 
@@ -932,15 +957,18 @@ async fn waiting_participant_live_process_blocks_release_and_notifies_conductor_
 		.await;
 
 	let pool = p.f.store.pool.fixture_driver();
+	// The waiting Task's Card has a Conductor Run: the capacity wait wakes it.
+	let second_run = delegate_task_in_new_thread(&p, "Reviewer blocked by live").await;
 	let conductor_run_id = Uuid::new_v4();
 	let conductor_task_id = Uuid::new_v4();
 	sqlx::query(
-		"INSERT INTO tasks (id, tenant, thread_id, title, description, status, revision, created_by)
-		 SELECT $1, tenant, thread_id, 'Conductor', 'Coordinate', 'RUNNING', 1, created_by
+		"INSERT INTO tasks (id, tenant, thread_id, title, description, status, revision, created_by, owner)
+		 SELECT $1, tenant, thread_id, 'Conductor', 'Coordinate', 'RUNNING', 1, created_by,
+		  COALESCE(owner, created_by)
 		 FROM tasks WHERE id = $2",
 	)
 	.bind(conductor_task_id)
-	.bind(first_run.task_id)
+	.bind(second_run.task_id)
 	.execute(pool)
 	.await
 	.unwrap();
@@ -953,7 +981,7 @@ async fn waiting_participant_live_process_blocks_release_and_notifies_conductor_
 	.bind(conductor_task_id)
 	.bind(aidash_domain::tool::conductor::ID)
 	.bind(waiting_pending_state())
-	.bind(first_run.id)
+	.bind(second_run.id)
 	.execute(pool)
 	.await
 	.unwrap();
@@ -968,7 +996,6 @@ async fn waiting_participant_live_process_blocks_release_and_notifies_conductor_
 	.await
 	.unwrap();
 
-	let second_run = delegate_task_in_new_thread(&p, "Reviewer blocked by live").await;
 	let req = json!({"idempotency_key":Uuid::new_v4(),"command":"echo reviewer","expected_revision":1,"timeout_seconds":30});
 	let (status, refused) = p.shell(second_run.id, req.clone()).await;
 	assert_eq!(status, 503, "{refused}");

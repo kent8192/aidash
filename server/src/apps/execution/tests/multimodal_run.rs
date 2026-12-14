@@ -1473,8 +1473,8 @@ async fn file_pod(f: &mut Federation) -> TestServerGuard {
 						placement["pod_id"].as_str().unwrap_or_default().to_owned(),
 						json!({
 							"pod_id": placement["pod_id"], "task_layer_id": layer,
-							"pod_generation": input["pod_generation"],
-							"task_generation": input["task_generation"],
+							"pod_generation": placement["pod_generation"],
+							"task_generation": placement["task_generation"],
 							"uid": "pod", "node": "node", "ready": true,
 							"claim_uid": format!("claim-{layer}"),
 							"reservation": null, "capacity": null,
