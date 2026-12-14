@@ -3102,6 +3102,7 @@ fn summary_dependencies_keep_a_message_whose_read_result_jev_truncated() {
 
 #[rstest]
 fn only_message_reads_among_thread_records_are_summarizable() {
+	let thread_id = Uuid::from_u128(3);
 	let mut tools = Tools::new();
 	tools.insert("renamed_reader".into(), Arc::new(RecordReader));
 	tools.insert("renamed_observer".into(), Arc::new(Observer));
@@ -3116,21 +3117,30 @@ fn only_message_reads_among_thread_records_are_summarizable() {
 		)
 	};
 	let message = json!({"kind":"message","id":Uuid::from_u128(7)});
-	assert!(summarizable(&event("renamed_reader", message), &tools));
+	assert!(summarizable(
+		&event("renamed_reader", message),
+		&tools,
+		thread_id
+	));
 	// Each of these records is filtered on its own, and a summary rechecks
 	// only message sources, so the events stay verbatim.
 	for kind in ["task", "event", "thread"] {
 		let record = json!({"kind":kind,"id":Uuid::from_u128(8)});
 		assert!(
-			!summarizable(&event("renamed_reader", record), &tools),
+			!summarizable(&event("renamed_reader", record), &tools, thread_id),
 			"{kind}"
 		);
 	}
 	assert!(!summarizable(
 		&event("renamed_observer", json!({"offset":0,"limit":20})),
-		&tools
+		&tools,
+		thread_id
 	));
-	assert!(summarizable(&event("read", json!({"path":"a"})), &tools));
+	assert!(summarizable(
+		&event("read", json!({"path":"a"})),
+		&tools,
+		thread_id
+	));
 }
 
 #[rstest]
