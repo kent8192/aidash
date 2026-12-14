@@ -160,7 +160,7 @@ pub(crate) async fn ended(
 			message: completion.message_id,
 			attachments: message_attachments(&mut **tx, completion.message_id).await?,
 		};
-		if host_return(store, tx, &mut team, card, &tenant, task, &holder, input).await? {
+		if host_return(store, tx, &mut team, &tenant, task, &holder, input).await? {
 			team.persist_in(&mut **tx, card).await?;
 			Box::pin(teams::complete_returned_members_of_thread(store, tx, card)).await?;
 			return Ok(End::HostReturn);
@@ -228,11 +228,9 @@ pub(crate) async fn ended(
 					.status
 					.is_terminal())
 		{
-			let thread = work_queues::notice_thread(&mut **tx, &receiver, card).await?;
 			work_queues::deliver_notice_in(
 				store,
-				tx,
-				thread,
+				&mut **tx,
 				conductor,
 				&stop,
 				format!("{TEAM_NOTICE_PREFIX}orphaned:{}", task.id),
@@ -251,7 +249,6 @@ async fn host_return(
 	store: &Store,
 	tx: &mut native::Transaction,
 	team: &mut Saved,
-	card: Uuid,
 	tenant: &str,
 	task: &Task,
 	holder: &str,
@@ -290,7 +287,6 @@ async fn host_return(
 			store,
 			tx,
 			team,
-			card,
 			notice,
 			format!("{TEAM_NOTICE_PREFIX}host-return:{message}:{index}"),
 		)

@@ -547,10 +547,12 @@ fn host_input(id: u128) -> crate::federation::execution::node_handoff::Confirmed
 	crate::federation::execution::node_handoff::ConfirmedInput {
 		thread: uuid::Uuid::from_u128(id + 100),
 		message: uuid::Uuid::from_u128(id),
-		attachments: vec![crate::federation::execution::node_handoff::ConfirmedAttachment {
-			id: uuid::Uuid::from_u128(id + 200),
-			sha256: format!("{id:064x}"),
-		}],
+		attachments: vec![
+			crate::federation::execution::node_handoff::ConfirmedAttachment {
+				id: uuid::Uuid::from_u128(id + 200),
+				sha256: format!("{id:064x}"),
+			},
+		],
 	}
 }
 
@@ -569,14 +571,26 @@ fn host_return_to_a_node_pins_each_completion_message_and_its_attachments() {
 	work.handoff(&doc, "request").unwrap();
 	// The join waits for b, so the first Host Return stays buffered.
 	let (waiting, notices) = work
-		.host_return(&doc, "a", "first report", &host_input(1), DEFAULT_MAX_ROUNDS)
+		.host_return(
+			&doc,
+			"a",
+			"first report",
+			&host_input(1),
+			DEFAULT_MAX_ROUNDS,
+		)
 		.unwrap();
 	assert!(notices.is_empty());
 	assert!(!waiting.unfinished("a"));
 	assert!(waiting.node_inputs("c", None, &[]).is_empty());
 	let restored: team::Work = serde_json::from_value(json!(waiting)).unwrap();
 	let (mut joined, notices) = restored
-		.host_return(&doc, "b", "second report", &host_input(2), DEFAULT_MAX_ROUNDS)
+		.host_return(
+			&doc,
+			"b",
+			"second report",
+			&host_input(2),
+			DEFAULT_MAX_ROUNDS,
+		)
 		.unwrap();
 	assert_eq!(notices.len(), 1);
 	assert_eq!(notices[0].recipient.as_deref(), Some("c"));

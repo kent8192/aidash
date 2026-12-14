@@ -178,7 +178,10 @@ pub enum Outcome {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Stop {
-	Item { queue: String, item: String },
+	Item {
+		queue: String,
+		item: String,
+	},
 	Participant(String),
 	Subnode,
 	Parent,
