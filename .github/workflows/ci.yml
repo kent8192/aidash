@@ -61,7 +61,7 @@ jobs:
       - name: Test the static checks
         if: steps.scope.outputs.mode == 'full'
         run: python3 -m unittest scripts/test_static_checks.py
-      - name: Check migrations, crate boundaries and file rules without a build or database
+      - name: Check migrations, crate boundaries, conductor journal rules and file rules without a build or database
         if: steps.scope.outputs.mode == 'full'
         run: python3 scripts/static_checks.py all
   gcp-infrastructure:

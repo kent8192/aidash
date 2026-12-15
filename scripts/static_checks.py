@@ -5,7 +5,7 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|runner-codes|flattened-errors|migrations|model-fields|boundaries|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|runner-codes|flattened-errors|migrations|model-fields|boundaries|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
 """
 
 import argparse
@@ -411,7 +411,176 @@ def check_provenance_projection(root):
     return errors
 
 
+CONDUCTOR_DIR = "server/src/apps/identity/services/execution/conductor"
+EFFECT_APPLIER = "journal/effects.rs"
+
+QUEUE_WRITE = re.compile(
+    r"\.(?:state\.items|executions)\s*(?:\.\s*(?:get_mut|insert|remove|clear|retain|values_mut|iter_mut|entry)\s*\(|=(?!=))"
+    r"|&\s*mut\s+[\w.()\[\]]*\.(?:state\.items|executions)\b"
+    r"|\.(?:state\.(?:close|enqueue_entries|set_source_task)|on_item_settled)\s*\("
+    r"|\.phase\s*=(?!=)"
+    r"|\.status\s*=\s*(?:[a-z_][a-z0-9_]*::)*(?:QueueItemStatus|ItemParticipantStatus)::"
+)
+TASK_SQL_BUILDER_UPDATE = re.compile(
+    r"\.table\s*\(\s*(?:Alias::new\s*\(\s*)?\"tasks\"[^;]*?\.value(?:_expr)?\s*\(\s*(?:Alias::new\s*\(\s*)?\"status\"",
+    re.DOTALL,
+)
+TASK_SQL_RAW_UPDATE = re.compile(
+    r"\bUPDATE\s+(?:[\"`]?public[\"`]?\.)?[\"`]?tasks[\"`]?\b[^;]*\bSET\b[^;]*\bstatus\b\s*=",
+    re.IGNORECASE | re.DOTALL,
+)
+TRANSITION_ITEM_TASK = re.compile(r"\.transition_item_task_in\s*\(")
+RUN_CONTROL_IN = re.compile(r"\.control_in\s*\(")
+# Member-seat lifecycle transitions in teams.rs (`apply_team`, `complete_returned_members`,
+# late-registering member run on a stopped team) are not Work Queue / Journal effects.
+CONTROL_IN_ALLOWED = {EFFECT_APPLIER, "teams.rs"}
+
+
+def _strip_comments(source):
+    """Strip Rust // and /* ... */ comments outside string literals, preserving newlines."""
+    out = []
+    i, n = 0, len(source)
+    block_depth = 0
+    in_string = False
+    while i < n:
+        ch = source[i]
+        if block_depth:
+            if source.startswith("/*", i):
+                block_depth += 1
+                i += 2
+            elif source.startswith("*/", i):
+                block_depth -= 1
+                i += 2
+            else:
+                if ch == "\n":
+                    out.append("\n")
+                i += 1
+            continue
+        if in_string:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(source[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if source.startswith("//", i):
+            end = source.find("\n", i)
+            if end == -1:
+                break
+            out.append("\n")
+            i = end + 1
+        elif source.startswith("/*", i):
+            block_depth = 1
+            i += 2
+        else:
+            if ch == '"':
+                in_string = True
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _strip_cfg_test_items(source):
+    """Blank out #[cfg(test)] items while preserving exact line numbers."""
+    lines = source.splitlines(keepends=True)
+    out = []
+    i, n = 0, len(lines)
+    while i < n:
+        if re.match(r"^\s*#\[cfg\(test\)\]\s*$", lines[i]):
+            out.append("\n")
+            j, depth, saw_brace = i + 1, 0, False
+            while j < n:
+                line = lines[j]
+                if not saw_brace and depth == 0 and line.lstrip().startswith("#["):
+                    out.append("\n")
+                    j += 1
+                    continue
+                for ch in line:
+                    if ch == "{":
+                        depth += 1
+                        saw_brace = True
+                    elif ch == "}":
+                        depth -= 1
+                out.append("\n")
+                j += 1
+                if saw_brace and depth <= 0:
+                    break
+                if not saw_brace and ";" in line:
+                    break
+            i = j
+        else:
+            out.append(lines[i])
+            i += 1
+    return "".join(out)
+
+
+def _conductor_production_sources(root):
+    """Yield (relative_posix_path, comment_and_test_stripped_text) under conductor/."""
+    base = root / CONDUCTOR_DIR
+    if not base.exists():
+        return
+    for path in sorted(base.rglob("*.rs")):
+        rel = path.relative_to(base).as_posix()
+        cleaned = _strip_cfg_test_items(_strip_comments(path.read_text()))
+        yield rel, cleaned
+
+
+def check_conductor_queue_writes(root):
+    """Queue items and executions are written only by domain decide(), never host code (#1732)."""
+    errors = []
+    for rel, cleaned in _conductor_production_sources(root):
+        for match in QUEUE_WRITE.finditer(cleaned):
+            line = cleaned.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{CONDUCTOR_DIR}/{rel}:{line}: do not write queue items or executions directly "
+                "under conductor/; mutate queue state only through Journal commands (decide) (#1732)"
+            )
+    return errors
+
+
+def check_conductor_task_sql(root):
+    """Task status under conductor/ must not be updated via raw SQL or SeaQuery (#1732)."""
+    errors = []
+    for rel, cleaned in _conductor_production_sources(root):
+        for pattern in (TASK_SQL_BUILDER_UPDATE, TASK_SQL_RAW_UPDATE):
+            for match in pattern.finditer(cleaned):
+                line = cleaned.count("\n", 0, match.start()) + 1
+                errors.append(
+                    f"{CONDUCTOR_DIR}/{rel}:{line}: do not update tasks.status via raw SQL under "
+                    "conductor/; emit Journal effects handled by conductor/journal/effects.rs (#1732)"
+                )
+    return errors
+
+
+def check_conductor_effect_applier(root):
+    """Item/Participant Task status and Journal-effect Run control belong only in effects.rs (#1732)."""
+    errors = []
+    for rel, cleaned in _conductor_production_sources(root):
+        if rel == EFFECT_APPLIER:
+            continue
+        for match in TRANSITION_ITEM_TASK.finditer(cleaned):
+            line = cleaned.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{CONDUCTOR_DIR}/{rel}:{line}: call transition_item_task_in only in "
+                f"{CONDUCTOR_DIR}/{EFFECT_APPLIER} (#1732)"
+            )
+        if rel not in CONTROL_IN_ALLOWED:
+            for match in RUN_CONTROL_IN.finditer(cleaned):
+                line = cleaned.count("\n", 0, match.start()) + 1
+                errors.append(
+                    f"{CONDUCTOR_DIR}/{rel}:{line}: call control_in for Journal effects only in "
+                    f"{CONDUCTOR_DIR}/{EFFECT_APPLIER} (#1732)"
+                )
+    return errors
+
+
 CHECKS = {
+    "conductor-queue-writes": check_conductor_queue_writes,
+    "conductor-task-sql": check_conductor_task_sql,
+    "conductor-effect-applier": check_conductor_effect_applier,
     "provenance-projection": check_provenance_projection,
     "runner-codes": check_runner_codes,
     "flattened-errors": check_flattened_errors,
