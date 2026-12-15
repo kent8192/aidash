@@ -595,11 +595,10 @@ async fn process_cross_queue_handoffs(
 				.queues
 				.get_mut(&queue_name)
 				.ok_or(Error::Forbidden)?;
-			let exec = runtime
-				.executions
-				.get_mut(&item_id)
-				.ok_or(Error::Forbidden)?;
-			exec.pending_cross_queue.take().ok_or(Error::Forbidden)?
+			runtime
+				.update_progress(&item_id, |prog| prog.pending_cross_queue.take())
+				.flatten()
+				.ok_or(Error::Forbidden)?
 		};
 		journal_item_phase(
 			&f.store,
@@ -633,6 +632,8 @@ async fn process_cross_queue_handoffs(
 			})
 			.collect::<Vec<_>>();
 		let targets = super::enqueue_pass_notices(
+			&f.store,
+			access.tx.native_mut(),
 			state,
 			&notices,
 			source,
@@ -643,7 +644,8 @@ async fn process_cross_queue_handoffs(
 				member: cross.source_member,
 				is_back: true,
 			}),
-		)?;
+		)
+		.await?;
 		if targets.is_empty() {
 			return Err(Error::Conflict(
 				"The correction has no active queue entry.".into(),
@@ -719,13 +721,9 @@ async fn next_judge_candidate(
 			.queues
 			.get_mut(&queue_name)
 			.ok_or(Error::Forbidden)?;
+		queue_rt.set_judge_lease(&item_id, Some(now + chrono::Duration::minutes(5)), true);
 		let rec = queue_rt.state.items.get(&item_id).ok_or(Error::Forbidden)?;
-		let exec = queue_rt
-			.executions
-			.get_mut(&item_id)
-			.ok_or(Error::Forbidden)?;
-		exec.judge_generation = exec.judge_generation.saturating_add(1);
-		exec.judge_until = Some(now + chrono::Duration::minutes(5));
+		let exec = queue_rt.executions.get(&item_id).ok_or(Error::Forbidden)?;
 		let summary = collect_item_summary(exec, &item_id);
 		let participants_summary = exec
 			.participants
@@ -1100,6 +1098,41 @@ enum NotYetOutcome {
 	Exceed,
 }
 
+fn reopen_progress_on_not_yet(
+	exec_ro: &ItemExecution,
+	prog: &mut super::ItemExecutionProgress,
+	not_yet_attempt: u32,
+	fallback_doc: &Topology,
+	queue_name: &str,
+	item_id: &str,
+	reason: &str,
+	targets: &BTreeSet<String>,
+) -> NotYetOutcome {
+	super::push_progress_event(
+		prog,
+		"judge",
+		None,
+		None,
+		None,
+		None,
+		None,
+		Some(format!("not_yet: {reason}")),
+	);
+	if not_yet_attempt >= MAX_JUDGE_NOT_YET {
+		return NotYetOutcome::Exceed;
+	}
+	let doc = prog.document.as_ref().unwrap_or(fallback_doc).clone();
+	let feedback = format!(
+		"Goal check returned not_yet for Work Queue {:?} item {:?}: {}\nPlease resolve and pass or return your final result.",
+		queue_name, item_id, reason
+	);
+	match correction::prepare_route(exec_ro, prog, &doc, targets, &feedback) {
+		Some(askers) => NotYetOutcome::Reopen(askers),
+		None => NotYetOutcome::Exceed,
+	}
+}
+
+#[cfg(test)]
 fn reopen_on_not_yet(
 	exec: &mut ItemExecution,
 	fallback_doc: &Topology,
@@ -1109,27 +1142,19 @@ fn reopen_on_not_yet(
 	targets: &BTreeSet<String>,
 ) -> NotYetOutcome {
 	exec.judge_not_yet_attempts += 1;
-	exec.push_event(
-		"judge",
-		None,
-		None,
-		None,
-		None,
-		None,
-		Some(format!("not_yet: {reason}")),
+	let mut prog = super::ItemExecutionProgress::from_execution(exec);
+	let outcome = reopen_progress_on_not_yet(
+		exec,
+		&mut prog,
+		exec.judge_not_yet_attempts,
+		fallback_doc,
+		queue_name,
+		item_id,
+		reason,
+		targets,
 	);
-	if exec.judge_not_yet_attempts >= MAX_JUDGE_NOT_YET {
-		return NotYetOutcome::Exceed;
-	}
-	let doc = exec.document.as_ref().unwrap_or(fallback_doc).clone();
-	let feedback = format!(
-		"Goal check returned not_yet for Work Queue {:?} item {:?}: {}\nPlease resolve and pass or return your final result.",
-		queue_name, item_id, reason
-	);
-	match correction::prepare_route(exec, &doc, targets, &feedback) {
-		Some(askers) => NotYetOutcome::Reopen(askers),
-		None => NotYetOutcome::Exceed,
-	}
+	prog.apply_to(exec);
+	outcome
 }
 
 async fn record_judge_failure(
@@ -1169,22 +1194,20 @@ async fn record_judge_failure(
 			if item_task.status.is_terminal() {
 				return Ok(());
 			}
-			if let Some(exec) = state
-				.runtime
-				.queues
-				.get_mut(&candidate.queue_name)
-				.and_then(|q| q.executions.get_mut(&candidate.item_id))
-			{
-				exec.judge_until = None;
-				exec.push_event(
-					"judge_failed",
-					None,
-					None,
-					None,
-					None,
-					None,
-					Some(error.to_owned()),
-				);
+			if let Some(queue_rt) = state.runtime.queues.get_mut(&candidate.queue_name) {
+				queue_rt.set_judge_lease(&candidate.item_id, None, false);
+				queue_rt.update_progress(&candidate.item_id, |prog| {
+					super::push_progress_event(
+						prog,
+						"judge_failed",
+						None,
+						None,
+						None,
+						None,
+						None,
+						Some(error.to_owned()),
+					);
+				});
 			}
 			if state.stream.is_some() {
 				let (attempt, failures) = state
@@ -1298,6 +1321,9 @@ async fn apply_judgment_and_dispatch(
 			} else {
 				decision
 			};
+			if state.stream.is_none() {
+				return Err(Error::Internal("Missing Subnode stream".into()));
+			}
 			let was_held = candidate.exec.phase == ItemPhase::JudgmentHold;
 			// The slot check for a held item ran under an earlier lock. A sibling may
 			// have taken the freed slot during inference; resuming would be refused as
@@ -1316,8 +1342,7 @@ async fn apply_judgment_and_dispatch(
 				decision
 			};
 			let park = matches!(decision, Decision::Hold(_));
-			let has_journal = state.stream.is_some();
-			if has_journal && !matches!(decision, Decision::Changed) && park != was_held {
+			if !matches!(decision, Decision::Changed) && park != was_held {
 				state
 					.change_in(
 						&f.store,
@@ -1342,11 +1367,7 @@ async fn apply_judgment_and_dispatch(
 					.queues
 					.get_mut(&candidate.queue_name)
 					.ok_or(Error::Forbidden)?;
-				let exec = queue
-					.executions
-					.get_mut(&candidate.item_id)
-					.ok_or(Error::Forbidden)?;
-				exec.judge_until = None;
+				queue.set_judge_lease(&candidate.item_id, None, false);
 				if let Some(before) = snapshot {
 					let mut history = before.history.clone();
 					history["outcome"] = match decision {
@@ -1354,50 +1375,48 @@ async fn apply_judgment_and_dispatch(
 						Decision::Changed => json!("discarded"),
 						Decision::Verdict(j) => json!(j.verdict),
 					};
-					exec.evidence_history.push(history);
+					queue.update_progress(&candidate.item_id, |prog| {
+						prog.evidence_history.push(history);
+					});
 				}
-				exec.phase == ItemPhase::JudgmentHold
+				queue
+					.executions
+					.get(&candidate.item_id)
+					.is_some_and(|exec| exec.phase == ItemPhase::JudgmentHold)
 			};
 			let judgment = match decision {
 				Decision::Changed => {
-					if let Some(exec) = state
-						.runtime
-						.queues
-						.get_mut(&candidate.queue_name)
-						.and_then(|q| q.executions.get_mut(&candidate.item_id))
-					{
-						exec.push_event("judgment_discarded", None, None, None, None, None, None);
+					if let Some(queue) = state.runtime.queues.get_mut(&candidate.queue_name) {
+						queue.update_progress(&candidate.item_id, |prog| {
+							super::push_progress_event(
+								prog,
+								"judgment_discarded",
+								None,
+								None,
+								None,
+								None,
+								None,
+								None,
+							);
+						});
 					}
 					return persist_state_in_tx(&mut **access.tx, root_thread_id, &mut state).await;
 				}
 				Decision::Hold(reason) => {
-					if (!has_journal && !held) || (has_journal && !was_held) {
-						if !has_journal
-							&& let Some(q) = state.runtime.queues.get_mut(&candidate.queue_name)
-						{
-							if let Some(exec) = q.executions.get_mut(&candidate.item_id) {
-								exec.phase = ItemPhase::JudgmentHold;
-							}
-							if let Some(rec) = q.state.items.get_mut(&candidate.item_id) {
-								rec.status = QueueItemStatus::Pending;
-								rec.judgment_hold = true;
-							}
-						}
-						if let Some(exec) = state
-							.runtime
-							.queues
-							.get_mut(&candidate.queue_name)
-							.and_then(|q| q.executions.get_mut(&candidate.item_id))
-						{
-							exec.push_event(
-								"judgment_hold",
-								None,
-								None,
-								None,
-								None,
-								None,
-								Some((*reason).into()),
-							);
+					if !was_held {
+						if let Some(queue) = state.runtime.queues.get_mut(&candidate.queue_name) {
+							queue.update_progress(&candidate.item_id, |prog| {
+								super::push_progress_event(
+									prog,
+									"judgment_hold",
+									None,
+									None,
+									None,
+									None,
+									None,
+									Some((*reason).into()),
+								);
+							});
 						}
 						if let Some(conductor) = state.runtime.conductor {
 							super::notify_run_caused(
@@ -1432,49 +1451,39 @@ async fn apply_judgment_and_dispatch(
 					"hold-resumed",
 				)
 				.await?;
-				if !has_journal
-					&& let Some(rec) = state
-						.runtime
-						.queues
-						.get_mut(&candidate.queue_name)
-						.and_then(|q| q.state.items.get_mut(&candidate.item_id))
-				{
-					rec.status = QueueItemStatus::Running;
-					rec.judgment_hold = false;
-				}
-				if let Some(exec) = state
-					.runtime
-					.queues
-					.get_mut(&candidate.queue_name)
-					.and_then(|q| q.executions.get_mut(&candidate.item_id))
-				{
-					exec.push_event("judgment_resumed", None, None, None, None, None, None);
+				if let Some(queue) = state.runtime.queues.get_mut(&candidate.queue_name) {
+					queue.update_progress(&candidate.item_id, |prog| {
+						super::push_progress_event(
+							prog,
+							"judgment_resumed",
+							None,
+							None,
+							None,
+							None,
+							None,
+							None,
+						);
+					});
 				}
 			}
-			let queue = state
-				.runtime
-				.queues
-				.get_mut(&candidate.queue_name)
-				.ok_or(Error::Forbidden)?;
-			let exec = queue
-				.executions
-				.get_mut(&candidate.item_id)
-				.ok_or(Error::Forbidden)?;
-			if let Some(before) = snapshot {
-				exec.push_event(
-					"evidence_checked",
-					None,
-					None,
-					None,
-					None,
-					None,
-					Some(format!(
-						"{} checks",
-						before.data["aidash_item_evidence"]["checks"]
-							.as_array()
-							.map_or(0, Vec::len)
-					)),
-				);
+			if let Some(before) = snapshot
+				&& let Some(queue) = state.runtime.queues.get_mut(&candidate.queue_name)
+			{
+				let checks = before.data["aidash_item_evidence"]["checks"]
+					.as_array()
+					.map_or(0, Vec::len);
+				queue.update_progress(&candidate.item_id, |prog| {
+					super::push_progress_event(
+						prog,
+						"evidence_checked",
+						None,
+						None,
+						None,
+						None,
+						None,
+						Some(format!("{checks} checks")),
+					);
+				});
 			}
 			let owner = item_task
 				.owner
@@ -1494,21 +1503,19 @@ async fn apply_judgment_and_dispatch(
 						"Abandoning terminal child task before Work Queue item completion.",
 					)
 					.await?;
-					if let Some(exec) = state
-						.runtime
-						.queues
-						.get_mut(&candidate.queue_name)
-						.and_then(|q| q.executions.get_mut(&candidate.item_id))
-					{
-						exec.push_event(
-							"judge",
-							None,
-							None,
-							None,
-							None,
-							None,
-							Some(format!("met: {}", judgment.reason)),
-						);
+					if let Some(queue) = state.runtime.queues.get_mut(&candidate.queue_name) {
+						queue.update_progress(&candidate.item_id, |prog| {
+							super::push_progress_event(
+								prog,
+								"judge",
+								None,
+								None,
+								None,
+								None,
+								None,
+								Some(format!("met: {}", judgment.reason)),
+							);
+						});
 					}
 					journal_item_phase(
 						&f.store,
@@ -1545,21 +1552,19 @@ async fn apply_judgment_and_dispatch(
 					should_complete_item = true;
 				}
 				Verdict::Impossible => {
-					if let Some(exec) = state
-						.runtime
-						.queues
-						.get_mut(&candidate.queue_name)
-						.and_then(|q| q.executions.get_mut(&candidate.item_id))
-					{
-						exec.push_event(
-							"judge",
-							None,
-							None,
-							None,
-							None,
-							None,
-							Some(format!("impossible: {}", judgment.reason)),
-						);
+					if let Some(queue) = state.runtime.queues.get_mut(&candidate.queue_name) {
+						queue.update_progress(&candidate.item_id, |prog| {
+							super::push_progress_event(
+								prog,
+								"judge",
+								None,
+								None,
+								None,
+								None,
+								None,
+								Some(format!("impossible: {}", judgment.reason)),
+							);
+						});
 					}
 					cancel_item_participants_before_fold_in_tx(
 						&f.store,
@@ -1604,20 +1609,29 @@ async fn apply_judgment_and_dispatch(
 				}
 				Verdict::NotYet => {
 					let fallback_doc = state.document.clone();
+					let targets = snapshot
+						.map(|s| s.targets(&candidate.exec))
+						.unwrap_or_default();
 					let outcome = if let Some(queue_rt) =
 						state.runtime.queues.get_mut(&candidate.queue_name)
-						&& let Some(exec) = queue_rt.executions.get_mut(&candidate.item_id)
+						&& let Some(not_yet_attempt) =
+							queue_rt.record_judge_not_yet_attempt(&candidate.item_id)
+						&& let Some(exec_ro) = queue_rt.executions.get(&candidate.item_id).cloned()
 					{
-						reopen_on_not_yet(
-							exec,
-							&fallback_doc,
-							&candidate.queue_name,
-							&candidate.item_id,
-							&judgment.reason,
-							&snapshot
-								.map(|s| s.targets(&candidate.exec))
-								.unwrap_or_default(),
-						)
+						queue_rt
+							.update_progress(&candidate.item_id, |prog| {
+								reopen_progress_on_not_yet(
+									&exec_ro,
+									prog,
+									not_yet_attempt,
+									&fallback_doc,
+									&candidate.queue_name,
+									&candidate.item_id,
+									&judgment.reason,
+									&targets,
+								)
+							})
+							.unwrap_or(NotYetOutcome::None)
 					} else {
 						NotYetOutcome::None
 					};

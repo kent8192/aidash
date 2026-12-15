@@ -299,18 +299,15 @@ pub(crate) async fn reconcile_subnode(
 				};
 				let mut current_status = task.status;
 				if current_status == TaskStatus::Open {
-					let owner = task.owner.as_deref().unwrap_or(&task.created_by);
-					let updated = f
-						.store
-						.transition_item_task_in(
-							&mut **tx,
-							task.id,
-							task.revision,
-							owner,
-							TaskStatus::Cancelled,
-						)
-						.await?;
-					current_status = updated.status;
+					super::effects::apply_effects(
+						&mut **tx,
+						&f.store,
+						&[aidash_domain::topology::journal::Effect::RequestNodeStop {
+							task: task.id,
+						}],
+					)
+					.await?;
+					current_status = TaskStatus::Cancelled;
 				}
 				let grants: Vec<Uuid> = if current_status == TaskStatus::Completed {
 					Vec::new()

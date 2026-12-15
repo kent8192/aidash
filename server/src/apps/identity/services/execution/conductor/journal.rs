@@ -187,16 +187,24 @@ impl Saved {
 				.iter()
 				.map(|(k, v)| (k.clone(), journal::ItemExecutionProgress::from_execution(v)))
 				.collect();
-			let mut current = journal::QueueProgress {
+			let unchanged_progress = journal::QueueProgress {
 				executions: executions_progress.clone(),
 				wave_waiters: q.wave_waiters.clone(),
 				waiter: q.waiter.clone(),
 				last_evaluated_at: q.last_evaluated_at,
 				settled_trees: q.settled_trees.clone(),
 			};
-			if changed(&current, &old_progress)? {
-				current.executions = changed_rows(&executions_progress, &old_progress.executions)?;
-				queues.insert(name.clone(), current);
+			if changed(&unchanged_progress, &old_progress)? {
+				queues.insert(
+					name.clone(),
+					journal::QueueProgress {
+						executions: changed_rows(&executions_progress, &old_progress.executions)?,
+						wave_waiters: q.wave_waiters.clone(),
+						waiter: q.waiter.clone(),
+						last_evaluated_at: q.last_evaluated_at,
+						settled_trees: q.settled_trees.clone(),
+					},
+				);
 			}
 		}
 		let draining = self

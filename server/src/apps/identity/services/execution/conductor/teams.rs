@@ -1374,8 +1374,16 @@ async fn deliver(
 ) -> Result<Vec<Value>> {
 	let route_sequence = state.state.sequence;
 	let mut dispatch = vec![];
-	let touched_queues =
-		work_queues::enqueue_pass_notices(state, &notices, sender.task_id, None, None)?;
+	let touched_queues = work_queues::enqueue_pass_notices(
+		&f.store,
+		access.tx.native_mut(),
+		state,
+		&notices,
+		sender.task_id,
+		None,
+		None,
+	)
+	.await?;
 	if !touched_queues.is_empty() {
 		persist(access, root.thread_id, state).await?;
 	}
@@ -2358,30 +2366,32 @@ async fn participate_external_item_reply(
 				state.cause(),
 			)
 			.await?;
-			let notices = {
-				let exec = state
-					.runtime
-					.queues
-					.get_mut(&target.queue)
-					.and_then(|q| q.executions.get_mut(&target.item))
-					.ok_or(Error::Forbidden)?;
-				let notices = exec
-					.work
-					.answer_request(&doc, who, &target.request_id, text)
-					.map_err(refusal)?;
-				exec.open_requests
-					.retain(|r| r.request_id != target.request_id);
-				exec.push_event(
-					"work_return",
-					Some(who.to_owned()),
-					notices.first().and_then(|n| n.recipient.clone()),
-					None,
-					None,
-					Some(target.request_id.clone()),
-					None,
-				);
-				notices
-			};
+			let notices = state
+				.runtime
+				.queues
+				.get_mut(&target.queue)
+				.and_then(|q| {
+					q.update_progress(&target.item, |prog| {
+						let notices = prog
+							.work
+							.answer_request(&doc, who, &target.request_id, text)
+							.map_err(refusal)?;
+						prog.open_requests
+							.retain(|r| r.request_id != target.request_id);
+						work_queues::push_progress_event(
+							prog,
+							"work_return",
+							Some(who.to_owned()),
+							notices.first().and_then(|n| n.recipient.clone()),
+							None,
+							None,
+							Some(target.request_id.clone()),
+							None,
+						);
+						Ok::<_, Error>(notices)
+					})
+				})
+				.ok_or(Error::Forbidden)??;
 			let exchange_key = format!(
 				"{}{}:{key}:0{}",
 				aidash_domain::run_input::TEAM_NOTICE_PREFIX,
@@ -2423,23 +2433,20 @@ async fn participate_external_item_reply(
 			.await?;
 			admit_notice(access, f, receiver_run, &exchange_msg, &exchange_key).await?;
 			let mut deliver_other = false;
-			if let Some(exec) = state
-				.runtime
-				.queues
-				.get_mut(&target.queue)
-				.and_then(|q| q.executions.get_mut(&target.item))
-			{
-				for notice in notices {
-					if notice.recipient.as_deref() != Some(target.asker.as_str())
-						&& notice.recipient.is_some()
-					{
-						exec.pending_notices.push(work_queues::PendingItemNotice {
-							recipient: notice.recipient,
-							messages: notice.messages,
-						});
-						deliver_other = true;
+			if let Some(q) = state.runtime.queues.get_mut(&target.queue) {
+				q.update_progress(&target.item, |prog| {
+					for notice in notices {
+						if notice.recipient.as_deref() != Some(target.asker.as_str())
+							&& notice.recipient.is_some()
+						{
+							prog.pending_notices.push(work_queues::PendingItemNotice {
+								recipient: notice.recipient,
+								messages: notice.messages,
+							});
+							deliver_other = true;
+						}
 					}
-				}
+				});
 			}
 			work_queues::journal_item_participant_updated(
 				&f.store,
@@ -2489,35 +2496,37 @@ async fn participate_external_item_reply(
 			)
 			.await?;
 			let mut deliver_any = false;
-			if let Some(exec) = state
-				.runtime
-				.queues
-				.get_mut(&target.queue)
-				.and_then(|q| q.executions.get_mut(&target.item))
-			{
-				let notices = exec
-					.work
-					.answer_request(&doc, who, &target.request_id, &post_text)
-					.map_err(refusal)?;
-				exec.open_requests
-					.retain(|r| r.request_id != target.request_id);
-				exec.push_event(
-					"work_return",
-					Some(who.to_owned()),
-					notices.first().and_then(|n| n.recipient.clone()),
-					None,
-					None,
-					Some(target.request_id.clone()),
-					None,
-				);
-				for notice in notices {
-					if notice.recipient.is_some() {
-						exec.pending_notices.push(work_queues::PendingItemNotice {
-							recipient: notice.recipient,
-							messages: notice.messages,
-						});
-						deliver_any = true;
+			if let Some(q) = state.runtime.queues.get_mut(&target.queue) {
+				let res = q.update_progress(&target.item, |prog| {
+					let notices = prog
+						.work
+						.answer_request(&doc, who, &target.request_id, &post_text)
+						.map_err(refusal)?;
+					prog.open_requests
+						.retain(|r| r.request_id != target.request_id);
+					work_queues::push_progress_event(
+						prog,
+						"work_return",
+						Some(who.to_owned()),
+						notices.first().and_then(|n| n.recipient.clone()),
+						None,
+						None,
+						Some(target.request_id.clone()),
+						None,
+					);
+					for notice in notices {
+						if notice.recipient.is_some() {
+							prog.pending_notices.push(work_queues::PendingItemNotice {
+								recipient: notice.recipient,
+								messages: notice.messages,
+							});
+							deliver_any = true;
+						}
 					}
+					Ok::<(), Error>(())
+				});
+				if let Some(err) = res.and_then(Result::err) {
+					return Err(err);
 				}
 			}
 			if deliver_any {

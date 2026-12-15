@@ -30,7 +30,8 @@ use crate::{
 use aidash_application::ports::subnodes::ManageScope;
 pub(super) use aidash_domain::topology::journal::PendingNode;
 use aidash_domain::topology::journal::{
-	Change as JournalChange, Outcome as JournalOutcome, Refusal as JournalRefusal, Route,
+	Change as JournalChange, ItemExecutionProgress, Outcome as JournalOutcome,
+	Refusal as JournalRefusal, Route,
 };
 use aidash_domain::{
 	Run, Task, TaskStatus,
@@ -117,7 +118,8 @@ mod slot_serde {
 
 pub(crate) use aidash_domain::topology::work_queue::execution::{
 	ItemExecution, ItemParticipant, ItemParticipantKind, ItemParticipantStatus, ItemPhase,
-	ItemSourceLink, OpenRequest, OpenRequestKind, PendingCrossQueue, PendingItemNotice,
+	ItemSource, ItemSourceLink, OpenRequest, OpenRequestKind, PendingCrossQueue, PendingItemNotice,
+	QueueEvent, RoutedReply,
 };
 
 /// Durable runtime state for one Work Queue inside a Conducted Thread.
@@ -331,6 +333,169 @@ impl WorkQueueRuntime {
 		summary
 	}
 
+	fn replace_executions(&mut self, next_executions: BTreeMap<String, ItemExecution>) {
+		*self = Self {
+			state: self.state.clone(),
+			waiter: self.waiter.clone(),
+			wave_waiters: self.wave_waiters.clone(),
+			executions: next_executions,
+			slot: self.slot.clone(),
+			last_evaluated_at: self.last_evaluated_at,
+			capacity_waiting: self.capacity_waiting,
+			settled_trees: self.settled_trees.clone(),
+		};
+	}
+
+	pub(crate) fn update_progress<R>(
+		&mut self,
+		item_id: &str,
+		f: impl FnOnce(&mut ItemExecutionProgress) -> R,
+	) -> Option<R> {
+		let exec = self.executions.get(item_id)?;
+		let mut prog = ItemExecutionProgress::from_execution(exec);
+		let out = f(&mut prog);
+		let next_executions = self
+			.executions
+			.iter()
+			.map(|(id, existing)| {
+				let mut copy = existing.clone();
+				if id == item_id {
+					prog.apply_to(&mut copy);
+				}
+				(id.clone(), copy)
+			})
+			.collect();
+		self.replace_executions(next_executions);
+		Some(out)
+	}
+
+	pub(crate) fn map_progress(
+		&mut self,
+		mut f: impl FnMut(&ItemExecution, &mut ItemExecutionProgress),
+	) {
+		let next_executions = self
+			.executions
+			.iter()
+			.map(|(id, existing)| {
+				let mut prog = ItemExecutionProgress::from_execution(existing);
+				f(existing, &mut prog);
+				let mut copy = existing.clone();
+				prog.apply_to(&mut copy);
+				(id.clone(), copy)
+			})
+			.collect();
+		self.replace_executions(next_executions);
+	}
+
+	pub(crate) fn ensure_execution_with_progress(
+		&mut self,
+		item_id: &str,
+		fallback: impl FnOnce() -> ItemExecution,
+		f: impl FnOnce(&mut ItemExecutionProgress),
+	) {
+		let mut exec = self
+			.executions
+			.get(item_id)
+			.cloned()
+			.unwrap_or_else(fallback);
+		let mut prog = ItemExecutionProgress::from_execution(&exec);
+		f(&mut prog);
+		prog.apply_to(&mut exec);
+		let mut next_executions = BTreeMap::new();
+		for (id, existing) in &self.executions {
+			next_executions.insert(id.clone(), existing.clone());
+		}
+		next_executions.insert(item_id.to_owned(), exec);
+		self.replace_executions(next_executions);
+	}
+
+	pub(super) fn runnable_snapshot(&self) -> WorkQueueState {
+		let mut next = self.state.clone();
+		let mut next_items = next.items;
+		for (id, exec) in &self.executions {
+			if exec.phase == ItemPhase::WaitingForCorrection
+				&& !exec.pending_notices.is_empty()
+				&& let Some(rec) = next_items.get_mut(id)
+			{
+				rec.awaiting_correction = false;
+			}
+		}
+		next.items = next_items;
+		next
+	}
+
+	fn replace_state_and_init_execution(
+		&mut self,
+		next_state: WorkQueueState,
+		wave_id: String,
+		waiter: Option<String>,
+		item_id: String,
+		exec: ItemExecution,
+	) {
+		let mut next_waiters = self.wave_waiters.clone();
+		next_waiters.insert(wave_id, waiter);
+		let mut next_executions = BTreeMap::new();
+		for (id, existing) in &self.executions {
+			next_executions.insert(id.clone(), existing.clone());
+		}
+		next_executions.insert(item_id, exec);
+		*self = Self {
+			state: next_state,
+			waiter: self.waiter.clone(),
+			wave_waiters: next_waiters,
+			executions: next_executions,
+			slot: self.slot.clone(),
+			last_evaluated_at: self.last_evaluated_at,
+			capacity_waiting: self.capacity_waiting,
+			settled_trees: self.settled_trees.clone(),
+		};
+	}
+
+	pub(super) fn set_judge_lease(
+		&mut self,
+		item_id: &str,
+		until: Option<DateTime<Utc>>,
+		bump_generation: bool,
+	) {
+		let next_executions = self
+			.executions
+			.iter()
+			.map(|(id, existing)| {
+				let mut copy = existing.clone();
+				if id == item_id {
+					copy.judge_until = until;
+					if bump_generation {
+						copy.judge_generation = copy.judge_generation.saturating_add(1);
+					}
+				}
+				(id.clone(), copy)
+			})
+			.collect();
+		self.replace_executions(next_executions);
+	}
+
+	pub(super) fn record_judge_not_yet_attempt(&mut self, item_id: &str) -> Option<u32> {
+		let current = self
+			.executions
+			.get(item_id)
+			.map(|e| e.judge_not_yet_attempts)?;
+		let next_count = current.saturating_add(1);
+		let next_executions = self
+			.executions
+			.iter()
+			.map(|(id, existing)| {
+				let mut copy = existing.clone();
+				if id == item_id {
+					copy.judge_not_yet_attempts = next_count;
+				}
+				(id.clone(), copy)
+			})
+			.collect();
+		self.replace_executions(next_executions);
+		Some(next_count)
+	}
+
+	#[cfg(test)]
 	pub(crate) fn on_item_settled(
 		&mut self,
 		item: &str,
@@ -416,13 +581,97 @@ fn settlement_effects(
 	}
 }
 
-fn sync_execution_lifecycle(target: &mut ItemExecution, source: &ItemExecution) {
-	target.phase = source.phase;
-	target.participants.clone_from(&source.participants);
-	target.judge_status.clone_from(&source.judge_status);
-	target.judge_summary.clone_from(&source.judge_summary);
-	target.judge_attempts = source.judge_attempts;
-	target.last_error.clone_from(&source.last_error);
+#[allow(clippy::too_many_arguments)]
+pub(super) fn push_progress_event(
+	prog: &mut ItemExecutionProgress,
+	operation: impl Into<String>,
+	from: Option<String>,
+	to: Option<String>,
+	thread: Option<String>,
+	round: Option<u64>,
+	request_id: Option<String>,
+	reason: Option<String>,
+) {
+	prog.next_seq = prog.next_seq.max(prog.history.len() as u64) + 1;
+	let operation = operation.into();
+	let reason = match operation.as_str() {
+		"ask" | "work_return" | "pass" | "back_pass" | "write_note" | "host_return" => None,
+		_ => reason,
+	};
+	prog.history.push(QueueEvent {
+		seq: prog.next_seq,
+		operation,
+		from,
+		to,
+		thread,
+		round,
+		request_id,
+		reason,
+	});
+}
+
+pub(super) fn record_progress_output(
+	prog: &mut ItemExecutionProgress,
+	origin: Option<ItemSource>,
+	name: &str,
+	text: String,
+) {
+	if let Some(origin) = origin {
+		prog.output_sources.insert(name.into(), origin);
+	} else {
+		prog.output_sources.remove(name);
+	}
+	prog.participant_outputs.insert(name.into(), text);
+}
+
+pub(super) fn record_progress_reply(
+	prog: &mut ItemExecutionProgress,
+	recipient: Option<ItemSource>,
+	request: &str,
+	sender: &str,
+	task: Uuid,
+	run: Option<Uuid>,
+	text: &str,
+) {
+	if let Some(open) = prog
+		.open_requests
+		.iter()
+		.find(|r| r.request_id == request && r.target == sender)
+		&& let Some(recipient) = recipient
+		&& recipient.task == open.asker_task
+	{
+		prog.routed_replies.insert(
+			request.into(),
+			RoutedReply {
+				sender: sender.into(),
+				recipient,
+				task,
+				run,
+				text: text.into(),
+			},
+		);
+	}
+}
+
+pub(super) fn replace_progress_participant(
+	prog: &mut ItemExecutionProgress,
+	old: Option<ItemSource>,
+	name: &str,
+) {
+	if let Some(old) = old {
+		prog.routed_replies
+			.retain(|_, reply| reply.recipient != old);
+	}
+	prog.participant_start
+		.insert(name.into(), prog.next_seq + 1);
+	if let Some(mut replay) = prog.delivered_files.remove(name) {
+		let pending = prog.files.entry(name.into()).or_default();
+		replay.append(pending);
+		*pending = replay;
+	}
+	prog.participant_outputs.remove(name);
+	prog.output_sources.remove(name);
+	prog.readings.retain(|r| r.participant != name);
 }
 
 fn item_attempt(state: &Saved, queue: &str, item: &str) -> u32 {
@@ -450,13 +699,15 @@ pub(crate) async fn journal_item_phase(
 	phase: ItemPhase,
 	tag: &str,
 ) -> Result<()> {
-	if state.stream.is_some()
-		&& state
-			.state
-			.queues
-			.get(queue)
-			.and_then(|q| q.state.items.get(item))
-			.is_some_and(|rec| !rec.status.is_terminal())
+	if state.stream.is_none() {
+		return Err(Error::Internal("Missing Subnode stream".into()));
+	}
+	if state
+		.state
+		.queues
+		.get(queue)
+		.and_then(|q| q.state.items.get(item))
+		.is_some_and(|rec| !rec.status.is_terminal())
 	{
 		let attempt = item_attempt(state, queue, item);
 		let seq = state.state.sequence;
@@ -474,13 +725,6 @@ pub(crate) async fn journal_item_phase(
 			)
 			.await?;
 		sync_queue(state, queue)?;
-	} else if let Some(exec) = state
-		.runtime
-		.queues
-		.get_mut(queue)
-		.and_then(|q| q.executions.get_mut(item))
-	{
-		exec.phase = phase;
 	}
 	Ok(())
 }
@@ -497,13 +741,15 @@ pub(crate) async fn journal_item_participant_updated(
 	wait_reason: Option<String>,
 	tag: &str,
 ) -> Result<()> {
-	if state.stream.is_some()
-		&& state
-			.state
-			.queues
-			.get(queue)
-			.and_then(|q| q.state.items.get(item))
-			.is_some_and(|rec| !rec.status.is_terminal())
+	if state.stream.is_none() {
+		return Err(Error::Internal("Missing Subnode stream".into()));
+	}
+	if state
+		.state
+		.queues
+		.get(queue)
+		.and_then(|q| q.state.items.get(item))
+		.is_some_and(|rec| !rec.status.is_terminal())
 	{
 		let attempt = item_attempt(state, queue, item);
 		let seq = state.state.sequence;
@@ -517,21 +763,12 @@ pub(crate) async fn journal_item_participant_updated(
 					attempt,
 					participant: participant.to_owned(),
 					status,
-					wait_reason: wait_reason.clone(),
+					wait_reason,
 				},
 				format!("item-part:{queue}:{item}:a{attempt}:{participant}:{tag}:{seq}"),
 			)
 			.await?;
 		sync_queue(state, queue)?;
-	} else if let Some(part) = state
-		.runtime
-		.queues
-		.get_mut(queue)
-		.and_then(|q| q.executions.get_mut(item))
-		.and_then(|exec| exec.participants.get_mut(participant))
-	{
-		part.status = status;
-		part.wait_reason = wait_reason;
 	}
 	Ok(())
 }
@@ -539,62 +776,32 @@ pub(crate) async fn journal_item_participant_updated(
 fn sync_queue<'a>(saved: &'a mut Saved, name: &str) -> Result<&'a mut WorkQueueRuntime> {
 	let current = saved.state.queues.get(name).ok_or(Error::Forbidden)?;
 	let cached = saved.runtime.queues.get_mut(name).ok_or(Error::Forbidden)?;
-	let preserved_entries: BTreeMap<String, BTreeSet<String>> = cached
-		.state
-		.items
-		.iter()
-		.filter(|(_, rec)| rec.entries.len() > 1)
-		.map(|(id, rec)| (id.clone(), rec.entries.clone()))
-		.collect();
-	let awaiting_correction: BTreeSet<String> = cached
-		.executions
-		.iter()
-		.filter(|(id, exec)| {
-			!current.executions.contains_key(*id) && exec.phase == ItemPhase::WaitingForCorrection
-		})
-		.map(|(id, _)| id.clone())
-		.collect();
-	cached.state.clone_from(&current.state);
+	let mut next_executions = BTreeMap::new();
 	for (id, j_exec) in &current.executions {
-		if let Some(r_exec) = cached.executions.get_mut(id) {
-			sync_execution_lifecycle(r_exec, j_exec);
-		} else {
-			cached.executions.insert(id.clone(), j_exec.clone());
+		let mut exec = j_exec.clone();
+		if let Some(cached_exec) = cached.executions.get(id) {
+			ItemExecutionProgress::from_execution(cached_exec).apply_to(&mut exec);
+			exec.judge_until = cached_exec.judge_until;
+			exec.judge_generation = cached_exec.judge_generation;
+			exec.judge_not_yet_attempts = cached_exec.judge_not_yet_attempts;
+		}
+		next_executions.insert(id.clone(), exec);
+	}
+	for (id, cached_exec) in &cached.executions {
+		if !next_executions.contains_key(id) {
+			next_executions.insert(id.clone(), cached_exec.clone());
 		}
 	}
-	for (id, entries) in preserved_entries {
-		if let Some(rec) = cached.state.items.get_mut(&id) {
-			rec.entries = entries;
-		}
-	}
-	for id in awaiting_correction {
-		if let Some(rec) = cached.state.items.get_mut(&id)
-			&& !rec.status.is_terminal()
-		{
-			rec.status = QueueItemStatus::Pending;
-			rec.awaiting_correction = true;
-		}
-	}
-	for (id, exec) in &cached.executions {
-		if current.executions.contains_key(id) {
-			continue;
-		}
-		if let Some(rec) = cached.state.items.get_mut(id)
-			&& !rec.status.is_terminal()
-		{
-			if exec.phase == ItemPhase::JudgmentHold {
-				rec.status = QueueItemStatus::Pending;
-				rec.judgment_hold = true;
-			} else if rec.judgment_hold {
-				rec.status = QueueItemStatus::Running;
-				rec.judgment_hold = false;
-			}
-		}
-	}
-	cached.waiter.clone_from(&current.waiter);
-	cached.last_evaluated_at = current.last_evaluated_at;
-	cached.capacity_waiting = current.capacity_waiting;
-	cached.settled_trees.clone_from(&current.settled_trees);
+	*cached = WorkQueueRuntime {
+		state: current.state.clone(),
+		waiter: current.waiter.clone(),
+		wave_waiters: cached.wave_waiters.clone(),
+		executions: next_executions,
+		slot: cached.slot.clone(),
+		last_evaluated_at: current.last_evaluated_at,
+		capacity_waiting: current.capacity_waiting,
+		settled_trees: current.settled_trees.clone(),
+	};
 	Ok(cached)
 }
 
@@ -609,15 +816,16 @@ pub(super) fn sync_all_after_stop(state: &mut Saved, reason: &str) {
 	let names: Vec<String> = state.runtime.queues.keys().cloned().collect();
 	for name in names {
 		if let Ok(queue_rt) = sync_queue(state, &name) {
-			for exec in queue_rt.executions.values_mut() {
-				outbox::clear_on_stop(exec);
-				if exec.phase == ItemPhase::Cancelled
-					&& !exec.history.iter().any(|e| e.operation == "cancel")
+			queue_rt.map_progress(|existing, prog| {
+				outbox::clear_progress_on_stop(prog);
+				if existing.phase == ItemPhase::Cancelled
+					&& !prog.history.iter().any(|e| e.operation == "cancel")
 				{
-					exec.open_requests.clear();
-					exec.pending_notices.clear();
-					exec.held_outside = Default::default();
-					exec.push_event(
+					prog.open_requests.clear();
+					prog.pending_notices.clear();
+					prog.held_outside = Default::default();
+					push_progress_event(
+						prog,
 						"cancel",
 						None,
 						None,
@@ -627,7 +835,7 @@ pub(super) fn sync_all_after_stop(state: &mut Saved, reason: &str) {
 						Some(reason.to_owned()),
 					);
 				}
-			}
+			});
 			emit_queue_gauges(&queue_rt.state);
 		}
 	}
@@ -720,12 +928,14 @@ fn check_pinned_recipients(doc: &Topology, queue: &str, exec: &ItemExecution) ->
 pub(super) fn restore_pinned_documents(state: &mut Saved) {
 	// Older snapshots may omit the Item's document. Fill it from the
 	// matching revision before a replacement can change a seat's identity.
+	let rev = state.revision;
+	let doc = state.document.clone();
 	for queue in state.runtime.queues.values_mut() {
-		for item in queue.executions.values_mut() {
-			if item.document.is_none() && item.revision == state.revision {
-				item.document = Some(state.document.clone());
+		queue.map_progress(|_, prog| {
+			if prog.document.is_none() && prog.revision == rev {
+				prog.document = Some(doc.clone());
 			}
-		}
+		});
 	}
 }
 
@@ -1036,15 +1246,10 @@ pub(crate) fn holds_external_item_request(runtime: &teams::Runtime, who: &str) -
 	})
 }
 
-/// Group upstream `pass` notices targeting Work Queues into one item per destination queue
-/// so multi-entry passes start a single isolated Item Execution rather than splitting per entry.
-pub(super) fn enqueue_pass_notices(
-	state: &mut Saved,
+fn group_pass_notices_by_queue(
+	state: &Saved,
 	notices: &[Notice],
-	source: Uuid,
-	initial_work: Option<&aidash_domain::topology::team::Work>,
-	source_link: Option<ItemSourceLink>,
-) -> Result<Vec<String>> {
+) -> BTreeMap<String, (BTreeSet<String>, Vec<String>)> {
 	let mut by_queue: BTreeMap<String, (BTreeSet<String>, Vec<String>)> = BTreeMap::new();
 	for notice in notices {
 		let Some(holder) = notice.recipient.as_deref() else {
@@ -1062,6 +1267,21 @@ pub(super) fn enqueue_pass_notices(
 		entry.0.insert(holder.to_owned());
 		entry.1.extend(notice.messages.iter().cloned());
 	}
+	by_queue
+}
+
+/// Group upstream `pass` notices targeting Work Queues into one item per destination queue
+/// so multi-entry passes start a single isolated Item Execution rather than splitting per entry.
+pub(super) async fn enqueue_pass_notices(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	state: &mut Saved,
+	notices: &[Notice],
+	source: Uuid,
+	initial_work: Option<&aidash_domain::topology::team::Work>,
+	source_link: Option<ItemSourceLink>,
+) -> Result<Vec<String>> {
+	let by_queue = group_pass_notices_by_queue(state, notices);
 	if by_queue.is_empty() {
 		return Ok(Vec::new());
 	}
@@ -1086,17 +1306,18 @@ pub(super) fn enqueue_pass_notices(
 		let mut carried_files = BTreeMap::new();
 		if let Some(link) = &source_link
 			&& let (Some(from_queue), Some(from_item)) = (&link.from_queue, &link.from_item_id)
-			&& let Some(source_exec) = state
-				.runtime
-				.queues
-				.get_mut(from_queue)
-				.and_then(|q| q.executions.get_mut(from_item))
-		{
-			for recipient in &entries {
-				if let Some(files) = source_exec.files.remove(recipient) {
-					carried_files.insert(recipient.clone(), files);
-				}
-			}
+			&& let Some(extracted) = state.runtime.queues.get_mut(from_queue).and_then(|q| {
+				q.update_progress(from_item, |prog| {
+					let mut out = BTreeMap::new();
+					for recipient in &entries {
+						if let Some(files) = prog.files.remove(recipient) {
+							out.insert(recipient.clone(), files);
+						}
+					}
+					out
+				})
+			}) {
+			carried_files = extracted;
 		}
 		// A reply to a corrective Back Pass resumes its original Goal. It
 		// must not create a second successful result or restart the round limit.
@@ -1120,15 +1341,11 @@ pub(super) fn enqueue_pass_notices(
 				.queues
 				.get_mut(&queue_name)
 				.ok_or(Error::Forbidden)?;
-			let rec = q
-				.state
-				.items
-				.get_mut(&original_id)
-				.ok_or(Error::Forbidden)?;
+			let rec = q.state.items.get(&original_id).ok_or(Error::Forbidden)?;
 			if rec.status.is_terminal() {
 				continue;
 			}
-			let exec = q.executions.get_mut(&original_id).ok_or(Error::Forbidden)?;
+			let exec = q.executions.get(&original_id).ok_or(Error::Forbidden)?;
 			if !rec.awaiting_correction || exec.phase != ItemPhase::WaitingForCorrection {
 				return Err(Error::Conflict(
 					"The item is no longer waiting for this correction.".into(),
@@ -1143,66 +1360,103 @@ pub(super) fn enqueue_pass_notices(
 					rounds,
 				)
 				.map_err(|e| Error::Refused(e.into()))?;
-			exec.work = corrected;
-			// The item runs again from its entries. Its new output replaces the
-			// forward drafts staged before the Back Pass.
-			exec.held_outside = Default::default();
-			exec.files.extend(carried_files);
-			exec.pending_notices
-				.extend(notices.into_iter().map(|n| PendingItemNotice {
-					recipient: n.recipient,
-					messages: n.messages,
-				}));
-			exec.push_event(
-				"correction_received",
-				Some(id.clone()),
-				None,
-				None,
-				None,
-				None,
-				None,
-			);
-			rec.awaiting_correction = false;
+			q.update_progress(&original_id, |prog| {
+				prog.work = corrected;
+				// The item runs again from its entries. Its new output replaces the
+				// forward drafts staged before the Back Pass.
+				prog.held_outside = Default::default();
+				prog.files.extend(carried_files);
+				prog.pending_notices
+					.extend(notices.into_iter().map(|n| PendingItemNotice {
+						recipient: n.recipient,
+						messages: n.messages,
+					}));
+				push_progress_event(
+					prog,
+					"correction_received",
+					Some(id.clone()),
+					None,
+					None,
+					None,
+					None,
+					None,
+				);
+			});
 			touched_queues.push(queue_name);
 			continue;
 		}
 		for recipient in &entries {
 			deliveries::bind_queue(&mut state.runtime, recipient, &queue_name, &item_id);
 		}
-		let queue_rt = state
-			.runtime
-			.queues
-			.get_mut(&queue_name)
-			.ok_or(Error::Forbidden)?;
-		let (wave_id, added) = queue_rt
-			.state
-			.enqueue_entries(entries.clone(), Some(item_id.clone()), vec![spec])
-			.map_err(Error::Invalid)?;
-		queue_rt.state.set_source_task(&added, source);
-		queue_rt.wave_waiters.insert(wave_id, None);
-
-		let mut exec = ItemExecution::new(item_id.clone(), state.revision, entries.clone());
-		exec.source_link = source_link.clone();
-		exec.files = carried_files;
-		if let Some(work) = initial_work {
-			exec.initial_work = Some(work.clone());
-		}
 		let op_name = if source_link.as_ref().is_some_and(|l| l.is_back) {
 			"back_pass"
 		} else {
 			"pass"
 		};
-		exec.push_event(
-			op_name,
-			source_link.as_ref().and_then(|l| l.member.clone()),
-			Some(entries.iter().cloned().collect::<Vec<_>>().join(",")),
-			None,
-			None,
-			None,
-			None,
-		);
-		queue_rt.executions.insert(item_id, exec);
-		emit_queue_gauges(&queue_rt.state);
+		let sender = source_link.as_ref().and_then(|l| l.member.clone());
+		let entry_list: String = entries.iter().cloned().collect::<Vec<_>>().join(",");
+		if state.stream.is_some() && initial_work.is_none() && entries.len() == 1 {
+			let holder = entries.iter().next().cloned().ok_or(Error::Forbidden)?;
+			let (event, _) = state
+				.change_in(
+					store,
+					tx,
+					JournalChange::QueuePassEnqueued {
+						queue: queue_name.clone(),
+						holder,
+						item: spec,
+						source,
+					},
+					format!("queue-pass:{queue_name}:{item_id}:{}", state.state.sequence),
+				)
+				.await?;
+			if let JournalChange::Refused(reason) = event.change {
+				return Err(Error::Conflict(format!("Queue pass refused: {reason:?}")));
+			}
+			let queue_rt = sync_queue(state, &queue_name)?;
+			let wave_id = queue_rt
+				.state
+				.current_wave
+				.clone()
+				.ok_or(Error::Forbidden)?;
+			queue_rt.wave_waiters.insert(wave_id, None);
+			queue_rt.update_progress(&item_id, |prog| {
+				prog.source_link = source_link.clone();
+				prog.files = carried_files;
+				push_progress_event(
+					prog,
+					op_name,
+					sender,
+					Some(entry_list),
+					None,
+					None,
+					None,
+					None,
+				);
+			});
+			emit_queue_gauges(&queue_rt.state);
+		} else {
+			let queue_rt = state
+				.runtime
+				.queues
+				.get_mut(&queue_name)
+				.ok_or(Error::Forbidden)?;
+			let mut next_state = queue_rt.state.clone();
+			let (wave_id, added) = next_state
+				.enqueue_entries(entries.clone(), Some(item_id.clone()), vec![spec])
+				.map_err(Error::Invalid)?;
+			next_state.set_source_task(&added, source);
+
+			let mut exec = ItemExecution::new(item_id.clone(), state.revision, entries.clone());
+			exec.source_link = source_link.clone();
+			exec.files = carried_files;
+			if let Some(work) = initial_work {
+				exec.initial_work = Some(work.clone());
+			}
+			exec.push_event(op_name, sender, Some(entry_list), None, None, None, None);
+			queue_rt.replace_state_and_init_execution(next_state, wave_id, None, item_id, exec);
+			emit_queue_gauges(&queue_rt.state);
+		}
 		touched_queues.push(queue_name);
 	}
 	Ok(touched_queues)
@@ -1290,105 +1544,70 @@ pub(crate) async fn enqueue(
 		}));
 	}
 
-	let (wave_id, added) = if state.stream.is_some() {
-		let (event, _) = state
-			.append(
-				&mut **access.tx,
-				JournalChange::Enqueued {
-					queue: queue_name.into(),
-					waiter: Some(caller.into()),
-					wave,
-					items: specs.clone(),
-				},
-				format!("{key}:enqueue"),
-				Some(run.task_id),
-				Utc::now(),
-			)
-			.await?;
-		if let JournalChange::Refused(reason) = event.change {
-			if reason == JournalRefusal::SendHeld {
-				return Ok(teams::send_refusal(&reason));
-			}
-			return Ok(json!({"status":"refused","reason":format!("{reason:?}")}));
-		}
-		let revision = state.revision;
-		let queue_rt = sync_queue(state, queue_name)?;
-		let added: Vec<_> = specs.into_iter().map(|s| s.item_id).collect();
-		let wave_id = queue_rt
-			.state
-			.current_wave
-			.clone()
-			.ok_or(Error::Forbidden)?;
-		for item_id in &added {
-			if let Some(rec) = queue_rt.state.items.get_mut(item_id) {
-				rec.entries = entries.clone();
-			}
-		}
-		queue_rt
-			.wave_waiters
-			.insert(wave_id.clone(), Some(caller.to_owned()));
-		let entry_list: Vec<String> = entries.iter().cloned().collect();
-		for item_id in &added {
-			let mut exec = ItemExecution::new(item_id.clone(), revision, entries.clone());
-			exec.submitter_task = Some(run.task_id);
-			exec.push_event(
-				"enqueue",
-				Some(caller.to_owned()),
-				Some(entry_list.join(",")),
-				None,
-				None,
-				None,
-				None,
-			);
-			queue_rt.executions.insert(item_id.clone(), exec);
-		}
-		metrics::counter!(
-			"aidash_work_queue_items_total",
-			"queue" => queue_name.to_owned(),
-			"status" => "enqueued"
+	if state.stream.is_none() {
+		return Err(Error::Internal("Missing Subnode stream".into()));
+	}
+	let (event, _) = state
+		.append(
+			&mut **access.tx,
+			JournalChange::Enqueued {
+				queue: queue_name.into(),
+				waiter: Some(caller.into()),
+				wave,
+				items: specs.clone(),
+			},
+			format!("{key}:enqueue"),
+			Some(run.task_id),
+			Utc::now(),
 		)
-		.increment(added.len() as u64);
-		emit_queue_gauges(&queue_rt.state);
-		(wave_id, added)
-	} else {
-		let queue_rt = state
-			.runtime
-			.queues
-			.get_mut(queue_name)
-			.ok_or_else(|| Error::Invalid(format!("Unknown Work Queue {queue_name:?}.")))?;
-		queue_rt.waiter = Some(caller.to_owned());
-		let (wave_id, added) = queue_rt
-			.state
-			.enqueue_entries(entries.clone(), wave, specs)
-			.map_err(Error::Invalid)?;
-		queue_rt
-			.wave_waiters
-			.insert(wave_id.clone(), Some(caller.to_owned()));
-		queue_rt.state.set_source_task(&added, run.task_id);
-		let entry_list: Vec<String> = entries.iter().cloned().collect();
-		for item_id in &added {
-			let mut exec = ItemExecution::new(item_id.clone(), state.revision, entries.clone());
-			exec.submitter_task = Some(run.task_id);
-			exec.push_event(
-				"enqueue",
-				Some(caller.to_owned()),
-				Some(entry_list.join(",")),
-				None,
-				None,
-				None,
-				None,
-			);
-			queue_rt.executions.insert(item_id.clone(), exec);
+		.await?;
+	if let JournalChange::Refused(reason) = event.change {
+		if reason == JournalRefusal::SendHeld {
+			return Ok(teams::send_refusal(&reason));
 		}
-		metrics::counter!(
-			"aidash_work_queue_items_total",
-			"queue" => queue_name.to_owned(),
-			"status" => "enqueued"
-		)
-		.increment(added.len() as u64);
-		emit_queue_gauges(&queue_rt.state);
-		(wave_id, added)
-	};
+		return Ok(json!({"status":"refused","reason":format!("{reason:?}")}));
+	}
+	let revision = state.revision;
+	let queue_rt = sync_queue(state, queue_name)?;
+	let added: Vec<_> = specs.into_iter().map(|s| s.item_id).collect();
+	let wave_id = queue_rt
+		.state
+		.current_wave
+		.clone()
+		.ok_or(Error::Forbidden)?;
+	queue_rt
+		.wave_waiters
+		.insert(wave_id.clone(), Some(caller.to_owned()));
+	let entry_list: Vec<String> = entries.iter().cloned().collect();
+	let entry_joined = entry_list.join(",");
+	for item_id in &added {
+		queue_rt.ensure_execution_with_progress(
+			item_id,
+			|| ItemExecution::new(item_id.clone(), revision, entries.clone()),
+			|prog| {
+				prog.submitter_task = Some(run.task_id);
+				prog.entries = entries.clone();
+				push_progress_event(
+					prog,
+					"enqueue",
+					Some(caller.to_owned()),
+					Some(entry_joined.clone()),
+					None,
+					None,
+					None,
+					None,
+				);
+			},
+		);
+	}
+	metrics::counter!(
+		"aidash_work_queue_items_total",
+		"queue" => queue_name.to_owned(),
+		"status" => "enqueued"
+	)
+	.increment(added.len() as u64);
+	emit_queue_gauges(&queue_rt.state);
+	let (wave_id, added) = (wave_id, added);
 
 	// A new wave moves the feeder's held work, so its turn-end reminders
 	// start again (ADR 0216). A receipt replay never reaches this point.
@@ -1481,90 +1700,57 @@ pub(crate) async fn handoff_sources(
 				.map_err(Error::Invalid)?;
 			spec.instruction = format!("{}\n\nContext: {}", spec.instruction, handoff_instruction);
 		}
-		let (wave_id, added) = if state.stream.is_some() {
-			state
-				.change(
-					&mut **access.tx,
-					JournalChange::Enqueued {
-						queue: queue_name.clone(),
-						waiter: None,
-						wave: None,
-						items: specs.clone(),
-					},
-					format!("{key}:source:{queue_name}"),
-				)
-				.await?;
-			let revision = state.revision;
-			let queue_rt = sync_queue(state, &queue_name)?;
-			let wave_id = queue_rt
-				.state
-				.current_wave
-				.clone()
-				.ok_or(Error::Forbidden)?;
-			let added: Vec<_> = specs.into_iter().map(|s| s.item_id).collect();
-			for item_id in &added {
-				if let Some(rec) = queue_rt.state.items.get_mut(item_id) {
-					rec.entries = entries.clone();
-				}
-			}
-			queue_rt.wave_waiters.insert(wave_id.clone(), None);
-			let entry_list: Vec<String> = entries.iter().cloned().collect();
-			for item_id in &added {
-				let mut exec = ItemExecution::new(item_id.clone(), revision, entries.clone());
-				exec.push_event(
-					"enqueue",
-					Some("conductor".to_owned()),
-					Some(entry_list.join(",")),
-					None,
-					None,
-					None,
-					None,
-				);
-				queue_rt.executions.insert(item_id.clone(), exec);
-			}
-			metrics::counter!(
-				"aidash_work_queue_items_total",
-				"queue" => queue_name.clone(),
-				"status" => "enqueued"
+		if state.stream.is_none() {
+			return Err(Error::Internal("Missing Subnode stream".into()));
+		}
+		state
+			.change(
+				&mut **access.tx,
+				JournalChange::Enqueued {
+					queue: queue_name.clone(),
+					waiter: None,
+					wave: None,
+					items: specs.clone(),
+				},
+				format!("{key}:source:{queue_name}"),
 			)
-			.increment(added.len() as u64);
-			emit_queue_gauges(&queue_rt.state);
-			(wave_id, added)
-		} else {
-			let queue_rt = state
-				.runtime
-				.queues
-				.get_mut(&queue_name)
-				.ok_or(Error::Forbidden)?;
-			queue_rt.waiter = None;
-			let (wave_id, added) = queue_rt
-				.state
-				.enqueue_entries(entries.clone(), None, specs)
-				.map_err(Error::Invalid)?;
-			queue_rt.wave_waiters.insert(wave_id.clone(), None);
-			let entry_list: Vec<String> = entries.iter().cloned().collect();
-			for item_id in &added {
-				let mut exec = ItemExecution::new(item_id.clone(), state.revision, entries.clone());
-				exec.push_event(
-					"enqueue",
-					Some("conductor".to_owned()),
-					Some(entry_list.join(",")),
-					None,
-					None,
-					None,
-					None,
-				);
-				queue_rt.executions.insert(item_id.clone(), exec);
-			}
-			metrics::counter!(
-				"aidash_work_queue_items_total",
-				"queue" => queue_name.clone(),
-				"status" => "enqueued"
-			)
-			.increment(added.len() as u64);
-			emit_queue_gauges(&queue_rt.state);
-			(wave_id, added)
-		};
+			.await?;
+		let revision = state.revision;
+		let queue_rt = sync_queue(state, &queue_name)?;
+		let wave_id = queue_rt
+			.state
+			.current_wave
+			.clone()
+			.ok_or(Error::Forbidden)?;
+		let added: Vec<_> = specs.into_iter().map(|s| s.item_id).collect();
+		queue_rt.wave_waiters.insert(wave_id.clone(), None);
+		let entry_joined = entries.iter().cloned().collect::<Vec<_>>().join(",");
+		for item_id in &added {
+			queue_rt.ensure_execution_with_progress(
+				item_id,
+				|| ItemExecution::new(item_id.clone(), revision, entries.clone()),
+				|prog| {
+					prog.entries = entries.clone();
+					push_progress_event(
+						prog,
+						"enqueue",
+						Some("conductor".to_owned()),
+						Some(entry_joined.clone()),
+						None,
+						None,
+						None,
+						None,
+					);
+				},
+			);
+		}
+		metrics::counter!(
+			"aidash_work_queue_items_total",
+			"queue" => queue_name.clone(),
+			"status" => "enqueued"
+		)
+		.increment(added.len() as u64);
+		emit_queue_gauges(&queue_rt.state);
 		let batch = dispatch_queue_batch(access, f, state, run, &queue_name, key).await?;
 		f.store
 			.event(
@@ -1624,16 +1810,17 @@ async fn dispatch_queue_batch_at(
 	now: DateTime<Utc>,
 ) -> Result<Vec<Uuid>> {
 	let subnode_id = state.subnode.ok_or(Error::Forbidden)?;
-	if let Some(stream) = &state.stream {
-		state.persist_in(&mut **access.tx, stream.subnode).await?;
-	}
+	let Some(stream) = &state.stream else {
+		return Err(Error::Internal("Missing Subnode stream".into()));
+	};
+	state.persist_in(&mut **access.tx, stream.subnode).await?;
 	// Ask the Budgets only when an item could start: the gate reads every
 	// covering Budget.
 	let wants_items = state
 		.runtime
 		.queues
 		.get(queue_name)
-		.is_some_and(|q| q.state.runnable_count() > 0 && !q.state.window_full());
+		.is_some_and(|q| q.runnable_snapshot().runnable_count() > 0 && !q.state.window_full());
 	if !wants_items {
 		return Ok(Vec::new());
 	}
@@ -1678,7 +1865,7 @@ async fn dispatch_queue_batch_at(
 			.queues
 			.get(queue_name)
 			.ok_or(Error::Forbidden)?;
-		let mut proposed = queue_rt.state.clone();
+		let mut proposed = queue_rt.runnable_snapshot();
 		let ids = proposed.next_dispatch_batch(DispatchAdmission {
 			budget_refused,
 			capacity_waiting: queue_rt.capacity_waiting,
@@ -1759,40 +1946,28 @@ async fn dispatch_queue_batch_at(
 		};
 
 		if let Some(existing_task) = resumed_task {
-			if state.stream.is_some() {
-				let seq = state.state.sequence;
-				let key = format!(
-					"readmit:{queue_name}:{item_id}:a{journal_attempts}:{existing_task}:{seq}"
-				);
-				let (ev, _) = state
-					.append_in(
-						&f.store,
-						&mut **access.tx,
-						JournalChange::Readmitted {
-							queue: queue_name.into(),
-							item: item_id.clone(),
-							attempt: journal_attempts,
-							task: existing_task,
-						},
-						key,
-						None,
-						now,
-					)
-					.await?;
-				if let JournalChange::Refused(reason) = ev.change {
-					return Err(Error::Conflict(format!("Readmission refused: {reason:?}")));
-				}
-				emit_queue_gauges(&sync_queue(state, queue_name)?.state);
-			} else if let Some(q) = state.runtime.queues.get_mut(queue_name) {
-				if let Some(rec) = q.state.items.get_mut(&item_id) {
-					rec.status = QueueItemStatus::Running;
-					rec.awaiting_correction = false;
-				}
-				if let Some(exec) = q.executions.get_mut(&item_id) {
-					exec.phase = ItemPhase::Running;
-				}
-				emit_queue_gauges(&q.state);
+			let seq = state.state.sequence;
+			let key =
+				format!("readmit:{queue_name}:{item_id}:a{journal_attempts}:{existing_task}:{seq}");
+			let (ev, _) = state
+				.append_in(
+					&f.store,
+					&mut **access.tx,
+					JournalChange::Readmitted {
+						queue: queue_name.into(),
+						item: item_id.clone(),
+						attempt: journal_attempts,
+						task: existing_task,
+					},
+					key,
+					None,
+					now,
+				)
+				.await?;
+			if let JournalChange::Refused(reason) = ev.change {
+				return Err(Error::Conflict(format!("Readmission refused: {reason:?}")));
 			}
+			emit_queue_gauges(&sync_queue(state, queue_name)?.state);
 			if !was_recovery && needs_runtime_init {
 				let primary_entry = entries.iter().next().cloned().unwrap_or_default();
 				let item_instruction = item_task_instruction(
@@ -1804,24 +1979,26 @@ async fn dispatch_queue_batch_at(
 					&criteria,
 					&doc_json,
 				);
+				let revision = state.revision;
+				let playbook_instructions = &state.state.playbook_instructions;
+				let evidence_requirements = balancing.effective_evidence(&spec);
 				if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
-					let exec = queue_rt
-						.executions
-						.entry(item_id.clone())
-						.or_insert_with(|| {
-							ItemExecution::new(item_id.clone(), state.revision, entries.clone())
-						});
-					exec.revision = state.revision;
-					exec.document = Some(pinned_doc.clone());
-					exec.evidence_requirements = balancing.effective_evidence(&spec);
-					exec.playbook_instructions = state
-						.state
-						.playbook_instructions
-						.iter()
-						.filter(|(id, _)| queue_rt.slot.members.contains(*id))
-						.map(|(id, written)| (id.clone(), written.clone()))
-						.collect();
-					exec.entries = entries.clone();
+					let members = queue_rt.slot.members.clone();
+					queue_rt.ensure_execution_with_progress(
+						&item_id,
+						|| ItemExecution::new(item_id.clone(), revision, entries.clone()),
+						|prog| {
+							prog.revision = revision;
+							prog.document = Some(pinned_doc.clone());
+							prog.evidence_requirements = evidence_requirements;
+							prog.playbook_instructions = playbook_instructions
+								.iter()
+								.filter(|(id, _)| members.contains(*id))
+								.map(|(id, written)| (id.clone(), written.clone()))
+								.collect();
+							prog.entries = entries.clone();
+						},
+					);
 				}
 				let _ = item_instruction;
 			}
@@ -1866,32 +2043,26 @@ async fn dispatch_queue_batch_at(
 				)
 				.await?
 		};
+		let revision = state.revision;
+		let bound_rounds = state.runtime.work.bound_rounds(&item_id);
+		let playbook_instructions = &state.state.playbook_instructions;
+		let evidence_requirements = balancing.effective_evidence(&spec);
+		let entry_joined = entries.iter().cloned().collect::<Vec<_>>().join(",");
 		if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
-			let exec = queue_rt
+			let members = queue_rt.slot.members.clone();
+			let existing_initial_work = queue_rt
 				.executions
-				.entry(item_id.clone())
-				.or_insert_with(|| {
-					ItemExecution::new(item_id.clone(), state.revision, entries.clone())
-				});
-			exec.revision = state.revision;
-			exec.document = Some(pinned_doc.clone());
-			exec.evidence_requirements = balancing.effective_evidence(&spec);
-			// A later Ask must start its recipient with the instructions from
-			// the same revision as the item, even after a Playbook change.
-			exec.playbook_instructions = state
-				.state
-				.playbook_instructions
-				.iter()
-				.filter(|(id, _)| queue_rt.slot.members.contains(*id))
-				.map(|(id, written)| (id.clone(), written.clone()))
-				.collect();
-			exec.entries = entries.clone();
-
-			let notices = if let Some(carried) = exec.initial_work.clone() {
-				let mut woke = exec.work.absorb(&pinned_doc, carried);
-				if woke.is_empty() && !exec.work.held_by(&primary_entry) {
-					exec.work
-						.start_item(&pinned_doc, &entries, &item_instruction)
+				.get(&item_id)
+				.and_then(|e| e.initial_work.clone());
+			let mut work = queue_rt
+				.executions
+				.get(&item_id)
+				.map(|e| e.work.clone())
+				.unwrap_or_default();
+			let notices = if let Some(carried) = existing_initial_work {
+				let mut woke = work.absorb(&pinned_doc, carried);
+				if woke.is_empty() && !work.held_by(&primary_entry) {
+					work.start_item(&pinned_doc, &entries, &item_instruction)
 						.map_err(|e| Error::Refused(e.into()))?
 				} else {
 					for notice in &mut woke {
@@ -1905,60 +2076,65 @@ async fn dispatch_queue_batch_at(
 					woke
 				}
 			} else {
-				exec.work
-					.start_item_with_rounds(
-						&pinned_doc,
-						&entries,
-						&item_instruction,
-						state.runtime.work.bound_rounds(&item_id),
-					)
+				work.start_item_with_rounds(&pinned_doc, &entries, &item_instruction, bound_rounds)
 					.map_err(|e| Error::Refused(e.into()))?
 			};
-			for notice in notices {
-				exec.pending_notices.push(PendingItemNotice {
-					recipient: notice.recipient,
-					messages: notice.messages,
-				});
-			}
-			readings::stage(exec);
-			exec.push_event(
-				"start",
-				None,
-				Some(entries.iter().cloned().collect::<Vec<_>>().join(",")),
-				None,
-				None,
-				None,
-				Some(format!("attempt {attempts}")),
+			queue_rt.ensure_execution_with_progress(
+				&item_id,
+				|| ItemExecution::new(item_id.clone(), revision, entries.clone()),
+				|prog| {
+					prog.revision = revision;
+					prog.document = Some(pinned_doc.clone());
+					prog.evidence_requirements = evidence_requirements;
+					// A later Ask must start its recipient with the instructions from
+					// the same revision as the item, even after a Playbook change.
+					prog.playbook_instructions = playbook_instructions
+						.iter()
+						.filter(|(id, _)| members.contains(*id))
+						.map(|(id, written)| (id.clone(), written.clone()))
+						.collect();
+					prog.entries = entries.clone();
+					prog.work = work;
+					for notice in notices {
+						prog.pending_notices.push(PendingItemNotice {
+							recipient: notice.recipient,
+							messages: notice.messages,
+						});
+					}
+					readings::stage(prog);
+					push_progress_event(
+						prog,
+						"start",
+						None,
+						Some(entry_joined),
+						None,
+						None,
+						None,
+						Some(format!("attempt {attempts}")),
+					);
+				},
 			);
 		}
-		if state.stream.is_some() {
-			let seq = state.state.sequence;
-			let (dispatched_event, _) = state
-				.append_in(
-					&f.store,
-					&mut **access.tx,
-					JournalChange::ItemDispatched {
-						queue: queue_name.into(),
-						item: item_id.clone(),
-						task: item_task_id,
-						budget_refused,
-					},
-					format!("dispatch:{queue_name}:{item_id}:{item_task_id}:{seq}"),
-					None,
-					now,
-				)
-				.await?;
-			if let JournalChange::Refused(reason) = dispatched_event.change {
-				return Err(Error::Conflict(format!("Dispatch refused: {reason:?}")));
-			}
-			emit_queue_gauges(&sync_queue(state, queue_name)?.state);
-		} else if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
-			queue_rt.state.bind_child_task(&item_id, item_task_id);
-			if let Some(exec) = queue_rt.executions.get_mut(&item_id) {
-				exec.phase = ItemPhase::Running;
-			}
-			emit_queue_gauges(&queue_rt.state);
+		let seq = state.state.sequence;
+		let (dispatched_event, _) = state
+			.append_in(
+				&f.store,
+				&mut **access.tx,
+				JournalChange::ItemDispatched {
+					queue: queue_name.into(),
+					item: item_id.clone(),
+					task: item_task_id,
+					budget_refused,
+				},
+				format!("dispatch:{queue_name}:{item_id}:{item_task_id}:{seq}"),
+				None,
+				now,
+			)
+			.await?;
+		if let JournalChange::Refused(reason) = dispatched_event.change {
+			return Err(Error::Conflict(format!("Dispatch refused: {reason:?}")));
 		}
+		emit_queue_gauges(&sync_queue(state, queue_name)?.state);
 
 		deliver_pending_item_work(access, f, state, creator_run, queue_name, &item_id).await?;
 		spawned.push(item_task_id);
@@ -2037,7 +2213,7 @@ async fn cancel_items_failing_evidence(
 			let Some(queue_rt) = state.runtime.queues.get(queue_name) else {
 				return Ok(());
 			};
-			let mut proposed = queue_rt.state.clone();
+			let mut proposed = queue_rt.runnable_snapshot();
 			let ids = proposed.next_dispatch_batch(DispatchAdmission {
 				budget_refused,
 				capacity_waiting: queue_rt.capacity_waiting,
@@ -2078,10 +2254,11 @@ async fn cancel_items_failing_evidence(
 			let reason = format!("The current Topology rejects this item's evidence: {error}");
 			let revision = state.revision;
 			if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
-				queue_rt
-					.executions
-					.entry(item_id.clone())
-					.or_insert_with(|| ItemExecution::new(item_id.clone(), revision, entries));
+				queue_rt.ensure_execution_with_progress(
+					&item_id,
+					|| ItemExecution::new(item_id.clone(), revision, entries),
+					|_| {},
+				);
 			}
 			// The journal stream is read from the root Thread, so its subnode is that ID.
 			let root_thread_id = state.stream.as_ref().map_or(Uuid::nil(), |s| s.subnode);
@@ -2148,13 +2325,12 @@ async fn deliver_pending_item_work_inner(
 			return Ok(false);
 		};
 		let spec_info = (rec.output_dir.clone(), rec.spec.clone(), rec.attempts);
-		let Some(exec) = queue_rt.executions.get_mut(item_id) else {
+		let Some(exec) = queue_rt.executions.get(item_id) else {
 			return Ok(false);
 		};
 		if exec.phase.is_terminal() || exec.pending_notices.is_empty() {
 			return Ok(false);
 		}
-		let pending = std::mem::take(&mut exec.pending_notices);
 		let doc = exec
 			.document
 			.clone()
@@ -2165,6 +2341,9 @@ async fn deliver_pending_item_work_inner(
 			.find(|lb| lb.queue == queue_name)
 			.map(|lb| lb.effective_criteria(&spec_info.1).to_owned())
 			.unwrap_or_default();
+		let pending = queue_rt
+			.update_progress(item_id, |prog| std::mem::take(&mut prog.pending_notices))
+			.ok_or(Error::Forbidden)?;
 		(pending, item_task_id, doc, spec_info, criteria)
 	};
 
@@ -2213,13 +2392,14 @@ async fn deliver_pending_item_work_inner(
 
 		if let Some(run_id) = reuse_live_run {
 			if waiting {
-				let exec = state
+				let queue_rt = state
 					.runtime
 					.queues
 					.get_mut(queue_name)
-					.and_then(|q| q.executions.get_mut(item_id))
 					.ok_or(Error::Forbidden)?;
-				exec.deferred_notices.push(notice);
+				queue_rt
+					.update_progress(item_id, |prog| prog.deferred_notices.push(notice))
+					.ok_or(Error::Forbidden)?;
 				continue;
 			}
 			if !assigned.is_empty() {
@@ -2272,15 +2452,6 @@ async fn deliver_pending_item_work_inner(
 		}
 
 		let agent_ref = resolve_participant_ref(&pinned_doc, &recipient)?;
-		let kind = if pinned_doc
-			.participants
-			.iter()
-			.any(|p| p.id() == recipient && matches!(p, Participant::ExternalAgent { .. }))
-		{
-			ItemParticipantKind::ExternalAgent
-		} else {
-			ItemParticipantKind::Agent
-		};
 		let prev_attempts = maybe_existing.as_ref().map_or(0, |p| p.attempts);
 		let next_attempt = prev_attempts + 1;
 		let part_key = format!(
@@ -2415,37 +2586,24 @@ async fn deliver_pending_item_work_inner(
 				.await?;
 			sync_queue(state, queue_name)?;
 		}
-		if let Some(exec) = state
+		let old_source = state
 			.runtime
 			.queues
-			.get_mut(queue_name)
-			.and_then(|q| q.executions.get_mut(item_id))
-		{
-			if maybe_existing.is_some() {
-				exec.replace_participant(&recipient);
-			}
-			if !assigned.is_empty() && !notice.messages.is_empty() {
-				exec.deferred_notices.push(notice);
-			}
-			if state.stream.is_none() {
-				exec.participants.insert(
-					recipient.clone(),
-					ItemParticipant {
-						name: recipient.clone(),
-						kind,
-						task: child_task_id,
-						run: child_run,
-						status: ItemParticipantStatus::Working,
-						attempts: next_attempt,
-						wait_reason: None,
-						role_prompt: role_prompt.clone(),
-					},
-				);
-			} else if let Some(part) = exec.participants.get_mut(&recipient) {
-				part.kind = kind;
-				part.attempts = next_attempt;
-				part.role_prompt = role_prompt;
-			}
+			.get(queue_name)
+			.and_then(|q| q.executions.get(item_id))
+			.and_then(|e| e.participants.get(&recipient))
+			.and_then(ItemParticipant::source);
+		if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
+			let has_existing = maybe_existing.is_some();
+			let push_deferred = !assigned.is_empty() && !notice.messages.is_empty();
+			queue_rt.update_progress(item_id, |prog| {
+				if has_existing {
+					replace_progress_participant(prog, old_source, &recipient);
+				}
+				if push_deferred {
+					prog.deferred_notices.push(notice);
+				}
+			});
 		}
 		if let Some(run_id) = child_run
 			&& assigned.is_empty()
@@ -2515,40 +2673,41 @@ pub(crate) async fn retry_participant_in_item(
 	participant_name: &str,
 ) -> Result<()> {
 	let (old_task, prev_attempts, reason) = {
-		let Some(exec) = state
-			.runtime
-			.queues
-			.get_mut(queue_name)
-			.and_then(|q| q.executions.get_mut(item_id))
+		let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) else {
+			return Ok(());
+		};
+		let Some((old_task, prev_attempts, reason)) =
+			queue_rt.executions.get(item_id).and_then(|exec| {
+				let part = exec.participants.get(participant_name)?;
+				let reason = exec
+					.last_error
+					.clone()
+					.unwrap_or_else(|| "Transient infrastructure failure.".into());
+				Some((part.task, part.attempts, reason))
+			})
 		else {
 			return Ok(());
 		};
-		let Some(part) = exec.participants.get(participant_name) else {
-			return Ok(());
-		};
-		let old_task = part.task;
-		let prev_attempts = part.attempts;
-		let reason = exec
-			.last_error
-			.clone()
-			.unwrap_or_else(|| "Transient infrastructure failure.".into());
-		exec.push_event(
-			"retry",
-			None,
-			Some(participant_name.to_owned()),
-			None,
-			None,
-			None,
-			Some(format!("attempt {}: {reason}", prev_attempts + 1)),
-		);
-		exec.pending_notices.push(PendingItemNotice {
-			recipient: Some(participant_name.to_owned()),
-			messages: vec![format!(
-				"Retry attempt {} for {participant_name} on Work Queue {:?} item {:?} after transient failure: {reason}. Continue cleanly from the preserved Task Layer.",
-				prev_attempts + 1,
-				queue_name,
-				item_id
-			)],
+		queue_rt.update_progress(item_id, |prog| {
+			push_progress_event(
+				prog,
+				"retry",
+				None,
+				Some(participant_name.to_owned()),
+				None,
+				None,
+				None,
+				Some(format!("attempt {}: {reason}", prev_attempts + 1)),
+			);
+			prog.pending_notices.push(PendingItemNotice {
+				recipient: Some(participant_name.to_owned()),
+				messages: vec![format!(
+					"Retry attempt {} for {participant_name} on Work Queue {:?} item {:?} after transient failure: {reason}. Continue cleanly from the preserved Task Layer.",
+					prev_attempts + 1,
+					queue_name,
+					item_id
+				)],
+			});
 		});
 		(old_task, prev_attempts, reason)
 	};
@@ -2642,14 +2801,12 @@ pub(crate) async fn complete_item_participants_in_tx(
 			)
 			.await?;
 		if let Some(run_id) = run_opt {
-			let current = RunInput::queue_receiver(&mut **tx, run_id).await?;
-			if !current.metadata().phase.is_terminal()
-				&& current.control != aidash_domain::RunControl::Cancelled
-			{
-				store
-					.control_in(tx, run_id, aidash_domain::RunControlAction::Cancel)
-					.await?;
-			}
+			super::journal::effects::apply_effects(
+				&mut **tx,
+				store,
+				&[aidash_domain::topology::journal::Effect::CancelRun { run: run_id }],
+			)
+			.await?;
 		}
 		journal_item_participant_updated(
 			store,
@@ -2697,17 +2854,11 @@ pub(crate) async fn cancel_item_participants_before_fold_in_tx(
 	};
 	for (name, task_id, run_opt) in entries {
 		let task = goals::task(&mut **tx, task_id, false).await?;
+		let mut effects = Vec::new();
 		if !task.status.is_terminal() {
-			let owner = task.owner.as_deref().unwrap_or("system");
-			store
-				.transition_item_task_in(
-					&mut **tx,
-					task_id,
-					task.revision,
-					owner,
-					TaskStatus::Cancelled,
-				)
-				.await?;
+			effects.push(
+				aidash_domain::topology::journal::Effect::CancelParticipantTask { task: task_id },
+			);
 		}
 		if let Some(run_id) = run_opt {
 			let current = RunInput::queue_receiver(&mut **tx, run_id).await?;
@@ -2715,10 +2866,11 @@ pub(crate) async fn cancel_item_participants_before_fold_in_tx(
 				&& current.control != aidash_domain::RunControl::Cancelled
 				&& !(task.status.is_terminal() && current.state.failure_delivery())
 			{
-				store
-					.control_in(tx, run_id, aidash_domain::RunControlAction::Cancel)
-					.await?;
+				effects.push(aidash_domain::topology::journal::Effect::CancelRun { run: run_id });
 			}
+		}
+		if !effects.is_empty() {
+			super::journal::effects::apply_effects(&mut **tx, store, &effects).await?;
 		}
 		journal_item_participant_updated(
 			store,
@@ -2733,48 +2885,35 @@ pub(crate) async fn cancel_item_participants_before_fold_in_tx(
 		)
 		.await?;
 	}
-	for child_task_id in req_tasks {
-		let task = goals::task(&mut **tx, child_task_id, false).await?;
-		if !task.status.is_terminal() {
-			let owner = task.owner.as_deref().unwrap_or("system");
-			store
-				.transition_item_task_in(
-					&mut **tx,
-					child_task_id,
-					task.revision,
-					owner,
-					TaskStatus::Cancelled,
-				)
-				.await?;
-		}
+	if !req_tasks.is_empty() {
+		let effects: Vec<_> = req_tasks
+			.into_iter()
+			.map(|task| aidash_domain::topology::journal::Effect::CancelParticipantTask { task })
+			.collect();
+		super::journal::effects::apply_effects(&mut **tx, store, &effects).await?;
 	}
 	Ok(())
 }
 
-fn reset_execution_for_capacity_return(exec: &mut ItemExecution, journal_backed: bool) {
-	if !journal_backed {
-		exec.phase = ItemPhase::Pending;
-		exec.last_error = Some("capacity".into());
-		exec.participants.clear();
-	}
-	exec.participant_outputs.clear();
-	exec.output_sources.clear();
-	exec.routed_replies.clear();
-	exec.correction_links.clear();
-	exec.readings.clear();
-	exec.participant_start.clear();
-	exec.deferred_notices.clear();
-	exec.open_requests.clear();
-	exec.pending_notices.clear();
-	exec.work = Default::default();
-	exec.held_outside = Default::default();
-	exec.links.clear();
-	exec.files.clear();
-	exec.delivered_files.clear();
-	exec.pending_cross_queue = None;
-	exec.last_exit_participant = None;
-	exec.judge_not_yet_attempts = 0;
-	exec.push_event(
+fn reset_progress_for_capacity_return(prog: &mut ItemExecutionProgress) {
+	prog.participant_outputs.clear();
+	prog.output_sources.clear();
+	prog.routed_replies.clear();
+	prog.correction_links.clear();
+	prog.readings.clear();
+	prog.participant_start.clear();
+	prog.deferred_notices.clear();
+	prog.open_requests.clear();
+	prog.pending_notices.clear();
+	prog.work = Default::default();
+	prog.held_outside = Default::default();
+	prog.links.clear();
+	prog.files.clear();
+	prog.delivered_files.clear();
+	prog.pending_cross_queue = None;
+	prog.last_exit_participant = None;
+	push_progress_event(
+		prog,
 		"capacity_return",
 		None,
 		None,
@@ -2785,23 +2924,25 @@ fn reset_execution_for_capacity_return(exec: &mut ItemExecution, journal_backed:
 	);
 }
 
-fn cancel_execution_for_circuit_breaker_with_journal(
-	exec: &mut ItemExecution,
-	journal_backed: bool,
-) {
-	if !journal_backed {
-		if exec.phase.is_terminal() {
-			return;
-		}
-		exec.phase = ItemPhase::Cancelled;
-		exec.last_error = Some("Circuit breaker tripped.".into());
-	}
-	exec.open_requests.clear();
-	exec.pending_notices.clear();
-	exec.held_outside = Default::default();
-	exec.initial_work = None;
-	if !exec.history.iter().any(|e| e.operation == "cancel") {
-		exec.push_event(
+#[cfg(test)]
+fn reset_execution_for_capacity_return(exec: &mut ItemExecution) {
+	let mut prog = ItemExecutionProgress::from_execution(exec);
+	reset_progress_for_capacity_return(&mut prog);
+	prog.apply_to(exec);
+	exec.phase = ItemPhase::Pending;
+	exec.last_error = Some("capacity".into());
+	exec.participants.clear();
+	exec.judge_not_yet_attempts = 0;
+}
+
+fn cancel_progress_for_circuit_breaker(prog: &mut ItemExecutionProgress) {
+	prog.open_requests.clear();
+	prog.pending_notices.clear();
+	prog.held_outside = Default::default();
+	prog.initial_work = None;
+	if !prog.history.iter().any(|e| e.operation == "cancel") {
+		push_progress_event(
+			prog,
 			"cancel",
 			None,
 			None,
@@ -2815,7 +2956,14 @@ fn cancel_execution_for_circuit_breaker_with_journal(
 
 #[cfg(test)]
 fn cancel_execution_for_circuit_breaker(exec: &mut ItemExecution) {
-	cancel_execution_for_circuit_breaker_with_journal(exec, false);
+	if exec.phase.is_terminal() {
+		return;
+	}
+	let mut prog = ItemExecutionProgress::from_execution(exec);
+	cancel_progress_for_circuit_breaker(&mut prog);
+	prog.apply_to(exec);
+	exec.phase = ItemPhase::Cancelled;
+	exec.last_error = Some("Circuit breaker tripped.".into());
 }
 
 fn closes_choice_loop(doc: &Topology, who: &str) -> bool {
@@ -2897,28 +3045,23 @@ async fn settle_circuit_cancelled_items_in_tx(
 	if cancelled_items.is_empty() {
 		return Ok(());
 	}
-	let has_journal = state.stream.is_some();
 	let mut max_rounds_cached: Option<u32> = None;
 	for cancelled_id in cancelled_items {
-		let Some((item, waiter, wave_done, manifest)) = state
-			.runtime
-			.queues
-			.get_mut(queue_name)
-			.and_then(|queue_rt| {
-				if let Some(exec) = queue_rt.executions.get_mut(cancelled_id) {
-					cancel_execution_for_circuit_breaker_with_journal(exec, has_journal);
-				}
-				let item = queue_rt.state.items.get(cancelled_id)?.clone();
-				let waiter = queue_rt
-					.wave_waiters
-					.get(&item.wave)
-					.cloned()
-					.unwrap_or_else(|| queue_rt.waiter.clone());
-				let wave_done = queue_rt.state.wave_complete(&item.wave);
-				let manifest = queue_rt.state.manifest(&item.wave);
-				Some((item, waiter, wave_done, manifest))
-			})
-		else {
+		let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) else {
+			continue;
+		};
+		queue_rt.update_progress(cancelled_id, cancel_progress_for_circuit_breaker);
+		let Some((item, waiter, wave_done, manifest)) = (|| {
+			let item = queue_rt.state.items.get(cancelled_id)?.clone();
+			let waiter = queue_rt
+				.wave_waiters
+				.get(&item.wave)
+				.cloned()
+				.unwrap_or_else(|| queue_rt.waiter.clone());
+			let wave_done = queue_rt.state.wave_complete(&item.wave);
+			let manifest = queue_rt.state.manifest(&item.wave);
+			Some((item, waiter, wave_done, manifest))
+		})() else {
 			continue;
 		};
 
@@ -3248,28 +3391,24 @@ pub(crate) async fn fail_item_in_tx(
 ) -> Result<()> {
 	// Bound parent work is settled back to its asker below, after the queue
 	// row is terminal. Paths that stop early still drop it.
+	if state.stream.is_none() {
+		return Err(Error::Internal("Missing Subnode stream".into()));
+	}
 	let (wave_id, waiter_name, is_already_terminal) = {
 		let Some(queue_rt) = state.runtime.queues.get(queue_name) else {
 			state.runtime.work.drop_bound_item(item_id);
 			return Ok(());
 		};
-		let Some(exec) = queue_rt.executions.get(item_id) else {
+		if !queue_rt.executions.contains_key(item_id) {
 			state.runtime.work.drop_bound_item(item_id);
 			return Ok(());
-		};
-		let already = if state.stream.is_some() {
-			state
-				.state
-				.queues
-				.get(queue_name)
-				.and_then(|q| q.state.items.get(item_id))
-				.is_none_or(|rec| rec.status.is_terminal() && already_settled_in_state)
-		} else {
-			exec.phase == ItemPhase::Completed
-				|| exec.phase == ItemPhase::Cancelled
-				|| (exec.phase == ItemPhase::Failed
-					&& exec.history.iter().any(|e| e.operation == "fail"))
-		};
+		}
+		let already = state
+			.state
+			.queues
+			.get(queue_name)
+			.and_then(|q| q.state.items.get(item_id))
+			.is_none_or(|rec| rec.status.is_terminal() && already_settled_in_state);
 		let rec = queue_rt.state.items.get(item_id);
 		let waiter = rec.and_then(|r| {
 			queue_rt
@@ -3291,14 +3430,13 @@ pub(crate) async fn fail_item_in_tx(
 
 	let decision = if already_settled_in_state {
 		None
-	} else if state.stream.is_some()
-		&& let Some(item_task) = state
-			.state
-			.queues
-			.get(queue_name)
-			.and_then(|q| q.state.items.get(item_id))
-			.filter(|i| i.status == QueueItemStatus::Running)
-			.and_then(|i| i.child_task_id)
+	} else if let Some(item_task) = state
+		.state
+		.queues
+		.get(queue_name)
+		.and_then(|q| q.state.items.get(item_id))
+		.filter(|i| i.status == QueueItemStatus::Running)
+		.and_then(|i| i.child_task_id)
 	{
 		let prior_hold = state.state.queues[queue_name].state.sign_in_hold.clone();
 		let settled = JournalOutcome::Failed(reason.to_owned());
@@ -3326,45 +3464,53 @@ pub(crate) async fn fail_item_in_tx(
 			prior_hold.as_ref(),
 			cancelled_items,
 		))
-	} else {
-		let queue_rt = state
-			.runtime
-			.queues
-			.get_mut(queue_name)
-			.ok_or(Error::Forbidden)?;
-		if let Some(exec) = queue_rt.executions.get_mut(item_id) {
-			exec.phase = ItemPhase::Failed;
-			exec.last_error = Some(reason.to_owned());
-		}
-		Some(queue_rt.on_item_settled(
-			item_id,
-			ItemOutcome::LogicalFailure {
-				error: reason.to_owned(),
-			},
-			Utc::now(),
-		))
-	};
-	if let Some(exec) = state
-		.runtime
+	} else if let Some(rec) = state
+		.state
 		.queues
-		.get_mut(queue_name)
-		.and_then(|q| q.executions.get_mut(item_id))
+		.get(queue_name)
+		.and_then(|q| q.state.items.get(item_id))
+		.filter(|i| !i.status.is_terminal())
+		.map(|i| (i.attempts, i.capacity_returns))
 	{
-		exec.open_requests.clear();
-		exec.pending_notices.clear();
-		exec.held_outside = Default::default();
-		exec.initial_work = None;
-		if !exec.history.iter().any(|e| e.operation == "fail") {
-			exec.push_event(
-				"fail",
-				None,
-				None,
-				None,
-				None,
-				None,
-				Some(reason.to_owned()),
-			);
-		}
+		state
+			.change_in(
+				store,
+				&mut **tx,
+				JournalChange::Stopped {
+					scope: aidash_domain::topology::journal::Stop::Item {
+						queue: queue_name.to_owned(),
+						item: item_id.to_owned(),
+					},
+					reason: reason.into(),
+				},
+				format!("fail-item:{queue_name}:{item_id}:a{}:c{}", rec.0, rec.1),
+			)
+			.await?;
+		state.runtime.last_change_at = state.state.last_change_at;
+		sync_queue(state, queue_name)?;
+		None
+	} else {
+		None
+	};
+	if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
+		queue_rt.update_progress(item_id, |prog| {
+			prog.open_requests.clear();
+			prog.pending_notices.clear();
+			prog.held_outside = Default::default();
+			prog.initial_work = None;
+			if !prog.history.iter().any(|e| e.operation == "fail") {
+				push_progress_event(
+					prog,
+					"fail",
+					None,
+					None,
+					None,
+					None,
+					None,
+					Some(reason.to_owned()),
+				);
+			}
+		});
 	}
 	let bound_settled = settle_ended_bound_item_in_tx(
 		store,
@@ -3455,6 +3601,9 @@ pub(crate) async fn cancel_item_in_tx(
 	item_id: &str,
 	reason: &str,
 ) -> Result<()> {
+	if state.stream.is_none() {
+		return Err(Error::Internal("Missing Subnode stream".into()));
+	}
 	// Bound parent work is settled back to its asker below, after the queue
 	// row is terminal. Paths that stop early still drop it.
 	let (wave_id, prev_status_terminal) = {
@@ -3462,20 +3611,16 @@ pub(crate) async fn cancel_item_in_tx(
 			state.runtime.work.drop_bound_item(item_id);
 			return Ok(());
 		};
-		let Some(exec) = queue_rt.executions.get(item_id) else {
+		if !queue_rt.executions.contains_key(item_id) {
 			state.runtime.work.drop_bound_item(item_id);
 			return Ok(());
-		};
-		let was_terminal = if state.stream.is_some() {
-			state
-				.state
-				.queues
-				.get(queue_name)
-				.and_then(|q| q.state.items.get(item_id))
-				.is_none_or(|rec| rec.status.is_terminal())
-		} else {
-			exec.phase.is_terminal() && exec.phase != ItemPhase::Cancelled
-		};
+		}
+		let was_terminal = state
+			.state
+			.queues
+			.get(queue_name)
+			.and_then(|q| q.state.items.get(item_id))
+			.is_none_or(|rec| rec.status.is_terminal());
 		let wave = queue_rt
 			.state
 			.items
@@ -3488,14 +3633,13 @@ pub(crate) async fn cancel_item_in_tx(
 		state.runtime.work.drop_bound_item(item_id);
 		return Ok(());
 	}
-	if state.stream.is_some()
-		&& let Some(rec) = state
-			.state
-			.queues
-			.get(queue_name)
-			.and_then(|q| q.state.items.get(item_id))
-			.filter(|i| !i.status.is_terminal())
-			.map(|i| (i.attempts, i.capacity_returns))
+	if let Some(rec) = state
+		.state
+		.queues
+		.get(queue_name)
+		.and_then(|q| q.state.items.get(item_id))
+		.filter(|i| !i.status.is_terminal())
+		.map(|i| (i.attempts, i.capacity_returns))
 	{
 		state
 			.change_in(
@@ -3512,14 +3656,15 @@ pub(crate) async fn cancel_item_in_tx(
 			)
 			.await?;
 		let queue_rt = sync_queue(state, queue_name)?;
-		if let Some(exec) = queue_rt.executions.get_mut(item_id) {
-			outbox::clear_on_stop(exec);
-			exec.open_requests.clear();
-			exec.pending_notices.clear();
-			exec.held_outside = Default::default();
-			exec.initial_work = None;
-			if !exec.history.iter().any(|e| e.operation == "cancel") {
-				exec.push_event(
+		queue_rt.update_progress(item_id, |prog| {
+			outbox::clear_progress_on_stop(prog);
+			prog.open_requests.clear();
+			prog.pending_notices.clear();
+			prog.held_outside = Default::default();
+			prog.initial_work = None;
+			if !prog.history.iter().any(|e| e.operation == "cancel") {
+				push_progress_event(
+					prog,
 					"cancel",
 					None,
 					None,
@@ -3529,7 +3674,7 @@ pub(crate) async fn cancel_item_in_tx(
 					Some(reason.to_owned()),
 				);
 			}
-		}
+		});
 		emit_queue_gauges(&queue_rt.state);
 	}
 	let bound_settled = settle_ended_bound_item_in_tx(
@@ -3702,25 +3847,59 @@ async fn participate_in_item_inner(
 	let Some((queue_name, item_id, _)) = participant_location(&state.runtime, run.task_id) else {
 		return Err(Error::Forbidden);
 	};
-	let exec = state
-		.runtime
-		.queues
-		.get_mut(&queue_name)
-		.and_then(|q| q.executions.get_mut(&item_id))
-		.ok_or(Error::Forbidden)?;
-	if exec
-		.participants
-		.get(who)
-		.is_none_or(|seat| seat.run != Some(run.id))
-	{
-		return Err(Error::Forbidden);
-	}
-	if readings::waiting(exec, who)
+	let waiting_reading = {
+		let exec = state
+			.runtime
+			.queues
+			.get(&queue_name)
+			.and_then(|q| q.executions.get(&item_id))
+			.ok_or(Error::Forbidden)?;
+		if exec
+			.participants
+			.get(who)
+			.is_none_or(|seat| seat.run != Some(run.id))
+		{
+			return Err(Error::Forbidden);
+		}
+		readings::waiting(exec, who)
+	};
+	if waiting_reading
 		|| input
 			.get("independent_reading")
 			.is_some_and(|v| !v.is_null())
 	{
-		return readings::submit(exec, run, who, op, input);
+		let exec_ro = state
+			.runtime
+			.queues
+			.get(&queue_name)
+			.and_then(|q| q.executions.get(&item_id))
+			.ok_or(Error::Forbidden)?
+			.clone();
+		let (out, complete) = state
+			.runtime
+			.queues
+			.get_mut(&queue_name)
+			.and_then(|q| {
+				q.update_progress(&item_id, |prog| {
+					readings::submit(&exec_ro, prog, run, who, op, input)
+				})
+			})
+			.ok_or(Error::Forbidden)??;
+		if complete {
+			journal_item_participant_updated(
+				&f.store,
+				&mut **access.tx,
+				state,
+				&queue_name,
+				&item_id,
+				who,
+				ItemParticipantStatus::Waiting,
+				None,
+				"reading_committed",
+			)
+			.await?;
+		}
+		return Ok(out);
 	}
 	let text = input
 		.get(if op == "topology_request" {
@@ -3750,15 +3929,18 @@ async fn participate_in_item_inner(
 	{
 		let mut output = super::nodes::reply(access, run, question, text, None).await?;
 		output["team_wait"] = json!(true);
-		if let Some(exec) = state
-			.runtime
-			.queues
-			.get_mut(&queue_name)
-			.and_then(|q| q.executions.get_mut(&item_id))
-			&& let Some(part) = exec.participants.get_mut(who)
-		{
-			part.wait_reason = None;
-		}
+		journal_item_participant_updated(
+			&f.store,
+			&mut **access.tx,
+			state,
+			&queue_name,
+			&item_id,
+			who,
+			ItemParticipantStatus::Working,
+			None,
+			"node-question-reply",
+		)
+		.await?;
 		return Ok(output);
 	}
 
@@ -3793,23 +3975,43 @@ async fn participate_in_item_inner(
 	}
 
 	// A link belongs to one execution, even when two items name the same Thread.
-	let execution = state
+	let threads_to_link: Vec<String> = {
+		let execution = state
+			.runtime
+			.queues
+			.get(&queue_name)
+			.and_then(|q| q.executions.get(&item_id))
+			.ok_or(Error::Forbidden)?;
+		pinned_doc
+			.threads
+			.iter()
+			.filter(|thread| {
+				thread.writers.iter().any(|id| id == who)
+					&& !execution.links.contains_key(&thread.id)
+					&& (op == "pass" || input["thread"].as_str() == Some(&thread.id))
+			})
+			.map(|thread| thread.id.clone())
+			.collect()
+	};
+	let mut created_links = Vec::with_capacity(threads_to_link.len());
+	for thread_id in threads_to_link {
+		let title = format!("{queue_name}/{item_id}/{thread_id}");
+		let id = teams::link(access, f, run, root, &title).await?;
+		created_links.push((thread_id, id));
+	}
+	let item_links = state
 		.runtime
 		.queues
 		.get_mut(&queue_name)
-		.and_then(|q| q.executions.get_mut(&item_id))
+		.and_then(|q| {
+			q.update_progress(&item_id, |prog| {
+				for (tid, lid) in created_links {
+					prog.links.insert(tid, lid);
+				}
+				prog.links.clone()
+			})
+		})
 		.ok_or(Error::Forbidden)?;
-	for thread in &pinned_doc.threads {
-		if thread.writers.iter().any(|id| id == who)
-			&& !execution.links.contains_key(&thread.id)
-			&& (op == "pass" || input["thread"].as_str() == Some(&thread.id))
-		{
-			let title = format!("{queue_name}/{item_id}/{}", thread.id);
-			let id = teams::link(access, f, run, root, &title).await?;
-			execution.links.insert(thread.id.clone(), id);
-		}
-	}
-	let item_links = execution.links.clone();
 	let max_rounds = crate::apps::identity::repositories::execution_settings::topology_max_rounds(
 		&mut **access.tx,
 		&access.identity.tenant,
@@ -3854,48 +4056,50 @@ async fn participate_in_item_inner(
 			}
 
 			let delivered_text = format!("[request_id: {req_id}]\n{text}");
-			let notices = {
-				let exec = state
-					.runtime
-					.queues
-					.get_mut(&queue_name)
-					.and_then(|q| q.executions.get_mut(&item_id))
-					.ok_or(Error::Forbidden)?;
-				let notices = exec
-					.work
-					.ask_request(&pinned_doc, who, written, to, &delivered_text, &req_id)
-					.map_err(|e| Error::Refused(e.into()))?;
-				let is_node = pinned_doc
-					.participants
-					.iter()
-					.any(|p| p.id() == to && matches!(p, Participant::Node { .. }));
-				let kind = if target_in_same_item {
-					OpenRequestKind::Internal
-				} else if is_node {
-					OpenRequestKind::ExternalNode
-				} else {
-					OpenRequestKind::ExternalMember
-				};
-				exec.open_requests.push(OpenRequest {
-					request_id: req_id.clone(),
-					asker: who.to_owned(),
-					asker_task: run.task_id,
-					target: to.to_owned(),
-					thread: written.to_owned(),
-					kind,
-					child_task_id: None,
-				});
-				exec.push_event(
-					"ask",
-					Some(who.to_owned()),
-					Some(to.to_owned()),
-					Some(written.to_owned()),
-					None,
-					Some(req_id.clone()),
-					Some(text.to_owned()),
-				);
-				notices
+			let is_node = pinned_doc
+				.participants
+				.iter()
+				.any(|p| p.id() == to && matches!(p, Participant::Node { .. }));
+			let open_kind = if target_in_same_item {
+				OpenRequestKind::Internal
+			} else if is_node {
+				OpenRequestKind::ExternalNode
+			} else {
+				OpenRequestKind::ExternalMember
 			};
+			let notices = state
+				.runtime
+				.queues
+				.get_mut(&queue_name)
+				.and_then(|q| {
+					q.update_progress(&item_id, |prog| -> Result<Vec<Notice>> {
+						let notices = prog
+							.work
+							.ask_request(&pinned_doc, who, written, to, &delivered_text, &req_id)
+							.map_err(|e| Error::Refused(e.into()))?;
+						prog.open_requests.push(OpenRequest {
+							request_id: req_id.clone(),
+							asker: who.to_owned(),
+							asker_task: run.task_id,
+							target: to.to_owned(),
+							thread: written.to_owned(),
+							kind: open_kind,
+							child_task_id: None,
+						});
+						push_progress_event(
+							prog,
+							"ask",
+							Some(who.to_owned()),
+							Some(to.to_owned()),
+							Some(written.to_owned()),
+							None,
+							Some(req_id.clone()),
+							Some(text.to_owned()),
+						);
+						Ok(notices)
+					})
+				})
+				.ok_or(Error::Forbidden)??;
 			journal_item_participant_updated(
 				&f.store,
 				&mut **access.tx,
@@ -3954,17 +4158,16 @@ async fn participate_in_item_inner(
 						)
 						.await?;
 						state.runtime.node_tasks.insert(node_task.id, to.to_owned());
-						if let Some(exec) = state
-							.runtime
-							.queues
-							.get_mut(&queue_name)
-							.and_then(|q| q.executions.get_mut(&item_id))
-							&& let Some(req) = exec
-								.open_requests
-								.iter_mut()
-								.find(|r| r.request_id == req_id)
-						{
-							req.child_task_id = Some(node_task.id);
+						if let Some(queue_rt) = state.runtime.queues.get_mut(&queue_name) {
+							queue_rt.update_progress(&item_id, |prog| {
+								if let Some(req) = prog
+									.open_requests
+									.iter_mut()
+									.find(|r| r.request_id == req_id)
+								{
+									req.child_task_id = Some(node_task.id);
+								}
+							});
 						}
 					} else {
 						teams::deliver_queue_notice(
@@ -3979,15 +4182,12 @@ async fn participate_in_item_inner(
 						)
 						.await?;
 					}
-				} else if let Some(exec) = state
-					.runtime
-					.queues
-					.get_mut(&queue_name)
-					.and_then(|q| q.executions.get_mut(&item_id))
-				{
-					exec.pending_notices.push(PendingItemNotice {
-						recipient: notice.recipient,
-						messages: notice.messages,
+				} else if let Some(queue_rt) = state.runtime.queues.get_mut(&queue_name) {
+					queue_rt.update_progress(&item_id, |prog| {
+						prog.pending_notices.push(PendingItemNotice {
+							recipient: notice.recipient,
+							messages: notice.messages,
+						});
 					});
 				}
 			}
@@ -4022,19 +4222,13 @@ async fn participate_in_item_inner(
 						state.cause(),
 					)
 					.await?;
-				} else if let Some(exec) = state
-					.runtime
-					.queues
-					.get_mut(&queue_name)
-					.and_then(|q| q.executions.get_mut(&item_id))
-				{
-					{
-						let recipient = to.to_owned();
-						exec.files
-							.entry(recipient)
+				} else if let Some(queue_rt) = state.runtime.queues.get_mut(&queue_name) {
+					queue_rt.update_progress(&item_id, |prog| {
+						prog.files
+							.entry(to.to_owned())
 							.or_default()
 							.push(exchange.clone());
-					}
+					});
 				}
 				Some(ex_id)
 			} else {
@@ -4054,13 +4248,15 @@ async fn participate_in_item_inner(
 		}
 		"work_return" => {
 			if continue_work {
-				if let Some(exec) = state
-					.runtime
-					.queues
-					.get_mut(&queue_name)
-					.and_then(|q| q.executions.get_mut(&item_id))
-				{
-					exec.record_output(who, text.to_owned());
+				if let Some(queue_rt) = state.runtime.queues.get_mut(&queue_name) {
+					let origin = queue_rt
+						.executions
+						.get(&item_id)
+						.and_then(|e| e.participants.get(who))
+						.and_then(ItemParticipant::source);
+					queue_rt.update_progress(&item_id, |prog| {
+						record_progress_output(prog, origin, who, text.to_owned());
+					});
 				}
 				return Ok(json!({
 					"status": "continued",
@@ -4075,78 +4271,90 @@ async fn participate_in_item_inner(
 				.filter(|s| !s.is_empty());
 
 			let (more, next_phase, reply_recipients) = {
-				let exec = state
+				let queue_rt = state
 					.runtime
 					.queues
 					.get_mut(&queue_name)
-					.and_then(|q| q.executions.get_mut(&item_id))
 					.ok_or(Error::Forbidden)?;
-				let held = exec.work.held_requests(who);
-				if req_id.is_none() && held.len() > 1 {
-					return Err(Error::Refused(
-						"Multiple requests are waiting for a reply; specify request_id.".into(),
-					));
-				}
-				let notices = match req_id {
-					Some(id) => exec
-						.work
-						.answer_request(&pinned_doc, who, id, text)
-						.map_err(|e| Error::Refused(e.into()))?,
-					None => exec
-						.work
-						.answer(&pinned_doc, who, text)
-						.map_err(|e| Error::Refused(e.into()))?,
+				let (exec_phase, origin) = {
+					let exec = queue_rt.executions.get(&item_id).ok_or(Error::Forbidden)?;
+					(
+						exec.phase,
+						exec.participants.get(who).and_then(ItemParticipant::source),
+					)
 				};
-				let resolved_req = req_id
-					.map(str::to_owned)
-					.or_else(|| held.first().and_then(|h| h.request_id.clone()));
-				if let Some(rid) = &resolved_req {
-					exec.open_requests.retain(|r| r.request_id != *rid);
-				} else {
-					exec.open_requests.retain(|r| r.target != who);
-				}
-				exec.record_output(who, text.to_owned());
-				let more = exec.work.held_by(who);
-				exec.push_event(
-					"work_return",
-					Some(who.to_owned()),
-					notices.first().and_then(|n| n.recipient.clone()),
-					None,
-					None,
-					resolved_req,
-					Some(text.to_owned()),
-				);
-				if notices.iter().any(|n| n.recipient.is_none()) {
-					exec.last_exit_participant = Some(who.to_owned());
-				}
-				for notice in &notices {
-					if notice.recipient.is_some() {
-						exec.pending_notices.push(PendingItemNotice {
-							recipient: notice.recipient.clone(),
-							messages: notice.messages.clone(),
-						});
-					}
-				}
-				let next_phase = if exec.work.is_empty()
-					&& exec.open_requests.is_empty()
-					&& exec.phase == ItemPhase::Running
-				{
-					Some(if exec.pending_cross_queue.is_some() {
-						ItemPhase::ReadyForCrossQueue
-					} else {
-						ItemPhase::ReadyToJudge
+				queue_rt
+					.update_progress(&item_id, |prog| -> Result<_> {
+						let held = prog.work.held_requests(who);
+						if req_id.is_none() && held.len() > 1 {
+							return Err(Error::Refused(
+								"Multiple requests are waiting for a reply; specify request_id."
+									.into(),
+							));
+						}
+						let notices = match req_id {
+							Some(id) => prog
+								.work
+								.answer_request(&pinned_doc, who, id, text)
+								.map_err(|e| Error::Refused(e.into()))?,
+							None => prog
+								.work
+								.answer(&pinned_doc, who, text)
+								.map_err(|e| Error::Refused(e.into()))?,
+						};
+						let resolved_req = req_id
+							.map(str::to_owned)
+							.or_else(|| held.first().and_then(|h| h.request_id.clone()));
+						if let Some(rid) = &resolved_req {
+							prog.open_requests.retain(|r| r.request_id != *rid);
+						} else {
+							prog.open_requests.retain(|r| r.target != who);
+						}
+						record_progress_output(prog, origin, who, text.to_owned());
+						let more = prog.work.held_by(who);
+						push_progress_event(
+							prog,
+							"work_return",
+							Some(who.to_owned()),
+							notices.first().and_then(|n| n.recipient.clone()),
+							None,
+							None,
+							resolved_req,
+							Some(text.to_owned()),
+						);
+						if notices.iter().any(|n| n.recipient.is_none()) {
+							prog.last_exit_participant = Some(who.to_owned());
+						}
+						for notice in &notices {
+							if notice.recipient.is_some() {
+								prog.pending_notices.push(PendingItemNotice {
+									recipient: notice.recipient.clone(),
+									messages: notice.messages.clone(),
+								});
+							}
+						}
+						let next_phase = if prog.work.is_empty()
+							&& prog.open_requests.is_empty()
+							&& exec_phase == ItemPhase::Running
+						{
+							Some(if prog.pending_cross_queue.is_some() {
+								ItemPhase::ReadyForCrossQueue
+							} else {
+								ItemPhase::ReadyToJudge
+							})
+						} else {
+							None
+						};
+						Ok((
+							more,
+							next_phase,
+							notices
+								.into_iter()
+								.filter_map(|n| n.recipient)
+								.collect::<BTreeSet<_>>(),
+						))
 					})
-				} else {
-					None
-				};
-				(
-					more,
-					next_phase,
-					notices
-						.into_iter()
-						.filter_map(|n| n.recipient)
-						.collect::<BTreeSet<_>>(),
-				)
+					.ok_or(Error::Forbidden)??
 			};
 			let part_status = if more {
 				ItemParticipantStatus::Working
@@ -4190,18 +4398,15 @@ async fn participate_in_item_inner(
 					state.cause(),
 				)
 				.await?;
-				if let Some(exec) = state
-					.runtime
-					.queues
-					.get_mut(&queue_name)
-					.and_then(|q| q.executions.get_mut(&item_id))
-				{
-					for recipient in reply_recipients {
-						exec.files
-							.entry(recipient)
-							.or_default()
-							.push(exchange.clone());
-					}
+				if let Some(queue_rt) = state.runtime.queues.get_mut(&queue_name) {
+					queue_rt.update_progress(&item_id, |prog| {
+						for recipient in reply_recipients {
+							prog.files
+								.entry(recipient)
+								.or_default()
+								.push(exchange.clone());
+						}
+					});
 				}
 				Some(ex_id)
 			} else {
@@ -4229,146 +4434,163 @@ async fn participate_in_item_inner(
 				.transpose()?;
 
 			let pass_res = {
-				let exec = state
+				let queue_rt = state
 					.runtime
 					.queues
 					.get_mut(&queue_name)
-					.and_then(|q| q.executions.get_mut(&item_id))
 					.ok_or(Error::Forbidden)?;
-				let before = exec.work.clone();
-				let pass_res = exec
-					.work
-					.pass(&pinned_doc, who, text, choice, u64::from(max_rounds))
-					.map_err(|e| Error::Refused(e.into()))?;
-				// stage_exit keeps an open Ask in the item, so its outside
-				// holder would never be told. Refuse before consuming the work.
-				if let Some(holder) =
-					exec.work
-						.forwarded_ask_outside(&before, &item_members, &pass_res)
-				{
-					exec.work = before;
-					return Err(Error::Refused(format!(
-						"This Pass would hand an open Ask to {holder:?}, outside Work Queue {queue_name:?} item {item_id:?}. Its answer could not return into the item. Reply to the asker, or pass to a Participant inside the item."
-					)));
-				}
-				let outside = exec.work.stage_exit(&item_members, &pass_res, text);
+				let (exec_phase, origin) = {
+					let exec = queue_rt.executions.get(&item_id).ok_or(Error::Forbidden)?;
+					(
+						exec.phase,
+						exec.participants.get(who).and_then(ItemParticipant::source),
+					)
+				};
+				queue_rt
+					.update_progress(&item_id, |prog| -> Result<_> {
+						let before = prog.work.clone();
+						let pass_res = prog
+							.work
+							.pass(&pinned_doc, who, text, choice, u64::from(max_rounds))
+							.map_err(|e| Error::Refused(e.into()))?;
+						// stage_exit keeps an open Ask in the item, so its outside
+						// holder would never be told. Refuse before consuming the work.
+						if let Some(holder) =
+							prog.work
+								.forwarded_ask_outside(&before, &item_members, &pass_res)
+						{
+							prog.work = before;
+							return Err(Error::Refused(format!(
+								"This Pass would hand an open Ask to {holder:?}, outside Work Queue {queue_name:?} item {item_id:?}. Its answer could not return into the item. Reply to the asker, or pass to a Participant inside the item."
+							)));
+						}
+						let outside = prog.work.stage_exit(&item_members, &pass_res, text);
 
-				// Inspect cross-queue / downstream pass routes leaving this queue's member set.
-				let mut back_routes: Vec<(String, BTreeSet<String>)> = Vec::new();
-				let mut target_queues: Vec<(String, BTreeSet<String>)> = Vec::new();
-				for (thread_id, chosen) in &pass_res.destinations {
-					if let Some(thread) = pinned_doc.threads.iter().find(|t| &t.id == thread_id) {
-						for [from, to] in &thread.pass {
-							if from != who || !chosen.contains(to) {
-								continue;
-							}
-							if !item_members.contains(to)
-								&& let Some((dst_q, _)) = pinned_doc
-									.load_balancing
-									.iter()
-									.find(|lb| lb.members.contains(to))
-									.map(|lb| (lb.queue.clone(), to))
+						// Inspect cross-queue / downstream pass routes leaving this queue's member set.
+						let mut back_routes: Vec<(String, BTreeSet<String>)> = Vec::new();
+						let mut target_queues: Vec<(String, BTreeSet<String>)> = Vec::new();
+						for (thread_id, chosen) in &pass_res.destinations {
+							if let Some(thread) = pinned_doc.threads.iter().find(|t| &t.id == thread_id)
 							{
-								let is_back = thread.back.iter().any(|b| b.pair == [who, to]);
-								if is_back {
-									if let Some(entry) =
-										back_routes.iter_mut().find(|(q, _)| q == &dst_q)
-									{
-										entry.1.insert(to.clone());
-									} else {
-										back_routes
-											.push((dst_q, [to.clone()].into_iter().collect()));
+								for [from, to] in &thread.pass {
+									if from != who || !chosen.contains(to) {
+										continue;
 									}
-								} else if let Some(entry) =
-									target_queues.iter_mut().find(|(q, _)| q == &dst_q)
-								{
-									entry.1.insert(to.clone());
-								} else {
-									target_queues.push((dst_q, [to.clone()].into_iter().collect()));
+									if !item_members.contains(to)
+										&& let Some((dst_q, _)) = pinned_doc
+											.load_balancing
+											.iter()
+											.find(|lb| lb.members.contains(to))
+											.map(|lb| (lb.queue.clone(), to))
+									{
+										let is_back = thread.back.iter().any(|b| b.pair == [who, to]);
+										if is_back {
+											if let Some(entry) =
+												back_routes.iter_mut().find(|(q, _)| q == &dst_q)
+											{
+												entry.1.insert(to.clone());
+											} else {
+												back_routes.push((
+													dst_q,
+													[to.clone()].into_iter().collect(),
+												));
+											}
+										} else if let Some(entry) =
+											target_queues.iter_mut().find(|(q, _)| q == &dst_q)
+										{
+											entry.1.insert(to.clone());
+										} else {
+											target_queues.push((
+												dst_q,
+												[to.clone()].into_iter().collect(),
+											));
+										}
+									}
 								}
 							}
 						}
-					}
-				}
 
-				exec.record_output(who, text.to_owned());
-				let round_val = exec.work.item_rounds().values().copied().max();
-				let dest_str = pass_res
-					.destinations
-					.values()
-					.flat_map(|s| s.iter().cloned())
-					.collect::<Vec<_>>()
-					.join(",");
-				exec.push_event(
-					if back_routes.is_empty() {
-						"pass"
-					} else {
-						"back_pass"
-					},
-					Some(who.to_owned()),
-					(!dest_str.is_empty()).then_some(dest_str),
-					pass_res.destinations.keys().next().cloned(),
-					round_val,
-					None,
-					Some(text.to_owned()),
-				);
+						record_progress_output(prog, origin, who, text.to_owned());
+						let round_val = prog.work.item_rounds().values().copied().max();
+						let dest_str = pass_res
+							.destinations
+							.values()
+							.flat_map(|s| s.iter().cloned())
+							.collect::<Vec<_>>()
+							.join(",");
+						push_progress_event(
+							prog,
+							if back_routes.is_empty() {
+								"pass"
+							} else {
+								"back_pass"
+							},
+							Some(who.to_owned()),
+							(!dest_str.is_empty()).then_some(dest_str),
+							pass_res.destinations.keys().next().cloned(),
+							round_val,
+							None,
+							Some(text.to_owned()),
+						);
 
-				if let Some((back_q, back_entries)) = back_routes.first() {
-					// Only corrective pieces leave now. Forward pieces of the
-					// same Pass wait for the Goal judgment and Fold.
-					let back_holders: BTreeSet<String> = back_routes
-						.iter()
-						.flat_map(|(_, entries)| entries.iter().cloned())
-						.collect();
-					let mut forward = outside.clone();
-					let corrective = forward.split_holders(&back_holders);
-					exec.pending_cross_queue = Some(PendingCrossQueue {
-						from_queue: queue_name.clone(),
-						target_queue: back_q.clone(),
-						entries: back_entries.clone(),
-						is_back: true,
-						summary: text.to_owned(),
-						work: corrective,
-						source_member: Some(who.to_owned()),
-					});
-					if !forward.is_empty() {
-						exec.held_outside.stage_outputs(forward);
-						exec.last_exit_participant = Some(who.to_owned());
-					}
-				} else if !outside.is_empty() {
-					// Downstream Collector, persistent member, or forward cross-queue pass stays staged
-					// inside `held_outside` until Item Goal Judgment and Fold succeed.
-					exec.held_outside.stage_outputs(outside.clone());
-					exec.last_exit_participant = Some(who.to_owned());
-				} else if pass_res.returned_links.is_some()
-					|| pinned_doc.exit_points.iter().any(|e| e == who)
-				{
-					exec.last_exit_participant = Some(who.to_owned());
-				}
+						if let Some((back_q, back_entries)) = back_routes.first() {
+							// Only corrective pieces leave now. Forward pieces of the
+							// same Pass wait for the Goal judgment and Fold.
+							let back_holders: BTreeSet<String> = back_routes
+								.iter()
+								.flat_map(|(_, entries)| entries.iter().cloned())
+								.collect();
+							let mut forward = outside.clone();
+							let corrective = forward.split_holders(&back_holders);
+							prog.pending_cross_queue = Some(PendingCrossQueue {
+								from_queue: queue_name.clone(),
+								target_queue: back_q.clone(),
+								entries: back_entries.clone(),
+								is_back: true,
+								summary: text.to_owned(),
+								work: corrective,
+								source_member: Some(who.to_owned()),
+							});
+							if !forward.is_empty() {
+								prog.held_outside.stage_outputs(forward);
+								prog.last_exit_participant = Some(who.to_owned());
+							}
+						} else if !outside.is_empty() {
+							// Downstream Collector, persistent member, or forward cross-queue pass stays staged
+							// inside `held_outside` until Item Goal Judgment and Fold succeed.
+							prog.held_outside.stage_outputs(outside.clone());
+							prog.last_exit_participant = Some(who.to_owned());
+						} else if pass_res.returned_links.is_some()
+							|| pinned_doc.exit_points.iter().any(|e| e == who)
+						{
+							prog.last_exit_participant = Some(who.to_owned());
+						}
 
-				for notice in &pass_res.notices {
-					if let Some(rec) = &notice.recipient
-						&& item_members.contains(rec)
-					{
-						exec.pending_notices.push(PendingItemNotice {
-							recipient: notice.recipient.clone(),
-							messages: notice.messages.clone(),
-						});
-					}
-				}
-				let next_phase = if exec.work.is_empty()
-					&& exec.open_requests.is_empty()
-					&& exec.phase == ItemPhase::Running
-				{
-					Some(if exec.pending_cross_queue.is_some() {
-						ItemPhase::ReadyForCrossQueue
-					} else {
-						ItemPhase::ReadyToJudge
+						for notice in &pass_res.notices {
+							if let Some(rec) = &notice.recipient
+								&& item_members.contains(rec)
+							{
+								prog.pending_notices.push(PendingItemNotice {
+									recipient: notice.recipient.clone(),
+									messages: notice.messages.clone(),
+								});
+							}
+						}
+						let next_phase = if prog.work.is_empty()
+							&& prog.open_requests.is_empty()
+							&& exec_phase == ItemPhase::Running
+						{
+							Some(if prog.pending_cross_queue.is_some() {
+								ItemPhase::ReadyForCrossQueue
+							} else {
+								ItemPhase::ReadyToJudge
+							})
+						} else {
+							None
+						};
+						Ok((pass_res, next_phase))
 					})
-				} else {
-					None
-				};
-				(pass_res, next_phase)
+					.ok_or(Error::Forbidden)??
 			};
 			journal_item_participant_updated(
 				&f.store,
@@ -4458,24 +4680,17 @@ async fn participate_in_item_inner(
 					state.cause(),
 				)
 				.await?;
-				if let Some(exec) = state
-					.runtime
-					.queues
-					.get_mut(&queue_name)
-					.and_then(|q| q.executions.get_mut(&item_id))
-				{
-					for recipient in pass_res
-						.destinations
-						.values()
-						.flatten()
-						.cloned()
-						.collect::<BTreeSet<_>>()
-					{
-						exec.files
-							.entry(recipient)
-							.or_default()
-							.push(exchange.clone());
-					}
+				if let Some(queue_rt) = state.runtime.queues.get_mut(&queue_name) {
+					let targets: BTreeSet<String> =
+						pass_res.destinations.values().flatten().cloned().collect();
+					queue_rt.update_progress(&item_id, |prog| {
+						for recipient in targets {
+							prog.files
+								.entry(recipient)
+								.or_default()
+								.push(exchange.clone());
+						}
+					});
 				}
 				Some(ex_id)
 			} else {
@@ -4516,29 +4731,35 @@ async fn participate_in_item_inner(
 				.await?;
 			}
 			{
-				let exec = state
+				let queue_rt = state
 					.runtime
 					.queues
 					.get_mut(&queue_name)
-					.and_then(|q| q.executions.get_mut(&item_id))
 					.ok_or(Error::Forbidden)?;
-				exec.push_event(
-					"write_note",
-					Some(who.to_owned()),
-					(!recipients.is_empty()).then(|| recipients.join(",")),
-					Some(written.to_owned()),
-					None,
-					None,
-					Some(text.to_owned()),
-				);
-				for target in &recipients {
-					if item_members.contains(target) {
-						exec.pending_notices.push(PendingItemNotice {
-							recipient: Some(target.clone()),
-							messages: vec![format!("Board note from {who} on {written}: {text}")],
-						});
-					}
-				}
+				queue_rt
+					.update_progress(&item_id, |prog| {
+						push_progress_event(
+							prog,
+							"write_note",
+							Some(who.to_owned()),
+							(!recipients.is_empty()).then(|| recipients.join(",")),
+							Some(written.to_owned()),
+							None,
+							None,
+							Some(text.to_owned()),
+						);
+						for target in &recipients {
+							if item_members.contains(target) {
+								prog.pending_notices.push(PendingItemNotice {
+									recipient: Some(target.clone()),
+									messages: vec![format!(
+										"Board note from {who} on {written}: {text}"
+									)],
+								});
+							}
+						}
+					})
+					.ok_or(Error::Forbidden)?;
 			}
 			deliver_pending_item_work(access, f, state, run, &queue_name, &item_id).await?;
 			Ok(json!({
@@ -4561,36 +4782,52 @@ pub(super) async fn answer_external_item_request(
 	text: &str,
 ) -> Result<Value> {
 	let id = &target.request_id;
-	let exec = state
+	let doc = state
+		.runtime
+		.queues
+		.get(&target.queue)
+		.and_then(|q| q.executions.get(&target.item))
+		.and_then(|e| e.document.clone())
+		.unwrap_or_else(|| state.document.clone());
+	let queue_rt = state
 		.runtime
 		.queues
 		.get_mut(&target.queue)
-		.and_then(|q| q.executions.get_mut(&target.item))
 		.ok_or(Error::Forbidden)?;
-	let doc = exec.document.as_ref().unwrap_or(&state.document);
-	let notices = exec
-		.work
-		.answer_request(doc, who, id, text)
-		.map_err(|e| Error::Refused(e.into()))?;
-	exec.record_reply(id, who, run.task_id, Some(run.id), text);
-	exec.open_requests.retain(|r| &r.request_id != id);
-	exec.push_event(
-		"work_return",
-		Some(who.to_owned()),
-		notices.first().and_then(|n| n.recipient.clone()),
-		None,
-		None,
-		Some(id.clone()),
-		None,
-	);
-	for notice in notices {
-		if notice.recipient.is_some() {
-			exec.pending_notices.push(PendingItemNotice {
-				recipient: notice.recipient,
-				messages: notice.messages,
-			});
-		}
-	}
+	let recipient = queue_rt
+		.executions
+		.get(&target.item)
+		.and_then(|e| e.participants.get(who))
+		.and_then(ItemParticipant::source);
+	queue_rt
+		.update_progress(&target.item, |prog| -> Result<()> {
+			let notices = prog
+				.work
+				.answer_request(&doc, who, id, text)
+				.map_err(|e| Error::Refused(e.into()))?;
+			record_progress_reply(prog, recipient, id, who, run.task_id, Some(run.id), text);
+			prog.open_requests.retain(|r| &r.request_id != id);
+			push_progress_event(
+				prog,
+				"work_return",
+				Some(who.to_owned()),
+				notices.first().and_then(|n| n.recipient.clone()),
+				None,
+				None,
+				Some(id.clone()),
+				None,
+			);
+			for notice in notices {
+				if notice.recipient.is_some() {
+					prog.pending_notices.push(PendingItemNotice {
+						recipient: notice.recipient,
+						messages: notice.messages,
+					});
+				}
+			}
+			Ok(())
+		})
+		.ok_or(Error::Forbidden)??;
 	deliver_pending_item_work(access, f, state, run, &target.queue, &target.item).await?;
 	let more = !state.runtime.work.held_requests(who).is_empty()
 		|| holds_external_item_request(&state.runtime, who);
@@ -4637,41 +4874,51 @@ pub(crate) async fn answer_external_node_ask_in_item(
 	if is_terminal {
 		return Ok(true);
 	}
-	let Some(exec) = state
+	let doc = state
 		.runtime
 		.queues
-		.get_mut(&q_name)
-		.and_then(|q| q.executions.get_mut(&item_id))
-	else {
+		.get(&q_name)
+		.and_then(|q| q.executions.get(&item_id))
+		.and_then(|e| e.document.clone())
+		.unwrap_or_else(|| state.document.clone());
+	let Some(queue_rt) = state.runtime.queues.get_mut(&q_name) else {
 		return Ok(true);
 	};
-	let doc = exec
-		.document
-		.clone()
-		.unwrap_or_else(|| state.document.clone());
-	let notices = exec
-		.work
-		.answer_request(&doc, seat, &req_id, text)
-		.map_err(|e| Error::Refused(e.into()))?;
-	exec.record_reply(&req_id, seat, node_task_id, None, text);
-	exec.open_requests.retain(|r| r.request_id != req_id);
-	exec.push_event(
-		"work_return",
-		Some(seat.to_owned()),
-		notices.first().and_then(|n| n.recipient.clone()),
-		None,
-		None,
-		Some(req_id),
-		Some(text.to_owned()),
-	);
-	for notice in notices {
-		if notice.recipient.is_some() {
-			exec.pending_notices.push(PendingItemNotice {
-				recipient: notice.recipient,
-				messages: notice.messages,
-			});
+	let recipient = queue_rt
+		.executions
+		.get(&item_id)
+		.and_then(|e| e.participants.get(seat))
+		.and_then(ItemParticipant::source);
+	let Some(res) = queue_rt.update_progress(&item_id, |prog| -> Result<()> {
+		let notices = prog
+			.work
+			.answer_request(&doc, seat, &req_id, text)
+			.map_err(|e| Error::Refused(e.into()))?;
+		record_progress_reply(prog, recipient, &req_id, seat, node_task_id, None, text);
+		prog.open_requests.retain(|r| r.request_id != req_id);
+		push_progress_event(
+			prog,
+			"work_return",
+			Some(seat.to_owned()),
+			notices.first().and_then(|n| n.recipient.clone()),
+			None,
+			None,
+			Some(req_id),
+			Some(text.to_owned()),
+		);
+		for notice in notices {
+			if notice.recipient.is_some() {
+				prog.pending_notices.push(PendingItemNotice {
+					recipient: notice.recipient,
+					messages: notice.messages,
+				});
+			}
 		}
-	}
+		Ok(())
+	}) else {
+		return Ok(true);
+	};
+	res?;
 	Ok(true)
 }
 
@@ -5241,9 +5488,10 @@ async fn return_item_for_capacity_in_tx(
 		waits::clear(tx, id).await?;
 	}
 
-	let has_journal = state.stream.is_some();
-	if has_journal
-		&& let Some(item_task) = old_item_task_id
+	if state.stream.is_none() {
+		return Err(Error::Internal("Missing Subnode stream".into()));
+	}
+	if let Some(item_task) = old_item_task_id
 		&& state
 			.state
 			.queues
@@ -5267,37 +5515,18 @@ async fn return_item_for_capacity_in_tx(
 			.await?;
 		state.runtime.last_change_at = state.state.last_change_at;
 		emit_queue_gauges(&sync_queue(state, queue_name)?.state);
-	} else {
-		if let Some(old_id) = old_item_task_id
-			&& old_id != trigger_task_id
-		{
-			let old_task = goals::task(&mut **tx, old_id, false).await?;
-			if !old_task.status.is_terminal() {
-				let owner = old_task.owner.as_deref().unwrap_or("system");
-				store
-					.transition_item_task_in(
-						&mut **tx,
-						old_id,
-						old_task.revision,
-						owner,
-						TaskStatus::Cancelled,
-					)
-					.await?;
-			}
-		}
-		if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
-			queue_rt.state.record_capacity_return(item_id);
-			emit_queue_gauges(&queue_rt.state);
-		}
-		state.runtime.last_change_at = Some(chrono::Utc::now());
-	}
-	if let Some(exec) = state
-		.runtime
-		.queues
-		.get_mut(queue_name)
-		.and_then(|q| q.executions.get_mut(item_id))
+	} else if let Some(old_id) = old_item_task_id
+		&& old_id != trigger_task_id
 	{
-		reset_execution_for_capacity_return(exec, has_journal);
+		super::journal::effects::apply_effects(
+			&mut **tx,
+			store,
+			&[aidash_domain::topology::journal::Effect::CancelItemTask { task: old_id }],
+		)
+		.await?;
+	}
+	if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
+		queue_rt.update_progress(item_id, reset_progress_for_capacity_return);
 	}
 	store
 		.event(
@@ -5469,24 +5698,19 @@ async fn settle_in_tx_inner(
 								"transient-retry",
 							)
 							.await?;
-							if let Some(exec) = state
-								.runtime
-								.queues
-								.get_mut(&queue_name)
-								.and_then(|q| q.executions.get_mut(&item_id))
-							{
-								if state.stream.is_none() {
-									exec.last_error = Some(error.clone());
-								}
-								exec.push_event(
-									"retry_scheduled",
-									Some(participant_name),
-									None,
-									None,
-									None,
-									None,
-									Some(error),
-								);
+							if let Some(queue_rt) = state.runtime.queues.get_mut(&queue_name) {
+								queue_rt.update_progress(&item_id, |prog| {
+									push_progress_event(
+										prog,
+										"retry_scheduled",
+										Some(participant_name),
+										None,
+										None,
+										None,
+										None,
+										Some(error),
+									);
+								});
 							}
 						} else {
 							fail_item_in_tx(
@@ -5516,14 +5740,16 @@ async fn settle_in_tx_inner(
 							_ => "External Agent unavailable.",
 						}
 						.to_owned();
-						if state.stream.is_some()
-							&& let Some(item_task) = state
-								.state
-								.queues
-								.get(&queue_name)
-								.and_then(|q| q.state.items.get(&item_id))
-								.filter(|rec| rec.status == QueueItemStatus::Running)
-								.and_then(|rec| rec.child_task_id)
+						if state.stream.is_none() {
+							return Err(Error::Internal("Missing Subnode stream".into()));
+						}
+						if let Some(item_task) = state
+							.state
+							.queues
+							.get(&queue_name)
+							.and_then(|q| q.state.items.get(&item_id))
+							.filter(|rec| rec.status == QueueItemStatus::Running)
+							.and_then(|rec| rec.child_task_id)
 						{
 							state
 								.change_in(
@@ -5540,8 +5766,6 @@ async fn settle_in_tx_inner(
 								.await?;
 							state.runtime.last_change_at = state.state.last_change_at;
 							let _ = sync_queue(&mut state, &queue_name)?;
-						} else if let Some(queue_rt) = state.runtime.queues.get_mut(&queue_name) {
-							let _ = queue_rt.on_item_settled(&item_id, acp, Utc::now());
 						}
 						journal_item_phase(
 							store,
@@ -5565,15 +5789,6 @@ async fn settle_in_tx_inner(
 							"acp-recovery",
 						)
 						.await?;
-						if state.stream.is_none()
-							&& let Some(exec) = state
-								.runtime
-								.queues
-								.get_mut(&queue_name)
-								.and_then(|q| q.executions.get_mut(&item_id))
-						{
-							exec.last_error = Some(reason.clone());
-						}
 						if let Some(conductor) = state.runtime.conductor {
 							notify_run_caused(
 								store,
@@ -5628,23 +5843,22 @@ async fn settle_in_tx_inner(
 			let mut host_return_error: Option<String> = None;
 			let mut part_update: Option<(ItemParticipantStatus, Option<String>)> = None;
 			let mut next_phase: Option<ItemPhase> = None;
-			if let Some(exec) = state
+			let exec_ro = state
 				.runtime
 				.queues
-				.get_mut(&queue_name)
-				.and_then(|q| q.executions.get_mut(&item_id))
-			{
-				if readings::waiting(exec, &participant_name) {
+				.get(&queue_name)
+				.and_then(|q| q.executions.get(&item_id))
+				.cloned();
+			if let Some(exec_ro) = exec_ro {
+				if readings::waiting(&exec_ro, &participant_name) {
 					// A normal completion can never publish or replace a missing private draft.
 					part_update = Some((ItemParticipantStatus::RetryPending, None));
-					if state.stream.is_none() {
-						exec.last_error =
-							Some("The independent first reading was not submitted.".into());
-					}
-				} else if let Some(status) = status_without_host_return(exec, &participant_name) {
+				} else if let Some(status) = status_without_host_return(&exec_ro, &participant_name)
+				{
 					let wait_reason = (status != ItemParticipantStatus::Completed)
 						.then(|| {
-							exec.participants
+							exec_ro
+								.participants
 								.get(&participant_name)
 								.and_then(|p| p.wait_reason.clone())
 						})
@@ -5655,196 +5869,268 @@ async fn settle_in_tx_inner(
 						"Participant {participant_name} ended without returning/passing work and produced empty output."
 					));
 				} else {
-					let held = exec.work.held_requests(&participant_name);
-					if held.len() > 1 {
-						host_return_error = Some(format!(
-							"Ambiguous Host Return for {participant_name}: holds multiple open requests without request_id."
-						));
-					} else if held.len() == 1 && held[0].asker.is_some() {
-						match exec
-							.work
-							.answer(&pinned_doc, &participant_name, &completion.text)
-						{
-							Ok(notices) => {
-								let rid = held[0].request_id.clone();
-								if let Some(id) = &rid {
-									exec.open_requests.retain(|r| r.request_id != *id);
-								} else {
-									exec.open_requests.retain(|r| r.target != participant_name);
-								}
-								exec.record_output(&participant_name, completion.text.clone());
-								exec.push_event(
-									"host_return",
-									Some(participant_name.clone()),
-									notices.first().and_then(|n| n.recipient.clone()),
-									None,
-									None,
-									rid,
-									Some(completion.text.clone()),
-								);
-								for notice in notices {
-									if notice.recipient.is_some() {
-										exec.pending_notices.push(PendingItemNotice {
-											recipient: notice.recipient,
-											messages: notice.messages,
-										});
-									}
-								}
-								part_update = Some((ItemParticipantStatus::Completed, None));
-							}
-							Err(e) => host_return_error = Some(e.to_owned()),
-						}
-					} else {
-						let has_pass_route = pinned_doc
-							.threads
-							.iter()
-							.any(|t| t.pass.iter().any(|[from, _]| from == &participant_name));
-						if has_pass_route {
-							let before = exec.work.clone();
-							match exec.work.pass(
-								&pinned_doc,
-								&participant_name,
-								&completion.text,
-								None,
-								u64::from(max_rounds),
-							) {
-								// An open Ask handed outside the item could never be
-								// answered there; fail the Host Return like a refused Pass.
-								Ok(pass_res)
-									if exec
-										.work
-										.forwarded_ask_outside(&before, &members, &pass_res)
-										.is_some() =>
-								{
-									let holder = exec
-										.work
-										.forwarded_ask_outside(&before, &members, &pass_res)
-										.unwrap_or_default();
-									exec.work = before;
-									host_return_error = Some(format!(
-										"The Host Return would hand an open Ask to {holder:?}, outside the Work Queue item. Its answer could not return into the item."
+					let origin = exec_ro
+						.participants
+						.get(&participant_name)
+						.and_then(ItemParticipant::source);
+					let (err_out, upd_out) = state
+						.runtime
+						.queues
+						.get_mut(&queue_name)
+						.and_then(|q| {
+							q.update_progress(&item_id, |prog| {
+								let mut host_err: Option<String> = None;
+								let mut part_upd: Option<(ItemParticipantStatus, Option<String>)> =
+									None;
+								let held = prog.work.held_requests(&participant_name);
+								if held.len() > 1 {
+									host_err = Some(format!(
+										"Ambiguous Host Return for {participant_name}: holds multiple open requests without request_id."
 									));
-								}
-								Ok(pass_res) => {
-									let outside =
-										exec.work.stage_exit(&members, &pass_res, &completion.text);
-									let mut back_target: Option<(String, BTreeSet<String>)> = None;
-									for (thread_id, chosen) in &pass_res.destinations {
-										if let Some(thread) =
-											pinned_doc.threads.iter().find(|t| &t.id == thread_id)
-										{
-											for [from, to] in &thread.pass {
-												if from == &participant_name
-													&& chosen.contains(to) && !members.contains(to)
-													&& thread.back.iter().any(|b| {
-														b.pair
-															== [
-																participant_name.as_str(),
-																to.as_str(),
-															]
-													}) && let Some(dst_q) = pinned_doc
-													.load_balancing
-													.iter()
-													.find(|lb| lb.members.contains(to))
-													.map(|lb| lb.queue.clone())
-												{
-													let entry =
-														back_target.get_or_insert_with(|| {
-															(dst_q, BTreeSet::new())
-														});
-													entry.1.insert(to.clone());
+								} else if held.len() == 1 && held[0].asker.is_some() {
+									match prog.work.answer(
+										&pinned_doc,
+										&participant_name,
+										&completion.text,
+									) {
+										Ok(notices) => {
+											let rid = held[0].request_id.clone();
+											if let Some(id) = &rid {
+												prog.open_requests.retain(|r| r.request_id != *id);
+											} else {
+												prog.open_requests
+													.retain(|r| r.target != participant_name);
+											}
+											record_progress_output(
+												prog,
+												origin,
+												&participant_name,
+												completion.text.clone(),
+											);
+											push_progress_event(
+												prog,
+												"host_return",
+												Some(participant_name.clone()),
+												notices.first().and_then(|n| n.recipient.clone()),
+												None,
+												None,
+												rid,
+												Some(completion.text.clone()),
+											);
+											for notice in notices {
+												if notice.recipient.is_some() {
+													prog.pending_notices.push(PendingItemNotice {
+														recipient: notice.recipient,
+														messages: notice.messages,
+													});
 												}
 											}
+											part_upd =
+												Some((ItemParticipantStatus::Completed, None));
 										}
+										Err(e) => host_err = Some(e.to_owned()),
 									}
-									if let Some((back_q, back_entries)) = back_target {
-										// Forward pieces of the same Pass wait for
-										// the Goal judgment and Fold.
-										let mut forward = outside;
-										let corrective = forward.split_holders(&back_entries);
-										exec.pending_cross_queue = Some(PendingCrossQueue {
-											from_queue: queue_name.clone(),
-											target_queue: back_q,
-											entries: back_entries,
-											is_back: true,
-											summary: completion.text.clone(),
-											work: corrective,
-											source_member: Some(participant_name.clone()),
-										});
-										if !forward.is_empty() {
-											exec.held_outside.stage_outputs(forward);
+								} else {
+									let has_pass_route = pinned_doc.threads.iter().any(|t| {
+										t.pass.iter().any(|[from, _]| from == &participant_name)
+									});
+									if has_pass_route {
+										let before = prog.work.clone();
+										match prog.work.pass(
+											&pinned_doc,
+											&participant_name,
+											&completion.text,
+											None,
+											u64::from(max_rounds),
+										) {
+											// An open Ask handed outside the item could never be
+											// answered there; fail the Host Return like a refused Pass.
+											Ok(pass_res)
+												if prog
+													.work
+													.forwarded_ask_outside(
+														&before,
+														&members,
+														&pass_res,
+													)
+													.is_some() =>
+											{
+												let holder = prog
+													.work
+													.forwarded_ask_outside(
+														&before,
+														&members,
+														&pass_res,
+													)
+													.unwrap_or_default();
+												prog.work = before;
+												host_err = Some(format!(
+													"The Host Return would hand an open Ask to {holder:?}, outside the Work Queue item. Its answer could not return into the item."
+												));
+											}
+											Ok(pass_res) => {
+												let outside = prog.work.stage_exit(
+													&members,
+													&pass_res,
+													&completion.text,
+												);
+												let mut back_target: Option<(
+													String,
+													BTreeSet<String>,
+												)> = None;
+												for (thread_id, chosen) in &pass_res.destinations {
+													if let Some(thread) = pinned_doc
+														.threads
+														.iter()
+														.find(|t| &t.id == thread_id)
+													{
+														for [from, to] in &thread.pass {
+															if from == &participant_name
+																&& chosen.contains(to)
+																&& !members.contains(to)
+																&& thread.back.iter().any(|b| {
+																	b.pair
+																		== [
+																			participant_name
+																				.as_str(),
+																			to.as_str(),
+																		]
+																}) && let Some(dst_q) = pinned_doc
+																.load_balancing
+																.iter()
+																.find(|lb| lb.members.contains(to))
+																.map(|lb| lb.queue.clone())
+															{
+																let entry = back_target
+																	.get_or_insert_with(|| {
+																		(dst_q, BTreeSet::new())
+																	});
+																entry.1.insert(to.clone());
+															}
+														}
+													}
+												}
+												if let Some((back_q, back_entries)) = back_target {
+													// Forward pieces of the same Pass wait for
+													// the Goal judgment and Fold.
+													let mut forward = outside;
+													let corrective =
+														forward.split_holders(&back_entries);
+													prog.pending_cross_queue =
+														Some(PendingCrossQueue {
+															from_queue: queue_name.clone(),
+															target_queue: back_q,
+															entries: back_entries,
+															is_back: true,
+															summary: completion.text.clone(),
+															work: corrective,
+															source_member: Some(
+																participant_name.clone(),
+															),
+														});
+													if !forward.is_empty() {
+														prog.held_outside.stage_outputs(forward);
+													}
+												} else if !outside.is_empty() {
+													prog.held_outside.stage_outputs(outside);
+												}
+												prog.last_exit_participant =
+													Some(participant_name.clone());
+												record_progress_output(
+													prog,
+													origin,
+													&participant_name,
+													completion.text.clone(),
+												);
+												push_progress_event(
+													prog,
+													"host_return",
+													Some(participant_name.clone()),
+													pass_res
+														.destinations
+														.values()
+														.flat_map(|s| s.iter().cloned())
+														.next(),
+													pass_res.destinations.keys().next().cloned(),
+													prog.work.item_rounds().values().copied().max(),
+													None,
+													Some(completion.text.clone()),
+												);
+												for notice in pass_res.notices {
+													if let Some(rec) = &notice.recipient
+														&& members.contains(rec)
+													{
+														prog.pending_notices.push(
+															PendingItemNotice {
+																recipient: notice.recipient,
+																messages: notice.messages,
+															},
+														);
+													}
+												}
+												part_upd =
+													Some((ItemParticipantStatus::Completed, None));
+											}
+											Err(e) => {
+												host_err = Some(format!(
+													"Ambiguous Host Return for {participant_name}: {e}"
+												));
+											}
 										}
-									} else if !outside.is_empty() {
-										exec.held_outside.stage_outputs(outside);
-									}
-									exec.last_exit_participant = Some(participant_name.clone());
-									exec.record_output(&participant_name, completion.text.clone());
-									exec.push_event(
-										"host_return",
-										Some(participant_name.clone()),
-										pass_res
-											.destinations
-											.values()
-											.flat_map(|s| s.iter().cloned())
-											.next(),
-										pass_res.destinations.keys().next().cloned(),
-										exec.work.item_rounds().values().copied().max(),
-										None,
-										Some(completion.text.clone()),
-									);
-									for notice in pass_res.notices {
-										if let Some(rec) = &notice.recipient
-											&& members.contains(rec)
-										{
-											exec.pending_notices.push(PendingItemNotice {
-												recipient: notice.recipient,
-												messages: notice.messages,
-											});
+									} else if pinned_doc
+										.exit_points
+										.iter()
+										.any(|e| e == &participant_name)
+									{
+										match prog.work.release(&pinned_doc, &participant_name) {
+											Ok(_) => {
+												prog.last_exit_participant =
+													Some(participant_name.clone());
+												record_progress_output(
+													prog,
+													origin,
+													&participant_name,
+													completion.text.clone(),
+												);
+												push_progress_event(
+													prog,
+													"host_return",
+													Some(participant_name.clone()),
+													None,
+													None,
+													None,
+													None,
+													Some(completion.text.clone()),
+												);
+												part_upd =
+													Some((ItemParticipantStatus::Completed, None));
+											}
+											Err(e) => host_err = Some(e.to_owned()),
 										}
+									} else {
+										host_err = Some(format!(
+											"Participant {participant_name} finished without a valid pass or Exit Point return."
+										));
 									}
-									part_update = Some((ItemParticipantStatus::Completed, None));
 								}
-								Err(e) => {
-									host_return_error = Some(format!(
-										"Ambiguous Host Return for {participant_name}: {e}"
-									));
-								}
-							}
-						} else if pinned_doc
-							.exit_points
-							.iter()
-							.any(|e| e == &participant_name)
-						{
-							match exec.work.release(&pinned_doc, &participant_name) {
-								Ok(_) => {
-									exec.last_exit_participant = Some(participant_name.clone());
-									exec.record_output(&participant_name, completion.text.clone());
-									exec.push_event(
-										"host_return",
-										Some(participant_name.clone()),
-										None,
-										None,
-										None,
-										None,
-										Some(completion.text.clone()),
-									);
-									part_update = Some((ItemParticipantStatus::Completed, None));
-								}
-								Err(e) => host_return_error = Some(e.to_owned()),
-							}
-						} else {
-							host_return_error = Some(format!(
-								"Participant {participant_name} finished without a valid pass or Exit Point return."
-							));
-						}
-					}
+								(host_err, part_upd)
+							})
+						})
+						.ok_or(Error::Forbidden)?;
+					host_return_error = err_out;
+					part_update = upd_out;
 				}
 
 				if host_return_error.is_none()
-					&& exec.phase == ItemPhase::Running
-					&& exec.work.is_empty()
-					&& exec.open_requests.is_empty()
-					&& !exec.participants.iter().any(|(n, p)| {
+					&& let Some(exec_now) = state
+						.runtime
+						.queues
+						.get(&queue_name)
+						.and_then(|q| q.executions.get(&item_id))
+					&& exec_now.phase == ItemPhase::Running
+					&& exec_now.work.is_empty()
+					&& exec_now.open_requests.is_empty()
+					&& !exec_now.participants.iter().any(|(n, p)| {
 						let status = if n == &participant_name {
 							part_update.as_ref().map_or(p.status, |(s, _)| *s)
 						} else {
@@ -5855,7 +6141,7 @@ async fn settle_in_tx_inner(
 							ItemParticipantStatus::Working | ItemParticipantStatus::RetryPending
 						)
 					}) {
-					next_phase = Some(if exec.pending_cross_queue.is_some() {
+					next_phase = Some(if exec_now.pending_cross_queue.is_some() {
 						ItemPhase::ReadyForCrossQueue
 					} else {
 						ItemPhase::ReadyToJudge
@@ -5922,31 +6208,37 @@ async fn settle_in_tx_inner(
 		.get(&queue_name)
 		.is_some_and(|q| q.executions.contains_key(&item_id));
 	if !has_execution {
-		let decision = if state.stream.is_some()
-			&& state
-				.state
-				.queues
-				.get(&queue_name)
-				.and_then(|q| q.state.items.get(&item_id))
-				.is_some_and(|i| {
-					i.status == QueueItemStatus::Running && i.child_task_id == Some(task.id)
-				}) {
-			let prior_hold = state.state.queues[&queue_name].state.sign_in_hold.clone();
-			let settled = JournalOutcome::from(outcome.clone());
-			state
-				.change(
-					&mut **tx,
-					JournalChange::Settled {
-						queue: queue_name.clone(),
-						item: item_id.clone(),
-						task: task.id,
-						outcome: settled.clone(),
-					},
-					format!("settled:{}", task.id),
-				)
-				.await?;
-			state.runtime.last_change_at = state.state.last_change_at;
-			sync_queue(&mut state, &queue_name)?;
+		if state.stream.is_none() {
+			return Err(Error::Internal("Missing Subnode stream".into()));
+		}
+		if !state
+			.state
+			.queues
+			.get(&queue_name)
+			.and_then(|q| q.state.items.get(&item_id))
+			.is_some_and(|i| {
+				i.status == QueueItemStatus::Running && i.child_task_id == Some(task.id)
+			}) {
+			waits::clear(tx, task.id).await?;
+			return Ok(());
+		}
+		let prior_hold = state.state.queues[&queue_name].state.sign_in_hold.clone();
+		let settled = JournalOutcome::from(outcome.clone());
+		state
+			.change(
+				&mut **tx,
+				JournalChange::Settled {
+					queue: queue_name.clone(),
+					item: item_id.clone(),
+					task: task.id,
+					outcome: settled.clone(),
+				},
+				format!("settled:{}", task.id),
+			)
+			.await?;
+		state.runtime.last_change_at = state.state.last_change_at;
+		sync_queue(&mut state, &queue_name)?;
+		let decision = {
 			let queue_rt = &state.runtime.queues[&queue_name];
 			let cancelled_items = newly_circuit_cancelled(queue_rt, &item_id, &state.runtime.work);
 			settlement_effects(
@@ -5956,13 +6248,6 @@ async fn settle_in_tx_inner(
 				prior_hold.as_ref(),
 				cancelled_items,
 			)
-		} else {
-			let queue_rt = state
-				.runtime
-				.queues
-				.get_mut(&queue_name)
-				.ok_or(Error::Forbidden)?;
-			queue_rt.on_item_settled(&item_id, outcome, Utc::now())
 		};
 		let mut waves = Vec::new();
 		if let Some(manifest) = decision.wave_completed {
@@ -6075,7 +6360,9 @@ async fn settle_in_tx_inner(
 						.await?;
 					}
 				}
-				let _ = enqueue_pass_notices(&mut state, &pass.notices, task.id, None, None)?;
+				let _ =
+					enqueue_pass_notices(store, tx, &mut state, &pass.notices, task.id, None, None)
+						.await?;
 				outbox::deliver_or_defer_pass_notices(
 					store,
 					tx,
@@ -6188,16 +6475,21 @@ async fn settle_in_tx_inner(
 			}
 		}
 
-		let has_journal = state.stream.is_some();
-		let decision = if has_journal
-			&& state
-				.state
-				.queues
-				.get(&queue_name)
-				.and_then(|q| q.state.items.get(&item_id))
-				.is_some_and(|i| {
-					i.status == QueueItemStatus::Running && i.child_task_id == Some(task.id)
-				}) {
+		if state.stream.is_none() {
+			return Err(Error::Internal("Missing Subnode stream".into()));
+		}
+		if !state
+			.state
+			.queues
+			.get(&queue_name)
+			.and_then(|q| q.state.items.get(&item_id))
+			.is_some_and(|i| {
+				i.status == QueueItemStatus::Running && i.child_task_id == Some(task.id)
+			}) {
+			waits::clear(tx, task.id).await?;
+			return Ok(());
+		}
+		let decision = {
 			let prior_hold = state.state.queues[&queue_name].state.sign_in_hold.clone();
 			let settled = JournalOutcome::from(outcome.clone());
 			state
@@ -6224,34 +6516,25 @@ async fn settle_in_tx_inner(
 				prior_hold.as_ref(),
 				cancelled_items,
 			)
-		} else {
-			let queue_rt = state
-				.runtime
-				.queues
-				.get_mut(&queue_name)
-				.ok_or(Error::Forbidden)?;
-			queue_rt.on_item_settled(&item_id, outcome.clone(), Utc::now())
 		};
 		let queue_rt = state
 			.runtime
 			.queues
 			.get_mut(&queue_name)
 			.ok_or(Error::Forbidden)?;
-		let (cross_queue, held_outside, pinned_doc) =
-			if let Some(exec) = queue_rt.executions.get_mut(&item_id) {
-				let doc = exec
+		let fallback_doc = state.document.clone();
+		let (cross_queue, held_outside, pinned_doc) = queue_rt
+			.update_progress(&item_id, |prog| {
+				let doc = prog
 					.document
 					.clone()
-					.unwrap_or_else(|| state.document.clone());
+					.unwrap_or_else(|| fallback_doc.clone());
 				if let Some(conflict) = &conflict_msg {
-					if !has_journal {
-						exec.phase = ItemPhase::Failed;
-						exec.last_error = Some(conflict.clone());
-					}
-					exec.held_outside = Default::default();
-					exec.pending_cross_queue = None;
-					exec.initial_work = None;
-					exec.push_event(
+					prog.held_outside = Default::default();
+					prog.pending_cross_queue = None;
+					prog.initial_work = None;
+					push_progress_event(
+						prog,
 						"fold_conflict",
 						None,
 						None,
@@ -6262,31 +6545,32 @@ async fn settle_in_tx_inner(
 					);
 					(None, Default::default(), doc)
 				} else if let Some(err) = &fail_msg {
-					if !has_journal {
-						exec.phase = ItemPhase::Failed;
-						exec.last_error = Some(err.clone());
-					}
-					exec.held_outside = Default::default();
-					exec.pending_cross_queue = None;
-					exec.initial_work = None;
-					exec.push_event("fail", None, None, None, None, None, Some(err.clone()));
+					prog.held_outside = Default::default();
+					prog.pending_cross_queue = None;
+					prog.initial_work = None;
+					push_progress_event(
+						prog,
+						"fail",
+						None,
+						None,
+						None,
+						None,
+						None,
+						Some(err.clone()),
+					);
 					(None, Default::default(), doc)
 				} else {
-					if !has_journal {
-						exec.phase = ItemPhase::Completed;
-					}
-					exec.initial_work = None;
-					exec.push_event("complete", None, None, None, None, None, None);
-					deliveries::label(exec);
+					prog.initial_work = None;
+					push_progress_event(prog, "complete", None, None, None, None, None, None);
+					deliveries::label(prog);
 					(
-						exec.pending_cross_queue.take(),
-						std::mem::take(&mut exec.held_outside),
+						prog.pending_cross_queue.take(),
+						std::mem::take(&mut prog.held_outside),
 						doc,
 					)
 				}
-			} else {
-				(None, Default::default(), state.document.clone())
-			};
+			})
+			.unwrap_or((None, Default::default(), fallback_doc));
 
 		(
 			decision,
@@ -6381,6 +6665,8 @@ async fn settle_in_tx_inner(
 			})
 			.collect();
 		let _ = enqueue_pass_notices(
+			store,
+			tx,
 			&mut state,
 			&notices,
 			task.id,
@@ -6391,13 +6677,16 @@ async fn settle_in_tx_inner(
 				member: cross.source_member,
 				is_back: cross.is_back,
 			}),
-		)?;
+		)
+		.await?;
 	} else if !held_outside.is_empty() {
 		let notices = state
 			.runtime
 			.work
 			.settle_outside(&pinned_doc, &item_id, held_outside);
 		let _ = enqueue_pass_notices(
+			store,
+			tx,
 			&mut state,
 			&notices,
 			task.id,
@@ -6408,7 +6697,8 @@ async fn settle_in_tx_inner(
 				member: None,
 				is_back: false,
 			}),
-		)?;
+		)
+		.await?;
 		outbox::deliver_or_defer_item_notices(
 			store,
 			tx,
@@ -6511,7 +6801,8 @@ async fn settle_in_tx_inner(
 					.await?;
 				}
 			}
-			let _ = enqueue_pass_notices(&mut state, &pass.notices, task.id, None, None)?;
+			let _ = enqueue_pass_notices(store, tx, &mut state, &pass.notices, task.id, None, None)
+				.await?;
 			outbox::deliver_or_defer_pass_notices(
 				store,
 				tx,
@@ -6981,7 +7272,7 @@ async fn subnode_pass_once(
 			.runtime
 			.queues
 			.iter()
-			.filter(|(_, q)| q.state.runnable_count() > 0)
+			.filter(|(_, q)| q.runnable_snapshot().runnable_count() > 0)
 			.map(|(name, _)| name.clone())
 			.collect();
 		for queue_name in pending_queues {
@@ -8221,16 +8512,22 @@ mod tests {
 			.work
 			.pass(&doc, "feeder", "Fan out to entries", None, 4)
 			.unwrap();
-		let touched =
-			enqueue_pass_notices(&mut state, &pass.notices, Uuid::new_v4(), None, None).unwrap();
-		assert_eq!(touched, vec!["pages".to_owned()]);
-		let q = &state.runtime.queues["pages"];
-		assert_eq!(q.state.items.len(), 1);
-		let exec = q.executions.values().next().unwrap();
+		let by_queue = group_pass_notices_by_queue(&state, &pass.notices);
 		assert_eq!(
-			exec.entries,
+			by_queue.keys().cloned().collect::<Vec<_>>(),
+			vec!["pages".to_owned()]
+		);
+		let (entries, _) = &by_queue["pages"];
+		assert_eq!(
+			*entries,
 			BTreeSet::from(["reader".to_owned(), "planner".to_owned()])
 		);
+		let q = state.runtime.queues.get_mut("pages").unwrap();
+		q.state
+			.enqueue_entries(entries.clone(), Some("pass-1".into()), vec![spec("pass-1")])
+			.unwrap();
+		assert_eq!(q.state.items.len(), 1);
+		assert_eq!(q.state.items["pass-1"].entries, *entries);
 	}
 
 	#[test]
@@ -8595,13 +8892,22 @@ mod tests {
 		let entries = BTreeSet::from(["reader".to_owned(), "planner".to_owned()]);
 		let mut journal_queue_state = WorkQueueState::new("pages", Some(2));
 		journal_queue_state
-			.enqueue_wave("reader", Some("BatchA".into()), vec![spec("p1")])
+			.enqueue_entries(entries.clone(), Some("BatchA".into()), vec![spec("p1")])
 			.unwrap();
+		journal_queue_state
+			.items
+			.get_mut("p1")
+			.unwrap()
+			.awaiting_correction = true;
+		let mut journal_execs = BTreeMap::new();
+		let mut journal_exec = ItemExecution::new("p1", 1, entries.clone());
+		journal_exec.phase = ItemPhase::WaitingForCorrection;
+		journal_execs.insert("p1".into(), journal_exec);
 		saved.state.queues.insert(
 			"pages".into(),
 			aidash_domain::topology::journal::Queue {
 				state: journal_queue_state,
-				executions: Default::default(),
+				executions: journal_execs,
 				attempts: Default::default(),
 				wave_waiters: Default::default(),
 				waiter: Some("feeder".into()),
@@ -8612,12 +8918,11 @@ mod tests {
 		);
 
 		let cached = saved.runtime.queues.get_mut("pages").unwrap();
-		cached
-			.state
-			.enqueue_entries(entries.clone(), Some("BatchA".into()), vec![spec("p1")])
-			.unwrap();
 		let mut exec = ItemExecution::new("p1", 1, entries.clone());
-		exec.phase = ItemPhase::WaitingForCorrection;
+		exec.pending_notices.push(PendingItemNotice {
+			recipient: Some("reader".into()),
+			messages: vec!["Revise".into()],
+		});
 		cached.executions.insert("p1".into(), exec);
 
 		let synced = sync_queue(&mut saved, "pages").unwrap();
@@ -8630,6 +8935,7 @@ mod tests {
 			synced.executions["p1"].phase,
 			ItemPhase::WaitingForCorrection
 		);
+		assert_eq!(synced.executions["p1"].pending_notices.len(), 1);
 	}
 	#[test]
 	fn judge_owns_only_child_callbacks_during_fold() {

@@ -153,8 +153,8 @@ pub(super) async fn flush(
 		.runtime
 		.queues
 		.get_mut(queue)
-		.and_then(|q| q.executions.get_mut(item))
-		.and_then(|e| e.files.remove(recipient))
+		.and_then(|q| q.update_progress(item, |prog| prog.files.remove(recipient)))
+		.flatten()
 	else {
 		return Ok(());
 	};
@@ -162,16 +162,13 @@ pub(super) async fn flush(
 		deliver(store, tx, run_id, exchange, state.cause()).await?;
 	}
 	// Keep the references: a replacement Run for this Participant receives them again.
-	if let Some(exec) = state
-		.runtime
-		.queues
-		.get_mut(queue)
-		.and_then(|q| q.executions.get_mut(item))
-	{
-		exec.delivered_files
-			.entry(recipient.to_owned())
-			.or_default()
-			.extend(exchanges);
+	if let Some(q) = state.runtime.queues.get_mut(queue) {
+		q.update_progress(item, |prog| {
+			prog.delivered_files
+				.entry(recipient.to_owned())
+				.or_default()
+				.extend(exchanges);
+		});
 	}
 	Ok(())
 }
