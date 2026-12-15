@@ -1382,14 +1382,27 @@ async fn admission_pins_local_tenant_id_and_reloads_state_without_environment_fa
 	);
 	maintenance.maintenance =
 		Some(aidash_application::provider_access::MaintenancePurpose::MemoryIndexing);
-	assert!(
+	// Another Tenant's ID differs from this Tenant's binding and is refused.
+	assert!(matches!(
 		access
 			.resolve(&maintenance, Provider::Openrouter.base_url(), &source)
 			.await
-			.unwrap_err()
-			.to_string()
-			.contains("credential broker not configured")
+			.unwrap_err(),
+		aidash_application::Error::Forbidden
+	));
+	// This Tenant's own pin reaches the credential broker.
+	maintenance.provider_credential_id = Some(b.id);
+	let error = access
+		.resolve(&maintenance, Provider::Openrouter.base_url(), &source)
+		.await
+		.unwrap_err()
+		.to_string();
+	assert!(
+		error.contains("credential broker not configured"),
+		"{error}"
 	);
+	// Without a pin, maintenance follows the Tenant's current binding.
+	maintenance.provider_credential_id = None;
 	assert!(
 		access
 			.resolve(&context, Provider::Openrouter.base_url(), &source)

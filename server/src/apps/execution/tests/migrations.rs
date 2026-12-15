@@ -670,7 +670,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 	assert_eq!(head("identity"), ["0131_model_relations"]);
 	assert_eq!(head("execution"), ["0247_external_agent_exchange_tenant"]);
 	assert_eq!(head("knowledge"), ["0073_model_relations"]);
-	assert_eq!(head("workspaces"), ["0075_model_relations"]);
+	assert_eq!(head("workspaces"), ["0076_task_directive_requirements"]);
 	assert_eq!(head("marketplace"), ["0012_model_relations"]);
 	// Assert: retain the physical graph, model snapshots, and all supported tables.
 	assert!(
@@ -1329,12 +1329,15 @@ async fn nonempty_generation_reads_sql_assets_and_replays_only_logical_state(
 	let generated = after
 		.iter()
 		.find(|migration| {
-			migration.app_label == "workspaces" && migration.name == "0076_task_description_probe"
+			migration.app_label == "workspaces" && migration.name == "0077_task_description_probe"
 		})
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
-		vec![("workspaces".to_owned(), "0075_model_relations".to_owned())]
+		vec![(
+			"workspaces".to_owned(),
+			"0076_task_directive_requirements".to_owned()
+		)]
 	);
 	assert_eq!(generated.operations.len(), 1);
 	let reinhardt::db::migrations::Operation::AlterColumn {
