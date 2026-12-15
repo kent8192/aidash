@@ -202,8 +202,21 @@ async fn playbook_draft_saves_the_plan_as_an_unapproved_definition(
 		task.as_object_mut().unwrap().remove("completion_criteria");
 		task["topology"]["participants"][0]["why"] = json!("");
 	}
+	let mut plan = scenario.card().await["task_plan"]["plan"].take();
+	// The owner's Card adds member outcomes to each entry (#1521).
+	// The draft is derived from the underlying plan.
+	for entry in plan["entries"].as_object_mut().unwrap().values_mut() {
+		assert!(
+			entry
+				.as_object_mut()
+				.unwrap()
+				.remove("members")
+				.unwrap()
+				.is_array()
+		);
+	}
 	let plan: aidash_domain::topology::task_plan::ActivePlan =
-		serde_json::from_value(scenario.card().await["task_plan"]["plan"].clone()).unwrap();
+		serde_json::from_value(plan).unwrap();
 	assert_eq!(
 		json!({"tasks":structural}),
 		json!(aidash_domain::playbook::draft_structure(&plan).unwrap())
