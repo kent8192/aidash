@@ -390,11 +390,11 @@ def paired_bound(rows, metric, seed, confirmation):
         pair[1] += total
     strata = defaultdict(list)
     for (stratum, _), arms in clusters.items():
-        scores = {arm: 100 * n / d for arm, (n, d) in arms.items()}
+        scores = {arm: Fraction(100 * n, d) for arm, (n, d) in arms.items()}
         strata[stratum].append(scores["candidate"] - scores["control"])
     diffs = [d for group in strata.values() for d in group]
     count = len(diffs)
-    result = dict(units=count, delta_pp=statistics.fmean(diffs) if diffs else None,
+    result = dict(units=count, delta_pp=float(statistics.mean(diffs)) if diffs else None,
                   stdev_pp=statistics.stdev(diffs) if count > 1 else None, bound_pp=None, verdict="insufficient")
     if not confirmation or count < MIN_CLUSTERS or any(len(group) < 2 for group in strata.values()):
         return result
@@ -406,11 +406,17 @@ def paired_bound(rows, metric, seed, confirmation):
         bound = result["delta_pp"] - 200 * math.sqrt(math.log(20) / (2 * count))
     else:
         rng = random.Random(seed)
-        samples = sorted(sum(sum(rng.choices(group, k=len(group))) for group in strata.values()) / count
+        # Floating-point subtraction can turn identical losses into a
+        # nondegenerate sample and certify an exact five-point regression.
+        # Scale once and resample integer totals without rounding any bound.
+        scale = math.lcm(*(d.denominator for d in diffs))
+        groups = [[d.numerator * (scale // d.denominator) for d in group] for group in strata.values()]
+        samples = sorted(sum(sum(rng.choices(group, k=len(group))) for group in groups)
                          for _ in range(BOOTSTRAPS))
-        bound = samples[BOOTSTRAPS * 95 // 100] if metric == "cer" else samples[BOOTSTRAPS // 20 - 1]
-    passed = {"success": bound > -5, "cer": bound <= .2, "fidelity": bound >= -1}[metric]
-    return dict(result, bound_pp=bound, verdict="pass" if passed else "miss")
+        index = BOOTSTRAPS * 95 // 100 if metric == "cer" else BOOTSTRAPS // 20 - 1
+        bound = Fraction(samples[index], count * scale)
+    passed = {"success": bound > -5, "cer": bound <= Fraction(1, 5), "fidelity": bound >= -1}[metric]
+    return dict(result, bound_pp=float(bound), verdict="pass" if passed else "miss")
 
 
 def quality(rows, arms, plan):

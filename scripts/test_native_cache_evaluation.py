@@ -265,6 +265,35 @@ class AcceptanceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             cache.score(frozen, rows, cache.digest(frozen))
 
+    def test_equal_paired_losses_cannot_acquire_variance_from_rounding(self):
+        rows = []
+        for unit in range(cache.MIN_CLUSTERS):
+            case = dict(size="medium", workload="ocr", stratum="test", unit=str(unit))
+            wins = 19 if unit % 2 else 38
+            for arm, successes in (("control", wins + 3), ("candidate", wins)):
+                for n in range(60):
+                    quality = dict(verified=n < successes, correct=1, checks=1, edits=0, characters=1)
+                    rows.append(dict(case=case, quality=quality, job=dict(arm=arm)))
+        decision = cache.paired_bound(rows, "success", 31, True)
+        self.assertEqual(decision["verdict"], "miss")
+        self.assertEqual(decision["delta_pp"], -5)
+        self.assertEqual(decision["stdev_pp"], 0)
+
+    def test_inclusive_ocr_and_fidelity_bounds_accept_exact_thresholds(self):
+        rows = []
+        for unit in range(cache.MIN_CLUSTERS):
+            case = dict(size="medium", workload="ocr", stratum="test", unit=str(unit))
+            for arm in cache.ARMS:
+                changed = arm == "candidate" and unit > 0
+                quality = dict(verified=True, correct=322 - 5 * changed, checks=500,
+                               edits=484 + int(changed), characters=500)
+                rows.append(dict(case=case, quality=quality, job=dict(arm=arm)))
+        for metric, bound in (("cer", .2), ("fidelity", -1)):
+            with self.subTest(metric=metric):
+                decision = cache.paired_bound(rows, metric, 31, True)
+                self.assertEqual(decision["verdict"], "pass")
+                self.assertEqual(decision["bound_pp"], bound)
+
     def test_charge_limit_and_control_safety_are_independent_of_candidate_savings(self):
         spec = dict(plan(), budget_nanocredits=10)
         frozen = cache.freeze(spec)
