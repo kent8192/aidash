@@ -381,43 +381,249 @@ class CommandTest(Cluster):
 
 
 class NoJournalTest(Cluster):
-    """(e) The Task Pod paths write no file under the Runner journal root."""
+    """(e) Real ExecutionPodController on the Task Pod path writes only allowed operation records."""
+
+    FORBIDDEN_ENTRIES = frozenset((
+        'placement.json', 'incarnation', 'claim.json', 'storage.json',
+        'execution-v2-spaces', 'waiting-release',
+    ))
+
+    def _real_cluster(self):
+        import sys
+        from execution_pod import v2_network_policy
+
+        config = {
+            'enabled': True,
+            'namespace': 'sandbox',
+            'runtime_class': 'aidash-gvisor',
+            'helper_image': 'helper@sha256:' + 'b' * 64,
+            'image_source': 'nodeCache',
+            'resolved_image_source': 'imageVolume',
+            'proxy_endpoint': 'https://10.0.0.1:8443',
+            'proxy_namespace': 'proxy',
+            'proxy_selector': {'app': 'proxy'},
+            'node_guard': [],
+            'cache_node': 'node-a',
+            'cache_command': [sys.executable, '-c', 'pass'],
+        }
+        cluster = FakeKube(self.root, config=config, auto_ready=True)
+        cluster.put('nodes', node('node-a'))
+        cluster.put('networkpolicies', v2_network_policy(config))
+        return cluster
+
+    def _run_real_pod_patches(self, cluster):
+        from contextlib import ExitStack
+        import io
+        from helper_protocol import HELPER_PROTOCOL
+        from layer_checkpoint import empty_archive
+
+        def fake_drain(argv, environment, output_limit, timeout, on_output=None, **kwargs):
+            import hashlib
+            import hmac
+
+            idx = argv.index('supervise')
+            operation_id, run_id = argv[idx + 3], argv[idx + 4]
+            outcome = {
+                'operation_id': operation_id, 'run_id': run_id,
+                'status': 'completed', 'exit_code': 0,
+                'protocol_version': HELPER_PROTOCOL,
+            }
+            input_data = kwargs.get('input_data') or b''
+            if 'proof-stdin' in argv and input_data:
+                key = input_data.splitlines()[0]
+                data = json.dumps(outcome, sort_keys=True, separators=(',', ':')).encode()
+                outcome['auth'] = hmac.new(key, data, hashlib.sha256).hexdigest()
+            cluster.command_results[operation_id] = outcome
+            return {
+                'exit_code': 0, 'transport_timed_out': False,
+                'output': {'stdout': 'b2s=', 'stderr': '', 'truncated': False},
+            }
+
+        import subprocess
+        real_popen = subprocess.Popen
+
+        def fake_popen(cmd, *args, **kwargs):
+            if 'checkpoint-layer' not in cmd and 'read-layer' not in cmd:
+                return real_popen(cmd, *args, **kwargs)
+            archive = empty_archive()
+            return SimpleNamespace(
+                stdin=io.BytesIO(),
+                stdout=io.BytesIO(archive),
+                returncode=0,
+                wait=lambda timeout=None: 0,
+                kill=lambda: None,
+                __enter__=lambda self=None: self,
+                __exit__=lambda *_: False,
+            )
+
+        stack = ExitStack()
+        stack.enter_context(patch('execution_pod.ExecutionPodController._verify_ingress_pod'))
+        stack.enter_context(patch('execution_pod.drain_process', side_effect=fake_drain))
+        stack.enter_context(patch('layer_checkpoint.subprocess.Popen', side_effect=fake_popen))
+        return stack
+
+    def _assert_only_allowed_journal_entries(self, cluster, *, allow_operations=True):
+        import re
+        for path in cluster.root.rglob('*'):
+            self.assertNotIn(path.name, self.FORBIDDEN_ENTRIES, f'forbidden journal entry: {path}')
+        op_re = re.compile(r'^task-pods/[0-9a-f-]+/task-[0-9a-f-]+-\d+/execution-v2/[0-9a-f-]+(?:\.left)?\.json$')
+        base_re = re.compile(r'^task-pods/base-transfer/.+')
+        unexpected = []
+        for rel in cluster.files():
+            if allow_operations and op_re.fullmatch(rel):
+                continue
+            if base_re.fullmatch(rel):
+                continue
+            unexpected.append(rel)
+        self.assertEqual(unexpected, [], f'unexpected journal files: {unexpected}')
+
+    def _wait_command(self, manager, row, operation_id):
+        from handler_fixture import Handler
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            res = manager.request(
+                row['task_id'], '/v2/commands/result',
+                dict(placement=row, lease_expires_at=lease(), operation_id=operation_id),
+                Handler.dispatch_pod,
+            )
+            if res['status'] in ('completed', 'failed', 'cancelled', 'timed_out', 'interrupted'):
+                return res
+            time.sleep(0.01)
+        self.fail(f'command {operation_id} did not settle')
 
     def test_no_task_pod_path_writes_a_file(self):
-        manager = self.manager()
+        from handler_fixture import Handler
+        from task_pods import pv_pool_id
+
+        cluster = self._real_cluster()
+        manager = TaskPods(cluster)
+        cluster.task_pods = manager
         row = dict(binding(), capacity=dict(cpu_millis=1000, memory_bytes=2 << 30, storage_bytes=1 << 30))
         grown = dict(row, capacity=dict(row['capacity'], storage_bytes=2 << 30))
-        self.send(manager, row, '/v2/pods/ensure', capacity_bytes=1 << 30)
-        self.send(manager, grown, '/v2/commands/submit', command='true')
-        self.send(manager, grown, '/v2/files/clear-thread', thread_id=str(uuid4()), wipe_ticket='1',
-                  settings={'scratch_space_id': row['scratch_space_id']})
-        self.send(manager, grown, '/v2/files/clear-status', thread_id=str(uuid4()), wipe_ticket='1')
-        sync(manager)
-        pod = self.cluster.pods[self.cluster.pod_name(row)]
-        claim = self.cluster.claims['task-layer-' + row['layer_id']]
-        volume = self.cluster.objects['volumes']['pv-' + row['layer_id']]
-        volume['spec'].update(storageClassName='topolvm', csi={'driver': 'topolvm.io'})
-        expand = dict(pod_id=row['pod_id'], generation=1, layer_id=row['layer_id'],
-                      claim_uid=claim['metadata']['uid'], pool_id=None, target_bytes=3 << 30)
-        from task_pods import pv_pool_id
-        expand['pool_id'] = pv_pool_id(volume, claim, pod)
-        stub = manager.controller
-        del manager.controller  # the real execution controller patches the claim
-        self.assertEqual(manager.expand(expand)['requested_bytes'], 3 << 30)
-        manager.controller = stub
-        self.send(manager, grown, '/v2/pods/stop')
-        self.send(manager, grown, '/v2/pods/delete')
-        claim['spec'].pop('volumeName')
-        claim['status'] = {'phase': 'Pending'}
-        del manager.controller  # the real execution controller reads the claim
-        stream = self.send(manager, grown, '/v2/layer/checkpoint', checkpoint={'of': 'final', 'id': 1})
-        b''.join(stream.chunks)
-        self.send(manager, grown, '/v2/layer/release')
-        spare = dict(pod_id=str(uuid4()), scratch_space_id=str(uuid4()), generation=1)
-        manager.controller = lambda _: MagicMock()
-        manager.pool(dict(spare, action='retire'))
-        TaskPods(self.cluster).observations('', 0)
-        self.assertEqual(self.cluster.files(), [])
+        ensure_body = dict(
+            image='guest@sha256:' + 'a' * 64, cpu=1, memory_bytes=2 << 30,
+            capacity_bytes=1 << 30, docker_enabled=False,
+        )
+        op_id = str(uuid4())
+        with self._run_real_pod_patches(cluster):
+            manager.request(row['task_id'], '/v2/pods/ensure',
+                            dict(ensure_body, placement=row, lease_expires_at=lease()),
+                            Handler.dispatch_pod)
+            manager.request(grown['task_id'], '/v2/commands/submit',
+                            dict(placement=grown, lease_expires_at=lease(),
+                                 operation_id=op_id, run_id='run-1', code='true', timeout_seconds=30),
+                            Handler.dispatch_pod)
+            self.assertEqual(self._wait_command(manager, grown, op_id)['status'], 'completed')
+            manager.request(grown['task_id'], '/v2/files/clear-thread',
+                            dict(placement=grown, lease_expires_at=lease(), thread_id=str(uuid4()),
+                                 wipe_ticket='1', settings={'scratch_space_id': grown['scratch_space_id']}),
+                            Handler.dispatch_pod)
+            manager.request(grown['task_id'], '/v2/files/clear-status',
+                            dict(placement=grown, lease_expires_at=lease(), thread_id=str(uuid4()),
+                                 wipe_ticket='1'),
+                            Handler.dispatch_pod)
+            sync(manager)
+            pod = cluster.pods[cluster.pod_name(row)]
+            claim = cluster.claims['task-layer-' + row['layer_id']]
+            volume = cluster.objects['volumes']['pv-' + claim['metadata']['name']]
+            volume['spec'].update(storageClassName='topolvm', csi={'driver': 'topolvm.io'})
+            expand = dict(pod_id=row['pod_id'], generation=1, layer_id=row['layer_id'],
+                          claim_uid=claim['metadata']['uid'], pool_id=pv_pool_id(volume, claim, pod),
+                          target_bytes=3 << 30)
+            self.assertEqual(manager.expand(expand)['requested_bytes'], 3 << 30)
+            manager.request(grown['task_id'], '/v2/pods/stop',
+                            dict(placement=grown, lease_expires_at=lease()),
+                            Handler.dispatch_pod)
+            stream = manager.request(grown['task_id'], '/v2/layer/checkpoint',
+                                     dict(placement=grown, lease_expires_at=lease(),
+                                          checkpoint={'of': 'final', 'id': 1}),
+                                     Handler.dispatch_pod)
+            b''.join(stream.chunks)
+            manager.request(grown['task_id'], '/v2/layer/release',
+                            dict(placement=grown, lease_expires_at=lease(),
+                                 claim_uid=claim['metadata']['uid']),
+                            Handler.dispatch_pod)
+        TaskPods(cluster).observations('', 0)
+        self._assert_only_allowed_journal_entries(cluster, allow_operations=True)
+
+    def test_admission_probe_writes_no_journal_files(self):
+        from control import Runner
+        from execution_pod import ExecutionPodController
+
+        cluster = self._real_cluster()
+        runner = object.__new__(Runner)
+        runner.root = cluster.root
+        runner.config = {'image': 'guest@sha256:' + 'a' * 64, 'cpu': 2, 'memory_bytes': 2 << 30,
+                         'node_guard': []}
+        runner.command = cluster.command
+        runner.environment = cluster.environment
+        runner.kube = cluster.kube
+        runner.kube_json = cluster.kube_json
+        runner.prepare_helper_exec = cluster.prepare_helper_exec
+        runner.guard_execution_pod = cluster.guard_execution_pod
+        runner.terminate_execution_pod = cluster.terminate_execution_pod
+        runner.execution_pods = ExecutionPodController(runner, dict(cluster.execution_pods.config), admitted=False)
+        runner.task_pods = TaskPods(runner)
+
+        with self._run_real_pod_patches(cluster), patch('task_pods.select_image_source', return_value='imageVolume'):
+            runner.activate_execution_pods()
+            self.assertTrue(runner.execution_pods.admitted)
+            self._assert_only_allowed_journal_entries(cluster, allow_operations=False)
+
+            # Even when admission cleanup fails with purge_unconfirmed, nothing is written to the journal.
+            cluster.delete_pvc_error = 'Error from server (Conflict): simulated pending pvc'
+            with patch('control.time.sleep'):
+                runner.activate_execution_pods()
+            self.assertFalse(runner.execution_pods.admitted)
+            self._assert_only_allowed_journal_entries(cluster, allow_operations=False)
+
+    def test_runner_rebuild_mid_task_succeeds_without_space_journal(self):
+        from handler_fixture import Handler
+
+        cluster = self._real_cluster()
+        first = TaskPods(cluster)
+        cluster.task_pods = first
+        row = dict(binding(), capacity=dict(cpu_millis=1000, memory_bytes=2 << 30, storage_bytes=1 << 30))
+        ensure_body = dict(
+            image='guest@sha256:' + 'a' * 64, cpu=1, memory_bytes=2 << 30,
+            capacity_bytes=1 << 30, docker_enabled=False,
+        )
+        op1, op2 = str(uuid4()), str(uuid4())
+        with self._run_real_pod_patches(cluster):
+            first.request(row['task_id'], '/v2/pods/ensure',
+                          dict(ensure_body, placement=row, lease_expires_at=lease()),
+                          Handler.dispatch_pod)
+            first.request(row['task_id'], '/v2/commands/submit',
+                          dict(placement=row, lease_expires_at=lease(),
+                               operation_id=op1, run_id='run-1', code='true', timeout_seconds=30),
+                          Handler.dispatch_pod)
+            self.assertEqual(self._wait_command(first, row, op1)['status'], 'completed')
+
+            # Rebuild the Runner (fresh TaskPods with empty in-memory state) mid-Task.
+            rebuilt = TaskPods(cluster)
+            cluster.task_pods = rebuilt
+            rebuilt.request(row['task_id'], '/v2/commands/submit',
+                            dict(placement=row, lease_expires_at=lease(),
+                                 operation_id=op2, run_id='run-1', code='true', timeout_seconds=30),
+                            Handler.dispatch_pod)
+            self.assertEqual(self._wait_command(rebuilt, row, op2)['status'], 'completed')
+            rebuilt.request(row['task_id'], '/v2/pods/stop',
+                            dict(placement=row, lease_expires_at=lease()),
+                            Handler.dispatch_pod)
+            self.assertTrue(cluster.terminated_guards)
+            events = rebuilt.observations(rebuilt.watch.boot, 0)['observations']
+            self.assertTrue(any(e['kind'] == 'termination_confirmed' for e in events))
+            claim = cluster.claims['task-layer-' + row['layer_id']]
+            stream = rebuilt.request(row['task_id'], '/v2/layer/checkpoint',
+                                     dict(placement=row, lease_expires_at=lease(),
+                                          checkpoint={'of': 'final', 'id': 1}),
+                                     Handler.dispatch_pod)
+            b''.join(stream.chunks)
+            rebuilt.request(row['task_id'], '/v2/layer/release',
+                            dict(placement=row, lease_expires_at=lease(),
+                                 claim_uid=claim['metadata']['uid']),
+                            Handler.dispatch_pod)
+        self._assert_only_allowed_journal_entries(cluster, allow_operations=True)
 
 
 class ObservationRouteTest(TestCase):

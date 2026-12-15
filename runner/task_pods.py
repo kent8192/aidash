@@ -164,8 +164,6 @@ class TaskBackend:
 
     def __init__(self, runner, binding, root):
         self.runner, self.binding, self.root = runner, binding, root
-        # The controller's operation journal: commands, sessions and guard proofs.
-        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.command = runner.command
         self.environment = runner.environment
 

@@ -679,6 +679,11 @@ class ExecutionPodController:
         self.journal_metadata = {}
         self._sc_expansion_verified = None
         self._csi_pool_verified = None
+        # Task Pods keep space state in memory for this Runner life only;
+        # generic non-Task-Pod v2 spaces keep their disk journal unchanged.
+        self._in_memory_spaces = isinstance(getattr(backend, 'binding', None), dict)
+        self._space_states = {}
+        self._cleared_admitted_uids = set()
 
     def _ensure_journal_index(self):
         """Rebuild the per-Space index once from the durable journals at startup."""
@@ -790,20 +795,113 @@ class ExecutionPodController:
         with self.lock:
             return self.lifecycle_locks.setdefault(scratch_space_id, RLock())
 
-    def _admitted_uid(self, scratch_space_id):
+    def _space_state_path(self, name):
+        return self.backend.root / 'execution-v2-spaces' / (name + '.json')
+
+    def _read_space_state_by_name(self, name):
+        import copy
         import json
+
+        if self._in_memory_spaces:
+            state = self._space_states.get(name)
+            return copy.deepcopy(state) if state is not None else None
+        path = self._space_state_path(name)
+        return json.loads(path.read_bytes()) if path.exists() else None
+
+    def _write_space_state_by_name(self, name, state):
+        import copy
+        from control import save
+
+        if self._in_memory_spaces:
+            self._space_states[name] = copy.deepcopy(state)
+            return
+        path = self._space_state_path(name)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        save(path, state)
+
+    def _delete_space_state_by_name(self, name):
+        if self._in_memory_spaces:
+            self._space_states.pop(name, None)
+            return
+        self._space_state_path(name).unlink(missing_ok=True)
+
+    def _read_space_state(self, scratch_space_id):
         from control import scratch_resource_name
-        path = self.backend.root / 'execution-v2-spaces' / (scratch_resource_name(scratch_space_id) + '.json')
+
+        return self._read_space_state_by_name(scratch_resource_name(scratch_space_id))
+
+    def _write_space_state(self, scratch_space_id, state):
+        from control import scratch_resource_name
+
+        self._write_space_state_by_name(scratch_resource_name(scratch_space_id), state)
+
+    def _delete_space_state(self, scratch_space_id):
+        from control import scratch_resource_name
+
+        self._delete_space_state_by_name(scratch_resource_name(scratch_space_id))
+
+    def _iter_space_states(self, *, log_errors=False):
+        import copy
+        import json
+
+        if self._in_memory_spaces:
+            return [copy.deepcopy(state) for state in self._space_states.values()]
+        directory = self.backend.root / 'execution-v2-spaces'
+        if not directory.exists():
+            return []
+        states = []
+        for path in directory.glob('*.json'):
+            try:
+                states.append(json.loads(path.read_bytes()))
+            except FileNotFoundError:
+                continue
+            except Exception as error:
+                if not log_errors:
+                    raise
+                log.warning('Execution Pod Space recovery failed: ' + str(error))
+        return states
+
+    def _admitted_uid(self, scratch_space_id):
         with self.lock:
-            return json.loads(path.read_bytes()).get('admitted_pod_uid') if path.exists() else None
+            state = self._read_space_state(scratch_space_id)
+            return state.get('admitted_pod_uid') if state else None
+
+    def _pod_admitted_uid(self, scratch_space_id, pod):
+        """Recover a live Task Pod's admission receipt from its annotation after a Runner restart."""
+        if not pod or (pod.get('metadata') or {}).get('deletionTimestamp'):
+            return None
+        meta = pod.get('metadata') or {}
+        pod_uid = meta.get('uid')
+        admitted = (meta.get('annotations') or {}).get('aidash.run/admitted-uid')
+        if not isinstance(pod_uid, str) or not pod_uid or admitted != pod_uid:
+            return None
+        with self.lock:
+            if pod_uid in self._cleared_admitted_uids:
+                return None
+            cached = self._read_space_state(scratch_space_id) or {'scratch_space_id': scratch_space_id}
+            cached['admitted_pod_uid'] = pod_uid
+            self._write_space_state(scratch_space_id, cached)
+            return pod_uid
+
+    def _admitted_uid_for(self, scratch_space_id, pod):
+        uid = self._admitted_uid(scratch_space_id)
+        if uid is not None or not self._in_memory_spaces:
+            return uid
+        return self._pod_admitted_uid(scratch_space_id, pod)
 
     def _set_admitted_uid(self, scratch_space_id, uid, image=None):
-        import json
-        from control import save, scratch_resource_name
-        path = self.backend.root / 'execution-v2-spaces' / (scratch_resource_name(scratch_space_id) + '.json')
+        from control import scratch_resource_name
+
+        name = scratch_resource_name(scratch_space_id)
+        process_limit = None
         with self.lock:
-            state = json.loads(path.read_bytes())
+            state = self._read_space_state_by_name(name)
+            if state is None:
+                if not self._in_memory_spaces:
+                    raise FileNotFoundError(self._space_state_path(name))
+                state = {'scratch_space_id': scratch_space_id}
             state['admitted_pod_uid'] = uid
+            self._cleared_admitted_uids.discard(uid)
             if image:
                 state['last_good_image'] = image
             reset_uid = state.pop('system_reset_uid', None)
@@ -812,18 +910,36 @@ class ExecutionPodController:
             if crash_uid is not None and crash_uid in (uid, reset_uid):
                 state.pop('crash_action')
             state.pop('startup_problem', None)
-            save(path, state)
+            guard = state.get('guard') or {}
+            if guard.get('pod_uid') == uid and guard.get('host_evidence') is not None:
+                try:
+                    process_limit = verified_guest_limit(guard.get('host_evidence'))
+                except Exception:
+                    process_limit = None
+            self._write_space_state_by_name(name, state)
+        if self._in_memory_spaces and isinstance(uid, str) and uid:
+            kube = getattr(self.backend, 'kube', None)
+            if callable(kube):
+                try:
+                    kube(['annotate', 'pod', name, 'aidash.run/admitted-uid=' + uid, '--overwrite'], check=False)
+                    if process_limit is not None:
+                        kube(['annotate', 'pod', name, 'aidash.run/process-limit=' + str(process_limit),
+                              '--overwrite'], check=False)
+                except Exception:
+                    pass
 
     def _clear_admitted_uid(self, scratch_space_id, expected_uid=None):
-        import json
-        from control import save, scratch_resource_name
-        path = self.backend.root / 'execution-v2-spaces' / (scratch_resource_name(scratch_space_id) + '.json')
         with self.lock:
-            if path.exists():
-                state = json.loads(path.read_bytes())
-                if expected_uid is None or state.get('admitted_pod_uid') == expected_uid:
+            state = self._read_space_state(scratch_space_id)
+            if state is not None:
+                current_uid = state.get('admitted_pod_uid')
+                if expected_uid is None or current_uid == expected_uid:
+                    if current_uid:
+                        self._cleared_admitted_uids.add(current_uid)
                     state.pop('admitted_pod_uid', None)
-                    save(path, state)
+                    self._write_space_state(scratch_space_id, state)
+            if self._in_memory_spaces and expected_uid:
+                self._cleared_admitted_uids.add(expected_uid)
 
     def _prepare_exec(self, arguments):
         # The real Kubernetes transport frames helper code. In-process
@@ -851,17 +967,15 @@ class ExecutionPodController:
 
     def _crash_capacity(self, settings, pod, slots):
         """Carry OOM pressure across replacement allocations, counting each Pod exit once."""
-        import json
         import time
-        from control import save, scratch_resource_name
+        from control import scratch_resource_name
 
         name = scratch_resource_name(settings['scratch_space_id'])
-        path = self.backend.root / 'execution-v2-spaces' / (name + '.json')
         now = time.time()
         with self.lock:
-            if not path.exists():
+            state = self._read_space_state_by_name(name)
+            if state is None:
                 return {}
-            state = json.loads(path.read_bytes())
             history = [e for e in state.get('pod_crashes', []) if e['at'] >= now - 3600]
             capacity = state.get('oom_capacity', {})
             metadata = (pod or {}).get('metadata', {})
@@ -886,18 +1000,15 @@ class ExecutionPodController:
                 if reason in ('disk_full', 'broken_system') or sum(e['cause'] == reason for e in history) >= 3:
                     state['crash_action'] = {'uid': uid, 'cause': reason, 'asked': 'manager' if reason in ('oom', 'disk_full', 'broken_system') else 'operator',
                                              'at': now}
-                save(path, state)
+                self._write_space_state_by_name(name, state)
             if capacity and capacity['slots'] + int(max(0, now - capacity['at']) // 300) < slots:
                 return {'aidash.run/oom-slots': str(capacity['slots']), 'aidash.run/oom-at': str(capacity['at'])}
             return {}
 
     def allocation_health(self, scratch):
-        import json
         import time
-        from control import scratch_resource_name
-        path = self.backend.root / 'execution-v2-spaces' / (scratch_resource_name(scratch) + '.json')
         with self.lock:
-            state = json.loads(path.read_bytes()) if path.exists() else {}
+            state = self._read_space_state(scratch) or {}
             uid = state.get('admitted_pod_uid')
             problem = state.get('startup_problem') or state.get('image_fallback') or {}
             if not problem and (state.get('crash_action', {}).get('cause') == 'broken_system'
@@ -915,34 +1026,26 @@ class ExecutionPodController:
 
     def request_system_reset(self, scratch, failed_uid):
         """A manager authorizes replacing the system tree of this failed allocation only."""
-        import json
-        from control import save, scratch_resource_name
-        path = self.backend.root / 'execution-v2-spaces' / (scratch_resource_name(scratch) + '.json')
         with self.lock:
-            state = json.loads(path.read_bytes()) if path.exists() else {}
+            state = self._read_space_state(scratch) or {}
             action = state.get('crash_action') or {}
             if not failed_uid or action.get('uid') != failed_uid or action.get('cause') != 'broken_system':
                 raise ExecutionPodError('settings_mismatch', 'The failed allocation changed; refresh its status')
             state['system_reset_uid'] = failed_uid
-            save(path, state)
+            self._write_space_state(scratch, state)
         return {'sent': True}
 
     def allocation_list(self):
-        import json
         rows = []
-        for path in (self.backend.root / 'execution-v2-spaces').glob('*.json'):
-            try:
-                scratch = json.loads(path.read_bytes())['scratch_space_id']
-                row = self.allocation_health(scratch)
-            except FileNotFoundError:
-                continue
+        for state in self._iter_space_states():
+            scratch = state['scratch_space_id']
+            row = self.allocation_health(scratch)
             if row['pod_uid'] or row['cause']:
                 rows.append(row)
         return sorted(rows, key=lambda row: row['scratch_space_id'])
 
     def capacity_metrics(self):
         """Read allocation evidence without launching a command or waking an idle Pod."""
-        import json
         import time
 
         now = time.time()
@@ -950,11 +1053,7 @@ class ExecutionPodController:
         oldest = {}
         crashes = Counter()
         worst = 0
-        for path in (self.backend.root / 'execution-v2-spaces').glob('*.json'):
-            try:
-                state = json.loads(path.read_bytes())
-            except FileNotFoundError:
-                continue
+        for state in self._iter_space_states():
             problem = state.get('startup_problem')
             if problem:
                 cause = problem['cause']
@@ -1079,14 +1178,13 @@ class ExecutionPodController:
             if proof.get('termination_confirmed') is not True:
                 return
             with self.lock:
-                path = self.backend.root / 'execution-v2-spaces' / (name + '.json')
-                latest = json.loads(path.read_bytes())
-                if (latest.get('guard') or {}).get('pod_uid') != uid:
+                latest = self._read_space_state_by_name(name)
+                if not latest or (latest.get('guard') or {}).get('pod_uid') != uid:
                     return
                 latest['guard']['terminated'] = True
                 latest.setdefault('terminated_pods', []).append(uid)
                 latest.pop('admitted_pod_uid', None)
-                save(path, latest)
+                self._write_space_state_by_name(name, latest)
             self._interrupt_space_commands(scratch, 'pod_lost', confirmed=True)
         if not pod['metadata'].get('deletionTimestamp'):
             endpoint = '/api/v1/namespaces/' + self.config['namespace'] + '/pods/' + name
@@ -1138,10 +1236,13 @@ class ExecutionPodController:
         if detail:
             message, threshold, owner = 'Pod cannot fit an eligible node: ' + detail, 0, 'manager'
         scratch = settings['scratch_space_id']
-        path = self.backend.root / 'execution-v2-spaces' / (scratch_resource_name(scratch) + '.json')
         now = time.time()
         with self.lock:
-            state = json.loads(path.read_bytes())
+            state = self._read_space_state(scratch)
+            if state is None:
+                if not self._in_memory_spaces:
+                    raise FileNotFoundError(self._space_state_path(scratch_resource_name(scratch)))
+                state = {'scratch_space_id': scratch}
             prior = state.get('startup_problem', {})
             since = prior.get('since', now) if prior.get('cause') == cause else now
             ask = now >= since + threshold and count >= {
@@ -1168,7 +1269,7 @@ class ExecutionPodController:
             if recreate:
                 problem['recreate_uid'] = uid
             state['startup_problem'] = problem
-            save(path, state)
+            self._write_space_state(scratch, state)
         if cause == 'node_lost' and now >= since + 300:
             self._retire_lost_node(scratch, name, pod, state)
         if rollback and state.get('guard'):
@@ -1514,13 +1615,17 @@ print(json.dumps(r))'''
             return True
         # Bind the deferral to the current Pod. A second base release does
         # not extend the existing Pod's 24-hour window.
-        path = self.backend.root / 'execution-v2-spaces' / (scratch_resource_name(scratch_id) + '.json')
         with self.lock:
-            state = json.loads(path.read_bytes())
+            state = self._read_space_state(scratch_id)
+            if state is None:
+                if not self._in_memory_spaces:
+                    from control import scratch_resource_name
+                    raise FileNotFoundError(self._space_state_path(scratch_resource_name(scratch_id)))
+                state = {'scratch_space_id': scratch_id}
             uid = pod.get('metadata', {}).get('uid')
             if state.get('base_update_uid') != uid or 'base_update_since' not in state:
                 state.update(base_update_uid=uid, base_update_since=current)
-                save(path, state)
+                self._write_space_state(scratch_id, state)
             return current >= state['base_update_since'] + 86400
 
     def _pod_receipt(self, name, requested_image):
@@ -1560,10 +1665,8 @@ print(json.dumps(r))'''
         claim, pod = execution_manifests(settings, self.config)
         name = pod['metadata']['name']
         requested_image = settings['image']
-        state_path = self.backend.root / 'execution-v2-spaces' / (name + '.json')
         with self.lock:
-            from control import save
-            state = json.loads(state_path.read_bytes()) if state_path.exists() else {}
+            state = self._read_space_state_by_name(name) or {}
             reset_uid = state.get('system_reset_uid')
             if reset_uid:
                 settings = dict(settings, _reset_system=True)
@@ -1573,7 +1676,7 @@ print(json.dumps(r))'''
             if fallback and (fallback['requested'] != requested_image or settings.get('_reset_system')
                              or fallback['image'] not in settings.get('fallback_images', [])):
                 state.pop('image_fallback')
-                save(state_path, state)
+                self._write_space_state_by_name(name, state)
                 fallback = None
         if fallback:
             settings = dict(settings, image=fallback['image'])
@@ -1624,7 +1727,7 @@ print(json.dumps(r))'''
             elif quantity_bytes(current) != settings['capacity_bytes']:
                 raise ExecutionPodError('capacity_mismatch', 'Scratch Space capacity differs from the existing claim')
         existing_pod = self._get('pod', name)
-        admitted = self._admitted_uid(settings['scratch_space_id'])
+        admitted = self._admitted_uid_for(settings['scratch_space_id'], existing_pod)
         if admitted and (existing_pod or {}).get('metadata', {}).get('uid') != admitted:
             self.stop(settings['scratch_space_id'], reason='pod_lost')
             raise stale_generation('admitted_pod_changed', 'Admitted Pod disappeared or changed',
@@ -1644,7 +1747,7 @@ print(json.dumps(r))'''
         if existing_pod:
             status = existing_pod.get('status', {})
             with self.lock:
-                crash = (json.loads(state_path.read_bytes()).get('crash_action', {}) if state_path.exists() else {})
+                crash = (self._read_space_state_by_name(name) or {}).get('crash_action', {})
             if (crash.get('cause') == 'broken_system' and crash.get('uid') == existing_pod['metadata'].get('uid')
                     and reset_uid != crash.get('uid') and not settings.get('_reset_system')):
                 raise PodStartupWait('crash_loop', 'The persisted system tree failed to start; manager action required')
@@ -1740,7 +1843,7 @@ print(json.dumps(r))'''
             if old_digest != prior_digest:
                 raise ExecutionPodError('settings_mismatch', 'Existing Execution Pod has different settings')
         uid = existing_pod.get('metadata', {}).get('uid') if existing_pod else None
-        if uid and uid == self._admitted_uid(settings['scratch_space_id']):
+        if uid and uid == self._admitted_uid_for(settings['scratch_space_id'], existing_pod):
             status = existing_pod.get('status', {})
             execution = next((item for item in status.get('containerStatuses', [])
                               if item.get('name') == 'execution'), {})
@@ -1891,16 +1994,14 @@ print(json.dumps(r))'''
             return self._stop(scratch_space_id, reason=reason)
 
     def _stop(self, scratch_space_id, *, reason='stopped'):
-        import json
         from control import scratch_resource_name
         name = scratch_resource_name(scratch_space_id)
         if hasattr(type(self.backend), 'stopping'):
             self.backend.stopping(scratch_space_id, reason)
-        path = self.backend.root / 'execution-v2-spaces' / (name + '.json')
-        prior = json.loads(path.read_bytes()) if path.exists() else {}
+        prior = self._read_space_state_by_name(name) or {}
         self._clear_admitted_uid(scratch_space_id)
         self._interrupt_space_commands(scratch_space_id, reason, confirmed=False)
-        self._stop_pod(scratch_space_id, name, path, prior)
+        self._stop_pod(scratch_space_id, name, prior)
         self._clear_space_unconfirmed(scratch_space_id)
         self._interrupt_space_commands(scratch_space_id, reason, confirmed=True)
         with self.lock:
@@ -1911,10 +2012,8 @@ print(json.dumps(r))'''
             queue.close(wait=False)
         return {'stopped': True}
 
-    def _stop_pod(self, scratch_space_id, name, path, prior):
-        import json
+    def _stop_pod(self, scratch_space_id, name, prior):
         import time
-        from control import save
 
         try:
             since = prior.get('stop_requested_at')
@@ -1925,9 +2024,9 @@ print(json.dumps(r))'''
             self._terminate_recorded_pod(scratch_space_id)
         except Exception:
             self._mark_space_unconfirmed(scratch_space_id)
-            state = json.loads(path.read_bytes())
+            state = self._read_space_state_by_name(name) or {}
             since = state.setdefault('stop_requested_at', time.time())
-            save(path, state)
+            self._write_space_state_by_name(name, state)
             if time.time() < since + STOP_RETRY_SECONDS:
                 raise
             guard = state.get('guard') or {}
@@ -1947,7 +2046,7 @@ print(json.dumps(r))'''
                 if (not uid or guard.get('pod_uid') != uid
                         or pod.get('spec', {}).get('nodeName') != node):
                     raise ExecutionPodError('termination_unconfirmed', 'The original Pod cannot be bound to a normal deletion') from None
-                self._delete_with_intent(name, path, state, 'normal_delete_pod_uid', uid)
+                self._delete_with_intent(name, state, 'normal_delete_pod_uid', uid)
             # A completed normal delete proves kubelet stopped the Pod only while its node remains registered.
             registered = self._get('node', node)
             if (registered or {}).get('metadata', {}).get('uid') != node_uid or self._get('pod', name):
@@ -1958,7 +2057,7 @@ print(json.dumps(r))'''
             state['termination_unconfirmed'] = False
             state.pop('stop_requested_at', None)
             state.pop('normal_delete_pod_uid', None)
-            save(path, state)
+            self._write_space_state_by_name(name, state)
         else:
             try:
                 self.backend.kube(['delete', 'pod', name, '--ignore-not-found', '--wait=true'])
@@ -1966,9 +2065,8 @@ print(json.dumps(r))'''
                 self._mark_space_unconfirmed(scratch_space_id)
                 raise
 
-    def _delete_with_intent(self, name, path, state, key, uid):
+    def _delete_with_intent(self, name, state, key, uid):
         import json
-        from control import save
 
         # Persist which Pod the delete is issued for before issuing it: a reply lost after
         # the delete applied must not leave the Space fenced for good. The record is only
@@ -1976,7 +2074,7 @@ print(json.dumps(r))'''
         # attempt for the same Pod left its outcome open.
         unresolved = state.get(key) == uid
         state[key] = uid
-        save(path, state)
+        self._write_space_state_by_name(name, state)
         endpoint = '/api/v1/namespaces/' + self.config['namespace'] + '/pods/' + name
         try:
             self.backend.kube(['delete', '--raw', endpoint, '-f', '-'],
@@ -1984,7 +2082,7 @@ print(json.dumps(r))'''
         except Exception as error:
             if not unresolved and self._delete_refused(error):
                 state.pop(key, None)
-                save(path, state)
+                self._write_space_state_by_name(name, state)
             raise
         try:
             self.backend.kube(['wait', '--for=delete', 'pod/' + name, '--timeout=60s'], timeout=70)
@@ -2057,17 +2155,18 @@ print(json.dumps(r))'''
                 self.backend.kube(['delete', 'pod', name, '--ignore-not-found', '--wait=true'])
 
     def _record_guard(self, pod, container_name, container_id, epoch, *, host_evidence=None, user_evidence=None):
-        import json
-        from control import save
         name = pod['metadata']['name']
-        path = self.backend.root / 'execution-v2-spaces' / (name + '.json')
         node_name = pod['spec']['nodeName']
         node = self._get('node', node_name)
         node_uid = (node or {}).get('metadata', {}).get('uid')
         if not node_uid:
             raise ExecutionPodError('admission_failed', 'Execution Pod node identity is unavailable')
         with self.lock:
-            state = json.loads(path.read_bytes())
+            state = self._read_space_state_by_name(name)
+            if state is None:
+                if not self._in_memory_spaces:
+                    raise FileNotFoundError(self._space_state_path(name))
+                state = {}
             prior = state.get('guard') or {}
             if prior.get('pod_uid') == pod['metadata']['uid'] and prior.get('node_uid') != node_uid:
                 raise ExecutionPodError('admission_failed', 'Execution Pod node identity changed')
@@ -2079,7 +2178,46 @@ print(json.dumps(r))'''
                 state['guard']['host_evidence'] = host_evidence
             if user_evidence is not None:
                 state['guard']['user_evidence'] = user_evidence
-            save(path, state)
+            self._write_space_state_by_name(name, state)
+
+    def _reconstruct_guard_from_pod(self, pod):
+        """Derive the node guard binding from a live Task Pod and its Node after a Runner restart."""
+        if not pod or self.before_admission(pod.get('status', {}), allow_evicted=True):
+            return None
+        meta = pod.get('metadata') or {}
+        name, uid = meta.get('name'), meta.get('uid')
+        node_name = (pod.get('spec') or {}).get('nodeName')
+        if not name or not uid or not node_name:
+            return None
+        try:
+            epoch = int((meta.get('annotations') or {}).get('aidash.run/epoch', '0'))
+        except (TypeError, ValueError):
+            return None
+        if epoch < 1:
+            return None
+        status = pod.get('status') or {}
+        spec = pod.get('spec') or {}
+        for container_name, status_key, spec_key in (
+            ('execution', 'containerStatuses', 'containers'),
+            ('helpers', 'initContainerStatuses', 'initContainers'),
+        ):
+            entry = next((c for c in status.get(status_key) or [] if c.get('name') == container_name), None)
+            cid = ((entry or {}).get('containerID') or '').removeprefix('containerd://')
+            if len(cid) != 64:
+                continue
+            image = next((c.get('image') for c in spec.get(spec_key) or [] if c.get('name') == container_name), None)
+            if not image:
+                continue
+            node = self._get('node', node_name)
+            node_uid = (node or {}).get('metadata', {}).get('uid')
+            if not node_uid:
+                return None
+            return {
+                'pod_name': name, 'pod_uid': uid, 'cluster_node': node_name,
+                'node_uid': node_uid, 'container_name': container_name,
+                'container_id': cid, 'epoch': epoch, 'terminated': False, 'image': image,
+            }
+        return None
 
     @staticmethod
     def before_admission(status, *, allow_evicted=False):
@@ -2103,12 +2241,22 @@ print(json.dumps(r))'''
         return status.get('phase') == 'Pending' and 'terminated' not in helpers.get('state', {})
 
     def _terminate_recorded_pod(self, scratch_space_id, *, expected_uid=None):
-        import json
-        from control import save, scratch_resource_name
+        from control import scratch_resource_name
         name = scratch_resource_name(scratch_space_id)
-        path = self.backend.root / 'execution-v2-spaces' / (name + '.json')
-        state = json.loads(path.read_bytes()) if path.exists() else {}
+        state = self._read_space_state_by_name(name) or {}
         guard = state.get('guard')
+        current = None
+        current_fetched = False
+        if self._in_memory_spaces and (not guard or (expected_uid and guard.get('pod_uid') != expected_uid)):
+            if expected_uid not in state.get('terminated_pods', []):
+                current = self._get('pod', name)
+                current_fetched = True
+                if current and (not expected_uid or current.get('metadata', {}).get('uid') == expected_uid):
+                    reconstructed = self._reconstruct_guard_from_pod(current)
+                    if reconstructed is not None:
+                        guard = reconstructed
+                        state['guard'] = guard
+                        self._write_space_state_by_name(name, state)
         if expected_uid and (not guard or guard.get('pod_uid') != expected_uid):
             if expected_uid in state.get('terminated_pods', []):
                 return
@@ -2120,12 +2268,12 @@ print(json.dumps(r))'''
                 result = self.backend.terminate_execution_pod(guard)
             except Exception as error:
                 state['termination_unconfirmed'] = True
-                save(path, state)
+                self._write_space_state_by_name(name, state)
                 raise ExecutionPodError('termination_unconfirmed',
                                         'Node guard could not confirm Pod termination: ' + str(error)) from error
             if result.get('termination_confirmed') is not True:
                 state['termination_unconfirmed'] = True
-                save(path, state)
+                self._write_space_state_by_name(name, state)
                 raise ExecutionPodError('termination_unconfirmed', 'Node guard did not confirm Pod termination')
             if result.get('host_task_limit') is True:
                 for crash in state.get('pod_crashes', []):
@@ -2138,8 +2286,9 @@ print(json.dumps(r))'''
             guard['terminated'] = True
             state.setdefault('terminated_pods', []).append(guard['pod_uid'])
             state['termination_unconfirmed'] = False
-            save(path, state)
-        current = self._get('pod', name)
+            self._write_space_state_by_name(name, state)
+        if not current_fetched:
+            current = self._get('pod', name)
         if expected_uid and current and current.get('metadata', {}).get('uid') != expected_uid:
             return
         if current and (not guard or current.get('metadata', {}).get('uid') != guard['pod_uid']):
@@ -2150,44 +2299,33 @@ print(json.dumps(r))'''
             raise ExecutionPodError('termination_unconfirmed', 'The previous Pod termination cannot be proven')
 
     def _clear_space_unconfirmed(self, scratch_space_id):
-        import json
-        from control import save, scratch_resource_name
-        path = self.backend.root / 'execution-v2-spaces' / (scratch_resource_name(scratch_space_id) + '.json')
         with self.lock:
-            if path.exists():
-                state = json.loads(path.read_bytes())
+            state = self._read_space_state(scratch_space_id)
+            if state is not None:
                 state['termination_unconfirmed'] = False
                 state.pop('stop_requested_at', None)
-                save(path, state)
+                self._write_space_state(scratch_space_id, state)
 
     def _require_space_termination_confirmed(self, scratch_space_id):
-        import json
-        from control import scratch_resource_name
-        path = self.backend.root / 'execution-v2-spaces' / (scratch_resource_name(scratch_space_id) + '.json')
-        if path.exists():
-            state = json.loads(path.read_bytes())
+        state = self._read_space_state(scratch_space_id)
+        if state is not None:
             if state.get('purging'):
                 raise ExecutionPodError('purge_in_progress', 'Scratch Space purge is in progress')
             if state.get('termination_unconfirmed'):
                 raise ExecutionPodError('termination_unconfirmed', 'A previous Pod termination has not been confirmed')
 
     def _mark_space_unconfirmed(self, scratch_space_id):
-        import json
         import time
-        from control import save, scratch_resource_name
-        path = self.backend.root / 'execution-v2-spaces' / (scratch_resource_name(scratch_space_id) + '.json')
         with self.lock:
-            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            state = json.loads(path.read_bytes()) if path.exists() else {
+            state = self._read_space_state(scratch_space_id) or {
                 'scratch_space_id': scratch_space_id, 'last_command_at': time.time()}
             state['termination_unconfirmed'] = True
-            save(path, state)
+            self._write_space_state(scratch_space_id, state)
 
     def delete(self, scratch_space_id, *, defer_storage=False):
-        import json
         import time
         from concurrent.futures import wait
-        from control import save, scratch_resource_name
+        from control import scratch_resource_name
         name = scratch_resource_name(scratch_space_id)
         with self._space_lock(scratch_space_id):
             claim = self._get('pvc', self.config.get('claim_name', name))
@@ -2195,12 +2333,10 @@ print(json.dumps(r))'''
                 self._volume_for_purge(claim)
             journal_paths = self._space_journal_paths(scratch_space_id)
             with self.lock:
-                path = self.backend.root / 'execution-v2-spaces' / (name + '.json')
-                path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                state = json.loads(path.read_bytes()) if path.exists() else {
+                state = self._read_space_state_by_name(name) or {
                     'scratch_space_id': scratch_space_id, 'last_command_at': time.time()}
                 state['purging'] = True
-                save(path, state)
+                self._write_space_state_by_name(name, state)
                 operations = [self.futures[path.stem] for path in journal_paths if path.stem in self.futures]
             self._stop(scratch_space_id, reason='space_purged')
         if operations:
@@ -2213,7 +2349,7 @@ print(json.dumps(r))'''
             return result
 
     def _purge_local_state(self, scratch_space_id):
-        from control import save, scratch_resource_name
+        from control import save
         journal_paths = self._space_journal_paths(scratch_space_id)
         session_paths = self._space_journal_paths(scratch_space_id, sessions=True)
         import json
@@ -2237,18 +2373,15 @@ print(json.dumps(r))'''
                     names.discard(path.name)
                     self.journal_metadata.pop(path.name, None)
             self.session_index.pop(scratch_space_id, None)
-            path = self.backend.root / 'execution-v2-spaces' / (scratch_resource_name(scratch_space_id) + '.json')
-            path.unlink(missing_ok=True)
+            self._delete_space_state(scratch_space_id)
             self.foreground_jobs.pop(scratch_space_id, None)
             self.viewers.pop(scratch_space_id, None)
 
     def _delete(self, scratch_space_id, *, defer_storage=False):
-        import json
         import time
         from control import scratch_resource_name
         name = scratch_resource_name(scratch_space_id)
-        path = self.backend.root / 'execution-v2-spaces' / (name + '.json')
-        state = json.loads(path.read_bytes()) if path.exists() else {}
+        state = self._read_space_state_by_name(name) or {}
         claim_name = self.config.get('claim_name', name)
         claim = self._get('pvc', claim_name)
         volume = self._volume_for_purge(claim) if claim and claim.get('spec', {}).get('volumeName') else None
@@ -2307,41 +2440,38 @@ print(json.dumps(r))'''
         return {'name': volume_name, 'uid': metadata['uid']}
 
     def _record_volume(self, scratch_space_id, volume):
-        import json
-        from control import save, scratch_resource_name
-        path = self.backend.root / 'execution-v2-spaces' / (scratch_resource_name(scratch_space_id) + '.json')
+        from control import scratch_resource_name
         with self.lock:
-            state = json.loads(path.read_bytes())
+            state = self._read_space_state(scratch_space_id)
+            if state is None:
+                if not self._in_memory_spaces:
+                    raise FileNotFoundError(self._space_state_path(scratch_resource_name(scratch_space_id)))
+                state = {'scratch_space_id': scratch_space_id}
             previous = state.get('volume')
             if previous and previous != volume:
                 raise ExecutionPodError('purge_unconfirmed', 'Scratch Space persistent volume identity changed')
             state.update(volume=volume, purged=False)
-            save(path, state)
+            self._write_space_state(scratch_space_id, state)
 
     def _mark_purged(self, scratch_space_id):
-        import json
-        from control import save, scratch_resource_name
-        path = self.backend.root / 'execution-v2-spaces' / (scratch_resource_name(scratch_space_id) + '.json')
-        if path.exists():
-            state = json.loads(path.read_bytes())
-            for key in ('last_good_image', 'image_fallback', 'crash_action', 'system_reset_uid', 'startup_problem', 'pod_crashes', 'oom_capacity'):
-                state.pop(key, None)
-            state.update(purged=True, volume=None)
-            save(path, state)
+        with self.lock:
+            state = self._read_space_state(scratch_space_id)
+            if state is not None:
+                for key in ('last_good_image', 'image_fallback', 'crash_action', 'system_reset_uid', 'startup_problem', 'pod_crashes', 'oom_capacity'):
+                    state.pop(key, None)
+                state.update(purged=True, volume=None)
+                self._write_space_state(scratch_space_id, state)
 
     def recover_commands(self):
         """Restore watches without replaying commands or blocking startup on Kubernetes."""
         import json
-        spaces = self.backend.root / 'execution-v2-spaces'
-        if spaces.exists():
-            for path in spaces.glob('*.json'):
-                try:
-                    state = json.loads(path.read_bytes())
-                    if not state.get('purged'):
-                        self.touch_space(state['scratch_space_id'])
-                        self.helper_checks.add(state['scratch_space_id'])
-                except Exception as error:
-                    log.warning('Execution Pod Space recovery failed: ' + str(error))
+        for state in self._iter_space_states(log_errors=True):
+            try:
+                if not state.get('purged'):
+                    self.touch_space(state['scratch_space_id'])
+                    self.helper_checks.add(state['scratch_space_id'])
+            except Exception as error:
+                log.warning('Execution Pod Space recovery failed: ' + str(error))
         directory = self.backend.root / 'execution-v2'
         if not directory.exists():
             return
@@ -2511,8 +2641,7 @@ print(json.dumps(r))'''
                 save(path, record)
                 self.journal_index.setdefault(scratch_space_id, set()).add(path.name)
                 self.journal_metadata[path.name] = self._prune_metadata(record)
-                space_path = self.backend.root / 'execution-v2-spaces' / (scratch_resource_name(scratch_space_id) + '.json')
-                if not space_path.exists():
+                if self._read_space_state(scratch_space_id) is None:
                     self.touch_space(scratch_space_id)
                 return {'refused': True}
 
@@ -2649,7 +2778,7 @@ print(json.dumps(r))'''
             raise ExecutionPodError('pod_updating', 'Execution Pod is updating; retry shortly')
         if (pod and pod.get('status', {}).get('phase') == 'Running'
                 and pod.get('metadata', {}).get('annotations', {}).get('aidash.run/command-admission') == '1'
-                and pod['metadata'].get('uid') == self._admitted_uid(scratch_id)):
+                and pod['metadata'].get('uid') == self._admitted_uid_for(scratch_id, pod)):
             self._check_command_room(scratch_id, pod, not background)
         with self.lock:
             # Different Spaces use different lifecycle locks, so another Space
@@ -2666,7 +2795,7 @@ print(json.dumps(r))'''
             uid = pod.get('metadata', {}).get('uid')
             if not isinstance(uid, str) or not uid:
                 raise ExecutionPodError('pod_unavailable', 'Execution Pod UID is unavailable')
-            if self._admitted_uid(scratch_id) != uid:
+            if self._admitted_uid_for(scratch_id, pod) != uid:
                 raise ExecutionPodError('admission_unverified', 'Execution Pod has not passed admission')
             containers = pod.get('spec', {}).get('containers', [])
             execution = next((item for item in containers if item.get('name') == 'execution'), None)
@@ -2690,11 +2819,14 @@ print(json.dumps(r))'''
                 if isinstance(legacy, str) and legacy.isascii() and legacy.isdecimal():
                     record['process_limit'] = int(legacy)
                 else:
-                    space_path = self.backend.root / 'execution-v2-spaces' / (name + '.json')
-                    space = json.loads(space_path.read_bytes())
+                    space = self._read_space_state_by_name(name) or {}
                     guard = space.get('guard') or {}
-                    if guard.get('pod_uid') == uid:
+                    if guard.get('pod_uid') == uid and guard.get('host_evidence') is not None:
                         record['process_limit'] = verified_guest_limit(guard.get('host_evidence'))
+                    else:
+                        annotated = (pod.get('metadata', {}).get('annotations') or {}).get('aidash.run/process-limit')
+                        if isinstance(annotated, str) and annotated.isascii() and annotated.isdecimal():
+                            record['process_limit'] = int(annotated)
             detached = background and kind != 'python_session'
             if detached:
                 record.update(status='running', running_at=time.time())
@@ -3891,11 +4023,7 @@ print(json.dumps(r))'''
         if not isinstance(pod_uid, str) or not pod_uid:
             return {'ended': False}
         # Only confirmed termination writes this trusted, Space-scoped record.
-        path = self.backend.root / 'execution-v2-spaces' / (name + '.json')
-        try:
-            state = json.loads(path.read_bytes())
-        except FileNotFoundError:
-            state = {}
+        state = self._read_space_state_by_name(name) or {}
         if pod_uid in state.get('terminated_pods', []):
             return {'ended': True}
         pod = self._get('pod', name)
@@ -4410,7 +4538,7 @@ print(json.dumps(r))'''
             if not pod or pod.get('status', {}).get('phase') != 'Running':
                 raise ExecutionPodError('pod_unavailable', 'Execution Pod is not running')
             uid = pod.get('metadata', {}).get('uid')
-            if not self.admitted or not uid or self._admitted_uid(scratch) != uid:
+            if not self.admitted or not uid or self._admitted_uid_for(scratch, pod) != uid:
                 raise ExecutionPodError('admission_unverified', 'Execution Pod has not passed admission')
             # An Agent reading, searching, writing or patching files is working in the Pod
             # just as a command is, so the call keeps the Pod from being stopped as idle
@@ -4563,21 +4691,13 @@ print(json.dumps(r))'''
             raise ExecutionPodError('change_log_unavailable', 'Could not read system changes: ' + str(error)) from error
 
     def touch_space(self, scratch_space_id, *, now=None):
-        import json
         import time
-        from control import save, scratch_resource_name
-        name = scratch_resource_name(scratch_space_id)
-        directory = self.backend.root / 'execution-v2-spaces'
         with self.lock:
-            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-            path = directory / (name + '.json')
             timestamp = time.time() if now is None else now
-            state = {'scratch_space_id': scratch_space_id}
-            if path.exists():
-                state = json.loads(path.read_bytes())
-                timestamp = max(timestamp, state.get('last_command_at', timestamp))
+            state = self._read_space_state(scratch_space_id) or {'scratch_space_id': scratch_space_id}
+            timestamp = max(timestamp, state.get('last_command_at', timestamp))
             state['last_command_at'] = timestamp
-            save(path, state)
+            self._write_space_state(scratch_space_id, state)
 
     def viewer_heartbeat(self, scratch_space_id, viewer_id, *, now=None):
         import time
@@ -4630,15 +4750,14 @@ print(json.dumps(r))'''
                 self.prune_space(scratch_id, now=current)
             except Exception as error:
                 log.warning('Execution Pod journal cleanup failed: ' + str(error))
-        directory = self.backend.root / 'execution-v2-spaces'
-        if not directory.exists():
-            return
-        for path in directory.glob('*.json'):
+        for entry in self._iter_space_states():
             try:
-                scratch_id = json.loads(path.read_bytes())['scratch_space_id']
+                scratch_id = entry['scratch_space_id']
                 with self._space_lock(scratch_id):
                     with self.lock:
-                        space = json.loads(path.read_bytes())
+                        space = self._read_space_state(scratch_id)
+                        if space is None:
+                            continue
                         unconfirmed = space.get('termination_unconfirmed', False)
                         foreground = self.foreground_jobs.get(scratch_id, 0)
                     held = self._background_hold(scratch_id, current)
