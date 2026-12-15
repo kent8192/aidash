@@ -78742,12 +78742,12 @@
               "summary_bytes": {
                 "format": "uint64",
                 "minimum": 0,
-                "type": "integer"
+                "type": ["integer", "null"]
               },
               "uncertain_output_tokens": {
                 "format": "uint64",
                 "minimum": 0,
-                "type": "integer"
+                "type": ["integer", "null"]
               },
               "unknown_loss": {
                 "format": "uint64",
