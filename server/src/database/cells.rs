@@ -294,7 +294,8 @@ impl Cells {
 	}
 }
 
-pub(crate) async fn follow(store: crate::store::Store) -> Result<()> {
+/// Renew the verified policy leases of Nodes served outside their Tenant home.
+pub async fn follow(store: crate::store::Store) -> Result<()> {
 	loop {
 		if let Err(error) = store.cells.refresh(&store.pool).await {
 			tracing::warn!(%error,"Cell Directory refresh unavailable");
