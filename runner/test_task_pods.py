@@ -717,6 +717,82 @@ class TaskPodTests(TestCase):
         self.assertFalse(any(call[0] == 'create' for call in cluster.calls))
         self.assertEqual(cluster.files(), [])
 
+    def test_bound_checkpoint_streams_over_http_and_aborts_incomplete_stream(self):
+        import http.client
+        import sys
+        import threading
+        from http.server import ThreadingHTTPServer
+        from uuid import UUID, uuid5
+        from handler_fixture import Handler
+
+        cluster = FakeKube(self.root)
+        cluster.command = [sys.executable, '-I', '-c']
+        manager = TaskPods(cluster)
+        row = binding()
+        cluster.claim(row)
+
+        class TestHandler(Handler):
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(('127.0.0.1', 0), TestHandler)
+        server.runner = SimpleNamespace(task_pods=manager, token='t' * 32)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        seen_idents = []
+        mode = {'script': "import sys; sys.stdout.buffer.write(b'tar-1'); sys.stdout.buffer.flush(); sys.stdout.buffer.write(b'tar-2')"}
+
+        from contextlib import contextmanager
+
+        @contextmanager
+        def fake_archive_command(_controller, _name, ident, action='read-layer'):
+            seen_idents.append((ident, action))
+            yield [mode['script']], b''
+
+        def post(ckpt):
+            conn = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=5)
+            try:
+                conn.request(
+                    'POST', f"/v3/tasks/{row['task_id']}/layer/checkpoint",
+                    json.dumps({'placement': row, 'checkpoint': ckpt, 'lease_expires_at': int(time.time()) + 25}),
+                    {'Authorization': 'Bearer ' + 't' * 32},
+                )
+                resp = conn.getresponse()
+                return resp.status, dict(resp.getheaders()), resp.read()
+            finally:
+                conn.close()
+
+        with patch('layer_checkpoint.archive_command', fake_archive_command):
+            status, headers, body = post({'of': 'final', 'id': 2})
+            self.assertEqual(status, 200)
+            self.assertEqual(headers['Content-Type'], 'application/x-tar')
+            self.assertEqual(headers['Transfer-Encoding'], 'chunked')
+            self.assertEqual(body, b'tar-1tar-2')
+            self.assertEqual(seen_idents, [(str(uuid5(UUID(row['layer_id']), 'final:2')), 'read-layer')])
+            self.assertEqual(cluster.files(), [])
+
+            # Failure before the first byte answers 503 JSON, never an empty 200 archive.
+            mode['script'] = "import sys; sys.stderr.write('boom'); sys.exit(1)"
+            status, _, err_body = post({'of': 'stint', 'id': str(uuid4())})
+            self.assertEqual(status, 503)
+            self.assertEqual(json.loads(err_body)['code'], 'runner_unavailable')
+
+            # Failure after the first byte aborts the chunked stream without the final 0-chunk.
+            mode['script'] = "import sys; sys.stdout.buffer.write(b'partial'); sys.stdout.buffer.flush(); sys.exit(1)"
+            with self.assertRaises(http.client.IncompleteRead) as cut:
+                post({'of': 'stint', 'id': str(uuid4())})
+            self.assertEqual(cut.exception.partial, b'partial')
+
+            # Another live generation's Pod on the same Layer refuses before streaming.
+            cluster.pod(dict(row, pod_generation=2, task_generation=2))
+            status, _, conflict = post({'of': 'stint', 'id': str(uuid4())})
+            self.assertEqual(status, 409)
+            self.assertEqual(json.loads(conflict)['code'], 'stale_generation')
+
     def test_never_bound_layer_can_be_consumed_after_capacity_returns(self):
         from execution_pod import ExecutionPodController, ExecutionPodError
         from layer_checkpoint import ArchiveStream, checkpoint, empty_archive
@@ -1526,3 +1602,41 @@ class MissingTaskLayerTests(TestCase):
             )
         self.assertEqual(err.exception.code, 'layer_gone')
         ctrl_wrong.backend.kube.assert_not_called()
+
+    def test_checkpoint_and_release_fail_closed_on_probe_errors(self):
+        from layer_checkpoint import checkpoint
+
+        cluster = FakeKube(self.root)
+        manager = TaskPods(cluster)
+        b = binding()
+        claim = cluster.claim(b)
+        real_kube = cluster.kube
+        fail_kind = {'target': None}
+
+        def failing_kube(arguments, *args, check=True, **kwargs):
+            if len(arguments) >= 2 and arguments[0] == 'get' and arguments[1] == fail_kind['target']:
+                raise RuntimeError('apiserver unreachable')
+            return real_kube(arguments, *args, check=check, **kwargs)
+
+        with patch.object(cluster, 'kube', failing_kube):
+            # Checkpoint fails closed when reading PVC or PV fails (never layer_gone or empty_archive).
+            for target in ('pvc', 'pv'):
+                fail_kind['target'] = target
+                with self.subTest(op='checkpoint', target=target), self.assertRaisesRegex(RuntimeError, 'apiserver unreachable'):
+                    manager.request(
+                        b['task_id'], '/v2/layer/checkpoint',
+                        dict(placement=b, checkpoint={'of': 'stint', 'id': str(uuid4())},
+                             lease_expires_at=int(time.time()) + 25),
+                        checkpoint,
+                    )
+            # Release fails closed when listing PVCs or reading PV fails (never gone=True and claim stays).
+            for target in ('pvc', 'pv'):
+                fail_kind['target'] = target
+                with self.subTest(op='release', target=target), self.assertRaisesRegex(RuntimeError, 'apiserver unreachable'):
+                    manager.request(
+                        b['task_id'], '/v2/layer/release',
+                        dict(placement=b, claim_uid=claim['metadata']['uid'],
+                             lease_expires_at=int(time.time()) + 25),
+                        None,
+                    )
+        self.assertIn(claim['metadata']['name'], cluster.claims)
