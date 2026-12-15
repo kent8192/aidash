@@ -412,4 +412,61 @@ mod tests {
 		assert!(problem(json!({"key": {}})).contains("must name a file or a kms"));
 		assert!(problem(json!({"key": {"file": "  "}})).contains("must not be blank"));
 	}
+
+	#[test]
+	fn task_pod_storage_policy_validates_defaults_bounds_and_small_ceilings() {
+		let defaults = settings(json!({}));
+		check(&defaults).unwrap();
+		let effective = defaults
+			.task_pods
+			.describe(&aidash_domain::scratch::execution_pod::PodCapacityOverride::default());
+		assert_eq!(effective.capacity.storage_bytes, 20 << 30);
+		assert_eq!(effective.start_storage_bytes, 2 << 30);
+		assert_eq!(effective.floor_storage_bytes, 1 << 30);
+		assert!(effective.adaptive_storage);
+
+		let disabled_by_bound = settings(json!({
+			"task_pods": {
+				"maximum": { "adaptive_storage": false }
+			}
+		}));
+		check(&disabled_by_bound).unwrap();
+		assert!(
+			!disabled_by_bound
+				.task_pods
+				.describe(&Default::default())
+				.adaptive_storage
+		);
+
+		let small_ceiling = settings(json!({
+			"task_pods": {
+				"defaults": { "storage_bytes": 512_u64 << 20 }
+			}
+		}));
+		check(&small_ceiling).unwrap();
+		let small_effective = small_ceiling.task_pods.describe(&Default::default());
+		assert_eq!(small_effective.start_storage_bytes, 512 << 20);
+		assert_eq!(small_effective.floor_storage_bytes, 512 << 20);
+
+		assert!(
+			check(&settings(json!({
+				"task_pods": {
+					"defaults": { "adaptive_storage": true },
+					"maximum": { "adaptive_storage": false }
+				}
+			})))
+			.is_err()
+		);
+		assert!(
+			check(&settings(json!({
+				"task_pods": {
+					"defaults": {
+						"storage_bytes": 4_u64 << 30,
+						"start_storage_bytes": 5_u64 << 30
+					}
+				}
+			})))
+			.is_err()
+		);
+	}
 }

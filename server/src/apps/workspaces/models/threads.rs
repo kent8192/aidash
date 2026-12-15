@@ -15,7 +15,13 @@ pub struct Thread {
 	/// The Node of the Tenant that the Thread belongs to.
 	#[field(field_type = "text")]
 	pub node: String,
-	#[rel(foreign_key, shared_fields = ["tenant"], db_constraint = "threads_scratch_space_fkey", db_index = false)]
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "threads_scratch_space_fkey",
+		db_index = false,
+		on_update = Restrict
+	)]
 	pub scratch_space: ForeignKeyField<crate::apps::workspaces::models::ScratchSpace>,
 	#[field(field_type = "text")]
 	pub created_by: String,

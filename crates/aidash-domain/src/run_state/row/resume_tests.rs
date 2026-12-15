@@ -269,3 +269,49 @@ fn a_resumed_run_keeps_its_media_eviction_boundary(mut raw: RawRun) {
 		raw.pending["data"]
 	);
 }
+
+#[rstest]
+fn recompaction_requires_the_current_default_pause_and_only_extends_it_once(mut raw: RawRun) {
+	use crate::context::recovery::{SummaryAllowance, SummaryScope};
+	let id = Uuid::new_v4();
+	let pause = json!({"pause_id":id, "scope":"until_accepted", "used":8, "limit":8,
+		"last_reduction_tokens":127, "needed_tokens":17});
+	raw.pending["recovery"] = json!({"context_reason":"summary_allowance_exhausted",
+		"summary_exhaustion":pause, "summary_retry_through":43, "retry":null});
+	assert!(
+		raw.resumed_pending_with_recompaction(Some(Uuid::new_v4()))
+			.is_err()
+	);
+	let ordinary = raw.resumed_pending().unwrap().unwrap();
+	assert!(ordinary["recovery"]["manual_summary"].is_null());
+	assert!(ordinary["recovery"]["summary_exhaustion"].is_null());
+	let manual = raw
+		.resumed_pending_with_recompaction(Some(id))
+		.unwrap()
+		.unwrap();
+	assert_eq!(manual["recovery"]["manual_summary"], pause);
+	assert_eq!(manual["recovery"]["summary_retry_through"], 43);
+	assert_eq!(manual["data"], raw.pending["data"]);
+	let grant = decode(raw.phase, manual.clone()).unwrap().1.manual_summary;
+	let default = SummaryAllowance {
+		scope: SummaryScope::UntilAccepted,
+		limit: 8,
+	};
+	assert!(default.permits(8, grant));
+	assert!(!default.permits(9, grant));
+	assert!(
+		!SummaryAllowance {
+			scope: SummaryScope::Run,
+			limit: 8
+		}
+		.permits(8, grant)
+	);
+	raw.pending["recovery"]["summary_exhaustion"]["scope"] = json!("run");
+	assert!(raw.resumed_pending_with_recompaction(Some(id)).is_err());
+	raw.pending["recovery"]["summary_exhaustion"] = pause;
+	raw.pending["recovery"]["context_reason"] = json!("summary_unavailable");
+	assert!(raw.resumed_pending_with_recompaction(Some(id)).is_err());
+	raw.pending = manual;
+	raw.metadata.control = RunControl::Active;
+	assert!(raw.resumed_pending_with_recompaction(Some(id)).is_err());
+}

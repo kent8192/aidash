@@ -101,3 +101,82 @@ fn management_offers_no_recovery_without_a_recoverable_semantic_stop(
 			.is_none()
 	);
 }
+
+fn summary_exhaustion_fixture() -> aidash_domain::context::recovery::SummaryExhaustion {
+	serde_json::from_value(serde_json::json!({
+		"pause_id": Uuid::from_u128(99),
+		"scope": "until_accepted",
+		"used": 8,
+		"limit": 8,
+		"last_reduction_tokens": 512,
+		"needed_tokens": 2048
+	}))
+	.unwrap()
+}
+
+#[rstest]
+fn management_exposes_summary_exhaustion_only_when_paused_for_that_reason() {
+	use aidash_domain::context::recovery::Failure as ContextFailure;
+	let exhaustion = summary_exhaustion_fixture();
+	let mut run = inspection(RunPhase::Thinking, RunControl::Paused, None, false);
+	run.recovery.as_mut().unwrap().context_reason = Some(ContextFailure::SummaryAllowanceExhausted);
+	run.recovery.as_mut().unwrap().summary_exhaustion = Some(exhaustion);
+
+	let view = RunManagement::from(run.clone());
+	assert_eq!(
+		view.context_reason,
+		Some(ContextFailure::SummaryAllowanceExhausted)
+	);
+	assert_eq!(view.summary_exhaustion, Some(exhaustion));
+	let wire = serde_json::to_value(&view).unwrap();
+	assert_eq!(wire["context_reason"], "summary_allowance_exhausted");
+	assert_eq!(
+		wire["summary_exhaustion"]["pause_id"],
+		serde_json::json!(exhaustion.pause_id)
+	);
+
+	for (phase, control, reason) in [
+		(
+			RunPhase::Thinking,
+			RunControl::Active,
+			Some(ContextFailure::SummaryAllowanceExhausted),
+		),
+		(
+			RunPhase::Thinking,
+			RunControl::Cancelled,
+			Some(ContextFailure::SummaryAllowanceExhausted),
+		),
+		(
+			RunPhase::Failed,
+			RunControl::Paused,
+			Some(ContextFailure::SummaryAllowanceExhausted),
+		),
+		(
+			RunPhase::Completed,
+			RunControl::Paused,
+			Some(ContextFailure::SummaryAllowanceExhausted),
+		),
+		(
+			RunPhase::Thinking,
+			RunControl::Paused,
+			Some(ContextFailure::SummaryInvalid),
+		),
+		(RunPhase::Thinking, RunControl::Paused, None),
+	] {
+		let mut other = run.clone();
+		other.metadata.phase = phase;
+		other.metadata.control = control;
+		other.recovery.as_mut().unwrap().context_reason = reason;
+		let view = RunManagement::from(other);
+		assert_eq!(
+			view.summary_exhaustion, None,
+			"{phase:?} {control:?} {reason:?}"
+		);
+		assert!(
+			serde_json::to_value(&view)
+				.unwrap()
+				.get("summary_exhaustion")
+				.is_none()
+		);
+	}
+}

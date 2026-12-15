@@ -85,7 +85,7 @@ pub(crate) async fn requested_for_grant(
 	}
 }
 
-pub(super) async fn pending(
+pub(in super::super) async fn pending(
 	tx: &mut dyn TransactionExecutor,
 	tasks: impl Iterator<Item = Uuid>,
 ) -> Result<bool> {
@@ -146,7 +146,7 @@ pub(crate) async fn reconcile(f: &Federation) -> Result<()> {
 			tracing::warn!(%task, %error, "Task Plan Node stop remains queued");
 		}
 	}
-	Ok(())
+	super::super::migration::nodes::reconcile(f, &scope).await
 }
 
 async fn settle(

@@ -4,6 +4,7 @@ import { useI18n } from "../ui";
 import { transportGeneration } from "../transport";
 import { liftSendHold, readTopology } from "./api";
 import { ThreadEditor } from "./editor";
+import { migrationAwaitingApproval } from "./migration";
 import { TopologyFrame } from "./picture";
 import { ThreadReplay } from "./replay";
 import { TaskPlanGraph } from "./task-plan";
@@ -30,7 +31,7 @@ export function ThreadTopology(props: Props) {
   );
 }
 function LiveTopology({ id, exchange, canSave }: Props) {
-  const { t } = useI18n();
+  const { t, local } = useI18n();
   const [editing, setEditing] = useState(false);
   const live = useQuery({
     queryKey: ["thread-topology", transportGeneration(), id],
@@ -53,6 +54,10 @@ function LiveTopology({ id, exchange, canSave }: Props) {
     canSave: canSave && !hasPlan,
     unconfirmed,
   });
+  const pendingMigration = migrationAwaitingApproval(
+    live.data.migrations,
+    live.data.migration_mode,
+  );
   return (
     <>
       {unconfirmed && !plan && (
@@ -63,6 +68,32 @@ function LiveTopology({ id, exchange, canSave }: Props) {
         >
           {t("planUnconfirmedWarning")}
         </p>
+      )}
+      {pendingMigration && live.data.can_write && !editing && (
+        <div
+          role="status"
+          className="rounded border border-primary/60 bg-accent/20 p-2 text-xs"
+        >
+          <p className="font-medium">
+            {local({
+              en: "Migration awaiting human confirmation",
+              ja: "人の確認待ちの移行計画",
+            })}{" "}
+            · <code className="font-mono">{pendingMigration.id}</code>
+          </p>
+          <p>{pendingMigration.reason}</p>
+          <button
+            type="button"
+            disabled={!controls.canEditStructure}
+            className="mt-1 rounded border px-2 py-0.5 disabled:cursor-not-allowed disabled:opacity-50"
+            onClick={() => setEditing(true)}
+          >
+            {local({
+              en: "Review and confirm",
+              ja: "確認して承認する",
+            })}
+          </button>
+        </div>
       )}
       {live.data.send_holds?.map((hold) => (
         <div key={hold.id} className="rounded border p-2">

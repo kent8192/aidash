@@ -6,7 +6,10 @@ use aidash_domain::{
 	Run,
 	context::{
 		Context, HistoryEntry,
-		recovery::{Attempt, Failure, Outcome, Settlement},
+		recovery::{
+			Attempt, Outcome, Settlement, SummaryAllowance, SummaryBlock, SummaryExhaustion,
+			SummaryScope,
+		},
 	},
 };
 use reinhardt::query::{
@@ -358,6 +361,83 @@ pub(crate) async fn append(
 	Ok(())
 }
 
+/// Reconstruct the allowance under the same Run lock as the reservation.
+/// Progress may be pruned, but accepted attempt headers are durable. A
+/// model_call_id identifies a subsidiary Model Call, never an ordinary step.
+async fn summary_block(
+	tx: &mut native::Transaction,
+	run: &Run,
+	attempt: &Attempt,
+	allowance: SummaryAllowance,
+) -> Result<Option<SummaryBlock>> {
+	let mut charges = Query::select();
+	charges
+		.expr(Expr::cust("COUNT(*)"))
+		.from(Alias::new(ATTEMPTS))
+		.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+		.and_where(Expr::col("stage").eq(Expr::value(attempt.stage.label())));
+	if allowance.scope == SummaryScope::UntilAccepted {
+		let accepted: Option<chrono::DateTime<chrono::Utc>> = native::query_scalar(
+			&Query::select()
+				.column(Alias::new("finished_at"))
+				.from(Alias::new("inference_attempts"))
+				.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+				.and_where(Expr::col("model_call_id").is_null())
+				.and_where(Expr::col("outcome").eq("accepted"))
+				.and_where(Expr::col("finished_at").is_not_null())
+				.order_by(Alias::new("finished_at"), Order::Desc)
+				.limit(1)
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut **tx)
+		.await?;
+		if let Some(boundary) = accepted {
+			charges.and_where(Expr::col("created_at").gte(Expr::value(boundary)));
+		}
+		// NULL is historical uncertainty. Only a closed, explicitly false
+		// attempt proves the reservation can be released.
+		charges.and_where(
+			Expr::col("provider_dispatched")
+				.eq(true)
+				.or(Expr::col("provider_dispatched").is_null())
+				.or(Expr::col("outcome").is_null()),
+		);
+	}
+	let spent: i64 = native::query_scalar(&charges.to_string(PostgresQueryBuilder))
+		.scalar_one(&mut **tx)
+		.await?;
+	let used = u64::try_from(spent).map_err(|_| Error::Invalid("negative summary count".into()))?;
+	if allowance.permits(used, run.recovery.manual_summary) {
+		return Ok(None);
+	}
+	let saved: Option<i64> = native::query_scalar(
+		&Query::select()
+			.expr(Expr::col("before_tokens").sub(Expr::col("after_tokens")))
+			.from(Alias::new(ATTEMPTS))
+			.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+			.and_where(Expr::col("stage").eq("summary"))
+			.and_where(Expr::col("outcome").eq(outcome(Outcome::Adopted)))
+			.and_where(Expr::col("after_tokens").is_not_null())
+			.order_by(Alias::new("settled_at"), Order::Desc)
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **tx)
+	.await?;
+	Ok(Some(SummaryBlock {
+		details: SummaryExhaustion {
+			pause_id: uuid::Uuid::new_v4(),
+			scope: allowance.scope,
+			used,
+			limit: allowance.limit,
+			last_reduction_tokens: saved.and_then(|n| u64::try_from(n).ok()),
+			// The harness knows the final window, including all reservations.
+			needed_tokens: 0,
+		},
+		retry_through: None,
+	}))
+}
+
 /// Settle every unsettled attempt of `run` as abandoned.
 pub(crate) fn abandon_open(run: Uuid) -> UpdateStatement {
 	Query::update()
@@ -478,7 +558,7 @@ impl Store {
 		run: &Run,
 		worker: Uuid,
 		attempt: &Attempt,
-		call_budget: u32,
+		allowance: SummaryAllowance,
 	) -> Result<()> {
 		if attempt.run_id != run.id {
 			return Err(Error::Invalid(
@@ -490,19 +570,9 @@ impl Store {
 		native::query(&abandon_open(run.id).to_string(PostgresQueryBuilder))
 			.execute(&mut *tx)
 			.await?;
-		let spent: i64 = native::query_scalar(
-			&Query::select()
-				.expr(Expr::cust("COUNT(*)"))
-				.from(Alias::new(ATTEMPTS))
-				.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
-				.and_where(Expr::col("stage").eq(Expr::value(attempt.stage.label())))
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_one(&mut *tx)
-		.await?;
-		if spent >= i64::from(call_budget) {
+		if let Some(block) = summary_block(&mut tx, run, attempt, allowance).await? {
 			tx.commit().await?;
-			return Err(Error::Context(Failure::SummaryUnavailable));
+			return Err(Error::SummaryExhausted(block));
 		}
 		native::query(
 			&Query::insert()

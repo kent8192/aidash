@@ -61,6 +61,8 @@ const RETIRED: &[&str] = &[
 	// Reply threads and the Task to reply-thread map (#1008).
 	"channel_threads",
 	"core_task_sessions",
+	// Pending event outbox absorbed into duty_events (#1656).
+	"duty_pending_events",
 ];
 
 /// Tables renamed after their policy migration ran: Schedules became Duties
@@ -153,6 +155,10 @@ const IN_DEPLOYMENT_SCOPE: &[&str] = &[
 	// A Thread's saved Topology reference becomes its Playbook record (#1497).
 	"workspaces.0097_playbooks backward",
 	"workspaces.0097_playbooks forward",
+	// Durable event intake backfills existing rows, moves duty_pending_events, and reverses (#1656).
+	"workspaces.0139_durable_event_intake forward",
+	"workspaces.0140_durable_event_intake_checks backward",
+	"workspaces.0140_durable_event_intake_checks forward",
 ];
 
 #[rstest::rstest]

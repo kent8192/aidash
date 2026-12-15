@@ -1,5 +1,8 @@
 //! Model-visible inputs for administration tools. Parameters in braces are
 //! consumed by the path; the remaining fields are the route's JSON body.
+mod nodes;
+pub use nodes::normalize_nodes;
+
 use super::Builtin;
 use serde_json::{Value, json};
 

@@ -1161,7 +1161,16 @@ async fn deferred_run_message_catch_up_advertises_only_thread_read(
 	#[future] deferred_fixture: Deferred,
 ) {
 	let d = Box::pin(deferred_fixture).await;
-	d.script(|_, context| {
+	let current_thread =
+		d.c.f
+			.store
+			.task(&TEST_FIXTURE, d.c.task)
+			.await
+			.unwrap()
+			.thread_id;
+	// Exercise an explicit current Thread on the first chunk and the
+	// provider's blank optional selector on every continuation (#1539).
+	d.script(move |_, context| {
 		if !context["snapshot"]["turn_instructions"]
 			.to_string()
 			.contains(CATCH_UP)
@@ -1193,13 +1202,13 @@ async fn deferred_run_message_catch_up_advertises_only_thread_read(
 				None => {
 					return Reply::Call(
 						"thread_read",
-						json!({"kind":"message","id":id,"max_chars":40}),
+						json!({"kind":"message","id":id,"thread_id":current_thread,"max_chars":40}),
 					);
 				}
 				Some((_, result)) if result["next_offset"].is_u64() => {
 					return Reply::Call(
 						"thread_read",
-						json!({"kind":"message","id":id,"offset":result["next_offset"]}),
+						json!({"kind":"message","id":id,"thread_id":"","offset":result["next_offset"]}),
 					);
 				}
 				Some(_) => {}

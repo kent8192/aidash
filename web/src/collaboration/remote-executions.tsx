@@ -2,7 +2,13 @@ import { Button } from "../components/ui/button";
 import { Badge as ToneBadge } from "../components/ui/badge";
 import { Textarea } from "../components/ui/textarea";
 import { RemoteMemoryStatus, RemoteFollowUp } from "./remote-memory";
-import { useState } from "react";
+import { ContextRecoveryDiagnostics } from "./context-recovery";
+import {
+  canManuallyRecompact,
+  contextPauseReason,
+  exhaustedSummary,
+} from "./context-recovery-model";
+import { useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type {
   RemoteExecutionStatus,
@@ -39,6 +45,7 @@ export function RemoteExecutions({ task }: { task: string }) {
   const ja = locale === "ja-JP";
   const client = useQueryClient();
   const [busy, setBusy] = useState<string | null>(null);
+  const busyRef = useRef<string | null>(null);
   const [error, setError] = useState("");
   // A call declined here stops being offered at once, yet its sentence may still be unsent.
   const [held, setHeld] = useState<Record<string, DeclinableCall>>({});
@@ -54,7 +61,17 @@ export function RemoteExecutions({ task }: { task: string }) {
     retry: false,
     refetchInterval: 5000,
   });
-  async function act(id: string, action: string) {
+  async function act(
+    id: string,
+    action:
+      | "activate"
+      | "pause"
+      | "resume"
+      | "cancel"
+      | { recompact: { pause_id: string } },
+  ) {
+    if (busyRef.current === id) return;
+    busyRef.current = id;
     setBusy(id);
     setError("");
     try {
@@ -68,6 +85,7 @@ export function RemoteExecutions({ task }: { task: string }) {
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
+      busyRef.current = null;
       setBusy(null);
     }
   }
@@ -154,6 +172,14 @@ export function RemoteExecutions({ task }: { task: string }) {
           const terminal =
             execution &&
             ["COMPLETED", "FAILED", "CANCELLED"].includes(execution.phase);
+          const remoteContextReason =
+            !terminal && execution
+              ? contextPauseReason(execution, execution.control)
+              : undefined;
+          const remoteExhaustion =
+            !terminal && execution
+              ? exhaustedSummary(execution, execution.control)
+              : undefined;
           return (
             <article className="grid min-w-0 gap-3 py-3" key={grant.id}>
               <div className="grid min-w-0 gap-0.5">
@@ -241,7 +267,13 @@ export function RemoteExecutions({ task }: { task: string }) {
                     : "The destination is unavailable. Refresh to reconcile its durable state."}
                 </Hint>
               )}
-              {execution?.error && (
+              {remoteContextReason && execution && (
+                <ContextRecoveryDiagnostics
+                  state={execution}
+                  control={execution.control}
+                />
+              )}
+              {execution?.error && !remoteContextReason && (
                 <Alert>
                   {ja
                     ? "実行の確認が必要です。現在の権限と接続を確認してから再開してください。"
@@ -266,7 +298,9 @@ export function RemoteExecutions({ task }: { task: string }) {
                     <>
                       {live &&
                         execution.control === "PAUSED" &&
-                        offers(semantic, "retry_unchanged_binding") && (
+                        offers(semantic, "retry_unchanged_binding") &&
+                        execution.context_reason !==
+                          "summary_allowance_exhausted" && (
                           <Button
                             variant="outline"
                             disabled={busy === grant.id}
@@ -275,6 +309,24 @@ export function RemoteExecutions({ task }: { task: string }) {
                             {ja
                               ? "権限を再確認して再開"
                               : "Recheck authority and resume"}
+                          </Button>
+                        )}
+                      {live &&
+                        execution.control === "PAUSED" &&
+                        offers(semantic, "retry_unchanged_binding") &&
+                        canManuallyRecompact(remoteExhaustion) && (
+                          <Button
+                            variant="outline"
+                            disabled={busy === grant.id}
+                            onClick={() =>
+                              void act(grant.id, {
+                                recompact: {
+                                  pause_id: remoteExhaustion.pause_id,
+                                },
+                              })
+                            }
+                          >
+                            {t("manualRecompaction")}
                           </Button>
                         )}
                       {execution.control === "ACTIVE" && (

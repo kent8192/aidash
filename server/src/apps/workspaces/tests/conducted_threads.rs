@@ -1305,6 +1305,45 @@ async fn task_node(
 	name.parse().unwrap()
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn posting_to_an_open_failed_thread_keeps_the_message_and_the_same_failed_root(
+	#[future] endpoint: EndpointFixture,
+) {
+	let app = endpoint.await;
+	let token = node_owner(&app).await;
+	let threads = service(&app, &token).await;
+	let (thread, root) = threads
+		.open_conducted(
+			"Report",
+			"Check the report",
+			None,
+			&app.runtime.config.scratch_policy,
+		)
+		.await
+		.unwrap();
+	claim_task(&app, &root).await;
+	fail_root(&app, thread.id).await;
+	let path = format!("/api/threads/{}/channel-messages", thread.id);
+	let body = json!({"content":"The figures have been corrected.", "idempotency_key":uuid::Uuid::new_v4()});
+	let (status, first) = request(&app, &token, "POST", &path, body.clone()).await;
+	assert_eq!(status, 200, "{first}");
+	assert_eq!(first["message"]["content"], body["content"]);
+	let (status, replay) = request(&app, &token, "POST", &path, body).await;
+	assert_eq!(status, 200, "{replay}");
+	assert_eq!(first["message"]["id"], replay["message"]["id"]);
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
+	let tasks = app
+		.runtime
+		.store
+		.tasks(&scope, Some(thread.id))
+		.await
+		.unwrap();
+	assert_eq!(tasks.len(), 1);
+	assert_eq!(tasks[0].id, root.id);
+	assert_eq!(tasks[0].status, aidash_domain::TaskStatus::Failed);
+}
+
 /// #1271 decision 4: a failed conducted Thread nobody writes in for 30 days
 /// closes as abandoned, gives notice on its Card in the last 7 days, and a
 /// write restarts the 30 days.

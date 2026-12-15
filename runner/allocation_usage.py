@@ -365,6 +365,12 @@ class AllocationJournal:
                                   epoch=allocation['epoch'], pod_uid=uid, request={'usage_tenant':allocation['tenant']})
                     self.observe_allocation(record, pod)
                     allocation = json.loads(path.read_bytes())
+                    # The provider has accepted deletion. Keep watching for stop
+                    # evidence without repeating DELETE under the journal lock.
+                    if (pod['metadata'].get('deletionTimestamp') and allocation.get('stop_requested')
+                            and allocation.get('cleanup_ready') and not allocation.get('receipt')):
+                        self.allocation_diagnostic(allocation)
+                        continue
                     monitor = allocation.get('monitor')
                     # A current non-idle harvest also hands off stop intent, including
                     # replay after the terminal save but before the first DELETE.

@@ -227,6 +227,14 @@ impl FileScopePort for Scope<'_> {
 		let store = self.store.ok_or_else(missing)?;
 		context_for_tool(store, self.access, run, false, scratch_access_denied).await
 	}
+	async fn storage_write_hold(
+		&mut self,
+		run: &RunMetadata,
+	) -> Result<Option<aidash_application::CapacityPending>> {
+		let store = self.store.ok_or_else(missing)?;
+		let tenant = self.access.identity.tenant.clone();
+		super::operations::pods::run_storage_write_hold(store, &tenant, run).await
+	}
 	async fn authorize(&mut self, area: &Area, action: &str) -> Result<()> {
 		aidash_application::capabilities::sessions::authorize(
 			&mut crate::bootstrap::session_scope(None, self.access),

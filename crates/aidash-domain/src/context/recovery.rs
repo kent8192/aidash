@@ -30,6 +30,8 @@ pub enum Failure {
 	DeciderUnavailable,
 	#[error("The context Summary Stage is unavailable or not approved for this Run")]
 	SummaryUnavailable,
+	#[error("The Summary Allowance is exhausted")]
+	SummaryAllowanceExhausted,
 	#[error("The context summary was invalid or did not reduce the context")]
 	SummaryInvalid,
 	#[error("The provider still reported a context overflow after bounded recovery")]
@@ -53,12 +55,56 @@ impl Failure {
 			Self::DeciderCallsExhausted => "decider_calls_exhausted",
 			Self::DeciderUnavailable => "decider_unavailable",
 			Self::SummaryUnavailable => "summary_unavailable",
+			Self::SummaryAllowanceExhausted => "summary_allowance_exhausted",
 			Self::SummaryInvalid => "summary_invalid",
 			Self::OverflowRetriesExhausted => "overflow_retries_exhausted",
 			Self::OutputTruncated => "output_truncated",
 			Self::Refused => "refused",
 		}
 	}
+}
+
+/// Only a confirmed default renews on accepted ordinary inference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SummaryScope {
+	UntilAccepted,
+	Run,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SummaryAllowance {
+	pub scope: SummaryScope,
+	pub limit: u32,
+}
+
+/// A snapshot of a single pause. A manual grant admits only the next dispatch
+/// at precisely this consumption count, even across worker replacement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SummaryExhaustion {
+	pub pause_id: uuid::Uuid,
+	pub scope: SummaryScope,
+	pub used: u64,
+	pub limit: u32,
+	pub last_reduction_tokens: Option<u64>,
+	pub needed_tokens: u64,
+}
+
+impl SummaryAllowance {
+	pub fn permits(self, used: u64, grant: Option<SummaryExhaustion>) -> bool {
+		used < u64::from(self.limit)
+			|| (self.scope == SummaryScope::UntilAccepted
+				&& grant.is_some_and(|g| {
+					g.scope == self.scope && g.limit == self.limit && g.used == used
+				}))
+	}
+}
+
+/// Internal recovery data. Only the content-free diagnostics cross the control API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SummaryBlock {
+	pub details: SummaryExhaustion,
+	pub retry_through: Option<u64>,
 }
 
 /// Per-Run state that bounds Context Overflow recovery. The effective window

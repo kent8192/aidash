@@ -176,7 +176,7 @@ pub(crate) mod sessions;
 pub(crate) mod files;
 
 pub(crate) mod capacity_limits;
-mod goal_evidence;
+pub(crate) mod goal_evidence;
 
 pub(crate) mod configuration;
 

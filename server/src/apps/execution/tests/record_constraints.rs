@@ -330,6 +330,86 @@ async fn reversing_model_config_keys_refuses_stored_wire_api_as_the_owner(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn registry_admits_model_compaction_threshold(
+	#[future(awt)]
+	#[from(common::runtime)]
+	fixture: common::RuntimeFixture,
+) {
+	let (f, _url, _schema) = fixture.parts();
+	let pool = f.store.pool.fixture_driver();
+	let mut good = serde_json::to_value(model()).unwrap();
+	good["config"]["context_window"] = json!(272_000);
+
+	for (index, value) in [Value::Null, json!("maximum"), json!(1), json!(272_000)]
+		.into_iter()
+		.enumerate()
+	{
+		let mut entry = good.clone();
+		entry["version"] = json!(format!("2.1.{index}"));
+		entry["config"]["compaction_threshold"] = value.clone();
+		insert_entry(pool, &entry).await.unwrap_or_else(|error| {
+			panic!("compaction_threshold = {value} must be admitted: {error}")
+		});
+	}
+
+	for (index, value) in [
+		json!(0),
+		json!(-1),
+		json!(272_000.5),
+		json!("automatic"),
+		json!("272000"),
+		json!(true),
+		json!(272_001),
+	]
+	.into_iter()
+	.enumerate()
+	{
+		let mut entry = good.clone();
+		entry["version"] = json!(format!("2.2.{index}"));
+		entry["config"]["compaction_threshold"] = value;
+		check_rejected(
+			insert_entry(pool, &entry).await,
+			"registry_model_compaction_threshold",
+		);
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn reversing_model_compaction_threshold_refuses_stored_rows_as_the_owner(
+	#[future(awt)]
+	#[from(common::runtime)]
+	fixture: common::RuntimeFixture,
+) {
+	let (f, _url, _schema) = fixture.parts();
+	let pool = f.store.pool.fixture_driver();
+	let mut entry = serde_json::to_value(model()).unwrap();
+	entry["config"]["compaction_threshold"] = json!("maximum");
+	insert_entry(pool, &entry).await.unwrap();
+	let owner = sqlx::PgPool::connect(fixture.owner_url()).await.unwrap();
+	let mut tx = owner.begin().await.unwrap();
+
+	let error = sqlx::raw_sql(include_str!(
+		"../../../../migrations/registry/sql/backward/0109_model_compaction_threshold.sql"
+	))
+	.execute(&mut *tx)
+	.await
+	.unwrap_err();
+	tx.rollback().await.unwrap();
+	owner.close().await;
+
+	let error = error.as_database_error().expect("a database error");
+	assert_eq!(error.code().as_deref(), Some("55000"), "{error}");
+	assert!(
+		error.message().starts_with(
+			"registry 0109_model_compaction_threshold cannot be reversed: 1 Definitions"
+		),
+		"{error}"
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn registry_constraints_reject_invalid_models_without_application_validation(
 	#[future(awt)]
 	#[from(common::runtime)]
@@ -1325,6 +1405,9 @@ async fn requirements_constraints_and_strict_run_codec_reject_wrong_shapes(
 		json!({"extract_external_agent_findings":{"run_id":citation}}),
 		json!({"extract_external_agent_findings":{"run_id":citation,"exchange_id":7}}),
 		json!({"extract_external_agent_findings":{"run_id":citation,"exchange_id":citation,"extra":true}}),
+		// Task directives (#1321) are objects, never strings.
+		json!({"corrects_deliverable":"text"}),
+		json!({"extract_external_agent_findings":["run"]}),
 	] {
 		check_rejected(
 			update(
@@ -1347,6 +1430,20 @@ async fn requirements_constraints_and_strict_run_codec_reject_wrong_shapes(
 	)
 	.await
 	.unwrap();
+	// Correction Requests and findings extractions store their directive object.
+	for directive in [
+		json!({"corrects_deliverable":{"drive_versions":[]}}),
+		json!({"extract_external_agent_findings":{"run_id":uuid::Uuid::nil(),"exchange_id":uuid::Uuid::nil()}}),
+	] {
+		update(
+			f.store.pool.fixture_driver(),
+			"tasks",
+			"requirements",
+			Expr::value(directive),
+		)
+		.await
+		.unwrap();
+	}
 	let run = common::remote_run(&f.store, &task, "aidash://remote", "executor", "1.0.0").await;
 	// Storage accepts damaged machine payloads so metadata controls and the
 	// fenced failure path remain available. The codec is the shape authority.

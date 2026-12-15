@@ -1401,8 +1401,10 @@ async fn modern_inputs_release_the_lease_resume_serially_and_charge_each_samplin
 	assert_eq!(world.mcp.sessions_issued(), 0);
 
 	// A real Native worker stores the current structured contract in the
-	// database for the Run step and both of its samples.
-	let versions: Vec<(i32, i32)> = sqlx::query_as(
+	// database for the Run step and both of its samples. The step records the
+	// Native revision pinned at admission (4); a sample renders no Native
+	// history, so it keeps the original Native number (3, #1627).
+	let mut versions: Vec<(i32, i32)> = sqlx::query_as(
 		&Query::select()
 			.columns(["projection_version", "harness_contract"])
 			.from("inference_usage")
@@ -1412,7 +1414,8 @@ async fn modern_inputs_release_the_lease_resume_serially_and_charge_each_samplin
 	.fetch_all(world.f.store.pool.fixture_driver())
 	.await
 	.unwrap();
-	assert_eq!(versions, [(3, 5); 3]);
+	versions.sort_unstable();
+	assert_eq!(versions, [(3, 5), (3, 5), (4, 5)]);
 
 	let provenance: Vec<(uuid::Uuid, Option<uuid::Uuid>, Option<uuid::Uuid>, String)> =
 		sqlx::query_as(

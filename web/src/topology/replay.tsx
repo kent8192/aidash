@@ -6,6 +6,8 @@ import { readReplay } from "./api";
 import { TopologyFrame } from "./picture";
 import { TaskPlanGraph } from "./task-plan";
 import type { Topology } from "./document";
+import { migrationDiff, participantChanges } from "./migration";
+import { MigrationCard, useMigrationLabels } from "./migration-panel";
 function changedElements(before?: Topology, after?: Topology) {
   function elements(doc?: Topology) {
     return new Map<string, unknown>([
@@ -50,6 +52,7 @@ export function ThreadReplay({
   exchange: () => void;
 }) {
   const { t, locale } = useI18n();
+  const { local, modeLabel } = useMigrationLabels();
   const replayIds = useRef<{ key: string; ids: Set<string> } | null>(null);
   const generation = transportGeneration();
   const history = useQuery({
@@ -104,14 +107,25 @@ export function ThreadReplay({
   if (history.isError) return <p role="alert">{history.error.message}</p>;
   if (!data) return <p role="status">{t("loading")}</p>;
   const mark = events[i],
+    prevSnap = events[i - 1]?.snapshot ?? data.initial,
     snap = mark?.snapshot ?? data.initial;
   const changes =
-    mark?.kind === "topology_update"
-      ? changedElements(
-          (events[i - 1]?.snapshot ?? data.initial).topology?.document,
-          snap.topology?.document,
-        )
+    mark?.kind === "topology_update" ||
+    mark?.kind === "topology_migration" ||
+    prevSnap.topology?.revision !== snap.topology?.revision
+      ? changedElements(prevSnap.topology?.document, snap.topology?.document)
       : undefined;
+  const memberComparison = changes
+    ? participantChanges(prevSnap.topology?.document, snap.topology?.document)
+    : undefined;
+  const migDiff = mark ? migrationDiff(prevSnap, snap, mark) : undefined;
+  const markKindLabel = (kind: string) => {
+    const translated = t(kind);
+    if (translated !== kind) return translated;
+    if (kind === "topology_migration")
+      return local({ en: "Topology migration", ja: "トポロジー移行" });
+    return kind;
+  };
   function laneHistory(id: string) {
     const span = Math.max(1, end - start);
     const position = (at: number) => (100 * (at - start)) / span + "%";
@@ -201,13 +215,14 @@ export function ThreadReplay({
               className="rounded border px-1"
               onClick={() => step(n)}
             >
-              {t(m.kind)} · {new Date(m.at).toLocaleTimeString(locale)}
+              {markKindLabel(m.kind)} ·{" "}
+              {new Date(m.at).toLocaleTimeString(locale)}
             </button>
           </li>
         ))}
       </ol>
       {mark && (
-        <div role="status">
+        <div role="status" className="space-y-1.5">
           <strong>
             {mark.kind === "task_plan_revision" && snap.task_plan
               ? t("task_plan_revision") + " " + snap.task_plan.plan.revision
@@ -217,6 +232,37 @@ export function ThreadReplay({
             <p className="text-destructive" key={id}>
               {t("topRemoved")} · {id.slice(id.indexOf("/") + 1)}
             </p>
+          ))}
+          {memberComparison && memberComparison.added.length > 0 && (
+            <p className="text-xs">
+              {t("topAdded")} · {memberComparison.added.join(", ")}
+            </p>
+          )}
+          {memberComparison &&
+            memberComparison.continued.length > 0 &&
+            (memberComparison.added.length > 0 ||
+              memberComparison.removed.length > 0) && (
+              <p className="text-xs text-muted-foreground">
+                {local({ en: "Continued", ja: "継続" })} ·{" "}
+                {memberComparison.continued.join(", ")}
+              </p>
+            )}
+          {migDiff?.modeChanged && (
+            <p className="text-xs">
+              {local({ en: "Migration mode", ja: "移行モード" })}:{" "}
+              {migDiff.modeChanged.from
+                ? modeLabel(migDiff.modeChanged.from)
+                : "—"}{" "}
+              →{" "}
+              {migDiff.modeChanged.to ? modeLabel(migDiff.modeChanged.to) : "—"}
+            </p>
+          )}
+          {migDiff?.migrations.map(({ record, prevStatus }) => (
+            <MigrationCard
+              key={record.id}
+              record={record}
+              prevStatus={prevStatus}
+            />
           ))}
           {mark.request && <p>{mark.request}</p>}
           {mark.reasons?.map((why, n) => (

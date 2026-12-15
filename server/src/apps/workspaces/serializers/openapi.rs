@@ -87,20 +87,23 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 	{
 		use super::duties::{DeletedView, DutyEventReceipt};
 		use crate::apps::workspaces::services::duty_events::TriggerView;
-		use aidash_domain::duties::events::{DutyEvent, TriggerKind};
+		use aidash_domain::duties::events::{CreateTrigger, DutyEvent};
 		use views::duty_events as view;
 		let json = "application/json";
 		contracts.path(document, view::list, &["Uuid"])?;
 		contracts.response::<_, Vec<TriggerView>>(document, view::list, 200, json)?;
 		contracts.path(document, view::create, &["Uuid"])?;
-		contracts.request::<_, TriggerKind>(document, view::create)?;
+		contracts.request::<_, CreateTrigger>(document, view::create)?;
 		contracts.response::<_, TriggerView>(document, view::create, 200, json)?;
 		contracts.path(document, view::replace_secret, &["Uuid", "Uuid"])?;
 		contracts.response::<_, TriggerView>(document, view::replace_secret, 200, json)?;
 		contracts.path(document, view::remove, &["Uuid", "Uuid"])?;
 		contracts.response::<_, DeletedView>(document, view::remove, 200, json)?;
 		contracts.path(document, view::events, &["Uuid"])?;
+		contracts.query::<_, super::duties::DutyEventsQuery>(document, view::events)?;
 		contracts.response::<_, Vec<DutyEvent>>(document, view::events, 200, json)?;
+		contracts.path(document, view::redeliver, &["Uuid", "Uuid"])?;
+		contracts.response::<_, DutyEvent>(document, view::redeliver, 200, json)?;
 		contracts.path(document, view::webhook, &["Uuid"])?;
 		contracts.response::<_, DutyEventReceipt>(document, view::webhook, 200, json)?;
 		// Another Node's event for a `node_event` trigger (#1013).

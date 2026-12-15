@@ -1,4 +1,5 @@
 //! Persistent Marketplace identities and immutable document revisions.
+use reinhardt::db::associations::ForeignKeyField;
 use reinhardt::{db::orm::Json, model};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -74,8 +75,14 @@ pub struct InstalledRevision {
 	pub entry_version: String,
 	#[field]
 	pub revision: i64,
-	#[field(field_type = "text")]
-	pub installation: String,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_column = "installation",
+		db_constraint = "marketplace_revisions_installation_fkey",
+		db_index = false
+	)]
+	pub installation: ForeignKeyField<InstalledPackage>,
 }
 
 #[model(app_label = "marketplace", table_name = "marketplace_requests")]
@@ -100,6 +107,6 @@ pub struct Provenance {
 
 impl InstalledRevision {
 	pub fn installed_id(&self) -> String {
-		self.installation.clone()
+		self.installation_id.clone()
 	}
 }

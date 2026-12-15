@@ -44,3 +44,5 @@ The provider puts its tool definitions before any `input`, so the salt cannot co
 The OpenRouter Responses route (`wire_api = responses`) also sends the Tenant Cache Salt and the instructions together in the first `input` item, a `developer` message, and sends top-level `instructions` empty. When the request has a salt, it is the first line of that message. This puts the salt before the conversation history in the request sent to OpenRouter. OpenRouter's forwarding and the upstream cache behavior remain to be verified with a live probe.
 
 The OpenRouter Chat route continues to send the salt as the first line of its `system` message.
+
+Amended by ADR 0188 (2026-12-11, #1487): on in-history routes a Load or Unload no longer ends the Stable Prefix; its change is an Exposure Entry in the conversation, and `cache_identity` digests the Request Head, which changes only at a head rewrite, a fallback or a route switch.

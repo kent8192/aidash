@@ -1,6 +1,88 @@
 //! Durable read-loop tracking for Journal Query and its fallback.
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+/// Marker content is tool data. It never suggests invoking the original tool.
+pub const MARKER_READ: &str =
+	"Use Journal Query or its search and range-read fallback to read this result.";
+pub const MARKER_CONTRACT: &str = "aidash.context.offloaded-result/1";
+pub const RANGE_MARKER_CONTRACT: &str = "aidash.context.offloaded-range/1";
+pub const MAX_MARKER_HEAD_CHARS: usize = 300;
+pub const SHORT_MARKER_HEAD_CHARS: usize = 64;
+
+/// Offloaded-result marker carrying up to [`MAX_MARKER_HEAD_CHARS`] preview chars.
+pub fn marker(seq: u64, original: &Value) -> Value {
+	marker_with_head(seq, original, MAX_MARKER_HEAD_CHARS)
+}
+
+/// Offloaded-result marker carrying at most `max_chars` preview characters.
+pub fn marker_with_head(seq: u64, original: &Value, max_chars: usize) -> Value {
+	let text = original
+		.as_str()
+		.map(str::to_owned)
+		.unwrap_or_else(|| original.to_string());
+	let head: String = text.chars().take(max_chars).collect();
+	json!({
+		"contract": MARKER_CONTRACT,
+		"journal": {"from_seq": seq, "through_seq": seq},
+		"read": MARKER_READ,
+		"head": head
+	})
+}
+
+/// Offloaded-result marker with its preview omitted.
+pub fn headless_marker(seq: u64) -> Value {
+	json!({
+		"contract": MARKER_CONTRACT,
+		"journal": {"from_seq": seq, "through_seq": seq},
+		"read": MARKER_READ
+	})
+}
+
+/// Offloaded-result marker whose projection rendering groups with adjacent
+/// grouped step states and evidence into one Context Journal range.
+pub fn grouped_marker(seq: u64) -> Value {
+	json!({
+		"contract": MARKER_CONTRACT,
+		"journal": {"from_seq": seq, "through_seq": seq},
+		"read": MARKER_READ,
+		"grouped": true
+	})
+}
+
+/// Whether `value` is a valid offloaded-result marker (with preview, headless, or grouped).
+pub fn is_marker(value: &Value) -> bool {
+	let Some(fields) = value.as_object() else {
+		return false;
+	};
+	let Some(range) = fields.get("journal").and_then(Value::as_object) else {
+		return false;
+	};
+	let valid_extra = match fields.len() {
+		3 => true,
+		4 => {
+			fields
+				.get("head")
+				.and_then(Value::as_str)
+				.is_some_and(|head| head.chars().count() <= MAX_MARKER_HEAD_CHARS)
+				|| fields.get("grouped") == Some(&Value::Bool(true))
+		}
+		_ => false,
+	};
+	valid_extra
+		&& range.len() == 2
+		&& value["contract"] == MARKER_CONTRACT
+		&& value["read"] == MARKER_READ
+		&& value["journal"]["from_seq"]
+			.as_u64()
+			.is_some_and(|seq| seq > 0 && value["journal"]["through_seq"].as_u64() == Some(seq))
+}
+
+/// Whether `value` is a marker marked for grouped range rendering.
+pub fn is_grouped_marker(value: &Value) -> bool {
+	is_marker(value) && value.get("grouped") == Some(&Value::Bool(true))
+}
 
 /// A Journal range and the most recent projection entry that read it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

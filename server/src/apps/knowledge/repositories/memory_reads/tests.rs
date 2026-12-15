@@ -463,6 +463,7 @@ enum FactSource {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Hidden {
 	Nothing,
+	SenderThread,
 	Thread,
 	RedactedThread,
 	Input,
@@ -527,6 +528,7 @@ async fn human_answer(database: &DatabaseFixture, thread: Uuid, run_id: Uuid) ->
 /// recall, so the same fact is refused to `recall` and passes the walk.
 #[rstest]
 #[case::same_thread(true, FactSource::Journal, Hidden::Nothing)]
+#[case::hidden_sender_thread(true, FactSource::Journal, Hidden::SenderThread)]
 #[case::readable_other_thread(false, FactSource::Journal, Hidden::Nothing)]
 #[case::unreadable_other_thread(false, FactSource::Journal, Hidden::Thread)]
 #[case::redacted_other_thread(false, FactSource::Journal, Hidden::RedactedThread)]
@@ -675,6 +677,7 @@ async fn a_consumer_judges_a_recalled_fact_by_its_sources(
 	let redact_thread = hidden == Hidden::RedactedThread;
 	let denial = match hidden {
 		Hidden::Nothing => None,
+		Hidden::SenderThread => Some(("thread.read", "thread", thread)),
 		Hidden::Thread | Hidden::RedactedThread => Some(("thread.read", "thread", other)),
 		Hidden::Input => Some(("message.read", "message", journal_input.id)),
 		Hidden::Completion => {
@@ -734,7 +737,15 @@ async fn a_consumer_judges_a_recalled_fact_by_its_sources(
 		&task,
 	)
 	.await;
-	if hidden != Hidden::Nothing {
+	if hidden == Hidden::SenderThread {
+		let Err(Error::Refused(message)) = result else {
+			panic!("expected sender Thread refusal, got {result:?}");
+		};
+		assert_eq!(
+			message,
+			"Cannot hand work to b@1.0.0: the recipient cannot read the sender's Thread."
+		);
+	} else if hidden != Hidden::Nothing {
 		let source = if redact_thread {
 			"another Thread".to_owned()
 		} else {

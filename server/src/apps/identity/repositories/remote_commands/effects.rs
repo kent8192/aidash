@@ -292,6 +292,15 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 					through,
 					reason,
 				} => {
+					let card = if next.is_terminal() {
+						crate::authorization::execution::conductor::settlement::lock_card(
+							&mut **self.access.tx,
+							task.id,
+						)
+						.await?
+					} else {
+						None
+					};
 					if matches!(
 						next,
 						aidash_domain::TaskStatus::Cancelled | aidash_domain::TaskStatus::Failed
@@ -299,7 +308,7 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 						let grant = self.access.read_grant.ok_or(crate::Error::Forbidden)?;
 						self.close_run_questions(task.id, grant, admission).await?;
 					}
-					let value = if let Some(seq) = through {
+					let mut value = if let Some(seq) = through {
 						store
 							.transition_remote_terminal_in(
 								&mut self.access.tx,
@@ -317,14 +326,13 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 							.await?
 					};
 					if next.is_terminal() {
-						let reason = format!("Node work ended with status {next:?}.");
-						crate::authorization::execution::conductor::teams::returned(
-							self.access,
-							self.runtime,
-							task,
-							owner,
-							&reason,
+						crate::authorization::execution::conductor::settlement::failed(
+							store,
+							self.access.tx.native_mut(),
+							card,
+							&mut value,
 							None,
+							reason,
 						)
 						.await?;
 					}
@@ -394,15 +402,17 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 						self.record_output(grant, task.thread_id, "attachment", *attachment)
 							.await?;
 					}
-					crate::authorization::execution::conductor::teams::returned(
-						self.access,
-						self.runtime,
-						task,
-						owner,
-						&message.text,
-						Some(message.message_id),
-					)
-					.await?;
+					if !message.failed() {
+						crate::authorization::execution::conductor::teams::returned(
+							self.access,
+							self.runtime,
+							task,
+							owner,
+							&message.text,
+							Some(message.message_id),
+						)
+						.await?;
+					}
 					(json!(message), Some(message.message_id))
 				}
 				Effect::CreateTask { task: new } => {
@@ -678,71 +688,9 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 		digest: &str,
 		result: &Value,
 	) -> Result<()> {
-		let result: NativeResult<()> = async {
-			let current: i64 = {
-				let query_bind_1 = task;
-				crate::database::native::query_scalar(
-					&Query::select()
-						.column(Alias::new("revision"))
-						.from(Alias::new("tasks"))
-						.and_where(SimpleExpr::CustomWithExpr(
-							"(id=?)".to_owned(),
-							vec![Expr::value(query_bind_1.to_owned()).into()],
-						))
-						.to_string(PostgresQueryBuilder),
-				)
-				.scalar_one(&mut **self.access.tx)
-				.await?
-			};
-			{
-				let query_bind_1 = grant;
-				let query_bind_2 = current;
-				crate::database::native::query(
-					&Query::update()
-						.table(Alias::new("authorization_remote_execution"))
-						.value_expr(
-							Alias::new("task_revision"),
-							SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_2.to_owned()).into()],
-							),
-						)
-						.and_where(SimpleExpr::CustomWithExpr(
-							"(grant_id=?)".to_owned(),
-							vec![Expr::value(query_bind_1.to_owned()).into()],
-						))
-						.to_string(PostgresQueryBuilder),
-				)
-				.execute(&mut **self.access.tx)
-				.await?
-			};
-			crate::database::native::query(
-				&Query::insert()
-					.into_table(Alias::new("authorization_remote_commands"))
-					.columns(
-						["grant_id", "request_key", "digest", "result", "tenant"].map(Alias::new),
-					)
-					.from_subquery(
-						Query::select()
-							.expr(Expr::cust("$1"))
-							.expr(Expr::cust("$2"))
-							.expr(Expr::cust("$3"))
-							.expr(Expr::cust("$4"))
-							.expr(crate::database::scope::tenant())
-							.to_owned(),
-					)
-					.to_string(PostgresQueryBuilder),
-			)
-			.bind(grant)
-			.bind(key)
-			.bind(digest)
-			.bind(result)
-			.execute(&mut **self.access.tx)
-			.await?;
-			Ok(())
-		}
-		.await;
-		result.map_err(Into::into)
+		super::persist_replay(self.access, grant, task, key, digest, result)
+			.await
+			.map_err(Into::into)
 	}
 	async fn live(&mut self, grant: Uuid) -> Result<bool> {
 		crate::authorization::remote::live(self.access, grant)

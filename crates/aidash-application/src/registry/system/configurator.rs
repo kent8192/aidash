@@ -32,9 +32,14 @@ pub fn definitions(node: &str) -> crate::Result<[Entry; 2]> {
 	let mut bindings = vec![
 		json!({"kind":"skill","target":{"registry_deployment":node,"id":GUIDE,"version":VERSION}}),
 	];
-	for &operation in ["node_create", "setting_request"]
-		.iter()
-		.chain(aidash_domain::tool::configurator::TOOLS)
+	for &operation in [
+		"node_create",
+		"setting_request",
+		"event_emit",
+		"event_cancel",
+	]
+	.iter()
+	.chain(aidash_domain::tool::configurator::TOOLS)
 	{
 		bindings.push(
 			json!({"kind":"tool","target":QualifiedRef::builtin(node,operation),"alias":operation}),
@@ -101,6 +106,7 @@ mod tests {
 		for tool in aidash_domain::browser::FORWARDED_TOOLS
 			.iter()
 			.chain([&aidash_domain::browser::HANDOVER_TOOL])
+			.chain(["event_emit", "event_cancel"].iter())
 		{
 			assert!(
 				bindings
@@ -115,6 +121,7 @@ mod tests {
 			assert!(text.contains("browser_handover") && text.contains("tenant_secret_set"));
 			assert!(text.contains("setting_request"));
 		}
+		assert!(guidance.contains("event_emit") && guidance.contains("event_cancel"));
 		// The fallback is last: the guide asks for a key only after the browser failed.
 		assert!(guidance.contains("Only if creating or saving the key fails"));
 	}

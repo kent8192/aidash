@@ -1177,24 +1177,55 @@ class ScratchCapacityTest(unittest.TestCase):
         self.assertIn('exceeded quota', caught.exception.message)
         self.assertIn(str(4 << 40), caught.exception.message)
 
-    def test_a_pod_waiting_on_an_unprovisionable_volume_says_why(self):
+    def test_only_a_pending_claim_with_its_own_failure_explains_a_startup_error(self):
         import json
         from types import SimpleNamespace
         from execution_pod import ExecutionPodError
 
-        def kube(args, data=None, **_kwargs):
-            if args[:2] == ['get', 'events']:
-                event = {'reason': 'ProvisioningFailed', 'message': 'insufficient capacity in zone a'}
-                return SimpleNamespace(stdout=json.dumps({'items': [event]}).encode(), returncode=0)
-            if args[0] == 'get':
-                return SimpleNamespace(stdout=b'', returncode=0)
-            if args[0] == 'wait':
-                raise RuntimeError('timed out waiting for the condition')
-            return SimpleNamespace(stdout=b'{}', returncode=0)
-        with self.assertRaises(ExecutionPodError) as caught:
-            self._controller(kube).ensure(self.SETTINGS)
-        self.assertEqual(caught.exception.code, 'volume_unprovisionable')
-        self.assertIn('insufficient capacity', caught.exception.message)
+        def diagnose(phase, event_uid):
+            def kube(args, data=None, **_kwargs):
+                if args[:2] == ['get', 'events']:
+                    event = {'reason': 'ProvisioningFailed', 'involvedObject': {'uid': event_uid},
+                             'message': 'insufficient capacity in zone a'}
+                    return SimpleNamespace(stdout=json.dumps({'items': [event]}).encode(), returncode=0)
+                if args[:2] == ['get', 'pvc'] and phase and args[2] == controller.config['claim_name']:
+                    claim = {'metadata': {'uid': 'current'}, 'status': {'phase': phase},
+                             'spec': {'resources': {'requests': {'storage': str(self.SETTINGS['capacity_bytes'])}}}}
+                    if phase == 'Bound':
+                        claim['spec']['volumeName'] = 'pv-current'
+                    return SimpleNamespace(stdout=json.dumps(claim).encode(), returncode=0)
+                if args[0] == 'get':
+                    return SimpleNamespace(stdout=b'', returncode=0)
+                return SimpleNamespace(stdout=b'{}', returncode=0)
+
+            def kube_json(args):
+                if args[:2] == ['get', 'pods']:
+                    return {'items': []}
+                if args[:2] == ['get', 'pod']:
+                    return {'status': {'phase': 'Failed'}}
+                raise AssertionError(args)
+
+            controller = self._controller(kube)
+            controller.backend.kube_json = kube_json
+            with self.assertRaises(ExecutionPodError) as caught:
+                controller.ensure(self.SETTINGS)
+            return caught.exception
+
+        for phase, event_uid, expected in (
+            ('Pending', 'current', 'volume_unprovisionable'),
+            ('Bound', 'current', 'startup_failed'),
+            ('Pending', 'previous', 'startup_failed'),
+            ('Pending', None, 'startup_failed'),
+            (None, 'current', 'startup_failed'),
+        ):
+            with self.subTest(phase=phase, event_uid=event_uid):
+                error = diagnose(phase, event_uid)
+                self.assertEqual(error.code, expected)
+                if expected == 'volume_unprovisionable':
+                    self.assertIn('insufficient capacity', error.message)
+                else:
+                    self.assertNotIn('insufficient capacity', error.message)
+                    self.assertIn('Task Pod ended before cache preparation', error.message)
 
 
 class ExecutionRequestTest(unittest.TestCase):
@@ -5185,6 +5216,59 @@ class PurgeSafetyTest(unittest.TestCase):
             self.assertEqual(error.exception.code, 'purge_unsupported')
             self.assertFalse(any(call[0] == 'delete' for call in backend.calls))
 
+    def test_task_layer_release_retries_while_claim_or_original_volume_is_live(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from execution_pod import ExecutionPodController, ExecutionPodError
+
+        from control import Handler
+
+        def release(controller):
+            return Handler.dispatch_pod(controller, '/v2/pods/delete', {'scratch_space_id': 'scratch'})
+
+        claim = 'task-layer-test'
+        resources = {
+            ('pvc', claim): {'metadata': {'uid': 'claim-uid'}, 'spec': {'volumeName': 'volume-1'}},
+            ('pv', 'volume-1'): {
+                'metadata': {'uid': 'pv-uid', 'finalizers': ['kubernetes.io/pv-controller']},
+                'spec': {'persistentVolumeReclaimPolicy': 'Delete', 'claimRef': {'uid': 'claim-uid'}},
+            },
+        }
+
+        def kube(args, **kwargs):
+            if args[0] == 'get':
+                item = resources.get(tuple(args[1:3]))
+                return SimpleNamespace(stdout=json.dumps(item).encode() if item else b'')
+            if args[:3] == ['delete', 'pvc', claim] and ('pvc', claim) in resources:
+                # A checkpoint reader holds the mount past the kubectl timeout.
+                if '--wait=false' not in args:
+                    raise TimeoutError('claim deletion blocked by a reader')
+                resources['pvc', claim]['metadata']['deletionTimestamp'] = '2026-12-12T07:46:33Z'
+            return SimpleNamespace(stdout=b'')
+
+        with tempfile.TemporaryDirectory() as directory:
+            backend = SimpleNamespace(root=Path(directory), kube=kube)
+            config = {'claim_name': claim}
+            controller = ExecutionPodController(backend, config, admitted=True)
+            controller.touch_space('scratch')
+            with self.assertRaises(ExecutionPodError) as pending:
+                release(controller)
+            self.assertEqual(pending.exception.code, 'purge_unconfirmed')
+            self.assertIn('deletionTimestamp', resources['pvc', claim]['metadata'])
+
+            # Retry from disk after the reader exits. The original PV still exists.
+            del resources['pvc', claim]
+            controller = ExecutionPodController(backend, config, admitted=True)
+            with patch('time.sleep', side_effect=AssertionError('blocked waiting for volume deletion')):
+                with self.assertRaises(ExecutionPodError) as pending:
+                    release(controller)
+            self.assertEqual(pending.exception.code, 'purge_unconfirmed')
+            del resources['pv', 'volume-1']
+            self.assertEqual(release(controller), {'deleted': True})
+
     def test_purge_waits_for_delete_policy_volume_to_disappear(self):
         import json
         import tempfile
@@ -5210,14 +5294,17 @@ class PurgeSafetyTest(unittest.TestCase):
                 if args[:2] == ['delete', 'pvc']:
                     self.deleted = True
                 return SimpleNamespace(stdout=b'')
-        with tempfile.TemporaryDirectory() as directory:
-            backend = Backend(directory)
-            controller = ExecutionPodController(backend, {}, admitted=True)
-            controller.touch_space('scratch')
-            from unittest.mock import patch
-            with patch('time.sleep'):
-                self.assertEqual(controller.delete('scratch'), {'deleted': True})
-            self.assertEqual(backend.pv_after_delete, 2)
+        # Admission deletes its own temporary Task Layer directly. It must
+        # finish cleanup before it can admit any work.
+        for config in ({}, {'claim_name': 'task-layer-probe'}):
+            with tempfile.TemporaryDirectory() as directory:
+                backend = Backend(directory)
+                controller = ExecutionPodController(backend, config, admitted=True)
+                controller.touch_space('scratch')
+                from unittest.mock import patch
+                with patch('time.sleep'):
+                    self.assertEqual(controller.delete('scratch'), {'deleted': True})
+                self.assertEqual(backend.pv_after_delete, 2)
 
 
 class DockerAdmissionTest(unittest.TestCase):
@@ -5435,6 +5522,47 @@ class ReviewRegressionTest(unittest.TestCase):
             status['containerStatuses'][0]['lastState'] = {'terminated': {'exitCode': 1}}
             with self.assertRaisesRegex(ExecutionPodError, 'No node guard binding'):
                 controller._terminate_recorded_pod('space')
+
+    def test_stop_rechecks_a_failed_first_init_after_the_guard_deadline(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import Mock, patch
+        from control import scratch_resource_name
+        from execution_pod import ExecutionPodController, ExecutionPodError, STOP_RETRY_SECONDS
+
+        with tempfile.TemporaryDirectory() as directory:
+            backend = Mock(root=Path(directory))
+            controller = ExecutionPodController(backend, {'namespace': 'fixture'}, admitted=True)
+            controller.touch_space('space', now=1)
+            name = scratch_resource_name('space')
+            path = backend.root / 'execution-v2-spaces' / (name + '.json')
+            status = {
+                'phase': 'Failed',
+                'initContainerStatuses': [
+                    {'name': 'helpers', 'state': {'terminated': {'exitCode': 1}}},
+                    {'name': 'image-root', 'state': {'waiting': {}}},
+                ],
+                'containerStatuses': [{'name': 'execution', 'state': {'waiting': {}}}],
+            }
+            controller._get = Mock(side_effect=TimeoutError('cluster unavailable'))
+            with patch('time.time', return_value=100):
+                with self.assertRaises(TimeoutError):
+                    controller.stop('space')
+            controller._get.side_effect = None
+            with patch('time.time', return_value=100 + STOP_RETRY_SECONDS):
+                controller._get.return_value = None
+                with self.assertRaises(ExecutionPodError):
+                    controller.stop('space')
+                controller._get.return_value = {'metadata': {'uid': 'first-pod'}, 'status': status}
+                status['containerStatuses'][0]['restartCount'] = 1
+                with self.assertRaises(ExecutionPodError):
+                    controller.stop('space')
+                backend.kube.assert_not_called()
+                status['containerStatuses'][0]['restartCount'] = 0
+                self.assertTrue(controller.stop('space')['stopped'])
+            backend.kube.assert_called_once_with(['delete', 'pod', name, '--ignore-not-found', '--wait=true'])
+            self.assertFalse(json.loads(path.read_text())['termination_unconfirmed'])
 
     def test_old_terminated_guard_does_not_quarantine_new_pod(self):
         import json

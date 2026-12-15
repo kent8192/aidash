@@ -1208,6 +1208,13 @@ impl WorkerAuthority {
 				if let Some(cached) = sessions::cached(access, key, &digest).await? {
 					return Ok(cached);
 				}
+				let tenant = access.identity.tenant.clone();
+				crate::apps::execution::repositories::operations::pods::require_app_writable_storage(
+					store,
+					&tenant,
+					run.task_id,
+				)
+				.await?;
 				let (media_type, content) = match remote_attachment {
 					Some((_, content)) => (
 						serde_json::from_value::<String>(record["attachment"]["media_type"].clone())?,
@@ -2066,6 +2073,13 @@ impl WorkerAuthority {
 				access.finish(result).await?;
 			}
 		}
+		let preview_tenant = self.access.read().await.identity.tenant.clone();
+		crate::apps::execution::repositories::operations::pods::require_app_writable_storage(
+			store,
+			&preview_tenant,
+			run.task_id,
+		)
+		.await?;
 		let pending = {
 			let outer = self.access.read().await;
 			let mut access = Access::under_lease(&outer).await?;
@@ -3145,17 +3159,20 @@ impl WorkerAuthority {
 		id: Uuid,
 	) -> Result<Value> {
 		use crate::apps::execution::models::subnodes::SubnodeRecord;
-		use reinhardt::db::orm::Model;
 		let mut lease = self.access.write().await;
 		let tenant = lease.identity.tenant.clone();
-		let matching = SubnodeRecord::objects()
-			.filter(SubnodeRecord::field_tenant().eq(tenant))
-			.filter(SubnodeRecord::field_thread_id().eq(thread))
-			.filter(SubnodeRecord::field_creator_run_id().eq(run.id))
-			.all_with_executor(lease.tx.native_mut())
-			.await
-			.map_err(reinhardt::core::exception::Error::from)?;
-		if matching.is_empty()
+		let creator = SubnodeRecord::creator_of_thread(&mut **lease.tx, &tenant, thread).await?;
+		let mut scope = vec![thread];
+		if creator.is_some()
+			&& run.agent_id == aidash_domain::tool::conductor::ID
+			&& let Some(card) = conductor::teams::parent_thread(&mut lease, thread).await?
+			&& conductor::plan::subnode_threads(&mut **lease.tx, run.thread_id)
+				.await?
+				.contains(&card)
+			&& lease.thread(run.thread_id).await?.attributes["owner"] == lease.identity.subject
+		{
+			scope.push(card);
+		} else if creator != Some(run.id)
 			&& !crate::apps::workspaces::repositories::team_search::scope(&mut lease, run)
 				.await?
 				.contains(&thread)
@@ -3167,9 +3184,7 @@ impl WorkerAuthority {
 			return Err(records::wrong_thread(kind, id));
 		}
 		let mut access = Access::under_lease(&lease).await?;
-		// The creator keeps its own Thread and gains read access to this one;
-		// the producers of the Subnode's records may have read in the creator's.
-		access.context = json!({"thread_id":run.thread_id,"subnode_read_threads":[thread]});
+		access.context = json!({"thread_id":run.thread_id,"subnode_read_threads":scope});
 		let result = access
 			.tool_thread_record(run.thread_id, thread, kind, id)
 			.await;
@@ -4056,6 +4071,21 @@ pub async fn resume(f: &Federation, identity: &SubjectIdentity, id: Uuid) -> Res
 	.map_err(Into::into)
 }
 
+pub async fn recompact(
+	f: &Federation,
+	identity: &SubjectIdentity,
+	id: Uuid,
+	pause_id: Uuid,
+) -> Result<RunInspection> {
+	aidash_application::authorization::runs::recompact(
+		&crate::bootstrap::run_control_repository(f, identity),
+		id,
+		pause_id,
+	)
+	.await
+	.map_err(Into::into)
+}
+
 /// The Runs `identity` started that an Account suspension paused, in Run
 /// order, for its owner to resume them together (#876 decision 17).
 pub async fn suspension_paused(f: &Federation, identity: &SubjectIdentity) -> Result<Vec<Uuid>> {
@@ -4303,6 +4333,9 @@ impl WorkerAuthority {
 			})
 			.await?;
 		if let Some(home) = home.filter(|home| !home.local()) {
+			// The Home checks its Grant, but only the receiver can verify the
+			// Pod that supplied these files after the Runner wait.
+			pods::recheck_attachment_space(store, &mut outer, &run.metadata(), &pod).await?;
 			drop(outer);
 			let ids = home
 				.deliver_completion_attachments(&tenant, message, &staged)

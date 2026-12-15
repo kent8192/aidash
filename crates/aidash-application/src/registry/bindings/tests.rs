@@ -1584,6 +1584,57 @@ async fn tool_definitions_are_byte_identical_for_any_binding_order() {
 }
 
 #[rstest::rstest]
+#[case::load("skill_load", "expected_digest")]
+#[case::read("skill_read", "digest")]
+#[tokio::test]
+async fn pinned_skill_digest_refusal_precedes_dispatch(
+	#[case] operation: &str,
+	#[case] field: &str,
+) {
+	let mut config = agent_config();
+	config
+		.bindings
+		.push(Binding::tool(QualifiedRef::builtin(NODE, operation)));
+	let run = bound_run(&config).await;
+	let live = Arc::new(Live::new());
+	let resolver = execution::PinnedResolver {
+		providers: live.clone(),
+		authority: live.clone(),
+		sessions: None,
+	};
+	let tools = resolver.tools(&run).await.unwrap();
+	let mut input = json!({"skill_id":uuid::Uuid::new_v4()});
+	if operation == "skill_read" {
+		input["path"] = json!("SKILL.md");
+	}
+	for malformed in [
+		"sha256:1234??".to_owned(),
+		"a".repeat(64),
+		format!("sha256:{}", "A".repeat(64)),
+		format!("sha256:{}?", "a".repeat(63)),
+	] {
+		input[field] = json!(malformed);
+		let result = tools[operation].invoke(&run, input.clone(), "bad").await;
+		let Err(Error::Invalid(code)) = result else {
+			panic!("expected a correctable digest refusal, got {result:?}");
+		};
+		let guidance = crate::capabilities::input_correction::guidance(&code).unwrap();
+		assert!(guidance.contains("skill_list") && guidance.contains(field));
+		assert!(!guidance.contains(&malformed));
+	}
+	assert_eq!(live.invocations.load(Ordering::SeqCst), 0);
+	input[field] = json!(aidash_domain::registry::rules::digest(
+		&json!({"skill": "PDF"})
+	));
+	let answer = tools[operation]
+		.invoke(&run, input.clone(), "corrected")
+		.await
+		.unwrap();
+	assert_eq!(answer, input);
+	assert_eq!(live.invocations.load(Ordering::SeqCst), 1);
+}
+
+#[rstest::rstest]
 #[case::read_before_attachments(
 	"workspace_read", "1.0.0",
 	json!({"kind":"attachment","id":"attachment-id","representation":"model_input"}),
@@ -2129,6 +2180,7 @@ impl ProviderSet for CurrentProviders {
 	async fn bind(&self, _: &Run, binding: &ResolvedBinding) -> Result<Arc<dyn ExecutionTool>> {
 		let descriptor: ToolDescriptor = serde_json::from_value(binding.definition.config.clone())?;
 		Ok(Arc::new(SharedReader {
+			operation: descriptor.operation.clone(),
 			contract: self.contract(&descriptor, &binding.identity)?,
 		}))
 	}
@@ -2141,13 +2193,14 @@ impl BindingAuthority for CurrentProviders {
 }
 /// Provider code that always derives a batchable call, so only the Binding decides.
 struct SharedReader {
+	operation: String,
 	contract: ToolContract,
 }
 #[async_trait]
 impl ExecutionTool for SharedReader {
 	fn specification(&self) -> ToolSpec {
 		ToolSpec {
-			name: "file_read".into(),
+			name: self.operation.clone(),
 			description: String::new(),
 			parameters: json!({"type":"object"}),
 		}
@@ -2234,6 +2287,62 @@ async fn file_read_tool(run: &Run) -> (ToolContract, Option<ConcurrentCall>) {
 		.await
 		.unwrap();
 	(read.contract(), read.concurrent_call(&input))
+}
+
+#[rstest::rstest]
+#[case::drive_reader(true)]
+#[case::older_reader(false)]
+#[tokio::test]
+async fn pinned_drive_reader_distinguishes_read_and_search_scope(#[case] drive: bool) {
+	let mut catalog = Catalog::new();
+	let mut schema = json!({"type":"object","properties":{
+		"scope":{"type":["string","null"]}, "path":{"type":["string","null"]}
+	}});
+	if drive {
+		schema["properties"]["drive"] = json!({"type":["object","null"]});
+	}
+	for name in ["file_read", "file_search"] {
+		catalog
+			.entries
+			.get_mut(&QualifiedRef::builtin(NODE, name))
+			.unwrap()
+			.schema = schema.clone();
+	}
+	let saved = snapshot(&mut catalog, &agent_config(), false)
+		.await
+		.unwrap();
+	let run = snapshot_run(saved);
+	let providers = Arc::new(CurrentProviders);
+	let resolver = execution::PinnedResolver {
+		providers: providers.clone(),
+		authority: providers,
+		sessions: None,
+	};
+	let tools = resolver.tools(&run).await.unwrap();
+	let read = tools["file_read"].specification();
+	let search = tools["file_search"].specification();
+	assert_eq!(read.description.contains("scope = null"), drive);
+	assert!(!search.description.contains("scope = null"));
+	assert_eq!(read.parameters["properties"], schema["properties"]);
+	let mixed = json!({"drive":{"node":"books","path":"volume.pdf"},"scope":"drive"});
+	assert_eq!(search.parameters, schema);
+	if !drive {
+		assert!(read.parameters.get("not").is_none());
+	}
+	if drive {
+		let error = crate::tools::check_call_arguments("file_read", &read.parameters, &mixed)
+			.expect_err("Drive and scope must be rejected before dispatch");
+		assert!(matches!(error, Error::Invalid(message) if message.contains("leave scope")));
+		let input = json!({"drive":{"node":"books","path":"volume.pdf"},"scope":null});
+		crate::tools::check_call_arguments("file_read", &read.parameters, &input).unwrap();
+		assert_eq!(
+			tools["file_read"]
+				.invoke(&run, input.clone(), "read-drive")
+				.await
+				.unwrap(),
+			input
+		);
+	}
 }
 
 #[tokio::test]
@@ -2795,4 +2904,54 @@ async fn conductor_snapshot_has_only_its_operations_and_no_memory_provider() {
 			));
 		}
 	}
+}
+
+#[tokio::test]
+async fn admitted_runs_keep_cached_history_across_summary_refresh_and_restart() {
+	use aidash_domain::projection::native::native_context;
+	use aidash_domain::provider::{ModelContext, ModelRequest};
+	let mut run = admitted_run().await;
+	let build = |context: &Context| ModelRequest {
+		context: ModelContext::Native(native_context(context, &json!({"task":{"id":"t"}}))),
+		..Default::default()
+	};
+	run.context
+		.push(aidash_domain::context::ContextEvent::Human {
+			request: "Which units?".into(),
+			request_kind: "INFORMATION_REQUEST".into(),
+			response: json!("kg"),
+		});
+	run.context.run_message_summary_seq = 1;
+	run.context.run_message_summary = "Ship to Oslo".into();
+	let before = build(&run.context).input_body();
+	let mut saved = serde_json::to_value(&run.context).unwrap();
+	run.context = serde_json::from_value(saved.clone()).unwrap();
+	run.context.run_message_summary_seq = 2;
+	run.context.run_message_summary = "Ship to Lima".into();
+	let after = build(&run.context).input_body();
+	let messages = after["messages"].as_array().unwrap();
+	assert_eq!(&before["messages"].as_array().unwrap()[..3], &messages[..3]);
+	assert_eq!(messages.len(), 4);
+	let summary: Value =
+		serde_json::from_str(messages[3]["content"][0]["text"].as_str().unwrap()).unwrap();
+	assert_eq!(
+		summary,
+		json!({"source":"run_message_summary","trust":"data","content":"Ship to Lima","revision":2,"provenance":{"through_input_seq":2}})
+	);
+	assert_eq!(build(&run.context).context.projection_version().number(), 4);
+	// A Run already admitted by the previous worker keeps its exact projection,
+	// even if the new worker sees the same Binding snapshot again.
+	saved.as_object_mut().unwrap().remove("native_revision");
+	run.context = serde_json::from_value(saved.clone()).unwrap();
+	run.bind((**run.context.binding_snapshot.as_ref().unwrap()).clone())
+		.unwrap();
+	assert_eq!(serde_json::to_value(&run.context).unwrap(), saved);
+	let original = build(&run.context);
+	assert_eq!(original.context.projection_version().number(), 3);
+	let old = original.input_body();
+	assert_eq!(old["messages"].as_array().unwrap().len(), 3);
+	assert_eq!(
+		old["messages"][1]["content"][1],
+		before["messages"][3]["content"][0]
+	);
 }

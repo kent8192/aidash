@@ -82,6 +82,13 @@ pub(crate) fn run_model(run: &aidash_domain::Run) -> Result<aidash_domain::model
 }
 #[async_trait]
 impl ToolOperations for Operations {
+	fn is_remote_receiver(&self) -> bool {
+		!self.0.home.local()
+	}
+	fn deployment(&self) -> aidash_domain::nodes::DeploymentId {
+		self.0.store.deployment.clone()
+	}
+
 	async fn journal_query(
 		&self,
 		code: &str,
@@ -177,6 +184,25 @@ impl ToolOperations for Operations {
 			.await
 			.map_err(Into::into);
 		}
+		if operation == "event_emit" {
+			return crate::apps::workspaces::services::duty_events::emit(
+				&self.0.home.federation,
+				&self.0.run,
+				key,
+				input,
+			)
+			.await
+			.map_err(Into::into);
+		}
+		if operation == "event_cancel" {
+			return crate::apps::workspaces::services::duty_events::cancel(
+				&self.0.home.federation,
+				&self.0.run,
+				input,
+			)
+			.await
+			.map_err(Into::into);
+		}
 		crate::apps::workspaces::services::duties::agent_tool(
 			&self.0.home.federation,
 			&self.0.run,
@@ -190,6 +216,25 @@ impl ToolOperations for Operations {
 
 	async fn conduct(&self, op: &str, input: Value, key: &str) -> Result<Value> {
 		let home = &self.0.home;
+		if !home.local() {
+			match op {
+				"queue_delivery_read" => {
+					return home
+						.forward_queue_delivery_read(serde_json::from_value(
+							input["delivery_ref"].clone(),
+						)?)
+						.await
+						.map_err(operation_error);
+				}
+				"queue_delivery_decide" => {
+					return home
+						.forward_queue_delivery_decide(key, &input)
+						.await
+						.map_err(operation_error);
+				}
+				_ => {}
+			}
+		}
 		home.authority
 			.as_ref()
 			.or(home.receiver.as_ref())

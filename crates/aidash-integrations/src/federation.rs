@@ -98,6 +98,7 @@ impl HttpTransport {
 				path,
 				"/scoped/execution/inspect" | "/scoped/generation/prepare" | "/scoped/duty-events"
 			) || path.starts_with("/scoped/execution/admissions")
+				|| path.starts_with("/scoped/execution/topology-migrations/")
 				|| path.starts_with("/scoped/usage/")
 			{
 				aidash_application::federation::authority::home_request_budget()

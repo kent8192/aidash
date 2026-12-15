@@ -1,5 +1,20 @@
 # Aidash native migration history
 
+For #1606, `registry/0126_queue_wave_read` extends the PostgreSQL descriptor
+validator after `registry/0125_playbook_definition_lock`. The registered
+`queue_wave_read` operation uses the Conductor provider and the existing
+task plan read contract. The two recipient operations are intrinsic.
+Reinhardt has no typed operation for PostgreSQL function bodies. The reverse
+migration checks every Tenant and refuses to remove the validator while
+any registered tool uses the operation.
+
+For #1289, `execution/0296_tenant_references` and
+`workspaces/0141_tenant_references` add direct foreign keys to `tenants(name)`
+for Task capacity waits, Task Layer sources, Duty plan waits, Task Plan node
+stops, and Task Plan revisions. PostgreSQL validates existing rows. Reversal
+removes only these five constraints. The External Agent exchanges key comes from
+develop's `execution/0247_external_agent_exchange_tenant`.
+
 For #1428, `workspaces/0095_drop_unreadable_topologies` sets `threads.topology`
 to NULL where a Work Queue lacks `completion_criteria`, which #1403 made
 required. Those documents no longer read, and the Work Queue evaluation failed
@@ -53,6 +68,15 @@ which the host uses to build their one-Agent team on each invocation.
 `workspaces/0084_duty_scratch_space` adds the named Scratch Space a Duty's
 Tasks work in (#1274, #724). Null, as on every existing row, keeps them in the
 Node's default space. No foreign key: a deleted named space keeps its row.
+`execution/0246_model_relations`, `identity/0131_model_relations`,
+`knowledge/0073_model_relations`, `marketplace/0012_model_relations`,
+`workspaces/0075_model_relations` and Enterprise `billing/0007_model_relations`
+record existing PostgreSQL foreign keys in Reinhardt's model state.
+The Workspace snapshot also records `ON UPDATE RESTRICT` for the Scratch
+Space keys on Threads and Conversations. All six migrations are state-only.
+The [ORM guide](../instructions/ORM_GUIDANCE.md) covers the columns that
+must stay scalar.
+
 `execution/0244_external_agent_sign_in` (after `0243_external_agent_history_state`) adds `EXTERNAL_AGENT_SIGN_IN` to `human_requests_kind_check` for External Agent OAuth loopback-relay sign-in (ADR 0187). `execution/0245_external_agent_sign_in_state` records the matching `HumanRequestKind` model state.
 
 For #1497 and #1499, `marketplace/0012_playbook_recalls` adds the
@@ -65,6 +89,11 @@ For #1498, `registry/0123_playbook_draft_tool` follows both
 `registry/0121_playbook_tools` and `registry/0122_model_image_cap`. It admits
 `playbook_draft` in the PostgreSQL descriptor validator. Replacing the function
 requires SQL DDL. Reversal is refused while the operation is registered.
+
+For #1663, `registry/0125_playbook_definition_lock` updates the lock function
+from `execution/0285_gateway_row_locks` to recognize the Registry kind created
+by `registry/0119_playbooks`. PostgreSQL preserves the function's owner and
+grants across `CREATE OR REPLACE FUNCTION`. Reversal restores the old predicate.
 
 For #1497, `registry/0119_playbooks` renames the Registry kind `topology` to
 `playbook` and rewrites every saved Topology definition as a one-Task Playbook
@@ -1358,6 +1387,8 @@ Issue #1240 adds `execution/0235_task_layer_fold` and `0236_task_layer_fold_stat
 Issue #1240 adds `execution/0237_completion_fold_leftovers` and its model state in `0238_completion_fold_leftovers_state`. A parent Task Layer can retain an immutable manifest of child changes and conflict versions after completion. Child results record the completion event sequence and whether a failed or cancelled parent left them for manual cleanup.
 
 `workspaces/0074_task_outcome` records Agent-declared Task outcomes.
+`workspaces/0076_task_directive_requirements` lets Task requirements carry the `corrects_deliverable` and `extract_external_agent_findings` directive objects (#1321); the database-only check replacement uses typed constraint operations.
+`workspaces/0143_merge_topology_and_task_directive_requirements` joins the Topology history with `workspaces/0076_task_directive_requirements` and restores one combined `tasks_content` check admitting both `corrects_deliverable` and `extract_external_agent_findings` (#1289).
 `execution/0239_completion_attachment_limits` adds Deployment and Tenant attachment limits.
 `registry/0105_task_outcome_tool` adds the outcome operation to the descriptor validator.
 The PostgreSQL function update requires raw DDL.

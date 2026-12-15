@@ -5,7 +5,11 @@ import { RemoteRunManagement } from "../src/collaboration/remote-memory";
 import { OutageWait } from "../src/collaboration/outage-wait";
 import type { Run } from "../src/types";
 
-export function renderManagement(control: string, mayControl: boolean) {
+export function renderManagement(
+  control: string,
+  mayControl: boolean,
+  extra: Record<string, unknown> = {},
+) {
   const client = new QueryClient();
   client.setQueryData(["run-management", "run"], {
     id: "run",
@@ -14,6 +18,7 @@ export function renderManagement(control: string, mayControl: boolean) {
     control_source: "tenant",
     may_control: mayControl,
     declinable_call: { call: "run:1:0", tool: "task_delegate", kind: "policy" },
+    ...extra,
   });
   return renderToStaticMarkup(
     <QueryClientProvider client={client}>

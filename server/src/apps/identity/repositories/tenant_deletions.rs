@@ -172,25 +172,24 @@ pub(crate) async fn record(
 		return Err(Error::TenantDeleted);
 	}
 	let now = database_time(tx).await?;
-	let row = TenantDeletion {
-		id: Uuid::new_v4(),
-		tenant: tenant.to_owned(),
-		deleted_at: now,
-		deleted_by_kind: actor.kind.as_str().to_owned(),
-		deleted_by_identity: actor.identity,
-		purge_after: deletion::purge_after(now, grace_days),
-		restored_at: None,
-		restored_by_kind: None,
-		restored_by_identity: None,
-		purged_at: None,
-		purge_step: None,
-		purge_failures: 0,
-		purge_error: None,
-		purge_failed_at: None,
-		purge_lease: None,
-		purge_leased_until: None,
-		audit_erased_at: None,
-	};
+	let row = TenantDeletion::build()
+		.id(Uuid::new_v4())
+		.tenant(tenant.to_owned())
+		.deleted_at(now)
+		.deleted_by_kind(actor.kind.as_str().to_owned())
+		.deleted_by_identity_id(actor.identity)
+		.purge_after(deletion::purge_after(now, grace_days))
+		.restored_at(None)
+		.restored_by_kind(None)
+		.purged_at(None)
+		.purge_step(None)
+		.purge_failures(0)
+		.purge_error(None)
+		.purge_failed_at(None)
+		.purge_lease(None)
+		.purge_leased_until(None)
+		.audit_erased_at(None)
+		.finish();
 	let (sql, values) = Query::insert()
 		.into_table(Alias::new(TenantDeletion::table_name()))
 		.columns(
@@ -210,7 +209,7 @@ pub(crate) async fn record(
 			IntoValue::into_value(row.tenant.clone()),
 			IntoValue::into_value(row.deleted_at),
 			IntoValue::into_value(row.deleted_by_kind.clone()),
-			IntoValue::into_value(row.deleted_by_identity),
+			IntoValue::into_value(row.deleted_by_identity_id),
 			IntoValue::into_value(row.purge_after),
 			IntoValue::into_value(row.purge_failures),
 		])

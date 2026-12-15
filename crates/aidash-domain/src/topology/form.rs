@@ -158,15 +158,16 @@ fn describe(root: &Value, error: &ValidationError<'_>, out: &mut Vec<Violation>)
 			// An alternative of another JSON type (the `null` of an optional
 			// field, the string shorthand of an object) is not what the author
 			// wrote, so it never explains the error.
-			// Append and Edit have the same fields. Their operation tag
-			// tells us which branch can explain the nested Task.
+			// Append and Edit have the same fields, as do File and ReadBack.
+			// Their operation or kind tag tells us which branch explains the error.
 			let operation = error.instance_path.join("operation");
+			let kind = error.instance_path.join("kind");
 			let typed: Vec<_> = context
 				.iter()
 				.filter(|branch| {
 					!branch.iter().any(|e| {
 						(at(e, error) && matches!(e.kind, ValidationErrorKind::Type { .. }))
-							|| (e.instance_path == operation
+							|| ((e.instance_path == operation || e.instance_path == kind)
 								&& matches!(e.kind, ValidationErrorKind::Constant { .. }))
 					})
 				})

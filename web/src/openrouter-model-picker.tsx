@@ -111,10 +111,12 @@ function useFavorites(tenant?: string, subject?: string) {
 
 export function OpenRouterModelPicker({
   onNameChange,
+  onContextWindowChange,
   tenant,
   subject,
 }: {
   onNameChange?: (name: string) => void;
+  onContextWindowChange?: (contextWindow: number | null) => void;
   /** Only a Tenant Administrator can read the level; others see no refusals. */
   tenant?: string;
   /** Scopes the favorites with `tenant`; absent outside a Subject session. */
@@ -163,6 +165,15 @@ export function OpenRouterModelPicker({
       ? chosenTab
       : initialTab(models, rail, favorites);
   const selected = models.find((m) => m.id === selectedId);
+  const selectedContextWindow =
+    typeof selected?.context_length === "number" &&
+    Number.isSafeInteger(selected.context_length) &&
+    selected.context_length >= 1
+      ? selected.context_length
+      : null;
+  useEffect(() => {
+    onContextWindowChange?.(selectedContextWindow);
+  }, [selectedContextWindow, onContextWindowChange]);
   const efforts = effortOptions(selected?.reasoning);
   const query = search.trim();
   // Scroll only when the highlight moves: the picker stays open while ☆ and the

@@ -1,5 +1,6 @@
 //! Provider Credential metadata only; Key Material is never an ORM field.
 use chrono::{DateTime, Utc};
+use reinhardt::db::associations::ForeignKeyField;
 use reinhardt::model;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -48,8 +49,14 @@ pub struct ProviderCredentialBinding {
 	pub tenant: String,
 	#[field(field_type = "text")]
 	pub provider: String,
-	#[field(null = true)]
-	pub provider_credential_id: Option<Uuid>,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant", "provider"],
+		db_constraint = "provider_credential_bindings_tenant_target",
+		db_index = false,
+		null = true
+	)]
+	pub provider_credential: ForeignKeyField<ProviderCredential>,
 	#[field]
 	pub revision: i64,
 }
@@ -66,6 +73,11 @@ pub struct RunProviderCredential {
 	pub tenant: String,
 	#[field(field_type = "text")]
 	pub provider: String,
-	#[field]
-	pub provider_credential_id: Uuid,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant", "provider"],
+		db_constraint = "run_provider_credentials_tenant_target",
+		db_index = false
+	)]
+	pub provider_credential: ForeignKeyField<ProviderCredential>,
 }

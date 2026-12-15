@@ -375,6 +375,13 @@ impl OperationReconciliationScope for Scope<'_> {
 		let run = self.run.as_ref().expect("reconciliation scope loaded");
 		let area = self.area.as_ref().expect("reconciliation scope loaded");
 		sessions::authorize(&mut self.access, area, "file.write").await?;
+		let tenant = self.access.identity.tenant.clone();
+		crate::apps::execution::repositories::operations::pods::require_app_writable_storage(
+			self.store,
+			&tenant,
+			run.task_id,
+		)
+		.await?;
 		let pod = crate::apps::execution::repositories::operations::pods::tool_context(
 			self.store,
 			&mut self.access,

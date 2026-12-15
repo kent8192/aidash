@@ -290,7 +290,16 @@ impl Stream {
 			for id in keys {
 				let previous = old.and_then(|rows| rows.get(id));
 				let current = new.and_then(|rows| rows.get(id));
-				if previous == current {
+				// Keep a settled item out of dispatch while indexing only the
+				// explicit delivery checks that still need a recovery pass.
+				let follow_up = |state: &State| {
+					state
+						.queues
+						.get(name)
+						.and_then(|q| q.executions.get(id))
+						.is_some_and(|exec| exec.needs_follow_up(name))
+				};
+				if previous == current && follow_up(before) == follow_up(after) {
 					continue;
 				}
 				if previous.is_some() {
@@ -298,10 +307,14 @@ impl Stream {
 				}
 				if let Some(item) = current {
 					let record = serde_json::to_value(item)?;
-					let status = record["status"]
-						.as_str()
-						.ok_or_else(|| Error::Internal("Invalid queue item status".into()))?
-						.to_owned();
+					let status = if follow_up(after) {
+						"delivery_check".to_owned()
+					} else {
+						record["status"]
+							.as_str()
+							.ok_or_else(|| Error::Internal("Invalid queue item status".into()))?
+							.to_owned()
+					};
 					JournalItem::objects()
 						.insert_with_executor(
 							tx,

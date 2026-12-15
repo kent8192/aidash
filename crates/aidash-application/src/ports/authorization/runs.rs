@@ -14,6 +14,8 @@ pub trait RunControlScope: Send {
 	/// The Node this scope runs on, which decides whether a Run is local.
 	fn node_id(&self) -> &str;
 	fn identity(&self) -> ExecutionPrincipal;
+	/// Whether the acting identity is a human user (`SubjectKind::User`), not an Agent or Service.
+	fn is_human(&self) -> bool;
 	fn set_context(&mut self, context: Value);
 	fn resource(&self, kind: &str, id: &str, attributes: Value) -> Resource;
 	async fn run(&mut self, id: Uuid) -> Result<Option<RawRun>>;
@@ -34,6 +36,7 @@ pub trait RunControlScope: Send {
 	async fn lock_execution_grant(&mut self, id: Uuid) -> Result<Option<ExecutionGrant>>;
 	async fn update_credential(&mut self, id: Uuid, credential: Uuid) -> Result<()>;
 	async fn resume_run(&mut self, id: Uuid) -> Result<RunInspection>;
+	async fn recompact_run(&mut self, id: Uuid, pause_id: Uuid) -> Result<RunInspection>;
 	/// Answer the call `id` is paused on as declined and let the Run go on, in this transaction.
 	/// `Conflict` when the Run is no longer paused on that call.
 	async fn decline_call(

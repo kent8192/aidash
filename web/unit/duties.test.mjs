@@ -11,7 +11,14 @@ import {
   quietCompletion,
   dutyNoticeEntries,
   eventLabel,
+  fetchContiguousTail,
+  formatWaitingDuration,
+  mergeEventPages,
+  oldestLoadedSeq,
+  redeliverBlockReason,
+  tailRefreshPlan,
   tickLabel,
+  triggerAllowsWhileBusy,
   triggerSummary,
 } from "../src/duties-model.ts";
 
@@ -367,4 +374,233 @@ test("a recalled Playbook's halt shows the server's refusal text as it is", () =
     haltText("playbook_unusable", null, false),
     /Playbook version was recalled/,
   );
+});
+
+test("watcher while_busy = all and durable intake event labels format cleanly", () => {
+  const body = definitionOf({
+    ...filled(),
+    watcherOn: true,
+    watcherSource: "print('[]')",
+    watcherWhileBusy: "all",
+  });
+  assert.equal(body.watcher.while_busy, "all");
+  assert.equal("allow_own_events" in body.watcher, false);
+
+  assert.equal(
+    eventLabel(
+      {
+        id: "e-pend",
+        received_at: "2026-12-13T00:00:00Z",
+        outcome: "pending",
+        reason: null,
+      },
+      false,
+    ),
+    "pending",
+  );
+  assert.equal(
+    eventLabel(
+      {
+        id: "e-sup",
+        received_at: "2026-12-13T00:00:00Z",
+        outcome: "superseded",
+        reason: "superseded by e-2",
+      },
+      false,
+    ),
+    "superseded (superseded by e-2)",
+  );
+  assert.equal(
+    eventLabel(
+      {
+        id: "e-flt",
+        received_at: "2026-12-13T00:00:00Z",
+        outcome: "filtered",
+        reason: "no match",
+      },
+      true,
+    ),
+    "除外済み (no match)",
+  );
+});
+
+test("triggerAllowsWhileBusy permits latest_per_key only on topic triggers", () => {
+  assert.equal(triggerAllowsWhileBusy("topic", "latest_per_key"), true);
+  assert.equal(triggerAllowsWhileBusy("webhook", "latest_per_key"), false);
+  assert.equal(
+    triggerAllowsWhileBusy("duty_completed", "latest_per_key"),
+    false,
+  );
+  assert.equal(triggerAllowsWhileBusy("node_event", "latest_per_key"), false);
+  assert.equal(triggerAllowsWhileBusy("webhook", "all"), true);
+  assert.equal(triggerAllowsWhileBusy("node_event", "skip"), true);
+});
+
+test("formatWaitingDuration formats EN and JA elapsed waiting spans", () => {
+  const now = Date.parse("2026-12-13T12:00:00Z");
+  assert.equal(
+    formatWaitingDuration("2026-12-13T11:59:15Z", false, now),
+    "45s",
+  );
+  assert.equal(
+    formatWaitingDuration("2026-12-13T11:45:00Z", true, now),
+    "15分",
+  );
+  assert.equal(formatWaitingDuration("2026-12-13T10:00:00Z", false, now), "2h");
+  assert.equal(formatWaitingDuration("2026-12-11T12:00:00Z", true, now), "2日");
+  assert.equal(formatWaitingDuration(null, false, now), "");
+});
+
+test("redeliverBlockReason rejects in-flight, depth > 8, and quota-discarded null rows", () => {
+  const base = {
+    id: "ev-1",
+    received_at: "2026-12-13T10:00:00Z",
+    outcome: "failed",
+    reason: "failed",
+    payload: { ok: 1 },
+    chain_depth: 0,
+  };
+  assert.equal(redeliverBlockReason(base), null);
+  assert.equal(
+    redeliverBlockReason({ ...base, outcome: "pending" }),
+    "in_flight",
+  );
+  assert.equal(
+    redeliverBlockReason({ ...base, outcome: "skipped", chain_depth: 9 }),
+    "chain_too_deep",
+  );
+  assert.equal(
+    redeliverBlockReason({
+      ...base,
+      outcome: "skipped",
+      payload: null,
+      reason: "STORAGE_QUOTA: 40 > 32",
+    }),
+    "quota_discarded",
+  );
+  assert.equal(
+    redeliverBlockReason({
+      ...base,
+      outcome: "skipped",
+      payload: null,
+      reason: "node.read denied",
+    }),
+    null,
+  );
+});
+
+test("mergeEventPages and oldestLoadedSeq keep newest snapshot and track pagination cursor", () => {
+  const latest = [
+    {
+      id: "ev-4",
+      seq: 4,
+      received_at: "2026-12-13T10:04:00Z",
+      outcome: "started",
+      reason: null,
+    },
+    {
+      id: "ev-3",
+      seq: 3,
+      received_at: "2026-12-13T10:03:00Z",
+      outcome: "pending",
+      reason: null,
+    },
+  ];
+  const older = [
+    {
+      id: "ev-3",
+      seq: 3,
+      received_at: "2026-12-13T10:03:00Z",
+      outcome: "failed",
+      reason: "stale",
+    },
+    {
+      id: "ev-1",
+      seq: 1,
+      received_at: "2026-12-13T10:01:00Z",
+      outcome: "failed",
+      reason: "old failure",
+    },
+  ];
+  const merged = mergeEventPages(latest, older);
+  assert.deepEqual(
+    merged.map((e) => [e.id, e.outcome]),
+    [
+      ["ev-4", "started"],
+      ["ev-3", "pending"],
+      ["ev-1", "failed"],
+    ],
+  );
+  assert.equal(oldestLoadedSeq(merged), 1);
+});
+
+test("tailRefreshPlan requests contiguous tail refresh when new head pushes rows below floor", () => {
+  const shiftedHead = [
+    {
+      id: "ev-52",
+      seq: 52,
+      received_at: "2026-12-13T10:05:00Z",
+      outcome: "started",
+      reason: null,
+    },
+    {
+      id: "ev-3",
+      seq: 3,
+      received_at: "2026-12-13T09:03:00Z",
+      outcome: "started",
+      reason: null,
+    },
+  ];
+  assert.deepEqual(tailRefreshPlan(shiftedHead, 1), {
+    headTopSeq: 52,
+    headMinSeq: 3,
+    needed: true,
+  });
+  assert.deepEqual(tailRefreshPlan(shiftedHead, null), {
+    headTopSeq: 52,
+    headMinSeq: 3,
+    needed: false,
+  });
+  assert.deepEqual(tailRefreshPlan(shiftedHead, 3), {
+    headTopSeq: 52,
+    headMinSeq: 3,
+    needed: false,
+  });
+});
+
+test("fetchContiguousTail crosses >20 pages after a burst and rejects stuck cursors", async () => {
+  const mkPage = (highSeq, count) =>
+    Array.from({ length: count }, (_, idx) => {
+      const seq = highSeq - idx;
+      return {
+        id: `ev-${seq}`,
+        seq,
+        received_at: "2026-12-13T10:00:00Z",
+        outcome: "started",
+        reason: null,
+      };
+    });
+
+  // 25 pages below head cursor 1251 down to targetFloorSeq = 1
+  let calls = 0;
+  const collected = await fetchContiguousTail(1251, 1, async (beforeSeq) => {
+    calls += 1;
+    const count = Math.min(50, beforeSeq - 1);
+    return mkPage(beforeSeq - 1, count);
+  });
+  assert.equal(calls, 25);
+  assert.equal(collected.length, 1250);
+  assert.equal(collected[0].seq, 1250);
+  assert.equal(collected[collected.length - 1].seq, 1);
+
+  // Stuck / non-advancing cursor throws rather than looping forever
+  let stuckCalls = 0;
+  await assert.rejects(
+    fetchContiguousTail(100, 1, async (beforeSeq) => {
+      stuckCalls += 1;
+      return mkPage(beforeSeq + 49, 50);
+    }),
+    /did not advance/,
+  );
+  assert.equal(stuckCalls, 1);
 });

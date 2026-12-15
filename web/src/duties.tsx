@@ -21,14 +21,21 @@ import {
   definitionOf,
   emptyForm,
   eventLabel,
+  fetchContiguousTail,
   formOf,
   formProblems,
   formatTime,
+  formatWaitingDuration,
   haltText,
+  mergeEventPages,
+  oldestLoadedSeq,
   patchOf,
   dutyActions,
+  redeliverBlockReason,
+  tailRefreshPlan,
   threadDeletedCopy,
   tickLabel,
+  triggerAllowsWhileBusy,
   triggerSummary,
   type FormProblem,
   type Duty,
@@ -36,6 +43,7 @@ import {
   type DutyEvent,
   type DutyForm,
   type ScriptLanguage,
+  type WhileBusy,
 } from "./duties-model";
 import { DutyTemplateLine, PublishDutyTemplate } from "./duty-templates";
 
@@ -103,6 +111,7 @@ const copy = {
     language: "言語",
     source: "コード",
     watcherEvery: "ウォッチャーの間隔（分）",
+    watcherWhileBusy: "仕事が実行中のウォッチャーイベント",
     versions: "スクリプトの履歴",
     nextWatch: "次のウォッチャー実行",
   },
@@ -170,6 +179,7 @@ const copy = {
     language: "Language",
     source: "Code",
     watcherEvery: "Watcher every (minutes)",
+    watcherWhileBusy: "While a Task is open (Watcher events)",
     versions: "Script versions",
     nextWatch: "Next Watcher run",
   },
@@ -542,8 +552,12 @@ function DutyHistory({
         </Hint>
       )}
       <DutyTriggers
+        key={duty.id}
         duty={duty.id}
         canEdit={detail.data.may_edit}
+        canRedeliver={duty.mine || detail.data.may_administer}
+        waitingCount={detail.data.waiting_count ?? 0}
+        oldestWaitingAt={detail.data.oldest_waiting_at ?? null}
         timeZone={timeZone}
       />
       {(detail.data.script_versions ?? []).length > 0 && (
@@ -583,25 +597,35 @@ function DutyHistory({
 
 type DutyTrigger = {
   id: string;
-  kind: "webhook" | "duty_completed" | "node_event";
+  kind: "webhook" | "duty_completed" | "node_event" | "topic";
   source_duty_id?: string;
   /** The only Node a `node_event` trigger takes events from, if any. */
   from_node?: string;
+  node?: string;
+  topic?: string;
+  while_busy?: WhileBusy;
+  allow_own_events?: boolean;
   url: string | null;
   secret: string | null;
   /** Where another Node sends a `node_event` trigger's events (#1013). */
   node_id?: string | null;
 };
 
-/** A Duty's triggers besides the clock and the events they brought (#1011).
+/** A Duty's triggers besides the clock and the events they brought (#1011, #1656).
  *  A webhook's signing secret is shown once, on creation or replacement. */
 function DutyTriggers({
   duty,
   canEdit,
+  canRedeliver,
+  waitingCount,
+  oldestWaitingAt,
   timeZone,
 }: {
   duty: string;
   canEdit: boolean;
+  canRedeliver: boolean;
+  waitingCount: number;
+  oldestWaitingAt: string | null;
   timeZone: string;
 }) {
   const { locale } = useI18n();
@@ -610,6 +634,14 @@ function DutyTriggers({
   const [created, setCreated] = useState<DutyTrigger | null>(null);
   const [source, setSource] = useState("");
   const [fromNode, setFromNode] = useState("");
+  const [topicNode, setTopicNode] = useState("");
+  const [topicName, setTopicName] = useState("");
+  const [whileBusy, setWhileBusy] = useState<WhileBusy>("skip");
+  const [allowOwnEvents, setAllowOwnEvents] = useState(false);
+  const [outcomeFilter, setOutcomeFilter] = useState<string>("all");
+  const [targetFloorSeq, setTargetFloorSeq] = useState<number | null>(null);
+  const [hasMoreOlder, setHasMoreOlder] = useState(true);
+  const [loadingOlder, setLoadingOlder] = useState(false);
   const [error, setError] = useState("");
   const triggers = useQuery({
     queryKey: ["duty-triggers", duty],
@@ -622,11 +654,42 @@ function DutyTriggers({
     retry: false,
     refetchInterval: DUTY_REFRESH_MS,
   });
+  const headEvents = events.data ?? [];
+  const tailPlan = tailRefreshPlan(headEvents, targetFloorSeq);
+  const tailQuery = useQuery({
+    queryKey: [
+      "duty-events-tail",
+      duty,
+      tailPlan.headTopSeq,
+      tailPlan.headMinSeq,
+      targetFloorSeq,
+    ],
+    enabled: tailPlan.needed,
+    placeholderData: (prev) => prev,
+    queryFn: () => {
+      if (tailPlan.headMinSeq === null || targetFloorSeq === null) {
+        return Promise.resolve([] as DutyEvent[]);
+      }
+      return fetchContiguousTail(
+        tailPlan.headMinSeq,
+        targetFloorSeq,
+        (beforeSeq) =>
+          apiFetch<DutyEvent[]>(
+            `/api/duties/${duty}/events?before_seq=${beforeSeq}`,
+          ),
+      );
+    },
+    retry: false,
+  });
   async function change(run: () => Promise<unknown>) {
     setError("");
     try {
       await run();
-      await client.invalidateQueries({ queryKey: ["duty-triggers", duty] });
+      await Promise.all([
+        client.invalidateQueries({ queryKey: ["duty-triggers", duty] }),
+        client.invalidateQueries({ queryKey: ["duty-events", duty] }),
+        client.invalidateQueries({ queryKey: ["duty", duty] }),
+      ]);
     } catch (reason) {
       setError(String(reason));
     }
@@ -636,6 +699,19 @@ function DutyTriggers({
         triggers: "起動条件",
         webhook: "webhook",
         completed: "別の職務の仕事が終わったとき",
+        topicTrigger: "トピック購読",
+        topicNode: "ノード名",
+        topic: "トピック名",
+        addTopic: "トピック起動条件を追加",
+        whileBusy: "実行中の扱い",
+        whileBusyOptions: {
+          skip: "スキップ",
+          all: "すべて待機",
+          latest_per_key: "キーごとに最新を保持 (トピックのみ)",
+        },
+        latestPerKeyTopicOnly:
+          "「キーごとに最新を保持」はトピック起動条件専用です。webhook・完了・ノードイベントを追加するには別の扱いを選んでください。",
+        allowOwn: "自己イベントを許可",
         addWebhook: "webhook を追加",
         replaceSecret: "署名用シークレットを交換",
         addCompleted: "追加",
@@ -648,12 +724,38 @@ function DutyTriggers({
         secretOnce:
           "署名用の秘密の値です。この画面を閉じると二度と表示されません。送信側で HMAC-SHA256 の署名（X-Hub-Signature-256: sha256=…）に使ってください。",
         remove: "削除",
-        events: "受け取ったイベント",
+        events: "イベント履歴",
+        waitingSummary: (count: number, oldest: string, duration: string) =>
+          `待機中 ${count} 件${oldest ? ` · 最古: ${oldest}${duration ? ` (${duration})` : ""}` : ""}`,
+        outcomeFilter: "状態で絞り込み",
+        allOutcomes: "すべて",
+        redeliver: "再配信",
+        redeliveredFrom: "再配信元",
+        loadOlder: "古いイベントを読み込む",
+        redeliverBlocked: {
+          chain_too_deep: "再配信不可: 最大連鎖深度（8）を超えています",
+          quota_discarded:
+            "再配信不可: ストレージ容量上限により本文が破棄されました",
+        },
+        payloadHidden: "本文はアクセス確認後に表示",
       }
     : {
         triggers: "Triggers",
         webhook: "webhook",
         completed: "When another Duty's Task ends",
+        topicTrigger: "Topic",
+        topicNode: "Node name",
+        topic: "Topic",
+        addTopic: "Add topic trigger",
+        whileBusy: "While busy",
+        whileBusyOptions: {
+          skip: "Skip",
+          all: "Queue all",
+          latest_per_key: "Latest per key (topic only)",
+        },
+        latestPerKeyTopicOnly:
+          "Latest per key is only valid for Topic triggers; choose Skip or Queue all for webhook, completion, or Node triggers.",
+        allowOwn: "Allow own events",
         addWebhook: "Add a webhook",
         replaceSecret: "Replace signing secret",
         addCompleted: "Add",
@@ -667,11 +769,66 @@ function DutyTriggers({
           "The signing secret, shown only now. Sign each request body with HMAC-SHA256 and send it as X-Hub-Signature-256: sha256=…",
         remove: "Delete",
         events: "Events",
+        waitingSummary: (count: number, oldest: string, duration: string) =>
+          `${count} waiting${oldest ? ` · oldest: ${oldest}${duration ? ` (${duration})` : ""}` : ""}`,
+        outcomeFilter: "Filter outcomes",
+        allOutcomes: "All",
+        redeliver: "Redeliver",
+        redeliveredFrom: "redelivered from",
+        loadOlder: "Load older events",
+        redeliverBlocked: {
+          chain_too_deep: "Cannot redeliver: exceeded maximum chain depth of 8",
+          quota_discarded:
+            "Cannot redeliver: payload discarded due to storage quota",
+        },
+        payloadHidden: "payload hidden until node.read passes",
       };
+  const topicOnlyBusy = !triggerAllowsWhileBusy("webhook", whileBusy);
+  const allEvents = mergeEventPages(headEvents, tailQuery.data ?? []);
+  const visibleEvents = allEvents.filter(
+    (event) => outcomeFilter === "all" || event.outcome === outcomeFilter,
+  );
+  const oldestSeq = oldestLoadedSeq(allEvents);
+  const canLoadOlder =
+    hasMoreOlder &&
+    oldestSeq !== null &&
+    (headEvents.length >= 50 || (tailQuery.data?.length ?? 0) > 0);
+  async function loadOlder() {
+    if (loadingOlder || oldestSeq === null) return;
+    setLoadingOlder(true);
+    setError("");
+    try {
+      const page = await apiFetch<DutyEvent[]>(
+        `/api/duties/${duty}/events?before_seq=${oldestSeq}`,
+      );
+      if (page.length < 50) setHasMoreOlder(false);
+      if (page.length > 0) {
+        const combinedTail = mergeEventPages(tailQuery.data ?? [], page);
+        const newFloor = oldestLoadedSeq(page) ?? oldestSeq;
+        client.setQueryData(
+          [
+            "duty-events-tail",
+            duty,
+            tailPlan.headTopSeq,
+            tailPlan.headMinSeq,
+            newFloor,
+          ],
+          combinedTail,
+        );
+        setTargetFloorSeq(newFloor);
+      }
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      setLoadingOlder(false);
+    }
+  }
   return (
     <div className="grid gap-2">
       <h4 className="text-xs font-medium text-faint">{words.triggers}</h4>
-      {error && <Alert>{error}</Alert>}
+      {(error || tailQuery.isError) && (
+        <Alert>{error || String(tailQuery.error)}</Alert>
+      )}
       <ul className="grid gap-1 text-xs">
         {(triggers.data ?? []).map((trigger) => (
           <li key={trigger.id} className="flex flex-wrap items-center gap-2">
@@ -680,13 +837,21 @@ function DutyTriggers({
                 ? words.webhook
                 : trigger.kind === "node_event"
                   ? words.nodeEvent
-                  : words.completed}
+                  : trigger.kind === "topic"
+                    ? words.topicTrigger
+                    : words.completed}
             </Badge>
             <span className="min-w-0 break-all font-mono">
               {trigger.kind === "node_event"
                 ? `${trigger.node_id ?? ""} · ${trigger.id}${trigger.from_node ? ` ← ${trigger.from_node}` : ""}`
-                : (trigger.url ?? trigger.source_duty_id)}
+                : trigger.kind === "topic"
+                  ? `${trigger.node ?? ""} / ${trigger.topic ?? ""}`
+                  : (trigger.url ?? trigger.source_duty_id)}
             </span>
+            {trigger.while_busy && trigger.while_busy !== "skip" && (
+              <Badge>{trigger.while_busy}</Badge>
+            )}
+            {trigger.allow_own_events && <Badge>{words.allowOwn}</Badge>}
             {canEdit && trigger.kind === "webhook" && (
               <Button
                 size="sm"
@@ -730,88 +895,254 @@ function DutyTriggers({
         </Hint>
       )}
       {canEdit && (
-        <div className="flex flex-wrap items-end gap-2">
-          <Button
-            size="sm"
-            onClick={() =>
-              void change(async () =>
-                setCreated(
-                  await apiFetch<DutyTrigger>(
+        <div className="grid gap-2">
+          <div className="flex flex-wrap items-end gap-2">
+            <Field label={words.whileBusy}>
+              <NativeSelect
+                aria-label={words.whileBusy}
+                value={whileBusy}
+                onChange={(event) =>
+                  setWhileBusy(event.target.value as WhileBusy)
+                }
+              >
+                <option value="skip">{words.whileBusyOptions.skip}</option>
+                <option value="all">{words.whileBusyOptions.all}</option>
+                <option value="latest_per_key">
+                  {words.whileBusyOptions.latest_per_key}
+                </option>
+              </NativeSelect>
+            </Field>
+            <label className="flex items-center gap-1 text-xs">
+              <input
+                type="checkbox"
+                checked={allowOwnEvents}
+                onChange={(event) => setAllowOwnEvents(event.target.checked)}
+              />
+              {words.allowOwn}
+            </label>
+          </div>
+          <div className="flex flex-wrap items-end gap-2">
+            <Button
+              size="sm"
+              disabled={topicOnlyBusy}
+              onClick={() =>
+                void change(async () =>
+                  setCreated(
+                    await apiFetch<DutyTrigger>(
+                      `/api/duties/${duty}/triggers`,
+                      json({
+                        kind: "webhook",
+                        while_busy: whileBusy,
+                        allow_own_events: allowOwnEvents,
+                      }),
+                    ),
+                  ),
+                )
+              }
+            >
+              {words.addWebhook}
+            </Button>
+            <Field label={`${words.completed} · ${words.source}`}>
+              <Input
+                className="font-mono"
+                value={source}
+                onChange={(event) => setSource(event.target.value)}
+              />
+            </Field>
+            <Button
+              size="sm"
+              disabled={!source.trim() || topicOnlyBusy}
+              onClick={() =>
+                void change(() =>
+                  apiFetch(
                     `/api/duties/${duty}/triggers`,
-                    json({ kind: "webhook" }),
+                    json({
+                      kind: "duty_completed",
+                      source_duty_id: source.trim(),
+                      while_busy: whileBusy,
+                      allow_own_events: allowOwnEvents,
+                    }),
                   ),
-                ),
-              )
-            }
-          >
-            {words.addWebhook}
-          </Button>
-          <Field label={`${words.completed} · ${words.source}`}>
-            <Input
-              className="font-mono"
-              value={source}
-              onChange={(event) => setSource(event.target.value)}
-            />
-          </Field>
-          <Button
-            size="sm"
-            disabled={!source.trim()}
-            onClick={() =>
-              void change(() =>
-                apiFetch(
-                  `/api/duties/${duty}/triggers`,
-                  json({
-                    kind: "duty_completed",
-                    source_duty_id: source.trim(),
-                  }),
-                ),
-              )
-            }
-          >
-            {words.addCompleted}
-          </Button>
-          <Field label={`${words.nodeEvent} · ${words.fromNode}`}>
-            <Input
-              className="font-mono"
-              value={fromNode}
-              placeholder="aidash://…"
-              onChange={(event) => setFromNode(event.target.value)}
-            />
-          </Field>
-          <Button
-            size="sm"
-            onClick={() =>
-              void change(() =>
-                apiFetch(
-                  `/api/duties/${duty}/triggers`,
-                  json(
-                    fromNode.trim()
-                      ? { kind: "node_event", from_node: fromNode.trim() }
-                      : { kind: "node_event" },
+                )
+              }
+            >
+              {words.addCompleted}
+            </Button>
+            <Field label={`${words.nodeEvent} · ${words.fromNode}`}>
+              <Input
+                className="font-mono"
+                value={fromNode}
+                placeholder="aidash://…"
+                onChange={(event) => setFromNode(event.target.value)}
+              />
+            </Field>
+            <Button
+              size="sm"
+              disabled={topicOnlyBusy}
+              onClick={() =>
+                void change(() =>
+                  apiFetch(
+                    `/api/duties/${duty}/triggers`,
+                    json({
+                      ...(fromNode.trim()
+                        ? { kind: "node_event", from_node: fromNode.trim() }
+                        : { kind: "node_event" }),
+                      while_busy: whileBusy,
+                      allow_own_events: allowOwnEvents,
+                    }),
                   ),
-                ),
-              )
-            }
-          >
-            {words.addNodeEvent}
-          </Button>
+                )
+              }
+            >
+              {words.addNodeEvent}
+            </Button>
+          </div>
+          {topicOnlyBusy && <Hint>{words.latestPerKeyTopicOnly}</Hint>}
+          <div className="flex flex-wrap items-end gap-2">
+            <Field label={`${words.topicTrigger} · ${words.topicNode}`}>
+              <Input
+                className="font-mono"
+                value={topicNode}
+                placeholder="quiet-falcon-4f8k2m1z"
+                onChange={(event) => setTopicNode(event.target.value)}
+              />
+            </Field>
+            <Field label={`${words.topicTrigger} · ${words.topic}`}>
+              <Input
+                className="font-mono"
+                value={topicName}
+                placeholder="builds"
+                onChange={(event) => setTopicName(event.target.value)}
+              />
+            </Field>
+            <Button
+              size="sm"
+              disabled={!topicNode.trim() || !topicName.trim()}
+              onClick={() =>
+                void change(() =>
+                  apiFetch(
+                    `/api/duties/${duty}/triggers`,
+                    json({
+                      kind: "topic",
+                      node: topicNode.trim(),
+                      topic: topicName.trim(),
+                      while_busy: whileBusy,
+                      allow_own_events: allowOwnEvents,
+                    }),
+                  ),
+                )
+              }
+            >
+              {words.addTopic}
+            </Button>
+          </div>
         </div>
       )}
       {canEdit &&
         (triggers.data ?? []).some(
           (trigger) => trigger.kind === "node_event",
         ) && <Hint>{words.nodeEventHint}</Hint>}
-      <h4 className="text-xs font-medium text-faint">{words.events}</h4>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <h4 className="text-xs font-medium text-faint">{words.events}</h4>
+          {waitingCount > 0 && (
+            <Badge role="status">
+              {words.waitingSummary(
+                waitingCount,
+                oldestWaitingAt
+                  ? formatTime(oldestWaitingAt, locale, timeZone)
+                  : "",
+                formatWaitingDuration(oldestWaitingAt, ja),
+              )}
+            </Badge>
+          )}
+        </div>
+        <NativeSelect
+          aria-label={words.outcomeFilter}
+          value={outcomeFilter}
+          onChange={(event) => setOutcomeFilter(event.target.value)}
+        >
+          <option value="all">{words.allOutcomes}</option>
+          <option value="pending">pending</option>
+          <option value="started">started</option>
+          <option value="delivered">delivered</option>
+          <option value="failed">failed</option>
+          <option value="skipped">skipped</option>
+          <option value="filtered">filtered</option>
+          <option value="superseded">superseded</option>
+          <option value="routing">routing</option>
+          <option value="dropped">dropped</option>
+          <option value="acted">acted</option>
+        </NativeSelect>
+      </div>
       <ul className="grid gap-1 text-xs">
-        {(events.data ?? []).map((event) => (
-          <li key={event.id} className="flex flex-wrap gap-2">
-            <span className="font-mono tabular">
-              {formatTime(event.received_at, locale, timeZone)}
-            </span>
-            <span>{eventLabel(event, ja)}</span>
-          </li>
-        ))}
+        {visibleEvents.map((event) => {
+          const blockReason = redeliverBlockReason(event);
+          return (
+            <li
+              key={event.id}
+              data-event-id={event.id}
+              className="flex flex-wrap items-center gap-2"
+            >
+              <span className="font-mono tabular">
+                {formatTime(event.received_at, locale, timeZone)}
+              </span>
+              <span className="font-mono text-faint">{event.id}</span>
+              {event.source && <Badge>{event.source}</Badge>}
+              {event.topic && <span className="font-mono">{event.topic}</span>}
+              {event.event_key && (
+                <span className="font-mono text-faint">
+                  [{event.event_key}]
+                </span>
+              )}
+              <span>{eventLabel(event, ja)}</span>
+              {event.redelivered_from && (
+                <span className="font-mono text-faint">
+                  ({words.redeliveredFrom}: {event.redelivered_from})
+                </span>
+              )}
+              {event.payload_visible === false && (
+                <span className="text-faint">({words.payloadHidden})</span>
+              )}
+              {canRedeliver && blockReason === null && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() =>
+                    void change(() =>
+                      apiFetch(
+                        `/api/duties/${duty}/events/${event.id}/redeliver`,
+                        { method: "POST" },
+                      ),
+                    )
+                  }
+                >
+                  {words.redeliver}
+                </Button>
+              )}
+              {canRedeliver &&
+                (blockReason === "chain_too_deep" ||
+                  blockReason === "quota_discarded") && (
+                  <span className="text-faint">
+                    {words.redeliverBlocked[blockReason]}
+                  </span>
+                )}
+            </li>
+          );
+        })}
       </ul>
+      {canLoadOlder && (
+        <div>
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={loadingOlder}
+            onClick={() => void loadOlder()}
+          >
+            {words.loadOlder}
+          </Button>
+        </div>
+      )}
     </div>
   );
 }
@@ -1071,6 +1402,18 @@ function DutyEditor({
             value={form.watcherEveryMinutes}
             onChange={(event) => set("watcherEveryMinutes", event.target.value)}
           />
+        </Field>
+        <Field label={words.watcherWhileBusy}>
+          <NativeSelect
+            aria-label={words.watcherWhileBusy}
+            value={form.watcherWhileBusy}
+            onChange={(event) =>
+              set("watcherWhileBusy", event.target.value as "skip" | "all")
+            }
+          >
+            <option value="skip">skip</option>
+            <option value="all">all</option>
+          </NativeSelect>
         </Field>
       </ScriptFields>
       {tried && problems.length > 0 && (

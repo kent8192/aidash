@@ -71,6 +71,16 @@ impl RunControlScope for Scope<'_> {
 			credential_id: self.access.identity.credential_id,
 		}
 	}
+	fn is_human(&self) -> bool {
+		self.access.subjects.as_slice() == [self.access.identity.subject.as_str()]
+			&& self
+				.access
+				.snapshot
+				.bundle
+				.subjects
+				.get(&self.access.identity.subject)
+				.is_some_and(|s| s.kind == aidash_domain::policy::SubjectKind::User)
+	}
 	fn set_context(&mut self, context: Value) {
 		self.access.context = context;
 	}
@@ -227,6 +237,13 @@ impl RunControlScope for Scope<'_> {
 		self.federation
 			.store
 			.control_in(&mut self.access.tx, id, RunControlAction::Resume)
+			.await
+			.map_err(Into::into)
+	}
+	async fn recompact_run(&mut self, id: Uuid, pause_id: Uuid) -> Result<RunInspection> {
+		self.federation
+			.store
+			.recompact_in(&mut self.access.tx, id, pause_id)
 			.await
 			.map_err(Into::into)
 	}

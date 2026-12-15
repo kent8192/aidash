@@ -30,6 +30,6 @@ pub use scratch_spaces::{ScratchSpace, ScratchSpaceMember, ScratchSpaceSettings}
 mod duties;
 pub(crate) mod duty_plan_waits;
 pub use duties::{
-	DutyBookingRecord, DutyEventRecord, DutyRecord, DutyScriptRunRecord, DutyScriptVersionRecord,
-	DutyTickRecord, DutyTriggerRecord,
+	DutyBookingRecord, DutyDelayedEventRecord, DutyEventRecord, DutyRecord, DutyScriptRunRecord,
+	DutyScriptVersionRecord, DutyTickRecord, DutyTriggerRecord,
 };

@@ -70,11 +70,51 @@ pub enum Confirmation {
 	ExitPoint(String),
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Change {
 	pub revision: u64,
 	pub operations: Vec<Operation>,
+}
+
+/// Wire envelope for `task_plan_apply` documents: accepts optional per-Task
+/// migrations without altering [`Change`]'s fields or derived JSON Schema.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChangeEnvelope {
+	revision: u64,
+	operations: Vec<Operation>,
+	#[serde(default, deserialize_with = "deserialize_optional_migrations")]
+	migrations: BTreeMap<String, super::migration::Plan>,
+}
+
+fn deserialize_optional_migrations<'de, D>(
+	deserializer: D,
+) -> Result<BTreeMap<String, super::migration::Plan>, D::Error>
+where
+	D: serde::Deserializer<'de>,
+{
+	let map = Option::<BTreeMap<String, super::migration::Plan>>::deserialize(deserializer)?
+		.unwrap_or_default();
+	if map.keys().any(|id| id.trim().is_empty()) {
+		return Err(serde::de::Error::custom(
+			"Migration Task ID keys must be nonempty.",
+		));
+	}
+	Ok(map)
+}
+
+impl<'de> Deserialize<'de> for Change {
+	fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+	where
+		D: serde::Deserializer<'de>,
+	{
+		let envelope = ChangeEnvelope::deserialize(deserializer)?;
+		Ok(Self {
+			revision: envelope.revision,
+			operations: envelope.operations,
+		})
+	}
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
@@ -149,6 +189,16 @@ pub struct Transition {
 
 impl ActivePlan {
 	pub fn transition(&self, change: Change) -> Result<Transition, Vec<Violation>> {
+		self.transition_with_migrations(change, &BTreeSet::new())
+	}
+
+	/// Validate and apply `change` atomically, treating Tasks in `migrated_tasks`
+	/// as running Team reconfigurations even when their Topology document is unchanged.
+	pub fn transition_with_migrations(
+		&self,
+		change: Change,
+		migrated_tasks: &BTreeSet<String>,
+	) -> Result<Transition, Vec<Violation>> {
 		fn invalid(code: &'static str, id: &str, reason: &str) -> Vec<Violation> {
 			vec![Violation::new(
 				Rule::Form,
@@ -164,7 +214,7 @@ impl ActivePlan {
 				"The Task plan revision changed.",
 			));
 		}
-		if change.operations.is_empty() {
+		if change.operations.is_empty() && migrated_tasks.is_empty() {
 			return Err(invalid(
 				"empty_task_change",
 				"",
@@ -203,9 +253,10 @@ impl ActivePlan {
 					} else {
 						let mut original = entry.task.clone();
 						original.parent.clone_from(&task.parent);
+						let topology_changed = serde_json::to_value(&original.topology).ok()
+							!= serde_json::to_value(&task.topology).ok();
 						if entry.execution == Execution::Running
-							&& serde_json::to_value(&original.topology).ok()
-								!= serde_json::to_value(&task.topology).ok()
+							&& (topology_changed || migrated_tasks.contains(&task.id))
 						{
 							if task.topology.is_none() {
 								return Err(invalid(
@@ -283,6 +334,35 @@ impl ActivePlan {
 				}
 			}
 		}
+		for id in migrated_tasks {
+			if id.trim().is_empty() {
+				return Err(invalid(
+					"unknown_active_task",
+					id,
+					"Migration Task ID must be nonempty.",
+				));
+			}
+			let entry = plan
+				.entries
+				.get(id)
+				.filter(|entry| entry.retired.is_none())
+				.ok_or_else(|| invalid("unknown_active_task", id, "Choose an active Task."))?;
+			if admit.contains(id) || entry.execution != Execution::Running {
+				return Err(invalid(
+					"task_migration_not_running",
+					id,
+					"Only an already running Task can migrate work.",
+				));
+			}
+			if entry.task.topology.is_none() {
+				return Err(invalid(
+					"task_topology_required",
+					id,
+					"Choose a Topology for the running Task.",
+				));
+			}
+			reconfigure.insert(id.clone());
+		}
 		let active = TaskPlan {
 			tasks: plan
 				.entries
@@ -291,7 +371,13 @@ impl ActivePlan {
 				.map(|entry| entry.task.clone())
 				.collect(),
 		};
-		let violations = validate(&active);
+		let retired: BTreeSet<&str> = plan
+			.entries
+			.iter()
+			.filter(|(_, entry)| entry.retired.is_some())
+			.map(|(id, _)| id.as_str())
+			.collect();
+		let violations = validate_with_retired(&active, &retired);
 		if !violations.is_empty() {
 			return Err(violations);
 		}
@@ -418,12 +504,100 @@ pub fn decode(input: &str) -> Result<TaskPlan, Vec<Violation>> {
 }
 
 pub fn decode_change(input: &str) -> Result<Change, Vec<Violation>> {
-	decode_document(
-		input,
-		&super::form::CHANGE,
-		"operations",
-		&["/task", "/successor"],
-	)
+	decode_change_with_migrations(input).map(|(change, _)| change)
+}
+
+/// Decode a `task_plan_apply` document along with its optional per-Task
+/// migration plans without dropping invalid fields.
+pub fn decode_change_with_migrations(
+	input: &str,
+) -> Result<(Change, BTreeMap<String, super::migration::Plan>), Vec<Violation>> {
+	if input.len() > MAX_DOCUMENT_BYTES {
+		return Err(vec![Violation::new(
+			Rule::Form,
+			"document_size",
+			"",
+			"Shorten the Task plan to at most 256 KiB of UTF-8 JSON.",
+		)]);
+	}
+	serde_json::from_str::<ChangeEnvelope>(input)
+		.map(|envelope| {
+			(
+				Change {
+					revision: envelope.revision,
+					operations: envelope.operations,
+				},
+				envelope.migrations,
+			)
+		})
+		.map_err(|error| {
+			let mut violations = Vec::new();
+			if error.is_data()
+				&& let Ok(value) = serde_json::from_str::<serde_json::Value>(input)
+			{
+				if let Some(items) = value["operations"].as_array() {
+					for (index, item) in items.iter().enumerate() {
+						for field in ["/task", "/successor"] {
+							let path = format!("{field}/topology");
+							if let Some(doc) = item.pointer(&path) {
+								let prefix = format!("/operations/{index}{path}");
+								super::form::topology_repairs(doc, &prefix, &mut violations);
+							}
+						}
+					}
+				}
+				let mut explain_value = value;
+				let migrations_value = explain_value
+					.as_object_mut()
+					.and_then(|map| map.remove("migrations"));
+				super::form::CHANGE.explain(&explain_value, &mut violations);
+				if let Some(migrations_value) = migrations_value
+					&& !migrations_value.is_null()
+				{
+					explain_migrations(&migrations_value, &mut violations);
+				}
+			}
+			if violations.is_empty() {
+				violations.push(Violation::new(
+					Rule::Form,
+					"task_plan_document",
+					"",
+					error.to_string(),
+				));
+			}
+			violations
+		})
+}
+
+fn explain_migrations(value: &serde_json::Value, violations: &mut Vec<Violation>) {
+	let Some(map) = value.as_object() else {
+		violations.push(Violation::new(
+			Rule::Form,
+			"invalid_task_migrations",
+			"/migrations",
+			"Supply an object mapping Task IDs to migration plans.",
+		));
+		return;
+	};
+	for (task_id, plan_value) in map {
+		if task_id.trim().is_empty() {
+			violations.push(Violation::new(
+				Rule::Form,
+				"invalid_task_migrations",
+				"/migrations",
+				"Migration Task ID keys must be nonempty.",
+			));
+			continue;
+		}
+		if let Err(error) = serde_json::from_value::<super::migration::Plan>(plan_value.clone()) {
+			violations.push(Violation::new(
+				Rule::Form,
+				"invalid_task_migrations",
+				format!("/migrations/{task_id}"),
+				format!("Invalid Task migration plan: {error}"),
+			));
+		}
+	}
 }
 
 fn decode_document<T: serde::de::DeserializeOwned>(
@@ -484,15 +658,23 @@ pub fn change_schema() -> &'static serde_json::Value {
 /// Check containment and dependencies independently. Containment determines
 /// when a parent finishes. An output can be confirmed while its producer runs.
 pub fn validate(plan: &TaskPlan) -> Vec<Violation> {
-	validate_graph(plan, false)
+	validate_graph(plan, false, &BTreeSet::new())
 }
 
 /// The Playbook host must also start a parent before appending its children.
 pub(crate) fn validate_playbook(plan: &TaskPlan) -> Vec<Violation> {
-	validate_graph(plan, true)
+	validate_graph(plan, true, &BTreeSet::new())
 }
 
-fn validate_graph(plan: &TaskPlan, parent_before_child: bool) -> Vec<Violation> {
+fn validate_with_retired(plan: &TaskPlan, retired: &BTreeSet<&str>) -> Vec<Violation> {
+	validate_graph(plan, false, retired)
+}
+
+fn validate_graph(
+	plan: &TaskPlan,
+	parent_before_child: bool,
+	retired: &BTreeSet<&str>,
+) -> Vec<Violation> {
 	let mut violations = Vec::new();
 	let mut by_id = BTreeMap::new();
 	for (index, task) in plan.tasks.iter().enumerate() {
@@ -584,11 +766,18 @@ fn validate_graph(plan: &TaskPlan, parent_before_child: bool) -> Vec<Violation> 
 				));
 			}
 			let Some(&target) = by_id.get(dependency.producer.as_str()) else {
+				if dependency.version.is_some() && retired.contains(dependency.producer.as_str()) {
+					continue;
+				}
 				violations.push(Violation::new(
 					Rule::Form,
 					"unknown_task_producer",
 					format!("{path}/producer"),
-					"The producer must name a Task in this plan.",
+					if retired.contains(dependency.producer.as_str()) {
+						"The producer was retired; resolve this open wait with an active producer."
+					} else {
+						"The producer must name a Task in this plan."
+					},
 				));
 				continue;
 			};
@@ -687,3 +876,292 @@ pub(super) fn find_cycle(graph: &[Vec<usize>]) -> Option<Vec<usize>> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod migration_tests {
+	use super::*;
+	use serde_json::json;
+
+	fn worker_topology(agent: &str) -> Topology {
+		serde_json::from_value(json!({
+			"participants": [{"id": "worker", "agent": agent, "why": "Worker"}],
+			"threads": [],
+			"entry_points": ["worker"],
+			"exit_points": ["worker"],
+			"why_entry_exit": "Worker produces the deliverable."
+		}))
+		.unwrap()
+	}
+
+	fn planned(id: &str, agent: &str) -> PlannedTask {
+		PlannedTask {
+			id: id.into(),
+			parent: None,
+			deliverable: format!("{id} deliverable"),
+			completion_criteria: format!("{id} criteria"),
+			required_byproducts: vec![],
+			approvals: vec![],
+			duty_observation: None,
+			topology: Some(worker_topology(agent)),
+			dependencies: vec![],
+		}
+	}
+
+	#[test]
+	fn decode_change_preserves_schema_and_rejects_invalid_migrations() {
+		let schema = change_schema();
+		assert!(schema["properties"].get("migrations").is_none());
+
+		let valid = json!({
+			"revision": 1,
+			"operations": [],
+			"migrations": {
+				"draft": {
+					"id": "mig-1",
+					"reason": "Rebalance",
+					"evidence": "Queue grew",
+					"mappings": [{
+						"sources": ["piece-1-0"],
+						"destinations": [{"holder": "worker", "instruction": "Continue"}]
+					}]
+				}
+			}
+		});
+		let (change, migrations) = decode_change_with_migrations(&valid.to_string()).unwrap();
+		assert_eq!(change.revision, 1);
+		assert!(migrations.contains_key("draft"));
+		assert!(serde_json::from_value::<Change>(valid).is_ok());
+
+		for bad in [
+			json!({"revision": 1, "operations": [], "migrations": "bad"}),
+			json!({"revision": 1, "operations": [], "migrations": {"": {"id": "m", "reason": "r", "evidence": "e", "mappings": []}}}),
+			json!({"revision": 1, "operations": [], "migrations": {"draft": {"id": "m", "reason": "r", "evidence": "e", "mappings": [], "approve_migration": true}}}),
+			json!({"revision": 1, "operations": [], "migrations": {"draft": {"id": "m", "reason": "r", "evidence": "e", "mappings": []}}, "extra": true}),
+		] {
+			let violations = decode_change_with_migrations(&bad.to_string()).unwrap_err();
+			assert!(!violations.is_empty(), "{bad}");
+			assert!(serde_json::from_value::<Change>(bad).is_err());
+		}
+	}
+
+	#[test]
+	fn confirmed_historical_dependencies_survive_retirement_while_open_waits_fail() {
+		let mut producer = planned("a", "writer@1");
+		let mut consumer = planned("b", "reviewer@1");
+		let version = Uuid::from_u128(42);
+		consumer.dependencies.push(TaskDependency {
+			producer: "a".into(),
+			result: "draft".into(),
+			confirmed_by: Confirmation::Conductor,
+			version: Some(version),
+		});
+		let mut plan = ActivePlan::default()
+			.transition(Change {
+				revision: 0,
+				operations: vec![Operation::Append {
+					task: producer.clone(),
+				}],
+			})
+			.ok()
+			.unwrap()
+			.plan;
+		plan.entries.get_mut("a").unwrap().execution = Execution::Finished;
+		plan = plan
+			.transition(Change {
+				revision: 1,
+				operations: vec![Operation::Append { task: consumer }],
+			})
+			.ok()
+			.unwrap()
+			.plan;
+		plan.entries.get_mut("b").unwrap().execution = Execution::Running;
+
+		// Retire "a" into "a1" + "a2"; consumer "b"'s confirmed version of "a" stays intact.
+		let mut a1 = planned("a1", "writer@1");
+		a1.dependencies.push(TaskDependency {
+			producer: "a".into(),
+			result: "draft".into(),
+			confirmed_by: Confirmation::Conductor,
+			version: Some(version),
+		});
+		let a2 = planned("a2", "writer@1");
+		let retired = plan
+			.transition(Change {
+				revision: 2,
+				operations: vec![
+					Operation::Replace {
+						id: "a".into(),
+						reason: "Split into a1 and a2".into(),
+						successor: Some(a1),
+					},
+					Operation::Append { task: a2 },
+				],
+			})
+			.ok()
+			.unwrap();
+		assert!(retired.plan.entries["a"].retired.is_some());
+		assert_eq!(
+			retired.plan.entries["b"].task.dependencies[0].version,
+			Some(version)
+		);
+
+		// An open wait (version: None) pointing at retired "a" must be rejected.
+		let mut open_waiter = planned("open", "reviewer@1");
+		open_waiter.dependencies.push(TaskDependency {
+			producer: "a".into(),
+			result: "draft".into(),
+			confirmed_by: Confirmation::Conductor,
+			version: None,
+		});
+		let mut ready_plan = retired.plan.clone();
+		ready_plan.entries.insert(
+			"open".into(),
+			PlanEntry {
+				task: open_waiter,
+				execution: Execution::Ready,
+				stop_reason: None,
+				replaced_by: None,
+				retired: None,
+				started_at: None,
+				last_change_at: None,
+			},
+		);
+		producer.id = "x".into();
+		let violations = ready_plan
+			.transition(Change {
+				revision: ready_plan.revision,
+				operations: vec![Operation::Append { task: producer }],
+			})
+			.err()
+			.unwrap();
+		assert_eq!(violations[0].code, "unknown_task_producer");
+	}
+
+	#[test]
+	fn running_tasks_require_stopped_fence_before_replace_and_allow_unchanged_topology_migrations()
+	{
+		let task = planned("draft", "writer@1");
+		let mut plan = ActivePlan::default()
+			.transition(Change {
+				revision: 0,
+				operations: vec![Operation::Append { task: task.clone() }],
+			})
+			.ok()
+			.unwrap()
+			.plan;
+		plan.entries.get_mut("draft").unwrap().execution = Execution::Stopping;
+		let stopped_fence = plan
+			.transition(Change {
+				revision: 1,
+				operations: vec![Operation::Replace {
+					id: "draft".into(),
+					reason: "Replace stalled task".into(),
+					successor: Some(planned("draft2", "writer@1")),
+				}],
+			})
+			.err()
+			.unwrap();
+		assert_eq!(stopped_fence[0].code, "task_stop_pending");
+
+		plan.entries.get_mut("draft").unwrap().execution = Execution::Running;
+		let migrated = BTreeSet::from(["draft".to_owned()]);
+		let transition = plan
+			.transition_with_migrations(
+				Change {
+					revision: 1,
+					operations: vec![],
+				},
+				&migrated,
+			)
+			.ok()
+			.unwrap();
+		assert_eq!(transition.reconfigure, migrated);
+		assert_eq!(transition.plan.revision, 2);
+
+		// Stopping and migrating the same task in one change is refused.
+		let conflict = plan
+			.transition_with_migrations(
+				Change {
+					revision: 1,
+					operations: vec![Operation::Stop {
+						id: "draft".into(),
+						reason: "Withdraw".into(),
+					}],
+				},
+				&migrated,
+			)
+			.err()
+			.unwrap();
+		assert_eq!(conflict[0].code, "task_reconfigure_and_stop");
+
+		// Immutable contract: Edit with migration cannot rewrite deliverable or dependencies.
+		let mut altered = task.clone();
+		altered.deliverable = "Different deliverable".into();
+		let contract_err = plan
+			.transition_with_migrations(
+				Change {
+					revision: 1,
+					operations: vec![Operation::Edit { task: altered }],
+				},
+				&migrated,
+			)
+			.err()
+			.unwrap();
+		assert_eq!(contract_err[0].code, "task_already_started");
+
+		// Combining two stopped tasks into one successor preserves historical dependencies on both.
+		let mut pair_plan = ActivePlan::default()
+			.transition(Change {
+				revision: 0,
+				operations: vec![
+					Operation::Append {
+						task: planned("left", "writer@1"),
+					},
+					Operation::Append {
+						task: planned("right", "writer@1"),
+					},
+				],
+			})
+			.ok()
+			.unwrap()
+			.plan;
+		pair_plan.entries.get_mut("left").unwrap().execution = Execution::Stopped;
+		pair_plan.entries.get_mut("right").unwrap().execution = Execution::Stopped;
+		let mut combined = planned("combined", "writer@1");
+		combined.dependencies = vec![
+			TaskDependency {
+				producer: "left".into(),
+				result: "part-a".into(),
+				confirmed_by: Confirmation::Conductor,
+				version: Some(Uuid::from_u128(10)),
+			},
+			TaskDependency {
+				producer: "right".into(),
+				result: "part-b".into(),
+				confirmed_by: Confirmation::Conductor,
+				version: Some(Uuid::from_u128(11)),
+			},
+		];
+		let merged = pair_plan
+			.transition(Change {
+				revision: 1,
+				operations: vec![
+					Operation::Replace {
+						id: "left".into(),
+						reason: "Combine left and right".into(),
+						successor: Some(combined),
+					},
+					Operation::Replace {
+						id: "right".into(),
+						reason: "Combine into combined".into(),
+						successor: None,
+					},
+				],
+			})
+			.ok()
+			.unwrap();
+		assert!(merged.plan.entries["left"].retired.is_some());
+		assert!(merged.plan.entries["right"].retired.is_some());
+		assert_eq!(merged.admit, BTreeSet::from(["combined".to_owned()]));
+	}
+}

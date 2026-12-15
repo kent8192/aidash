@@ -21,8 +21,14 @@ pub struct SemanticPoint {
 	pub entry: ForeignKeyField<crate::apps::knowledge::models::SemanticEntry>,
 	#[field(field_type = "text", null = true)]
 	pub content_digest: Option<String>,
-	#[field(field_type = "text")]
-	pub collection: String,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_column = "collection",
+		db_constraint = "semantic_points_collection_fkey",
+		db_index = false
+	)]
+	pub collection: ForeignKeyField<crate::apps::knowledge::models::SemanticCollection>,
 	#[field(default = false)]
 	pub retired: bool,
 	#[field(field_type = "text", null = true)]
@@ -35,6 +41,6 @@ pub struct SemanticPoint {
 
 impl SemanticPoint {
 	pub fn collection_record_id(&self) -> String {
-		self.collection.clone()
+		self.collection_id.clone()
 	}
 }

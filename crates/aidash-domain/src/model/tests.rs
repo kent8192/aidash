@@ -540,3 +540,130 @@ fn stored_models_keep_the_best_known_provider_maximum() {
 		);
 	}
 }
+
+/// Each wire route has its own Exposure Entry switch, and none is on until its
+/// live probe passes (ADR 0188).
+#[rstest::rstest]
+#[case::anthropic_chat(
+	"openrouter",
+	None,
+	"anthropic/claude-haiku-5.5",
+	Some(ExposureRoute::OpenRouterChatAnthropic)
+)]
+#[case::other_chat(
+	"openrouter",
+	None,
+	"openai/gpt-6.1-terra",
+	Some(ExposureRoute::OpenRouterChat)
+)]
+#[case::responses(
+	"openrouter",
+	Some("responses"),
+	"openai/gpt-6.1-terra",
+	Some(ExposureRoute::OpenRouterResponses)
+)]
+#[case::keyless("openai_compatible", None, "anthropic/claude-haiku-5.5", None)]
+fn exposure_routes_are_off_until_probed(
+	#[case] provider: &str,
+	#[case] wire_api: Option<&str>,
+	#[case] model_id: &str,
+	#[case] route: Option<ExposureRoute>,
+) {
+	let mut config = grant_model(provider, provider == "openrouter", None);
+	config.model_id = model_id.into();
+	if wire_api.is_some() {
+		config.wire_api = Some(WireApi::Responses);
+	}
+	assert_eq!(config.exposure_route(), route);
+	assert_eq!(
+		config.supports_in_history_exposure(),
+		route.is_some_and(|route| IN_HISTORY_EXPOSURE_ROUTES.contains(&route))
+	);
+	assert!(
+		IN_HISTORY_EXPOSURE_ROUTES.is_empty(),
+		"no route is enabled before its probe"
+	);
+}
+
+#[rstest::rstest]
+#[case::below_automatic_ceiling(272_000, None, 272_000)]
+#[case::at_automatic_ceiling(400_000, None, 400_000)]
+#[case::above_automatic_ceiling(872_000, None, 400_000)]
+#[case::maximum_on_smaller_window(272_000, Some(json!("maximum")), 272_000)]
+#[case::maximum_on_large_window(872_000, Some(json!("maximum")), 872_000)]
+#[case::custom_equal_to_window(272_000, Some(json!(272_000)), 272_000)]
+#[case::custom_positive(872_000, Some(json!(500_000)), 500_000)]
+#[case::custom_one(272_000, Some(json!(1)), 1)]
+#[case::null_uses_automatic(872_000, Some(Value::Null), 400_000)]
+fn compaction_threshold_resolves_per_setting_and_context_window(
+	#[case] context_window: usize,
+	#[case] threshold: Option<Value>,
+	#[case] expected: usize,
+) {
+	let mut raw = json!({
+		"provider": "openrouter",
+		"model_id": "openai/gpt-5.4",
+		"endpoint": "https://openrouter.ai/api/v1",
+		"provider_credential": "openrouter",
+		"context_window": context_window,
+		"provider_max_output_tokens": 128_000,
+		"modalities": ["text"],
+		"cost": {},
+	});
+	if let Some(value) = &threshold {
+		raw["compaction_threshold"] = value.clone();
+	}
+	let model: ModelConfig = serde_json::from_value(raw.clone()).unwrap();
+	model.validate_compaction_threshold().unwrap();
+	assert_eq!(model.compaction_threshold(), expected);
+	let serialized = serde_json::to_value(&model).unwrap();
+	match threshold {
+		None | Some(Value::Null) => assert!(serialized.get("compaction_threshold").is_none()),
+		Some(value) => assert_eq!(serialized["compaction_threshold"], value),
+	}
+	let stored = ModelConfig::from_stored(raw).unwrap();
+	assert_eq!(stored.compaction_threshold(), expected);
+}
+
+#[rstest::rstest]
+#[case::zero(272_000, json!(0))]
+#[case::above_window(272_000, json!(272_001))]
+fn compaction_threshold_rejects_zero_or_values_above_context_window(
+	#[case] context_window: usize,
+	#[case] threshold: Value,
+) {
+	let model: ModelConfig = serde_json::from_value(json!({
+		"provider": "chatgpt",
+		"model_id": "gpt-fixture",
+		"endpoint": "https://api.openai.com/v1",
+		"plan_connection": "chatgpt",
+		"context_window": context_window,
+		"provider_max_output_tokens": 128_000,
+		"modalities": ["text"],
+		"cost": {},
+		"compaction_threshold": threshold,
+	}))
+	.unwrap();
+	assert!(model.validate_compaction_threshold().is_err());
+}
+
+#[rstest::rstest]
+#[case::automatic_string(json!("automatic"))]
+#[case::unknown_string(json!("custom"))]
+#[case::negative(json!(-1))]
+#[case::float(json!(272000.5))]
+#[case::boolean(json!(true))]
+#[case::numeric_string(json!("272000"))]
+fn compaction_threshold_rejects_invalid_wire_representations(#[case] threshold: Value) {
+	let raw = json!({
+		"provider": "openai_compatible",
+		"model_id": "fixture",
+		"endpoint": "https://example.test/v1",
+		"context_window": 272_000,
+		"provider_max_output_tokens": 4096,
+		"modalities": ["text"],
+		"cost": {},
+		"compaction_threshold": threshold,
+	});
+	assert!(serde_json::from_value::<ModelConfig>(raw).is_err());
+}

@@ -4,7 +4,9 @@
 //! when the Run's sessions close. `${PLUGIN_DATA}` is restored before a plugin's first session in
 //! the Run and saved, after a check, when they close.
 use crate::{
-	Error, Result, mcp_listing,
+	Error, Result,
+	capabilities::pod::files as pod_files,
+	mcp_listing,
 	ports::{
 		capabilities::execution_pod::{
 			CommandRefusal, CommandRequest, ExecutionPodError, ExecutionPodErrorCode,
@@ -129,33 +131,43 @@ impl Session {
 }
 
 /// Why a session could not start: a cause code for a finding or a not-delivered call.
-struct Setup(String);
+enum Setup {
+	Cause(String),
+	CapacityPending(crate::CapacityPending),
+}
 impl Setup {
 	fn new(cause: &str) -> Self {
-		Self(cause.to_owned())
+		Self::Cause(cause.to_owned())
+	}
+	fn cause(self) -> String {
+		match self {
+			Self::Cause(cause) => cause,
+			Self::CapacityPending(pending) => pending.reason,
+		}
 	}
 }
 impl From<Error> for Setup {
 	fn from(error: Error) -> Self {
 		match error {
-			Error::Invalid(cause) if !cause.contains(' ') => Self(cause),
+			Error::TaskPodCapacityPending(pending) => Self::CapacityPending(pending),
+			Error::Invalid(cause) if !cause.contains(' ') => Self::Cause(cause),
 			_ => Self::new(START_FAILED),
 		}
 	}
 }
 impl From<ListFailure> for Setup {
 	fn from(failure: ListFailure) -> Self {
-		Self(failure.to_string())
+		Self::Cause(failure.to_string())
 	}
 }
 impl From<ExecutionPodError> for Setup {
 	fn from(error: ExecutionPodError) -> Self {
 		match error {
-			ExecutionPodError::Remote { code, .. } => Self(code.to_string()),
+			ExecutionPodError::Remote { code, .. } => Self::Cause(code.to_string()),
 			ExecutionPodError::Transport(Error::Port(error))
 				if error.is::<crate::ports::capabilities::execution_pod::RunnerTimeout>() =>
 			{
-				Self(format!("runner_timeout: {error}"))
+				Self::Cause(format!("runner_timeout: {error}"))
 			}
 			ExecutionPodError::Transport(_) => Self::new(START_FAILED),
 		}
@@ -418,6 +430,19 @@ impl RunStdio {
 			return Err(Setup::new(STDIO_UNAVAILABLE));
 		};
 		if old == next {
+			// In-place Task Layer growth keeps the fence but changes the placed
+			// capacity, and the Runner refuses the earlier one. The same Pod
+			// generation still runs the sessions, so adopt the new placement
+			// without restarting them.
+			let mut state = entry.state.lock().await;
+			let resized = !state.closed
+				&& state.pod.as_ref().is_some_and(|pod| {
+					pod.runtime.execution_fence() == Some(old)
+						&& pod.settings.capacity() != current.settings.capacity()
+				});
+			if resized {
+				state.pod = Some(current);
+			}
 			return Ok(());
 		}
 		if old.pod_id != next.pod_id
@@ -513,7 +538,7 @@ impl RunStdio {
 				Err(Error::Forbidden | Error::Unauthorized | Error::AuthorityRefused(_)) => {
 					return Err(Setup::new(REFUSED));
 				}
-				Err(Error::Refused(code)) => return Err(Setup(code.to_ascii_lowercase())),
+				Err(Error::Refused(code)) => return Err(Setup::Cause(code.to_ascii_lowercase())),
 				Err(_) => return Err(Setup::new(START_FAILED)),
 			}
 		}
@@ -533,7 +558,10 @@ impl StdioPluginSessions for RunStdio {
 		let opened = self
 			.open(run, server, config, false)
 			.await
-			.map_err(|Setup(cause)| Error::Invalid(cause))?;
+			.map_err(|setup| match setup {
+				Setup::Cause(cause) => Error::Invalid(cause),
+				Setup::CapacityPending(pending) => Error::TaskPodCapacityPending(pending),
+			})?;
 		Ok(opened
 			.slot
 			.as_ref()
@@ -564,10 +592,13 @@ impl StdioPluginSessions for RunStdio {
 			)));
 		}
 		self.host.admit_call().await?;
-		let mut opened = self
-			.open(run, server, config, true)
-			.await
-			.map_err(|Setup(cause)| not_delivered(&cause))?;
+		let mut opened =
+			self.open(run, server, config, true)
+				.await
+				.map_err(|setup| match setup {
+					Setup::Cause(cause) => not_delivered(&cause),
+					Setup::CapacityPending(pending) => Error::TaskPodCapacityPending(pending),
+				})?;
 		let session = opened.slot.as_mut().expect("session was open");
 		// Every call checks the tool the Run pinned (ADR 0073), not only the call that started
 		// the session: a kept session must not run a tool whose schema changed.
@@ -1010,6 +1041,8 @@ async fn save_data(
 	plugin: &PluginName,
 ) -> std::result::Result<(), String> {
 	let root = stdio_session::plugin_data(run, plugin);
+	// Only the session's live Pod can supply these files. Restarting it here
+	// could replace the saved version with an empty directory.
 	let manifest = pod
 		.runtime
 		.file_manifest(&FileManifestRequest {
@@ -1024,7 +1057,7 @@ async fn save_data(
 			missing_ok: false,
 		})
 		.await
-		.map_err(|error| Setup::from(error).0)?;
+		.map_err(|error| Setup::from(error).cause())?;
 	let prefix = format!("{root}/");
 	let relative: Vec<(&str, u64, &str)> = manifest
 		.files
@@ -1071,7 +1104,7 @@ async fn read(pod: &StdioPod, path: &str, size: u64) -> std::result::Result<Vec<
 				limit: CHUNK as u32,
 			})
 			.await
-			.map_err(|error| Setup::from(error).0)?;
+			.map_err(|error| Setup::from(error).cause())?;
 		bytes.extend(
 			STANDARD
 				.decode(chunk.data.as_bytes())
@@ -1096,9 +1129,9 @@ mod tests;
 
 /// Read a stable, packed plugin version from the Task Layer.
 pub async fn read_layer_data(pod: &StdioPod, path: &str) -> Result<Option<Vec<PluginFile>>> {
-	let manifest = pod
-		.runtime
-		.file_manifest(&FileManifestRequest {
+	let manifest = pod_files::manifest_page(
+		pod,
+		&FileManifestRequest {
 			scratch_space_id: pod.settings.scratch_space_id.clone(),
 			root: path.to_owned(),
 			ignore_files: Vec::new(),
@@ -1107,9 +1140,9 @@ pub async fn read_layer_data(pod: &StdioPod, path: &str) -> Result<Option<Vec<Pl
 			max_files: Some(2),
 			after: None,
 			missing_ok: true,
-		})
-		.await
-		.map_err(|e| Error::upstream(Service::Runner, "read plugin snapshot", e.to_string()))?;
+		},
+	)
+	.await?;
 	if manifest.files.is_empty() && manifest.skipped_symlinks.is_empty() && !manifest.truncated {
 		return Ok(None);
 	}
@@ -1119,7 +1152,10 @@ pub async fn read_layer_data(pod: &StdioPod, path: &str) -> Result<Option<Vec<Pl
 	if file.path != path || file.size > stdio_session::MAX_PACKED_DATA_BYTES || manifest.truncated {
 		return Err(Error::Conflict("invalid saved plugin snapshot".into()));
 	}
-	let bytes = read(pod, path, file.size).await.map_err(Error::Conflict)?;
+	let mut bytes = Vec::with_capacity(file.size as usize);
+	while (bytes.len() as u64) < file.size {
+		bytes.extend(pod_files::read_part(pod, file, bytes.len() as u64).await?);
+	}
 	if hex(&Sha256::digest(&bytes)) != file.sha256.trim_start_matches("sha256:") {
 		return Err(Error::Conflict("plugin data changed during read".into()));
 	}
@@ -1143,5 +1179,5 @@ pub async fn save_layer_data(
 	.map_err(|e| Error::Invalid(e.into()))?;
 	write(pod, run, path, &stdio_session::pack_data(files), 0o600)
 		.await
-		.map_err(|e| Error::upstream(Service::Runner, "write plugin snapshot", e.0))
+		.map_err(|e| Error::upstream(Service::Runner, "write plugin snapshot", e.cause()))
 }
