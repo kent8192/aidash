@@ -582,8 +582,6 @@ def run_task(api, experiment, planned, repeat, agent_ref, fixture=None, usage_re
         record_final_state(observation, run)
         if run["phase"] == "COMPLETED":
             observation["final_answer"] = final_answer(reader, token, observation["thread"], run)
-        if fixture is not None:
-            observation["requests"] = fixture.observed(task_uuid)
         if task.get("fixture_record_pages"):
             try:
                 ledger = fixture.ledger(run_id) if fixture is not None else (
@@ -625,6 +623,8 @@ def run_task(api, experiment, planned, repeat, agent_ref, fixture=None, usage_re
         observation["wall_ms"] = round((clock() - started) * 1000, 3)
         raise
     finally:
+        if fixture is not None and task_uuid is not None:
+            observation["requests"] = fixture.observed(task_uuid, final=True)
         if usage_reader is not None and observation.get("run_id"):
             try:
                 observation["usage_records"] = usage_reader(observation["run_id"])

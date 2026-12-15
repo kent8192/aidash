@@ -40,8 +40,14 @@ A read count of zero is evidence.
 A null rate indicates incomplete measurement or an empty denominator.
 When the size of the gap is bounded, the report shows the possible range
 from zero to full reuse of that allowance. Only the lower bound can certify
-a provider rate. A violation fails
+a provider rate. Conflicting counts invalidate the bound. A violation fails
 preservation even if the prior bytes can no longer be reconstructed.
+
+The first request has no prior output. A continuation needs an observed
+prior output count, including an explicit zero. Missing evidence makes the
+affected output or Summary total unavailable. The Dashboard shows
+**Unavailable** and the CLI and API return `null`. This does not remove
+known provider usage from the hit calculation.
 
 The usage ledger outlives the prefix witness. After 30 days the retention
 worker replaces detailed witnesses with daily sums. After 180 days the sums
@@ -75,6 +81,17 @@ The candidate checks the executing Node's Main
 usage for revision 5 and a diagnostic. Compare the independent oracle,
 attempt inventory, returned tool results and preservation. The local fixture
 does not measure provider reuse or an actual cost improvement.
+
+In this fixture alone, one UTF-8 byte of `message_text` is exactly one
+synthetic token. Each element of `requests.synthetic_prefix` compares the
+whole input with the preceding request of that Task. The first is `null`.
+The common prefix plus `displaced` equals the previous length. The common
+prefix plus `added` equals the new length. Both include framing and the
+volatile suffix. To inspect a compaction, align the ordered request counts
+with the Main attempts and their previous-attempt links first. Leave
+ambiguous joins unmeasured. Compare the compaction step, input growth,
+oracle and fixture charge across arms. These counts never enter provider
+hit, eligible reuse or protected-byte totals.
 
 ### Verify recovery of a correction
 
@@ -153,8 +170,14 @@ including failures, retries and children. For Memory attempts with no owning
 Run, supply a `memory_sources` map from attempt ID to the distinct
 `source_run_ids` in the `memory_model_attempts` export. Include all sources
 in the same Root Task inventory and charge each attempt once. Missing
-or cross-task attribution prevents scoring. Use the actual route for a
-companion. A confirmed failure before any dispatch needs a `no_dispatch`
+or cross-task attribution prevents scoring. For every route, freeze the
+exact `upstream_model` slug and `requested_route` tag from the dispatch
+configuration. Set the tag to `null` when there is no pin. Include both
+fields from the Usage Record even on a failed dispatch. The upstream
+`provider_identity` describes the response and may be unavailable. Never
+use a requested tag to assert which backend actually served a request.
+Use the actual route for a companion.
+A confirmed failure before any dispatch needs a `no_dispatch`
 reason and a failed independent outcome. Capture first observation,
 continuation, resumption or measured cross-Run reuse per attempt. Attribute
 cross-Run tokens only with positive range evidence. A first request can
@@ -171,14 +194,21 @@ authorized cap. Missing amounts prevent a pass even when the known subtotal
 fits. Use the deployment's spending gate before dispatch.
 
 Verify delivery by retrieving the files. For OCR, provide ordered JSON arrays
-of unique `page` identities and `text`. Identity includes the immutable book
-version and page number. The OCR command compares Unicode code points without
-normalizing text. Fold the returned counts into the independent quality
+with a nonempty string `page` and a string `text`. The unique identity includes
+the immutable book version and physical page number. An independently
+verified blank page has an empty string. Keep untranscribed pages pending.
+The OCR command compares Unicode code points without normalizing text.
+Fold the returned counts into the independent quality
 record. Separately score required headings, tables, annotations, omissions
 and additions using the frozen rubric. A failed page check disqualifies the
 candidate. Record authorization violations, data loss, missing pages and
 false completions even on interrupted tasks. Critical failures in either
 arm disqualify the comparison.
+
+For coding tasks, run the pinned container preflight with both reference
+patches. The incomplete patch must return a full set of answers that
+disagrees with the hidden expectations. An incomplete response, container
+error or timeout cannot demonstrate that the grader catches the regression.
 
 Use a distinct input inventory for confirmation. Freeze with
 `--pilot private/report.json`, its canonical `pilot_sha256` and a
@@ -205,6 +235,44 @@ clock for the start and end of each active interval and record their
 difference as elapsed time. Throughput requires complete, consistent
 intervals within the declared concurrency of each arm. Overlapping jobs
 share wall time. A p95 requires at least 20 verified durations per arm.
+
+Compare the permitted routes under `arms.<arm>.by_primary_route`. Each
+entry includes the same breakdown by workload. A Task belongs to the
+route selected for its Root, including failed work, descendants and
+companion calls. Each attempt uses the reference prices of the route
+that handled it. The three `per_verified` values are actual nanocredits,
+input plus output tokens and reference nanocredits. Unknown totals and
+groups without verified completions have no corresponding quotient.
+
+Compare `first_main` for short coding tasks. Its totals cover Root Main
+attempts labelled `first`. A first observation can already hit a cache.
+Compare provider time over all jobs and completion latency over verified
+jobs. Check the scheduled and verified counts alongside those times.
+The separate `by_route` token rates attribute each request to its own
+route. Keep deployment restrictions in force regardless of the results.
+
+### Plan storage before expanding a pilot
+
+Use provisional limits of 4 MiB per 1,000 new attempts with detail and
+2 MiB per 1,000 new daily groups. Check both limits before expanding a
+route. Group counts matter because many unrelated short Runs can each
+create a daily row. Investigate growth instead of dropping attempts.
+
+The local PostgreSQL 17 sizing exercise used disposable tables with the
+same column types and indexes. For each history length, 1, 16 and 1,024
+items, it inserted 1,000 copies of a synthetic adapter witness with
+distinct attempt links. Detail and the two additional Usage Record indexes
+grew by 1,998,848 to 2,007,040 bytes. In a separate test, 1,000 daily
+groups of 1, 75 or 512 observations grew by 1,187,840 to 1,335,296 bytes
+including indexes. The limits allow for variation in payloads and index
+occupancy. The tests also bound serialized witnesses and representative
+daily counters to 4 KiB each.
+
+Measure growth against empty relations with the same indexes. Include
+TOAST and subtract the initial size. Size the Usage Record indexes for
+the lifetime of that ledger. They outlive the 30-day detail window.
+Measure write-ahead logs, replication, backups and table bloat separately.
+The local figures exclude them.
 
 ## Roll out and roll back
 

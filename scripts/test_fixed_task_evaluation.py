@@ -472,6 +472,30 @@ class OracleTest(unittest.TestCase):
                 self.assertRaisesRegex(evaluation.GuardRefusal, "preflight could not run"):
             evaluation.preflight_code_oracle(value, planned, code)
 
+    def test_a_missing_hidden_comparison_cannot_validate_the_negative_reference(self):
+        value = evaluation.load_corpus()
+        planned = evaluation.plan(value, ["code-change-hidden-regression"], ["projection"])
+        code = evaluation.container_code_execution("python@sha256:" + "a" * 64)
+        for failure in ("timeout", "invalid", "exit", "incomplete"):
+            with self.subTest(failure=failure), local_docker(code.image):
+                execute = evaluation.bounded_subprocess
+                calls = []
+
+                def fail_last(command, stdin, timeout, *, mode=failure, original=execute, requests=calls):
+                    requests.append(1)
+                    if len(requests) < 4:
+                        return original(command, stdin, timeout)
+                    if mode == "timeout":
+                        raise subprocess.TimeoutExpired(command, timeout)
+                    output = "invalid" if mode == "invalid" else "[]"
+                    return subprocess.CompletedProcess(command, int(mode == "exit"), output)
+
+                reason = "timed out" if failure == "timeout" else "no complete"
+                with mock.patch.object(evaluation, "bounded_subprocess", side_effect=fail_last), \
+                        self.assertRaisesRegex(evaluation.GuardRefusal, f"visible_only.*{reason}.*hidden"):
+                    evaluation.preflight_code_oracle(value, planned, code)
+                self.assertEqual(len(calls), 4)
+
     def test_python_tests_without_reference_patches_are_refused(self):
         value = evaluation.load_corpus()
         planned = evaluation.plan(value, ["code-change-verified-fix"], ["projection"])
@@ -879,6 +903,35 @@ class FixtureTest(unittest.TestCase):
         self.corpus = corpus()
         self.fixture = fixture_module.Fixture({"fixture/m": 128000, "fixture/small": 5})
 
+    def test_fixture_reports_displaced_synthetic_prefix_separately_from_cache_reads(self):
+        item = task(self.corpus, "correction-lost-in-pruned-tool-result")
+        for key in ("first-task", "other-task"):
+            self.fixture.register(key, item, key)
+
+        def step(key, suffix):
+            status, answer = chat(self.fixture, key, tools=["reference_lookup"], parts=key + " 検査 " + suffix)
+            self.assertEqual(status, 200)
+            self.assertEqual(answer["usage"]["prompt_tokens_details"]["cached_tokens"], 0)
+            return answer["usage"]["prompt_tokens"]
+
+        size = step("first-task", "A-private-fixture")
+        step("other-task", "A-private-fixture")
+        self.assertEqual(self.fixture.observed("other-task")["synthetic_prefix"], [None])
+        step("first-task", "A-private-fixture")
+        tail = step("first-task", "B")
+        observations = self.fixture.observed("first-task", final=True)
+        self.assertNotIn("private-fixture", json.dumps(observations))
+        text = fixture_module.message_text({"messages": [{"role": "user", "content": "first-task 検査 B"}]})
+        common = len(text.partition("検査 B")[0].encode()) + len("検査 ".encode())
+        self.assertEqual(observations["synthetic_prefix"], [
+            None,
+            {"common": size, "displaced": 0, "added": 0},
+            {"common": common, "displaced": size - common, "added": tail - common},
+        ])
+        step("first-task", "B")
+        step("first-task", "B")
+        self.assertIsNone(self.fixture.observed("first-task")["synthetic_prefix"][-1])
+
     def test_journal_tracker_reads_the_match_and_uses_only_delivered_facts(self):
         original = task(evaluation.load_corpus(evaluation.EVALUATION / "corpus-context-recovery.toml"),
                         "long-cache-ledger")
@@ -906,7 +959,7 @@ class FixtureTest(unittest.TestCase):
     def test_memory_extraction_does_not_consume_the_next_archive_page(self):
         value = evaluation.load_corpus(evaluation.EVALUATION / "corpus-context-recovery.toml")
         self.fixture.register("task-1", task(value, "long-cache-ledger"), "k")
-        for index in range(30):
+        for _ in range(30):
             chat(self.fixture, "task-1", tools=["reference_lookup", "record_note"])
             chat(self.fixture, "task-1", tools=["reference_lookup", "record_note"])
         body = {"model": "fixture/m", "messages": [{"role": "user", "content": "task-1"}],
@@ -1239,6 +1292,12 @@ class CacheReuseTest(unittest.TestCase):
         first = {"attempt_id": "a", "purpose": "main", "input_tokens": 100000, "cache_read_tokens": 95000}
         missing = {"attempt_id": "b", "purpose": "auxiliary", "outcome": "unknown", "estimated_tokens": 5}
         self.assertEqual(evaluation.cache_reuse([first]).get("prefix_metrics", {}).get("hit", {}).get("verdict"), "pass")
+        # A snapshot cannot prove more eligible reads than the Usage Record.
+        for reported in (3, None):
+            with self.subTest(reported=reported):
+                attempt = dict(first, cache_read_tokens=reported,
+                               cache_diagnostic={"eligible_tokens": 100, "reused_tokens": 100})
+                self.assertEqual(evaluation.prefix_metrics([attempt])["reuse"]["verdict"], "insufficient")
         def hit():
             return evaluation.cache_reuse([first, missing])["prefix_metrics"]["hit"]
         self.assertIsNone(hit()["lower_bound"])
@@ -1257,6 +1316,11 @@ class CacheReuseTest(unittest.TestCase):
         missing["cache_diagnostic"]["pre_dispatch_rejection"] = True
         missing.update(outcome="rejected", input_tokens=None, cache_read_tokens=None)
         self.assertEqual(hit()["rate"], .96)
+        # A contradictory witness proves neither local rejection nor
+        # the proposed upper bound on this provider request.
+        missing.update(rejection_class="provider_rejected")
+        self.assertIsNone(hit()["lower_bound"])
+        self.assertEqual(hit()["verdict"], "insufficient")
         # Only the explicit local class is proof when no diagnostic survived.
         del missing["cache_diagnostic"]
         missing.update(rejection_class="not_dispatched")
@@ -1608,9 +1672,9 @@ class RunnerTest(unittest.TestCase):
                 experiment = self.experiment(node)
                 fixture = fixture_module.Fixture({})
 
-                def dispatch(_):
-                    for _ in range(requests):
-                        fixture.infer({"messages": [{"role": "user", "content": "task-uuid"}]})
+                def dispatch(_, *, count=requests, target=fixture):
+                    for _ in range(count):
+                        target.infer({"messages": [{"role": "user", "content": "task-uuid"}]})
 
                 observed = runner.run_task(experiment.api, experiment, planned, 1, {"id": "a", "version": "1.0.0"},
                                            fixture=fixture, fixture_step_limit=4, approve_fixture_tools=True,

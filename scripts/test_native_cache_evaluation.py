@@ -19,6 +19,8 @@ def plan():
     routes = {}
     for family, mode, adapter in (("luna", "automatic", "chat"), ("deepseek", "explicit", "responses")):
         routes[family] = dict(family=family, model_id=family, model_version="1.0.0",
+                              upstream_model="vendor/" + family,
+                              requested_route="pinned" if family == "luna" else None,
                               adapter=adapter, mode=mode, prices=dict(read=1, write=3, input=2, output=4))
     return dict(stage="pilot", control="a" * 40, candidate="b" * 40,
                 environment_sha256="c" * 64, configuration_sha256="d" * 64, budget_nanocredits=9999999,
@@ -37,6 +39,7 @@ def evidence(frozen):
         if case["workload"] == "ocr":
             quality.update(edits=1, characters=1000, pages_verified=True)
         usage = dict(attempt_id=attempt, run_id=root, model_id=route["model_id"],
+                     upstream_model=route["upstream_model"], requested_route=route["requested_route"],
                      model_version=route["model_version"], input_tokens=100, output_tokens=10,
                      cache_read_tokens=95, cache_write_tokens=2, reasoning_tokens=3, cost_nanocredits=8,
                      outcome="completed", purpose="main", observation="first",
@@ -56,6 +59,20 @@ class AcceptanceTests(unittest.TestCase):
 
     def score(self):
         return cache.score(self.frozen, self.rows, cache.digest(self.frozen))
+
+    def test_initial_requests_have_no_prior_output_but_a_gap_remains_unknown(self):
+        arm = self.rows[0]["job"]["arm"]
+        def prior_output():
+            return self.score()["arms"][arm]["uncertainty_output_tokens"]
+
+        self.assertEqual(prior_output(), 0)
+        diagnostic = self.rows[0]["records"][0]["cache_diagnostic"]
+        diagnostic["cause"] = "new_input"
+        self.assertIsNone(prior_output())
+        diagnostic["uncertain_output_tokens"] = 33
+        self.assertEqual(prior_output(), 33)
+        self.rows[0]["records"][0]["cache_diagnostic"] = None
+        self.assertIsNone(prior_output())
 
     def test_memory_shared_by_descendants_counts_once_without_a_synthetic_run(self):
         row = self.rows[0]
@@ -130,6 +147,51 @@ class AcceptanceTests(unittest.TestCase):
         self.assertEqual(result["arms"]["candidate"]["bytes_per_thousand_attempts"], 800000)
         self.assertEqual(result["arms"]["candidate"]["operational_pairs"], 2)
 
+    def test_route_cost_per_success_prices_companions_and_failed_work_once(self):
+        spec = plan()
+        spec["routes"]["luna"]["companions"] = ["deepseek"]
+        spec["routes"]["deepseek"]["prices"]["output"] = 7
+        frozen = cache.freeze(spec)
+        rows = evidence(frozen)
+        selected = [r for r in rows if r["job"]["route"] == "luna" and r["job"]["arm"] == "candidate"
+                    and r["job"]["task"] == "short_coding"]
+        self.assertEqual(len(selected), 5)
+        failed = selected[-1]
+        failed["quality"].update(verified=False, completed=False)
+        failed.update(elapsed_ms=700, provider_ms=350)
+        failed["runs"]["child"] = "helper"
+        failed["attempts"].append("extra")
+        failed["records"].append(dict(failed["records"][0], attempt_id="extra", run_id="child",
+                                      route="deepseek", model_id="deepseek", upstream_model="vendor/deepseek",
+                                      requested_route=None, cost_nanocredits=24, outcome="unknown"))
+        report = cache.score(frozen, rows, cache.digest(frozen))["arms"]["candidate"]["by_primary_route"]
+        group = report["luna"]["by_workload"]["short_coding"]
+        self.assertEqual((group["scheduled"], group["verified"], group["attempts"]), (5, 4, 6))
+        self.assertEqual(group["charges"], dict(actual=64, reference=912, tokens=660))
+        self.assertEqual(group["per_verified"], dict(actual=16, reference=228, tokens=165))
+        self.assertEqual(group["first_main"]["attempts"], 5)
+        self.assertEqual(group["first_main"]["charges"]["actual"], 40)
+        self.assertEqual((group["provider_ms"], group["median_ms"], group["p95_ms"]), (670, 100, None))
+        self.assertEqual(report["deepseek"]["by_workload"]["short_coding"]["charges"]["actual"], 40)
+        self.assertEqual(sum(r["charges"]["actual"] for r in report.values()), 40 * 8 * 2 + 24)
+
+    def test_route_cost_keeps_unknown_prices_and_zero_completions_local(self):
+        for row in self.rows:
+            if row["job"]["route"] == "luna" and row["job"]["task"] == "short_coding":
+                row["records"][0]["cost_nanocredits"] = None
+                row["provider_ms"] = None
+            if row["job"]["task"] == "long_coding":
+                row["quality"].update(verified=False, completed=False)
+        report = self.score()["arms"]["candidate"]["by_primary_route"]
+        self.assertIsNone(report["luna"]["per_verified"]["actual"])
+        self.assertIsNone(report["luna"]["provider_ms"])
+        self.assertEqual(report["deepseek"]["by_workload"]["short_coding"]["per_verified"]["actual"], 8)
+        self.assertIsNone(report["luna"]["by_workload"]["short_coding"]["first_main"]["charges"]["actual"])
+        long_task = report["luna"]["by_workload"]["long_coding"]
+        self.assertEqual(long_task["charges"]["actual"], 40)
+        self.assertEqual(long_task["per_verified"], dict(actual=None, reference=None, tokens=None))
+        self.assertIsNone(long_task["median_ms"])
+
     def test_failed_descendant_retry_and_unknown_usage_stay_in_scope(self):
         row = next(row for row in self.rows if row["job"]["arm"] == "candidate")
         row["runs"]["sub"] = "child"
@@ -175,6 +237,18 @@ class AcceptanceTests(unittest.TestCase):
         self.assertEqual(cache.ocr(reference, actual), dict(characters=7, edits=2, pages_verified=True))
         for delivered in (actual[:1], actual[::-1], actual + actual, []):
             self.assertFalse(cache.ocr(reference, delivered)["pages_verified"])
+
+    def test_ocr_requires_physical_page_identities_and_transcribed_strings(self):
+        reference = [{"page": "book-revision:1", "text": "abc"}]
+        for entry in ({"page": " ", "text": "abc"}, {"page": None, "text": "abc"},
+                      {"page": "book-revision:1", "text": ["a", "b", "c"]},
+                      {"page": "book-revision:1", "text": None}, {"page": "book-revision:1"}):
+            for source, answer in (([entry], reference), (reference, [entry])):
+                with self.subTest(source=source, answer=answer), self.assertRaisesRegex(ValueError, "OCR page"):
+                    cache.ocr(source, answer)
+        # A blank page with a verified identity is different from a missing page.
+        pages = reference + [{"page": "book-revision:2", "text": ""}]
+        self.assertEqual(cache.ocr(pages, pages), dict(characters=3, edits=0, pages_verified=True))
 
     def test_cli_refuses_to_overwrite_a_frozen_plan(self):
         with tempfile.TemporaryDirectory() as work:
@@ -242,6 +316,20 @@ class AcceptanceTests(unittest.TestCase):
         self.assertIsNone(arm["by_supported_model"]["luna@1.0.0"]["hit"]["rate"])
         self.assertEqual(arm["no_dispatch"], arm["scheduled"] // 2)
 
+    def test_provider_refusal_does_not_inherit_a_local_rejection_flag(self):
+        row = self.rows[0]
+        record = row["records"][0]
+        record.update(outcome="rejected", rejection_class="provider_rejected", cache_read_tokens=None,
+                      input_tokens=None, cache_write_tokens=None, output_tokens=None, reasoning_tokens=None,
+                      cost_nanocredits=None, cache_diagnostic=dict(pre_dispatch_rejection=True, input_upper_bound=1))
+        row["quality"].update(verified=False, completed=False, retrieved=False)
+        report = self.score()
+        arm = report["arms"][row["job"]["arm"]]
+        self.assertEqual(arm["pre_dispatch"], 0)
+        self.assertEqual(arm["effective"]["hit"]["verdict"], "insufficient")
+        self.assertIsNone(arm["charges"]["actual"])
+        self.assertEqual(report["budget"]["unknown"], 1)
+
     def test_impossible_attribution_or_disguised_charges_are_rejected(self):
         record = self.rows[0]["records"][0]
         record.update(cache_diagnostic=dict(eligible_tokens=100, reused_tokens=96))
@@ -261,9 +349,33 @@ class AcceptanceTests(unittest.TestCase):
         frozen = cache.freeze(spec)
         rows = evidence(frozen)
         row = next(r for r in rows if r["job"]["route"] == "luna")
-        row["records"][0].update(route="deepseek", model_id="deepseek")
-        with self.assertRaises(ValueError):
+        row["records"][0].update(route="deepseek", model_id="deepseek", upstream_model="vendor/deepseek",
+                                 requested_route=None)
+        with self.assertRaisesRegex(ValueError, "missing primary route"):
             cache.score(frozen, rows, cache.digest(frozen))
+
+    def test_frozen_dispatch_identity_is_distinct_from_the_providers_response(self):
+        row = next(r for r in self.rows if r["job"]["route"] == "luna")
+        record = row["records"][0]
+        record["provider_identity"] = {"reported_model": "vendor/luna-latest", "reported_route": "vendor-a"}
+        self.score()
+        for field in ("upstream_model", "requested_route"):
+            with self.subTest(missing=field):
+                spec = plan()
+                del spec["routes"]["luna"][field]
+                with self.assertRaisesRegex(ValueError, "dispatch identity"):
+                    cache.freeze(spec)
+            value = record.pop(field)
+            with self.subTest(omitted=field), self.assertRaisesRegex(ValueError, "dispatch identity"):
+                self.score()
+            record[field] = "other"
+            with self.subTest(changed=field), self.assertRaisesRegex(ValueError, "dispatch identity"):
+                self.score()
+            record[field] = value
+        unpinned = next(r for r in self.rows if r["job"]["route"] == "deepseek")["records"][0]
+        unpinned["requested_route"] = "pinned"
+        with self.assertRaisesRegex(ValueError, "dispatch identity"):
+            self.score()
 
     def test_equal_paired_losses_cannot_acquire_variance_from_rounding(self):
         rows = []
@@ -390,7 +502,7 @@ class AcceptanceTests(unittest.TestCase):
     def test_settlement_cannot_move_an_attempt_to_another_version_or_call(self):
         row = self.rows[0]
         final = row["records"][0]
-        for field in ("model_version", "model_call_id"):
+        for field in ("model_version", "model_call_id", "upstream_model", "requested_route"):
             with self.subTest(identity=field):
                 before = dict(final, outcome="dispatched", **{field: "other"})
                 row["records"] = [before, final]

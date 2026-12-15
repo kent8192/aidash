@@ -17,6 +17,7 @@ counts are synthetic and deterministic; they test accounting, not provider price
 import hashlib
 import json
 import math
+import os
 import re
 import threading
 import uuid
@@ -161,6 +162,10 @@ class Fixture:
         self.lock = threading.Lock()
         self.probes = {}
         self.requests = {}
+        # Only this synthetic provider knows its exact tokenization. Keep
+        # the immediately prior input in memory until the Task ends. The
+        # scripted Agent and diagnostic exports receive no text from here.
+        self._previous_input = {}
         self.tool_calls = {}
         self.page_events = {}
         self.unattributed_records = 0
@@ -172,14 +177,18 @@ class Fixture:
         with self.lock:
             self.probes[task_uuid] = Probe(task, run_key)
             self.requests[task_uuid] = []
+            self._previous_input[task_uuid] = None
             self.tool_calls[task["id"]] = self.tool_calls.get(task["id"], [])
 
-    def observed(self, task_uuid):
+    def observed(self, task_uuid, *, final=False):
         with self.lock:
             records = list(self.requests.get(task_uuid, []))
+            if final:
+                self._previous_input.pop(task_uuid, None)
         return {"count": len(records),
                 "bytes": [item["bytes"] for item in records],
                 "prompt_tokens": [item["prompt_tokens"] for item in records],
+                "synthetic_prefix": [item["synthetic_prefix"] for item in records],
                 "tool_definitions": [item["tools"] for item in records],
                 "tool_definition_bytes": [item["tool_bytes"] for item in records],
                 "cache_breakpoints": [item["breakpoints"] for item in records],
@@ -245,8 +254,20 @@ class Fixture:
         window = self.models.get(body.get("model"))
         overflow = window is not None and prompt > window
         with self.lock:
+            # Compare the fixture's entire input, including the request
+            # suffix. This never changes the cache simulation or the Agent.
+            encoded = text.encode()
+            transition = None
+            if task_uuid in self._previous_input and CHARS_PER_TOKEN == 1:
+                prior = self._previous_input.get(task_uuid)
+                if prior is not None:
+                    common = len(os.path.commonprefix([prior, encoded]))
+                    transition = {"common": common, "displaced": len(prior) - common,
+                                  "added": len(encoded) - common}
+                self._previous_input[task_uuid] = encoded
             self.requests.setdefault(task_uuid, []).append({
-                "bytes": len(text.encode()), "prompt_tokens": prompt, "tools": len(tools),
+                "bytes": len(encoded), "prompt_tokens": prompt, "tools": len(tools),
+                "synthetic_prefix": transition,
                 "tool_bytes": len(json.dumps(tools, ensure_ascii=False).encode()),
                 "breakpoints": len(boundaries), "salted": system_text.lstrip().startswith(SALT_PREFIX),
                 "overflow": overflow,

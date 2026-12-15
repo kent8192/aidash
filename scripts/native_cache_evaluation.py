@@ -15,7 +15,7 @@ import random
 import re
 import statistics
 
-from fixed_task_evaluation import prefix_metrics, settled_attempts, settled_cache_evidence
+from fixed_task_evaluation import prefix_metrics, pre_dispatch, settled_attempts, settled_cache_evidence
 
 WORKLOADS = ("ocr", "long_coding", "short_coding", "research", "multi_agent",
              "exposure", "recovery", "goal")
@@ -67,6 +67,10 @@ def freeze(plan, pilot=None):
     for name, route in routes.items():
         require(route["mode"] in ("automatic", "explicit", "unsupported") and route["adapter"]
                 and route["model_version"] and route["model_id"], "unversioned route")
+        require(isinstance(route.get("upstream_model"), str) and route["upstream_model"].strip()
+                and "requested_route" in route and (route["requested_route"] is None
+                or isinstance(route["requested_route"], str) and route["requested_route"].strip()),
+                "pin the dispatch identity, including an explicit null for automatic routing")
         companions = route.get("companions", [])
         require(isinstance(companions, list) and all(r in routes and r != name for r in companions),
                 "undeclared companion route")
@@ -136,6 +140,11 @@ def distance(expected, actual):
 
 
 def ocr(reference, delivered):
+    for entries in (reference, delivered):
+        require(isinstance(entries, list)
+                and all(isinstance(p, dict) and isinstance(p.get("page"), str) and p["page"].strip()
+                        and isinstance(p.get("text"), str) for p in entries),
+                "each OCR page needs an immutable identity and a transcription string")
     pages = [p["page"] for p in reference]
     require(pages and len(set(pages)) == len(pages), "expected unique ordered page identities")
     verified = pages == [p["page"] for p in delivered]
@@ -143,13 +152,6 @@ def ocr(reference, delivered):
     require(chars > 0, "empty OCR ground truth")
     errors = sum(distance(r["text"], d["text"]) for r, d in zip(reference, delivered)) if verified else None
     return dict(characters=chars, edits=errors, pages_verified=verified)
-
-
-def pre_dispatch(record):
-    return (record["outcome"] == "rejected"
-            and (record.get("rejection_class") == "not_dispatched"
-                 or (record.get("cache_diagnostic") or {}).get("pre_dispatch_rejection") is True)
-            and record.get("input_tokens") is None and record.get("cache_read_tokens") is None)
 
 
 def validate_rows(frozen, rows, fingerprint):
@@ -196,6 +198,10 @@ def validate_rows(frozen, rows, fingerprint):
             model = plan["routes"][actual]
             require((record["model_id"], record["model_version"]) == (model["model_id"], model["model_version"]),
                     "model drift")
+            # Both fields come from the Usage Record at dispatch. An upstream
+            # response may use another alias or omit its identity entirely.
+            require(all(k in record and record[k] == model[k] for k in ("upstream_model", "requested_route")),
+                    "dispatch identity differs from the frozen route")
             require(record["outcome"] in ("completed", "rejected", "dispatched", "unknown"), "unknown outcome")
             for key in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens",
                         "reasoning_tokens", "cost_nanocredits"):
@@ -262,6 +268,53 @@ def costs(record, prices):
     return {"actual": record.get("cost_nanocredits"), "tokens": complete_sum([i, o]), "reference": reference}
 
 
+def completion_latency(rows, tail=False):
+    times = [row["elapsed_ms"] for row in rows if row["quality"]["verified"]]
+    if not times or not all(times) or (tail and len(times) < 20):
+        return None
+    return sorted(times)[math.ceil(.95 * len(times)) - 1] if tail else statistics.median(times)
+
+
+def charge_totals(items):
+    return {key: complete_sum(item[key] for item in items) for key in ("actual", "tokens", "reference")}
+
+
+def route_outcomes(rows):
+    """Group the whole Task by scheduled route, pricing each attempt on its own route."""
+    charges, first = [], []
+    for row in rows:
+        for record in row["records"]:
+            if pre_dispatch(record):
+                continue
+            route = record.get("route", row["job"]["route"])
+            price = costs(record, row["routes"][route]["prices"])
+            charges.append(price)
+            if (record["run_id"] == row["root"] and record["purpose"] == "main"
+                    and record["observation"] == "first"):
+                first.append(price)
+    totals = charge_totals(charges)
+    verified = sum(row["quality"]["verified"] for row in rows)
+    return dict(scheduled=len(rows), verified=verified, attempts=len(charges), charges=totals,
+                per_verified={k: v / verified if verified and v is not None else None for k, v in totals.items()},
+                first_main=dict(attempts=len(first), charges=charge_totals(first)),
+                median_ms=completion_latency(rows), p95_ms=completion_latency(rows, True),
+                provider_ms=complete_sum(row["provider_ms"] for row in rows))
+
+
+def primary_routes(rows):
+    by_route = defaultdict(list)
+    for row in rows:
+        by_route[row["job"]["route"]].append(row)
+    results = {}
+    for route, tasks in by_route.items():
+        workloads = defaultdict(list)
+        for task in tasks:
+            workloads[task["case"]["workload"]].append(task)
+        results[route] = dict(route_outcomes(tasks),
+                              by_workload={k: route_outcomes(group) for k, group in workloads.items()})
+    return results
+
+
 def summarize(rows):
     entries = [(r, dict(row, route=row["routes"][r.get("route", row["job"]["route"])]))
                for row in rows for r in row["records"]]
@@ -290,7 +343,7 @@ def summarize(rows):
     rates = [workloads.get(k, {}).get("hit", {}).get("rate") for k in WORKLOADS]
     diagnostics = [settled_cache_evidence(r) for r, _ in billed]
     totals = [costs(r, row["route"]["prices"]) for r, row in billed]
-    charges = {key: complete_sum(c[key] for c in totals) for key in ("actual", "tokens", "reference")}
+    charges = charge_totals(totals)
     storage = complete_sum(row["storage_bytes"] for row in rows)
     return dict(scheduled=len(rows), operational_pairs=sum(row["case"]["size"] == "books37" for row in rows),
                 completed=sum(row["quality"]["completed"] for row in rows),
@@ -301,7 +354,7 @@ def summarize(rows):
                 no_dispatch=sum(not any(not pre_dispatch(r) for r in row["records"]) for row in rows),
                 supported=pooled, effective=effective, targets=targets,
                 unsupported=prefix_metrics([r for r, _ in unsupported]), by_workload=workloads,
-                by_route=all_routes, by_supported_model=models,
+                by_route=all_routes, by_supported_model=models, by_primary_route=primary_routes(rows),
                 by_model=metric_groups(entries, lambda e: model_key(e[0]), map(model_key, routes.values())),
                 by_purpose=metric_groups(entries, lambda e: e[0]["purpose"]),
                 by_agent=metric_groups(owned, lambda e: e[1]["runs"][e[0]["run_id"]]),
@@ -313,7 +366,8 @@ def summarize(rows):
                 causes=Counter(d.get("cause", "unknown") for d in diagnostics),
                 lost_tokens={c: complete_sum(d.get("lost_tokens") for d in diagnostics if d.get("cause") == c)
                              for c in ("head_rebase", "compaction", "image_compaction")},
-                uncertainty_output_tokens=complete_sum(d.get("uncertain_output_tokens") for d in diagnostics),
+                uncertainty_output_tokens=complete_sum(0 if d.get("cause") == "initial"
+                                                       else d.get("uncertain_output_tokens") for d in diagnostics),
                 tokens={k: dict(known=sum(r.get(k) or 0 for r, _ in billed),
                                 unknown=sum(r.get(k) is None for r, _ in billed))
                         for k in ("input_tokens", "cache_read_tokens", "cache_write_tokens",
@@ -334,12 +388,6 @@ def comparison(control, candidate, limit=100, higher=False):
 
 
 def performance(arms, concurrency):
-    def latency(arm, tail=False):
-        times = [r["elapsed_ms"] for r in arms[arm] if r["quality"]["verified"]]
-        if not times or not all(times) or (tail and len(times) < 20):
-            return None
-        return sorted(times)[math.ceil(.95 * len(times)) - 1] if tail else statistics.median(times)
-
     def throughput(arm):
         # Campaign wall time cannot be recovered by summing concurrent durations.
         events = Counter()
@@ -365,8 +413,8 @@ def performance(arms, concurrency):
         return Fraction(successes * 1000, elapsed) if elapsed and successes else None
 
     rows = arms["candidate"]
-    return dict(median_ms=comparison(*(latency(arm) for arm in ARMS), 105),
-                p95_ms=comparison(*(latency(arm, True) for arm in ARMS), 110),
+    return dict(median_ms=comparison(*(completion_latency(arms[arm]) for arm in ARMS), 105),
+                p95_ms=comparison(*(completion_latency(arms[arm], True) for arm in ARMS), 110),
                 throughput=comparison(*(throughput(arm) for arm in ARMS), 95, higher=True),
                 provider_ms={arm: complete_sum(r["provider_ms"] for r in arms[arm]) for arm in ARMS},
                 shadow=comparison(complete_sum(r["local_us"] or None for r in rows),

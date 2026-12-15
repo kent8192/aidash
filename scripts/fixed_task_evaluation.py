@@ -1103,12 +1103,14 @@ class ContainerCodeOracle:
                 observed = json.loads(completed.stdout)
             except ValueError:
                 observed = None
-            passed = completed.returncode == 0 and not non_finite_numbers(observed) and json_equal(observed, expected)
-            return {"pattern": "frozen-input-vectors", "passed": passed, "tests": len(cases),
+            compared = (completed.returncode == 0 and isinstance(observed, list)
+                        and len(observed) == len(cases) and not non_finite_numbers(observed))
+            passed = compared and json_equal(observed, expected)
+            return {"pattern": "frozen-input-vectors", "passed": passed, "tests": len(cases) if compared else None,
                     "detail": "candidate outputs match trusted expected values" if passed else
-                              "candidate outputs differ or the isolated process returned invalid output"}
+                              "candidate outputs differ" if compared else "invalid or incomplete candidate output"}
         except (subprocess.TimeoutExpired, ValueError) as error:
-            return {"pattern": "frozen-input-vectors", "passed": False, "tests": len(cases),
+            return {"pattern": "frozen-input-vectors", "passed": False, "tests": None,
                     "detail": "container oracle timed out" if isinstance(error, subprocess.TimeoutExpired) else
                               "candidate output exceeds the 65536-byte limit"}
         finally:
@@ -1181,6 +1183,13 @@ def preflight_code_oracle(corpus, planned, execute):
                                          oracle["target"], vectors["entrypoint"])
                     except CodeOracleUnavailable as error:
                         raise GuardRefusal(f"code oracle preflight could not run: {error}") from None
+                # A negative reference needs an observed mismatch on the
+                # complete vector. A failed container is no such evidence.
+                if result.get("tests") != len(vectors[suite]):
+                    reference = f"code oracle preflight for {cases} ({target}): the {label} reference patch"
+                    if result.get("detail") == "container oracle timed out":
+                        raise GuardRefusal(f"{reference} timed out during the {suite} comparison")
+                    raise GuardRefusal(f"{reference} had no complete {suite} comparison and the oracle is broken")
                 observed.append(result["passed"])
             if tuple(observed) != CODE_ORACLE_REFERENCE_VERDICTS[label]:
                 raise GuardRefusal(f"code oracle preflight for {cases} ({target}): the {label} reference patch graded "
@@ -1462,10 +1471,26 @@ def candidate_observed(records):
     return bool(main) and all(r.get("projection_version") == 5 and r.get("cache_diagnostic") for r in main)
 
 
+def pre_dispatch(record):
+    """The witness can fill an absent rejection class but cannot overrule the ledger."""
+    rejection = record.get("rejection_class")
+    witness = (record.get("cache_diagnostic") or {}).get("pre_dispatch_rejection") is True
+    return (record.get("outcome") == "rejected"
+            and (rejection == "not_dispatched" or rejection is None and witness)
+            and record.get("input_tokens") is None and record.get("cache_read_tokens") is None)
+
+
 def settled_cache_evidence(record):
     """Reconcile late counts as in Evidence.with_usage without changing the exported witness."""
     evidence = record.get("cache_diagnostic") or {}
+    if evidence.get("pre_dispatch_rejection") is True and not pre_dispatch(record):
+        return {}
     read, size = record.get("cache_read_tokens"), record.get("input_tokens")
+    if ((evidence.get("reused_tokens") or 0) > (read or 0)
+            or read is not None and size is not None and read > size):
+        evidence = dict(evidence, reused_tokens=None)
+        if evidence.get("cause") == "provider_miss":
+            evidence["cause"] = "unknown"
     if not evidence or read is None:
         return evidence
     eligible = evidence.get("eligible_tokens")
@@ -1489,13 +1514,9 @@ def prefix_metrics(records):
     """ADR 0203. Bounds require proof from the adapter, never an estimate."""
     observations = []
     for record in records or ():
-        diagnostic = settled_cache_evidence(record)
-        if (record.get("outcome") == "rejected"
-                and (record.get("rejection_class") == "not_dispatched"
-                     or diagnostic.get("pre_dispatch_rejection") is True)
-                and record.get("input_tokens") is None and record.get("cache_read_tokens") is None):
+        if pre_dispatch(record):
             continue
-        observations.append((record, diagnostic))
+        observations.append((record, settled_cache_evidence(record)))
 
     def ratio(pairs, threshold):
         numerator = denominator = allowance = unknown = 0
@@ -1584,7 +1605,8 @@ def settled_attempts(records):
             # An unknown left by lease takeover cannot accept a late response.
             if (previous.get("outcome") != "dispatched" or record.get("outcome") == "dispatched"
                     or any(previous.get(k) != record.get(k) for k in
-                           ("run_id", "purpose", "model_id", "model_version", "model_call_id"))):
+                           ("run_id", "purpose", "model_id", "model_version", "model_call_id",
+                            "upstream_model", "requested_route"))):
                 raise ValueError("conflicting inference attempt settlement")
         unique[key] = record
     return list(unique.values())
