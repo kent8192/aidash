@@ -1747,6 +1747,9 @@ pub(super) async fn deliver_queue_notice(
 			target: aidash_domain::nodes::NodeAddress::parse(node)?,
 			content,
 		};
+		// The Fold releases the Node's pieces into runtime work. Journal that
+		// change in this transaction before NodeDelivery binds them by key.
+		state.append_item_progress(&mut **tx).await?;
 		state
 			.change(
 				&mut **tx,
