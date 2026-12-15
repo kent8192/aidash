@@ -246,7 +246,10 @@ async fn journal_search(ctx: &ToolContext<'_>, input: &Value) -> Result<Value> {
 				.skip(prefix.saturating_sub(40))
 				.take(120)
 				.collect();
-			results.push(json!({"seq":line.seq,"snippet":snippet}));
+			// journal_read on this sequence alone serializes the same
+			// JSONL line. Use its character index, not the byte index in
+			// the case-folded string or the pagination cursor.
+			results.push(json!({"seq":line.seq,"offset":prefix,"snippet":snippet}));
 		}
 	}
 	let next = offset.saturating_add(results.len());
