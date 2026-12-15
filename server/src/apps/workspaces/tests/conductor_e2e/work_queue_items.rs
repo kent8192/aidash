@@ -1091,6 +1091,11 @@ async fn inbound_ask_into_queue_and_invalid_queue_operations_are_rejected(
 			json!({"document": two_queues.to_string()}),
 		),
 		call("work_handoff", json!({"instruction": "Run the pipeline."})),
+		// The first wave can wake the Conductor before q2 returns.
+		call(
+			"human_request",
+			json!({"kind":"QUESTION","prompt":"Has the downstream queue returned?"}),
+		),
 		say("Valid pipeline completed."),
 	]);
 	plan.members.insert(
@@ -1179,6 +1184,14 @@ async fn inbound_ask_into_queue_and_invalid_queue_operations_are_rejected(
 		queue_summary(card, "q2")["completed"] == 1
 	})
 	.await;
+	wait_collector_and_feeder(
+		&scenario,
+		&shared,
+		"q2 reached the collector",
+		&["Downstream processed."],
+	)
+	.await;
+	wait_and_answer_human(&scenario, "Has the downstream queue returned?", "Finish").await;
 	let completed = scenario.until(RunPhase::Completed).await;
 	assert!(completed.error.is_none(), "{:?}", completed.error);
 
