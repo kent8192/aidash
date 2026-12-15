@@ -1309,6 +1309,25 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 			.unwrap();
 		tx.commit().await.unwrap();
 	}
+	// Like a provisioned Tenant, the destination has an initial policy
+	// before Node-owned credentials arrive. Only the home snapshot grants access.
+	let mut destination = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	let initial = Query::insert()
+		.into_table("authorization_bundles")
+		.columns(["tenant", "revision", "document"])
+		.values_panic([
+			Expr::value("acme"),
+			Expr::value(1_i64),
+			Expr::value(json!({"tenant":"acme", "subjects":{}, "policies":[]})),
+		])
+		.to_string(PostgresQueryBuilder);
+	sqlx::query(&initial)
+		.execute(&mut *destination)
+		.await
+		.unwrap();
+	destination.commit().await.unwrap();
 	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&source_pool)
 		.await
 		.unwrap();
