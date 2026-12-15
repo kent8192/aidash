@@ -236,6 +236,15 @@ fn scripted_model_router(
 					})).unwrap()
 				}),
 			)
+			.route("/v1/models/fixture/endpoints", http::Method::GET, reply(|_: reinhardt::Request| async {
+				reinhardt::Response::ok().with_json(&json!({"data":{
+					"architecture":{"input_modalities":["text","image"]},
+					"endpoints":[{"tag":"fixture/verified","context_length":128000}]
+				}})).unwrap()
+			}))
+			.route("/v1/endpoints/zdr", http::Method::GET, reply(|_: reinhardt::Request| async {
+				reinhardt::Response::ok().with_json(&json!({"data":[{"model_id":"fixture","tag":"fixture/verified"}]})).unwrap()
+			}))
 			.into_server_router(),
 	)
 }
