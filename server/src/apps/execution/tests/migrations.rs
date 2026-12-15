@@ -231,6 +231,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 		"workspaces",
 		"0143_merge_topology_and_task_directive_requirements",
 	),
+	("workspaces", "0144_thread_card_relation"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
 	("execution", "0150_task_executions"),
@@ -322,6 +323,8 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0299_task_layer_preservation_blocked"),
 	("execution", "0247_external_agent_exchange_tenant"),
 	("execution", "0300_merge_topology_and_external_agent_tenant"),
+	("execution", "0301_layer_capture_relation"),
+	("execution", "0302_egress_credential_relations"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -472,6 +475,7 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 		"workspaces",
 		"0143_merge_topology_and_task_directive_requirements",
 	),
+	("workspaces", "0144_thread_card_relation"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
 	("execution", "0150_task_executions"),
@@ -563,6 +567,8 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0299_task_layer_preservation_blocked"),
 	("execution", "0247_external_agent_exchange_tenant"),
 	("execution", "0300_merge_topology_and_external_agent_tenant"),
+	("execution", "0301_layer_capture_relation"),
+	("execution", "0302_egress_credential_relations"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -676,6 +682,7 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 		"workspaces",
 		"0143_merge_topology_and_task_directive_requirements",
 	),
+	("workspaces", "0144_thread_card_relation"),
 	("workspaces", "0069_task_goals"),
 	("workspaces", "0070_completion_messages"),
 ];
@@ -753,6 +760,7 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 		"workspaces",
 		"0143_merge_topology_and_task_directive_requirements",
 	),
+	("workspaces", "0144_thread_card_relation"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
 	("execution", "0204_drive_copy_contract"),
@@ -813,6 +821,8 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0299_task_layer_preservation_blocked"),
 	("execution", "0247_external_agent_exchange_tenant"),
 	("execution", "0300_merge_topology_and_external_agent_tenant"),
+	("execution", "0301_layer_capture_relation"),
+	("execution", "0302_egress_credential_relations"),
 ];
 
 /// Reversing the whole graph grows with the history; the bound only catches a
@@ -1010,18 +1020,12 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 		head("identity"),
 		["0181_merge_topology_and_model_relations"]
 	);
-	assert_eq!(
-		head("execution"),
-		["0300_merge_topology_and_external_agent_tenant"]
-	);
+	assert_eq!(head("execution"), ["0302_egress_credential_relations"]);
 	assert_eq!(
 		head("knowledge"),
 		["0074_merge_topology_and_model_relations"]
 	);
-	assert_eq!(
-		head("workspaces"),
-		["0143_merge_topology_and_task_directive_requirements"]
-	);
+	assert_eq!(head("workspaces"), ["0144_thread_card_relation"]);
 	assert_eq!(
 		head("marketplace"),
 		["0013_merge_topology_and_model_relations"]
@@ -1037,7 +1041,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		177
+		180
 	);
 	let tables = migrations
 		.iter()
@@ -1308,12 +1312,45 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 			.unwrap();
 		tx.commit().await.unwrap();
 	}
+	// Like a provisioned Tenant, the destination has an initial policy
+	// before Node-owned credentials arrive. Only the home snapshot grants access.
+	let mut destination = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	let initial = Query::insert()
+		.into_table("authorization_bundles")
+		.columns(["tenant", "revision", "document"])
+		.values_panic([
+			Expr::value("acme"),
+			Expr::value(1_i64),
+			Expr::value(json!({"tenant":"acme", "subjects":{}, "policies":[]})),
+		])
+		.to_string(PostgresQueryBuilder);
+	sqlx::query(&initial)
+		.execute(&mut *destination)
+		.await
+		.unwrap();
+	destination.commit().await.unwrap();
 	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&source_pool)
 		.await
 		.unwrap();
 	sqlx::query("INSERT INTO authorization_bundles (tenant,revision,document) VALUES ('acme',1,$1) ON CONFLICT DO NOTHING")
 		.bind(json!({"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"},"local-reader":{"kind":"agent","node":node}},
             "policies":[{"id":"read-and-post","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]})).execute(&mut *tx).await.unwrap();
+	// Normal Tenant policy writes record their audit revision at home.
+	let record = Query::insert()
+		.into_table("authorization_revisions")
+		.columns(["tenant", "revision", "document", "actor"])
+		.from_subquery(
+			Query::select()
+				.columns(["tenant", "revision", "document"])
+				.expr(Expr::value("fixture"))
+				.from("authorization_bundles")
+				.and_where(Expr::col("tenant").eq("acme"))
+				.to_owned(),
+		)
+		.to_string(PostgresQueryBuilder);
+	sqlx::query(&record).execute(&mut *tx).await.unwrap();
 	sqlx::query("INSERT INTO nodes(name,tenant,label,is_default,created_at,created_by_kind) VALUES ($1,'acme','Source',false,now(),'deployment_administrator')")
 		.bind(&node).execute(&mut *tx).await.unwrap();
 	let register = Query::insert()
@@ -1359,6 +1396,18 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 		.unwrap()
 		.to_string(PostgresQueryBuilder);
 	sqlx::query(&create).execute(&mut *tx).await.unwrap();
+	// Mirror Store::record_thread_tenant_in for both directly seeded Threads.
+	let mut owners = Query::insert();
+	owners
+		.into_table("authorization_threads")
+		.columns(["thread_id", "tenant", "owner_subject"]);
+	for id in [thread, chat] {
+		owners.values_panic([Expr::value(id), Expr::value("acme"), Expr::value("alice")]);
+	}
+	sqlx::query(&owners.to_string(PostgresQueryBuilder))
+		.execute(&mut *tx)
+		.await
+		.unwrap();
 	let task = Uuid::new_v4();
 	let run = Uuid::new_v4();
 	let bank = Uuid::new_v4();
@@ -1515,6 +1564,7 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 			"threads",
 			"tasks",
 			"task_executions",
+			"run_activations",
 			"thread_queue_limits",
 			"memory_units",
 		] {
@@ -1700,6 +1750,28 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 			[Expr::value("acme"), Expr::value(node.clone())],
 		))
 		.to_string(PostgresQueryBuilder);
+	// The destination must be able to audit an authorization decision
+	// under the exact policy it received, including after repeated moves.
+	let audit_snapshot = Query::select()
+		.column(("r", "document"))
+		.from_as("authorization_revisions", "r")
+		.inner_join(
+			"authorization_bundles",
+			Expr::col(("r", "tenant"))
+				.equals(("authorization_bundles", "tenant"))
+				.and(Expr::col(("r", "revision")).equals(("authorization_bundles", "revision"))),
+		)
+		.and_where(Expr::col(("r", "tenant")).eq("acme"))
+		.to_string(PostgresQueryBuilder);
+	let mut verified = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	let audited: serde_json::Value = sqlx::query_scalar(&audit_snapshot)
+		.fetch_one(&mut *verified)
+		.await
+		.unwrap();
+	assert_eq!(audited["subjects"]["local-reader"]["node"], node);
+	verified.commit().await.unwrap();
 	// A live copy of the first credential remains on the fenced source.
 	// The second credential must only exist on the destination.
 	let (issued, token) = moved_channel::issue(&admin, &source_pool).await;
@@ -2279,14 +2351,14 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0301_policy_probe")
+		.get_migration("execution", "0303_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
 		vec![(
 			"execution".to_owned(),
-			"0300_merge_topology_and_external_agent_tenant".to_owned()
+			"0302_egress_credential_relations".to_owned()
 		)]
 	);
 	assert!(generated.operations.is_empty());
@@ -2416,6 +2488,7 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 				"workspaces",
 				"0143_merge_topology_and_task_directive_requirements",
 			),
+			("workspaces", "0144_thread_card_relation"),
 			("execution", "0148_threads"),
 			("execution", "0149_threads_state"),
 			("execution", "0150_task_executions"),
@@ -2507,6 +2580,8 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0299_task_layer_preservation_blocked"),
 			("execution", "0247_external_agent_exchange_tenant"),
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
+			("execution", "0301_layer_capture_relation"),
+			("execution", "0302_egress_credential_relations"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -2733,7 +2808,7 @@ async fn nonempty_generation_reads_sql_assets_and_replays_only_logical_state(
 		generated.dependencies,
 		vec![(
 			"workspaces".to_owned(),
-			"0143_merge_topology_and_task_directive_requirements".to_owned()
+			"0144_thread_card_relation".to_owned()
 		)]
 	);
 	assert_eq!(generated.operations.len(), 1);
@@ -3105,7 +3180,7 @@ async fn preserved_baseline_does_not_generate_table_recreation(
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		177
+		180
 	);
 }
 
@@ -3283,7 +3358,7 @@ fn direct_thread(scratch_space_id: Uuid, title: &str) -> Thread {
 		.conducted(false)
 		.node_readable(false)
 		.card_number(Some(0))
-		.card_thread_id(None)
+		.card_thread(None)
 		.closed_at(None)
 		.root_failed_at(None)
 		.archived_at(None)
@@ -4496,6 +4571,7 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 				"workspaces",
 				"0143_merge_topology_and_task_directive_requirements",
 			),
+			("workspaces", "0144_thread_card_relation"),
 			("execution", "0148_threads"),
 			("execution", "0149_threads_state"),
 			("execution", "0150_task_executions"),
@@ -4587,6 +4663,8 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0299_task_layer_preservation_blocked"),
 			("execution", "0247_external_agent_exchange_tenant"),
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
+			("execution", "0301_layer_capture_relation"),
+			("execution", "0302_egress_credential_relations"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -7959,6 +8037,8 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0299_task_layer_preservation_blocked"),
 			("execution", "0247_external_agent_exchange_tenant"),
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
+			("execution", "0301_layer_capture_relation"),
+			("execution", "0302_egress_credential_relations"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8032,6 +8112,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 				"workspaces",
 				"0143_merge_topology_and_task_directive_requirements",
 			),
+			("workspaces", "0144_thread_card_relation"),
 		])
 		.await;
 	fixture.tenant_root("scratch-upgrade").await;
@@ -8199,6 +8280,8 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0299_task_layer_preservation_blocked"),
 			("execution", "0247_external_agent_exchange_tenant"),
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
+			("execution", "0301_layer_capture_relation"),
+			("execution", "0302_egress_credential_relations"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8272,6 +8355,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 				"workspaces",
 				"0143_merge_topology_and_task_directive_requirements",
 			),
+			("workspaces", "0144_thread_card_relation"),
 		])
 		.await;
 	let pool = fixture.connection.clone().into_postgres().unwrap();
@@ -8447,6 +8531,8 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0299_task_layer_preservation_blocked"),
 			("execution", "0247_external_agent_exchange_tenant"),
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
+			("execution", "0301_layer_capture_relation"),
+			("execution", "0302_egress_credential_relations"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8520,6 +8606,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 				"workspaces",
 				"0143_merge_topology_and_task_directive_requirements",
 			),
+			("workspaces", "0144_thread_card_relation"),
 		])
 		.await;
 	fixture.tenant_root("scratch-workspace-upgrade").await;
@@ -8705,6 +8792,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 				"workspaces",
 				"0143_merge_topology_and_task_directive_requirements",
 			),
+			("workspaces", "0144_thread_card_relation"),
 		])
 		.await;
 	let pool = fixture.connection.clone().into_postgres().unwrap();
@@ -9155,6 +9243,8 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
 			("execution", "0299_task_layer_preservation_blocked"),
 			("execution", "0247_external_agent_exchange_tenant"),
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
+			("execution", "0301_layer_capture_relation"),
+			("execution", "0302_egress_credential_relations"),
 		])
 		.await;
 	let surviving: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM channel_attachments ORDER BY id")
@@ -9308,6 +9398,8 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0299_task_layer_preservation_blocked"),
 			("execution", "0247_external_agent_exchange_tenant"),
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
+			("execution", "0301_layer_capture_relation"),
+			("execution", "0302_egress_credential_relations"),
 		])
 		.await;
 	let tenant = "area-sleep";
@@ -9443,6 +9535,8 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0299_task_layer_preservation_blocked"),
 			("execution", "0247_external_agent_exchange_tenant"),
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
+			("execution", "0301_layer_capture_relation"),
+			("execution", "0302_egress_credential_relations"),
 		])
 		.await;
 	let asleep: Vec<bool> =
@@ -9578,6 +9672,8 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0299_task_layer_preservation_blocked"),
 			("execution", "0247_external_agent_exchange_tenant"),
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
+			("execution", "0301_layer_capture_relation"),
+			("execution", "0302_egress_credential_relations"),
 		])
 		.await;
 	fixture.tenant_root("area-merge").await;
@@ -9825,6 +9921,8 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0299_task_layer_preservation_blocked"),
 			("execution", "0247_external_agent_exchange_tenant"),
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
+			("execution", "0301_layer_capture_relation"),
+			("execution", "0302_egress_credential_relations"),
 		])
 		.await;
 
@@ -9987,6 +10085,8 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0299_task_layer_preservation_blocked"),
 			("execution", "0247_external_agent_exchange_tenant"),
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
+			("execution", "0301_layer_capture_relation"),
+			("execution", "0302_egress_credential_relations"),
 		])
 		.await;
 	fixture.tenant_root("thread-policy").await;
@@ -10687,6 +10787,8 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0299_task_layer_preservation_blocked"),
 			("execution", "0247_external_agent_exchange_tenant"),
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
+			("execution", "0301_layer_capture_relation"),
+			("execution", "0302_egress_credential_relations"),
 		])
 		.await;
 	let tenant = "call-owner";

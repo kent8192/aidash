@@ -11,12 +11,14 @@ enum DuringAttachmentRead {
 	RevokeMembership,
 	KeepMembership,
 	ReplacePod,
+	RevokeCredential,
 }
 
 #[rstest::rstest]
 #[case::membership_revoked(DuringAttachmentRead::RevokeMembership)]
 #[case::membership_retained(DuringAttachmentRead::KeepMembership)]
 #[case::completion_pod_replaced(DuringAttachmentRead::ReplacePod)]
+#[case::completion_credential_revoked(DuringAttachmentRead::RevokeCredential)]
 #[tokio::test]
 async fn attachment_rechecks_membership_and_placement_after_pod_ensure(
 	#[case] change: DuringAttachmentRead,
@@ -29,6 +31,10 @@ async fn attachment_rechecks_membership_and_placement_after_pod_ensure(
 	use tokio::time::{sleep, timeout};
 
 	let mut p = pod.await;
+	let during_read = matches!(
+		change,
+		DuringAttachmentRead::ReplacePod | DuringAttachmentRead::RevokeCredential
+	);
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	let owner = common::subject_credential(&p.f.store, "acme", "bob").await;
 	let space = common::expect(
@@ -54,7 +60,7 @@ async fn attachment_rechecks_membership_and_placement_after_pod_ensure(
 			"/api/threads",
 			json!({
 				"title":"Report","request":"Attach the report.",
-				"goal":(change != DuringAttachmentRead::ReplacePod).then_some("Deliver report.txt."),
+				"goal":(!during_read).then_some("Deliver report.txt."),
 				"target_kind":"node","target":{"id":node,"version":"1"},"scratch_space_id":space["id"]
 			}),
 		)
@@ -68,7 +74,7 @@ async fn attachment_rechecks_membership_and_placement_after_pod_ensure(
 		let mut runner = p.runner.lock();
 		runner.files.insert("report.txt".into(), b"report".to_vec());
 		runner.next_manifest_error = Some(refusal(409, "stale_generation"));
-		if change == DuringAttachmentRead::ReplacePod {
+		if during_read {
 			runner.read_started = Some(read_started);
 		} else {
 			runner.ensure_error = Some(refusal(409, "space_base_staging"));
@@ -116,16 +122,30 @@ async fn attachment_rechecks_membership_and_placement_after_pod_ensure(
 		p.runner.lock().ensure_error = None;
 	};
 	let current = timeout(Duration::from_secs(120), async {
-		if change != DuringAttachmentRead::ReplacePod {
+		if !during_read {
 			return tokio::join!(advance, release).0;
 		}
 		// The Runner has checked the lease and received a read on generation 1.
-		// Suspend the worker here so it cannot publish until the replacement commits.
+		// Suspend publication until the revocation or replacement commits.
 		tokio::pin!(advance);
 		tokio::select! {
 			biased;
 			started = read => started.expect("Runner did not read the attachment"),
 			_ = &mut advance => panic!("Run ended without reading the attachment"),
+		}
+		if change == DuringAttachmentRead::RevokeCredential {
+			// A new credential issued during recheck cannot authorize an earlier read.
+			let revoke = Query::delete()
+				.from_table(Alias::new("workload_egress_credentials"))
+				.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+				.and_where(Expr::col("kind").eq("aidash-run-v1"))
+				.to_string(PostgresQueryBuilder);
+			let revoked = sqlx::query(&revoke)
+				.execute(p.f.store.pool.fixture_driver())
+				.await
+				.unwrap();
+			assert!(revoked.rows_affected() > 0);
+			return advance.await;
 		}
 		let replace = Query::update()
 			.table(Alias::new("execution_task_pods"))
@@ -147,7 +167,7 @@ async fn attachment_rechecks_membership_and_placement_after_pod_ensure(
 			.to_string()
 			.contains("aidash_deliverable_record")
 	});
-	if change == DuringAttachmentRead::ReplacePod {
+	if during_read {
 		assert!(!judged);
 		assert_eq!(p.runner.calls("/v2/files/read"), 1);
 		// An upload staged for a later completion is still absent from history.
