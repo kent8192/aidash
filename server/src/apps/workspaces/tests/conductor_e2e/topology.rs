@@ -2718,10 +2718,27 @@ async fn guide_break_dispatches_a_queue_item_then_collect_returns_to_the_conduct
 	})
 	.await;
 	assert_eq!(card["work_queues"][0]["completed"], 1, "{card}");
+	// A direct Pass carries a delivery reference. The source Card retains
+	// the wave, while the collector gets the checked draft itself.
+	let item = &card["work_queues"][0]["items"][0];
+	assert!(
+		item["wave"].as_str().is_some_and(|id| !id.is_empty()),
+		"{item}"
+	);
+	let inputs = member_inputs(&scenario, "collect").await;
+	let delivery = inputs
+		.iter()
+		.find(|text| text.contains("The draft was checked."))
+		.and_then(|text| {
+			text.lines()
+				.find_map(|line| line.strip_prefix("delivery_ref: "))
+		})
+		.expect("collector receives the checked draft and its delivery reference");
+	Uuid::parse_str(delivery).unwrap();
 	let requests = scenario.requests.lock().unwrap();
 	for (seat, text) in [
 		("Participant ID: finish", "Check the final draft."),
-		("Your Participant id is collect.", "wave"),
+		("Your Participant id is collect.", delivery),
 	] {
 		assert!(
 			requests.iter().any(|request| {
