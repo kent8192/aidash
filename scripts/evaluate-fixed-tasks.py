@@ -622,7 +622,7 @@ def run_deterministic(args, binary_directory):
         return 2
     # Recorded after the reservation, so an --output inside the checkout is part of the recorded
     # state; source_drift() later compares the checkout and executable with it.
-    source = evaluation.source_identity(binary)
+    source = evaluation.source_identity(binary, server_revision=getattr(args, "server_revision", None))
     log_directory = DEFAULT_OUTPUT / f"logs-{tag}"
     model_ids = runner.fixture_model_ids(corpus, prefix)
     runs, variants, availability, error = [], [], evaluation.feature_availability(corpus, args.comparison, live_only), None
@@ -1079,6 +1079,8 @@ def main(argv=None):
     deterministic_command.add_argument("--parallel", type=int, default=4,
                                        help="concurrent Runs; the Node has four worker slots")
     deterministic_command.add_argument("--binary", help="prebuilt manage executable; default builds this worktree")
+    deterministic_command.add_argument("--server-revision",
+                                       help="full Git revision used to build --binary, separate from the evaluator checkout")
     deterministic_command.add_argument("--native-cache-candidate", action="store_true",
                                        help="pin ADR 0203 pilot features to the selected local Native fixtures")
     deterministic_command.add_argument("--skip-memory", action="store_true",
@@ -1140,6 +1142,9 @@ def main(argv=None):
         parser.error("--run-timeout must be a finite number of seconds, at least 1")
     if args.command == "deterministic" and (not math.isfinite(args.evidence_timeout) or args.evidence_timeout <= 0):
         parser.error("--evidence-timeout must be a positive, finite number of seconds")
+    if args.command == "deterministic" and args.server_revision is not None:
+        if not args.binary or not re.fullmatch(r"[0-9a-f]{40}", args.server_revision):
+            parser.error("deterministic --server-revision requires --binary and its full Git commit")
     try:
         # Both tiers unwind on SIGTERM, so Runs are cancelled and the manifest is written.
         if args.command == "deterministic":

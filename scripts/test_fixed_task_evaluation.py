@@ -3105,7 +3105,7 @@ class EvidenceCommandTest(unittest.TestCase):
 
 
 class DeterministicTest(unittest.TestCase):
-    def run_failing_setup(self, failure, source_identity=None):
+    def run_failing_setup(self, failure, source_identity=None, server_revision=None):
         """Run the deterministic command until fixture Compose startup raises `failure`; return status, manifest, commands."""
         commands = []
 
@@ -3124,7 +3124,8 @@ class DeterministicTest(unittest.TestCase):
                 corpus=evaluation.EVALUATION / "corpus.toml", memory_corpus=evaluation.EVALUATION / "memory.toml",
                 task=["structured-data-overdue-totals"], comparison=["projection"], repeats=1, run_timeout=1.0,
                 output=output, allow_unavailable_arms=False, parallel=1, binary=str(binary), skip_memory=True,
-                skip_rust_evidence=True, evidence_timeout=1.0, execution_seed=181)
+                skip_rust_evidence=True, evidence_timeout=1.0, execution_seed=181,
+                server_revision=server_revision)
             identity = mock.patch.object(evaluation, "source_identity", side_effect=source_identity) \
                 if source_identity else contextlib.nullcontext()
             with mock.patch.object(cli, "checked", side_effect=fake_checked), mock.patch.object(cli, "prepare_services"), identity, \
@@ -3140,6 +3141,18 @@ class DeterministicTest(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertIn("CalledProcessError", manifest["error"], "the setup failure is recorded, not an empty file")
         self.assertEqual(manifest["runs"], [])
+
+    def test_an_external_control_records_its_own_revision_and_pinned_binary(self):
+        revision = "d" * 40
+        _, manifest, _, _ = self.run_failing_setup(RuntimeError("no fixture"), server_revision=revision)
+        source = manifest["experiment"]["aidash"]
+        self.assertEqual(source["server_revision"], revision)
+        self.assertEqual(source["binary_sha256"], evaluation.sha256_bytes(b"not a real binary"))
+        self.assertNotEqual(source["commit"], revision)
+        for options in (["--server-revision", revision], ["--binary", "manage", "--server-revision", "main"]):
+            with mock.patch.object(cli, "deterministic", side_effect=AssertionError("launched a bad control")), \
+                    contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                cli.main(["deterministic", *options])
 
     def test_sigterm_unwinds_through_finalization(self):
         status, manifest, _, _ = self.run_failing_setup(cli.Terminated())

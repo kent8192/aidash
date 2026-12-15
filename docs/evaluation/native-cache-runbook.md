@@ -60,8 +60,12 @@ python3 scripts/evaluate-fixed-tasks.py deterministic \
 python3 scripts/evaluate-fixed-tasks.py validate private/cache-candidate.json
 ```
 
-Repeat without `--native-cache-candidate` and with a separate output path for
-the instrumented control. The candidate checks the executing Node's Main
+Build `manage` in the clean instrumented control checkout and repeat with
+its path in `--binary`, its full commit in `--server-revision` and a separate
+output path. Omit `--native-cache-candidate` for that arm. Both invocations
+use the same evaluator. The operator-supplied server revision, the SHA-256
+of the executed copy and the evaluator checkout are distinct fields.
+The candidate checks the executing Node's Main
 usage for revision 5 and a diagnostic. Compare the independent oracle,
 attempt inventory, returned tool results and preservation. The local fixture
 does not measure provider reuse or an actual cost improvement.
