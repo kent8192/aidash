@@ -41,7 +41,7 @@ The cause was structural. More than ten places decided whether a Run may see a r
    - `Subnode`: its creator and members.
    - `Thread`: its Participants.
 
-   An Item's result leaves the Item only through a Work Queue Delivery, which is a new write to `Run(recipient)`. Work Queue notices, wakes, a Run's own Task, a recalled memory fact and a Run admitted from another Node all use `Run`.
+   An Item's result leaves the Item only through a Work Queue Delivery, which is a new write outside the Item. When the Delivery is posted on a Card link Thread, its Audience is that `Thread`: the link's Participants are exactly the queue's declared downstream recipients (ADR 0212), so the write reaches the same Runs as one `Run(recipient)` write per recipient, and a recipient that joins the link later receives it through `admit`. Work Queue notices, wakes, a Run's own Task, a recalled memory fact and a Run admitted from another Node all use `Run`.
 
 2. **Run Input.** A Run Input records that one piece of content reached one Run. One domain function (`provenance::deliver`) turns a write into Run Inputs for the Runs in its Audience at that moment. A Run that joins later receives the earlier content of its Audiences from `provenance::admit`. The producer is never its own recipient. A Participant who leaves keeps its Run Inputs. Revocation works only through policy.
 3. **What a Run may read.** A Run sees, and records as a read, only content it received as a Run Input or wrote itself. This applies to a Thread snapshot too.
