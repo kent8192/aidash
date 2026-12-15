@@ -51,16 +51,21 @@ async fn thread_wait_wakes_for_child_input_and_resume(
 	prepared: PreparedActivationFuture,
 	#[future(awt)]
 	#[from(initial_process)]
-	#[with(prepared.clone(), "serve", 0, true, false)]
+	#[with(prepared.clone(), "server", 0, true, false)]
+	server: Process,
+	#[future(awt)]
+	#[from(initial_process)]
+	#[with(prepared.clone(), "worker", 0, true, false)]
 	process: Process,
 ) {
+	let mut server = server;
 	let mut process = process;
 	let prepared = prepared.await;
 	let (f, url, schema) = prepared.runtime.parts();
 	let token = prepared.token.clone();
 	let broker = prepared.broker.clone();
 	let provider = prepared.provider.clone();
-	process.ready().await;
+	tokio::join!(server.ready(), process.ready());
 	for scenario in ["child", "input", "paused", "ceiling"] {
 		let task = if scenario == "child" {
 			prepared.task
@@ -142,6 +147,8 @@ async fn thread_wait_wakes_for_child_input_and_resume(
 	}
 	process.stop();
 	drop(process);
+	server.stop();
+	drop(server);
 	drop(provider);
 	broker
 		.context
