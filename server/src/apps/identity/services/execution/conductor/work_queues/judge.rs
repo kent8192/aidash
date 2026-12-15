@@ -1098,6 +1098,7 @@ enum NotYetOutcome {
 	Exceed,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn reopen_progress_on_not_yet(
 	exec_ro: &ItemExecution,
 	prog: &mut super::ItemExecutionProgress,

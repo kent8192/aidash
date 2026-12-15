@@ -2831,7 +2831,9 @@ pub(crate) async fn cancel_item_participants_before_fold_in_tx(
 	queue_name: &str,
 	item_id: &str,
 ) -> Result<()> {
-	let (entries, req_tasks): (Vec<(String, Uuid, Option<Uuid>)>, Vec<Uuid>) = {
+	/// Participant name, its Task, and its Run when one is bound.
+	type ParticipantEntry = (String, Uuid, Option<Uuid>);
+	let (entries, req_tasks): (Vec<ParticipantEntry>, Vec<Uuid>) = {
 		let Some(exec) = state
 			.runtime
 			.queues
