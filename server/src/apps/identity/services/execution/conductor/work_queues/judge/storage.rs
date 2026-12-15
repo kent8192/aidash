@@ -47,6 +47,8 @@ pub(super) enum Check {
 	Unread,
 	/// Host could not verify rights, locality, Task Layer, or Runner state right now.
 	Unavailable,
+	/// A live pod's state or generation changed since manifests were fetched outside locks.
+	Stale,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +64,45 @@ enum StorageProbe {
 	Found(VerifiedFile),
 	Missing,
 	Unavailable,
+	Stale,
+}
+
+pub(super) struct LivePodTarget {
+	tenant: String,
+	binding: aidash_application::scratch::space_base::TaskPlacement,
+	rel: String,
+}
+
+// This is read-only evidence, never a Task Layer transition. A new placement
+// cannot use an old Pod's answer, even when generation numbers coincide.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct ManifestKey {
+	space: Uuid,
+	layer: Uuid,
+	pod: Uuid,
+	pod_generation: u64,
+	task: Uuid,
+	task_generation: u64,
+	path: String,
+}
+
+impl ManifestKey {
+	fn new(binding: &aidash_application::scratch::space_base::TaskPlacement, path: &str) -> Self {
+		Self {
+			space: binding.scratch_space_id,
+			layer: binding.layer_id,
+			pod: binding.fence.pod_id,
+			pod_generation: binding.fence.pod_generation.get(),
+			task: binding.fence.task_id,
+			task_generation: binding.fence.task_generation.get(),
+			path: path.to_owned(),
+		}
+	}
+}
+
+#[derive(Default)]
+pub(super) struct LivePodManifests {
+	entries: BTreeMap<ManifestKey, StorageProbe>,
 }
 
 #[derive(Debug, Clone)]
@@ -91,6 +132,7 @@ pub(super) async fn check(
 	run: &Run,
 	path: &str,
 	participant_read: bool,
+	manifests: &LivePodManifests,
 ) -> Result<Check> {
 	let Some(rel) = normalize_work_path(path) else {
 		return Ok(Check::Missing);
@@ -98,10 +140,11 @@ pub(super) async fn check(
 	let Some(space_id) = verify_access(f, access, run).await? else {
 		return Ok(Check::Unavailable);
 	};
-	let file = match inspect_work_file(f, access, run, space_id, &rel).await? {
+	let file = match inspect_work_file(f, access, run, space_id, &rel, manifests).await? {
 		StorageProbe::Found(file) => file,
 		StorageProbe::Missing => return Ok(Check::Missing),
 		StorageProbe::Unavailable => return Ok(Check::Unavailable),
+		StorageProbe::Stale => return Ok(Check::Stale),
 	};
 	if !participant_read {
 		return Ok(Check::Verified(verified_metadata(
@@ -220,26 +263,24 @@ pub(super) async fn run_revoked(
 		.is_some())
 }
 
-async fn inspect_work_file(
-	f: &Federation,
+async fn load_pod_and_layer(
 	access: &mut Access,
-	run: &Run,
+	tenant: &str,
 	space_id: Uuid,
-	rel: &str,
-) -> Result<StorageProbe> {
-	let tenant = access.identity.tenant.clone();
+	task_id: Uuid,
+) -> Result<(Option<TaskPod>, Option<TaskLayer>)> {
 	let err = reinhardt::core::exception::Error::from;
 	let pods = TaskPod::objects()
-		.filter(TaskPod::field_tenant().eq(tenant.clone()))
+		.filter(TaskPod::field_tenant().eq(tenant.to_owned()))
 		.filter(TaskPod::field_scratch_space_id().eq(space_id))
-		.filter(TaskPod::field_task_id().eq(Some(run.task_id)))
+		.filter(TaskPod::field_task_id().eq(Some(task_id)))
 		.all_with_executor(&mut **access.tx)
 		.await
 		.map_err(err)?;
 	let layers = TaskLayer::objects()
-		.filter(TaskLayer::field_tenant().eq(tenant.clone()))
+		.filter(TaskLayer::field_tenant().eq(tenant.to_owned()))
 		.filter(TaskLayer::field_scratch_space_id().eq(space_id))
-		.filter(TaskLayer::field_task_id().eq(run.task_id))
+		.filter(TaskLayer::field_task_id().eq(task_id))
 		.all_with_executor(&mut **access.tx)
 		.await
 		.map_err(err)?;
@@ -250,6 +291,76 @@ async fn inspect_work_file(
 		)
 	});
 	let layer = layers.into_iter().max_by_key(|l| l.task_generation);
+	Ok((pod, layer))
+}
+
+pub(super) async fn plan_live_pod_targets(
+	f: &Federation,
+	access: &mut Access,
+	run: &Run,
+	paths: &[String],
+) -> Result<Vec<LivePodTarget>> {
+	if paths.is_empty() || f.store.capabilities.0.runner.is_none() {
+		return Ok(Vec::new());
+	}
+	let Some(space_id) = verify_access(f, access, run).await? else {
+		return Ok(Vec::new());
+	};
+	let tenant = access.identity.tenant.clone();
+	let (pod, layer) = load_pod_and_layer(access, &tenant, space_id, run.task_id).await?;
+	if layer.as_ref().is_some_and(|l| l.discarded_at.is_some()) {
+		return Ok(Vec::new());
+	}
+	if !pod.is_some_and(|p| matches!(p.state.as_str(), "running" | "provisioning")) {
+		return Ok(Vec::new());
+	}
+	let binding = match task_pods::existing(&mut **access.tx, space_id, run.task_id).await {
+		Ok(binding) => binding,
+		Err(Error::NotFound(_) | Error::Conflict(_) | Error::Forbidden | Error::Unavailable(_)) => {
+			return Ok(Vec::new());
+		}
+		Err(error) => return Err(error),
+	};
+	let mut seen = std::collections::BTreeSet::new();
+	let mut targets = Vec::new();
+	for raw in paths {
+		if let Some(rel) = normalize_work_path(raw)
+			&& seen.insert(rel.clone())
+		{
+			targets.push(LivePodTarget {
+				tenant: tenant.clone(),
+				binding: binding.clone(),
+				rel,
+			});
+		}
+	}
+	Ok(targets)
+}
+
+pub(super) async fn fetch_live_pod_manifests(
+	f: &Federation,
+	targets: Vec<LivePodTarget>,
+) -> Result<LivePodManifests> {
+	let mut manifests = LivePodManifests::default();
+	for target in targets {
+		let key = ManifestKey::new(&target.binding, &target.rel);
+		if let std::collections::btree_map::Entry::Vacant(entry) = manifests.entries.entry(key) {
+			entry.insert(inspect_live_pod(f, target).await?);
+		}
+	}
+	Ok(manifests)
+}
+
+async fn inspect_work_file(
+	f: &Federation,
+	access: &mut Access,
+	run: &Run,
+	space_id: Uuid,
+	rel: &str,
+	manifests: &LivePodManifests,
+) -> Result<StorageProbe> {
+	let tenant = access.identity.tenant.clone();
+	let (pod, layer) = load_pod_and_layer(access, &tenant, space_id, run.task_id).await?;
 
 	if pod.is_none() && layer.is_none() {
 		return Ok(StorageProbe::Missing);
@@ -260,17 +371,21 @@ async fn inspect_work_file(
 	if let Some(pod) = pod.as_ref()
 		&& matches!(pod.state.as_str(), "running" | "provisioning")
 	{
-		return inspect_live_pod(
-			f,
-			access,
-			&tenant,
-			space_id,
-			run.task_id,
-			pod,
-			layer.as_ref(),
-			rel,
-		)
-		.await;
+		if f.store.capabilities.0.runner.is_none() {
+			return Ok(StorageProbe::Unavailable);
+		}
+		let binding = match task_pods::existing(&mut **access.tx, space_id, run.task_id).await {
+			Ok(binding) => binding,
+			Err(
+				Error::NotFound(_) | Error::Conflict(_) | Error::Forbidden | Error::Unavailable(_),
+			) => return Ok(StorageProbe::Unavailable),
+			Err(error) => return Err(error),
+		};
+		return Ok(manifests
+			.entries
+			.get(&ManifestKey::new(&binding, rel))
+			.cloned()
+			.unwrap_or(StorageProbe::Stale));
 	}
 	let Some(layer) = layer.as_ref() else {
 		return Ok(StorageProbe::Unavailable);
@@ -291,27 +406,17 @@ async fn inspect_work_file(
 	}
 }
 
-async fn inspect_live_pod(
-	f: &Federation,
-	access: &mut Access,
-	tenant: &str,
-	space_id: Uuid,
-	task_id: Uuid,
-	pod: &TaskPod,
-	layer: Option<&TaskLayer>,
-	rel: &str,
-) -> Result<StorageProbe> {
-	if f.store.capabilities.0.runner.is_none() {
-		return Ok(StorageProbe::Unavailable);
-	}
-	let binding = match task_pods::existing(&mut **access.tx, space_id, task_id).await {
-		Ok(binding) => binding,
-		Err(Error::NotFound(_) | Error::Conflict(_) | Error::Forbidden | Error::Unavailable(_)) => {
-			return Ok(StorageProbe::Unavailable);
-		}
-		Err(error) => return Err(error),
-	};
-	let runner = match task_pods::bound_runner(&f.store, tenant, binding).await {
+async fn inspect_live_pod(f: &Federation, target: LivePodTarget) -> Result<StorageProbe> {
+	let LivePodTarget {
+		tenant,
+		binding,
+		rel,
+	} = target;
+	let space_id = binding.scratch_space_id;
+	let pod_generation = binding.fence.pod_generation;
+	let layer_gen = binding.fence.task_generation;
+	let rel = rel.as_str();
+	let runner = match task_pods::bound_runner(&f.store, &tenant, binding).await {
 		Ok(runner) => runner,
 		Err(
 			Error::NotFound(_)
@@ -344,9 +449,8 @@ async fn inspect_live_pod(
 	let Some(file) = manifest.files.into_iter().find(|entry| entry.path == rel) else {
 		return Ok(StorageProbe::Missing);
 	};
-	let layer_gen = layer.map_or(0, |l| l.task_generation);
 	Ok(StorageProbe::Found(VerifiedFile {
-		version: format!("pod:{}:{layer_gen}:{}", pod.generation, file.sha256),
+		version: format!("pod:{pod_generation}:{layer_gen}:{}", file.sha256),
 		sha256: file.sha256,
 		size: file.size,
 		source: "task_pod",
