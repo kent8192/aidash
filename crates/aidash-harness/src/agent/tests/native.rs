@@ -1013,10 +1013,32 @@ fn native_summary_due(fixture: &mut Fixture, prefix: Vec<ContextEvent>) {
 	fixture.run.context.offload_reads.summary_pending = true;
 }
 
+fn pin_summary_cache(fixture: &mut Fixture) {
+	use aidash_domain::projection::rollout::{Features, Pin};
+	fixture.run.context.native_revision = ProjectionVersion::NativeV5;
+	fixture.run.context.cache_pin = Some(Pin {
+		features: Features {
+			rendering: true,
+			tool_results: true,
+			model_calls: true,
+			..Default::default()
+		},
+		salt_version: 1,
+	});
+}
+
 #[rstest]
+#[case::existing(false)]
+#[case::cached(true)]
 #[tokio::test]
-async fn native_summaries_continue_the_main_request_with_its_reasoning(mut fixture: Fixture) {
+async fn native_summaries_continue_the_main_request_with_its_reasoning(
+	mut fixture: Fixture,
+	#[case] cached: bool,
+) {
 	// Arrange
+	if cached {
+		pin_summary_cache(&mut fixture);
+	}
 	native_summary_due(&mut fixture, vec![]);
 	// Act
 	advance_sources(&mut fixture).await.unwrap();
@@ -1028,6 +1050,10 @@ async fn native_summaries_continue_the_main_request_with_its_reasoning(mut fixtu
 		.find(|request| request.response_format.is_some())
 		.unwrap();
 	assert_eq!(summary.routing_run, Some(fixture.run.id));
+	assert_eq!(
+		native_context(summary).revision,
+		fixture.run.context.native_revision
+	);
 	let messages = summary.input_body()["messages"].as_array().unwrap().clone();
 	let last = messages.last().unwrap()["content"].as_array().unwrap();
 	assert!(
@@ -1080,12 +1106,15 @@ async fn a_summary_that_acts_is_never_adopted(mut fixture: Fixture, #[case] tool
 }
 
 #[rstest]
-#[case::journal_evidence(false)]
-#[case::trailing_summary(true)]
+#[case::journal_evidence(false, false)]
+#[case::trailing_summary(true, false)]
+#[case::cached_journal_evidence(false, true)]
+#[case::cached_trailing_summary(true, true)]
 #[tokio::test]
 async fn withdrawing_a_source_only_the_continuation_rendered_discards_the_summary(
 	mut fixture: Fixture,
 	#[case] summarized: bool,
+	#[case] cached: bool,
 ) {
 	// The folded tool calls never read this message. Only one source in
 	// each request can put it in the dependency set.
@@ -1112,6 +1141,9 @@ async fn withdrawing_a_source_only_the_continuation_rendered_discards_the_summar
 		);
 		message
 	};
+	if cached {
+		pin_summary_cache(&mut fixture);
+	}
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	state.summary_checks_before_revocation = Some(0);
 	state.revoked_message = Some(message);
