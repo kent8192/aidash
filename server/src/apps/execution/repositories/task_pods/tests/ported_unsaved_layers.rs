@@ -6,7 +6,9 @@
 use super::machines::{Rig, observed, started as machine_started};
 use super::*;
 use crate::apps::execution::models::task_pods::LayerCheckpoint;
-use aidash_domain::scratch::lifecycle::{CheckpointKey, CheckpointState, Command, ReleaseOutcome};
+use aidash_domain::scratch::lifecycle::{
+	CheckpointKey, CheckpointState, Command, Outcome as LayerOutcome,
+};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -404,7 +406,7 @@ async fn earlier_saved_stint_does_not_release_an_ended_layer_until_final_copy_sa
 	.await;
 	let released = rig.slot(layer).await;
 	assert_eq!(released.layer.state, LayerState::Released);
-	assert_eq!(released.layer.outcome, Some(ReleaseOutcome::Saved));
+	assert_eq!(released.layer.outcome, Some(LayerOutcome::Saved));
 	assert!(!released.layer.has_volume);
 	assert_eq!(
 		occupied(&rig.pods().await),

@@ -2,8 +2,11 @@
 //! vanished volume release (#1731).
 use super::machines::{Rig, observed, started as machine_started};
 use super::*;
+use crate::apps::execution::repositories::reclamation;
 use aidash_application::ports::capabilities::reclamation::ReclamationRepository as _;
-use aidash_domain::scratch::lifecycle::{CheckpointKey, CheckpointState, Command, ReleaseOutcome};
+use aidash_domain::scratch::lifecycle::{
+	CheckpointKey, CheckpointState, Command, Outcome as LayerOutcome,
+};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -167,7 +170,7 @@ async fn ended_layer_with_saved_stint_recovers_missing_volume_and_keeps_blob_unt
 	outbox::run(&rig.store).await.unwrap();
 	let slot = rig.slot(layer).await;
 	assert_eq!(slot.layer.state, LayerState::Released);
-	assert_eq!(slot.layer.outcome, Some(ReleaseOutcome::Saved));
+	assert_eq!(slot.layer.outcome, Some(LayerOutcome::Saved));
 	assert!(!slot.layer.has_volume);
 	assert!(slot.layer.lost);
 	assert_eq!(
@@ -351,7 +354,7 @@ async fn missing_saved_blob_resolves_missing_and_blocks_hand_over(
 	.await;
 	let slot = rig.slot(layer).await;
 	assert_eq!(slot.layer.state, LayerState::Released);
-	assert_eq!(slot.layer.outcome, Some(ReleaseOutcome::Missing));
+	assert_eq!(slot.layer.outcome, Some(LayerOutcome::Missing));
 	assert!(!slot.layer.has_volume);
 	assert!(slot.layer.lost);
 	assert_eq!(
@@ -431,7 +434,7 @@ async fn delete_volume_returning_layer_gone_completes_release(#[future] database
 	outbox::run(&rig.store).await.unwrap();
 	let released = rig.slot(layer).await;
 	assert_eq!(released.layer.state, LayerState::Released);
-	assert_eq!(released.layer.outcome, Some(ReleaseOutcome::Saved));
+	assert_eq!(released.layer.outcome, Some(LayerOutcome::Saved));
 	assert!(!released.layer.has_volume);
 	assert_eq!(
 		occupied(&rig.pods().await),

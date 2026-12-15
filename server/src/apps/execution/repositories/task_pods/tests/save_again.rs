@@ -7,8 +7,8 @@ use crate::{
 	authorization::{Authorization, access::Access, identity::SubjectIdentity},
 };
 use aidash_domain::scratch::lifecycle::{
-	CheckpointKey, CheckpointState, Command, Observation, ObservationKind, PodEndReason,
-	SAVE_ATTEMPTS, layer::save_backoff,
+	CheckpointKey, CheckpointState, Command, ObservationKind, PodEndReason, SAVE_ATTEMPTS,
+	layer::save_backoff,
 };
 use serde_json::json;
 

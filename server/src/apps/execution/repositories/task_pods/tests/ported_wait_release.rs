@@ -10,9 +10,9 @@ use crate::apps::execution::repositories::{
 	work_queue_signals::{mark_work_queue_item, queue_signals},
 };
 use crate::config::ScratchOperatorPolicy;
-use aidash_application::scratch::space_base::SpaceBaseRepository as _;
 use aidash_domain::deliverable::Completion;
 use aidash_domain::scratch::lifecycle::{CheckpointKey, CheckpointState, Command};
+use reinhardt::query::Alias;
 use serde_json::json;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -230,7 +230,9 @@ async fn pending_checkpoint_waits_without_capacity_pressure_and_resumes_once_sto
 	}
 
 	// wait_release::maintain skips checkpoint waits while Saving continues.
-	wait_release::maintain(&rig.store).await.unwrap();
+	super::super::wait_release::maintain(&rig.store)
+		.await
+		.unwrap();
 	let reason: Option<String> =
 		sqlx::query_scalar("SELECT reason FROM execution_task_capacity_waits WHERE task_id = $1")
 			.bind(task)
@@ -243,10 +245,12 @@ async fn pending_checkpoint_waits_without_capacity_pressure_and_resumes_once_sto
 	{
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 		stow(&rig.store, &mut tx, layer, &[("work/resumed.txt", b"ok")]).await;
-		let resumed = try_place(&rig.store, &mut tx, "acme", rig.space, task, &rig.settings)
+		let Ok(resumed) = try_place(&rig.store, &mut tx, "acme", rig.space, task, &rig.settings)
 			.await
 			.unwrap()
-			.expect("stowed Layer resumes placement");
+		else {
+			panic!("stowed Layer resumes placement");
+		};
 		assert!(resumed.fence.pod_generation > placed.fence.pod_generation);
 		tx.commit().await.unwrap();
 	}
@@ -298,7 +302,7 @@ async fn asynchronous_stow_retries_volume_delete_before_waiter_places_and_folds_
 		tx.commit().await.unwrap();
 	}
 
-	let outcome = wait_release::release_for_capacity(
+	let outcome = super::super::wait_release::release_for_capacity(
 		&rig.store,
 		"acme",
 		rig.space,
