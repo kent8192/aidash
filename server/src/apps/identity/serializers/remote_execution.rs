@@ -15,6 +15,9 @@ pub struct RemoteExecutionActivation {
 	/// Typed context-recovery pause reason of the remote Run.
 	#[serde(default)]
 	pub context_reason: Option<aidash_domain::context::recovery::Failure>,
+	/// Details of a `summary_allowance_exhausted` pause, present only while paused for it.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub summary_exhaustion: Option<aidash_domain::context::recovery::SummaryExhaustion>,
 	/// The tool call the remote Run is paused on, present only when the caller may decline it.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub declinable_call: Option<aidash_domain::run_state::DeclinableCall>,
@@ -26,7 +29,7 @@ pub enum RemoteExecutionStatus {
 	Requester {
 		human_requests: Vec<aidash_domain::HumanRequest>,
 		grant: Box<Prepared>,
-		execution: Option<RemoteExecutionActivation>,
+		execution: Option<Box<RemoteExecutionActivation>>,
 		unavailable: bool,
 		semantic: crate::semantic::remote::status::Status,
 	},
@@ -115,6 +118,7 @@ impl From<aidash_domain::federation::execution::admission::Activation>
 			error: row.error,
 			semantic_reason: row.semantic_reason,
 			context_reason: row.context_reason,
+			summary_exhaustion: row.summary_exhaustion,
 			declinable_call: row.declinable_call,
 		}
 	}
@@ -148,7 +152,7 @@ impl From<aidash_domain::federation::execution::home::Status> for RemoteExecutio
 			Self::Requester {
 				human_requests: row.human_requests,
 				grant: Box::new(row.grant),
-				execution: row.execution.map(Into::into),
+				execution: row.execution.map(|execution| Box::new(execution.into())),
 				unavailable: row.unavailable,
 				semantic: row.semantic,
 			}

@@ -313,6 +313,15 @@ pub(crate) async fn lock_tenant_quota(
 	tx: &mut crate::database::native::Transaction,
 	tenant: &str,
 ) -> Result<()> {
+	lock_tenant_quota_executor(&mut **tx, tenant).await
+}
+
+/// Serialize changes to a Tenant's retained-byte accounting on a generic
+/// transaction executor (#1656).
+pub(crate) async fn lock_tenant_quota_executor(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	tenant: &str,
+) -> Result<()> {
 	crate::database::native::query(
 		&Query::insert()
 			.into_table(Alias::new("core_quotas"))
@@ -326,7 +335,7 @@ pub(crate) async fn lock_tenant_quota(
 			)
 			.to_string(PostgresQueryBuilder),
 	)
-	.execute(&mut **tx)
+	.execute(&mut *tx)
 	.await?;
 	let _: String = crate::database::native::query_scalar(
 		&Query::select()
@@ -336,7 +345,7 @@ pub(crate) async fn lock_tenant_quota(
 			.lock(reinhardt::query::LockType::Update)
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_one(&mut **tx)
+	.scalar_one(&mut *tx)
 	.await?;
 	Ok(())
 }

@@ -18,6 +18,8 @@ use uuid::Uuid;
 
 #[derive(Debug, Clone)]
 pub struct ThreadEvent {
+	pub thread_id: Option<Uuid>,
+	pub completion_message_id: Option<Uuid>,
 	pub generation: i64,
 	pub task_id: Uuid,
 	pub status: String,
@@ -165,6 +167,11 @@ pub struct PlanActivity {
 
 #[async_trait]
 pub trait ExecutionStore: Send + Sync {
+	/// The revision of the Participant's currently delivered work.
+	async fn held_work_revision(&self, _run: &Run) -> Result<Option<u64>> {
+		Ok(None)
+	}
+
 	/// The Task Plan activity of a Conductor Run; `None` when the Run is no
 	/// Conductor with a Task Plan.
 	async fn task_plan_activity(&self, _run: &Run) -> Result<Option<PlanActivity>> {
@@ -276,6 +283,7 @@ pub trait ExecutionStore: Send + Sync {
 	async fn calibration_samples(
 		&self,
 		_upstream_model: &str,
+		_projection: aidash_domain::projection::ProjectionVersion,
 	) -> Result<Vec<aidash_domain::provider::estimate::CalibrationSample>> {
 		Ok(Vec::new())
 	}
@@ -453,14 +461,14 @@ pub trait ExecutionStore: Send + Sync {
 	}
 	/// Record a Compaction Attempt before provider I/O, fenced by the lease.
 	/// Unsettled earlier attempts of the Run become `abandoned` in the same
-	/// transaction. Returns `Error::Context(SummaryUnavailable)` once the Run
-	/// already has `call_budget` attempts of the same stage.
+	/// transaction. A denied reservation returns the exhaustion diagnostics
+	/// without creating a new attempt or dispatching a provider request.
 	async fn begin_compaction(
 		&self,
 		run: &Run,
 		token: Uuid,
 		attempt: &aidash_domain::context::recovery::Attempt,
-		call_budget: u32,
+		allowance: aidash_domain::context::recovery::SummaryAllowance,
 	) -> Result<()>;
 	/// Settle an attempt that leaves the saved Context Projection unchanged.
 	async fn settle_compaction(

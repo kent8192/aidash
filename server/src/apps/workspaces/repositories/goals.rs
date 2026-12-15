@@ -54,6 +54,74 @@ pub(crate) async fn task(tx: &mut dyn TransactionExecutor, id: Uuid, lock: bool)
 		.ok_or(Error::Forbidden)
 }
 
+/// A member's status, outcome and completion belong to the same attempt.
+/// Read all three in one statement, including Tasks without a completion.
+pub(crate) async fn member_attempts(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	ids: std::collections::BTreeSet<Uuid>,
+) -> Result<std::collections::BTreeMap<Uuid, (Task, Option<Uuid>)>> {
+	use crate::database::{Record as _, TASK_COLUMNS};
+	let mut attempts = std::collections::BTreeMap::new();
+	if ids.is_empty() {
+		return Ok(attempts);
+	}
+	let query = Query::select()
+		.columns(TASK_COLUMNS.iter().map(|column| ("tasks", *column)))
+		.expr_as(Expr::col(("messages", "id")), Alias::new("completion_id"))
+		.from("tasks")
+		.left_join(
+			"messages",
+			Expr::col(("messages", "thread_id"))
+				.equals(("tasks", "thread_id"))
+				.and(Expr::col(("messages", "tenant")).equals(("tasks", "tenant")))
+				.and(Expr::col(("messages", "idempotency_key")).equals(("tasks", "completion_key")))
+				.and(Expr::col(("messages", "completion")).is_not_null()),
+		)
+		.and_where(Expr::col(("tasks", "tenant")).eq(Expr::value(tenant)))
+		.and_where(Expr::col(("tasks", "id")).is_in(ids.into_iter().map(Expr::value)))
+		.to_string(PostgresQueryBuilder);
+	for row in native::query(&query).fetch_all(tx).await? {
+		let task = Task::decode(&row)?;
+		let completion = if task.status.is_terminal() {
+			row.try_get("completion_id")?
+		} else {
+			None
+		};
+		attempts.insert(task.id, (task, completion));
+	}
+	Ok(attempts)
+}
+
+/// Match the Task's current attempt. A reopened Task has no completion key.
+pub(crate) async fn completion_message_id(
+	tx: &mut dyn TransactionExecutor,
+	task: &Task,
+) -> Result<Option<Uuid>> {
+	if !task.status.is_terminal() {
+		return Ok(None);
+	}
+	native::query_scalar(
+		&Query::select()
+			.column(("messages", "id"))
+			.from("tasks")
+			.inner_join(
+				"messages",
+				Expr::col(("messages", "thread_id"))
+					.equals(("tasks", "thread_id"))
+					.and(
+						Expr::col(("messages", "idempotency_key"))
+							.equals(("tasks", "completion_key")),
+					),
+			)
+			.and_where(Expr::col(("tasks", "id")).eq(Expr::value(task.id)))
+			.and_where(Expr::col(("messages", "completion")).is_not_null())
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(tx)
+	.await
+}
+
 pub(crate) async fn detail(tx: &mut dyn TransactionExecutor, task: &Task) -> Result<Detail> {
 	let row = native::query(
 		&Query::select()

@@ -1,5 +1,5 @@
 import { test, expect, type Page } from "@playwright/test";
-import type { Snapshot } from "../src/topology/api";
+import type { DeliveryView, Snapshot } from "../src/topology/api";
 import type { Topology } from "../src/topology/document";
 import { setup } from "./collaboration-fixture";
 const member = (id: string) => ({
@@ -96,10 +96,14 @@ const snapshot = {
   can_write: true,
   thread_ids: { handover: "nested" },
 } satisfies Snapshot;
-async function open(page: Page, initial: Snapshot = snapshot) {
+async function open(
+  page: Page,
+  initial: Snapshot = snapshot,
+  locale: "en-US" | "ja-JP" = "en-US",
+) {
   await setup(page, {
     subject: true,
-    locale: "en-US",
+    locale,
     threadCard: { card_number: 17, conducted: true },
   });
   await page.route("**/api/threads/thread-one/topology", (r) =>
@@ -1785,4 +1789,808 @@ test("Replay reconstructs Work Queue revision changes and hides unauthorized sta
     "Your current permissions do not allow this operation.",
   );
   await expect(panel).toHaveCount(0);
+});
+
+for (const locale of ["en-US", "ja-JP"] as const) {
+  test(`Graph View derives delivery counts from visible item deliveries and shows item decisions, versions, reasons, and evidence in ${locale}`, async ({
+    page,
+  }) => {
+    const ja = locale === "ja-JP";
+    const docWithAuditor = ocrRevisionDoc(true);
+    await open(
+      page,
+      {
+        ...snapshot,
+        topology: { revision: 2, document: docWithAuditor },
+        work_queues: [
+          {
+            queue: "ocr-pages",
+            current_wave: "wave-1",
+            total: 4,
+            pending: 1,
+            running: 0,
+            waiting_outage: 0,
+            completed: 3,
+            failed: 0,
+            fold_conflicts: 0,
+            cancelled: 0,
+            current_concurrency: 0,
+            max_concurrency: 2,
+            circuit_broken: false,
+            items: [
+              {
+                item_id: "page-01",
+                wave: "wave-1",
+                status: "completed",
+                revision: 2,
+                output_dir: "/work/queues/ocr-pages/page-01/",
+                deliveries: [
+                  {
+                    recipient: "translator",
+                    state: "accepted",
+                    version: 1,
+                    evidence: "verified",
+                  },
+                  {
+                    recipient: "archivist",
+                    state: "on_hold",
+                    version: 1,
+                    reason: "unconfirmed_reply",
+                    evidence: "unverifiable",
+                  },
+                ],
+                topology: docWithAuditor,
+              },
+              {
+                item_id: "page-02",
+                wave: "wave-1",
+                status: "completed",
+                revision: 2,
+                output_dir: "/work/queues/ocr-pages/page-02/",
+                deliveries: [
+                  {
+                    recipient: "translator",
+                    state: "accepted",
+                    version: 2,
+                    evidence: "verified",
+                  },
+                  {
+                    recipient: "archivist",
+                    state: "rejected",
+                    version: 2,
+                    reason: "mismatch",
+                    evidence: "absent",
+                  },
+                ],
+                topology: docWithAuditor,
+              },
+              {
+                item_id: "page-03",
+                wave: "wave-1",
+                status: "completed",
+                revision: 2,
+                output_dir: "/work/queues/ocr-pages/page-03/",
+                topology: docWithAuditor,
+              },
+            ],
+          },
+        ],
+      },
+      locale,
+    );
+
+    const badge = page.getByRole("button", {
+      name: new RegExp(`${ja ? "ワークキュー" : "Work Queue"}: ocr-pages`),
+    });
+    await expect(badge).toContainText("3/4");
+    const expectedSummary = ja
+      ? "配信 4 · 受理 2 · 保留 1 · 却下 1"
+      : "Deliveries 4 · Accepted 2 · On hold 1 · Rejected 1";
+    await expect(badge).toContainText(ja ? "配信 4" : "Deliveries 4");
+    await expect(badge).toContainText(ja ? "受理 2" : "Accepted 2");
+    await expect(badge).toContainText(ja ? "保留 1" : "On hold 1");
+    await expect(badge).toContainText(ja ? "却下 1" : "Rejected 1");
+
+    await badge.click();
+    const panel = page.getByRole("region", {
+      name: `${ja ? "ワークキュー" : "Work Queue"} · ocr-pages`,
+    });
+    await expect(panel).toContainText(expectedSummary);
+
+    const detailsTitle = ja
+      ? "ワークキュー項目の詳細"
+      : "Work Queue item details";
+    await expect(
+      page.getByRole("region", { name: `${detailsTitle} · page-01` }),
+    ).toHaveCount(0);
+
+    await panel
+      .getByRole("button", {
+        name: `page-01 ${ja ? "項目を展開" : "Expand item"}`,
+      })
+      .click();
+    const page1Details = page.getByRole("region", {
+      name: `${detailsTitle} · page-01`,
+    });
+    const page1Deliveries = page1Details.getByRole("list", {
+      name: `${ja ? "配信結果" : "Deliveries"} · page-01`,
+    });
+    await expect(page1Deliveries).toContainText("translator");
+    await expect(page1Deliveries).toContainText(ja ? "受理" : "Accepted");
+    await expect(page1Deliveries).toContainText(
+      ja ? "バージョン 1" : "Version 1",
+    );
+    await expect(page1Deliveries).toContainText(
+      ja ? "問い合わせ証跡: 検証済み" : "Ask evidence: Verified",
+    );
+    await expect(page1Deliveries).toContainText("archivist");
+    await expect(page1Deliveries).toContainText(ja ? "保留" : "On hold");
+    await expect(page1Deliveries).toContainText(
+      ja ? "問い合わせ証跡: 検証不可" : "Ask evidence: Unverifiable",
+    );
+    await expect(page1Deliveries).toContainText(
+      ja ? "理由: 未確認の返信" : "Reason: Unconfirmed reply",
+    );
+
+    await panel
+      .getByRole("button", {
+        name: `page-02 ${ja ? "項目を展開" : "Expand item"}`,
+      })
+      .click();
+    await expect(page1Details).toHaveCount(0);
+    const page2Deliveries = page
+      .getByRole("region", { name: `${detailsTitle} · page-02` })
+      .getByRole("list", {
+        name: `${ja ? "配信結果" : "Deliveries"} · page-02`,
+      });
+    await expect(page2Deliveries).toContainText(
+      ja ? "バージョン 2" : "Version 2",
+    );
+    await expect(page2Deliveries).toContainText(ja ? "却下" : "Rejected");
+    await expect(page2Deliveries).toContainText(
+      ja ? "問い合わせ証跡: 該当返信なし" : "Ask evidence: Absent",
+    );
+    await expect(page2Deliveries).toContainText(
+      ja ? "理由: 内容の不一致" : "Reason: Mismatch",
+    );
+
+    await panel
+      .getByRole("button", {
+        name: `page-03 ${ja ? "項目を展開" : "Expand item"}`,
+      })
+      .click();
+    await expect(
+      page.getByRole("list", {
+        name: `${ja ? "配信結果" : "Deliveries"} · page-03`,
+      }),
+    ).toHaveCount(0);
+  });
+}
+
+test("Replay reconstructs delivery holds, resolutions, and corrections by time and enforces current access after revocation", async ({
+  page,
+}) => {
+  const docWithAuditor = ocrRevisionDoc(true);
+  const frameSnapshot = (
+    page1Deliveries: DeliveryView[],
+    page2Deliveries: DeliveryView[],
+  ): Snapshot => ({
+    ...snapshot,
+    topology: { revision: 2, document: docWithAuditor },
+    work_queues: [
+      {
+        queue: "ocr-pages",
+        current_wave: "wave-1",
+        total: 2,
+        pending: 0,
+        running: 0,
+        waiting_outage: 0,
+        completed: 2,
+        failed: 0,
+        fold_conflicts: 0,
+        cancelled: 0,
+        current_concurrency: 0,
+        max_concurrency: 2,
+        circuit_broken: false,
+        items: [
+          {
+            item_id: "page-01",
+            wave: "wave-1",
+            status: "completed",
+            revision: 2,
+            output_dir: "/work/queues/ocr-pages/page-01/",
+            deliveries: page1Deliveries,
+            topology: docWithAuditor,
+          },
+          {
+            item_id: "page-02",
+            wave: "wave-1",
+            status: "completed",
+            revision: 2,
+            output_dir: "/work/queues/ocr-pages/page-02/",
+            deliveries: page2Deliveries,
+            topology: docWithAuditor,
+          },
+        ],
+      },
+    ],
+  });
+
+  const snapUndecided = frameSnapshot(
+    [
+      {
+        recipient: "collector",
+        state: "undecided",
+        version: 0,
+        evidence: "unverifiable",
+      },
+    ],
+    [
+      {
+        recipient: "collector",
+        state: "undecided",
+        version: 0,
+        evidence: "unverifiable",
+      },
+    ],
+  );
+  const snapHeld = frameSnapshot(
+    [
+      {
+        recipient: "collector",
+        state: "on_hold",
+        version: 1,
+        reason: "unconfirmed_reply",
+        evidence: "unverifiable",
+      },
+    ],
+    [
+      {
+        recipient: "collector",
+        state: "on_hold",
+        version: 1,
+        reason: "unconfirmed_reply",
+        evidence: "unverifiable",
+      },
+    ],
+  );
+  const snapResolved = frameSnapshot(
+    [
+      {
+        recipient: "collector",
+        state: "accepted",
+        version: 2,
+        evidence: "verified",
+      },
+    ],
+    [
+      {
+        recipient: "collector",
+        state: "on_hold",
+        version: 1,
+        reason: "unconfirmed_reply",
+        evidence: "unverifiable",
+      },
+    ],
+  );
+  const snapCorrected = frameSnapshot(
+    [
+      {
+        recipient: "collector",
+        state: "rejected",
+        version: 3,
+        reason: "mismatch",
+        evidence: "verified",
+      },
+    ],
+    [
+      {
+        recipient: "collector",
+        state: "on_hold",
+        version: 1,
+        reason: "unconfirmed_reply",
+        evidence: "unverifiable",
+      },
+    ],
+  );
+
+  await open(page, snapCorrected);
+  let mode: "full" | "evidence_revoked" | "denied" = "full";
+  const projectSnapshot = (snap: Snapshot): Snapshot =>
+    mode === "evidence_revoked"
+      ? {
+          ...snap,
+          work_queues: snap.work_queues?.map((queue) => ({
+            ...queue,
+            items: queue.items.map((item) => ({
+              ...item,
+              deliveries: item.deliveries?.map((d) => ({
+                recipient: d.recipient,
+                state: d.state,
+                version: d.version,
+                evidence: "unverifiable",
+              })),
+            })),
+          })),
+        }
+      : snap;
+
+  await page.route("**/api/threads/thread-one/topology/history", (route) => {
+    if (mode === "denied") {
+      return route.fulfill({ status: 403, json: { error: "forbidden" } });
+    }
+    return route.fulfill({
+      json: {
+        started_at: "2026-01-01T00:00:00Z",
+        initial: { ...snapshot, topology: null, work_queues: [] },
+        events: [
+          {
+            id: "ev-0",
+            kind: "participant_state",
+            at: "2026-01-01T00:00:05Z",
+            summary: "Delivered both pages to collector",
+            snapshot: projectSnapshot(snapUndecided),
+          },
+          {
+            id: "ev-1",
+            kind: "participant_state",
+            at: "2026-01-01T00:00:10Z",
+            summary: "Collector held both pages",
+            snapshot: projectSnapshot(snapHeld),
+          },
+          {
+            id: "ev-2",
+            kind: "participant_state",
+            at: "2026-01-01T00:00:20Z",
+            summary: "Collector accepted page-01",
+            snapshot: projectSnapshot(snapResolved),
+          },
+          {
+            id: "ev-3",
+            kind: "verdict",
+            at: "2026-01-01T00:00:30Z",
+            summary: "Collector corrected page-01 to rejected",
+            snapshot: projectSnapshot(snapCorrected),
+          },
+        ],
+        next_cursor: null,
+      },
+    });
+  });
+
+  await page.getByRole("button", { name: "Replay", exact: true }).click();
+  await page.getByRole("button", { name: "Next event" }).click();
+  await page.getByRole("button", { name: /Work Queue: ocr-pages/ }).click();
+  const panel = page.getByRole("region", { name: "Work Queue · ocr-pages" });
+  await expect(panel).toContainText(
+    "Deliveries 2 · Accepted 0 · On hold 0 · Rejected 0 · Undecided 2",
+  );
+  await panel.getByRole("button", { name: "page-01 Expand item" }).click();
+  const details = page.getByRole("region", {
+    name: "Work Queue item details · page-01",
+  });
+  await expect(details).toContainText("Undecided");
+  await expect(details).toContainText("Version 0");
+  await expect(details).toContainText("Ask evidence: Unverifiable");
+
+  await page.getByRole("button", { name: "Next event" }).click();
+  await expect(panel).toContainText(
+    "Deliveries 2 · Accepted 0 · On hold 2 · Rejected 0",
+  );
+  await expect(details).toContainText("On hold");
+  await expect(details).toContainText("Version 1");
+  await expect(details).toContainText("Reason: Unconfirmed reply");
+
+  await page.getByRole("button", { name: "Next event" }).click();
+  await expect(panel).toContainText(
+    "Deliveries 2 · Accepted 1 · On hold 1 · Rejected 0",
+  );
+  await expect(details).toContainText("Accepted");
+  await expect(details).toContainText("Version 2");
+  await expect(details).toContainText("Ask evidence: Verified");
+  await expect(details).not.toContainText("Unconfirmed reply");
+
+  await page.getByRole("button", { name: "Next event" }).click();
+  await expect(panel).toContainText(
+    "Deliveries 2 · Accepted 0 · On hold 1 · Rejected 1",
+  );
+  await expect(details).toContainText("Rejected");
+  await expect(details).toContainText("Version 3");
+  await expect(details).toContainText("Reason: Mismatch");
+
+  await page.getByRole("button", { name: "Previous event" }).click();
+  await expect(panel).toContainText(
+    "Deliveries 2 · Accepted 1 · On hold 1 · Rejected 0",
+  );
+  await expect(details).toContainText("Accepted");
+  await expect(details).toContainText("Version 2");
+  await expect(details).not.toContainText("Rejected");
+  await expect(details).not.toContainText("Mismatch");
+
+  await page.getByRole("button", { name: "Previous event" }).click();
+  await expect(panel).toContainText(
+    "Deliveries 2 · Accepted 0 · On hold 2 · Rejected 0",
+  );
+  await expect(details).toContainText("On hold");
+  await expect(details).toContainText("Version 1");
+  await expect(details).toContainText("Reason: Unconfirmed reply");
+
+  mode = "evidence_revoked";
+  await expect(details).not.toContainText("Unconfirmed reply");
+  await expect(details).toContainText("On hold");
+  await expect(details).toContainText("Version 1");
+  await expect(details).toContainText("Ask evidence: Unverifiable");
+
+  mode = "denied";
+  await expect(page.getByRole("alert")).toContainText(
+    "Your current permissions do not allow this operation.",
+  );
+  await expect(panel).toHaveCount(0);
+});
+
+test("Graph View displays Judgment Hold, resumption, and evidence verification per item under isolation", async ({
+  page,
+}) => {
+  const revDoc = ocrRevisionDoc(false);
+  await open(page, {
+    ...snapshot,
+    topology: { revision: 1, document: revDoc },
+    work_queues: [
+      {
+        queue: "ocr-pages",
+        current_wave: "wave-1",
+        total: 2,
+        pending: 1,
+        running: 1,
+        waiting_outage: 0,
+        completed: 0,
+        failed: 0,
+        fold_conflicts: 0,
+        cancelled: 0,
+        current_concurrency: 1,
+        max_concurrency: 1,
+        circuit_broken: false,
+        items: [
+          {
+            item_id: "page-01",
+            wave: "wave-1",
+            wave_name: "OCR Batch",
+            status: "pending",
+            attempts: 1,
+            wait_reason: "Waiting for access decision",
+            revision: 1,
+            output_dir: "/work/queues/ocr-pages/page-01/",
+            child_task_id: "item-task-01",
+            participants: [
+              { id: "reader", status: "completed" },
+              { id: "reviewer", status: "completed" },
+            ],
+            history: [
+              {
+                seq: 1,
+                operation: "dispatch",
+                to: "reader",
+                thread: "feed-read",
+              },
+              {
+                seq: 2,
+                operation: "evidence_checked",
+                reason: "1/2 verified; 1 unavailable",
+              },
+              {
+                seq: 3,
+                operation: "judgment_hold",
+                reason: "Waiting for access decision",
+              },
+            ],
+            topology: revDoc,
+          },
+          {
+            item_id: "page-02",
+            wave: "wave-1",
+            wave_name: "OCR Batch",
+            status: "running",
+            attempts: 1,
+            revision: 1,
+            output_dir: "/work/queues/ocr-pages/page-02/",
+            child_task_id: "item-task-02",
+            participants: [{ id: "reader", status: "running" }],
+            history: [
+              {
+                seq: 1,
+                operation: "dispatch",
+                to: "reader",
+                thread: "feed-read",
+              },
+              {
+                seq: 2,
+                operation: "judgment_hold",
+                reason: "Waiting for source node",
+              },
+              {
+                seq: 3,
+                operation: "judgment_resumed",
+                reason: "Source node answered",
+              },
+              {
+                seq: 4,
+                operation: "evidence_checked",
+                reason: "2/2 verified",
+              },
+            ],
+            topology: revDoc,
+          },
+        ],
+      },
+    ],
+  });
+
+  const badge = page.getByRole("button", { name: /Work Queue: ocr-pages/ });
+  await expect(badge).toContainText("0/2");
+  await expect(badge).toContainText("Judgment hold 1");
+  await badge.click();
+
+  const panel = page.getByRole("region", { name: "Work Queue · ocr-pages" });
+  await expect(panel).toContainText("Judgment hold: 1");
+  await expect(panel).toContainText(
+    "Evidence verification: 1/2 verified; 1 unavailable",
+  );
+  await expect(panel).toContainText("Judgment resumed: Source node answered");
+  await expect(panel).toContainText("Evidence verification: 2/2 verified");
+
+  await panel.getByRole("button", { name: "page-01 Expand item" }).click();
+  const page1Details = page.getByRole("region", {
+    name: "Work Queue item details · page-01",
+  });
+  await expect(page1Details).toContainText(
+    "Judgment hold: Waiting for access decision",
+  );
+  await expect(page1Details).toContainText(
+    "Evidence verification: 1/2 verified; 1 unavailable",
+  );
+  const page1History = page1Details.getByRole("list", {
+    name: "Item history · page-01",
+  });
+  await expect(page1History).toContainText("Evidence checked");
+  await expect(page1History).toContainText("Judgment hold");
+  await expect(page1History).not.toContainText("Judgment resumed");
+
+  await panel.getByRole("button", { name: "page-02 Expand item" }).click();
+  const page2Details = page.getByRole("region", {
+    name: "Work Queue item details · page-02",
+  });
+  await expect(page2Details).toContainText(
+    "Judgment resumed: Source node answered",
+  );
+  await expect(page2Details).toContainText(
+    "Evidence verification: 2/2 verified",
+  );
+  await expect(page2Details).not.toContainText("Waiting for access decision");
+  const page2History = page2Details.getByRole("list", {
+    name: "Item history · page-02",
+  });
+  await expect(page2History).toContainText("Judgment hold");
+  await expect(page2History).toContainText("Judgment resumed");
+  await expect(page2History).toContainText("Evidence checked");
+});
+
+test("Replay displays Judgment Hold, resumption, evidence verification, and per-item viewer redaction", async ({
+  page,
+}) => {
+  const revDoc = ocrRevisionDoc(false);
+  const makeSnap = (
+    items: NonNullable<Snapshot["work_queues"]>[number]["items"],
+    running: number,
+    pending: number,
+    completed: number,
+  ): Snapshot => ({
+    ...snapshot,
+    topology: { revision: 1, document: revDoc },
+    work_queues: [
+      {
+        queue: "ocr-pages",
+        current_wave: "wave-1",
+        total: 2,
+        pending,
+        running,
+        waiting_outage: 0,
+        completed,
+        failed: 0,
+        fold_conflicts: 0,
+        cancelled: 0,
+        current_concurrency: running,
+        max_concurrency: 1,
+        circuit_broken: false,
+        items,
+      },
+    ],
+  });
+
+  const heldSnap = makeSnap(
+    [
+      {
+        item_id: "page-01",
+        wave: "wave-1",
+        status: "pending",
+        attempts: 1,
+        wait_reason: "Waiting for access decision",
+        revision: 1,
+        output_dir: "/work/queues/ocr-pages/page-01/",
+        child_task_id: "item-task-01",
+        history: [
+          {
+            seq: 1,
+            operation: "evidence_checked",
+            reason: "1/2 verified; 1 unavailable",
+          },
+          {
+            seq: 2,
+            operation: "judgment_hold",
+            reason: "Waiting for access decision",
+          },
+        ],
+        topology: revDoc,
+      },
+      {
+        item_id: "page-02",
+        wave: "wave-1",
+        status: "running",
+        attempts: 1,
+        revision: 1,
+        output_dir: "/work/queues/ocr-pages/page-02/",
+        child_task_id: "item-task-02",
+        history: [
+          { seq: 1, operation: "dispatch", to: "reader", thread: "feed-read" },
+        ],
+        topology: revDoc,
+      },
+    ],
+    1,
+    1,
+    0,
+  );
+
+  const resumedSnap = makeSnap(
+    [
+      {
+        item_id: "page-01",
+        wave: "wave-1",
+        status: "running",
+        attempts: 1,
+        revision: 1,
+        output_dir: "/work/queues/ocr-pages/page-01/",
+        child_task_id: "item-task-01",
+        history: [
+          {
+            seq: 1,
+            operation: "evidence_checked",
+            reason: "1/2 verified; 1 unavailable",
+          },
+          {
+            seq: 2,
+            operation: "judgment_hold",
+            reason: "Waiting for access decision",
+          },
+          {
+            seq: 3,
+            operation: "judgment_resumed",
+            reason: "Required access restored",
+          },
+          {
+            seq: 4,
+            operation: "evidence_checked",
+            reason: "2/2 verified",
+          },
+        ],
+        topology: revDoc,
+      },
+      {
+        item_id: "page-02",
+        wave: "wave-1",
+        status: "completed",
+        attempts: 1,
+        revision: 1,
+        output_dir: "/work/queues/ocr-pages/page-02/",
+        child_task_id: "item-task-02",
+        summary: "Sibling page completed",
+        topology: revDoc,
+      },
+    ],
+    1,
+    0,
+    1,
+  );
+
+  let redactPage1 = false;
+  await open(page, resumedSnap);
+  await page.route("**/api/threads/thread-one/topology/history", (route) => {
+    const filterItems = (snap: Snapshot): Snapshot => {
+      if (!redactPage1) return snap;
+      return {
+        ...snap,
+        work_queues: snap.work_queues?.map((q) => ({
+          ...q,
+          items: q.items.map((item) =>
+            item.item_id === "page-01"
+              ? {
+                  ...item,
+                  child_task_id: null,
+                  wait_reason: null,
+                  history: [],
+                }
+              : item,
+          ),
+        })),
+      };
+    };
+    return route.fulfill({
+      json: {
+        started_at: "2026-01-01T00:00:00Z",
+        initial: { ...snapshot, topology: null, work_queues: [] },
+        events: [
+          {
+            id: "ev-hold",
+            kind: "participant_state",
+            at: "2026-01-01T00:00:10Z",
+            summary:
+              "Queue ocr-pages: 1 running, 1 pending, 1 judgment hold, 1 evidence checked",
+            snapshot: filterItems(heldSnap),
+          },
+          {
+            id: "ev-resume",
+            kind: "participant_state",
+            at: "2026-01-01T00:00:20Z",
+            summary:
+              "Queue ocr-pages: 1 running, 1 completed, 1 judgment resumed, 1 evidence checked",
+            snapshot: filterItems(resumedSnap),
+          },
+        ],
+        next_cursor: null,
+      },
+    });
+  });
+
+  await page.getByRole("button", { name: "Replay", exact: true }).click();
+  await page.getByRole("button", { name: "Next event" }).click();
+
+  await expect(
+    page.getByRole("status").filter({ hasText: "Queue ocr-pages" }),
+  ).toContainText("1 judgment hold, 1 evidence checked");
+  const badge = page.getByRole("button", { name: /Work Queue: ocr-pages/ });
+  await expect(badge).toContainText("Judgment hold 1");
+  await badge.click();
+  const panel = page.getByRole("region", { name: "Work Queue · ocr-pages" });
+  await expect(panel).toContainText("Judgment hold: 1");
+  await panel.getByRole("button", { name: "page-01 Expand item" }).click();
+  const page1Details = page.getByRole("region", {
+    name: "Work Queue item details · page-01",
+  });
+  await expect(page1Details).toContainText(
+    "Judgment hold: Waiting for access decision",
+  );
+  await expect(page1Details).toContainText(
+    "Evidence verification: 1/2 verified; 1 unavailable",
+  );
+
+  await page.getByRole("button", { name: "Next event" }).click();
+  await expect(
+    page.getByRole("status").filter({ hasText: "Queue ocr-pages" }),
+  ).toContainText("1 judgment resumed, 1 evidence checked");
+  await expect(badge).not.toContainText("Judgment hold");
+  await expect(panel).not.toContainText("Judgment hold: 1");
+  await expect(page1Details).toContainText(
+    "Judgment resumed: Required access restored",
+  );
+  await expect(page1Details).toContainText(
+    "Evidence verification: 2/2 verified",
+  );
+  await expect(panel).toContainText("Sibling page completed");
+
+  // Revoking access to page-01 hides its hold/resumption/evidence details while keeping page-02 visible.
+  redactPage1 = true;
+  await page.getByRole("button", { name: "Previous event" }).click();
+  await expect(badge).not.toContainText("Judgment hold");
+  await expect(panel).not.toContainText("Waiting for access decision");
+  await expect(panel).not.toContainText("1/2 verified");
+  await expect(panel).toContainText("page-02");
 });

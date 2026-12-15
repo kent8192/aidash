@@ -49,7 +49,7 @@ pub(crate) fn to_row(preview: &LivePreview) -> Row {
 	Row::build()
 		.id(preview.id)
 		.tenant(preview.tenant.clone())
-		.run_id(preview.run_id)
+		.run(preview.run_id)
 		.port(i32::from(preview.port))
 		.state(preview.state.as_str().to_owned())
 		.stop_reason(preview.stop_reason.map(|reason| reason.as_str().to_owned()))

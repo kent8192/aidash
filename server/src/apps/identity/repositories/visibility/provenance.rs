@@ -19,6 +19,7 @@ use reinhardt::query::{
 	QueryStatementBuilder as _, SimpleExpr,
 };
 use serde_json::Value;
+use std::sync::Arc;
 use uuid::Uuid;
 
 // Native interactions and regular visibility checks use the same projection.
@@ -247,24 +248,40 @@ impl ReadProvenanceScope for Reads<'_> {
 					.fetch_all(&mut **this.tx)
 					.await?
 				};
-			let snapshot: Option<serde_json::Value> =
-				if let Some(snapshot) = this.state_snapshot(run) {
-					snapshot
-				} else {
-					crate::apps::execution::models::Run::cached_binding_snapshot_in(
-						&mut **this.tx,
-						&this.journal_cache,
-						&this.node_id,
-						run,
-						&this.identity.tenant,
-						None,
-						None,
-					)
-					.await?
-				};
-			if let Some(snapshot) = snapshot.filter(|snapshot| !snapshot.is_null()) {
-				let snapshot = inspection_snapshot(snapshot)?;
-				for definition in snapshot.definitions {
+			let snapshot = match this
+				.plan_sources()
+				.and_then(|plan| plan.bindings.get(&run).cloned())
+			{
+				Some(snapshot) => Some(snapshot),
+				None => {
+					let raw: Option<Value> = if let Some(snapshot) = this.state_snapshot(run) {
+						snapshot
+					} else {
+						crate::apps::execution::models::Run::cached_binding_snapshot_in(
+							&mut **this.tx,
+							&this.journal_cache,
+							&this.node_id,
+							run,
+							&this.identity.tenant,
+							None,
+							None,
+						)
+						.await?
+					};
+					let binding = raw
+						.filter(|value| !value.is_null())
+						.map(inspection_snapshot)
+						.transpose()?
+						.map(Arc::new);
+					// Only a positive, already admitted pin is immutable.
+					if let (Some(plan), Some(binding)) = (this.plan_sources(), &binding) {
+						plan.bindings.insert(run, Arc::clone(binding));
+					}
+					binding
+				}
+			};
+			if let Some(snapshot) = snapshot {
+				for definition in &snapshot.definitions {
 					if definition.identity.registry_deployment != this.node_id {
 						continue;
 					}
@@ -286,7 +303,10 @@ impl ReadProvenanceScope for Reads<'_> {
 							));
 						}
 					} else {
-						entries.push((definition.identity.id, definition.identity.version));
+						entries.push((
+							definition.identity.id.clone(),
+							definition.identity.version.clone(),
+						));
 					}
 				}
 			}

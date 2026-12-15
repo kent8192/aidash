@@ -39,6 +39,68 @@ export function perMillion(price?: string) {
   return Number.isFinite(value) && value >= 0 ? value * 1_000_000 : null;
 }
 
+export const AUTOMATIC_COMPACTION_LIMIT = 400_000;
+
+export type CompactionThresholdMode = "auto" | "maximum" | "custom";
+export type CompactionThreshold = "maximum" | number;
+
+/** Parse a strictly positive safe integer string (no decimals, signs or trailing junk). */
+export function parsePositiveInt(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const value = Number(trimmed);
+  return Number.isSafeInteger(value) && value >= 1 ? value : null;
+}
+
+export function contextWindowValidation(
+  raw: string,
+  maxContextWindow: number | null,
+): { value: number | null; error: "invalid" | "exceeds_max" | null } {
+  const value = parsePositiveInt(raw);
+  if (value === null) return { value: null, error: "invalid" };
+  if (maxContextWindow !== null && value > maxContextWindow) {
+    return { value, error: "exceeds_max" };
+  }
+  return { value, error: null };
+}
+
+export function compactionThresholdValidation(
+  mode: CompactionThresholdMode,
+  customRaw: string,
+  contextWindow: number | null,
+): {
+  value?: CompactionThreshold;
+  error: "invalid" | "exceeds_window" | null;
+} {
+  if (mode === "auto") return { value: undefined, error: null };
+  if (mode === "maximum") return { value: "maximum", error: null };
+  const value = parsePositiveInt(customRaw);
+  if (value === null) return { error: "invalid" };
+  if (contextWindow !== null && value > contextWindow) {
+    return { error: "exceeds_window" };
+  }
+  return { value, error: null };
+}
+
+export function resolvedCompactionThreshold(
+  mode: CompactionThresholdMode,
+  customRaw: string,
+  contextWindow: number | null,
+): number | null {
+  if (mode === "auto") {
+    return contextWindow === null
+      ? null
+      : Math.min(AUTOMATIC_COMPACTION_LIMIT, contextWindow);
+  }
+  if (mode === "maximum") return contextWindow;
+  const validation = compactionThresholdValidation(
+    mode,
+    customRaw,
+    contextWindow,
+  );
+  return typeof validation.value === "number" ? validation.value : null;
+}
+
 export function modelDefinitionConfig(
   source: string,
   model: {
@@ -46,6 +108,7 @@ export function modelDefinitionConfig(
     endpoint: string;
     reasoning_effort: string | null;
     context_window: number;
+    compaction_threshold?: CompactionThreshold;
     provider_max_output_tokens: number;
     modalities: unknown;
     media_routes: unknown;
@@ -59,7 +122,10 @@ export function modelDefinitionConfig(
     // A Keyless endpoint gets only Chat Completions fields.
     provider: source === "keyless" ? "openai_compatible" : source,
     ...(source === "chatgpt"
-      ? { plan_connection: "chatgpt", streaming: true }
+      ? {
+          plan_connection: "chatgpt",
+          streaming: true,
+        }
       : {}),
     ...(source === "openrouter"
       ? {

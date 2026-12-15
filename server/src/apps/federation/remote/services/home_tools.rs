@@ -77,4 +77,53 @@ impl Home {
 		)
 		.await
 	}
+
+	/// `queue_delivery_read`: read one Work Queue Item Delivery owned by this Run's source Task.
+	pub(crate) async fn forward_queue_delivery_read(
+		&self,
+		delivery_ref: uuid::Uuid,
+	) -> Result<serde_json::Value> {
+		if self.local() {
+			return Err(crate::Error::Forbidden);
+		}
+		self.command(
+			crate::authorization::remote::execution::queue_deliveries::READ_OPERATION,
+			json!({
+				"run_id": self.run.id,
+				"delivery_ref": delivery_ref,
+			}),
+		)
+		.await
+	}
+
+	/// `queue_delivery_decide`: record a recipient decision on one Work Queue Item Delivery using
+	/// the existing tool call `key` for durable replay.
+	pub(crate) async fn forward_queue_delivery_decide(
+		&self,
+		key: &str,
+		input: &serde_json::Value,
+	) -> Result<serde_json::Value> {
+		use crate::authorization::remote::execution::queue_deliveries::{
+			DECIDE_OPERATION, parse_decide_args, validate_decision_key,
+		};
+		let key = validate_decision_key(key)?;
+		let args = parse_decide_args(input)?;
+		if self.local() {
+			return Err(crate::Error::Forbidden);
+		}
+		let mut payload = json!({
+			"run_id": self.run.id,
+			"key": key,
+			"delivery_ref": args.delivery_ref,
+			"expected_version": args.expected_version,
+			"decision": args.decision,
+		});
+		if let Some(reason) = args.reason {
+			payload["reason"] = json!(reason);
+		}
+		if let Some(explanation) = args.explanation {
+			payload["explanation"] = json!(explanation);
+		}
+		self.command(DECIDE_OPERATION, payload).await
+	}
 }

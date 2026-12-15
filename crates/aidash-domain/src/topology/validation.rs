@@ -297,6 +297,28 @@ fn form<'a>(doc: &'a Topology, host: &Support<'_>) -> Check<'a> {
 			}
 		}
 
+		if let Some(required) = &lb.acceptance {
+			let mut seen = BTreeSet::new();
+			if required.recipients.is_empty()
+				|| required.recipients.iter().any(|id| {
+					!seen.insert(id)
+						|| lb.members.contains(id)
+						|| !doc.threads.iter().any(|link| {
+							link.pass.iter().any(|pair| {
+								&pair[1] == id
+									&& lb.members.contains(&pair[0])
+									&& !link.back.iter().any(|b| b.pair == *pair)
+							})
+						})
+				}) {
+				c.error(
+					Rule::WorkQueues,
+					"invalid_acceptance_recipient",
+					format!("{path}/acceptance/recipients"),
+					"Name distinct recipients of forward Passes leaving this Work Queue.",
+				);
+			}
+		}
 		c.why(&lb.why, format!("{path}/why"));
 		if lb.completion_criteria.trim().is_empty() || lb.completion_criteria.chars().count() > 500
 		{
@@ -307,6 +329,7 @@ fn form<'a>(doc: &'a Topology, host: &Support<'_>) -> Check<'a> {
 				"State what done means for an item of this queue in 1 to 500 characters, including some non-whitespace text.",
 			);
 		}
+		super::evidence::validate_queue_form(lb, &path, &c.kinds, &mut c.errors);
 		if let Some(source) = &lb.source {
 			match source {
 				QueueSource::Items { items } => {
@@ -498,4 +521,5 @@ fn structure(doc: &Topology, c: &mut Check<'_>) {
 		}
 	}
 	relations::check(doc, c);
+	super::evidence::check_topology(doc, &c.kinds, &mut c.errors);
 }

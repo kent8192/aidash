@@ -408,16 +408,22 @@ def load_evidence(manifest, export=None, *, corpus=None, memory_corpus=None):
         if "run_id" in row and "id" in row and row["run_id"] != row["id"]:
             raise EvidenceError("run_recovery id and run_id disagree")
         by_id[row.get("run_id", row.get("id"))]["recovery"] = row
+    # Agent definitions pin the Native family. A matched experiment must
+    # observe just one numbered rendering across all its Native main attempts.
+    native_revision = None
     # A Summary Usage Record is the cost owner of the corresponding compaction
     # attempt. Require both sides of that durable association.
     for run in normalized["runs"]:
         inference = {_attempt_id(r): r for r in run["inference_usage"]}
         compactions = {_attempt_id(r): r for r in run["context_compaction_attempts"]}
         for identifier, row in inference.items():
-            expected_projection = {"legacy": 1, "ordered": 2, "native": 3}.get(run["projection"])
             expected_contract = run["harness_contract"]
-            if row.get("purpose", "main") == "main" and row.get("projection_version") is not None and row["projection_version"] != expected_projection:
-                raise EvidenceError("Usage Record Projection Version differs from the pinned Run arm")
+            revision = row.get("projection_version")
+            if row.get("purpose", "main") == "main" and revision is not None:
+                if run["projection"] == "native" and native_revision is None and revision in (3, 4):
+                    native_revision = revision
+                if revision != {"legacy": 1, "ordered": 2, "native": native_revision}.get(run["projection"]):
+                    raise EvidenceError("Usage Record Projection Version differs from the pinned Run arm")
             if row.get("purpose", "main") == "main" and row.get("harness_contract") is not None and row["harness_contract"] != expected_contract:
                 raise EvidenceError("Usage Record Harness Contract differs from the pinned Run arm")
             if row.get("purpose", "main") == "summary" and identifier not in compactions:

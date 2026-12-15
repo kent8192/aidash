@@ -1347,7 +1347,7 @@ async fn source_read(
 					return Ok(Some(failure));
 				}
 				let access = lease.access().ok_or(Error::Forbidden)?;
-				access.recheck_threads.push(vec![thread]);
+				access.open_recheck_thread(thread);
 				let result = check_thread_source(lease, thread, evidence).await;
 				lease
 					.access()
@@ -1433,7 +1433,7 @@ async fn bank_source(
 		return Ok(Some((Failure::Authority, MemoryCause::Unsourced)));
 	}
 	let access = lease.access().ok_or(Error::Forbidden)?;
-	access.recheck_threads.push(vec![thread]);
+	access.open_recheck_thread(thread);
 	let resource = access.thread(thread).await;
 	access.recheck_threads.pop();
 	let readable = match resource {

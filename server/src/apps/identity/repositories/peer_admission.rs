@@ -824,22 +824,19 @@ impl PeerAdmissionScope for Owned {
 			)
 			.await?;
 			use aidash_domain::role_prompts::{Pinned, Position, Requester};
-			let context = crate::context::Context {
-				role_prompt: self
-					.runtime
-					.store
-					.role_prompts
-					.load(std::sync::atomic::Ordering::Relaxed)
-					.then(|| {
-						Pinned::new(
-							Requester::AnotherNode,
-							Position::for_agent(&snapshot.agent.id),
-						)
-					}),
-				binding_snapshot: Some(Box::new(snapshot)),
-				standing_instructions: Some(standing).filter(|standing| !standing.is_empty()),
-				..Default::default()
-			};
+			let role_prompt = self
+				.runtime
+				.store
+				.role_prompts
+				.load(std::sync::atomic::Ordering::Relaxed)
+				.then(|| {
+					Pinned::new(
+						Requester::AnotherNode,
+						Position::for_agent(&snapshot.agent.id),
+					)
+				});
+			let mut context = crate::context::Context::admitted(snapshot, standing);
+			context.role_prompt = role_prompt;
 			crate::database::native::query(&format!(
 				"{} ON CONFLICT DO NOTHING",
 				Query::insert()
@@ -1297,6 +1294,7 @@ impl PeerAdmissionRepository for Repository<'_> {
 					RemoteExecutionControl::Pause
 						| RemoteExecutionControl::Resume
 						| RemoteExecutionControl::ResumeGoal { .. }
+						| RemoteExecutionControl::Recompact { .. }
 				) {
 					// A Home pause would overwrite the control source that protects the Safety Stop.
 					require_no_safety_stop(&mut **tx, id, LockType::NoKeyUpdate).await?;
@@ -1308,6 +1306,9 @@ impl PeerAdmissionRepository for Repository<'_> {
 							.await?
 							.ok_or(crate::Error::Forbidden)?;
 						goals::resume(&mut **tx, raw.decode()?, *message_id).await?
+					}
+					RemoteExecutionControl::Recompact { pause_id } => {
+						store.recompact_in(tx, id, *pause_id).await?
 					}
 					_ => store.control_in(tx, id, action.action()).await?,
 				};

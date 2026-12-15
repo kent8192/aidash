@@ -112,3 +112,45 @@ fn cache_identity_follows_the_provider_cache_boundary(native: ModelRequest, #[ca
 	assert_ne!(a, b);
 	assert!(!a.contains("tenant-a") && !b.contains("tenant-b"));
 }
+
+/// An in-history head travels with the context, so every request built from
+/// it, the step's and its Summary Stage continuation alike, uses the
+/// in-history wire and shares one prefix (ADR 0188).
+#[test]
+fn the_context_head_decides_the_in_history_wire() {
+	let projection = RequestProjection::Native(CacheScope {
+		tenant: "tenant-a".into(),
+		key_version: 1,
+	});
+	let tools = tools();
+	let budget = RequestBudget {
+		input_format: Default::default(),
+		window: usize::MAX,
+		instructions: "Follow the task",
+		tools: &tools,
+		reply_room: 64,
+		projection: &projection,
+		estimate: Default::default(),
+	};
+	let mut context = Context::default();
+	assert!(!budget.request(&context, &json!({})).in_history_exposure);
+	context.exposure.decide_delivery(true, true);
+	assert!(
+		!budget.request(&context, &json!({})).in_history_exposure,
+		"no head before the first in-history request"
+	);
+	context.exposure.head = Some(crate::exposure::HeadSnapshot {
+		tools: ["workspace_read".to_string()].into(),
+		skills: vec![],
+		exposed: vec![],
+		index: String::new(),
+		index_omitted: 0,
+	});
+	let request = budget.request(&context, &json!({}));
+	assert!(request.in_history_exposure);
+	assert!(
+		request.input_body()["tools"]
+			.to_string()
+			.contains(crate::exposure::CAPABILITY_CALL)
+	);
+}

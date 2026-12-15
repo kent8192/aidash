@@ -8,6 +8,7 @@ import {
   type Topology,
 } from "./document";
 import { layout, threadLabelWidth, type Point } from "./layout";
+import type { MigrationVisualLink } from "./migration";
 
 const icons = {
   agent: Bot,
@@ -34,6 +35,7 @@ export function TopologyGraph({
   queueBadge,
   memberFacts,
   changed = [],
+  migrationLinks = [],
   connect,
 }: {
   doc: Topology;
@@ -42,6 +44,7 @@ export function TopologyGraph({
   queueBadge: (id: string) => ReactNode;
   memberFacts?: (id: string) => ReactNode;
   changed?: string[];
+  migrationLinks?: MigrationVisualLink[];
   connect?: (member: string, target: Target) => void;
 }) {
   const { t } = useI18n();
@@ -260,6 +263,59 @@ export function TopologyGraph({
               })}
             </g>
           ))}
+          {migrationLinks.map((link, index) => {
+            const from = drawn.positions.get(link.fromHolder);
+            const to = drawn.positions.get(link.toHolder);
+            if (!from || !to) return null;
+            const dx = to.x - from.x;
+            const dy = to.y - from.y;
+            const dist = Math.hypot(dx, dy) || 1;
+            const nx = (-dy / dist) * 26;
+            const ny = (dx / dist) * 26;
+            const cx = (from.x + to.x) / 2 + nx;
+            const cy = (from.y + to.y) / 2 + ny;
+            const path =
+              link.fromHolder === link.toHolder
+                ? `M${from.x - 12},${from.y - 24} C${from.x - 32},${from.y - 52} ${from.x + 32},${from.y - 52} ${from.x + 12},${from.y - 24}`
+                : `M${from.x},${from.y} Q${cx},${cy} ${to.x},${to.y}`;
+            const angle =
+              link.fromHolder === link.toHolder
+                ? 60
+                : (Math.atan2(to.y - cy, to.x - cx) * 180) / Math.PI;
+            const midX =
+              link.fromHolder === link.toHolder
+                ? from.x
+                : 0.25 * from.x + 0.5 * cx + 0.25 * to.x;
+            const midY =
+              link.fromHolder === link.toHolder
+                ? from.y - 44
+                : 0.25 * from.y + 0.5 * cy + 0.25 * to.y;
+            return (
+              <g
+                key={`${link.migrationId}-${link.fromHolder}-${link.toHolder}-${index}`}
+                data-migration-link={`${link.fromHolder}->${link.toHolder}`}
+                className={
+                  link.active ? "text-primary" : "text-muted-foreground"
+                }
+                stroke="currentColor"
+                fill="none"
+              >
+                <path
+                  d={path}
+                  strokeWidth={link.active ? 2 : 1.5}
+                  strokeDasharray="4 3"
+                />
+                <path
+                  d="M-5,-4 L0,0 L-5,4"
+                  transform={`translate(${midX} ${midY}) rotate(${angle})`}
+                  strokeWidth="1.5"
+                />
+                <title>
+                  {link.kind}: {link.label}
+                </title>
+              </g>
+            );
+          })}
           {preview && (
             <line
               x1={preview.start.x}

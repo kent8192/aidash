@@ -826,7 +826,7 @@ impl ExecutionStore for Bench {
 		_run: &Run,
 		_token: Uuid,
 		_attempt: &aidash_domain::context::recovery::Attempt,
-		_call_budget: u32,
+		_allowance: aidash_domain::context::recovery::SummaryAllowance,
 	) -> Result<()> {
 		unexpected("ExecutionStore.begin_compaction")
 	}

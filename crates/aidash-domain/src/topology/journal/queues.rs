@@ -23,6 +23,8 @@ impl State {
 			| QueuePassEnqueued { queue, .. }
 			| QueuePassRecorded { queue, .. }
 			| QueueDelivered { queue, .. }
+			| JudgmentHold { queue, .. }
+			| ItemDispatched { queue, .. }
 			| Taken { queue, .. }
 			| Settled { queue, .. }
 			| Evaluated { queue, .. }
@@ -169,6 +171,49 @@ impl State {
 				self.last_change_at = Some(now);
 				return Ok(pass.notices);
 			}
+			JudgmentHold {
+				item, task, held, ..
+			} => {
+				if !held && q.state.running_count() >= q.state.scaler.effective_limit() as usize {
+					return Err(Refusal::StaleHolder);
+				}
+				let i = q.state.items.get_mut(item).ok_or(Refusal::UnknownItem)?;
+				if i.child_task_id != Some(*task)
+					|| i.status.is_terminal()
+					|| i.judgment_hold == *held
+					|| (*held && i.status != QueueItemStatus::Running)
+				{
+					return Err(Refusal::StaleHolder);
+				}
+				i.judgment_hold = *held;
+				i.status = if *held {
+					QueueItemStatus::Pending
+				} else {
+					QueueItemStatus::Running
+				};
+			}
+			ItemDispatched {
+				item,
+				task,
+				budget_refused,
+				..
+			} => {
+				let first = q.state.next_dispatch_item(DispatchAdmission {
+					budget_refused: *budget_refused,
+					capacity_waiting: q.capacity_waiting,
+					now,
+				});
+				if first.as_ref() != Some(item) {
+					return Err(Refusal::Invalid(
+						"Dispatch must start the first eligible queue item".into(),
+					));
+				}
+				if !self.used_tasks.insert(*task) {
+					return Err(Refusal::DuplicateTask);
+				}
+				q.state.bind_child_task(item, *task);
+				q.last_evaluated_at.get_or_insert(now);
+			}
 			Taken {
 				tasks,
 				budget_refused,
@@ -296,8 +341,19 @@ impl State {
 			return Err(Refusal::StaleHolder);
 		}
 		let mut settled = false;
+		let slots = std::cell::OnceCell::new();
+		let current_slots = |doc: &Topology| {
+			slots.get_or_init(|| {
+				queued_slots(doc)
+					.into_iter()
+					.map(|slot| (slot.queue.clone(), slot))
+					.collect::<BTreeMap<_, _>>()
+			})
+		};
 		for (name, delta) in &progress.queues {
-			let prior = self.queues.get(name).ok_or(Refusal::UnknownQueue)?;
+			// A failed transition always discards its working state. Move the
+			// existing maps so a one-item event never clones its siblings.
+			let prior = self.queues.remove(name).ok_or(Refusal::UnknownQueue)?;
 			if &delta.state.queue != name || delta.state.wave_counter < prior.state.wave_counter {
 				return Err(Refusal::StaleHolder);
 			}
@@ -305,8 +361,8 @@ impl State {
 				return Err(Refusal::Stopped);
 			}
 			let mut next = delta.clone();
-			let mut records = prior.state.items.clone();
-			let mut executions = prior.executions.clone();
+			let mut records = prior.state.items;
+			let mut executions = prior.executions;
 			for (id, row) in std::mem::take(&mut next.state.items) {
 				let old = records.get(&id);
 				if row.item_id != id
@@ -316,9 +372,8 @@ impl State {
 					return Err(Refusal::StaleHolder);
 				}
 				if old.is_none() {
-					let slot = queued_slots(self.document()?)
-						.into_iter()
-						.find(|s| s.queue == *name)
+					let slot = current_slots(self.document()?)
+						.get(name)
 						.ok_or(Refusal::UnknownQueue)?;
 					if row.entries.is_empty()
 						|| !row.entries.is_subset(&slot.entries)
@@ -347,11 +402,15 @@ impl State {
 				if exec.item_id != id || exec.revision < 0 || exec.revision as u64 > self.revision {
 					return Err(Refusal::StaleHolder);
 				}
-				let doc = exec.document.as_ref().unwrap_or(self.document()?);
-				let slot = queued_slots(doc)
-					.into_iter()
-					.find(|s| s.queue == *name)
-					.ok_or(Refusal::UnknownQueue)?;
+				let current = self.document()?;
+				let pinned;
+				let slot = if let Some(doc) = &exec.document {
+					pinned = queued_slots(doc).into_iter().find(|s| s.queue == *name);
+					pinned.as_ref()
+				} else {
+					current_slots(current).get(name)
+				}
+				.ok_or(Refusal::UnknownQueue)?;
 				for (who, participant) in &exec.participants {
 					if !slot.members.contains(who) || &participant.name != who {
 						return Err(Refusal::Unlinked);

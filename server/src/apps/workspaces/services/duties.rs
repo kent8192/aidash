@@ -772,7 +772,14 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 					}
 					None => None,
 				};
-				let mut shown = DetailView::new(detail, &mine, versions, template_update);
+				let waiting = crate::apps::workspaces::repositories::duty_events::waiting_stats(
+					&mut *scope.access.tx,
+					&tenant,
+					detail.duty.id,
+				)
+				.await?;
+				let mut shown =
+					DetailView::new(detail, &mine, versions, template_update).with_waiting(waiting);
 				shown.duty = shown.duty.with_deleted(&deleted);
 				serde_json::to_value(shown)?
 			}
@@ -1262,7 +1269,10 @@ pub async fn pass(f: &Federation, now: DateTime<Utc>) -> Result<Pass> {
 	}
 	// What Routers decided and Watchers found (#1011).
 	report.scripts_settled = super::duty_scripts::settle_all(f, now).await;
-	if super::duty_events::deliver_pending(f).await? {
+	if super::duty_events::deliver_due_delayed(f, now).await? > 0 {
+		f.notify.notify_waiters();
+	}
+	if super::duty_events::deliver_pending(f, now).await? {
 		f.notify.notify_waiters();
 	}
 	forget(f, now).await;
@@ -1419,6 +1429,9 @@ async fn settle(f: &Federation, ended: &repository::Ended, now: DateTime<Utc>) -
 	let result: Result<bool> = async {
 		if !repository::settle_tick(&mut tx, &ended.tenant, ended.tick, ended.status, now).await? {
 			return Ok(false);
+		}
+		if ended.status == TickStatus::Failed {
+			super::duty_events::mark_task_failed(&mut tx, &ended.tenant, ended.task).await?;
 		}
 		super::duty_events::enqueue_completion(&mut tx, ended, now).await?;
 		if ended.manual {

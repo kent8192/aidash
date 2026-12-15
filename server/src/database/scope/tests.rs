@@ -102,6 +102,7 @@ fn only_the_transaction_opener_writes_the_scope_settings() {
 			"migrations/execution/sql/forward/0201_retire_area_manifests.sql",
 			"migrations/execution/sql/forward/0250_invocation_unrecorded.sql",
 			"migrations/execution/sql/forward/0274_execution_cell_keys.sql",
+			"migrations/execution/sql/forward/0296_tenant_references.sql",
 			"migrations/federation/sql/forward/0033_retire_artifact_reads.sql",
 			"migrations/federation/sql/forward/0034_completion_settlement_v2.sql",
 			"migrations/identity/sql/backward/0083_data_protection_switches.sql",
@@ -123,11 +124,14 @@ fn only_the_transaction_opener_writes_the_scope_settings() {
 			"migrations/registry/sql/backward/0083_keyless_openai_compatible.sql",
 			"migrations/registry/sql/backward/0096_model_config_keys.sql",
 			"migrations/registry/sql/backward/0106_reply_room_model_config.sql",
+			"migrations/registry/sql/backward/0109_model_compaction_threshold.sql",
 			// Saved Topologies become one-Task Playbooks in every Tenant, and back.
 			"migrations/registry/sql/backward/0119_playbooks.sql",
 			"migrations/registry/sql/backward/0121_playbook_tools.sql",
 			"migrations/registry/sql/backward/0122_model_image_cap.sql",
 			"migrations/registry/sql/backward/0123_playbook_draft_tool.sql",
+			"migrations/registry/sql/backward/0124_event_emit_tools.sql",
+			"migrations/registry/sql/backward/0126_queue_wave_read.sql",
 			"migrations/registry/sql/forward/0054_remove_agent_cluster.sql",
 			"migrations/registry/sql/forward/0055_remove_structured_harness_contracts.sql",
 			"migrations/registry/sql/forward/0070_remove_package_index_draft_bindings.sql",
@@ -143,6 +147,7 @@ fn only_the_transaction_opener_writes_the_scope_settings() {
 			"migrations/workspaces/sql/backward/0067_task_duty_start.sql",
 			// Every Thread's saved Topology reference becomes its Playbook record, and back.
 			"migrations/workspaces/sql/backward/0097_playbooks.sql",
+			"migrations/workspaces/sql/backward/0140_durable_event_intake_move.sql",
 			"migrations/workspaces/sql/forward/0021_conversation_scratch_space.sql",
 			"migrations/workspaces/sql/forward/0024_workspace_scratch_space.sql",
 			"migrations/workspaces/sql/forward/0033_duty_halts.sql",
@@ -159,6 +164,9 @@ fn only_the_transaction_opener_writes_the_scope_settings() {
 			// Unreadable Topology documents are dropped in every Tenant at once.
 			"migrations/workspaces/sql/forward/0095_drop_unreadable_topologies.sql",
 			"migrations/workspaces/sql/forward/0097_playbooks.sql",
+			"migrations/workspaces/sql/forward/0139_durable_event_intake_backfill.sql",
+			"migrations/workspaces/sql/forward/0140_durable_event_intake_move.sql",
+			"migrations/workspaces/sql/forward/0141_tenant_references.sql",
 		]
 	);
 	for path in migration_openers {

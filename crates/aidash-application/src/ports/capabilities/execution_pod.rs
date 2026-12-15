@@ -10,6 +10,10 @@ pub enum ExecutionPodErrorCode {
 	StaleGeneration,
 	/// The Task Layer volume no longer exists, so its bytes cannot be read or pruned.
 	LayerGone,
+	/// The final check found a claim. Its identity must be re-established.
+	LayerPresent,
+	/// The claim or backing volume does not match the recorded placement.
+	UnconfirmedLayerVolume,
 	NodeCacheFull,
 	/// The Space Base is still being sent to the Runner. A wait, not a failure (#1424).
 	SpaceBaseStaging,
@@ -194,6 +198,8 @@ impl ExecutionPodErrorCode {
 			| SessionInterrupted
 			| RunnerInternalError
 			| LayerGone
+			| LayerPresent
+			| UnconfirmedLayerVolume
 			| Unknown(_) => RecoveryOwner::Environment,
 		}
 	}
@@ -216,6 +222,8 @@ impl From<&str> for ExecutionPodErrorCode {
 			"pod_unavailable" => Self::PodUnavailable,
 			"stale_generation" => Self::StaleGeneration,
 			"layer_gone" => Self::LayerGone,
+			"layer_present" => Self::LayerPresent,
+			"unconfirmed_layer_volume" => Self::UnconfirmedLayerVolume,
 			"node_cache_full" => Self::NodeCacheFull,
 			"space_base_staging" => Self::SpaceBaseStaging,
 			"space_base_staging_stalled" => Self::SpaceBaseStagingStalled,
@@ -297,6 +305,8 @@ impl std::fmt::Display for ExecutionPodErrorCode {
 			Self::PodUnavailable => "pod_unavailable",
 			Self::StaleGeneration => "stale_generation",
 			Self::LayerGone => "layer_gone",
+			Self::LayerPresent => "layer_present",
+			Self::UnconfirmedLayerVolume => "unconfirmed_layer_volume",
 			Self::NodeCacheFull => "node_cache_full",
 			Self::SpaceBaseStaging => "space_base_staging",
 			Self::SpaceBaseStagingStalled => "space_base_staging_stalled",
@@ -719,6 +729,9 @@ pub struct FilePatchRequest {
 	pub claim_id: uuid::Uuid,
 	/// Only the original admission can apply the patch. Retries reconcile its receipt.
 	pub apply: bool,
+	/// Require the Runner to independently validate a cleanup-only patch.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub delete_only: bool,
 	pub patch: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -1057,6 +1070,11 @@ mod tests {
 			),
 			("command_refused", ExecutionPodErrorCode::CommandRefused),
 			("layer_gone", ExecutionPodErrorCode::LayerGone),
+			("layer_present", ExecutionPodErrorCode::LayerPresent),
+			(
+				"unconfirmed_layer_volume",
+				ExecutionPodErrorCode::UnconfirmedLayerVolume,
+			),
 		] {
 			let code = ExecutionPodErrorCode::from(wire);
 			assert_eq!(code, expected);

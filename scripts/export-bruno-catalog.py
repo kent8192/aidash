@@ -26,6 +26,9 @@ REGISTRATION_KEYS = NODE_PATH + "/registration-keys"
 # Only reviewed dispatch metadata for source-defined additions.
 # These entries cannot include a route absent from the saved native inventory.
 ADDITIONS = {
+    ("POST", "/federation/v0.1/scoped/execution/topology-migrations/prepare"): ("peer-topology-migration-prepare", "execution"),
+    ("POST", "/federation/v0.1/scoped/execution/topology-migrations/apply"): ("peer-topology-migration-apply", "execution"),
+    ("POST", "/federation/v0.1/scoped/execution/topology-migrations/outcome"): ("peer-topology-migration-outcome", "execution"),
     ("POST", "/api/threads/{id}/topology/send-holds/{hold}/lift"): ("thread-send-hold-lift", "workspaces/management"),
     ("POST", "/api/marketplace/packages/{key}/recall"): ("marketplace-playbook-recall", "marketplace/management"),
     ("PUT", "/api/threads/{id}/queues/{queue}/limit"): ("thread-queue-limit", "workspaces/management"),
@@ -119,6 +122,7 @@ ADDITIONS = {
     ("GET", "/api/tenants/{tenant}/org-chart"): ("org-chart", "org_chart"),
     ("POST", "/api/tenants/{tenant}/flows/{root_task}/stop"): ("flow-stop", "org_chart"),
     ("POST", "/federation/v0.1/scoped/duty-events"): ("duty-node-event", "duty_events"),
+    ("POST", "/api/duties/{id}/events/{event}/redeliver"): ("duty-event-redeliver", "server/src/apps/workspaces/views/duty_events.rs"),
 }
 # An existing method/path whose stale catalog spelling predates both normal
 # native exports. This migration is exact; arbitrary name drift still fails.

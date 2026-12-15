@@ -1,5 +1,6 @@
 //! Reinhardt records for resumable uploads (ADR 0168).
 use chrono::{DateTime, Utc};
+use reinhardt::db::associations::ForeignKeyField;
 use reinhardt::model;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -44,8 +45,14 @@ pub struct TusUploadPartsRow {
 	pub id: Uuid,
 	#[field(field_type = "text")]
 	pub tenant: String,
-	#[field]
-	pub upload_id: Uuid,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "core_tus_upload_parts_upload_fkey",
+		db_index = false,
+		on_delete = Cascade
+	)]
+	pub upload: ForeignKeyField<TusUploadsRow>,
 	#[field]
 	pub offset: i64,
 	#[field]

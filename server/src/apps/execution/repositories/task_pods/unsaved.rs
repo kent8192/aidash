@@ -105,6 +105,7 @@ pub(crate) async fn retake(store: &Store) -> Result<()> {
 			.and_where(Expr::col(("execution_task_pods", "state")).is_in(["stopped", "lost"]))
 			.and_where(Expr::col("pruned_generation").equals("task_generation"))
 			.and_where(Expr::col("released_at").is_null())
+			.and_where(Expr::col("volume_status").is_null())
 			.and_where(Expr::col("unsaved_at").is_null())
 			.and_where(Expr::col("discarded_at").is_null())
 			.and_where(
@@ -158,6 +159,7 @@ pub(crate) async fn retake(store: &Store) -> Result<()> {
 	events.sort_by_key(|e| (e.ended_at, e.id));
 	let now = Utc::now();
 	if layer.released_at.is_some()
+		|| layer.volume_status.is_some()
 		|| layer.unsaved_at.is_some()
 		|| layer.discarded_at.is_some()
 		|| layer.pruned_generation != Some(layer.task_generation)
@@ -193,7 +195,7 @@ pub(crate) async fn retake(store: &Store) -> Result<()> {
 					.id(stint)
 					.tenant(layer.tenant.clone())
 					.scratch_space_id(layer.scratch_space_id)
-					.layer_id(id)
+					.layer(id)
 					.pod_id(pod.id)
 					.pod_generation(pod.generation)
 					.task_generation(layer.task_generation)
@@ -250,7 +252,7 @@ pub(super) async fn record_failure(
 	let Some(failures) = layer.retake_attempts else {
 		return Ok(false);
 	};
-	if event.state != "pending" || layer.retake_at.is_some() {
+	if layer.volume_status.is_some() || event.state != "pending" || layer.retake_at.is_some() {
 		return Ok(false);
 	}
 	let now = Utc::now();
@@ -275,6 +277,15 @@ pub(super) async fn record_failure(
 		.await
 		.map_err(DbError::from)?;
 	Ok(true)
+}
+
+/// A missing volume whose preservation keeps failing. A person may discard it
+/// while retries continue (#1710 decision 4).
+pub(crate) fn stuck(layer: &TaskLayer) -> bool {
+	layer.volume_status.as_deref() == Some("preserving")
+		&& layer.preservation_blocked.is_some()
+		&& layer.released_at.is_none()
+		&& layer.discarded_at.is_none()
 }
 
 /// Delete the volume of an ended Task's Layer that could not be saved, on a
@@ -314,8 +325,9 @@ pub(crate) async fn discard(
 		.map_err(DbError::from)?
 		.pop()
 		.ok_or_else(|| Error::NotFound("Task Layer not found".into()))?;
+	let stuck = stuck(&layer);
 	if !status.is_terminal()
-		|| layer.unsaved_at.is_none()
+		|| !((layer.unsaved_at.is_some() && layer.volume_status.is_none()) || stuck)
 		|| layer.released_at.is_some()
 		|| layer.discarded_at.is_some()
 	{
@@ -323,7 +335,42 @@ pub(crate) async fn discard(
 			"Only the Task Layer of an ended Task that could not be saved can be discarded".into(),
 		));
 	}
-	if let Some(pod) = TaskPod::objects()
+	if stuck {
+		// The volume was found missing. Still ask the Runner to delete the
+		// Pod's resources in case the claim returned, but a Runner that keeps
+		// refusing must not block the person's decision. What preservation
+		// already copied stays (#1710 decision 4).
+		if let Some(pod) = TaskPod::objects()
+			.filter(TaskPod::field_layer_id().eq(Some(layer_id)))
+			.select_for_update()
+			.all_with_executor(&mut **access.tx)
+			.await
+			.map_err(DbError::from)?
+			.pop()
+		{
+			let binding = pinned_placement(&mut **access.tx, &pod).await?;
+			use aidash_application::ports::capabilities::execution_pod::ExecutionPodRuntime as _;
+			if let Err(error) = bound_runner(store, &tenant, binding)
+				.await?
+				.delete(&space.to_string())
+				.await
+			{
+				tracing::warn!(
+					layer = %layer_id,
+					%error,
+					"discarding a stuck Task Layer without a confirmed Runner delete"
+				);
+			}
+			TaskPod::objects()
+				.delete_with_executor(&mut **access.tx, pod.id)
+				.await
+				.map_err(DbError::from)?;
+		}
+		layer.volume_status = Some("missing".into());
+		layer.released_at = Some(Utc::now());
+		layer.prune_retry_at = None;
+		layer.preservation_blocked = None;
+	} else if let Some(pod) = TaskPod::objects()
 		.filter(TaskPod::field_layer_id().eq(Some(layer_id)))
 		.select_for_update()
 		.all_with_executor(&mut **access.tx)

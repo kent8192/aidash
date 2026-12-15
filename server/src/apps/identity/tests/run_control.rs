@@ -724,3 +724,330 @@ mod authentication_peer;
 
 #[path = "run_control/suspension_resume.rs"]
 mod suspension_resume;
+
+#[path = "support/summary_allowance.rs"]
+mod summary_allowance;
+use summary_allowance::{manual_recompaction_events, pause_for_summary_exhaustion};
+
+#[rstest::rstest]
+#[tokio::test]
+async fn manual_recompaction_exposes_exhaustion_diagnostics_and_requires_matching_human_resume(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let w = world(fixture).await;
+	let alice = w.alice.clone();
+	let pause_id = Uuid::new_v4();
+	pause_for_summary_exhaustion(&w.f, w.run, pause_id, "until_accepted", "system").await;
+
+	// RunManagement exposes summary_exhaustion alongside context_reason while paused for it.
+	let (status, management) = w.management(&alice).await;
+	assert_eq!(status, 200, "{management}");
+	assert_eq!(management["context_reason"], "summary_allowance_exhausted");
+	assert_eq!(
+		management["summary_exhaustion"]["pause_id"],
+		json!(pause_id)
+	);
+	assert_eq!(management["summary_exhaustion"]["scope"], "until_accepted");
+	assert_eq!(management["summary_exhaustion"]["used"], 8);
+	assert_eq!(management["summary_exhaustion"]["limit"], 8);
+	assert_eq!(
+		management["summary_exhaustion"]["last_reduction_tokens"],
+		512
+	);
+	assert_eq!(management["summary_exhaustion"]["needed_tokens"], 2048);
+
+	// Non-resume actions reject manual_recompaction.
+	for action in ["pause", "cancel"] {
+		let (status, body) = common::request(
+			&w.app,
+			&alice,
+			"POST",
+			&format!("/api/executions/{}/control", w.run),
+			json!({"action": action, "manual_recompaction": pause_id}),
+		)
+		.await;
+		assert_eq!(status, 400, "{action}: {body}");
+	}
+
+	// Stale/mismatched pause_id is rejected without auditing or resuming.
+	let (status, body) = common::request(
+		&w.app,
+		&alice,
+		"POST",
+		&format!("/api/executions/{}/control", w.run),
+		json!({"action": "resume", "manual_recompaction": Uuid::new_v4()}),
+	)
+	.await;
+	assert_eq!(status, 409, "{body}");
+	assert_eq!(w.management(&alice).await.1["control"], "PAUSED");
+	assert!(manual_recompaction_events(&w.f, w.run).await.is_empty());
+
+	// Non-owner and agent credentials are rejected without auditing or resuming.
+	let carol = w.add_carol().await;
+	let (status, body) = common::request(
+		&w.app,
+		&carol,
+		"POST",
+		&format!("/api/executions/{}/control", w.run),
+		json!({"action": "resume", "manual_recompaction": pause_id}),
+	)
+	.await;
+	assert_eq!(status, 403, "{body}");
+
+	let node = common::default_node(&w.f.store, "acme").await;
+	let current = aidash_server::authorization::Authorization {
+		pool: w.f.store.pool.clone(),
+	}
+	.snapshot("acme")
+	.await
+	.unwrap();
+	let mut bundle = serde_json::to_value(&current.bundle).unwrap();
+	bundle["subjects"]["agent-caller"] = json!({"kind": "agent", "node": node.node});
+	common::replace_policy(&w.f.store, "acme", bundle).await;
+	let agent_token = common::subject_credential(&w.f.store, "acme", "agent-caller").await;
+	let (status, body) = common::request(
+		&w.app,
+		&agent_token,
+		"POST",
+		&format!("/api/executions/{}/control", w.run),
+		json!({"action": "resume", "manual_recompaction": pause_id}),
+	)
+	.await;
+	assert_eq!(status, 403, "{body}");
+	assert!(manual_recompaction_events(&w.f, w.run).await.is_empty());
+
+	// Valid manual recompaction resumes, clears diagnostics, audits once, and rejects replay.
+	let (status, resumed) = common::request(
+		&w.app,
+		&alice,
+		"POST",
+		&format!("/api/executions/{}/control", w.run),
+		json!({"action": "resume", "manual_recompaction": pause_id}),
+	)
+	.await;
+	assert_eq!(status, 200, "{resumed}");
+	assert_eq!(resumed["control"], "ACTIVE");
+	assert!(resumed.get("summary_exhaustion").is_none(), "{resumed}");
+	assert!(
+		w.management(&alice)
+			.await
+			.1
+			.get("summary_exhaustion")
+			.is_none()
+	);
+	let audited = manual_recompaction_events(&w.f, w.run).await;
+	assert_eq!(audited.len(), 1, "{audited:?}");
+	assert_eq!(audited[0]["run_id"], json!(w.run));
+	assert_eq!(audited[0]["pause_id"], json!(pause_id));
+
+	let (status, replay) = common::request(
+		&w.app,
+		&alice,
+		"POST",
+		&format!("/api/executions/{}/control", w.run),
+		json!({"action": "resume", "manual_recompaction": pause_id}),
+	)
+	.await;
+	assert_eq!(status, 409, "{replay}");
+	assert_eq!(manual_recompaction_events(&w.f, w.run).await.len(), 1);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn ordinary_and_bulk_resume_and_explicit_scope_grant_no_manual_recompaction(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let w = world(fixture).await;
+	let alice = w.alice.clone();
+
+	// Ordinary resume does not audit a manual recompaction grant.
+	let pause_id = Uuid::new_v4();
+	pause_for_summary_exhaustion(&w.f, w.run, pause_id, "until_accepted", "system").await;
+	let (status, body) = w.control(&alice, "resume").await;
+	assert_eq!(status, 200, "{body}");
+	assert_eq!(body["control"], "ACTIVE");
+	assert!(manual_recompaction_events(&w.f, w.run).await.is_empty());
+	assert!(
+		w.f.store
+			.run(&aidash_application::tenancy::TEST_FIXTURE, w.run)
+			.await
+			.unwrap()
+			.recovery
+			.manual_summary
+			.is_none()
+	);
+
+	// Bulk suspended resume does not grant manual recompaction either.
+	let bulk_pause = Uuid::new_v4();
+	pause_for_summary_exhaustion(&w.f, w.run, bulk_pause, "until_accepted", "system").await;
+	w.paused_for("account_suspended").await;
+	let (status, body) = w.resume_suspended(&alice).await;
+	assert_eq!(status, 200, "{body}");
+	assert_eq!(body["runs"][0]["outcome"], "resumed");
+	assert!(manual_recompaction_events(&w.f, w.run).await.is_empty());
+	assert!(
+		w.f.store
+			.run(&aidash_application::tenancy::TEST_FIXTURE, w.run)
+			.await
+			.unwrap()
+			.recovery
+			.manual_summary
+			.is_none()
+	);
+
+	// Explicit run scope rejects manual recompaction.
+	let explicit_pause = Uuid::new_v4();
+	pause_for_summary_exhaustion(&w.f, w.run, explicit_pause, "run", "system").await;
+	let (status, body) = common::request(
+		&w.app,
+		&alice,
+		"POST",
+		&format!("/api/executions/{}/control", w.run),
+		json!({"action": "resume", "manual_recompaction": explicit_pause}),
+	)
+	.await;
+	assert_eq!(status, 409, "{body}");
+	assert_eq!(w.management(&alice).await.1["control"], "PAUSED");
+	assert!(manual_recompaction_events(&w.f, w.run).await.is_empty());
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn manual_recompaction_does_not_cascade_grants_to_subnodes(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let w = world(fixture).await;
+	let alice = w.alice.clone();
+	let acme = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
+	let subnode_id = Uuid::new_v4();
+	let sub_thread =
+		w.f.store
+			.create_thread(&acme, "alice", "Subnode Thread")
+			.await
+			.unwrap();
+	let sub_task =
+		w.f.store
+			.create_task(
+				&acme,
+				sub_thread.id,
+				&aidash_server::domain::NewTask {
+					task_model: None,
+					title: "Subnode Work".into(),
+					description: "Member task".into(),
+					goal: None,
+					requirements: json!({}),
+					dependencies: vec![],
+					parent_id: None,
+				},
+				"human",
+				None,
+			)
+			.await
+			.unwrap();
+	let member_run = common::admitted_run(&w.f, "acme", &sub_task, &w.agent).await;
+	let node_addr =
+		aidash_domain::nodes::NodeAddress::derived(w.f.config.deployment.as_str(), "acme");
+	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder as _};
+	let query = Query::insert()
+		.into_table(Alias::new("subnodes"))
+		.columns(
+			[
+				"id",
+				"tenant",
+				"node",
+				"creator_run_id",
+				"creator_task_id",
+				"creator_agent_id",
+				"creator_agent_version",
+				"leader_agent_id",
+				"leader_agent_version",
+				"allowance",
+				"thread_id",
+				"title",
+				"state",
+				"created_at",
+				"creation_key",
+				"creation_fingerprint",
+			]
+			.map(Alias::new),
+		)
+		.values_expr(vec![
+			Expr::value(subnode_id).into(),
+			Expr::value("acme").into(),
+			Expr::value(node_addr.to_string()).into(),
+			Expr::value(w.run).into(),
+			Expr::value(w.task).into(),
+			Expr::value(&w.agent.id).into(),
+			Expr::value(&w.agent.version).into(),
+			Expr::value(&w.agent.id).into(),
+			Expr::value(&w.agent.version).into(),
+			Expr::value(json!({"tools":[],"secrets":[]})).into(),
+			Expr::value(sub_thread.id).into(),
+			Expr::value("Sub").into(),
+			Expr::value("active").into(),
+			Expr::current_timestamp().into(),
+			Expr::value("k").into(),
+			Expr::value("f").into(),
+		])
+		.unwrap()
+		.to_string(PostgresQueryBuilder);
+	sqlx::query(&query)
+		.execute(w.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+
+	let creator_pause = Uuid::new_v4();
+	let member_pause = Uuid::new_v4();
+	// Even if both creator and member are safety-stopped and have exhaustion state,
+	// manual recompaction on creator never cascades a manual grant to the member.
+	pause_for_summary_exhaustion(
+		&w.f,
+		w.run,
+		creator_pause,
+		"until_accepted",
+		"deployment_administrator",
+	)
+	.await;
+	pause_for_summary_exhaustion(
+		&w.f,
+		member_run.id,
+		member_pause,
+		"until_accepted",
+		"deployment_administrator",
+	)
+	.await;
+
+	let (status, body) = common::request(
+		&w.app,
+		&alice,
+		"POST",
+		&format!("/api/executions/{}/control", w.run),
+		json!({"action": "resume", "manual_recompaction": creator_pause}),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+	assert_eq!(manual_recompaction_events(&w.f, w.run).await.len(), 1);
+	assert!(
+		manual_recompaction_events(&w.f, member_run.id)
+			.await
+			.is_empty()
+	);
+	let creator =
+		w.f.store
+			.run(&aidash_application::tenancy::TEST_FIXTURE, w.run)
+			.await
+			.unwrap();
+	let member =
+		w.f.store
+			.run(&aidash_application::tenancy::TEST_FIXTURE, member_run.id)
+			.await
+			.unwrap();
+	assert!(creator.recovery.manual_summary.is_some());
+	assert!(member.recovery.manual_summary.is_none());
+}

@@ -7,7 +7,10 @@ pub(crate) async fn handle(f: Federation, admitted: Admitted, input: Input) -> R
 	use crate::apps::execution::models::subnode_journal::batch;
 	if matches!(
 		input.operation.as_str(),
-		"transition" | "run_message_terminal_transition" | "run_message_complete"
+		"transition"
+			| "run_message_terminal_transition"
+			| "run_message_complete"
+			| "queue_delivery_decide"
 	) {
 		batch::retry!(handle_once(&f, &admitted, &input, true)).await
 	} else {
@@ -56,6 +59,33 @@ async fn handle_once(
 		Ok(request) => request,
 		Err(error) => return access.finish(Err(error.into())).await,
 	};
+	if matches!(
+		input.operation.as_str(),
+		super::queue_deliveries::READ_OPERATION | super::queue_deliveries::DECIDE_OPERATION
+	) {
+		let result = super::queue_deliveries::handle(
+			&mut access,
+			f,
+			admitted,
+			&description,
+			request.as_ref(),
+			input,
+		)
+		.await;
+		if let Err(error) = &result {
+			tracing::warn!(
+				operation = %input.operation,
+				error = %error,
+				"scoped home delivery command rejected"
+			);
+		}
+		let result = if journal {
+			batch::finish(&mut **access.tx, result).await
+		} else {
+			result
+		};
+		return access.finish(result).await;
+	}
 	// Resolve only the exact record named in the verified Node handoff. The
 	// receiver's current Peer Mapping must also be allowed to see the source.
 	let pin = if matches!(

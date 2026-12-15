@@ -397,7 +397,7 @@ async fn index_drive_path(store: &aidash_server::store::Store, path: &str) {
 	tx.execute(&sql, convert_values(values)).await.unwrap();
 	let version = DriveVersionsRow::build()
 		.tenant("acme")
-		.drive_id(drive.id)
+		.drive(drive.id)
 		.version(drive.head)
 		.author("alice")
 		.created_at(chrono::Utc::now())
@@ -412,7 +412,7 @@ async fn index_drive_path(store: &aidash_server::store::Store, path: &str) {
 		.unwrap();
 	let entry = DriveEntriesRow::build()
 		.tenant("acme")
-		.drive_id(drive.id)
+		.drive(drive.id)
 		.path(path)
 		.digest(digest)
 		.size(1)
@@ -428,7 +428,7 @@ async fn index_drive_path(store: &aidash_server::store::Store, path: &str) {
 		.unwrap();
 	let request = DriveIndexRequestsRow::build()
 		.tenant("acme")
-		.drive_id(drive.id)
+		.drive(drive.id)
 		.version(drive.head)
 		.requester("alice")
 		.estimated_micros(None)

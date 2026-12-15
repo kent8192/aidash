@@ -238,15 +238,23 @@ fn activation_carries_a_context_pause_reason_only_when_present() {
 		error: None,
 		semantic_reason: None,
 		context_reason: None,
+		summary_exhaustion: None,
 		declinable_call: None,
 	};
 	// Peers without the field keep their exact wire shape.
 	let legacy = serde_json::to_value(&activation).unwrap();
 	assert!(legacy.get("context_reason").is_none());
+	assert!(legacy.get("summary_exhaustion").is_none());
+	assert!(
+		serde_json::from_value::<Activation>(legacy.clone())
+			.unwrap()
+			.context_reason
+			.is_none()
+	);
 	assert!(
 		serde_json::from_value::<Activation>(legacy)
 			.unwrap()
-			.context_reason
+			.summary_exhaustion
 			.is_none()
 	);
 	activation.context_reason = Some(crate::context::recovery::Failure::SummaryInvalid);
@@ -363,4 +371,50 @@ fn a_receiver_never_serves_its_home_for_an_ended_run(
 		now + chrono::Duration::hours(1),
 		now
 	));
+}
+
+#[rstest]
+fn recompact_control_serializes_with_pause_id_and_maps_to_resume() {
+	let pause_id = Uuid::from_u128(42);
+	let action = RemoteExecutionControl::Recompact { pause_id };
+	let wire = serde_json::to_value(&action).unwrap();
+	assert_eq!(wire, json!({"recompact": {"pause_id": pause_id}}));
+	let decoded: RemoteExecutionControl = serde_json::from_value(wire).unwrap();
+	assert!(matches!(
+		decoded,
+		RemoteExecutionControl::Recompact { pause_id: parsed } if parsed == pause_id
+	));
+	assert_eq!(decoded.action(), crate::RunControlAction::Resume);
+}
+
+#[rstest]
+fn activation_carries_summary_exhaustion_alongside_context_reason() {
+	let pause_id = Uuid::from_u128(77);
+	let exhaustion: crate::context::recovery::SummaryExhaustion = serde_json::from_value(json!({
+		"pause_id": pause_id,
+		"scope": "until_accepted",
+		"used": 8,
+		"limit": 8,
+		"last_reduction_tokens": 1200,
+		"needed_tokens": 4500
+	}))
+	.unwrap();
+	let activation = Activation {
+		grant_id: Uuid::from_u128(1),
+		admission_id: Uuid::from_u128(2),
+		run_id: Uuid::from_u128(2),
+		phase: RemoteExecutionPhase::Thinking,
+		control: RemoteExecutionControlState::Paused,
+		error: None,
+		semantic_reason: None,
+		context_reason: Some(crate::context::recovery::Failure::SummaryAllowanceExhausted),
+		summary_exhaustion: Some(exhaustion),
+		declinable_call: None,
+	};
+	let wire = serde_json::to_value(&activation).unwrap();
+	assert_eq!(wire["context_reason"], json!("summary_allowance_exhausted"));
+	assert_eq!(wire["summary_exhaustion"]["pause_id"], json!(pause_id));
+	assert_eq!(wire["summary_exhaustion"]["scope"], json!("until_accepted"));
+	let decoded: Activation = serde_json::from_value(wire).unwrap();
+	assert_eq!(decoded.summary_exhaustion, Some(exhaustion));
 }

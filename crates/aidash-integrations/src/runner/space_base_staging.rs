@@ -442,6 +442,8 @@ impl Worker {
 			.patch(self.url(digest))
 			.header("Tus-Resumable", TUS_VERSION)
 			.header("Content-Type", OFFSET_STREAM)
+			// The Runner also requires the segment length for an empty final PATCH.
+			.header("Content-Length", body.len())
 			.header("Upload-Offset", head.offset)
 			.timeout(self.config.request_timeout);
 		// While the Runner does not know the length, it is declared on the PATCH

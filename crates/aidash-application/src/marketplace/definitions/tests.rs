@@ -586,3 +586,95 @@ fn native_provider_dependency_substitution_rewrites_every_role() {
 		json!(r("installed-fixture-model"))
 	);
 }
+
+#[rstest]
+#[tokio::test]
+async fn model_installation_overrides_validate_compaction_threshold_against_effective_window() {
+	use aidash_domain::model::ModelConfig;
+	use aidash_domain::registry::Package;
+	use sha2::{Digest, Sha256};
+
+	let package_model = entry(
+		"fixture-model",
+		"model",
+		json!({
+			"provider": "openai_compatible",
+			"model_id": "fixture",
+			"endpoint": "https://example.test/v1",
+			"context_window": 872_000,
+			"provider_max_output_tokens": 128_000,
+			"compaction_threshold": 500_000,
+			"modalities": ["text"],
+			"cost": {},
+		}),
+	);
+	let manifest_source = serde_json::to_string(&Package {
+		entity: package_model,
+		author: "fixture".into(),
+		permissions: vec![],
+		dependencies: vec![],
+		secrets: vec![],
+	})
+	.unwrap();
+	let source = Version {
+		key: "model-package".into(),
+		repository: "aidash://publisher".into(),
+		owner_tenant: "publisher".into(),
+		package_id: "fixture-model".into(),
+		version: "1.0.0".into(),
+		kind: "model".into(),
+		publisher: "fixture".into(),
+		source: r("fixture-model"),
+		digest: format!("sha256:{:x}", Sha256::digest(manifest_source.as_bytes())),
+		manifest_source,
+		dependencies: vec![],
+		lineage: BTreeSet::new(),
+	};
+	let mut scope = Fixture::default();
+
+	// Lowering context_window below the package's compaction_threshold is refused.
+	let lowered = install(&mut scope, &source, json!({"context_window": 272_000})).await;
+	assert!(
+		matches!(
+			lowered,
+			Err(Error::Domain(aidash_domain::Error::Invalid(_)))
+		),
+		"{lowered:?}"
+	);
+
+	// Overriding compaction_threshold above the overridden context_window is refused.
+	let exceeded = install(
+		&mut scope,
+		&source,
+		json!({"context_window": 272_000, "compaction_threshold": 272_001}),
+	)
+	.await;
+	assert!(
+		matches!(
+			exceeded,
+			Err(Error::Domain(aidash_domain::Error::Invalid(_)))
+		),
+		"{exceeded:?}"
+	);
+
+	// Overriding compaction_threshold with "maximum" or clearing to automatic recomputes from the new window.
+	let (maximum_entry, _, _) = install(
+		&mut scope,
+		&source,
+		json!({"context_window": 272_000, "compaction_threshold": "maximum"}),
+	)
+	.await
+	.unwrap();
+	let maximum_cfg: ModelConfig = serde_json::from_value(maximum_entry.config).unwrap();
+	assert_eq!(maximum_cfg.compaction_threshold(), 272_000);
+
+	let (auto_entry, _, _) = install(
+		&mut scope,
+		&source,
+		json!({"context_window": 272_000, "compaction_threshold": null}),
+	)
+	.await
+	.unwrap();
+	let auto_cfg: ModelConfig = serde_json::from_value(auto_entry.config).unwrap();
+	assert_eq!(auto_cfg.compaction_threshold(), 272_000);
+}

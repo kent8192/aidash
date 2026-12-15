@@ -29,9 +29,21 @@ returns the browser to an HTTP callback on `127.0.0.1`:
 
 - **Desktop:** the native client opens the browser, receives the callback on a
   temporary loopback port and relays its URL over the same Aidash session.
-- **Browser:** copy the failed loopback URL from the browser's address bar and
-  paste it into the pending connection screen. This URL contains a single-use
-  authorization code. Do not paste it into chat, tickets or logs.
+- **Browser on the server's machine.** Keep the settings tab open. Choose
+  **Continue in browser** and approve in the tab it opens. The callback
+  page sends a one-time receipt to the settings tab, which completes the
+  connection. Return to settings to confirm the result.
+- **If the connection does not complete automatically**, open **Not
+  completing automatically?** in the original settings tab. Copy the
+  `127.0.0.1` address from the callback tab and paste it there. This works
+  even if the browser shows a connection error. A remote browser cannot
+  reach the server's loopback, and some browsers block communication
+  between tabs. If the server cannot open a listener, the form is already
+  visible.
+
+Only approve a connection you started. Never share the callback address.
+It contains a single-use authorization code. The attempt expires after
+15 minutes.
 
 The callback must match the initiating session and pending authorization.
 Changing Tenant, Mapping, connection or session cancels the local flow. The
@@ -48,6 +60,19 @@ plan. Deployment Administrators have no separate execution or connection path.
 Choose ChatGPT in the Registry model form and select a model available to your
 connection. The picker requires the provider's reported maximum output and
 flags a default context window for review when the catalog omits it.
+Start with the provider's default, choose its reported maximum, or enter
+a custom token count. If the provider omits `max_context_window`, the
+picker marks it unknown and still accepts a custom window. When the maximum
+is known the selected window cannot exceed it.
+
+The Compaction Threshold controls when ordinary inference reduces history.
+Automatic uses the smaller of 400,000 tokens and the selected window.
+Maximum uses the full selected window. Custom accepts a positive integer up
+to and including that window. For example, a 272,000-token window accepts
+272,000 and rejects 272,001 even if the provider offers 872,000 tokens.
+The threshold includes Reply Room. These choices also apply to OpenRouter
+and Keyless models. New model versions leave existing Runs on their pins.
+
 The Run's owner still needs an eligible connection to that model.
 Plan model availability depends on that connection and the provider. The model
 source is `plan_connection: "chatgpt"`; do not combine it

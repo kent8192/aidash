@@ -119,6 +119,8 @@ pub enum Error {
 	MediaDecoderBusy,
 	#[error("media decoding exceeded 20 seconds")]
 	MediaDecodeTimeout,
+	#[error("{0}")]
+	ReadTimeout(String),
 	#[error(transparent)]
 	DependencyWait(aidash_application::recovery::DependencyWait),
 	#[error(transparent)]
@@ -165,6 +167,8 @@ pub enum Error {
 	RemoteSemantic(crate::semantic::remote::Failure),
 	#[error("{0}")]
 	Context(aidash_domain::context::recovery::Failure),
+	#[error("The Summary Allowance is exhausted")]
+	SummaryExhausted(aidash_domain::context::recovery::SummaryBlock),
 	#[error("every Decider Route is unavailable")]
 	DeciderOutage,
 	#[error("the provider reported that the request exceeded its context window")]
@@ -321,7 +325,7 @@ impl Error {
 			| Self::MediaDecoderBusy
 			| Self::PodOutage(_)
 			| Self::McpSessionMemoryShort(_) => (StatusCode::SERVICE_UNAVAILABLE, self.to_string()),
-			Self::MediaDecodeTimeout | Self::RunnerTimeout(_) => {
+			Self::MediaDecodeTimeout | Self::RunnerTimeout(_) | Self::ReadTimeout(_) => {
 				(StatusCode::GATEWAY_TIMEOUT, self.to_string())
 			}
 			Self::IdentityStatusUnavailable
@@ -350,7 +354,9 @@ impl Error {
 					crate::database::visibility::VISIBILITY_CHANGED_CODE
 				),
 			),
-			Self::Context(_) => (StatusCode::CONFLICT, self.to_string()),
+			Self::Context(_) | Self::SummaryExhausted(_) => {
+				(StatusCode::CONFLICT, self.to_string())
+			}
 			Self::DeciderOutage | Self::NodeUnreachable { .. } => {
 				(StatusCode::SERVICE_UNAVAILABLE, self.to_string())
 			}
@@ -462,6 +468,7 @@ impl Error {
 			}
 			Self::MediaDecoderBusy => json!({"error": message, "code": "media_decoder_busy"}),
 			Self::MediaDecodeTimeout => json!({"error": message, "code": "media_decode_timeout"}),
+			Self::ReadTimeout(_) => json!({"error": message, "code": "read_timeout"}),
 			Self::PodOutage(outage) => json!({"error":message,"code":outage.code.to_string()}),
 			Self::RunnerTimeout(_) => {
 				json!({"error": message, "code": aidash_application::ports::capabilities::execution_pod::RunnerTimeout::CODE})
@@ -795,6 +802,7 @@ impl From<aidash_application::Error> for Error {
 			ApplicationError::Context(reason) | ApplicationError::TerminalResponse(reason, _) => {
 				Self::Context(reason)
 			}
+			ApplicationError::SummaryExhausted(block) => Self::SummaryExhausted(block),
 			ApplicationError::ContextOverflow => Self::ContextOverflow,
 			ApplicationError::DeciderOutage => Self::DeciderOutage,
 			ApplicationError::ProjectionRetired(reason) => Self::ProjectionRetired(reason),
@@ -998,11 +1006,13 @@ impl From<Error> for aidash_application::Error {
 			Error::DependencyWait(error) => Self::Port(Box::new(error)),
 			Error::PodOutage(error) => Self::Port(Box::new(error)),
 			Error::RunnerTimeout(error) => Self::Port(Box::new(error)),
+			Error::ReadTimeout(message) => Self::Unavailable(message),
 			Error::McpListing(error) => error.into(),
 			Error::McpSessionMemoryShort(error) => Self::Port(Box::new(error)),
 			Error::Json(error) => Self::Json(error),
 			Error::RemoteSemantic(reason) => Self::RemoteSemantic(reason),
 			Error::Context(reason) => Self::Context(reason),
+			Error::SummaryExhausted(block) => Self::SummaryExhausted(block),
 			Error::DeciderOutage => Self::DeciderOutage,
 			Error::ContextOverflow => Self::ContextOverflow,
 			Error::ProjectionRetired(reason) => Self::ProjectionRetired(reason),

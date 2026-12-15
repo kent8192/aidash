@@ -136,7 +136,6 @@ impl DemoReservation {
 			.subject(subject.to_owned())
 			.created_at(now)
 			.spent_at(None)
-			.spent_by(None)
 			.finish();
 		Ok(Self::objects().create_with_conn(tx, &reservation).await?)
 	}
@@ -253,7 +252,7 @@ impl DemoReservation {
 		};
 		let spent: Vec<FieldAssignment> = vec![
 			(Self::field_spent_at(), Some(now)).into(),
-			(Self::field_spent_by(), Some(identity.id)).into(),
+			(Self::field_spent_by_id(), Some(identity.id)).into(),
 		];
 		Self::objects()
 			.filter(Self::field_id().eq(reservation.id))

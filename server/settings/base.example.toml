@@ -94,7 +94,12 @@ federation = true
 # Scratch Space settings independently limit the sum of its allocations.
 # A Pod's requests start at the reservation and follow what it uses, between
 # the floor and the capacity; the capacity is the ceiling the Runner never
-# raises. The Scratch Space budget counts the starting requests.
+# raises. Adaptive Task Layer storage starts a fresh volume at
+# `start_storage_bytes` (2 GiB by default), grows in place up to `storage_bytes`
+# (20 GiB by default), and may reduce future volumes down to `floor_storage_bytes`
+# (1 GiB by default; ADR 0210). Set `adaptive_storage = false` in
+# `[deployment.task_pods.maximum]` to disallow adaptive storage for every Tenant,
+# or `adaptive_storage = true` in `[deployment.task_pods.minimum]` to require it.
 # [deployment.task_pods.defaults]
 # cpu_millis = 1000
 # memory_bytes = 2147483648
@@ -103,10 +108,15 @@ federation = true
 # floor_cpu_millis = 100
 # start_memory_bytes = 536870912
 # floor_memory_bytes = 268435456
+# start_storage_bytes = 2147483648
+# floor_storage_bytes = 1073741824
+# adaptive_storage = true
 # [deployment.task_pods.minimum]
 # memory_bytes = 67108864
+# floor_storage_bytes = 1073741824
 # [deployment.task_pods.maximum]
 # cpu_millis = 8000
+# adaptive_storage = true
 
 # The Deployment Key signs Federation tokens, and /.well-known/aidash publishes
 # its public key. Without it this Deployment cannot federate with others. Name

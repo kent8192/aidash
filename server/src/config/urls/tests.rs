@@ -76,6 +76,7 @@ fn plan_connections_only_for_self_hosted_regardless_of_store(
 		("GET", base.to_owned()),
 		("POST", format!("{base}/authorizations")),
 		("POST", format!("{base}/authorizations/complete")),
+		("POST", format!("{base}/authorizations/received")),
 		("DELETE", base.to_owned()),
 		("GET", format!("{base}/models")),
 	] {

@@ -331,27 +331,19 @@ pub async fn control<R: HomeRepository>(
 	action: RemoteExecutionControl,
 ) -> Result<Activation> {
 	let identity = subject(repository)?;
-	let grant = requester(
-		repository,
-		task,
-		id,
-		matches!(
-			action,
-			RemoteExecutionControl::Resume | RemoteExecutionControl::ResumeGoal { .. }
-		),
-	)
-	.await?;
+	let is_resume = matches!(
+		action,
+		RemoteExecutionControl::Resume
+			| RemoteExecutionControl::ResumeGoal { .. }
+			| RemoteExecutionControl::Recompact { .. }
+	);
+	let grant = requester(repository, task, id, is_resume).await?;
 	let mut scope = repository.begin().await?;
 	let result = async {
-		let task = managed_task(
-			&mut scope,
-			task,
-			matches!(
-				action,
-				RemoteExecutionControl::Resume | RemoteExecutionControl::ResumeGoal { .. }
-			),
-		)
-		.await?;
+		if matches!(action, RemoteExecutionControl::Recompact { .. }) && !scope.is_human() {
+			return Err(Error::Forbidden);
+		}
+		let task = managed_task(&mut scope, task, is_resume).await?;
 		let resource = scope.task_resource(&task).await?;
 		let binding = scope.binding(id).await?.ok_or(Error::Forbidden)?;
 		let run = scope.resource("run", binding.admission_id, resource.attributes);
@@ -360,11 +352,7 @@ pub async fn control<R: HomeRepository>(
 	}
 	.await;
 	let admission = finish(scope, result).await?;
-	if matches!(
-		action,
-		RemoteExecutionControl::Resume | RemoteExecutionControl::ResumeGoal { .. }
-	) && !serde_json::from_value::<Binding>(grant.semantic.clone())?.disabled()
-	{
+	if is_resume && !serde_json::from_value::<Binding>(grant.semantic.clone())?.disabled() {
 		let (mut authority, description) = repository.description(&grant.node_id, id).await?;
 		let result = authority
 			.resume_semantic(id, admission, description.task.thread_id, &identity.subject)

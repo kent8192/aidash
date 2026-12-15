@@ -1918,6 +1918,200 @@ async fn run_message_limit_rejects_oversized_input_before_recording_it(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn summarized_inputs_release_inline_budget_while_preserving_unsummarized_and_limits(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let created =
+		common::start_research_handoff(&f, &token, "Summarized budget", "Respond", "Respond").await;
+	let run = created.agent_run;
+	let limit = f.run_message_limit(&run).await.unwrap();
+	let path = format!("/api/executions/{}/message", run.id);
+
+	// The conducted handoff already admitted its request. Keep it in the
+	// ledger and allow for its serialized size in the fixture's budget.
+	let seed = f.store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap();
+	let seed_bytes: usize = seed
+		.iter()
+		.filter(|row| !row.reference_only)
+		.map(|row| {
+			json!({"seq":i64::MAX,"sender": row.sender,"content": row.content})
+				.to_string()
+				.len()
+		})
+		.sum();
+	// Fill the inline input budget with four valid inputs so
+	// remaining inline headroom is smaller than a short follow-up.
+	let filler_len = ((limit - seed_bytes) / 4).saturating_sub(80);
+	for index in 0..4 {
+		let key = Uuid::new_v4();
+		let content = format!("{index}:{}", "a".repeat(filler_len));
+		let (status, body) = common::post(
+			&app,
+			&token,
+			&path,
+			json!({"content":content,"idempotency_key":key}),
+		)
+		.await;
+		assert_eq!(status, 200, "{body}");
+	}
+	let initial_inputs = f.store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap();
+	assert_eq!(initial_inputs.len(), seed.len() + 4);
+	assert!(
+		initial_inputs[seed.len()..]
+			.iter()
+			.all(|input| !input.reference_only)
+	);
+	let seq_2 = initial_inputs[seed.len() + 1].seq;
+	let latest_seq = initial_inputs.last().unwrap().seq;
+
+	// While unsummarized, a short follow-up exceeding the remaining budget is rejected.
+	let (status, body) = common::post(
+		&app,
+		&token,
+		&path,
+		json!({"content":"x".repeat(128),"idempotency_key":Uuid::new_v4()}),
+	)
+	.await;
+	assert_eq!(status, 400, "{body}");
+
+	// An observed-but-unsummarized frontier must still keep prior inputs in budget.
+	let worker = Uuid::new_v4();
+	let mut leased = f.store.lease_run(worker, 30).await.unwrap().unwrap();
+	assert_eq!(leased.id, run.id);
+	leased.observed_input_seq = seq_2;
+	f.store
+		.save_run(
+			&TEST_FIXTURE,
+			&leased,
+			worker,
+			"execution.message_summarized",
+		)
+		.await
+		.unwrap();
+	let (status, body) = common::post(
+		&app,
+		&token,
+		&path,
+		json!({"content":"x".repeat(128),"idempotency_key":Uuid::new_v4()}),
+	)
+	.await;
+	assert_eq!(
+		status, 400,
+		"observed unsummarized inputs stay budgeted: {body}"
+	);
+
+	// A committed summary ahead of observed_input_seq only frees inputs up to
+	// the observed frontier; inputs 3..=4 remain in the pending budget.
+	let mut leased = f.store.lease_run(worker, 30).await.unwrap().unwrap();
+	assert_eq!(leased.id, run.id);
+	leased.context.run_message_summary = "Committed summary through latest.".into();
+	leased.context.run_message_summary_seq = latest_seq;
+	leased.observed_input_seq = seq_2;
+	f.store
+		.save_run(
+			&TEST_FIXTURE,
+			&leased,
+			worker,
+			"execution.message_summarized",
+		)
+		.await
+		.unwrap();
+	let (status, body) = common::post(
+		&app,
+		&token,
+		&path,
+		json!({"content":"y".repeat(limit / 2 + 512),"idempotency_key":Uuid::new_v4()}),
+	)
+	.await;
+	assert_eq!(
+		status, 400,
+		"unobserved inputs remain in pending budget: {body}"
+	);
+
+	// Once both committed summary and observed frontier cover latest_seq,
+	// prior inline records are excluded from pending budget and follow-ups succeed.
+	let mut leased = f.store.lease_run(worker, 30).await.unwrap().unwrap();
+	assert_eq!(leased.id, run.id);
+	leased.observed_input_seq = latest_seq;
+	f.store
+		.save_run(
+			&TEST_FIXTURE,
+			&leased,
+			worker,
+			"execution.message_summarized",
+		)
+		.await
+		.unwrap();
+
+	let followup_key = Uuid::new_v4();
+	let followup_content = "Please inspect the updated constraints.";
+	let (status, body) = common::post(
+		&app,
+		&token,
+		&path,
+		json!({"content":followup_content,"idempotency_key":followup_key}),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+
+	// Duplicate delivery with the same idempotency key succeeds without duplicating.
+	let (status, body) = common::post(
+		&app,
+		&token,
+		&path,
+		json!({"content":followup_content,"idempotency_key":followup_key}),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+	f.store
+		.accept_run_message(
+			&TEST_FIXTURE,
+			run.id,
+			&initial_inputs[seed.len()].sender,
+			&initial_inputs[seed.len()].content,
+			&initial_inputs[seed.len()].idempotency_key,
+			limit,
+		)
+		.await
+		.expect("replaying an already-summarized input key remains idempotent");
+
+	// Oversized new content is still rejected against the model input limit.
+	let oversized = "z".repeat(limit + 256);
+	let (status, body) = common::post(
+		&app,
+		&token,
+		&path,
+		json!({"content":oversized,"idempotency_key":Uuid::new_v4()}),
+	)
+	.await;
+	assert_eq!(status, 400, "{body}");
+	assert!(
+		body.to_string()
+			.contains("run messages exceed the selected model's input limit"),
+		"{body}"
+	);
+
+	// All prior ledger records and message bindings remain intact.
+	let final_inputs = f.store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap();
+	assert_eq!(final_inputs.len(), initial_inputs.len() + 1);
+	for (before, after) in initial_inputs.iter().zip(final_inputs.iter()) {
+		assert_eq!(after.seq, before.seq);
+		assert_eq!(after.idempotency_key, before.idempotency_key);
+		assert_eq!(after.message_id, before.message_id);
+		assert_eq!(after.reference_only, before.reference_only);
+		assert_eq!(after.content, before.content);
+	}
+	assert_eq!(final_inputs.last().unwrap().content, followup_content);
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn scoped_run_never_infers_from_an_unreadable_message(
 	#[future(awt)]
 	#[from(common::native_application)]

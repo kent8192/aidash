@@ -111,6 +111,43 @@ pub(crate) struct TeamDocument {
 	pub document: aidash_domain::topology::Topology,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "ThreadTopologyMigrationDestination")]
+pub(crate) struct MigrationDestinationView {
+	pub holder: String,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub units: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "ThreadTopologyMigrationMapping")]
+pub(crate) struct MigrationMappingView {
+	#[serde(default)]
+	pub sources: Vec<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub select_holder: Option<String>,
+	#[serde(default)]
+	pub destinations: Vec<MigrationDestinationView>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub units: Vec<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub overlap_reason: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub retire_reason: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "ThreadTopologyMigration")]
+pub(crate) struct MigrationView {
+	pub id: String,
+	pub reason: String,
+	pub from_revision: i64,
+	pub to_revision: i64,
+	#[serde(default)]
+	pub mappings: Vec<MigrationMappingView>,
+	pub status: String,
+}
+
 #[derive(Serialize, JsonSchema)]
 #[schemars(rename = "ThreadCardTopology")]
 pub(crate) struct CardTopology {
@@ -135,6 +172,14 @@ pub(crate) struct CardTopology {
 	pub rounds_cap: u32,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub task_plan: Option<crate::authorization::execution::conductor::plan::TaskPlanSnapshot>,
+	#[serde(default)]
+	pub unconfirmed: bool,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub migrations: Vec<MigrationView>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub work_pieces: Vec<aidash_domain::topology::migration::PieceRef>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub migration_mode: Option<aidash_domain::topology::migration::Mode>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -178,6 +223,15 @@ pub(super) fn root_execution(task: Uuid) -> reinhardt::query::SimpleExpr {
 		))
 }
 pub(super) async fn runs(access: &mut Access, task: Uuid) -> Result<Vec<RunMetadata>> {
+	let mut unconfirmed = false;
+	runs_checked(access, task, &mut unconfirmed).await
+}
+
+async fn runs_checked(
+	access: &mut Access,
+	task: Uuid,
+	unconfirmed: &mut bool,
+) -> Result<Vec<RunMetadata>> {
 	let sql = Query::select()
 		.column(ColumnRef::Asterisk)
 		.from(Alias::new("task_executions"))
@@ -190,8 +244,12 @@ pub(super) async fn runs(access: &mut Access, task: Uuid) -> Result<Vec<RunMetad
 		.fetch_all(&mut **access.tx)
 		.await?
 	{
-		if access.run_visible(&run).await? {
-			readable.push(run);
+		access.begin_row();
+		let outcome = access.run_visible(&run).await;
+		match access.classify_row(outcome).await? {
+			crate::authorization::access::RowVisibility::Visible => readable.push(run),
+			crate::authorization::access::RowVisibility::Unconfirmed(_) => *unconfirmed = true,
+			crate::authorization::access::RowVisibility::Hidden => {}
 		}
 	}
 	Ok(readable)
@@ -304,6 +362,15 @@ struct MemberTask {
 }
 
 pub(crate) async fn visible_return(access: &mut Access, task: &Task) -> Result<Option<String>> {
+	let mut unconfirmed = false;
+	visible_return_checked(access, task, &mut unconfirmed).await
+}
+
+async fn visible_return_checked(
+	access: &mut Access,
+	task: &Task,
+	unconfirmed: &mut bool,
+) -> Result<Option<String>> {
 	let message: Option<aidash_domain::Message> = crate::database::query_as(
 		&Query::select()
 			.column(reinhardt::query::ColumnRef::Asterisk)
@@ -316,10 +383,16 @@ pub(crate) async fn visible_return(access: &mut Access, task: &Task) -> Result<O
 	)
 	.fetch_optional(&mut **access.tx)
 	.await?;
-	if let Some(message) = message
-		&& access.message_visible(&message).await?
-	{
-		return Ok(Some(message.content));
+	if let Some(message) = message {
+		access.begin_row();
+		let outcome = access.message_visible(&message).await;
+		match access.classify_row(outcome).await? {
+			crate::authorization::access::RowVisibility::Visible => {
+				return Ok(Some(message.content));
+			}
+			crate::authorization::access::RowVisibility::Unconfirmed(_) => *unconfirmed = true,
+			crate::authorization::access::RowVisibility::Hidden => {}
+		}
 	}
 	Ok(None)
 }
@@ -330,6 +403,7 @@ async fn node_activity(
 	node: &str,
 	runtime: &TeamRuntime,
 	seat: &str,
+	unconfirmed: &mut bool,
 ) -> Result<NodeActivity> {
 	// The Home owns the delegated Task and its returned Message. The peer's
 	// internal Thread, Runs and costs are outside the Card's read boundary.
@@ -363,18 +437,26 @@ async fn node_activity(
 	)
 	.fetch_optional(&mut **access.tx)
 	.await?;
-	if let Some(task) = matching
-		&& access.task_visible(&task).await?
-	{
-		let state = match task.status {
-			TaskStatus::Running | TaskStatus::Claimed => State::Awake,
-			TaskStatus::Failed | TaskStatus::Cancelled | TaskStatus::Abandoned => State::Failed,
-			_ => State::Asleep,
-		};
-		return Ok(NodeActivity {
-			state,
-			result: visible_return(access, &task).await?,
-		});
+	if let Some(task) = matching {
+		access.begin_row();
+		let outcome = access.task_visible(&task).await;
+		match access.classify_row(outcome).await? {
+			crate::authorization::access::RowVisibility::Visible => {
+				let state = match task.status {
+					TaskStatus::Running | TaskStatus::Claimed => State::Awake,
+					TaskStatus::Failed | TaskStatus::Cancelled | TaskStatus::Abandoned => {
+						State::Failed
+					}
+					_ => State::Asleep,
+				};
+				return Ok(NodeActivity {
+					state,
+					result: visible_return_checked(access, &task, unconfirmed).await?,
+				});
+			}
+			crate::authorization::access::RowVisibility::Unconfirmed(_) => *unconfirmed = true,
+			crate::authorization::access::RowVisibility::Hidden => {}
+		}
 	}
 	Ok(NodeActivity {
 		state: State::Asleep,
@@ -481,24 +563,31 @@ async fn local_activity(
 	id: String,
 	tasks: Vec<Task>,
 	has_work: bool,
+	unconfirmed: &mut bool,
 ) -> Result<ParticipantActivity> {
 	let mut current = None;
 	let mut latest_state = None;
 	let mut ids = Vec::new();
 	for task in tasks {
-		if access.task_visible(&task).await? {
-			let work = runs(access, task.id).await?;
-			if latest_state.is_none() || (current.is_none() && !task.status.is_terminal()) {
-				latest_state = Some(state(access, work.first()).await?);
+		access.begin_row();
+		let outcome = access.task_visible(&task).await;
+		match access.classify_row(outcome).await? {
+			crate::authorization::access::RowVisibility::Visible => {
+				let work = runs_checked(access, task.id, unconfirmed).await?;
+				if latest_state.is_none() || (current.is_none() && !task.status.is_terminal()) {
+					latest_state = Some(state(access, work.first()).await?);
+				}
+				if has_work && current.is_none() && !task.status.is_terminal() {
+					current = Some(Work {
+						id: task.id,
+						title: task.title,
+						status: task.status,
+					});
+				}
+				ids.extend(work.into_iter().map(|r| r.id));
 			}
-			if has_work && current.is_none() && !task.status.is_terminal() {
-				current = Some(Work {
-					id: task.id,
-					title: task.title,
-					status: task.status,
-				});
-			}
-			ids.extend(work.into_iter().map(|r| r.id));
+			crate::authorization::access::RowVisibility::Unconfirmed(_) => *unconfirmed = true,
+			crate::authorization::access::RowVisibility::Hidden => {}
 		}
 	}
 	Ok(ParticipantActivity::Local(Participant {
@@ -510,16 +599,100 @@ async fn local_activity(
 	}))
 }
 
+const MIGRATION_HISTORY_LIMIT: u64 = 200;
+
+/// Project recorded migrations up to `sequence`, dropping private fields such
+/// as mapping instructions and filtering every event by current visibility.
+pub(super) async fn migrations_up_to(
+	access: &mut Access,
+	thread: Uuid,
+	sequence: Option<i64>,
+) -> Result<Vec<MigrationView>> {
+	let mut unconfirmed = false;
+	migrations_up_to_checked(access, thread, sequence, &mut unconfirmed).await
+}
+
+async fn migrations_up_to_checked(
+	access: &mut Access,
+	thread: Uuid,
+	sequence: Option<i64>,
+	unconfirmed: &mut bool,
+) -> Result<Vec<MigrationView>> {
+	let mut query = Query::select();
+	query
+		.column(ColumnRef::Asterisk)
+		.from(Alias::new("events"))
+		.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+		.and_where(Expr::col("kind").eq("topology.updated"));
+	if let Some(seq) = sequence {
+		query.and_where(Expr::col("sequence").lte(seq));
+	}
+	query
+		.order_by(Alias::new("sequence"), Order::Desc)
+		.limit(MIGRATION_HISTORY_LIMIT);
+	let events: Vec<aidash_domain::Event> =
+		crate::database::query_as(&query.to_string(PostgresQueryBuilder))
+			.fetch_all(&mut **access.tx)
+			.await?;
+	let mut visible = Vec::new();
+	for event in events.into_iter().rev() {
+		if !event.data["migration"].is_object() {
+			continue;
+		}
+		access.begin_row();
+		let outcome = access.event_visible(&event).await;
+		match access.classify_row(outcome).await? {
+			crate::authorization::access::RowVisibility::Visible => {
+				visible.push(serde_json::from_value::<MigrationView>(
+					event.data["migration"].clone(),
+				)?);
+			}
+			crate::authorization::access::RowVisibility::Unconfirmed(_) => *unconfirmed = true,
+			crate::authorization::access::RowVisibility::Hidden => {}
+		}
+	}
+	Ok(visible)
+}
+
 pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> {
+	read_with_timeout(
+		access,
+		id,
+		crate::authorization::execution::conductor::plan::WHOLE_READ_TIMEOUT,
+	)
+	.await
+}
+
+pub(crate) async fn read_with_timeout(
+	access: &mut Access,
+	id: Uuid,
+	timeout: std::time::Duration,
+) -> Result<CardTopology> {
+	crate::authorization::execution::conductor::plan::run_with_read_timeout(
+		timeout,
+		"Topology read timed out",
+		Box::pin(read_inner(access, id, timeout)),
+	)
+	.await
+}
+
+async fn read_inner(
+	access: &mut Access,
+	id: Uuid,
+	timeout: std::time::Duration,
+) -> Result<CardTopology> {
 	let missing = || Error::NotFound("Thread".into());
-	if !access
-		.allowed(id, "thread.read")
-		.await
-		.map_err(|e| match e {
-			Error::Forbidden => missing(),
-			other => other,
-		})? {
-		return Err(missing());
+	access.begin_row();
+	let thread_outcome = access.allowed(id, "thread.read").await;
+	match access.classify_row(thread_outcome).await? {
+		crate::authorization::access::RowVisibility::Visible => {}
+		crate::authorization::access::RowVisibility::Unconfirmed(node) => {
+			return Err(Error::NodeUnreachable {
+				node,
+				after_effect: false,
+			});
+		}
+		crate::authorization::access::RowVisibility::Hidden => return Err(missing()),
 	}
 	let row = native::query(
 		&Query::select()
@@ -556,10 +729,16 @@ pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> 
 		queue_limits: vec![],
 		rounds_cap: aidash_domain::topology::DEFAULT_MAX_ROUNDS as u32,
 		task_plan: None,
+		unconfirmed: false,
+		migrations: vec![],
+		work_pieces: vec![],
+		migration_mode: None,
 	};
 	if !conducted {
 		return Ok(card);
 	}
+	card.migration_mode = Some(super::topology_requests::migration_mode(access, id).await?);
+	card.migrations = migrations_up_to_checked(access, id, None, &mut card.unconfirmed).await?;
 	card.rounds_cap = crate::apps::identity::repositories::execution_settings::topology_max_rounds(
 		&mut **access.tx,
 		&access.identity.tenant,
@@ -572,12 +751,24 @@ pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> 
 	let task = super::conducted::latest_root(access, id)
 		.await?
 		.ok_or_else(missing)?;
-	if !access.task_visible(&task).await? {
-		return Err(missing());
+	access.begin_row();
+	let task_outcome = access.task_visible(&task).await;
+	match access.classify_row(task_outcome).await? {
+		crate::authorization::access::RowVisibility::Visible => {}
+		crate::authorization::access::RowVisibility::Unconfirmed(node) => {
+			return Err(Error::NodeUnreachable {
+				node,
+				after_effect: false,
+			});
+		}
+		crate::authorization::access::RowVisibility::Hidden => return Err(missing()),
 	}
-	card.task_plan =
-		Some(crate::authorization::execution::conductor::plan::view(access, id).await?);
-	let root_runs = runs(access, task.id).await?;
+	let plan =
+		crate::authorization::execution::conductor::plan::view_with_timeout(access, id, timeout)
+			.await?;
+	card.unconfirmed |= plan.unconfirmed;
+	card.task_plan = Some(plan);
+	let root_runs = runs_checked(access, task.id, &mut card.unconfirmed).await?;
 	card.conductor = Some(Conductor {
 		model: task.task_model.clone(),
 		goal: super::goals::detail(&mut **access.tx, &task).await?,
@@ -603,17 +794,22 @@ pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> 
 				Err(error) => return Err(error),
 			}
 		}
+		card.work_pieces = team.runtime.work.pieces();
 		let value = serde_json::to_value(team)?;
 		let saved: AppliedTeam = serde_json::from_value(value)?;
 		let mut links = BTreeMap::new();
 		for thread in &saved.document.threads {
 			if let Some(&nested) = saved.runtime.links.get(&thread.id) {
-				match access.allowed(nested, "thread.read").await {
-					Ok(true) => {
+				access.begin_row();
+				let outcome = access.allowed(nested, "thread.read").await;
+				match access.classify_row(outcome).await? {
+					crate::authorization::access::RowVisibility::Visible => {
 						links.insert(thread.id.clone(), nested);
 					}
-					Ok(false) | Err(Error::Forbidden | Error::NotFound(_)) => {}
-					Err(error) => return Err(error),
+					crate::authorization::access::RowVisibility::Unconfirmed(_) => {
+						card.unconfirmed = true;
+					}
+					crate::authorization::access::RowVisibility::Hidden => {}
 				}
 			}
 		}
@@ -649,7 +845,15 @@ pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> 
 		for person in &saved.document.participants {
 			let id = person.id().to_owned();
 			if let aidash_domain::topology::Participant::Node { node, .. } = person {
-				let activity = node_activity(access, &task, node, &saved.runtime, &id).await?;
+				let activity = node_activity(
+					access,
+					&task,
+					node,
+					&saved.runtime,
+					&id,
+					&mut card.unconfirmed,
+				)
+				.await?;
 				card.participants
 					.push(ParticipantActivity::Remote { id, activity });
 				continue;
@@ -673,7 +877,7 @@ pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> 
 			let has_work =
 				!saved.runtime.members.contains_key(&id) || saved.runtime.work.unfinished(&id);
 			card.participants
-				.push(local_activity(access, id, tasks, has_work).await?);
+				.push(local_activity(access, id, tasks, has_work, &mut card.unconfirmed).await?);
 		}
 		card.work_queues = saved
 			.runtime
@@ -681,7 +885,12 @@ pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> 
 			.values()
 			.map(WorkQueueRuntime::summary)
 			.collect();
-		super::topology_history::filter_current_queues(access, &mut card.work_queues).await?;
+		card.unconfirmed |= super::topology_history::filter_current_queues_for_card(
+			access,
+			id,
+			&mut card.work_queues,
+		)
+		.await?;
 		card.thread_ids = Some(links);
 		card.topology = Some(TeamDocument {
 			revision: saved.revision,
@@ -689,4 +898,211 @@ pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> 
 		});
 	}
 	Ok(card)
+}
+
+#[cfg(test)]
+#[path = "topology_test_fixtures.rs"]
+pub(super) mod test_fixtures;
+
+#[cfg(test)]
+mod tests {
+	use super::{
+		super::topology_requests::MIGRATION_MODE_EVENT_KIND,
+		test_fixtures::{FixtureEnv, doc_with_handoff},
+		*,
+	};
+	use crate::apps::execution::{
+		models::event_records,
+		test_database::{DatabaseFuture, database},
+	};
+	use aidash_domain::topology::migration::{Mode, PieceRef};
+	use rstest::rstest;
+	use serde_json::json;
+
+	fn updated_payload(
+		run_id: Uuid,
+		revision: i64,
+		doc: &serde_json::Value,
+		migration_id: &str,
+	) -> serde_json::Value {
+		json!({
+			"run_id": run_id,
+			"revision": revision,
+			"links": {},
+			"reasons": [],
+			"document": doc,
+			"runs": {},
+			"migration": {
+				"id": migration_id,
+				"reason": "Split remaining chapters",
+				"evidence": "PRIVATE_EVIDENCE_ANSWER",
+				"from_revision": revision - 1,
+				"to_revision": revision,
+				"status": "completed",
+				"mappings": [{
+					"sources": ["piece-2-0"],
+					"units": ["ch1", "ch2"],
+					"destinations": [{
+						"holder": "writer_b",
+						"instruction": "PRIVATE_MAPPING_INSTRUCTION",
+						"units": ["ch1", "ch2"]
+					}]
+				}]
+			}
+		})
+	}
+
+	#[rstest]
+	#[tokio::test]
+	async fn read_projects_current_migration_work_pieces_and_mode_with_redaction(
+		#[from(database)] database: DatabaseFuture,
+	) {
+		let database = database.await;
+		let env = FixtureEnv::new(&database, "topology-read-mig").await;
+		let doc = doc_with_handoff(&["writer_a", "writer_b"]);
+
+		let mut tx = env.begin().await;
+		let (card_id, run) = env
+			.seed_conducted_card(&mut tx, "Migration Read Card")
+			.await;
+		env.seed_saved_topology(&mut tx, card_id, run.id, &doc, Some("SECRET_HANDOFF_BODY"))
+			.await;
+		env.store
+			.event(
+				&mut tx,
+				Some(card_id),
+				MIGRATION_MODE_EVENT_KIND,
+				json!({"mode": "approval_required", "by": "alice"}),
+			)
+			.await
+			.unwrap();
+		event_records::append(
+			&mut *tx,
+			Some(card_id),
+			"topology.updated",
+			updated_payload(run.id, 2, &doc, "mig-1"),
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+
+		let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
+		let res = read(&mut access, card_id).await;
+		let card = access.finish(res).await.unwrap();
+
+		assert_eq!(card.migration_mode, Some(Mode::ApprovalRequired));
+		assert_eq!(
+			card.work_pieces,
+			vec![PieceRef {
+				id: "piece-2-0".into(),
+				holder: "writer_a".into(),
+			}]
+		);
+		assert_eq!(card.migrations.len(), 1);
+		assert_eq!(card.migrations[0].id, "mig-1");
+		assert_eq!(card.migrations[0].from_revision, 1);
+		assert_eq!(card.migrations[0].to_revision, 2);
+		assert_eq!(card.migrations[0].status, "completed");
+		assert_eq!(
+			card.migrations[0].mappings[0].destinations[0].holder,
+			"writer_b"
+		);
+
+		let serialized = serde_json::to_string(&card).unwrap();
+		assert!(!serialized.contains("PRIVATE_MAPPING_INSTRUCTION"));
+		assert!(!serialized.contains("PRIVATE_EVIDENCE_ANSWER"));
+		assert!(!serialized.contains("SECRET_HANDOFF_BODY"));
+	}
+
+	#[rstest]
+	#[tokio::test]
+	async fn read_filters_hidden_migration_events_while_keeping_card_mode(
+		#[from(database)] database: DatabaseFuture,
+	) {
+		let database = database.await;
+		let env = FixtureEnv::new(&database, "topology-read-hide").await;
+		let doc = doc_with_handoff(&["writer_a", "writer_b"]);
+
+		let mut tx = env.begin().await;
+		let (card_id, run) = env
+			.seed_conducted_card(&mut tx, "Hidden Migration Card")
+			.await;
+		env.seed_saved_topology(&mut tx, card_id, run.id, &doc, None)
+			.await;
+		env.store
+			.event(
+				&mut tx,
+				Some(card_id),
+				MIGRATION_MODE_EVENT_KIND,
+				json!({"mode": "approval_required", "by": "alice"}),
+			)
+			.await
+			.unwrap();
+		event_records::append(
+			&mut *tx,
+			Some(card_id),
+			"topology.updated",
+			updated_payload(run.id, 2, &doc, "mig-hidden"),
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+
+		env.hide_run_from(1, "bob", run.id).await;
+		let mut access = Access::begin(&env.store, &env.bob).await.unwrap();
+		let res = read(&mut access, card_id).await;
+		let card = access.finish(res).await.unwrap();
+
+		assert!(card.migrations.is_empty());
+		assert_eq!(card.migration_mode, Some(Mode::ApprovalRequired));
+	}
+
+	#[rstest]
+	#[tokio::test]
+	async fn migrations_up_to_respects_sequence_cutoff(#[from(database)] database: DatabaseFuture) {
+		let database = database.await;
+		let env = FixtureEnv::new(&database, "topology-mig-seq").await;
+		let doc = doc_with_handoff(&["writer_a", "writer_b"]);
+
+		let mut tx = env.begin().await;
+		let (card_id, run) = env
+			.seed_conducted_card(&mut tx, "Sequence Cutoff Card")
+			.await;
+		let first = env
+			.store
+			.event(
+				&mut tx,
+				Some(card_id),
+				"topology.updated",
+				updated_payload(run.id, 2, &doc, "mig-1"),
+			)
+			.await
+			.unwrap();
+		env.store
+			.event(
+				&mut tx,
+				Some(card_id),
+				"topology.updated",
+				updated_payload(run.id, 3, &doc, "mig-2"),
+			)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+
+		let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
+		let at_first = migrations_up_to(&mut access, card_id, Some(first.sequence))
+			.await
+			.unwrap();
+		let all = migrations_up_to(&mut access, card_id, None).await.unwrap();
+		access.finish(Ok::<_, Error>(())).await.unwrap();
+
+		assert_eq!(
+			at_first.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+			vec!["mig-1"]
+		);
+		assert_eq!(
+			all.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+			vec!["mig-1", "mig-2"]
+		);
+	}
 }

@@ -1237,7 +1237,6 @@ def render():
                     "topology": {
                         "participants": [{"id": "reviewer", "kind": "agent",
                                           "ref": "bruno.missing-reviewer", "why": "Check each claim."}],
-                        "shape": {"one": "reviewer", "why": "One reviewer owns the check."},
                         "threads": [], "entry_points": ["reviewer"], "exit_points": ["reviewer"],
                         "why_entry_exit": "The reviewer receives the evidence and returns the result.",
                     },
@@ -1497,6 +1496,8 @@ def render():
             body = (
                 json.dumps({"callback_url": "http://127.0.0.1:1457/auth/callback?state=s&code=c"})
                 if path.endswith("/complete")
+                else json.dumps({"attempt_id": "0" * 64})
+                if path.endswith("/received")
                 else json.dumps({"expected_revision": 1})
                 if method == "DELETE"
                 else "{}"

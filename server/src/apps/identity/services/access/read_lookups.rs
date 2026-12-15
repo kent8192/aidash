@@ -5,9 +5,11 @@
 //! another authority than the walk's, as a Remote Grant's producer does, lends
 //! its own passes for as long as it does.
 use super::Access;
+use crate::apps::drives::repository::DriveSource;
 use crate::apps::workspaces::models::{Conversation, Message, Task};
 use crate::{Result, domain};
 use aidash_application::ports::authorization::visibility::provenance::RecordedRead;
+use aidash_domain::registry::bindings::BindingSnapshot;
 use aidash_domain::{nodes::NodeName, registry::EntityRef};
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::{
@@ -17,6 +19,7 @@ use reinhardt::query::{
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use uuid::Uuid;
 
 type Recorded = (Uuid, Uuid);
@@ -55,6 +58,17 @@ impl<K: Ord + Clone, V: Clone> Loaded<K, V> {
 	}
 }
 
+impl<V: Clone> Loaded<Recorded, V> {
+	fn reuse(&mut self, key: Recorded, records: &BTreeMap<Recorded, V>) {
+		if !self.asked.contains(&key)
+			&& let Some(row) = records.get(&key)
+		{
+			self.asked.insert(key);
+			self.found.insert(key, row.clone());
+		}
+	}
+}
+
 /// Raw records only. Discarded at both ends of a walk, including failed walks.
 /// A delivery belongs to the Run being checked, which changes during traversal.
 #[derive(Default)]
@@ -65,8 +79,27 @@ struct WalkSources {
 	undelivered: Loaded<(Uuid, Recorded), ()>,
 }
 
+/// Raw inputs shared by the member projections of one Task Plan only.
+/// Do not store lists of dependencies, outputs, grants or decisions here.
+/// Each projection must still check every dependency of the output it shows.
+pub(crate) struct PlanSources {
+	tenant: String,
+	deployment: String,
+	node: Option<NodeName>,
+	subject: String,
+	subjects: Vec<String>,
+	credential: Uuid,
+	epoch: u64,
+	runs: BTreeMap<Recorded, domain::RunMetadata>,
+	tasks: BTreeMap<Recorded, domain::Task>,
+	messages: BTreeMap<Recorded, domain::Message>,
+	pub(crate) bindings: BTreeMap<Uuid, Arc<BindingSnapshot>>,
+	pub(crate) files: BTreeMap<Uuid, DriveSource>,
+}
+
 #[derive(Default)]
 pub(crate) struct ReadLookups {
+	pub(crate) plan: Option<Box<PlanSources>>,
 	sources: WalkSources,
 	tasks: Loaded<Recorded, domain::Task>,
 	messages: Loaded<Recorded, domain::Message>,
@@ -117,6 +150,15 @@ struct StateRows {
 	humans: BTreeMap<Recorded, Vec<domain::HumanRequest>>,
 }
 
+impl StateRows {
+	fn metadata(&self, run: Uuid) -> Option<&domain::RunMetadata> {
+		self.runs
+			.range((run, Uuid::nil())..=(run, Uuid::from_u128(u128::MAX)))
+			.next()
+			.map(|(_, row)| row)
+	}
+}
+
 /// A walk reaches the same Run and definition many ways, so it asks about each
 /// once. A walk passes only if everything it reached passes, and a failed walk
 /// forgets all of this, so a list that hides one item cannot pass it by accident.
@@ -137,6 +179,7 @@ impl ReadLookups {
 		*self = Self {
 			passes: std::mem::take(&mut self.passes),
 			state: self.state.take(),
+			plan: self.plan.take(),
 			preload_rows: self.preload_rows,
 			allowed: std::mem::take(&mut self.allowed),
 			..Self::default()
@@ -478,11 +521,44 @@ fn snapshot_definitions(snapshot: &Value, deployment: &str, wanted: &mut BTreeSe
 }
 
 impl Access {
+	pub(crate) fn new_plan_sources(&self) -> Box<PlanSources> {
+		Box::new(PlanSources {
+			tenant: self.identity.tenant.clone(),
+			deployment: self.node_id.clone(),
+			node: self.node.clone(),
+			subject: self.identity.subject.clone(),
+			subjects: self.subjects.clone(),
+			credential: self.identity.credential_id,
+			epoch: self.tx.transaction.as_ref().map_or(0, |tx| tx.lock_epoch()),
+			runs: BTreeMap::new(),
+			tasks: BTreeMap::new(),
+			messages: BTreeMap::new(),
+			bindings: BTreeMap::new(),
+			files: BTreeMap::new(),
+		})
+	}
+
+	pub(crate) fn plan_sources(&mut self) -> Option<&mut PlanSources> {
+		let rows = self.read_lookups.plan.as_ref()?;
+		if rows.epoch != self.tx.transaction.as_ref().map_or(0, |tx| tx.lock_epoch())
+			|| rows.tenant != self.identity.tenant
+			|| rows.deployment != self.node_id
+			|| rows.node != self.node
+			|| rows.subject != self.identity.subject
+			|| rows.subjects != self.subjects
+			|| rows.credential != self.identity.credential_id
+		{
+			self.read_lookups.plan = None;
+		}
+		self.read_lookups.plan.as_deref_mut()
+	}
+
 	pub(crate) fn has_state_preload(&mut self) -> bool {
 		self.current_state_rows().is_some()
 	}
 
 	fn current_state_rows(&mut self) -> Option<&StateRows> {
+		self.read_lookups.state.as_ref()?;
 		let authority = self.authority_context();
 		let epoch = self.tx.transaction.as_ref().map_or(0, |tx| tx.lock_epoch());
 		if self
@@ -906,25 +982,17 @@ impl Access {
 		)
 	}
 	pub(crate) fn state_metadata(&mut self, run: Uuid) -> Option<domain::RunMetadata> {
-		self.current_state_rows()?
-			.runs
-			.values()
-			.find(|row| row.id == run)
-			.cloned()
+		self.current_state_rows()?.metadata(run).cloned()
 	}
 	pub(crate) fn state_binding_exists(&mut self, run: Uuid) -> Option<bool> {
 		let rows = self.current_state_rows()?;
-		rows.runs
-			.keys()
-			.any(|(id, _)| *id == run)
-			.then(|| rows.binding_runs.contains(&run))
+		rows.metadata(run)?;
+		Some(rows.binding_runs.contains(&run))
 	}
 	pub(crate) fn state_memory_reads(&mut self, run: Uuid) -> Option<bool> {
 		let rows = self.current_state_rows()?;
-		rows.runs
-			.keys()
-			.any(|(id, _)| *id == run)
-			.then(|| rows.memory_reads.contains(&run))
+		rows.metadata(run)?;
+		Some(rows.memory_reads.contains(&run))
 	}
 	pub(crate) fn state_semantic_reads(&mut self, run: Uuid) -> Option<Vec<(Uuid, i64)>> {
 		self.current_state_rows()?.semantic_reads.get(&run).cloned()
@@ -1511,6 +1579,9 @@ impl Access {
 				.fetch_all(&mut **self.tx)
 				.await?;
 			for row in loaded {
+				if let Some(plan) = self.plan_sources() {
+					plan.runs.insert((row.id, row.thread_id), row.clone());
+				}
 				self.read_lookups
 					.sources
 					.runs
@@ -1558,9 +1629,42 @@ impl Access {
 			return Ok(());
 		}
 		if self.read_lookups.walking() {
+			if self.plan_sources().is_some() {
+				self.prepare_plan_sources(sources).await?;
+			}
 			self.prepare_walk_records(sources).await?;
 		}
 		self.prepare_read_sources(sources).await
+	}
+
+	/// Seed just the requested keys. Walking a small dependency set must not
+	/// copy the growing set of all sources seen by earlier Participants.
+	async fn prepare_plan_sources(&mut self, sources: &[RecordedRead]) -> Result<()> {
+		self.walk_sources();
+		let walk = &mut self.read_lookups;
+		let Some(plan) = walk.plan.as_ref() else {
+			return Ok(());
+		};
+		let mut files = BTreeSet::new();
+		for (thread, kind, id) in sources {
+			let key = (*id, *thread);
+			match kind.as_str() {
+				"run" => walk.sources.runs.reuse(key, &plan.runs),
+				"task" => walk.tasks.reuse(key, &plan.tasks),
+				"message" => walk.messages.reuse(key, &plan.messages),
+				"drive_file" if !plan.files.contains_key(id) => {
+					files.insert(*id);
+				}
+				_ => {}
+			}
+		}
+		if !files.is_empty() {
+			let rows = crate::apps::drives::repository::drive_sources(self, files).await?;
+			if let Some(plan) = self.plan_sources() {
+				plan.files.extend(rows.into_iter().map(|row| (row.id, row)));
+			}
+		}
+		Ok(())
 	}
 
 	pub(crate) async fn prepare_read_sources(&mut self, sources: &[RecordedRead]) -> Result<()> {
@@ -1598,6 +1702,9 @@ impl Access {
 		let wanted = unasked(&mut self.read_lookups.tasks, tasks);
 		if !wanted.is_empty() {
 			for task in Task::read_many_in(&mut **self.tx, &wanted).await? {
+				if let Some(plan) = self.plan_sources() {
+					plan.tasks.insert((task.id, task.thread_id), task.clone());
+				}
 				self.read_lookups
 					.tasks
 					.found
@@ -1612,6 +1719,10 @@ impl Access {
 		let wanted = unasked(&mut self.read_lookups.messages, messages);
 		if !wanted.is_empty() {
 			for message in Message::read_many_in(&mut **self.tx, &wanted).await? {
+				if let Some(plan) = self.plan_sources() {
+					plan.messages
+						.insert((message.id, message.thread_id), message.clone());
+				}
 				self.read_lookups
 					.messages
 					.found

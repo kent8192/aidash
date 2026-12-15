@@ -1,7 +1,6 @@
 // reinhardt-migration-source: 1
-// A cited External Agent findings Task stores its source Run and exchange
-// alongside the existing scalar search criteria. The ORM leaves this CHECK
-// to the database. Rollback rejects rows that still carry the directive.
+// Either parent may run first. Match 0076's directive objects here and
+// let 0143 validate the findings fields once both histories have merged.
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
@@ -29,17 +28,11 @@ pub(super) fn migration() -> Migration {
 					AND length(btrim(description, E'\u0009\u000a\u000b\u000c\u000d \u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000')) > 0
 					AND revision >= 0 AND revision < 9223372036854775807
 					AND CASE WHEN jsonb_typeof(requirements) = 'object' THEN
-						(requirements - ARRAY['kind', 'query', 'capability', 'language', 'skill', 'tag', 'model', 'extract_external_agent_findings']) = '{}'::jsonb
-						AND NOT jsonb_path_exists(requirements - 'extract_external_agent_findings',
+						(requirements - ARRAY['kind', 'query', 'capability', 'language', 'skill', 'tag', 'model', 'corrects_deliverable', 'extract_external_agent_findings']) = '{}'::jsonb
+						AND NOT jsonb_path_exists(requirements - ARRAY['extract_external_agent_findings', 'corrects_deliverable'],
 							'strict $.*?(@.type() != "string" && @.type() != "null")', '{}'::jsonb, true)
-						AND CASE
-							WHEN requirements->'extract_external_agent_findings' IS NULL THEN true
-							WHEN jsonb_typeof(requirements->'extract_external_agent_findings') = 'object' THEN
-								((requirements->'extract_external_agent_findings') - ARRAY['run_id', 'exchange_id']) = '{}'::jsonb
-								AND jsonb_typeof(requirements->'extract_external_agent_findings'->'run_id') = 'string'
-								AND jsonb_typeof(requirements->'extract_external_agent_findings'->'exchange_id') = 'string'
-							ELSE false
-						END
+						AND COALESCE(jsonb_typeof(requirements->'corrects_deliverable'), 'object') = 'object'
+						AND COALESCE(jsonb_typeof(requirements->'extract_external_agent_findings'), 'object') = 'object'
 					ELSE false END,
 					false)"#.into(),
 			},

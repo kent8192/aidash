@@ -338,10 +338,29 @@ impl HarnessManagement {
 		// behind an Authority Change before its Visibility Epoch begins (ADR 0121).
 		let action = match input.action {
 			crate::domain::RunControlAction::Resume => {
+				if let Some(pause_id) = input.manual_recompaction {
+					return Ok(execution::recompact(&f, identity, id, pause_id)
+						.await?
+						.into());
+				}
 				return Ok(execution::resume(&f, identity, id).await?.into());
 			}
-			crate::domain::RunControlAction::Pause => ManagementAction::Pause,
-			crate::domain::RunControlAction::Cancel => ManagementAction::Cancel,
+			crate::domain::RunControlAction::Pause => {
+				if input.manual_recompaction.is_some() {
+					return Err(Error::Invalid(
+						"manual_recompaction is only valid with action \"resume\"".into(),
+					));
+				}
+				ManagementAction::Pause
+			}
+			crate::domain::RunControlAction::Cancel => {
+				if input.manual_recompaction.is_some() {
+					return Err(Error::Invalid(
+						"manual_recompaction is only valid with action \"resume\"".into(),
+					));
+				}
+				ManagementAction::Cancel
+			}
 		};
 		management::control(f, actor, id, RunManagementInput { action }).await
 	}

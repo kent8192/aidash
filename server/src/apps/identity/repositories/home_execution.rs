@@ -109,6 +109,17 @@ impl HomeScope for Scope {
 			credential_id: id.credential_id,
 		}
 	}
+	fn is_human(&self) -> bool {
+		self.chain.is_none()
+			&& self.access.subjects.as_slice() == [self.access.identity.subject.as_str()]
+			&& self
+				.access
+				.snapshot
+				.bundle
+				.subjects
+				.get(&self.access.identity.subject)
+				.is_some_and(|s| s.kind == aidash_domain::policy::SubjectKind::User)
+	}
 	fn resource(&self, kind: &str, id: Uuid, attributes: Value) -> Resource {
 		self.access.resource(kind, id, attributes)
 	}

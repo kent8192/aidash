@@ -264,21 +264,13 @@ async fn try_delta_replay(
 }
 
 async fn full_reconstruct_committed(
-	tx: &mut dyn TransactionExecutor,
+	rows: Vec<JournalEvent>,
 	stream: &Stream,
 	target: &SubnodeTarget,
-	cache: Option<&JournalCache>,
+	cache: &JournalCache,
 ) -> Result<(State, Option<Uuid>)> {
-	if let Some(cache) = cache {
-		cache.record_full_rebuild();
-	}
+	cache.record_full_rebuild();
 	let target_seq = target.committed_sequence;
-	if target_seq == 0 {
-		return Ok((State::default(), None));
-	}
-	let max_seq = i64::try_from(target_seq)
-		.map_err(|_| Error::Internal("Journal sequence exhausted".into()))?;
-	let rows = stream.committed_range(tx, 1, max_seq).await?;
 	let decoded = stream.decode_with_management(rows)?;
 	let expected_len = usize::try_from(target_seq).unwrap_or(usize::MAX);
 	if decoded.len() != expected_len {
@@ -310,9 +302,7 @@ async fn full_reconstruct_committed(
 		.rev()
 		.find(|(event, _)| matches!(event.change, Change::TopologyApplied(_)))
 		.and_then(|(_, mgmt)| *mgmt);
-	if let Some(cache) = cache
-		&& let Some((tail_event, _)) = decoded.last()
-	{
+	if let Some((tail_event, _)) = decoded.last() {
 		let cached = CachedSubnodeJournal {
 			identity: target.identity.clone(),
 			history_generation: cache.history_generation(),
@@ -328,19 +318,12 @@ async fn full_reconstruct_committed(
 	Ok((state, management_subnode))
 }
 
-async fn apply_uncommitted_overlay(
-	tx: &mut dyn TransactionExecutor,
+fn apply_uncommitted_overlay(
 	stream: &Stream,
-	committed_sequence: u64,
-	has_active_xid: bool,
+	uncommitted: Vec<JournalEvent>,
 	mut state: State,
 	mut management_subnode: Option<Uuid>,
 ) -> Result<(State, Option<Uuid>)> {
-	let committed_max = i64::try_from(committed_sequence)
-		.map_err(|_| Error::Internal("Journal sequence exhausted".into()))?;
-	let uncommitted: Vec<JournalEvent> = stream
-		.uncommitted_rows(tx, committed_max, has_active_xid)
-		.await?;
 	if uncommitted.is_empty() {
 		return Ok((state, management_subnode));
 	}
@@ -356,16 +339,25 @@ async fn apply_uncommitted_overlay(
 	Ok((state, management_subnode))
 }
 
-async fn resolve_target(
+/// Validate all heads in one statement. Group cold misses by tenant so
+/// adding participants does not add full Journal queries.
+pub(super) async fn load_batch(
 	tx: &mut dyn TransactionExecutor,
-	target: &SubnodeTarget,
-	cache: Option<&JournalCache>,
-) -> Result<Option<Saved>> {
-	let stream = target.stream();
-	let (committed_state, committed_mgmt) = if target.committed_sequence == 0 {
-		(State::default(), None)
-	} else if let Some(cache) = cache {
-		if let Some(hit) = cache
+	subnodes: &[Uuid],
+	deployment: &str,
+	cache: &JournalCache,
+) -> Result<BTreeMap<Uuid, Option<Saved>>> {
+	let targets = fetch_targets(tx, deployment, subnodes).await?;
+	if subnodes.iter().any(|id| !targets.contains_key(id)) {
+		return Err(Error::NotFound("Subnode Journal".into()));
+	}
+	let mut result = BTreeMap::new();
+	let mut misses = BTreeMap::<String, BTreeSet<Uuid>>::new();
+	for (&id, target) in &targets {
+		let stream = target.stream();
+		let committed = if target.committed_sequence == 0 {
+			Some((State::default(), None))
+		} else if let Some(hit) = cache
 			.get_exact_journal(
 				&target.identity,
 				target.committed_sequence,
@@ -373,53 +365,47 @@ async fn resolve_target(
 			)
 			.await
 		{
-			(hit.state, hit.management_subnode)
+			Some((hit.state, hit.management_subnode))
 		} else if let Some(candidate) = cache
 			.get_delta_candidate(&target.identity, target.committed_sequence)
 			.await
 		{
-			match try_delta_replay(tx, &stream, target, candidate, cache).await? {
-				Some(replayed) => replayed,
-				None => full_reconstruct_committed(tx, &stream, target, Some(cache)).await?,
-			}
+			try_delta_replay(tx, &stream, target, candidate, cache).await?
 		} else {
-			full_reconstruct_committed(tx, &stream, target, Some(cache)).await?
-		}
-	} else {
-		full_reconstruct_committed(tx, &stream, target, None).await?
-	};
-
-	let (state, management_subnode) = apply_uncommitted_overlay(
-		tx,
-		&stream,
-		target.committed_sequence,
-		target.has_active_xid,
-		committed_state,
-		committed_mgmt,
-	)
-	.await?;
-	saved_from_state(stream, state, management_subnode)
-}
-
-/// Load a batch of Subnode Journals, resolving their latest committed target
-/// sequences from PostgreSQL in one batch before consulting the cache.
-pub(crate) async fn load_batch(
-	tx: &mut dyn TransactionExecutor,
-	subnodes: &[Uuid],
-	cache: Option<(&str, &JournalCache)>,
-) -> Result<BTreeMap<Uuid, Option<Saved>>> {
-	let deployment = cache.map_or("", |(deployment, _)| deployment);
-	let cache = cache.map(|(_, cache)| cache);
-	let targets = fetch_targets(tx, deployment, subnodes).await?;
-	let mut result = BTreeMap::new();
-	for subnode in subnodes {
-		if result.contains_key(subnode) {
+			None
+		};
+		let Some((state, physical)) = committed else {
+			misses.entry(stream.tenant).or_default().insert(id);
 			continue;
+		};
+		let max = i64::try_from(target.committed_sequence)
+			.map_err(|_| Error::Internal("Journal sequence exhausted".into()))?;
+		let suffix = stream
+			.uncommitted_rows(tx, max, target.has_active_xid)
+			.await?;
+		let (state, physical) = apply_uncommitted_overlay(&stream, suffix, state, physical)?;
+		result.insert(id, saved_from_state(stream, state, physical)?);
+	}
+	for (tenant, ids) in misses {
+		let mut rows = Stream::rows_for(tx, &tenant, &ids).await?;
+		for id in ids {
+			let target = &targets[&id];
+			let stream = target.stream();
+			let mut events = rows.remove(&id).unwrap_or_default();
+			// Only the prefix confirmed by fetch_targets may enter a shared cache.
+			let end =
+				events.partition_point(|row| row.sequence <= target.committed_sequence as i64);
+			let suffix = events.split_off(end);
+			if events.last().map(|row| row.dedup_key.as_str()) != target.head_dedup_key.as_deref() {
+				return Err(Error::Internal(
+					"Subnode Journal head changed during replay".into(),
+				));
+			}
+			let (state, physical) =
+				full_reconstruct_committed(events, &stream, target, cache).await?;
+			let (state, physical) = apply_uncommitted_overlay(&stream, suffix, state, physical)?;
+			result.insert(id, saved_from_state(stream, state, physical)?);
 		}
-		let target = targets
-			.get(subnode)
-			.ok_or_else(|| Error::NotFound("Subnode Journal".into()))?;
-		result.insert(*subnode, resolve_target(tx, target, cache).await?);
 	}
 	Ok(result)
 }
@@ -431,7 +417,7 @@ pub(crate) async fn read_cached(
 	deployment: &str,
 	cache: &JournalCache,
 ) -> Result<Option<Saved>> {
-	load_batch(tx, &[thread], Some((deployment, cache)))
+	load_batch(tx, &[thread], deployment, cache)
 		.await?
 		.remove(&thread)
 		.ok_or_else(|| Error::NotFound("Subnode Journal".into()))
@@ -440,6 +426,73 @@ pub(crate) async fn read_cached(
 pub(crate) async fn read(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<Option<Saved>> {
 	let stream = stream(tx, thread).await?;
 	let rows = stream.rows(tx).await?;
+	reconstruct(stream, rows)
+}
+
+/// Resolve the Card trace once for sibling Subnodes. Restore each distinct
+/// Journal once, including transaction-local appends, before projecting it.
+pub(super) async fn read_many(
+	tx: &mut dyn TransactionExecutor,
+	threads: BTreeSet<Uuid>,
+) -> Result<BTreeMap<Uuid, Saved>> {
+	if threads.is_empty() {
+		return Ok(BTreeMap::new());
+	}
+	let records = native::query(
+		&Query::select()
+			.columns(["id", "tenant", "node", "card_thread_id"].map(Alias::new))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").is_in(threads.iter().copied().map(Expr::value)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(&mut *tx)
+	.await?;
+	let mut traces = BTreeMap::new();
+	let mut streams = BTreeMap::new();
+	let mut tenants = BTreeMap::<String, BTreeSet<Uuid>>::new();
+	for row in records {
+		let subnode: Uuid = row.try_get("id")?;
+		let tenant: String = row.try_get("tenant")?;
+		let local = row
+			.try_get::<Option<Uuid>>("card_thread_id")?
+			.unwrap_or(subnode);
+		let card = match traces.entry(local) {
+			std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+			std::collections::btree_map::Entry::Vacant(entry) => *entry.insert(
+				nodes::arrival_in(tx, local)
+					.await?
+					.and_then(|route| route.trace_id)
+					.unwrap_or(local),
+			),
+		};
+		tenants.entry(tenant.clone()).or_default().insert(subnode);
+		streams.insert(
+			subnode,
+			Stream {
+				tenant,
+				node: row.try_get("node")?,
+				card,
+				subnode,
+			},
+		);
+	}
+	if streams.len() != threads.len() {
+		return Err(Error::NotFound("Subnode Thread".into()));
+	}
+	let mut teams = BTreeMap::new();
+	for (tenant, ids) in tenants {
+		let mut rows = Stream::rows_for(tx, &tenant, &ids).await?;
+		for id in ids {
+			let stream = streams.remove(&id).expect("grouped stream");
+			let team = reconstruct(stream, rows.remove(&id).unwrap_or_default())?
+				.ok_or_else(|| Error::NotFound("Subnode Journal".into()))?;
+			teams.insert(id, team);
+		}
+	}
+	Ok(teams)
+}
+
+fn reconstruct(stream: Stream, rows: Vec<JournalEvent>) -> Result<Option<Saved>> {
 	let physical = rows
 		.iter()
 		.rev()
@@ -513,12 +566,13 @@ fn saved_from_state(
 			);
 		}
 	}
-	let slots = topology::team::queued_slots(&applied.document);
+	let mut slots: BTreeMap<_, _> = topology::team::queued_slots(&applied.document)
+		.into_iter()
+		.map(|slot| (slot.queue.clone(), slot))
+		.collect();
 	for (name, q) in &state.queues {
 		let slot = slots
-			.iter()
-			.find(|s| &s.queue == name)
-			.cloned()
+			.remove(name)
 			.unwrap_or_else(|| topology::team::QueuedSlot {
 				queue: name.clone(),
 				members: Default::default(),
@@ -633,9 +687,21 @@ impl Saved {
 		}))
 	}
 
+	pub(super) async fn append_item_progress(
+		&mut self,
+		tx: &mut dyn TransactionExecutor,
+	) -> Result<()> {
+		if let Some(progress) = self.item_progress()? {
+			let key = format!("items:{}:{}", self.state.sequence, Uuid::new_v4());
+			self.change(tx, Change::ItemsAdvanced(Box::new(progress)), key)
+				.await?;
+		}
+		Ok(())
+	}
+
 	/// Commit the item transition and its access-filtered Replay projection on
 	/// the same transaction and sequence as the participating Task changes.
-	pub(super) async fn persist_in(
+	pub(crate) async fn persist_in(
 		&mut self,
 		tx: &mut dyn TransactionExecutor,
 		card: Uuid,
@@ -645,11 +711,7 @@ impl Saved {
 				"Missing or mismatched Subnode stream".into(),
 			));
 		}
-		if let Some(progress) = self.item_progress()? {
-			let key = format!("items:{}:{}", self.state.sequence, Uuid::new_v4());
-			self.change(tx, Change::ItemsAdvanced(Box::new(progress)), key)
-				.await?;
-		}
+		self.append_item_progress(tx).await?;
 		let summaries = self
 			.runtime
 			.queues
@@ -835,32 +897,20 @@ pub(crate) async fn record_spend(
 		use crate::apps::execution::models::RunInput;
 		let id = state.runtime.conductor.ok_or(Error::Forbidden)?;
 		let conductor = RunInput::locked_run(tx, id).await?;
-		let source = if conductor.is_local(store.deployment.as_str()) {
-			conductor.thread_id
-		} else {
-			native::query_scalar(
-				&Query::select()
-					.column("id")
-					.from("threads")
-					.and_where(Expr::col("incoming_admission").eq(Expr::value(id)))
-					.and_where(Expr::col("deleted_at").is_null())
-					.to_string(PostgresQueryBuilder),
-			)
-			.scalar_one(&mut *tx)
-			.await?
-		};
 		let key = format!("team-notice:send-hold:{thread}:{}:{index}", event.sequence);
 		let cause = state.cause_at(event.sequence);
 		let content = notice.messages.join("\n\n");
 		if crate::apps::execution::services::input_ledger::closing(&conductor) {
 			// A late provider report still contributes spend. The notice remains
 			// on the Thread if the original Conductor Run has already ended.
+			let source =
+				work_queues::notice_thread(tx, store.deployment.as_str(), &conductor).await?;
 			crate::apps::workspaces::models::Message::append_caused(
 				&mut *tx, source, "system", &content, &key, None, cause,
 			)
 			.await?;
 		} else {
-			work_queues::deliver_notice_in(store, tx, source, id, &content, key, cause).await?;
+			work_queues::deliver_notice_in(store, tx, id, &content, key, cause).await?;
 		}
 	}
 	Ok(())

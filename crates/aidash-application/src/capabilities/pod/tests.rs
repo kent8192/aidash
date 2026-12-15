@@ -1168,3 +1168,78 @@ async fn a_row_withdrawn_before_the_send_is_never_sent() {
 	submit(&repository, &pending, &context).await.unwrap();
 	assert!(runtime.requests.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn pre_dispatch_storage_hold_defers_once_and_resumes_without_replay() {
+	let mut prepared = operation(SHELL, "prepared");
+	prepared.state = "prepared".into();
+	let (repository, runtime) = repository(prepared);
+	*repository.context_error.lock().unwrap() =
+		Some(Error::TaskPodCapacityPending(crate::CapacityPending {
+			reason: "node storage pressure".into(),
+			waited_seconds: 65,
+		}));
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	{
+		let waiting = repository.operation.lock().unwrap();
+		assert_eq!(waiting.state, "prepared");
+		assert_eq!(waiting.result["waiting_reason"], "node storage pressure");
+		assert!(runtime.requests.lock().unwrap().is_empty());
+	}
+
+	runtime.reply(Ok(reply("running")));
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	{
+		let active = repository.operation.lock().unwrap();
+		assert_eq!(active.state, "running");
+		assert!(active.result.get("waiting_reason").is_none());
+		assert_eq!(runtime.requests.lock().unwrap().len(), 1);
+	}
+}
+
+#[tokio::test]
+async fn submitted_pre_dispatch_refusal_defers_and_clears_reason_on_dispatch() {
+	let mut submitted = operation(SHELL, "submitted");
+	submitted.result = json!({
+		"dispatch_pending": true,
+		"pod_admission_pending": true,
+		"runner_acknowledged": true,
+	});
+	let (repository, runtime) = repository(submitted);
+	*repository.context_error.lock().unwrap() =
+		Some(Error::TaskPodCapacityPending(crate::CapacityPending {
+			reason: "task layer ceiling reached".into(),
+			waited_seconds: 90,
+		}));
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	{
+		let waiting = repository.operation.lock().unwrap();
+		assert_eq!(waiting.state, "submitted");
+		assert_eq!(waiting.result["dispatch_pending"], true);
+		assert_eq!(waiting.result["pod_admission_pending"], true);
+		assert_eq!(
+			waiting.result["waiting_reason"],
+			"task layer ceiling reached"
+		);
+		assert!(runtime.requests.lock().unwrap().is_empty());
+	}
+
+	runtime.reply(Ok(reply("running")));
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	let active = repository.operation.lock().unwrap();
+	assert_eq!(active.state, "running");
+	assert!(active.result.get("waiting_reason").is_none());
+	assert_eq!(runtime.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn running_receipt_harvest_and_stop_continue_without_deferral() {
+	let running = operation(SHELL, "running");
+	let (repository, runtime) = repository(running);
+	let mut finished = reply("completed");
+	finished.exit_code = Some(0);
+	runtime.reply(Ok(finished));
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	let saved = repository.operation.lock().unwrap().clone();
+	assert_eq!(saved.state, "completed");
+}

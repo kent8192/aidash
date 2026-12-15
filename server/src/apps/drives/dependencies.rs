@@ -1,7 +1,7 @@
 //! Run-scoped observations of managed Drive inputs.
 use super::repository::{self as db, Drive, Entry, Grant};
 use crate::{Error, Result, authorization::access::Access};
-use aidash_domain::{Run, drive::FileLocation, nodes::NodeName};
+use aidash_domain::{Run, nodes::NodeName};
 use reinhardt::db::{backends::TransactionExecutor, orm::execution::convert_values};
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, OnConflict, PostgresQueryBuilder, Query, QueryStatementBuilder, Value,
@@ -245,10 +245,10 @@ pub(super) async fn prefix(
 	run: &Run,
 	drive: &Drive,
 	grant: &Grant,
-	location: &FileLocation,
+	path: &str,
 	version: i64,
 ) -> Result<serde_json::Value> {
-	let path = location.path.trim_matches('/');
+	let path = path.trim_matches('/');
 	if !path.is_empty() {
 		aidash_domain::registry::rules::validate_path(path)?;
 	}

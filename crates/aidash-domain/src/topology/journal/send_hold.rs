@@ -132,6 +132,13 @@ impl State {
 		event: &Event,
 	) -> Result<(Vec<Notice>, Vec<SendHold>), Refusal> {
 		self.authorize_sender(event)?;
+		if matches!(
+			event.change,
+			Change::WorkMigrated { .. } | Change::MemberRestarted { .. } | Change::NodeMigration(_)
+		) && event.sender_task.is_some()
+		{
+			return Err(Refusal::StaleHolder);
+		}
 		if matches!(event.change, Change::SendHoldLifted { .. }) && event.sender_task.is_some() {
 			return Err(Refusal::PersonRequired);
 		}

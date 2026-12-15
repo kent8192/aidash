@@ -343,6 +343,13 @@ pub async fn recover(
 				)
 				.await?;
 		}
+	} else if let ExecutionFailure::SummaryExhausted(block) = failure {
+		let reason = aidash_domain::context::recovery::Failure::SummaryAllowanceExhausted;
+		current.recovery.context_reason = Some(reason);
+		current.recovery.summary_exhaustion = Some(block.details);
+		current.recovery.manual_summary = None;
+		current.recovery.summary_retry_through = block.retry_through;
+		store.pause_context(&current, token, reason).await?;
 	} else if let ExecutionFailure::Context(reason) = failure {
 		// Final for this step and never a transport retry. Local and remote-hosted
 		// Runs share this path: the store records the typed reason, pauses, and

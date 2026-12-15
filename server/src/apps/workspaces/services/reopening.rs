@@ -263,6 +263,8 @@ async fn judge(f: &Federation, tenant: &str, thread: Uuid, id: Uuid) -> Result<(
 			cache_scope: None,
 			cache_breakpoints: false,
 			disable_provider_transforms: false,
+			tool_choice_none: false,
+			in_history_exposure: false,
 			estimate: Default::default(),
 		};
 		request.fit_output(

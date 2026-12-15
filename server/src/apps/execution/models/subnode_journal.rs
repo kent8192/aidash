@@ -81,7 +81,7 @@ use reinhardt::db::{
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn framework(error: impl Into<reinhardt::core::exception::Error>) -> Error {
 	Error::from(error.into())
@@ -118,7 +118,7 @@ pub(crate) fn committed_only_predicate(alias: Option<&str>) -> SimpleExpr {
 impl Stream {
 	pub(crate) async fn rows(&self, tx: &mut dyn TransactionExecutor) -> Result<Vec<JournalEvent>> {
 		let mut committed = self.committed(tx).await?;
-		let pending = batch::pending(tx, self).await?;
+		let pending = batch::pending(tx, &self.tenant, &BTreeSet::from([self.subnode])).await?;
 		if let Some(first) = pending.first()
 			&& first.sequence != committed.last().map_or(1, |r| r.sequence + 1)
 		{
@@ -213,7 +213,7 @@ impl Stream {
 		} else {
 			Vec::new()
 		};
-		let pending = batch::pending(tx, self).await?;
+		let pending = batch::pending(tx, &self.tenant, &BTreeSet::from([self.subnode])).await?;
 		if let Some(first) = pending.first() {
 			let expected = rows
 				.last()
@@ -224,6 +224,34 @@ impl Stream {
 			rows.extend(pending);
 		}
 		Ok(rows)
+	}
+
+	/// Fetch one tenant's streams in sequence order. The pending suffix belongs
+	/// only to this transaction, up to its current savepoint cursor.
+	pub(crate) async fn rows_for(
+		tx: &mut dyn TransactionExecutor,
+		tenant: &str,
+		subnodes: &BTreeSet<Uuid>,
+	) -> Result<BTreeMap<Uuid, Vec<JournalEvent>>> {
+		let mut by_stream = BTreeMap::<Uuid, Vec<JournalEvent>>::new();
+		for row in JournalEvent::objects()
+			.filter(JournalEvent::field_tenant().eq(tenant.to_owned()))
+			.filter(JournalEvent::field_subnode().is_in(subnodes.iter().copied()))
+			.order_by(&["subnode", "sequence"])
+			.all_with_executor(tx)
+			.await
+			.map_err(framework)?
+		{
+			by_stream.entry(row.subnode).or_default().push(row);
+		}
+		for row in batch::pending(tx, tenant, subnodes).await? {
+			let rows = by_stream.entry(row.subnode).or_default();
+			if row.sequence != rows.last().map_or(1, |r| r.sequence + 1) {
+				return Err(batch::conflict());
+			}
+			rows.push(row);
+		}
+		Ok(by_stream)
 	}
 	pub(crate) fn decode(&self, rows: Vec<JournalEvent>) -> Result<Vec<Event>> {
 		self.decode_with_management(rows)
@@ -238,6 +266,8 @@ impl Stream {
 				let event: Event = serde_json::from_value(row.event.0)?;
 				if i64::try_from(event.sequence).ok() != Some(row.sequence)
 					|| row.dedup_key != event.dedup_key
+					|| row.tenant != self.tenant
+					|| row.subnode != self.subnode
 					|| row.card != self.card
 					|| self.node != row.node
 					|| event.trace_id != row.card
@@ -278,9 +308,9 @@ impl Stream {
 					.ok_or_else(|| Error::Internal("Missing Journal receipt".into()));
 			}
 		};
-		let mut after = before.clone();
-		after
-			.apply(&event)
+		let after = before
+			.clone()
+			.appended(&event)
 			.map_err(|reason| Error::Internal(format!("Invalid decided event: {reason:?}")))?;
 		let row = JournalEvent {
 			subnode: self.subnode,
@@ -368,7 +398,16 @@ impl Stream {
 			for id in keys {
 				let previous = old.and_then(|rows| rows.get(id));
 				let current = new.and_then(|rows| rows.get(id));
-				if previous == current {
+				// Keep a settled item out of dispatch while indexing only the
+				// explicit delivery checks that still need a recovery pass.
+				let follow_up = |state: &State| {
+					state
+						.queues
+						.get(name)
+						.and_then(|q| q.executions.get(id))
+						.is_some_and(|exec| exec.needs_follow_up(name))
+				};
+				if previous == current && follow_up(before) == follow_up(after) {
 					continue;
 				}
 				if previous.is_some() {
@@ -376,10 +415,14 @@ impl Stream {
 				}
 				if let Some(item) = current {
 					let record = serde_json::to_value(item)?;
-					let status = record["status"]
-						.as_str()
-						.ok_or_else(|| Error::Internal("Invalid queue item status".into()))?
-						.to_owned();
+					let status = if follow_up(after) {
+						"delivery_check".to_owned()
+					} else {
+						record["status"]
+							.as_str()
+							.ok_or_else(|| Error::Internal("Invalid queue item status".into()))?
+							.to_owned()
+					};
 					JournalItem::objects()
 						.insert_with_executor(
 							tx,

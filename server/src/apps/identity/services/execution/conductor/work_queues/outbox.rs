@@ -1,0 +1,2985 @@
+//! Persistent, ledger-verified outbox and recovery for Work Queue deliveries (#1588).
+//!
+//! Item settlement (`settle_in_tx_inner`) records Goal judgment and Fold once and
+//! marks `ItemPhase::Completed` without re-judging or re-folding. External
+//! downstream delivery to a receiving Participant (for example a Collector) is
+//! verified against the target Run's `run_inputs` ledger and held in journaled
+//! `ItemExecution` metadata (`deliveries`, `pending_notices`, `files`, `history`)
+//! whenever the recipient cannot immediately receive.
+use super::super::{Access, Error, Result, Saved, teams};
+use super::{
+	ItemExecution, ItemPhase, PendingItemNotice, deliveries, files, notify_run_caused,
+	queued_member_ids,
+};
+use crate::{
+	apps::{
+		execution::models::{RunInput, subnode_journal::batch},
+		execution::services::input_ledger,
+		workspaces::{
+			models::{ChannelAttachment, Message},
+			repositories::goals,
+		},
+	},
+	database::native,
+	store::Store,
+};
+use aidash_application::tenancy::TenancyScope;
+use aidash_domain::{
+	Run, RunControl,
+	run_input::TEAM_NOTICE_PREFIX,
+	topology::{
+		Participant,
+		team::Notice,
+		work_queue::{
+			ManifestEntry,
+			delivery::{Delivery, Destination},
+		},
+	},
+};
+use reinhardt::core::exception::Error as FrameworkError;
+use reinhardt::db::backends::TransactionExecutor;
+use reinhardt::db::orm::Model;
+use reinhardt::query::{
+	Alias, Condition, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+};
+use serde_json::{Value, json};
+use std::{
+	collections::{BTreeMap, BTreeSet, HashSet},
+	sync::{Mutex, OnceLock},
+};
+use uuid::Uuid;
+
+const BLOCKER_ENDED: &str = "recipient_run_ended";
+const BLOCKER_MISSING: &str = "recipient_missing";
+const BLOCKER_DENIED: &str = "recipient_permission_denied";
+const BLOCKER_NOT_IN_TOPOLOGY: &str = "recipient_not_in_topology";
+const BLOCKER_CLOSING: &str = "recipient_run_closing";
+const BLOCKER_AWAITING_RUN: &str = "recipient_awaiting_run";
+const BLOCKER_LEASED: &str = "recipient_run_leased";
+const BLOCKER_GRANT_PENDING: &str = "recipient_grant_pending";
+const BLOCKER_LEDGER_REJECTED: &str = "recipient_ledger_rejected";
+
+/// Last subnode journal sequence audited per Card thread for legacy recovery.
+/// Keeps startup recovery bounded without polling every completed Card every tick.
+fn legacy_recovery_cache() -> &'static Mutex<BTreeMap<Uuid, i64>> {
+	static CACHE: OnceLock<Mutex<BTreeMap<Uuid, i64>>> = OnceLock::new();
+	CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+pub(super) fn mark_legacy_checked(card: Uuid, sequence: i64) {
+	if let Ok(mut guard) = legacy_recovery_cache().lock() {
+		guard.insert(card, sequence);
+	}
+}
+
+/// Returns `true` when an item still holds undelivered notices, attachments,
+/// or awaiting/unverified external deliveries.
+pub(super) fn item_has_pending_delivery(exec: &ItemExecution) -> bool {
+	!exec.pending_notices.is_empty()
+		|| !exec.files.is_empty()
+		|| exec
+			.deliveries
+			.values()
+			.any(|d| !d.delivered() || d.waiting_for_evidence)
+}
+
+/// Retains any recipient seat referenced by held outbox notices, buffered
+/// attachments, or `Destination::Waiting` deliveries so Topology revisions do
+/// not drop a seat with outstanding items.
+pub(super) fn collect_pending_recipients(exec: &ItemExecution, referenced: &mut BTreeSet<String>) {
+	for notice in &exec.pending_notices {
+		if let Some(recipient) = &notice.recipient {
+			referenced.insert(recipient.clone());
+		}
+	}
+	referenced.extend(exec.files.keys().cloned());
+	for d in exec.deliveries.values() {
+		if !d.delivered() || d.waiting_for_evidence {
+			referenced.insert(d.recipient.clone());
+		}
+	}
+}
+
+/// Clears held outbox metadata when a Card or queue stops cleanly.
+pub(super) fn clear_on_stop(exec: &mut ItemExecution) {
+	exec.pending_notices.clear();
+	exec.files.clear();
+	exec.delivered_files.clear();
+	// Keep the history of actual deliveries and decisions. A stopped
+	// queue must never attempt to send an outstanding result again.
+	exec.deliveries.retain(|_, d| {
+		d.waiting_for_evidence = false;
+		d.delivered()
+	});
+}
+
+/// Surfaces a non-sensitive delivery wait/blocker summary in Graph View without
+/// exposing private `delivery_ref` IDs, operation keys, or notice payloads.
+pub(super) fn annotate_summary(exec: &ItemExecution, entry: &mut ManifestEntry) {
+	if entry.wait_reason.is_some() {
+		return;
+	}
+	let has_waiting = !exec.pending_notices.is_empty()
+		|| !exec.files.is_empty()
+		|| exec.deliveries.values().any(|d| !d.delivered());
+	if !has_waiting {
+		return;
+	}
+	let blocked = exec
+		.history
+		.iter()
+		.rev()
+		.find(|e| e.operation == "delivery_blocked")
+		.and_then(|e| e.reason.as_deref());
+	entry.wait_reason = Some(
+		match blocked {
+			Some(BLOCKER_ENDED) => "Recipient Run ended",
+			Some(BLOCKER_MISSING) => "Recipient seat is absent",
+			Some(BLOCKER_DENIED) => "Recipient lacks read permission",
+			Some(BLOCKER_NOT_IN_TOPOLOGY) => "Recipient is absent from item Topology",
+			Some(BLOCKER_CLOSING) => "Waiting for recipient Run to finish",
+			Some(BLOCKER_AWAITING_RUN) | Some(BLOCKER_GRANT_PENDING) => "Waiting for recipient Run",
+			Some(BLOCKER_LEASED) => "Waiting for recipient input ledger",
+			Some(BLOCKER_LEDGER_REJECTED) => "Delivery held pending recipient recovery",
+			_ => "Waiting to deliver result to recipient",
+		}
+		.into(),
+	);
+}
+
+#[derive(Default)]
+struct LedgerIndex {
+	by_task_message: BTreeSet<(Uuid, Uuid)>,
+	by_item_key: BTreeMap<String, BTreeSet<Uuid>>,
+}
+
+impl LedgerIndex {
+	async fn load(
+		tx: &mut dyn TransactionExecutor,
+		queue: &str,
+		items: &[&str],
+		extra_messages: &[Uuid],
+	) -> Result<Self> {
+		if items.is_empty() && extra_messages.is_empty() {
+			return Ok(Self::default());
+		}
+		let mut key_cond = Condition::any();
+		let requested: BTreeSet<&str> = items.iter().copied().collect();
+		for &item in &requested {
+			let prefix = format!("{TEAM_NOTICE_PREFIX}queue:{queue}:{item}:")
+				.replace('\\', "\\\\")
+				.replace('_', "\\_")
+				.replace('%', "\\%");
+			key_cond = key_cond
+				.add(Expr::col(("run_inputs", "idempotency_key")).like(format!("{prefix}%")));
+		}
+		if !extra_messages.is_empty() {
+			key_cond = key_cond.add(
+				Expr::col(("run_inputs", "message_id"))
+					.is_in(extra_messages.iter().copied().map(Expr::value)),
+			);
+		}
+		let sql = Query::select()
+			.column(("task_executions", "task_id"))
+			.column(("run_inputs", "message_id"))
+			.column(("run_inputs", "idempotency_key"))
+			.from(Alias::new("run_inputs"))
+			.inner_join(
+				Alias::new("task_executions"),
+				Expr::col(("task_executions", "id")).equals(("run_inputs", "run_id")),
+			)
+			.cond_where(key_cond)
+			.to_string(PostgresQueryBuilder);
+		let rows = native::query(&sql).fetch_all(&mut *tx).await?;
+		let mut index = Self::default();
+		let queue_prefix = format!("{TEAM_NOTICE_PREFIX}queue:{queue}:");
+		for row in rows {
+			let task_id: Uuid = row.try_get("task_id")?;
+
+			let message_id: Option<Uuid> = row.try_get("message_id")?;
+			let key: Option<String> = row.try_get("idempotency_key")?;
+			if let Some(message) = message_id {
+				index.by_task_message.insert((task_id, message));
+			}
+			// Only the old queue:<queue>:<item>:<notice index> keys
+			// count as legacy proof. A prefix match can select another item.
+			if message_id.is_some()
+				&& let Some(rest) = key.as_deref().and_then(|k| k.strip_prefix(&queue_prefix))
+				&& let Some((item, index_text)) = rest.rsplit_once(':')
+				&& requested.contains(item)
+				&& index_text
+					.parse::<usize>()
+					.is_ok_and(|n| n.to_string() == index_text)
+			{
+				index
+					.by_item_key
+					.entry(item.to_owned())
+					.or_default()
+					.insert(task_id);
+			}
+		}
+		Ok(index)
+	}
+
+	fn has_member(&self, task: Uuid, message: Uuid) -> bool {
+		self.by_task_message.contains(&(task, message))
+	}
+
+	fn has_legacy_item_task(&self, item: &str, task: Option<Uuid>) -> bool {
+		let Some(rows) = self.by_item_key.get(item) else {
+			return false;
+		};
+		match task {
+			Some(expected) => rows.contains(&expected),
+			None => false,
+		}
+	}
+}
+
+/// Checks directly in `run_inputs` whether a `Destination::Member` delivery
+/// reached the target Task's ledger.
+pub(super) async fn ledger_has_member_delivery(
+	tx: &mut dyn TransactionExecutor,
+	task: Uuid,
+	message: Uuid,
+) -> Result<bool> {
+	let exists: Option<i32> = native::query_scalar(
+		&Query::select()
+			.expr(Expr::val(1))
+			.from(Alias::new("run_inputs"))
+			.inner_join(
+				Alias::new("task_executions"),
+				Expr::col(("task_executions", "id")).equals(("run_inputs", "run_id")),
+			)
+			.and_where(Expr::col(("task_executions", "task_id")).eq(Expr::value(task)))
+			.and_where(Expr::col(("run_inputs", "message_id")).eq(Expr::value(message)))
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut *tx)
+	.await?;
+	Ok(exists.is_some())
+}
+
+pub(super) struct VerifiedItemDeliveries {
+	pub deliveries: Vec<Delivery>,
+	pub outstanding: Vec<Value>,
+	pub all_verified: bool,
+}
+
+fn legacy_deliver_recipients(exec: &ItemExecution) -> BTreeSet<String> {
+	exec.history
+		.iter()
+		.filter(|e| e.operation == "deliver")
+		.filter_map(|e| e.to.clone())
+		.collect()
+}
+
+/// Verifies every declared/recorded delivery of `item` independently against
+/// `run_inputs` so topology events alone can never credit a delivery.
+pub(super) async fn verified_item_deliveries(
+	tx: &mut dyn TransactionExecutor,
+	state: &Saved,
+	queue: &str,
+	item: &str,
+	exec: &ItemExecution,
+) -> Result<VerifiedItemDeliveries> {
+	let mut messages = Vec::new();
+	for d in exec.deliveries.values() {
+		if let Destination::Member { message, .. } = d.destination {
+			messages.push(message);
+		}
+	}
+	let keys = [item];
+	let legacy = if exec.deliveries.is_empty() {
+		&keys[..]
+	} else {
+		&[]
+	};
+	let ledger = LedgerIndex::load(tx, queue, legacy, &messages).await?;
+	verify_item_against_ledger(state, queue, item, exec, &ledger)
+}
+
+fn verify_item_against_ledger(
+	state: &Saved,
+	queue: &str,
+	item: &str,
+	exec: &ItemExecution,
+	ledger: &LedgerIndex,
+) -> Result<VerifiedItemDeliveries> {
+	let mut deliveries = Vec::with_capacity(exec.deliveries.len());
+	let mut outstanding = Vec::new();
+	let mut all_verified = true;
+
+	let blocker_for = |recipient: &str| {
+		exec.history
+			.iter()
+			.rev()
+			.find(|e| e.operation == "delivery_blocked" && e.to.as_deref() == Some(recipient))
+			.and_then(|e| e.reason.clone())
+	};
+
+	for d in exec.deliveries.values() {
+		match &d.destination {
+			Destination::Waiting => {
+				all_verified = false;
+				let mut held = d.clone();
+				held.destination = Destination::Waiting;
+				deliveries.push(held);
+				outstanding.push(json!({
+					"recipient": d.recipient,
+					"reason": blocker_for(&d.recipient).unwrap_or_else(|| "pending_delivery".into()),
+				}));
+			}
+			Destination::Member { task, message } => {
+				if ledger.has_member(*task, *message) {
+					deliveries.push(d.clone());
+				} else {
+					all_verified = false;
+					let mut unverified = d.clone();
+					unverified.destination = Destination::Waiting;
+					deliveries.push(unverified);
+					outstanding.push(json!({
+						"recipient": d.recipient,
+						"reason": blocker_for(&d.recipient).unwrap_or_else(|| "missing_ledger_delivery".into()),
+					}));
+				}
+			}
+			Destination::Node { delivered, .. } => {
+				if *delivered {
+					deliveries.push(d.clone());
+				} else {
+					all_verified = false;
+					let mut unverified = d.clone();
+					unverified.destination = Destination::Waiting;
+					deliveries.push(unverified);
+					outstanding.push(json!({
+						"recipient": d.recipient,
+						"reason": blocker_for(&d.recipient).unwrap_or_else(|| "pending_node_delivery".into()),
+					}));
+				}
+			}
+			Destination::Queue { queue: target, .. } => {
+				if state.runtime.queues.contains_key(target) {
+					deliveries.push(d.clone());
+				} else {
+					all_verified = false;
+					let mut unverified = d.clone();
+					unverified.destination = Destination::Waiting;
+					deliveries.push(unverified);
+					outstanding.push(json!({
+						"recipient": d.recipient,
+						"reason": "missing_target_queue",
+					}));
+				}
+			}
+		}
+	}
+
+	// Cover completed items holding notices/attachments or legacy `"deliver"` events
+	// that were never materialized into `exec.deliveries`.
+	let known: BTreeSet<_> = exec
+		.deliveries
+		.values()
+		.map(|d| d.recipient.as_str())
+		.collect();
+	let mut legacy_or_held = BTreeSet::new();
+	for notice in &exec.pending_notices {
+		if let Some(r) = &notice.recipient
+			&& !known.contains(r.as_str())
+		{
+			legacy_or_held.insert(r.clone());
+		}
+	}
+	for r in exec.files.keys() {
+		if !known.contains(r.as_str()) {
+			legacy_or_held.insert(r.clone());
+		}
+	}
+	if exec.phase == ItemPhase::Completed && exec.deliveries.is_empty() {
+		for r in legacy_deliver_recipients(exec) {
+			if !known.contains(r.as_str()) {
+				legacy_or_held.insert(r);
+			}
+		}
+	}
+	for recipient in legacy_or_held {
+		let member_task = seat_member(&state.runtime, &recipient).map(|m| m.task);
+		let pending_held = exec
+			.pending_notices
+			.iter()
+			.any(|n| n.recipient.as_deref() == Some(recipient.as_str()))
+			|| exec.files.contains_key(&recipient);
+		if !pending_held && ledger.has_legacy_item_task(item, member_task) {
+			continue;
+		}
+		all_verified = false;
+		deliveries.push(Delivery::new(
+			recipient.clone(),
+			deliveries::legacy_requests(exec, &recipient),
+		));
+		outstanding.push(json!({
+			"recipient": recipient,
+			"reason": blocker_for(&recipient).unwrap_or_else(|| {
+				if pending_held {
+					"pending_delivery".into()
+				} else {
+					"missing_ledger_delivery".into()
+				}
+			}),
+		}));
+	}
+
+	// Untargeted Conductor pending notice still keeps item unverified.
+	if exec.pending_notices.iter().any(|n| n.recipient.is_none()) {
+		all_verified = false;
+		outstanding.push(json!({
+			"recipient": Value::Null,
+			"reason": "pending_conductor_notice",
+		}));
+	}
+
+	let _ = queue;
+	Ok(VerifiedItemDeliveries {
+		deliveries,
+		outstanding,
+		all_verified,
+	})
+}
+
+enum RecipientCheck {
+	Ready {
+		task_id: Uuid,
+		thread_id: Uuid,
+		run: Box<Run>,
+	},
+	Hold {
+		code: &'static str,
+		notify_conductor: bool,
+	},
+}
+
+fn seat_member<'a>(runtime: &'a teams::Runtime, who: &str) -> Option<&'a teams::Member> {
+	runtime
+		.members
+		.get(who)
+		.or_else(|| runtime.draining_members.get(who))
+}
+
+fn is_declared_seat(state: &Saved, queue_name: &str, item_id: &str, who: &str) -> bool {
+	let doc = state
+		.runtime
+		.queues
+		.get(queue_name)
+		.and_then(|q| q.executions.get(item_id))
+		.and_then(|exec| exec.document.as_ref())
+		.unwrap_or(&state.document);
+	doc.participants.iter().any(|p| p.id() == who)
+}
+
+async fn has_execution_grant(tx: &mut dyn TransactionExecutor, run_id: Uuid) -> Result<bool> {
+	let found: Option<i32> = native::query_scalar(
+		&Query::select()
+			.expr(Expr::val(1))
+			.from(Alias::new("authorization_execution"))
+			.and_where(Expr::col("run_id").eq(Expr::value(run_id)))
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut *tx)
+	.await?;
+	Ok(found.is_some())
+}
+
+async fn verify_recipient_permissions(
+	store: &Store,
+	tx: &mut dyn TransactionExecutor,
+	state: &Saved,
+	queue_name: &str,
+	item_id: &str,
+	who: &str,
+	run: &Run,
+) -> Result<Option<&'static str>> {
+	let Some(q) = state.runtime.queues.get(queue_name) else {
+		return Ok(Some(BLOCKER_DENIED));
+	};
+	let mut reader = match super::super::super::proof_for_run(store, &run.metadata()).await {
+		Ok(Some(access)) => access,
+		Ok(None) | Err(Error::Forbidden | Error::NotFound(_)) => {
+			if has_execution_grant(tx, run.id).await? {
+				return Ok(Some(BLOCKER_GRANT_PENDING));
+			}
+			return Ok(Some(BLOCKER_DENIED));
+		}
+		Err(err) => return Err(err),
+	};
+
+	let check = async {
+		let ctx =
+			deliveries::proof_context(&mut reader, q, &[item_id], Some(&state.runtime)).await?;
+		let prev = std::mem::replace(&mut reader.context, ctx);
+		let item_ok = deliveries::visible(&mut reader, q, item_id).await;
+		reader.context = prev;
+		if !item_ok? {
+			return Ok(Some(BLOCKER_DENIED));
+		}
+		let exchanges = q
+			.executions
+			.get(item_id)
+			.and_then(|e| e.files.get(who))
+			.map(Vec::as_slice)
+			.unwrap_or(&[]);
+		for exchange in exchanges {
+			let attached = ChannelAttachment::objects()
+				.filter(ChannelAttachment::field_thread_id().eq(exchange.thread))
+				.filter(ChannelAttachment::field_message_key().eq(Some(exchange.source)))
+				.all_with_executor(&mut *tx)
+				.await
+				.map_err(FrameworkError::from)?;
+			if attached.is_empty() {
+				return Ok(Some(BLOCKER_DENIED));
+			}
+			let msg = Message::objects()
+				.filter(Message::field_id().eq(exchange.source))
+				.all_with_executor(&mut **reader.tx)
+				.await
+				.map_err(FrameworkError::from)?
+				.pop();
+			let Some(msg) = msg else {
+				let on_tx = !Message::objects()
+					.filter(Message::field_id().eq(exchange.source))
+					.all_with_executor(&mut *tx)
+					.await
+					.map_err(FrameworkError::from)?
+					.is_empty();
+				return Ok(Some(if on_tx {
+					BLOCKER_GRANT_PENDING
+				} else {
+					BLOCKER_DENIED
+				}));
+			};
+			let contract: crate::apps::workspaces::serializers::entities::Message = msg.into();
+			let mut proof_threads =
+				teams::delivery_proof_threads(&mut reader, exchange.thread).await?;
+			if let Some(existing) = reader.context["subnode_read_threads"].as_array() {
+				for val in existing {
+					if let Some(id) = val.as_str().and_then(|s| Uuid::parse_str(s).ok()) {
+						proof_threads.push(id);
+					}
+				}
+			}
+			let saved_ctx = std::mem::replace(
+				&mut reader.context,
+				json!({
+					"thread_id": run.thread_id,
+					"task_id": run.task_id,
+					"subnode_read_threads": proof_threads,
+				}),
+			);
+			let src_thread = reader.thread(exchange.thread).await?;
+			let can_read = reader.decide(&src_thread, "thread.read").await?
+				&& reader.message_visible(&contract).await?;
+			reader.context = saved_ctx;
+			if !can_read {
+				return Ok(Some(BLOCKER_DENIED));
+			}
+		}
+		Ok(None)
+	}
+	.await;
+	reader.finish(check).await
+}
+
+async fn inspect_recipient(
+	store: &Store,
+	tx: &mut dyn TransactionExecutor,
+	state: &Saved,
+	queue_name: &str,
+	item_id: &str,
+	who: &str,
+) -> Result<RecipientCheck> {
+	if !is_declared_seat(state, queue_name, item_id, who) {
+		return Ok(RecipientCheck::Hold {
+			code: BLOCKER_NOT_IN_TOPOLOGY,
+			notify_conductor: true,
+		});
+	}
+	let Some(member) = seat_member(&state.runtime, who).cloned() else {
+		return Ok(RecipientCheck::Hold {
+			code: BLOCKER_MISSING,
+			notify_conductor: true,
+		});
+	};
+	let task = match goals::task(&mut *tx, member.task, false).await {
+		Ok(task) => task,
+		Err(Error::NotFound(_)) => {
+			return Ok(RecipientCheck::Hold {
+				code: BLOCKER_ENDED,
+				notify_conductor: true,
+			});
+		}
+		Err(err) => return Err(err),
+	};
+	if task.status.is_terminal() {
+		return Ok(RecipientCheck::Hold {
+			code: BLOCKER_ENDED,
+			notify_conductor: true,
+		});
+	}
+	let Some(run_id) = member.run else {
+		return Ok(RecipientCheck::Hold {
+			code: BLOCKER_AWAITING_RUN,
+			notify_conductor: false,
+		});
+	};
+	let run = match RunInput::locked_run(&mut *tx, run_id).await {
+		Ok(run) => run,
+		Err(Error::NotFound(_)) => {
+			return Ok(RecipientCheck::Hold {
+				code: BLOCKER_ENDED,
+				notify_conductor: true,
+			});
+		}
+		Err(err) => return Err(err),
+	};
+	if run.phase().is_terminal()
+		|| run.control == RunControl::Cancelled
+		|| run.state.failure_delivery()
+	{
+		return Ok(RecipientCheck::Hold {
+			code: BLOCKER_ENDED,
+			notify_conductor: true,
+		});
+	}
+	if input_ledger::closing(&run) {
+		return Ok(RecipientCheck::Hold {
+			code: BLOCKER_CLOSING,
+			notify_conductor: true,
+		});
+	}
+	if !run.ledger_worker_ready && run.lease_owner.is_some() {
+		return Ok(RecipientCheck::Hold {
+			code: BLOCKER_LEASED,
+			notify_conductor: false,
+		});
+	}
+	if let Some(denied_or_pending) =
+		verify_recipient_permissions(store, tx, state, queue_name, item_id, who, &run).await?
+	{
+		return Ok(RecipientCheck::Hold {
+			code: denied_or_pending,
+			notify_conductor: denied_or_pending == BLOCKER_DENIED,
+		});
+	}
+	Ok(RecipientCheck::Ready {
+		task_id: member.task,
+		thread_id: task.thread_id,
+		run: Box::new(run),
+	})
+}
+
+fn push_unique_event(
+	exec: &mut ItemExecution,
+	operation: &str,
+	to: Option<&str>,
+	error: Option<&str>,
+) -> bool {
+	let already = exec.history.iter().rev().any(|e| {
+		e.operation == operation
+			&& e.to.as_deref() == to
+			&& (error.is_none() || e.reason.as_deref() == error)
+	});
+	if already {
+		return false;
+	}
+	exec.push_event(
+		operation,
+		None,
+		to.map(str::to_owned),
+		None,
+		None,
+		None,
+		error.map(str::to_owned),
+	);
+	true
+}
+
+fn hold_pending_notice(
+	state: &mut Saved,
+	queue_name: &str,
+	item_id: &str,
+	recipient: Option<&str>,
+	messages: &[String],
+	blocker: &'static str,
+) -> bool {
+	let Some(exec) = state
+		.runtime
+		.queues
+		.get_mut(queue_name)
+		.and_then(|q| q.executions.get_mut(item_id))
+	else {
+		return false;
+	};
+	let mut changed = false;
+	if !exec
+		.pending_notices
+		.iter()
+		.any(|p| p.recipient.as_deref() == recipient && p.messages == messages)
+	{
+		exec.pending_notices.push(PendingItemNotice {
+			recipient: recipient.map(str::to_owned),
+			messages: messages.to_vec(),
+		});
+		changed = true;
+	}
+	for d in exec.deliveries.values_mut() {
+		if recipient.is_some_and(|who| d.recipient == who)
+			&& !d.delivered()
+			&& !d.waiting_for_evidence
+		{
+			d.waiting_for_evidence = true;
+			changed = true;
+		}
+	}
+	if recipient.is_some() {
+		changed |= push_unique_event(exec, "delivery_blocked", recipient, Some(blocker));
+	}
+	changed
+}
+
+fn remove_pending_notice(exec: &mut ItemExecution, recipient: Option<&str>, messages: &[String]) {
+	let before = exec.pending_notices.len();
+	exec.pending_notices
+		.retain(|p| !(p.recipient.as_deref() == recipient && p.messages == messages));
+	if exec.pending_notices.len() == before
+		&& let Some(who) = recipient
+	{
+		exec.pending_notices
+			.retain(|p| p.recipient.as_deref() != Some(who));
+	}
+}
+
+fn bind_item_deliveries(
+	runtime: &mut teams::Runtime,
+	queue_name: &str,
+	item_id: &str,
+	who: &str,
+	task: Uuid,
+	message: Uuid,
+) {
+	let _ = runtime.work.take_released_results(who);
+	if let Some(exec) = runtime
+		.queues
+		.get_mut(queue_name)
+		.and_then(|q| q.executions.get_mut(item_id))
+	{
+		for d in exec.deliveries.values_mut() {
+			if d.recipient == who && !d.delivered() {
+				d.destination = Destination::Member { task, message };
+				d.waiting_for_evidence = false;
+			}
+		}
+	}
+}
+
+/// Computes a global-key-conflict-safe notice idempotency key.
+/// `messages.idempotency_key` has a global uniqueness constraint across threads,
+/// so switching to a replacement member's thread or retrying content that
+/// differs from an earlier partial/legacy write uses a deterministic suffix.
+async fn resolve_notice_key(
+	tx: &mut dyn TransactionExecutor,
+	base_key: &str,
+	thread_id: Uuid,
+	content: &str,
+	task_id: Uuid,
+	run_id: Uuid,
+) -> Result<String> {
+	let existing = Message::objects()
+		.filter(Message::field_idempotency_key().eq(Some(base_key.to_owned())))
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(FrameworkError::from)?
+		.pop();
+	let Some(prev) = existing else {
+		return Ok(base_key.to_owned());
+	};
+	if prev.thread_id() == thread_id
+		&& prev.sender == "system"
+		&& prev.content == content
+		&& prev.run_id.is_none()
+	{
+		return Ok(base_key.to_owned());
+	}
+	let digest = Uuid::new_v5(&thread_id, content.as_bytes());
+	Ok(format!("{base_key}:task:{task_id}:run:{run_id}:{digest}"))
+}
+
+async fn notify_conductor_blocker(
+	store: &Store,
+	tx: &mut native::Transaction,
+	state: &Saved,
+	queue_name: &str,
+	item_id: Option<&str>,
+	recipient: Option<&str>,
+	code: &str,
+) -> Result<()> {
+	let Some(conductor) = state.runtime.conductor else {
+		return Ok(());
+	};
+	let scope = match item_id {
+		Some(item) => format!("{queue_name}:{item}"),
+		None => format!("{queue_name}:wave"),
+	};
+	let who = recipient.unwrap_or("conductor");
+	let key = format!(
+		"{TEAM_NOTICE_PREFIX}delivery-blocked:{scope}:{who}:{code}:c{conductor}:r{}",
+		state.revision
+	);
+	let already: Option<i32> = native::query_scalar(
+		&Query::select()
+			.expr(Expr::val(1))
+			.from(Alias::new("run_inputs"))
+			.and_where(Expr::col("run_id").eq(Expr::value(conductor)))
+			.and_where(Expr::col("idempotency_key").eq(Expr::value(key.clone())))
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **tx)
+	.await?;
+	if already.is_some() {
+		return Ok(());
+	}
+	let payload = json!({
+		"queue": queue_name,
+		"item_id": item_id,
+		"recipient": recipient,
+		"blocker": code,
+	});
+	let body = format!("Work Queue delivery blocked\n{payload}");
+	tx.savepoint("wq_outbox_blocker").await?;
+	let outcome = notify_run_caused(store, tx, conductor, &body, key, state.cause()).await;
+	match outcome {
+		Ok(()) => {
+			tx.release_savepoint("wq_outbox_blocker").await?;
+			Ok(())
+		}
+		Err(err) if batch::conflicted(&err) => {
+			let _ = tx.rollback_to_savepoint("wq_outbox_blocker").await;
+			Err(err)
+		}
+		Err(_) => {
+			let _ = tx.rollback_to_savepoint("wq_outbox_blocker").await;
+			Ok(())
+		}
+	}
+}
+
+#[derive(Clone, Copy)]
+struct DeliveryScope<'a> {
+	root_thread_id: Uuid,
+	queue_name: &'a str,
+	item_id: Option<&'a str>,
+}
+
+struct MemberTarget {
+	task_id: Uuid,
+	thread_id: Uuid,
+	run_id: Uuid,
+}
+
+async fn deliver_member_notice_with_attachments(
+	store: &Store,
+	tx: &mut native::Transaction,
+	state: &mut Saved,
+	target_scope: DeliveryScope<'_>,
+	notice: Notice,
+	base_key: &str,
+	member: MemberTarget,
+) -> Result<Uuid> {
+	let content = notice.messages.join("\n\n");
+	let key = resolve_notice_key(
+		&mut **tx,
+		base_key,
+		member.thread_id,
+		&content,
+		member.task_id,
+		member.run_id,
+	)
+	.await?;
+	let who = notice
+		.recipient
+		.clone()
+		.ok_or_else(|| Error::Invalid("missing member recipient".into()))?;
+	let exchanges = target_scope
+		.item_id
+		.and_then(|item| {
+			state
+				.runtime
+				.queues
+				.get(target_scope.queue_name)?
+				.executions
+				.get(item)
+		})
+		.and_then(|exec| exec.files.get(&who))
+		.cloned()
+		.unwrap_or_default();
+
+	let prior_journal_state = state.state.clone();
+	tx.savepoint("wq_outbox_deliver").await?;
+	let attempt = async {
+		for exchange in &exchanges {
+			files::deliver(store, tx, member.run_id, exchange, state.cause()).await?;
+		}
+		teams::deliver_queue_notice(store, tx, state, notice, key.clone()).await?;
+		Ok::<_, Error>(())
+	}
+	.await;
+	match attempt {
+		Ok(()) => {
+			tx.release_savepoint("wq_outbox_deliver").await?;
+			if let Some(item) = target_scope.item_id {
+				if let Some(exec) = state
+					.runtime
+					.queues
+					.get_mut(target_scope.queue_name)
+					.and_then(|q| q.executions.get_mut(item))
+					&& let Some(sent) = exec.files.remove(&who)
+				{
+					exec.delivered_files
+						.entry(who.clone())
+						.or_default()
+						.extend(sent);
+				}
+				let msg_id = Message::keyed_id(member.thread_id, &key);
+				bind_item_deliveries(
+					&mut state.runtime,
+					target_scope.queue_name,
+					item,
+					&who,
+					member.task_id,
+					msg_id,
+				);
+			}
+			Ok(Message::keyed_id(member.thread_id, &key))
+		}
+		Err(err) => {
+			let _ = tx.rollback_to_savepoint("wq_outbox_deliver").await;
+			state.state = prior_journal_state;
+			Err(err)
+		}
+	}
+}
+
+/// Message idempotency keys are unique across Threads, while queue and item
+/// names are local to a Card (#1569). Member notices resolve collisions in
+/// `resolve_notice_key`; Conductor and Node notices carry the Card instead,
+/// in the `item_notice_key` layout.
+fn card_notice_key(card: Uuid, key: &str) -> String {
+	match key.strip_prefix(TEAM_NOTICE_PREFIX) {
+		Some(rest) => match rest.strip_prefix("queue:") {
+			Some(scoped) => format!("{TEAM_NOTICE_PREFIX}queue:{card}:{scoped}"),
+			None => format!("{TEAM_NOTICE_PREFIX}{card}:{rest}"),
+		},
+		None => format!("{card}:{key}"),
+	}
+}
+
+async fn try_deliver_conductor_notice(
+	store: &Store,
+	tx: &mut native::Transaction,
+	state: &mut Saved,
+	root_thread_id: Uuid,
+	notice: Notice,
+	base_key: &str,
+) -> Result<Option<&'static str>> {
+	let Some(conductor) = state.runtime.conductor else {
+		return Ok(Some(BLOCKER_MISSING));
+	};
+	let run = match RunInput::locked_run(&mut **tx, conductor).await {
+		Ok(run) => run,
+		Err(Error::NotFound(_)) => return Ok(Some(BLOCKER_ENDED)),
+		Err(err) => return Err(err),
+	};
+	if run.phase().is_terminal()
+		|| run.control == RunControl::Cancelled
+		|| run.state.failure_delivery()
+	{
+		return Ok(Some(BLOCKER_ENDED));
+	}
+	if input_ledger::closing(&run) {
+		return Ok(Some(BLOCKER_CLOSING));
+	}
+	let prior = state.state.clone();
+	tx.savepoint("wq_outbox_conductor").await?;
+	let res = teams::deliver_queue_notice(
+		store,
+		tx,
+		state,
+		notice,
+		card_notice_key(root_thread_id, base_key),
+	)
+	.await;
+	match res {
+		Ok(()) => {
+			tx.release_savepoint("wq_outbox_conductor").await?;
+			Ok(None)
+		}
+		Err(err) if batch::conflicted(&err) => {
+			let _ = tx.rollback_to_savepoint("wq_outbox_conductor").await;
+			state.state = prior;
+			Err(err)
+		}
+		Err(_) => {
+			let _ = tx.rollback_to_savepoint("wq_outbox_conductor").await;
+			state.state = prior;
+			Ok(Some(BLOCKER_LEDGER_REJECTED))
+		}
+	}
+}
+
+fn is_node_participant(state: &Saved, who: &str) -> bool {
+	state
+		.document
+		.participants
+		.iter()
+		.any(|p| matches!(p, Participant::Node { id, .. } if id == who))
+}
+
+async fn item_already_delivered_in_ledger(
+	tx: &mut dyn TransactionExecutor,
+	state: &Saved,
+	queue_name: &str,
+	item_id: &str,
+	who: &str,
+) -> Result<bool> {
+	let Some(exec) = state
+		.runtime
+		.queues
+		.get(queue_name)
+		.and_then(|q| q.executions.get(item_id))
+	else {
+		return Ok(false);
+	};
+	let matching: Vec<_> = exec
+		.deliveries
+		.values()
+		.filter(|d| d.recipient == who)
+		.collect();
+	if matching.is_empty() || exec.files.contains_key(who) {
+		return Ok(false);
+	}
+	for d in matching {
+		match &d.destination {
+			Destination::Member { task, message } => {
+				if !ledger_has_member_delivery(&mut *tx, *task, *message).await? {
+					return Ok(false);
+				}
+			}
+			_ => return Ok(false),
+		}
+	}
+	Ok(true)
+}
+
+async fn process_one_item_notice(
+	store: &Store,
+	tx: &mut native::Transaction,
+	state: &mut Saved,
+	delivery_scope: DeliveryScope<'_>,
+	notice: Notice,
+	base_key: &str,
+) -> Result<bool> {
+	let root_thread_id = delivery_scope.root_thread_id;
+	let queue_name = delivery_scope.queue_name;
+	let item_id = delivery_scope
+		.item_id
+		.ok_or_else(|| Error::Invalid("missing item_id".into()))?;
+	let Some(who) = notice.recipient.clone() else {
+		let messages = notice.messages.clone();
+		return match try_deliver_conductor_notice(
+			store,
+			tx,
+			state,
+			root_thread_id,
+			notice,
+			base_key,
+		)
+		.await?
+		{
+			None => {
+				if let Some(exec) = state
+					.runtime
+					.queues
+					.get_mut(queue_name)
+					.and_then(|q| q.executions.get_mut(item_id))
+				{
+					remove_pending_notice(exec, None, &messages);
+					push_unique_event(exec, "deliver", None, None);
+				}
+				Ok(true)
+			}
+			Some(blocker) => {
+				let changed =
+					hold_pending_notice(state, queue_name, item_id, None, &messages, blocker);
+				Ok(changed)
+			}
+		};
+	};
+
+	if is_node_participant(state, &who) {
+		let prior = state.state.clone();
+		tx.savepoint("wq_outbox_node").await?;
+		let res = teams::deliver_queue_notice(
+			store,
+			tx,
+			state,
+			notice,
+			card_notice_key(root_thread_id, base_key),
+		)
+		.await;
+		return match res {
+			Ok(()) => {
+				tx.release_savepoint("wq_outbox_node").await?;
+				Ok(true)
+			}
+			Err(err) => {
+				let _ = tx.rollback_to_savepoint("wq_outbox_node").await;
+				state.state = prior;
+				Err(err)
+			}
+		};
+	}
+
+	// Never deliver a duplicate when the ledger already confirms all deliveries for `who`.
+	if item_already_delivered_in_ledger(&mut **tx, state, queue_name, item_id, &who).await? {
+		if let Some(exec) = state
+			.runtime
+			.queues
+			.get_mut(queue_name)
+			.and_then(|q| q.executions.get_mut(item_id))
+		{
+			remove_pending_notice(exec, Some(&who), &notice.messages);
+			push_unique_event(exec, "deliver", Some(&who), None);
+		}
+		return Ok(true);
+	}
+
+	match inspect_recipient(store, &mut **tx, state, queue_name, item_id, &who).await? {
+		RecipientCheck::Ready {
+			task_id,
+			thread_id,
+			run,
+		} => {
+			let messages = notice.messages.clone();
+			match deliver_member_notice_with_attachments(
+				store,
+				tx,
+				state,
+				delivery_scope,
+				notice,
+				base_key,
+				MemberTarget {
+					task_id,
+					thread_id,
+					run_id: run.id,
+				},
+			)
+			.await
+			{
+				Ok(_) => {
+					if let Some(exec) = state
+						.runtime
+						.queues
+						.get_mut(queue_name)
+						.and_then(|q| q.executions.get_mut(item_id))
+					{
+						remove_pending_notice(exec, Some(&who), &messages);
+						push_unique_event(exec, "deliver", Some(&who), None);
+					}
+					Ok(true)
+				}
+				Err(err) if batch::conflicted(&err) => Err(err),
+				Err(_) => {
+					let changed = hold_pending_notice(
+						state,
+						queue_name,
+						item_id,
+						Some(&who),
+						&messages,
+						BLOCKER_LEDGER_REJECTED,
+					);
+					notify_conductor_blocker(
+						store,
+						tx,
+						state,
+						queue_name,
+						Some(item_id),
+						Some(&who),
+						BLOCKER_LEDGER_REJECTED,
+					)
+					.await?;
+					Ok(changed)
+				}
+			}
+		}
+		RecipientCheck::Hold {
+			code,
+			notify_conductor,
+		} => {
+			let changed = hold_pending_notice(
+				state,
+				queue_name,
+				item_id,
+				Some(&who),
+				&notice.messages,
+				code,
+			);
+			if notify_conductor {
+				notify_conductor_blocker(
+					store,
+					tx,
+					state,
+					queue_name,
+					Some(item_id),
+					Some(&who),
+					code,
+				)
+				.await?;
+			}
+			Ok(changed)
+		}
+	}
+}
+
+/// Delivers held external item notices through `run_inputs` verification, or
+/// retains them cleanly in `exec.pending_notices` / `exec.files` / `Destination::Waiting`
+/// when the recipient is unavailable, closing, terminal, or denied permissions.
+pub(super) fn deliver_or_defer_item_notices<'a>(
+	store: &'a Store,
+	tx: &'a mut native::Transaction,
+	state: &'a mut Saved,
+	root_thread_id: Uuid,
+	queue_name: &'a str,
+	item_id: &'a str,
+	notices: Vec<Notice>,
+) -> futures_util::future::BoxFuture<'a, Result<()>> {
+	Box::pin(deliver_or_defer_item_notices_inner(
+		store,
+		tx,
+		state,
+		root_thread_id,
+		queue_name,
+		item_id,
+		notices,
+	))
+}
+
+async fn deliver_or_defer_item_notices_inner(
+	store: &Store,
+	tx: &mut native::Transaction,
+	state: &mut Saved,
+	root_thread_id: Uuid,
+	queue_name: &str,
+	item_id: &str,
+	notices: Vec<Notice>,
+) -> Result<()> {
+	let q_members = queued_member_ids(&state.runtime);
+	for (index, notice) in notices.into_iter().enumerate() {
+		if notice
+			.recipient
+			.as_deref()
+			.is_some_and(|r| q_members.contains(r))
+		{
+			continue;
+		}
+		let key = format!("{TEAM_NOTICE_PREFIX}queue:{queue_name}:{item_id}:{index}");
+		let _ = process_one_item_notice(
+			store,
+			tx,
+			state,
+			DeliveryScope {
+				root_thread_id,
+				queue_name,
+				item_id: Some(item_id),
+			},
+			notice,
+			&key,
+		)
+		.await?;
+	}
+	Ok(())
+}
+
+/// Delivers queue/wave-level `pass.notices` for non-queue recipients safely via
+/// savepoints, deferring into `exec.pending_notices` when `item_id` has an
+/// `ItemExecution` or surfacing a blocker notice to Conductor otherwise.
+pub(super) fn deliver_or_defer_pass_notices<'a>(
+	store: &'a Store,
+	tx: &'a mut native::Transaction,
+	state: &'a mut Saved,
+	root_thread_id: Uuid,
+	queue_name: &'a str,
+	item_id: &'a str,
+	notices: Vec<Notice>,
+) -> futures_util::future::BoxFuture<'a, Result<()>> {
+	Box::pin(deliver_or_defer_pass_notices_inner(
+		store,
+		tx,
+		state,
+		root_thread_id,
+		queue_name,
+		item_id,
+		notices,
+	))
+}
+
+async fn deliver_or_defer_pass_notices_inner(
+	store: &Store,
+	tx: &mut native::Transaction,
+	state: &mut Saved,
+	root_thread_id: Uuid,
+	queue_name: &str,
+	item_id: &str,
+	notices: Vec<Notice>,
+) -> Result<()> {
+	let q_members = queued_member_ids(&state.runtime);
+	let has_exec = state
+		.runtime
+		.queues
+		.get(queue_name)
+		.and_then(|q| q.executions.get(item_id))
+		.is_some();
+	for (index, notice) in notices.into_iter().enumerate() {
+		if notice
+			.recipient
+			.as_deref()
+			.is_some_and(|r| q_members.contains(r))
+		{
+			continue;
+		}
+		if notice.recipient.is_none() && state.runtime.conductor.is_none() {
+			continue;
+		}
+		let base_key = format!("{TEAM_NOTICE_PREFIX}queue:{queue_name}:{item_id}:{index}");
+		if has_exec {
+			let _ = process_one_item_notice(
+				store,
+				tx,
+				state,
+				DeliveryScope {
+					root_thread_id,
+					queue_name,
+					item_id: Some(item_id),
+				},
+				notice,
+				&base_key,
+			)
+			.await?;
+			continue;
+		}
+		let Some(who) = notice.recipient.clone() else {
+			let _ =
+				try_deliver_conductor_notice(store, tx, state, root_thread_id, notice, &base_key)
+					.await?;
+			continue;
+		};
+		if is_node_participant(state, &who) {
+			let prior = state.state.clone();
+			tx.savepoint("wq_outbox_node").await?;
+			let key = card_notice_key(root_thread_id, &base_key);
+			match teams::deliver_queue_notice(store, tx, state, notice, key).await {
+				Ok(()) => tx.release_savepoint("wq_outbox_node").await?,
+				Err(err) => {
+					let _ = tx.rollback_to_savepoint("wq_outbox_node").await;
+					state.state = prior;
+					return Err(err);
+				}
+			}
+			continue;
+		}
+		match inspect_recipient(store, &mut **tx, state, queue_name, item_id, &who).await? {
+			RecipientCheck::Ready {
+				task_id,
+				thread_id,
+				run,
+			} => {
+				match deliver_member_notice_with_attachments(
+					store,
+					tx,
+					state,
+					DeliveryScope {
+						root_thread_id,
+						queue_name,
+						item_id: None,
+					},
+					notice,
+					&base_key,
+					MemberTarget {
+						task_id,
+						thread_id,
+						run_id: run.id,
+					},
+				)
+				.await
+				{
+					Ok(_) => {}
+					Err(err) if batch::conflicted(&err) => return Err(err),
+					Err(_) => {
+						notify_conductor_blocker(
+							store,
+							tx,
+							state,
+							queue_name,
+							Some(item_id),
+							Some(&who),
+							BLOCKER_LEDGER_REJECTED,
+						)
+						.await?;
+					}
+				}
+			}
+			RecipientCheck::Hold {
+				code,
+				notify_conductor,
+			} => {
+				if notify_conductor {
+					notify_conductor_blocker(
+						store,
+						tx,
+						state,
+						queue_name,
+						Some(item_id),
+						Some(&who),
+						code,
+					)
+					.await?;
+				}
+			}
+		}
+	}
+	Ok(())
+}
+
+/// An item key is local to a Task Thread. A matching key in another Card
+/// is never evidence for this delivery.
+async fn legacy_recovery_body(
+	tx: &mut dyn TransactionExecutor,
+	attempts: u32,
+	source_task: Option<Uuid>,
+	delivery_id: Uuid,
+) -> Result<Option<String>> {
+	let Some(task) = source_task else {
+		return Ok(None);
+	};
+	let key = super::item_completion_key(task, attempts);
+	let content: Option<String> = native::query_scalar(
+		&Query::select()
+			.column(("messages", "content"))
+			.from(Alias::new("messages"))
+			.inner_join(
+				Alias::new("tasks"),
+				Expr::col(("messages", "thread_id")).equals(("tasks", "thread_id")),
+			)
+			.and_where(Expr::col(("tasks", "id")).eq(Expr::value(task)))
+			.and_where(Expr::col(("messages", "idempotency_key")).eq(key))
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut *tx)
+	.await?;
+	Ok(content.map(|body| format!("delivery_ref: {delivery_id}\n{body}")))
+}
+
+fn ensure_legacy_waiting_delivery(
+	exec: &mut ItemExecution,
+	recipient: &str,
+	expected_task: Option<Uuid>,
+	ledger: &LedgerIndex,
+	item_id: &str,
+) -> Option<(Uuid, Option<Uuid>)> {
+	if let Some((&id, d)) = exec
+		.deliveries
+		.iter()
+		.find(|(_, d)| d.recipient == recipient)
+	{
+		return match &d.destination {
+			Destination::Waiting => Some((id, None)),
+			Destination::Member { task, message } => {
+				if ledger.has_member(*task, *message) && !exec.files.contains_key(recipient) {
+					None
+				} else {
+					Some((id, Some(*message)))
+				}
+			}
+			_ => None,
+		};
+	}
+	if legacy_deliver_recipients(exec).contains(recipient)
+		&& (exec.files.contains_key(recipient)
+			|| !ledger.has_legacy_item_task(item_id, expected_task))
+	{
+		let id = Uuid::new_v4();
+		let mut delivery = Delivery::new(
+			recipient.to_owned(),
+			deliveries::legacy_requests(exec, recipient),
+		);
+		delivery.waiting_for_evidence = true;
+		exec.deliveries.insert(id, delivery);
+		return Some((id, None));
+	}
+	None
+}
+
+async fn recover_legacy_item(
+	store: &Store,
+	tx: &mut native::Transaction,
+	state: &mut Saved,
+	root_thread_id: Uuid,
+	queue_name: &str,
+	item_id: &str,
+	ledger: &LedgerIndex,
+) -> Result<bool> {
+	let q_members = queued_member_ids(&state.runtime);
+	let (attempts, source_task, recipients, pending_already) = {
+		let Some(q) = state.runtime.queues.get(queue_name) else {
+			return Ok(false);
+		};
+		let Some(exec) = q.executions.get(item_id) else {
+			return Ok(false);
+		};
+		if exec.phase != ItemPhase::Completed {
+			return Ok(false);
+		}
+		let attempts = q.state.items.get(item_id).map_or(1, |r| r.attempts);
+		let source_task = q.state.items.get(item_id).and_then(|r| r.child_task_id);
+		let mut recipients = BTreeSet::new();
+		for d in exec.deliveries.values() {
+			recipients.insert(d.recipient.clone());
+		}
+		recipients.extend(exec.files.keys().cloned());
+		if exec.deliveries.is_empty() {
+			recipients.extend(legacy_deliver_recipients(exec));
+		}
+		let pending_already: BTreeSet<_> = exec
+			.pending_notices
+			.iter()
+			.filter_map(|p| p.recipient.clone())
+			.collect();
+		(attempts, source_task, recipients, pending_already)
+	};
+
+	let mut changed = false;
+	for recipient in recipients {
+		if q_members.contains(&recipient) || pending_already.contains(&recipient) {
+			continue;
+		}
+		let expected_task = seat_member(&state.runtime, &recipient).map(|m| m.task);
+		let pair = {
+			let exec = state
+				.runtime
+				.queues
+				.get_mut(queue_name)
+				.and_then(|q| q.executions.get_mut(item_id));
+			let Some(exec) = exec else {
+				continue;
+			};
+			let before = exec.deliveries.len();
+			let found =
+				ensure_legacy_waiting_delivery(exec, &recipient, expected_task, ledger, item_id);
+			if exec.deliveries.len() != before {
+				changed = true;
+			}
+			found
+		};
+		let Some((delivery_id, _)) = pair else {
+			continue;
+		};
+		// Reset unverified Member binding back to Waiting while holding in outbox so
+		// independent verification never credits it prematurely.
+		if let Some(exec) = state
+			.runtime
+			.queues
+			.get_mut(queue_name)
+			.and_then(|q| q.executions.get_mut(item_id))
+			&& let Some(d) = exec.deliveries.get_mut(&delivery_id)
+			&& matches!(d.destination, Destination::Member { .. })
+		{
+			d.destination = Destination::Waiting;
+			d.waiting_for_evidence = true;
+			changed = true;
+		}
+		let Some(body) =
+			legacy_recovery_body(&mut **tx, attempts, source_task, delivery_id).await?
+		else {
+			notify_conductor_blocker(
+				store,
+				tx,
+				state,
+				queue_name,
+				Some(item_id),
+				Some(&recipient),
+				"missing_item_completion",
+			)
+			.await?;
+			continue;
+		};
+		let key = format!("{TEAM_NOTICE_PREFIX}queue:{queue_name}:{item_id}:recover:{delivery_id}");
+		let notice = Notice {
+			recipient: Some(recipient),
+			messages: vec![body],
+		};
+		changed |= process_one_item_notice(
+			store,
+			tx,
+			state,
+			DeliveryScope {
+				root_thread_id,
+				queue_name,
+				item_id: Some(item_id),
+			},
+			notice,
+			&key,
+		)
+		.await?;
+	}
+	Ok(changed)
+}
+
+/// Reconciles all pending outbox notices, buffered attachments, and unverified
+/// legacy deliveries across every queue in `state` when recipients recover,
+/// bind new Runs, or get replaced.
+pub(crate) fn reconcile<'a>(
+	access: &'a mut Access,
+	store: &'a Store,
+	root_thread_id: Uuid,
+	state: &'a mut Saved,
+) -> futures_util::future::BoxFuture<'a, Result<bool>> {
+	Box::pin(reconcile_inner(access, store, root_thread_id, state))
+}
+
+async fn reconcile_inner(
+	access: &mut Access,
+	store: &Store,
+	root_thread_id: Uuid,
+	state: &mut Saved,
+) -> Result<bool> {
+	let mut changed = false;
+	let queue_names: Vec<String> = state
+		.runtime
+		.queues
+		.iter()
+		.filter(|(_, queue)| !queue.state.stopped)
+		.map(|(name, _)| name.clone())
+		.collect();
+	for queue_name in queue_names {
+		let candidate_items: Vec<String> = state
+			.runtime
+			.queues
+			.get(&queue_name)
+			.map(|q| {
+				q.executions
+					.iter()
+					.filter(|(_, exec)| {
+						// A cancelled or failed item can still hold a notice
+						// deferred while its recipient was unavailable (for
+						// example a circuit breaker tripping while the
+						// collector restarts). Nothing else retries it, and
+						// `settled` waits on it, so reconcile it here too.
+						(exec.phase.is_terminal() && !exec.pending_notices.is_empty())
+							|| (exec.phase == ItemPhase::Completed
+								&& (item_has_pending_delivery(exec)
+									|| exec.deliveries.values().any(|d| {
+										matches!(d.destination, Destination::Member { .. })
+									}) || (exec.deliveries.is_empty()
+									&& !legacy_deliver_recipients(exec).is_empty())))
+					})
+					.map(|(id, _)| id.clone())
+					.collect()
+			})
+			.unwrap_or_default();
+		if candidate_items.is_empty() {
+			continue;
+		}
+		for item_id in &candidate_items {
+			let pending: Vec<PendingItemNotice> = state
+				.runtime
+				.queues
+				.get(&queue_name)
+				.and_then(|q| q.executions.get(item_id))
+				.map(|e| e.pending_notices.clone())
+				.unwrap_or_default();
+			for (idx, item_notice) in pending.into_iter().enumerate() {
+				let key = format!(
+					"{TEAM_NOTICE_PREFIX}queue:{queue_name}:{item_id}:outbox:{idx}:{}",
+					item_notice.recipient.as_deref().unwrap_or("conductor")
+				);
+				let notice = Notice {
+					recipient: item_notice.recipient,
+					messages: item_notice.messages,
+				};
+				changed |= process_one_item_notice(
+					store,
+					access.tx.native_mut(),
+					state,
+					DeliveryScope {
+						root_thread_id,
+						queue_name: &queue_name,
+						item_id: Some(item_id),
+					},
+					notice,
+					&key,
+				)
+				.await?;
+			}
+		}
+
+		// Load ledger after pending-notice reconciliation so newly bound
+		// `Destination::Member` deliveries are recognized immediately. Legacy
+		// reconstruction only applies to completed items.
+		let item_refs: Vec<&str> = candidate_items
+			.iter()
+			.filter(|id| {
+				let exec = &state.runtime.queues[&queue_name].executions[*id];
+				exec.phase == ItemPhase::Completed && exec.deliveries.is_empty()
+			})
+			.map(String::as_str)
+			.collect();
+		let extra_msgs: Vec<Uuid> = state
+			.runtime
+			.queues
+			.get(&queue_name)
+			.map(|q| {
+				candidate_items
+					.iter()
+					.filter_map(|id| q.executions.get(id))
+					.flat_map(|e| e.deliveries.values())
+					.filter_map(|d| match d.destination {
+						Destination::Member { message, .. } => Some(message),
+						_ => None,
+					})
+					.collect()
+			})
+			.unwrap_or_default();
+		let ledger =
+			LedgerIndex::load(&mut **access.tx, &queue_name, &item_refs, &extra_msgs).await?;
+
+		for item_id in &candidate_items {
+			changed |= recover_legacy_item(
+				store,
+				access.tx.native_mut(),
+				state,
+				root_thread_id,
+				&queue_name,
+				item_id,
+				&ledger,
+			)
+			.await?;
+		}
+	}
+
+	Ok(changed)
+}
+
+/// Finds active open Cards whose journal items currently read `'completed'` and
+/// have not yet been audited at their latest subnode journal sequence since
+/// server start so legacy completed items missing a `run_inputs` row recover on
+/// restart without scanning already-audited Cards on every tick.
+pub(super) async fn legacy_recovery_cards(
+	store: &Store,
+	scope: &TenancyScope,
+	already_seen: &HashSet<Uuid>,
+) -> Result<Vec<(Uuid, String, i64)>> {
+	let sql = Query::select()
+		.column(("threads", "id"))
+		.column(("threads", "tenant"))
+		.expr_as(
+			Expr::subquery(
+				Query::select()
+					.column(Alias::new("sequence"))
+					.from(Alias::new("subnode_journal_events"))
+					.and_where(Expr::col("subnode").equals(("threads", "id")))
+					.order_by(Alias::new("sequence"), Order::Desc)
+					.limit(1)
+					.to_owned(),
+			),
+			Alias::new("sequence"),
+		)
+		.from(Alias::new("threads"))
+		.and_where(Expr::col(("threads", "deleted_at")).is_null())
+		.and_where(Expr::col(("threads", "closed_at")).is_null())
+		.and_where(Expr::col(("threads", "archived_at")).is_null())
+		.and_where(Expr::exists(
+			Query::select()
+				.expr(Expr::value(1))
+				.from(Alias::new("subnode_journal_items"))
+				.and_where(Expr::col("subnode").eq(Expr::col(("threads", "id"))))
+				.and_where(Expr::col("status").eq("completed"))
+				.to_owned(),
+		))
+		.and_where(
+			Expr::exists(
+				Query::select()
+					.expr(Expr::value(1))
+					.from(Alias::new("subnode_journal_items"))
+					.and_where(Expr::col("subnode").eq(Expr::col(("threads", "id"))))
+					.and_where(Expr::col("status").is_in(["pending", "running", "delivery_check"]))
+					.to_owned(),
+			)
+			.not(),
+		)
+		.to_string(PostgresQueryBuilder);
+	let rows = native::query(&sql)
+		.fetch_all(store.pool.in_scope(scope))
+		.await?;
+	let cache = legacy_recovery_cache()
+		.lock()
+		.unwrap_or_else(|e| e.into_inner());
+	let mut cards = Vec::new();
+	for row in rows {
+		let id: Uuid = row.try_get("id")?;
+		if already_seen.contains(&id) {
+			continue;
+		}
+		let seq: i64 = row.try_get("sequence")?;
+		if cache.get(&id).copied() == Some(seq) {
+			continue;
+		}
+		let tenant: String = row.try_get("tenant")?;
+		cards.push((id, tenant, seq));
+	}
+	Ok(cards)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::super::{WorkQueueRuntime, settled};
+	use super::*;
+	use crate::apps::execution::test_database::{DatabaseFixture, database};
+	use aidash_domain::{
+		FailureTarget, NewTask, RunState, ToolCallState, WaitingState,
+		nodes::DeploymentId,
+		qualified_agent,
+		registry::EntityRef,
+		run_state::{TerminalState, encode},
+		subnodes::Allowance,
+		topology::{
+			ALL_PARTICIPANTS, QueueItemSpec, Topology, parse as parse_topology,
+			team::QueuedSlot,
+			work_queue::{
+				DispatchAdmission, QueueItemStatus, WorkQueueState, delivery::DeliveryView,
+			},
+		},
+	};
+	use reinhardt::query::Func;
+	use serde_json::json;
+
+	fn test_member(task: Uuid, run: Option<Uuid>) -> teams::Member {
+		teams::Member {
+			task,
+			run,
+			pending: vec![],
+			allowance: Allowance::default(),
+			agent: EntityRef {
+				id: "worker".into(),
+				version: "1.0.0".into(),
+			},
+			receives_node_inputs: false,
+			model: None,
+			role_prompt: None,
+			returned: false,
+		}
+	}
+
+	fn sample_exec_with_pending(recipient: &str) -> ItemExecution {
+		let mut exec = ItemExecution::new("p1", 1, BTreeSet::from(["worker".to_owned()]));
+		exec.phase = ItemPhase::Completed;
+		exec.pending_notices.push(PendingItemNotice {
+			recipient: Some(recipient.to_owned()),
+			messages: vec!["delivery_ref: test\ndone".into()],
+		});
+		let mut delivery = Delivery::new(recipient.to_owned(), None);
+		delivery.waiting_for_evidence = true;
+		exec.deliveries.insert(Uuid::new_v4(), delivery);
+		exec
+	}
+
+	#[test]
+	fn a_finished_item_keeps_its_queue_and_pinned_recipient_until_receipt() {
+		use super::super::sync_queues;
+		let doc = collector_topology();
+		let mut saved = empty_saved(doc.clone(), None);
+		let delivery = add_completed_item(
+			&mut saved,
+			"pages",
+			"worker",
+			"p1",
+			"wave",
+			Uuid::new_v4(),
+			"collector",
+		);
+		let mut removed = doc.clone();
+		removed.load_balancing.retain(|q| q.queue != "pages");
+		let mut other = doc.clone();
+		let Participant::Agent { agent, .. } = other
+			.participants
+			.iter_mut()
+			.find(|p| p.id() == "collector")
+			.unwrap()
+		else {
+			panic!("expected a local collector");
+		};
+		*agent = "other@1.0.0".into();
+		let mut changed_model = doc.clone();
+		if let Participant::Agent { model, .. } = &mut changed_model.participants[2] {
+			*model = Some("different-model".into());
+		}
+		// The same check protects legacy Items and the Conductor's preview.
+		saved
+			.runtime
+			.queues
+			.get_mut("pages")
+			.unwrap()
+			.executions
+			.get_mut("p1")
+			.unwrap()
+			.document = None;
+		super::super::restore_pinned_documents(&mut saved);
+		for changed in [&removed, &other, &changed_model] {
+			let preview =
+				super::super::super::migration::preview(Some(&saved), &json!({}), changed, vec![]);
+			assert!(
+				preview["violations"].to_string().contains("Work Queue"),
+				"{preview}"
+			);
+			assert!(matches!(
+				sync_queues(changed, &BTreeMap::new(), &mut saved.runtime),
+				Err(Error::Conflict(_))
+			));
+			assert!(
+				saved.runtime.queues["pages"].executions["p1"]
+					.deliveries
+					.contains_key(&delivery)
+			);
+		}
+		// Editing the reason keeps the same recipient.
+		let mut clarified = doc.clone();
+		if let Participant::Agent { why, .. } = &mut clarified.participants[2] {
+			*why = "Checks the page citations".into();
+		}
+		sync_queues(&clarified, &BTreeMap::new(), &mut saved.runtime).unwrap();
+		let item = saved
+			.runtime
+			.queues
+			.get_mut("pages")
+			.unwrap()
+			.executions
+			.get_mut("p1")
+			.unwrap();
+		item.deliveries.get_mut(&delivery).unwrap().destination = Destination::Member {
+			task: Uuid::new_v4(),
+			message: Uuid::new_v4(),
+		};
+		sync_queues(&removed, &BTreeMap::new(), &mut saved.runtime).unwrap();
+		assert!(!saved.runtime.queues.contains_key("pages"));
+	}
+
+	#[test]
+	fn an_open_ask_keeps_its_original_expert_until_answered() {
+		use super::super::{OpenRequest, OpenRequestKind, check_pinned_recipients};
+		let mut doc = collector_topology();
+		doc.threads[1]
+			.ask
+			.push(["worker".into(), "collector".into()]);
+		let mut item = ItemExecution::new("p1", 1, BTreeSet::from(["worker".into()]));
+		item.phase = ItemPhase::Running;
+		item.document = Some(doc.clone());
+		item.open_requests.push(OpenRequest {
+			request_id: "page-one".into(),
+			asker: "worker".into(),
+			asker_task: Uuid::new_v4(),
+			target: "collector".into(),
+			thread: "collect_pages".into(),
+			kind: OpenRequestKind::ExternalMember,
+			child_task_id: None,
+		});
+		check_pinned_recipients(&doc, "pages", &item).unwrap();
+		let mut removed = doc.clone();
+		removed.participants.retain(|p| p.id() != "collector");
+		assert!(matches!(
+			check_pinned_recipients(&removed, "pages", &item),
+			Err(Error::Conflict(_))
+		));
+		let mut changed = doc;
+		if let Participant::Agent { agent, .. } = &mut changed.participants[2] {
+			*agent = "other@1.0.0".into();
+		}
+		assert!(matches!(
+			check_pinned_recipients(&changed, "pages", &item),
+			Err(Error::Conflict(_))
+		));
+		item.open_requests.clear();
+		check_pinned_recipients(&removed, "pages", &item).unwrap();
+		// The Item can issue another Ask until it finishes.
+		assert!(matches!(
+			check_pinned_recipients(&changed, "pages", &item),
+			Err(Error::Conflict(_))
+		));
+		item.phase = ItemPhase::Completed;
+		check_pinned_recipients(&changed, "pages", &item).unwrap();
+	}
+
+	#[test]
+	fn held_delivery_blocks_completion_keeps_seat_referenced_and_clears_on_stop() {
+		let mut exec = sample_exec_with_pending("collector");
+		assert!(item_has_pending_delivery(&exec));
+
+		let mut referenced = BTreeSet::new();
+		collect_pending_recipients(&exec, &mut referenced);
+		assert!(referenced.contains("collector"));
+
+		exec.push_event(
+			"delivery_blocked",
+			None,
+			Some("collector".into()),
+			None,
+			None,
+			None,
+			Some(BLOCKER_ENDED.into()),
+		);
+		let mut state = WorkQueueState::new("pages", Some(1));
+		state
+			.enqueue_wave(
+				"worker",
+				Some("w1".into()),
+				vec![QueueItemSpec {
+					item_id: "p1".into(),
+					instruction: "ocr".into(),
+					inputs: vec![],
+					completion_criteria: None,
+					evidence_requirements: vec![],
+				}],
+			)
+			.unwrap();
+		let mut entry = state.summary().items.remove(0);
+		annotate_summary(&exec, &mut entry);
+		assert_eq!(entry.wait_reason.as_deref(), Some("Recipient Run ended"));
+		assert_eq!(entry.deliveries, Vec::<DeliveryView>::new());
+
+		let received = Uuid::new_v4();
+		let mut prior = Delivery::new("other_seat".into(), None);
+		prior.destination = Destination::Member {
+			task: Uuid::new_v4(),
+			message: Uuid::new_v4(),
+		};
+		exec.deliveries.insert(received, prior);
+		clear_on_stop(&mut exec);
+		assert_eq!(exec.deliveries.len(), 1);
+		assert!(exec.deliveries[&received].delivered());
+		assert!(!item_has_pending_delivery(&exec));
+		assert!(exec.pending_notices.is_empty());
+	}
+
+	fn collector_topology() -> Topology {
+		let raw = json!({
+			"participants": [
+				{"id": "feeder", "agent": "feeder@1.0.0", "why": "Submits waves to queues"},
+				{"id": "worker", "agent": "ocr@1.0.0", "why": "Processes pages"},
+				{"id": "collector", "agent": "collector@1.0.0", "why": "Collects results"},
+				{"id": "sibling_worker", "agent": "ocr@1.0.0", "why": "Processes sibling queue items"},
+				{"id": "other_seat", "agent": "other@1.0.0", "why": "Collects sibling results"}
+			],
+			"threads": [
+				{
+					"id": "feed_pages",
+					"participants": ["feeder", "worker"],
+					"writers": ["feeder", "worker"],
+					"ask": [],
+					"pass": [["feeder", "worker"]],
+					"why": "Feeder submits pages to worker"
+				},
+				{
+					"id": "collect_pages",
+					"participants": ["worker", "collector"],
+					"writers": ["worker", "collector"],
+					"ask": [],
+					"pass": [["worker", "collector"]],
+					"why": "Worker delivers page outputs to collector"
+				},
+				{
+					"id": "feed_sibling",
+					"participants": ["feeder", "sibling_worker"],
+					"writers": ["feeder", "sibling_worker"],
+					"ask": [],
+					"pass": [["feeder", "sibling_worker"]],
+					"why": "Feeder submits sibling items"
+				},
+				{
+					"id": "collect_sibling",
+					"participants": ["sibling_worker", "other_seat"],
+					"writers": ["sibling_worker", "other_seat"],
+					"ask": [],
+					"pass": [["sibling_worker", "other_seat"]],
+					"why": "Sibling worker delivers to other_seat"
+				}
+			],
+			"entry_points": ["feeder"],
+			"exit_points": ["collector", "other_seat"],
+			"why_entry_exit": "Feeder starts work and each collector gathers its own queue.",
+			"load_balancing": [
+				{
+					"queue": "pages",
+					"members": ["worker"],
+					"completion_criteria": "Process page and deliver to collector.",
+					"why": "OCR queue"
+				},
+				{
+					"queue": "sibling",
+					"members": ["sibling_worker"],
+					"completion_criteria": "Process sibling item and deliver to other_seat.",
+					"why": "Isolated sibling queue"
+				}
+			]
+		});
+		parse_topology(&raw.to_string(), &ALL_PARTICIPANTS).expect("valid collector topology")
+	}
+
+	fn entry(kind: &str, id: &str, config: serde_json::Value) -> crate::registry::Entry {
+		serde_json::from_value(json!({
+			"id": id,
+			"version": "1.0.0",
+			"kind": kind,
+			"name": {"en": id, "ja": id},
+			"description": {"en": "test fixture"},
+			"capabilities": ["web.search"],
+			"languages": ["en"],
+			"config": config
+		}))
+		.unwrap()
+	}
+
+	#[derive(Clone, Copy)]
+	enum SeedState {
+		Live,
+		Finalizing,
+		TerminalFailed,
+		CancelledControl,
+		FailureDelivery,
+	}
+
+	struct OutboxFixture {
+		_database: DatabaseFixture,
+		store: Store,
+		scope: TenancyScope,
+		agent: crate::registry::Entry,
+		agent_subject: String,
+		identity: crate::authorization::identity::SubjectIdentity,
+		card_id: Uuid,
+	}
+
+	impl OutboxFixture {
+		async fn new(database: DatabaseFixture) -> Self {
+			let store = Store::from_pool(
+				database.connection.clone().into_postgres().unwrap(),
+				DeploymentId::parse("aidash://journal").unwrap(),
+			)
+			.await
+			.unwrap()
+			.with_cache_salt(Some(
+				aidash_integrations::inference::CacheSaltKeys::new(
+					&[aidash_integrations::inference::CacheSaltKey {
+						version: 1,
+						secret: "fixture-cache-salt-secret".into(),
+					}],
+					1,
+				)
+				.unwrap(),
+			));
+			let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+			let acme = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+			let registry =
+				crate::registry::Registry::new(store.pool.clone(), &store.deployment).unwrap();
+			registry
+				.register(
+					&acme,
+					entry(
+						"model",
+						"model",
+						json!({
+							"provider": "openai_compatible",
+							"model_id": "fixture",
+							"endpoint": "http://127.0.0.1:9999/v1",
+							"context_window": 128000,
+							"provider_max_output_tokens": 4096,
+							"modalities": ["text"],
+							"cost": {}
+						}),
+					),
+				)
+				.await
+				.unwrap();
+			let agent = registry
+				.register(
+					&acme,
+					entry(
+						"agent",
+						"worker",
+						json!({
+							"model": {"id": "model", "version": "1.0.0"},
+							"instructions": "Work",
+							"bindings": [],
+							"remove_default": []
+						}),
+					),
+				)
+				.await
+				.unwrap();
+			let node = crate::tenant_roots::default_node(&store, "acme").await;
+			let agent_subject = qualified_agent(&node, &agent.id, &agent.version);
+			let authorization = crate::authorization::Authorization {
+				pool: store.pool.clone(),
+			};
+			let current = authorization.snapshot("acme").await.unwrap();
+			let mut bundle = serde_json::to_value(&current.bundle).unwrap();
+			bundle["subjects"][&agent_subject] = json!({"kind": "agent", "node": node.node});
+			authorization
+				.replace(
+					"acme",
+					current.revision,
+					serde_json::from_value(bundle).unwrap(),
+					"deployment_administrator",
+				)
+				.await
+				.unwrap();
+
+			let token = authorization
+				.issue_credential("acme", "alice", 3600, "deployment_administrator")
+				.await
+				.unwrap()
+				.token;
+			let crate::authorization::identity::Actor::Subject(identity) =
+				authorization.authenticate(&token).await.unwrap()
+			else {
+				panic!("expected subject credential");
+			};
+			let card_id = store
+				.create_thread(&scope, "alice", "Card")
+				.await
+				.unwrap()
+				.id;
+			Self {
+				_database: database,
+				store,
+				scope,
+				agent,
+				agent_subject,
+				identity,
+				card_id,
+			}
+		}
+
+		async fn create_thread(&self, title: &str) -> Uuid {
+			self.store
+				.create_thread(&self.scope, "alice", title)
+				.await
+				.unwrap()
+				.id
+		}
+
+		async fn seed_member_run(
+			&self,
+			thread_id: Uuid,
+			title: &str,
+			seed_state: SeedState,
+		) -> (Uuid, Uuid) {
+			let task = self
+				.store
+				.create_task(
+					&self.scope,
+					thread_id,
+					&NewTask {
+						task_model: None,
+						title: title.into(),
+						description: "member".into(),
+						goal: None,
+						requirements: json!({}),
+						dependencies: vec![],
+						parent_id: None,
+					},
+					"alice",
+					None,
+				)
+				.await
+				.unwrap();
+			let run =
+				crate::tenant_roots::local_run(&self.store, &self.scope, &task, &self.agent).await;
+			let mut tx = self.store.pool.begin(&self.scope).await.unwrap();
+			crate::transactions::gate::read_in(&mut tx).await.unwrap();
+			let (sql, values) = Query::insert()
+				.into_table(Alias::new("authorization_execution"))
+				.columns([
+					Alias::new("run_id"),
+					Alias::new("task_id"),
+					Alias::new("thread_id"),
+					Alias::new("tenant"),
+					Alias::new("credential_id"),
+					Alias::new("root_subject"),
+					Alias::new("subject_chain"),
+				])
+				.from_subquery(
+					Query::select()
+						.expr(Expr::value(run.id))
+						.expr(Expr::value(task.id))
+						.expr(Expr::value(thread_id))
+						.expr(Expr::value("acme"))
+						.expr(Expr::value(self.identity.credential_id))
+						.expr(Expr::value(&self.identity.subject))
+						.expr(crate::database::text_array(vec![
+							self.identity.subject.clone(),
+							self.agent_subject.clone(),
+						]))
+						.to_owned(),
+				)
+				.build(PostgresQueryBuilder);
+			tx.execute(&sql, reinhardt::db::orm::execution::convert_values(values))
+				.await
+				.unwrap();
+
+			match seed_state {
+				SeedState::Live => {}
+				SeedState::TerminalFailed => {
+					let pending =
+						encode(&RunState::Failed(TerminalState {}), &Default::default()).unwrap();
+					native::query(
+						&Query::update()
+							.table(Alias::new("task_executions"))
+							.value(Alias::new("phase"), "FAILED")
+							.value(Alias::new("pending"), pending)
+							.and_where(Expr::col("id").eq(Expr::value(run.id)))
+							.to_string(PostgresQueryBuilder),
+					)
+					.execute(&mut *tx)
+					.await
+					.unwrap();
+				}
+				SeedState::CancelledControl => {
+					native::query(
+						&Query::update()
+							.table(Alias::new("task_executions"))
+							.value(Alias::new("control"), "CANCELLED")
+							.and_where(Expr::col("id").eq(Expr::value(run.id)))
+							.to_string(PostgresQueryBuilder),
+					)
+					.execute(&mut *tx)
+					.await
+					.unwrap();
+				}
+				SeedState::Finalizing => {
+					let tool_call = ToolCallState {
+						finalizing: true,
+						..Default::default()
+					};
+					let pending = encode(
+						&RunState::ToolCall(Box::new(tool_call)),
+						&Default::default(),
+					)
+					.unwrap();
+					native::query(
+						&Query::update()
+							.table(Alias::new("task_executions"))
+							.value(Alias::new("phase"), "TOOL_CALL")
+							.value(Alias::new("pending"), pending)
+							.and_where(Expr::col("id").eq(Expr::value(run.id)))
+							.to_string(PostgresQueryBuilder),
+					)
+					.execute(&mut *tx)
+					.await
+					.unwrap();
+				}
+				SeedState::FailureDelivery => {
+					let pending = encode(
+						&RunState::Waiting(Box::new(WaitingState::FailureDelivery {
+							target: FailureTarget::Failed,
+							wake_at: chrono::Utc::now(),
+							last_delivery_error: None,
+						})),
+						&Default::default(),
+					)
+					.unwrap();
+					native::query(
+						&Query::update()
+							.table(Alias::new("task_executions"))
+							.value(Alias::new("phase"), "WAITING")
+							.value(Alias::new("pending"), pending)
+							.and_where(Expr::col("id").eq(Expr::value(run.id)))
+							.to_string(PostgresQueryBuilder),
+					)
+					.execute(&mut *tx)
+					.await
+					.unwrap();
+				}
+			}
+			tx.commit().await.unwrap();
+			(task.id, run.id)
+		}
+	}
+
+	fn empty_saved(doc: Topology, conductor: Option<Uuid>) -> Saved {
+		let mut saved = Saved {
+			document: doc,
+			revision: 1,
+			subnode: None,
+			stream: None,
+			state: Default::default(),
+			runtime: teams::Runtime::default(),
+		};
+		saved.runtime.conductor = conductor;
+		saved
+	}
+
+	fn add_completed_item(
+		saved: &mut Saved,
+		queue: &str,
+		member: &str,
+		item_id: &str,
+		wave: &str,
+		child_task: Uuid,
+		recipient: &str,
+	) -> Uuid {
+		let doc = saved.document.clone();
+		let q_rt = saved.runtime.queues.entry(queue.into()).or_insert_with(|| {
+			let slot = QueuedSlot {
+				queue: queue.into(),
+				members: BTreeSet::from([member.into()]),
+				entries: BTreeSet::from([member.into()]),
+				exits: BTreeSet::from([member.into()]),
+				upstream: BTreeSet::new(),
+			};
+			WorkQueueRuntime::new(queue, Some(1), slot)
+		});
+		q_rt.state
+			.enqueue_wave(
+				member,
+				Some(wave.into()),
+				vec![QueueItemSpec {
+					item_id: item_id.into(),
+					instruction: format!("process {item_id}"),
+					inputs: vec![],
+					completion_criteria: None,
+					evidence_requirements: vec![],
+				}],
+			)
+			.unwrap();
+		assert_eq!(
+			q_rt.state.next_dispatch_batch(DispatchAdmission {
+				budget_refused: false,
+				capacity_waiting: false,
+				now: chrono::Utc::now(),
+			}),
+			[item_id]
+		);
+		q_rt.state.bind_child_task(item_id, child_task);
+		q_rt.state.record_success(item_id, None, None);
+		let delivery_id = Uuid::new_v4();
+		let mut exec = ItemExecution::new(item_id, 1, BTreeSet::from([member.into()]));
+		exec.phase = ItemPhase::Completed;
+		exec.document = Some(doc);
+		exec.push_event("complete", None, None, None, None, None, None);
+		exec.deliveries
+			.insert(delivery_id, Delivery::new(recipient.into(), None));
+		q_rt.executions.insert(item_id.into(), exec);
+		delivery_id
+	}
+
+	async fn run_input_count(tx: &mut dyn TransactionExecutor, run_id: Uuid) -> i64 {
+		native::query_scalar::<i64>(
+			&Query::select()
+				.expr(Func::count(Expr::col("seq").into()))
+				.from(Alias::new("run_inputs"))
+				.and_where(Expr::col("run_id").eq(Expr::value(run_id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(tx)
+		.await
+		.unwrap()
+	}
+
+	#[rstest::rstest]
+	#[case::closing(SeedState::Finalizing, BLOCKER_CLOSING)]
+	#[case::cancelled_control(SeedState::CancelledControl, BLOCKER_ENDED)]
+	#[case::failure_delivery(SeedState::FailureDelivery, BLOCKER_ENDED)]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn closing_and_cancelled_runs_hold_delivery_without_writing_ledger(
+		#[future] database: DatabaseFixture,
+		#[case] seed_state: SeedState,
+		#[case] expected_blocker: &str,
+	) {
+		let fx = OutboxFixture::new(database.await).await;
+		let item_thread = fx.create_thread("ItemThread").await;
+		let collector_thread = fx.create_thread("CollectorThread").await;
+		let (collector_task, collector_run) = fx
+			.seed_member_run(collector_thread, "collector", seed_state)
+			.await;
+		let (item_task, _) = fx
+			.seed_member_run(item_thread, "item", SeedState::TerminalFailed)
+			.await;
+
+		let mut saved = empty_saved(collector_topology(), None);
+		saved.runtime.members.insert(
+			"collector".into(),
+			test_member(collector_task, Some(collector_run)),
+		);
+		let delivery_id = add_completed_item(
+			&mut saved,
+			"pages",
+			"worker",
+			"p1",
+			"w1",
+			item_task,
+			"collector",
+		);
+
+		let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
+		crate::transactions::gate::read_in(&mut tx).await.unwrap();
+		deliver_or_defer_item_notices(
+			&fx.store,
+			&mut tx,
+			&mut saved,
+			fx.card_id,
+			"pages",
+			"p1",
+			vec![Notice {
+				recipient: Some("collector".into()),
+				messages: vec![format!("delivery_ref: {delivery_id}\npage 1 done")],
+			}],
+		)
+		.await
+		.unwrap();
+
+		assert_eq!(run_input_count(&mut *tx, collector_run).await, 0);
+		let exec = &saved.runtime.queues["pages"].executions["p1"];
+		assert_eq!(exec.phase, ItemPhase::Completed);
+		assert!(!exec.deliveries[&delivery_id].delivered());
+		assert!(exec.deliveries[&delivery_id].waiting_for_evidence);
+		assert_eq!(exec.pending_notices.len(), 1);
+		assert!(exec.history.iter().any(|e| {
+			e.operation == "delivery_blocked"
+				&& e.to.as_deref() == Some("collector")
+				&& e.reason.as_deref() == Some(expected_blocker)
+		}));
+		assert!(!settled(&saved.document, &saved.runtime));
+
+		let verified = verified_item_deliveries(&mut *tx, &saved, "pages", "p1", exec)
+			.await
+			.unwrap();
+		assert!(!verified.all_verified);
+		assert_eq!(verified.outstanding.len(), 1);
+		assert_eq!(verified.outstanding[0]["recipient"], json!("collector"));
+		assert_eq!(verified.outstanding[0]["reason"], json!(expected_blocker));
+		tx.commit().await.unwrap();
+	}
+
+	#[rstest::rstest]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn terminal_and_missing_collector_hold_without_replaying_to_healthy_sibling(
+		#[future] database: DatabaseFixture,
+	) {
+		let fx = OutboxFixture::new(database.await).await;
+		let item_thread = fx.create_thread("ItemThread").await;
+		let sibling_thread = fx.create_thread("SiblingItemThread").await;
+		let collector_thread = fx.create_thread("CollectorThread").await;
+		let other_thread = fx.create_thread("OtherThread").await;
+		let conductor_thread = fx.create_thread("ConductorThread").await;
+
+		let (_, conductor_run) = fx
+			.seed_member_run(conductor_thread, "conductor", SeedState::Live)
+			.await;
+		let (ended_task, ended_run) = fx
+			.seed_member_run(collector_thread, "ended", SeedState::TerminalFailed)
+			.await;
+		let (other_task, other_run) = fx
+			.seed_member_run(other_thread, "other_seat", SeedState::Live)
+			.await;
+		let (item_task, _) = fx
+			.seed_member_run(item_thread, "item", SeedState::TerminalFailed)
+			.await;
+		let (sibling_item_task, _) = fx
+			.seed_member_run(sibling_thread, "sibling_item", SeedState::TerminalFailed)
+			.await;
+
+		let mut saved = empty_saved(collector_topology(), Some(conductor_run));
+		saved
+			.runtime
+			.members
+			.insert("collector".into(), test_member(ended_task, Some(ended_run)));
+		saved.runtime.members.insert(
+			"other_seat".into(),
+			test_member(other_task, Some(other_run)),
+		);
+
+		let p1_delivery = add_completed_item(
+			&mut saved,
+			"pages",
+			"worker",
+			"p1",
+			"w1",
+			item_task,
+			"collector",
+		);
+		saved
+			.runtime
+			.queues
+			.get_mut("pages")
+			.unwrap()
+			.executions
+			.get_mut("p1")
+			.unwrap()
+			.pending_notices
+			.push(PendingItemNotice {
+				recipient: Some("collector".into()),
+				messages: vec![format!("delivery_ref: {p1_delivery}\npage 1 done")],
+			});
+
+		let s1_delivery = add_completed_item(
+			&mut saved,
+			"sibling",
+			"sibling_worker",
+			"s1",
+			"w-sib",
+			sibling_item_task,
+			"other_seat",
+		);
+		saved
+			.runtime
+			.queues
+			.get_mut("sibling")
+			.unwrap()
+			.executions
+			.get_mut("s1")
+			.unwrap()
+			.pending_notices
+			.push(PendingItemNotice {
+				recipient: Some("other_seat".into()),
+				messages: vec![format!("delivery_ref: {s1_delivery}\nsibling s1 done")],
+			});
+
+		// 1. Terminal collector holds `p1` without writing to `ended_run` or replaying to
+		//    `other_seat`, while healthy sibling `s1` delivers cleanly to `other_seat`.
+		{
+			let mut access = Access::begin(&fx.store, &fx.identity).await.unwrap();
+			let changed = reconcile(&mut access, &fx.store, fx.card_id, &mut saved)
+				.await
+				.unwrap();
+			assert!(changed);
+			assert_eq!(run_input_count(&mut **access.tx, ended_run).await, 0);
+			assert_eq!(run_input_count(&mut **access.tx, other_run).await, 1);
+
+			let p1_exec = &saved.runtime.queues["pages"].executions["p1"];
+			assert_eq!(p1_exec.pending_notices.len(), 1);
+			assert!(p1_exec.history.iter().any(|e| {
+				e.operation == "delivery_blocked"
+					&& e.to.as_deref() == Some("collector")
+					&& e.reason.as_deref() == Some(BLOCKER_ENDED)
+			}));
+
+			let s1_exec = &saved.runtime.queues["sibling"].executions["s1"];
+			assert!(s1_exec.pending_notices.is_empty());
+			assert!(s1_exec.deliveries[&s1_delivery].delivered());
+			assert!(!settled(&saved.document, &saved.runtime));
+
+			let s1_contents: Vec<String> = native::query_scalar(
+				&Query::select()
+					.column(Alias::new("content"))
+					.from(Alias::new("run_inputs"))
+					.and_where(Expr::col("run_id").eq(Expr::value(other_run)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_all(&mut **access.tx)
+			.await
+			.unwrap();
+			assert_eq!(s1_contents.len(), 1);
+			assert!(s1_contents[0].contains("sibling s1 done"));
+			assert!(!s1_contents[0].contains("page 1 done"));
+			access.finish(Ok(())).await.unwrap();
+		}
+
+		// 2. Removing the collector seat holds with BLOCKER_MISSING and still never replays `p1`
+		//    or duplicates `s1` on `other_seat`.
+		let _ = saved.runtime.members.remove("collector").unwrap();
+		{
+			let mut access = Access::begin(&fx.store, &fx.identity).await.unwrap();
+			let changed = reconcile(&mut access, &fx.store, fx.card_id, &mut saved)
+				.await
+				.unwrap();
+			assert!(changed);
+			assert!(
+				saved.runtime.queues["pages"].executions["p1"]
+					.history
+					.iter()
+					.any(|e| {
+						e.operation == "delivery_blocked"
+							&& e.to.as_deref() == Some("collector")
+							&& e.reason.as_deref() == Some(BLOCKER_MISSING)
+					})
+			);
+			assert_eq!(run_input_count(&mut **access.tx, other_run).await, 1);
+			access.finish(Ok(())).await.unwrap();
+		}
+	}
+
+	#[rstest::rstest]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn reconcile_recovers_deferred_and_legacy_deliveries_idempotently(
+		#[future] database: DatabaseFixture,
+	) {
+		let fx = OutboxFixture::new(database.await).await;
+		let item_thread = fx.create_thread("ItemThread").await;
+		let collector_thread = fx.create_thread("CollectorThread").await;
+		let conductor_thread = fx.create_thread("ConductorThread").await;
+
+		let (_, conductor_run) = fx
+			.seed_member_run(conductor_thread, "conductor", SeedState::Live)
+			.await;
+		let (ended_task, _) = fx
+			.seed_member_run(collector_thread, "ended", SeedState::TerminalFailed)
+			.await;
+		let (live_task, live_run) = fx
+			.seed_member_run(collector_thread, "replacement", SeedState::Live)
+			.await;
+		let (item_task, _) = fx
+			.seed_member_run(item_thread, "item", SeedState::TerminalFailed)
+			.await;
+
+		let mut saved = empty_saved(collector_topology(), Some(conductor_run));
+		saved
+			.runtime
+			.members
+			.insert("collector".into(), test_member(live_task, Some(live_run)));
+
+		let p1_delivery = add_completed_item(
+			&mut saved,
+			"pages",
+			"worker",
+			"p1",
+			"w1",
+			item_task,
+			"collector",
+		);
+		{
+			let exec = saved
+				.runtime
+				.queues
+				.get_mut("pages")
+				.unwrap()
+				.executions
+				.get_mut("p1")
+				.unwrap();
+			exec.pending_notices.push(PendingItemNotice {
+				recipient: Some("collector".into()),
+				messages: vec![format!("delivery_ref: {p1_delivery}\npage 1 done")],
+			});
+			exec.deliveries
+				.get_mut(&p1_delivery)
+				.unwrap()
+				.waiting_for_evidence = true;
+		}
+
+		// 1. Replacement live collector receives deferred `p1` notice + ledger row once,
+		//    and repeating `reconcile` is idempotent.
+		{
+			let mut access = Access::begin(&fx.store, &fx.identity).await.unwrap();
+			let changed = reconcile(&mut access, &fx.store, fx.card_id, &mut saved)
+				.await
+				.unwrap();
+			assert!(changed);
+			assert_eq!(run_input_count(&mut **access.tx, live_run).await, 1);
+
+			let repeated = reconcile(&mut access, &fx.store, fx.card_id, &mut saved)
+				.await
+				.unwrap();
+			assert!(!repeated);
+			assert_eq!(run_input_count(&mut **access.tx, live_run).await, 1);
+
+			let exec = &saved.runtime.queues["pages"].executions["p1"];
+			assert!(exec.pending_notices.is_empty());
+			assert!(exec.deliveries[&p1_delivery].delivered());
+			assert!(settled(&saved.document, &saved.runtime));
+
+			let verified = verified_item_deliveries(&mut **access.tx, &saved, "pages", "p1", exec)
+				.await
+				.unwrap();
+			assert!(verified.all_verified);
+			assert!(verified.outstanding.is_empty());
+			access.finish(Ok(())).await.unwrap();
+		}
+
+		// 2. Legacy completed item claiming Member delivery without a `run_inputs` row stays
+		//    unverified until `reconcile` recovers it once from its keyed completion message.
+		{
+			let legacy_delivery = add_completed_item(
+				&mut saved,
+				"pages",
+				"worker",
+				"p2",
+				"w2",
+				item_task,
+				"collector",
+			);
+			let q = saved.runtime.queues.get_mut("pages").unwrap();
+			assert_eq!(q.state.items["p2"].attempts, 1);
+			let p2_exec = q.executions.get_mut("p2").unwrap();
+			p2_exec.document = None;
+			p2_exec.push_event(
+				"deliver",
+				None,
+				Some("collector".into()),
+				None,
+				None,
+				None,
+				None,
+			);
+			p2_exec
+				.deliveries
+				.get_mut(&legacy_delivery)
+				.unwrap()
+				.destination = Destination::Member {
+				task: ended_task,
+				message: Uuid::new_v4(),
+			};
+
+			let mut access = Access::begin(&fx.store, &fx.identity).await.unwrap();
+			let _ = Message::append_caused(
+				&mut **access.tx,
+				item_thread,
+				"system",
+				"legacy completion payload",
+				&super::super::item_completion_key(item_task, 1),
+				None,
+				None,
+			)
+			.await
+			.unwrap();
+			let unverified = verified_item_deliveries(
+				&mut **access.tx,
+				&saved,
+				"pages",
+				"p2",
+				&saved.runtime.queues["pages"].executions["p2"],
+			)
+			.await
+			.unwrap();
+			assert!(!unverified.all_verified);
+			assert_eq!(
+				unverified.outstanding[0]["reason"],
+				json!("missing_ledger_delivery")
+			);
+
+			let changed = reconcile(&mut access, &fx.store, fx.card_id, &mut saved)
+				.await
+				.unwrap();
+			assert!(changed);
+			assert_eq!(run_input_count(&mut **access.tx, live_run).await, 2);
+
+			let repeated = reconcile(&mut access, &fx.store, fx.card_id, &mut saved)
+				.await
+				.unwrap();
+			assert!(!repeated);
+			assert_eq!(run_input_count(&mut **access.tx, live_run).await, 2);
+
+			let recovered = verified_item_deliveries(
+				&mut **access.tx,
+				&saved,
+				"pages",
+				"p2",
+				&saved.runtime.queues["pages"].executions["p2"],
+			)
+			.await
+			.unwrap();
+			assert!(recovered.all_verified);
+			assert!(settled(&saved.document, &saved.runtime));
+			access.finish(Ok(())).await.unwrap();
+		}
+	}
+
+	#[rstest::rstest]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn reconcile_delivers_notice_held_on_cancelled_item_after_recipient_recovers(
+		#[future] database: DatabaseFixture,
+	) {
+		let fx = OutboxFixture::new(database.await).await;
+		let item_thread = fx.create_thread("ItemThread").await;
+		let collector_thread = fx.create_thread("CollectorThread").await;
+		let (collector_task, collector_run) = fx
+			.seed_member_run(collector_thread, "collector", SeedState::Live)
+			.await;
+		let (item_task, _) = fx
+			.seed_member_run(item_thread, "item", SeedState::TerminalFailed)
+			.await;
+
+		let mut saved = empty_saved(collector_topology(), None);
+		saved.runtime.members.insert(
+			"collector".into(),
+			test_member(collector_task, Some(collector_run)),
+		);
+		let delivery_id = add_completed_item(
+			&mut saved,
+			"pages",
+			"worker",
+			"p1",
+			"w1",
+			item_task,
+			"collector",
+		);
+		{
+			// A circuit breaker cancelled the item, then a pass notice was held
+			// because the collector could not receive it at that moment.
+			let q = saved.runtime.queues.get_mut("pages").unwrap();
+			q.state.items.get_mut("p1").unwrap().status = QueueItemStatus::Cancelled;
+			let exec = q.executions.get_mut("p1").unwrap();
+			exec.phase = ItemPhase::Cancelled;
+			exec.pending_notices.push(PendingItemNotice {
+				recipient: Some("collector".into()),
+				messages: vec![format!("delivery_ref: {delivery_id}\npage 1 done")],
+			});
+			exec.deliveries
+				.get_mut(&delivery_id)
+				.unwrap()
+				.waiting_for_evidence = true;
+		}
+		assert!(!settled(&saved.document, &saved.runtime));
+
+		let mut access = Access::begin(&fx.store, &fx.identity).await.unwrap();
+		let changed = reconcile(&mut access, &fx.store, fx.card_id, &mut saved)
+			.await
+			.unwrap();
+		assert!(changed);
+		assert_eq!(run_input_count(&mut **access.tx, collector_run).await, 1);
+
+		let repeated = reconcile(&mut access, &fx.store, fx.card_id, &mut saved)
+			.await
+			.unwrap();
+		assert!(!repeated);
+		assert_eq!(run_input_count(&mut **access.tx, collector_run).await, 1);
+
+		let exec = &saved.runtime.queues["pages"].executions["p1"];
+		assert_eq!(exec.phase, ItemPhase::Cancelled);
+		assert!(exec.pending_notices.is_empty());
+		assert!(exec.deliveries[&delivery_id].delivered());
+		assert!(settled(&saved.document, &saved.runtime));
+		access.finish(Ok(())).await.unwrap();
+	}
+
+	#[test]
+	fn conductor_and_node_notice_keys_carry_the_card() {
+		let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+		let raw = format!("{TEAM_NOTICE_PREFIX}queue:pages:page-1:0");
+		assert_eq!(
+			card_notice_key(first, &raw),
+			format!("{TEAM_NOTICE_PREFIX}queue:{first}:pages:page-1:0")
+		);
+		assert_eq!(
+			card_notice_key(first, &raw),
+			super::super::item_notice_key(first, "pages", "page-1", "queue", 0)
+		);
+		assert_ne!(card_notice_key(first, &raw), card_notice_key(second, &raw));
+	}
+}

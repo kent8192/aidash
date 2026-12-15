@@ -335,6 +335,16 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 		include_str!(
 			"../../../../migrations/execution/sql/forward/0290_remote_preview_read_locks.sql"
 		),
+		// Exercise upgrade and rollback on the existing function before reapplying.
+		include_str!(
+			"../../../../migrations/registry/sql/forward/0125_playbook_definition_lock.sql"
+		),
+		include_str!(
+			"../../../../migrations/registry/sql/backward/0125_playbook_definition_lock.sql"
+		),
+		include_str!(
+			"../../../../migrations/registry/sql/forward/0125_playbook_definition_lock.sql"
+		),
 	] {
 		let functions = functions.replace("public.", "lock_fixture.").replace(
 			"lock_fixture.aidash_scope_tenant()",

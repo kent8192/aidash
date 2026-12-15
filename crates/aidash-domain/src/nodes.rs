@@ -54,6 +54,32 @@ impl DeploymentId {
 			node,
 		}
 	}
+
+	/// Resolve a model-facing tool argument that names a Node in this Deployment.
+	pub fn parse_tool_node(&self, value: &str) -> Result<NodeName> {
+		if let Ok(address) = NodeAddress::parse(value) {
+			if address.deployment != *self {
+				return Err(Error::Invalid(
+					"This tool can only use Nodes of this Deployment. Use another way to reach a Node of another Deployment.".into(),
+				));
+			}
+			return Ok(address.node);
+		}
+		NodeName::parse(value).map_err(|grammar| {
+			let tail = value
+				.trim()
+				.trim_end_matches('/')
+				.rsplit(['/', ':', '\\'])
+				.next();
+			if let Some(name) = tail.and_then(|part| NodeName::parse(part).ok()) {
+				Error::Invalid(format!(r#"pass the Node name "{name}", not its address"#))
+			} else {
+				Error::Invalid(format!(
+					r#"{grammar}. Pass the Node name, for example "able-oak-abcd1234"."#
+				))
+			}
+		})
+	}
 }
 
 impl fmt::Display for DeploymentId {

@@ -25,6 +25,9 @@ def main():
     print(f"Rust shard {shard}/2: {len(selected)}/{len(names)} tests in {Path(binary).name}", flush=True)
     if not selected:
         return 0
+    # Concurrent two-node fixtures can exhaust the 10-second peer timeout under coverage.
+    if Path(binary).name.rsplit("-", 1)[0] == "scoped_remote_execution":
+        os.environ["RUST_TEST_THREADS"] = "1"
     # Multiple exact libtest filters are ORed; parameterized cases retain their
     # full names. Tests still share the normal binary-owned service fixtures.
     os.execv(binary, [binary, *arguments, "--exact", *selected])

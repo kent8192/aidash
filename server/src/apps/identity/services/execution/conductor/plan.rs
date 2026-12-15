@@ -5,10 +5,13 @@ pub(crate) mod authoring;
 #[cfg(test)]
 #[path = "plan/cache_tests.rs"]
 mod cache_tests;
+#[path = "plan/migration.rs"]
+mod migration;
 #[path = "plan/node_stops.rs"]
 pub(crate) mod node_stops;
 
 use super::*;
+use crate::authorization::access::read_lookups::PlanSources;
 use aidash_application::ports::execution::{PlanActivity, PlanTaskActivity, QueueProgress};
 use aidash_domain::threads::playbooks::{
 	FilledSeat, PendingTask, PendingTaskStatus, PlaybookItem, PlaybookUse, PlaybookView,
@@ -47,6 +50,8 @@ struct Proposal {
 	reviewer: Option<Uuid>,
 	reason: String,
 	change: Change,
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	migrations: BTreeMap<String, topology::migration::Plan>,
 	status: ProposalStatus,
 }
 
@@ -69,14 +74,38 @@ struct Confirmed {
 	by: Confirmation,
 }
 
-impl Confirmed {
-	fn matches(&self, dependency: &TaskDependency) -> bool {
-		self.task == dependency.producer
-			&& self.name == dependency.result
-			&& self.by == dependency.confirmed_by
-			&& dependency
-				.version
-				.is_none_or(|version| version == self.version)
+type ResultKey<'a> = (&'a str, &'a str, &'a Confirmation, Option<Uuid>);
+
+/// Unpinned requests match the first confirmation in plan order, while
+/// handoffs require the exact version. Build both indexes in one pass.
+struct Confirmations<'a>(BTreeMap<ResultKey<'a>, &'a Confirmed>);
+
+impl<'a> Confirmations<'a> {
+	fn new(results: &'a [Confirmed]) -> Self {
+		let mut index = BTreeMap::new();
+		for record in results {
+			for version in [None, Some(record.version)] {
+				let key = (
+					record.task.as_str(),
+					record.name.as_str(),
+					&record.by,
+					version,
+				);
+				index.entry(key).or_insert(record);
+			}
+		}
+		Self(index)
+	}
+
+	fn find(&self, dependency: &TaskDependency) -> Option<&'a Confirmed> {
+		self.0
+			.get(&(
+				dependency.producer.as_str(),
+				dependency.result.as_str(),
+				&dependency.confirmed_by,
+				dependency.version,
+			))
+			.copied()
 	}
 }
 
@@ -95,7 +124,11 @@ struct ProposalWait<'a> {
 	status: ResultWait,
 }
 
-fn proposal_waits<'a>(state: &'a State, proposal: &'a Proposal) -> Vec<ProposalWait<'a>> {
+fn proposal_waits<'a>(
+	state: &State,
+	confirmed: &Confirmations<'_>,
+	proposal: &'a Proposal,
+) -> Vec<ProposalWait<'a>> {
 	if !matches!(
 		proposal.status,
 		ProposalStatus::Reviewing | ProposalStatus::Draft
@@ -114,11 +147,7 @@ fn proposal_waits<'a>(state: &'a State, proposal: &'a Proposal) -> Vec<ProposalW
 		.flat_map(|task| {
 			task.dependencies.iter().filter_map(move |dependency| {
 				let producer = state.plan.entries.get(&dependency.producer)?;
-				let matching = state
-					.results
-					.iter()
-					.any(|result| result.matches(dependency));
-				let status = if matching {
+				let status = if confirmed.find(dependency).is_some() {
 					if dependency.version.is_some() {
 						return None;
 					}
@@ -150,15 +179,8 @@ struct ConfirmationInput {
 	message: Uuid,
 }
 
-async fn read(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<State> {
-	Ok(read_with_teams(tx, thread, None).await?.0)
-}
-
-async fn read_with_teams(
-	tx: &mut dyn TransactionExecutor,
-	thread: Uuid,
-	cache: Option<(&str, &crate::cache::JournalCache)>,
-) -> Result<(State, BTreeMap<Uuid, Option<Saved>>)> {
+/// Structural lookups do not need execution state from any Journal.
+async fn stored(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<State> {
 	let raw: Option<Value> = native::query_scalar(
 		&Query::select()
 			.column(Alias::new("task_plan"))
@@ -169,16 +191,50 @@ async fn read_with_teams(
 	.scalar_optional(&mut *tx)
 	.await?
 	.ok_or_else(|| Error::NotFound("thread".into()))?;
-	let mut state: State = raw
-		.clone()
-		.map(serde_json::from_value)
+	let mut state = raw
+		.as_ref()
+		.map(State::deserialize)
 		.transpose()?
 		.unwrap_or_default();
 	state.stored = raw;
-	let subnodes: Vec<Uuid> = state.subnodes.values().copied().collect();
-	let teams = super::journal::load_batch(tx, &subnodes, cache).await?;
-	refresh_with_teams(tx, &mut state, &teams).await?;
+	Ok(state)
+}
+
+type Teams = BTreeMap<Uuid, Saved>;
+
+/// Only valid for this read. Writers must fetch the affected streams again
+/// after applying changes, including events staged in their own transaction.
+async fn read_with_teams(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<(State, Teams)> {
+	let mut state = stored(tx, thread).await?;
+	let teams = super::journal::read_many(tx, state.subnodes.values().copied().collect()).await?;
+	refresh(tx, &mut state, &teams).await?;
 	Ok((state, teams))
+}
+
+async fn read_cached_teams(
+	tx: &mut dyn TransactionExecutor,
+	thread: Uuid,
+	deployment: &str,
+	cache: &crate::cache::JournalCache,
+) -> Result<(State, Teams)> {
+	let mut state = stored(tx, thread).await?;
+	let ids: Vec<_> = state.subnodes.values().copied().collect();
+	let teams = super::journal::load_batch(tx, &ids, deployment, cache)
+		.await?
+		.into_iter()
+		.map(|(id, team)| {
+			Ok((
+				id,
+				team.ok_or_else(|| Error::NotFound("Subnode Journal".into()))?,
+			))
+		})
+		.collect::<Result<Teams>>()?;
+	refresh(tx, &mut state, &teams).await?;
+	Ok((state, teams))
+}
+
+async fn read(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<State> {
+	Ok(read_with_teams(tx, thread).await?.0)
 }
 
 async fn write(access: &mut Access, thread: Uuid, state: &State) -> Result<()> {
@@ -248,20 +304,16 @@ async fn terminal(tx: &mut dyn TransactionExecutor, members: &teams::Runtime) ->
 }
 
 /// Read execution from the Subnode. Stopping also waits for physical acknowledgements.
-async fn refresh_with_teams(
-	tx: &mut dyn TransactionExecutor,
-	state: &mut State,
-	teams: &BTreeMap<Uuid, Option<Saved>>,
-) -> Result<()> {
+async fn refresh(tx: &mut dyn TransactionExecutor, state: &mut State, teams: &Teams) -> Result<()> {
 	for (id, entry) in &mut state.plan.entries {
 		let Some(stream) = state.subnodes.get(id) else {
 			continue;
 		};
-		let team = teams
-			.get(stream)
-			.and_then(|saved| saved.as_ref())
-			.ok_or_else(|| Error::NotFound("Subnode Journal".into()))?;
-		entry.execution = if team.state.stopped.is_some() {
+		let team = &teams[stream];
+		entry.execution = if team.state.orphaned_by.is_some() {
+			// Orphaned Work failed the team; its other work is being stopped (ADR 0216).
+			Execution::Failed
+		} else if team.state.stopped.is_some() {
 			if terminal(tx, &team.runtime).await?
 				&& stops::unended_runs(tx, &team.runtime).await?.is_empty()
 			{
@@ -297,7 +349,7 @@ pub(crate) async fn subnode_name(
 	let Some(thread) = thread else {
 		return Ok(None);
 	};
-	let state = read(tx, thread).await?;
+	let state = stored(tx, thread).await?;
 	Ok(state
 		.subnodes
 		.into_iter()
@@ -309,7 +361,7 @@ pub(crate) async fn subnode_threads(
 	tx: &mut dyn TransactionExecutor,
 	thread: Uuid,
 ) -> Result<Vec<Uuid>> {
-	Ok(read(tx, thread).await?.subnodes.into_values().collect())
+	Ok(stored(tx, thread).await?.subnodes.into_values().collect())
 }
 
 /// Whether the Task Plan on `thread` has an entry that has not ended. The
@@ -330,11 +382,8 @@ pub(crate) async fn has_active_entries(
 
 /// The member and Node Tasks the Conductor waits on. Work Queue item Tasks are
 /// left out: their results alone never wake it (#1418).
-async fn active_team_tasks(
-	tx: &mut dyn TransactionExecutor,
-	state: &State,
-) -> Result<BTreeSet<Uuid>> {
-	let subnodes: Vec<Uuid> = state
+fn active_cards(state: &State) -> impl Iterator<Item = Uuid> + '_ {
+	state
 		.plan
 		.entries
 		.iter()
@@ -343,46 +392,28 @@ async fn active_team_tasks(
 				&& matches!(entry.execution, Execution::Running | Execution::Stopping)
 		})
 		.filter_map(|(id, _)| state.subnodes.get(id).copied())
-		.collect();
-	let teams = super::journal::load_batch(tx, &subnodes, None).await?;
-	active_team_tasks_with_teams(state, &teams)
 }
 
-fn active_team_tasks_with_teams(
-	state: &State,
-	teams: &BTreeMap<Uuid, Option<Saved>>,
-) -> Result<BTreeSet<Uuid>> {
+fn active_team_tasks(state: &State, teams: &Teams) -> BTreeSet<Uuid> {
 	let mut tasks = BTreeSet::new();
-	for (id, entry) in &state.plan.entries {
-		if entry.retired.is_none()
-			&& matches!(entry.execution, Execution::Running | Execution::Stopping)
-			&& let Some(subnode) = state.subnodes.get(id)
-		{
-			let team = teams
-				.get(subnode)
-				.and_then(|saved| saved.as_ref())
-				.ok_or_else(|| Error::NotFound("Subnode Journal".into()))?;
-			tasks.extend(team.runtime.members.values().map(|member| member.task));
-			tasks.extend(team.runtime.node_tasks.keys().copied());
-		}
+	for card in active_cards(state) {
+		let team = &teams[&card];
+		tasks.extend(team.runtime.members.values().map(|member| member.task));
+		tasks.extend(team.runtime.node_tasks.keys().copied());
 	}
-	Ok(tasks)
+	tasks
 }
 
 /// Whether a running entry's team still has Work Queue items to settle.
-async fn unsettled_queues(tx: &mut dyn TransactionExecutor, state: &State) -> Result<bool> {
-	for (id, entry) in &state.plan.entries {
-		if entry.retired.is_none()
+fn unsettled_queues(state: &State, teams: &Teams) -> bool {
+	state.plan.entries.iter().any(|(id, entry)| {
+		entry.retired.is_none()
 			&& matches!(entry.execution, Execution::Running)
-			&& let Some(subnode) = state.subnodes.get(id)
-		{
-			let team = read_team(tx, *subnode).await?;
-			if team.state.has_unfinished_items() {
-				return Ok(true);
-			}
-		}
-	}
-	Ok(false)
+			&& state
+				.subnodes
+				.get(id)
+				.is_some_and(|card| teams[card].state.has_unfinished_items())
+	})
 }
 
 fn seconds_ago(
@@ -393,9 +424,9 @@ fn seconds_ago(
 }
 
 /// Per-Task times and Work Queue progress of the committed plan (#1418).
-fn task_activities_with_teams(
+fn task_activities(
+	teams: &Teams,
 	state: &State,
-	teams: &BTreeMap<Uuid, Option<Saved>>,
 	now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Vec<PlanTaskActivity>> {
 	let mut tasks = Vec::new();
@@ -406,10 +437,7 @@ fn task_activities_with_teams(
 		let mut last_change_at = entry.last_change_at;
 		let mut queue = None;
 		if let Some(subnode) = state.subnodes.get(id) {
-			let team = teams
-				.get(subnode)
-				.and_then(|saved| saved.as_ref())
-				.ok_or_else(|| Error::NotFound("Subnode Journal".into()))?;
+			let team = &teams[subnode];
 			// Work returned and items settled change the team, not the entry.
 			last_change_at = last_change_at.max(team.runtime.last_change_at);
 			if !team.runtime.queues.is_empty() {
@@ -472,25 +500,23 @@ fn not_started(state: &State) -> Vec<String> {
 		.collect()
 }
 
-/// Cached wait-logic view of the Task Plan on the Conductor's local Card.
+/// The wait logic's view of the Task Plan on the Conductor's local Card.
 pub(crate) async fn activity_cached(
 	tx: &mut dyn TransactionExecutor,
 	thread: Uuid,
 	deployment: &str,
 	cache: &crate::cache::JournalCache,
 ) -> Result<Option<PlanActivity>> {
-	let (state, teams) = read_with_teams(tx, thread, Some((deployment, cache))).await?;
+	let (state, teams) = read_cached_teams(tx, thread, deployment, cache).await?;
 	if state.plan.entries.is_empty() {
 		return Ok(None);
 	}
 	let now = chrono::Utc::now();
 	Ok(Some(PlanActivity {
 		now,
-		wait_tasks: active_team_tasks_with_teams(&state, &teams)?
-			.into_iter()
-			.collect(),
+		wait_tasks: active_team_tasks(&state, &teams).into_iter().collect(),
 		not_started: not_started(&state),
-		tasks: task_activities_with_teams(&state, &teams, now)?,
+		tasks: task_activities(&teams, &state, now)?,
 	}))
 }
 
@@ -511,7 +537,7 @@ async fn has_pending_observation(tx: &mut dyn TransactionExecutor, run: Uuid) ->
 }
 
 pub(crate) async fn require_finished(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<()> {
-	let state = read(tx, thread).await?;
+	let (state, teams) = read_with_teams(tx, thread).await?;
 	if let Some((id, _)) = state.plan.entries.iter().find(|(_, entry)| {
 		entry.retired.is_none()
 			&& !matches!(entry.execution, Execution::Finished | Execution::Stopped)
@@ -555,7 +581,7 @@ pub(crate) async fn require_finished(tx: &mut dyn TransactionExecutor, thread: U
 		.await?;
 		for (id, entry) in required {
 			let subnode = state.subnodes.get(id).copied().ok_or(Error::Forbidden)?;
-			let team = read_team(tx, subnode).await?;
+			let team = &teams[&subnode];
 			let producers = team
 				.runtime
 				.members
@@ -575,93 +601,494 @@ pub(crate) async fn require_finished(tx: &mut dyn TransactionExecutor, thread: U
 	Ok(())
 }
 
+pub(crate) const WHOLE_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+pub(crate) async fn run_with_read_timeout<T>(
+	timeout: std::time::Duration,
+	message: &str,
+	fut: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+	tokio::time::timeout(timeout, fut)
+		.await
+		.map_err(|_| Error::ReadTimeout(message.to_owned()))?
+}
+
+struct CheckedCards {
+	visible: BTreeSet<String>,
+	silent_node: Option<String>,
+}
+
+type MemberCheckHook = Box<dyn FnOnce() -> futures_util::future::BoxFuture<'static, ()> + Send>;
+
+static MEMBER_CHECK_HOOKS: std::sync::LazyLock<std::sync::Mutex<BTreeMap<Uuid, MemberCheckHook>>> =
+	std::sync::LazyLock::new(|| std::sync::Mutex::new(BTreeMap::new()));
+
+static TIMEOUT_THREADS: std::sync::LazyLock<std::sync::Mutex<BTreeSet<Uuid>>> =
+	std::sync::LazyLock::new(|| std::sync::Mutex::new(BTreeSet::new()));
+
+/// Register an async hook fired once after checking the first member of `root`
+/// during a Task Plan read. Keyed by `root` for parallel test isolation.
+#[doc(hidden)]
+pub(crate) fn on_next_member_check(root: Uuid, hook: MemberCheckHook) {
+	MEMBER_CHECK_HOOKS.lock().unwrap().insert(root, hook);
+}
+
+/// Force a real PostgreSQL `statement_timeout` (`57014`) on the next Task Plan
+/// read of `root`. Keyed by `root` for parallel test isolation.
+#[doc(hidden)]
+pub(crate) fn force_next_plan_read_timeout(root: Uuid) {
+	TIMEOUT_THREADS.lock().unwrap().insert(root);
+}
+
+async fn maybe_force_timeout(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<()> {
+	let force_timeout = TIMEOUT_THREADS
+		.lock()
+		.ok()
+		.is_some_and(|mut threads| threads.remove(&thread));
+	if force_timeout {
+		native::query("SET LOCAL statement_timeout = '10ms'")
+			.execute(&mut *tx)
+			.await?;
+		native::query("SELECT pg_sleep(0.05)")
+			.execute(&mut *tx)
+			.await?;
+	}
+	Ok(())
+}
+
+async fn batch_member_runs(
+	tx: &mut dyn TransactionExecutor,
+	run_ids: &[Uuid],
+) -> Result<BTreeMap<Uuid, aidash_domain::RunMetadata>> {
+	if run_ids.is_empty() {
+		return Ok(BTreeMap::new());
+	}
+	let rows: Vec<aidash_domain::RunMetadata> = crate::database::query_as(
+		&Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("id").is_in(run_ids.iter().copied().map(Expr::value)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(tx)
+	.await?;
+	Ok(rows.into_iter().map(|run| (run.id, run)).collect())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn member_details(
+	access: &mut Access,
+	root: Uuid,
+	card: Uuid,
+	team: &Saved,
+	attempts: &BTreeMap<Uuid, (Task, Option<Uuid>)>,
+	runs: &BTreeMap<Uuid, aidash_domain::RunMetadata>,
+	root_creators: &[String],
+	sources: &mut Option<Box<PlanSources>>,
+	silent_node: &mut Option<String>,
+) -> Result<Vec<Value>> {
+	use crate::authorization::access::RowVisibility;
+	let local = team.runtime.members.values().map(|member| {
+		(
+			member.task,
+			format!("{}@{}", member.agent.id, member.agent.version),
+			member.run,
+		)
+	});
+	let nodes = team
+		.runtime
+		.node_tasks
+		.iter()
+		.map(|(id, seat)| (*id, seat.clone(), None));
+	let mut details = Vec::new();
+	for (index, (id, agent, member_run_id)) in local.chain(nodes).enumerate() {
+		let (task, completion) = attempts.get(&id).ok_or(Error::Forbidden)?;
+		let member_run = member_run_id.and_then(|rid| runs.get(&rid));
+		let read_threads: Vec<Uuid> = member_run
+			.map(|run| run.thread_id)
+			.into_iter()
+			.chain([card, task.thread_id])
+			.collect();
+		let isolated: Vec<String> = read_threads.iter().map(Uuid::to_string).collect();
+		let mut reader = access
+			.publisher_view(access.identity.clone(), access.subjects.clone())
+			.await?;
+		reader.context = json!({
+			"thread_id": root,
+			"subnode_read_threads": read_threads,
+			"isolated_subnode_creators": root_creators,
+			"isolated_subnode_threads": isolated,
+		});
+		// Each member has a new publication authority. Only move raw rows back
+		// to the caller. Cancellation or error drops them with the view.
+		reader.read_lookups.plan = sources.take();
+		reader.begin_row();
+		let outcome = async {
+			let mut ok = reader.allowed(task.thread_id, "thread.read").await?
+				&& reader.task_visible(task).await?;
+			if ok && let Some(run) = member_run {
+				ok = reader.run_visible(run).await?;
+			}
+			Ok(ok)
+		}
+		.await;
+		let visibility = reader.classify_row(outcome).await;
+		*sources = reader.read_lookups.plan.take();
+		drop(reader);
+		if index == 0 {
+			let hook = MEMBER_CHECK_HOOKS
+				.lock()
+				.ok()
+				.and_then(|mut hooks| hooks.remove(&root));
+			if let Some(hook) = hook {
+				hook().await;
+			}
+		}
+		match visibility? {
+			RowVisibility::Visible => {}
+			RowVisibility::Hidden => continue,
+			RowVisibility::Unconfirmed(node) => {
+				silent_node.get_or_insert(node);
+				continue;
+			}
+		}
+		details.push(json!({
+			"task_id":id,"agent":agent,"status":task.status,"outcome":task.outcome,
+			"outcome_reason":task.outcome_reason,"thread_id":task.thread_id,
+			"completion_message_id":completion,
+		}));
+	}
+	Ok(details)
+}
+
 #[derive(Serialize, schemars::JsonSchema)]
 pub(crate) struct TaskPlanSnapshot {
 	playbooks: Option<PlaybookView>,
+	pub(crate) unconfirmed: bool,
 	#[serde(flatten)]
 	fields: BTreeMap<String, Value>,
 }
 
+impl TaskPlanSnapshot {
+	fn entries(&self) -> Option<&serde_json::Map<String, Value>> {
+		self.fields.get("plan")?["entries"].as_object()
+	}
+
+	fn set_activity(&mut self, mut activity: Vec<PlanTaskActivity>) {
+		let entries = self.entries();
+		activity.retain(|item| entries.is_some_and(|entries| entries.contains_key(&item.task)));
+		self.fields.insert("activity".into(), json!(activity));
+	}
+}
+
 pub(crate) async fn view(access: &mut Access, thread: Uuid) -> Result<TaskPlanSnapshot> {
-	let (state, teams) = read_with_teams(
-		&mut **access.tx,
-		thread,
-		Some((&access.node_id, &access.journal_cache)),
-	)
+	view_with_timeout(access, thread, WHOLE_READ_TIMEOUT).await
+}
+
+pub(crate) async fn view_with_timeout(
+	access: &mut Access,
+	thread: Uuid,
+	timeout: std::time::Duration,
+) -> Result<TaskPlanSnapshot> {
+	let (snapshot, _) = run_with_read_timeout(timeout, "Task Plan read timed out", async {
+		maybe_force_timeout(&mut **access.tx, thread).await?;
+		let (state, teams) = read_cached_teams(
+			&mut **access.tx,
+			thread,
+			&access.node_id,
+			&access.journal_cache,
+		)
+		.await?;
+		Box::pin(view_state(access, thread, state, teams)).await
+	})
 	.await?;
+	Ok(snapshot)
+}
+
+pub(crate) async fn view_for_conductor(
+	access: &mut Access,
+	thread: Uuid,
+) -> Result<TaskPlanSnapshot> {
+	view_for_conductor_with_timeout(access, thread, WHOLE_READ_TIMEOUT).await
+}
+
+pub(crate) async fn view_for_conductor_with_timeout(
+	access: &mut Access,
+	thread: Uuid,
+	timeout: std::time::Duration,
+) -> Result<TaskPlanSnapshot> {
+	let (snapshot, silent_node) =
+		run_with_read_timeout(timeout, "Task Plan read timed out", async {
+			maybe_force_timeout(&mut **access.tx, thread).await?;
+			let (state, teams) = read_cached_teams(
+				&mut **access.tx,
+				thread,
+				&access.node_id,
+				&access.journal_cache,
+			)
+			.await?;
+			let previous_context = if access.inherited_lease {
+				let prev = access.context.clone();
+				let mut threads: Vec<Uuid> = state.subnodes.values().copied().collect();
+				for subnode in state.subnodes.values() {
+					threads.extend(super::teams::delivery_proof_threads(access, *subnode).await?);
+				}
+				if !state.subnodes.is_empty() {
+					let card_threads: Vec<Uuid> = state.subnodes.values().copied().collect();
+					let children: Vec<Uuid> = crate::database::native::query_scalar(
+						&Query::select()
+							.column(Alias::new("id"))
+							.from(Alias::new("threads"))
+							.and_where(
+								Expr::col("tenant").eq(Expr::value(access.identity.tenant.clone())),
+							)
+							.and_where(
+								Expr::col("card_thread_id")
+									.is_in(card_threads.into_iter().map(Expr::value)),
+							)
+							.to_string(PostgresQueryBuilder),
+					)
+					.scalar_all(&mut **access.tx)
+					.await?;
+					threads.extend(children);
+				}
+				threads.sort_unstable();
+				threads.dedup();
+				access.context["subnode_read_threads"] = json!(threads);
+				Some(prev)
+			} else {
+				None
+			};
+			let result = Box::pin(view_state(access, thread, state, teams)).await;
+			if let Some(prev) = previous_context {
+				access.context = prev;
+			}
+			result
+		})
+		.await?;
+	if let Some(node) = silent_node {
+		return Err(Error::NodeUnreachable {
+			node,
+			after_effect: false,
+		});
+	}
+	Ok(snapshot)
+}
+
+async fn view_state(
+	access: &mut Access,
+	thread: Uuid,
+	mut state: State,
+	teams: Teams,
+) -> Result<(TaskPlanSnapshot, Option<String>)> {
 	let now = chrono::Utc::now();
-	let activity = task_activities_with_teams(&state, &teams, now)?;
-	let mut unended = BTreeMap::new();
+	let owner = access.thread(thread).await?.attributes["owner"] == access.identity.subject;
+	let mut sources = Some(access.new_plan_sources());
+	let (mut projection, mut silent_node) = Box::pin(project_with_status(
+		access,
+		thread,
+		&mut state,
+		Some(&teams),
+		owner,
+		&mut sources,
+	))
+	.await?;
+	// Use the same visible entries for progress and member details.
+	let activity = task_activities(&teams, &state, now)?;
+	if owner {
+		let ids = teams
+			.values()
+			.flat_map(|team| {
+				team.runtime
+					.members
+					.values()
+					.map(|member| member.task)
+					.chain(team.runtime.node_tasks.keys().copied())
+			})
+			.collect();
+		let run_ids: Vec<Uuid> = teams
+			.values()
+			.flat_map(|team| {
+				team.runtime
+					.members
+					.values()
+					.filter_map(|member| member.run)
+			})
+			.collect();
+		let attempts =
+			goals::member_attempts(&mut **access.tx, &access.identity.tenant, ids).await?;
+		let runs = batch_member_runs(&mut **access.tx, &run_ids).await?;
+		let creators = if state.subnodes.is_empty() {
+			Vec::new()
+		} else {
+			root_creators(&mut **access.tx, thread).await?
+		};
+		if let Some(entries) = projection
+			.fields
+			.get_mut("plan")
+			.and_then(|plan| plan["entries"].as_object_mut())
+		{
+			for (id, entry) in entries {
+				entry["members"] = match state.subnodes.get(id) {
+					Some(&card) => Value::Array(
+						Box::pin(member_details(
+							access,
+							thread,
+							card,
+							&teams[&card],
+							&attempts,
+							&runs,
+							&creators,
+							&mut sources,
+							&mut silent_node,
+						))
+						.await?,
+					),
+					None => json!([]),
+				};
+			}
+		}
+	}
+	if silent_node.is_some() {
+		projection.unconfirmed = true;
+	}
+	// A stopping entry names the Runs it still waits for (#1408).
 	for (id, entry) in &state.plan.entries {
 		if entry.execution == Execution::Stopping
 			&& let Some(subnode) = state.subnodes.get(id)
+			&& let Some(entry) = projection
+				.fields
+				.get_mut("plan")
+				.and_then(|plan| plan["entries"].get_mut(id))
 		{
-			let team = teams
-				.get(subnode)
-				.and_then(|saved| saved.as_ref())
-				.ok_or_else(|| Error::NotFound("Subnode Journal".into()))?;
-			unended.insert(
-				id.clone(),
-				Box::pin(stops::unended_runs(&mut **access.tx, &team.runtime)).await?,
+			entry["unended_runs"] = json!(
+				Box::pin(stops::unended_runs(
+					&mut **access.tx,
+					&teams[subnode].runtime
+				))
+				.await?
 			);
 		}
 	}
-	let mut projection = project(access, thread, state).await?;
-	// A stopping entry names the Runs it still waits for (#1408).
-	for (id, runs) in unended {
+	let recoveries =
+		super::work_queues::expert::plan_recoveries(access, thread, &state.subnodes, &teams)
+			.await?;
+	if let Some(node) = recoveries.silent_node {
+		silent_node.get_or_insert(node);
+	}
+	if silent_node.is_some() {
+		projection.unconfirmed = true;
+	}
+	for (id, list) in recoveries.entries {
 		if let Some(entry) = projection
 			.fields
 			.get_mut("plan")
 			.and_then(|plan| plan["entries"].get_mut(&id))
 		{
-			entry["unended_runs"] = json!(runs);
+			entry["expert_recoveries"] = json!(list);
 		}
 	}
+	projection
+		.fields
+		.insert("expert_recoveries".into(), json!(recoveries.all));
+	let work_pieces = migration::work_pieces(&state, &teams);
+	projection
+		.fields
+		.insert("work_pieces".into(), json!(work_pieces));
 	projection.fields.insert(
 		"observations".into(),
 		json!(observations(access, thread).await?),
 	);
 	// Elapsed times let a Conductor tell a quiet team from a stuck one (#1418).
 	projection.fields.insert("now".into(), json!(now));
-	projection.fields.insert("activity".into(), json!(activity));
-	Ok(projection)
+	projection.set_activity(activity);
+	Ok((projection, silent_node))
 }
 
-async fn project(access: &mut Access, thread: Uuid, mut state: State) -> Result<TaskPlanSnapshot> {
-	let owner = access.thread(thread).await?.attributes["owner"] == access.identity.subject;
+async fn project_with_status(
+	access: &mut Access,
+	thread: Uuid,
+	state: &mut State,
+	teams: Option<&Teams>,
+	owner: bool,
+	sources: &mut Option<Box<PlanSources>>,
+) -> Result<(TaskPlanSnapshot, Option<String>)> {
+	use crate::authorization::access::RowVisibility;
+	let mut silent_node = None;
 	if !owner {
-		let visible = visible_cards(access, &state.subnodes).await?;
-		state.subnodes.retain(|id, _| visible.contains(id));
-		filter_plan(&mut state.plan, &visible);
-		let mut visible_results = Vec::new();
-		for result in state.results {
-			if visible.contains(&result.task) {
-				match source(access, result.version).await {
-					Ok(message) if message.thread_id == result.thread => {
-						visible_results.push(result)
-					}
-					Ok(_) | Err(Error::Forbidden | Error::NotFound(_)) => {}
-					Err(error) => return Err(error),
-				}
-			}
-		}
-		state.results = visible_results;
+		let checked = Box::pin(visible_cards_checked(
+			access,
+			thread,
+			&state.subnodes,
+			teams,
+		))
+		.await?;
+		silent_node = checked.silent_node;
+		state.subnodes.retain(|id, _| checked.visible.contains(id));
+		filter_plan(&mut state.plan, &checked.visible);
 		state
 			.proposals
 			.retain(|proposal| proposal.author == access.identity.subject);
 	}
-	let mut projection = serde_json::to_value(&state)?;
+	let need_results = state
+		.results
+		.iter()
+		.any(|result| owner || state.subnodes.contains_key(&result.task));
+	let root_creators = if need_results {
+		root_creators(&mut **access.tx, thread).await?
+	} else {
+		Vec::new()
+	};
+	let mut visible_results = Vec::new();
+	for result in std::mem::take(&mut state.results) {
+		if !owner && !state.subnodes.contains_key(&result.task) {
+			continue;
+		}
+		match source(access, result.version).await {
+			Ok(message) if message.thread_id == result.thread => {
+				match result_visible(
+					access,
+					thread,
+					&root_creators,
+					state.subnodes.get(&result.task).copied(),
+					&message,
+					sources,
+				)
+				.await?
+				{
+					RowVisibility::Visible => visible_results.push(result),
+					RowVisibility::Unconfirmed(node) => {
+						silent_node.get_or_insert(node);
+					}
+					RowVisibility::Hidden => {}
+				}
+			}
+			Ok(_) => {}
+			Err(
+				error @ (Error::Forbidden | Error::NotFound(_) | Error::NodeUnreachable { .. }),
+			) => {
+				access.begin_row();
+				if let RowVisibility::Unconfirmed(node) = access.classify_row(Err(error)).await? {
+					silent_node.get_or_insert(node);
+				}
+			}
+			Err(error) => return Err(error),
+		}
+	}
+	state.results = visible_results;
+	let mut projection = serde_json::to_value(&*state)?;
 	projection
 		.as_object_mut()
 		.expect("plan state is an object")
 		.remove("draft");
+	let confirmed = Confirmations::new(&state.results);
 	for (value, proposal) in projection["proposals"]
 		.as_array_mut()
 		.into_iter()
 		.flatten()
 		.zip(&state.proposals)
 	{
-		value["waits"] = json!(proposal_waits(&state, proposal));
+		value["waits"] = json!(proposal_waits(state, &confirmed, proposal));
 		value["can_withdraw"] = json!(
 			proposal.author == access.identity.subject
 				&& matches!(
@@ -677,27 +1104,217 @@ async fn project(access: &mut Access, thread: Uuid, mut state: State) -> Result<
 			aidash_domain::threads::kanban::Ending::from_root(root.status).is_none()
 		});
 	let playbooks = playbooks_view(access, thread, &state.plan, root_open).await?;
-	Ok(TaskPlanSnapshot {
-		playbooks,
-		fields: serde_json::from_value(projection)?,
-	})
+	Ok((
+		TaskPlanSnapshot {
+			playbooks,
+			unconfirmed: silent_node.is_some(),
+			fields: serde_json::from_value(projection)?,
+		},
+		silent_node,
+	))
 }
 
+#[allow(dead_code)]
 async fn visible_cards(
 	access: &mut Access,
+	thread: Uuid,
 	cards: &BTreeMap<String, Uuid>,
 ) -> Result<BTreeSet<String>> {
+	Ok(visible_cards_checked(access, thread, cards, None)
+		.await?
+		.visible)
+}
+
+async fn root_creators(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<Vec<String>> {
+	let ids: Vec<Uuid> = crate::database::native::query_scalar(
+		&Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(tx)
+	.await?;
+	Ok(ids.into_iter().map(|id| id.to_string()).collect())
+}
+
+fn enter_subnode_isolation(
+	access: &mut Access,
+	root_creators: &[String],
+	isolated_threads: impl IntoIterator<Item = Uuid>,
+) -> serde_json::Value {
+	let previous = access.context.clone();
+	let isolated: BTreeSet<String> = isolated_threads
+		.into_iter()
+		.map(|id| id.to_string())
+		.collect();
+	access.context["isolated_subnode_creators"] = json!(root_creators);
+	access.context["isolated_subnode_threads"] = json!(isolated.into_iter().collect::<Vec<_>>());
+	previous
+}
+
+async fn visible_cards_checked(
+	access: &mut Access,
+	thread: Uuid,
+	cards: &BTreeMap<String, Uuid>,
+	teams: Option<&Teams>,
+) -> Result<CheckedCards> {
+	use crate::authorization::access::RowVisibility;
 	let mut visible = BTreeSet::new();
+	let mut silent_node = None;
+	let root_creators = if cards.is_empty() {
+		Vec::new()
+	} else {
+		root_creators(&mut **access.tx, thread).await?
+	};
 	for (id, card) in cards {
-		match access.allowed(*card, "thread.read").await {
-			Ok(true) => {
-				visible.insert(id.clone());
+		access.begin_row();
+		let thread_outcome = access.allowed(*card, "thread.read").await;
+		match access.classify_row(thread_outcome).await? {
+			RowVisibility::Visible => {}
+			RowVisibility::Hidden => continue,
+			RowVisibility::Unconfirmed(node) => {
+				silent_node.get_or_insert(node);
+				continue;
 			}
-			Ok(false) | Err(Error::Forbidden | Error::NotFound(_)) => {}
-			Err(error) => return Err(error),
+		}
+		let owned_team;
+		let team = if let Some(cached) = teams.and_then(|map| map.get(card)) {
+			cached
+		} else {
+			owned_team = read_team(&mut **access.tx, *card).await?;
+			&owned_team
+		};
+		let member_task_ids: BTreeSet<Uuid> = team
+			.runtime
+			.members
+			.values()
+			.map(|member| member.task)
+			.collect();
+		let node_task_ids: BTreeSet<Uuid> = team.runtime.node_tasks.keys().copied().collect();
+		let member_run_ids: BTreeSet<Uuid> = team
+			.runtime
+			.members
+			.values()
+			.filter_map(|member| member.run)
+			.collect();
+		let all_task_ids: Vec<Uuid> = member_task_ids
+			.iter()
+			.chain(node_task_ids.iter())
+			.copied()
+			.collect();
+		let task_filter = if all_task_ids.is_empty() {
+			Expr::col("thread_id").eq(Expr::value(*card))
+		} else {
+			Expr::col("thread_id")
+				.eq(Expr::value(*card))
+				.or(Expr::col("id").is_in(all_task_ids.iter().copied().map(Expr::value)))
+		};
+		let tasks: Vec<aidash_domain::Task> = crate::database::query_as(
+			&Query::select()
+				.column(reinhardt::query::ColumnRef::Asterisk)
+				.from(Alias::new("tasks"))
+				.and_where(task_filter)
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_all(&mut **access.tx)
+		.await?;
+		let run_filter = if member_run_ids.is_empty() {
+			Expr::col("thread_id").eq(Expr::value(*card))
+		} else {
+			Expr::col("thread_id")
+				.eq(Expr::value(*card))
+				.or(Expr::col("id").is_in(member_run_ids.iter().copied().map(Expr::value)))
+		};
+		let runs: Vec<aidash_domain::RunMetadata> = crate::database::query_as(
+			&Query::select()
+				.column(reinhardt::query::ColumnRef::Asterisk)
+				.from(Alias::new("task_executions"))
+				.and_where(run_filter)
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_all(&mut **access.tx)
+		.await?;
+		let previous_context = enter_subnode_isolation(
+			access,
+			&root_creators,
+			tasks
+				.iter()
+				.map(|task| task.thread_id)
+				.chain(runs.iter().map(|run| run.thread_id))
+				.chain(std::iter::once(*card)),
+		);
+		let checked_outcome: Result<(
+			std::collections::HashMap<Uuid, bool>,
+			std::collections::HashMap<Uuid, bool>,
+		)> = async {
+			let mut task_status = std::collections::HashMap::with_capacity(tasks.len());
+			for task in &tasks {
+				access.begin_row();
+				let outcome = access.task_visible(task).await;
+				let is_visible = match access.classify_row(outcome).await? {
+					RowVisibility::Visible => true,
+					RowVisibility::Unconfirmed(node) => {
+						silent_node.get_or_insert(node);
+						false
+					}
+					RowVisibility::Hidden => false,
+				};
+				task_status.insert(task.id, is_visible);
+			}
+			let mut run_status = std::collections::HashMap::with_capacity(runs.len());
+			for run in &runs {
+				access.begin_row();
+				let outcome = access.run_visible(run).await;
+				let is_visible = match access.classify_row(outcome).await? {
+					RowVisibility::Visible => true,
+					RowVisibility::Unconfirmed(node) => {
+						silent_node.get_or_insert(node);
+						false
+					}
+					RowVisibility::Hidden => false,
+				};
+				run_status.insert(run.id, is_visible);
+			}
+			Ok((task_status, run_status))
+		}
+		.await;
+		access.context = previous_context;
+		let (task_status, run_status) = checked_outcome?;
+		let mut checked_participants = 0usize;
+		let mut confirmed_participants = 0usize;
+		for member in team.runtime.members.values() {
+			checked_participants += 1;
+			let task_ok = task_status.get(&member.task).copied().unwrap_or(false);
+			let run_ok = member
+				.run
+				.is_none_or(|rid| run_status.get(&rid).copied().unwrap_or(false));
+			if task_ok && run_ok {
+				confirmed_participants += 1;
+			}
+		}
+		for tid in &node_task_ids {
+			checked_participants += 1;
+			if task_status.get(tid).copied().unwrap_or(false) {
+				confirmed_participants += 1;
+			}
+		}
+		let card_visible = if checked_participants > 0 {
+			confirmed_participants > 0
+		} else {
+			let checked_direct = tasks.len() + runs.len();
+			let confirmed_direct = task_status.values().filter(|ok| **ok).count()
+				+ run_status.values().filter(|ok| **ok).count();
+			checked_direct == 0 || confirmed_direct > 0
+		};
+		if card_visible {
+			visible.insert(id.clone());
 		}
 	}
-	Ok(visible)
+	Ok(CheckedCards {
+		visible,
+		silent_node,
+	})
 }
 
 fn filter_plan(plan: &mut ActivePlan, visible: &BTreeSet<String>) {
@@ -742,7 +1359,11 @@ pub(crate) async fn replay(
 	};
 	let mut state: State = serde_json::from_value(snapshot)?;
 	state.proposals.clear();
-	Ok(Some(project(access, thread, state).await?))
+	let owner = access.thread(thread).await?.attributes["owner"] == access.identity.subject;
+	let mut sources = Some(access.new_plan_sources());
+	let (projection, _) =
+		project_with_status(access, thread, &mut state, None, owner, &mut sources).await?;
+	Ok(Some(projection))
 }
 
 /// A new Conductor Run can resume reviewing proposals after an interruption.
@@ -774,8 +1395,10 @@ pub(crate) async fn propose(
 	if let Some(prior) = state.proposals.iter().find(|proposal| proposal.id == id) {
 		return Ok(json!({"proposal":id,"status":prior.status}));
 	}
-	let change = match topology::task_plan::decode_change(&serde_json::to_string(&change)?) {
-		Ok(change) => change,
+	let (change, migrations) = match topology::task_plan::decode_change_with_migrations(
+		&serde_json::to_string(&change)?,
+	) {
+		Ok(decoded) => decoded,
 		Err(violations) => return Ok(json!({"status":"refused","violations":violations})),
 	};
 	if change.revision != state.plan.revision {
@@ -797,6 +1420,7 @@ pub(crate) async fn propose(
 		reviewer: (status == ProposalStatus::Reviewing).then_some(reviewer),
 		reason: reason.into(),
 		change,
+		migrations,
 		status,
 	});
 	write(access, thread, &state).await?;
@@ -856,14 +1480,42 @@ async fn source(access: &mut Access, id: Uuid) -> Result<Message> {
 	.ok_or_else(|| Error::NotFound("Task result message".into()))
 }
 
-async fn result_visible(access: &mut Access, root: Uuid, message: &Message) -> Result<bool> {
+async fn result_visible(
+	access: &mut Access,
+	root: Uuid,
+	root_creators: &[String],
+	subnode: Option<Uuid>,
+	message: &Message,
+	sources: &mut Option<Box<PlanSources>>,
+) -> Result<crate::authorization::access::RowVisibility> {
 	let identity = access.identity.clone();
 	let subjects = access.subjects.clone();
 	let mut reader = access.publisher_view(identity, subjects).await?;
-	let threads = teams::delivery_proof_threads(&mut reader, message.thread_id).await?;
-	reader.context = json!({"thread_id":root,"subnode_read_threads":threads});
-	let thread = reader.thread(message.thread_id).await?;
-	Ok(reader.decide(&thread, "thread.read").await? && reader.message_visible(message).await?)
+	reader.read_lookups.plan = sources.take();
+	reader.begin_row();
+	let decision = async {
+		let mut threads = teams::delivery_proof_threads(&mut reader, message.thread_id).await?;
+		if let Some(card) = subnode {
+			threads.push(card);
+		}
+		let isolated: Vec<String> = subnode
+			.into_iter()
+			.chain(std::iter::once(message.thread_id))
+			.map(|id| id.to_string())
+			.collect();
+		reader.context = json!({
+			"thread_id": root,
+			"subnode_read_threads": threads,
+			"isolated_subnode_creators": root_creators,
+			"isolated_subnode_threads": isolated,
+		});
+		let thread = reader.thread(message.thread_id).await?;
+		Ok(reader.decide(&thread, "thread.read").await? && reader.message_visible(message).await?)
+	}
+	.await;
+	let visibility = reader.classify_row(decision).await;
+	*sources = reader.read_lookups.plan.take();
+	visibility
 }
 
 pub(super) async fn confirm(
@@ -874,7 +1526,7 @@ pub(super) async fn confirm(
 ) -> Result<Value> {
 	let input: ConfirmationInput = serde_json::from_value(input)?;
 	aidash_domain::nonempty(&input.result, "Task result name")?;
-	let mut state = read(&mut **access.tx, run.thread_id).await?;
+	let (mut state, teams) = read_with_teams(&mut **access.tx, run.thread_id).await?;
 	let entry = state
 		.plan
 		.entries
@@ -891,7 +1543,7 @@ pub(super) async fn confirm(
 		.get(&input.task)
 		.copied()
 		.ok_or(Error::Forbidden)?;
-	let team = read_team(&mut **access.tx, subnode).await?;
+	let team = &teams[&subnode];
 	let local_result = message.run_id.is_some_and(|producer| {
 		team.runtime
 			.members
@@ -907,7 +1559,10 @@ pub(super) async fn confirm(
 			"The result must have been published by the producing Task.".into(),
 		));
 	}
-	if !result_visible(access, run.thread_id, &message).await? {
+	if !matches!(
+		result_visible(access, run.thread_id, &[], None, &message, &mut None).await?,
+		crate::authorization::access::RowVisibility::Visible
+	) {
 		return Err(Error::Forbidden);
 	}
 	if !state.results.iter().any(|record| {
@@ -1093,15 +1748,14 @@ async fn require_approvals(access: &mut Access, root: Uuid, task: &PlannedTask) 
 async fn evidence(
 	access: &mut Access,
 	root: Uuid,
-	state: &State,
+	confirmed: &Confirmations<'_>,
 	task: &PlannedTask,
 ) -> Result<Vec<Message>> {
 	let mut messages = Vec::new();
 	for dependency in &task.dependencies {
-		let record = state
-			.results
-			.iter()
-			.find(|record| dependency.version.is_some() && record.matches(dependency))
+		let record = dependency
+			.version
+			.and_then(|_| confirmed.find(dependency))
 			.ok_or_else(|| {
 				Error::Refused(format!(
 					"Task {} requires a confirmed version of {} from {}.",
@@ -1109,7 +1763,11 @@ async fn evidence(
 				))
 			})?;
 		let message = source(access, record.version).await?;
-		if message.thread_id != record.thread || !result_visible(access, root, &message).await? {
+		if message.thread_id != record.thread
+			|| !matches!(
+				result_visible(access, root, &[], None, &message, &mut None).await?,
+				crate::authorization::access::RowVisibility::Visible
+			) {
 			return Err(Error::Forbidden);
 		}
 		messages.push(message);
@@ -1401,16 +2059,18 @@ async fn apply_next_group(
 	{
 		return Ok(result);
 	}
-	let mut state = read(&mut **access.tx, run.thread_id).await?;
-	let change = match origin {
-		ApplyOrigin::Host => serde_json::from_str(document)?,
-		ApplyOrigin::Conductor => match topology::task_plan::decode_change(document) {
-			Ok(change) => change,
-			Err(violations) => return Ok(json!({"violations":violations})),
-		},
+	let (mut state, teams) = read_with_teams(&mut **access.tx, run.thread_id).await?;
+	let (change, migrations) = match origin {
+		ApplyOrigin::Host => (serde_json::from_str(document)?, BTreeMap::new()),
+		ApplyOrigin::Conductor => {
+			match topology::task_plan::decode_change_with_migrations(document) {
+				Ok(decoded) => decoded,
+				Err(violations) => return Ok(json!({"violations":violations})),
+			}
+		}
 	};
 	let departure_reasons = super::departure_reasons(&input)?;
-	if change.operations.is_empty() && input["proposal"].is_null() {
+	if change.operations.is_empty() && migrations.is_empty() && input["proposal"].is_null() {
 		if change.revision != state.plan.revision {
 			return Err(Error::Conflict("The Task Plan revision changed.".into()));
 		}
@@ -1453,10 +2113,10 @@ async fn apply_next_group(
 			.await?;
 			return Ok(result);
 		}
-		let tasks = active_team_tasks(&mut **access.tx, &state).await?;
+		let tasks = active_team_tasks(&state, &teams);
 		// Pending queue items have no child Task until dispatch (#1395).
 		if tasks.is_empty()
-			&& !unsettled_queues(&mut **access.tx, &state).await?
+			&& !unsettled_queues(&state, &teams)
 			&& !has_pending_observation(&mut **access.tx, run.id).await?
 		{
 			let setups = setup_waits(&state);
@@ -1473,11 +2133,29 @@ async fn apply_next_group(
 				"There is no active work or Duty observation to wait on.".into(),
 			));
 		}
-		return Ok(json!({
+		let recoveries = super::work_queues::expert::plan_recoveries(
+			access,
+			run.thread_id,
+			&state.subnodes,
+			&teams,
+		)
+		.await?;
+		if let Some(node) = recoveries.silent_node {
+			return Err(Error::NodeUnreachable {
+				node,
+				after_effect: false,
+			});
+		}
+		let mut response = json!({
 			"revision":state.plan.revision,"violations":[],
 			"team_tasks":tasks,"team_wait":true,"wait_seconds":3600
-		}));
+		});
+		if !recoveries.all.is_empty() {
+			response["expert_recoveries"] = json!(recoveries.all);
+		}
+		return Ok(response);
 	}
+	drop(teams);
 	recover_review(&mut state, run.id);
 	let proposal = input
 		.get("proposal")
@@ -1503,7 +2181,11 @@ async fn apply_next_group(
 			"This Task Plan proposal is no longer open.".into(),
 		));
 	}
-	let transition = match state.plan.transition(change) {
+	let migrated_tasks: BTreeSet<String> = migrations.keys().cloned().collect();
+	let transition = match state
+		.plan
+		.transition_with_migrations(change, &migrated_tasks)
+	{
 		Ok(value) => value,
 		Err(violations) => return Ok(json!({"violations":violations})),
 	};
@@ -1564,8 +2246,16 @@ async fn apply_next_group(
 			"This Thread's own team is still running. Stop it with team_stop, or add its work to the Task Plan, before starting Tasks.".into(),
 		));
 	}
+	for id in migrations.keys() {
+		if !transition.reconfigure.contains(id) {
+			return Err(Error::Refused(format!(
+				"Task {id} is not eligible for migration."
+			)));
+		}
+	}
 	let mut checked = BTreeMap::new();
 	let mut violations = Vec::new();
+	let confirmed = Confirmations::new(&state.results);
 	for id in transition.admit.iter().chain(&transition.reconfigure) {
 		let task = &transition.plan.entries[id].task;
 		let mut topology = task.topology.clone().ok_or(Error::Forbidden)?;
@@ -1575,12 +2265,23 @@ async fn apply_next_group(
 			None
 		};
 		let (errors, team) = check(access, &f.store, &mut topology, Some((f, run))).await?;
+		let valid = errors.is_empty();
 		violations.extend(errors.into_iter().map(|mut error| {
 			error.path = format!("/tasks/{id}/topology{}", error.path);
 			error
 		}));
+		if let Some(plan) = migrations.get(id.as_str()) {
+			if transition.admit.contains(id) {
+				return Err(Error::Refused(format!(
+					"Task {id} has not started yet and cannot migrate work."
+				)));
+			}
+			if valid {
+				migration::check_task(id, previous.as_ref(), &topology, plan)?;
+			}
+		}
 		require_approvals(access, run.thread_id, task).await?;
-		let messages = evidence(access, run.thread_id, &state, task).await?;
+		let messages = evidence(access, run.thread_id, &confirmed, task).await?;
 		let node_inputs = if topology.participants.iter().any(|seat| {
 			matches!(seat, Participant::Node { .. })
 				&& topology.entry_points.iter().any(|entry| entry == seat.id())
@@ -1616,16 +2317,17 @@ async fn apply_next_group(
 	}
 	for id in transition.stop {
 		let entry = &state.plan.entries[&id];
-		let subnode = state.subnodes[&id];
-		stop_task(
-			access,
-			f,
-			run,
-			subnode,
-			&id,
-			entry.stop_reason.as_deref().ok_or(Error::Forbidden)?,
-		)
-		.await?;
+		if let Some(&subnode) = state.subnodes.get(&id) {
+			stop_task(
+				access,
+				f,
+				run,
+				subnode,
+				&id,
+				entry.stop_reason.as_deref().ok_or(Error::Forbidden)?,
+			)
+			.await?;
+		}
 	}
 	let root_context = access.context.clone();
 	let root_subjects = access.subjects.clone();
@@ -1646,6 +2348,9 @@ async fn apply_next_group(
 		let revision = previous.as_ref().map_or(0, |team| team.revision);
 		let operation = format!("{key}:{id}");
 		let mut apply = json!({"revision":revision,"document":serde_json::to_string(&document)?});
+		if let Some(plan) = migrations.get(id.as_str()) {
+			apply["migration"] = serde_json::to_value(plan)?;
+		}
 		if origin == ApplyOrigin::Host
 			&& let Some(written) = input
 				.get("playbook_instructions")
@@ -1745,7 +2450,9 @@ async fn apply_next_group(
 			json!({"revision":state.plan.revision,"run_id":run.id}),
 		)
 		.await?;
-	let team_tasks = active_team_tasks(&mut **access.tx, &state).await?;
+	let current =
+		super::journal::read_many(&mut **access.tx, active_cards(&state).collect()).await?;
+	let team_tasks = active_team_tasks(&state, &current);
 	let mut result =
 		json!({"revision":state.plan.revision,"team_tasks":team_tasks,"violations":[]});
 	if !dispatch.is_empty() {
@@ -1794,6 +2501,7 @@ pub(crate) async fn commit_playbook_tasks(
 	let tasks = playbook.task_plan().map_err(Error::InvalidDocument)?;
 	let mut dispatch = Vec::new();
 	loop {
+		let confirmed = Confirmations::new(&state.results);
 		let mut operations = Vec::new();
 		let mut instructions = serde_json::Map::new();
 		for task in &tasks.tasks {
@@ -1807,11 +2515,7 @@ pub(crate) async fn commit_playbook_tasks(
 			}
 			let mut task = task.clone();
 			let ready = task.dependencies.iter_mut().all(|dependency| {
-				if let Some(confirmed) = state
-					.results
-					.iter()
-					.find(|record| record.matches(dependency))
-				{
+				if let Some(confirmed) = confirmed.find(dependency) {
 					dependency.version = Some(confirmed.version);
 					true
 				} else {
@@ -1984,7 +2688,7 @@ pub(crate) async fn playbooks(
 	}
 	let mut state = read(&mut **access.tx, thread).await?;
 	if access.thread(thread).await?.attributes["owner"] != access.identity.subject {
-		let visible = visible_cards(access, &state.subnodes).await?;
+		let visible = visible_cards(access, thread, &state.subnodes).await?;
 		filter_plan(&mut state.plan, &visible);
 	}
 	playbooks_view(access, thread, &state.plan, root_open).await
@@ -2200,21 +2904,20 @@ pub(super) async fn observe(
 		.ok_or(Error::Forbidden)?;
 	access.require_thread(duty.thread_id, "thread.read").await?;
 	if input.observation_only {
-		let state = read(&mut **access.tx, run.thread_id).await?;
+		let (_, teams) = read_cached_teams(
+			&mut **access.tx,
+			run.thread_id,
+			&access.node_id,
+			&access.journal_cache,
+		)
+		.await?;
 		let creator = duty.created_by_run_id.ok_or(Error::Forbidden)?;
-		let mut owned = false;
-		for subnode in state.subnodes.values() {
-			let team = read_team(&mut **access.tx, *subnode).await?;
-			if team
-				.runtime
+		let owned = teams.values().any(|team| {
+			team.runtime
 				.members
 				.values()
 				.any(|member| member.run == Some(creator))
-			{
-				owned = true;
-				break;
-			}
-		}
+		});
 		if !owned {
 			return Err(Error::Refused(
 				"Only a Duty created by this Task Plan may stop when its observations end.".into(),
@@ -2232,15 +2935,16 @@ pub(super) async fn observe(
 	}
 	let id = Uuid::new_v5(&run.id, format!("task-plan-observe:{key}").as_bytes());
 	register_observation(access, id, run.thread_id, run.task_id, run.id, input).await?;
-	let (state, teams) = read_with_teams(
+	let (state, teams) = read_cached_teams(
 		&mut **access.tx,
 		run.thread_id,
-		Some((&access.node_id, &access.journal_cache)),
+		&access.node_id,
+		&access.journal_cache,
 	)
 	.await?;
-	let team_tasks = active_team_tasks_with_teams(&state, &teams)?;
+	let team_tasks = active_team_tasks(&state, &teams);
 	let now = chrono::Utc::now();
-	let activity = task_activities_with_teams(&state, &teams, now)?;
+	let activity = task_activities(&teams, &state, now)?;
 	Ok(json!({
 		"wait_id":id,"team_wait":true,"wait_seconds":3600,"team_tasks":team_tasks,
 		"now":now,"activity":activity
@@ -2379,7 +3083,7 @@ mod tests {
 				}
 			}]}
 		})).unwrap();
-		let waits = proposal_waits(&state, &proposal);
+		let waits = proposal_waits(&state, &Confirmations::new(&state.results), &proposal);
 		assert_eq!(waits.len(), 1);
 		assert_eq!(waits[0].consumer, "verify");
 		assert_eq!(waits[0].dependency.result, "signed version");
@@ -2394,14 +3098,32 @@ mod tests {
 			by: Confirmation::Conductor,
 		});
 		assert_eq!(
-			proposal_waits(&state, &proposal)[0].status,
+			proposal_waits(&state, &Confirmations::new(&state.results), &proposal)[0].status,
 			ResultWait::ChooseVersion
 		);
 		let Operation::Append { task } = &mut proposal.change.operations[0] else {
 			panic!("Expected appended Task");
 		};
-		task.dependencies[0].version = Some(version);
-		assert!(proposal_waits(&state, &proposal).is_empty());
+		let later = Uuid::from_u128(1);
+		state.results.push(Confirmed {
+			task: "ledger".into(),
+			name: "signed version".into(),
+			version: later,
+			thread: Uuid::from_u128(4),
+			by: Confirmation::Conductor,
+		});
+		let confirmed = Confirmations::new(&state.results);
+		let dependency = &mut task.dependencies[0];
+		assert_eq!(confirmed.find(dependency).unwrap().version, version);
+		dependency.version = Some(later);
+		assert_eq!(
+			confirmed.find(dependency).unwrap().thread,
+			Uuid::from_u128(4)
+		);
+		dependency.confirmed_by = Confirmation::ExitPoint("writer".into());
+		assert!(confirmed.find(dependency).is_none());
+		dependency.confirmed_by = Confirmation::Conductor;
+		assert!(proposal_waits(&state, &confirmed, &proposal).is_empty());
 	}
 
 	fn entry(execution: &str, dependencies: Value) -> Value {
@@ -2411,6 +3133,36 @@ mod tests {
 			"completion_criteria": "c",
 			"dependencies": dependencies
 		}, "execution": execution})
+	}
+
+	#[test]
+	fn plan_activity_only_exposes_tasks_in_the_readers_projection() {
+		let mut plan: ActivePlan = serde_json::from_value(json!({
+			"revision": 1,
+			"entries": {
+				"private": entry("running", json!([])),
+				"shared": entry("finished", json!([]))
+			}
+		}))
+		.unwrap();
+		let activity: Vec<PlanTaskActivity> = serde_json::from_value(json!([
+			{"task": "private", "execution": "running", "started_seconds_ago": 90,
+				"queue": {"done": 2, "running": 1, "left": 3}},
+			{"task": "shared", "execution": "finished", "last_change_seconds_ago": 12}
+		]))
+		.unwrap();
+		filter_plan(&mut plan, &BTreeSet::from(["shared".into()]));
+		let mut snapshot = TaskPlanSnapshot {
+			playbooks: None,
+			fields: BTreeMap::from([("plan".into(), json!(plan))]),
+		};
+		snapshot.set_activity(activity);
+
+		let response = json!(snapshot);
+		let activity = response["activity"].as_array().unwrap();
+		assert_eq!(activity.len(), 1);
+		assert_eq!(activity[0]["task"], "shared");
+		assert_eq!(activity[0]["last_change_seconds_ago"], 12);
 	}
 
 	#[test]
@@ -2447,5 +3199,75 @@ mod tests {
 		assert_eq!(seconds_ago(chrono::Utc::now(), entry.started_at), None);
 		let at = chrono::Utc::now() - chrono::Duration::seconds(90);
 		assert_eq!(seconds_ago(chrono::Utc::now(), Some(at)), Some(90));
+	}
+
+	#[tokio::test]
+	async fn whole_read_timeout_fails_with_gateway_timeout_distinct_from_empty_plan() {
+		let outcome: Result<()> = run_with_read_timeout(
+			std::time::Duration::from_millis(10),
+			"Task Plan read timed out",
+			async {
+				tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+				Ok(())
+			},
+		)
+		.await;
+		let err = outcome.expect_err("timed out read must fail");
+		assert!(matches!(err, Error::ReadTimeout(_)), "{err:?}");
+		let app_err = aidash_application::Error::from(err);
+		assert!(
+			matches!(app_err, aidash_application::Error::Unavailable(_)),
+			"Conductor tool failure must be distinct from empty plan and ToolRetry: {app_err:?}"
+		);
+		let http_resp = Error::ReadTimeout("Topology read timed out".into()).http_response();
+		assert_eq!(http_resp.status, http::StatusCode::GATEWAY_TIMEOUT);
+	}
+
+	#[test]
+	fn proposal_preserves_optional_task_migrations_and_reports_retired_open_waits() {
+		let state: State = serde_json::from_value(json!({
+			"plan": {"revision": 2, "entries": {
+				"old": {"task": {
+					"id": "old",
+					"deliverable": "Draft",
+					"completion_criteria": "Complete"
+				}, "execution": "stopped", "retired": "Split across tasks"}
+			}},
+			"cards": {},
+			"results": []
+		}))
+		.unwrap();
+		let proposal: Proposal = serde_json::from_value(json!({
+			"id": Uuid::from_u128(9),
+			"author": "alice",
+			"reason": "Rebalance work",
+			"status": "reviewing",
+			"change": {"revision": 2, "operations": [{
+				"operation": "append",
+				"task": {
+					"id": "follow",
+					"deliverable": "Review",
+					"completion_criteria": "Approved",
+					"dependencies": [{"producer": "old", "result": "draft", "confirmed_by": "conductor"}]
+				}
+			}]},
+			"migrations": {
+				"active": {
+					"id": "mig-proposal",
+					"reason": "Move piece",
+					"evidence": "Queue wait",
+					"mappings": [{
+						"sources": ["piece-1-0"],
+						"destinations": [{"holder": "b", "instruction": "Continue"}]
+					}]
+				}
+			}
+		}))
+		.unwrap();
+		assert!(proposal.migrations.contains_key("active"));
+		let confirmed = Confirmations::new(&state.results);
+		let waits = proposal_waits(&state, &confirmed, &proposal);
+		assert_eq!(waits.len(), 1);
+		assert_eq!(waits[0].status, ResultWait::ProducerEnded);
 	}
 }

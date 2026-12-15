@@ -1,27 +1,40 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Field, useI18n } from "./ui";
 import { Hint, Alert, Notice, pairClass } from "./components/patterns";
 import { Input } from "./components/ui/input";
 import { Badge } from "./components/ui/badge";
 import { NativeSelect } from "./components/ui/native-select";
+import type { PlanModel } from "./generated/models";
+import { contextWindowValidation, parsePositiveInt } from "./task-model";
 import { dashboardContext, transportGeneration } from "./transport";
 import { planConnectionApi } from "@slots/plan-connections";
 import { usePlanConnection } from "./plan-connections";
+
+type WindowPreset = "default" | "maximum" | "custom";
 
 export function PlanModelPicker({
   tenant,
   subject,
   onNameChange,
+  onContextWindowChange,
 }: {
   tenant: string;
   subject: string;
   onNameChange: (name: string) => void;
+  onContextWindowChange?: (contextWindow: number | null) => void;
 }) {
   const { t, locale } = useI18n();
   const ja = locale === "ja-JP";
   const status = usePlanConnection(tenant, subject);
   const [chosen, choose] = useState("");
+  const [windowState, setWindowState] = useState<{
+    slug: string;
+    mode: WindowPreset;
+    custom: string;
+  }>({ slug: "", mode: "default", custom: "" });
+  const [windowAttempted, setWindowAttempted] = useState(false);
+  const windowInputRef = useRef<HTMLInputElement>(null);
   const usable =
     !status.isError &&
     status.data?.enabled === true &&
@@ -40,9 +53,56 @@ export function PlanModelPicker({
     gcTime: 0,
     retry: false,
   });
-  const model = usable
+  const model: PlanModel | undefined = usable
     ? models.data?.models.find((value) => value.slug === chosen)
     : undefined;
+  const maxContextWindow =
+    typeof model?.max_context_window === "number" &&
+    Number.isSafeInteger(model.max_context_window) &&
+    model.max_context_window >= 1
+      ? model.max_context_window
+      : null;
+  const currentMode: WindowPreset =
+    windowState.slug === chosen
+      ? windowState.mode === "maximum" && maxContextWindow === null
+        ? "default"
+        : windowState.mode
+      : "default";
+  const displayedWindow = model
+    ? currentMode === "maximum" && maxContextWindow !== null
+      ? String(maxContextWindow)
+      : currentMode === "custom"
+        ? windowState.custom
+        : String(model.context_window)
+    : windowState.slug === chosen
+      ? windowState.custom
+      : "";
+  const windowValidation = contextWindowValidation(
+    displayedWindow,
+    model ? maxContextWindow : null,
+  );
+  const windowError =
+    windowValidation.error === "invalid"
+      ? t("modelContextWindowInvalid")
+      : windowValidation.error === "exceeds_max" && maxContextWindow !== null
+        ? t("modelContextWindowExceedsMax").replace(
+            "{max}",
+            maxContextWindow.toLocaleString(locale),
+          )
+        : null;
+  const showWindowError =
+    windowError !== null && (displayedWindow.trim() !== "" || windowAttempted);
+  const validContextWindow =
+    windowError === null ? windowValidation.value : null;
+
+  useEffect(() => {
+    windowInputRef.current?.setCustomValidity(windowError ?? "");
+  }, [windowError]);
+
+  useEffect(() => {
+    onContextWindowChange?.(validContextWindow);
+  }, [validContextWindow, onContextWindowChange]);
+
   return (
     <>
       <Notice>
@@ -99,8 +159,18 @@ export function PlanModelPicker({
           value={model ? chosen : ""}
           disabled={!usable || !models.data}
           onChange={(event) => {
-            choose(event.target.value);
-            onNameChange(`chatgpt-${event.target.value}`);
+            const nextSlug = event.target.value;
+            const nextModel = models.data?.models.find(
+              (value) => value.slug === nextSlug,
+            );
+            choose(nextSlug);
+            setWindowState({
+              slug: nextSlug,
+              mode: "default",
+              custom: nextModel ? String(nextModel.context_window) : "",
+            });
+            setWindowAttempted(false);
+            onNameChange(nextSlug ? `chatgpt-${nextSlug}` : "");
           }}
         >
           <option value="">{t("choose")}</option>
@@ -119,27 +189,92 @@ export function PlanModelPicker({
             : "Review the default context window before registering this model."}
         </Notice>
       )}
-      <div className={pairClass} key={chosen}>
+      {model && maxContextWindow === null && (
+        <Notice tone="warning">{t("modelMaxContextWindowUnknown")}</Notice>
+      )}
+      <Field label={t("modelContextWindowPreset")}>
+        <NativeSelect
+          name="context_window_preset"
+          value={currentMode}
+          disabled={!model}
+          onChange={(event) => {
+            const nextMode = event.target.value as WindowPreset;
+            const currentValue =
+              currentMode === "maximum" && maxContextWindow !== null
+                ? maxContextWindow
+                : currentMode === "custom"
+                  ? (parsePositiveInt(windowState.custom) ??
+                    model?.context_window)
+                  : model?.context_window;
+            setWindowState({
+              slug: chosen,
+              mode: nextMode,
+              custom:
+                nextMode === "custom"
+                  ? String(currentValue ?? "")
+                  : windowState.custom,
+            });
+            setWindowAttempted(false);
+          }}
+        >
+          <option value="default">
+            {model
+              ? `${t("modelContextWindowDefault")} (${model.context_window.toLocaleString(locale)})`
+              : t("modelContextWindowDefault")}
+          </option>
+          {maxContextWindow !== null && (
+            <option value="maximum">
+              {`${t("modelContextWindowMaximum")} (${maxContextWindow.toLocaleString(locale)})`}
+            </option>
+          )}
+          <option value="custom">{t("modelContextWindowCustom")}</option>
+        </NativeSelect>
+      </Field>
+      <div className={pairClass}>
         <Field label={t("contextWindow")}>
           <Input
+            ref={windowInputRef}
             name="context_window"
             type="number"
             min={1}
+            step={1}
             required
-            defaultValue={model?.context_window ?? ""}
+            readOnly={Boolean(model) && currentMode !== "custom"}
+            aria-invalid={showWindowError || undefined}
+            className={
+              Boolean(model) && currentMode !== "custom"
+                ? "bg-raised font-mono text-xs"
+                : undefined
+            }
+            value={displayedWindow}
+            onChange={(event) => {
+              setWindowState({
+                slug: chosen,
+                mode: "custom",
+                custom: event.target.value,
+              });
+            }}
+            onInvalid={() => setWindowAttempted(true)}
           />
         </Field>
-        <Field label={t("modelMaxOutputTokens")}>
+        <Field label={t("modelMaxOutputTokens")} key={chosen}>
           <Input
             name="provider_max_output_tokens"
             readOnly
             type="number"
             min={1}
             required
+            className="bg-raised font-mono text-xs"
             defaultValue={model?.max_output_tokens ?? ""}
           />
         </Field>
       </div>
+      {showWindowError && <Alert>{windowError}</Alert>}
+      <input
+        type="hidden"
+        name="max_context_window"
+        value={maxContextWindow !== null ? String(maxContextWindow) : ""}
+      />
       <Field label="Reasoning Effort">
         <NativeSelect name="reasoning_effort" defaultValue="">
           <option value="">{t("modelReasoningDefault")}</option>

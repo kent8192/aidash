@@ -27,6 +27,7 @@ pub enum ItemPhase {
 	WaitingForCorrection,
 	WaitingForRecovery,
 	ReadyToJudge,
+	JudgmentHold,
 	AwaitingFold,
 	Completed,
 	Failed,
@@ -139,9 +140,50 @@ pub struct ItemSourceLink {
 	pub is_back: bool,
 }
 
+/// A seat can be replaced without replacing the Item Task.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemSource {
+	pub task: Uuid,
+	pub run: Uuid,
+	pub attempt: u32,
+}
+
+impl ItemParticipant {
+	pub fn source(&self) -> Option<ItemSource> {
+		Some(ItemSource {
+			task: self.task,
+			run: self.run?,
+			attempt: self.attempts,
+		})
+	}
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FirstReading {
+	pub participant: String,
+	pub origin: ItemSource,
+	pub image: crate::media::PageImageSelection,
+	pub text: String,
+}
+
+/// A routed answer proves what the outside expert sent, never how they obtained it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RoutedReply {
+	pub sender: String,
+	pub recipient: ItemSource,
+	pub task: Uuid,
+	pub run: Option<Uuid>,
+	pub text: String,
+}
+
 /// Isolated durable runtime state for one Work Queue Item's internal Topology (ADR 0209).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ItemExecution {
+	/// References are scoped to this execution, including when a notice batches results.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub deliveries: BTreeMap<Uuid, super::delivery::Delivery>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub submitter_task: Option<Uuid>,
 	pub item_id: String,
 	pub revision: i64,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -154,6 +196,10 @@ pub struct ItemExecution {
 	pub links: BTreeMap<String, Uuid>,
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
 	pub files: BTreeMap<String, Vec<Exchange>>,
+	/// Exchanges already delivered to a Participant's current Run. A replacement
+	/// Run cannot read them, so it receives them again under its own key.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub delivered_files: BTreeMap<String, Vec<Exchange>>,
 	pub phase: ItemPhase,
 	#[serde(default)]
 	pub work: Work,
@@ -165,6 +211,27 @@ pub struct ItemExecution {
 	pub participants: BTreeMap<String, ItemParticipant>,
 	#[serde(default)]
 	pub participant_outputs: BTreeMap<String, String>,
+	#[serde(default)]
+	pub evidence_requirements: Vec<crate::topology::EvidenceRequirement>,
+	#[serde(default)]
+	pub output_sources: BTreeMap<String, ItemSource>,
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub routed_replies: BTreeMap<String, RoutedReply>,
+	#[serde(default)]
+	pub participant_start: BTreeMap<String, u64>,
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub correction_links: BTreeMap<String, String>,
+	#[serde(default)]
+	pub readings: Vec<FirstReading>,
+	#[serde(default)]
+	pub evidence_history: Vec<serde_json::Value>,
+	#[serde(default)]
+	pub judge_generation: u64,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub judge_until: Option<chrono::DateTime<chrono::Utc>>,
+	#[serde(default)]
+	pub deferred_notices: Vec<PendingItemNotice>,
+
 	#[serde(default)]
 	pub open_requests: Vec<OpenRequest>,
 	#[serde(default)]
@@ -193,14 +260,59 @@ pub struct PendingItemNotice {
 }
 
 impl ItemExecution {
+	pub fn requirement(&self, queue: &str) -> Option<&crate::topology::AcceptanceRequirement> {
+		self.document
+			.as_ref()?
+			.load_balancing
+			.iter()
+			.find(|q| q.queue == queue)?
+			.acceptance
+			.as_ref()
+	}
+
+	pub fn acceptance_met(&self, queue: &str) -> bool {
+		let Some(required) = self.requirement(queue) else {
+			return true;
+		};
+		required.recipients.iter().all(|name| {
+			let mut matching = self
+				.deliveries
+				.values()
+				.filter(|d| d.recipient == *name)
+				.peekable();
+			matching.peek().is_some()
+				&& matching.all(|d| {
+					d.delivered()
+						&& d.state() == super::delivery::DecisionState::Accepted
+						&& (!required.require_evidence || d.verified_at_acceptance)
+				})
+		})
+	}
+
+	pub fn needs_follow_up(&self, queue: &str) -> bool {
+		self.phase == ItemPhase::Completed
+			&& (self.deliveries.values().any(|d| d.waiting_for_evidence)
+				|| !self.acceptance_met(queue)
+					&& self.deliveries.values().any(|d| {
+						!d.reported_block
+							&& self
+								.requirement(queue)
+								.is_some_and(|r| r.recipients.contains(&d.recipient))
+							&& d.state() != super::delivery::DecisionState::Accepted
+					}))
+	}
+
 	pub fn new(item_id: impl Into<String>, revision: i64, entries: BTreeSet<String>) -> Self {
 		Self {
+			deliveries: BTreeMap::new(),
+			submitter_task: None,
 			item_id: item_id.into(),
 			revision,
 			document: None,
 			playbook_instructions: BTreeMap::new(),
 			links: BTreeMap::new(),
 			files: BTreeMap::new(),
+			delivered_files: BTreeMap::new(),
 			entries,
 			phase: ItemPhase::Pending,
 			work: Default::default(),
@@ -208,6 +320,17 @@ impl ItemExecution {
 			initial_work: None,
 			participants: BTreeMap::new(),
 			participant_outputs: BTreeMap::new(),
+			evidence_requirements: Default::default(),
+			output_sources: Default::default(),
+			routed_replies: Default::default(),
+			participant_start: Default::default(),
+			correction_links: Default::default(),
+			readings: Default::default(),
+			evidence_history: Default::default(),
+			judge_generation: Default::default(),
+			judge_until: None,
+			deferred_notices: Default::default(),
+
 			open_requests: Vec::new(),
 			judge_not_yet_attempts: 0,
 			pending_cross_queue: None,
@@ -218,6 +341,73 @@ impl ItemExecution {
 			last_error: None,
 			pending_notices: Vec::new(),
 		}
+	}
+
+	pub fn record_output(&mut self, name: &str, text: String) {
+		if let Some(origin) = self
+			.participants
+			.get(name)
+			.and_then(ItemParticipant::source)
+		{
+			self.output_sources.insert(name.into(), origin);
+		} else {
+			self.output_sources.remove(name);
+		}
+		self.participant_outputs.insert(name.into(), text);
+	}
+
+	pub fn record_reply(
+		&mut self,
+		request: &str,
+		sender: &str,
+		task: Uuid,
+		run: Option<Uuid>,
+		text: &str,
+	) {
+		if let Some(open) = self
+			.open_requests
+			.iter()
+			.find(|r| r.request_id == request && r.target == sender)
+			&& let Some(recipient) = self
+				.participants
+				.get(&open.asker)
+				.and_then(ItemParticipant::source)
+			&& recipient.task == open.asker_task
+		{
+			self.routed_replies.insert(
+				request.into(),
+				RoutedReply {
+					sender: sender.into(),
+					recipient,
+					task,
+					run,
+					text: text.into(),
+				},
+			);
+		}
+	}
+
+	pub fn replace_participant(&mut self, name: &str) {
+		if let Some(old) = self
+			.participants
+			.get(name)
+			.and_then(ItemParticipant::source)
+		{
+			self.routed_replies
+				.retain(|_, reply| reply.recipient != old);
+		}
+		self.participant_start
+			.insert(name.into(), self.next_seq + 1);
+		// Exchanges are visible only to the Run they were delivered to. Queue
+		// them again, ahead of any still undelivered, for the replacement Run.
+		if let Some(mut replay) = self.delivered_files.remove(name) {
+			let pending = self.files.entry(name.into()).or_default();
+			replay.append(pending);
+			*pending = replay;
+		}
+		self.participant_outputs.remove(name);
+		self.output_sources.remove(name);
+		self.readings.retain(|r| r.participant != name);
 	}
 
 	#[allow(clippy::too_many_arguments)]
@@ -249,5 +439,34 @@ impl ItemExecution {
 			request_id,
 			reason,
 		});
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn exchange(source: Uuid) -> Exchange {
+		Exchange {
+			source,
+			thread: Uuid::new_v4(),
+			publisher: Uuid::new_v4(),
+			sender: "agent:a".into(),
+		}
+	}
+
+	#[test]
+	fn a_replacement_run_receives_every_exchange_its_predecessor_received() {
+		let (delivered, waiting) = (Uuid::new_v4(), Uuid::new_v4());
+		let mut exec = ItemExecution::new("i1", 1, BTreeSet::from(["ocr".to_owned()]));
+		exec.delivered_files
+			.insert("ocr".into(), vec![exchange(delivered)]);
+		exec.files.insert("ocr".into(), vec![exchange(waiting)]);
+
+		exec.replace_participant("ocr");
+
+		let queued: Vec<_> = exec.files["ocr"].iter().map(|e| e.source).collect();
+		assert_eq!(queued, [delivered, waiting]);
+		assert!(exec.delivered_files.is_empty());
 	}
 }
