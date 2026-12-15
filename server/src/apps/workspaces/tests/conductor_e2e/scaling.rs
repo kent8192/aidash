@@ -36,8 +36,8 @@ fn queue_document(items: usize) -> Value {
 			"why": "Scale items by provider responses"
 		}],
 		"entry_points": ["worker"],
-		"exit_points": ["worker"],
-		"why_entry_exit": "Each item runs through worker and returns to the Conductor"
+		"exit_points": ["boundary"],
+		"why_entry_exit": "The worker processes each item and the boundary returns its result."
 	})
 }
 
@@ -66,8 +66,25 @@ fn item_of(text: &str) -> Option<String> {
 }
 
 fn serve(plan: Shared) -> impl FnMut(&Value) -> Option<Value> + Send + 'static {
+	let mut collected = 0;
 	move |body| {
 		let text = body.to_string();
+		// The queue's outgoing Pass wakes a separate Participant. Its notice
+		// quotes the Item ID but this is not another item model response.
+		if body["tools"].as_array().is_some_and(|tools| {
+			tools
+				.iter()
+				.any(|tool| tool["function"]["name"] == "work_return")
+		}) {
+			if text.contains("team_settled") {
+				return Some(say("Finished collecting results."));
+			}
+			collected += 1;
+			return Some(call(
+				"work_return",
+				json!({"content":format!("Collected result {collected}.")}),
+			));
+		}
 		let mut plan = plan.lock().unwrap();
 		let item = item_of(&text).filter(|_| !text.contains("goal_propose"));
 		let Some(item) = item else {
