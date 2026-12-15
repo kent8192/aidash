@@ -835,9 +835,14 @@ async fn broker_absence_reconnect_and_empty_storage_preserve_accepted_work(
 	prepared: PreparedActivationFuture,
 	#[future(awt)]
 	#[from(initial_process)]
-	#[with(prepared.clone(), "serve", 0, false, false)]
+	#[with(prepared.clone(), "server", 0, false, false)]
+	server: Process,
+	#[future(awt)]
+	#[from(initial_process)]
+	#[with(prepared.clone(), "worker", 0, false, false)]
 	process: Process,
 ) {
+	let mut server = server;
 	let mut process = process;
 
 	let prepared = prepared.await;
@@ -861,6 +866,7 @@ async fn broker_absence_reconnect_and_empty_storage_preserve_accepted_work(
 		{
 			break;
 		}
+		assert!(server.child.try_wait().unwrap().is_none());
 		assert!(process.child.try_wait().unwrap().is_none());
 		assert!(start.elapsed() < Duration::from_secs(60));
 		tokio::time::sleep(Duration::from_millis(25)).await;
@@ -870,7 +876,7 @@ async fn broker_absence_reconnect_and_empty_storage_preserve_accepted_work(
 	assert!(count(&f, "claim_source = 'recovery'").await > 0);
 	assert_eq!(count(&f, "claim_source = 'notification'").await, 0);
 	online.send_replace(true);
-	process.ready().await;
+	tokio::join!(server.ready(), process.ready());
 	let second = admit(&f, &token, fresh_task(&f, &token).await).await;
 	complete(&f, second).await;
 	assert!(count(&f, "claim_source = 'notification'").await > 0);
@@ -952,7 +958,7 @@ async fn broker_absence_reconnect_and_empty_storage_preserve_accepted_work(
 	// and retention expiry converge through durable publication alone.
 	process.stop();
 	drop(process);
-	let mut process = /* Act: launch/relaunch tests worker lifecycle and negative controls. */ Process::start(&f, &url, &schema, "serve", &directory, (1, true), binary.clone());
+	let mut process = /* Act: launch/relaunch tests worker lifecycle and negative controls. */ Process::start(&f, &url, &schema, "worker", &directory, (1, true), binary.clone());
 	process.ready().await;
 	std::fs::write(&pause, b"pause").unwrap();
 	tokio::time::sleep(Duration::from_millis(150)).await;
@@ -1083,9 +1089,11 @@ async fn broker_absence_reconnect_and_empty_storage_preserve_accepted_work(
 	);
 	assert!(count(&f, &format!("run_id = '{fifth}' AND publication_epoch > 0")).await > 0);
 	assert_eq!(calls.load(Ordering::SeqCst), 6);
-	std::fs::write(directory.join("result.json"),serde_json::to_vec_pretty(&json!({"result":"passed","combined_pid":process.child.id(),"broker_absent_at_startup":true,"reconnected":true,"stream_deleted_and_recreated":true,"capacity_refusal_kept_consumer_draining":true,"expired_notification_republished_without_recovery":true,"provider_calls":calls.load(Ordering::SeqCst)})).unwrap()).unwrap();
+	std::fs::write(directory.join("result.json"),serde_json::to_vec_pretty(&json!({"result":"passed","server_pid":server.child.id(),"worker_pid":process.child.id(),"broker_absent_at_startup":true,"reconnected":true,"stream_deleted_and_recreated":true,"capacity_refusal_kept_consumer_draining":true,"expired_notification_republished_without_recovery":true,"provider_calls":calls.load(Ordering::SeqCst)})).unwrap()).unwrap();
 	process.stop();
 	drop(process);
+	server.stop();
+	drop(server);
 	prepared._proxy.as_ref().unwrap().task.abort();
 	drop(provider);
 	restored
