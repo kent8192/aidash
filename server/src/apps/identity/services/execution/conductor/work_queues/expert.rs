@@ -1450,19 +1450,19 @@ async fn plan_recoveries_inner(
 		}
 	}
 
-	if !seen_cards.contains(&root_thread) && thread_readable(access, root_thread).await? {
-		if let Some(saved_state) = super::super::saved(access, root_thread).await?
-			&& !saved_state.runtime.queues.is_empty()
-		{
-			let liveness = inspect_open_seats(&mut **access.tx, &saved_state).await?;
-			if !liveness.is_empty() {
-				out.all.extend(collect_recoveries_from_runtime(
-					&saved_state.runtime,
-					None,
-					root_thread,
-					&liveness,
-				));
-			}
+	if !seen_cards.contains(&root_thread)
+		&& thread_readable(access, root_thread).await?
+		&& let Some(saved_state) = super::super::saved(access, root_thread).await?
+		&& !saved_state.runtime.queues.is_empty()
+	{
+		let liveness = inspect_open_seats(&mut **access.tx, &saved_state).await?;
+		if !liveness.is_empty() {
+			out.all.extend(collect_recoveries_from_runtime(
+				&saved_state.runtime,
+				None,
+				root_thread,
+				&liveness,
+			));
 		}
 	}
 

@@ -115,10 +115,8 @@ async fn start_stub_runner(state: Arc<Mutex<StubState>>) -> String {
 								.and_then(|v| Uuid::parse_str(v).ok());
 							let blocked = !s.quiescent
 								|| pod_id.is_some_and(|id| s.live_blocked_on_pods.contains(&id));
-							if blocked {
-								if let Some(id) = pod_id {
-									s.live_blocked_pods.push(id);
-								}
+							if blocked && let Some(id) = pod_id {
+								s.live_blocked_pods.push(id);
 							}
 							json!({"quiescent": !blocked})
 						}
@@ -194,12 +192,12 @@ async fn start_stub_runner(state: Arc<Mutex<StubState>>) -> String {
 
 fn pending_for_phase(phase: &str) -> Value {
 	use aidash_domain::run_state::{
-		ReadyState, ResumeState, RunState, ThinkingState, ToolCallState, WaitingState, encode,
+		ReadyState, ResumeState, RunState, ThinkingState, WaitingState, encode,
 	};
 	let state = match phase {
 		"READY" => RunState::Ready(ReadyState::default()),
 		"THINKING" => RunState::Thinking(ThinkingState::default()),
-		"TOOL_CALL" => RunState::ToolCall(Box::new(ToolCallState::default())),
+		"TOOL_CALL" => RunState::ToolCall(Box::default()),
 		"WAITING" => RunState::Waiting(Box::new(WaitingState::TaskWait {
 			wake_at: Utc::now() + chrono::Duration::minutes(30),
 			cursor: 0,
