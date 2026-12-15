@@ -459,7 +459,7 @@ fn admission_and_serialized_replay_use_the_applied_topology() {
 		thread: "a-b".into(),
 		text: "question".into(),
 	});
-	let Decision::Accepted { event, notices } = decide(&s, command(&s, ask)).unwrap() else {
+	let Decision::Accepted { event, notices, .. } = decide(&s, command(&s, ask)).unwrap() else {
 		panic!("linked ask was refused")
 	};
 	assert_eq!(notices[0].recipient.as_deref(), Some("b"));
@@ -512,7 +512,7 @@ fn breaking_a_loop_at_an_exit_point_replays_the_return() {
 	events.push(accept(&mut s, pass("a", None)));
 	let mut end = command(&s, pass("b", Some(topology::team::LoopChoice::Break)));
 	end.at = DateTime::from_timestamp(60, 0).unwrap();
-	let Decision::Accepted { event, notices } = decide(&s, end).unwrap() else {
+	let Decision::Accepted { event, notices, .. } = decide(&s, end).unwrap() else {
 		panic!("exit point could not return")
 	};
 	assert_eq!(notices[0].recipient, None);
@@ -599,7 +599,8 @@ fn queued_pass_routes_only_after_its_own_attempt_settles() {
 		})
 	));
 	events.push(accept(&mut s, settle(0, task(0, 1), done())));
-	let Decision::Accepted { event, notices } = decide(&s, command(&s, delivery)).unwrap() else {
+	let Decision::Accepted { event, notices, .. } = decide(&s, command(&s, delivery)).unwrap()
+	else {
 		panic!("completed item was refused")
 	};
 	assert_eq!(notices[0].recipient.as_deref(), Some("c"));
@@ -879,7 +880,7 @@ fn send_hold_finds_earlier_spenders_when_the_median_changes() {
 			nanocredits: if participant == "a" { 100 } else { 1 },
 		};
 		for (index, id) in order.into_iter().enumerate() {
-			let Decision::Accepted { event, notices } =
+			let Decision::Accepted { event, notices, .. } =
 				decide(&state, command(&state, cost(id))).unwrap()
 			else {
 				panic!()
@@ -919,7 +920,7 @@ fn send_hold_records_each_new_outlier_when_one_charge_lowers_the_median() {
 		events.push(accept(&mut state, cost(id, amount)));
 	}
 	assert!(state.send_holds.is_empty());
-	let Decision::Accepted { event, notices } =
+	let Decision::Accepted { event, notices, .. } =
 		decide(&state, command(&state, cost("e", 1))).unwrap()
 	else {
 		panic!()
@@ -1038,8 +1039,8 @@ fn replay_keeps_distinct_waves_and_item_work_across_interleaved_updates() {
 	let batch = take(&state);
 	events.push(accept(&mut state, batch));
 	for id in ["1", "0"] {
-		let mut delta = state.queues["q"].clone();
-		let mut exec = ItemExecution::new(id, 1, delta.state.items[id].entries.clone());
+		let prior = &state.queues["q"];
+		let mut exec = ItemExecution::new(id, 1, prior.state.items[id].entries.clone());
 		exec.push_event(
 			"ask",
 			Some("d".into()),
@@ -1049,11 +1050,19 @@ fn replay_keeps_distinct_waves_and_item_work_across_interleaved_updates() {
 			Some(format!("request-{id}")),
 			None,
 		);
-		delta.state.items.clear();
-		delta.executions = BTreeMap::from([(id.to_string(), exec)]);
+		let progress = QueueProgress {
+			executions: BTreeMap::from([(
+				id.to_string(),
+				ItemExecutionProgress::from_execution(&exec),
+			)]),
+			wave_waiters: prior.wave_waiters.clone(),
+			waiter: prior.waiter.clone(),
+			last_evaluated_at: prior.last_evaluated_at,
+			settled_trees: prior.settled_trees.clone(),
+		};
 		let change = Change::ItemsAdvanced(Box::new(ItemProgress {
 			revision: state.revision,
-			queues: BTreeMap::from([("q".into(), delta)]),
+			queues: BTreeMap::from([("q".into(), progress)]),
 			work: None,
 			draining: None,
 		}));

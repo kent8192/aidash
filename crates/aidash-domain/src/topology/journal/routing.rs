@@ -147,6 +147,7 @@ impl State {
 				.or_insert_with(|| Queue {
 					state: WorkQueueState::new(&b.queue, limit),
 					executions: BTreeMap::new(),
+					attempts: BTreeMap::new(),
 					wave_waiters: BTreeMap::new(),
 					waiter: None,
 					capacity_waiting: false,
@@ -323,7 +324,7 @@ impl State {
 					return Err(Refusal::StaleHolder);
 				}
 				let result = match node_task {
-					Some(task) if self.pending_node_stops.contains(task) => {
+					Some(task) if self.has_unconfirmed_node_stop(*task) => {
 						return Err(Refusal::Stopped);
 					}
 					Some(task) => self.work.answer_node(doc, from, *task, text),
