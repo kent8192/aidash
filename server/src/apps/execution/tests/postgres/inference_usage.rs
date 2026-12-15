@@ -1025,6 +1025,9 @@ async fn cache_report(store: &Store, filter: serde_json::Value) -> serde_json::V
 #[tokio::test]
 async fn evaluation_export_keeps_usage_and_recovery_without_private_context(
 	#[future(awt)]
+	#[from(super::management::management_process)]
+	_process_slot: tokio::sync::SemaphorePermit<'static>,
+	#[future(awt)]
 	#[from(store)]
 	_store_fixture: StoreFixture,
 ) {
@@ -1105,6 +1108,9 @@ async fn evaluation_export_keeps_usage_and_recovery_without_private_context(
 #[rstest::rstest]
 #[tokio::test]
 async fn summary_dispatch_proof_is_atomic_and_independent_from_compaction_outcome(
+	#[future(awt)]
+	#[from(super::management::management_process)]
+	_process_slot: tokio::sync::SemaphorePermit<'static>,
 	#[future(awt)]
 	#[from(store)]
 	_store_fixture: StoreFixture,
@@ -1650,6 +1656,9 @@ async fn cache_history_compares_each_memory_role_to_its_own_previous_attempt(
 #[rstest::rstest]
 #[tokio::test]
 async fn cache_evidence_rolls_up_once_and_expires_independently_of_usage(
+	#[future(awt)]
+	#[from(super::management::management_process)]
+	_process_slot: tokio::sync::SemaphorePermit<'static>,
 	#[future(awt)]
 	#[from(store)]
 	fixture: StoreFixture,
