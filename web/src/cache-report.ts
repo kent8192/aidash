@@ -38,6 +38,7 @@ function rate(value: unknown) {
     unknown: count(item.unknown),
     rate: ratio(item.rate),
     lowerBound: ratio(item.lower_bound),
+    upperBound: ratio(item.upper_bound),
     verdict,
   };
 }

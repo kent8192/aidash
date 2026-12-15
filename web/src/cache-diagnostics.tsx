@@ -75,7 +75,11 @@ function Results({ report }: { report: CacheReport }) {
               <TableRow key={key}>
                 <TableCell>{t("cache_" + key)}</TableCell>
                 <TableCell>{show(row.rate)}</TableCell>
-                <TableCell>{show(row.lowerBound)}</TableCell>
+                <TableCell>
+                  {row.lowerBound === row.upperBound
+                    ? show(row.lowerBound)
+                    : show(row.lowerBound) + " – " + show(row.upperBound)}
+                </TableCell>
                 <TableCell>
                   {counts(row.numerator, row.denominator)}{" "}
                   {t(key === "preservation" ? "cacheBytes" : "cacheTokens")}

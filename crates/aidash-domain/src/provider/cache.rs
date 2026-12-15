@@ -203,6 +203,7 @@ pub struct Rate {
 	pub unknown: u64,
 	pub rate: Option<f64>,
 	pub lower_bound: Option<f64>,
+	pub upper_bound: Option<f64>,
 	pub verdict: Verdict,
 }
 
@@ -270,6 +271,7 @@ impl Counter {
 			unknown: self.unknown,
 			rate: (self.unknown == 0 && d > 0).then(|| n as f64 / d as f64),
 			lower_bound: bounded.then(|| n as f64 / total as f64),
+			upper_bound: bounded.then(|| (n + allowance) as f64 / total as f64),
 			verdict,
 		}
 	}
@@ -407,6 +409,7 @@ mod tests {
 	fn missing_usage_and_missing_diagnostics_do_not_pass() {
 		let mut totals = Totals::default();
 		assert_eq!(totals.hit.report(95).verdict, Verdict::Insufficient);
+		assert_eq!(totals.hit.report(95).upper_bound, None);
 		totals.observe(
 			Some(100_000),
 			Some(95_000),
@@ -429,8 +432,13 @@ mod tests {
 			Some(95_000.0 / 101_000.0)
 		);
 		assert_eq!(totals.hit.report(95).verdict, Verdict::Insufficient);
+		assert_eq!(
+			totals.hit.report(95).upper_bound,
+			Some(96_000.0 / 101_000.0)
+		);
 		totals.observe(None, None, None);
 		assert_eq!(totals.hit.report(95).lower_bound, None);
+		assert_eq!(totals.hit.report(95).upper_bound, None);
 		assert_eq!(totals.preservation.report(100).verdict, Verdict::Miss);
 		assert_eq!(totals.diagnostics, 2);
 	}

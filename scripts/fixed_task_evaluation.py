@@ -1481,6 +1481,7 @@ def prefix_metrics(records):
                     allowance += upper
         total = denominator + allowance
         lower = numerator / total if bounded and total else None
+        upper = (numerator + allowance) / total if bounded and total else None
         verdict = "insufficient"
         if lower is not None and denominator and numerator * 100 >= threshold * total:
             verdict = "pass"
@@ -1489,7 +1490,7 @@ def prefix_metrics(records):
             verdict = "miss"
         return {"numerator": numerator, "denominator": denominator, "unknown": unknown,
                 "rate": numerator / denominator if denominator and not unknown else None,
-                "lower_bound": lower, "verdict": verdict}
+                "lower_bound": lower, "upper_bound": upper, "verdict": verdict}
 
     preservation = ratio(((d.get("preserved_bytes"), d.get("required_bytes"), None)
                           for _, d in observations), 100)

@@ -1118,9 +1118,11 @@ class CacheReuseTest(unittest.TestCase):
         def hit():
             return evaluation.cache_reuse([first, missing])["prefix_metrics"]["hit"]
         self.assertIsNone(hit()["lower_bound"])
+        self.assertIsNone(hit()["upper_bound"])
         self.assertEqual(hit()["verdict"], "insufficient")
         missing["cache_diagnostic"] = {"input_upper_bound": 1000}
         self.assertAlmostEqual(hit()["lower_bound"], 95000 / 101000)
+        self.assertAlmostEqual(hit()["upper_bound"], 96000 / 101000)
         self.assertIsNone(hit()["rate"])
         self.assertEqual(hit()["verdict"], "insufficient")
         first["cache_read_tokens"] = 96000

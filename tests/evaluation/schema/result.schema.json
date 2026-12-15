@@ -366,6 +366,7 @@
         "unknown",
         "rate",
         "lower_bound",
+        "upper_bound",
         "verdict"
       ],
       "properties": {
@@ -374,6 +375,11 @@
         "unknown": { "type": "integer", "minimum": 0 },
         "rate": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
         "lower_bound": {
+          "type": ["number", "null"],
+          "minimum": 0,
+          "maximum": 1
+        },
+        "upper_bound": {
           "type": ["number", "null"],
           "minimum": 0,
           "maximum": 1

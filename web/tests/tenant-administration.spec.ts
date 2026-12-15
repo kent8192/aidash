@@ -1496,14 +1496,15 @@ test("cache diagnostics preserve unknown usage and send only submitted filters",
     denominator: 100000,
     rate: null,
     lower_bound: 95000 / 101000,
+    upper_bound: 96000 / 101000,
     unknown: 1,
     verdict: "insufficient",
   };
   const group = {
     attempts: 3,
-    diagnostics: 2,
+    diagnostics: 3,
     pre_dispatch_rejections: 0,
-    coverage: 2 / 3,
+    coverage: 1,
     hit: rate,
     reuse: {
       ...rate,
@@ -1512,6 +1513,7 @@ test("cache diagnostics preserve unknown usage and send only submitted filters",
       rate: 0,
       unknown: 0,
       lower_bound: 0,
+      upper_bound: 0,
       verdict: "miss",
     },
     preservation: {
@@ -1521,6 +1523,7 @@ test("cache diagnostics preserve unknown usage and send only submitted filters",
       rate: 1,
       unknown: 0,
       lower_bound: 1,
+      upper_bound: 1,
       verdict: "pass",
     },
     causes: { compaction: 1, provider_miss: 1, unknown: 1 },
@@ -1559,6 +1562,7 @@ test("cache diagnostics preserve unknown usage and send only submitted filters",
     .first();
   await expect(hit).toContainText("Insufficient evidence");
   await expect(hit).toContainText("94.06%");
+  await expect(hit).toContainText("95.05%");
   await expect(hit).toContainText("95,000 / 100,000");
   await expect(
     panel.getByRole("row").filter({ hasText: "Prefix reuse" }).first(),
