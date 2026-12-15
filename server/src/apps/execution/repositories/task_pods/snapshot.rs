@@ -1,13 +1,17 @@
-//! A read-only view of a live or stopped Task's upper, backed by a Runner archive.
+//! A read-only view of a Task's upper: the archive the Runner streams in its
+//! checkpoint answer while the Layer holds its volume, else the saved copy of
+//! that archive in the blob store (#1731, ADR 0180).
 use super::*;
+use crate::apps::execution::models::task_pods::LayerCheckpoint;
 use aidash_application::ports::blob_store::BlobStore;
 use aidash_domain::capabilities::Digest;
+use aidash_domain::scratch::lifecycle::CheckpointState;
 use aidash_integrations::runner::RunnerHttp;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
-use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 #[derive(Clone, Copy, Deserialize, Debug, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -20,9 +24,25 @@ pub(super) enum Entry {
 }
 
 pub(super) struct Snapshot {
-	pub runner: RunnerHttp,
+	source: Source,
 	pub binding: TaskPlacement,
 	pub id: Uuid,
+	/// The archive, read once: its length and a temporary file holding it.
+	archive: tokio::sync::OnceCell<(u64, std::fs::File)>,
+}
+
+/// Where a Snapshot reads the Layer's upper.
+enum Source {
+	/// The Runner streams it from the Layer's volume. Boxed: the client is
+	/// several times the size of the stored variant.
+	Runner(Box<RunnerHttp>),
+	/// The volume is gone (a Stow or a Release): the saved copy, the same
+	/// archive the Runner streamed when the copy was taken.
+	Stored {
+		blobs: std::sync::Arc<dyn BlobStore>,
+		tenant: String,
+		digest: Digest,
+	},
 }
 
 /// Keeps the Runner's error typed so a caller can tell a Runner-side failure from a database one.
@@ -34,13 +54,89 @@ fn external(
 
 #[derive(Deserialize)]
 pub(super) struct Member {
-	pub path: String,
 	#[serde(flatten)]
 	pub entry: Entry,
 	pub metadata: serde_json::Value,
 }
 
 impl Snapshot {
+	fn with(source: Source, binding: TaskPlacement) -> Self {
+		Self {
+			source,
+			binding,
+			id: Uuid::new_v4(),
+			archive: tokio::sync::OnceCell::new(),
+		}
+	}
+
+	/// The upper on a volume the caller has placed, through the Runner.
+	pub fn from_volume(runner: RunnerHttp, binding: TaskPlacement) -> Self {
+		Self::with(Source::Runner(Box::new(runner)), binding)
+	}
+
+	/// The Layer's upper wherever it lives: its volume, through the Runner,
+	/// while the Layer holds one; else its saved copy. `None` when it has
+	/// neither: the Layer was Stowed without a copy (its Pod never started,
+	/// or its lost volume left none, which the Task was told) or discarded,
+	/// so its next incarnation starts fresh from its lowers and patch. A
+	/// recorded copy whose object is gone fails the read instead.
+	pub async fn of_layer(
+		store: &Store,
+		tx: &mut dyn TransactionExecutor,
+		pod: &TaskPod,
+	) -> Result<Option<Self>> {
+		let (layer, binding) = super::pinned_layer(tx, pod).await?;
+		if layer.has_volume {
+			return Ok(Some(Self::from_volume(
+				crate::bootstrap::operation_runner(store)?,
+				binding,
+			)));
+		}
+		Self::copy_of(store, tx, &layer, binding).await
+	}
+
+	/// The saved copy of a Layer without a volume; `None` while it holds
+	/// one, has no copy, or was discarded.
+	pub async fn of_copy(
+		store: &Store,
+		tx: &mut dyn TransactionExecutor,
+		pod: &TaskPod,
+	) -> Result<Option<Self>> {
+		let (layer, binding) = super::pinned_layer(tx, pod).await?;
+		if layer.has_volume {
+			return Ok(None);
+		}
+		Self::copy_of(store, tx, &layer, binding).await
+	}
+
+	async fn copy_of(
+		store: &Store,
+		tx: &mut dyn TransactionExecutor,
+		layer: &TaskLayer,
+		binding: TaskPlacement,
+	) -> Result<Option<Self>> {
+		if layer.discarded {
+			return Ok(None);
+		}
+		let Some(digest) = saved_copy(tx, layer).await? else {
+			return Ok(None);
+		};
+		Ok(Some(Self::with(
+			Source::Stored {
+				blobs: store.capabilities.blob_store().await?,
+				tenant: layer.tenant.clone(),
+				digest,
+			},
+			binding,
+		)))
+	}
+
+	/// Whether the read goes to the Runner, which checks the placement's
+	/// fence, rather than to a stored copy.
+	pub fn reads_volume(&self) -> bool {
+		matches!(self.source, Source::Runner(_))
+	}
+
 	pub async fn entries(&self) -> Result<BTreeMap<String, Entry>> {
 		Ok(self
 			.members()
@@ -51,86 +147,81 @@ impl Snapshot {
 	}
 
 	pub async fn members(&self) -> Result<BTreeMap<String, Member>> {
-		self.runner
-			.layer_snapshot(&self.binding, self.id)
-			.await
-			.map_err(external)?;
-		self.read_manifest_pages().await
+		let (len, file) = self.archive().await?;
+		read_tar_members(file, *len)
 	}
 
-	/// Capture a Runner snapshot for volume reclamation, rejecting non-local placeholders.
+	/// The members a volume reclamation reads. The Runner streams the
+	/// archive from the volume itself, so it is always local.
 	pub async fn members_for_release(&self) -> Result<BTreeMap<String, Member>> {
-		let reply = self
-			.runner
-			.layer_snapshot(&self.binding, self.id)
-			.await
-			.map_err(external)?;
-		if reply.get("local") == Some(&serde_json::Value::Bool(false)) {
-			return Err(Error::Conflict("Task Layer snapshot was not local".into()));
-		}
-		self.read_manifest_pages().await
+		self.members().await
 	}
 
-	async fn read_manifest_pages(&self) -> Result<BTreeMap<String, Member>> {
-		#[derive(Deserialize)]
-		struct Page {
-			entries: Vec<Member>,
-			next: Option<u64>,
-		}
-		let mut offset = 0;
-		let mut entries = BTreeMap::new();
-		loop {
-			let page: Page = serde_json::from_value(
-				self.runner
-					.layer_manifest(&self.binding, self.id, offset)
+	/// The Layer's upper as the Runner streams it in the checkpoint answer
+	/// (#1731), or its saved copy: the Runner stages no copy, so the server
+	/// reads the archive once into a temporary file and reads members from
+	/// there.
+	async fn archive(&self) -> Result<&(u64, std::fs::File)> {
+		self.archive
+			.get_or_try_init(|| async {
+				let runner = match &self.source {
+					Source::Runner(runner) => runner,
+					Source::Stored {
+						blobs,
+						tenant,
+						digest,
+					} => return download_verified_blob(blobs.as_ref(), tenant, *digest).await,
+				};
+				let mut reader = runner
+					.snapshot_stream(&serde_json::json!({"stint_id": self.id}), &self.binding)
 					.await
-					.map_err(external)?,
-			)?;
-			for member in page.entries {
-				if entries.insert(member.path.clone(), member).is_some() {
-					return Err(Error::Invalid("duplicate Task Layer path".into()));
-				}
-			}
-			let Some(next) = page.next else { break };
-			if next <= offset {
-				return Err(Error::Invalid("invalid snapshot cursor".into()));
-			}
-			offset = next;
-		}
-		Ok(entries)
+					.map_err(external)?;
+				let mut file = tokio::fs::File::from_std(tempfile::tempfile()?);
+				let total = tokio::io::copy(&mut reader, &mut file).await?;
+				file.flush().await?;
+				let mut file = file.into_std().await;
+				file.seek(SeekFrom::Start(0))?;
+				Ok::<_, Error>((total, file))
+			})
+			.await
 	}
 
 	pub async fn file(&self, offset: u64, size: u64) -> Result<(Digest, tokio::fs::File)> {
-		let mut file = tokio::fs::File::from_std(tempfile::tempfile()?);
-		let mut hashed = Sha256::new();
-		let mut received = 0;
-		while received < size {
-			let limit = (size - received).min(1 << 20);
-			let position = offset
-				.checked_add(received)
-				.ok_or_else(|| Error::Invalid("invalid snapshot range".into()))?;
-			let bytes = self
-				.runner
-				.layer_chunk(&self.binding, self.id, position, limit)
-				.await
-				.map_err(external)?;
-			if bytes.len() as u64 != limit {
-				return Err(Error::Invalid("truncated snapshot member".into()));
-			}
-			hashed.update(&bytes);
-			file.write_all(&bytes).await?;
-			received += limit;
+		let (len, archive) = self.archive().await?;
+		if offset.checked_add(size).is_none_or(|end| end > *len) {
+			return Err(Error::Invalid("invalid snapshot range".into()));
 		}
-		file.rewind().await?;
-		Ok((Digest::from_bytes(hashed.finalize().into()), file))
+		let (digest, file) = extract_tar_file(archive, offset, size)?;
+		Ok((digest, tokio::fs::File::from_std(file)))
 	}
+}
 
-	pub async fn release(&self) -> Result<()> {
-		self.runner
-			.release_checkpoint(&self.binding, self.id)
+/// The saved copy a Layer without a volume is read from: the copy its next
+/// placement restores, else its newest saved checkpoint (ADR 0180: Fold reads
+/// the saved checkpoint once the volume is deleted).
+pub(super) async fn saved_copy(
+	tx: &mut dyn TransactionExecutor,
+	layer: &TaskLayer,
+) -> Result<Option<Digest>> {
+	let digest = match &layer.restore {
+		Some(digest) => Some(digest.clone()),
+		None => LayerCheckpoint::objects()
+			.filter(LayerCheckpoint::field_layer_id().eq(layer.id))
+			.filter(LayerCheckpoint::field_state().eq(CheckpointState::Saved.as_str().to_owned()))
+			.all_with_executor(tx)
 			.await
-			.map_err(external)
-	}
+			.map_err(DbError::from)?
+			.into_iter()
+			.filter(|c| c.digest.is_some())
+			.max_by_key(|c| c.position)
+			.and_then(|c| c.digest),
+	};
+	digest
+		.map(|d| {
+			d.parse()
+				.map_err(|_| Error::Invalid("invalid Task Layer copy digest".into()))
+		})
+		.transpose()
 }
 
 /// Stream a blob from the durable store and verify its SHA-256 digest without
@@ -266,8 +357,8 @@ fn parse_pax_records(data: &[u8], out: &mut BTreeMap<String, String>) -> Result<
 	Ok(())
 }
 
-/// Parse a verified PAX/ustar Task Layer checkpoint archive into the same member
-/// view produced by Runner's `/v2/layer/manifest`.
+/// Parse a PAX/ustar Task Layer archive into its members; a file member
+/// names its byte range in the archive.
 pub(super) fn read_tar_members(
 	mut file: &std::fs::File,
 	total_len: u64,
@@ -487,11 +578,7 @@ pub(super) fn read_tar_members(
 				"fifo": fifo,
 				"xattrs": xattrs,
 			});
-			let member = Member {
-				path: path.clone(),
-				entry,
-				metadata,
-			};
+			let member = Member { entry, metadata };
 			if entries.insert(path, member).is_some() {
 				return Err(Error::Invalid(
 					"duplicate Task Layer path in checkpoint".into(),

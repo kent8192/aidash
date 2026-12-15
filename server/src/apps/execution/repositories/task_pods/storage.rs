@@ -16,7 +16,6 @@ use reinhardt::{
 	query::{Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use std::collections::VecDeque;
 
 pub(super) mod reconcile;
@@ -55,10 +54,12 @@ struct State {
 	mounted_capacity: u64,
 	pool_free: Option<u64>,
 	unit: u64,
-	held: bool,
 	short_since: Option<i64>,
+	/// When the write hold began; the hold itself is the storage machine's
+	/// (`TaskLayer::storage_held`).
 	hold_since: Option<i64>,
-	clear_since: Option<i64>,
+	/// The growth the storage machine is waiting for (`growing`), with what
+	/// confirms it. Bookkeeping only; cleared once the machine leaves it.
 	pending: Option<Increase>,
 	notice: Option<String>,
 }
@@ -88,7 +89,7 @@ impl State {
 }
 
 pub(super) fn notice(layer: &TaskLayer) -> Result<Option<String>> {
-	if layer.released_at.is_some() {
+	if !layer.has_volume {
 		return Ok(None);
 	}
 	Ok(State::read(layer)?.notice)
@@ -102,7 +103,7 @@ pub(crate) async fn write_hold(store: &Store, tenant: &str, task: Uuid) -> Resul
 	let layer = TaskLayer::objects()
 		.filter(TaskLayer::field_tenant().eq(tenant.to_owned()))
 		.filter(TaskLayer::field_task_id().eq(task))
-		.filter(TaskLayer::field_released_at().is_null())
+		.filter(TaskLayer::field_has_volume().eq(true))
 		.all_with_executor(&mut *tx)
 		.await
 		.map_err(DbError::from)?
@@ -111,11 +112,11 @@ pub(crate) async fn write_hold(store: &Store, tenant: &str, task: Uuid) -> Resul
 		tx.commit().await?;
 		return Ok(None);
 	};
-	let state = State::read(&layer)?;
-	if !state.held {
+	if !layer.storage_held {
 		tx.commit().await?;
 		return Ok(None);
 	}
+	let state = State::read(&layer)?;
 	// Only reconcile clears a hold, and it reads only leased Pods. Without one,
 	// holding would also block the placement of the replacement that can
 	// measure and release the hold. The new Pod's readings set it again.
@@ -376,7 +377,7 @@ pub(super) fn restoring(layer: &mut TaskLayer) -> Result<()> {
 pub(super) async fn under_pressure(tx: &mut dyn TransactionExecutor, space: Uuid) -> Result<bool> {
 	for layer in TaskLayer::objects()
 		.filter(TaskLayer::field_scratch_space_id().eq(space))
-		.filter(TaskLayer::field_released_at().is_null())
+		.filter(TaskLayer::field_has_volume().eq(true))
 		.filter(TaskLayer::field_storage_state().is_not_null())
 		.all_with_executor(tx)
 		.await

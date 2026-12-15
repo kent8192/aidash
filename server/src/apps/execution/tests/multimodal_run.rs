@@ -1411,9 +1411,16 @@ async fn file_pod(f: &mut Federation) -> TestServerGuard {
 		std::sync::Mutex::new(std::collections::BTreeMap::<(String, String), Vec<u8>>::new());
 	let instance = Uuid::new_v4();
 	let staged = std::sync::Mutex::new(std::collections::BTreeMap::<String, usize>::new());
+	// Pods this Runner ensured; the observation poll lists them as started.
+	let pods = std::sync::Mutex::new(std::collections::BTreeMap::<String, Value>::new());
 	let handler = upstream_fixtures::any_handler(move |request: reinhardt::Request| {
 		let path = request.uri.path();
-		let response = if path.starts_with("/v3/spaces/")
+		let response = if path.ends_with("/layer/checkpoint") {
+			// An empty upper: two zero blocks end the archive (#1731).
+			reinhardt::Response::ok()
+				.with_header("content-type", "application/x-tar")
+				.with_body(vec![0_u8; 1024])
+		} else if path.starts_with("/v3/spaces/")
 			&& let Some((_, digest)) = path.split_once("/base/blobs/")
 		{
 			let mut staged = staged.lock().unwrap();
@@ -1443,12 +1450,37 @@ async fn file_pod(f: &mut Federation) -> TestServerGuard {
 				"/v1/allocations/receipts" => json!({
 					"instance":instance,"receipts":[],"next_after":"","pending_evidence":0,
 				}),
-				"/v3/task-pods/leases" => {
-					json!({"observed_at":chrono::Utc::now().timestamp(),"pods":[]})
+				"/v3/task-pods/observations" => {
+					let pods: Vec<Value> = pods.lock().unwrap().values().cloned().collect();
+					let volumes: Vec<Value> = pods
+						.iter()
+						.map(|pod| json!({"task_layer_id": pod["task_layer_id"], "claim_uid": pod["claim_uid"], "bytes": null}))
+						.collect();
+					json!({"boot": Uuid::from_u128(1), "next": 0,
+						"observed_at": chrono::Utc::now().timestamp(), "complete": true,
+						"snapshot": {"pods": pods, "volumes": volumes,
+							"nodes": [{"name": "node", "uid": "n", "boot_id": "b"}]},
+						"observations": []})
 				}
-				"/v3/task-pods/leases/confirm" => json!({"confirmed":true}),
 				_ if path.ends_with("/pods/ensure") => {
-					json!({"protocol":"aidash-runner/3","pod":"pod","claim":"claim"})
+					let input = request.json::<Value>().unwrap();
+					let placement = &input["placement"];
+					let layer = placement["layer_id"]
+						.as_str()
+						.unwrap_or_default()
+						.to_owned();
+					pods.lock().unwrap().insert(
+						placement["pod_id"].as_str().unwrap_or_default().to_owned(),
+						json!({
+							"pod_id": placement["pod_id"], "task_layer_id": layer,
+							"pod_generation": placement["pod_generation"],
+							"task_generation": placement["task_generation"],
+							"uid": "pod", "node": "node", "ready": true,
+							"claim_uid": format!("claim-{layer}"),
+							"reservation": null, "capacity": null,
+						}),
+					);
+					json!({"protocol":"aidash-runner/3","pod":"pod","claim":format!("claim-{layer}")})
 				}
 				_ => {
 					let input = request
@@ -1486,8 +1518,6 @@ async fn file_pod(f: &mut Federation) -> TestServerGuard {
 							assert_eq!(input["offset"], 0);
 							json!({"data":STANDARD.encode(bytes),"size":bytes.len(),"next_offset":bytes.len(),"eof":true})
 						}
-						Some("layer/checkpoint") => json!({"local":input["snapshot"] == true}),
-						Some("layer/manifest") => json!({"entries":[],"next":null}),
 						Some("layer/release") => json!({"released":true}),
 						Some("runs/stop" | "runs/stop_sessions") => json!({"stopped": []}),
 						_ => panic!("unexpected Pod request {path}"),

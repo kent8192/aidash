@@ -495,10 +495,19 @@ pub(crate) async fn complete(
 		.await
 		.map_err(DbError::from)?
 		.pop();
+	let had_pod = pod.is_some();
+	// The upper is read where it lives: the volume, or the saved copy of a
+	// Task that ends Stowed (R4-Q2: Fold reads the saved copy). A Pod row
+	// with neither is a fresh start (Stowed without a copy): nothing was kept
+	// above the Layer's lowers and patch, as for a Layer without a Pod.
+	let snapshot = match &pod {
+		Some(pod) => Snapshot::of_layer(store, &mut **tx, pod).await?,
+		None => None,
+	};
 	let released_with_patch = layer
 		.as_ref()
-		.is_some_and(|l| l.released_at.is_some() && l.patch_version_id.is_some());
-	if pod.is_none() && waiting.is_empty() && !released_with_patch {
+		.is_some_and(|l| !l.has_volume && l.patch_version_id.is_some());
+	if snapshot.is_none() && waiting.is_empty() && !released_with_patch {
 		return Ok(());
 	}
 	if layer.is_none() {
@@ -514,25 +523,13 @@ pub(crate) async fn complete(
 			None,
 			0,
 		);
-		TaskLayer::objects()
-			.insert_with_executor(&mut **tx, &logical)
-			.await
-			.map_err(DbError::from)?;
-		layer = Some(logical);
+		layer = Some(lifecycle::insert_without_volume(tx, logical).await?);
 	}
 	let mut layer = layer.ok_or(Error::Forbidden)?;
-	let snapshot = if let Some(pod) = pod {
-		let binding = pinned_placement(&mut **tx, &pod).await?;
-		lock_generation(&mut **tx, &tenant, binding.fence).await?;
-		Some(Snapshot {
-			runner: crate::bootstrap::operation_runner(store)?,
-			binding,
-			id: Uuid::new_v4(),
-		})
-	} else {
-		None
-	};
-	let result = async {
+	if let Some(snapshot) = snapshot.as_ref().filter(|s| s.reads_volume()) {
+		lock_generation(&mut **tx, &tenant, snapshot.binding.fence).await?;
+	}
+	async {
 		let lower = stint::version(tx, layer.base_version_id).await?;
 		let ancestor =
 			load_base(store, &tenant, &lower.digest, lower.manifest_bytes as u64).await?;
@@ -581,10 +578,8 @@ pub(crate) async fn complete(
 		)
 		.await?;
 		final_children::retain(final_children, store, tx, &mut layer, &accepted).await?;
-		if snapshot.is_none()
-			&& layer.retained_version_id.is_none()
-			&& layer.result_version_id.is_none()
-		{
+		// A Layer row a Pod row still names stays; the machines release it.
+		if !had_pod && layer.retained_version_id.is_none() && layer.result_version_id.is_none() {
 			TaskLayer::objects()
 				.delete_with_executor(&mut **tx, layer.id)
 				.await
@@ -598,13 +593,7 @@ pub(crate) async fn complete(
 		bases::collect_versions(&mut **tx, space).await?;
 		Ok(())
 	}
-	.await;
-	if let Some(snapshot) = snapshot {
-		let released = snapshot.release().await;
-		result.and(released)
-	} else {
-		result
-	}
+	.await
 }
 
 /// Build the private work manifest over the parent's pinned ancestor. New Tasks
@@ -783,10 +772,7 @@ pub(super) async fn child_base(
 			inherited.as_ref(),
 			0,
 		);
-		TaskLayer::objects()
-			.insert_with_executor(&mut **tx, &logical)
-			.await
-			.map_err(DbError::from)?;
+		lifecycle::insert_without_volume(tx, logical).await?;
 		return Ok((ancestor, version, inherited, notice));
 	}
 	snapshot_of(store, tx, tenant, space, parent, base, false).await
@@ -825,10 +811,23 @@ async fn snapshot_of(
 			.await
 			.map_err(DbError::from)?
 			.pop()
-			.filter(|layer| layer.released_at.is_none() && layer.discarded_at.is_none())
+			.filter(|layer| !layer.discarded)
 	} else {
 		None
 	};
+	// The upper is read where it lives: the volume, or, for a Layer that
+	// was never folded, the saved copy a Stow left. A folded one answers
+	// from its result below.
+	let readable = match &source_layer {
+		Some(layer) if layer.has_volume => true,
+		Some(layer) if layer.result_version_id.is_none() && layer.retained_version_id.is_none() => {
+			super::snapshot::saved_copy(&mut **tx, layer)
+				.await?
+				.is_some()
+		}
+		_ => false,
+	};
+	let source_layer = source_layer.filter(|_| readable);
 	let Some((pod, source_layer)) = pod.zip(source_layer) else {
 		// A released Layer (#1384 decision 6) is read from its stored tree.
 		if let Some(layer) = TaskLayer::objects()
@@ -838,12 +837,12 @@ async fn snapshot_of(
 			.await
 			.map_err(DbError::from)?
 			.pop()
-			.filter(|layer| layer.discarded_at.is_none())
+			.filter(|layer| !layer.discarded)
 		{
 			let recovered = recovered_version(store, tx, tenant, space, &layer).await?;
 			let version = match recovered {
 				Some(version) => Some(version),
-				None if layer.released_at.is_some() || layer.inherited_version_id.is_some() => {
+				None if !layer.has_volume || layer.inherited_version_id.is_some() => {
 					Some(stint::version(tx, layer.base_version_id).await?)
 				}
 				None => None,
@@ -902,17 +901,13 @@ async fn capture_layer(
 	tenant: &str,
 	pod: &TaskPod,
 ) -> Result<(Files, SpaceBaseVersion)> {
-	let binding = pinned_placement(&mut **tx, pod).await?;
-	let snapshot = Snapshot {
-		runner: crate::bootstrap::operation_runner(store)?,
-		binding,
-		id: Uuid::new_v4(),
-	};
-	let result = capture_parent(store, tx, tenant, &snapshot).await;
-	let release = snapshot.release().await;
-	let (work, inherited) = result?;
-	release?;
-	lock_generation(&mut **tx, tenant, snapshot.binding.fence).await?;
+	let snapshot = Snapshot::of_layer(store, &mut **tx, pod)
+		.await?
+		.ok_or_else(|| Error::NotFound("Task Layer volume or saved copy".into()))?;
+	let (work, inherited) = capture_parent(store, tx, tenant, &snapshot).await?;
+	if snapshot.reads_volume() {
+		lock_generation(&mut **tx, tenant, snapshot.binding.fence).await?;
+	}
 	Ok((work, inherited))
 }
 
@@ -1124,7 +1119,6 @@ pub(super) struct AcquiredRelease {
 	pub work: Files,
 	pub layout: BTreeMap<String, serde_json::Value>,
 	pub files: std::collections::HashMap<Digest, AcquiredBlob>,
-	pub from_checkpoint: bool,
 }
 
 async fn load_initial_release_state(
@@ -1291,63 +1285,6 @@ pub(super) async fn acquire_release_from_snapshot(
 		work,
 		layout,
 		files,
-		from_checkpoint: false,
-	})
-}
-
-/// Recover a Task Layer release archive from a verified durable checkpoint in
-/// the BlobStore when the Runner's volume is missing.
-pub(super) async fn acquire_release_from_checkpoint(
-	store: &Store,
-	tenant: &str,
-	binding: &TaskPlacement,
-	checkpoint_digest: Digest,
-	uninstalled_patch: Option<&aidash_application::scratch::space_base::LayerPatch>,
-) -> Result<AcquiredRelease> {
-	let (mut work, mut layout) = load_initial_release_state(store, tenant, binding).await?;
-	let blobs = store.capabilities.blob_store().await?;
-	let (tar_len, tar_file) =
-		snapshot::download_verified_blob(blobs.as_ref(), tenant, checkpoint_digest).await?;
-	let members = snapshot::read_tar_members(&tar_file, tar_len)?;
-	if !members.keys().any(|p| p.starts_with("work/"))
-		&& let Some(patch) = uninstalled_patch
-	{
-		apply_uninstalled_patch(store, tenant, patch, &mut work, &mut layout).await?;
-	}
-	let entries: BTreeMap<_, _> = members.iter().map(|(p, m)| (p.clone(), m.entry)).collect();
-	layout.retain(|p, _| !hidden(&entries, p) && !entries.contains_key(p));
-	work.retain(|p, _| {
-		let key = format!("work/{p}");
-		!hidden(&entries, &key) && !entries.contains_key(&key)
-	});
-	let mut files = std::collections::HashMap::new();
-	for (p, member) in members {
-		aidash_domain::registry::rules::validate_path(&p)?;
-		let file_digest = if let Entry::File { offset, size } = member.entry {
-			let (d, std_file) = snapshot::extract_tar_file(&tar_file, offset, size)?;
-			files.entry(d).or_insert(AcquiredBlob {
-				digest: d,
-				size,
-				file: std_file,
-			});
-			Some(d)
-		} else {
-			None
-		};
-		finish_layout_member(
-			&p,
-			member.entry,
-			member.metadata,
-			file_digest,
-			&mut work,
-			&mut layout,
-		)?;
-	}
-	Ok(AcquiredRelease {
-		work,
-		layout,
-		files,
-		from_checkpoint: true,
 	})
 }
 
@@ -1521,230 +1458,6 @@ fn uncompressed_restore_bytes(
 	}
 
 	i64::try_from(total).map_err(|_| Error::Invalid("restore size overflow".into()))
-}
-
-async fn verify_blob_cached(
-	blobs: &dyn aidash_application::ports::blob_store::BlobStore,
-	tenant: &str,
-	digest: Digest,
-	verified: &mut std::collections::HashMap<Digest, u64>,
-) -> Result<u64> {
-	if let Some(&size) = verified.get(&digest) {
-		return Ok(size);
-	}
-	let size = snapshot::stream_verified_blob(blobs, tenant, digest).await?;
-	verified.insert(digest, size);
-	Ok(size)
-}
-
-/// Verify every durable manifest and object digest required to restore `layer`,
-/// confirm complete coverage of `expected_work` and `expected_layout`, and return
-/// the uncompressed restore size in bytes.
-pub(super) async fn verify_release_snapshot(
-	store: &Store,
-	tx: &mut Transaction,
-	tenant: &str,
-	layer: &TaskLayer,
-	expected_work: &Files,
-	expected_layout: &BTreeMap<String, serde_json::Value>,
-) -> Result<i64> {
-	let blobs = store.capabilities.blob_store().await?;
-	let mut verified = std::collections::HashMap::new();
-
-	// 1. Verify pinned base manifest and all its objects.
-	let base_row = stint::version(tx, layer.base_version_id).await?;
-	let base_digest: Digest = base_row
-		.digest
-		.parse()
-		.map_err(|_| Error::Invalid("invalid base manifest digest".into()))?;
-	let base_manifest = aidash_application::scratch::space_base::read_manifest(
-		blobs.as_ref(),
-		tenant,
-		base_digest,
-		base_row.manifest_bytes as u64,
-	)
-	.await?;
-	let mut base_files = Files::new();
-	for (path, digest) in base_manifest.files() {
-		verify_blob_cached(blobs.as_ref(), tenant, digest, &mut verified).await?;
-		base_files.insert(path.to_owned(), digest);
-	}
-
-	// 2. Verify inherited manifest, layout.json, and all referenced objects.
-	let inherited_id = layer
-		.inherited_version_id
-		.ok_or_else(|| Error::Conflict("missing inherited snapshot version".into()))?;
-	let inherited_row = stint::version(tx, inherited_id).await?;
-	let inherited_meta = layer
-		.inherited_snapshot
-		.as_ref()
-		.ok_or_else(|| Error::Conflict("missing inherited snapshot metadata".into()))?;
-	let inherited_id_str = inherited_id.to_string();
-	if inherited_meta.0["id"].as_str() != Some(inherited_id_str.as_str())
-		|| inherited_meta.0["digest"].as_str() != Some(inherited_row.digest.as_str())
-		|| inherited_meta.0["manifest_bytes"].as_i64() != Some(inherited_row.manifest_bytes)
-	{
-		return Err(Error::Conflict(
-			"inherited snapshot metadata mismatch".into(),
-		));
-	}
-	let inherited_digest: Digest = inherited_row
-		.digest
-		.parse()
-		.map_err(|_| Error::Invalid("invalid inherited manifest digest".into()))?;
-	let inherited_manifest = aidash_application::scratch::space_base::read_manifest(
-		blobs.as_ref(),
-		tenant,
-		inherited_digest,
-		inherited_row.manifest_bytes as u64,
-	)
-	.await?;
-	let mut inherited_files = Files::new();
-	for (path, digest) in inherited_manifest.files() {
-		verify_blob_cached(blobs.as_ref(), tenant, digest, &mut verified).await?;
-		inherited_files.insert(path.to_owned(), digest);
-	}
-	let layout_digest = *inherited_files
-		.get("layout.json")
-		.ok_or_else(|| Error::Invalid("missing layout.json in inherited manifest".into()))?;
-	let layout: BTreeMap<String, serde_json::Value> =
-		serde_json::from_slice(&blob(store, tenant, layout_digest, MAX_BYTES).await?)?;
-	if &layout != expected_layout {
-		return Err(Error::Conflict(
-			"durable inherited layout does not match captured snapshot".into(),
-		));
-	}
-	for (path, member) in &layout {
-		if member["kind"].as_str() == Some("file") {
-			let d = member["digest"].as_str().ok_or_else(|| {
-				Error::Invalid(format!("missing digest for inherited file {path}"))
-			})?;
-			let parsed: Digest = d
-				.parse()
-				.map_err(|_| Error::Invalid("invalid inherited file digest".into()))?;
-			if inherited_files.get(&format!("files/{d}")).copied() != Some(parsed) {
-				return Err(Error::Conflict(format!(
-					"inherited manifest missing object files/{d} for {path}"
-				)));
-			}
-			verify_blob_cached(blobs.as_ref(), tenant, parsed, &mut verified).await?;
-		}
-	}
-
-	// 3. Verify patch manifest, paths.json, all patch objects, and coverage of expected_work.
-	let mut reconstructed_work = base_files.clone();
-	let patch_paths = if let Some(patch_id) = layer.patch_version_id {
-		let patch_row = stint::version(tx, patch_id).await?;
-		let boot_patch = layer
-			.boot_patch
-			.as_ref()
-			.ok_or_else(|| Error::Conflict("missing boot_patch metadata".into()))?;
-		if boot_patch.0["digest"].as_str() != Some(patch_row.digest.as_str())
-			|| boot_patch.0["manifest_bytes"].as_i64() != Some(patch_row.manifest_bytes)
-			|| boot_patch.0["installed"] == true
-		{
-			return Err(Error::Conflict("boot_patch metadata mismatch".into()));
-		}
-		let patch_digest: Digest = patch_row
-			.digest
-			.parse()
-			.map_err(|_| Error::Invalid("invalid patch manifest digest".into()))?;
-		let patch_manifest = aidash_application::scratch::space_base::read_manifest(
-			blobs.as_ref(),
-			tenant,
-			patch_digest,
-			patch_row.manifest_bytes as u64,
-		)
-		.await?;
-		let mut patch_files = Files::new();
-		for (path, digest) in patch_manifest.files() {
-			verify_blob_cached(blobs.as_ref(), tenant, digest, &mut verified).await?;
-			patch_files.insert(path.to_owned(), digest);
-		}
-		let paths_digest = *patch_files
-			.get("paths.json")
-			.ok_or_else(|| Error::Invalid("missing paths.json in patch manifest".into()))?;
-		let paths: BTreeMap<String, Option<String>> =
-			serde_json::from_slice(&blob(store, tenant, paths_digest, MAX_BYTES).await?)?;
-		for (path, digest) in &paths {
-			match digest {
-				Some(d) => {
-					let parsed: Digest = d
-						.parse()
-						.map_err(|_| Error::Invalid("invalid patch object digest".into()))?;
-					if patch_files.get(&format!("files/{d}")).copied() != Some(parsed) {
-						return Err(Error::Conflict(format!(
-							"patch manifest missing object files/{d} for {path}"
-						)));
-					}
-					verify_blob_cached(blobs.as_ref(), tenant, parsed, &mut verified).await?;
-					reconstructed_work.insert(path.clone(), parsed);
-				}
-				None => {
-					reconstructed_work.remove(path);
-				}
-			}
-		}
-		Some(paths)
-	} else {
-		None
-	};
-	if &reconstructed_work != expected_work {
-		return Err(Error::Conflict(
-			"durable work tree does not match captured snapshot".into(),
-		));
-	}
-
-	uncompressed_restore_bytes(&base_files, &layout, patch_paths.as_ref(), &verified)
-}
-
-/// A pruned Layer has a private archive and may also pin manifests which
-/// survive the Pod. Check both against the object store before freeing storage.
-pub(super) async fn verify_pruned_layer(
-	store: &Store,
-	tx: &mut Transaction,
-	tenant: &str,
-	layer: &TaskLayer,
-	checkpoint: Option<&crate::apps::execution::models::task_pods::LayerCheckpoint>,
-) -> Result<i64> {
-	let blobs = store.capabilities.blob_store().await?;
-	let mut verified = std::collections::HashMap::new();
-	let versions = [
-		Some(layer.base_version_id),
-		layer.space_ancestor_id,
-		layer.inherited_version_id,
-		layer.patch_version_id,
-		layer.retained_version_id,
-		layer.result_version_id,
-	];
-	for id in versions.into_iter().flatten().collect::<BTreeSet<_>>() {
-		let row = stint::version(tx, id).await?;
-		let digest = row
-			.digest
-			.parse()
-			.map_err(|_| Error::Invalid("Invalid Layer manifest digest".into()))?;
-		let manifest = aidash_application::scratch::space_base::read_manifest(
-			blobs.as_ref(),
-			tenant,
-			digest,
-			row.manifest_bytes as u64,
-		)
-		.await?;
-		for (_, object) in manifest.files() {
-			verify_blob_cached(blobs.as_ref(), tenant, object, &mut verified).await?;
-		}
-	}
-	let Some(saved) = checkpoint else {
-		return Ok(0);
-	};
-	let digest = saved
-		.digest
-		.as_deref()
-		.and_then(|hash| hash.parse().ok())
-		.ok_or_else(|| Error::Conflict("Missing saved checkpoint digest".into()))?;
-	let (len, file) = snapshot::download_verified_blob(blobs.as_ref(), tenant, digest).await?;
-	i64::try_from(snapshot::tar_uncompressed_bytes(&file, len)?)
-		.map_err(|_| Error::Invalid("restore size overflow".into()))
 }
 
 /// Compute the uncompressed restore size in bytes for a released or ended Layer.

@@ -179,7 +179,7 @@ async fn try_place(
 			))
 			.await?;
 		task_pods::expand(
-			&mut *reservation,
+			&mut reservation,
 			&tenant,
 			id,
 			task,
