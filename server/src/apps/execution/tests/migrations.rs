@@ -1550,6 +1550,7 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 			"threads",
 			"tasks",
 			"task_executions",
+			"run_activations",
 			"thread_queue_limits",
 			"memory_units",
 		] {
