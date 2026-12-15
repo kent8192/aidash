@@ -234,11 +234,9 @@ jobs:
     needs: scope
     if: needs.scope.outputs.mode == 'full'
     runs-on: ubuntu-latest
-    # A hang that no test bound catches fails here instead of at the 6 h limit
-    # (#320). The slowest successful shard took 47 min on 2026-10-17, but green
-    # identity shards took 110–119 min on 2026-11-17, and slower runners were
-    # cancelled at 120 while their tests still passed (#1003).
-    timeout-minutes: 180
+    # Identity reached 57/87 serial scoped_remote_execution cases at 180 min
+    # in run 49480695102. Allow for the remaining cases and six binaries.
+    timeout-minutes: ${{ matrix.partition == 'identity' && 270 || 180 }}
     strategy:
       fail-fast: false
       matrix:

@@ -90,19 +90,6 @@ fn consult_topology() -> Value {
 // Prompt / tool / notice extractors
 // ---------------------------------------------------------------------------
 
-fn message_text_content(content: &Value) -> String {
-	if let Some(s) = content.as_str() {
-		return s.to_owned();
-	}
-	content
-		.as_array()
-		.into_iter()
-		.flatten()
-		.filter_map(|part| part["text"].as_str())
-		.collect::<Vec<_>>()
-		.join("\n")
-}
-
 /// Recovery and reminder turns can trigger compaction even when the
 /// scripted participant would otherwise have made its final call.
 fn summary_reply(body: &Value) -> Option<Value> {
@@ -121,26 +108,10 @@ fn summary_reply(body: &Value) -> Option<Value> {
 			.any(|text| text.starts_with("Run-message catch-up:"))
 			.then(|| say("Process the requested pages and check each recipient's delivery."));
 	}
-	// A continuation can surround the JSON with other user content.
-	let retained = body["messages"]
-		.as_array()?
-		.iter()
-		.rev()
-		.find_map(|message| {
-			let text = message_text_content(&message["content"]);
-			let (_, ids) = text.rsplit_once("\"previous_item_ids\":")?;
-			serde_json::Deserializer::from_str(ids)
-				.into_iter::<Vec<String>>()
-				.next()?
-				.ok()
-		})
-		.expect("Summary Stage input identifies the previously retained items");
-	Some(say(&json!({
-		"retained": retained,
-		"labels": [],
-		"prose": "Check the Work Queue ledger for outstanding requests and deliveries."
-	})
-	.to_string()))
+	execution_summary_reply(
+		body,
+		"Check the Work Queue ledger for outstanding requests and deliveries.",
+	)
 }
 
 fn extract_messages(body: &Value) -> (String, String) {
