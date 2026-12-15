@@ -1067,6 +1067,10 @@ async fn a_graph_edit_by_another_writer_waits_for_the_requesters_approval(
 	let (status, posted) = graph_edit(&scenario, &bob, 0, &team, "Use this team.").await;
 	assert_eq!(status, 200, "another writer may send an edit: {posted}");
 	scenario.responses.lock().unwrap().extend([
+		call(
+			"thread_read",
+			json!({"kind":"message","id":posted["message_id"]}),
+		),
 		call("goal_propose", json!({"goal":"Check the report."})),
 		call(
 			"topology_apply",
@@ -1109,6 +1113,10 @@ async fn the_conductor_can_decline_a_topology_request_and_say_why(
 	.await;
 	assert_eq!(status, 200, "{posted}");
 	scenario.responses.lock().unwrap().extend([
+		call(
+			"thread_read",
+			json!({"kind":"message","id":posted["message_id"]}),
+		),
 		call("goal_propose", json!({"goal":"Check the report."})),
 		ask_user(
 			"I did not build that team: one worker already covers the request. Keep a single worker?",
