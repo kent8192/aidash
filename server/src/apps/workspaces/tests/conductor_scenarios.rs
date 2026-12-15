@@ -2002,7 +2002,15 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		}
 		// The asking side may be parked while the grant travels; keep polling
 		// the receiver instead of failing on an idle worker tick.
-		let _ = source.worker_once().await.unwrap();
+		if !source.worker_once().await.unwrap() && via_queue {
+			// The Judge releases the result after this pass's Node dispatches.
+			// Drive the server's next evaluation tick for the pending notice.
+			Box::pin(aidash_server::authorization::services::execution::testing::work_queue_evaluation_pass(
+				&a, Utc::now(),
+			))
+			.await
+			.unwrap();
+		}
 	}
 	let received = incoming.expect("receiver starts its Conductor");
 	let child = received.task_id;
@@ -2014,8 +2022,35 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 				.contains("Verified all receipt amounts."),
 			"{source_task:?}"
 		);
-		assert!(source_task.description.contains("wave"));
-		assert_eq!(scenario.card().await["work_queues"][0]["completed"], 1);
+		// A direct Pass carries a delivery reference. The wave belongs to
+		// the source queue and is not a second manifest sent to the Node.
+		let delivery: Uuid = source_task
+			.description
+			.lines()
+			.find_map(|line| line.strip_prefix("delivery_ref: "))
+			.expect("Node receives the released result reference")
+			.parse()
+			.unwrap();
+		let route: Value = aidash_server::database::native::query_scalar(
+			&Query::select()
+				.column("node_handoff")
+				.from("tasks")
+				.and_where(Expr::col("id").eq(Expr::value(child)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(a.store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+		assert_eq!(route["delivery_refs"], json!([delivery]));
+		let card = scenario.card().await;
+		let queue = &card["work_queues"][0];
+		assert_eq!(queue["completed"], 1);
+		assert!(
+			queue["items"][0]["wave"]
+				.as_str()
+				.is_some_and(|wave| !wave.is_empty()),
+			"{queue}"
+		);
 	}
 	let asker_id = if by_member {
 		let runs = a.store.runs(&TEST_FIXTURE).await.unwrap();
