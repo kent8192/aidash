@@ -754,3 +754,401 @@ fn only_an_active_space_lets_its_threads_continue() {
 	assert!(space_state_deleted(Some("cleared")));
 	assert!(space_state_deleted(Some("deleted")));
 }
+
+struct TestGate {
+	entered: tokio::sync::Notify,
+	release: tokio::sync::Notify,
+}
+
+async fn gated_runner(
+	route: &'static str,
+	reply: std::sync::Arc<std::sync::Mutex<serde_json::Value>>,
+	gate: Option<std::sync::Arc<TestGate>>,
+) -> String {
+	use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let url = format!("http://{}", listener.local_addr().unwrap());
+	tokio::spawn(async move {
+		loop {
+			let Ok((mut stream, _)) = listener.accept().await else {
+				break;
+			};
+			let (reply, gate) = (reply.clone(), gate.clone());
+			tokio::spawn(async move {
+				let mut raw = Vec::new();
+				loop {
+					let mut chunk = [0; 4096];
+					let read = stream.read(&mut chunk).await.unwrap_or(0);
+					if read == 0 {
+						return;
+					}
+					raw.extend_from_slice(&chunk[..read]);
+					if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+						break;
+					}
+				}
+				let head = String::from_utf8_lossy(&raw);
+				let (status, body) = if head.contains(route) {
+					if let Some(gate) = gate {
+						gate.entered.notify_one();
+						gate.release.notified().await;
+					}
+					("200 OK", reply.lock().unwrap().to_string())
+				} else {
+					(
+						"404 Not Found",
+						serde_json::json!({"code": "not_found"}).to_string(),
+					)
+				};
+				let response = format!(
+					"HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+					body.len()
+				);
+				let _ = stream.write_all(response.as_bytes()).await;
+			});
+		}
+	});
+	url
+}
+
+async fn runner_store(
+	db: &DatabaseFixture,
+	endpoint: &str,
+) -> (
+	Store,
+	tempfile::TempDir,
+	aidash_integrations::runner::fixture::Fixture,
+) {
+	let mut store = Store::from_pool(
+		db.connection.clone().into_postgres().unwrap(),
+		aidash_domain::nodes::DeploymentId::parse("aidash://scratch-wipe-tests").unwrap(),
+	)
+	.await
+	.unwrap();
+	let blobs = tempfile::tempdir().unwrap();
+	let fixture = aidash_integrations::runner::fixture::Fixture::new(endpoint).await;
+	let mut profile = (*store.capabilities.0).clone();
+	profile.runner = Some(
+		serde_json::from_value(serde_json::json!({
+			"endpoint": fixture.endpoint,
+			"image": format!("sandbox@sha256:{}", "a".repeat(64)),
+			"runtime_class": "fixture",
+			"namespace": "fixture"
+		}))
+		.unwrap(),
+	);
+	profile.storage = blobs.path().join("storage");
+	store.capabilities = crate::capabilities::Runtime::new(profile)
+		.unwrap()
+		.with_blob_store(std::sync::Arc::new(
+			aidash_integrations::blob_store::LocalBlobStore::new(blobs.path()).unwrap(),
+		))
+		.with_runner_tls(fixture.tls());
+	(store, blobs, fixture)
+}
+
+#[rstest]
+#[tokio::test]
+async fn wipe_pending_space_commits_discards_before_legacy_purge_without_holding_locks(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::apps::execution::models::task_pods::{
+		SpaceBaseVersion, TaskLayer, TaskLayerCommand, TaskPod,
+	};
+	use crate::apps::execution::repositories::task_pods::lifecycle;
+	use aidash_domain::scratch::lifecycle::{Command, LayerState, PodState};
+
+	let db = database.await;
+	let scope = db.tenant("acme").await;
+	let reply = std::sync::Arc::new(std::sync::Mutex::new(serde_json::json!({"deleted": false})));
+	let gate = std::sync::Arc::new(TestGate {
+		entered: tokio::sync::Notify::new(),
+		release: tokio::sync::Notify::new(),
+	});
+	let endpoint = gated_runner("/v3/legacy-spaces/purge", reply.clone(), Some(gate.clone())).await;
+	let (store, _blobs, _fixture) = runner_store(&db, &endpoint).await;
+	let thread = store
+		.create_thread(&scope, "alice", "Space wipe")
+		.await
+		.unwrap();
+	let space = thread.scratch_space_id;
+	let task = Uuid::new_v4();
+	let pool = store.pool.fixture_driver();
+	let node: String = sqlx::query_scalar("SELECT node FROM threads WHERE id = $1")
+		.bind(thread.id)
+		.fetch_one(pool)
+		.await
+		.unwrap();
+	sqlx::query(
+		"INSERT INTO tasks (id, tenant, thread_id, node, title, description, status)
+		 VALUES ($1, 'acme', $2, $3, 'Wipe task', 'Desc', 'RUNNING')",
+	)
+	.bind(task)
+	.bind(thread.id)
+	.bind(&node)
+	.execute(pool)
+	.await
+	.unwrap();
+
+	let settings = aidash_application::ports::capabilities::execution_pod::ExecutionPodSettings {
+		fallback_images: Vec::new(),
+		command_slots: 8,
+		scratch_space_id: space.to_string(),
+		image: format!("host/image@sha256:{}", "a".repeat(64)),
+		cpu: 1,
+		cpu_millis: None,
+		task_capacity: None,
+		task_reservation: aidash_domain::scratch::execution_pod::TaskPodReservation {
+			start_cpu_millis: 250,
+			floor_cpu_millis: 250,
+			start_memory_bytes: 512 << 20,
+			floor_memory_bytes: 512 << 20,
+		},
+		memory_bytes: 4 << 30,
+		capacity_bytes: 40 << 30,
+		docker_enabled: false,
+		tenant_id: Some("acme".into()),
+	};
+	let mut tx = store.control_pool.begin(&scope).await.unwrap();
+	crate::apps::execution::repositories::task_pods::place(
+		&store, &mut tx, "acme", space, task, &settings,
+	)
+	.await
+	.unwrap()
+	.unwrap();
+	let warm_id = Uuid::new_v4();
+	let warm = lifecycle::pod_template(
+		warm_id,
+		"acme",
+		space,
+		None,
+		None,
+		&settings.image,
+		aidash_domain::scratch::execution_pod::PodCapacity::default(),
+		settings.task_reservation,
+		chrono::Utc::now(),
+	);
+	lifecycle::insert_warm(&mut tx, warm, chrono::Utc::now())
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+
+	sqlx::query("UPDATE scratch_spaces SET wipe_generation = wipe_generation + 1 WHERE id = $1")
+		.bind(space)
+		.execute(pool)
+		.await
+		.unwrap();
+
+	// 1. Runner rejects legacy purge: discards/retirements are still committed,
+	// and wipe_completed_generation stays behind wipe_generation for retry.
+	let store_fail = store.clone();
+	let first = tokio::spawn(async move { wipe_pending_space(&store_fail).await });
+	gate.entered.notified().await;
+	gate.release.notify_one();
+	let err = first.await.unwrap().expect_err("deleted=false must error");
+	assert!(err.to_string().contains("purge Scratch Space"), "{err}");
+
+	let (wg, wcg): (i64, i64) = sqlx::query_as(
+		"SELECT wipe_generation, wipe_completed_generation FROM scratch_spaces WHERE id = $1",
+	)
+	.bind(space)
+	.fetch_one(pool)
+	.await
+	.unwrap();
+	assert!(wg > wcg);
+
+	let mut tx = store.control_pool.begin(&scope).await.unwrap();
+	let layer = TaskLayer::objects()
+		.filter(TaskLayer::field_task_id().eq(task))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+	assert!(layer.thread_deleted);
+	assert!(layer.discarded);
+	assert!(layer.task_ended);
+	assert_eq!(layer.state, LayerState::Saving.as_str());
+	let warm_row = TaskPod::objects()
+		.filter(TaskPod::field_id().eq(warm_id))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+	assert_eq!(warm_row.state, PodState::Draining.as_str());
+	let cmds = TaskLayerCommand::objects()
+		.filter(TaskLayerCommand::field_scratch_space_id().eq(space))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap();
+	assert!(cmds.iter().any(|c| matches!(
+		serde_json::from_value::<Command>(c.command.0.clone()),
+		Ok(Command::StopPod { .. })
+	)));
+	let current_bases = SpaceBaseVersion::objects()
+		.filter(SpaceBaseVersion::field_scratch_space_id().eq(space))
+		.filter(SpaceBaseVersion::field_is_current().eq(true))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap();
+	assert!(current_bases.is_empty());
+	tx.commit().await.unwrap();
+
+	// 2. Clear local backoff and confirm that while /v3/legacy-spaces/purge is
+	// in flight, neither the scratch_spaces row lock nor the Space lock is held.
+	wipe_done(space);
+	*reply.lock().unwrap() = serde_json::json!({"deleted": true});
+	let store_ok = store.clone();
+	let second = tokio::spawn(async move { wipe_pending_space(&store_ok).await });
+	gate.entered.notified().await;
+
+	let mut check_tx = db.begin_in(&scope).await;
+	let (sql, values) = Query::select()
+		.column(Alias::new("id"))
+		.from(Alias::new("scratch_spaces"))
+		.and_where(Expr::col("id").eq(Expr::value(space)))
+		.lock(LockType::NoKeyUpdate)
+		.lock_behavior(reinhardt::query::LockBehavior::Nowait)
+		.build(PostgresQueryBuilder);
+	let locked_row = check_tx.fetch_optional(&sql, convert_values(values)).await;
+	assert!(
+		matches!(locked_row, Ok(Some(_))),
+		"scratch_spaces lock must not be held across Runner call: {locked_row:?}"
+	);
+	let space_lock_ok: bool = crate::database::native::query_scalar(
+		&Query::select()
+			.expr(reinhardt::query::SimpleExpr::CustomWithExpr(
+				"pg_try_advisory_xact_lock(hashtextextended(?, 0))".into(),
+				vec![Expr::value(format!("task-pods:acme:{space}")).into()],
+			))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *check_tx)
+	.await
+	.unwrap();
+	assert!(
+		space_lock_ok,
+		"Space advisory lock must not be held across Runner call"
+	);
+	check_tx.rollback().await.unwrap();
+
+	gate.release.notify_one();
+	second.await.unwrap().unwrap();
+
+	let (wg, wcg): (i64, i64) = sqlx::query_as(
+		"SELECT wipe_generation, wipe_completed_generation FROM scratch_spaces WHERE id = $1",
+	)
+	.bind(space)
+	.fetch_one(pool)
+	.await
+	.unwrap();
+	assert_eq!(wg, wcg);
+}
+
+#[rstest]
+#[tokio::test]
+async fn wipe_pending_thread_releases_row_lock_before_runner_and_wipe_thread(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let scope = db.tenant("acme").await;
+	let reply = std::sync::Arc::new(std::sync::Mutex::new(serde_json::json!({"stopped": []})));
+	let gate = std::sync::Arc::new(TestGate {
+		entered: tokio::sync::Notify::new(),
+		release: tokio::sync::Notify::new(),
+	});
+	let endpoint = gated_runner("/v2/runs/stop", reply, Some(gate.clone())).await;
+	let (store, _blobs, _fixture) = runner_store(&db, &endpoint).await;
+	let thread = store
+		.create_thread(&scope, "alice", "Thread wipe")
+		.await
+		.unwrap();
+	let pool = store.pool.fixture_driver();
+	let node: String = sqlx::query_scalar("SELECT node FROM threads WHERE id = $1")
+		.bind(thread.id)
+		.fetch_one(pool)
+		.await
+		.unwrap();
+	let task = Uuid::new_v4();
+	sqlx::query(
+		"INSERT INTO tasks (id, tenant, thread_id, node, title, description, status)
+		 VALUES ($1, 'acme', $2, $3, 'Run task', 'Desc', 'CANCELLED')",
+	)
+	.bind(task)
+	.bind(thread.id)
+	.bind(&node)
+	.execute(pool)
+	.await
+	.unwrap();
+	sqlx::query(
+		"INSERT INTO task_executions (id, tenant, task_id, thread_id, node, home_node, agent_id, agent_version, phase, control, pending)
+		 VALUES ($1, 'acme', $2, $3, $4, $5, 'agent', '1', 'CANCELLED', 'CANCELLED', $6)",
+	)
+	.bind(Uuid::new_v4())
+	.bind(task)
+	.bind(thread.id)
+	.bind(&node)
+	.bind(format!("aidash://machines/{node}"))
+	.bind(serde_json::json!({"data": {}, "state_version": 1}))
+	.execute(pool)
+	.await
+	.unwrap();
+	sqlx::query(
+		"UPDATE threads SET scratch_wipe_requested = true, deleted_at = CURRENT_TIMESTAMP WHERE id = $1",
+	)
+	.bind(thread.id)
+	.execute(pool)
+	.await
+	.unwrap();
+
+	let image = format!("sandbox@sha256:{}", "a".repeat(64));
+	let policy = crate::config::ScratchOperatorPolicy::default();
+	let wipe = claim_pending_thread_wipe(&store, &image, &policy)
+		.await
+		.unwrap()
+		.expect("pending thread wipe claimed");
+	assert!(wipe.deleted);
+	assert_eq!(wipe.runs.len(), 1);
+
+	let store_exec = store.clone();
+	let wipe_exec = PendingThreadWipe {
+		thread: wipe.thread,
+		tenant: wipe.tenant.clone(),
+		space_id: wipe.space_id,
+		ticket: wipe.ticket.clone(),
+		deleted: wipe.deleted,
+		settings: wipe.settings.clone(),
+		runs: wipe.runs.clone(),
+	};
+	let exec = tokio::spawn(async move { execute_thread_wipe(&store_exec, &wipe_exec).await });
+	gate.entered.notified().await;
+
+	// While stop_run is stalled at the Runner, no threads row lock is held.
+	let mut check_tx = db.begin_in(&scope).await;
+	let (sql, values) = Query::select()
+		.column(Alias::new("id"))
+		.from(Alias::new("threads"))
+		.and_where(Expr::col("id").eq(Expr::value(thread.id)))
+		.lock(LockType::NoKeyUpdate)
+		.lock_behavior(reinhardt::query::LockBehavior::Nowait)
+		.build(PostgresQueryBuilder);
+	let locked = check_tx.fetch_optional(&sql, convert_values(values)).await;
+	assert!(
+		matches!(locked, Ok(Some(_))),
+		"threads row lock must not be held during stop_run: {locked:?}"
+	);
+	check_tx.rollback().await.unwrap();
+
+	gate.release.notify_one();
+	exec.await.unwrap().unwrap();
+	complete_thread_wipe(&store, &wipe).await.unwrap();
+
+	let pending: bool =
+		sqlx::query_scalar("SELECT scratch_wipe_requested FROM threads WHERE id = $1")
+			.bind(thread.id)
+			.fetch_one(pool)
+			.await
+			.unwrap();
+	assert!(!pending);
+}
