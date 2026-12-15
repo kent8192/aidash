@@ -3117,13 +3117,24 @@ async fn a_queued_reviewer_that_could_not_choose_fails_without_passing(
 		Some(aidash_domain::goal::TaskOutcome::CouldNot)
 	);
 	let inputs = store.run_inputs(&TEST_FIXTURE, scenario.run).await.unwrap();
-	assert_eq!(
-		inputs
-			.iter()
-			.filter(|input| input.content.contains(reason))
-			.count(),
-		1
-	);
+	// The failed item reports the reason directly and settles its bound
+	// work with a wave manifest. Require exactly one notice of each kind.
+	let failures: Vec<_> = inputs
+		.iter()
+		.filter(|input| input.content.contains(reason))
+		.collect();
+	assert_eq!(failures.len(), 2);
+	for event in ["wq-item-fail", "queue-fail"] {
+		let prefix = format!("team-notice:{event}:");
+		assert_eq!(
+			failures
+				.iter()
+				.filter(|input| input.idempotency_key.starts_with(&prefix))
+				.count(),
+			1,
+			"{event}"
+		);
+	}
 	for (link, expected) in [("draft-review", 1), ("review-finish", 0)] {
 		let thread = card["thread_ids"][link].as_str().unwrap();
 		let (status, history) = common::get(
