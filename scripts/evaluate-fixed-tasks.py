@@ -721,7 +721,7 @@ def run_deterministic(args, binary_directory):
                                         model_id=model_ids[name])
             variants, registration_errors = runner.register_variants(
                 experiment, corpus, planned_runs, model_refs, fixture_url,
-                remove_all_defaults=corpus["version"] != "fixed-task-corpus-v1")
+                remove_all_defaults=corpus["version"] != "fixed-task-corpus-v1", keyless=True)
             availability = evaluation.feature_availability(corpus, args.comparison, live_only | registration_errors)
             if registration_errors and not args.allow_unavailable_arms:
                 # An arm the corpus marks available was rejected: a harness regression, not an absent feature.

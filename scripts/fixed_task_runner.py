@@ -190,7 +190,6 @@ def model_config(model, fixture_url, name):
     config = {"provider": "openai_compatible", "model_id": model["model_id"], "endpoint": fixture_url + "/v1",
               "context_window": model["context_window"],
               "provider_max_output_tokens": model["max_output_tokens"], "modalities": ["text"], "cost": {},
-              "request_estimator": "bytes",
               "reasoning_effort": "medium"}
     return config
 
@@ -215,14 +214,17 @@ def tool_config(experiment, endpoint, alias):
             "transport": {"transport": "http", "endpoint": endpoint, "replay": "idempotent"}}
 
 
-def agent_config(corpus, task, model_ref, tool_refs, fields):
+def agent_config(corpus, task, model_ref, tool_refs, fields, *, keyless=False):
     bindings = [{"kind": "tool", "target": ref, "alias": alias, "narrow": {}} for alias, ref in tool_refs]
     config = {"model": {"id": model_ref["id"], "version": model_ref["version"]},
               "instructions": corpus["instructions"], "bindings": bindings,
-              "remove_default": task.get("remove_default", ["file_search", "file_read"]),
-              "max_steps": task.get("max_steps", corpus["max_steps"])}
-    if task.get("context_policy"):
-        config["context_policy"] = copy.deepcopy(task["context_policy"])
+              "remove_default": task.get("remove_default", ["file_search", "file_read"])}
+    # AgentBindings no longer accepts legacy limits. Only the local Keyless
+    # fixture can run without the bounds a live reservation relies on.
+    if not keyless:
+        config["max_steps"] = task.get("max_steps", corpus["max_steps"])
+        if task.get("context_policy"):
+            config["context_policy"] = copy.deepcopy(task["context_policy"])
     config.update(json.loads(json.dumps(fields)))
     config.setdefault("projection_version", "native")
     config.setdefault("harness_contract", "structured@4")
@@ -600,7 +602,8 @@ def run_task(api, experiment, planned, repeat, agent_ref, fixture=None, usage_re
     return observation
 
 
-def register_variants(experiment, corpus, planned_runs, model_refs, fixture_url, remove_all_defaults=False):
+def register_variants(experiment, corpus, planned_runs, model_refs, fixture_url, remove_all_defaults=False, *,
+                      keyless=False):
     """Register tools and one Agent per (task, comparison, arm). Returns variants and per-comparison errors.
 
     The errors are Agent registrations the Node rejected for arms the corpus
@@ -637,7 +640,7 @@ def register_variants(experiment, corpus, planned_runs, model_refs, fixture_url,
             tools[task["id"]] = refs
         model_ref = model_refs[planned["model"]]
         bindings = [(alias, experiment.ref(ref["id"])) for alias, ref in tools[task["id"]]]
-        config = agent_config(corpus, task, model_ref, bindings, planned["agent_fields"])
+        config = agent_config(corpus, task, model_ref, bindings, planned["agent_fields"], keyless=keyless)
         config["bindings"] += [{"kind": "skill", "target": experiment.ref(ref["id"]), "narrow": {}}
                                for ref in skills[task["id"]]]
         if remove_all_defaults:

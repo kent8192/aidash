@@ -849,6 +849,19 @@ class AgentConfigTest(unittest.TestCase):
         config = self.config({"projection_version": "native", "harness_contract": "structured@3"})
         self.assertEqual(config["harness_contract"], "structured@3")
 
+    def test_only_local_fixture_uses_the_current_unbounded_agent_contract(self):
+        value = corpus()
+        task = dict(value["tasks"][0], max_steps=9, context_policy={"preserve_recent": 6})
+        args = (value, task, {"id": "m", "version": "1"}, [], {"prompt_cache": "off"})
+        fixture = runner.agent_config(*args, keyless=True)
+        self.assertNotIn("max_steps", fixture)
+        self.assertNotIn("context_policy", fixture)
+        self.assertEqual(fixture["prompt_cache"], "off")
+        # A paid campaign priced against legacy caps must still fail closed.
+        live = runner.agent_config(*args)
+        self.assertEqual(live["max_steps"], 9)
+        self.assertEqual(live["context_policy"], task["context_policy"])
+
 
 def chat(fixture, task_uuid, model="fixture/m", tools=(), history=(), system=None, parts=None):
     context = {"current": {"task": {"id": task_uuid}}, "history": list(history)}
@@ -1386,6 +1399,7 @@ class ExperimentNodeContractTest(unittest.TestCase):
         # to Agent config and are never top-level Registry attributes.
         for entry in entries:
             self.assertNotIn("skills", entry)
+        self.assertNotIn("request_estimator", entries[1]["config"])
 
 
 class Clock:
