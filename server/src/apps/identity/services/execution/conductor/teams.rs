@@ -3604,14 +3604,12 @@ async fn participate_inner(
 			team_settled = true;
 		}
 	}
-	// A request asks the Conductor to decide; the asking Participant must not
-	// finish its task first, because that completion would wake the Conductor
-	// ahead of the request's notice.
+	// A Topology Request leaves the current piece with its holder. It counts
+	// as held work even while the Participant waits for the Conductor's decision.
 	let mut result = if team_settled {
 		json!({"sent":true,"team_settled":true,"dispatch":dispatch})
-	} else if !continue_work
-		&& !more_requests
-		&& matches!(op, "ask" | "pass" | "work_return" | "topology_request")
+	} else if op == "topology_request"
+		|| (!continue_work && !more_requests && matches!(op, "ask" | "pass" | "work_return"))
 	{
 		json!({"team_wait":true,"wait_seconds":3600,"dispatch":dispatch})
 	} else {
