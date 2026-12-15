@@ -77,7 +77,7 @@ impl Run {
 				.and_where(Expr::col("id").eq(Expr::value(id)))
 				.to_string(PostgresQueryBuilder),
 		)
-		.scalar_optional(tx)
+		.scalar_optional(&mut *tx)
 		.await?;
 		if let Some(task_id) = task_id {
 			crate::authorization::execution::conductor::journal::record_run_ended_in(

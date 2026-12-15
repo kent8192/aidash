@@ -116,10 +116,12 @@ mod slot_serde {
 	}
 }
 
+pub(crate) use aidash_domain::topology::work_queue::QueueEvent;
+#[cfg(test)]
+pub(crate) use aidash_domain::topology::work_queue::execution::ItemParticipantKind;
 pub(crate) use aidash_domain::topology::work_queue::execution::{
-	ItemExecution, ItemParticipant, ItemParticipantKind, ItemParticipantStatus, ItemPhase,
-	ItemSource, ItemSourceLink, OpenRequest, OpenRequestKind, PendingCrossQueue, PendingItemNotice,
-	QueueEvent, RoutedReply,
+	ItemExecution, ItemParticipant, ItemParticipantStatus, ItemPhase, ItemSource, ItemSourceLink,
+	OpenRequest, OpenRequestKind, PendingCrossQueue, PendingItemNotice, RoutedReply,
 };
 
 /// Durable runtime state for one Work Queue inside a Conducted Thread.
@@ -1397,7 +1399,7 @@ pub(super) async fn enqueue_pass_notices(
 		let entry_list: String = entries.iter().cloned().collect::<Vec<_>>().join(",");
 		if state.stream.is_some() && initial_work.is_none() && entries.len() == 1 {
 			let holder = entries.iter().next().cloned().ok_or(Error::Forbidden)?;
-			let (event, _) = state
+			state
 				.change_in(
 					store,
 					tx,
@@ -1410,9 +1412,6 @@ pub(super) async fn enqueue_pass_notices(
 					format!("queue-pass:{queue_name}:{item_id}:{}", state.state.sequence),
 				)
 				.await?;
-			if let JournalChange::Refused(reason) = event.change {
-				return Err(Error::Conflict(format!("Queue pass refused: {reason:?}")));
-			}
 			let queue_rt = sync_queue(state, &queue_name)?;
 			let wave_id = queue_rt
 				.state
@@ -4433,7 +4432,7 @@ async fn participate_in_item_inner(
 				})
 				.transpose()?;
 
-			let pass_res = {
+			let (pass_res, next_phase) = {
 				let queue_rt = state
 					.runtime
 					.queues
@@ -7575,7 +7574,11 @@ mod tests {
 	use aidash_domain::{
 		deliverable::Completion,
 		goal::Judgment,
-		topology::{self, team::can_enqueue, work_queue::QueueItemStatus},
+		topology::{
+			self,
+			team::can_enqueue,
+			work_queue::{QueueItemStatus, execution::ItemParticipantKind},
+		},
 	};
 	use metrics_exporter_prometheus::PrometheusBuilder;
 
@@ -8994,7 +8997,7 @@ mod tests {
 	}
 
 	fn test_federation(store: Store) -> Federation {
-		let deployment = aidash_domain::tenancy::DeploymentId::parse("aidash://journal").unwrap();
+		let deployment = aidash_domain::nodes::DeploymentId::parse("aidash://journal").unwrap();
 		let registry = crate::registry::Registry::new(store.pool.clone(), &deployment).unwrap();
 		let config = crate::config::Config {
 			smtp: None,
@@ -9052,7 +9055,7 @@ mod tests {
 		let pool = database.connection.clone().into_postgres().unwrap();
 		let store = Store::from_pool(
 			pool,
-			aidash_domain::tenancy::DeploymentId::parse("aidash://journal").unwrap(),
+			aidash_domain::nodes::DeploymentId::parse("aidash://journal").unwrap(),
 		)
 		.await
 		.unwrap();
@@ -9347,7 +9350,6 @@ mod tests {
 					item: "p1".into(),
 					attempt: 1,
 					phase: ItemPhase::WaitingForCorrection,
-					detail: "correction arrived".into(),
 				},
 				"correct-p1".into(),
 				None,

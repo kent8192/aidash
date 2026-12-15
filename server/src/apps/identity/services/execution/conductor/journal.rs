@@ -660,16 +660,22 @@ mod tests {
 	use crate::apps::execution::test_database::{DatabaseFixture, database};
 	use aidash_domain::{
 		RunPhase,
+		nodes::DeploymentId,
 		registry::EntityRef,
 		subnodes::Allowance,
-		tenancy::{DeploymentId, TenantName},
+		tenancy::TenantName,
 		topology::{
 			self,
 			journal::{AppliedTopology, ParticipantBinding, Stop},
-			work_queue::{ItemExecution, ItemPhase, QueueItemStatus, WorkQueueState},
+			work_queue::{
+				QueueItemStatus, WorkQueueState,
+				execution::{ItemExecution, ItemPhase},
+			},
 		},
 	};
+	use chrono::Utc;
 	use serde_json::json;
+	use std::collections::BTreeSet;
 
 	fn sample_doc() -> Topology {
 		let raw = json!({
@@ -774,10 +780,10 @@ mod tests {
 			"#1700: lifecycle-only changes must not be emitted via ItemsAdvanced"
 		);
 
-		// Delivery/progress change in runtime (capacity_waiting + history) MUST emit QueueProgress.
+		// Delivery/progress change in runtime (waiter + history) MUST emit QueueProgress.
 		{
 			let rt = saved.runtime.queues.get_mut("pages").unwrap();
-			rt.capacity_waiting = true;
+			rt.waiter = Some("feeder".into());
 			rt.executions.get_mut("p1").unwrap().push_event(
 				"note",
 				None,
@@ -792,8 +798,8 @@ mod tests {
 			.item_progress()
 			.unwrap()
 			.expect("progress change must emit ItemProgress");
-		assert!(progress.queues["pages"].capacity_waiting);
-		assert_eq!(progress.executions["pages"]["p1"].history.len(), 1);
+		assert_eq!(progress.queues["pages"].waiter.as_deref(), Some("feeder"));
+		assert_eq!(progress.queues["pages"].executions["p1"].history.len(), 1);
 	}
 
 	#[rstest::rstest]

@@ -4,7 +4,7 @@
 //! `EndKind::Node` / `EndKind::Run` or missed terminal `RunEnded` converges.
 use super::{Saved, read};
 use crate::{
-	Error, Result,
+	Result,
 	apps::execution::models::{RunInput, subnode_journal::batch},
 	database::native,
 	federation::Federation,
@@ -128,7 +128,7 @@ pub(crate) async fn reconcile(f: &Federation) -> Result<()> {
 	let streams: Vec<(Uuid, i64)> = native::query_as(
 		&Query::select()
 			.column(Alias::new("subnode"))
-			.expr_as(Func::max(Expr::col("sequence")), Alias::new("seq"))
+			.expr_as(Func::max(Expr::col("sequence").into()), Alias::new("seq"))
 			.from(Alias::new("subnode_journal_events"))
 			.group_by_col(Alias::new("subnode"))
 			.order_by(Alias::new("subnode"), Order::Asc)
@@ -446,9 +446,10 @@ mod tests {
 		test_database::{DatabaseFixture, database},
 	};
 	use aidash_domain::{
+		nodes::DeploymentId,
 		registry::EntityRef,
 		subnodes::Allowance,
-		tenancy::{DeploymentId, TenantName},
+		tenancy::TenantName,
 		topology::{
 			self,
 			journal::{AppliedTopology, ParticipantBinding},

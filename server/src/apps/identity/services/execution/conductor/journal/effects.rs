@@ -4,7 +4,7 @@
 //! transitions and Run cancellations emitted by Journal decisions.
 use super::super::goals;
 use crate::{
-	Error, Result,
+	Result,
 	apps::execution::models::RunInput,
 	domain::{RunControl, RunControlAction, TaskStatus},
 };
@@ -81,7 +81,7 @@ async fn close_open_node_task(
 mod tests {
 	use super::*;
 	use crate::apps::execution::test_database::{DatabaseFixture, database};
-	use aidash_domain::tenancy::{DeploymentId, TenantName};
+	use aidash_domain::{nodes::DeploymentId, tenancy::TenantName};
 	use reinhardt::query::{
 		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 	};

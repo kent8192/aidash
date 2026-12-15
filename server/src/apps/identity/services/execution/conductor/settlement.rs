@@ -373,9 +373,10 @@ mod tests {
 	use crate::apps::execution::test_database::{DatabaseFixture, database};
 	use aidash_domain::{
 		RunControl,
+		nodes::DeploymentId,
 		registry::EntityRef,
 		subnodes::{Allowance, SubnodeId},
-		tenancy::{DeploymentId, TenantName},
+		tenancy::TenantName,
 		topology::{
 			self,
 			journal::{AppliedTopology, ParticipantBinding},
@@ -634,7 +635,7 @@ mod tests {
 		tx.commit().await.unwrap();
 
 		let mut tx = store.pool.begin(&scope).await.unwrap();
-		let mut locked = lock(&mut *tx, holder_task.id)
+		let mut locked = lock_card(&mut *tx, holder_task.id)
 			.await
 			.unwrap()
 			.expect("locked card");
@@ -839,7 +840,7 @@ mod tests {
 		tx.commit().await.unwrap();
 
 		let mut tx = store.pool.begin(&scope).await.unwrap();
-		let locked = lock(&mut *tx, holder_task.id)
+		let locked = lock_card(&mut *tx, holder_task.id)
 			.await
 			.unwrap()
 			.expect("locked card");

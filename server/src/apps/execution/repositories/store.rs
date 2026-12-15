@@ -4224,7 +4224,7 @@ impl Store {
 			_ => RunPhase::Cancelled,
 		};
 		crate::authorization::execution::conductor::journal::record_run_ended_in(
-			&mut **tx,
+			&mut *tx,
 			run.id,
 			run.task_id,
 			run_phase,

@@ -16,7 +16,7 @@
 
 use super::super::{Access, Error, Federation, Result, Saved, journal, recipient_subjects, teams};
 use super::{
-	ItemExecution, ItemParticipantStatus, OpenRequest, OpenRequestKind, notify_run_caused,
+	ItemParticipant, ItemParticipantStatus, OpenRequest, OpenRequestKind, notify_run_caused,
 };
 use crate::apps::execution::models::RunInput;
 use crate::apps::identity::models::AuthorizationRunRead;
@@ -1538,10 +1538,16 @@ async fn plan_recoveries_inner(
 #[cfg(test)]
 mod tests {
 	use super::super::ItemPhase;
-	use super::super::{ItemParticipant, ItemParticipantKind, WorkQueueRuntime};
+	use super::super::{ItemParticipant, WorkQueueRuntime};
 	use super::*;
 	use aidash_domain::run_input::RunInput as DomainRunInput;
-	use aidash_domain::topology::{team::QueuedSlot, work_queue::WorkQueueState};
+	use aidash_domain::topology::{
+		team::QueuedSlot,
+		work_queue::{
+			WorkQueueState,
+			execution::{ItemExecution, ItemParticipantKind},
+		},
+	};
 
 	fn apply_ended_expert_to_exec(
 		card: Uuid,

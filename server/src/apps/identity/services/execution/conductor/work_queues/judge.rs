@@ -9,11 +9,10 @@ mod storage;
 
 use super::super::{Access, Error, Federation, Result, Saved, teams};
 use super::{
-	ItemExecution, ItemParticipantStatus, ItemPhase, QueueItemStatus,
-	cancel_item_participants_before_fold_in_tx, complete_item_participants_in_tx,
-	deliver_pending_item_work, dispatch_queue_batch, emit_queue_gauges, fail_item_in_tx,
-	journal_item_participant_updated, journal_item_phase, persist_state_in_tx,
-	retry_participant_in_item, sync_queue,
+	ItemExecution, ItemParticipantStatus, ItemPhase, cancel_item_participants_before_fold_in_tx,
+	complete_item_participants_in_tx, deliver_pending_item_work, dispatch_queue_batch,
+	emit_queue_gauges, fail_item_in_tx, journal_item_participant_updated, journal_item_phase,
+	persist_state_in_tx, retry_participant_in_item, sync_queue,
 };
 use crate::{
 	apps::{
@@ -26,7 +25,7 @@ use crate::{
 };
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::{
-	Run, TaskStatus,
+	Run,
 	deliverable::Completion,
 	goal::{Judgment, Verdict, VerdictRecord},
 	model::ModelConfig,
@@ -664,6 +663,7 @@ async fn next_judge_candidate(
 	held: &BTreeSet<Uuid>,
 ) -> Result<Option<JudgeCandidate>> {
 	let now = Utc::now();
+	let journal_state = &state.state;
 	let candidate_keys: Vec<(String, String, Uuid, u32)> = state
 		.runtime
 		.queues
@@ -685,7 +685,7 @@ async fn next_judge_candidate(
 						return None;
 					}
 					let item_task_id = rec.child_task_id?;
-					let attempt_rec = state.state.current_attempt(queue_name, item_id);
+					let attempt_rec = journal_state.current_attempt(queue_name, item_id);
 					if let Some(a) = attempt_rec {
 						if a.judge_retry_at.is_some_and(|retry_at| retry_at > now) {
 							return None;
@@ -1765,9 +1765,11 @@ async fn apply_judgment_and_dispatch(
 
 #[cfg(test)]
 mod tests {
+	use super::super::{JournalChange, sync_queues};
 	use super::*;
 	use crate::apps::execution::test_database::{DatabaseFixture, database};
-	use aidash_domain::topology;
+	use crate::domain::TaskStatus;
+	use aidash_domain::topology::{self, work_queue::QueueItemStatus};
 	use std::collections::BTreeMap;
 
 	fn queue_doc() -> Topology {
@@ -1845,7 +1847,7 @@ mod tests {
 			"Missing totals check",
 			&BTreeSet::new(),
 		);
-		assert!(matches!(outcome, NotYetOutcome::Reopen));
+		assert!(matches!(outcome, NotYetOutcome::Reopen(_)));
 		assert_eq!(exec.judge_not_yet_attempts, 1);
 		assert_eq!(exec.phase, ItemPhase::Running);
 		assert_eq!(exec.pending_notices.len(), 1);
@@ -1867,7 +1869,7 @@ mod tests {
 			"Still incomplete",
 			&BTreeSet::new(),
 		);
-		assert!(matches!(second, NotYetOutcome::Reopen));
+		assert!(matches!(second, NotYetOutcome::Reopen(_)));
 		assert_eq!(exec.judge_not_yet_attempts, 2);
 		assert_eq!(exec.pending_notices.len(), 1);
 
@@ -2209,7 +2211,7 @@ mod tests {
 	}
 
 	fn judge_test_federation(store: crate::store::Store) -> Federation {
-		let deployment = aidash_domain::tenancy::DeploymentId::parse("aidash://journal").unwrap();
+		let deployment = aidash_domain::nodes::DeploymentId::parse("aidash://journal").unwrap();
 		let registry = crate::registry::Registry::new(store.pool.clone(), &deployment).unwrap();
 		let config = crate::config::Config {
 			smtp: None,
@@ -2281,7 +2283,7 @@ mod tests {
 		let pool = database.connection.clone().into_postgres().unwrap();
 		let store = crate::store::Store::from_pool(
 			pool,
-			aidash_domain::tenancy::DeploymentId::parse("aidash://journal").unwrap(),
+			aidash_domain::nodes::DeploymentId::parse("aidash://journal").unwrap(),
 		)
 		.await
 		.unwrap();
@@ -2343,7 +2345,7 @@ mod tests {
 			state: Default::default(),
 			runtime: super::super::teams::Runtime::default(),
 		};
-		super::sync_queues(&doc, &BTreeMap::new(), &mut saved.runtime).unwrap();
+		sync_queues(&doc, &BTreeMap::new(), &mut saved.runtime).unwrap();
 		let mut q_state =
 			aidash_domain::topology::work_queue::WorkQueueState::new("pages", Some(4));
 		let make_spec = |id: &str| aidash_domain::topology::QueueItemSpec {
@@ -2441,7 +2443,7 @@ mod tests {
 		let pool = database.connection.clone().into_postgres().unwrap();
 		let store = crate::store::Store::from_pool(
 			pool,
-			aidash_domain::tenancy::DeploymentId::parse("aidash://journal").unwrap(),
+			aidash_domain::nodes::DeploymentId::parse("aidash://journal").unwrap(),
 		)
 		.await
 		.unwrap();
@@ -2661,7 +2663,7 @@ mod tests {
 			.append_in(
 				&store,
 				&mut **access.tx,
-				super::JournalChange::TopologyApplied(Box::new(
+				JournalChange::TopologyApplied(Box::new(
 					aidash_domain::topology::journal::AppliedTopology {
 						document: doc.clone(),
 						conductor: creator_run.id,
@@ -2690,7 +2692,7 @@ mod tests {
 			.append_in(
 				&store,
 				&mut **access.tx,
-				super::JournalChange::Enqueued {
+				JournalChange::Enqueued {
 					queue: "pages".into(),
 					waiter: None,
 					wave: Some("w1".into()),
@@ -2707,7 +2709,7 @@ mod tests {
 				.append_in(
 					&store,
 					&mut **access.tx,
-					super::JournalChange::ItemDispatched {
+					JournalChange::ItemDispatched {
 						queue: "pages".into(),
 						item: id.into(),
 						task: tid,
@@ -2723,12 +2725,11 @@ mod tests {
 				.append_in(
 					&store,
 					&mut **access.tx,
-					super::JournalChange::ItemPhaseChanged {
+					JournalChange::ItemPhaseChanged {
 						queue: "pages".into(),
 						item: id.into(),
 						attempt: 1,
 						phase: ItemPhase::ReadyToJudge,
-						detail: "ready".into(),
 					},
 					format!("ready-{id}"),
 					None,
@@ -2737,7 +2738,7 @@ mod tests {
 				.await
 				.unwrap();
 		}
-		super::sync_queues(&doc, &BTreeMap::new(), &mut saved.runtime).unwrap();
+		sync_queues(&doc, &BTreeMap::new(), &mut saved.runtime).unwrap();
 		super::sync_queue(&mut saved, "pages").unwrap();
 		let candidate_p1 = next_judge_candidate(
 			access.tx.native_mut(),
@@ -2753,12 +2754,12 @@ mod tests {
 		super::persist_state_in_tx(&mut **access.tx, card.id, &mut saved)
 			.await
 			.unwrap();
-		access.commit().await.unwrap();
+		access.finish(Ok(())).await.unwrap();
 
 		// Failures 1, 2, 3 record backoff without entering JudgmentHold.
 		for failure in 1..=4 {
 			let mut tx = store.pool.begin(&scope).await.unwrap();
-			let loaded = super::super::journal::read(&mut *tx, card.id)
+			let loaded = super::super::super::journal::read(&mut *tx, card.id)
 				.await
 				.unwrap()
 				.unwrap();
@@ -2779,7 +2780,7 @@ mod tests {
 		}
 
 		let mut tx = store.pool.begin(&scope).await.unwrap();
-		let final_saved = super::super::journal::read(&mut *tx, card.id)
+		let final_saved = super::super::super::journal::read(&mut *tx, card.id)
 			.await
 			.unwrap()
 			.unwrap();
