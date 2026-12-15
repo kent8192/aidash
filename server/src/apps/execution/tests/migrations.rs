@@ -637,6 +637,7 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0179_cell_node_copies"),
 	("identity", "0180_cell_generation"),
 	("identity", "0181_merge_topology_and_model_relations"),
+	("identity", "0182_run_inputs"),
 	("workspaces", "0074_conducted_threads"),
 	("workspaces", "0075_thread_card_number_index"),
 	("workspaces", "0076_thread_topology"),
@@ -885,6 +886,7 @@ async fn reverse_task_executions(
 		"registry",
 		"0125_playbook_definition_lock",
 	));
+	renamed.push(migration_in(&history, "identity", "0182_run_inputs"));
 	let mut executor =
 		DatabaseMigrationExecutor::new(fixture.connection.clone()).with_migration_history(history);
 	executor.rollback_migrations(&renamed).await.unwrap();
@@ -1006,10 +1008,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 		head("registry"),
 		["0128_merge_topology_and_external_agent_descriptor"]
 	);
-	assert_eq!(
-		head("identity"),
-		["0181_merge_topology_and_model_relations"]
-	);
+	assert_eq!(head("identity"), ["0182_run_inputs"]);
 	assert_eq!(
 		head("execution"),
 		["0300_merge_topology_and_external_agent_tenant"]

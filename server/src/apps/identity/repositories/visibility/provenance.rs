@@ -2,6 +2,7 @@
 use super::{NativeReads, Reads};
 use crate::Result as NativeResult;
 use crate::apps::execution::generation::repositories::contracts::RequestAccess;
+use crate::apps::identity::models::AuthorizationPublication;
 use aidash_application::{
 	Result,
 	ports::authorization::visibility::provenance::{
@@ -15,6 +16,8 @@ use aidash_domain::{
 	registry::{EntityRef, bindings::BindingSnapshot},
 };
 use async_trait::async_trait;
+use reinhardt::core::exception::Error as FrameworkError;
+use reinhardt::db::orm::{Model, execution::convert_values};
 use reinhardt::query::{
 	Alias, ColumnRef, Condition, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder as _, SimpleExpr,
@@ -107,18 +110,17 @@ async fn load_journal_producers(
 		.into_iter()
 		.collect();
 	for chunk in ids.chunks(CHUNK) {
-		let query = Query::select()
+		let (sql, values) = Query::select()
 			.columns(["resource_kind", "resource_id", "producer_run_id"].map(Alias::new))
-			.from(Alias::new("authorization_publications"))
+			.from(Alias::new(AuthorizationPublication::table_name()))
 			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
 			.and_where(Expr::col("resource_id").is_in(chunk.iter().copied().map(Expr::value)))
 			.and_where(Expr::col("producer_run_id").is_not_null())
-			.to_string(PostgresQueryBuilder);
-		let rows: Vec<(String, Uuid, Uuid)> = crate::database::native::query_as(&query)
-			.columns(&["resource_kind", "resource_id", "producer_run_id"])
-			.fetch_all(&mut *tx)
-			.await?;
-		for (kind, id, producer) in rows {
+			.build(PostgresQueryBuilder);
+		for row in tx.fetch_all(&sql, convert_values(values)).await? {
+			let kind: String = row.get("resource_kind").map_err(FrameworkError::from)?;
+			let id: Uuid = row.get("resource_id").map_err(FrameworkError::from)?;
+			let producer: Uuid = row.get("producer_run_id").map_err(FrameworkError::from)?;
 			map.insert((kind, id), producer);
 		}
 	}
