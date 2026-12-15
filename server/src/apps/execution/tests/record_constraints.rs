@@ -1400,6 +1400,9 @@ async fn requirements_constraints_and_strict_run_codec_reject_wrong_shapes(
 		json!({"capability":7}),
 		json!({"query":["text"]}),
 		json!({"model":{}}),
+		// Task directives (#1321) are objects, never strings.
+		json!({"corrects_deliverable":"text"}),
+		json!({"extract_external_agent_findings":["run"]}),
 	] {
 		check_rejected(
 			update(
@@ -1422,6 +1425,20 @@ async fn requirements_constraints_and_strict_run_codec_reject_wrong_shapes(
 	)
 	.await
 	.unwrap();
+	// Correction Requests and findings extractions store their directive object.
+	for directive in [
+		json!({"corrects_deliverable":{"drive_versions":[]}}),
+		json!({"extract_external_agent_findings":{"run_id":uuid::Uuid::nil(),"exchange_id":uuid::Uuid::nil()}}),
+	] {
+		update(
+			f.store.pool.fixture_driver(),
+			"tasks",
+			"requirements",
+			Expr::value(directive),
+		)
+		.await
+		.unwrap();
+	}
 	let run = common::remote_run(&f.store, &task, "aidash://remote", "executor", "1.0.0").await;
 	// Storage accepts damaged machine payloads so metadata controls and the
 	// fenced failure path remain available. The codec is the shape authority.
