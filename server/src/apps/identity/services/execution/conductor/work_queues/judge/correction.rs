@@ -30,20 +30,48 @@ enum PlannedRoute {
 /// preserving unaffected participants' completed work. Reviewers who already returned an
 /// answer to an Ask receive a new linked request on the original Ask route instead of
 /// reopening the closed Ask.
+/// Queue corrective Asks and mark non-lifecycle routing without directly
+/// mutating lifecycle fields when called from Journal-backed code.
+pub(super) fn prepare_route(
+	exec: &mut ItemExecution,
+	doc: &Topology,
+	targets: &BTreeSet<String>,
+	feedback: &str,
+) -> Option<Vec<(String, String)>> {
+	prepare_route_inner(exec, doc, targets, feedback)
+}
+
+#[cfg(test)]
 pub(super) fn route(
 	exec: &mut ItemExecution,
 	doc: &Topology,
 	targets: &BTreeSet<String>,
 	feedback: &str,
 ) -> bool {
+	let Some(askers) = prepare_route_inner(exec, doc, targets, feedback) else {
+		return false;
+	};
+	for (asker, target) in askers {
+		if let Some(part) = exec.participants.get_mut(&asker) {
+			part.status = ItemParticipantStatus::Waiting;
+			part.wait_reason = Some(format!("Waiting for answer from {target}"));
+		}
+	}
+	exec.phase = ItemPhase::Running;
+	true
+}
+
+fn prepare_route_inner(
+	exec: &mut ItemExecution,
+	doc: &Topology,
+	targets: &BTreeSet<String>,
+	feedback: &str,
+) -> Option<Vec<(String, String)>> {
 	let requested: Vec<String> = if targets.is_empty() {
-		let Some(fallback) = exec
+		let fallback = exec
 			.last_exit_participant
 			.clone()
-			.or_else(|| exec.entries.iter().next().cloned())
-		else {
-			return false;
-		};
+			.or_else(|| exec.entries.iter().next().cloned())?;
 		vec![fallback]
 	} else {
 		targets.iter().cloned().collect()
@@ -63,7 +91,7 @@ pub(super) fn route(
 	}
 
 	if direct_targets.is_empty() && ask_targets.is_empty() {
-		return false;
+		return None;
 	}
 
 	let mut planned: Vec<PlannedRoute> = direct_targets
@@ -93,6 +121,7 @@ pub(super) fn route(
 	}
 
 	let mut queued_any = false;
+	let mut waiting_askers = Vec::new();
 	for step in planned {
 		match step {
 			PlannedRoute::Direct(who) => {
@@ -132,9 +161,7 @@ pub(super) fn route(
 					&req_id,
 				) {
 					Ok(notices) => {
-						let Some(asker_task) = exec.participants.get(&asker).map(|p| p.task) else {
-							return false;
-						};
+						let asker_task = exec.participants.get(&asker).map(|p| p.task)?;
 						exec.correction_links.insert(req_id.clone(), prior);
 						exec.open_requests.push(OpenRequest {
 							request_id: req_id.clone(),
@@ -145,14 +172,10 @@ pub(super) fn route(
 							kind: request_kind(doc, &asker, &target),
 							child_task_id: None,
 						});
-						if let Some(part) = exec.participants.get_mut(&asker) {
-							part.status = ItemParticipantStatus::Waiting;
-							part.wait_reason = Some(format!("Waiting for answer from {target}"));
-						}
 						exec.push_event(
 							"ask",
-							Some(asker),
-							Some(target),
+							Some(asker.clone()),
+							Some(target.clone()),
 							Some(thread),
 							None,
 							Some(req_id),
@@ -160,19 +183,16 @@ pub(super) fn route(
 						);
 						if queue_notices(exec, notices) {
 							queued_any = true;
+							waiting_askers.push((asker, target));
 						}
 					}
-					Err(_) => return false,
+					Err(_) => return None,
 				}
 			}
 		}
 	}
 
-	if !queued_any {
-		return false;
-	}
-	exec.phase = ItemPhase::Running;
-	true
+	queued_any.then_some(waiting_askers)
 }
 
 fn deliverable_participant(doc: &Topology, who: &str) -> bool {

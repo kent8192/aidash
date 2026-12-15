@@ -2429,10 +2429,6 @@ async fn participate_external_item_reply(
 				.get_mut(&target.queue)
 				.and_then(|q| q.executions.get_mut(&target.item))
 			{
-				if let Some(part) = exec.participants.get_mut(&target.asker) {
-					part.status = work_queues::ItemParticipantStatus::Working;
-					part.wait_reason = None;
-				}
 				for notice in notices {
 					if notice.recipient.as_deref() != Some(target.asker.as_str())
 						&& notice.recipient.is_some()
@@ -2445,6 +2441,18 @@ async fn participate_external_item_reply(
 					}
 				}
 			}
+			work_queues::journal_item_participant_updated(
+				&f.store,
+				&mut **access.tx,
+				state,
+				&target.queue,
+				&target.item,
+				&target.asker,
+				work_queues::ItemParticipantStatus::Working,
+				None,
+				"reply-wake",
+			)
+			.await?;
 			if deliver_other {
 				work_queues::deliver_pending_item_work(
 					access,
@@ -4029,15 +4037,19 @@ pub(crate) async fn returned(
 	if !root_is_open(access, root).await? {
 		return Ok(());
 	}
-	// The Home retains the returned result in Task history. Once a stop was
-	// requested it does not release another seat or confirm a result.
-	if super::plan::node_stops::requested(&mut **access.tx, child.id).await? {
-		return Ok(());
-	}
-
 	let Some(mut state) = saved(access, root).await? else {
 		return Ok(());
 	};
+	// The Home retains the returned result in Task history. Once a stop was
+	// requested it does not release another seat or confirm a result.
+	if state.state.has_unconfirmed_node_stop(child.id)
+		|| state
+			.state
+			.seen
+			.contains_key(&format!("node-stop-confirmed:{}", child.id))
+	{
+		return Ok(());
+	}
 	let Some(seat) = state.runtime.node_tasks.get(&child.id).cloned() else {
 		return Ok(());
 	};

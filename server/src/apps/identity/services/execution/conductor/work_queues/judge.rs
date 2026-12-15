@@ -10,9 +10,10 @@ mod storage;
 use super::super::{Access, Error, Federation, Result, Saved, teams};
 use super::{
 	ItemExecution, ItemParticipantStatus, ItemPhase, QueueItemStatus,
-	complete_item_participants_in_tx, deliver_pending_item_work, dispatch_queue_batch,
-	fail_item_in_tx, persist_state_in_tx, retry_participant_in_item,
-	terminate_item_participants_in_tx,
+	cancel_item_participants_before_fold_in_tx, complete_item_participants_in_tx,
+	deliver_pending_item_work, dispatch_queue_batch, emit_queue_gauges, fail_item_in_tx,
+	journal_item_participant_updated, journal_item_phase, persist_state_in_tx,
+	retry_participant_in_item, sync_queue,
 };
 use crate::{
 	apps::{
@@ -68,6 +69,7 @@ fn unavailable(err: Error) -> Result<Decision> {
 	}
 }
 
+#[derive(Clone)]
 struct JudgeCandidate {
 	queue_name: String,
 	item_id: String,
@@ -123,34 +125,67 @@ pub(crate) async fn settle_ready_items(
 			return Ok(());
 		};
 
-		let (decision, snapshot) = match evidence::collect(f, scope, &candidate).await {
-			Err(err) => (unavailable(err)?, None),
-			Ok(snapshot) => {
-				let decision = if let Some(judgment) = snapshot.refusal() {
-					Decision::Verdict(judgment)
-				} else if let Some(goal) = &candidate.goal {
-					run_item_goal_judge(f, scope, &candidate, goal, &snapshot).await?
-				} else {
-					Decision::Verdict(Judgment {
-						verdict: Verdict::Met,
-						reason: "No written criteria. All declared checks passed.".into(),
-					})
-				};
-				(decision, Some(snapshot))
-			}
-		};
+		let item_outcome: Result<(Decision, Option<evidence::Snapshot>)> =
+			match evidence::collect(f, scope, &candidate).await {
+				Err(err) => unavailable(err).map(|d| (d, None)),
+				Ok(snapshot) => {
+					let decision = if let Some(judgment) = snapshot.refusal() {
+						Ok(Decision::Verdict(judgment))
+					} else if let Some(goal) = &candidate.goal {
+						run_item_goal_judge(f, scope, &candidate, goal, &snapshot).await
+					} else {
+						Ok(Decision::Verdict(Judgment {
+							verdict: Verdict::Met,
+							reason: "No written criteria. All declared checks passed.".into(),
+						}))
+					};
+					decision.map(|d| (d, Some(snapshot)))
+				}
+			};
 		// A held item gets one recheck per settlement, leaving the pass available to siblings.
 		held.insert(candidate.item_task_id);
-		apply_judgment_and_dispatch(
-			f,
-			scope,
-			root_thread_id,
-			creator_run_id,
-			&candidate,
-			&decision,
-			snapshot.as_ref(),
-		)
-		.await?;
+		match item_outcome {
+			Ok((decision, snapshot)) => {
+				if let Err(err) = apply_judgment_and_dispatch(
+					f,
+					scope,
+					root_thread_id,
+					creator_run_id,
+					&candidate,
+					&decision,
+					snapshot.as_ref(),
+				)
+				.await
+				{
+					tracing::warn!(
+						%err,
+						queue = %candidate.queue_name,
+						item = %candidate.item_id,
+						"Applying item judgment failed; continuing settlement pass for siblings"
+					);
+				}
+			}
+			Err(err) => {
+				if let Err(record_err) = record_judge_failure(
+					f,
+					scope,
+					root_thread_id,
+					creator_run_id,
+					&candidate,
+					&err.to_string(),
+				)
+				.await
+				{
+					tracing::warn!(
+						%record_err,
+						%err,
+						queue = %candidate.queue_name,
+						item = %candidate.item_id,
+						"Recording JudgeFailed failed; continuing settlement pass for siblings"
+					);
+				}
+			}
+		}
 	}
 	Ok(())
 }
@@ -393,13 +428,13 @@ async fn process_item_transitions(
 			}
 
 			// Check if item became ready to judge or ready for cross-queue handoff.
-			let ready_check = state
+			let ready_phase = state
 				.runtime
 				.queues
-				.get_mut(&queue_name)
-				.and_then(|q| q.executions.get_mut(&item_id))
-				.map(|exec| {
-					if exec.phase == ItemPhase::Running
+				.get(&queue_name)
+				.and_then(|q| q.executions.get(&item_id))
+				.and_then(|exec| {
+					(exec.phase == ItemPhase::Running
 						&& exec.work.is_empty()
 						&& exec.open_requests.is_empty()
 						&& !exec.participants.values().any(|p| {
@@ -408,19 +443,26 @@ async fn process_item_transitions(
 								ItemParticipantStatus::Working
 									| ItemParticipantStatus::RetryPending
 							)
-						}) {
+						}))
+					.then(|| {
 						if exec.pending_cross_queue.is_some() {
-							exec.phase = ItemPhase::ReadyForCrossQueue;
+							ItemPhase::ReadyForCrossQueue
 						} else {
-							exec.phase = ItemPhase::ReadyToJudge;
+							ItemPhase::ReadyToJudge
 						}
-						true
-					} else {
-						false
-					}
-				})
-				.unwrap_or(false);
-			if ready_check {
+					})
+				});
+			if let Some(next_phase) = ready_phase {
+				journal_item_phase(
+					&f.store,
+					&mut **access.tx,
+					state,
+					&queue_name,
+					&item_id,
+					next_phase,
+					"ready",
+				)
+				.await?;
 				changed = true;
 			}
 		}
@@ -547,30 +589,41 @@ async fn process_cross_queue_handoffs(
 		.await?;
 		// No terminal judgment or completion is valid until corrected
 		// work returns. Keep the Item Task, its Goal and its bound parent work.
-		let runtime = state
+		let cross = {
+			let runtime = state
+				.runtime
+				.queues
+				.get_mut(&queue_name)
+				.ok_or(Error::Forbidden)?;
+			let exec = runtime
+				.executions
+				.get_mut(&item_id)
+				.ok_or(Error::Forbidden)?;
+			exec.pending_cross_queue.take().ok_or(Error::Forbidden)?
+		};
+		journal_item_phase(
+			&f.store,
+			&mut **access.tx,
+			state,
+			&queue_name,
+			&item_id,
+			ItemPhase::WaitingForCorrection,
+			"cross-queue",
+		)
+		.await?;
+		let source = state
 			.runtime
 			.queues
-			.get_mut(&queue_name)
-			.ok_or(Error::Forbidden)?;
-		let exec = runtime
-			.executions
-			.get_mut(&item_id)
-			.ok_or(Error::Forbidden)?;
-		let cross = exec.pending_cross_queue.take().ok_or(Error::Forbidden)?;
-		let source = cross
-			.source_member
-			.as_ref()
-			.and_then(|id| exec.participants.get(id))
-			.map(|p| p.task)
+			.get(&queue_name)
+			.and_then(|rt| rt.executions.get(&item_id))
+			.and_then(|exec| {
+				cross
+					.source_member
+					.as_ref()
+					.and_then(|id| exec.participants.get(id))
+					.map(|p| p.task)
+			})
 			.unwrap_or(item_task_id);
-		exec.phase = ItemPhase::WaitingForCorrection;
-		let rec = runtime
-			.state
-			.items
-			.get_mut(&item_id)
-			.ok_or(Error::Forbidden)?;
-		rec.status = super::QueueItemStatus::Pending;
-		rec.awaiting_correction = true;
 		let notices = cross
 			.entries
 			.iter()
@@ -608,67 +661,98 @@ async fn next_judge_candidate(
 	root: Uuid,
 	held: &BTreeSet<Uuid>,
 ) -> Result<Option<JudgeCandidate>> {
-	for (queue_name, queue_rt) in &mut state.runtime.queues {
-		for (item_id, exec) in &mut queue_rt.executions {
-			if !matches!(
-				exec.phase,
-				ItemPhase::ReadyToJudge | ItemPhase::JudgmentHold
-			) || exec
-				.judge_until
-				.is_some_and(|deadline| deadline > Utc::now())
-			{
-				continue;
-			}
-			let Some(rec) = queue_rt.state.items.get(item_id) else {
-				continue;
-			};
-			if rec.status.is_terminal() {
-				continue;
-			}
-			let Some(item_task_id) = rec.child_task_id else {
-				continue;
-			};
-			if exec.phase == ItemPhase::JudgmentHold
-				&& (held.contains(&item_task_id)
-					|| queue_rt.state.running_count()
-						>= queue_rt.state.scaler.effective_limit() as usize)
-			{
-				continue;
-			}
-			let item_task = goals::task(&mut **tx, item_task_id, false).await?;
-			if item_task.status.is_terminal() {
-				continue;
-			}
-			exec.judge_generation = exec.judge_generation.saturating_add(1);
-			exec.judge_until = Some(Utc::now() + chrono::Duration::minutes(5));
-			let summary = collect_item_summary(exec, item_id);
-			let participants_summary = exec
-				.participants
-				.values()
-				.map(|p| {
-					json!({
-						"id": p.name,
-						"task_id": p.task,
-						"status": p.status.as_str(),
-						"attempts": p.attempts,
-					})
+	let now = Utc::now();
+	let candidate_keys: Vec<(String, String, Uuid, u32)> = state
+		.runtime
+		.queues
+		.iter()
+		.flat_map(|(queue_name, queue_rt)| {
+			queue_rt
+				.executions
+				.iter()
+				.filter_map(move |(item_id, exec)| {
+					if !matches!(
+						exec.phase,
+						ItemPhase::ReadyToJudge | ItemPhase::JudgmentHold
+					) || exec.judge_until.is_some_and(|deadline| deadline > now)
+					{
+						return None;
+					}
+					let rec = queue_rt.state.items.get(item_id)?;
+					if rec.status.is_terminal() {
+						return None;
+					}
+					let item_task_id = rec.child_task_id?;
+					let attempt_rec = state.state.current_attempt(queue_name, item_id);
+					if let Some(a) = attempt_rec {
+						if a.judge_retry_at.is_some_and(|retry_at| retry_at > now) {
+							return None;
+						}
+						if exec.phase == ItemPhase::JudgmentHold && a.judge_failures > 3 {
+							return None;
+						}
+					}
+					if exec.phase == ItemPhase::JudgmentHold
+						&& (held.contains(&item_task_id)
+							|| queue_rt.state.running_count()
+								>= queue_rt.state.scaler.effective_limit() as usize)
+					{
+						return None;
+					}
+					Some((
+						queue_name.clone(),
+						item_id.clone(),
+						item_task_id,
+						rec.attempts.max(1),
+					))
 				})
-				.collect();
-			return Ok(Some(JudgeCandidate {
-				queue_name: queue_name.clone(),
-				item_id: item_id.clone(),
-				item_task_id,
-				attempt: rec.attempts.max(1),
-				judge_round: exec.judge_not_yet_attempts,
-				goal: item_task.goal,
-				exec: exec.clone(),
-				output_dir: rec.output_dir.clone(),
-				root,
-				creator_run_id,
-				summary,
-				participants_summary,
-			}));
+		})
+		.collect();
+
+	for (queue_name, item_id, item_task_id, attempt) in candidate_keys {
+		let item_task = goals::task(&mut **tx, item_task_id, false).await?;
+		if item_task.status.is_terminal() {
+			continue;
 		}
+		let queue_rt = state
+			.runtime
+			.queues
+			.get_mut(&queue_name)
+			.ok_or(Error::Forbidden)?;
+		let rec = queue_rt.state.items.get(&item_id).ok_or(Error::Forbidden)?;
+		let exec = queue_rt
+			.executions
+			.get_mut(&item_id)
+			.ok_or(Error::Forbidden)?;
+		exec.judge_generation = exec.judge_generation.saturating_add(1);
+		exec.judge_until = Some(now + chrono::Duration::minutes(5));
+		let summary = collect_item_summary(exec, &item_id);
+		let participants_summary = exec
+			.participants
+			.values()
+			.map(|p| {
+				json!({
+					"id": p.name,
+					"task_id": p.task,
+					"status": p.status.as_str(),
+					"attempts": p.attempts,
+				})
+			})
+			.collect();
+		return Ok(Some(JudgeCandidate {
+			queue_name,
+			item_id,
+			item_task_id,
+			attempt,
+			judge_round: exec.judge_not_yet_attempts,
+			goal: item_task.goal,
+			exec: exec.clone(),
+			output_dir: rec.output_dir.clone(),
+			root,
+			creator_run_id,
+			summary,
+			participants_summary,
+		}));
 	}
 	Ok(None)
 }
@@ -1012,7 +1096,7 @@ fn judge_attempt_identity(
 
 enum NotYetOutcome {
 	None,
-	Reopen,
+	Reopen(Vec<(String, String)>),
 	Exceed,
 }
 
@@ -1042,11 +1126,119 @@ fn reopen_on_not_yet(
 		"Goal check returned not_yet for Work Queue {:?} item {:?}: {}\nPlease resolve and pass or return your final result.",
 		queue_name, item_id, reason
 	);
-	if !correction::route(exec, &doc, targets, &feedback) {
-		return NotYetOutcome::Exceed;
+	match correction::prepare_route(exec, &doc, targets, &feedback) {
+		Some(askers) => NotYetOutcome::Reopen(askers),
+		None => NotYetOutcome::Exceed,
 	}
-	exec.phase = ItemPhase::Running;
-	NotYetOutcome::Reopen
+}
+
+async fn record_judge_failure(
+	f: &Federation,
+	scope: &TenancyScope,
+	root_thread_id: Uuid,
+	creator_run_id: Uuid,
+	candidate: &JudgeCandidate,
+	error: &str,
+) -> Result<()> {
+	batch::retry!(async {
+		let creator_run = match f.store.run(scope, creator_run_id).await {
+			Ok(run) => run,
+			Err(Error::NotFound(_)) => return Ok(()),
+			Err(err) => return Err(err),
+		};
+		let Some(mut access) = crate::authorization::execution::access_for_run(
+			&f.store,
+			&creator_run.metadata(),
+			true,
+		)
+		.await?
+		else {
+			return Ok(());
+		};
+
+		let result: Result<()> = async {
+			batch::begin(&mut **access.tx).await?;
+			let Some(mut state) = lock_and_load_state(&mut access, root_thread_id, false).await?
+			else {
+				return Ok(());
+			};
+			if state.runtime.stopped.is_some() || !matches_snapshot(&state, candidate) {
+				return Ok(());
+			}
+			let item_task = goals::task(&mut **access.tx, candidate.item_task_id, false).await?;
+			if item_task.status.is_terminal() {
+				return Ok(());
+			}
+			if let Some(exec) = state
+				.runtime
+				.queues
+				.get_mut(&candidate.queue_name)
+				.and_then(|q| q.executions.get_mut(&candidate.item_id))
+			{
+				exec.judge_until = None;
+				exec.push_event(
+					"judge_failed",
+					None,
+					None,
+					None,
+					None,
+					None,
+					Some(error.to_owned()),
+				);
+			}
+			if state.stream.is_some() {
+				let (attempt, failures) = state
+					.state
+					.current_attempt(&candidate.queue_name, &candidate.item_id)
+					.map(|a| (a.attempt, a.judge_failures + 1))
+					.unwrap_or((candidate.attempt, 1));
+				let (event, notices) = state
+					.append_in(
+						&f.store,
+						&mut **access.tx,
+						super::JournalChange::JudgeFailed {
+							queue: candidate.queue_name.clone(),
+							item: candidate.item_id.clone(),
+							attempt,
+							error: error.to_owned(),
+						},
+						format!(
+							"judge-fail:{}:{attempt}:f{failures}:g{}",
+							candidate.item_task_id, candidate.exec.judge_generation
+						),
+						None,
+						Utc::now(),
+					)
+					.await?;
+				if let super::JournalChange::Refused(reason) = event.change {
+					return Err(Error::Conflict(format!("JudgeFailed refused: {reason:?}")));
+				}
+				emit_queue_gauges(&sync_queue(&mut state, &candidate.queue_name)?.state);
+				if let Some(conductor) = state.runtime.conductor {
+					for (idx, notice) in notices.into_iter().enumerate() {
+						super::notify_run_caused(
+							&f.store,
+							access.tx.native_mut(),
+							conductor,
+							&notice.messages.join("\n\n"),
+							format!(
+								"wq-judge-hold:{}:a{attempt}:f{failures}:{idx}",
+								candidate.item_task_id
+							),
+							state.cause(),
+						)
+						.await?;
+					}
+				}
+			}
+			persist_state_in_tx(&mut **access.tx, root_thread_id, &mut state).await
+		}
+		.await;
+
+		let result = batch::finish(&mut **access.tx, result).await;
+		access.finish(result).await
+	})
+	.await
 }
 
 async fn apply_judgment_and_dispatch(
@@ -1124,10 +1316,11 @@ async fn apply_judgment_and_dispatch(
 				decision
 			};
 			let park = matches!(decision, Decision::Hold(_));
-			if state.stream.is_some() && !matches!(decision, Decision::Changed) && park != was_held
-			{
+			let has_journal = state.stream.is_some();
+			if has_journal && !matches!(decision, Decision::Changed) && park != was_held {
 				state
-					.change(
+					.change_in(
+						&f.store,
 						&mut **access.tx,
 						super::JournalChange::JudgmentHold {
 							queue: candidate.queue_name.clone(),
@@ -1141,51 +1334,71 @@ async fn apply_judgment_and_dispatch(
 						),
 					)
 					.await?;
+				sync_queue(&mut state, &candidate.queue_name)?;
 			}
-			let queue = state
-				.runtime
-				.queues
-				.get_mut(&candidate.queue_name)
-				.ok_or(Error::Forbidden)?;
-			let exec = queue
-				.executions
-				.get_mut(&candidate.item_id)
-				.ok_or(Error::Forbidden)?;
-			let rec = queue
-				.state
-				.items
-				.get_mut(&candidate.item_id)
-				.ok_or(Error::Forbidden)?;
-			exec.judge_until = None;
-			let held = exec.phase == ItemPhase::JudgmentHold;
-			if let Some(before) = snapshot {
-				let mut history = before.history.clone();
-				history["outcome"] = match decision {
-					Decision::Hold(_) => json!("held"),
-					Decision::Changed => json!("discarded"),
-					Decision::Verdict(j) => json!(j.verdict),
-				};
-				exec.evidence_history.push(history);
-			}
+			let held = {
+				let queue = state
+					.runtime
+					.queues
+					.get_mut(&candidate.queue_name)
+					.ok_or(Error::Forbidden)?;
+				let exec = queue
+					.executions
+					.get_mut(&candidate.item_id)
+					.ok_or(Error::Forbidden)?;
+				exec.judge_until = None;
+				if let Some(before) = snapshot {
+					let mut history = before.history.clone();
+					history["outcome"] = match decision {
+						Decision::Hold(_) => json!("held"),
+						Decision::Changed => json!("discarded"),
+						Decision::Verdict(j) => json!(j.verdict),
+					};
+					exec.evidence_history.push(history);
+				}
+				exec.phase == ItemPhase::JudgmentHold
+			};
 			let judgment = match decision {
 				Decision::Changed => {
-					exec.push_event("judgment_discarded", None, None, None, None, None, None);
+					if let Some(exec) = state
+						.runtime
+						.queues
+						.get_mut(&candidate.queue_name)
+						.and_then(|q| q.executions.get_mut(&candidate.item_id))
+					{
+						exec.push_event("judgment_discarded", None, None, None, None, None, None);
+					}
 					return persist_state_in_tx(&mut **access.tx, root_thread_id, &mut state).await;
 				}
 				Decision::Hold(reason) => {
-					if !held {
-						exec.phase = ItemPhase::JudgmentHold;
-						rec.status = QueueItemStatus::Pending;
-						rec.judgment_hold = true;
-						exec.push_event(
-							"judgment_hold",
-							None,
-							None,
-							None,
-							None,
-							None,
-							Some((*reason).into()),
-						);
+					if (!has_journal && !held) || (has_journal && !was_held) {
+						if !has_journal
+							&& let Some(q) = state.runtime.queues.get_mut(&candidate.queue_name)
+						{
+							if let Some(exec) = q.executions.get_mut(&candidate.item_id) {
+								exec.phase = ItemPhase::JudgmentHold;
+							}
+							if let Some(rec) = q.state.items.get_mut(&candidate.item_id) {
+								rec.status = QueueItemStatus::Pending;
+								rec.judgment_hold = true;
+							}
+						}
+						if let Some(exec) = state
+							.runtime
+							.queues
+							.get_mut(&candidate.queue_name)
+							.and_then(|q| q.executions.get_mut(&candidate.item_id))
+						{
+							exec.push_event(
+								"judgment_hold",
+								None,
+								None,
+								None,
+								None,
+								None,
+								Some((*reason).into()),
+							);
+						}
 						if let Some(conductor) = state.runtime.conductor {
 							super::notify_run_caused(
 								&f.store,
@@ -1208,12 +1421,45 @@ async fn apply_judgment_and_dispatch(
 				}
 				Decision::Verdict(j) => j,
 			};
-			if held {
-				exec.phase = ItemPhase::ReadyToJudge;
-				rec.status = QueueItemStatus::Running;
-				rec.judgment_hold = false;
-				exec.push_event("judgment_resumed", None, None, None, None, None, None);
+			if held || was_held {
+				journal_item_phase(
+					&f.store,
+					&mut **access.tx,
+					&mut state,
+					&candidate.queue_name,
+					&candidate.item_id,
+					ItemPhase::ReadyToJudge,
+					"hold-resumed",
+				)
+				.await?;
+				if !has_journal
+					&& let Some(rec) = state
+						.runtime
+						.queues
+						.get_mut(&candidate.queue_name)
+						.and_then(|q| q.state.items.get_mut(&candidate.item_id))
+				{
+					rec.status = QueueItemStatus::Running;
+					rec.judgment_hold = false;
+				}
+				if let Some(exec) = state
+					.runtime
+					.queues
+					.get_mut(&candidate.queue_name)
+					.and_then(|q| q.executions.get_mut(&candidate.item_id))
+				{
+					exec.push_event("judgment_resumed", None, None, None, None, None, None);
+				}
 			}
+			let queue = state
+				.runtime
+				.queues
+				.get_mut(&candidate.queue_name)
+				.ok_or(Error::Forbidden)?;
+			let exec = queue
+				.executions
+				.get_mut(&candidate.item_id)
+				.ok_or(Error::Forbidden)?;
 			if let Some(before) = snapshot {
 				exec.push_event(
 					"evidence_checked",
@@ -1263,22 +1509,26 @@ async fn apply_judgment_and_dispatch(
 							None,
 							Some(format!("met: {}", judgment.reason)),
 						);
-						exec.phase = ItemPhase::AwaitingFold;
 					}
+					journal_item_phase(
+						&f.store,
+						&mut **access.tx,
+						&mut state,
+						&candidate.queue_name,
+						&candidate.item_id,
+						ItemPhase::AwaitingFold,
+						"judge-met",
+					)
+					.await?;
 					persist_state_in_tx(&mut **access.tx, root_thread_id, &mut state).await?;
-					if let Some(exec) = state
-						.runtime
-						.queues
-						.get_mut(&candidate.queue_name)
-						.and_then(|q| q.executions.get_mut(&candidate.item_id))
-					{
-						abandon_children = complete_item_participants_in_tx(
-							&f.store,
-							access.tx.native_mut(),
-							exec,
-						)
-						.await?;
-					}
+					abandon_children = complete_item_participants_in_tx(
+						&f.store,
+						access.tx.native_mut(),
+						&mut state,
+						&candidate.queue_name,
+						&candidate.item_id,
+					)
+					.await?;
 					if let Some(goal) = &item_task.goal {
 						let verdict_record = VerdictRecord {
 							run_id: candidate.creator_run_id,
@@ -1310,15 +1560,25 @@ async fn apply_judgment_and_dispatch(
 							None,
 							Some(format!("impossible: {}", judgment.reason)),
 						);
-						terminate_item_participants_in_tx(
-							&f.store,
-							access.tx.native_mut(),
-							exec,
-							TaskStatus::Cancelled,
-						)
-						.await?;
-						exec.phase = ItemPhase::AwaitingFold;
 					}
+					cancel_item_participants_before_fold_in_tx(
+						&f.store,
+						access.tx.native_mut(),
+						&mut state,
+						&candidate.queue_name,
+						&candidate.item_id,
+					)
+					.await?;
+					journal_item_phase(
+						&f.store,
+						&mut **access.tx,
+						&mut state,
+						&candidate.queue_name,
+						&candidate.item_id,
+						ItemPhase::AwaitingFold,
+						"judge-impossible",
+					)
+					.await?;
 					abandon_terminal_children_in_tx(
 						&f.store,
 						access.tx.native_mut(),
@@ -1378,7 +1638,31 @@ async fn apply_judgment_and_dispatch(
 							)
 							.await?;
 						}
-						NotYetOutcome::Reopen => {
+						NotYetOutcome::Reopen(askers) => {
+							journal_item_phase(
+								&f.store,
+								&mut **access.tx,
+								&mut state,
+								&candidate.queue_name,
+								&candidate.item_id,
+								ItemPhase::Running,
+								"not-yet",
+							)
+							.await?;
+							for (asker, target) in askers {
+								journal_item_participant_updated(
+									&f.store,
+									&mut **access.tx,
+									&mut state,
+									&candidate.queue_name,
+									&candidate.item_id,
+									&asker,
+									ItemParticipantStatus::Waiting,
+									Some(format!("Waiting for answer from {target}")),
+									"not-yet-ask",
+								)
+								.await?;
+							}
 							deliver_pending_item_work(
 								&mut access,
 								f,
@@ -1468,6 +1752,7 @@ async fn apply_judgment_and_dispatch(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::apps::execution::test_database::{DatabaseFixture, database};
 	use aidash_domain::topology;
 	use std::collections::BTreeMap;
 
@@ -1892,6 +2177,618 @@ mod tests {
 				(failed_retry, 2),
 				(failed_parent, 4),
 			]
+		);
+	}
+
+	fn judge_test_entry(kind: &str, id: &str, config: Value) -> crate::registry::Entry {
+		serde_json::from_value(json!({
+			"id": id,
+			"version": "1.0.0",
+			"kind": kind,
+			"name": {"en": id, "ja": id},
+			"description": {"en": "test fixture"},
+			"capabilities": ["web.search"],
+			"languages": ["en"],
+			"config": config
+		}))
+		.unwrap()
+	}
+
+	fn judge_test_federation(store: crate::store::Store) -> Federation {
+		let deployment = aidash_domain::tenancy::DeploymentId::parse("aidash://journal").unwrap();
+		let registry = crate::registry::Registry::new(store.pool.clone(), &deployment).unwrap();
+		let config = crate::config::Config {
+			smtp: None,
+			scratch_policy: Default::default(),
+			egress_prices: Default::default(),
+			credential_max_seconds: 90 * 24 * 60 * 60,
+			deployment,
+			endpoint: "http://localhost:8080".into(),
+			database_url: "postgres://localhost/test".into(),
+			nats_url: "nats://localhost:4222".into(),
+			web_dir: "web/dist".into(),
+			lease_seconds: 30,
+			tenancy: aidash_domain::identity::tenancy::TenancyRules::of(
+				aidash_domain::offering::Offering::SelfHosted,
+			),
+			demo_data: false,
+			oidc: None,
+			sign_in: None,
+			marketplace: crate::config::marketplace::MarketplaceSettings {
+				endpoint: None,
+				connections: Vec::new(),
+				poll_seconds: 60,
+			},
+			common_auth: None,
+			common_issuers: None,
+			federation: true,
+			deployment_key: None,
+			tier_limits: std::sync::Arc::new(aidash_application::ports::nodes::NoTierLimits),
+			preview: None,
+			dashboard_origin: "http://localhost:3000".into(),
+			transaction_seed_key: [7; 32],
+			upload_expiry_seconds: 86_400,
+		};
+		Federation {
+			sandbox: Default::default(),
+			store,
+			registry,
+			config,
+			client: reqwest::Client::new(),
+			notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+		}
+	}
+
+	#[test]
+	fn judge_retry_delay_matches_1_2_4_minute_schedule() {
+		assert_eq!(aidash_domain::topology::journal::judge_retry_delay(0), None);
+		assert_eq!(
+			aidash_domain::topology::journal::judge_retry_delay(1),
+			Some(chrono::Duration::minutes(1))
+		);
+		assert_eq!(
+			aidash_domain::topology::journal::judge_retry_delay(2),
+			Some(chrono::Duration::minutes(2))
+		);
+		assert_eq!(
+			aidash_domain::topology::journal::judge_retry_delay(3),
+			Some(chrono::Duration::minutes(4))
+		);
+		assert_eq!(aidash_domain::topology::journal::judge_retry_delay(4), None);
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn next_judge_candidate_respects_backoff_and_exhausted_hold(
+		#[future] database: DatabaseFixture,
+	) {
+		let database = database.await;
+		database.tenant("acme").await;
+		let pool = database.connection.clone().into_postgres().unwrap();
+		let store = crate::store::Store::from_pool(
+			pool,
+			aidash_domain::tenancy::DeploymentId::parse("aidash://journal").unwrap(),
+		)
+		.await
+		.unwrap();
+		let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+		let card = store
+			.create_thread(&scope, "alice", "Judge candidate backoff")
+			.await
+			.unwrap();
+
+		let create_running_item_task = |id: String| {
+			let store = &store;
+			let scope = &scope;
+			async move {
+				let task = store
+					.create_task(
+						scope,
+						card.id,
+						&crate::domain::NewTask {
+							task_model: None,
+							title: format!("pages/{id}"),
+							description: "item".into(),
+							goal: None,
+							requirements: json!({}),
+							dependencies: vec![],
+							parent_id: None,
+						},
+						"alice",
+						None,
+					)
+					.await
+					.unwrap();
+				let mut tx = store.pool.begin(scope).await.unwrap();
+				crate::database::native::query(
+					&Query::update()
+						.table(Alias::new("tasks"))
+						.value(Alias::new("status"), TaskStatus::Running.as_str())
+						.value(Alias::new("owner"), "alice")
+						.and_where(Expr::col("id").eq(Expr::value(task.id)))
+						.to_string(PostgresQueryBuilder),
+				)
+				.execute(&mut *tx)
+				.await
+				.unwrap();
+				tx.commit().await.unwrap();
+				task.id
+			}
+		};
+
+		let t_future = create_running_item_task("p_future".into()).await;
+		let t_exhausted = create_running_item_task("p_exhausted".into()).await;
+		let t_due = create_running_item_task("p_due".into()).await;
+
+		let doc = queue_doc();
+		let mut saved = Saved {
+			document: doc.clone(),
+			revision: 1,
+			subnode: Some(aidash_domain::subnodes::SubnodeId(card.id)),
+			stream: None,
+			state: Default::default(),
+			runtime: super::super::teams::Runtime::default(),
+		};
+		super::sync_queues(&doc, &BTreeMap::new(), &mut saved.runtime).unwrap();
+		let mut q_state =
+			aidash_domain::topology::work_queue::WorkQueueState::new("pages", Some(4));
+		let make_spec = |id: &str| aidash_domain::topology::QueueItemSpec {
+			item_id: id.into(),
+			instruction: format!("Read {id}"),
+			inputs: vec![],
+			evidence_requirements: vec![],
+			completion_criteria: None,
+		};
+		q_state
+			.enqueue_wave(
+				"reader",
+				Some("w1".into()),
+				vec![
+					make_spec("p_future"),
+					make_spec("p_exhausted"),
+					make_spec("p_due"),
+				],
+			)
+			.unwrap();
+		q_state.bind_child_task("p_future", t_future);
+		q_state.bind_child_task("p_exhausted", t_exhausted);
+		q_state.bind_child_task("p_due", t_due);
+		q_state.items.get_mut("p_future").unwrap().status = QueueItemStatus::Running;
+		q_state.items.get_mut("p_exhausted").unwrap().status = QueueItemStatus::Pending;
+		q_state.items.get_mut("p_exhausted").unwrap().judgment_hold = true;
+		q_state.items.get_mut("p_due").unwrap().status = QueueItemStatus::Running;
+
+		let q_rt = saved.runtime.queues.get_mut("pages").unwrap();
+		q_rt.state = q_state.clone();
+		for (id, phase) in [
+			("p_future", ItemPhase::ReadyToJudge),
+			("p_exhausted", ItemPhase::JudgmentHold),
+			("p_due", ItemPhase::ReadyToJudge),
+		] {
+			let mut exec = ItemExecution::new(id, 1, BTreeSet::from(["reader".to_owned()]));
+			exec.phase = phase;
+			q_rt.executions.insert(id.into(), exec);
+		}
+
+		let now = Utc::now();
+		let mut a_future = aidash_domain::topology::journal::AttemptRecord::new(1, t_future);
+		a_future.judge_failures = 1;
+		a_future.judge_retry_at = Some(now + chrono::Duration::minutes(1));
+
+		let mut a_exhausted = aidash_domain::topology::journal::AttemptRecord::new(1, t_exhausted);
+		a_exhausted.judge_failures = 4;
+
+		let mut a_due = aidash_domain::topology::journal::AttemptRecord::new(1, t_due);
+		a_due.judge_failures = 2;
+		a_due.judge_retry_at = Some(now - chrono::Duration::seconds(5));
+
+		let mut attempts = BTreeMap::new();
+		attempts.insert("p_future".into(), BTreeMap::from([(1, a_future)]));
+		attempts.insert("p_exhausted".into(), BTreeMap::from([(1, a_exhausted)]));
+		attempts.insert("p_due".into(), BTreeMap::from([(1, a_due)]));
+		saved.state.queues.insert(
+			"pages".into(),
+			aidash_domain::topology::journal::Queue {
+				state: q_state,
+				executions: q_rt.executions.clone(),
+				attempts,
+				wave_waiters: Default::default(),
+				waiter: None,
+				capacity_waiting: false,
+				last_evaluated_at: None,
+				settled_trees: vec![],
+			},
+		);
+
+		let mut tx = store.pool.begin(&scope).await.unwrap();
+		let picked = next_judge_candidate(
+			&mut tx,
+			&mut saved,
+			Uuid::new_v4(),
+			card.id,
+			&BTreeSet::new(),
+		)
+		.await
+		.unwrap()
+		.expect("due retry candidate must be picked");
+		tx.commit().await.unwrap();
+
+		assert_eq!(picked.item_id, "p_due");
+		assert_eq!(picked.item_task_id, t_due);
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn record_judge_failure_isolates_sibling_and_holds_on_fourth_failure(
+		#[future] database: DatabaseFixture,
+	) {
+		let database = database.await;
+		database.tenant("acme").await;
+		let pool = database.connection.clone().into_postgres().unwrap();
+		let store = crate::store::Store::from_pool(
+			pool,
+			aidash_domain::tenancy::DeploymentId::parse("aidash://journal").unwrap(),
+		)
+		.await
+		.unwrap();
+		let fed = judge_test_federation(store.clone());
+		let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+		let acme = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+
+		fed.registry
+			.register(
+				&acme,
+				judge_test_entry(
+					"model",
+					"model",
+					json!({
+						"provider": "openai_compatible",
+						"model_id": "fixture",
+						"endpoint": "http://127.0.0.1:9999/v1",
+						"context_window": 128000,
+						"provider_max_output_tokens": 4096,
+						"modalities": ["text"],
+						"cost": {}
+					}),
+				),
+			)
+			.await
+			.unwrap();
+		let agent = fed
+			.registry
+			.register(
+				&acme,
+				judge_test_entry(
+					"agent",
+					"worker",
+					json!({
+						"model": {"id": "model", "version": "1.0.0"},
+						"instructions": "Work",
+						"bindings": [],
+						"remove_default": []
+					}),
+				),
+			)
+			.await
+			.unwrap();
+		let node = crate::tenant_roots::default_node(&store, "acme").await;
+		let agent_subject = aidash_domain::qualified_agent(&node, &agent.id, &agent.version);
+		let authorization = crate::authorization::Authorization {
+			pool: store.pool.clone(),
+		};
+		let current = authorization.snapshot("acme").await.unwrap();
+		let mut bundle = serde_json::to_value(&current.bundle).unwrap();
+		bundle["subjects"][&agent_subject] = json!({"kind": "agent", "node": node.node});
+		authorization
+			.replace(
+				"acme",
+				current.revision,
+				serde_json::from_value(bundle).unwrap(),
+				"deployment_administrator",
+			)
+			.await
+			.unwrap();
+		let token = authorization
+			.issue_credential("acme", "alice", 3600, "deployment_administrator")
+			.await
+			.unwrap()
+			.token;
+		let crate::authorization::identity::Actor::Subject(identity) =
+			authorization.authenticate(&token).await.unwrap()
+		else {
+			panic!("expected subject credential");
+		};
+
+		let card = store
+			.create_thread(&scope, "alice", "Judge failure retries")
+			.await
+			.unwrap();
+		let creator_task = store
+			.create_task(
+				&scope,
+				card.id,
+				&crate::domain::NewTask {
+					task_model: None,
+					title: "creator".into(),
+					description: "conductor".into(),
+					goal: None,
+					requirements: json!({}),
+					dependencies: vec![],
+					parent_id: None,
+				},
+				"alice",
+				None,
+			)
+			.await
+			.unwrap();
+		let creator_run =
+			crate::tenant_roots::local_run(&store, &scope, &creator_task, &agent).await;
+
+		let mut access = Access::begin(&store, &identity).await.unwrap();
+		let (exec_sql, exec_values) = Query::insert()
+			.into_table(Alias::new("authorization_execution"))
+			.columns([
+				Alias::new("run_id"),
+				Alias::new("task_id"),
+				Alias::new("thread_id"),
+				Alias::new("tenant"),
+				Alias::new("credential_id"),
+				Alias::new("root_subject"),
+				Alias::new("subject_chain"),
+			])
+			.from_subquery(
+				Query::select()
+					.expr(Expr::value(creator_run.id))
+					.expr(Expr::value(creator_task.id))
+					.expr(Expr::value(card.id))
+					.expr(Expr::value("acme"))
+					.expr(Expr::value(identity.credential_id))
+					.expr(Expr::value(&identity.subject))
+					.expr(crate::database::text_array(vec![
+						identity.subject.clone(),
+						agent_subject.clone(),
+					]))
+					.to_owned(),
+			)
+			.build(PostgresQueryBuilder);
+		access
+			.tx
+			.as_mut()
+			.execute(
+				&exec_sql,
+				reinhardt::db::orm::execution::convert_values(exec_values),
+			)
+			.await
+			.unwrap();
+
+		let t1 = store
+			.create_task_in(
+				&mut access.tx,
+				card.id,
+				&crate::domain::NewTask {
+					task_model: None,
+					title: "pages/p1".into(),
+					description: "p1".into(),
+					goal: None,
+					requirements: json!({}),
+					dependencies: vec![],
+					parent_id: None,
+				},
+				"alice",
+				Some("judge-fail-p1"),
+			)
+			.await
+			.unwrap();
+		let t2 = store
+			.create_task_in(
+				&mut access.tx,
+				card.id,
+				&crate::domain::NewTask {
+					task_model: None,
+					title: "pages/p2".into(),
+					description: "p2".into(),
+					goal: None,
+					requirements: json!({}),
+					dependencies: vec![],
+					parent_id: None,
+				},
+				"alice",
+				Some("judge-sibling-p2"),
+			)
+			.await
+			.unwrap();
+		for tid in [t1.id, t2.id] {
+			crate::database::native::query(
+				&Query::update()
+					.table(Alias::new("tasks"))
+					.value(Alias::new("status"), TaskStatus::Running.as_str())
+					.value(Alias::new("owner"), "alice")
+					.and_where(Expr::col("id").eq(Expr::value(tid)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.execute(&mut **access.tx)
+			.await
+			.unwrap();
+		}
+
+		let doc = queue_doc();
+		let stream = crate::apps::execution::models::subnode_journal::Stream {
+			tenant: "acme".into(),
+			node: card.node.to_string(),
+			card: card.id,
+			subnode: card.id,
+		};
+		let mut saved = Saved {
+			document: doc.clone(),
+			revision: 1,
+			subnode: Some(aidash_domain::subnodes::SubnodeId(card.id)),
+			stream: Some(stream),
+			state: Default::default(),
+			runtime: super::super::teams::Runtime::default(),
+		};
+		let binding = aidash_domain::topology::journal::ParticipantBinding {
+			agent: aidash_domain::registry::EntityRef {
+				id: "worker".into(),
+				version: "1.0.0".into(),
+			},
+			model: None,
+			allowance: aidash_domain::subnodes::Allowance::default(),
+			role_prompt: None,
+		};
+		let spec = |id: &str| aidash_domain::topology::QueueItemSpec {
+			item_id: id.into(),
+			instruction: format!("Read {id}"),
+			inputs: vec![],
+			evidence_requirements: vec![],
+			completion_criteria: None,
+		};
+		let now = Utc::now();
+		saved
+			.append_in(
+				&store,
+				&mut **access.tx,
+				super::JournalChange::TopologyApplied(Box::new(
+					aidash_domain::topology::journal::AppliedTopology {
+						document: doc.clone(),
+						conductor: creator_run.id,
+						links: BTreeMap::from([
+							("feeder".into(), creator_task.id),
+							("reader".into(), creator_task.id),
+							("reviewer".into(), creator_task.id),
+							("collector".into(), creator_task.id),
+						]),
+						limits: BTreeMap::new(),
+						bindings: BTreeMap::from([
+							("feeder".into(), binding.clone()),
+							("reader".into(), binding.clone()),
+							("reviewer".into(), binding.clone()),
+							("collector".into(), binding),
+						]),
+					},
+				)),
+				"topo-1".into(),
+				None,
+				now,
+			)
+			.await
+			.unwrap();
+		saved
+			.append_in(
+				&store,
+				&mut **access.tx,
+				super::JournalChange::Enqueued {
+					queue: "pages".into(),
+					waiter: None,
+					wave: Some("w1".into()),
+					items: vec![spec("p1"), spec("p2")],
+				},
+				"enqueue-1".into(),
+				None,
+				now,
+			)
+			.await
+			.unwrap();
+		for (id, tid) in [("p1", t1.id), ("p2", t2.id)] {
+			saved
+				.append_in(
+					&store,
+					&mut **access.tx,
+					super::JournalChange::ItemDispatched {
+						queue: "pages".into(),
+						item: id.into(),
+						task: tid,
+						budget_refused: false,
+					},
+					format!("dispatch-{id}"),
+					None,
+					now,
+				)
+				.await
+				.unwrap();
+			saved
+				.append_in(
+					&store,
+					&mut **access.tx,
+					super::JournalChange::ItemPhaseChanged {
+						queue: "pages".into(),
+						item: id.into(),
+						attempt: 1,
+						phase: ItemPhase::ReadyToJudge,
+						detail: "ready".into(),
+					},
+					format!("ready-{id}"),
+					None,
+					now,
+				)
+				.await
+				.unwrap();
+		}
+		super::sync_queues(&doc, &BTreeMap::new(), &mut saved.runtime).unwrap();
+		super::sync_queue(&mut saved, "pages").unwrap();
+		let candidate_p1 = next_judge_candidate(
+			access.tx.native_mut(),
+			&mut saved,
+			creator_run.id,
+			card.id,
+			&BTreeSet::new(),
+		)
+		.await
+		.unwrap()
+		.unwrap();
+		assert_eq!(candidate_p1.item_id, "p1");
+		super::persist_state_in_tx(&mut **access.tx, card.id, &mut saved)
+			.await
+			.unwrap();
+		access.commit().await.unwrap();
+
+		// Failures 1, 2, 3 record backoff without entering JudgmentHold.
+		for failure in 1..=4 {
+			let mut tx = store.pool.begin(&scope).await.unwrap();
+			let loaded = super::super::journal::read(&mut *tx, card.id)
+				.await
+				.unwrap()
+				.unwrap();
+			tx.commit().await.unwrap();
+			let mut cand = candidate_p1.clone();
+			cand.exec = loaded.runtime.queues["pages"].executions["p1"].clone();
+
+			record_judge_failure(
+				&fed,
+				&scope,
+				card.id,
+				creator_run.id,
+				&cand,
+				&format!("provider timeout #{failure}"),
+			)
+			.await
+			.unwrap();
+		}
+
+		let mut tx = store.pool.begin(&scope).await.unwrap();
+		let final_saved = super::super::journal::read(&mut *tx, card.id)
+			.await
+			.unwrap()
+			.unwrap();
+		let attempt = final_saved.state.current_attempt("pages", "p1").unwrap();
+		assert_eq!(attempt.judge_failures, 4);
+		assert!(attempt.judge_retry_at.is_none());
+		assert_eq!(
+			final_saved.runtime.queues["pages"].executions["p1"].phase,
+			ItemPhase::JudgmentHold
+		);
+		assert!(final_saved.runtime.queues["pages"].state.items["p1"].judgment_hold);
+		// Sibling p2 stays ReadyToJudge and unaffected by p1's failures.
+		assert_eq!(
+			final_saved.runtime.queues["pages"].executions["p2"].phase,
+			ItemPhase::ReadyToJudge
+		);
+		tx.commit().await.unwrap();
+
+		let ledger = store.run_inputs(&scope, creator_run.id).await.unwrap();
+		assert!(
+			ledger
+				.iter()
+				.any(|entry| entry.content.contains("Judgment Hold for pages/p1"))
 		);
 	}
 }
