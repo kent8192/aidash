@@ -1,4 +1,6 @@
 import base64
+import errno
+import os
 import uuid
 
 import pytest
@@ -197,7 +199,6 @@ def test_patch_changes_only_the_lines_it_names(tmp_path):
 
 
 def test_a_fifo_is_refused_at_once_and_writes_keep_a_readable_mode(tmp_path):
-    import os
     import stat
     scratch = tmp_path / 'scratch'
     scratch.mkdir()
@@ -421,7 +422,6 @@ def test_file_error_preserves_the_cause(error, code):
 
 
 def test_file_errors_split_caller_mistakes_from_real_io_and_runner_bugs():
-    import errno
     from files_v2 import file_error, parts
     assert file_error(OSError(errno.EACCES, 'denied'))['code'] == 'invalid_path'
     assert file_error(OSError(errno.EISDIR, 'a directory'))['code'] == 'invalid_path'
@@ -432,37 +432,63 @@ def test_file_errors_split_caller_mistakes_from_real_io_and_runner_bugs():
         parts('a' * 256)
 
 
-def test_final_write_publishes_when_staging_is_on_another_filesystem(tmp_path, monkeypatch):
+@pytest.fixture
+def cross_device_service(tmp_path, monkeypatch):
     # In a Task Pod the staging directory and the Scratch Space are separate
     # mounts, so renaming across them fails with EXDEV.
-    import errno
-    import os as real_os
-    import files_v2
-
     scratch = tmp_path / 'scratch'
     scratch.mkdir()
-    service = FileService(scratch, tmp_path / 'state')
-    original = real_os.replace
-    hit = {}
+    original = os.replace
 
     def cross_device(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
         if src_dir_fd is not None and dst_dir_fd is not None and src_dir_fd != dst_dir_fd:
-            hit['exdev'] = True
             raise OSError(errno.EXDEV, 'Invalid cross-device link')
         return original(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
 
-    monkeypatch.setattr(files_v2.os, 'replace', cross_device)
+    monkeypatch.setattr(os, 'replace', cross_device)
+    return FileService(scratch, tmp_path / 'state')
+
+
+def test_final_write_publishes_after_short_cross_device_writes(tmp_path, monkeypatch, cross_device_service):
+    scratch = tmp_path / 'scratch'
+    write = os.write
+    monkeypatch.setattr(os, 'write', lambda fd, data: write(fd, data[:3]))
     req = {'run_id': 'r', 'path': 'dir/book.pdf', 'data': base64.b64encode(b'pdf-bytes').decode(),
            'offset': 0, 'final': True}
-    assert service.write(req) == {'size': 9}
-    assert hit.get('exdev')
+    assert cross_device_service.write(req) == {'size': 9}
     assert (scratch / 'dir' / 'book.pdf').read_bytes() == b'pdf-bytes'
     assert [p.name for p in (scratch / 'dir').iterdir()] == ['book.pdf']
     assert not list((tmp_path / 'state').glob('*.tmp'))
 
 
+@pytest.mark.parametrize('error', [errno.EIO, errno.ENOSPC], ids=['zero-progress', 'disk-full'])
+def test_failed_cross_device_copy_keeps_original_and_staged_data(tmp_path, monkeypatch, cross_device_service, error):
+    target = tmp_path / 'scratch' / 'book.pdf'
+    target.write_bytes(b'old')
+    first = b'x' * (1 << 20)
+    req = {'run_id': 'r', 'path': 'book.pdf', 'data': base64.b64encode(first).decode(),
+           'offset': 0, 'final': False}
+    cross_device_service.write(req)
+    write = os.write
+
+    def fail_after_first_chunk(fd, data):
+        if data == b'end':
+            if error == errno.EIO:
+                return 0
+            raise OSError(error, 'No space left on device')
+        return write(fd, data)
+
+    monkeypatch.setattr(os, 'write', fail_after_first_chunk)
+    with pytest.raises(OSError) as failure:
+        cross_device_service.write(dict(req, offset=len(first), data=base64.b64encode(b'end').decode(), final=True))
+    assert failure.value.errno == error
+    assert target.read_bytes() == b'old'
+    assert list(target.parent.iterdir()) == [target]
+    staged, = (tmp_path / 'state').glob('*.tmp')
+    assert staged.read_bytes() == first + b'end'
+
+
 def test_patch_deletes_large_file_without_allocating_scratch_space(tmp_path, monkeypatch):
-    import errno
     import files_v2
 
     scratch = tmp_path / 'scratch'
