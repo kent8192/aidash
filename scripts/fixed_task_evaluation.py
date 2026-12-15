@@ -368,6 +368,9 @@ def consistency_errors(result, corpus, memory_corpus):
                 expected_usage["cache_reuse"].pop("prefix_metrics")
         except (KeyError, TypeError, AttributeError, ValueError):
             expected_usage = None
+        if (experiment["harness"].get("native_cache_fixture") and not result.get("error")
+                and not candidate_observed(usage["records"])):
+            errors.append(f"$.runs: {run['key']} lacks Native V5 cache evidence")
         if not json_equal(usage, expected_usage):
             errors.append(f"$.runs: {run['key']} has a usage summary that differs from its Usage Records")
     errors += availability_errors(result, corpus)
@@ -1437,6 +1440,12 @@ def long_context(observation, outcome):
 
 
 # --------------------------------------------------------------- usage
+
+
+def candidate_observed(records):
+    """A local rollout is demonstrated by the final Main attempts on the executing Node."""
+    main = [r for r in records if r.get("purpose") == "main" and r.get("rejection_class") != "not_dispatched"]
+    return bool(main) and all(r.get("projection_version") == 5 and r.get("cache_diagnostic") for r in main)
 
 
 def prefix_metrics(records):

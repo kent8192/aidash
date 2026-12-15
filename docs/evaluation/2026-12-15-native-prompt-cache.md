@@ -8,6 +8,8 @@
 
 **Spec** — [ADR 0203](../adr/0203-native-prompt-cache-goals.md) and [domain glossary](../../CONTEXT.md). Implementation and live acceptance are tracked separately in [#1757](https://github.com/kent8192/aidash/issues/1757).
 
+For the fixture, manifest format, report filters and staged rollback, see the [operator runbook](native-cache-runbook.md).
+
 ## GitHub tracking
 
 Use one parent Issue for the three targets, comparison manifest, evidence by revision, rollout status and unresolved shortfalls. Create one child Issue for each numbered phase. Each child inherits the ADR constraints and records its dependencies, scope, prohibited changes, acceptance tests and evidence. Split reviewable PRs within a phase when needed. Completing the eight phases alone does not certify any target.

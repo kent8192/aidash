@@ -1,0 +1,215 @@
+"""Offline ADR 0203 acceptance checks. No provider fixtures leave this process."""
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+import native_cache_evaluation as cache
+
+
+def plan():
+    tasks = {}
+    for i, workload in enumerate(cache.WORKLOADS):
+        tasks[workload] = dict(workload=workload, size="small", repeats=5,
+                               unit=f"unit-{i}", input_sha256=cache.digest(i),
+                               oracle_sha256=cache.digest(["oracle", i]), stratum="primary")
+    for size in ("book", "books37"):
+        tasks[size] = dict(tasks["ocr"], size=size, unit=size, repeats=1, input_sha256=cache.digest(size))
+    tasks["recovery"].update(size="medium", repeats=3)
+    routes = {}
+    for family, mode, adapter in (("luna", "automatic", "chat"), ("deepseek", "explicit", "responses")):
+        routes[family] = dict(family=family, model_id=family, model_version="1.0.0",
+                              adapter=adapter, mode=mode, prices=dict(read=1, write=3, input=2, output=4))
+    return dict(stage="pilot", control="a" * 40, candidate="b" * 40,
+                environment_sha256="c" * 64, configuration_sha256="d" * 64, budget_nanocredits=9999999,
+                concurrency=2, seed=15, routes=routes, tasks=tasks, exclusions={"unknown": "unsupported codec"})
+
+
+def evidence(frozen):
+    rows = []
+    for number, job in enumerate(frozen["schedule"]):
+        case = frozen["plan"]["tasks"][job["task"]]
+        route = frozen["plan"]["routes"][job["route"]]
+        root = f"root-{number}"
+        attempt = f"attempt-{number}"
+        quality = dict(verified=True, completed=True, retrieved=True, correct=10, checks=10,
+                       critical={name: False for name in cache.CRITICAL}, oracle_sha256=case["oracle_sha256"])
+        if case["workload"] == "ocr":
+            quality.update(edits=1, characters=1000, pages_verified=True)
+        usage = dict(attempt_id=attempt, run_id=root, model_id=route["model_id"],
+                     model_version=route["model_version"], input_tokens=100, output_tokens=10,
+                     cache_read_tokens=95, cache_write_tokens=2, reasoning_tokens=3, cost_nanocredits=8,
+                     outcome="completed", purpose="main", observation="first",
+                     cache_diagnostic=dict(cause="initial", required_bytes=0, preserved_bytes=0,
+                                           eligible_tokens=0, reused_tokens=0))
+        rows.append(dict(job=job, fingerprint=cache.digest(frozen), revision=frozen["plan"][job["arm"]],
+                         entry_point="native", input_sha256=case["input_sha256"], root=root, runs={root: "worker"},
+                         attempts=[attempt], records=[usage], quality=quality, elapsed_ms=100, provider_ms=80,
+                         local_us=50, shadow_us=51, storage_bytes=800))
+    return rows
+
+
+class AcceptanceTests(unittest.TestCase):
+    def setUp(self):
+        self.frozen = cache.freeze(plan())
+        self.rows = evidence(self.frozen)
+
+    def score(self):
+        return cache.score(self.frozen, self.rows, cache.digest(self.frozen))
+
+    def test_preregistration_requires_the_entire_mix_and_repeat_schedule(self):
+        for key, change in (("short_coding", {"repeats": 4}), ("recovery", {"repeats": 2}),
+                            ("books37", {"repeats": 2})):
+            spec = plan()
+            spec["tasks"][key].update(change)
+            with self.assertRaises(ValueError):
+                cache.freeze(spec)
+        spec = plan()
+        del spec["tasks"]["research"]
+        with self.assertRaises(ValueError):
+            cache.freeze(spec)
+        with self.assertRaises(ValueError):
+            cache.freeze(dict(plan(), stage="confirmation"))
+        self.assertEqual(cache.freeze(plan()), self.frozen)
+        self.assertEqual(self.frozen["schedule"][-1]["task"], "books37")
+
+    def test_tampering_omissions_duplicate_roots_and_reused_attempts_fail_closed(self):
+        for field in ("root", "attempts", "fingerprint", "revision", "job", "input_sha256", "entry_point"):
+            row = self.rows[1]
+            previous = row[field]
+            row[field] = self.rows[0][field] if field in ("root", "attempts", "job") else "probe"
+            with self.assertRaises(ValueError, msg=field):
+                self.score()
+            row[field] = previous
+        self.rows.pop()
+        with self.assertRaises(ValueError):
+            self.score()
+        with self.assertRaises(ValueError):
+            cache.score(self.frozen, self.rows, "0" * 64)
+
+    def test_pilot_reports_actual_and_reference_costs_but_never_certifies_quality(self):
+        result = self.score()
+        self.assertEqual(result["quality"]["verdict"], "insufficient")
+        self.assertEqual(result["arms"]["candidate"]["unweighted_hit"], .95)
+        self.assertEqual(result["arms"]["candidate"]["supported"]["hit"]["verdict"], "pass")
+        self.assertEqual(result["arms"]["candidate"]["supported"]["reuse"]["verdict"], "insufficient")
+        self.assertEqual(result["arms"]["candidate"]["by_purpose"]["main"]["hit"]["rate"], .95)
+        self.assertEqual(result["cost"]["actual"]["candidate"], 8)
+        self.assertEqual(result["cost"]["tokens"]["candidate"], 110)
+        self.assertEqual(result["cost"]["reference"]["candidate"], 95 + 6 + 6 + 40)
+        self.assertEqual(result["performance"]["shadow"]["verdict"], "pass")
+        self.assertEqual(result["arms"]["candidate"]["bytes_per_thousand_attempts"], 800000)
+        self.assertEqual(result["arms"]["candidate"]["operational_pairs"], 2)
+
+    def test_failed_descendant_retry_and_unknown_usage_stay_in_scope(self):
+        row = next(row for row in self.rows if row["job"]["arm"] == "candidate")
+        row["runs"]["sub"] = "child"
+        row["attempts"].append("retry")
+        child = dict(row["records"][0], run_id="sub", purpose="auxiliary", attempt_id="retry",
+                     outcome="unknown", input_tokens=None, cache_read_tokens=None, cache_write_tokens=None,
+                     cache_diagnostic=None, cost_nanocredits=None, output_tokens=None, reasoning_tokens=None)
+        row["records"].extend([child, dict(child)])
+        row["quality"]["verified"] = False
+        row["quality"]["completed"] = False
+        result = self.score()
+        arm = result["arms"]["candidate"]
+        self.assertEqual(arm["by_agent"]["child"]["hit"]["unknown"], 1)
+        self.assertEqual(arm["supported"]["hit"]["verdict"], "insufficient")
+        self.assertIsNone(arm["unweighted_hit"])
+        self.assertEqual(result["cost"]["actual"]["verdict"], "insufficient")
+        self.assertEqual(result["cost"]["reference"]["verdict"], "insufficient")
+        self.assertEqual(arm["attempts"], arm["scheduled"] + 1)
+
+    def test_safety_failure_and_known_miss_override_cheap_completion(self):
+        for row in self.rows:
+            if row["job"]["arm"] == "candidate":
+                row["records"][0].update(cache_read_tokens=93, cost_nanocredits=4)
+                row["quality"]["critical"]["authorization"] = True
+        result = self.score()
+        self.assertEqual(result["quality"]["verdict"], "miss")
+        self.assertEqual(result["cost"]["actual"]["verdict"], "pass")
+        self.assertEqual(result["arms"]["candidate"]["supported"]["hit"]["verdict"], "miss")
+        self.assertEqual(result["performance"]["throughput"]["verdict"], "insufficient")
+
+    def test_first_observation_is_not_assumed_cold(self):
+        row = self.rows[0]
+        row["records"][0]["observation"] = "cross_run"
+        with self.assertRaises(ValueError):
+            self.score()
+        row["records"][0]["cross_run_tokens"] = 7
+        report = self.score()
+        self.assertEqual(report["arms"][row["job"]["arm"]]["observed_cross_run_tokens"], 7)
+
+    def test_ocr_scoring_requires_actual_retrieval_and_ordered_pages(self):
+        reference = [{"page": "a", "text": "東京の空"}, {"page": "b", "text": "abc"}]
+        actual = [{"page": "a", "text": "東京の雨"}, {"page": "b", "text": "ac"}]
+        self.assertEqual(cache.ocr(reference, actual), dict(characters=7, edits=2, pages_verified=True))
+        for delivered in (actual[:1], actual[::-1], actual + actual, []):
+            self.assertFalse(cache.ocr(reference, delivered)["pages_verified"])
+
+    def test_cli_refuses_to_overwrite_a_frozen_plan(self):
+        with tempfile.TemporaryDirectory() as work:
+            spec, path = Path(work) / "spec", Path(work) / "manifest"
+            spec.write_text(json.dumps(plan()))
+            cache.main(["freeze", str(spec), str(path)])
+            self.assertEqual(json.loads(path.read_text()), self.frozen)
+            with self.assertRaises(FileExistsError):
+                cache.main(["freeze", str(spec), str(path)])
+
+    def test_unsupported_usage_stays_visible_and_affects_preservation(self):
+        spec = plan()
+        spec["routes"]["other"] = dict(spec["routes"]["luna"], mode="unsupported", model_id="other")
+        self.frozen = cache.freeze(spec)
+        self.rows = evidence(self.frozen)
+        for row in self.rows:
+            if row["job"]["route"] == "other":
+                row["records"][0]["cache_read_tokens"] = None
+                row["records"][0]["cache_diagnostic"]["violation"] = True
+        arm = self.score()["arms"]["candidate"]
+        self.assertEqual(arm["supported"]["hit"]["verdict"], "pass")
+        self.assertEqual(arm["effective"]["hit"]["verdict"], "insufficient")
+        self.assertEqual(arm["effective"]["preservation"]["verdict"], "miss")
+        self.assertEqual(arm["unsupported"]["hit"]["unknown"], arm["scheduled"] // 3)
+
+    def test_confirmation_rejects_pilot_reuse_and_counts_independent_units(self):
+        pilot = self.score()
+        spec = dict(plan(), stage="confirmation", pilot_sha256=cache.digest(pilot), sample_rationale="fixture")
+        with self.assertRaises(ValueError):
+            cache.freeze(spec, pilot)
+        for task in spec["tasks"].values():
+            if task["size"] != "books37":
+                task["unit"] += "-independent"
+                task["input_sha256"] = cache.digest(task["unit"])
+        frozen = cache.freeze(spec, pilot)
+        rows = evidence(frozen)
+        result = cache.score(frozen, rows, cache.digest(frozen))
+        self.assertEqual(result["quality"]["cer"]["units"], 2)
+        self.assertEqual(result["quality"]["success"]["units"], 9)
+        self.assertEqual(result["quality"]["verdict"], "insufficient")
+        self.assertGreater(result["arms"]["candidate"]["scheduled"], 9)
+
+    def test_incomplete_attempt_inventory_and_cross_model_costs_are_never_assumed_zero(self):
+        row = self.rows[0]
+        row.update(attempts=[], records=[])
+        with self.assertRaises(ValueError):
+            self.score()
+
+    def test_missing_charge_is_separate_from_complete_token_counts(self):
+        row = self.rows[0]
+        row["records"][0]["cost_nanocredits"] = None
+        result = self.score()
+        self.assertEqual(result["cost"]["actual"]["verdict"], "insufficient")
+        self.assertEqual(result["cost"]["tokens"]["verdict"], "pass")
+        self.assertEqual(result["cost"]["reference"]["verdict"], "pass")
+
+    def test_malformed_quality_cannot_carry_a_verified_completion(self):
+        row = next(r for r in self.rows if r["job"]["task"] == "ocr")
+        row["quality"].update(pages_verified=False, edits=None)
+        with self.assertRaises(ValueError):
+            self.score()
+
+    def test_one_pair_cannot_split_across_strata(self):
+        spec = plan()
+        spec["tasks"]["book"].update(unit=spec["tasks"]["ocr"]["unit"], stratum="another")
+        with self.assertRaises(ValueError):
+            cache.freeze(spec)

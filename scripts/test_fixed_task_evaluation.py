@@ -976,6 +976,27 @@ class OfflineCalibrationTest(unittest.TestCase):
                 self.assertEqual(evaluation.calibrate(value, [result]), [])
 
 
+class NativeCacheFixtureTest(unittest.TestCase):
+    def test_fixture_rollout_is_opt_in_and_exactly_versioned(self):
+        selected = [{"agent_fields": {"projection_version": "native"}, "model": "standard"}]
+        self.assertEqual(cli.fixture_cache_routes(False, "trial", selected), [])
+        routes = cli.fixture_cache_routes(True, "trial", selected * 2)
+        self.assertEqual(len(routes), 1)
+        self.assertEqual(routes[0]["model"], {"id": "trial-model-standard", "version": "1.0.0"})
+        self.assertTrue(routes[0]["features"]["rendering"])
+        self.assertEqual(routes[0]["features"]["images"], "4")
+        with self.assertRaises(ValueError):
+            cli.fixture_cache_routes(True, "trial", [{"agent_fields": {}, "model": "standard"}])
+
+    def test_missing_witness_or_wrong_revision_cannot_verify_the_candidate(self):
+        attempt = {"projection_version": 5, "purpose": "main", "cache_diagnostic": {"cause": "initial"}}
+        self.assertTrue(evaluation.candidate_observed([attempt]))
+        self.assertFalse(evaluation.candidate_observed([]))
+        self.assertFalse(evaluation.candidate_observed([dict(attempt, purpose="auxiliary")]))
+        self.assertFalse(evaluation.candidate_observed([attempt, dict(attempt, projection_version=4)]))
+        self.assertFalse(evaluation.candidate_observed([dict(attempt, cache_diagnostic=None)]))
+
+
 class CacheReuseTest(unittest.TestCase):
     def test_compaction_events_paginate_past_snapshot_limit(self):
         class Api:

@@ -579,6 +579,17 @@ def deterministic(args):
         return run_deterministic(args, Path(directory))
 
 
+def fixture_cache_routes(enabled, prefix, planned_runs):
+    """Enable the opt-in rendering only for the fixture models of this disposable Node."""
+    if not enabled:
+        return []
+    if any(p["agent_fields"].get("projection_version") != "native" for p in planned_runs):
+        raise ValueError("--native-cache-candidate requires only Native arms")
+    features = {"rendering": True, "model_calls": True, "tool_results": True, "images": "4", "exposure": True}
+    return [{"model": {"id": f"{prefix}-model-{name}", "version": "1.0.0"}, "features": features}
+            for name in sorted({p["model"] for p in planned_runs})]
+
+
 def run_deterministic(args, binary_directory):
     evaluator = evaluation.pin_evaluator()
     corpus = evaluation.load_corpus(args.corpus)
@@ -602,6 +613,7 @@ def run_deterministic(args, binary_directory):
                                env={"PATH": os.environ["PATH"], "TOKIO_WORKER_THREADS": "2"}))["inference_usage"]
     tag = secrets.token_hex(6)
     prefix = "fte" + tag[:6]
+    cache_routes = fixture_cache_routes(getattr(args, "native_cache_candidate", False), prefix, planned_runs)
     output = Path(args.output) if args.output else DEFAULT_OUTPUT / f"deterministic-{tag}.json"
     try:
         reservation = evaluation.reserve_exclusive(output)
@@ -659,6 +671,8 @@ def run_deterministic(args, binary_directory):
                 # The loopback model and embedding fixture is a Keyless endpoint.
                 "AIDASH_KEYLESS_PRIVATE_ORIGINS": fixture_url,
                 "NO_PROXY": "127.0.0.1,localhost", "no_proxy": "127.0.0.1,localhost"})
+            if cache_routes:
+                environment["AIDASH_NATIVE_CACHE_ROLLOUT"] = json.dumps(cache_routes, sort_keys=True)
             # Native memory needs its independent recovery ledger, initialized once after the
             # schema exists and before any bank is created (docs/memory-recovery.md).
             recovery = private / "memory-recovery"
@@ -766,6 +780,10 @@ def run_deterministic(args, binary_directory):
                "provider_credential": None, "disclosure_approval": None,
                "builtin_policy": "historical-defaults/1" if corpus["version"] == "fixed-task-corpus-v1"
                                  else "minimal-task-support/1"}
+    if cache_routes:
+        harness["native_cache_fixture"] = "adr0203-pilot/1"
+        if error is None and any(not evaluation.candidate_observed(run["usage"]["records"]) for run in runs):
+            error = "a scheduled fixture Run lacks Native V5 usage and cache evidence"
     limits = {"run_timeout_seconds": args.run_timeout, "wall_seconds": max(1.0, time.monotonic() - started),
               "max_output_tokens": max(spec["max_output_tokens"] for spec in corpus["models"].values()),
               "spend_ceiling_nanocredits": None}
@@ -1061,6 +1079,8 @@ def main(argv=None):
     deterministic_command.add_argument("--parallel", type=int, default=4,
                                        help="concurrent Runs; the Node has four worker slots")
     deterministic_command.add_argument("--binary", help="prebuilt manage executable; default builds this worktree")
+    deterministic_command.add_argument("--native-cache-candidate", action="store_true",
+                                       help="pin ADR 0203 pilot features to the selected local Native fixtures")
     deterministic_command.add_argument("--skip-memory", action="store_true",
                                        help="report every memory scenario as not-run (for narrowed task runs)")
     deterministic_command.add_argument("--skip-rust-evidence", action="store_true",
