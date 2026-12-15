@@ -217,6 +217,18 @@ async fn graph_edit(
 	.await
 }
 
+fn participant_id(text: &str) -> Option<&str> {
+	// A request may quote other Participants' ids; its own comes first.
+	["Your Participant id is ", "Participant ID: "]
+		.into_iter()
+		.filter_map(|marker| text.split_once(marker))
+		.min_by_key(|(before, _)| before.len())
+		.and_then(|(_, tail)| {
+			tail.split(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '_' | '-'))
+				.next()
+		})
+}
+
 /// Answer Participant requests by the Participant they come from, leaving the
 /// Conductor on the FIFO script. A Participant is recognised by the id the host
 /// tells it in its first notice; a request with no such id and no
@@ -248,15 +260,7 @@ fn script_participants_then(
 			return None;
 		}
 		let text = request["messages"].to_string();
-		// A request may quote other Participants' ids; its own comes first.
-		let own = ["Your Participant id is ", "Participant ID: "]
-			.into_iter()
-			.filter_map(|marker| text.split_once(marker))
-			.min_by_key(|(before, _)| before.len())
-			.and_then(|(_, tail)| {
-				tail.split(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '_' | '-'))
-					.next()
-			});
+		let own = participant_id(&text);
 		if let Some(queue) = own.and_then(|id| queues.get_mut(id)) {
 			return Some(queue.pop_front().unwrap_or_else(|| idle.clone()));
 		}
@@ -3333,19 +3337,16 @@ async fn a_queued_reviewer_must_choose_before_the_wave_routes(
 		if request["tools"].to_string().contains("goal_propose") {
 			return None;
 		}
-		if messages.contains("Your Participant id is draft.") {
-			return drafts.pop_front();
+		match participant_id(&messages) {
+			Some("draft") => drafts.pop_front(),
+			Some("collect") => Some(call("work_return", json!({"content":"Collected."}))),
+			_ => children.pop_front(),
 		}
-		if messages.contains("Your Participant id is collect.") {
-			return Some(call("work_return", json!({"content":"Collected."})));
-		}
-		children.pop_front()
 	});
 	let card = tick_until(&scenario, |_| {
 		scenario.requests.lock().unwrap().iter().any(|request| {
 			let messages = request["messages"].to_string();
-			messages.contains("Your Participant id is collect.")
-				&& messages.contains("Final checks done.")
+			participant_id(&messages) == Some("collect") && messages.contains("Final checks done.")
 		})
 	})
 	.await;
