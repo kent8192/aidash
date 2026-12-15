@@ -32,6 +32,7 @@ pub mod playbook;
 pub mod policy;
 pub mod preview;
 pub mod projection;
+pub mod provenance;
 pub mod provider;
 pub mod provider_credentials;
 pub mod run_input;
