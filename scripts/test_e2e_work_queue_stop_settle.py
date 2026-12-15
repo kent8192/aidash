@@ -9,8 +9,8 @@ SCRIPTS_DIR = pathlib.Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-import e2e_work_queue_stop_settle as e2e
-import golden_path
+import e2e_work_queue_stop_settle as e2e  # noqa: E402
+import golden_path  # noqa: E402
 
 
 class WorkQueueStopFixtureTests(unittest.TestCase):

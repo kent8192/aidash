@@ -22,7 +22,6 @@ Scenario:
 
 import argparse
 import collections
-import hashlib
 import http.server
 import json
 import os
@@ -34,18 +33,17 @@ import sys
 import tempfile
 import threading
 import time
-import urllib.error
 import uuid
 
 SCRIPTS_DIR = pathlib.Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-import golden_path
-import tool_call_approvals
-from administrator_fixture import administrator_identity, issue_administrator
-from oidc_fixture import IdentityProvider, oidc_environment, tenant_administrator
-from workload_fixture import issuer_environment, prepare_services
+import golden_path  # noqa: E402
+import tool_call_approvals  # noqa: E402
+from administrator_fixture import administrator_identity, issue_administrator  # noqa: E402
+from oidc_fixture import IdentityProvider, oidc_environment, tenant_administrator  # noqa: E402
+from workload_fixture import issuer_environment, prepare_services  # noqa: E402
 
 ROOT = SCRIPTS_DIR.parent
 FEEDER_READY_PROMPT = "Ready to enqueue 3 items for #1732 E2E?"
