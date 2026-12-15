@@ -340,10 +340,10 @@ pub(crate) async fn recheck_attachment_space(
 		})?;
 	if owner.kind != egress_credentials::RUN
 		|| owner.tenant != access.identity.tenant
-		|| owner.run_id != Some(run.id)
+		|| owner.run_id() != Some(run.id)
 		|| owner.owner_id != run.id
 		|| owner
-			.space_id
+			.space_id()
 			.is_none_or(|space| space.to_string() != current.scratch_space_id())
 		|| pod.settings != current.settings
 		|| pod.runtime.execution_fence() != current.runtime.execution_fence()
