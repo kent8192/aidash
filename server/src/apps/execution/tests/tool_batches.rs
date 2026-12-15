@@ -1887,6 +1887,7 @@ async fn memory_duty_learns_a_drive_publication_without_a_run_and_follows_deleti
 	});
 	b.responses.lock().unwrap().push_back(json!({
 		"role":"assistant",
+		"when_request_contains":["versioned_source mode",fact],
 		"content":extraction.to_string()
 	}));
 	// Use the Cell's worker certificate for the entire discovery and dispatch,
