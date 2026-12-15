@@ -312,3 +312,49 @@ class AcceptanceTests(unittest.TestCase):
         spec["tasks"]["book"].update(unit=spec["tasks"]["ocr"]["unit"], stratum="another")
         with self.assertRaises(ValueError):
             cache.freeze(spec)
+
+    def test_frozen_oracle_denominators_cannot_drift_between_repeats(self):
+        row = next(r for r in self.rows if r["job"]["task"] == "ocr")
+        for field in ("checks", "characters"):
+            with self.subTest(field=field):
+                row["quality"][field] += 1
+                with self.assertRaisesRegex(ValueError, "oracle denominator"):
+                    self.score()
+                row["quality"][field] -= 1
+
+    def test_partial_counts_must_still_respect_known_token_limits(self):
+        record = self.rows[0]["records"][0]
+        record.update(output_tokens=None, cache_write_tokens=6)
+        with self.assertRaisesRegex(ValueError, "overlapping cache"):
+            self.score()
+        record.update(input_tokens=None, cache_write_tokens=None,
+                      cache_diagnostic={"input_upper_bound": 90})
+        with self.assertRaisesRegex(ValueError, "upper bound"):
+            self.score()
+
+    def test_settlement_cannot_move_an_attempt_to_another_version_or_call(self):
+        row = self.rows[0]
+        final = row["records"][0]
+        for field in ("model_version", "model_call_id"):
+            with self.subTest(identity=field):
+                before = dict(final, outcome="dispatched", **{field: "other"})
+                row["records"] = [before, final]
+                with self.assertRaisesRegex(ValueError, "conflicting inference"):
+                    self.score()
+
+    def test_late_provider_counts_update_attribution_on_a_proven_replay_only(self):
+        row = self.rows[0]
+        record = row["records"][0]
+        record.update(observation="continuation", cache_diagnostic=dict(
+            cause="new_input", required_bytes=200, preserved_bytes=200,
+            eligible_tokens=100, reused_tokens=None, identical_input=True))
+        arm = row["job"]["arm"]
+        report = self.score()["arms"][arm]
+        self.assertEqual(report["supported"]["reuse"]["rate"], .95)
+        self.assertEqual(report["causes"]["provider_miss"], 1)
+        record["cache_diagnostic"]["identical_input"] = False
+        report = self.score()["arms"][arm]
+        self.assertIsNone(report["supported"]["reuse"]["rate"])
+        self.assertEqual(report["causes"]["provider_miss"], 0)
+        record["cache_read_tokens"] = 0
+        self.assertEqual(self.score()["arms"][arm]["supported"]["reuse"]["rate"], 0)

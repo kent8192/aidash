@@ -15,7 +15,7 @@ import random
 import re
 import statistics
 
-from fixed_task_evaluation import prefix_metrics, settled_attempts
+from fixed_task_evaluation import prefix_metrics, settled_attempts, settled_cache_evidence
 
 WORKLOADS = ("ocr", "long_coding", "short_coding", "research", "multi_agent",
              "exposure", "recovery", "goal")
@@ -157,6 +157,7 @@ def validate_rows(frozen, rows, fingerprint):
     require(frozen["scorer_sha256"] == scorer_hash(), "frozen scorer changed")
     require(len(rows) == len(frozen["schedule"]), "missing or extra scheduled results")
     units, attempts = set(), set()
+    denominators = {}
     plan = frozen["plan"]
     for job, row in zip(frozen["schedule"], rows):
         require(row["job"] == job and row["fingerprint"] == fingerprint, "result has no matching scheduled slot")
@@ -226,6 +227,8 @@ def validate_rows(frozen, rows, fingerprint):
                     and (integer(q["edits"]) or not q["pages_verified"] and q["edits"] is None),
                     "missing OCR check")
             require(q["pages_verified"] or not q["verified"], "missing required pages")
+        expected = (q["checks"], q.get("characters"))
+        require(denominators.setdefault(job["task"], expected) == expected, "changed oracle denominator")
         for key in ("elapsed_ms", "provider_ms", "local_us", "shadow_us", "storage_bytes"):
             require(row[key] is None or integer(row[key]), "invalid measurement")
         yield dict(row, case=case, routes=plan["routes"], records=records)
@@ -251,8 +254,9 @@ def costs(record, prices):
                                   "cache_write_tokens", "reasoning_tokens"))
     require(o is None or reason is None or reason <= o, "reasoning is part of output")
     reference = None
+    if i is not None:
+        require((read or 0) + (write or 0) <= i, "overlapping cache counts")
     if None not in (i, o, read, write):
-        require(read + write <= i, "overlapping cache counts")
         reference = ((i - read - write) * prices["input"] + read * prices["read"]
                      + write * prices["write"] + o * prices["output"])
     return {"actual": record.get("cost_nanocredits"), "tokens": complete_sum([i, o]), "reference": reference}
@@ -284,7 +288,7 @@ def summarize(rows):
         decisions = {group[metric]["verdict"] for group in groups}
         targets[metric] = "miss" if "miss" in decisions else "pass" if decisions == {"pass"} else "insufficient"
     rates = [workloads.get(k, {}).get("hit", {}).get("rate") for k in WORKLOADS]
-    diagnostics = [r.get("cache_diagnostic") or {} for r, _ in billed]
+    diagnostics = [settled_cache_evidence(r) for r, _ in billed]
     totals = [costs(r, row["route"]["prices"]) for r, row in billed]
     charges = {key: complete_sum(c[key] for c in totals) for key in ("actual", "tokens", "reference")}
     storage = complete_sum(row["storage_bytes"] for row in rows)

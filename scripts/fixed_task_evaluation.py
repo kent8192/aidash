@@ -1448,11 +1448,34 @@ def candidate_observed(records):
     return bool(main) and all(r.get("projection_version") == 5 and r.get("cache_diagnostic") for r in main)
 
 
+def settled_cache_evidence(record):
+    """Reconcile late counts as in Evidence.with_usage without changing the exported witness."""
+    evidence = record.get("cache_diagnostic") or {}
+    read, size = record.get("cache_read_tokens"), record.get("input_tokens")
+    if not evidence or read is None:
+        return evidence
+    eligible = evidence.get("eligible_tokens")
+    intact = (evidence.get("cause") == "new_input" and not evidence.get("violation")
+              and evidence.get("required_bytes") is not None
+              and evidence.get("preserved_bytes") == evidence["required_bytes"])
+    if read == 0:
+        evidence = dict(evidence, reused_tokens=0)
+    elif intact and size is not None and eligible is not None:
+        if evidence.get("identical_input") is True and eligible == size:
+            evidence = dict(evidence, reused_tokens=read)
+        elif read == size and eligible <= size:
+            evidence = dict(evidence, reused_tokens=eligible)
+    reused = evidence.get("reused_tokens")
+    if intact and evidence["required_bytes"] > 0 and reused is not None and eligible is not None and reused < eligible:
+        evidence = dict(evidence, cause="provider_miss")
+    return evidence
+
+
 def prefix_metrics(records):
     """ADR 0203. Bounds require proof from the adapter, never an estimate."""
     observations = []
     for record in records or ():
-        diagnostic = record.get("cache_diagnostic") or {}
+        diagnostic = settled_cache_evidence(record)
         if (record.get("outcome") == "rejected"
                 and (record.get("rejection_class") == "not_dispatched"
                      or diagnostic.get("pre_dispatch_rejection") is True)
@@ -1467,6 +1490,8 @@ def prefix_metrics(records):
             for count in (read, size, limit):
                 if count is not None and (type(count) is not int or count < 0):
                     raise ValueError("invalid cache evidence count")
+            if limit is not None and any(value is not None and value > limit for value in (read, size)):
+                raise ValueError("cache count exceeds its proven upper bound")
             if size is not None and read is not None:
                 if read > size:
                     raise ValueError("cache evidence exceeds its denominator")
@@ -1544,7 +1569,8 @@ def settled_attempts(records):
             # A dispatched row can be followed by exactly one terminal state.
             # An unknown left by lease takeover cannot accept a late response.
             if (previous.get("outcome") != "dispatched" or record.get("outcome") == "dispatched"
-                    or any(previous.get(k) != record.get(k) for k in ("run_id", "purpose", "model_id"))):
+                    or any(previous.get(k) != record.get(k) for k in
+                           ("run_id", "purpose", "model_id", "model_version", "model_call_id"))):
                 raise ValueError("conflicting inference attempt settlement")
         unique[key] = record
     return list(unique.values())
