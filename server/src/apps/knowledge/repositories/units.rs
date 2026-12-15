@@ -539,6 +539,12 @@ pub(crate) fn sources_in_reader<'a>(
 						digest,
 					} => {
 						let mut disclosure = super::disclosure::Disclosure { lease };
+						if disclosure.scoped() {
+							let thread_resource = disclosure.thread_resource(thread).await?;
+							if !disclosure.decide(&thread_resource, "thread.read").await? {
+								return Err(Error::Forbidden);
+							}
+						}
 						let message = disclosure.message(id, thread).await?.ok_or_else(|| {
 							Error::Conflict("memory message source removed".into())
 						})?;
