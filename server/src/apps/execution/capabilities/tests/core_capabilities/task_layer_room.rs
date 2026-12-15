@@ -61,7 +61,7 @@ async fn second_run(c: &CoreFixture) -> aidash_server::domain::Run {
 		.unwrap()
 }
 
-async fn shell(c: &CoreFixture, run: Uuid, revision: &Value, command: &str) -> Value {
+pub(super) async fn shell(c: &CoreFixture, run: Uuid, revision: &Value, command: &str) -> Value {
 	let (status, op) = request(
 		&c.app,
 		&c.token,
@@ -99,6 +99,51 @@ async fn an_ended_layers_released_volume_lets_the_refused_layer_fit(
 ) {
 	let (c, first, worker) = Box::pin(runtime_fixture).await;
 	room(c, first, worker, true).await;
+}
+
+/// Cancel `run`'s execution and drive its Task to a terminal status so its
+/// Task Layer begins saving and releasing.
+pub(super) async fn end_task(c: &CoreFixture, run: &aidash_server::domain::Run) {
+	let (status, cancelled) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!("/api/executions/{}/control", run.id),
+		json!({"action":"cancel"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{cancelled}");
+	// The cancel settles the Task asynchronously; abandon it once it is
+	// cancelled or blocked, at its revision then.
+	// A harness step ends the cancelled Run, which settles its Task.
+	let harness = aidash_server::harness::Harness {
+		federation: c.f.clone(),
+	};
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+	loop {
+		harness.worker_once().await.unwrap();
+		let task = c.f.store.task(&TEST_FIXTURE, run.task_id).await.unwrap();
+		if task.status.is_terminal() {
+			break;
+		}
+		let (status, abandoned) = request(
+			&c.app,
+			&c.token,
+			"POST",
+			&format!("/api/tasks/{}/abandon", run.task_id),
+			json!({"revision":task.revision,"reason":"free its Task Layer"}),
+		)
+		.await;
+		if status == 200 {
+			break;
+		}
+		assert!(
+			status == 409 && tokio::time::Instant::now() < deadline,
+			"{status} {abandoned} {:?}",
+			task.status
+		);
+		tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+	}
 }
 
 async fn room(
@@ -205,46 +250,7 @@ async fn room(
 
 	// Ending the first Task releases its volume once its prune checkpoint is
 	// saved; the second Task then fits.
-	let (status, cancelled) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/executions/{}/control", first.id),
-		json!({"action":"cancel"}),
-	)
-	.await;
-	assert_eq!(status, 200, "{cancelled}");
-	// The cancel settles the Task asynchronously; abandon it once it is
-	// cancelled or blocked, at its revision then.
-	// A harness step ends the cancelled Run, which settles its Task.
-	let harness = aidash_server::harness::Harness {
-		federation: c.f.clone(),
-	};
-	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
-	loop {
-		harness.worker_once().await.unwrap();
-		let task = c.f.store.task(&TEST_FIXTURE, first.task_id).await.unwrap();
-		if task.status.is_terminal() {
-			break;
-		}
-		let (status, abandoned) = request(
-			&c.app,
-			&c.token,
-			"POST",
-			&format!("/api/tasks/{}/abandon", first.task_id),
-			json!({"revision":task.revision,"reason":"free its Task Layer"}),
-		)
-		.await;
-		if status == 200 {
-			break;
-		}
-		assert!(
-			status == 409 && tokio::time::Instant::now() < deadline,
-			"{status} {abandoned} {:?}",
-			task.status
-		);
-		tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-	}
+	end_task(&c, &first).await;
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
 	loop {
 		let released = sqlx::query_scalar::<_, bool>(

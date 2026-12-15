@@ -1217,6 +1217,10 @@ mod runtime_fault_tests;
 #[path = "core_capabilities/task_layer_room.rs"]
 mod task_layer_room_tests;
 
+#[cfg(feature = "capability-runtime-tests")]
+#[path = "core_capabilities/task_layer_lifecycle.rs"]
+mod task_layer_lifecycle_tests;
+
 #[path = "core_capabilities/configuration.rs"]
 mod configuration_tests;
 
