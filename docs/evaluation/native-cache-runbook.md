@@ -58,6 +58,10 @@ gap. An unsuccessful lookup cannot turn a continuation into a first request.
 
 ## Exercise the local fixture
 
+See the [paired fixture results](2026-12-15-native-prompt-cache-fixtures.md)
+for the exact revision, both commands, measured overhead in input units
+and the remaining quality failures.
+
 Build the changed server binaries. Use a disposable database, a NATS fixture
 and the loopback provider through the standard fixed-task runner. The runner
 creates its own model registrations, so it pins their exact references only
