@@ -64,6 +64,12 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 	let Actor::Subject(identity) = actor else {
 		return Err(Error::Forbidden);
 	};
+	use crate::apps::execution::repositories::task_pods::inspection;
+	enum Response {
+		Ready(Value),
+		Layers(Uuid, Vec<inspection::PreparedLayer>),
+		SystemChanges(inspection::SystemChangesPlan),
+	}
 	let mut access = Access::begin(&f.store, &identity).await?;
 	let mutation = !matches!(
 		&op,
@@ -75,7 +81,7 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 			| Operation::Duties(_, _)
 			| Operation::Limits(_)
 	);
-	let result: Result<Value> = async {
+	let result: Result<Response> = async {
 		let mut services = NativeScratchServices {
 			policy: &f.config.scratch_policy,
 		};
@@ -276,27 +282,20 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 			Operation::Layers(id) => {
 				let space = app::read(&mut scope, id, now).await?;
 				let administrator = administers(&mut scope, &space).await;
-				serde_json::to_value(
-					crate::apps::execution::repositories::task_pods::inspection::list(
-						&f.store,
-						scope.access,
-						id,
-						administrator,
-					)
-					.await?,
-				)?
+				let layers =
+					inspection::prepare_list(&f.store, scope.access, id, administrator).await?;
+				return Ok(Response::Layers(id, layers));
 			}
 			Operation::SystemChanges(id, task) => {
 				app::read(&mut scope, id, now).await?;
-				serde_json::to_value(
-					crate::apps::execution::repositories::task_pods::inspection::system_changes(
-						&f.store,
-						scope.access,
-						id,
-						task,
-					)
-					.await?,
-				)?
+				let plan = inspection::prepare_system_changes(
+					&f.store,
+					scope.access.tx.native_mut(),
+					id,
+					task,
+				)
+				.await?;
+				return Ok(Response::SystemChanges(plan));
 			}
 			Operation::ClearLayer(id, task) => {
 				app::read(&mut scope, id, now).await?;
@@ -369,14 +368,22 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 				json!({"sent":true})
 			}
 		};
-		Ok(value)
+		Ok(Response::Ready(value))
 	}
 	.await;
 	let response = access.finish(result).await?;
 	if mutation {
 		f.notify.notify_waiters();
 	}
-	Ok(response)
+	match response {
+		Response::Ready(value) => Ok(value),
+		Response::Layers(id, layers) => Ok(serde_json::to_value(
+			inspection::finish_list(&f.store, id, layers).await?,
+		)?),
+		Response::SystemChanges(plan) => Ok(serde_json::to_value(
+			inspection::finish_system_changes(&f.store, plan).await?,
+		)?),
+	}
 }
 
 /// Check membership on both sides of the Runner read, closing each transaction before network I/O.

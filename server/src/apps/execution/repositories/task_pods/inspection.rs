@@ -150,12 +150,22 @@ pub(super) fn require_complete(layer: &TaskLayer) -> Result<()> {
 	Ok(())
 }
 
-pub(crate) async fn list(
+pub(crate) struct PreparedLayer {
+	binding: Option<TaskPlacement>,
+	layer: TaskLayer,
+	may_clear: bool,
+	may_discard: bool,
+	may_save_again: bool,
+	readable_version: Option<bool>,
+	storage_notice: Option<String>,
+}
+
+pub(crate) async fn prepare_list(
 	store: &Store,
 	access: &mut Access,
 	space: Uuid,
 	administrator: bool,
-) -> Result<Vec<LayerUsage>> {
+) -> Result<Vec<PreparedLayer>> {
 	let stored = TaskLayer::objects()
 		.filter(TaskLayer::field_scratch_space_id().eq(space))
 		.all_with_executor(&mut **access.tx)
@@ -205,18 +215,36 @@ pub(crate) async fn list(
 		} else {
 			None
 		};
-		layers.push((
+		let storage_notice = storage::notice(&layer)?;
+		layers.push(PreparedLayer {
 			binding,
 			layer,
 			may_clear,
 			may_discard,
 			may_save_again,
 			readable_version,
-		));
+			storage_notice,
+		});
 	}
+	Ok(layers)
+}
+
+pub(crate) async fn finish_list(
+	store: &Store,
+	space: Uuid,
+	layers: Vec<PreparedLayer>,
+) -> Result<Vec<LayerUsage>> {
 	let mut results: Vec<_> = stream::iter(layers)
 		.map(
-			|(binding, layer, may_clear, may_discard, may_save_again, readable_version)| async move {
+			|PreparedLayer {
+			     binding,
+			     layer,
+			     may_clear,
+			     may_discard,
+			     may_save_again,
+			     readable_version,
+			     storage_notice,
+			 }| async move {
 				let task_id = layer.task_id;
 				let retained = layer.retained_bytes.unwrap_or_default() as u64;
 				let allocated_bytes = binding.as_ref().map_or(0, |b| b.capacity.storage_bytes);
@@ -238,7 +266,7 @@ pub(crate) async fn list(
 					used_bytes,
 					allocated_bytes,
 					storage_ceiling_bytes: layer.storage_ceiling_bytes.map(|n| n as u64),
-					storage_notice: storage::notice(&layer)?,
+					storage_notice,
 					offloaded: layer.state == LayerState::Stowed.as_str()
 						&& layer.restore.is_some(),
 					may_clear,
@@ -399,21 +427,20 @@ fn is_system_change_path(p: &str) -> bool {
 	.any(|root| p == *root || p.strip_prefix(root).is_some_and(|v| v.starts_with('/')))
 }
 
-pub(crate) async fn system_changes(
-	store: &Store,
-	access: &mut Access,
-	space: Uuid,
-	task: Uuid,
-) -> Result<Vec<SystemChange>> {
-	system_changes_in(store, access.tx.native_mut(), space, task).await
+pub(crate) struct SystemChangesPlan(SystemSource);
+
+enum SystemSource {
+	Ready(Vec<SystemChange>),
+	Copy(Box<super::snapshot::Snapshot>),
+	Volume(TaskPlacement),
 }
 
-pub(super) async fn system_changes_in(
+pub(crate) async fn prepare_system_changes(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
 	space: Uuid,
 	task: Uuid,
-) -> Result<Vec<SystemChange>> {
+) -> Result<SystemChangesPlan> {
 	// The volume is read wherever the Layer holds it, live or not; a Layer
 	// without one answers from its saved copy, else from what it inherited.
 	let pod = TaskPod::objects()
@@ -427,7 +454,7 @@ pub(super) async fn system_changes_in(
 	if let Some(pod) = pod
 		&& let Some(copy) = super::snapshot::Snapshot::of_copy(store, &mut **tx, &pod).await?
 	{
-		return system_changes_of(&copy).await;
+		return Ok(SystemChangesPlan(SystemSource::Copy(Box::new(copy))));
 	}
 	let binding = match super::volume_placement(&mut **tx, space, task).await {
 		Err(Error::NotFound(_)) => {
@@ -461,25 +488,42 @@ pub(super) async fn system_changes_in(
 								)
 								.await?,
 							)?;
-						return Ok(layout
-							.into_iter()
-							.filter(|(p, _)| is_system_change_path(p))
-							.map(|(path, item)| SystemChange {
-								path: format!("/{path}"),
-								removed: item["kind"].as_str() == Some("deleted"),
-							})
-							.collect());
+						return Ok(SystemChangesPlan(SystemSource::Ready(
+							layout
+								.into_iter()
+								.filter(|(p, _)| is_system_change_path(p))
+								.map(|(path, item)| SystemChange {
+									path: format!("/{path}"),
+									removed: item["kind"].as_str() == Some("deleted"),
+								})
+								.collect(),
+						)));
 					}
 				}
-				return Ok(Vec::new());
+				return Ok(SystemChangesPlan(SystemSource::Ready(Vec::new())));
 			}
 			return Err(Error::NotFound("Task Pod".into()));
 		}
 		result => result?,
 	};
-	let snapshot =
-		super::snapshot::Snapshot::from_volume(crate::bootstrap::operation_runner(store)?, binding);
-	system_changes_of(&snapshot).await
+	Ok(SystemChangesPlan(SystemSource::Volume(binding)))
+}
+
+pub(crate) async fn finish_system_changes(
+	store: &Store,
+	plan: SystemChangesPlan,
+) -> Result<Vec<SystemChange>> {
+	match plan.0 {
+		SystemSource::Ready(changes) => Ok(changes),
+		SystemSource::Copy(snapshot) => system_changes_of(&snapshot).await,
+		SystemSource::Volume(binding) => {
+			let snapshot = super::snapshot::Snapshot::from_volume(
+				crate::bootstrap::operation_runner(store)?,
+				binding,
+			);
+			system_changes_of(&snapshot).await
+		}
+	}
 }
 
 async fn system_changes_of(snapshot: &super::snapshot::Snapshot) -> Result<Vec<SystemChange>> {
