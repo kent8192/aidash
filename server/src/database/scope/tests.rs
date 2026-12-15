@@ -102,6 +102,7 @@ fn only_the_transaction_opener_writes_the_scope_settings() {
 			"migrations/execution/sql/forward/0201_retire_area_manifests.sql",
 			"migrations/execution/sql/forward/0250_invocation_unrecorded.sql",
 			"migrations/execution/sql/forward/0274_execution_cell_keys.sql",
+			"migrations/execution/sql/forward/0296_tenant_references.sql",
 			"migrations/federation/sql/forward/0033_retire_artifact_reads.sql",
 			"migrations/federation/sql/forward/0034_completion_settlement_v2.sql",
 			"migrations/identity/sql/backward/0083_data_protection_switches.sql",
@@ -165,6 +166,7 @@ fn only_the_transaction_opener_writes_the_scope_settings() {
 			"migrations/workspaces/sql/forward/0097_playbooks.sql",
 			"migrations/workspaces/sql/forward/0139_durable_event_intake_backfill.sql",
 			"migrations/workspaces/sql/forward/0140_durable_event_intake_move.sql",
+			"migrations/workspaces/sql/forward/0141_tenant_references.sql",
 		]
 	);
 	for path in migration_openers {
