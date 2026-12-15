@@ -73,6 +73,7 @@ async fn remember(
 fn capture_id(layer: &TaskLayer, checkpoint: CheckpointKey) -> Uuid {
 	match checkpoint {
 		CheckpointKey::Stint(stint) => stint,
+		CheckpointKey::Copy(id) => id,
 		CheckpointKey::Final(_) => layer.id,
 	}
 }

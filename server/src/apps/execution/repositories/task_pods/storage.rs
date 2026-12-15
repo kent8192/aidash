@@ -186,15 +186,27 @@ pub(super) async fn effective(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 ) -> Result<EffectivePodCapacity> {
-	let Some(runtime) = store.in_process.get() else {
-		return Ok(PodCapacityPolicy::default().describe(&Default::default()));
-	};
-	crate::apps::identity::repositories::execution_settings::task_pod_capacity(
+	effective_with_policy(
+		store
+			.in_process
+			.get()
+			.map(|runtime| &runtime.config.scratch_policy.task_pods),
 		tx,
 		tenant,
-		&runtime.config.scratch_policy.task_pods,
 	)
 	.await
+}
+
+async fn effective_with_policy(
+	policy: Option<&PodCapacityPolicy>,
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+) -> Result<EffectivePodCapacity> {
+	let Some(policy) = policy else {
+		return Ok(PodCapacityPolicy::default().describe(&Default::default()));
+	};
+	crate::apps::identity::repositories::execution_settings::task_pod_capacity(tx, tenant, policy)
+		.await
 }
 
 /// Use the journal's actual Participant identity. Queue names are local to a
@@ -278,8 +290,7 @@ pub(super) struct Size {
 }
 
 pub(super) async fn size(
-	store: &Store,
-	tx: &mut Transaction,
+	locked: &mut Locked<'_>,
 	tenant: &str,
 	space: Uuid,
 	task: Uuid,
@@ -295,10 +306,12 @@ pub(super) async fn size(
 		history_key: None,
 		warm: ceiling,
 	};
-	let Some(profile) = cluster::profile(store) else {
+	let Some(profile) = locked.storage_profile() else {
 		return Ok(fixed);
 	};
-	let settings = effective(store, &mut **tx, tenant).await?;
+	let capacity_policy = locked.capacity_policy().cloned();
+	let tx = locked.tx();
+	let settings = effective_with_policy(capacity_policy.as_ref(), &mut **tx, tenant).await?;
 	let Some(policy) = profile.policy(&settings, ceiling) else {
 		return Ok(fixed);
 	};
@@ -347,17 +360,22 @@ pub(crate) async fn fresh_bytes(
 	task: Uuid,
 	configured: u64,
 ) -> Result<u64> {
-	let mut locked = Locked::borrow(tx, tenant, space).await?;
-	let tx = locked.tx();
+	let mut locked = Locked::borrow(tx, tenant, space).await?.with_storage(
+		cluster::profile(store),
+		store
+			.in_process
+			.get()
+			.map(|runtime| runtime.config.scratch_policy.task_pods.clone()),
+	);
 	let layer = TaskLayer::objects()
 		.filter(TaskLayer::field_task_id().eq(task))
 		.filter(TaskLayer::field_scratch_space_id().eq(space))
-		.all_with_executor(&mut **tx)
+		.all_with_executor(&mut **locked.tx())
 		.await
 		.map_err(DbError::from)?
 		.pop();
 	Ok(
-		size(store, tx, tenant, space, task, configured, layer.as_ref())
+		size(&mut locked, tenant, space, task, configured, layer.as_ref())
 			.await?
 			.bytes,
 	)

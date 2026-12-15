@@ -36,8 +36,7 @@ enum Source {
 	/// The Runner streams it from the Layer's volume. Boxed: the client is
 	/// several times the size of the stored variant.
 	Runner(Box<RunnerHttp>),
-	/// The volume is gone (a Stow or a Release): the saved copy, the same
-	/// archive the Runner streamed when the copy was taken.
+	/// The immutable archive streamed when the copy was taken.
 	Stored {
 		blobs: std::sync::Arc<dyn BlobStore>,
 		tenant: String,
@@ -74,27 +73,6 @@ impl Snapshot {
 		Self::with(Source::Runner(Box::new(runner)), binding)
 	}
 
-	/// The Layer's upper wherever it lives: its volume, through the Runner,
-	/// while the Layer holds one; else its saved copy. `None` when it has
-	/// neither: the Layer was Stowed without a copy (its Pod never started,
-	/// or its lost volume left none, which the Task was told) or discarded,
-	/// so its next incarnation starts fresh from its lowers and patch. A
-	/// recorded copy whose object is gone fails the read instead.
-	pub async fn of_layer(
-		store: &Store,
-		tx: &mut dyn TransactionExecutor,
-		pod: &TaskPod,
-	) -> Result<Option<Self>> {
-		let (layer, binding) = super::pinned_layer(tx, pod).await?;
-		if layer.has_volume {
-			return Ok(Some(Self::from_volume(
-				crate::bootstrap::operation_runner(store)?,
-				binding,
-			)));
-		}
-		Self::copy_of(store, tx, &layer, binding).await
-	}
-
 	/// The saved copy of a Layer without a volume; `None` while it holds
 	/// one, has no copy, or was discarded.
 	pub async fn of_copy(
@@ -107,6 +85,41 @@ impl Snapshot {
 			return Ok(None);
 		}
 		Self::copy_of(store, tx, &layer, binding).await
+	}
+
+	/// The saved copy of a Layer with a known digest, read from the blob store
+	/// without contacting the Runner (#1735).
+	pub(super) async fn saved_of_digest(
+		blobs: std::sync::Arc<dyn BlobStore>,
+		tx: &mut dyn TransactionExecutor,
+		layer: &TaskLayer,
+		digest: Digest,
+	) -> Result<Self> {
+		Ok(Self::with(
+			Source::Stored {
+				blobs,
+				tenant: layer.tenant.clone(),
+				digest,
+			},
+			stored_placement(tx, layer).await?,
+		))
+	}
+
+	/// The Layer's newest saved copy, if any, read from the blob store without
+	/// contacting the Runner (#1735). `None` when the Layer has no saved copy
+	/// or was discarded.
+	pub(super) async fn saved_of(
+		blobs: std::sync::Arc<dyn BlobStore>,
+		tx: &mut dyn TransactionExecutor,
+		layer: &TaskLayer,
+	) -> Result<Option<Self>> {
+		if layer.discarded {
+			return Ok(None);
+		}
+		let Some(digest) = saved_copy(tx, layer).await? else {
+			return Ok(None);
+		};
+		Ok(Some(Self::saved_of_digest(blobs, tx, layer, digest).await?))
 	}
 
 	async fn copy_of(
@@ -129,12 +142,6 @@ impl Snapshot {
 			},
 			binding,
 		)))
-	}
-
-	/// Whether the read goes to the Runner, which checks the placement's
-	/// fence, rather than to a stored copy.
-	pub fn reads_volume(&self) -> bool {
-		matches!(self.source, Source::Runner(_))
 	}
 
 	pub async fn entries(&self) -> Result<BTreeMap<String, Entry>> {
@@ -196,14 +203,34 @@ impl Snapshot {
 	}
 }
 
-/// The saved copy a Layer without a volume is read from: the copy its next
-/// placement restores, else its newest saved checkpoint (ADR 0180: Fold reads
-/// the saved checkpoint once the volume is deleted).
+async fn stored_placement(
+	tx: &mut dyn TransactionExecutor,
+	layer: &TaskLayer,
+) -> Result<TaskPlacement> {
+	let version = SpaceBaseVersion::objects()
+		.filter(SpaceBaseVersion::field_id().eq(layer.base_version_id))
+		.all_with_executor(tx)
+		.await
+		.map_err(DbError::from)?
+		.pop()
+		.ok_or(Error::Forbidden)?;
+	let pod = TaskPod::objects()
+		.filter(TaskPod::field_layer_id().eq(Some(layer.id)))
+		.all_with_executor(tx)
+		.await
+		.map_err(DbError::from)?
+		.pop()
+		.ok_or(Error::Forbidden)?;
+	to_binding(&pod, layer, version)
+}
+
+/// A Stowed Layer restores its selected copy. A live Layer uses the newest
+/// saved checkpoint even if its Pod originally restored an older one.
 pub(super) async fn saved_copy(
 	tx: &mut dyn TransactionExecutor,
 	layer: &TaskLayer,
 ) -> Result<Option<Digest>> {
-	let digest = match &layer.restore {
+	let digest = match layer.restore.as_ref().filter(|_| !layer.has_volume) {
 		Some(digest) => Some(digest.clone()),
 		None => LayerCheckpoint::objects()
 			.filter(LayerCheckpoint::field_layer_id().eq(layer.id))

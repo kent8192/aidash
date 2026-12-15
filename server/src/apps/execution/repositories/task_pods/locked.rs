@@ -54,25 +54,6 @@ impl<'s> Locked<'s> {
 		})
 	}
 
-	/// Look up `thread`'s Scratch Space and acquire its lock on an owned transaction.
-	pub(crate) async fn thread_space(
-		mut tx: Transaction,
-		thread: Uuid,
-	) -> Result<(Locked<'static>, String, Uuid)> {
-		let (tenant, space) = lock_thread_space(&mut tx, thread).await?;
-		Ok((
-			Locked {
-				tx: Tx::Owned(tx),
-				blobs: None,
-				deployment: None,
-				storage_profile: None,
-				capacity_policy: None,
-			},
-			tenant,
-			space,
-		))
-	}
-
 	/// Look up `thread`'s Scratch Space and acquire its lock on a caller-owned transaction.
 	pub(crate) async fn thread_space_in(
 		tx: &'s mut Transaction,
@@ -107,7 +88,7 @@ impl<'s> Locked<'s> {
 		self
 	}
 
-	pub(crate) fn with_storage(
+	pub(super) fn with_storage(
 		mut self,
 		profile: Option<super::storage::Profile>,
 		policy: Option<PodCapacityPolicy>,
@@ -124,12 +105,6 @@ impl<'s> Locked<'s> {
 		}
 	}
 
-	pub(crate) fn blobs(&self) -> Result<&dyn BlobStore> {
-		self.blobs
-			.as_deref()
-			.ok_or_else(|| Error::Conflict("blob store unavailable under Space lock".into()))
-	}
-
 	pub(crate) fn blob_arc(&self) -> Result<Arc<dyn BlobStore>> {
 		self.blobs
 			.clone()
@@ -140,7 +115,7 @@ impl<'s> Locked<'s> {
 		self.deployment.as_ref()
 	}
 
-	pub(crate) fn storage_profile(&self) -> Option<super::storage::Profile> {
+	pub(super) fn storage_profile(&self) -> Option<super::storage::Profile> {
 		self.storage_profile
 	}
 

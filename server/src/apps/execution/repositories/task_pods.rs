@@ -70,8 +70,19 @@ pub(crate) async fn lock_generation(
 	Ok(())
 }
 
+#[cfg(test)]
 pub(super) async fn base(
 	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	space: Uuid,
+) -> Result<SpaceBaseVersion> {
+	let blobs = store.capabilities.blob_store().await?;
+	base_with(blobs.as_ref(), tx, tenant, space).await
+}
+
+async fn base_with(
+	blobs: &dyn aidash_application::ports::blob_store::BlobStore,
 	tx: &mut crate::database::native::Transaction,
 	tenant: &str,
 	space: Uuid,
@@ -86,7 +97,7 @@ pub(super) async fn base(
 	{
 		return Ok(version);
 	}
-	bases::install(store, tx, tenant, space, &SpaceBaseManifest::default()).await
+	bases::install_with(blobs, tx, tenant, space, &SpaceBaseManifest::default()).await
 }
 
 pub(super) fn to_binding(
@@ -313,6 +324,7 @@ pub(crate) async fn hand_over(
 	layer.result_version_id = None;
 	layer.result_parked = None;
 	layer.completion_sequence = None;
+	layer.fold_pending = false;
 	layer.cleanup_receipt = None;
 	let space = layer.scratch_space_id;
 	lifecycle::apply_rows(tx, rows, &Event::HandedOver { task_id: to }, Utc::now()).await?;
@@ -336,6 +348,7 @@ pub(crate) async fn place(
 
 /// An expected placement delay. Only resource shortages can benefit from
 /// releasing another Task's Pod.
+#[derive(Debug)]
 pub(crate) enum PlacementWait {
 	Budget,
 	Cluster(String),
@@ -354,7 +367,29 @@ pub(crate) async fn try_place(
 	task: Uuid,
 	settings: &ExecutionPodSettings,
 ) -> Result<std::result::Result<TaskPlacement, PlacementWait>> {
-	let mut locked = Locked::borrow(tx, tenant, space).await?;
+	let blobs = store.capabilities.blob_store().await?;
+	let mut locked = Locked::borrow(tx, tenant, space)
+		.await?
+		.with_blobs(blobs)
+		.with_deployment(store.deployment.clone())
+		.with_storage(
+			cluster::profile(store),
+			store
+				.in_process
+				.get()
+				.map(|r| r.config.scratch_policy.task_pods.clone()),
+		);
+	place_locked(&mut locked, tenant, space, task, settings).await
+}
+
+async fn place_locked(
+	locked: &mut Locked<'_>,
+	tenant: &str,
+	space: Uuid,
+	task: Uuid,
+	settings: &ExecutionPodSettings,
+) -> Result<std::result::Result<TaskPlacement, PlacementWait>> {
+	let blobs = locked.blob_arc()?;
 	let tx = locked.tx();
 	let now = lifecycle::clock(Utc::now());
 	let pods = TaskPod::objects()
@@ -434,8 +469,7 @@ pub(crate) async fn try_place(
 			return Ok(Err(PlacementWait::Budget));
 		}
 		let target = storage::size(
-			store,
-			tx,
+			locked,
 			tenant,
 			space,
 			task,
@@ -447,6 +481,7 @@ pub(crate) async fn try_place(
 		warm.storage_bytes = target.warm;
 		sizing = Some(target);
 	}
+	let tx = locked.tx();
 	let pooled_candidate = pods.iter().find(|p| {
 		p.state == PodState::Pooled.as_str()
 			&& p.task_id.is_none()
@@ -543,9 +578,13 @@ pub(crate) async fn try_place(
 			found
 		}
 		None => {
-			let version = base(store, tx, tenant, space).await?;
+			let version = base_with(blobs.as_ref(), tx, tenant, space).await?;
 			let (space_ancestor_id, version, inherited, retry_notice) =
-				fold::child_base(store, tx, tenant, space, task, version).await?;
+				match fold::child_base(locked, tenant, space, task, version).await? {
+					Ok(base) => base,
+					Err(wait) => return Ok(Err(wait)),
+				};
+			let tx = locked.tx();
 			let mut l = new_layer(
 				pooled.map_or_else(Uuid::new_v4, |p| p.id),
 				tenant,
@@ -559,7 +598,7 @@ pub(crate) async fn try_place(
 			let sizing = sizing.ok_or(Error::Forbidden)?;
 			l.storage_ceiling_bytes = Some(sizing.ceiling as i64);
 			l.history_key = sizing.history_key;
-			stint::first(store, tx, &mut l, &version).await?;
+			stint::first(blobs.as_ref(), tx, &mut l, &version).await?;
 			if let Some(notice) = retry_notice {
 				let mut notices: Vec<String> = l
 					.stint_notices
@@ -578,6 +617,7 @@ pub(crate) async fn try_place(
 			}
 		}
 	};
+	let tx = locked.tx();
 	let pod_id = match (&rows.pod, pooled) {
 		(Some(pod), _) => pod.id,
 		(None, Some(spare)) => {
@@ -1577,5 +1617,6 @@ fn new_layer(
 		.storage_target(None)
 		.storage_held(false)
 		.storage_clear_since(None)
+		.fold_pending(false)
 		.finish()
 }

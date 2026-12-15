@@ -201,6 +201,7 @@ async fn try_place(
 		)
 		.await?;
 		tx.commit().await?;
+		task_pods::outbox::wake();
 		return match error {
 			Error::TaskPodCapacityPending(pending) => Ok(Err(pending)),
 			error => Err(error),

@@ -96,6 +96,7 @@ fn key_of(row: &LayerCheckpoint) -> Result<CheckpointKey> {
 		"stint" => Ok(CheckpointKey::Stint(
 			row.stint_id.ok_or_else(|| invalid("checkpoint"))?,
 		)),
+		"copy" => Ok(CheckpointKey::Copy(row.id)),
 		"final" => Ok(CheckpointKey::Final(generation(
 			row.final_generation.ok_or_else(|| invalid("checkpoint"))?,
 		)?)),
@@ -259,6 +260,11 @@ fn write_checkpoint(
 		CheckpointKey::Stint(stint) => {
 			row.kind = "stint".into();
 			row.stint_id = Some(stint);
+			row.final_generation = None;
+		}
+		CheckpointKey::Copy(_) => {
+			row.kind = "copy".into();
+			row.stint_id = None;
 			row.final_generation = None;
 		}
 		CheckpointKey::Final(generation) => {
@@ -485,6 +491,7 @@ pub(crate) async fn store(
 				let pod = rows.pod.as_ref();
 				let id = match checkpoint.key {
 					CheckpointKey::Stint(stint) => stint,
+					CheckpointKey::Copy(id) => id,
 					CheckpointKey::Final(_) => Uuid::new_v4(),
 				};
 				let mut row = LayerCheckpoint::build()
@@ -691,6 +698,7 @@ async fn carry_out(
 		}
 		Command::EnsurePod { .. }
 		| Command::StopPod { .. }
+		| Command::IdleStop { .. }
 		| Command::DeletePod { .. }
 		| Command::TakeSnapshot { .. }
 		| Command::VerifyCopy { .. }

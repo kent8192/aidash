@@ -236,6 +236,7 @@ async fn context(
 			)
 			.await?;
 			placement_tx.commit().await?;
+			crate::apps::execution::repositories::task_pods::outbox::wake();
 			crate::apps::execution::repositories::task_pods::wait_release::notify_unresolvable(
 				store,
 				tenant,

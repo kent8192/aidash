@@ -72,6 +72,7 @@ enum Answer {
 	Warm(Uuid, Option<NonZeroU64>, ObservationKind),
 	Snapshot {
 		layer: Uuid,
+		task_generation: NonZeroU64,
 		checkpoint: CheckpointKey,
 		digest: Digest,
 		bytes: u64,
@@ -160,10 +161,15 @@ async fn execute(store: &Store, row: &TaskLayerCommand) -> Result<()> {
 			Outcome::Repeat(backoff(row.attempts))
 		}
 	};
+	let mut fold_layer = None;
+
 	let mut tx = store.control_pool.begin(&scope()).await?;
 	match outcome {
 		Outcome::Answered(answer) => {
 			if let Some(answer) = answer {
+				if let Answer::Snapshot { layer, .. } = &answer {
+					fold_layer = Some(*layer);
+				}
 				answer_with(store, &mut tx, answer).await?;
 			}
 			forget(&mut tx, row.id).await?;
@@ -187,6 +193,10 @@ async fn execute(store: &Store, row: &TaskLayerCommand) -> Result<()> {
 		}
 	}
 	tx.commit().await?;
+
+	if let Some(layer) = fold_layer {
+		super::fold::complete_pending(store, layer).await?;
+	}
 	Ok(())
 }
 
@@ -216,35 +226,42 @@ async fn answer_with(
 		}
 		Answer::Snapshot {
 			layer,
+			task_generation,
 			checkpoint,
 			digest,
 			bytes,
 		} => {
-			let Some(mut rows) = lifecycle::load(tx, layer).await? else {
+			let Some(rows) = lifecycle::load(tx, layer).await? else {
 				return Ok(());
 			};
-			bases::register_content(store, tx, &rows.layer.tenant, digest, bytes).await?;
 			let hash = digest.to_string();
-			let task_generation = NonZeroU64::new(rows.layer.task_generation as u64);
-			preservation::captured(tx, &rows, checkpoint, &hash).await?;
-			// What a restore of this copy needs and the newest Stint's delta.
-			rows.layer.restore_bytes = Some(i64::try_from(bytes).unwrap_or(i64::MAX));
-			if matches!(checkpoint, CheckpointKey::Stint(_)) {
-				rows.layer.stint_delta = Some(hash.clone());
-			}
 			let observation = Observation {
 				pod_id: rows.pod.as_ref().map(|p| p.id),
 				task_layer_id: Some(layer),
 				pod_generation: None,
-				task_generation,
+				task_generation: Some(task_generation),
 				observed_at: now,
 				kind: ObservationKind::SnapshotUploaded {
 					checkpoint,
-					digest: hash,
+					digest: hash.clone(),
 					bytes,
 				},
 			};
-			lifecycle::apply_rows(tx, rows, &Event::Observed(observation), now).await?;
+			let mut applied =
+				lifecycle::apply_rows(tx, rows, &Event::Observed(observation), now).await?;
+			if applied.step.ignored.is_none() {
+				let rows = &mut applied.rows;
+				bases::register_content(store, tx, &rows.layer.tenant, digest, bytes).await?;
+				preservation::captured(tx, rows, checkpoint, &hash).await?;
+				rows.layer.restore_bytes = Some(i64::try_from(bytes).unwrap_or(i64::MAX));
+				if matches!(checkpoint, CheckpointKey::Stint(_)) {
+					rows.layer.stint_delta = Some(hash);
+				}
+				TaskLayer::objects()
+					.save_with_executor(&mut **tx, &rows.layer)
+					.await
+					.map_err(DbError::from)?;
+			}
 		}
 	}
 	Ok(())
@@ -337,6 +354,28 @@ async fn run_layer(
 	layer_id: Uuid,
 	command: &Command,
 ) -> Result<Outcome> {
+	// The two commands of a pinned Stint can be claimed by different
+	// workers. Read the placement only after its idle stop has committed.
+	if matches!(
+		command,
+		Command::TakeSnapshot {
+			checkpoint: CheckpointKey::Copy(_),
+			..
+		}
+	) {
+		let mut tx = store.control_pool.begin(&scope()).await?;
+		let commands = TaskLayerCommand::objects()
+			.filter(TaskLayerCommand::field_layer_id().eq(Some(layer_id)))
+			.all_with_executor(&mut *tx)
+			.await
+			.map_err(DbError::from)?;
+		tx.commit().await?;
+		for pending in commands {
+			if let Command::IdleStop { .. } = serde_json::from_value(pending.command.0)? {
+				return Ok(Outcome::Repeat(chrono::Duration::zero()));
+			}
+		}
+	}
 	let Some(current) = current(store, layer_id).await? else {
 		return Ok(Outcome::Obsolete);
 	};
@@ -461,6 +500,47 @@ async fn run_layer(
 				}
 			}
 		}
+		Command::IdleStop { pod_generation } => {
+			if !slot.can_stop_idle(*pod_generation) {
+				return Ok(Outcome::Obsolete);
+			}
+			let Some(placement) = placement(&current, Some(*pod_generation))? else {
+				return Ok(Outcome::Obsolete);
+			};
+			let runner = crate::bootstrap::operation_runner(store)?;
+			match runner.quiesce_layer(&placement).await {
+				Ok(true) => Ok(Outcome::Answered(Some(Answer::Layer(
+					layer_id,
+					Event::Observed(Observation {
+						pod_id: pod.map(|p| p.id),
+						task_layer_id: Some(layer_id),
+						pod_generation: Some(*pod_generation),
+						task_generation: Some(slot.layer.task_generation),
+						observed_at: Utc::now(),
+						kind: ObservationKind::PodGone {
+							uid: pod.and_then(|p| p.uid.clone()).unwrap_or_default(),
+							reason: PodEndReason::Stopped,
+						},
+					}),
+				)))),
+				Ok(false) => Ok(Outcome::Answered(None)),
+				Err(error) if refused(&error, ExecutionPodErrorCode::StaleGeneration) => {
+					Ok(Outcome::Obsolete)
+				}
+				Err(error) if refused(&error, ExecutionPodErrorCode::LayerGone) => {
+					Ok(Outcome::Answered(Some(volume_gone(
+						&current,
+						slot.layer.claim_uid.clone(),
+						slot.layer.task_generation,
+					))))
+				}
+				Err(error) => {
+					// This Stint already pinned. A later Stint can ask again.
+					tracing::debug!(%error, layer_id = %layer_id, "Task Pod idle stop deferred to next Stint");
+					Ok(Outcome::Answered(None))
+				}
+			}
+		}
 		Command::TakeSnapshot {
 			checkpoint,
 			task_generation,
@@ -476,8 +556,14 @@ async fn run_layer(
 				return Ok(Outcome::Obsolete);
 			};
 			preservation::pin_inputs(store, &current.layer, placement.fence).await?;
+			// The Runner names a non-final reader by UUID. Only the server
+			// distinguishes on-demand copies from real Stints.
+			let wire_checkpoint = match checkpoint {
+				CheckpointKey::Copy(id) => json!({ "of": "stint", "id": id }),
+				_ => json!(checkpoint),
+			};
 			let body = json!({
-				"checkpoint": checkpoint,
+				"checkpoint": wire_checkpoint,
 				"task_generation": task_generation,
 				"versions": {
 					"base": current.layer.base_version_id,
@@ -489,6 +575,7 @@ async fn run_layer(
 				Outcome::Answered(Some(Answer::Layer(
 					layer_id,
 					Event::SaveFailed {
+						task_generation: *task_generation,
 						checkpoint: *checkpoint,
 						counted,
 					},
@@ -517,6 +604,7 @@ async fn run_layer(
 			let blobs = store.capabilities.blob_store().await?;
 			match blobs.put_stream(&current.layer.tenant, stream).await {
 				Ok(stored) => Ok(Outcome::Answered(Some(Answer::Snapshot {
+					task_generation: *task_generation,
 					layer: layer_id,
 					checkpoint: *checkpoint,
 					digest: stored.digest,
