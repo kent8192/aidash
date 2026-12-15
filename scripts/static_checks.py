@@ -529,6 +529,35 @@ def rust_files_under(root, *subdirs):
     return files
 
 
+CFG_TEST = re.compile(r"#\[cfg\(test\)\]")
+
+
+def strip_cfg_test_items(cleaned):
+    """Blank every item marked `#[cfg(test)]`, keeping line numbers. Test fixtures may write rows
+    the production writer never would, such as a legacy row with no publication."""
+    out = list(cleaned)
+    for match in CFG_TEST.finditer(cleaned):
+        i = match.end()
+        brace = cleaned.find("{", i)
+        semi = cleaned.find(";", i)
+        if brace == -1 or (semi != -1 and semi < brace):
+            continue
+        depth = 0
+        j = brace
+        while j < len(cleaned):
+            if cleaned[j] == "{":
+                depth += 1
+            elif cleaned[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        for k in range(match.start(), min(j + 1, len(cleaned))):
+            if out[k] != "\n":
+                out[k] = " "
+    return "".join(out)
+
+
 MESSAGE_APPEND = re.compile(
     r"\bMessage\s*::\s*(append(?:_in|_keyed|_caused|_completion)?)\s*(?:::<[^>]*>\s*)?\("
 )
@@ -541,7 +570,7 @@ def check_message_publish(root):
     for rel, path in rust_files_under(root, "server/src"):
         if rel == MESSAGES_WRITER or is_test_rs(rel):
             continue
-        cleaned = strip_rust_comments(path.read_text())
+        cleaned = strip_cfg_test_items(strip_rust_comments(path.read_text()))
         for match in MESSAGE_APPEND.finditer(cleaned):
             line = cleaned.count("\n", 0, match.start()) + 1
             errors.append(
@@ -621,7 +650,7 @@ def check_run_input_writes(root):
         if rel == RUN_INPUTS_WRITER or is_test_rs(rel):
             continue
         allowed_tables = {"authorization_run_reads"} if rel == READ_DEPENDENCIES else set()
-        cleaned = strip_rust_comments(path.read_text())
+        cleaned = strip_cfg_test_items(strip_rust_comments(path.read_text()))
         for match in RAW_INSERT_RUN_INPUT.finditer(cleaned):
             table = match.group(1).lower()
             if table not in allowed_tables:
@@ -684,7 +713,7 @@ def check_work_queue_audiences(root):
         for match in AUDIENCE_THREAD.finditer(cleaned):
             line = cleaned.count("\n", 0, match.start()) + 1
             errors.append(
-                f"{rel}:{line}: do not use Audience::Thread in work_queues; item paths must use Audience::Item or Audience::Run (ADR 0218)"
+                f"{rel}:{line}: do not use Audience::Thread in work_queues; item paths use Audience::Item or Audience::Run, and a post on a Card link uses teams::card_link_audience (ADR 0218)"
             )
     return errors
 

@@ -433,6 +433,22 @@ class MessagePublishTests(unittest.TestCase):
         self.assertEqual(static_checks.check_message_publish(tree.root), [])
 
 
+    def test_cfg_test_items_pass_and_code_after_them_still_fails(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/apps/identity/services/execution/conductor/work_queues/outbox.rs",
+            "fn live() {}\n"
+            "#[cfg(test)]\n"
+            "mod tests {\n"
+            "    fn legacy() { if true { Message::append_caused(tx); } }\n"
+            "}\n"
+            "fn after() { Message::append_caused(tx); }\n",
+        )
+        errors = static_checks.check_message_publish(tree.root)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("outbox.rs:6:", errors[0])
+
 class RunInputWritesTests(unittest.TestCase):
     def test_inserts_into_protected_tables_fail_outside_writer(self):
         tree = Tree()
