@@ -872,6 +872,68 @@ impl Drop for AckProxy {
 		self.task.abort();
 	}
 }
+// NATS sends INFO before upgrading the connection. Terminate both mTLS
+// legs with the fixture identities so the proxy can recognize the exact
+// activation subject before holding the broker's reply.
+async fn proxy_nats_tls(
+	mut client: tokio::net::TcpStream,
+	mut server: tokio::net::TcpStream,
+	address: &reqwest::Url,
+) -> (
+	tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+	tokio_rustls::client::TlsStream<tokio::net::TcpStream>,
+) {
+	use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+	use tokio_rustls::{
+		TlsAcceptor, TlsConnector,
+		rustls::{
+			ClientConfig, RootCertStore, ServerConfig,
+			pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject},
+			server::WebPkiClientVerifier,
+		},
+	};
+	let dir = address
+		.query_pairs()
+		.find(|(k, _)| k == "workload_dir")
+		.unwrap()
+		.1;
+	let workload = std::path::Path::new(dir.as_ref());
+	let broker = workload.parent().unwrap().join("nats");
+	let chain = |dir: &std::path::Path| {
+		CertificateDer::pem_file_iter(dir.join("tls.crt"))
+			.unwrap()
+			.collect::<std::result::Result<Vec<_>, _>>()
+			.unwrap()
+	};
+	let key = |dir: &std::path::Path| PrivateKeyDer::from_pem_file(dir.join("tls.key")).unwrap();
+	let mut roots = RootCertStore::empty();
+	roots
+		.add(CertificateDer::from_pem_file(workload.join("ca.pem")).unwrap())
+		.unwrap();
+	let verifier = WebPkiClientVerifier::builder(Arc::new(roots.clone()))
+		.build()
+		.unwrap();
+	let inbound = ServerConfig::builder()
+		.with_client_cert_verifier(verifier)
+		.with_single_cert(chain(&broker), key(&broker))
+		.unwrap();
+	let outbound = ClientConfig::builder()
+		.with_root_certificates(roots)
+		.with_client_auth_cert(chain(workload), key(workload))
+		.unwrap();
+	let acceptor = TlsAcceptor::from(Arc::new(inbound));
+	let connector = TlsConnector::from(Arc::new(outbound));
+	let name = ServerName::try_from(address.host_str().unwrap().to_owned()).unwrap();
+	let mut info = Vec::new();
+	BufReader::new(&mut server)
+		.read_until(b'\n', &mut info)
+		.await
+		.unwrap();
+	assert!(info.starts_with(b"INFO "));
+	client.write_all(&info).await.unwrap();
+	tokio::try_join!(acceptor.accept(client), connector.connect(name, server)).unwrap()
+}
+
 #[rstest::fixture]
 fn ack_proxy(
 	#[from(common::runtime)] runtime: common::RuntimeFuture,
@@ -896,15 +958,20 @@ fn ack_proxy(
 			address.port().unwrap()
 		);
 		let listener = listener.await;
-		let endpoint = format!("nats://{}", listener.local_addr().unwrap());
+		let mut endpoint = address.clone();
+		endpoint
+			.set_port(Some(listener.local_addr().unwrap().port()))
+			.unwrap();
+		let endpoint = endpoint.to_string();
 		let blocked = ack_signals.blocked.clone();
 		let ack_held = ack_signals.ack_held.lock().unwrap().take().unwrap();
 		let resume = ack_signals.release.clone();
 		let proxy = tokio::spawn(async move {
 			let (client, _) = listener.accept().await.unwrap();
 			let server = tokio::net::TcpStream::connect(upstream).await.unwrap();
-			let (mut client_read, mut client_write) = client.into_split();
-			let (mut server_read, mut server_write) = server.into_split();
+			let (client, server) = proxy_nats_tls(client, server, &address).await;
+			let (mut client_read, mut client_write) = tokio::io::split(client);
+			let (mut server_read, mut server_write) = tokio::io::split(server);
 			let blocked_read = blocked.subscribe();
 			let upstream = async move {
 				let mut carry = Vec::new();
