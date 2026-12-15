@@ -829,7 +829,7 @@ pub(crate) fn participant_for_task(runtime: &teams::Runtime, task_id: Uuid) -> O
 
 /// Return the pinned Topology snapshot for `task_id` if it belongs to a dispatched item,
 /// otherwise falling back to `saved.document`.
-pub(crate) fn pinned_document_for_task<'a>(saved: &'a Saved, task_id: Uuid) -> &'a Topology {
+pub(crate) fn pinned_document_for_task(saved: &Saved, task_id: Uuid) -> &Topology {
 	for queue_rt in saved.runtime.queues.values() {
 		for (item_id, exec) in &queue_rt.executions {
 			if exec.participants.values().any(|p| p.task == task_id)
@@ -3016,16 +3016,16 @@ pub(crate) async fn fail_item_in_tx(
 			prior_hold.as_ref(),
 			cancelled_items,
 		))
-	} else if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
-		Some(queue_rt.on_item_settled(
-			item_id,
-			ItemOutcome::LogicalFailure {
-				error: reason.to_owned(),
-			},
-			Utc::now(),
-		))
 	} else {
-		None
+		state.runtime.queues.get_mut(queue_name).map(|queue_rt| {
+			queue_rt.on_item_settled(
+				item_id,
+				ItemOutcome::LogicalFailure {
+					error: reason.to_owned(),
+				},
+				Utc::now(),
+			)
+		})
 	};
 	let bound_settled = settle_ended_bound_item_in_tx(
 		store,
@@ -3688,7 +3688,8 @@ async fn participate_in_item_inner(
 					.get_mut(&queue_name)
 					.and_then(|q| q.executions.get_mut(&item_id))
 				{
-					for recipient in vec![to.to_owned()] {
+					{
+						let recipient = to.to_owned();
 						exec.files
 							.entry(recipient)
 							.or_default()
@@ -3897,31 +3898,29 @@ async fn participate_in_item_inner(
 							if from != who || !chosen.contains(to) {
 								continue;
 							}
-							if !item_members.contains(to) {
-								if let Some((dst_q, _)) = pinned_doc
+							if !item_members.contains(to)
+								&& let Some((dst_q, _)) = pinned_doc
 									.load_balancing
 									.iter()
 									.find(|lb| lb.members.contains(to))
 									.map(|lb| (lb.queue.clone(), to))
-								{
-									let is_back = thread.back.iter().any(|b| b.pair == [who, to]);
-									if is_back {
-										if let Some(entry) =
-											back_routes.iter_mut().find(|(q, _)| q == &dst_q)
-										{
-											entry.1.insert(to.clone());
-										} else {
-											back_routes
-												.push((dst_q, [to.clone()].into_iter().collect()));
-										}
-									} else if let Some(entry) =
-										target_queues.iter_mut().find(|(q, _)| q == &dst_q)
+							{
+								let is_back = thread.back.iter().any(|b| b.pair == [who, to]);
+								if is_back {
+									if let Some(entry) =
+										back_routes.iter_mut().find(|(q, _)| q == &dst_q)
 									{
 										entry.1.insert(to.clone());
 									} else {
-										target_queues
+										back_routes
 											.push((dst_q, [to.clone()].into_iter().collect()));
 									}
+								} else if let Some(entry) =
+									target_queues.iter_mut().find(|(q, _)| q == &dst_q)
+								{
+									entry.1.insert(to.clone());
+								} else {
+									target_queues.push((dst_q, [to.clone()].into_iter().collect()));
 								}
 							}
 						}
@@ -5534,9 +5533,9 @@ async fn settle_in_tx_inner(
 			let queue = &state.runtime.queues[&queue_name].state;
 			for id in decision.cancelled_items {
 				let item = &queue.items[&id];
-				if state.runtime.work.holds_item(&item.entry, &id) {
-					waves.push((id, queue.manifest(&item.wave)));
-				} else if queue.wave_complete(&item.wave) {
+				if state.runtime.work.holds_item(&item.entry, &id)
+					|| queue.wave_complete(&item.wave)
+				{
 					waves.push((id, queue.manifest(&item.wave)));
 				}
 			}
@@ -5644,7 +5643,7 @@ async fn settle_in_tx_inner(
 					&mut state,
 					root_thread_id,
 					&queue_name,
-					&w_item_id,
+					w_item_id,
 					pass.notices,
 				)
 				.await?;

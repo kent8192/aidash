@@ -241,7 +241,7 @@ async fn project(
 		let run = raw.inspect();
 		let summary_exhaustion = (run.control == aidash_domain::RunControl::Paused
 			&& !run.phase().is_terminal())
-		.then(|| run.recovery.as_ref())
+		.then_some(run.recovery.as_ref())
 		.flatten()
 		.filter(|r| {
 			r.context_reason

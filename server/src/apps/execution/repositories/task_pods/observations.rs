@@ -53,7 +53,14 @@ pub(crate) fn woken() -> tokio::sync::futures::Notified<'static> {
 struct Poll {
 	boot: Uuid,
 	next: u64,
+	/// When the snapshot was true: a listed Pod was there then, so its lease
+	/// counts from this time.
 	observed_at: i64,
+	/// Before this time every Runner call that may create a Pod had returned,
+	/// so only a Pod asked for before it can be gone by absence. A slow
+	/// `EnsurePod` holds this back, never `observed_at`: one Pod creation
+	/// longer than a lease would otherwise lapse every lease.
+	settled_at: i64,
 	complete: bool,
 	#[serde(default)]
 	snapshot: Snapshot,
@@ -150,9 +157,14 @@ pub(crate) async fn poll(store: &Store) -> Result<()> {
 		)
 		.await?;
 	let poll: Poll = serde_json::from_value(reply)?;
-	let Some(observed_at) = DateTime::<Utc>::from_timestamp(poll.observed_at, 0) else {
+	let (Some(observed_at), Some(settled_at)) = (
+		DateTime::<Utc>::from_timestamp(poll.observed_at, 0),
+		DateTime::<Utc>::from_timestamp(poll.settled_at, 0),
+	) else {
 		return Err(Error::Invalid("invalid Runner observation time".into()));
 	};
+	// Absence is never proven past what the snapshot saw.
+	let settled_at = settled_at.min(observed_at);
 	let now = Utc::now();
 	// A reply from the future or older than a lease proves nothing about now.
 	if observed_at > now + chrono::Duration::seconds(1) || observed_at + LEASE_DURATION <= now {
@@ -200,7 +212,7 @@ pub(crate) async fn poll(store: &Store) -> Result<()> {
 		}
 	}
 	if poll.complete {
-		reports.extend(absent(store, &poll.snapshot, observed_at).await?);
+		reports.extend(absent(store, &poll.snapshot, settled_at).await?);
 	}
 	let mut outcome = Ok(());
 	for report in &reports {
@@ -225,13 +237,13 @@ pub(crate) async fn poll(store: &Store) -> Result<()> {
 }
 
 /// What a complete snapshot proves by absence: a live Pod generation the
-/// Runner acknowledged before `observed_at` that it no longer lists, a known
+/// Runner acknowledged before `settled_at` that it no longer lists, a known
 /// claim it no longer lists, and a node a Pod row names that is gone or came
 /// back as another machine.
 async fn absent(
 	store: &Store,
 	snapshot: &Snapshot,
-	observed_at: DateTime<Utc>,
+	settled_at: DateTime<Utc>,
 ) -> Result<Vec<Report>> {
 	let mut tx = store.control_pool.begin(&scope()).await?;
 	let pods = TaskPod::objects()
@@ -265,7 +277,7 @@ async fn absent(
 		named.extend(retiring.into_iter().filter_map(|old| old.node));
 		// An unscheduled Pod names no node.
 		named.remove("");
-		let requested = pod.ensured_at.is_some_and(|at| at < observed_at);
+		let requested = pod.ensured_at.is_some_and(|at| at < settled_at);
 		if !(live(pod) && requested && !listed.contains(&(pod.id, pod.generation as u64))) {
 			continue;
 		}
@@ -274,7 +286,7 @@ async fn absent(
 			task_layer_id: pod.layer_id,
 			pod_generation: NonZeroU64::new(pod.generation as u64),
 			task_generation: None,
-			observed_at,
+			observed_at: settled_at,
 			kind: ObservationKind::PodGone {
 				uid: pod.uid.clone().unwrap_or_default(),
 				reason: PodEndReason::Lost,
@@ -293,13 +305,13 @@ async fn absent(
 			task_layer_id: Some(layer.id),
 			pod_generation: None,
 			task_generation: NonZeroU64::new(layer.task_generation as u64),
-			observed_at,
+			observed_at: settled_at,
 			kind: ObservationKind::VolumeGone {
 				claim_uid: Some(claim.clone()),
 			},
 		}));
 	}
-	track_orphan_volumes(snapshot, &layers, observed_at);
+	track_orphan_volumes(snapshot, &pods, &layers, settled_at);
 	let before = NODES.lock().expect("nodes").clone();
 	let nodes: HashMap<&str, &SnapshotNode> = snapshot
 		.nodes
@@ -319,7 +331,7 @@ async fn absent(
 				task_layer_id: None,
 				pod_generation: None,
 				task_generation: None,
-				observed_at,
+				observed_at: settled_at,
 				kind: ObservationKind::NodeGone { node: name },
 			}));
 		}
@@ -337,14 +349,13 @@ struct OrphanVolume {
 	warned: bool,
 }
 
-/// Note the claims without an owning Layer (#1731 R2-Q5): one log line and
-/// the overdue count once a claim stays unowned past
-/// [`ORPHAN_VOLUME_GRACE`]. A claim that a Layer still waits to learn (its
-/// volume exists but no Pod reported it yet) is owned.
-///
-/// The contract has no call that deletes a claim without a Task, so the
-/// server reports overdue claims instead of deleting them.
-fn track_orphan_volumes(snapshot: &Snapshot, layers: &[TaskLayer], observed_at: DateTime<Utc>) {
+/// Select the claims in `snapshot` that belong to neither an active/awaiting
+/// Task Layer nor a live Warm Pod.
+fn unowned_volumes<'a>(
+	snapshot: &'a Snapshot,
+	pods: &[TaskPod],
+	layers: &[TaskLayer],
+) -> impl Iterator<Item = &'a SnapshotVolume> {
 	let claims: HashSet<&str> = layers
 		.iter()
 		.filter_map(|l| l.claim_uid.as_deref())
@@ -354,14 +365,41 @@ fn track_orphan_volumes(snapshot: &Snapshot, layers: &[TaskLayer], observed_at: 
 		.filter(|l| l.claim_uid.is_none())
 		.map(|l| l.id)
 		.collect();
-	let unowned = snapshot.volumes.iter().filter(|volume| {
+	// A Warm Pod's claim carries `pod.id` in `aidash.run/task-layer`
+	// (`runner/task_pods.py`), which `snapshot.volumes` reports as `task_layer_id`.
+	let warm: HashSet<Uuid> = pods
+		.iter()
+		.filter(|p| live(p) && p.layer_id.is_none())
+		.map(|p| p.id)
+		.collect();
+	snapshot.volumes.iter().filter(move |volume| {
 		!(claims.contains(volume.claim_uid.as_str())
 			|| volume
 				.task_layer_id
-				.is_some_and(|layer| awaiting.contains(&layer)))
-	});
+				.is_some_and(|id| awaiting.contains(&id) || warm.contains(&id)))
+	})
+}
+
+/// Note the claims without an owning Layer (#1731 R2-Q5): one log line and
+/// the overdue count once a claim stays unowned past
+/// [`ORPHAN_VOLUME_GRACE`]. A claim that a Layer still waits to learn (its
+/// volume exists but no Pod reported it yet) or that belongs to a live Warm Pod
+/// is owned.
+///
+/// The contract has no call that deletes a claim without a Task, so the
+/// server reports overdue claims instead of deleting them.
+fn track_orphan_volumes(
+	snapshot: &Snapshot,
+	pods: &[TaskPod],
+	layers: &[TaskLayer],
+	observed_at: DateTime<Utc>,
+) {
 	let mut orphans = ORPHAN_VOLUMES.lock().expect("orphan volumes");
-	let (overdue, newly) = note_orphans(&mut orphans, unowned, observed_at);
+	let (overdue, newly) = note_orphans(
+		&mut orphans,
+		unowned_volumes(snapshot, pods, layers),
+		observed_at,
+	);
 	for volume in newly {
 		tracing::warn!(
 			claim_uid = %volume.claim_uid,
@@ -590,7 +628,7 @@ mod tests {
 			})
 		};
 		let poll: Poll = serde_json::from_value(serde_json::json!({
-			"boot": Uuid::new_v4(), "next": 7, "observed_at": 1, "complete": true,
+			"boot": Uuid::new_v4(), "next": 7, "observed_at": 1, "settled_at": 1, "complete": true,
 			"snapshot": {
 				"pods": [
 					{"pod_id": pod, "task_layer_id": layer, "pod_generation": 3,
@@ -663,5 +701,69 @@ mod tests {
 		// A claim that left the list starts over when it comes back.
 		assert_eq!(note_orphans(&mut orphans, std::iter::empty(), later).0, 0);
 		assert_eq!(note_orphans(&mut orphans, [&old].into_iter(), later).0, 0);
+	}
+
+	#[test]
+	fn live_warm_pod_volumes_are_owned_and_stopped_warm_pod_volumes_are_orphans() {
+		let now = DateTime::<Utc>::UNIX_EPOCH;
+		let capacity = PodCapacity::default();
+		let reservation = TaskPodReservation::default();
+		let warm = |id, state: &str, layer_id| {
+			let mut pod = lifecycle::pod_template(
+				id,
+				"acme",
+				Uuid::nil(),
+				None,
+				layer_id,
+				"image",
+				capacity,
+				reservation,
+				now,
+			);
+			pod.state = state.into();
+			pod
+		};
+		let live_warm = Uuid::new_v4();
+		let stopped_warm = Uuid::new_v4();
+		let task_pod = Uuid::new_v4();
+		let task_layer = Uuid::new_v4();
+		let pods = [
+			warm(live_warm, "pooled", None),
+			warm(stopped_warm, "stopped", None),
+			warm(task_pod, "running", Some(task_layer)),
+		];
+		let snapshot = Snapshot {
+			volumes: vec![
+				SnapshotVolume {
+					task_layer_id: Some(live_warm),
+					claim_uid: "warm-live-claim".into(),
+					bytes: Some(1 << 30),
+				},
+				SnapshotVolume {
+					task_layer_id: Some(stopped_warm),
+					claim_uid: "warm-stopped-claim".into(),
+					bytes: Some(1 << 30),
+				},
+				SnapshotVolume {
+					task_layer_id: Some(task_pod),
+					claim_uid: "task-pod-id-claim".into(),
+					bytes: Some(1 << 30),
+				},
+			],
+			..Default::default()
+		};
+		let mut orphans = HashMap::new();
+		assert_eq!(
+			note_orphans(&mut orphans, unowned_volumes(&snapshot, &pods, &[]), now).0,
+			0
+		);
+		let (overdue, newly) = note_orphans(
+			&mut orphans,
+			unowned_volumes(&snapshot, &pods, &[]),
+			now + ORPHAN_VOLUME_GRACE,
+		);
+		let warned: Vec<&str> = newly.iter().map(|v| v.claim_uid.as_str()).collect();
+		assert_eq!(overdue, 2);
+		assert_eq!(warned, ["warm-stopped-claim", "task-pod-id-claim"]);
 	}
 }

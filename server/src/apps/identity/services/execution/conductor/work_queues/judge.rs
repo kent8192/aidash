@@ -1670,11 +1670,9 @@ mod tests {
 		};
 		use std::sync::atomic::{AtomicUsize, Ordering};
 
-		let cases: Vec<(
-			&'static str,
-			Box<dyn Fn() -> AppError + Send + Sync>,
-			Box<dyn Fn(&Error) -> bool + Send + Sync>,
-		)> = vec![
+		type MakeError = Box<dyn Fn() -> AppError + Send + Sync>;
+		type Expect = Box<dyn Fn(&Error) -> bool + Send + Sync>;
+		let cases: Vec<(&'static str, MakeError, Expect)> = vec![
 			(
 				"dependency_wait",
 				Box::new(|| {
@@ -1777,8 +1775,7 @@ mod tests {
 			async { classify_judge_response(Ok(model_text_response("not json"))) }
 		})
 		.await
-		.err()
-		.expect("invalid JSON twice must fail");
+		.expect_err("invalid JSON twice must fail");
 		assert_eq!(attempts.load(Ordering::SeqCst), 2);
 		assert!(matches!(
 			err,
@@ -1800,8 +1797,7 @@ mod tests {
 			}
 		})
 		.await
-		.err()
-		.expect("tool calls twice must fail");
+		.expect_err("tool calls twice must fail");
 		assert_eq!(attempts.load(Ordering::SeqCst), 2);
 		assert!(matches!(
 			err,
@@ -1846,8 +1842,7 @@ mod tests {
 			}
 		})
 		.await
-		.err()
-		.expect("second-attempt provider error must propagate");
+		.expect_err("second-attempt provider error must propagate");
 		assert_eq!(attempts.load(Ordering::SeqCst), 2);
 		assert!(matches!(err, Error::SemanticUnavailable));
 	}
