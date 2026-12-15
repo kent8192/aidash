@@ -125,6 +125,7 @@ impl<'a> Wire<'a> {
 		}
 		let snapshot = Snapshot {
 			key_version: self.probe.scope.key_version,
+			memory_role: None,
 			input_format: Some(input_format),
 			route: self.route.seal().digest,
 			session: self.session.seal().digest,

@@ -1555,6 +1555,68 @@ async fn retried_model_calls_record_late_usage_once_under_the_original_owner(
 	assert_eq!(ledger(&store).await, (100_000, 0));
 }
 
+/// Distinct Memory operations can share a model and Run while requiring
+/// different instructions. A missing diagnostic still breaks the chain.
+#[rstest::rstest]
+#[tokio::test]
+async fn cache_history_compares_each_memory_role_to_its_own_previous_attempt(
+	#[future(awt)]
+	#[from(store)]
+	fixture: StoreFixture,
+) {
+	use aidash_domain::{
+		model_call::{Dispatch, Purpose},
+		provider::cache::{Diagnostic, MemoryRole, Previous, Snapshot},
+	};
+	let (store, _, _) = fixture.parts();
+	let worker = Uuid::new_v4();
+	let run = leased_run(&store, worker).await;
+	let mut attempts = Vec::new();
+	for role in [
+		MemoryRole::Extract,
+		MemoryRole::Rerank,
+		MemoryRole::Extract,
+		MemoryRole::Extract,
+	] {
+		let call = UsageDispatch {
+			model_call: Some(Dispatch::new(Purpose::MemoryRole, &Default::default()).unwrap()),
+			purpose: UsagePurpose::Auxiliary,
+			..dispatch(worker)
+		};
+		store
+			.record_usage_dispatch(&ACME, &run, worker, &call)
+			.await
+			.unwrap();
+		let previous = store
+			.previous_memory_request(&ACME, run.id, call.attempt, role)
+			.await
+			.unwrap();
+		match attempts.len() {
+			0 | 1 => assert!(matches!(previous, Previous::First)),
+			2 => assert!(matches!(previous, Previous::Known(b) if b.attempt == attempts[0])),
+			_ => assert!(matches!(previous, Previous::Gap)),
+		}
+		if attempts.len() < 2 {
+			store
+				.record_cache_diagnostic(
+					&ACME,
+					run.id,
+					call.attempt,
+					&Diagnostic {
+						snapshot: Snapshot {
+							memory_role: Some(role),
+							..Default::default()
+						},
+						evidence: Default::default(),
+					},
+				)
+				.await
+				.unwrap();
+		}
+		attempts.push(call.attempt);
+	}
+}
+
 /// Time advances only inside this fixture schema. Usage remains authoritative
 /// after both retention boundaries. The daily row has no linkable witness.
 #[rstest::rstest]

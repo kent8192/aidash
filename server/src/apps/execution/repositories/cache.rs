@@ -4,7 +4,7 @@ use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::{
 	model_call::Purpose,
 	provider::{
-		cache::{Baseline, DAILY_DAYS, DETAIL_DAYS, Diagnostic, Previous, Totals},
+		cache::{Baseline, DAILY_DAYS, DETAIL_DAYS, Diagnostic, MemoryRole, Previous, Totals},
 		usage::UsagePurpose,
 	},
 };
@@ -13,8 +13,8 @@ use reinhardt::core::exception::Error as FrameworkError;
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::{Json, Model, execution::convert_values};
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, JoinType, LockBehavior, LockType, Order, PostgresQueryBuilder, Query,
-	QueryStatementBuilder, TableRef,
+	Alias, Expr, ExprTrait, IntoIden, JoinType, LockBehavior, LockType, Order,
+	PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr, TableRef,
 };
 use std::collections::BTreeMap;
 use uuid::Uuid;
@@ -55,6 +55,37 @@ impl Store {
 		purpose: UsagePurpose,
 		role: Option<Purpose>,
 	) -> Result<Previous> {
+		self.previous_request(scope, run, attempt, purpose, role, None)
+			.await
+	}
+
+	pub async fn previous_memory_request(
+		&self,
+		scope: &TenancyScope,
+		run: Uuid,
+		attempt: Uuid,
+		memory_role: MemoryRole,
+	) -> Result<Previous> {
+		self.previous_request(
+			scope,
+			run,
+			attempt,
+			UsagePurpose::Auxiliary,
+			Some(Purpose::MemoryRole),
+			Some(memory_role),
+		)
+		.await
+	}
+
+	async fn previous_request(
+		&self,
+		scope: &TenancyScope,
+		run: Uuid,
+		attempt: Uuid,
+		purpose: UsagePurpose,
+		role: Option<Purpose>,
+		memory_role: Option<MemoryRole>,
+	) -> Result<Previous> {
 		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
 		let (tenant, now) = owner(scope, tx.as_mut(), run, attempt).await?;
 		let mut select = Query::select();
@@ -93,6 +124,21 @@ impl Store {
 				)
 				.and_where(Expr::col(("m", "purpose")).eq(Expr::value(role.as_str())));
 		}
+		if let Some(memory_role) = memory_role {
+			// A missing role cannot prove the previous request belonged to
+			// another chain. Keep the row so a lost witness yields a gap.
+			let stored = SimpleExpr::FunctionCall(
+				"jsonb_extract_path_text".into_iden(),
+				vec![
+					Expr::col(("d", "body")).into(),
+					Expr::value("snapshot").into(),
+					Expr::value("memory_role").into(),
+				],
+			);
+			let name = serde_json::to_value(memory_role)?;
+			let name = name.as_str().expect("a Memory role serializes as a string");
+			select.and_where(stored.clone().is_null().or(stored.eq(Expr::value(name))));
+		}
 		let row = native::query(&select.to_string(PostgresQueryBuilder))
 			.fetch_optional(tx.as_mut())
 			.await?;
@@ -108,6 +154,9 @@ impl Store {
 			return Ok(Previous::Gap);
 		}
 		let diagnostic: Diagnostic = serde_json::from_value(body)?;
+		if diagnostic.snapshot.memory_role != memory_role {
+			return Ok(Previous::Gap);
+		}
 		Ok(Previous::Known(Box::new(Baseline {
 			attempt: row.try_get("attempt_id")?,
 			elapsed_ms: (now - created_at).num_milliseconds().unsigned_abs(),

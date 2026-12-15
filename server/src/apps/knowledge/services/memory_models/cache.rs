@@ -8,9 +8,11 @@ use aidash_application::{
 use aidash_domain::{
 	memory::closing::ReplayRequest,
 	model::WireApi,
-	model_call::Purpose,
 	projection::{CacheScope, rollout::Pin},
-	provider::{cache::Previous, progress::InferenceProgress, usage::UsagePurpose},
+	provider::{
+		cache::{MemoryRole, Previous},
+		progress::InferenceProgress,
+	},
 };
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder,
@@ -52,6 +54,7 @@ pub(super) struct Observation<'a> {
 	probe: Option<CacheProbe>,
 	run: Option<Uuid>,
 	attempt: Uuid,
+	role: MemoryRole,
 }
 
 impl<'a> Observation<'a> {
@@ -62,23 +65,19 @@ impl<'a> Observation<'a> {
 		run: Option<Uuid>,
 		attempt: Uuid,
 		cache: Option<CacheScope>,
+		role: MemoryRole,
 	) -> Self {
 		let mut observation = Self {
 			inner,
 			probe: None,
 			run,
 			attempt,
+			role,
 		};
 		if let (Some(run), Some(cache)) = (run, cache) {
 			let previous = tokio::time::timeout(
 				TIMEOUT,
-				store.previous_cache_request(
-					scope,
-					run,
-					attempt,
-					UsagePurpose::Auxiliary,
-					Some(Purpose::MemoryRole),
-				),
+				store.previous_memory_request(scope, run, attempt, role),
 			)
 			.await
 			.ok()
@@ -97,6 +96,7 @@ impl<'a> Observation<'a> {
 		if let (Some(run), Some(mut diagnostic)) =
 			(self.run, self.probe.as_ref().and_then(CacheProbe::take))
 		{
+			diagnostic.snapshot.memory_role = Some(self.role);
 			if let Some(usage) = usage {
 				diagnostic
 					.evidence
