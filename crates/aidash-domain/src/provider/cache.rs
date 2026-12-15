@@ -69,6 +69,9 @@ pub struct Seal {
 #[serde(deny_unknown_fields)]
 pub struct Snapshot {
 	pub key_version: u32,
+	/// Pinned by admission before the adapter constructs the payload.
+	#[serde(default)]
+	pub input_format: Option<super::InputFormat>,
 	pub route: Mac,
 	pub session: Mac,
 	pub instructions: Seal,

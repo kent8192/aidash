@@ -5,7 +5,7 @@ use super::CacheSaltKeys;
 use crate::Result;
 use aidash_application::ports::{InferenceProgressSink, cache::CacheProbe};
 use aidash_domain::provider::{
-	ModelContext, ModelRequest,
+	InputFormat, ModelContext, ModelRequest,
 	cache::{Baseline, Cause, Diagnostic, Evidence, Previous, Seal, Section, Snapshot},
 };
 use hmac::{Hmac, Mac};
@@ -115,7 +115,7 @@ impl<'a> Wire<'a> {
 		self.history.feed(bytes);
 	}
 
-	fn finish(mut self, key: &Key) -> Diagnostic {
+	fn finish(mut self, key: &Key, input_format: InputFormat) -> Diagnostic {
 		self.history(&[]);
 		let mut index = Stream::new(key, b"capability-index");
 		index.feed(self.probe.index.as_bytes());
@@ -125,6 +125,7 @@ impl<'a> Wire<'a> {
 		}
 		let snapshot = Snapshot {
 			key_version: self.probe.scope.key_version,
+			input_format: Some(input_format),
 			route: self.route.seal().digest,
 			session: self.session.seal().digest,
 			instructions: self.instructions.seal(),
@@ -177,14 +178,18 @@ fn compare(
 		return e;
 	}
 	// Compute the contract before checking any model-visible bytes.
-	let route_changed = old.route != current.route;
+	// A model switch or narrower provider preferences do not change the
+	// renderer contract. Only a declared protocol switch changes the framing
+	// from the first item, regardless of what the adapter actually emitted.
+	let protocol_changed = old.input_format.is_some() && old.input_format != current.input_format;
+	let route_changed = protocol_changed || old.route != current.route;
 	let routing_lost = !route_changed && old.session != current.session;
-	let rewrite = if policy.access_removed {
+	let rewrite = if protocol_changed {
+		Some(Cause::RouteChange)
+	} else if policy.access_removed {
 		Some(Cause::Authorization)
 	} else if policy.rebuild || !old.fallback && current.fallback {
 		Some(Cause::CompatibilityFallback)
-	} else if route_changed {
-		Some(Cause::RouteChange)
 	} else if current.generation > old.generation {
 		Some(Cause::HeadRebase)
 	} else if current.compactions > old.compactions {
@@ -239,7 +244,11 @@ fn compare(
 			Cause::UnexpectedHistory
 		}
 	} else {
-		rewrite.unwrap_or(Cause::NewInput)
+		rewrite.unwrap_or(if route_changed {
+			Cause::RouteChange
+		} else {
+			Cause::NewInput
+		})
 	};
 	// A digest proves equality of the full required span, or a mismatch.
 	// It does not locate a byte inside an unequal span. Do not invent a
@@ -252,7 +261,7 @@ fn compare(
 		&& old.history == current.history
 		&& old.tail_digest == current.tail_digest
 		&& old.tail_bytes == current.tail_bytes;
-	if rewrite.is_none() && (old.tail_bytes == 0 || e.identical_input) {
+	if !route_changed && rewrite.is_none() && (old.tail_bytes == 0 || e.identical_input) {
 		e.eligible_tokens = previous.input;
 	}
 	e
@@ -580,7 +589,7 @@ pub(super) fn encode(
 	};
 	let mut wire = Wire::new(probe, &key, provider, session);
 	let encoded = encode_body(body, request, &mut wire)?;
-	let mut diagnostic = wire.finish(&key);
+	let mut diagnostic = wire.finish(&key, request.input_format);
 	if diagnostic.evidence.violation
 		&& let Previous::Known(old) = &probe.previous
 		&& let Some(keys) = keys
@@ -878,6 +887,30 @@ mod tests {
 		assert_eq!(changed.evidence.cause, Cause::RouteChange);
 		assert_eq!(changed.evidence.eligible_tokens, None);
 		assert_eq!(changed.evidence.previous, Some(Uuid::nil()));
+		assert_eq!(
+			changed.evidence.required_bytes,
+			lost.evidence.required_bytes
+		);
+		assert!(changed.evidence.required_bytes.unwrap() > 0);
+		// A different route cannot license an unrelated mutation in the same
+		// Chat renderer. The required span was known before examining the body.
+		body["messages"][0]["content"] = json!("unrelated rewrite");
+		let corrupted = observe(&next(), &request, &body);
+		assert!(corrupted.evidence.violation);
+		assert_eq!(corrupted.evidence.cause, Cause::UnexpectedHead);
+		assert_eq!(
+			corrupted.evidence.required_bytes,
+			lost.evidence.required_bytes
+		);
+		let responses = ModelRequest {
+			input_format: InputFormat::Responses,
+			..request
+		};
+		let different_wire = json!({"model":"fallback","input":[{"role":"developer","content":[{"type":"input_text","text":"contract"}]}]});
+		let declared = observe(&next(), &responses, &different_wire);
+		assert_eq!(declared.evidence.cause, Cause::RouteChange);
+		assert_eq!(declared.evidence.required_bytes, Some(0));
+		assert!(!declared.evidence.violation);
 	}
 
 	#[cfg(debug_assertions)]
