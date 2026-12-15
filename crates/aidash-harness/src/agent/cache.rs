@@ -1,10 +1,10 @@
 //! Optional evidence never shares the settlement transaction or changes admission.
 use super::*;
-use aidash_application::ports::{InferenceProgressSink, cache::CacheProbe};
-use aidash_domain::{model_call::Purpose, projection::CacheScope, provider::cache::Previous};
-use std::time::Duration;
-
-const TIMEOUT: Duration = Duration::from_millis(250);
+use aidash_application::ports::{
+	InferenceProgressSink,
+	cache::{CacheProbe, previous_or_gap, write_diagnostic},
+};
+use aidash_domain::{model_call::Purpose, projection::CacheScope};
 
 /// A route without in-history delivery must offer retrieval tools in
 /// the head after its first offload. Append only the filtered intrinsics.
@@ -47,14 +47,11 @@ pub(super) async fn prepare(
 	role: Option<Purpose>,
 ) -> Option<CacheProbe> {
 	let scope = scope?;
-	let previous = tokio::time::timeout(
-		TIMEOUT,
+	let previous = previous_or_gap(
+		attempt,
 		store.previous_cache_request(run, attempt, purpose, role),
 	)
-	.await
-	.ok()
-	.and_then(Result::ok)
-	.unwrap_or(Previous::Gap);
+	.await;
 	let mut probe = CacheProbe::new(scope, previous);
 	if purpose == UsagePurpose::Main {
 		probe.compactions = run.context.prefix_rewrites();
@@ -79,15 +76,9 @@ pub(super) async fn record(
 			.evidence
 			.with_usage(report.input_tokens, report.cache_read_tokens);
 	}
-	if !matches!(
-		tokio::time::timeout(
-			TIMEOUT,
-			store.record_cache_diagnostic(run, attempt, &diagnostic)
-		)
-		.await,
-		Ok(Ok(()))
-	) {
-		// Do not include database errors, input, or HMACs in logs.
-		tracing::warn!(%attempt, "cache diagnostic unavailable");
-	}
+	write_diagnostic(
+		attempt,
+		store.record_cache_diagnostic(run, attempt, &diagnostic),
+	)
+	.await;
 }

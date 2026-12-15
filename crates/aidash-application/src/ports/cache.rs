@@ -9,6 +9,41 @@ use aidash_domain::{
 	},
 };
 use std::sync::{Mutex, PoisonError};
+use uuid::Uuid;
+
+#[derive(Debug, Eq, PartialEq)]
+enum IoFailure {
+	Store,
+	Timeout,
+}
+
+// Errors can include private request or database data. Only the coarse
+// failure category may leave this boundary. A timed-out commit can still
+// take effect, so only the persisted rows establish measurement coverage.
+async fn bounded<T, E>(operation: impl Future<Output = Result<T, E>>) -> Result<T, IoFailure> {
+	tokio::time::timeout(std::time::Duration::from_millis(250), operation)
+		.await
+		.map_err(|_| IoFailure::Timeout)?
+		.map_err(|_| IoFailure::Store)
+}
+
+/// Never treat an unavailable previous request as the first in its chain.
+pub async fn previous_or_gap<E>(
+	attempt: Uuid,
+	lookup: impl Future<Output = Result<Previous, E>>,
+) -> Previous {
+	bounded(lookup).await.unwrap_or_else(|reason| {
+		tracing::warn!(%attempt, ?reason, "cache diagnostic lookup unavailable");
+		Previous::Gap
+	})
+}
+
+/// Diagnostic storage is independent of Usage settlement.
+pub async fn write_diagnostic<E>(attempt: Uuid, write: impl Future<Output = Result<(), E>>) {
+	if let Err(reason) = bounded(write).await {
+		tracing::warn!(%attempt, ?reason, "cache diagnostic unavailable");
+	}
+}
 
 /// Anchors omitted by this request's replay checks. Only their keyed
 /// digests survive the request, so a continuing denial is not a new rewrite.
@@ -76,5 +111,27 @@ impl InferenceProgressSink for CacheProbe {
 	fn offer(&self, _: InferenceProgress) {}
 	fn cache_probe(&self) -> Option<&CacheProbe> {
 		Some(self)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use std::future::{pending, ready};
+
+	#[tokio::test(start_paused = true)]
+	async fn cache_io_distinguishes_late_storage_from_an_error_without_exposing_it() {
+		struct Private;
+		assert_eq!(bounded(ready(Ok::<_, Private>(7))).await, Ok(7));
+		assert_eq!(
+			bounded(ready(Err::<(), _>(Private))).await,
+			Err(IoFailure::Store)
+		);
+		let start = tokio::time::Instant::now();
+		assert_eq!(
+			bounded(pending::<Result<(), Private>>()).await,
+			Err(IoFailure::Timeout)
+		);
+		assert_eq!(start.elapsed(), std::time::Duration::from_millis(250));
 	}
 }

@@ -3,7 +3,10 @@
 use super::{super::model_calls::Attempt, Chain};
 use crate::{Result, store::Store};
 use aidash_application::{
-	ports::{InferenceProgressSink, cache::CacheProbe},
+	ports::{
+		InferenceProgressSink,
+		cache::{CacheProbe, previous_or_gap, write_diagnostic},
+	},
 	tenancy::TenancyScope,
 };
 use aidash_domain::{
@@ -12,15 +15,12 @@ use aidash_domain::{
 	projection::{CacheScope, rollout::Pin},
 	provider::{
 		ModelRequest,
-		cache::{MemoryRole, Previous},
+		cache::MemoryRole,
 		progress::InferenceProgress,
 		usage::{ReportedUsage, UsagePurpose},
 	},
 };
-use std::time::Duration;
 use uuid::Uuid;
-
-const TIMEOUT: Duration = Duration::from_millis(250);
 
 pub(crate) fn model_call_scope(pin: Option<Pin>, tenant: &str) -> Option<CacheScope> {
 	pin.filter(|p| p.features.model_calls).map(|p| CacheScope {
@@ -69,8 +69,8 @@ impl<'a> Observation<'a> {
 			})
 		});
 		if let Some(cache) = cache {
-			let previous = tokio::time::timeout(
-				TIMEOUT,
+			let previous = previous_or_gap(
+				attempt.id,
 				store.previous_request(
 					scope,
 					chain,
@@ -80,10 +80,7 @@ impl<'a> Observation<'a> {
 					memory_role,
 				),
 			)
-			.await
-			.ok()
-			.and_then(Result::ok)
-			.unwrap_or(Previous::Gap);
+			.await;
 			observation.probe = Some(CacheProbe::new(cache, previous));
 		}
 		observation
@@ -104,16 +101,11 @@ impl<'a> Observation<'a> {
 				.evidence
 				.with_usage(usage.input_tokens, usage.cache_read_tokens);
 		}
-		if !matches!(
-			tokio::time::timeout(
-				TIMEOUT,
-				store.record_attempt_diagnostic(scope, self.chain, self.attempt, &diagnostic),
-			)
-			.await,
-			Ok(Ok(()))
-		) {
-			tracing::warn!(attempt = %self.attempt, "cache diagnostic unavailable");
-		}
+		write_diagnostic(
+			self.attempt,
+			store.record_attempt_diagnostic(scope, self.chain, self.attempt, &diagnostic),
+		)
+		.await;
 	}
 }
 
