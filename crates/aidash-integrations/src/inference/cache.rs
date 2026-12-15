@@ -62,6 +62,18 @@ impl Stream {
 			digest: self.mac.clone().finalize().into_bytes().into(),
 		}
 	}
+
+	/// Fork only the keyed state. A boundary must not alter the complete
+	/// field digest or duplicate provisional bytes in a mismatch trace.
+	fn boundary(&self, name: &str, bytes: &[u8]) -> Seal {
+		let mut prefix = Self {
+			mac: self.mac.clone(),
+			bytes: self.bytes,
+			trace: None,
+		};
+		prefix.field(name, bytes);
+		prefix.seal()
+	}
 }
 
 struct Wire<'a> {
@@ -377,11 +389,18 @@ fn field(out: &mut Vec<u8>, name: &str) -> Result<()> {
 	Ok(())
 }
 
+#[cfg(test)]
+std::thread_local! {
+	static SERIALIZED_ITEMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Serialize a Chat message once. Borrow its model-visible ranges directly
 /// from the HTTP payload, even if a text breakpoint moved past large images.
 /// The API represents marked strings as one text block. A marker itself
 /// is transport metadata and does not belong to the model-visible prefix.
 fn message<'a>(out: &'a mut Vec<u8>, item: &Value, breakpoints: bool) -> Result<[&'a [u8]; 3]> {
+	#[cfg(test)]
+	SERIALIZED_ITEMS.set(SERIALIZED_ITEMS.get() + 1);
 	let start = out.len();
 	let parts = item.get("content").and_then(Value::as_array);
 	let Some(parts) = parts.filter(|_| breakpoints) else {
@@ -613,13 +632,10 @@ fn encode_body(body: &Value, request: &ModelRequest, wire: &mut Wire<'_>) -> Res
 			&& let Some(items) = value.as_array()
 		{
 			let start = out.len();
-			if let Some(stop) = function_boundary(&mut out, items, request, count)? {
-				wire.tools.field("functions", &out[start..stop]);
-				wire.journal_prefix = Some(wire.tools.seal());
-				wire.tools.field("suffix", &out[stop..]);
-			} else {
-				wire.tools.field(name, &out[start..]);
-			}
+			let stop = function_boundary(&mut out, items, request, count)?;
+			wire.journal_prefix =
+				stop.map(|stop| wire.tools.boundary("functions", &out[start..stop]));
+			wire.tools.field(name, &out[start..]);
 		} else {
 			let start = out.len();
 			serde_json::to_writer(&mut out, value)?;
@@ -1028,6 +1044,25 @@ mod tests {
 		assert_eq!(next.evidence.cause, Cause::NewInput);
 		assert_eq!(next.evidence.eligible_tokens, None);
 		assert_eq!(next.evidence.eligible_upper_bound, Some(20_000));
+
+		// A real append splits the stream at the previous boundary. Count
+		// the required HTTP serialization of each item, including the system
+		// message and moving tail. A second pass over history would exceed it.
+		let new_item = json!({"role":"assistant","content":"new result"});
+		let new_bytes = serde_json::to_vec(&new_item).unwrap().len() as u64;
+		body["messages"]
+			.as_array_mut()
+			.unwrap()
+			.insert(size + 1, new_item);
+		SERIALIZED_ITEMS.set(0);
+		let appended = observe(&probe("tenant-a", 1, Some(next.snapshot)), &request, &body);
+		assert_eq!(SERIALIZED_ITEMS.get(), size + 3);
+		assert_eq!(appended.snapshot.history.bytes, visible_bytes + new_bytes);
+		assert_eq!(appended.evidence.cause, Cause::NewInput);
+		assert_eq!(
+			appended.evidence.preserved_bytes,
+			appended.evidence.required_bytes
+		);
 	}
 
 	#[rstest]
@@ -1060,9 +1095,15 @@ mod tests {
 				aidash_domain::provider::responses::encoded_openrouter_input_body(request).unwrap()
 			}
 		};
-		let mut first = probe("tenant-a", 1, None);
+		// A predecessor collected a full tools witness without a Journal
+		// boundary. An observation-only upgrade cannot rewrite that digest.
+		let prior = observe(&probe("tenant-a", 1, None), &request, &body(&request));
+		let mut first = probe("tenant-a", 1, Some(prior.snapshot));
 		first.journal_tools = Some(0);
-		let before = observe(&first, &request, &body(&request)).snapshot;
+		let resumed = observe(&first, &request, &body(&request));
+		assert_eq!(resumed.evidence.cause, Cause::NewInput);
+		assert!(resumed.evidence.identical_input);
+		let before = resumed.snapshot;
 		request
 			.tools
 			.extend([tool("journal_read"), tool("journal_search")]);
