@@ -1047,10 +1047,15 @@ pub(crate) async fn capacity_wait_with_live(
 		// Only a placed Task can be stuck provisioning. A cluster storage
 		// refusal happens before placement and does not take the Space lock.
 		if kind == WaitKind::Budget {
-			crate::apps::execution::repositories::task_pods::lock_space(&mut **tx, tenant, space)
-				.await?;
-			crate::apps::execution::repositories::task_pods::retire_provisioning(tx, space, task)
-				.await?;
+			let mut locked =
+				crate::apps::execution::repositories::task_pods::Locked::borrow(tx, tenant, space)
+					.await?;
+			crate::apps::execution::repositories::task_pods::retire_provisioning(
+				locked.tx(),
+				space,
+				task,
+			)
+			.await?;
 		}
 		// A Work Queue item gets the same deadline as a single Task (#1503
 		// decision 11). Its Task is released to the queue as "capacity": the

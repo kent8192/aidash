@@ -359,7 +359,8 @@ pub(crate) async fn load(tx: &mut Transaction, layer_id: Uuid) -> Result<Option<
 	else {
 		return Ok(None);
 	};
-	lock_space(&mut **tx, &found.tenant, found.scratch_space_id).await?;
+	let mut locked = Locked::borrow(tx, &found.tenant, found.scratch_space_id).await?;
+	let tx = locked.tx();
 	let pod = TaskPod::objects()
 		.filter(TaskPod::field_layer_id().eq(Some(layer_id)))
 		.select_for_update()
@@ -813,7 +814,8 @@ async fn load_warm(tx: &mut Transaction, pod_id: Uuid) -> Result<Option<TaskPod>
 	else {
 		return Ok(None);
 	};
-	lock_space(&mut **tx, &found.tenant, found.scratch_space_id).await?;
+	let mut locked = Locked::borrow(tx, &found.tenant, found.scratch_space_id).await?;
+	let tx = locked.tx();
 	Ok(TaskPod::objects()
 		.filter(TaskPod::field_id().eq(pod_id))
 		.filter(TaskPod::field_layer_id().is_null())

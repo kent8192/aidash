@@ -347,7 +347,8 @@ pub(crate) async fn fresh_bytes(
 	task: Uuid,
 	configured: u64,
 ) -> Result<u64> {
-	lock_space(&mut **tx, tenant, space).await?;
+	let mut locked = Locked::borrow(tx, tenant, space).await?;
+	let tx = locked.tx();
 	let layer = TaskLayer::objects()
 		.filter(TaskLayer::field_task_id().eq(task))
 		.filter(TaskLayer::field_scratch_space_id().eq(space))

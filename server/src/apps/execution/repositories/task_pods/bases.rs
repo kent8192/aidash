@@ -235,16 +235,16 @@ impl SpaceBaseRepository for Store {
 		expected: Option<Digest>,
 		manifest: &SpaceBaseManifest,
 	) -> aidash_application::Result<Digest> {
-		let mut tx = self
+		let tx = self
 			.control_pool
 			.begin(&TenancyScope::tenant(tenant)?)
 			.await?;
-		lock_space(&mut *tx, tenant, space).await?;
+		let mut locked = Locked::space(tx, tenant, space).await?;
 		let prior = SpaceBaseVersion::objects()
 			.filter(SpaceBaseVersion::field_scratch_space_id().eq(space))
 			.filter(SpaceBaseVersion::field_is_current().eq(true))
 			.select_for_update()
-			.all_with_executor(&mut *tx)
+			.all_with_executor(&mut **locked.tx())
 			.await
 			.map_err(DbError::from)
 			.map_err(Error::from)?
@@ -255,8 +255,8 @@ impl SpaceBaseRepository for Store {
 				"Space Base advanced".into(),
 			));
 		}
-		let version = replace(self, &mut tx, tenant, space, prior, manifest).await?;
-		tx.commit().await?;
+		let version = replace(self, locked.tx(), tenant, space, prior, manifest).await?;
+		locked.commit().await?;
 		version
 			.digest
 			.parse()

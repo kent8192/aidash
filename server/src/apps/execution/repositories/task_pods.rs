@@ -202,49 +202,6 @@ fn next_backoff(previous_ms: i64) -> i64 {
 	doubled.clamp(PLACEMENT_BACKOFF_START_MS, PLACEMENT_BACKOFF_MAX_MS)
 }
 
-pub(super) async fn lock_space(
-	tx: &mut dyn TransactionExecutor,
-	tenant: &str,
-	space: Uuid,
-) -> Result<()> {
-	use reinhardt::query::{
-		Expr, PostgresQueryBuilder, Query, QueryStatementBuilder as _, SimpleExpr,
-	};
-	crate::database::native::query(
-		&Query::select()
-			.expr(SimpleExpr::CustomWithExpr(
-				"pg_advisory_xact_lock(hashtextextended(?, 0))".into(),
-				vec![Expr::value(format!("task-pods:{tenant}:{space}")).into()],
-			))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *tx)
-	.await?;
-	Ok(())
-}
-
-async fn lock_thread_space(
-	tx: &mut crate::database::native::Transaction,
-	thread: Uuid,
-) -> Result<(String, Uuid)> {
-	use reinhardt::query::{
-		Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
-	};
-	let location = crate::database::native::query(
-		&Query::select()
-			.columns(["tenant", "scratch_space_id"])
-			.from("threads")
-			.and_where(Expr::col("id").eq(Expr::value(thread)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_one(&mut **tx)
-	.await?;
-	let tenant: String = location.try_get("tenant")?;
-	let space: Uuid = location.try_get("scratch_space_id")?;
-	lock_space(&mut **tx, &tenant, space).await?;
-	Ok((tenant, space))
-}
-
 /// Record that `task`'s Task Layer starts from a snapshot of `source`'s Layer
 /// although `source` is not its parent: a Work Queue item and the Participant
 /// that enqueued it (#1386). Read once, when the Layer is placed.
@@ -397,7 +354,8 @@ pub(crate) async fn try_place(
 	task: Uuid,
 	settings: &ExecutionPodSettings,
 ) -> Result<std::result::Result<TaskPlacement, PlacementWait>> {
-	lock_space(&mut **tx, tenant, space).await?;
+	let mut locked = Locked::borrow(tx, tenant, space).await?;
+	let tx = locked.tx();
 	let now = lifecycle::clock(Utc::now());
 	let pods = TaskPod::objects()
 		.filter(TaskPod::field_scratch_space_id().eq(space))
@@ -1028,6 +986,8 @@ pub(crate) mod events;
 pub(crate) mod fold;
 pub(crate) mod inspection;
 pub(crate) mod lifecycle;
+pub(crate) mod locked;
+pub(crate) use locked::Locked;
 pub(crate) mod observations;
 pub(crate) mod outbox;
 mod preservation;
@@ -1051,7 +1011,8 @@ pub(crate) async fn expand(
 	bytes: u64,
 	limit: u64,
 ) -> Result<()> {
-	lock_space(&mut **tx, tenant, space).await?;
+	let mut locked = Locked::borrow(tx, tenant, space).await?;
+	let tx = locked.tx();
 	let pods = TaskPod::objects()
 		.filter(TaskPod::field_scratch_space_id().eq(space))
 		.all_with_executor(&mut **tx)
@@ -1409,7 +1370,8 @@ pub(crate) async fn purge_space(
 	use aidash_application::ports::capabilities::{
 		execution_pod::ExecutionPodRuntime, runner::RunnerTransport,
 	};
-	lock_space(&mut **tx, tenant, space).await?;
+	let mut locked = Locked::borrow(tx, tenant, space).await?;
+	let tx = locked.tx();
 	let pods = TaskPod::objects()
 		.filter(TaskPod::field_scratch_space_id().eq(space))
 		.select_for_update()

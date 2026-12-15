@@ -477,7 +477,8 @@ pub(crate) async fn complete(
 	}
 	// Completion holds the Task row. Serialize with Stint starts, participant
 	// clears, placement, and other publications before reading any pending result.
-	let (tenant, space) = lock_thread_space(tx, task.thread_id).await?;
+	let (mut locked, tenant, space) = Locked::thread_space_in(tx, task.thread_id).await?;
+	let tx = locked.tx();
 	let waiting = stint::pending(tx, space, task.id).await?;
 	let pod = TaskPod::objects()
 		.filter(TaskPod::field_task_id().eq(Some(task.id)))

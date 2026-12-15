@@ -405,19 +405,19 @@ async fn can_fit_in_space(
 /// and the outbox saves and frees the volume, outside this transaction.
 async fn stow_holder(store: &Store, holder: &HolderCandidate) -> Result<ReleaseStep> {
 	let tier_label = holder.tier.label();
-	let mut tx = store
+	let tx = store
 		.control_pool
 		.begin(&TenancyScope::tenant(&holder.tenant)?)
 		.await?;
-	lock_space(&mut *tx, &holder.tenant, holder.space).await?;
+	let mut locked = Locked::space(tx, &holder.tenant, holder.space).await?;
 	let expected = match holder.tier {
 		CandidateTier::Waiting => IdleHolderTier::Waiting,
 		CandidateTier::Paused => IdleHolderTier::Paused,
 	};
-	if idle_holder_tier(&mut tx, holder.task_id).await? != Some(expected) {
+	if idle_holder_tier(locked.tx(), holder.task_id).await? != Some(expected) {
 		return Ok(ReleaseStep::Skipped);
 	}
-	if live_process(&mut tx, holder.task_id).await? {
+	if live_process(locked.tx(), holder.task_id).await? {
 		metrics::counter!(
 			"aidash_task_layer_offloads_total",
 			"tier" => tier_label,
@@ -426,7 +426,7 @@ async fn stow_holder(store: &Store, holder: &HolderCandidate) -> Result<ReleaseS
 		.increment(1);
 		return Ok(ReleaseStep::LiveBlocked);
 	}
-	let Some(rows) = lifecycle::load(&mut tx, holder.layer_id).await? else {
+	let Some(rows) = lifecycle::load(locked.tx(), holder.layer_id).await? else {
 		return Ok(ReleaseStep::Skipped);
 	};
 	let Some(pod) = rows.pod.as_ref() else {
@@ -442,16 +442,16 @@ async fn stow_holder(store: &Store, holder: &HolderCandidate) -> Result<ReleaseS
 	// WAITING/PAUSED may mean that the first command is queued: a Pod still
 	// starting for it is about to be used.
 	if pod.state == PodState::Provisioning.as_str()
-		&& has_prepared_command(&mut *tx, holder.task_id).await?
+		&& has_prepared_command(&mut **locked.tx(), holder.task_id).await?
 	{
 		return Ok(ReleaseStep::Skipped);
 	}
 	let freed_bytes = pod.storage_bytes.max(0) as u64;
-	let applied = lifecycle::apply_rows(&mut tx, rows, &Event::Wait, Utc::now()).await?;
+	let applied = lifecycle::apply_rows(locked.tx(), rows, &Event::Wait, Utc::now()).await?;
 	if applied.step.slot.layer.state != LayerState::Saving {
 		return Ok(ReleaseStep::Skipped);
 	}
-	tx.commit().await?;
+	locked.commit().await?;
 	outbox::wake();
 	metrics::counter!(
 		"aidash_task_layer_offloads_total",

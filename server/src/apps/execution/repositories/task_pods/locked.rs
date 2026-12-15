@@ -1,0 +1,199 @@
+//! Space-locked database context with Runner-free dependencies (#1735).
+//!
+//! Only [`Locked`] acquires the Scratch Space advisory lock. It holds no
+//! `Store` and no Runner client, so functions that take `&mut Locked<'_>`
+//! cannot reach the Runner while holding the lock.
+use crate::{Error, Result, database::native::Transaction};
+use aidash_application::ports::blob_store::BlobStore;
+use aidash_domain::{nodes::DeploymentId, scratch::execution_pod::PodCapacityPolicy};
+use reinhardt::db::backends::TransactionExecutor;
+use std::sync::Arc;
+use uuid::Uuid;
+
+enum Tx<'s> {
+	Owned(Transaction),
+	Borrowed(&'s mut Transaction),
+}
+
+/// A database transaction that holds the Scratch Space advisory lock together
+/// with only Runner-free dependencies.
+pub(crate) struct Locked<'s> {
+	tx: Tx<'s>,
+	blobs: Option<Arc<dyn BlobStore>>,
+	deployment: Option<DeploymentId>,
+	storage_profile: Option<super::storage::Profile>,
+	capacity_policy: Option<PodCapacityPolicy>,
+}
+
+impl<'s> Locked<'s> {
+	/// Acquire the Scratch Space lock on an owned transaction.
+	pub(crate) async fn space(
+		mut tx: Transaction,
+		tenant: &str,
+		space: Uuid,
+	) -> Result<Locked<'static>> {
+		lock_space(&mut *tx, tenant, space).await?;
+		Ok(Locked {
+			tx: Tx::Owned(tx),
+			blobs: None,
+			deployment: None,
+			storage_profile: None,
+			capacity_policy: None,
+		})
+	}
+
+	/// Acquire the Scratch Space lock on a caller-owned transaction.
+	pub(crate) async fn borrow(tx: &'s mut Transaction, tenant: &str, space: Uuid) -> Result<Self> {
+		lock_space(&mut **tx, tenant, space).await?;
+		Ok(Self {
+			tx: Tx::Borrowed(tx),
+			blobs: None,
+			deployment: None,
+			storage_profile: None,
+			capacity_policy: None,
+		})
+	}
+
+	/// Look up `thread`'s Scratch Space and acquire its lock on an owned transaction.
+	pub(crate) async fn thread_space(
+		mut tx: Transaction,
+		thread: Uuid,
+	) -> Result<(Locked<'static>, String, Uuid)> {
+		let (tenant, space) = lock_thread_space(&mut tx, thread).await?;
+		Ok((
+			Locked {
+				tx: Tx::Owned(tx),
+				blobs: None,
+				deployment: None,
+				storage_profile: None,
+				capacity_policy: None,
+			},
+			tenant,
+			space,
+		))
+	}
+
+	/// Look up `thread`'s Scratch Space and acquire its lock on a caller-owned transaction.
+	pub(crate) async fn thread_space_in(
+		tx: &'s mut Transaction,
+		thread: Uuid,
+	) -> Result<(Self, String, Uuid)> {
+		let (tenant, space) = lock_thread_space(tx, thread).await?;
+		Ok((
+			Self {
+				tx: Tx::Borrowed(tx),
+				blobs: None,
+				deployment: None,
+				storage_profile: None,
+				capacity_policy: None,
+			},
+			tenant,
+			space,
+		))
+	}
+
+	/// Acquire the PV storage pool lock after the Scratch Space lock.
+	pub(crate) async fn storage_pool(tx: &mut dyn TransactionExecutor, pool: &str) -> Result<()> {
+		lock_space(tx, &format!("storage-pool:{pool}"), Uuid::nil()).await
+	}
+
+	pub(crate) fn with_blobs(mut self, blobs: Arc<dyn BlobStore>) -> Self {
+		self.blobs = Some(blobs);
+		self
+	}
+
+	pub(crate) fn with_deployment(mut self, deployment: DeploymentId) -> Self {
+		self.deployment = Some(deployment);
+		self
+	}
+
+	pub(crate) fn with_storage(
+		mut self,
+		profile: Option<super::storage::Profile>,
+		policy: Option<PodCapacityPolicy>,
+	) -> Self {
+		self.storage_profile = profile;
+		self.capacity_policy = policy;
+		self
+	}
+
+	pub(crate) fn tx(&mut self) -> &mut Transaction {
+		match &mut self.tx {
+			Tx::Owned(tx) => tx,
+			Tx::Borrowed(tx) => tx,
+		}
+	}
+
+	pub(crate) fn blobs(&self) -> Result<&dyn BlobStore> {
+		self.blobs
+			.as_deref()
+			.ok_or_else(|| Error::Conflict("blob store unavailable under Space lock".into()))
+	}
+
+	pub(crate) fn blob_arc(&self) -> Result<Arc<dyn BlobStore>> {
+		self.blobs
+			.clone()
+			.ok_or_else(|| Error::Conflict("blob store unavailable under Space lock".into()))
+	}
+
+	pub(crate) fn deployment(&self) -> Option<&DeploymentId> {
+		self.deployment.as_ref()
+	}
+
+	pub(crate) fn storage_profile(&self) -> Option<super::storage::Profile> {
+		self.storage_profile
+	}
+
+	pub(crate) fn capacity_policy(&self) -> Option<&PodCapacityPolicy> {
+		self.capacity_policy.as_ref()
+	}
+
+	/// Commit the owned transaction, releasing the Space lock.
+	pub(crate) async fn commit(self) -> Result<()> {
+		match self.tx {
+			Tx::Owned(tx) => {
+				tx.commit().await?;
+				Ok(())
+			}
+			Tx::Borrowed(_) => Err(Error::Invalid(
+				"cannot commit a caller-owned Locked transaction".into(),
+			)),
+		}
+	}
+}
+
+async fn lock_space(tx: &mut dyn TransactionExecutor, tenant: &str, space: Uuid) -> Result<()> {
+	use reinhardt::query::{
+		Expr, PostgresQueryBuilder, Query, QueryStatementBuilder as _, SimpleExpr,
+	};
+	crate::database::native::query(
+		&Query::select()
+			.expr(SimpleExpr::CustomWithExpr(
+				"pg_advisory_xact_lock(hashtextextended(?, 0))".into(),
+				vec![Expr::value(format!("task-pods:{tenant}:{space}")).into()],
+			))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await?;
+	Ok(())
+}
+
+async fn lock_thread_space(tx: &mut Transaction, thread: Uuid) -> Result<(String, Uuid)> {
+	use reinhardt::query::{
+		Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	};
+	let location = crate::database::native::query(
+		&Query::select()
+			.columns(["tenant", "scratch_space_id"])
+			.from("threads")
+			.and_where(Expr::col("id").eq(Expr::value(thread)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(&mut **tx)
+	.await?;
+	let tenant: String = location.try_get("tenant")?;
+	let space: Uuid = location.try_get("scratch_space_id")?;
+	lock_space(&mut **tx, &tenant, space).await?;
+	Ok((tenant, space))
+}
