@@ -9,12 +9,12 @@
 //
 // The CHECK constraints refuse every combination of columns the reducer never
 // returns. No backfill: rig databases are recreated. The ORM state is in
-// 0301_task_layer_state_machines_state.
+// 0302_task_layer_state_machines_state.
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0300_task_layer_state_machines", "execution")
-		.add_dependency("execution", "0299_task_layer_preservation_blocked")
+	Migration::new("0301_task_layer_state_machines", "execution")
+		.add_dependency("execution", "0300_merge_topology_and_external_agent_tenant")
 		.database_only(true)
 		.atomic(true)
 		.add_operation(Operation::AddColumn {
@@ -417,12 +417,12 @@ pub(super) fn migration() -> Migration {
 		})
 		// Forced RLS requires PostgreSQL DDL.
 		.add_operation(Operation::RunSQL {
-			sql: include_str!("sql/forward/0300_task_layer_state_machines.sql").into(),
-			reverse_sql: Some(include_str!("sql/backward/0300_task_layer_state_machines.sql").into()),
+			sql: include_str!("sql/forward/0301_task_layer_state_machines.sql").into(),
+			reverse_sql: Some(include_str!("sql/backward/0301_task_layer_state_machines.sql").into()),
 		})
 		// The Stint-end trigger is PostgreSQL DDL that Reinhardt Query cannot express.
 		.add_operation(Operation::RunSQL {
-			sql: include_str!("sql/forward/0300_stint_end_trigger.sql").into(),
-			reverse_sql: Some(include_str!("sql/backward/0300_stint_end_trigger.sql").into()),
+			sql: include_str!("sql/forward/0301_stint_end_trigger.sql").into(),
+			reverse_sql: Some(include_str!("sql/backward/0301_stint_end_trigger.sql").into()),
 		})
 }

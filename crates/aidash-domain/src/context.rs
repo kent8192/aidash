@@ -1457,7 +1457,7 @@ mod independent_reading_tests {
 
 		let active = Context {
 			independent_pages: vec![("docs/scan.pdf".into(), 2)],
-			..Context::default()
+			..Default::default()
 		};
 		assert!(active.is_independent_reading());
 		let stored = serde_json::to_value(&active).unwrap();

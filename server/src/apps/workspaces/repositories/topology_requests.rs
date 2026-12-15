@@ -699,6 +699,60 @@ pub(crate) async fn confirmed(
 	Ok(true)
 }
 
+fn adds_authority(
+	old: &aidash_domain::topology::Topology,
+	new: &aidash_domain::topology::Topology,
+) -> bool {
+	use aidash_domain::topology::{Participant, ParticipantKind};
+	// A writer added to a Thread is a new writing right, exactly like another
+	// kind of Participant seat: the requester approves it (ADR 0193).
+	if !aidash_domain::topology::team::widened_writers(old, new).is_empty() {
+		return true;
+	}
+	new.participants.iter().any(|participant| {
+		matches!(
+			participant.kind(),
+			ParticipantKind::Node | ParticipantKind::ExternalAgent | ParticipantKind::Person
+		) && !old
+			.participants
+			.iter()
+			.any(|previous| match (previous, participant) {
+				(
+					Participant::Node {
+						id, node, agent, ..
+					},
+					Participant::Node {
+						id: next,
+						node: target,
+						agent: next_agent,
+						..
+					},
+				) => id == next && node == target && agent == next_agent,
+				(
+					Participant::ExternalAgent {
+						id, external_agent, ..
+					},
+					Participant::ExternalAgent {
+						id: next,
+						external_agent: target,
+						..
+					},
+				) => id == next && external_agent == target,
+				// A seat that names another person asks someone else, which is
+				// the same widening as naming another Node.
+				(
+					Participant::Person { id, person, .. },
+					Participant::Person {
+						id: next,
+						person: target,
+						..
+					},
+				) => id == next && person == target,
+				_ => previous.id() == participant.id() && previous.kind() == participant.kind(),
+			})
+	})
+}
+
 #[cfg(test)]
 mod tests {
 	use super::{
@@ -1474,58 +1528,4 @@ mod tests {
 
 		access.finish(Ok::<_, Error>(())).await.unwrap();
 	}
-}
-
-fn adds_authority(
-	old: &aidash_domain::topology::Topology,
-	new: &aidash_domain::topology::Topology,
-) -> bool {
-	use aidash_domain::topology::{Participant, ParticipantKind};
-	// A writer added to a Thread is a new writing right, exactly like another
-	// kind of Participant seat: the requester approves it (ADR 0193).
-	if !aidash_domain::topology::team::widened_writers(old, new).is_empty() {
-		return true;
-	}
-	new.participants.iter().any(|participant| {
-		matches!(
-			participant.kind(),
-			ParticipantKind::Node | ParticipantKind::ExternalAgent | ParticipantKind::Person
-		) && !old
-			.participants
-			.iter()
-			.any(|previous| match (previous, participant) {
-				(
-					Participant::Node {
-						id, node, agent, ..
-					},
-					Participant::Node {
-						id: next,
-						node: target,
-						agent: next_agent,
-						..
-					},
-				) => id == next && node == target && agent == next_agent,
-				(
-					Participant::ExternalAgent {
-						id, external_agent, ..
-					},
-					Participant::ExternalAgent {
-						id: next,
-						external_agent: target,
-						..
-					},
-				) => id == next && external_agent == target,
-				// A seat that names another person asks someone else, which is
-				// the same widening as naming another Node.
-				(
-					Participant::Person { id, person, .. },
-					Participant::Person {
-						id: next,
-						person: target,
-						..
-					},
-				) => id == next && person == target,
-				_ => previous.id() == participant.id() && previous.kind() == participant.kind(),
-			})
-	})
 }

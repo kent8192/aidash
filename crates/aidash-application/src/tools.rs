@@ -628,8 +628,8 @@ impl Builtin {
 			&ctx.run.agent_id,
 			&ctx.run.agent_version,
 			self.name,
-		) && !(ctx.operations.is_remote_receiver()
-			&& matches!(self.name, "queue_delivery_read" | "queue_delivery_decide"))
+		) && (!ctx.operations.is_remote_receiver()
+			|| !matches!(self.name, "queue_delivery_read" | "queue_delivery_decide"))
 		{
 			return Err(Error::Forbidden);
 		}

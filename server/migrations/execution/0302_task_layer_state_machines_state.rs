@@ -1,12 +1,12 @@
 // reinhardt-migration-source: 1
 // ORM state for the Task Layer state machines (#1731). Physical defaults,
 // constraints, indexes, RLS and the Stint-end trigger are in
-// 0300_task_layer_state_machines.
+// 0301_task_layer_state_machines.
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0301_task_layer_state_machines_state", "execution")
-		.add_dependency("execution", "0300_task_layer_state_machines")
+	Migration::new("0302_task_layer_state_machines_state", "execution")
+		.add_dependency("execution", "0301_task_layer_state_machines")
 		.state_only(true)
 		.atomic(true)
 		.add_operation(Operation::AddColumn {
