@@ -261,6 +261,11 @@ fn script_participants_then(
 		}
 		let text = request["messages"].to_string();
 		let own = participant_id(&text);
+		if run_message_catch_up(request) {
+			return Some(say(
+				"Check each outstanding team result before completing the task.",
+			));
+		}
 		if let Some(queue) = own.and_then(|id| queues.get_mut(id)) {
 			return Some(queue.pop_front().unwrap_or_else(|| idle.clone()));
 		}
@@ -3291,6 +3296,9 @@ async fn the_breaker_releases_the_sixth_review_without_starting_its_task(
 					)],
 				)
 			})
+			// The collector hears about missing results. It must not consume
+			// the next reviewer's failure script.
+			.chain(std::iter::once(("collect", vec![ask_user("Can you supply the missing reviews?")])))
 			.collect(),
 		failures.collect(),
 	);
