@@ -183,14 +183,16 @@ pub(crate) async fn list(
 		let details = task_info(&mut **access.tx, task_id, false).await?;
 		let (may_clear, may_discard, may_save_again) = if let Some((thread, status)) = details {
 			let ended = status.is_terminal();
-			let can_act = access.allowed(thread, "thread.read").await?
+			let unsaved = layer.state == LayerState::Unsaved.as_str();
+			// Ask for the Thread permissions only when an action could follow.
+			let can_act = (ended || unsaved)
+				&& access.allowed(thread, "thread.read").await?
 				&& access.allowed(thread, "message.create").await?;
 			let participant = ended && can_act;
 			let open = super::unsaved::discardable(&layer);
 			let may_clear = participant && layer.state == LayerState::Released.as_str();
 			let may_discard = ended && open && (administrator || participant);
-			let may_save_again =
-				layer.state == LayerState::Unsaved.as_str() && (administrator || can_act);
+			let may_save_again = unsaved && (administrator || can_act);
 			(may_clear, may_discard, may_save_again)
 		} else {
 			(false, false, false)
