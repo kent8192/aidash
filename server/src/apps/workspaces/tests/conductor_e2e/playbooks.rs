@@ -1373,12 +1373,7 @@ async fn a_pinned_conductor_resumes_with_a_migrated_playbook(
 		Start::Conductor(document()),
 	)
 	.await;
-	sqlx::query("UPDATE task_executions SET agent_version = $1 WHERE id = $2")
-		.bind(version)
-		.bind(scenario.run)
-		.execute(scenario.runtime.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	scenario.pin_conductor(version).await;
 	let run = scenario.advance_until(|r| r.recovery.team_wait).await;
 	let result = super::root_tool_result(&run, "topology_search").unwrap();
 	assert_eq!(result["topologies"][0]["id"], "report-team", "{result}");

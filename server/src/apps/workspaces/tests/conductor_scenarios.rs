@@ -574,6 +574,91 @@ impl Scenario {
 		tx.commit().await.unwrap();
 		count
 	}
+	/// A migrated Run keeps the declaration and tool closure of its own release.
+	async fn pin_conductor(&self, version: &str) {
+		use aidash_application::{
+			ports::registry::DefinitionLookup,
+			registry::bindings::{catalog::LookupCatalog, resolve_with_model},
+		};
+		use aidash_domain::registry::Entry;
+		use reinhardt::query::{
+			Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+		};
+
+		struct Lookup<'a>(&'a aidash_server::registry::Registry);
+		#[async_trait::async_trait]
+		impl DefinitionLookup for Lookup<'_> {
+			async fn definition(
+				&mut self,
+				id: &str,
+				version: &str,
+			) -> aidash_application::Result<Entry> {
+				if let Some(entry) =
+					aidash_domain::registry::bindings::memory_defaults::definition(id, version)?
+				{
+					return Ok(entry);
+				}
+				self.0
+					.get(
+						&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+						id,
+						version,
+					)
+					.await
+					.map_err(Into::into)
+			}
+		}
+
+		let store = &self.runtime.store;
+		let mut run = store.run(&TEST_FIXTURE, self.run).await.unwrap();
+		let old = run.context.binding_snapshot.take().unwrap();
+		let mut agent = old.agent;
+		assert_eq!(agent.id, aidash_domain::tool::conductor::ID);
+		agent.version = version.into();
+		let mut lookup = Lookup(&self.runtime.registry);
+		let entry = lookup.definition(&agent.id, version).await.unwrap();
+		let snapshot = resolve_with_model(
+			&mut LookupCatalog {
+				definitions: &mut lookup,
+				node: store.deployment.as_str(),
+			},
+			&aidash_server::bootstrap::registry_validation_for(store),
+			agent,
+			&entry,
+			false,
+			old.task_model.as_ref(),
+		)
+		.await
+		.unwrap();
+		run.context.binding_snapshot = Some(Box::new(snapshot));
+		let update = Query::update()
+			.table(Alias::new("task_executions"))
+			.value_expr(Alias::new("agent_version"), Expr::value(version.to_owned()))
+			.value_expr(Alias::new("context"), Expr::value(json!(run.context)))
+			.and_where(Expr::col("id").eq(Expr::value(self.run)))
+			.to_string(PostgresQueryBuilder);
+		let delegation = Query::update()
+			.table(Alias::new("delegations"))
+			.value_expr(Alias::new("agent_version"), Expr::value(version.to_owned()))
+			.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
+			.to_string(PostgresQueryBuilder);
+		let owner = aidash_domain::agent_subject(&run.home_node, &run.agent_id, version);
+		let claim = Query::update()
+			.table(Alias::new("tasks"))
+			.value_expr(Alias::new("owner"), Expr::value(owner))
+			.and_where(Expr::col("id").eq(Expr::value(run.task_id)))
+			.to_string(PostgresQueryBuilder);
+		let mut tx =
+			aidash_server::database::scope::begin_fixture_deployment(store.pool.fixture_driver())
+				.await
+				.unwrap();
+		for statement in [delegation, claim, update] {
+			let changed = sqlx::query(&statement).execute(&mut *tx).await.unwrap();
+			assert_eq!(changed.rows_affected(), 1);
+		}
+		tx.commit().await.unwrap();
+	}
+
 	async fn followup(&self, text: &str) {
 		let (status, msg) = common::post(
 			&self.app,
@@ -5405,12 +5490,7 @@ async fn a_one_participant_topology_restarts_its_stopped_worker(
 	]);
 	let scenario = Scenario::start(&fixture, false, script, start).await;
 	if let Some(version) = pinned {
-		sqlx::query("UPDATE task_executions SET agent_version = $1 WHERE id = $2")
-			.bind(version)
-			.bind(scenario.run)
-			.execute(scenario.runtime.store.pool.fixture_driver())
-			.await
-			.unwrap();
+		scenario.pin_conductor(version).await;
 	}
 	let first = scenario.advance_until(|r| r.recovery.team_wait).await;
 	let old_task = first.recovery.team_tasks[0];
