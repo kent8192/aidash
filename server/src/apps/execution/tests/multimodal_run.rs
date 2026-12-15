@@ -1396,6 +1396,7 @@ async fn file_pod(
 	let files =
 		std::sync::Mutex::new(std::collections::BTreeMap::<(String, String), Vec<u8>>::new());
 	let instance = Uuid::new_v4();
+	let pods = std::sync::Mutex::new(std::collections::BTreeMap::<String, Value>::new());
 	let staged = std::sync::Mutex::new(std::collections::BTreeMap::<String, usize>::new());
 	let handler = upstream_fixtures::any_handler(move |request: reinhardt::Request| {
 		let path = request.uri.path();
@@ -1430,10 +1431,20 @@ async fn file_pod(
 					"instance":instance,"receipts":[],"next_after":"","pending_evidence":0,
 				}),
 				"/v3/task-pods/leases" => {
-					json!({"observed_at":chrono::Utc::now().timestamp(),"pods":[]})
+					let current: Vec<_> = pods.lock().unwrap().values().cloned().collect();
+					json!({"observed_at":chrono::Utc::now().timestamp(),"pods":current})
 				}
 				"/v3/task-pods/leases/confirm" => json!({"confirmed":true}),
 				_ if path.ends_with("/pods/ensure") => {
+					let body = request.json::<Value>().unwrap();
+					let placement = &body["placement"];
+					let id = placement["pod_id"].as_str().unwrap();
+					pods.lock().unwrap().insert(
+						id.to_owned(),
+						json!({
+							"pod_id":id,"generation":placement["pod_generation"],"ready":true
+						}),
+					);
 					json!({"protocol":"aidash-runner/3","pod":"pod","claim":"claim"})
 				}
 				_ => {
@@ -1471,6 +1482,15 @@ async fn file_pod(
 								&files[&(space, input["path"].as_str().unwrap().to_owned())];
 							assert_eq!(input["offset"], 0);
 							json!({"data":STANDARD.encode(bytes),"size":bytes.len(),"next_offset":bytes.len(),"eof":true})
+						}
+						Some("layer/quiesce") => {
+							pods.lock()
+								.unwrap()
+								.remove(input["placement"]["pod_id"].as_str().unwrap());
+							json!({"quiescent":true})
+						}
+						Some("layer/checkpoint") if input["inspect_only"] == true => {
+							json!({"claim":"original","data":null,"marker":null,"verified":false})
 						}
 						Some("layer/checkpoint") => json!({"local":input["snapshot"] == true}),
 						Some("layer/manifest") => json!({"entries":[],"next":null}),
@@ -1584,6 +1604,13 @@ async fn visible_thread_attachment_is_replayed_at_its_tool_result(
 		.execute(f.store.pool.fixture_driver())
 		.await
 		.unwrap();
+	// Child Tasks take snapshots of the parent's live Layer. Run the
+	// normal lease reconciliation throughout the multi-Agent exchange.
+	let (stop, stopping) = tokio::sync::watch::channel(false);
+	let operations = tokio::spawn(aidash_server::capabilities::operations::run(
+		f.store.clone(),
+		stopping,
+	));
 	let worker = Harness {
 		federation: f.clone(),
 	};
@@ -1860,6 +1887,8 @@ async fn visible_thread_attachment_is_replayed_at_its_tool_result(
 		listed["attachments"][0]["no_assigned_agent_can_read"], false,
 		"{listing}"
 	);
+	stop.send(true).unwrap();
+	operations.await.unwrap().unwrap();
 	drop(server);
 	cleanup(f, &url, &schema).await;
 }
