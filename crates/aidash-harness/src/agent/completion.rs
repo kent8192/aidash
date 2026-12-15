@@ -248,7 +248,18 @@ impl Executor<'_> {
 			run.context.goal_transcript.as_ref().ok_or_else(|| {
 				Error::Invalid("The working model transcript is unavailable".into())
 			})?;
-		let request = judge_request(goal, transcript, answer, &config, evidence)?;
+		let cache = if run.context.cache_features().model_calls {
+			Some(JudgeCache {
+				scope: self.environment.cache_scope(run).await?,
+				run: run.id,
+				explicit: agent.prompt_cache == PromptCache::Explicit
+					&& config.accepts_cache_breakpoints(),
+			})
+		} else {
+			None
+		};
+		let request =
+			build_judge_request(goal, transcript, answer, &config, evidence, cache.as_ref())?;
 		let (judgment, cost_nanocredits) = self
 			.infer_auxiliary(
 				run,
@@ -270,17 +281,94 @@ impl Executor<'_> {
 	}
 }
 
-/// The judge's request. A long Run's transcript may not fit the judge model's window, so the
-/// oldest history messages are left out first, then the Run-stable attachments; the judge
-/// receives as many recent turns as fit, sees the answer, and is told how many
-/// messages were left out. Captured command output is shortened if it still
-/// prevents the request from fitting, while retaining the command and exit code.
+pub(super) struct JudgeCache {
+	pub scope: aidash_domain::projection::CacheScope,
+	pub run: Uuid,
+	pub explicit: bool,
+}
+
+/// Transfer evidence as quoted data. The judge never inherits a system
+/// instruction, tool, assistant role or provider activity from the worker.
+/// Corrections extend the quoted transcript. Fresh facts and the current
+/// proposed answer belong after it, including when commands were shortened.
+fn independent_transcript(
+	goal: &str,
+	mut transcript: ModelContext,
+	answer: &str,
+	deliverable: &Value,
+	commands: &[Value],
+	omitted: usize,
+	omitted_attachments: usize,
+) -> ModelContext {
+	use aidash_domain::projection::native::{
+		Envelope, NativeContext, NativeMessage, Source, Trust,
+	};
+	let quote = |scope: &str, content: Value| Envelope {
+		source: Source::Evidence,
+		provenance: json!({"scope":scope}),
+		revision: None,
+		trust: Trust::Data,
+		content,
+	};
+	let mut attachments = vec![quote("goal", json!({"goal":goal}))];
+	let mut history = Vec::new();
+	if let ModelContext::Native(native) = &mut transcript {
+		if !native.attachments.is_empty() {
+			attachments.push(quote(
+				"transcript_attachments",
+				json!(std::mem::take(&mut native.attachments)),
+			));
+		}
+		for entry in std::mem::take(&mut native.history) {
+			history.push(NativeMessage::Data {
+				envelope: quote("transcript_item", json!(entry)),
+				media: Vec::new(),
+			});
+		}
+	}
+	let mut current = json!({
+		"aidash_deliverable_record":deliverable,
+		"aidash_captured_shell_results":commands,
+		"transcript":{"context":transcript,"answer":answer}
+	});
+	if omitted > 0 || omitted_attachments > 0 {
+		current["omitted_earlier_messages"] = json!(omitted);
+		current["omitted_attachments"] = json!(omitted_attachments);
+	}
+	ModelContext::Native(NativeContext {
+		revision: ProjectionVersion::NativeV5,
+		standalone: false,
+		attachments,
+		history,
+		run_message_summary: None,
+		volatile: current.to_string(),
+		harness: None,
+	})
+}
+
+#[cfg(test)]
 pub(super) fn judge_request(
 	goal: &str,
 	transcript: &ModelContext,
 	answer: &str,
 	config: &ModelConfig,
 	evidence: &Evidence,
+) -> Result<ModelRequest> {
+	build_judge_request(goal, transcript, answer, config, evidence, None)
+}
+
+/// The judge's request. A long Run's transcript may not fit the judge model's window, so the
+/// oldest history messages are left out first, then the Run-stable attachments; the judge
+/// receives as many recent turns as fit, sees the answer, and is told how many
+/// messages were left out. Captured command output is shortened if it still
+/// prevents the request from fitting, while retaining the command and exit code.
+pub(super) fn build_judge_request(
+	goal: &str,
+	transcript: &ModelContext,
+	answer: &str,
+	config: &ModelConfig,
+	evidence: &Evidence,
+	cache: Option<&JudgeCache>,
 ) -> Result<ModelRequest> {
 	let deliverable = evidence.deliverable_block()?;
 	let commands = evidence.command_block();
@@ -295,6 +383,27 @@ pub(super) fn judge_request(
 					+ usize::from(native.run_message_summary.take().is_some());
 				native.attachments.clear();
 			}
+		}
+		if let Some(cache) = cache {
+			return ModelRequest {
+				instructions: GOAL_JUDGE_PROMPT.into(),
+				context: independent_transcript(
+					goal,
+					transcript,
+					answer,
+					&deliverable,
+					commands,
+					omitted,
+					omitted_attachments,
+				),
+				cache_scope: Some(cache.scope.clone()),
+				routing_run: Some(cache.run),
+				cache_breakpoints: cache.explicit,
+				max_output_tokens: output,
+				disable_provider_transforms: true,
+				input_format: InputFormat::for_model(config),
+				..Default::default()
+			};
 		}
 		let mut data = json!({
 			"goal": goal,

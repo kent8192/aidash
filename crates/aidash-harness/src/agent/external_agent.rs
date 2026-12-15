@@ -38,7 +38,13 @@ impl Executor<'_> {
 			.await?;
 		let config = run_model_config(run, entry.config)?;
 		let output_cap = config.provider_max_output_tokens.min(1200) as usize;
+		let cache_scope = if run.context.cache_features().model_calls {
+			Some(self.environment.cache_scope(run).await?)
+		} else {
+			None
+		};
 		let mut request = ModelRequest {
+			cache_scope,
 			instructions: INSTRUCTIONS.into(),
 			response_format: Some(Findings::response_format()),
 			disable_provider_transforms: true,

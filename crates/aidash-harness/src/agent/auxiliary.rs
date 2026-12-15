@@ -78,7 +78,7 @@ impl Executor<'_> {
 					estimate: request.request_estimate(),
 					shadow_estimates: Vec::new(),
 					calibration_sample: false,
-					cache_identity: None,
+					cache_identity: request.cache_identity(),
 				},
 			)
 			.await;

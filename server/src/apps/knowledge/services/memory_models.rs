@@ -1151,6 +1151,10 @@ impl Models {
 		let config: ModelConfig =
 			ModelConfig::from_stored(self.role(reference, "model")?.config.clone())?;
 		let output = config.provider_max_output_tokens as usize;
+		let cache_scope = match self.work_run {
+			Some(run) => cache::pinned_scope(&self.store, &self.bank.tenant, run).await?,
+			None => None,
+		};
 		let mut request = ModelRequest {
 			provider_tools: vec![],
 			instructions: instruction.into(),
@@ -1160,7 +1164,7 @@ impl Models {
 			response_format,
 			media_anchors: Default::default(),
 			content_parts: vec![],
-			cache_scope: None,
+			cache_scope: cache_scope.clone(),
 			cache_breakpoints: false,
 			tool_choice_none: false,
 			in_history_exposure: false,
@@ -1171,6 +1175,9 @@ impl Models {
 			input_format: InputFormat::for_model(&config),
 			estimate: Default::default(),
 		};
+		if cache_scope.is_some() {
+			request.routing_run = self.work_run;
+		}
 		request.fit_output(config.context_window, output)?;
 
 		self.require_origins(self.managed_duty.is_none().then_some(reference))
@@ -1261,13 +1268,15 @@ impl Models {
 			progress,
 			self.work_run,
 			model_call.id,
-			self.store
-				.cache_salt
-				.as_ref()
-				.map(|keys| aidash_domain::projection::CacheScope {
-					tenant: tenant.clone(),
-					key_version: keys.current(),
-				}),
+			cache_scope.or_else(|| {
+				self.store
+					.cache_salt
+					.as_ref()
+					.map(|keys| aidash_domain::projection::CacheScope {
+						tenant: tenant.clone(),
+						key_version: keys.current(),
+					})
+			}),
 		)
 		.await;
 		let response = tokio::time::timeout(
