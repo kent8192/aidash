@@ -249,16 +249,20 @@ def node(binary, environment, log_path):
                     child.wait(timeout=10)
 
 
-def settings_directory(private, cache_salt):
+def fixture_settings(private):
     settings = private / "settings"
     settings.mkdir(mode=0o700)
+    cache_salt = secrets.token_hex(32)
     template = (ROOT / "server/settings/base.example.toml").read_text().replace(
         "allowed_hosts = []", 'allowed_hosts = ["127.0.0.1", "localhost"]')
+    template = template.replace("[core]", '[core]\nsecret_key = "${FIXED_TASK_CORE_SECRET}"\nbase_dir = '
+                                + json.dumps(str(ROOT / "server")), 1)
     template += f'\n[cache_salt]\ncurrent = 1\n\n[[cache_salt.keys]]\nversion = 1\nsecret = "{cache_salt}"\n'
     (settings / "base.toml").write_text(template)
     (settings / "base.toml").chmod(0o600)
     (settings / "local.toml").write_text("")
-    return settings
+    return {"REINHARDT_ENV": "local", "REINHARDT_SETTINGS_DIR": str(settings),
+            "FIXED_TASK_CORE_SECRET": secrets.token_hex(32)}
 
 
 def fixture_ledger_endpoint(fixture_endpoint, override):
@@ -653,8 +657,7 @@ def run_deterministic(args, binary_directory):
             environment = {key: value for key, value in os.environ.items()
                            if not key.startswith(("AIDASH_", "REINHARDT_"))}
             environment.update({
-                "REINHARDT_ENV": "local",
-                "REINHARDT_SETTINGS_DIR": str(settings_directory(private, secrets.token_hex(32))),
+                **fixture_settings(private),
                 # Servers log in as the role row-level security binds; setup below as the owner.
                 "DATABASE_URL": f"postgres://aidash_server@127.0.0.1:"
                                 f"{published_port(postgres, 5432)}/aidash_evaluation?sslmode=verify-full",
@@ -765,7 +768,10 @@ def run_deterministic(args, binary_directory):
         error = (error + "; " if error else "") + f"{type(failure).__name__}: {failure}"
     finally:
         if server is not None:
-            server.shutdown()
+            try:
+                server.shutdown()
+            finally:
+                server.server_close()
     if signal.getsignal(signal.SIGTERM) in (raise_terminated_deterministic, terminate):
         # Nothing owned is left to clean up; let no further SIGTERM interrupt writing the manifest.
         signal.signal(signal.SIGTERM, signal.SIG_IGN)

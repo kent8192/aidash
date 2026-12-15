@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import tomllib
 import unittest
 from unittest import mock
 import uuid
@@ -977,6 +978,25 @@ class OfflineCalibrationTest(unittest.TestCase):
 
 
 class NativeCacheFixtureTest(unittest.TestCase):
+    def test_disposable_settings_pin_migrations_and_isolate_secrets(self):
+        with tempfile.TemporaryDirectory() as directory:
+            captures = []
+            for arm in ("control", "candidate"):
+                private = Path(directory) / arm
+                private.mkdir()
+                env = cli.fixture_settings(private)
+                settings = Path(env["REINHARDT_SETTINGS_DIR"]) / "base.toml"
+                config = tomllib.loads(settings.read_text())
+                self.assertEqual(Path(config["core"]["base_dir"]), cli.ROOT / "server")
+                self.assertEqual(config["core"]["allowed_hosts"], ["127.0.0.1", "localhost"])
+                self.assertEqual(settings.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(env["REINHARDT_ENV"], "local")
+                self.assertEqual(config["core"]["secret_key"], "${FIXED_TASK_CORE_SECRET}")
+                self.assertNotIn(env["FIXED_TASK_CORE_SECRET"], settings.read_text())
+                captures.extend([env["FIXED_TASK_CORE_SECRET"], config["cache_salt"]["keys"][0]["secret"]])
+            self.assertEqual(len(set(captures)), 4)
+            self.assertTrue(all(len(value) >= 50 for value in captures))
+
     def test_fixture_rollout_is_opt_in_and_exactly_versioned(self):
         selected = [{"agent_fields": {"projection_version": "native"}, "model": "standard"}]
         self.assertEqual(cli.fixture_cache_routes(False, "trial", selected), [])
@@ -3136,8 +3156,18 @@ class DeterministicTest(unittest.TestCase):
             return status, json.loads(output.read_text()), commands, binary
 
     def test_a_failed_setup_still_finalizes_the_reserved_manifest(self):
-        status, manifest, _, _ = self.run_failing_setup(
-            subprocess.CalledProcessError(125, ["docker", "run"], "", "no such image"))
+        servers = []
+
+        def listen(*args):
+            server = http.server.ThreadingHTTPServer(*args)
+            self.addCleanup(server.server_close)
+            servers.append(server)
+            return server
+
+        with mock.patch.object(fixture_module, "ThreadingHTTPServer", side_effect=listen):
+            status, manifest, _, _ = self.run_failing_setup(
+                subprocess.CalledProcessError(125, ["docker", "run"], "", "no such image"))
+        self.assertEqual([s.fileno() for s in servers], [-1])
         self.assertEqual(status, 1)
         self.assertIn("CalledProcessError", manifest["error"], "the setup failure is recorded, not an empty file")
         self.assertEqual(manifest["runs"], [])
