@@ -2156,7 +2156,7 @@ async fn explicit_memory_tools_apply_node_and_source_authority_to_another_person
 			&b.app,
 			&b.token,
 			"/api/threads",
-			json!({"title":"Unrelated memory","node":home}),
+			json!({"title":"Unrelated memory","request":"Unrelated memory","target_kind":"node","target":{"id":home,"version":"1"}}),
 		)
 		.await;
 		assert_eq!(status, 200, "{opened}");
@@ -2194,7 +2194,7 @@ async fn explicit_memory_tools_apply_node_and_source_authority_to_another_person
 			&b.app,
 			&bob,
 			"/api/threads",
-			json!({"title":title,"node":node}),
+			json!({"title":title,"request":title,"target_kind":"node","target":{"id":node,"version":"1"}}),
 		)
 		.await;
 		assert_eq!(status, 200, "{opened}");
