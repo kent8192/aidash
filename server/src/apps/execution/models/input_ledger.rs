@@ -574,7 +574,7 @@ impl RunInput {
 		run: Uuid,
 		message: &MessageContract,
 	) -> Result<bool> {
-		let denied = Self::undelivered_exchanges(run)
+		let denied = Self::undelivered_exchanges(Expr::value(run).into())
 			.expr(Expr::val(true))
 			.and_where(Expr::col("id").eq(Expr::value(message.id)))
 			.and_where(Expr::col("thread_id").eq(Expr::value(message.thread_id)))
@@ -587,11 +587,11 @@ impl RunInput {
 
 	/// The single-record and walk readers must recognize the same publications
 	/// and the same kinds of delivery. The caller restricts the message keys.
-	pub(crate) fn undelivered_exchanges(run: Uuid) -> reinhardt::query::SelectStatement {
+	pub(crate) fn undelivered_exchanges(run: SimpleExpr) -> reinhardt::query::SelectStatement {
 		let delivered = Query::select()
 			.expr(Expr::val(1))
 			.from("run_inputs")
-			.and_where(Expr::col(("run_inputs", "run_id")).eq(Expr::value(run)))
+			.and_where(Expr::col(("run_inputs", "run_id")).eq(run.clone()))
 			.and_where(Expr::col(("run_inputs", "message_id")).equals(("messages", "id")))
 			.cond_where(
 				Condition::any()
