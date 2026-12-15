@@ -80,7 +80,7 @@ async fn capture_missing_run_input_warnings<T>(
 	(output, warnings)
 }
 
-async fn assert_runs_completed_without_recheck_pause(s: &Scenario, runs: &[Run]) {
+async fn assert_runs_finished_without_recheck_pause(s: &Scenario, runs: &[Run]) {
 	let (status, list) = common::get(
 		&s.app,
 		&s.token,
@@ -97,9 +97,12 @@ async fn assert_runs_completed_without_recheck_pause(s: &Scenario, runs: &[Run])
 			status, 200,
 			"run {id} was hidden or refused by Read Recheck: {body}"
 		);
-		assert_eq!(
-			body["run"]["phase"], "COMPLETED",
-			"run {id} did not complete: {body}"
+		// A member that returned its work stays in a team wait until the Card closes.
+		let finished = body["run"]["phase"] == "COMPLETED"
+			|| (body["run"]["phase"] == "WAITING" && body["run"]["recovery"]["team_wait"] == true);
+		assert!(
+			finished,
+			"run {id} neither completed nor returned to a team wait: {body}"
 		);
 		assert_ne!(
 			body["run"]["control"], "PAUSED",
@@ -242,7 +245,7 @@ async fn item_participant_reads_delivered_notice_and_item_post_without_missing_i
 	);
 	assert_eq!(finished.phase(), RunPhase::Completed);
 	assert!(!runs.is_empty());
-	assert_runs_completed_without_recheck_pause(&scenario, &runs).await;
+	assert_runs_finished_without_recheck_pause(&scenario, &runs).await;
 
 	let guard = shared.lock().unwrap();
 	let reader_prompts = &guard.seen_prompts[&("reader".into(), Some("page-1".into()))];
@@ -505,7 +508,7 @@ async fn sibling_item_ordinary_update_stays_out_of_first_item_snapshot_and_cause
 
 	let mut all_runs = p1_runs;
 	all_runs.extend(p2_runs);
-	assert_runs_completed_without_recheck_pause(&scenario, &all_runs).await;
+	assert_runs_finished_without_recheck_pause(&scenario, &all_runs).await;
 
 	let guard = shared.lock().unwrap();
 	for role in ["reader", "reviewer"] {

@@ -211,6 +211,11 @@ pub(super) fn install_router(scenario: &Scenario, plan: SharedPlan) {
 		let tools = tool_names(body);
 		let (messages_text, last_user_text) = extract_messages(body);
 		let mut plan = plan.lock().unwrap();
+		// A Run whose unread run messages exceed its page limit first catches up:
+		// the harness offers only thread_read and asks for a cumulative summary.
+		if tools == ["thread_read"] && messages_text.contains("Run-message catch-up") {
+			return Some(say("Caught up on the collected page notices."));
+		}
 		if tools.is_empty() && messages_text.contains("You judge whether a task") {
 			if let Some(item_id) = judge_item_id(&last_user_text) {
 				*plan.item_judge_calls.entry(item_id.clone()).or_default() += 1;
@@ -972,11 +977,21 @@ async fn final_enqueue_two_readers_ask_reviewers_reverse_returns_pass_to_collect
 	// Page 2 has already reached the Collector by the time page 1 resumes.
 	// Its host-authored notice must stay out of shared Thread evidence too.
 	for role in ["reader", "reviewer"] {
-		for prompt in &guard.seen_prompts[&(role.into(), Some("page-1".into()))] {
-			assert!(!prompt.contains(UPDATE), "{role}");
-			assert!(!prompt.contains("Read page 2 total 200."), "{role}");
-			assert!(!prompt.contains("Page 2 reviewed output."), "{role}");
-			assert!(!prompt.contains("Page-2 review approved (200)."), "{role}");
+		for (turn, prompt) in guard.seen_prompts[&(role.into(), Some("page-1".into()))]
+			.iter()
+			.enumerate()
+		{
+			for leaked in [
+				UPDATE,
+				"Read page 2 total 200.",
+				"Page 2 reviewed output.",
+				"Page-2 review approved (200).",
+			] {
+				assert!(
+					!prompt.contains(leaked),
+					"page-1 {role} prompt {turn} shows {leaked:?}: {prompt}"
+				);
+			}
 		}
 	}
 
