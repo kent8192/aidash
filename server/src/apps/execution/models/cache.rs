@@ -1,6 +1,6 @@
 //! Prompt-free attempt evidence and immutable daily sums. Both follow Run deletion.
 use chrono::{DateTime, Utc};
-use reinhardt::db::orm::Json;
+use reinhardt::db::{associations::ForeignKeyField, orm::Json};
 use reinhardt::model;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -27,8 +27,15 @@ pub struct CacheDaily {
 	pub id: Uuid,
 	#[field(field_type = "text")]
 	pub tenant: String,
-	#[field]
-	pub run_id: Uuid,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "cache_daily_task_executions_fkey",
+		db_index = false,
+		on_delete = Cascade,
+		on_update = Restrict
+	)]
+	pub run: ForeignKeyField<crate::apps::execution::models::Run>,
 	#[field]
 	pub created_at: DateTime<Utc>,
 	#[field(field_type = "text")]

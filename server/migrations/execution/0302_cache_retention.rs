@@ -8,7 +8,7 @@ pub(super) fn migration() -> Migration {
 		.atomic(true)
 		.add_operation(Operation::CreateIndex {
 			table: "inference_usage".into(),
-			columns: vec!["tenant".into(),"run_id".into(),"attempt_id".into()],
+			columns: vec!["tenant".into(), "run_id".into(), "attempt_id".into()],
 			unique: true,
 			index_type: Some(IndexType::BTree),
 			where_clause: None,
@@ -19,7 +19,7 @@ pub(super) fn migration() -> Migration {
 		})
 		.add_operation(Operation::CreateIndex {
 			table: "inference_usage".into(),
-			columns: vec!["run_id".into(),"purpose".into(),"created_at".into()],
+			columns: vec!["run_id".into(), "purpose".into(), "created_at".into()],
 			unique: false,
 			index_type: Some(IndexType::BTree),
 			where_clause: None,
@@ -41,7 +41,7 @@ pub(super) fn migration() -> Migration {
 		})
 		.add_operation(Operation::CreateIndex {
 			table: "cache_diagnostics".into(),
-			columns: vec!["tenant".into(),"run_id".into(),"created_at".into()],
+			columns: vec!["tenant".into(), "run_id".into(), "created_at".into()],
 			unique: false,
 			index_type: Some(IndexType::BTree),
 			where_clause: None,
@@ -66,9 +66,9 @@ pub(super) fn migration() -> Migration {
 			table: "cache_diagnostics".into(),
 			constraint: Constraint::ForeignKey {
 				name: "cache_diagnostics_inference_usage_fkey".into(),
-				columns: vec!["tenant".into(),"run_id".into(),"attempt_id".into()],
+				columns: vec!["tenant".into(), "run_id".into(), "attempt_id".into()],
 				referenced_table: "inference_usage".into(),
-				referenced_columns: vec!["tenant".into(),"run_id".into(),"attempt_id".into()],
+				referenced_columns: vec!["tenant".into(), "run_id".into(), "attempt_id".into()],
 				on_delete: ForeignKeyAction::Cascade,
 				on_update: ForeignKeyAction::NoAction,
 				deferrable: None,
@@ -87,7 +87,7 @@ pub(super) fn migration() -> Migration {
 		})
 		.add_operation(Operation::CreateIndex {
 			table: "cache_daily".into(),
-			columns: vec!["tenant".into(),"run_id".into(),"created_at".into()],
+			columns: vec!["tenant".into(), "run_id".into(), "created_at".into()],
 			unique: false,
 			index_type: Some(IndexType::BTree),
 			where_clause: None,
@@ -104,18 +104,6 @@ pub(super) fn migration() -> Migration {
 				referenced_table: "tenants".into(),
 				referenced_columns: vec!["name".into()],
 				on_delete: ForeignKeyAction::NoAction,
-				on_update: ForeignKeyAction::NoAction,
-				deferrable: None,
-			},
-		})
-		.add_operation(Operation::AddConstraintDefinition {
-			table: "cache_daily".into(),
-			constraint: Constraint::ForeignKey {
-				name: "cache_daily_task_executions_fkey".into(),
-				columns: vec!["tenant".into(),"run_id".into()],
-				referenced_table: "task_executions".into(),
-				referenced_columns: vec!["tenant".into(),"id".into()],
-				on_delete: ForeignKeyAction::Cascade,
 				on_update: ForeignKeyAction::NoAction,
 				deferrable: None,
 			},

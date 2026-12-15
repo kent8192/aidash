@@ -233,7 +233,7 @@ impl Store {
 			let item = CacheDaily::build()
 				.id(Uuid::now_v7())
 				.tenant(tenant)
-				.run_id(run)
+				.run(run)
 				.created_at(day)
 				.model_id(model)
 				.model_version(version)
