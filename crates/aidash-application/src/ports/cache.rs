@@ -21,6 +21,8 @@ pub struct CacheProbe {
 	pub access_removed: bool,
 	pub rebuild: bool,
 	pub strict: bool,
+	/// Bytes of the immutable instruction contract, excluding the transport's salt.
+	pub fixed_instruction_bytes: usize,
 	pub index: String,
 	pub skills: Vec<String>,
 	witness: Mutex<Option<Diagnostic>>,
@@ -38,6 +40,7 @@ impl CacheProbe {
 			access_removed: false,
 			rebuild: false,
 			strict: false,
+			fixed_instruction_bytes: 0,
 			index: String::new(),
 			skills: Vec::new(),
 			witness: Mutex::new(None),

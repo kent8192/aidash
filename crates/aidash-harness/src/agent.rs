@@ -2841,6 +2841,7 @@ impl<'a> Executor<'a> {
 					.with_request_capture(capture);
 				progress.cache = cache::prepare(store, run, attempt.0, request.cache_scope.clone(), UsagePurpose::Main, None).await;
 				if let Some(probe) = &mut progress.cache {
+					probe.fixed_instruction_bytes = floor;
 					probe.index = index.clone();
 					probe.skills = instruction_fragments.iter()
 						.filter(|(slot,_)| slot.ends_with("skills"))

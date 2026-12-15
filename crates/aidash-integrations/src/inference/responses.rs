@@ -231,7 +231,7 @@ pub(crate) fn request_body(
 /// `instructions` before `input` anyway, so for them only the message
 /// wrapper changes. A body without an `input` array keeps them top-level
 /// rather than losing them.
-fn lead_with_instructions(body: &mut Value, text: &str) {
+pub(super) fn lead_with_instructions(body: &mut Value, text: &str) {
 	let moved = match body["input"].as_array_mut() {
 		Some(items) => {
 			if !text.is_empty() {
@@ -252,7 +252,7 @@ fn lead_with_instructions(body: &mut Value, text: &str) {
 /// resending it would be rejected; it is left out of every request alike, so
 /// the cached prefix stays stable. Other Responses routes resend items as
 /// received (#942).
-fn drop_unreplayable_reasoning(body: &mut Value) {
+pub(super) fn drop_unreplayable_reasoning(body: &mut Value) {
 	if let Some(items) = body["input"].as_array_mut() {
 		items.retain(|item| {
 			item["type"] != "reasoning"

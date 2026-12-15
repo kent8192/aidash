@@ -2729,12 +2729,29 @@ async fn interrupted_attempt_becomes_unknown_when_the_run_dispatches_again(mut f
 		.store(false, Ordering::SeqCst);
 	// Act
 	advance_sources(&mut fixture).await.unwrap();
+	// The first advance only commits model.completed. The next activation
+	// accepts the pending answer and writes exactly one Model Turn.
+	assert_eq!(fixture.run.phase(), RunPhase::ToolCall);
+	let accepted_epoch = fixture.run.state.tool().unwrap().response_epoch;
+	advance_sources(&mut fixture).await.unwrap();
 	// Assert
 	let usage = fixture.backend.0.usage.lock().unwrap();
 	assert_eq!(usage.len(), 2);
 	assert_ne!(usage[0].0.attempt, usage[1].0.attempt);
 	assert_eq!(usage[0].1, Some(UsageOutcome::Unknown));
 	assert!(matches!(usage[1].1, Some(UsageOutcome::Completed(_))));
+	assert_eq!(usage[0].0.cache_identity, usage[1].0.cache_identity);
+	let answers = fixture
+		.run
+		.context
+		.history
+		.iter()
+		.filter_map(|entry| match &entry.event {
+			ContextEvent::Assistant { epoch, text, .. } => Some((*epoch, text.as_str())),
+			_ => None,
+		})
+		.collect::<Vec<_>>();
+	assert_eq!(answers, [(accepted_epoch, "Completed task")]);
 }
 #[rstest]
 #[case::before_provider(true, false)]

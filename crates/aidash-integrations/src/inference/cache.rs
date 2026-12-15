@@ -17,6 +17,8 @@ type Key = Hmac<Sha256>;
 struct Stream {
 	mac: Key,
 	bytes: u64,
+	// Only populated for a bounded, local divergence investigation.
+	trace: Option<Vec<u8>>,
 }
 
 impl Stream {
@@ -24,10 +26,17 @@ impl Stream {
 		let mut mac = key.clone();
 		mac.update(label);
 		mac.update(&[0]);
-		Self { mac, bytes: 0 }
+		Self {
+			mac,
+			bytes: 0,
+			trace: None,
+		}
 	}
 
 	fn feed(&mut self, bytes: &[u8]) {
+		if let Some(trace) = &mut self.trace {
+			trace.extend_from_slice(&bytes[..bytes.len().min(TRACE_LIMIT - trace.len())]);
+		}
 		self.mac.update(bytes);
 		self.bytes += bytes.len() as u64;
 	}
@@ -60,6 +69,7 @@ struct Wire<'a> {
 	route: Stream,
 	session: Stream,
 	instructions: Stream,
+	prologue: Stream,
 	tools: Stream,
 	initial: Stream,
 	history: Stream,
@@ -79,6 +89,7 @@ impl<'a> Wire<'a> {
 			route,
 			session: session_key,
 			instructions: Stream::new(key, b"instructions"),
+			prologue: Stream::new(key, b"prologue"),
 			tools: Stream::new(key, b"tools"),
 			initial: Stream::new(key, b"initial"),
 			history: Stream::new(key, b"history"),
@@ -117,6 +128,7 @@ impl<'a> Wire<'a> {
 			route: self.route.seal().digest,
 			session: self.session.seal().digest,
 			instructions: self.instructions.seal(),
+			prologue: self.prologue.seal(),
 			tools: self.tools.seal(),
 			capability_index: index.seal().digest,
 			skills: skills.seal().digest,
@@ -185,7 +197,8 @@ fn compare(
 	let head = old.instructions.bytes + old.tools.bytes;
 	let stable = head + old.initial.bytes;
 	let required = match rewrite {
-		Some(Cause::CompatibilityFallback | Cause::RouteChange | Cause::HeadRebase) => 0,
+		Some(Cause::CompatibilityFallback | Cause::HeadRebase) => old.prologue.bytes,
+		Some(Cause::RouteChange) => 0,
 		Some(_) => stable,
 		None => stable + old.history.bytes,
 	};
@@ -210,7 +223,13 @@ fn compare(
 	let head_changed = old.instructions != current.instructions || old.tools != current.tools;
 	let history_changed = old.initial != current.initial || prefix != Some(&old.history);
 	e.violation = required > 0
-		&& (head_changed || old.initial != current.initial || rewrite.is_none() && history_changed);
+		&& match rewrite {
+			Some(Cause::CompatibilityFallback | Cause::HeadRebase) => {
+				old.prologue != current.prologue
+			}
+			Some(_) => head_changed || old.initial != current.initial,
+			None => head_changed || history_changed,
+		};
 	e.cause = if routing_lost {
 		Cause::UnexpectedRouting
 	} else if e.violation {
@@ -381,6 +400,19 @@ fn encode_body(body: &Value, request: &ModelRequest, wire: &mut Wire<'_>) -> Res
 				let len = parts.iter().map(|s| s.len() as u64).sum::<u64>();
 				if i == 0 && matches!(item["role"].as_str(), Some("system" | "developer")) {
 					wire.instructions.fragments(name, parts);
+					// A permitted rebase may replace the capability index and
+					// tool definitions, but the contract before them survives.
+					let content = &item["content"];
+					if let Some(text) = content.as_str().or_else(|| content[0]["text"].as_str())
+						&& let Some(salt) = text.strip_suffix(&request.instructions)
+						&& let Some(fixed) = request
+							.instructions
+							.get(..wire.probe.fixed_instruction_bytes)
+					{
+						let role = item["role"].as_str().expect("instruction role");
+						wire.prologue
+							.fragments(role, [salt.as_bytes(), fixed.as_bytes()]);
+					}
 				} else if i >= stable_end {
 					for part in parts {
 						wire.tail.feed(part);
@@ -428,6 +460,110 @@ fn encode_body(body: &Value, request: &ModelRequest, wire: &mut Wire<'_>) -> Res
 	Ok(out)
 }
 
+// On a mismatch only, try to reproduce the required bytes from the authorized
+// renderer. Only a match to the *previous* persisted MAC can establish a byte
+// offset. Never retain prompt bytes, re-read media or turn a mismatch into a
+// shorter requirement. With no authenticated reconstruction the violation
+// still fails preservation, but its position is unknown.
+const TRACE_LIMIT: usize = 1024 * 1024;
+
+fn verified_position(
+	old: &Snapshot,
+	actual: &Diagnostic,
+	body: &Value,
+	request: &ModelRequest,
+	probe: &CacheProbe,
+	key: &Key,
+	keys: &CacheSaltKeys,
+) -> Option<u64> {
+	use aidash_domain::provider::responses;
+	if !request.content_parts.is_empty() {
+		return None;
+	}
+	let salt = request
+		.cache_scope
+		.as_ref()
+		.map(|scope| keys.line(scope))
+		.transpose()
+		.ok()?
+		.unwrap_or_default();
+	let text = format!("{salt}{}", request.instructions);
+	let expected = if body.get("messages").is_some() {
+		let mut expected = request.input_body();
+		let content = &mut expected["messages"][0]["content"];
+		if content.is_array() {
+			content[0]["text"] = Value::String(text);
+		} else {
+			*content = Value::String(text);
+		}
+		expected
+	} else {
+		let mut expected = if body.get("provider").is_some() {
+			responses::encoded_openrouter_input_body(request).ok()?
+		} else {
+			let mut expected = responses::encoded_input_body(request).ok()?;
+			super::responses::drop_unreplayable_reasoning(&mut expected);
+			expected
+		};
+		super::responses::lead_with_instructions(&mut expected, &text);
+		expected
+	};
+	let current = &actual.snapshot;
+	type Select = for<'a, 'b> fn(&'a mut Wire<'b>) -> &'a mut Stream;
+	let (base, required, history, select): (u64, &Seal, bool, Select) =
+		if actual.evidence.required_bytes == Some(old.prologue.bytes) {
+			(0, &old.prologue, false, |wire| &mut wire.prologue)
+		} else if old.instructions != current.instructions {
+			(0, &old.instructions, false, |wire| &mut wire.instructions)
+		} else if old.tools != current.tools {
+			(old.instructions.bytes, &old.tools, false, |wire| {
+				&mut wire.tools
+			})
+		} else if old.initial != current.initial {
+			(
+				old.instructions.bytes + old.tools.bytes,
+				&old.initial,
+				false,
+				|wire| &mut wire.initial,
+			)
+		} else {
+			(
+				old.instructions.bytes + old.tools.bytes + old.initial.bytes,
+				&old.history,
+				true,
+				|wire| &mut wire.history,
+			)
+		};
+	let capture = |value: &Value, authenticate: bool| {
+		let mut wire = Wire::new(probe, key, "", None);
+		select(&mut wire).trace = Some(Vec::new());
+		encode_body(value, request, &mut wire).ok()?;
+		wire.history(&[]);
+		let matches = if history {
+			wire.prefix.as_ref() == Some(required)
+		} else {
+			select(&mut wire).seal() == *required
+		};
+		if authenticate && !matches {
+			return None;
+		}
+		let stream = select(&mut wire);
+		Some((stream.bytes, stream.trace.take()?))
+	};
+	let (_, before) = capture(&expected, true)?;
+	let (new_len, after) = capture(body, false)?;
+	let common = before
+		.iter()
+		.zip(&after)
+		.take_while(|(a, b)| a == b)
+		.count() as u64;
+	if common < required.bytes && (common < TRACE_LIMIT as u64 || new_len == common) {
+		Some(base + common)
+	} else {
+		None
+	}
+}
+
 pub(super) fn encode(
 	body: &Value,
 	request: &ModelRequest,
@@ -444,7 +580,14 @@ pub(super) fn encode(
 	};
 	let mut wire = Wire::new(probe, &key, provider, session);
 	let encoded = encode_body(body, request, &mut wire)?;
-	let diagnostic = wire.finish(&key);
+	let mut diagnostic = wire.finish(&key);
+	if diagnostic.evidence.violation
+		&& let Previous::Known(old) = &probe.previous
+		&& let Some(keys) = keys
+	{
+		diagnostic.evidence.preserved_bytes =
+			verified_position(&old.snapshot, &diagnostic, body, request, probe, &key, keys);
+	}
 	if diagnostic.evidence.violation || diagnostic.evidence.cause == Cause::UnexpectedRouting {
 		debug_assert!(
 			!probe.strict,
@@ -600,6 +743,13 @@ mod tests {
 		messages.push(json!({"role":"user","content":"clock 0, budget 1"}));
 		let mut body = json!({"messages":messages});
 		let first = observe(&probe("tenant-a", 1, None), &request, &body);
+		// Every original visible item contributes once, including when
+		// the new item crosses the prior seal boundary.
+		let visible_bytes: u64 = body["messages"].as_array().unwrap()[1..=size]
+			.iter()
+			.map(|m| serde_json::to_vec(m).unwrap().len() as u64)
+			.sum();
+		assert_eq!(first.snapshot.history.bytes, visible_bytes);
 		body["messages"][size + 1]["content"] = json!("clock 9, budget 0");
 		let next = observe(
 			&probe("tenant-a", 1, Some(first.snapshot.clone())),
@@ -647,5 +797,102 @@ mod tests {
 			visible,
 			serde_json::to_vec(&json!({"role":"user","content":expected})).unwrap()
 		);
+	}
+
+	#[rstest]
+	#[case::compatible_adapter(true, Cause::CompatibilityFallback)]
+	#[case::exposure_rebase(false, Cause::HeadRebase)]
+	fn legitimate_rebuild_still_protects_the_fixed_instructions(
+		#[case] fallback: bool,
+		#[case] cause: Cause,
+	) {
+		let mut request = ModelRequest {
+			instructions: "contract and agent\nTools: a".into(),
+			..Default::default()
+		};
+		let fixed = "contract and agent".len();
+		let mut initial = probe("tenant-a", 1, None);
+		initial.fixed_instruction_bytes = fixed;
+		let first = observe(&initial, &request, &request.input_body());
+		let mut next = probe("tenant-a", 1, Some(first.snapshot));
+		next.fixed_instruction_bytes = fixed;
+		next.fallback = fallback;
+		next.generation = 1;
+		request.instructions = "contract and agent\nTools: b".into();
+		let rebuilt = observe(&next, &request, &request.input_body());
+		assert_eq!(rebuilt.evidence.cause, cause);
+		assert_eq!(rebuilt.evidence.required_bytes, Some(fixed as u64));
+		assert_eq!(
+			rebuilt.evidence.preserved_bytes,
+			rebuilt.evidence.required_bytes
+		);
+		request.instructions = "contract and other\nTools: b".into();
+		let changed = observe(&next, &request, &request.input_body());
+		assert!(changed.evidence.violation);
+		assert_eq!(changed.evidence.cause, Cause::UnexpectedHead);
+	}
+
+	#[rstest]
+	fn exact_first_divergence_uses_only_an_authenticated_reconstruction() {
+		let request = ModelRequest {
+			instructions: "contract".into(),
+			..Default::default()
+		};
+		let mut actual = request.input_body();
+		let first = observe(&probe("tenant-a", 1, None), &request, &actual);
+		let next = probe("tenant-a", 1, Some(first.snapshot));
+		let expected = serde_json::to_vec(&actual["messages"][0]).unwrap();
+		let offset = expected.windows(8).position(|w| w == b"contract").unwrap() + 4;
+		actual["messages"][0]["content"] = json!("contXact");
+		let changed = observe(&next, &request, &actual);
+		assert!(changed.evidence.violation);
+		assert_eq!(changed.evidence.preserved_bytes, Some(offset as u64));
+		let changed_request = ModelRequest {
+			instructions: "contXact".into(),
+			..request
+		};
+		let unknown = observe(&next, &changed_request, &actual);
+		assert!(unknown.evidence.violation);
+		assert_eq!(unknown.evidence.preserved_bytes, None);
+	}
+
+	#[rstest]
+	fn an_explicit_route_change_is_distinct_from_losing_the_sticky_session() {
+		let request = ModelRequest {
+			instructions: "contract".into(),
+			..Default::default()
+		};
+		let mut body = request.input_body();
+		body["model"] = json!("pinned-route");
+		body["session_id"] = json!("sticky-one");
+		let first = observe(&probe("tenant-a", 1, None), &request, &body);
+		let next = || probe("tenant-a", 1, Some(first.snapshot.clone()));
+		body["session_id"] = json!("sticky-two");
+		let lost = observe(&next(), &request, &body);
+		assert_eq!(lost.evidence.cause, Cause::UnexpectedRouting);
+		assert_eq!(lost.evidence.divergence, Some(Section::Route));
+		assert!(!lost.evidence.identical_input);
+		assert_eq!(lost.evidence.preserved_bytes, lost.evidence.required_bytes);
+		body["model"] = json!("permitted-fallback");
+		let changed = observe(&next(), &request, &body);
+		assert_eq!(changed.evidence.cause, Cause::RouteChange);
+		assert_eq!(changed.evidence.eligible_tokens, None);
+		assert_eq!(changed.evidence.previous, Some(Uuid::nil()));
+	}
+
+	#[cfg(debug_assertions)]
+	#[rstest]
+	#[should_panic(expected = "pinned Native prefix contract violated")]
+	fn a_pinned_unexpected_prefix_change_stops_a_development_dispatch() {
+		let request = ModelRequest {
+			instructions: "contract".into(),
+			..Default::default()
+		};
+		let mut body = request.input_body();
+		let first = observe(&probe("tenant-a", 1, None), &request, &body);
+		let mut next = probe("tenant-a", 1, Some(first.snapshot));
+		next.strict = true;
+		body["messages"][0]["content"] = json!("rewritten");
+		observe(&next, &request, &body);
 	}
 }

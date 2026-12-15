@@ -72,6 +72,9 @@ pub struct Snapshot {
 	pub route: Mac,
 	pub session: Mac,
 	pub instructions: Seal,
+	/// The stable beginning of the instruction text through the Agent and Duty.
+	#[serde(default)]
+	pub prologue: Seal,
 	pub tools: Seal,
 	pub capability_index: Mac,
 	pub skills: Mac,
