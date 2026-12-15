@@ -536,10 +536,21 @@ async fn stale_placement(
 	}
 }
 
+/// Whether a submit could follow an earlier send of the same operation id.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dispatch {
+	/// The `prepared` → `submitted` save just won: nothing was sent before.
+	First,
+	/// `dispatch_pending` was already saved, so an earlier send may have
+	/// reached the Runner and lost its reply.
+	Resend,
+}
+
 async fn submit(
 	repository: &dyn PodOperationRepository,
 	operation: &PodOperation,
 	context: &PodContext,
+	dispatch: Dispatch,
 ) -> Result<()> {
 	let request = command_request(operation, context)?;
 	// A withdrawal or cancel may have moved the row since it was read; such a
@@ -583,10 +594,14 @@ async fn submit(
 				.await?;
 			Ok(())
 		}
+		// The Runner refuses a stale generation before it journals the command,
+		// so only a first send is known unsent and may move to a new placement.
+		// A resend may follow a send that ran and lost its reply; it polls the
+		// receipt below and ends uncertain if the generation moved.
 		Err(ExecutionPodError::Remote {
 			code: ExecutionPodErrorCode::StaleGeneration,
 			..
-		}) => stale_placement(repository, &current).await,
+		}) if dispatch == Dispatch::First => stale_placement(repository, &current).await,
 		Err(ExecutionPodError::Remote { code, message, .. })
 			if !matches!(code.recovery_owner(), RecoveryOwner::Agent(_))
 				&& code != ExecutionPodErrorCode::SessionReset =>
@@ -939,7 +954,7 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 				result: pending,
 				..operation
 			};
-			submit(repository, &submitted, &context).await
+			submit(repository, &submitted, &context, Dispatch::First).await
 		}
 		"submitted"
 			if dispatch_pending
@@ -978,7 +993,7 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 					other => Err(tool_error(other)),
 				};
 			}
-			submit(repository, &operation, &context).await
+			submit(repository, &operation, &context, Dispatch::Resend).await
 		}
 		"cancelling" | "submitted" | "running" => {
 			// Admission turned off stops active work too (the rollback contract).
