@@ -457,7 +457,8 @@ async fn post_message(
 		{
 			use aidash_domain::provenance::{Audience, Content, ContentKind, Publication};
 			use reinhardt::query::{
-				Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+				Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query,
+				QueryStatementBuilder as _,
 			};
 			let tx = lease.access_mut().tx.as_mut();
 			let thread_audience = crate::store::Store::resolve_thread_audience(tx, thread).await?;

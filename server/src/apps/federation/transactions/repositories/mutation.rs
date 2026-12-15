@@ -79,9 +79,8 @@ impl MutationScope for Scope<'_> {
 		let content_kind = if delegated {
 			ContentKind::Task
 		} else {
-			ContentKind::parse(kind).ok_or_else(|| {
-				crate::Error::Invalid(format!("unknown output kind: {kind}"))
-			})?
+			ContentKind::parse(kind)
+				.ok_or_else(|| crate::Error::Invalid(format!("unknown output kind: {kind}")))?
 		};
 		let subnode_handoff =
 			content_kind == ContentKind::Task && matches!(audience, Audience::Subnode(_));

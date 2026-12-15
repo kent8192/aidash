@@ -285,11 +285,10 @@ async fn host_return(
 	// Each routable piece still reaches its receiver even if another piece
 	// has no route. Any piece left behind fails the whole team.
 	let delivered = !team.runtime.work.unfinished(holder);
-	let producer =
-		crate::apps::identity::models::AuthorizationExecution::source_run_for_task(
-			&mut **tx, task.id,
-		)
-		.await?;
+	let producer = crate::apps::identity::models::AuthorizationExecution::source_run_for_task(
+		&mut **tx, task.id,
+	)
+	.await?;
 	for (index, notice) in notices.into_iter().enumerate() {
 		teams::deliver_queue_notice(
 			store,

@@ -931,8 +931,7 @@ async fn deliver_member_notice_with_attachments(
 		for exchange in &exchanges {
 			files::deliver(store, tx, member.run_id, exchange, state.cause()).await?;
 		}
-		teams::deliver_queue_notice(store, tx, state, notice, key.clone(), member.producer)
-			.await?;
+		teams::deliver_queue_notice(store, tx, state, notice, key.clone(), member.producer).await?;
 		Ok::<_, Error>(())
 	}
 	.await;

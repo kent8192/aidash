@@ -4047,18 +4047,19 @@ async fn participate_in_item_inner(
 			for (index, stop) in pass_res.ceilings_reached.iter().enumerate() {
 				// Publish only the route and limit on the Card link. The held
 				// output stays private until the Goal and Fold settle.
-				let (thread, audience) = if let Some(&card_thread) = state.runtime.links.get(&stop.thread) {
-					(card_thread, Audience::Thread(card_thread))
-				} else if let Some(&item_thread) = item_links.get(&stop.thread) {
-					(
-						item_thread,
-						item_task_id
-							.map(Audience::Item)
-							.unwrap_or(Audience::Thread(item_thread)),
-					)
-				} else {
-					return Err(Error::Forbidden);
-				};
+				let (thread, audience) =
+					if let Some(&card_thread) = state.runtime.links.get(&stop.thread) {
+						(card_thread, Audience::Thread(card_thread))
+					} else if let Some(&item_thread) = item_links.get(&stop.thread) {
+						(
+							item_thread,
+							item_task_id
+								.map(Audience::Item)
+								.unwrap_or(Audience::Thread(item_thread)),
+						)
+					} else {
+						return Err(Error::Forbidden);
+					};
 				let notice = stop.message();
 				let key = format!("queue-ceiling:{root}:{queue_name}:{item_id}:{index}");
 				Message::publish_message(
@@ -5654,7 +5655,8 @@ async fn settle_in_tx_inner(
 				let pass_producer = item_producer_run(&state, &queue_name, w_item_id);
 				for link in pass.destinations.keys() {
 					let thread = *state.runtime.links.get(link).ok_or(Error::Forbidden)?;
-					let pass_key = format!("queue-pass:{root_thread_id}:{queue_name}:{w_item_id}:{thread}");
+					let pass_key =
+						format!("queue-pass:{root_thread_id}:{queue_name}:{w_item_id}:{thread}");
 					Message::publish_message(
 						&mut **tx,
 						NewMessage {
@@ -6095,7 +6097,8 @@ async fn settle_in_tx_inner(
 			let pass_producer = item_producer_run(&state, &queue_name, &item_id);
 			for link in pass.destinations.keys() {
 				let thread = *state.runtime.links.get(link).ok_or(Error::Forbidden)?;
-				let pass_key = format!("queue-pass:{root_thread_id}:{queue_name}:{item_id}:{thread}");
+				let pass_key =
+					format!("queue-pass:{root_thread_id}:{queue_name}:{item_id}:{thread}");
 				Message::publish_message(
 					&mut **tx,
 					NewMessage {
@@ -6324,7 +6327,12 @@ pub(super) async fn notice_thread(
 
 /// Producer Run for a Work Queue Item Delivery (ADR 0212 / ADR 0218).
 pub(super) fn item_producer_run(state: &Saved, queue_name: &str, item_id: &str) -> Option<Uuid> {
-	let exec = state.runtime.queues.get(queue_name)?.executions.get(item_id)?;
+	let exec = state
+		.runtime
+		.queues
+		.get(queue_name)?
+		.executions
+		.get(item_id)?;
 	if let Some(last) = exec.last_exit_participant.as_deref() {
 		if let Some(src) = exec.output_sources.get(last) {
 			return Some(src.run);

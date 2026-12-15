@@ -3528,7 +3528,10 @@ impl Store {
 					.column((Alias::new("t"), Alias::new("work_queue_item_task_id")))
 					.from_as(Alias::new("task_executions"), Alias::new("r"))
 					.inner_join(
-						reinhardt::query::TableRef::table_alias(Alias::new("tasks"), Alias::new("t")),
+						reinhardt::query::TableRef::table_alias(
+							Alias::new("tasks"),
+							Alias::new("t"),
+						),
 						reinhardt::query::Condition::all()
 							.add(Expr::col(("t", "id")).equals(("r", "task_id")))
 							.add(Expr::col(("t", "tenant")).equals(("r", "tenant"))),
