@@ -1997,14 +1997,12 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 			.any(|entry| entry["message"]["id"] == after),
 		"{page}"
 	);
+	let offline_history = history(&alice.token).send().await.unwrap();
+	assert_eq!(offline_history.status().as_u16(), 503);
+	assert_eq!(offline_history.headers()["retry-after"], "1");
 	assert_eq!(
-		history(&alice.token)
-			.send()
-			.await
-			.unwrap()
-			.status()
-			.as_u16(),
-		503
+		offline_history.json::<serde_json::Value>().await.unwrap(),
+		serde_json::json!({"error": "service temporarily unavailable; retry"})
 	);
 	assert_eq!(
 		post("blocked during outage")
