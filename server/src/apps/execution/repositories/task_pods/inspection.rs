@@ -432,7 +432,7 @@ pub(crate) struct SystemChangesPlan(SystemSource);
 enum SystemSource {
 	Ready(Vec<SystemChange>),
 	Copy(Box<super::snapshot::Snapshot>),
-	Volume(TaskPlacement),
+	Volume(Box<TaskPlacement>),
 }
 
 pub(crate) async fn prepare_system_changes(
@@ -506,7 +506,7 @@ pub(crate) async fn prepare_system_changes(
 		}
 		result => result?,
 	};
-	Ok(SystemChangesPlan(SystemSource::Volume(binding)))
+	Ok(SystemChangesPlan(SystemSource::Volume(Box::new(binding))))
 }
 
 pub(crate) async fn finish_system_changes(
@@ -519,7 +519,7 @@ pub(crate) async fn finish_system_changes(
 		SystemSource::Volume(binding) => {
 			let snapshot = super::snapshot::Snapshot::from_volume(
 				crate::bootstrap::operation_runner(store)?,
-				binding,
+				*binding,
 			);
 			system_changes_of(&snapshot).await
 		}
