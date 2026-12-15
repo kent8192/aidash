@@ -3607,12 +3607,12 @@ async fn participate_inner(
 			team_settled = true;
 		}
 	}
-	// A Topology Request leaves the current piece with its holder. It counts
-	// as held work even while the Participant waits for the Conductor's decision.
+	// Ask and Topology Request leave the current piece with its holder.
+	// The holder must wait for the answer even though the piece is still held.
 	let mut result = if team_settled {
 		json!({"sent":true,"team_settled":true,"dispatch":dispatch})
-	} else if op == "topology_request"
-		|| (!continue_work && !more_requests && matches!(op, "ask" | "pass" | "work_return"))
+	} else if matches!(op, "ask" | "topology_request")
+		|| (!continue_work && !more_requests && matches!(op, "pass" | "work_return"))
 	{
 		json!({"team_wait":true,"wait_seconds":3600,"dispatch":dispatch})
 	} else {
