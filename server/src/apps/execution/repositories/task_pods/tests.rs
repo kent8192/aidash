@@ -234,7 +234,7 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 	{
 		let mut tx = store.control_pool.begin(&scope).await.unwrap();
 		task.status = aidash_domain::TaskStatus::Cancelled;
-		stint::park_pending(&mut tx, &task).await.unwrap();
+		stint::park_pending(&mut *tx, &task).await.unwrap();
 		let stale = Renewal {
 			pod_id: resumed.fence.pod_id,
 			generation: 2,
@@ -1017,7 +1017,7 @@ async fn hand_over_clears_completed_participant_result_before_reopening(
 		1
 	);
 	if parked {
-		stint::park_pending(&mut tx, &item).await.unwrap();
+		stint::park_pending(&mut *tx, &item).await.unwrap();
 		assert!(
 			stint::pending(&mut tx, space, item.id)
 				.await

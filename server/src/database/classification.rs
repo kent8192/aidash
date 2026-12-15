@@ -508,7 +508,6 @@ pub const TABLES: &[Table] = &[
 	table("workspaces", "messages", TenantOwned),
 	table("workspaces", "message_file_versions", TenantOwned),
 	table("workspaces", "task_dependencies", TenantOwned),
-	table("workspaces", "task_plan_node_stops", TenantOwned),
 	table("workspaces", "task_plan_revisions", TenantOwned),
 	table("workspaces", "tasks", TenantOwned),
 	table("workspaces", "threads", TenantOwned),

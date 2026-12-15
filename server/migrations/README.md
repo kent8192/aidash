@@ -1417,3 +1417,5 @@ wrapper delegates every operation it does not own to the validator it
 replaced, so either order of application gives the same contract. The merge
 keeps both histories' names, so a database that already applied either side
 records nothing twice.
+
+`workspaces/0144_drop_task_plan_node_stops` drops the `task_plan_node_stops` table (and its forced RLS policy in SQL forward/backward scripts), because remote Node stop tracking and 30-second reconciliation moved into the Subnode Journal (`EndKind::Node` in `ends_unconfirmed`, reconciled by `conductor/journal/reconcile.rs`) (#1732).

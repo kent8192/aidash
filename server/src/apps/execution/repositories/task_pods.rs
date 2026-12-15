@@ -304,7 +304,7 @@ async fn renew_while_busy(
 }
 
 async fn lock_thread_space(
-	tx: &mut crate::database::native::Transaction,
+	tx: &mut dyn TransactionExecutor,
 	thread: Uuid,
 ) -> Result<(String, Uuid)> {
 	use reinhardt::query::{
@@ -317,11 +317,11 @@ async fn lock_thread_space(
 			.and_where(Expr::col("id").eq(Expr::value(thread)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_one(&mut **tx)
+	.fetch_one(&mut *tx)
 	.await?;
 	let tenant: String = location.try_get("tenant")?;
 	let space: Uuid = location.try_get("scratch_space_id")?;
-	lock_space(&mut **tx, &tenant, space).await?;
+	lock_space(tx, &tenant, space).await?;
 	Ok((tenant, space))
 }
 
@@ -835,7 +835,7 @@ pub(crate) async fn try_place(
 /// Space lock. The old generation stays charged until the Runner confirms
 /// retirement or its lost budget window expires.
 pub(super) async fn retire_provisioning(
-	tx: &mut crate::database::native::Transaction,
+	tx: &mut dyn TransactionExecutor,
 	space: Uuid,
 	task: Uuid,
 ) -> Result<()> {
@@ -844,12 +844,12 @@ pub(super) async fn retire_provisioning(
 		.filter(TaskPod::field_task_id().eq(Some(task)))
 		.filter(TaskPod::field_state().eq("provisioning".to_owned()))
 		.select_for_update()
-		.all_with_executor(&mut **tx)
+		.all_with_executor(&mut *tx)
 		.await
 		.map_err(DbError::from)?
 		.pop()
 	{
-		end_incarnation(&mut **tx, &mut pod, "lost").await?;
+		end_incarnation(tx, &mut pod, "lost").await?;
 	}
 	Ok(())
 }
