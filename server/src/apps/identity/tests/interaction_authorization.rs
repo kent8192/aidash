@@ -203,9 +203,46 @@ async fn human_interactions_enforce_tenant_actions_read_visibility_and_actor_att
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (mut policy, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
-	let created = start_research_handoff(
+	// The Conductor's pinned tools leave too little room in the default
+	// fixture model for all 16 concurrent messages plus the replay check.
+	let model = aidash_domain::registry::EntityRef {
+		id: "conversation-model".into(),
+		version: "1.0.0".into(),
+	};
+	let (status, registered) = post(
+		&app,
+		&token,
+		"/api/registry",
+		json!({
+			"id":model.id,"version":model.version,"kind":"model",
+			"name":{"en":"Conversation"},"description":{"en":"Concurrent message fixture"},
+			"config":{"provider":"openai_compatible","model_id":"fixture",
+				"endpoint":"http://127.0.0.1:9/v1","context_window":262144,
+				"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}
+		}),
+	)
+	.await;
+	assert_eq!(status, 200, "{registered}");
+	let (status, approved) = post(
+		&app,
+		&token,
+		"/api/authorization/acme/catalog/approvals",
+		json!({"node":aidash_domain::nodes::NodeName::derived("acme"),
+			"approvals":[{"entry":model,"expected_revision":0,"enabled":true}]}),
+	)
+	.await;
+	assert_eq!(status, 200, "{approved}");
+	let created = start_conducted_handoff(
 		&f,
 		&token,
+		&aidash_domain::registry::EntityRef {
+			id: "research".into(),
+			version: "1.0.0".into(),
+		},
+		Some(aidash_server::domain::TaskModel {
+			model,
+			reasoning_effort: None,
+		}),
 		"Scoped conversation",
 		"Complete approved work",
 		"Complete approved work",
@@ -283,16 +320,19 @@ async fn human_interactions_enforce_tenant_actions_read_visibility_and_actor_att
 			.await
 		});
 	}
-	let statuses = tokio::time::timeout(std::time::Duration::from_secs(20), async {
-		let mut statuses = Vec::new();
+	let responses = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+		let mut responses = Vec::new();
 		while let Some(result) = concurrent.join_next().await {
-			statuses.push(result.unwrap().0);
+			responses.push(result.unwrap());
 		}
-		statuses
+		responses
 	})
 	.await
 	.expect("concurrent scoped messages must not exhaust the access pool");
-	assert_eq!(statuses, vec![200; 16]);
+	assert_eq!(responses.len(), 16);
+	for (status, body) in responses {
+		assert_eq!(status, 200, "{body}");
+	}
 	let replay_key = Uuid::new_v4();
 	assert_eq!(
 		common::post(
