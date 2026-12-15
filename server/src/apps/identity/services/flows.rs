@@ -267,7 +267,7 @@ impl TenantAdministrations {
 		.await;
 		access.finish(result).await?;
 		let scope = TenancyScope::tenant(&tenant)?;
-		let queued_running = crate::apps::execution::models::subnode_journal::batch::transaction!(
+		crate::apps::execution::models::subnode_journal::batch::transaction!(
 			&f.store.pool,
 			&scope,
 			async |tx| {
@@ -285,9 +285,10 @@ impl TenantAdministrations {
 				.scalar_optional(&mut *tx)
 				.await?;
 				let Some(root_thread_id) = row else {
-					return Ok(Vec::new());
+					return Ok(());
 				};
 				crate::authorization::execution::conductor::work_queues::close_queues(
+					&f.store,
 					&mut **tx,
 					root_thread_id,
 					"Flow stopped by user",
@@ -296,24 +297,6 @@ impl TenantAdministrations {
 			},
 		)
 		.await?;
-		for child_task_id in queued_running {
-			let runs = f
-				.store
-				.pool
-				.atomic(&scope, async |tx| {
-					NativeFlowGraph {
-						tx,
-						tenant: tenant.clone(),
-					}
-					.runs(&[child_task_id])
-					.await
-					.map_err(Error::from)
-				})
-				.await?;
-			for id in runs {
-				let _ = f.store.control(&scope, id, RunControlAction::Cancel).await;
-			}
-		}
 		let stopped_flow = stop_producers(f, &scope, &tenant, root).await?;
 		let tasks: Vec<Uuid> = stopped_flow.flow.tasks.iter().copied().collect();
 

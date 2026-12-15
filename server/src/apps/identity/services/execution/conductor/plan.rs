@@ -4,8 +4,6 @@
 pub(crate) mod authoring;
 #[path = "plan/migration.rs"]
 mod migration;
-#[path = "plan/node_stops.rs"]
-pub(crate) mod node_stops;
 
 use super::*;
 use aidash_application::ports::execution::{PlanActivity, PlanTaskActivity, QueueProgress};
@@ -210,34 +208,6 @@ async fn read_team(tx: &mut dyn TransactionExecutor, subnode: Uuid) -> Result<Sa
 		.ok_or_else(|| Error::NotFound("Subnode Journal".into()))
 }
 
-async fn terminal(tx: &mut dyn TransactionExecutor, members: &teams::Runtime) -> Result<bool> {
-	let local: Vec<_> = members.members.values().map(|member| member.task).collect();
-	let ids: Vec<_> = local
-		.into_iter()
-		.chain(members.node_tasks.keys().copied())
-		.collect();
-	if ids.is_empty() {
-		return Ok(true);
-	}
-	let open: Option<Uuid> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("id"))
-			.from(Alias::new("tasks"))
-			.and_where(Expr::col("id").is_in(ids.into_iter().map(Expr::value)))
-			.and_where(Expr::col("status").is_not_in([
-				"COMPLETED",
-				"FAILED",
-				"CANCELLED",
-				"ABANDONED",
-			]))
-			.limit(1)
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut *tx)
-	.await?;
-	Ok(open.is_none() && !node_stops::pending(tx, members.node_tasks.keys().copied()).await?)
-}
-
 /// Read execution from the Subnode. Stopping also waits for physical acknowledgements.
 async fn refresh(tx: &mut dyn TransactionExecutor, state: &mut State) -> Result<()> {
 	for (id, entry) in &mut state.plan.entries {
@@ -249,9 +219,7 @@ async fn refresh(tx: &mut dyn TransactionExecutor, state: &mut State) -> Result<
 			// Orphaned Work failed the team; its other work is being stopped (ADR 0216).
 			Execution::Failed
 		} else if team.state.stopped.is_some() {
-			if terminal(tx, &team.runtime).await?
-				&& stops::unended_runs(tx, &team.runtime).await?.is_empty()
-			{
+			if team.state.is_stop_settled() {
 				Execution::Stopped
 			} else {
 				Execution::Stopping

@@ -70,6 +70,24 @@ impl Run {
 			.build(PostgresQueryBuilder);
 		tx.execute(&sql, convert_values(values)).await?;
 		super::HumanRequest::close_for_run(tx, id).await?;
+		let task_id: Option<Uuid> = crate::database::native::query_scalar(
+			&Query::select()
+				.column(Alias::new("task_id"))
+				.from(Alias::new(Self::table_name()))
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(tx)
+		.await?;
+		if let Some(task_id) = task_id {
+			crate::authorization::execution::conductor::journal::record_run_ended_in(
+				tx,
+				id,
+				task_id,
+				aidash_domain::RunPhase::Completed,
+			)
+			.await?;
+		}
 		Ok(())
 	}
 }

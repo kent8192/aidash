@@ -57,7 +57,7 @@ impl GenerationProvisioning for NativeProvisioning {
 	}
 	async fn dispatch_remote(&self) -> aidash_application::Result<()> {
 		crate::apps::execution::repositories::node_cancellations::reconcile(&self.runtime).await?;
-		crate::authorization::execution::conductor::plan::node_stops::reconcile(&self.runtime)
+		crate::authorization::execution::conductor::journal::reconcile::reconcile(&self.runtime)
 			.await?;
 		crate::generation::remote::dispatch::reconcile(&self.runtime)
 			.await

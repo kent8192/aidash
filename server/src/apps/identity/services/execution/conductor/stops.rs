@@ -39,28 +39,16 @@ pub(crate) async fn stop_team(
 pub(super) async fn stop_locked(
 	tx: &mut crate::database::native::Transaction,
 	store: &crate::store::Store,
-	tenant: &str,
+	_tenant: &str,
 	thread: Uuid,
-	conductor: Uuid,
+	_conductor: Uuid,
 	team: &mut Saved,
 	reason: &str,
 	orphan: Option<Uuid>,
 ) -> Result<()> {
-	plan::node_stops::enqueue(
-		&mut **tx,
-		tenant,
-		thread,
-		conductor,
-		team.runtime
-			.node_tasks
-			.keys()
-			.copied()
-			.filter(|id| Some(*id) != orphan),
-	)
-	.await?;
-	let items = work_queues::close_loaded_queues(&mut **tx, thread, team, reason).await?;
 	if team.state.stopped.is_none() {
-		team.change(
+		team.change_in(
+			store,
 			&mut **tx,
 			topology::journal::Change::Stopped {
 				scope: orphan.map_or(
@@ -73,36 +61,8 @@ pub(super) async fn stop_locked(
 		)
 		.await?;
 	}
-	let mut runs = Vec::new();
-	let members: Vec<_> = team
-		.runtime
-		.members
-		.values()
-		.chain(team.runtime.draining_members.values())
-		.filter(|member| Some(member.task) != orphan)
-		.map(|member| (member.task, member.run))
-		.collect();
-	for (task, run) in members {
-		match run {
-			Some(run) => runs.push(run),
-			// A seat still awaiting generation has no Run to cancel; ending its
-			// Task withdraws the pending request (#1408).
-			None => teams::end_replaced_task_in(tx, store, task).await?,
-		}
-	}
-	runs.extend(work_queues::live_runs(&mut **tx, &items).await?);
-	runs.sort_unstable();
-	runs.dedup();
-	for run in runs {
-		let current = crate::apps::execution::models::RunInput::locked_run(&mut **tx, run).await?;
-		if !current.metadata().phase.is_terminal()
-			&& current.control != aidash_domain::RunControl::Cancelled
-		{
-			store
-				.control_in(tx, run, aidash_domain::RunControlAction::Cancel)
-				.await?;
-		}
-	}
+	work_queues::sync_all_after_stop(team, reason);
+	team.persist_in(&mut **tx, thread).await?;
 	Ok(())
 }
 
@@ -204,14 +164,14 @@ pub(crate) async fn team_running(access: &mut Access, thread: Uuid) -> Result<bo
 			.is_empty())
 }
 
-/// Close the Work Queues of the teams a Conductor Run conducts when that Run
-/// is cancelled: its own Thread's team and every planned Subnode. Returns the
-/// child Tasks of the items that were under way, whose Runs the caller
-/// cancels (#1396).
+/// Close every team conducted by `run` when that Conductor Run is cancelled,
+/// applying `Stop::Parent` effects (Item/Participant Task cancellations, live
+/// Run cancellations, and remote Node stops) in the same transaction (#1396).
 pub(crate) async fn close_for_cancelled_run(
 	tx: &mut dyn TransactionExecutor,
+	store: &crate::store::Store,
 	run: Uuid,
-) -> Result<Vec<Uuid>> {
+) -> Result<()> {
 	let thread: Option<Uuid> = native::query_scalar(
 		&Query::select()
 			.column(("tasks", "thread_id"))
@@ -227,26 +187,17 @@ pub(crate) async fn close_for_cancelled_run(
 	.scalar_optional(&mut *tx)
 	.await?;
 	let Some(thread) = thread else {
-		return Ok(Vec::new());
+		return Ok(());
 	};
 	let reason = "The Conductor Run was cancelled.";
-	let mut tasks = Vec::new();
 	let threads = std::iter::once(thread).chain(plan::subnode_threads(&mut *tx, thread).await?);
 	for thread in threads.collect::<Vec<_>>() {
 		if let Some(mut subnode) = super::journal::read(tx, thread).await?
 			&& subnode.state.stopped.is_none()
 		{
-			plan::node_stops::enqueue(
-				tx,
-				&subnode.stream.as_ref().ok_or(Error::Forbidden)?.tenant,
-				thread,
-				run,
-				subnode.runtime.node_tasks.keys().copied(),
-			)
-			.await?;
-			tasks.extend(work_queues::close_loaded_queues(tx, thread, &mut subnode, reason).await?);
 			subnode
-				.change(
+				.change_in(
+					store,
 					tx,
 					topology::journal::Change::Stopped {
 						scope: topology::journal::Stop::Parent,
@@ -255,7 +206,9 @@ pub(crate) async fn close_for_cancelled_run(
 					format!("parent-stop:{run}"),
 				)
 				.await?;
+			work_queues::sync_all_after_stop(&mut subnode, reason);
+			subnode.persist_in(tx, thread).await?;
 		}
 	}
-	Ok(tasks)
+	Ok(())
 }

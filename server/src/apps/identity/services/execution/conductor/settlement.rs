@@ -147,6 +147,16 @@ pub(crate) async fn ended(
 	} else if let Some((seat, _)) = team.runtime.members.iter().find(|(seat, member)| {
 		member.task == task.id && member.run == run && team.runtime.work.unfinished(seat)
 	}) {
+		// #1557: A member Run ending while waiting on an open Ask stays alive
+		// on its seat for the reply; do not trigger Host Return or Orphaned Work.
+		if team
+			.state
+			.members
+			.get(seat)
+			.is_some_and(|member| member.waiting_for_reply)
+		{
+			return Ok(End::Completion);
+		}
 		seat.clone()
 	} else {
 		return Ok(End::Completion);
@@ -221,7 +231,9 @@ pub(crate) async fn ended(
 	.await?;
 	// A Node may have been dispatched after the Conductor began waiting.
 	// Its Task is then absent from the wait's original list of Tasks.
-	if team.runtime.node_tasks.contains_key(&task.id) {
+	if team.state.node_tasks.contains_key(&task.id)
+		|| team.runtime.node_tasks.contains_key(&task.id)
+	{
 		let receiver = RunInput::locked_run(&mut **tx, conductor).await?;
 		if !closing(&receiver)
 			&& (!receiver.is_local(store.deployment.as_str())
@@ -353,4 +365,527 @@ pub(crate) async fn failed(
 		task.outcome_reason = Some(reason);
 	}
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::apps::execution::test_database::{DatabaseFixture, database};
+	use aidash_domain::{
+		RunControl,
+		registry::EntityRef,
+		subnodes::{Allowance, SubnodeId},
+		tenancy::{DeploymentId, TenantName},
+		topology::{
+			self,
+			journal::{AppliedTopology, ParticipantBinding},
+		},
+	};
+	use serde_json::json;
+	use std::collections::BTreeMap;
+
+	fn two_worker_doc() -> aidash_domain::topology::Topology {
+		let raw = json!({
+			"participants": [
+				{"id": "lead", "agent": "worker@1.0.0", "why": "Leads"},
+				{"id": "holder", "agent": "worker@1.0.0", "why": "Holds piece"},
+				{"id": "peer", "agent": "worker@1.0.0", "why": "Sibling peer"}
+			],
+			"threads": [
+				{
+					"id": "main",
+					"participants": ["lead", "holder", "peer"],
+					"writers": ["lead", "holder", "peer"],
+					"ask": [["lead", "holder"], ["holder", "peer"], ["lead", "peer"]],
+					"pass": [["holder", "lead"], ["peer", "holder"]],
+					"why": "Flow"
+				}
+			],
+			"entry_points": ["lead"],
+			"exit_points": ["lead"],
+			"why_entry_exit": "Lead owns"
+		});
+		topology::parse(&raw.to_string(), &topology::ALL_PARTICIPANTS).unwrap()
+	}
+
+	fn test_entry(kind: &str, id: &str, config: serde_json::Value) -> crate::registry::Entry {
+		serde_json::from_value(json!({
+			"id": id,
+			"version": "1.0.0",
+			"kind": kind,
+			"name": {"en": id, "ja": id},
+			"description": {"en": "test fixture"},
+			"capabilities": ["web.search"],
+			"languages": ["en"],
+			"config": config
+		}))
+		.unwrap()
+	}
+
+	async fn seed_agent(store: &Store) -> crate::registry::Entry {
+		let acme = TenantName::new("acme").unwrap();
+		let registry =
+			crate::registry::Registry::new(store.pool.clone(), &store.deployment).unwrap();
+		registry
+			.register(
+				&acme,
+				test_entry(
+					"model",
+					"model",
+					json!({
+						"provider": "openai_compatible",
+						"model_id": "fixture",
+						"endpoint": "http://127.0.0.1:9999/v1",
+						"context_window": 128000,
+						"provider_max_output_tokens": 4096,
+						"modalities": ["text"],
+						"cost": {}
+					}),
+				),
+			)
+			.await
+			.unwrap();
+		registry
+			.register(
+				&acme,
+				test_entry(
+					"agent",
+					"worker",
+					json!({
+						"model": {"id": "model", "version": "1.0.0"},
+						"instructions": "Work",
+						"bindings": [],
+						"remove_default": []
+					}),
+				),
+			)
+			.await
+			.unwrap()
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn waiting_for_reply_run_end_skips_host_return_and_orphaned_work_for_peers(
+		#[future] database: DatabaseFixture,
+	) {
+		let database = database.await;
+		database.tenant("acme").await;
+		let pool = database.connection.clone().into_postgres().unwrap();
+		let store = Store::from_pool(pool, DeploymentId::parse("aidash://journal").unwrap())
+			.await
+			.unwrap();
+		let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+		let agent = seed_agent(&store).await;
+
+		let card = store
+			.create_thread(&scope, "alice", "Waiting for reply #1557")
+			.await
+			.unwrap();
+		let child_thread = store
+			.create_thread(&scope, "alice", "Member thread")
+			.await
+			.unwrap();
+
+		let new_task = |title: &str| crate::domain::NewTask {
+			task_model: None,
+			title: title.into(),
+			description: title.into(),
+			goal: None,
+			requirements: json!({}),
+			dependencies: vec![],
+			parent_id: None,
+		};
+		let lead_task = store
+			.create_task(&scope, child_thread.id, &new_task("lead"), "alice", None)
+			.await
+			.unwrap();
+		let holder_task = store
+			.create_task(&scope, child_thread.id, &new_task("holder"), "alice", None)
+			.await
+			.unwrap();
+		let peer_task = store
+			.create_task(&scope, child_thread.id, &new_task("peer"), "alice", None)
+			.await
+			.unwrap();
+
+		let lead_run = crate::tenant_roots::local_run(&store, &scope, &lead_task, &agent).await;
+		let holder_run = crate::tenant_roots::local_run(&store, &scope, &holder_task, &agent).await;
+		let peer_run = crate::tenant_roots::local_run(&store, &scope, &peer_task, &agent).await;
+
+		let doc = two_worker_doc();
+		let stream = crate::apps::execution::models::subnode_journal::Stream {
+			tenant: "acme".into(),
+			node: card.node.to_string(),
+			card: card.id,
+			subnode: card.id,
+		};
+		let binding = ParticipantBinding {
+			agent: EntityRef {
+				id: "worker".into(),
+				version: "1.0.0".into(),
+			},
+			model: None,
+			allowance: Allowance::default(),
+			role_prompt: None,
+		};
+
+		let mut tx = store.pool.begin(&scope).await.unwrap();
+		native::query(
+			&Query::update()
+				.table("threads")
+				.value("card_thread_id", card.id)
+				.and_where(Expr::col("id").eq(Expr::value(child_thread.id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		for tid in [lead_task.id, holder_task.id, peer_task.id] {
+			native::query(
+				&Query::update()
+					.table("tasks")
+					.value("status", TaskStatus::Running.as_str())
+					.value("owner", "alice")
+					.and_where(Expr::col("id").eq(Expr::value(tid)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+		}
+
+		let mut team = Saved {
+			document: doc.clone(),
+			revision: 1,
+			subnode: Some(SubnodeId(card.id)),
+			stream: Some(stream),
+			state: Default::default(),
+			runtime: teams::Runtime::default(),
+		};
+		team.append_in(
+			&store,
+			&mut *tx,
+			JournalChange::TopologyApplied(Box::new(AppliedTopology {
+				document: doc,
+				conductor: lead_run.id,
+				links: BTreeMap::from([
+					("lead".into(), lead_task.id),
+					("holder".into(), holder_task.id),
+					("peer".into(), peer_task.id),
+				]),
+				limits: BTreeMap::new(),
+				bindings: BTreeMap::from([
+					("lead".into(), binding.clone()),
+					("holder".into(), binding.clone()),
+					("peer".into(), binding),
+				]),
+			})),
+			"topo-1".into(),
+			None,
+			chrono::Utc::now(),
+		)
+		.await
+		.unwrap();
+		for (name, run_id) in [("holder", holder_run.id), ("peer", peer_run.id)] {
+			team.append_in(
+				&store,
+				&mut *tx,
+				JournalChange::RunBound {
+					participant: name.into(),
+					run: run_id,
+				},
+				format!("bind-{name}"),
+				None,
+				chrono::Utc::now(),
+			)
+			.await
+			.unwrap();
+		}
+		team.append_in(
+			&store,
+			&mut *tx,
+			JournalChange::Routed(JournalRoute::Asked {
+				from: "lead".into(),
+				thread: "main".into(),
+				to: "holder".into(),
+				text: "Handle piece".into(),
+			}),
+			"ask-holder".into(),
+			None,
+			chrono::Utc::now(),
+		)
+		.await
+		.unwrap();
+		team.append_in(
+			&store,
+			&mut *tx,
+			JournalChange::Routed(JournalRoute::Asked {
+				from: "holder".into(),
+				thread: "main".into(),
+				to: "peer".into(),
+				text: "Check detail".into(),
+			}),
+			"ask-peer".into(),
+			None,
+			chrono::Utc::now(),
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+
+		let mut tx = store.pool.begin(&scope).await.unwrap();
+		let mut locked = lock(&mut *tx, holder_task.id)
+			.await
+			.unwrap()
+			.expect("locked card");
+		// Holder's Run ended while waiting on the open Ask to peer (#1557).
+		locked
+			.team
+			.state
+			.members
+			.get_mut("holder")
+			.unwrap()
+			.waiting_for_reply = true;
+		let updated_holder = goals::task(&mut *tx, holder_task.id, false).await.unwrap();
+
+		let end = ended(
+			&store,
+			&mut tx,
+			Some(locked),
+			&updated_holder,
+			Some(holder_run.id),
+			None,
+			None,
+		)
+		.await
+		.unwrap();
+		assert!(matches!(end, End::Completion));
+
+		let reloaded = super::journal::read(&mut *tx, card.id)
+			.await
+			.unwrap()
+			.unwrap();
+		assert!(reloaded.state.stopped.is_none());
+		assert_eq!(
+			goals::task(&mut *tx, peer_task.id, false)
+				.await
+				.unwrap()
+				.status,
+			TaskStatus::Running
+		);
+		assert_ne!(
+			RunInput::locked_run(&mut *tx, peer_run.id)
+				.await
+				.unwrap()
+				.control,
+			RunControl::Cancelled
+		);
+		tx.commit().await.unwrap();
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn orphaned_work_stop_effects_cancel_peers_leaving_orphan_untouched(
+		#[future] database: DatabaseFixture,
+	) {
+		let database = database.await;
+		database.tenant("acme").await;
+		let pool = database.connection.clone().into_postgres().unwrap();
+		let store = Store::from_pool(pool, DeploymentId::parse("aidash://journal").unwrap())
+			.await
+			.unwrap();
+		let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+		let agent = seed_agent(&store).await;
+
+		let card = store
+			.create_thread(&scope, "alice", "Orphaned stop effects #1524")
+			.await
+			.unwrap();
+		let child_thread = store
+			.create_thread(&scope, "alice", "Member thread")
+			.await
+			.unwrap();
+
+		let new_task = |title: &str| crate::domain::NewTask {
+			task_model: None,
+			title: title.into(),
+			description: title.into(),
+			goal: None,
+			requirements: json!({}),
+			dependencies: vec![],
+			parent_id: None,
+		};
+		let lead_task = store
+			.create_task(&scope, child_thread.id, &new_task("lead"), "alice", None)
+			.await
+			.unwrap();
+		let holder_task = store
+			.create_task(&scope, child_thread.id, &new_task("holder"), "alice", None)
+			.await
+			.unwrap();
+		let peer_task = store
+			.create_task(&scope, child_thread.id, &new_task("peer"), "alice", None)
+			.await
+			.unwrap();
+
+		let lead_run = crate::tenant_roots::local_run(&store, &scope, &lead_task, &agent).await;
+		let holder_run = crate::tenant_roots::local_run(&store, &scope, &holder_task, &agent).await;
+		let peer_run = crate::tenant_roots::local_run(&store, &scope, &peer_task, &agent).await;
+
+		let doc = two_worker_doc();
+		let stream = crate::apps::execution::models::subnode_journal::Stream {
+			tenant: "acme".into(),
+			node: card.node.to_string(),
+			card: card.id,
+			subnode: card.id,
+		};
+		let binding = ParticipantBinding {
+			agent: EntityRef {
+				id: "worker".into(),
+				version: "1.0.0".into(),
+			},
+			model: None,
+			allowance: Allowance::default(),
+			role_prompt: None,
+		};
+
+		let mut tx = store.pool.begin(&scope).await.unwrap();
+		native::query(
+			&Query::update()
+				.table("threads")
+				.value("card_thread_id", card.id)
+				.and_where(Expr::col("id").eq(Expr::value(child_thread.id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		for tid in [lead_task.id, holder_task.id, peer_task.id] {
+			native::query(
+				&Query::update()
+					.table("tasks")
+					.value("status", TaskStatus::Running.as_str())
+					.value("owner", "alice")
+					.and_where(Expr::col("id").eq(Expr::value(tid)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+		}
+
+		let mut team = Saved {
+			document: doc.clone(),
+			revision: 1,
+			subnode: Some(SubnodeId(card.id)),
+			stream: Some(stream),
+			state: Default::default(),
+			runtime: teams::Runtime::default(),
+		};
+		team.append_in(
+			&store,
+			&mut *tx,
+			JournalChange::TopologyApplied(Box::new(AppliedTopology {
+				document: doc,
+				conductor: lead_run.id,
+				links: BTreeMap::from([
+					("lead".into(), lead_task.id),
+					("holder".into(), holder_task.id),
+					("peer".into(), peer_task.id),
+				]),
+				limits: BTreeMap::new(),
+				bindings: BTreeMap::from([
+					("lead".into(), binding.clone()),
+					("holder".into(), binding.clone()),
+					("peer".into(), binding),
+				]),
+			})),
+			"topo-1".into(),
+			None,
+			chrono::Utc::now(),
+		)
+		.await
+		.unwrap();
+		for (name, run_id) in [("holder", holder_run.id), ("peer", peer_run.id)] {
+			team.append_in(
+				&store,
+				&mut *tx,
+				JournalChange::RunBound {
+					participant: name.into(),
+					run: run_id,
+				},
+				format!("bind-{name}"),
+				None,
+				chrono::Utc::now(),
+			)
+			.await
+			.unwrap();
+		}
+		team.append_in(
+			&store,
+			&mut *tx,
+			JournalChange::Routed(JournalRoute::Asked {
+				from: "lead".into(),
+				thread: "main".into(),
+				to: "holder".into(),
+				text: "Handle piece".into(),
+			}),
+			"ask-holder".into(),
+			None,
+			chrono::Utc::now(),
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+
+		let mut tx = store.pool.begin(&scope).await.unwrap();
+		let locked = lock(&mut *tx, holder_task.id)
+			.await
+			.unwrap()
+			.expect("locked card");
+		let updated_holder = goals::task(&mut *tx, holder_task.id, false).await.unwrap();
+
+		let end = ended(
+			&store,
+			&mut tx,
+			Some(locked),
+			&updated_holder,
+			Some(holder_run.id),
+			None,
+			Some("crashed"),
+		)
+		.await
+		.unwrap();
+		assert!(matches!(end, End::Orphaned(_)));
+
+		let reloaded = super::journal::read(&mut *tx, card.id)
+			.await
+			.unwrap()
+			.unwrap();
+		assert!(reloaded.state.stopped.is_some());
+		assert_eq!(reloaded.state.orphaned_by, Some(holder_task.id));
+		assert_eq!(
+			goals::task(&mut *tx, peer_task.id, false)
+				.await
+				.unwrap()
+				.status,
+			TaskStatus::Cancelled
+		);
+		assert_eq!(
+			RunInput::locked_run(&mut *tx, peer_run.id)
+				.await
+				.unwrap()
+				.control,
+			RunControl::Cancelled
+		);
+		assert_eq!(
+			goals::task(&mut *tx, holder_task.id, false)
+				.await
+				.unwrap()
+				.status,
+			TaskStatus::Running,
+			"Stop::Orphaned must not cancel the orphaned holder Task itself"
+		);
+		tx.commit().await.unwrap();
+	}
 }
