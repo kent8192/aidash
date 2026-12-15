@@ -190,13 +190,21 @@ async fn usage_records_complete_once_and_stale_dispatches_become_unknown(
 			.unwrap(),
 		Previous::First
 	));
-	store
-		.record_cache_diagnostic(&ACME, run.id, completed.attempt, &diagnostic)
+	// Both Runs exist and there is no earlier witness. Neither a foreign
+	// key nor a duplicate can mask an ownership check that was skipped.
+	let second_thread = store
+		.create_thread(&ACME, "alice", "Other usage")
 		.await
 		.unwrap();
+	let second_task = store
+		.create_task(&ACME, second_thread.id, &new_task(), "human", None)
+		.await
+		.unwrap();
+	let second = common::local_run(&store, &ACME, &second_task, &agent).await;
+	assert_ne!(run.id, second.id);
 	assert!(
 		store
-			.record_cache_diagnostic(&ACME, run.id, completed.attempt, &diagnostic)
+			.record_cache_diagnostic(&ACME, second.id, completed.attempt, &diagnostic)
 			.await
 			.is_err()
 	);
@@ -210,6 +218,16 @@ async fn usage_records_complete_once_and_stale_dispatches_become_unknown(
 	assert!(
 		store
 			.previous_cache_request(&other, run.id, completed.attempt, UsagePurpose::Main, None)
+			.await
+			.is_err()
+	);
+	store
+		.record_cache_diagnostic(&ACME, run.id, completed.attempt, &diagnostic)
+		.await
+		.unwrap();
+	assert!(
+		store
+			.record_cache_diagnostic(&ACME, run.id, completed.attempt, &diagnostic)
 			.await
 			.is_err()
 	);
@@ -1714,12 +1732,50 @@ async fn cache_evidence_rolls_up_once_and_expires_independently_of_usage(
 	assert_eq!(totals.summary_bytes, 47);
 	assert_eq!(totals.lost_tokens[&Cause::Compaction], 8000);
 	assert_eq!(totals.reuse.report(99).rate, Some(0.5));
-	assert_eq!(cache_report(&store, filter).await, report);
+	assert_eq!(cache_report(&store, filter.clone()).await, report);
 	assert_eq!(totals.hit.report(95).denominator, 21000);
 	assert_eq!(totals.preservation.report(100).rate, Some(1.0));
 	for field in ["digest", "history", "session", "snapshot", "previous"] {
 		assert!(!rows[0].to_string().contains(field));
 	}
+	// A late provider refusal contradicts the local flag. Dropping the
+	// witness at expiry must not turn the refusal into a free attempt.
+	let rejected = dispatch(token);
+	store
+		.record_usage_dispatch(&ACME, &run, token, &rejected)
+		.await
+		.unwrap();
+	diagnostic.evidence = Evidence {
+		pre_dispatch_rejection: true,
+		input_upper_bound: Some(0),
+		..Default::default()
+	};
+	store
+		.record_cache_diagnostic(&ACME, run.id, rejected.attempt, &diagnostic)
+		.await
+		.unwrap();
+	assert!(
+		store
+			.complete_usage_record(
+				&ACME,
+				&run,
+				rejected.attempt,
+				&UsageOutcome::Rejected {
+					class: "provider_rejected".into()
+				},
+			)
+			.await
+			.unwrap()
+	);
+	let mixed = cache_report(&store, filter.clone()).await;
+	assert_eq!(mixed["overall"]["attempts"], 2);
+	assert_eq!(mixed["overall"]["diagnostics"], 1);
+	assert_eq!(mixed["overall"]["pre_dispatch_rejections"], 0);
+	assert_eq!(mixed["overall"]["hit"]["unknown"], 1);
+	assert!(mixed["overall"]["hit"]["lower_bound"].is_null());
+	assert!(mixed["overall"]["summary_bytes"].is_null());
+	assert_eq!(store.prune_cache_diagnostics(later).await.unwrap(), 1);
+	assert_eq!(cache_report(&store, filter).await, mixed);
 	store
 		.prune_cache_diagnostics(now + Duration::days(DAILY_DAYS + 1))
 		.await

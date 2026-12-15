@@ -268,6 +268,7 @@ impl Store {
 					[
 						"model_id",
 						"model_version",
+						"outcome",
 						"rejection_class",
 						"input_tokens",
 						"cache_read_tokens",
@@ -302,9 +303,19 @@ impl Store {
 				.date_naive()
 				.and_time(chrono::NaiveTime::MIN)
 				.and_utc();
+			let outcome: String = row.try_get("outcome")?;
+			let class: Option<String> = row.try_get("rejection_class")?;
+			let input = row
+				.try_get::<Option<i64>>("input_tokens")?
+				.and_then(|n| u64::try_from(n).ok());
+			let read = row
+				.try_get::<Option<i64>>("cache_read_tokens")?
+				.and_then(|n| u64::try_from(n).ok());
 			if day <= daily_cutoff
-				|| row.try_get::<Option<String>>("rejection_class")?.as_deref()
-					== Some("not_dispatched")
+				|| (outcome == "rejected"
+					&& class.as_deref() == Some("not_dispatched")
+					&& input.is_none()
+					&& read.is_none())
 			{
 				continue;
 			}
@@ -322,17 +333,18 @@ impl Store {
 			);
 			let totals = groups.entry(key).or_insert_with(Totals::default);
 			// A bad witness is an evidence gap, never a retention blocker.
-			let d = serde_json::from_value::<Diagnostic>(row.try_get("body")?).ok();
+			let d = serde_json::from_value::<Diagnostic>(row.try_get("body")?)
+				.ok()
+				.filter(|d| {
+					d.evidence
+						.agrees_with_dispatch(Some(&outcome), class.as_deref(), input, read)
+				});
 			totals.observe(
-				row.try_get::<Option<i64>>("input_tokens")?
-					.and_then(|n| u64::try_from(n).ok()),
-				row.try_get::<Option<i64>>("cache_read_tokens")?
-					.and_then(|n| u64::try_from(n).ok()),
+				input,
+				read,
 				d.as_ref().map(|d| &d.evidence),
+				d.as_ref().map(|d| d.snapshot.summary_bytes),
 			);
-			if let Some(d) = d {
-				totals.summary_bytes += d.snapshot.summary_bytes;
-			}
 		}
 		for ((tenant, chain, day, model, version, purpose), totals) in groups {
 			let (run, call) = chain.columns();

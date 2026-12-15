@@ -44,8 +44,8 @@ pub struct Breakdown {
 	pub causes: BTreeMap<Cause, u64>,
 	pub lost_tokens: BTreeMap<Cause, u64>,
 	pub unknown_loss: u64,
-	pub uncertain_output_tokens: u64,
-	pub summary_bytes: u64,
+	pub uncertain_output_tokens: Option<u64>,
+	pub summary_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -60,6 +60,8 @@ pub struct Report {
 
 impl Totals {
 	fn breakdown(self) -> Breakdown {
+		let dispatched = self.attempts.saturating_sub(self.pre_dispatch_rejections);
+		let complete = |n: u64| dispatched > 0 && n == dispatched;
 		Breakdown {
 			attempts: self.attempts,
 			diagnostics: self.diagnostics,
@@ -71,8 +73,9 @@ impl Totals {
 			causes: self.causes,
 			lost_tokens: self.lost_tokens,
 			unknown_loss: self.unknown_loss,
-			uncertain_output_tokens: self.uncertain_output_tokens,
-			summary_bytes: self.summary_bytes,
+			uncertain_output_tokens: complete(self.output_observations)
+				.then_some(self.uncertain_output_tokens),
+			summary_bytes: complete(self.summary_observations).then_some(self.summary_bytes),
 		}
 	}
 }
@@ -102,11 +105,13 @@ impl Bucket {
 			return;
 		}
 		self.physical += 1;
-		let evidence = row.evidence.map(|mut e| {
-			e.pre_dispatch_rejection &= row.outcome.as_deref() == Some("rejected")
-				&& row.input_tokens.is_none()
-				&& row.cache_read_tokens.is_none();
-			e
+		let evidence = row.evidence.filter(|e| {
+			e.agrees_with_dispatch(
+				row.outcome.as_deref(),
+				row.rejection_class.as_deref(),
+				row.input_tokens,
+				row.cache_read_tokens,
+			)
 		});
 		if !evidence.as_ref().is_some_and(|e| e.pre_dispatch_rejection) {
 			self.hit.observe(
@@ -116,9 +121,12 @@ impl Bucket {
 			);
 		}
 		if let Some(e) = evidence {
-			self.evidence
-				.observe(row.input_tokens, row.cache_read_tokens, Some(&e));
-			self.evidence.summary_bytes += row.summary_bytes.unwrap_or_default();
+			self.evidence.observe(
+				row.input_tokens,
+				row.cache_read_tokens,
+				Some(&e),
+				row.summary_bytes,
+			);
 		}
 	}
 	fn finish(mut self) -> Totals {
@@ -131,7 +139,7 @@ impl Bucket {
 			totals = Totals::default();
 		}
 		for _ in totals.attempts..self.physical {
-			totals.observe(None, None, None);
+			totals.observe(None, None, None, None);
 		}
 		totals.hit = self.hit;
 		totals.attempts += self.not_dispatched;
@@ -195,6 +203,51 @@ mod tests {
 	use serde_json::json;
 
 	#[rstest]
+	fn a_missing_snapshot_or_prior_output_is_not_an_observed_zero() {
+		let build = |extra: Option<Evidence>, summary: Option<u64>| {
+			let mut builder = Builder::default();
+			for (evidence, bytes) in [
+				(
+					Some(Evidence {
+						cause: Cause::Initial,
+						..Default::default()
+					}),
+					Some(0),
+				),
+				(extra, summary),
+			] {
+				builder.add(
+					serde_json::from_value(json!({
+						"run_id": Uuid::nil(), "agent_id":"a", "purpose":"main",
+						"model_id":"m", "model_version":"1", "input_tokens":50,
+						"evidence":evidence, "summary_bytes":bytes
+					}))
+					.unwrap(),
+				);
+			}
+			serde_json::to_value(builder.finish().overall).unwrap()
+		};
+		let gap = build(None, None);
+		assert_eq!(gap["uncertain_output_tokens"], Value::Null);
+		assert_eq!(gap["summary_bytes"], Value::Null);
+		let mut evidence = Evidence {
+			cause: Cause::NewInput,
+			..Default::default()
+		};
+		let missing = build(Some(evidence.clone()), Some(12));
+		assert_eq!(missing["uncertain_output_tokens"], Value::Null);
+		assert_eq!(missing["summary_bytes"], 12);
+		evidence.uncertain_output_tokens = Some(0);
+		let zero = build(Some(evidence.clone()), Some(0));
+		assert_eq!(zero["uncertain_output_tokens"], 0);
+		assert_eq!(zero["summary_bytes"], 0);
+		evidence.uncertain_output_tokens = Some(33);
+		let measured = build(Some(evidence), None);
+		assert_eq!(measured["uncertain_output_tokens"], 33);
+		assert_eq!(measured["summary_bytes"], Value::Null);
+	}
+
+	#[rstest]
 	fn tenant_totals_include_node_scoped_calls_without_inventing_a_run_or_agent() {
 		let mut report = Builder::default();
 		for (run_id, agent_id, purpose, input, reads) in [
@@ -243,8 +296,10 @@ mod tests {
 				eligible_tokens: Some(600),
 				reused_tokens: Some(600),
 				cause: Cause::NewInput,
+				uncertain_output_tokens: Some(41),
 				..Default::default()
 			}),
+			Some(23),
 		);
 		let mut row = json!({"run_id":Uuid::nil(),"agent_id":"a","model_id":"luna","model_version":"1","purpose":"main"});
 		row["daily"] = json!(daily);
@@ -263,11 +318,39 @@ mod tests {
 		assert_eq!(r.overall.hit.rate, Some(0.90));
 		assert_eq!(r.overall.reuse.verdict, Verdict::Insufficient);
 		assert_eq!(r.by_purpose["main"].reuse.verdict, Verdict::Pass);
+		assert_eq!(r.by_purpose["main"].summary_bytes, Some(23));
+		assert_eq!(r.by_purpose["main"].uncertain_output_tokens, Some(41));
+		assert_eq!(r.overall.summary_bytes, None);
+		assert_eq!(r.overall.uncertain_output_tokens, None);
 		assert_eq!(r.by_purpose["auxiliary"].hit.verdict, Verdict::Miss);
 		assert_eq!(r.by_run[&Uuid::nil()], r.overall);
 		assert_eq!(r.by_model["luna@1"], r.by_agent["a"]);
 	}
 	use serde_json::Value;
+
+	#[rstest]
+	fn a_provider_refusal_overrides_a_contradictory_local_witness() {
+		let mut builder = Builder::default();
+		let mut row = json!({"model_id":"m","model_version":"1","purpose":"main",
+			"outcome":"completed","input_tokens":100_000,"cache_read_tokens":96_000});
+		builder.add(serde_json::from_value(row.clone()).unwrap());
+		row["outcome"] = json!("rejected");
+		row["rejection_class"] = json!("provider_rejected");
+		row["input_tokens"] = Value::Null;
+		row["cache_read_tokens"] = Value::Null;
+		row["evidence"] = json!(Evidence {
+			pre_dispatch_rejection: true,
+			input_upper_bound: Some(1_000),
+			..Default::default()
+		});
+		builder.add(serde_json::from_value(row).unwrap());
+		let group = builder.finish().overall;
+		assert_eq!(group.attempts, 2);
+		assert_eq!(group.pre_dispatch_rejections, 0);
+		assert_eq!(group.hit.unknown, 1);
+		assert_eq!(group.hit.lower_bound, None);
+		assert_eq!(group.hit.verdict, Verdict::Insufficient);
+	}
 
 	#[rstest]
 	fn a_local_rejection_needs_no_wire_witness_but_a_provider_refusal_is_not_free_evidence() {

@@ -143,11 +143,39 @@ pub struct Evidence {
 }
 
 impl Evidence {
+	/// A diagnostic can fill a missing rejection class, but a conflicting
+	/// Usage Record invalidates the witness and its proposed token bounds.
+	pub fn agrees_with_dispatch(
+		&self,
+		outcome: Option<&str>,
+		class: Option<&str>,
+		input: Option<u64>,
+		read: Option<u64>,
+	) -> bool {
+		!self.pre_dispatch_rejection
+			|| (outcome == Some("rejected")
+				&& matches!(class, None | Some("not_dispatched"))
+				&& input.is_none()
+				&& read.is_none())
+	}
+
 	/// An aggregate hit count does not identify the cached range. It proves
 	/// attribution for a repeated identical input, or when all input (or
 	/// none of it) was read from cache. Partial reads on a changed request
 	/// still require provider range evidence.
 	pub fn with_usage(&mut self, input: Option<u64>, read: Option<u64>) {
+		// A witness is subordinate to settlement. An attribution larger
+		// than the total observed reads cannot certify a reuse rate.
+		if self
+			.reused_tokens
+			.is_some_and(|n| n > read.unwrap_or_default())
+			|| matches!((input, read), (Some(size), Some(n)) if n > size)
+		{
+			self.reused_tokens = None;
+			if self.cause == Cause::ProviderMiss {
+				self.cause = Cause::Unknown;
+			}
+		}
 		let Some(read) = read else {
 			return;
 		};
@@ -239,8 +267,17 @@ pub struct Rate {
 
 impl Counter {
 	fn observe(&mut self, numerator: Option<u64>, denominator: Option<u64>, bound: Option<u64>) {
+		if matches!((numerator, denominator), (Some(n), Some(d)) if n > d)
+			|| bound.is_some_and(|limit| {
+				numerator.is_some_and(|n| n > limit) || denominator.is_some_and(|d| d > limit)
+			}) {
+			// Conflicting measurements invalidate the proposed bound itself.
+			self.unbounded = true;
+			self.unknown += 1;
+			return;
+		}
 		match (numerator, denominator) {
-			(Some(n), Some(d)) if n <= d => {
+			(Some(n), Some(d)) => {
 				if let (Some(total_n), Some(total_d)) = (
 					self.numerator.checked_add(n),
 					self.denominator.checked_add(d),
@@ -323,10 +360,22 @@ pub struct Totals {
 	pub unknown_loss: u64,
 	pub uncertain_output_tokens: u64,
 	pub summary_bytes: u64,
+	// Earlier rollups carried partial sums without their coverage. They
+	// cannot certify a complete total when replayed by a newer reader.
+	#[serde(default)]
+	output_observations: u64,
+	#[serde(default)]
+	summary_observations: u64,
 }
 
 impl Totals {
-	pub fn observe(&mut self, input: Option<u64>, read: Option<u64>, evidence: Option<&Evidence>) {
+	pub fn observe(
+		&mut self,
+		input: Option<u64>,
+		read: Option<u64>,
+		evidence: Option<&Evidence>,
+		summary_bytes: Option<u64>,
+	) {
 		self.attempts += 1;
 		self.diagnostics += u64::from(evidence.is_some());
 		let mut measurement = evidence.cloned().unwrap_or_default();
@@ -345,9 +394,23 @@ impl Totals {
 			.observe(e.preserved_bytes, e.required_bytes, None);
 		self.preservation.violation |= e.violation;
 		*self.causes.entry(e.cause).or_default() += 1;
-		self.uncertain_output_tokens = self
-			.uncertain_output_tokens
-			.saturating_add(e.uncertain_output_tokens.unwrap_or_default());
+		// The first request has no preceding output. Every other request
+		// needs an explicit count, including a measured zero.
+		if e.cause == Cause::Initial {
+			self.output_observations += 1;
+		} else if let Some(tokens) = e.uncertain_output_tokens
+			&& let Some(total) = self.uncertain_output_tokens.checked_add(tokens)
+		{
+			self.uncertain_output_tokens = total;
+			self.output_observations += 1;
+		}
+		if let Some(bytes) = summary_bytes
+			&& evidence.is_some()
+			&& let Some(total) = self.summary_bytes.checked_add(bytes)
+		{
+			self.summary_bytes = total;
+			self.summary_observations += 1;
+		}
 		if let Some(lost) = e.lost_tokens {
 			let n = self.lost_tokens.entry(e.cause).or_default();
 			*n = n.saturating_add(lost);
@@ -367,10 +430,17 @@ impl Totals {
 		self.reuse.merge(&other.reuse);
 		self.preservation.merge(&other.preservation);
 		self.unknown_loss += other.unknown_loss;
-		self.uncertain_output_tokens = self
+		if let Some(total) = self
 			.uncertain_output_tokens
-			.saturating_add(other.uncertain_output_tokens);
-		self.summary_bytes = self.summary_bytes.saturating_add(other.summary_bytes);
+			.checked_add(other.uncertain_output_tokens)
+		{
+			self.uncertain_output_tokens = total;
+			self.output_observations += other.output_observations;
+		}
+		if let Some(total) = self.summary_bytes.checked_add(other.summary_bytes) {
+			self.summary_bytes = total;
+			self.summary_observations += other.summary_observations;
+		}
 		for (cause, count) in &other.causes {
 			*self.causes.entry(*cause).or_default() += count;
 		}
@@ -385,6 +455,32 @@ impl Totals {
 mod tests {
 	use super::*;
 	use rstest::rstest;
+
+	#[rstest]
+	fn daily_aggregates_store_counters_without_attempt_links() {
+		let mut totals = Totals::default();
+		let mut evidence = Evidence {
+			previous: Some(Uuid::from_u128(42)),
+			eligible_tokens: Some(10_000),
+			reused_tokens: Some(9_600),
+			required_bytes: Some(40_000),
+			preserved_bytes: Some(40_000),
+			uncertain_output_tokens: Some(100),
+			..Default::default()
+		};
+		for i in 0..512 {
+			evidence.cause = [Cause::NewInput, Cause::Compaction, Cause::HeadRebase][i % 3];
+			evidence.lost_tokens = (evidence.cause != Cause::NewInput).then_some(200);
+			totals.observe(Some(12_000), Some(9_600), Some(&evidence), Some(80));
+		}
+		let encoded = serde_json::to_string(&totals).unwrap();
+		assert!(encoded.len() <= 4096);
+		assert!(!encoded.contains(&evidence.previous.unwrap().to_string()));
+		assert_eq!(serde_json::from_str::<Totals>(&encoded).unwrap(), totals);
+		assert_eq!(totals.causes.values().sum::<u64>(), 512);
+		assert_eq!(totals.lost_tokens[&Cause::Compaction], 171 * 200);
+		assert_eq!(totals.summary_bytes, 512 * 80);
+	}
 
 	#[rstest]
 	fn widest_attempt_witness_fits_the_four_kib_detail_budget() {
@@ -485,6 +581,7 @@ mod tests {
 				preserved_bytes: Some(90),
 				..Default::default()
 			}),
+			None,
 		);
 		assert_eq!(totals.reuse.report(99).rate, Some(expected));
 		assert_eq!(totals.preservation.report(100).verdict, Verdict::Pass);
@@ -504,6 +601,7 @@ mod tests {
 				preserved_bytes: Some(8_999_999),
 				..Default::default()
 			}),
+			None,
 		);
 		totals.observe(
 			None,
@@ -512,6 +610,7 @@ mod tests {
 				input_upper_bound: Some(1_000),
 				..Default::default()
 			}),
+			None,
 		);
 		assert_eq!(
 			totals.hit.report(95).lower_bound,
@@ -522,7 +621,7 @@ mod tests {
 			totals.hit.report(95).upper_bound,
 			Some(96_000.0 / 101_000.0)
 		);
-		totals.observe(None, None, None);
+		totals.observe(None, None, None, None);
 		assert_eq!(totals.hit.report(95).lower_bound, None);
 		assert_eq!(totals.hit.report(95).upper_bound, None);
 		assert_eq!(totals.preservation.report(100).verdict, Verdict::Miss);
@@ -530,9 +629,46 @@ mod tests {
 	}
 
 	#[rstest]
+	#[case::read_exceeds_input(Some(2), Some(1), None)]
+	#[case::read_exceeds_upper_bound(Some(2), None, Some(1))]
+	#[case::input_exceeds_upper_bound(Some(2), Some(2), Some(1))]
+	fn contradictory_counts_cannot_certify_a_pass(
+		#[case] read: Option<u64>,
+		#[case] input: Option<u64>,
+		#[case] bound: Option<u64>,
+	) {
+		let mut counter = Counter::default();
+		counter.observe(Some(100_000), Some(100_000), None);
+		counter.observe(read, input, bound);
+		let rate = counter.report(95);
+		assert_eq!(rate.verdict, Verdict::Insufficient);
+		assert_eq!(rate.unknown, 1);
+		assert_eq!(rate.lower_bound, None);
+		assert_eq!(rate.rate, None);
+	}
+
+	#[rstest]
+	#[case::too_many_attributed_reads(3)]
+	#[case::too_many_total_reads(101)]
+	fn contradictory_attribution_never_certifies_reuse(#[case] read: u64) {
+		let mut totals = Totals::default();
+		totals.observe(
+			Some(100),
+			Some(read),
+			Some(&Evidence {
+				eligible_tokens: Some(100),
+				reused_tokens: Some(100),
+				..Default::default()
+			}),
+			Some(0),
+		);
+		assert_eq!(totals.reuse.report(99).verdict, Verdict::Insufficient);
+	}
+
+	#[rstest]
 	fn zero_reads_are_observed_and_rejection_needs_proof() {
 		let mut totals = Totals::default();
-		totals.observe(Some(20), Some(0), None);
+		totals.observe(Some(20), Some(0), None, None);
 		totals.observe(
 			None,
 			None,
@@ -540,6 +676,7 @@ mod tests {
 				pre_dispatch_rejection: true,
 				..Default::default()
 			}),
+			None,
 		);
 		assert_eq!(totals.hit.report(95).rate, Some(0.0));
 		assert_eq!(totals.attempts, 2);
