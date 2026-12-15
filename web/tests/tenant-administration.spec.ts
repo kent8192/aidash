@@ -1538,7 +1538,10 @@ test("cache diagnostics preserve unknown usage and send only submitted filters",
       return route.fulfill({ status: 403, json: { error: "forbidden" } });
     return route.fulfill({
       json: {
-        overall: group,
+        overall:
+          requests.length === 1
+            ? group
+            : { ...group, uncertain_output_tokens: null, summary_bytes: null },
         by_purpose: { main: group },
         by_model: { "luna@1": group },
         by_agent: { reader: group },
@@ -1564,6 +1567,8 @@ test("cache diagnostics preserve unknown usage and send only submitted filters",
   await expect(hit).toContainText("94.06%");
   await expect(hit).toContainText("95.05%");
   await expect(hit).toContainText("95,000 / 100,000");
+  await expect(panel).toContainText("Uncertain output tokens 20");
+  await expect(panel).toContainText("Summary bytes 10");
   // The decision must be readable without scrolling past the token counts.
   const viewport = page.viewportSize();
   await page.setViewportSize({ width: 390, height: 844 });
@@ -1579,6 +1584,26 @@ test("cache diagnostics preserve unknown usage and send only submitted filters",
       }),
     )
     .toBe(true);
+  // Visible rates must stay next to their verdicts, including per-Run counts.
+  for (const width of [390, 320]) {
+    await page.setViewportSize({ width, height: 844 });
+    const cells = panel.getByRole("cell");
+    await expect
+      .poll(() =>
+        cells.evaluateAll((entries) =>
+          entries.every((cell) => {
+            const box = cell.getBoundingClientRect();
+            return (
+              box.width > 0 &&
+              box.left >= 0 &&
+              box.right <= window.innerWidth &&
+              cell.scrollWidth <= cell.clientWidth + 1
+            );
+          }),
+        ),
+      )
+      .toBe(true);
+  }
   if (viewport) await page.setViewportSize(viewport);
   await expect(
     panel.getByRole("row").filter({ hasText: "Prefix reuse" }).first(),
@@ -1605,6 +1630,8 @@ test("cache diagnostics preserve unknown usage and send only submitted filters",
     from: "2026-12-10",
     through: "2026-12-12",
   });
+  await expect(panel).toContainText("Uncertain output tokens Unavailable");
+  await expect(panel).toContainText("Summary bytes Unavailable");
   await panel.getByLabel("Model ID").fill("denied");
   await apply.click();
   await expect(panel.getByRole("alert")).toBeVisible();

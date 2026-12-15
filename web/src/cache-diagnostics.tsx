@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { type ReactNode, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Button } from "./components/ui/button";
 import { Input } from "./components/ui/input";
@@ -28,6 +28,53 @@ const filters = [
 ] as const;
 const purposes = ["main", "summary", "auxiliary"];
 
+/** Narrow screens repeat the column labels beside each value. Keep the
+ * semantic table and the same cells for keyboard and screen reader users. */
+function ReportTable({
+  label,
+  columns,
+  rows,
+}: {
+  label: string;
+  columns: string[];
+  rows: [string, ...ReactNode[]][];
+}) {
+  return (
+    <Table aria-label={label} className="max-md:block">
+      <TableHeader className="max-md:sr-only">
+        <TableRow>
+          {columns.map((column) => (
+            <TableHead key={column}>{column}</TableHead>
+          ))}
+        </TableRow>
+      </TableHeader>
+      <TableBody className="max-md:block">
+        {rows.map((row) => (
+          <TableRow
+            key={row[0]}
+            className="max-md:grid max-md:grid-cols-1 max-md:gap-1 max-md:pb-3"
+          >
+            {row.map((value, index) => (
+              <TableCell
+                key={columns[index]}
+                className="whitespace-normal [overflow-wrap:anywhere] md:first:max-w-72 max-md:flex max-md:h-auto max-md:items-baseline max-md:justify-between max-md:gap-3 max-md:px-2 max-md:py-0.5 max-md:text-right max-md:first:mb-1 max-md:first:bg-surface max-md:first:py-2 max-md:first:font-medium"
+              >
+                <span
+                  aria-hidden="true"
+                  className="max-w-[46%] shrink-0 text-left text-xs text-muted-foreground md:hidden"
+                >
+                  {columns[index]}
+                </span>
+                <span>{value}</span>
+              </TableCell>
+            ))}
+          </TableRow>
+        ))}
+      </TableBody>
+    </Table>
+  );
+}
+
 function Results({ report }: { report: CacheReport }) {
   const { locale, t } = useI18n();
   const number = new Intl.NumberFormat(locale);
@@ -37,6 +84,8 @@ function Results({ report }: { report: CacheReport }) {
   });
   const show = (fraction: number | null) =>
     fraction === null ? t("cacheUnavailable") : percent.format(fraction);
+  const quantity = (value: number | null) =>
+    value === null ? t("cacheUnavailable") : number.format(value);
   const { overall } = report;
   const counts = (n: number, d: number) =>
     number.format(n) + " / " + number.format(d);
@@ -53,85 +102,62 @@ function Results({ report }: { report: CacheReport }) {
           {t("cacheRejected")} {number.format(overall.rejected)}
         </span>
       </div>
-      <Table aria-label={t("cacheTitle")}>
-        <TableHeader>
-          <TableRow>
-            {[
-              "cacheMeasure",
-              "cacheRate",
-              "cacheDecision",
-              "cacheBound",
-              "cacheCounts",
-              "cacheGaps",
-            ].map((key) => (
-              <TableHead key={key}>{t(key)}</TableHead>
-            ))}
-          </TableRow>
-        </TableHeader>
-        <TableBody>
-          {metrics.map((key) => {
-            const row = overall[key];
-            return (
-              <TableRow key={key}>
-                <TableCell>{t("cache_" + key)}</TableCell>
-                <TableCell>{show(row.rate)}</TableCell>
-                <TableCell
-                  className={
-                    row.verdict === "miss" ? "text-destructive" : undefined
-                  }
-                >
-                  {t("cache_" + row.verdict)}
-                </TableCell>
-                <TableCell>
-                  {row.lowerBound === row.upperBound
-                    ? show(row.lowerBound)
-                    : show(row.lowerBound) + " – " + show(row.upperBound)}
-                </TableCell>
-                <TableCell>
-                  {counts(row.numerator, row.denominator)}{" "}
-                  {t(key === "preservation" ? "cacheBytes" : "cacheTokens")}
-                </TableCell>
-                <TableCell>{number.format(row.unknown)}</TableCell>
-              </TableRow>
-            );
-          })}
-        </TableBody>
-      </Table>
+      <ReportTable
+        label={t("cacheTitle")}
+        columns={[
+          "cacheMeasure",
+          "cacheRate",
+          "cacheDecision",
+          "cacheBound",
+          "cacheCounts",
+          "cacheGaps",
+        ].map((key) => t(key))}
+        rows={metrics.map((key) => {
+          const row = overall[key];
+          return [
+            t("cache_" + key),
+            show(row.rate),
+            <span
+              className={
+                row.verdict === "miss" ? "text-destructive" : undefined
+              }
+            >
+              {t("cache_" + row.verdict)}
+            </span>,
+            row.lowerBound === row.upperBound
+              ? show(row.lowerBound)
+              : show(row.lowerBound) + " – " + show(row.upperBound),
+            counts(row.numerator, row.denominator) +
+              " " +
+              t(key === "preservation" ? "cacheBytes" : "cacheTokens"),
+            number.format(row.unknown),
+          ];
+        })}
+      />
       <Hint>{t("cacheExplanation")}</Hint>
       {overall.causes.length > 0 && (
-        <Table aria-label={t("cacheCause")}>
-          <TableHeader>
-            <TableRow>
-              <TableHead>{t("cacheCause")}</TableHead>
-              <TableHead>{t("cacheAttempts")}</TableHead>
-              <TableHead>{t("cacheLost")}</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {overall.causes.map(([cause, attempts]) => {
-              const lost = overall.lost.get(cause);
-              return (
-                <TableRow key={cause}>
-                  <TableCell>{t("cache_" + cause)}</TableCell>
-                  <TableCell>{number.format(attempts)}</TableCell>
-                  <TableCell>
-                    {lost === undefined ? "—" : number.format(lost)}
-                  </TableCell>
-                </TableRow>
-              );
-            })}
-          </TableBody>
-        </Table>
+        <ReportTable
+          label={t("cacheCause")}
+          columns={[t("cacheCause"), t("cacheAttempts"), t("cacheLost")]}
+          rows={overall.causes.map(([cause, attempts]) => {
+            const lost = overall.lost.get(cause);
+            return [
+              t("cache_" + cause),
+              number.format(attempts),
+              lost === undefined ? "—" : number.format(lost),
+            ];
+          })}
+        />
       )}
       <div className="flex flex-wrap gap-x-5 gap-y-1 text-xs tabular-nums">
         <span>
           {t("cacheUnknownLoss")} {number.format(overall.unknownLoss)}
         </span>
         <span>
-          {t("cacheOutput")} {number.format(overall.uncertainOutput)}
+          {t("cacheOutput")} {quantity(overall.uncertainOutput)}
         </span>
         <span>
-          {t("cacheSummaryBytes")} {number.format(overall.summaryBytes)}
+          {t("cacheSummaryBytes")} {quantity(overall.summaryBytes)}
         </span>
       </div>
       {groups.map(
@@ -166,41 +192,28 @@ function Distribution({
   });
   return (
     <div className="grid min-w-0 gap-1">
-      <Table aria-label={heading}>
-        <TableHeader>
-          <TableRow>
-            <TableHead>{heading}</TableHead>
-            <TableHead>{t("cacheMeasured")}</TableHead>
-            {metrics.map((key) => (
-              <TableHead key={key}>{t("cache_" + key)}</TableHead>
-            ))}
-          </TableRow>
-        </TableHeader>
-        <TableBody>
-          {rows.slice(0, limit).map(([label, group]) => (
-            <TableRow key={label}>
-              <TableCell className="max-w-72 whitespace-normal [overflow-wrap:anywhere]">
-                {purpose ? t("cache_" + label) : label}
-              </TableCell>
-              <TableCell>
-                {group.diagnostics.toLocaleString(locale)} /{" "}
-                {group.attempts.toLocaleString(locale)}
-              </TableCell>
-              {metrics.map((key) => {
-                const row = group[key];
-                return (
-                  <TableCell key={key}>
-                    {row.rate === null
-                      ? t("cacheUnavailable")
-                      : percent.format(row.rate)}{" "}
-                    · {t("cache_" + row.verdict)}
-                  </TableCell>
-                );
-              })}
-            </TableRow>
-          ))}
-        </TableBody>
-      </Table>
+      <ReportTable
+        label={heading}
+        columns={[
+          heading,
+          t("cacheMeasured"),
+          ...metrics.map((key) => t("cache_" + key)),
+        ]}
+        rows={rows.slice(0, limit).map(([label, group]) => [
+          purpose ? t("cache_" + label) : label,
+          group.diagnostics.toLocaleString(locale) +
+            " / " +
+            group.attempts.toLocaleString(locale),
+          ...metrics.map((key) => {
+            const row = group[key];
+            const rate =
+              row.rate === null
+                ? t("cacheUnavailable")
+                : percent.format(row.rate);
+            return rate + " · " + t("cache_" + row.verdict);
+          }),
+        ])}
+      />
       {limit < rows.length && (
         <Button
           className="justify-self-start"

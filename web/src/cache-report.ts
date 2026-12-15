@@ -63,8 +63,12 @@ function group(value: unknown) {
     causes: entries(item.causes, count),
     lost: new Map(entries(item.lost_tokens, count)),
     unknownLoss: count(item.unknown_loss),
-    uncertainOutput: count(item.uncertain_output_tokens),
-    summaryBytes: count(item.summary_bytes),
+    uncertainOutput:
+      item.uncertain_output_tokens === null
+        ? null
+        : count(item.uncertain_output_tokens),
+    summaryBytes:
+      item.summary_bytes === null ? null : count(item.summary_bytes),
   };
 }
 
