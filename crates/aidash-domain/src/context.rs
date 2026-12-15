@@ -130,6 +130,9 @@ pub struct Context {
 		skip_serializing_if = "crate::projection::ProjectionVersion::is_original_native"
 	)]
 	pub native_revision: crate::projection::ProjectionVersion,
+	/// Immutable, local execution policy for Native revision 5 (ADR 0203).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub cache_pin: Option<crate::projection::rollout::Pin>,
 	/// Installed before activation and retained through every execution boundary.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub binding_snapshot: Option<Box<crate::registry::bindings::BindingSnapshot>>,
@@ -246,6 +249,8 @@ struct StoredContext {
 	#[serde(default)]
 	native_revision: crate::projection::ProjectionVersion,
 	#[serde(default)]
+	cache_pin: Option<crate::projection::rollout::Pin>,
+	#[serde(default)]
 	binding_snapshot: Option<Box<crate::registry::bindings::BindingSnapshot>>,
 	#[serde(default)]
 	execution_summary: Option<Box<summary::ExecutionSummary>>,
@@ -322,6 +327,18 @@ impl<'de> Deserialize<'de> for Context {
 	) -> std::result::Result<Self, D::Error> {
 		use serde::de::Error as _;
 		let stored = StoredContext::deserialize(deserializer)?;
+		use crate::projection::ProjectionVersion::{Native, NativeV4, NativeV5};
+		let valid = match (stored.native_revision, stored.cache_pin) {
+			(Native | NativeV4, None) => true,
+			(NativeV5, Some(pin)) => pin.features.rendering,
+			(NativeV4, Some(pin)) => !pin.features.rendering && pin.features != Default::default(),
+			_ => false,
+		};
+		if !valid {
+			return Err(D::Error::custom(
+				"Native cache settings disagree with the pinned rendering",
+			));
+		}
 		let legacy = stored
 			.history
 			.iter()
@@ -383,6 +400,7 @@ impl<'de> Deserialize<'de> for Context {
 			source_deliveries: stored.source_deliveries,
 			source_selections: stored.source_selections,
 			native_revision: stored.native_revision,
+			cache_pin: stored.cache_pin,
 			binding_snapshot: stored.binding_snapshot,
 			legacy_summary: stored.legacy_summary.unwrap_or_default(),
 			execution_summary: stored.execution_summary,

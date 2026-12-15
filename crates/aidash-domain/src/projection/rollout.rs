@@ -1,0 +1,192 @@
+//! Deployment choices are evaluated once, on the executing Node. The graph
+//! pins an immutable model revision and its route, including provider pins.
+use super::ProjectionVersion;
+use crate::{context::Context, registry::EntityRef};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum ImageCap {
+	#[serde(rename = "1")]
+	One,
+	#[serde(rename = "2")]
+	Two,
+	#[serde(rename = "4")]
+	Four,
+	#[serde(rename = "8")]
+	Eight,
+}
+
+impl ImageCap {
+	pub const fn count(self) -> usize {
+		match self {
+			Self::One => 1,
+			Self::Two => 2,
+			Self::Four => 4,
+			Self::Eight => 8,
+		}
+	}
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct Features {
+	pub rendering: bool,
+	/// A request to use a probed route. This never bypasses ADR 0188.
+	pub exposure: bool,
+	pub images: Option<ImageCap>,
+	pub model_calls: bool,
+	pub tool_results: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Route {
+	pub model: EntityRef,
+	pub features: Features,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Pin {
+	pub features: Features,
+	pub salt_version: u32,
+}
+
+impl Context {
+	pub fn cache_features(&self) -> Features {
+		self.cache_pin.map(|pin| pin.features).unwrap_or_default()
+	}
+
+	/// Only the admission constructor calls this before inserting the Run.
+	/// Neither loading nor rechecking the graph can upgrade a resumed Run.
+	pub fn pin_native_cache(&mut self, routes: &[Route], salt_version: u32) {
+		if self.cache_pin.is_some()
+			|| self.native_revision != ProjectionVersion::NativeV4
+			|| !self.history.is_empty()
+			|| self.usage.is_some()
+			|| routes.is_empty()
+		{
+			return;
+		}
+		let Some(selected) = self
+			.binding_snapshot
+			.as_deref()
+			.and_then(|s| s.inherited_model().ok())
+		else {
+			return;
+		};
+		let mut matched = routes.iter().filter(|r| r.model == selected.model);
+		let Some(route) = matched.next() else {
+			return;
+		};
+		if matched.next().is_some() || route.features == Features::default() {
+			return;
+		}
+		if route.features.rendering {
+			self.native_revision = ProjectionVersion::NativeV5;
+		}
+		self.cache_pin = Some(Pin {
+			features: route.features,
+			salt_version,
+		});
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use rstest::rstest;
+
+	#[rstest]
+	#[case(ProjectionVersion::Native)]
+	#[case(ProjectionVersion::NativeV4)]
+	fn older_runs_have_no_new_rendering_or_fields(#[case] revision: ProjectionVersion) {
+		let mut context = Context {
+			native_revision: revision,
+			..Default::default()
+		};
+		let original = serde_json::to_vec(&context).unwrap();
+		context.pin_native_cache(&[], 2);
+		assert_eq!(serde_json::to_vec(&context).unwrap(), original);
+		assert!(
+			serde_json::to_value(context)
+				.unwrap()
+				.get("cache_pin")
+				.is_none()
+		);
+	}
+
+	#[rstest]
+	fn malformed_pins_cannot_change_a_recovered_run() {
+		let mut stored = serde_json::to_value(Context::default()).unwrap();
+		stored["native_revision"] = serde_json::json!("native_v5");
+		assert!(serde_json::from_value::<Context>(stored.clone()).is_err());
+		stored["cache_pin"] =
+			serde_json::json!({"features":{"images":"4","rendering":true},"salt_version":7});
+		let mut recovered: Context = serde_json::from_value(stored.clone()).unwrap();
+		recovered.pin_native_cache(&[], 9);
+		assert_eq!(recovered.cache_pin.unwrap().salt_version, 7);
+		assert_eq!(recovered.cache_features().images, Some(ImageCap::Four));
+		stored["native_revision"] = serde_json::json!("native_v4");
+		assert!(serde_json::from_value::<Context>(stored).is_err());
+	}
+	fn admit(model: EntityRef, routes: &[Route]) -> Context {
+		use crate::registry::bindings::{BINDING_SCHEMA, BindingSnapshot, QualifiedRef};
+		let snapshot = BindingSnapshot {
+			task_model: Some(crate::TaskModel {
+				model,
+				reasoning_effort: None,
+			}),
+			schema_version: BINDING_SCHEMA,
+			agent: QualifiedRef {
+				registry_deployment: String::new(),
+				id: "reader".into(),
+				version: "1.0.0".into(),
+			},
+			remote: false,
+			bindings: vec![],
+			definitions: vec![],
+			agent_plugins: vec![],
+		};
+		let mut context = Context::admitted(snapshot, Default::default());
+		context.pin_native_cache(routes, 7);
+		context
+	}
+
+	#[rstest]
+	#[case(Features{rendering:true,..Features::default()})]
+	#[case(Features{exposure:true,..Features::default()})]
+	#[case(Features{images:Some(ImageCap::Four),..Features::default()})]
+	#[case(Features{model_calls:true,..Features::default()})]
+	#[case(Features{tool_results:true,..Features::default()})]
+	fn rollback_only_changes_new_admissions_for_the_selected_model(#[case] features: Features) {
+		let model = EntityRef {
+			id: "reader-model".into(),
+			version: "1.0.0".into(),
+		};
+		let route = Route {
+			model: model.clone(),
+			features,
+		};
+		let selected = std::slice::from_ref(&route);
+		let run = admit(model.clone(), selected);
+		assert_eq!(run.cache_features(), features);
+		assert_eq!(
+			run.native_revision.number(),
+			if features.rendering { 5 } else { 4 }
+		);
+		let saved = serde_json::to_vec(&run).unwrap();
+		let mut restarted: Context = serde_json::from_slice(&saved).unwrap();
+		restarted.pin_native_cache(&[], 8);
+		assert_eq!(restarted.cache_pin, run.cache_pin);
+		assert_eq!(restarted.cache_pin.unwrap().salt_version, 7);
+		let newer = EntityRef {
+			version: "1.0.1".into(),
+			..model.clone()
+		};
+		assert_eq!(admit(newer, selected).cache_pin, None);
+		assert_eq!(admit(model.clone(), &[]).cache_pin, None);
+		assert_eq!(admit(model, &[route.clone(), route]).cache_pin, None);
+	}
+}

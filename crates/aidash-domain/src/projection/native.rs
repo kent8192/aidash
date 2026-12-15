@@ -1227,6 +1227,18 @@ fn attachments(context: &Context, pinned: &Value) -> Vec<Envelope> {
 }
 
 impl NativeContext {
+	/// Revision 3 and 4 continue grouping all attachments in one message.
+	pub fn stable_attachment_count(&self) -> usize {
+		if self.revision == super::ProjectionVersion::NativeV5 {
+			self.attachments
+				.iter()
+				.position(|entry| entry.source == Source::ExecutionSummary)
+				.unwrap_or(self.attachments.len())
+		} else {
+			self.attachments.len()
+		}
+	}
+
 	/// Canonical chat messages after `system`: the attachment message, the
 	/// history, any trailing Run Message Summary, then volatile media and,
 	/// last, any Harness requirements envelope. Without volatile evidence,
@@ -1244,13 +1256,17 @@ impl NativeContext {
 		let mut messages = Vec::with_capacity(
 			self.history.len() + 2 + usize::from(self.run_message_summary.is_some()),
 		);
-		if !self.attachments.is_empty() {
-			let parts = self
-				.attachments
-				.iter()
-				.map(|envelope| json!({"type": "text", "text": envelope.text()}))
-				.collect();
-			messages.push(json!({"role": "user", "content": Value::Array(parts)}));
+		// A Summary Stage replaces a folded range. Keep it out of the
+		// initial message so folding cannot rewrite the Task or sources.
+		let cut = self.stable_attachment_count();
+		for group in [&self.attachments[..cut], &self.attachments[cut..]] {
+			if !group.is_empty() {
+				let parts = group
+					.iter()
+					.map(|envelope| json!({"type": "text", "text": envelope.text()}))
+					.collect();
+				messages.push(json!({"role": "user", "content": Value::Array(parts)}));
+			}
 		}
 		let mut frames = media.map(Some).collect::<Vec<_>>();
 		let mut tool_media = Vec::new();

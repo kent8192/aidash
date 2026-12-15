@@ -4,6 +4,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 pub mod native;
+pub mod rollout;
 
 #[derive(
 	Debug,
@@ -29,6 +30,8 @@ pub enum ProjectionVersion {
 	/// Native revision 4 is assigned at Run admission. Agent definitions
 	/// continue to select the Native family with the same "native" spelling.
 	NativeV4,
+	/// ADR 0203. Rollout choices are recorded with the Run at admission.
+	NativeV5,
 }
 
 impl ProjectionVersion {
@@ -37,6 +40,7 @@ impl ProjectionVersion {
 		match self {
 			Self::Native => 3,
 			Self::NativeV4 => 4,
+			Self::NativeV5 => 5,
 		}
 	}
 
@@ -50,6 +54,7 @@ impl std::fmt::Display for ProjectionVersion {
 		f.write_str(match self {
 			Self::Native => "native",
 			Self::NativeV4 => "native_v4",
+			Self::NativeV5 => "native_v5",
 		})
 	}
 }

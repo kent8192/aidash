@@ -184,6 +184,56 @@ async fn native_request_bytes_match_the_multi_round_golden_fixture(mut canonical
 #[case::chat(false)]
 #[case::responses(true)]
 #[tokio::test]
+async fn pinned_cache_rendering_keeps_initial_context_on_summary_refresh(
+	mut canonical: Fixture,
+	#[case] responses: bool,
+) {
+	use aidash_domain::projection::rollout::{Features, Pin};
+	Arc::get_mut(&mut canonical.backend.0)
+		.unwrap()
+		.plan_connection = responses;
+	canonical.run.context = multi_round_journal();
+	canonical.run.context.native_revision = ProjectionVersion::NativeV5;
+	canonical.run.context.cache_pin = Some(Pin {
+		features: Features {
+			rendering: true,
+			..Default::default()
+		},
+		salt_version: 1,
+	});
+	let mut rendered = Vec::new();
+	for step in 1..=3 {
+		canonical.run.context.run_message_summary = format!("summary on step {step}");
+		canonical.run.context.run_message_summary_seq = step;
+		assert!(advance_sources(&mut canonical).await.is_err());
+		let request = canonical
+			.backend
+			.0
+			.requests
+			.lock()
+			.unwrap()
+			.last()
+			.unwrap()
+			.clone();
+		let native = native_context(&request);
+		assert_eq!(native.revision, ProjectionVersion::NativeV5);
+		assert!(native.run_message_summary.is_some());
+		rendered.push((
+			request.instructions.clone(),
+			request.tools.clone(),
+			native.attachments.clone(),
+			native.history.clone(),
+		));
+		canonical.run.step += 1;
+	}
+	assert_eq!(rendered[0], rendered[1]);
+	assert_eq!(rendered[1], rendered[2]);
+}
+
+#[rstest]
+#[case::chat(false)]
+#[case::responses(true)]
+#[tokio::test]
 async fn native_steps_extend_the_stable_prefix_message_by_message(
 	mut canonical: Fixture,
 	#[case] plan: bool,

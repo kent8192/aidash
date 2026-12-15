@@ -256,7 +256,7 @@ fn shape(request: &ModelRequest) -> (usize, bool, bool) {
 			(
 				usize::from(tail) + usize::from(summary),
 				summary,
-				!native.attachments.is_empty(),
+				native.stable_attachment_count() > 0,
 			)
 		}
 		ModelContext::Sampling(sampling) => (sampling.sampling_messages.len(), false, false),

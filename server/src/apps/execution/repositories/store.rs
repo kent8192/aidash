@@ -1837,6 +1837,7 @@ impl Store {
 					.then(|| Pinned::new(requester, Position::for_agent(&agent.id)))
 			});
 			let mut context = crate::context::Context::admitted(snapshot, standing);
+			self.pin_native_cache(&mut context);
 			context.role_prompt = role_prompt;
 			// Persist the local execution with the claim; no crash can strand a
 			// claimed task between the control API and its worker queue.
@@ -6568,4 +6569,23 @@ mod gateway_pool_tests;
 /// Deployment opt-in for the role-prompt evaluation. Read only at Run admission.
 pub(crate) fn role_prompts_enabled() -> bool {
 	std::env::var("AIDASH_ROLE_PROMPTS").as_deref() == Ok("true")
+}
+
+impl Store {
+	/// Read only at admission. Missing keys or malformed configuration leave
+	/// the control rendering in place. A resumed Run never reads these flags.
+	pub(crate) fn pin_native_cache(&self, context: &mut crate::context::Context) {
+		let (Some(keys), Ok(config)) = (
+			&self.cache_salt,
+			std::env::var("AIDASH_NATIVE_CACHE_ROLLOUT"),
+		) else {
+			return;
+		};
+		match serde_json::from_str::<Vec<aidash_domain::projection::rollout::Route>>(&config) {
+			Ok(routes) => context.pin_native_cache(&routes, keys.current()),
+			Err(_) => {
+				tracing::warn!("invalid AIDASH_NATIVE_CACHE_ROLLOUT, keeping control rendering")
+			}
+		}
+	}
 }

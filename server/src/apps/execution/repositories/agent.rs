@@ -2053,7 +2053,10 @@ impl ExecutionEnvironment for Environment<'_> {
 		};
 		Ok(aidash_domain::projection::CacheScope {
 			tenant,
-			key_version: keys.current(),
+			key_version: run
+				.context
+				.cache_pin
+				.map_or_else(|| keys.current(), |pin| pin.salt_version),
 		})
 	}
 
