@@ -2348,7 +2348,7 @@ async fn deferred_sandbox_replays_loads_and_unloads_only_between_model_requests(
 	let path = "/api/workbench/test-limits/acme";
 	let current = wb.call("GET", path, Value::Null).await;
 	let mut limits = current["limits"].clone();
-	for field in ["max_input_bytes", "max_total_tokens", "max_steps"] {
+	for field in ["max_input_bytes", "max_steps"] {
 		limits[field] = current["ceilings"][field].clone();
 	}
 	wb.call("PUT", path, limits).await;
