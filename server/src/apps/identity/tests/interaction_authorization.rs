@@ -202,47 +202,12 @@ async fn human_interactions_enforce_tenant_actions_read_visibility_and_actor_att
 	use aidash_server::harness::Harness;
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (mut policy, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
-	// The Conductor's pinned tools leave too little room in the default
-	// fixture model for all 16 concurrent messages plus the replay check.
-	let model = aidash_domain::registry::EntityRef {
-		id: "conversation-model".into(),
-		version: "1.0.0".into(),
-	};
-	let (status, registered) = post(
-		&app,
-		&token,
-		"/api/registry",
-		json!({
-			"id":model.id,"version":model.version,"kind":"model",
-			"name":{"en":"Conversation"},"description":{"en":"Concurrent message fixture"},
-			"config":{"provider":"openai_compatible","model_id":"fixture",
-				"endpoint":"http://127.0.0.1:9/v1","context_window":262144,
-				"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}
-		}),
-	)
-	.await;
-	assert_eq!(status, 200, "{registered}");
-	let (status, approved) = post(
-		&app,
-		&token,
-		"/api/authorization/acme/catalog/approvals",
-		json!({"node":aidash_domain::nodes::NodeName::derived("acme"),
-			"approvals":[{"entry":model,"expected_revision":0,"enabled":true}]}),
-	)
-	.await;
-	assert_eq!(status, 200, "{approved}");
-	let created = start_conducted_handoff(
+	// Leave room for all 16 messages and the replay after pinning the Conductor tools.
+	let (mut policy, token) =
+		bootstrap_subject_with_window(&f, &app, "http://127.0.0.1:9", 262_144).await;
+	let created = start_research_handoff(
 		&f,
 		&token,
-		&aidash_domain::registry::EntityRef {
-			id: "research".into(),
-			version: "1.0.0".into(),
-		},
-		Some(aidash_server::domain::TaskModel {
-			model,
-			reasoning_effort: None,
-		}),
 		"Scoped conversation",
 		"Complete approved work",
 		"Complete approved work",

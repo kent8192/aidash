@@ -351,7 +351,13 @@ impl Scenario {
 			)
 			.into_server_router();
 		let provider = upstream_fixtures::upstream(Arc::new(router)).await;
-		let (mut policy, token) = common::bootstrap_subject(&runtime, &app, &provider.url).await;
+		// Playbook runs carry the results and notices of multiple Tasks as
+		// well as requester follow-ups in the same Conductor context.
+		let (mut policy, token) = if matches!(topology, Start::Playbook(..)) {
+			common::bootstrap_subject_with_window(&runtime, &app, &provider.url, 262_144).await
+		} else {
+			common::bootstrap_subject(&runtime, &app, &provider.url).await
+		};
 		policy["subjects"]["bob"] = json!({"kind":"user"});
 		let mut bundle = serde_json::from_value(policy).unwrap();
 		let node = NodeAddress::derived(runtime.config.deployment.as_str(), "acme");
