@@ -97,6 +97,42 @@ fn say(text: &str) -> Value {
 	json!({"role":"assistant","content":text})
 }
 
+fn message_text_content(content: &Value) -> String {
+	if let Some(s) = content.as_str() {
+		return s.to_owned();
+	}
+	content
+		.as_array()
+		.into_iter()
+		.flatten()
+		.filter_map(|part| part["text"].as_str())
+		.collect::<Vec<_>>()
+		.join("\n")
+}
+
+fn execution_summary_reply(body: &Value, prose: &str) -> Option<Value> {
+	// A continuation can surround the JSON with other user content.
+	let retained = body["messages"]
+		.as_array()?
+		.iter()
+		.rev()
+		.find_map(|message| {
+			let text = message_text_content(&message["content"]);
+			let (_, ids) = text.rsplit_once("\"previous_item_ids\":")?;
+			serde_json::Deserializer::from_str(ids)
+				.into_iter::<Vec<String>>()
+				.next()?
+				.ok()
+		})
+		.expect("Summary Stage input identifies the previously retained items");
+	Some(say(&json!({
+		"retained": retained,
+		"labels": [],
+		"prose": prose
+	})
+	.to_string()))
+}
+
 fn call(name: &str, args: Value) -> Value {
 	json!({"role":"assistant","content":null,"tool_calls":[{
 		"id":Uuid::new_v4().to_string(),"type":"function",
@@ -927,6 +963,16 @@ async fn conductor_discovery_searches_siblings_without_blocking_work(
 		"resources":{"kinds":["node"],"ids":[sibling["address"]]}
 	}));
 	common::replace_policy(&scenario.runtime.store, "acme", policy).await;
+	// Summarizing the discovery cards must not consume the next scripted tool call.
+	scenario.respond_with(|body| {
+		if body["response_format"]["json_schema"]["name"] == "execution_summary" {
+			return execution_summary_reply(
+				body,
+				"Sibling discovery finished. Hand the report to the local researcher.",
+			);
+		}
+		None
+	});
 	load_agent_discovery(&scenario).await;
 	scenario.responses.lock().unwrap().extend([
 		call("agent_discover", json!({})),
@@ -941,10 +987,18 @@ async fn conductor_discovery_searches_siblings_without_blocking_work(
 	]);
 
 	let run = scenario.advance_until(|run| run.recovery.team_wait).await;
-	let discoveries = run
-		.context
-		.events()
-		.filter_map(|event| match event {
+	// Compaction can remove earlier cards from the working context.
+	let journal = aidash_application::ports::execution::ExecutionStore::context_journal(
+		&scenario.runtime.store.for_run(TEST_FIXTURE),
+		run.id,
+		1,
+		run.context.journal.head,
+	)
+	.await
+	.unwrap();
+	let discoveries = journal
+		.iter()
+		.filter_map(|entry| match &entry.event {
 			aidash_domain::context::ContextEvent::Tool { call, result, .. }
 				if call.name == "agent_discover" =>
 			{
