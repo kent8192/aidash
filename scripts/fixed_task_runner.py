@@ -286,10 +286,20 @@ def tool_calls_from(context):
 
 
 def final_answer(api, token, thread, run):
-    """The published final answer: the Run's output artifact, else its final context text."""
+    """Read the completion published by this Run to the user's Thread."""
     detail = api.get(f"/api/threads/{thread}", token)
+    if "messages" in detail:
+        for message in reversed(detail["messages"]):
+            completion = message.get("completion")
+            if (message.get("run_id") == run["id"] and isinstance(completion, dict)
+                    and run.get("task_id") and completion.get("task_id") == run["task_id"]):
+                content = message.get("content")
+                return content if isinstance(content, str) and content else None
+        return None
+    # Legacy Nodes predate Completion Messages.
     produced = [artifact for artifact in detail.get("artifacts", [])
-                if artifact.get("run_id") == run["id"] or artifact.get("task_id") == run.get("task_id")]
+                if artifact.get("run_id") == run["id"] or
+                (not artifact.get("run_id") and run.get("task_id") and artifact.get("task_id") == run["task_id"])]
     for artifact in reversed(produced):
         content = artifact.get("content")
         if isinstance(content, dict):

@@ -1360,6 +1360,23 @@ class FakeNode:
 
 
 class ExperimentNodeContractTest(unittest.TestCase):
+    def test_grade_only_the_published_completion_for_this_run_and_task(self):
+        messages = []
+        def call(method, path, body, token, timeout=None):
+            self.assertEqual((method, path, token), ("GET", "/api/threads/thread", "subject"))
+            return 200, {"messages": messages}
+        api = runner.Api(call, "administrator")
+        run = {"id": "run", "task_id": "task", "context": {"final": "unpublished text"}}
+        messages.extend([
+            {"run_id": "run", "content": "intermediate text"},
+            {"run_id": "retry", "completion": {"task_id": "task"}, "content": "other run"},
+            {"run_id": "run", "completion": {"task_id": "child"}, "content": "other task"},
+            {"completion": {"task_id": "task"}, "content": "manual completion"},
+        ])
+        self.assertIsNone(runner.final_answer(api, "subject", "thread", run))
+        messages.insert(1, {"run_id": "run", "completion": {"task_id": "task"}, "content": "published"})
+        self.assertEqual(runner.final_answer(api, "subject", "thread", run), "published")
+
     def test_policy_subjects_and_catalog_approval_use_the_assigned_node(self):
         requests = []
         def call(method, path, body, token, timeout=None):
