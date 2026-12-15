@@ -43,8 +43,15 @@ pub struct Thread {
 	pub node_readable: bool,
 	#[field(null = true)]
 	pub card_number: Option<i64>,
-	#[field(null = true)]
-	pub card_thread_id: Option<uuid::Uuid>,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "threads_card_fkey",
+		db_index = false,
+		on_delete = Cascade,
+		null = true
+	)]
+	pub card_thread: ForeignKeyField<crate::apps::workspaces::models::Thread>,
 	#[field(null = true)]
 	pub closed_at: Option<DateTime<Utc>>,
 	/// When its Root Task entered failed. Cleared when the Root leaves failed,
