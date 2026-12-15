@@ -2,28 +2,6 @@
 // Run Inputs and Publications (ADR 0218, #1733, #1729).
 use reinhardt::db::migrations::prelude::*;
 
-fn resource_kind_values() -> Vec<ModelEnumValue> {
-	vec![
-		ModelEnumValue::String("artifact".into()),
-		ModelEnumValue::String("attachment".into()),
-		ModelEnumValue::String("conversation".into()),
-		ModelEnumValue::String("drive_file".into()),
-		ModelEnumValue::String("generation".into()),
-		ModelEnumValue::String("memory".into()),
-		ModelEnumValue::String("message".into()),
-		ModelEnumValue::String("run".into()),
-		ModelEnumValue::String("task".into()),
-		ModelEnumValue::String("workspace_events".into()),
-	]
-}
-
-fn resource_kind_domain() -> FieldDomain {
-	FieldDomain::Enum {
-		repr: ModelEnumRepr::String,
-		values: resource_kind_values(),
-	}
-}
-
 pub(super) fn migration() -> Migration {
 	Migration::new("0182_run_inputs", "identity")
 		.add_dependency("identity", "0181_merge_topology_and_model_relations")
@@ -52,7 +30,21 @@ pub(super) fn migration() -> Migration {
 			constraint: Constraint::EnumDomain {
 				name: "authorization_run_reads_resource_kind_model_enum_check".into(),
 				column: "resource_kind".into(),
-				domain: resource_kind_domain(),
+				domain: FieldDomain::Enum {
+					repr: ModelEnumRepr::String,
+					values: vec![
+						ModelEnumValue::String("artifact".into()),
+						ModelEnumValue::String("attachment".into()),
+						ModelEnumValue::String("conversation".into()),
+						ModelEnumValue::String("drive_file".into()),
+						ModelEnumValue::String("generation".into()),
+						ModelEnumValue::String("memory".into()),
+						ModelEnumValue::String("message".into()),
+						ModelEnumValue::String("run".into()),
+						ModelEnumValue::String("task".into()),
+						ModelEnumValue::String("workspace_events".into()),
+					],
+				},
 			},
 		})
 		.add_operation(Operation::CreateTable {
@@ -65,7 +57,21 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("resource_kind", FieldType::Text)
 					.with_not_null(true)
 					.with_primary_key(true)
-					.with_domain_option(Some(resource_kind_domain())),
+					.with_domain_option(Some(FieldDomain::Enum {
+						repr: ModelEnumRepr::String,
+						values: vec![
+							ModelEnumValue::String("artifact".into()),
+							ModelEnumValue::String("attachment".into()),
+							ModelEnumValue::String("conversation".into()),
+							ModelEnumValue::String("drive_file".into()),
+							ModelEnumValue::String("generation".into()),
+							ModelEnumValue::String("memory".into()),
+							ModelEnumValue::String("message".into()),
+							ModelEnumValue::String("run".into()),
+							ModelEnumValue::String("task".into()),
+							ModelEnumValue::String("workspace_events".into()),
+						],
+					})),
 				ColumnDefinition::new("run_id", FieldType::Uuid)
 					.with_not_null(true)
 					.with_primary_key(true),
@@ -77,7 +83,21 @@ pub(super) fn migration() -> Migration {
 				Constraint::EnumDomain {
 					name: "authorization_run_inputs_resource_kind_model_enum_check".into(),
 					column: "resource_kind".into(),
-					domain: resource_kind_domain(),
+					domain: FieldDomain::Enum {
+						repr: ModelEnumRepr::String,
+						values: vec![
+							ModelEnumValue::String("artifact".into()),
+							ModelEnumValue::String("attachment".into()),
+							ModelEnumValue::String("conversation".into()),
+							ModelEnumValue::String("drive_file".into()),
+							ModelEnumValue::String("generation".into()),
+							ModelEnumValue::String("memory".into()),
+							ModelEnumValue::String("message".into()),
+							ModelEnumValue::String("run".into()),
+							ModelEnumValue::String("task".into()),
+							ModelEnumValue::String("workspace_events".into()),
+						],
+					},
 				},
 				Constraint::ForeignKey {
 					name: "authorization_run_inputs_tenant_root_fkey".into(),
@@ -106,7 +126,21 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("resource_kind", FieldType::Text)
 					.with_not_null(true)
 					.with_primary_key(true)
-					.with_domain_option(Some(resource_kind_domain())),
+					.with_domain_option(Some(FieldDomain::Enum {
+						repr: ModelEnumRepr::String,
+						values: vec![
+							ModelEnumValue::String("artifact".into()),
+							ModelEnumValue::String("attachment".into()),
+							ModelEnumValue::String("conversation".into()),
+							ModelEnumValue::String("drive_file".into()),
+							ModelEnumValue::String("generation".into()),
+							ModelEnumValue::String("memory".into()),
+							ModelEnumValue::String("message".into()),
+							ModelEnumValue::String("run".into()),
+							ModelEnumValue::String("task".into()),
+							ModelEnumValue::String("workspace_events".into()),
+						],
+					})),
 				ColumnDefinition::new("subnode_handoff", FieldType::Boolean).with_not_null(true),
 				ColumnDefinition::new("tenant", FieldType::Text).with_not_null(true),
 				ColumnDefinition::new("thread_id", FieldType::Uuid).with_not_null(true),
@@ -115,7 +149,21 @@ pub(super) fn migration() -> Migration {
 				Constraint::EnumDomain {
 					name: "authorization_publications_resource_kind_model_enum_check".into(),
 					column: "resource_kind".into(),
-					domain: resource_kind_domain(),
+					domain: FieldDomain::Enum {
+						repr: ModelEnumRepr::String,
+						values: vec![
+							ModelEnumValue::String("artifact".into()),
+							ModelEnumValue::String("attachment".into()),
+							ModelEnumValue::String("conversation".into()),
+							ModelEnumValue::String("drive_file".into()),
+							ModelEnumValue::String("generation".into()),
+							ModelEnumValue::String("memory".into()),
+							ModelEnumValue::String("message".into()),
+							ModelEnumValue::String("run".into()),
+							ModelEnumValue::String("task".into()),
+							ModelEnumValue::String("workspace_events".into()),
+						],
+					},
 				},
 				Constraint::ForeignKey {
 					name: "authorization_publications_tenant_root_fkey".into(),
