@@ -204,7 +204,7 @@ impl GenerationVisibility for Scope {
 	async fn task(&mut self, _id: Uuid, _thread: Uuid) -> Result<Option<Task>> {
 		panic!("foreign request must not query a local task")
 	}
-	async fn task_visible(&mut self, _task: &Task) -> Result<bool> {
+	async fn person_visible_task(&mut self, _task: &Task) -> Result<bool> {
 		panic!("foreign request has a qualified remote task")
 	}
 	async fn decide(&mut self, resource: &Resource, action: &str) -> Result<bool> {

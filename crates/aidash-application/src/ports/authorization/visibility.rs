@@ -70,6 +70,9 @@ pub trait LocalRunVisibilityScope: Send + RowOutcome {
 	async fn memory_resource(&mut self, run: &RunMetadata, thread: &Resource) -> Result<Resource>;
 	async fn task(&mut self, run: &RunMetadata) -> Result<Option<Task>>;
 	async fn task_visible(&mut self, task: &Task) -> Result<bool>;
+	async fn person_visible_task(&mut self, task: &Task) -> Result<bool> {
+		self.task_visible(task).await
+	}
 	async fn decide(&mut self, resource: &Resource, action: &str) -> Result<bool>;
 	async fn human_reads(&mut self, thread: Uuid, run: Uuid) -> Result<bool>;
 	async fn core_area_visible(&mut self, run: Uuid) -> Result<bool>;

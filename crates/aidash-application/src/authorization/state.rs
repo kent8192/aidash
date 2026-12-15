@@ -99,7 +99,7 @@ pub async fn state(
 			continue;
 		}
 		scope.begin_row();
-		let allowed = scope.task_visible(&row).await?;
+		let allowed = scope.person_visible_task(&row).await?;
 		let silence = scope.take_row_silence();
 		if unconfirmed.settle(silence, Kind::Task, row.thread_id, allowed) {
 			thread_ids.push(row.thread_id);
@@ -113,7 +113,7 @@ pub async fn state(
 			continue;
 		}
 		scope.begin_row();
-		let allowed = scope.run_visible(&row.metadata).await?;
+		let allowed = scope.person_visible_run(&row.metadata).await?;
 		let silence = scope.take_row_silence();
 		if unconfirmed.settle(silence, Kind::Run, row.metadata.thread_id, allowed) {
 			thread_ids.push(row.metadata.thread_id);

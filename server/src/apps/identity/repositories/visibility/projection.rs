@@ -74,8 +74,17 @@ pub(crate) fn event_scope(include_marketplace: bool, tenant: &str, threads: &[Uu
 }
 #[async_trait]
 impl ThreadProjection for Reads<'_> {
-	async fn task_visible(&mut self, row: &Task) -> Result<bool> {
-		Box::pin(self.access.task_visible(row))
+	async fn ledger(&mut self) -> Result<Option<aidash_domain::provenance::Ledger>> {
+		let Some(run) = self.access.read_run else {
+			return Ok(None);
+		};
+		crate::apps::identity::services::run_inputs::ledger(&mut **self.access.tx, run)
+			.await
+			.map(Some)
+			.map_err(Into::into)
+	}
+	async fn person_visible_task(&mut self, row: &Task) -> Result<bool> {
+		Box::pin(self.access.person_visible_task(row))
 			.await
 			.map_err(Into::into)
 	}
@@ -86,8 +95,8 @@ impl ThreadProjection for Reads<'_> {
 	) -> Result<Vec<aidash_domain::media::MessageAttachment>> {
 		super::attachment_metadata(self.access, thread, messages).await
 	}
-	async fn message_visible(&mut self, row: &Message) -> Result<bool> {
-		Box::pin(self.access.message_visible(row))
+	async fn person_visible_message(&mut self, row: &Message) -> Result<bool> {
+		Box::pin(self.access.person_visible_message(row))
 			.await
 			.map_err(Into::into)
 	}

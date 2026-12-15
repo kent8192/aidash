@@ -111,8 +111,17 @@ impl ThreadRecordScope for Reads<'_> {
 			.await
 			.map_err(Into::into)
 	}
-	async fn task_visible(&mut self, row: &Task) -> Result<bool> {
-		Box::pin(self.access.task_visible(row))
+	async fn ledger(&mut self) -> Result<Option<aidash_domain::provenance::Ledger>> {
+		let Some(run) = self.access.read_run else {
+			return Ok(None);
+		};
+		crate::apps::identity::services::run_inputs::ledger(&mut **self.access.tx, run)
+			.await
+			.map(Some)
+			.map_err(Into::into)
+	}
+	async fn person_visible_task(&mut self, row: &Task) -> Result<bool> {
+		Box::pin(self.access.person_visible_task(row))
 			.await
 			.map_err(Into::into)
 	}
@@ -123,8 +132,8 @@ impl ThreadRecordScope for Reads<'_> {
 	) -> Result<Vec<aidash_domain::media::MessageAttachment>> {
 		super::attachment_metadata(self.access, thread, messages).await
 	}
-	async fn message_visible(&mut self, row: &Message) -> Result<bool> {
-		Box::pin(self.access.message_visible(row))
+	async fn person_visible_message(&mut self, row: &Message) -> Result<bool> {
+		Box::pin(self.access.person_visible_message(row))
 			.await
 			.map_err(Into::into)
 	}
@@ -373,6 +382,15 @@ crate::native_record!(ChildTaskSummaryRow {
 
 #[async_trait]
 impl ChildSummaryScope for Reads<'_> {
+	async fn ledger(&mut self) -> Result<Option<aidash_domain::provenance::Ledger>> {
+		let Some(run) = self.access.read_run else {
+			return Ok(None);
+		};
+		crate::apps::identity::services::run_inputs::ledger(&mut **self.access.tx, run)
+			.await
+			.map(Some)
+			.map_err(Into::into)
+	}
 	async fn thread(&mut self, id: Uuid) -> Result<Resource> {
 		self.access.thread(id).await.map_err(Into::into)
 	}
@@ -385,12 +403,12 @@ impl ChildSummaryScope for Reads<'_> {
 	async fn visible(
 		&mut self,
 		thread: &Resource,
-		thread_id: Uuid,
+		_thread_id: Uuid,
 		id: Uuid,
 		created_by: &str,
 	) -> Result<bool> {
 		self.access
-			.task_summary_visible(thread, thread_id, id, created_by)
+			.person_visible_task_summary(thread, id, created_by)
 			.await
 			.map_err(Into::into)
 	}

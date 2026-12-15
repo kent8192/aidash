@@ -11,6 +11,6 @@ pub trait GenerationVisibility: Send {
 	fn resource(&self, kind: &str, id: &str, attributes: Value) -> Resource;
 	async fn thread(&mut self, id: Uuid) -> Result<Resource>;
 	async fn task(&mut self, id: Uuid, thread: Uuid) -> Result<Option<Task>>;
-	async fn task_visible(&mut self, task: &Task) -> Result<bool>;
+	async fn person_visible_task(&mut self, task: &Task) -> Result<bool>;
 	async fn decide(&mut self, resource: &Resource, action: &str) -> Result<bool>;
 }

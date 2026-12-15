@@ -359,8 +359,6 @@ pub(crate) struct Access {
 	/// Run it is checking, and what each Run opens.
 	pub(crate) recheck_threads: Vec<Vec<Uuid>>,
 	pub(crate) subnode_threads: std::collections::BTreeMap<Uuid, Vec<(Uuid, bool)>>,
-	/// Which Run created the Subnode that owns a Thread, if any.
-	pub(crate) subnode_creators: std::collections::BTreeMap<Uuid, Option<Uuid>>,
 	pub tx: AccessTransaction,
 	pub identity: SubjectIdentity,
 	pub snapshot: Snapshot,
@@ -730,7 +728,6 @@ impl Access {
 			dependency_frontier: None,
 			recheck_threads: Default::default(),
 			subnode_threads: Default::default(),
-			subnode_creators: Default::default(),
 			wire,
 			node_id: node.to_owned(),
 			node: None,
@@ -944,7 +941,6 @@ impl Access {
 			dependency_frontier: None,
 			recheck_threads: Default::default(),
 			subnode_threads: Default::default(),
-			subnode_creators: Default::default(),
 			wire: lease.wire.clone(),
 			node_id: lease.node_id.clone(),
 			node: lease.node.clone(),

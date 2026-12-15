@@ -11,6 +11,7 @@ use aidash_application::{
 use aidash_domain::{
 	Conversation, Message, RunMetadata, Task,
 	generation::requests::Request,
+	provenance::{Content, ContentKind, Journal, Policy, Read as ProvenanceRead},
 	registry::{EntityRef, bindings::BindingSnapshot},
 };
 use async_trait::async_trait;
@@ -72,6 +73,166 @@ fn inspection_snapshot(mut snapshot: Value) -> serde_json::Result<BindingSnapsho
 	}
 	serde_json::from_value(snapshot)
 }
+#[async_trait]
+trait JournalAccess: ReadProvenanceScope {
+	fn access_mut(&mut self) -> &mut crate::apps::identity::services::access::Access;
+}
+
+impl JournalAccess for Reads<'_> {
+	fn access_mut(&mut self) -> &mut crate::apps::identity::services::access::Access {
+		self.access
+	}
+}
+
+impl JournalAccess for NativeReads<'_> {
+	fn access_mut(&mut self) -> &mut crate::apps::identity::services::access::Access {
+		self.access
+	}
+}
+
+async fn load_journal_producers(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	tenant: &str,
+	sources: &[RecordedRead],
+) -> NativeResult<std::collections::BTreeMap<(String, Uuid), Uuid>> {
+	let mut map = std::collections::BTreeMap::new();
+	if sources.is_empty() {
+		return Ok(map);
+	}
+	const CHUNK: usize = 512;
+	let ids: Vec<Uuid> = sources
+		.iter()
+		.map(|(_, _, id)| *id)
+		.collect::<std::collections::BTreeSet<_>>()
+		.into_iter()
+		.collect();
+	for chunk in ids.chunks(CHUNK) {
+		let query = Query::select()
+			.columns(["resource_kind", "resource_id", "producer_run_id"].map(Alias::new))
+			.from(Alias::new("authorization_publications"))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+			.and_where(Expr::col("resource_id").is_in(chunk.iter().copied().map(Expr::value)))
+			.and_where(Expr::col("producer_run_id").is_not_null())
+			.to_string(PostgresQueryBuilder);
+		let rows: Vec<(String, Uuid, Uuid)> = crate::database::native::query_as(&query)
+			.columns(&["resource_kind", "resource_id", "producer_run_id"])
+			.fetch_all(&mut *tx)
+			.await?;
+		for (kind, id, producer) in rows {
+			map.insert((kind, id), producer);
+		}
+	}
+	Ok(map)
+}
+
+async fn build_scope_journal<S: JournalAccess>(scope: &mut S, run: Uuid) -> Result<Journal> {
+	if !scope.first_visit(run) {
+		return Ok(Journal {
+			run,
+			gates: Policy::Allowed,
+			reads: Vec::new(),
+			ledger: Default::default(),
+		});
+	}
+	let opened = scope.open_run_reads(run).await?;
+	let outer = scope.enter_run(run);
+	let result = async {
+		let ledger =
+			crate::apps::identity::services::run_inputs::ledger(&mut **scope.access_mut().tx, run)
+				.await
+				.map_err(aidash_application::Error::from)?;
+		let gates = aidash_application::authorization::visibility::provenance::evaluate_run_gates(
+			scope, run,
+		)
+		.await?;
+		if matches!(gates, Policy::Revoked { .. }) {
+			return Ok(Journal {
+				run,
+				gates,
+				reads: Vec::new(),
+				ledger,
+			});
+		}
+		let sources = scope.sources(run).await?;
+		scope.prepare_sources(&sources).await?;
+		let tenant = scope.access_mut().identity.tenant.clone();
+		let producers_map = load_journal_producers(&mut **scope.access_mut().tx, &tenant, &sources)
+			.await
+			.map_err(aidash_application::Error::from)?;
+		let mut reads = Vec::with_capacity(sources.len());
+		for (thread, kind, id) in sources {
+			let Some(content_kind) = ContentKind::parse(&kind) else {
+				return Ok(Journal {
+					run,
+					gates: Policy::Revoked {
+						check: kind,
+						subject: id.to_string(),
+					},
+					reads: Vec::new(),
+					ledger,
+				});
+			};
+			let content = Content::new(content_kind, id);
+			if ledger.outputs.contains(&content) {
+				reads.push(ProvenanceRead {
+					content,
+					policy: Policy::Allowed,
+					producers: Vec::new(),
+				});
+				continue;
+			}
+			if !ledger.inputs.contains_key(&content) {
+				reads.push(ProvenanceRead {
+					content,
+					policy: Policy::Allowed,
+					producers: Vec::new(),
+				});
+				break;
+			}
+			let policy =
+				aidash_application::authorization::visibility::provenance::evaluate_read_policy(
+					scope, thread, &kind, id,
+				)
+				.await?;
+			let revoked = matches!(policy, Policy::Revoked { .. });
+			let walk_producer = !revoked
+				&& ledger.inputs.get(&content) == Some(&aidash_domain::provenance::Walk::Producer);
+			let mut producers: Vec<Uuid> = if walk_producer {
+				producers_map
+					.get(&(kind, id))
+					.copied()
+					.into_iter()
+					.collect()
+			} else {
+				Vec::new()
+			};
+			if walk_producer && content_kind == ContentKind::Run && !producers.contains(&id) {
+				producers.push(id);
+			}
+			reads.push(ProvenanceRead {
+				content,
+				policy,
+				producers,
+			});
+			if revoked {
+				break;
+			}
+		}
+		Ok(Journal {
+			run,
+			gates,
+			reads,
+			ledger,
+		})
+	}
+	.await;
+	scope.leave_run(outer);
+	if opened {
+		scope.close_run_reads();
+	}
+	result
+}
+
 #[async_trait]
 impl ReadProvenanceScope for Reads<'_> {
 	async fn output_producers(
@@ -299,11 +460,8 @@ impl ReadProvenanceScope for Reads<'_> {
 		.await;
 		result.map_err(Into::into)
 	}
-	async fn own_outputs(&mut self, run: Uuid) -> Result<std::collections::BTreeSet<RecordedRead>> {
-		crate::apps::identity::models::AuthorizationRunOutput::of_run(self.access.tx.as_mut(), run)
-			.await
-			.map(|rows| rows.into_iter().collect())
-			.map_err(Into::into)
+	async fn journal(&mut self, run: Uuid) -> Result<Journal> {
+		build_scope_journal(self, run).await
 	}
 	async fn sources(&mut self, run: Uuid) -> Result<Vec<RecordedRead>> {
 		if let Some(sources) = self.access.state_sources(run) {
@@ -614,11 +772,8 @@ impl ReadProvenanceScope for NativeReads<'_> {
 			.await
 			.map_err(Into::into)
 	}
-	async fn own_outputs(&mut self, run: Uuid) -> Result<std::collections::BTreeSet<RecordedRead>> {
-		crate::apps::identity::models::AuthorizationRunOutput::of_run(self.access.tx.as_mut(), run)
-			.await
-			.map(|rows| rows.into_iter().collect())
-			.map_err(Into::into)
+	async fn journal(&mut self, run: Uuid) -> Result<Journal> {
+		build_scope_journal(self, run).await
 	}
 	async fn sources(&mut self, run: Uuid) -> Result<Vec<RecordedRead>> {
 		crate::apps::identity::models::AuthorizationRunRead::for_run(self.access.tx.as_mut(), run)

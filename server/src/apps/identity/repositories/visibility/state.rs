@@ -290,8 +290,11 @@ impl ThreadStateScope for StateReads<'_> {
 			.await
 			.map_err(Into::into)
 	}
-	async fn task_visible(&mut self, row: &Task) -> Result<bool> {
-		self.access.task_visible(row).await.map_err(Into::into)
+	async fn person_visible_task(&mut self, row: &Task) -> Result<bool> {
+		self.access
+			.person_visible_task(row)
+			.await
+			.map_err(Into::into)
 	}
 	async fn prepare_runs(&mut self, runs: &[RunMetadata]) -> Result<()> {
 		self.access
@@ -299,8 +302,11 @@ impl ThreadStateScope for StateReads<'_> {
 			.await
 			.map_err(Into::into)
 	}
-	async fn run_visible(&mut self, row: &RunMetadata) -> Result<bool> {
-		self.access.run_visible(row).await.map_err(Into::into)
+	async fn person_visible_run(&mut self, row: &RunMetadata) -> Result<bool> {
+		self.access
+			.person_visible_run(row.clone())
+			.await
+			.map_err(Into::into)
 	}
 	async fn visible_run(&mut self, id: Uuid) -> Result<Option<RunInspection>> {
 		match crate::apps::identity::repositories::execution::details::visible_within_state(

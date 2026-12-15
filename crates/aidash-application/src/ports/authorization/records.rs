@@ -1,6 +1,8 @@
 //! Single records and child summaries keep the caller's authority and read journal.
 use crate::{Error, Result};
-use aidash_domain::{Event, Message, Task, TaskStatus, Thread, ThreadSnapshot, policy::Resource};
+use aidash_domain::{
+	Event, Message, Task, TaskStatus, Thread, ThreadSnapshot, policy::Resource, provenance::Ledger,
+};
 use async_trait::async_trait;
 use uuid::Uuid;
 #[async_trait]
@@ -23,9 +25,12 @@ pub trait ThreadRecordScope: Send {
 	) -> Result<Option<aidash_domain::media::AttachmentRecord>>;
 
 	async fn event_record(&mut self, thread_id: Uuid, id: Uuid) -> Result<Option<Event>>;
-	async fn task_visible(&mut self, row: &Task) -> Result<bool>;
+	async fn ledger(&mut self) -> Result<Option<Ledger>> {
+		Ok(None)
+	}
+	async fn person_visible_task(&mut self, row: &Task) -> Result<bool>;
 
-	async fn message_visible(&mut self, row: &Message) -> Result<bool>;
+	async fn person_visible_message(&mut self, row: &Message) -> Result<bool>;
 	/// Attachment metadata for already authorized messages, never bytes.
 	async fn message_attachments(
 		&mut self,
@@ -52,6 +57,9 @@ pub struct ChildTaskRecord {
 }
 #[async_trait]
 pub trait ChildSummaryScope: Send + super::visibility::RowOutcome {
+	async fn ledger(&mut self) -> Result<Option<Ledger>> {
+		Ok(None)
+	}
 	async fn thread(&mut self, id: Uuid) -> Result<Resource>;
 	async fn require(&mut self, resource: &Resource, action: &str) -> Result<()>;
 	async fn children(

@@ -175,10 +175,10 @@ impl ThreadStateScope for Scope {
 			unconfirmed: Tally::new(),
 		})
 	}
-	async fn task_visible(&mut self, _: &Task) -> Result<bool> {
+	async fn person_visible_task(&mut self, _: &Task) -> Result<bool> {
 		Ok(true)
 	}
-	async fn run_visible(&mut self, row: &RunMetadata) -> Result<bool> {
+	async fn person_visible_run(&mut self, row: &RunMetadata) -> Result<bool> {
 		if self.silent_runs.contains(&row.id) {
 			self.silence = Some(SILENT_NODE.into());
 			return Ok(false);

@@ -2943,9 +2943,9 @@ async fn refresh_drops_an_interrupted_members_read_walk(#[future] database: Data
 			.unwrap()
 			.unwrap();
 		assert_eq!(scope.enter_run(member), None);
-		message
+		let _ = message;
 	};
-	assert!(access.message_delivery_visible(&message).await.unwrap());
+	assert_eq!(access.walking_run, Some(member));
 	assert!(access.recheck_reaches(opened));
 
 	// A cancelled walk never reached leave_run or close_run_reads. Resume the original worker.
@@ -2953,7 +2953,7 @@ async fn refresh_drops_an_interrupted_members_read_walk(#[future] database: Data
 	access.refresh_execution(fixture.run).await.unwrap();
 
 	assert_eq!(access.read_run, Some(fixture.run));
-	assert!(!access.message_delivery_visible(&message).await.unwrap());
+	assert_eq!(access.walking_run, None);
 	assert!(!access.recheck_reaches(opened));
 	assert!(access.run_reads_visible(fixture.run).await.unwrap());
 	access.finish(Ok(())).await.unwrap();
@@ -3230,12 +3230,11 @@ async fn one_walk_batches_exchange_delivery_and_repeated_run_metadata(
 			if kind != "message" {
 				continue;
 			}
-			let message = crate::bootstrap::run_visibility_scope(&mut access)
+			let _message = crate::bootstrap::run_visibility_scope(&mut access)
 				.source_message(*id, *thread)
 				.await
 				.unwrap()
 				.unwrap();
-			assert!(access.message_delivery_visible(&message).await.unwrap());
 			let mut scope = crate::bootstrap::run_visibility_scope(&mut access);
 			assert_eq!(
 				scope.source_run(f.run, f.thread).await.unwrap().unwrap().id,

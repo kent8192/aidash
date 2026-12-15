@@ -45,13 +45,13 @@ pub trait ThreadStateScope: Send + RowOutcome {
 	async fn prepare_tasks(&mut self, _tasks: &[Task]) -> Result<()> {
 		Ok(())
 	}
-	async fn task_visible(&mut self, task: &Task) -> Result<bool>;
+	async fn person_visible_task(&mut self, task: &Task) -> Result<bool>;
 
 	/// Prepare candidate rows for the state window without changing visibility rules.
 	async fn prepare_runs(&mut self, _runs: &[RunMetadata]) -> Result<()> {
 		Ok(())
 	}
-	async fn run_visible(&mut self, run: &RunMetadata) -> Result<bool>;
+	async fn person_visible_run(&mut self, run: &RunMetadata) -> Result<bool>;
 	async fn visible_run(&mut self, id: Uuid) -> Result<Option<RunInspection>>;
 	/// [`Self::visible_run`] for each of `ids`, decided together where the adapter
 	/// can, so the reads do not grow with the number of Runs. Beside them, the
