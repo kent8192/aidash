@@ -87,9 +87,18 @@ pub enum Event {
 	StintEnded {
 		stint_id: Uuid,
 	},
+	/// A copy of the Layer is needed (child placement or Stint rebase) without
+	/// blocking under a Space lock (#1735).
+	CopyNeeded {
+		id: Uuid,
+	},
+	/// Ask the Runner to stop an idle Pod (`quiesce_layer`) before capturing a
+	/// copy for Stint rebase (#1735).
+	IdleStop,
 	/// A snapshot request failed. `counted` is false when the Runner was
 	/// unreachable.
 	SaveFailed {
+		task_generation: NonZeroU64,
 		checkpoint: CheckpointKey,
 		counted: bool,
 	},
@@ -130,6 +139,8 @@ impl Event {
 			Self::TaskEnded { .. } => "task_ended",
 			Self::HandedOver { .. } => "handed_over",
 			Self::StintEnded { .. } => "stint_ended",
+			Self::CopyNeeded { .. } => "copy_needed",
+			Self::IdleStop => "idle_stop",
 			Self::SaveFailed { .. } => "save_failed",
 			Self::CopyChecked { .. } => "copy_checked",
 			Self::SaveAgain => "save_again",
@@ -159,6 +170,10 @@ pub enum Command {
 		fresh: bool,
 	},
 	StopPod {
+		pod_generation: NonZeroU64,
+	},
+	/// Ask the Runner to stop the Pod only if no process is live (`quiesce_layer`).
+	IdleStop {
 		pod_generation: NonZeroU64,
 	},
 	/// Delete an incarnation that ended without proof it stopped.
@@ -266,6 +281,17 @@ impl Slot {
 			.find(|c| c.state == CheckpointState::Saved)
 	}
 
+	/// A delayed idle stop must never quiesce a replacement Pod.
+	pub fn can_stop_idle(&self, generation: NonZeroU64) -> bool {
+		self.layer.state == LayerState::Active
+			&& self.layer.has_volume
+			&& self.layer.claim_uid.is_some()
+			&& self.pod.as_ref().is_some_and(|p| {
+				p.generation == generation
+					&& matches!(p.state, PodState::Provisioning | PodState::Running)
+			})
+	}
+
 	fn final_key(&self) -> CheckpointKey {
 		CheckpointKey::Final(self.layer.task_generation)
 	}
@@ -330,30 +356,28 @@ impl Run {
 			},
 			Event::TaskEnded { stop_at } => self.task_ended(*stop_at),
 			Event::HandedOver { task_id } => self.hand_over(*task_id),
-			Event::StintEnded { stint_id } => {
-				// A Stint ran in a Pod that reported its volume.
-				let layer = &self.slot.layer;
-				if !(layer.has_volume && layer.claim_uid.is_some() && state == LayerState::Active) {
-					self.ignore(Ignored::Unexpected);
+			Event::StintEnded { stint_id } => self.request_copy(CheckpointKey::Stint(*stint_id)),
+			Event::CopyNeeded { id } => self.request_copy(CheckpointKey::Copy(*id)),
+			Event::IdleStop => {
+				if let Some(pod_generation) = self.slot.pod.as_ref().map(|p| p.generation)
+					&& self.slot.can_stop_idle(pod_generation)
+				{
+					self.commands.push(Command::IdleStop { pod_generation });
 				} else {
-					let key = CheckpointKey::Stint(*stint_id);
-					if self.slot.checkpoints.iter().any(|c| c.key == key) {
-						self.ignore(Ignored::Duplicate);
-					} else {
-						let mut checkpoint = Checkpoint::pending(key);
-						checkpoint.request(self.now);
-						self.slot.checkpoints.push(checkpoint);
-						self.commands.push(Command::TakeSnapshot {
-							checkpoint: key,
-							task_generation: self.slot.layer.task_generation,
-						});
-					}
+					self.ignore(Ignored::Unexpected);
 				}
 			}
 			Event::SaveFailed {
+				task_generation,
 				checkpoint,
 				counted,
-			} => self.save_failed(*checkpoint, *counted),
+			} => {
+				if *task_generation != self.slot.layer.task_generation {
+					self.ignore(Ignored::Stale);
+				} else {
+					self.save_failed(*checkpoint, *counted);
+				}
+			}
 			Event::CopyChecked {
 				checkpoint,
 				present,
@@ -558,6 +582,28 @@ impl Run {
 		}
 	}
 
+	fn request_copy(&mut self, key: CheckpointKey) {
+		let layer = &self.slot.layer;
+		if !(layer.has_volume && layer.claim_uid.is_some() && layer.state == LayerState::Active) {
+			self.ignore(Ignored::Unexpected);
+			return;
+		}
+		if self.slot.checkpoints.iter().any(|c| {
+			c.key == key
+				|| (matches!(key, CheckpointKey::Copy(_)) && c.state == CheckpointState::Pending)
+		}) {
+			self.ignore(Ignored::Duplicate);
+			return;
+		}
+		let mut checkpoint = Checkpoint::pending(key);
+		checkpoint.request(self.now);
+		self.slot.checkpoints.push(checkpoint);
+		self.commands.push(Command::TakeSnapshot {
+			checkpoint: key,
+			task_generation: self.slot.layer.task_generation,
+		});
+	}
+
 	fn save_failed(&mut self, key: CheckpointKey, counted: bool) {
 		let now = self.now;
 		let final_key = self.slot.final_key();
@@ -709,8 +755,10 @@ impl Run {
 			ObservationKind::SnapshotUploaded {
 				checkpoint, digest, ..
 			} => {
-				if let CheckpointKey::Final(generation) = checkpoint
-					&& *generation != self.slot.layer.task_generation
+				if observation
+					.task_generation
+					.is_some_and(|g| g != self.slot.layer.task_generation)
+					|| matches!(checkpoint, CheckpointKey::Final(g) if *g != self.slot.layer.task_generation)
 				{
 					self.ignore(Ignored::Stale);
 					return;

@@ -168,6 +168,7 @@ fn five_counted_failures_wait_for_a_person_who_may_discard() {
 		let key = script.final_key();
 		script.run(
 			Event::SaveFailed {
+				task_generation: script.slot.layer.task_generation,
 				checkpoint: key,
 				counted: true,
 			},
@@ -208,6 +209,7 @@ fn an_uncounted_failure_retries_soon_without_giving_up() {
 		let now = 4 + round * 10;
 		script.run(
 			Event::SaveFailed {
+				task_generation: script.slot.layer.task_generation,
 				checkpoint: key,
 				counted: false,
 			},
@@ -623,4 +625,89 @@ fn a_person_cannot_discard_the_layer_of_a_task_that_has_not_ended() {
 	assert_eq!(script.slot.layer.state, LayerState::Recovering);
 	let refused = next(&script.slot, &Event::Discard, at(5)).unwrap_err();
 	assert_eq!(refused.state, LayerState::Recovering);
+}
+
+#[test]
+fn copy_needed_requests_and_saves_a_copy_checkpoint() {
+	let mut script = Script::running();
+	let id = Uuid::from_u128(11);
+	let key = CheckpointKey::Copy(id);
+	script.run(Event::CopyNeeded { id }, 2);
+	assert_eq!(
+		script.commands,
+		[Command::TakeSnapshot {
+			checkpoint: key,
+			task_generation: NonZeroU64::MIN,
+		}]
+	);
+	assert_eq!(script.slot.checkpoints.len(), 1);
+	assert_eq!(script.slot.checkpoints[0].key, key);
+	assert_eq!(script.slot.checkpoints[0].state, CheckpointState::Pending);
+
+	assert_eq!(
+		script.run(
+			Event::CopyNeeded {
+				id: Uuid::from_u128(12)
+			},
+			2
+		),
+		Some(Ignored::Duplicate)
+	);
+	assert!(script.commands.is_empty());
+	let stale = NonZeroU64::new(2).unwrap();
+	for event in [
+		Event::SaveFailed {
+			task_generation: stale,
+			checkpoint: key,
+			counted: true,
+		},
+		observed_about(
+			None,
+			stale,
+			ObservationKind::SnapshotUploaded {
+				checkpoint: key,
+				digest: "stale".into(),
+				bytes: 10,
+			},
+		),
+	] {
+		assert_eq!(script.run(event, 2), Some(Ignored::Stale));
+		assert!(script.slot.checkpoints[0].requested);
+		assert_eq!(script.slot.checkpoints[0].digest, None);
+	}
+	script.see(
+		ObservationKind::SnapshotUploaded {
+			checkpoint: key,
+			digest: "copy-1".into(),
+			bytes: 42,
+		},
+		3,
+	);
+	assert_eq!(script.slot.checkpoints[0].state, CheckpointState::Saved);
+	assert_eq!(script.slot.checkpoints[0].digest.as_deref(), Some("copy-1"));
+}
+
+#[test]
+fn idle_stop_requests_idle_stop_only_when_pod_is_live() {
+	let mut script = Script::running();
+	let pod_gen = script.slot.pod.as_ref().unwrap().generation;
+	script.run(Event::IdleStop, 2);
+	assert_eq!(
+		script.commands,
+		[Command::IdleStop {
+			pod_generation: pod_gen,
+		}]
+	);
+	assert_eq!(script.slot.pod.as_ref().unwrap().state, PodState::Running);
+
+	script.see(
+		ObservationKind::PodGone {
+			uid: "u1".into(),
+			reason: PodEndReason::Stopped,
+		},
+		3,
+	);
+	let ignored = next(&script.slot, &Event::IdleStop, at(4)).unwrap();
+	assert!(ignored.commands.is_empty());
+	assert_eq!(ignored.ignored, Some(Ignored::Unexpected));
 }
