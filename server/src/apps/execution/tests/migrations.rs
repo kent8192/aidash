@@ -1359,6 +1359,18 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 		.unwrap()
 		.to_string(PostgresQueryBuilder);
 	sqlx::query(&create).execute(&mut *tx).await.unwrap();
+	// Mirror Store::record_thread_tenant_in for both directly seeded Threads.
+	let mut owners = Query::insert();
+	owners
+		.into_table("authorization_threads")
+		.columns(["thread_id", "tenant", "owner_subject"]);
+	for id in [thread, chat] {
+		owners.values_panic([Expr::value(id), Expr::value("acme"), Expr::value("alice")]);
+	}
+	sqlx::query(&owners.to_string(PostgresQueryBuilder))
+		.execute(&mut *tx)
+		.await
+		.unwrap();
 	let task = Uuid::new_v4();
 	let run = Uuid::new_v4();
 	let bank = Uuid::new_v4();
