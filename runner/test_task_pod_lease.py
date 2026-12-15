@@ -122,15 +122,42 @@ class TaskPodRestartLeaseTest(TestCase):
             observed['deadline'] = fenced_exec_deadline(controller.backend, pod_name)
             return {'status': 'completed'}
 
-        now = time.time()
-        manager.request(
-            row['task_id'],
-            '/v2/commands/submit',
-            {'placement': row, 'lease_expires_at': int(now) + 2},
-            dispatch,
-        )
-        self.assertGreaterEqual(observed['deadline'], int(now) + LEASE_SECONDS)
-        self.assertGreaterEqual(manager.deadlines[(row['pod_id'], row['pod_generation'])], int(now) + LEASE_SECONDS)
+        now = 1_800_000_000.0
+        short_deadline = int(now) + 2
+        with patch('task_pods.time.time', return_value=now):
+            manager.request(
+                row['task_id'],
+                '/v2/commands/submit',
+                {'placement': row, 'lease_expires_at': short_deadline},
+                dispatch,
+            )
+            self.assertEqual(observed['deadline'], short_deadline)
+            self.assertEqual(manager.deadlines[(row['pod_id'], row['pod_generation'])], short_deadline)
+            self.assertLess(observed['deadline'], int(now) + LEASE_SECONDS)
+
+            # A call without lease_expires_at renews to now + LEASE_SECONDS.
+            manager.request(
+                row['task_id'],
+                '/v2/commands/submit',
+                {'placement': row},
+                dispatch,
+            )
+            self.assertEqual(observed['deadline'], int(now) + LEASE_SECONDS)
+            self.assertEqual(
+                manager.deadlines[(row['pod_id'], row['pod_generation'])], int(now) + LEASE_SECONDS
+            )
+
+            # A subsequent call with a shorter explicit server deadline keeps max(existing, value).
+            manager.request(
+                row['task_id'],
+                '/v2/commands/submit',
+                {'placement': row, 'lease_expires_at': short_deadline},
+                dispatch,
+            )
+            self.assertEqual(observed['deadline'], int(now) + LEASE_SECONDS)
+            self.assertEqual(
+                manager.deadlines[(row['pod_id'], row['pod_generation'])], int(now) + LEASE_SECONDS
+            )
 
     def test_does_not_renew_when_pod_labels_do_not_carry_generation(self):
         row = binding(pod_generation=1, task_generation=1)
