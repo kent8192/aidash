@@ -125,7 +125,7 @@ impl AgentToolScope for Scope<'_> {
 				let Some(task) = scope.task_record(thread, self.run.task_id).await? else {
 					return Ok(None);
 				};
-				if task.created_by != requester || !scope.task_visible(&task).await? {
+				if task.created_by != requester || !scope.person_visible_task(&task).await? {
 					return Ok(None);
 				}
 				let Some(request) =
@@ -180,7 +180,7 @@ impl AgentToolScope for Scope<'_> {
 		};
 		if message.sender != requester
 			|| message.run_id.is_some()
-			|| !scope.message_visible(&message).await?
+			|| !scope.person_visible_message(&message).await?
 		{
 			return Ok(None);
 		}

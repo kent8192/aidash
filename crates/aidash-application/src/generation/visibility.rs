@@ -62,7 +62,7 @@ pub async fn local_visible(scope: &mut dyn GenerationVisibility, job: &Request) 
 	let Some(task) = scope.task(job.task_id, job.thread_id).await? else {
 		return Ok(false);
 	};
-	if !scope.task_visible(&task).await? {
+	if !scope.person_visible_task(&task).await? {
 		return Ok(false);
 	}
 	scope.context(thread.attributes.clone());

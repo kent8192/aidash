@@ -28,8 +28,8 @@ impl GenerationVisibility for NativeGeneration<'_> {
 			.await
 			.map_err(Into::into)
 	}
-	async fn task_visible(&mut self, task: &Task) -> Result<bool> {
-		aidash_application::authorization::visibility::resources::task_visible(
+	async fn person_visible_task(&mut self, task: &Task) -> Result<bool> {
+		aidash_application::authorization::visibility::resources::person_visible_task(
 			&mut NativeReads {
 				access: self.access,
 			},

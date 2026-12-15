@@ -228,6 +228,8 @@ impl AuthorizationRunRead {
 }
 
 impl AuthorizationRunOutput {
+	/// Test fixture only: production outputs are written by `run_inputs::publish` (ADR 0218).
+	#[cfg(test)]
 	pub(crate) async fn record(
 		tx: &mut dyn TransactionExecutor,
 		run: Uuid,
@@ -271,53 +273,6 @@ impl AuthorizationRunOutput {
 			.build(PostgresQueryBuilder);
 		tx.execute(&sql, convert_values(values)).await?;
 		Ok(())
-	}
-
-	/// The messages `run` wrote itself, as `(thread, kind, id)`. Only a message whose writer is
-	/// `run` counts: other outputs, such as an existing Task handed into a Subnode, are records
-	/// the Run did not author and may have read (#1430).
-	pub(crate) async fn of_run(
-		tx: &mut dyn TransactionExecutor,
-		run: Uuid,
-	) -> Result<Vec<(Uuid, String, Uuid)>> {
-		let table = Self::table_name();
-		let (sql, values) = Query::select()
-			.columns(
-				["thread_id", "resource_kind", "resource_id"]
-					.map(|column| (Alias::new(table), Alias::new(column))),
-			)
-			.from(Alias::new(table))
-			.and_where(Expr::col((Alias::new(table), Alias::new("run_id"))).eq(Expr::value(run)))
-			.and_where(
-				Expr::col((Alias::new(table), Alias::new("resource_kind")))
-					.eq(Expr::value("message")),
-			)
-			.and_where(Expr::exists(
-				Query::select()
-					.expr(Expr::val(1))
-					.from(Alias::new("messages"))
-					.and_where(
-						Expr::col((Alias::new("messages"), Alias::new("id")))
-							.equals((Alias::new(table), Alias::new("resource_id"))),
-					)
-					.and_where(
-						Expr::col((Alias::new("messages"), Alias::new("run_id")))
-							.eq(Expr::value(run)),
-					)
-					.to_owned(),
-			))
-			.build(PostgresQueryBuilder);
-		tx.fetch_all(&sql, convert_values(values))
-			.await?
-			.into_iter()
-			.map(|row| {
-				Ok((
-					row.get("thread_id").map_err(FrameworkError::from)?,
-					row.get("resource_kind").map_err(FrameworkError::from)?,
-					row.get("resource_id").map_err(FrameworkError::from)?,
-				))
-			})
-			.collect()
 	}
 
 	pub(crate) async fn producers(

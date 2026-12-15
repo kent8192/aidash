@@ -5,6 +5,7 @@ use crate::{
 };
 use aidash_domain::{
 	Event, Message, Task, ThreadSnapshot,
+	provenance::{Content, ContentKind, Ledger, shows},
 	threads::TaskPage,
 	unconfirmed::{Kind, Tally},
 };
@@ -30,13 +31,19 @@ pub async fn task_page(
 	let mut cursor = offset;
 	let mut tasks: Vec<Task> = vec![];
 	let mut unconfirmed = Tally::new();
+	let ledger = scope.ledger().await?;
 	loop {
 		let rows = scope.task_rows(threads, cursor).await?;
 		let exhausted = rows.len() < 500;
 		for task in rows {
 			cursor = cursor.saturating_add(1);
+			if let Some(ref ledger) = ledger
+				&& !shows(ledger, &Content::new(ContentKind::Task, task.id))
+			{
+				continue;
+			}
 			scope.begin_row();
-			let visible = scope.task_visible(&task).await?;
+			let visible = scope.person_visible_task(&task).await?;
 			let silence = scope.take_row_silence();
 			if unconfirmed.settle(silence, Kind::Task, task.thread_id, visible) {
 				tasks.push(task);
@@ -81,6 +88,7 @@ pub async fn latest_visible_events_counted(
 	let mut scanned = 0;
 	// Every event of a Run would otherwise repeat that Run's full disclosure check (#292).
 	let mut runs = RunVerdicts::default();
+	let ledger = scope.ledger().await?;
 	while scanned < EVENT_SCAN_LIMIT {
 		let page_size = (EVENT_SCAN_LIMIT - scanned).min(EVENT_PROJECTION_PAGE);
 		let rows = scope
@@ -91,6 +99,11 @@ pub async fn latest_visible_events_counted(
 		let mut rows = rows.into_iter().peekable();
 		while let Some(event) = rows.next() {
 			cursor = event.sequence;
+			if let Some(ref ledger) = ledger
+				&& !event_shown_by_ledger(ledger, &event)
+			{
+				continue;
+			}
 			scope.begin_row();
 			let visible = scope.event_visible(&event, &mut runs).await?;
 			let silence = scope.take_row_silence();
@@ -138,12 +151,18 @@ pub async fn latest_visible_messages_counted(
 	let mut offset = 0;
 	let mut result = vec![];
 	let mut unconfirmed = Tally::new();
+	let ledger = scope.ledger().await?;
 	loop {
 		let rows = scope.message_rows(thread, offset).await?;
 		let exhausted = rows.len() < 100;
 		for message in rows {
+			if let Some(ref ledger) = ledger
+				&& !shows(ledger, &Content::new(ContentKind::Message, message.id))
+			{
+				continue;
+			}
 			scope.begin_row();
-			let visible = scope.message_visible(&message).await?;
+			let visible = scope.person_visible_message(&message).await?;
 			let silence = scope.take_row_silence();
 			if unconfirmed.settle(silence, Kind::Message, message.thread_id, visible) {
 				result.push(message);
@@ -190,10 +209,16 @@ pub async fn snapshot_untracked(
 		next_event_cursor,
 		unconfirmed: vec![],
 	};
+	let ledger = scope.ledger().await?;
 	let mut tasks = vec![];
 	for task in snapshot.tasks {
+		if let Some(ref ledger) = ledger
+			&& !shows(ledger, &Content::new(ContentKind::Task, task.id))
+		{
+			continue;
+		}
 		scope.begin_row();
-		let visible = scope.task_visible(&task).await?;
+		let visible = scope.person_visible_task(&task).await?;
 		let silence = scope.take_row_silence();
 		if unconfirmed.settle(silence, Kind::Task, task.thread_id, visible) {
 			tasks.push(task);
@@ -205,8 +230,13 @@ pub async fn snapshot_untracked(
 	// dropped now, because a Node stopped answering in between, is counted once.
 	let mut messages = vec![];
 	for message in snapshot.messages {
+		if let Some(ref ledger) = ledger
+			&& !shows(ledger, &Content::new(ContentKind::Message, message.id))
+		{
+			continue;
+		}
 		scope.begin_row();
-		let visible = scope.message_visible(&message).await?;
+		let visible = scope.person_visible_message(&message).await?;
 		let silence = scope.take_row_silence();
 		if unconfirmed.settle(silence, Kind::Message, message.thread_id, visible) {
 			messages.push(message);
@@ -323,6 +353,46 @@ where
 	scope.track(&dependencies).await?;
 	Ok(Some((fitted_limit, output)))
 }
+pub(crate) fn event_shown_by_ledger(ledger: &Ledger, event: &Event) -> bool {
+	let Some(thread_id) = event.thread_id else {
+		return event.kind.starts_with("marketplace.");
+	};
+	if !shows(
+		ledger,
+		&Content::new(ContentKind::WorkspaceEvents, thread_id),
+	) {
+		return false;
+	}
+	let id = |value: &Value| value.as_str().and_then(|s| s.parse::<Uuid>().ok());
+	if event.kind.starts_with("conversation.") {
+		return id(&event.data["id"])
+			.is_some_and(|id| shows(ledger, &Content::new(ContentKind::Conversation, id)));
+	}
+	if event.kind.starts_with("generation.") {
+		return id(&event.data["id"])
+			.is_some_and(|id| shows(ledger, &Content::new(ContentKind::Generation, id)));
+	}
+	if event.kind == "execution.created" {
+		return id(&event.data["id"])
+			.is_some_and(|id| shows(ledger, &Content::new(ContentKind::Run, id)));
+	}
+	if event.kind == "message.created" || event.kind == "message.thread_opened" {
+		return id(&event.data["id"])
+			.is_some_and(|id| shows(ledger, &Content::new(ContentKind::Message, id)));
+	}
+	if event.kind == "task.created" || event.kind == "task.updated" {
+		let task_id = event.data["task"]["id"]
+			.as_str()
+			.and_then(|s| s.parse::<Uuid>().ok())
+			.or_else(|| id(&event.data["task_id"]))
+			.or_else(|| id(&event.data["id"]));
+		if let Some(id) = task_id {
+			return shows(ledger, &Content::new(ContentKind::Task, id));
+		}
+	}
+	true
+}
+
 #[cfg(test)]
 mod tests;
 

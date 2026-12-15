@@ -6,6 +6,7 @@ use crate::apps::execution::models::event_records;
 use crate::apps::workspaces::serializers::entities::Message as MessageContract;
 use crate::{Error, Result};
 use aidash_domain::deliverable::{Completion, CompletionDetails};
+use aidash_domain::provenance::{Audience, Content, ContentKind, Publication};
 use chrono::{DateTime, Utc};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::execution::convert_values;
@@ -54,6 +55,17 @@ pub struct Message {
 	pub completion: Option<reinhardt::db::orm::Json<serde_json::Value>>,
 	#[field(field_type = "text", null = true)]
 	pub reopen_status: Option<String>,
+}
+
+/// Parameters for publishing a Thread message alongside its Run Input edge.
+#[allow(dead_code, reason = "called by message publication callers")]
+pub(crate) struct NewMessage<'a> {
+	pub thread: Uuid,
+	pub sender: &'a str,
+	pub content: &'a str,
+	pub key: &'a str,
+	pub run: Option<Uuid>,
+	pub cause: Option<(i64, &'a str, Uuid)>,
 }
 
 /// The durable receipt also retains internal failure data used to settle the Run.
@@ -276,6 +288,84 @@ impl Message {
 			}
 			Ok((message.into(), false))
 		}
+	}
+
+	/// Append a Thread message and publish its Run Input edges via `run_inputs::publish`.
+	#[allow(dead_code, reason = "called by message publication callers")]
+	pub(crate) async fn publish_message(
+		tx: &mut dyn TransactionExecutor,
+		new: NewMessage<'_>,
+		producer: Option<Uuid>,
+		audience: Audience,
+		subnode_handoff: bool,
+	) -> Result<MessageContract> {
+		Ok(
+			Self::publish_message_keyed(tx, new, producer, audience, subnode_handoff)
+				.await?
+				.0,
+		)
+	}
+
+	/// Variant of [`Self::publish_message`] that also reports whether the message row was inserted.
+	#[allow(dead_code, reason = "called by message publication callers")]
+	pub(crate) async fn publish_message_keyed(
+		tx: &mut dyn TransactionExecutor,
+		new: NewMessage<'_>,
+		producer: Option<Uuid>,
+		audience: Audience,
+		subnode_handoff: bool,
+	) -> Result<(MessageContract, bool)> {
+		let thread = new.thread;
+		let (message, inserted) = Self::append_caused(
+			tx,
+			new.thread,
+			new.sender,
+			new.content,
+			new.key,
+			new.run,
+			new.cause,
+		)
+		.await?;
+		crate::apps::identity::services::run_inputs::publish(
+			tx,
+			thread,
+			&Publication {
+				content: Content::new(ContentKind::Message, message.id),
+				producer,
+				audience,
+				subnode_handoff,
+			},
+		)
+		.await?;
+		Ok((message, inserted))
+	}
+
+	/// Append a Completion Message and publish its Run Input edges via `run_inputs::publish`.
+	#[allow(dead_code, reason = "called by message publication callers")]
+	#[allow(clippy::too_many_arguments)]
+	pub(crate) async fn publish_completion(
+		tx: &mut dyn TransactionExecutor,
+		task: &aidash_domain::Task,
+		sender: &str,
+		key: &str,
+		run: Option<Uuid>,
+		completion: &aidash_domain::deliverable::Completion,
+		file: &aidash_domain::capacity::DeploymentCapacity,
+		audience: Audience,
+	) -> Result<MessageContract> {
+		let message = Self::append_completion(tx, task, sender, key, run, completion, file).await?;
+		crate::apps::identity::services::run_inputs::publish(
+			tx,
+			task.thread_id,
+			&Publication {
+				content: Content::new(ContentKind::Message, message.id),
+				producer: run,
+				audience,
+				subnode_handoff: false,
+			},
+		)
+		.await?;
+		Ok(message)
 	}
 }
 

@@ -1,7 +1,9 @@
 //! Thread pages and snapshots borrow one live authorization and database lease.
 use super::visibility::{RowOutcome, RunVerdicts};
 use crate::Result;
-use aidash_domain::{Event, Message, Task, Thread, ThreadSnapshot, policy::Resource};
+use aidash_domain::{
+	Event, Message, Task, Thread, ThreadSnapshot, policy::Resource, provenance::Ledger,
+};
 use async_trait::async_trait;
 use uuid::Uuid;
 #[async_trait]
@@ -9,9 +11,12 @@ pub trait ThreadProjection: Send + RowOutcome {
 	async fn thread(&mut self, id: Uuid) -> Result<Resource>;
 	async fn require(&mut self, resource: &Resource, action: &str) -> Result<()>;
 	async fn decide(&mut self, resource: &Resource, action: &str) -> Result<bool>;
-	async fn task_visible(&mut self, row: &Task) -> Result<bool>;
+	async fn ledger(&mut self) -> Result<Option<Ledger>> {
+		Ok(None)
+	}
+	async fn person_visible_task(&mut self, row: &Task) -> Result<bool>;
 
-	async fn message_visible(&mut self, row: &Message) -> Result<bool>;
+	async fn person_visible_message(&mut self, row: &Message) -> Result<bool>;
 	/// Attachment metadata for already authorized messages, never bytes.
 	async fn message_attachments(
 		&mut self,

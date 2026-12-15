@@ -1728,13 +1728,22 @@ pub(super) async fn deliver_queue_notice(
 	state: &mut Saved,
 	mut notice: Notice,
 	key: String,
+	producer: Option<Uuid>,
 ) -> Result<()> {
 	instruct_seat(tx, state, &mut notice).await?;
 	let content = notice.messages.join("\n\n");
 	let Some(who) = notice.recipient else {
 		let conductor = state.runtime.conductor.ok_or(Error::Forbidden)?;
-		return work_queues::deliver_notice_in(store, tx, conductor, &content, key, state.cause())
-			.await;
+		return work_queues::deliver_notice_in(
+			store,
+			tx,
+			conductor,
+			&content,
+			key,
+			producer,
+			state.cause(),
+		)
+		.await;
 	};
 	if let Some(Participant::Node { node, .. }) =
 		state.document.participants.iter().find(|p| p.id() == who)
@@ -1768,18 +1777,31 @@ pub(super) async fn deliver_queue_notice(
 	let receives_node_inputs = member.receives_node_inputs;
 	let thread = goals::task(&mut **tx, member.task, false).await?.thread_id;
 	let pending = if let Some(run) = member.run {
-		work_queues::deliver_notice_in(store, tx, run, &content, key.clone(), state.cause())
-			.await?;
+		work_queues::deliver_notice_in(
+			store,
+			tx,
+			run,
+			&content,
+			key.clone(),
+			producer,
+			state.cause(),
+		)
+		.await?;
 		None
 	} else {
-		let (message, _) = Message::append_caused(
+		let message = Message::publish_message(
 			&mut **tx,
-			thread,
-			"system",
-			&content,
-			&key,
-			None,
-			state.cause(),
+			crate::apps::workspaces::models::NewMessage {
+				thread,
+				sender: "system",
+				content: &content,
+				key: &key,
+				run: None,
+				cause: state.cause(),
+			},
+			producer,
+			aidash_domain::provenance::Audience::Thread(thread),
+			false,
 		)
 		.await?;
 		Some((message.id, key.clone()))
@@ -1899,14 +1921,22 @@ async fn deliver_local(
 		NoticeOrigin::Run(run) | NoticeOrigin::Exchange(run, ..) => Some(run),
 		_ => None,
 	};
-	let (message, inserted) = Message::append_caused(
+	let audience = id
+		.map(aidash_domain::provenance::Audience::Run)
+		.unwrap_or(aidash_domain::provenance::Audience::Thread(source));
+	let (message, inserted) = Message::publish_message_keyed(
 		&mut **access.tx,
-		source,
-		sender,
-		&content,
-		&key,
+		crate::apps::workspaces::models::NewMessage {
+			thread: source,
+			sender,
+			content: &content,
+			key: &key,
+			run: publisher,
+			cause: state.cause_at(causing_sequence),
+		},
 		publisher,
-		state.cause_at(causing_sequence),
+		audience,
+		false,
 	)
 	.await?;
 	if inserted && let NoticeOrigin::Requester(original) = origin {
@@ -1958,8 +1988,15 @@ async fn deliver_local(
 		}
 	}
 	if let Some(id) = publisher {
-		crate::store::Store::insert_output_in(&mut access.tx, id, source, "message", message.id)
-			.await?;
+		crate::store::Store::insert_output_in_to(
+			&mut access.tx,
+			id,
+			source,
+			"message",
+			message.id,
+			audience,
+		)
+		.await?;
 	}
 	Ok(())
 }
@@ -2103,22 +2140,31 @@ async fn stage_and_archive_exchange(
 	} else {
 		format!("team-result:{key}")
 	};
-	let (message, _) = Message::append_caused(
+	let audience =
+		crate::store::Store::resolve_run_audience(&mut **access.tx, Some(run.id), run.thread_id)
+			.await?;
+	let message = Message::publish_message(
 		&mut **access.tx,
-		run.thread_id,
-		&sender,
-		text,
-		&publication_key,
+		crate::apps::workspaces::models::NewMessage {
+			thread: run.thread_id,
+			sender: &sender,
+			content: text,
+			key: &publication_key,
+			run: Some(run.id),
+			cause,
+		},
 		Some(run.id),
-		cause,
+		audience,
+		false,
 	)
 	.await?;
-	crate::store::Store::insert_output_in(
+	crate::store::Store::insert_output_in_to(
 		&mut access.tx,
 		run.id,
 		run.thread_id,
 		"message",
 		message.id,
+		audience,
 	)
 	.await?;
 	let Some(id) = exchange_id else {
@@ -2157,19 +2203,32 @@ pub(super) async fn post_to_thread(
 	text: &str,
 	post_key: &str,
 	cause: Option<(i64, &str, Uuid)>,
+	audience: aidash_domain::provenance::Audience,
 ) -> Result<(aidash_domain::Message, bool)> {
-	let (message, inserted) = Message::append_caused(
+	let (message, inserted) = Message::publish_message_keyed(
 		&mut **access.tx,
-		thread,
-		sender,
-		text,
-		post_key,
+		crate::apps::workspaces::models::NewMessage {
+			thread,
+			sender,
+			content: text,
+			key: post_key,
+			run: Some(run.id),
+			cause,
+		},
 		Some(run.id),
-		cause,
+		audience,
+		false,
 	)
 	.await?;
-	crate::store::Store::insert_output_in(&mut access.tx, run.id, thread, "message", message.id)
-		.await?;
+	crate::store::Store::insert_output_in_to(
+		&mut access.tx,
+		run.id,
+		thread,
+		"message",
+		message.id,
+		audience,
+	)
+	.await?;
 	Ok((message, inserted))
 }
 
@@ -2302,8 +2361,17 @@ async fn participate_external_item_reply(
 		}
 	}
 
+	let item_task_id = state
+		.runtime
+		.queues
+		.get(&target.queue)
+		.and_then(|q| q.state.items.get(&target.item))
+		.and_then(|r| r.child_task_id);
 	let mut output = if files.is_empty() {
 		if let Some(link_thread) = target.link_thread {
+			let audience = item_task_id
+				.map(aidash_domain::provenance::Audience::Item)
+				.unwrap_or(aidash_domain::provenance::Audience::Thread(link_thread));
 			post_to_thread(
 				access,
 				run,
@@ -2312,12 +2380,16 @@ async fn participate_external_item_reply(
 				text,
 				&format!("team-post:{key}:{link_thread}"),
 				state.cause(),
+				audience,
 			)
 			.await?;
 		}
 		work_queues::answer_external_item_request(access, f, state, run, who, &target, text).await?
 	} else {
 		let link_thread = target.link_thread.ok_or(Error::Forbidden)?;
+		let item_audience = item_task_id
+			.map(aidash_domain::provenance::Audience::Item)
+			.unwrap_or(aidash_domain::provenance::Audience::Thread(link_thread));
 		let receiver_run = target.asker_run.ok_or(Error::Forbidden)?;
 		let receiver_task = goals::task(&mut **access.tx, target.asker_task, false).await?;
 		let receiver_run_row = RunInput::locked_run(&mut **access.tx, receiver_run).await?;
@@ -2356,6 +2428,7 @@ async fn participate_external_item_reply(
 				text,
 				&post_key,
 				state.cause(),
+				item_audience,
 			)
 			.await?;
 			let notices = {
@@ -2394,14 +2467,20 @@ async fn participate_external_item_reply(
 				.map(|n| n.messages.join("\n\n"))
 				.unwrap_or_else(|| text.to_owned());
 			append_exchange_summary(&mut exchange_content, &files, &exchange_key);
-			let (exchange_msg, inserted) = Message::append_caused(
+			let exchange_audience = aidash_domain::provenance::Audience::Run(receiver_run);
+			let (exchange_msg, inserted) = Message::publish_message_keyed(
 				&mut **access.tx,
-				link_thread,
-				&sender_subject,
-				&exchange_content,
-				&exchange_key,
+				crate::apps::workspaces::models::NewMessage {
+					thread: link_thread,
+					sender: &sender_subject,
+					content: &exchange_content,
+					key: &exchange_key,
+					run: Some(run.id),
+					cause: state.cause(),
+				},
 				Some(run.id),
-				state.cause(),
+				exchange_audience,
+				false,
 			)
 			.await?;
 			if inserted {
@@ -2413,12 +2492,13 @@ async fn participate_external_item_reply(
 				)
 				.await?;
 			}
-			crate::store::Store::insert_output_in(
+			crate::store::Store::insert_output_in_to(
 				&mut access.tx,
 				run.id,
 				link_thread,
 				"message",
 				exchange_msg.id,
+				exchange_audience,
 			)
 			.await?;
 			admit_notice(access, f, receiver_run, &exchange_msg, &exchange_key).await?;
@@ -2467,6 +2547,7 @@ async fn participate_external_item_reply(
 				&post_text,
 				&post_key,
 				state.cause(),
+				item_audience,
 			)
 			.await?;
 			if inserted {
@@ -3292,22 +3373,31 @@ async fn participate_inner(
 				.get(&stop.thread)
 				.ok_or(Error::Forbidden)?;
 			let notice = stop.message();
-			let (message, _) = Message::append_caused(
+			let audience = aidash_domain::provenance::Audience::Thread(thread);
+			let sender = run.executor_subject(f.config.deployment.as_str());
+			let stop_key = format!("team-round-ceiling:{key}:{i}");
+			let message = Message::publish_message(
 				&mut **access.tx,
-				thread,
-				&run.executor_subject(f.config.deployment.as_str()),
-				&notice,
-				&format!("team-round-ceiling:{key}:{i}"),
+				crate::apps::workspaces::models::NewMessage {
+					thread,
+					sender: &sender,
+					content: &notice,
+					key: &stop_key,
+					run: Some(run.id),
+					cause: state.cause(),
+				},
 				Some(run.id),
-				state.cause(),
+				audience,
+				false,
 			)
 			.await?;
-			crate::store::Store::insert_output_in(
+			crate::store::Store::insert_output_in_to(
 				&mut access.tx,
 				run.id,
 				thread,
 				"message",
 				message.id,
+				audience,
 			)
 			.await?;
 			ceiling_notices.push(Notice {
@@ -3317,24 +3407,33 @@ async fn participate_inner(
 		}
 	}
 	if let Some(expected) = request {
-		let (message, _) = Message::append_caused(
+		let audience = aidash_domain::provenance::Audience::Thread(run.thread_id);
+		let sender = run
+			.metadata()
+			.executor_subject(f.config.deployment.as_str());
+		let message = Message::publish_message(
 			&mut **access.tx,
-			run.thread_id,
-			&run.metadata()
-				.executor_subject(f.config.deployment.as_str()),
-			text,
-			&request_key,
+			crate::apps::workspaces::models::NewMessage {
+				thread: run.thread_id,
+				sender: &sender,
+				content: text,
+				key: &request_key,
+				run: Some(run.id),
+				cause: state.cause(),
+			},
 			Some(run.id),
-			state.cause(),
+			audience,
+			false,
 		)
 		.await?;
 		f.store
-			.record_output_in(
+			.record_output_in_to(
 				&mut access.tx,
 				Some(run.id),
 				run.thread_id,
 				"message",
 				message.id,
+				audience,
 			)
 			.await?;
 		debug_assert_eq!(message.id, expected);
@@ -3508,14 +3607,19 @@ async fn participate_inner(
 		let post_key = format!("team-post:{key}:{thread}");
 		if relay_threads.contains(&thread) {
 			let answer = format!("Answer relayed from {who} (Run {}):\n\n{text}", run.id);
-			Message::append_caused(
+			Message::publish_message(
 				&mut **access.tx,
-				thread,
-				"system",
-				&answer,
-				&post_key,
+				crate::apps::workspaces::models::NewMessage {
+					thread,
+					sender: "system",
+					content: &answer,
+					key: &post_key,
+					run: None,
+					cause: state.cause(),
+				},
 				None,
-				state.cause(),
+				aidash_domain::provenance::Audience::Thread(thread),
+				false,
 			)
 			.await?;
 			continue;
@@ -3529,6 +3633,7 @@ async fn participate_inner(
 			text,
 			&post_key,
 			state.cause(),
+			aidash_domain::provenance::Audience::Thread(thread),
 		)
 		.await?;
 	}
@@ -3877,6 +3982,20 @@ async fn admit_notice(
 		message,
 		key,
 		limit,
+	)
+	.await?;
+	crate::apps::identity::services::run_inputs::publish(
+		&mut **access.tx,
+		message.thread_id,
+		&aidash_domain::provenance::Publication {
+			content: aidash_domain::provenance::Content::new(
+				aidash_domain::provenance::ContentKind::Message,
+				message.id,
+			),
+			producer: message.run_id,
+			audience: aidash_domain::provenance::Audience::Run(run),
+			subnode_handoff: false,
+		},
 	)
 	.await?;
 	crate::apps::identity::models::AuthorizationRunRead::record_sources(
@@ -4553,4 +4672,12 @@ mod tests {
 			json!({"status":"refused","code":"refused","reason":"Stopped"})
 		);
 	}
+}
+
+/// The Audience of a write onto a Card link Thread, outside every Work Queue item. The link's
+/// Participants are the queue's declared downstream recipients (ADR 0212), so a Work Queue
+/// Delivery or a wave notice posted there reaches exactly them (ADR 0218). Item paths never use
+/// this: what is written inside an item is `Audience::Item`.
+pub(crate) fn card_link_audience(thread: Uuid) -> aidash_domain::provenance::Audience {
+	aidash_domain::provenance::Audience::Thread(thread)
 }

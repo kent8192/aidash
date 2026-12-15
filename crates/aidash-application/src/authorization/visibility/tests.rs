@@ -164,6 +164,14 @@ impl LocalRunVisibilityScope for Scope {
 		}
 		Ok(self.task_visible)
 	}
+	async fn person_visible_task(&mut self, _: &Task) -> Result<bool> {
+		self.touch("person_visible_task")?;
+		if self.silent_task {
+			self.silence = Some("aidash://other/silent".into());
+			return Ok(false);
+		}
+		Ok(self.task_visible)
+	}
 	async fn decide(&mut self, resource: &Resource, action: &str) -> Result<bool> {
 		let name = match action {
 			"run.read" => "run.read",
@@ -931,4 +939,18 @@ async fn a_memory_free_source_held_back_by_a_silent_task_counts_only_if_nothing_
 			.unwrap()
 	);
 	assert_eq!(scope.take_row_silence().is_some(), counted);
+}
+
+#[rstest]
+#[tokio::test]
+async fn person_visible_run_checks_policy_without_run_reads_or_producer_walk(mut scope: Scope) {
+	scope.reads = false;
+	assert!(person_visible_run(&mut scope, &run()).await.unwrap());
+	assert!(scope.calls.contains(&"person_visible_task"));
+	assert!(!scope.calls.contains(&"task_visible"));
+	assert!(!scope.calls.contains(&"reads"));
+	scope.calls.clear();
+	assert!(person_visible_local_run(&mut scope, &run()).await.unwrap());
+	assert!(scope.calls.contains(&"person_visible_task"));
+	assert!(!scope.calls.contains(&"reads"));
 }

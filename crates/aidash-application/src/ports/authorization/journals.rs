@@ -1,5 +1,6 @@
 //! Read membership must be durable before a tool or provider can retain its output.
 use crate::Result;
+use aidash_domain::provenance::Ledger;
 use async_trait::async_trait;
 use uuid::Uuid;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10,6 +11,9 @@ pub enum ReadMembership {
 #[async_trait]
 pub trait ReadJournalScope: Send {
 	fn membership(&self) -> (Option<Uuid>, Option<Uuid>);
+	async fn ledger(&mut self, _run: Uuid) -> Result<Ledger> {
+		Ok(Ledger::default())
+	}
 	async fn legacy_messages(
 		&mut self,
 		thread: Option<Uuid>,

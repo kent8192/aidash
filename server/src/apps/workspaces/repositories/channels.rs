@@ -201,17 +201,32 @@ impl ChannelScope for NativeChannels<'_> {
 			super::scratch::require_thread_space(self.lease.tx().as_mut(), thread).await?;
 		}
 		if let Some(run) = self.run_id {
-			let message = MessageRecord::append_in(
+			let audience =
+				Store::resolve_run_audience(self.lease.tx().as_mut(), Some(run), thread).await?;
+			let message = crate::apps::workspaces::models::Message::publish_message(
 				self.lease.tx().as_mut(),
-				thread,
-				sender,
-				content,
-				key,
+				crate::apps::workspaces::models::NewMessage {
+					thread,
+					sender,
+					content,
+					key,
+					run: Some(run),
+					cause: None,
+				},
 				Some(run),
+				audience,
+				false,
 			)
 			.await?;
 			self.store
-				.record_output_in(self.lease.tx(), Some(run), thread, "message", message.id)
+				.record_output_in_to(
+					self.lease.tx(),
+					Some(run),
+					thread,
+					"message",
+					message.id,
+					audience,
+				)
 				.await?;
 			return Ok(message);
 		}
