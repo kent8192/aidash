@@ -1195,7 +1195,9 @@ async fn a_changed_document_needs_its_request_and_a_new_why(
 		})
 		.await;
 	assert!(
-		result_of(&scenario, 2).contains("Name the Topology Request message behind this change."),
+		result_of(&scenario, 2).contains(
+			"Name the Topology Request message behind this change or supply a migration with new evidence."
+		),
 		"{}",
 		result_of(&scenario, 2)
 	);
