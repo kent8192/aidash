@@ -290,14 +290,25 @@ async fn completed_dependencies_release_wait_without_expiring_timer(
 	let runtime = runtime.await;
 	let (f, url, schema) = runtime.parts();
 	let app = fixture.application.clone();
-	let (_, token, dependency) = bootstrap(&f, &app, "http://localhost:1").await;
-	let parent = f.store.task(&TEST_FIXTURE, dependency).await.unwrap();
+	let (_, token, root) = bootstrap(&f, &app, "http://localhost:1").await;
+	let parent = f.store.task(&TEST_FIXTURE, root).await.unwrap();
+	// A dependency on the parent would close a cycle through its child.
+	let (status, dependency) = request(
+		&app,
+		&token,
+		"POST",
+		&format!("/api/threads/{}/tasks", parent.thread_id),
+		json!({"title":"Prerequisite","description":"Work","parent_id":root}),
+	)
+	.await;
+	assert_eq!(status, 200, "{dependency}");
+	let dependency: Uuid = serde_json::from_value(dependency["id"].clone()).unwrap();
 	let (status, task) = request(
 		&app,
 		&token,
 		"POST",
 		&format!("/api/threads/{}/tasks", parent.thread_id),
-		json!({"title":"Dependent","description":"Wait","parent_id":dependency}),
+		json!({"title":"Dependent","description":"Wait","parent_id":root}),
 	)
 	.await;
 	assert_eq!(status, 200, "{task}");
