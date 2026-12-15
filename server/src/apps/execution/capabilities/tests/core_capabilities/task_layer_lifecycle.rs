@@ -257,10 +257,13 @@ async fn wait_layer_released(pool: &sqlx::PgPool, task_id: Uuid) -> (LayerRow, V
 
 fn find_forbidden_journal_entries(journal: &Path) -> Vec<PathBuf> {
 	let mut found = Vec::new();
-	if !journal.exists() {
+	// Only scan the Task Pod subtree (`task-pods`); non-Task-Pod sandbox tests
+	// in the same Runner process legitimately write `execution-v2-spaces`.
+	let task_pods = journal.join("task-pods");
+	if !task_pods.exists() {
 		return found;
 	}
-	let mut stack = vec![journal.to_path_buf()];
+	let mut stack = vec![task_pods];
 	while let Some(dir) = stack.pop() {
 		let entries = std::fs::read_dir(&dir)
 			.unwrap_or_else(|e| panic!("read Runner journal directory {}: {e}", dir.display()));
@@ -350,8 +353,8 @@ async fn verify_released_layer_and_read_blob(
 	let forbidden = find_forbidden_journal_entries(journal);
 	assert!(
 		forbidden.is_empty(),
-		"Runner journal {} must not contain Task Pod state files, found: {forbidden:?}",
-		journal.display()
+		"Task Pod journal {} must not contain Task Pod state files, found: {forbidden:?}",
+		journal.join("task-pods").display()
 	);
 
 	bytes

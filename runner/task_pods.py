@@ -164,8 +164,6 @@ class TaskBackend:
 
     def __init__(self, runner, binding, root):
         self.runner, self.binding, self.root = runner, binding, root
-        # The controller's operation journal: commands, sessions and guard proofs.
-        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.command = runner.command
         self.environment = runner.environment
 
@@ -194,6 +192,14 @@ class TaskBackend:
         if watch is not None and isinstance(result, dict) and result.get('termination_confirmed') is True:
             watch.termination_confirmed(self.binding, guard['pod_uid'])
         return result
+
+    def node_gone(self, node):
+        """Report a missing or replaced Node discovered while retiring a Task Pod."""
+        from task_pod_watch import node_gone
+
+        watch = self._watch()
+        if watch is not None and isinstance(node, str) and node:
+            watch.emit(node_gone(time.time(), node))
 
     def prepare_helper_exec(self, arguments):
         from execution_pod import base_command, helper_command, stale_generation
@@ -847,8 +853,7 @@ class TaskPods:
                 recorded = self._placement_identity(pod)
                 if recorded is not None and pod_identity(recorded) == pod_identity(binding):
                     effective = recorded
-            # Settle a node guard proof the controller still owes for this
-            # generation, even when the Pod object is already gone.
+            # Interrupt any open operation journal entries for this generation; an absent Pod counts as gone.
             if pod is not None or (self.root / pod_id / allocation_key(binding)).is_dir():
                 controller = self.controller(effective)
                 controller.stop(allocation_key(effective), reason=reason)
