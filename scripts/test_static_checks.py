@@ -105,6 +105,53 @@ class RunnerTaskPodStateTests(unittest.TestCase):
         self.assertIn("placement.json", errors[0])
 
 
+class LifecycleSeamTests(unittest.TestCase):
+    SEAM = "server/src/apps/execution/repositories/task_pods/lifecycle.rs"
+    REPOSITORY = "server/src/apps/execution/repositories/task_pods/unsaved.rs"
+
+    def tree(self, repository, elsewhere="fn other() {}"):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(self.SEAM, "row.state = slot.state(); row.has_volume = true;")
+        tree.write(self.REPOSITORY, repository)
+        tree.write("server/src/apps/execution/repositories/store.rs", elsewhere)
+        tree.write(
+            "server/src/apps/execution/repositories/task_pods/tests/machines.rs",
+            "layer.state = \"stowed\".into();",
+        )
+        return tree.commit()
+
+    def test_only_the_seam_writes_state(self):
+        clean = """
+            if layer.has_volume => true,
+            if layer.state == "unsaved" {}
+            self.generation = r.generation;
+            #[cfg(test)]
+            mod tests { fn f() { layer.discarded = true; } }
+        """
+        update = """Query::update().table("execution_task_layers")
+            .value("completion_sequence", 1).to_string(PostgresQueryBuilder)"""
+        self.assertEqual(static_checks.check_lifecycle_seam(self.tree(clean, update).root), [])
+
+    def test_a_write_outside_the_seam_fails(self):
+        update = """Query::update().table("execution_task_layers")
+            .value("result_parked", true)
+            .value("has_volume", false).to_string(PostgresQueryBuilder);
+            let sql = "UPDATE execution_task_pods SET ready = true WHERE id = $1";"""
+        errors = static_checks.check_lifecycle_seam(self.tree("found.layer.discarded = true;", update).root)
+        self.assertEqual(len(errors), 3, errors)
+        text = "\n".join(errors)
+        self.assertIn("unsaved.rs:1: do not set `discarded`", text)
+        self.assertIn("store.rs:3: do not update `execution_task_layers.has_volume`", text)
+        self.assertIn("`execution_task_pods.ready` in SQL", text)
+
+    def test_a_tree_without_the_seam_is_not_checked(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(self.REPOSITORY, "layer.state = x;").commit()
+        self.assertEqual(static_checks.check_lifecycle_seam(tree.root), [])
+
+
 class MigrationTests(unittest.TestCase):
     def tree(self, head="0002_b", count=1, probe="0003", parent="0002_b"):
         tree = Tree()

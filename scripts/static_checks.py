@@ -427,6 +427,73 @@ def check_runner_task_pod_state(root):
     return errors
 
 
+# The server writes Task Layer, Task Pod and checkpoint state only through the
+# seam that runs the domain machines (ADR 0217): it loads the slot, calls
+# `lifecycle::next` and stores the result with the commands in one
+# transaction. A write anywhere else bypasses the machine's guards.
+LIFECYCLE_SEAM = "server/src/apps/execution/repositories/task_pods/lifecycle.rs"
+TASK_POD_REPOSITORY = "server/src/apps/execution/repositories/task_pods"
+STATE_TABLES = ("execution_task_layers", "execution_task_pods", "execution_layer_checkpoints")
+STATE_COLUMNS = (
+    "state", "purpose", "outcome", "task_ended", "discarded", "thread_deleted", "has_volume", "claim_uid",
+    "lost", "restore", "phase", "phase_since", "warned", "storage_phase", "storage_target", "storage_held",
+    "storage_clear_since", "generation", "retiring", "ready", "ready_since", "lease_expires_at", "stop_at",
+    "ensured_at", "requested", "retry_at",
+)
+# Rows of the three models are named like this in the repository; a field of
+# another struct (the storage sampler's `self.generation`) is not a row.
+STATE_ASSIGNMENT = re.compile(
+    r"\b(?:layer|pod|row|checkpoint|old|current|found|rows\.layer|current\.layer|found\.layer)"
+    rf"\.({'|'.join(STATE_COLUMNS)})\s*=(?![=>])"
+)
+STATE_UPDATE_VALUE = re.compile(rf'\.value\(\s*"({"|".join(STATE_COLUMNS)})"')
+STATE_SQL = re.compile(
+    rf"\bUPDATE\s+(?:public\.)?({'|'.join(STATE_TABLES)})\b[^;]*?\bSET\b[^;]*?\b({'|'.join(STATE_COLUMNS)})\s*=",
+    re.I | re.S,
+)
+
+
+def _without_test_module(text):
+    """Drop a trailing `#[cfg(test)] mod ...` block: tests may set up rows by hand."""
+    match = re.search(r"(?m)^\s*#\[cfg\(test\)\]\s*\n\s*(?:pub(?:\([^)]*\))?\s+)?mod\s", text)
+    return text[: match.start()] if match else text
+
+
+def _is_test_path(name):
+    parts = pathlib.PurePosixPath(name).parts
+    return "tests" in parts or name.endswith("/tests.rs")
+
+
+def check_lifecycle_seam(root):
+    """Only the lifecycle seam writes Task Layer, Task Pod and checkpoint state (ADR 0217)."""
+    if not (root / LIFECYCLE_SEAM).is_file():
+        return []
+    errors = []
+    hint = f"apply an Event through {LIFECYCLE_SEAM} instead (ADR 0217)"
+    for name in tracked(root, "server/src/*.rs"):
+        if name == LIFECYCLE_SEAM or _is_test_path(name):
+            continue
+        text = _without_test_module((root / name).read_text())
+        if name.startswith(TASK_POD_REPOSITORY):
+            for match in STATE_ASSIGNMENT.finditer(text):
+                line = text.count("\n", 0, match.start()) + 1
+                errors.append(
+                    f"{name}:{line}: do not set `{match.group(1)}` on a Task Layer, Task Pod or "
+                    f"checkpoint row here; {hint}"
+                )
+        for table in STATE_TABLES:
+            for match in re.finditer(rf'\.table\(\s*(?:Alias::new\(\s*)?"{table}"', text):
+                # A Reinhardt Query update names its table and then its values.
+                window = text[match.end() : match.end() + 1200].split(".to_string(", 1)[0]
+                for value in STATE_UPDATE_VALUE.finditer(window):
+                    line = text.count("\n", 0, match.end() + value.start()) + 1
+                    errors.append(f"{name}:{line}: do not update `{table}.{value.group(1)}` here; {hint}")
+        for match in STATE_SQL.finditer(text):
+            line = text.count("\n", 0, match.start()) + 1
+            errors.append(f"{name}:{line}: do not update `{match.group(1)}.{match.group(2)}` in SQL; {hint}")
+    return errors
+
+
 FLATTENED =re.compile(r"^\s*External\(\s*String\s*\)\s*,")
 
 
@@ -464,6 +531,7 @@ CHECKS = {
     "runner-codes": check_runner_codes,
     "observation-kinds": check_observation_kinds,
     "runner-task-pod-state": check_runner_task_pod_state,
+    "lifecycle-seam": check_lifecycle_seam,
     "flattened-errors": check_flattened_errors,
     "migrations": check_migrations,
     "boundaries": check_boundaries,
