@@ -464,9 +464,19 @@ class TaskPodWatch:
             'capacity': TaskPods._capacity_reading(pod),
         }
 
+    def warm_pool_size(self):
+        """Warm Pod count per active Scratch Space from config (u8, default 2)."""
+        pods = getattr(self.runner, 'execution_pods', None)
+        config = getattr(pods, 'config', None)
+        size = 2 if config is None else config.get('warm_pool_size', 2)
+        if type(size) is not int or not 0 <= size <= 255:
+            raise ValueError('warm_pool_size must be an integer between 0 and 255')
+        return size
+
     def report(self, boot, after, now=None):
         """The answer to GET /v3/task-pods/observations."""
         now = time.time() if now is None else now
+        warm_pool_size = self.warm_pool_size()
         with self.lock:
             snapshot = self.snapshot()
             complete = self.complete()
@@ -482,6 +492,7 @@ class TaskPodWatch:
             'complete': complete,
             'snapshot': snapshot,
             'observations': events,
+            'warm_pool_size': warm_pool_size,
         }
 
     def pod_named(self, name):
