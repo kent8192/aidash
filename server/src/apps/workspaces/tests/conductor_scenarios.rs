@@ -1604,10 +1604,10 @@ async fn only_a_reader_can_take_the_person_seat_and_receive_a_question(
 #[case::queue_to_node(false, false, false, false, true)]
 #[tokio::test]
 async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
-	#[future(awt)]
+	#[future]
 	#[from(common::native_peer)]
 	home: common::PeerFixture,
-	#[future(awt)]
+	#[future]
 	#[from(common::native_peer)]
 	#[with("aidash://receiving-node")]
 	receiver: common::PeerFixture,
@@ -1618,6 +1618,12 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	#[case] via_queue: bool,
 ) {
 	use aidash_domain::tool::conductor;
+	// Two concurrent pairs of Nodes can exhaust the peer request deadline
+	// under coverage. Start each pair only after the previous pair shuts down.
+	static PAIR: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+	let _pair = PAIR.lock().await;
+	let home = home.await;
+	let receiver = receiver.await;
 	let (a, _, _) = home.runtime.parts();
 	let (b, _, _) = receiver.runtime.parts();
 	let aa = home.application;
