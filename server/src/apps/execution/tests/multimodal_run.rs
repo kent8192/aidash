@@ -2549,19 +2549,27 @@ async fn a_posted_image_is_found_by_its_description_and_queried_only_after_selec
 		&format!("/api/threads/{thread}/semantic/index"),
 	)
 	.await;
-	assert_eq!(status, 200, "{index}");
-	let revision = index["revision"].as_i64().unwrap_or(0);
+	assert_eq!(status, 404, "{index}");
+	assert_eq!(index["error"], "semantic index");
 	aidash_server::semantic::service::configure(
 		&f.store,
 		&actor,
 		thread.parse().unwrap(),
 		serde_json::from_value(
-			json!({"expected_revision":revision,"acknowledge_memory_embeddings":false,"spec":spec}),
+			json!({"expected_revision":0,"acknowledge_memory_embeddings":false,"spec":spec}),
 		)
 		.unwrap(),
 	)
 	.await
 	.unwrap();
+	let (status, index) = common::get(
+		&app,
+		&token,
+		&format!("/api/threads/{thread}/semantic/index"),
+	)
+	.await;
+	assert_eq!(status, 200, "{index}");
+	assert_eq!(index["revision"], 1);
 	let (status, photo) = upload_described(
 		&app,
 		&token,
