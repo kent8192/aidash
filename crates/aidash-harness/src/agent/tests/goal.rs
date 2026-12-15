@@ -183,6 +183,41 @@ fn a_long_transcript_is_cut_from_the_oldest_messages_to_fit_the_judge() {
 	assert!(cut.volatile.contains("turn 199 "));
 	assert!(!cut.volatile.contains("turn 0 "));
 	assert_eq!(data["transcript"]["answer"], "done");
+
+	// The measured boundary comes from the selected request, including
+	// restoration when a larger window fits the full evidence again.
+	let cache = crate::agent::completion::JudgeCache {
+		scope: aidash_domain::projection::CacheScope {
+			tenant: "tenant".into(),
+			key_version: 1,
+		},
+		run: Uuid::new_v4(),
+		explicit: false,
+	};
+	for window in [64_000, 1_000_000] {
+		let (request, selection) = crate::agent::completion::build_judge_request(
+			goal,
+			&transcript,
+			"done",
+			&config(window),
+			&Default::default(),
+			Some(&cache),
+		)
+		.unwrap();
+		request.ensure_fits(window).unwrap();
+		let ModelContext::Native(cut) = request.context else {
+			panic!("expected Native")
+		};
+		let omitted = 200 - cut.history.len();
+		assert_eq!(omitted > 0, window == 64_000);
+		assert_eq!(
+			selection,
+			Some(aidash_domain::provider::cache::HistoryWindow::Goal {
+				messages: omitted as u64,
+				attachments: 0
+			})
+		);
+	}
 }
 
 #[test]
@@ -447,7 +482,7 @@ fn repeated_goal_judgments_append_corrections_as_data_and_refresh_the_answer() {
 		goal::evidence::Evidence,
 		projection::{
 			CacheScope,
-			native::{NativeContext, NativeMessage, Trust},
+			native::{Envelope, NativeContext, NativeMessage, Source, Trust},
 		},
 	};
 	let cache = JudgeCache {
@@ -480,7 +515,13 @@ fn repeated_goal_judgments_append_corrections_as_data_and_refresh_the_answer() {
 			revision: ProjectionVersion::NativeV5,
 			standalone: false,
 			history,
-			attachments: vec![],
+			attachments: vec![Envelope {
+				source: Source::Evidence,
+				provenance: json!({"scope":"report"}),
+				revision: None,
+				trust: Trust::Data,
+				content: json!("report evidence"),
+			}],
 			volatile: "{}".into(),
 			run_message_summary: None,
 			harness: None,
@@ -494,6 +535,7 @@ fn repeated_goal_judgments_append_corrections_as_data_and_refresh_the_answer() {
 			Some(&cache),
 		)
 		.unwrap()
+		.0
 	};
 	let first = judge(false, "Done");
 	let next = judge(true, "Missing");
@@ -509,6 +551,12 @@ fn repeated_goal_judgments_append_corrections_as_data_and_refresh_the_answer() {
 		panic!("expected Native");
 	};
 	assert_eq!(a.attachments, b.attachments);
+	assert_eq!(a.attachments.len(), 1, "only the Goal survives every cut");
+	assert!(
+		serde_json::to_string(&a.history[0])
+			.unwrap()
+			.contains("report evidence")
+	);
 	assert_eq!(a.history, b.history[..a.history.len()]);
 	assert!(b.history.iter().all(
 		|item| matches!(item,NativeMessage::Data{envelope,..} if envelope.trust==Trust::Data)

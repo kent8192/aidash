@@ -4,7 +4,7 @@ use aidash_domain::{
 	media::MediaKey,
 	projection::CacheScope,
 	provider::{
-		cache::{Diagnostic, Previous},
+		cache::{Diagnostic, HistoryWindow, Previous},
 		progress::InferenceProgress,
 	},
 };
@@ -58,6 +58,7 @@ pub struct MediaOmissions {
 pub struct CacheProbe {
 	pub previous: Previous,
 	pub scope: CacheScope,
+	pub window: Option<HistoryWindow>,
 	pub compactions: u64,
 	pub generation: u64,
 	pub fallback: bool,
@@ -80,6 +81,7 @@ impl CacheProbe {
 		Self {
 			previous,
 			scope,
+			window: None,
 			compactions: 0,
 			generation: 0,
 			fallback: false,

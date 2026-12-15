@@ -6,7 +6,9 @@ use crate::Result;
 use aidash_application::ports::{InferenceProgressSink, cache::CacheProbe};
 use aidash_domain::provider::{
 	InputFormat, ModelContext, ModelRequest,
-	cache::{Baseline, Cause, Diagnostic, Evidence, Previous, Seal, Section, Snapshot},
+	cache::{
+		Baseline, Cause, Diagnostic, Evidence, HistoryWindow, Previous, Seal, Section, Snapshot,
+	},
 };
 use hmac::{Hmac, Mac};
 use serde_json::Value;
@@ -195,6 +197,7 @@ impl<'a> Wire<'a> {
 			tail_bytes: self.tail.bytes,
 			tail_digest: self.tail.seal().digest,
 			summary_bytes: self.summary_bytes,
+			window: self.probe.window,
 			compactions: self.probe.compactions,
 			generation: self.probe.generation,
 			media_epoch: self.probe.media_epoch,
@@ -249,7 +252,23 @@ fn compare(
 	// from the first item, regardless of what the adapter actually emitted.
 	let protocol_changed = old.input_format.is_some() && old.input_format != current.input_format;
 	let route_changed = protocol_changed || old.route != current.route;
-	let routing_lost = !route_changed && old.session != current.session;
+	let (summary_switch, window_change) = match (old.window, current.window) {
+		(Some(HistoryWindow::StandaloneSummary), Some(HistoryWindow::ContinuedSummary { .. }))
+		| (Some(HistoryWindow::ContinuedSummary { .. }), Some(HistoryWindow::StandaloneSummary)) => {
+			(true, false)
+		}
+		(
+			Some(HistoryWindow::ContinuedSummary { through: was }),
+			Some(HistoryWindow::ContinuedSummary { through: now }),
+		) => (false, now < was),
+		(Some(HistoryWindow::Goal { .. }), Some(HistoryWindow::Goal { .. })) => {
+			(false, old.window != current.window)
+		}
+		(a, b) if a == b => (false, false),
+		// An older record without a selection cannot certify this comparison.
+		_ => return e,
+	};
+	let routing_lost = !route_changed && !summary_switch && old.session != current.session;
 	let rebuild = policy.rebuild || !old.fallback && current.fallback;
 	// A head-rebuild route can introduce Journal retrieval exactly once.
 	// The boundary is from the previous authenticated request, independent
@@ -262,11 +281,11 @@ fn compare(
 	});
 	let rewrite = if protocol_changed {
 		Some(Cause::RouteChange)
-	} else if rebuild {
+	} else if rebuild || summary_switch {
 		Some(Cause::CompatibilityFallback)
 	} else if current.generation > old.generation {
 		Some(Cause::HeadRebase)
-	} else if current.compactions > old.compactions {
+	} else if current.compactions > old.compactions || window_change {
 		Some(Cause::Compaction)
 	} else if journal.is_some() {
 		Some(Cause::CompatibilityFallback)
@@ -282,11 +301,12 @@ fn compare(
 	let head = old.instructions.bytes + old.tools.bytes;
 	let stable = head + old.initial.bytes;
 	let media_rewrite = matches!(rewrite, Some(Cause::Authorization | Cause::ImageCompaction))
-		|| rewrite == Some(Cause::CompatibilityFallback) && !rebuild;
+		|| rewrite == Some(Cause::CompatibilityFallback) && !rebuild && !summary_switch;
 	let keep = media.cut.as_ref().filter(|_| media_rewrite);
 	let required = match rewrite {
 		_ if let Some(stable_tools) = journal => old.instructions.bytes + stable_tools.bytes,
 		Some(Cause::RouteChange) => 0,
+		Some(Cause::CompatibilityFallback) if summary_switch => 0,
 		Some(Cause::HeadRebase) => old.prologue.bytes,
 		Some(Cause::CompatibilityFallback) if rebuild => old.prologue.bytes,
 		Some(_) => stable + keep.map_or(0, |prefix| prefix.bytes),
@@ -918,6 +938,97 @@ mod tests {
 		let changed = observe(&compacted, &request, &body);
 		assert_eq!(changed.evidence.divergence, Some(Section::Tools));
 		assert!(changed.evidence.violation);
+	}
+
+	#[rstest]
+	#[case(InputFormat::Chat, "messages", "system")]
+	#[case(InputFormat::Responses, "input", "developer")]
+	fn a_planned_window_change_protects_the_head_and_only_relaxes_that_comparison(
+		#[case] input_format: InputFormat,
+		#[case] array: &str,
+		#[case] role: &str,
+	) {
+		use aidash_domain::projection::{
+			ProjectionVersion,
+			native::{Envelope, NativeContext, Source, Trust},
+		};
+		let request = ModelRequest {
+			input_format,
+			context: ModelContext::Native(NativeContext {
+				revision: ProjectionVersion::NativeV5,
+				standalone: false,
+				attachments: vec![Envelope {
+					source: Source::Evidence,
+					provenance: json!({}),
+					revision: None,
+					trust: Trust::Data,
+					content: json!("goal"),
+				}],
+				history: vec![],
+				run_message_summary: None,
+				volatile: "{}".into(),
+				harness: None,
+			}),
+			..Default::default()
+		};
+		let goal = |messages, attachments| HistoryWindow::Goal {
+			messages,
+			attachments,
+		};
+		let summary = |through| HistoryWindow::ContinuedSummary { through };
+		let encode = |window, compactions, previous, initial, text| {
+			let mut p = probe("tenant-a", 1, previous);
+			p.window = Some(window);
+			p.compactions = compactions;
+			let body = json!({array:[{"role":role,"content":"secret-instructions"},
+				{"role":"user","content":initial},{"role":"user","content":text}]});
+			observe(&p, &request, &body)
+		};
+		for (old, new, fold) in [
+			(goal(0, 0), goal(2, 0), 0),
+			(goal(3, 0), goal(3, 1), 0),
+			(goal(3, 1), goal(0, 0), 0),
+			(summary(5), summary(12), 1),
+			(summary(10), summary(6), 0),
+		] {
+			let first = encode(old, 0, None, "goal", "private-history");
+			let stable = first.snapshot.instructions.bytes + first.snapshot.initial.bytes;
+			let next = |initial| {
+				encode(
+					new,
+					fold,
+					Some(first.snapshot.clone()),
+					initial,
+					"shortened",
+				)
+			};
+			let cut = next("goal");
+			assert_eq!(cut.evidence.cause, Cause::Compaction);
+			assert_eq!(cut.evidence.preserved_bytes, Some(stable));
+			assert_eq!(cut.evidence.eligible_tokens, None);
+			assert_eq!(next("other goal").evidence.cause, Cause::UnexpectedHistory);
+			let bad = encode(new, fold, Some(cut.snapshot), "goal", "replaced again");
+			assert_eq!(bad.evidence.cause, Cause::UnexpectedHistory);
+			assert!(bad.evidence.violation);
+		}
+		let first = encode(summary(4), 0, None, "goal", "private-history");
+		let longer = encode(
+			summary(9),
+			0,
+			Some(first.snapshot.clone()),
+			"goal",
+			"replaced",
+		);
+		assert_eq!(longer.evidence.cause, Cause::UnexpectedHistory);
+		let independent = encode(
+			HistoryWindow::StandaloneSummary,
+			0,
+			Some(first.snapshot),
+			"different",
+			"independent",
+		);
+		assert_eq!(independent.evidence.cause, Cause::CompatibilityFallback);
+		assert_eq!(independent.evidence.required_bytes, Some(0));
 	}
 
 	#[rstest]

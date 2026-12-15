@@ -11,6 +11,7 @@ pub(super) struct Call<'a> {
 	pub reference: &'a EntityRef,
 	pub config: ModelConfig,
 	pub request: ModelRequest,
+	pub window: Option<aidash_domain::provider::cache::HistoryWindow>,
 	pub purpose: Purpose,
 	pub harness_contract: HarnessContract,
 	pub retry_key: Option<String>,
@@ -32,6 +33,7 @@ impl Executor<'_> {
 			reference,
 			config,
 			request,
+			window,
 			purpose,
 			harness_contract,
 			retry_key,
@@ -98,17 +100,22 @@ impl Executor<'_> {
 				None => std::future::pending().await,
 			}
 		};
-		let progress = cache::Silent(
-			cache::prepare(
-				store,
-				run,
-				attempt,
-				scope,
-				UsagePurpose::Auxiliary,
-				Some(purpose),
-			)
-			.await,
-		);
+		let mut probe = cache::prepare(
+			store,
+			run,
+			attempt,
+			scope,
+			UsagePurpose::Auxiliary,
+			Some(purpose),
+		)
+		.await;
+		if let Some(probe) = &mut probe
+			&& window.is_some()
+		{
+			probe.window = window;
+			probe.compactions = run.context.prefix_rewrites();
+		}
+		let progress = cache::Silent(probe);
 		let result = tokio::select! {
 			biased;
 			interrupted = self.environment.wait_for_inference_interruption(run.id, run.included_input_seq()) => {

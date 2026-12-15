@@ -1038,12 +1038,19 @@ async fn native_summaries_continue_the_main_request_with_its_reasoning(
 	// Arrange
 	if cached {
 		pin_summary_cache(&mut fixture);
+		// Two intake summaries do not alter the stable history. Only the
+		// earlier execution fold is visible to this continuation.
+		fixture.run.context.compactions = 3;
+		fixture.run.context.intake_compactions = 2;
 	}
 	native_summary_due(&mut fixture, vec![]);
 	// Act
 	advance_sources(&mut fixture).await.unwrap();
 	// Assert
 	assert_eq!(events(&fixture).last().unwrap(), "context.compacted");
+	if cached {
+		assert_eq!(*fixture.backend.0.summary_folds.lock().unwrap(), vec![1]);
+	}
 	let requests = fixture.backend.0.requests.lock().unwrap();
 	let summary = requests
 		.iter()

@@ -74,6 +74,7 @@ impl Executor<'_> {
 					reference: &agent.model,
 					config,
 					request,
+					window: None,
 					purpose: Purpose::MemoryRole,
 					harness_contract: agent.harness_contract,
 					retry_key: Some(format!("external-agent-findings:{}", target.exchange_id)),

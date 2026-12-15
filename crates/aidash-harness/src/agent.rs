@@ -1063,6 +1063,7 @@ impl<'a> Executor<'a> {
 			}
 		};
 		let mut summary_model = model_cfg.clone();
+		let continued = continuation.is_some();
 		let mut rendered_dependencies = None;
 		let request = if let Some((mut request, rendered)) = continuation {
 			rendered_dependencies = Some(rendered);
@@ -1305,17 +1306,29 @@ impl<'a> Executor<'a> {
 				},
 			)
 			.await?;
-		let progress = cache::Silent(
-			cache::prepare(
-				store,
-				run,
-				attempt.id,
-				request.cache_scope.clone().or(summary_cache_scope),
-				UsagePurpose::Summary,
-				Some(aidash_domain::model_call::Purpose::CompactionSummary),
-			)
-			.await,
-		);
+		let mut probe = cache::prepare(
+			store,
+			run,
+			attempt.id,
+			request.cache_scope.clone().or(summary_cache_scope),
+			UsagePurpose::Summary,
+			Some(aidash_domain::model_call::Purpose::CompactionSummary),
+		)
+		.await;
+		if let Some(probe) = &mut probe {
+			use aidash_domain::provider::cache::HistoryWindow;
+			probe.window = Some(if continued {
+				// The selected projection can already include folds that have
+				// not been adopted by the Run. A retry by itself changes none.
+				probe.compactions = plan.pruned.prefix_rewrites();
+				probe.generation = u64::from(plan.pruned.exposure.head_generation);
+				probe.fallback = plan.pruned.exposure.fallback;
+				HistoryWindow::ContinuedSummary { through: last.seq }
+			} else {
+				HistoryWindow::StandaloneSummary
+			});
+		}
+		let progress = cache::Silent(probe);
 		// Only cancellation interrupts a summary: no input sequence is newer
 		// than `i64::MAX`, and new input does not change the summarized range.
 		let result = tokio::select! {

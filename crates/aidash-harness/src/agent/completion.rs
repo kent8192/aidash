@@ -2,6 +2,7 @@
 
 use super::*;
 use aidash_application::ports::execution::completion::GOAL_JUDGE_PROMPT;
+use aidash_domain::provider::cache::HistoryWindow;
 use aidash_domain::{
 	goal::{
 		Judgment, OutcomeDeclaration, Verdict, VerdictRecord,
@@ -258,7 +259,7 @@ impl Executor<'_> {
 		} else {
 			None
 		};
-		let request =
+		let (request, window) =
 			build_judge_request(goal, transcript, answer, &config, evidence, cache.as_ref())?;
 		let (judgment, cost_nanocredits) = self
 			.infer_auxiliary(
@@ -269,6 +270,7 @@ impl Executor<'_> {
 					reference: &reference,
 					config,
 					request,
+					window,
 					purpose: Purpose::GoalJudge,
 					harness_contract: agent.harness_contract,
 					retry_key: None,
@@ -310,14 +312,19 @@ fn independent_transcript(
 		trust: Trust::Data,
 		content,
 	};
-	let mut attachments = vec![quote("goal", json!({"goal":goal}))];
+	let attachments = vec![quote("goal", json!({"goal":goal}))];
 	let mut history = Vec::new();
 	if let ModelContext::Native(native) = &mut transcript {
 		if !native.attachments.is_empty() {
-			attachments.push(quote(
-				"transcript_attachments",
-				json!(std::mem::take(&mut native.attachments)),
-			));
+			// The working transcript may be shortened or folded. Its quoted
+			// attachments move with it, leaving the Goal protected throughout.
+			history.push(NativeMessage::Data {
+				envelope: quote(
+					"transcript_attachments",
+					json!(std::mem::take(&mut native.attachments)),
+				),
+				media: Vec::new(),
+			});
 		}
 		for entry in std::mem::take(&mut native.history) {
 			history.push(NativeMessage::Data {
@@ -355,6 +362,7 @@ pub(super) fn judge_request(
 	evidence: &Evidence,
 ) -> Result<ModelRequest> {
 	build_judge_request(goal, transcript, answer, config, evidence, None)
+		.map(|(request, _)| request)
 }
 
 /// The judge's request. A long Run's transcript may not fit the judge model's window, so the
@@ -369,7 +377,7 @@ pub(super) fn build_judge_request(
 	config: &ModelConfig,
 	evidence: &Evidence,
 	cache: Option<&JudgeCache>,
-) -> Result<ModelRequest> {
+) -> Result<(ModelRequest, Option<HistoryWindow>)> {
 	let deliverable = evidence.deliverable_block()?;
 	let commands = evidence.command_block();
 	let build = |omitted: usize, attachments: bool, output: u32, commands: &[Value]| {
@@ -385,25 +393,31 @@ pub(super) fn build_judge_request(
 			}
 		}
 		if let Some(cache) = cache {
-			return ModelRequest {
-				instructions: GOAL_JUDGE_PROMPT.into(),
-				context: independent_transcript(
-					goal,
-					transcript,
-					answer,
-					&deliverable,
-					commands,
-					omitted,
-					omitted_attachments,
-				),
-				cache_scope: Some(cache.scope.clone()),
-				routing_run: Some(cache.run),
-				cache_breakpoints: cache.explicit,
-				max_output_tokens: output,
-				disable_provider_transforms: true,
-				input_format: InputFormat::for_model(config),
-				..Default::default()
-			};
+			return (
+				ModelRequest {
+					instructions: GOAL_JUDGE_PROMPT.into(),
+					context: independent_transcript(
+						goal,
+						transcript,
+						answer,
+						&deliverable,
+						commands,
+						omitted,
+						omitted_attachments,
+					),
+					cache_scope: Some(cache.scope.clone()),
+					routing_run: Some(cache.run),
+					cache_breakpoints: cache.explicit,
+					max_output_tokens: output,
+					disable_provider_transforms: true,
+					input_format: InputFormat::for_model(config),
+					..Default::default()
+				},
+				Some(HistoryWindow::Goal {
+					messages: omitted as u64,
+					attachments: omitted_attachments as u64,
+				}),
+			);
 		}
 		let mut data = json!({
 			"goal": goal,
@@ -415,19 +429,22 @@ pub(super) fn build_judge_request(
 			data["omitted_earlier_messages"] = json!(omitted);
 			data["omitted_attachments"] = json!(omitted_attachments);
 		}
-		ModelRequest {
-			instructions: GOAL_JUDGE_PROMPT.into(),
-			context: ModelContext::native_data(&data),
-			max_output_tokens: output,
-			disable_provider_transforms: true,
-			input_format: InputFormat::for_model(config),
-			..Default::default()
-		}
+		(
+			ModelRequest {
+				instructions: GOAL_JUDGE_PROMPT.into(),
+				context: ModelContext::native_data(&data),
+				max_output_tokens: output,
+				disable_provider_transforms: true,
+				input_format: InputFormat::for_model(config),
+				..Default::default()
+			},
+			None,
+		)
 	};
 	let window = config.context_window;
-	let fit_output = |mut request: ModelRequest| {
+	let fit_output = |(mut request, selection): (ModelRequest, Option<HistoryWindow>)| {
 		request.fit_output(window, config.provider_max_output_tokens as usize)?;
-		Ok(request)
+		Ok((request, selection))
 	};
 	let full_commands = judge_commands(&commands, usize::MAX);
 	let longest_output = commands
@@ -447,7 +464,7 @@ pub(super) fn build_judge_request(
 	// Preserve command evidence and prefer the configured Reply Room when it fits.
 	for reserve in [config.reply_room(window).max(1), 1] {
 		let full = build(0, true, reserve, &full_commands);
-		if full.ensure_fits(window).is_ok() {
+		if full.0.ensure_fits(window).is_ok() {
 			return fit_output(full);
 		}
 		for limit in limits.clone() {
@@ -461,6 +478,7 @@ pub(super) fn build_judge_request(
 			// Leaving out more messages never makes the request larger, so search for the fewest.
 			for attachments in [true, false] {
 				if build(history, attachments, reserve, commands)
+					.0
 					.ensure_fits(window)
 					.is_err()
 				{
@@ -470,6 +488,7 @@ pub(super) fn build_judge_request(
 				while low < fits {
 					let middle = low + (fits - low) / 2;
 					if build(middle, attachments, reserve, commands)
+						.0
 						.ensure_fits(window)
 						.is_ok()
 					{

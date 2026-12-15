@@ -152,6 +152,16 @@ impl TryFrom<String> for MediaBoundary {
 	}
 }
 
+/// Only the authorized selection can move the comparison boundary. These
+/// fields come from the planner, never from content supplied to a judge.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub enum HistoryWindow {
+	StandaloneSummary,
+	ContinuedSummary { through: u64 },
+	Goal { messages: u64, attachments: u64 },
+}
+
 /// Separate seals let us prove the unaffected head after a justified rewrite.
 /// The history seal ends before the mutable tail, even when the tail grows.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -190,6 +200,8 @@ pub struct Snapshot {
 	pub tail_bytes: u64,
 	pub tail_digest: Mac,
 	pub summary_bytes: u64,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub window: Option<HistoryWindow>,
 	pub compactions: u64,
 	pub generation: u64,
 	pub media_epoch: u64,
@@ -626,6 +638,10 @@ mod tests {
 				tail_bytes: u64::MAX,
 				tail_digest: digest,
 				summary_bytes: u64::MAX,
+				window: Some(HistoryWindow::Goal {
+					messages: u64::MAX,
+					attachments: u64::MAX,
+				}),
 				compactions: u64::MAX,
 				generation: u64::MAX,
 				media_epoch: u64::MAX,
