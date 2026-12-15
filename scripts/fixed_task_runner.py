@@ -175,7 +175,7 @@ class Experiment:
                  name=None):
         entry = {"id": identifier, "version": "1.0.0", "kind": kind, "name": {"en": name or identifier},
                  "description": {"en": description}, "capabilities": [], "tags": ["evaluation"],
-                 "languages": ["en", "ja"], "skills": [], "schema": schema if schema is not None else {},
+                 "languages": ["en", "ja"], "schema": schema if schema is not None else {},
                  "config": config}
         # Registry definitions and Catalog approvals belong to this Tenant's subject;
         # a Deployment Administrator is deliberately not their authority.

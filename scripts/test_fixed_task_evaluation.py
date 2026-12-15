@@ -1380,6 +1380,12 @@ class ExperimentNodeContractTest(unittest.TestCase):
         self.assertIsNone(policy["subjects"]["evaluator"].get("node"))
         approval = next(body for method, path, body in requests if path.endswith("/catalog"))
         self.assertEqual(approval["node"], "build-abcdef12")
+        entries = [body for method, path, body in requests if path == "/api/registry"]
+        self.assertEqual([item["kind"] for item in entries], ["agent", "model"])
+        # The Registry schema rejects unknown fields. Skill bindings belong
+        # to Agent config and are never top-level Registry attributes.
+        for entry in entries:
+            self.assertNotIn("skills", entry)
 
 
 class Clock:
