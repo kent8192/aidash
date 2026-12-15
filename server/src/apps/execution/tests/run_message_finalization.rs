@@ -9,7 +9,7 @@ mod common;
 
 use aidash_server::{domain::qualified_agent, federation::Home, harness::Harness};
 
-use common::{bootstrap_conducted, bootstrap_subject, cleanup};
+use common::{bootstrap_subject, cleanup};
 use serde_json::{Value, json};
 use std::sync::{
 	Arc,
@@ -17,6 +17,35 @@ use std::sync::{
 };
 use tokio::sync::{Mutex, Notify};
 use uuid::Uuid;
+
+/// Start a Root Task without a Conductor. A handoff already admits an input
+/// and requires a ledger-aware worker, before the first message under test.
+async fn root_run(
+	f: &aidash_server::federation::Federation,
+	app: &common::TestApplication,
+	token: &str,
+	title: &str,
+	request: &str,
+) -> aidash_server::domain::Run {
+	let task =
+		common::start_agent_on_node(app, token, "acme", title, request, None, "research").await;
+	let run = f
+		.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| run.task_id == task)
+		.expect("claimed Root Task has a Run");
+	assert!(
+		f.store
+			.run_inputs(&TEST_FIXTURE, run.id)
+			.await
+			.unwrap()
+			.is_empty()
+	);
+	run
+}
 
 #[rstest::rstest]
 #[tokio::test]
@@ -27,9 +56,8 @@ async fn old_worker_cannot_lease_after_input_ledger_admission(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, _token, handoff) =
-		bootstrap_conducted(&f, &app, "http://127.0.0.1:9", None, None).await;
-	let run = handoff.agent_run;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let run = root_run(&f, &app, &token, "Legacy worker", "Reply").await;
 	let old_worker = Uuid::new_v4();
 	let old_lease = reinhardt::query::Query::update()
 		.table(reinhardt::query::Alias::new("task_executions"))
@@ -281,9 +309,8 @@ async fn upgraded_control_updates_remain_available_while_a_legacy_worker_is_fenc
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, _token, handoff) =
-		bootstrap_conducted(&f, &app, "http://127.0.0.1:9", None, None).await;
-	let run = handoff.agent_run;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let run = root_run(&f, &app, &token, "Legacy worker", "Reply").await;
 	let old_worker = Uuid::new_v4();
 	{
 		let query_bind_1 = run.id;
@@ -351,9 +378,8 @@ async fn old_worker_cannot_start_tool_invocation_after_input_backfill(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, _token, handoff) =
-		bootstrap_conducted(&f, &app, "http://127.0.0.1:9", None, None).await;
-	let run = handoff.agent_run;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let run = root_run(&f, &app, &token, "Legacy worker", "Reply").await;
 	let pending = common::tool_pending(json!({
 		"included_input_seq":1,
 		"response":{"text":"","tool_calls":[{"id":"stale-call","name":"unsafe","arguments":{"action":"write"}}],"input_tokens":0,"output_tokens":0},
@@ -514,10 +540,7 @@ async fn upgraded_worker_reclaims_an_expired_legacy_lease_after_input_backfill(
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
-	let created =
-		common::start_research_handoff(&f, &token, "Reclaim a legacy lease", "Reply", "Reply")
-			.await;
-	let run = created.agent_run;
+	let run = root_run(&f, &app, &token, "Reclaim a legacy lease", "Reply").await;
 	assert!(!run.ledger_worker_ready);
 	let old_worker = Uuid::new_v4();
 	sqlx::query(
@@ -590,15 +613,7 @@ async fn messages_accepted_during_and_after_inference_are_seen_before_completion
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (policy, token) = bootstrap_subject(&f, &app, &endpoint).await;
-	let created = common::start_research_handoff(
-		&f,
-		&token,
-		"Finalization race",
-		"Give a short answer",
-		"Give a short answer",
-	)
-	.await;
-	let run = created.agent_run;
+	let run = root_run(&f, &app, &token, "Finalization race", "Give a short answer").await;
 	let first_key = Uuid::new_v4();
 	let path = format!("/api/executions/{}/message", run.id);
 	let composer = format!("/api/threads/{}/channel-messages", run.thread_id);
@@ -862,9 +877,7 @@ async fn included_reference_can_reach_tool_calls_without_becoming_finalizable(
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
-	let created =
-		common::start_research_handoff(&f, &token, "Read reference", "Reply", "Reply").await;
-	let run = created.agent_run;
+	let run = root_run(&f, &app, &token, "Read reference", "Reply").await;
 	assert!(
 		Harness {
 			federation: f.clone()
@@ -930,9 +943,7 @@ async fn the_commit_fence_persists_the_completion_basis(
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
-	let created =
-		common::start_research_handoff(&f, &token, "Verified answer", "Reply", "Reply").await;
-	let run = created.agent_run;
+	let run = root_run(&f, &app, &token, "Verified answer", "Reply").await;
 	assert!(
 		Harness {
 			federation: f.clone()
@@ -1105,9 +1116,7 @@ async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
-	let created =
-		common::start_research_handoff(&f, &token, "Unassigned child", "Reply", "Reply").await;
-	let run = created.agent_run;
+	let run = root_run(&f, &app, &token, "Unassigned child", "Reply").await;
 	assert!(
 		Harness {
 			federation: f.clone()
@@ -1305,9 +1314,7 @@ async fn a_new_input_discards_pending_tool_calls_without_advancing_the_step(
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
-	let created =
-		common::start_research_handoff(&f, &token, "Stale tool response", "Reply", "Reply").await;
-	let run = created.agent_run;
+	let run = root_run(&f, &app, &token, "Stale tool response", "Reply").await;
 	let harness = Harness {
 		federation: f.clone(),
 	};
@@ -1428,9 +1435,7 @@ async fn rejected_catchup_summary_consumes_one_step(
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
-	let created =
-		common::start_research_handoff(&f, &token, "Summary retry", "Reply", "Reply").await;
-	let run = created.agent_run;
+	let run = root_run(&f, &app, &token, "Summary retry", "Reply").await;
 	assert!(
 		(Harness {
 			federation: f.clone()
@@ -1506,10 +1511,7 @@ async fn empty_media_observation_consumes_a_step(
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
-	let created =
-		common::start_research_handoff(&f, &token, "Media observation retry", "Inspect", "Inspect")
-			.await;
-	let run = created.agent_run;
+	let run = root_run(&f, &app, &token, "Media observation retry", "Inspect").await;
 	assert!(
 		Harness {
 			federation: f.clone()
@@ -1560,10 +1562,7 @@ async fn reference_only_inputs_suppress_uninformed_tool_calls(
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
-	let created =
-		common::start_research_handoff(&f, &token, "Referenced correction", "Respond", "Respond")
-			.await;
-	let run = created.agent_run;
+	let run = root_run(&f, &app, &token, "Referenced correction", "Respond").await;
 	let key = format!("human:{}:{}", run.id, Uuid::new_v4());
 	f.store
 		.accept_run_message(
@@ -1877,10 +1876,7 @@ async fn run_message_limit_rejects_oversized_input_before_recording_it(
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
-	let created =
-		common::start_research_handoff(&f, &token, "Run message budget", "Respond", "Respond")
-			.await;
-	let run = created.agent_run;
+	let run = root_run(&f, &app, &token, "Run message budget", "Respond").await;
 	let path = format!("/api/executions/{}/message", run.id);
 	let large = "x".repeat(32_768);
 	let (status, body) = common::post(
@@ -2120,10 +2116,7 @@ async fn scoped_run_never_infers_from_an_unreadable_message(
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (mut policy, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
-	let created =
-		common::start_research_handoff(&f, &token, "Private correction", "Respond", "Respond")
-			.await;
-	let run = created.agent_run;
+	let run = root_run(&f, &app, &token, "Private correction", "Respond").await;
 	let worker = Harness {
 		federation: f.clone(),
 	};
@@ -2178,15 +2171,7 @@ async fn queued_terminal_transitions_reject_new_run_messages(
 	let app = fixture.application;
 	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	for (index, terminal) in ["cancel", "failure_pending"].iter().enumerate() {
-		let created = common::start_research_handoff(
-			&f,
-			&token,
-			&format!("Terminal {index}"),
-			"Reply",
-			"Reply",
-		)
-		.await;
-		let run = created.agent_run;
+		let run = root_run(&f, &app, &token, &format!("Terminal {index}"), "Reply").await;
 		if *terminal == "cancel" {
 			f.store
 				.control(
@@ -2267,8 +2252,7 @@ async fn composer_message_to_a_cancelled_unended_root_task_is_kept_undelivered(
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
-	let created = common::start_research_handoff(&f, &token, "Cancelling", "Reply", "Reply").await;
-	let run = created.agent_run;
+	let run = root_run(&f, &app, &token, "Cancelling", "Reply").await;
 	f.store
 		.control(
 			&TEST_FIXTURE,
@@ -2308,19 +2292,10 @@ async fn composer_message_to_a_cancelled_unended_root_task_is_kept_undelivered(
 			.unwrap()
 			.is_empty()
 	);
-	// The conducted Thread also holds the Conductor's Run, so count the Runs of
-	// this Root Task: a cancelled one settles without a successor starting.
 	let runs = f.store.runs(&TEST_FIXTURE).await.unwrap();
-	assert_eq!(
-		runs.iter()
-			.filter(|candidate| candidate.task_id == task.id)
-			.count(),
-		1,
-		"{:?}",
-		runs.iter()
-			.map(|candidate| (candidate.id, candidate.task_id))
-			.collect::<Vec<_>>()
-	);
+	assert_eq!(runs.len(), 1);
+	assert_eq!(runs[0].id, run.id);
+	assert_eq!(runs[0].task_id, task.id);
 	cleanup(f, &url, &schema).await;
 }
 
@@ -2334,9 +2309,7 @@ async fn expired_worker_lease_cannot_begin_final_completion(
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
-	let created =
-		common::start_research_handoff(&f, &token, "Expired lease", "Reply", "Reply").await;
-	let run = created.agent_run;
+	let run = root_run(&f, &app, &token, "Expired lease", "Reply").await;
 	let worker = Uuid::new_v4();
 	{ let query_bind_1 = run.id; let query_bind_2 = worker; let query_bind_3 = common::tool_pending(json!({"response":{"text":"answer","tool_calls":[],"input_tokens":1,"output_tokens":1},"cursor":0})); sqlx::query(&reinhardt::query::Query::update()
 			.table(reinhardt::query::Alias::new("task_executions"))
