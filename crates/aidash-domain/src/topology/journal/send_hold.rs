@@ -119,6 +119,8 @@ fn send(change: &Change) -> Option<(&str, &'static str, &str, Option<String>)> {
 	})
 }
 
+pub(super) type TransitionOutcome = (Vec<Notice>, Vec<SendHold>, Vec<Effect>);
+
 impl State {
 	pub(super) fn clear_send_history(&mut self, participant: &str) {
 		self.send_holds.remove(participant);
@@ -127,10 +129,7 @@ impl State {
 		self.lifted.remove(participant);
 	}
 
-	pub(super) fn apply_transition(
-		&mut self,
-		event: &Event,
-	) -> Result<(Vec<Notice>, Vec<SendHold>, Vec<Effect>), Refusal> {
+	pub(super) fn apply_transition(&mut self, event: &Event) -> Result<TransitionOutcome, Refusal> {
 		self.authorize_sender(event)?;
 		if matches!(
 			event.change,

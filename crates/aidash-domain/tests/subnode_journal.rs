@@ -34,19 +34,40 @@ fn command(state: &State, change: Change) -> Command {
 		change,
 	}
 }
-fn step(state: &mut State, change: Change) -> (Event, Option<Refusal>) {
-	let (event, reason) = match decide(state, command(state, change)).unwrap() {
-		Decision::Accepted { event, .. } => (event, None),
-		Decision::Refused { event, reason } => (event, Some(reason)),
+fn step_with_effects(state: &mut State, change: Change) -> (Event, Vec<Effect>, Option<Refusal>) {
+	let (event, effects, reason) = match decide(state, command(state, change)).unwrap() {
+		Decision::Accepted {
+			state: decided,
+			event,
+			effects,
+			..
+		} => {
+			state.apply(&event).unwrap();
+			assert_eq!(
+				serde_json::to_value(&*decided).unwrap(),
+				serde_json::to_value(&*state).unwrap()
+			);
+			return (event, effects, None);
+		}
+		Decision::Refused { event, reason } => (event, Vec::new(), Some(reason)),
 		Decision::Duplicate => panic!("fresh command reported duplicate"),
 	};
 	state.apply(&event).unwrap();
+	(event, effects, reason)
+}
+fn step(state: &mut State, change: Change) -> (Event, Option<Refusal>) {
+	let (event, _, reason) = step_with_effects(state, change);
 	(event, reason)
 }
 fn accept(state: &mut State, change: Change) -> Event {
 	let (e, reason) = step(state, change);
 	assert_eq!(reason, None);
 	e
+}
+fn accept_with_effects(state: &mut State, change: Change) -> (Event, Vec<Effect>) {
+	let (e, effects, reason) = step_with_effects(state, change);
+	assert_eq!(reason, None);
+	(e, effects)
 }
 fn setup(count: usize) -> (State, Vec<Event>) {
 	setup_members(count, &["a", "b", "c", "d"])
@@ -133,7 +154,7 @@ fn take(s: &State) -> Change {
 		.state
 		.items
 		.values()
-		.filter(|i| i.status == Status::Pending)
+		.filter(|i| i.status == Status::Pending && !i.judgment_hold && !i.awaiting_correction)
 		.take(
 			(s.queues["q"].state.scaler.effective_limit() as usize)
 				.saturating_sub(s.queues["q"].state.running_count()),
@@ -1089,4 +1110,470 @@ fn replay_keeps_distinct_waves_and_item_work_across_interleaved_updates() {
 		progress.revision += 1;
 	}
 	assert_eq!(step(&mut state, stale).1, Some(Refusal::StaleHolder));
+}
+
+proptest! {
+	#[test]
+	fn stop_and_orphaned_emit_effects_and_settle_unstarted_items_without_starting(
+		completed in 0usize..=1,
+		orphaned in any::<bool>(),
+		bind_runs in any::<bool>(),
+	) {
+		let (mut s, _) = setup(3);
+		let member_run_a = Uuid::from_u128(5001);
+		let member_run_b = Uuid::from_u128(5002);
+		accept(&mut s, Change::RunBound { participant: "a".into(), run: member_run_a });
+		accept(&mut s, Change::RunBound { participant: "b".into(), run: member_run_b });
+		// Start only items 0 and 1 (item 2 stays Pending/unstarted with no child Task).
+		accept(&mut s, dispatch_with(0, task(0, 1), false));
+		accept(&mut s, dispatch_with(1, task(1, 1), false));
+		let mut item_runs = Vec::new();
+		if bind_runs {
+			let p_task = Uuid::from_u128(6001);
+			let p_run = Uuid::from_u128(6002);
+			accept(&mut s, Change::ItemParticipantBound {
+				queue: "q".into(),
+				item: "1".into(),
+				attempt: 1,
+				participant: "d".into(),
+				task: p_task,
+				run: Some(p_run),
+			});
+			item_runs.push((p_run, p_task));
+		}
+		if completed == 1 {
+			accept(&mut s, settle(0, task(0, 1), done()));
+		}
+		let orphan_task = s.members["b"].task;
+		let scope = if orphaned { Stop::Orphaned(orphan_task) } else { Stop::Subnode };
+		let (_, effects) = accept_with_effects(&mut s, stop(scope));
+
+		// Unstarted item 2 has no Item Task and produces no CancelItemTask.
+		prop_assert_eq!(s.queues["q"].state.items["2"].status, Status::Cancelled);
+		let has_item_1 = effects.contains(&Effect::CancelItemTask { task: task(1, 1) });
+		let has_item_0 = effects.contains(&Effect::CancelItemTask { task: task(0, 1) });
+		let has_orphan_task = effects.contains(&Effect::CancelParticipantTask { task: orphan_task });
+		let has_orphan_run = effects.contains(&Effect::CancelRun { run: member_run_b });
+		let has_run_a = effects.contains(&Effect::CancelRun { run: member_run_a });
+		prop_assert!(has_item_1);
+		prop_assert!(!has_item_0 || completed == 0);
+		if orphaned {
+			prop_assert!(!has_orphan_task);
+			prop_assert!(!has_orphan_run);
+			prop_assert_eq!(s.orphaned_by, Some(orphan_task));
+		} else {
+			prop_assert!(has_orphan_task);
+			prop_assert!(has_orphan_run);
+		}
+		prop_assert!(has_run_a);
+		prop_assert!(!s.is_stop_settled());
+		prop_assert!(!s.finished());
+
+		let member_task_a = s.members["a"].task;
+		accept(&mut s, Change::RunEnded { run: member_run_a, task: member_task_a, phase: aidash_domain::RunPhase::Cancelled });
+		if !orphaned {
+			accept(&mut s, Change::RunEnded { run: member_run_b, task: orphan_task, phase: aidash_domain::RunPhase::Cancelled });
+		} else {
+			// Orphan's Run may also report RunEnded before stop is settled.
+			accept(&mut s, Change::RunEnded { run: member_run_b, task: orphan_task, phase: aidash_domain::RunPhase::Failed });
+		}
+		for (r, t) in item_runs {
+			accept(&mut s, Change::RunEnded { run: r, task: t, phase: aidash_domain::RunPhase::Cancelled });
+		}
+		prop_assert!(s.is_stop_settled());
+		prop_assert!(s.finished());
+	}
+
+	#[test]
+	fn settle_ends_live_item_runs_and_handles_duplicate_run_ended(
+		logical_fail in any::<bool>(),
+		p_count in 1u8..=2,
+	) {
+		let (mut s, _) = setup(1);
+		accept(&mut s, dispatch(0));
+		let mut runs = Vec::new();
+		for slot in 0..p_count {
+			let p_task = Uuid::from_u128(7000 + u128::from(slot));
+			let p_run = Uuid::from_u128(8000 + u128::from(slot));
+			accept(&mut s, Change::ItemParticipantBound {
+				queue: "q".into(),
+				item: "0".into(),
+				attempt: 1,
+				participant: "d".into(),
+				task: p_task,
+				run: Some(p_run),
+			});
+			runs.push((p_run, p_task));
+		}
+		let outcome = if logical_fail { Outcome::Failed("boom".into()) } else { done() };
+		let (_, effects) = accept_with_effects(&mut s, settle(0, task(0, 1), outcome));
+		for (r, _) in &runs {
+			let has_cancel = effects.contains(&Effect::CancelRun { run: *r });
+			prop_assert!(has_cancel);
+			prop_assert!(s.has_unconfirmed_run_end(*r));
+		}
+		if logical_fail {
+			let has_fail = effects.contains(&Effect::FailItemTask { task: task(0, 1) });
+			prop_assert!(has_fail);
+		}
+		prop_assert!(!s.finished());
+		for (r, t) in &runs {
+			accept(&mut s, Change::RunEnded { run: *r, task: *t, phase: aidash_domain::RunPhase::Cancelled });
+			// Duplicate RunEnded with fresh dedup_key is harmless.
+			let before_attempts = serde_json::to_value(&s.queues["q"].attempts).unwrap();
+			let before_ends = s.ends_unconfirmed.clone();
+			let before_finished = s.finished();
+			accept(&mut s, Change::RunEnded { run: *r, task: *t, phase: aidash_domain::RunPhase::Cancelled });
+			prop_assert_eq!(serde_json::to_value(&s.queues["q"].attempts).unwrap(), before_attempts);
+			prop_assert_eq!(&s.ends_unconfirmed, &before_ends);
+			prop_assert_eq!(s.finished(), before_finished);
+		}
+		prop_assert!(s.finished());
+	}
+
+	#[test]
+	fn readmission_charges_slot_once_and_rejects_ended_item_task(item_idx in 0usize..2) {
+		let (mut s, _) = setup(2);
+		accept(&mut s, dispatch(0));
+		accept(&mut s, dispatch(1));
+		let target = item_idx.to_string();
+		let t = task(item_idx, 1);
+		accept(&mut s, Change::ItemPhaseChanged {
+			queue: "q".into(),
+			item: target.clone(),
+			attempt: 1,
+			phase: topology::work_queue::execution::ItemPhase::WaitingForCorrection,
+		});
+		prop_assert_eq!(s.queues["q"].state.running_count(), 1);
+		prop_assert_eq!(s.queues["q"].state.items[&target].attempts, 1);
+		accept(&mut s, Change::Readmitted {
+			queue: "q".into(),
+			item: target.clone(),
+			attempt: 1,
+			task: t,
+		});
+		prop_assert_eq!(s.queues["q"].state.running_count(), 2);
+		prop_assert_eq!(s.queues["q"].state.items[&target].attempts, 1);
+		// Second Readmitted refuses without double-charging.
+		prop_assert_eq!(
+			step(&mut s, Change::Readmitted {
+				queue: "q".into(),
+				item: target.clone(),
+				attempt: 1,
+				task: t,
+			}).1,
+			Some(Refusal::StaleHolder)
+		);
+		// Once ItemTaskEnded is recorded, Readmitted is refused with Ended and a fresh Task is required.
+		accept(&mut s, Change::ItemPhaseChanged {
+			queue: "q".into(),
+			item: target.clone(),
+			attempt: 1,
+			phase: topology::work_queue::execution::ItemPhase::WaitingForCorrection,
+		});
+		accept(&mut s, Change::ItemTaskEnded {
+			queue: "q".into(),
+			item: target.clone(),
+			attempt: 1,
+			task: t,
+		});
+		prop_assert_eq!(
+			step(&mut s, Change::Readmitted {
+				queue: "q".into(),
+				item: target.clone(),
+				attempt: 1,
+				task: t,
+			}).1,
+			Some(Refusal::Ended)
+		);
+	}
+
+	#[test]
+	fn judge_failure_backs_off_1_2_4_min_then_judgment_hold(reason in "[a-z ]{3,20}") {
+		let (mut s, _) = setup(1);
+		accept(&mut s, dispatch(0));
+		for expected_min in [1i64, 2, 4] {
+			let mut cmd = command(&s, Change::JudgeFailed {
+				queue: "q".into(),
+				item: "0".into(),
+				attempt: 1,
+				error: reason.clone(),
+			});
+			cmd.at = DateTime::from_timestamp(1_000, 0).unwrap();
+			let Decision::Accepted { state: next, notices, .. } = decide(&s, cmd).unwrap() else {
+				panic!("expected accepted");
+			};
+			s = *next;
+			prop_assert!(notices.is_empty());
+			prop_assert!(!s.queues["q"].state.items["0"].judgment_hold);
+			prop_assert_eq!(s.queues["q"].state.items["0"].status, Status::Running);
+			prop_assert_eq!(
+				s.current_attempt("q", "0").unwrap().judge_retry_at,
+				Some(DateTime::from_timestamp(1_000 + expected_min * 60, 0).unwrap())
+			);
+		}
+		let Decision::Accepted { state: next, notices, .. } = decide(&s, command(&s, Change::JudgeFailed {
+			queue: "q".into(),
+			item: "0".into(),
+			attempt: 1,
+			error: reason.clone(),
+		})).unwrap() else {
+			panic!("expected judgment hold");
+		};
+		s = *next;
+		prop_assert_eq!(notices.len(), 1);
+		prop_assert!(s.queues["q"].state.items["0"].judgment_hold);
+		prop_assert_eq!(s.queues["q"].state.items["0"].status, Status::Pending);
+		prop_assert_eq!(s.queues["q"].state.items["0"].error.as_deref(), Some(reason.as_str()));
+		prop_assert_eq!(s.current_attempt("q", "0").unwrap().judge_retry_at, None);
+	}
+}
+
+#[test]
+fn mixed_batch_readmits_existing_and_dispatches_fresh_with_concurrency_two() {
+	let (mut s, _) = setup(2);
+	// Size window = 2; dispatch item 0 and move it to WaitingForCorrection.
+	accept(&mut s, dispatch(0));
+	accept(
+		&mut s,
+		Change::ItemPhaseChanged {
+			queue: "q".into(),
+			item: "0".into(),
+			attempt: 1,
+			phase: topology::work_queue::execution::ItemPhase::WaitingForCorrection,
+		},
+	);
+	// Readmit item 0 (existing task) AND dispatch fresh item 1 under concurrency 2.
+	accept(
+		&mut s,
+		Change::Readmitted {
+			queue: "q".into(),
+			item: "0".into(),
+			attempt: 1,
+			task: task(0, 1),
+		},
+	);
+	accept(&mut s, dispatch(1));
+	assert_eq!(s.queues["q"].state.running_count(), 2);
+	assert_eq!(s.queues["q"].state.items["0"].attempts, 1);
+	assert_eq!(s.queues["q"].state.items["1"].attempts, 1);
+}
+
+#[test]
+fn waiting_for_reply_survives_run_end_for_team_member_and_item_participant() {
+	// Team member waiting for reply (#1557)
+	let (mut s, _) = setup(0);
+	let run_a1 = Uuid::from_u128(9001);
+	let run_a2 = Uuid::from_u128(9002);
+	let run_b1 = Uuid::from_u128(9003);
+	let task_a = s.members["a"].task;
+	let task_b = s.members["b"].task;
+	accept(
+		&mut s,
+		Change::RunBound {
+			participant: "a".into(),
+			run: run_a1,
+		},
+	);
+	accept(
+		&mut s,
+		Change::RunBound {
+			participant: "b".into(),
+			run: run_b1,
+		},
+	);
+	accept(
+		&mut s,
+		Change::Routed(Route::HandedOff { text: "go".into() }),
+	);
+	accept(
+		&mut s,
+		Change::Routed(Route::Asked {
+			from: "a".into(),
+			thread: "a-b".into(),
+			to: "b".into(),
+			text: "check".into(),
+		}),
+	);
+	let (_, effects) = accept_with_effects(
+		&mut s,
+		Change::RunEnded {
+			run: run_a1,
+			task: task_a,
+			phase: aidash_domain::RunPhase::Completed,
+		},
+	);
+	assert!(effects.is_empty());
+	assert!(s.stopped.is_none());
+	assert!(s.members["a"].waiting_for_reply);
+	assert!(!s.members["b"].stopped);
+	assert!(!s.finished());
+
+	accept(
+		&mut s,
+		Change::Routed(Route::Answered {
+			request_id: None,
+			from: "b".into(),
+			node_task: None,
+			text: "ok".into(),
+		}),
+	);
+	accept(
+		&mut s,
+		Change::RunEnded {
+			run: run_b1,
+			task: task_b,
+			phase: aidash_domain::RunPhase::Completed,
+		},
+	);
+	accept(
+		&mut s,
+		Change::RunBound {
+			participant: "a".into(),
+			run: run_a2,
+		},
+	);
+	assert!(!s.members["a"].waiting_for_reply);
+	accept(
+		&mut s,
+		Change::Routed(Route::Answered {
+			request_id: None,
+			from: "a".into(),
+			node_task: None,
+			text: "done".into(),
+		}),
+	);
+	accept(
+		&mut s,
+		Change::RunEnded {
+			run: run_a2,
+			task: task_a,
+			phase: aidash_domain::RunPhase::Completed,
+		},
+	);
+	assert!(s.finished());
+
+	// Work Queue item participant waiting for reply (#1557)
+	let (mut qs, _) = setup(1);
+	accept(&mut qs, dispatch(0));
+	let pt = Uuid::from_u128(9101);
+	let pr1 = Uuid::from_u128(9102);
+	let pr2 = Uuid::from_u128(9103);
+	accept(
+		&mut qs,
+		Change::ItemParticipantBound {
+			queue: "q".into(),
+			item: "0".into(),
+			attempt: 1,
+			participant: "d".into(),
+			task: pt,
+			run: Some(pr1),
+		},
+	);
+	let mut exec = topology::work_queue::execution::ItemExecution::new(
+		"0",
+		qs.revision as i64,
+		qs.queues["q"].state.items["0"].entries.clone(),
+	);
+	exec.open_requests
+		.push(topology::work_queue::execution::OpenRequest {
+			request_id: "req-1".into(),
+			asker: "d".into(),
+			asker_task: pt,
+			target: "c".into(),
+			thread: "d-c".into(),
+			kind: topology::work_queue::execution::OpenRequestKind::ExternalMember,
+			child_task_id: None,
+		});
+	let qs_rev = qs.revision;
+	accept(
+		&mut qs,
+		Change::ItemsAdvanced(Box::new(ItemProgress {
+			revision: qs_rev,
+			queues: BTreeMap::from([(
+				"q".into(),
+				QueueProgress {
+					executions: BTreeMap::from([(
+						"0".into(),
+						ItemExecutionProgress::from_execution(&exec),
+					)]),
+					..Default::default()
+				},
+			)]),
+			work: None,
+			draining: None,
+		})),
+	);
+	let (_, effects) = accept_with_effects(
+		&mut qs,
+		Change::RunEnded {
+			run: pr1,
+			task: pt,
+			phase: aidash_domain::RunPhase::Completed,
+		},
+	);
+	assert!(effects.is_empty());
+	assert!(qs.current_attempt("q", "0").unwrap().participants["d"].waiting_for_reply);
+	assert!(qs.has_waiting_for_reply());
+	assert!(!qs.finished());
+	accept(
+		&mut qs,
+		Change::ItemRunBound {
+			queue: "q".into(),
+			item: "0".into(),
+			attempt: 1,
+			task: pt,
+			run: pr2,
+		},
+	);
+	assert!(!qs.has_waiting_for_reply());
+	accept(&mut qs, settle(0, task(0, 1), done()));
+	accept(
+		&mut qs,
+		Change::RunEnded {
+			run: pr2,
+			task: pt,
+			phase: aidash_domain::RunPhase::Cancelled,
+		},
+	);
+	assert!(qs.finished());
+}
+
+#[test]
+fn node_stop_warning_and_items_advanced_preserve_lifecycle_state() {
+	let target =
+		aidash_domain::nodes::NodeAddress::parse("aidash://peer/brave-otter-k3m9q2xa").unwrap();
+	let topology = json!({
+		"participants":[{"id":"remote","node":target,"why":"review"}],
+		"threads":[], "entry_points":["remote"], "exit_points":["remote"], "why_entry_exit":"review",
+	});
+	let (mut s, _) = start_team(topology, &[]);
+	accept(
+		&mut s,
+		Change::Routed(Route::HandedOff { text: "go".into() }),
+	);
+	let nt = Uuid::from_u128(9201);
+	accept(
+		&mut s,
+		Change::Routed(Route::NodeBound {
+			participant: "remote".into(),
+			task: nt,
+			queue_key: None,
+		}),
+	);
+	let (_, effects) = accept_with_effects(&mut s, Change::NodeStopRequested { task: nt });
+	assert_eq!(effects, vec![Effect::RequestNodeStop { task: nt }]);
+	assert!(s.has_unconfirmed_node_stop(nt));
+	assert!(!s.unconfirmed_ends()[0].warned);
+	accept(
+		&mut s,
+		Change::EndWarningRecorded {
+			kind: EndKind::Node,
+			id: nt,
+		},
+	);
+	assert!(s.unconfirmed_ends()[0].warned);
+	assert!(!s.finished());
+	accept(&mut s, Change::NodeStopConfirmed { task: nt });
+	assert!(s.unconfirmed_ends().is_empty());
 }

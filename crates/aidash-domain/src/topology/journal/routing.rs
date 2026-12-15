@@ -344,6 +344,11 @@ impl State {
 					if let Some(m) = self.members.get_mut(from) {
 						m.returned = true;
 					}
+					for (id, m) in &mut self.members {
+						if m.waiting_for_reply && self.work.waiting_for(id).is_empty() {
+							m.waiting_for_reply = false;
+						}
+					}
 					self.last_change_at = Some(now);
 				}
 				result
