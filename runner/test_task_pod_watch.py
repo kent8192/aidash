@@ -245,7 +245,7 @@ class WatchTest(Cluster):
         self.assertEqual([(item['kind'], item['bytes'], item['task_layer_id'], item['task_generation'])
                           for item in events], [('volume_resized', 2 << 30, task['layer_id'], 1)])
 
-    def test_observed_at_stays_before_a_call_that_may_create_a_pod(self):
+    def test_settled_at_stays_before_a_call_that_may_create_a_pod(self):
         manager = self.manager()
         sync(manager)
         watch = manager.watch
@@ -253,10 +253,14 @@ class WatchTest(Cluster):
             watch.live[kind] = True
         with patch('task_pod_watch.time.time', return_value=NOW):
             with watch.request():
-                self.assertEqual(watch.observed_at(NOW + 5), NOW - 1)
-        self.assertEqual(watch.observed_at(NOW + 5), NOW + 5)
+                # An ensure can take longer than a lease (E2E run 8: 40-70 s).
+                # The listed Pods stay current; only absence waits for it.
+                report = watch.report(watch.boot, 0, now=NOW + 45)
+                self.assertEqual((report['observed_at'], report['settled_at']), (NOW + 45, NOW - 1))
+        self.assertEqual((watch.observed_at(NOW + 5), watch.settled_at(NOW + 5)), (NOW + 5, NOW + 5))
         watch.live['pods'] = False
         self.assertLessEqual(watch.observed_at(time.time() + 3600), int(time.time()) + 1)
+        self.assertLessEqual(watch.settled_at(time.time() + 3600), int(time.time()) + 1)
 
     def test_the_guard_proof_is_termination_confirmed(self):
         manager = self.manager()
@@ -668,7 +672,8 @@ class ObservationRouteTest(TestCase):
 
         status, body = get('?boot=&after=0')
         self.assertEqual(status, 200)
-        self.assertEqual(set(body), {'boot', 'next', 'observed_at', 'complete', 'snapshot', 'observations', 'warm_pool_size'})
+        self.assertEqual(set(body), {'boot', 'next', 'observed_at', 'settled_at', 'complete', 'snapshot',
+                                     'observations', 'warm_pool_size'})
         self.assertEqual(body['warm_pool_size'], 2)
         cluster.execution_pods.config['warm_pool_size'] = 5
         self.assertEqual(get('?boot=&after=0')[1]['warm_pool_size'], 5)

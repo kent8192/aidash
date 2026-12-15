@@ -930,7 +930,7 @@ pub(crate) async fn adopt_warm(
 
 /// The Runner acknowledged `EnsurePod` for `generation` of `layer_id`'s Pod:
 /// from now on its absence from a complete snapshot means it is gone
-/// (#1731 contract: "whose placement was requested before `observed_at`").
+/// once the Runner's `settled_at` passes this time.
 pub(crate) async fn record_ensured(
 	tx: &mut Transaction,
 	layer_id: Uuid,

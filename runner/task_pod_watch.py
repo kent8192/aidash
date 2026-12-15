@@ -257,7 +257,7 @@ class TaskPodWatch:
 
     @contextmanager
     def request(self):
-        """Mark a call that may create a Pod. Until it returns, observed_at stays before it."""
+        """Mark a call that may create a Pod. Until it returns, settled_at stays before it."""
         token = object()
         with self.lock:
             self.inflight[token] = time.time()
@@ -399,6 +399,12 @@ class TaskPodWatch:
             return all(kind in self.listed_at for kind in KINDS)
 
     def observed_at(self, now):
+        """When the snapshot was true: now while the watch is live, else the oldest full list.
+
+        A Pod the snapshot lists was there at this time, so the server renews
+        its lease from it. A call in flight does not hold it back: a Pod
+        creation that takes longer than a lease must not starve the leases.
+        """
         with self.lock:
             if not self.complete():
                 at = now
@@ -406,9 +412,19 @@ class TaskPodWatch:
                 at = now
             else:
                 at = min(self.listed_at.values())
-            if self.inflight:
-                at = min(at, min(self.inflight.values()) - 1)
         return int(at)
+
+    def settled_at(self, now):
+        """Before this time every call that may create a Pod had returned.
+
+        The server reports a Pod gone by absence only when it asked for it
+        before this time: a Pod still being created may not be listed yet.
+        """
+        with self.lock:
+            at = self.observed_at(now)
+            if self.inflight:
+                at = min(at, int(min(self.inflight.values()) - 1))
+        return at
 
     def snapshot(self):
         with self.lock:
@@ -481,6 +497,7 @@ class TaskPodWatch:
             snapshot = self.snapshot()
             complete = self.complete()
             observed_at = self.observed_at(now)
+            settled_at = self.settled_at(now)
             if boot != self.boot:
                 after = 0
             events = [observation for sequence, observation in self.events if sequence > after]
@@ -489,6 +506,7 @@ class TaskPodWatch:
             'boot': self.boot,
             'next': following,
             'observed_at': observed_at,
+            'settled_at': settled_at,
             'complete': complete,
             'snapshot': snapshot,
             'observations': events,

@@ -812,7 +812,8 @@ async fn cleanup_runner_with_discard(
 			} else if path == "/v3/task-pods/observations" {
 				assert_eq!(request.method.as_str(), "GET");
 				json!({"boot": uuid::Uuid::nil(), "next": 0,
-					"observed_at": chrono::Utc::now().timestamp(), "complete": false,
+					"observed_at": chrono::Utc::now().timestamp(),
+					"settled_at": chrono::Utc::now().timestamp(), "complete": false,
 					"snapshot": {"pods": [], "volumes": [], "nodes": []}, "observations": []})
 			} else if path == "/v2/runs/stop" {
 				// A refused Run's work in its Execution Pod is stopped too (ADR 0136).

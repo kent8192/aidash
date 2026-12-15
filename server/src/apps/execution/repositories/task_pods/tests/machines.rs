@@ -622,6 +622,7 @@ async fn a_new_runner_boot_with_a_complete_snapshot_reaches_the_same_slot(
 			"boot": boot,
 			"next": next,
 			"observed_at": Utc::now().timestamp(),
+			"settled_at": Utc::now().timestamp(),
 			"complete": true,
 			"snapshot": {
 				"pods": [{
