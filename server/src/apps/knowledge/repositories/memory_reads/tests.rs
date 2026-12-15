@@ -549,12 +549,9 @@ async fn a_consumer_judges_a_recalled_fact_by_its_sources(
 	// Arrange
 	let database = database.await;
 	let (store, thread) = setup_recall(&database, bounds).await;
+	let tenancy = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
 	let other = store
-		.create_thread(
-			&aidash_application::tenancy::TenancyScope::tenant("acme").unwrap(),
-			"alice",
-			"Other",
-		)
+		.create_thread(&tenancy, "alice", "Other")
 		.await
 		.unwrap()
 		.id;
@@ -602,6 +599,14 @@ async fn a_consumer_judges_a_recalled_fact_by_its_sources(
 		(member, actor)
 	};
 	if !same_thread {
+		// Same-Agent recall is allowed by default (#1274). Narrow the Tenant
+		// scope after recall so replay and a consumer's source check diverge.
+		assert_eq!(cause(&store, &actor, thread, member).await, None);
+		let mut tx = store.pool.begin(&tenancy).await.unwrap();
+		super::super::sharing::set(&mut *tx, "acme", SharingScope::Thread, 0)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
 		assert_eq!(
 			cause(&store, &actor, thread, member).await,
 			Some(Failure::Authority)
@@ -611,7 +616,6 @@ async fn a_consumer_judges_a_recalled_fact_by_its_sources(
 	// edges the output and read paths record, then use the handoff service.
 	use crate::apps::identity::models::AuthorizationRunRead;
 	let conductor = bound_run(&store, &own_bank, provider, None).await;
-	let tenancy = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
 	let mut tx = store.pool.begin(&tenancy).await.unwrap();
 	let message = store
 		.message_in(&mut tx, thread, "member", "Work returned", None)

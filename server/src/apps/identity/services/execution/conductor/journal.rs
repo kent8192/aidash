@@ -221,6 +221,18 @@ impl Saved {
 		}))
 	}
 
+	pub(super) async fn append_item_progress(
+		&mut self,
+		tx: &mut dyn TransactionExecutor,
+	) -> Result<()> {
+		if let Some(progress) = self.item_progress()? {
+			let key = format!("items:{}:{}", self.state.sequence, Uuid::new_v4());
+			self.change(tx, Change::ItemsAdvanced(Box::new(progress)), key)
+				.await?;
+		}
+		Ok(())
+	}
+
 	/// Commit the item transition and its access-filtered Replay projection on
 	/// the same transaction and sequence as the participating Task changes.
 	pub(crate) async fn persist_in(
@@ -233,11 +245,7 @@ impl Saved {
 				"Missing or mismatched Subnode stream".into(),
 			));
 		}
-		if let Some(progress) = self.item_progress()? {
-			let key = format!("items:{}:{}", self.state.sequence, Uuid::new_v4());
-			self.change(tx, Change::ItemsAdvanced(Box::new(progress)), key)
-				.await?;
-		}
+		self.append_item_progress(tx).await?;
 		let summaries = self
 			.runtime
 			.queues

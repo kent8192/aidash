@@ -202,7 +202,9 @@ async fn human_interactions_enforce_tenant_actions_read_visibility_and_actor_att
 	use aidash_server::harness::Harness;
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (mut policy, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	// Leave room for all 16 messages and the replay after pinning the Conductor tools.
+	let (mut policy, token) =
+		bootstrap_subject_with_window(&f, &app, "http://127.0.0.1:9", 262_144).await;
 	let created = start_research_handoff(
 		&f,
 		&token,
@@ -283,16 +285,19 @@ async fn human_interactions_enforce_tenant_actions_read_visibility_and_actor_att
 			.await
 		});
 	}
-	let statuses = tokio::time::timeout(std::time::Duration::from_secs(20), async {
-		let mut statuses = Vec::new();
+	let responses = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+		let mut responses = Vec::new();
 		while let Some(result) = concurrent.join_next().await {
-			statuses.push(result.unwrap().0);
+			responses.push(result.unwrap());
 		}
-		statuses
+		responses
 	})
 	.await
 	.expect("concurrent scoped messages must not exhaust the access pool");
-	assert_eq!(statuses, vec![200; 16]);
+	assert_eq!(responses.len(), 16);
+	for (status, body) in responses {
+		assert_eq!(status, 200, "{body}");
+	}
 	let replay_key = Uuid::new_v4();
 	assert_eq!(
 		common::post(
