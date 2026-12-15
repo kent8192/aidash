@@ -301,6 +301,10 @@ CREATE TRIGGER cell_notice AFTER INSERT OR UPDATE OR DELETE ON public.tenant_exe
 	]
 }
 
+pub fn asset_paths() -> Vec<&'static str> {
+	assets().into_iter().map(|(path, _)| path).collect()
+}
+
 fn materialize(root: &Path, write: bool) -> CommandResult<()> {
 	for (relative, expected) in assets() {
 		let path = root.join(relative);
