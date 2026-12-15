@@ -323,10 +323,9 @@ class TaskPods:
 
     # Leases -----------------------------------------------------------------
 
-    def confirm(self, key, deadline):
+    def _validate_deadline(self, key, deadline, now):
         from execution_pod import stale_generation
 
-        now = time.time()
         if type(deadline) is not int or deadline <= now or deadline > now + 31:
             raise stale_generation(
                 'lease_expired', 'Task Pod lease has expired',
@@ -335,15 +334,49 @@ class TaskPods:
                 lease_expires_at_type=None if type(deadline) is int else type(deadline).__name__,
                 now=int(now), max_lease_seconds=31,
             )
+
+    def confirm(self, key, deadline):
+        now = time.time()
+        self._validate_deadline(key, deadline, now)
         with self.lease_locks[key[0]]:
             self.deadlines[key] = max(self.deadlines.get(key, 0), deadline)
 
-    def renew(self, pods, now):
-        deadline = int(now) + LEASE_SECONDS
+    def renew(self, pods, now=None, *, deadline=None):
+        if deadline is None:
+            deadline = int(time.time() if now is None else now) + LEASE_SECONDS
         for row in pods:
             key = (row['pod_id'], row['pod_generation'])
+            if key in self.watch.ended:
+                continue
             with self.lease_locks[key[0]]:
                 self.deadlines[key] = max(self.deadlines.get(key, 0), deadline)
+
+    @staticmethod
+    def _pod_carries_generation(pod, binding):
+        from task_pod_watch import LABEL_ADMISSION, ended, pod_labels
+
+        if pod is None or ended(pod):
+            return False
+        labels = (pod.get('metadata') or {}).get('labels') or {}
+        if labels.get(LABEL_ADMISSION) == 'true':
+            return False
+        identity = pod_labels(pod)
+        if identity is None:
+            return False
+        pod_id, pod_generation, layer_id, task_generation = identity
+        if (pod_id, pod_generation) != (binding['pod_id'], binding['pod_generation']):
+            return False
+        if binding.get('task_generation') is not None and (
+            layer_id != binding['layer_id'] or task_generation != binding['task_generation']
+        ):
+            return False
+        return True
+
+    def _renew_live_pod(self, pod, binding, now=None, *, deadline=None):
+        """Renew the exec lease when an authenticated call matches a live Pod's labels."""
+        if not self._pod_carries_generation(pod, binding):
+            return
+        self.renew([binding], now, deadline=deadline)
 
     def observations(self, boot, after):
         """GET /v3/task-pods/observations: the watch cache and the events since `after`."""
@@ -697,18 +730,24 @@ class TaskPods:
         logical = binding['scratch_space_id']
         if body.get('scratch_space_id', logical) != logical:
             raise ValueError('Scratch Space differs from Task placement')
+        deadline = None
         if 'lease_expires_at' in body:
-            self.confirm((binding['pod_id'], binding['pod_generation']), body.pop('lease_expires_at'))
+            deadline = body.pop('lease_expires_at')
+            self._validate_deadline(
+                (binding['pod_id'], binding['pod_generation']),
+                deadline,
+                time.time(),
+            )
         if path == '/v2/pods/ensure':
-            result = self.ensure(binding, body, dispatch)
+            result = self.ensure(binding, body, dispatch, deadline=deadline)
         elif path in ('/v2/pods/stop', '/v2/pods/delete'):
             return self.stop(binding, path)
         elif path == '/v2/layer/release':
             return self.release(binding, body)
         elif path == '/v2/layer/checkpoint':
-            return self.checkpoint(binding, body)
+            return self.checkpoint(binding, body, deadline=deadline)
         else:
-            result = self.call(binding, path, body, dispatch)
+            result = self.call(binding, path, body, dispatch, deadline=deadline)
         if isinstance(result, dict):
             result = dict(result)
             if result.get('scratch_space_id') == allocation_key(binding):
@@ -717,7 +756,7 @@ class TaskPods:
                 result['protocol'] = 'aidash-runner/3'
         return result
 
-    def ensure(self, binding, body, dispatch):
+    def ensure(self, binding, body, dispatch, *, deadline=None):
         """Mount the named claim or refuse layer_gone; without one, mount or create the Layer's claim."""
         from control import scratch_resource_name
         from execution_pod import ExecutionPodError, stale_generation
@@ -779,6 +818,10 @@ class TaskPods:
                     self._stop_pod_object(pod, 'stopped')
             if claim is not None:
                 self._label_claim(binding, claim)
+            if current is None:
+                self.renew([effective], time.time(), deadline=deadline)
+            else:
+                self._renew_live_pod(current, recorded or effective, deadline=deadline)
             if current is not None and recorded is not None and recorded.get('task_id') is None and binding['task_id']:
                 self._claim_warm_pod(current, binding)
             controller = self.controller(effective)
@@ -875,7 +918,7 @@ class TaskPods:
                 raise ExecutionPodError('purge_unconfirmed', 'Task Layer claim deletion is pending')
             time.sleep(0.5)
 
-    def checkpoint(self, binding, body):
+    def checkpoint(self, binding, body, *, deadline=None):
         """Stream the Layer's archive as the response body; refusals come before the first byte."""
         from control import scratch_resource_name
         from layer_checkpoint import stream_archive
@@ -896,9 +939,11 @@ class TaskPods:
             claim = self._get('pvc', 'task-layer-' + binding['layer_id'])
             if claim is not None:
                 self._check_claim(binding, claim)
+            if pod is not None:
+                self._renew_live_pod(pod, effective, deadline=deadline)
             return stream_archive(self.controller(effective), name, ident)
 
-    def call(self, binding, path, body, dispatch):
+    def call(self, binding, path, body, dispatch, *, deadline=None):
         """Every other Task route: fenced by the live Pod's placement, dispatched to its controller."""
         from control import scratch_resource_name
         from execution_pod import stale_generation
@@ -974,6 +1019,8 @@ class TaskPods:
                 if settings['scratch_space_id'] != binding['scratch_space_id']:
                     raise ValueError('thread cleanup Space mismatch')
                 local['settings'] = dict(settings, placement=effective, scratch_space_id=allocation)
+            if pod is not None:
+                self._renew_live_pod(pod, effective, deadline=deadline)
             result = dispatch(controller, path, local)
             if ticket is not None and isinstance(result, dict) and result.get('cleared') is True:
                 self.runner.kube(['annotate', 'pvc', claim_name, THREAD_WIPE + thread + '=' + ticket,
