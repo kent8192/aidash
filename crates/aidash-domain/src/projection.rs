@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod native;
 pub mod rollout;
+pub mod tool_results;
 
 #[derive(
 	Debug,

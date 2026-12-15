@@ -340,7 +340,7 @@ impl<'a> Executor<'a> {
 			if let Ok(tool) = run.state.tool_mut() {
 				tool.request_tokens = tool.request_tokens.saturating_sub(credit);
 			}
-			context.compactions = context.compactions.saturating_add(1);
+			batch.record_compaction(&mut context, false);
 			run.context = context;
 		}
 		let event = if run.control == RunControl::Paused {
@@ -2491,7 +2491,7 @@ impl<'a> Executor<'a> {
 					projection: &projection,
 					estimate,
 				};
-				let threshold = model_cfg.compaction_threshold();
+				let threshold = cache_features.compaction_threshold(model_cfg.compaction_threshold());
 				let long_context_limit = (threshold < model_cfg.context_window).then(|| {
 						(
 							threshold.saturating_sub(media_reservation),
@@ -2845,7 +2845,10 @@ impl<'a> Executor<'a> {
 					probe.skills = instruction_fragments.iter()
 						.filter(|(slot,_)| slot.ends_with("skills"))
 						.map(|(_,text)| text.clone()).collect();
-					probe.compactions = u64::from(context.compactions);
+					probe.compactions = context.prefix_rewrites();
+					probe.media_epoch = media_replay.state.left_out_through.map_or(0, |key|
+						key.seq.saturating_mul(1 << 16).saturating_add(key.index as u64));
+					probe.access_removed = media_replay.access_removed;
 					probe.rebuild = compatibility_rebuild;
 					probe.strict = cache_features.rendering;
 				}
@@ -3086,7 +3089,7 @@ impl<'a> Executor<'a> {
 				// Everything in this request reached an accepted inference, so the
 				// Summary Stage may later absorb it without hiding unread content.
 				context.journal.inferred_through = context.journal.head;
-				context.media_replay = media_replay;
+				context.media_replay = media_replay.state;
 				context.offload_reads.notice_pending = false;
 				context.recovery.inference_accepted();
 				run.recovery.manual_summary = None;

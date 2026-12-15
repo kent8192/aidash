@@ -109,8 +109,15 @@ async fn infer_with_backend(
 	selections: &[ModelMedia],
 	backend: Backend,
 ) -> Result<Value> {
-	let mut batch =
-		resolve_model_input_media(&backend, Some(&backend), selections, &[], 128000, model).await?;
+	let mut batch = resolve_model_input_media(
+		&backend,
+		Some(&backend),
+		selections,
+		&[],
+		model.context_window,
+		model,
+	)
+	.await?;
 	let mut request = ModelRequest {
 		context: ModelContext::Native(native_context(context, &Value::Null)),
 		..Default::default()
@@ -121,7 +128,7 @@ async fn infer_with_backend(
 		Some(&backend),
 		model,
 		&pending,
-		128000,
+		model.context_window,
 		&mut request,
 	)
 	.await?;
@@ -408,4 +415,92 @@ async fn same_named_human_attachments_keep_their_run_message_labels() {
 	assert_eq!(expected.len(), 4);
 	assert_ne!(expected[1], expected[3]);
 	assert_eq!(pairs(&replay), expected);
+}
+
+#[rstest]
+#[case::one(aidash_domain::projection::rollout::ImageCap::One, 512_000, 1)]
+#[case::two(aidash_domain::projection::rollout::ImageCap::Two, 512_000, 2)]
+#[case::four(aidash_domain::projection::rollout::ImageCap::Four, 512_000, 4)]
+#[case::eight(aidash_domain::projection::rollout::ImageCap::Eight, 512_000, 8)]
+#[case::token_bound_four(aidash_domain::projection::rollout::ImageCap::Four, 128_000, 2)]
+#[case::token_bound_eight(aidash_domain::projection::rollout::ImageCap::Eight, 128_000, 2)]
+#[tokio::test]
+async fn recent_image_limit_only_charges_older_selections(
+	#[case] cap: aidash_domain::projection::rollout::ImageCap,
+	#[case] window: usize,
+	#[case] retained: usize,
+) {
+	use aidash_domain::projection::rollout::{Features, Pin};
+	let mut context = Context {
+		native_revision: ProjectionVersion::NativeV4,
+		cache_pin: Some(Pin {
+			features: Features {
+				images: Some(cap),
+				..Default::default()
+			},
+			salt_version: 1,
+		}),
+		..Default::default()
+	};
+	// Each image reserves 4096+ tokens plus its label and framing. In
+	// the smaller window the ten-percent limit binds before the count.
+	let mut route = model();
+	route.context_window = window;
+	for n in 0..retained + 2 {
+		read(&mut context, attachment(10 + n as u128));
+	}
+	let last = attachment(11 + retained as u128);
+	let body = inference(&mut context, &route, &[last], resolve)
+		.await
+		.unwrap();
+	let images = |v: &Value| v.to_string().matches("\"type\":\"image_url\"").count();
+	assert_eq!(images(&body), retained + 1);
+	assert_eq!(
+		after_read(&body, &format!("read-{}", 2 * retained + 3))[1]["type"],
+		"image_url"
+	);
+	let revoked = inference(&mut context, &route, &[], |_| Err(Error::Forbidden))
+		.await
+		.unwrap();
+	assert_eq!(images(&revoked), 0);
+	assert!(!revoked.to_string().contains("base64,"));
+}
+
+#[tokio::test]
+async fn cache_image_pilot_retains_two_pages_then_preserves_only_references_when_space_runs_out() {
+	use aidash_domain::projection::rollout::{Features, ImageCap, Pin};
+	let mut context = Context {
+		native_revision: ProjectionVersion::NativeV4,
+		cache_pin: Some(Pin {
+			features: Features {
+				images: Some(ImageCap::Four),
+				..Default::default()
+			},
+			salt_version: 1,
+		}),
+		..Default::default()
+	};
+	read(&mut context, attachment(2));
+	let first = inference(&mut context, &model(), &[attachment(2)], resolve)
+		.await
+		.unwrap();
+	read(&mut context, attachment(3));
+	let second = inference(&mut context, &model(), &[attachment(3)], resolve)
+		.await
+		.unwrap();
+	assert_eq!(after_read(&first, "read-1"), after_read(&second, "read-1"));
+	assert_ne!(
+		after_read(&second, "read-1")[1],
+		after_read(&second, "read-3")[1]
+	);
+	let mut small = model();
+	small.context_window = 1000;
+	let compacted = inference(&mut context, &small, &[], resolve).await.unwrap();
+	assert!(
+		after_read(&compacted, "read-1")[0]["text"]
+			.as_str()
+			.unwrap()
+			.contains("sample.png")
+	);
+	assert!(!compacted.to_string().contains("base64,"));
 }

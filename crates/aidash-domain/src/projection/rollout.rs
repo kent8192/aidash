@@ -37,6 +37,17 @@ pub struct Features {
 	pub images: Option<ImageCap>,
 	pub model_calls: bool,
 	pub tool_results: bool,
+	/// A threshold selected offline from frozen route comparisons. It may
+	/// only reduce the registered limit. Reply Room and recovery still win.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub compaction_tokens: Option<std::num::NonZeroU32>,
+}
+
+impl Features {
+	pub fn compaction_threshold(self, registered: usize) -> usize {
+		self.compaction_tokens
+			.map_or(registered, |target| registered.min(target.get() as usize))
+	}
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -131,6 +142,15 @@ mod tests {
 		stored["native_revision"] = serde_json::json!("native_v4");
 		assert!(serde_json::from_value::<Context>(stored).is_err());
 	}
+	#[rstest]
+	fn cache_threshold_can_only_advance_a_registered_compaction() {
+		let features: Features = serde_json::from_str(r#"{"compaction_tokens":80000}"#).unwrap();
+		assert_eq!(features.compaction_threshold(128000), 80000);
+		assert_eq!(features.compaction_threshold(64000), 64000);
+		assert_eq!(Features::default().compaction_threshold(128000), 128000);
+		assert!(serde_json::from_str::<Features>(r#"{"compaction_tokens":0}"#).is_err());
+	}
+
 	fn admit(model: EntityRef, routes: &[Route]) -> Context {
 		use crate::registry::bindings::{BINDING_SCHEMA, BindingSnapshot, QualifiedRef};
 		let snapshot = BindingSnapshot {

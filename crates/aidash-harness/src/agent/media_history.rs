@@ -142,6 +142,11 @@ fn place(
 	}
 }
 
+pub(super) struct Replay {
+	pub state: MediaReplay,
+	pub access_removed: bool,
+}
+
 pub(super) async fn replay(
 	context: &Context,
 	guard: Option<&dyn ExecutionAuthority>,
@@ -149,7 +154,8 @@ pub(super) async fn replay(
 	pending: &BTreeSet<MediaKey>,
 	headroom: usize,
 	request: &mut ModelRequest,
-) -> Result<MediaReplay> {
+) -> Result<Replay> {
+	let mut access_removed = false;
 	let mut replay = context.media_replay.clone();
 	let mut residents = context
 		.history
@@ -162,6 +168,20 @@ pub(super) async fn replay(
 	let new = media::cost(request.input_format, &request.content_parts)?;
 	limits.images = limits.images.saturating_sub(new.images);
 	limits.bytes = limits.bytes.saturating_sub(new.bytes);
+	// The pilot budget applies only to retained history. New selections
+	// have already been admitted against the route and the full window.
+	let mut image_history =
+		context
+			.cache_features()
+			.images
+			.map(|cap| aidash_domain::media::MediaLimits {
+				tokens: model
+					.context_window
+					.saturating_sub(request.max_output_tokens as usize)
+					.min(headroom) / 10,
+				images: cap.count(),
+				bytes: usize::MAX,
+			});
 	let mut resolved: Vec<(MediaKey, Vec<ContentPart>)> = Vec::new();
 	for (index, (anchor, sequence)) in residents.iter().enumerate() {
 		let reference = &anchor.reference;
@@ -217,19 +237,27 @@ pub(super) async fn replay(
 				Err(Error::Invalid(reason)) if reason.starts_with("this model cannot read") => {
 					vec![reference.omission(MediaOmission::Unsupported)]
 				}
-				Ok(_)
-				| Err(
-					Error::NotFound(_)
-					| Error::Forbidden
-					| Error::Unauthorized
-					| Error::AuthorityRefused(_),
-				) => {
+				Err(Error::Forbidden | Error::Unauthorized | Error::AuthorityRefused(_)) => {
+					access_removed = true;
+					vec![reference.omission(MediaOmission::Unavailable)]
+				}
+				Ok(_) | Err(Error::NotFound(_)) => {
 					vec![reference.omission(MediaOmission::Unavailable)]
 				}
 				Err(error) => return Err(error),
 			}
 		};
 		let cost = media::cost(request.input_format, &parts)?;
+		if cost.images > 0
+			&& image_history
+				.as_mut()
+				.is_some_and(|budget| !budget.admit(cost))
+		{
+			// Overflow rewrites precisely the older prefix. The pilot retains
+			// the full declared cap even when the legacy quarter is larger.
+			replay.omit_through(anchor.key, pending);
+			break;
+		}
 		if cost.bytes > 0 && !limits.admit(cost) {
 			replay.omit_through(
 				residents[eviction_start(residents.len(), index)].0.key,
@@ -244,7 +272,10 @@ pub(super) async fn replay(
 			place(request, Some(key), parts);
 		}
 	}
-	Ok(replay)
+	Ok(Replay {
+		state: replay,
+		access_removed,
+	})
 }
 
 pub(super) fn accepted_page_images(request: &ModelRequest) -> Vec<PageImageSelection> {

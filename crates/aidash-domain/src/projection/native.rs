@@ -526,6 +526,9 @@ pub fn native_context(context: &Context, pinned: &Value) -> NativeContext {
 	if context.cache_features().rendering {
 		step_deltas(&mut history);
 	}
+	if context.cache_features().tool_results {
+		super::tool_results::reference_visible_reads(&mut history);
+	}
 	let attachments = run_attachments(context, &pinned, projected.run);
 	if let Some(fields) = pinned.as_object_mut() {
 		for key in STEP_STATE_KEYS.into_iter().chain([HARNESS_REQUIREMENTS]) {
@@ -596,6 +599,9 @@ pub fn summary_continuation(
 	);
 	if context.cache_features().rendering {
 		step_deltas(&mut history);
+	}
+	if context.cache_features().tool_results {
+		super::tool_results::reference_visible_reads(&mut history);
 	}
 	NativeContext {
 		revision: context.native_revision,

@@ -23,6 +23,23 @@ pub struct OffloadBatch {
 	pub ranges: Vec<JournalRange>,
 }
 
+impl OffloadBatch {
+	/// A recovery pass can collect both old and brand new results. Never
+	/// exempt submitted history merely because it shares a batch with intake.
+	pub fn record_compaction(&self, context: &mut Context, changed_older_history: bool) {
+		context.compactions = context.compactions.saturating_add(1);
+		if !changed_older_history
+			&& !self.ranges.is_empty()
+			&& self
+				.ranges
+				.iter()
+				.all(|range| range.from_seq > context.journal.inferred_through)
+		{
+			context.intake_compactions = context.intake_compactions.saturating_add(1);
+		}
+	}
+}
+
 /// Register a delivered Journal Query or fallback result on the Run's durable
 /// context. The caller persists the updated context with the delivered result;
 /// repeated reads set `summary_pending` and make the next request carry a notice.
@@ -174,6 +191,7 @@ fn replace_at(
 	latest_state: Option<usize>,
 	batch: &mut OffloadBatch,
 ) -> bool {
+	let compact_results = context.cache_features().tool_results;
 	let entry = &mut context.history[index];
 	if matches!(
 		entry.event,
@@ -227,7 +245,7 @@ fn replace_at(
 		}
 		return replaced;
 	}
-	let ContextEvent::Tool { result, .. } = &mut entry.event else {
+	let ContextEvent::Tool { call, result, .. } = &mut entry.event else {
 		return false;
 	};
 	if is_marker(result)
@@ -236,7 +254,11 @@ fn replace_at(
 	{
 		return false;
 	}
-	let replacement = marker(entry.seq, result);
+	let replacement = if compact_results {
+		aidash_domain::projection::tool_results::compact_marker(entry.seq, &call.name, result)
+	} else {
+		marker(entry.seq, result)
+	};
 	if replacement.to_string().len() >= result.to_string().len() {
 		return false;
 	}
@@ -769,8 +791,15 @@ mod tests {
 		assert!(
 			matches!(&context.history[1].event, ContextEvent::Tool { call, result, .. } if call.id == "large" && is_marker(result))
 		);
-		let restored: Context =
+		range.record_compaction(&mut context, false);
+		assert_eq!(context.compactions, 1);
+		assert_eq!(context.prefix_rewrites(), 0);
+		let mut restored: Context =
 			serde_json::from_value(serde_json::to_value(context).unwrap()).unwrap();
+		assert_eq!(restored.prefix_rewrites(), 0);
+		restored.journal.inferred_through = 2;
+		range.record_compaction(&mut restored, false);
+		assert_eq!(restored.prefix_rewrites(), 1);
 		assert!(aidash_domain::context::journal_query::offloaded_any(
 			&restored
 		));

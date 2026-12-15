@@ -36,7 +36,7 @@ pub(super) async fn prepare(
 	.unwrap_or(Previous::Gap);
 	let mut probe = CacheProbe::new(scope, previous);
 	if purpose == UsagePurpose::Main {
-		probe.compactions = u64::from(run.context.compactions);
+		probe.compactions = run.context.prefix_rewrites();
 		probe.generation = u64::from(run.context.exposure.head_generation);
 		probe.fallback = run.context.exposure.fallback;
 	}
