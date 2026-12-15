@@ -285,6 +285,19 @@ class WatchTest(Cluster):
         self.assertTrue(controller._pod_oom_killed(record, wait_seconds=0))
         self.assertFalse(controller._pod_oom_killed(dict(record, pod_uid='replacement'), wait_seconds=0))
 
+    def test_observations_carry_warm_pool_size_from_config_or_default(self):
+        manager = self.manager()
+        self.assertEqual(manager.observations(manager.watch.boot, 0)['warm_pool_size'], 2)
+        for valid in (0, 5, 16, 255):
+            with self.subTest(warm_pool_size=valid):
+                self.cluster.execution_pods.config['warm_pool_size'] = valid
+                self.assertEqual(manager.observations(manager.watch.boot, 0)['warm_pool_size'], valid)
+        for invalid in (-1, 256, True, '2', None):
+            with self.subTest(invalid=invalid):
+                self.cluster.execution_pods.config['warm_pool_size'] = invalid
+                with self.assertRaises(ValueError):
+                    manager.observations(manager.watch.boot, 0)
+
 
 class CommandTest(Cluster):
     def test_stop_delete_and_release_of_absent_targets_answer_gone(self):
@@ -655,7 +668,10 @@ class ObservationRouteTest(TestCase):
 
         status, body = get('?boot=&after=0')
         self.assertEqual(status, 200)
-        self.assertEqual(set(body), {'boot', 'next', 'observed_at', 'complete', 'snapshot', 'observations'})
+        self.assertEqual(set(body), {'boot', 'next', 'observed_at', 'complete', 'snapshot', 'observations', 'warm_pool_size'})
+        self.assertEqual(body['warm_pool_size'], 2)
+        cluster.execution_pods.config['warm_pool_size'] = 5
+        self.assertEqual(get('?boot=&after=0')[1]['warm_pool_size'], 5)
         self.assertEqual(set(body['snapshot']), {'pods', 'volumes', 'nodes'})
         self.assertEqual((body['boot'], body['complete']), (manager.watch.boot, False))
         self.assertEqual(get('?boot=%s&after=%d' % (body['boot'], body['next']))[0], 200)
