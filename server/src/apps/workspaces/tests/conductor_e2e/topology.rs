@@ -2878,14 +2878,32 @@ async fn source_queue_keeps_the_selected_entry_for_the_next_batch(
 				"work_handoff",
 				json!({"instruction":"Check the citations."}),
 			),
-			say("First checked."),
-			say(r#"{"verdict":"met","reason":"First checked."}"#),
-			say("Second checked."),
-			say(r#"{"verdict":"met","reason":"Second checked."}"#),
 			ask_user("Both chapters checked. Publish?"),
 		],
 	)
 	.await;
+	// The first result wakes x before the second item is done. Keep the
+	// downstream decision separate from both worker and judge responses.
+	scenario.respond_with(|request| {
+		let messages = request["messages"].to_string();
+		if messages.contains("You judge whether a task") {
+			return Some(say(
+				r#"{"verdict":"met","reason":"The citations were checked."}"#,
+			));
+		}
+		if request["tools"].to_string().contains("goal_propose") {
+			return None;
+		}
+		match participant_id(&messages) {
+			Some("b") => Some(say(if messages.contains("Item ID: one") {
+				"First checked."
+			} else {
+				"Second checked."
+			})),
+			Some("x") => Some(ask_user("Which chapter should I forward?")),
+			_ => None,
+		}
+	});
 	register_agents(&scenario, &[("selected", json!({}))]).await;
 	tick_until(&scenario, |card| card["topology"]["revision"] == 1).await;
 	let (status, result) = common::request(
