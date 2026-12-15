@@ -118,26 +118,16 @@ async fn verify_audio_batches(
 	member: &str,
 	case: AudioBatchCase<'_>,
 ) {
-	let handoff = common::start_conducted_handoff(
+	let audio_run = media_run(
 		f,
+		app,
 		member,
-		&aidash_server::registry::EntityRef {
-			id: "research".into(),
-			version: case.agent_version.into(),
-		},
-		Some(aidash_server::domain::TaskModel {
-			model: aidash_server::registry::EntityRef {
-				id: "model".into(),
-				version: "1.0.0".into(),
-			},
-			reasoning_effort: None,
-		}),
 		"Audio batching",
 		"Inspect both clips",
-		"Inspect both clips",
+		case.agent_version,
+		None,
 	)
 	.await;
-	let audio_run = handoff.agent_run;
 	let audio_thread = audio_run.thread_id.to_string();
 	// Both messages must fit the admitted Binding's ledger budget. The audio
 	// still forces separate provider requests; tool declarations determine the
@@ -254,7 +244,18 @@ async fn verify_audio_batches(
 			"the leading text must be deferred separately"
 		);
 	}
-	assert!(worker.worker_once().await.unwrap());
+	for _ in 0..4 {
+		if f.store
+			.run(&TEST_FIXTURE, audio_run.id)
+			.await
+			.unwrap()
+			.phase()
+			.as_str() == "COMPLETED"
+		{
+			break;
+		}
+		assert!(worker.worker_once().await.unwrap());
+	}
 	assert_eq!(
 		f.store
 			.run(&TEST_FIXTURE, audio_run.id)
@@ -271,26 +272,16 @@ async fn verify_attachment_labels_count_toward_admission(
 	f: &Federation,
 	member: &str,
 ) {
-	let handoff = common::start_conducted_handoff(
+	let run = media_run(
 		f,
+		app,
 		member,
-		&aidash_server::registry::EntityRef {
-			id: "research".into(),
-			version: "1.0.1".into(),
-		},
-		Some(aidash_server::domain::TaskModel {
-			model: aidash_server::registry::EntityRef {
-				id: "model".into(),
-				version: "1.0.0".into(),
-			},
-			reasoning_effort: None,
-		}),
 		"Media label budget",
 		"Inspect audio",
-		"Inspect audio",
+		"1.0.1",
+		None,
 	)
 	.await;
-	let run = handoff.agent_run;
 	let thread = run.thread_id.to_string();
 	let seq = f
 		.store
@@ -424,26 +415,16 @@ async fn verify_expired_route_retry(
 	let (status, body) = common::post(app, member, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"research","version":"1.0.2"},"expected_revision":0,"enabled":true}))
 	.await;
 	assert_eq!(status, 200, "{body}");
-	let handoff = common::start_conducted_handoff(
+	let run = media_run(
 		f,
+		app,
 		member,
-		&aidash_server::registry::EntityRef {
-			id: "research".into(),
-			version: "1.0.2".into(),
-		},
-		Some(aidash_server::domain::TaskModel {
-			model: aidash_server::registry::EntityRef {
-				id: "model".into(),
-				version: "1.0.0".into(),
-			},
-			reasoning_effort: None,
-		}),
 		"Retry after route expiry",
 		"Inspect media",
-		"Inspect media",
+		"1.0.2",
+		None,
 	)
 	.await;
-	let run = handoff.agent_run;
 	let thread = run.thread_id.to_string();
 	let image = upload(app, member, &thread, "retry.png", "image/png", PNG).await;
 	let key = Uuid::new_v4();
@@ -658,7 +639,7 @@ async fn human_media_only_run_input_reaches_the_first_model_request_in_order(
 		.unwrap();
 	model.version = "1.0.1".into();
 	// Final media batches include the Native history and the full tool set.
-	model.config["context_window"] = json!(88_000);
+	model.config["context_window"] = json!(96_000);
 	model.config["modalities"] = json!(["text", "image", "audio"]);
 	model.config["media_routes"] = json!([{
 		"tag":"fixture/verified", "formats":["image/png", "wav"],
