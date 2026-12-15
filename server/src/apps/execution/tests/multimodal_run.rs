@@ -1404,7 +1404,12 @@ async fn drive_model_input_reaches_inference(
 
 /// File operations issued by the real attachment-copy and message paths share
 /// this Pod filesystem. The server still owns staging, visibility and replay.
-async fn file_pod(f: &mut Federation) -> TestServerGuard {
+async fn file_pod(
+	f: &mut Federation,
+) -> (
+	TestServerGuard,
+	aidash_integrations::runner::fixture::Fixture,
+) {
 	use base64::engine::general_purpose::STANDARD;
 	use sha2::{Digest, Sha256};
 	let files =
@@ -1507,8 +1512,9 @@ async fn file_pod(f: &mut Federation) -> TestServerGuard {
 		)
 		.unwrap(),
 	);
-	f.store.capabilities = aidash_server::capabilities::Runtime::new(profile).unwrap();
-	peer
+	let (runtime, fixture) = common::runner_stub(profile).await;
+	f.store.capabilities = runtime;
+	(peer, fixture)
 }
 
 async fn named_space(app: &common::TestApplication, token: &str) -> Value {
