@@ -3103,6 +3103,7 @@ mod tests {
 		filter_plan(&mut plan, &BTreeSet::from(["shared".into()]));
 		let mut snapshot = TaskPlanSnapshot {
 			playbooks: None,
+			unconfirmed: false,
 			fields: BTreeMap::from([("plan".into(), json!(plan))]),
 		};
 		snapshot.set_activity(activity);
