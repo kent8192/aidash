@@ -317,11 +317,15 @@ impl Deferred {
 	}
 	/// Step until the Run completes, fails, is cancelled or is paused.
 	pub(super) async fn drive(&self, id: Uuid) -> Run {
+		self.drive_until(id, settled).await
+	}
+
+	async fn drive_until(&self, id: Uuid, done: impl Fn(&Run) -> bool) -> Run {
 		let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
 		loop {
 			self.step().await;
 			let run = self.run(id).await;
-			if settled(&run) {
+			if done(&run) {
 				return run;
 			}
 			assert!(
@@ -1615,18 +1619,19 @@ async fn a_hard_budget_limit_fences_the_next_model_request(
 		.await
 		.unwrap();
 
-	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(45);
-	let stopped = loop {
-		d.step().await;
-		let current = d.run(run.id).await;
-		if settled(&current)
-			|| matches!(&current.state, RunState::Waiting(wait)
+	// A slow first pass may only move the Run to Thinking. Check the
+	// dispatch fence on every pass, including that intermediate state.
+	let stopped = d
+		.drive_until(run.id, |current| {
+			assert!(
+				d.requests().is_empty(),
+				"a spent Budget reached the provider"
+			);
+			settled(current)
+				|| matches!(&current.state, RunState::Waiting(wait)
 				if matches!(wait.as_ref(), WaitingState::Outage { .. }))
-		{
-			break current;
-		}
-		assert!(tokio::time::Instant::now() < deadline, "{current:?}");
-	};
+		})
+		.await;
 	assert!(
 		stopped
 			.error
