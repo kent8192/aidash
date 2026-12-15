@@ -515,6 +515,7 @@ pub fn native_context(context: &Context, pinned: &Value) -> NativeContext {
 		&context.history,
 		context.reasoning_withheld_from_seq,
 		context.exposure.visible_generation(),
+		context.cache_features(),
 	);
 	if let Some(state) = pending_step_state(context, &pinned, &markers) {
 		history.push(step_message(&state).expect("a step state event"));
@@ -522,12 +523,6 @@ pub fn native_context(context: &Context, pinned: &Value) -> NativeContext {
 	let evidence = pending_evidence(context, &pinned);
 	if !evidence.is_empty() {
 		history.push(evidence_message(&evidence, Vec::new()));
-	}
-	if context.cache_features().rendering {
-		step_deltas(&mut history);
-	}
-	if context.cache_features().tool_results {
-		super::tool_results::reference_visible_reads(&mut history);
 	}
 	let attachments = run_attachments(context, &pinned, projected.run);
 	if let Some(fields) = pinned.as_object_mut() {
@@ -549,7 +544,7 @@ pub fn native_context(context: &Context, pinned: &Value) -> NativeContext {
 		run_message_summary,
 		standalone: false,
 		attachments,
-		history,
+		history: history.messages,
 		volatile: crate::context::volatile_part(&pinned, None),
 		harness: None,
 	}
@@ -592,49 +587,73 @@ pub fn summary_continuation(
 		.iter()
 		.position(|entry| entry.seq > through_seq)
 		.unwrap_or(context.history.len());
-	let (mut history, _) = render_history(
+	let (history, _) = render_history(
 		&context.history[..end],
 		context.reasoning_withheld_from_seq,
 		context.exposure.visible_generation(),
+		context.cache_features(),
 	);
-	if context.cache_features().rendering {
-		step_deltas(&mut history);
-	}
-	if context.cache_features().tool_results {
-		super::tool_results::reference_visible_reads(&mut history);
-	}
 	NativeContext {
 		revision: context.native_revision,
 		run_message_summary: trailing_summary(context, None),
 		standalone: false,
 		attachments,
-		history,
+		history: history.messages,
 		volatile: serde_json::to_string(&json!({"summary_request": fold}))
 			.expect("serializable fold request"),
 		harness: Some(Envelope::harness(json!({"instruction": instruction})).text()),
 	}
 }
 
-/// The journal keeps complete states. A delta is safe only when its base is
-/// still in the same visible projection. Preserve all requirements verbatim
-/// and emit a full state when a delta would be larger.
-fn step_deltas(history: &mut [NativeMessage]) {
-	let mut last = None::<serde_json::Map<String, Value>>;
-	for message in history {
-		let NativeMessage::StepState { state, .. } = message else {
-			continue;
-		};
+/// Apply the pinned representation during the existing history render.
+/// Only complete, visible predecessors can serve as bases. A new projection
+/// (including a fold) starts with no inherited state or read references.
+#[derive(Default)]
+struct RenderedHistory {
+	messages: Vec<NativeMessage>,
+	features: super::rollout::Features,
+	previous_step: Option<serde_json::Map<String, Value>>,
+	reads: super::tool_results::VisibleReads,
+}
+
+impl RenderedHistory {
+	fn push(&mut self, mut message: NativeMessage) {
+		if self.features.rendering
+			&& let NativeMessage::StepState { state, .. } = &mut message
+		{
+			self.step_delta(state);
+		}
+		self.messages.push(message);
+	}
+
+	fn push_result(&mut self, entry: &HistoryEntry, call: &ToolCall, result: &Value) {
+		let mut envelope = tool_envelope(entry.seq, call, result.clone());
+		let media: Vec<_> = entry.media().collect();
+		if self.features.tool_results && media.is_empty() {
+			self.reads
+				.reference(&self.messages, call, &mut envelope.content);
+		}
+		self.push(NativeMessage::Tool {
+			tool_call_id: call.id.clone(),
+			envelope,
+			media,
+		});
+	}
+
+	/// The journal keeps complete states. Preserve requirements verbatim
+	/// and emit the full state whenever a delta would be larger.
+	fn step_delta(&mut self, state: &mut Envelope) {
 		let Some(now) = state.content.as_object() else {
-			last = None;
-			continue;
+			self.previous_step = None;
+			return;
 		};
 		if crate::context::offload::is_grouped_marker(&state.content) {
-			last = None;
-			continue;
+			self.previous_step = None;
+			return;
 		}
-		let previous = last.replace(now.clone());
+		let previous = self.previous_step.replace(now.clone());
 		let Some(previous) = previous else {
-			continue;
+			return;
 		};
 		let changed = now
 			.iter()
@@ -675,6 +694,7 @@ pub fn record_step_state(context: &mut Context, pinned: &Value) -> bool {
 		&context.history,
 		context.reasoning_withheld_from_seq,
 		context.exposure.visible_generation(),
+		Default::default(),
 	);
 	let Some(state) = pending_step_state(context, pinned, &markers) else {
 		return false;
@@ -796,7 +816,7 @@ fn grouped_range_message(from_seq: u64, through_seq: u64) -> NativeMessage {
 	}
 }
 
-fn flush_group(pending: &mut Option<(u64, u64)>, history: &mut Vec<NativeMessage>) {
+fn flush_group(pending: &mut Option<(u64, u64)>, history: &mut RenderedHistory) {
 	if let Some((from_seq, through_seq)) = pending.take() {
 		history.push(grouped_range_message(from_seq, through_seq));
 	}
@@ -853,8 +873,12 @@ fn render_history(
 	entries: &[HistoryEntry],
 	withheld_from_seq: Option<u64>,
 	visible_generation: Option<u32>,
-) -> (Vec<NativeMessage>, Vec<&ContextEvent>) {
-	let mut history = Vec::new();
+	features: super::rollout::Features,
+) -> (RenderedHistory, Vec<&ContextEvent>) {
+	let mut history = RenderedHistory {
+		features,
+		..Default::default()
+	};
 	let mut markers = Vec::new();
 	let mut pending_group: Option<(u64, u64)> = None;
 	// Reasoning may copy evidence verbatim and encrypted reasoning cannot be
@@ -925,11 +949,7 @@ fn render_history(
 				},
 			});
 			for (entry, call, result) in results {
-				history.push(NativeMessage::Tool {
-					tool_call_id: call.id.clone(),
-					envelope: tool_envelope(entry.seq, call, result.clone()),
-					media: entry.media().collect(),
-				});
+				history.push_result(entry, call, result);
 			}
 			if let ContextEvent::Assistant {
 				provider_activity, ..
@@ -1067,7 +1087,7 @@ fn tool_envelope(seq: u64, call: &ToolCall, content: Value) -> Envelope {
 /// Render one event outside a Model Turn's calls.
 fn single<'a>(
 	entry: &'a HistoryEntry,
-	history: &mut Vec<NativeMessage>,
+	history: &mut RenderedHistory,
 	markers: &mut Vec<&'a ContextEvent>,
 	visible_generation: Option<u32>,
 	pending_group: &mut Option<(u64, u64)>,
@@ -1174,7 +1194,7 @@ fn single<'a>(
 		| ContextEvent::GoalFeedback { .. } => markers.push(&entry.event),
 		ContextEvent::StepState { .. } => {
 			flush_group(pending_group, history);
-			history.extend(step_message(&entry.event));
+			history.push(step_message(&entry.event).expect("a step state event"));
 		}
 		ContextEvent::Evidence { items } => {
 			flush_group(pending_group, history);

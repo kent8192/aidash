@@ -18,85 +18,73 @@ fn read_metadata<'a>(name: &str, data: &'a Value) -> Option<&'a Value> {
 /// Keyed by a versioned read, retaining a position in the current projection.
 /// Compare full content before referencing, including on a repeated version.
 /// The map cannot outlive the visible history, even across compaction.
-pub(super) fn reference_visible_reads(history: &mut [NativeMessage]) {
-	let mut visible = BTreeMap::new();
-	let mut calls = BTreeMap::new();
-	for index in 0..history.len() {
-		let (earlier, rest) = history.split_at_mut(index);
-		match &mut rest[0] {
-			NativeMessage::Assistant { tool_calls, .. } => {
-				calls.clear();
-				for call in tool_calls {
-					if matches!(
-						call.name.as_str(),
-						"file_read"
-							| "workspace_read" | "thread_read"
-							| "skill_read" | "skill_asset_read"
-					) {
-						calls.insert(
-							call.id.clone(),
-							(call.name.clone(), call.arguments.to_string()),
-						);
-					}
-				}
-			}
-			NativeMessage::Tool {
-				tool_call_id,
-				envelope,
-				media,
-			} if media.is_empty() => {
-				let Some((name, args)) = calls.remove(tool_call_id) else {
-					continue;
-				};
-				let data = &envelope.content;
-				if data.get("error").is_some_and(|v| !v.is_null())
-					|| data.get("ok") == Some(&Value::Bool(false))
-					|| data.get("truncated") == Some(&Value::Bool(true))
-					|| data.get("eof") == Some(&Value::Bool(false))
-					|| ["next_offset", "next_cursor"]
-						.iter()
-						.any(|key| data.get(key).is_some_and(|v| !v.is_null()))
-					|| data
-						.get("status")
-						.and_then(Value::as_str)
-						.is_some_and(|s| !matches!(s, "completed" | "ok" | "success"))
-					|| ContextEvent::is_withheld_result(data)
-					|| ContextEvent::is_elided_result(data)
-					|| offload::is_marker(data)
-				{
-					continue;
-				}
-				let Some(version) = ["version", "version_id", "revision", "sha256", "digest"]
-					.iter()
-					.filter_map(|k| data.get(k))
-					.chain(read_metadata(&name, data).and_then(|m| m.get("digest")))
-					.find(|v| {
-						v.is_u64() || v.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 256)
-					})
-				else {
-					continue;
-				};
-				let identity = (name, args, version.to_string());
-				if let Some(&previous) = visible.get(&identity)
-					&& let NativeMessage::Tool {
-						envelope: first, ..
-					} = &earlier[previous]
-					&& first.content == *data
-					&& let Some(seq) = first.revision
-				{
-					let reference = json!({
-						"contract":"aidash.context.visible-result/1",
-						"same_as_journal_seq":seq, "version":version,
-					});
-					if reference.to_string().len() < data.to_string().len() {
-						envelope.content = reference;
-						continue;
-					}
-				}
-				visible.insert(identity, index);
-			}
-			_ => {}
+#[derive(Default)]
+pub(super) struct VisibleReads {
+	full: BTreeMap<(String, String, String), usize>,
+}
+
+impl VisibleReads {
+	/// Called once as the paired tool result enters the visible projection.
+	pub(super) fn reference(
+		&mut self,
+		earlier: &[NativeMessage],
+		call: &crate::provider::ToolCall,
+		data: &mut Value,
+	) {
+		let name = call.name.as_str();
+		if !matches!(
+			name,
+			"file_read" | "workspace_read" | "thread_read" | "skill_read" | "skill_asset_read"
+		) {
+			return;
 		}
+		if data.get("error").is_some_and(|v| !v.is_null())
+			|| data.get("ok") == Some(&Value::Bool(false))
+			|| data.get("truncated") == Some(&Value::Bool(true))
+			|| data.get("eof") == Some(&Value::Bool(false))
+			|| ["next_offset", "next_cursor"]
+				.iter()
+				.any(|key| data.get(key).is_some_and(|v| !v.is_null()))
+			|| data
+				.get("status")
+				.and_then(Value::as_str)
+				.is_some_and(|s| !matches!(s, "completed" | "ok" | "success"))
+			|| ContextEvent::is_withheld_result(data)
+			|| ContextEvent::is_elided_result(data)
+			|| offload::is_marker(data)
+		{
+			return;
+		}
+		let Some(version) = ["version", "version_id", "revision", "sha256", "digest"]
+			.iter()
+			.filter_map(|k| data.get(k))
+			.chain(read_metadata(name, data).and_then(|m| m.get("digest")))
+			.find(|v| v.is_u64() || v.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 256))
+		else {
+			return;
+		};
+		let identity = (
+			call.name.clone(),
+			call.arguments.to_string(),
+			version.to_string(),
+		);
+		if let Some(&previous) = self.full.get(&identity)
+			&& let NativeMessage::Tool {
+				envelope: first, ..
+			} = &earlier[previous]
+			&& first.content == *data
+			&& let Some(seq) = first.revision
+		{
+			let reference = json!({
+				"contract":"aidash.context.visible-result/1",
+				"same_as_journal_seq":seq, "version":version,
+			});
+			if reference.to_string().len() < data.to_string().len() {
+				*data = reference;
+				return;
+			}
+		}
+		self.full.insert(identity, earlier.len());
 	}
 }
 
@@ -271,8 +259,14 @@ mod tests {
 		{
 			push_read(&mut ctx, &format!("read-{i}"), name, args.clone(), data);
 		}
-		let mut projection = native_context(&ctx, &json!({}));
-		reference_visible_reads(&mut projection.history);
+		ctx.cache_pin = Some(Pin {
+			features: Features {
+				tool_results: true,
+				..Default::default()
+			},
+			salt_version: 1,
+		});
+		let projection = native_context(&ctx, &json!({}));
 		let contents: Vec<_> = projection
 			.history
 			.into_iter()
@@ -294,6 +288,57 @@ mod tests {
 		let preview: Value = serde_json::from_str(marker["head"].as_str().unwrap()).unwrap();
 		assert_eq!(preview["digest"], digest);
 		assert!(preview.get("content").is_none());
+	}
+
+	#[rstest]
+	#[case(1)]
+	#[case(16)]
+	#[case(1024)]
+	fn a_fold_and_an_append_keep_the_same_visible_state_and_read_base(#[case] turns: usize) {
+		let mut ctx = Context {
+			native_revision: ProjectionVersion::NativeV5,
+			cache_pin: Some(Pin {
+				features: Features {
+					rendering: true,
+					tool_results: true,
+					..Default::default()
+				},
+				salt_version: 1,
+			}),
+			..Default::default()
+		};
+		let append = |ctx: &mut Context, index: usize| {
+			ctx.push(ContextEvent::StepState {
+				state: json!({"stable":"unchanged".repeat(32),"turn":index}),
+				harness: None,
+			});
+			read(ctx, &format!("call-{index}"), "immutable", "same");
+		};
+		for index in 0..turns {
+			append(&mut ctx, index);
+		}
+		let through = ctx.history.last().unwrap().seq;
+		let before = native_context(&ctx, &json!({})).history;
+		assert_eq!(before.len(), 3 * turns);
+		append(&mut ctx, turns);
+		let after = native_context(&ctx, &json!({})).history;
+		let fold = crate::projection::native::summary_continuation(
+			&ctx,
+			&json!({}),
+			through,
+			json!({}),
+			"Summarize",
+		);
+		assert_eq!(fold.history, before);
+		assert_eq!(after[..before.len()], before);
+		let NativeMessage::StepState { state, .. } = &after[before.len()] else {
+			panic!("missing step delta");
+		};
+		assert_eq!(state.content["changed"], json!({"turn": turns}));
+		let NativeMessage::Tool { envelope, .. } = after.last().unwrap() else {
+			panic!("missing tool result");
+		};
+		assert_eq!(envelope.content["same_as_journal_seq"], ctx.history[2].seq);
 	}
 
 	#[rstest]
