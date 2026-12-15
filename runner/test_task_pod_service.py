@@ -646,7 +646,7 @@ class TaskPodServiceTest(unittest.TestCase):
         name = scratch_resource_name(key)
         pod_uid = str(uuid4())
         cluster, manager = self._pod_lifecycle_cluster()
-        pod = cluster.put('pods', {
+        cluster.put('pods', {
             'metadata': {
                 'name': name,
                 'uid': pod_uid,
