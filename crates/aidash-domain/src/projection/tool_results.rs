@@ -5,6 +5,16 @@ use crate::context::{ContextEvent, offload};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+/// Drive text and Skill files carry their immutable identity under a
+/// tool-specific member. Do not interpret arbitrary result data as metadata.
+fn read_metadata<'a>(name: &str, data: &'a Value) -> Option<&'a Value> {
+	match name {
+		"file_read" => data.get("file").or_else(|| data.get("metadata")),
+		"skill_read" | "skill_asset_read" => data.get("skill"),
+		_ => None,
+	}
+}
+
 /// Keyed by a versioned read, retaining a position in the current projection.
 /// Compare full content before referencing, including on a repeated version.
 /// The map cannot outlive the visible history, even across compaction.
@@ -42,6 +52,10 @@ pub(super) fn reference_visible_reads(history: &mut [NativeMessage]) {
 				if data.get("error").is_some_and(|v| !v.is_null())
 					|| data.get("ok") == Some(&Value::Bool(false))
 					|| data.get("truncated") == Some(&Value::Bool(true))
+					|| data.get("eof") == Some(&Value::Bool(false))
+					|| ["next_offset", "next_cursor"]
+						.iter()
+						.any(|key| data.get(key).is_some_and(|v| !v.is_null()))
 					|| data
 						.get("status")
 						.and_then(Value::as_str)
@@ -55,6 +69,7 @@ pub(super) fn reference_visible_reads(history: &mut [NativeMessage]) {
 				let Some(version) = ["version", "version_id", "revision", "sha256", "digest"]
 					.iter()
 					.filter_map(|k| data.get(k))
+					.chain(read_metadata(&name, data).and_then(|m| m.get("digest")))
 					.find(|v| {
 						v.is_u64() || v.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 256)
 					})
@@ -92,6 +107,9 @@ pub fn compact_marker(seq: u64, name: &str, result: &Value) -> Value {
 		return offload::marker(seq, result);
 	};
 	let priority: &[&str] = match name {
+		"skill_read" | "skill_asset_read" => {
+			&["skill_id", "digest", "path", "offset", "next_offset"]
+		}
 		"file_read" | "file_write" | "workspace_read" | "file_search" => &[
 			"path",
 			"file_id",
@@ -129,7 +147,10 @@ pub fn compact_marker(seq: u64, name: &str, result: &Value) -> Value {
 		.chain(priority)
 		.chain(["truncated", "message", "evidence"].iter())
 	{
-		let Some(value) = fields.get(key) else {
+		let Some(value) = fields.get(key).or_else(|| match key {
+			"digest" | "path" | "skill_id" => read_metadata(name, result)?.get(key),
+			_ => None,
+		}) else {
 			continue;
 		};
 		let abbreviated = match value {
@@ -184,6 +205,16 @@ mod tests {
 	}
 
 	fn read(ctx: &mut Context, id: &str, version: &str, content: &str) {
+		push_read(
+			ctx,
+			id,
+			"file_read",
+			json!({"path":"file"}),
+			json!({"content":content.repeat(300),"version":version}),
+		);
+	}
+
+	fn push_read(ctx: &mut Context, id: &str, name: &str, arguments: Value, result: Value) {
 		ctx.push(ContextEvent::Assistant {
 			epoch: ctx.history.len() as i64,
 			text: String::new(),
@@ -194,11 +225,75 @@ mod tests {
 		ctx.push(ContextEvent::tool(
 			ToolCall {
 				id: id.into(),
-				name: "file_read".into(),
-				arguments: json!({"path":"file"}),
+				name: name.into(),
+				arguments,
 			},
-			json!({"content":content.repeat(300),"version":version}),
+			result,
 		));
+	}
+
+	#[rstest]
+	#[case("file_read", "file", json!({"drive":{"node":"input","path":"a.txt"}}))]
+	#[case("skill_read", "skill", json!({"skill_id":"s","path":"SKILL.md"}))]
+	fn versioned_drive_and_skill_reads_use_their_nested_metadata(
+		#[case] name: &str,
+		#[case] metadata: &str,
+		#[case] args: Value,
+	) {
+		let mut ctx = Context::default();
+		let digest = "sha256:".to_owned() + &"a".repeat(64);
+		let identity = if name == "file_read" {
+			json!({"digest":digest,"path":"a.txt","added_in_version":2,"size":2000,"media_type":"text/plain"})
+		} else {
+			json!({"digest":digest,"skill_id":"s","name":"example","origin":"local"})
+		};
+		let full = json!({
+			(metadata):identity,
+			"content":"data".repeat(500),"encoding":"utf8","offset":0,"next_offset":null
+		});
+		let mut revised = full.clone();
+		revised[metadata]["digest"] = json!("sha256:other");
+		let mut incomplete = full.clone();
+		incomplete["next_offset"] = json!(2000);
+		let mut unversioned = full.clone();
+		unversioned[metadata]["digest"] = Value::Null;
+		for (i, data) in [
+			full.clone(),
+			full.clone(),
+			revised,
+			incomplete.clone(),
+			incomplete,
+			unversioned.clone(),
+			unversioned,
+		]
+		.into_iter()
+		.enumerate()
+		{
+			push_read(&mut ctx, &format!("read-{i}"), name, args.clone(), data);
+		}
+		let mut projection = native_context(&ctx, &json!({}));
+		reference_visible_reads(&mut projection.history);
+		let contents: Vec<_> = projection
+			.history
+			.into_iter()
+			.filter_map(|item| match item {
+				NativeMessage::Tool { envelope, .. } => Some(envelope.content),
+				_ => None,
+			})
+			.collect();
+		assert_eq!(contents.len(), 7);
+		assert_eq!(contents[0], full);
+		assert_eq!(contents[1]["same_as_journal_seq"], 2);
+		assert_eq!(contents[1]["version"], digest);
+		assert!(
+			contents[2..]
+				.iter()
+				.all(|result| result["content"] == full["content"])
+		);
+		let marker = compact_marker(1, name, &full);
+		let preview: Value = serde_json::from_str(marker["head"].as_str().unwrap()).unwrap();
+		assert_eq!(preview["digest"], digest);
+		assert!(preview.get("content").is_none());
 	}
 
 	#[rstest]
