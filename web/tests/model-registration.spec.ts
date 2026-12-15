@@ -156,7 +156,10 @@ async function setupModelRegistration(page: Page) {
   await page
     .getByRole("button", { name: "Register entity", exact: true })
     .click();
-  const dialog = page.getByRole("dialog");
+  // The model ID picker is a popover with the dialog role; name the modal itself.
+  const dialog = page
+    .getByRole("dialog")
+    .filter({ has: page.getByLabel("Entity type", { exact: true }) });
   await dialog.getByLabel("Entity type", { exact: true }).selectOption("model");
   return { dialog, errors, submittedConfigs };
 }

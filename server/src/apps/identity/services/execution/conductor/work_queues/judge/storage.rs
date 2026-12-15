@@ -291,6 +291,10 @@ async fn inspect_work_file(
 	}
 }
 
+#[allow(
+	clippy::too_many_arguments,
+	reason = "the probe needs the access scope, the Pod, its Layer and the path"
+)]
 async fn inspect_live_pod(
 	f: &Federation,
 	access: &mut Access,

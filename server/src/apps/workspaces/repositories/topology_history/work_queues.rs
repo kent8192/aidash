@@ -1233,9 +1233,9 @@ async fn filter_current_queues_inner(
 					if inferred_card.is_none() {
 						inferred_card = cache.card_of_task_id(access, id).await?;
 					}
-					if !tasks.contains_key(&id) {
+					if let std::collections::btree_map::Entry::Vacant(e) = tasks.entry(id) {
 						if let Some((task, true)) = cache.task_visible(access, id).await? {
-							tasks.insert(id, task);
+							e.insert(task);
 						} else {
 							participant.task_id = None;
 							hidden = true;
@@ -1803,11 +1803,11 @@ impl ReplayCache {
 		&mut self,
 		access: &mut Access,
 		card: Uuid,
-		revision: &str,
+		revision: &serde_json::Value,
 		seat: &str,
 		sequence: i64,
 	) -> Result<Option<Event>> {
-		let key = (card, revision.to_owned(), seat.to_owned(), sequence);
+		let key = (card, revision.to_string(), seat.to_owned(), sequence);
 		if let Some(cached) = self.node_handoffs_at.get(&key) {
 			return Ok(cached.clone());
 		}
@@ -1832,9 +1832,9 @@ impl ReplayCache {
 		)
 		.fetch_all(&mut **access.tx)
 		.await?;
-		let handoff = handoffs.into_iter().find(|event| {
-			event.data["revision"].to_string() == revision && event.data["seat"] == seat
-		});
+		let handoff = handoffs
+			.into_iter()
+			.find(|event| &event.data["revision"] == revision && event.data["seat"] == seat);
 		self.node_handoffs_at.insert(key, handoff.clone());
 		Ok(handoff)
 	}
@@ -1870,7 +1870,7 @@ impl ReplayCache {
 			) && doc.participants.iter().any(
 			|p| matches!(p, aidash_domain::topology::Participant::Node { id, .. } if id == recipient),
 		) {
-			let rev = topo.data["revision"].to_string();
+			let rev = topo.data["revision"].clone();
 			if let Some(handoff) = self
 				.node_handoff_at(access, card, &rev, recipient, sequence)
 				.await?
