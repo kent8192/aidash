@@ -1337,6 +1337,20 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 	sqlx::query("INSERT INTO authorization_bundles (tenant,revision,document) VALUES ('acme',1,$1) ON CONFLICT DO NOTHING")
 		.bind(json!({"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"},"local-reader":{"kind":"agent","node":node}},
             "policies":[{"id":"read-and-post","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]})).execute(&mut *tx).await.unwrap();
+	// Normal Tenant policy writes record their audit revision at home.
+	let record = Query::insert()
+		.into_table("authorization_revisions")
+		.columns(["tenant", "revision", "document", "actor"])
+		.from_subquery(
+			Query::select()
+				.columns(["tenant", "revision", "document"])
+				.expr(Expr::value("fixture"))
+				.from("authorization_bundles")
+				.and_where(Expr::col("tenant").eq("acme"))
+				.to_owned(),
+		)
+		.to_string(PostgresQueryBuilder);
+	sqlx::query(&record).execute(&mut *tx).await.unwrap();
 	sqlx::query("INSERT INTO nodes(name,tenant,label,is_default,created_at,created_by_kind) VALUES ($1,'acme','Source',false,now(),'deployment_administrator')")
 		.bind(&node).execute(&mut *tx).await.unwrap();
 	let register = Query::insert()
@@ -1736,6 +1750,28 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 			[Expr::value("acme"), Expr::value(node.clone())],
 		))
 		.to_string(PostgresQueryBuilder);
+	// The destination must be able to audit an authorization decision
+	// under the exact policy it received, including after repeated moves.
+	let audit_snapshot = Query::select()
+		.column(("r", "document"))
+		.from_as("authorization_revisions", "r")
+		.inner_join(
+			"authorization_bundles",
+			Expr::col(("r", "tenant"))
+				.equals(("authorization_bundles", "tenant"))
+				.and(Expr::col(("r", "revision")).equals(("authorization_bundles", "revision"))),
+		)
+		.and_where(Expr::col(("r", "tenant")).eq("acme"))
+		.to_string(PostgresQueryBuilder);
+	let mut verified = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	let audited: serde_json::Value = sqlx::query_scalar(&audit_snapshot)
+		.fetch_one(&mut *verified)
+		.await
+		.unwrap();
+	assert_eq!(audited["subjects"]["local-reader"]["node"], node);
+	verified.commit().await.unwrap();
 	// A live copy of the first credential remains on the fenced source.
 	// The second credential must only exist on the destination.
 	let (issued, token) = moved_channel::issue(&admin, &source_pool).await;
