@@ -1469,3 +1469,124 @@ test("the Deployment locks plan usage while the Tenant can edit its other settin
     forbid_plan_connections: false,
   });
 });
+
+test("cache diagnostics preserve unknown usage and send only submitted filters", async ({
+  page,
+}) => {
+  await setup(page, {
+    locale: "en-US",
+    subject: true,
+    tenantActions: ["budget.manage"],
+  });
+  await page.route("**/api/tenants/acme/administration", (route) =>
+    route.fulfill({
+      json: {
+        tenant: "acme",
+        actions: ["budget.manage"],
+        assignable_groups: [],
+        policy_revision: 1,
+        model_call_usage: [],
+      },
+    }),
+  );
+  const requests: URLSearchParams[] = [];
+  const run = "85a951ad-74c9-478a-8d6a-417413588ddc";
+  const rate = {
+    numerator: 95000,
+    denominator: 100000,
+    rate: null,
+    lower_bound: 95000 / 101000,
+    unknown: 1,
+    verdict: "insufficient",
+  };
+  const group = {
+    attempts: 3,
+    diagnostics: 2,
+    pre_dispatch_rejections: 0,
+    coverage: 2 / 3,
+    hit: rate,
+    reuse: {
+      ...rate,
+      numerator: 0,
+      denominator: 20000,
+      rate: 0,
+      unknown: 0,
+      lower_bound: 0,
+      verdict: "miss",
+    },
+    preservation: {
+      ...rate,
+      numerator: 80,
+      denominator: 80,
+      rate: 1,
+      unknown: 0,
+      lower_bound: 1,
+      verdict: "pass",
+    },
+    causes: { compaction: 1, provider_miss: 1, unknown: 1 },
+    lost_tokens: { compaction: 450 },
+    unknown_loss: 0,
+    uncertain_output_tokens: 20,
+    summary_bytes: 10,
+  };
+  await page.route("**/api/tenants/acme/cache-diagnostics**", (route) => {
+    requests.push(new URL(route.request().url()).searchParams);
+    if (requests.length === 3)
+      return route.fulfill({ status: 403, json: { error: "forbidden" } });
+    return route.fulfill({
+      json: {
+        overall: group,
+        by_purpose: { main: group },
+        by_model: { "luna@1": group },
+        by_agent: { reader: group },
+        by_run: { [run]: group },
+      },
+    });
+  });
+  await page.goto("/trust?view=authorization");
+  const panel = page
+    .locator("section")
+    .filter({
+      has: page.getByRole("heading", { name: "Prompt cache", exact: true }),
+    })
+    .last();
+  await expect(panel).toBeVisible();
+  expect(requests).toHaveLength(0);
+  await panel.getByRole("button", { name: "Show diagnostics" }).click();
+  const hit = panel
+    .getByRole("row")
+    .filter({ hasText: "Cache hit rate" })
+    .first();
+  await expect(hit).toContainText("Insufficient evidence");
+  await expect(hit).toContainText("94.06%");
+  await expect(hit).toContainText("95,000 / 100,000");
+  await expect(
+    panel.getByRole("row").filter({ hasText: "Prefix reuse" }).first(),
+  ).toContainText("0%");
+  await expect(panel.getByText("luna@1", { exact: true })).toBeVisible();
+  await expect(panel.getByText("450", { exact: true }).first()).toBeVisible();
+  await panel.getByLabel("Model ID").fill("luna");
+  await panel.getByLabel("Version").fill("1");
+  await panel.getByLabel("Agent ID").fill("reader");
+  await panel.getByLabel("Run ID").fill(run);
+  await panel.getByLabel("Purpose", { exact: true }).selectOption("main");
+  await panel.getByLabel("From (UTC)").fill("2026-12-10");
+  await panel.getByLabel("Through (UTC)").fill("2026-12-12");
+  expect(requests).toHaveLength(1);
+  const apply = panel.getByRole("button", { name: "Apply filters" });
+  await apply.click();
+  await expect.poll(() => requests.length).toBe(2);
+  expect(Object.fromEntries(requests[1])).toEqual({
+    model: "luna",
+    version: "1",
+    agent: "reader",
+    run,
+    purpose: "main",
+    from: "2026-12-10",
+    through: "2026-12-12",
+  });
+  await panel.getByLabel("Model ID").fill("denied");
+  await apply.click();
+  await expect(panel.getByRole("alert")).toBeVisible();
+  await expect(panel.getByText("luna@1", { exact: true })).toHaveCount(0);
+});

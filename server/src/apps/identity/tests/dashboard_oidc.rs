@@ -2488,6 +2488,33 @@ async fn tenant_administration_works_without_a_tenant_binding(
 			"output_tokens":null,"cost_nanocredits":null}])
 	);
 
+	let (status, cache) = call(
+		"alice-session",
+		&alice_context,
+		"GET",
+		"/api/tenants/acme/cache-diagnostics?model=luna&purpose=main&agent=reader",
+	)
+	.await;
+	assert_eq!(status, 200, "{cache}");
+	assert_eq!(cache["overall"]["attempts"], 0);
+	assert_eq!(cache["overall"]["hit"]["verdict"], "insufficient");
+	assert!(!cache.to_string().contains("digest"));
+	for (session, context, path) in [
+		(
+			"bob-session",
+			&bob_context,
+			"/api/tenants/acme/cache-diagnostics",
+		),
+		(
+			"alice-session",
+			&alice_context,
+			"/api/tenants/other/cache-diagnostics",
+		),
+	] {
+		let (status, _) = call(session, context, "GET", path).await;
+		assert_eq!(status, 403);
+	}
+
 	// No Registration Request is addressed to an unbound Tenant.
 	let (status, registrations) = call(
 		"alice-session",

@@ -161,6 +161,20 @@ impl TenantAdministrations {
 		self.finish(&administrator, result).await
 	}
 
+	pub(crate) async fn cache_diagnostics(
+		&self,
+		actor: Actor,
+		origin: Option<BrowserOrigin>,
+		tenant: String,
+		filters: crate::apps::operations::services::diagnostics::cache::Filters,
+	) -> Result<aidash_domain::provider::cache::report::Report> {
+		let administrator = self.administrator(actor, origin, &tenant).await?;
+		let result = administrator
+			.cache_diagnostics(&self.runtime.store.pool, &filters)
+			.await;
+		self.finish(&administrator, result).await
+	}
+
 	pub(crate) async fn overview(
 		&self,
 		actor: Actor,

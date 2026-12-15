@@ -287,6 +287,7 @@ nats_url = "${{REINHARDT_ACTIVATION_TEST_NATS}}"
 #[case::acceptance("acceptance")]
 #[case::evaluation("evaluation")]
 #[case::memory("remote-memory")]
+#[case::cache("cache")]
 #[tokio::test]
 async fn diagnostics_are_registered_static_commands_instead_of_example_binaries(
 	#[future(awt)]

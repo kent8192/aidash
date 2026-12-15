@@ -966,6 +966,31 @@ async fn diagnostics(args: &[&str], stdin: Option<String>) -> serde_json::Value 
 	serde_json::from_slice(&output.stdout).unwrap()
 }
 
+async fn cache_report(store: &Store, filter: serde_json::Value) -> serde_json::Value {
+	let query = diagnostics(&["cache", "--filter", &filter.to_string()], None).await;
+	let mut tx = store.pool.begin(&ACME).await.unwrap();
+	let rows: Vec<serde_json::Value> =
+		aidash_server::database::native::query_scalar(query["cache"].as_str().unwrap())
+			.scalar_all(&mut *tx)
+			.await
+			.unwrap();
+	tx.rollback().await.unwrap();
+	let input = rows
+		.iter()
+		.map(|row| format!("{row}\n"))
+		.collect::<String>();
+	for key in [
+		"digest",
+		"instructions",
+		"snapshot",
+		"cache_identity",
+		"session",
+	] {
+		assert!(!input.contains(key));
+	}
+	diagnostics(&["cache", "--reduce"], Some(input)).await
+}
+
 /// Evaluation diagnostics execute against the migrated schema, preserve unknown
 /// costs and recovery evidence, and obey the caller's Tenant RLS scope.
 #[rstest::rstest]
@@ -1596,6 +1621,17 @@ async fn cache_evidence_rolls_up_once_and_expires_independently_of_usage(
 			.unwrap()
 	);
 	let usage = usage_row(&store, attempt.attempt).await;
+	let filter = json!({"run":run.id,"model":attempt.model_id,"version":attempt.model_version,
+        "agent":run.agent_id,"purpose":"main"});
+	let report = cache_report(&store, filter.clone()).await;
+	assert_eq!(report["overall"]["attempts"], 1);
+	assert_eq!(report["overall"]["reuse"]["rate"], 0.5);
+	assert_eq!(report["overall"]["hit"]["denominator"], 21000);
+	assert_eq!(report["overall"]["summary_bytes"], 47);
+	assert_eq!(
+		cache_report(&store, json!({"run":run.id,"purpose":"summary"})).await["overall"]["attempts"],
+		0
+	);
 	let now = Utc::now();
 	assert_eq!(
 		store
@@ -1616,6 +1652,7 @@ async fn cache_evidence_rolls_up_once_and_expires_independently_of_usage(
 	assert_eq!(totals.summary_bytes, 47);
 	assert_eq!(totals.lost_tokens[&Cause::Compaction], 8000);
 	assert_eq!(totals.reuse.report(99).rate, Some(0.5));
+	assert_eq!(cache_report(&store, filter).await, report);
 	assert_eq!(totals.hit.report(95).denominator, 21000);
 	assert_eq!(totals.preservation.report(100).rate, Some(1.0));
 	for field in ["digest", "history", "session", "snapshot", "previous"] {

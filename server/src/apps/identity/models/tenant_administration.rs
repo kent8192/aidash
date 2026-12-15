@@ -572,6 +572,31 @@ impl TenantAdministrator {
 }
 
 impl TenantAdministrator {
+	pub(crate) async fn cache_diagnostics(
+		&self,
+		db: &Pool,
+		filters: &crate::apps::operations::services::diagnostics::cache::Filters,
+	) -> Result<aidash_domain::provider::cache::report::Report> {
+		db.atomic(&self.scope()?, async |tx| {
+			let snapshot = self.lock(tx, false).await?;
+			if !self
+				.allowed(
+					tx,
+					&snapshot,
+					rules::BUDGET_MANAGE,
+					self.tenant(),
+					json!({}),
+				)
+				.await?
+			{
+				return Err(Error::Forbidden);
+			}
+			crate::apps::operations::services::diagnostics::cache::read(tx, self.tenant(), filters)
+				.await
+		})
+		.await
+	}
+
 	/// The Tenant Administrator and Registry actions this caller holds.
 	/// Ordinary members receive no administration actions and no policy details.
 	pub(crate) async fn overview(&self, db: &Pool) -> Result<TenantAdministration> {

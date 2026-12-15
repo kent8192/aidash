@@ -47,6 +47,25 @@ pub async fn set_credential_maximum(
 }
 
 #[get(
+	"/api/tenants/{tenant}/cache-diagnostics",
+	name = "tenant-cache-diagnostics",
+	auth = "protected"
+)]
+pub async fn cache_diagnostics(
+	#[inject] service: Depends<TenantAdministrations>,
+	#[inject] actor: Actor,
+	#[inject] origin: Option<BrowserOrigin>,
+	Path(tenant): Path<String>,
+	Query(filters): Query<crate::apps::operations::services::diagnostics::cache::Filters>,
+) -> ViewResult<Response> {
+	response(
+		service
+			.cache_diagnostics(actor, origin, tenant, filters)
+			.await,
+	)
+}
+
+#[get(
 	"/api/tenants/{tenant}/administration",
 	name = "tenant-administration",
 	auth = "protected"
