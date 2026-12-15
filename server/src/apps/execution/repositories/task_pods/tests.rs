@@ -1187,6 +1187,7 @@ async fn expiry_pass_skips_busy_spaces_before_locking_pod_rows(
 	.await
 	.unwrap();
 	let mut seed = store.control_pool.begin(&scope).await.unwrap();
+	// Pods reference a real Scratch Space; use the Tenant's default one.
 	let space = crate::database::native::query_scalar::<Uuid>(
 		&Query::select()
 			.column("id")

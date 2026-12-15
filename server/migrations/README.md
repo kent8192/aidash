@@ -1387,6 +1387,8 @@ Issue #1240 adds `execution/0235_task_layer_fold` and `0236_task_layer_fold_stat
 Issue #1240 adds `execution/0237_completion_fold_leftovers` and its model state in `0238_completion_fold_leftovers_state`. A parent Task Layer can retain an immutable manifest of child changes and conflict versions after completion. Child results record the completion event sequence and whether a failed or cancelled parent left them for manual cleanup.
 
 `workspaces/0074_task_outcome` records Agent-declared Task outcomes.
+`workspaces/0076_task_directive_requirements` lets Task requirements carry the `corrects_deliverable` and `extract_external_agent_findings` directive objects (#1321); the database-only check replacement uses typed constraint operations.
+`workspaces/0143_merge_topology_and_task_directive_requirements` joins the Topology history with `workspaces/0076_task_directive_requirements` and restores one combined `tasks_content` check admitting both `corrects_deliverable` and `extract_external_agent_findings` (#1289).
 `execution/0239_completion_attachment_limits` adds Deployment and Tenant attachment limits.
 `registry/0105_task_outcome_tool` adds the outcome operation to the descriptor validator.
 The PostgreSQL function update requires raw DDL.
