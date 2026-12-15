@@ -12,19 +12,19 @@ use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-struct Rig {
-	store: Store,
-	scope: TenancyScope,
-	thread: Uuid,
-	space: Uuid,
-	settings: ExecutionPodSettings,
+pub(super) struct Rig {
+	pub(super) store: Store,
+	pub(super) scope: TenancyScope,
+	pub(super) thread: Uuid,
+	pub(super) space: Uuid,
+	pub(super) settings: ExecutionPodSettings,
 	_blobs: tempfile::TempDir,
 	_transport: Option<aidash_integrations::runner::fixture::Fixture>,
 }
 
 impl Rig {
 	/// A Store over `db`; with `runner`, its Runner answers at that endpoint.
-	async fn new(db: &DatabaseFixture, runner: Option<&str>) -> Self {
+	pub(super) async fn new(db: &DatabaseFixture, runner: Option<&str>) -> Self {
 		db.tenant("acme").await;
 		let mut store = Store::from_pool(
 			db.connection.clone().into_postgres().unwrap(),
@@ -90,7 +90,7 @@ impl Rig {
 		}
 	}
 
-	async fn task(&self) -> Uuid {
+	pub(super) async fn task(&self) -> Uuid {
 		running(&self.store, &self.scope, self.thread, None)
 			.await
 			.id
@@ -98,7 +98,7 @@ impl Rig {
 
 	/// Place `task` through the production path; the Layer and its Pod row
 	/// come from the seam.
-	async fn place(&self, task: Uuid) -> (Uuid, TaskPlacement) {
+	pub(super) async fn place(&self, task: Uuid) -> (Uuid, TaskPlacement) {
 		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
 		let placed = place(
 			&self.store,
@@ -137,13 +137,18 @@ impl Rig {
 		rows
 	}
 
-	async fn slot(&self, layer: Uuid) -> Slot {
+	pub(super) async fn slot(&self, layer: Uuid) -> Slot {
 		lifecycle::slot_of(&self.rows(layer).await).unwrap()
 	}
 
 	/// Apply `event` at `now` and check that the stored rows give back the
 	/// slot the reducer returned.
-	async fn step(&self, layer: Uuid, event: Event, now: DateTime<Utc>) -> lifecycle::Applied {
+	pub(super) async fn step(
+		&self,
+		layer: Uuid,
+		event: Event,
+		now: DateTime<Utc>,
+	) -> lifecycle::Applied {
 		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
 		let applied = lifecycle::apply(&mut tx, layer, &event, now)
 			.await
@@ -166,7 +171,7 @@ impl Rig {
 		applied
 	}
 
-	async fn commands(&self, layer: Uuid) -> Vec<Command> {
+	pub(super) async fn commands(&self, layer: Uuid) -> Vec<Command> {
 		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
 		let rows = TaskLayerCommand::objects()
 			.filter(TaskLayerCommand::field_layer_id().eq(Some(layer)))
@@ -190,7 +195,7 @@ impl Rig {
 		pods
 	}
 
-	async fn end_task(&self, task: Uuid) {
+	pub(super) async fn end_task(&self, task: Uuid) {
 		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
 		crate::database::native::query(
 			&Query::update()
@@ -251,7 +256,7 @@ impl Rig {
 	}
 }
 
-fn observed(placed: &TaskPlacement, kind: ObservationKind, at: DateTime<Utc>) -> Event {
+pub(super) fn observed(placed: &TaskPlacement, kind: ObservationKind, at: DateTime<Utc>) -> Event {
 	Event::Observed(Observation {
 		pod_id: Some(placed.fence.pod_id),
 		task_layer_id: None,
@@ -262,7 +267,7 @@ fn observed(placed: &TaskPlacement, kind: ObservationKind, at: DateTime<Utc>) ->
 	})
 }
 
-fn started(claim: &str) -> ObservationKind {
+pub(super) fn started(claim: &str) -> ObservationKind {
 	ObservationKind::PodStarted {
 		uid: "uid-1".into(),
 		node: "node-1".into(),
