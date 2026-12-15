@@ -460,3 +460,25 @@ async fn prune_reports_a_missing_layer_volume_as_already_gone() {
 	};
 	assert!(!client.prune_layer(&placement, &json!({})).await.unwrap());
 }
+
+#[test]
+fn runner_request_timeouts_match_route_budgets() {
+	for (path, seconds) in [
+		("/v2/pods/ensure", 1900),
+		("/v2/health", 30),
+		("/v3/task-pool/reconcile", 60),
+		("/v3/task-pods/expand", 60),
+		(
+			"/v3/task-pods/observations?boot=00000000-0000-0000-0000-000000000000&after=0",
+			10,
+		),
+		("/v3/health", 10),
+		("/v1/health", 10),
+	] {
+		assert_eq!(
+			request_timeout(path),
+			Duration::from_secs(seconds),
+			"{path}"
+		);
+	}
+}
