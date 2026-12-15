@@ -324,6 +324,10 @@ async fn an_edit_by_someone_other_than_the_requester_is_not_a_confirmation(
 	.await;
 	assert_eq!(status, 200, "a reader may propose an edit: {posted}");
 	scenario.responses.lock().unwrap().extend([
+		call(
+			"thread_read",
+			json!({"kind":"message","id":posted["message_id"]}),
+		),
 		call("goal_propose", json!({"goal":"Check the report."})),
 		call(
 			"topology_apply",
