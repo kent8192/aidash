@@ -278,6 +278,18 @@
             "fixture_record_pages": {
               "type": "array",
               "items": { "type": ["integer", "null"] }
+            },
+            "fixture_page_events": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["tool", "page"],
+                "properties": {
+                  "tool": { "enum": ["reference_lookup", "record_note"] },
+                  "page": { "type": ["integer", "null"] }
+                }
+              }
             }
           }
         }

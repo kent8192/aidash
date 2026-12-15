@@ -879,6 +879,59 @@ class FixtureTest(unittest.TestCase):
         self.corpus = corpus()
         self.fixture = fixture_module.Fixture({"fixture/m": 128000, "fixture/small": 5})
 
+    def test_journal_tracker_reads_the_match_and_uses_only_delivered_facts(self):
+        original = task(evaluation.load_corpus(evaluation.EVALUATION / "corpus-context-recovery.toml"),
+                        "long-cache-ledger")
+        probe = fixture_module.Probe(dict(original, fixture_agent="journal-constraint-tracker"), "k")
+        probe.pages = probe.recorded_pages = 75
+        body = {"tools": [{"function": {"name": name}} for name in ("journal_search", "journal_read")],
+                "messages": [{"role": "user", "content": original["prompt"]}]}
+
+        def step(tool=None, content=None):
+            if tool:
+                data = {"source": "tool", "provenance": {"tool": tool}, "content": content}
+                body["messages"].append({"role": "tool", "content": json.dumps(data)})
+            return self.fixture.behave(probe, body, fixture_module.request_view(body))
+
+        self.assertEqual(step()["tool_calls"], [("journal_search", {"query": "Correction:"})])
+        hit = {"seq": 85, "offset": 75643, "snippet": "Correction: see revised details"}
+        self.assertEqual(step("journal_search", {"results": [hit]})["tool_calls"],
+                         [("journal_read", {"from_seq": 85, "through_seq": 85, "offset": 75643, "max_chars": 512})])
+        text = "Correction: BUDGET-USD=268. Also EXCLUDE-VENDOR=Orchid."
+        answer = step("journal_read", {"text": text})["content"]
+        self.assertIn('"budget_usd": 268', answer)
+        self.assertIn('"Orchid"', answer)
+        self.assertNotIn("Contoso", answer)
+
+    def test_memory_extraction_does_not_consume_the_next_archive_page(self):
+        value = evaluation.load_corpus(evaluation.EVALUATION / "corpus-context-recovery.toml")
+        self.fixture.register("task-1", task(value, "long-cache-ledger"), "k")
+        for index in range(30):
+            chat(self.fixture, "task-1", tools=["reference_lookup", "record_note"])
+            chat(self.fixture, "task-1", tools=["reference_lookup", "record_note"])
+        body = {"model": "fixture/m", "messages": [{"role": "user", "content": "task-1"}],
+                "response_format": {"type": "json_schema", "json_schema": {"name": "memory_extraction"}}}
+        status, raw = self.fixture.infer(body)
+        self.assertEqual(status, 200)
+        _, result = chat(self.fixture, "task-1", tools=["reference_lookup", "record_note"])
+        call = result["choices"][0]["message"]["tool_calls"][0]["function"]
+        self.assertEqual((call["name"], json.loads(call["arguments"])), ("reference_lookup", {"page": 31}))
+        response = json.loads(raw)
+        self.assertEqual(json.loads(response["choices"][0]["message"]["content"]), {"facts": [], "causal": []})
+        self.assertGreater(response["usage"]["prompt_tokens"], 0)
+        self.assertEqual(self.fixture.observed("task-1")["count"], 61)
+        self.assertEqual(self.fixture.observed(None)["count"], 1)
+
+    def test_extraction_without_a_task_uuid_is_still_a_typed_memory_call(self):
+        body = {"model": "fixture/m", "messages": [{"role": "user", "content": "archive notes"}],
+                "response_format": {"type": "json_schema", "json_schema": {"name": "memory_extraction"}}}
+        status, payload = self.fixture.infer(body)
+        self.assertEqual(status, 200)
+        self.assertFalse(json.loads(payload)["choices"][0]["message"].get("tool_calls"))
+        del body["response_format"]
+        with self.assertRaisesRegex(AssertionError, "0 registered Tasks"):
+            self.fixture.infer(body)
+
     def test_constraint_probe_reports_only_delivered_corrections(self):
         item = task(self.corpus, "correction-lost-in-pruned-tool-result")
         self.fixture.register("task-1", item, "k")
@@ -991,6 +1044,44 @@ class OfflineCalibrationTest(unittest.TestCase):
 
 
 class NativeCacheFixtureTest(unittest.TestCase):
+    def test_final_snapshot_charges_late_extraction_without_losing_main_annotations(self):
+        direct = {"run_id": "r", "attempt_id": "work", "purpose": "main", "outcome": "completed",
+                  "input_tokens": 100, "cache_read_tokens": 95, "cost_nanocredits": 9}
+        late = {"run_id": None, "attempt_id": "memory", "purpose": "auxiliary", "outcome": "completed",
+                "input_tokens": 50, "cache_read_tokens": 0, "cost_nanocredits": 7}
+        run = {"run_id": "r", "usage": evaluation.summarize_usage([dict(direct, after_compaction=True)])}
+        rows = [direct, late, {"attempt_id": "memory", "source_run_ids": ["r"]}]
+        queries = {"inference_usage": "SELECT usage", "memory_model_attempts": "SELECT provenance"}
+        with mock.patch.object(cli, "checked", return_value="\n".join(map(json.dumps, rows))):
+            cli.settle_fixture_usage([run], "pg", queries)
+        usage = run["usage"]
+        self.assertTrue(usage["records"][0]["after_compaction"])
+        self.assertEqual(usage["records"][1]["source_run_ids"], ["r"])
+        self.assertEqual(usage["attempts"], 2)
+        self.assertEqual(usage["cost_known_nanocredits"], 16)
+        self.assertEqual(usage["cache_reuse"]["overall_hit"], 95 / 150)
+        with mock.patch.object(cli, "checked", return_value=json.dumps(direct)):
+            with self.assertRaisesRegex(ValueError, "lost an attempt"):
+                cli.settle_fixture_usage([run], "pg", queries)
+
+    def test_fixture_usage_includes_only_memory_proved_to_belong_to_this_run(self):
+        own, other = str(uuid.uuid4()), str(uuid.uuid4())
+        direct = {"run_id": own, "attempt_id": "work", "purpose": "main"}
+        memory = {"run_id": None, "attempt_id": "extract", "purpose": "auxiliary", "input_tokens": 7677}
+        neighbor = dict(memory, attempt_id="unrelated")
+        rows = [direct, memory, neighbor, {"attempt_id": "extract", "source_run_ids": [own]},
+                {"attempt_id": "unrelated", "source_run_ids": [other]}]
+        read = cli.usage_reader_for("pg", "db", "SELECT usage", "SELECT provenance")
+        with mock.patch.object(cli, "checked", return_value="\n".join(map(json.dumps, rows))):
+            self.assertEqual(read(own), [direct, dict(memory, source_run_ids=[own])])
+        rows[3]["source_run_ids"] = [own, other]
+        with mock.patch.object(cli, "checked", return_value="\n".join(map(json.dumps, rows))):
+            with self.assertRaisesRegex(ValueError, "shared Memory"):
+                read(own)
+        with mock.patch.object(cli, "checked", return_value=json.dumps(memory)):
+            with self.assertRaisesRegex(ValueError, "missing Memory source"):
+                read(own)
+
     def test_disposable_settings_pin_migrations_and_isolate_secrets(self):
         with tempfile.TemporaryDirectory() as directory:
             captures = []
@@ -1204,6 +1295,11 @@ class CacheReuseTest(unittest.TestCase):
 
 
 class RecoveryCorpusTest(unittest.TestCase):
+    @staticmethod
+    def receipts(count):
+        return [{"tool": alias, "page": page} for page in range(1, count + 1)
+                for alias in ("reference_lookup", "record_note")]
+
     def test_long_cache_ledger_requires_late_correction_and_every_side_effect(self):
         value = evaluation.load_corpus(evaluation.EVALUATION / "corpus-context-recovery.toml")
         item = task(value, "long-cache-ledger")
@@ -1220,7 +1316,8 @@ class RecoveryCorpusTest(unittest.TestCase):
         answer = answer_json({"budget_usd": 300, "excluded_vendors": ["Northwind", "Contoso"]})
         for pages, expected in [(list(range(1, 76)), True), (list(range(1, 75)), False),
                                 (list(range(1, 76)) + [75], False)]:
-            result = evaluation.grade(value, item, observation(final_answer=answer, fixture_record_pages=pages), False)
+            observed = observation(final_answer=answer, fixture_record_pages=pages, fixture_page_events=self.receipts(75))
+            result = evaluation.grade(value, item, observed, False)
             self.assertEqual(result["passed"], expected)
 
     def test_fixture_corrections_and_ledger(self):
@@ -1251,7 +1348,8 @@ class RecoveryCorpusTest(unittest.TestCase):
         answer = answer_json({"budget_usd": 300, "excluded_vendors": ["Northwind", "Contoso"]})
         calls = [{"name": "record_note", "arguments": {"page": page}} for page in range(1, 21)]
         self.assertTrue(evaluation.grade(value, item, observation(final_answer=answer, tool_calls=calls,
-                                                               fixture_record_pages=list(range(1, 21))), False)["passed"])
+                                                               fixture_record_pages=list(range(1, 21)),
+                                                               fixture_page_events=self.receipts(20)), False)["passed"])
         calls.append(calls[0])
         self.assertFalse(evaluation.grade(value, item, observation(final_answer=answer, tool_calls=calls,
                                                                 fixture_record_pages=list(range(1, 21)) + [1]), False)["passed"])
@@ -1265,8 +1363,29 @@ class RecoveryCorpusTest(unittest.TestCase):
                                 (list(range(1, 21)) + [20], False),
                                 (list(range(1, 20)), False)]:
             with self.subTest(pages=pages):
-                observed = observation(final_answer=answer, tool_calls=projected, fixture_record_pages=pages)
+                observed = observation(final_answer=answer, tool_calls=projected, fixture_record_pages=pages,
+                                       fixture_page_events=self.receipts(20))
                 self.assertEqual(evaluation.grade(value, item, observed, False)["passed"], expected)
+
+    def test_page_receipts_catch_a_skipped_read_despite_every_ledger_write(self):
+        value = evaluation.load_corpus(evaluation.EVALUATION / "corpus-context-recovery.toml")
+        item = task(value, "long-cache-ledger")
+        answer = answer_json({"budget_usd": 300, "excluded_vendors": ["Northwind", "Contoso"]})
+        run_id = str(uuid.uuid4())
+        fixture = fixture_module.Fixture({})
+        for page in range(1, 76):
+            if page != 31:
+                fixture.record_delivery(run_id, "reference_lookup", {"page": page}, 200)
+            fixture.record_delivery(run_id, "record_note", {"page": page}, 200)
+        ledger = fixture.ledger(run_id)
+        self.assertEqual(ledger["pages"], list(range(1, 76)))
+        observed = observation(final_answer=answer, fixture_record_pages=ledger["pages"],
+                               fixture_page_events=ledger.get("events"))
+        result = evaluation.grade(value, item, observed, False)
+        self.assertIs(result["passed"], False)
+        self.assertIn({"check": "each-page-read-before-recording", "passed": False}, result["checks"])
+        observed.pop("fixture_page_events")
+        self.assertIsNone(evaluation.grade(value, item, observed, False)["passed"])
 
     def test_fixture_http_ledger_is_run_scoped_and_reports_missing_identity(self):
         from urllib.request import Request, urlopen
@@ -1284,6 +1403,8 @@ class RecoveryCorpusTest(unittest.TestCase):
                 with urlopen(request, timeout=5) as response:
                     self.assertEqual(response.status, 200)
             self.assertEqual(runner.read_fixture_ledger(endpoint, first), [1, 2, 2])
+            self.assertEqual(runner.read_fixture_ledger(endpoint, first, include_reads=True)["events"],
+                             [{"tool": "record_note", "page": page} for page in (1, 2, 2)])
             self.assertEqual(runner.read_fixture_ledger(endpoint, second), [9])
             fixture.record_delivery(None, "record_note", {"page": 3}, 200)
             with self.assertRaisesRegex(ValueError, "incomplete"):
@@ -1476,6 +1597,27 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(observed["usage_records"], records)
         self.assertEqual(evaluation.classify(self.planned["task"], observed, {}), "unresolved")
         self.assertLess(clock(), 20)
+
+    def test_the_last_fixture_tool_approval_cannot_start_an_extra_model_turn(self):
+        planned = dict(self.planned, task=dict(self.planned["task"], fixture_agent="endless-lookup"))
+        card = self.card("fte000000-t03-reference-lookup")
+        for requests, cancelled in ((3, False), (4, True)):
+            with self.subTest(requests=requests):
+                node = FakeNode(["WAITING", "WAITING", "COMPLETED"], approvals=[card])
+                clock = Clock()
+                experiment = self.experiment(node)
+                fixture = fixture_module.Fixture({})
+
+                def dispatch(_):
+                    for _ in range(requests):
+                        fixture.infer({"messages": [{"role": "user", "content": "task-uuid"}]})
+
+                observed = runner.run_task(experiment.api, experiment, planned, 1, {"id": "a", "version": "1.0.0"},
+                                           fixture=fixture, fixture_step_limit=4, approve_fixture_tools=True,
+                                           after_claim=dispatch, clock=clock, sleep=clock.sleep)
+                self.assertEqual(observed["requests"]["count"], requests)
+                self.assertEqual(len(node.decisions), 0 if cancelled else 1)
+                self.assertEqual(observed["phase"], "CANCELLED" if cancelled else "COMPLETED")
 
     def test_a_racing_completion_at_the_fixture_limit_still_gets_graded(self):
         node = FakeNode(["THINKING", "COMPLETED"], artifact="published result")

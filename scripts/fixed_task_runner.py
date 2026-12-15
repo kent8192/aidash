@@ -403,7 +403,7 @@ def record_final_state(observation, run):
                         "summary_recovered": bool(context.get("execution_summary"))})
 
 
-def read_fixture_ledger(endpoint, run_id):
+def read_fixture_ledger(endpoint, run_id, *, include_reads=False):
     """Read only the approved fixture's synthetic, per-Run side-effect ledger."""
     run_id = str(uuid.UUID(run_id))
     with urlopen(f"{endpoint.rstrip('/')}/observations/{run_id}", timeout=10) as response:
@@ -413,7 +413,7 @@ def read_fixture_ledger(endpoint, run_id):
     pages = data.get("pages")
     if not isinstance(pages, list) or any(type(page) is not int for page in pages):
         raise ValueError("invalid fixture ledger")
-    return pages
+    return data if include_reads else pages
 
 
 def run_task(api, experiment, planned, repeat, agent_ref, fixture=None, usage_reader=None, timeout=300.0,
@@ -515,7 +515,17 @@ def run_task(api, experiment, planned, repeat, agent_ref, fixture=None, usage_re
                 # fixture) at its first observed boundary. Count all attempts,
                 # even those that raced cancellation. Live cost reservations
                 # still need a bound enforced by the provider or Node.
-                if fixture_step_limit is not None and run["step"] >= fixture_step_limit:
+                # The current step is zero-based. When the fixture already
+                # answered the last turn, granting its tool call can start
+                # another dispatch before the next poll.
+                cards = None
+                at_limit = fixture_step_limit is not None and run["step"] >= fixture_step_limit
+                if (fixture_step_limit is not None and run["phase"] == "WAITING"
+                        and run["step"] + 1 == fixture_step_limit
+                        and fixture.observed(task_uuid)["count"] >= fixture_step_limit):
+                    cards = tool_call_approvals.pending(lambda path: bounded.get(path, token), run_id)
+                    at_limit = any(approves(task, card, approve_fixture_tools, experiment.prefix) for card in cards)
+                if at_limit:
                     run = stop_run(api, token, task_uuid, run_id, clock, sleep)
                     if run is None:
                         raise RuntimeError("the fixture Run could not be confirmed cancelled")
@@ -540,7 +550,9 @@ def run_task(api, experiment, planned, repeat, agent_ref, fixture=None, usage_re
                                                              "answer_sha256": canonical_sha256(answer),
                                                              "approved": answer.get("approved"),
                                                              "prompt": request["prompt"]})
-                    for card in tool_call_approvals.pending(lambda path: bounded.get(path, token), run_id):
+                    if cards is None:
+                        cards = tool_call_approvals.pending(lambda path: bounded.get(path, token), run_id)
+                    for card in cards:
                         approved = approves(task, card, approve_fixture_tools, experiment.prefix)
                         try:
                             tool_call_approvals.decide(lambda path, body: bounded.post(path, body, token), card,
@@ -579,6 +591,7 @@ def run_task(api, experiment, planned, repeat, agent_ref, fixture=None, usage_re
                 if isinstance(ledger, dict):
                     if ledger.get("run_id") != run_id or ledger.get("complete") is not True:
                         raise ValueError("fixture ledger is incomplete")
+                    observation["fixture_page_events"] = ledger.get("events")
                     ledger = ledger.get("pages")
                 if not isinstance(ledger, list) or any(type(page) is not int for page in ledger):
                     raise ValueError("fixture ledger is unavailable or invalid")

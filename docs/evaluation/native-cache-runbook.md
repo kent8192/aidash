@@ -8,8 +8,8 @@ contract.
 
 ## Inspect the executing Node
 
-A Tenant administrator with budget management authority can open **Cache
-diagnostics** in Tenant administration or request
+A Tenant administrator with budget management authority can select **Show
+diagnostics** under **Prompt cache** in Tenant administration or request
 `GET /api/tenants/{tenant}/cache-diagnostics`. The response is private and
 has no storage lifetime in the browser cache. The same UTC date filters
 apply to the CLI. Both date endpoints are inclusive. The default period is
@@ -17,7 +17,10 @@ apply to the CLI. Both date endpoints are inclusive. The default period is
 
 Operators can export the query, run it on an existing read-only connection
 scoped to one authorized Tenant and pass the rows to the reducer. Keep the
-scope set for the entire statement. An unscoped connection returns no rows.
+scope set for the entire statement. Missing scope raises SQLSTATE `TS001`.
+Deployment scope has no selected Tenant, so this query returns no rows.
+The example assumes the operator's authorized read-only connection
+already supplies the Tenant scope.
 Never put the database URL, raw JSON rows or prompt material into an Issue.
 
 ```sh
@@ -73,12 +76,54 @@ usage for revision 5 and a diagnostic. Compare the independent oracle,
 attempt inventory, returned tool results and preservation. The local fixture
 does not measure provider reuse or an actual cost improvement.
 
+### Verify recovery of a correction
+
+First run the unchanged `tests/evaluation/corpus-context-recovery.toml`
+on both arms. Its scripted Agent reads only the visible input. Record any
+incorrect completions even when the Context Journal still holds the answer.
+Keep that pair separate from the following opt-in retrieval check.
+
+Before either arm, prepare one alternate corpus and freeze its digest and
+the same four tasks for both. The alternate Agent searches for corrections
+after the scheduled reads and writes. A search hit supplies a sequence and
+a character offset relative to that single JSONL line. On older Nodes it
+reads the beginning and can narrow a second search to that line. The
+oracle, inputs, tool sequence requirements and step limits stay unchanged.
+
+```sh
+mkdir -p private
+trial=$(mktemp -d private/cache-journal.XXXXXXXX)
+cp -R tests/evaluation/. "$trial/"
+sed 's/^fixture_agent = "constraint-tracker"$/fixture_agent = "journal-constraint-tracker"/' \
+  tests/evaluation/corpus-context-recovery.toml >"$trial/journal.toml"
+shasum -a 256 "$trial/journal.toml"
+python3 scripts/evaluate-fixed-tasks.py deterministic \
+  --binary target/debug/manage --native-cache-candidate \
+  --corpus "$trial/journal.toml" --comparison projection --arm native \
+  --task correction-mid-page --task relevance-visible-in-input \
+  --task side-effect-ledger --task long-cache-ledger \
+  --execution-seed 181 --parallel 1 --run-timeout 1800 --skip-memory \
+  --skip-rust-evidence --output "$trial/candidate.json"
+python3 scripts/evaluate-fixed-tasks.py validate "$trial/candidate.json" \
+  --corpus "$trial/journal.toml"
+```
+
+Repeat for the instrumented control as above. Check the returned answer,
+Journal operations and the receiver's ordered pairs of page reads and
+ledger writes. Count late Memory extraction using the disposable database
+after the Node exits. A Task identifier quoted inside an extraction is
+untrusted data. Only the Memory attempt's source relation can assign the
+charge. The fixed-task replay rejects ambiguous shared ownership. Use the
+campaign scorer to account for shared calls once across Runs.
+
 ## Freeze a paid comparison before any dispatch
 
 The scorer is offline. It does not submit requests, approve spending or open
-files from the corpus. Use an authorized normal Native deployment and the
-existing live evaluator's spend and disclosure approvals. Retain a separate
-copy of the printed digest before collecting observations.
+files from the corpus. Obtain approval for both data disclosure and spend,
+then use an authorized Native deployment with enforceable cost limits.
+The historical fixed-task live command assumes per-Agent caps removed in
+ADR 0141. Do not bypass that guard or use its reservations as a hard cap.
+Retain a separate copy of the printed digest before collecting observations.
 
 ```sh
 python3 scripts/native_cache_evaluation.py freeze private/plan.json private/frozen.json

@@ -147,6 +147,7 @@ class Probe:
         self.asked = 0
         self.pages = 0
         self.recorded_pages = 0
+        self.journal_fallback_seq = None
         self.searched = False
         self.loaded = False
         self.called = False
@@ -161,7 +162,7 @@ class Fixture:
         self.probes = {}
         self.requests = {}
         self.tool_calls = {}
-        self.recorded_pages = {}
+        self.page_events = {}
         self.unattributed_records = 0
         self.cache = set()
         self.errors = []
@@ -176,7 +177,8 @@ class Fixture:
     def observed(self, task_uuid):
         with self.lock:
             records = list(self.requests.get(task_uuid, []))
-        return {"count": len(records), "bytes": [item["bytes"] for item in records],
+        return {"count": len(records),
+                "bytes": [item["bytes"] for item in records],
                 "prompt_tokens": [item["prompt_tokens"] for item in records],
                 "tool_definitions": [item["tools"] for item in records],
                 "tool_definition_bytes": [item["tool_bytes"] for item in records],
@@ -187,8 +189,8 @@ class Fixture:
                                      for item in records]}
 
     def record_delivery(self, key, alias, arguments, status):
-        """Record successful side effects by the Run named in the idempotency key."""
-        if alias != "record_note" or status != 200:
+        """Keep the receiver's order of successful reads and writes after compaction."""
+        if alias not in ("reference_lookup", "record_note") or status != 200:
             return
         try:
             run_id = str(uuid.UUID((key or "").split(":", 1)[0]))
@@ -197,12 +199,14 @@ class Fixture:
                 self.unattributed_records += 1
             return
         with self.lock:
-            self.recorded_pages.setdefault(run_id, []).append(arguments.get("page"))
+            self.page_events.setdefault(run_id, []).append({"tool": alias, "page": arguments.get("page")})
 
     def ledger(self, run_id):
         run_id = str(uuid.UUID(run_id))
         with self.lock:
-            return {"run_id": run_id, "pages": list(self.recorded_pages.get(run_id, [])),
+            events = list(self.page_events.get(run_id, []))
+            return {"run_id": run_id, "events": events,
+                    "pages": [e["page"] for e in events if e["tool"] == "record_note"],
                     "complete": self.unattributed_records == 0}
 
     # ------------------------------------------------------------- model
@@ -216,12 +220,16 @@ class Fixture:
                     len(call_ids) != len(set(call_ids)) or len(result_ids) != len(set(result_ids)) or \
                     set(call_ids) != set(result_ids):
                 return 400, {"error": {"message": "native assistant/tool envelopes must preserve every tool_call_id"}}
+        # Extraction can quote zero, one or several Task UUIDs. The Node's
+        # Memory journal supplies attribution, not the text of its input.
+        response_format = body.get("response_format") or {}
+        memory = (not body.get("tools") and response_format.get("type") == "json_schema"
+                  and response_format.get("json_schema", {}).get("name") == "memory_extraction")
         with self.lock:
             matches = [uuid for uuid in self.probes if uuid in view]
-        if len(matches) != 1:
+        if not memory and len(matches) != 1:
             raise AssertionError(f"request names {len(matches)} registered Tasks")
-        task_uuid = matches[0]
-        probe = self.probes[task_uuid]
+        task_uuid = matches[0] if not memory else None
         text = message_text(body)
         prompt = tokens(text)
         system = body.get("system")
@@ -237,7 +245,7 @@ class Fixture:
         window = self.models.get(body.get("model"))
         overflow = window is not None and prompt > window
         with self.lock:
-            self.requests[task_uuid].append({
+            self.requests.setdefault(task_uuid, []).append({
                 "bytes": len(text.encode()), "prompt_tokens": prompt, "tools": len(tools),
                 "tool_bytes": len(json.dumps(tools, ensure_ascii=False).encode()),
                 "breakpoints": len(boundaries), "salted": system_text.lstrip().startswith(SALT_PREFIX),
@@ -249,7 +257,12 @@ class Fixture:
         if overflow:
             return 400, {"error": {"code": 400, "message": f"This endpoint's maximum context length is {window} "
                                    f"tokens. However, you requested about {prompt} tokens."}}
-        reply = self.behave(probe, body, view)
+        if memory:
+            # Never advance the main Agent or inject facts from the oracle.
+            reply = {"content": json.dumps({"facts": [], "causal": []})}
+        else:
+            probe = self.probes[task_uuid]
+            reply = self.behave(probe, body, view)
         read, write = self.simulate_cache(boundaries)
         completion = tokens(json.dumps(reply, ensure_ascii=False))
         cost = ((prompt - read - write) * PRICE["input"] + read * PRICE["cache_read"]
@@ -305,7 +318,7 @@ class Fixture:
             return {"content": "Both independent tool results were not delivered."}
         if behavior == "invoice-overdue-report":
             return {"content": self.overdue_report(view)}
-        if behavior == "constraint-tracker":
+        if behavior in ("constraint-tracker", "journal-constraint-tracker"):
             answers = task.get("human_answers", [])
             if probe.asked < len(answers):
                 probe.asked += 1
@@ -322,6 +335,10 @@ class Fixture:
             if probe.pages < task.get("reference_pages", 0):
                 probe.pages += 1
                 return {"tool_calls": [("reference_lookup", {"page": probe.pages})]}
+            if behavior == "journal-constraint-tracker":
+                call = self.recover_correction(probe, body, names)
+                if call:
+                    return {"tool_calls": [call]}
             # A delivered correction wins regardless of where the projection places it;
             # otherwise the stated constraint applies. Exclusions accumulate.
             corrected = re.findall(r"Correction:[^\n\"]*?BUDGET-USD=(\d+)", view)
@@ -376,6 +393,38 @@ class Fixture:
             probe.lookups += 1
             return {"tool_calls": [("reference_lookup", {"page": probe.lookups})]}
         raise AssertionError(f"unknown fixture agent {behavior}")
+
+    @staticmethod
+    def recover_correction(probe, body, names):
+        """Opt-in recovery replay. Do not change the visible-only calibration Agent."""
+        if "journal_search" not in names or "journal_read" not in names:
+            return None
+        if not probe.searched:
+            probe.searched = True
+            return "journal_search", {"query": "Correction:"}
+        last = next((m for m in reversed(body["messages"]) if m.get("role") == "tool"), None)
+        data = decode_json(last["content"]) if last and isinstance(last.get("content"), str) else None
+        if not isinstance(data, dict) or not isinstance(data.get("content"), dict):
+            return None
+        tool = data.get("provenance", {}).get("tool")
+        content = data["content"]
+        if not probe.called and tool == "journal_search":
+            probe.called = True
+            hits = [hit for hit in content.get("results", []) if "Correction:" in hit.get("snippet", "")]
+            if hits:
+                hit = hits[-1]
+                seq = hit["seq"]
+                if "offset" not in hit:
+                    probe.journal_fallback_seq = seq
+                return "journal_read", {"from_seq": seq, "through_seq": seq, "offset": hit.get("offset", 0),
+                                        "max_chars": 512 if "offset" in hit else 4000}
+        # Older search results have no character offset. Use a bounded
+        # second lookup on that line if the correction is outside the read.
+        if tool == "journal_read" and probe.journal_fallback_seq is not None:
+            seq, probe.journal_fallback_seq = probe.journal_fallback_seq, None
+            if "Correction:" not in content.get("text", ""):
+                return "journal_search", {"query": "EXCLUDE-VENDOR=", "from_seq": seq, "through_seq": seq}
+        return None
 
     @staticmethod
     def search_result(view, kind):

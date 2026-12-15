@@ -37,7 +37,7 @@ EVALUATION = ROOT / "tests/evaluation"
 ARCHIVED_CORPORA = {"fixed-task-corpus-v1": EVALUATION / "corpus-v1.toml",
                     "fixed-task-corpus-v2": EVALUATION / "corpus-v2.toml"}
 EVALUATOR_NAME = "aidash-fixed-task-evaluator"
-EVALUATOR_VERSION = "2.2.0"
+EVALUATOR_VERSION = "2.3.0"
 # Files whose bytes define the evaluator, relative to the repository root; their digest is in
 # every manifest. The schemas belong here because they decide which evidence `validate` accepts.
 EVALUATOR_FILES = ("scripts/fixed_task_evaluation.py", "scripts/fixed_task_fixture.py", "scripts/fixed_task_runner.py",
@@ -596,7 +596,8 @@ def oracle_errors(result, corpus):
         observation = {"final_answer": answer, "tool_calls": run["tool_calls"], "human_answers": run["human_answers"],
                        "native_projection": agent_field(variant, "projection_version") == "native",
                        "compactions": run["compactions"], "recovery_operations": run.get("recovery_operations", []),
-                       "fixture_record_pages": evidence.get("fixture_record_pages")}
+                       "fixture_record_pages": evidence.get("fixture_record_pages"),
+                       "fixture_page_events": evidence.get("fixture_page_events")}
         try:
             loads = [ref["id"] for ref in variant["skills"]] if selects_skill(task, variant) else []
             key = (corpus["_snapshot"]["sha256"], task["id"], canonical_sha256([observation, loads]))
@@ -1346,6 +1347,19 @@ def grade(corpus, task, observation, allow_code_execution, required_loads=()):
                 checks.append({"check": "each-page-recorded-once", "passed": ok})
                 if not ok:
                     passed, detail = False, "the ledger did not record each page exactly once in order"
+                # A complete sequence of writes can mask a skipped read. The
+                # projected tool history may already have been compacted.
+                events = observation.get("fixture_page_events")
+                if events is None:
+                    if passed:
+                        passed, detail = None, "the fixture's page read receipts are unavailable"
+                else:
+                    expected = [{"tool": tool, "page": page} for page in range(1, task["reference_pages"] + 1)
+                                for tool in ("reference_lookup", "record_note")]
+                    ordered = events == expected and all(type(event["page"]) is int for event in events)
+                    checks.append({"check": "each-page-read-before-recording", "passed": ordered})
+                    if not ordered:
+                        passed, detail = False, "the fixture did not receive each read before its matching record"
         if kind == "compaction-retention":
             adopted = observation.get("recovery_operations", [])
             operation = oracle["operation"]
@@ -1743,8 +1757,8 @@ def record_run_result(corpus, planned, repeat, observation, tier, oracle):
                      # A deterministic answer is kept whole: validation regrades the oracle from it.
                      "final_answer": None if live else answer,
                      "verifier": oracle["checks"],
-                     **({"fixture_record_pages": observation["fixture_record_pages"]}
-                        if not live and observation.get("fixture_record_pages") is not None else {})},
+                     **{key: observation[key] for key in ("fixture_record_pages", "fixture_page_events")
+                        if not live and observation.get(key) is not None}},
     }
 
 

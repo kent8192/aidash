@@ -346,28 +346,74 @@ def local_usage_reader_for(database_url, container=None, diagnostics_binary=None
     return read
 
 
-def usage_reader_for(postgres, database, query):
-    """Read one Run's Usage Records from the disposable database.
+def fixture_usage_by_run(postgres, database, query, memory_query=None):
+    """Group disposable Usage Records by Run and charge each extraction once."""
+    statements = query + ";\n"
+    if memory_query:
+        # Use one snapshot. The Memory attempt identifies sources, never
+        # another charge. The matching Inference Usage owns all counts.
+        statements = ("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\n"
+                      + statements + memory_query + ";\nCOMMIT;\n")
 
-    The query selects every record of this invocation's own database, so it
-    needs no SQL parameter; the Run is selected here by its identifier.
-    """
+    try:
+        output = checked(["docker", "exec", "-i", postgres, "psql", "-U", "aidash",
+                          "-d", database, "-qtA", "-v", "ON_ERROR_STOP=1"], input=statements,
+                         timeout=USAGE_READ_TIMEOUT)
+    except subprocess.CalledProcessError as error:
+        # The message lands in runs[].error: keep the exit status and a redacted stderr tail only.
+        tail = " | ".join((error.stderr or "").strip().splitlines()[-3:])
+        raise RuntimeError("usage record read failed (exit "
+                           f"{error.returncode}): {evaluation.redact_secrets(tail)[:300]}") from None
+    except subprocess.TimeoutExpired:
+        # A stalled Docker or PostgreSQL must not hold the worker forever; the Run records the failure.
+        raise RuntimeError(f"usage record read timed out after {USAGE_READ_TIMEOUT}s") from None
+    rows = [json.loads(line) for line in output.splitlines() if line.strip()]
+    sources = {row["attempt_id"]: row["source_run_ids"] for row in rows if "source_run_ids" in row}
+    records = {}
+    for row in rows:
+        if "source_run_ids" in row:
+            continue
+        owner = row["run_id"]
+        if owner is None and row["purpose"] == "auxiliary" and memory_query:
+            owners = sources.get(row["attempt_id"])
+            if not isinstance(owners, list) or not owners or not owners[0]:
+                raise ValueError("missing Memory source for a fixture attempt")
+            if len(owners) != 1:
+                raise ValueError("shared Memory work requires campaign-level accounting")
+            owner = owners[0]
+            row = dict(row, source_run_ids=owners)
+        if owner is not None:
+            records.setdefault(owner, []).append(row)
+    return records
+
+
+def usage_reader_for(postgres, database, query, memory_query=None):
     def read(run_id):
-        try:
-            output = checked(["docker", "exec", "-i", postgres, "psql", "-U", "aidash",
-                              "-d", database, "-tA", "-v", "ON_ERROR_STOP=1"], input=query + ";\n",
-                             timeout=USAGE_READ_TIMEOUT)
-        except subprocess.CalledProcessError as error:
-            # The message lands in runs[].error: keep the exit status and a redacted stderr tail only.
-            tail = " | ".join((error.stderr or "").strip().splitlines()[-3:])
-            raise RuntimeError("usage record read failed (exit "
-                               f"{error.returncode}): {evaluation.redact_secrets(tail)[:300]}") from None
-        except subprocess.TimeoutExpired:
-            # A stalled Docker or PostgreSQL must not hold the worker forever; the Run records the failure.
-            raise RuntimeError(f"usage record read timed out after {USAGE_READ_TIMEOUT}s") from None
-        records = (json.loads(line) for line in output.splitlines() if line.strip())
-        return [record for record in records if record["run_id"] == run_id]
+        return fixture_usage_by_run(postgres, database, query, memory_query).get(run_id, [])
     return read
+
+
+def settle_fixture_usage(runs, postgres, diagnostics):
+    """Include late Memory calls while preserving per-Run compaction observations."""
+    if not runs:
+        return
+    by_run = fixture_usage_by_run(postgres, "aidash_evaluation", diagnostics["inference_usage"],
+                                  diagnostics.get("memory_model_attempts"))
+    updates = []
+    for run in runs:
+        if not run.get("run_id"):
+            continue
+        previous = {row["attempt_id"]: row for row in run["usage"]["records"]}
+        records = by_run.get(run["run_id"], [])
+        if previous.keys() - {row["attempt_id"] for row in records}:
+            raise ValueError("final fixture Usage snapshot lost an attempt")
+        for row in records:
+            prior = previous.get(row["attempt_id"], {})
+            if "after_compaction" in prior:
+                row["after_compaction"] = prior["after_compaction"]
+        updates.append((run, evaluation.summarize_usage(records)))
+    for run, usage in updates:
+        run["usage"] = usage
 
 
 def memory_matrix_deterministic(api, experiment, corpus, memory_corpus, model_refs, fixture_url, skip_rust,
@@ -613,8 +659,8 @@ def run_deterministic(args, binary_directory):
         planned["corpus"] = corpus
     checked(["docker", "info", "--format", "{{.ServerVersion}}"])
     binary = pin_binary(Path(args.binary).resolve(strict=True) if args.binary else build_manage(), binary_directory)
-    query = json.loads(checked([str(binary), "diagnostics", "evaluation"], cwd=ROOT / "server",
-                               env={"PATH": os.environ["PATH"], "TOKIO_WORKER_THREADS": "2"}))["inference_usage"]
+    diagnostics = json.loads(checked([str(binary), "diagnostics", "evaluation"], cwd=ROOT / "server",
+                                     env={"PATH": os.environ["PATH"], "TOKIO_WORKER_THREADS": "2"}))
     tag = secrets.token_hex(6)
     prefix = "fte" + tag[:6]
     cache_routes = fixture_cache_routes(getattr(args, "native_cache_candidate", False), prefix, planned_runs)
@@ -686,6 +732,9 @@ def run_deterministic(args, binary_directory):
                 for command in (["migrate"], ["memory-recovery", "init-if-missing", "--directory", str(recovery)]):
                     subprocess.run([str(binary), *command], cwd=ROOT, env=owner, stdout=setup, stderr=setup,
                                    check=True, timeout=300)
+            # Shut down the Node before the last Usage snapshot, keeping its
+            # disposable PostgreSQL alive until every attempt is accounted for.
+            stack.callback(settle_fixture_usage, runs, postgres, diagnostics)
             child = stack.enter_context(node(binary, environment, log_directory / "server.log"))
 
             def healthy():
@@ -726,7 +775,7 @@ def run_deterministic(args, binary_directory):
             if registration_errors and not args.allow_unavailable_arms:
                 # An arm the corpus marks available was rejected: a harness regression, not an absent feature.
                 error = unavailable_arms_error(registration_errors)
-            usage = usage_reader_for(postgres, "aidash_evaluation", query)
+            usage = usage_reader_for(postgres, "aidash_evaluation", diagnostics["inference_usage"])
             # Runs are independent (own Thread, Task and fixture probe state), so up to
             # --parallel of them share the Node's worker slots. Results keep plan order.
             jobs = [(repeat, planned) for planned, repeat in evaluation.execution_schedule(
@@ -972,7 +1021,8 @@ def live(args, read_json=None, transport=None, clock=time.monotonic, sleep=time.
                                        execution_seed=args.execution_seed,
                                        usage_reader=local_usage_reader_for(args.usage_database_url, getattr(args, "usage_psql_container", None), getattr(args, "usage_diagnostics_binary", None)) if getattr(args, "usage_database_url", None) else None,
                                        auxiliary=auxiliary, approve_fixture_tools=fixture_endpoint is not None,
-                                       side_effect_reader=(lambda run_id: runner.read_fixture_ledger(ledger_endpoint, run_id))
+                                       side_effect_reader=(lambda run_id: runner.read_fixture_ledger(
+                                           ledger_endpoint, run_id, include_reads=True))
                                        if ledger_endpoint is not None else None)
     except (KeyboardInterrupt, Terminated) as stop:
         stopped = stop
