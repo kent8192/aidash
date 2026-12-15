@@ -217,7 +217,7 @@ pub(super) fn record(
 		.id(Uuid::new_v4())
 		.tenant(event.tenant.clone())
 		.scratch_space_id(event.scratch_space_id)
-		.layer_id(event.layer_id)
+		.layer(event.layer_id)
 		.stint_id(event.id)
 		.pod_id(event.pod_id)
 		.pod_generation(event.pod_generation)

@@ -168,17 +168,7 @@ pub(super) async fn transfer(
 	}
 	let order = restore_order(target, &inserts).await?;
 	if let Some(previous) = previous {
-		for &table in order.tables.iter().rev() {
-			if table == "nodes" {
-				continue;
-			}
-			let predicate = selection(table, previous)?.expect("same table selection");
-			let (sql, values) = Query::delete()
-				.from_table(Alias::new(table))
-				.and_where(predicate)
-				.build(PostgresQueryBuilder);
-			target.execute(&sql, convert_values(values)).await?;
-		}
+		clear_previous(target, &order.tables, previous).await?;
 	}
 	for table in order.tables {
 		target.execute(&inserts[table], vec![]).await?;
@@ -220,6 +210,56 @@ pub(super) async fn transfer(
 			.restart(Some(next))
 			.to_string(PostgresQueryBuilder);
 		target.execute(&restart, vec![]).await?;
+	}
+	Ok(())
+}
+
+/// Ownership may follow a logical link without a database FK. For instance,
+/// deleting task_executions first hides its run_activations from the selector.
+/// Capture the locked rows before deleting any parent, within this transaction.
+async fn clear_previous(
+	target: &mut dyn TransactionExecutor,
+	tables: &[&'static str],
+	previous: &Owners<'_>,
+) -> Result<()> {
+	// Reinhardt has no CREATE TEMP TABLE ... ON COMMIT DROP for PostgreSQL tids.
+	target.execute(
+		"CREATE TEMP TABLE prior_node_rows (relation text, location tid, PRIMARY KEY (relation, location)) ON COMMIT DROP",
+		vec![],
+	).await?;
+	for &table in tables {
+		if table == "nodes" {
+			continue;
+		}
+		let mut prior = Query::select();
+		prior
+			.expr(Expr::value(table))
+			.column("ctid")
+			.from(Alias::new(table))
+			.and_where(selection(table, previous)?.expect("same table selection"))
+			.lock(reinhardt::query::LockType::Update);
+		let (sql, values) = Query::insert()
+			.into_table(("pg_temp", "prior_node_rows"))
+			.columns(["relation", "location"])
+			.from_subquery(prior)
+			.build(PostgresQueryBuilder);
+		target.execute(&sql, convert_values(values)).await?;
+	}
+	for &table in tables.iter().rev() {
+		if table == "nodes" {
+			continue;
+		}
+		let mut prior = Query::select();
+		prior
+			.column("location")
+			.from(("pg_temp", "prior_node_rows"))
+			.and_where(Expr::col("relation").eq(table));
+		let (sql, values) = Query::delete()
+			.from_table(Alias::new(table))
+			.and_where(Expr::col("tenant").eq(previous.tenant))
+			.and_where(Expr::col("ctid").in_subquery(prior))
+			.build(PostgresQueryBuilder);
+		target.execute(&sql, convert_values(values)).await?;
 	}
 	Ok(())
 }

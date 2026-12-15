@@ -24,6 +24,7 @@ pub struct Command {
 
 #[derive(Default)]
 pub struct State {
+	pub uploads: BTreeMap<String, Vec<u8>>,
 	/// The Scratch Space as the Pod sees it.
 	pub files: BTreeMap<String, Vec<u8>>,
 	pub applied_patches: usize,
@@ -132,6 +133,7 @@ impl State {
 }
 
 pub struct FakeRunner {
+	staging: Option<Mutex<Option<tokio::task::JoinHandle<()>>>>,
 	pub worker: MockServiceWorker,
 	pub state: Arc<Mutex<State>>,
 }
@@ -163,6 +165,7 @@ fn task_route(path: &str) -> String {
 impl FakeRunner {
 	pub fn new() -> Self {
 		let runner = Self {
+			staging: None,
 			worker: MockServiceWorker::new(),
 			state: Arc::default(),
 		};
@@ -170,9 +173,21 @@ impl FakeRunner {
 		runner
 	}
 
+	pub fn with_staging() -> Arc<Self> {
+		super::runner_profile();
+		let mut runner = Self::new();
+		runner.staging = Some(Mutex::new(None));
+		Arc::new(runner)
+	}
+
 	pub async fn start(&self) -> String {
 		self.worker.start().await;
-		self.worker.url()
+		let Some(staging) = &self.staging else {
+			return self.worker.url();
+		};
+		let (endpoint, task) = staging_endpoint(self.worker.url(), self.state.clone()).await;
+		*staging.lock().unwrap() = Some(task);
+		endpoint
 	}
 
 	pub fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -686,4 +701,87 @@ impl FakeRunner {
 			reply(json!({"changed": changed}))
 		});
 	}
+}
+
+impl Drop for FakeRunner {
+	fn drop(&mut self) {
+		if let Some(staging) = &self.staging
+			&& let Some(task) = staging.lock().unwrap().take()
+		{
+			task.abort();
+		}
+	}
+}
+
+/// MSW has no HEAD handler. Serve the small, single-segment Space Base
+/// uploads here and forward the rest of this fixture's traffic to MSW.
+async fn staging_endpoint(
+	upstream: String,
+	state: Arc<Mutex<State>>,
+) -> (String, tokio::task::JoinHandle<()>) {
+	use http_body_util::{BodyExt as _, Full};
+	use hyper::{
+		Method, Request, Response,
+		body::{Bytes, Incoming},
+		server::conn::http1,
+		service::service_fn,
+	};
+	use hyper_util::rt::TokioIo;
+	use sha2::{Digest as _, Sha256};
+
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let url = format!("http://{}", listener.local_addr().unwrap());
+	let client = reqwest::Client::new();
+	let task = tokio::spawn(async move {
+		while let Ok((stream, _)) = listener.accept().await {
+			let client = client.clone();
+			let upstream = upstream.clone();
+			let state = state.clone();
+			let service = service_fn(move |request: Request<Incoming>| {
+				let client = client.clone();
+				let upstream = upstream.clone();
+				let state = state.clone();
+				async move {
+					let (parts, body) = request.into_parts();
+					let bytes = body.collect().await.unwrap().to_bytes();
+					if let Some((_, digest)) = parts.uri.path().split_once("/base/blobs/") {
+						let mut state = state.lock().unwrap();
+						let mut response = Response::builder();
+						match parts.method {
+							Method::HEAD => {
+								let size = state.uploads.get(digest).map(Vec::len);
+								response = response.header("Upload-Offset", size.unwrap_or(0));
+								if let Some(size) = size {
+									response = response.header("Upload-Length", size);
+								}
+							}
+							Method::PATCH => {
+								assert_eq!(parts.headers["Upload-Offset"], "0");
+								assert_eq!(parts.headers["Upload-Length"], bytes.len().to_string());
+								assert_eq!(format!("{:x}", Sha256::digest(&bytes)), digest);
+								state.uploads.insert(digest.to_owned(), bytes.to_vec());
+								response =
+									response.status(204).header("Upload-Offset", bytes.len());
+							}
+							method => panic!("unexpected staging method {method}"),
+						}
+						return Ok::<_, reqwest::Error>(
+							response.body(Full::new(Bytes::new())).unwrap(),
+						);
+					}
+					let reply = client
+						.request(parts.method, format!("{upstream}{}", parts.uri))
+						.headers(parts.headers)
+						.body(bytes)
+						.send()
+						.await?;
+					let mut response = Response::builder().status(reply.status());
+					*response.headers_mut().unwrap() = reply.headers().clone();
+					Ok(response.body(Full::new(reply.bytes().await?)).unwrap())
+				}
+			});
+			tokio::spawn(http1::Builder::new().serve_connection(TokioIo::new(stream), service));
+		}
+	});
+	(url, task)
 }

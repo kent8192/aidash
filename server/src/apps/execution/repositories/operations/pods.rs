@@ -315,6 +315,8 @@ pub(crate) async fn recheck_attachment_space(
 	run: &RunMetadata,
 	pod: &PodContext,
 ) -> Result<()> {
+	use crate::apps::execution::repositories::egress_credentials;
+
 	let current = settle_file_context(store, access, run)
 		.await?
 		.ok_or(aidash_application::Error::Forbidden)?;
@@ -327,8 +329,23 @@ pub(crate) async fn recheck_attachment_space(
 	// bytes or Goal evidence read under the current placement and authority.
 	// Forbidden pauses the Run for a resume. A Conflict here would not retry:
 	// the worker classifies it as `ExecutionFailure::Other` and fails the Run.
-	if pod.settings != current.settings
-		|| pod.credential != current.credential
+	// Each context issues a fresh random secret. Recheck the original
+	// credential against its durable Run and Space binding (#1466).
+	let token = pod.credential.as_ref().ok_or(Error::Forbidden)?;
+	let owner = egress_credentials::lookup(store, &token.0)
+		.await
+		.map_err(|error| match error {
+			NativeError::Unauthorized => Error::Forbidden,
+			other => other.into(),
+		})?;
+	if owner.kind != egress_credentials::RUN
+		|| owner.tenant != access.identity.tenant
+		|| owner.run_id() != Some(run.id)
+		|| owner.owner_id != run.id
+		|| owner
+			.space_id()
+			.is_none_or(|space| space.to_string() != current.scratch_space_id())
+		|| pod.settings != current.settings
 		|| pod.runtime.execution_fence() != current.runtime.execution_fence()
 	{
 		return Err(aidash_application::Error::Forbidden);
