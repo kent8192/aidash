@@ -22,8 +22,9 @@ export function volumeStatusKey(
 
 export function volumeStatusNotice(
   t: (key: string) => string,
-  layer: Pick<LayerUsage, "volume_status" | "volume_reason">,
+  layer: Pick<LayerUsage, "volume_status" | "volume_reason" | "discarded_at">,
 ): LayerStatusDisplay | null {
+  if (layer.discarded_at && layer.volume_status === "missing") return null;
   const key = volumeStatusKey(layer.volume_status);
   const reason = layer.volume_reason?.trim() || undefined;
   if (key) {
