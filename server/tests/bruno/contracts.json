@@ -75333,6 +75333,10 @@
               "offloaded": {
                 "type": "boolean"
               },
+              "preservation_blocked": {
+                "description": "Why preserving the missing volume is blocked, from its last attempt.\nRetries continue; a person may discard the Layer meanwhile (#1710).",
+                "type": ["string", "null"]
+              },
               "readable_version": {
                 "type": ["boolean", "null"]
               },
@@ -75380,6 +75384,7 @@
               "discarded_by",
               "volume_status",
               "volume_reason",
+              "preservation_blocked",
               "readable_version"
             ],
             "type": "object"
