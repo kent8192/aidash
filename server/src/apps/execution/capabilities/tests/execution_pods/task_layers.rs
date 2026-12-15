@@ -1013,12 +1013,13 @@ async fn waiting_participant_live_process_blocks_release_and_notifies_conductor_
 	let conductor_run_id = Uuid::new_v4();
 	let conductor_task_id = Uuid::new_v4();
 	sqlx::query(
-		"INSERT INTO tasks (id, tenant, thread_id, title, description, status, revision, created_by)
-		 SELECT $1, tenant, thread_id, 'Conductor', 'Coordinate', 'RUNNING', 1, created_by
+		"INSERT INTO tasks (id, tenant, thread_id, title, description, status, revision, created_by, owner)
+		 SELECT $1, tenant, thread_id, 'Conductor', 'Coordinate', 'RUNNING', 1, created_by, $3
 		 FROM tasks WHERE id = $2",
 	)
 	.bind(conductor_task_id)
 	.bind(first_run.task_id)
+	.bind(aidash_domain::tool::conductor::ID)
 	.execute(pool)
 	.await
 	.unwrap();
