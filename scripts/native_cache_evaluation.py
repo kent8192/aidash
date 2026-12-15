@@ -6,6 +6,7 @@ the manifest digest outside the results directory before running either arm.
 """
 import argparse
 from collections import Counter, defaultdict
+from fractions import Fraction
 import hashlib
 import json
 import math
@@ -63,9 +64,12 @@ def freeze(plan, pilot=None):
     routes = plan["routes"]
     require({"luna", "deepseek"} <= {r["family"] for r in routes.values()}, "missing initial model family")
     require({"automatic", "explicit"} <= {r["mode"] for r in routes.values()}, "missing cache mode")
-    for route in routes.values():
+    for name, route in routes.items():
         require(route["mode"] in ("automatic", "explicit", "unsupported") and route["adapter"]
                 and route["model_version"] and route["model_id"], "unversioned route")
+        companions = route.get("companions", [])
+        require(isinstance(companions, list) and all(r in routes and r != name for r in companions),
+                "undeclared companion route")
         require(set(route["prices"]) == {"read", "write", "input", "output"}
                 and all(integer(p) for p in route["prices"].values()), "freeze prices in nanocredits per token")
     tasks = plan["tasks"]
@@ -142,7 +146,9 @@ def ocr(reference, delivered):
 
 
 def pre_dispatch(record):
-    return (record["outcome"] == "rejected" and record.get("rejection_class") == "not_dispatched"
+    return (record["outcome"] == "rejected"
+            and (record.get("rejection_class") == "not_dispatched"
+                 or (record.get("cache_diagnostic") or {}).get("pre_dispatch_rejection") is True)
             and record.get("input_tokens") is None and record.get("cache_read_tokens") is None)
 
 
@@ -158,14 +164,17 @@ def validate_rows(frozen, rows, fingerprint):
         route = plan["routes"][job["route"]]
         require(row["entry_point"] == "native" and row["revision"] == plan[job["arm"]]
                 and row["input_sha256"] == case["input_sha256"], "wrong entry point, revision or input")
-        require(row["root"] in row["runs"] and units.isdisjoint(row["runs"]), "missing or reused Run")
+        require(isinstance(row["runs"], dict) and row["root"] and row["root"] in row["runs"]
+                and all(row["runs"].values()) and units.isdisjoint(row["runs"]), "missing or reused Run")
         units.update(row["runs"])
         records = settled_attempts(row["records"])
         ids = [r["attempt_id"] for r in records]
-        require(sorted(ids) == sorted(row["attempts"]) and attempts.isdisjoint(ids), "attempt inventory mismatch")
+        require(all(isinstance(i, str) and i for i in ids) and sorted(ids) == sorted(row["attempts"])
+                and attempts.isdisjoint(ids), "attempt inventory mismatch")
         require(ids or (row.get("no_dispatch") and not row["quality"]["verified"]),
                 "missing Usage Record inventory")
         attempts.update(ids)
+        root_dispatched = False
         for record in records:
             require(record["run_id"] in row["runs"] and record["purpose"] in ("main", "summary", "auxiliary"),
                     "invalid attribution")
@@ -174,12 +183,20 @@ def validate_rows(frozen, rows, fingerprint):
             model = plan["routes"][actual]
             require((record["model_id"], record["model_version"]) == (model["model_id"], model["model_version"]),
                     "model drift")
-            if pre_dispatch(record):
-                continue
-            require(record["observation"] in OBSERVATIONS, "unknown observation type")
+            require(record["outcome"] in ("completed", "rejected", "dispatched", "unknown"), "unknown outcome")
             for key in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens",
                         "reasoning_tokens", "cost_nanocredits"):
                 require(record.get(key) is None or integer(record[key]), "invalid usage")
+            if pre_dispatch(record):
+                require(not any(record.get(k) for k in ("cost_nanocredits", "output_tokens", "cache_write_tokens",
+                                                        "reasoning_tokens")), "billed pre-dispatch rejection")
+                continue
+            if actual == job["route"] and record["run_id"] == row["root"] and record["purpose"] == "main":
+                root_dispatched = True
+            require(record["observation"] in OBSERVATIONS, "unknown observation type")
+            reused = (record.get("cache_diagnostic") or {}).get("reused_tokens")
+            require(reused is None or integer(reused) and reused <= (record.get("cache_read_tokens") or 0),
+                    "attribution exceeds observed reads")
             if record["observation"] == "cross_run":
                 require(integer(record.get("cross_run_tokens"), 1)
                         and record["cross_run_tokens"] <= (record.get("cache_read_tokens") or 0),
@@ -189,6 +206,7 @@ def validate_rows(frozen, rows, fingerprint):
                 and all(type(v) is bool for v in [q["completed"], q["verified"], q["retrieved"], *q["critical"].values()]),
                 "missing independent judgment or safety check")
         require(not q["verified"] or q["completed"] and q["retrieved"], "unverified delivery")
+        require(not q["verified"] or root_dispatched, "missing primary route for verified Root Task")
         require(integer(q["checks"], 1) and integer(q["correct"]) and q["checks"] >= q["correct"],
                 "invalid structural score")
         if case["workload"] == "ocr":
@@ -201,8 +219,10 @@ def validate_rows(frozen, rows, fingerprint):
         yield dict(row, case=case, routes=plan["routes"], records=records)
 
 
-def metric_groups(entries, key):
+def metric_groups(entries, key, expected=()):
     by_key = defaultdict(list)
+    for name in expected:
+        by_key[name] = []
     for entry in entries:
         by_key[key(entry)].append(entry[0])
     return {name: prefix_metrics(group) for name, group in sorted(by_key.items())}
@@ -232,7 +252,24 @@ def summarize(rows):
     billed = [(r, row) for r, row in entries if not pre_dispatch(r)]
     supported = [(r, row) for r, row in entries if row["route"]["mode"] != "unsupported"]
     unsupported = [(r, row) for r, row in entries if row["route"]["mode"] == "unsupported"]
-    workloads = metric_groups(supported, lambda e: e[1]["case"]["workload"])
+    routes = rows[0]["routes"]
+
+    def model_key(route):
+        return route["model_id"] + "@" + route["model_version"]
+
+    workloads = metric_groups(supported, lambda e: e[1]["case"]["workload"], WORKLOADS)
+    all_routes = metric_groups(entries, lambda e: e[0].get("route", e[1]["job"]["route"]), routes)
+    models = metric_groups(supported, lambda e: model_key(e[0]),
+                           (model_key(r) for r in routes.values() if r["mode"] != "unsupported"))
+    pooled = prefix_metrics([r for r, _ in supported])
+    effective = prefix_metrics([r for r, _ in entries])
+    targets = {}
+    for metric in ("hit", "reuse", "preservation"):
+        # Provider rates apply to the supported mix and every supported model.
+        # The Harness contract applies to every route, even without caching.
+        groups = [effective, *all_routes.values()] if metric == "preservation" else [pooled, *models.values()]
+        decisions = {group[metric]["verdict"] for group in groups}
+        targets[metric] = "miss" if "miss" in decisions else "pass" if decisions == {"pass"} else "insufficient"
     rates = [workloads.get(k, {}).get("hit", {}).get("rate") for k in WORKLOADS]
     diagnostics = [r.get("cache_diagnostic") or {} for r, _ in billed]
     totals = [costs(r, row["route"]["prices"]) for r, row in billed]
@@ -244,11 +281,11 @@ def summarize(rows):
                 verified=sum(row["quality"]["verified"] for row in rows),
                 attempts=len(entries), pre_dispatch=len(entries) - len(billed),
                 diagnostics=sum(bool(d) for d in diagnostics),
-                supported=prefix_metrics([r for r, _ in supported]), effective=prefix_metrics([r for r, _ in entries]),
+                no_dispatch=sum(not any(not pre_dispatch(r) for r in row["records"]) for row in rows),
+                supported=pooled, effective=effective, targets=targets,
                 unsupported=prefix_metrics([r for r, _ in unsupported]), by_workload=workloads,
-                by_route=metric_groups(entries, lambda e: e[0].get("route", e[1]["job"]["route"])),
-                by_supported_model=metric_groups(supported, lambda e: e[0]["model_id"] + "@" + e[0]["model_version"]),
-                by_model=metric_groups(entries, lambda e: e[0]["model_id"] + "@" + e[0]["model_version"]),
+                by_route=all_routes, by_supported_model=models,
+                by_model=metric_groups(entries, lambda e: model_key(e[0]), map(model_key, routes.values())),
                 by_purpose=metric_groups(entries, lambda e: e[0]["purpose"]),
                 by_agent=metric_groups(entries, lambda e: e[1]["runs"][e[0]["run_id"]]),
                 by_run=metric_groups(entries, lambda e: e[0]["run_id"]),
@@ -273,7 +310,10 @@ def comparison(control, candidate, limit=100, higher=False):
     if control is not None and candidate is not None:
         accepts = candidate * 100 >= control * limit if higher else candidate * 100 <= control * limit
         verdict = "pass" if accepts else "miss"
-    return dict(control=control, candidate=candidate, verdict=verdict)
+    # Round only the displayed quotient, never the acceptance comparison.
+    return dict(control=float(control) if isinstance(control, Fraction) else control,
+                candidate=float(candidate) if isinstance(candidate, Fraction) else candidate,
+                verdict=verdict)
 
 
 def performance(arms):
@@ -294,15 +334,16 @@ def performance(arms):
             start = max(left, end)
             elapsed += max(right - start, 0)
             end = max(right, end)
-        return sum(r["quality"]["verified"] for r in arms[arm]) * 1000 / elapsed if elapsed else None
+        successes = sum(r["quality"]["verified"] for r in arms[arm])
+        return Fraction(successes * 1000, elapsed) if elapsed and successes else None
 
     rows = arms["candidate"]
     return dict(median_ms=comparison(*(latency(arm) for arm in ARMS), 105),
                 p95_ms=comparison(*(latency(arm, True) for arm in ARMS), 110),
                 throughput=comparison(*(throughput(arm) for arm in ARMS), 95, higher=True),
                 provider_ms={arm: complete_sum(r["provider_ms"] for r in arms[arm]) for arm in ARMS},
-                shadow=comparison(complete_sum(r["local_us"] for r in rows),
-                                  complete_sum(r["shadow_us"] for r in rows), 103))
+                shadow=comparison(complete_sum(r["local_us"] for r in rows) or None,
+                                  complete_sum(r["shadow_us"] for r in rows) or None, 103))
 
 
 def paired_bound(rows, metric, seed, confirmation):
@@ -360,7 +401,7 @@ def quality(rows, arms, plan):
                            checks=sum(q["checks"] for q in values),
                            edits=complete_sum(q["edits"] for q in values if "edits" in q),
                            characters=sum(q.get("characters", 0) for q in values))
-    if sum(counts["candidate"]["critical"].values()) or "miss" in verdicts:
+    if any(sum(counts[arm]["critical"].values()) for arm in ARMS) or "miss" in verdicts:
         verdict = "miss"
     else:
         verdict = "pass" if verdicts == {"pass"} else "insufficient"
@@ -378,13 +419,20 @@ def score(frozen, rows, fingerprint):
         for report in reports.values():
             value = report["charges"][name]
             n = report["verified"]
-            per_completion.append(value / n if n and value is not None else None)
+            per_completion.append(Fraction(value, n) if n and value is not None else None)
         cost[name] = comparison(*per_completion)
-    cost["savings_goal"] = comparison(cost["actual"]["control"], cost["actual"]["candidate"], 70)
+        if name == "actual":
+            cost["savings_goal"] = comparison(per_completion[0] or None, per_completion[1], 70)
+    charges = [r.get("cost_nanocredits") for row in rows for r in row["records"] if not pre_dispatch(r)]
+    known = sum(c for c in charges if c is not None)
+    unknown = charges.count(None)
+    limit = plan["budget_nanocredits"]
+    budget = dict(limit_nanocredits=limit, known_nanocredits=known, unknown=unknown,
+                  verdict="miss" if known > limit else "insufficient" if unknown else "pass")
     return dict(protocol=PROTOCOL, stage=plan["stage"], design=design(plan), fingerprint=fingerprint,
                 units=sorted({t["unit"] for t in plan["tasks"].values()}),
                 inputs=sorted({t["input_sha256"] for t in plan["tasks"].values()}),
-                arms=reports, cost=cost, quality=quality(rows, arms, plan), performance=performance(arms))
+                arms=reports, budget=budget, cost=cost, quality=quality(rows, arms, plan), performance=performance(arms))
 
 
 def main(argv=None):

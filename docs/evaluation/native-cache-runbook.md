@@ -32,7 +32,9 @@ Use the optional `run` UUID to inspect a single Run. Omit `purpose` to pool
 Main, Summary and Auxiliary. An individual attempt appears once, even
 when a late settlement supplies its usage. A read count of zero is evidence.
 A null rate indicates incomplete measurement or an empty denominator.
-Only the lower bound can certify a provider rate. A violation fails
+When the size of the gap is bounded, the report shows the possible range
+from zero to full reuse of that allowance. Only the lower bound can certify
+a provider rate. A violation fails
 preservation even if the prior bytes can no longer be reconstructed.
 
 The usage ledger outlives the prefix witness. After 30 days the retention
@@ -102,6 +104,16 @@ continuation, resumption or measured cross-Run reuse per attempt. Attribute
 cross-Run tokens only with positive range evidence. A first request can
 already have hits.
 
+Read each arm's `targets` alongside the individual rates. A provider target
+requires both the pooled result and each supported model to pass. The
+preservation target requires every route, including unsupported modes.
+A scheduled model with no dispatch stays in the report with insufficient
+evidence. A successful Root Task requires an observed Main dispatch on the
+declared route. A companion alone cannot substitute for that observation.
+The `budget` verdict compares known charges from both arms with the
+authorized cap. Missing amounts prevent a pass even when the known subtotal
+fits. Use the deployment's spending gate before dispatch.
+
 Verify delivery by retrieving the files. For OCR, provide ordered JSON arrays
 of unique `page` identities and `text`. Identity includes the immutable book
 version and page number. The OCR command compares Unicode code points without
@@ -109,7 +121,8 @@ normalizing text. Fold the returned counts into the independent quality
 record. Separately score required headings, tables, annotations, omissions
 and additions using the frozen rubric. A failed page check disqualifies the
 candidate. Record authorization violations, data loss, missing pages and
-false completions even on interrupted tasks.
+false completions even on interrupted tasks. Critical failures in either
+arm disqualify the comparison.
 
 Use a distinct input inventory for confirmation. Freeze with
 `--pilot private/report.json`, its canonical `pilot_sha256` and a

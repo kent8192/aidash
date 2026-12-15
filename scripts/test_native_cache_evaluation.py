@@ -194,6 +194,76 @@ class AcceptanceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.score()
 
+    def test_supported_model_miss_cannot_be_hidden_in_the_pooled_rate(self):
+        for row in self.rows:
+            reads = 94 if row["job"]["route"] == "luna" else 96
+            row["records"][0]["cache_read_tokens"] = reads
+        arm = self.score()["arms"]["candidate"]
+        self.assertEqual(arm["supported"]["hit"]["verdict"], "pass")
+        self.assertEqual(arm["targets"]["hit"], "miss")
+        self.assertEqual(arm["targets"]["preservation"], "insufficient")
+        # Failed admissions have no provider tokens. Keep the missing model
+        # visible and prevent it disappearing from the all-model decision.
+        for row in self.rows:
+            if row["job"]["route"] == "luna":
+                row.update(attempts=[], records=[], no_dispatch="denied")
+                row["quality"].update(completed=False, verified=False, retrieved=False)
+        arm = self.score()["arms"]["candidate"]
+        self.assertEqual(arm["targets"]["hit"], "insufficient")
+        self.assertIsNone(arm["by_supported_model"]["luna@1.0.0"]["hit"]["rate"])
+        self.assertEqual(arm["no_dispatch"], arm["scheduled"] // 2)
+
+    def test_impossible_attribution_or_disguised_charges_are_rejected(self):
+        record = self.rows[0]["records"][0]
+        record.update(cache_diagnostic=dict(eligible_tokens=100, reused_tokens=96))
+        with self.assertRaises(ValueError):
+            self.score()
+        record.update(cache_diagnostic=None, outcome="rejected", rejection_class="not_dispatched",
+                      input_tokens=None, cache_read_tokens=None)
+        with self.assertRaises(ValueError):
+            self.score()
+
+    def test_no_success_can_be_attributed_only_to_an_undeclared_or_companion_route(self):
+        spec = plan()
+        spec["routes"]["luna"]["companions"] = ["missing"]
+        with self.assertRaises(ValueError):
+            cache.freeze(spec)
+        spec["routes"]["luna"]["companions"] = ["deepseek"]
+        frozen = cache.freeze(spec)
+        rows = evidence(frozen)
+        row = next(r for r in rows if r["job"]["route"] == "luna")
+        row["records"][0].update(route="deepseek", model_id="deepseek")
+        with self.assertRaises(ValueError):
+            cache.score(frozen, rows, cache.digest(frozen))
+
+    def test_charge_limit_and_control_safety_are_independent_of_candidate_savings(self):
+        spec = dict(plan(), budget_nanocredits=10)
+        frozen = cache.freeze(spec)
+        rows = evidence(frozen)
+        next(r for r in rows if r["job"]["arm"] == "control")["quality"]["critical"]["data_loss"] = True
+        rows[0]["records"][0]["cost_nanocredits"] = None
+        result = cache.score(frozen, rows, cache.digest(frozen))
+        self.assertEqual(result["budget"]["verdict"], "miss")
+        self.assertEqual(result["budget"]["known_nanocredits"], 8 * (len(rows) - 1))
+        self.assertEqual(result["budget"]["unknown"], 1)
+        self.assertEqual(result["quality"]["verdict"], "miss")
+
+    def test_cost_limit_uses_exact_integer_cross_products(self):
+        for row in self.rows:
+            row["records"][0]["cost_nanocredits"] = 2 ** 54
+        candidate = next(r for r in self.rows if r["job"]["arm"] == "candidate")
+        candidate["records"][0]["cost_nanocredits"] += 1
+        self.assertEqual(self.score()["cost"]["actual"]["verdict"], "miss")
+
+    def test_zero_duration_clock_and_no_completion_do_not_certify_performance(self):
+        for row in self.rows:
+            row.update(local_us=0, shadow_us=0, active_interval_ms=[0, 100])
+            row["quality"].update(completed=False, verified=False)
+        result = self.score()
+        self.assertEqual(result["performance"]["shadow"]["verdict"], "insufficient")
+        self.assertEqual(result["performance"]["throughput"]["verdict"], "insufficient")
+        self.assertEqual(result["cost"]["savings_goal"]["verdict"], "insufficient")
+
     def test_missing_charge_is_separate_from_complete_token_counts(self):
         row = self.rows[0]
         row["records"][0]["cost_nanocredits"] = None
