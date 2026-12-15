@@ -484,11 +484,13 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(#[future
 		call("goal_propose", json!({"goal":"Keep a file across a restart."})),
 		call("topology_apply", json!({"document":doc.to_string()})),
 		call("work_handoff", json!({"instruction":"Write the file."})),
-		// The first worker starts a command that does not end, which places its Pod.
+		// Leave a live command on the Layer, but return the assignment.
+		// Cancelling a holder with unfinished work stops the team (ADR 0216).
 		call(
 			"shell",
-			json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"command":"sleep 600","timeout_seconds":900}),
+			json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"command":"sleep 600","background":true,"timeout_seconds":600}),
 		),
+		call("work_return", json!({"content":"The file is ready."})),
 	]);
 	let harness = aidash_server::harness::Harness {
 		federation: p.f.clone(),
@@ -519,6 +521,22 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(#[future
 		.fetch_one(pool)
 		.await
 		.unwrap();
+	loop {
+		let current = p.f.store.run(&TEST_FIXTURE, old_run).await.unwrap();
+		if current.recovery.team_wait {
+			assert_eq!(p.runner.calls("/v2/commands/submit"), 1);
+			break;
+		}
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"worker did not return its work: {:?} {:?}",
+			current.error,
+			tool_results(&current)
+		);
+		if !harness.worker_once().await.unwrap() {
+			tokio::time::sleep(Duration::from_millis(50)).await;
+		}
+	}
 	let (status, stopped) = p
 		.post(
 			&format!("/api/executions/{old_run}/control"),
