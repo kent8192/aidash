@@ -41,7 +41,7 @@ pub(crate) async fn scratch_source(
 	};
 	let Some((target, named)) = other else {
 		if let Some(layer) = task_layer(&mut **access.tx, space, run.task_id).await? {
-			if layer.released_at.is_some() || layer.discarded_at.is_some() {
+			if !layer.has_volume || layer.discarded {
 				return saved_layer(store, access, &layer).await;
 			}
 			return Ok(ScratchSource::Own);
@@ -109,8 +109,8 @@ async fn saved_layer(
 	let space = layer.scratch_space_id;
 	// A person discarded a Layer that could not be saved: no copy exists. A
 	// discarded missing volume still reads what preservation kept (#1710).
-	if let (None, Some(at), Some(by)) = (
-		layer.volume_status.as_deref(),
+	if let (false, Some(at), Some(by)) = (
+		layer.lost,
 		layer.discarded_at,
 		layer.discarded_by.as_deref(),
 	) {
@@ -141,10 +141,10 @@ async fn saved_layer(
 			"source": "task_layer",
 			"task": target,
 			"live": false,
-			"released": layer.released_at.is_some(),
+			"released": !layer.has_volume,
 			"as_of": layer.last_active_at,
 			"version": version.id,
-			"volume_status": layer.volume_status,
+			"volume_status": inspection::volume_status(layer),
 			"volume_reason": notice,
 			"readable_version": true,
 			"note": notice.map_or_else(|| "This Task's Pod is not running, so this is its last saved tree.".to_owned(),
@@ -289,7 +289,7 @@ async fn unfolded(
 			.and_where(
 				Expr::col(("execution_task_layers", "scratch_space_id")).eq(Expr::value(space)),
 			)
-			.and_where(Expr::col(("execution_task_layers", "released_at")).is_null())
+			.and_where(Expr::col(("execution_task_layers", "has_volume")).eq(Expr::value(true)))
 			.and_where(Expr::col(("tasks", "id")).ne(Expr::value(run.task_id)))
 			.and_where(Expr::col(("tasks", "status")).is_not_in([
 				"COMPLETED",
@@ -458,7 +458,7 @@ pub(crate) async fn task_layer_file_stat(
 	layer: &TaskLayer,
 	path: &str,
 ) -> Result<TaskLayerFileLookup> {
-	if layer.discarded_at.is_some() || (layer.unsaved_at.is_some() && layer.released_at.is_none()) {
+	if layer.discarded || layer.state == LayerState::Unsaved.as_str() {
 		return Ok(TaskLayerFileLookup::Unavailable);
 	}
 	if let Some(version_id) = layer.result_version_id.or(layer.retained_version_id) {
@@ -470,7 +470,7 @@ pub(crate) async fn task_layer_file_stat(
 		};
 		return found_digest_stat(tx, tenant, version_id, digest).await;
 	}
-	if layer.released_at.is_some()
+	if !layer.has_volume
 		|| (layer.last_stint_id.is_none()
 			&& (layer.patch_version_id.is_some() || layer.inherited_version_id.is_some()))
 	{
@@ -496,7 +496,7 @@ pub(crate) async fn task_layer_file_stat(
 	if layer.last_stint_id.is_none()
 		&& layer.patch_version_id.is_none()
 		&& layer.inherited_version_id.is_none()
-		&& layer.released_at.is_none()
+		&& layer.has_volume
 	{
 		return Ok(TaskLayerFileLookup::Missing);
 	}

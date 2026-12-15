@@ -600,3 +600,27 @@ fn a_layer_no_sandbox_used_is_released_empty_without_a_copy() {
 	assert_eq!(script.slot.layer.outcome, Some(Outcome::Empty));
 	assert!(script.slot.checkpoints.is_empty());
 }
+
+#[test]
+fn a_person_cannot_discard_the_layer_of_a_task_that_has_not_ended() {
+	let mut script = Script::running();
+	let stint = Uuid::from_u128(9);
+	script.run(Event::StintEnded { stint_id: stint }, 2);
+	script.see(
+		ObservationKind::SnapshotUploaded {
+			checkpoint: CheckpointKey::Stint(stint),
+			digest: "s1".into(),
+			bytes: 1,
+		},
+		3,
+	);
+	script.see(
+		ObservationKind::VolumeGone {
+			claim_uid: Some("c1".into()),
+		},
+		4,
+	);
+	assert_eq!(script.slot.layer.state, LayerState::Recovering);
+	let refused = next(&script.slot, &Event::Discard, at(5)).unwrap_err();
+	assert_eq!(refused.state, LayerState::Recovering);
+}

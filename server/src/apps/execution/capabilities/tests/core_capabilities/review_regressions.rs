@@ -809,9 +809,11 @@ async fn cleanup_runner_with_discard(
 			}
 			let response = if path == "/v1/health" {
 				json!({"instance":*health_instance.lock().unwrap()})
-			} else if path == "/v3/task-pods/leases" {
+			} else if path == "/v3/task-pods/observations" {
 				assert_eq!(request.method.as_str(), "GET");
-				json!({"observed_at":chrono::Utc::now().timestamp(),"pods":[]})
+				json!({"boot": uuid::Uuid::nil(), "next": 0,
+					"observed_at": chrono::Utc::now().timestamp(), "complete": false,
+					"snapshot": {"pods": [], "volumes": [], "nodes": []}, "observations": []})
 			} else if path == "/v2/runs/stop" {
 				// A refused Run's work in its Execution Pod is stopped too (ADR 0136).
 				json!({"stopped":[]})
@@ -951,7 +953,7 @@ async fn withdrawn_dispatched_receipt_is_durably_acknowledged_after_retry(
 	worker.await.unwrap().unwrap();
 	if !dispatched {
 		let requests = requests.lock().unwrap();
-		// Allocation and Task Pod lease discovery do not dispatch an operation,
+		// Allocation and Task Pod observation do not dispatch an operation,
 		// and the refused Run's Pod stop starts nothing.
 		assert!(
 			requests.iter().all(|request| matches!(
@@ -959,7 +961,7 @@ async fn withdrawn_dispatched_receipt_is_durably_acknowledged_after_retry(
 				Some(
 					"/v1/health"
 						| "/v1/allocations/receipts"
-						| "/v2/runs/stop" | "/v3/task-pods/leases"
+						| "/v2/runs/stop" | "/v3/task-pods/observations"
 				)
 			)),
 			"never-dispatched cleanup must only perform housekeeping: {requests:?}"

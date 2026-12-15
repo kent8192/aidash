@@ -104,6 +104,10 @@ for (const [localeName, dict] of Object.entries(locales)) {
     assert.equal(readableVersionText(t, { readable_version: null }), null);
     assert.equal(readableVersionText(t, {}), null);
   });
+
+  test(`scratchLayerSaveAgain is localized (${localeName})`, () => {
+    assert.ok(t("scratchLayerSaveAgain").length > 0);
+  });
 }
 
 test("showUnsavedNotice suppresses generic unsaved notice when volume_status or discarded_at is present", () => {

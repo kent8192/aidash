@@ -188,10 +188,7 @@ async fn a_retried_task_continues_the_failed_attempts_tree(#[future] database: D
 		0,
 	);
 	layer.result_version_id = None;
-	TaskLayer::objects()
-		.insert_with_executor(&mut *tx, &layer)
-		.await
-		.unwrap();
+	let layer = lifecycle::insert_layer(&mut tx, layer).await.unwrap();
 	let pod = TaskPod::build()
 		.id(Uuid::new_v4())
 		.tenant("acme".to_owned())
@@ -213,9 +210,14 @@ async fn a_retried_task_continues_the_failed_attempts_tree(#[future] database: D
 		.ready_since(None)
 		.placement_backoff_ms(0)
 		.next_placement_at(None)
-		.gone_at(None)
 		.lease_expires_at(None)
 		.last_active_at(Utc::now())
+		.uid(None)
+		.node(None)
+		.ready(false)
+		.stop_at(None)
+		.retiring(reinhardt::db::orm::Json(serde_json::json!([])))
+		.ensured_at(None)
 		.finish();
 	TaskPod::objects()
 		.insert_with_executor(&mut *tx, &pod)
@@ -244,10 +246,7 @@ async fn a_retried_task_continues_the_failed_attempts_tree(#[future] database: D
 		inherited.as_ref(),
 		0,
 	);
-	TaskLayer::objects()
-		.insert_with_executor(&mut *tx, &new)
-		.await
-		.unwrap();
+	lifecycle::insert_layer(&mut tx, new).await.unwrap();
 	tx.commit().await.unwrap();
 
 	let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
@@ -340,10 +339,7 @@ async fn a_host_owned_item_pins_its_input_for_later_participants(
 		0,
 	);
 	source.retained_version_id = Some(initial.id);
-	TaskLayer::objects()
-		.insert_with_executor(&mut *tx, &source)
-		.await
-		.unwrap();
+	let mut source = lifecycle::insert_layer(&mut tx, source).await.unwrap();
 	record_layer_source(&mut tx, "acme", item.id, feeder.id)
 		.await
 		.unwrap();
@@ -463,11 +459,7 @@ async fn released_item_participant_retry_recovers_predecessor_tree_and_inherited
 		0,
 	);
 	first_layer.result_version_id = Some(saved_tree.id);
-	first_layer.released_at = Some(Utc::now());
-	TaskLayer::objects()
-		.insert_with_executor(&mut *tx, &first_layer)
-		.await
-		.unwrap();
+	super::insert_released(&mut tx, first_layer).await;
 	assert!(!hand_over(&mut tx, first.id, second.id).await.unwrap());
 
 	let ancestor_id = lower.id;
@@ -531,11 +523,7 @@ async fn host_owned_item_preserves_inherited_layout_for_all_item_children(
 		0,
 	);
 	feeder_layer.retained_version_id = Some(feeder_tree.id);
-	feeder_layer.released_at = Some(Utc::now());
-	TaskLayer::objects()
-		.insert_with_executor(&mut *tx, &feeder_layer)
-		.await
-		.unwrap();
+	super::insert_released(&mut tx, feeder_layer).await;
 	record_layer_source(&mut tx, "acme", item.id, feeder.id)
 		.await
 		.unwrap();
@@ -626,11 +614,7 @@ async fn item_modifying_unfolded_feeder_files_folds_without_false_conflict(
 			0,
 		);
 		feeder_layer.retained_version_id = Some(feeder_tree.id);
-		feeder_layer.released_at = Some(Utc::now());
-		TaskLayer::objects()
-			.insert_with_executor(&mut *tx, &feeder_layer)
-			.await
-			.unwrap();
+		super::insert_released(&mut tx, feeder_layer).await;
 		record_layer_source(&mut tx, "acme", item.id, feeder.id)
 			.await
 			.unwrap();
@@ -668,8 +652,7 @@ async fn item_modifying_unfolded_feeder_files_folds_without_false_conflict(
 			0,
 		);
 		reader_layer.result_version_id = Some(reader_result.id);
-		TaskLayer::objects()
-			.insert_with_executor(&mut *tx, &reader_layer)
+		lifecycle::insert_layer(&mut tx, reader_layer)
 			.await
 			.unwrap();
 		tx.commit().await.unwrap();

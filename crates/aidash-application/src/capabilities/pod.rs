@@ -880,6 +880,20 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 					ExecutionPodError::Transport(error) => Err(error),
 				};
 			}
+			// A command runs only on a Pod the server saw Running (#1731). The
+			// Runner answered the ensure; the server's observation may lag it.
+			match context.runtime.started().await {
+				Ok(true) => {}
+				Ok(false) => {
+					return waiting_for_capacity(repository, &operation, "Task Pod starting").await;
+				}
+				Err(ExecutionPodError::Remote {
+					code: ExecutionPodErrorCode::StaleGeneration,
+					..
+				}) => return stale_placement(repository, &operation).await,
+				Err(ExecutionPodError::Transport(error)) => return Err(error),
+				Err(other) => return Err(tool_error(other)),
+			}
 			// Record the intent to send before sending, so a lost reply is
 			// retried with the same request rather than treated as never sent.
 			let mut pending = operation.result.clone();

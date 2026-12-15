@@ -1,0 +1,1018 @@
+//! The persistence seam of the Task Layer state machines (#1731, ADR 0217).
+//!
+//! This module is the only writer of the state columns of Task Layers, Task
+//! Pods and checkpoints. It loads one Task Layer's slot under the Scratch
+//! Space lock, runs `lifecycle::next`, stores what it returned and, in the
+//! same transaction, records the commands for the outbox. Commands that only
+//! change this database (returning a reservation, a notice, a warning,
+//! forgetting a row) are carried out here, so the reservation follows the
+//! volume in the transaction that moved it.
+use super::*;
+use crate::apps::execution::models::task_pods::{LayerCheckpoint, TaskLayerCommand};
+use crate::database::native::Transaction;
+use aidash_domain::scratch::lifecycle::{
+	self, Checkpoint, CheckpointKey, CheckpointState, Command, Event, Ignored, Incarnation, Layer,
+	LayerState, ObservationKind, Outcome, Phase, Pod, PodState, Purpose, Slot, Step, Storage,
+	StorageState,
+};
+use chrono::SubsecRound as _;
+use reinhardt::db::orm::Json;
+
+/// The rows behind one slot.
+#[derive(Clone, Debug)]
+pub(crate) struct Rows {
+	pub layer: TaskLayer,
+	pub pod: Option<TaskPod>,
+	/// In capture order.
+	pub checkpoints: Vec<LayerCheckpoint>,
+	/// The row to insert when the event gives the slot its first Pod. Its
+	/// state columns are overwritten from the slot.
+	pub template: Option<TaskPod>,
+}
+
+/// What `apply` did.
+#[derive(Debug)]
+pub(crate) struct Applied {
+	pub step: Step,
+	pub rows: Rows,
+}
+
+/// The database keeps microseconds; the reducer must see the same clock.
+pub(crate) fn clock(now: DateTime<Utc>) -> DateTime<Utc> {
+	now.trunc_subsecs(6)
+}
+
+fn invalid(what: &str) -> Error {
+	Error::Invalid(format!("invalid Task Layer {what}"))
+}
+
+fn int(n: NonZeroU64) -> Result<i64> {
+	i64::try_from(n.get()).map_err(|_| invalid("generation"))
+}
+
+fn layer_of(row: &TaskLayer) -> Result<Layer> {
+	Ok(Layer {
+		id: row.id,
+		task_id: row.task_id,
+		task_generation: generation(row.task_generation)?,
+		state: LayerState::parse(&row.state).ok_or_else(|| invalid("state"))?,
+		purpose: row
+			.purpose
+			.as_deref()
+			.map(|p| Purpose::parse(p).ok_or_else(|| invalid("purpose")))
+			.transpose()?,
+		outcome: row
+			.outcome
+			.as_deref()
+			.map(|o| Outcome::parse(o).ok_or_else(|| invalid("outcome")))
+			.transpose()?,
+		task_ended: row.task_ended,
+		discarded: row.discarded,
+		thread_deleted: row.thread_deleted,
+		has_volume: row.has_volume,
+		claim_uid: row.claim_uid.clone(),
+		lost: row.lost,
+		restore: row.restore.clone(),
+	})
+}
+
+pub(crate) fn pod_of(row: &TaskPod) -> Result<Pod> {
+	Ok(Pod {
+		id: row.id,
+		generation: generation(row.generation)?,
+		state: PodState::parse(&row.state).ok_or_else(|| invalid("Pod state"))?,
+		task_id: row.task_id,
+		uid: row.uid.clone(),
+		node: row.node.clone(),
+		ready: row.ready,
+		lease_expires_at: row.lease_expires_at,
+		stop_at: row.stop_at,
+		retiring: serde_json::from_value::<Vec<Incarnation>>(row.retiring.0.clone())?,
+	})
+}
+
+fn key_of(row: &LayerCheckpoint) -> Result<CheckpointKey> {
+	match row.kind.as_str() {
+		"stint" => Ok(CheckpointKey::Stint(
+			row.stint_id.ok_or_else(|| invalid("checkpoint"))?,
+		)),
+		"final" => Ok(CheckpointKey::Final(generation(
+			row.final_generation.ok_or_else(|| invalid("checkpoint"))?,
+		)?)),
+		_ => Err(invalid("checkpoint kind")),
+	}
+}
+
+fn checkpoint_of(row: &LayerCheckpoint) -> Result<Checkpoint> {
+	Ok(Checkpoint {
+		key: key_of(row)?,
+		state: CheckpointState::parse(&row.state).ok_or_else(|| invalid("checkpoint state"))?,
+		digest: row.digest.clone(),
+		attempts: u32::try_from(row.attempts).map_err(|_| invalid("checkpoint attempts"))?,
+		requested: row.requested,
+		retry_at: row.retry_at,
+	})
+}
+
+/// The slot the rows hold.
+pub(crate) fn slot_of(rows: &Rows) -> Result<Slot> {
+	let row = &rows.layer;
+	let phase = match (&row.phase, row.phase_since) {
+		(Some(phase), Some(since)) => {
+			Some((serde_json::from_value::<Phase>(phase.0.clone())?, since))
+		}
+		(None, None) => None,
+		_ => return Err(invalid("phase")),
+	};
+	Ok(Slot {
+		layer: layer_of(row)?,
+		pod: rows.pod.as_ref().map(pod_of).transpose()?,
+		checkpoints: rows
+			.checkpoints
+			.iter()
+			.map(checkpoint_of)
+			.collect::<Result<_>>()?,
+		storage: Storage {
+			state: StorageState::parse(&row.storage_phase)
+				.ok_or_else(|| invalid("storage phase"))?,
+			target: row
+				.storage_target
+				.map(|t| u64::try_from(t).map_err(|_| invalid("storage target")))
+				.transpose()?,
+			held: row.storage_held,
+			clear_since: row.storage_clear_since,
+		},
+		phase,
+		warned: row.warned,
+	})
+}
+
+fn write_layer(row: &mut TaskLayer, slot: &Slot) -> Result<()> {
+	let layer = &slot.layer;
+	debug_assert_eq!(row.id, layer.id);
+	row.task_id = layer.task_id;
+	row.task_generation = int(layer.task_generation)?;
+	row.state = layer.state.as_str().to_owned();
+	row.purpose = layer.purpose.map(|p| p.as_str().to_owned());
+	row.outcome = layer.outcome.map(|o| o.as_str().to_owned());
+	row.task_ended = layer.task_ended;
+	row.discarded = layer.discarded;
+	row.thread_deleted = layer.thread_deleted;
+	row.has_volume = layer.has_volume;
+	row.claim_uid = layer.claim_uid.clone();
+	row.lost = layer.lost;
+	row.restore = layer.restore.clone();
+	row.phase = slot
+		.phase
+		.map(|(phase, _)| serde_json::to_value(phase).map(Json))
+		.transpose()?;
+	row.phase_since = slot.phase.map(|(_, since)| since);
+	row.warned = slot.warned;
+	row.storage_phase = slot.storage.state.as_str().to_owned();
+	row.storage_target = slot
+		.storage
+		.target
+		.map(|t| i64::try_from(t).map_err(|_| invalid("storage target")))
+		.transpose()?;
+	row.storage_held = slot.storage.held;
+	row.storage_clear_since = slot.storage.clear_since;
+	Ok(())
+}
+
+/// The Pod's state columns, plus the attached data its transitions decide:
+/// the placement backoff of an incarnation that ended early (#1503 D12) and
+/// when it first reported Ready.
+fn write_pod(row: &mut TaskPod, pod: &Pod, now: DateTime<Utc>) -> Result<()> {
+	let previous = row.generation;
+	row.generation = int(pod.generation)?;
+	if row.generation != previous {
+		row.ensured_at = None;
+		row.last_active_at = now;
+		match pod.state {
+			PodState::Lost => {
+				// A Pod that stayed Ready long enough resets the count;
+				// otherwise the next placement waits twice as long.
+				let healthy = row
+					.ready_since
+					.is_some_and(|since| now - since >= READY_RESET_WINDOW);
+				if healthy {
+					row.placement_backoff_ms = 0;
+					row.next_placement_at = None;
+				} else {
+					row.placement_backoff_ms = next_backoff(row.placement_backoff_ms);
+					row.next_placement_at =
+						Some(now + chrono::Duration::milliseconds(row.placement_backoff_ms));
+				}
+			}
+			PodState::Stopped => {
+				row.placement_backoff_ms = 0;
+				row.next_placement_at = None;
+			}
+			_ => {}
+		}
+		row.ready_since = None;
+	}
+	if pod.ready && row.ready_since.is_none() {
+		row.ready_since = Some(now);
+	}
+	if !pod.ready {
+		row.ready_since = None;
+	}
+	row.state = pod.state.as_str().to_owned();
+	row.task_id = pod.task_id;
+	row.uid = pod.uid.clone();
+	// An unscheduled Pod reports an empty node name; storing none keeps a
+	// `node_gone` from ever matching it.
+	row.node = pod.node.clone().filter(|node| !node.is_empty());
+	row.ready = pod.ready;
+	row.lease_expires_at = pod.lease_expires_at;
+	row.stop_at = pod.stop_at;
+	let retiring: Vec<Incarnation> = pod
+		.retiring
+		.iter()
+		.cloned()
+		.map(|mut old| {
+			old.node = old.node.filter(|node| !node.is_empty());
+			old
+		})
+		.collect();
+	row.retiring = Json(serde_json::to_value(&retiring)?);
+	if !pod.state.live() {
+		row.ensured_at = None;
+	}
+	Ok(())
+}
+
+fn write_checkpoint(
+	row: &mut LayerCheckpoint,
+	checkpoint: &Checkpoint,
+	position: usize,
+) -> Result<()> {
+	row.state = checkpoint.state.as_str().to_owned();
+	row.digest = checkpoint.digest.clone();
+	row.attempts =
+		i32::try_from(checkpoint.attempts).map_err(|_| invalid("checkpoint attempts"))?;
+	row.requested = checkpoint.requested;
+	row.retry_at = checkpoint.retry_at;
+	row.position = i64::try_from(position).map_err(|_| invalid("checkpoint position"))?;
+	match checkpoint.key {
+		CheckpointKey::Stint(stint) => {
+			row.kind = "stint".into();
+			row.stint_id = Some(stint);
+			row.final_generation = None;
+		}
+		CheckpointKey::Final(generation) => {
+			row.kind = "final".into();
+			row.stint_id = None;
+			row.final_generation = Some(int(generation)?);
+		}
+	}
+	Ok(())
+}
+
+/// A new Task Pod row for `layer`'s Task, with the attributes placement
+/// decided. The state columns are placeholders that `store` overwrites from
+/// the slot.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pod_template(
+	id: Uuid,
+	tenant: &str,
+	space: Uuid,
+	task: Option<Uuid>,
+	layer: Option<Uuid>,
+	image: &str,
+	capacity: PodCapacity,
+	start: TaskPodReservation,
+	now: DateTime<Utc>,
+) -> TaskPod {
+	let fresh = Pod::new(id, task);
+	TaskPod::build()
+		.id(id)
+		.tenant(tenant.to_owned())
+		.scratch_space_id(space)
+		.task_id(task)
+		.layer_id(layer)
+		.generation(fresh.generation.get() as i64)
+		.state(fresh.state.as_str().to_owned())
+		.image(image.to_owned())
+		.cpu_millis(capacity.cpu_millis as i32)
+		.memory_bytes(capacity.memory_bytes as i64)
+		.storage_bytes(capacity.storage_bytes as i64)
+		.start_cpu_millis(Some(start.start_cpu_millis as i32))
+		.floor_cpu_millis(Some(start.floor_cpu_millis as i32))
+		.start_memory_bytes(Some(start.start_memory_bytes as i64))
+		.floor_memory_bytes(Some(start.floor_memory_bytes as i64))
+		.reservation_cpu_millis(Some(start.start_cpu_millis as i32))
+		.reservation_memory_bytes(Some(start.start_memory_bytes as i64))
+		.ready_since(None)
+		.placement_backoff_ms(0)
+		.next_placement_at(None)
+		.lease_expires_at(None)
+		.last_active_at(now)
+		.uid(None)
+		.node(None)
+		.ready(false)
+		.stop_at(None)
+		.retiring(Json(serde_json::json!([])))
+		.ensured_at(None)
+		.finish()
+}
+
+/// Insert a new Task Layer in its first state.
+pub(crate) async fn insert_layer(tx: &mut Transaction, mut row: TaskLayer) -> Result<TaskLayer> {
+	let slot = Slot::new(Layer::new(row.id, row.task_id));
+	write_layer(&mut row, &slot)?;
+	TaskLayer::objects()
+		.insert_with_executor(&mut **tx, &row)
+		.await
+		.map_err(DbError::from)?;
+	Ok(row)
+}
+
+/// Insert a Task Layer that has no volume: a parent that delegated all its
+/// work, or a tree read without a sandbox. It is Stowed without a copy, so a
+/// later placement makes its volume and its Task's end releases it empty.
+pub(crate) async fn insert_without_volume(
+	tx: &mut Transaction,
+	mut row: TaskLayer,
+) -> Result<TaskLayer> {
+	let mut layer = Layer::new(row.id, row.task_id);
+	layer.state = LayerState::Stowed;
+	layer.has_volume = false;
+	write_layer(&mut row, &Slot::new(layer))?;
+	TaskLayer::objects()
+		.insert_with_executor(&mut **tx, &row)
+		.await
+		.map_err(DbError::from)?;
+	Ok(row)
+}
+
+/// Load the slot of `layer_id`: the Scratch Space lock first, then its rows
+/// in a fixed order (Pod, Layer, checkpoints by id).
+pub(crate) async fn load(tx: &mut Transaction, layer_id: Uuid) -> Result<Option<Rows>> {
+	let Some(found) = TaskLayer::objects()
+		.filter(TaskLayer::field_id().eq(layer_id))
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(DbError::from)?
+		.pop()
+	else {
+		return Ok(None);
+	};
+	lock_space(&mut **tx, &found.tenant, found.scratch_space_id).await?;
+	let pod = TaskPod::objects()
+		.filter(TaskPod::field_layer_id().eq(Some(layer_id)))
+		.select_for_update()
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(DbError::from)?
+		.pop();
+	let Some(layer) = TaskLayer::objects()
+		.filter(TaskLayer::field_id().eq(layer_id))
+		.select_for_update()
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(DbError::from)?
+		.pop()
+	else {
+		return Ok(None);
+	};
+	let mut checkpoints = LayerCheckpoint::objects()
+		.filter(LayerCheckpoint::field_layer_id().eq(layer_id))
+		.order_by(&["id"])
+		.select_for_update()
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(DbError::from)?;
+	checkpoints.sort_by_key(|c| c.position);
+	Ok(Some(Rows {
+		layer,
+		pod,
+		checkpoints,
+		template: None,
+	}))
+}
+
+/// Store `slot` over `rows`, returning the rows as stored.
+pub(crate) async fn store(
+	tx: &mut Transaction,
+	mut rows: Rows,
+	slot: &Slot,
+	now: DateTime<Utc>,
+) -> Result<Rows> {
+	let handed_over = rows.layer.task_id != slot.layer.task_id;
+	// The reservation follows the volume: a Layer that gets a volume again
+	// counts its size once more (`ReturnReservation` gave it back).
+	let regains_volume = !rows.layer.has_volume && slot.layer.has_volume;
+	// The Pod names its Layer together with the Layer's Task, and that key is
+	// not deferrable: on a hand-over the Pod lets go of the Layer while the
+	// Layer changes Task (ADR 0194).
+	if handed_over && let Some(row) = rows.pod.as_mut() {
+		if let Some(pod) = &slot.pod {
+			write_pod(row, pod, now)?;
+		}
+		row.task_id = None;
+		row.layer_id = None;
+		TaskPod::objects()
+			.save_with_executor(&mut **tx, row)
+			.await
+			.map_err(DbError::from)?;
+	}
+	write_layer(&mut rows.layer, slot)?;
+	TaskLayer::objects()
+		.save_with_executor(&mut **tx, &rows.layer)
+		.await
+		.map_err(DbError::from)?;
+	match (&slot.pod, rows.pod.as_mut()) {
+		(Some(pod), Some(row)) => {
+			write_pod(row, pod, now)?;
+			if regains_volume {
+				row.storage_bytes = rows.layer.storage_bytes;
+			}
+			row.layer_id = Some(rows.layer.id);
+			TaskPod::objects()
+				.save_with_executor(&mut **tx, row)
+				.await
+				.map_err(DbError::from)?;
+		}
+		(Some(pod), None) => {
+			let mut row = rows
+				.template
+				.take()
+				.ok_or_else(|| Error::Conflict("a new Task Pod needs its placement".into()))?;
+			if row.id != pod.id {
+				return Err(Error::Conflict(
+					"the Task Pod row does not match its slot".into(),
+				));
+			}
+			write_pod(&mut row, pod, now)?;
+			if regains_volume {
+				row.storage_bytes = rows.layer.storage_bytes;
+			}
+			row.layer_id = Some(rows.layer.id);
+			TaskPod::objects()
+				.insert_with_executor(&mut **tx, &row)
+				.await
+				.map_err(DbError::from)?;
+			rows.pod = Some(row);
+		}
+		(None, Some(_)) => {
+			return Err(Error::Conflict("a Task Pod row has no slot Pod".into()));
+		}
+		(None, None) => {}
+	}
+	let mut stored = Vec::with_capacity(slot.checkpoints.len());
+	for (position, checkpoint) in slot.checkpoints.iter().enumerate() {
+		let existing = rows
+			.checkpoints
+			.iter()
+			.position(|row| key_of(row).is_ok_and(|key| key == checkpoint.key));
+		match existing {
+			Some(index) => {
+				let mut row = rows.checkpoints.swap_remove(index);
+				let before = row.clone();
+				write_checkpoint(&mut row, checkpoint, position)?;
+				if row != before {
+					LayerCheckpoint::objects()
+						.save_with_executor(&mut **tx, &row)
+						.await
+						.map_err(DbError::from)?;
+				}
+				stored.push(row);
+			}
+			None => {
+				let pod = rows.pod.as_ref();
+				let id = match checkpoint.key {
+					CheckpointKey::Stint(stint) => stint,
+					CheckpointKey::Final(_) => Uuid::new_v4(),
+				};
+				let mut row = LayerCheckpoint::build()
+					.id(id)
+					.tenant(rows.layer.tenant.clone())
+					.scratch_space_id(rows.layer.scratch_space_id)
+					.layer(rows.layer.id)
+					.pod_id(pod.map(|p| p.id))
+					.pod_generation(pod.map(|p| p.generation))
+					.task_generation(rows.layer.task_generation)
+					.ended_at(now)
+					.retry_at(None)
+					.state(String::new())
+					.digest(None)
+					.kind(String::new())
+					.stint_id(None)
+					.final_generation(None)
+					.position(0)
+					.requested(false)
+					.attempts(0)
+					.finish();
+				write_checkpoint(&mut row, checkpoint, position)?;
+				LayerCheckpoint::objects()
+					.insert_with_executor(&mut **tx, &row)
+					.await
+					.map_err(DbError::from)?;
+				stored.push(row);
+			}
+		}
+	}
+	for gone in rows.checkpoints.drain(..) {
+		LayerCheckpoint::objects()
+			.delete_with_executor(&mut **tx, gone.id)
+			.await
+			.map_err(DbError::from)?;
+	}
+	rows.checkpoints = stored;
+	Ok(rows)
+}
+
+/// A server event the transition table refuses.
+fn refused(refusal: lifecycle::Refusal) -> Error {
+	Error::Conflict(refusal.to_string())
+}
+
+/// Count a report the reducer dropped (ADR 0217: dropped and counted).
+pub(crate) fn count_ignored(why: Ignored, event: &Event, layer: Option<Uuid>, pod: Option<Uuid>) {
+	let why = match why {
+		Ignored::Stale => "stale",
+		Ignored::Duplicate => "duplicate",
+		Ignored::Unrelated => "unrelated",
+		Ignored::Unexpected => "unexpected",
+	};
+	metrics::counter!("aidash_task_layer_ignored_total", "why" => why, "event" => event.name())
+		.increment(1);
+	tracing::debug!(
+		?layer,
+		?pod,
+		why,
+		event = event.name(),
+		"Task Layer report ignored"
+	);
+}
+
+/// Apply `event` to the slot of `layer_id`. `None` when the Layer is gone.
+pub(crate) async fn apply(
+	tx: &mut Transaction,
+	layer_id: Uuid,
+	event: &Event,
+	now: DateTime<Utc>,
+) -> Result<Option<Applied>> {
+	let Some(rows) = load(tx, layer_id).await? else {
+		return Ok(None);
+	};
+	apply_rows(tx, rows, event, now).await.map(Some)
+}
+
+/// Apply `event` to loaded rows. The caller may have set attached data and a
+/// Pod template; the state columns come only from `lifecycle::next`.
+pub(crate) async fn apply_rows(
+	tx: &mut Transaction,
+	rows: Rows,
+	event: &Event,
+	now: DateTime<Utc>,
+) -> Result<Applied> {
+	let now = clock(now);
+	let slot = slot_of(&rows)?;
+	let step = lifecycle::next(&slot, event, now).map_err(refused)?;
+	if let Some(why) = step.ignored {
+		count_ignored(
+			why,
+			event,
+			Some(rows.layer.id),
+			rows.pod.as_ref().map(|p| p.id),
+		);
+	}
+	// Always store: the caller may have changed attached data on the rows.
+	let mut rows = store(tx, rows, &step.slot, now).await?;
+	for command in &step.commands {
+		rows = carry_out(tx, rows, command, now).await?;
+	}
+	Ok(Applied { step, rows })
+}
+
+/// The stint notice of a Layer that starts over from the Space Base.
+pub(crate) const FRESH_START_NOTICE: &str = "The earlier work of this Task Layer was lost or discarded and no copy of it exists; this Stint starts from the Space Base.";
+
+/// Carry out a server-only command in this transaction, or queue a Runner or
+/// blob-store command in the outbox.
+async fn carry_out(
+	tx: &mut Transaction,
+	mut rows: Rows,
+	command: &Command,
+	now: DateTime<Utc>,
+) -> Result<Rows> {
+	match command {
+		Command::ReturnReservation => {
+			// The Space counts each Pod row's storage (`occupied`): the volume
+			// is gone, so its reservation is too, with any pending growth.
+			if let Some(pod) = rows.pod.as_mut() {
+				pod.storage_bytes = 0;
+				TaskPod::objects()
+					.save_with_executor(&mut **tx, pod)
+					.await
+					.map_err(DbError::from)?;
+			}
+			if rows.layer.pending_bytes.take().is_some() {
+				TaskLayer::objects()
+					.save_with_executor(&mut **tx, &rows.layer)
+					.await
+					.map_err(DbError::from)?;
+			}
+		}
+		Command::WithdrawGrowth => {
+			// Give back the increment reserved for a growth that was never
+			// confirmed (ADR 0210); the recorded size returns to what the
+			// volume holds.
+			if let Some(pending) = rows.layer.pending_bytes.take() {
+				rows.layer.storage_bytes = (rows.layer.storage_bytes - pending).max(1);
+				TaskLayer::objects()
+					.save_with_executor(&mut **tx, &rows.layer)
+					.await
+					.map_err(DbError::from)?;
+				if let Some(pod) = rows.pod.as_mut() {
+					pod.storage_bytes = (pod.storage_bytes - pending).max(0);
+					TaskPod::objects()
+						.save_with_executor(&mut **tx, pod)
+						.await
+						.map_err(DbError::from)?;
+				}
+			}
+		}
+		Command::NoticeFreshStart => {
+			let mut notices: Vec<String> = rows
+				.layer
+				.stint_notices
+				.as_ref()
+				.and_then(|notices| serde_json::from_value(notices.0.clone()).ok())
+				.unwrap_or_default();
+			if !notices.iter().any(|n| n == FRESH_START_NOTICE) {
+				notices.push(FRESH_START_NOTICE.to_owned());
+				rows.layer.stint_notices = Some(Json(serde_json::to_value(notices)?));
+				TaskLayer::objects()
+					.save_with_executor(&mut **tx, &rows.layer)
+					.await
+					.map_err(DbError::from)?;
+			}
+		}
+		Command::Warn { phase, since } => {
+			// The "still repeating" signal: once per Layer and phase.
+			metrics::counter!("aidash_task_layer_waits_warned_total").increment(1);
+			tracing::warn!(
+				layer_id = %rows.layer.id,
+				task_id = %rows.layer.task_id,
+				?phase,
+				%since,
+				"Task Layer has waited ten minutes for a Runner report"
+			);
+		}
+		Command::ForgetLayer => {
+			// The Thread is gone. Unreferenced copies are left to blob-store
+			// garbage collection.
+			if let Some(pod) = rows.pod.take() {
+				TaskPod::objects()
+					.delete_with_executor(&mut **tx, pod.id)
+					.await
+					.map_err(DbError::from)?;
+			}
+			discard_commands(tx, Some(rows.layer.id), None).await?;
+			TaskLayer::objects()
+				.delete_with_executor(&mut **tx, rows.layer.id)
+				.await
+				.map_err(DbError::from)?;
+			rows.checkpoints.clear();
+		}
+		Command::ForgetPod => {
+			if let Some(pod) = rows.pod.take() {
+				discard_commands(tx, None, Some(pod.id)).await?;
+				TaskPod::objects()
+					.delete_with_executor(&mut **tx, pod.id)
+					.await
+					.map_err(DbError::from)?;
+			}
+		}
+		Command::EnsurePod { .. }
+		| Command::StopPod { .. }
+		| Command::DeletePod { .. }
+		| Command::TakeSnapshot { .. }
+		| Command::VerifyCopy { .. }
+		| Command::DeleteVolume { .. }
+		| Command::ExpandVolume { .. } => {
+			queue(
+				tx,
+				&rows.layer.tenant,
+				rows.layer.scratch_space_id,
+				Some(rows.layer.id),
+				rows.pod.as_ref().map(|p| p.id),
+				command,
+				now,
+			)
+			.await?;
+		}
+	}
+	Ok(rows)
+}
+
+/// Record a command for the outbox.
+pub(crate) async fn queue(
+	tx: &mut Transaction,
+	tenant: &str,
+	space: Uuid,
+	layer: Option<Uuid>,
+	pod: Option<Uuid>,
+	command: &Command,
+	now: DateTime<Utc>,
+) -> Result<()> {
+	let row = TaskLayerCommand::build()
+		.id(Uuid::new_v4())
+		.tenant(tenant.to_owned())
+		.scratch_space_id(space)
+		.layer_id(layer)
+		.pod_id(pod)
+		.command(Json(serde_json::to_value(command)?))
+		.attempts(0)
+		.next_attempt_at(now)
+		.created_at(now)
+		.finish();
+	TaskLayerCommand::objects()
+		.insert_with_executor(&mut **tx, &row)
+		.await
+		.map_err(DbError::from)?;
+	Ok(())
+}
+
+async fn discard_commands(
+	tx: &mut Transaction,
+	layer: Option<Uuid>,
+	pod: Option<Uuid>,
+) -> Result<()> {
+	let mut query = TaskLayerCommand::objects().filter(TaskLayerCommand::field_id().is_not_null());
+	if let Some(layer) = layer {
+		query = query.filter(TaskLayerCommand::field_layer_id().eq(Some(layer)));
+	}
+	if let Some(pod) = pod {
+		query = query.filter(TaskLayerCommand::field_pod_id().eq(Some(pod)));
+	}
+	for row in query
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(DbError::from)?
+	{
+		TaskLayerCommand::objects()
+			.delete_with_executor(&mut **tx, row.id)
+			.await
+			.map_err(DbError::from)?;
+	}
+	Ok(())
+}
+
+// --- Warm Pods: the Pod machine alone. -------------------------------------
+
+/// A new Warm Pod row, requested from the Runner at once. The Pod machine
+/// has no transition into a first warm incarnation, so the seam starts it
+/// Provisioning, which is what `place` gives a Task Pod.
+pub(crate) async fn insert_warm(
+	tx: &mut Transaction,
+	mut row: TaskPod,
+	now: DateTime<Utc>,
+) -> Result<TaskPod> {
+	let now = clock(now);
+	let mut pod = Pod::new(row.id, None);
+	pod.state = PodState::Provisioning;
+	write_pod(&mut row, &pod, now)?;
+	row.layer_id = None;
+	TaskPod::objects()
+		.insert_with_executor(&mut **tx, &row)
+		.await
+		.map_err(DbError::from)?;
+	let task_generation = NonZeroU64::MIN;
+	queue(
+		tx,
+		&row.tenant,
+		row.scratch_space_id,
+		None,
+		Some(row.id),
+		&Command::EnsurePod {
+			pod_generation: pod.generation,
+			task_generation,
+			claim_uid: None,
+			restore: None,
+			fresh: true,
+		},
+		now,
+	)
+	.await?;
+	Ok(row)
+}
+
+/// Lock a Warm Pod row under its Scratch Space lock.
+async fn load_warm(tx: &mut Transaction, pod_id: Uuid) -> Result<Option<TaskPod>> {
+	let Some(found) = TaskPod::objects()
+		.filter(TaskPod::field_id().eq(pod_id))
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(DbError::from)?
+		.pop()
+	else {
+		return Ok(None);
+	};
+	lock_space(&mut **tx, &found.tenant, found.scratch_space_id).await?;
+	Ok(TaskPod::objects()
+		.filter(TaskPod::field_id().eq(pod_id))
+		.filter(TaskPod::field_layer_id().is_null())
+		.select_for_update()
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(DbError::from)?
+		.pop())
+}
+
+async fn store_warm(
+	tx: &mut Transaction,
+	mut row: TaskPod,
+	pod: &Pod,
+	commands: &[Command],
+	now: DateTime<Utc>,
+) -> Result<Option<TaskPod>> {
+	write_pod(&mut row, pod, now)?;
+	TaskPod::objects()
+		.save_with_executor(&mut **tx, &row)
+		.await
+		.map_err(DbError::from)?;
+	for command in commands {
+		if matches!(command, Command::ForgetPod) {
+			discard_commands(tx, None, Some(row.id)).await?;
+			TaskPod::objects()
+				.delete_with_executor(&mut **tx, row.id)
+				.await
+				.map_err(DbError::from)?;
+			return Ok(None);
+		}
+		queue(
+			tx,
+			&row.tenant,
+			row.scratch_space_id,
+			None,
+			Some(row.id),
+			command,
+			now,
+		)
+		.await?;
+	}
+	Ok(Some(row))
+}
+
+/// A report or a clock tick for a Warm Pod. `None` when the row is gone.
+pub(crate) async fn apply_warm(
+	tx: &mut Transaction,
+	pod_id: Uuid,
+	observation: Option<(Option<NonZeroU64>, &ObservationKind)>,
+	now: DateTime<Utc>,
+) -> Result<Option<TaskPod>> {
+	let now = clock(now);
+	let Some(row) = load_warm(tx, pod_id).await? else {
+		return Ok(None);
+	};
+	let before = pod_of(&row)?;
+	let (pod, commands, ignored) = before.next_warm(observation, now);
+	if let Some(why) = ignored {
+		count_ignored(why, &Event::Tick, None, Some(pod_id));
+	}
+	if pod == before && commands.is_empty() {
+		return Ok(Some(row));
+	}
+	store_warm(tx, row, &pod, &commands, now).await
+}
+
+/// Retire a Warm Pod: it drains and is forgotten once it stopped.
+pub(crate) async fn retire_warm(
+	tx: &mut Transaction,
+	pod_id: Uuid,
+	now: DateTime<Utc>,
+) -> Result<Option<TaskPod>> {
+	let now = clock(now);
+	let Some(row) = load_warm(tx, pod_id).await? else {
+		return Ok(None);
+	};
+	let (pod, commands) = pod_of(&row)?.retire();
+	store_warm(tx, row, &pod, &commands, now).await
+}
+
+/// Give a Pooled Warm Pod to the slot in `rows`, which has no Pod: the next
+/// `Place` in the same transaction provisions it for the Task instead of a
+/// new row (`Pod::place` takes a Pooled Pod). A seam step, not a
+/// transition. The caller must apply `Place` before it commits: an attached
+/// row without a Task breaks the Pod CHECK.
+pub(crate) async fn adopt_warm(
+	tx: &mut Transaction,
+	rows: &mut Rows,
+	pod_id: Uuid,
+) -> Result<bool> {
+	if rows.pod.is_some() {
+		return Ok(false);
+	}
+	let Some(row) = TaskPod::objects()
+		.filter(TaskPod::field_id().eq(pod_id))
+		.filter(TaskPod::field_layer_id().is_null())
+		.select_for_update()
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(DbError::from)?
+		.pop()
+	else {
+		return Ok(false);
+	};
+	if row.state != PodState::Pooled.as_str()
+		|| !row.retiring.0.as_array().is_some_and(Vec::is_empty)
+	{
+		return Ok(false);
+	}
+	rows.pod = Some(row);
+	Ok(true)
+}
+
+/// The Runner acknowledged `EnsurePod` for `generation` of `layer_id`'s Pod:
+/// from now on its absence from a complete snapshot means it is gone
+/// (#1731 contract: "whose placement was requested before `observed_at`").
+pub(crate) async fn record_ensured(
+	tx: &mut Transaction,
+	layer_id: Uuid,
+	generation: NonZeroU64,
+	now: DateTime<Utc>,
+) -> Result<()> {
+	let Some(mut rows) = load(tx, layer_id).await? else {
+		return Ok(());
+	};
+	if let Some(pod) = rows.pod.as_mut()
+		&& pod.generation == int(generation)?
+		&& pod.ensured_at.is_none()
+		&& PodState::parse(&pod.state).is_some_and(PodState::live)
+	{
+		pod.ensured_at = Some(clock(now));
+		TaskPod::objects()
+			.save_with_executor(&mut **tx, pod)
+			.await
+			.map_err(DbError::from)?;
+	}
+	Ok(())
+}
+
+/// `record_ensured` for a Warm Pod.
+pub(crate) async fn record_warm_ensured(
+	tx: &mut Transaction,
+	pod_id: Uuid,
+	generation: NonZeroU64,
+	now: DateTime<Utc>,
+) -> Result<()> {
+	if let Some(mut pod) = load_warm(tx, pod_id).await?
+		&& pod.generation == int(generation)?
+		&& pod.ensured_at.is_none()
+		&& PodState::parse(&pod.state).is_some_and(PodState::live)
+	{
+		pod.ensured_at = Some(clock(now));
+		TaskPod::objects()
+			.save_with_executor(&mut **tx, &pod)
+			.await
+			.map_err(DbError::from)?;
+	}
+	Ok(())
+}
+
+/// Forget a Released Layer a participant cleared: its rows go, and with them
+/// its checkpoints. Refused while the Layer still holds a volume or a Pod
+/// may run.
+pub(crate) async fn forget_released(tx: &mut Transaction, rows: Rows) -> Result<()> {
+	let slot = slot_of(&rows)?;
+	if slot.layer.state != LayerState::Released || !slot.pod.as_ref().is_none_or(Pod::quiet) {
+		return Err(Error::Conflict(
+			"The Task Layer is still being saved or released; clear it once it is released.".into(),
+		));
+	}
+	if let Some(pod) = &rows.pod {
+		discard_commands(tx, None, Some(pod.id)).await?;
+		TaskPod::objects()
+			.delete_with_executor(&mut **tx, pod.id)
+			.await
+			.map_err(DbError::from)?;
+	}
+	discard_commands(tx, Some(rows.layer.id), None).await?;
+	TaskLayer::objects()
+		.delete_with_executor(&mut **tx, rows.layer.id)
+		.await
+		.map_err(DbError::from)?;
+	Ok(())
+}
+
+/// Forget the stored copies of a Released Layer whose result its parent
+/// still needs; the Layer row stays.
+pub(crate) async fn forget_copies(tx: &mut Transaction, rows: &Rows) -> Result<()> {
+	if rows.layer.state != LayerState::Released.as_str() {
+		return Err(Error::Conflict(
+			"The Task Layer is still being saved or released; clear it once it is released.".into(),
+		));
+	}
+	for checkpoint in &rows.checkpoints {
+		LayerCheckpoint::objects()
+			.delete_with_executor(&mut **tx, checkpoint.id)
+			.await
+			.map_err(DbError::from)?;
+	}
+	Ok(())
+}

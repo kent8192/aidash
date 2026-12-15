@@ -1,34 +1,39 @@
-//! A Stint Rebase after the Pod stopped and its lease lapsed (#1426): it completes when the
-//! Runner adopts the placement, and pins the Task to its previous Space Base when it cannot.
+//! A Stint Rebase (#1426) on the Task Layer machines (#1731): a live Pod is
+//! quiesced, which ends its incarnation like any `pod_gone`, and the Layer is
+//! then read from its volume. A Runner refusal pins the Task to its previous
+//! Space Base, and the next Stint retries. The Runner never adopts a
+//! placement, so nothing here depends on a lapsed lease. A Stowed Layer has
+//! no volume: its Rebase and its Fold read the saved copy.
 use super::{final_completion::running, *};
 use aidash_application::tenancy::TenancyScope;
+use aidash_domain::deliverable::Completion;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-/// How the stub Runner answers placements.
+/// How the stub Runner answers.
 #[derive(Clone, Copy)]
 enum Behavior {
-	/// Follows the Runner's adoption rule: a strictly newer generation of the same Layer is
-	/// adopted on `layer/quiesce` and the snapshot routes, and any other placement is refused.
-	Adopts,
+	/// Quiesces an idle Pod and streams an empty Layer as the checkpoint.
+	Answers,
 	/// Refuses every layer route as `stale_generation`.
 	Refuses,
+	/// Answers every layer route `layer_gone`: the volume does not exist.
+	Gone,
 }
 
 /// One `(route, pod_generation, task_generation)` per request, in order.
 type Calls = Arc<Mutex<Vec<(String, i64, i64)>>>;
 
-async fn runner(behavior: Arc<Mutex<Behavior>>, marker: (i64, i64)) -> (String, Calls) {
+async fn runner(behavior: Arc<Mutex<Behavior>>) -> (String, Calls) {
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let url = format!("http://{}", listener.local_addr().unwrap());
 	let calls = Calls::default();
 	let seen = calls.clone();
-	let marker = Arc::new(Mutex::new(marker));
 	tokio::spawn(async move {
 		loop {
 			let (mut stream, _) = listener.accept().await.unwrap();
-			let (behavior, seen, marker) = (behavior.clone(), seen.clone(), marker.clone());
+			let (behavior, seen) = (behavior.clone(), seen.clone());
 			tokio::spawn(async move {
 				let mut raw = Vec::new();
 				let (head, length) = loop {
@@ -60,37 +65,38 @@ async fn runner(behavior: Arc<Mutex<Behavior>>, marker: (i64, i64)) -> (String, 
 				let pod = body["placement"]["pod_generation"].as_i64().unwrap();
 				let task = body["placement"]["task_generation"].as_i64().unwrap();
 				seen.lock().unwrap().push((route.clone(), pod, task));
-				let adopts = matches!(*behavior.lock().unwrap(), Behavior::Adopts) && {
-					let mut marker = marker.lock().unwrap();
-					let allowed = (pod, task) == *marker || (pod > marker.0 && task > marker.1);
-					if allowed {
-						*marker = (pod, task);
-					}
-					allowed
-				};
-				let (status, reply) = if !adopts {
-					(
+				let (status, kind, reply) = match (*behavior.lock().unwrap(), route.as_str()) {
+					(Behavior::Refuses, _) => (
 						409,
-						json!({"code":"stale_generation","message":"Task Pod placement has changed"}),
-					)
-				} else {
-					(
+						"application/json",
+						json!({"code":"stale_generation","message":"Task Pod placement has changed"})
+							.to_string()
+							.into_bytes(),
+					),
+					(Behavior::Gone, _) => (
+						409,
+						"application/json",
+						json!({"code":"layer_gone","message":"Task Layer volume no longer exists"})
+							.to_string()
+							.into_bytes(),
+					),
+					(Behavior::Answers, "layer/quiesce") => (
 						200,
-						match route.as_str() {
-							"layer/quiesce" => json!({"quiescent":true}),
-							"layer/checkpoint" => json!({"local":false}),
-							"layer/manifest" => json!({"entries":[],"next":null}),
-							"layer/release" => json!({"released":true}),
-							other => panic!("unexpected Runner route {other}"),
-						},
-					)
+						"application/json",
+						json!({"quiescent":true}).to_string().into_bytes(),
+					),
+					// An empty tar archive: the Layer changed nothing.
+					(Behavior::Answers, "layer/checkpoint") => {
+						(200, "application/x-tar", vec![0_u8; 1024])
+					}
+					(_, other) => panic!("unexpected Runner route {other}"),
 				};
-				let reply = reply.to_string();
-				let message = format!(
-					"HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+				let head = format!(
+					"HTTP/1.1 {status} X\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
 					reply.len()
 				);
-				stream.write_all(message.as_bytes()).await.unwrap();
+				stream.write_all(head.as_bytes()).await.unwrap();
+				stream.write_all(&reply).await.unwrap();
 				stream.shutdown().await.ok();
 			});
 		}
@@ -208,106 +214,31 @@ impl Rig {
 			.unwrap();
 	}
 
-	/// The Pod stopped, then its provisioning lease lapsed without the Runner adopting it.
-	/// Each lapse is observed by the next `place`, which raises the generation again.
-	async fn stopped_then_lapsed(&self, first: &TaskPlacement) -> TaskPlacement {
+	/// The Runner reported the Pod started and ready: it is Running.
+	async fn run(&self, placed: &TaskPlacement) {
 		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
-		assert!(
-			!renew(
-				&mut tx,
-				&Renewal {
-					pod_id: first.fence.pod_id,
-					generation: first.fence.pod_generation.get() as i64,
-					ready: true,
-					ended: Some(PodEnd::Stopped),
-					..Default::default()
-				},
-				Utc::now()
-			)
-			.await
-			.unwrap()
-		);
-		tx.commit().await.unwrap();
-		self.advance_base(&first.base_manifest).await;
-		let second = self.place().await;
-		self.expire(&second).await;
-		let third = self.place_after_backoff().await;
-		assert!(third.fence.pod_generation > second.fence.pod_generation);
-		assert!(third.fence.pod_generation.get() >= 3);
-		third
-	}
-
-	/// The first `place` observes the lapsed lease and refuses while the
-	/// placement backoff runs. A lost Pod also needs retirement (#1503 D12, D15).
-	async fn place_after_backoff(&self) -> TaskPlacement {
-		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
-		let refused = place(
-			&self.store,
+		let generation = placed.fence.pod_generation.get();
+		ingest(
 			&mut tx,
-			"acme",
-			self.space,
-			self.task,
-			&self.settings,
+			placed,
+			&pod_report(placed, generation, started(true)),
 		)
-		.await
-		.unwrap();
-		assert!(
-			refused.is_none(),
-			"a lapsed lease waits out the placement backoff"
-		);
-		let mut pod = TaskPod::objects()
-			.filter(TaskPod::field_task_id().eq(Some(self.task)))
-			.all_with_executor(&mut *tx)
-			.await
-			.unwrap()
-			.pop()
-			.unwrap();
-		pod.next_placement_at = Some(Utc::now() - chrono::Duration::seconds(1));
-		TaskPod::objects()
-			.save_with_executor(&mut *tx, &pod)
-			.await
-			.unwrap();
-		assert_eq!(pod.state, "lost");
-		assert!(
-			place(
-				&self.store,
-				&mut tx,
-				"acme",
-				self.space,
-				self.task,
-				&self.settings
-			)
-			.await
-			.unwrap()
-			.is_none(),
-			"ending backoff alone cannot release the old reservation"
-		);
-		let gone = Renewal {
-			pod_id: pod.id,
-			generation: pod.generation - 1,
-			ended: Some(PodEnd::Lost),
-			gone: true,
-			..Default::default()
-		};
-		assert!(!renew(&mut tx, &gone, Utc::now()).await.unwrap());
+		.await;
+		assert_eq!(pod_row(&mut tx, placed.fence.pod_id).await.state, "running");
 		tx.commit().await.unwrap();
-		self.place().await
 	}
 
-	async fn expire(&self, placement: &TaskPlacement) {
+	/// The Runner reported the Pod gone, lost: it is Lost.
+	async fn lose(&self, placed: &TaskPlacement) {
 		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
-		let mut pod = TaskPod::objects()
-			.filter(TaskPod::field_id().eq(placement.fence.pod_id))
-			.all_with_executor(&mut *tx)
-			.await
-			.unwrap()
-			.pop()
-			.unwrap();
-		pod.lease_expires_at = Some(Utc::now() - chrono::Duration::seconds(1));
-		TaskPod::objects()
-			.save_with_executor(&mut *tx, &pod)
-			.await
-			.unwrap();
+		let generation = placed.fence.pod_generation.get();
+		ingest(
+			&mut tx,
+			placed,
+			&pod_report(placed, generation, gone(PodEndReason::Lost)),
+		)
+		.await;
+		assert_eq!(pod_row(&mut tx, placed.fence.pod_id).await.state, "lost");
 		tx.commit().await.unwrap();
 	}
 
@@ -338,21 +269,92 @@ impl Rig {
 			.await
 			.unwrap()
 	}
+
+	/// The Pod never started and its placement is given up: the Layer is
+	/// stowed, the Pod stops, and the volume no sandbox reported is deleted
+	/// without a copy.
+	async fn retire(&self, placed: &TaskPlacement) {
+		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
+		retire_provisioning(&mut tx, self.space, self.task)
+			.await
+			.unwrap();
+		let generation = placed.fence.pod_generation.get();
+		ingest(
+			&mut tx,
+			placed,
+			&pod_report(placed, generation, gone(PodEndReason::Stopped)),
+		)
+		.await;
+		let rows = lifecycle::load(&mut tx, placed.layer_id)
+			.await
+			.unwrap()
+			.unwrap();
+		let deleted = Event::Observed(aidash_domain::scratch::lifecycle::Observation {
+			pod_id: None,
+			task_layer_id: Some(placed.layer_id),
+			pod_generation: None,
+			task_generation: std::num::NonZeroU64::new(rows.layer.task_generation as u64),
+			observed_at: Utc::now(),
+			kind: aidash_domain::scratch::lifecycle::ObservationKind::VolumeGone {
+				claim_uid: None,
+			},
+		});
+		lifecycle::apply(&mut tx, placed.layer_id, &deleted, Utc::now())
+			.await
+			.unwrap()
+			.unwrap();
+		tx.commit().await.unwrap();
+	}
+
+	/// A Stow under storage pressure: the Pod stops, its upper (`files`) is
+	/// saved and the volume goes.
+	async fn stow(&self, files: &[(&str, &[u8])]) {
+		let layer = self.layer().await.id;
+		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
+		stow(&self.store, &mut tx, layer, files).await;
+		tx.commit().await.unwrap();
+	}
+
+	async fn complete(&self) {
+		let key = format!("complete-{}", self.task);
+		self.store
+			.complete_from_run(
+				&self.scope,
+				self.task,
+				"alice",
+				&key,
+				&Completion::new(self.task, &key, "done".into(), None),
+				Default::default(),
+				None,
+				&[],
+			)
+			.await
+			.unwrap();
+	}
+
+	async fn current_files(&self) -> fold::Files {
+		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
+		let row = base(&self.store, &mut tx, "acme", self.space)
+			.await
+			.unwrap();
+		fold::load_base(&self.store, "acme", &row.digest, row.manifest_bytes as u64)
+			.await
+			.unwrap()
+	}
 }
 
 #[rstest::rstest]
 #[tokio::test]
-async fn a_rebase_completes_after_the_pod_stopped_and_its_lease_lapsed(
+async fn a_rebase_quiesces_a_live_pod_and_reads_the_stopped_volume(
 	#[future] database: DatabaseFixture,
 ) {
 	let db = database.await;
-	let behavior = Arc::new(Mutex::new(Behavior::Adopts));
-	let (url, calls) = runner(behavior, (1, 1)).await;
+	let (url, calls) = runner(Arc::new(Mutex::new(Behavior::Answers))).await;
 	let rig = Rig::new(&db, &url).await;
 	let first = rig.place().await;
+	rig.run(&first).await;
 	let before = rig.layer().await;
-	let third = rig.stopped_then_lapsed(&first).await;
-	assert_eq!(rig.pod().await.state, "provisioning");
+	rig.advance_base(&first.base_manifest).await;
 
 	let notices = rig.start(Uuid::new_v4()).await;
 
@@ -360,33 +362,36 @@ async fn a_rebase_completes_after_the_pod_stopped_and_its_lease_lapsed(
 	let layer = rig.layer().await;
 	assert_ne!(layer.base_version_id, before.base_version_id);
 	assert_ne!(layer.space_ancestor_id, before.space_ancestor_id);
-	// The placement was never ensured, so the Runner adopted it on quiesce, then on the snapshot.
-	let routes: Vec<_> = calls.lock().unwrap().iter().map(|c| c.0.clone()).collect();
-	assert_eq!(routes.first().map(String::as_str), Some("layer/quiesce"));
-	assert!(routes.contains(&"layer/manifest".to_owned()));
+	let calls = calls.lock().unwrap().clone();
+	let routes: Vec<_> = calls.iter().map(|c| c.0.as_str()).collect();
+	assert_eq!(routes, ["layer/quiesce", "layer/checkpoint"]);
+	// The quiesce ended the incarnation, so the read names the next one.
+	let generation = first.fence.pod_generation.get() as i64;
+	assert_eq!(calls[0].1, generation);
+	assert!(calls[1].1 > generation);
+	let pod = rig.pod().await;
 	assert_eq!(
-		calls.lock().unwrap()[0].1,
-		third.fence.pod_generation.get() as i64
+		(pod.state.as_str(), pod.generation),
+		("stopped", calls[1].1)
 	);
-	assert_eq!(rig.pod().await.state, "stopped");
 }
 
 #[rstest::rstest]
 #[tokio::test]
-async fn a_runner_that_cannot_adopt_pins_the_stint_and_the_next_stint_retries(
+async fn a_runner_refusal_pins_the_stint_and_the_next_stint_retries(
 	#[future] database: DatabaseFixture,
 ) {
 	let db = database.await;
 	let behavior = Arc::new(Mutex::new(Behavior::Refuses));
-	let (url, calls) = runner(behavior.clone(), (1, 1)).await;
+	let (url, calls) = runner(behavior.clone()).await;
 	let rig = Rig::new(&db, &url).await;
 	let first = rig.place().await;
+	rig.run(&first).await;
 	let before = rig.layer().await;
-	rig.stopped_then_lapsed(&first).await;
-	let pod_before = rig.pod().await;
+	rig.advance_base(&first.base_manifest).await;
 	let stint = Uuid::new_v4();
 
-	// Quiesce is refused on a provisioning Pod.
+	// Quiesce is refused on the live Pod; it keeps running.
 	let notices = rig.start(stint).await;
 	assert_eq!(notices, [stint::RUNNER_PIN_NOTICE]);
 	let layer = rig.layer().await;
@@ -396,7 +401,7 @@ async fn a_runner_that_cannot_adopt_pins_the_stint_and_the_next_stint_retries(
 	let pod = rig.pod().await;
 	assert_eq!(
 		(pod.generation, pod.state.as_str()),
-		(pod_before.generation, "provisioning")
+		(first.fence.pod_generation.get() as i64, "running")
 	);
 	assert_eq!(calls.lock().unwrap().len(), 1);
 	// The same Stint answers from its record and does not call the Runner again.
@@ -404,37 +409,114 @@ async fn a_runner_that_cannot_adopt_pins_the_stint_and_the_next_stint_retries(
 	assert_eq!(calls.lock().unwrap().len(), 1);
 
 	// A lost Pod skips quiesce, and the snapshot is refused.
-	rig.expire(&rig.place().await).await;
-	let lost = rig.pod().await;
-	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-	assert!(
-		!renew(
-			&mut tx,
-			&Renewal {
-				pod_id: lost.id,
-				generation: lost.generation,
-				ready: true,
-				..Default::default()
-			},
-			Utc::now()
-		)
-		.await
-		.unwrap()
-	);
-	tx.commit().await.unwrap();
-	assert_eq!(rig.pod().await.state, "lost");
+	rig.lose(&first).await;
 	let second = Uuid::new_v4();
 	assert_eq!(rig.start(second).await, [stint::RUNNER_PIN_NOTICE]);
+	assert_eq!(
+		calls.lock().unwrap().last().map(|c| c.0.clone()),
+		Some("layer/checkpoint".to_owned())
+	);
 	let layer = rig.layer().await;
 	assert_eq!(layer.base_version_id, before.base_version_id);
 	assert_eq!(layer.space_ancestor_id, before.space_ancestor_id);
-	assert_eq!(rig.pod().await.state, "lost");
 
-	// The Runner recovers; the pinned Task Layer takes in the Space Base at the next Stint.
-	*behavior.lock().unwrap() = Behavior::Adopts;
-	let third = Uuid::new_v4();
-	rig.place_after_backoff().await;
-	let notices = rig.start(third).await;
+	// The Runner answers again; the pinned Task Layer takes in the Space Base
+	// at the next Stint.
+	*behavior.lock().unwrap() = Behavior::Answers;
+	let notices = rig.start(Uuid::new_v4()).await;
 	assert!(notices.is_empty(), "{notices:?}");
 	assert_ne!(rig.layer().await.base_version_id, before.base_version_id);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_stowed_layer_is_rebased_from_its_saved_copy(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let (url, calls) = runner(Arc::new(Mutex::new(Behavior::Gone))).await;
+	let rig = Rig::new(&db, &url).await;
+	let first = rig.place().await;
+	rig.run(&first).await;
+	rig.stow(&[("work/dir/file", b"written before the Stow")])
+		.await;
+	let before = rig.layer().await;
+	rig.advance_base(&first.base_manifest).await;
+
+	let notices = rig.start(Uuid::new_v4()).await;
+
+	// Only the saved copy holds the Task's `dir/file`, which another Task's
+	// Fold also wrote: the Rebase sees the conflict and keeps the Task pinned.
+	assert_eq!(notices.len(), 1, "{notices:?}");
+	assert!(
+		notices[0].starts_with(
+			"Task Layer remains pinned to its previous Space Base. Conflicts: dir/file"
+		),
+		"{notices:?}"
+	);
+	let layer = rig.layer().await;
+	assert_eq!(layer.state, "stowed");
+	assert_eq!(layer.base_version_id, before.base_version_id);
+	assert_eq!(layer.space_ancestor_id, before.space_ancestor_id);
+	// The volume is gone, so the Runner is never asked.
+	assert!(calls.lock().unwrap().is_empty());
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_task_that_ends_stowed_folds_its_saved_copy(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let (url, calls) = runner(Arc::new(Mutex::new(Behavior::Gone))).await;
+	let rig = Rig::new(&db, &url).await;
+	let first = rig.place().await;
+	rig.run(&first).await;
+	let content: &[u8] = b"kept in the saved copy";
+	rig.stow(&[("work/shared/notes.txt", content)]).await;
+
+	rig.complete().await;
+
+	// The root Task's Fold read the saved copy: its file is in the Space Base.
+	let expected = Digest::from_bytes(sha2::Sha256::digest(content).into());
+	assert_eq!(
+		rig.current_files().await.get("shared/notes.txt"),
+		Some(&expected)
+	);
+	assert!(calls.lock().unwrap().is_empty());
+}
+
+/// A Layer whose Pod never started is Stowed without a copy: no Stint wrote
+/// to it, so its next incarnation starts fresh. Its Rebase and its Fold read
+/// the lowers and the patch, as for a Layer without a Pod, and never ask the
+/// Runner or pin the Task.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_layer_stowed_without_a_copy_rebases_and_folds_from_its_lowers(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let (url, calls) = runner(Arc::new(Mutex::new(Behavior::Gone))).await;
+	let rig = Rig::new(&db, &url).await;
+	let first = rig.place().await;
+	rig.retire(&first).await;
+	let before = rig.layer().await;
+	assert_eq!(
+		(
+			before.state.as_str(),
+			before.restore.as_deref(),
+			before.has_volume
+		),
+		("stowed", None, false)
+	);
+	rig.advance_base(&first.base_manifest).await;
+
+	let notices = rig.start(Uuid::new_v4()).await;
+
+	assert!(notices.is_empty(), "{notices:?}");
+	let layer = rig.layer().await;
+	assert_ne!(layer.base_version_id, before.base_version_id);
+	assert_ne!(layer.space_ancestor_id, before.space_ancestor_id);
+
+	// The Task ends while Stowed: the completion succeeds and leaves the
+	// Layer row its Pod row names to the machines.
+	rig.complete().await;
+	assert_eq!(rig.layer().await.id, before.id);
+	assert!(calls.lock().unwrap().is_empty());
 }

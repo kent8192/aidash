@@ -1618,40 +1618,51 @@ async fn a_bound_router_records_its_script_result_without_model_inference(
 		ScriptReply::TimedOut => Some("COMMAND_TIMED_OUT"),
 		ScriptReply::NeverRan => Some("the script did not run: base64: command not found"),
 	};
-	// Only Pod allocations accepted by this mock can be renewed.
+	// The observation poll lists the Pod this mock accepted as started and
+	// ready, with its claim (#1731 contract).
 	let pod = Arc::new(std::sync::Mutex::new(None::<Value>));
 	let observed_pod = Arc::clone(&pod);
-	runner.handle(rest::get("/v3/task-pods/leases").respond_with(move |_| {
-		let pods: Vec<_> = observed_pod.lock().unwrap().iter().cloned().collect();
-		MockResponse::json(json!({"observed_at":chrono::Utc::now().timestamp(),"pods":pods}))
-	}));
 	runner.handle(
-		rest::post("/v3/task-pods/leases/confirm")
-			.respond(MockResponse::json(json!({"confirmed":true}))),
+		rest::get("/v3/task-pods/observations").respond_with(move |_| {
+			let pods: Vec<_> = observed_pod.lock().unwrap().iter().cloned().collect();
+			let volumes: Vec<_> = pods
+				.iter()
+				.map(
+					|pod| json!({"task_layer_id": pod["task_layer_id"], "claim_uid": "duty-claim", "bytes": null}),
+				)
+				.collect();
+			MockResponse::json(json!({
+				"boot": Uuid::from_u128(1), "next": 0,
+				"observed_at": chrono::Utc::now().timestamp(), "complete": true,
+				"snapshot": {"pods": pods, "volumes": volumes,
+					"nodes": [{"name": "duty-node", "uid": "n", "boot_id": "b"}]},
+				"observations": [],
+			}))
+		}),
 	);
 	runner.handle(
 		rest::post("/v3/tasks/:task/pods/ensure").respond_with(move |request| {
 			let body: Value = request.body_json().unwrap();
 			let placement = &body["placement"];
 			*pod.lock().unwrap() = Some(json!({
-				"pod_id":placement["pod_id"],"generation":placement["pod_generation"],"ready":true
+				"pod_id": placement["pod_id"], "task_layer_id": placement["layer_id"],
+				"pod_generation": body["pod_generation"], "task_generation": body["task_generation"],
+				"uid": "duty-pod", "node": "duty-node", "ready": true, "claim_uid": "duty-claim",
+				"reservation": null, "capacity": null,
 			}));
 			MockResponse::json(
 				json!({"protocol":"aidash-runner/3","pod":"duty-pod","claim":"duty-claim"}),
 			)
 		}),
 	);
-	// Stint checkpoints need no local archive on network storage. Completion
-	// requests a snapshot so it can inspect and release the mock's empty upper.
+	// A snapshot streams the mock's empty upper as an archive: two zero
+	// blocks end a tar.
 	runner.handle(
-		rest::post("/v3/tasks/:task/layer/checkpoint").respond_with(|request| {
-			let body: Value = request.body_json().unwrap();
-			MockResponse::json(json!({"local":body["snapshot"] == true}))
+		rest::post("/v3/tasks/:task/layer/checkpoint").respond(MockResponse {
+			status: 200,
+			headers: [("content-type".to_owned(), "application/x-tar".to_owned())].into(),
+			body: "\0".repeat(1024),
 		}),
-	);
-	runner.handle(
-		rest::post("/v3/tasks/:task/layer/manifest")
-			.respond(MockResponse::json(json!({"entries":[],"next":null}))),
 	);
 	runner.handle(
 		rest::post("/v3/tasks/:task/layer/release")
@@ -1777,8 +1788,8 @@ async fn a_bound_router_records_its_script_result_without_model_inference(
 			assert_eq!(finished.phase(), RunPhase::Completed, "{finished:?}");
 			// Paged output is read whole: only the stdout after the mark remains.
 			assert_eq!(results, [stdout]);
-			assert!(runner.calls_to("/v3/tasks/:task/layer/manifest").count() > 0);
-			assert!(runner.calls_to("/v3/tasks/:task/layer/release").count() > 0);
+			// The completion read the Layer from a snapshot archive.
+			assert!(runner.calls_to("/v3/tasks/:task/layer/checkpoint").count() > 0);
 		}
 		Some(reason) => {
 			assert_eq!(finished.phase(), RunPhase::Failed, "{finished:?}");

@@ -31,11 +31,17 @@ pub struct State {
 	pub commands: BTreeMap<String, Command>,
 	/// When true, `documents.py` submissions start in `running` until completed via `complete_command`.
 	pub async_documents: bool,
-	/// Task Pods accepted by ensure, keyed by Pod id.
+	/// Task Pods accepted by ensure, keyed by Pod id. The observation poll
+	/// lists each one as started (#1731 contract).
 	pub pods: BTreeMap<String, Value>,
+	/// The volume claim of each Task Layer, keyed by Layer id. The poll lists
+	/// them; `/v2/layer/release` deletes one.
+	pub claims: BTreeMap<String, String>,
+	/// Makes each new claim uid unique, as Kubernetes does.
+	pub claim_serial: u64,
 	/// Pod IDs that currently host an uninterruptible live process for `/v2/layer/quiesce`.
 	pub live_processes: std::collections::BTreeSet<String>,
-	/// Upper-layer files returned by `/v2/layer/manifest` and `/v2/layer/read` when non-empty.
+	/// Upper-layer files the `/v2/layer/checkpoint` archive holds.
 	pub layer_entries: BTreeMap<String, Vec<u8>>,
 	/// An error `/v2/pods/ensure` answers instead of a receipt.
 	pub ensure_error: Option<(u16, Value)>,
@@ -79,6 +85,8 @@ pub struct State {
 	/// The Scratch Space of each `/v2/pods/delete` the Runner accepted.
 	pub deleted_pods: Vec<Value>,
 	pub missing_layer: Option<String>,
+	/// An error `/v2/layer/checkpoint` answers instead of the archive.
+	pub checkpoint_error: Option<(u16, Value)>,
 }
 
 impl State {
@@ -151,6 +159,31 @@ fn unknown(id: &Value) -> MockResponse {
 /// A reply whose body is not JSON: the caller cannot tell what happened.
 fn broken() -> MockResponse {
 	MockResponse::text("upstream connection reset").with_status(502)
+}
+
+/// A ustar archive of `entries`, as a Runner snapshot streams it.
+fn tar(entries: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
+	let mut out = Vec::new();
+	for (path, data) in entries {
+		let mut header = [0u8; 512];
+		header[..path.len()].copy_from_slice(path.as_bytes());
+		header[100..108].copy_from_slice(b"0000644\0");
+		header[108..116].copy_from_slice(b"0000000\0");
+		header[116..124].copy_from_slice(b"0000000\0");
+		header[124..136].copy_from_slice(format!("{:011o}\0", data.len()).as_bytes());
+		header[136..148].copy_from_slice(b"00000000000\0");
+		header[148..156].fill(b' ');
+		header[156] = b'0';
+		header[257..263].copy_from_slice(b"ustar\0");
+		header[263..265].copy_from_slice(b"00");
+		let sum: u32 = header.iter().map(|b| u32::from(*b)).sum();
+		header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+		out.extend_from_slice(&header);
+		out.extend_from_slice(data);
+		out.resize(out.len().next_multiple_of(512), 0);
+	}
+	out.resize(out.len() + 1024, 0);
+	out
 }
 
 fn task_route(path: &str) -> String {
@@ -352,21 +385,35 @@ impl FakeRunner {
 				"usage":{"prompt_tokens":1,"completion_tokens":1},
 			}))
 		});
-		self.get_route("/v3/task-pods/leases", |state| {
-			let pods: Vec<_> = state.pods.values().cloned().collect();
-			reply(json!({"observed_at":chrono::Utc::now().timestamp(),"pods":pods}))
-		});
-		self.route("/v3/task-pods/leases/confirm", |state, body| {
-			for fence in body["retire"].as_array().into_iter().flatten() {
-				let id = fence["pod_id"].as_str().unwrap();
-				if let Some(row) = state.pods.get_mut(id)
-					&& row["generation"] == fence["generation"]
-				{
-					*row = json!({"pod_id": id, "generation": fence["generation"],
-						"ready": false, "ended": "lost", "gone": true});
-				}
-			}
-			reply(json!({"confirmed":true}))
+		self.get_route("/v3/task-pods/observations", |state| {
+			let pods: Vec<_> = state
+				.pods
+				.values()
+				.map(|row| {
+					json!({
+						"pod_id": row["pod_id"], "task_layer_id": row["task_layer_id"],
+						"pod_generation": row["generation"], "task_generation": row["task_generation"],
+						"uid": format!("uid-{}", row["pod_id"].as_str().unwrap_or_default()),
+						"node": "node-1", "ready": row["ready"], "claim_uid": row["claim_uid"],
+						"reservation": null, "capacity": null,
+					})
+				})
+				.collect();
+			let volumes: Vec<_> = state
+				.claims
+				.iter()
+				.filter(|(layer, _)| state.missing_layer.as_ref() != Some(*layer))
+				.map(
+					|(layer, claim)| json!({"task_layer_id": layer, "claim_uid": claim, "bytes": null}),
+				)
+				.collect();
+			reply(json!({
+				"boot": uuid::Uuid::from_u128(1), "next": 0,
+				"observed_at": chrono::Utc::now().timestamp(), "complete": true,
+				"snapshot": {"pods": pods, "volumes": volumes,
+					"nodes": [{"name": "node-1", "uid": "node-uid", "boot_id": "boot-1"}]},
+				"observations": [],
+			}))
 		});
 		self.route("/v2/pods/ensure", |state, body| {
 			if let Some(answer) = &state.ensure_error {
@@ -374,13 +421,38 @@ impl FakeRunner {
 			}
 			let placement = &body["placement"];
 			let id = placement["pod_id"].as_str().unwrap().to_owned();
+			let layer = placement["layer_id"]
+				.as_str()
+				.unwrap_or_default()
+				.to_owned();
+			// A named claim must exist: the Runner never mounts a blank volume
+			// in its place (#1731 contract).
+			if let Some(claim) = body["claim_uid"].as_str()
+				&& (state.missing_layer.as_ref() == Some(&layer)
+					|| state.claims.get(&layer).is_some_and(|known| known != claim))
+			{
+				return error(refusal(409, "layer_gone"));
+			}
+			let claim = match state.claims.get(&layer) {
+				Some(claim) => claim.clone(),
+				None => {
+					state.claim_serial += 1;
+					let claim = format!("claim-{layer}-{}", state.claim_serial);
+					state.claims.insert(layer.clone(), claim.clone());
+					claim
+				}
+			};
+			// Like the Runner, take the generations from the placement: the
+			// worker's own ensure names them only there.
 			state.pods.insert(
 				id,
 				json!({
-					"pod_id":placement["pod_id"],"generation":placement["pod_generation"],"ready":true
+					"pod_id": placement["pod_id"], "generation": placement["pod_generation"],
+					"task_layer_id": layer, "task_generation": placement["task_generation"],
+					"claim_uid": claim, "ready": true,
 				}),
 			);
-			reply(json!({"protocol":"aidash-runner/3","pod":"pod-1","claim":"claim-1"}))
+			reply(json!({"protocol":"aidash-runner/3","pod":"pod-1","claim":claim}))
 		});
 		self.route("/v2/layer/quiesce", |state, body| {
 			let pod_id = body["placement"]["pod_id"].as_str().unwrap_or_default();
@@ -393,19 +465,26 @@ impl FakeRunner {
 			if state.live_processes.contains(pod_id) || running_command {
 				return reply(json!({"quiescent": false}));
 			}
-			state.pods.remove(pod_id);
 			reply(json!({"quiescent": true}))
 		});
+		// The response body is the archive (#1731 contract).
 		self.route("/v2/layer/checkpoint", |state, body| {
-			if body["inspect_only"] == true {
-				let missing = state
-					.missing_layer
-					.as_ref()
-					.is_some_and(|id| body["placement"]["layer_id"].as_str() == Some(id.as_str()));
-				let claim = if missing { "missing" } else { "original" };
-				return reply(json!({"claim":claim,"data":null,"marker":null,"verified":false}));
+			let missing = state
+				.missing_layer
+				.as_ref()
+				.is_some_and(|id| body["placement"]["layer_id"].as_str() == Some(id.as_str()));
+			if missing {
+				return error(refusal(409, "layer_gone"));
 			}
-			reply(json!({"local":body["snapshot"] == true}))
+			if let Some(answer) = &state.checkpoint_error {
+				return error(answer.clone());
+			}
+			let archive = tar(&state.layer_entries);
+			MockResponse {
+				status: 200,
+				headers: [("content-type".to_owned(), "application/x-tar".to_owned())].into(),
+				body: String::from_utf8(archive).expect("fake Runner archives hold ASCII files"),
+			}
 		});
 		self.route("/v2/layer/prune", |state, body| {
 			if body["confirm_missing"] == true
@@ -418,40 +497,25 @@ impl FakeRunner {
 			}
 			error(refusal(409, "layer_present"))
 		});
-		self.route("/v2/layer/manifest", |state, _| {
-			let mut offset: u64 = 0;
-			let mut entries = Vec::with_capacity(state.layer_entries.len());
-			for (path, bytes) in &state.layer_entries {
-				let size = bytes.len() as u64;
-				entries.push(json!({
-					"path": path,
-					"kind": "file",
-					"offset": offset,
-					"size": size,
-					"metadata": {}
-				}));
-				offset += size;
+		self.route("/v2/layer/release", |state, body| {
+			if let Some(layer) = body["placement"]["layer_id"].as_str() {
+				state.claims.remove(layer);
 			}
-			reply(json!({"entries": entries, "next": null}))
+			reply(json!({"released":true}))
 		});
-		self.route("/v2/layer/read", |state, body| {
-			let offset = body["offset"].as_u64().unwrap_or(0) as usize;
-			let limit = body["limit"].as_u64().unwrap_or(0) as usize;
-			let mut combined = Vec::new();
-			for bytes in state.layer_entries.values() {
-				combined.extend_from_slice(bytes);
+		// The Pod is gone at once, so the answer says so (#1731 contract).
+		self.route("/v2/pods/stop", |state, body| {
+			if let Some(pod_id) = body["placement"]["pod_id"].as_str() {
+				state.pods.remove(pod_id);
 			}
-			let end = combined.len().min(offset.saturating_add(limit));
-			let slice = &combined[offset.min(end)..end];
-			reply(json!({"data": STANDARD.encode(slice)}))
+			reply(json!({"gone":true}))
 		});
-		self.route("/v2/layer/release", |_, _| reply(json!({"released":true})));
 		self.route("/v2/pods/delete", |state, body| {
 			if let Some(pod_id) = body["placement"]["pod_id"].as_str() {
 				state.pods.remove(pod_id);
 			}
 			state.deleted_pods.push(body["scratch_space_id"].clone());
-			reply(json!({"deleted":true}))
+			reply(json!({"gone":true}))
 		});
 		self.route("/v2/commands/submit", |state, body| {
 			if let Some(answer) = &state.submit_error {
