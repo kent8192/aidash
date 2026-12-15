@@ -491,14 +491,16 @@ async fn five_outbox_failures_leave_layer_unsaved_while_uncounted_retries_keep_s
 	}
 	backdate_retry_and_tick(&rig, layer).await;
 
-	// Counted Runner failures: first 4 keep Saving, 5th moves to Unsaved.
+	// Counted Runner failures: each counted failure marks the checkpoint lost
+	// with a retry deadline, keeping Saving until the 5th failure moves to Unsaved.
 	*mode.lock().unwrap() = CheckpointReply::Fail500;
 	for attempt in 1..=4 {
 		outbox::run(&rig.store).await.unwrap();
 		let rows = rig.rows(layer).await;
 		let cp = rows.checkpoints.last().unwrap();
 		assert_eq!(cp.attempts, attempt);
-		assert_eq!(cp.state, "pending");
+		assert_eq!(cp.state, "lost");
+		assert!(cp.retry_at.is_some());
 		assert_eq!(rows.layer.state, LayerState::Saving.as_str());
 		assert!(!unsaved::discardable(&rows.layer));
 		backdate_retry_and_tick(&rig, layer).await;

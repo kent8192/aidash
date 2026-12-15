@@ -10,7 +10,12 @@ use aidash_domain::scratch::{execution_pod::ExecutionFence, lifecycle::Command};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 
-fn complete_snapshot(observed_at: i64, pods: Vec<Value>, nodes: Vec<Value>) -> Value {
+fn complete_snapshot(
+	observed_at: i64,
+	pods: Vec<Value>,
+	volumes: Vec<Value>,
+	nodes: Vec<Value>,
+) -> Value {
 	json!({
 		"boot": Uuid::new_v4(),
 		"next": 1,
@@ -18,7 +23,7 @@ fn complete_snapshot(observed_at: i64, pods: Vec<Value>, nodes: Vec<Value>) -> V
 		"complete": true,
 		"snapshot": {
 			"pods": pods,
-			"volumes": [],
+			"volumes": volumes,
 			"nodes": nodes
 		},
 		"observations": []
@@ -166,7 +171,13 @@ async fn healthy_pod_renews_and_expired_retires_while_copy_verification_is_block
 			"capacity": null
 		})],
 		vec![
+			json!({"task_layer_id": healthy_layer, "claim_uid": "claim-healthy", "bytes": 21474836480_u64}),
+			json!({"task_layer_id": lapsed_layer, "claim_uid": "claim-lapsed", "bytes": 21474836480_u64}),
+		],
+		vec![
+			json!({"name": "node-1", "uid": "node-1-uid", "boot_id": "boot-0"}),
 			json!({"name": "node-iso-healthy", "uid": "node-iso-healthy-uid", "boot_id": "boot-1"}),
+			json!({"name": "node-iso-lapsed", "uid": "node-iso-lapsed-uid", "boot_id": "boot-1"}),
 		],
 	);
 
@@ -317,7 +328,13 @@ async fn stale_generation_and_lapsed_lease_are_fenced_while_copy_verification_bl
 			"reservation": {"cpu_millis": 250, "memory_bytes": 536870912},
 			"capacity": null
 		})],
-		vec![json!({"name": "node-iso-stale", "uid": "node-iso-stale-uid", "boot_id": "boot-2"})],
+		vec![
+			json!({"task_layer_id": lapsed_layer, "claim_uid": "claim-stale", "bytes": 21474836480_u64}),
+		],
+		vec![
+			json!({"name": "node-1", "uid": "node-1-uid", "boot_id": "boot-0"}),
+			json!({"name": "node-iso-stale", "uid": "node-iso-stale-uid", "boot_id": "boot-2"}),
+		],
 	);
 	tokio::time::timeout(
 		std::time::Duration::from_secs(10),
@@ -399,6 +416,7 @@ async fn hand_over_fences_stale_renewal_and_preserves_generation(
 			"reservation": {"cpu_millis": 250, "memory_bytes": 536870912},
 			"capacity": null
 		})],
+		vec![json!({"task_layer_id": layer, "claim_uid": "claim-ho", "bytes": 21474836480_u64})],
 		vec![json!({"name": "node-iso-ho", "uid": "node-iso-ho-uid", "boot_id": "boot-3"})],
 	);
 	observations::poll(&rig.store).await.unwrap();
@@ -427,7 +445,36 @@ async fn hand_over_fences_stale_renewal_and_preserves_generation(
 		Err(Error::Conflict(msg)) if msg == "stale Task Pod generation"
 	));
 
-	// Resuming the successor issues the new generation and accepts its Poll.
+	// Reusing the row waits while the prior incarnation is still retiring;
+	// once PodGone retires it, resuming the successor places on the new generation.
+	{
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		let waited = try_place(
+			&rig.store,
+			&mut tx,
+			"acme",
+			rig.space,
+			new_task,
+			&rig.settings,
+		)
+		.await
+		.unwrap();
+		assert!(matches!(waited, Err(PlacementWait::Budget)));
+		tx.commit().await.unwrap();
+	}
+	rig.step(
+		layer,
+		observed(
+			&old_placed,
+			ObservationKind::PodGone {
+				uid: "uid-ho-1".into(),
+				reason: PodEndReason::Lost,
+			},
+			now,
+		),
+		now,
+	)
+	.await;
 	let (_, resumed) = rig.place(new_task).await;
 	assert!(resumed.fence.pod_generation > old_pod_gen);
 	*reply.lock().unwrap() = complete_snapshot(
@@ -444,6 +491,7 @@ async fn hand_over_fences_stale_renewal_and_preserves_generation(
 			"reservation": {"cpu_millis": 250, "memory_bytes": 536870912},
 			"capacity": null
 		})],
+		vec![json!({"task_layer_id": layer, "claim_uid": "claim-ho", "bytes": 21474836480_u64})],
 		vec![json!({"name": "node-iso-ho", "uid": "node-iso-ho-uid", "boot_id": "boot-3"})],
 	);
 	observations::poll(&rig.store).await.unwrap();

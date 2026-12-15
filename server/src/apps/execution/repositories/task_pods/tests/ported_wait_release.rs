@@ -233,13 +233,13 @@ async fn pending_checkpoint_waits_without_capacity_pressure_and_resumes_once_sto
 	super::super::wait_release::maintain(&rig.store)
 		.await
 		.unwrap();
-	let reason: Option<String> =
-		sqlx::query_scalar("SELECT reason FROM execution_task_capacity_waits WHERE task_id = $1")
+	let kind: Option<String> =
+		sqlx::query_scalar("SELECT kind FROM execution_task_capacity_waits WHERE task_id = $1")
 			.bind(task)
 			.fetch_optional(rig.store.pool.fixture_driver())
 			.await
 			.unwrap();
-	assert_eq!(reason.as_deref(), Some("checkpoint"));
+	assert_eq!(kind.as_deref(), Some("checkpoint"));
 
 	// Finish Stow and verify placement succeeds cleanly.
 	{
@@ -265,7 +265,7 @@ async fn asynchronous_stow_retries_volume_delete_before_waiter_places_and_folds_
 	let release_behavior = Arc::new(Mutex::new(ReleaseBehavior::FailOnceThenOk));
 	let release_calls = Arc::new(Mutex::new(0_u32));
 	let payload = tar(&[
-		("work/saved.txt", b"holder upper"),
+		("work/shared/saved.txt", b"holder upper"),
 		("tmp/tool.cache", b"scratch cache must not fold"),
 	]);
 	let endpoint = stow_runner(release_behavior, release_calls.clone(), payload).await;
@@ -428,7 +428,7 @@ async fn asynchronous_stow_retries_volume_delete_before_waiter_places_and_folds_
 	.await
 	.unwrap();
 	let expected = Digest::from_bytes(sha2::Sha256::digest(b"holder upper").into());
-	assert_eq!(files.get("saved.txt"), Some(&expected));
+	assert_eq!(files.get("shared/saved.txt"), Some(&expected));
 	assert!(!files.contains_key("tool.cache"));
 	assert!(!files.contains_key("tmp/tool.cache"));
 }
