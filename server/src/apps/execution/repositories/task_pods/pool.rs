@@ -252,55 +252,6 @@ async fn submit_actions(
 	(retired, outcome)
 }
 
-#[cfg(test)]
-mod tests {
-	use super::*;
-	use serde_json::{Value, json};
-	use std::sync::Mutex;
-
-	#[derive(Default)]
-	struct Runner(Mutex<Vec<Value>>);
-
-	#[async_trait::async_trait]
-	impl RunnerTransport for Runner {
-		async fn request(
-			&self,
-			method: &str,
-			path: &str,
-			body: Option<&Value>,
-		) -> aidash_application::Result<Value> {
-			assert_eq!((method, path), ("POST", "/v3/task-pool/reconcile"));
-			let mut calls = self.0.lock().unwrap();
-			calls.push(body.unwrap().clone());
-			match calls.len() {
-				1 => Err(aidash_application::Error::Conflict(
-					"termination_unconfirmed".into(),
-				)),
-				2 => Ok(json!({"accepted":true})),
-				_ => Ok(json!({"retired": true})),
-			}
-		}
-	}
-
-	#[tokio::test]
-	async fn a_refused_retirement_preserves_the_error_and_allows_later_actions() {
-		let runner = Runner::default();
-		let work = vec![
-			(Uuid::new_v4(), 2, "retire"),
-			(Uuid::new_v4(), 3, "retire"),
-			(Uuid::new_v4(), 1, "warm"),
-			(Uuid::new_v4(), 7, "retire"),
-		];
-		let expected = (work[3].0, work[3].1);
-		let (retired, outcome) = submit_actions(&runner, Uuid::new_v4(), &json!({}), work).await;
-		assert_eq!(runner.0.lock().unwrap().len(), 4);
-		assert_eq!(retired, vec![expected]);
-		assert!(
-			matches!(outcome, Err(aidash_application::Error::Conflict(reason)) if reason == "termination_unconfirmed")
-		);
-	}
-}
-
 /// Drain unassigned Pods before choosing a Task for offload. The pool
 /// controller retires them and returns their charges only after confirmation.
 pub(super) async fn drain_unused(store: &Store, tenant: &str, space: Uuid) -> Result<bool> {
@@ -365,4 +316,53 @@ async fn has_waiter(tx: &mut dyn TransactionExecutor, space: Uuid) -> Result<boo
 	.fetch_optional(tx)
 	.await?
 	.is_some())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use serde_json::{Value, json};
+	use std::sync::Mutex;
+
+	#[derive(Default)]
+	struct Runner(Mutex<Vec<Value>>);
+
+	#[async_trait::async_trait]
+	impl RunnerTransport for Runner {
+		async fn request(
+			&self,
+			method: &str,
+			path: &str,
+			body: Option<&Value>,
+		) -> aidash_application::Result<Value> {
+			assert_eq!((method, path), ("POST", "/v3/task-pool/reconcile"));
+			let mut calls = self.0.lock().unwrap();
+			calls.push(body.unwrap().clone());
+			match calls.len() {
+				1 => Err(aidash_application::Error::Conflict(
+					"termination_unconfirmed".into(),
+				)),
+				2 => Ok(json!({"accepted":true})),
+				_ => Ok(json!({"retired": true})),
+			}
+		}
+	}
+
+	#[tokio::test]
+	async fn a_refused_retirement_preserves_the_error_and_allows_later_actions() {
+		let runner = Runner::default();
+		let work = vec![
+			(Uuid::new_v4(), 2, "retire"),
+			(Uuid::new_v4(), 3, "retire"),
+			(Uuid::new_v4(), 1, "warm"),
+			(Uuid::new_v4(), 7, "retire"),
+		];
+		let expected = (work[3].0, work[3].1);
+		let (retired, outcome) = submit_actions(&runner, Uuid::new_v4(), &json!({}), work).await;
+		assert_eq!(runner.0.lock().unwrap().len(), 4);
+		assert_eq!(retired, vec![expected]);
+		assert!(
+			matches!(outcome, Err(aidash_application::Error::Conflict(reason)) if reason == "termination_unconfirmed")
+		);
+	}
 }

@@ -545,11 +545,11 @@ pub async fn control<R: PeerAdmissionRepository>(
 			.await?
 			.ok_or(Error::Forbidden)?;
 		if matches!(action, RemoteExecutionControl::Recompact { .. })
-			&& !scope
+			&& scope
 				.bundle()
 				.subjects
 				.get(&scope.identity().subject)
-				.is_some_and(|s| s.kind == SubjectKind::User)
+				.is_none_or(|s| s.kind != SubjectKind::User)
 		{
 			return finish(scope, Err(Error::Forbidden)).await;
 		}

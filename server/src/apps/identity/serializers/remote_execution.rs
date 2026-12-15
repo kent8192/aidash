@@ -29,7 +29,7 @@ pub enum RemoteExecutionStatus {
 	Requester {
 		human_requests: Vec<aidash_domain::HumanRequest>,
 		grant: Box<Prepared>,
-		execution: Option<RemoteExecutionActivation>,
+		execution: Option<Box<RemoteExecutionActivation>>,
 		unavailable: bool,
 		semantic: crate::semantic::remote::status::Status,
 	},
@@ -152,7 +152,7 @@ impl From<aidash_domain::federation::execution::home::Status> for RemoteExecutio
 			Self::Requester {
 				human_requests: row.human_requests,
 				grant: Box::new(row.grant),
-				execution: row.execution.map(Into::into),
+				execution: row.execution.map(|execution| Box::new(execution.into())),
 				unavailable: row.unavailable,
 				semantic: row.semantic,
 			}
