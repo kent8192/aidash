@@ -452,3 +452,39 @@ fn a_provider_owned_load_or_unload_rewrites_the_head() {
 		"head rebuild already sends it"
 	);
 }
+
+#[test]
+fn third_call_and_reload_preserve_the_head_until_the_budget_crossing() {
+	let catalog = [
+		eager("base", 400),
+		capability("one", CapabilityKind::Tool, 400),
+		capability("two", CapabilityKind::Tool, 400),
+		capability("big", CapabilityKind::Tool, 700),
+	];
+	let budgets = budgets(4096, 1200, 1000);
+	let mut state = started(&catalog, &budgets);
+	let head = state.head.clone();
+	for (ordinal, update) in [
+		loaded(&catalog[1], 1),
+		unloaded("one"),
+		loaded(&catalog[1], 3),
+		unloaded("one"),
+		loaded(&catalog[2], 5),
+		unloaded("two"),
+	]
+	.into_iter()
+	.enumerate()
+	{
+		state.stage(update);
+		let delta = state.advance(&budgets, &catalog).unwrap();
+		assert!(!delta.rebased);
+		assert_eq!(state.head, head);
+		assert!(delta.entry.is_some());
+		if ordinal % 2 == 1 {
+			assert_eq!(select(&budgets, &catalog, &state).unwrap().tools.len(), 1);
+		}
+	}
+	state.stage(loaded(&catalog[3], 7));
+	assert!(state.advance(&budgets, &catalog).unwrap().rebased);
+	assert_eq!(state.head_generation, 1);
+}

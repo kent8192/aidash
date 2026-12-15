@@ -523,6 +523,9 @@ pub fn native_context(context: &Context, pinned: &Value) -> NativeContext {
 	if !evidence.is_empty() {
 		history.push(evidence_message(&evidence, Vec::new()));
 	}
+	if context.cache_features().rendering {
+		step_deltas(&mut history);
+	}
 	let attachments = run_attachments(context, &pinned, projected.run);
 	if let Some(fields) = pinned.as_object_mut() {
 		for key in STEP_STATE_KEYS.into_iter().chain([HARNESS_REQUIREMENTS]) {
@@ -586,11 +589,14 @@ pub fn summary_continuation(
 		.iter()
 		.position(|entry| entry.seq > through_seq)
 		.unwrap_or(context.history.len());
-	let (history, _) = render_history(
+	let (mut history, _) = render_history(
 		&context.history[..end],
 		context.reasoning_withheld_from_seq,
 		context.exposure.visible_generation(),
 	);
+	if context.cache_features().rendering {
+		step_deltas(&mut history);
+	}
 	NativeContext {
 		revision: context.native_revision,
 		run_message_summary: trailing_summary(context, None),
@@ -600,6 +606,44 @@ pub fn summary_continuation(
 		volatile: serde_json::to_string(&json!({"summary_request": fold}))
 			.expect("serializable fold request"),
 		harness: Some(Envelope::harness(json!({"instruction": instruction})).text()),
+	}
+}
+
+/// The journal keeps complete states. A delta is safe only when its base is
+/// still in the same visible projection. Preserve all requirements verbatim
+/// and emit a full state when a delta would be larger.
+fn step_deltas(history: &mut [NativeMessage]) {
+	let mut last = None::<serde_json::Map<String, Value>>;
+	for message in history {
+		let NativeMessage::StepState { state, .. } = message else {
+			continue;
+		};
+		let Some(now) = state.content.as_object() else {
+			last = None;
+			continue;
+		};
+		if crate::context::offload::is_grouped_marker(&state.content) {
+			last = None;
+			continue;
+		}
+		let previous = last.replace(now.clone());
+		let Some(previous) = previous else {
+			continue;
+		};
+		let changed = now
+			.iter()
+			.filter(|(key, value)| previous.get(*key) != Some(*value))
+			.map(|(key, value)| (key.clone(), value.clone()))
+			.collect::<serde_json::Map<_, _>>();
+		let removed = previous
+			.keys()
+			.filter(|key| !now.contains_key(*key))
+			.collect::<Vec<_>>();
+		let delta = json!({"changed": changed, "removed": removed});
+		if delta.to_string().len() + 16 < state.content.to_string().len() {
+			state.provenance = json!({"scope":"step_delta"});
+			state.content = delta;
+		}
 	}
 }
 
