@@ -151,7 +151,13 @@ fn probe_context(
 ) -> ProbeContextFuture {
 	async move {
 		let application = application.await;
-		ProcessLifecycle::register(&application.application.context, shutdown.clone());
+		let directory = common::process_authority::certificate_directory(&application.runtime.url)
+			.expect("the probe uses its server Workload certificate");
+		ProcessLifecycle::register_with_workload(
+			&application.application.context,
+			shutdown.clone(),
+			directory,
+		);
 		(application, shutdown)
 	}
 	.boxed()
