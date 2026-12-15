@@ -2415,6 +2415,13 @@ async fn post_memory_source(b: &Batching, token: &str, thread: Uuid, content: &s
 	serde_json::from_value(source["id"].clone()).unwrap()
 }
 
+/// Leave the Root Task active for subsequent recall Tasks in the same Thread.
+async fn learn_under_root(b: &Batching, root: Uuid) -> Run {
+	let task = b.f.store.task(&TEST_FIXTURE, root).await.unwrap();
+	let child = task_in_thread(b, task.thread_id, &task.title, &task.description).await;
+	b.delegate(child).await
+}
+
 /// Create a task in a fresh Thread and return its id.
 async fn task_in_new_thread(b: &Batching, title: &str, description: &str) -> Uuid {
 	let (status, opened) = common::post(
@@ -2550,7 +2557,7 @@ async fn a_recalled_builtin_unit_leaving_the_bank_does_not_stop_the_run(
 					let b = Batching::new(runtime, scripted_model, 1).await;
 					let pool = b.f.store.pool.fixture_driver().clone();
 					let gone = "The staging deploy key rotates every quarter.";
-					let source = b.delegate(b.task).await;
+					let source = learn_under_root(&b, b.task).await;
 					let retained = [
 						"The staging deploy key is held in the vault.",
 						"本番デプロイは金曜に禁止。",
@@ -2687,7 +2694,7 @@ async fn tenant_agent_scope_recalls_the_same_agents_facts_from_another_thread(
 						"The printer uses the toner in the cabinet under the desk by the window. The manual is in the drawer. {}",
 						"Toner inventory updated. ".repeat(28)
 					);
-					let source = b.delegate(b.task).await;
+					let source = learn_under_root(&b, b.task).await;
 					let units = learn(
 						&b,
 						&source,
@@ -2706,9 +2713,7 @@ async fn tenant_agent_scope_recalls_the_same_agents_facts_from_another_thread(
 					.await
 					.unwrap();
 					// Seed a weak local match and confirm it fits by itself.
-					let local = b
-						.delegate(task_in_new_thread(&b, title, description).await)
-						.await;
+					let local = learn_under_root(&b, task_in_new_thread(&b, title, description).await).await;
 					let local_units = learn(&b, &local, &[&printer], "staging deploy key").await;
 					let local_only = b
 						.delegate(task_in_thread(&b, local.thread_id, title, description).await)
