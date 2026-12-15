@@ -1802,11 +1802,16 @@ async fn completed_run_queues_learning_for_a_tool_result_that_never_offloaded(
 			.await,
 		)
 		.await;
-	b.script(&[(
-		"recall-kestrel",
-		"memory_recall",
-		json!({"text":"Kestrel","time":null,"kinds":[],"max_tokens":8192}),
-	)]);
+	// The channel post may have started a successor Run. Only the
+	// designated reader should consume this scripted recall.
+	b.responses.lock().unwrap().push_back(json!({
+		"role":"assistant","content":null,
+		"when_request_contains":["Retrieve the calibration threshold in millivolts"],
+		"tool_calls":[{"id":"recall-kestrel","type":"function","function":{
+			"name":"memory_recall",
+			"arguments":json!({"text":"Kestrel","time":null,"kinds":[],"max_tokens":8192}).to_string()
+		}}]
+	}));
 	complete(&b.f, reader.id).await;
 	let reader = b.f.store.run(&TEST_FIXTURE, reader.id).await.unwrap();
 	assert_ne!(reader.thread_id, task.thread_id);
