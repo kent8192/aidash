@@ -100,6 +100,13 @@ pub struct Snapshot {
 	pub skills: Mac,
 	pub initial: Seal,
 	pub history: Seal,
+	/// End of the text history before its first replayed image or audio item.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub before_media: Option<Seal>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub unavailable_media: Option<Mac>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub unsupported_media: Option<Mac>,
 	pub tail_bytes: u64,
 	pub tail_digest: Mac,
 	pub summary_bytes: u64,
@@ -396,7 +403,10 @@ mod tests {
 				capability_index: digest,
 				skills: digest,
 				initial: seal.clone(),
-				history: seal,
+				history: seal.clone(),
+				before_media: Some(seal),
+				unavailable_media: Some(digest),
+				unsupported_media: Some(digest),
 				tail_bytes: u64::MAX,
 				tail_digest: digest,
 				summary_bytes: u64::MAX,

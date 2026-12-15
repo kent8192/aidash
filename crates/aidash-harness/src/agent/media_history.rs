@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use aidash_application::{
 	Error, Result,
 	execution::media,
+	ports::cache::MediaOmissions,
 	ports::execution::{ExecutionAuthority, MediaRequest},
 };
 use aidash_domain::{
@@ -144,7 +145,7 @@ fn place(
 
 pub(super) struct Replay {
 	pub state: MediaReplay,
-	pub access_removed: bool,
+	pub omissions: MediaOmissions,
 }
 
 pub(super) async fn replay(
@@ -155,7 +156,7 @@ pub(super) async fn replay(
 	headroom: usize,
 	request: &mut ModelRequest,
 ) -> Result<Replay> {
-	let mut access_removed = false;
+	let mut omissions = MediaOmissions::default();
 	let mut replay = context.media_replay.clone();
 	let mut residents = context
 		.history
@@ -191,6 +192,7 @@ pub(super) async fn replay(
 				.iter()
 				.any(|kind| kind == reference.modality());
 		let parts = if unsupported {
+			omissions.unsupported.push(anchor.key);
 			vec![reference.omission(MediaOmission::Unsupported)]
 		} else {
 			let admitted = request
@@ -224,6 +226,7 @@ pub(super) async fn replay(
 						}
 						parts
 					} else {
+						omissions.unsupported.push(anchor.key);
 						vec![reference.omission(MediaOmission::Unsupported)]
 					}
 				}
@@ -235,13 +238,17 @@ pub(super) async fn replay(
 					break;
 				}
 				Err(Error::Invalid(reason)) if reason.starts_with("this model cannot read") => {
+					omissions.unsupported.push(anchor.key);
 					vec![reference.omission(MediaOmission::Unsupported)]
 				}
-				Err(Error::Forbidden | Error::Unauthorized | Error::AuthorityRefused(_)) => {
-					access_removed = true;
-					vec![reference.omission(MediaOmission::Unavailable)]
-				}
-				Ok(_) | Err(Error::NotFound(_)) => {
+				Ok(_)
+				| Err(
+					Error::NotFound(_)
+					| Error::Forbidden
+					| Error::Unauthorized
+					| Error::AuthorityRefused(_),
+				) => {
+					omissions.unavailable.push(anchor.key);
 					vec![reference.omission(MediaOmission::Unavailable)]
 				}
 				Err(error) => return Err(error),
@@ -274,7 +281,7 @@ pub(super) async fn replay(
 	}
 	Ok(Replay {
 		state: replay,
-		access_removed,
+		omissions,
 	})
 }
 

@@ -1,6 +1,7 @@
 //! Optional per-dispatch witness hand-off. No sink can request another inference.
 use super::InferenceProgressSink;
 use aidash_domain::{
+	media::MediaKey,
 	projection::CacheScope,
 	provider::{
 		cache::{Diagnostic, Previous},
@@ -8,6 +9,14 @@ use aidash_domain::{
 	},
 };
 use std::sync::{Mutex, PoisonError};
+
+/// Anchors omitted by this request's replay checks. Only their keyed
+/// digests survive the request, so a continuing denial is not a new rewrite.
+#[derive(Default)]
+pub struct MediaOmissions {
+	pub unavailable: Vec<MediaKey>,
+	pub unsupported: Vec<MediaKey>,
+}
 
 /// Transient labels for portions of the Request Head. Neither this structure
 /// nor any of its inputs is serialized or submitted to the diagnostic store.
@@ -18,7 +27,7 @@ pub struct CacheProbe {
 	pub generation: u64,
 	pub fallback: bool,
 	pub media_epoch: u64,
-	pub access_removed: bool,
+	pub omissions: MediaOmissions,
 	pub rebuild: bool,
 	pub strict: bool,
 	/// Bytes of the immutable instruction contract, excluding the transport's salt.
@@ -37,7 +46,7 @@ impl CacheProbe {
 			generation: 0,
 			fallback: false,
 			media_epoch: 0,
-			access_removed: false,
+			omissions: MediaOmissions::default(),
 			rebuild: false,
 			strict: false,
 			fixed_instruction_bytes: 0,

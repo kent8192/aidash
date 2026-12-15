@@ -2849,7 +2849,7 @@ impl<'a> Executor<'a> {
 					probe.compactions = context.prefix_rewrites();
 					probe.media_epoch = media_replay.state.left_out_through.map_or(0, |key|
 						key.seq.saturating_mul(1 << 16).saturating_add(key.index as u64));
-					probe.access_removed = media_replay.access_removed;
+					probe.omissions = media_replay.omissions;
 					probe.rebuild = compatibility_rebuild;
 					probe.strict = cache_features.rendering;
 				}

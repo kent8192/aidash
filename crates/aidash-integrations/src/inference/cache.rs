@@ -73,6 +73,8 @@ struct Wire<'a> {
 	tools: Stream,
 	initial: Stream,
 	history: Stream,
+	before_media: Option<Seal>,
+	previous_media_prefix: Option<Seal>,
 	prefix: Option<Seal>,
 	summary_bytes: u64,
 	tail: Stream,
@@ -93,16 +95,31 @@ impl<'a> Wire<'a> {
 			tools: Stream::new(key, b"tools"),
 			initial: Stream::new(key, b"initial"),
 			history: Stream::new(key, b"history"),
+			before_media: None,
+			previous_media_prefix: None,
 			prefix: None,
 			summary_bytes: 0,
 			tail: Stream::new(key, b"tail"),
 		}
 	}
 
-	fn history(&mut self, bytes: &[u8]) {
+	fn history(&mut self, mut bytes: &[u8]) {
 		if self.prefix.is_none()
 			&& let Previous::Known(b) = &self.probe.previous
 		{
+			// Capture both possible boundaries in the same streaming pass.
+			// Neither the serialized prefix nor the media is read a second time.
+			if self.previous_media_prefix.is_none()
+				&& let Some(stop) = &b.snapshot.before_media
+				&& stop.bytes <= b.snapshot.history.bytes
+				&& let Some(offset) = stop.bytes.checked_sub(self.history.bytes)
+				&& offset <= bytes.len() as u64
+			{
+				let (first, rest) = bytes.split_at(offset as usize);
+				self.history.feed(first);
+				self.previous_media_prefix = Some(self.history.seal());
+				bytes = rest;
+			}
 			let remain = b.snapshot.history.bytes.saturating_sub(self.history.bytes);
 			if remain <= bytes.len() as u64 {
 				let (first, rest) = bytes.split_at(remain as usize);
@@ -123,6 +140,18 @@ impl<'a> Wire<'a> {
 		for skill in &self.probe.skills {
 			skills.field("body", skill.as_bytes());
 		}
+		let omissions = &self.probe.omissions;
+		let digest = |label: &[u8], entries: &[aidash_domain::media::MediaKey]| {
+			if entries.is_empty() {
+				return None;
+			}
+			let mut stream = Stream::new(key, label);
+			for item in entries {
+				stream.feed(&item.seq.to_be_bytes());
+				stream.feed(&(item.index as u64).to_be_bytes());
+			}
+			Some(stream.seal().digest)
+		};
 		let snapshot = Snapshot {
 			key_version: self.probe.scope.key_version,
 			memory_role: None,
@@ -136,6 +165,9 @@ impl<'a> Wire<'a> {
 			skills: skills.seal().digest,
 			initial: self.initial.seal(),
 			history: self.history.seal(),
+			before_media: self.before_media,
+			unavailable_media: digest(b"unavailable-media", &omissions.unavailable),
+			unsupported_media: digest(b"unsupported-media", &omissions.unsupported),
 			tail_bytes: self.tail.bytes,
 			tail_digest: self.tail.seal().digest,
 			summary_bytes: self.summary_bytes,
@@ -154,7 +186,13 @@ impl<'a> Wire<'a> {
 				..Default::default()
 			},
 			Previous::Gap => Evidence::default(),
-			Previous::Known(b) => compare(b, &snapshot, self.prefix.as_ref(), self.probe),
+			Previous::Known(b) => compare(
+				b,
+				&snapshot,
+				self.prefix.as_ref(),
+				self.previous_media_prefix.as_ref(),
+				self.probe,
+			),
 		};
 		Diagnostic { snapshot, evidence }
 	}
@@ -164,6 +202,7 @@ fn compare(
 	previous: &Baseline,
 	current: &Snapshot,
 	prefix: Option<&Seal>,
+	media_prefix: Option<&Seal>,
 	policy: &CacheProbe,
 ) -> Evidence {
 	let old = &previous.snapshot;
@@ -185,11 +224,10 @@ fn compare(
 	let protocol_changed = old.input_format.is_some() && old.input_format != current.input_format;
 	let route_changed = protocol_changed || old.route != current.route;
 	let routing_lost = !route_changed && old.session != current.session;
+	let rebuild = policy.rebuild || !old.fallback && current.fallback;
 	let rewrite = if protocol_changed {
 		Some(Cause::RouteChange)
-	} else if policy.access_removed {
-		Some(Cause::Authorization)
-	} else if policy.rebuild || !old.fallback && current.fallback {
+	} else if rebuild {
 		Some(Cause::CompatibilityFallback)
 	} else if current.generation > old.generation {
 		Some(Cause::HeadRebase)
@@ -197,15 +235,30 @@ fn compare(
 		Some(Cause::Compaction)
 	} else if current.media_epoch > old.media_epoch {
 		Some(Cause::ImageCompaction)
+	} else if old.unavailable_media != current.unavailable_media {
+		Some(Cause::Authorization)
+	} else if old.unsupported_media != current.unsupported_media {
+		Some(Cause::CompatibilityFallback)
 	} else {
 		None
 	};
 	let head = old.instructions.bytes + old.tools.bytes;
 	let stable = head + old.initial.bytes;
+	// On restoration, an earlier omission could precede the first visible
+	// image. There is no authenticated offset for it in the old payload.
+	let media_rewrite = matches!(rewrite, Some(Cause::Authorization | Cause::ImageCompaction))
+		|| rewrite == Some(Cause::CompatibilityFallback) && !rebuild;
+	let keep =
+		if media_rewrite && old.unavailable_media.is_none() && old.unsupported_media.is_none() {
+			old.before_media.as_ref()
+		} else {
+			None
+		};
 	let required = match rewrite {
-		Some(Cause::CompatibilityFallback | Cause::HeadRebase) => old.prologue.bytes,
 		Some(Cause::RouteChange) => 0,
-		Some(_) => stable,
+		Some(Cause::HeadRebase) => old.prologue.bytes,
+		Some(Cause::CompatibilityFallback) if rebuild => old.prologue.bytes,
+		Some(_) => stable + keep.map_or(0, |prefix| prefix.bytes),
 		None => stable + old.history.bytes,
 	};
 	e.required_bytes = Some(required);
@@ -230,10 +283,13 @@ fn compare(
 	let history_changed = old.initial != current.initial || prefix != Some(&old.history);
 	e.violation = required > 0
 		&& match rewrite {
-			Some(Cause::CompatibilityFallback | Cause::HeadRebase) => {
-				old.prologue != current.prologue
+			Some(Cause::HeadRebase) => old.prologue != current.prologue,
+			Some(Cause::CompatibilityFallback) if rebuild => old.prologue != current.prologue,
+			Some(_) => {
+				head_changed
+					|| old.initial != current.initial
+					|| keep.is_some() && media_prefix != keep
 			}
-			Some(_) => head_changed || old.initial != current.initial,
 			None => head_changed || history_changed,
 		};
 	e.cause = if routing_lost {
@@ -440,6 +496,23 @@ fn encode_body(body: &Value, request: &ModelRequest, wire: &mut Wire<'_>) -> Res
 							wire.initial.feed(part);
 						}
 					} else {
+						if wire.before_media.is_none()
+							&& item
+								.get("content")
+								.and_then(Value::as_array)
+								.is_some_and(|parts| {
+									parts.iter().any(|p| {
+										matches!(
+											p.get("type").and_then(Value::as_str),
+											Some(
+												"image_url"
+													| "input_image" | "input_audio" | "audio"
+											)
+										)
+									})
+								}) {
+							wire.before_media = Some(wire.history.seal());
+						}
 						for part in parts {
 							wire.history(part);
 						}
@@ -1014,5 +1087,82 @@ mod tests {
 		next.strict = true;
 		body["messages"][0]["content"] = json!("rewritten");
 		observe(&next, &request, &body);
+	}
+	#[rstest]
+	#[case(InputFormat::Chat, "messages", "system", "image_url")]
+	#[case(InputFormat::Responses, "input", "developer", "input_image")]
+	fn media_changes_protect_prior_text_and_do_not_exempt_the_next_request(
+		#[case] format: InputFormat,
+		#[case] array: &str,
+		#[case] role: &str,
+		#[case] image: &str,
+	) {
+		use aidash_domain::media::MediaKey;
+		let request = ModelRequest {
+			input_format: format,
+			context: ModelContext::native_data(&json!({})),
+			..Default::default()
+		};
+		let mut body = json!({"model":"fixture","tools":[{"name":"read"}],
+		array: [
+			{"role":role,"content":"secret-instructions"},
+			{"role":"user","content":"private-history"},
+			{"role":"assistant","content":"page note"},
+			{"role":"user","content":[{"type":image,"image_url":"data:image/png;base64,AA=="}]},
+			{"role":"assistant","content":"later note"}
+		]});
+		let original = observe(&probe("tenant-a", 1, None), &request, &body);
+		let old = &original.snapshot;
+		let stable = old.instructions.bytes + old.tools.bytes + old.initial.bytes;
+		let before = body[array].as_array().unwrap()[1..3]
+			.iter()
+			.map(|v| v.to_string().len() as u64)
+			.sum::<u64>();
+		let unavailable = MediaKey { seq: 3, index: 0 };
+		let mut drop = probe("tenant-a", 1, Some(old.clone()));
+		drop.omissions.unavailable.push(unavailable);
+		let dropped_image = body[array][3]["content"].take();
+		body[array][3]["content"] = json!("omitted");
+		let missing = observe(&drop, &request, &body);
+		assert_eq!(missing.evidence.cause, Cause::Authorization);
+		assert_eq!(missing.evidence.required_bytes, Some(stable + before));
+		assert_eq!(missing.evidence.preserved_bytes, Some(stable + before));
+		assert!(!missing.evidence.violation);
+		let mut route = probe("tenant-a", 1, Some(old.clone()));
+		route.omissions.unsupported.push(unavailable);
+		let fallback = observe(&route, &request, &body);
+		assert_eq!(fallback.evidence.cause, Cause::CompatibilityFallback);
+		assert_eq!(fallback.evidence.required_bytes, Some(stable + before));
+		let mut budget = probe("tenant-a", 1, Some(old.clone()));
+		budget.media_epoch = 1;
+		let overflow = observe(&budget, &request, &body);
+		assert_eq!(overflow.evidence.cause, Cause::ImageCompaction);
+		assert_eq!(overflow.evidence.preserved_bytes, Some(stable + before));
+		body[array][2]["content"] = json!("changed before the image");
+		for policy in [&drop, &route, &budget] {
+			let mismatch = observe(policy, &request, &body);
+			assert!(mismatch.evidence.violation);
+			assert_eq!(mismatch.evidence.cause, Cause::UnexpectedHistory);
+		}
+		body[array][2]["content"] = json!("page note");
+		let mut unchanged = probe("tenant-a", 1, Some(missing.snapshot.clone()));
+		unchanged.omissions.unavailable.push(unavailable);
+		let retry = observe(&unchanged, &request, &body);
+		assert!(retry.evidence.identical_input);
+		assert_eq!(
+			retry.evidence.required_bytes,
+			Some(stable + missing.snapshot.history.bytes)
+		);
+		body[array][4]["content"] = json!("changed after the omission");
+		assert!(observe(&unchanged, &request, &body).evidence.violation);
+		body[array][4]["content"] = json!("later note");
+		body[array][3]["content"] = dropped_image;
+		let restored = observe(
+			&probe("tenant-a", 1, Some(missing.snapshot)),
+			&request,
+			&body,
+		);
+		assert_eq!(restored.evidence.cause, Cause::Authorization);
+		assert!(!restored.evidence.violation);
 	}
 }
