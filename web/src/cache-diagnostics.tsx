@@ -59,10 +59,10 @@ function Results({ report }: { report: CacheReport }) {
             {[
               "cacheMeasure",
               "cacheRate",
+              "cacheDecision",
               "cacheBound",
               "cacheCounts",
               "cacheGaps",
-              "cacheDecision",
             ].map((key) => (
               <TableHead key={key}>{t(key)}</TableHead>
             ))}
@@ -75,6 +75,13 @@ function Results({ report }: { report: CacheReport }) {
               <TableRow key={key}>
                 <TableCell>{t("cache_" + key)}</TableCell>
                 <TableCell>{show(row.rate)}</TableCell>
+                <TableCell
+                  className={
+                    row.verdict === "miss" ? "text-destructive" : undefined
+                  }
+                >
+                  {t("cache_" + row.verdict)}
+                </TableCell>
                 <TableCell>
                   {row.lowerBound === row.upperBound
                     ? show(row.lowerBound)
@@ -85,13 +92,6 @@ function Results({ report }: { report: CacheReport }) {
                   {t(key === "preservation" ? "cacheBytes" : "cacheTokens")}
                 </TableCell>
                 <TableCell>{number.format(row.unknown)}</TableCell>
-                <TableCell
-                  className={
-                    row.verdict === "miss" ? "text-destructive" : undefined
-                  }
-                >
-                  {t("cache_" + row.verdict)}
-                </TableCell>
               </TableRow>
             );
           })}

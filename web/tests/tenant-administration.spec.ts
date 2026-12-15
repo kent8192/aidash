@@ -1564,6 +1564,22 @@ test("cache diagnostics preserve unknown usage and send only submitted filters",
   await expect(hit).toContainText("94.06%");
   await expect(hit).toContainText("95.05%");
   await expect(hit).toContainText("95,000 / 100,000");
+  // The decision must be readable without scrolling past the token counts.
+  const viewport = page.viewportSize();
+  await page.setViewportSize({ width: 390, height: 844 });
+  const decision = hit.getByRole("cell", {
+    name: "Insufficient evidence",
+    exact: true,
+  });
+  await expect
+    .poll(() =>
+      decision.evaluate((cell) => {
+        const bounds = cell.getBoundingClientRect();
+        return bounds.left >= 0 && bounds.right <= window.innerWidth;
+      }),
+    )
+    .toBe(true);
+  if (viewport) await page.setViewportSize(viewport);
   await expect(
     panel.getByRole("row").filter({ hasText: "Prefix reuse" }).first(),
   ).toContainText("0%");
