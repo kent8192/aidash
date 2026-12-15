@@ -360,9 +360,13 @@ async fn e2e_knowledge_evaluation_queries_read_run_counters_inside_tenant_scope(
 #[case::nats_scheme(
 	"nats_url",
 	r#""https://127.0.0.1:9""#,
-	"deployment.nats_url must identify a NATS server"
+	"deployment.nats_url: NATS requires a verified TLS address without credentials"
 )]
-#[case::nats_unparsable("nats_url", r#""not a url""#, "deployment.nats_url must be a NATS URL")]
+#[case::nats_unparsable(
+	"nats_url",
+	r#""not a url""#,
+	"deployment.nats_url: NATS requires a verified TLS address without credentials"
+)]
 #[case::key_both(
 	"key",
 	r#"{ file = "key.pem", kms = "projects/p/locations/l/keyRings/r/cryptoKeys/k/cryptoKeyVersions/1" }"#,
