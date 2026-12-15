@@ -120,6 +120,9 @@ async fn start_stub_runner(state: Arc<Mutex<StubState>>) -> String {
 							}
 							json!({"quiescent": !blocked})
 						}
+						"layer/checkpoint" if body["inspect_only"] == true => {
+							json!({"claim":"original","data":null,"marker":null,"verified":false})
+						}
 						"layer/checkpoint" => {
 							s.archive_ids.push(body["stint_id"].clone());
 							json!({"local": true})
