@@ -1451,15 +1451,20 @@ pub fn mark_last_text(messages: &mut [Value]) {
 /// One media part as a Native request sends it. Text parts label attachments
 /// with their filename or Working Area path, which anyone who names a file
 /// controls: data, enveloped. Request budgeting reserves this same framing.
+/// Quote a media label or omission consistently across provider formats.
+pub fn media_text(text: &str) -> String {
+	Envelope::data(
+		Source::Step,
+		json!({"scope": "media"}),
+		None,
+		Value::String(text.to_owned()),
+	)
+	.text()
+}
+
 pub(crate) fn media_part(part: Value) -> Value {
 	match part["text"].as_str() {
-		Some(text) if part["type"] == "text" => json!({"type": "text", "text": Envelope::data(
-			Source::Step,
-			json!({"scope": "media"}),
-			None,
-			Value::String(text.to_owned()),
-		)
-		.text()}),
+		Some(text) if part["type"] == "text" => json!({"type": "text", "text": media_text(text)}),
 		_ => part,
 	}
 }

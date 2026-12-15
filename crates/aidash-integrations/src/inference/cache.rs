@@ -13,6 +13,7 @@ use serde_json::Value;
 use sha2::Sha256;
 
 type Key = Hmac<Sha256>;
+mod media;
 
 struct Stream {
 	mac: Key,
@@ -86,15 +87,20 @@ struct Wire<'a> {
 	journal_prefix: Option<Seal>,
 	initial: Stream,
 	history: Stream,
-	before_media: Option<Seal>,
-	previous_media_prefix: Option<Seal>,
+	media: media::Media,
 	prefix: Option<Seal>,
 	summary_bytes: u64,
 	tail: Stream,
 }
 
 impl<'a> Wire<'a> {
-	fn new(probe: &'a CacheProbe, key: &Key, provider: &str, session: Option<&str>) -> Self {
+	fn new(
+		probe: &'a CacheProbe,
+		key: &Key,
+		provider: &str,
+		session: Option<&str>,
+		request: &ModelRequest,
+	) -> Self {
 		let mut route = Stream::new(key, b"route");
 		route.field("provider", provider.as_bytes());
 		let mut session_key = Stream::new(key, b"session");
@@ -109,8 +115,7 @@ impl<'a> Wire<'a> {
 			journal_prefix: None,
 			initial: Stream::new(key, b"initial"),
 			history: Stream::new(key, b"history"),
-			before_media: None,
-			previous_media_prefix: None,
+			media: media::Media::plan(key, probe, request),
 			prefix: None,
 			summary_bytes: 0,
 			tail: Stream::new(key, b"tail"),
@@ -123,15 +128,15 @@ impl<'a> Wire<'a> {
 		{
 			// Capture both possible boundaries in the same streaming pass.
 			// Neither the serialized prefix nor the media is read a second time.
-			if self.previous_media_prefix.is_none()
-				&& let Some(stop) = &b.snapshot.before_media
+			if self.media.matched.is_none()
+				&& let Some(stop) = &self.media.cut
 				&& stop.bytes <= b.snapshot.history.bytes
 				&& let Some(offset) = stop.bytes.checked_sub(self.history.bytes)
 				&& offset <= bytes.len() as u64
 			{
 				let (first, rest) = bytes.split_at(offset as usize);
 				self.history.feed(first);
-				self.previous_media_prefix = Some(self.history.seal());
+				self.media.matched = Some(self.history.seal());
 				bytes = rest;
 			}
 			let remain = b.snapshot.history.bytes.saturating_sub(self.history.bytes);
@@ -183,7 +188,8 @@ impl<'a> Wire<'a> {
 			skills: skills.seal().digest,
 			initial: self.initial.seal(),
 			history: self.history.seal(),
-			before_media: self.before_media,
+			before_media: None,
+			media: self.media.finish(),
 			unavailable_media: digest(b"unavailable-media", &omissions.unavailable),
 			unsupported_media: digest(b"unsupported-media", &omissions.unsupported),
 			tail_bytes: self.tail.bytes,
@@ -208,7 +214,7 @@ impl<'a> Wire<'a> {
 				b,
 				&snapshot,
 				self.prefix.as_ref(),
-				self.previous_media_prefix.as_ref(),
+				&self.media,
 				self.journal_prefix.as_ref(),
 				self.probe,
 			),
@@ -221,7 +227,7 @@ fn compare(
 	previous: &Baseline,
 	current: &Snapshot,
 	prefix: Option<&Seal>,
-	media_prefix: Option<&Seal>,
+	media: &media::Media,
 	journal_prefix: Option<&Seal>,
 	policy: &CacheProbe,
 ) -> Evidence {
@@ -275,16 +281,9 @@ fn compare(
 	};
 	let head = old.instructions.bytes + old.tools.bytes;
 	let stable = head + old.initial.bytes;
-	// On restoration, an earlier omission could precede the first visible
-	// image. There is no authenticated offset for it in the old payload.
 	let media_rewrite = matches!(rewrite, Some(Cause::Authorization | Cause::ImageCompaction))
 		|| rewrite == Some(Cause::CompatibilityFallback) && !rebuild;
-	let keep =
-		if media_rewrite && old.unavailable_media.is_none() && old.unsupported_media.is_none() {
-			old.before_media.as_ref()
-		} else {
-			None
-		};
+	let keep = media.cut.as_ref().filter(|_| media_rewrite);
 	let required = match rewrite {
 		_ if let Some(stable_tools) = journal => old.instructions.bytes + stable_tools.bytes,
 		Some(Cause::RouteChange) => 0,
@@ -293,7 +292,9 @@ fn compare(
 		Some(_) => stable + keep.map_or(0, |prefix| prefix.bytes),
 		None => stable + old.history.bytes,
 	};
-	e.required_bytes = Some(required);
+	// A legacy first-image seal, an over-cap inventory or a partial group
+	// cannot prove the exact affected boundary. Still check the head.
+	e.required_bytes = (!media_rewrite || journal.is_some() || keep.is_some()).then_some(required);
 	e.divergence = if old.instructions != current.instructions {
 		Some(if old.capability_index != current.capability_index {
 			Section::CapabilityIndex
@@ -323,7 +324,7 @@ fn compare(
 			Some(_) => {
 				head_changed
 					|| old.initial != current.initial
-					|| keep.is_some() && media_prefix != keep
+					|| keep.is_some() && media.matched.as_ref() != keep
 			}
 			None => head_changed || history_changed,
 		};
@@ -346,7 +347,7 @@ fn compare(
 	// It does not locate a byte inside an unequal span. Do not invent a
 	// byte count or shrink the denominator to the last matching field.
 	if !e.violation {
-		e.preserved_bytes = Some(required);
+		e.preserved_bytes = e.required_bytes;
 	}
 	e.identical_input = rewrite.is_none()
 		&& e.divergence.is_none()
@@ -602,23 +603,7 @@ fn encode_body(body: &Value, request: &ModelRequest, wire: &mut Wire<'_>) -> Res
 							wire.initial.feed(part);
 						}
 					} else {
-						if wire.before_media.is_none()
-							&& item
-								.get("content")
-								.and_then(Value::as_array)
-								.is_some_and(|parts| {
-									parts.iter().any(|p| {
-										matches!(
-											p.get("type").and_then(Value::as_str),
-											Some(
-												"image_url"
-													| "input_image" | "input_audio" | "audio"
-											)
-										)
-									})
-								}) {
-							wire.before_media = Some(wire.history.seal());
-						}
+						wire.media.observe(item, &wire.history);
 						for part in parts {
 							wire.history(part);
 						}
@@ -733,7 +718,7 @@ fn verified_position(
 			)
 		};
 	let capture = |value: &Value, authenticate: bool| {
-		let mut wire = Wire::new(probe, key, "", None);
+		let mut wire = Wire::new(probe, key, "", None, request);
 		select(&mut wire).trace = Some(Vec::new());
 		encode_body(value, request, &mut wire).ok()?;
 		wire.history(&[]);
@@ -776,7 +761,7 @@ pub(super) fn encode(
 	let Some(key) = keys.and_then(|keys| keys.diagnostic_key(&probe.scope).ok()) else {
 		return Ok(serde_json::to_vec(body)?);
 	};
-	let mut wire = Wire::new(probe, &key, provider, session);
+	let mut wire = Wire::new(probe, &key, provider, session, request);
 	let encoded = encode_body(body, request, &mut wire)?;
 	let mut diagnostic = wire.finish(&key, request.input_format);
 	if diagnostic.evidence.violation
@@ -1294,6 +1279,100 @@ mod tests {
 		observe(&next, &request, &body);
 	}
 	#[rstest]
+	#[case(InputFormat::Chat, "messages", "system", "content", "image_url")]
+	#[case(InputFormat::Responses, "input", "developer", "content", "input_image")]
+	#[case(InputFormat::Responses, "input", "developer", "output", "input_image")]
+	fn a_later_revocation_cannot_hide_an_earlier_rewrite(
+		#[case] format: InputFormat,
+		#[case] array: &str,
+		#[case] role: &str,
+		#[case] field: &str,
+		#[case] image: &str,
+	) {
+		use aidash_domain::{media::MediaKey, provider::ContentPart};
+		let a = MediaKey { seq: 2, index: 0 };
+		let b = MediaKey { seq: 4, index: 0 };
+		let page = || ContentPart::Image {
+			media_type: "image/png".into(),
+			bytes: vec![0],
+		};
+		let mut request = ModelRequest {
+			input_format: format,
+			context: ModelContext::native_data(&json!({})),
+			media_anchors: [(a, 0..1), (b, 1..2)].into(),
+			content_parts: vec![page(), page()],
+			..Default::default()
+		};
+		let item = |id| {
+			let content = json!([{"type":image,"image_url":"data:image/png;base64,AA=="}]);
+			if field == "output" {
+				json!({"type":"function_call_output","call_id":id,"output":content})
+			} else {
+				json!({"role":"user","content":content})
+			}
+		};
+		let mut body = json!({"model":"fixture",array:[
+			{"role":role,"content":"secret-instructions"},
+			{"role":"user","content":"private-history"},
+			item("a"),
+			{"role":"assistant","content":"note between pages"},
+			item("b")
+		]});
+		let original = observe(&probe("tenant-a", 1, None), &request, &body);
+		let mut missing = probe("tenant-a", 1, Some(original.snapshot));
+		missing.omissions.unavailable.push(b);
+		let before = body[array].as_array().unwrap()[1..4]
+			.iter()
+			.map(|v| v.to_string().len() as u64)
+			.sum::<u64>();
+		let second = body[array][4][field].take();
+		body[array][4][field] = json!([{"type":"text","text":aidash_domain::projection::native::media_text("omitted")}]);
+		request.content_parts[1] = ContentPart::Text("omitted".into());
+		body[array][3]["content"] = json!("silently changed");
+		let mismatch = observe(&missing, &request, &body);
+		assert_eq!(mismatch.evidence.cause, Cause::UnexpectedHistory);
+		assert!(mismatch.evidence.violation);
+		body[array][3]["content"] = json!("note between pages");
+		let denied = observe(&missing, &request, &body);
+		assert_eq!(denied.evidence.cause, Cause::Authorization);
+		assert_eq!(
+			denied.evidence.preserved_bytes,
+			Some(denied.snapshot.instructions.bytes + before)
+		);
+		let restored = probe("tenant-a", 1, Some(denied.snapshot));
+		body[array][4][field] = second;
+		request.content_parts[1] = page();
+		body[array][3]["content"] = json!("changed on restoration");
+		assert!(observe(&restored, &request, &body).evidence.violation);
+
+		// The second page inside a single wire item and inventories over
+		// the bound cannot prove an independent offset.
+		let page_b = body[array][4][field][0].take();
+		body[array][2][field].as_array_mut().unwrap().push(page_b);
+		body[array].as_array_mut().unwrap().truncate(3);
+		let group = observe(&probe("tenant-a", 1, None), &request, &body);
+		let mut drop = probe("tenant-a", 1, Some(group.snapshot));
+		drop.omissions.unavailable.push(b);
+		request.content_parts[1] = ContentPart::Text("omitted".into());
+		body[array][2][field][1] =
+			json!({"type":"text","text":aidash_domain::projection::native::media_text("omitted")});
+		let ambiguous = observe(&drop, &request, &body);
+		assert_eq!(ambiguous.evidence.cause, Cause::Authorization);
+		assert_eq!(ambiguous.evidence.required_bytes, None);
+		assert_eq!(ambiguous.evidence.preserved_bytes, None);
+		for seq in 5..=11 {
+			let i = request.content_parts.len();
+			request.content_parts.push(page());
+			request
+				.media_anchors
+				.insert(MediaKey { seq, index: 0 }, i..i + 1);
+			body[array].as_array_mut().unwrap().push(item("extra"));
+		}
+		let over = observe(&probe("tenant-a", 1, None), &request, &body);
+		assert!(over.snapshot.media.is_none());
+	}
+
+	#[rstest]
 	#[case(InputFormat::Chat, "messages", "system", "image_url")]
 	#[case(InputFormat::Responses, "input", "developer", "input_image")]
 	fn media_changes_protect_prior_text_and_do_not_exempt_the_next_request(
@@ -1302,10 +1381,16 @@ mod tests {
 		#[case] role: &str,
 		#[case] image: &str,
 	) {
-		use aidash_domain::media::MediaKey;
-		let request = ModelRequest {
+		use aidash_domain::{media::MediaKey, provider::ContentPart};
+		let unavailable = MediaKey { seq: 3, index: 0 };
+		let mut request = ModelRequest {
 			input_format: format,
 			context: ModelContext::native_data(&json!({})),
+			media_anchors: [(unavailable, 0..1)].into(),
+			content_parts: vec![ContentPart::Image {
+				media_type: "image/png".into(),
+				bytes: vec![0],
+			}],
 			..Default::default()
 		};
 		let mut body = json!({"model":"fixture","tools":[{"name":"read"}],
@@ -1323,11 +1408,26 @@ mod tests {
 			.iter()
 			.map(|v| v.to_string().len() as u64)
 			.sum::<u64>();
-		let unavailable = MediaKey { seq: 3, index: 0 };
 		let mut drop = probe("tenant-a", 1, Some(old.clone()));
 		drop.omissions.unavailable.push(unavailable);
 		let dropped_image = body[array][3]["content"].take();
-		body[array][3]["content"] = json!("omitted");
+		let page = std::mem::replace(
+			&mut request.content_parts[0],
+			ContentPart::Text("omitted".into()),
+		);
+		body[array][3]["content"] = json!([{"type":"text","text":aidash_domain::projection::native::media_text("omitted")}]);
+		let mut legacy = old.clone();
+		legacy.media = None;
+		legacy.before_media = old.media.as_ref().unwrap()[0]
+			.as_ref()
+			.unwrap()
+			.before
+			.clone();
+		let mut unknown = probe("tenant-a", 1, Some(legacy));
+		unknown.omissions.unavailable.push(unavailable);
+		let unproven = observe(&unknown, &request, &body);
+		assert_eq!(unproven.evidence.required_bytes, None);
+		assert_eq!(unproven.evidence.preserved_bytes, None);
 		let missing = observe(&drop, &request, &body);
 		assert_eq!(missing.evidence.cause, Cause::Authorization);
 		assert_eq!(missing.evidence.required_bytes, Some(stable + before));
@@ -1362,6 +1462,7 @@ mod tests {
 		assert!(observe(&unchanged, &request, &body).evidence.violation);
 		body[array][4]["content"] = json!("later note");
 		body[array][3]["content"] = dropped_image;
+		request.content_parts[0] = page;
 		let restored = observe(
 			&probe("tenant-a", 1, Some(missing.snapshot)),
 			&request,

@@ -78,6 +78,80 @@ pub struct Seal {
 	pub digest: Mac,
 }
 
+/// One proof per retained image or audio anchor, up to the largest pilot.
+/// A group sharing one wire item can prove only its first boundary.
+pub type MediaBoundaries = [Option<MediaBoundary>; 8];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MediaState {
+	Visible,
+	Unavailable,
+	Unsupported,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct MediaBoundary {
+	pub anchor: Mac,
+	pub state: MediaState,
+	pub before: Option<Seal>,
+}
+
+// State tag, anchor HMAC, then an optional (big-endian length, prefix HMAC).
+// The two lengths distinguish an unknown boundary from a zero-byte prefix.
+// Base64 keeps all eight pairs of full HMACs inside the 4 KiB detail budget.
+impl From<MediaBoundary> for String {
+	fn from(value: MediaBoundary) -> Self {
+		use base64::{Engine, engine::general_purpose::STANDARD};
+		let mut data = [0; 73];
+		data[0] = match value.state {
+			MediaState::Visible => 0,
+			MediaState::Unavailable => 1,
+			MediaState::Unsupported => 2,
+		};
+		data[1..33].copy_from_slice(&value.anchor);
+		if let Some(before) = value.before {
+			data[33..41].copy_from_slice(&before.bytes.to_be_bytes());
+			data[41..].copy_from_slice(&before.digest);
+			STANDARD.encode(data)
+		} else {
+			STANDARD.encode(&data[..33])
+		}
+	}
+}
+
+impl TryFrom<String> for MediaBoundary {
+	type Error = &'static str;
+
+	fn try_from(encoded: String) -> Result<Self, Self::Error> {
+		use base64::{Engine, engine::general_purpose::STANDARD};
+		const INVALID: &str = "invalid cache media boundary";
+		let mut data = [0; 73];
+		let len = STANDARD
+			.decode_slice(encoded, &mut data)
+			.map_err(|_| INVALID)?;
+		let before = match len {
+			33 => None,
+			73 => Some(Seal {
+				bytes: u64::from_be_bytes(data[33..41].try_into().map_err(|_| INVALID)?),
+				digest: data[41..].try_into().map_err(|_| INVALID)?,
+			}),
+			_ => return Err(INVALID),
+		};
+		let state = match data[0] {
+			0 => MediaState::Visible,
+			1 => MediaState::Unavailable,
+			2 => MediaState::Unsupported,
+			_ => return Err(INVALID),
+		};
+		Ok(Self {
+			anchor: data[1..33].try_into().map_err(|_| INVALID)?,
+			state,
+			before,
+		})
+	}
+}
+
 /// Separate seals let us prove the unaffected head after a justified rewrite.
 /// The history seal ends before the mutable tail, even when the tail grows.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -107,6 +181,8 @@ pub struct Snapshot {
 	/// End of the text history before its first replayed image or audio item.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub before_media: Option<Seal>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub media: Option<Box<MediaBoundaries>>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub unavailable_media: Option<Mac>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -537,7 +613,14 @@ mod tests {
 				skills: digest,
 				initial: seal.clone(),
 				history: seal.clone(),
-				before_media: Some(seal),
+				before_media: Some(seal.clone()),
+				media: Some(Box::new(std::array::from_fn(|_| {
+					Some(MediaBoundary {
+						anchor: digest,
+						state: MediaState::Unavailable,
+						before: Some(seal.clone()),
+					})
+				}))),
 				unavailable_media: Some(digest),
 				unsupported_media: Some(digest),
 				tail_bytes: u64::MAX,
@@ -568,6 +651,34 @@ mod tests {
 		};
 		let bytes = serde_json::to_vec(&diagnostic).unwrap().len();
 		assert!(bytes <= 4096, "diagnostic grew to {bytes} bytes");
+		let mut encoded = serde_json::to_value(&diagnostic).unwrap();
+		assert_eq!(
+			serde_json::from_value::<Diagnostic>(encoded.clone()).unwrap(),
+			diagnostic
+		);
+		let mut legacy = encoded.clone();
+		legacy["snapshot"].as_object_mut().unwrap().remove("media");
+		assert!(
+			serde_json::from_value::<Diagnostic>(legacy)
+				.unwrap()
+				.snapshot
+				.media
+				.is_none()
+		);
+		encoded["snapshot"]["media"][0] = serde_json::json!("c2VjcmV0");
+		assert!(serde_json::from_value::<Diagnostic>(encoded).is_err());
+		let unproven = MediaBoundary {
+			anchor: digest,
+			state: MediaState::Unsupported,
+			before: None,
+		};
+		assert_eq!(
+			MediaBoundary::try_from(String::from(unproven.clone())).unwrap(),
+			unproven
+		);
+		let malformed =
+			base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [255u8; 33]);
+		assert!(MediaBoundary::try_from(malformed).is_err());
 	}
 
 	#[rstest]
