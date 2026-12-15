@@ -47,20 +47,20 @@ pub(super) fn waiting(exec: &ItemExecution, who: &str) -> bool {
 
 /// Only admit readers proven reachable by a mandatory route at validation. This initial
 /// delivery carries no work, answers, predecessor files or authority to Pass.
-pub(super) fn stage(exec: &mut ItemExecution) {
+pub(super) fn stage(prog: &mut aidash_domain::topology::journal::ItemExecutionProgress) {
 	let mut readers = BTreeSet::new();
-	for req in &exec.evidence_requirements {
+	for req in &prog.evidence_requirements {
 		if let EvidenceRequirement::IndependentReading { participants, .. } = req {
 			readers.extend(participants.iter().cloned());
 		}
 	}
 	for id in readers {
-		if !exec
+		if !prog
 			.pending_notices
 			.iter()
 			.any(|n| n.recipient.as_ref() == Some(&id))
 		{
-			exec.pending_notices.push(PendingItemNotice {
+			prog.pending_notices.push(PendingItemNotice {
 				recipient: Some(id),
 				messages: vec![],
 			});
@@ -80,12 +80,13 @@ pub(super) fn instruction(pages: &[(String, u32)]) -> String {
 }
 
 pub(super) fn submit(
-	exec: &mut ItemExecution,
+	exec: &ItemExecution,
+	prog: &mut aidash_domain::topology::journal::ItemExecutionProgress,
 	run: &Run,
 	who: &str,
 	op: &str,
 	input: &Value,
-) -> Result<Value> {
+) -> Result<(Value, bool)> {
 	let origin = exec
 		.participants
 		.get(who)
@@ -129,13 +130,14 @@ pub(super) fn submit(
 				"View the assigned page image before submitting its transcription.".into(),
 			)
 		})?;
-	exec.readings.push(FirstReading {
+	prog.readings.push(FirstReading {
 		origin,
 		participant: who.into(),
 		image: image.clone(),
 		text: text.into(),
 	});
-	exec.push_event(
+	super::push_progress_event(
+		prog,
 		"reading_committed",
 		Some(who.into()),
 		None,
@@ -144,19 +146,19 @@ pub(super) fn submit(
 		None,
 		None,
 	);
-	let complete = pages(exec, who)
-		.iter()
-		.all(|(path, num)| committed(exec, who, path, *num));
-	let released = !waiting(exec, who);
-	if complete && let Some(p) = exec.participants.get_mut(who) {
-		p.status = ItemParticipantStatus::Waiting;
-	}
+	let complete = pages(exec, who).iter().all(|(path, num)| {
+		prog.readings
+			.iter()
+			.any(|r| r.participant == who && r.image.source_path == *path && r.image.page == *num)
+	});
+	let released = complete;
 	if released {
-		exec.pending_notices.append(&mut exec.deferred_notices);
+		prog.pending_notices.append(&mut prog.deferred_notices);
 	}
-	Ok(
+	Ok((
 		json!({"status":"reading_committed","released":released,"team_wait":complete,"wait_seconds":if complete {3600}else{0}}),
-	)
+		complete,
+	))
 }
 
 pub(super) async fn release(access: &mut Access, run_id: Uuid) -> Result<()> {

@@ -1035,8 +1035,10 @@ pub(crate) async fn capacity_wait_with_live(
 		if kind == WaitKind::Budget {
 			crate::apps::execution::repositories::task_pods::lock_space(&mut **tx, tenant, space)
 				.await?;
-			crate::apps::execution::repositories::task_pods::retire_provisioning(tx, space, task)
-				.await?;
+			crate::apps::execution::repositories::task_pods::retire_provisioning(
+				&mut **tx, space, task,
+			)
+			.await?;
 		}
 		// A Work Queue item gets the same deadline as a single Task (#1503
 		// decision 11). Its Task is released to the queue as "capacity": the

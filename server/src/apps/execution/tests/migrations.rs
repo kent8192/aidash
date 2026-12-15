@@ -231,6 +231,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 		"workspaces",
 		"0143_merge_topology_and_task_directive_requirements",
 	),
+	("workspaces", "0144_drop_task_plan_node_stops"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
 	("execution", "0150_task_executions"),
@@ -472,6 +473,7 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 		"workspaces",
 		"0143_merge_topology_and_task_directive_requirements",
 	),
+	("workspaces", "0144_drop_task_plan_node_stops"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
 	("execution", "0150_task_executions"),
@@ -676,6 +678,7 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 		"workspaces",
 		"0143_merge_topology_and_task_directive_requirements",
 	),
+	("workspaces", "0144_drop_task_plan_node_stops"),
 	("workspaces", "0069_task_goals"),
 	("workspaces", "0070_completion_messages"),
 ];
@@ -753,6 +756,7 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 		"workspaces",
 		"0143_merge_topology_and_task_directive_requirements",
 	),
+	("workspaces", "0144_drop_task_plan_node_stops"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
 	("execution", "0204_drive_copy_contract"),
@@ -1018,10 +1022,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 		head("knowledge"),
 		["0074_merge_topology_and_model_relations"]
 	);
-	assert_eq!(
-		head("workspaces"),
-		["0143_merge_topology_and_task_directive_requirements"]
-	);
+	assert_eq!(head("workspaces"), ["0144_drop_task_plan_node_stops"]);
 	assert_eq!(
 		head("marketplace"),
 		["0013_merge_topology_and_model_relations"]
@@ -2416,6 +2417,7 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 				"workspaces",
 				"0143_merge_topology_and_task_directive_requirements",
 			),
+			("workspaces", "0144_drop_task_plan_node_stops"),
 			("execution", "0148_threads"),
 			("execution", "0149_threads_state"),
 			("execution", "0150_task_executions"),
@@ -2733,7 +2735,7 @@ async fn nonempty_generation_reads_sql_assets_and_replays_only_logical_state(
 		generated.dependencies,
 		vec![(
 			"workspaces".to_owned(),
-			"0143_merge_topology_and_task_directive_requirements".to_owned()
+			"0144_drop_task_plan_node_stops".to_owned()
 		)]
 	);
 	assert_eq!(generated.operations.len(), 1);
@@ -4496,6 +4498,7 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 				"workspaces",
 				"0143_merge_topology_and_task_directive_requirements",
 			),
+			("workspaces", "0144_drop_task_plan_node_stops"),
 			("execution", "0148_threads"),
 			("execution", "0149_threads_state"),
 			("execution", "0150_task_executions"),
@@ -8032,6 +8035,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 				"workspaces",
 				"0143_merge_topology_and_task_directive_requirements",
 			),
+			("workspaces", "0144_drop_task_plan_node_stops"),
 		])
 		.await;
 	fixture.tenant_root("scratch-upgrade").await;
@@ -8272,6 +8276,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 				"workspaces",
 				"0143_merge_topology_and_task_directive_requirements",
 			),
+			("workspaces", "0144_drop_task_plan_node_stops"),
 		])
 		.await;
 	let pool = fixture.connection.clone().into_postgres().unwrap();
@@ -8520,6 +8525,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 				"workspaces",
 				"0143_merge_topology_and_task_directive_requirements",
 			),
+			("workspaces", "0144_drop_task_plan_node_stops"),
 		])
 		.await;
 	fixture.tenant_root("scratch-workspace-upgrade").await;
@@ -8705,6 +8711,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 				"workspaces",
 				"0143_merge_topology_and_task_directive_requirements",
 			),
+			("workspaces", "0144_drop_task_plan_node_stops"),
 		])
 		.await;
 	let pool = fixture.connection.clone().into_postgres().unwrap();

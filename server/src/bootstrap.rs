@@ -778,6 +778,27 @@ impl RuntimeTasks {
 				},
 			)),
 		);
+		let journal_reconcile = recovery_runtime.clone();
+		tasks.spawn_service(
+			"subnode-journal-reconcile",
+			runtime_task(watched_loop::run(
+				"subnode-journal-reconcile",
+				crate::authorization::execution::conductor::journal::reconcile::RECONCILE_INTERVAL,
+				move |_| {
+					let runtime = journal_reconcile.clone();
+					async move {
+						if let Err(error) =
+							crate::authorization::execution::conductor::journal::reconcile::reconcile(
+								&runtime,
+							)
+							.await
+						{
+							tracing::warn!(%error, "Subnode Journal reconcile failed");
+						}
+					}
+				},
+			)),
+		);
 		if recovery_runtime.store.capabilities.0.runner.is_some() {
 			let (store, stopping) = (recovery_runtime.store.clone(), receiver.clone());
 			tasks.spawn_service("Task Pod leases", async move {

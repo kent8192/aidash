@@ -1993,8 +1993,12 @@ impl Store {
 		next: TaskStatus,
 	) -> Result<Task> {
 		let task = self
-			.transition_item_task_in(tx, id, revision, owner, next)
+			.transition_item_task_in(&mut **tx, id, revision, owner, next)
 			.await?;
+		crate::authorization::execution::conductor::work_queues::settle_in_tx(
+			self, tx, &task, None,
+		)
+		.await?;
 		self.propagate_item_terminal(tx, &task).await?;
 		Ok(task)
 	}
@@ -2044,7 +2048,7 @@ impl Store {
 	/// siblings. Calling back into that controller would reload stale state.
 	pub(crate) async fn transition_item_task_in(
 		&self,
-		tx: &mut crate::database::native::Transaction,
+		tx: &mut dyn TransactionExecutor,
 		id: Uuid,
 		revision: i64,
 		owner: &str,
@@ -2063,7 +2067,7 @@ impl Store {
 					.lock(reinhardt::query::LockType::Update)
 					.to_string(reinhardt::query::PostgresQueryBuilder),
 			)
-			.fetch_one(&mut **tx)
+			.fetch_one(&mut *tx)
 			.await?
 		};
 		let terminate_unclaimed = matches!(next, TaskStatus::Cancelled | TaskStatus::Failed)
@@ -2088,17 +2092,13 @@ impl Store {
 				task.status
 			)));
 		}
-		let t: Task = { let query_bind_1 = id; let query_bind_2 = revision; let query_bind_3 = owner; let query_bind_4 = next; aidash_server::database::query_as(&reinhardt::query::Query::update().table(reinhardt::query::Alias::new("tasks")).value_expr(reinhardt::query::Alias::new("status"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_4.as_str()).into()])).value_expr(reinhardt::query::Alias::new("owner"), SimpleExpr::CustomWithExpr("(CASE WHEN ? = 'OPEN' THEN NULL ELSE ? END)".to_owned(), vec![Expr::value(query_bind_4.as_str()).into(), Expr::value(query_bind_3.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("revision"), reinhardt::query::Expr::cust("revision + 1")).and_where(SimpleExpr::CustomWithExpr("(id = ? AND revision = ? AND (owner = ? OR (owner IS NULL AND status = 'OPEN' AND ? IN ('CANCELLED', 'FAILED'))))".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into(), Expr::value(query_bind_2.to_owned()).into(), Expr::value(query_bind_3.to_owned()).into(), Expr::value(query_bind_4.as_str()).into()])).returning_all().to_string(reinhardt::query::PostgresQueryBuilder)).fetch_optional(&mut **tx).await? }.ok_or_else(|| Error::Conflict("task revision changed".into()))?;
+		let t: Task = { let query_bind_1 = id; let query_bind_2 = revision; let query_bind_3 = owner; let query_bind_4 = next; aidash_server::database::query_as(&reinhardt::query::Query::update().table(reinhardt::query::Alias::new("tasks")).value_expr(reinhardt::query::Alias::new("status"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_4.as_str()).into()])).value_expr(reinhardt::query::Alias::new("owner"), SimpleExpr::CustomWithExpr("(CASE WHEN ? = 'OPEN' THEN NULL ELSE ? END)".to_owned(), vec![Expr::value(query_bind_4.as_str()).into(), Expr::value(query_bind_3.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("revision"), reinhardt::query::Expr::cust("revision + 1")).and_where(SimpleExpr::CustomWithExpr("(id = ? AND revision = ? AND (owner = ? OR (owner IS NULL AND status = 'OPEN' AND ? IN ('CANCELLED', 'FAILED'))))".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into(), Expr::value(query_bind_2.to_owned()).into(), Expr::value(query_bind_3.to_owned()).into(), Expr::value(query_bind_4.as_str()).into()])).returning_all().to_string(reinhardt::query::PostgresQueryBuilder)).fetch_optional(&mut *tx).await? }.ok_or_else(|| Error::Conflict("task revision changed".into()))?;
 		if matches!(after, TaskStatus::Cancelled | TaskStatus::Failed)
 			|| before == TaskStatus::Failed
 		{
 			super::task_pods::stint::park_pending(tx, &t).await?;
-			crate::authorization::execution::conductor::work_queues::settle_in_tx(
-				self, tx, &t, None,
-			)
-			.await?;
 		}
-		self.event(tx, Some(t.thread_id), "task.updated", json!(t))
+		self.event_in_executor(tx, Some(t.thread_id), "task.updated", json!(t))
 			.await?;
 		Ok(t)
 	}
@@ -2662,7 +2662,7 @@ impl Store {
 		if !impossible && remote_run_fence.is_none() {
 			super::task_pods::fold::complete(self, tx, &t, &mut completion.text).await?;
 		} else if impossible {
-			super::task_pods::stint::park_pending(tx, &t).await?;
+			super::task_pods::stint::park_pending(&mut **tx, &t).await?;
 		}
 		crate::apps::workspaces::models::Message::append_completion(
 			&mut **tx,
@@ -3895,6 +3895,13 @@ impl Store {
 			// Closing an open attempt appends an event, so lock first; see `lock_end`.
 			super::subnodes::lock_for_end(tx, saved.id).await?;
 			HumanRequestRecord::close_for_run(tx.as_mut(), saved.id).await?;
+			crate::authorization::execution::conductor::journal::record_run_ended_in(
+				&mut **tx,
+				saved.id,
+				saved.task_id,
+				saved.phase(),
+			)
+			.await?;
 			crate::apps::workspaces::repositories::conducted::stop_received(
 				tx.as_mut(),
 				self,
@@ -4211,6 +4218,18 @@ impl Store {
 			.execute(&mut *tx)
 			.await?
 		};
+		let run_phase = match phase {
+			"COMPLETED" => RunPhase::Completed,
+			"FAILED" => RunPhase::Failed,
+			_ => RunPhase::Cancelled,
+		};
+		crate::authorization::execution::conductor::journal::record_run_ended_in(
+			&mut **tx,
+			run.id,
+			run.task_id,
+			run_phase,
+		)
+		.await?;
 		InvocationRecord::close_unrecorded(tx.as_mut(), run.id, false).await?;
 		self.run_event(
 			&mut tx,
@@ -4356,15 +4375,15 @@ impl Store {
 	) -> Result<RunInspection> {
 		// A cancelled Conductor Run closes the Work Queues of the teams it
 		// conducts first, taking their Thread locks in the Conductor's order
-		// (Thread before Run) (#1396).
-		let queued = if action == RunControlAction::Cancel {
+		// (Thread before Run) (#1396), applying Stop::Parent effects inside tx.
+		if action == RunControlAction::Cancel {
 			Box::pin(
-				crate::authorization::execution::conductor::stops::close_for_cancelled_run(tx, id),
+				crate::authorization::execution::conductor::stops::close_for_cancelled_run(
+					tx, self, id,
+				),
 			)
-			.await?
-		} else {
-			Vec::new()
-		};
+			.await?;
+		}
 		// Finish locking the cascade before `execution.control` takes the
 		// event lock. Descendant updates below use the single-Run control path
 		// and never cascade manual recompaction grants.
@@ -4391,18 +4410,6 @@ impl Store {
 		if cascade {
 			self.subnode_control_in(tx, id, action, source, reason)
 				.await?;
-		}
-		// Items the cascade did not reach end as well.
-		let items = if queued.is_empty() {
-			Vec::new()
-		} else {
-			Box::pin(
-				crate::authorization::execution::conductor::work_queues::live_runs(tx, &queued),
-			)
-			.await?
-		};
-		for item in items {
-			Box::pin(self.control_in_as(tx, item, RunControlAction::Cancel, source)).await?;
 		}
 		Ok(run)
 	}
@@ -5587,7 +5594,7 @@ impl Store {
 		.fetch_optional(&mut **tx)
 		.await? }
 		.ok_or_else(|| Error::Conflict("task revision changed".into()))?;
-		super::task_pods::stint::park_pending(tx, &updated).await?;
+		super::task_pods::stint::park_pending(&mut **tx, &updated).await?;
 		self.event(tx, Some(updated.thread_id), "task.updated", json!(updated))
 			.await?;
 		self.propagate_item_terminal(tx, &updated).await?;
