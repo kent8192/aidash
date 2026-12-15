@@ -62,7 +62,6 @@ struct WalkSources {
 	tenant: String,
 	epoch: u64,
 	runs: Loaded<Recorded, domain::RunMetadata>,
-	undelivered: Loaded<(Uuid, Recorded), ()>,
 }
 
 #[derive(Default)]
@@ -1467,37 +1466,16 @@ impl Access {
 		self.walk_sources().runs.get(&(id, thread))
 	}
 
-	pub(crate) fn walk_exchange_delivered(
-		&mut self,
-		run: Uuid,
-		message: &domain::Message,
-	) -> Option<bool> {
-		self.walk_sources()
-			.undelivered
-			.get(&(run, (message.id, message.thread_id)))
-			.map(|missing| missing.is_none())
-	}
-
 	/// Only prefetch direct dependencies of this Run. Preserve the metadata
-	/// projection from #1603 and the message/Thread pair on every hit or miss.
+	/// projection from #1603 on every hit or miss.
 	async fn prepare_walk_records(&mut self, sources: &[RecordedRead]) -> Result<()> {
 		const CHUNK: usize = 512;
-		let run = self.walking_run.or(self.read_run);
 		let rows = self.walk_sources();
 		let mut runs = BTreeSet::new();
-		let mut messages = Vec::new();
 		for (thread, kind, id) in sources {
 			let key = (*id, *thread);
-			match kind.as_str() {
-				"run" if rows.runs.asked.insert(key) => {
-					runs.insert(*id);
-				}
-				"message"
-					if run.is_some_and(|run| !rows.undelivered.asked.contains(&(run, key))) =>
-				{
-					messages.push(key)
-				}
-				_ => {}
+			if kind.as_str() == "run" && rows.runs.asked.insert(key) {
+				runs.insert(*id);
 			}
 		}
 		for chunk in runs.into_iter().collect::<Vec<_>>().chunks(CHUNK) {
@@ -1517,23 +1495,6 @@ impl Access {
 					.found
 					.insert((row.id, row.thread_id), row);
 			}
-		}
-		let Some(run) = run else { return Ok(()) };
-		const MESSAGE_KEY: [&str; 2] = ["id", "thread_id"];
-		for chunk in messages.chunks(CHUNK) {
-			let query = crate::apps::execution::models::RunInput::undelivered_exchanges(run)
-				.columns(MESSAGE_KEY)
-				.and_where(Expr::col("tenant").eq(Expr::value(&self.identity.tenant)))
-				.and_where(Expr::col("id").is_in(chunk.iter().map(|(id, _)| Expr::value(*id))))
-				.to_string(PostgresQueryBuilder);
-			let missing = crate::database::native::query_as::<(Uuid, Uuid)>(&query)
-				.columns(&MESSAGE_KEY)
-				.fetch_all(&mut **self.tx)
-				.await?;
-			let rows = &mut self.read_lookups.sources.undelivered;
-			rows.asked.extend(chunk.iter().map(|key| (run, *key)));
-			rows.found
-				.extend(missing.into_iter().map(|key| ((run, key), ())));
 		}
 		Ok(())
 	}

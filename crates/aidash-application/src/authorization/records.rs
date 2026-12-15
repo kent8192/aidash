@@ -5,6 +5,7 @@ use crate::{
 };
 use aidash_domain::{
 	ChildTaskSummary, TaskStatus, ThreadSnapshot,
+	provenance::{Content, ContentKind, shows},
 	unassigned::{PendingChild, classify},
 };
 use serde_json::{Value, json};
@@ -17,6 +18,7 @@ pub async fn record(
 ) -> Result<Value> {
 	let resource = scope.thread(thread_id).await?;
 	scope.require(&resource, "thread.read").await?;
+	let ledger = scope.ledger().await?;
 	let mut snapshot = ThreadSnapshot {
 		next_event_cursor: None,
 		partial: false,
@@ -33,7 +35,12 @@ pub async fn record(
 			let Some(task) = scope.task_record(thread_id, id).await? else {
 				return Err(scope.missing_record(kind, id).await?);
 			};
-			if !scope.task_visible(&task).await? {
+			if let Some(ref ledger) = ledger
+				&& !shows(ledger, &Content::new(ContentKind::Task, task.id))
+			{
+				return Err(Error::Forbidden);
+			}
+			if !scope.person_visible_task(&task).await? {
 				return Err(Error::Forbidden);
 			}
 			snapshot.tasks.push(task.clone());
@@ -43,7 +50,12 @@ pub async fn record(
 			let Some(message) = scope.message_record(thread_id, id).await? else {
 				return Err(scope.missing_record(kind, id).await?);
 			};
-			if !scope.message_visible(&message).await? {
+			if let Some(ref ledger) = ledger
+				&& !shows(ledger, &Content::new(ContentKind::Message, message.id))
+			{
+				return Err(Error::Forbidden);
+			}
+			if !scope.person_visible_message(&message).await? {
 				return Err(Error::Forbidden);
 			}
 			let attachments = scope.message_attachments(thread_id, &[id]).await?;
@@ -62,11 +74,21 @@ pub async fn record(
 			let Some(attachment) = scope.attachment_record(thread_id, id).await? else {
 				return Err(scope.missing_record(kind, id).await?);
 			};
+			if let Some(ref ledger) = ledger
+				&& !shows(
+					ledger,
+					&Content::new(ContentKind::Attachment, attachment.attachment.id),
+				) && !shows(
+				ledger,
+				&Content::new(ContentKind::Message, attachment.message_id),
+			) {
+				return Err(Error::Forbidden);
+			}
 			let message = scope
 				.message_record(thread_id, attachment.message_id)
 				.await?
 				.ok_or(Error::Forbidden)?;
-			if !scope.message_visible(&message).await? {
+			if !scope.person_visible_message(&message).await? {
 				return Err(Error::Forbidden);
 			}
 			snapshot.messages.push(message);
@@ -79,6 +101,11 @@ pub async fn record(
 			let Some(event) = scope.event_record(thread_id, id).await? else {
 				return Err(scope.missing_record(kind, id).await?);
 			};
+			if let Some(ref ledger) = ledger
+				&& !crate::authorization::projection::event_shown_by_ledger(ledger, &event)
+			{
+				return Err(Error::Forbidden);
+			}
 			if !scope.event_visible(&event).await? {
 				return Err(Error::Forbidden);
 			}
@@ -103,11 +130,17 @@ pub async fn messages_readable(
 		Err(Error::Forbidden | Error::Unauthorized) => return Ok(false),
 		Err(error) => return Err(error),
 	}
+	let ledger = scope.ledger().await?;
 	for id in ids {
+		if let Some(ref ledger) = ledger
+			&& !shows(ledger, &Content::new(ContentKind::Message, id))
+		{
+			return Ok(false);
+		}
 		let Some(message) = scope.message_record(thread_id, id).await? else {
 			return Ok(false);
 		};
-		if !scope.message_visible(&message).await? {
+		if !scope.person_visible_message(&message).await? {
 			return Ok(false);
 		}
 	}
@@ -120,6 +153,7 @@ pub async fn children(
 ) -> Result<ChildTaskSummary> {
 	let resource = scope.thread(thread_id).await?;
 	scope.require(&resource, "thread.read").await?;
+	let ledger = scope.ledger().await?;
 	let mut summary = ChildTaskSummary::default();
 	// Which pending child is unassigned depends on its siblings, which may sit
 	// on a later page: classify once, after the last page.
@@ -131,6 +165,11 @@ pub async fn children(
 		let mut visible_ids = Vec::with_capacity(rows.len());
 		for row in rows {
 			after = Some(row.id);
+			if let Some(ref ledger) = ledger
+				&& !shows(ledger, &Content::new(ContentKind::Task, row.id))
+			{
+				continue;
+			}
 			scope.begin_row();
 			if !scope
 				.visible(&resource, thread_id, row.id, &row.created_by)

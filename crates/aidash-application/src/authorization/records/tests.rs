@@ -22,6 +22,7 @@ struct Scope {
 	task_reads: Vec<Vec<Uuid>>,
 	fail: Option<&'static str>,
 	silence: Option<String>,
+	ledger: Option<aidash_domain::provenance::Ledger>,
 }
 #[fixture]
 fn scope() -> Scope {
@@ -92,6 +93,7 @@ fn scope() -> Scope {
 		cursors: vec![],
 		task_reads: vec![],
 		fail: None,
+		ledger: None,
 	}
 }
 impl Scope {
@@ -129,6 +131,9 @@ impl Scope {
 }
 #[async_trait]
 impl ThreadRecordScope for Scope {
+	async fn ledger(&mut self) -> Result<Option<aidash_domain::provenance::Ledger>> {
+		Ok(self.ledger.clone())
+	}
 	async fn thread(&mut self, id: Uuid) -> Result<Resource> {
 		self.owned_resource(id).await
 	}
@@ -187,12 +192,12 @@ impl ThreadRecordScope for Scope {
 		self.reads.push((thread, id));
 		Ok(self.found.then(|| self.event.clone()))
 	}
-	async fn task_visible(&mut self, row: &Task) -> Result<bool> {
+	async fn person_visible_task(&mut self, row: &Task) -> Result<bool> {
 		assert_eq!(row.created_by, "saved-author");
 		self.touch("task_visible")?;
 		Ok(self.visible)
 	}
-	async fn message_visible(&mut self, row: &Message) -> Result<bool> {
+	async fn person_visible_message(&mut self, row: &Message) -> Result<bool> {
 		assert_eq!(row.sender, "saved-sender");
 		self.touch("message_visible")?;
 		Ok(self.visible)
@@ -221,6 +226,9 @@ impl crate::ports::authorization::visibility::RowOutcome for Scope {
 }
 #[async_trait]
 impl ChildSummaryScope for Scope {
+	async fn ledger(&mut self) -> Result<Option<aidash_domain::provenance::Ledger>> {
+		Ok(self.ledger.clone())
+	}
 	async fn thread(&mut self, id: Uuid) -> Result<Resource> {
 		self.owned_resource(id).await
 	}
@@ -706,4 +714,42 @@ async fn a_silent_open_child_is_not_discarded_after_a_visible_open_child(mut sco
 	assert!(
 		matches!(result, Err(Error::NodeUnreachable { ref node, after_effect: false }) if node == "aidash://other/silent")
 	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn run_record_and_children_filter_by_ledger(mut scope: Scope) {
+	use aidash_domain::provenance::{Content, ContentKind, Ledger, Walk};
+	let mut ledger = Ledger::default();
+	ledger.inputs.insert(
+		Content::new(ContentKind::Task, Uuid::from_u128(1)),
+		Walk::Producer,
+	);
+	ledger
+		.outputs
+		.insert(Content::new(ContentKind::Message, Uuid::from_u128(13)));
+	scope.ledger = Some(ledger);
+	assert!(matches!(
+		record(&mut scope, Uuid::from_u128(1), "task", Uuid::from_u128(11)).await,
+		Err(Error::Forbidden)
+	));
+	assert!(
+		record(
+			&mut scope,
+			Uuid::from_u128(1),
+			"message",
+			Uuid::from_u128(13)
+		)
+		.await
+		.is_ok()
+	);
+	scope.children = vec![
+		(Uuid::from_u128(1), "visible".into(), TaskStatus::Open),
+		(Uuid::from_u128(2), "visible".into(), TaskStatus::Open),
+	];
+	let summary = children(&mut scope, Uuid::from_u128(1), Uuid::from_u128(99))
+		.await
+		.unwrap();
+	assert_eq!(summary.open_tasks, 1);
+	assert_eq!(scope.task_reads, vec![vec![Uuid::from_u128(1)]]);
 }

@@ -1,6 +1,5 @@
 //! Atomic input admission, history import, and message binding.
 use super::{Run, RunInput};
-use crate::apps::execution::repositories::work_queue_signals::sibling_item_publisher;
 use crate::apps::execution::serializers::run_inputs::RunInput as InputContract;
 use crate::apps::execution::services::input_ledger::{
 	closing, context_size, input_size, reference_size, require_admission, summarized_input_frontier,
@@ -594,57 +593,6 @@ impl RunInput {
 	}
 
 	/// File publications, team notices and messages from another Work Queue
-	/// item require a delivery to this Run. The caller handles the publisher
-	/// itself and still checks the normal Thread and message policies.
-	pub(crate) async fn exchange_visible(
-		tx: &mut dyn TransactionExecutor,
-		run: Uuid,
-		message: &MessageContract,
-	) -> Result<bool> {
-		let denied = Self::undelivered_exchanges(run)
-			.expr(Expr::val(true))
-			.and_where(Expr::col("id").eq(Expr::value(message.id)))
-			.and_where(Expr::col("thread_id").eq(Expr::value(message.thread_id)))
-			.to_string(PostgresQueryBuilder);
-		Ok(!crate::database::native::query_scalar::<bool>(&denied)
-			.scalar_optional(tx)
-			.await?
-			.unwrap_or(false))
-	}
-
-	/// The single-record and walk readers must recognize the same publications
-	/// and the same kinds of delivery. The caller restricts the message keys.
-	pub(crate) fn undelivered_exchanges(run: Uuid) -> reinhardt::query::SelectStatement {
-		let delivered = Query::select()
-			.expr(Expr::val(1))
-			.from("run_inputs")
-			.and_where(Expr::col(("run_inputs", "run_id")).eq(Expr::value(run)))
-			.and_where(Expr::col(("run_inputs", "message_id")).equals(("messages", "id")))
-			.cond_where(
-				Condition::any()
-					.add(
-						Expr::col(("run_inputs", "idempotency_key"))
-							.like(format!("{CONFIRMED_PLAN_INPUT_PREFIX}%")),
-					)
-					.add(
-						Expr::col(("run_inputs", "idempotency_key"))
-							.like(format!("{TEAM_NOTICE_PREFIX}%")),
-					),
-			)
-			.to_owned();
-		Query::select()
-			.from("messages")
-			.cond_where(
-				Condition::any()
-					.add(Expr::exists(sibling_item_publisher(run)))
-					.add(Expr::col("idempotency_key").like("team-file-source:%"))
-					.add(Expr::col("idempotency_key").like("wq-file-source:%"))
-					.add(Expr::col("idempotency_key").like(format!("{TEAM_NOTICE_PREFIX}%"))),
-			)
-			.and_where(Expr::exists(delivered).not())
-			.to_owned()
-	}
-
 	pub(crate) async fn admit_from_run(
 		tx: &mut dyn TransactionExecutor,
 		node: &str,

@@ -154,6 +154,12 @@ impl LocalRunVisibilityScope for Reads<'_> {
 	async fn task_visible(&mut self, task: &Task) -> Result<bool> {
 		self.access.task_visible(task).await.map_err(Into::into)
 	}
+	async fn person_visible_task(&mut self, task: &Task) -> Result<bool> {
+		self.access
+			.person_visible_task(task)
+			.await
+			.map_err(Into::into)
+	}
 	async fn decide(&mut self, resource: &Resource, action: &str) -> Result<bool> {
 		self.access
 			.decide(resource, action)
@@ -316,6 +322,12 @@ impl LocalRunVisibilityScope for NativeReads<'_> {
 	}
 	async fn task_visible(&mut self, task: &Task) -> Result<bool> {
 		self.access.task_visible(task).await.map_err(Into::into)
+	}
+	async fn person_visible_task(&mut self, task: &Task) -> Result<bool> {
+		self.access
+			.person_visible_task(task)
+			.await
+			.map_err(Into::into)
 	}
 	async fn decide(&mut self, resource: &Resource, action: &str) -> Result<bool> {
 		self.access

@@ -220,6 +220,19 @@ impl Access {
 		}
 	}
 
+	pub(crate) async fn person_visible_run(
+		&mut self,
+		run: impl Into<crate::domain::RunMetadata>,
+	) -> crate::Result<bool> {
+		let run = run.into();
+		aidash_application::authorization::visibility::person_visible_run(
+			&mut crate::bootstrap::run_visibility_scope(self),
+			&run,
+		)
+		.await
+		.map_err(Into::into)
+	}
+
 	pub(crate) async fn run_base_visible(
 		&mut self,
 		run: impl Into<crate::domain::RunMetadata>,

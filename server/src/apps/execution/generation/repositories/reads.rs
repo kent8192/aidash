@@ -108,8 +108,11 @@ impl GenerationVisibility for Scope {
 		)
 		.await
 	}
-	async fn task_visible(&mut self, task: &Task) -> aidash_application::Result<bool> {
-		self.access.task_visible(task).await.map_err(Into::into)
+	async fn person_visible_task(&mut self, task: &Task) -> aidash_application::Result<bool> {
+		self.access
+			.person_visible_task(task)
+			.await
+			.map_err(Into::into)
 	}
 	async fn decide(
 		&mut self,

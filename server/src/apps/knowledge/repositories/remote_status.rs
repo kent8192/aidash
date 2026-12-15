@@ -74,9 +74,9 @@ impl GenerationVisibility for Scope<'_> {
 			.task(id, thread)
 			.await
 	}
-	async fn task_visible(&mut self, task: &Task) -> Result<bool> {
+	async fn person_visible_task(&mut self, task: &Task) -> Result<bool> {
 		crate::bootstrap::generation_visibility_scope(self.access)
-			.task_visible(task)
+			.person_visible_task(task)
 			.await
 	}
 	async fn decide(&mut self, resource: &Resource, action: &str) -> Result<bool> {
