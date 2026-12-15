@@ -923,6 +923,11 @@ pub trait ExecutionPodRuntime: Send + Sync {
 	async fn try_ensure(&self, settings: &ExecutionPodSettings) -> Result<PodReceipt> {
 		self.ensure(settings).await
 	}
+	/// Whether the server saw the bound Pod run (#1731): `Ok(false)` while it
+	/// is still starting. A replaced Pod answers `stale_generation`.
+	async fn started(&self) -> Result<bool> {
+		Ok(true)
+	}
 	async fn execute(&self, request: &CommandRequest) -> Result<CommandResult>;
 	async fn result(&self, operation_id: &str) -> Result<CommandResult>;
 	/// Refuse an operation id before the Runner accepts it, so a delayed submit

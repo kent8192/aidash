@@ -1,8 +1,9 @@
-//! Ended Task Layers: release by the newest checkpoint, discard of one that
-//! could not be saved, and the read of a discarded Layer (#1402, #1407,
+//! Ended Task Layers: release after the final copy is saved, discard of one
+//! that could not be saved, and the read of a discarded Layer (#1402, #1407,
 //! ADR 0180). A shell command places a real Task Pod and Layer through the
-//! fake Runner; the tests then end the Task and write the checkpoints the
-//! Runner's `/v2/layer/checkpoint` replies would have produced.
+//! fake Runner; the Task Layer machine (#1731) then stops the Pod, takes the
+//! final copy from the Runner's `/v2/layer/checkpoint` archive and deletes
+//! the volume.
 use super::*;
 
 /// An ended Task whose Layer sits on a stopped Pod.
@@ -13,7 +14,7 @@ struct Ended {
 }
 
 impl Pod {
-	/// Place a Layer with one command, end the Task and prune the Layer.
+	/// Place a Layer with one command and end the Task.
 	async fn ended_layer(&self) -> Ended {
 		let ended = self.placed_layer().await;
 		self.end(&ended).await;
@@ -43,98 +44,51 @@ impl Pod {
 		Ended { run, space, layer }
 	}
 
-	/// End the Task and prune the Layer on a stopped Pod. The Runner no longer
-	/// lists the Pod, so the lease pass leaves its state alone.
+	/// End the Task. A running capability worker delivers the end to the
+	/// Layer machine, which stops the Pod and saves the final copy.
 	async fn end(&self, ended: &Ended) {
-		let run = &ended.run;
-		self.runner.lock().pods.clear();
-		let pool = self.f.store.pool.fixture_driver();
 		sqlx::query("UPDATE tasks SET status = 'FAILED' WHERE id = $1")
-			.bind(run.task_id)
-			.execute(pool)
-			.await
-			.unwrap();
-		sqlx::query(
-			"UPDATE execution_task_layers SET pruned_generation = task_generation WHERE task_id = $1",
-		)
-		.bind(run.task_id)
-		.execute(pool)
-		.await
-		.unwrap();
-		sqlx::query("UPDATE execution_task_pods SET state = 'stopped' WHERE task_id = $1")
-			.bind(run.task_id)
-			.execute(pool)
+			.bind(ended.run.task_id)
+			.execute(self.f.store.pool.fixture_driver())
 			.await
 			.unwrap();
 	}
 
-	/// One checkpoint of the Layer, `minutes` old, in `state`. A checkpoint is
-	/// the record of a finished Stint, so each insert adds one.
-	async fn checkpoint(&self, ended: &Ended, state: &str, minutes: i64) {
-		let pool = self.f.store.pool.fixture_driver();
-		let id = Uuid::new_v4();
-		let at = chrono::Utc::now() - chrono::Duration::minutes(minutes);
-		sqlx::query(
-			"INSERT INTO stints (id, tenant, run_id, agent_id, agent_version, node, started_at, ended_at, end_reason)
-			 SELECT $1, tenant, id, agent_id, agent_version, node, $2, $2, 'stopped'
-			 FROM task_executions WHERE id = $3",
-		)
-		.bind(id)
-		.bind(at)
-		.bind(ended.run.id)
-		.execute(pool)
-		.await
-		.unwrap();
-		// Saved archives carry their digest and no other state does.
-		let digest = matches!(state, "saved").then(|| "07".repeat(32));
-		sqlx::query(
-			"INSERT INTO execution_layer_checkpoints
-			 (id, tenant, scratch_space_id, layer_id, pod_id, pod_generation, task_generation, ended_at, retry_at, state, digest)
-			 SELECT $1, l.tenant, l.scratch_space_id, l.id, p.id, 1, l.task_generation, $2, $2, $3, $4
-			 FROM execution_task_layers l JOIN execution_task_pods p ON p.layer_id = l.id
-			 WHERE l.id = $5",
-		)
-		.bind(id)
-		.bind(at)
-		.bind(state)
-		.bind(digest)
-		.bind(ended.layer)
-		.execute(pool)
-		.await
-		.unwrap();
-	}
-
-	/// `(released, discarded, discarded_by)` of the Layer and whether its Pod
-	/// row is still there.
+	/// `(released, discarded, discarded_by, has_volume)` of the Layer:
+	/// released means released with its work kept, not discarded.
 	async fn layer_state(&self, ended: &Ended) -> (bool, bool, Option<String>, bool) {
-		let pool = self.f.store.pool.fixture_driver();
-		let (released, discarded, by): (bool, bool, Option<String>) = sqlx::query_as(
-			"SELECT released_at IS NOT NULL, discarded_at IS NOT NULL, discarded_by
+		sqlx::query_as(
+			"SELECT state = 'released' AND NOT discarded, discarded, discarded_by, has_volume
 			 FROM execution_task_layers WHERE id = $1",
 		)
 		.bind(ended.layer)
-		.fetch_one(pool)
+		.fetch_one(self.f.store.pool.fixture_driver())
 		.await
-		.unwrap();
-		let pod: bool = sqlx::query_scalar(
-			"SELECT EXISTS(SELECT 1 FROM execution_task_pods WHERE layer_id = $1)",
-		)
-		.bind(ended.layer)
-		.fetch_one(pool)
-		.await
-		.unwrap();
-		(released, discarded, by, pod)
+		.unwrap()
 	}
 
-	/// A Layer that could not be saved: its newest checkpoint was lost and five
-	/// retakes failed.
+	/// A Layer that could not be saved: its Task ended, its Pod stopped and
+	/// five attempts at the final copy failed, so the Layer machine left it
+	/// Unsaved.
 	async fn unsaved(&self, ended: &Ended) {
-		self.checkpoint(ended, "lost", 10).await;
+		self.end(ended).await;
+		self.runner.lock().pods.clear();
+		let pool = self.f.store.pool.fixture_driver();
 		sqlx::query(
-			"UPDATE execution_task_layers SET unsaved_at = now(), retake_attempts = 5, retake_at = NULL WHERE id = $1",
+			"UPDATE execution_task_pods SET state = 'stopped', uid = NULL, node = NULL,
+			 ready = false, ensured_at = NULL, lease_expires_at = NULL, generation = generation + 1
+			 WHERE layer_id = $1",
 		)
 		.bind(ended.layer)
-		.execute(self.f.store.pool.fixture_driver())
+		.execute(pool)
+		.await
+		.unwrap();
+		sqlx::query(
+			"UPDATE execution_task_layers SET state = 'unsaved', purpose = 'end', task_ended = true,
+			 task_generation = task_generation + 1 WHERE id = $1",
+		)
+		.bind(ended.layer)
+		.execute(pool)
 		.await
 		.unwrap();
 	}
@@ -146,6 +100,20 @@ impl Pod {
 			"DELETE",
 			&format!(
 				"/api/scratch-spaces/{}/task-layers/{}",
+				ended.space, ended.layer
+			),
+			Value::Null,
+		)
+		.await
+	}
+
+	async fn save_again(&self, token: &str, ended: &Ended) -> (u16, Value) {
+		request(
+			&self.app,
+			token,
+			"POST",
+			&format!(
+				"/api/scratch-spaces/{}/task-layers/{}/save-again",
 				ended.space, ended.layer
 			),
 			Value::Null,
@@ -179,8 +147,8 @@ impl Pod {
 			}
 			if tokio::time::Instant::now() >= deadline {
 				let pool = self.f.store.pool.fixture_driver();
-				let rows: Vec<(String, String, Option<i64>, Option<i64>)> = sqlx::query_as(
-					"SELECT p.state, t.status, l.pruned_generation, l.task_generation
+				let rows: Vec<(String, String, String, Option<String>, i64)> = sqlx::query_as(
+					"SELECT p.state, t.status, l.state, l.purpose, l.task_generation
 					 FROM execution_task_layers l JOIN execution_task_pods p ON p.layer_id = l.id
 					 JOIN tasks t ON t.id = l.task_id WHERE l.id = $1",
 				)
@@ -188,8 +156,8 @@ impl Pod {
 				.fetch_all(pool)
 				.await
 				.unwrap();
-				let checkpoints: Vec<(String, i64)> = sqlx::query_as(
-					"SELECT state, task_generation FROM execution_layer_checkpoints WHERE layer_id = $1 ORDER BY ended_at",
+				let checkpoints: Vec<(String, String, i32)> = sqlx::query_as(
+					"SELECT kind, state, attempts FROM execution_layer_checkpoints WHERE layer_id = $1 ORDER BY position",
 				)
 				.bind(ended.layer)
 				.fetch_all(pool)
@@ -204,39 +172,41 @@ impl Pod {
 	}
 }
 
-/// #1402 decision 1: the newest checkpoint of the pruned generation decides.
-/// An older lost or network one does not block release; a newest one that is
-/// not saved does.
+/// #1402 decision 1 with #1731: the volume of an ended Task goes only after
+/// the copy taken once its Pod stopped is saved; a copy that fails keeps it.
 #[rstest::rstest]
 #[tokio::test]
-async fn release_frees_an_ended_layer_by_its_newest_checkpoint(#[future] pod: Pod) {
+async fn release_frees_an_ended_layer_once_its_final_copy_is_saved(#[future] pod: Pod) {
 	let p = pod.await;
 	let ended = p.ended_layer().await;
-	p.checkpoint(&ended, "saved", 30).await;
-	p.checkpoint(&ended, "lost", 10).await;
+	p.runner.lock().checkpoint_error = Some(runner::refusal(500, "checkpoint_failed"));
 
-	// The newest checkpoint is lost, so the volume stays however long the
-	// release pass runs.
+	// The copy fails, so the volume stays however long the release pass runs.
 	let worker = CapabilityWorker::start(&p);
 	tokio::time::sleep(Duration::from_secs(7)).await;
-	let (released, discarded, _, pod_row) = p.layer_state(&ended).await;
+	let (released, discarded, _, volume) = p.layer_state(&ended).await;
 	assert!(
-		!released && !discarded && pod_row,
-		"kept while newest is lost"
+		!released && !discarded && volume,
+		"kept while no copy is saved"
 	);
-	assert!(p.runner.lock().deleted_pods.is_empty());
+	assert_eq!(p.runner.calls("/v2/layer/release"), 0);
 
-	// A newer saved checkpoint supersedes the older lost one.
-	p.checkpoint(&ended, "saved", 1).await;
+	// The next attempt succeeds; the volume goes once.
+	p.runner.lock().checkpoint_error = None;
+	sqlx::query("UPDATE execution_layer_checkpoints SET retry_at = now() WHERE layer_id = $1")
+		.bind(ended.layer)
+		.execute(p.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
 	p.wait_for(&ended, |state| state.0).await;
-	let (released, discarded, _, pod_row) = p.layer_state(&ended).await;
+	let (released, discarded, _, volume) = p.layer_state(&ended).await;
 	assert!(
-		released && !discarded && !pod_row,
-		"released: {released} {pod_row}"
+		released && !discarded && !volume,
+		"released: {released} {volume}"
 	);
 	assert_eq!(
-		p.runner.lock().deleted_pods,
-		[json!(ended.space.to_string())],
+		p.runner.calls("/v2/layer/release"),
+		1,
 		"the Runner deleted the volume once"
 	);
 	worker.stop().await;
@@ -248,7 +218,6 @@ async fn release_frees_an_ended_layer_by_its_newest_checkpoint(#[future] pod: Po
 async fn released_layer_reads_do_not_place_another_pod(#[future] pod: Pod) {
 	let p = pod.await;
 	let ended = p.ended_layer().await;
-	p.checkpoint(&ended, "saved", 1).await;
 	let worker = CapabilityWorker::start(&p);
 	p.wait_for(&ended, |state| state.0).await;
 	worker.stop().await;
@@ -314,7 +283,6 @@ async fn only_a_person_discards_an_unsaved_layer_and_a_read_names_who_and_when(#
 		)
 		.await;
 	assert_eq!(status, 200, "{second}");
-	p.end(&ended).await;
 	p.unsaved(&ended).await;
 	let agent = p.runner.bodies("/v2/commands/submit")[0]["proxy_credential"]
 		.as_str()
@@ -333,17 +301,20 @@ async fn only_a_person_discards_an_unsaved_layer_and_a_read_names_who_and_when(#
 	let (status, refused) = p.discard(&agent, &ended).await;
 	assert!(matches!(status, 401 | 403), "{status} {refused}");
 	assert_eq!(p.layer_state(&ended).await, (false, false, None, true));
-	assert!(p.runner.lock().deleted_pods.is_empty());
+	assert_eq!(p.runner.calls("/v2/layer/release"), 0);
 
 	// An administrator of the space who is no participant may discard.
 	let (status, done) = p.discard(&bob, &ended).await;
 	assert_eq!(status, 200, "{done}");
-	let (released, discarded, by, pod_row) = p.layer_state(&ended).await;
-	assert!(!released && discarded && !pod_row);
+	let worker = CapabilityWorker::start(&p);
+	p.wait_for(&ended, |state| !state.3).await;
+	worker.stop().await;
+	let (released, discarded, by, volume) = p.layer_state(&ended).await;
+	assert!(!released && discarded && !volume);
 	assert_eq!(by.as_deref(), Some("bob"));
 	assert_eq!(
-		p.runner.lock().deleted_pods,
-		[json!(ended.space.to_string())],
+		p.runner.calls("/v2/layer/release"),
+		1,
 		"discarding deletes the volume"
 	);
 	// The Layer cannot be discarded twice.
@@ -420,9 +391,77 @@ async fn a_participant_who_does_not_administer_the_space_discards_an_unsaved_lay
 	p.deny("alice", &[("node", "node.administer")]).await;
 	let (status, done) = p.discard(&p.token.clone(), &ended).await;
 	assert_eq!(status, 200, "{done}");
-	let (_, discarded, by, pod_row) = p.layer_state(&ended).await;
-	assert!(discarded && !pod_row);
+	let worker = CapabilityWorker::start(&p);
+	p.wait_for(&ended, |state| !state.3).await;
+	worker.stop().await;
+	let (_, discarded, by, volume) = p.layer_state(&ended).await;
+	assert!(discarded && !volume);
 	assert_eq!(by.as_deref(), Some("alice"));
+	p.close().await;
+}
+
+/// A participant of the Thread or administrator of the Scratch Space may retry
+/// saving an Unsaved Layer via `save-again`; an Agent or unauthorized person
+/// is refused, and a non-Unsaved Layer returns 409.
+#[rstest::rstest]
+#[tokio::test]
+async fn only_a_person_retries_saving_an_unsaved_layer_over_http(#[future] pod: Pod) {
+	let p = pod.await;
+	let ended = p.placed_layer().await;
+	let (status, early) = p.save_again(&p.token.clone(), &ended).await;
+	assert_eq!(status, 409, "{early}");
+
+	p.unsaved(&ended).await;
+	let agent = p.runner.bodies("/v2/commands/submit")[0]["proxy_credential"]
+		.as_str()
+		.unwrap()
+		.to_owned();
+	p.deny(
+		"bob",
+		&[
+			("node", "node.administer"),
+			("thread", "thread.read"),
+			("thread", "message.create"),
+		],
+	)
+	.await;
+	let bob = common::subject_credential(&p.f.store, "acme", "bob").await;
+
+	let (status, layers) = request(
+		&p.app,
+		&p.token,
+		"GET",
+		&format!("/api/scratch-spaces/{}/layers", ended.space),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{layers}");
+	let entry = layers
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|item| item["layer_id"] == ended.layer.to_string())
+		.unwrap();
+	assert_eq!(entry["unsaved"], true, "{entry}");
+	assert_eq!(entry["may_save_again"], true, "{entry}");
+
+	let (status, refused) = p.save_again(&agent, &ended).await;
+	assert!(matches!(status, 401 | 403), "{status} {refused}");
+	let (status, refused) = p.save_again(&bob, &ended).await;
+	assert_eq!(status, 403, "{refused}");
+
+	let (status, retried) = p.save_again(&p.token.clone(), &ended).await;
+	assert_eq!(status, 200, "{retried}");
+	assert_eq!(retried, json!({"sent": true}));
+
+	let (status, twice) = p.save_again(&p.token.clone(), &ended).await;
+	assert_eq!(status, 409, "{twice}");
+
+	let worker = CapabilityWorker::start(&p);
+	p.wait_for(&ended, |state| state.0).await;
+	worker.stop().await;
+	let (released, discarded, _, volume) = p.layer_state(&ended).await;
+	assert!(released && !discarded && !volume);
 	p.close().await;
 }
 
@@ -676,8 +715,8 @@ async fn a_task_waits_for_room_naming_the_holder_until_the_ended_layer_is_releas
 	.unwrap();
 	assert_eq!(held, 0, "no Pod was placed for the waiting Task");
 
-	// End the holder after pruning. Let the ordinary worker either delete the
-	// saved volume or confirm the pending replacement has lost its claim.
+	// End the holder. The ordinary worker either saves the final copy and
+	// deletes the volume, or finds the claim gone with no copy saved.
 	worker.stop().await;
 	let first = Ended {
 		layer: sqlx::query_scalar("SELECT id FROM execution_task_layers WHERE task_id = $1")
@@ -688,24 +727,14 @@ async fn a_task_waits_for_room_naming_the_holder_until_the_ended_layer_is_releas
 		run: first_run,
 		space,
 	};
-	p.end(&first).await;
 	if missing {
 		p.runner.lock().missing_layer = Some(first.layer.to_string());
-		p.checkpoint(&first, "pending", 1).await;
-	} else {
-		p.checkpoint(&first, "saved", 1).await;
 	}
+	p.end(&first).await;
 	let _worker = CapabilityWorker::start(&p);
-	p.wait_for(&first, |state| state.0).await;
 	if missing {
-		assert!(p.runner.lock().deleted_pods.is_empty());
-		assert!(
-			p.runner
-				.bodies("/v2/layer/prune")
-				.iter()
-				.any(|b| b["confirm_missing"] == true
-					&& b["placement"]["layer_id"] == first.layer.to_string())
-		);
+		p.wait_for(&first, |state| !state.3).await;
+		assert_eq!(p.runner.calls("/v2/layer/release"), 0);
 		let (status, layers) = request(
 			&p.app,
 			&p.token,
@@ -721,16 +750,12 @@ async fn a_task_waits_for_room_naming_the_holder_until_the_ended_layer_is_releas
 			.iter()
 			.find(|entry| entry["layer_id"] == first.layer.to_string())
 			.unwrap();
-		assert_eq!(holder["volume_status"], "missing");
-		assert!(
-			holder["volume_reason"]
-				.as_str()
-				.unwrap()
-				.contains("released")
-		);
+		assert_eq!(holder["volume_status"], "missing", "{holder}");
 		assert_eq!(holder["readable_version"], false);
 		assert_eq!(holder["unsaved"], false);
 		assert_eq!(holder["may_discard"], false);
+	} else {
+		p.wait_for(&first, |state| state.0).await;
 	}
 	// The caller retries as the error says; the freed room takes the Pod.
 	let (status, admitted) = p.shell(second_run.id, second_input).await;
@@ -872,45 +897,60 @@ async fn waiting_participant_releases_pod_for_reviewer_and_resumes_layer_e2e(#[f
 			.fetch_one(pool)
 			.await
 			.unwrap();
-	let reader_pod_id: Uuid =
-		sqlx::query_scalar("SELECT id FROM execution_task_pods WHERE task_id = $1")
+	let (reader_pod_id, running_generation): (Uuid, i64) =
+		sqlx::query_as("SELECT id, generation FROM execution_task_pods WHERE task_id = $1")
 			.bind(first_run.task_id)
 			.fetch_one(pool)
 			.await
 			.unwrap();
 
-	// Reviewer requests a Pod in the same Scratch Space: reader's idle Pod releases cleanly.
+	// Reviewer requests a Pod in the same Scratch Space: the reader's idle
+	// Layer is stowed. The Layer machine drains its Pod and the outbox saves
+	// the copy and frees the volume after the request (#1731), so the
+	// reviewer retries as the capacity wait says until the room is free.
 	let second_run = delegate_task_in_new_thread(&p, "Reviewer").await;
-	let (status, admitted) = p
-		.shell(
-			second_run.id,
-			json!({"idempotency_key":Uuid::new_v4(),"command":"echo reviewer","expected_revision":1,"timeout_seconds":30}),
-		)
-		.await;
-	assert_eq!(status, 200, "{admitted}");
+	let input = json!({"idempotency_key":Uuid::new_v4(),"command":"echo reviewer","expected_revision":1,"timeout_seconds":30});
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+	let admitted = loop {
+		let (status, admitted) = p.shell(second_run.id, input.clone()).await;
+		if status == 200 {
+			break admitted;
+		}
+		assert_eq!(status, 503, "{admitted}");
+		assert_eq!(admitted["error"]["code"], "TASK_POD_CAPACITY_PENDING");
+		assert_eq!(admitted["error"]["retryable"], true, "{admitted}");
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"the reader's Layer never freed its room: {admitted}"
+		);
+		tokio::time::sleep(Duration::from_millis(200)).await;
+	};
 	let done = p
 		.poll_until(second_run.id, &admitted["operation_id"], &["completed"])
 		.await;
 	assert_eq!(done["exit_code"], 0, "{done}");
 
-	// Reader's PVC/Pod was deleted while its TaskLayer preserved boot_patch + inherited_snapshot.
-	assert!(
-		p.runner
-			.lock()
-			.deleted_pods
-			.contains(&json!(space.to_string()))
-	);
-	let (released, patch_present, inherited_present, pod_count): (bool, bool, bool, i64) = sqlx::query_as(
-		"SELECT l.released_at IS NOT NULL, l.boot_patch IS NOT NULL, l.inherited_snapshot IS NOT NULL,
-		 (SELECT count(*) FROM execution_task_pods WHERE task_id = l.task_id)
+	// The reader's volume was deleted after its copy was saved: the Layer is
+	// Stowed and starts again from that copy (#1731).
+	assert!(p.runner.calls("/v2/layer/release") >= 1);
+	let (stowed, restore, live_pods, generation): (bool, Option<String>, i64, i64) =
+		sqlx::query_as(
+			"SELECT l.state = 'stowed', l.restore,
+		 (SELECT count(*) FROM execution_task_pods WHERE task_id = l.task_id
+		  AND state IN ('provisioning', 'pooled', 'running', 'draining')),
+		 (SELECT generation FROM execution_task_pods WHERE id = $2)
 		 FROM execution_task_layers l WHERE l.id = $1",
-	)
-	.bind(reader_layer_id)
-	.fetch_one(pool)
-	.await
-	.unwrap();
-	assert!(released && patch_present && inherited_present);
-	assert_eq!(pod_count, 0);
+		)
+		.bind(reader_layer_id)
+		.bind(reader_pod_id)
+		.fetch_one(pool)
+		.await
+		.unwrap();
+	assert!(stowed);
+	let restore = restore.expect("the Stow saved a copy");
+	assert_eq!(live_pods, 0);
+	// The stopped incarnation advanced the fence: the next one runs past it.
+	assert!(generation > running_generation);
 
 	// Cleanly end the reviewer's Pod so the reader can boot a fresh Pod on its preserved Layer.
 	let second_ended = Ended {
@@ -923,7 +963,6 @@ async fn waiting_participant_releases_pod_for_reviewer_and_resumes_layer_e2e(#[f
 		space,
 	};
 	p.end(&second_ended).await;
-	p.checkpoint(&second_ended, "saved", 1).await;
 	p.wait_for(&second_ended, |state| state.0).await;
 
 	sqlx::query("UPDATE task_executions SET phase = 'READY', pending = $2 WHERE id = $1")
@@ -949,8 +988,8 @@ async fn waiting_participant_releases_pod_for_reviewer_and_resumes_layer_e2e(#[f
 		.await;
 	assert_eq!(done["exit_code"], 0, "{done}");
 
-	let (resumed_pod_id, still_released): (Uuid, bool) = sqlx::query_as(
-		"SELECT p.id, l.released_at IS NOT NULL
+	let (resumed_generation, active): (i64, bool) = sqlx::query_as(
+		"SELECT p.generation, l.state = 'active'
 		 FROM execution_task_pods p JOIN execution_task_layers l ON l.id = p.layer_id
 		 WHERE p.task_id = $1",
 	)
@@ -958,8 +997,18 @@ async fn waiting_participant_releases_pod_for_reviewer_and_resumes_layer_e2e(#[f
 	.fetch_one(pool)
 	.await
 	.unwrap();
-	assert_ne!(resumed_pod_id, reader_pod_id);
-	assert!(!still_released);
+	assert!(
+		resumed_generation >= generation && resumed_generation > running_generation,
+		"the reader resumed in a later incarnation of its Pod row"
+	);
+	assert!(
+		p.runner
+			.bodies("/v2/pods/ensure")
+			.iter()
+			.any(|body| body["restore"] == restore.as_str()),
+		"the new incarnation restored the saved copy"
+	);
+	assert!(active);
 
 	worker.stop().await;
 	p.close().await;
@@ -987,15 +1036,18 @@ async fn waiting_participant_live_process_blocks_release_and_notifies_conductor_
 		.await;
 
 	let pool = p.f.store.pool.fixture_driver();
+	// The waiting Task's Card has a Conductor Run: the capacity wait wakes it.
+	let second_run = delegate_task_in_new_thread(&p, "Reviewer blocked by live").await;
 	let conductor_run_id = Uuid::new_v4();
 	let conductor_task_id = Uuid::new_v4();
 	sqlx::query(
-		"INSERT INTO tasks (id, tenant, thread_id, title, description, status, revision, created_by)
-		 SELECT $1, tenant, thread_id, 'Conductor', 'Coordinate', 'RUNNING', 1, created_by
+		"INSERT INTO tasks (id, tenant, thread_id, title, description, status, revision, created_by, owner)
+		 SELECT $1, tenant, thread_id, 'Conductor', 'Coordinate', 'RUNNING', 1, created_by,
+		  COALESCE(owner, created_by)
 		 FROM tasks WHERE id = $2",
 	)
 	.bind(conductor_task_id)
-	.bind(first_run.task_id)
+	.bind(second_run.task_id)
 	.execute(pool)
 	.await
 	.unwrap();
@@ -1008,7 +1060,7 @@ async fn waiting_participant_live_process_blocks_release_and_notifies_conductor_
 	.bind(conductor_task_id)
 	.bind(aidash_domain::tool::conductor::ID)
 	.bind(waiting_pending_state())
-	.bind(first_run.id)
+	.bind(second_run.id)
 	.execute(pool)
 	.await
 	.unwrap();
@@ -1023,7 +1075,6 @@ async fn waiting_participant_live_process_blocks_release_and_notifies_conductor_
 	.await
 	.unwrap();
 
-	let second_run = delegate_task_in_new_thread(&p, "Reviewer blocked by live").await;
 	let req = json!({"idempotency_key":Uuid::new_v4(),"command":"echo reviewer","expected_revision":1,"timeout_seconds":30});
 	let (status, refused) = p.shell(second_run.id, req.clone()).await;
 	assert_eq!(status, 503, "{refused}");

@@ -247,24 +247,24 @@ async fn room(
 	}
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
 	loop {
-		let released = sqlx::query_scalar::<_, Option<chrono::DateTime<chrono::Utc>>>(
-			"SELECT released_at FROM execution_task_layers WHERE task_id = $1",
+		let released = sqlx::query_scalar::<_, bool>(
+			"SELECT state = 'released' FROM execution_task_layers WHERE task_id = $1",
 		)
 		.bind(first.task_id)
 		.fetch_one(c.f.store.pool.fixture_driver())
 		.await
 		.unwrap();
-		if let Some(at) = released {
-			eprintln!("first Layer volume released at {at}");
+		if released {
+			eprintln!("first Layer volume released");
 			break;
 		}
 		if tokio::time::Instant::now() >= deadline {
 			let rows: Vec<(String,)> = sqlx::query_as(
 				"SELECT row_to_json(x)::text FROM (
-					SELECT 'layer' AS kind, l.task_generation, l.pruned_generation, l.prune_retry_at::text AS retry, t.status::text AS task
+					SELECT 'layer' AS kind, l.task_generation, l.purpose, l.state AS retry, t.status::text AS task
 					FROM execution_task_layers l JOIN tasks t ON t.id = l.task_id WHERE l.task_id = $1
 					UNION ALL SELECT 'pod', p.generation, NULL, p.state, NULL FROM execution_task_pods p WHERE p.task_id = $1
-					UNION ALL SELECT 'checkpoint', NULL, NULL, c.state, NULL FROM execution_layer_checkpoints c
+					UNION ALL SELECT 'checkpoint', NULL, c.kind, c.state, NULL FROM execution_layer_checkpoints c
 						JOIN execution_task_layers l ON l.id = c.layer_id WHERE l.task_id = $1
 				) x",
 			)

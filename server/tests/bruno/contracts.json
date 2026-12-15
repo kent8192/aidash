@@ -75330,8 +75330,15 @@
               "may_discard": {
                 "type": "boolean"
               },
+              "may_save_again": {
+                "type": "boolean"
+              },
               "offloaded": {
                 "type": "boolean"
+              },
+              "preservation_blocked": {
+                "description": "Kept for readers of the earlier shape; the Layer machine retries a\nmissing volume's checks without a block reason (#1731).",
+                "type": ["string", "null"]
               },
               "readable_version": {
                 "type": ["boolean", "null"]
@@ -75362,6 +75369,7 @@
                 "type": ["string", "null"]
               },
               "volume_status": {
+                "description": "`preserving` while a missing volume's newest copy is verified, then\n`missing`; absent while the volume is fine (#1710). A Layer that no\nsandbox used ends `empty`, which is not a fault and has no status.",
                 "type": ["string", "null"]
               }
             },
@@ -75376,10 +75384,12 @@
               "may_clear",
               "unsaved",
               "may_discard",
+              "may_save_again",
               "discarded_at",
               "discarded_by",
               "volume_status",
               "volume_reason",
+              "preservation_blocked",
               "readable_version"
             ],
             "type": "object"
@@ -78534,5 +78544,32 @@
     },
     "source": "server/src/apps/workspaces/views/duty_events.rs",
     "uuid_parameters": ["event", "id"]
+  },
+  {
+    "json": false,
+    "method": "POST",
+    "name": "scratch-task-layer-save-again",
+    "path": "/api/scratch-spaces/{id}/task-layers/{layer}/save-again",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "SentResponse": {
+            "properties": {
+              "sent": {
+                "type": "boolean"
+              }
+            },
+            "required": ["sent"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/SentResponse"
+        }
+      }
+    },
+    "source": "server/src/apps/workspaces/views/scratch.rs",
+    "uuid_parameters": ["id", "layer"]
   }
 ]

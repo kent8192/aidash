@@ -127,31 +127,12 @@ pub struct TaskLayer {
 	pub boot_patch: Option<Json<Value>>,
 	#[field(null = true)]
 	pub cleanup_receipt: Option<Json<Value>>,
-	#[field(null = true)]
-	pub pruned_generation: Option<i64>,
-	#[field(null = true)]
-	pub prune_retry_at: Option<DateTime<Utc>>,
 	#[field]
 	pub storage_bytes: i64,
 	#[field(field_type = "text", null = true)]
 	pub stint_delta: Option<String>,
 	#[field]
 	pub last_active_at: DateTime<Utc>,
-	/// When the Layer's volume was deleted after its prune checkpoint was
-	/// saved (#1384 decision 6). Its tree is then read from stored versions.
-	#[field(null = true)]
-	pub released_at: Option<DateTime<Utc>>,
-	/// Failed attempts to save the checkpoint again from the volume, set once
-	/// a retake has begun (#1402 decision 2).
-	#[field(null = true)]
-	pub retake_attempts: Option<i64>,
-	/// The earliest the next retake may begin.
-	#[field(null = true)]
-	pub retake_at: Option<DateTime<Utc>>,
-	/// When the last retake failed: the Layer "could not be saved" and keeps
-	/// its volume until a person discards it.
-	#[field(null = true)]
-	pub unsaved_at: Option<DateTime<Utc>>,
 	/// When a person discarded the unsaved Layer; its volume is gone and no
 	/// copy exists.
 	#[field(null = true)]
@@ -187,14 +168,53 @@ pub struct TaskLayer {
 	/// Work Queue (#1578, ADR 0210).
 	#[field(field_type = "text", null = true, index = true)]
 	pub history_key: Option<String>,
-	/// Status of the Layer's storage volume (for missing-volume detection
-	/// and release under #1577).
+	/// Where the Layer is in its life (#1731): active, stowed, saving,
+	/// unsaved, recovering, releasing or released. Written only by
+	/// `task_pods::lifecycle` with a value `lifecycle::next` returned.
+	#[field(field_type = "text")]
+	pub state: String,
+	/// Why the volume is going: `stow` keeps the Task, `end` ends the Layer.
 	#[field(field_type = "text", null = true)]
-	pub volume_status: Option<String>,
-	/// Why preservation of a missing volume is blocked, from its last failed
-	/// attempt. A person may then discard the Layer (#1710).
+	pub purpose: Option<String>,
+	/// What a released Layer kept: saved, discarded, missing or empty.
 	#[field(field_type = "text", null = true)]
-	pub preservation_blocked: Option<String>,
+	pub outcome: Option<String>,
+	#[field]
+	pub task_ended: bool,
+	/// A person, or the deletion of the Thread, discarded the Layer.
+	#[field]
+	pub discarded: bool,
+	#[field]
+	pub thread_deleted: bool,
+	#[field]
+	pub has_volume: bool,
+	/// The volume claim a Pod reported mounting; known once a sandbox could write.
+	#[field(field_type = "text", null = true)]
+	pub claim_uid: Option<String>,
+	/// A volume of this Layer vanished before it was saved.
+	#[field]
+	pub lost: bool,
+	/// The copy the next placement of a Stowed Layer restores from.
+	#[field(field_type = "text", null = true)]
+	pub restore: Option<String>,
+	/// The phase the Layer entered last (`lifecycle::Phase`) and when.
+	#[field(null = true)]
+	pub phase: Option<Json<Value>>,
+	#[field(null = true)]
+	pub phase_since: Option<DateTime<Utc>>,
+	/// The slot waited too long in `phase` and was warned about once.
+	#[field]
+	pub warned: bool,
+	/// Storage growth: steady, short or growing (ADR 0210).
+	#[field(field_type = "text")]
+	pub storage_phase: String,
+	#[field(null = true)]
+	pub storage_target: Option<i64>,
+	/// Writes are held because the volume is almost full.
+	#[field]
+	pub storage_held: bool,
+	#[field(null = true)]
+	pub storage_clear_since: Option<DateTime<Utc>>,
 }
 
 #[model(app_label = "execution", table_name = "execution_task_pods")]
@@ -256,14 +276,28 @@ pub struct TaskPod {
 	/// The earliest time this Task's next placement may start (#1503 decision 12).
 	#[field(null = true)]
 	pub next_placement_at: Option<DateTime<Utc>>,
-	/// When the Runner confirmed this Pod no longer exists: a lost row stops
-	/// occupying the budget at once instead of after six minutes (#1503 D15).
-	#[field(null = true)]
-	pub gone_at: Option<DateTime<Utc>>,
 	#[field(null = true)]
 	pub lease_expires_at: Option<DateTime<Utc>>,
 	#[field]
 	pub last_active_at: DateTime<Utc>,
+	/// The Kubernetes Pod of the current incarnation, once reported.
+	#[field(field_type = "text", null = true)]
+	pub uid: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub node: Option<String>,
+	/// Readiness is data: a Running Pod that stops answering stays Running.
+	#[field]
+	pub ready: bool,
+	/// When an ended Task stops its Pod (ADR 0181, #1577).
+	#[field(null = true)]
+	pub stop_at: Option<DateTime<Utc>>,
+	/// Ended incarnations not yet proved stopped (`lifecycle::Incarnation`).
+	#[field]
+	pub retiring: Json<Value>,
+	/// When the Runner acknowledged `EnsurePod` for this generation. Absence
+	/// from a complete Runner snapshot means gone only after this.
+	#[field(null = true)]
+	pub ensured_at: Option<DateTime<Utc>>,
 }
 
 #[model(app_label = "execution", table_name = "execution_layer_checkpoints")]
@@ -283,20 +317,85 @@ pub struct LayerCheckpoint {
 		on_delete = Cascade
 	)]
 	pub layer: ForeignKeyField<TaskLayer>,
-	#[field]
-	pub pod_id: Uuid,
-	#[field]
-	pub pod_generation: i64,
+	/// The Pod incarnation the checkpoint was asked of, when there was one.
+	#[field(null = true)]
+	pub pod_id: Option<Uuid>,
+	#[field(null = true)]
+	pub pod_generation: Option<i64>,
 	#[field]
 	pub task_generation: i64,
+	/// When the checkpoint was recorded: the Stint end, or the final request.
 	#[field]
 	pub ended_at: DateTime<Utc>,
-	#[field]
-	pub retry_at: DateTime<Utc>,
+	/// While `requested`, the answer deadline; otherwise the next attempt.
+	#[field(null = true)]
+	pub retry_at: Option<DateTime<Utc>>,
+	/// pending, saved, lost or missing (#1731).
 	#[field(field_type = "text")]
 	pub state: String,
 	#[field(field_type = "text", null = true)]
 	pub digest: Option<String>,
+	/// `stint` (taken at a Stint end) or `final` (taken once no sandbox can write).
+	#[field(field_type = "text")]
+	pub kind: String,
+	#[field(null = true)]
+	pub stint_id: Option<Uuid>,
+	/// The Task generation a final copy belongs to.
+	#[field(null = true)]
+	pub final_generation: Option<i64>,
+	/// Capture order within the Layer.
+	#[field]
+	pub position: i64,
+	#[field]
+	pub requested: bool,
+	/// Counted failures.
+	#[field]
+	pub attempts: i32,
+}
+
+/// A command the server repeats until the Runner, or the blob store, answers
+/// it (#1731). Written with the slot change that issued it.
+#[model(app_label = "execution", table_name = "execution_task_layer_commands")]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TaskLayerCommand {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[field]
+	pub scratch_space_id: Uuid,
+	/// The Task Layer whose slot issued it; none for a Warm Pod.
+	#[field(null = true)]
+	pub layer_id: Option<Uuid>,
+	#[field(null = true)]
+	pub pod_id: Option<Uuid>,
+	/// A `lifecycle::Command`.
+	#[field]
+	pub command: Json<Value>,
+	#[field]
+	pub attempts: i32,
+	#[field]
+	pub next_attempt_at: DateTime<Utc>,
+	#[field]
+	pub created_at: DateTime<Utc>,
+}
+
+/// A Stint that ended and is waiting to become a `StintEnded` event (#1731).
+/// A database trigger writes it when the Stint closes.
+#[model(app_label = "execution", table_name = "execution_layer_stint_ends")]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LayerStintEnd {
+	/// The Stint.
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[field]
+	pub scratch_space_id: Uuid,
+	#[field]
+	pub layer_id: Uuid,
+	#[field]
+	pub ended_at: DateTime<Utc>,
 }
 
 /// Preserved capture evidence and Space Base associations for a Task Layer (#1577).

@@ -372,7 +372,11 @@ impl Run {
 				}
 			}
 			Event::Discard => {
-				if !matches!(state, LayerState::Unsaved | LayerState::Recovering) {
+				// Only a person, and only after the Task ended: a running or
+				// waiting Task still needs its Layer.
+				if !matches!(state, LayerState::Unsaved | LayerState::Recovering)
+					|| !self.slot.layer.task_ended
+				{
 					return Err(self.refuse(event));
 				}
 				self.slot.layer.discarded = true;

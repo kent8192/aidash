@@ -315,6 +315,8 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0297_task_layer_storage"),
 	("execution", "0298_merge_topology_and_model_relations"),
 	("execution", "0299_task_layer_preservation_blocked"),
+	("execution", "0300_task_layer_state_machines"),
+	("execution", "0301_task_layer_state_machines_state"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -549,6 +551,8 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0297_task_layer_storage"),
 	("execution", "0298_merge_topology_and_model_relations"),
 	("execution", "0299_task_layer_preservation_blocked"),
+	("execution", "0300_task_layer_state_machines"),
+	("execution", "0301_task_layer_state_machines_state"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -787,6 +791,8 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0246_model_relations"),
 	("execution", "0298_merge_topology_and_model_relations"),
 	("execution", "0299_task_layer_preservation_blocked"),
+	("execution", "0300_task_layer_state_machines"),
+	("execution", "0301_task_layer_state_machines_state"),
 ];
 
 /// Reversing the whole graph grows with the history; the bound only catches a
@@ -984,7 +990,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 		head("identity"),
 		["0181_merge_topology_and_model_relations"]
 	);
-	assert_eq!(head("execution"), ["0299_task_layer_preservation_blocked"]);
+	assert_eq!(head("execution"), ["0301_task_layer_state_machines_state"]);
 	assert_eq!(
 		head("knowledge"),
 		["0074_merge_topology_and_model_relations"]
@@ -1008,7 +1014,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		177
+		178
 	);
 	let tables = migrations
 		.iter()
@@ -2250,14 +2256,14 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0300_policy_probe")
+		.get_migration("execution", "0302_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
 		vec![(
 			"execution".to_owned(),
-			"0299_task_layer_preservation_blocked".to_owned()
+			"0301_task_layer_state_machines_state".to_owned()
 		)]
 	);
 	assert!(generated.operations.is_empty());
@@ -2471,6 +2477,8 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0297_task_layer_storage"),
 			("execution", "0298_merge_topology_and_model_relations"),
 			("execution", "0299_task_layer_preservation_blocked"),
+			("execution", "0300_task_layer_state_machines"),
+			("execution", "0301_task_layer_state_machines_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -3069,7 +3077,7 @@ async fn preserved_baseline_does_not_generate_table_recreation(
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		177
+		178
 	);
 }
 
@@ -4544,6 +4552,8 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0297_task_layer_storage"),
 			("execution", "0298_merge_topology_and_model_relations"),
 			("execution", "0299_task_layer_preservation_blocked"),
+			("execution", "0300_task_layer_state_machines"),
+			("execution", "0301_task_layer_state_machines_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -7914,6 +7924,8 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0297_task_layer_storage"),
 			("execution", "0298_merge_topology_and_model_relations"),
 			("execution", "0299_task_layer_preservation_blocked"),
+			("execution", "0300_task_layer_state_machines"),
+			("execution", "0301_task_layer_state_machines_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8147,6 +8159,8 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0297_task_layer_storage"),
 			("execution", "0298_merge_topology_and_model_relations"),
 			("execution", "0299_task_layer_preservation_blocked"),
+			("execution", "0300_task_layer_state_machines"),
+			("execution", "0301_task_layer_state_machines_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8388,6 +8402,8 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0297_task_layer_storage"),
 			("execution", "0298_merge_topology_and_model_relations"),
 			("execution", "0299_task_layer_preservation_blocked"),
+			("execution", "0300_task_layer_state_machines"),
+			("execution", "0301_task_layer_state_machines_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -9084,6 +9100,8 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
 			("execution", "0297_task_layer_storage"),
 			("execution", "0298_merge_topology_and_model_relations"),
 			("execution", "0299_task_layer_preservation_blocked"),
+			("execution", "0300_task_layer_state_machines"),
+			("execution", "0301_task_layer_state_machines_state"),
 		])
 		.await;
 	let surviving: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM channel_attachments ORDER BY id")
@@ -9235,6 +9253,8 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0297_task_layer_storage"),
 			("execution", "0298_merge_topology_and_model_relations"),
 			("execution", "0299_task_layer_preservation_blocked"),
+			("execution", "0300_task_layer_state_machines"),
+			("execution", "0301_task_layer_state_machines_state"),
 		])
 		.await;
 	let tenant = "area-sleep";
@@ -9368,6 +9388,8 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0297_task_layer_storage"),
 			("execution", "0298_merge_topology_and_model_relations"),
 			("execution", "0299_task_layer_preservation_blocked"),
+			("execution", "0300_task_layer_state_machines"),
+			("execution", "0301_task_layer_state_machines_state"),
 		])
 		.await;
 	let asleep: Vec<bool> =
@@ -9501,6 +9523,8 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0297_task_layer_storage"),
 			("execution", "0298_merge_topology_and_model_relations"),
 			("execution", "0299_task_layer_preservation_blocked"),
+			("execution", "0300_task_layer_state_machines"),
+			("execution", "0301_task_layer_state_machines_state"),
 		])
 		.await;
 	fixture.tenant_root("area-merge").await;
@@ -9746,6 +9770,8 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0297_task_layer_storage"),
 			("execution", "0298_merge_topology_and_model_relations"),
 			("execution", "0299_task_layer_preservation_blocked"),
+			("execution", "0300_task_layer_state_machines"),
+			("execution", "0301_task_layer_state_machines_state"),
 		])
 		.await;
 
@@ -9906,6 +9932,8 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0297_task_layer_storage"),
 			("execution", "0298_merge_topology_and_model_relations"),
 			("execution", "0299_task_layer_preservation_blocked"),
+			("execution", "0300_task_layer_state_machines"),
+			("execution", "0301_task_layer_state_machines_state"),
 		])
 		.await;
 	fixture.tenant_root("thread-policy").await;
@@ -10604,6 +10632,8 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0297_task_layer_storage"),
 			("execution", "0298_merge_topology_and_model_relations"),
 			("execution", "0299_task_layer_preservation_blocked"),
+			("execution", "0300_task_layer_state_machines"),
+			("execution", "0301_task_layer_state_machines_state"),
 		])
 		.await;
 	let tenant = "call-owner";
