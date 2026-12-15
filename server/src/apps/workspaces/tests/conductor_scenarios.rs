@@ -2282,6 +2282,16 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 			json!({"content":"Use yen.","question":note["question"]}),
 		)
 	} else {
+		// The Node question can reach the Conductor as a message reference.
+		// Read its original record before answering with the question token.
+		let id = question
+			.message_id
+			.expect("Node question has a Thread record");
+		scenario
+			.responses
+			.lock()
+			.unwrap()
+			.push_back(call("thread_read", json!({"kind":"message","id":id})));
 		call(
 			"work_handoff",
 			json!({"instruction":"Use yen.","question":note["question"]}),
