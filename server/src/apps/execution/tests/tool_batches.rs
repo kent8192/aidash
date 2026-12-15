@@ -2387,12 +2387,12 @@ async fn post_memory_source(b: &Batching, token: &str, thread: Uuid, content: &s
 	let (status, posted) = common::post(
 		&b.app,
 		token,
-		&format!("{path}/messages"),
+		&format!("{path}/channel-messages"),
 		json!({"content":content,"idempotency_key":nonce}),
 	)
 	.await;
 	assert_eq!(status, 200, "{posted}");
-	assert_eq!(posted["sent"], true, "{posted}");
+	assert_eq!(posted["message"]["content"], content, "{posted}");
 
 	let (status, snapshot) = common::get(&b.app, token, &path).await;
 	assert_eq!(status, 200, "{snapshot}");
@@ -2412,6 +2412,7 @@ async fn post_memory_source(b: &Batching, token: &str, thread: Uuid, content: &s
 	assert!(matches.next().is_none(), "the source send key is unique");
 	assert_eq!(source["content"], content);
 	assert_eq!(source["thread_id"], json!(thread));
+	assert_eq!(source["id"], posted["message"]["id"]);
 	serde_json::from_value(source["id"].clone()).unwrap()
 }
 
