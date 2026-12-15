@@ -761,13 +761,26 @@ async fn responses_given_before_the_first_pass_still_count(
 	// B8: a never-evaluated queue read only the last 5 s, so the responses its
 	// items gave since they started were dropped when the first pass came late.
 	let (s, _) = open_queue(&fixture, 10, None).await;
-	let mut done = 0;
-	while responses(&s).await < 4 {
-		done += 1;
-		settled(&s, done).await;
-	}
-	tokio::time::sleep(std::time::Duration::from_secs(6)).await;
-	evaluate(&s).await;
+	let first = item_runs(&s, &queue(&s).await).await;
+	assert_eq!(first.len(), 4);
+	settled(&s, 4).await;
+	assert_eq!(responses(&s).await, 4);
+	// A loaded host may take longer than the 60 s lookback to drive four
+	// items. Place the actual accepted responses six seconds before the
+	// first pass, outside a single evaluation interval but inside that cap.
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	};
+	let finished = Utc::now();
+	let stamp = Query::update()
+		.table(Alias::new("inference_attempts"))
+		.value("finished_at", Expr::value(finished))
+		.and_where(Expr::col("run_id").is_in(first.values().map(|run| Expr::value(run.id))))
+		.and_where(Expr::col("outcome").eq("accepted"))
+		.and_where(Expr::col("throttle_status").is_null())
+		.to_string(PostgresQueryBuilder);
+	exec(&s, &stamp).await;
+	evaluate_at(&s, finished + Span::seconds(6)).await;
 	let q = queue(&s).await;
 	assert_eq!(
 		n(&q, "current_concurrency"),
