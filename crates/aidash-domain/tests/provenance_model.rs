@@ -82,10 +82,12 @@ enum Transition {
 		target: Target,
 		handoff: bool,
 	},
-	/// A Work Queue Delivery: an Item record's result reaches one recipient.
+	/// A Work Queue Delivery: an Item record's result leaves the Item, either to one
+	/// recipient Run or onto a Card link Thread whose Participants are the recipients.
 	WorkQueueDelivery {
 		record: usize,
 		recipient: usize,
+		card_link: bool,
 	},
 	/// A Run recalls a Built-in Memory fact whose source another Run wrote.
 	Recall {
@@ -191,11 +193,14 @@ impl ReferenceStateMachine for Plans {
 			),
 			(
 				2,
-				(0..records, 0..runs)
-					.prop_map(|(record, recipient)| Transition::WorkQueueDelivery {
-						record,
-						recipient,
-					})
+				(0..records, 0..runs, any::<bool>())
+					.prop_map(
+						|(record, recipient, card_link)| Transition::WorkQueueDelivery {
+							record,
+							recipient,
+							card_link,
+						},
+					)
 					.boxed(),
 			),
 			(
@@ -421,7 +426,11 @@ impl World {
 					subnode_handoff: handoff,
 				});
 			}
-			Transition::WorkQueueDelivery { record, recipient } => {
+			Transition::WorkQueueDelivery {
+				record,
+				recipient,
+				card_link,
+			} => {
 				let Some(record) = self.record(*record).cloned() else {
 					return;
 				};
@@ -430,10 +439,15 @@ impl World {
 				}
 				let recipient = self.runs[self.run(*recipient)].id;
 				let content = self.fresh(ContentKind::Message);
+				let audience = if *card_link {
+					Audience::Thread(THREAD)
+				} else {
+					Audience::Run(recipient)
+				};
 				self.publish(Publication {
 					content,
 					producer: record.publication.producer,
-					audience: Audience::Run(recipient),
+					audience,
 					subnode_handoff: false,
 				});
 			}
