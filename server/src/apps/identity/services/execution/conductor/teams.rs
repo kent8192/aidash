@@ -1747,6 +1747,9 @@ pub(super) async fn deliver_queue_notice(
 			target: aidash_domain::nodes::NodeAddress::parse(node)?,
 			content,
 		};
+		// The Fold releases the Node's pieces into runtime work. Journal that
+		// change in this transaction before NodeDelivery binds them by key.
+		state.append_item_progress(&mut **tx).await?;
 		state
 			.change(
 				&mut **tx,
@@ -3604,14 +3607,12 @@ async fn participate_inner(
 			team_settled = true;
 		}
 	}
-	// A request asks the Conductor to decide; the asking Participant must not
-	// finish its task first, because that completion would wake the Conductor
-	// ahead of the request's notice.
+	// Ask and Topology Request leave the current piece with its holder.
+	// The holder must wait for the answer even though the piece is still held.
 	let mut result = if team_settled {
 		json!({"sent":true,"team_settled":true,"dispatch":dispatch})
-	} else if !continue_work
-		&& !more_requests
-		&& matches!(op, "ask" | "pass" | "work_return" | "topology_request")
+	} else if matches!(op, "ask" | "topology_request")
+		|| (!continue_work && !more_requests && matches!(op, "pass" | "work_return"))
 	{
 		json!({"team_wait":true,"wait_seconds":3600,"dispatch":dispatch})
 	} else {

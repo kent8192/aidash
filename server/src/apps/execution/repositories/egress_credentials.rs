@@ -40,8 +40,8 @@ impl Owner<'_> {
 			.digest(URL_SAFE_NO_PAD.encode(Sha256::digest(token.as_bytes())))
 			.tenant(self.tenant.to_owned())
 			.kind(self.kind.to_owned())
-			.space_id(self.space)
-			.run_id(self.run)
+			.space(self.space)
+			.run(self.run)
 			.owner_id(self.id)
 			.subject(self.subject.map(str::to_owned))
 			.expires(self.expires)
@@ -89,7 +89,7 @@ pub(super) async fn lookup(store: &Store, token: &str) -> Result<EgressCredentia
 	{
 		return Err(Error::Unauthorized);
 	}
-	if let Some(run) = row.run_id {
+	if let Some(run) = row.run_id() {
 		use crate::apps::execution::models::Run;
 		use crate::apps::execution::services::states::{RunControl, RunPhase};
 		let active = Run::objects()

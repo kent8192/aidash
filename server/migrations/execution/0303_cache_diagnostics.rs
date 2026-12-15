@@ -2,8 +2,8 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0301_cache_diagnostics", "execution")
-		.add_dependency("execution", "0300_merge_topology_and_external_agent_tenant")
+	Migration::new("0303_cache_diagnostics", "execution")
+		.add_dependency("execution", "0302_egress_credential_relations")
 		.atomic(true)
 		.add_operation(Operation::CreateTable {
 			name: "cache_diagnostics".into(),

@@ -2,8 +2,8 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0302_cache_retention", "execution")
-		.add_dependency("execution", "0301_cache_diagnostics")
+	Migration::new("0304_cache_retention", "execution")
+		.add_dependency("execution", "0303_cache_diagnostics")
 		.database_only(true)
 		.atomic(true)
 		.add_operation(Operation::CreateIndex {
@@ -136,7 +136,7 @@ pub(super) fn migration() -> Migration {
 		})
 		// Forced RLS and Tenant policies require PostgreSQL-specific DDL.
 		.add_operation(Operation::RunSQL {
-			sql: include_str!("sql/forward/0302_cache_retention.sql").into(),
-			reverse_sql: Some(include_str!("sql/backward/0302_cache_retention.sql").into()),
+			sql: include_str!("sql/forward/0304_cache_retention.sql").into(),
+			reverse_sql: Some(include_str!("sql/backward/0304_cache_retention.sql").into()),
 		})
 }

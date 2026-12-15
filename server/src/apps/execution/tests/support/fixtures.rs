@@ -1074,10 +1074,13 @@ pub async fn decide_tool_call(
 	)
 	.await
 }
+
+const DEFAULT_CONTEXT_WINDOW: usize = 128_000;
+
 async fn bootstrap_environment(
 	f: &Federation,
 	app: &TestApplication,
-	endpoint: &str,
+	(endpoint, context_window): (&str, usize),
 	semantic: bool,
 	files: bool,
 	read_only_tool: bool,
@@ -1147,7 +1150,7 @@ async fn bootstrap_environment(
 		(
 			"model",
 			"model",
-			json!({"provider":"openai_compatible","model_id":"fixture","endpoint":format!("{endpoint}/v1"),"context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}),
+			json!({"provider":"openai_compatible","model_id":"fixture","endpoint":format!("{endpoint}/v1"),"context_window":context_window,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}),
 		),
 		(
 			"tool",
@@ -1202,8 +1205,16 @@ async fn bootstrap_with_policy(
 	read_only_tool: bool,
 	policy: Value,
 ) -> (Value, String, Uuid) {
-	let (policy, token) =
-		bootstrap_environment(f, app, endpoint, semantic, files, read_only_tool, policy).await;
+	let (policy, token) = bootstrap_environment(
+		f,
+		app,
+		(endpoint, DEFAULT_CONTEXT_WINDOW),
+		semantic,
+		files,
+		read_only_tool,
+		policy,
+	)
+	.await;
 	let node = tenant_roots::fixture_node_name("acme");
 	let (status, opened) = post(
 		app,
@@ -1304,10 +1315,20 @@ pub async fn bootstrap_subject(
 	app: &TestApplication,
 	endpoint: &str,
 ) -> (Value, String) {
+	bootstrap_subject_with_window(f, app, endpoint, DEFAULT_CONTEXT_WINDOW).await
+}
+
+#[allow(dead_code)]
+pub async fn bootstrap_subject_with_window(
+	f: &Federation,
+	app: &TestApplication,
+	endpoint: &str,
+	context_window: usize,
+) -> (Value, String) {
 	bootstrap_environment(
 		f,
 		app,
-		endpoint,
+		(endpoint, context_window),
 		false,
 		false,
 		false,
@@ -1463,7 +1484,7 @@ pub async fn bootstrap_conducted(
 	let (policy, token) = bootstrap_environment(
 		f,
 		app,
-		endpoint,
+		(endpoint, DEFAULT_CONTEXT_WINDOW),
 		false,
 		false,
 		false,
