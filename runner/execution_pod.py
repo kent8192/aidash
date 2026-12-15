@@ -803,8 +803,9 @@ class ExecutionPodController:
         import json
 
         if self._in_memory_spaces:
-            state = self._space_states.get(name)
-            return copy.deepcopy(state) if state is not None else None
+            with self.lock:
+                state = self._space_states.get(name)
+                return copy.deepcopy(state) if state is not None else None
         path = self._space_state_path(name)
         return json.loads(path.read_bytes()) if path.exists() else None
 
@@ -813,7 +814,8 @@ class ExecutionPodController:
         from control import save
 
         if self._in_memory_spaces:
-            self._space_states[name] = copy.deepcopy(state)
+            with self.lock:
+                self._space_states[name] = copy.deepcopy(state)
             return
         path = self._space_state_path(name)
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -821,7 +823,8 @@ class ExecutionPodController:
 
     def _delete_space_state_by_name(self, name):
         if self._in_memory_spaces:
-            self._space_states.pop(name, None)
+            with self.lock:
+                self._space_states.pop(name, None)
             return
         self._space_state_path(name).unlink(missing_ok=True)
 
@@ -923,6 +926,22 @@ class ExecutionPodController:
             return uid
         return self._pod_admitted_uid(scratch_space_id, pod)
 
+    def _patch_pod_annotations(self, name, expected_uid, annotations, *, ignore_conflict=False):
+        import json
+
+        kube = getattr(self.backend, 'kube', None)
+        if not callable(kube):
+            return
+        patch = {'metadata': {'uid': expected_uid, 'annotations': annotations}}
+        try:
+            result = kube(['patch', 'pod', name, '--type=merge', '-p', json.dumps(patch)], check=False)
+            if getattr(result, 'returncode', 0):
+                detail = (getattr(result, 'stderr', b'') or b'').decode(errors='replace').strip()
+                if not ('NotFound' in detail and ignore_conflict) and not (ignore_conflict and 'Conflict' in detail):
+                    log.warning('Failed to update Pod annotations on %s: %s', name, detail or result.returncode)
+        except Exception as error:
+            log.warning('Failed to update Pod annotations on %s: %s', name, error)
+
     def _set_admitted_uid(self, scratch_space_id, uid, image=None):
         from control import scratch_resource_name
 
@@ -955,14 +974,14 @@ class ExecutionPodController:
                         process_limit = None
             self._write_space_state_by_name(name, state)
         if self._in_memory_spaces and isinstance(uid, str) and uid:
-            self._annotate_pod(name, 'aidash.run/admitted-uid=' + uid)
+            annotations = {'aidash.run/admitted-uid': uid}
             if isinstance(node_uid, str) and node_uid:
-                self._annotate_pod(name, 'aidash.run/node-uid=' + node_uid)
+                annotations['aidash.run/node-uid'] = uid + '/' + node_uid
             if process_limit is not None:
-                self._annotate_pod(name, 'aidash.run/process-limit=' + str(process_limit))
+                annotations['aidash.run/process-limit'] = str(process_limit)
+            self._patch_pod_annotations(name, uid, annotations)
 
     def _clear_admitted_uid(self, scratch_space_id, expected_uid=None):
-        import json
         from control import scratch_resource_name
 
         with self.lock:
@@ -981,19 +1000,7 @@ class ExecutionPodController:
         if not expected_uid:
             self._annotate_pod(name, 'aidash.run/admitted-uid-', ignore_not_found=True)
             return
-        kube = getattr(self.backend, 'kube', None)
-        if not callable(kube):
-            return
-        patch = {'metadata': {'uid': expected_uid, 'annotations': {'aidash.run/admitted-uid': None}}}
-        try:
-            result = kube(['patch', 'pod', name, '--type=merge', '-p', json.dumps(patch)], check=False)
-            if getattr(result, 'returncode', 0):
-                detail = (getattr(result, 'stderr', b'') or b'').decode(errors='replace').strip()
-                if 'NotFound' not in detail and 'Conflict' not in detail:
-                    log.warning('Failed to clear Pod admission annotation on %s: %s',
-                                name, detail or result.returncode)
-        except Exception as error:
-            log.warning('Failed to clear Pod admission annotation on %s: %s', name, error)
+        self._patch_pod_annotations(name, expected_uid, {'aidash.run/admitted-uid': None}, ignore_conflict=True)
 
     def _prepare_exec(self, arguments):
         # The real Kubernetes transport frames helper code. In-process
@@ -2274,6 +2281,19 @@ print(json.dumps(r))'''
                 state['guard']['user_evidence'] = user_evidence
             self._write_space_state_by_name(name, state)
 
+    @staticmethod
+    def _recorded_node_uid(pod):
+        """Return the Node UID bound to this Pod's UID via `<pod_uid>/<node_uid>`, else None."""
+        meta = (pod or {}).get('metadata') or {}
+        pod_uid = meta.get('uid')
+        raw = (meta.get('annotations') or {}).get('aidash.run/node-uid')
+        if not isinstance(pod_uid, str) or not pod_uid or not isinstance(raw, str):
+            return None
+        prefix, sep, node_uid = raw.partition('/')
+        if sep != '/' or prefix != pod_uid or not node_uid or '/' in node_uid:
+            return None
+        return node_uid
+
     def _reconstruct_guard_from_pod(self, pod):
         """Derive the node guard binding from a live Task Pod and its Node after a Runner restart."""
         if not pod or self.before_admission(pod.get('status', {}), allow_evicted=True):
@@ -2304,7 +2324,7 @@ print(json.dumps(r))'''
                 continue
             node = self._get('node', node_name)
             node_uid = (node or {}).get('metadata', {}).get('uid')
-            recorded_node_uid = (meta.get('annotations') or {}).get('aidash.run/node-uid')
+            recorded_node_uid = self._recorded_node_uid(pod)
             if not node_uid or (recorded_node_uid and node_uid != recorded_node_uid):
                 return None
             return {
@@ -2345,8 +2365,7 @@ print(json.dumps(r))'''
             return None
         node = self._get('node', node_name)
         node_uid = (node or {}).get('metadata', {}).get('uid')
-        expected_uid = ((guard or {}).get('node_uid')
-                        or (((pod or {}).get('metadata') or {}).get('annotations') or {}).get('aidash.run/node-uid'))
+        expected_uid = (guard or {}).get('node_uid') or self._recorded_node_uid(pod)
         if not node_uid or (expected_uid and node_uid != expected_uid):
             return node_name
         return None

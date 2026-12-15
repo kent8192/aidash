@@ -824,14 +824,14 @@ class TaskPodServiceTest(unittest.TestCase):
                            scratch_space_id=key)
         ctrl._set_admitted_uid(key, pod_uid)
         self.assertEqual(pod['metadata']['annotations'].get('aidash.run/admitted-uid'), pod_uid)
-        self.assertEqual(pod['metadata']['annotations'].get('aidash.run/node-uid'), 'node-uid')
+        self.assertEqual(pod['metadata']['annotations'].get('aidash.run/node-uid'), pod_uid + '/node-uid')
 
         cluster.terminate_execution_pod = lambda _guard: {'termination_confirmed': False}
         with self.assertRaises(ExecutionPodError) as outage:
             manager.request(b['task_id'], '/v2/pods/stop', {'placement': b}, None)
         self.assertEqual(outage.exception.code, 'termination_unconfirmed')
         self.assertNotIn('aidash.run/admitted-uid', pod['metadata'].get('annotations', {}))
-        self.assertEqual(pod['metadata']['annotations'].get('aidash.run/node-uid'), 'node-uid')
+        self.assertEqual(pod['metadata']['annotations'].get('aidash.run/node-uid'), pod_uid + '/node-uid')
 
         # Rebuild controller and TaskPods: Pod must stay un-admitted for commands and files.
         manager.controllers.clear()
@@ -887,7 +887,12 @@ class TaskPodServiceTest(unittest.TestCase):
         ctrl = manager.controller(b)
         ctrl._record_guard(pod, 'execution', 'e' * 64, 1, scratch_space_id=key)
         ctrl._set_admitted_uid(key, pod_uid)
-        self.assertEqual(pod['metadata']['annotations'].get('aidash.run/node-uid'), 'node-uid')
+        self.assertEqual(pod['metadata']['annotations'].get('aidash.run/node-uid'), pod_uid + '/node-uid')
+        # Admission patch for another Pod UID must not overwrite this live Pod's annotations.
+        wrong_uid = str(uuid4())
+        ctrl._set_admitted_uid(key, wrong_uid)
+        self.assertEqual(pod['metadata']['annotations'].get('aidash.run/admitted-uid'), pod_uid)
+        self.assertEqual(pod['metadata']['annotations'].get('aidash.run/node-uid'), pod_uid + '/node-uid')
 
         # Replace node-a with a new Node UID while the Runner is down.
         cluster.put('nodes', {'metadata': {'name': 'node-a', 'uid': 'replacement-node-uid'}})
@@ -904,6 +909,97 @@ class TaskPodServiceTest(unittest.TestCase):
             [(e['kind'], e['node']) for e in restarted.observations(restarted.watch.boot, 0)['observations']],
             [('node_gone', 'node-a')],
         )
+
+    def test_mismatched_or_garbage_node_uid_annotation_never_triggers_node_gone(self):
+        import threading
+        from execution_pod import ExecutionPodError
+
+        bad_values = (
+            str(uuid4()) + '/wrong-node-uid',
+            'garbage-without-slash',
+            'not-empty/',
+            str(uuid4()) + '/a/b',
+        )
+        for bad in bad_values:
+            with self.subTest(annotation=bad):
+                b = binding()
+                key = allocation_key(b)
+                name = scratch_resource_name(key)
+                pod_uid = str(uuid4())
+                value = pod_uid + '/' if bad == 'not-empty/' else bad
+                cluster, manager = self._pod_lifecycle_cluster()
+                pod = cluster.put('pods', {
+                    'metadata': {
+                        'name': name,
+                        'uid': pod_uid,
+                        'labels': layer_labels(b),
+                        'annotations': {
+                            'aidash.run/task-placement': json.dumps(b, sort_keys=True),
+                            'aidash.run/epoch': '1',
+                            'aidash.run/node-uid': value,
+                        },
+                    },
+                    'spec': {
+                        'nodeName': 'node-a',
+                        'containers': [{'name': 'execution', 'image': 'execution:latest'}],
+                    },
+                    'status': {
+                        'phase': 'Running',
+                        'containerStatuses': [
+                            {'name': 'execution', 'containerID': 'containerd://' + ('f' * 64), 'ready': True},
+                        ],
+                    },
+                })
+                ctrl = manager.controller(b)
+                reconstructed = ctrl._reconstruct_guard_from_pod(pod)
+                self.assertIsNotNone(reconstructed)
+                self.assertEqual(reconstructed['node_uid'], 'node-uid')
+                calls = []
+                cluster.terminate_execution_pod = lambda g: calls.append(g) or {'termination_confirmed': False}
+                with self.assertRaises(ExecutionPodError) as err:
+                    manager.request(b['task_id'], '/v2/pods/stop', {'placement': b}, None)
+                self.assertEqual(err.exception.code, 'termination_unconfirmed')
+                self.assertEqual(len(calls), 1)
+                self.assertIn(name, cluster.pods)
+                self.assertEqual(manager.observations(manager.watch.boot, 0)['observations'], [])
+
+                cluster.terminate_execution_pod = lambda g: {'termination_confirmed': g['pod_uid'] == pod_uid}
+                self.assertEqual(manager.request(b['task_id'], '/v2/pods/stop', {'placement': b}, None), {'stopped': True})
+                self.assertNotIn(name, cluster.pods)
+                self.assertEqual(
+                    [(e['kind'], e['uid']) for e in manager.observations(manager.watch.boot, 0)['observations']],
+                    [('termination_confirmed', pod_uid)],
+                )
+
+        # Concurrent writes/deletes and _iter_space_states snapshot must never raise.
+        b = binding()
+        _, manager = self._pod_lifecycle_cluster()
+        ctrl = manager.controller(b)
+        errors = []
+
+        def writer():
+            try:
+                for idx in range(200):
+                    space_name = f'space-{idx % 10}'
+                    ctrl._write_space_state_by_name(space_name, {'scratch_space_id': space_name, 'last_command_at': 1.0})
+                    if idx % 3 == 0:
+                        ctrl._delete_space_state_by_name(space_name)
+            except Exception as exc:
+                errors.append(exc)
+
+        def reader():
+            try:
+                for _ in range(200):
+                    ctrl._iter_space_states()
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=writer), threading.Thread(target=writer), threading.Thread(target=reader)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(errors, [])
 
     def test_failed_stop_after_rebuild_sets_required_keys_and_retries_in_stop_idle(self):
         from execution_pod import ExecutionPodError
