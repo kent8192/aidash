@@ -5,8 +5,8 @@
 //! executes these parameterless queries inside the authorized Tenant's read-only RLS scope.
 //! Cache identities are digests; prompts, salts, leases and raw context are excluded.
 use reinhardt::query::{
-	Alias, Expr, IntoIden, JoinType, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
-	SelectStatement, SimpleExpr, TableRef,
+	Alias, Expr, ExprTrait, IntoIden, JoinType, Order, PostgresQueryBuilder, Query,
+	QueryStatementBuilder, SelectStatement, SimpleExpr, TableRef,
 };
 
 /// Every prompt-free Usage Record column, excluding leases. Estimation error is
@@ -47,11 +47,44 @@ const USAGE_COLUMNS: &[&str] = &[
 ];
 
 pub(super) fn inference_usage() -> String {
+	usage_query(false)
+}
+
+fn usage_query(single_run: bool) -> String {
 	let mut row = Query::select();
-	row.columns(USAGE_COLUMNS.iter().map(|name| Alias::new(*name)))
-		.from(Alias::new("inference_usage"))
-		.order_by(Alias::new("created_at"), Order::Asc)
-		.order_by(Alias::new("attempt_id"), Order::Asc);
+	for name in USAGE_COLUMNS {
+		if *name == "purpose" {
+			row.expr_as(
+				crate::apps::execution::models::cache::cache_purpose(),
+				Alias::new("purpose"),
+			);
+		} else {
+			row.column((Alias::new("u"), Alias::new(*name)));
+		}
+	}
+	// Preserve the full attempt inventory, including gaps. Export only the
+	// measurement fields, never the HMAC witnesses used by the next request.
+	row.expr_as(
+		SimpleExpr::FunctionCall(
+			"jsonb_extract_path".into_iden(),
+			vec![
+				Expr::col(("d", "body")).into(),
+				Expr::value("evidence").into(),
+			],
+		),
+		Alias::new("cache_diagnostic"),
+	)
+	.from_as(Alias::new("inference_usage"), Alias::new("u"))
+	.join(
+		JoinType::LeftJoin,
+		TableRef::table_alias(Alias::new("cache_diagnostics"), Alias::new("d")),
+		Expr::col(("d", "attempt_id")).equals(("u", "attempt_id")),
+	)
+	.order_by(("u", "created_at"), Order::Asc)
+	.order_by(("u", "attempt_id"), Order::Asc);
+	if single_run {
+		row.and_where(Expr::col(("u", "run_id")).eq(Expr::value(uuid::Uuid::nil())));
+	}
 	json_rows(row.to_owned())
 }
 
@@ -207,6 +240,7 @@ fn run_recovery() -> String {
 pub(super) fn document() -> serde_json::Value {
 	serde_json::json!({
 		"inference_usage": inference_usage(),
+		"inference_usage_for_run": usage_query(true),
 		"decision_attempts": decision_attempts(),
 		"memory_model_attempts": memory_model_attempts(),
 		"generation_embedding_usage": generation_embedding_usage(),

@@ -219,6 +219,8 @@ pub const TABLES: &[Table] = &[
 	table("execution", "inbox", DeploymentWide),
 	table("execution", "inference_attempts", TenantOwned),
 	table("execution", "inference_progress", TenantOwned),
+	table("execution", "cache_diagnostics", TenantOwned),
+	table("execution", "cache_daily", TenantOwned),
 	table("execution", "inference_usage", TenantOwned),
 	table("execution", "model_calls", TenantOwned),
 	table("execution", "invocations", TenantOwned),

@@ -279,7 +279,7 @@ def fixture_ledger_endpoint(fixture_endpoint, override):
     return override
 
 
-def local_usage_reader_for(database_url, container=None):
+def local_usage_reader_for(database_url, container=None, diagnostics_binary=None):
     """Read only the specified Run from a loopback PostgreSQL bench using psql."""
     parsed = urllib.parse.urlsplit(database_url)
     if (parsed.scheme not in ("postgres", "postgresql") or parsed.hostname not in ("localhost", "127.0.0.1", "::1")
@@ -309,12 +309,26 @@ def local_usage_reader_for(database_url, container=None):
         names = [*connection, "PGOPTIONS"]
         command = ["docker", "exec", "-i", *[part for name in names for part in ("-e", name)], container, *command]
 
+    # A binary from the instrumented revision emits the authorized Query
+    # statement. Legacy controls without that table keep their original read.
+    diagnostic_query = None
+    placeholder = str(uuid.UUID(int=0))
+    if diagnostics_binary:
+        document = json.loads(checked([str(Path(diagnostics_binary).resolve(strict=True)),
+                                      "diagnostics", "evaluation"], cwd=ROOT / "server",
+                                     env={"PATH": os.environ["PATH"], "TOKIO_WORKER_THREADS": "2"}))
+        diagnostic_query = document["inference_usage_for_run"]
+        if diagnostic_query.count(placeholder) != 1:
+            raise ValueError("invalid Run diagnostic template")
+
     def read(run_id):
         run_id = str(uuid.UUID(run_id))
         query = ("SELECT row_to_json(u) FROM (SELECT attempt_id, run_id, created_at, purpose, outcome, "
                  "input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, "
                  "estimated_tokens, cost_nanocredits FROM inference_usage "
                  f"WHERE run_id = '{run_id}'::uuid ORDER BY created_at, attempt_id) u;\n")
+        if diagnostic_query:
+            query = diagnostic_query.replace(placeholder, run_id) + ";\n"
         env = {"PATH": os.environ.get("PATH", ""), **connection,
                "PGOPTIONS": "-c default_transaction_read_only=on -c statement_timeout=30000"}
         try:
@@ -931,7 +945,7 @@ def live(args, read_json=None, transport=None, clock=time.monotonic, sleep=time.
                                        runner.binding_guard(args.tenant, credential["provider"],
                                                             (binding["provider_credential_id"], binding["revision"]), subject),
                                        execution_seed=args.execution_seed,
-                                       usage_reader=local_usage_reader_for(args.usage_database_url, getattr(args, "usage_psql_container", None)) if getattr(args, "usage_database_url", None) else None,
+                                       usage_reader=local_usage_reader_for(args.usage_database_url, getattr(args, "usage_psql_container", None), getattr(args, "usage_diagnostics_binary", None)) if getattr(args, "usage_database_url", None) else None,
                                        auxiliary=auxiliary, approve_fixture_tools=fixture_endpoint is not None,
                                        side_effect_reader=(lambda run_id: runner.read_fixture_ledger(ledger_endpoint, run_id))
                                        if ledger_endpoint is not None else None)
@@ -1059,6 +1073,7 @@ def main(argv=None):
     usage_url = live_command.add_mutually_exclusive_group()
     usage_url.add_argument("--usage-database-url", help="local bench PostgreSQL URL for read-only Run usage (requires psql); do not use production")
     usage_url.add_argument("--usage-database-url-env", help="environment variable holding the local bench URL (keeps credentials out of command arguments)")
+    live_command.add_argument("--usage-diagnostics-binary", help="instrumented aidash binary emitting the prompt-free Run usage query")
     live_command.add_argument("--usage-psql-container", help="use psql inside this local container with the specified certificate files and matching published port")
     live_command.add_argument("--tenant", required=True)
     live_command.add_argument("--token-env", default="AIDASH_EVALUATION_TOKEN", help="Variable containing a Host Access token for a Deployment Administrator")

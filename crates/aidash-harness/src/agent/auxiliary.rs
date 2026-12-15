@@ -37,6 +37,10 @@ impl Executor<'_> {
 			retry_key,
 		} = call;
 		let provider = self.environment.provider(config.clone())?;
+		let scope = match &request.cache_scope {
+			Some(scope) => Some(scope.clone()),
+			None => self.environment.cache_scope(run).await.ok(),
+		};
 		if let Some(guard) = guard {
 			guard.inference().await?;
 		}
@@ -94,6 +98,17 @@ impl Executor<'_> {
 				None => std::future::pending().await,
 			}
 		};
+		let progress = cache::Silent(
+			cache::prepare(
+				store,
+				run,
+				attempt,
+				scope,
+				UsagePurpose::Auxiliary,
+				Some(purpose),
+			)
+			.await,
+		);
 		let result = tokio::select! {
 			biased;
 			interrupted = self.environment.wait_for_inference_interruption(run.id, run.included_input_seq()) => {
@@ -102,7 +117,7 @@ impl Executor<'_> {
 			error = recheck => Err(error),
 			// An auxiliary call has no turn in which the model could correct broken
 			// arguments (#1193).
-			result = provider.infer(request, &aidash_application::ports::NoProgress) => {
+			result = provider.infer(request, &progress) => {
 				result.and_then(aidash_application::model_calls::require_parsed_arguments)
 			}
 		};
@@ -126,6 +141,14 @@ impl Executor<'_> {
 		let recorded = store
 			.complete_model_call(run, attempt, &usage_outcome(&result), outcome)
 			.await;
+		cache::record(
+			store,
+			run,
+			attempt,
+			progress.0.as_ref(),
+			&usage_outcome(&result),
+		)
+		.await;
 		let resumed = visibility.resume().await;
 		if let Some(reservation) = reservation
 			&& let Some(response) = settled_usage(&result)

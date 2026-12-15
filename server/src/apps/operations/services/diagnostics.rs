@@ -102,7 +102,11 @@ mod tests {
 		assert!(!query.contains("WHERE"), "{query}");
 		assert!(!query.contains(":'"), "{query}");
 		assert!(
-			query.contains("ORDER BY \"created_at\" ASC, \"attempt_id\" ASC"),
+			query.contains("ORDER BY \"u\".\"created_at\" ASC, \"u\".\"attempt_id\" ASC"),
+			"{query}"
+		);
+		assert!(
+			query.contains("cache_diagnostic") && query.contains("LEFT JOIN"),
 			"{query}"
 		);
 		assert!(!query.contains("lease_token"), "{query}");

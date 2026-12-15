@@ -420,6 +420,25 @@ pub trait ExecutionStore: Send + Sync {
 		token: Uuid,
 		dispatch: &UsageDispatch,
 	) -> Result<()>;
+	/// Best-effort diagnostic reads and writes use a different transaction
+	/// from dispatch and settlement. A missing adapter cannot certify a hit.
+	async fn previous_cache_request(
+		&self,
+		_run: &Run,
+		_attempt: Uuid,
+		_purpose: aidash_domain::provider::usage::UsagePurpose,
+		_role: Option<aidash_domain::model_call::Purpose>,
+	) -> Result<aidash_domain::provider::cache::Previous> {
+		Ok(aidash_domain::provider::cache::Previous::Gap)
+	}
+	async fn record_cache_diagnostic(
+		&self,
+		_run: &Run,
+		_attempt: Uuid,
+		_diagnostic: &aidash_domain::provider::cache::Diagnostic,
+	) -> Result<()> {
+		Ok(())
+	}
 	/// Complete a dispatched Usage Record at most once. A record already marked
 	/// unknown by a later dispatch stays unchanged.
 	async fn complete_usage_record(

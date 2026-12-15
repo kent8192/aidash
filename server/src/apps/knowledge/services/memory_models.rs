@@ -26,6 +26,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use uuid::Uuid;
+mod cache;
 mod origins;
 use origins::{Authorities, OriginLease};
 
@@ -1254,9 +1255,24 @@ impl Models {
 				.await
 			})
 			.await?;
+		let observation = cache::Observation::new(
+			&self.store,
+			&scope,
+			progress,
+			self.work_run,
+			model_call.id,
+			self.store
+				.cache_salt
+				.as_ref()
+				.map(|keys| aidash_domain::projection::CacheScope {
+					tenant: tenant.clone(),
+					key_version: keys.current(),
+				}),
+		)
+		.await;
 		let response = tokio::time::timeout(
 			std::time::Duration::from_secs(u64::from(self.policy.bounds.max_call_seconds)),
-			provider.infer(request, progress),
+			provider.infer(request, &observation),
 		)
 		.await
 		// Keep the application error until its terminal provider facts have
@@ -1268,6 +1284,13 @@ impl Models {
 			Ok(response) => Some(response),
 			Err(error) => error.terminal_usage(),
 		};
+		observation
+			.record(
+				&self.store,
+				&scope,
+				observed.map(|response| &response.reported),
+			)
+			.await;
 		let recorded = crate::apps::execution::models::subnode_journal::batch::transaction!(
 			&self.store.control_pool,
 			&scope,

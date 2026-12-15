@@ -413,10 +413,22 @@ impl ResponsesProvider {
 				session.as_deref(),
 			);
 			let started = std::time::Instant::now();
-			let response = tokio::time::timeout(stall, call.json(&body).send())
-				.await
-				.map_err(|_| Error::InferenceStalled)?
-				.map_err(crate::keyless::send_error)?;
+			let response = tokio::time::timeout(
+				stall,
+				call.header(reqwest::header::CONTENT_TYPE, "application/json")
+					.body(super::cache::encode(
+						&body,
+						request,
+						&self.config.provider,
+						session.as_deref(),
+						self.cache_salt.as_ref(),
+						progress,
+					)?)
+					.send(),
+			)
+			.await
+			.map_err(|_| Error::InferenceStalled)?
+			.map_err(crate::keyless::send_error)?;
 			metrics::histogram!("aidash_model_response_headers_seconds")
 				.record(started.elapsed().as_secs_f64());
 			if response.status().is_success() {
@@ -574,7 +586,15 @@ impl ResponsesProvider {
 				access.endpoint.trim_end_matches('/')
 			))
 			.timeout(deadline)
-			.json(&body);
+			.header(reqwest::header::CONTENT_TYPE, "application/json")
+			.body(super::cache::encode(
+				&body,
+				request,
+				&self.config.provider,
+				session.as_deref(),
+				self.cache_salt.as_ref(),
+				progress,
+			)?);
 		if !access.bearer.expose_secret().is_empty() {
 			call = call.bearer_auth(access.bearer.expose_secret());
 		}

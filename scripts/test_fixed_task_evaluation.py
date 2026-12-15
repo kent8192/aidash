@@ -1058,6 +1058,20 @@ class CacheReuseTest(unittest.TestCase):
             self.assertIn(name, args[0])
         self.assertNotIn("secret", " ".join(args[0]))
 
+    def test_prefix_metrics_preserve_unknowns_and_unique_attempts(self):
+        start = {"attempt_id": "attempt1", "purpose": "main", "outcome": "dispatched"}
+        first = dict(start, outcome="completed", input_tokens=1000, cache_read_tokens=0)
+        retry = dict(first, attempt_id="attempt2", cache_read_tokens=1000, cache_diagnostic={
+            "violation": True, "required_bytes": 1024, "preserved_bytes": None})
+        usage = evaluation.summarize_usage([start, first, first, retry])
+        self.assertEqual(usage["attempts"], 2)
+        self.assertEqual(usage["cache_reuse"]["prefix_metrics"]["hit"]["rate"], 0.5)
+        self.assertEqual(usage["cache_reuse"]["prefix_metrics"]["preservation"]["verdict"], "miss")
+        with self.assertRaises(ValueError):
+            evaluation.summarize_usage([dict(start, outcome="unknown"), first])
+        with self.assertRaises(ValueError):
+            evaluation.summarize_usage([dict(first, cache_read_tokens=1001)])
+
     def test_cache_metrics_distinguish_preservation_and_reuse(self):
         attempt = {"purpose": "main", "input_tokens": 21000, "cache_read_tokens": 6000,
                    "cache_diagnostic": {"required_bytes": 80000, "preserved_bytes": 80000,
@@ -1096,6 +1110,12 @@ class CacheReuseTest(unittest.TestCase):
         missing["cache_diagnostic"]["pre_dispatch_rejection"] = True
         missing.update(outcome="rejected", input_tokens=None, cache_read_tokens=None)
         self.assertEqual(hit()["rate"], .96)
+        # Only the explicit local class is proof when no diagnostic survived.
+        del missing["cache_diagnostic"]
+        missing.update(rejection_class="not_dispatched")
+        self.assertEqual(hit()["rate"], .96)
+        missing.update(rejection_class="provider_rejected")
+        self.assertIsNone(hit()["rate"])
         empty = evaluation.cache_reuse([])["prefix_metrics"]
         self.assertTrue(all(r["verdict"] == "insufficient" for r in empty.values()))
 

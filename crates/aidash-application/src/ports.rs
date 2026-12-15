@@ -1,4 +1,5 @@
 //! Ports describe atomic business operations, not database query syntax.
+pub mod cache;
 use crate::tenancy::TenancyScope;
 use crate::{Result, authorization::Snapshot};
 use aidash_domain::policy::{Decision, Evaluation, PolicyBundle};
@@ -51,6 +52,10 @@ pub trait ModelCatalog: Send + Sync {
 /// Receives sanitized Inference Progress while an adapter streams. `offer`
 /// never blocks inference; implementations coalesce or drop under pressure.
 pub trait InferenceProgressSink: Send + Sync {
+	/// Present only for an instrumented Native inference.
+	fn cache_probe(&self) -> Option<&cache::CacheProbe> {
+		None
+	}
 	fn offer(&self, progress: aidash_domain::provider::progress::InferenceProgress);
 
 	/// Optional capture of the body sent by the provider adapter. No transport

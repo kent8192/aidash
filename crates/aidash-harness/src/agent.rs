@@ -1262,6 +1262,11 @@ impl<'a> Executor<'a> {
 			}
 			return blocked;
 		}
+		let summary_cache_scope = if request.cache_scope.is_none() {
+			self.environment.cache_scope(run).await.ok()
+		} else {
+			None
+		};
 		// Release the authority transaction and pause visibility checks during provider I/O.
 		if let Some(guard) = guard {
 			guard.suspend().await?;
@@ -1300,6 +1305,17 @@ impl<'a> Executor<'a> {
 				},
 			)
 			.await?;
+		let progress = cache::Silent(
+			cache::prepare(
+				store,
+				run,
+				attempt.id,
+				request.cache_scope.clone().or(summary_cache_scope),
+				UsagePurpose::Summary,
+				Some(aidash_domain::model_call::Purpose::CompactionSummary),
+			)
+			.await,
+		);
 		// Only cancellation interrupts a summary: no input sequence is newer
 		// than `i64::MAX`, and new input does not change the summarized range.
 		let result = tokio::select! {
@@ -1309,7 +1325,7 @@ impl<'a> Executor<'a> {
 				Err(error) => Err(error),
 			},
 			// A summary has no turn in which the model could correct broken arguments (#1193).
-			result = provider.infer(request, &aidash_application::ports::NoProgress) => result.and_then(aidash_application::model_calls::require_parsed_arguments),
+			result = provider.infer(request, &progress) => result.and_then(aidash_application::model_calls::require_parsed_arguments),
 		};
 		// Persist provider facts before resuming authorization or validating the
 		// summary. Refusal, truncation and post-I/O revocation still incur work.
@@ -1321,6 +1337,14 @@ impl<'a> Executor<'a> {
 				aidash_application::model_calls::outcome(&result),
 			)
 			.await;
+		cache::record(
+			store,
+			run,
+			attempt.id,
+			progress.0.as_ref(),
+			&usage_outcome(&result),
+		)
+		.await;
 		let resumed = visibility.resume().await;
 		if let Some(reservation) = reservation
 			&& let Some(response) = settled_usage(&result)
@@ -2793,8 +2817,16 @@ impl<'a> Executor<'a> {
 				}
 				let started = tokio::time::Instant::now();
 				let capture = store.closing_prefix_enabled(run).await.unwrap_or(false);
-				let progress = progress::ProgressBuffer::withholding_text(started, false)
+				let mut progress = progress::ProgressBuffer::withholding_text(started, false)
 					.with_request_capture(capture);
+				progress.cache = cache::prepare(store, run, attempt.0, request.cache_scope.clone(), UsagePurpose::Main, None).await;
+				if let Some(probe) = &mut progress.cache {
+					probe.index = index.clone();
+					probe.skills = instruction_fragments.iter()
+						.filter(|(slot,_)| slot.ends_with("skills"))
+						.map(|(_,text)| text.clone()).collect();
+					probe.compactions = u64::from(context.compactions);
+				}
 				// Summary text may depend on a source revoked while the provider
 				// runs, and stored progress is served live and on replay. Such a
 				// Run's progress is held until the sources are rechecked after
@@ -2869,6 +2901,7 @@ impl<'a> Executor<'a> {
 					Inference::Superseded => UsageOutcome::Unknown,
 				};
 				let recorded = store.complete_usage_record(run, attempt.0, &outcome).await;
+				cache::record(store, run, attempt.0, progress.cache.as_ref(), &outcome).await;
 				let result = match inference {
 					Inference::Response(response) => {
 						let mut response = *response;
@@ -5903,6 +5936,7 @@ fn summary_dependencies(
 
 mod approval;
 mod auxiliary;
+mod cache;
 mod completion;
 mod duty_script;
 mod external_agent;

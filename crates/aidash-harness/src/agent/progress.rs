@@ -1,6 +1,8 @@
 //! Display-only Inference Progress of one attempt. Offers never block or fail
 //! the provider call; stored batches stay within the per-item bound.
-use aidash_application::ports::{InferenceProgressSink, execution::ExecutionStore};
+use aidash_application::ports::{
+	InferenceProgressSink, cache::CacheProbe, execution::ExecutionStore,
+};
 use aidash_domain::{
 	Run,
 	provider::progress::{
@@ -30,6 +32,7 @@ pub(super) struct ProgressBuffer {
 	/// not displayed; tool-call assembly progress still is.
 	withhold_text: bool,
 	pending: Mutex<Pending>,
+	pub(super) cache: Option<CacheProbe>,
 	wire_request: Option<Mutex<Option<aidash_domain::memory::closing::WireRequest>>>,
 	wake: Notify,
 }
@@ -57,6 +60,7 @@ impl ProgressBuffer {
 			started,
 			withhold_text,
 			pending: Mutex::new(Pending::default()),
+			cache: None,
 			wire_request: None,
 			wake: Notify::new(),
 		}
@@ -140,6 +144,10 @@ impl ProgressBuffer {
 }
 
 impl InferenceProgressSink for ProgressBuffer {
+	fn cache_probe(&self) -> Option<&CacheProbe> {
+		self.cache.as_ref()
+	}
+
 	fn offer_request(
 		&self,
 		wire: aidash_domain::model::WireApi,

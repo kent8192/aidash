@@ -364,7 +364,9 @@ def consistency_errors(result, corpus, memory_corpus):
             expected_usage = summarize_usage(None if usage["source"] == "unavailable" else usage["records"])
             if "cache_reuse" not in usage:
                 expected_usage.pop("cache_reuse")  # Older saved manifests predate this measurement.
-        except (KeyError, TypeError, AttributeError):
+            elif "prefix_metrics" not in usage["cache_reuse"] and not any("cache_diagnostic" in r for r in usage["records"]):
+                expected_usage["cache_reuse"].pop("prefix_metrics")
+        except (KeyError, TypeError, AttributeError, ValueError):
             expected_usage = None
         if not json_equal(usage, expected_usage):
             errors.append(f"$.runs: {run['key']} has a usage summary that differs from its Usage Records")
@@ -1442,7 +1444,10 @@ def prefix_metrics(records):
     observations = []
     for record in records or ():
         diagnostic = record.get("cache_diagnostic") or {}
-        if record.get("outcome") == "rejected" and diagnostic.get("pre_dispatch_rejection") is True:
+        if (record.get("outcome") == "rejected"
+                and (record.get("rejection_class") == "not_dispatched"
+                     or diagnostic.get("pre_dispatch_rejection") is True)
+                and record.get("input_tokens") is None and record.get("cache_read_tokens") is None):
             continue
         observations.append((record, diagnostic))
 
@@ -1477,13 +1482,16 @@ def prefix_metrics(records):
                 "rate": numerator / denominator if denominator and not unknown else None,
                 "lower_bound": lower, "verdict": verdict}
 
+    preservation = ratio(((d.get("preserved_bytes"), d.get("required_bytes"), None)
+                          for _, d in observations), 100)
+    if any(d.get("violation") is True for _, d in observations):
+        preservation["verdict"] = "miss"
     return {
         "hit": ratio(((r.get("cache_read_tokens"), r.get("input_tokens"), d.get("input_upper_bound"))
                       for r, d in observations), 95),
         "reuse": ratio(((d.get("reused_tokens"), d.get("eligible_tokens"), d.get("eligible_upper_bound"))
                         for _, d in observations), 99),
-        "preservation": ratio(((d.get("preserved_bytes"), d.get("required_bytes"), None)
-                               for _, d in observations), 100),
+        "preservation": preservation,
     }
 
 
@@ -1514,8 +1522,27 @@ def cache_reuse(records):
             "reuse_at_least_999_share": sum(c["reuse"] >= 0.999 for c in eligible) / len(eligible) if eligible else None}
 
 
+def settled_attempts(records):
+    """Use one durable usage row per attempt, keeping distinct retry IDs."""
+    if records is None:
+        return None
+    unique = {}
+    for index, record in enumerate(records):
+        key = record.get("attempt_id") or index
+        previous = unique.get(key)
+        if previous is not None and previous != record:
+            # A dispatched row can be followed by exactly one terminal state.
+            # An unknown left by lease takeover cannot accept a late response.
+            if (previous.get("outcome") != "dispatched" or record.get("outcome") == "dispatched"
+                    or any(previous.get(k) != record.get(k) for k in ("run_id", "purpose", "model_id"))):
+                raise ValueError("conflicting inference attempt settlement")
+        unique[key] = record
+    return list(unique.values())
+
+
 def summarize_usage(records):
     """Summarize Usage Records without turning unknown values into zero (ADR 0018)."""
+    records = settled_attempts(records)
     if records is None:
         empty = {"known": 0, "unknown": 0}
         return {"source": "unavailable", "attempts": 0, "outcomes": {}, "input_tokens": dict(empty),

@@ -18,6 +18,7 @@ use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 use std::sync::Arc;
 
+mod cache;
 pub mod cache_salt;
 pub use cache_salt::{CacheSaltKey, CacheSaltKeys};
 mod provider_activity;
@@ -664,7 +665,8 @@ impl ModelProvider for OpenRouterProvider {
 			// Override only inference, including response-body reads. Other HTTP
 			// traffic retains the shared client's timeout and connection policy.
 			.timeout(deadline)
-			.json(&body);
+			.header(reqwest::header::CONTENT_TYPE, "application/json")
+			.body(cache::encode(&body, &request, &self.config.provider, session.as_deref(), self.cache_salt.as_ref(), progress)?);
 			if !access.bearer.expose_secret().is_empty() {
 				call = call.bearer_auth(access.bearer.expose_secret());
 			}

@@ -609,6 +609,29 @@ impl ExecutionStore for RunStore {
 			.await
 			.map_err(Into::into)
 	}
+	async fn previous_cache_request(
+		&self,
+		run: &Run,
+		attempt: Uuid,
+		purpose: aidash_domain::provider::usage::UsagePurpose,
+		role: Option<aidash_domain::model_call::Purpose>,
+	) -> Result<aidash_domain::provider::cache::Previous> {
+		self.store
+			.previous_cache_request(&self.scope, run.id, attempt, purpose, role)
+			.await
+			.map_err(Into::into)
+	}
+	async fn record_cache_diagnostic(
+		&self,
+		run: &Run,
+		attempt: Uuid,
+		diagnostic: &aidash_domain::provider::cache::Diagnostic,
+	) -> Result<()> {
+		self.store
+			.record_cache_diagnostic(&self.scope, run.id, attempt, diagnostic)
+			.await
+			.map_err(Into::into)
+	}
 	async fn complete_usage_record(
 		&self,
 		run: &Run,

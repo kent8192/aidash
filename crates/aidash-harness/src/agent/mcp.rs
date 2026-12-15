@@ -672,6 +672,7 @@ impl Executor<'_> {
 		.with_retry_key(key);
 		let provider = self.environment.provider(model.clone())?;
 		let attempt = InferenceAttemptId::new();
+		let scope = self.environment.cache_scope(run).await.ok();
 		let reservation = call.guard.admit_inference(attempt.0, &request).await?;
 		let dispatched = store
 			.record_usage_dispatch(
@@ -725,8 +726,17 @@ impl Executor<'_> {
 			}
 			return Err(error);
 		}
-		let progress =
+		let mut progress =
 			progress::ProgressBuffer::withholding_text(tokio::time::Instant::now(), true);
+		progress.cache = cache::prepare(
+			store,
+			run,
+			attempt.0,
+			scope,
+			UsagePurpose::Auxiliary,
+			Some(aidash_domain::model_call::Purpose::McpSampling),
+		)
+		.await;
 		let result = tokio::select! {
 			// Sampling has no turn in which the model could correct broken arguments (#1193).
 			result = provider.infer(request, &progress) => result.and_then(aidash_application::model_calls::require_parsed_arguments),
@@ -765,6 +775,7 @@ impl Executor<'_> {
 				},
 			)
 			.await?;
+		cache::record(store, run, attempt.0, progress.cache.as_ref(), &outcome).await;
 		if let Some(reservation) = reservation {
 			match &result {
 				Ok(response) => reservation.settle(response).await?,

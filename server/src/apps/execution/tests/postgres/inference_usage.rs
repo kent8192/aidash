@@ -176,6 +176,43 @@ async fn usage_records_complete_once_and_stale_dispatches_become_unknown(
 		usage_row(&store, completed.attempt).await,
 		unreported("dispatched", None, false)
 	);
+	// A duplicate insert fails in its own transaction. The Usage Record
+	// still settles and charges exactly once below.
+	use aidash_domain::provider::cache::{Diagnostic, Previous};
+	let diagnostic = Diagnostic {
+		snapshot: Default::default(),
+		evidence: Default::default(),
+	};
+	assert!(matches!(
+		store
+			.previous_cache_request(&ACME, run.id, completed.attempt, UsagePurpose::Main, None)
+			.await
+			.unwrap(),
+		Previous::First
+	));
+	store
+		.record_cache_diagnostic(&ACME, run.id, completed.attempt, &diagnostic)
+		.await
+		.unwrap();
+	assert!(
+		store
+			.record_cache_diagnostic(&ACME, run.id, completed.attempt, &diagnostic)
+			.await
+			.is_err()
+	);
+	let other = aidash_application::tenancy::TenancyScope::tenant("unrelated").unwrap();
+	assert!(
+		store
+			.record_cache_diagnostic(&other, run.id, completed.attempt, &diagnostic)
+			.await
+			.is_err()
+	);
+	assert!(
+		store
+			.previous_cache_request(&other, run.id, completed.attempt, UsagePurpose::Main, None)
+			.await
+			.is_err()
+	);
 	assert!(
 		store
 			.complete_usage_record(
@@ -236,6 +273,15 @@ async fn usage_records_complete_once_and_stale_dispatches_become_unknown(
 		.record_usage_dispatch(&ACME, &run, token, &interrupted)
 		.await
 		.unwrap();
+	let Previous::Known(previous) = store
+		.previous_cache_request(&ACME, run.id, interrupted.attempt, UsagePurpose::Main, None)
+		.await
+		.unwrap()
+	else {
+		panic!("missing previous request");
+	};
+	assert_eq!(previous.attempt, completed.attempt);
+	assert_eq!((previous.input, previous.output), (Some(120), Some(30)));
 	let rejected = dispatch(token);
 	store
 		.record_usage_dispatch(&ACME, &run, token, &rejected)
@@ -262,6 +308,13 @@ async fn usage_records_complete_once_and_stale_dispatches_become_unknown(
 		unreported("unknown", None, true)
 	);
 
+	assert!(matches!(
+		store
+			.previous_cache_request(&ACME, run.id, rejected.attempt, UsagePurpose::Main, None)
+			.await
+			.unwrap(),
+		Previous::Gap
+	));
 	// A provider rejection keeps its class and no counts.
 	assert!(
 		store
@@ -882,10 +935,36 @@ async fn summary_usage_is_independent_from_main_and_keeps_prompt_free_evidence(
 	cleanup(store, &url, &schema).await;
 }
 
-// Compile the production query document at its owning boundary without a
-// test-only visibility export from the operations app.
-#[path = "../../../operations/services/diagnostics/evaluation.rs"]
-mod evaluation_queries;
+// Use the registered command so this also exercises the production joins
+// and the same CLI used by the offline evaluator and operators.
+async fn diagnostics(args: &[&str], stdin: Option<String>) -> serde_json::Value {
+	use tokio::io::AsyncWriteExt as _;
+	let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_aidash"));
+	command
+		.arg("diagnostics")
+		.args(args)
+		.env_clear()
+		.env("TOKIO_WORKER_THREADS", "2")
+		.kill_on_drop(true)
+		.stdin(std::process::Stdio::piped())
+		.stdout(std::process::Stdio::piped())
+		.stderr(std::process::Stdio::piped());
+	let mut child = command.spawn().unwrap();
+	if let Some(text) = stdin {
+		let mut pipe = child.stdin.take().unwrap();
+		pipe.write_all(text.as_bytes()).await.unwrap();
+	}
+	let output = tokio::time::timeout(std::time::Duration::from_secs(20), child.wait_with_output())
+		.await
+		.unwrap()
+		.unwrap();
+	assert!(
+		output.status.success(),
+		"{}",
+		String::from_utf8_lossy(&output.stderr)
+	);
+	serde_json::from_slice(&output.stdout).unwrap()
+}
 
 /// Evaluation diagnostics execute against the migrated schema, preserve unknown
 /// costs and recovery evidence, and obey the caller's Tenant RLS scope.
@@ -927,7 +1006,7 @@ async fn evaluation_export_keeps_usage_and_recovery_without_private_context(
 		.complete_usage_record(&ACME, &run, attempt.attempt, &UsageOutcome::Unknown)
 		.await
 		.unwrap();
-	let document = evaluation_queries::document();
+	let document = diagnostics(&["evaluation"], None).await;
 	let mut exported = serde_json::Map::new();
 	let mut tx = store.pool.begin(&ACME).await.unwrap();
 	for (table, query) in document.as_object().unwrap() {
@@ -1034,7 +1113,7 @@ async fn summary_dispatch_proof_is_atomic_and_independent_from_compaction_outcom
 			if historical { None } else { Some(dispatched) },
 		);
 	}
-	let document = evaluation_queries::document();
+	let document = diagnostics(&["evaluation"], None).await;
 	let mut tx = store.pool.begin(&ACME).await.unwrap();
 	let journals: Vec<serde_json::Value> = aidash_server::database::native::query_scalar(
 		document["context_compaction_attempts"].as_str().unwrap(),
@@ -1449,4 +1528,104 @@ async fn retried_model_calls_record_late_usage_once_under_the_original_owner(
 	assert_eq!(accepted.0, "accepted");
 	assert_eq!(accepted.1["input_tokens"], json!(15));
 	assert_eq!(ledger(&store).await, (100_000, 0));
+}
+
+/// Time advances only inside this fixture schema. Usage remains authoritative
+/// after both retention boundaries. The daily row has no linkable witness.
+#[rstest::rstest]
+#[tokio::test]
+async fn cache_evidence_rolls_up_once_and_expires_independently_of_usage(
+	#[future(awt)]
+	#[from(store)]
+	fixture: StoreFixture,
+) {
+	use aidash_domain::provider::cache::{
+		Cause, DAILY_DAYS, DETAIL_DAYS, Diagnostic, Evidence, Totals,
+	};
+	use chrono::{Duration, Utc};
+
+	async fn bodies(store: &Store, table: &str, run: Uuid) -> Vec<serde_json::Value> {
+		let sql = Query::select()
+			.column(Alias::new("body"))
+			.from(Alias::new(table))
+			.and_where(Expr::col("run_id").eq(Expr::value(run)))
+			.to_string(PostgresQueryBuilder);
+		sqlx::query_scalar(&sql)
+			.fetch_all(store.pool.fixture_driver())
+			.await
+			.unwrap()
+	}
+	let (store, url, schema) = fixture.parts();
+	let token = Uuid::new_v4();
+	let run = leased_run(&store, token).await;
+	let attempt = dispatch(token);
+	store
+		.record_usage_dispatch(&ACME, &run, token, &attempt)
+		.await
+		.unwrap();
+	let mut diagnostic = Diagnostic {
+		snapshot: Default::default(),
+		evidence: Evidence {
+			cause: Cause::Compaction,
+			lost_tokens: Some(8000),
+			eligible_tokens: Some(12000),
+			reused_tokens: Some(6000),
+			required_bytes: Some(100),
+			preserved_bytes: Some(100),
+			..Default::default()
+		},
+	};
+	diagnostic.snapshot.summary_bytes = 47;
+	store
+		.record_cache_diagnostic(&ACME, run.id, attempt.attempt, &diagnostic)
+		.await
+		.unwrap();
+	assert!(
+		store
+			.complete_usage_record(
+				&ACME,
+				&run,
+				attempt.attempt,
+				&UsageOutcome::Completed(ReportedUsage {
+					input_tokens: Some(21000),
+					cache_read_tokens: Some(6000),
+					..Default::default()
+				})
+			)
+			.await
+			.unwrap()
+	);
+	let usage = usage_row(&store, attempt.attempt).await;
+	let now = Utc::now();
+	assert_eq!(
+		store
+			.prune_cache_diagnostics(now + Duration::days(DETAIL_DAYS - 1))
+			.await
+			.unwrap(),
+		0
+	);
+	assert_eq!(bodies(&store, "cache_diagnostics", run.id).await.len(), 1);
+	let later = now + Duration::days(DETAIL_DAYS + 1);
+	assert_eq!(store.prune_cache_diagnostics(later).await.unwrap(), 1);
+	assert_eq!(store.prune_cache_diagnostics(later).await.unwrap(), 0);
+	assert!(bodies(&store, "cache_diagnostics", run.id).await.is_empty());
+	let rows = bodies(&store, "cache_daily", run.id).await;
+	assert_eq!(rows.len(), 1);
+	let totals: Totals = serde_json::from_value(rows[0].clone()).unwrap();
+	assert_eq!(totals.attempts, 1);
+	assert_eq!(totals.summary_bytes, 47);
+	assert_eq!(totals.lost_tokens[&Cause::Compaction], 8000);
+	assert_eq!(totals.reuse.report(99).rate, Some(0.5));
+	assert_eq!(totals.hit.report(95).denominator, 21000);
+	assert_eq!(totals.preservation.report(100).rate, Some(1.0));
+	for field in ["digest", "history", "session", "snapshot", "previous"] {
+		assert!(!rows[0].to_string().contains(field));
+	}
+	store
+		.prune_cache_diagnostics(now + Duration::days(DAILY_DAYS + 1))
+		.await
+		.unwrap();
+	assert!(bodies(&store, "cache_daily", run.id).await.is_empty());
+	assert_eq!(usage_row(&store, attempt.attempt).await, usage);
+	cleanup(store, &url, &schema).await;
 }

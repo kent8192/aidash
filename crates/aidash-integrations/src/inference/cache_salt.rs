@@ -90,6 +90,17 @@ impl CacheSaltKeys {
 		Ok(format!("{SESSION_ID_PREFIX}{}", hex(mac)))
 	}
 
+	/// Derive an independent versioned key. A session id, cache salt or
+	/// diagnostic from another Tenant cannot act as a prefix witness.
+	pub(super) fn diagnostic_key(&self, scope: &CacheScope) -> Result<Hmac<Sha256>> {
+		let mut mac = self.mac(scope)?;
+		mac.update(b"aidash:cache-diagnostic:v1\0");
+		mac.update(&scope.key_version.to_be_bytes());
+		mac.update(scope.tenant.as_bytes());
+		Hmac::<Sha256>::new_from_slice(&mac.finalize().into_bytes())
+			.map_err(|_| Error::Invalid("invalid diagnostic key".into()))
+	}
+
 	fn mac(&self, scope: &CacheScope) -> Result<Hmac<Sha256>> {
 		self.keys.get(&scope.key_version).cloned().ok_or_else(|| {
 			Error::Invalid(format!(

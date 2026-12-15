@@ -900,6 +900,16 @@ impl RuntimeTasks {
 							}
 						}
 						for _ in 0..16 {
+							match retention.prune_cache_diagnostics(chrono::Utc::now()).await {
+								Ok(pruned) if pruned > 0 => continue,
+								Ok(_) => break,
+								Err(_) => {
+									tracing::warn!("cache evidence retention cleanup failed");
+									break;
+								}
+							}
+						}
+						for _ in 0..16 {
 							match retention.prune_inference_progress().await {
 								Ok(pruned) if pruned > 0 => continue,
 								Ok(_) => break,
