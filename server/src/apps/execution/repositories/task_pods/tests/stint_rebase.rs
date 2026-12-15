@@ -1,9 +1,5 @@
-//! A Stint Rebase (#1426) on the Task Layer machines (#1731): a live Pod is
-//! quiesced, which ends its incarnation like any `pod_gone`, and the Layer is
-//! then read from its volume. A Runner refusal pins the Task to its previous
-//! Space Base, and the next Stint retries. The Runner never adopts a
-//! placement, so nothing here depends on a lapsed lease. A Stowed Layer has
-//! no volume: its Rebase and its Fold read the saved copy.
+//! Stint start pins a live Layer until the outbox has stopped the idle Pod
+//! and saved its copy. Placement, Fold and Rebase read from the blob store.
 use super::{final_completion::running, *};
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::deliverable::Completion;
@@ -14,7 +10,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 /// How the stub Runner answers.
 #[derive(Clone, Copy)]
 enum Behavior {
-	/// Quiesces an idle Pod and streams an empty Layer as the checkpoint.
+	/// Quiesce an idle Pod and stream a file in its checkpoint.
 	Answers,
 	/// Refuses every layer route as `stale_generation`.
 	Refuses,
@@ -85,9 +81,9 @@ async fn runner(behavior: Arc<Mutex<Behavior>>) -> (String, Calls) {
 						"application/json",
 						json!({"quiescent":true}).to_string().into_bytes(),
 					),
-					// An empty tar archive: the Layer changed nothing.
+
 					(Behavior::Answers, "layer/checkpoint") => {
-						(200, "application/x-tar", vec![0_u8; 1024])
+						(200, "application/x-tar", tar(&[("work/shared/saved.txt", b"saved")]))
 					}
 					(_, other) => panic!("unexpected Runner route {other}"),
 				};
@@ -172,6 +168,16 @@ impl Rig {
 			_blobs: blobs,
 			_runner: runner,
 		}
+	}
+
+	async fn dispatch(&self) {
+		// The first pass may claim the snapshot while the stop is still in flight.
+		outbox::run_layer_now(&self.store, self.layer().await.id)
+			.await
+			.unwrap();
+		outbox::run_layer_now(&self.store, self.layer().await.id)
+			.await
+			.unwrap();
 	}
 
 	async fn place(&self) -> TaskPlacement {
@@ -345,7 +351,7 @@ impl Rig {
 
 #[rstest::rstest]
 #[tokio::test]
-async fn a_rebase_quiesces_a_live_pod_and_reads_the_stopped_volume(
+async fn rebase_pins_until_the_outbox_stops_the_idle_pod_and_saves_a_copy(
 	#[future] database: DatabaseFixture,
 ) {
 	let db = database.await;
@@ -356,8 +362,13 @@ async fn a_rebase_quiesces_a_live_pod_and_reads_the_stopped_volume(
 	let before = rig.layer().await;
 	rig.advance_base(&first.base_manifest).await;
 
+	let first_stint = Uuid::new_v4();
+	assert_eq!(rig.start(first_stint).await, [stint::RUNNER_PIN_NOTICE]);
+	assert_eq!(rig.layer().await.base_version_id, before.base_version_id);
+	assert!(calls.lock().unwrap().is_empty());
+	rig.dispatch().await;
+	assert_eq!(rig.start(first_stint).await, [stint::RUNNER_PIN_NOTICE]);
 	let notices = rig.start(Uuid::new_v4()).await;
-
 	assert!(notices.is_empty(), "{notices:?}");
 	let layer = rig.layer().await;
 	assert_ne!(layer.base_version_id, before.base_version_id);
@@ -391,41 +402,129 @@ async fn a_runner_refusal_pins_the_stint_and_the_next_stint_retries(
 	rig.advance_base(&first.base_manifest).await;
 	let stint = Uuid::new_v4();
 
-	// Quiesce is refused on the live Pod; it keeps running.
-	let notices = rig.start(stint).await;
-	assert_eq!(notices, [stint::RUNNER_PIN_NOTICE]);
-	let layer = rig.layer().await;
-	assert_eq!(layer.base_version_id, before.base_version_id);
-	assert_eq!(layer.space_ancestor_id, before.space_ancestor_id);
-	assert_eq!(layer.last_stint_id, Some(stint));
-	let pod = rig.pod().await;
-	assert_eq!(
-		(pod.generation, pod.state.as_str()),
-		(first.fence.pod_generation.get() as i64, "running")
-	);
-	assert_eq!(calls.lock().unwrap().len(), 1);
-	// The same Stint answers from its record and does not call the Runner again.
 	assert_eq!(rig.start(stint).await, [stint::RUNNER_PIN_NOTICE]);
-	assert_eq!(calls.lock().unwrap().len(), 1);
+	assert!(calls.lock().unwrap().is_empty());
+	rig.dispatch().await;
+	assert_eq!(rig.pod().await.state, "running");
+	assert_eq!(rig.layer().await.base_version_id, before.base_version_id);
+	let attempted = calls.lock().unwrap().len();
+	assert!(attempted > 0);
+	assert_eq!(rig.start(stint).await, [stint::RUNNER_PIN_NOTICE]);
+	assert_eq!(calls.lock().unwrap().len(), attempted);
 
-	// A lost Pod skips quiesce, and the snapshot is refused.
 	rig.lose(&first).await;
-	let second = Uuid::new_v4();
-	assert_eq!(rig.start(second).await, [stint::RUNNER_PIN_NOTICE]);
+	assert_eq!(rig.start(Uuid::new_v4()).await, [stint::RUNNER_PIN_NOTICE]);
 	assert_eq!(
-		calls.lock().unwrap().last().map(|c| c.0.clone()),
-		Some("layer/checkpoint".to_owned())
+		rig.layer().await.space_ancestor_id,
+		before.space_ancestor_id
 	);
-	let layer = rig.layer().await;
-	assert_eq!(layer.base_version_id, before.base_version_id);
-	assert_eq!(layer.space_ancestor_id, before.space_ancestor_id);
-
-	// The Runner answers again; the pinned Task Layer takes in the Space Base
-	// at the next Stint.
 	*behavior.lock().unwrap() = Behavior::Answers;
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	lifecycle::apply(
+		&mut tx,
+		first.layer_id,
+		&Event::Tick,
+		Utc::now() + chrono::Duration::minutes(1),
+	)
+	.await
+	.unwrap();
+	// Make the command queued by the advanced clock due to the outbox.
+	crate::database::native::query(
+		&Query::update()
+			.table("execution_task_layer_commands")
+			.value_expr("next_attempt_at", Expr::value(Utc::now()))
+			.and_where(Expr::col("layer_id").eq(Expr::value(first.layer_id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	rig.dispatch().await;
 	let notices = rig.start(Uuid::new_v4()).await;
 	assert!(notices.is_empty(), "{notices:?}");
 	assert_ne!(rig.layer().await.base_version_id, before.base_version_id);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn completion_resumes_fold_after_outbox_saves_the_live_layer(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let (url, calls) = runner(Arc::new(Mutex::new(Behavior::Answers))).await;
+	let rig = Rig::new(&db, &url).await;
+	let first = rig.place().await;
+	rig.run(&first).await;
+	rig.complete().await;
+	assert!(rig.layer().await.fold_pending);
+	assert!(calls.lock().unwrap().is_empty());
+	assert!(rig.current_files().await.is_empty());
+	rig.dispatch().await;
+	assert!(!rig.layer().await.fold_pending);
+	assert_eq!(
+		rig.current_files().await.get("shared/saved.txt"),
+		Some(&Digest::from_bytes(sha2::Sha256::digest(b"saved").into()))
+	);
+	assert_eq!(calls.lock().unwrap().len(), 1);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn child_waits_once_then_mounts_the_saved_parent_copy(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let (url, calls) = runner(Arc::new(Mutex::new(Behavior::Answers))).await;
+	let mut rig = Rig::new(&db, &url).await;
+	rig.settings.cpu = 4;
+	rig.settings.memory_bytes = 8 << 30;
+	rig.settings.capacity_bytes = 128 << 30;
+	let first = rig.place().await;
+	rig.run(&first).await;
+	let parent = rig.store.task(&rig.scope, rig.task).await.unwrap();
+	let child = running(&rig.store, &rig.scope, parent.thread_id, Some(parent.id)).await;
+	for _ in 0..2 {
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		let result = try_place(
+			&rig.store,
+			&mut tx,
+			"acme",
+			rig.space,
+			child.id,
+			&rig.settings,
+		)
+		.await
+		.unwrap();
+		assert!(matches!(result, Err(PlacementWait::Checkpoint)));
+		tx.commit().await.unwrap();
+	}
+	assert!(calls.lock().unwrap().is_empty());
+	rig.dispatch().await;
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let placed = try_place(
+		&rig.store,
+		&mut tx,
+		"acme",
+		rig.space,
+		child.id,
+		&rig.settings,
+	)
+	.await
+	.unwrap()
+	.unwrap();
+	tx.commit().await.unwrap();
+	let files = fold::load_base(
+		&rig.store,
+		"acme",
+		&placed.base_manifest,
+		placed.manifest_bytes,
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		files.get("shared/saved.txt"),
+		Some(&Digest::from_bytes(sha2::Sha256::digest(b"saved").into()))
+	);
+	assert_eq!(calls.lock().unwrap().len(), 1);
 }
 
 #[rstest::rstest]

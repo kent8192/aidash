@@ -111,10 +111,12 @@ async fn save_again_retries_unsaved_layer_and_enforces_state_and_authority(
 	)
 	.await;
 	for attempt in 1..=SAVE_ATTEMPTS {
-		let key = CheckpointKey::Final(rig.slot(layer).await.layer.task_generation);
+		let task_generation = rig.slot(layer).await.layer.task_generation;
+		let key = CheckpointKey::Final(task_generation);
 		rig.step(
 			layer,
 			Event::SaveFailed {
+				task_generation,
 				checkpoint: key,
 				counted: true,
 			},
