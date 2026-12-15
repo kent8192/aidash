@@ -1270,6 +1270,32 @@ class CacheReuseTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             evaluation.summarize_usage([dict(first, cache_read_tokens=1001)])
 
+    def test_unattributed_reads_still_limit_reuse(self):
+        partial = {"purpose": "main", "input_tokens": 21000, "cache_read_tokens": 6000,
+                   "cache_diagnostic": {"cause": "new_input", "required_bytes": 40000,
+                                        "preserved_bytes": 40000, "eligible_tokens": 20000}}
+        rates = evaluation.prefix_metrics([partial])
+        reuse = rates["reuse"]
+        self.assertIsNone(reuse["rate"])
+        self.assertEqual(reuse["unknown"], 1)
+        self.assertEqual(reuse["lower_bound"], 0)
+        self.assertEqual(reuse["upper_bound"], 0.3)
+        self.assertEqual(reuse["verdict"], "miss")
+        self.assertEqual(rates["preservation"]["verdict"], "pass")
+        known = {"purpose": "main", "input_tokens": 5000, "cache_read_tokens": 5000,
+                 "cache_diagnostic": {"eligible_tokens": 5000, "reused_tokens": 5000}}
+        pooled = evaluation.prefix_metrics([partial, known])["reuse"]
+        self.assertEqual(pooled["lower_bound"], 5000 / 25000)
+        self.assertEqual(pooled["upper_bound"], 11000 / 25000)
+        self.assertEqual(pooled["verdict"], "miss")
+        # With only an upper limit on eligibility, the optimistic outcome
+        # includes exactly the 6,000 observed reads and no other new input.
+        partial["cache_diagnostic"] = {"eligible_upper_bound": 20000}
+        known["cache_diagnostic"]["eligible_tokens"] = 10000
+        pooled = evaluation.prefix_metrics([partial, known])["reuse"]
+        self.assertEqual(pooled["lower_bound"], 5000 / 30000)
+        self.assertEqual(pooled["upper_bound"], 11000 / 16000)
+
     def test_cache_metrics_distinguish_preservation_and_reuse(self):
         attempt = {"purpose": "main", "input_tokens": 21000, "cache_read_tokens": 6000,
                    "cache_diagnostic": {"required_bytes": 80000, "preserved_bytes": 80000,

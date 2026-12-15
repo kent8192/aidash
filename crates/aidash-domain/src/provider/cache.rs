@@ -164,24 +164,24 @@ impl Evidence {
 	/// none of it) was read from cache. Partial reads on a changed request
 	/// still require provider range evidence.
 	pub fn with_usage(&mut self, input: Option<u64>, read: Option<u64>) {
-		// A witness is subordinate to settlement. An attribution larger
-		// than the total observed reads cannot certify a reuse rate.
+		// An inconsistent attribution invalidates the reuse evidence. A
+		// missing attribution alone still leaves a usable upper bound.
 		if self
 			.reused_tokens
 			.is_some_and(|n| n > read.unwrap_or_default())
 			|| matches!((input, read), (Some(size), Some(n)) if n > size)
 		{
 			self.reused_tokens = None;
+			self.eligible_tokens = None;
+			self.eligible_upper_bound = None;
 			if self.cause == Cause::ProviderMiss {
 				self.cause = Cause::Unknown;
 			}
+			return;
 		}
 		let Some(read) = read else {
 			return;
 		};
-		if input.is_some_and(|input| read > input) {
-			return;
-		}
 		if read == 0 {
 			self.reused_tokens = Some(0);
 		} else if !self.violation
@@ -239,6 +239,14 @@ pub struct Counter {
 	numerator: u64,
 	denominator: u64,
 	allowance: u64,
+	/// Part of the allowance that could not have been read, even with
+	/// perfect attribution. Older daily rows have no such proof.
+	#[serde(default)]
+	unread: u64,
+	/// Of those unread tokens, the portion only bounded above. It need
+	/// not occur in the denominator of the most optimistic observation.
+	#[serde(default)]
+	optional: u64,
 	unknown: u64,
 	unbounded: bool,
 	violation: bool,
@@ -267,6 +275,16 @@ pub struct Rate {
 
 impl Counter {
 	fn observe(&mut self, numerator: Option<u64>, denominator: Option<u64>, bound: Option<u64>) {
+		self.observe_capped(numerator, denominator, bound, None);
+	}
+
+	fn observe_capped(
+		&mut self,
+		numerator: Option<u64>,
+		denominator: Option<u64>,
+		bound: Option<u64>,
+		read_cap: Option<u64>,
+	) {
 		if matches!((numerator, denominator), (Some(n), Some(d)) if n > d)
 			|| bound.is_some_and(|limit| {
 				numerator.is_some_and(|n| n > limit) || denominator.is_some_and(|d| d > limit)
@@ -292,14 +310,26 @@ impl Counter {
 			(None, Some(0)) => (),
 			_ => {
 				self.unknown += 1;
-				match denominator
-					.or(bound)
-					.and_then(|v| self.allowance.checked_add(v))
-				{
-					Some(value) => self.allowance = value,
-					None => self.unbounded = true,
-				}
+				let Some(size) = denominator.or(bound) else {
+					self.unbounded = true;
+					return;
+				};
+				let unread = size.saturating_sub(read_cap.unwrap_or(size));
+				self.add_allowance(size, unread, if denominator.is_none() { unread } else { 0 });
 			}
+		}
+	}
+
+	fn add_allowance(&mut self, size: u64, unread: u64, optional: u64) {
+		if optional > unread || unread > size {
+			self.unbounded = true;
+		} else if let Some(total) = self.allowance.checked_add(size) {
+			// Both subsets fit whenever their combined enclosing allowance fits.
+			self.allowance = total;
+			self.unread += unread;
+			self.optional += optional;
+		} else {
+			self.unbounded = true;
 		}
 	}
 
@@ -308,11 +338,7 @@ impl Counter {
 		self.unknown += other.unknown;
 		self.unbounded |= other.unbounded;
 		self.violation |= other.violation;
-		if let Some(value) = self.allowance.checked_add(other.allowance) {
-			self.allowance = value;
-		} else {
-			self.unbounded = true;
-		}
+		self.add_allowance(other.allowance, other.unread, other.optional);
 	}
 
 	pub fn report(&self, threshold: u8) -> Rate {
@@ -320,11 +346,13 @@ impl Counter {
 		let d = u128::from(self.denominator);
 		let allowance = u128::from(self.allowance);
 		let total = d + allowance;
+		let best_reads = n + allowance - u128::from(self.unread);
+		let best_total = total - u128::from(self.optional);
 		let target = total * u128::from(threshold);
 		let bounded = !self.unbounded && total > 0;
 		let verdict = if self.violation
 			|| threshold == 100 && n < d
-			|| bounded && (n + allowance) * 100 < target
+			|| bounded && best_reads * 100 < best_total * u128::from(threshold)
 		{
 			Verdict::Miss
 		} else if bounded && d > 0 && n * 100 >= target {
@@ -338,7 +366,7 @@ impl Counter {
 			unknown: self.unknown,
 			rate: (self.unknown == 0 && d > 0).then(|| n as f64 / d as f64),
 			lower_bound: bounded.then(|| n as f64 / total as f64),
-			upper_bound: bounded.then(|| (n + allowance) as f64 / total as f64),
+			upper_bound: (bounded && best_total > 0).then(|| best_reads as f64 / best_total as f64),
 			verdict,
 		}
 	}
@@ -388,8 +416,12 @@ impl Totals {
 			return;
 		}
 		self.hit.observe(read, input, e.input_upper_bound);
-		self.reuse
-			.observe(e.reused_tokens, e.eligible_tokens, e.eligible_upper_bound);
+		self.reuse.observe_capped(
+			e.reused_tokens,
+			e.eligible_tokens,
+			e.eligible_upper_bound,
+			read,
+		);
 		self.preservation
 			.observe(e.preserved_bytes, e.required_bytes, None);
 		self.preservation.violation |= e.violation;
@@ -586,6 +618,61 @@ mod tests {
 		assert_eq!(totals.reuse.report(99).rate, Some(expected));
 		assert_eq!(totals.preservation.report(100).verdict, Verdict::Pass);
 		assert_eq!(totals.hit.report(95).denominator, 21_000);
+	}
+
+	#[rstest]
+	fn observed_reads_bound_unknown_reuse_even_after_daily_rollup() {
+		let mut day = Totals::default();
+		day.observe(
+			Some(21_000),
+			Some(6_000),
+			Some(&Evidence {
+				eligible_tokens: Some(20_000),
+				required_bytes: Some(40_000),
+				preserved_bytes: Some(40_000),
+				cause: Cause::NewInput,
+				..Default::default()
+			}),
+			None,
+		);
+		let observed = day.reuse.report(99);
+		assert_eq!(observed.rate, None);
+		assert_eq!(observed.unknown, 1);
+		assert_eq!(observed.lower_bound, Some(0.0));
+		assert_eq!(observed.upper_bound, Some(0.3));
+		assert_eq!(observed.verdict, Verdict::Miss);
+		assert_eq!(day.preservation.report(100).verdict, Verdict::Pass);
+
+		let saved = serde_json::to_vec(&day).unwrap();
+		let mut combined = Totals::default();
+		combined.merge(&serde_json::from_slice(&saved).unwrap());
+		combined.observe(
+			Some(5_000),
+			Some(5_000),
+			Some(&Evidence {
+				eligible_tokens: Some(5_000),
+				reused_tokens: Some(5_000),
+				..Default::default()
+			}),
+			None,
+		);
+		let report = combined.reuse.report(99);
+		assert_eq!(report.lower_bound, Some(5_000.0 / 25_000.0));
+		assert_eq!(report.upper_bound, Some(11_000.0 / 25_000.0));
+		assert_eq!(report.verdict, Verdict::Miss);
+	}
+
+	#[rstest]
+	fn an_eligibility_limit_does_not_require_all_unread_tokens_to_be_eligible() {
+		let mut bounded = Counter::default();
+		bounded.observe_capped(None, None, Some(20_000), Some(6_000));
+		let mut pooled = Counter::default();
+		pooled.observe(Some(5_000), Some(10_000), None);
+		pooled.merge(&bounded);
+		let rate = pooled.report(99);
+		assert_eq!(rate.lower_bound, Some(5_000.0 / 30_000.0));
+		assert_eq!(rate.upper_bound, Some(11_000.0 / 16_000.0));
+		assert_eq!(rate.verdict, Verdict::Miss);
 	}
 
 	#[rstest]

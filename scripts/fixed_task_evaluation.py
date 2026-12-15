@@ -1488,9 +1488,10 @@ def settled_cache_evidence(record):
     read, size = record.get("cache_read_tokens"), record.get("input_tokens")
     if ((evidence.get("reused_tokens") or 0) > (read or 0)
             or read is not None and size is not None and read > size):
-        evidence = dict(evidence, reused_tokens=None)
+        evidence = dict(evidence, reused_tokens=None, eligible_tokens=None, eligible_upper_bound=None)
         if evidence.get("cause") == "provider_miss":
             evidence["cause"] = "unknown"
+        return evidence
     if not evidence or read is None:
         return evidence
     eligible = evidence.get("eligible_tokens")
@@ -1519,10 +1520,10 @@ def prefix_metrics(records):
         observations.append((record, settled_cache_evidence(record)))
 
     def ratio(pairs, threshold):
-        numerator = denominator = allowance = unknown = 0
+        numerator = denominator = allowance = unknown = unread = optional = 0
         bounded = True
-        for read, size, limit in pairs:
-            for count in (read, size, limit):
+        for read, size, limit, read_cap in pairs:
+            for count in (read, size, limit, read_cap):
                 if count is not None and (type(count) is not int or count < 0):
                     raise ValueError("invalid cache evidence count")
             if limit is not None and any(value is not None and value > limit for value in (read, size)):
@@ -1539,28 +1540,37 @@ def prefix_metrics(records):
                     bounded = False
                 else:
                     allowance += upper
+                    if read_cap is not None:
+                        # Total reads constrain attribution, but only a known
+                        # denominator forces the unread portion to be present.
+                        difference = max(0, upper - read_cap)
+                        unread += difference
+                        if size is None:
+                            optional += difference
         total = denominator + allowance
+        best_reads = numerator + allowance - unread
+        best_total = total - optional
         lower = numerator / total if bounded and total else None
-        upper = (numerator + allowance) / total if bounded and total else None
+        upper = best_reads / best_total if bounded and best_total else None
         verdict = "insufficient"
         if lower is not None and denominator and numerator * 100 >= threshold * total:
             verdict = "pass"
-        elif (bounded and total and (numerator + allowance) * 100 < threshold * total
+        elif (bounded and best_total and best_reads * 100 < threshold * best_total
               or threshold == 100 and numerator < denominator):
             verdict = "miss"
         return {"numerator": numerator, "denominator": denominator, "unknown": unknown,
                 "rate": numerator / denominator if denominator and not unknown else None,
                 "lower_bound": lower, "upper_bound": upper, "verdict": verdict}
 
-    preservation = ratio(((d.get("preserved_bytes"), d.get("required_bytes"), None)
+    preservation = ratio(((d.get("preserved_bytes"), d.get("required_bytes"), None, None)
                           for _, d in observations), 100)
     if any(d.get("violation") is True for _, d in observations):
         preservation["verdict"] = "miss"
     return {
-        "hit": ratio(((r.get("cache_read_tokens"), r.get("input_tokens"), d.get("input_upper_bound"))
+        "hit": ratio(((r.get("cache_read_tokens"), r.get("input_tokens"), d.get("input_upper_bound"), None)
                       for r, d in observations), 95),
-        "reuse": ratio(((d.get("reused_tokens"), d.get("eligible_tokens"), d.get("eligible_upper_bound"))
-                        for _, d in observations), 99),
+        "reuse": ratio(((d.get("reused_tokens"), d.get("eligible_tokens"), d.get("eligible_upper_bound"),
+                         r.get("cache_read_tokens")) for r, d in observations), 99),
         "preservation": preservation,
     }
 
