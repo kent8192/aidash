@@ -678,6 +678,10 @@ impl PodOperationRepository for Repository<'_> {
 			tx.commit().await?;
 			return Ok(false);
 		};
+		if state == "prepared" && prior["pod_status"].is_string() {
+			tx.commit().await?;
+			return Ok(false);
+		}
 		// A stale send must not restore `dispatch_pending`. A receipt is marked by
 		// `pod_status`. A send whose outcome is unknown clears the flag without a
 		// receipt, so the next pass polls before it sends again. Submission

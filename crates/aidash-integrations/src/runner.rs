@@ -20,6 +20,17 @@ pub struct RunnerHttp {
 	pub tls: RunnerTls,
 }
 const MAX_RUNNER_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+fn request_timeout(path: &str) -> Duration {
+	Duration::from_secs(if path.starts_with("/v2/pods/") {
+		1900
+	} else if path.starts_with("/v2/") {
+		30
+	} else if matches!(path, "/v3/task-pool/reconcile" | "/v3/task-pods/expand") {
+		60
+	} else {
+		10
+	})
+}
 impl RunnerHttp {
 	async fn raw_request(
 		&self,
@@ -28,13 +39,7 @@ impl RunnerHttp {
 		body: Option<&Value>,
 	) -> Result<(reqwest::StatusCode, Value)> {
 		let client = self.tls.client(&self.endpoint).await?;
-		let timeout = Duration::from_secs(if path.starts_with("/v2/pods/") {
-			1900
-		} else if path.starts_with("/v2/") {
-			30
-		} else {
-			10
-		});
+		let timeout = request_timeout(path);
 		let method = reqwest::Method::from_bytes(method.as_bytes())
 			.map_err(|_| Error::Invalid("invalid runner method".into()))?;
 		let mut request = client

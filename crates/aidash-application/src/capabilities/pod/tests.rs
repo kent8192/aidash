@@ -42,6 +42,7 @@ pub(crate) struct Runtime {
 	pub(crate) previews: Mutex<Vec<PreviewStartRequest>>,
 	/// The answer to a refusal; none answers with a transport error.
 	pub(crate) refusal: Mutex<Option<CommandRefusal>>,
+	pub(crate) fence: Mutex<Option<aidash_domain::scratch::execution_pod::ExecutionFence>>,
 }
 impl Runtime {
 	pub(crate) fn reply(&self, reply: PodResult<CommandResult>) {
@@ -98,6 +99,9 @@ impl Runtime {
 }
 #[async_trait::async_trait]
 impl ExecutionPodRuntime for Runtime {
+	fn execution_fence(&self) -> Option<aidash_domain::scratch::execution_pod::ExecutionFence> {
+		*self.fence.lock().unwrap()
+	}
 	async fn ensure(&self, _: &ExecutionPodSettings) -> PodResult<PodReceipt> {
 		self.call("ensure");
 		if let Some(error) = self.ensure_error.lock().unwrap().take() {
@@ -1165,7 +1169,9 @@ async fn a_row_withdrawn_before_the_send_is_never_sent() {
 	let (repository, runtime) = repository(pending.clone());
 	repository.operation.lock().unwrap().state = "cancelling".into();
 	let context = context(runtime.clone());
-	submit(&repository, &pending, &context).await.unwrap();
+	submit(&repository, &pending, &context, Dispatch::Resend)
+		.await
+		.unwrap();
 	assert!(runtime.requests.lock().unwrap().is_empty());
 }
 
@@ -1242,4 +1248,153 @@ async fn running_receipt_harvest_and_stop_continue_without_deferral() {
 	drive(&repository, Uuid::from_u128(7)).await.unwrap();
 	let saved = repository.operation.lock().unwrap().clone();
 	assert_eq!(saved.state, "completed");
+}
+
+#[rstest::rstest]
+#[case::shell(SHELL)]
+#[case::python(PYTHON)]
+#[tokio::test]
+async fn submit_stale_generation_returns_to_prepared_and_retries_on_new_placement(
+	#[case] kind: &str,
+) {
+	use aidash_domain::scratch::execution_pod::ExecutionFence;
+	use std::num::NonZeroU64;
+
+	let (repository, runtime) = repository(operation(kind, "prepared"));
+	*runtime.fence.lock().unwrap() = Some(ExecutionFence {
+		pod_id: Uuid::from_u128(1),
+		pod_generation: NonZeroU64::new(1).unwrap(),
+		task_id: Uuid::from_u128(2),
+		task_generation: NonZeroU64::new(1).unwrap(),
+	});
+	runtime.reply(Err(ExecutionPodError::Remote {
+		code: ExecutionPodErrorCode::StaleGeneration,
+		message: "Task Pod placement has changed".into(),
+		call: None,
+	}));
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	{
+		let waiting = repository.operation.lock().unwrap();
+		assert_eq!(waiting.state, "prepared");
+		assert!(waiting.result["placement_stale_since"].as_f64().is_some());
+		assert!(waiting.result.get("dispatch_pending").is_none());
+		assert!(waiting.result.get("execution_fence").is_none());
+	}
+
+	// A new placement advances the fence; the unsent operation retries rather
+	// than ending uncertain as POD_INTERRUPTED.
+	*runtime.fence.lock().unwrap() = Some(ExecutionFence {
+		pod_id: Uuid::from_u128(1),
+		pod_generation: NonZeroU64::new(2).unwrap(),
+		task_id: Uuid::from_u128(2),
+		task_generation: NonZeroU64::new(1).unwrap(),
+	});
+	runtime.reply(Ok(reply("running")));
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	let active = repository.operation.lock().unwrap();
+	assert_eq!(active.state, "running");
+	assert!(active.result.get("placement_stale_since").is_none());
+	assert_eq!(runtime.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn submit_stale_generation_times_out_unsent_after_placement_wait() {
+	let mut op = operation(SHELL, "prepared");
+	op.result = json!({"placement_stale_since": 1.0});
+	let (repository, runtime) = repository(op);
+	runtime.reply(Err(ExecutionPodError::Remote {
+		code: ExecutionPodErrorCode::StaleGeneration,
+		message: "Task Pod lease has expired".into(),
+		call: None,
+	}));
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	let ended = repository.operation.lock().unwrap();
+	assert_eq!(ended.state, "failed");
+	assert_eq!(ended.result["error"]["code"], "TASK_POD_PLACEMENT_CHANGED");
+	assert_eq!(ended.result["effects_may_have_occurred"], false);
+	assert_eq!(ended.result["termination_confirmed"], true);
+}
+
+#[tokio::test]
+async fn resent_submit_stale_generation_may_have_run_and_never_moves_placement() {
+	use aidash_domain::scratch::execution_pod::ExecutionFence;
+	use std::num::NonZeroU64;
+
+	let fence = |generation| ExecutionFence {
+		pod_id: Uuid::from_u128(1),
+		pod_generation: NonZeroU64::new(generation).unwrap(),
+		task_id: Uuid::from_u128(2),
+		task_generation: NonZeroU64::new(1).unwrap(),
+	};
+	// An earlier send recorded its intent; its reply was lost, so the Runner
+	// may hold the command on generation 1.
+	let mut resent = operation(SHELL, "submitted");
+	resent.result = json!({
+		"dispatch_pending": true,
+		"runner_acknowledged": true,
+		"execution_fence": fence(1),
+	});
+	let (repository, runtime) = repository(resent);
+	*runtime.fence.lock().unwrap() = Some(fence(1));
+	runtime.reply(Err(ExecutionPodError::Remote {
+		code: ExecutionPodErrorCode::StaleGeneration,
+		message: "Task Pod has ended".into(),
+		call: None,
+	}));
+	let Err(Error::Port(source)) = drive(&repository, Uuid::from_u128(7)).await else {
+		panic!("expected PodOutage");
+	};
+	assert!(source.downcast_ref::<PodOutage>().unwrap().may_have_run);
+	{
+		let saved = repository.operation.lock().unwrap();
+		assert_eq!(saved.state, "submitted");
+		assert!(saved.result.get("dispatch_pending").is_none());
+		assert!(saved.result.get("placement_stale_since").is_none());
+		assert_eq!(saved.result["execution_fence"], json!(fence(1)));
+	}
+
+	// The generation moved: the command is never sent to the new Pod.
+	*runtime.fence.lock().unwrap() = Some(fence(2));
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	let ended = repository.operation.lock().unwrap();
+	assert_eq!(ended.state, "uncertain");
+	assert_eq!(ended.result["error"]["code"], "POD_INTERRUPTED");
+	assert_eq!(runtime.requests.lock().unwrap().len(), 1);
+}
+
+#[rstest::rstest]
+#[case::session_interrupted(PYTHON, ExecutionPodErrorCode::SessionInterrupted)]
+#[case::termination_unconfirmed(SHELL, ExecutionPodErrorCode::TerminationUnconfirmed)]
+#[case::purge_in_progress(SHELL, ExecutionPodErrorCode::PurgeInProgress)]
+#[tokio::test]
+async fn pre_dispatch_submit_refusals_keep_dispatch_pending_and_report_unsent(
+	#[case] kind: &str,
+	#[case] code: ExecutionPodErrorCode,
+) {
+	let (repository, runtime) = repository(operation(kind, "prepared"));
+	runtime.reply(Err(ExecutionPodError::Remote {
+		code: code.clone(),
+		message: "pre-dispatch refusal".into(),
+		call: None,
+	}));
+	let Err(Error::Port(source)) = drive(&repository, Uuid::from_u128(7)).await else {
+		panic!("expected PodOutage");
+	};
+	let outage = source.downcast_ref::<PodOutage>().unwrap();
+	assert_eq!(outage.code, code);
+	assert!(!outage.may_have_run);
+	{
+		let saved = repository.operation.lock().unwrap();
+		assert_eq!(saved.state, "submitted");
+		assert_eq!(saved.result["dispatch_pending"], true);
+	}
+
+	runtime.reply(Ok(reply("running")));
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	let active = repository.operation.lock().unwrap();
+	assert_eq!(active.state, "running");
+	assert!(active.result.get("dispatch_pending").is_none());
+	let requests = runtime.requests.lock().unwrap();
+	assert_eq!(requests.len(), 2);
+	assert_eq!(requests[0], requests[1]);
 }
