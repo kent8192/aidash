@@ -955,7 +955,7 @@ class TaskPodServiceTest(unittest.TestCase):
                 self.assertIsNotNone(reconstructed)
                 self.assertEqual(reconstructed['node_uid'], 'node-uid')
                 calls = []
-                cluster.terminate_execution_pod = lambda g: calls.append(g) or {'termination_confirmed': False}
+                cluster.terminate_execution_pod = lambda g, calls=calls: calls.append(g) or {'termination_confirmed': False}
                 with self.assertRaises(ExecutionPodError) as err:
                     manager.request(b['task_id'], '/v2/pods/stop', {'placement': b}, None)
                 self.assertEqual(err.exception.code, 'termination_unconfirmed')
@@ -963,7 +963,7 @@ class TaskPodServiceTest(unittest.TestCase):
                 self.assertIn(name, cluster.pods)
                 self.assertEqual(manager.observations(manager.watch.boot, 0)['observations'], [])
 
-                cluster.terminate_execution_pod = lambda g: {'termination_confirmed': g['pod_uid'] == pod_uid}
+                cluster.terminate_execution_pod = lambda g, pod_uid=pod_uid: {'termination_confirmed': g['pod_uid'] == pod_uid}
                 self.assertEqual(manager.request(b['task_id'], '/v2/pods/stop', {'placement': b}, None), {'stopped': True})
                 self.assertNotIn(name, cluster.pods)
                 self.assertEqual(
