@@ -5,7 +5,7 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|runner-codes|flattened-errors|migrations|model-fields|boundaries|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|runner-codes|flattened-errors|migrations|model-fields|boundaries|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
 """
 
 import argparse
@@ -411,8 +411,290 @@ def check_provenance_projection(root):
     return errors
 
 
+def strip_rust_comments(source):
+    """Blank out // and /* */ Rust comments with spaces while keeping newlines and string literals."""
+    out = []
+    i, n = 0, len(source)
+    while i < n:
+        ch = source[i]
+        # Raw string literals: r"...", r#"..."#, br#"..."#, cr#"..."#
+        raw_prefix = 0
+        if ch == "r" and (i == 0 or not (source[i - 1].isalnum() or source[i - 1] == "_")):
+            raw_prefix = 1
+        elif ch in ("b", "c") and i + 1 < n and source[i + 1] == "r" and (
+            i == 0 or not (source[i - 1].isalnum() or source[i - 1] == "_")
+        ):
+            raw_prefix = 2
+        if raw_prefix:
+            j = i + raw_prefix
+            hashes = 0
+            while j < n and source[j] == "#":
+                hashes += 1
+                j += 1
+            if j < n and source[j] == '"':
+                end_delim = '"' + ("#" * hashes)
+                end = source.find(end_delim, j + 1)
+                if end == -1:
+                    out.append(source[i:])
+                    break
+                end += len(end_delim)
+                out.append(source[i:end])
+                i = end
+                continue
+        # Normal string literals: "...", b"...", c"..."
+        if ch == '"' or (
+            ch in ("b", "c")
+            and i + 1 < n
+            and source[i + 1] == '"'
+            and (i == 0 or not (source[i - 1].isalnum() or source[i - 1] == "_"))
+        ):
+            start = i
+            i += 2 if ch in ("b", "c") else 1
+            while i < n:
+                if source[i] == "\\":
+                    i += 2
+                    continue
+                if source[i] == '"':
+                    i += 1
+                    break
+                i += 1
+            out.append(source[start:i])
+            continue
+        # Char / byte literals (avoid eating lifetimes like 'a or 'static)
+        if ch == "'":
+            if i + 1 < n and source[i + 1] == "\\":
+                j = i + 3
+                while j < n and source[j] not in ("'", "\n"):
+                    j += 1
+                if j < n and source[j] == "'":
+                    j += 1
+                    out.append(source[i:j])
+                    i = j
+                    continue
+            elif i + 2 < n and source[i + 1] not in ("'", "\n") and source[i + 2] == "'":
+                out.append(source[i : i + 3])
+                i += 3
+                continue
+        # Line comments
+        if ch == "/" and i + 1 < n and source[i + 1] == "/":
+            end = source.find("\n", i + 2)
+            if end == -1:
+                out.append(" " * (n - i))
+                break
+            out.append(" " * (end - i))
+            i = end
+            continue
+        # Block comments (nested)
+        if ch == "/" and i + 1 < n and source[i + 1] == "*":
+            depth = 1
+            out.append("  ")
+            i += 2
+            while i < n and depth > 0:
+                if source[i] == "/" and i + 1 < n and source[i + 1] == "*":
+                    depth += 1
+                    out.append("  ")
+                    i += 2
+                elif source[i] == "*" and i + 1 < n and source[i + 1] == "/":
+                    depth -= 1
+                    out.append("  ")
+                    i += 2
+                elif source[i] == "\n":
+                    out.append("\n")
+                    i += 1
+                else:
+                    out.append(" ")
+                    i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def is_test_rs(rel):
+    parts = pathlib.PurePosixPath(rel).parts
+    return "tests" in parts[:-1] or parts[-1] == "tests.rs" or parts[-1].endswith("_tests.rs")
+
+
+def rust_files_under(root, *subdirs):
+    files = []
+    for sub in subdirs:
+        base = root / sub
+        if not base.is_dir():
+            continue
+        for path in sorted(base.rglob("*.rs")):
+            rel = path.relative_to(root).as_posix()
+            if "target" in pathlib.PurePosixPath(rel).parts:
+                continue
+            files.append((rel, path))
+    return files
+
+
+MESSAGE_APPEND = re.compile(
+    r"\bMessage\s*::\s*(append(?:_in|_keyed|_caused|_completion)?)\s*(?:::<[^>]*>\s*)?\("
+)
+MESSAGES_WRITER = "server/src/apps/workspaces/models/messages.rs"
+
+
+def check_message_publish(root):
+    """All message writes go through Message::publish_message (ADR 0218)."""
+    errors = []
+    for rel, path in rust_files_under(root, "server/src"):
+        if rel == MESSAGES_WRITER or is_test_rs(rel):
+            continue
+        cleaned = strip_rust_comments(path.read_text())
+        for match in MESSAGE_APPEND.finditer(cleaned):
+            line = cleaned.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{rel}:{line}: call Message::publish_message instead of "
+                f"Message::{match.group(1)} (ADR 0218)"
+            )
+    return errors
+
+
+RUN_INPUT_TABLES = (
+    "authorization_run_reads",
+    "authorization_run_outputs",
+    "authorization_run_inputs",
+    "authorization_publications",
+)
+RUN_INPUT_MODELS = {
+    "AuthorizationRunRead": "authorization_run_reads",
+    "AuthorizationRunOutput": "authorization_run_outputs",
+    "AuthorizationRunInput": "authorization_run_inputs",
+    "AuthorizationPublication": "authorization_publications",
+}
+RUN_INPUTS_WRITER = "server/src/apps/identity/services/run_inputs.rs"
+READ_DEPENDENCIES = "server/src/apps/identity/models/read_dependencies.rs"
+RAW_INSERT_RUN_INPUT = re.compile(
+    r'\bINSERT\s+INTO\s+(?:(?:\\?"?public\\?"?)\s*\.\s*)?(?:\\?")?('
+    + "|".join(RUN_INPUT_TABLES)
+    + r')\b',
+    re.IGNORECASE,
+)
+INTO_TABLE_CALL = re.compile(r"\.\s*into_table\s*\(")
+INTO_TABLE_LITERAL = re.compile(r'"(' + "|".join(RUN_INPUT_TABLES) + r')"')
+INTO_TABLE_MODEL = re.compile(
+    r"\b(" + "|".join(RUN_INPUT_MODELS) + r")\s*::\s*table_name\s*\("
+)
+INTO_TABLE_SELF = re.compile(r"\bSelf\s*::\s*table_name\s*\(")
+IMPL_HEADER = re.compile(
+    r"\bimpl\s*(?:<[^>]*>\s*)?(?:[A-Za-z0-9_:]+\s+for\s+)?([A-Za-z0-9_]+)\s*(?:<[^>]*>\s*)?(?:where\b[^{]*)?\{"
+)
+
+
+def balanced_paren_arg(source, open_paren_index):
+    depth, i, n = 0, open_paren_index, len(source)
+    while i < n:
+        ch = source[i]
+        if ch == '"':
+            i += 1
+            while i < n:
+                if source[i] == "\\":
+                    i += 2
+                    continue
+                if source[i] == '"':
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return source[open_paren_index + 1 : i]
+        i += 1
+    return source[open_paren_index + 1 :]
+
+
+def enclosing_impl_type(cleaned, pos):
+    last = None
+    for match in IMPL_HEADER.finditer(cleaned, 0, pos):
+        last = match.group(1)
+    return last
+
+
+def check_run_input_writes(root):
+    """Only run_inputs.rs writes publications, run inputs, and run outputs; read_dependencies.rs writes reads only (ADR 0218)."""
+    errors = []
+    for rel, path in rust_files_under(root, "server/src"):
+        if rel == RUN_INPUTS_WRITER or is_test_rs(rel):
+            continue
+        allowed_tables = {"authorization_run_reads"} if rel == READ_DEPENDENCIES else set()
+        cleaned = strip_rust_comments(path.read_text())
+        for match in RAW_INSERT_RUN_INPUT.finditer(cleaned):
+            table = match.group(1).lower()
+            if table not in allowed_tables:
+                line = cleaned.count("\n", 0, match.start()) + 1
+                errors.append(
+                    f"{rel}:{line}: do not insert into {table} outside {RUN_INPUTS_WRITER} (ADR 0218)"
+                )
+        for match in INTO_TABLE_CALL.finditer(cleaned):
+            arg = balanced_paren_arg(cleaned, match.end() - 1)
+            tables = list(INTO_TABLE_LITERAL.findall(arg))
+            tables.extend(RUN_INPUT_MODELS[model] for model in INTO_TABLE_MODEL.findall(arg))
+            if INTO_TABLE_SELF.search(arg):
+                impl_type = enclosing_impl_type(cleaned, match.start())
+                if impl_type in RUN_INPUT_MODELS:
+                    tables.append(RUN_INPUT_MODELS[impl_type])
+            for table in dict.fromkeys(tables):
+                if table not in allowed_tables:
+                    line = cleaned.count("\n", 0, match.start()) + 1
+                    errors.append(
+                        f"{rel}:{line}: do not insert into {table} outside {RUN_INPUTS_WRITER} (ADR 0218)"
+                    )
+    return errors
+
+
+OLD_VISIBILITY_CALL = re.compile(
+    r"\b(message_delivery_visible|exchange_visible|undelivered_exchanges|walk_exchange_delivered|producers_to_check)\s*(?:::<[^>]*>\s*)?\("
+)
+
+
+def check_old_visibility_calls(root):
+    """Deleted per-path visibility helpers must not reappear on Run paths (ADR 0218)."""
+    errors = []
+    for rel, path in rust_files_under(root, "crates", "server/src"):
+        cleaned = strip_rust_comments(path.read_text())
+        for match in OLD_VISIBILITY_CALL.finditer(cleaned):
+            line = cleaned.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{rel}:{line}: do not call {match.group(1)}; Run visibility follows Run Inputs via provenance::Recheck (ADR 0218)"
+            )
+    return errors
+
+
+WORK_QUEUES_PREFIX = "server/src/apps/identity/services/execution/conductor/work_queues"
+AUDIENCE_THREAD = re.compile(r"\bAudience\s*::\s*Thread\s*\(")
+
+
+def check_work_queue_audiences(root):
+    """Work Queue item paths must use Audience::Item or Audience::Run, never Audience::Thread (ADR 0218)."""
+    targets = []
+    top = root / f"{WORK_QUEUES_PREFIX}.rs"
+    if top.is_file():
+        targets.append((f"{WORK_QUEUES_PREFIX}.rs", top))
+    sub = root / WORK_QUEUES_PREFIX
+    if sub.is_dir():
+        for path in sorted(sub.rglob("*.rs")):
+            targets.append((path.relative_to(root).as_posix(), path))
+    errors = []
+    for rel, path in targets:
+        cleaned = strip_rust_comments(path.read_text())
+        for match in AUDIENCE_THREAD.finditer(cleaned):
+            line = cleaned.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{rel}:{line}: do not use Audience::Thread in work_queues; item paths must use Audience::Item or Audience::Run (ADR 0218)"
+            )
+    return errors
+
+
 CHECKS = {
     "provenance-projection": check_provenance_projection,
+    "message-publish": check_message_publish,
+    "run-input-writes": check_run_input_writes,
+    "old-visibility-calls": check_old_visibility_calls,
+    "work-queue-audiences": check_work_queue_audiences,
     "runner-codes": check_runner_codes,
     "flattened-errors": check_flattened_errors,
     "migrations": check_migrations,
