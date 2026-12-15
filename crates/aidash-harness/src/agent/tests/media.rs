@@ -367,6 +367,8 @@ async fn same_named_human_attachments_keep_their_run_message_labels() {
 		.unwrap();
 	let first = first.input_body();
 	assert_eq!(replay, first);
+	// The first request delivered this history, so offload may now reduce it.
+	context.journal.inferred_through = context.journal.head;
 
 	let batch = offload::batch(&mut context, 1024, 500, 0, 0, 1, |ctx| {
 		serde_json::to_vec(&ctx.history).unwrap().len()

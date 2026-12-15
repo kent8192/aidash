@@ -2410,11 +2410,12 @@ async fn queue_delivery_read_validates_uuid_and_forbids_conductor(mut fixture: F
 	tool.invoke(&worker_ctx, valid.clone(), "delivery-read-key")
 		.await
 		.unwrap();
-	let inputs = fixture.operations.inputs.lock().unwrap();
-	assert_eq!(inputs[0].0, "delivery-read-key");
-	assert_eq!(inputs[0].1["operation"], "queue_delivery_read");
-	assert_eq!(inputs[0].1["input"], valid);
-	drop(inputs);
+	{
+		let inputs = fixture.operations.inputs.lock().unwrap();
+		assert_eq!(inputs[0].0, "delivery-read-key");
+		assert_eq!(inputs[0].1["operation"], "queue_delivery_read");
+		assert_eq!(inputs[0].1["input"], valid);
+	}
 
 	fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
 	fixture.run.agent_version = aidash_domain::tool::conductor::VERSION.into();
@@ -2482,11 +2483,12 @@ async fn queue_delivery_decide_validates_wire_contract_and_uses_call_key(
 	tool.invoke(&worker_ctx, input.clone(), "decide-op-key")
 		.await
 		.unwrap();
-	let inputs = fixture.operations.inputs.lock().unwrap();
-	assert_eq!(inputs[0].0, "decide-op-key");
-	assert_eq!(inputs[0].1["operation"], "queue_delivery_decide");
-	assert_eq!(inputs[0].1["input"], forwarded);
-	drop(inputs);
+	{
+		let inputs = fixture.operations.inputs.lock().unwrap();
+		assert_eq!(inputs[0].0, "decide-op-key");
+		assert_eq!(inputs[0].1["operation"], "queue_delivery_decide");
+		assert_eq!(inputs[0].1["input"], forwarded);
+	}
 
 	fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
 	fixture.run.agent_version = aidash_domain::tool::conductor::VERSION.into();
@@ -2555,13 +2557,14 @@ async fn queue_wave_read_allows_feeder_and_current_conductor_only(mut fixture: F
 	tool.invoke(&worker_ctx, without_recipients, "wave-worker")
 		.await
 		.unwrap();
-	let inputs = fixture.operations.inputs.lock().unwrap();
-	assert_eq!(inputs[0].1["operation"], "queue_wave_read");
-	assert_eq!(
-		inputs[0].1["input"],
-		json!({"queue": "pages", "wave": "w-1"})
-	);
-	drop(inputs);
+	{
+		let inputs = fixture.operations.inputs.lock().unwrap();
+		assert_eq!(inputs[0].1["operation"], "queue_wave_read");
+		assert_eq!(
+			inputs[0].1["input"],
+			json!({"queue": "pages", "wave": "w-1"})
+		);
+	}
 
 	fixture.run.agent_id = ID.into();
 	fixture.run.agent_version = VERSION.into();

@@ -174,8 +174,10 @@ async fn pending_information_questions_transfer_with_identity_and_deadline(
 		),
 	)
 	.await;
-	let mut parked_recovery = RecoveryState::default();
-	parked_recovery.team_wait = true;
+	let parked_recovery = RecoveryState {
+		team_wait: true,
+		..Default::default()
+	};
 	let to_run = insert_run(
 		&store,
 		&scope,
@@ -783,17 +785,19 @@ async fn transfer_rejects_remote_and_cancelled_runs_without_mutating_requests(
 		),
 	)
 	.await;
-	let mut remote_context = Context::default();
-	remote_context.binding_snapshot = Some(Box::new(
-		serde_json::from_value(json!({
-			"schema_version": 1,
-			"agent": {"registry_deployment": "aidash://remote", "id": "fixture", "version": "1.0.0"},
-			"remote": true,
-			"bindings": [],
-			"definitions": []
-		}))
-		.unwrap(),
-	));
+	let remote_context = Context {
+		binding_snapshot: Some(Box::new(
+			serde_json::from_value(json!({
+				"schema_version": 1,
+				"agent": {"registry_deployment": "aidash://remote", "id": "fixture", "version": "1.0.0"},
+				"remote": true,
+				"bindings": [],
+				"definitions": []
+			}))
+			.unwrap(),
+		)),
+		..Default::default()
+	};
 	let remote_to = insert_run(
 		&store,
 		&scope,
