@@ -553,3 +553,660 @@ class TaskPodServiceTest(unittest.TestCase):
         restarted = self.manager(kube=kube)
         self.assertEqual(restarted._last_shrink(pod), NOW)
 
+    def _pod_lifecycle_cluster(self):
+        from task_pod_fixtures import FakeKube
+        from task_pods import TaskPods
+
+        cluster = FakeKube(self.root, config={'helper_image': 'execution:latest'})
+        cluster.put('nodes', {'metadata': {'name': 'node-a', 'uid': 'node-uid'}})
+        cluster.task_pods = TaskPods(cluster)
+        return cluster, cluster.task_pods
+
+    def test_eviction_before_guard_registration_deletes_via_delete_pod(self):
+        b = binding()
+        cluster, manager = self._pod_lifecycle_cluster()
+        pod = cluster.put('pods', {
+            'metadata': {
+                'name': scratch_resource_name(allocation_key(b)),
+                'uid': str(uuid4()),
+                'labels': layer_labels(b),
+                'annotations': {'aidash.run/task-placement': json.dumps(b, sort_keys=True)},
+            },
+            'spec': {'nodeName': 'node-a'},
+            'status': {'phase': 'Failed', 'reason': 'Evicted', 'initContainerStatuses': [], 'containerStatuses': []},
+        })
+        manager.watch.replace('pods', [pod])
+        result = manager.request(b['task_id'], '/v2/pods/delete', {'placement': b}, None)
+        self.assertEqual(result, {'deleted': True})
+        self.assertNotIn(pod['metadata']['name'], cluster.pods)
+        self.assertIn((b['pod_id'], b['pod_generation']), manager.watch.ended)
+        manager.watch.apply('pods', 'DELETED', pod)
+        self.assertEqual(self.ends(manager), [(pod['metadata']['uid'], 'evicted')])
+
+    def test_unguarded_eviction_with_execution_evidence_stays_fenced_on_delete_pod(self):
+        from execution_pod import ExecutionPodError
+
+        cases = (
+            ('containerStatuses', {'name': 'execution', 'lastState': {'terminated': {'exitCode': 1}}}),
+            ('initContainerStatuses', {'name': 'image-root', 'state': {'running': {}}}),
+            ('initContainerStatuses', {'name': 'helpers', 'state': {'terminated': {'exitCode': 0}}}),
+        )
+        for field, container in cases:
+            with self.subTest(field=field, container=container):
+                b = binding()
+                cluster, manager = self._pod_lifecycle_cluster()
+                pod = cluster.put('pods', {
+                    'metadata': {
+                        'name': scratch_resource_name(allocation_key(b)),
+                        'uid': str(uuid4()),
+                        'labels': layer_labels(b),
+                        'annotations': {'aidash.run/task-placement': json.dumps(b, sort_keys=True)},
+                    },
+                    'spec': {'nodeName': 'node-a'},
+                    'status': {'phase': 'Failed', 'reason': 'Evicted', field: [container]},
+                })
+                with self.assertRaises(ExecutionPodError) as refused:
+                    manager.request(b['task_id'], '/v2/pods/delete', {'placement': b}, None)
+                self.assertEqual(refused.exception.code, 'termination_unconfirmed')
+                self.assertIn(pod['metadata']['name'], cluster.pods)
+                self.assertNotIn((b['pod_id'], b['pod_generation']), manager.watch.ended)
+
+    def test_absent_pod_stop_answers_gone_without_guard_across_restart(self):
+        from runner_journal import save
+        from task_pods import TaskPods
+
+        b = binding()
+        key = allocation_key(b)
+        op_id = str(uuid4())
+        cluster, manager = self._pod_lifecycle_cluster()
+        op_path = manager.root / b['pod_id'] / key / 'execution-v2' / (op_id + '.json')
+        op_path.parent.mkdir(parents=True, exist_ok=True)
+        save(op_path, {
+            'operation_id': op_id,
+            'scratch_space_id': key,
+            'status': 'queued',
+            'pod_uid': str(uuid4()),
+        })
+        guard_calls = []
+        cluster.terminate_execution_pod = lambda guard: (guard_calls.append(guard) or {'termination_confirmed': True})
+
+        restarted = TaskPods(cluster)
+        cluster.task_pods = restarted
+        self.assertEqual(restarted.request(b['task_id'], '/v2/pods/delete', {'placement': b}, None), {'gone': True})
+        self.assertEqual(guard_calls, [])
+        self.assertIn((b['pod_id'], b['pod_generation']), restarted.watch.ended)
+        self.assertEqual(restarted.observations(restarted.watch.boot, 0)['observations'], [])
+
+    def test_present_pod_stop_reconstructs_guard_across_outage_and_restart(self):
+        from execution_pod import ExecutionPodError
+        from task_pods import TaskPods
+
+        b = binding()
+        key = allocation_key(b)
+        name = scratch_resource_name(key)
+        pod_uid = str(uuid4())
+        cluster, manager = self._pod_lifecycle_cluster()
+        cluster.put('pods', {
+            'metadata': {
+                'name': name,
+                'uid': pod_uid,
+                'deletionTimestamp': '2026-12-15T00:00:00Z',
+                'labels': layer_labels(b),
+                'annotations': {
+                    'aidash.run/task-placement': json.dumps(b, sort_keys=True),
+                    'aidash.run/epoch': '1',
+                },
+            },
+            'spec': {
+                'nodeName': 'node-a',
+                'containers': [{'name': 'execution', 'image': 'execution:latest'}],
+                'initContainers': [{'name': 'helpers', 'image': 'helpers:latest'}],
+            },
+            'status': {
+                'phase': 'Running',
+                'containerStatuses': [{'name': 'execution', 'containerID': 'containerd://' + ('a' * 64), 'ready': True}],
+                'initContainerStatuses': [{'name': 'helpers', 'containerID': 'containerd://' + ('b' * 64), 'ready': True}],
+            },
+        })
+
+        # Simulate Runner restart while guard is down: stop reconstructs guard and refuses.
+        restarted = TaskPods(cluster)
+        cluster.task_pods = restarted
+        cluster.terminate_execution_pod = lambda _guard: {'termination_confirmed': False}
+        with self.assertRaises(ExecutionPodError) as outage:
+            restarted.request(b['task_id'], '/v2/pods/stop', {'placement': b}, None)
+        self.assertEqual(outage.exception.code, 'termination_unconfirmed')
+        self.assertIn(name, cluster.pods)
+        self.assertNotIn((b['pod_id'], b['pod_generation']), restarted.watch.ended)
+
+        # Guard recovers; rebuilt Runner confirms termination and deletes the Pod.
+        seen = []
+        cluster.terminate_execution_pod = lambda guard: (
+            seen.append(dict(guard)) or {'termination_confirmed': guard['pod_uid'] == pod_uid}
+        )
+        result = restarted.request(b['task_id'], '/v2/pods/stop', {'placement': b}, None)
+        self.assertEqual(result, {'stopped': True})
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0]['pod_uid'], pod_uid)
+        self.assertEqual(seen[0]['container_id'], 'a' * 64)
+        self.assertNotIn(name, cluster.pods)
+        self.assertIn((b['pod_id'], b['pod_generation']), restarted.watch.ended)
+        events = restarted.observations(restarted.watch.boot, 0)['observations']
+        self.assertEqual(
+            [(e['kind'], e['uid'], e['pod_generation'], e['task_layer_id']) for e in events],
+            [('termination_confirmed', pod_uid, 1, b['layer_id'])],
+        )
+
+    def test_reconstruct_guard_none_cases_and_callers(self):
+        from execution_pod import ExecutionPodError
+
+        def pod_template(b, *, node_name='node-a', epoch='1', status=None, container_image='execution:latest',
+                         helper_image='helpers:latest'):
+            return {
+                'metadata': {
+                    'name': scratch_resource_name(allocation_key(b)),
+                    'uid': str(uuid4()),
+                    'labels': layer_labels(b),
+                    'annotations': {
+                        'aidash.run/task-placement': json.dumps(b, sort_keys=True),
+                        'aidash.run/epoch': epoch,
+                    },
+                },
+                'spec': {
+                    **({'nodeName': node_name} if node_name is not None else {}),
+                    'containers': [{'name': 'execution', **({'image': container_image} if container_image else {})}],
+                    'initContainers': [{'name': 'helpers', **({'image': helper_image} if helper_image else {})}],
+                },
+                'status': status if status is not None else {
+                    'phase': 'Running',
+                    'containerStatuses': [{'name': 'execution', 'containerID': 'containerd://' + ('c' * 64), 'ready': True}],
+                },
+            }
+
+        # 1. Node object missing (D6): _reconstruct_guard_from_pod returns None, counts as stopped, emits node_gone.
+        b = binding()
+        cluster, manager = self._pod_lifecycle_cluster()
+        cluster.objects['nodes'].pop('node-a')
+        pod = cluster.put('pods', pod_template(b))
+        ctrl = manager.controller(b)
+        self.assertIsNone(ctrl._reconstruct_guard_from_pod(pod))
+        guard_calls = []
+        cluster.terminate_execution_pod = lambda guard: guard_calls.append(guard)
+        self.assertEqual(manager.request(b['task_id'], '/v2/pods/stop', {'placement': b}, None), {'stopped': True})
+        self.assertEqual(guard_calls, [])
+        self.assertNotIn(pod['metadata']['name'], cluster.pods)
+        self.assertEqual(
+            [(e['kind'], e['node']) for e in manager.observations(manager.watch.boot, 0)['observations']],
+            [('node_gone', 'node-a')],
+        )
+
+        # 2. Containers never started / before admission: returns None, no guard proof needed, Pod deletes.
+        b2 = binding()
+        cluster2, manager2 = self._pod_lifecycle_cluster()
+        pod2 = cluster2.put('pods', pod_template(
+            b2, status={'phase': 'Pending', 'initContainerStatuses': [], 'containerStatuses': []},
+        ))
+        ctrl2 = manager2.controller(b2)
+        self.assertIsNone(ctrl2._reconstruct_guard_from_pod(pod2))
+        cluster2.terminate_execution_pod = lambda _g: self.fail('guard must not be called before admission')
+        self.assertEqual(manager2.request(b2['task_id'], '/v2/pods/delete', {'placement': b2}, None), {'deleted': True})
+        self.assertNotIn(pod2['metadata']['name'], cluster2.pods)
+
+        # 3. Containers started, Node present, but missing containerID / image / nodeName: must refuse termination_unconfirmed.
+        refuse_cases = (
+            ('missing containerID', dict(status={'phase': 'Running', 'containerStatuses': [{'name': 'execution', 'ready': True}]})),
+            ('short containerID', dict(status={'phase': 'Running', 'containerStatuses': [{'name': 'execution', 'containerID': 'containerd://short', 'ready': True}]})),
+            ('missing image', dict(container_image=None, helper_image=None)),
+            ('bad epoch', dict(epoch='0')),
+            ('missing nodeName', dict(node_name=None)),
+        )
+        for label, overrides in refuse_cases:
+            with self.subTest(label=label):
+                b3 = binding()
+                cluster3, manager3 = self._pod_lifecycle_cluster()
+                pod3 = cluster3.put('pods', pod_template(b3, **overrides))
+                key3 = allocation_key(b3)
+                ctrl3 = manager3.controller(b3)
+                self.assertIsNone(ctrl3._reconstruct_guard_from_pod(pod3))
+                with self.assertRaises(ExecutionPodError) as err:
+                    manager3.request(b3['task_id'], '/v2/pods/stop', {'placement': b3}, None)
+                self.assertEqual(err.exception.code, 'termination_unconfirmed')
+                self.assertIn(pod3['metadata']['name'], cluster3.pods)
+                with self.assertRaises(ExecutionPodError) as err_match:
+                    ctrl3._stop_matching_pod(key3, pod3['metadata']['uid'])
+                self.assertEqual(err_match.exception.code, 'termination_unconfirmed')
+                self.assertIn(pod3['metadata']['name'], cluster3.pods)
+                # Ensure fallback / rollback paths also refuse when containers started without a reconstructible guard.
+                with ctrl3.lock:
+                    ctrl3._write_space_state(key3, {
+                        'scratch_space_id': key3,
+                        'image_fallback': {'requested': 'bad', 'image': 'good', 'cause': 'image_missing',
+                                           'asked': 'manager', 'failed_uid': pod3['metadata']['uid']},
+                    })
+                with self.assertRaises(ExecutionPodError) as err_ensure:
+                    ctrl3._terminate_recorded_pod(key3, expected_uid=pod3['metadata']['uid'])
+                self.assertEqual(err_ensure.exception.code, 'termination_unconfirmed')
+                self.assertIn(pod3['metadata']['name'], cluster3.pods)
+
+    def test_cleared_admission_on_failed_stop_survives_controller_rebuild(self):
+        from execution_pod import ExecutionPodError
+        from task_pods import TaskPods
+
+        b = binding()
+        key = allocation_key(b)
+        name = scratch_resource_name(key)
+        pod_uid = str(uuid4())
+        cluster, manager = self._pod_lifecycle_cluster()
+        pod = cluster.put('pods', {
+            'metadata': {
+                'name': name,
+                'uid': pod_uid,
+                'labels': layer_labels(b),
+                'annotations': {
+                    'aidash.run/task-placement': json.dumps(b, sort_keys=True),
+                    'aidash.run/epoch': '1',
+                    'aidash.run/command-admission': '1',
+                    'aidash.run/command-slots': '8',
+                },
+            },
+            'spec': {
+                'nodeName': 'node-a',
+                'containers': [{'name': 'execution', 'image': 'execution:latest'}],
+            },
+            'status': {
+                'phase': 'Running',
+                'containerStatuses': [{'name': 'execution', 'containerID': 'containerd://' + ('d' * 64), 'ready': True}],
+            },
+        })
+        ctrl = manager.controller(b)
+        ctrl._record_guard(pod, 'execution', 'd' * 64, 1,
+                           host_evidence={'host_tasks': 364, 'guest_processes': 100, 'swap_bytes': 0},
+                           scratch_space_id=key)
+        ctrl._set_admitted_uid(key, pod_uid)
+        self.assertEqual(pod['metadata']['annotations'].get('aidash.run/admitted-uid'), pod_uid)
+        self.assertEqual(pod['metadata']['annotations'].get('aidash.run/node-uid'), pod_uid + '/node-uid')
+
+        cluster.terminate_execution_pod = lambda _guard: {'termination_confirmed': False}
+        with self.assertRaises(ExecutionPodError) as outage:
+            manager.request(b['task_id'], '/v2/pods/stop', {'placement': b}, None)
+        self.assertEqual(outage.exception.code, 'termination_unconfirmed')
+        self.assertNotIn('aidash.run/admitted-uid', pod['metadata'].get('annotations', {}))
+        self.assertEqual(pod['metadata']['annotations'].get('aidash.run/node-uid'), pod_uid + '/node-uid')
+
+        # Rebuild controller and TaskPods: Pod must stay un-admitted for commands and files.
+        manager.controllers.clear()
+        restarted = TaskPods(cluster)
+        cluster.task_pods = restarted
+        rebuilt = restarted.controller(b)
+        for attempt in (rebuilt, manager.controller(dict(b, lease_note='changed'))):
+            with self.assertRaises(ExecutionPodError) as cmd_err:
+                attempt.submit_command({
+                    'operation_id': str(uuid4()),
+                    'scratch_space_id': key,
+                    'run_id': str(uuid4()),
+                    'code': 'echo hi',
+                    'background': True,
+                })
+            self.assertEqual(cmd_err.exception.code, 'admission_unverified')
+            with self.assertRaises(ExecutionPodError) as file_err:
+                attempt.file_operation('read', {'scratch_space_id': key, 'path': '/workspace/a.txt'})
+            self.assertEqual(file_err.exception.code, 'admission_unverified')
+
+        # Mismatched expected_uid in _clear_admitted_uid must never strip a newer Pod's annotation.
+        rebuilt._set_admitted_uid(key, pod_uid)
+        rebuilt._clear_admitted_uid(key, expected_uid=str(uuid4()))
+        self.assertEqual(pod['metadata']['annotations'].get('aidash.run/admitted-uid'), pod_uid)
+
+    def test_replaced_node_uid_while_runner_down_emits_node_gone_on_stop(self):
+        from task_pods import TaskPods
+
+        b = binding()
+        key = allocation_key(b)
+        name = scratch_resource_name(key)
+        pod_uid = str(uuid4())
+        cluster, manager = self._pod_lifecycle_cluster()
+        pod = cluster.put('pods', {
+            'metadata': {
+                'name': name,
+                'uid': pod_uid,
+                'labels': layer_labels(b),
+                'annotations': {
+                    'aidash.run/task-placement': json.dumps(b, sort_keys=True),
+                    'aidash.run/epoch': '1',
+                },
+            },
+            'spec': {
+                'nodeName': 'node-a',
+                'containers': [{'name': 'execution', 'image': 'execution:latest'}],
+            },
+            'status': {
+                'phase': 'Running',
+                'containerStatuses': [{'name': 'execution', 'containerID': 'containerd://' + ('e' * 64), 'ready': True}],
+            },
+        })
+        ctrl = manager.controller(b)
+        ctrl._record_guard(pod, 'execution', 'e' * 64, 1, scratch_space_id=key)
+        ctrl._set_admitted_uid(key, pod_uid)
+        self.assertEqual(pod['metadata']['annotations'].get('aidash.run/node-uid'), pod_uid + '/node-uid')
+        # Admission patch for another Pod UID must not overwrite this live Pod's annotations.
+        wrong_uid = str(uuid4())
+        ctrl._set_admitted_uid(key, wrong_uid)
+        self.assertEqual(pod['metadata']['annotations'].get('aidash.run/admitted-uid'), pod_uid)
+        self.assertEqual(pod['metadata']['annotations'].get('aidash.run/node-uid'), pod_uid + '/node-uid')
+
+        # Replace node-a with a new Node UID while the Runner is down.
+        cluster.put('nodes', {'metadata': {'name': 'node-a', 'uid': 'replacement-node-uid'}})
+        restarted = TaskPods(cluster)
+        cluster.task_pods = restarted
+        guard_calls = []
+        cluster.terminate_execution_pod = lambda g: guard_calls.append(g) or {'termination_confirmed': False}
+        rebuilt = restarted.controller(b)
+        self.assertIsNone(rebuilt._reconstruct_guard_from_pod(pod))
+        self.assertEqual(restarted.request(b['task_id'], '/v2/pods/stop', {'placement': b}, None), {'stopped': True})
+        self.assertEqual(guard_calls, [])
+        self.assertNotIn(name, cluster.pods)
+        self.assertEqual(
+            [(e['kind'], e['node']) for e in restarted.observations(restarted.watch.boot, 0)['observations']],
+            [('node_gone', 'node-a')],
+        )
+
+    def test_mismatched_or_garbage_node_uid_annotation_never_triggers_node_gone(self):
+        import threading
+        from execution_pod import ExecutionPodError
+
+        bad_values = (
+            str(uuid4()) + '/wrong-node-uid',
+            'garbage-without-slash',
+            'not-empty/',
+            str(uuid4()) + '/a/b',
+        )
+        for bad in bad_values:
+            with self.subTest(annotation=bad):
+                b = binding()
+                key = allocation_key(b)
+                name = scratch_resource_name(key)
+                pod_uid = str(uuid4())
+                value = pod_uid + '/' if bad == 'not-empty/' else bad
+                cluster, manager = self._pod_lifecycle_cluster()
+                pod = cluster.put('pods', {
+                    'metadata': {
+                        'name': name,
+                        'uid': pod_uid,
+                        'labels': layer_labels(b),
+                        'annotations': {
+                            'aidash.run/task-placement': json.dumps(b, sort_keys=True),
+                            'aidash.run/epoch': '1',
+                            'aidash.run/node-uid': value,
+                        },
+                    },
+                    'spec': {
+                        'nodeName': 'node-a',
+                        'containers': [{'name': 'execution', 'image': 'execution:latest'}],
+                    },
+                    'status': {
+                        'phase': 'Running',
+                        'containerStatuses': [
+                            {'name': 'execution', 'containerID': 'containerd://' + ('f' * 64), 'ready': True},
+                        ],
+                    },
+                })
+                ctrl = manager.controller(b)
+                reconstructed = ctrl._reconstruct_guard_from_pod(pod)
+                self.assertIsNotNone(reconstructed)
+                self.assertEqual(reconstructed['node_uid'], 'node-uid')
+                calls = []
+                cluster.terminate_execution_pod = lambda g, calls=calls: calls.append(g) or {'termination_confirmed': False}
+                with self.assertRaises(ExecutionPodError) as err:
+                    manager.request(b['task_id'], '/v2/pods/stop', {'placement': b}, None)
+                self.assertEqual(err.exception.code, 'termination_unconfirmed')
+                self.assertEqual(len(calls), 1)
+                self.assertIn(name, cluster.pods)
+                self.assertEqual(manager.observations(manager.watch.boot, 0)['observations'], [])
+
+                cluster.terminate_execution_pod = lambda g, pod_uid=pod_uid: {'termination_confirmed': g['pod_uid'] == pod_uid}
+                self.assertEqual(manager.request(b['task_id'], '/v2/pods/stop', {'placement': b}, None), {'stopped': True})
+                self.assertNotIn(name, cluster.pods)
+                self.assertEqual(
+                    [(e['kind'], e['uid']) for e in manager.observations(manager.watch.boot, 0)['observations']],
+                    [('termination_confirmed', pod_uid)],
+                )
+
+        # Concurrent writes/deletes and _iter_space_states snapshot must never raise.
+        b = binding()
+        _, manager = self._pod_lifecycle_cluster()
+        ctrl = manager.controller(b)
+        errors = []
+
+        def writer():
+            try:
+                for idx in range(200):
+                    space_name = f'space-{idx % 10}'
+                    ctrl._write_space_state_by_name(space_name, {'scratch_space_id': space_name, 'last_command_at': 1.0})
+                    if idx % 3 == 0:
+                        ctrl._delete_space_state_by_name(space_name)
+            except Exception as exc:
+                errors.append(exc)
+
+        def reader():
+            try:
+                for _ in range(200):
+                    ctrl._iter_space_states()
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=writer), threading.Thread(target=writer), threading.Thread(target=reader)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(errors, [])
+
+    def test_failed_stop_after_rebuild_sets_required_keys_and_retries_in_stop_idle(self):
+        from execution_pod import ExecutionPodError
+        from task_pods import TaskPods
+
+        b = binding()
+        key = allocation_key(b)
+        name = scratch_resource_name(key)
+        pod_uid = str(uuid4())
+        cluster, _ = self._pod_lifecycle_cluster()
+        cluster.put('pods', {
+            'metadata': {
+                'name': name,
+                'uid': pod_uid,
+                'labels': layer_labels(b),
+                'annotations': {
+                    'aidash.run/task-placement': json.dumps(b, sort_keys=True),
+                    'aidash.run/epoch': '1',
+                },
+            },
+            'spec': {
+                'nodeName': 'node-a',
+                'containers': [{'name': 'execution', 'image': 'execution:latest'}],
+            },
+            'status': {
+                'phase': 'Running',
+                'containerStatuses': [{'name': 'execution', 'containerID': 'containerd://' + ('f' * 64), 'ready': True}],
+            },
+        })
+        restarted = TaskPods(cluster)
+        cluster.task_pods = restarted
+        cluster.terminate_execution_pod = lambda _g: {'termination_confirmed': False}
+        with self.assertRaises(ExecutionPodError) as outage:
+            restarted.request(b['task_id'], '/v2/pods/stop', {'placement': b}, None)
+        self.assertEqual(outage.exception.code, 'termination_unconfirmed')
+
+        ctrl = restarted.controller(b)
+        states = ctrl._iter_space_states()
+        self.assertEqual(len(states), 1)
+        self.assertEqual(states[0]['scratch_space_id'], key)
+        self.assertIn('last_command_at', states[0])
+        self.assertIsInstance(ctrl.allocation_list(), list)
+
+        # Recover guard: stop_idle retries without KeyError and clears the Pod.
+        cluster.terminate_execution_pod = lambda g: {'termination_confirmed': g['pod_uid'] == pod_uid}
+        ctrl.stop_idle()
+        self.assertNotIn(name, cluster.pods)
+        self.assertEqual(
+            [(e['kind'], e['uid']) for e in restarted.observations(restarted.watch.boot, 0)['observations']],
+            [('termination_confirmed', pod_uid)],
+        )
+
+    def test_generic_path_compatibility_and_stale_guard_mismatch(self):
+        from execution_pod import ExecutionPodController, ExecutionPodError, STOP_RETRY_SECONDS
+        from runner_journal import save
+
+        # 1. Generic disk controller: corrupt space JSON does not abort stop_idle,
+        # allocation_list skips FileNotFoundError, _cleared_admitted_uids stays empty,
+        # and mcp_session requires the disk space file instead of Pod annotation fallback.
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spaces = root / 'execution-v2-spaces'
+            spaces.mkdir(parents=True)
+            (spaces / 'bad.json').write_text('{not-json')
+            good_id = str(uuid4())
+            good_name = scratch_resource_name(good_id)
+            save(spaces / (good_name + '.json'), {
+                'scratch_space_id': good_id,
+                'last_command_at': 100.0,
+            })
+            deleted_calls = []
+            def fake_kube(args, **kwargs):
+                if args[0] == 'delete':
+                    deleted_calls.append(args)
+                    return SimpleNamespace(returncode=0, stdout=b'', stderr=b'')
+                if args[:3] == ['get', 'pod', good_name]:
+                    return SimpleNamespace(
+                        returncode=0,
+                        stdout=json.dumps({'metadata': {'name': good_name}, 'status': {'phase': 'Pending'}}).encode(),
+                        stderr=b'',
+                    )
+                return SimpleNamespace(returncode=0, stdout=b'', stderr=b'')
+
+            backend = SimpleNamespace(root=root, kube=fake_kube)
+            generic = ExecutionPodController(backend, {'namespace': 'sandbox'}, admitted=True)
+            generic.stop_idle(now=1000.0)
+            self.assertTrue(any(c[:2] == ['delete', 'pod'] and c[2] == good_name for c in deleted_calls))
+            generic._clear_admitted_uid(good_id, expected_uid='u1')
+            self.assertEqual(len(generic._cleared_admitted_uids), 0)
+
+            missing_id = str(uuid4())
+            missing_name = scratch_resource_name(missing_id)
+            pod_uid = str(uuid4())
+            with generic.lock:
+                generic._space_states[missing_name] = {'scratch_space_id': missing_id, 'admitted_pod_uid': pod_uid}
+            running_pod = {
+                'metadata': {
+                    'name': missing_name,
+                    'uid': pod_uid,
+                    'annotations': {'aidash.run/admitted-uid': pod_uid, 'aidash.run/process-limit': '64',
+                                    'aidash.run/command-admission': '0'},
+                },
+                'spec': {'containers': [{'name': 'execution'}]},
+                'status': {'phase': 'Running'},
+            }
+            generic._read_space_state = lambda sid: (
+                {'scratch_space_id': sid, 'admitted_pod_uid': pod_uid} if sid == missing_id else None)
+            generic._get = lambda kind, nm: running_pod if (kind == 'pod' and nm == missing_name) else None
+            with self.assertRaises(FileNotFoundError):
+                generic.submit_command({
+                    'operation_id': str(uuid4()),
+                    'scratch_space_id': missing_id,
+                    'run_id': str(uuid4()),
+                    'code': 'mcp',
+                    'background': True,
+                }, kind='mcp_session')
+
+        # 2. Stale guard on a deleted node in _stop_pod must not allow a started Pod on a live node to be deleted.
+        b = binding()
+        key = allocation_key(b)
+        name = scratch_resource_name(key)
+        live_uid = str(uuid4())
+        cluster, manager = self._pod_lifecycle_cluster()
+        cluster.put('pods', {
+            'metadata': {
+                'name': name,
+                'uid': live_uid,
+                'labels': layer_labels(b),
+                'annotations': {'aidash.run/task-placement': json.dumps(b, sort_keys=True)},
+            },
+            'spec': {'nodeName': 'node-a', 'containers': [{'name': 'execution'}]},
+            'status': {'phase': 'Running', 'containerStatuses': [{'name': 'execution', 'ready': True}]},
+        })
+        ctrl = manager.controller(b)
+        with ctrl.lock:
+            ctrl._write_space_state(key, {
+                'scratch_space_id': key,
+                'last_command_at': 100.0,
+                'stop_requested_at': 100.0,
+                'guard': {
+                    'pod_uid': str(uuid4()),
+                    'cluster_node': 'deleted-node',
+                    'node_uid': 'deleted-node-uid',
+                    'terminated': False,
+                },
+            })
+        with patch('time.time', return_value=100.0 + STOP_RETRY_SECONDS + 1):
+            with self.assertRaises(ExecutionPodError) as err:
+                manager.request(b['task_id'], '/v2/pods/stop', {'placement': b}, None)
+        self.assertEqual(err.exception.code, 'termination_unconfirmed')
+        self.assertIn(name, cluster.pods)
+
+    def test_pod_watch_end_reasons_readiness_labels_and_stale_versions(self):
+        from task_pod_watch import POOL_READY
+        from task_pods import TaskBackend
+
+        b = binding()
+        warm = dict(binding(), task_id=None, task_generation=None)
+        warm['layer_id'] = warm['pod_id']
+        manager = self.manager()
+        # 1. TaskBackend.stopping('pod_evicted') -> pod_gone(reason='evicted') on DELETED.
+        evicted_pod = live_pod(b)
+        self.report(manager, evicted_pod)
+        TaskBackend(manager.runner, b, self.root / 'journal').stopping(allocation_key(b), 'pod_evicted')
+        manager.watch.apply('pods', 'DELETED', evicted_pod)
+        self.assertEqual(self.ends(manager), [(evicted_pod['metadata']['uid'], 'evicted')])
+
+        # 2. initContainerStatuses OOMKilled reports 'evicted' (only execution OOM is 'oom').
+        init_oom = live_pod(binding(), phase='Failed')
+        init_oom['status']['initContainerStatuses'] = [
+            {'name': 'image-root', 'state': {'terminated': {'reason': 'OOMKilled'}}}
+        ]
+        init_oom['status']['containerStatuses'] = []
+        self.report(manager, init_oom)
+        self.assertEqual(self.ends(manager)[-1], (init_oom['metadata']['uid'], 'evicted'))
+
+        # 3. deletionTimestamp clears ready on both Ready Task Pods and POOL_READY Warm Pods.
+        deleting_task = live_pod(binding())
+        deleting_task['metadata']['deletionTimestamp'] = '2026-12-15T00:00:00Z'
+        deleting_warm = live_pod(warm)
+        deleting_warm['metadata']['annotations'][POOL_READY] = deleting_warm['metadata']['uid']
+        deleting_warm['metadata']['deletionTimestamp'] = '2026-12-15T00:00:00Z'
+        rows = self.report(manager, deleting_task, deleting_warm)['snapshot']['pods']
+        self.assertEqual([(r['pod_id'], r['ready']) for r in sorted(rows, key=lambda x: x['pod_id'])],
+                         sorted([(deleting_task['metadata']['labels']['aidash.run/pod'], False),
+                                 (warm['pod_id'], False)]))
+
+        # 4. Malformed labels report orphan_observed once and exclude Pod from snapshot.
+        malformed = live_pod(binding())
+        malformed['metadata']['labels']['aidash.run/task-generation'] = '0'
+        report = self.report(manager, malformed)
+        self.assertEqual(report['snapshot']['pods'], [])
+        orphans = [e for e in report['observations'] if e['kind'] == 'orphan_observed']
+        self.assertEqual([(e['orphan'], e['name']) for e in orphans], [('pod', malformed['metadata']['name'])])
+
+        # 5. Stale resourceVersion watch event is ignored.
+        claim = {
+            'metadata': {'name': 'task-layer-' + b['layer_id'], 'uid': str(uuid4()), 'resourceVersion': '10',
+                         'labels': layer_labels(b)},
+            'status': {'phase': 'Bound', 'capacity': {'storage': str(2 * GiB)}},
+        }
+        manager.watch.replace('volumes', [claim])
+        stale = json.loads(json.dumps(claim))
+        stale['metadata']['resourceVersion'] = '9'
+        stale['status']['capacity']['storage'] = str(4 * GiB)
+        manager.watch.apply('volumes', 'MODIFIED', stale)
+        self.assertFalse(any(e['kind'] == 'volume_resized'
+                             for e in manager.observations(manager.watch.boot, 0)['observations']))
+
+

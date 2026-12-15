@@ -1,11 +1,11 @@
 // reinhardt-migration-source: 1
 // ORM state for `TaskLayer.fold_pending` (#1735). The physical default and
-// updated checkpoint CHECK constraint live in `0302_task_layer_copy_and_fold`.
+// updated checkpoint CHECK constraint live in `0303_task_layer_copy_and_fold`.
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0303_task_layer_copy_and_fold_state", "execution")
-		.add_dependency("execution", "0302_task_layer_copy_and_fold")
+	Migration::new("0304_task_layer_copy_and_fold_state", "execution")
+		.add_dependency("execution", "0303_task_layer_copy_and_fold")
 		.state_only(true)
 		.atomic(true)
 		.add_operation(Operation::AddColumn {

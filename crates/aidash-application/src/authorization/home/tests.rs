@@ -1507,8 +1507,10 @@ async fn recompact_rejects_agents_administrators_and_non_requesters_before_peer_
 	#[case] administrator: bool,
 	#[case] non_requester: bool,
 ) {
-	let mut repository = Repository::default();
-	repository.deployment_administrator = administrator;
+	let repository = Repository {
+		deployment_administrator: administrator,
+		..Default::default()
+	};
 	{
 		let mut state = repository.state.lock().unwrap();
 		state.non_human = non_human;

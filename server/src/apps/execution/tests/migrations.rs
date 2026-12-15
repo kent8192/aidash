@@ -225,7 +225,12 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0141_tenant_references"),
 	("workspaces", "0074_task_outcome"),
 	("workspaces", "0075_model_relations"),
+	("workspaces", "0076_task_directive_requirements"),
 	("workspaces", "0142_merge_topology_and_model_relations"),
+	(
+		"workspaces",
+		"0143_merge_topology_and_task_directive_requirements",
+	),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
 	("execution", "0150_task_executions"),
@@ -315,10 +320,12 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0297_task_layer_storage"),
 	("execution", "0298_merge_topology_and_model_relations"),
 	("execution", "0299_task_layer_preservation_blocked"),
-	("execution", "0300_task_layer_state_machines"),
-	("execution", "0301_task_layer_state_machines_state"),
-	("execution", "0302_task_layer_copy_and_fold"),
-	("execution", "0303_task_layer_copy_and_fold_state"),
+	("execution", "0247_external_agent_exchange_tenant"),
+	("execution", "0300_merge_topology_and_external_agent_tenant"),
+	("execution", "0301_task_layer_state_machines"),
+	("execution", "0302_task_layer_state_machines_state"),
+	("execution", "0303_task_layer_copy_and_fold"),
+	("execution", "0304_task_layer_copy_and_fold_state"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -463,7 +470,12 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0141_tenant_references"),
 	("workspaces", "0074_task_outcome"),
 	("workspaces", "0075_model_relations"),
+	("workspaces", "0076_task_directive_requirements"),
 	("workspaces", "0142_merge_topology_and_model_relations"),
+	(
+		"workspaces",
+		"0143_merge_topology_and_task_directive_requirements",
+	),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
 	("execution", "0150_task_executions"),
@@ -553,10 +565,12 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0297_task_layer_storage"),
 	("execution", "0298_merge_topology_and_model_relations"),
 	("execution", "0299_task_layer_preservation_blocked"),
-	("execution", "0300_task_layer_state_machines"),
-	("execution", "0301_task_layer_state_machines_state"),
-	("execution", "0302_task_layer_copy_and_fold"),
-	("execution", "0303_task_layer_copy_and_fold_state"),
+	("execution", "0247_external_agent_exchange_tenant"),
+	("execution", "0300_merge_topology_and_external_agent_tenant"),
+	("execution", "0301_task_layer_state_machines"),
+	("execution", "0302_task_layer_state_machines_state"),
+	("execution", "0303_task_layer_copy_and_fold"),
+	("execution", "0304_task_layer_copy_and_fold_state"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -664,7 +678,12 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0141_tenant_references"),
 	("workspaces", "0074_task_outcome"),
 	("workspaces", "0075_model_relations"),
+	("workspaces", "0076_task_directive_requirements"),
 	("workspaces", "0142_merge_topology_and_model_relations"),
+	(
+		"workspaces",
+		"0143_merge_topology_and_task_directive_requirements",
+	),
 	("workspaces", "0069_task_goals"),
 	("workspaces", "0070_completion_messages"),
 ];
@@ -736,7 +755,12 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0141_tenant_references"),
 	("workspaces", "0074_task_outcome"),
 	("workspaces", "0075_model_relations"),
+	("workspaces", "0076_task_directive_requirements"),
 	("workspaces", "0142_merge_topology_and_model_relations"),
+	(
+		"workspaces",
+		"0143_merge_topology_and_task_directive_requirements",
+	),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
 	("execution", "0204_drive_copy_contract"),
@@ -795,10 +819,12 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0246_model_relations"),
 	("execution", "0298_merge_topology_and_model_relations"),
 	("execution", "0299_task_layer_preservation_blocked"),
-	("execution", "0300_task_layer_state_machines"),
-	("execution", "0301_task_layer_state_machines_state"),
-	("execution", "0302_task_layer_copy_and_fold"),
-	("execution", "0303_task_layer_copy_and_fold_state"),
+	("execution", "0247_external_agent_exchange_tenant"),
+	("execution", "0300_merge_topology_and_external_agent_tenant"),
+	("execution", "0301_task_layer_state_machines"),
+	("execution", "0302_task_layer_state_machines_state"),
+	("execution", "0303_task_layer_copy_and_fold"),
+	("execution", "0304_task_layer_copy_and_fold_state"),
 ];
 
 /// Reversing the whole graph grows with the history; the bound only catches a
@@ -990,20 +1016,20 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
 	assert_eq!(
 		head("registry"),
-		["0127_merge_topology_and_compaction_threshold"]
+		["0128_merge_topology_and_external_agent_descriptor"]
 	);
 	assert_eq!(
 		head("identity"),
 		["0181_merge_topology_and_model_relations"]
 	);
-	assert_eq!(head("execution"), ["0303_task_layer_copy_and_fold_state"]);
+	assert_eq!(head("execution"), ["0304_task_layer_copy_and_fold_state"]);
 	assert_eq!(
 		head("knowledge"),
 		["0074_merge_topology_and_model_relations"]
 	);
 	assert_eq!(
 		head("workspaces"),
-		["0142_merge_topology_and_model_relations"]
+		["0143_merge_topology_and_task_directive_requirements"]
 	);
 	assert_eq!(
 		head("marketplace"),
@@ -2262,14 +2288,14 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0304_policy_probe")
+		.get_migration("execution", "0305_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
 		vec![(
 			"execution".to_owned(),
-			"0303_task_layer_copy_and_fold_state".to_owned()
+			"0304_task_layer_copy_and_fold_state".to_owned()
 		)]
 	);
 	assert!(generated.operations.is_empty());
@@ -2393,7 +2419,12 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("workspaces", "0141_tenant_references"),
 			("workspaces", "0074_task_outcome"),
 			("workspaces", "0075_model_relations"),
+			("workspaces", "0076_task_directive_requirements"),
 			("workspaces", "0142_merge_topology_and_model_relations"),
+			(
+				"workspaces",
+				"0143_merge_topology_and_task_directive_requirements",
+			),
 			("execution", "0148_threads"),
 			("execution", "0149_threads_state"),
 			("execution", "0150_task_executions"),
@@ -2483,10 +2514,12 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0297_task_layer_storage"),
 			("execution", "0298_merge_topology_and_model_relations"),
 			("execution", "0299_task_layer_preservation_blocked"),
-			("execution", "0300_task_layer_state_machines"),
-			("execution", "0301_task_layer_state_machines_state"),
-			("execution", "0302_task_layer_copy_and_fold"),
-			("execution", "0303_task_layer_copy_and_fold_state"),
+			("execution", "0247_external_agent_exchange_tenant"),
+			("execution", "0300_merge_topology_and_external_agent_tenant"),
+			("execution", "0301_task_layer_state_machines"),
+			("execution", "0302_task_layer_state_machines_state"),
+			("execution", "0303_task_layer_copy_and_fold"),
+			("execution", "0304_task_layer_copy_and_fold_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -2713,7 +2746,7 @@ async fn nonempty_generation_reads_sql_assets_and_replays_only_logical_state(
 		generated.dependencies,
 		vec![(
 			"workspaces".to_owned(),
-			"0142_merge_topology_and_model_relations".to_owned()
+			"0143_merge_topology_and_task_directive_requirements".to_owned()
 		)]
 	);
 	assert_eq!(generated.operations.len(), 1);
@@ -4470,7 +4503,12 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("workspaces", "0141_tenant_references"),
 			("workspaces", "0074_task_outcome"),
 			("workspaces", "0075_model_relations"),
+			("workspaces", "0076_task_directive_requirements"),
 			("workspaces", "0142_merge_topology_and_model_relations"),
+			(
+				"workspaces",
+				"0143_merge_topology_and_task_directive_requirements",
+			),
 			("execution", "0148_threads"),
 			("execution", "0149_threads_state"),
 			("execution", "0150_task_executions"),
@@ -4560,10 +4598,12 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0297_task_layer_storage"),
 			("execution", "0298_merge_topology_and_model_relations"),
 			("execution", "0299_task_layer_preservation_blocked"),
-			("execution", "0300_task_layer_state_machines"),
-			("execution", "0301_task_layer_state_machines_state"),
-			("execution", "0302_task_layer_copy_and_fold"),
-			("execution", "0303_task_layer_copy_and_fold_state"),
+			("execution", "0247_external_agent_exchange_tenant"),
+			("execution", "0300_merge_topology_and_external_agent_tenant"),
+			("execution", "0301_task_layer_state_machines"),
+			("execution", "0302_task_layer_state_machines_state"),
+			("execution", "0303_task_layer_copy_and_fold"),
+			("execution", "0304_task_layer_copy_and_fold_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -7934,10 +7974,12 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0297_task_layer_storage"),
 			("execution", "0298_merge_topology_and_model_relations"),
 			("execution", "0299_task_layer_preservation_blocked"),
-			("execution", "0300_task_layer_state_machines"),
-			("execution", "0301_task_layer_state_machines_state"),
-			("execution", "0302_task_layer_copy_and_fold"),
-			("execution", "0303_task_layer_copy_and_fold_state"),
+			("execution", "0247_external_agent_exchange_tenant"),
+			("execution", "0300_merge_topology_and_external_agent_tenant"),
+			("execution", "0301_task_layer_state_machines"),
+			("execution", "0302_task_layer_state_machines_state"),
+			("execution", "0303_task_layer_copy_and_fold"),
+			("execution", "0304_task_layer_copy_and_fold_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8005,7 +8047,12 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("workspaces", "0141_tenant_references"),
 			("workspaces", "0074_task_outcome"),
 			("workspaces", "0075_model_relations"),
+			("workspaces", "0076_task_directive_requirements"),
 			("workspaces", "0142_merge_topology_and_model_relations"),
+			(
+				"workspaces",
+				"0143_merge_topology_and_task_directive_requirements",
+			),
 		])
 		.await;
 	fixture.tenant_root("scratch-upgrade").await;
@@ -8171,10 +8218,12 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0297_task_layer_storage"),
 			("execution", "0298_merge_topology_and_model_relations"),
 			("execution", "0299_task_layer_preservation_blocked"),
-			("execution", "0300_task_layer_state_machines"),
-			("execution", "0301_task_layer_state_machines_state"),
-			("execution", "0302_task_layer_copy_and_fold"),
-			("execution", "0303_task_layer_copy_and_fold_state"),
+			("execution", "0247_external_agent_exchange_tenant"),
+			("execution", "0300_merge_topology_and_external_agent_tenant"),
+			("execution", "0301_task_layer_state_machines"),
+			("execution", "0302_task_layer_state_machines_state"),
+			("execution", "0303_task_layer_copy_and_fold"),
+			("execution", "0304_task_layer_copy_and_fold_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8242,7 +8291,12 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("workspaces", "0141_tenant_references"),
 			("workspaces", "0074_task_outcome"),
 			("workspaces", "0075_model_relations"),
+			("workspaces", "0076_task_directive_requirements"),
 			("workspaces", "0142_merge_topology_and_model_relations"),
+			(
+				"workspaces",
+				"0143_merge_topology_and_task_directive_requirements",
+			),
 		])
 		.await;
 	let pool = fixture.connection.clone().into_postgres().unwrap();
@@ -8416,10 +8470,12 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0297_task_layer_storage"),
 			("execution", "0298_merge_topology_and_model_relations"),
 			("execution", "0299_task_layer_preservation_blocked"),
-			("execution", "0300_task_layer_state_machines"),
-			("execution", "0301_task_layer_state_machines_state"),
-			("execution", "0302_task_layer_copy_and_fold"),
-			("execution", "0303_task_layer_copy_and_fold_state"),
+			("execution", "0247_external_agent_exchange_tenant"),
+			("execution", "0300_merge_topology_and_external_agent_tenant"),
+			("execution", "0301_task_layer_state_machines"),
+			("execution", "0302_task_layer_state_machines_state"),
+			("execution", "0303_task_layer_copy_and_fold"),
+			("execution", "0304_task_layer_copy_and_fold_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8487,7 +8543,12 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("workspaces", "0141_tenant_references"),
 			("workspaces", "0074_task_outcome"),
 			("workspaces", "0075_model_relations"),
+			("workspaces", "0076_task_directive_requirements"),
 			("workspaces", "0142_merge_topology_and_model_relations"),
+			(
+				"workspaces",
+				"0143_merge_topology_and_task_directive_requirements",
+			),
 		])
 		.await;
 	fixture.tenant_root("scratch-workspace-upgrade").await;
@@ -8667,7 +8728,12 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("workspaces", "0141_tenant_references"),
 			("workspaces", "0074_task_outcome"),
 			("workspaces", "0075_model_relations"),
+			("workspaces", "0076_task_directive_requirements"),
 			("workspaces", "0142_merge_topology_and_model_relations"),
+			(
+				"workspaces",
+				"0143_merge_topology_and_task_directive_requirements",
+			),
 		])
 		.await;
 	let pool = fixture.connection.clone().into_postgres().unwrap();
@@ -9116,10 +9182,12 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
 			("execution", "0297_task_layer_storage"),
 			("execution", "0298_merge_topology_and_model_relations"),
 			("execution", "0299_task_layer_preservation_blocked"),
-			("execution", "0300_task_layer_state_machines"),
-			("execution", "0301_task_layer_state_machines_state"),
-			("execution", "0302_task_layer_copy_and_fold"),
-			("execution", "0303_task_layer_copy_and_fold_state"),
+			("execution", "0247_external_agent_exchange_tenant"),
+			("execution", "0300_merge_topology_and_external_agent_tenant"),
+			("execution", "0301_task_layer_state_machines"),
+			("execution", "0302_task_layer_state_machines_state"),
+			("execution", "0303_task_layer_copy_and_fold"),
+			("execution", "0304_task_layer_copy_and_fold_state"),
 		])
 		.await;
 	let surviving: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM channel_attachments ORDER BY id")
@@ -9271,10 +9339,12 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0297_task_layer_storage"),
 			("execution", "0298_merge_topology_and_model_relations"),
 			("execution", "0299_task_layer_preservation_blocked"),
-			("execution", "0300_task_layer_state_machines"),
-			("execution", "0301_task_layer_state_machines_state"),
-			("execution", "0302_task_layer_copy_and_fold"),
-			("execution", "0303_task_layer_copy_and_fold_state"),
+			("execution", "0247_external_agent_exchange_tenant"),
+			("execution", "0300_merge_topology_and_external_agent_tenant"),
+			("execution", "0301_task_layer_state_machines"),
+			("execution", "0302_task_layer_state_machines_state"),
+			("execution", "0303_task_layer_copy_and_fold"),
+			("execution", "0304_task_layer_copy_and_fold_state"),
 		])
 		.await;
 	let tenant = "area-sleep";
@@ -9408,10 +9478,12 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0297_task_layer_storage"),
 			("execution", "0298_merge_topology_and_model_relations"),
 			("execution", "0299_task_layer_preservation_blocked"),
-			("execution", "0300_task_layer_state_machines"),
-			("execution", "0301_task_layer_state_machines_state"),
-			("execution", "0302_task_layer_copy_and_fold"),
-			("execution", "0303_task_layer_copy_and_fold_state"),
+			("execution", "0247_external_agent_exchange_tenant"),
+			("execution", "0300_merge_topology_and_external_agent_tenant"),
+			("execution", "0301_task_layer_state_machines"),
+			("execution", "0302_task_layer_state_machines_state"),
+			("execution", "0303_task_layer_copy_and_fold"),
+			("execution", "0304_task_layer_copy_and_fold_state"),
 		])
 		.await;
 	let asleep: Vec<bool> =
@@ -9545,10 +9617,12 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0297_task_layer_storage"),
 			("execution", "0298_merge_topology_and_model_relations"),
 			("execution", "0299_task_layer_preservation_blocked"),
-			("execution", "0300_task_layer_state_machines"),
-			("execution", "0301_task_layer_state_machines_state"),
-			("execution", "0302_task_layer_copy_and_fold"),
-			("execution", "0303_task_layer_copy_and_fold_state"),
+			("execution", "0247_external_agent_exchange_tenant"),
+			("execution", "0300_merge_topology_and_external_agent_tenant"),
+			("execution", "0301_task_layer_state_machines"),
+			("execution", "0302_task_layer_state_machines_state"),
+			("execution", "0303_task_layer_copy_and_fold"),
+			("execution", "0304_task_layer_copy_and_fold_state"),
 		])
 		.await;
 	fixture.tenant_root("area-merge").await;
@@ -9794,10 +9868,12 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0297_task_layer_storage"),
 			("execution", "0298_merge_topology_and_model_relations"),
 			("execution", "0299_task_layer_preservation_blocked"),
-			("execution", "0300_task_layer_state_machines"),
-			("execution", "0301_task_layer_state_machines_state"),
-			("execution", "0302_task_layer_copy_and_fold"),
-			("execution", "0303_task_layer_copy_and_fold_state"),
+			("execution", "0247_external_agent_exchange_tenant"),
+			("execution", "0300_merge_topology_and_external_agent_tenant"),
+			("execution", "0301_task_layer_state_machines"),
+			("execution", "0302_task_layer_state_machines_state"),
+			("execution", "0303_task_layer_copy_and_fold"),
+			("execution", "0304_task_layer_copy_and_fold_state"),
 		])
 		.await;
 
@@ -9958,10 +10034,12 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0297_task_layer_storage"),
 			("execution", "0298_merge_topology_and_model_relations"),
 			("execution", "0299_task_layer_preservation_blocked"),
-			("execution", "0300_task_layer_state_machines"),
-			("execution", "0301_task_layer_state_machines_state"),
-			("execution", "0302_task_layer_copy_and_fold"),
-			("execution", "0303_task_layer_copy_and_fold_state"),
+			("execution", "0247_external_agent_exchange_tenant"),
+			("execution", "0300_merge_topology_and_external_agent_tenant"),
+			("execution", "0301_task_layer_state_machines"),
+			("execution", "0302_task_layer_state_machines_state"),
+			("execution", "0303_task_layer_copy_and_fold"),
+			("execution", "0304_task_layer_copy_and_fold_state"),
 		])
 		.await;
 	fixture.tenant_root("thread-policy").await;
@@ -10660,10 +10738,12 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0297_task_layer_storage"),
 			("execution", "0298_merge_topology_and_model_relations"),
 			("execution", "0299_task_layer_preservation_blocked"),
-			("execution", "0300_task_layer_state_machines"),
-			("execution", "0301_task_layer_state_machines_state"),
-			("execution", "0302_task_layer_copy_and_fold"),
-			("execution", "0303_task_layer_copy_and_fold_state"),
+			("execution", "0247_external_agent_exchange_tenant"),
+			("execution", "0300_merge_topology_and_external_agent_tenant"),
+			("execution", "0301_task_layer_state_machines"),
+			("execution", "0302_task_layer_state_machines_state"),
+			("execution", "0303_task_layer_copy_and_fold"),
+			("execution", "0304_task_layer_copy_and_fold_state"),
 		])
 		.await;
 	let tenant = "call-owner";
@@ -11275,6 +11355,10 @@ async fn saved_topologies_become_one_task_playbooks(#[future] fresh_database: Mi
 			("registry", "0125_playbook_definition_lock"),
 			("registry", "0126_queue_wave_read"),
 			("registry", "0127_merge_topology_and_compaction_threshold"),
+			(
+				"registry",
+				"0128_merge_topology_and_external_agent_descriptor",
+			),
 			("workspaces", "0097_playbooks"),
 			("workspaces", "0098_duty_playbook_halt"),
 			("workspaces", "0137_merge_webhook_secrets_and_findings"),
@@ -11731,7 +11815,7 @@ async fn task_layer_storage_migration_preserves_rows_and_roundtrips_columns_and_
 	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone())
 		.with_migration_history(all_migrations);
 	executor
-		.rollback_migrations(&[migration.clone()])
+		.rollback_migrations(std::slice::from_ref(&migration))
 		.await
 		.unwrap();
 

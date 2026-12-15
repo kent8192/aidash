@@ -362,17 +362,18 @@ async fn check_participant_local_stop(
 	if state.stopped.is_some() {
 		return Ok(true);
 	}
-	let thread_flags: Option<(Option<chrono::DateTime<Utc>>, Option<chrono::DateTime<Utc>>)> =
-		native::query_as(
-			&Query::select()
-				.columns(["archived_at", "deleted_at"].map(Alias::new))
-				.from(Alias::new("threads"))
-				.and_where(Expr::col("id").eq(Expr::value(local_thread)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.columns(&["archived_at", "deleted_at"])
-		.fetch_optional(&mut *tx)
-		.await?;
+	// The Thread's `archived_at` and `deleted_at`.
+	type ThreadFlags = (Option<chrono::DateTime<Utc>>, Option<chrono::DateTime<Utc>>);
+	let thread_flags: Option<ThreadFlags> = native::query_as(
+		&Query::select()
+			.columns(["archived_at", "deleted_at"].map(Alias::new))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").eq(Expr::value(local_thread)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.columns(&["archived_at", "deleted_at"])
+	.fetch_optional(&mut *tx)
+	.await?;
 	if !matches!(thread_flags, Some((None, None))) {
 		return Ok(true);
 	}
@@ -988,6 +989,10 @@ pub(in super::super) struct Coordination {
 	migration_id: String,
 }
 
+#[allow(
+	clippy::too_many_arguments,
+	reason = "the transaction, scope, journal state and Topology are independent inputs"
+)]
 async fn resolve_affected_node_targets(
 	tx: &mut dyn TransactionExecutor,
 	deployment: Option<&DeploymentId>,
@@ -1330,12 +1335,12 @@ async fn coordinate_for_topology_inner(
 				},
 			);
 		}
-		if let Some(old) = state.node_migrations.coordinator.get(id) {
-			if old.plan_digest != plan_digest || old.shares != start.shares {
-				return Err(Error::Conflict(
-					"Migration id already used with different work.".into(),
-				));
-			}
+		if let Some(old) = state.node_migrations.coordinator.get(id)
+			&& (old.plan_digest != plan_digest || old.shares != start.shares)
+		{
+			return Err(Error::Conflict(
+				"Migration id already used with different work.".into(),
+			));
 		}
 		Ok((Some((start, requests)), stops_enqueued))
 	}
@@ -1690,6 +1695,10 @@ mod tests {
 		assert!(!admits_conductor_handoff(&description, &source, &receiver));
 	}
 
+	#[allow(
+		clippy::too_many_arguments,
+		reason = "test fixture writing one row column by column"
+	)]
 	async fn insert_admission(
 		tx: &mut dyn TransactionExecutor,
 		tenant: &str,
@@ -1749,6 +1758,10 @@ mod tests {
 			.unwrap();
 	}
 
+	#[allow(
+		clippy::too_many_arguments,
+		reason = "test fixture writing one row column by column"
+	)]
 	async fn insert_execution_row(
 		tx: &mut dyn TransactionExecutor,
 		tenant: &str,

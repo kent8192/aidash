@@ -2,12 +2,12 @@
 // Admit on-demand `copy` checkpoints (for child placement and Stint rebase)
 // and track pending completion Fold (`fold_pending`) so Runner snapshots run
 // outside Space locks (#1735). The ORM state is recorded in
-// `0303_task_layer_copy_and_fold_state`.
+// `0304_task_layer_copy_and_fold_state`.
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0302_task_layer_copy_and_fold", "execution")
-		.add_dependency("execution", "0301_task_layer_state_machines_state")
+	Migration::new("0303_task_layer_copy_and_fold", "execution")
+		.add_dependency("execution", "0302_task_layer_state_machines_state")
 		.database_only(true)
 		.atomic(true)
 		.add_operation(Operation::AddColumn {

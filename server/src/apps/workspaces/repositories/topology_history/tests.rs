@@ -873,6 +873,10 @@ async fn replay_reconstructs_congestion_holds_private_errors_and_paginates(
 }
 
 /// Insert a local Run row using the Deployment/Node address so `run_visible` treats it as local.
+#[allow(
+	clippy::too_many_arguments,
+	reason = "test fixture writing one row column by column"
+)]
 async fn insert_test_run(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	run_id: Uuid,

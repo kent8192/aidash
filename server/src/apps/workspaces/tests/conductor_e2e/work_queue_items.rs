@@ -1175,42 +1175,44 @@ async fn inbound_ask_into_queue_and_invalid_queue_operations_are_rejected(
 		"apply refusal should explain inbound ask refusal: {apply_text}"
 	);
 
-	let guard = shared.lock().unwrap();
-	assert!(
-		guard
-			.conductor_prompts
-			.iter()
-			.all(|prompt| !prompt.contains(r#"Work Queue \"q2\" wave"#)),
-		"cross-queue passes must not wake the Conductor with a second manifest",
-	);
-	let feeder_prompts = &guard.seen_prompts[&("feeder".into(), None)];
-	assert!(
-		feeder_prompts.len() >= 2 && feeder_prompts[1].contains("Invalid Work Queue item_id"),
-		"feeder must see invalid item_id refusal and keep work: {feeder_prompts:?}"
-	);
-	let reader_prompts = &guard.seen_prompts[&("reader".into(), Some("ok-1".into()))];
-	assert!(
-		reader_prompts.len() >= 5
-			&& reader_prompts[3].contains("Thread ID declared in the Topology"),
-		"reader saw refusal messages and retried valid ask: {reader_prompts:?}"
-	);
-	let reader_tools = &guard.seen_tools[&("reader".into(), Some("ok-1".into()))][0];
-	assert!(
-		!reader_tools.contains(&"queue_enqueue".to_owned()),
-		"queue member must not be allowed to call queue_enqueue: {reader_tools:?}"
-	);
-	let reviewer_prompts = &guard.seen_prompts[&("reviewer".into(), Some("ok-1".into()))];
-	assert!(
-		reviewer_prompts.len() >= 2
-			&& reviewer_prompts[0].contains("Declared ask")
-			&& !reviewer_prompts[0].contains("Misaddressed request"),
-		"reviewer saw reverse ask refusal before returning: {reviewer_prompts:?}"
-	);
-	let collector_prompts = &guard.seen_prompts[&("collector".into(), None)];
-	assert!(
-		collector_prompts[0].contains("Downstream processed."),
-		"collector must receive q2 output: {collector_prompts:?}"
-	);
+	{
+		let guard = shared.lock().unwrap();
+		assert!(
+			guard
+				.conductor_prompts
+				.iter()
+				.all(|prompt| !prompt.contains(r#"Work Queue \"q2\" wave"#)),
+			"cross-queue passes must not wake the Conductor with a second manifest",
+		);
+		let feeder_prompts = &guard.seen_prompts[&("feeder".into(), None)];
+		assert!(
+			feeder_prompts.len() >= 2 && feeder_prompts[1].contains("Invalid Work Queue item_id"),
+			"feeder must see invalid item_id refusal and keep work: {feeder_prompts:?}"
+		);
+		let reader_prompts = &guard.seen_prompts[&("reader".into(), Some("ok-1".into()))];
+		assert!(
+			reader_prompts.len() >= 5
+				&& reader_prompts[3].contains("Thread ID declared in the Topology"),
+			"reader saw refusal messages and retried valid ask: {reader_prompts:?}"
+		);
+		let reader_tools = &guard.seen_tools[&("reader".into(), Some("ok-1".into()))][0];
+		assert!(
+			!reader_tools.contains(&"queue_enqueue".to_owned()),
+			"queue member must not be allowed to call queue_enqueue: {reader_tools:?}"
+		);
+		let reviewer_prompts = &guard.seen_prompts[&("reviewer".into(), Some("ok-1".into()))];
+		assert!(
+			reviewer_prompts.len() >= 2
+				&& reviewer_prompts[0].contains("Declared ask")
+				&& !reviewer_prompts[0].contains("Misaddressed request"),
+			"reviewer saw reverse ask refusal before returning: {reviewer_prompts:?}"
+		);
+		let collector_prompts = &guard.seen_prompts[&("collector".into(), None)];
+		assert!(
+			collector_prompts[0].contains("Downstream processed."),
+			"collector must receive q2 output: {collector_prompts:?}"
+		);
+	}
 
 	let card = scenario.card().await;
 	let q1 = queue_summary(&card, "q1");
