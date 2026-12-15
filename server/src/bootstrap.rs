@@ -621,7 +621,8 @@ impl RuntimeTasks {
 			let (jobs, stopping) = (store.clone(), receiver.clone());
 			tasks.spawn_service("capabilities.execution", async move {
 				let repository = operation_processing_repository(&jobs);
-				aidash_runtime::capabilities::execution_loop(&repository, stopping).await
+				let runner = runner_transport(&jobs);
+				aidash_runtime::capabilities::execution_loop(&repository, &runner, stopping).await
 			});
 			let (jobs, stopping) = (store.clone(), receiver.clone());
 			tasks.spawn_service("capabilities.read_recheck", async move {

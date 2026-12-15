@@ -17,10 +17,12 @@ pub(in crate::apps::execution) async fn request_files(
 pub async fn run(store: Store, stopping: tokio::sync::watch::Receiver<bool>) -> Result<()> {
 	use aidash_application::ports::capabilities::processing::CapabilityBackgroundJobs as _;
 	let repository = crate::bootstrap::operation_processing_repository(&store);
+	let runner = crate::bootstrap::runner_transport(&store);
 	let jobs = crate::bootstrap::capability_background_jobs(&store);
 	tokio::try_join!(
 		Box::pin(aidash_runtime::capabilities::execution_loop(
 			&repository,
+			&runner,
 			stopping.clone()
 		)),
 		Box::pin(aidash_runtime::capabilities::read_recheck_loop(
