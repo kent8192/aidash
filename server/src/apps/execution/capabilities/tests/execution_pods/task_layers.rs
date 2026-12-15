@@ -872,7 +872,11 @@ fn waiting_pending_state() -> Value {
 /// runs to completion, and the reader seamlessly resumes on its preserved Layer.
 #[rstest::rstest]
 #[tokio::test]
-async fn waiting_participant_releases_pod_for_reviewer_and_resumes_layer_e2e(#[future] pod: Pod) {
+async fn waiting_participant_releases_pod_for_reviewer_and_resumes_layer_e2e(
+	#[future]
+	#[with(FakeRunner::with_staging())]
+	pod: Pod,
+) {
 	let p = pod.await;
 	let (first_run, space) = setup_single_pod_space(&p).await;
 	let worker = CapabilityWorker::start(&p);
@@ -1001,6 +1005,12 @@ async fn waiting_participant_releases_pod_for_reviewer_and_resumes_layer_e2e(#[f
 	.unwrap();
 	assert_ne!(resumed_pod_id, reader_pod_id);
 	assert!(!still_released);
+	{
+		let runner = p.runner.lock();
+		for bytes in runner.layer_entries.values() {
+			assert!(runner.uploads.values().any(|uploaded| uploaded == bytes));
+		}
+	}
 
 	worker.stop().await;
 	p.close().await;
