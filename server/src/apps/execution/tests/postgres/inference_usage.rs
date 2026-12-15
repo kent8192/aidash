@@ -202,6 +202,16 @@ async fn usage_records_complete_once_and_stale_dispatches_become_unknown(
 		.unwrap();
 	let second = common::local_run(&store, &ACME, &second_task, &agent).await;
 	assert_ne!(run.id, second.id);
+	// A missing dispatch is distinct from an owned first request, even
+	// when the supplied Run itself exists in the correct Tenant.
+	for (owner, attempt) in [(second.id, completed.attempt), (run.id, Uuid::new_v4())] {
+		assert!(
+			store
+				.previous_cache_request(&ACME, owner, attempt, UsagePurpose::Main, None)
+				.await
+				.is_err()
+		);
+	}
 	assert!(
 		store
 			.record_cache_diagnostic(&ACME, second.id, completed.attempt, &diagnostic)

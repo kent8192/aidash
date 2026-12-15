@@ -10,11 +10,10 @@ use aidash_domain::{
 };
 use chrono::{DateTime, Duration, Utc};
 use reinhardt::core::exception::Error as FrameworkError;
-use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::{Json, Model, execution::convert_values};
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, IntoIden, JoinType, LockBehavior, LockType, Order,
-	PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr, TableRef,
+	PostgresQueryBuilder, Query, QueryStatementBuilder, SelectStatement, SimpleExpr, TableRef,
 };
 use std::collections::BTreeMap;
 use uuid::Uuid;
@@ -52,27 +51,17 @@ impl Chain {
 
 /// Read the owning Usage Record through RLS and bind the timestamp to dispatch.
 /// A mismatched Run, Tenant or attempt never creates a row.
-async fn owner(
-	scope: &TenancyScope,
-	tx: &mut dyn TransactionExecutor,
-	chain: Chain,
-	attempt: Uuid,
-) -> Result<(String, DateTime<Utc>)> {
+fn owned_dispatch(scope: &TenancyScope, chain: Chain, attempt: Uuid) -> Result<SelectStatement> {
 	let tenant = scope
 		.tenant_name()
 		.ok_or_else(|| Error::Invalid("cache evidence requires a Tenant".into()))?;
-	let row = native::query(
-		&Query::select()
-			.columns(["tenant", "created_at"].map(Alias::new))
-			.from_as(Alias::new("inference_usage"), Alias::new("u"))
-			.and_where(Expr::col("tenant").eq(Expr::value(tenant.as_ref())))
-			.and_where(chain.predicate())
-			.and_where(Expr::col("attempt_id").eq(Expr::value(attempt)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_one(&mut *tx)
-	.await?;
-	Ok((row.try_get("tenant")?, row.try_get("created_at")?))
+	Ok(Query::select()
+		.columns(["tenant", "created_at"].map(Alias::new))
+		.from_as(Alias::new("inference_usage"), Alias::new("u"))
+		.and_where(Expr::col("tenant").eq(Expr::value(tenant.as_ref())))
+		.and_where(chain.predicate())
+		.and_where(Expr::col("attempt_id").eq(Expr::value(attempt)))
+		.take())
 }
 
 impl Store {
@@ -115,23 +104,21 @@ impl Store {
 		role: Option<Purpose>,
 		memory_role: Option<MemoryRole>,
 	) -> Result<Previous> {
-		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
-		let (tenant, now) = owner(scope, tx.as_mut(), chain, attempt).await?;
-		let mut select = Query::select();
-		select
-			.columns(
-				["attempt_id", "created_at", "input_tokens", "output_tokens"].map(|c| ("u", c)),
-			)
-			.column(("d", "body"))
+		let dispatch = owned_dispatch(scope, chain, attempt)?;
+		// Keep the physical purpose visible to the (run_id, purpose,
+		// created_at) index. MCP sampling shares Main's dispatch lane.
+		let lane = Expr::col(("u", "purpose")).eq(Expr::value(purpose.as_str()));
+		let mut previous = Query::select();
+		previous
+			.column(("u", "attempt_id"))
 			.from_as(Alias::new("inference_usage"), Alias::new("u"))
-			.join(
-				JoinType::LeftJoin,
-				TableRef::table_alias(Alias::new("cache_diagnostics"), Alias::new("d")),
-				Expr::col(("d", "attempt_id")).equals(("u", "attempt_id")),
-			)
-			.and_where(Expr::col(("u", "tenant")).eq(Expr::value(tenant)))
+			.and_where(Expr::col(("u", "tenant")).equals(("a", "tenant")))
 			.and_where(chain.predicate())
-			.and_where(cache_purpose().eq(Expr::value(purpose.as_str())))
+			.and_where(match purpose {
+				UsagePurpose::Main => lane.and(Expr::col(("u", "model_call_id")).is_null()),
+				UsagePurpose::Summary => lane,
+				UsagePurpose::Auxiliary => cache_purpose().eq(Expr::value(purpose.as_str())),
+			})
 			.and_where(
 				Expr::col(("u", "rejection_class")).is_null().or(Expr::col((
 					"u",
@@ -140,12 +127,12 @@ impl Store {
 				.ne(Expr::value("not_dispatched"))),
 			)
 			.and_where(Expr::col(("u", "attempt_id")).ne(Expr::value(attempt)))
-			.and_where(Expr::col(("u", "created_at")).lte(Expr::value(now)))
+			.and_where(Expr::col(("u", "created_at")).lte(Expr::col(("a", "created_at"))))
 			.order_by(("u", "created_at"), Order::Desc)
 			.order_by(("u", "attempt_id"), Order::Desc)
 			.limit(1);
 		if let Some(role) = role {
-			select
+			previous
 				.join(
 					JoinType::InnerJoin,
 					TableRef::table_alias(Alias::new("model_calls"), Alias::new("m")),
@@ -166,13 +153,40 @@ impl Store {
 			);
 			let name = serde_json::to_value(memory_role)?;
 			let name = name.as_str().expect("a Memory role serializes as a string");
-			select.and_where(stored.clone().is_null().or(stored.eq(Expr::value(name))));
+			previous
+				.join(
+					JoinType::LeftJoin,
+					TableRef::table_alias(Alias::new("cache_diagnostics"), Alias::new("d")),
+					Expr::col(("d", "attempt_id")).equals(("u", "attempt_id")),
+				)
+				.and_where(stored.clone().is_null().or(stored.eq(Expr::value(name))));
 		}
-		let row = native::query(&select.to_string(PostgresQueryBuilder))
-			.fetch_optional(tx.as_mut())
-			.await?;
+		// Anchor the lookup on the current dispatch. A missing owner returns
+		// no row, a first request has a null predecessor and a gap has an
+		// attempt without evidence. One snapshot distinguishes all three.
+		let sql = Query::select()
+			.expr_as(Expr::col(("a", "created_at")), "dispatched_at")
+			.columns(["attempt_id", "created_at", "input_tokens", "output_tokens"].map(|c| ("p", c)))
+			.column(("d", "body"))
+			.from_subquery(dispatch, Alias::new("a"))
+			// Resolve one preceding ID before fetching its witness. A limit
+			// on the outer join would sort all prior bodies on long Runs.
+			.join(
+				JoinType::LeftJoin,
+				TableRef::table_alias(Alias::new("inference_usage"), Alias::new("p")),
+				Expr::col(("p", "attempt_id")).eq(Expr::subquery(previous)),
+			)
+			.join(
+				JoinType::LeftJoin,
+				TableRef::table_alias(Alias::new("cache_diagnostics"), Alias::new("d")),
+				Expr::col(("d", "attempt_id")).equals(("p", "attempt_id")),
+			)
+			.to_string(PostgresQueryBuilder);
+		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
+		let row = native::query(&sql).fetch_one(tx.as_mut()).await?;
 		tx.commit().await?;
-		let Some(row) = row else {
+		let now: DateTime<Utc> = row.try_get("dispatched_at")?;
+		let Some(previous) = row.try_get::<Option<Uuid>>("attempt_id")? else {
 			return Ok(Previous::First);
 		};
 		let created_at: DateTime<Utc> = row.try_get("created_at")?;
@@ -187,7 +201,7 @@ impl Store {
 			return Ok(Previous::Gap);
 		}
 		Ok(Previous::Known(Box::new(Baseline {
-			attempt: row.try_get("attempt_id")?,
+			attempt: previous,
 			elapsed_ms: (now - created_at).num_milliseconds().unsigned_abs(),
 			snapshot: diagnostic.snapshot,
 			input: row
@@ -218,7 +232,12 @@ impl Store {
 		diagnostic: &Diagnostic,
 	) -> Result<()> {
 		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
-		let (tenant, created_at) = owner(scope, tx.as_mut(), chain, attempt).await?;
+		let row =
+			native::query(&owned_dispatch(scope, chain, attempt)?.to_string(PostgresQueryBuilder))
+				.fetch_one(tx.as_mut())
+				.await?;
+		let tenant: String = row.try_get("tenant")?;
+		let created_at: DateTime<Utc> = row.try_get("created_at")?;
 		let (run, call) = chain.columns();
 		if created_at <= Utc::now() - Duration::days(DETAIL_DAYS) {
 			return Err(Error::Invalid("expired prompt cache evidence".into()));
