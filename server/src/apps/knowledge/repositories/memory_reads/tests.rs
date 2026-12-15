@@ -602,6 +602,14 @@ async fn a_consumer_judges_a_recalled_fact_by_its_sources(
 		(member, actor)
 	};
 	if !same_thread {
+		// Same-Agent recall is allowed by default (#1274). Narrow the Tenant
+		// scope after recall so replay and a consumer's source check diverge.
+		assert_eq!(cause(&store, &actor, thread, member).await, None);
+		let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		super::super::sharing::set(&mut *tx, "acme", SharingScope::Thread, 0)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
 		assert_eq!(
 			cause(&store, &actor, thread, member).await,
 			Some(Failure::Authority)
