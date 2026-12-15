@@ -1038,6 +1038,9 @@ async fn waiting_participant_live_process_blocks_release_and_notifies_conductor_
 		.await;
 
 	let pool = p.f.store.pool.fixture_driver();
+	// The Conductor of the waiting requester receives the notice, even
+	// when the holder belongs to another Thread in the same Space.
+	let second_run = delegate_task_in_new_thread(&p, "Reviewer blocked by live").await;
 	let conductor_run_id = Uuid::new_v4();
 	let conductor_task_id = Uuid::new_v4();
 	sqlx::query(
@@ -1046,7 +1049,7 @@ async fn waiting_participant_live_process_blocks_release_and_notifies_conductor_
 		 FROM tasks WHERE id = $2",
 	)
 	.bind(conductor_task_id)
-	.bind(first_run.task_id)
+	.bind(second_run.task_id)
 	.bind(aidash_domain::tool::conductor::ID)
 	.execute(pool)
 	.await
@@ -1060,11 +1063,14 @@ async fn waiting_participant_live_process_blocks_release_and_notifies_conductor_
 	.bind(conductor_task_id)
 	.bind(aidash_domain::tool::conductor::ID)
 	.bind(waiting_pending_state())
-	.bind(first_run.id)
+	.bind(second_run.id)
 	.execute(pool)
 	.await
 	.unwrap();
 
+	// Finish the capability sweep before entering WAITING. A concurrent
+	// poll can lock this Run, which the release path must then skip.
+	worker.stop().await;
 	// Mark reader WAITING while `sleep 60` keeps running on Runner (/v2/layer/quiesce -> false).
 	sqlx::query(
 		"UPDATE task_executions SET phase = 'WAITING', pending = $2, lease_owner = NULL, lease_until = NULL WHERE id = $1",
@@ -1075,12 +1081,12 @@ async fn waiting_participant_live_process_blocks_release_and_notifies_conductor_
 	.await
 	.unwrap();
 
-	let second_run = delegate_task_in_new_thread(&p, "Reviewer blocked by live").await;
 	let req = json!({"idempotency_key":Uuid::new_v4(),"command":"echo reviewer","expected_revision":1,"timeout_seconds":30});
 	let (status, refused) = p.shell(second_run.id, req.clone()).await;
 	assert_eq!(status, 503, "{refused}");
 	assert_eq!(refused["error"]["code"], "TASK_POD_CAPACITY_PENDING");
 	let reason = refused["error"]["message"].as_str().unwrap();
+	assert!(p.runner.calls("/v2/layer/quiesce") > 0, "{reason}");
 	assert!(
 		reason.contains(&first_run.task_id.to_string()[..8])
 			&& reason.contains(&first_run.thread_id.to_string())
@@ -1109,6 +1115,5 @@ async fn waiting_participant_live_process_blocks_release_and_notifies_conductor_
 	assert_eq!(notices.len(), 1, "{notices:?}");
 	assert!(notices[0].1.contains("live process prevents release"));
 
-	worker.stop().await;
 	p.close().await;
 }
