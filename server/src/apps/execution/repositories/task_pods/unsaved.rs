@@ -82,6 +82,22 @@ pub(crate) async fn discard(
 	Ok(())
 }
 
+/// Ask the Layer machine to try saving an Unsaved Layer's final snapshot
+/// again (`SaveAgain`), resetting the final checkpoint attempts and waking
+/// the outbox.
+pub(crate) async fn save_again(
+	access: &mut Access,
+	space: Uuid,
+	layer_id: Uuid,
+	administrator: bool,
+) -> Result<()> {
+	let (rows, _ended) = decide(access, space, layer_id, administrator).await?;
+	lifecycle::apply_rows(&mut access.tx, rows, &Event::SaveAgain, Utc::now()).await?;
+	// The snapshot runs from the outbox once this transaction commits.
+	outbox::wake();
+	Ok(())
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;

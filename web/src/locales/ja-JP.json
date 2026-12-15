@@ -1450,6 +1450,7 @@
   "scratchLayerClearConfirm": "タスク {task} の保持レイヤーを消去しますか？",
   "scratchLayerUnsaved": "このタスクレイヤーは保存できなかったため、破棄されるまでボリュームが残り、スクラッチスペースの容量を使い続けます。",
   "scratchLayerDiscard": "レイヤーを破棄",
+  "scratchLayerSaveAgain": "もう一度保存",
   "scratchLayerDiscardConfirm": "タスク {task} のタスクレイヤーを破棄しますか？破棄するとコピーは残りません。",
   "scratchLayerDiscarded": "{by} が {at} に破棄しました。コピーはありません。",
   "scratchLayerLoading": "タスクレイヤーを読み込み中…",

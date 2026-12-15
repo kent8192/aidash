@@ -20,6 +20,7 @@ pub(crate) struct LayerUsage {
 	/// until a person discards it (#1402).
 	pub unsaved: bool,
 	pub may_discard: bool,
+	pub may_save_again: bool,
 	pub discarded_at: Option<chrono::DateTime<chrono::Utc>>,
 	pub discarded_by: Option<String>,
 	/// `preserving` while a missing volume's newest copy is verified, then
@@ -180,16 +181,21 @@ pub(crate) async fn list(
 		};
 		let task_id = layer.task_id;
 		let details = task_info(&mut **access.tx, task_id, false).await?;
-		let (may_clear, may_discard) = if let Some((thread, status)) = details {
+		let (may_clear, may_discard, may_save_again) = if let Some((thread, status)) = details {
 			let ended = status.is_terminal();
-			let participant = ended
+			let unsaved = layer.state == LayerState::Unsaved.as_str();
+			// Ask for the Thread permissions only when an action could follow.
+			let can_act = (ended || unsaved)
 				&& access.allowed(thread, "thread.read").await?
 				&& access.allowed(thread, "message.create").await?;
+			let participant = ended && can_act;
 			let open = super::unsaved::discardable(&layer);
 			let may_clear = participant && layer.state == LayerState::Released.as_str();
-			(may_clear, ended && open && (administrator || participant))
+			let may_discard = ended && open && (administrator || participant);
+			let may_save_again = unsaved && (administrator || can_act);
+			(may_clear, may_discard, may_save_again)
 		} else {
-			(false, false)
+			(false, false, false)
 		};
 		let readable_version = if layer.lost {
 			readable(store, &mut **access.tx, &layer)
@@ -199,11 +205,18 @@ pub(crate) async fn list(
 		} else {
 			None
 		};
-		layers.push((binding, layer, may_clear, may_discard, readable_version));
+		layers.push((
+			binding,
+			layer,
+			may_clear,
+			may_discard,
+			may_save_again,
+			readable_version,
+		));
 	}
 	let mut results: Vec<_> = stream::iter(layers)
 		.map(
-			|(binding, layer, may_clear, may_discard, readable_version)| async move {
+			|(binding, layer, may_clear, may_discard, may_save_again, readable_version)| async move {
 				let task_id = layer.task_id;
 				let retained = layer.retained_bytes.unwrap_or_default() as u64;
 				let allocated_bytes = binding.as_ref().map_or(0, |b| b.capacity.storage_bytes);
@@ -231,6 +244,7 @@ pub(crate) async fn list(
 					may_clear,
 					unsaved: layer.state == LayerState::Unsaved.as_str(),
 					may_discard,
+					may_save_again,
 					volume_status: volume_status(&layer),
 					discarded_at: layer.discarded_at,
 					discarded_by: layer.discarded_by,

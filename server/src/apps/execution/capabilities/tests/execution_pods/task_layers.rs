@@ -107,6 +107,20 @@ impl Pod {
 		.await
 	}
 
+	async fn save_again(&self, token: &str, ended: &Ended) -> (u16, Value) {
+		request(
+			&self.app,
+			token,
+			"POST",
+			&format!(
+				"/api/scratch-spaces/{}/task-layers/{}/save-again",
+				ended.space, ended.layer
+			),
+			Value::Null,
+		)
+		.await
+	}
+
 	/// Replace the Tenant policy with deny rules on `actions` of `kind` for `subject`.
 	async fn deny(&self, subject: &str, actions: &[(&str, &str)]) {
 		let mut policy = self.policy.clone();
@@ -383,6 +397,71 @@ async fn a_participant_who_does_not_administer_the_space_discards_an_unsaved_lay
 	let (_, discarded, by, volume) = p.layer_state(&ended).await;
 	assert!(discarded && !volume);
 	assert_eq!(by.as_deref(), Some("alice"));
+	p.close().await;
+}
+
+/// A participant of the Thread or administrator of the Scratch Space may retry
+/// saving an Unsaved Layer via `save-again`; an Agent or unauthorized person
+/// is refused, and a non-Unsaved Layer returns 409.
+#[rstest::rstest]
+#[tokio::test]
+async fn only_a_person_retries_saving_an_unsaved_layer_over_http(#[future] pod: Pod) {
+	let p = pod.await;
+	let ended = p.placed_layer().await;
+	let (status, early) = p.save_again(&p.token.clone(), &ended).await;
+	assert_eq!(status, 409, "{early}");
+
+	p.unsaved(&ended).await;
+	let agent = p.runner.bodies("/v2/commands/submit")[0]["proxy_credential"]
+		.as_str()
+		.unwrap()
+		.to_owned();
+	p.deny(
+		"bob",
+		&[
+			("node", "node.administer"),
+			("thread", "thread.read"),
+			("thread", "message.create"),
+		],
+	)
+	.await;
+	let bob = common::subject_credential(&p.f.store, "acme", "bob").await;
+
+	let (status, layers) = request(
+		&p.app,
+		&p.token,
+		"GET",
+		&format!("/api/scratch-spaces/{}/layers", ended.space),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{layers}");
+	let entry = layers
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|item| item["layer_id"] == ended.layer.to_string())
+		.unwrap();
+	assert_eq!(entry["unsaved"], true, "{entry}");
+	assert_eq!(entry["may_save_again"], true, "{entry}");
+
+	let (status, refused) = p.save_again(&agent, &ended).await;
+	assert!(matches!(status, 401 | 403), "{status} {refused}");
+	let (status, refused) = p.save_again(&bob, &ended).await;
+	assert_eq!(status, 403, "{refused}");
+
+	let (status, retried) = p.save_again(&p.token.clone(), &ended).await;
+	assert_eq!(status, 200, "{retried}");
+	assert_eq!(retried, json!({"sent": true}));
+
+	let (status, twice) = p.save_again(&p.token.clone(), &ended).await;
+	assert_eq!(status, 409, "{twice}");
+
+	let worker = CapabilityWorker::start(&p);
+	p.wait_for(&ended, |state| state.0).await;
+	worker.stop().await;
+	let (released, discarded, _, volume) = p.layer_state(&ended).await;
+	assert!(released && !discarded && !volume);
 	p.close().await;
 }
 
