@@ -18,7 +18,7 @@ use reinhardt::query::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-const PAGES_QUEUE: &str = "pages";
+pub(super) const PAGES_QUEUE: &str = "pages";
 const MET_JSON: &str = r#"{"verdict":"met","reason":"The work satisfied its criteria."}"#;
 
 // ---------------------------------------------------------------------------
@@ -26,7 +26,7 @@ const MET_JSON: &str = r#"{"verdict":"met","reason":"The work satisfied its crit
 // ---------------------------------------------------------------------------
 
 /// Feeder -> Queue `pages` (`reader` asks `reviewer`) -> Collector.
-fn ocr_topology() -> Value {
+pub(super) fn ocr_topology() -> Value {
 	json!({
 		"participants": [
 			{"id": "feeder", "agent": "research@1.0.0", "why": "Submits waves of pages to the queue"},
@@ -78,31 +78,31 @@ fn consult_topology() -> Value {
 }
 
 #[derive(Default)]
-struct RouterPlan {
-	conductor: VecDeque<Value>,
-	requested_revision: Option<String>,
-	conductor_judge: VecDeque<Value>,
-	conductor_calls: u32,
-	conductor_prompts: Vec<String>,
-	conductor_judge_calls: u32,
-	members: BTreeMap<String, VecDeque<Value>>,
-	item_seats: BTreeMap<(String, String), VecDeque<Value>>,
+pub(super) struct RouterPlan {
+	pub(super) conductor: VecDeque<Value>,
+	pub(super) requested_revision: Option<String>,
+	pub(super) conductor_judge: VecDeque<Value>,
+	pub(super) conductor_calls: u32,
+	pub(super) conductor_prompts: Vec<String>,
+	pub(super) conductor_judge_calls: u32,
+	pub(super) members: BTreeMap<String, VecDeque<Value>>,
+	pub(super) item_seats: BTreeMap<(String, String), VecDeque<Value>>,
 	/// Turn-indexed fallback scripts for queue seats whose `item_id` is host-generated (e.g. `pass-<uuid>`).
-	dynamic_item_seats: BTreeMap<String, Vec<Value>>,
-	item_judges: BTreeMap<String, VecDeque<Value>>,
-	item_judge_calls: BTreeMap<String, u32>,
-	item_judge_inputs: BTreeMap<String, Value>,
-	queue_members: BTreeSet<String>,
-	known_participants: Vec<String>,
-	calls: BTreeMap<(String, Option<String>), u32>,
-	seen_prompts: BTreeMap<(String, Option<String>), Vec<String>>,
-	seen_tools: BTreeMap<(String, Option<String>), Vec<Vec<String>>>,
+	pub(super) dynamic_item_seats: BTreeMap<String, Vec<Value>>,
+	pub(super) item_judges: BTreeMap<String, VecDeque<Value>>,
+	pub(super) item_judge_calls: BTreeMap<String, u32>,
+	pub(super) item_judge_inputs: BTreeMap<String, Value>,
+	pub(super) queue_members: BTreeSet<String>,
+	pub(super) known_participants: Vec<String>,
+	pub(super) calls: BTreeMap<(String, Option<String>), u32>,
+	pub(super) seen_prompts: BTreeMap<(String, Option<String>), Vec<String>>,
+	pub(super) seen_tools: BTreeMap<(String, Option<String>), Vec<Vec<String>>>,
 }
 
-type SharedPlan = Arc<Mutex<RouterPlan>>;
+pub(super) type SharedPlan = Arc<Mutex<RouterPlan>>;
 
 impl RouterPlan {
-	fn new(queue_members: &[&str], participants: &[&str]) -> Self {
+	pub(super) fn new(queue_members: &[&str], participants: &[&str]) -> Self {
 		Self {
 			queue_members: queue_members.iter().map(|s| (*s).to_owned()).collect(),
 			known_participants: participants.iter().map(|s| (*s).to_owned()).collect(),
@@ -206,7 +206,7 @@ fn tool_names(body: &Value) -> Vec<String> {
 		.collect()
 }
 
-fn install_router(scenario: &Scenario, plan: SharedPlan) {
+pub(super) fn install_router(scenario: &Scenario, plan: SharedPlan) {
 	scenario.respond_with(move |body| {
 		let tools = tool_names(body);
 		let (messages_text, last_user_text) = extract_messages(body);
@@ -293,7 +293,7 @@ fn harness(s: &Scenario) -> Harness {
 	}
 }
 
-async fn tick_until_card(
+pub(super) async fn tick_until_card(
 	s: &Scenario,
 	what: &str,
 	max_ticks: usize,
@@ -323,7 +323,7 @@ async fn tick_until_card(
 	panic!("card never reached {what}: {}", s.card().await);
 }
 
-async fn tick_until_pred<F, Fut>(s: &Scenario, what: &str, max_ticks: usize, mut done: F)
+pub(super) async fn tick_until_pred<F, Fut>(s: &Scenario, what: &str, max_ticks: usize, mut done: F)
 where
 	F: FnMut() -> Fut,
 	Fut: std::future::Future<Output = bool>,
@@ -338,14 +338,14 @@ where
 	panic!("never reached: {what}; card={}", s.card().await);
 }
 
-fn queue_summary<'a>(card: &'a Value, queue: &str) -> &'a Value {
+pub(super) fn queue_summary<'a>(card: &'a Value, queue: &str) -> &'a Value {
 	card["work_queues"]
 		.as_array()
 		.and_then(|qs| qs.iter().find(|q| q["queue"] == queue))
 		.unwrap_or_else(|| panic!("missing queue {queue} in {card}"))
 }
 
-fn item_record<'a>(card: &'a Value, queue: &str, item_id: &str) -> &'a Value {
+pub(super) fn item_record<'a>(card: &'a Value, queue: &str, item_id: &str) -> &'a Value {
 	queue_summary(card, queue)["items"]
 		.as_array()
 		.and_then(|items| items.iter().find(|it| it["item_id"] == item_id))
@@ -362,7 +362,10 @@ fn ask_request_id(item: &Value) -> Option<String> {
 	})
 }
 
-async fn pending_human_request_matching(s: &Scenario, prompt_needle: &str) -> Option<Uuid> {
+pub(super) async fn pending_human_request_matching(
+	s: &Scenario,
+	prompt_needle: &str,
+) -> Option<Uuid> {
 	let thread_scope = Query::select()
 		.column(Alias::new("id"))
 		.from(Alias::new("threads"))
@@ -393,7 +396,7 @@ async fn pending_human_request_matching(s: &Scenario, prompt_needle: &str) -> Op
 		.unwrap()
 }
 
-async fn answer_human(s: &Scenario, request_id: Uuid, text: &str) {
+pub(super) async fn answer_human(s: &Scenario, request_id: Uuid, text: &str) {
 	let (status, body) = common::post(
 		&s.app,
 		&s.token,
@@ -518,7 +521,11 @@ async fn clear_capacity_waits(s: &Scenario) {
 		.unwrap();
 }
 
-async fn item_runs_and_tasks(s: &Scenario, queue: &str, item_id: &str) -> (Vec<Task>, Vec<Run>) {
+pub(super) async fn item_runs_and_tasks(
+	s: &Scenario,
+	queue: &str,
+	item_id: &str,
+) -> (Vec<Task>, Vec<Run>) {
 	let card = s.card().await;
 	let item_task_id: Uuid =
 		serde_json::from_value(item_record(&card, queue, item_id)["child_task_id"].clone())
