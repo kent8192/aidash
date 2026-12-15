@@ -446,6 +446,39 @@ async fn restart_runner(c: &CoreFixture, profile_dir: &Path) {
 	}
 }
 
+/// `shell` for the first command after a Runner restart. A restart longer
+/// than a lease loses the Pod, because the lease is the server's only proof
+/// that it runs. Until the server has retired the lost generation and placed
+/// a new one on the same Layer, it answers a retryable 503, and a client
+/// retries. E2E run 9: the replacement Runner needed about 90 s to pass its
+/// isolation checks.
+async fn shell_once_placed(c: &CoreFixture, run: Uuid, revision: &Value, command: &str) -> Value {
+	let body =
+		json!({"idempotency_key":Uuid::new_v4(),"expected_revision":revision,"command":command});
+	let deadline = tokio::time::Instant::now() + LIFECYCLE_TIMEOUT;
+	loop {
+		let (status, op) = request(
+			&c.app,
+			&c.token,
+			"POST",
+			&format!("/api/executions/{run}/shell"),
+			body.clone(),
+		)
+		.await;
+		if status == 200 {
+			return op;
+		}
+		assert!(
+			status == 503
+				&& op["error"]["retryable"] == true
+				&& tokio::time::Instant::now() < deadline,
+			"shell after the Runner restart: {status} {op}"
+		);
+		eprintln!("shell after the Runner restart waits: {op}");
+		tokio::time::sleep(POLL_INTERVAL * 5).await;
+	}
+}
+
 fn parse_tar_number(field: &[u8]) -> u64 {
 	if field.first().is_some_and(|&b| b & 0x80 != 0) {
 		assert_eq!(
@@ -659,7 +692,7 @@ async fn task_survives_runner_sigkill_and_restart_and_saves_both_writes(
 
 	restart_runner(&c, &cluster.profile_dir).await;
 
-	let second_op = shell(
+	let second_op = shell_once_placed(
 		&c,
 		run.id,
 		&first_done["revision"],
