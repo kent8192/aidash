@@ -124,6 +124,7 @@ fn only_the_transaction_opener_writes_the_scope_settings() {
 			"migrations/registry/sql/backward/0083_keyless_openai_compatible.sql",
 			"migrations/registry/sql/backward/0096_model_config_keys.sql",
 			"migrations/registry/sql/backward/0106_reply_room_model_config.sql",
+			"migrations/registry/sql/backward/0109_model_compaction_threshold.sql",
 			// Saved Topologies become one-Task Playbooks in every Tenant, and back.
 			"migrations/registry/sql/backward/0119_playbooks.sql",
 			"migrations/registry/sql/backward/0121_playbook_tools.sql",
@@ -131,7 +132,6 @@ fn only_the_transaction_opener_writes_the_scope_settings() {
 			"migrations/registry/sql/backward/0123_playbook_draft_tool.sql",
 			"migrations/registry/sql/backward/0124_event_emit_tools.sql",
 			"migrations/registry/sql/backward/0126_queue_wave_read.sql",
-			"migrations/registry/sql/backward/0109_model_compaction_threshold.sql",
 			"migrations/registry/sql/forward/0054_remove_agent_cluster.sql",
 			"migrations/registry/sql/forward/0055_remove_structured_harness_contracts.sql",
 			"migrations/registry/sql/forward/0070_remove_package_index_draft_bindings.sql",
