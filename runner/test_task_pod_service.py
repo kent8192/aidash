@@ -553,3 +553,153 @@ class TaskPodServiceTest(unittest.TestCase):
         restarted = self.manager(kube=kube)
         self.assertEqual(restarted._last_shrink(pod), NOW)
 
+    def _pod_lifecycle_cluster(self):
+        from task_pod_fixtures import FakeKube
+        from task_pods import TaskPods
+
+        cluster = FakeKube(self.root)
+        cluster.task_pods = TaskPods(cluster)
+        return cluster, cluster.task_pods
+
+    def test_eviction_before_guard_registration_deletes_via_delete_pod(self):
+        b = binding()
+        cluster, manager = self._pod_lifecycle_cluster()
+        pod = cluster.put('pods', {
+            'metadata': {
+                'name': scratch_resource_name(allocation_key(b)),
+                'uid': str(uuid4()),
+                'labels': layer_labels(b),
+                'annotations': {'aidash.run/task-placement': json.dumps(b, sort_keys=True)},
+            },
+            'spec': {'nodeName': 'node-a'},
+            'status': {'phase': 'Failed', 'reason': 'Evicted', 'initContainerStatuses': [], 'containerStatuses': []},
+        })
+        manager.watch.replace('pods', [pod])
+        result = manager.request(b['task_id'], '/v2/pods/delete', {'placement': b}, None)
+        self.assertEqual(result, {'deleted': True})
+        self.assertNotIn(pod['metadata']['name'], cluster.pods)
+        self.assertIn((b['pod_id'], b['pod_generation']), manager.watch.ended)
+        manager.watch.apply('pods', 'DELETED', pod)
+        self.assertEqual(self.ends(manager), [(pod['metadata']['uid'], 'evicted')])
+
+    def test_unguarded_eviction_with_execution_evidence_stays_fenced_on_delete_pod(self):
+        from execution_pod import ExecutionPodError
+
+        cases = (
+            ('containerStatuses', {'name': 'execution', 'lastState': {'terminated': {'exitCode': 1}}}),
+            ('initContainerStatuses', {'name': 'image-root', 'state': {'running': {}}}),
+            ('initContainerStatuses', {'name': 'helpers', 'state': {'terminated': {'exitCode': 0}}}),
+        )
+        for field, container in cases:
+            with self.subTest(field=field, container=container):
+                b = binding()
+                cluster, manager = self._pod_lifecycle_cluster()
+                pod = cluster.put('pods', {
+                    'metadata': {
+                        'name': scratch_resource_name(allocation_key(b)),
+                        'uid': str(uuid4()),
+                        'labels': layer_labels(b),
+                        'annotations': {'aidash.run/task-placement': json.dumps(b, sort_keys=True)},
+                    },
+                    'spec': {'nodeName': 'node-a'},
+                    'status': {'phase': 'Failed', 'reason': 'Evicted', field: [container]},
+                })
+                with self.assertRaises(ExecutionPodError) as refused:
+                    manager.request(b['task_id'], '/v2/pods/delete', {'placement': b}, None)
+                self.assertEqual(refused.exception.code, 'termination_unconfirmed')
+                self.assertIn(pod['metadata']['name'], cluster.pods)
+                self.assertNotIn((b['pod_id'], b['pod_generation']), manager.watch.ended)
+
+    def test_absent_pod_stop_settles_owed_guard_proof_after_outage_and_restart(self):
+        from execution_pod import ExecutionPodError
+        from runner_journal import save
+        from task_pods import TaskPods
+
+        b = binding()
+        key = allocation_key(b)
+        name = scratch_resource_name(key)
+        pod_uid = str(uuid4())
+        cluster, manager = self._pod_lifecycle_cluster()
+        state_path = manager.root / b['pod_id'] / key / 'execution-v2-spaces' / (name + '.json')
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        save(state_path, {
+            'scratch_space_id': key,
+            'guard': {'cluster_node': 'node-a', 'node_uid': 'node-uid', 'pod_uid': pod_uid, 'terminated': False},
+        })
+
+        cluster.terminate_execution_pod = lambda _guard: {'termination_confirmed': False}
+        with self.assertRaises(ExecutionPodError) as outage:
+            manager.request(b['task_id'], '/v2/pods/delete', {'placement': b}, None)
+        self.assertEqual(outage.exception.code, 'termination_unconfirmed')
+        self.assertNotIn((b['pod_id'], b['pod_generation']), manager.watch.ended)
+
+        # Simulate Runner restart while guard recovers; Pod object is still absent.
+        restarted = TaskPods(cluster)
+        cluster.task_pods = restarted
+        cluster.terminate_execution_pod = lambda guard: {'termination_confirmed': guard['pod_uid'] == pod_uid}
+        self.assertEqual(restarted.request(b['task_id'], '/v2/pods/delete', {'placement': b}, None), {'gone': True})
+        self.assertIn((b['pod_id'], b['pod_generation']), restarted.watch.ended)
+        events = restarted.observations(restarted.watch.boot, 0)['observations']
+        self.assertEqual(
+            [(e['kind'], e['uid'], e['pod_generation'], e['task_layer_id']) for e in events],
+            [('termination_confirmed', pod_uid, 1, b['layer_id'])],
+        )
+
+    def test_pod_watch_end_reasons_readiness_labels_and_stale_versions(self):
+        from task_pod_watch import POOL_READY
+        from task_pods import TaskBackend
+
+        b = binding()
+        warm = dict(binding(), task_id=None, task_generation=None)
+        warm['layer_id'] = warm['pod_id']
+        manager = self.manager()
+        # 1. TaskBackend.stopping('pod_evicted') -> pod_gone(reason='evicted') on DELETED.
+        evicted_pod = live_pod(b)
+        self.report(manager, evicted_pod)
+        TaskBackend(manager.runner, b, self.root / 'journal').stopping(allocation_key(b), 'pod_evicted')
+        manager.watch.apply('pods', 'DELETED', evicted_pod)
+        self.assertEqual(self.ends(manager), [(evicted_pod['metadata']['uid'], 'evicted')])
+
+        # 2. initContainerStatuses OOMKilled reports 'evicted' (only execution OOM is 'oom').
+        init_oom = live_pod(binding(), phase='Failed')
+        init_oom['status']['initContainerStatuses'] = [
+            {'name': 'image-root', 'state': {'terminated': {'reason': 'OOMKilled'}}}
+        ]
+        init_oom['status']['containerStatuses'] = []
+        self.report(manager, init_oom)
+        self.assertEqual(self.ends(manager)[-1], (init_oom['metadata']['uid'], 'evicted'))
+
+        # 3. deletionTimestamp clears ready on both Ready Task Pods and POOL_READY Warm Pods.
+        deleting_task = live_pod(binding())
+        deleting_task['metadata']['deletionTimestamp'] = '2026-12-15T00:00:00Z'
+        deleting_warm = live_pod(warm)
+        deleting_warm['metadata']['annotations'][POOL_READY] = deleting_warm['metadata']['uid']
+        deleting_warm['metadata']['deletionTimestamp'] = '2026-12-15T00:00:00Z'
+        rows = self.report(manager, deleting_task, deleting_warm)['snapshot']['pods']
+        self.assertEqual([(r['pod_id'], r['ready']) for r in sorted(rows, key=lambda x: x['pod_id'])],
+                         sorted([(deleting_task['metadata']['labels']['aidash.run/pod'], False),
+                                 (warm['pod_id'], False)]))
+
+        # 4. Malformed labels report orphan_observed once and exclude Pod from snapshot.
+        malformed = live_pod(binding())
+        malformed['metadata']['labels']['aidash.run/task-generation'] = '0'
+        report = self.report(manager, malformed)
+        self.assertEqual(report['snapshot']['pods'], [])
+        orphans = [e for e in report['observations'] if e['kind'] == 'orphan_observed']
+        self.assertEqual([(e['orphan'], e['name']) for e in orphans], [('pod', malformed['metadata']['name'])])
+
+        # 5. Stale resourceVersion watch event is ignored.
+        claim = {
+            'metadata': {'name': 'task-layer-' + b['layer_id'], 'uid': str(uuid4()), 'resourceVersion': '10',
+                         'labels': layer_labels(b)},
+            'status': {'phase': 'Bound', 'capacity': {'storage': str(2 * GiB)}},
+        }
+        manager.watch.replace('volumes', [claim])
+        stale = json.loads(json.dumps(claim))
+        stale['metadata']['resourceVersion'] = '9'
+        stale['status']['capacity']['storage'] = str(4 * GiB)
+        manager.watch.apply('volumes', 'MODIFIED', stale)
+        self.assertFalse(any(e['kind'] == 'volume_resized'
+                             for e in manager.observations(manager.watch.boot, 0)['observations']))
+
+
