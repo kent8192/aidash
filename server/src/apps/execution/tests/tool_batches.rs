@@ -2062,35 +2062,46 @@ async fn explicit_memory_tools_apply_node_and_source_authority_to_another_person
 			.await
 			.unwrap();
 	let source_model = entry.config["model"].clone();
-	// A new Node already carries the Deployment-scoped approvals copied at its
-	// creation; approve only what it lacks, at the revision it holds.
-	let (status, catalog) = common::get(
-		&b.app,
-		&b.token,
-		&format!("/api/authorization/acme/catalog?node={sibling}"),
-	)
-	.await;
-	assert_eq!(status, 200, "{catalog}");
-	for dependency in [
-		source_model,
-		json!({"id":"research","version":AGENT_VERSION}),
-	] {
-		let current = catalog.as_array().unwrap().iter().find(|approval| {
-			approval["entry_id"] == dependency["id"]
-				&& approval["entry_version"] == dependency["version"]
-		});
-		if current.is_some_and(|approval| approval["enabled"] == true) {
-			continue;
-		}
-		let revision = current.map_or(json!(0), |approval| approval["revision"].clone());
-		let (status, approved) = common::post(
+	let mut dependencies = vec![source_model];
+	if let Some(bindings) = entry.config["bindings"].as_array() {
+		dependencies.extend(bindings.iter().filter_map(|binding| {
+			let target = binding.get("target")?;
+			Some(
+				json!({"id": target.get("id")?.clone(), "version": target.get("version")?.clone()}),
+			)
+		}));
+	}
+	dependencies.push(json!({"id":"research","version":AGENT_VERSION}));
+	// A new Node already carries Deployment-scoped approvals copied at its
+	// creation, while Node-scoped bootstrap approvals (such as http@1.0.0) stay
+	// on home only. Approve every missing dependency on each Node at its
+	// current revision before approving research@1.0.2 Deployment-wide.
+	for node in [&home, &sibling] {
+		let (status, catalog) = common::get(
 			&b.app,
 			&b.token,
-			"/api/authorization/acme/catalog",
-			json!({"node":sibling,"entry":dependency,"expected_revision":revision,"enabled":true}),
+			&format!("/api/authorization/acme/catalog?node={node}"),
 		)
 		.await;
-		assert_eq!(status, 200, "{approved}");
+		assert_eq!(status, 200, "{catalog}");
+		for dependency in &dependencies {
+			let current = catalog.as_array().unwrap().iter().find(|approval| {
+				approval["entry_id"] == dependency["id"]
+					&& approval["entry_version"] == dependency["version"]
+			});
+			if current.is_some_and(|approval| approval["enabled"] == true) {
+				continue;
+			}
+			let revision = current.map_or(json!(0), |approval| approval["revision"].clone());
+			let (status, approved) = common::post(
+				&b.app,
+				&b.token,
+				"/api/authorization/acme/catalog",
+				json!({"node":node,"entry":dependency,"expected_revision":revision,"enabled":true}),
+			)
+			.await;
+			assert_eq!(status, 200, "{approved}");
+		}
 	}
 	let reader_version = "1.0.2";
 	entry.version = reader_version.into();
