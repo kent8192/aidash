@@ -22,7 +22,10 @@ use crate::{
 			repositories::work_queue_signals,
 		},
 		identity::repositories::{budgets, subnodes::Management},
-		workspaces::{models::Message, repositories::goals},
+		workspaces::{
+			models::{Message, NewMessage},
+			repositories::goals,
+		},
 	},
 	database::native,
 	store::Store,
@@ -38,6 +41,7 @@ use aidash_domain::{
 	deliverable::Completion,
 	goal::{TaskOutcome, Verdict},
 	nodes::NodeAddress,
+	provenance::Audience,
 	registry::EntityRef,
 	role_prompts::Pinned as RolePrompt,
 	subnodes::Allowance,
@@ -1229,6 +1233,7 @@ pub(crate) async fn enqueue(
 				aidash_domain::run_input::TEAM_NOTICE_PREFIX,
 				key
 			),
+			None,
 		)
 		.await?;
 	}
@@ -2233,9 +2238,21 @@ pub(super) async fn deliver_item_notice_in(
 ) -> Result<()> {
 	let _receiver = RunInput::queue_receiver(&mut **tx, run_id).await?;
 	let limit = 1_048_576_usize.max(content.len().saturating_add(4096));
-	let (message, _) =
-		Message::append_caused(&mut **tx, thread_id, sender, content, key, publisher, cause)
-			.await?;
+	let message = Message::publish_message(
+		&mut **tx,
+		NewMessage {
+			thread: thread_id,
+			sender,
+			content,
+			key,
+			run: publisher,
+			cause,
+		},
+		publisher,
+		Audience::Run(run_id),
+		false,
+	)
+	.await?;
 	RunInput::team_message(
 		&mut **tx,
 		store.deployment.as_str(),
@@ -2808,6 +2825,7 @@ async fn settle_ended_bound_item_in_tx(
 			)
 			.await?;
 	}
+	let item_producer = item_producer_run(state, queue_name, item_id);
 	let q_members = queued_member_ids(&state.runtime);
 	for (index, notice) in pass.notices.into_iter().enumerate() {
 		if notice
@@ -2824,6 +2842,7 @@ async fn settle_ended_bound_item_in_tx(
 				state,
 				notice,
 				item_notice_key(root_thread_id, queue_name, item_id, event, index),
+				item_producer,
 			)
 			.await?;
 		}
@@ -3570,6 +3589,14 @@ async fn participate_in_item_inner(
 			};
 
 			if let Some(&link_thread) = item_links.get(written) {
+				let audience = state
+					.runtime
+					.queues
+					.get(&queue_name)
+					.and_then(|q| q.state.items.get(&item_id))
+					.and_then(|rec| rec.child_task_id)
+					.map(Audience::Item)
+					.unwrap_or(Audience::Thread(link_thread));
 				teams::post_to_thread(
 					access,
 					run,
@@ -3578,6 +3605,7 @@ async fn participate_in_item_inner(
 					&delivered_text,
 					&format!("wq-ask-post:{key}:{link_thread}"),
 					state.cause(),
+					audience,
 				)
 				.await?;
 			}
@@ -3636,6 +3664,7 @@ async fn participate_in_item_inner(
 								"{}wq-ext-ask:{key}:{idx}",
 								aidash_domain::run_input::TEAM_NOTICE_PREFIX
 							),
+							Some(run.id),
 						)
 						.await?;
 					}
@@ -4009,25 +4038,42 @@ async fn participate_in_item_inner(
 				pass_res
 			};
 
+			let item_task_id = state
+				.runtime
+				.queues
+				.get(&queue_name)
+				.and_then(|q| q.state.items.get(&item_id))
+				.and_then(|rec| rec.child_task_id);
 			for (index, stop) in pass_res.ceilings_reached.iter().enumerate() {
 				// Publish only the route and limit on the Card link. The held
 				// output stays private until the Goal and Fold settle.
-				let thread = *state
-					.runtime
-					.links
-					.get(&stop.thread)
-					.or_else(|| item_links.get(&stop.thread))
-					.ok_or(Error::Forbidden)?;
+				let (thread, audience) = if let Some(&card_thread) = state.runtime.links.get(&stop.thread) {
+					(card_thread, Audience::Thread(card_thread))
+				} else if let Some(&item_thread) = item_links.get(&stop.thread) {
+					(
+						item_thread,
+						item_task_id
+							.map(Audience::Item)
+							.unwrap_or(Audience::Thread(item_thread)),
+					)
+				} else {
+					return Err(Error::Forbidden);
+				};
 				let notice = stop.message();
 				let key = format!("queue-ceiling:{root}:{queue_name}:{item_id}:{index}");
-				Message::append_caused(
+				Message::publish_message(
 					&mut **access.tx,
-					thread,
-					"system",
-					&notice,
-					&key,
+					NewMessage {
+						thread,
+						sender: "system",
+						content: &notice,
+						key: &key,
+						run: None,
+						cause: state.cause(),
+					},
 					None,
-					state.cause(),
+					audience,
+					false,
 				)
 				.await?;
 				if let Some(conductor) = state.runtime.conductor {
@@ -4047,6 +4093,9 @@ async fn participate_in_item_inner(
 					continue;
 				}
 				if let Some(&link_thread) = item_links.get(thread_name) {
+					let audience = item_task_id
+						.map(Audience::Item)
+						.unwrap_or(Audience::Thread(link_thread));
 					teams::post_to_thread(
 						access,
 						run,
@@ -4055,6 +4104,7 @@ async fn participate_in_item_inner(
 						text,
 						&format!("wq-pass-post:{key}:{link_thread}"),
 						state.cause(),
+						audience,
 					)
 					.await?;
 				}
@@ -4118,6 +4168,14 @@ async fn participate_in_item_inner(
 			let recipients =
 				note_recipients(thread, who, &named).map_err(|e| Error::Refused(e.into()))?;
 			if let Some(&link_thread) = item_links.get(written) {
+				let audience = state
+					.runtime
+					.queues
+					.get(&queue_name)
+					.and_then(|q| q.state.items.get(&item_id))
+					.and_then(|rec| rec.child_task_id)
+					.map(Audience::Item)
+					.unwrap_or(Audience::Thread(link_thread));
 				teams::post_to_thread(
 					access,
 					run,
@@ -4126,6 +4184,7 @@ async fn participate_in_item_inner(
 					text,
 					&format!("wq-note:{key}:{link_thread}"),
 					state.cause(),
+					audience,
 				)
 				.await?;
 			}
@@ -5592,16 +5651,23 @@ async fn settle_in_tx_inner(
 						)
 						.await?;
 				}
+				let pass_producer = item_producer_run(&state, &queue_name, w_item_id);
 				for link in pass.destinations.keys() {
 					let thread = *state.runtime.links.get(link).ok_or(Error::Forbidden)?;
-					Message::append_caused(
+					let pass_key = format!("queue-pass:{root_thread_id}:{queue_name}:{w_item_id}:{thread}");
+					Message::publish_message(
 						&mut **tx,
-						thread,
-						"system",
-						&content,
-						&format!("queue-pass:{root_thread_id}:{queue_name}:{w_item_id}:{thread}"),
-						None,
-						state.cause(),
+						NewMessage {
+							thread,
+							sender: "system",
+							content: &content,
+							key: &pass_key,
+							run: None,
+							cause: state.cause(),
+						},
+						pass_producer,
+						Audience::Thread(thread),
+						false,
 					)
 					.await?;
 				}
@@ -5614,14 +5680,19 @@ async fn settle_in_tx_inner(
 					let notice = stop.message();
 					let key =
 						format!("queue-wave-ceiling:{root_thread_id}:{queue_name}:{w_item_id}:{i}");
-					Message::append_caused(
+					Message::publish_message(
 						&mut **tx,
-						thread,
-						"system",
-						&notice,
-						&key,
+						NewMessage {
+							thread,
+							sender: "system",
+							content: &notice,
+							key: &key,
+							run: None,
+							cause: state.cause(),
+						},
 						None,
-						state.cause(),
+						Audience::Thread(thread),
+						false,
 					)
 					.await?;
 					if let Some(conductor) = state.runtime.conductor {
@@ -6021,16 +6092,23 @@ async fn settle_in_tx_inner(
 					)
 					.await?;
 			}
+			let pass_producer = item_producer_run(&state, &queue_name, &item_id);
 			for link in pass.destinations.keys() {
 				let thread = *state.runtime.links.get(link).ok_or(Error::Forbidden)?;
-				Message::append_caused(
+				let pass_key = format!("queue-pass:{root_thread_id}:{queue_name}:{item_id}:{thread}");
+				Message::publish_message(
 					&mut **tx,
-					thread,
-					"system",
-					&content,
-					&format!("queue-pass:{root_thread_id}:{queue_name}:{item_id}:{thread}"),
-					None,
-					state.cause(),
+					NewMessage {
+						thread,
+						sender: "system",
+						content: &content,
+						key: &pass_key,
+						run: None,
+						cause: state.cause(),
+					},
+					pass_producer,
+					Audience::Thread(thread),
+					false,
 				)
 				.await?;
 			}
@@ -6042,14 +6120,19 @@ async fn settle_in_tx_inner(
 					.ok_or(Error::Forbidden)?;
 				let notice = stop.message();
 				let key = format!("queue-wave-ceiling:{root_thread_id}:{queue_name}:{item_id}:{i}");
-				Message::append_caused(
+				Message::publish_message(
 					&mut **tx,
-					thread,
-					"system",
-					&notice,
-					&key,
+					NewMessage {
+						thread,
+						sender: "system",
+						content: &notice,
+						key: &key,
+						run: None,
+						cause: state.cause(),
+					},
 					None,
-					state.cause(),
+					Audience::Thread(thread),
+					false,
 				)
 				.await?;
 				if let Some(conductor) = state.runtime.conductor {
@@ -6181,8 +6264,21 @@ async fn notify_run_caused(
 	}
 	let thread = notice_thread(&mut **tx, store.deployment.as_str(), &receiver).await?;
 	let limit = 1_048_576_usize.max(content.len().saturating_add(4096));
-	let (message, _) =
-		Message::append_caused(&mut **tx, thread, "system", content, &key, None, cause).await?;
+	let message = Message::publish_message(
+		&mut **tx,
+		NewMessage {
+			thread,
+			sender: "system",
+			content,
+			key: &key,
+			run: None,
+			cause,
+		},
+		None,
+		Audience::Run(run_id),
+		false,
+	)
+	.await?;
 	RunInput::team_message(
 		&mut **tx,
 		store.deployment.as_str(),
@@ -6226,6 +6322,24 @@ pub(super) async fn notice_thread(
 	.await
 }
 
+/// Producer Run for a Work Queue Item Delivery (ADR 0212 / ADR 0218).
+pub(super) fn item_producer_run(state: &Saved, queue_name: &str, item_id: &str) -> Option<Uuid> {
+	let exec = state.runtime.queues.get(queue_name)?.executions.get(item_id)?;
+	if let Some(last) = exec.last_exit_participant.as_deref() {
+		if let Some(src) = exec.output_sources.get(last) {
+			return Some(src.run);
+		}
+		if let Some(run) = exec.participants.get(last).and_then(|p| p.run) {
+			return Some(run);
+		}
+	}
+	exec.output_sources
+		.values()
+		.next_back()
+		.map(|src| src.run)
+		.or_else(|| exec.participants.values().rev().find_map(|p| p.run))
+}
+
 /// Put a system notice into the receiving Run's Thread and admit it to the
 /// input ledger of `run_id`, which a team wait treats as a reason to wake.
 pub(super) async fn deliver_notice_in(
@@ -6234,13 +6348,27 @@ pub(super) async fn deliver_notice_in(
 	run_id: Uuid,
 	content: &str,
 	key: String,
+	producer: Option<Uuid>,
 	cause: Option<(i64, &str, Uuid)>,
 ) -> Result<()> {
 	let receiver = RunInput::locked_run(&mut *tx, run_id).await?;
 	let thread = notice_thread(&mut *tx, store.deployment.as_str(), &receiver).await?;
 	let limit = 1_048_576_usize.max(content.len().saturating_add(4096));
-	let (message, _) =
-		Message::append_caused(&mut *tx, thread, "system", content, &key, None, cause).await?;
+	let message = Message::publish_message(
+		&mut *tx,
+		NewMessage {
+			thread,
+			sender: "system",
+			content,
+			key: &key,
+			run: None,
+			cause,
+		},
+		producer,
+		Audience::Run(run_id),
+		false,
+	)
+	.await?;
 	RunInput::team_message(
 		&mut *tx,
 		store.deployment.as_str(),

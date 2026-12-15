@@ -5,7 +5,7 @@ use crate::apps::execution::serializers::run_inputs::RunInput as InputContract;
 use crate::apps::execution::services::input_ledger::{
 	closing, context_size, input_size, reference_size, require_admission, summarized_input_frontier,
 };
-use crate::apps::workspaces::models::{Message, Task, states::TaskStatus};
+use crate::apps::workspaces::models::{Task, states::TaskStatus};
 use crate::apps::workspaces::serializers::entities::{
 	Message as MessageContract, Run as RunContract,
 };
@@ -323,9 +323,22 @@ impl RunInput {
 		if run.is_local(node) || matches!(publication, Publication::Team(_)) {
 			let message = match publication {
 				Publication::Append { publisher } => {
-					Message::append_in(tx, run.thread_id, sender, content, key, publisher)
-						.await?
-						.id
+					crate::apps::workspaces::models::Message::publish_message(
+						tx,
+						crate::apps::workspaces::models::NewMessage {
+							thread: run.thread_id,
+							sender,
+							content,
+							key,
+							run: publisher,
+							cause: None,
+						},
+						publisher,
+						aidash_domain::provenance::Audience::Run(run_id),
+						false,
+					)
+					.await?
+					.id
 				}
 				Publication::Existing(id)
 				| Publication::TopologyRequest(id)
@@ -426,6 +439,20 @@ impl RunInput {
 			aidash_domain::run_input::CHANNEL_MESSAGE_PREFIX
 		};
 		let key = format!("{prefix}{}", message.id);
+		crate::apps::identity::services::run_inputs::publish(
+			tx,
+			message.thread_id,
+			&aidash_domain::provenance::Publication {
+				content: aidash_domain::provenance::Content::new(
+					aidash_domain::provenance::ContentKind::Message,
+					message.id,
+				),
+				producer: message.run_id,
+				audience: aidash_domain::provenance::Audience::Run(run.id),
+				subnode_handoff: false,
+			},
+		)
+		.await?;
 		Self::admit_with_media(
 			tx,
 			node,
