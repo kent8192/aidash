@@ -1155,6 +1155,10 @@ fn reopen_on_not_yet(
 		targets,
 	);
 	prog.apply_to(exec);
+	// Production records this through `journal_item_phase` (ADR 0218).
+	if matches!(outcome, NotYetOutcome::Reopen(_)) {
+		exec.phase = ItemPhase::Running;
+	}
 	outcome
 }
 
@@ -2287,7 +2291,8 @@ mod tests {
 			aidash_domain::nodes::DeploymentId::parse("aidash://journal").unwrap(),
 		)
 		.await
-		.unwrap();
+		.unwrap()
+		.with_cache_salt(Some(crate::tenant_roots::cache_salt()));
 		let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
 		let card = store
 			.create_thread(&scope, "alice", "Judge candidate backoff")
@@ -2447,7 +2452,8 @@ mod tests {
 			aidash_domain::nodes::DeploymentId::parse("aidash://journal").unwrap(),
 		)
 		.await
-		.unwrap();
+		.unwrap()
+		.with_cache_salt(Some(crate::tenant_roots::cache_salt()));
 		let fed = judge_test_federation(store.clone());
 		let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
 		let acme = aidash_domain::tenancy::TenantName::new("acme").unwrap();

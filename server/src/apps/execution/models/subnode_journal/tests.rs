@@ -132,7 +132,11 @@ async fn concurrent_subnode_appends_rebuild_search_rows(#[future] database: Data
 					loop {
 						match submit(&pool, &scope, &stream, &key, &change).await {
 							Ok((Append::Written(event, _, _), elapsed)) => {
-								assert!(matches!(event.change, Change::Enqueued { .. }));
+								assert!(
+									matches!(event.change, Change::Enqueued { .. }),
+									"{key}: {:?}",
+									event.change
+								);
 								max = max.max(elapsed);
 								break;
 							}

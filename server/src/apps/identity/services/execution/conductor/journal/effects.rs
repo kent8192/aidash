@@ -153,7 +153,8 @@ mod tests {
 		let store =
 			crate::store::Store::from_pool(pool, DeploymentId::parse("aidash://journal").unwrap())
 				.await
-				.unwrap();
+				.unwrap()
+				.with_cache_salt(Some(crate::tenant_roots::cache_salt()));
 		let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
 		let agent = seed_agent(&store).await;
 		let card = store

@@ -570,7 +570,8 @@ mod tests {
 		let store =
 			crate::store::Store::from_pool(pool, DeploymentId::parse("aidash://journal").unwrap())
 				.await
-				.unwrap();
+				.unwrap()
+				.with_cache_salt(Some(crate::tenant_roots::cache_salt()));
 		let fed = test_federation(store.clone());
 		let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
 		let acme = TenantName::new("acme").unwrap();

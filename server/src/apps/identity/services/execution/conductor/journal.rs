@@ -692,6 +692,19 @@ async fn append_run_ended(
 	Ok(())
 }
 
+/// The variant name of `change`, for logs that must say which transition the
+/// Journal refused without printing its payload.
+fn change_name(change: &Change) -> String {
+	serde_json::to_value(change)
+		.ok()
+		.and_then(|value| match value {
+			serde_json::Value::String(name) => Some(name),
+			serde_json::Value::Object(map) => map.keys().next().cloned(),
+			_ => None,
+		})
+		.unwrap_or_else(|| "unknown".into())
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -727,7 +740,8 @@ mod tests {
 					"participants": ["lead", "worker"],
 					"writers": ["lead", "worker"],
 					"ask": [],
-					"pass": [["lead", "worker"]],
+					"pass": [["lead", "worker"], ["worker", "lead"]],
+					"back": [{"pair": ["worker", "lead"], "rounds": 1}],
 					"why": "Flow"
 				}
 			],
@@ -851,7 +865,8 @@ mod tests {
 		let store =
 			crate::store::Store::from_pool(pool, DeploymentId::parse("aidash://journal").unwrap())
 				.await
-				.unwrap();
+				.unwrap()
+				.with_cache_salt(Some(crate::tenant_roots::cache_salt()));
 		let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
 		let acme = TenantName::new("acme").unwrap();
 		let registry =
@@ -1043,17 +1058,4 @@ mod tests {
 
 		tx.commit().await.unwrap();
 	}
-}
-
-/// The variant name of `change`, for logs that must say which transition the
-/// Journal refused without printing its payload.
-fn change_name(change: &Change) -> String {
-	serde_json::to_value(change)
-		.ok()
-		.and_then(|value| match value {
-			serde_json::Value::String(name) => Some(name),
-			serde_json::Value::Object(map) => map.keys().next().cloned(),
-			_ => None,
-		})
-		.unwrap_or_else(|| "unknown".into())
 }
