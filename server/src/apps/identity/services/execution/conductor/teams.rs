@@ -2371,7 +2371,9 @@ async fn participate_external_item_reply(
 		if let Some(link_thread) = target.link_thread {
 			let audience = item_task_id
 				.map(aidash_domain::provenance::Audience::Item)
-				.unwrap_or(aidash_domain::provenance::Audience::Thread(link_thread));
+				.ok_or_else(|| {
+					Error::Conflict("a started Work Queue item has no child Task".into())
+				})?;
 			post_to_thread(
 				access,
 				run,
@@ -2389,7 +2391,7 @@ async fn participate_external_item_reply(
 		let link_thread = target.link_thread.ok_or(Error::Forbidden)?;
 		let item_audience = item_task_id
 			.map(aidash_domain::provenance::Audience::Item)
-			.unwrap_or(aidash_domain::provenance::Audience::Thread(link_thread));
+			.ok_or_else(|| Error::Conflict("a started Work Queue item has no child Task".into()))?;
 		let receiver_run = target.asker_run.ok_or(Error::Forbidden)?;
 		let receiver_task = goals::task(&mut **access.tx, target.asker_task, false).await?;
 		let receiver_run_row = RunInput::locked_run(&mut **access.tx, receiver_run).await?;
