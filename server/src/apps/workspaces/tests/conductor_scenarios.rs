@@ -4418,6 +4418,10 @@ async fn a_nested_thread_dropped_by_an_update_becomes_read_only(
 	assert_eq!(status, 200, "{posted}");
 	scenario.responses.lock().unwrap().extend([
 		call(
+			"thread_read",
+			json!({"kind":"message","id":posted["message_id"]}),
+		),
+		call(
 			"topology_apply",
 			json!({"document":unlinked.to_string(),"revision":1,"request":posted["message_id"]}),
 		),
