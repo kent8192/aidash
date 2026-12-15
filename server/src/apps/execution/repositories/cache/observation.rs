@@ -1,7 +1,7 @@
 //! Collect optional evidence for auxiliary calls admitted outside the worker.
 //! Preserve every callback the caller uses for progress or authorized replay.
 use super::{super::model_calls::Attempt, Chain};
-use crate::{Result, store::Store};
+use crate::store::Store;
 use aidash_application::{
 	ports::{
 		InferenceProgressSink,
