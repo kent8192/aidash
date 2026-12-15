@@ -1058,6 +1058,47 @@ class CacheReuseTest(unittest.TestCase):
             self.assertIn(name, args[0])
         self.assertNotIn("secret", " ".join(args[0]))
 
+    def test_cache_metrics_distinguish_preservation_and_reuse(self):
+        attempt = {"purpose": "main", "input_tokens": 21000, "cache_read_tokens": 6000,
+                   "cache_diagnostic": {"required_bytes": 80000, "preserved_bytes": 80000,
+                                        "eligible_tokens": 20000, "reused_tokens": 6000}}
+        rates = evaluation.cache_reuse([attempt]).get("prefix_metrics", {})
+        self.assertEqual(rates.get("preservation", {}).get("rate"), 1)
+        self.assertAlmostEqual(rates["reuse"]["rate"], .30)
+        self.assertEqual(rates["reuse"]["verdict"], "miss")
+        # A justified rebase removes only its affected tokens. A spurious
+        # rewrite does not shrink the denominator to the bytes that matched.
+        attempt["cache_diagnostic"].update(eligible_tokens=12000, required_bytes=48000, preserved_bytes=24000)
+        rates = evaluation.cache_reuse([attempt])["prefix_metrics"]
+        self.assertEqual(rates["reuse"]["rate"], .5)
+        self.assertEqual(rates["preservation"]["verdict"], "miss")
+        self.assertAlmostEqual(rates["hit"]["rate"], 6000 / 21000)
+        del attempt["cache_diagnostic"]["reused_tokens"]
+        self.assertIsNone(evaluation.cache_reuse([attempt])["prefix_metrics"]["reuse"]["rate"])
+
+    def test_cache_metrics_withhold_unproven_passes(self):
+        first = {"attempt_id": "a", "purpose": "main", "input_tokens": 100000, "cache_read_tokens": 95000}
+        missing = {"attempt_id": "b", "purpose": "auxiliary", "outcome": "unknown", "estimated_tokens": 5}
+        self.assertEqual(evaluation.cache_reuse([first]).get("prefix_metrics", {}).get("hit", {}).get("verdict"), "pass")
+        def hit():
+            return evaluation.cache_reuse([first, missing])["prefix_metrics"]["hit"]
+        self.assertIsNone(hit()["lower_bound"])
+        self.assertEqual(hit()["verdict"], "insufficient")
+        missing["cache_diagnostic"] = {"input_upper_bound": 1000}
+        self.assertAlmostEqual(hit()["lower_bound"], 95000 / 101000)
+        self.assertIsNone(hit()["rate"])
+        self.assertEqual(hit()["verdict"], "insufficient")
+        first["cache_read_tokens"] = 96000
+        self.assertEqual(hit()["verdict"], "pass")
+        missing["input_tokens"] = 1000
+        missing["cache_read_tokens"] = 0
+        self.assertAlmostEqual(hit()["rate"], 96000 / 101000)
+        missing["cache_diagnostic"]["pre_dispatch_rejection"] = True
+        missing.update(outcome="rejected", input_tokens=None, cache_read_tokens=None)
+        self.assertEqual(hit()["rate"], .96)
+        empty = evaluation.cache_reuse([])["prefix_metrics"]
+        self.assertTrue(all(r["verdict"] == "insufficient" for r in empty.values()))
+
     def test_reuse_excludes_compaction_and_separates_summary(self):
         records = [
             {"purpose": "main", "outcome": "accepted", "input_tokens": 100, "output_tokens": 10, "cache_read_tokens": 0, "after_compaction": False},

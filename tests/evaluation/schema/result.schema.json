@@ -324,6 +324,16 @@
             "reuse_at_least_999_share"
           ],
           "properties": {
+            "prefix_metrics": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["hit", "reuse", "preservation"],
+              "properties": {
+                "hit": { "$ref": "#/$defs/cache_rate" },
+                "reuse": { "$ref": "#/$defs/cache_rate" },
+                "preservation": { "$ref": "#/$defs/cache_rate" }
+              }
+            },
             "overall_hit": { "type": ["number", "null"] },
             "summary_hit": { "type": ["number", "null"] },
             "main_calls": {
@@ -345,6 +355,30 @@
             "reuse_at_least_999_share": { "type": ["number", "null"] }
           }
         }
+      }
+    },
+    "cache_rate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "numerator",
+        "denominator",
+        "unknown",
+        "rate",
+        "lower_bound",
+        "verdict"
+      ],
+      "properties": {
+        "numerator": { "type": "integer", "minimum": 0 },
+        "denominator": { "type": "integer", "minimum": 0 },
+        "unknown": { "type": "integer", "minimum": 0 },
+        "rate": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+        "lower_bound": {
+          "type": ["number", "null"],
+          "minimum": 0,
+          "maximum": 1
+        },
+        "verdict": { "enum": ["pass", "miss", "insufficient"] }
       }
     },
     "known_sum": {

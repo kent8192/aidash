@@ -1437,6 +1437,56 @@ def long_context(observation, outcome):
 # --------------------------------------------------------------- usage
 
 
+def prefix_metrics(records):
+    """ADR 0203. Bounds require proof from the adapter, never an estimate."""
+    observations = []
+    for record in records or ():
+        diagnostic = record.get("cache_diagnostic") or {}
+        if record.get("outcome") == "rejected" and diagnostic.get("pre_dispatch_rejection") is True:
+            continue
+        observations.append((record, diagnostic))
+
+    def ratio(pairs, threshold):
+        numerator = denominator = allowance = unknown = 0
+        bounded = True
+        for read, size, limit in pairs:
+            for count in (read, size, limit):
+                if count is not None and (type(count) is not int or count < 0):
+                    raise ValueError("invalid cache evidence count")
+            if size is not None and read is not None:
+                if read > size:
+                    raise ValueError("cache evidence exceeds its denominator")
+                numerator += read
+                denominator += size
+            elif size != 0:
+                unknown += 1
+                upper = size if size is not None else limit
+                if upper is None:
+                    bounded = False
+                else:
+                    allowance += upper
+        total = denominator + allowance
+        lower = numerator / total if bounded and total else None
+        verdict = "insufficient"
+        if lower is not None and denominator and numerator * 100 >= threshold * total:
+            verdict = "pass"
+        elif (bounded and total and (numerator + allowance) * 100 < threshold * total
+              or threshold == 100 and numerator < denominator):
+            verdict = "miss"
+        return {"numerator": numerator, "denominator": denominator, "unknown": unknown,
+                "rate": numerator / denominator if denominator and not unknown else None,
+                "lower_bound": lower, "verdict": verdict}
+
+    return {
+        "hit": ratio(((r.get("cache_read_tokens"), r.get("input_tokens"), d.get("input_upper_bound"))
+                      for r, d in observations), 95),
+        "reuse": ratio(((d.get("reused_tokens"), d.get("eligible_tokens"), d.get("eligible_upper_bound"))
+                        for _, d in observations), 99),
+        "preservation": ratio(((d.get("preserved_bytes"), d.get("required_bytes"), None)
+                               for _, d in observations), 100),
+    }
+
+
 def cache_reuse(records):
     """Compute ratios only when the required provider counts are known."""
     def hit(items):
@@ -1456,7 +1506,8 @@ def cache_reuse(records):
                       "after_compaction": record.get("after_compaction")})
         previous = record
     eligible = [c for c in calls if c["reuse"] is not None and c["after_compaction"] is False]
-    return {"overall_hit": hit(records or []), "summary_hit": hit([r for r in records or [] if r.get("purpose") == "summary"]),
+    return {"prefix_metrics": prefix_metrics(records),
+            "overall_hit": hit(records or []), "summary_hit": hit([r for r in records or [] if r.get("purpose") == "summary"]),
             "main_calls": calls, "eligible_calls": len(eligible),
             "unknown_compaction_calls": sum(c["after_compaction"] is None for c in calls[1:]),
             "unknown_reuse_calls": sum(c["reuse"] is None for c in calls[1:]),
