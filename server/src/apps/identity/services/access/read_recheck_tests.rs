@@ -11,6 +11,35 @@ use std::time::Duration;
 
 const DEPLOYMENT: &str = "aidash://origin-fixture";
 
+/// Record what a Run read after delivering each source to it as a Run Input,
+/// as the writers do before a Run can read anything (ADR 0218).
+async fn record_delivered_reads(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	run: Uuid,
+	thread: Uuid,
+	sources: &[(String, Uuid)],
+) {
+	use aidash_domain::provenance::{Audience, Content, ContentKind, Publication};
+	for (kind, id) in sources {
+		let kind = ContentKind::parse(kind).expect("a provenance content kind");
+		crate::apps::identity::services::run_inputs::publish(
+			&mut *tx,
+			thread,
+			&Publication {
+				content: Content::new(kind, *id),
+				producer: None,
+				audience: Audience::Run(run),
+				subnode_handoff: false,
+			},
+		)
+		.await
+		.unwrap();
+	}
+	crate::apps::identity::models::AuthorizationRunRead::record_sources(tx, run, thread, sources)
+		.await
+		.unwrap();
+}
+
 struct Fixture {
 	_database: DatabaseFixture,
 	store: Store,
@@ -225,11 +254,7 @@ async fn fixture(database: DatabaseFixture, reads: usize) -> Fixture {
 	)
 	.await
 	.unwrap();
-	crate::apps::identity::models::AuthorizationRunRead::record_sources(
-		&mut *tx, run, thread, &sources,
-	)
-	.await
-	.unwrap();
+	record_delivered_reads(&mut *tx, run, thread, &sources).await;
 	tx.commit().await.unwrap();
 	Fixture {
 		_database: database,
@@ -319,14 +344,7 @@ async fn the_statement_count_does_not_grow_with_the_reads(
 		.begin(&TenancyScope::tenant("acme").unwrap())
 		.await
 		.unwrap();
-	crate::apps::identity::models::AuthorizationRunRead::record_sources(
-		&mut *tx,
-		fixture.run,
-		fixture.thread,
-		&sources,
-	)
-	.await
-	.unwrap();
+	record_delivered_reads(&mut *tx, fixture.run, fixture.thread, &sources).await;
 	tx.commit().await.unwrap();
 	check(&fixture).await;
 	let many = check(&fixture).await;
