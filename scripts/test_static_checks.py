@@ -587,6 +587,18 @@ class WorkQueueAudiencesTests(unittest.TestCase):
         )
         self.assertEqual(static_checks.check_work_queue_audiences(tree.root), [])
 
+    def test_item_audience_fallback_anywhere_fails(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/apps/identity/services/execution/conductor/teams.rs",
+            "let a = item.map(Audience::Item)\n\t.unwrap_or(Audience::Thread(link));\n"
+            "let b = item.map(Audience::Item).ok_or_else(|| conflict())?;\n",
+        )
+        errors = static_checks.check_work_queue_audiences(tree.root)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("teams.rs:1:", errors[0])
+
 
 class CommandTests(unittest.TestCase):
     def test_the_repository_passes_every_check(self):

@@ -718,6 +718,8 @@ def check_old_visibility_calls(root):
 
 WORK_QUEUES_PREFIX = "server/src/apps/identity/services/execution/conductor/work_queues"
 AUDIENCE_THREAD = re.compile(r"\bAudience\s*::\s*Thread\s*\(")
+# A started Work Queue item always has a child Task; a missing one is an error, not a Thread.
+ITEM_FALLBACK = re.compile(r"\bAudience\s*::\s*Item\s*\)\s*\.\s*unwrap_or")
 
 
 def check_work_queue_audiences(root):
@@ -737,6 +739,13 @@ def check_work_queue_audiences(root):
             line = cleaned.count("\n", 0, match.start()) + 1
             errors.append(
                 f"{rel}:{line}: do not use Audience::Thread in work_queues; item paths use Audience::Item or Audience::Run, and a post on a Card link uses teams::card_link_audience (ADR 0218)"
+            )
+    for path in sorted((root / "server" / "src").rglob("*.rs")):
+        cleaned = strip_rust_comments(path.read_text())
+        for match in ITEM_FALLBACK.finditer(cleaned):
+            line = cleaned.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{path.relative_to(root).as_posix()}:{line}: an Item Audience never falls back; return an error when the item has no child Task (ADR 0218)"
             )
     return errors
 
