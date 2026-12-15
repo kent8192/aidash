@@ -969,8 +969,12 @@ impl Management<'_> {
 			)
 			.await?;
 		}
-		let audience = aidash_domain::provenance::Audience::Subnode(subnode.id.0);
+		// The item's parent Task is the Item itself; only its Participants see it (ADR 0218).
+		let audience = aidash_domain::provenance::Audience::Item(task.id);
 		if run.id == subnode.creator_run_id {
+			// The handoff publication also records the creator's output. A second
+			// publication through `record_output_in_to` would add a producer walk for
+			// an Item Audience and override the cut.
 			crate::apps::identity::services::run_inputs::publish(
 				&mut **self.access.tx,
 				subnode.thread_id,
@@ -985,18 +989,19 @@ impl Management<'_> {
 				},
 			)
 			.await?;
+		} else {
+			self.federation
+				.store
+				.record_output_in_to(
+					&mut self.access.tx,
+					Some(run.id),
+					subnode.thread_id,
+					"task",
+					task.id,
+					audience,
+				)
+				.await?;
 		}
-		self.federation
-			.store
-			.record_output_in_to(
-				&mut self.access.tx,
-				Some(run.id),
-				subnode.thread_id,
-				"task",
-				task.id,
-				audience,
-			)
-			.await?;
 		Ok(task.id)
 	}
 
@@ -1234,8 +1239,16 @@ impl Management<'_> {
 		} else {
 			scope.delegate(task.id, agent).await?;
 		}
-		let audience = aidash_domain::provenance::Audience::Subnode(subnode.id.0);
+		// A Participant Task inside a Work Queue item is Item content; other Subnode Tasks
+		// reach the whole Subnode (ADR 0218).
+		let audience = match work_queue_item_task_id {
+			Some(item) => aidash_domain::provenance::Audience::Item(item),
+			None => aidash_domain::provenance::Audience::Subnode(subnode.id.0),
+		};
 		if run.id == subnode.creator_run_id {
+			// The handoff publication also records the creator's output. A second
+			// publication through `record_output_in_to` would add a producer walk for
+			// an Item Audience and override the cut.
 			crate::apps::identity::services::run_inputs::publish(
 				&mut **self.access.tx,
 				subnode.thread_id,
@@ -1250,18 +1263,19 @@ impl Management<'_> {
 				},
 			)
 			.await?;
+		} else {
+			self.federation
+				.store
+				.record_output_in_to(
+					&mut self.access.tx,
+					Some(run.id),
+					subnode.thread_id,
+					"task",
+					task.id,
+					audience,
+				)
+				.await?;
 		}
-		self.federation
-			.store
-			.record_output_in_to(
-				&mut self.access.tx,
-				Some(run.id),
-				subnode.thread_id,
-				"task",
-				task.id,
-				audience,
-			)
-			.await?;
 		Ok((task.id, assigned_agent))
 	}
 }
