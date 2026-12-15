@@ -2935,7 +2935,7 @@ async fn refresh_drops_an_interrupted_members_read_walk(#[future] database: Data
 	access.read_run = Some(fixture.run);
 	let opened = Uuid::new_v4();
 	access.recheck_threads.push(vec![opened]);
-	let message = {
+	{
 		let mut scope = crate::bootstrap::run_visibility_scope(&mut access);
 		let message = scope
 			.source_message(publication, fixture.thread)

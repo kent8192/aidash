@@ -3548,24 +3548,6 @@ impl Store {
 		}
 		Self::resolve_thread_audience(tx, thread).await
 	}
-	pub(crate) async fn record_output_in(
-		&self,
-		tx: &mut crate::database::native::Transaction,
-		run: Option<Uuid>,
-		thread: Uuid,
-		kind: &str,
-		id: Uuid,
-	) -> Result<()> {
-		self.record_output_in_to(
-			tx,
-			run,
-			thread,
-			kind,
-			id,
-			aidash_domain::provenance::Audience::Thread(thread),
-		)
-		.await
-	}
 	pub(crate) async fn record_output_in_to(
 		&self,
 		tx: &mut crate::database::native::Transaction,
@@ -3628,22 +3610,6 @@ impl Store {
 	/// the Subnode, in that creator's Thread (#793). Only that case is accepted:
 	/// `thread` must be one the creating Run works in. The member does not read its
 	/// own message there, so no self-read is journaled; its Thread is a foreign one.
-	pub(crate) async fn record_member_message_in(
-		&self,
-		tx: &mut crate::database::native::Transaction,
-		member: Uuid,
-		thread: Uuid,
-		message: Uuid,
-	) -> Result<()> {
-		self.record_member_message_in_to(
-			tx,
-			member,
-			thread,
-			message,
-			aidash_domain::provenance::Audience::Thread(thread),
-		)
-		.await
-	}
 	pub(crate) async fn record_member_message_in_to(
 		&self,
 		tx: &mut crate::database::native::Transaction,
@@ -3686,23 +3652,6 @@ impl Store {
 			return Err(Error::Forbidden);
 		}
 		Self::insert_output_in_to(tx, member, thread, "message", message, audience).await
-	}
-	pub(crate) async fn insert_output_in(
-		tx: &mut crate::database::native::Transaction,
-		run: Uuid,
-		thread: Uuid,
-		kind: &str,
-		id: Uuid,
-	) -> Result<()> {
-		Self::insert_output_in_to(
-			tx,
-			run,
-			thread,
-			kind,
-			id,
-			aidash_domain::provenance::Audience::Thread(thread),
-		)
-		.await
 	}
 	pub(crate) async fn insert_output_in_to(
 		tx: &mut crate::database::native::Transaction,

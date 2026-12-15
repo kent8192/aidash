@@ -172,6 +172,7 @@ impl Message {
 		Ok(message)
 	}
 
+	#[cfg(test)]
 	pub(crate) async fn append_in(
 		tx: &mut dyn TransactionExecutor,
 		thread: Uuid,
@@ -185,6 +186,7 @@ impl Message {
 			.0)
 	}
 
+	#[cfg(test)]
 	pub(crate) async fn append_keyed(
 		tx: &mut dyn TransactionExecutor,
 		thread: Uuid,
