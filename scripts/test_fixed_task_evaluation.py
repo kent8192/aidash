@@ -1460,6 +1460,39 @@ class RunnerTest(unittest.TestCase):
         experiment.token = "subject"
         return experiment
 
+    def test_fixture_step_limit_cancels_a_loop_and_keeps_usage(self):
+        node = FakeNode(["THINKING"])
+        clock = Clock()
+        experiment = self.experiment(node)
+        fixture = fixture_module.Fixture({})
+        records = [{"attempt_id": "one", "outcome": "completed"}]
+        observed = runner.run_task(experiment.api, experiment, self.planned, 1, {"id": "a", "version": "1.0.0"},
+                                   fixture=fixture, fixture_step_limit=3, usage_reader=lambda _: records,
+                                   timeout=20, clock=clock, sleep=clock.sleep)
+        self.assertTrue(node.cancelled)
+        self.assertEqual(observed["phase"], "CANCELLED")
+        self.assertIn("fixture step limit", observed["error"])
+        self.assertFalse(observed["interrupted"])
+        self.assertEqual(observed["usage_records"], records)
+        self.assertEqual(evaluation.classify(self.planned["task"], observed, {}), "unresolved")
+        self.assertLess(clock(), 20)
+
+    def test_a_racing_completion_at_the_fixture_limit_still_gets_graded(self):
+        node = FakeNode(["THINKING", "COMPLETED"], artifact="published result")
+        clock = Clock()
+        experiment = self.experiment(node)
+        observed = runner.run_task(experiment.api, experiment, self.planned, 1, {"id": "a", "version": "1.0.0"},
+                                   fixture=fixture_module.Fixture({}), fixture_step_limit=3,
+                                   clock=clock, sleep=clock.sleep)
+        self.assertFalse(node.cancelled)
+        self.assertEqual(observed["phase"], "COMPLETED")
+        self.assertEqual(observed["final_answer"], "published result")
+        self.assertIsNone(observed["error"])
+
+    def test_the_fixture_step_limit_is_never_a_live_spend_guard(self):
+        with self.assertRaisesRegex(ValueError, "local fixture"):
+            runner.run_task(None, None, self.planned, 1, {}, fixture_step_limit=3)
+
     def test_human_answers_come_from_the_corpus_and_the_artifact_is_the_answer(self):
         node = FakeNode(["WAITING", "COMPLETED"], human={"id": "h1", "run_id": "run-1", "kind": "INFORMATION_REQUEST",
                                                          "prompt": "Confirm?"})

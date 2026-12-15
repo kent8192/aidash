@@ -418,7 +418,7 @@ def read_fixture_ledger(endpoint, run_id):
 
 def run_task(api, experiment, planned, repeat, agent_ref, fixture=None, usage_reader=None, timeout=300.0,
              interval=1.0, clock=time.monotonic, sleep=time.sleep, approve_fixture_tools=False, observation=None,
-             after_claim=None, side_effect_reader=None):
+             after_claim=None, side_effect_reader=None, *, fixture_step_limit=None):
     """Execute one Task Run end to end and return raw observations; never raises for Run failures.
 
     Every request ends by the Run's deadline. When the deadline passes, even
@@ -430,6 +430,9 @@ def run_task(api, experiment, planned, repeat, agent_ref, fixture=None, usage_re
     `after_claim(api)`, when given, runs once the claim has admitted the Run;
     an exception from it is an infrastructure failure, so the Run is cancelled.
     """
+    if fixture_step_limit is not None and (
+            fixture is None or type(fixture_step_limit) is not int or fixture_step_limit < 1):
+        raise ValueError("a positive fixture step limit requires a local fixture")
     task = planned["task"]
     token = experiment.token
     observation = blank_observation() if observation is None else observation
@@ -506,6 +509,18 @@ def run_task(api, experiment, planned, repeat, agent_ref, fixture=None, usage_re
                         run = dict(stopped, error=reason or f"Run paused by context reason {context_reason}")
                     else:
                         run = stopped
+                    break
+                # Since ADR 0141 the Node has no per-Agent step cap. Stop a
+                # deterministic probe (including the intentionally endless
+                # fixture) at its first observed boundary. Count all attempts,
+                # even those that raced cancellation. Live cost reservations
+                # still need a bound enforced by the provider or Node.
+                if fixture_step_limit is not None and run["step"] >= fixture_step_limit:
+                    run = stop_run(api, token, task_uuid, run_id, clock, sleep)
+                    if run is None:
+                        raise RuntimeError("the fixture Run could not be confirmed cancelled")
+                    if run["phase"] == "CANCELLED":
+                        run = dict(run, error=f"fixture step limit reached ({fixture_step_limit})")
                     break
                 if run["phase"] == "WAITING":
                     for request in pending_human_requests(bounded, token, run_id):

@@ -747,7 +747,8 @@ def run_deterministic(args, binary_directory):
                         raise Cancelled()
                 try:
                     runner.run_task(api, experiment, planned, repeat, planned["agent_ref"], fixture, usage,
-                                    args.run_timeout, sleep=sleep, approve_fixture_tools=True, observation=observation)
+                                    args.run_timeout, sleep=sleep, approve_fixture_tools=True, observation=observation,
+                                    fixture_step_limit=planned["task"].get("max_steps", corpus["max_steps"]))
                 except Cancelled:
                     pass  # run_task has cancelled the Run and marked it interrupted.
                 result = evaluation.run_result(corpus, planned, repeat, observation, "deterministic", True)
