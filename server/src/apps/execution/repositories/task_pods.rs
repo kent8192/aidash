@@ -913,10 +913,12 @@ async fn lookup(
 		.await
 		.map_err(DbError::from)?
 	{
-		// A Pod row outlives its volume (#1731): only an Active Layer has a
-		// placement to reach.
-		let placement = pinned_placement(&mut *tx, &pod).await?;
-		if active_layer(&mut *tx, placement.layer_id).await? {
+		// A Pod row outlives its volume (#1731): only a Layer that still holds
+		// its volume has a placement to reach. An ended Task's Layer is saved
+		// while its Pod runs to its stop time, and that Pod still answers for
+		// the Run's commands and Background processes.
+		let (layer, placement) = pinned_layer(&mut *tx, &pod).await?;
+		if layer.has_volume {
 			placements.push(placement);
 		}
 	}

@@ -33,8 +33,9 @@ pub(super) struct Snapshot {
 
 /// Where a Snapshot reads the Layer's upper.
 enum Source {
-	/// The Runner streams it from the Layer's volume.
-	Runner(RunnerHttp),
+	/// The Runner streams it from the Layer's volume. Boxed: the client is
+	/// several times the size of the stored variant.
+	Runner(Box<RunnerHttp>),
 	/// The volume is gone (a Stow or a Release): the saved copy, the same
 	/// archive the Runner streamed when the copy was taken.
 	Stored {
@@ -70,7 +71,7 @@ impl Snapshot {
 
 	/// The upper on a volume the caller has placed, through the Runner.
 	pub fn from_volume(runner: RunnerHttp, binding: TaskPlacement) -> Self {
-		Self::with(Source::Runner(runner), binding)
+		Self::with(Source::Runner(Box::new(runner)), binding)
 	}
 
 	/// The Layer's upper wherever it lives: its volume, through the Runner,
