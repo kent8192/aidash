@@ -1152,6 +1152,12 @@ class ExecutionPodController:
         import json
         uid = pod['metadata']['uid']
         guard = state.get('guard') or {}
+        if self._in_memory_spaces and guard.get('pod_uid') != uid:
+            reconstructed = self._reconstruct_guard_from_pod(pod)
+            if reconstructed is not None:
+                guard = reconstructed
+                state['guard'] = guard
+                self._write_space_state_by_name(name, state)
         if guard.get('pod_uid') != uid or guard.get('cluster_node') != pod.get('spec', {}).get('nodeName'):
             return
         claim = self._get('pvc', name)
@@ -1248,9 +1254,11 @@ class ExecutionPodController:
                 'image_missing': 2, 'image_unauthorized': 2, 'crash_loop': 3}.get(cause, 1)
             problem = dict(uid=uid, cause=cause, since=since, asked=owner if ask else None, count=count, detail=detail,
                            recreate_uid=prior.get('recreate_uid') if prior.get('cause') == cause else None)
+            admitted = self._admitted_uid_for(scratch, pod) if self._in_memory_spaces else state.get('admitted_pod_uid')
             recreate = (cause == 'volume_mount_failed' and count >= 2 and problem['recreate_uid'] in (None, uid)
                         and not pod['metadata'].get('deletionTimestamp')
-                        and not state.get('guard') and not state.get('admitted_pod_uid'))
+                        and not state.get('guard') and not admitted
+                        and (not self._in_memory_spaces or self.before_admission(pod.get('status', {}), allow_evicted=True)))
             waiting_image = next((item for item in pod.get('status', {}).get('initContainerStatuses', [])
                                   if item.get('name') == 'image-root'), {})
             actual_image = next((item['image'] for item in pod.get('spec', {}).get('initContainers', [])
@@ -1260,7 +1268,7 @@ class ExecutionPodController:
                         and waiting_image.get('state', {}).get('waiting', {}).get('reason') in
                             ('ErrImagePull', 'ImagePullBackOff', 'InvalidImageName')
                         and actual_image == settings['image'] and good in settings.get('fallback_images', []) and good != actual_image
-                        and not state.get('admitted_pod_uid') and not settings.get('_reset_system')
+                        and not admitted and not settings.get('_reset_system')
                         and not pod['metadata'].get('deletionTimestamp'))
             if rollback:
                 state['image_fallback'] = dict(requested=actual_image, image=good, cause=cause, asked=owner,
@@ -1271,7 +1279,8 @@ class ExecutionPodController:
             self._write_space_state(scratch, state)
         if cause == 'node_lost' and now >= since + 300:
             self._retire_lost_node(scratch, name, pod, state)
-        if rollback and state.get('guard'):
+        if rollback and (state.get('guard') or (
+                self._in_memory_spaces and not self.before_admission(pod.get('status', {}), allow_evicted=True))):
             self._terminate_recorded_pod(scratch, expected_uid=uid)
         if recreate or rollback:
             # The failed Pod never admitted commands. The UID precondition
@@ -1734,7 +1743,8 @@ print(json.dumps(r))'''
                                        current_uid=(existing_pod or {}).get('metadata', {}).get('uid'))
         if (fallback and existing_pod and existing_pod['metadata']['uid'] == fallback['failed_uid']):
             if not existing_pod['metadata'].get('deletionTimestamp'):
-                if state.get('guard'):
+                if state.get('guard') or (
+                        self._in_memory_spaces and not self.before_admission(existing_pod.get('status', {}), allow_evicted=True)):
                     self._terminate_recorded_pod(settings['scratch_space_id'], expected_uid=fallback['failed_uid'])
                 endpoint = '/api/v1/namespaces/' + self.config['namespace'] + '/pods/' + name
                 self.backend.kube(['delete', '--raw', endpoint, '-f', '-'],
@@ -2031,6 +2041,14 @@ print(json.dumps(r))'''
             node = guard.get('cluster_node')
             node_uid = guard.get('node_uid')
             pod = self._get('pod', name)
+            if self._in_memory_spaces:
+                if pod is None:
+                    self._finish_unconfirmed_stop(name, state, guard)
+                    return
+                if self._complete_gone_node_termination(name, state, guard or None, pod):
+                    self.backend.kube(['delete', 'pod', name, '--ignore-not-found', '--wait=true'])
+                    self._finish_unconfirmed_stop(name, state, guard)
+                    return
             registered = self._get('node', node) if node else None
             if not node_uid or (registered or {}).get('metadata', {}).get('uid') != node_uid:
                 raise ExecutionPodError('termination_unconfirmed',
@@ -2238,6 +2256,43 @@ print(json.dumps(r))'''
             return failed or (allow_evicted and status.get('reason') == 'Evicted' and not started(helpers))
         return status.get('phase') == 'Pending' and 'terminated' not in helpers.get('state', {})
 
+    def _node_gone_for_pod(self, pod, guard=None):
+        """Return the missing/replaced Node name if a Task Pod's Node is gone, else None."""
+        node_name = (guard or {}).get('cluster_node') or ((pod or {}).get('spec') or {}).get('nodeName')
+        if not node_name:
+            return None
+        node = self._get('node', node_name)
+        node_uid = (node or {}).get('metadata', {}).get('uid')
+        if not node_uid or (guard and guard.get('node_uid') and node_uid != guard['node_uid']):
+            return node_name
+        return None
+
+    def _complete_gone_node_termination(self, name, state, guard, pod, pod_uid=None):
+        """Under D6, a missing or replaced Node counts every sandbox on it as stopped."""
+        gone_node = self._node_gone_for_pod(pod, guard)
+        if not gone_node:
+            return False
+        if hasattr(type(self.backend), 'node_gone'):
+            self.backend.node_gone(gone_node)
+        uid = (guard or {}).get('pod_uid') or pod_uid or ((pod or {}).get('metadata') or {}).get('uid')
+        if guard is not None:
+            guard['terminated'] = True
+        if uid and uid not in state.get('terminated_pods', []):
+            state.setdefault('terminated_pods', []).append(uid)
+        state['termination_unconfirmed'] = False
+        self._write_space_state_by_name(name, state)
+        return True
+
+    def _finish_unconfirmed_stop(self, name, state, guard):
+        if guard:
+            guard['terminated'] = True
+            if guard.get('pod_uid') and guard['pod_uid'] not in state.get('terminated_pods', []):
+                state.setdefault('terminated_pods', []).append(guard['pod_uid'])
+        state['termination_unconfirmed'] = False
+        state.pop('stop_requested_at', None)
+        state.pop('normal_delete_pod_uid', None)
+        self._write_space_state_by_name(name, state)
+
     def _terminate_recorded_pod(self, scratch_space_id, *, expected_uid=None):
         from control import scratch_resource_name
         name = scratch_resource_name(scratch_space_id)
@@ -2245,16 +2300,29 @@ print(json.dumps(r))'''
         guard = state.get('guard')
         current = None
         current_fetched = False
-        if self._in_memory_spaces and (not guard or (expected_uid and guard.get('pod_uid') != expected_uid)):
-            if expected_uid not in state.get('terminated_pods', []):
-                current = self._get('pod', name)
-                current_fetched = True
-                if current and (not expected_uid or current.get('metadata', {}).get('uid') == expected_uid):
+        if self._in_memory_spaces:
+            current = self._get('pod', name)
+            current_fetched = True
+            current_uid = (current or {}).get('metadata', {}).get('uid')
+            # Under PR3, a Task Pod removed by Kubernetes counts as gone (no guard call).
+            if current is None or (expected_uid and current_uid != expected_uid):
+                return
+            if not guard or (expected_uid and guard.get('pod_uid') != expected_uid) or guard.get('pod_uid') != current_uid:
+                if current_uid not in state.get('terminated_pods', []):
                     reconstructed = self._reconstruct_guard_from_pod(current)
                     if reconstructed is not None:
                         guard = reconstructed
                         state['guard'] = guard
                         self._write_space_state_by_name(name, state)
+                    elif self.before_admission(current.get('status', {}), allow_evicted=True):
+                        return
+                    elif self._complete_gone_node_termination(name, state, None, current, pod_uid=current_uid):
+                        return
+                    else:
+                        raise ExecutionPodError(
+                            'termination_unconfirmed',
+                            'No node guard binding exists for the running Pod',
+                        )
         if expected_uid and (not guard or guard.get('pod_uid') != expected_uid):
             if expected_uid in state.get('terminated_pods', []):
                 return
@@ -2265,11 +2333,15 @@ print(json.dumps(r))'''
             try:
                 result = self.backend.terminate_execution_pod(guard)
             except Exception as error:
+                if self._in_memory_spaces and self._complete_gone_node_termination(name, state, guard, current):
+                    return
                 state['termination_unconfirmed'] = True
                 self._write_space_state_by_name(name, state)
                 raise ExecutionPodError('termination_unconfirmed',
                                         'Node guard could not confirm Pod termination: ' + str(error)) from error
             if result.get('termination_confirmed') is not True:
+                if self._in_memory_spaces and self._complete_gone_node_termination(name, state, guard, current):
+                    return
                 state['termination_unconfirmed'] = True
                 self._write_space_state_by_name(name, state)
                 raise ExecutionPodError('termination_unconfirmed', 'Node guard did not confirm Pod termination')
