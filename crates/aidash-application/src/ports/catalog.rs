@@ -111,6 +111,8 @@ pub trait CatalogApprovalScope: CatalogMutation {
 	fn node(&self) -> &aidash_domain::nodes::NodeAddress;
 	/// The history label of the approving subject.
 	fn actor(&self) -> &str;
+	/// Whether a person is acting directly in this approval transaction.
+	fn direct_person(&self) -> bool;
 	/// The server has locked the Node inventory and will apply every scoped row.
 	fn deployment_scope_orchestrated(&self) -> bool {
 		false

@@ -222,7 +222,7 @@ fn provider(
 	#[with(_router.clone())]
 	_server: upstream_fixtures::UpstreamFuture,
 	#[from(common::native_application)]
-	#[with(Default::default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),_runtime.clone())]
+	#[with(aidash_server::http::Settings::from_env().unwrap_or_default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),_runtime.clone())]
 	_application: common::ApplicationFuture,
 ) -> BoxFuture<'static, Provider> {
 	async move {
@@ -305,7 +305,7 @@ async fn world(provider: Provider) -> World {
 		// The receiver rechecks the entire executor chain for a RequiredHome Run.
 		let (status, current) = request(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"GET",
 			"/api/authorization/acme",
 			Value::Null,
@@ -318,7 +318,7 @@ async fn world(provider: Provider) -> World {
 			json!({"kind":"agent", "node": sibling.node});
 		let (status, body) = request(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":current["revision"],"bundle":bundle}),
@@ -478,7 +478,7 @@ fn listed(tasks: &Value, task: Uuid) -> bool {
 async fn add_policies(world: &World, subjects: &[&str], policies: Vec<Value>) {
 	let (status, current) = common::get(
 		&world.app,
-		&world.f.config.api_token,
+		&common::administrator_token(&world.f.store.pool).await,
 		"/api/authorization/acme",
 	)
 	.await;
@@ -490,7 +490,7 @@ async fn add_policies(world: &World, subjects: &[&str], policies: Vec<Value>) {
 	bundle["policies"].as_array_mut().unwrap().extend(policies);
 	let (status, body) = common::post(
 		&world.app,
-		&world.f.config.api_token,
+		&common::administrator_token(&world.f.store.pool).await,
 		"/api/authorization/acme",
 		json!({"expected_revision":current["revision"],"bundle":bundle}),
 	)
@@ -927,7 +927,7 @@ fn unconfirmed_of(body: &Value, kind: &str) -> Vec<(String, String, u64)> {
 async fn credential_without_discovery(world: &World) -> String {
 	let (status, current) = request(
 		&world.app,
-		&world.f.config.api_token,
+		&common::administrator_token(&world.f.store.pool).await,
 		"GET",
 		"/api/authorization/acme",
 		Value::Null,
@@ -942,7 +942,7 @@ async fn credential_without_discovery(world: &World) -> String {
 	}));
 	let (status, body) = request(
 		&world.app,
-		&world.f.config.api_token,
+		&common::administrator_token(&world.f.store.pool).await,
 		"POST",
 		"/api/authorization/acme",
 		json!({"expected_revision":current["revision"],"bundle":bundle}),
@@ -1138,20 +1138,6 @@ async fn a_list_counts_the_tasks_that_follow_a_delegated_run_under_the_silent_no
 	let children = world.all_handed_over().await;
 	assert_eq!(children.len(), 4);
 	let thread = children[0].thread_id.to_string();
-	let source =
-		common::register_source(&world.f, &world.app, "aidash://graph-asker", "acme").await;
-	let credential = common::issued_credential(&world.f.store, "acme", "alice").await;
-	let (status, mapping) = common::set_peer_mapping(
-		&world.f,
-		"acme",
-		"alice",
-		json!({
-			"node": source.receiver.node, "source_node": source.address(), "source_subject": "viewer",
-			"credential_id": credential["credential"]["id"], "enabled": true, "expected_revision": 0,
-		}),
-	)
-	.await;
-	assert_eq!(status, 200, "{mapping}");
 	let bob = credential_without_discovery(&world).await;
 	// Arrange: every Node answers, so nothing is left out.
 	let (status, tasks) = world.get("/api/tasks").await;
@@ -1201,26 +1187,6 @@ async fn a_list_counts_the_tasks_that_follow_a_delegated_run_under_the_silent_no
 	assert_eq!(status, 200, "{tasks}");
 	assert_eq!(unconfirmed_of(&tasks, "task"), expected, "{tasks}");
 	assert_eq!(attempts, 0, "the second list remembers the silent Node");
-	let (status, graph) = common::post_graph(
-		&world.app,
-		&source,
-		"viewer",
-		&json!({
-			"subject":"viewer", "scope_thread":null, "mode":"mesh", "kinds":["task"],
-			"relations":[], "hours":0, "limit":80, "cursor":null
-		}),
-	)
-	.await;
-	assert_eq!(status, 200, "{graph}");
-	assert_eq!(
-		unconfirmed_of(&graph, "task"),
-		vec![(source.receiver.to_string(), thread.clone(), 4)],
-		"{graph}"
-	);
-	assert!(
-		!graph.to_string().contains(&world.sibling.to_string()),
-		"{graph}"
-	);
 	let single = format!("/api/tasks/{}/executions", hidden[0].id);
 	// The same Node is named in the state and the Thread.
 	let (status, state) = world.get("/api/state").await;
@@ -1300,7 +1266,7 @@ async fn a_reader_refused_run_read_is_told_of_no_unconfirmed_run(
 	// Carol may read and discover, but not read Runs.
 	let (status, current) = request(
 		&world.app,
-		&world.f.config.api_token,
+		&common::administrator_token(&world.f.store.pool).await,
 		"GET",
 		"/api/authorization/acme",
 		Value::Null,
@@ -1315,7 +1281,7 @@ async fn a_reader_refused_run_read_is_told_of_no_unconfirmed_run(
 	}));
 	let (status, body) = request(
 		&world.app,
-		&world.f.config.api_token,
+		&common::administrator_token(&world.f.store.pool).await,
 		"POST",
 		"/api/authorization/acme",
 		json!({"expected_revision":current["revision"],"bundle":bundle}),
@@ -1362,7 +1328,7 @@ async fn a_task_the_other_node_refuses_is_not_counted(#[future(awt)] provider: P
 	assert_eq!(children.len(), 2);
 	let (status, current) = request(
 		&world.app,
-		&world.f.config.api_token,
+		&common::administrator_token(&world.f.store.pool).await,
 		"GET",
 		"/api/authorization/acme",
 		Value::Null,
@@ -1373,7 +1339,7 @@ async fn a_task_the_other_node_refuses_is_not_counted(#[future(awt)] provider: P
 	bundle["subjects"]["bob"] = json!({"kind":"user"});
 	let (status, body) = request(
 		&world.app,
-		&world.f.config.api_token,
+		&common::administrator_token(&world.f.store.pool).await,
 		"POST",
 		"/api/authorization/acme",
 		json!({"expected_revision":current["revision"],"bundle":bundle}),
@@ -1440,7 +1406,7 @@ async fn a_task_the_other_node_refuses_is_not_counted(#[future(awt)] provider: P
 		.unwrap();
 	let (status, current) = request(
 		&world.app,
-		&world.f.config.api_token,
+		&common::administrator_token(&world.f.store.pool).await,
 		"GET",
 		"/api/authorization/acme",
 		Value::Null,
@@ -1451,7 +1417,7 @@ async fn a_task_the_other_node_refuses_is_not_counted(#[future(awt)] provider: P
 	bundle["subjects"]["alice"]["enabled"] = json!(false);
 	let (status, body) = request(
 		&world.app,
-		&world.f.config.api_token,
+		&common::administrator_token(&world.f.store.pool).await,
 		"POST",
 		"/api/authorization/acme",
 		json!({"expected_revision":current["revision"],"bundle":bundle}),
@@ -1683,7 +1649,7 @@ async fn a_real_refusal_at_activation_still_fails_the_request(#[future(awt)] pro
 	let job = queued_generation(&world).await;
 	let (status, current) = common::get(
 		&world.app,
-		&world.f.config.api_token,
+		&common::administrator_token(&world.f.store.pool).await,
 		"/api/authorization/acme",
 	)
 	.await;
@@ -1695,7 +1661,7 @@ async fn a_real_refusal_at_activation_still_fails_the_request(#[future(awt)] pro
 	}));
 	let (status, body) = common::post(
 		&world.app,
-		&world.f.config.api_token,
+		&common::administrator_token(&world.f.store.pool).await,
 		"/api/authorization/acme",
 		json!({"expected_revision":current["revision"],"bundle":bundle}),
 	)

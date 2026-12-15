@@ -25,7 +25,7 @@ mod inbox;
 pub use inbox::Inbox;
 mod invocations;
 pub use invocations::Invocation;
-mod input_ledger;
+pub(crate) mod input_ledger;
 mod run_inputs;
 pub use run_inputs::RunInput;
 mod runs;
@@ -53,4 +53,5 @@ pub(crate) mod runner_allocation_journal;
 
 pub(crate) mod agent_plugin_data;
 pub(crate) mod node_cancellation_jobs;
+pub(crate) mod subnode_journal;
 pub(crate) mod subnodes;

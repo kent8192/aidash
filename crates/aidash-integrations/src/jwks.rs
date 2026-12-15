@@ -1,5 +1,6 @@
 //! Cached JSON Web Key Sets of token issuers.
 use crate::{Error, Result};
+use aidash_application::upstream::Service;
 use async_trait::async_trait;
 use jsonwebtoken::{DecodingKey, jwk::JwkSet};
 use std::time::{Duration, Instant};
@@ -51,9 +52,19 @@ impl SigningKeys for HttpSigningKeys {
 			.timeout(IO_TIMEOUT)
 			.send()
 			.await
-			.map_err(|_| Error::External("signing keys unavailable".into()))?;
+			.map_err(|_| {
+				Error::upstream(
+					Service::Oidc,
+					"fetch signing keys",
+					"signing keys unavailable",
+				)
+			})?;
 		if !response.status().is_success() {
-			return Err(Error::External("signing keys unavailable".into()));
+			return Err(Error::upstream(
+				Service::Oidc,
+				"fetch signing keys",
+				"signing keys unavailable",
+			));
 		}
 		let lifetime = response
 			.headers()
@@ -68,8 +79,14 @@ impl SigningKeys for HttpSigningKeys {
 			})
 			.unwrap_or(300)
 			.min(86_400);
-		let keys: JwkSet = serde_json::from_slice(&bounded_body(response).await?)
-			.map_err(|_| Error::External("signing keys unavailable".into()))?;
+		let keys: JwkSet =
+			serde_json::from_slice(&bounded_body(response).await?).map_err(|_| {
+				Error::upstream(
+					Service::Oidc,
+					"fetch signing keys",
+					"signing keys unavailable",
+				)
+			})?;
 		let result = key_from_set(&keys, kid);
 		*cache = Some(CachedKeys {
 			fetched: Instant::now(),
@@ -93,13 +110,19 @@ fn key_from_set(keys: &JwkSet, kid: &str) -> Result<DecodingKey> {
 }
 async fn bounded_body(mut response: reqwest::Response) -> Result<Vec<u8>> {
 	let mut bytes = Vec::new();
-	while let Some(chunk) = response
-		.chunk()
-		.await
-		.map_err(|_| Error::External("signing keys unavailable".into()))?
-	{
+	while let Some(chunk) = response.chunk().await.map_err(|_| {
+		Error::upstream(
+			Service::Oidc,
+			"fetch signing keys",
+			"signing keys unavailable",
+		)
+	})? {
 		if bytes.len() + chunk.len() > 1_048_576 {
-			return Err(Error::External("signing keys response too large".into()));
+			return Err(Error::upstream(
+				Service::Oidc,
+				"fetch signing keys",
+				"signing keys response too large",
+			));
 		}
 		bytes.extend_from_slice(&chunk);
 	}

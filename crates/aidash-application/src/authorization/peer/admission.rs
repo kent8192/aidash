@@ -32,7 +32,7 @@ async fn finish<S: PeerAdmissionScope, T>(scope: S, result: Result<T>) -> Result
 		}
 		Err(error) => {
 			scope.finish(Err(error)).await?;
-			Err(Error::External(
+			Err(Error::Internal(
 				"receiver scope accepted a rejected effect".into(),
 			))
 		}
@@ -84,6 +84,13 @@ pub async fn receiver_lease<R: PeerAdmissionRepository>(
 	source: &str,
 	description: Description,
 ) -> Result<(R::Scope, Description)> {
+	aidash_domain::federation::execution::node_handoff::require_target(
+		description.node_handoff.as_ref(),
+		&description.inspection.binding_snapshot.agent.local(),
+		source,
+		&format!("{}/{receiver}", repository.node_id()),
+		description.task.goal.as_deref(),
+	)?;
 	description.inspection.binding_snapshot.validate()?;
 	if !description.inspection.binding_snapshot.remote {
 		return Err(Error::Forbidden);
@@ -95,6 +102,12 @@ pub async fn receiver_lease<R: PeerAdmissionRepository>(
 		scope.context()["source_thread_id"] = json!(description.task.thread_id);
 		scope.context()["source_task_id"] = json!(description.task.id);
 		scope.context()["source_task_revision"] = json!(description.task.revision);
+		scope.context()["named_topology_participant"] = json!(
+			description
+				.node_handoff
+				.as_ref()
+				.is_some_and(|route| route.agent.is_some())
+		);
 		let mut input = InspectInput {
 			task_model: description.inspection.task_model.clone(),
 			tool_request: None,
@@ -113,7 +126,7 @@ pub async fn receiver_lease<R: PeerAdmissionRepository>(
 		// still lives (#1013): its lifetime bounds only the admission, and the
 		// Home keeps a started grant while its Task is open, Stint asleep or not.
 		let started = activated.is_some();
-		if !started {
+		if !started || description.node_handoff.is_some() {
 			// A stale preparation or an older Home cannot bypass the receiver's lists.
 			input.tool_request = Some(
 				super::tool_request::requested_tools(&description)?
@@ -302,7 +315,11 @@ pub async fn worker_lease<R: PeerAdmissionRepository>(
 					match error {
 						Error::RemoteExecutionRefused(
 							aidash_domain::federation::execution::Refusal::NodeUnreachable,
-						) => Error::External("remote execution authority unavailable".into()),
+						) => Error::upstream(
+							crate::upstream::Service::Federation,
+							"inspect remote execution authority",
+							"remote execution authority unavailable",
+						),
 						Error::RemoteExecutionRefused(_) => Error::Forbidden,
 						other => other,
 					}

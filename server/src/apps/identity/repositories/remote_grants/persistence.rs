@@ -139,6 +139,50 @@ impl SourceAuthorityScope for Scope {
 }
 #[async_trait]
 impl GrantScope for Scope {
+	async fn node_handoff(
+		&mut self,
+		task: Uuid,
+	) -> Result<Option<aidash_domain::federation::execution::node_handoff::NodeHandoff>> {
+		let value: Option<Value> = crate::database::native::query_scalar(
+			&Query::select()
+				.column(Alias::new("node_handoff"))
+				.from(Alias::new("tasks"))
+				.and_where(Expr::col("id").eq(Expr::value(task)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(&mut **self.access.tx)
+		.await?;
+		let handoff: Option<aidash_domain::federation::execution::node_handoff::NodeHandoff> =
+			value.map(serde_json::from_value).transpose()?;
+		if let Some(ref route) = handoff
+			&& route.path.len() > 2
+		{
+			// An onward Grant is usable only while the receiving Run that issued it still holds its parent Grant.
+			let parent_run =
+				crate::apps::execution::repositories::operations::remote_tools::bounding_run(
+					self.access.tx.as_mut(),
+					route.asking_run,
+				)
+				.await?;
+			let run = self
+				.runtime
+				.store
+				.run(&self.access.tenancy()?, parent_run)
+				.await?;
+			let (parent, _) = Box::pin(crate::authorization::peer::admission::worker_lease(
+				&self.runtime,
+				&run.metadata(),
+			))
+			.await?
+			.ok_or(aidash_application::Error::Forbidden)?;
+			let same_tenant = parent.identity.tenant == self.access.identity.tenant;
+			if !same_tenant {
+				return Err(aidash_application::Error::Forbidden);
+			}
+			parent.finish(Ok(())).await?;
+		}
+		Ok(handoff)
+	}
 	async fn require_discoverable_agent(
 		&mut self,
 		receiver: &NodeAddress,
@@ -387,6 +431,7 @@ impl GrantScope for Scope {
 		task: &Task,
 		metadata: &Value,
 	) -> Result<u64> {
+		let handoff = self.node_handoff(task.id).await?;
 		let result: NativeResult<u64> = async {
 			let identity = self.access.identity.clone();
 			let access = &mut *self.access;
@@ -396,7 +441,7 @@ impl GrantScope for Scope {
 				input.task_model.as_ref(),
 			)
 			.await?;
-			Ok({
+			let inserted = {
 				let query_bind_1 = input.id;
 				let query_bind_2 = task.id;
 				let query_bind_3 = task.revision;
@@ -482,7 +527,25 @@ impl GrantScope for Scope {
 				.execute(&mut **access.tx)
 				.await?
 			}
-			.rows_affected())
+			.rows_affected();
+			if inserted == 1
+				&& let Some(handoff) = handoff
+			{
+				for result in handoff.inputs {
+					let mut sources = vec![("message".into(), result.message)];
+					sources.extend(
+						result
+							.attachments
+							.into_iter()
+							.map(|file| ("attachment".into(), file.id)),
+					);
+					crate::apps::federation::remote::models::AuthorizationRemoteGrantRead::record_sources(
+						&mut **access.tx, input.id, result.thread, &sources,
+					)
+					.await?;
+				}
+			}
+			Ok(inserted)
 		}
 		.await;
 		result.map_err(Into::into)

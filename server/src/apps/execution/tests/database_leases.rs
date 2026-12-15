@@ -106,13 +106,17 @@ async fn workers_filter_terminal_paused_retry_and_waiting_records(
 	run: Run,
 ) {
 	let database = database.await;
-	database.tenant("acme").await;
 	let store = Store::from_pool(
 		database.connection.into_postgres().unwrap(),
 		aidash_domain::nodes::DeploymentId::parse("aidash://lease-test").unwrap(),
 	)
 	.await
 	.unwrap();
+	let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+	let thread = store
+		.create_thread(&scope, "alice", "Waiting lease fixture")
+		.await
+		.unwrap();
 	let mut db = database.lease.handle();
 	use aidash_server::domain::{
 		ReadyState, RecoveryState, ResumeState, RetryState, RunState, TerminalState, WaitingState,
@@ -192,6 +196,7 @@ async fn workers_filter_terminal_paused_retry_and_waiting_records(
 		let record = Run {
 			id: Uuid::new_v4(),
 			task_id: Uuid::new_v4(),
+			thread_id: thread.id,
 			phase: serde_json::from_value(json!(state.phase())).unwrap(),
 			control,
 			pending: encode_pending(state, recovery).into(),
@@ -227,6 +232,7 @@ async fn workers_filter_terminal_paused_retry_and_waiting_records(
 		let record = Run {
 			id: Uuid::new_v4(),
 			task_id: Uuid::new_v4(),
+			thread_id: thread.id,
 			phase: RunPhase::Ready,
 			updated_at: Utc::now() + Duration::seconds(20),
 			..run.clone()
@@ -245,6 +251,7 @@ async fn workers_filter_terminal_paused_retry_and_waiting_records(
 			.response(answered.then(|| json!({"answer":"yes"}).into()))
 			.request_key(format!("worker-lease-fixture-{request_id}"))
 			.answered_by(None)
+			.participant_recipient(None)
 			.finish();
 		HumanRequest::objects()
 			.create_with_conn(&mut db, &request)
@@ -261,7 +268,7 @@ async fn workers_filter_terminal_paused_retry_and_waiting_records(
 			eligible.push((saved.updated_at, saved.id));
 		}
 	}
-	// Updates refresh timestamps; queue order is the persisted timestamp and ID.
+	// Within this Card, queue order uses the persisted timestamp and ID.
 	let persisted = Run::objects().all().all_with_db(&mut db).await.unwrap();
 	for (updated_at, id) in &mut eligible {
 		*updated_at = persisted

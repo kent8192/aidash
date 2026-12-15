@@ -1,0 +1,8257 @@
+//! Server Work Queue & Conductor Runtime execution layer (ADR 0193, ADR 0209).
+#[path = "work_queues/deadlock.rs"]
+mod deadlock;
+#[path = "work_queues/deliveries.rs"]
+pub(crate) mod deliveries;
+#[path = "work_queues/expert.rs"]
+pub(crate) mod expert;
+#[path = "work_queues/files.rs"]
+mod files;
+#[path = "work_queues/judge.rs"]
+pub(crate) mod judge;
+#[path = "work_queues/outbox.rs"]
+pub(crate) mod outbox;
+#[path = "work_queues/readings.rs"]
+mod readings;
+
+use super::{Access, Error, Federation, Result, Saved, nodes, plan, teams};
+use crate::{
+	apps::{
+		execution::{
+			models::{RunInput, task_pods::SpaceBaseVersion},
+			repositories::work_queue_signals,
+		},
+		identity::repositories::{budgets, subnodes::Management},
+		workspaces::{models::Message, repositories::goals},
+	},
+	database::native,
+	store::Store,
+};
+use aidash_application::ports::subnodes::ManageScope;
+pub(super) use aidash_domain::topology::journal::PendingNode;
+use aidash_domain::topology::journal::{
+	Change as JournalChange, Outcome as JournalOutcome, Refusal as JournalRefusal, Route,
+};
+use aidash_domain::{
+	Run, Task, TaskStatus,
+	budgets::Gate,
+	deliverable::Completion,
+	goal::{TaskOutcome, Verdict},
+	nodes::NodeAddress,
+	registry::EntityRef,
+	role_prompts::Pinned as RolePrompt,
+	subnodes::Allowance,
+	topology::{
+		Participant, QueueItemInput, QueueItemSpec, QueueSource, Topology,
+		team::{
+			LoopChoice, Notice, QueuedSlot, can_enqueue, check_queue_replacement, enqueue_entries,
+			note_recipients, queued_slots, source_entries,
+		},
+		work_queue::{
+			AcpItemMetadata, AcpProfileKey, AcpProfileMode, AggregatedManifest, Congestion,
+			CongestionKind, DispatchAdmission, QueueItemStatus, QueueParticipant, ScalingChange,
+			ScalingSignals, WorkQueueState, WorkQueueSummary, normalize_item,
+		},
+	},
+};
+use chrono::{DateTime, Utc};
+use reinhardt::db::orm::Model;
+use reinhardt::query::{
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use tokio::io::AsyncReadExt as _;
+use uuid::Uuid;
+
+const MAX_MANIFEST_BYTES: u64 = 1 << 20;
+/// Dispatches of one item after which an infrastructure failure counts as a
+/// logical one, so an item that keeps failing for the same reason ends (#1403).
+const MAX_ITEM_ATTEMPTS: u32 = 3;
+/// How long a settled item's Task tree stays in the response count, so the
+/// responses it gave just before settling still reach the next pass.
+const SETTLED_TREE_KEEP: chrono::Duration = chrono::Duration::seconds(30);
+
+mod slot_serde {
+	use super::QueuedSlot;
+	use serde::{Deserialize, Deserializer, Serialize, Serializer};
+	use std::collections::BTreeSet;
+
+	#[derive(Serialize, Deserialize)]
+	struct WireSlot {
+		queue: String,
+		members: BTreeSet<String>,
+		entries: BTreeSet<String>,
+		exits: BTreeSet<String>,
+		upstream: BTreeSet<String>,
+	}
+
+	pub(super) fn serialize<S: Serializer>(
+		slot: &QueuedSlot,
+		serializer: S,
+	) -> Result<S::Ok, S::Error> {
+		WireSlot {
+			queue: slot.queue.clone(),
+			members: slot.members.clone(),
+			entries: slot.entries.clone(),
+			exits: slot.exits.clone(),
+			upstream: slot.upstream.clone(),
+		}
+		.serialize(serializer)
+	}
+
+	pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+		deserializer: D,
+	) -> Result<QueuedSlot, D::Error> {
+		let wire = WireSlot::deserialize(deserializer)?;
+		Ok(QueuedSlot {
+			queue: wire.queue,
+			members: wire.members,
+			entries: wire.entries,
+			exits: wire.exits,
+			upstream: wire.upstream,
+		})
+	}
+}
+
+pub(crate) use aidash_domain::topology::work_queue::execution::{
+	ItemExecution, ItemParticipant, ItemParticipantKind, ItemParticipantStatus, ItemPhase,
+	ItemSourceLink, OpenRequest, OpenRequestKind, PendingCrossQueue, PendingItemNotice,
+};
+
+/// Durable runtime state for one Work Queue inside a Conducted Thread.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct WorkQueueRuntime {
+	pub state: WorkQueueState,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub waiter: Option<String>,
+	/// Waiter per unique host-assigned wave ID (`Some(member)` for `queue_enqueue`,
+	/// `None` for auto-populated `load_balancing.source`).
+	#[serde(default)]
+	pub wave_waiters: BTreeMap<String, Option<String>>,
+	/// Isolated internal Topology execution state keyed by `item_id`.
+	#[serde(default)]
+	pub executions: BTreeMap<String, ItemExecution>,
+	#[serde(with = "slot_serde")]
+	pub slot: QueuedSlot,
+	/// When the evaluation loop last read this queue's signals; the next pass
+	/// reads from here (#1403).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub last_evaluated_at: Option<DateTime<Utc>>,
+	/// An item Task waited for Pod capacity at the latest evaluation; nothing
+	/// new starts meanwhile (decision 12).
+	#[serde(default)]
+	pub capacity_waiting: bool,
+	/// Item Task trees that settled recently, with when: their last responses
+	/// still count in the next evaluation.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub settled_trees: Vec<(Uuid, DateTime<Utc>)>,
+}
+
+/// Pre-0209 records kept the receiver on the saved queue slot only. Use
+/// that slot, never the current Topology, and never guess between receivers.
+pub(super) fn deserialize_queues<'de, D: serde::Deserializer<'de>>(
+	deserializer: D,
+) -> std::result::Result<BTreeMap<String, WorkQueueRuntime>, D::Error> {
+	let mut queues = BTreeMap::<String, WorkQueueRuntime>::deserialize(deserializer)?;
+	for queue in queues.values_mut() {
+		for item in queue
+			.state
+			.items
+			.values_mut()
+			.filter(|item| item.entry.is_empty())
+		{
+			let entries = if item.entries.is_empty() {
+				&queue.slot.entries
+			} else {
+				&item.entries
+			};
+			let mut candidates = entries.iter();
+			let (Some(entry), None) = (candidates.next(), candidates.next()) else {
+				return Err(serde::de::Error::custom(
+					"Work Queue item has no unique saved receiver",
+				));
+			};
+			item.entry.clone_from(entry);
+		}
+	}
+	Ok(queues)
+}
+
+/// Settlement outcome for a single Work Queue child Task.
+#[derive(Clone, Debug)]
+pub(crate) enum ItemOutcome {
+	Completed {
+		summary: Option<String>,
+		fold_conflict: Option<String>,
+		acp: Option<AcpItemMetadata>,
+	},
+	TransientFailure {
+		error: String,
+	},
+	LogicalFailure {
+		error: String,
+	},
+	AcpSignInRequired {
+		profile: AcpProfileKey,
+		request_id: String,
+	},
+	AcpAllowanceExhausted {
+		profile: AcpProfileKey,
+		reset_at: Option<String>,
+		reason: String,
+	},
+	AcpUnknownDisconnect {
+		detail: String,
+	},
+}
+
+impl From<ItemOutcome> for JournalOutcome {
+	fn from(outcome: ItemOutcome) -> Self {
+		match outcome {
+			ItemOutcome::Completed {
+				fold_conflict: Some(detail),
+				..
+			} => JournalOutcome::Conflict(detail),
+			ItemOutcome::Completed { summary, acp, .. } => {
+				JournalOutcome::Completed { summary, acp }
+			}
+			ItemOutcome::TransientFailure { error } => JournalOutcome::Retry(error),
+			ItemOutcome::LogicalFailure { error } => JournalOutcome::Failed(error),
+			ItemOutcome::AcpSignInRequired {
+				profile,
+				request_id,
+			} => JournalOutcome::SignIn {
+				profile,
+				request_id,
+			},
+			ItemOutcome::AcpAllowanceExhausted {
+				profile,
+				reset_at,
+				reason,
+			} => JournalOutcome::Outage {
+				profile,
+				reset_at,
+				reason,
+			},
+			ItemOutcome::AcpUnknownDisconnect { detail } => JournalOutcome::Reconcile(detail),
+		}
+	}
+}
+
+/// Result of settling one Work Queue item.
+#[derive(Clone, Debug)]
+pub(crate) struct SettleDecision {
+	pub wave_completed: Option<AggregatedManifest>,
+	pub cancelled_items: Vec<String>,
+	pub emit_sign_in_prompt: bool,
+	pub circuit_broken: bool,
+	pub should_dispatch_more: bool,
+}
+
+/// Select the `/profile` concurrency mode for an ACP External Agent Pod (#1321's ACP delegation ADR + ADR 0193).
+#[allow(dead_code)]
+pub(crate) fn acp_profile_mode(for_sign_in_or_refresh: bool) -> AcpProfileMode {
+	if for_sign_in_or_refresh {
+		AcpProfileMode::MasterSerialized
+	} else {
+		AcpProfileMode::EphemeralSnapshot
+	}
+}
+
+impl WorkQueueRuntime {
+	pub(crate) fn new(queue: impl Into<String>, limit: Option<u32>, slot: QueuedSlot) -> Self {
+		Self {
+			state: WorkQueueState::new(queue, limit),
+			waiter: None,
+			wave_waiters: BTreeMap::new(),
+			executions: BTreeMap::new(),
+			slot,
+			last_evaluated_at: None,
+			capacity_waiting: false,
+			settled_trees: Vec::new(),
+		}
+	}
+
+	#[allow(dead_code)]
+	pub(crate) fn summary(&self) -> WorkQueueSummary {
+		let mut summary = self.state.summary();
+		if self.capacity_waiting {
+			summary.capacity_waiting = true;
+		}
+		for entry in &mut summary.items {
+			if let Some(exec) = self.executions.get(&entry.item_id) {
+				if exec.document.is_some() {
+					entry.revision = Some(exec.revision);
+					entry.topology = exec.document.as_ref().and_then(|doc| {
+						let mut pinned = doc.clone();
+						// Item sources may contain other pages' instructions or file paths.
+						for queue in &mut pinned.load_balancing {
+							queue.source = None;
+						}
+						serde_json::to_value(pinned).ok()
+					});
+				}
+				entry.participants = exec
+					.participants
+					.values()
+					.map(|p| QueueParticipant {
+						id: p.name.clone(),
+						task_id: Some(p.task),
+						status: p.status.as_str().to_owned(),
+						wait_reason: p.wait_reason.clone(),
+					})
+					.collect();
+				entry.history = exec.history.clone();
+				entry.deliveries = exec
+					.deliveries
+					.values()
+					.filter(|d| d.delivered())
+					.map(|d| d.view(d.evidence(&exec.history).status))
+					.collect();
+				if entry.wait_reason.is_none() {
+					let active_wait = exec
+						.participants
+						.values()
+						.find_map(|p| p.wait_reason.clone());
+					entry.wait_reason = active_wait.or_else(|| match exec.phase {
+						ItemPhase::ReadyToJudge | ItemPhase::AwaitingFold => {
+							Some("Waiting for Goal Judge".into())
+						}
+						ItemPhase::Pending if self.capacity_waiting => {
+							Some("Waiting for Pod capacity".into())
+						}
+						_ => None,
+					});
+				}
+				outbox::annotate_summary(exec, entry);
+			}
+		}
+		summary
+	}
+
+	pub(crate) fn on_item_settled(
+		&mut self,
+		item: &str,
+		outcome: ItemOutcome,
+		now: DateTime<Utc>,
+	) -> SettleDecision {
+		let outcome = JournalOutcome::from(outcome);
+		let prior = self.state.sign_in_hold.clone();
+		let child = self.state.items.get(item).and_then(|rec| rec.child_task_id);
+		let attempts = self.state.items.get(item).map_or(0, |rec| rec.attempts);
+		let cancelled_items = match &outcome {
+			JournalOutcome::Failed(error) => self.state.record_logical_failure(item, error.clone()),
+			JournalOutcome::Retry(error) if attempts >= MAX_ITEM_ATTEMPTS => {
+				let reason = format!("Failed {attempts} times for infrastructure reasons: {error}");
+				self.state.record_logical_failure(item, reason)
+			}
+			other => {
+				other.settle_item(&mut self.state, item).unwrap();
+				Vec::new()
+			}
+		};
+		if let Some(child) = child {
+			self.settled_trees.push((child, now));
+		}
+		settlement_effects(&self.state, item, &outcome, prior.as_ref(), cancelled_items)
+	}
+}
+
+fn newly_circuit_cancelled(
+	queue_rt: &WorkQueueRuntime,
+	settled_item_id: &str,
+	work: &aidash_domain::topology::team::Work,
+) -> Vec<String> {
+	if !queue_rt.state.circuit_breaker.tripped {
+		return Vec::new();
+	}
+	queue_rt
+		.state
+		.items
+		.iter()
+		.filter(|(id, rec)| {
+			id.as_str() != settled_item_id
+				&& rec.status == QueueItemStatus::Cancelled
+				&& (queue_rt
+					.executions
+					.get(id.as_str())
+					.is_some_and(|exec| !exec.phase.is_terminal())
+					|| work.holds_item(&rec.entry, id))
+		})
+		.map(|(id, _)| id.clone())
+		.collect()
+}
+
+fn settlement_effects(
+	queue: &WorkQueueState,
+	item: &str,
+	outcome: &JournalOutcome,
+	prior: Option<&aidash_domain::topology::work_queue::SignInHold>,
+	cancelled_items: Vec<String>,
+) -> SettleDecision {
+	let record = &queue.items[item];
+	let status = match outcome {
+		JournalOutcome::CapacityReturned => "capacity",
+		JournalOutcome::Completed { .. } => "completed",
+		JournalOutcome::Conflict(_) => "fold_conflict",
+		JournalOutcome::Retry(_) if record.status != QueueItemStatus::Failed => "retried",
+		JournalOutcome::Retry(_) | JournalOutcome::Failed(_) => "failed",
+		JournalOutcome::SignIn { .. } => "waiting_sign_in",
+		JournalOutcome::Outage { .. } => "waiting_outage",
+		JournalOutcome::Reconcile(_) => "needs_reconciliation",
+	};
+	metrics::counter!("aidash_work_queue_items_total","queue"=>queue.queue.clone(),"status"=>status).increment(1);
+	emit_queue_gauges(queue);
+	SettleDecision {
+		emit_sign_in_prompt: matches!(outcome, JournalOutcome::SignIn { .. })
+			&& prior != queue.sign_in_hold.as_ref(),
+		circuit_broken: status == "failed" && queue.circuit_breaker.tripped,
+		cancelled_items,
+		wave_completed: queue
+			.wave_complete(&record.wave)
+			.then(|| queue.manifest(&record.wave)),
+		should_dispatch_more: queue.runnable_count() > 0,
+	}
+}
+
+fn sync_queue<'a>(saved: &'a mut Saved, name: &str) -> Result<&'a mut WorkQueueRuntime> {
+	let current = saved.state.queues.get(name).ok_or(Error::Forbidden)?;
+	let cached = saved.runtime.queues.get_mut(name).ok_or(Error::Forbidden)?;
+	let preserved_entries: BTreeMap<String, BTreeSet<String>> = cached
+		.state
+		.items
+		.iter()
+		.filter(|(_, rec)| rec.entries.len() > 1)
+		.map(|(id, rec)| (id.clone(), rec.entries.clone()))
+		.collect();
+	let awaiting_correction: BTreeSet<String> = cached
+		.executions
+		.iter()
+		.filter(|(_, exec)| exec.phase == ItemPhase::WaitingForCorrection)
+		.map(|(id, _)| id.clone())
+		.collect();
+	cached.state.clone_from(&current.state);
+	for (id, entries) in preserved_entries {
+		if let Some(rec) = cached.state.items.get_mut(&id) {
+			rec.entries = entries;
+		}
+	}
+	for id in awaiting_correction {
+		if let Some(rec) = cached.state.items.get_mut(&id)
+			&& !rec.status.is_terminal()
+		{
+			rec.status = QueueItemStatus::Pending;
+			rec.awaiting_correction = true;
+		}
+	}
+	for (id, exec) in &cached.executions {
+		if let Some(rec) = cached.state.items.get_mut(id)
+			&& !rec.status.is_terminal()
+		{
+			if exec.phase == ItemPhase::JudgmentHold {
+				rec.status = QueueItemStatus::Pending;
+				rec.judgment_hold = true;
+			} else if rec.judgment_hold {
+				rec.status = QueueItemStatus::Running;
+				rec.judgment_hold = false;
+			}
+		}
+	}
+	cached.waiter.clone_from(&current.waiter);
+	cached.last_evaluated_at = current.last_evaluated_at;
+	cached.capacity_waiting = current.capacity_waiting;
+	cached.settled_trees.clone_from(&current.settled_trees);
+	Ok(cached)
+}
+
+pub(crate) fn emit_queue_gauges(state: &WorkQueueState) {
+	metrics::gauge!(
+		"aidash_work_queue_runnable_items",
+		"queue" => state.queue.clone()
+	)
+	.set(state.runnable_count() as f64);
+	metrics::gauge!(
+		"aidash_work_queue_active_concurrency",
+		"queue" => state.queue.clone()
+	)
+	.set(state.running_count() as f64);
+}
+
+/// Derive the internal Participant set declared for `queue` inside `doc`.
+pub(super) fn queue_members_in_doc(doc: &Topology, queue: &str) -> Option<BTreeSet<String>> {
+	queued_slots(doc)
+		.into_iter()
+		.find(|slot| slot.queue == queue)
+		.map(|slot| slot.members)
+}
+
+/// A seat name alone cannot authorize another Agent to collect a result
+/// or answer an Ask issued under an earlier revision.
+fn check_pinned_recipients(doc: &Topology, queue: &str, exec: &ItemExecution) -> Result<()> {
+	let mut recipients = BTreeSet::new();
+	if exec.phase == ItemPhase::Completed {
+		outbox::collect_pending_recipients(exec, &mut recipients);
+		if !exec.acceptance_met(queue)
+			&& let Some(required) = exec.requirement(queue)
+		{
+			recipients.extend(required.recipients.iter().cloned());
+		}
+	} else if !exec.phase.is_terminal() {
+		// An earlier revision may still route a new Ask or Pass to a
+		// draining member. Reusing its name would shadow that member.
+		if let Some(pinned) = &exec.document
+			&& let Some(slot) = pinned.load_balancing.iter().find(|q| q.queue == queue)
+		{
+			for thread in &pinned.threads {
+				for [from, to] in thread.ask.iter().chain(&thread.pass) {
+					if slot.members.contains(from)
+						&& !slot.members.contains(to)
+						&& doc.participants.iter().any(|p| p.id() == to)
+					{
+						recipients.insert(to.clone());
+					}
+				}
+			}
+		}
+		recipients.extend(
+			exec.open_requests
+				.iter()
+				.filter(|r| r.kind == OpenRequestKind::ExternalMember)
+				.map(|r| r.target.clone()),
+		);
+	}
+	for seat in recipients {
+		let previous = exec
+			.document
+			.as_ref()
+			.and_then(|d| d.participants.iter().find(|p| p.id() == seat));
+		let next = doc.participants.iter().find(|p| p.id() == seat);
+		let unchanged = previous.zip(next).is_some_and(|(prior, next)| {
+			prior.same_identity(next) && prior.model() == next.model()
+		});
+		if !unchanged {
+			return Err(Error::Conflict(format!(
+				"Work Queue item {} still needs its original recipient {seat}.",
+				exec.item_id
+			)));
+		}
+	}
+	Ok(())
+}
+
+pub(super) fn restore_pinned_documents(state: &mut Saved) {
+	// Older snapshots may omit the Item's document. Fill it from the
+	// matching revision before a replacement can change a seat's identity.
+	for queue in state.runtime.queues.values_mut() {
+		for item in queue.executions.values_mut() {
+			if item.document.is_none() && item.revision == state.revision {
+				item.document = Some(state.document.clone());
+			}
+		}
+	}
+}
+
+pub(super) fn check_queue_update<'a>(
+	doc: &'a Topology,
+	runtime: &teams::Runtime,
+) -> Result<BTreeSet<&'a str>> {
+	let declared: BTreeSet<&str> = doc
+		.load_balancing
+		.iter()
+		.map(|lb| lb.queue.as_str())
+		.collect();
+
+	for (name, existing) in &runtime.queues {
+		if existing.state.stopped {
+			continue;
+		}
+		if !declared.contains(name.as_str())
+			&& (existing
+				.state
+				.items
+				.values()
+				.any(|item| !item.status.is_terminal())
+				|| existing.executions.values().any(|exec| {
+					!exec.phase.is_terminal()
+						|| outbox::item_has_pending_delivery(exec)
+						|| (exec.phase == ItemPhase::Completed && !exec.acceptance_met(name))
+				})) {
+			return Err(Error::Conflict(format!(
+				"Work Queue {name:?} has unfinished items and cannot be removed."
+			)));
+		}
+		for exec in existing.executions.values() {
+			check_pinned_recipients(doc, name, exec)?;
+		}
+	}
+	Ok(declared)
+}
+
+/// Synchronize `runtime.queues` with the declared queues and their derived interfaces.
+/// `limits` is the person-owned ceiling per queue (ADR 0193): the Conductor's
+/// document never carries it. A changed limit applies from the next dispatch
+/// slot without cancelling running items, while in-flight items stay pinned to
+/// the Topology revision they started on (ADR 0209).
+pub(crate) fn sync_queues(
+	doc: &Topology,
+	limits: &BTreeMap<String, u32>,
+	runtime: &mut teams::Runtime,
+) -> Result<()> {
+	let slots = queued_slots(doc);
+	let declared = check_queue_update(doc, runtime)?;
+	runtime
+		.queues
+		.retain(|name, _| declared.contains(name.as_str()));
+
+	for slot in slots {
+		let queue = slot.queue.clone();
+		let new_max = limits.get(&queue).copied();
+		if let Some(existing) = runtime.queues.get_mut(&queue) {
+			// Verify Pending items still have valid entry routes in the new Topology;
+			// already-started items continue on their pinned Topology revision.
+			let pending_entries: Vec<BTreeSet<String>> = existing
+				.state
+				.items
+				.values()
+				.filter(|item| item.status == QueueItemStatus::Pending)
+				.map(|item| {
+					if item.entries.is_empty() {
+						[item.entry.clone()].into_iter().collect()
+					} else {
+						item.entries.clone()
+					}
+				})
+				.collect();
+			if !pending_entries.is_empty() {
+				check_queue_replacement(doc, &queue, &pending_entries).map_err(Error::Conflict)?;
+			}
+			let prev_limit = existing.state.scaler.current_limit;
+			existing.slot = slot;
+			existing.state.scaler.set_max_concurrency(new_max);
+			if existing.state.scaler.current_limit != prev_limit {
+				metrics::counter!(
+					"aidash_work_queue_scale_adjustments_total",
+					"queue" => queue.clone(),
+					"reason" => "person_limit"
+				)
+				.increment(1);
+			}
+			emit_queue_gauges(&existing.state);
+		} else {
+			let created = WorkQueueRuntime::new(&queue, new_max, slot);
+			emit_queue_gauges(&created.state);
+			runtime.queues.insert(queue.clone(), created);
+		}
+	}
+	Ok(())
+}
+
+/// Apply a person's queue limit to the live runtime, from the next dispatch
+/// slot. `None` clears the ceiling and returns the queue to unbounded-but-
+/// scaled slow-start/AIMD. Reports whether a live queue took the edit.
+#[cfg(test)]
+fn apply_person_limit(runtime: &mut teams::Runtime, queue: &str, limit: Option<u32>) -> bool {
+	let Some(existing) = runtime.queues.get_mut(queue) else {
+		return false;
+	};
+	let prev_limit = existing.state.scaler.current_limit;
+	existing.state.scaler.set_max_concurrency(limit);
+	if existing.state.scaler.current_limit != prev_limit {
+		metrics::counter!(
+			"aidash_work_queue_scale_adjustments_total",
+			"queue" => queue.to_owned(),
+			"reason" => "person_limit"
+		)
+		.increment(1);
+	}
+	emit_queue_gauges(&existing.state);
+	true
+}
+
+/// Whether every Work Queue in the team has settled: each declared queue has
+/// received its items and none is still pending, running or waiting out an
+/// outage. A queue that declares a source but holds no items has not started.
+pub(crate) fn settled(document: &Topology, runtime: &teams::Runtime) -> bool {
+	let started = document.load_balancing.iter().all(|lb| {
+		lb.source.is_none()
+			|| runtime
+				.queues
+				.get(&lb.queue)
+				.is_some_and(|queue| !queue.state.items.is_empty())
+	});
+	started
+		&& runtime.queues.values().all(|queue| {
+			queue
+				.state
+				.items
+				.values()
+				.all(|item| item.status.is_terminal())
+				&& queue.executions.values().all(|exec| {
+					exec.phase.is_terminal()
+						&& (exec.phase != ItemPhase::Completed
+							|| exec.acceptance_met(&queue.state.queue))
+						&& !outbox::item_has_pending_delivery(exec)
+				})
+		})
+}
+/// Set of Participant IDs owned by any declared Work Queue body.
+pub(crate) fn queued_member_ids(runtime: &teams::Runtime) -> BTreeSet<String> {
+	runtime
+		.queues
+		.values()
+		.flat_map(|q| q.slot.members.iter().cloned())
+		.collect()
+}
+
+/// Set of all Participant IDs referenced by any active or draining Work Queue item execution
+/// (including pinned Topology participants, open ask targets, cross-queue handoffs, and
+/// active wave waiters) so Topology revisions never starve in-flight items.
+pub(crate) fn referenced_member_ids(runtime: &teams::Runtime) -> BTreeSet<String> {
+	let mut referenced = BTreeSet::new();
+	for queue_rt in runtime.queues.values() {
+		for item in queue_rt.state.items.values() {
+			if item.status.is_terminal() {
+				continue;
+			}
+			if let Some(Some(waiter)) = queue_rt.wave_waiters.get(&item.wave) {
+				referenced.insert(waiter.clone());
+			}
+		}
+		if let Some(waiter) = &queue_rt.waiter
+			&& queue_rt
+				.state
+				.items
+				.values()
+				.any(|item| !item.status.is_terminal())
+		{
+			referenced.insert(waiter.clone());
+		}
+		for exec in queue_rt.executions.values() {
+			outbox::collect_pending_recipients(exec, &mut referenced);
+			if exec.phase.is_terminal() {
+				continue;
+			}
+			if let Some(doc) = &exec.document {
+				for p in &doc.participants {
+					referenced.insert(p.id().to_owned());
+				}
+			}
+			referenced.extend(exec.participants.keys().cloned());
+			referenced.extend(exec.entries.iter().cloned());
+			for req in &exec.open_requests {
+				referenced.insert(req.asker.clone());
+				referenced.insert(req.target.clone());
+			}
+			if let Some(cross) = &exec.pending_cross_queue {
+				referenced.extend(cross.entries.iter().cloned());
+				if let Some(source) = &cross.source_member {
+					referenced.insert(source.clone());
+				}
+			}
+		}
+	}
+	referenced
+}
+
+/// Collect every non-terminal Task ID owned by any Work Queue item or Participant child Task.
+pub(crate) fn collect_unended_item_tasks(runtime: &teams::Runtime) -> Vec<Uuid> {
+	let mut tasks = Vec::new();
+	for queue in runtime.queues.values() {
+		for item in queue.state.items.values() {
+			if let Some(task_id) = item.child_task_id {
+				tasks.push(task_id);
+			}
+		}
+		for exec in queue.executions.values() {
+			for participant in exec.participants.values() {
+				tasks.push(participant.task);
+			}
+			for req in &exec.open_requests {
+				if let Some(child_task_id) = req.child_task_id {
+					tasks.push(child_task_id);
+				}
+			}
+		}
+	}
+	tasks.sort_unstable();
+	tasks.dedup();
+	tasks
+}
+
+/// Locate `(queue_name, item_id, participant_name)` for a Participant child Task inside an Item.
+pub(crate) fn participant_location(
+	runtime: &teams::Runtime,
+	task_id: Uuid,
+) -> Option<(String, String, String)> {
+	for (queue_name, queue_rt) in &runtime.queues {
+		for (item_id, exec) in &queue_rt.executions {
+			if let Some(participant) = exec.participants.values().find(|p| p.task == task_id) {
+				return Some((
+					queue_name.clone(),
+					item_id.clone(),
+					participant.name.clone(),
+				));
+			}
+		}
+	}
+	None
+}
+
+/// Locate `(queue_name, item_id)` when `task_id` is the Item Task (`child_task_id`) itself.
+pub(crate) fn item_task_location(
+	runtime: &teams::Runtime,
+	task_id: Uuid,
+) -> Option<(String, String)> {
+	runtime.queues.iter().find_map(|(q_name, q)| {
+		q.state
+			.items
+			.iter()
+			.find(|(_, rec)| rec.child_task_id == Some(task_id) && !rec.status.is_terminal())
+			.map(|(item_id, _)| (q_name.clone(), item_id.clone()))
+	})
+}
+
+/// Find the Participant ID owning a running Work Queue child Task, if any.
+pub(crate) fn participant_for_task(runtime: &teams::Runtime, task_id: Uuid) -> Option<String> {
+	if let Some((_, _, participant)) = participant_location(runtime, task_id) {
+		return Some(participant);
+	}
+	runtime.queues.values().find_map(|q| {
+		q.state
+			.items
+			.values()
+			.find(|item| item.child_task_id == Some(task_id))
+			.map(|item| item.entry.clone())
+	})
+}
+
+/// Return the pinned Topology snapshot for `task_id` if it belongs to a dispatched item,
+/// otherwise falling back to `saved.document`.
+pub(crate) fn pinned_document_for_task(saved: &Saved, task_id: Uuid) -> &Topology {
+	for queue_rt in saved.runtime.queues.values() {
+		for (item_id, exec) in &queue_rt.executions {
+			if exec.participants.values().any(|p| p.task == task_id)
+				|| queue_rt
+					.state
+					.items
+					.get(item_id)
+					.is_some_and(|rec| rec.child_task_id == Some(task_id))
+			{
+				return exec.document.as_ref().unwrap_or(&saved.document);
+			}
+		}
+	}
+	&saved.document
+}
+
+/// Whether `who` (typically an outside persistent Participant) holds any active open `ask`
+/// request from any running Work Queue Item.
+pub(crate) fn holds_external_item_request(runtime: &teams::Runtime, who: &str) -> bool {
+	runtime.queues.values().any(|queue_rt| {
+		queue_rt.executions.values().any(|exec| {
+			!exec.phase.is_terminal()
+				&& exec
+					.open_requests
+					.iter()
+					.any(|req| req.target == who && req.kind == OpenRequestKind::ExternalMember)
+		})
+	})
+}
+
+/// Group upstream `pass` notices targeting Work Queues into one item per destination queue
+/// so multi-entry passes start a single isolated Item Execution rather than splitting per entry.
+pub(super) fn enqueue_pass_notices(
+	state: &mut Saved,
+	notices: &[Notice],
+	source: Uuid,
+	initial_work: Option<&aidash_domain::topology::team::Work>,
+	source_link: Option<ItemSourceLink>,
+) -> Result<Vec<String>> {
+	let mut by_queue: BTreeMap<String, (BTreeSet<String>, Vec<String>)> = BTreeMap::new();
+	for notice in notices {
+		let Some(holder) = notice.recipient.as_deref() else {
+			continue;
+		};
+		let Some((queue_name, _)) = state
+			.runtime
+			.queues
+			.iter()
+			.find(|(_, q)| q.slot.members.contains(holder))
+		else {
+			continue;
+		};
+		let entry = by_queue.entry(queue_name.clone()).or_default();
+		entry.0.insert(holder.to_owned());
+		entry.1.extend(notice.messages.iter().cloned());
+	}
+	if by_queue.is_empty() {
+		return Ok(Vec::new());
+	}
+
+	let mut touched_queues = Vec::with_capacity(by_queue.len());
+	for (queue_name, (entries, messages)) in by_queue {
+		let item_id = format!("pass-{}", Uuid::new_v4());
+		if initial_work.is_none() {
+			state
+				.runtime
+				.work
+				.bind_queue_entries(&entries, &item_id)
+				.map_err(|e| Error::Refused(e.into()))?;
+		}
+		let spec = QueueItemSpec {
+			item_id: item_id.clone(),
+			instruction: messages.join("\n\n"),
+			inputs: vec![],
+			evidence_requirements: vec![],
+			completion_criteria: None,
+		};
+		let mut carried_files = BTreeMap::new();
+		if let Some(link) = &source_link
+			&& let (Some(from_queue), Some(from_item)) = (&link.from_queue, &link.from_item_id)
+			&& let Some(source_exec) = state
+				.runtime
+				.queues
+				.get_mut(from_queue)
+				.and_then(|q| q.executions.get_mut(from_item))
+		{
+			for recipient in &entries {
+				if let Some(files) = source_exec.files.remove(recipient) {
+					carried_files.insert(recipient.clone(), files);
+				}
+			}
+		}
+		// A reply to a corrective Back Pass resumes its original Goal. It
+		// must not create a second successful result or restart the round limit.
+		if let Some(link) = &source_link
+			&& !link.is_back
+			&& let (Some(from), Some(id)) = (&link.from_queue, &link.from_item_id)
+			&& let Some(origin) = state
+				.runtime
+				.queues
+				.get(from)
+				.and_then(|q| q.executions.get(id))
+				.and_then(|e| e.source_link.clone())
+			&& origin.is_back
+			&& origin.from_queue.as_ref() == Some(&queue_name)
+			&& let Some(original_id) = origin.from_item_id
+		{
+			let rounds = state.runtime.work.bound_rounds(&item_id);
+			state.runtime.work.drop_bound_item(&item_id);
+			let q = state
+				.runtime
+				.queues
+				.get_mut(&queue_name)
+				.ok_or(Error::Forbidden)?;
+			let rec = q
+				.state
+				.items
+				.get_mut(&original_id)
+				.ok_or(Error::Forbidden)?;
+			if rec.status.is_terminal() {
+				continue;
+			}
+			let exec = q.executions.get_mut(&original_id).ok_or(Error::Forbidden)?;
+			if !rec.awaiting_correction || exec.phase != ItemPhase::WaitingForCorrection {
+				return Err(Error::Conflict(
+					"The item is no longer waiting for this correction.".into(),
+				));
+			}
+			let mut corrected = aidash_domain::topology::team::Work::default();
+			let notices = corrected
+				.start_item_with_rounds(
+					exec.document.as_ref().unwrap_or(&state.document),
+					&entries,
+					&spec.instruction,
+					rounds,
+				)
+				.map_err(|e| Error::Refused(e.into()))?;
+			exec.work = corrected;
+			// The item runs again from its entries. Its new output replaces the
+			// forward drafts staged before the Back Pass.
+			exec.held_outside = Default::default();
+			exec.files.extend(carried_files);
+			exec.pending_notices
+				.extend(notices.into_iter().map(|n| PendingItemNotice {
+					recipient: n.recipient,
+					messages: n.messages,
+				}));
+			exec.push_event(
+				"correction_received",
+				Some(id.clone()),
+				None,
+				None,
+				None,
+				None,
+				None,
+			);
+			rec.awaiting_correction = false;
+			touched_queues.push(queue_name);
+			continue;
+		}
+		for recipient in &entries {
+			deliveries::bind_queue(&mut state.runtime, recipient, &queue_name, &item_id);
+		}
+		let queue_rt = state
+			.runtime
+			.queues
+			.get_mut(&queue_name)
+			.ok_or(Error::Forbidden)?;
+		let (wave_id, added) = queue_rt
+			.state
+			.enqueue_entries(entries.clone(), Some(item_id.clone()), vec![spec])
+			.map_err(Error::Invalid)?;
+		queue_rt.state.set_source_task(&added, source);
+		queue_rt.wave_waiters.insert(wave_id, None);
+
+		let mut exec = ItemExecution::new(item_id.clone(), state.revision, entries.clone());
+		exec.source_link = source_link.clone();
+		exec.files = carried_files;
+		if let Some(work) = initial_work {
+			exec.initial_work = Some(work.clone());
+		}
+		let op_name = if source_link.as_ref().is_some_and(|l| l.is_back) {
+			"back_pass"
+		} else {
+			"pass"
+		};
+		exec.push_event(
+			op_name,
+			source_link.as_ref().and_then(|l| l.member.clone()),
+			Some(entries.iter().cloned().collect::<Vec<_>>().join(",")),
+			None,
+			None,
+			None,
+			None,
+		);
+		queue_rt.executions.insert(item_id, exec);
+		emit_queue_gauges(&queue_rt.state);
+		touched_queues.push(queue_name);
+	}
+	Ok(touched_queues)
+}
+
+/// Enqueue a wave into `queue` from an authorized upstream Participant (`queue_enqueue` tool).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn enqueue(
+	access: &mut Access,
+	f: &Federation,
+	state: &mut Saved,
+	run: &Run,
+	card_thread_id: Uuid,
+	caller: &str,
+	input: &Value,
+	key: &str,
+) -> Result<Value> {
+	if participant_for_task(&state.runtime, run.task_id).is_some() {
+		return Err(Error::Refused(
+			"Participants inside a Work Queue Item cannot call queue_enqueue.".into(),
+		));
+	}
+	let queue_name = input["queue"]
+		.as_str()
+		.filter(|s| !s.trim().is_empty())
+		.ok_or_else(|| Error::Invalid("A Work Queue name is required.".into()))?;
+	if let Some(final_val) = input.get("final").filter(|v| !v.is_null())
+		&& !final_val.is_boolean()
+	{
+		return Err(Error::Invalid("final must be a boolean.".into()));
+	}
+	let is_final = input.get("final").and_then(Value::as_bool).unwrap_or(false);
+	if !can_enqueue(&state.document, caller, queue_name) {
+		return Err(Error::Forbidden);
+	}
+	if is_final && !state.runtime.work.held_by(caller) {
+		return Err(Error::Refused(
+			"Cannot relinquish work with final: true when caller holds no delivered work.".into(),
+		));
+	}
+	let wave = input.get("wave").and_then(Value::as_str).map(str::to_owned);
+	let specs = parse_enqueue_specs(access, f, card_thread_id, input).await?;
+	let queue = state
+		.document
+		.load_balancing
+		.iter()
+		.find(|lb| lb.queue == queue_name)
+		.ok_or(Error::Forbidden)?;
+	for spec in &specs {
+		queue
+			.validate_item_evidence(&state.document, spec)
+			.map_err(Error::Invalid)?;
+	}
+	let entries = enqueue_entries(&state.document, caller, queue_name);
+	if entries.is_empty() {
+		return Err(Error::Forbidden);
+	}
+
+	// Validate the proposed handoff without copying every other item's history.
+	let mut preview = state.runtime.work.clone();
+	let release_notices = if is_final {
+		if preview
+			.held_requests(caller)
+			.iter()
+			.any(|piece| piece.asker.is_some())
+		{
+			return Err(Error::Refused(
+				"Reply to the outstanding Ask before submitting a final wave.".into(),
+			));
+		}
+		preview
+			.release(&state.document, caller)
+			.map_err(|e| Error::Refused(e.into()))?
+	} else {
+		Vec::new()
+	};
+	let preview_ids: Vec<String> = specs.iter().map(|s| s.item_id.clone()).collect();
+	if let Err(cycle) =
+		deadlock::check_proposed_enqueue(state, &preview, caller, queue_name, &preview_ids)
+	{
+		return Ok(json!({
+			"status": "refused",
+			"code": "circular_wait",
+			"reason": format!("Enqueuing into {queue_name:?} would create a circular wait: {cycle}"),
+		}));
+	}
+
+	let (wave_id, added) = if state.stream.is_some() {
+		let (event, _) = state
+			.append(
+				&mut **access.tx,
+				JournalChange::Enqueued {
+					queue: queue_name.into(),
+					waiter: Some(caller.into()),
+					wave,
+					items: specs.clone(),
+				},
+				format!("{key}:enqueue"),
+				Some(run.task_id),
+				Utc::now(),
+			)
+			.await?;
+		if let JournalChange::Refused(reason) = event.change {
+			if reason == JournalRefusal::SendHeld {
+				return Ok(teams::send_refusal(&reason));
+			}
+			return Ok(json!({"status":"refused","reason":format!("{reason:?}")}));
+		}
+		let revision = state.revision;
+		let queue_rt = sync_queue(state, queue_name)?;
+		let added: Vec<_> = specs.into_iter().map(|s| s.item_id).collect();
+		let wave_id = queue_rt
+			.state
+			.current_wave
+			.clone()
+			.ok_or(Error::Forbidden)?;
+		for item_id in &added {
+			if let Some(rec) = queue_rt.state.items.get_mut(item_id) {
+				rec.entries = entries.clone();
+			}
+		}
+		queue_rt
+			.wave_waiters
+			.insert(wave_id.clone(), Some(caller.to_owned()));
+		let entry_list: Vec<String> = entries.iter().cloned().collect();
+		for item_id in &added {
+			let mut exec = ItemExecution::new(item_id.clone(), revision, entries.clone());
+			exec.submitter_task = Some(run.task_id);
+			exec.push_event(
+				"enqueue",
+				Some(caller.to_owned()),
+				Some(entry_list.join(",")),
+				None,
+				None,
+				None,
+				None,
+			);
+			queue_rt.executions.insert(item_id.clone(), exec);
+		}
+		metrics::counter!(
+			"aidash_work_queue_items_total",
+			"queue" => queue_name.to_owned(),
+			"status" => "enqueued"
+		)
+		.increment(added.len() as u64);
+		emit_queue_gauges(&queue_rt.state);
+		(wave_id, added)
+	} else {
+		let queue_rt = state
+			.runtime
+			.queues
+			.get_mut(queue_name)
+			.ok_or_else(|| Error::Invalid(format!("Unknown Work Queue {queue_name:?}.")))?;
+		queue_rt.waiter = Some(caller.to_owned());
+		let (wave_id, added) = queue_rt
+			.state
+			.enqueue_entries(entries.clone(), wave, specs)
+			.map_err(Error::Invalid)?;
+		queue_rt
+			.wave_waiters
+			.insert(wave_id.clone(), Some(caller.to_owned()));
+		queue_rt.state.set_source_task(&added, run.task_id);
+		let entry_list: Vec<String> = entries.iter().cloned().collect();
+		for item_id in &added {
+			let mut exec = ItemExecution::new(item_id.clone(), state.revision, entries.clone());
+			exec.submitter_task = Some(run.task_id);
+			exec.push_event(
+				"enqueue",
+				Some(caller.to_owned()),
+				Some(entry_list.join(",")),
+				None,
+				None,
+				None,
+				None,
+			);
+			queue_rt.executions.insert(item_id.clone(), exec);
+		}
+		metrics::counter!(
+			"aidash_work_queue_items_total",
+			"queue" => queue_name.to_owned(),
+			"status" => "enqueued"
+		)
+		.increment(added.len() as u64);
+		emit_queue_gauges(&queue_rt.state);
+		(wave_id, added)
+	};
+
+	// A new wave moves the feeder's held work, so its turn-end reminders
+	// start again (ADR 0216). A receipt replay never reaches this point.
+	preview.enqueued(caller);
+	state.runtime.work = preview;
+	for (index, notice) in release_notices.into_iter().enumerate() {
+		teams::deliver_queue_notice(
+			&f.store,
+			access.tx.native_mut(),
+			state,
+			notice,
+			format!(
+				"{}enqueue-release:{}:{index}",
+				aidash_domain::run_input::TEAM_NOTICE_PREFIX,
+				key
+			),
+		)
+		.await?;
+	}
+	let dispatched = dispatch_queue_batch(access, f, state, run, queue_name, key).await?;
+
+	f.store
+		.event(
+			&mut access.tx,
+			Some(card_thread_id),
+			"work_queue.enqueued",
+			json!({
+				"queue": queue_name,
+				"wave": wave_id,
+				"caller": caller,
+				"final": is_final,
+				"items": added.len(),
+				"dispatched": dispatched.len(),
+			}),
+		)
+		.await?;
+
+	let mut response = json!({
+		"queue": queue_name,
+		"wave": wave_id,
+		"final": is_final,
+		"enqueued": added.len(),
+		"dispatched": dispatched.len(),
+		"child_tasks": dispatched,
+		"team_wait": is_final,
+	});
+	if is_final {
+		response["wait_seconds"] = json!(3600);
+	}
+	Ok(response)
+}
+
+/// Dispatch declarative `load_balancing.source` items on `work_handoff` for any
+/// entry-point Work Queue.
+pub(crate) async fn handoff_sources(
+	access: &mut Access,
+	f: &Federation,
+	state: &mut Saved,
+	run: &Run,
+	task: &Task,
+	handoff_instruction: &str,
+	key: &str,
+) -> Result<Vec<Uuid>> {
+	let mut dispatched_tasks = Vec::new();
+	let targets: Vec<(String, QueueSource, BTreeSet<String>)> = state
+		.document
+		.load_balancing
+		.iter()
+		.filter_map(|lb| {
+			let source = lb.source.clone()?;
+			let entries = source_entries(&state.document, &lb.queue);
+			if entries.is_empty() {
+				return None;
+			}
+			Some((lb.queue.clone(), source, entries))
+		})
+		.collect();
+
+	for (queue_name, source, entries) in targets {
+		let mut specs = resolve_source(access, f, task.thread_id, &source).await?;
+		let queue = state
+			.document
+			.load_balancing
+			.iter()
+			.find(|lb| lb.queue == queue_name)
+			.ok_or(Error::Forbidden)?;
+		for spec in &mut specs {
+			queue
+				.validate_item_evidence(&state.document, spec)
+				.map_err(Error::Invalid)?;
+			spec.instruction = format!("{}\n\nContext: {}", spec.instruction, handoff_instruction);
+		}
+		let (wave_id, added) = if state.stream.is_some() {
+			state
+				.change(
+					&mut **access.tx,
+					JournalChange::Enqueued {
+						queue: queue_name.clone(),
+						waiter: None,
+						wave: None,
+						items: specs.clone(),
+					},
+					format!("{key}:source:{queue_name}"),
+				)
+				.await?;
+			let revision = state.revision;
+			let queue_rt = sync_queue(state, &queue_name)?;
+			let wave_id = queue_rt
+				.state
+				.current_wave
+				.clone()
+				.ok_or(Error::Forbidden)?;
+			let added: Vec<_> = specs.into_iter().map(|s| s.item_id).collect();
+			for item_id in &added {
+				if let Some(rec) = queue_rt.state.items.get_mut(item_id) {
+					rec.entries = entries.clone();
+				}
+			}
+			queue_rt.wave_waiters.insert(wave_id.clone(), None);
+			let entry_list: Vec<String> = entries.iter().cloned().collect();
+			for item_id in &added {
+				let mut exec = ItemExecution::new(item_id.clone(), revision, entries.clone());
+				exec.push_event(
+					"enqueue",
+					Some("conductor".to_owned()),
+					Some(entry_list.join(",")),
+					None,
+					None,
+					None,
+					None,
+				);
+				queue_rt.executions.insert(item_id.clone(), exec);
+			}
+			metrics::counter!(
+				"aidash_work_queue_items_total",
+				"queue" => queue_name.clone(),
+				"status" => "enqueued"
+			)
+			.increment(added.len() as u64);
+			emit_queue_gauges(&queue_rt.state);
+			(wave_id, added)
+		} else {
+			let queue_rt = state
+				.runtime
+				.queues
+				.get_mut(&queue_name)
+				.ok_or(Error::Forbidden)?;
+			queue_rt.waiter = None;
+			let (wave_id, added) = queue_rt
+				.state
+				.enqueue_entries(entries.clone(), None, specs)
+				.map_err(Error::Invalid)?;
+			queue_rt.wave_waiters.insert(wave_id.clone(), None);
+			let entry_list: Vec<String> = entries.iter().cloned().collect();
+			for item_id in &added {
+				let mut exec = ItemExecution::new(item_id.clone(), state.revision, entries.clone());
+				exec.push_event(
+					"enqueue",
+					Some("conductor".to_owned()),
+					Some(entry_list.join(",")),
+					None,
+					None,
+					None,
+					None,
+				);
+				queue_rt.executions.insert(item_id.clone(), exec);
+			}
+			metrics::counter!(
+				"aidash_work_queue_items_total",
+				"queue" => queue_name.clone(),
+				"status" => "enqueued"
+			)
+			.increment(added.len() as u64);
+			emit_queue_gauges(&queue_rt.state);
+			(wave_id, added)
+		};
+		let batch = dispatch_queue_batch(access, f, state, run, &queue_name, key).await?;
+		f.store
+			.event(
+				&mut access.tx,
+				Some(task.thread_id),
+				"work_queue.enqueued",
+				json!({
+					"queue": queue_name,
+					"wave": wave_id,
+					"caller": "conductor",
+					"items": added.len(),
+					"dispatched": batch.len(),
+				}),
+			)
+			.await?;
+		dispatched_tasks.extend(batch);
+	}
+	Ok(dispatched_tasks)
+}
+
+pub(super) fn dispatch_queue_batch<'a>(
+	access: &'a mut Access,
+	f: &'a Federation,
+	state: &'a mut Saved,
+	creator_run: &'a Run,
+	queue_name: &'a str,
+	key: &'a str,
+) -> futures_util::future::BoxFuture<'a, Result<Vec<Uuid>>> {
+	Box::pin(dispatch_queue_batch_inner(
+		access,
+		f,
+		state,
+		creator_run,
+		queue_name,
+		key,
+	))
+}
+
+async fn dispatch_queue_batch_inner(
+	access: &mut Access,
+	f: &Federation,
+	state: &mut Saved,
+	creator_run: &Run,
+	queue_name: &str,
+	key: &str,
+) -> Result<Vec<Uuid>> {
+	dispatch_queue_batch_at(access, f, state, creator_run, queue_name, key, Utc::now()).await
+}
+
+async fn dispatch_queue_batch_at(
+	access: &mut Access,
+	f: &Federation,
+	state: &mut Saved,
+	creator_run: &Run,
+	queue_name: &str,
+	key: &str,
+	now: DateTime<Utc>,
+) -> Result<Vec<Uuid>> {
+	let subnode_id = state.subnode.ok_or(Error::Forbidden)?;
+	if let Some(stream) = &state.stream {
+		state.persist_in(&mut **access.tx, stream.subnode).await?;
+	}
+	// Ask the Budgets only when an item could start: the gate reads every
+	// covering Budget.
+	let wants_items = state
+		.runtime
+		.queues
+		.get(queue_name)
+		.is_some_and(|q| q.state.runnable_count() > 0 && !q.state.window_full());
+	if !wants_items {
+		return Ok(Vec::new());
+	}
+	// The same gate the item Runs pass: they draw on their creator's person,
+	// Node and Duty Budgets (ADR 0143). A Soft Limit never closes it.
+	let budget_refused = !matches!(
+		budgets::gate(&mut **access.tx, creator_run.id, now)
+			.await?
+			.0,
+		Gate::Open
+	);
+	let subnode = {
+		let mut management = Management {
+			access,
+			federation: f,
+			creator_authority: Allowance::default(),
+			candidate_authority: Some(Allowance::default()),
+			message_limit: 0,
+		};
+		management.lock(subnode_id).await?.ok_or(Error::Forbidden)?
+	};
+	let balancing = state
+		.document
+		.load_balancing
+		.iter()
+		.find(|lb| lb.queue == queue_name)
+		.ok_or(Error::Forbidden)?
+		.clone();
+	cancel_items_failing_evidence(
+		access,
+		f,
+		state,
+		queue_name,
+		&balancing,
+		budget_refused,
+		now,
+	)
+	.await?;
+	let items_to_spawn: Vec<SpawnItem> = {
+		let queue_rt = state
+			.runtime
+			.queues
+			.get(queue_name)
+			.ok_or(Error::Forbidden)?;
+		let mut proposed = queue_rt.state.clone();
+		let ids = proposed.next_dispatch_batch(DispatchAdmission {
+			budget_refused,
+			capacity_waiting: queue_rt.capacity_waiting,
+			now,
+		});
+		ids.into_iter()
+			.filter_map(|id| {
+				proposed.items.get(&id).map(|rec| {
+					let entries = if rec.entries.is_empty() {
+						[rec.entry.clone()].into_iter().collect()
+					} else {
+						rec.entries.clone()
+					};
+					SpawnItem {
+						entries,
+						criteria: balancing.effective_criteria(&rec.spec).to_owned(),
+						id,
+						spec: rec.spec.clone(),
+						output_dir: rec.output_dir.clone(),
+						attempts: rec.attempts,
+						capacity_returns: rec.capacity_returns,
+						source_task: rec.source_task_id,
+						existing_item_task: rec.child_task_id,
+					}
+				})
+			})
+			.collect()
+	};
+	if items_to_spawn.is_empty() {
+		return Ok(Vec::new());
+	}
+
+	let mut pinned_doc = state.document.clone();
+	// Sources can contain sibling inputs. Only the host needs the whole batch.
+	for queue in &mut pinned_doc.load_balancing {
+		queue.source = None;
+	}
+	let doc_json = serde_json::to_string(&pinned_doc)?;
+	let mut taken = BTreeMap::new();
+	// The Journal's `Taken` admits only fresh Item Tasks. A resumed correction
+	// is already Running there, so it does not stop the fresh items of the
+	// same batch from being admitted. A reused Task cannot be expressed yet.
+	let mut all_fresh = true;
+	let mut resumed_correction = false;
+	let mut spawned = Vec::with_capacity(items_to_spawn.len());
+	for SpawnItem {
+		entries,
+		id: item_id,
+		spec,
+		output_dir,
+		attempts,
+		capacity_returns,
+		source_task,
+		existing_item_task,
+		criteria,
+	} in items_to_spawn
+	{
+		if let Some(exec) = state
+			.runtime
+			.queues
+			.get_mut(queue_name)
+			.and_then(|q| q.executions.get_mut(&item_id))
+			&& exec.phase == ItemPhase::WaitingForRecovery
+		{
+			all_fresh = false;
+			exec.phase = ItemPhase::Running;
+			if let Some(task) = existing_item_task {
+				spawned.push(task);
+			}
+			continue;
+		}
+		if let Some(q) = state.runtime.queues.get_mut(queue_name)
+			&& let Some(exec) = q.executions.get_mut(&item_id)
+			&& exec.phase == ItemPhase::WaitingForCorrection
+		{
+			resumed_correction = true;
+			if let Some(rec) = q.state.items.get_mut(&item_id) {
+				// This is the same attempt, admitted again after yielding its slot.
+				rec.attempts = rec.attempts.saturating_sub(1);
+				// It holds its slot again. Left Pending, the next evaluation
+				// would start it a second time (#1542 review F4).
+				rec.status = QueueItemStatus::Running;
+			}
+			exec.phase = ItemPhase::Running;
+			deliver_pending_item_work(access, f, state, creator_run, queue_name, &item_id).await?;
+			if let Some(task) = existing_item_task {
+				spawned.push(task);
+			}
+			continue;
+		}
+		let primary_entry = entries.iter().next().cloned().unwrap_or_default();
+		let item_instruction = item_task_instruction(
+			queue_name,
+			&primary_entry,
+			&item_id,
+			&output_dir,
+			&spec,
+			&criteria,
+			&doc_json,
+		);
+		let item_task_id = if let Some(existing) = existing_item_task {
+			all_fresh = false;
+			existing
+		} else {
+			let mut management = Management {
+				access,
+				federation: f,
+				creator_authority: Allowance::default(),
+				candidate_authority: Some(Allowance::default()),
+				message_limit: 0,
+			};
+			let item_key = item_task_key(key, queue_name, &item_id, capacity_returns);
+			let title = format!("{queue_name}/{item_id}");
+			management
+				.create_item_task(
+					&subnode,
+					&creator_run.metadata(),
+					&item_key,
+					&title,
+					&item_instruction,
+					None,
+					(!criteria.trim().is_empty()).then(|| criteria.clone()),
+					source_task,
+				)
+				.await?
+		};
+		if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
+			queue_rt.state.bind_child_task(&item_id, item_task_id);
+			let exec = queue_rt
+				.executions
+				.entry(item_id.clone())
+				.or_insert_with(|| {
+					ItemExecution::new(item_id.clone(), state.revision, entries.clone())
+				});
+			exec.revision = state.revision;
+			exec.document = Some(pinned_doc.clone());
+			exec.evidence_requirements = balancing.effective_evidence(&spec);
+			// A later Ask must start its recipient with the instructions from
+			// the same revision as the item, even after a Playbook change.
+			exec.playbook_instructions = state
+				.state
+				.playbook_instructions
+				.iter()
+				.filter(|(id, _)| queue_rt.slot.members.contains(*id))
+				.map(|(id, written)| (id.clone(), written.clone()))
+				.collect();
+			exec.entries = entries.clone();
+			exec.phase = ItemPhase::Running;
+
+			let notices = if let Some(carried) = exec.initial_work.clone() {
+				let mut woke = exec.work.absorb(&pinned_doc, carried);
+				if woke.is_empty() && !exec.work.held_by(&primary_entry) {
+					exec.work
+						.start_item(&pinned_doc, &entries, &item_instruction)
+						.map_err(|e| Error::Refused(e.into()))?
+				} else {
+					for notice in &mut woke {
+						notice.messages.insert(
+							0,
+							format!(
+								"Work Queue: {queue_name}\nItem ID: {item_id}\nOutput Prefix: {output_dir}\nCriteria: {criteria}"
+							),
+						);
+					}
+					woke
+				}
+			} else {
+				exec.work
+					.start_item_with_rounds(
+						&pinned_doc,
+						&entries,
+						&item_instruction,
+						state.runtime.work.bound_rounds(&item_id),
+					)
+					.map_err(|e| Error::Refused(e.into()))?
+			};
+			for notice in notices {
+				exec.pending_notices.push(PendingItemNotice {
+					recipient: notice.recipient,
+					messages: notice.messages,
+				});
+			}
+			readings::stage(exec);
+			exec.push_event(
+				"start",
+				None,
+				Some(entries.iter().cloned().collect::<Vec<_>>().join(",")),
+				None,
+				None,
+				None,
+				Some(format!("attempt {attempts}")),
+			);
+			emit_queue_gauges(&queue_rt.state);
+		}
+
+		deliver_pending_item_work(access, f, state, creator_run, queue_name, &item_id).await?;
+		taken.insert(item_id, item_task_id);
+		spawned.push(item_task_id);
+	}
+	let first_taken = taken.values().next().copied();
+	// With a resumed correction in the batch, append only when the Journal's
+	// own admission picks exactly the fresh items; otherwise skip as before.
+	let journal_admits = !resumed_correction
+		|| state.state.queues.get(queue_name).is_some_and(|q| {
+			let mut journal = q.state.clone();
+			journal
+				.next_dispatch_batch(DispatchAdmission {
+					budget_refused,
+					capacity_waiting: q.capacity_waiting,
+					now,
+				})
+				.iter()
+				.eq(taken.keys())
+		});
+	if state.stream.is_some()
+		&& all_fresh
+		&& journal_admits
+		&& let Some(first_taken) = first_taken
+	{
+		// Key on the first fresh Task: a resumed correction's Task already
+		// keyed an earlier `Taken`.
+		let taken_key = format!(
+			"taken:{}:{first_taken}",
+			state.stream.as_ref().ok_or(Error::Forbidden)?.subnode,
+		);
+		let (taken_event, _) = state
+			.append(
+				&mut **access.tx,
+				JournalChange::Taken {
+					queue: queue_name.into(),
+					tasks: taken,
+					budget_refused,
+				},
+				taken_key,
+				None,
+				now,
+			)
+			.await?;
+		if let JournalChange::Refused(reason) = taken_event.change {
+			return Err(Error::Conflict(format!("Dispatch refused: {reason:?}")));
+		}
+		emit_queue_gauges(&sync_queue(state, queue_name)?.state);
+	} else if let Some(queue_rt) = state.runtime.queues.get(queue_name) {
+		emit_queue_gauges(&queue_rt.state);
+	}
+	if let Some(stream) = &state.stream {
+		state.persist_in(&mut **access.tx, stream.subnode).await?;
+	}
+	Ok(spawned)
+}
+
+/// Only a participant with work ready to hand off needs Host Return.
+/// An outstanding Ask remains live when the asker's current Run ends.
+fn status_without_host_return(exec: &ItemExecution, name: &str) -> Option<ItemParticipantStatus> {
+	if !exec.work.unfinished(name) {
+		Some(ItemParticipantStatus::Completed)
+	} else if !exec.work.waiting_for(name).is_empty() {
+		Some(ItemParticipantStatus::Waiting)
+	} else {
+		None
+	}
+}
+
+fn item_completion_key(task: Uuid, attempt: u32) -> String {
+	format!("wq-item-complete:{task}:{attempt}")
+}
+
+// Message idempotency keys are unique across Threads, while queue names
+// and item IDs are local to a Card. Keep the notice type prefix intact.
+fn item_notice_key(card: Uuid, queue: &str, item: &str, event: &str, index: usize) -> String {
+	format!(
+		"{}{event}:{card}:{queue}:{item}:{index}",
+		aidash_domain::run_input::TEAM_NOTICE_PREFIX
+	)
+}
+
+/// A capacity return leaves `attempts` where it was, so the key also carries
+/// the return count to ask for a fresh Item Task (#1503 D11).
+fn item_task_key(key: &str, queue_name: &str, item_id: &str, capacity_returns: u32) -> String {
+	let mut item_key = format!("{key}:wq:{queue_name}:{item_id}:item");
+	if capacity_returns > 0 {
+		use std::fmt::Write as _;
+		write!(item_key, ":c{capacity_returns}").expect("writing to a String");
+	}
+	item_key
+}
+
+/// One item picked for dispatch, with its initial entry set and criteria Goal.
+struct SpawnItem {
+	entries: BTreeSet<String>,
+	id: String,
+	spec: QueueItemSpec,
+	output_dir: String,
+	attempts: u32,
+	capacity_returns: u32,
+	source_task: Option<Uuid>,
+	existing_item_task: Option<Uuid>,
+	criteria: String,
+}
+
+/// A revision reaches items that have not started (ADR 0211), so it can add an
+/// evidence requirement an enqueued item cannot meet. Cancel only those items, with
+/// the reason, and let the rest of the batch start. `Taken` replays the admission
+/// order from the journal, so they leave the queue before the batch is chosen.
+async fn cancel_items_failing_evidence(
+	access: &mut Access,
+	f: &Federation,
+	state: &mut Saved,
+	queue_name: &str,
+	balancing: &aidash_domain::topology::LoadBalancing,
+	budget_refused: bool,
+	now: DateTime<Utc>,
+) -> Result<()> {
+	let mut attempted = BTreeSet::new();
+	loop {
+		let invalid: Vec<(String, BTreeSet<String>, String)> = {
+			let Some(queue_rt) = state.runtime.queues.get(queue_name) else {
+				return Ok(());
+			};
+			let mut proposed = queue_rt.state.clone();
+			let ids = proposed.next_dispatch_batch(DispatchAdmission {
+				budget_refused,
+				capacity_waiting: queue_rt.capacity_waiting,
+				now,
+			});
+			ids.into_iter()
+				.filter(|id| {
+					// A resumed attempt keeps the document it started under.
+					!queue_rt.executions.get(id).is_some_and(|exec| {
+						matches!(
+							exec.phase,
+							ItemPhase::WaitingForRecovery | ItemPhase::WaitingForCorrection
+						)
+					})
+				})
+				.filter_map(|id| {
+					let rec = proposed.items.get(&id)?;
+					let error = balancing
+						.validate_item_evidence(&state.document, &rec.spec)
+						.err()?;
+					let entries = if rec.entries.is_empty() {
+						[rec.entry.clone()].into_iter().collect()
+					} else {
+						rec.entries.clone()
+					};
+					Some((id, entries, error))
+				})
+				.collect()
+		};
+		if invalid.is_empty() {
+			return Ok(());
+		}
+		for (item_id, entries, error) in invalid {
+			if !attempted.insert(item_id.clone()) {
+				// Cancellation left the item runnable; refuse as before rather than loop.
+				return Err(Error::Invalid(error));
+			}
+			let reason = format!("The current Topology rejects this item's evidence: {error}");
+			let revision = state.revision;
+			if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
+				let exec = queue_rt
+					.executions
+					.entry(item_id.clone())
+					.or_insert_with(|| ItemExecution::new(item_id.clone(), revision, entries));
+				// A record left by an earlier attempt would make the cancel a no-op.
+				if exec.phase.is_terminal() {
+					exec.phase = ItemPhase::Pending;
+				}
+			}
+			// The journal stream is read from the root Thread, so its subnode is that ID.
+			let root_thread_id = state.stream.as_ref().map_or(Uuid::nil(), |s| s.subnode);
+			cancel_item_in_tx(
+				&f.store,
+				access.tx.native_mut(),
+				state,
+				root_thread_id,
+				queue_name,
+				&item_id,
+				&reason,
+			)
+			.await?;
+			if let Some(conductor) = state.runtime.conductor {
+				notify_run_caused(
+					&f.store,
+					access.tx.native_mut(),
+					conductor,
+					&format!("Work Queue {queue_name:?} item {item_id:?} was cancelled. {reason}"),
+					item_notice_key(root_thread_id, queue_name, &item_id, "wq-item-evidence", 0),
+					state.cause(),
+				)
+				.await?;
+			}
+		}
+	}
+}
+
+pub(crate) fn deliver_pending_item_work<'a>(
+	access: &'a mut Access,
+	f: &'a Federation,
+	state: &'a mut Saved,
+	creator_run: &'a Run,
+	queue_name: &'a str,
+	item_id: &'a str,
+) -> futures_util::future::BoxFuture<'a, Result<bool>> {
+	Box::pin(deliver_pending_item_work_inner(
+		access,
+		f,
+		state,
+		creator_run,
+		queue_name,
+		item_id,
+	))
+}
+
+async fn deliver_pending_item_work_inner(
+	access: &mut Access,
+	f: &Federation,
+	state: &mut Saved,
+	creator_run: &Run,
+	queue_name: &str,
+	item_id: &str,
+) -> Result<bool> {
+	let subnode_id = state.subnode.ok_or(Error::Forbidden)?;
+	let (pending, item_task_id, pinned_doc, spec_info, criteria) = {
+		let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) else {
+			return Ok(false);
+		};
+		let Some(rec) = queue_rt.state.items.get(item_id) else {
+			return Ok(false);
+		};
+		let Some(item_task_id) = rec.child_task_id else {
+			return Ok(false);
+		};
+		let spec_info = (rec.output_dir.clone(), rec.spec.clone(), rec.attempts);
+		let Some(exec) = queue_rt.executions.get_mut(item_id) else {
+			return Ok(false);
+		};
+		if exec.phase.is_terminal() || exec.pending_notices.is_empty() {
+			return Ok(false);
+		}
+		let pending = std::mem::take(&mut exec.pending_notices);
+		let doc = exec
+			.document
+			.clone()
+			.unwrap_or_else(|| state.document.clone());
+		let criteria = doc
+			.load_balancing
+			.iter()
+			.find(|lb| lb.queue == queue_name)
+			.map(|lb| lb.effective_criteria(&spec_info.1).to_owned())
+			.unwrap_or_default();
+		(pending, item_task_id, doc, spec_info, criteria)
+	};
+
+	let subnode = {
+		let mut management = Management {
+			access,
+			federation: f,
+			creator_authority: Allowance::default(),
+			candidate_authority: Some(Allowance::default()),
+			message_limit: 0,
+		};
+		management.lock(subnode_id).await?.ok_or(Error::Forbidden)?
+	};
+	let doc_json = serde_json::to_string(&pinned_doc)?;
+	let creator_meta = creator_run.metadata();
+	let mut delivered_any = false;
+
+	for notice in pending {
+		let Some(recipient) = notice.recipient.clone() else {
+			continue;
+		};
+		let joined = notice.messages.join("\n\n");
+		let exec = &state.runtime.queues[queue_name].executions[item_id];
+		let assigned = readings::pages(exec, &recipient);
+		let waiting = readings::waiting(exec, &recipient);
+		let maybe_existing = state.runtime.queues[queue_name].executions[item_id]
+			.participants
+			.get(&recipient)
+			.cloned();
+		let mut reuse_live_run: Option<Uuid> = None;
+		let mut predecessor_task: Option<Uuid> = None;
+		if let Some(existing) = &maybe_existing {
+			predecessor_task = Some(existing.task);
+			let task_row = goals::task(&mut **access.tx, existing.task, false).await?;
+			if !task_row.status.is_terminal()
+				&& let Some(run_id) = existing.run
+			{
+				let run_row = RunInput::queue_receiver(&mut **access.tx, run_id).await?;
+				if !run_row.metadata().phase.is_terminal()
+					&& run_row.control != aidash_domain::RunControl::Cancelled
+				{
+					reuse_live_run = Some(run_id);
+				}
+			}
+		}
+
+		if let Some(run_id) = reuse_live_run {
+			if waiting {
+				let exec = state
+					.runtime
+					.queues
+					.get_mut(queue_name)
+					.and_then(|q| q.executions.get_mut(item_id))
+					.ok_or(Error::Forbidden)?;
+				exec.deferred_notices.push(notice);
+				continue;
+			}
+			if !assigned.is_empty() {
+				readings::release(access, run_id).await?;
+			}
+			let msg_key = format!(
+				"{}wq:{}:{}:{}:{}",
+				aidash_domain::run_input::TEAM_NOTICE_PREFIX,
+				queue_name,
+				item_id,
+				recipient,
+				Uuid::new_v4().simple()
+			);
+			deliver_item_notice_in(
+				&f.store,
+				access.tx.native_mut(),
+				subnode.thread_id,
+				run_id,
+				&creator_meta.executor_subject(f.config.deployment.as_str()),
+				&joined,
+				&msg_key,
+				Some(creator_run.id),
+				state.cause(),
+			)
+			.await?;
+			if let Some(exec) = state
+				.runtime
+				.queues
+				.get_mut(queue_name)
+				.and_then(|q| q.executions.get_mut(item_id))
+				&& let Some(part) = exec.participants.get_mut(&recipient)
+			{
+				part.status = ItemParticipantStatus::Working;
+				part.wait_reason = None;
+			}
+			files::flush(
+				&f.store,
+				access.tx.native_mut(),
+				state,
+				queue_name,
+				item_id,
+				&recipient,
+				run_id,
+			)
+			.await?;
+			delivered_any = true;
+			continue;
+		}
+
+		let agent_ref = resolve_participant_ref(&pinned_doc, &recipient)?;
+		let kind = if pinned_doc
+			.participants
+			.iter()
+			.any(|p| p.id() == recipient && matches!(p, Participant::ExternalAgent { .. }))
+		{
+			ItemParticipantKind::ExternalAgent
+		} else {
+			ItemParticipantKind::Agent
+		};
+		let prev_attempts = maybe_existing.as_ref().map_or(0, |p| p.attempts);
+		let next_attempt = prev_attempts + 1;
+		let part_key = format!(
+			"wq:{queue_name}:{item_id}:{recipient}:a{next_attempt}:{}",
+			Uuid::new_v4().simple()
+		);
+		let part_title = format!("{queue_name}/{item_id}/{recipient}");
+		let mut request_text = participant_request(
+			item_task_instruction(
+				queue_name,
+				&recipient,
+				item_id,
+				&spec_info.0,
+				&spec_info.1,
+				&criteria,
+				&doc_json,
+			),
+			&joined,
+			predecessor_task.is_some(),
+		);
+		if let Some(written) = state.runtime.queues[queue_name].executions[item_id]
+			.playbook_instructions
+			.get(&recipient)
+		{
+			use std::fmt::Write as _;
+			let _ = write!(
+				request_text,
+				"\n\nPlaybook instruction for seat {recipient}\n\n{written}"
+			);
+		}
+		request_text.push_str(pass_instruction(&pinned_doc, &recipient));
+		if !assigned.is_empty() {
+			// Only original source selectors cross the first-reading barrier, even on retry.
+			request_text = readings::instruction(&assigned);
+			predecessor_task = None;
+		}
+		let mut management = Management {
+			access,
+			federation: f,
+			creator_authority: Allowance::default(),
+			candidate_authority: Some(Allowance::default()),
+			message_limit: 0,
+		};
+		// Delegation appends the child's subject. Do not make that child
+		// an authority on the next participant or the next item.
+		let original = (
+			management.access.subjects.clone(),
+			management.access.delegated_subject.clone(),
+			management.access.context.clone(),
+		);
+		let delegated = management
+			.task_for_in_item(
+				&subnode,
+				&agent_ref,
+				&creator_meta,
+				&part_key,
+				&part_title,
+				&request_text,
+				state.runtime.models.get(&recipient).cloned(),
+				item_task_id,
+				predecessor_task,
+			)
+			.await;
+		(
+			management.access.subjects,
+			management.access.delegated_subject,
+			management.access.context,
+		) = original;
+		let (child_task_id, _) = delegated?;
+		let child_run: Option<Uuid> = native::query_scalar(
+			&Query::select()
+				.column(Alias::new("id"))
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col("task_id").eq(Expr::value(child_task_id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut **access.tx)
+		.await?;
+		let role_prompt = creator_run.context.role_prompt.as_ref().map(|prompt| {
+			RolePrompt::new(
+				prompt.requester(),
+				teams::participant_position(&pinned_doc, &recipient),
+			)
+		});
+		if let Some(run_id) = child_run
+			&& (role_prompt.is_some() || !assigned.is_empty())
+		{
+			let mut run = RunInput::queue_receiver(&mut **access.tx, run_id).await?;
+			if assigned.is_empty() {
+				run.context.role_prompt = role_prompt.clone();
+			} else {
+				run.context.role_prompt = None;
+				run.context.independent_pages = assigned.clone();
+			}
+			native::query(
+				&Query::update()
+					.table(Alias::new("task_executions"))
+					.value(Alias::new("context"), serde_json::to_value(&run.context)?)
+					.and_where(Expr::col("id").eq(Expr::value(run_id)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.execute(&mut **access.tx)
+			.await?;
+		}
+
+		if let Some(exec) = state
+			.runtime
+			.queues
+			.get_mut(queue_name)
+			.and_then(|q| q.executions.get_mut(item_id))
+		{
+			if maybe_existing.is_some() {
+				exec.replace_participant(&recipient);
+			}
+			if !assigned.is_empty() && !notice.messages.is_empty() {
+				exec.deferred_notices.push(notice);
+			}
+			exec.participants.insert(
+				recipient.clone(),
+				ItemParticipant {
+					name: recipient.clone(),
+					kind,
+					task: child_task_id,
+					run: child_run,
+					status: ItemParticipantStatus::Working,
+					attempts: next_attempt,
+					wait_reason: None,
+					role_prompt,
+				},
+			);
+		}
+		if let Some(run_id) = child_run
+			&& assigned.is_empty()
+		{
+			files::flush(
+				&f.store,
+				access.tx.native_mut(),
+				state,
+				queue_name,
+				item_id,
+				&recipient,
+				run_id,
+			)
+			.await?;
+		}
+		delivered_any = true;
+	}
+
+	Ok(delivered_any)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn deliver_item_notice_in(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	thread_id: Uuid,
+	run_id: Uuid,
+	sender: &str,
+	content: &str,
+	key: &str,
+	publisher: Option<Uuid>,
+	cause: Option<(i64, &str, Uuid)>,
+) -> Result<()> {
+	let _receiver = RunInput::queue_receiver(&mut **tx, run_id).await?;
+	let limit = 1_048_576_usize.max(content.len().saturating_add(4096));
+	let (message, _) =
+		Message::append_caused(&mut **tx, thread_id, sender, content, key, publisher, cause)
+			.await?;
+	RunInput::team_message(
+		&mut **tx,
+		store.deployment.as_str(),
+		run_id,
+		&message,
+		key,
+		limit,
+	)
+	.await?;
+	crate::apps::identity::models::AuthorizationRunRead::record_sources(
+		&mut **tx,
+		run_id,
+		message.thread_id,
+		&[("message".into(), message.id)],
+	)
+	.await?;
+	Ok(())
+}
+
+/// Retry one failed Participant child Task inside an `ItemExecution` while retaining
+/// sibling completed work and prior Task Layer via `hand_over`.
+pub(crate) async fn retry_participant_in_item(
+	access: &mut Access,
+	f: &Federation,
+	state: &mut Saved,
+	creator_run: &Run,
+	queue_name: &str,
+	item_id: &str,
+	participant_name: &str,
+) -> Result<()> {
+	let (old_task, prev_attempts, reason) = {
+		let Some(exec) = state
+			.runtime
+			.queues
+			.get_mut(queue_name)
+			.and_then(|q| q.executions.get_mut(item_id))
+		else {
+			return Ok(());
+		};
+		let Some(part) = exec.participants.get(participant_name) else {
+			return Ok(());
+		};
+		let old_task = part.task;
+		let prev_attempts = part.attempts;
+		let reason = exec
+			.last_error
+			.clone()
+			.unwrap_or_else(|| "Transient infrastructure failure.".into());
+		exec.push_event(
+			"retry",
+			None,
+			Some(participant_name.to_owned()),
+			None,
+			None,
+			None,
+			Some(format!("attempt {}: {reason}", prev_attempts + 1)),
+		);
+		exec.pending_notices.push(PendingItemNotice {
+			recipient: Some(participant_name.to_owned()),
+			messages: vec![format!(
+				"Retry attempt {} for {participant_name} on Work Queue {:?} item {:?} after transient failure: {reason}. Continue cleanly from the preserved Task Layer.",
+				prev_attempts + 1,
+				queue_name,
+				item_id
+			)],
+		});
+		(old_task, prev_attempts, reason)
+	};
+	let _ = (old_task, prev_attempts, reason);
+	deliver_pending_item_work(access, f, state, creator_run, queue_name, item_id).await?;
+	Ok(())
+}
+
+/// Complete every non-terminal Participant child Task under `item_task_id` before Fold.
+pub(crate) async fn complete_item_participants_in_tx(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	exec: &mut ItemExecution,
+) -> Result<Vec<Uuid>> {
+	let mut abandon = Vec::new();
+	let names: Vec<String> = exec.participants.keys().cloned().collect();
+	for name in names {
+		let Some(part) = exec.participants.get_mut(&name) else {
+			continue;
+		};
+		let task = goals::task(&mut **tx, part.task, false).await?;
+		if task.status.is_terminal() {
+			if task.status == TaskStatus::Completed {
+				part.status = ItemParticipantStatus::Completed;
+				part.wait_reason = None;
+			}
+			continue;
+		}
+		if task.status != TaskStatus::Running || task.owner.is_none() {
+			abandon.push(part.task);
+			part.status = ItemParticipantStatus::Completed;
+			part.wait_reason = None;
+			continue;
+		}
+		let owner = task.owner.clone().unwrap_or_default();
+		let key = format!("wq-part-complete:{}:{}:{}", exec.item_id, name, part.task);
+		let text = exec
+			.participant_outputs
+			.get(&name)
+			.cloned()
+			.unwrap_or_else(|| format!("Participant {name} finished item {}.", exec.item_id));
+		let completion = Completion::new(part.task, &key, text, None);
+		let pub_run = part.run.unwrap_or(part.task);
+		store
+			.complete_in(
+				tx,
+				part.task,
+				&owner,
+				&key,
+				&completion,
+				crate::store::Publication::by(pub_run, false),
+				None,
+				&[],
+			)
+			.await?;
+		if let Some(run_id) = part.run {
+			let current = RunInput::queue_receiver(&mut **tx, run_id).await?;
+			if !current.metadata().phase.is_terminal()
+				&& current.control != aidash_domain::RunControl::Cancelled
+			{
+				store
+					.control_in(tx, run_id, aidash_domain::RunControlAction::Cancel)
+					.await?;
+			}
+		}
+		part.status = ItemParticipantStatus::Completed;
+		part.wait_reason = None;
+	}
+	Ok(abandon)
+}
+
+/// Terminate every active child Participant Task, Run, and external Node sub-task of an item.
+pub(crate) async fn terminate_item_participants_in_tx(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	exec: &mut ItemExecution,
+	terminal_status: TaskStatus,
+) -> Result<()> {
+	for part in exec.participants.values_mut() {
+		let task = goals::task(&mut **tx, part.task, false).await?;
+		if !task.status.is_terminal() {
+			let owner = task.owner.as_deref().unwrap_or("system");
+			store
+				.transition_item_task_in(tx, part.task, task.revision, owner, terminal_status)
+				.await?;
+		}
+		if let Some(run_id) = part.run {
+			let current = RunInput::queue_receiver(&mut **tx, run_id).await?;
+			// FailureDelivery still owns the Run lease while it records this
+			// terminal Task. Cancelling it here would invalidate its final write.
+			if task.status.is_terminal() && current.state.failure_delivery() {
+				part.status = if task.status == TaskStatus::Failed {
+					ItemParticipantStatus::Failed
+				} else {
+					ItemParticipantStatus::Cancelled
+				};
+				part.wait_reason = None;
+				continue;
+			}
+			if !current.metadata().phase.is_terminal()
+				&& current.control != aidash_domain::RunControl::Cancelled
+			{
+				store
+					.control_in(tx, run_id, aidash_domain::RunControlAction::Cancel)
+					.await?;
+			}
+		}
+		part.status = if terminal_status == TaskStatus::Failed {
+			ItemParticipantStatus::Failed
+		} else {
+			ItemParticipantStatus::Cancelled
+		};
+		part.wait_reason = None;
+	}
+	for req in &exec.open_requests {
+		if let Some(child_task_id) = req.child_task_id {
+			let task = goals::task(&mut **tx, child_task_id, false).await?;
+			if !task.status.is_terminal() {
+				let owner = task.owner.as_deref().unwrap_or("system");
+				store
+					.transition_item_task_in(
+						tx,
+						child_task_id,
+						task.revision,
+						owner,
+						terminal_status,
+					)
+					.await?;
+			}
+		}
+	}
+	Ok(())
+}
+
+fn reset_execution_for_capacity_return(exec: &mut ItemExecution) {
+	exec.phase = ItemPhase::Pending;
+	exec.last_error = Some("capacity".into());
+	exec.participants.clear();
+	exec.participant_outputs.clear();
+	exec.output_sources.clear();
+	exec.routed_replies.clear();
+	exec.correction_links.clear();
+	exec.readings.clear();
+	exec.participant_start.clear();
+	exec.deferred_notices.clear();
+	exec.open_requests.clear();
+	exec.pending_notices.clear();
+	exec.work = Default::default();
+	exec.held_outside = Default::default();
+	exec.links.clear();
+	exec.files.clear();
+	exec.delivered_files.clear();
+	exec.pending_cross_queue = None;
+	exec.last_exit_participant = None;
+	exec.judge_not_yet_attempts = 0;
+	exec.push_event(
+		"capacity_return",
+		None,
+		None,
+		None,
+		None,
+		None,
+		Some("capacity".into()),
+	);
+}
+
+fn cancel_execution_for_circuit_breaker(exec: &mut ItemExecution) {
+	if exec.phase.is_terminal() {
+		return;
+	}
+	exec.phase = ItemPhase::Cancelled;
+	exec.last_error = Some("Circuit breaker tripped.".into());
+	exec.open_requests.clear();
+	exec.pending_notices.clear();
+	exec.held_outside = Default::default();
+	exec.initial_work = None;
+	if !exec.history.iter().any(|e| e.operation == "cancel") {
+		exec.push_event(
+			"cancel",
+			None,
+			None,
+			None,
+			None,
+			None,
+			Some("Circuit breaker tripped.".into()),
+		);
+	}
+}
+
+fn closes_choice_loop(doc: &Topology, who: &str) -> bool {
+	doc.threads.iter().flat_map(|t| &t.back).any(|back| {
+		back.pair[0] == who && back.control() == aidash_domain::topology::LoopControl::BreakContinue
+	})
+}
+
+fn pass_instruction(doc: &Topology, who: &str) -> &'static str {
+	if closes_choice_loop(doc, who) {
+		"\n\nThis participant closes a loop. Call pass with loop set to continue or break before finishing."
+	} else {
+		"\n\nWhen calling pass, supply only content. Omit the loop argument for this participant."
+	}
+}
+
+fn missing_loop_choice_for_participant(
+	exec: &ItemExecution,
+	doc: &Topology,
+	who: &str,
+	max_rounds: u64,
+) -> Option<&'static str> {
+	if exec.phase.is_terminal() || !exec.work.held_by(who) {
+		return None;
+	}
+	let held = exec.work.held_requests(who);
+	if !held.is_empty() && held.iter().all(|req| req.asker.is_some()) {
+		return None;
+	}
+	if !closes_choice_loop(doc, who) {
+		return None;
+	}
+	let Err(reason) = exec.work.clone().pass(doc, who, "check", None, max_rounds) else {
+		return None;
+	};
+	reason.contains("loop").then_some(reason)
+}
+
+async fn maybe_finish_card_in_tx(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	root_thread_id: Uuid,
+	state: &mut Saved,
+) -> Result<()> {
+	if state.runtime.stopped.is_none()
+		&& !root_thread_id.is_nil()
+		&& teams::is_settled(state)
+		&& let Some(conductor) = state.runtime.conductor
+		&& let Some(name) = plan::subnode_name(&mut **tx, conductor, root_thread_id).await?
+	{
+		teams::complete_returned_members(store, tx, state, None).await?;
+		if state.runtime.members.is_empty() && state.runtime.draining_members.is_empty() {
+			notify_run_caused(
+				store,
+				tx,
+				conductor,
+				&format!("Task {name} finished."),
+				format!(
+					"{}plan-task:{name}:finished",
+					aidash_domain::run_input::TEAM_NOTICE_PREFIX
+				),
+				state.cause(),
+			)
+			.await?;
+		}
+	}
+	Ok(())
+}
+
+async fn settle_circuit_cancelled_items_in_tx(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	state: &mut Saved,
+	root_thread_id: Uuid,
+	queue_name: &str,
+	cancelled_items: &[String],
+	mut seen_waves: BTreeSet<String>,
+) -> Result<()> {
+	if cancelled_items.is_empty() {
+		return Ok(());
+	}
+	let mut max_rounds_cached: Option<u32> = None;
+	for cancelled_id in cancelled_items {
+		let Some((item, waiter, wave_done, manifest)) = state
+			.runtime
+			.queues
+			.get_mut(queue_name)
+			.and_then(|queue_rt| {
+				if let Some(exec) = queue_rt.executions.get_mut(cancelled_id) {
+					cancel_execution_for_circuit_breaker(exec);
+				}
+				let item = queue_rt.state.items.get(cancelled_id)?.clone();
+				let waiter = queue_rt
+					.wave_waiters
+					.get(&item.wave)
+					.cloned()
+					.unwrap_or_else(|| queue_rt.waiter.clone());
+				let wave_done = queue_rt.state.wave_complete(&item.wave);
+				let manifest = queue_rt.state.manifest(&item.wave);
+				Some((item, waiter, wave_done, manifest))
+			})
+		else {
+			continue;
+		};
+
+		if state.runtime.work.holds_item(&item.entry, cancelled_id) {
+			let max_rounds = match max_rounds_cached {
+				Some(r) => r,
+				None => {
+					let tenant: String = if let Some(stream) = state.stream.as_ref() {
+						stream.tenant.clone()
+					} else {
+						native::query_scalar(
+							&Query::select()
+								.column(Alias::new("tenant"))
+								.from(Alias::new("threads"))
+								.and_where(Expr::col("id").eq(Expr::value(root_thread_id)))
+								.to_string(PostgresQueryBuilder),
+						)
+						.scalar_optional(&mut **tx)
+						.await?
+						.ok_or(Error::Forbidden)?
+					};
+					let r = crate::apps::identity::repositories::execution_settings::topology_max_rounds(
+						&mut **tx, &tenant,
+					)
+					.await?;
+					max_rounds_cached = Some(r);
+					r
+				}
+			};
+			let content = manifest_content(&manifest)?;
+			let pass = state
+				.runtime
+				.work
+				.settle_queue(&state.document, &item, &content, u64::from(max_rounds))
+				.map_err(|e| Error::Refused(e.into()))?;
+			state.runtime.work.drop_bound_item(cancelled_id);
+			if state.stream.is_some()
+				&& state.state.work.holds_item(&item.entry, cancelled_id)
+				&& state
+					.state
+					.queues
+					.get(queue_name)
+					.and_then(|q| q.state.items.get(cancelled_id))
+					.is_some_and(|row| row.status.is_terminal())
+			{
+				let _ = state
+					.change(
+						&mut **tx,
+						JournalChange::QueueDelivered {
+							queue: queue_name.to_owned(),
+							item: cancelled_id.clone(),
+							content: content.clone(),
+							max_rounds: u64::from(max_rounds),
+						},
+						format!("queue-delivered:{queue_name}:{cancelled_id}"),
+					)
+					.await?;
+			}
+			outbox::deliver_or_defer_pass_notices(
+				store,
+				tx,
+				state,
+				root_thread_id,
+				queue_name,
+				cancelled_id,
+				pass.notices,
+			)
+			.await?;
+			if wave_done && seen_waves.insert(item.wave.clone()) && !root_thread_id.is_nil() {
+				store
+					.event(
+						tx,
+						Some(root_thread_id),
+						"work_queue.wave_completed",
+						json!(manifest),
+					)
+					.await?;
+			}
+		} else {
+			state.runtime.work.drop_bound_item(cancelled_id);
+			if wave_done && seen_waves.insert(item.wave.clone()) {
+				deliver_manifest_in(store, tx, state, waiter.as_deref(), &manifest).await?;
+				if !root_thread_id.is_nil() {
+					store
+						.event(
+							tx,
+							Some(root_thread_id),
+							"work_queue.wave_completed",
+							json!(manifest),
+						)
+						.await?;
+				}
+			}
+		}
+
+		missing_result(
+			store,
+			tx,
+			state,
+			root_thread_id,
+			queue_name,
+			cancelled_id,
+			"Circuit breaker tripped.",
+		)
+		.await?;
+	}
+	Ok(())
+}
+
+/// Return a failed or cancelled item's bound parent work to its asker and
+/// joins before dropping it. Dropping it alone would leave an outside
+/// Participant that asked for this work waiting forever (#1542 review F2).
+/// Returns whether the bound work was settled this way.
+async fn settle_ended_bound_item_in_tx(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	state: &mut Saved,
+	root_thread_id: Uuid,
+	queue_name: &str,
+	item_id: &str,
+	event: &str,
+) -> Result<bool> {
+	let ended = state.runtime.queues.get(queue_name).and_then(|queue_rt| {
+		let item = queue_rt.state.items.get(item_id)?.clone();
+		let manifest = queue_rt.state.manifest(&item.wave);
+		Some((item, manifest))
+	});
+	let Some((item, manifest)) = ended.filter(|(item, _)| {
+		item.status.is_terminal()
+			&& item.status != QueueItemStatus::Completed
+			&& state.runtime.work.holds_item(&item.entry, item_id)
+	}) else {
+		state.runtime.work.drop_bound_item(item_id);
+		return Ok(false);
+	};
+	let tenant: String = if let Some(stream) = state.stream.as_ref() {
+		stream.tenant.clone()
+	} else if root_thread_id.is_nil() {
+		state.runtime.work.drop_bound_item(item_id);
+		return Ok(false);
+	} else {
+		native::query_scalar(
+			&Query::select()
+				.column(Alias::new("tenant"))
+				.from(Alias::new("threads"))
+				.and_where(Expr::col("id").eq(Expr::value(root_thread_id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut **tx)
+		.await?
+		.ok_or(Error::Forbidden)?
+	};
+	let max_rounds = crate::apps::identity::repositories::execution_settings::topology_max_rounds(
+		&mut **tx, &tenant,
+	)
+	.await?;
+	let content = manifest_content(&manifest)?;
+	let mut settled = state.runtime.work.clone();
+	let pass = settled
+		.settle_queue(&state.document, &item, &content, u64::from(max_rounds))
+		.map_err(|e| Error::Refused(e.into()))?;
+	// The Journal refuses delivery into a stopped queue or to a stopped
+	// Participant, and a notice needs a live seat. A stop must still
+	// succeed, so drop the work as before in those cases.
+	let undeliverable = |id: &String| {
+		!(state.runtime.members.contains_key(id)
+			|| state.runtime.draining_members.contains_key(id)
+			|| state
+				.document
+				.participants
+				.iter()
+				.any(|p| p.id() == id.as_str() && matches!(p, Participant::Node { .. })))
+	};
+	if state.runtime.stopped.is_some()
+		|| pass
+			.notices
+			.iter()
+			.filter_map(|notice| notice.recipient.as_ref())
+			.any(undeliverable)
+		|| (state.stream.is_some()
+			&& (state
+				.state
+				.queues
+				.get(queue_name)
+				.is_some_and(|q| q.state.stopped)
+				|| pass
+					.notices
+					.iter()
+					.filter_map(|notice| notice.recipient.as_ref())
+					.any(|id| state.state.inactive_participants.contains(id))))
+	{
+		state.runtime.work.drop_bound_item(item_id);
+		return Ok(false);
+	}
+	state.runtime.work = settled;
+	state.runtime.work.drop_bound_item(item_id);
+	if state.stream.is_some()
+		&& state.state.work.holds_item(&item.entry, item_id)
+		&& state
+			.state
+			.queues
+			.get(queue_name)
+			.and_then(|q| q.state.items.get(item_id))
+			.is_some_and(|row| row.status.is_terminal())
+	{
+		let _ = state
+			.change(
+				&mut **tx,
+				JournalChange::QueueDelivered {
+					queue: queue_name.to_owned(),
+					item: item_id.to_owned(),
+					content: content.clone(),
+					max_rounds: u64::from(max_rounds),
+				},
+				format!("queue-delivered:{queue_name}:{item_id}"),
+			)
+			.await?;
+	}
+	let q_members = queued_member_ids(&state.runtime);
+	for (index, notice) in pass.notices.into_iter().enumerate() {
+		if notice
+			.recipient
+			.as_deref()
+			.is_some_and(|r| q_members.contains(r))
+		{
+			continue;
+		}
+		if notice.recipient.is_some() || state.runtime.conductor.is_some() {
+			teams::deliver_queue_notice(
+				store,
+				tx,
+				state,
+				notice,
+				item_notice_key(root_thread_id, queue_name, item_id, event, index),
+			)
+			.await?;
+		}
+	}
+	Ok(true)
+}
+
+/// A missing result is a notice, never a successful piece of work.
+async fn missing_result(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	state: &mut Saved,
+	root_thread_id: Uuid,
+	queue: &str,
+	item: &str,
+	reason: &str,
+) -> Result<()> {
+	let Some(exec) = state
+		.runtime
+		.queues
+		.get(queue)
+		.and_then(|q| q.executions.get(item))
+	else {
+		return Ok(());
+	};
+	let doc = exec.document.as_ref().unwrap_or(&state.document);
+	let members = queue_members_in_doc(doc, queue).unwrap_or_default();
+	let recipients = doc
+		.threads
+		.iter()
+		.flat_map(|thread| &thread.pass)
+		.filter(|[from, to]| members.contains(from) && !members.contains(to))
+		.filter_map(|[_, to]| {
+			state
+				.runtime
+				.members
+				.get(to)
+				.or_else(|| state.runtime.draining_members.get(to))
+				.and_then(|m| m.run)
+		})
+		.collect::<BTreeSet<_>>();
+	let msg = format!("Work Queue {queue:?} item {item:?} produced no result: {reason}");
+	for receiver in recipients {
+		notify_run_caused(
+			store,
+			tx,
+			receiver,
+			&msg,
+			format!(
+				"{}missing:{queue}:{item}:{receiver}",
+				aidash_domain::run_input::TEAM_NOTICE_PREFIX
+			),
+			state.cause(),
+		)
+		.await?;
+	}
+	if let Some(link) = exec.source_link.clone().filter(|l| l.is_back)
+		&& let (Some(origin), Some(parent)) = (link.from_queue, link.from_item_id)
+		&& state
+			.runtime
+			.queues
+			.get(&origin)
+			.and_then(|q| q.state.items.get(&parent))
+			.is_some_and(|rec| rec.awaiting_correction && !rec.status.is_terminal())
+	{
+		Box::pin(fail_item_in_tx(
+			store,
+			tx,
+			state,
+			root_thread_id,
+			&origin,
+			&parent,
+			&msg,
+			false,
+		))
+		.await?;
+	}
+	teams::complete_draining_members(store, tx, state).await
+}
+
+/// Fail an item cleanly: terminate child Tasks, fail `Item Task`, drop bound pieces,
+/// record failure / missing-result notices, update queue state + circuit breaker, and wake waiters.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn fail_item_in_tx(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	state: &mut Saved,
+	root_thread_id: Uuid,
+	queue_name: &str,
+	item_id: &str,
+	reason: &str,
+	already_settled_in_state: bool,
+) -> Result<()> {
+	// Bound parent work is settled back to its asker below, after the queue
+	// row is terminal. Paths that stop early still drop it.
+	let (item_task_id, wave_id, waiter_name, is_already_terminal) = {
+		let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) else {
+			state.runtime.work.drop_bound_item(item_id);
+			return Ok(());
+		};
+		let Some(exec) = queue_rt.executions.get_mut(item_id) else {
+			state.runtime.work.drop_bound_item(item_id);
+			return Ok(());
+		};
+		let already = exec.phase == ItemPhase::Completed
+			|| exec.phase == ItemPhase::Cancelled
+			|| (exec.phase == ItemPhase::Failed
+				&& exec.history.iter().any(|e| e.operation == "fail"));
+		if !already {
+			terminate_item_participants_in_tx(store, tx, exec, TaskStatus::Cancelled).await?;
+			exec.phase = ItemPhase::Failed;
+			exec.last_error = Some(reason.to_owned());
+			exec.open_requests.clear();
+			exec.pending_notices.clear();
+			exec.held_outside = Default::default();
+			exec.initial_work = None;
+			exec.push_event(
+				"fail",
+				None,
+				None,
+				None,
+				None,
+				None,
+				Some(reason.to_owned()),
+			);
+		}
+		let rec = queue_rt.state.items.get(item_id);
+		let waiter = rec.and_then(|r| {
+			queue_rt
+				.wave_waiters
+				.get(&r.wave)
+				.cloned()
+				.unwrap_or_else(|| queue_rt.waiter.clone())
+		});
+		(
+			rec.and_then(|r| r.child_task_id),
+			rec.map(|r| r.wave.clone()).unwrap_or_default(),
+			waiter,
+			already,
+		)
+	};
+	if is_already_terminal {
+		state.runtime.work.drop_bound_item(item_id);
+		return Ok(());
+	}
+
+	if let Some(task_id) = item_task_id {
+		let task = goals::task(&mut **tx, task_id, false).await?;
+		if !task.status.is_terminal() {
+			let owner = task.owner.as_deref().unwrap_or("system");
+			store
+				.transition_item_task_in(tx, task_id, task.revision, owner, TaskStatus::Failed)
+				.await?;
+		}
+	}
+
+	let decision = if already_settled_in_state {
+		None
+	} else if state.stream.is_some()
+		&& let Some(item_task) = state
+			.state
+			.queues
+			.get(queue_name)
+			.and_then(|q| q.state.items.get(item_id))
+			.filter(|i| i.status == QueueItemStatus::Running)
+			.and_then(|i| i.child_task_id)
+	{
+		let prior_hold = state.state.queues[queue_name].state.sign_in_hold.clone();
+		let settled = JournalOutcome::Failed(reason.to_owned());
+		state
+			.change(
+				&mut **tx,
+				JournalChange::Settled {
+					queue: queue_name.to_owned(),
+					item: item_id.to_owned(),
+					task: item_task,
+					outcome: settled.clone(),
+				},
+				format!("settled:fail:{queue_name}:{item_id}:{item_task}"),
+			)
+			.await?;
+		state.runtime.last_change_at = state.state.last_change_at;
+		sync_queue(state, queue_name)?;
+		let queue_rt = &state.runtime.queues[queue_name];
+		let cancelled_items = newly_circuit_cancelled(queue_rt, item_id, &state.runtime.work);
+		Some(settlement_effects(
+			&queue_rt.state,
+			item_id,
+			&settled,
+			prior_hold.as_ref(),
+			cancelled_items,
+		))
+	} else {
+		state.runtime.queues.get_mut(queue_name).map(|queue_rt| {
+			queue_rt.on_item_settled(
+				item_id,
+				ItemOutcome::LogicalFailure {
+					error: reason.to_owned(),
+				},
+				Utc::now(),
+			)
+		})
+	};
+	let bound_settled = settle_ended_bound_item_in_tx(
+		store,
+		tx,
+		state,
+		root_thread_id,
+		queue_name,
+		item_id,
+		"queue-fail",
+	)
+	.await?;
+
+	if let Some(conductor) = state.runtime.conductor {
+		let key = item_notice_key(root_thread_id, queue_name, item_id, "wq-item-fail", 0);
+		let msg = format!(
+			"Work Queue {:?} item {:?} failed (no result produced): {}",
+			queue_name, item_id, reason
+		);
+		notify_run_caused(store, tx, conductor, &msg, key, state.cause()).await?;
+	}
+	if let Some(waiter) = waiter_name
+		&& let Some(run_id) = state.runtime.members.get(&waiter).and_then(|m| m.run)
+	{
+		let key = format!("wq-missing-result:{root_thread_id}:{queue_name}:{item_id}");
+		let msg = format!(
+			"Work Queue {:?} item {:?} (wave {}) failed without a result: {}",
+			queue_name, item_id, wave_id, reason
+		);
+		notify_run_caused(store, tx, run_id, &msg, key, state.cause()).await?;
+	}
+
+	let mut seen_waves = BTreeSet::new();
+	if let Some(decision) = &decision {
+		if let Some(manifest) = &decision.wave_completed {
+			let waiter = state.runtime.queues.get(queue_name).and_then(|q| {
+				q.wave_waiters
+					.get(&manifest.wave)
+					.cloned()
+					.unwrap_or_else(|| q.waiter.clone())
+			});
+			// Settled bound work already carried the manifest to its asker.
+			if !bound_settled {
+				deliver_manifest_in(store, tx, state, waiter.as_deref(), manifest).await?;
+			}
+			if !root_thread_id.is_nil() {
+				store
+					.event(
+						tx,
+						Some(root_thread_id),
+						"work_queue.wave_completed",
+						json!(manifest),
+					)
+					.await?;
+			}
+			seen_waves.insert(manifest.wave.clone());
+		}
+		settle_circuit_cancelled_items_in_tx(
+			store,
+			tx,
+			state,
+			root_thread_id,
+			queue_name,
+			&decision.cancelled_items,
+			seen_waves,
+		)
+		.await?;
+	}
+
+	missing_result(
+		store,
+		tx,
+		state,
+		root_thread_id,
+		queue_name,
+		item_id,
+		reason,
+	)
+	.await
+}
+
+/// Cancel an item cleanly, terminate child Tasks/Runs, drop bound pieces, and discard late replies.
+pub(crate) async fn cancel_item_in_tx(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	state: &mut Saved,
+	root_thread_id: Uuid,
+	queue_name: &str,
+	item_id: &str,
+	reason: &str,
+) -> Result<()> {
+	// Bound parent work is settled back to its asker below, after the queue
+	// row is terminal. Paths that stop early still drop it.
+	let (item_task_id, wave_id, prev_status_terminal) = {
+		let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) else {
+			state.runtime.work.drop_bound_item(item_id);
+			return Ok(());
+		};
+		let Some(exec) = queue_rt.executions.get_mut(item_id) else {
+			state.runtime.work.drop_bound_item(item_id);
+			return Ok(());
+		};
+		let was_terminal = exec.phase.is_terminal() && exec.phase != ItemPhase::Cancelled;
+		if !was_terminal {
+			terminate_item_participants_in_tx(store, tx, exec, TaskStatus::Cancelled).await?;
+			exec.phase = ItemPhase::Cancelled;
+			exec.last_error = Some(reason.to_owned());
+			exec.open_requests.clear();
+			exec.pending_notices.clear();
+			exec.held_outside = Default::default();
+			exec.initial_work = None;
+			if !exec.history.iter().any(|e| e.operation == "cancel") {
+				exec.push_event(
+					"cancel",
+					None,
+					None,
+					None,
+					None,
+					None,
+					Some(reason.to_owned()),
+				);
+			}
+		}
+		let rec = queue_rt.state.items.get(item_id);
+		(
+			rec.and_then(|r| r.child_task_id),
+			rec.map(|r| r.wave.clone()).unwrap_or_default(),
+			was_terminal,
+		)
+	};
+	if prev_status_terminal {
+		state.runtime.work.drop_bound_item(item_id);
+		return Ok(());
+	}
+	if let Some(task_id) = item_task_id {
+		let task = goals::task(&mut **tx, task_id, false).await?;
+		if !task.status.is_terminal() {
+			let owner = task.owner.as_deref().unwrap_or("system");
+			store
+				.transition_item_task_in(tx, task_id, task.revision, owner, TaskStatus::Cancelled)
+				.await?;
+		}
+	}
+	if state.stream.is_some()
+		&& let Some(rec) = state
+			.state
+			.queues
+			.get(queue_name)
+			.and_then(|q| q.state.items.get(item_id))
+			.filter(|i| !i.status.is_terminal())
+			.map(|i| (i.attempts, i.capacity_returns))
+	{
+		state
+			.change(
+				&mut **tx,
+				JournalChange::Stopped {
+					scope: aidash_domain::topology::journal::Stop::Item {
+						queue: queue_name.to_owned(),
+						item: item_id.to_owned(),
+					},
+					reason: reason.into(),
+				},
+				format!("stop-item:{queue_name}:{item_id}:a{}:c{}", rec.0, rec.1),
+			)
+			.await?;
+		emit_queue_gauges(&sync_queue(state, queue_name)?.state);
+	} else if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
+		if let Some(rec) = queue_rt.state.items.get_mut(item_id)
+			&& !rec.status.is_terminal()
+		{
+			rec.status = QueueItemStatus::Cancelled;
+			rec.error = Some(reason.to_owned());
+		}
+		emit_queue_gauges(&queue_rt.state);
+	}
+	let bound_settled = settle_ended_bound_item_in_tx(
+		store,
+		tx,
+		state,
+		root_thread_id,
+		queue_name,
+		item_id,
+		"queue-stop",
+	)
+	.await?;
+	// Settled bound work already carried the manifest to its asker.
+	if !bound_settled
+		&& let Some(queue) = state.runtime.queues.get(queue_name)
+		&& queue.state.wave_complete(&wave_id)
+	{
+		let waiter = queue
+			.wave_waiters
+			.get(&wave_id)
+			.cloned()
+			.unwrap_or_else(|| queue.waiter.clone());
+		let manifest = queue.state.manifest(&wave_id);
+		deliver_manifest_in(store, tx, state, waiter.as_deref(), &manifest).await?;
+	}
+	missing_result(
+		store,
+		tx,
+		state,
+		root_thread_id,
+		queue_name,
+		item_id,
+		reason,
+	)
+	.await
+}
+
+/// Propagate Task cancellation (Item Task or any Participant child Task) across the item tree.
+pub(crate) fn on_task_cancelled_in_tx<'a>(
+	store: &'a Store,
+	tx: &'a mut crate::database::native::Transaction,
+	thread_id: Uuid,
+	task_id: Uuid,
+	reason: &'a str,
+) -> futures_util::future::BoxFuture<'a, Result<bool>> {
+	// Cancellation can re-enter the store through child termination and Fold.
+	Box::pin(cancel_task_tree_in_tx(
+		store, tx, thread_id, task_id, reason,
+	))
+}
+
+async fn cancel_task_tree_in_tx(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	thread_id: Uuid,
+	task_id: Uuid,
+	reason: &str,
+) -> Result<bool> {
+	let card_thread: Option<Uuid> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("card_thread_id"))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").eq(Expr::value(thread_id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **tx)
+	.await?
+	.flatten();
+	let Some(root_thread_id) = card_thread else {
+		return Ok(false);
+	};
+	let open: bool = native::query_scalar(
+		&Query::select()
+			.expr(Expr::exists(
+				Query::select()
+					.expr(Expr::value(1))
+					.from(Alias::new("threads"))
+					.and_where(Expr::col("id").eq(Expr::value(root_thread_id)))
+					.and_where(Expr::col("deleted_at").is_null())
+					.to_owned(),
+			))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut **tx)
+	.await?;
+	if !open {
+		return Ok(false);
+	}
+	let Some(mut state) = super::journal::read(&mut **tx, root_thread_id).await? else {
+		return Ok(false);
+	};
+	let target = item_task_location(&state.runtime, task_id)
+		.or_else(|| participant_location(&state.runtime, task_id).map(|(q, i, _)| (q, i)));
+	let Some((queue_name, item_id)) = target else {
+		return Ok(false);
+	};
+	cancel_item_in_tx(
+		store,
+		tx,
+		&mut state,
+		root_thread_id,
+		&queue_name,
+		&item_id,
+		reason,
+	)
+	.await?;
+	maybe_finish_card_in_tx(store, tx, root_thread_id, &mut state).await?;
+	persist_state_in_tx(&mut **tx, root_thread_id, &mut state).await?;
+	Ok(true)
+}
+
+pub(crate) async fn persist_state_in_tx(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	root_thread_id: Uuid,
+	state: &mut Saved,
+) -> Result<()> {
+	state.persist_in(tx, root_thread_id).await
+}
+
+/// Handle a Participant tool call (`ask`, `pass`, `work_return`, `write_note`, `topology_request`)
+/// scoped inside one Work Queue Item's internal Topology.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn participate_in_item<'a>(
+	access: &'a mut Access,
+	f: &'a Federation,
+	state: &'a mut Saved,
+	run: &'a Run,
+	root: Uuid,
+	task: &'a Task,
+	key: &'a str,
+	who: &'a str,
+	op: &'a str,
+	input: &'a Value,
+	file_exchange: Option<Uuid>,
+) -> futures_util::future::BoxFuture<'a, Result<Value>> {
+	Box::pin(participate_in_item_inner(
+		access,
+		f,
+		state,
+		run,
+		root,
+		task,
+		key,
+		who,
+		op,
+		input,
+		file_exchange,
+	))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn participate_in_item_inner(
+	access: &mut Access,
+	f: &Federation,
+	state: &mut Saved,
+	run: &Run,
+	root: Uuid,
+	task: &Task,
+	key: &str,
+	who: &str,
+	op: &str,
+	input: &Value,
+	file_exchange: Option<Uuid>,
+) -> Result<Value> {
+	if op == "queue_enqueue" {
+		return Err(Error::Refused(
+			"Participants inside a Work Queue Item cannot call queue_enqueue.".into(),
+		));
+	}
+	let Some((queue_name, item_id, _)) = participant_location(&state.runtime, run.task_id) else {
+		return Err(Error::Forbidden);
+	};
+	let exec = state
+		.runtime
+		.queues
+		.get_mut(&queue_name)
+		.and_then(|q| q.executions.get_mut(&item_id))
+		.ok_or(Error::Forbidden)?;
+	if exec
+		.participants
+		.get(who)
+		.is_none_or(|seat| seat.run != Some(run.id))
+	{
+		return Err(Error::Forbidden);
+	}
+	if readings::waiting(exec, who)
+		|| input
+			.get("independent_reading")
+			.is_some_and(|v| !v.is_null())
+	{
+		return readings::submit(exec, run, who, op, input);
+	}
+	let text = input
+		.get(if op == "topology_request" {
+			"reason"
+		} else {
+			"content"
+		})
+		.and_then(Value::as_str)
+		.filter(|s| !s.trim().is_empty())
+		.ok_or_else(|| Error::Invalid("A non-empty message is required.".into()))?;
+
+	let continue_work = op == "work_return" && input["continue_work"] == true;
+	if continue_work
+		&& (input["result"]
+			.as_str()
+			.is_none_or(|name| name.trim().is_empty())
+			|| input
+				.get("question")
+				.is_some_and(|question| !question.is_null()))
+	{
+		return Err(Error::Invalid(
+			"Name the result to confirm while work continues.".into(),
+		));
+	}
+	if op == "work_return"
+		&& let Some(question) = input.get("question").filter(|value| !value.is_null())
+	{
+		let mut output = super::nodes::reply(access, run, question, text, None).await?;
+		output["team_wait"] = json!(true);
+		if let Some(exec) = state
+			.runtime
+			.queues
+			.get_mut(&queue_name)
+			.and_then(|q| q.executions.get_mut(&item_id))
+			&& let Some(part) = exec.participants.get_mut(who)
+		{
+			part.wait_reason = None;
+		}
+		return Ok(output);
+	}
+
+	let pinned_doc = pinned_document_for_task(state, run.task_id).clone();
+	let all_queue_members = queued_member_ids(&state.runtime);
+	let item_members = queue_members_in_doc(&pinned_doc, &queue_name).unwrap_or_default();
+
+	if op == "topology_request" {
+		if let Some(conductor) = state.runtime.conductor {
+			let msg = format!(
+				"Topology Request from {who} in Work Queue {:?} item {:?}: {text}",
+				queue_name, item_id
+			);
+			notify_run_caused(
+				&f.store,
+				access.tx.native_mut(),
+				conductor,
+				&msg,
+				format!(
+					"{}wq-topo-req:{key}",
+					aidash_domain::run_input::TEAM_NOTICE_PREFIX
+				),
+				state.cause(),
+			)
+			.await?;
+		}
+		return Ok(json!({
+			"status": "requested",
+			"team_wait": true,
+			"wait_seconds": 3600,
+		}));
+	}
+
+	// A link belongs to one execution, even when two items name the same Thread.
+	let execution = state
+		.runtime
+		.queues
+		.get_mut(&queue_name)
+		.and_then(|q| q.executions.get_mut(&item_id))
+		.ok_or(Error::Forbidden)?;
+	for thread in &pinned_doc.threads {
+		if thread.writers.iter().any(|id| id == who)
+			&& !execution.links.contains_key(&thread.id)
+			&& (op == "pass" || input["thread"].as_str() == Some(&thread.id))
+		{
+			let title = format!("{queue_name}/{item_id}/{}", thread.id);
+			let id = teams::link(access, f, run, root, &title).await?;
+			execution.links.insert(thread.id.clone(), id);
+		}
+	}
+	let item_links = execution.links.clone();
+	let max_rounds = crate::apps::identity::repositories::execution_settings::topology_max_rounds(
+		&mut **access.tx,
+		&access.identity.tenant,
+	)
+	.await?;
+	let sender_subject = run
+		.metadata()
+		.executor_subject(f.config.deployment.as_str());
+
+	match op {
+		"ask" => {
+			let written = input["thread"].as_str().unwrap_or("");
+			let to = input
+				.get("to")
+				.and_then(Value::as_str)
+				.filter(|s| !s.trim().is_empty())
+				.ok_or_else(|| Error::Invalid("A target recipient is required.".into()))?;
+			let target_in_same_item = item_members.contains(to);
+			if !target_in_same_item && all_queue_members.contains(to) {
+				return Err(Error::Refused(
+					"Cannot ask across Work Queue boundaries; use pass instead.".into(),
+				));
+			}
+			let req_id = format!("req-{}", Uuid::new_v4().simple());
+			if let Err(cycle) = deadlock::check_proposed_ask(
+				state,
+				&queue_name,
+				&item_id,
+				who,
+				to,
+				target_in_same_item,
+				&req_id,
+			) {
+				let notice = format!(
+					"The ask from {who} to {to} on {written} in {queue_name}/{item_id} would deadlock: {cycle}"
+				);
+				return Ok(json!({
+					"status": "refused",
+					"code": "circular_wait",
+					"reason": notice,
+				}));
+			}
+
+			let delivered_text = format!("[request_id: {req_id}]\n{text}");
+			let notices = {
+				let exec = state
+					.runtime
+					.queues
+					.get_mut(&queue_name)
+					.and_then(|q| q.executions.get_mut(&item_id))
+					.ok_or(Error::Forbidden)?;
+				let notices = exec
+					.work
+					.ask_request(&pinned_doc, who, written, to, &delivered_text, &req_id)
+					.map_err(|e| Error::Refused(e.into()))?;
+				let is_node = pinned_doc
+					.participants
+					.iter()
+					.any(|p| p.id() == to && matches!(p, Participant::Node { .. }));
+				let kind = if target_in_same_item {
+					OpenRequestKind::Internal
+				} else if is_node {
+					OpenRequestKind::ExternalNode
+				} else {
+					OpenRequestKind::ExternalMember
+				};
+				exec.open_requests.push(OpenRequest {
+					request_id: req_id.clone(),
+					asker: who.to_owned(),
+					asker_task: run.task_id,
+					target: to.to_owned(),
+					thread: written.to_owned(),
+					kind,
+					child_task_id: None,
+				});
+				if let Some(part) = exec.participants.get_mut(who) {
+					part.status = ItemParticipantStatus::Waiting;
+					part.wait_reason = Some(format!("Waiting for answer from {to}"));
+				}
+				exec.push_event(
+					"ask",
+					Some(who.to_owned()),
+					Some(to.to_owned()),
+					Some(written.to_owned()),
+					None,
+					Some(req_id.clone()),
+					Some(text.to_owned()),
+				);
+				notices
+			};
+
+			if let Some(&link_thread) = item_links.get(written) {
+				teams::post_to_thread(
+					access,
+					run,
+					&sender_subject,
+					link_thread,
+					&delivered_text,
+					&format!("wq-ask-post:{key}:{link_thread}"),
+					state.cause(),
+				)
+				.await?;
+			}
+
+			for (idx, notice) in notices.into_iter().enumerate() {
+				if notice.recipient.as_deref() == Some(to) && !target_in_same_item {
+					if let Some(Participant::Node { node, agent, .. }) =
+						pinned_doc.participants.iter().find(|p| p.id() == to)
+					{
+						let target = aidash_domain::nodes::NodeAddress::parse(node)?;
+						let agent = agent
+							.as_deref()
+							.map(|raw| {
+								EntityRef::parse_short(raw)
+									.filter(|reference| !reference.is_latest())
+									.ok_or(Error::Forbidden)
+							})
+							.transpose()?;
+						let req_key = format!("wq-node:{queue_name}:{item_id}:{key}:{idx}");
+						let (node_task, _) = super::nodes::handoff(
+							access,
+							f,
+							run,
+							task,
+							&target,
+							&req_key,
+							&notice.messages.join("\n\n"),
+							to,
+							state.revision,
+							&[],
+							Vec::new(),
+							state.cause(),
+							agent.as_ref(),
+						)
+						.await?;
+						state.runtime.node_tasks.insert(node_task.id, to.to_owned());
+						if let Some(exec) = state
+							.runtime
+							.queues
+							.get_mut(&queue_name)
+							.and_then(|q| q.executions.get_mut(&item_id))
+							&& let Some(req) = exec
+								.open_requests
+								.iter_mut()
+								.find(|r| r.request_id == req_id)
+						{
+							req.child_task_id = Some(node_task.id);
+						}
+					} else {
+						teams::deliver_queue_notice(
+							&f.store,
+							access.tx.native_mut(),
+							state,
+							notice,
+							format!(
+								"{}wq-ext-ask:{key}:{idx}",
+								aidash_domain::run_input::TEAM_NOTICE_PREFIX
+							),
+						)
+						.await?;
+					}
+				} else if let Some(exec) = state
+					.runtime
+					.queues
+					.get_mut(&queue_name)
+					.and_then(|q| q.executions.get_mut(&item_id))
+				{
+					exec.pending_notices.push(PendingItemNotice {
+						recipient: notice.recipient,
+						messages: notice.messages,
+					});
+				}
+			}
+
+			let drive_job = if let Some(ex_id) = file_exchange {
+				let exchange = files::archive(
+					access,
+					f,
+					run,
+					task.id,
+					key,
+					text,
+					ex_id,
+					input,
+					state.cause(),
+				)
+				.await?;
+				if !target_in_same_item {
+					let member = state
+						.runtime
+						.members
+						.get(to)
+						.or_else(|| state.runtime.draining_members.get(to));
+					let receiver = member.and_then(|m| m.run).ok_or_else(|| {
+						Error::Refused("Files require a local Agent recipient.".into())
+					})?;
+					files::deliver(
+						&f.store,
+						access.tx.native_mut(),
+						receiver,
+						&exchange,
+						state.cause(),
+					)
+					.await?;
+				} else if let Some(exec) = state
+					.runtime
+					.queues
+					.get_mut(&queue_name)
+					.and_then(|q| q.executions.get_mut(&item_id))
+				{
+					{
+						let recipient = to.to_owned();
+						exec.files
+							.entry(recipient)
+							.or_default()
+							.push(exchange.clone());
+					}
+				}
+				Some(ex_id)
+			} else {
+				None
+			};
+			deliver_pending_item_work(access, f, state, run, &queue_name, &item_id).await?;
+			let mut out = json!({
+				"status": "asked",
+				"request_id": req_id,
+				"team_wait": true,
+				"wait_seconds": 3600,
+			});
+			if let Some(job_id) = drive_job {
+				out["drive_archive"] = json!({"job_id": job_id, "status": "pending"});
+			}
+			Ok(out)
+		}
+		"work_return" => {
+			if continue_work {
+				if let Some(exec) = state
+					.runtime
+					.queues
+					.get_mut(&queue_name)
+					.and_then(|q| q.executions.get_mut(&item_id))
+				{
+					exec.record_output(who, text.to_owned());
+				}
+				return Ok(json!({
+					"status": "continued",
+					"team_wait": false,
+				}));
+			}
+
+			let req_id = input
+				.get("request_id")
+				.and_then(Value::as_str)
+				.map(str::trim)
+				.filter(|s| !s.is_empty());
+
+			let (more, reply_recipients) = {
+				let exec = state
+					.runtime
+					.queues
+					.get_mut(&queue_name)
+					.and_then(|q| q.executions.get_mut(&item_id))
+					.ok_or(Error::Forbidden)?;
+				let held = exec.work.held_requests(who);
+				if req_id.is_none() && held.len() > 1 {
+					return Err(Error::Refused(
+						"Multiple requests are waiting for a reply; specify request_id.".into(),
+					));
+				}
+				let notices = match req_id {
+					Some(id) => exec
+						.work
+						.answer_request(&pinned_doc, who, id, text)
+						.map_err(|e| Error::Refused(e.into()))?,
+					None => exec
+						.work
+						.answer(&pinned_doc, who, text)
+						.map_err(|e| Error::Refused(e.into()))?,
+				};
+				let resolved_req = req_id
+					.map(str::to_owned)
+					.or_else(|| held.first().and_then(|h| h.request_id.clone()));
+				if let Some(rid) = &resolved_req {
+					exec.open_requests.retain(|r| r.request_id != *rid);
+				} else {
+					exec.open_requests.retain(|r| r.target != who);
+				}
+				exec.record_output(who, text.to_owned());
+				let more = exec.work.held_by(who);
+				if let Some(part) = exec.participants.get_mut(who) {
+					part.status = if more {
+						ItemParticipantStatus::Working
+					} else {
+						ItemParticipantStatus::Returned
+					};
+					part.wait_reason = None;
+				}
+				exec.push_event(
+					"work_return",
+					Some(who.to_owned()),
+					notices.first().and_then(|n| n.recipient.clone()),
+					None,
+					None,
+					resolved_req,
+					Some(text.to_owned()),
+				);
+				if notices.iter().any(|n| n.recipient.is_none()) {
+					exec.last_exit_participant = Some(who.to_owned());
+				}
+				for notice in &notices {
+					if notice.recipient.is_some() {
+						exec.pending_notices.push(PendingItemNotice {
+							recipient: notice.recipient.clone(),
+							messages: notice.messages.clone(),
+						});
+					}
+				}
+				if exec.work.is_empty()
+					&& exec.open_requests.is_empty()
+					&& exec.phase == ItemPhase::Running
+				{
+					exec.phase = if exec.pending_cross_queue.is_some() {
+						ItemPhase::ReadyForCrossQueue
+					} else {
+						ItemPhase::ReadyToJudge
+					};
+				}
+				(
+					more,
+					notices
+						.into_iter()
+						.filter_map(|n| n.recipient)
+						.collect::<BTreeSet<_>>(),
+				)
+			};
+			let drive_job = if let Some(ex_id) = file_exchange {
+				let exchange = files::archive(
+					access,
+					f,
+					run,
+					task.id,
+					key,
+					text,
+					ex_id,
+					input,
+					state.cause(),
+				)
+				.await?;
+				if let Some(exec) = state
+					.runtime
+					.queues
+					.get_mut(&queue_name)
+					.and_then(|q| q.executions.get_mut(&item_id))
+				{
+					for recipient in reply_recipients {
+						exec.files
+							.entry(recipient)
+							.or_default()
+							.push(exchange.clone());
+					}
+				}
+				Some(ex_id)
+			} else {
+				None
+			};
+			deliver_pending_item_work(access, f, state, run, &queue_name, &item_id).await?;
+			let mut out = json!({
+				"status": "returned",
+				"team_wait": !more,
+				"wait_seconds": 3600,
+			});
+			if let Some(job_id) = drive_job {
+				out["drive_archive"] = json!({"job_id": job_id, "status": "pending"});
+			}
+			Ok(out)
+		}
+		"pass" => {
+			let choice = input
+				.get("loop")
+				.map(|choice| {
+					serde_json::from_value::<LoopChoice>(choice.clone()).map_err(|_| {
+						Error::Invalid("Choose loop: \"continue\" or \"break\".".into())
+					})
+				})
+				.transpose()?;
+
+			let pass_res = {
+				let exec = state
+					.runtime
+					.queues
+					.get_mut(&queue_name)
+					.and_then(|q| q.executions.get_mut(&item_id))
+					.ok_or(Error::Forbidden)?;
+				let before = exec.work.clone();
+				let pass_res = exec
+					.work
+					.pass(&pinned_doc, who, text, choice, u64::from(max_rounds))
+					.map_err(|e| Error::Refused(e.into()))?;
+				// stage_exit keeps an open Ask in the item, so its outside
+				// holder would never be told. Refuse before consuming the work.
+				if let Some(holder) =
+					exec.work
+						.forwarded_ask_outside(&before, &item_members, &pass_res)
+				{
+					exec.work = before;
+					return Err(Error::Refused(format!(
+						"This Pass would hand an open Ask to {holder:?}, outside Work Queue {queue_name:?} item {item_id:?}. Its answer could not return into the item. Reply to the asker, or pass to a Participant inside the item."
+					)));
+				}
+				let outside = exec.work.stage_exit(&item_members, &pass_res, text);
+
+				// Inspect cross-queue / downstream pass routes leaving this queue's member set.
+				let mut back_routes: Vec<(String, BTreeSet<String>)> = Vec::new();
+				let mut target_queues: Vec<(String, BTreeSet<String>)> = Vec::new();
+				for (thread_id, chosen) in &pass_res.destinations {
+					if let Some(thread) = pinned_doc.threads.iter().find(|t| &t.id == thread_id) {
+						for [from, to] in &thread.pass {
+							if from != who || !chosen.contains(to) {
+								continue;
+							}
+							if !item_members.contains(to)
+								&& let Some((dst_q, _)) = pinned_doc
+									.load_balancing
+									.iter()
+									.find(|lb| lb.members.contains(to))
+									.map(|lb| (lb.queue.clone(), to))
+							{
+								let is_back = thread.back.iter().any(|b| b.pair == [who, to]);
+								if is_back {
+									if let Some(entry) =
+										back_routes.iter_mut().find(|(q, _)| q == &dst_q)
+									{
+										entry.1.insert(to.clone());
+									} else {
+										back_routes
+											.push((dst_q, [to.clone()].into_iter().collect()));
+									}
+								} else if let Some(entry) =
+									target_queues.iter_mut().find(|(q, _)| q == &dst_q)
+								{
+									entry.1.insert(to.clone());
+								} else {
+									target_queues.push((dst_q, [to.clone()].into_iter().collect()));
+								}
+							}
+						}
+					}
+				}
+
+				exec.record_output(who, text.to_owned());
+				if let Some(part) = exec.participants.get_mut(who) {
+					part.status = ItemParticipantStatus::Returned;
+					part.wait_reason = None;
+				}
+				let round_val = exec.work.item_rounds().values().copied().max();
+				let dest_str = pass_res
+					.destinations
+					.values()
+					.flat_map(|s| s.iter().cloned())
+					.collect::<Vec<_>>()
+					.join(",");
+				exec.push_event(
+					if back_routes.is_empty() {
+						"pass"
+					} else {
+						"back_pass"
+					},
+					Some(who.to_owned()),
+					(!dest_str.is_empty()).then_some(dest_str),
+					pass_res.destinations.keys().next().cloned(),
+					round_val,
+					None,
+					Some(text.to_owned()),
+				);
+
+				if let Some((back_q, back_entries)) = back_routes.first() {
+					// Only corrective pieces leave now. Forward pieces of the
+					// same Pass wait for the Goal judgment and Fold.
+					let back_holders: BTreeSet<String> = back_routes
+						.iter()
+						.flat_map(|(_, entries)| entries.iter().cloned())
+						.collect();
+					let mut forward = outside.clone();
+					let corrective = forward.split_holders(&back_holders);
+					exec.pending_cross_queue = Some(PendingCrossQueue {
+						from_queue: queue_name.clone(),
+						target_queue: back_q.clone(),
+						entries: back_entries.clone(),
+						is_back: true,
+						summary: text.to_owned(),
+						work: corrective,
+						source_member: Some(who.to_owned()),
+					});
+					if !forward.is_empty() {
+						exec.held_outside.stage_outputs(forward);
+						exec.last_exit_participant = Some(who.to_owned());
+					}
+				} else if !outside.is_empty() {
+					// Downstream Collector, persistent member, or forward cross-queue pass stays staged
+					// inside `held_outside` until Item Goal Judgment and Fold succeed.
+					exec.held_outside.stage_outputs(outside.clone());
+					exec.last_exit_participant = Some(who.to_owned());
+				} else if pass_res.returned_links.is_some()
+					|| pinned_doc.exit_points.iter().any(|e| e == who)
+				{
+					exec.last_exit_participant = Some(who.to_owned());
+				}
+
+				for notice in &pass_res.notices {
+					if let Some(rec) = &notice.recipient
+						&& item_members.contains(rec)
+					{
+						exec.pending_notices.push(PendingItemNotice {
+							recipient: notice.recipient.clone(),
+							messages: notice.messages.clone(),
+						});
+					}
+				}
+				if exec.work.is_empty()
+					&& exec.open_requests.is_empty()
+					&& exec.phase == ItemPhase::Running
+				{
+					exec.phase = if exec.pending_cross_queue.is_some() {
+						ItemPhase::ReadyForCrossQueue
+					} else {
+						ItemPhase::ReadyToJudge
+					};
+				}
+				pass_res
+			};
+
+			for (index, stop) in pass_res.ceilings_reached.iter().enumerate() {
+				// Publish only the route and limit on the Card link. The held
+				// output stays private until the Goal and Fold settle.
+				let thread = *state
+					.runtime
+					.links
+					.get(&stop.thread)
+					.or_else(|| item_links.get(&stop.thread))
+					.ok_or(Error::Forbidden)?;
+				let notice = stop.message();
+				let key = format!("queue-ceiling:{root}:{queue_name}:{item_id}:{index}");
+				Message::append_caused(
+					&mut **access.tx,
+					thread,
+					"system",
+					&notice,
+					&key,
+					None,
+					state.cause(),
+				)
+				.await?;
+				if let Some(conductor) = state.runtime.conductor {
+					notify_run_caused(
+						&f.store,
+						access.tx.native_mut(),
+						conductor,
+						&notice,
+						format!("{}{key}", aidash_domain::run_input::TEAM_NOTICE_PREFIX),
+						state.cause(),
+					)
+					.await?;
+				}
+			}
+			for (thread_name, recipients) in &pass_res.destinations {
+				if !recipients.iter().any(|id| item_members.contains(id)) {
+					continue;
+				}
+				if let Some(&link_thread) = item_links.get(thread_name) {
+					teams::post_to_thread(
+						access,
+						run,
+						&sender_subject,
+						link_thread,
+						text,
+						&format!("wq-pass-post:{key}:{link_thread}"),
+						state.cause(),
+					)
+					.await?;
+				}
+			}
+			let drive_job = if let Some(ex_id) = file_exchange {
+				let exchange = files::archive(
+					access,
+					f,
+					run,
+					task.id,
+					key,
+					text,
+					ex_id,
+					input,
+					state.cause(),
+				)
+				.await?;
+				if let Some(exec) = state
+					.runtime
+					.queues
+					.get_mut(&queue_name)
+					.and_then(|q| q.executions.get_mut(&item_id))
+				{
+					for recipient in pass_res
+						.destinations
+						.values()
+						.flatten()
+						.cloned()
+						.collect::<BTreeSet<_>>()
+					{
+						exec.files
+							.entry(recipient)
+							.or_default()
+							.push(exchange.clone());
+					}
+				}
+				Some(ex_id)
+			} else {
+				None
+			};
+			deliver_pending_item_work(access, f, state, run, &queue_name, &item_id).await?;
+			let mut out = json!({
+				"status": "passed",
+				"team_wait": true,
+				"wait_seconds": 3600,
+			});
+			if let Some(job_id) = drive_job {
+				out["drive_archive"] = json!({"job_id": job_id, "status": "pending"});
+			}
+			Ok(out)
+		}
+		"write_note" => {
+			let written = input["thread"].as_str().unwrap_or("");
+			let thread = pinned_doc
+				.threads
+				.iter()
+				.find(|l| l.id == written)
+				.ok_or(Error::Forbidden)?;
+			let named: Vec<String> =
+				serde_json::from_value(input.get("named").cloned().unwrap_or_else(|| json!([])))?;
+			let recipients =
+				note_recipients(thread, who, &named).map_err(|e| Error::Refused(e.into()))?;
+			if let Some(&link_thread) = item_links.get(written) {
+				teams::post_to_thread(
+					access,
+					run,
+					&sender_subject,
+					link_thread,
+					text,
+					&format!("wq-note:{key}:{link_thread}"),
+					state.cause(),
+				)
+				.await?;
+			}
+			{
+				let exec = state
+					.runtime
+					.queues
+					.get_mut(&queue_name)
+					.and_then(|q| q.executions.get_mut(&item_id))
+					.ok_or(Error::Forbidden)?;
+				exec.push_event(
+					"write_note",
+					Some(who.to_owned()),
+					(!recipients.is_empty()).then(|| recipients.join(",")),
+					Some(written.to_owned()),
+					None,
+					None,
+					Some(text.to_owned()),
+				);
+				for target in &recipients {
+					if item_members.contains(target) {
+						exec.pending_notices.push(PendingItemNotice {
+							recipient: Some(target.clone()),
+							messages: vec![format!("Board note from {who} on {written}: {text}")],
+						});
+					}
+				}
+			}
+			deliver_pending_item_work(access, f, state, run, &queue_name, &item_id).await?;
+			Ok(json!({
+				"status": "noted",
+				"team_wait": false,
+			}))
+		}
+		_ => Err(Error::Forbidden),
+	}
+}
+
+/// Use the exact request resolved by the caller for the Thread and file checks.
+pub(super) async fn answer_external_item_request(
+	access: &mut Access,
+	f: &Federation,
+	state: &mut Saved,
+	run: &Run,
+	who: &str,
+	target: &teams::ExternalItemTarget,
+	text: &str,
+) -> Result<Value> {
+	let id = &target.request_id;
+	let exec = state
+		.runtime
+		.queues
+		.get_mut(&target.queue)
+		.and_then(|q| q.executions.get_mut(&target.item))
+		.ok_or(Error::Forbidden)?;
+	let doc = exec.document.as_ref().unwrap_or(&state.document);
+	let notices = exec
+		.work
+		.answer_request(doc, who, id, text)
+		.map_err(|e| Error::Refused(e.into()))?;
+	exec.record_reply(id, who, run.task_id, Some(run.id), text);
+	exec.open_requests.retain(|r| &r.request_id != id);
+	exec.push_event(
+		"work_return",
+		Some(who.to_owned()),
+		notices.first().and_then(|n| n.recipient.clone()),
+		None,
+		None,
+		Some(id.clone()),
+		None,
+	);
+	for notice in notices {
+		if notice.recipient.is_some() {
+			exec.pending_notices.push(PendingItemNotice {
+				recipient: notice.recipient,
+				messages: notice.messages,
+			});
+		}
+	}
+	deliver_pending_item_work(access, f, state, run, &target.queue, &target.item).await?;
+	let more = !state.runtime.work.held_requests(who).is_empty()
+		|| holds_external_item_request(&state.runtime, who);
+	Ok(reply_result(id, more))
+}
+
+fn reply_result(request_id: &str, more: bool) -> Value {
+	let mut output =
+		json!({"status":"returned", "sent":true, "request_id":request_id, "team_wait":!more});
+	if !more {
+		output["wait_seconds"] = json!(3600);
+	}
+	output
+}
+
+/// Answer an external `Node` ask initiated by a Work Queue Item.
+pub(crate) async fn answer_external_node_ask_in_item(
+	state: &mut Saved,
+	node_task_id: Uuid,
+	seat: &str,
+	text: &str,
+) -> Result<bool> {
+	let mut target = None;
+	for (q_name, q_rt) in &state.runtime.queues {
+		for (item_id, exec) in &q_rt.executions {
+			if let Some(req) = exec
+				.open_requests
+				.iter()
+				.find(|r| r.child_task_id == Some(node_task_id))
+			{
+				target = Some((
+					q_name.clone(),
+					item_id.clone(),
+					req.request_id.clone(),
+					exec.phase.is_terminal(),
+				));
+				break;
+			}
+		}
+	}
+	let Some((q_name, item_id, req_id, is_terminal)) = target else {
+		return Ok(false);
+	};
+	if is_terminal {
+		return Ok(true);
+	}
+	let Some(exec) = state
+		.runtime
+		.queues
+		.get_mut(&q_name)
+		.and_then(|q| q.executions.get_mut(&item_id))
+	else {
+		return Ok(true);
+	};
+	let doc = exec
+		.document
+		.clone()
+		.unwrap_or_else(|| state.document.clone());
+	let notices = exec
+		.work
+		.answer_request(&doc, seat, &req_id, text)
+		.map_err(|e| Error::Refused(e.into()))?;
+	exec.record_reply(&req_id, seat, node_task_id, None, text);
+	exec.open_requests.retain(|r| r.request_id != req_id);
+	exec.push_event(
+		"work_return",
+		Some(seat.to_owned()),
+		notices.first().and_then(|n| n.recipient.clone()),
+		None,
+		None,
+		Some(req_id),
+		Some(text.to_owned()),
+	);
+	for notice in notices {
+		if notice.recipient.is_some() {
+			exec.pending_notices.push(PendingItemNotice {
+				recipient: notice.recipient,
+				messages: notice.messages,
+			});
+		}
+	}
+	Ok(true)
+}
+
+/// Check whether an outside persistent Member asking `to` would close a cross-boundary
+/// wait cycle with any active Work Queue item.
+pub(super) fn check_outside_ask(
+	state: &Saved,
+	from: &str,
+	to: &str,
+) -> std::result::Result<(), String> {
+	deadlock::check_proposed_outside_ask(state, from, to, None)
+}
+
+/// Archive and describe file attachments exchanged inside a Work Queue Item operation.
+#[allow(clippy::too_many_arguments)]
+fn resolve_participant_ref(
+	doc: &Topology,
+	participant_id: &str,
+) -> Result<aidash_domain::registry::EntityRef> {
+	let participant = doc
+		.participants
+		.iter()
+		.find(|p| p.id() == participant_id)
+		.ok_or(Error::Forbidden)?;
+	let raw = match participant {
+		Participant::Agent { agent, .. } => agent.as_str(),
+		Participant::ExternalAgent { external_agent, .. } => external_agent.as_str(),
+		_ => return Err(Error::Forbidden),
+	};
+	aidash_domain::registry::EntityRef::parse_short(raw)
+		.filter(|reference| !reference.is_latest())
+		.ok_or(Error::Forbidden)
+}
+
+fn participant_request(mut instruction: String, incoming: &str, replacement: bool) -> String {
+	instruction.push_str("\n\nIncoming Work:\n");
+	instruction.push_str(incoming);
+	if replacement {
+		instruction.push_str(
+			"\n\nReplacement Participant: This is a new Run. Feedback may refer to a previous Run. \
+			 Its private history is unavailable and its observations do not count as your evidence. \
+			 Inherited files prove only their presence. Make any required, permitted reads yourself \
+			 within the item limits, even if feedback assumes you already did. If a limit prevents \
+			 a required read, report the conflict. Do not repeat external effects.",
+		);
+	}
+	instruction
+}
+
+fn item_task_instruction(
+	queue_name: &str,
+	participant_id: &str,
+	item_id: &str,
+	output_dir: &str,
+	spec: &QueueItemSpec,
+	criteria: &str,
+	topology_json: &str,
+) -> String {
+	let mut text = format!(
+		"Work Queue: {queue_name}\nItem ID: {item_id}\nParticipant ID: {participant_id}\n\
+		 Write all item outputs under your host-assigned directory prefix: {output_dir}\n\n\
+		 Task Instruction:\n{}",
+		spec.instruction
+	);
+	if !spec.inputs.is_empty() {
+		text.push_str("\n\nInputs:\n");
+		for input in &spec.inputs {
+			text.push_str("- ");
+			text.push_str(input);
+			text.push('\n');
+		}
+	}
+	text.push_str("\nCompletion Criteria (your Goal):\n");
+	text.push_str(criteria);
+	if !spec.evidence_requirements.is_empty() {
+		text.push_str("\nAdditional required evidence for this item: ");
+		text.push_str(
+			&serde_json::to_string(&spec.evidence_requirements).expect("serializable requirements"),
+		);
+	}
+	text.push_str("\nMeet every queue and item evidence requirement. Only structured command requirements mandate running a shell command.");
+	text.push_str("\n\nTeam Topology: ");
+	text.push_str(topology_json);
+	text
+}
+
+async fn parse_enqueue_specs(
+	access: &mut Access,
+	f: &Federation,
+	thread_id: Uuid,
+	input: &Value,
+) -> Result<Vec<QueueItemSpec>> {
+	if let Some(items_val) = input.get("items").filter(|v| !v.is_null()) {
+		let items: Vec<QueueItemInput> = serde_json::from_value(items_val.clone())?;
+		if items.is_empty() {
+			return Err(Error::Invalid(
+				"Provide at least one item to enqueue.".into(),
+			));
+		}
+		return Ok(items
+			.iter()
+			.enumerate()
+			.map(|(i, item)| normalize_item(item, i))
+			.collect());
+	}
+	if let Some(source_val) = input.get("source").filter(|v| !v.is_null()) {
+		let source: QueueSource = serde_json::from_value(source_val.clone())?;
+		return resolve_source(access, f, thread_id, &source).await;
+	}
+	Err(Error::Invalid(
+		"Provide either items or source when calling queue_enqueue.".into(),
+	))
+}
+
+async fn resolve_source(
+	access: &mut Access,
+	f: &Federation,
+	thread_id: Uuid,
+	source: &QueueSource,
+) -> Result<Vec<QueueItemSpec>> {
+	match source {
+		QueueSource::Items { items } => {
+			if items.is_empty() {
+				return Err(Error::Invalid(
+					"Provide at least one item in source.items.".into(),
+				));
+			}
+			Ok(items
+				.iter()
+				.enumerate()
+				.map(|(i, item)| normalize_item(item, i))
+				.collect())
+		}
+		QueueSource::Glob { glob } => resolve_glob(access, f, thread_id, glob).await,
+		QueueSource::ManifestPath { manifest_path } => {
+			resolve_manifest_path(access, f, thread_id, manifest_path).await
+		}
+	}
+}
+
+async fn load_space_manifest(
+	access: &mut Access,
+	f: &Federation,
+	thread_id: Uuid,
+) -> Result<aidash_domain::scratch::space_base::SpaceBaseManifest> {
+	let tenant = access.identity.tenant.clone();
+	let space = crate::apps::workspaces::repositories::scratch::thread_space_id(
+		&mut **access.tx,
+		&tenant,
+		thread_id,
+	)
+	.await?;
+	let version = SpaceBaseVersion::objects()
+		.filter(SpaceBaseVersion::field_scratch_space_id().eq(space))
+		.filter(SpaceBaseVersion::field_is_current().eq(true))
+		.all_with_executor(&mut **access.tx)
+		.await
+		.map_err(reinhardt::core::exception::Error::from)?
+		.pop()
+		.ok_or_else(|| {
+			Error::Invalid("No Scratch Space files exist for this Work Queue source.".into())
+		})?;
+	let digest = version
+		.digest
+		.parse()
+		.map_err(|_| Error::Invalid("Invalid Space Base digest.".into()))?;
+	let blobs = f.store.capabilities.blob_store().await?;
+	Ok(aidash_application::scratch::space_base::read_manifest(
+		blobs.as_ref(),
+		&tenant,
+		digest,
+		version.manifest_bytes as u64,
+	)
+	.await?)
+}
+
+fn compile_glob(pattern: &str) -> Result<regex::Regex> {
+	let trimmed = pattern.trim().trim_start_matches('/');
+	let normalized = trimmed.strip_prefix("work/").unwrap_or(trimmed);
+	if normalized.is_empty() || normalized.len() > 1024 {
+		return Err(Error::Invalid("Invalid Work Queue glob pattern.".into()));
+	}
+	let mut regex = String::from("^");
+	let mut chars = normalized.chars().peekable();
+	while let Some(ch) = chars.next() {
+		match ch {
+			'*' if chars.next_if_eq(&'*').is_some() => {
+				if chars.peek() == Some(&'/') {
+					chars.next();
+					regex.push_str("(?:.*/)?");
+				} else {
+					regex.push_str(".*");
+				}
+			}
+			'*' => regex.push_str("[^/]*"),
+			'?' => regex.push_str("[^/]"),
+			ch => regex.push_str(&regex::escape(&ch.to_string())),
+		}
+	}
+	regex.push('$');
+	regex::Regex::new(&regex).map_err(|e| Error::Invalid(e.to_string()))
+}
+
+/// The most Space Base paths a "not found" source error suggests.
+const CANDIDATE_LIMIT: usize = 5;
+
+/// Space Base paths whose file name `wanted` accepts, sorted, as stored but
+/// without the `work/` prefix (#1448). Source paths stay full paths from
+/// `/work`; this only helps the Conductor find where a member wrote the file.
+fn candidate_paths<'a>(
+	paths: impl Iterator<Item = &'a str>,
+	wanted: impl Fn(&str) -> bool,
+) -> Vec<String> {
+	let mut found: Vec<String> = paths
+		.map(|path| path.strip_prefix("work/").unwrap_or(path))
+		.filter(|path| wanted(path.rsplit('/').next().unwrap_or(path)))
+		.map(str::to_owned)
+		.collect();
+	found.sort();
+	found.dedup();
+	found.truncate(CANDIDATE_LIMIT);
+	found
+}
+
+fn did_you_mean<'a>(paths: impl Iterator<Item = &'a str>, wanted: impl Fn(&str) -> bool) -> String {
+	let found = candidate_paths(paths, wanted);
+	if found.is_empty() {
+		return String::new();
+	}
+	let quoted: Vec<_> = found.iter().map(|path| format!("{path:?}")).collect();
+	format!(" Did you mean {}?", quoted.join(", "))
+}
+
+async fn resolve_glob(
+	access: &mut Access,
+	f: &Federation,
+	thread_id: Uuid,
+	pattern: &str,
+) -> Result<Vec<QueueItemSpec>> {
+	let regex = compile_glob(pattern)?;
+	let manifest = load_space_manifest(access, f, thread_id).await?;
+	let mut matches: Vec<String> = manifest
+		.files()
+		.filter_map(|(path, _)| {
+			let rel = path.strip_prefix("work/").unwrap_or(path);
+			(regex.is_match(rel) || regex.is_match(path)).then(|| rel.to_owned())
+		})
+		.collect();
+	matches.sort();
+	matches.dedup();
+	if matches.is_empty() {
+		let last = pattern.rsplit('/').next().unwrap_or(pattern);
+		let hint = match compile_glob(last) {
+			Ok(name) => did_you_mean(manifest.files().map(|(path, _)| path), |n| name.is_match(n)),
+			Err(_) => String::new(),
+		};
+		return Err(Error::Invalid(format!(
+			"No Scratch Space files matched Work Queue glob {pattern:?}.{hint}"
+		)));
+	}
+	Ok(matches
+		.into_iter()
+		.enumerate()
+		.map(|(i, path)| normalize_item(&QueueItemInput::Shorthand(path), i))
+		.collect())
+}
+
+async fn resolve_manifest_path(
+	access: &mut Access,
+	f: &Federation,
+	thread_id: Uuid,
+	manifest_path: &str,
+) -> Result<Vec<QueueItemSpec>> {
+	let trimmed = manifest_path.trim().trim_start_matches('/');
+	let work_prefixed = format!("work/{}", trimmed.strip_prefix("work/").unwrap_or(trimmed));
+	let manifest = load_space_manifest(access, f, thread_id).await?;
+	let digest = manifest
+		.files()
+		.find(|(path, _)| *path == trimmed || *path == work_prefixed)
+		.map(|(_, d)| d)
+		.ok_or_else(|| {
+			let name = trimmed.rsplit('/').next().unwrap_or(trimmed);
+			let hint = did_you_mean(manifest.files().map(|(path, _)| path), |n| n == name);
+			Error::Invalid(format!(
+				"Work Queue manifest {manifest_path:?} was not found in the Scratch Space.{hint}"
+			))
+		})?;
+	let blobs = f.store.capabilities.blob_store().await?;
+	let tenant = access.identity.tenant.clone();
+	let reader = blobs
+		.get(&tenant, digest, None)
+		.await?
+		.ok_or_else(|| Error::NotFound("Work Queue manifest blob".into()))?;
+	let mut bytes = Vec::new();
+	reader
+		.take(MAX_MANIFEST_BYTES + 1)
+		.read_to_end(&mut bytes)
+		.await?;
+	if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+		return Err(Error::Invalid(
+			"Work Queue manifest exceeds 1 MiB limit.".into(),
+		));
+	}
+	let raw: Value = serde_json::from_slice(&bytes)?;
+	let inputs: Vec<QueueItemInput> = if raw.is_array() {
+		serde_json::from_value(raw)?
+	} else if let Some(items) = raw.get("items") {
+		serde_json::from_value(items.clone())?
+	} else {
+		return Err(Error::Invalid(
+			"Work Queue manifest must be a JSON array or {\"items\": [...]}.".into(),
+		));
+	};
+	if inputs.is_empty() {
+		return Err(Error::Invalid(
+			"Work Queue manifest contains no items.".into(),
+		));
+	}
+	Ok(inputs
+		.iter()
+		.enumerate()
+		.map(|(i, item)| normalize_item(item, i))
+		.collect())
+}
+
+/// Machine tokens an External Agent Pod puts in its failure text. Free prose
+/// never classifies an item: only these exact tokens do (#1403 decision 15).
+const SIGN_IN_TOKEN: &str = "EXTERNAL_AGENT_SIGN_IN";
+const ALLOWANCE_TOKEN: &str = "EXTERNAL_AGENT_ALLOWANCE_EXHAUSTED";
+const DISCONNECT_TOKEN: &str = "EXTERNAL_AGENT_UNKNOWN_DISCONNECT";
+
+/// How a child Task ended, from what the completion recorded: the Goal judge's
+/// verdict, the Agent's declared outcome and the Harness failure, never the
+/// completion's prose.
+///
+/// - A completion that did not fail carries a terminal Goal verdict `met` (the
+///   completion path refuses it otherwise): confirmed success.
+/// - A Goal verdict `impossible` or an Agent `could_not` is a logical failure.
+/// - A Task Aidash itself ended as failed (`harness_failure`) is an
+///   infrastructure failure: the item is retried, up to
+///   `MAX_ITEM_ATTEMPTS`.
+fn classify_outcome(completion: &Completion) -> ItemOutcome {
+	let text = completion.text.as_str();
+	if !completion.failed() {
+		let fold_conflict = text
+			.lines()
+			.filter(|line| line.starts_with("Fold conflict:") || line.contains("Fold conflict"))
+			.collect::<Vec<_>>();
+		return ItemOutcome::Completed {
+			summary: (!text.trim().is_empty()).then(|| text.to_owned()),
+			fold_conflict: (!fold_conflict.is_empty()).then(|| fold_conflict.join("; ")),
+			acp: None,
+		};
+	}
+	let failure = completion
+		.harness_failure
+		.as_deref()
+		.filter(|reason| !reason.trim().is_empty())
+		.unwrap_or(text);
+	let carries = |token: &str| text.contains(token) || failure.contains(token);
+	let profile = || AcpProfileKey {
+		requester: "requester".into(),
+		harness: "external_agent".into(),
+	};
+	if carries(SIGN_IN_TOKEN) {
+		return ItemOutcome::AcpSignInRequired {
+			profile: profile(),
+			request_id: failure.to_owned(),
+		};
+	}
+	if carries(ALLOWANCE_TOKEN) {
+		return ItemOutcome::AcpAllowanceExhausted {
+			profile: profile(),
+			reset_at: None,
+			reason: failure.to_owned(),
+		};
+	}
+	if carries(DISCONNECT_TOKEN) {
+		return ItemOutcome::AcpUnknownDisconnect {
+			detail: failure.to_owned(),
+		};
+	}
+	if let Some(judgment) = completion
+		.verdict
+		.as_ref()
+		.filter(|judgment| judgment.verdict == Verdict::Impossible)
+	{
+		return ItemOutcome::LogicalFailure {
+			error: format!("The Goal is impossible: {}", judgment.reason),
+		};
+	}
+	if completion.outcome == Some(TaskOutcome::CouldNot) {
+		return ItemOutcome::LogicalFailure {
+			error: completion
+				.outcome_reason
+				.clone()
+				.unwrap_or_else(|| "The Agent could not do the item.".into()),
+		};
+	}
+	ItemOutcome::TransientFailure {
+		error: failure.to_owned(),
+	}
+}
+
+/// Before the worker fences its final answer, return an omitted loop decision
+/// as a new input. Settlement rechecks the choice against the Journal.
+pub(crate) async fn request_missing_pass(
+	store: &Store,
+	tx: &mut native::Transaction,
+	run: &Run,
+) -> Result<bool> {
+	let Some(item_root) = work_queue_signals::queue_item_root(tx, run.task_id).await? else {
+		return expert::request_missing_replies(store, tx, run).await;
+	};
+	let card: Option<Uuid> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("card_thread_id"))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").eq(Expr::value(run.thread_id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **tx)
+	.await?
+	.flatten();
+	let Some(card) = card else {
+		return Ok(false);
+	};
+	let Some(state) = super::journal::read(&mut **tx, card).await? else {
+		return Ok(false);
+	};
+	let tenant = &state.stream.as_ref().ok_or(Error::Forbidden)?.tenant;
+	let max_rounds = crate::apps::identity::repositories::execution_settings::topology_max_rounds(
+		&mut **tx, tenant,
+	)
+	.await?;
+
+	// Case A (#1536): Participant child Task inside an isolated ItemExecution.
+	if let Some((queue_name, item_id, participant_name)) =
+		participant_location(&state.runtime, run.task_id)
+	{
+		let Some(queue_rt) = state.runtime.queues.get(&queue_name) else {
+			return Ok(false);
+		};
+		let Some(exec) = queue_rt.executions.get(&item_id) else {
+			return Ok(false);
+		};
+		if queue_rt
+			.state
+			.items
+			.get(&item_id)
+			.is_some_and(|item| item.status.is_terminal())
+		{
+			return Ok(false);
+		}
+		let pinned_doc = exec.document.as_ref().unwrap_or(&state.document);
+		let Some(reason) = missing_loop_choice_for_participant(
+			exec,
+			pinned_doc,
+			&participant_name,
+			u64::from(max_rounds),
+		) else {
+			return Ok(false);
+		};
+		deliver_item_notice_in(
+			store,
+			tx,
+			run.thread_id,
+			run.id,
+			"system",
+			&format!("Before completing this queue item, choose a route. {reason}"),
+			&format!(
+				"{}queue-choice:{}:{}",
+				aidash_domain::run_input::TEAM_NOTICE_PREFIX,
+				run.id,
+				run.observed_input_seq
+			),
+			None,
+			state.cause(),
+		)
+		.await?;
+		return Ok(true);
+	}
+
+	// Case B (legacy single-task item): Item Task itself holds a Run.
+	if item_root != run.task_id {
+		return Ok(false);
+	}
+	let Some(item) = state
+		.runtime
+		.queues
+		.values()
+		.flat_map(|q| q.state.items.values())
+		.find(|item| {
+			item.child_task_id == Some(run.task_id)
+				&& item.status == QueueItemStatus::Running
+				&& item.pass.is_none()
+		})
+	else {
+		return Ok(false);
+	};
+	if !state.runtime.work.holds_item(&item.entry, &item.item_id) {
+		return Ok(false);
+	}
+	let Err(reason) = state.runtime.work.check_queue_pass(
+		&state.document,
+		&item.entry,
+		&item.item_id,
+		None,
+		u64::from(max_rounds),
+	) else {
+		return Ok(false);
+	};
+	deliver_item_notice_in(
+		store,
+		tx,
+		run.thread_id,
+		run.id,
+		"system",
+		&format!("Before completing this queue item, choose a route. {reason}"),
+		&format!(
+			"{}queue-choice:{}:{}",
+			aidash_domain::run_input::TEAM_NOTICE_PREFIX,
+			run.id,
+			run.observed_input_seq
+		),
+		None,
+		state.cause(),
+	)
+	.await?;
+	Ok(true)
+}
+
+async fn return_item_for_capacity_in_tx(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	state: &mut Saved,
+	root_thread_id: Uuid,
+	queue_name: &str,
+	item_id: &str,
+	trigger_task_id: Uuid,
+) -> Result<()> {
+	use crate::apps::execution::repositories::task_pods::waits;
+
+	let old_item_task_id = state
+		.runtime
+		.queues
+		.get(queue_name)
+		.and_then(|q| q.state.items.get(item_id))
+		.and_then(|rec| rec.child_task_id);
+
+	let mut tasks_to_clear = vec![trigger_task_id];
+	if let Some(old_id) = old_item_task_id {
+		tasks_to_clear.push(old_id);
+	}
+	if let Some(exec) = state
+		.runtime
+		.queues
+		.get(queue_name)
+		.and_then(|q| q.executions.get(item_id))
+	{
+		tasks_to_clear.extend(exec.participants.values().map(|p| p.task));
+		tasks_to_clear.extend(exec.open_requests.iter().filter_map(|r| r.child_task_id));
+	}
+	tasks_to_clear.sort_unstable();
+	tasks_to_clear.dedup();
+	for id in tasks_to_clear {
+		waits::clear(tx, id).await?;
+	}
+
+	if let Some(exec) = state
+		.runtime
+		.queues
+		.get_mut(queue_name)
+		.and_then(|q| q.executions.get_mut(item_id))
+	{
+		terminate_item_participants_in_tx(store, tx, exec, TaskStatus::Cancelled).await?;
+		reset_execution_for_capacity_return(exec);
+	}
+
+	if let Some(old_id) = old_item_task_id
+		&& old_id != trigger_task_id
+	{
+		let old_task = goals::task(&mut **tx, old_id, false).await?;
+		if !old_task.status.is_terminal() {
+			let owner = old_task.owner.as_deref().unwrap_or("system");
+			store
+				.transition_item_task_in(
+					tx,
+					old_id,
+					old_task.revision,
+					owner,
+					TaskStatus::Cancelled,
+				)
+				.await?;
+		}
+	}
+
+	if state.stream.is_some()
+		&& let Some(item_task) = old_item_task_id
+		&& state
+			.state
+			.queues
+			.get(queue_name)
+			.and_then(|q| q.state.items.get(item_id))
+			.is_some_and(|rec| {
+				rec.status == QueueItemStatus::Running && rec.child_task_id == Some(item_task)
+			}) {
+		state
+			.change(
+				&mut **tx,
+				JournalChange::Settled {
+					queue: queue_name.to_owned(),
+					item: item_id.to_owned(),
+					task: item_task,
+					outcome: JournalOutcome::CapacityReturned,
+				},
+				format!("settled:{trigger_task_id}"),
+			)
+			.await?;
+		state.runtime.last_change_at = state.state.last_change_at;
+		emit_queue_gauges(&sync_queue(state, queue_name)?.state);
+	} else {
+		if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
+			queue_rt.state.record_capacity_return(item_id);
+			emit_queue_gauges(&queue_rt.state);
+		}
+		state.runtime.last_change_at = Some(chrono::Utc::now());
+	}
+	store
+		.event(
+			tx,
+			Some(root_thread_id),
+			"work_queue.item_capacity_returned",
+			json!({
+				"queue": queue_name,
+				"item_id": item_id,
+				"task_id": trigger_task_id,
+			}),
+		)
+		.await?;
+	persist_state_in_tx(&mut **tx, root_thread_id, state).await?;
+	Ok(())
+}
+
+/// Erase the future across the recursive boundary where a completed Task
+/// can complete another Task belonging to the same Card.
+pub(crate) fn settle_in_tx<'a>(
+	store: &'a Store,
+	tx: &'a mut crate::database::native::Transaction,
+	task: &'a Task,
+	completion: Option<&'a Completion>,
+) -> futures_util::future::BoxFuture<'a, Result<()>> {
+	Box::pin(settle_in_tx_inner(store, tx, task, completion))
+}
+
+// During Fold the judge owns all child completions on the current Journal
+// sequence. The Item Task must still settle and deliver downstream.
+fn settlement_already_owned(phase: ItemPhase, participant: bool) -> bool {
+	phase.is_terminal() || (participant && phase == ItemPhase::AwaitingFold)
+}
+
+async fn settle_in_tx_inner(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	task: &Task,
+	completion: Option<&Completion>,
+) -> Result<()> {
+	use crate::apps::execution::repositories::task_pods::waits;
+	if completion.is_none() && waits::returned_reason(tx, task.id).await?.is_none() {
+		return Ok(());
+	}
+	let card_thread: Option<Uuid> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("card_thread_id"))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").eq(Expr::value(task.thread_id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **tx)
+	.await?
+	.flatten();
+	let Some(root_thread_id) = card_thread else {
+		waits::clear(tx, task.id).await?;
+		return Ok(());
+	};
+	let Some(mut state) = super::journal::read(&mut **tx, root_thread_id).await? else {
+		waits::clear(tx, task.id).await?;
+		return Ok(());
+	};
+	let participant_loc = participant_location(&state.runtime, task.id);
+	let item_loc = if participant_loc.is_none() {
+		item_task_location(&state.runtime, task.id)
+	} else {
+		None
+	};
+	let Some((queue_name, item_id)) = participant_loc
+		.as_ref()
+		.map(|(q, i, _)| (q.clone(), i.clone()))
+		.or(item_loc)
+	else {
+		waits::clear(tx, task.id).await?;
+		return Ok(());
+	};
+
+	let item_already_terminal = state
+		.runtime
+		.queues
+		.get(&queue_name)
+		.and_then(|q| q.state.items.get(&item_id))
+		.is_none_or(|rec| rec.status.is_terminal());
+	let skip_callback = state
+		.runtime
+		.queues
+		.get(&queue_name)
+		.and_then(|q| q.executions.get(&item_id))
+		.is_some_and(|exec| settlement_already_owned(exec.phase, participant_loc.is_some()));
+	if item_already_terminal || skip_callback {
+		waits::clear(tx, task.id).await?;
+		return Ok(());
+	}
+
+	// The Task waited out the Pod capacity deadline: its item goes back to the
+	// queue as "capacity" without counting an attempt or tripping the circuit
+	// breaker, and its next dispatch works on a fresh Task (#1503 decision 11).
+	if task.status != TaskStatus::Cancelled && waits::take_returned(tx, task.id).await? {
+		return_item_for_capacity_in_tx(
+			store,
+			tx,
+			&mut state,
+			root_thread_id,
+			&queue_name,
+			&item_id,
+			task.id,
+		)
+		.await?;
+		return Ok(());
+	}
+
+	let Some(completion) = completion else {
+		waits::clear(tx, task.id).await?;
+		return Ok(());
+	};
+
+	// Case A: A Participant child Task inside an Item Execution finished or failed.
+	if let Some((_, _, participant_name)) = participant_loc {
+		// A repeated terminal transition must not consume the next attempt
+		// before the evaluator has replaced the failed Task.
+		if state.runtime.queues[&queue_name].executions[&item_id].participants[&participant_name]
+			.status == ItemParticipantStatus::RetryPending
+		{
+			return Ok(());
+		}
+		state.runtime.last_change_at = Some(Utc::now());
+		let outcome = classify_outcome(completion);
+
+		if completion.failed() {
+			let cancelled = task.status == TaskStatus::Cancelled
+				|| completion
+					.harness_failure
+					.as_deref()
+					.is_some_and(|r| r.to_ascii_lowercase().contains("cancel"));
+			if cancelled {
+				cancel_item_in_tx(
+					store,
+					tx,
+					&mut state,
+					root_thread_id,
+					&queue_name,
+					&item_id,
+					"Item Participant task was cancelled.",
+				)
+				.await?;
+			} else {
+				match outcome {
+					ItemOutcome::TransientFailure { error } => {
+						let attempts_so_far = state
+							.runtime
+							.queues
+							.get(&queue_name)
+							.and_then(|q| q.state.items.get(&item_id))
+							.map_or(MAX_ITEM_ATTEMPTS, |rec| rec.attempts);
+						if attempts_so_far < MAX_ITEM_ATTEMPTS {
+							if let Some(queue_rt) = state.runtime.queues.get_mut(&queue_name) {
+								if let Some(rec) = queue_rt.state.items.get_mut(&item_id) {
+									rec.attempts = attempts_so_far + 1;
+								}
+								if let Some(exec) = queue_rt.executions.get_mut(&item_id) {
+									exec.last_error = Some(error.clone());
+									if let Some(part) = exec.participants.get_mut(&participant_name)
+									{
+										part.status = ItemParticipantStatus::RetryPending;
+										part.wait_reason = Some(format!(
+											"Retrying after transient failure ({}/{MAX_ITEM_ATTEMPTS})",
+											part.attempts
+										));
+									}
+									exec.push_event(
+										"retry_scheduled",
+										Some(participant_name),
+										None,
+										None,
+										None,
+										None,
+										Some(error),
+									);
+								}
+							}
+						} else {
+							fail_item_in_tx(
+								store,
+								tx,
+								&mut state,
+								root_thread_id,
+								&queue_name,
+								&item_id,
+								&format!(
+									"Item failed after {attempts_so_far} attempts at {participant_name}: {error}"
+								),
+								false,
+							)
+							.await?;
+						}
+					}
+					acp @ (ItemOutcome::AcpSignInRequired { .. }
+					| ItemOutcome::AcpAllowanceExhausted { .. }
+					| ItemOutcome::AcpUnknownDisconnect { .. }) => {
+						let reason = match &acp {
+							ItemOutcome::AcpSignInRequired { .. } => {
+								"External Agent requires sign-in."
+							}
+							ItemOutcome::AcpAllowanceExhausted { reason, .. } => reason.as_str(),
+							ItemOutcome::AcpUnknownDisconnect { detail } => detail.as_str(),
+							_ => "External Agent unavailable.",
+						}
+						.to_owned();
+						if state.stream.is_some()
+							&& let Some(item_task) = state
+								.state
+								.queues
+								.get(&queue_name)
+								.and_then(|q| q.state.items.get(&item_id))
+								.filter(|rec| rec.status == QueueItemStatus::Running)
+								.and_then(|rec| rec.child_task_id)
+						{
+							state
+								.change(
+									&mut **tx,
+									JournalChange::Settled {
+										queue: queue_name.clone(),
+										item: item_id.clone(),
+										task: item_task,
+										outcome: JournalOutcome::from(acp),
+									},
+									format!("settled:acp:{queue_name}:{item_id}:{}", task.id),
+								)
+								.await?;
+							state.runtime.last_change_at = state.state.last_change_at;
+							let _ = sync_queue(&mut state, &queue_name)?;
+						} else if let Some(queue_rt) = state.runtime.queues.get_mut(&queue_name) {
+							let _ = queue_rt.on_item_settled(&item_id, acp, Utc::now());
+						}
+						if let Some(exec) = state
+							.runtime
+							.queues
+							.get_mut(&queue_name)
+							.and_then(|q| q.executions.get_mut(&item_id))
+						{
+							exec.phase = ItemPhase::WaitingForRecovery;
+							exec.last_error = Some(reason.clone());
+							if let Some(part) = exec.participants.get_mut(&participant_name) {
+								part.status = ItemParticipantStatus::RetryPending;
+								part.wait_reason = Some(reason.clone());
+							}
+						}
+						if let Some(conductor) = state.runtime.conductor {
+							notify_run_caused(
+								store,
+								tx,
+								conductor,
+								&format!(
+									"Work Queue {queue_name}/{item_id} needs recovery: {reason}"
+								),
+								format!(
+									"{}reconcile:{}",
+									aidash_domain::run_input::TEAM_NOTICE_PREFIX,
+									task.id
+								),
+								state.cause(),
+							)
+							.await?;
+						}
+					}
+					ItemOutcome::LogicalFailure { error } => {
+						fail_item_in_tx(
+							store,
+							tx,
+							&mut state,
+							root_thread_id,
+							&queue_name,
+							&item_id,
+							&error,
+							false,
+						)
+						.await?;
+					}
+					ItemOutcome::Completed { .. } => {}
+				}
+			}
+		} else {
+			// Normal Participant Run completion: check if Host Return (#1524) applies.
+			let tenant = &state.stream.as_ref().ok_or(Error::Forbidden)?.tenant;
+			let max_rounds =
+				crate::apps::identity::repositories::execution_settings::topology_max_rounds(
+					&mut **tx, tenant,
+				)
+				.await?;
+			let pinned_doc = state
+				.runtime
+				.queues
+				.get(&queue_name)
+				.and_then(|q| q.executions.get(&item_id))
+				.and_then(|e| e.document.clone())
+				.unwrap_or_else(|| state.document.clone());
+			let members = queue_members_in_doc(&pinned_doc, &queue_name).unwrap_or_default();
+
+			let mut host_return_error: Option<String> = None;
+			if let Some(exec) = state
+				.runtime
+				.queues
+				.get_mut(&queue_name)
+				.and_then(|q| q.executions.get_mut(&item_id))
+			{
+				if readings::waiting(exec, &participant_name) {
+					// A normal completion can never publish or replace a missing private draft.
+					if let Some(part) = exec.participants.get_mut(&participant_name) {
+						part.status = ItemParticipantStatus::RetryPending;
+					}
+					exec.last_error =
+						Some("The independent first reading was not submitted.".into());
+				} else if let Some(status) = status_without_host_return(exec, &participant_name) {
+					if let Some(part) = exec.participants.get_mut(&participant_name) {
+						part.status = status;
+						if status == ItemParticipantStatus::Completed {
+							part.wait_reason = None;
+						}
+					}
+				} else if completion.text.trim().is_empty() {
+					host_return_error = Some(format!(
+						"Participant {participant_name} ended without returning/passing work and produced empty output."
+					));
+				} else {
+					let held = exec.work.held_requests(&participant_name);
+					if held.len() > 1 {
+						host_return_error = Some(format!(
+							"Ambiguous Host Return for {participant_name}: holds multiple open requests without request_id."
+						));
+					} else if held.len() == 1 && held[0].asker.is_some() {
+						match exec
+							.work
+							.answer(&pinned_doc, &participant_name, &completion.text)
+						{
+							Ok(notices) => {
+								let rid = held[0].request_id.clone();
+								if let Some(id) = &rid {
+									exec.open_requests.retain(|r| r.request_id != *id);
+								} else {
+									exec.open_requests.retain(|r| r.target != participant_name);
+								}
+								exec.record_output(&participant_name, completion.text.clone());
+								exec.push_event(
+									"host_return",
+									Some(participant_name.clone()),
+									notices.first().and_then(|n| n.recipient.clone()),
+									None,
+									None,
+									rid,
+									Some(completion.text.clone()),
+								);
+								for notice in notices {
+									if notice.recipient.is_some() {
+										exec.pending_notices.push(PendingItemNotice {
+											recipient: notice.recipient,
+											messages: notice.messages,
+										});
+									}
+								}
+								if let Some(part) = exec.participants.get_mut(&participant_name) {
+									part.status = ItemParticipantStatus::Completed;
+									part.wait_reason = None;
+								}
+							}
+							Err(e) => host_return_error = Some(e.to_owned()),
+						}
+					} else {
+						let has_pass_route = pinned_doc
+							.threads
+							.iter()
+							.any(|t| t.pass.iter().any(|[from, _]| from == &participant_name));
+						if has_pass_route {
+							let before = exec.work.clone();
+							match exec.work.pass(
+								&pinned_doc,
+								&participant_name,
+								&completion.text,
+								None,
+								u64::from(max_rounds),
+							) {
+								// An open Ask handed outside the item could never be
+								// answered there; fail the Host Return like a refused Pass.
+								Ok(pass_res)
+									if exec
+										.work
+										.forwarded_ask_outside(&before, &members, &pass_res)
+										.is_some() =>
+								{
+									let holder = exec
+										.work
+										.forwarded_ask_outside(&before, &members, &pass_res)
+										.unwrap_or_default();
+									exec.work = before;
+									host_return_error = Some(format!(
+										"The Host Return would hand an open Ask to {holder:?}, outside the Work Queue item. Its answer could not return into the item."
+									));
+								}
+								Ok(pass_res) => {
+									let outside =
+										exec.work.stage_exit(&members, &pass_res, &completion.text);
+									let mut back_target: Option<(String, BTreeSet<String>)> = None;
+									for (thread_id, chosen) in &pass_res.destinations {
+										if let Some(thread) =
+											pinned_doc.threads.iter().find(|t| &t.id == thread_id)
+										{
+											for [from, to] in &thread.pass {
+												if from == &participant_name
+													&& chosen.contains(to) && !members.contains(to)
+													&& thread.back.iter().any(|b| {
+														b.pair
+															== [
+																participant_name.as_str(),
+																to.as_str(),
+															]
+													}) && let Some(dst_q) = pinned_doc
+													.load_balancing
+													.iter()
+													.find(|lb| lb.members.contains(to))
+													.map(|lb| lb.queue.clone())
+												{
+													let entry =
+														back_target.get_or_insert_with(|| {
+															(dst_q, BTreeSet::new())
+														});
+													entry.1.insert(to.clone());
+												}
+											}
+										}
+									}
+									if let Some((back_q, back_entries)) = back_target {
+										// Forward pieces of the same Pass wait for
+										// the Goal judgment and Fold.
+										let mut forward = outside;
+										let corrective = forward.split_holders(&back_entries);
+										exec.pending_cross_queue = Some(PendingCrossQueue {
+											from_queue: queue_name.clone(),
+											target_queue: back_q,
+											entries: back_entries,
+											is_back: true,
+											summary: completion.text.clone(),
+											work: corrective,
+											source_member: Some(participant_name.clone()),
+										});
+										if !forward.is_empty() {
+											exec.held_outside.stage_outputs(forward);
+										}
+									} else if !outside.is_empty() {
+										exec.held_outside.stage_outputs(outside);
+									}
+									exec.last_exit_participant = Some(participant_name.clone());
+									exec.record_output(&participant_name, completion.text.clone());
+									exec.push_event(
+										"host_return",
+										Some(participant_name.clone()),
+										pass_res
+											.destinations
+											.values()
+											.flat_map(|s| s.iter().cloned())
+											.next(),
+										pass_res.destinations.keys().next().cloned(),
+										exec.work.item_rounds().values().copied().max(),
+										None,
+										Some(completion.text.clone()),
+									);
+									for notice in pass_res.notices {
+										if let Some(rec) = &notice.recipient
+											&& members.contains(rec)
+										{
+											exec.pending_notices.push(PendingItemNotice {
+												recipient: notice.recipient,
+												messages: notice.messages,
+											});
+										}
+									}
+									if let Some(part) = exec.participants.get_mut(&participant_name)
+									{
+										part.status = ItemParticipantStatus::Completed;
+										part.wait_reason = None;
+									}
+								}
+								Err(e) => {
+									host_return_error = Some(format!(
+										"Ambiguous Host Return for {participant_name}: {e}"
+									));
+								}
+							}
+						} else if pinned_doc
+							.exit_points
+							.iter()
+							.any(|e| e == &participant_name)
+						{
+							match exec.work.release(&pinned_doc, &participant_name) {
+								Ok(_) => {
+									exec.last_exit_participant = Some(participant_name.clone());
+									exec.record_output(&participant_name, completion.text.clone());
+									exec.push_event(
+										"host_return",
+										Some(participant_name.clone()),
+										None,
+										None,
+										None,
+										None,
+										Some(completion.text.clone()),
+									);
+									if let Some(part) = exec.participants.get_mut(&participant_name)
+									{
+										part.status = ItemParticipantStatus::Completed;
+										part.wait_reason = None;
+									}
+								}
+								Err(e) => host_return_error = Some(e.to_owned()),
+							}
+						} else {
+							host_return_error = Some(format!(
+								"Participant {participant_name} finished without a valid pass or Exit Point return."
+							));
+						}
+					}
+				}
+
+				if host_return_error.is_none()
+					&& exec.phase == ItemPhase::Running
+					&& exec.work.is_empty()
+					&& exec.open_requests.is_empty()
+					&& !exec.participants.values().any(|p| {
+						matches!(
+							p.status,
+							ItemParticipantStatus::Working | ItemParticipantStatus::RetryPending
+						)
+					}) {
+					exec.phase = if exec.pending_cross_queue.is_some() {
+						ItemPhase::ReadyForCrossQueue
+					} else {
+						ItemPhase::ReadyToJudge
+					};
+				}
+			}
+
+			if let Some(err) = host_return_error {
+				fail_item_in_tx(
+					store,
+					tx,
+					&mut state,
+					root_thread_id,
+					&queue_name,
+					&item_id,
+					&err,
+					false,
+				)
+				.await?;
+			}
+		}
+
+		maybe_finish_card_in_tx(store, tx, root_thread_id, &mut state).await?;
+		persist_state_in_tx(&mut **tx, root_thread_id, &mut state).await?;
+		waits::clear(tx, task.id).await?;
+		return Ok(());
+	}
+
+	// Case B: The Item Task (`child_task_id`) itself completed or failed (via Judge/Fold/Cancel).
+	let outcome = classify_outcome(completion);
+	state.runtime.last_change_at = Some(chrono::Utc::now());
+
+	// Legacy fallback if this Item had no `ItemExecution` record yet.
+	let has_execution = state
+		.runtime
+		.queues
+		.get(&queue_name)
+		.is_some_and(|q| q.executions.contains_key(&item_id));
+	if !has_execution {
+		let decision = if state.stream.is_some()
+			&& state
+				.state
+				.queues
+				.get(&queue_name)
+				.and_then(|q| q.state.items.get(&item_id))
+				.is_some_and(|i| {
+					i.status == QueueItemStatus::Running && i.child_task_id == Some(task.id)
+				}) {
+			let prior_hold = state.state.queues[&queue_name].state.sign_in_hold.clone();
+			let settled = JournalOutcome::from(outcome.clone());
+			state
+				.change(
+					&mut **tx,
+					JournalChange::Settled {
+						queue: queue_name.clone(),
+						item: item_id.clone(),
+						task: task.id,
+						outcome: settled.clone(),
+					},
+					format!("settled:{}", task.id),
+				)
+				.await?;
+			state.runtime.last_change_at = state.state.last_change_at;
+			sync_queue(&mut state, &queue_name)?;
+			let queue_rt = &state.runtime.queues[&queue_name];
+			let cancelled_items = newly_circuit_cancelled(queue_rt, &item_id, &state.runtime.work);
+			settlement_effects(
+				&queue_rt.state,
+				&item_id,
+				&settled,
+				prior_hold.as_ref(),
+				cancelled_items,
+			)
+		} else {
+			let queue_rt = state
+				.runtime
+				.queues
+				.get_mut(&queue_name)
+				.ok_or(Error::Forbidden)?;
+			queue_rt.on_item_settled(&item_id, outcome, Utc::now())
+		};
+		let mut waves = Vec::new();
+		if let Some(manifest) = decision.wave_completed {
+			waves.push((item_id, manifest));
+		}
+		{
+			let queue = &state.runtime.queues[&queue_name].state;
+			for id in decision.cancelled_items {
+				let item = &queue.items[&id];
+				if state.runtime.work.holds_item(&item.entry, &id)
+					|| queue.wave_complete(&item.wave)
+				{
+					waves.push((id, queue.manifest(&item.wave)));
+				}
+			}
+		}
+		let mut seen_waves = BTreeSet::new();
+		for (w_item_id, manifest) in &waves {
+			let queue_rt = &state.runtime.queues[&queue_name];
+			let item = &queue_rt.state.items[w_item_id];
+			let w_waiter = queue_rt
+				.wave_waiters
+				.get(&item.wave)
+				.cloned()
+				.unwrap_or_else(|| queue_rt.waiter.clone());
+			if state.runtime.work.holds_item(&item.entry, w_item_id) {
+				let tenant = &state.stream.as_ref().ok_or(Error::Forbidden)?.tenant;
+				let max_rounds =
+					crate::apps::identity::repositories::execution_settings::topology_max_rounds(
+						&mut **tx, tenant,
+					)
+					.await?;
+				let mut content = manifest_content(manifest)?;
+				if item.status == QueueItemStatus::Completed
+					&& let Some(pass) = &item.pass
+				{
+					content.push_str("\n\n");
+					content.push_str(&pass.content);
+				}
+				let item = item.clone();
+				let pass = state
+					.runtime
+					.work
+					.settle_queue(&state.document, &item, &content, u64::from(max_rounds))
+					.map_err(|e| Error::Refused(e.into()))?;
+				state.runtime.work.drop_bound_item(w_item_id);
+				if state.stream.is_some()
+					&& state.state.work.holds_item(&item.entry, w_item_id)
+					&& state
+						.state
+						.queues
+						.get(&queue_name)
+						.and_then(|q| q.state.items.get(w_item_id))
+						.is_some_and(|row| row.status.is_terminal())
+				{
+					let _ = state
+						.change(
+							&mut **tx,
+							JournalChange::QueueDelivered {
+								queue: queue_name.clone(),
+								item: w_item_id.clone(),
+								content: content.clone(),
+								max_rounds: u64::from(max_rounds),
+							},
+							format!("queue-delivered:{queue_name}:{w_item_id}"),
+						)
+						.await?;
+				}
+				for link in pass.destinations.keys() {
+					let thread = *state.runtime.links.get(link).ok_or(Error::Forbidden)?;
+					Message::append_caused(
+						&mut **tx,
+						thread,
+						"system",
+						&content,
+						&format!("queue-pass:{root_thread_id}:{queue_name}:{w_item_id}:{thread}"),
+						None,
+						state.cause(),
+					)
+					.await?;
+				}
+				for (i, stop) in pass.ceilings_reached.into_iter().enumerate() {
+					let thread = *state
+						.runtime
+						.links
+						.get(&stop.thread)
+						.ok_or(Error::Forbidden)?;
+					let notice = stop.message();
+					let key =
+						format!("queue-wave-ceiling:{root_thread_id}:{queue_name}:{w_item_id}:{i}");
+					Message::append_caused(
+						&mut **tx,
+						thread,
+						"system",
+						&notice,
+						&key,
+						None,
+						state.cause(),
+					)
+					.await?;
+					if let Some(conductor) = state.runtime.conductor {
+						notify_run_caused(
+							store,
+							tx,
+							conductor,
+							&notice,
+							format!("{}{key}", aidash_domain::run_input::TEAM_NOTICE_PREFIX),
+							state.cause(),
+						)
+						.await?;
+					}
+				}
+				let _ = enqueue_pass_notices(&mut state, &pass.notices, task.id, None, None)?;
+				outbox::deliver_or_defer_pass_notices(
+					store,
+					tx,
+					&mut state,
+					root_thread_id,
+					&queue_name,
+					w_item_id,
+					pass.notices,
+				)
+				.await?;
+				if seen_waves.insert(manifest.wave.clone()) {
+					store
+						.event(
+							tx,
+							Some(root_thread_id),
+							"work_queue.wave_completed",
+							json!(manifest),
+						)
+						.await?;
+				}
+			} else if seen_waves.insert(manifest.wave.clone()) {
+				deliver_manifest_in(store, tx, &state, w_waiter.as_deref(), manifest).await?;
+				store
+					.event(
+						tx,
+						Some(root_thread_id),
+						"work_queue.wave_completed",
+						json!(manifest),
+					)
+					.await?;
+			}
+		}
+		teams::complete_draining_members(store, tx, &mut state).await?;
+		maybe_finish_card_in_tx(store, tx, root_thread_id, &mut state).await?;
+		persist_state_in_tx(&mut **tx, root_thread_id, &mut state).await?;
+		waits::clear(tx, task.id).await?;
+		return Ok(());
+	}
+
+	let cancelled = task.status == TaskStatus::Cancelled
+		|| completion
+			.harness_failure
+			.as_deref()
+			.is_some_and(|r| r.to_ascii_lowercase().contains("cancel"));
+	if cancelled {
+		cancel_item_in_tx(
+			store,
+			tx,
+			&mut state,
+			root_thread_id,
+			&queue_name,
+			&item_id,
+			"Work Queue Item task was cancelled.",
+		)
+		.await?;
+		maybe_finish_card_in_tx(store, tx, root_thread_id, &mut state).await?;
+		persist_state_in_tx(&mut **tx, root_thread_id, &mut state).await?;
+		waits::clear(tx, task.id).await?;
+		return Ok(());
+	}
+
+	let (decision, waiter, cross_queue, held_outside, pinned_doc, entry_primary, had_fold_conflict) = {
+		let queue_rt = state
+			.runtime
+			.queues
+			.get_mut(&queue_name)
+			.ok_or(Error::Forbidden)?;
+		let wave = queue_rt
+			.state
+			.items
+			.get(&item_id)
+			.map(|i| i.wave.clone())
+			.unwrap_or_default();
+		let entry_primary = queue_rt
+			.state
+			.items
+			.get(&item_id)
+			.map(|i| i.entry.clone())
+			.unwrap_or_default();
+		let waiter = queue_rt
+			.wave_waiters
+			.get(&wave)
+			.cloned()
+			.unwrap_or_else(|| queue_rt.waiter.clone());
+
+		let mut conflict_msg: Option<String> = None;
+		let mut fail_msg: Option<String> = None;
+		match &outcome {
+			ItemOutcome::Completed {
+				fold_conflict: Some(conflict),
+				..
+			} => {
+				conflict_msg = Some(conflict.clone());
+			}
+			ItemOutcome::Completed {
+				fold_conflict: None,
+				..
+			} => {}
+			ItemOutcome::LogicalFailure { error } | ItemOutcome::TransientFailure { error } => {
+				fail_msg = Some(error.clone());
+			}
+			ItemOutcome::AcpSignInRequired { .. } => {
+				fail_msg = Some("External Agent requires sign-in.".into());
+			}
+			ItemOutcome::AcpAllowanceExhausted { reason, .. } => {
+				fail_msg = Some(reason.clone());
+			}
+			ItemOutcome::AcpUnknownDisconnect { detail } => {
+				fail_msg = Some(detail.clone());
+			}
+		}
+
+		let decision = if state.stream.is_some()
+			&& state
+				.state
+				.queues
+				.get(&queue_name)
+				.and_then(|q| q.state.items.get(&item_id))
+				.is_some_and(|i| {
+					i.status == QueueItemStatus::Running && i.child_task_id == Some(task.id)
+				}) {
+			let prior_hold = state.state.queues[&queue_name].state.sign_in_hold.clone();
+			let settled = JournalOutcome::from(outcome.clone());
+			state
+				.change(
+					&mut **tx,
+					JournalChange::Settled {
+						queue: queue_name.clone(),
+						item: item_id.clone(),
+						task: task.id,
+						outcome: settled.clone(),
+					},
+					format!("settled:{}", task.id),
+				)
+				.await?;
+			state.runtime.last_change_at = state.state.last_change_at;
+			sync_queue(&mut state, &queue_name)?;
+			let queue_rt = &state.runtime.queues[&queue_name];
+			let cancelled_items = newly_circuit_cancelled(queue_rt, &item_id, &state.runtime.work);
+			settlement_effects(
+				&queue_rt.state,
+				&item_id,
+				&settled,
+				prior_hold.as_ref(),
+				cancelled_items,
+			)
+		} else {
+			let queue_rt = state
+				.runtime
+				.queues
+				.get_mut(&queue_name)
+				.ok_or(Error::Forbidden)?;
+			queue_rt.on_item_settled(&item_id, outcome.clone(), Utc::now())
+		};
+		let queue_rt = state
+			.runtime
+			.queues
+			.get_mut(&queue_name)
+			.ok_or(Error::Forbidden)?;
+		let (cross_queue, held_outside, pinned_doc) =
+			if let Some(exec) = queue_rt.executions.get_mut(&item_id) {
+				let doc = exec
+					.document
+					.clone()
+					.unwrap_or_else(|| state.document.clone());
+				if let Some(conflict) = &conflict_msg {
+					exec.phase = ItemPhase::Failed;
+					exec.last_error = Some(conflict.clone());
+					exec.held_outside = Default::default();
+					exec.pending_cross_queue = None;
+					exec.initial_work = None;
+					exec.push_event(
+						"fold_conflict",
+						None,
+						None,
+						None,
+						None,
+						None,
+						Some(conflict.clone()),
+					);
+					(None, Default::default(), doc)
+				} else if let Some(err) = &fail_msg {
+					exec.phase = ItemPhase::Failed;
+					exec.last_error = Some(err.clone());
+					exec.held_outside = Default::default();
+					exec.pending_cross_queue = None;
+					exec.initial_work = None;
+					exec.push_event("fail", None, None, None, None, None, Some(err.clone()));
+					(None, Default::default(), doc)
+				} else {
+					exec.phase = ItemPhase::Completed;
+					exec.initial_work = None;
+					exec.push_event("complete", None, None, None, None, None, None);
+					deliveries::label(exec);
+					(
+						exec.pending_cross_queue.take(),
+						std::mem::take(&mut exec.held_outside),
+						doc,
+					)
+				}
+			} else {
+				(None, Default::default(), state.document.clone())
+			};
+
+		(
+			decision,
+			waiter,
+			cross_queue,
+			held_outside,
+			pinned_doc,
+			entry_primary,
+			conflict_msg.or(fail_msg),
+		)
+	};
+
+	store
+		.event(
+			tx,
+			Some(root_thread_id),
+			"work_queue.item_settled",
+			json!({
+				"queue": queue_name,
+				"item_id": item_id,
+				"task_id": task.id,
+				"circuit_broken": decision.circuit_broken,
+				"emit_sign_in_prompt": decision.emit_sign_in_prompt,
+				"should_dispatch_more": decision.should_dispatch_more,
+			}),
+		)
+		.await?;
+
+	if let Some(err) = had_fold_conflict {
+		state.runtime.work.drop_bound_item(&item_id);
+		if let Some(conductor) = state.runtime.conductor {
+			notify_run_caused(
+				store,
+				tx,
+				conductor,
+				&format!(
+					"Work Queue {:?} item {:?} did not settle: {err}",
+					queue_name, item_id
+				),
+				format!("wq-fold-fail:{root_thread_id}:{queue_name}:{item_id}"),
+				state.cause(),
+			)
+			.await?;
+		}
+		let mut seen_waves = BTreeSet::new();
+		if let Some(manifest) = &decision.wave_completed {
+			deliver_manifest_in(store, tx, &state, waiter.as_deref(), manifest).await?;
+			store
+				.event(
+					tx,
+					Some(root_thread_id),
+					"work_queue.wave_completed",
+					json!(manifest),
+				)
+				.await?;
+			seen_waves.insert(manifest.wave.clone());
+		}
+		settle_circuit_cancelled_items_in_tx(
+			store,
+			tx,
+			&mut state,
+			root_thread_id,
+			&queue_name,
+			&decision.cancelled_items,
+			seen_waves,
+		)
+		.await?;
+		missing_result(
+			store,
+			tx,
+			&mut state,
+			root_thread_id,
+			&queue_name,
+			&item_id,
+			&err,
+		)
+		.await?;
+		maybe_finish_card_in_tx(store, tx, root_thread_id, &mut state).await?;
+		persist_state_in_tx(&mut **tx, root_thread_id, &mut state).await?;
+		waits::clear(tx, task.id).await?;
+		return Ok(());
+	}
+
+	// Fold succeeded! Release staged cross-queue / outside deliverables immediately per item.
+	if let Some(cross) = cross_queue {
+		let notices: Vec<Notice> = cross
+			.entries
+			.iter()
+			.map(|entry| Notice {
+				recipient: Some(entry.clone()),
+				messages: vec![cross.summary.clone()],
+			})
+			.collect();
+		let _ = enqueue_pass_notices(
+			&mut state,
+			&notices,
+			task.id,
+			Some(&cross.work),
+			Some(ItemSourceLink {
+				from_queue: Some(queue_name.clone()),
+				from_item_id: Some(item_id.clone()),
+				member: cross.source_member,
+				is_back: cross.is_back,
+			}),
+		)?;
+	} else if !held_outside.is_empty() {
+		let notices = state
+			.runtime
+			.work
+			.settle_outside(&pinned_doc, &item_id, held_outside);
+		let _ = enqueue_pass_notices(
+			&mut state,
+			&notices,
+			task.id,
+			None,
+			Some(ItemSourceLink {
+				from_queue: Some(queue_name.clone()),
+				from_item_id: Some(item_id.clone()),
+				member: None,
+				is_back: false,
+			}),
+		)?;
+		outbox::deliver_or_defer_item_notices(
+			store,
+			tx,
+			&mut state,
+			root_thread_id,
+			&queue_name,
+			&item_id,
+			notices,
+		)
+		.await?;
+	}
+
+	if let Some(manifest) = &decision.wave_completed {
+		if state.runtime.work.holds_item(&entry_primary, &item_id) {
+			let tenant = &state.stream.as_ref().ok_or(Error::Forbidden)?.tenant;
+			let max_rounds =
+				crate::apps::identity::repositories::execution_settings::topology_max_rounds(
+					&mut **tx, tenant,
+				)
+				.await?;
+			let item = state.runtime.queues[&queue_name].state.items[&item_id].clone();
+			let mut content = completion.text.clone();
+			if content.trim().is_empty() {
+				content = manifest_content(manifest)?;
+			}
+			if item.status == QueueItemStatus::Completed
+				&& let Some(pass) = &item.pass
+			{
+				content.push_str("\n\n");
+				content.push_str(&pass.content);
+			}
+			let pass = state
+				.runtime
+				.work
+				.settle_queue(&pinned_doc, &item, &content, u64::from(max_rounds))
+				.map_err(|e| Error::Refused(e.into()))?;
+			state.runtime.work.drop_bound_item(&item_id);
+			if state.stream.is_some()
+				&& state.state.work.holds_item(&item.entry, &item_id)
+				&& state
+					.state
+					.queues
+					.get(&queue_name)
+					.and_then(|q| q.state.items.get(&item_id))
+					.is_some_and(|row| row.status.is_terminal())
+			{
+				let _ = state
+					.change(
+						&mut **tx,
+						JournalChange::QueueDelivered {
+							queue: queue_name.clone(),
+							item: item_id.clone(),
+							content: content.clone(),
+							max_rounds: u64::from(max_rounds),
+						},
+						format!("queue-delivered:{queue_name}:{item_id}"),
+					)
+					.await?;
+			}
+			for link in pass.destinations.keys() {
+				let thread = *state.runtime.links.get(link).ok_or(Error::Forbidden)?;
+				Message::append_caused(
+					&mut **tx,
+					thread,
+					"system",
+					&content,
+					&format!("queue-pass:{root_thread_id}:{queue_name}:{item_id}:{thread}"),
+					None,
+					state.cause(),
+				)
+				.await?;
+			}
+			for (i, stop) in pass.ceilings_reached.into_iter().enumerate() {
+				let thread = *state
+					.runtime
+					.links
+					.get(&stop.thread)
+					.ok_or(Error::Forbidden)?;
+				let notice = stop.message();
+				let key = format!("queue-wave-ceiling:{root_thread_id}:{queue_name}:{item_id}:{i}");
+				Message::append_caused(
+					&mut **tx,
+					thread,
+					"system",
+					&notice,
+					&key,
+					None,
+					state.cause(),
+				)
+				.await?;
+				if let Some(conductor) = state.runtime.conductor {
+					notify_run_caused(
+						store,
+						tx,
+						conductor,
+						&notice,
+						format!("{}{key}", aidash_domain::run_input::TEAM_NOTICE_PREFIX),
+						state.cause(),
+					)
+					.await?;
+				}
+			}
+			let _ = enqueue_pass_notices(&mut state, &pass.notices, task.id, None, None)?;
+			outbox::deliver_or_defer_pass_notices(
+				store,
+				tx,
+				&mut state,
+				root_thread_id,
+				&queue_name,
+				&item_id,
+				pass.notices,
+			)
+			.await?;
+		} else {
+			state.runtime.work.drop_bound_item(&item_id);
+			deliver_manifest_in(store, tx, &state, waiter.as_deref(), manifest).await?;
+		}
+		store
+			.event(
+				tx,
+				Some(root_thread_id),
+				"work_queue.wave_completed",
+				json!(manifest),
+			)
+			.await?;
+	}
+
+	// Clean up draining members that no active item references anymore.
+	teams::complete_draining_members(store, tx, &mut state).await?;
+
+	// The last item may end the planned Task.
+	maybe_finish_card_in_tx(store, tx, root_thread_id, &mut state).await?;
+
+	persist_state_in_tx(&mut **tx, root_thread_id, &mut state).await?;
+	// The Task ended, so any capacity wait left for it is stale.
+	waits::clear(tx, task.id).await?;
+	Ok(())
+}
+
+fn manifest_content(manifest: &AggregatedManifest) -> Result<String> {
+	Ok(format!(
+		"Work Queue {:?} wave {:?} settled:\n{}",
+		manifest.queue,
+		manifest.wave,
+		serde_json::to_string_pretty(manifest)?
+	))
+}
+
+async fn deliver_manifest_in(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	state: &Saved,
+	waiter: Option<&str>,
+	manifest: &AggregatedManifest,
+) -> Result<()> {
+	// A Pass has a source Task but no submitter awaiting a manifest.
+	// Its result already follows the declared routes. A source wave has
+	// neither a waiter nor a source Task and belongs to the Conductor.
+	if waiter.is_none()
+		&& let Some(queue) = state.runtime.queues.get(&manifest.queue)
+		&& manifest.items.iter().any(|item| {
+			queue
+				.state
+				.items
+				.get(&item.item_id)
+				.is_some_and(|record| record.source_task_id.is_some())
+		}) {
+		return Ok(());
+	}
+	let target_run = match waiter {
+		Some(id) => state
+			.runtime
+			.members
+			.get(id)
+			.and_then(|m| m.run)
+			.or_else(|| state.runtime.draining_members.get(id).and_then(|m| m.run)),
+		None => state.runtime.conductor,
+	};
+	let Some(run_id) = target_run else {
+		return Ok(());
+	};
+	let content = manifest_content(manifest)?;
+	let key = format!(
+		"{}{}:wq:{}:{}",
+		aidash_domain::run_input::TEAM_NOTICE_PREFIX,
+		run_id,
+		manifest.queue,
+		manifest.wave
+	);
+	notify_run_caused(store, tx, run_id, &content, key, state.cause()).await
+}
+
+/// Put the notice into the receiver's Thread and admit it to the input ledger
+/// of `run_id`, which a team wait treats as a reason to wake.
+#[allow(dead_code)]
+pub(super) async fn notify_run(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	run_id: Uuid,
+	content: &str,
+	key: String,
+) -> Result<()> {
+	notify_run_caused(store, tx, run_id, content, key, None).await
+}
+
+async fn notify_run_caused(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	run_id: Uuid,
+	content: &str,
+	key: String,
+	cause: Option<(i64, &str, Uuid)>,
+) -> Result<()> {
+	let receiver = RunInput::queue_receiver(&mut **tx, run_id).await?;
+	if crate::apps::execution::services::input_ledger::closing(&receiver) {
+		return Ok(());
+	}
+	let thread = notice_thread(&mut **tx, store.deployment.as_str(), &receiver).await?;
+	let limit = 1_048_576_usize.max(content.len().saturating_add(4096));
+	let (message, _) =
+		Message::append_caused(&mut **tx, thread, "system", content, &key, None, cause).await?;
+	RunInput::team_message(
+		&mut **tx,
+		store.deployment.as_str(),
+		run_id,
+		&message,
+		&key,
+		limit,
+	)
+	.await?;
+	crate::apps::identity::models::AuthorizationRunRead::record_sources(
+		&mut **tx,
+		run_id,
+		message.thread_id,
+		&[("message".into(), message.id)],
+	)
+	.await?;
+	Ok(())
+}
+
+/// The Thread where a system notice for `run` must live so the Run can read
+/// it (#1530). A local Run reads its own Thread. A remote Run's Thread belongs
+/// to another Deployment, so its notices go to the local Thread that admitted
+/// it. A Card or member Thread is never a valid destination for another Run.
+pub(super) async fn notice_thread(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	deployment: &str,
+	run: &aidash_domain::Run,
+) -> Result<Uuid> {
+	if run.is_local(deployment) {
+		return Ok(run.thread_id);
+	}
+	native::query_scalar(
+		&Query::select()
+			.column("id")
+			.from("threads")
+			.and_where(Expr::col("incoming_admission").eq(Expr::value(run.id)))
+			.and_where(Expr::col("deleted_at").is_null())
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *tx)
+	.await
+}
+
+/// Put a system notice into the receiving Run's Thread and admit it to the
+/// input ledger of `run_id`, which a team wait treats as a reason to wake.
+pub(super) async fn deliver_notice_in(
+	store: &Store,
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	run_id: Uuid,
+	content: &str,
+	key: String,
+	cause: Option<(i64, &str, Uuid)>,
+) -> Result<()> {
+	let receiver = RunInput::locked_run(&mut *tx, run_id).await?;
+	let thread = notice_thread(&mut *tx, store.deployment.as_str(), &receiver).await?;
+	let limit = 1_048_576_usize.max(content.len().saturating_add(4096));
+	let (message, _) =
+		Message::append_caused(&mut *tx, thread, "system", content, &key, None, cause).await?;
+	RunInput::team_message(
+		&mut *tx,
+		store.deployment.as_str(),
+		run_id,
+		&message,
+		&key,
+		limit,
+	)
+	.await?;
+	crate::apps::identity::models::AuthorizationRunRead::record_sources(
+		&mut *tx,
+		run_id,
+		message.thread_id,
+		&[("message".into(), message.id)],
+	)
+	.await?;
+	Ok(())
+}
+
+/// Reserve the source Task and its exact executor before contacting the peer.
+/// A retry reuses both, even if the peer already accepted the grant.
+async fn prepare_node_deliveries(
+	access: &mut Access,
+	f: &Federation,
+	creator: &Run,
+	card: Uuid,
+	state: &mut Saved,
+) -> Result<BTreeMap<String, PendingNode>> {
+	if state.runtime.pending_nodes.is_empty() || state.runtime.stopped.is_some() {
+		return Ok(BTreeMap::new());
+	}
+	let root = crate::apps::workspaces::repositories::conducted::latest_root(access, card)
+		.await?
+		.ok_or(Error::Forbidden)?;
+	for (key, delivery) in state.runtime.pending_nodes.clone() {
+		let PendingNode::Notice {
+			seat,
+			target,
+			content,
+		} = delivery
+		else {
+			continue;
+		};
+		let Some(Participant::Node { node, agent, .. }) =
+			state.document.participants.iter().find(|p| p.id() == seat)
+		else {
+			return Err(Error::Forbidden);
+		};
+		if NodeAddress::parse(node)? != target {
+			return Err(Error::Forbidden);
+		}
+		let agent = agent
+			.as_deref()
+			.map(|raw| {
+				EntityRef::parse_short(raw)
+					.filter(|reference| !reference.is_latest())
+					.ok_or(Error::Forbidden)
+			})
+			.transpose()?;
+		// A Host Return reaching a Node pins each Completion Message and its
+		// files (ADR 0216). Read them before NodeBound marks the pieces sent.
+		let inputs = state.runtime.work.node_inputs(&seat, Some(&key), &[]);
+		let (task, model) = nodes::handoff(
+			access,
+			f,
+			creator,
+			&root,
+			&target,
+			&key,
+			&content,
+			&seat,
+			state.revision,
+			&inputs,
+			deliveries::node_references(&state.runtime, &key),
+			state.cause(),
+			agent.as_ref(),
+		)
+		.await?;
+		deliveries::reserve_node(&mut state.runtime, &key, task.id);
+		state
+			.change(
+				&mut **access.tx,
+				JournalChange::Routed(Route::NodeBound {
+					participant: seat,
+					task: task.id,
+					queue_key: Some(key.clone()),
+				}),
+				format!("node-bound:{}", task.id),
+			)
+			.await?;
+		state
+			.change(
+				&mut **access.tx,
+				JournalChange::NodeDelivery {
+					key,
+					delivery: Some(Box::new(PendingNode::Dispatch {
+						task: task.id,
+						target,
+						model,
+						agent: agent.unwrap_or_else(nodes::executor),
+					})),
+				},
+				format!("queue-node-dispatch:{}", task.id),
+			)
+			.await?;
+	}
+	state.persist_in(&mut **access.tx, card).await?;
+	Ok(std::mem::take(&mut state.runtime.pending_nodes))
+}
+
+async fn dispatch_node(
+	f: &Federation,
+	creator: &Run,
+	card: Uuid,
+	key: String,
+	delivery: PendingNode,
+) -> Result<()> {
+	let PendingNode::Dispatch {
+		task,
+		target,
+		model,
+		agent,
+	} = delivery
+	else {
+		return Err(Error::Forbidden);
+	};
+	let guard = super::super::DeliveryGuard::begin(f, &creator.metadata()).await?;
+	let result = async {
+		let authority = guard.local_authority().ok_or(Error::Forbidden)?;
+		authority
+			.delegate_selected(
+				f,
+				creator,
+				task,
+				&target.to_string(),
+				&agent,
+				model.as_ref(),
+			)
+			.await?;
+		// The peer call released the lease. Only acknowledge the same grant
+		// in a fresh Journal view, leaving concurrent deliveries intact.
+		let mut access = authority.access.write().await;
+		if teams::root_is_open(&mut access, card).await?
+			&& let Some(mut state) = super::saved(&mut access, card).await?
+			&& let Some(PendingNode::Dispatch { task: id, .. }) =
+				state.runtime.pending_nodes.get(&key)
+			&& *id == task
+		{
+			deliveries::acknowledge_node(&mut state.runtime, &key, task);
+			state.persist_in(&mut **access.tx, card).await?;
+			state
+				.change(
+					&mut **access.tx,
+					JournalChange::NodeDelivery {
+						key,
+						delivery: None,
+					},
+					format!("queue-node-ack:{task}"),
+				)
+				.await?;
+		}
+		Ok(())
+	}
+	.await;
+	guard.finish(result).await
+}
+
+/// Dispatch any remaining `Pending` items after a child Task settles and frees
+/// concurrency slots.
+pub(crate) fn dispatch_pending_for_thread<'a>(
+	f: &'a Federation,
+	scope: &'a aidash_application::tenancy::TenancyScope,
+	thread_id: Uuid,
+) -> futures_util::future::BoxFuture<'a, Result<()>> {
+	Box::pin(dispatch_pending_for_thread_inner(f, scope, thread_id))
+}
+
+async fn dispatch_pending_for_thread_inner(
+	f: &Federation,
+	scope: &aidash_application::tenancy::TenancyScope,
+	thread_id: Uuid,
+) -> Result<()> {
+	let (card_thread, subnode_creator): (Option<Uuid>, Option<Uuid>) = {
+		let mut tx = f.store.pool.begin(scope).await?;
+		let card: Option<Uuid> = native::query_scalar(
+			&Query::select()
+				.column(Alias::new("card_thread_id"))
+				.from(Alias::new("threads"))
+				.and_where(Expr::col("id").eq(Expr::value(thread_id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut *tx)
+		.await?
+		.flatten();
+		let creator = if card.is_some() {
+			native::query_scalar(
+				&Query::select()
+					.column(Alias::new("creator_run_id"))
+					.from(Alias::new("subnodes"))
+					.and_where(Expr::col("thread_id").eq(Expr::value(thread_id)))
+					.and_where(Expr::col("state").eq("active"))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut *tx)
+			.await?
+		} else {
+			None
+		};
+		tx.commit().await?;
+		(card, creator)
+	};
+	let (Some(root_thread_id), Some(creator_run_id)) = (card_thread, subnode_creator) else {
+		return Ok(());
+	};
+	card_pass(f, scope, root_thread_id, creator_run_id, None).await
+}
+
+/// One pass over a Subnode's Work Queues. During evaluation,
+/// first read each queue's signals and scale it (#1403), then start the items
+/// the queue now admits.
+async fn card_pass(
+	f: &Federation,
+	scope: &aidash_application::tenancy::TenancyScope,
+	root_thread_id: Uuid,
+	creator_run_id: Uuid,
+	evaluate_at: Option<DateTime<Utc>>,
+) -> Result<()> {
+	use crate::apps::execution::models::subnode_journal::batch;
+	batch::retry!(async {
+		subnode_pass_once(f, scope, root_thread_id, creator_run_id, evaluate_at).await
+	})
+	.await
+}
+async fn subnode_pass_once(
+	f: &Federation,
+	scope: &aidash_application::tenancy::TenancyScope,
+	root_thread_id: Uuid,
+	creator_run_id: Uuid,
+	evaluate_at: Option<DateTime<Utc>>,
+) -> Result<()> {
+	use crate::apps::execution::models::subnode_journal::batch;
+	let creator_run = match f.store.run(scope, creator_run_id).await {
+		Ok(run) => run,
+		Err(Error::NotFound(_)) => return Ok(()),
+		Err(e) => return Err(e),
+	};
+	let Some(mut access) =
+		super::super::access_for_run(&f.store, &creator_run.metadata(), true).await?
+	else {
+		return Ok(());
+	};
+	// Scaling changes are counted only once the pass commits (#1455).
+	let mut changes: Vec<(String, ScalingChange)> = Vec::new();
+	let result: Result<BTreeMap<String, PendingNode>> = async {
+		batch::begin(&mut **access.tx).await?;
+		if !teams::root_is_open(&mut access, root_thread_id).await? {
+			return Ok(BTreeMap::new());
+		}
+		let Some(mut state) = super::saved(&mut access, root_thread_id).await? else {
+			return Ok(BTreeMap::new());
+		};
+		let outbox_changed =
+			outbox::reconcile(&mut access, &f.store, root_thread_id, &mut state).await?;
+		if let Some(now) = evaluate_at {
+			deliveries::recheck(&mut access, f, scope, &mut state).await?;
+			let tenant = access.identity.tenant.clone();
+			let mut observations = Vec::new();
+			for queue_rt in state.runtime.queues.values_mut() {
+				let (change, signals) =
+					evaluate_queue(access.tx.native_mut(), &tenant, queue_rt, now).await?;
+				if let Some(signals) = signals {
+					observations.push(JournalChange::Evaluated {
+						queue: queue_rt.state.queue.clone(),
+						signals,
+						capacity_waiting: queue_rt.capacity_waiting,
+					});
+				}
+				changes.push((queue_rt.state.queue.clone(), change));
+			}
+			for observation in observations {
+				let key = format!("evaluate:{}:{}", now, state.state.sequence);
+				let (event, _) = state
+					.append(&mut **access.tx, observation, key, None, now)
+					.await?;
+				if matches!(event.change, JournalChange::Refused(_)) {
+					return Err(Error::Conflict("Work Queue evaluation raced".into()));
+				}
+			}
+		}
+		let pending_queues: Vec<_> = state
+			.runtime
+			.queues
+			.iter()
+			.filter(|(_, q)| q.state.runnable_count() > 0)
+			.map(|(name, _)| name.clone())
+			.collect();
+		for queue_name in pending_queues {
+			let key = format!("wq-next:{}:{queue_name}", creator_run.id);
+			dispatch_queue_batch_at(
+				&mut access,
+				f,
+				&mut state,
+				&creator_run,
+				&queue_name,
+				&key,
+				evaluate_at.unwrap_or_else(Utc::now),
+			)
+			.await?;
+		}
+		if outbox_changed || !state.runtime.queues.is_empty() {
+			expert::recheck(&mut access, f, &mut state, root_thread_id).await?;
+			persist_state_in_tx(&mut **access.tx, root_thread_id, &mut state).await?;
+		}
+		prepare_node_deliveries(&mut access, f, &creator_run, root_thread_id, &mut state).await
+	}
+	.await;
+	let result = batch::finish(&mut **access.tx, result).await;
+	let dispatches = access.finish(result).await?;
+	for (queue, change) in changes {
+		emit_scale_change(&queue, change);
+	}
+	for (key, delivery) in dispatches {
+		dispatch_node(f, &creator_run, root_thread_id, key, delivery).await?;
+	}
+	judge::settle_ready_items(f, scope, root_thread_id, evaluate_at.is_some()).await?;
+	Ok(())
+}
+
+/// How often the server evaluates the Work Queues that have items to scale or
+/// start (#1403 decision 18).
+pub(crate) const EVALUATION_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+/// The longest a pass reads back, however long a queue went unevaluated.
+const MAX_EVALUATION_LOOKBACK: chrono::Duration = chrono::Duration::seconds(60);
+
+/// Read what a queue's item Task trees did since the previous pass and move its
+/// concurrency window (#1403 decisions 1-9). Never cancels a running item.
+async fn evaluate_queue(
+	tx: &mut native::Transaction,
+	tenant: &str,
+	queue_rt: &mut WorkQueueRuntime,
+	now: DateTime<Utc>,
+) -> Result<(ScalingChange, Option<ScalingSignals>)> {
+	let active = queue_rt.state.items.values().any(|item| {
+		matches!(
+			item.status,
+			QueueItemStatus::Pending | QueueItemStatus::Running
+		)
+	});
+	if queue_rt.state.stopped || !active {
+		return Ok((ScalingChange::Unchanged, None));
+	}
+	let since = queue_rt.last_evaluated_at.map_or(
+		now - chrono::Duration::from_std(EVALUATION_INTERVAL).unwrap_or_default(),
+		|at| at.max(now - MAX_EVALUATION_LOOKBACK),
+	);
+	let mut trees: BTreeSet<Uuid> = queue_rt
+		.state
+		.items
+		.values()
+		.filter(|item| !item.status.is_terminal())
+		.filter_map(|item| item.child_task_id)
+		.collect();
+	for exec in queue_rt.executions.values() {
+		if !exec.phase.is_terminal() {
+			trees.extend(exec.participants.values().map(|p| p.task));
+		}
+	}
+	trees.extend(queue_rt.settled_trees.iter().map(|(task, _)| *task));
+	let trees: Vec<Uuid> = trees.into_iter().collect();
+	let read = work_queue_signals::queue_signals(tx, tenant, &trees, since, now).await?;
+	// A Throttle outranks a capacity wait, which outranks a scheduling delay.
+	let congestion = if let Some(throttle) = &read.throttle {
+		Some(Congestion {
+			kind: CongestionKind::Throttle,
+			retry_after_until: throttle.retry_after_until,
+		})
+	} else if read.capacity_waiting {
+		Some(Congestion {
+			kind: CongestionKind::CapacityWait,
+			retry_after_until: None,
+		})
+	} else if read.scheduling_delayed {
+		Some(Congestion {
+			kind: CongestionKind::SchedulingDelay,
+			retry_after_until: None,
+		})
+	} else {
+		None
+	};
+	// Missed passes (rolled back) leave the round stale; do not count the gap
+	// as a quiet round (#1457).
+	queue_rt.state.scaler.restart_round_after_gap(
+		queue_rt.last_evaluated_at,
+		chrono::Duration::from_std(EVALUATION_INTERVAL * 3).unwrap_or_default(),
+		now,
+	);
+	let signals = ScalingSignals {
+		responses: read.responses,
+		congestion,
+		window_full: queue_rt.state.window_full(),
+	};
+	let change = queue_rt.state.evaluate(signals, now);
+	queue_rt.capacity_waiting = read.capacity_waiting;
+	queue_rt.last_evaluated_at = Some(now);
+	// A tree that settled before `since` has given all its responses.
+	queue_rt
+		.settled_trees
+		.retain(|(_, at)| now - *at < SETTLED_TREE_KEEP);
+	emit_queue_gauges(&queue_rt.state);
+	Ok((change, Some(signals)))
+}
+
+fn emit_scale_change(queue: &str, change: ScalingChange) {
+	let reason = match change {
+		ScalingChange::Unchanged => return,
+		ScalingChange::Increased {
+			slow_start: true, ..
+		} => "slow_start",
+		ScalingChange::Increased { .. } => "aimd_increase",
+		ScalingChange::Decreased { kind, .. } => match kind {
+			CongestionKind::Throttle => "throttle",
+			CongestionKind::CapacityWait => "capacity_wait",
+			CongestionKind::SchedulingDelay => "scheduling_delay",
+		},
+	};
+	metrics::counter!(
+		"aidash_work_queue_scale_adjustments_total",
+		"queue" => queue.to_owned(),
+		"reason" => reason
+	)
+	.increment(1);
+}
+
+/// The server loop of #1403 decision 18: evaluate every open Card whose Work
+/// Queues have pending or running items or a Node delivery awaiting acknowledgement.
+pub(crate) async fn evaluation_pass(f: &Federation) -> Result<()> {
+	evaluation_pass_at(f, Utc::now()).await
+}
+
+pub(crate) async fn evaluation_pass_at(f: &Federation, now: DateTime<Utc>) -> Result<()> {
+	use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
+	const PAGE: u64 = 64;
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::WorkQueueEvaluation);
+	let mut seen_cards = std::collections::HashSet::new();
+	let mut after: Option<Uuid> = None;
+	loop {
+		let mut query = Query::select();
+		query
+			.columns(["id", "tenant"].map(Alias::new))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("deleted_at").is_null())
+			.and_where(Expr::col("closed_at").is_null())
+			.and_where(Expr::col("archived_at").is_null())
+			.and_where(Expr::exists(
+				Query::select()
+					.expr(Expr::value(1))
+					.from(Alias::new("subnode_journal_items"))
+					.and_where(Expr::col("subnode").eq(Expr::col(("threads", "id"))))
+					.and_where(Expr::col("status").is_in(["pending", "running", "delivery_check"]))
+					.to_owned(),
+			))
+			.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
+			.limit(PAGE);
+		if let Some(after) = after {
+			query.and_where(Expr::col("id").gt(Expr::value(after)));
+		}
+		let rows = native::query(&query.to_string(PostgresQueryBuilder))
+			.fetch_all(f.store.pool.in_scope(&scope))
+			.await?;
+		let more = rows.len() as u64 == PAGE;
+		for row in rows {
+			let id: Uuid = row.try_get("id")?;
+			let tenant: String = row.try_get("tenant")?;
+			seen_cards.insert(id);
+			after = Some(id);
+			match evaluate_card(f, &tenant, id, now).await {
+				Ok(()) => {}
+				// A lock timeout or another transient failure: the next tick
+				// evaluates this Card again (#1455).
+				Err(error) if error.is_transient_database() => {
+					tracing::debug!(card = %id, %error, "Work Queue evaluation skipped this tick");
+				}
+				Err(error) => {
+					tracing::warn!(card = %id, %error, "Work Queue evaluation failed");
+				}
+			}
+		}
+		if !more {
+			for (id, tenant, sequence) in
+				outbox::legacy_recovery_cards(&f.store, &scope, &seen_cards).await?
+			{
+				match evaluate_card(f, &tenant, id, now).await {
+					Ok(()) => outbox::mark_legacy_checked(id, sequence),
+					Err(error) if error.is_transient_database() => {
+						tracing::debug!(card = %id, %error, "Work Queue legacy recovery skipped this tick");
+					}
+					Err(error) => {
+						tracing::warn!(card = %id, %error, "Work Queue legacy recovery failed");
+					}
+				}
+			}
+			return Ok(());
+		}
+	}
+}
+
+/// Evaluate one Card's queues in the Card's Tenant scope.
+async fn evaluate_card(
+	f: &Federation,
+	tenant: &str,
+	root_thread_id: Uuid,
+	now: DateTime<Utc>,
+) -> Result<()> {
+	let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
+	let creator: Option<Uuid> = {
+		let mut tx = f.store.pool.begin(&scope).await?;
+		let subnode = super::journal::read(&mut *tx, root_thread_id)
+			.await?
+			.and_then(|s| s.subnode);
+		let creator = match subnode {
+			Some(subnode) => {
+				native::query_scalar(
+					&Query::select()
+						.column(Alias::new("creator_run_id"))
+						.from(Alias::new("subnodes"))
+						.and_where(Expr::col("id").eq(Expr::value(subnode.0)))
+						.and_where(Expr::col("state").eq("active"))
+						.to_string(PostgresQueryBuilder),
+				)
+				.scalar_optional(&mut *tx)
+				.await?
+			}
+			None => None,
+		};
+		tx.commit().await?;
+		creator
+	};
+	let Some(creator_run_id) = creator else {
+		return Ok(());
+	};
+	card_pass(f, &scope, root_thread_id, creator_run_id, Some(now)).await
+}
+
+fn cancel_item_tasks_sql(item_parent_tasks: Vec<Uuid>) -> String {
+	Query::update()
+		.table(Alias::new("tasks"))
+		.value(Alias::new("status"), "CANCELLED")
+		.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
+		.and_where(Expr::col("id").is_in(item_parent_tasks.into_iter().map(Expr::value)))
+		.and_where(Expr::col("status").is_in(["OPEN", "CLAIMED", "RUNNING"]))
+		.to_string(PostgresQueryBuilder)
+}
+
+/// Close every Work Queue of the team on `root_thread_id` and return the child
+/// Task IDs of the items that were under way, whose Runs the caller cancels.
+/// `Stop this flow`, a Card stop and a cancelled Conductor Run all use it
+/// (#1408, #1396).
+pub(crate) async fn close_queues(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	root_thread_id: Uuid,
+	reason: &str,
+) -> Result<Vec<Uuid>> {
+	let Some(mut state) = super::journal::read(tx, root_thread_id).await? else {
+		return Ok(vec![]);
+	};
+	close_loaded_queues(tx, root_thread_id, &mut state, reason).await
+}
+
+/// Close the queues on the locked journal snapshot before recording the stop.
+/// Item Tasks own the work, but their Participant Tasks own the Runs.
+pub(super) async fn close_loaded_queues(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	root_thread_id: Uuid,
+	state: &mut Saved,
+	reason: &str,
+) -> Result<Vec<Uuid>> {
+	if state.runtime.pending_nodes.is_empty()
+		&& state
+			.runtime
+			.queues
+			.values()
+			.all(|q| q.state.stopped && q.executions.values().all(|exec| exec.phase.is_terminal()))
+		&& state.runtime.draining_members.is_empty()
+	{
+		return Ok(vec![]);
+	}
+	state.runtime.pending_nodes.clear();
+	let mut running_tasks = Vec::new();
+	let mut item_parent_tasks = Vec::new();
+	for queue_rt in state.runtime.queues.values_mut() {
+		let closed_items = queue_rt.state.close(reason);
+		item_parent_tasks.extend(closed_items.iter().copied());
+		running_tasks.extend(closed_items);
+		for exec in queue_rt.executions.values_mut() {
+			outbox::clear_on_stop(exec);
+			if !exec.phase.is_terminal() {
+				exec.phase = ItemPhase::Cancelled;
+				exec.last_error = Some(reason.to_owned());
+				exec.open_requests.clear();
+				exec.pending_notices.clear();
+				exec.held_outside = Default::default();
+				exec.push_event(
+					"cancel",
+					None,
+					None,
+					None,
+					None,
+					None,
+					Some(reason.to_owned()),
+				);
+			}
+			for part in &mut exec.participants.values_mut() {
+				if !part.status.is_terminal() {
+					part.status = ItemParticipantStatus::Cancelled;
+					part.wait_reason = None;
+				}
+				running_tasks.push(part.task);
+			}
+		}
+		emit_queue_gauges(&queue_rt.state);
+	}
+	for item_id in state
+		.runtime
+		.queues
+		.values()
+		.flat_map(|q| q.state.items.keys().cloned())
+		.collect::<Vec<_>>()
+	{
+		state.runtime.work.drop_bound_item(&item_id);
+	}
+	for draining in state.runtime.draining_members.values() {
+		running_tasks.push(draining.task);
+	}
+	if !item_parent_tasks.is_empty() {
+		native::query(&cancel_item_tasks_sql(item_parent_tasks))
+			.execute(&mut *tx)
+			.await?;
+	}
+	running_tasks.sort_unstable();
+	running_tasks.dedup();
+	if state.stream.is_some()
+		&& (!state.state.pending_nodes.is_empty()
+			|| state.state.queues.values().any(|q| !q.state.stopped))
+	{
+		state
+			.change(
+				tx,
+				JournalChange::QueuesClosed {
+					reason: reason.into(),
+				},
+				format!("queues-closed:{}", state.revision),
+			)
+			.await?;
+	}
+	persist_state_in_tx(tx, root_thread_id, state).await?;
+	Ok(running_tasks)
+}
+
+/// The Runs of `tasks` that are neither ended nor already cancelled.
+pub(crate) async fn live_runs(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	tasks: &[Uuid],
+) -> Result<Vec<Uuid>> {
+	if tasks.is_empty() {
+		return Ok(Vec::new());
+	}
+	let runs: Vec<Uuid> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("task_id").is_in(tasks.iter().copied().map(Expr::value)))
+			.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
+			.and_where(Expr::col("control").ne("CANCELLED"))
+			.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(tx)
+	.await?;
+	Ok(runs)
+}
+
+#[cfg(test)]
+#[path = "work_queues/receiver_contention.rs"]
+mod receiver_contention;
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use aidash_domain::{
+		deliverable::Completion,
+		goal::Judgment,
+		topology::{self, team::can_enqueue, work_queue::QueueItemStatus},
+	};
+	use metrics_exporter_prometheus::PrometheusBuilder;
+
+	#[test]
+	fn replacement_separates_prior_feedback_from_current_evidence() {
+		let feedback = "You already read the image. Use the previous reading.";
+		let first = participant_request("Read once.".into(), feedback, false);
+		assert_eq!(first, format!("Read once.\n\nIncoming Work:\n{feedback}"));
+
+		let next = participant_request("Read once.".into(), feedback, true);
+		assert!(next.starts_with(&first));
+		assert!(next.ends_with("Do not repeat external effects."));
+		assert!(next.contains("new Run"));
+		assert!(next.contains("permitted reads"));
+		assert!(next.contains("item limits"));
+	}
+
+	#[test]
+	fn stopping_a_queue_increments_revisions_of_active_item_tasks() {
+		let task = Uuid::from_u128(42);
+		let sql = cancel_item_tasks_sql(vec![task]);
+		assert!(sql.contains(r#""revision" = "revision" + 1"#), "{sql}");
+		assert!(sql.contains(&task.to_string()), "{sql}");
+		assert!(
+			sql.contains(r#""status" IN ('OPEN', 'CLAIMED', 'RUNNING')"#),
+			"{sql}"
+		);
+	}
+
+	#[test]
+	fn repeated_page_names_are_independent_across_cards() {
+		let first = Uuid::from_u128(1);
+		let second = Uuid::from_u128(2);
+		assert_eq!(
+			item_completion_key(first, 1),
+			format!("wq-item-complete:{first}:1")
+		);
+		assert_ne!(
+			item_completion_key(first, 1),
+			item_completion_key(second, 1)
+		);
+		assert_ne!(item_completion_key(first, 1), item_completion_key(first, 2));
+		let notice = |card, kind| item_notice_key(card, "pages", "page-1", kind, 0);
+		for kind in ["wq-item-fail", "queue", "queue-wave", "queue-cancel"] {
+			assert!(notice(first, kind).starts_with(aidash_domain::run_input::TEAM_NOTICE_PREFIX));
+			assert_eq!(
+				notice(first, kind),
+				format!("team-notice:{kind}:{first}:pages:page-1:0")
+			);
+			assert_ne!(notice(first, kind), notice(second, kind));
+		}
+		assert_ne!(notice(first, "queue"), notice(first, "queue-wave"));
+		assert_ne!(
+			notice(first, "queue"),
+			item_notice_key(first, "pages", "page-1", "queue", 1)
+		);
+	}
+
+	#[test]
+	fn candidates_share_the_file_name_and_drop_the_work_prefix() {
+		let paths = [
+			"work/threads/b/ocr_manifest.json",
+			"threads/a/ocr_manifest.json",
+			"work/threads/a/other.json",
+			"work/threads/b/ocr_manifest.json",
+		];
+		assert_eq!(
+			did_you_mean(paths.into_iter(), |n| n == "ocr_manifest.json"),
+			" Did you mean \"threads/a/ocr_manifest.json\", \"threads/b/ocr_manifest.json\"?"
+		);
+		assert_eq!(did_you_mean(paths.into_iter(), |n| n == "none"), "");
+		let name = compile_glob("**/*.json").unwrap();
+		assert_eq!(
+			candidate_paths(paths.into_iter(), |n| name.is_match(n)).len(),
+			3
+		);
+		let many: Vec<String> = (0..9).map(|i| format!("work/t{i}/m.json")).collect();
+		let found = candidate_paths(many.iter().map(String::as_str), |n| n == "m.json");
+		assert_eq!(found.len(), CANDIDATE_LIMIT);
+		assert_eq!(found[0], "t0/m.json");
+	}
+
+	fn queued_doc() -> Topology {
+		let raw = json!({
+			"participants": [
+				{"id": "lead", "agent": "lead@1.0.0", "why": "Coordinates waves"},
+				{"id": "worker", "external_agent": "claude-code@1.0.0", "why": "Processes each item"}
+			],
+			"threads": [
+				{
+					"id": "dispatch",
+					"participants": ["lead", "worker"],
+					"writers": ["lead", "worker"],
+					"ask": [],
+					"pass": [["lead", "worker"], ["worker", "lead"]],
+					"back": [{"pair":["worker","lead"],"rounds":1}],
+					"why": "Lead feeds work to worker"
+				}
+			],
+			"entry_points": ["lead"],
+			"exit_points": ["lead"],
+			"why_entry_exit": "Lead owns the engagement",
+			"load_balancing": [
+				{
+					"queue": "sections",
+					"members": ["worker"],
+					"scaling": {"mode": "dynamic"},
+					"completion_criteria": "Verified markdown deliverable",
+					"why": "Dynamic scaling across sections"
+				}
+			]
+		});
+		topology::parse(&raw.to_string(), &topology::ALL_PARTICIPANTS)
+			.expect("valid queued topology")
+	}
+
+	/// The person-owned ceiling for `sections`, when a test sets one.
+	fn limits(max_concurrency: Option<u32>) -> BTreeMap<String, u32> {
+		max_concurrency
+			.map(|cap| BTreeMap::from([("sections".to_string(), cap)]))
+			.unwrap_or_default()
+	}
+
+	fn t0() -> DateTime<Utc> {
+		DateTime::from_timestamp(1_800_000_000, 0).unwrap()
+	}
+
+	fn admit() -> DispatchAdmission {
+		DispatchAdmission {
+			budget_refused: false,
+			capacity_waiting: false,
+			now: t0(),
+		}
+	}
+
+	fn completion(text: &str) -> Completion {
+		Completion::new(Uuid::new_v4(), "attempt", text.into(), None)
+	}
+
+	fn judgment(verdict: Verdict, reason: &str) -> Judgment {
+		Judgment {
+			verdict,
+			reason: reason.into(),
+		}
+	}
+
+	fn spec(id: &str) -> QueueItemSpec {
+		QueueItemSpec {
+			item_id: id.into(),
+			instruction: format!("Author section {id}"),
+			inputs: vec![format!("inputs/{id}.md")],
+			evidence_requirements: vec![],
+			completion_criteria: Some("Verified markdown deliverable".into()),
+		}
+	}
+
+	#[test]
+	fn legacy_items_recover_only_an_unambiguous_saved_receiver() {
+		let mut runtime = teams::Runtime::default();
+		sync_queues(&queued_doc(), &limits(Some(1)), &mut runtime).unwrap();
+		let q = runtime.queues.get_mut("sections").unwrap();
+		q.state
+			.enqueue_wave("worker", None, vec![spec("first"), spec("second")])
+			.unwrap();
+		assert_eq!(q.state.next_dispatch_batch(admit()), ["first"]);
+		let child = Uuid::new_v4();
+		q.state.bind_child_task("first", child);
+		let mut wire = serde_json::to_value(runtime).unwrap();
+		let item = wire["queues"]["sections"]["state"]["items"]["first"]
+			.as_object_mut()
+			.unwrap();
+		item.remove("entry");
+		item.remove("entries");
+		let restored: teams::Runtime = serde_json::from_value(wire.clone()).unwrap();
+		let items = &restored.queues["sections"].state.items;
+		assert_eq!(items["first"].entry, "worker");
+		assert_eq!(items["first"].child_task_id, Some(child));
+		assert_eq!(items["second"].entry, "worker");
+		let saved = serde_json::to_value(restored).unwrap();
+		assert_eq!(
+			saved["queues"]["sections"]["state"]["items"]["first"]["entry"],
+			"worker"
+		);
+
+		for entries in [
+			serde_json::json!([]),
+			serde_json::json!(["worker", "another"]),
+		] {
+			wire["queues"]["sections"]["slot"]["entries"] = entries;
+			assert!(serde_json::from_value::<teams::Runtime>(wire.clone()).is_err());
+		}
+	}
+
+	#[test]
+	fn queued_child_uses_its_selected_entry_across_batches_and_retries() {
+		let mut runtime = teams::Runtime::default();
+		let mut slot = queued_slots(&queued_doc()).remove(0);
+		slot.members.insert("another".into());
+		slot.entries.insert("another".into());
+		for name in ["another", "worker"] {
+			runtime.allowances.insert(
+				name.into(),
+				Allowance {
+					tools: [format!("{name}_tool")].into(),
+					..Default::default()
+				},
+			);
+		}
+		let mut queue = WorkQueueRuntime::new("sections", Some(1), slot);
+		queue
+			.state
+			.enqueue_wave("worker", None, vec![spec("first"), spec("second")])
+			.unwrap();
+		runtime.queues.insert("sections".into(), queue);
+		for (index, expected) in ["first", "first", "second"].into_iter().enumerate() {
+			let queue = runtime.queues.get_mut("sections").unwrap();
+			assert_eq!(queue.state.next_dispatch_batch(admit()), [expected]);
+			let task = Uuid::new_v4();
+			queue.state.bind_child_task(expected, task);
+			runtime = serde_json::from_value(serde_json::to_value(runtime).unwrap()).unwrap();
+			let id = participant_for_task(&runtime, task).unwrap();
+			assert_eq!(
+				runtime.allowances[&id].tools,
+				["worker_tool".to_owned()].into()
+			);
+			let outcome = if index == 0 {
+				ItemOutcome::TransientFailure {
+					error: "retry".into(),
+				}
+			} else {
+				ItemOutcome::Completed {
+					summary: None,
+					fold_conflict: None,
+					acp: None,
+				}
+			};
+			runtime
+				.queues
+				.get_mut("sections")
+				.unwrap()
+				.on_item_settled(expected, outcome, t0());
+		}
+	}
+
+	#[test]
+	fn multi_wave_enqueue_and_manifest_generation() {
+		let doc = queued_doc();
+		let caps = limits(Some(4));
+		let mut runtime = teams::Runtime::default();
+		sync_queues(&doc, &caps, &mut runtime).unwrap();
+		let q = runtime.queues.get_mut("sections").unwrap();
+		q.waiter = Some("lead".into());
+
+		let (wave1, added1) = q
+			.state
+			.enqueue_wave(
+				"worker",
+				Some("discover".into()),
+				vec![spec("s1"), spec("s2")],
+			)
+			.unwrap();
+		assert!(Uuid::parse_str(&wave1).is_ok());
+		assert_eq!(added1, vec!["s1", "s2"]);
+
+		let batch = q.state.next_dispatch_batch(admit());
+		assert_eq!(batch, vec!["s1", "s2"]);
+
+		let d1 = q.on_item_settled(
+			"s1",
+			ItemOutcome::Completed {
+				summary: Some("Done s1".into()),
+				fold_conflict: None,
+				acp: Some(AcpItemMetadata {
+					exchange_id: "ex-1".into(),
+					harness: "claude_code".into(),
+					saved_files: vec![],
+					findings_ref: Some("findings/s1.md".into()),
+				}),
+			},
+			t0(),
+		);
+		assert!(d1.wave_completed.is_none());
+
+		let d2 = q.on_item_settled(
+			"s2",
+			ItemOutcome::Completed {
+				summary: Some("Done s2".into()),
+				fold_conflict: Some("Fold conflict: /work/shared.txt (both_modified)".into()),
+				acp: None,
+			},
+			t0(),
+		);
+		let manifest = d2.wave_completed.expect("wave-1 manifest ready");
+		assert_eq!(manifest.wave, wave1);
+		assert!(
+			manifest
+				.items
+				.iter()
+				.all(|item| item.wave_name.as_deref() == Some("discover"))
+		);
+		assert_eq!(manifest.completed, 1);
+		assert_eq!(manifest.fold_conflicts, 1);
+		assert!(!manifest.circuit_broken);
+
+		// Wave 2 enqueues into the same Work Queue cleanly.
+		let (wave2, _) = q
+			.state
+			.enqueue_wave("worker", Some("synthesize".into()), vec![spec("s3")])
+			.unwrap();
+		assert_ne!(wave2, wave1);
+		assert_eq!(q.state.items["s3"].wave_name.as_deref(), Some("synthesize"));
+		assert_eq!(q.state.next_dispatch_batch(admit()), vec!["s3"]);
+	}
+
+	#[test]
+	fn child_self_enqueue_refused_while_upstream_allowed() {
+		let doc = queued_doc();
+		assert!(can_enqueue(&doc, "lead", "sections"));
+		assert!(!can_enqueue(&doc, "worker", "sections"));
+		assert!(!can_enqueue(&doc, "unknown", "sections"));
+	}
+
+	#[test]
+	fn person_limit_is_the_ceiling_and_a_lower_edit_applies_from_the_next_slot() {
+		let doc = queued_doc();
+		let mut runtime = teams::Runtime::default();
+		sync_queues(&doc, &limits(Some(4)), &mut runtime).unwrap();
+		let q = runtime.queues.get_mut("sections").unwrap();
+		q.state.scaler.current_limit = 4;
+		let specs: Vec<_> = ["a", "b", "c", "d", "e"]
+			.iter()
+			.map(|id| spec(id))
+			.collect();
+		q.state.enqueue_wave("worker", None, specs).unwrap();
+		let running = q.state.next_dispatch_batch(admit());
+		assert_eq!(running.len(), 4);
+
+		// A person lowers the limit: running items keep going and the next
+		// dispatch slot honours the new ceiling.
+		assert!(apply_person_limit(&mut runtime, "sections", Some(2)));
+		let q = runtime.queues.get_mut("sections").unwrap();
+		assert_eq!(q.state.running_count(), 4);
+		assert_eq!(q.state.scaler.max_concurrency, Some(2));
+		assert_eq!(q.state.scaler.current_limit, 2);
+		assert_eq!(q.state.scaler.effective_limit(), 2);
+		assert!(q.state.next_dispatch_batch(admit()).is_empty());
+
+		// Clearing the person's limit returns to unbounded-but-scaled scaling.
+		assert!(apply_person_limit(&mut runtime, "sections", None));
+		let q = runtime.queues.get("sections").unwrap();
+		assert_eq!(q.state.scaler.max_concurrency, None);
+		assert_eq!(q.state.scaler.effective_limit(), 2);
+	}
+
+	#[test]
+	fn a_topology_replacement_keeps_the_person_limit() {
+		let doc = queued_doc();
+		let caps = limits(Some(3));
+		let mut runtime = teams::Runtime::default();
+		sync_queues(&doc, &caps, &mut runtime).unwrap();
+		let q = runtime.queues.get_mut("sections").unwrap();
+		q.state.scaler.set_max_concurrency(Some(3));
+		q.state.scaler.current_limit = 3;
+		q.state
+			.enqueue_wave("worker", None, vec![spec("a"), spec("b"), spec("c")])
+			.unwrap();
+		let running = q.state.next_dispatch_batch(admit());
+		assert_eq!(running.len(), 3);
+
+		// Re-applying the document (a Replace) must not resurrect a document
+		// ceiling: the person's stored limit wins.
+		sync_queues(&queued_doc(), &caps, &mut runtime).unwrap();
+		let q = runtime.queues.get("sections").unwrap();
+		assert_eq!(q.state.running_count(), 3);
+		assert_eq!(q.state.scaler.max_concurrency, Some(3));
+		assert_eq!(q.state.scaler.current_limit, 3);
+	}
+
+	#[test]
+	fn initial_consecutive_failure_circuit_breaker_and_close() {
+		let doc = queued_doc();
+		let caps = limits(Some(2));
+		let mut runtime = teams::Runtime::default();
+		sync_queues(&doc, &caps, &mut runtime).unwrap();
+		let q = runtime.queues.get_mut("sections").unwrap();
+		let specs: Vec<_> = (1..=7).map(|i| spec(&format!("item-{i}"))).collect();
+		q.state.enqueue_wave("worker", None, specs).unwrap();
+
+		for i in 1..=5 {
+			let batch = q.state.next_dispatch_batch(admit());
+			assert!(!batch.is_empty());
+			for id in batch {
+				let decision = q.on_item_settled(
+					&id,
+					ItemOutcome::LogicalFailure {
+						error: format!("corrupt item {i}"),
+					},
+					t0(),
+				);
+				if q.state.circuit_breaker.tripped {
+					assert!(decision.circuit_broken);
+					break;
+				}
+			}
+			if q.state.circuit_breaker.tripped {
+				break;
+			}
+		}
+		assert!(q.state.circuit_breaker.tripped);
+		assert_eq!(q.state.runnable_count(), 0);
+		assert!(q.state.next_dispatch_batch(admit()).is_empty());
+
+		// Also verify close cancels pending & returns running task IDs.
+		let mut runtime2 = teams::Runtime::default();
+		sync_queues(&doc, &caps, &mut runtime2).unwrap();
+		let q2 = runtime2.queues.get_mut("sections").unwrap();
+		q2.state
+			.enqueue_wave("worker", None, vec![spec("x1"), spec("x2"), spec("x3")])
+			.unwrap();
+		let batch = q2.state.next_dispatch_batch(admit());
+		let t1 = Uuid::new_v4();
+		let t2 = Uuid::new_v4();
+		q2.state.bind_child_task(&batch[0], t1);
+		q2.state.bind_child_task(&batch[1], t2);
+		let to_cancel = q2.state.close("User clicked Stop this flow");
+		assert_eq!(to_cancel, vec![t1, t2]);
+		assert_eq!(q2.state.items["x3"].status, QueueItemStatus::Cancelled);
+	}
+
+	#[test]
+	fn acp_profile_snapshot_signin_coalescing_and_shared_outage() {
+		assert_eq!(acp_profile_mode(false), AcpProfileMode::EphemeralSnapshot);
+		assert_eq!(acp_profile_mode(true), AcpProfileMode::MasterSerialized);
+
+		let doc = queued_doc();
+		let caps = limits(Some(4));
+		let mut runtime = teams::Runtime::default();
+		sync_queues(&doc, &caps, &mut runtime).unwrap();
+		let q = runtime.queues.get_mut("sections").unwrap();
+		q.state
+			.enqueue_wave("worker", None, vec![spec("c1"), spec("c2"), spec("c3")])
+			.unwrap();
+		let _ = q.state.next_dispatch_batch(admit());
+
+		let profile = AcpProfileKey {
+			requester: "alice".into(),
+			harness: "claude_code".into(),
+		};
+		let first = q.on_item_settled(
+			"c1",
+			ItemOutcome::AcpSignInRequired {
+				profile: profile.clone(),
+				request_id: "req-1".into(),
+			},
+			t0(),
+		);
+		assert!(first.emit_sign_in_prompt);
+		let second = q.on_item_settled(
+			"c2",
+			ItemOutcome::AcpSignInRequired {
+				profile: profile.clone(),
+				request_id: "req-2".into(),
+			},
+			t0(),
+		);
+		assert!(!second.emit_sign_in_prompt);
+		assert_eq!(q.state.runnable_count(), 0);
+
+		q.state.resume_after_sign_in();
+		// c3 started with c1 and c2 (the window starts at 4) and is still running.
+		assert_eq!(q.state.runnable_count(), 2);
+		let _ = q.state.next_dispatch_batch(admit());
+
+		let outage = q.on_item_settled(
+			"c1",
+			ItemOutcome::AcpAllowanceExhausted {
+				profile,
+				reset_at: Some("2026-12-06T18:00:00Z".into()),
+				reason: "Claude Code subscription allowance exhausted".into(),
+			},
+			t0(),
+		);
+		assert!(!outage.circuit_broken);
+		assert!(!q.state.circuit_breaker.tripped);
+		let hold = q.state.outage_hold.as_ref().unwrap();
+		assert!(hold.metered_fallback_forbidden);
+		assert_eq!(hold.dependency_scope, "acp:alice:claude_code");
+
+		let recon = q.on_item_settled(
+			"c2",
+			ItemOutcome::AcpUnknownDisconnect {
+				detail: "ACP pod lost mid-turn".into(),
+			},
+			t0(),
+		);
+		assert!(!recon.circuit_broken);
+		assert_eq!(
+			q.state.items["c2"].status,
+			QueueItemStatus::NeedsReconciliation
+		);
+	}
+
+	#[test]
+	fn prometheus_metrics_emit_queue_gauges_and_counters() {
+		let recorder = PrometheusBuilder::new().build_recorder();
+		let handle = recorder.handle();
+		metrics::with_local_recorder(&recorder, || {
+			let doc = queued_doc();
+			let caps = limits(Some(2));
+			let mut runtime = teams::Runtime::default();
+			sync_queues(&doc, &caps, &mut runtime).unwrap();
+			let q = runtime.queues.get_mut("sections").unwrap();
+			q.state
+				.enqueue_wave("worker", None, vec![spec("m1")])
+				.unwrap();
+			let _ = q.state.next_dispatch_batch(admit());
+			q.on_item_settled(
+				"m1",
+				ItemOutcome::TransientFailure {
+					error: "429 Too Many Requests".into(),
+				},
+				t0(),
+			);
+		});
+		let rendered = handle.render();
+		assert!(rendered.contains("aidash_work_queue_runnable_items{queue=\"sections\"}"));
+		assert!(rendered.contains("aidash_work_queue_active_concurrency{queue=\"sections\"}"));
+		assert!(
+			rendered
+				.contains("aidash_work_queue_items_total{queue=\"sections\",status=\"retried\"}")
+		);
+	}
+
+	#[test]
+	fn classification_reads_the_structured_outcome_not_the_prose() {
+		// A met item whose text talks about rate limits is a success.
+		let met = Completion::new(
+			Uuid::new_v4(),
+			"a",
+			"Fixed the 429 rate limit handler.".into(),
+			Some(judgment(Verdict::Met, "Done")),
+		);
+		assert!(matches!(
+			classify_outcome(&met),
+			ItemOutcome::Completed {
+				fold_conflict: None,
+				..
+			}
+		));
+
+		// An impossible Goal and an Agent that could not are logical failures,
+		// whatever the text says.
+		let mut impossible = completion("HTTP 429 Too Many Requests, retry-after 30");
+		impossible.verdict = Some(judgment(Verdict::Impossible, "No such file"));
+		assert!(matches!(
+			classify_outcome(&impossible),
+			ItemOutcome::LogicalFailure { .. }
+		));
+		let mut could_not = completion("rate limit exceeded");
+		could_not.outcome = Some(TaskOutcome::CouldNot);
+		could_not.outcome_reason = Some("The output directory is read-only".into());
+		match classify_outcome(&could_not) {
+			ItemOutcome::LogicalFailure { error } => {
+				assert_eq!(error, "The output directory is read-only")
+			}
+			other => panic!("{other:?}"),
+		}
+
+		// Aidash ending the Task is an infrastructure failure, prose or not.
+		let mut harness = completion("The Agent said hello");
+		harness.harness_failure = Some("The Pod was lost".into());
+		match classify_outcome(&harness) {
+			ItemOutcome::TransientFailure { error } => assert_eq!(error, "The Pod was lost"),
+			other => panic!("{other:?}"),
+		}
+
+		// Only the machine tokens reach the ACP outcomes.
+		let mut sign_in = completion("");
+		sign_in.harness_failure = Some("EXTERNAL_AGENT_SIGN_IN: expired".into());
+		assert!(matches!(
+			classify_outcome(&sign_in),
+			ItemOutcome::AcpSignInRequired { .. }
+		));
+		let mut prose = completion("The subscription allowance is exhausted, shared outage");
+		prose.harness_failure = Some("subscription allowance exhausted".into());
+		assert!(matches!(
+			classify_outcome(&prose),
+			ItemOutcome::TransientFailure { .. }
+		));
+	}
+
+	#[test]
+	fn an_item_that_fails_for_infrastructure_three_times_ends() {
+		let mut runtime = teams::Runtime::default();
+		let mut doc = queued_doc();
+		doc.threads[0].back[0].control = Some(topology::LoopControl::BreakContinue);
+		doc.exit_points.push("worker".into());
+		sync_queues(&doc, &limits(None), &mut runtime).unwrap();
+		runtime.work.handoff(&doc, "start").unwrap();
+		runtime.work.pass(&doc, "lead", "draft", None, 1).unwrap();
+		runtime.work.bind_queue("worker", "only").unwrap();
+		let q = runtime.queues.get_mut("sections").unwrap();
+		q.state
+			.enqueue_wave("worker", None, vec![spec("only")])
+			.unwrap();
+		for attempt in 1..=MAX_ITEM_ATTEMPTS {
+			assert_eq!(q.state.next_dispatch_batch(admit()), vec!["only"]);
+			assert_eq!(q.state.items["only"].attempts, attempt);
+			q.state.bind_child_task("only", Uuid::new_v4());
+			let decision = q.on_item_settled(
+				"only",
+				ItemOutcome::TransientFailure {
+					error: "The Pod was lost".into(),
+				},
+				t0(),
+			);
+			if attempt < MAX_ITEM_ATTEMPTS {
+				assert_eq!(q.state.items["only"].status, QueueItemStatus::Pending);
+				assert!(decision.should_dispatch_more);
+				assert!(decision.wave_completed.is_none());
+				assert!(runtime.work.holds_item("worker", "only"));
+			} else {
+				let manifest = manifest_content(&decision.wave_completed.unwrap()).unwrap();
+				let result = runtime
+					.work
+					.settle_queue(&doc, &q.state.items["only"], &manifest, 1)
+					.unwrap();
+				assert_eq!(
+					result.notices,
+					[Notice {
+						recipient: None,
+						messages: vec![manifest]
+					}]
+				);
+				assert!(result.destinations.is_empty());
+				assert!(!runtime.work.unfinished("worker"));
+				assert_eq!(q.state.running_count(), 0);
+			}
+		}
+		let item = &q.state.items["only"];
+		assert_eq!(item.status, QueueItemStatus::Failed);
+		assert!(
+			item.error
+				.as_deref()
+				.is_some_and(|error| error.contains("The Pod was lost"))
+		);
+		assert!(q.state.next_dispatch_batch(admit()).is_empty());
+		// Each settled tree stays for the next evaluation's response count.
+		assert_eq!(q.settled_trees.len(), 3);
+	}
+
+	#[test]
+	fn settling_items_never_moves_the_concurrency_limit() {
+		let mut runtime = teams::Runtime::default();
+		sync_queues(&queued_doc(), &limits(None), &mut runtime).unwrap();
+		let q = runtime.queues.get_mut("sections").unwrap();
+		let specs: Vec<_> = ["a", "b", "c", "d"].iter().map(|id| spec(id)).collect();
+		q.state.enqueue_wave("worker", None, specs).unwrap();
+		assert_eq!(q.state.next_dispatch_batch(admit()).len(), 4);
+		let before = q.state.scaler.clone();
+		for (id, outcome) in [
+			(
+				"a",
+				ItemOutcome::Completed {
+					summary: None,
+					fold_conflict: None,
+					acp: None,
+				},
+			),
+			(
+				"b",
+				ItemOutcome::LogicalFailure {
+					error: "bad input".into(),
+				},
+			),
+			(
+				"c",
+				ItemOutcome::TransientFailure {
+					error: "429 Too Many Requests".into(),
+				},
+			),
+		] {
+			q.on_item_settled(id, outcome, t0());
+			assert_eq!(q.state.scaler, before);
+		}
+		assert_eq!(q.state.scaler.current_limit, 4);
+	}
+
+	fn multi_member_queue_doc() -> Topology {
+		let raw = json!({
+			"participants": [
+				{"id": "feeder", "agent": "feeder@1.0.0", "why": "Prepares and enqueues work"},
+				{"id": "reader", "agent": "reader@1.0.0", "why": "Processes queue item entry"},
+				{"id": "planner", "agent": "planner@1.0.0", "why": "Second branch entry"},
+				{"id": "reviewer", "agent": "reviewer@1.0.0", "why": "Reviews queue item output"},
+				{"id": "expert", "agent": "expert@1.0.0", "why": "Shared outside expert"},
+				{"id": "collector", "agent": "collector@1.0.0", "why": "Aggregates completed items"},
+			],
+			"threads": [
+				{
+					"id": "intake",
+					"why": "Feeder passes waves into queue entries",
+					"participants": ["feeder", "reader", "planner"],
+					"writers": ["feeder"],
+					"pass": [["feeder", "reader"], ["feeder", "planner"]],
+					"ask": [],
+				},
+				{
+					"id": "internal_review",
+					"why": "Internal work and optional review inside queue",
+					"participants": ["reader", "planner", "reviewer"],
+					"writers": ["reader", "planner", "reviewer"],
+					"ask": [["reader", "reviewer"]],
+					"pass": [["reader", "reviewer"], ["planner", "reviewer"]],
+				},
+				{
+					"id": "expert_consult",
+					"why": "Queue exit consults outside expert",
+					"participants": ["reviewer", "expert"],
+					"writers": ["reviewer"],
+					"ask": [["reviewer", "expert"]],
+					"pass": [],
+				},
+				{
+					"id": "out",
+					"why": "Queue exit hands settled item to collector",
+					"participants": ["reviewer", "collector"],
+					"writers": ["reviewer"],
+					"pass": [["reviewer", "collector"]],
+					"ask": [],
+				},
+			],
+			"load_balancing": [
+				{
+					"queue": "pages",
+					"why": "Keep each page and its review together.",
+					"members": ["reader", "planner", "reviewer"],
+					"completion_criteria": "Extract and review page.",
+				}
+			],
+			"entry_points": ["feeder"],
+			"exit_points": ["collector"],
+			"why_entry_exit": "The feeder submits pages and the collector returns results.",
+		});
+		serde_json::from_value(raw).unwrap()
+	}
+
+	#[test]
+	fn an_asker_finishing_before_its_reviewer_keeps_the_request_open() {
+		let mut doc = multi_member_queue_doc();
+		// The review is an Ask, not a join with a second branch.
+		doc.threads
+			.iter_mut()
+			.find(|t| t.id == "internal_review")
+			.unwrap()
+			.pass
+			.truncate(1);
+		let entries = BTreeSet::from(["reader".to_owned()]);
+		let mut exec = ItemExecution::new("page", 1, entries.clone());
+		exec.work
+			.start_item(&doc, &entries, "Check this page")
+			.unwrap();
+		exec.work
+			.ask_request(
+				&doc,
+				"reader",
+				"internal_review",
+				"reviewer",
+				"Check the figures",
+				"check-1",
+			)
+			.unwrap();
+		assert_eq!(
+			status_without_host_return(&exec, "reader"),
+			Some(ItemParticipantStatus::Waiting)
+		);
+		assert!(exec.work.held_by("reviewer"));
+		assert!(!exec.work.held_by("reader"));
+		assert_eq!(status_without_host_return(&exec, "reviewer"), None);
+		let notices = exec
+			.work
+			.answer_request(&doc, "reviewer", "check-1", "Verified")
+			.unwrap();
+		assert_eq!(notices.len(), 1);
+		assert_eq!(notices[0].recipient.as_deref(), Some("reader"));
+		assert!(exec.work.held_by("reader"));
+		assert_eq!(status_without_host_return(&exec, "reader"), None);
+		assert_eq!(
+			status_without_host_return(&exec, "reviewer"),
+			Some(ItemParticipantStatus::Completed)
+		);
+	}
+
+	#[test]
+	fn item_execution_round_trips_and_projects_manifest_history_and_participants() {
+		let doc = multi_member_queue_doc();
+		let mut runtime = teams::Runtime::default();
+		sync_queues(&doc, &limits(Some(2)), &mut runtime).unwrap();
+		let entries: BTreeSet<String> = ["reader".into(), "planner".into()].into_iter().collect();
+		let q = runtime.queues.get_mut("pages").unwrap();
+		let (wave_id, added) = q
+			.state
+			.enqueue_entries(entries.clone(), Some("BatchA".into()), vec![spec("p1")])
+			.unwrap();
+		q.wave_waiters.insert(wave_id, Some("feeder".into()));
+
+		let mut exec = ItemExecution::new("p1", 3, entries);
+		exec.document = Some(doc.clone());
+		exec.phase = ItemPhase::Running;
+		let reader_task = Uuid::new_v4();
+		exec.participants.insert(
+			"reader".into(),
+			ItemParticipant {
+				name: "reader".into(),
+				kind: ItemParticipantKind::Agent,
+				task: reader_task,
+				run: Some(Uuid::new_v4()),
+				status: ItemParticipantStatus::Working,
+				attempts: 1,
+				wait_reason: Some("Waiting for answer from reviewer".into()),
+				role_prompt: None,
+			},
+		);
+		exec.push_event(
+			"ask",
+			Some("reader".into()),
+			Some("reviewer".into()),
+			Some("internal_review".into()),
+			Some(1),
+			Some("req-1".into()),
+			Some("Verify totals".into()),
+		);
+		q.executions.insert(added[0].clone(), exec);
+
+		let roundtrip: teams::Runtime =
+			serde_json::from_value(serde_json::to_value(&runtime).unwrap()).unwrap();
+		assert_eq!(
+			participant_for_task(&roundtrip, reader_task).as_deref(),
+			Some("reader")
+		);
+		assert_eq!(
+			participant_location(&roundtrip, reader_task),
+			Some(("pages".into(), "p1".into(), "reader".into()))
+		);
+		let summary = roundtrip.queues["pages"].summary();
+		assert_eq!(summary.items.len(), 1);
+		let item = &summary.items[0];
+		assert_eq!(item.wave_name.as_deref(), Some("BatchA"));
+		assert_eq!(item.revision, Some(3));
+		assert!(item.topology.is_some());
+		assert_eq!(item.participants.len(), 1);
+		assert_eq!(item.participants[0].id, "reader");
+		assert_eq!(item.participants[0].status, "running");
+		assert_eq!(
+			item.wait_reason.as_deref(),
+			Some("Waiting for answer from reviewer")
+		);
+		assert_eq!(item.history.len(), 1);
+		assert_eq!(item.history[0].operation, "ask");
+		assert_eq!(item.history[0].reason, None);
+		assert_eq!(item.history[0].request_id.as_deref(), Some("req-1"));
+	}
+
+	#[test]
+	fn same_name_waves_keep_unique_wave_ids_and_per_wave_waiters() {
+		let doc = multi_member_queue_doc();
+		let mut runtime = teams::Runtime::default();
+		sync_queues(&doc, &limits(Some(2)), &mut runtime).unwrap();
+		let entries: BTreeSet<String> = ["reader".into()].into_iter().collect();
+		let q = runtime.queues.get_mut("pages").unwrap();
+
+		let (w1, _) = q
+			.state
+			.enqueue_entries(entries.clone(), Some("SharedName".into()), vec![spec("a1")])
+			.unwrap();
+		q.wave_waiters.insert(w1.clone(), Some("feeder".into()));
+		let (w2, _) = q
+			.state
+			.enqueue_entries(entries, Some("SharedName".into()), vec![spec("b1")])
+			.unwrap();
+		q.wave_waiters.insert(w2.clone(), None);
+
+		assert_ne!(w1, w2);
+		assert_eq!(q.wave_waiters[&w1].as_deref(), Some("feeder"));
+		assert_eq!(q.wave_waiters[&w2], None);
+	}
+
+	#[test]
+	fn multi_entry_pass_groups_into_single_item_execution() {
+		let doc = multi_member_queue_doc();
+		let mut state = Saved {
+			document: doc.clone(),
+			revision: 1,
+			subnode: None,
+			stream: None,
+			state: Default::default(),
+			runtime: teams::Runtime::default(),
+		};
+		sync_queues(&doc, &limits(Some(2)), &mut state.runtime).unwrap();
+		state.runtime.work.handoff(&doc, "Start batch").unwrap();
+		let pass = state
+			.runtime
+			.work
+			.pass(&doc, "feeder", "Fan out to entries", None, 4)
+			.unwrap();
+		let touched =
+			enqueue_pass_notices(&mut state, &pass.notices, Uuid::new_v4(), None, None).unwrap();
+		assert_eq!(touched, vec!["pages".to_owned()]);
+		let q = &state.runtime.queues["pages"];
+		assert_eq!(q.state.items.len(), 1);
+		let exec = q.executions.values().next().unwrap();
+		assert_eq!(
+			exec.entries,
+			BTreeSet::from(["reader".to_owned(), "planner".to_owned()])
+		);
+	}
+
+	#[test]
+	fn cross_boundary_deadlock_detector_finds_ask_waiter_cycle() {
+		let doc = multi_member_queue_doc();
+		let mut state = Saved {
+			document: doc.clone(),
+			revision: 1,
+			subnode: None,
+			stream: None,
+			state: Default::default(),
+			runtime: teams::Runtime::default(),
+		};
+		sync_queues(&doc, &limits(Some(2)), &mut state.runtime).unwrap();
+		let entries = BTreeSet::from(["reader".to_owned(), "reviewer".to_owned()]);
+		let q = state.runtime.queues.get_mut("pages").unwrap();
+		let (wave_id, _) = q
+			.state
+			.enqueue_entries(entries.clone(), Some("W".into()), vec![spec("p1")])
+			.unwrap();
+		// Wave waiter is `expert` (waiting on item p1).
+		q.wave_waiters.insert(wave_id, Some("expert".into()));
+
+		let mut exec = ItemExecution::new("p1", 1, entries);
+		exec.document = Some(doc.clone());
+		exec.phase = ItemPhase::Running;
+		exec.work
+			.start_item(
+				&doc,
+				&BTreeSet::from(["reviewer".to_owned()]),
+				"Check expert",
+			)
+			.unwrap();
+		exec.work
+			.ask_request(
+				&doc,
+				"reviewer",
+				"expert_consult",
+				"expert",
+				"Need info",
+				"req-x",
+			)
+			.unwrap();
+		q.executions.insert("p1".into(), exec);
+
+		let cycles = deadlock::detect_runtime_cycles(&state);
+		assert!(
+			!cycles.is_empty(),
+			"expected cycle between expert and pages/p1"
+		);
+		assert!(
+			cycles
+				.iter()
+				.any(|(_, items)| items.contains(&("pages".into(), "p1".into())))
+		);
+	}
+
+	#[test]
+	fn fold_conflict_detection_covers_child_task_conflicts_and_revision_pinning() {
+		let conflict_completion = Completion {
+			attachments: vec![],
+			deliverable: Default::default(),
+			text: "Child Task 123 Fold conflicts:\n- src/lib.rs".into(),
+			message_id: Uuid::new_v4(),
+			verdict: Some(judgment(Verdict::Met, "ok")),
+			outcome: Some(TaskOutcome::Done),
+			outcome_reason: None,
+			harness_failure: None,
+		};
+		assert!(matches!(
+			classify_outcome(&conflict_completion),
+			ItemOutcome::Completed {
+				fold_conflict: Some(_),
+				..
+			}
+		));
+
+		let doc_v1 = multi_member_queue_doc();
+		let mut doc_v2 = doc_v1.clone();
+		doc_v2.participants.retain(|p| p.id() != "planner");
+		for t in &mut doc_v2.threads {
+			t.participants.retain(|id| id != "planner");
+			t.pass.retain(|[a, b]| a != "planner" && b != "planner");
+		}
+		doc_v2.load_balancing[0].members.retain(|m| m != "planner");
+
+		let mut saved = Saved {
+			document: doc_v2.clone(),
+			revision: 2,
+			subnode: None,
+			stream: None,
+			state: Default::default(),
+			runtime: teams::Runtime::default(),
+		};
+		sync_queues(&doc_v1, &limits(Some(2)), &mut saved.runtime).unwrap();
+		let planner_task = Uuid::new_v4();
+		let mut exec = ItemExecution::new("p-run", 1, BTreeSet::from(["planner".into()]));
+		exec.document = Some(doc_v1.clone());
+		exec.phase = ItemPhase::Running;
+		exec.participants.insert(
+			"planner".into(),
+			ItemParticipant {
+				name: "planner".into(),
+				kind: ItemParticipantKind::Agent,
+				task: planner_task,
+				run: None,
+				status: ItemParticipantStatus::Working,
+				attempts: 1,
+				wait_reason: None,
+				role_prompt: None,
+			},
+		);
+		let q = saved.runtime.queues.get_mut("pages").unwrap();
+		q.executions.insert("p-run".into(), exec);
+
+		// Running item stays pinned to v1 (which contains `planner`), while Pending item
+		// using removed `planner` entry must be rejected by sync_queues.
+		let pinned = pinned_document_for_task(&saved, planner_task);
+		assert!(pinned.participants.iter().any(|p| p.id() == "planner"));
+		assert!(referenced_member_ids(&saved.runtime).contains("collector"));
+		sync_queues(&doc_v2, &limits(Some(2)), &mut saved.runtime).unwrap();
+
+		// Now add a Pending item targeting removed `planner`: sync_queues must reject.
+		let q = saved.runtime.queues.get_mut("pages").unwrap();
+		q.state
+			.enqueue_entries(
+				BTreeSet::from(["planner".into()]),
+				None,
+				vec![spec("p-pending")],
+			)
+			.unwrap();
+		let err = sync_queues(&doc_v2, &limits(Some(2)), &mut saved.runtime).unwrap_err();
+		assert!(matches!(err, Error::Conflict(_)));
+	}
+
+	#[test]
+	fn capacity_return_bumps_item_task_key_and_resets_execution_while_preserving_initial_work() {
+		let doc = multi_member_queue_doc();
+		let mut runtime = teams::Runtime::default();
+		sync_queues(&doc, &limits(Some(2)), &mut runtime).unwrap();
+		let q = runtime.queues.get_mut("pages").unwrap();
+		let entries = BTreeSet::from(["reader".to_owned()]);
+		q.state
+			.enqueue_entries(entries.clone(), None, vec![spec("p1")])
+			.unwrap();
+		assert_eq!(q.state.next_dispatch_batch(admit()), vec!["p1"]);
+		assert_eq!(item_task_key("k", "pages", "p1", 0), "k:wq:pages:p1:item");
+
+		let mut exec = ItemExecution::new("p1", 1, entries);
+		exec.phase = ItemPhase::Running;
+		let mut initial = aidash_domain::topology::team::Work::default();
+		initial
+			.start_item(&doc, &BTreeSet::from(["reader".to_owned()]), "carried")
+			.unwrap();
+		exec.initial_work = Some(initial);
+		exec.participants.insert(
+			"reader".into(),
+			ItemParticipant {
+				name: "reader".into(),
+				kind: ItemParticipantKind::Agent,
+				task: Uuid::new_v4(),
+				run: Some(Uuid::new_v4()),
+				status: ItemParticipantStatus::Working,
+				attempts: 1,
+				wait_reason: None,
+				role_prompt: None,
+			},
+		);
+
+		q.state.record_capacity_return("p1");
+		reset_execution_for_capacity_return(&mut exec);
+
+		let rec = &q.state.items["p1"];
+		assert_eq!(rec.status, QueueItemStatus::Pending);
+		assert_eq!(rec.error.as_deref(), Some("capacity"));
+		assert_eq!(rec.attempts, 0);
+		assert_eq!(rec.capacity_returns, 1);
+		assert!(rec.child_task_id.is_none());
+		assert_eq!(
+			item_task_key("k", "pages", "p1", rec.capacity_returns),
+			"k:wq:pages:p1:item:c1"
+		);
+		assert_eq!(exec.phase, ItemPhase::Pending);
+		assert_eq!(exec.last_error.as_deref(), Some("capacity"));
+		assert!(exec.participants.is_empty());
+		assert!(exec.initial_work.is_some());
+		assert_eq!(
+			exec.history.last().map(|e| e.operation.as_str()),
+			Some("capacity_return")
+		);
+	}
+
+	#[test]
+	fn circuit_breaker_cancels_pending_execution_and_settles_bound_work() {
+		let mut doc = queued_doc();
+		doc.threads[0].back[0].control = Some(topology::LoopControl::BreakContinue);
+		doc.exit_points.push("worker".into());
+		let mut runtime = teams::Runtime::default();
+		sync_queues(&doc, &limits(Some(1)), &mut runtime).unwrap();
+
+		let mut ids = Vec::new();
+		for i in 1..=6 {
+			let id = format!("review-{i}");
+			runtime.work.handoff(&doc, "start").unwrap();
+			runtime.work.pass(&doc, "lead", "draft", None, 1).unwrap();
+			runtime.work.bind_queue("worker", &id).unwrap();
+			let q = runtime.queues.get_mut("sections").unwrap();
+			q.state
+				.enqueue_wave("worker", None, vec![spec(&id)])
+				.unwrap();
+			let mut exec = ItemExecution::new(id.clone(), 1, BTreeSet::from(["worker".to_owned()]));
+			exec.document = Some(doc.clone());
+			q.executions.insert(id.clone(), exec);
+			ids.push(id);
+		}
+
+		for (idx, id) in ids.iter().take(5).enumerate() {
+			let q = runtime.queues.get_mut("sections").unwrap();
+			assert_eq!(q.state.next_dispatch_batch(admit()), vec![id.clone()]);
+			q.state.bind_child_task(id, Uuid::new_v4());
+			q.executions.get_mut(id).unwrap().phase = ItemPhase::Failed;
+			let decision = q.on_item_settled(
+				id,
+				ItemOutcome::LogicalFailure {
+					error: "missing source".into(),
+				},
+				t0(),
+			);
+			runtime.work.drop_bound_item(id);
+			if idx < 4 {
+				assert!(decision.cancelled_items.is_empty());
+			} else {
+				assert!(decision.circuit_broken);
+				assert_eq!(decision.cancelled_items, vec!["review-6".to_owned()]);
+				cancel_execution_for_circuit_breaker(q.executions.get_mut("review-6").unwrap());
+				let manifest =
+					manifest_content(&q.state.manifest(&q.state.items["review-6"].wave)).unwrap();
+				let pass = runtime
+					.work
+					.settle_queue(&doc, &q.state.items["review-6"], &manifest, 1)
+					.unwrap();
+				assert!(pass.destinations.is_empty());
+				assert_eq!(pass.notices.len(), 1);
+				assert!(pass.notices[0].recipient.is_none());
+				runtime.work.drop_bound_item("review-6");
+			}
+		}
+
+		let q = &runtime.queues["sections"];
+		assert_eq!(q.state.items["review-6"].status, QueueItemStatus::Cancelled);
+		assert_eq!(q.executions["review-6"].phase, ItemPhase::Cancelled);
+		assert!(!runtime.work.unfinished("worker"));
+		assert!(settled(&doc, &runtime));
+	}
+
+	#[test]
+	fn pass_instruction_matches_the_receiving_participants_back_pass() {
+		let ordinary = pass_instruction(&multi_member_queue_doc(), "reader");
+		assert!(ordinary.contains("Omit the loop argument"));
+
+		let mut doc = queued_doc();
+		assert_eq!(pass_instruction(&doc, "worker"), ordinary);
+		doc.threads[0].back[0].control = Some(topology::LoopControl::BreakContinue);
+		doc.exit_points.push("worker".into());
+		assert_eq!(pass_instruction(&doc, "lead"), ordinary);
+		let closer = pass_instruction(&doc, "worker");
+		assert!(closer.contains("continue or break"));
+		assert!(!closer.contains("Omit the loop argument"));
+	}
+
+	#[test]
+	fn missing_loop_choice_for_participant_detects_break_continue_only_when_needed() {
+		let mut doc = queued_doc();
+		doc.threads[0].back[0].control = Some(topology::LoopControl::BreakContinue);
+		doc.exit_points.push("worker".into());
+		let mut exec = ItemExecution::new("item-1", 1, BTreeSet::from(["worker".to_owned()]));
+		exec.phase = ItemPhase::Running;
+		exec.work
+			.start_item(&doc, &BTreeSet::from(["worker".to_owned()]), "Check draft")
+			.unwrap();
+
+		let reason = missing_loop_choice_for_participant(&exec, &doc, "worker", 1)
+			.expect("loop choice should be required before finalizing");
+		assert!(reason.contains("loop"));
+
+		exec.work
+			.pass(&doc, "worker", "Done", Some(LoopChoice::Break), 1)
+			.unwrap();
+		assert!(missing_loop_choice_for_participant(&exec, &doc, "worker", 1).is_none());
+	}
+
+	#[test]
+	fn journal_outcome_conversion_preserves_all_variants() {
+		let profile = AcpProfileKey {
+			requester: "alice".into(),
+			harness: "claude_code".into(),
+		};
+		assert!(matches!(
+			JournalOutcome::from(ItemOutcome::Completed {
+				summary: Some("ok".into()),
+				fold_conflict: Some("conflict".into()),
+				acp: None,
+			}),
+			JournalOutcome::Conflict(detail) if detail == "conflict"
+		));
+		assert!(matches!(
+			JournalOutcome::from(ItemOutcome::Completed {
+				summary: Some("ok".into()),
+				fold_conflict: None,
+				acp: None,
+			}),
+			JournalOutcome::Completed { summary: Some(s), acp: None } if s == "ok"
+		));
+		assert!(matches!(
+			JournalOutcome::from(ItemOutcome::TransientFailure {
+				error: "pod lost".into(),
+			}),
+			JournalOutcome::Retry(err) if err == "pod lost"
+		));
+		assert!(matches!(
+			JournalOutcome::from(ItemOutcome::LogicalFailure {
+				error: "bad input".into(),
+			}),
+			JournalOutcome::Failed(err) if err == "bad input"
+		));
+		assert!(matches!(
+			JournalOutcome::from(ItemOutcome::AcpSignInRequired {
+				profile: profile.clone(),
+				request_id: "req-1".into(),
+			}),
+			JournalOutcome::SignIn { request_id, .. } if request_id == "req-1"
+		));
+		assert!(matches!(
+			JournalOutcome::from(ItemOutcome::AcpAllowanceExhausted {
+				profile,
+				reset_at: Some("2026-12-12T00:00:00Z".into()),
+				reason: "quota".into(),
+			}),
+			JournalOutcome::Outage { reason, .. } if reason == "quota"
+		));
+		assert!(matches!(
+			JournalOutcome::from(ItemOutcome::AcpUnknownDisconnect {
+				detail: "disconnected".into(),
+			}),
+			JournalOutcome::Reconcile(detail) if detail == "disconnected"
+		));
+	}
+
+	#[test]
+	fn sync_queue_preserves_multi_entry_and_correction_state_while_syncing_journal_state() {
+		let doc = multi_member_queue_doc();
+		let mut saved = Saved {
+			document: doc.clone(),
+			revision: 1,
+			subnode: None,
+			stream: None,
+			state: Default::default(),
+			runtime: teams::Runtime::default(),
+		};
+		sync_queues(&doc, &limits(Some(2)), &mut saved.runtime).unwrap();
+
+		let entries = BTreeSet::from(["reader".to_owned(), "planner".to_owned()]);
+		let mut journal_queue_state = WorkQueueState::new("pages", Some(2));
+		journal_queue_state
+			.enqueue_wave("reader", Some("BatchA".into()), vec![spec("p1")])
+			.unwrap();
+		saved.state.queues.insert(
+			"pages".into(),
+			aidash_domain::topology::journal::Queue {
+				state: journal_queue_state,
+				executions: Default::default(),
+				wave_waiters: Default::default(),
+				waiter: Some("feeder".into()),
+				capacity_waiting: true,
+				last_evaluated_at: Some(t0()),
+				settled_trees: vec![],
+			},
+		);
+
+		let cached = saved.runtime.queues.get_mut("pages").unwrap();
+		cached
+			.state
+			.enqueue_entries(entries.clone(), Some("BatchA".into()), vec![spec("p1")])
+			.unwrap();
+		let mut exec = ItemExecution::new("p1", 1, entries.clone());
+		exec.phase = ItemPhase::WaitingForCorrection;
+		cached.executions.insert("p1".into(), exec);
+
+		let synced = sync_queue(&mut saved, "pages").unwrap();
+		assert!(synced.capacity_waiting);
+		assert_eq!(synced.waiter.as_deref(), Some("feeder"));
+		assert_eq!(synced.last_evaluated_at, Some(t0()));
+		assert_eq!(synced.state.items["p1"].entries, entries);
+		assert!(synced.state.items["p1"].awaiting_correction);
+		assert_eq!(
+			synced.executions["p1"].phase,
+			ItemPhase::WaitingForCorrection
+		);
+	}
+	#[test]
+	fn judge_owns_only_child_callbacks_during_fold() {
+		assert!(settlement_already_owned(ItemPhase::AwaitingFold, true));
+		assert!(!settlement_already_owned(ItemPhase::AwaitingFold, false));
+		assert!(!settlement_already_owned(ItemPhase::Running, true));
+		assert!(settlement_already_owned(ItemPhase::Completed, false));
+	}
+}

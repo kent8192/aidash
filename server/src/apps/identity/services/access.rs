@@ -338,6 +338,12 @@ pub(crate) struct Access {
 	/// The first read that stopped a walk in this authority boundary.
 	pub(crate) read_block:
 		Option<aidash_application::authorization::visibility::provenance::ReadBlock>,
+	/// Why the Built-in Memory check that just refused did. The walk takes it right after
+	/// that check and turns it into a `ReadBlock::Memory` naming the Run (#1449).
+	pub(crate) memory_cause:
+		Option<aidash_application::ports::authorization::visibility::provenance::MemoryCause>,
+	/// Remaining visits while checking recalled sources, including nested Run walks.
+	pub(crate) memory_source_budget: Option<usize>,
 	/// How this authority's reads reach other Nodes. A transaction lent to a
 	/// disclosure check holds none, so its remote proofs are unavailable.
 	pub(crate) wire: Option<crate::apps::federation::remote::services::wire::Wire>,
@@ -352,7 +358,7 @@ pub(crate) struct Access {
 	/// The Subnode Threads a Read Recheck in progress has opened, one entry per
 	/// Run it is checking, and what each Run opens.
 	pub(crate) recheck_threads: Vec<Vec<Uuid>>,
-	pub(crate) subnode_threads: std::collections::BTreeMap<Uuid, Vec<Uuid>>,
+	pub(crate) subnode_threads: std::collections::BTreeMap<Uuid, Vec<(Uuid, bool)>>,
 	/// Which Run created the Subnode that owns a Thread, if any.
 	pub(crate) subnode_creators: std::collections::BTreeMap<Uuid, Option<Uuid>>,
 	pub tx: AccessTransaction,
@@ -383,6 +389,8 @@ pub(crate) struct Access {
 	pub(crate) decision_serial: u64,
 	pub(super) pool: Pool,
 	pub read_run: Option<Uuid>,
+	/// The Run whose recorded reads the walk in progress is checking, if one is.
+	pub(crate) walking_run: Option<Uuid>,
 	pub read_grant: Option<Uuid>,
 	pub(crate) grant_dependency_checks:
 		Option<aidash_application::authorization::source::grants::DependencyChecks>,
@@ -425,6 +433,9 @@ pub(crate) struct PublicationContext {
 	checking_reads: aidash_application::authorization::visits::ReadVisits,
 	read_verdicts: aidash_application::authorization::visits::ReadVerdicts,
 	read_block: Option<aidash_application::authorization::visibility::provenance::ReadBlock>,
+	memory_cause:
+		Option<aidash_application::ports::authorization::visibility::provenance::MemoryCause>,
+	memory_source_budget: Option<usize>,
 	dependency_frontier: Option<Vec<super::peer::dependencies::Reference>>,
 	recheck_owner: Option<DecisionOwner>,
 	walk_root: Option<DecisionOwner>,
@@ -490,6 +501,16 @@ impl Access {
 		}
 	}
 
+	/// A producer's private discovery only rechecks under its own Run authority.
+	pub(crate) fn checks_own_discovery(&self, run: Uuid) -> bool {
+		self.discovery_reader() == Some(DecisionOwner::Run(run))
+	}
+
+	fn discovery_reader(&self) -> Option<DecisionOwner> {
+		self.recheck_owner
+			.or_else(|| self.read_run.map(DecisionOwner::Run))
+	}
+
 	/// The scope of every transaction this authority opens: its subject's Tenant.
 	pub(crate) fn tenancy(&self) -> Result<aidash_application::tenancy::TenancyScope> {
 		self.identity.tenancy()
@@ -508,7 +529,11 @@ impl Access {
 	// thread context. Never reuse a read decision from its earlier authority.
 	pub(crate) fn authority_context(&self) -> String {
 		crate::registry::digest(
-			&json!({"subjects":self.subjects,"context":self.context,"environment":self.environment}),
+			&json!({"subjects":self.subjects,"context":self.context,"environment":self.environment,
+			"discovery_reader":self.discovery_reader().and_then(|owner| match owner {
+				DecisionOwner::Run(run) => Some(run),
+				DecisionOwner::RemoteGrant(_) => None,
+			})}),
 		)
 	}
 	pub(crate) fn catalog_admission(
@@ -699,6 +724,9 @@ impl Access {
 			checking_reads: Default::default(),
 			read_verdicts: Default::default(),
 			read_block: None,
+			memory_cause: None,
+			memory_source_budget: None,
+			walking_run: None,
 			dependency_frontier: None,
 			recheck_threads: Default::default(),
 			subnode_threads: Default::default(),
@@ -835,6 +863,8 @@ impl Access {
 			checking_reads: std::mem::take(&mut self.checking_reads),
 			read_verdicts: std::mem::take(&mut self.read_verdicts),
 			read_block: self.read_block.take(),
+			memory_cause: self.memory_cause.take(),
+			memory_source_budget: self.memory_source_budget.take(),
 			dependency_frontier: self.dependency_frontier.take(),
 			recheck_owner: self.recheck_owner.take(),
 			walk_root: self.walk_root.take(),
@@ -876,6 +906,8 @@ impl Access {
 		self.checking_reads = old.checking_reads;
 		self.read_verdicts = old.read_verdicts;
 		self.read_block = old.read_block;
+		self.memory_cause = old.memory_cause;
+		self.memory_source_budget = old.memory_source_budget;
 		self.dependency_frontier = old.dependency_frontier;
 		self.recheck_owner = old.recheck_owner;
 		self.walk_root = old.walk_root;
@@ -906,6 +938,9 @@ impl Access {
 			checking_reads: Default::default(),
 			read_verdicts: Default::default(),
 			read_block: None,
+			memory_cause: None,
+			memory_source_budget: None,
+			walking_run: None,
 			dependency_frontier: None,
 			recheck_threads: Default::default(),
 			subnode_threads: Default::default(),
@@ -971,6 +1006,17 @@ impl Access {
 		Ok(())
 	}
 
+	/// Drop all writes of a conflicting worker transaction before obtaining a fresh lease.
+	pub(crate) async fn rollback_attempt(&mut self) -> Result<()> {
+		self.pending_decisions.clear();
+		self.recorded_decisions.clear();
+		self.tx
+			.take()
+			.ok_or_else(|| Error::Conflict("authorization transaction is suspended".into()))?
+			.rollback()
+			.await
+	}
+
 	/// Start a fresh execution authorization boundary after an external wait.
 	pub async fn refresh_execution(&mut self, run_id: Uuid) -> Result<()> {
 		if self.durable_audit {
@@ -1004,6 +1050,10 @@ impl Access {
 		self.read_verdicts.clear();
 		self.read_block = None;
 		self.read_lookups = Default::default();
+		// A cancelled read walk can skip leave_run and close_run_reads. The next
+		// worker check must use its own item and only the Threads it opens.
+		self.walking_run = None;
+		self.recheck_threads.clear();
 		self.walk_root = None;
 		self.recheck_owner = None;
 		self.dependency_frontier = None;
@@ -1181,9 +1231,18 @@ impl Access {
 	/// dissolution takes the exclusive lock. A Run's writes are not checked here
 	/// (see `decide`): each path that writes for a Run must call
 	/// `subnodes::require_writable` first in its own transaction.
-	pub(crate) async fn ensure_subnode_writable(&mut self, thread: Uuid) -> Result<()> {
+	pub(crate) async fn ensure_thread_writable(
+		&mut self,
+		thread: Uuid,
+		action: &str,
+	) -> Result<()> {
 		use reinhardt::db::orm::{QueryRow, execution::convert_values};
 		use reinhardt::query::LockType;
+		if crate::apps::workspaces::repositories::conducted::closed(&mut self.tx, thread).await?
+			&& (action != "message.create" || self.read_run.is_some() || self.inherited_lease)
+		{
+			return Err(crate::Error::Conflict("thread is closed".into()));
+		}
 		let (sql, values) = Query::select()
 			.column(Alias::new("state"))
 			.from(Alias::new("subnodes"))
@@ -1263,17 +1322,6 @@ impl Access {
 				return Ok(Verdict::SubnodeReadOnly);
 			}
 		}
-		if self.read_run.is_none() && subnode_thread_write(action) {
-			let thread = resource
-				.attributes
-				.get("thread_id")
-				.and_then(Value::as_str)
-				.or_else(|| (resource.kind == "thread").then_some(resource.id.as_str()))
-				.and_then(|id| Uuid::parse_str(id).ok());
-			if let Some(thread) = thread {
-				self.ensure_subnode_writable(thread).await?;
-			}
-		}
 		let mut allowed = aidash_application::authorization::lease::decide(
 			&mut crate::bootstrap::run_visibility_scope(self),
 			resource,
@@ -1283,12 +1331,16 @@ impl Access {
 		// A Node administrator reads every Thread of their Node and its events
 		// (#1008, ADR 0140), unless a policy denies them the Thread by name. It
 		// is a person's view: a Run's chain stays confined to its own Thread.
-		if !allowed
-			&& !self.inherited_lease
+		let member_readable = resource.attributes.get("conducted") == Some(&Value::Bool(true));
+		let member_only = member_readable
+			&& resource.attributes.get("owner").and_then(Value::as_str)
+				!= Some(self.identity.subject.as_str());
+		let person_read = !self.inherited_lease
 			&& self.read_run.is_none()
-			&& resource.kind == "thread"
-			&& matches!(action, "thread.read" | "thread.events")
-			&& !self.last_policy_explicit_deny
+			&& matches!(action, "thread.read" | "thread.events");
+		if resource.kind == "thread"
+			&& ((allowed && member_only)
+				|| (!allowed && person_read && !self.last_policy_explicit_deny))
 			&& let Ok(thread) = Uuid::parse_str(&resource.id)
 		{
 			let node = self.thread_node(thread).await?;
@@ -1296,9 +1348,24 @@ impl Access {
 			allowed = aidash_application::authorization::lease::decide(
 				&mut crate::bootstrap::run_visibility_scope(self),
 				&node,
-				aidash_domain::identity::tenant_administration::NODE_ADMINISTER,
+				if member_readable {
+					"node.use"
+				} else {
+					"node.administer"
+				},
 			)
 			.await?;
+		}
+		if allowed && self.read_run.is_none() && subnode_thread_write(action) {
+			let thread = resource
+				.attributes
+				.get("thread_id")
+				.and_then(Value::as_str)
+				.or_else(|| (resource.kind == "thread").then_some(resource.id.as_str()))
+				.and_then(|id| Uuid::parse_str(id).ok());
+			if let Some(thread) = thread {
+				self.ensure_thread_writable(thread, action).await?;
+			}
 		}
 		if allowed && let Some(key) = repeat {
 			self.read_lookups.allowed.insert(key);

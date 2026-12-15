@@ -32,8 +32,6 @@ pub(crate) mod openapi;
 
 pub mod settings;
 
-pub mod peer_graph;
-
 pub mod remote_execution;
 
 pub mod remote_execution_commands;

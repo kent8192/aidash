@@ -21,6 +21,7 @@ fn openapi_describes_authenticated_management_routes_and_streams(document: Value
 		("/api/marketplace/packages", "post"),
 		("/api/marketplace/sources", "get"),
 		("/api/marketplace/packages/{key}/install", "post"),
+		("/api/marketplace/packages/{key}/recall", "post"),
 		("/api/marketplace/packages/{key}/audience", "put"),
 		("/api/marketplace/packages/{key}/consents/{tenant}", "put"),
 		("/api/marketplace/packages/{key}/consents/{tenant}", "get"),
@@ -31,6 +32,13 @@ fn openapi_describes_authenticated_management_routes_and_streams(document: Value
 		("/api/marketplace/administration", "get"),
 		("/api/marketplace/publication-access", "post"),
 		("/api/threads", "post"),
+		("/api/threads/{id}/topology", "get"),
+		("/api/threads/{id}/topology/history", "get"),
+		("/api/threads/{id}/topology/requests", "post"),
+		("/api/threads/{id}/queues/{queue}/limit", "put"),
+		("/api/nodes/{node}/kanban", "get"),
+		("/api/tenants/{tenant}/conductor-model", "get"),
+		("/api/tenants/{tenant}/conductor-model", "put"),
 		("/api/threads/{id}/channel-messages", "post"),
 		("/api/threads/{id}/message-history", "get"),
 		("/api/threads/{id}/attachments", "post"),
@@ -55,7 +63,19 @@ fn openapi_describes_authenticated_management_routes_and_streams(document: Value
 		("/api/tasks/{task}/remote-executions", "get"),
 		("/api/tasks/{task}/remote-grants/{id}/messages", "post"),
 	] {
-		assert!(document["paths"][path][method].is_object());
+		assert!(
+			document["paths"][path][method].is_object(),
+			"{method} {path}"
+		);
+	}
+	for retired in [
+		"/api/federation/graph",
+		"/api/federation/graph/peers",
+		"/federation/v0.1/scoped/graph",
+		// Posting goes through channel-messages only (#1406).
+		"/api/threads/{id}/messages",
+	] {
+		assert!(!paths.contains_key(retired), "{retired}");
 	}
 	let mut operation_ids = BTreeSet::new();
 	for (path, operations) in paths {
@@ -206,6 +226,58 @@ fn openapi_distinguishes_input_defaults_from_serialized_responses(document: Valu
 			"integer"
 		);
 	}
+	let plan = &schemas["TaskPlanSnapshot"]["properties"]["playbooks"];
+	let card = &schemas["KanbanCard"]["properties"]["playbooks"];
+	assert_eq!(
+		plan["anyOf"],
+		json!([{"$ref":"#/components/schemas/PlaybookView"},{"type":"null"}])
+	);
+	assert_eq!(plan["anyOf"], card["anyOf"]);
+	let playbooks = schemas["PlaybookView"]["properties"].as_object().unwrap();
+	assert_eq!(
+		playbooks
+			.keys()
+			.map(String::as_str)
+			.collect::<std::collections::BTreeSet<_>>(),
+		["use", "items", "departures", "seat_filled", "tasks"]
+			.into_iter()
+			.collect()
+	);
+	let thread_input = &schemas["Request_ThreadInput"]["properties"];
+	assert_eq!(thread_input["playbooks"]["maxItems"], 3);
+	assert!(thread_input["playbook_use"].is_object());
+	let recall = &document["paths"]["/api/marketplace/packages/{key}/recall"]["post"];
+	assert_eq!(recall["operationId"], "marketplace-playbook-recall");
+	let draft = &document["paths"]["/api/threads/{id}/drafts"]["post"];
+	assert_eq!(draft["operationId"], "thread-playbook-draft");
+	assert_eq!(
+		draft["responses"]["202"]["content"]["application/json"]["schema"]["$ref"],
+		"#/components/schemas/DraftPending"
+	);
+	assert_eq!(
+		draft["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+		"#/components/schemas/RegistryCreateResult"
+	);
+	assert_eq!(
+		draft["responses"]["409"]["content"]["application/json"]["schema"]["$ref"],
+		"#/components/schemas/DraftConflict"
+	);
+	let import = &document["paths"]["/api/registry/playbooks/import"]["post"];
+	assert_eq!(import["operationId"], "registry-playbook-import");
+	let team = &document["components"]["schemas"]["Request_PlaybookTeam"]["properties"];
+	assert!(team.get("shape").is_none());
+	assert_eq!(
+		team["threads"]["items"]["$ref"],
+		"#/components/schemas/Request_TopologyThread"
+	);
+	assert_eq!(
+		import["responses"]["400"]["content"]["application/json"]["schema"]["$ref"],
+		"#/components/schemas/PlaybookRefusal"
+	);
+	assert_eq!(
+		recall["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+		"#/components/schemas/MarketplacePlaybookRecall"
+	);
 	assert_references_resolve(&document, &document);
 }
 
@@ -313,9 +385,13 @@ fn openapi_separates_the_subject_and_safety_stop_management_contracts(document: 
 /// are part of the contract, so the generated web client sends them.
 #[rstest]
 #[case("/api/discover", "post", &[("node", false)])]
-#[case("/api/federation/graph/peers", "get", &[("node", false)])]
 #[case("/api/authorization/{tenant}/catalog", "get", &[("node", true)])]
 #[case("/api/registry/versions", "get", &[("node", true), ("offset", false)])]
+#[case(
+	"/api/nodes/{node}/kanban",
+	"get",
+	&[("planning", false), ("your_turn", false), ("doing", false), ("stuck", false), ("ended", false)]
+)]
 #[case(
 	"/api/tenants/{tenant}/nodes/{node}/registrations",
 	"get",
@@ -367,6 +443,35 @@ fn the_state_names_its_deployment_and_no_node(document: Value) {
 #[rstest]
 fn openapi_retains_dashboard_component_names(document: Value) {
 	let schemas = &document["components"]["schemas"];
+	for (schema, fields) in [
+		("Thread", &["created_at", "title"][..]),
+		("Draft", &["documents", "entry"][..]),
+		("Participant", &["agent"][..]),
+		(
+			"KanbanCard",
+			&["number", "conducted", "why", "participant_count"][..],
+		),
+		("KanbanPage", &["cards", "next_cursor"][..]),
+		("ThreadDetail", &["card_number", "conducted"][..]),
+		(
+			"ThreadCardTopology",
+			&[
+				"conducted",
+				"conductor",
+				"topology",
+				"participants",
+				"thread_ids",
+				"can_write",
+			][..],
+		),
+	] {
+		for field in fields {
+			assert!(
+				schemas[schema]["properties"][*field].is_object(),
+				"{schema}.{field}"
+			);
+		}
+	}
 	for name in [
 		"ReferenceDocument",
 		"Evaluation",
@@ -493,5 +598,47 @@ fn openapi_describes_declining_a_paused_call(document: Value) {
 	assert!(
 		document["paths"]["/api/tasks/{task}/remote-grants/{id}/declined-calls"]["post"]
 			.is_object()
+	);
+}
+
+#[rstest]
+fn openapi_exposes_thread_back_passes_and_work_queue_members(document: Value) {
+	let schemas = &document["components"]["schemas"];
+	for name in ["Topology", "KanbanCard", "ScratchThreadCard"] {
+		assert!(schemas[name]["properties"].is_object(), "{name}");
+		assert!(schemas[name]["properties"].get("shape").is_none(), "{name}");
+	}
+	assert!(schemas.get("Shape").is_none());
+	assert_eq!(
+		schemas["TopologyThread"]["properties"]["back"]["items"]["$ref"],
+		"#/components/schemas/BackPass"
+	);
+	let back = schemas["BackPass"]["anyOf"].as_array().unwrap();
+	assert_eq!(back.len(), 2);
+	assert_eq!(back[0]["required"], json!(["pair", "rounds"]));
+	assert_eq!(back[0]["properties"]["rounds"]["type"], "integer");
+	assert_eq!(
+		back[0]["properties"]["control"]["$ref"],
+		"#/components/schemas/LoopControl"
+	);
+	assert_eq!(back[1]["required"], json!(["pair"]));
+	assert_eq!(
+		back[1]["properties"]["control"]["enum"],
+		json!(["break_continue"])
+	);
+	assert_eq!(back[1]["properties"]["rounds"]["type"], "null");
+	assert_eq!(
+		schemas["LoopControl"]["enum"],
+		json!(["fixed", "break_continue"])
+	);
+	assert_eq!(
+		schemas["LoadBalancing"]["properties"]["members"]["minItems"],
+		1
+	);
+	assert!(
+		schemas["LoadBalancing"]["required"]
+			.as_array()
+			.unwrap()
+			.contains(&json!("members"))
 	);
 }

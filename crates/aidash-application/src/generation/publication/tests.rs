@@ -37,7 +37,7 @@ impl Publication {
 	async fn point(&mut self, name: &'static str) -> Result<()> {
 		self.calls.push(name);
 		if self.fail == Some(name) {
-			return Err(Error::External(format!("{name} failed")));
+			return Err(Error::Internal(format!("{name} failed")));
 		}
 		if self.pause == Some(name) {
 			std::future::pending::<()>().await;
@@ -372,7 +372,7 @@ impl GenerationLive for Live {
 	async fn policy_enabled(&mut self, job: &Request) -> Result<bool> {
 		self.calls.push(format!("policy:{}", job.id));
 		if self.fail {
-			return Err(Error::External("policy query failed".into()));
+			return Err(Error::Internal("policy query failed".into()));
 		}
 		Ok(self.enabled)
 	}
@@ -454,7 +454,7 @@ async fn any_revoked_ancestor_stops_the_whole_worker_chain(mut live: Live) {
 async fn policy_storage_failure_stops_before_execution(mut live: Live) {
 	live.jobs.push(test_support::request(1));
 	live.fail = true;
-	assert!(matches!(check(&mut live).await, Err(Error::External(_))));
+	assert!(matches!(check(&mut live).await, Err(Error::Internal(_))));
 	assert_eq!(live.calls.len(), 2);
 }
 

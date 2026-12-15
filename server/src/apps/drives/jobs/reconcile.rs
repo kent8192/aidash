@@ -288,7 +288,7 @@ pub(super) async fn prepare(store: &Store, run: &Run, job: &Job) -> Result<Prepa
 					.scratch_upload_slots
 					.acquire()
 					.await
-					.map_err(|error| Error::External(error.to_string()))?;
+					.map_err(|error| Error::Internal(error.to_string()))?;
 				let mut tx = store
 					.scratch_upload_pool
 					.begin(&TenancyScope::tenant(&grant.tenant)?)
@@ -399,7 +399,7 @@ async fn resolve(
 		)
 	})
 	.await
-	.map_err(|err| Error::External(err.to_string()))?
+	.map_err(|err| Error::Internal(err.to_string()))?
 	.map_err(|()| Error::Conflict("missing Drive merge input".into()))
 }
 

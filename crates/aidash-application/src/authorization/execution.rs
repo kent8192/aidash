@@ -37,7 +37,7 @@ pub async fn bind_worker(
 ) -> Result<()> {
 	let current = scope.required_grant(run.id).await?;
 	if !current.same_source(initial) {
-		return Err(Error::External(
+		return Err(Error::Internal(
 			"execution authority changed; retry boundary".into(),
 		));
 	}
@@ -69,7 +69,7 @@ pub async fn refresh_worker(
 		.await?
 		.ok_or(Error::Forbidden)?;
 	if !current.matches_refreshed(node, &scope.identity(), run) {
-		return Err(Error::External(
+		return Err(Error::Internal(
 			"execution authority changed; retry boundary".into(),
 		));
 	}

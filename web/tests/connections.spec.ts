@@ -1,3 +1,4 @@
+import { defaultExecutionSettings } from "./registry-fixture";
 import { expect, test, type Page } from "@playwright/test";
 import { installBearerDashboard } from "./auth-fixture";
 import {
@@ -89,6 +90,22 @@ async function setup(page: Page, actions: string[]) {
       return route.fulfill({ json: [] });
     if (path === "/api/tenants/alpha/org-chart")
       return route.fulfill({ json: emptyOrgChart });
+    if (path === "/api/tenants/alpha/execution-settings")
+      return route.fulfill({ json: defaultExecutionSettings });
+    if (path === "/api/tenants/alpha/embedding-settings")
+      return route.fulfill({
+        json: {
+          settings: {
+            active: { id: "openrouter/text-embedding-3-small", version: "1" },
+            pending: null,
+            revision: 0,
+          },
+          embeddings: [
+            { id: "openrouter/text-embedding-3-small", version: "1" },
+          ],
+          estimate: null,
+        },
+      });
     return route.fulfill({ json: [] });
   });
   await routeTenantActions(page, actions, {
@@ -307,4 +324,228 @@ test("Registry MCP registration bounds scope choices and remains available when 
   expect(registered).toMatchObject({
     config: { transport: { transport: "mcp", scopes: ["read", "admin"] } },
   });
+});
+
+test("Tenant Administrator can disable and re-enable Preinstalled tools in Execution settings", async ({
+  page,
+}) => {
+  let settings = {
+    ...defaultExecutionSettings,
+    disabled_preinstalled_tools: [] as string[],
+    preinstalled_tools: [
+      {
+        id: "aidash.web_request",
+        name: "web_request",
+        description: "Send an HTTP request",
+      },
+      {
+        id: "aidash.preinstalled.exa_search",
+        name: "exa_search",
+        description: "Search the web with Exa",
+      },
+    ],
+  };
+  await setup(page, ["tenant.update"]);
+  await page.route("**/api/tenants/alpha/execution-settings", async (route) => {
+    const request = route.request();
+    if (request.method() === "GET") {
+      return route.fulfill({ json: settings });
+    }
+    if (request.method() === "PUT") {
+      const body = request.postDataJSON() as {
+        lease_recovery_limit: number;
+        disabled_preinstalled_tools?: string[];
+        expected_revision: number;
+      };
+      expect(body.expected_revision).toBe(settings.revision);
+      settings = {
+        ...settings,
+        lease_recovery_limit: body.lease_recovery_limit,
+        disabled_preinstalled_tools: body.disabled_preinstalled_tools ?? [],
+        revision: settings.revision + 1,
+      };
+      return route.fulfill({ json: settings });
+    }
+    return route.fallback();
+  });
+
+  await page.goto("/trust?view=authorization");
+  const executionPanel = panel(page, "Execution settings");
+  const webRequest = executionPanel.getByRole("checkbox", {
+    name: /web_request/,
+  });
+  const exaSearch = executionPanel.getByRole("checkbox", {
+    name: /exa_search/,
+  });
+  await expect(webRequest).toBeChecked();
+  await expect(exaSearch).toBeChecked();
+
+  await webRequest.uncheck();
+  await executionPanel
+    .getByRole("button", { name: "Save", exact: true })
+    .first()
+    .click();
+  await expect(executionPanel.getByRole("status")).toHaveText("Saved.");
+  await expect(webRequest).not.toBeChecked();
+  expect(settings.disabled_preinstalled_tools).toEqual(["aidash.web_request"]);
+
+  await webRequest.check();
+  await executionPanel
+    .getByRole("button", { name: "Save", exact: true })
+    .first()
+    .click();
+  await expect(executionPanel.getByRole("status")).toHaveText("Saved.");
+  await expect(webRequest).toBeChecked();
+  expect(settings.disabled_preinstalled_tools).toEqual([]);
+});
+
+test("Tenant Administrator controls adaptive storage settings within Deployment bounds", async ({
+  page,
+}) => {
+  const mib = 1 << 20;
+  let settings = structuredClone(defaultExecutionSettings);
+  await setup(page, ["tenant.update"]);
+  await page.route("**/api/tenants/alpha/execution-settings", async (route) => {
+    const request = route.request();
+    if (request.method() === "GET") {
+      return route.fulfill({ json: settings });
+    }
+    if (request.method() === "PUT") {
+      const body = request.postDataJSON() as {
+        lease_recovery_limit: number;
+        topology_max_rounds?: number;
+        task_pod?: {
+          storage_bytes?: number;
+          start_storage_bytes?: number;
+          floor_storage_bytes?: number;
+          adaptive_storage?: boolean;
+        };
+        expected_revision: number;
+      };
+      expect(body.expected_revision).toBe(settings.revision);
+      const override = body.task_pod ?? {};
+      settings = {
+        ...settings,
+        lease_recovery_limit: body.lease_recovery_limit,
+        topology_max_rounds:
+          body.topology_max_rounds ?? settings.topology_max_rounds,
+        task_pod: {
+          ...settings.task_pod,
+          capacity: {
+            ...settings.task_pod.capacity,
+            storage_bytes: override.storage_bytes ?? 20 * 1024 ** 3,
+          },
+          start_storage_bytes: override.start_storage_bytes ?? 2 * 1024 ** 3,
+          floor_storage_bytes: override.floor_storage_bytes ?? 1 * 1024 ** 3,
+          adaptive_storage:
+            override.adaptive_storage ??
+            (settings.task_pod_maximum.adaptive_storage === false
+              ? false
+              : true),
+          storage_source:
+            override.storage_bytes != null ? "tenant" : "built_in",
+          start_storage_source:
+            override.start_storage_bytes != null ? "tenant" : "built_in",
+          floor_storage_source:
+            override.floor_storage_bytes != null ? "tenant" : "built_in",
+          adaptive_storage_source:
+            override.adaptive_storage != null
+              ? "tenant"
+              : settings.task_pod_maximum.adaptive_storage === false
+                ? "deployment"
+                : "built_in",
+        },
+        task_pod_override: override,
+        revision: settings.revision + 1,
+      };
+      return route.fulfill({ json: settings });
+    }
+    return route.fallback();
+  });
+
+  await page.goto("/trust?view=authorization");
+  const executionPanel = panel(page, "Execution settings");
+  await expect(
+    executionPanel.getByLabel("Storage ceiling (MiB)"),
+  ).toBeVisible();
+  await expect(
+    executionPanel.getByLabel("Initial storage (MiB)"),
+  ).toBeVisible();
+  await expect(
+    executionPanel.getByLabel("Minimum storage (MiB)"),
+  ).toBeVisible();
+  const adaptiveSelect = executionPanel.getByLabel("Adaptive storage");
+  await expect(adaptiveSelect).toHaveValue("");
+
+  // Reject inverted floor > start before calling PUT.
+  await executionPanel.getByLabel("Initial storage (MiB)").fill("1024");
+  await executionPanel.getByLabel("Minimum storage (MiB)").fill("2048");
+  await executionPanel
+    .getByRole("button", { name: "Save", exact: true })
+    .first()
+    .click();
+  await expect(executionPanel.getByRole("alert")).toContainText(
+    "0 < minimum <= initial <= ceiling",
+  );
+
+  // Valid Tenant overrides save cleanly.
+  await executionPanel.getByLabel("Storage ceiling (MiB)").fill("8192");
+  await executionPanel.getByLabel("Initial storage (MiB)").fill("3072");
+  await executionPanel.getByLabel("Minimum storage (MiB)").fill("1024");
+  await adaptiveSelect.selectOption("false");
+  await executionPanel
+    .getByRole("button", { name: "Save", exact: true })
+    .first()
+    .click();
+  await expect(executionPanel.getByRole("status")).toHaveText("Saved.");
+  expect(settings.task_pod_override).toMatchObject({
+    storage_bytes: 8192 * mib,
+    start_storage_bytes: 3072 * mib,
+    floor_storage_bytes: 1024 * mib,
+    adaptive_storage: false,
+  });
+
+  // Deployment disabling adaptive storage prevents enabling it and enforces bounds.
+  settings = {
+    ...settings,
+    task_pod: {
+      ...settings.task_pod,
+      adaptive_storage: false,
+      adaptive_storage_source: "deployment",
+    },
+    task_pod_override: {},
+    task_pod_minimum: { floor_storage_bytes: 512 * mib },
+    task_pod_maximum: {
+      adaptive_storage: false,
+      start_storage_bytes: 4096 * mib,
+    },
+    revision: settings.revision + 1,
+  };
+  await page.reload();
+  const reloadedPanel = panel(page, "Execution settings");
+  await expect(
+    reloadedPanel.getByText("Disabled by Deployment bounds."),
+  ).toBeVisible();
+  await expect(
+    reloadedPanel
+      .getByLabel("Adaptive storage")
+      .locator('option[value="true"]'),
+  ).toBeDisabled();
+
+  await reloadedPanel.getByLabel("Initial storage (MiB)").fill("5120");
+  await reloadedPanel
+    .getByRole("button", { name: "Save", exact: true })
+    .first()
+    .click();
+  await expect(reloadedPanel.getByRole("alert")).toContainText(
+    "outside the Deployment bounds",
+  );
+
+  await reloadedPanel.getByLabel("Initial storage (MiB)").fill("3072");
+  await reloadedPanel.getByLabel("Minimum storage (MiB)").fill("512");
+  await reloadedPanel
+    .getByRole("button", { name: "Save", exact: true })
+    .first()
+    .click();
+  await expect(reloadedPanel.getByRole("status")).toHaveText("Saved.");
 });

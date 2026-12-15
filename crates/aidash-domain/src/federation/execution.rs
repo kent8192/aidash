@@ -253,6 +253,8 @@ pub struct Prepared {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Description {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub node_handoff: Option<node_handoff::NodeHandoff>,
 	pub grant_id: Uuid,
 	pub source_node: String,
 	pub target_node: String,
@@ -320,6 +322,7 @@ impl Inspection {
 mod tests;
 
 pub mod admission;
+pub mod node_handoff;
 
 pub mod home;
 

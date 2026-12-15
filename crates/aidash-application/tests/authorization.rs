@@ -81,7 +81,7 @@ impl AuthorizationScope for Transaction {
 		assert_eq!(tenant, "acme");
 		assert_eq!(input.subject, "worker");
 		if self.fail_audit {
-			return Err(Error::External("audit storage unavailable".into()));
+			return Err(Error::Internal("audit storage unavailable".into()));
 		}
 		self.decisions.push(decision.clone());
 		Ok(())

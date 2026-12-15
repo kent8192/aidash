@@ -405,11 +405,8 @@ async fn every_provider_tool_accepts_only_its_own_bounded_parameters(
 			"router-responses",
 			search(3, json!({"max_results":5})),
 		),
-		(
-			"experimental__search_models",
-			"router-responses",
-			search(3, json!({"max_results":5})),
-		),
+		// `experimental__search_models` is not seeded until OpenRouter
+		// documents it (9e7a277dec), so it has no Binding to register.
 		(
 			"subagent",
 			"router-responses",

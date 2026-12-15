@@ -401,7 +401,9 @@ impl DecisionGate<'_> {
 					Some((
 						Reason::ProviderFailure,
 						match error {
-							Error::External(_)
+							Error::Upstream(_)
+							| Error::Internal(_)
+							| Error::Unavailable(_)
 							| Error::ProviderRejected {
 								status: 429 | 502..=504,
 								..

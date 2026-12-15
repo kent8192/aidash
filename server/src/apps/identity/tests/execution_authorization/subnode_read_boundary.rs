@@ -22,38 +22,13 @@ impl SubnodeRig {
 		app: &common::TestApplication,
 		files: bool,
 	) -> Self {
-		let (mut policy, token, node, _) =
+		let (mut policy, token, node, task_id) =
 			Self::register(f, app, &MEMBERS, true, files, "http://127.0.0.1:9").await;
 		policy["policies"][0]["actions"] = json!(aidash_domain::identity::tenancy::MEMBER_ACTIONS);
 		set_policy(f, app, &policy).await;
-		let (status, created) = request(
-			app,
-			&token,
-			"POST",
-			"/api/threads",
-			json!({"title":"Coordinate","request":"Coordinate the work","target":{"id":"subnode-creator","version":"1.0.0"},"target_kind":"agent"}),
-		)
-		.await;
-		assert_eq!(status, 200, "conversation: {created}");
-		let thread = Uuid::parse_str(created["id"].as_str().unwrap()).unwrap();
-		let creator_run = f
-			.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|run| run.thread_id == thread)
-			.expect("the conversation started the creator")
-			.id;
-		Self {
-			f: f.clone(),
-			app: app.clone(),
-			token,
-			node,
-			creator_run,
-			policy,
-			epoch: std::cell::Cell::new(0),
-		}
+		// The bootstrap Node conversation has an unassigned Task. Claim it
+		// under the member policy, which includes the Subnode operations.
+		Self::claim_registered(f, app, policy, token, node, task_id).await
 	}
 
 	/// Run a tool call that is expected to succeed.
@@ -213,7 +188,7 @@ async fn set_policy(
 			.unwrap();
 	let (status, body) = request(
 		app,
-		&f.config.api_token,
+		&common::administrator_token(&f.store.pool).await,
 		"POST",
 		"/api/authorization/acme",
 		json!({"expected_revision":revision,"bundle":policy}),
@@ -390,14 +365,13 @@ async fn subnode_member_can_export_only_the_handed_creator_range(
 	let runner = upstream_fixtures::upstream(std::sync::Arc::new(router)).await;
 	profile.admission = true;
 	profile.runner = Some(
-		serde_json::from_value(
-			json!({"endpoint":runner.url,"token_env":"AIDASH_COMMAND_CLEANUP_TEST_TOKEN",
+		serde_json::from_value(json!({"endpoint":runner.url,
 		"image":"fixture@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-		"runtime_class":"fixture","namespace":"fixture"}),
-		)
+		"runtime_class":"fixture","namespace":"fixture"}))
 		.unwrap(),
 	);
-	rig.f.store.capabilities = aidash_server::capabilities::Runtime::new(profile).unwrap();
+	let (runtime, _tls) = common::runner_stub(profile).await;
+	rig.f.store.capabilities = runtime;
 	let queried = rig
 		.call(
 			member,
@@ -679,7 +653,7 @@ async fn run_the_creator_delegated_to_passes_the_check_but_cannot_read_the_subno
 	assert_eq!(
 		result,
 		json!({"error": format!(
-			"task {root} is not in the Thread this call reads. To read a Subnode this Run created, pass its thread_id. Do not repeat this call unchanged."
+			"task {root} is not in the Thread this call reads. Pass the thread_id of a Subnode this Run created or a member of your Task Plan. Do not repeat this call unchanged."
 		)})
 	);
 
@@ -1273,14 +1247,13 @@ async fn member_journal_query_rechecks_the_creator_journal_it_read(
 	let runner = upstream_fixtures::upstream(std::sync::Arc::new(router)).await;
 	profile.admission = true;
 	profile.runner = Some(
-		serde_json::from_value(
-			json!({"endpoint":runner.url,"token_env":"AIDASH_COMMAND_CLEANUP_TEST_TOKEN",
+		serde_json::from_value(json!({"endpoint":runner.url,
 		"image":"fixture@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-		"runtime_class":"fixture","namespace":"fixture"}),
-		)
+		"runtime_class":"fixture","namespace":"fixture"}))
 		.unwrap(),
 	);
-	rig.f.store.capabilities = aidash_server::capabilities::Runtime::new(profile).unwrap();
+	let (runtime, _tls) = common::runner_stub(profile).await;
+	rig.f.store.capabilities = runtime;
 	let input = json!({"run_id":rig.creator_run,"code":"journal()",
 		"journal_range":{"from_seq":first,"through_seq":second}});
 

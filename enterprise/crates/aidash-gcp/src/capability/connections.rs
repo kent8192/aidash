@@ -238,7 +238,11 @@ impl ConnectionCallsAdapter {
 	}
 }
 fn unavailable() -> Error {
-	Error::External("connection_unavailable".into())
+	Error::upstream(
+		aidash_application::upstream::Service::Broker,
+		"call",
+		"connection_unavailable",
+	)
 }
 fn subject(tenant: &str) -> SecretSubject {
 	SecretSubject::Operation {

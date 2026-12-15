@@ -58,13 +58,17 @@ fn owner(actor: &Actor, origin: Option<&BrowserOrigin>, tenant: &str) -> Result<
 }
 
 /// The listener key of the owner's pending authorization in this session.
-fn listener_key(origin: &BrowserOrigin, owner: &Owner, provider: Provider) -> loopback::Key {
-	loopback::Key {
-		session: origin.session.id,
+fn listener_key(
+	origin: &BrowserOrigin,
+	owner: &Owner,
+	provider: Provider,
+) -> Result<loopback::Key> {
+	Ok(loopback::Key {
+		session: origin.session()?.id,
 		tenant: owner.tenant.clone(),
 		subject: owner.subject.clone(),
 		provider: provider.id().to_owned(),
-	}
+	})
 }
 
 /// Recorded on Plan Connection events: the External Identity that acted.
@@ -124,7 +128,7 @@ impl PlanConnections {
 		let saved_client = service.check(&owner, origin.identity_id).await?;
 		let pool = &self.runtime.store.pool;
 		let host = domain::host_id(PlanConnectionHost::current(pool).await?)?;
-		let key = listener_key(&origin, &owner, provider);
+		let key = listener_key(&origin, &owner, provider)?;
 		let dashboard = oidc::required_config(&self.runtime)?
 			.public_origin
 			.to_owned();
@@ -137,7 +141,7 @@ impl PlanConnections {
 			tokio::time::Instant::now() + (expires_at - Utc::now()).to_std().unwrap_or_default();
 		let pending = PlanAuthorization::build()
 			.state_hash(state_hash.clone())
-			.session_id(origin.session.id)
+			.session_id(origin.session()?.id)
 			.context(context)
 			.tenant(owner.tenant)
 			.subject(owner.subject)
@@ -211,7 +215,7 @@ impl PlanConnections {
 		let provider = plan_provider(&provider)?;
 		let owner = owner(&actor, origin.as_ref(), &tenant)?;
 		let origin = origin.ok_or(Error::Forbidden)?;
-		let key = listener_key(&origin, &owner, provider);
+		let key = listener_key(&origin, &owner, provider)?;
 		let captured = input
 			.receipt
 			.as_deref()
@@ -267,7 +271,7 @@ impl PlanConnections {
 			},
 			&pending.state_hash,
 		);
-		if pending.session_id != origin.session.id
+		if pending.session_id != origin.session()?.id
 			|| pending.tenant != owner.tenant
 			|| pending.subject != owner.subject
 			|| pending.provider != provider.id()

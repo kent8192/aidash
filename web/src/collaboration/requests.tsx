@@ -1,4 +1,7 @@
 import { elicitationMessage } from "./elicitation";
+import { ConnectionRequestActions } from "../connections/connection-actions";
+import { connectionAction } from "../notifications/connection";
+import { useTenantAdministration } from "../tenant-administration";
 import { Button } from "../components/ui/button";
 import { useRef, useState } from "react";
 import { Alert, Facts } from "../components/patterns";
@@ -19,11 +22,13 @@ type PendingRequest = { request: HumanRequest; node: string };
 export function ChannelRequests({
   requests,
   open,
+  tenant,
   requester,
   className,
 }: {
   requests: PendingRequest[];
   open: (value: Selection) => void;
+  tenant?: string;
   /** Display name of the agent whose run asked, when known. */
   requester?: string;
   className?: string;
@@ -35,6 +40,11 @@ export function ChannelRequests({
   const inFlight = useRef(false);
   const [error, setError] = useState("");
   const client = useQueryClient();
+  const administration = useTenantAdministration(tenant ?? null);
+  const canSaveTenantKey =
+    Boolean(tenant) &&
+    administration.data?.actions.includes("tenant.update") === true &&
+    administration.data.actions.includes("secret.manage");
   async function answer(item: PendingRequest, approved: boolean) {
     if (inFlight.current) return;
     inFlight.current = true;
@@ -110,6 +120,7 @@ export function ChannelRequests({
         );
         const frame =
           "relative rounded-lg border border-border-strong bg-popover p-3.5 pl-4 text-left shadow-overlay before:absolute before:inset-y-3.5 before:-left-px before:w-0.5 before:rounded-r-sm before:bg-warning";
+        const connection = connectionAction(item.request, tenant);
         return item.request.kind === "APPROVAL_REQUIRED" ? (
           <article className={frame} key={`${item.node}:${item.request.id}`}>
             {kicker}
@@ -142,6 +153,30 @@ export function ChannelRequests({
                 size="sm"
                 type="button"
                 disabled={busy !== null}
+                onClick={() => open({ kind: "human", ...item })}
+              >
+                {words.answer}
+              </Button>
+            </div>
+          </article>
+        ) : connection ? (
+          <article className={frame} key={`${item.node}:${item.request.id}`}>
+            {kicker}
+            <h3 className="mt-1.5 text-sm font-semibold leading-snug text-foreground">
+              {elicitationMessage(item.request)}
+            </h3>
+            {meta}
+            <div className="mt-3 flex flex-wrap items-center gap-1.5">
+              <ConnectionRequestActions
+                action={connection}
+                locale={locale}
+                canSaveTenantKey={canSaveTenantKey}
+                inline
+              />
+              <Button
+                variant="ghost"
+                size="sm"
+                type="button"
                 onClick={() => open({ kind: "human", ...item })}
               >
                 {words.answer}

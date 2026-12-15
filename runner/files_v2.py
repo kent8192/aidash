@@ -148,6 +148,48 @@ def pattern_matches(path, pattern, *, is_dir=False):
     return re.fullmatch(prefix + ''.join(tokens) + suffix, path) is not None
 
 
+def publish_staged(state, staged, parent, name):
+    """Move a staged file into place, also when the staging directory sits on
+    another filesystem (a Task Pod mounts /scratch-system apart from the
+    Scratch Space, so a direct rename fails with EXDEV)."""
+    try:
+        os.replace(staged, name, src_dir_fd=state, dst_dir_fd=parent)
+        return
+    except OSError as error:
+        if error.errno != errno.EXDEV:
+            raise
+    # Copy beside the target, then rename within its directory so readers
+    # still see either the old file or the whole new one.
+    local = '.aidash-' + uuid.uuid4().hex + '.tmp'
+    source = os.open(staged, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=state)
+    try:
+        mode = stat.S_IMODE(os.fstat(source).st_mode)
+        target = os.open(local, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=parent)
+        try:
+            try:
+                while chunk := os.read(source, 1048576):
+                    remaining = memoryview(chunk)
+                    while remaining:
+                        written = os.write(target, remaining)
+                        if written <= 0:
+                            raise OSError(errno.EIO, 'staged file copy made no progress')
+                        remaining = remaining[written:]
+                os.fchmod(target, mode)
+                os.fsync(target)
+            finally:
+                os.close(target)
+            os.replace(local, name, src_dir_fd=parent, dst_dir_fd=parent)
+        except BaseException:
+            try:
+                os.unlink(local, dir_fd=parent)
+            except FileNotFoundError:
+                pass
+            raise
+    finally:
+        os.close(source)
+    os.unlink(staged, dir_fd=state)
+
+
 class FileService:
     def __init__(self, root, state):
         self.root = os.fspath(root)
@@ -251,7 +293,7 @@ class FileService:
                         os.fchmod(staged, stat.S_IMODE(existing.st_mode) if existing else 0o644)
                     finally:
                         os.close(staged)
-                os.replace(key + '.tmp', path[-1], src_dir_fd=state, dst_dir_fd=parent)
+                publish_staged(state, key + '.tmp', parent, path[-1])
                 os.fsync(parent)
             return {'size': size}
         finally:
@@ -601,13 +643,13 @@ class FileService:
             # A helper interrupted after claiming a patch may have started editing
             # files. Keep that evidence and refuse to run the same claim again.
             save_patch_receipt(receipt, {'digest': digest, 'result': None})
-            result = self._apply_patch(text)
+            result = self._apply_patch(text, delete_only=bool(request.get('delete_only')))
             save_patch_receipt(receipt, {'digest': digest, 'result': result})
             return result
         finally:
             os.close(lock)
 
-    def _apply_patch(self, text):
+    def _apply_patch(self, text, delete_only=False):
         # Split on newlines only: splitlines() would also split on form feeds
         # and other separators that can appear inside a line.
         lines = [line[:-1] if line.endswith('\r') else line for line in text.split('\n')]
@@ -670,6 +712,11 @@ class FileService:
             edits.append((path, mode, change))
         if not edits:
             raise ValueError('empty patch')
+        if delete_only and any(mode != 1 for _, mode, _ in edits):
+            raise ValueError('patch delete_only required')
+        # One unlink is atomic and does not need space for a backup name.
+        # Multi-path patches still need the rollback journal.
+        single_delete = len(edits) == 1 and edits[0][1] == 1
         opened, prepared, applied = [], [], []
         try:
             for path, mode, change in edits:
@@ -687,11 +734,15 @@ class FileService:
                     raise ValueError('patch target existence conflict')
                 old_mode = 0o644
                 if fd is not None:
-                    with os.fdopen(fd, 'rb') as file:
-                        old_mode = stat.S_IMODE(os.fstat(file.fileno()).st_mode)
-                        original = file.read((16 << 20) + 1)
-                    if len(original) > 16 << 20:
-                        raise ValueError('patch source exceeds limit')
+                    if mode == 1:
+                        # Deleting a file must work regardless of size or free space.
+                        os.close(fd)
+                    else:
+                        with os.fdopen(fd, 'rb') as file:
+                            old_mode = stat.S_IMODE(os.fstat(file.fileno()).st_mode)
+                            original = file.read((16 << 20) + 1)
+                        if len(original) > 16 << 20:
+                            raise ValueError('patch source exceeds limit')
                 if mode == 2:
                     # Lines keep their own endings, so a patch changes only the
                     # lines it names (CRLF, a missing final newline, form feeds).
@@ -723,7 +774,8 @@ class FileService:
                         cursor = found + len(new)
                     change = ''.join(line + ending for line, ending in source).encode()
                 token = '.aidash-patch-' + uuid.uuid4().hex
-                temp, backup = token + '.new', token + '.old'
+                temp = None if mode == 1 else token + '.new'
+                backup = None if single_delete else token + '.old'
                 prepared.append((parent, name, temp, backup, mode))
                 if change is not None:
                     fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, old_mode, dir_fd=parent)
@@ -732,20 +784,23 @@ class FileService:
                         file.flush()
                         os.fsync(file.fileno())
             for parent, name, temp, backup, mode in prepared:
-                if mode != 0:
-                    os.rename(name, backup, src_dir_fd=parent, dst_dir_fd=parent)
-                try:
-                    if mode != 1:
-                        os.rename(temp, name, src_dir_fd=parent, dst_dir_fd=parent)
-                except BaseException:
+                if backup is None and mode == 1:
+                    os.unlink(name, dir_fd=parent)
+                else:
                     if mode != 0:
-                        os.rename(backup, name, src_dir_fd=parent, dst_dir_fd=parent)
-                    raise
+                        os.rename(name, backup, src_dir_fd=parent, dst_dir_fd=parent)
+                    try:
+                        if mode != 1:
+                            os.rename(temp, name, src_dir_fd=parent, dst_dir_fd=parent)
+                    except BaseException:
+                        if mode != 0:
+                            os.rename(backup, name, src_dir_fd=parent, dst_dir_fd=parent)
+                        raise
                 applied.append((parent, name, backup, mode))
             for parent in opened:
                 os.fsync(parent)
             for parent, _name, backup, mode in applied:
-                if mode != 0:
+                if mode != 0 and backup is not None:
                     try:
                         os.unlink(backup, dir_fd=parent)
                     except OSError:
@@ -758,15 +813,16 @@ class FileService:
                         os.unlink(name, dir_fd=parent)
                     except FileNotFoundError:
                         pass
-                if mode != 0:
+                if mode != 0 and backup is not None:
                     os.rename(backup, name, src_dir_fd=parent, dst_dir_fd=parent)
             raise
         finally:
             for parent, _, temp, _, _ in prepared:
-                try:
-                    os.unlink(temp, dir_fd=parent)
-                except FileNotFoundError:
-                    pass
+                if temp is not None:
+                    try:
+                        os.unlink(temp, dir_fd=parent)
+                    except FileNotFoundError:
+                        pass
             for parent in opened:
                 os.close(parent)
 

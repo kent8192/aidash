@@ -174,7 +174,12 @@ pub async fn inspect_in(
 	let offset = page.offset;
 	let invocations = scope.invocations(id, offset).await?;
 	let memory = scope.memory(&run.metadata).await?;
-	let media_input_routes = scope.media_input_routes(&run.metadata).await?;
+	// Media input routes depend on the executable Binding snapshot.
+	let media_input_routes = if run.context.is_some() {
+		scope.media_input_routes(&run.metadata).await?
+	} else {
+		Vec::new()
+	};
 	Ok(RunDetails {
 		memory_notice_received: scope.memory_notice_received(id).await?,
 		provider_tool_activity: scope.provider_tool_activity(id, offset).await?,

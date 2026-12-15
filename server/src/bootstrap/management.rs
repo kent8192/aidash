@@ -74,6 +74,14 @@ pub fn main(build: &'static Build, compatibility: bool) {
 			reinhardt::commands::shell_runtime_hook();
 			run(compatibility).await;
 		});
+	// Flush the spans, logs and metrics still queued for OTLP export (#1428).
+	crate::telemetry::shutdown();
+}
+
+/// Exit after flushing queued telemetry (#1428).
+fn exit(code: i32) -> ! {
+	crate::telemetry::shutdown();
+	process::exit(code)
 }
 
 async fn run(compatibility: bool) {
@@ -88,7 +96,7 @@ async fn run(compatibility: bool) {
 	if let Some(result) = crate::bootstrap::migrations::manage(&provider).await {
 		if let Err(error) = result {
 			eprintln!("Error: {error}");
-			process::exit(command_error_exit_code(&error));
+			exit(command_error_exit_code(&error));
 		}
 		return;
 	}
@@ -111,11 +119,11 @@ async fn run(compatibility: bool) {
 		};
 		if let Err(error) = result {
 			eprintln!("Error: {error}");
-			process::exit(command_error_exit_code(&error));
+			exit(command_error_exit_code(&error));
 		}
 		if let Err(error) = crate::config::startup::shutdown().await {
 			eprintln!("Error: {error}");
-			process::exit(1);
+			exit(1);
 		}
 		return;
 	}
@@ -142,11 +150,11 @@ async fn run(compatibility: bool) {
 	let drained = crate::config::startup::shutdown().await;
 	if let Err(error) = drained {
 		eprintln!("Error: {error}");
-		process::exit(1);
+		exit(1);
 	}
 	if let Err(e) = result {
 		let exit_code = command_error_exit_code(e.as_ref());
 		eprintln!("Error: {}", e);
-		process::exit(exit_code);
+		exit(exit_code);
 	}
 }

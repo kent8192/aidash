@@ -426,7 +426,7 @@ async fn failed_visibility_resume_prevents_recovery(leases: Leases) {
 #[tokio::test(start_paused = true)]
 async fn committed_control_read_errors_do_not_cancel_inference(leases: Leases) {
 	*leases.controls.lock().unwrap() = VecDeque::from([
-		Err(Error::External("database offline".into())),
+		Err(Error::Unavailable("database offline".into())),
 		Ok(RunControl::Active),
 		Ok(RunControl::Paused),
 		Ok(RunControl::Cancelled),

@@ -5,6 +5,8 @@ mod common;
 mod common_auth;
 #[path = "sse_delivery/edge_cases.rs"]
 mod edge_cases;
+#[path = "../../../execution/tests/support/otlp.rs"]
+mod otlp;
 #[path = "sse_delivery/process.rs"]
 mod process;
 use aidash_application::tenancy::TEST_FIXTURE;
@@ -164,7 +166,7 @@ async fn hints_are_scoped_untrusted_and_loss_recovers_from_postgres(
 	let mut all = fixture.stream(-1, None, None).await;
 	let mut unrelated = fixture.stream(-1, Some(other), None).await;
 	until(|| fixture.service.snapshot().query_causes[0] >= 6).await;
-	let nats = async_nats::connect(&fixture.f.config.nats_url)
+	let nats = aidash_integrations::nats::connection::connect(&fixture.f.config.nats_url)
 		.await
 		.unwrap();
 	// Unknown UUIDs, incorrect Thread hints and supplied data never become frames.
@@ -345,7 +347,7 @@ async fn unpolled_output_expires_but_idle_streams_and_authority_checks_remain_li
 	let mut idle = fixture.stream(-1, Some(fixture.threads[1]), None).await;
 	assert_eq!(fixture.open(-1, None, None).await.status, 503);
 	let healthy = fixture.emit(fixture.threads[1], 42).await;
-	let nats = async_nats::connect(&fixture.f.config.nats_url)
+	let nats = aidash_integrations::nats::connection::connect(&fixture.f.config.nats_url)
 		.await
 		.unwrap();
 	hint(
@@ -634,18 +636,15 @@ fn sse_fixture(
 			.unwrap()
 			.parse()
 			.unwrap();
+		let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
 		let mut threads = Vec::new();
 		for n in 0..10 {
-			let (status, thread) = request(
-				&app,
-				&token,
-				"POST",
-				"/api/threads",
-				json!({"title":format!("SSE fixture {n}")}),
-			)
-			.await;
-			assert_eq!(status, 200, "{thread}");
-			threads.push(thread["id"].as_str().unwrap().parse().unwrap());
+			let thread = f
+				.store
+				.create_thread(&scope, "alice", &format!("SSE fixture {n}"))
+				.await
+				.unwrap();
+			threads.push(thread.id);
 		}
 		Fixture {
 			_owner: application_fixture,

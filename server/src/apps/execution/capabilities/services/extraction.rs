@@ -76,10 +76,13 @@ impl OriginalSource for BlobSource {
 			.await?
 			.ok_or_else(|| aidash_application::Error::NotFound("document unavailable".into()))?;
 		let mut bytes = Vec::with_capacity((end - offset) as usize);
-		reader
-			.read_to_end(&mut bytes)
-			.await
-			.map_err(|error| aidash_application::Error::External(error.to_string()))?;
+		reader.read_to_end(&mut bytes).await.map_err(|error| {
+			aidash_application::Error::upstream(
+				aidash_application::upstream::Service::BlobStore,
+				"read document",
+				error.to_string(),
+			)
+		})?;
 		if bytes.len() as u64 != end - offset {
 			return Err(aidash_application::Error::Conflict(
 				"OBJECT_INTEGRITY".into(),

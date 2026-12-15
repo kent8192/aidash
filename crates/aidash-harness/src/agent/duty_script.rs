@@ -178,6 +178,20 @@ impl Executor<'_> {
 		invocation: &Invocation,
 	) -> Result<()> {
 		let store = self.environment.store();
+		// A script Run reads no inputs: its stdin is the Duty script's own. The
+		// team notice that wakes the Entry Point's Run must not make its calls
+		// look stale (#1384).
+		if let Some(latest) = store
+			.run_inputs(run.id)
+			.await?
+			.last()
+			.map(|input| input.seq)
+			&& let RunState::ToolCall(state) = &mut run.state
+			&& state.included_input_seq < latest
+		{
+			state.included_input_seq = latest;
+			run.observed_input_seq = run.observed_input_seq.max(latest);
+		}
 		let state = run.state.tool()?.clone();
 		let cursor = state.cursor;
 		let Some(call) = state.response.tool_calls.get(cursor).cloned() else {

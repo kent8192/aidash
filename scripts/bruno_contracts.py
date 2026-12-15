@@ -35,6 +35,7 @@ ADMIN_ADMITTED = {
     "tenants-label", "tenants-delete", "tenants-list", "tenants-purge",
     "openrouter-models",
     "deployment-status", "deployment-allocations", "deployment-outages", "marketplace-administration",
+    "marketplace-playbook-recall",
     "capacity-limits", "capacity-limits-deployment", "capacity-limits-tenant",
     "capacity-limits-tenant-remove",
     "sessions-admin-approve", "sessions-admin-disable-mapping",
@@ -135,16 +136,12 @@ TENANT_ROUTES = {
     },
     "POST /api/threads/{id}/tasks": {
         "body": {"title": "Refused task", "description": "Must not persist", "requirements": {},
-                 "dependencies": [], "parent_id": None},
+                 "dependencies": [], "parent_id": "{{root_task_id}}"},
         "path": "/api/threads/{{thread_id}}/tasks",
-    },
-    "POST /api/threads/{id}/messages": {
-        "body": {"content": "Must not persist"},
-        "path": "/api/threads/{{thread_id}}/messages",
     },
     "POST /api/threads": {
         "body": {"title": "Refused conversation", "request": "Must not persist",
-                 "target": AGENT, "target_kind": "agent"},
+                 "target": {"id": "{{tenant_node}}", "version": "1"}, "target_kind": "node"},
     },
     "POST /api/tasks/{id}/claim": {
         "body": {"revision": 0, "agent": AGENT},
@@ -998,6 +995,80 @@ def render():
                 add(endpoint, "Malformed JSON cannot reach the use case", 400,
                     path=uri, body="{", headers=SUBJECT, node_unchanged=True)
             continue
+        if route["name"] in {"tenant-conductor-model", "tenant-conductor-model-update"}:
+            uri = path.replace("{tenant}", "{{tenant}}")
+            body = '{"task_model":null}' if method == "PUT" else None
+            add(endpoint, "Anonymous settings request is rejected", 401, path=uri, body=body)
+            add(endpoint, "A subject credential cannot administer Tenant settings", 403,
+                path=uri, headers=SUBJECT, body=body)
+            add(endpoint, "Deployment Administrator cannot administer a Tenant's Conductor model", 403,
+                path=uri, headers=DEPLOYMENT_ADMINISTRATOR, body=body)
+            continue
+        if route["name"] == "thread-send-hold-lift":
+            uri = path.replace("{id}", "{{thread_id}}").replace("{hold}", "1")
+            add(endpoint, "Anonymous Send Hold lift is rejected", 401, path=uri)
+            add(endpoint, "Deployment Administrator cannot lift a Tenant's Send Hold", 403,
+                path=uri, headers=DEPLOYMENT_ADMINISTRATOR)
+            add(endpoint, "Typed Send Hold IDs reject non-integers", 400,
+                path=path.replace("{id}", "{{thread_id}}").replace("{hold}", "invalid"), headers=SUBJECT)
+            continue
+        if route["name"] == "thread-topology-history":
+            uri = path.replace("{id}", "{{thread_id}}")
+            add(endpoint, "Anonymous replay is rejected", 401, path=uri)
+            add(endpoint, "An unavailable Card has no visible replay", 404,
+                path=path.replace("{id}", MISSING), headers=SUBJECT)
+            add(endpoint, "A direct Thread has an empty team history", 200, path=uri, headers=SUBJECT,
+                checks="expect(res.getBody().initial.conducted).to.equal(false); expect(res.getBody().events).to.deep.equal([]);")
+            add(endpoint, "A replay page must have a positive limit", 400, path=uri + "?limit=0", headers=SUBJECT)
+            continue
+        if route["name"] == "thread-topology-request":
+            uri = path.replace("{id}", "{{thread_id}}")
+            body = json.dumps({"expected_revision": 0, "document": {}, "changes": [],
+                               "summary": "Add review", "reason": "Check the result"})
+            add(endpoint, "Anonymous Topology Request is rejected", 401, path=uri, body=body)
+            add(endpoint, "A direct Thread has no Conductor to receive an edit", 403,
+                path=uri, headers=SUBJECT, body=body)
+            add(endpoint, "A Topology Request requires a base revision and reason", 422,
+                path=uri, headers=SUBJECT, body="{}")
+            continue
+        if route["name"] == "thread-playbook-draft":
+            body = json.dumps({"revision": 0, "name": "Review", "description": "Review evidence."})
+            add(endpoint, "Anonymous draft requests are rejected", 401, body=body, immutable=True)
+            add(endpoint, "An unknown Thread cannot produce a draft", 404,
+                headers=SUBJECT, body=body, immutable=True)
+            add(endpoint, "Draft requests require a valid Thread UUID", 400,
+                path=path.replace("{id}", "not-a-uuid"), headers=SUBJECT, body=body, immutable=True)
+            continue
+        if route["name"] == "thread-queue-limit":
+            uri = path.replace("{id}", "{{thread_id}}").replace("{queue}", "missing")
+            body = '{"expected_revision":0}'
+            add(endpoint, "Anonymous queue limit edits are rejected", 401, path=uri, body=body)
+            add(endpoint, "A direct Thread does not have a Work Queue", 404,
+                path=uri, headers=SUBJECT, body=body)
+            add(endpoint, "A queue ceiling must be positive", 400, path=uri, headers=SUBJECT,
+                body='{"expected_revision":0,"max_concurrency":0,"why_limit":"Protect capacity"}')
+            continue
+        if route["name"] == "thread-topology":
+            uri = path.replace("{id}", MISSING)
+            add(endpoint, "Anonymous Card read is rejected", 401, path=uri)
+            add(endpoint, "An unavailable Thread has no visible Card", 404, path=uri, headers=SUBJECT)
+            add(endpoint, "A direct Thread has no Conductor or team", 200,
+                path=path.replace("{id}", "{{thread_id}}"), headers=SUBJECT,
+                checks="expect(res.getBody().conducted).to.equal(false); expect(res.getBody().conductor).to.equal(null); expect(res.getBody().participants).to.deep.equal([]);")
+            continue
+        if route["name"] in {"node-kanban", "node-thread-visibility-update"}:
+            uri = path.replace("{node}", "{{tenant_node}}")
+            body = '{"node_readable":false}' if method == "PUT" else None
+            add(endpoint, "Anonymous request is rejected", 401, path=uri, body=body)
+            add(endpoint, "Deployment credentials cannot read Tenant content or change its visibility",
+                403, path=uri, headers=DEPLOYMENT_ADMINISTRATOR, body=body)
+            if method == "GET":
+                add(endpoint, "Members can read a page in every column", 200, path=uri, headers=SUBJECT,
+                    checks='for(const column of ["planning","your_turn","doing","stuck","ended"]){expect(res.getBody()[column].cards).to.be.an("array");}')
+            else:
+                add(endpoint, "An incomplete visibility setting is refused", 422,
+                    path=uri, headers=SUBJECT, body="{}")
+            continue
         if path.startswith("/api/nodes/{node}/drive"):
             uri = path.replace("{node}", "{{tenant_node}}")
             name = route["name"]
@@ -1146,6 +1217,38 @@ def render():
             add(endpoint, "Subject Credential cannot inspect Deployment-wide recovery", 403, headers=SUBJECT)
             add(endpoint, "Deployment Administrator reads recovery observations", 200,
                 headers=DEPLOYMENT_ADMINISTRATOR, checks='expect(res.getBody()).to.be.an("array");')
+            continue
+        if route["name"] == "marketplace-playbook-recall":
+            body = json.dumps({"reason": "The published Playbook was withdrawn."})
+            add(endpoint, "Subject Credential cannot recall a Playbook version", 403,
+                headers=SUBJECT, body=body)
+            add(endpoint, "An unknown Playbook version cannot be recalled", 404,
+                headers=DEPLOYMENT_ADMINISTRATOR, body=body)
+            add(endpoint, "Malformed Recall JSON is rejected", 400,
+                headers=DEPLOYMENT_ADMINISTRATOR, body="{")
+            continue
+        if route["name"] == "registry-playbook-import":
+            body = json.dumps({
+                "id": "bruno.contract-playbook", "version": "1.0.0",
+                "name": {"en": "Review"}, "description": {"en": "Review evidence."},
+                "config": {"description": "Review evidence.", "tasks": [{
+                    "id": "review", "deliverable": "Reviewed evidence.",
+                    "completion_criteria": "Each claim is supported.",
+                    "topology": {
+                        "participants": [{"id": "reviewer", "kind": "agent",
+                                          "ref": "bruno.missing-reviewer", "why": "Check each claim."}],
+                        "threads": [], "entry_points": ["reviewer"], "exit_points": ["reviewer"],
+                        "why_entry_exit": "The reviewer receives the evidence and returns the result.",
+                    },
+                }]},
+            })
+            add(endpoint, "Deployment Administrator cannot import into a Tenant Registry", 403,
+                headers=DEPLOYMENT_ADMINISTRATOR, body=body, immutable=True)
+            add(endpoint, "An unavailable recommended Agent is reported at its seat", 400,
+                headers=SUBJECT, body=body, immutable=True,
+                checks='const [violation] = res.getBody().violations; expect(violation.code).to.equal("agent_missing"); expect(violation.path).to.equal("/tasks/review/topology/participants/reviewer/ref");')
+            add(endpoint, "Malformed Playbook JSON is rejected", 400,
+                headers=SUBJECT, body="{", immutable=True)
             continue
         if route["source"] == "server/src/apps/execution/capabilities/views/capacity.rs":
             # Only a Deployment Administrator reads or sets capacity limits (#1168 decision 1).
@@ -1755,7 +1858,6 @@ def render():
             "remote-semantic-home-provenance",
             "remote-semantic-execution-provenance",
             "remote_execution_list",
-            "federated_graph_peers",
             "execution_scope",
             "command_output_download",
             "core_outbound_history",

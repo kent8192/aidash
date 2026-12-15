@@ -30,8 +30,6 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use uuid::Uuid;
 
-const DEPLOYMENT_ADMINISTRATOR: &str = "deployment-administrator-execution-fixture";
-
 #[derive(Debug, PartialEq)]
 struct Coverage {
 	id: Uuid,
@@ -156,7 +154,10 @@ impl Cloud {
 			None => {
 				request = request.header(
 					"authorization",
-					format!("Bearer {DEPLOYMENT_ADMINISTRATOR}"),
+					format!(
+						"Bearer {}",
+						common::administrator_token(&self.federation.store.pool).await
+					),
 				);
 			}
 		}
@@ -1774,7 +1775,10 @@ async fn coverage_moves_share_one_half_open_boundary(
 				"POST",
 				"/api/threads",
 				Some(context),
-				json!({"title":"Retained usage", "node":node}),
+				json!({
+					"title":"Retained usage", "request":"Retain usage evidence",
+					"target_kind":"node", "target":{"id":node,"version":"1"}
+				}),
 			)
 			.await;
 		assert_eq!(status, 200, "{workspace}");
@@ -2175,6 +2179,10 @@ async fn coverage_moves_share_one_half_open_boundary(
 	assert_eq!(status, 200, "{deleted}");
 	assert_eq!(deleted["state"], "deleted");
 	let deletion = Uuid::parse_str(deleted["deletion"]["id"].as_str().unwrap()).unwrap();
+	// Request-created Threads include a Task whose cancellation must settle before purge.
+	aidash_server::generation::provision::reconcile(&d.federation)
+		.await
+		.unwrap();
 	let (status, requested, ..) = d
 		.send(
 			"POST",

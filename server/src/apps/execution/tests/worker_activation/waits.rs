@@ -193,7 +193,7 @@ async fn operation_completion_wakes_worker_without_intermediate_model_call(
 	} else {
 		let directory = tempfile::tempdir().unwrap();
 		let path = directory.path().join("profile.json");
-		std::fs::write(&path, serde_json::to_vec(&json!({"admission":true,"storage":directory.path().join("storage"),"runner":{"endpoint":"http://127.0.0.1:1","token_env":"AIDASH_COMMAND_CLEANUP_TEST_TOKEN","image":format!("sandbox@sha256:{}", "a".repeat(64)),"runtime_class":"fixture","namespace":"fixture"}})).unwrap()).unwrap();
+		std::fs::write(&path, serde_json::to_vec(&json!({"admission":true,"storage":directory.path().join("storage"),"runner":{"endpoint":"http://127.0.0.1:1","image":format!("sandbox@sha256:{}", "a".repeat(64)),"runtime_class":"fixture","namespace":"fixture"}})).unwrap()).unwrap();
 		let path = path.to_string_lossy().into_owned();
 		owned_profile = Some(directory);
 		path
@@ -252,6 +252,15 @@ async fn operation_completion_wakes_worker_without_intermediate_model_call(
 					.map(|member| json!({"id":member["id"],"version":member["version"]})),
 			)
 		})
+		// A Skill shared by several bundles is listed once: a repeated entry is
+		// refused as CATALOG_APPROVAL_DUPLICATE.
+		.fold(Vec::<serde_json::Value>::new(), |mut unique, entry| {
+			if !unique.contains(&entry) {
+				unique.push(entry);
+			}
+			unique
+		})
+		.into_iter()
 		.map(|entry| json!({"entry":entry,"enabled":true,"expected_revision":0}))
 		.collect::<Vec<_>>();
 	let (status, body) = request(
@@ -280,7 +289,7 @@ async fn operation_completion_wakes_worker_without_intermediate_model_call(
 			.unwrap();
 	let (status, body) = request(
 		&app,
-		&f.config.api_token,
+		&common::administrator_token(&f.store.pool).await,
 		"POST",
 		"/api/authorization/acme",
 		json!({"expected_revision":policy_revision,"bundle":policy}),

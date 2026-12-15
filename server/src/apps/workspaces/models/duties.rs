@@ -41,12 +41,18 @@ pub struct DutyRecord {
 	pub procedure: String,
 	#[field(field_type = "text", null = true)]
 	pub goal: Option<String>,
-	#[field(field_type = "text")]
-	pub agent_id: String,
-	#[field(field_type = "text")]
-	pub agent_version: String,
+	#[field(field_type = "text", null = true)]
+	pub agent_id: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub agent_version: Option<String>,
 	#[field(null = true)]
 	pub task_model: Option<Json<aidash_domain::TaskModel>>,
+	#[field(null = true)]
+	pub playbook: Option<Json<aidash_domain::registry::EntityRef>>,
+	/// The named Scratch Space its Tasks work in; None for the Node's default
+	/// space (#1274).
+	#[field(null = true)]
+	pub scratch_space_id: Option<Uuid>,
 	/// The time trigger; None for a Duty that wakes only otherwise.
 	#[field(null = true)]
 	pub trigger: Option<Json<Value>>,
@@ -187,10 +193,25 @@ pub struct DutyTriggerRecord {
 	/// named (#1013).
 	#[field(null = true, field_type = "text")]
 	pub from_node: Option<String>,
+	/// The Tenant Node a `topic` trigger subscribes to (#1656).
+	#[field(null = true, field_type = "text")]
+	pub node: Option<String>,
+	/// The topic name a `topic` trigger subscribes to (#1656).
+	#[field(null = true, field_type = "text")]
+	pub topic: Option<String>,
+	/// `skip`, `all` or `latest_per_key` (#1656).
+	#[field(field_type = "text")]
+	pub while_busy: String,
+	/// Whether events caused by this Duty's own Tasks wake this Duty (#1656).
+	#[field]
+	pub allow_own_events: bool,
 	#[field]
 	pub created_at: DateTime<Utc>,
 	#[field(field_type = "text")]
 	pub created_by: String,
+	/// Numeric Secret Manager version published for a managed webhook.
+	#[field(field_type = "text", null = true)]
+	pub webhook_secret_version: Option<String>,
 }
 
 /// One event a Duty received (#1011). Its payload is data of the Duty's
@@ -225,9 +246,35 @@ pub struct DutyEventRecord {
 	#[field]
 	pub received_at: DateTime<Utc>,
 	#[field]
+	pub seq: i64,
+	#[field(field_type = "text")]
+	pub source: String,
+	#[field(null = true, field_type = "text")]
+	pub topic: Option<String>,
+	#[field(null = true, field_type = "text")]
+	pub event_key: Option<String>,
+	#[field]
+	pub event_id: Uuid,
+	#[field(null = true)]
+	pub cause_task_id: Option<Uuid>,
+	#[field(null = true)]
+	pub cause_duty_id: Option<Uuid>,
+	#[field]
+	pub chain_depth: i32,
+	#[field(null = true)]
+	pub redelivered_from: Option<Uuid>,
+	#[field]
+	pub attempts: i32,
+	#[field(null = true)]
+	pub next_retry_at: Option<DateTime<Utc>>,
+	#[field]
 	pub payload: Json<Value>,
-	/// `started`, `delivered`, `skipped`, `failed`, or with a Router
-	/// `routing`, `dropped` or `acted`.
+	#[field]
+	pub payload_bytes: i64,
+	#[field]
+	pub payload_visible: bool,
+	/// `pending`, `superseded`, `filtered`, `started`, `delivered`, `skipped`,
+	/// `failed`, or with a Router `routing`, `dropped` or `acted`.
 	#[field(field_type = "text")]
 	pub outcome: String,
 	#[field(field_type = "text", null = true)]
@@ -348,4 +395,38 @@ pub struct DutyScriptRunRecord {
 	/// When the Duty applied what the script decided or reported.
 	#[field(null = true)]
 	pub settled_at: Option<DateTime<Utc>>,
+}
+
+/// A scheduled future event keyed per `(tenant, node, topic, event_key)` (#1656).
+#[model(app_label = "workspaces", table_name = "duty_delayed_events")]
+#[derive(Serialize, Deserialize)]
+pub struct DutyDelayedEventRecord {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[field(field_type = "text")]
+	pub node: String,
+	#[field(field_type = "text")]
+	pub topic: String,
+	#[field(field_type = "text")]
+	pub event_key: String,
+	#[field]
+	pub event_id: Uuid,
+	#[field]
+	pub payload: Json<Value>,
+	#[field]
+	pub payload_bytes: i64,
+	#[field]
+	pub deliver_at: DateTime<Utc>,
+	#[field(null = true)]
+	pub cause_task_id: Option<Uuid>,
+	#[field(null = true)]
+	pub cause_duty_id: Option<Uuid>,
+	#[field]
+	pub chain_depth: i32,
+	#[field]
+	pub created_at: DateTime<Utc>,
+	#[field]
+	pub updated_at: DateTime<Utc>,
 }

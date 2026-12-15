@@ -21,6 +21,41 @@ use serde_json::json;
 use std::collections::HashMap;
 use uuid::Uuid;
 
+/// Check for a replay under the same lock for every upload path. A
+/// cross-Cell claim may already be visible while the Node is committing.
+pub(crate) async fn lock_attachment_key(
+	lease: &mut Lease,
+	thread: Uuid,
+	uploader: &str,
+	key: Uuid,
+) -> Result<bool> {
+	// Serialize replays before reserving quota for an object that may already exist.
+	let lock_key = format!("thread-attachment:{thread}:{uploader}:{key}");
+	let lock = Query::select()
+		.expr(SimpleExpr::FunctionCall(
+			"pg_advisory_xact_lock".into_iden(),
+			vec![SimpleExpr::FunctionCall(
+				"hashtextextended".into_iden(),
+				vec![Expr::value(lock_key).into(), Expr::value(0_i64).into()],
+			)],
+		))
+		.to_string(PostgresQueryBuilder);
+	crate::database::native::query(&lock)
+		.execute(&mut **lease.tx())
+		.await?;
+	let query = Query::select()
+		.column(Alias::new("id"))
+		.from(Alias::new("channel_attachments"))
+		.and_where(Expr::col(Alias::new("thread_id")).eq(Expr::value(thread)))
+		.and_where(Expr::col(Alias::new("uploaded_by")).eq(Expr::value(uploader)))
+		.and_where(Expr::col(Alias::new("idempotency_key")).eq(Expr::value(key)))
+		.to_string(PostgresQueryBuilder);
+	let existing: Option<Uuid> = crate::database::native::query_scalar(&query)
+		.scalar_optional(&mut **lease.tx())
+		.await?;
+	Ok(existing.is_some())
+}
+
 pub(crate) struct NativeChannels<'a> {
 	pub(crate) store: &'a Store,
 	pub(crate) lease: &'a mut Lease,
@@ -146,6 +181,25 @@ impl ChannelScope for NativeChannels<'_> {
 		content: &str,
 		key: &str,
 	) -> Result<Message> {
+		if super::conducted::closed(self.lease.tx(), thread).await? {
+			if self.run_id.is_some() {
+				return Err(aidash_application::Error::Conflict(
+					"thread is closed".into(),
+				));
+			}
+			return Ok(super::conducted::request_reopen(
+				self.store,
+				self.lease.tx(),
+				thread,
+				sender,
+				content,
+				key,
+			)
+			.await?);
+		}
+		if self.run_id.is_none() {
+			super::scratch::require_thread_space(self.lease.tx().as_mut(), thread).await?;
+		}
 		if let Some(run) = self.run_id {
 			let message = MessageRecord::append_in(
 				self.lease.tx().as_mut(),
@@ -376,36 +430,7 @@ impl ChannelScope for NativeChannels<'_> {
 		content: aidash_application::threads::channels::AttachmentContent<'_>,
 	) -> Result<Option<AttachmentState>> {
 		let uploader = principal;
-		// Serialize replays before reserving quota for an object that may already exist.
-		let lock_key = format!(
-			"thread-attachment:{thread}:{uploader}:{}",
-			input.idempotency_key
-		);
-		let lock = Query::select()
-			.expr(SimpleExpr::FunctionCall(
-				"pg_advisory_xact_lock".into_iden(),
-				vec![SimpleExpr::FunctionCall(
-					"hashtextextended".into_iden(),
-					vec![Expr::value(lock_key).into(), Expr::value(0_i64).into()],
-				)],
-			))
-			.to_string(PostgresQueryBuilder);
-		crate::database::native::query(&lock)
-			.execute(&mut **self.lease.tx())
-			.await?;
-		let query = Query::select()
-			.column(Alias::new("id"))
-			.from(Alias::new("channel_attachments"))
-			.and_where(Expr::col(Alias::new("thread_id")).eq(Expr::value(thread)))
-			.and_where(Expr::col(Alias::new("uploaded_by")).eq(Expr::value(uploader)))
-			.and_where(
-				Expr::col(Alias::new("idempotency_key")).eq(Expr::value(input.idempotency_key)),
-			)
-			.to_string(PostgresQueryBuilder);
-		let existing: Option<Uuid> = crate::database::native::query_scalar(&query)
-			.scalar_optional(&mut **self.lease.tx())
-			.await?;
-		if existing.is_some() {
+		if lock_attachment_key(self.lease, thread, uploader, input.idempotency_key).await? {
 			return Ok(None);
 		}
 		use aidash_application::threads::channels::AttachmentContent;
@@ -717,6 +742,14 @@ pub(crate) async fn root_execution(
 	lease: &mut Lease,
 	thread: Uuid,
 ) -> crate::Result<Option<(aidash_domain::Run, aidash_domain::Task)>> {
+	root_execution_in(lease.access_mut(), thread).await
+}
+
+/// [`root_execution`] inside an `Access` transaction that holds no `Lease`.
+pub(crate) async fn root_execution_in(
+	access: &mut crate::apps::identity::services::access::Access,
+	thread: Uuid,
+) -> crate::Result<Option<(aidash_domain::Run, aidash_domain::Task)>> {
 	use aidash_domain::Task;
 	use reinhardt::query::JoinType;
 
@@ -739,14 +772,14 @@ pub(crate) async fn root_execution(
 			.limit(1)
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_optional(&mut **lease.tx())
+	.scalar_optional(&mut **access.tx)
 	.await?;
 	let Some(id) = selected else {
 		return Ok(None);
 	};
 	// Arbitrate against the same row that fences terminal delivery. Read the
 	// Task after waiting for the lock so a concurrent completion is visible.
-	let run = crate::apps::execution::models::RunInput::locked_run(&mut **lease.tx(), id).await?;
+	let run = crate::apps::execution::models::RunInput::locked_run(&mut **access.tx, id).await?;
 	let task: Task = crate::database::query_as(
 		&Query::select()
 			.column(ColumnRef::Asterisk)
@@ -754,24 +787,7 @@ pub(crate) async fn root_execution(
 			.and_where(Expr::col("id").eq(Expr::value(run.task_id)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_one(&mut **lease.tx())
+	.fetch_one(&mut **access.tx)
 	.await?;
 	Ok(Some((run, task)))
-}
-
-pub(crate) async fn conversation_target(
-	lease: &mut Lease,
-	thread: Uuid,
-) -> crate::Result<Option<(String, String)>> {
-	crate::database::native::query_as(
-		&Query::select()
-			.columns([Alias::new("target"), Alias::new("target_kind")])
-			.from(Alias::new("conversations"))
-			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
-			.limit(1)
-			.to_string(PostgresQueryBuilder),
-	)
-	.columns(&["target", "target_kind"])
-	.fetch_optional(&mut **lease.tx())
-	.await
 }

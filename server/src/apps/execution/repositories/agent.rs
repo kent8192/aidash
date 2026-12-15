@@ -13,7 +13,6 @@ use aidash_application::{
 	ports::{ModelProvider, execution::*},
 };
 use aidash_domain::{
-	media::ModelMedia,
 	model::ModelConfig,
 	provider::{
 		ContentPart, ModelRequest, ModelResponse, ToolCall,
@@ -84,21 +83,58 @@ impl ExecutionStore for RunStore {
 		tx.commit().await?;
 		Ok(u64::try_from(pending).unwrap_or_default())
 	}
+	async fn held_work_revision(&self, run: &Run) -> Result<Option<u64>> {
+		if run.agent_id == aidash_domain::tool::conductor::ID {
+			return Ok(None);
+		}
+		let mut tx = self.store.pool.begin(&self.scope).await?;
+		let held = crate::authorization::execution::conductor::settlement::held_work_revision(
+			&mut *tx, run,
+		)
+		.await?;
+		tx.commit().await?;
+		Ok(held)
+	}
+	async fn task_plan_activity(&self, run: &Run) -> Result<Option<PlanActivity>> {
+		if run.agent_id != aidash_domain::tool::conductor::ID {
+			return Ok(None);
+		}
+		let mut tx = self.store.pool.begin(&self.scope).await?;
+		// The receiving Run carries the Home IDs. Its Task Plan belongs to the
+		// private Card associated with the local admission.
+		let thread = if run.is_local(self.store.deployment.as_str()) {
+			run.thread_id
+		} else {
+			crate::apps::workspaces::repositories::conducted::receiving_thread(&mut *tx, run.id)
+				.await?
+				.ok_or(crate::Error::Forbidden)?
+		};
+		let activity =
+			crate::apps::identity::services::execution::conductor::plan::activity(&mut *tx, thread)
+				.await?;
+		tx.commit().await?;
+		Ok(activity)
+	}
 	async fn workspace_events(&self, run: &Run, after: i64) -> Result<ThreadEvents> {
 		use reinhardt::db::orm::execution::convert_values;
 		use reinhardt::query::{
 			Alias, Expr, ExprTrait, Func, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 		};
-		let (sql, values) = Query::select()
+		let task_events = match run.recovery.handoff_task {
+			Some(task) => format!("thread_task:{task}:%"),
+			None => "thread_task:%".to_owned(),
+		};
+		let reasons = reinhardt::query::Condition::any()
+			.add(Expr::col("reason").like(task_events))
+			.add(Expr::col("reason").like("duty_event:%"));
+		let mut query = Query::select();
+		query
 			.columns([Alias::new("generation"), Alias::new("reason")])
 			.from(Alias::new("run_activations"))
 			.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
 			.and_where(Expr::col("generation").gt(Expr::value(after)))
-			.cond_where(
-				reinhardt::query::Condition::any()
-					.add(Expr::col("reason").like("thread_task:%"))
-					.add(Expr::col("reason").like("duty_event:%")),
-			)
+			.cond_where(reasons.clone());
+		let (sql, values) = query
 			.order_by(Alias::new("generation"), Order::Desc)
 			.limit(THREAD_EVENT_WINDOW)
 			.build(PostgresQueryBuilder);
@@ -108,6 +144,9 @@ impl ExecutionStore for RunStore {
 			.await
 			.map_err(crate::Error::from)?;
 		let mut events = Vec::with_capacity(rows.len());
+		// A Task may be reopened and fail again before this wake. Only its
+		// newest activation can refer to the Task's current completion key.
+		let mut seen = std::collections::BTreeSet::new();
 		for row in rows {
 			let generation: i64 = row
 				.get("generation")
@@ -145,6 +184,8 @@ impl ExecutionStore for RunStore {
 					events.push(ThreadEvent {
 						generation,
 						task_id: Uuid::nil(),
+						thread_id: None,
+						completion_message_id: None,
 						status: "duty_event".into(),
 						outcome: None,
 						outcome_reason: None,
@@ -163,17 +204,30 @@ impl ExecutionStore for RunStore {
 				.map_err(|_| aidash_application::Error::Invalid("invalid thread task".into()))?;
 			let task =
 				crate::apps::workspaces::repositories::goals::task(&mut *tx, task_id, false).await;
-			let (outcome, outcome_reason) = match task {
+			let newest = seen.insert(task_id);
+			let (thread_id, completion_message_id, outcome, outcome_reason) = match task {
 				Ok(task)
-					if task.status.as_str() == status
-						&& matches!(status, "FAILED" | "COMPLETED") =>
+					if newest && task.status.as_str() == status && task.status.is_terminal() =>
 				{
-					(task.outcome, task.outcome_reason)
+					let message =
+						crate::apps::workspaces::repositories::goals::completion_message_id(
+							&mut *tx, &task,
+						)
+						.await?;
+					(
+						Some(task.thread_id),
+						message,
+						task.outcome,
+						task.outcome_reason,
+					)
 				}
-				Ok(_) | Err(crate::Error::Forbidden) => (None, None),
+				Ok(task) => (Some(task.thread_id), None, None, None),
+				Err(crate::Error::Forbidden) => (None, None, None, None),
 				Err(error) => return Err(error.into()),
 			};
 			events.push(ThreadEvent {
+				thread_id,
+				completion_message_id,
 				generation,
 				task_id,
 				status: status.to_owned(),
@@ -200,11 +254,7 @@ impl ExecutionStore for RunStore {
 				.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
 				.and_where(Expr::col("generation").gt(Expr::value(after)))
 				.and_where(Expr::col("generation").lt(Expr::value(oldest.generation)))
-				.cond_where(
-					reinhardt::query::Condition::any()
-						.add(Expr::col("reason").like("thread_task:%"))
-						.add(Expr::col("reason").like("duty_event:%")),
-				)
+				.cond_where(reasons)
 				.build(PostgresQueryBuilder);
 			let row = tx
 				.fetch_one(&sql, convert_values(values))
@@ -719,8 +769,70 @@ impl ExecutionHome for NativeHome {
 			.map_err(Into::into)
 	}
 
+	async fn node_handoff_origin(&self) -> Result<Option<NodeHandoffOrigin>> {
+		use aidash_application::ports::authorization::peer::PeerAdmissionRecords;
+		use aidash_domain::federation::execution::Description;
+
+		if self.0.local() {
+			return Ok(None);
+		}
+		let f = &self.0.federation;
+		let run = &self.0.run;
+		let Some(record) = crate::bootstrap::peer_admission_records(&f.store)
+			.record(run.id)
+			.await?
+		else {
+			return Ok(None);
+		};
+		let description: Description = serde_json::from_value(record.description.clone())?;
+		if !record.matches_run(run, &description) {
+			return Err(aidash_application::Error::Forbidden);
+		}
+		let Some(handoff) = description.node_handoff else {
+			return Ok(None);
+		};
+		// Identical Tenant names on different Deployments confer no trust.
+		let sibling =
+			f.tenant_of_node_address(&record.source_node)
+				.await?
+				.as_deref() == Some(record.tenant.as_str());
+		Ok(Some(if sibling {
+			NodeHandoffOrigin::SameTenant
+		} else {
+			NodeHandoffOrigin::OtherTenant { goal: handoff.goal }
+		}))
+	}
+
+	async fn pending_playbook_omissions(&self) -> Result<Vec<String>> {
+		let authority = self
+			.0
+			.authority
+			.as_ref()
+			.ok_or(aidash_application::Error::Forbidden)?;
+		Ok(authority
+			.pending_playbook_omissions(self.0.run.thread_id)
+			.await?)
+	}
+
 	async fn task(&self) -> Result<Task> {
-		Home::task(&self.0).await.map_err(Into::into)
+		let mut task = Home::task(&self.0).await?;
+		if self.0.run.agent_id == aidash_domain::tool::conductor::ID && self.0.local() {
+			let authority = self
+				.0
+				.authority
+				.as_ref()
+				.ok_or(aidash_application::Error::Forbidden)?;
+			let context = authority.conductor_context(task.thread_id).await?;
+			if !context.references.is_empty() {
+				task.requirements["referenced_threads"] = serde_json::to_value(context.references)?;
+			}
+			// A chosen Playbook reaches the Conductor as reference material,
+			// apart from the requester's instructions (contract section 3).
+			if let Some(envelopes) = context.playbook_envelopes {
+				task.requirements["playbooks"] = envelopes;
+			}
+		}
+		Ok(task)
 	}
 	async fn claim(&self, task: &Task, agent: &Entry) -> Result<Task> {
 		Home::claim(&self.0, task, agent).await.map_err(Into::into)
@@ -785,6 +897,16 @@ impl ExecutionHome for NativeHome {
 	) -> Result<aidash_domain::goal::VerdictRecord> {
 		self.0
 			.record_goal_verdict(verdict)
+			.await
+			.map_err(Into::into)
+	}
+	async fn handoff_answer(&self, task: Uuid) -> Result<Option<String>> {
+		self.0
+			.authority
+			.as_ref()
+			.or(self.0.receiver.as_ref())
+			.ok_or(aidash_application::Error::Forbidden)?
+			.handoff_answer(&self.0.run, task)
 			.await
 			.map_err(Into::into)
 	}
@@ -999,9 +1121,9 @@ impl ExecutionAuthority for Authority<'_> {
 			.await
 			.map_err(Into::into)
 	}
-	async fn model_media(&self, selections: &[ModelMedia]) -> Result<Vec<ContentPart>> {
+	async fn model_media(&self, request: MediaRequest<'_>) -> Result<Vec<ContentPart>> {
 		self.guard
-			.model_media(&self.federation.store, selections)
+			.model_media(&self.federation.store, request)
 			.await
 			.map_err(Into::into)
 	}
@@ -1206,6 +1328,11 @@ impl ExecutionEnvironment for Environment<'_> {
 		Ok(lines?)
 	}
 	async fn run_start_memory(&self, run: &Run, task: &Task) -> Result<Option<StartMemory>> {
+		// This startup recall reads the Thread's local banks. Remote Grant Runs
+		// get their Home context and memory through the federated paths.
+		if !run.is_local(self.federation.store.deployment.as_str()) {
+			return Ok(None);
+		}
 		let builtin = run
 			.context
 			.binding_snapshot
@@ -1470,6 +1597,9 @@ impl ExecutionEnvironment for Environment<'_> {
 		super::goal_evidence::collect(
 			&self.federation.store,
 			&self.run_store.scope,
+			self.authority
+				.as_ref()
+				.map(|authority| authority.guard.authority()),
 			run,
 			goal,
 			attachments,
@@ -1521,7 +1651,9 @@ impl ExecutionEnvironment for Environment<'_> {
 		if run.id != self.step_run.id
 			|| !matches!(
 				operation,
-				"shell_poll" | "python_poll" | aidash_domain::external_agent::POLL
+				"shell_poll"
+					| "python_poll" | "document_poll"
+					| aidash_domain::external_agent::POLL
 			) {
 			return Err(aidash_application::Error::Forbidden);
 		}
@@ -2058,7 +2190,22 @@ impl aidash_application::ports::bindings::BindingResolver for Environment<'_> {
 			run,
 		)
 		.await?;
-		if self
+		// Before the Subnode filter, so a conducted member is never offered a journal
+		// tool its authority refuses: a refused call pauses the Run for a person (#1379).
+		if handed.is_some() || aidash_domain::context::journal_query::offloaded_any(&run.context) {
+			for name in aidash_application::registry::system::journal_tools(
+				self.federation.store.capabilities.0.runner.is_some(),
+			) {
+				if tools.contains_key(*name) {
+					return Err(aidash_application::Error::Conflict(format!(
+						"Journal tool alias is already bound: {name}"
+					)));
+				}
+				let note = handed.map(|(creator, range)| format!(" The creating Run handed this Task journal range {} through {}. Set run_id to {} and request only this range to inspect it. Omit run_id to inspect your own Journal.", range.from_seq, range.through_seq, creator));
+				tools.insert((*name).to_owned(), providers.intrinsic_tool(name, note)?);
+			}
+		}
+		if let Some(coordination) = self
 			.authority
 			.as_ref()
 			.expect("checked above")
@@ -2066,7 +2213,7 @@ impl aidash_application::ports::bindings::BindingResolver for Environment<'_> {
 			.subnode_tool_filter(&mut tools)
 			.await?
 		{
-			for name in aidash_domain::subnodes::COORDINATION_TOOLS {
+			for name in &coordination {
 				if let Some(existing) = tools.get(*name) {
 					// Only the matching builtin may occupy a mandatory alias.
 					let is_matching = match existing.contract().identity {
@@ -2100,17 +2247,43 @@ impl aidash_application::ports::bindings::BindingResolver for Environment<'_> {
 				tools.insert((*name).to_owned(), providers.coordination_tool(run, name)?);
 			}
 		}
-		if handed.is_some() || aidash_domain::context::journal_query::offloaded_any(&run.context) {
-			for name in aidash_application::registry::system::journal_tools(
-				self.federation.store.capabilities.0.runner.is_some(),
-			) {
-				if tools.contains_key(*name) {
-					return Err(aidash_application::Error::Conflict(format!(
-						"Journal tool alias is already bound: {name}"
-					)));
+		if run.agent_id == aidash_domain::tool::conductor::ID {
+			// The snapshot has already checked each operation against the
+			// Conductor's role. Drop intrinsic tools added after that check.
+			let snapshot = run.context.binding_snapshot.as_deref().ok_or_else(|| {
+				aidash_application::Error::Invalid("Conductor has no Binding snapshot".into())
+			})?;
+			tools.retain(|name, _| {
+				snapshot.bindings.iter().any(|binding| {
+					binding.excluded_reason.is_none()
+						&& binding.alias.as_deref() == Some(name.as_str())
+				})
+			});
+		}
+		// A Node executor acts as a recipient only for results in its own
+		// authenticated admission. The Home checks the Task and route on use.
+		if !run.is_local(self.federation.store.deployment.as_str()) {
+			use aidash_application::ports::authorization::peer::PeerAdmissionRecords;
+			if let Some(record) = crate::bootstrap::peer_admission_records(&self.federation.store)
+				.record(run.id)
+				.await?
+			{
+				let desc: aidash_domain::federation::execution::Description =
+					serde_json::from_value(record.description.clone())?;
+				if record.matches_run(&run.metadata(), &desc)
+					&& desc
+						.node_handoff
+						.is_some_and(|route| !route.delivery_refs.is_empty())
+				{
+					for name in ["queue_delivery_read", "queue_delivery_decide"] {
+						if tools.contains_key(name) {
+							return Err(aidash_application::Error::Conflict(format!(
+								"Delivery tool alias is already bound: {name}"
+							)));
+						}
+						tools.insert(name.to_owned(), providers.coordination_tool(run, name)?);
+					}
 				}
-				let note = handed.map(|(creator, range)| format!(" The creating Run handed this Task journal range {} through {}. Set run_id to {} and request only this range to inspect it. Omit run_id to inspect your own Journal.", range.from_seq, range.through_seq, creator));
-				tools.insert((*name).to_owned(), providers.intrinsic_tool(name, note)?);
 			}
 		}
 		// Last, so the coordination and journal tools added above are filtered too.

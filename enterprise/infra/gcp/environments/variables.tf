@@ -148,3 +148,19 @@ variable "staging_project_id" {
     error_message = "Only production may pull staging artifacts, from the explicit distinct nonproduction project."
   }
 }
+
+variable "workload_roots" {
+  description = "Preprovisioned P-256 Workload CA per Environment. Contains only the immutable KMS key version and public certificate."
+  type = map(object({
+    kms_version     = string
+    certificate_pem = string
+  }))
+  default = {}
+  validation {
+    condition = alltrue([for root in values(var.workload_roots) :
+      can(regex("^projects/[^/]+/locations/[^/]+/keyRings/[^/]+/cryptoKeys/[^/]+/cryptoKeyVersions/[1-9][0-9]*$", root.kms_version)) &&
+      can(regex("^-----BEGIN CERTIFICATE-----", trimspace(root.certificate_pem)))
+    ])
+    error_message = "Each Workload root requires a KMS key version and its public CA certificate."
+  }
+}

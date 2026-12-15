@@ -39,6 +39,73 @@ pub(crate) struct ScratchClearResult {
 	pub running_tasks: Vec<uuid::Uuid>,
 }
 
+/// Deleting a named space whose Threads have running Tasks names those
+/// Tasks, as `running_tasks` of its Thread list shows them (#724).
+#[derive(Deserialize, Serialize, JsonSchema)]
+pub(crate) struct ScratchDeleteQuery {
+	/// Comma-separated Task ids, in the order `running_tasks` lists them.
+	#[serde(default)]
+	pub confirmed_tasks: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+pub(crate) struct ScratchThreadsQuery {
+	/// The `next_cursor` of the previous page.
+	#[serde(default)]
+	pub before: Option<i64>,
+}
+
+/// The Duty a Card belongs to.
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct ScratchCardDuty {
+	pub id: Uuid,
+	pub title: String,
+}
+
+/// A Card that works in the Scratch Space.
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct ScratchThreadCard {
+	#[serde(flatten)]
+	pub card: aidash_domain::threads::kanban::Card,
+	pub duty: Option<ScratchCardDuty>,
+}
+
+/// The Cards that work in a named Scratch Space and that the caller may read,
+/// newest first. Every Thread of a Node may use its default space, so for the
+/// default space the list is empty and `node_default` is set: the Node's
+/// Kanban is that list.
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct ScratchThreads {
+	pub node_default: bool,
+	pub cards: Vec<ScratchThreadCard>,
+	pub next_cursor: Option<i64>,
+	/// The Cards the caller may read in the space, across every page, so a
+	/// confirmation can say how many follow the five it lists (#724). Only the
+	/// first page (no `before`) counts them; later pages carry 0.
+	pub total: i64,
+	/// Running Tasks in Threads the caller may read. Only the first page (no
+	/// `before`) lists them; later pages carry none.
+	pub running_tasks: Vec<Uuid>,
+}
+
+/// One page of the Duties whose Tasks work in a named Scratch Space (#1377).
+#[derive(Deserialize, Serialize, JsonSchema)]
+pub(crate) struct ScratchDutiesQuery {
+	/// The `next_cursor` of the previous page.
+	#[serde(default)]
+	pub after: Option<Uuid>,
+}
+
+/// The Duties that name a Scratch Space and that the caller may see, by
+/// title, 50 a page. Deleting the space stops them (#1377).
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct ScratchDuties {
+	pub duties: Vec<ScratchCardDuty>,
+	pub next_cursor: Option<Uuid>,
+	/// Every Duty the caller may see that names the space, across pages.
+	pub total: i64,
+}
+
 #[derive(Deserialize, Serialize, JsonSchema)]
 pub(crate) struct ScratchList {
 	pub node: NodeName,
@@ -90,6 +157,11 @@ pub(crate) struct SystemChangesPage {
 pub(crate) struct ScratchLimits {
 	pub ceilings: ScratchCeilings,
 	pub tenant_hosts: HostAllowlist,
+	/// The largest volume the cluster can still provision for a Task Layer,
+	/// when its storage driver publishes it (#1384 decision 12). The Space's
+	/// capacity cannot be used beyond it.
+	#[serde(default)]
+	pub cluster_free_bytes: Option<u64>,
 }
 
 #[derive(Serialize, JsonSchema)]

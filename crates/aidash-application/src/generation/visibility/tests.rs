@@ -61,7 +61,7 @@ impl GenerationVisibility for Scope {
 	async fn thread(&mut self, id: Uuid) -> Result<Resource> {
 		self.calls.push(format!("thread:{id}"));
 		if self.thread_failure {
-			return Err(crate::Error::External("authority unavailable".into()));
+			return Err(crate::Error::Internal("authority unavailable".into()));
 		}
 		Ok(Resource {
 			tenant: "tenant".into(),
@@ -257,7 +257,7 @@ async fn authority_lookup_failure_keeps_its_error_and_never_discloses_request(
 ) {
 	scope.thread_failure = true;
 	assert!(
-		matches!(visible(&mut scope,&job).await,Err(crate::Error::External(message)) if message=="authority unavailable")
+		matches!(visible(&mut scope,&job).await,Err(crate::Error::Internal(message)) if message=="authority unavailable")
 	);
 	assert!(scope.decisions.is_empty());
 }

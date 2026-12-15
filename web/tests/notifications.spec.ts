@@ -197,7 +197,7 @@ for (const width of [1440, 390]) {
       );
     await page.goto("/graph?channel=thread-one&focus=old-selection");
     await expect(
-      page.getByRole("combobox", { name: "グラフの視点", exact: true }),
+      page.getByRole("heading", { name: "カンバン", exact: true }),
     ).toBeVisible();
     const data: State = await page.evaluate(() =>
       fetch("/api/state").then((response) => response.json()),

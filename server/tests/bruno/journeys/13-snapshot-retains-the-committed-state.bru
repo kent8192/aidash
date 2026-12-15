@@ -24,6 +24,6 @@ tests {
     expect(res.getBody().thread.id).to.equal(bru.getVar("thread_id"));
     expect(res.getBody().thread.revision).to.equal(1);
     expect(res.getBody().thread.title).to.equal("Bruno");
-    expect(res.getBody().tasks).to.eql([]);
+    expect(res.getBody().tasks).to.eql([JSON.parse(bru.getVar("root_task"))]);
   });
 }

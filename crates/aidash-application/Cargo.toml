@@ -35,7 +35,7 @@ base64 = "0.22"
 
 regex = "1"
 
-metrics = "0.24"
+metrics.workspace = true
 
 [features]
 # Test-only Provider Credential write port (ADR 0006). Production dependencies

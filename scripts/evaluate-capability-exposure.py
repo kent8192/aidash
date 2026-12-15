@@ -42,7 +42,7 @@ LIMITATIONS = [
 
 
 def evaluate(call, node, model, profile, fixture=None, report=None, endpoint=None, approve=False,
-             timeout=600.0, interval=1.0):
+             timeout=600.0, interval=1.0, *, node_name=None):
     fixture = fixture or ROOT / "tests/fixtures/capability_exposure_evaluation.toml"
     raw = fixture.read_bytes()
     spec = tomllib.loads(raw.decode())
@@ -67,6 +67,13 @@ def evaluate(call, node, model, profile, fixture=None, report=None, endpoint=Non
         if status != 200:
             raise RuntimeError(f"evaluation request {path} returned HTTP {status}: {value}")
         return value
+
+    if node_name is None:
+        access = api("/api/session")["access"]
+        if access["kind"] != "subject":
+            raise RuntimeError("evaluation requires a Tenant subject")
+        tenant = urllib.parse.quote(access["tenant"], safe="")
+        node_name = next(node["name"] for node in api(f"/api/tenants/{tenant}/nodes") if node["default"])
 
     def target(identifier):
         return {"registry_deployment": node, "id": identifier, "version": "1.0.0"}
@@ -107,11 +114,15 @@ def evaluate(call, node, model, profile, fixture=None, report=None, endpoint=Non
     def run_task(case, variant, agent_id):
         nonlocal phase
         phase = f"{case['id']}:{variant}:admission"
-        thread = api("/api/threads", {"title": f"{prefix} {case['id']} {variant}"})["id"]
-        task = api(f"/api/threads/{thread}/tasks", {
-            "title": f"{case['id']} ({variant})", "description": case["task"], "requirements": {},
-            "dependencies": [], "parent_id": None})["id"]
-        api(f"/api/tasks/{task}/delegate", {"node_id": node, "agent": {"id": agent_id, "version": "1.0.0"}})
+        opened = api("/api/threads", {
+            "title": f"{prefix} {case['id']} {variant}", "request": case["task"],
+            "target_kind": "node", "target": {"id": node_name, "version": "1"},
+        })
+        thread = opened["id"]
+        task = opened["task"]["id"]
+        api(f"/api/tasks/{task}/claim", {
+            "revision": opened["task"]["revision"], "agent": {"id": agent_id, "version": "1.0.0"},
+        })
         phase = f"{case['id']}:{variant}:execution"
         deadline = time.monotonic() + timeout
         run_id = None
@@ -246,7 +257,8 @@ def main():
     for name in ("base-url", "model-id", "model-version", "server-revision", "output"):
         parser.add_argument("--" + name, required=True)
     parser.add_argument("--token-env", default="AIDASH_EVALUATION_TOKEN",
-                        help="environment variable holding the Deployment Administrator bearer token")
+                        help="environment variable holding the Tenant evaluator bearer token")
+    parser.add_argument("--node-name", help="Tenant Node name for Thread admission (defaults to the Tenant default)")
     parser.add_argument("--fixture", type=Path, default=ROOT / "tests/fixtures/capability_exposure_evaluation.toml")
     parser.add_argument("--tool-endpoint", default=None,
                         help="HTTP endpoint declared by the fixture tools (contacted only with --approve-external-calls)")
@@ -277,7 +289,7 @@ def main():
         profile = {"server_revision": args.server_revision, "node": identity["id"], "model": model,
                    "model_acceptance": "unapproved"}
         evaluate(call, identity["id"], model, profile, args.fixture, report, args.tool_endpoint,
-                 args.approve_external_calls, args.run_timeout, args.poll_interval)
+                 args.approve_external_calls, args.run_timeout, args.poll_interval, node_name=args.node_name)
     except Exception as error:
         report["error"] = f"{type(error).__name__}: {error}"
         failure = error

@@ -5,7 +5,7 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|runner-codes|migrations|model-fields|boundaries|mod-rs|clippy-alignment|markers] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|runner-codes|flattened-errors|migrations|model-fields|boundaries|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
 """
 
 import argparse
@@ -21,6 +21,8 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 NEW = re.compile(r'Migration::new\(\s*"([^"]+)"\s*,\s*"([^"]+)"\s*,?\s*\)')
 DEPENDENCY = re.compile(r'\.add_dependency\(\s*"([^"]+)"\s*,\s*"([^"]+)"\s*,?\s*\)')
 STATE_ONLY = re.compile(r"\.state_only\(\s*true\s*\)")
+# Reinhardt reads these expressions from disk without evaluating Rust functions.
+MIGRATION_HELPER = re.compile(r"(?m)^[ \t]*(?:\.add_operation\(|column:)\s*([a-z_]\w*)\s*\(")
 MIGRATIONS_TEST = "server/src/apps/execution/tests/migrations.rs"
 
 
@@ -33,6 +35,11 @@ def migration_graph(root):
         if found is None:
             errors.append(f"{path.relative_to(root)}: no Migration::new(name, app)")
             continue
+        for helper in sorted(set(MIGRATION_HELPER.findall(text))):
+            errors.append(
+                f"{path.relative_to(root)}: FilesystemSource cannot evaluate {helper}(). "
+                "Inline the operation or column definition."
+            )
         name, app = found.groups()
         if (path.parent.name, path.stem) != (app, name):
             errors.append(
@@ -95,7 +102,58 @@ def check_migrations(root):
                 "on the same parent. Renumber the later one onto the other's head."
             )
     errors += check_migrations_test(root, graph, by_app)
+    errors += check_tenant_references(root)
+    errors += check_migration_sql_comments(root)
     return errors
+
+
+def check_migration_sql_comments(root):
+    """Reject C-style '//' comments in migration SQL assets, which PostgreSQL rejects."""
+    errors = []
+    for path in sorted((root / "server" / "migrations").glob("*/sql/**/*.sql")):
+        for number, line in enumerate(path.read_text().splitlines(), 1):
+            if line.lstrip().startswith("//"):
+                errors.append(
+                    f"{path.relative_to(root)}:{number}: PostgreSQL rejects '//' comments in SQL; use '--'"
+                )
+    return errors
+
+
+def check_tenant_references(root):
+    """Catch missing declarations before the startup suite checks the live catalog."""
+    classification = root / "server/src/database/classification.rs"
+    if not classification.exists():
+        return []
+    text = classification.read_text()
+    owned = set(re.findall(r'table\(\s*"\w+",\s*"(\w+)",\s*TenantOwned\b', text))
+    owned.update(re.findall(r'(?:audit|tombstone)\(\s*"\w+",\s*"(\w+)"', text))
+    rooted = set()
+    migrations = root / "server/migrations"
+    for path in sorted(migrations.glob("*/*.rs")):
+        source = path.read_text()
+        if STATE_ONLY.search(source):
+            continue
+        for operation in source.split("Operation::")[1:]:
+            rename = re.match(r'RenameTable\s*\{\s*old_name:\s*"(\w+)"[^,]*,\s*new_name:\s*"(\w+)"', operation)
+            if rename and rename[1] in rooted:
+                rooted.add(rename[2])
+            table = re.match(r'(?:CreateTable\s*\{\s*name|AddConstraintDefinition\s*\{\s*table):\s*"(\w+)"', operation)
+            if not table:
+                continue
+            for key in re.findall(r"Constraint::ForeignKey\s*\{([^}]+)\}", operation):
+                if (
+                    re.search(r'\bcolumns:\s*vec!\[\s*"tenant"\.(?:into|to_owned)\(\),?\s*\]', key)
+                    and re.search(r'referenced_table:\s*"tenants"', key)
+                    and re.search(r'referenced_columns:\s*vec!\[\s*"name"\.(?:into|to_owned)\(\),?\s*\]', key)
+                ):
+                    rooted.add(table[1])
+    # Historical migrations also supplied foreign keys as forward SQL assets.
+    for path in migrations.glob("*/sql/forward/*.sql"):
+        rooted.update(re.findall(
+            r"ALTER TABLE (?:public\.)?(\w+)\s+ADD CONSTRAINT \w+ FOREIGN KEY \(tenant\) REFERENCES (?:public\.)?tenants\(name\)",
+            path.read_text(),
+        ))
+    return [f"{name}: missing tenant foreign key to tenants(name)" for name in sorted(owned - rooted)]
 
 
 def check_migrations_test(root, graph, by_app):
@@ -234,6 +292,39 @@ def check_mod_rs(root):
     ]
 
 
+ROUTE_FILE = "server/src/apps/workspaces/urls.rs"
+ENDPOINT = re.compile(r"^\s*\.endpoint\((.*)\)\s*$")
+GUARD = re.compile(r"^\s*\.with_route_middleware\(")
+
+
+def check_route_middleware(root):
+    """Every workspaces route carries the boundary its neighbours carry.
+
+    `ServerRouter::with_route_middleware` attaches to the last registered route
+    only, so inserting a new `.endpoint(...)` before an existing middleware line
+    silently leaves the earlier route without a boundary.
+    """
+    path = root / ROUTE_FILE
+    if not path.exists():
+        return []
+    errors, pending = [], None
+    for number, line in enumerate(path.read_text().splitlines(), 1):
+        if GUARD.match(line):
+            pending = None
+        elif found := ENDPOINT.match(line):
+            if pending:
+                errors.append(
+                    f"{ROUTE_FILE}:{pending[0]}: {pending[1]} has no "
+                    f".with_route_middleware before {found.group(1)}; the builder guards only the last route"
+                )
+            pending = (number, found.group(1))
+    if pending:
+        errors.append(
+            f"{ROUTE_FILE}:{pending[0]}: {pending[1]} has no .with_route_middleware; the builder guards only the last route"
+        )
+    return errors
+
+
 def check_clippy_alignment(root):
     community, enterprise = root / "clippy.toml", root / "enterprise" / "clippy.toml"
     if not enterprise.exists() or community.read_bytes() == enterprise.read_bytes():
@@ -288,12 +379,47 @@ def check_runner_codes(root):
     return errors
 
 
+FLATTENED = re.compile(r"^\s*External\(\s*String\s*\)\s*,")
+
+
+def check_flattened_errors(root):
+    """An error variant that holds only text loses where a failure came from (ADR 0196)."""
+    errors = []
+    for name in tracked(root, "*.rs"):
+        for number, line in enumerate((root / name).read_text().splitlines(), 1):
+            if FLATTENED.match(line):
+                errors.append(
+                    f"{name}:{number}: do not add External(String); use Upstream, Internal or "
+                    "Unavailable with the original error kept (ADR 0196)"
+                )
+    return errors
+
+
+PROVENANCE = "server/src/apps/identity/repositories/visibility/provenance.rs"
+
+
+def check_provenance_projection(root):
+    """Both read adapters walk producer Runs for metadata only (#1603)."""
+    source = (root / PROVENANCE).read_text()
+    errors = []
+    for match in re.finditer(r"\bRun\s*::\s*read_in\s*\(", source):
+        line = source.count("\n", 0, match.start()) + 1
+        errors.append(
+            f"{PROVENANCE}:{line}: use the shared Run metadata query for provenance checks. "
+            "Loading full Run histories can time out human answers."
+        )
+    return errors
+
+
 CHECKS = {
+    "provenance-projection": check_provenance_projection,
     "runner-codes": check_runner_codes,
+    "flattened-errors": check_flattened_errors,
     "migrations": check_migrations,
     "boundaries": check_boundaries,
     "model-fields": check_model_fields,
     "mod-rs": check_mod_rs,
+    "route-middleware": check_route_middleware,
     "clippy-alignment": check_clippy_alignment,
     "markers": check_markers,
 }

@@ -5,9 +5,7 @@ use super::{
 	*,
 };
 use crate::database::native::Transaction;
-use aidash_application::ports::capabilities::execution_pod::{
-	ExecutionPodError, ExecutionPodErrorCode,
-};
+use aidash_application::ports::capabilities::execution_pod::ExecutionPodErrorCode;
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::scratch::fold::children::{ChildConflict, diff};
 use aidash_domain::{
@@ -36,6 +34,12 @@ async fn files(store: &Store, tenant: &str, row: &SpaceBaseVersion) -> Result<Fi
 /// Freeze pending results as clearable child leftovers on an unsuccessful ending.
 pub(crate) async fn park_pending(tx: &mut Transaction, task: &aidash_domain::Task) -> Result<()> {
 	let (_, space) = lock_thread_space(tx, task.thread_id).await?;
+	if matches!(
+		task.status,
+		aidash_domain::TaskStatus::Cancelled | aidash_domain::TaskStatus::Failed
+	) {
+		retire_provisioning(tx, space, task.id).await?;
+	}
 	let parent = task.id;
 	let children = Query::select()
 		.column("id")
@@ -209,7 +213,7 @@ async fn reconcile(
 	Ok(conflicts)
 }
 
-async fn patch(
+pub(super) async fn patch(
 	store: &Store,
 	tx: &mut Transaction,
 	layer: &mut TaskLayer,
@@ -406,19 +410,21 @@ pub(crate) const RUNNER_PIN_NOTICE: &str = "The Task is pinned to its previous S
 
 /// Whether the Runner, not the database or the request, failed: it refused a placement it
 /// has not adopted, did not answer in time, or could not be reached.
-fn runner_side(error: &ExecutionPodError) -> bool {
-	use aidash_application::Error as Application;
+fn runner_side(error: &Error) -> bool {
 	match error {
-		ExecutionPodError::Remote { code, .. } => matches!(
-			code,
+		Error::Runner(refusal) => matches!(
+			refusal.code,
 			ExecutionPodErrorCode::StaleGeneration | ExecutionPodErrorCode::Timeout
 		),
-		ExecutionPodError::Transport(Application::Port(cause)) => {
-			cause.is::<aidash_application::ports::capabilities::execution_pod::RunnerTimeout>()
+		Error::RunnerTimeout(_) => true,
+		// A failed connection or response to the Runner (ADR 0196).
+		Error::Upstream(failure) => {
+			matches!(
+				failure.service,
+				aidash_application::upstream::Service::Runner
+			)
 		}
-		// `http_error` reports a failed connection or response as External.
-		ExecutionPodError::Transport(Application::External(_)) => true,
-		ExecutionPodError::Transport(_) => false,
+		_ => false,
 	}
 }
 
@@ -459,16 +465,13 @@ pub(super) async fn start_task(
 	}
 	let space = layer.scratch_space_id;
 	lock_space(&mut *tx, tenant, space).await?;
-	let Some(mut pod) = TaskPod::objects()
+	let pod = TaskPod::objects()
 		.filter(TaskPod::field_layer_id().eq(Some(layer.id)))
 		.select_for_update()
 		.all_with_executor(&mut *tx)
 		.await
 		.map_err(DbError::from)?
-		.pop()
-	else {
-		return Ok(Vec::new());
-	};
+		.pop();
 	layer = TaskLayer::objects()
 		.filter(TaskLayer::field_id().eq(layer.id))
 		.select_for_update()
@@ -477,6 +480,9 @@ pub(super) async fn start_task(
 		.map_err(DbError::from)?
 		.pop()
 		.ok_or(Error::Forbidden)?;
+	if pod.is_none() && layer.released_at.is_none() {
+		return Ok(Vec::new());
+	}
 	let current = base(store, &mut tx, tenant, space).await?;
 	let previous = layer.space_ancestor_id.unwrap_or(layer.base_version_id);
 	let waiting = pending(&mut tx, space, layer.task_id).await?;
@@ -486,42 +492,57 @@ pub(super) async fn start_task(
 		Vec::new()
 	};
 	if layer.last_stint_id != Some(stint) && (current.id != previous || !waiting.is_empty()) {
-		let binding = pinned_placement(&mut *tx, &pod).await?;
-		let runner = crate::bootstrap::operation_runner(store)?;
-		if !matches!(pod.state.as_str(), "stopped" | "lost") {
-			match runner.quiesce_layer(&binding).await {
-				Ok(true) => {
-					end_incarnation(&mut *tx, &mut pod, "stopped").await?;
-					tx.commit().await?;
-					return Box::pin(start_task(store, task_id, tenant, stint)).await;
+		let mut pod = pod;
+		let read = if let Some(ref mut live_pod) = pod {
+			let binding = pinned_placement(&mut *tx, live_pod).await?;
+			let runner = crate::bootstrap::operation_runner(store)?;
+			if !matches!(live_pod.state.as_str(), "stopped" | "lost") {
+				match runner.quiesce_layer(&binding).await {
+					Ok(true) => {
+						end_incarnation(&mut *tx, live_pod, "stopped").await?;
+						tx.commit().await?;
+						return Box::pin(start_task(store, task_id, tenant, stint)).await;
+					}
+					Ok(false) => notices.push("The Task is pinned to its previous Space Base while a command or Live preview uses the layer.".into()),
+					Err(error) => {
+						let error = Error::from(error);
+						if !runner_side(&error) {
+							return Err(error);
+						}
+						notices.push(RUNNER_PIN_NOTICE.into());
+					}
 				}
-				Ok(false) => notices.push("The Task is pinned to its previous Space Base while a command or Live preview uses the layer.".into()),
-				Err(error) if runner_side(&error) => notices.push(RUNNER_PIN_NOTICE.into()),
-				Err(error) => return Err(Error::Runner(error)),
 			}
-		}
-		let read = if notices.is_empty() {
-			let snapshot = Snapshot {
-				runner,
-				binding,
-				id: Uuid::new_v4(),
-			};
-			let observed = fold::effective_work(store, &mut tx, tenant, &snapshot).await;
-			let released = snapshot.release().await;
-			let read = match observed {
-				Ok(read) => released.map(|()| read),
-				Err(error) => Err(error),
-			};
-			match read {
-				Ok(read) => Some(read),
-				Err(Error::Runner(error)) if runner_side(&error) => {
-					notices.push(RUNNER_PIN_NOTICE.into());
-					None
+			if notices.is_empty() {
+				let snapshot = Snapshot {
+					runner,
+					binding,
+					id: Uuid::new_v4(),
+				};
+				let pending_patch = fold::uninstalled_patch(&layer)?;
+				let observed =
+					fold::effective_work(store, &mut tx, tenant, &snapshot, pending_patch.as_ref())
+						.await;
+				let released = snapshot.release().await;
+				let read = match observed {
+					Ok(read) => released.map(|()| read),
+					Err(error) => Err(error),
+				};
+				match read {
+					Ok(read) => Some(read),
+					Err(error) if runner_side(&error) => {
+						notices.push(RUNNER_PIN_NOTICE.into());
+						None
+					}
+					Err(error) => return Err(error),
 				}
-				Err(error) => return Err(error),
+			} else {
+				None
 			}
 		} else {
-			None
+			let base_row = version(&mut tx, layer.base_version_id).await?;
+			let base_work = files(store, tenant, &base_row).await?;
+			Some(fold::recovered_work(store, &mut tx, tenant, &layer, &base_work).await?)
 		};
 		if let Some((observed, special)) = read {
 			let old = files(store, tenant, &version(&mut tx, previous).await?).await?;
@@ -579,18 +600,32 @@ pub(super) async fn start_task(
 					.await?
 					.notices,
 			);
-			let mut projected = next_lower;
-			for (p, d) in diff(&lower, &observed) {
-				if let Some(d) = d {
-					projected.insert(p, d);
+			if let Some(ref mut live_pod) = pod {
+				let mut projected = next_lower;
+				for (p, d) in diff(&lower, &observed) {
+					if let Some(d) = d {
+						projected.insert(p, d);
+					} else {
+						projected.remove(&p);
+					}
+				}
+				patch(store, &mut tx, &mut layer, diff(&projected, &next)).await?;
+				// A stopped incarnation may already have an offline reader journal for
+				// its prior placement. Fence that binding before changing the lowers.
+				end_incarnation(&mut *tx, live_pod, "stopped").await?;
+			} else {
+				let next_patch = diff(&next_lower, &next);
+				if next_patch.is_empty() {
+					layer.patch_version_id = None;
+					layer.boot_patch = None;
 				} else {
-					projected.remove(&p);
+					patch(store, &mut tx, &mut layer, next_patch).await?;
+				}
+				if layer.released_at.is_some() {
+					layer.restore_bytes =
+						fold::compute_restore_bytes(store, &mut tx, tenant, &layer).await?;
 				}
 			}
-			patch(store, &mut tx, &mut layer, diff(&projected, &next)).await?;
-			// A stopped incarnation may already have an offline reader journal for
-			// its prior placement. Fence that binding before changing the lowers.
-			end_incarnation(&mut *tx, &mut pod, "stopped").await?;
 			layer.task_generation = layer
 				.task_generation
 				.checked_add(1)

@@ -146,6 +146,12 @@ pub(crate) async fn bind(
 	}
 	let mut banks = Vec::new();
 	for (bank, provider, tokens) in declared {
+		if provider.id == aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
+			&& provider.version == aidash_domain::registry::bindings::memory_defaults::VERSION
+			&& !super::super::repositories::sharing::may_read(lease, thread, &bank).await?
+		{
+			return Err(Error::Forbidden);
+		}
 		for action in ["memory.read", "memory.disclose"] {
 			if bank.home != home {
 				return Err(Error::Forbidden);

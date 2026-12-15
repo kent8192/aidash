@@ -22,7 +22,6 @@ SANDBOX_PROBE_PROTOCOL = "aidash-admission-probe/2"
 # Reviewed linux/amd64 manifests; auxiliary services follow the same archive
 # publication path as source builds and never pull mutable tags on a host.
 AUXILIARY_IMAGES = {
-    "nats": "nats:2.12.15-alpine@sha256:e01e9f09c03f60a8ded4785444ec4c5b2fd18a773b8b874daeefeff559119316",
     "caddy": "caddy:2.10.2@sha256:c3d7ee5d2b11f9dc54f947f68a734c84e9c9666c92c88a7f30b9cba5da182adb",
 }
 # Dockerfiles always come from this trusted checkout. Source kinds build the
@@ -34,6 +33,7 @@ SOURCE_BUILDS = {
     "sandbox": ("runner/Dockerfile", "runner", []),
 }
 TRUSTED_BUILDS = {
+    "nats": ("deploy/nats/Dockerfile", ".", []),
     "observer": ("enterprise/infra/gcp/observer/Dockerfile", "enterprise/infra/gcp/observer", []),
     "control": ("runner/control.Dockerfile", "runner", []),
     "edge": ("enterprise/infra/gcp/helm/environment/edge.Dockerfile", "enterprise/infra/gcp/helm/environment", []),

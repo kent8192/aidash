@@ -60,6 +60,7 @@ impl Catalog {
 					| "workspace_message"
 					| "memory_mutate"
 					| "subnode_task"
+					| "skill_read" | "agent_discover"
 					| "task_create" | "task_delegate"
 			) {
 				result.insert(entry(
@@ -378,6 +379,8 @@ async fn previously_normalized_agent_resolves_without_rewriting_its_builtin_bind
 				| "aidash.subnode_task"
 				| "aidash.file_read"
 				| "aidash.file_search"
+				| "aidash.skill_read"
+				| "aidash.agent_discover"
 				| "aidash.workspace_wait"
 		) {
 			binding.binding.target.version = "1.0.0".into();
@@ -2177,6 +2180,7 @@ impl ProviderSet for CurrentProviders {
 	async fn bind(&self, _: &Run, binding: &ResolvedBinding) -> Result<Arc<dyn ExecutionTool>> {
 		let descriptor: ToolDescriptor = serde_json::from_value(binding.definition.config.clone())?;
 		Ok(Arc::new(SharedReader {
+			operation: descriptor.operation.clone(),
 			contract: self.contract(&descriptor, &binding.identity)?,
 		}))
 	}
@@ -2189,13 +2193,14 @@ impl BindingAuthority for CurrentProviders {
 }
 /// Provider code that always derives a batchable call, so only the Binding decides.
 struct SharedReader {
+	operation: String,
 	contract: ToolContract,
 }
 #[async_trait]
 impl ExecutionTool for SharedReader {
 	fn specification(&self) -> ToolSpec {
 		ToolSpec {
-			name: "file_read".into(),
+			name: self.operation.clone(),
 			description: String::new(),
 			parameters: json!({"type":"object"}),
 		}
@@ -2282,6 +2287,62 @@ async fn file_read_tool(run: &Run) -> (ToolContract, Option<ConcurrentCall>) {
 		.await
 		.unwrap();
 	(read.contract(), read.concurrent_call(&input))
+}
+
+#[rstest::rstest]
+#[case::drive_reader(true)]
+#[case::older_reader(false)]
+#[tokio::test]
+async fn pinned_drive_reader_distinguishes_read_and_search_scope(#[case] drive: bool) {
+	let mut catalog = Catalog::new();
+	let mut schema = json!({"type":"object","properties":{
+		"scope":{"type":["string","null"]}, "path":{"type":["string","null"]}
+	}});
+	if drive {
+		schema["properties"]["drive"] = json!({"type":["object","null"]});
+	}
+	for name in ["file_read", "file_search"] {
+		catalog
+			.entries
+			.get_mut(&QualifiedRef::builtin(NODE, name))
+			.unwrap()
+			.schema = schema.clone();
+	}
+	let saved = snapshot(&mut catalog, &agent_config(), false)
+		.await
+		.unwrap();
+	let run = snapshot_run(saved);
+	let providers = Arc::new(CurrentProviders);
+	let resolver = execution::PinnedResolver {
+		providers: providers.clone(),
+		authority: providers,
+		sessions: None,
+	};
+	let tools = resolver.tools(&run).await.unwrap();
+	let read = tools["file_read"].specification();
+	let search = tools["file_search"].specification();
+	assert_eq!(read.description.contains("scope = null"), drive);
+	assert!(!search.description.contains("scope = null"));
+	assert_eq!(read.parameters["properties"], schema["properties"]);
+	let mixed = json!({"drive":{"node":"books","path":"volume.pdf"},"scope":"drive"});
+	assert_eq!(search.parameters, schema);
+	if !drive {
+		assert!(read.parameters.get("not").is_none());
+	}
+	if drive {
+		let error = crate::tools::check_call_arguments("file_read", &read.parameters, &mixed)
+			.expect_err("Drive and scope must be rejected before dispatch");
+		assert!(matches!(error, Error::Invalid(message) if message.contains("leave scope")));
+		let input = json!({"drive":{"node":"books","path":"volume.pdf"},"scope":null});
+		crate::tools::check_call_arguments("file_read", &read.parameters, &input).unwrap();
+		assert_eq!(
+			tools["file_read"]
+				.invoke(&run, input.clone(), "read-drive")
+				.await
+				.unwrap(),
+			input
+		);
+	}
 }
 
 #[tokio::test]
@@ -2785,6 +2846,64 @@ async fn task_model_pins_the_run_without_changing_the_reviewed_agent() {
 	let child = fixed.inherited_model_with_effort(override_effort).unwrap();
 	assert_eq!(child.model, reference("model").local());
 	assert_eq!(child.reasoning_effort, override_effort);
+}
+
+#[tokio::test]
+async fn conductor_snapshot_has_only_its_operations_and_no_memory_provider() {
+	use crate::registry::system::conductor;
+	let [guide, agent] = conductor::definitions(NODE).unwrap();
+	let mut catalog = Catalog::new();
+	catalog.insert(guide);
+	let page = aidash_domain::registry::bindings::builtin_agents::page_target(NODE);
+	let mut reader = entry(
+		&page.id,
+		"tool",
+		serde_json::to_value(
+			aidash_domain::tool::providers::research_descriptor(NODE, "research.page@1", "fetch")
+				.unwrap(),
+		)
+		.unwrap(),
+	);
+	reader.version = page.version.clone();
+	catalog.insert(reader);
+	for &operation in aidash_domain::tool::conductor::TOOLS {
+		catalog.core(operation);
+	}
+	let root = QualifiedRef {
+		registry_deployment: NODE.into(),
+		id: agent.id.clone(),
+		version: agent.version.clone(),
+	};
+	let snapshot = resolve(
+		&mut catalog,
+		&Providers { unavailable: None },
+		root,
+		&agent,
+		false,
+	)
+	.await
+	.unwrap();
+	snapshot.validate().unwrap();
+	assert!(
+		snapshot
+			.bindings
+			.iter()
+			.any(|binding| binding.identity == page && binding.excluded_reason.is_none())
+	);
+	for binding in snapshot.bindings {
+		assert_ne!(binding.definition.kind, "memory");
+		if binding.definition.kind == "tool" {
+			let descriptor: ToolDescriptor =
+				serde_json::from_value(binding.definition.config).unwrap();
+			let contract = descriptor.declared_contract(binding.identity).unwrap();
+			assert!(aidash_domain::tool::conductor::permits_tool(
+				conductor::ID,
+				conductor::VERSION,
+				&descriptor,
+				&contract,
+			));
+		}
+	}
 }
 
 #[tokio::test]

@@ -104,7 +104,7 @@ async fn point(world: &World, name: String) -> Result<()> {
 		)
 	};
 	if fail {
-		return Err(Error::External("fixture database fault".into()));
+		return Err(Error::Internal("fixture database fault".into()));
 	}
 	if pause {
 		std::future::pending::<()>().await;
@@ -645,7 +645,7 @@ async fn reservation_faults_roll_back_every_ancestor(world: World, #[case] fault
 	world.0.lock().unwrap().fail = Some(fault.into());
 	assert!(matches!(
 		reserve_from(&world, Origin::Query(None)).await,
-		Err(Error::External(_))
+		Err(Error::Internal(_))
 	));
 	assert_empty(&world);
 }
@@ -664,7 +664,7 @@ async fn settlement_faults_keep_the_original_charge_and_unreported_receipt(
 	world.0.lock().unwrap().fail = Some(fault.into());
 	assert!(matches!(
 		receipt.settle(Some(10)).await,
-		Err(Error::External(_))
+		Err(Error::Internal(_))
 	));
 	assert_settled(&world, 1, None, 1);
 }

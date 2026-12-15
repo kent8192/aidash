@@ -18,6 +18,8 @@ use uuid::Uuid;
 
 #[derive(Debug, Clone)]
 pub struct ThreadEvent {
+	pub thread_id: Option<Uuid>,
+	pub completion_message_id: Option<Uuid>,
 	pub generation: i64,
 	pub task_id: Uuid,
 	pub status: String,
@@ -113,6 +115,7 @@ impl ToolSlots {
 	}
 }
 pub struct HumanMediaBatch {
+	pub references: Vec<(i64, aidash_domain::media::MediaReference)>,
 	pub parts: Vec<ContentPart>,
 	pub through_seq: Option<i64>,
 	pub has_more: bool,
@@ -129,8 +132,51 @@ pub enum InferenceInterruption {
 	Superseded,
 }
 
+/// Work Queue progress of one Task Plan Task.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct QueueProgress {
+	pub done: u32,
+	pub running: u32,
+	pub left: u32,
+}
+
+/// What one Task Plan Task is doing and for how long (#1418 decision 6).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PlanTaskActivity {
+	pub task: String,
+	/// `ready`, `running`, `stopping`, `stopped`, `finished` or `failed`.
+	pub execution: String,
+	pub started_at: Option<chrono::DateTime<chrono::Utc>>,
+	pub started_seconds_ago: Option<i64>,
+	pub last_change_at: Option<chrono::DateTime<chrono::Utc>>,
+	pub last_change_seconds_ago: Option<i64>,
+	pub queue: Option<QueueProgress>,
+}
+
+/// A Conductor's Task Plan as the wait logic and the wake results read it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PlanActivity {
+	pub now: chrono::DateTime<chrono::Utc>,
+	/// Tasks the Conductor waits on: member Tasks of Running or Stopping plan Tasks,
+	/// without Work Queue item Tasks.
+	pub wait_tasks: Vec<Uuid>,
+	/// Plan Tasks that are Ready with all dependencies met.
+	pub not_started: Vec<String>,
+	pub tasks: Vec<PlanTaskActivity>,
+}
+
 #[async_trait]
 pub trait ExecutionStore: Send + Sync {
+	/// The revision of the Participant's currently delivered work.
+	async fn held_work_revision(&self, _run: &Run) -> Result<Option<u64>> {
+		Ok(None)
+	}
+
+	/// The Task Plan activity of a Conductor Run; `None` when the Run is no
+	/// Conductor with a Task Plan.
+	async fn task_plan_activity(&self, _run: &Run) -> Result<Option<PlanActivity>> {
+		Ok(None)
+	}
 	/// Thread task changes after the Run's durable cursor, in generation order.
 	async fn workspace_events(&self, run: &Run, after: i64) -> Result<ThreadEvents>;
 	/// Number of locally created or delegated Tasks that remain unfinished.
@@ -335,7 +381,7 @@ pub trait ExecutionStore: Send + Sync {
 	/// Atomically persists typed refusal state and removes only this attempt's STARTED row.
 	async fn connection_refused(&self, run: &Run, token: Uuid, key: &str) -> Result<()> {
 		let _ = (run, token, key);
-		Err(crate::Error::External(
+		Err(crate::Error::Unavailable(
 			"connection refusal checkpoint is unavailable".into(),
 		))
 	}
@@ -451,6 +497,14 @@ pub trait ExecutionCatalog: Send + Sync {
 	fn skill_instructions(&self, entry: &Entry) -> Result<String>;
 	fn content_digest(&self, content: &str) -> String;
 }
+/// The receiving Node's view of a handoff. The Goal comes from the admitted
+/// grant and remains authoritative even when the sending Tenant is different.
+#[derive(Clone)]
+pub enum NodeHandoffOrigin {
+	SameTenant,
+	OtherTenant { goal: String },
+}
+
 #[async_trait]
 pub trait ExecutionHome: Send + Sync {
 	async fn human_request(
@@ -482,7 +536,15 @@ pub trait ExecutionHome: Send + Sync {
 
 	fn local(&self) -> bool;
 	fn has_local_authority(&self) -> bool;
+	/// Homes without a verified Node handoff report no origin.
+	async fn node_handoff_origin(&self) -> Result<Option<NodeHandoffOrigin>> {
+		Ok(None)
+	}
 	async fn task(&self) -> Result<Task>;
+	/// Reasons still needed before the Conductor can finish an adapted Playbook.
+	async fn pending_playbook_omissions(&self) -> Result<Vec<String>> {
+		Ok(Vec::new())
+	}
 	async fn claim(&self, task: &Task, agent: &Entry) -> Result<Task>;
 	async fn transition(&self, next: TaskStatus) -> Result<Task>;
 	async fn read_record(&self, kind: &str, id: &str) -> Result<Value>;
@@ -521,6 +583,10 @@ pub trait ExecutionHome: Send + Sync {
 		verdict: &aidash_domain::goal::VerdictRecord,
 	) -> Result<aidash_domain::goal::VerdictRecord> {
 		Ok(verdict.clone())
+	}
+	/// The visible completion message from an Entry Point the Conductor started.
+	async fn handoff_answer(&self, _task: Uuid) -> Result<Option<String>> {
+		Ok(None)
 	}
 	async fn child_summary(&self, parent: Uuid) -> Result<ChildTaskSummary>;
 	/// Complete the Task, abandoning `abandon` in the same transaction: the
@@ -609,6 +675,23 @@ pub trait InferenceReservation: Send {
 	/// one can abort.
 	async fn abort(self: Box<Self>) -> Result<()>;
 }
+
+/// First delivery must match the selection. Replay can omit a replaced Scratch version.
+#[derive(Clone, Copy)]
+pub enum MediaRequest<'a> {
+	Selected(&'a [aidash_domain::media::ModelMedia]),
+	Replay(&'a aidash_domain::media::ModelMedia),
+}
+
+impl<'a> MediaRequest<'a> {
+	pub fn selections(self) -> &'a [aidash_domain::media::ModelMedia] {
+		match self {
+			Self::Selected(selections) => selections,
+			Self::Replay(selection) => std::slice::from_ref(selection),
+		}
+	}
+}
+
 #[async_trait]
 pub trait ExecutionAuthority: Send + Sync {
 	fn is_remote(&self) -> bool;
@@ -688,10 +771,7 @@ pub trait ExecutionAuthority: Send + Sync {
 		approval: Uuid,
 		settlement: crate::ports::capabilities::approvals::Settlement,
 	) -> Result<bool>;
-	async fn model_media(
-		&self,
-		selections: &[aidash_domain::media::ModelMedia],
-	) -> Result<Vec<ContentPart>>;
+	async fn model_media(&self, request: MediaRequest<'_>) -> Result<Vec<ContentPart>>;
 	async fn human_message_media(
 		&self,
 		messages: &[(i64, Uuid, usize)],

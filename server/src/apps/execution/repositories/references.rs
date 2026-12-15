@@ -98,7 +98,7 @@ pub(crate) struct Scope<'a> {
 	pub(crate) pending: Option<PendingObject>,
 }
 fn missing() -> Error {
-	Error::External("reference repository scope invariant".into())
+	Error::Internal("reference repository scope invariant".into())
 }
 impl From<Reference> for NativeReference {
 	fn from(value: Reference) -> Self {

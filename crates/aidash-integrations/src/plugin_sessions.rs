@@ -379,7 +379,7 @@ impl McpPluginSessions {
 		let tenant = self
 			.tenant
 			.as_deref()
-			.ok_or_else(|| Error::External("MCP session requires a Tenant scope".into()))?;
+			.ok_or_else(|| Error::Internal(String::from("MCP session requires a Tenant scope")))?;
 		Ok(Key::new(tenant, run, server).with_auth(auth))
 	}
 
@@ -721,7 +721,11 @@ impl Fault {
 			Self::Early(error) => error,
 			Self::Init(error) => initialization_error(&error),
 			Self::Service(error) => call_error(&error),
-			Self::Timeout => Error::External("MCP request timed out".into()),
+			Self::Timeout => Error::upstream(
+				aidash_application::upstream::Service::Plugin,
+				"call Plugin session",
+				"MCP request timed out",
+			),
 		}
 	}
 }

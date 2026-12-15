@@ -225,7 +225,7 @@ fn service_with(store: FakeStore) -> (Service, Repo, FakeStore) {
 			store: Arc::new(store.clone()),
 			reader: Some(Arc::new(store.clone())),
 			calls: None,
-			fingerprint_key: "test-fingerprint-root-key".into(),
+			fingerprint_key: Some("test-fingerprint-root-key".into()),
 			max_per_tenant: 2,
 		},
 		repo,
@@ -257,7 +257,7 @@ fn service_with_calls(store: FakeStore) -> (Service, RecordedGrant, FakeStore) {
 			// A brokered Store is write-only: this reader must never be called.
 			reader: None,
 			calls: Some(Arc::new(FakeCalls(grants.clone()))),
-			fingerprint_key: "test-fingerprint-root-key".into(),
+			fingerprint_key: Some("test-fingerprint-root-key".into()),
 			max_per_tenant: 2,
 		},
 		grants,
@@ -973,7 +973,7 @@ async fn a_brokered_call_secret_records_metadata_and_refreshes_one_route() {
 	);
 	drop(service);
 	assert!(
-		matches!(source.route().await, Err(Error::External(message)) if message.contains("no longer available"))
+		matches!(source.route().await, Err(Error::Internal(message)) if message.contains("no longer available"))
 	);
 	assert_eq!(grants.0.lock().await.len(), 2);
 }

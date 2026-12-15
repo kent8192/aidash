@@ -86,6 +86,7 @@ impl ThreadMutations for NativeMutations<'_> {
 			.create_thread_in(
 				&mut self.access.tx,
 				crate::store::ThreadInsert {
+					card_thread_id: None,
 					id,
 					tenant: &self.access.identity.tenant,
 					node,
@@ -155,6 +156,9 @@ impl ThreadMutations for NativeMutations<'_> {
 	async fn task_resource(&mut self, task: &Task) -> Result<Resource> {
 		self.access.task_resource(task).await.map_err(Into::into)
 	}
+	/// Only a Duty writes through here: the first message of the Card Thread
+	/// it has just created, before that Thread has a Run. People post through
+	/// the composer path, which also delivers to a running Root Run (#1406).
 	async fn insert_message(
 		&mut self,
 		thread: Uuid,
@@ -162,6 +166,7 @@ impl ThreadMutations for NativeMutations<'_> {
 		content: &str,
 		key: &str,
 	) -> Result<()> {
+		super::scratch::require_thread_space(&mut **self.access.tx, thread).await?;
 		self.store
 			.message_in(&mut self.access.tx, thread, sender, content, Some(key))
 			.await

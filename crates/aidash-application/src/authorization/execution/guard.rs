@@ -1,8 +1,9 @@
 //! Recheck current execution and every pinned dependency before accepting worker output.
 use crate::{
 	Error, Result,
-	ports::authorization::guard::{RunGuardScope, UseRecheckScope},
+	ports::authorization::guard::{RunGuardScope, RunRefusal, UseRecheckScope},
 };
+use aidash_domain::registry::bindings::builtin_agents::optional_tool;
 use aidash_domain::{
 	RunMetadata,
 	registry::{AgentConfig, EntityRef, Entry, bindings::BindingSnapshot},
@@ -129,13 +130,8 @@ async fn check_binding(
 		{
 			return Ok(UseRecheck::EmbeddingUnavailable(saved.identity.local()));
 		}
-		let current = if crate::registry::system::configurator::sandbox_operation(
-			&snapshot.agent,
-			&saved.identity,
-		)
-		.is_some()
-		{
-			scope.sandbox_metadata(&saved.identity.local()).await
+		let current = if optional_tool(&snapshot.agent, &saved.identity) {
+			scope.optional_tool_metadata(&saved.identity.local()).await
 		} else if aidash_domain::registry::bindings::sources::is_selection_decider(
 			&saved.definition,
 		) {
@@ -180,13 +176,32 @@ async fn check_binding(
 	})
 }
 
+/// The refusal as the worker reports it: a policy denial that names its check pauses the Run, a
+/// source that is gone fails it. Neither is a bare `Forbidden`.
+fn refusal_error(refusal: RunRefusal) -> Error {
+	match refusal {
+		RunRefusal::Authority { check } => {
+			crate::authorization::worker_entry::policy_refusal(&check)
+		}
+		RunRefusal::Removed { check } => crate::authorization::worker_entry::unliftable_refusal(
+			&check,
+			"a record this Run read was deleted or withdrawn",
+		),
+	}
+}
+
 pub async fn authorize(
 	scope: &mut dyn RunGuardScope,
 	run: &RunMetadata,
 	read_context: bool,
 ) -> Result<AgentConfig> {
 	if !scope.run_visible(run).await? {
-		return Err(Error::Forbidden);
+		match scope.run_refusal(run).await? {
+			// Failure delivery only closes the Task and reads nothing a Run read, so a source
+			// that is gone must not strand it.
+			RunRefusal::Removed { .. } if !read_context => {}
+			refusal => return Err(refusal_error(refusal)),
+		}
 	}
 	let task = scope.task_read(run.task_id).await?;
 	let resource = scope.task_resource(&task).await?;

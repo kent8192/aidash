@@ -1,4 +1,5 @@
 use super::*;
+use crate::ports::capabilities::reconciliation::PermissionVerdict;
 use aidash_domain::capabilities::operations::{FileScope, MountedFile};
 use aidash_domain::{
 	RunControl, RunMetadata, RunPhase,
@@ -34,6 +35,8 @@ struct Trace {
 	bodies: Vec<Value>,
 	claude_auth_mode: aidash_domain::external_agent::ClaudeAuthMode,
 	claude_gateway: Option<Result<Option<crate::external_agent::ExternalAgentGateway>>>,
+	permission_verdict: crate::ports::capabilities::reconciliation::PermissionVerdict,
+	permissions_asked: Vec<crate::ports::capabilities::reconciliation::ExternalAgentPermission>,
 }
 #[derive(Clone)]
 struct Repository(Arc<Mutex<Trace>>);
@@ -116,6 +119,8 @@ fn repository() -> Repository {
 		failure: None,
 		bodies: vec![],
 		claude_auth_mode: aidash_domain::external_agent::ClaudeAuthMode::SubscriptionOAuth,
+		permission_verdict: crate::ports::capabilities::reconciliation::PermissionVerdict::Reject,
+		permissions_asked: vec![],
 		claude_gateway: None,
 	})))
 }
@@ -129,7 +134,7 @@ impl Repository {
 			if *forbidden {
 				Err(Error::Forbidden)
 			} else {
-				Err(Error::External(format!("fault:{name}")))
+				Err(Error::Internal(format!("fault:{name}")))
 			}
 		} else {
 			Ok(())
@@ -297,6 +302,17 @@ impl OperationReconciliationScope for Scope {
 	fn external_agent_claude_auth_mode(&self) -> aidash_domain::external_agent::ClaudeAuthMode {
 		self.0.0.lock().unwrap().claude_auth_mode
 	}
+	fn external_agent_permission_wait_seconds(&self) -> Option<u64> {
+		Some(86_400)
+	}
+	async fn external_agent_permission(
+		&mut self,
+		request: crate::ports::capabilities::reconciliation::ExternalAgentPermission,
+	) -> Result<crate::ports::capabilities::reconciliation::PermissionVerdict> {
+		let mut trace = self.0.0.lock().unwrap();
+		trace.permissions_asked.push(request);
+		Ok(trace.permission_verdict)
+	}
 	async fn external_agent_claude_gateway(
 		&mut self,
 		operation: Uuid,
@@ -419,7 +435,7 @@ async fn external_failures_keep_their_identity_without_impersonating_withdrawal(
 ) {
 	repository.0.lock().unwrap().failure = Some((boundary.into(), false));
 	assert!(
-		matches!(run(&repository).await,Err(Error::External(message)) if message==format!("fault:{boundary}"))
+		matches!(run(&repository).await,Err(Error::Internal(message)) if message==format!("fault:{boundary}"))
 	);
 	let trace = repository.0.lock().unwrap();
 	assert!(!trace.calls.contains(&"withdraw".into()));
@@ -585,7 +601,7 @@ async fn a_shell_writer_is_not_confirmed_stopped_by_a_python_freeze_claim(reposi
 	repository.0.lock().unwrap().observed =
 		json!({"status":"completed","writer_frozen":true,"termination_confirmed":false});
 	assert!(
-		matches!(run(&repository).await,Err(Error::External(message)) if message=="invalid runner operation state")
+		matches!(run(&repository).await,Err(Error::Internal(message)) if message=="invalid runner operation state")
 	);
 	let trace = repository.0.lock().unwrap();
 	assert!(trace.saved.is_empty());
@@ -1421,4 +1437,61 @@ async fn claude_subscription_oauth_preserves_sign_in_when_mode_is_subscription_o
 	let saved = trace.saved.last().unwrap();
 	assert_eq!(saved.state, "running");
 	assert!(crate::external_agent::login_job(&saved.result).is_some());
+}
+
+#[rstest]
+#[case::allow(PermissionVerdict::Allow, Some("allow_once"))]
+#[case::reject(PermissionVerdict::Reject, Some("reject_once"))]
+#[case::pending(PermissionVerdict::Pending, None)]
+#[tokio::test]
+async fn external_agent_permission_requests_are_answered_by_the_persons_decision(
+	repository: Repository,
+	#[case] verdict: PermissionVerdict,
+	#[case] answer: Option<&str>,
+) {
+	use aidash_domain::external_agent::{JOBS_PATH, TOOL, permission::PermissionAction};
+	let id = Uuid::from_u128(1);
+	{
+		let mut trace = repository.0.lock().unwrap();
+		trace.capabilities.external_agent = true;
+		trace.operation.kind = TOOL.into();
+		trace.operation.state = "running".into();
+		trace.operation.runner_instance = Some("runner".into());
+		trace.health = json!({"instance":"runner"});
+		trace.operation.input = json!({"profile_id":"person-hash", "job":{"harness":"codex",
+			"request":{"operation":"prompt","text":"Build it"}}});
+		trace.permission_verdict = verdict;
+		trace.observed = json!({"operation_id":id,"status":"dispatching","permissions":[
+			{"id":"p1","kind":"execute","title":"cargo build","locations":["/work"]},
+			{"id":"p2","kind":"mystery","title":null,"locations":[]}]});
+	}
+	run(&repository).await.unwrap();
+	let trace = repository.0.lock().unwrap();
+	let asked: Vec<_> = trace
+		.permissions_asked
+		.iter()
+		.map(|request| {
+			(
+				request.request.as_str(),
+				request.harness.as_str(),
+				request.action,
+			)
+		})
+		.collect();
+	assert_eq!(
+		asked,
+		vec![
+			("p1", "codex", PermissionAction::Command),
+			("p2", "codex", PermissionAction::AskPerson),
+		]
+	);
+	for request in ["p1", "p2"] {
+		let call = format!("request:POST:{JOBS_PATH}/{id}/permissions/{request}");
+		assert_eq!(trace.calls.contains(&call), answer.is_some(), "{call}");
+	}
+	let expected: Vec<Value> = answer
+		.into_iter()
+		.flat_map(|answer| [json!({"answer": answer}), json!({"answer": answer})])
+		.collect();
+	assert_eq!(trace.bodies, expected);
 }

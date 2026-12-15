@@ -11,6 +11,7 @@ use crate::apps::workspaces::models::{
 };
 use crate::apps::workspaces::serializers::tasks::TaskPage;
 use crate::apps::workspaces::services::snapshots;
+use crate::authorization::execution::conductor::settlement;
 use crate::database::native::Pool;
 use crate::{
 	Error, Result,
@@ -41,6 +42,7 @@ pub struct RunStore {
 }
 
 pub(crate) struct ThreadInsert<'a> {
+	pub card_thread_id: Option<Uuid>,
 	pub id: Uuid,
 	pub tenant: &'a str,
 	pub node: &'a aidash_domain::nodes::NodeName,
@@ -56,6 +58,7 @@ pub(crate) enum DutyTaskStart {
 
 #[derive(Clone)]
 pub struct Store {
+	pub(crate) cells: std::sync::Arc<crate::database::cells::Cells>,
 	pub provider_key_material_reader:
 		Option<std::sync::Arc<dyn aidash_application::provider_access::KeyMaterialReader>>,
 	pub capability_issuer:
@@ -69,6 +72,11 @@ pub struct Store {
 	pub site_signins: Option<std::sync::Arc<aidash_application::site_signins::Service>>,
 	/// Self-hosted service backed by the PostgreSQL Secret Store.
 	pub plan_connections: Option<std::sync::Arc<aidash_application::plan_connections::Service>>,
+	/// Transactional encrypted storage for Duty webhook signing keys.
+	pub duty_webhook_secrets:
+		Option<std::sync::Arc<crate::apps::identity::repositories::secret_store::PostgresStore>>,
+	pub managed_webhook_secrets:
+		Option<std::sync::Arc<dyn aidash_application::duties::ManagedWebhookSecrets>>,
 	/// Present wherever the Secret Store holds Tenant Secrets: a self-hosted
 	/// PostgreSQL Store reads them locally, and a Secret Manager Store routes
 	/// through its Tenant Secret broker (ADR 0051, ADR 0095).
@@ -87,6 +95,7 @@ pub struct Store {
 	pub(crate) scratch_upload_slots: std::sync::Arc<tokio::sync::Semaphore>,
 	pub deployment: aidash_domain::nodes::DeploymentId,
 	pub offering: aidash_domain::offering::Offering,
+	pub(crate) standalone_gateway: bool,
 	pub semantic_client: reqwest::Client,
 	/// Model and embedding clients: `semantic_client` for Provider Catalog
 	/// endpoints and permitted private origins, a public-only one for every
@@ -108,6 +117,7 @@ pub struct Store {
 	/// Deployments are signed and gated by, for callers that hold a Store and
 	/// no Federation runtime (ADR 0064).
 	pub egress: aidash_integrations::federation::Egress,
+	pub(crate) egress_prices: aidash_domain::egress::price::EgressPrices,
 	pub data_protection_floor: aidash_domain::data_protection::Floor,
 	/// The Deployment's ceilings on Tenants' Test Limits from
 	/// `[workbench_test_limits]` (#361).
@@ -154,6 +164,7 @@ pub struct Store {
 	/// them again (#770). Shared by every clone of this Store.
 	pub(crate) silent_nodes:
 		std::sync::Arc<crate::apps::federation::remote::services::wire::SilentNodes>,
+	pub(crate) role_prompts: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Scratch Space uploads running at once, each on its own connection.
@@ -550,7 +561,7 @@ impl Store {
 		.await
 	}
 
-	pub(crate) async fn from_gateway_pool(
+	pub async fn from_gateway_pool(
 		pool: Pool,
 		deployment: aidash_domain::nodes::DeploymentId,
 	) -> Result<Self> {
@@ -566,6 +577,7 @@ impl Store {
 		// Standalone gateways share one pool across all handles, including
 		// derived runtimes. They do not run the execution worker.
 		store.process_recovery_pool = Some(store.pool.clone());
+		store.standalone_gateway = true;
 		Ok(store)
 	}
 
@@ -607,6 +619,7 @@ impl Store {
 		// an origin permitted later reaches both.
 		let keyless = aidash_application::provider_access::KeylessAccess::default();
 		Ok(Self {
+			cells: Default::default(),
 			pool,
 			control_pool,
 			process_recovery_pool,
@@ -615,6 +628,7 @@ impl Store {
 			scratch_upload_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(SCRATCH_UPLOADS)),
 			deployment,
 			offering: aidash_domain::offering::Offering::SelfHosted,
+			standalone_gateway: false,
 			semantic_client: provider_clients.direct.clone(),
 			provider_clients,
 			plugin_sessions: plugin_sessions(&keyless, &tool_clients),
@@ -629,6 +643,7 @@ impl Store {
 			schedule_tier: std::sync::Arc::new(aidash_application::ports::nodes::NoTierLimits),
 			preview_limits: aidash_domain::preview::live::Limits::default(),
 			capacity: Default::default(),
+			egress_prices: Default::default(),
 			preview_domain: None,
 			preview_pod_port: None,
 			recovery_cursors: Default::default(),
@@ -643,6 +658,8 @@ impl Store {
 			site_signins: None,
 			plan_connections: None,
 			tenant_secrets: None,
+			duty_webhook_secrets: None,
+			managed_webhook_secrets: None,
 			provider_key_material_reader: None,
 			capability_issuer: None,
 			capabilities: crate::capabilities::Runtime::from_env()?,
@@ -650,6 +667,9 @@ impl Store {
 			in_process: Default::default(),
 			grant_peer_cache: Default::default(),
 			silent_nodes: Default::default(),
+			role_prompts: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+				role_prompts_enabled(),
+			)),
 		}
 		.with_memory_recovery(memory_recovery))
 	}
@@ -698,6 +718,9 @@ impl Store {
 		self.data_protection_floor = floor;
 		self
 	}
+	pub(crate) fn server_attaches_secrets(&self) -> bool {
+		self.standalone_gateway && self.offering == aidash_domain::offering::Offering::SelfHosted
+	}
 	pub fn with_offering(mut self, offering: aidash_domain::offering::Offering) -> Self {
 		self.offering = offering;
 		self
@@ -711,6 +734,13 @@ impl Store {
 	pub fn with_preview_limits(mut self, limits: aidash_domain::preview::live::Limits) -> Self {
 		self.preview_limits = limits;
 		self
+	}
+
+	/// Enable role prompts for this store. Tests and the release acceptance
+	/// run switch it on without reading the deployment environment.
+	pub fn set_role_prompts(&self, enabled: bool) {
+		self.role_prompts
+			.store(enabled, std::sync::atomic::Ordering::Relaxed);
 	}
 
 	pub fn with_preview(mut self, domain: Option<String>, pod_port: Option<u16>) -> Self {
@@ -799,6 +829,7 @@ impl Store {
 			.connect_with(self.pool.connect_options().as_ref().clone())
 			.await?;
 		Ok(Self {
+			cells: self.cells.clone(),
 			pool: Pool::from(pool)
 				.with_memory_recovery(self.pool.memory_recovery())
 				.with_dashboard_policy(self.pool.dashboard_policy()),
@@ -809,6 +840,7 @@ impl Store {
 			scratch_upload_slots: self.scratch_upload_slots.clone(),
 			deployment: self.deployment.clone(),
 			offering: self.offering,
+			standalone_gateway: self.standalone_gateway,
 			semantic_client: self.semantic_client.clone(),
 			provider_clients: self.provider_clients.clone(),
 			tool_clients: self.tool_clients.clone(),
@@ -817,6 +849,7 @@ impl Store {
 			stdio_sessions: self.stdio_sessions.clone(),
 			browser_sessions: self.browser_sessions.clone(),
 			egress: self.egress.clone(),
+			egress_prices: self.egress_prices,
 			data_protection_floor: self.data_protection_floor,
 			test_limit_ceilings: self.test_limit_ceilings,
 			duty_poll: self.duty_poll,
@@ -840,6 +873,8 @@ impl Store {
 			site_signins: self.site_signins.clone(),
 			plan_connections: self.plan_connections.clone(),
 			tenant_secrets: self.tenant_secrets.clone(),
+			duty_webhook_secrets: self.duty_webhook_secrets.clone(),
+			managed_webhook_secrets: self.managed_webhook_secrets.clone(),
 			provider_key_material_reader: self.provider_key_material_reader.clone(),
 			capability_issuer: self.capability_issuer.clone(),
 			capabilities: self.capabilities.clone(),
@@ -847,6 +882,7 @@ impl Store {
 			in_process: self.in_process.clone(),
 			grant_peer_cache: self.grant_peer_cache.clone(),
 			silent_nodes: self.silent_nodes.clone(),
+			role_prompts: self.role_prompts.clone(),
 		})
 	}
 
@@ -877,6 +913,7 @@ impl Store {
 			.await?
 			.into();
 		Ok(Self {
+			cells: self.cells.clone(),
 			pool: Pool::from(pool)
 				.with_memory_recovery(self.pool.memory_recovery())
 				.with_dashboard_policy(self.pool.dashboard_policy()),
@@ -889,6 +926,7 @@ impl Store {
 				.with_dashboard_policy(self.control_pool.dashboard_policy()),
 			deployment: self.deployment.clone(),
 			offering: self.offering,
+			standalone_gateway: self.standalone_gateway,
 			semantic_client: self.semantic_client.clone(),
 			provider_clients: self.provider_clients.clone(),
 			tool_clients: self.tool_clients.clone(),
@@ -897,6 +935,7 @@ impl Store {
 			stdio_sessions: self.stdio_sessions.clone(),
 			browser_sessions: self.browser_sessions.clone(),
 			egress: self.egress.clone(),
+			egress_prices: self.egress_prices,
 			data_protection_floor: self.data_protection_floor,
 			test_limit_ceilings: self.test_limit_ceilings,
 			duty_poll: self.duty_poll,
@@ -917,6 +956,8 @@ impl Store {
 			site_signins: self.site_signins.clone(),
 			plan_connections: self.plan_connections.clone(),
 			tenant_secrets: self.tenant_secrets.clone(),
+			duty_webhook_secrets: self.duty_webhook_secrets.clone(),
+			managed_webhook_secrets: self.managed_webhook_secrets.clone(),
 			provider_key_material_reader: self.provider_key_material_reader.clone(),
 			capability_issuer: self.capability_issuer.clone(),
 			capabilities: self.capabilities.clone(),
@@ -924,6 +965,7 @@ impl Store {
 			in_process: self.in_process.clone(),
 			grant_peer_cache: self.grant_peer_cache.clone(),
 			silent_nodes: self.silent_nodes.clone(),
+			role_prompts: self.role_prompts.clone(),
 		})
 	}
 	pub async fn event(
@@ -1057,6 +1099,7 @@ impl Store {
 			.create_thread_in(
 				&mut tx,
 				ThreadInsert {
+					card_thread_id: None,
 					id: Uuid::new_v4(),
 					tenant,
 					node: &node,
@@ -1099,6 +1142,7 @@ impl Store {
 		input: ThreadInsert<'_>,
 	) -> Result<Thread> {
 		let ThreadInsert {
+			card_thread_id,
 			id,
 			tenant,
 			node,
@@ -1120,6 +1164,7 @@ impl Store {
 						Alias::new("tenant"),
 						Alias::new("scratch_space_id"),
 						Alias::new("created_by"),
+						Alias::new("card_thread_id"),
 					])
 					.from_subquery(
 						Query::select()
@@ -1135,6 +1180,7 @@ impl Store {
 							.expr(Expr::value(tenant.to_owned()))
 							.expr(Expr::value(scratch_space_id))
 							.expr(Expr::value(created_by.to_owned()))
+							.expr(Expr::value(card_thread_id))
 							.to_owned(),
 					)
 					.returning_all()
@@ -1205,6 +1251,7 @@ impl Store {
 							Expr::value(query_bind_2.to_owned()).into(),
 						],
 					))
+					.and_where(Expr::col("closed_at").is_null())
 					// Rechecked on the row a concurrent deletion wrote, so a
 					// deleted Thread is never renamed (#1008).
 					.and_where(Expr::col(Alias::new("deleted_at")).is_null())
@@ -1319,8 +1366,14 @@ impl Store {
 			return Err(Error::Invalid("requirements must be an object".into()));
 		}
 		aidash_domain::deliverable::search_requirements(&input.requirements)?;
-		// No Task commits into a Thread being deleted (#1008).
-		crate::apps::workspaces::models::Thread::lock_live(&mut **tx, thread).await?;
+		// Conducted admission seals the Thread after inserting its sole Root Task.
+		if crate::apps::workspaces::models::Thread::lock_for_task(&mut **tx, thread).await?
+			&& input.parent_id.is_none()
+		{
+			return Err(Error::Conflict(
+				"a conducted Thread already has its Root Task".into(),
+			));
+		}
 		if input.goal.is_some() {
 			let tenant: String = crate::database::native::query_scalar(
 				&Query::select()
@@ -1710,7 +1763,81 @@ impl Store {
 			{
 				standing.duty = duty;
 			}
-			let context = crate::context::Context::admitted(snapshot, standing);
+			use aidash_domain::role_prompts::{Pinned, Position, Requester};
+			// The Duty's own Task carries `started_by_duty`; a Task the
+			// Conductor creates in the same Thread may not, so fall back to the
+			// Thread's root Task before pinning a direct requester (#1357).
+			let duty_origin = if claimed.started_by_duty.is_some() {
+				true
+			} else {
+				// A handoff opens a nested Thread, so walk the Thread ancestry
+				// (`card_thread_id`) to the Duty's root Task.
+				let mut thread = Some(claimed.thread_id);
+				let mut seen = std::collections::BTreeSet::new();
+				let mut found = false;
+				while let Some(current) = thread.filter(|current| seen.insert(*current)) {
+					let duty_root = Query::select()
+						.expr(Expr::value(1))
+						.from(Alias::new("tasks"))
+						.and_where(
+							Expr::col((Alias::new("tasks"), Alias::new("thread_id")))
+								.equals((Alias::new("threads"), Alias::new("id"))),
+						)
+						.and_where(Expr::col("parent_id").is_null())
+						.and_where(Expr::col("started_by_duty").is_not_null())
+						.to_owned();
+					let sql = Query::select()
+						.column(Alias::new("card_thread_id"))
+						.expr_as(Expr::exists(duty_root), Alias::new("duty_root"))
+						.from(Alias::new("threads"))
+						.and_where(Expr::col("id").eq(Expr::value(current)))
+						.to_string(PostgresQueryBuilder);
+					let Some((parent, duty_root)): Option<(Option<Uuid>, bool)> =
+						crate::database::native::query_as(&sql)
+							.columns(&["card_thread_id", "duty_root"])
+							.fetch_optional(&mut **tx)
+							.await?
+					else {
+						break;
+					};
+					if duty_root {
+						found = true;
+						break;
+					}
+					thread = parent;
+				}
+				found
+			};
+			let requester = if duty_origin {
+				Requester::Duty
+			} else if agent.id == aidash_domain::tool::conductor::ID {
+				Requester::PersonThroughConductor
+			} else {
+				Requester::PersonDirect
+			};
+			// The Conductor parks a participant with its seat pinned. The claim
+			// must keep that prompt instead of replacing it with the agent's
+			// standing position (#1357).
+			let sql = Query::select()
+				.expr(Expr::cust("context->'role_prompt'"))
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col("task_id").eq(Expr::value(id)))
+				.and_where(Expr::cust("context ? 'role_prompt'"))
+				.order_by(Alias::new("created_at"), reinhardt::query::Order::Desc)
+				.limit(1)
+				.to_string(PostgresQueryBuilder);
+			let parked_role_prompt =
+				crate::database::native::query_scalar::<serde_json::Value>(&sql)
+					.scalar_optional(&mut **tx)
+					.await?
+					.and_then(|value| serde_json::from_value::<Pinned>(value).ok());
+			let role_prompt = parked_role_prompt.or_else(|| {
+				self.role_prompts
+					.load(std::sync::atomic::Ordering::Relaxed)
+					.then(|| Pinned::new(requester, Position::for_agent(&agent.id)))
+			});
+			let mut context = crate::context::Context::admitted(snapshot, standing);
+			context.role_prompt = role_prompt;
 			// Persist the local execution with the claim; no crash can strand a
 			// claimed task between the control API and its worker queue.
 			{
@@ -1865,6 +1992,64 @@ impl Store {
 		owner: &str,
 		next: TaskStatus,
 	) -> Result<Task> {
+		let task = self
+			.transition_item_task_in(tx, id, revision, owner, next)
+			.await?;
+		self.propagate_item_terminal(tx, &task).await?;
+		Ok(task)
+	}
+
+	// Worker cleanup and remote reconciliation can write a terminal status
+	// without publishing a Completion. Record that transition in the same
+	// transaction so the evaluator can recover the affected Participant.
+	async fn propagate_item_terminal(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+		task: &Task,
+	) -> Result<()> {
+		use crate::authorization::execution::conductor::work_queues;
+		if !matches!(task.status, TaskStatus::Cancelled | TaskStatus::Failed)
+			|| super::work_queue_signals::queue_item_root(tx, task.id)
+				.await?
+				.is_none()
+		{
+			return Ok(());
+		}
+		if task.status == TaskStatus::Failed {
+			// FailureDelivery has no model answer. Only the failure classification
+			// is used here, never publish an answer or copy private Run diagnostics.
+			let mut failure = aidash_domain::deliverable::Completion::new(
+				task.id,
+				"failure-delivery",
+				String::new(),
+				None,
+			);
+			failure.harness_failure =
+				Some("Participant Run failed before publishing a result.".into());
+			work_queues::settle_in_tx(self, tx, task, Some(&failure)).await?;
+		} else {
+			work_queues::on_task_cancelled_in_tx(
+				self,
+				tx,
+				task.thread_id,
+				task.id,
+				"Task cancelled",
+			)
+			.await?;
+		}
+		Ok(())
+	}
+
+	/// The queue controller already owns the Card state when it transitions
+	/// siblings. Calling back into that controller would reload stale state.
+	pub(crate) async fn transition_item_task_in(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+		id: Uuid,
+		revision: i64,
+		owner: &str,
+		next: TaskStatus,
+	) -> Result<Task> {
 		let task: Task = {
 			let query_bind_1 = id;
 			aidash_server::database::query_as(
@@ -1908,6 +2093,10 @@ impl Store {
 			|| before == TaskStatus::Failed
 		{
 			super::task_pods::stint::park_pending(tx, &t).await?;
+			crate::authorization::execution::conductor::work_queues::settle_in_tx(
+				self, tx, &t, None,
+			)
+			.await?;
 		}
 		self.event(tx, Some(t.thread_id), "task.updated", json!(t))
 			.await?;
@@ -2256,21 +2445,24 @@ impl Store {
 		remote_run_fence: Option<(Uuid, i64)>,
 		abandon: &[Uuid],
 	) -> Result<(Task, aidash_domain::deliverable::Completion)> {
-		let mut tx = self.pool.begin(scope).await?;
-		let result = self
-			.complete_in(
-				&mut tx,
-				id,
-				owner,
-				key,
-				completion,
-				publication,
-				remote_run_fence,
-				abandon,
-			)
-			.await?;
-		tx.commit().await?;
-		Ok(result)
+		crate::apps::execution::models::subnode_journal::batch::transaction!(
+			&self.pool,
+			scope,
+			async |tx| {
+				self.complete_in(
+					tx,
+					id,
+					owner,
+					key,
+					completion,
+					publication,
+					remote_run_fence,
+					abandon,
+				)
+				.await
+			},
+		)
+		.await
 	}
 	// Preserve the existing fenced store contract while sharing the caller authority transaction.
 	#[allow(clippy::too_many_arguments)]
@@ -2286,6 +2478,7 @@ impl Store {
 		abandon: &[Uuid],
 	) -> Result<(Task, aidash_domain::deliverable::Completion)> {
 		nonempty(key, "idempotency key")?;
+		let card = settlement::lock_card(&mut **tx, id).await?;
 		let t: Task = {
 			let query_bind_1 = id;
 			aidash_server::database::query_as(
@@ -2334,12 +2527,44 @@ impl Store {
 				.await?;
 				if terminal_key.as_deref() == Some(key) {
 					replay.harness_failure =
-						Some("The Harness recorded this completion as failed.".into());
+						Some(completion.harness_failure.clone().unwrap_or_else(|| {
+							"The Harness recorded this completion as failed.".into()
+						}));
 				}
 			}
 			return Ok((t, replay));
 		}
+		let mut completion = completion.clone();
+		let end = Box::pin(settlement::ended(
+			self,
+			tx,
+			card,
+			&t,
+			publication.run,
+			Some(&completion),
+			None,
+		))
+		.await?;
+		if let settlement::End::Orphaned(reason) = &end {
+			if !completion.failed() {
+				completion.harness_failure = Some(reason.clone());
+				completion.outcome_reason = Some(reason.clone());
+			} else if completion.outcome_reason.is_none() {
+				completion.outcome_reason = Some(reason.clone());
+			}
+		}
 		let impossible = completion.failed();
+		if t.parent_id.is_none()
+			&& !impossible
+			&& completion.outcome != Some(aidash_domain::goal::TaskOutcome::CouldNot)
+		{
+			crate::apps::drives::jobs::require_exchange_archives(&mut **tx, t.id).await?;
+			crate::authorization::execution::conductor::plan::require_finished(
+				&mut **tx,
+				t.thread_id,
+			)
+			.await?;
+		}
 		if let Some(outcome) = completion.outcome {
 			aidash_domain::goal::OutcomeDeclaration {
 				outcome,
@@ -2353,7 +2578,9 @@ impl Store {
 					"A could_not completion cannot carry a verdict".into(),
 				));
 			}
-		} else if let Some(goal) = &t.goal {
+		} else if let Some(goal) = &t.goal
+			&& (matches!(end, settlement::End::Completion) || completion.verdict.is_some())
+		{
 			let detail =
 				crate::apps::workspaces::repositories::goals::detail(&mut **tx, &t).await?;
 			let run_id = publication.run.or(remote_run_fence.map(|fence| fence.0));
@@ -2370,6 +2597,10 @@ impl Store {
 			}
 		} else if completion.verdict.is_some() {
 			return Err(Error::Conflict("Goal changed before completion".into()));
+		}
+		if t.parent_id.is_none() {
+			crate::authorization::execution::conductor::plan::release_waits(&mut **tx, t.id)
+				.await?;
 		}
 		if t.status != crate::domain::TaskStatus::Running {
 			return Err(Error::Conflict("only a running task can complete".into()));
@@ -2428,7 +2659,6 @@ impl Store {
 				.await?
 			};
 		}
-		let mut completion = completion.clone();
 		if !impossible && remote_run_fence.is_none() {
 			super::task_pods::fold::complete(self, tx, &t, &mut completion.text).await?;
 		} else if impossible {
@@ -2515,6 +2745,25 @@ impl Store {
 					.to_string(PostgresQueryBuilder),
 			)
 			.execute(&mut **tx)
+			.await?;
+		}
+		crate::authorization::execution::conductor::work_queues::settle_in_tx(
+			self,
+			tx,
+			&t,
+			Some(&completion),
+		)
+		.await?;
+		// A Conductor that completes ends the members of its own Thread's team
+		// that returned their work (ADR 0195). A member's Thread holds no team.
+		if !impossible && t.parent_id.is_none() {
+			Box::pin(
+				crate::authorization::execution::conductor::teams::complete_returned_members_of_thread(
+					self,
+					tx,
+					t.thread_id,
+				),
+			)
 			.await?;
 		}
 		Ok((t, completion))
@@ -3070,6 +3319,20 @@ impl Store {
 		if stale {
 			return Ok(false);
 		}
+		if run
+			.context
+			.final_completion
+			.as_deref()
+			.is_some_and(|answer| !answer.failed())
+			&& run.is_local(self.deployment.as_str())
+			&& crate::authorization::execution::conductor::work_queues::request_missing_pass(
+				self, &mut tx, run,
+			)
+			.await?
+		{
+			tx.commit().await?;
+			return Ok(false);
+		}
 		current.state.tool_mut()?.finalizing = true;
 		current.state.tool_mut()?.abandoning = run.state.tool()?.abandoning.clone();
 		current.context.final_completion = run.context.final_completion.clone();
@@ -3163,9 +3426,19 @@ impl Store {
 			.and_where(Expr::col("creator_run_id").eq(Expr::value(run)))
 			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
 			.to_owned();
+		let receiving_card = Query::select()
+			.expr(Expr::value(1_i32))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").eq(Expr::value(thread)))
+			.and_where(Expr::col("incoming_admission").eq(Expr::value(run)))
+			.to_owned();
 		let valid: bool = crate::database::native::query_scalar(
 			&Query::select()
-				.expr(Expr::exists(own).or(Expr::exists(subnode)))
+				.expr(
+					Expr::exists(own)
+						.or(Expr::exists(subnode))
+						.or(Expr::exists(receiving_card)),
+				)
 				.to_string(PostgresQueryBuilder),
 		)
 		.scalar_one(&mut **tx)
@@ -3233,7 +3506,7 @@ impl Store {
 		}
 		Self::insert_output_in(tx, member, thread, "message", message).await
 	}
-	async fn insert_output_in(
+	pub(crate) async fn insert_output_in(
 		tx: &mut crate::database::native::Transaction,
 		run: Uuid,
 		thread: Uuid,
@@ -3605,10 +3878,30 @@ impl Store {
 		.fetch_optional(&mut **tx)
 		.await? }
 		.ok_or_else(|| Error::Conflict("worker lease lost".into()))?;
+		let mut saved = saved;
+		// A new input can discard a response while its tool waits for capacity.
+		// Thinking uses a fresh response epoch, so those calls cannot resume
+		// under the old keys, just as after connection recovery (#1195).
+		let moved_on = kind == "execution.failure_deferred_for_connection"
+			|| (kind == "execution.message_received"
+				&& matches!(&saved.state, RunState::Thinking(_)));
+		if (saved.phase().is_terminal() || moved_on)
+			&& let Some(error) =
+				InvocationRecord::close_unrecorded(tx.as_mut(), saved.id, moved_on).await?
+		{
+			saved.error = Some(error);
+		}
 		if saved.phase().is_terminal() {
 			// Closing an open attempt appends an event, so lock first; see `lock_end`.
 			super::subnodes::lock_for_end(tx, saved.id).await?;
 			HumanRequestRecord::close_for_run(tx.as_mut(), saved.id).await?;
+			crate::apps::workspaces::repositories::conducted::stop_received(
+				tx.as_mut(),
+				self,
+				&saved.metadata(),
+				saved.phase(),
+			)
+			.await?;
 			super::outages::detach(tx.as_mut(), saved.id).await?;
 		}
 		if kind == "model.completed" {
@@ -3725,6 +4018,7 @@ impl Store {
 		let mut tx = self.pool.begin(scope).await?;
 		crate::transactions::gate::read_in(&mut tx).await?;
 		RunRecord::worker_context(tx.as_mut()).await?;
+		let card = settlement::lock_card(&mut *tx, run.task_id).await?;
 		let valid: Option<Uuid> = {
 			let query_bind_1 = run.id;
 			let query_bind_2 = worker;
@@ -3815,7 +4109,7 @@ impl Store {
 					| crate::domain::TaskStatus::Cancelled
 					| crate::domain::TaskStatus::Abandoned
 			) {
-				let task: Task = {
+				let mut task: Task = {
 					let query_bind_1 = run.task_id;
 					aidash_server::database::query_as(
 						&reinhardt::query::Query::update()
@@ -3838,8 +4132,18 @@ impl Store {
 					.fetch_one(&mut *tx)
 					.await?
 				};
+				settlement::failed(
+					self,
+					&mut tx,
+					card,
+					&mut task,
+					Some(run.id),
+					Some("cancelled"),
+				)
+				.await?;
 				self.event(&mut tx, Some(run.thread_id), "task.updated", json!(task))
 					.await?;
+				self.propagate_item_terminal(&mut tx, &task).await?;
 			}
 			phase
 		} else {
@@ -3907,6 +4211,7 @@ impl Store {
 			.execute(&mut *tx)
 			.await?
 		};
+		InvocationRecord::close_unrecorded(tx.as_mut(), run.id, false).await?;
 		self.run_event(
 			&mut tx,
 			run.id,
@@ -3972,9 +4277,12 @@ impl Store {
 		id: Uuid,
 		action: RunControlAction,
 	) -> Result<RunInspection> {
-		let mut tx = self.pool.begin(scope).await?;
-		let run = self.control_in(&mut tx, id, action).await?;
-		tx.commit().await?;
+		let run = crate::apps::execution::models::subnode_journal::batch::transaction!(
+			&self.pool,
+			scope,
+			async |tx| self.control_in(tx, id, action).await,
+		)
+		.await?;
 		self.run_control_committed(run.id, run.control);
 		Ok(run)
 	}
@@ -4046,6 +4354,17 @@ impl Store {
 		source: ControlSource,
 		manual_recompaction: Option<Uuid>,
 	) -> Result<RunInspection> {
+		// A cancelled Conductor Run closes the Work Queues of the teams it
+		// conducts first, taking their Thread locks in the Conductor's order
+		// (Thread before Run) (#1396).
+		let queued = if action == RunControlAction::Cancel {
+			Box::pin(
+				crate::authorization::execution::conductor::stops::close_for_cancelled_run(tx, id),
+			)
+			.await?
+		} else {
+			Vec::new()
+		};
 		// Finish locking the cascade before `execution.control` takes the
 		// event lock. Descendant updates below use the single-Run control path
 		// and never cascade manual recompaction grants.
@@ -4072,6 +4391,18 @@ impl Store {
 		if cascade {
 			self.subnode_control_in(tx, id, action, source, reason)
 				.await?;
+		}
+		// Items the cascade did not reach end as well.
+		let items = if queued.is_empty() {
+			Vec::new()
+		} else {
+			Box::pin(
+				crate::authorization::execution::conductor::work_queues::live_runs(tx, &queued),
+			)
+			.await?
+		};
+		for item in items {
+			Box::pin(self.control_in_as(tx, item, RunControlAction::Cancel, source)).await?;
 		}
 		Ok(run)
 	}
@@ -4156,6 +4487,13 @@ impl Store {
 		}
 		if action == RunControlAction::Cancel {
 			HumanRequestRecord::close_for_run(tx, id).await?;
+			crate::apps::workspaces::repositories::conducted::stop_received(
+				tx,
+				self,
+				&r.metadata,
+				RunPhase::Cancelled,
+			)
+			.await?;
 			crate::apps::execution::repositories::live_previews::mark_stopped_for_run(
 				tx,
 				id,
@@ -4305,7 +4643,7 @@ impl Store {
 			human_interaction::validate_request(kind, prompt, run.id)?;
 		}
 		let (request, created) =
-			HumanRequestRecord::admit(tx, run.thread_id, run.id, kind, prompt, key).await?;
+			HumanRequestRecord::admit(tx, run.thread_id, run.id, kind, prompt, key, None).await?;
 		human_interaction::validate_replay(&request, run, kind, prompt)?;
 		if created {
 			event_records::append_run(
@@ -5063,11 +5401,20 @@ impl Store {
 		attempt: Uuid,
 		outcome: &aidash_domain::provider::usage::UsageOutcome,
 	) -> Result<bool> {
-		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
-		let completed = InferenceUsage::complete(tx.as_mut(), run.id, attempt, outcome).await?;
-		tx.commit().await?;
-		Ok(completed)
+		crate::apps::execution::models::subnode_journal::batch::transaction!(
+			&self.pool,
+			scope,
+			async |tx| {
+				let completed =
+					InferenceUsage::complete(&mut **tx, run.id, attempt, outcome).await?;
+				InferenceUsage::record_subnode_spend(self, &mut **tx, run.id, attempt, outcome)
+					.await?;
+				Ok(completed)
+			}
+		)
+		.await
 	}
+
 	pub(crate) async fn complete_model_call(
 		&self,
 		scope: &TenancyScope,
@@ -5076,21 +5423,28 @@ impl Store {
 		usage: &aidash_domain::provider::usage::UsageOutcome,
 		outcome: aidash_domain::model_call::Outcome,
 	) -> Result<()> {
-		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
-		if InferenceUsage::complete(tx.as_mut(), run.id, attempt, usage).await?
-			&& let Some(call) = InferenceUsage::model_call(tx.as_mut(), run.id, attempt).await?
-		{
-			super::model_calls::settle(
-				tx.as_mut(),
-				call,
-				Some(outcome),
-				super::model_calls::reported(usage),
-			)
-			.await?;
-		}
-		tx.commit().await?;
-		Ok(())
+		crate::apps::execution::models::subnode_journal::batch::transaction!(
+			&self.pool,
+			scope,
+			async |tx| {
+				if InferenceUsage::complete(&mut **tx, run.id, attempt, usage).await?
+					&& let Some(call) =
+						InferenceUsage::model_call(&mut **tx, run.id, attempt).await?
+				{
+					super::model_calls::settle(
+						&mut **tx,
+						call,
+						Some(outcome),
+						super::model_calls::reported(usage),
+					)
+					.await?;
+				}
+				InferenceUsage::record_subnode_spend(self, &mut **tx, run.id, attempt, usage).await
+			}
+		)
+		.await
 	}
+
 	/// The newest Deployment-wide calibration samples of one key (ADR 0017).
 	pub async fn calibration_samples(
 		&self,
@@ -5236,6 +5590,7 @@ impl Store {
 		super::task_pods::stint::park_pending(tx, &updated).await?;
 		self.event(tx, Some(updated.thread_id), "task.updated", json!(updated))
 			.await?;
+		self.propagate_item_terminal(tx, &updated).await?;
 		Ok(updated)
 	}
 	pub(crate) async fn run_message_delivery_in(
@@ -6204,4 +6559,13 @@ mod store_tool_parallelism;
 mod declined_calls;
 
 #[cfg(test)]
+#[path = "../tests/unrecorded_calls.rs"]
+mod unrecorded_calls;
+
+#[cfg(test)]
 mod gateway_pool_tests;
+
+/// Deployment opt-in for the role-prompt evaluation. Read only at Run admission.
+pub(crate) fn role_prompts_enabled() -> bool {
+	std::env::var("AIDASH_ROLE_PROMPTS").as_deref() == Ok("true")
+}

@@ -4,7 +4,7 @@ use aidash_domain::{
 	marketplace::definitions::{content, installation_id, manifest, reference, rewrite},
 	marketplace::{Dependency, DependencyBinding, Version},
 	registry::rules::overlay_config,
-	registry::{AgentConfig, ClusterConfig, EntityRef, Entry},
+	registry::{AgentConfig, EntityRef, Entry},
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -114,9 +114,37 @@ pub fn refs(entry: &Entry, node: &str) -> Result<Vec<(EntityRef, String)>> {
 				refs.push((reference.local(), kind));
 			}
 		}
-		"cluster" => {
-			let c: ClusterConfig = serde_json::from_value(entry.config.clone())?;
-			refs.push((c.coordinator, "agent".into()));
+		aidash_domain::playbook::KIND => {
+			let playbook: aidash_domain::playbook::Playbook =
+				serde_json::from_value(entry.config.clone()).map_err(|error| {
+					Error::Invalid(format!("invalid Playbook document: {error}"))
+				})?;
+			// A seat that recommends an Agent at an exact version is a
+			// dependency. A recommendation without one resolves when the
+			// Playbook is used, and publication resolves it against the
+			// publisher's Registry, so it is no reference here.
+			for task in &playbook.tasks {
+				for seat in task.seats() {
+					if seat.kind != aidash_domain::playbook::SeatKind::Agent {
+						continue;
+					}
+					let Some(recommended) = &seat.r#ref else {
+						continue;
+					};
+					let (id, version) = super::playbooks::split(recommended);
+					let Some(version) = version else {
+						continue;
+					};
+					let reference = EntityRef {
+						id: id.to_owned(),
+						version: version.to_owned(),
+					};
+					if crate::registry::system::builtin_reference(&reference) {
+						continue;
+					}
+					refs.push((reference, "agent".into()));
+				}
+			}
 		}
 		_ => {}
 	}
@@ -233,12 +261,40 @@ pub async fn publication_graph(
 	result.sort_by_key(|d| (d.reference.id.clone(), d.reference.version.clone()));
 	Ok(result)
 }
+/// Only the host stages a Playbook's dependency tree. User bindings are
+/// always limited to references authored directly on the submitted entry.
+pub(super) enum Resolution<'a> {
+	Submitted(&'a [DependencyBinding]),
+	PlaybookChild,
+}
+
 pub async fn resolve(
 	scope: &mut dyn DefinitionScope,
 	validation: &DefinitionValidation,
 	source: &Version,
 	config: &Value,
 	submitted: &[DependencyBinding],
+	secrets: &BTreeMap<String, String>,
+	node: &str,
+) -> Result<(Entry, Vec<EntityRef>, Vec<DependencyBinding>)> {
+	resolve_with(
+		scope,
+		validation,
+		source,
+		config,
+		Resolution::Submitted(submitted),
+		secrets,
+		node,
+	)
+	.await
+}
+
+pub(super) async fn resolve_with(
+	scope: &mut dyn DefinitionScope,
+	validation: &DefinitionValidation,
+	source: &Version,
+	config: &Value,
+	resolution: Resolution<'_>,
 	secrets: &BTreeMap<String, String>,
 	node: &str,
 ) -> Result<(Entry, Vec<EntityRef>, Vec<DependencyBinding>)> {
@@ -276,12 +332,14 @@ pub async fn resolve(
 			"lifecycle",
 		],
 		"bundle" => &["members"],
-		"cluster" => &["coordinator"],
 		"memory" if entry.config.get("schema_version").is_none() => &["engine", "policy"],
 		"source" if entry.config.get("schema_version").is_none() => &["memory"],
 		// The adapter decides which files a Source binds, so an installer cannot swap it.
 		"memory" | "source" => &["source"],
 		"reranker" => &["provider", "model"],
+		// A Playbook is its document: installing one copies it as written, and
+		// only the seat references are rewritten from the resolved bindings.
+		aidash_domain::playbook::KIND => &["description", "inputs", "goal_example", "tasks"],
 		_ => &[],
 	};
 	if protected.iter().any(|field| config.get(*field).is_some()) {
@@ -315,13 +373,28 @@ pub async fn resolve(
 			node
 		},
 	)?;
+	// A Playbook seat may recommend its Agent without a version, so it names no
+	// exact reference until the package's own dependency supplies one. The seat
+	// still stands for that dependency.
+	let seats = if entry.kind == aidash_domain::playbook::KIND {
+		super::playbooks::unversioned_agent_ids(&entry.config)
+	} else {
+		Default::default()
+	};
+	let is_direct = |reference: &EntityRef| {
+		direct.iter().any(|(r, _)| *r == *reference) || seats.contains(&reference.id)
+	};
+	let (submitted, use_package_tree) = match resolution {
+		Resolution::Submitted(bindings) => (bindings, source.kind == aidash_domain::playbook::KIND),
+		Resolution::PlaybookChild => (&[][..], true),
+	};
 	let mut bindings = vec![];
 	let mut seen = BTreeSet::new();
 	for binding in submitted {
 		if !seen.insert((binding.source.id.clone(), binding.source.version.clone())) {
 			return Err(Error::Invalid("duplicate dependency binding".into()));
 		}
-		if !direct.iter().any(|(r, _)| *r == binding.source)
+		if !is_direct(&binding.source)
 			|| !source
 				.dependencies
 				.iter()
@@ -334,8 +407,10 @@ pub async fn resolve(
 		let target = if let Some(binding) = submitted.iter().find(|b| b.source == dep.reference) {
 			binding.target.clone()
 		} else if let Some(package) = &dep.package
-			&& direct.iter().any(|(r, _)| *r == dep.reference)
+			&& (is_direct(&dep.reference) || use_package_tree)
 		{
+			// The transaction already maps each frozen package to its staged
+			// Tenant copy. Check the copy's kind and provenance below as usual.
 			let id = installation_id(scope.tenant(), package);
 			let installed = scope.installation(&id).await?;
 			if let Some(installed) = installed {

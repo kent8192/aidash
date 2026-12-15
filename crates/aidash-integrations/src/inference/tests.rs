@@ -202,6 +202,7 @@ fn media_reservation_covers_complete_request_growth() {
 		tools: vec![],
 		max_output_tokens: 512,
 		response_format: None,
+		media_anchors: Default::default(),
 		content_parts: vec![],
 		cache_scope: None,
 		cache_breakpoints: false,
@@ -240,6 +241,46 @@ fn media_reservation_covers_complete_request_growth() {
 fn parses_openrouter_tool_calls() {
 	let result = parse(json!({"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{"id":"one","function":{"name":"search","arguments":"{\"q\":\"Rust\"}"}}]}}]})).unwrap();
 	assert_eq!(result.tool_calls[0].arguments, json!({"q":"Rust"}));
+}
+/// A complete response whose argument text is not a JSON object is a Rejected
+/// Call, not a failed model call; blank text is a call without arguments
+/// (#1193). Other calls of the response are unaffected.
+#[rstest::rstest]
+#[case::not_json(
+	"{\"q\":\"Rust",
+	Some("invalid arguments: not valid JSON (EOF while parsing")
+)]
+#[case::not_an_object("null", Some("invalid arguments: expected a JSON object, got null"))]
+#[case::blank(" ", None)]
+fn broken_tool_arguments_are_rejected_calls(#[case] arguments: &str, #[case] error: Option<&str>) {
+	let result = parse(
+		json!({"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[
+			{"id":"one","function":{"name":"search","arguments":arguments}},
+			{"id":"two","function":{"name":"search","arguments":"{\"q\":\"Rust\"}"}}
+		]}}]}),
+	)
+	.unwrap();
+	match error {
+		Some(error) => assert!(
+			result.tool_calls[0]
+				.unparsed_arguments()
+				.unwrap()
+				.starts_with(error)
+		),
+		None => assert_eq!(result.tool_calls[0].arguments, json!({})),
+	}
+	assert_eq!(result.tool_calls[1].arguments, json!({"q":"Rust"}));
+}
+#[rstest::rstest]
+fn missing_tool_arguments_still_fail_the_model_call() {
+	assert!(
+		parse(
+			json!({"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[
+				{"id":"one","function":{"name":"search"}}
+			]}}]})
+		)
+		.is_err()
+	);
 }
 #[rstest::rstest]
 fn whitespace_only_tool_call_content_is_not_a_thread_message() {
@@ -313,7 +354,7 @@ fn a_refusal_is_typed_whatever_the_finish_reason(#[case] finish_reason: &str) {
 fn other_unexpected_finish_reasons_remain_external() {
 	assert!(matches!(
 		parse(json!({"choices":[{"finish_reason":"error","message":{"content":"x"}}]})),
-		Err(Error::External(_))
+		Err(Error::Upstream(_))
 	));
 }
 #[rstest::rstest]
@@ -492,6 +533,7 @@ mod exact_routes {
 		let request = ModelRequest {
 			instructions: "Inspect".into(),
 			max_output_tokens: 64,
+			media_anchors: Default::default(),
 			content_parts: if media {
 				vec![ContentPart::Image {
 					media_type: "image/png".into(),
@@ -573,6 +615,7 @@ mod exact_routes {
 		let request = ModelRequest {
 			instructions: "inspect".into(),
 			max_output_tokens: 64,
+			media_anchors: Default::default(),
 			content_parts: if media {
 				vec![ContentPart::Image {
 					media_type: "image/png".into(),
@@ -679,6 +722,7 @@ mod exact_routes {
 		let request = ModelRequest {
 			instructions: "inspect".into(),
 			max_output_tokens: 64,
+			media_anchors: Default::default(),
 			content_parts: if with_media {
 				vec![ContentPart::Image {
 					media_type: "image/png".into(),
@@ -1031,6 +1075,7 @@ fn only_context_policy_requests_disable_openrouter_transforms(
 		tools: vec![],
 		max_output_tokens: 256,
 		response_format: None,
+		media_anchors: Default::default(),
 		content_parts: vec![],
 		cache_scope: None,
 		cache_breakpoints: false,
@@ -1172,6 +1217,7 @@ mod cache_salt {
 			tools: vec![],
 			max_output_tokens: 64,
 			response_format: None,
+			media_anchors: Default::default(),
 			content_parts: vec![],
 			cache_scope: None,
 			cache_breakpoints: false,

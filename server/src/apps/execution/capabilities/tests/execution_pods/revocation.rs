@@ -6,6 +6,191 @@
 use super::runner::refusal;
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DuringAttachmentRead {
+	RevokeMembership,
+	KeepMembership,
+	ReplacePod,
+}
+
+#[rstest::rstest]
+#[case::membership_revoked(DuringAttachmentRead::RevokeMembership)]
+#[case::membership_retained(DuringAttachmentRead::KeepMembership)]
+#[case::completion_pod_replaced(DuringAttachmentRead::ReplacePod)]
+#[tokio::test]
+async fn attachment_rechecks_membership_and_placement_after_pod_ensure(
+	#[case] change: DuringAttachmentRead,
+	#[future] pod: Pod,
+) {
+	use aidash_domain::{RunControl, RunPhase};
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	};
+	use tokio::time::{sleep, timeout};
+
+	let mut p = pod.await;
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let owner = common::subject_credential(&p.f.store, "acme", "bob").await;
+	let space = common::expect(
+		common::post(
+			&p.app,
+			&owner,
+			"/api/scratch-spaces",
+			json!({"node":node,"name":"Reports"}),
+		)
+		.await,
+		200,
+	);
+	let members = format!(
+		"/api/scratch-spaces/{}/members",
+		space["id"].as_str().unwrap()
+	);
+	common::expect(
+		common::post(&p.app, &owner, &members, json!({"subject":"alice"})).await,
+		200,
+	);
+	let opened = common::expect(
+		p.post(
+			"/api/threads",
+			json!({
+				"title":"Report","request":"Attach the report.",
+				"goal":(change != DuringAttachmentRead::ReplacePod).then_some("Deliver report.txt."),
+				"target_kind":"node","target":{"id":node,"version":"1"},"scratch_space_id":space["id"]
+			}),
+		)
+		.await,
+		200,
+	);
+	p.task = serde_json::from_value(opened["task"]["id"].clone()).unwrap();
+	let run = p.admit().await;
+	let (read_started, read) = tokio::sync::oneshot::channel();
+	{
+		let mut runner = p.runner.lock();
+		runner.files.insert("report.txt".into(), b"report".to_vec());
+		runner.next_manifest_error = Some(refusal(409, "stale_generation"));
+		if change == DuringAttachmentRead::ReplacePod {
+			runner.read_started = Some(read_started);
+		} else {
+			runner.ensure_error = Some(refusal(409, "space_base_staging"));
+		}
+	}
+	p.runner.script([
+		json!({"role":"assistant","content":r#"{"text":"Report attached.","attachments":["report.txt"]}"#}),
+		json!({"role":"assistant","content":r#"{"verdict":"met","reason":"The report is attached."}"#}),
+	]);
+
+	let advance = async {
+		let harness = aidash_server::harness::Harness {
+			federation: p.f.clone(),
+		};
+		loop {
+			let worked = harness.worker_once().await.unwrap();
+			let current = p.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+			if current.control == RunControl::Paused || current.phase().is_terminal() {
+				break current;
+			}
+			if !worked {
+				sleep(Duration::from_millis(50)).await;
+			}
+		}
+	};
+	let release = async {
+		while p.runner.calls("/v2/pods/ensure") == 0 {
+			sleep(Duration::from_millis(50)).await;
+		}
+		assert_eq!(p.runner.calls("/v2/files/manifest"), 1);
+		if change == DuringAttachmentRead::RevokeMembership {
+			let removed = timeout(
+				Duration::from_secs(10),
+				common::post(
+					&p.app,
+					&owner,
+					&format!("{members}/remove"),
+					json!({"subject":"alice"}),
+				),
+			)
+			.await
+			.expect("membership removal blocked on pending Pod ensure");
+			common::expect(removed, 200);
+		}
+		p.runner.lock().ensure_error = None;
+	};
+	let current = timeout(Duration::from_secs(120), async {
+		if change != DuringAttachmentRead::ReplacePod {
+			return tokio::join!(advance, release).0;
+		}
+		// The Runner has checked the lease and received a read on generation 1.
+		// Suspend the worker here so it cannot publish until the replacement commits.
+		tokio::pin!(advance);
+		tokio::select! {
+			biased;
+			started = read => started.expect("Runner did not read the attachment"),
+			_ = &mut advance => panic!("Run ended without reading the attachment"),
+		}
+		let replace = Query::update()
+			.table(Alias::new("execution_task_pods"))
+			.value(Alias::new("generation"), Expr::value(2_i64))
+			.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
+			.and_where(Expr::col("generation").eq(1_i64))
+			.to_string(PostgresQueryBuilder);
+		let updated = sqlx::query(&replace)
+			.execute(p.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+		assert_eq!(updated.rows_affected(), 1);
+		advance.await
+	})
+	.await
+	.expect("the Run did not settle after Pod ensure");
+	let judged = p.runner.lock().model_requests.iter().any(|request| {
+		request["messages"]
+			.to_string()
+			.contains("aidash_deliverable_record")
+	});
+	if change == DuringAttachmentRead::ReplacePod {
+		assert!(!judged);
+		assert_eq!(p.runner.calls("/v2/files/read"), 1);
+		// An upload staged for a later completion is still absent from history.
+		let staged = Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("channel_attachments"))
+			.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
+			.and_where(Expr::col("planned_completion").is_not_null())
+			.to_string(PostgresQueryBuilder);
+		let pending: Option<Uuid> = sqlx::query_scalar(&staged)
+			.fetch_optional(p.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+		assert_eq!(pending, None, "stale bytes staged for completion");
+		let history = common::expect(
+			common::get(
+				&p.app,
+				&p.token,
+				&format!("/api/threads/{}/message-history", run.thread_id),
+			)
+			.await,
+			200,
+		);
+		for message in history["messages"].as_array().unwrap() {
+			assert!(
+				message["attachments"].as_array().unwrap().is_empty(),
+				"{message}"
+			);
+		}
+		assert_eq!(current.control, RunControl::Paused, "{:?}", current.error);
+	} else if change == DuringAttachmentRead::RevokeMembership {
+		assert_eq!(current.control, RunControl::Paused, "{:?}", current.error);
+		assert_eq!(p.runner.calls("/v2/files/manifest"), 2);
+		assert!(!judged, "revoked evidence reached the Goal judge");
+		assert_eq!(p.runner.calls("/v2/files/read"), 0);
+	} else {
+		assert_eq!(current.phase(), RunPhase::Completed, "{:?}", current.error);
+		assert!(judged);
+		assert_eq!(p.runner.calls("/v2/files/read"), 1);
+	}
+	p.close().await;
+}
+
 async fn revocation(p: &Pod, run: Uuid) -> Option<(String, Option<chrono::DateTime<chrono::Utc>>)> {
 	sqlx::query_as("SELECT reason, stopped_at FROM egress_run_revocations WHERE run_id = $1")
 		.bind(run)
@@ -51,7 +236,7 @@ async fn a_revoked_run_is_stopped_in_the_pod_and_starts_nothing_new(
 	assert_eq!(status, 200, "{admitted}");
 	let operation = admitted["operation_id"].clone();
 	p.poll_until(run.id, &operation, &["running"]).await;
-	drop(worker);
+	worker.stop().await;
 
 	// Act: the Tenant withdraws reading the Run's Task.
 	let mut policy = p.policy.clone();
@@ -61,7 +246,7 @@ async fn a_revoked_run_is_stopped_in_the_pod_and_starts_nothing_new(
 	}));
 	let (status, body) = request(
 		&p.app,
-		&p.f.config.api_token,
+		&common::administrator_token(&p.f.store.pool).await,
 		"POST",
 		"/api/authorization/acme",
 		json!({"expected_revision":2,"bundle":policy}),

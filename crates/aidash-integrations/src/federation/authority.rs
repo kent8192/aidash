@@ -1,5 +1,6 @@
 //! Decode bounded authority payloads and protocol headers while application classifies their meaning.
 use super::HttpTransport;
+use aidash_application::upstream::Service;
 use aidash_application::{
 	Result,
 	ports::federation::authority::{Reply, Transport},
@@ -50,7 +51,11 @@ impl Transport for HttpTransport {
 			crate::response::within(response, limit)
 				.await?
 				.map_err(|_| {
-					aidash_application::Error::External(format!("response exceeds {limit} bytes"))
+					aidash_application::Error::upstream(
+						Service::Federation,
+						"read Federation response",
+						format!("response exceeds {limit} bytes"),
+					)
 				})
 		} else if status.as_u16() == 422 {
 			crate::response::bytes(response, 8192).await

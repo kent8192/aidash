@@ -58,15 +58,18 @@ async fn prepared_completion_rolls_back_outputs_and_commit_retains_source_revoca
 		execution
 			.subject
 			.post(
-				&format!("/api/threads/{thread}/messages"),
-				&json!({"content":"Protected source for the atomic result"}),
+				&format!("/api/threads/{thread}/channel-messages"),
+				&json!({"content":"Protected source for the atomic result","idempotency_key":uuid::Uuid::new_v4()}),
 				"json",
 			)
 			.await
 			.unwrap(),
 		200,
 	);
-	assert_eq!(sent, json!({"sent":true}));
+	assert_eq!(
+		sent["message"]["content"],
+		"Protected source for the atomic result"
+	);
 	let source_id = Message::objects()
 		.filter(Message::field_thread_id().eq(thread))
 		.filter(Message::field_content().eq("Protected source for the atomic result"))

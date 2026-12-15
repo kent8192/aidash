@@ -93,7 +93,9 @@ impl BindingSnapshot {
 			.ok_or_else(|| Error::Invalid("snapshot lacks Agent".into()))?
 			.definition
 			.normalized_bindings(&self.agent.registry_deployment)?;
-		if !normalized.iter().any(|binding| {
+		if self.agent.id == crate::tool::conductor::ID {
+			normalized.retain(|item| item.binding.kind != BindingKind::Memory);
+		} else if !normalized.iter().any(|binding| {
 			binding.binding.kind == BindingKind::Memory
 				&& definitions
 					.get(&binding.binding.target)
@@ -105,6 +107,10 @@ impl BindingSnapshot {
 				&self.agent.registry_deployment,
 			));
 		}
+		normalized.extend(
+			super::builtin_skills::bindings(config, &self.agent.registry_deployment)
+				.filter(|binding| definitions.contains_key(&binding.binding.target)),
+		);
 		let overrides = NormalizedBinding::member_overrides(&normalized);
 		let mut pending = normalized
 			.into_iter()
@@ -123,8 +129,8 @@ impl BindingSnapshot {
 				continue;
 			}
 			if binding.kind == BindingKind::Tool
-				&& crate::tool::configurator::sandbox_operation(&self.agent, &binding.target)
-					.is_some() && !definitions.contains_key(&binding.target)
+				&& super::builtin_agents::optional_tool(&self.agent, &binding.target)
+				&& !definitions.contains_key(&binding.target)
 			{
 				continue;
 			}
@@ -199,7 +205,17 @@ impl BindingSnapshot {
 			if binding.kind == BindingKind::Tool {
 				let descriptor: ToolDescriptor = serde_json::from_value(entry.config.clone())?;
 				config.exposure_policy().admit_tool(&descriptor)?;
-				descriptor.declared_contract(binding.target.clone())?;
+				let contract = descriptor.declared_contract(binding.target.clone())?;
+				if !crate::tool::conductor::permits_tool(
+					&self.agent.id,
+					&self.agent.version,
+					&descriptor,
+					&contract,
+				) {
+					return Err(Error::Invalid(
+						"snapshot contains tools outside the Conductor's role".into(),
+					));
+				}
 				validate_restrictions(&descriptor.operation, &binding.narrow)?;
 				binding.narrow = descriptor.narrow.intersect(&binding.narrow)?;
 				if let Some((provider, operation)) = lifecycle
@@ -229,11 +245,7 @@ impl BindingSnapshot {
 					{
 						let operation = format!(
 							"{}_{suffix}",
-							if descriptor.operation == "shell" {
-								"shell"
-							} else {
-								"python"
-							}
+							crate::tool::providers::lifecycle_stem(&descriptor.operation)
 						);
 						pending.push((
 							NormalizedBinding {
@@ -364,15 +376,17 @@ impl BindingSnapshot {
 				.ok_or_else(|| {
 					Error::Invalid("Tool snapshot differs from its Provider contract".into())
 				})?;
-				let mut excluded_reason = match memory_exclusion(
-					expected.origin,
-					&descriptor.operation,
-					memory_provider,
-				)? {
-					Some(reason) => Some(reason),
-					None if self.remote => remote_exclusion(expected.origin, &pinned)?,
-					None => None,
-				};
+				let mut excluded_reason =
+					memory_exclusion(expected.origin, &descriptor.operation, memory_provider)?;
+				if self.remote && excluded_reason.is_none() {
+					let conductor = (self.agent.id == crate::tool::conductor::ID)
+						.then(|| crate::tool::conductor::remote_exclusion(&descriptor.operation))
+						.flatten();
+					excluded_reason = match conductor {
+						Some(reason) => Some(reason.into()),
+						None => remote_exclusion(expected.origin, &pinned)?,
+					};
+				}
 				// A Workbench test may also exclude a Schedule tool
 				// (`for_workbench_test`); excluding only takes a tool away.
 				if excluded_reason.is_none()

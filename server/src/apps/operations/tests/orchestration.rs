@@ -40,7 +40,7 @@ async fn simultaneous_replica_startup_reuses_the_preapplied_native_schema(
 			&token,
 			"POST",
 			"/api/threads",
-			json!({"title":"Replica startup"}),
+			json!({"title":"Replica startup","request":"Replica startup","target_kind":"node","target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"}}),
 		)
 		.await;
 		assert_eq!(status, 200, "{thread}");
@@ -85,7 +85,7 @@ async fn probes_report_draining_without_restarting_for_dependency_failure(
 	assert_eq!(
 		common::request(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"GET",
 			"/api/deployment",
 			Value::Null
@@ -407,8 +407,7 @@ async fn e2e_knowledge_management_startup_rejects_invalid_deployment_settings(
 		.unwrap()
 		.as_table_mut()
 		.unwrap();
-	let token = "deployment-validation-test-token";
-	deployment.insert("api_token".into(), toml::Value::String(token.into()));
+	let token = "deployment-validation-fixture-only";
 	let value: toml::Table = toml::from_str(&format!("value = {value}")).unwrap();
 	deployment.insert(key.into(), value["value"].clone());
 	std::fs::write(root.join("base.toml"), toml::to_string(&settings).unwrap()).unwrap();

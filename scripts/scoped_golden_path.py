@@ -206,7 +206,7 @@ class Providers:
         self.server.server_close()
 
 
-def verify(base_a, base_b, node_a, node_b, worker, provider_socket, launch_worker, counts, proxy_sockets, issue_a, issue_b, administrator):
+def verify(base_a, base_b, node_a, node_b, worker, provider_socket, launch_worker, counts, proxy_sockets, issue_a, issue_b, administrator, administrator_tokens):
     """Required Golden Path branch; any missing assertion fails the parent run.
 
     The model provider listens on the already bound `provider_socket`, whose
@@ -247,7 +247,7 @@ def verify(base_a, base_b, node_a, node_b, worker, provider_socket, launch_worke
 
     def policy(base, label, subject, agents, subject_kind="user", extra_subjects=None):
         # Aidash assigns Tenant names; the fixture's names become labels.
-        tenant, credential = tenant_subject(base, label, subject, issue_a if base == base_a else issue_b, agents=agents, subject_kind=subject_kind, extra_subjects=extra_subjects)
+        tenant, credential = tenant_subject(base, label, subject, issue_a if base == base_a else issue_b, agents=agents, subject_kind=subject_kind, extra_subjects=extra_subjects, administrator_token=administrator_tokens[base])
         subject_tokens.append(credential["token"])
         tokens.append(credential["token"])
         return tenant, credential
@@ -289,9 +289,12 @@ def verify(base_a, base_b, node_a, node_b, worker, provider_socket, launch_worke
             catalog({"id": entry["id"], "version": entry["version"]}, True, 0)
 
         def create_task(title):
-            thread = api_request(base_a, "/api/threads", {"title": title}, token=token)
-            task = api_request(base_a, f"/api/threads/{thread['id']}/tasks", {"title": title, "description": "Use the admitted remote Agent"}, token=token)
-            return thread, task
+            thread = api_request(
+                base_a, "/api/threads",
+                {"title": title, "request": "Use the admitted remote Agent", "target_kind": "node", "target": {"id": source_node, "version": "1"}},
+                token=token,
+            )
+            return thread, thread["task"]
 
         threading.Thread(target=approve_fixture_calls, daemon=True).start()
 

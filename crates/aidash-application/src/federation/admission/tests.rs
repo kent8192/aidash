@@ -133,7 +133,7 @@ fn rebound_or_incomplete_receiver_definitions_are_rejected(
 			&expected(),
 			&Search::default()
 		),
-		Err(Error::External(_) | Error::Json(_))
+		Err(Error::Upstream(_) | Error::Json(_))
 	));
 }
 #[rstest]
@@ -153,7 +153,7 @@ fn receiver_agent_must_match_the_requested_capability(
 			&expected(),
 			&requirements
 		),
-		Err(Error::External(_))
+		Err(Error::Upstream(_))
 	));
 }
 

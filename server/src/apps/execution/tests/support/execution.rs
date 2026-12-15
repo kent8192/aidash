@@ -117,16 +117,10 @@ pub fn execution(
 			.unwrap();
 		let thread = assert_json(
 			subject
-				.post("/api/threads", &json!({"title":"Approved task"}), "json")
-				.await
-				.unwrap(),
-			200,
-		);
-		let task = assert_json(
-			subject
 				.post(
-					&format!("/api/threads/{}/tasks", thread["id"].as_str().unwrap()),
-					&json!({"title":"Research","description":"Use approved tools"}),
+					"/api/threads",
+					&json!({"title":"Approved task","request":"Use approved tools","target_kind":"node",
+						"target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"}}),
 					"json",
 				)
 				.await
@@ -139,7 +133,7 @@ pub fn execution(
 			subject,
 			subject_token,
 			policy,
-			task: Uuid::parse_str(task["id"].as_str().unwrap()).unwrap(),
+			task: serde_json::from_value(thread["task"]["id"].clone()).unwrap(),
 		}
 	}
 }

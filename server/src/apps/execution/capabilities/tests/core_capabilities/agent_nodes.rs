@@ -165,16 +165,16 @@ async fn an_agent_deletes_its_own_flows_node_but_not_another_flows(
 		.fetch_one(c.f.store.pool.fixture_driver())
 		.await
 		.unwrap();
-	let (status, second) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/threads/{thread}/tasks"),
-		json!({"title": "Another request", "description": "Unrelated"}),
+	let second = common::seed_thread_root(
+		&c.f.store,
+		"acme",
+		thread,
+		"alice",
+		"Another request",
+		"Unrelated",
 	)
-	.await;
-	assert_eq!(status, 200, "{second}");
-	let second: Uuid = serde_json::from_value(second["id"].clone()).unwrap();
+	.await
+	.id;
 	sqlx::query("UPDATE nodes SET created_by_task_id = $1 WHERE name = $2")
 		.bind(second)
 		.bind(&others)

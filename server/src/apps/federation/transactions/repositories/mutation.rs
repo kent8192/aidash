@@ -95,6 +95,7 @@ impl MutationScope for Scope<'_> {
 	async fn complete_run(&mut self, id: Uuid) -> Result<()> {
 		// The creator's completion leaves its Subnodes in place (#1012).
 		Run::complete(self.0, id).await?;
+		crate::apps::execution::models::Invocation::close_unrecorded(self.0, id, false).await?;
 		// Completion is validated as Home-local, so the Home node records markers.
 		let run = inference::target(&mut *self.0, id).await?;
 		let closed = inference::close_pending(

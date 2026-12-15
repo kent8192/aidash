@@ -59,7 +59,11 @@ export function TenantEmbeddingSettings({ tenant }: { tenant: string }) {
       }),
     onSuccess: (data) => client.setQueryData(key, data),
   });
-  const data = query.data;
+  // A partial answer must not take down every Tenant settings panel.
+  const data =
+    query.data && Array.isArray(query.data.embeddings) && query.data.settings
+      ? query.data
+      : undefined;
   const selected = data?.embeddings.find(
     (ref) => versionKey(ref) === selection,
   );

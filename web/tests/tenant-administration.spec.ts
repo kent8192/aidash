@@ -4,6 +4,7 @@ import { setup } from "./collaboration-fixture";
 import {
   builtInApprovalDecider,
   defaultNode,
+  defaultExecutionSettings,
   emptyOrgChart,
 } from "./registry-fixture";
 
@@ -94,6 +95,8 @@ test("a Tenant Administrator is not offered controls the server marks as its own
       });
     if (path === "/api/tenants/alpha/approval-decider")
       return route.fulfill({ json: builtInApprovalDecider });
+    if (path === "/api/tenants/alpha/execution-settings")
+      return route.fulfill({ json: defaultExecutionSettings });
     if (path === "/api/tenants/alpha/administration")
       return route.fulfill({
         json: {
@@ -233,6 +236,8 @@ test("an approval submits only the proposed groups that are still assignable", a
       });
     if (path === "/api/tenants/alpha/approval-decider")
       return route.fulfill({ json: builtInApprovalDecider });
+    if (path === "/api/tenants/alpha/execution-settings")
+      return route.fulfill({ json: defaultExecutionSettings });
     if (path === "/api/tenants/alpha/administration")
       return route.fulfill({
         json: {
@@ -488,6 +493,8 @@ test("deleting the Tenant needs its name typed, and leaving asks to confirm", as
       });
     if (path === "/api/tenants/alpha/approval-decider")
       return route.fulfill({ json: builtInApprovalDecider });
+    if (path === "/api/tenants/alpha/execution-settings")
+      return route.fulfill({ json: defaultExecutionSettings });
     if (path === "/api/tenants/alpha/administration")
       return route.fulfill({
         json: {
@@ -718,6 +725,8 @@ test("a member issues its own API token, and a policy reader simulates without r
       return route.fulfill({ json: dataProtection });
     if (path === "/api/tenants/alpha/data-protection/impact")
       return route.fulfill({ json: dataProtectionImpact });
+    if (path === "/api/tenants/alpha/execution-settings")
+      return route.fulfill({ json: defaultExecutionSettings });
     if (path === "/api/tenants/alpha/administration")
       return route.fulfill({
         json: {
@@ -842,6 +851,8 @@ test("a policy reader allowed to issue credentials but not to list them can stil
       return route.fulfill({ json: dataProtection });
     if (path === "/api/tenants/alpha/data-protection/impact")
       return route.fulfill({ json: dataProtectionImpact });
+    if (path === "/api/tenants/alpha/execution-settings")
+      return route.fulfill({ json: defaultExecutionSettings });
     if (path === "/api/tenants/alpha/administration")
       return route.fulfill({
         json: {
@@ -935,6 +946,8 @@ test("Tenant Secrets clear values after writing and edit hosts without returning
       });
     if (path === "/api/mesh")
       return route.fulfill({ json: { nodes: [], errors: [] } });
+    if (path === "/api/tenants/alpha/execution-settings")
+      return route.fulfill({ json: defaultExecutionSettings });
     if (path === "/api/tenants/alpha/administration")
       return route.fulfill({
         json: {
@@ -1202,7 +1215,9 @@ test("self-issued credentials poll bounded pages and keep older active credentia
   await expect(
     page.getByRole("button", { name: "Revoke", exact: true }),
   ).toHaveCount(0);
-  await page.getByRole("button", { name: "Next", exact: true }).click();
+  const next = page.getByRole("button", { name: "Next", exact: true });
+  await expect(next).toBeEnabled();
+  await next.press("Enter");
   await expect.poll(() => offsets).toContain(200);
 });
 
@@ -1380,17 +1395,20 @@ for (const role of ["administrator", "member", "node administrator"] as const) {
       name: "Ask an agent to configure this Tenant",
     });
     if (role === "administrator") {
+      let payload: unknown;
+      await page.route("**/api/tenants/*/configurator/threads", (r) => {
+        payload = r.request().postDataJSON();
+        return r.fulfill({ json: { id: "thread-one" } });
+      });
       await configure.click();
-      await expect(
-        page
-          .getByRole("dialog")
-          .locator("select")
-          .filter({
-            has: page.locator(
-              'option[value="aidash.tenant-configurator@0.1.0"]',
-            ),
-          }),
-      ).toHaveValue("aidash.tenant-configurator@0.1.0");
+      const dialog = page.getByRole("dialog");
+      await dialog
+        .getByRole("textbox", { name: "Request", exact: true })
+        .fill("Set the retention policy");
+      await dialog.getByRole("button", { name: "Send request" }).click();
+      await expect
+        .poll(() => payload)
+        .toMatchObject({ request: "Set the retention policy" });
     } else {
       await expect(
         page.getByRole("button", { name: "New request", exact: true }),
@@ -1401,7 +1419,7 @@ for (const role of ["administrator", "member", "node administrator"] as const) {
         .click();
       await expect(
         page.getByRole("dialog").locator('option[value="researcher@1.0.0"]'),
-      ).toHaveCount(1);
+      ).toHaveCount(0);
       await expect(
         page
           .getByRole("dialog")

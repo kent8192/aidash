@@ -1,4 +1,5 @@
 //! Lease supervision and terminal-outbox polling share the listener-free worker driver.
+use aidash_application::repeats::{Repeats, Report};
 use aidash_application::{
 	Error, Result,
 	authorization::refusal_note,
@@ -82,6 +83,10 @@ async fn keepalive<T>(
 }
 
 /// Visibility must resume before recovery can read and update the committed run.
+/// Failures of worker steps in this process, for [`Repeats`] (#1428).
+static STEP_FAILURES: std::sync::LazyLock<std::sync::Mutex<Repeats>> =
+	std::sync::LazyLock::new(|| std::sync::Mutex::new(Repeats::new()));
+
 pub async fn advance(
 	mut scope: Box<dyn WorkerStep>,
 	leases: &dyn WorkerLeases,
@@ -91,7 +96,11 @@ pub async fn advance(
 	// Every line logged during the step names the Run and its Tenant, so an
 	// administrator can name both in a Safety Stop (ADR 0101).
 	let tenant = scope.tenant().await.unwrap_or_default();
-	let span = tracing::info_span!("worker_step", run_id = %scope.metadata().id, %tenant);
+	let (run_id, task_id) = {
+		let metadata = scope.metadata();
+		(metadata.id, metadata.task_id)
+	};
+	let span = tracing::info_span!("worker_step", %run_id, %task_id, %tenant);
 	// One refusal note covers the step and its recovery, so a check that refuses outside a tool
 	// call can be named when the Run pauses.
 	refusal_note::within(advance_step(&STEP_GATE, scope, leases, token, seconds).instrument(span))
@@ -143,7 +152,23 @@ async fn advance_step(
 	metrics::counter!("aidash_worker_steps_total", "outcome" => if result.is_ok() { "success" } else { "error" }).increment(1);
 	if let Err(error) = result {
 		let metadata = scope.metadata();
-		tracing::warn!(run = %metadata.id, phase = metadata.phase().as_str(), error = ?error, "worker step requires recovery");
+		// A Run that keeps failing the same way logs it once, then a count (#1428).
+		let subject = format!("{} {}", metadata.id, error.repeat_key());
+		match STEP_FAILURES
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+			.failed("worker_step", &subject, std::time::Instant::now())
+		{
+			Report::First => {
+				tracing::warn!(run = %metadata.id, phase = metadata.phase().as_str(), error = ?error, "worker step requires recovery")
+			}
+			Report::Summary { repeats, since } => {
+				tracing::warn!(run = %metadata.id, phase = metadata.phase().as_str(), repeats, seconds = since.as_secs(), %error, "worker step still requires recovery")
+			}
+			Report::Quiet => {
+				tracing::debug!(run = %metadata.id, %error, "worker step requires recovery")
+			}
+		}
 		let failure = if lease_lost {
 			aidash_application::recovery::ExecutionFailure::DatabaseUnavailable
 		} else {

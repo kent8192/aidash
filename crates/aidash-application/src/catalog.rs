@@ -104,8 +104,10 @@ impl CatalogCache {
 					Some(fetched) if now - fetched.at < STALE_FOR => Ok(snapshot(fetched, true)),
 					_ => match failure {
 						Some(Err(error)) => Err(error),
-						_ => Err(crate::Error::External(
-							"the OpenRouter model catalog is unavailable".into(),
+						_ => Err(crate::Error::upstream(
+							crate::upstream::Service::ModelProvider,
+							"list models",
+							"the OpenRouter model catalog is unavailable",
 						)),
 					},
 				}

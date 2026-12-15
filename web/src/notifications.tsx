@@ -32,19 +32,15 @@ import {
   SheetTitle,
 } from "./components/ui/sheet";
 import type { TenantState } from "./types";
-import { apiFetch } from "./transport";
 import {
   useTenantAdministration,
   type TenantAdministration,
 } from "./tenant-administration";
 import type { ApprovalCard } from "./generated/models";
+import { ConnectionRequestActions } from "./connections/connection-actions";
+import { apiFetch } from "./transport";
 import { approvalNotice } from "./approval-notice";
-import { connect } from "./connections/connect";
-import { connectionError, outcomeMessage } from "./connections/install";
-import {
-  connectionAction,
-  type ConnectionAction,
-} from "./notifications/connection";
+import { connectionAction } from "./notifications/connection";
 import type { Locale } from "./ui";
 import { Hint } from "./components/patterns";
 import {
@@ -64,7 +60,6 @@ import {
 
 const copy = {
   "ja-JP": {
-    connect: "接続する",
     notifications: "通知",
     description: "確認待ちの依頼と最近50件の重要な更新",
     pending: "確認待ち",
@@ -81,7 +76,6 @@ const copy = {
     close: "通知を閉じる",
   },
   "en-US": {
-    connect: "Connect",
     notifications: "Notifications",
     description: "Pending requests and the 50 most recent important updates",
     pending: "Awaiting your input",
@@ -625,9 +619,17 @@ export function NotificationProvider({
                           </span>
                         </Button>
                         {action && (
-                          <ConnectNotification
+                          <ConnectionRequestActions
                             action={action}
                             locale={locale}
+                            canSaveTenantKey={
+                              administration.data?.actions.includes(
+                                "tenant.update",
+                              ) === true &&
+                              administration.data.actions.includes(
+                                "secret.manage",
+                              )
+                            }
                           />
                         )}
                       </div>
@@ -639,36 +641,5 @@ export function NotificationProvider({
         </SheetContent>
       </Sheet>
     </NotificationContext>
-  );
-}
-
-function ConnectNotification({
-  action,
-  locale,
-}: {
-  action: ConnectionAction;
-  locale: Locale;
-}) {
-  const [busy, setBusy] = useState(false);
-  return (
-    <Button
-      variant="outline"
-      size="sm"
-      disabled={busy}
-      onClick={() => {
-        setBusy(true);
-        void connect(action)
-          .then((outcome) => {
-            const message = outcomeMessage(outcome, locale === "ja-JP");
-            if (message) toast(message);
-          })
-          .catch((reason: unknown) =>
-            toast.error(connectionError(reason, locale === "ja-JP")),
-          )
-          .finally(() => setBusy(false));
-      }}
-    >
-      {copy[locale].connect}
-    </Button>
   );
 }

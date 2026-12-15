@@ -98,7 +98,7 @@ impl OutboundRepository for Repository {
 		state.calls.push("snapshot".into());
 		state.pause("snapshot_temporary")?;
 		if state.failure == "snapshot" {
-			Err(Error::External("snapshot failed".into()))
+			Err(Error::Internal("snapshot failed".into()))
 		} else {
 			Ok(state.record.clone())
 		}
@@ -127,7 +127,7 @@ impl OutboundRepository for Repository {
 		state.calls.push(format!("fail:{message}"));
 		state.failures.push(message.into());
 		if state.failure == "fail" {
-			return Err(Error::External("uncertain update failed".into()));
+			return Err(Error::Internal("uncertain update failed".into()));
 		}
 		if matches!(state.record.state.as_str(), "approved" | "attempted") {
 			state.record.state = "uncertain".into();
@@ -166,7 +166,11 @@ impl OutboundTransport for Repository {
 				Ok((201, b"hello".to_vec(), "https://example.com/final".into()))
 			}
 			Fetch::Limit => Err(Error::Invalid("OUTBOUND_RESPONSE_LIMIT".into())),
-			Fetch::Rejected => Err(Error::External("transport rejected".into())),
+			Fetch::Rejected => Err(Error::upstream(
+				crate::upstream::Service::Web,
+				"fetch outbound document",
+				"transport rejected",
+			)),
 			Fetch::Pending => std::future::pending().await,
 		}
 	}
@@ -211,7 +215,7 @@ impl OutboundScope for Scope {
 			let mut state = self.state.lock().unwrap();
 			state.calls.push(format!("update:{}", record.state));
 			if state.failure == "update" && record.state == "completed" {
-				return Err(Error::External("update failed".into()));
+				return Err(Error::Internal("update failed".into()));
 			}
 		}
 		record.revision += 1;
@@ -224,7 +228,7 @@ impl OutboundScope for Scope {
 		assert_eq!(bytes, b"hello");
 		state.calls.push("put".into());
 		if state.failure == "put" {
-			Err(Error::External("put failed".into()))
+			Err(Error::Internal("put failed".into()))
 		} else {
 			Ok((Uuid::from_u128(6), "digest".into()))
 		}
@@ -237,7 +241,7 @@ impl OutboundScope for Scope {
 		let mut state = self.state.lock().unwrap();
 		state.calls.push("event".into());
 		if state.failure == "event" {
-			Err(Error::External("event failed".into()))
+			Err(Error::Internal("event failed".into()))
 		} else {
 			Ok(())
 		}
@@ -256,7 +260,7 @@ impl OutboundScope for Scope {
 		if (state.failure == "admission_commit" && phase == "attempted")
 			|| (state.failure == "finish" && phase == "completed")
 		{
-			return Err(Error::External(format!("{phase} commit failed")));
+			return Err(Error::Internal(format!("{phase} commit failed")));
 		}
 		if let Some(record) = &self.pending {
 			state.record = record.clone();
@@ -436,7 +440,7 @@ async fn the_sixty_second_timeout_keeps_the_original_outer_recovery_classificati
 	repository.0.lock().unwrap().fetch = Fetch::Pending;
 	let before = tokio::time::Instant::now();
 	let error = execute(&repository).await.unwrap_err();
-	assert!(matches!(error,Error::External(message) if message=="outbound timeout"));
+	assert!(matches!(error,Error::Upstream(failure) if failure.to_string()=="outbound timeout"));
 	assert_eq!(before.elapsed(), StdDuration::from_secs(60));
 	let state = repository.0.lock().unwrap();
 	assert_eq!(state.record.state, "attempted");
@@ -486,7 +490,7 @@ async fn a_failed_uncertain_update_is_returned_without_reporting_success(reposit
 		state.failure = "fail";
 	}
 	assert!(
-		matches!(execute(&repository).await,Err(Error::External(message)) if message=="uncertain update failed")
+		matches!(execute(&repository).await,Err(Error::Internal(message)) if message=="uncertain update failed")
 	);
 	let state = repository.0.lock().unwrap();
 	assert!(!state.fetched);

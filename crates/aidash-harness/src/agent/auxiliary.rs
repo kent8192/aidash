@@ -100,7 +100,11 @@ impl Executor<'_> {
 				interrupted.and(Err(Error::TransactionPending))
 			}
 			error = recheck => Err(error),
-			result = provider.infer(request, &aidash_application::ports::NoProgress) => result,
+			// An auxiliary call has no turn in which the model could correct broken
+			// arguments (#1193).
+			result = provider.infer(request, &aidash_application::ports::NoProgress) => {
+				result.and_then(aidash_application::model_calls::require_parsed_arguments)
+			}
 		};
 		if let Some(guard) = guard {
 			let suspended = guard.suspend().await;

@@ -513,3 +513,97 @@ async fn a_drive_file_preview_reads_the_selected_publication(
 	}
 	c.close().await;
 }
+
+#[rstest::fixture]
+fn drive_usage_runner() -> Shared<BoxFuture<'static, Arc<reinhardt_test::msw::MockServiceWorker>>> {
+	use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
+
+	async {
+		let runner = MockServiceWorker::new();
+		runner.handle(
+			rest::post("/v3/tasks/:task/files/patch")
+				.respond(MockResponse::json(json!({"changed":["scratch.md"]}))),
+		);
+		runner.handle(
+			rest::post("/v3/tasks/:task/files/usage")
+				.once()
+				.delay(std::time::Duration::from_secs(15))
+				.respond(MockResponse::json(json!({"bytes": 1024}))),
+		);
+		runner.handle(
+			rest::post("/v3/tasks/:task/files/usage")
+				.respond(MockResponse::json(json!({"bytes": 1024}))),
+		);
+		runner.start().await;
+		Arc::new(runner)
+	}
+	.boxed()
+	.shared()
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn drive_browse_preserves_the_catalog_and_upload_access_when_usage_is_slow(
+	#[from(drive_usage_runner)] runner: Shared<
+		BoxFuture<'static, Arc<reinhardt_test::msw::MockServiceWorker>>,
+	>,
+	#[from(capability_fixture)]
+	#[with("aidash://drive-usage", super::deferred_exposure_tests::msw_endpoint(runner.clone()), FixtureRunner::Stub(super::deferred_exposure_tests::msw_endpoint(runner.clone())))]
+	core: CoreFuture,
+) {
+	if std::env::var_os("AIDASH_SCRATCH_PATCH_TEST_CHILD").is_none() {
+		super::scratch_patch::with_runner_profile().await;
+		return;
+	}
+	let c = core.await;
+	let run = admit(&c).await;
+	// A Scratch write places the Task Pod that will answer usage requests.
+	let (status, patched) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!("/api/executions/{}/patch", run.id),
+		json!({
+			"idempotency_key":Uuid::new_v4(),
+			"patch":"*** Begin Patch\n*** Add File: scratch.md\n+Scratch contents\n*** End Patch",
+		}),
+	)
+	.await;
+	assert_eq!(status, 200, "{patched}");
+	assert_eq!(patched["changed"], json!(["scratch.md"]));
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let drive = format!("/api/nodes/{node}/drive");
+	let upload =
+		common::tus_upload(&c.app, &c.token, "report.md", "text/markdown", b"Report").await;
+	let (status, published) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!("{drive}/uploads"),
+		json!({"upload_id":upload,"path":"report.md","base_version":"new","index":false}),
+	)
+	.await;
+	assert_eq!(status, 200, "{published}");
+
+	let (status, partial) = tokio::time::timeout(
+		std::time::Duration::from_secs(10),
+		request(&c.app, &c.token, "GET", &drive, Value::Null),
+	)
+	.await
+	.expect("browse must finish before the delayed Runner");
+	assert_eq!(status, 200, "{partial}");
+	assert_eq!(partial["files"][0]["path"], "report.md");
+	assert_eq!(partial["can_write"], true);
+	assert!(
+		partial["versions"]
+			.as_array()
+			.is_some_and(|versions| !versions.is_empty())
+	);
+	assert!(partial["scratch_bytes"].is_null(), "{partial}");
+
+	let (status, measured) = request(&c.app, &c.token, "GET", &drive, Value::Null).await;
+	assert_eq!(status, 200, "{measured}");
+	assert_eq!(measured["scratch_bytes"], 1024);
+	c.close().await;
+	runner.await.stop().await;
+}

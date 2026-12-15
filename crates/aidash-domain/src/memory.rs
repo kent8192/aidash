@@ -36,13 +36,58 @@ pub fn citable_tool_result(result: &serde_json::Value) -> bool {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SharingScope {
-	#[default]
 	Thread,
+	#[default]
 	TenantAgent,
 }
 impl SharingScope {
 	pub fn permits(self, same_tenant: bool, same_thread: bool, same_agent: bool) -> bool {
 		same_tenant && (same_thread || self == Self::TenantAgent && same_agent)
+	}
+}
+
+/// Audience of a Built-in Memory fact after proving live access to its Thread.
+#[derive(Debug, Clone, Copy)]
+pub struct RecallAudience {
+	pub scope: SharingScope,
+	pub same_thread: bool,
+	/// The Tenant explicitly selected Agent sharing and the Run is at the
+	/// same Home as the source, the boundary in force before decision 38.
+	pub legacy_agent_sharing: bool,
+	pub duty: Option<Uuid>,
+}
+impl RecallAudience {
+	pub fn admits_legacy(self) -> bool {
+		self.same_thread || (self.scope == SharingScope::TenantAgent && self.legacy_agent_sharing)
+	}
+	pub fn permits(
+		self,
+		request_scoped: bool,
+		same_agent: bool,
+		source_duty: Option<Uuid>,
+	) -> bool {
+		// A fact in the requester's own Thread is one the requester may read,
+		// whatever the Tenant's sharing scope says.
+		if self.same_thread {
+			return true;
+		}
+		// A Duty's facts belong to the Duty across all of its Threads.
+		if let Some(duty) = source_duty {
+			return self.duty == Some(duty);
+		}
+		if self.scope == SharingScope::Thread {
+			return false;
+		}
+		if !request_scoped {
+			return self.legacy_agent_sharing && same_agent;
+		}
+		self.scope.permits(true, false, same_agent)
+	}
+	/// A fact in a Node's shared bank (ADR 0196) reaches every Agent on the
+	/// Node whatever the scope, but one from a Duty's Run stays with that Duty
+	/// across all of its Threads (ADR 0173), as in [`Self::permits`].
+	pub fn permits_node_shared(self, source_duty: Option<Uuid>) -> bool {
+		self.same_thread || source_duty.is_none_or(|duty| self.duty == Some(duty))
 	}
 }
 
@@ -271,6 +316,38 @@ pub enum Evidence {
 }
 
 impl Evidence {
+	/// The Run a source came from. A fact citing a Duty's Run stays with that
+	/// Duty (ADR 0173), even in a Node's shared bank.
+	pub fn run_id(&self) -> Option<Uuid> {
+		match self {
+			Self::JournalRange { run_id, .. }
+			| Self::HumanResponse { run_id, .. }
+			| Self::ExternalCall { run_id, .. } => Some(*run_id),
+			Self::Run { id, .. } => Some(*id),
+			Self::Publication { .. }
+			| Self::Unit { .. }
+			| Self::Message { .. }
+			| Self::Deliverable { .. }
+			| Self::DriveFile { .. } => None,
+		}
+	}
+	/// A source outside every Thread. Other sources are in the Thread whose
+	/// bank holds the fact, which the requester must be able to read (ADR
+	/// 0173). A Drive file's own access decides instead (ADR 0196). A Unit
+	/// stands for its own sources.
+	pub fn threadless(&self) -> bool {
+		match self {
+			Self::DriveFile { .. } => true,
+			Self::Publication { .. }
+			| Self::Unit { .. }
+			| Self::Message { .. }
+			| Self::Deliverable { .. }
+			| Self::HumanResponse { .. }
+			| Self::ExternalCall { .. }
+			| Self::Run { .. }
+			| Self::JournalRange { .. } => false,
+		}
+	}
 	pub fn is_versioned_learning_source(&self) -> bool {
 		matches!(
 			self,

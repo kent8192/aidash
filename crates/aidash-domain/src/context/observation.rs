@@ -123,7 +123,7 @@ pub fn chunk_record(
 /// records, other tool results and the durable invocation journal stay intact.
 pub fn normalize_history(history: &mut [super::HistoryEntry]) {
 	for entry in history {
-		if let super::ContextEvent::Tool { call, result } = &mut entry.event
+		if let super::ContextEvent::Tool { call, result, .. } = &mut entry.event
 			&& crate::tool::thread_tools::is(&call.name, "thread_observe")
 			&& result["view"] != "workspace_observation_v1"
 			&& let Ok(snapshot) = serde_json::from_value::<ThreadSnapshot>(result.clone())

@@ -60,20 +60,27 @@ impl SemanticDisclosureScope for Disclosure<'_, '_> {
 				let query_bind_1 = &id;
 				let query_bind_2 = thread;
 				aidash_server::database::query_as(
-					&reinhardt::query::Query::select()
-						.expr(reinhardt::query::SimpleExpr::from(
-							reinhardt::query::Expr::col(reinhardt::query::ColumnRef::Asterisk),
-						))
-						.from(reinhardt::query::Alias::new("messages"))
-						.and_where(SimpleExpr::CustomWithExpr(
-							"(id = ? AND thread_id = ?)".to_owned(),
-							vec![
-								Expr::value(query_bind_1.to_owned()).into(),
-								Expr::value(query_bind_2.to_owned()).into(),
-							],
-						))
-						.lock(reinhardt::query::LockType::Share)
-						.to_string(reinhardt::query::PostgresQueryBuilder),
+					&crate::database::gateway_locks::select(
+						self.lease.tx(),
+						reinhardt::query::Query::select()
+							.expr(reinhardt::query::SimpleExpr::from(
+								reinhardt::query::Expr::col(reinhardt::query::ColumnRef::Asterisk),
+							))
+							.from(reinhardt::query::Alias::new("messages"))
+							.and_where(SimpleExpr::CustomWithExpr(
+								"(id = ? AND thread_id = ?)".to_owned(),
+								vec![
+									Expr::value(query_bind_1.to_owned()).into(),
+									Expr::value(query_bind_2.to_owned()).into(),
+								],
+							))
+							.to_owned(),
+						reinhardt::query::LockType::Share,
+						"public.aidash_lock_message(?, ?)",
+						vec![Expr::value(id).into(), Expr::value(thread).into()],
+					)
+					.await?
+					.to_string(reinhardt::query::PostgresQueryBuilder),
 				)
 				.fetch_optional(&mut **self.lease.tx())
 				.await?

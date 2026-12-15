@@ -279,10 +279,13 @@ impl multipart::Assembly for PartCopy<'_> {
 		let mut buffer = vec![0; COPY_BYTES];
 		let mut copied = 0_u64;
 		loop {
-			let read = reader
-				.read(&mut buffer)
-				.await
-				.map_err(|error| aidash_application::Error::External(error.to_string()))?;
+			let read = reader.read(&mut buffer).await.map_err(|error| {
+				aidash_application::Error::upstream(
+					aidash_application::upstream::Service::BlobStore,
+					"read part",
+					error.to_string(),
+				)
+			})?;
 			if read == 0 {
 				return Ok(copied);
 			}
@@ -407,7 +410,7 @@ impl Refusal {
 			Self::Invalid(message) => Error::Invalid(message.clone()),
 			Self::Unprocessable(message) => Error::Unprocessable(message.clone()),
 			Self::NotFound(message) => Error::NotFound(message.clone()),
-			Self::Other(message) => Error::External(message.clone()),
+			Self::Other(message) => Error::Internal(message.clone()),
 		}
 	}
 }
@@ -728,4 +731,92 @@ pub(crate) async fn adopt(
 		.await?;
 	claim(access, id, claim_value).await?;
 	Ok((object, digest))
+}
+
+/// Transfer the verified upload's hold on the shared Tenant blob before
+/// publishing an attachment in another Cell. The home collector cannot see a
+/// foreign core_object. Its reference must survive TUS termination or expiry.
+pub(crate) async fn claim_attachment(
+	home: &mut Access,
+	file: &UploadedFile,
+	thread: Uuid,
+) -> Result<()> {
+	let tenant = home.identity.tenant.clone();
+	db::retain_shared(home.tx.as_mut(), &tenant, &file.digest).await?;
+	claim(
+		home,
+		file.id,
+		&serde_json::json!({"thread_id": thread, "cell_blob": file.digest}),
+	)
+	.await
+}
+
+/// Receive a verified upload on the Thread's transaction. The Federation
+/// shares one content-addressed store across Cells. A fresh upload would
+/// discard the existing physical bytes when the local catalog is empty.
+pub(crate) async fn receive_attachment(
+	store: &Store,
+	access: &mut Access,
+	file: &UploadedFile,
+) -> Result<Uuid> {
+	let tenant = access.identity.tenant.clone();
+	let size = i64::try_from(file.size).map_err(|_| Error::Invalid("OBJECT_LIMIT".into()))?;
+	let prior = crate::apps::execution::repositories::capability_objects::lock_blob(
+		access.tx.native_mut(),
+		&tenant,
+		&file.digest,
+	)
+	.await?;
+	if prior.is_some_and(|stored| stored != size) {
+		return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
+	}
+	if prior.is_none() {
+		store
+			.capabilities
+			.adjust_quota_tx(
+				access.tx.native_mut(),
+				&tenant,
+				size,
+				"used_bytes",
+				false,
+				0,
+			)
+			.await?;
+		db::insert(
+			access.tx.as_mut(),
+			"core_blobs",
+			["tenant", "digest", "size"],
+			[
+				tenant.clone().into(),
+				file.digest.clone().into(),
+				size.into(),
+			],
+		)
+		.await?;
+	}
+	db::retain_shared(access.tx.as_mut(), &tenant, &file.digest).await?;
+	let object = store
+		.capabilities
+		.adopt_blob(
+			access.tx.as_mut(),
+			&tenant,
+			"thread_attachment",
+			&file.digest,
+			file.size,
+		)
+		.await?;
+	let digest = file
+		.digest
+		.parse()
+		.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
+	if !store
+		.capabilities
+		.blob_store()
+		.await?
+		.exists(&tenant, digest)
+		.await?
+	{
+		return Err(unavailable());
+	}
+	Ok(object)
 }

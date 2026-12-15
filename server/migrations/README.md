@@ -1,5 +1,73 @@
 # Aidash native migration history
 
+For #1606, `registry/0126_queue_wave_read` extends the PostgreSQL descriptor
+validator after `registry/0125_playbook_definition_lock`. The registered
+`queue_wave_read` operation uses the Conductor provider and the existing
+task plan read contract. The two recipient operations are intrinsic.
+Reinhardt has no typed operation for PostgreSQL function bodies. The reverse
+migration checks every Tenant and refuses to remove the validator while
+any registered tool uses the operation.
+
+For #1289, `execution/0296_tenant_references` and
+`workspaces/0141_tenant_references` add direct foreign keys to `tenants(name)`
+for Task capacity waits, Task Layer sources, Duty plan waits, Task Plan node
+stops, and Task Plan revisions. PostgreSQL validates existing rows. Reversal
+removes only these five constraints. The External Agent exchanges key comes from
+develop's `execution/0247_external_agent_exchange_tenant`.
+
+For #1428, `workspaces/0095_drop_unreadable_topologies` sets `threads.topology`
+to NULL where a Work Queue lacks `completion_criteria`, which #1403 made
+required. Those documents no longer read, and the Work Queue evaluation failed
+on them every pass. Nothing is deployed, so they are dropped rather than given a
+guessed criterion. Reinhardt Query has no JSON path predicate, so the backfill
+is SQL, and it cannot be reversed.
+
+For #1403, `workspaces/0094_task_work_queue_item` adds the nullable
+`tasks.work_queue_item_task_id` with a partial index: the Work Queue item's Task
+points at itself and every Task a Run in its tree creates inherits it.
+`execution/0253_inference_attempt_throttle` adds `throttle_status`,
+`retry_after_ms` and `throttled_at` to `inference_attempts`, so a Work Queue can
+count accepted responses and Throttles per item Task tree. Both are
+database-only, like `tasks.duty_id`: no ORM model maps the columns and the
+writers use Reinhardt Query. They use only Reinhardt operations.
+
+For #1273, `workspaces/0077_nested_threads` links a nested Thread to its Card.
+A Reinhardt Query backfill attaches existing Conductor-created Subnodes to the
+Card of their creator Task. PostgreSQL triggers copy the owner and visibility
+at creation and propagate later visibility, archive and deletion changes.
+The `execution/0210_conducted_members` check permits a missing leader only for
+a Conductor-created team. Membership identifies an exact Agent version.
+
+For #1272, `identity/0131_thread_card_defaults` stores the Node counter and
+readership default, and the Tenant's archive retention. In
+`workspaces/0074_conducted_threads`, Reinhardt Query ranks historical Threads
+by creation time and UUID within each Node. A temporary table with a primary
+key holds these ranks during the backfill. PostgreSQL's temporary
+`CREATE TABLE AS ... ON COMMIT DROP` and row triggers require SQL assets.
+The insert trigger allocates a Card number under the Node row lock. Task
+triggers serialize conducted writes and close the Thread when its Root Task
+ends. `workspaces/0075_thread_card_number_index` enforces uniqueness.
+
+`identity/0132_conductor_model` stores the Tenant's default Task Model and
+permits a requester-only subject chain on a conducted Root Task and its work
+origins. `workspaces/0076_thread_topology` stores the team's document and
+revision. `execution/0209_reopen_judge` admits the continuation judgment as a
+Model Call. `registry/0105_conductor_tools` extends the PostgreSQL descriptor
+validator with the four Conductor operations. Defining a validation function
+requires SQL DDL. Reversal is refused while their descriptors are in use.
+
+For #1274, `registry/0106_saved_topologies` admits approved Topology versions
+and the Conductor's search operation. PostgreSQL requires SQL DDL to replace
+the descriptor function and the active-kind check with its historical rows
+exempt from validation. `registry/0107_saved_topology_state` records the ORM
+enum. `workspaces/0078_saved_topology` pins the choice on a conducted Thread.
+`workspaces/0079_duty_topology` adds the Duty's version reference and
+`workspaces/0080_duty_team_choice` allows a Duty with a saved Topology to omit
+the legacy Agent columns. Existing Duty rows keep their pinned Agent version,
+which the host uses to build their one-Agent team on each invocation.
+`workspaces/0084_duty_scratch_space` adds the named Scratch Space a Duty's
+Tasks work in (#1274, #724). Null, as on every existing row, keeps them in the
+Node's default space. No foreign key: a deleted named space keeps its row.
 `execution/0246_model_relations`, `identity/0131_model_relations`,
 `knowledge/0073_model_relations`, `marketplace/0012_model_relations`,
 `workspaces/0075_model_relations` and Enterprise `billing/0007_model_relations`
@@ -10,6 +78,38 @@ The [ORM guide](../instructions/ORM_GUIDANCE.md) covers the columns that
 must stay scalar.
 
 `execution/0244_external_agent_sign_in` (after `0243_external_agent_history_state`) adds `EXTERNAL_AGENT_SIGN_IN` to `human_requests_kind_check` for External Agent OAuth loopback-relay sign-in (ADR 0187). `execution/0245_external_agent_sign_in_state` records the matching `HumanRequestKind` model state.
+
+For #1497 and #1499, `marketplace/0012_playbook_recalls` adds the
+Deployment-owned, append-only Playbook Recall ledger; `workspaces/0098_duty_playbook_halt`
+admits the `playbook_unusable` Duty halt; and `registry/0121_playbook_tools`
+admits the Conductor's `playbook_search` and `playbook_read` operations while
+keeping the pinned 0.1.4 `topology_search`.
+
+For #1498, `registry/0123_playbook_draft_tool` follows both
+`registry/0121_playbook_tools` and `registry/0122_model_image_cap`. It admits
+`playbook_draft` in the PostgreSQL descriptor validator. Replacing the function
+requires SQL DDL. Reversal is refused while the operation is registered.
+
+For #1663, `registry/0125_playbook_definition_lock` updates the lock function
+from `execution/0285_gateway_row_locks` to recognize the Registry kind created
+by `registry/0119_playbooks`. PostgreSQL preserves the function's owner and
+grants across `CREATE OR REPLACE FUNCTION`. Reversal restores the old predicate.
+
+For #1497, `registry/0119_playbooks` renames the Registry kind `topology` to
+`playbook` and rewrites every saved Topology definition as a one-Task Playbook
+(Task `main`, each Participant a filled seat, no Work Queue source and no
+person-owned ceiling); `registry/0120_playbooks_state` records the ORM enum.
+`workspaces/0097_playbooks` renames `threads.saved_topology` to
+`threads.playbooks` and rewrites a one-reference row as
+`{"use":"as_written","items":[the reference]}`, keeping the Tenant
+Configurator's fixed value, and renames `duties.saved_topology` to
+`duties.playbook`. Both migrations open Deployment Scope to reach every Tenant.
+The `migrationseeds` command renders the forward and reverse updates with
+Reinhardt Query. Registry conversion uses a transaction-local PostgreSQL
+function for ordered JSONB array aggregation with `WITH ORDINALITY`, which
+the builder cannot express. The migration drops the function after the update.
+Rollback refuses while a Playbook has several Tasks, an Open Seat or a seat a Topology cannot express,
+and while a Thread records an adapted or several-reference choice.
 
 `execution/0242_external_agent_history` (after `0241_generation_actual_usage_state`) adds `external_agent_exchanges` for
 External Agent records captured via ACP. A composite foreign key keeps each
@@ -621,21 +721,14 @@ The forward and backward SQL assets from `registry/0008_provider_descriptors` to
 1. Stop new writes and request graceful shutdown of every old server and worker.
    Wait for drain, then back up their database and retain the old binaries.
 2. Provision a separate empty PostgreSQL 17 database with the `pg_jsonschema` 0.3.4
-   library available. As a superuser, create the `aidash_owner` and
-   `aidash_server` logins, make `aidash_owner` own the database, create the
-   `pg_jsonschema`, `vector` and `pgroonga` extensions, and grant `aidash_server`
-   default privileges on the owner's tables and sequences, as
-   `deploy/postgres/init-roles.sh` does. Neither login is a superuser or has
-   `BYPASSRLS`. Configure all new replicas to use that database, the
-   `aidash_server` login and the same pinned image; servers and workers refuse
-   to start as a superuser, a `BYPASSRLS` role or an owner of database objects.
-   For a non-Compose database, run `aidash setup-roles --superuser-url <url>`
-   once to create the roles, database ownership, default privileges and
-   extensions. Save
-   the printed URLs securely; existing roles retain their passwords unless
-   `--owner-password` or `--server-password` is supplied. The PostgreSQL image
-   or package must provide the extensions; `local-dev-db` and `migrate` check
-   for `pg_jsonschema` 0.3.4.
+   library available. Apply the local administration steps in
+   `deploy/postgres/init-roles.sh` and `deploy/postgres/workload-roles.sql` to set up
+   the owner, the server/worker DML group, the gateway roles and the extensions.
+   Configure the full-DN certificate map for this Cell. The migration Job receives
+   the owner's login. Each runtime receives its own certificate and login.
+   For external PostgreSQL, `aidash setup-roles --superuser-url <url>` provisions
+   the roles, ownership, default privileges and extensions. Configure TLS and
+   the certificate map on that database before starting workloads.
 3. Run the native migration command once as `aidash_owner`. Inspect `showmigrations` and verify
    replay, schema constraints, and configured Federation and identity settings before
    accepting writes.
@@ -1295,8 +1388,32 @@ Issue #1240 adds `execution/0237_completion_fold_leftovers` and its model state 
 
 `workspaces/0074_task_outcome` records Agent-declared Task outcomes.
 `workspaces/0076_task_directive_requirements` lets Task requirements carry the `corrects_deliverable` and `extract_external_agent_findings` directive objects (#1321); the database-only check replacement uses typed constraint operations.
+`workspaces/0143_merge_topology_and_task_directive_requirements` joins the Topology history with `workspaces/0076_task_directive_requirements` and restores one combined `tasks_content` check admitting both `corrects_deliverable` and `extract_external_agent_findings` (#1289).
 `execution/0239_completion_attachment_limits` adds Deployment and Tenant attachment limits.
 `registry/0105_task_outcome_tool` adds the outcome operation to the descriptor validator.
 The PostgreSQL function update requires raw DDL.
 
 Issue #1210 adds `execution/0240_generation_actual_usage` and `0241_generation_actual_usage_state`, `knowledge/0069_actual_model_usage`, and `registry/0106_reply_room` and `0107_reply_room_state`. These migrations remove token reservation columns, require each registered model’s provider output maximum, and update the stored native memory policy validator. 0240/0241 and 0106/0107 split each physical change from its ORM state as 0185/0186 do for Browser Handover: the new `generation_budgets_used_tokens_check` and `registry_model_output_spec` checks stay database-only. `registry/0106_reply_room` rewrites each existing model’s `config.max_output_tokens` into `config.provider_max_output_tokens` before it adds `registry_model_output_spec`; Registry rows store no digest over `metadata`, so the rewrite needs no digest update.
+
+`execution/0246_merge_topology_and_actual_usage` joins the conducted-execution
+and actual-usage histories. The develop attachment-limit migration is shared.
+The Topology migrations extend the registry and workspaces histories after
+the shared Task outcome migrations.
+
+`registry/0109_preinstalled_integrations` admits the Preinstalled tier for HTTP and MCP descriptors (#1359). PostgreSQL validation function bodies have no typed Reinhardt operation. The SQL delegates to the previous descriptor validator with the tier normalized for validation, preserving transport and lifecycle checks. Rollback refuses while any immutable definition uses the new tier.
+
+`registry/0110_web_request_descriptor` validates the Web request provider using its Preinstalled tier and the existing core descriptor shape checks. `registry/0111_document_descriptors` validates the Document provider using the existing Sandboxed descriptor and lifecycle shape checks. PostgreSQL validation function bodies have no typed Reinhardt operation. `identity/0133_disabled_preinstalled_tools` adds a nullable list to the existing Tenant execution settings table. Seed writes do not update the setting.
+
+`registry/0112_builtin_skill_removals` keeps the Agent contract's tool-only `remove_default` check away from the built-in Skill IDs `AgentBindings` accepts (#1355): the wrapper removes `aidash.*` entries before delegating to the previous validator, which stays the authority for Tool names. PostgreSQL validation function bodies have no typed Reinhardt operation. Rollback restores the previous validator, so new registrations that remove built-in Skills are refused until the migration is reapplied.
+
+`knowledge/0073_merge_topology_and_memory_learning` joins the Topology's
+`knowledge/0069_memory_request_scope` with Built-in Memory's learning history
+(`0070_memory_learning_enrollments` to `0072_memory_deletion_replay_fences`,
+#1205). `registry/0117_merge_topology_and_memory_queries` joins the Topology's
+descriptor and Agent contract history (`0105_conductor_tools` to
+`0116_team_stop_tool`) with `registry/0108_memory_query_descriptors`.
+Both are empty: the two sides change different columns and each descriptor
+wrapper delegates every operation it does not own to the validator it
+replaced, so either order of application gives the same contract. The merge
+keeps both histories' names, so a database that already applied either side
+records nothing twice.

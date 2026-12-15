@@ -242,7 +242,7 @@ impl PreparedDispatch for FixtureDispatch {
 		};
 		self.backend.record("jev.judge");
 		let Reply::Answers(values) = decider.reply else {
-			return Err(Error::External("route outage".into()).into());
+			return Err(Error::Unavailable("route outage".into()).into());
 		};
 		Ok(BlockReason::CATEGORIES
 			.into_iter()

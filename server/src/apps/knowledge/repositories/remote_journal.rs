@@ -762,7 +762,7 @@ impl JournalScope for Scope<'_> {
 		match self.transaction {
 			Transaction::Owned(tx) => tx.commit().await.map_err(Into::into),
 			Transaction::Borrowed(_) => {
-				Err(Error::External("journal commit scope invariant".into()))
+				Err(Error::Internal("journal commit scope invariant".into()))
 			}
 		}
 	}

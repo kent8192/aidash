@@ -48,7 +48,9 @@ pub async fn list(
 					Error::Forbidden
 					| Error::Unauthorized
 					| Error::NotFound(_)
-					| Error::External(_)
+					| Error::Upstream(_)
+					| Error::Internal(_)
+					| Error::Unavailable(_)
 					| Error::TransactionPending
 					| Error::IdentityStatusUnavailable,
 				) => continue,

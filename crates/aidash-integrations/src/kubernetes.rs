@@ -1,6 +1,8 @@
 //! Bounded, read-only Kubernetes adapter with rotating service-account credentials.
+mod enrolment;
 use crate::{Error, Result};
 use aidash_application::ports::DeploymentObserver;
+use aidash_application::upstream::Service;
 use aidash_domain::deployment::{
 	Condition, Deployment, DeploymentEvent, DeploymentInventory, EventObservation, Pod,
 	ScopedObservation,
@@ -43,9 +45,15 @@ impl Kubernetes {
 				if self.settings.endpoint.starts_with("https://") {
 					let ca = tokio::fs::read(&self.settings.ca_file)
 						.await
-						.map_err(|error| Error::External(error.to_string()))?;
-					builder = builder.add_root_certificate(
-						reqwest::Certificate::from_pem(&ca).map_err(crate::http_error)?,
+						.map_err(|error| {
+							Error::upstream(
+								Service::Kubernetes,
+								"call Kubernetes API",
+								error.to_string(),
+							)
+						})?;
+					builder = builder.tls_certs_only(
+						reqwest::Certificate::from_pem_bundle(&ca).map_err(crate::http_error)?,
 					);
 				}
 				builder.build().map_err(crate::http_error)

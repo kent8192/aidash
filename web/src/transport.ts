@@ -11,6 +11,7 @@ const CONTEXT_KEY = "aidash-context";
 let contextGeneration = 0;
 let activeConnection: ConnectionProfile | null = null;
 let lifetime = new AbortController();
+let readRetryAt = 0;
 
 /** The context selector for a Mapping names its Tenant, so the server looks
  * the Mapping up within that Tenant only (ADR 0047). A header carries only
@@ -33,6 +34,7 @@ export function dashboardContext(): string | null {
 }
 function invalidate(): void {
   contextGeneration += 1;
+  readRetryAt = 0;
   lifetime.abort();
   lifetime = new AbortController();
 }
@@ -259,11 +261,78 @@ async function sessionHolds(): Promise<boolean> {
   await response?.body?.cancel();
   return response?.ok === true;
 }
+function rateLimitDelay(response: Response): number {
+  const header = response.headers.get("retry-after");
+  if (header === null) return 1000;
+  if (/^\d+$/.test(header)) {
+    const seconds = Number(header);
+    return Number.isFinite(seconds * 1000) ? 1000 * seconds : 1000;
+  }
+  const date = Date.parse(header);
+  return Number.isFinite(date) ? Math.max(0, date - Date.now()) : 1000;
+}
+
+/** Thread, Graph View and approval reads share the local cooldown. */
+async function dashboardRead(
+  path: string,
+  options: RequestInit,
+): Promise<Response> {
+  const connection = lifetime.signal;
+  const request = options.signal;
+  const assertActive = () => {
+    if (connection.aborted || request?.aborted)
+      throw new DOMException("Aborted", "AbortError");
+  };
+  const wait = async () => {
+    while (readRetryAt > Date.now()) {
+      // Spread requests from separate views that receive the same server deadline.
+      const delay = Math.min(
+        readRetryAt - Date.now() + Math.random() * 250,
+        60_000,
+      );
+      await new Promise<void>((resolve, reject) => {
+        assertActive();
+        const cleanup = () => {
+          connection.removeEventListener("abort", abort);
+          request?.removeEventListener("abort", abort);
+        };
+        const abort = () => {
+          clearTimeout(timer);
+          cleanup();
+          reject(new DOMException("Aborted", "AbortError"));
+        };
+        const timer = setTimeout(() => {
+          cleanup();
+          resolve();
+        }, delay);
+        connection.addEventListener("abort", abort, { once: true });
+        request?.addEventListener("abort", abort, { once: true });
+      });
+    }
+  };
+  for (let attempt = 0; ; attempt++) {
+    await wait();
+    assertActive();
+    const response = await sessionFetch(path, options);
+    if (connection.aborted || request?.aborted) {
+      await response.body?.cancel();
+      assertActive();
+    }
+    if (response.status !== 429) return response;
+    readRetryAt = Math.max(readRetryAt, Date.now() + rateLimitDelay(response));
+    if (attempt > 0) return response;
+    await response.body?.cancel();
+  }
+}
+
 export async function authenticatedFetch(
   url: string,
   options: RequestInit = {},
 ): Promise<Response> {
-  const response = await sessionFetch(url, options);
+  const response =
+    url.startsWith("/api/") && (options.method ?? "GET").toUpperCase() === "GET"
+      ? await dashboardRead(url, options)
+      : await sessionFetch(url, options);
   if (!response.ok) {
     const generation = contextGeneration;
     const data = await response
@@ -318,7 +387,7 @@ export async function authenticatedFetch(
       response.status,
       true,
       false,
-      undefined,
+      response.status === 429 ? rateLimitDelay(response) / 1000 : undefined,
       data && typeof data === "object" ? data : undefined,
     );
   }

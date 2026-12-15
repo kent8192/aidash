@@ -9,14 +9,69 @@ use aidash_application::{
 	},
 };
 use aidash_domain::{
-	Conversation, Message, RunMetadata, Task, generation::requests::Request, registry::EntityRef,
+	Conversation, Message, RunMetadata, Task,
+	generation::requests::Request,
+	registry::{EntityRef, bindings::BindingSnapshot},
 };
 use async_trait::async_trait;
 use reinhardt::query::{
 	Alias, ColumnRef, Condition, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder as _, SimpleExpr,
 };
+use serde_json::Value;
 use uuid::Uuid;
+
+// Native interactions and regular visibility checks use the same projection.
+// The human request's own Run still goes through the strict execution reader.
+async fn source_run_metadata(
+	access: &mut super::Access,
+	id: Uuid,
+	thread: Uuid,
+) -> Result<Option<RunMetadata>> {
+	if let Some(run) = access.walk_run(id, thread) {
+		return Ok(run);
+	}
+	aidash_server::database::query_as(&source_run_query(id, thread).to_string(PostgresQueryBuilder))
+		.fetch_optional(&mut **access.tx)
+		.await
+		.map_err(Into::into)
+}
+
+// Provenance revisits the same Runs many times. Only the metadata is
+// needed here, even for a Run with a large history (#404, #1603).
+fn source_run_query(id: Uuid, thread: Uuid) -> reinhardt::query::SelectStatement {
+	Query::select()
+		.columns(
+			aidash_server::database::RUN_METADATA_COLUMNS
+				.iter()
+				.copied(),
+		)
+		.from("task_executions")
+		.and_where(Expr::col("id").eq(Expr::value(id)))
+		.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+		.to_owned()
+}
+
+/// Historical pins can still supply the Registry ids required by a read
+/// check. The execution decoder keeps rejecting the old shape and Run details
+/// report its state error. The stored snapshot and its digests stay intact.
+fn inspection_snapshot(mut snapshot: Value) -> serde_json::Result<BindingSnapshot> {
+	for collection in ["bindings", "definitions"] {
+		if let Some(entries) = snapshot.get_mut(collection).and_then(Value::as_array_mut) {
+			for entry in entries {
+				if let Some(definition) = entry.get_mut("definition").and_then(Value::as_object_mut)
+					&& definition
+						.get("skills")
+						.and_then(Value::as_array)
+						.is_some_and(|skills| skills.iter().all(Value::is_string))
+				{
+					definition.remove("skills");
+				}
+			}
+		}
+	}
+	serde_json::from_value(snapshot)
+}
 #[async_trait]
 impl ReadProvenanceScope for Reads<'_> {
 	async fn output_producers(
@@ -34,6 +89,12 @@ impl ReadProvenanceScope for Reads<'_> {
 	}
 	async fn open_run_reads(&mut self, run: Uuid) -> Result<bool> {
 		self.access.open_run_reads(run).await.map_err(Into::into)
+	}
+	fn enter_run(&mut self, run: Uuid) -> Option<Uuid> {
+		self.access.walking_run.replace(run)
+	}
+	fn leave_run(&mut self, outer: Option<Uuid>) {
+		self.access.walking_run = outer;
 	}
 	fn close_run_reads(&mut self) {
 		self.access.close_run_reads();
@@ -69,6 +130,11 @@ impl ReadProvenanceScope for Reads<'_> {
 			.await
 			.map_err(Into::into)
 	}
+	fn take_memory_cause(
+		&mut self,
+	) -> Option<aidash_application::ports::authorization::visibility::provenance::MemoryCause> {
+		self.access.memory_cause.take()
+	}
 	async fn semantic_invalidity(
 		&mut self,
 		run: Uuid,
@@ -102,8 +168,8 @@ impl ReadProvenanceScope for Reads<'_> {
 			return Ok(true);
 		}
 		let visible = if !run.is_local(&self.access.node_id)
-			|| crate::apps::knowledge::repositories::memory_reads::has_reads(
-				&mut **self.access.tx,
+			|| crate::apps::knowledge::repositories::memory_reads::requires_bank_read(
+				self.access,
 				run.id,
 			)
 			.await?
@@ -132,13 +198,17 @@ impl ReadProvenanceScope for Reads<'_> {
 			)
 			.await;
 		}
-		let has_reads = crate::apps::knowledge::repositories::memory_reads::has_reads(
-			&mut **self.access.tx,
-			run.id,
-		)
-		.await?;
+		let require_memory =
+			crate::apps::knowledge::repositories::memory_reads::requires_bank_read(
+				self.access,
+				run.id,
+			)
+			.await?;
 		aidash_application::authorization::visibility::classified_local_dependency_visible(
-			self, run, pending, has_reads,
+			self,
+			run,
+			pending,
+			require_memory,
 		)
 		.await
 	}
@@ -164,6 +234,11 @@ impl ReadProvenanceScope for Reads<'_> {
 										vec![Expr::value(query_bind_1.to_owned()).into()],
 									)),
 							)
+							.and_where(
+								Expr::col("run_only")
+									.eq(false)
+									.or(Expr::value(this.checks_own_discovery(run))),
+							)
 							.order_by(Alias::new("entry_id"), Order::Asc)
 							.order_by(Alias::new("entry_version"), Order::Asc)
 							.to_string(PostgresQueryBuilder),
@@ -187,8 +262,7 @@ impl ReadProvenanceScope for Reads<'_> {
 					.await?
 				};
 			if let Some(snapshot) = snapshot.filter(|snapshot| !snapshot.is_null()) {
-				let snapshot: aidash_domain::registry::bindings::BindingSnapshot =
-					serde_json::from_value(snapshot)?;
+				let snapshot = inspection_snapshot(snapshot)?;
 				for definition in snapshot.definitions {
 					if definition.identity.registry_deployment != this.node_id {
 						continue;
@@ -224,6 +298,12 @@ impl ReadProvenanceScope for Reads<'_> {
 		}
 		.await;
 		result.map_err(Into::into)
+	}
+	async fn own_outputs(&mut self, run: Uuid) -> Result<std::collections::BTreeSet<RecordedRead>> {
+		crate::apps::identity::models::AuthorizationRunOutput::of_run(self.access.tx.as_mut(), run)
+			.await
+			.map(|rows| rows.into_iter().collect())
+			.map_err(Into::into)
 	}
 	async fn sources(&mut self, run: Uuid) -> Result<Vec<RecordedRead>> {
 		if let Some(sources) = self.access.state_sources(run) {
@@ -362,45 +442,7 @@ impl ReadProvenanceScope for Reads<'_> {
 		}
 	}
 	async fn source_run(&mut self, id: Uuid, thread: Uuid) -> Result<Option<RunMetadata>> {
-		let result: NativeResult<Option<RunMetadata>> = async {
-			let this = &mut *self.access;
-			// Only the metadata is decoded: a Run's state grows with every step,
-			// and provenance checks reach the same Runs many times (#404).
-			let source: Option<crate::domain::RunMetadata> = {
-				let query_bind_1 = id;
-				let query_bind_2 = thread;
-				aidash_server::database::query_as(
-					&Query::select()
-						.column(ColumnRef::Asterisk)
-						.from(Alias::new("task_executions"))
-						.and_where(
-							Condition::all()
-								.add(
-									reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("id")))
-										.eq(SimpleExpr::CustomWithExpr(
-											"(?)".to_owned(),
-											vec![Expr::value(query_bind_1.to_owned()).into()],
-										)),
-								)
-								.add(
-									reinhardt::query::SimpleExpr::from(Expr::col(Alias::new(
-										"thread_id",
-									)))
-									.eq(SimpleExpr::CustomWithExpr(
-										"(?)".to_owned(),
-										vec![Expr::value(query_bind_2.to_owned()).into()],
-									)),
-								),
-						)
-						.to_string(PostgresQueryBuilder),
-				)
-				.fetch_optional(&mut **this.tx)
-				.await?
-			};
-			Ok(source)
-		}
-		.await;
-		result.map_err(Into::into)
+		source_run_metadata(self.access, id, thread).await
 	}
 	async fn source_conversation(
 		&mut self,
@@ -507,15 +549,23 @@ impl ReadProvenanceScope for NativeReads<'_> {
 		Ok(Some(self.producers(thread, kind, id).await?))
 	}
 	async fn registry_entries(&mut self, run: Uuid) -> Result<Vec<EntityRef>> {
+		let include_run_only = self.access.checks_own_discovery(run);
 		crate::apps::identity::models::AuthorizationRunRegistryRead::for_run(
 			self.access.tx.as_mut(),
 			run,
+			include_run_only,
 		)
 		.await
 		.map_err(Into::into)
 	}
 	async fn open_run_reads(&mut self, run: Uuid) -> Result<bool> {
 		self.access.open_run_reads(run).await.map_err(Into::into)
+	}
+	fn enter_run(&mut self, run: Uuid) -> Option<Uuid> {
+		self.access.walking_run.replace(run)
+	}
+	fn leave_run(&mut self, outer: Option<Uuid>) {
+		self.access.walking_run = outer;
 	}
 	fn close_run_reads(&mut self) {
 		self.access.close_run_reads();
@@ -549,6 +599,11 @@ impl ReadProvenanceScope for NativeReads<'_> {
 			.await
 			.map_err(Into::into)
 	}
+	fn take_memory_cause(
+		&mut self,
+	) -> Option<aidash_application::ports::authorization::visibility::provenance::MemoryCause> {
+		self.access.memory_cause.take()
+	}
 	async fn semantic_invalidity(
 		&mut self,
 		run: Uuid,
@@ -557,6 +612,12 @@ impl ReadProvenanceScope for NativeReads<'_> {
 		self.access
 			.semantic_reads_invalidity(run, pending)
 			.await
+			.map_err(Into::into)
+	}
+	async fn own_outputs(&mut self, run: Uuid) -> Result<std::collections::BTreeSet<RecordedRead>> {
+		crate::apps::identity::models::AuthorizationRunOutput::of_run(self.access.tx.as_mut(), run)
+			.await
+			.map(|rows| rows.into_iter().collect())
 			.map_err(Into::into)
 	}
 	async fn sources(&mut self, run: Uuid) -> Result<Vec<RecordedRead>> {
@@ -627,10 +688,7 @@ impl ReadProvenanceScope for NativeReads<'_> {
 		}
 	}
 	async fn source_run(&mut self, id: Uuid, thread: Uuid) -> Result<Option<RunMetadata>> {
-		crate::apps::execution::models::Run::read_in(self.access.tx.as_mut(), id, Some(thread))
-			.await
-			.map(|run| run.map(|run| run.metadata()))
-			.map_err(Into::into)
+		source_run_metadata(self.access, id, thread).await
 	}
 	async fn source_conversation(
 		&mut self,
@@ -661,8 +719,8 @@ impl ReadProvenanceScope for NativeReads<'_> {
 			return Ok(true);
 		}
 		let visible = if !run.is_local(&self.access.node_id)
-			|| crate::apps::knowledge::repositories::memory_reads::has_reads(
-				&mut **self.access.tx,
+			|| crate::apps::knowledge::repositories::memory_reads::requires_bank_read(
+				self.access,
 				run.id,
 			)
 			.await?
@@ -686,8 +744,8 @@ impl ReadProvenanceScope for NativeReads<'_> {
 		pending: &mut Vec<Uuid>,
 	) -> Result<bool> {
 		let require_memory = !run.is_local(&self.access.node_id)
-			|| crate::apps::knowledge::repositories::memory_reads::has_reads(
-				&mut **self.access.tx,
+			|| crate::apps::knowledge::repositories::memory_reads::requires_bank_read(
+				self.access,
 				run.id,
 			)
 			.await?;
@@ -705,5 +763,38 @@ impl ReadProvenanceScope for NativeReads<'_> {
 			job,
 		)
 		.await
+	}
+}
+
+#[cfg(test)]
+mod projection_tests {
+	use super::*;
+
+	#[test]
+	fn provenance_reads_metadata_without_run_state() {
+		let run = Uuid::from_u128(1);
+		let thread = Uuid::from_u128(2);
+		let sql = source_run_query(run, thread).to_string(PostgresQueryBuilder);
+		let (columns, predicate) = sql.split_once(" FROM ").unwrap();
+		assert!(!columns.contains('*'), "{sql}");
+		assert!(
+			!columns.contains("context") && !columns.contains("pending"),
+			"{sql}"
+		);
+		for field in [
+			"id",
+			"task_id",
+			"thread_id",
+			"phase",
+			"control",
+			"control_source",
+		] {
+			assert!(columns.contains(&format!(r#""{field}""#)), "{sql}");
+		}
+		assert!(predicate.contains(&format!("\"id\" = '{run}'")), "{sql}");
+		assert!(
+			predicate.contains(&format!("\"thread_id\" = '{thread}'")),
+			"{sql}"
+		);
 	}
 }

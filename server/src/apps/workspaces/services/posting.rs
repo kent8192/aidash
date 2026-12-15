@@ -40,41 +40,28 @@ pub(crate) async fn deliver(
 	message: &ChannelMessage,
 ) -> Result<bool> {
 	use crate::apps::execution::{capabilities::services::endpoints, models::RunInput};
-	use crate::apps::workspaces::repositories::{channels, conversations::NativeConversation};
 	use aidash_domain::{NewTask, registry::EntityRef};
 	use serde_json::json;
 
 	let thread = task.thread_id;
+	// A failed conducted Thread stays writable. Only a separate Goal retry
+	// can restart its sole Root Task (ADR 0173).
+	if task.status == aidash_domain::TaskStatus::Failed
+		&& crate::apps::workspaces::models::Thread::lock_for_task(&mut **lease.tx(), thread).await?
+	{
+		return Ok(false);
+	}
 	let continuation = task.status.is_terminal();
 	if !continuation && crate::apps::execution::services::input_ledger::closing(&current) {
 		return Ok(false);
 	}
 	let run = if continuation {
 		endpoints::readable_thread(lease.access_mut(), thread).await?;
-		let agent =
-			// A Node target names no Agent; its Thread continues with the current one.
-			if let Some((reference, kind)) = channels::conversation_target(lease, thread)
-				.await?
-				.filter(|(_, kind)| kind != "node")
-			{
-				let (id, version) = reference
-					.rsplit_once('@')
-					.ok_or_else(|| crate::Error::Conflict("invalid conversation target".into()))?;
-				aidash_application::threads::authorized_conversation_agent(
-					&mut NativeConversation::new(f, lease.access_mut()),
-					&EntityRef {
-						id: id.into(),
-						version: version.into(),
-					},
-					&kind,
-				)
-				.await?
-			} else {
-				EntityRef {
-					id: current.agent_id,
-					version: current.agent_version,
-				}
-			};
+		// A direct Thread continues with the current Run's Agent.
+		let agent = EntityRef {
+			id: current.agent_id,
+			version: current.agent_version,
+		};
 		endpoints::start_root_execution(
 			f,
 			lease.access_mut(),

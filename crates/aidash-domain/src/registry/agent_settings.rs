@@ -211,7 +211,8 @@ impl AgentConfig {
 		let name = crate::tool::thread_tools::current(name);
 		self.operations.insert(name.to_owned());
 		match name {
-			"file_search" | "file_read" => self.core_capabilities.files = true,
+			"file_search" | "file_read" | "document_read" | "document_create" | "document_poll"
+			| "document_cancel" => self.core_capabilities.files = true,
 			"shell" | "shell_poll" | "shell_cancel" => self.core_capabilities.shell = true,
 			"code_interpreter" | "python_poll" | "python_cancel" => {
 				self.core_capabilities.python = true

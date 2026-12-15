@@ -1,6 +1,6 @@
 import { chromium, expect } from "@playwright/test";
 // Only a Tenant subject sends requests (#371); golden_path.py passes its credential.
-// A request with a coordinator opens a Thread and its Root Task (`POST /api/threads`, #1008).
+// A Node request opens the Thread and its Root Task for manual assignment.
 const token = process.env.AIDASH_E2E_TOKEN;
 const tenant = process.env.AIDASH_E2E_TENANT;
 const subject = process.env.AIDASH_E2E_SUBJECT;
@@ -52,29 +52,49 @@ try {
     }
   });
   await page.goto(process.env.AIDASH_E2E_URL ?? "http://127.0.0.1:18080");
+  const title = "Rustフレームワークの競合調査";
+  await page.getByRole("button", { name: "設定", exact: true }).click();
   await page
-    .getByRole("button", { name: "新しい依頼", exact: true })
-    .first()
+    .getByRole("button", { name: "準備用チャンネル", exact: true })
     .click();
   const dialog = page.getByRole("dialog");
-  await dialog
-    .getByLabel("タイトル", { exact: true })
-    .fill("Rustフレームワークの競合調査");
+  await dialog.getByLabel("タイトル", { exact: true }).fill(title);
   await dialog
     .getByLabel("依頼", { exact: true })
     .fill("Rust製Webフレームワークについて競合調査して");
-  await dialog
-    .getByRole("combobox", { name: "コーディネーター" })
-    .selectOption("coordinator@1.0.0");
   const created = page.waitForResponse(
     (response) =>
       response.url().endsWith("/api/threads") &&
       response.request().method() === "POST",
   );
-  await dialog.getByRole("button", { name: "依頼する", exact: true }).click();
+  await dialog.getByRole("button", { name: "作成", exact: true }).click();
   const response = await created;
   expect(response.status()).toBe(200);
   await expect(dialog).not.toBeVisible({ timeout: 30000 });
+  await page
+    .getByRole("button", { name: "タスクと成果物", exact: true })
+    .click();
+  await dialog.getByRole("button").filter({ hasText: title }).click();
+  await page
+    .getByRole("button", { name: "担当を割り当て", exact: true })
+    .click();
+  const agent = dialog.getByLabel("エージェント", { exact: true });
+  const coordinator = agent.getByRole("option", {
+    name: /調査コーディネーター/,
+  });
+  await expect(coordinator).toHaveCount(1);
+  await agent.selectOption(await coordinator.getAttribute("value"));
+  const assigning = page.waitForResponse(
+    (response) =>
+      response.url().endsWith(`/api/tasks/${payload.task.id}/delegate`) &&
+      response.request().method() === "POST",
+  );
+  await dialog
+    .getByRole("button", { name: "担当を割り当て", exact: true })
+    .click();
+  expect((await assigning).status()).toBe(200);
+  await expect(dialog).not.toBeVisible({ timeout: 30000 });
+
   await page.screenshot({
     path: "private/acceptance/dashboard-goal.png",
     fullPage: true,

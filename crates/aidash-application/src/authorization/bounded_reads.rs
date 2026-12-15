@@ -121,6 +121,13 @@ pub async fn humans(
 			entry.insert(run);
 		}
 		let Some(run) = visible.get(&request.run_id).and_then(Option::as_ref) else {
+			if scope.addressed_to_reader(request.id).await? {
+				let resource = scope.human_resource(&request).await?;
+				if scope.decide(&resource, "human.read").await? {
+					items.push(request);
+				}
+				continue;
+			}
 			// The reader's own `human.read` comes first, so a request they may not
 			// read is not counted as one they would see (#770).
 			if let Some(node) = silent.get(&request.run_id) {

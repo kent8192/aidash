@@ -289,7 +289,8 @@ async fn task_claim_returns_a_retired_projection_conflict_without_claiming(
 
 	let (federation, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, task) = common::bootstrap(&federation, &app, "http://localhost:1").await;
+	let (_, token, task) =
+		common::bootstrap_unassigned(&federation, &app, "http://localhost:1", false, false).await;
 	let store = &federation.store;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	let mut agent = federation
@@ -944,7 +945,8 @@ async fn registry_versions_and_authenticated_api(
 		.await
 		.unwrap();
 	assert_eq!(matches.len(), 1);
-	let _f = _api_runtime.await.federation;
+	let f = _api_runtime.await.federation;
+	let token = common::tenant_token(&f.store, "acme").await;
 
 	let router = _application.application.clone();
 	let unauth = http_client
@@ -955,7 +957,7 @@ async fn registry_versions_and_authenticated_api(
 	assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
 	let auth = http_client
 		.request(Method::GET, router.url("/api/state"))
-		.header("Authorization", "Bearer test-access-token")
+		.bearer_auth(token)
 		.send()
 		.await
 		.unwrap();
@@ -1155,7 +1157,7 @@ fn federation(
 				endpoint: "http://127.0.0.1:18080".into(),
 				database_url: store.pool.connect_options().to_url_lossy().to_string(),
 				nats_url: "nats://127.0.0.1:1".into(),
-				api_token: "test-access-token".into(),
+
 				web_dir: "web/dist".into(),
 				lease_seconds: 30,
 				tenancy: aidash_domain::identity::tenancy::TenancyRules::of(
@@ -1903,7 +1905,7 @@ async fn skill_reads_fit_the_pending_request_budget_before_recording(
 		.context
 		.events()
 		.find_map(|event| match event {
-			aidash_server::context::ContextEvent::Tool { call, result }
+			aidash_server::context::ContextEvent::Tool { call, result, .. }
 				if call.id == "read-guide" =>
 			{
 				Some(result)
@@ -2001,7 +2003,7 @@ async fn unavailable_tools_are_results_and_child_gating_advances_step(
 		.context
 		.events()
 		.find_map(|event| match event {
-			aidash_server::context::ContextEvent::Tool { call, result } if call.id == "bad" => {
+			aidash_server::context::ContextEvent::Tool { call, result, .. } if call.id == "bad" => {
 				Some(result)
 			}
 			_ => None,
@@ -2203,7 +2205,7 @@ async fn registry_event_and_conversation_creation_roll_back_as_units(
 	);
 	// SeaQuery cannot add a CHECK constraint to an existing table.
 	sqlx::query(
-		"ALTER TABLE events ADD CONSTRAINT reject_conversation CHECK(kind <> 'conversation.created')",
+		"ALTER TABLE events ADD CONSTRAINT reject_conducted CHECK(kind <> 'thread.created')",
 	)
 	.execute(&owner)
 	.await
@@ -2211,7 +2213,7 @@ async fn registry_event_and_conversation_creation_roll_back_as_units(
 	let response=http_client.request(Method::POST, app.url("/api/threads"))
 		.header("authorization", format!("Bearer {token}"))
 		.header("content-type","application/json")
-		.body(json!({"title":"Atomic","request":"Must roll back","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}).to_string())
+		.body(json!({"request":"Must roll back","task_model":{"model":{"id":"model","version":"1.0.0"}}}).to_string())
 		.send().await.unwrap();
 	assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
 	assert!(store.threads(&ACME).await.unwrap().is_empty());
@@ -2702,7 +2704,7 @@ fn authenticated_runtime(
 			endpoint: "http://127.0.0.1:18080".into(),
 			database_url: runtime.url.clone(),
 			nats_url: "nats://127.0.0.1:42270".into(),
-			api_token: "test-access-token".into(),
+
 			web_dir: "web/dist".into(),
 			lease_seconds: 30,
 			tenancy: aidash_domain::identity::tenancy::TenancyRules::of(

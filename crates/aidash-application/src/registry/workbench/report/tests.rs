@@ -126,7 +126,7 @@ impl ReportSources for Sources {
 		assert_eq!(*entry, reference());
 		self.state.lock().unwrap().calls.push("incidents");
 		if self.failed == Some("incidents") {
-			return Err(Error::External("incident source unavailable".into()));
+			return Err(Error::Internal("incident source unavailable".into()));
 		}
 		Ok(vec![reported_incident()])
 	}

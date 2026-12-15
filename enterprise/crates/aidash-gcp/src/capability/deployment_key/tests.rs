@@ -183,7 +183,13 @@ async fn scheduled_kms_versions_activate_and_fail_closed_during_an_outage() {
 			let mut signer = KmsTokenSigner::new(version.clone(), Arc::new(Tokens)).unwrap();
 			signer.base = self.0.clone();
 			Ok(Arc::new(KmsDeploymentKey::fetch(signer).await.map_err(
-				|_| aidash_application::Error::External("KMS unavailable".into()),
+				|_| {
+					aidash_application::Error::upstream(
+						aidash_application::upstream::Service::Cloud,
+						"sign token",
+						"KMS unavailable",
+					)
+				},
 			)?))
 		}
 	}

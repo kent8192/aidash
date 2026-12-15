@@ -22,9 +22,13 @@ struct Repository {
 	writes: Mutex<Vec<Write>>,
 	token: Uuid,
 	person: bool,
+	queue_item: bool,
 }
 #[async_trait]
 impl ExecutionRecoveryStore for Repository {
+	async fn work_queue_item(&self, _run: &Run) -> Result<bool> {
+		Ok(self.queue_item)
+	}
 	async fn connection_wait_policy(
 		&self,
 		_run: &Run,
@@ -104,6 +108,7 @@ fn repository(now: DateTime<Utc>) -> Repository {
 	let token = Uuid::new_v4();
 	Repository {
 		person: false,
+		queue_item: false,
 		token,
 		writes: Mutex::new(vec![]),
 		run: Mutex::new(Some(Run {
@@ -1487,7 +1492,10 @@ async fn waiting_for_resources_spends_no_retry_allowance(
 			&repository,
 			repository.token,
 			if capacity {
-				ExecutionFailure::TaskPodCapacityPending
+				ExecutionFailure::TaskPodCapacityPending(aidash_application::CapacityPending {
+					reason: "storage 0.0 GiB free".into(),
+					waited_seconds: 0,
+				})
 			} else {
 				ExecutionFailure::DatabaseUnavailable
 			},
@@ -1527,4 +1535,61 @@ async fn waiting_on_the_database_says_so(repository: Repository, now: DateTime<U
 		run.as_ref().unwrap().error.as_deref(),
 		Some("the database is temporarily unavailable")
 	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_queue_items_throttle_waits_without_spending_an_attempt(
+	mut repository: Repository,
+	now: DateTime<Utc>,
+) {
+	repository.queue_item = true;
+	for round in 0..8 {
+		let result = recover(
+			&repository,
+			repository.token,
+			ExecutionFailure::Throttle {
+				status: 429,
+				retry_after: (round % 2 == 0).then_some(std::time::Duration::from_secs(45)),
+				message: "slow down".into(),
+			},
+			now,
+		)
+		.await
+		.unwrap();
+		assert!(result);
+		let run = repository.run.lock().unwrap();
+		let retry = run.as_ref().unwrap().recovery.retry.as_ref().unwrap();
+		assert_eq!(retry.count, 0, "no attempt is spent");
+		assert_eq!(
+			retry.at,
+			now + chrono::Duration::seconds(if round % 2 == 0 { 45 } else { 30 })
+		);
+		assert!(matches!(run.as_ref().unwrap().state, RunState::Thinking(_)));
+	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn another_runs_throttle_retries_no_sooner_than_retry_after_and_counts_attempts(
+	repository: Repository,
+	now: DateTime<Utc>,
+) {
+	let result = recover(
+		&repository,
+		repository.token,
+		ExecutionFailure::Throttle {
+			status: 429,
+			retry_after: Some(std::time::Duration::from_secs(20)),
+			message: "slow down".into(),
+		},
+		now,
+	)
+	.await
+	.unwrap();
+	assert!(result);
+	let run = repository.run.lock().unwrap();
+	let retry = run.as_ref().unwrap().recovery.retry.as_ref().unwrap();
+	assert_eq!(retry.count, 1);
+	assert_eq!(retry.at, now + chrono::Duration::seconds(20));
 }

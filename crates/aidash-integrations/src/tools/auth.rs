@@ -1,19 +1,31 @@
 //! MCP authentication challenges retain structured, model-visible context across SDK errors.
 use aidash_application::ports::oauth::{Challenge, parse_challenge};
+use aidash_application::upstream::Service;
 use aidash_application::{Error, tenant_secrets::CallSecret};
 use aidash_domain::oauth_connections::{
 	CONNECTION_REQUIRED, CONNECTION_SCOPE, CONNECTION_UNAVAILABLE,
 };
 use serde_json::{Value, json};
 
-pub(crate) fn challenge(response: &reqwest::Response, endpoint: &str) -> Option<Error> {
-	let challenge = parse_challenge(
-		response.status().as_u16(),
+pub(crate) fn challenge(
+	response: &reqwest::Response,
+	endpoint: &str,
+	anonymous_preinstalled: bool,
+) -> Option<Error> {
+	let status = response.status().as_u16();
+	let challenge = match parse_challenge(
+		status,
 		response
 			.headers()
 			.get(reqwest::header::WWW_AUTHENTICATE)
 			.and_then(|v| v.to_str().ok()),
-	);
+	) {
+		Challenge::None if anonymous_preinstalled && status == 429 => Challenge::Unauthorized {
+			resource_metadata: None,
+			scope: None,
+		},
+		other => other,
+	};
 	let resource = aidash_domain::oauth_connections::canonical_resource(endpoint).ok()?;
 	let cause = match challenge {
 		Challenge::Unauthorized { .. } => {
@@ -126,8 +138,12 @@ pub(crate) async fn retry(error: &Error, auth: Option<&CallSecret>) -> bool {
 
 /// A forced refresh can discover revoked consent before another HTTP request is sent.
 pub(crate) fn source_error(error: Error, endpoint: &str) -> Error {
-	match error {
-		Error::Invalid(code) | Error::External(code)
+	let code = match &error {
+		Error::Invalid(code) => Some(code.clone()),
+		error => error.flattened_text(),
+	};
+	match code {
+		Some(code)
 			if matches!(
 				code.as_str(),
 				CONNECTION_REQUIRED | CONNECTION_SCOPE | CONNECTION_UNAVAILABLE
@@ -148,7 +164,7 @@ pub(crate) fn source_error(error: Error, endpoint: &str) -> Error {
 				_ => Error::Invalid(json!({"error":code,"resource":resource}).to_string()),
 			}
 		}
-		other => other,
+		_ => error,
 	}
 }
 
@@ -174,10 +190,17 @@ pub(crate) fn validate(
 /// auth failures are ordinary MCP failures: redispatch could repeat an effect.
 #[derive(Default)]
 pub(crate) struct CallProgress {
+	anonymous_preinstalled: bool,
 	in_flight: std::sync::atomic::AtomicBool,
 	accepted: std::sync::atomic::AtomicBool,
 }
 impl CallProgress {
+	pub(crate) fn with_anonymous_preinstalled(anonymous_preinstalled: bool) -> Self {
+		Self {
+			anonymous_preinstalled,
+			..Default::default()
+		}
+	}
 	pub(crate) fn begin(&self, previously_accepted: bool) {
 		use std::sync::atomic::Ordering::SeqCst;
 		self.in_flight.store(previously_accepted, SeqCst);
@@ -199,7 +222,7 @@ impl CallProgress {
 		// request's auth refusal while the tool is in flight has an uncertain outcome.
 		let safe = !accepted && (tool_response || !self.in_flight.load(SeqCst));
 		let error = if safe {
-			challenge(response, endpoint)
+			challenge(response, endpoint, self.anonymous_preinstalled)
 		} else {
 			None
 		};
@@ -211,7 +234,11 @@ impl CallProgress {
 	pub(crate) fn source_error(&self, error: Error, endpoint: &str) -> Error {
 		use std::sync::atomic::Ordering::SeqCst;
 		if self.accepted.load(SeqCst) || self.in_flight.load(SeqCst) {
-			Error::External("MCP authentication failed after the tool request was sent".into())
+			Error::upstream(
+				Service::Mcp,
+				"authenticate tool call",
+				"MCP authentication failed after the tool request was sent",
+			)
 		} else {
 			source_error(error, endpoint)
 		}

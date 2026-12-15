@@ -288,15 +288,13 @@ async fn desktop_authentication_bursts_complete_with_one_pool_connection(
 #[case(false)]
 #[case(true)]
 #[tokio::test]
-async fn deployment_administrator_token_with_desktop_prefix_retains_api_access(
+async fn host_token_retains_api_access_with_or_without_desktop_sign_in(
 	#[future(awt)]
 	#[from(review_fixture)]
 	fixture: Fixture,
 	#[case] oidc_enabled: bool,
 ) {
 	let mut fixture = fixture;
-	fixture.f.config.api_token =
-		format!("aidash_desktop_{}", "deployment_administrator".repeat(10));
 	if !oidc_enabled {
 		fixture.f.config.oidc = None;
 	}
@@ -310,7 +308,17 @@ async fn deployment_administrator_token_with_desktop_prefix_retains_api_access(
 	)
 	.await;
 	let app = fixture.app.clone();
-	let token = format!("Bearer {}", fixture.f.config.api_token);
+	// The administrator belongs to the issuer that sign-in is configured for, if any.
+	let issuer = fixture
+		.f
+		.config
+		.oidc
+		.as_ref()
+		.map_or("https://accounts.google.com", |oidc| &oidc.issuer);
+	let token = format!(
+		"Bearer {}",
+		common::administrator_token_for_issuer(&fixture.f.store.pool, issuer).await
+	);
 	let response = request(
 		&app,
 		"GET",

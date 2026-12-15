@@ -6,7 +6,7 @@ import type { LocatedRun } from "../thread-model";
 import { useAgentLabel, useEntryLabel, useI18n } from "../../ui";
 import { cn } from "../../lib/utils";
 import { Avatar } from "../avatar";
-import { reference } from "../mesh-model";
+
 import { ChannelRequests } from "../requests";
 import { collaborationCopy } from "../copy";
 import { Button } from "../../components/ui/button";
@@ -26,6 +26,18 @@ type Geometry = {
   height: number;
   edges: { edge: CanvasEdge; path: string; label: Point }[];
 };
+
+function reference(value: unknown) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return;
+  const v = value as Record<string, unknown>;
+  if (
+    typeof v.id === "string" &&
+    v.id.trim() &&
+    typeof v.version === "string" &&
+    v.version.trim()
+  )
+    return { id: v.id, version: v.version };
+}
 
 const canvasCopy = {
   "ja-JP": {
@@ -336,6 +348,9 @@ export function RequestCanvas({
             className="relative z-20 w-72"
             requests={loose}
             open={open}
+            tenant={
+              data.access.kind === "subject" ? data.access.tenant : undefined
+            }
           />
         )}
         {zones.map((zone) => {
@@ -400,6 +415,11 @@ export function RequestCanvas({
                               <ChannelRequests
                                 requests={pending}
                                 open={open}
+                                tenant={
+                                  data.access.kind === "subject"
+                                    ? data.access.tenant
+                                    : undefined
+                                }
                                 requester={name}
                               />
                             </div>

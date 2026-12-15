@@ -88,6 +88,7 @@ fn only_the_transaction_opener_writes_the_scope_settings() {
 			"migrations/execution/sql/backward/0199_unpin_live_previews.sql",
 			"migrations/execution/sql/backward/0200_detach_run_area_bindings.sql",
 			"migrations/execution/sql/backward/0204_drive_copy_contract.sql",
+			"migrations/execution/sql/backward/0250_invocation_unrecorded.sql",
 			"migrations/execution/sql/forward/0089_remove_agent_cluster.sql",
 			"migrations/execution/sql/forward/0090_run_created_at.sql",
 			"migrations/execution/sql/forward/0113_content_object_references_legacy.sql",
@@ -99,6 +100,8 @@ fn only_the_transaction_opener_writes_the_scope_settings() {
 			"migrations/execution/sql/forward/0192_node_drives.sql",
 			"migrations/execution/sql/forward/0200_detach_run_area_bindings.sql",
 			"migrations/execution/sql/forward/0201_retire_area_manifests.sql",
+			"migrations/execution/sql/forward/0250_invocation_unrecorded.sql",
+			"migrations/execution/sql/forward/0274_execution_cell_keys.sql",
 			"migrations/federation/sql/forward/0033_retire_artifact_reads.sql",
 			"migrations/federation/sql/forward/0034_completion_settlement_v2.sql",
 			"migrations/identity/sql/backward/0083_data_protection_switches.sql",
@@ -120,6 +123,13 @@ fn only_the_transaction_opener_writes_the_scope_settings() {
 			"migrations/registry/sql/backward/0083_keyless_openai_compatible.sql",
 			"migrations/registry/sql/backward/0096_model_config_keys.sql",
 			"migrations/registry/sql/backward/0106_reply_room_model_config.sql",
+			// Saved Topologies become one-Task Playbooks in every Tenant, and back.
+			"migrations/registry/sql/backward/0119_playbooks.sql",
+			"migrations/registry/sql/backward/0121_playbook_tools.sql",
+			"migrations/registry/sql/backward/0122_model_image_cap.sql",
+			"migrations/registry/sql/backward/0123_playbook_draft_tool.sql",
+			"migrations/registry/sql/backward/0124_event_emit_tools.sql",
+			"migrations/registry/sql/backward/0126_queue_wave_read.sql",
 			"migrations/registry/sql/backward/0109_model_compaction_threshold.sql",
 			"migrations/registry/sql/forward/0054_remove_agent_cluster.sql",
 			"migrations/registry/sql/forward/0055_remove_structured_harness_contracts.sql",
@@ -130,14 +140,31 @@ fn only_the_transaction_opener_writes_the_scope_settings() {
 			"migrations/registry/sql/forward/0098_prune_definition_fields.sql",
 			"migrations/registry/sql/forward/0099_thread_target_kinds.sql",
 			"migrations/registry/sql/forward/0106_reply_room_model_config.sql",
+			"migrations/registry/sql/forward/0119_playbooks.sql",
 			"migrations/workspaces/sql/backward/0033_duty_halts.sql",
 			"migrations/workspaces/sql/backward/0049_workspace_goal.sql",
 			"migrations/workspaces/sql/backward/0067_task_duty_start.sql",
+			// Every Thread's saved Topology reference becomes its Playbook record, and back.
+			"migrations/workspaces/sql/backward/0097_playbooks.sql",
+			"migrations/workspaces/sql/backward/0140_durable_event_intake_move.sql",
 			"migrations/workspaces/sql/forward/0021_conversation_scratch_space.sql",
 			"migrations/workspaces/sql/forward/0024_workspace_scratch_space.sql",
 			"migrations/workspaces/sql/forward/0033_duty_halts.sql",
 			"migrations/workspaces/sql/forward/0067_task_duty_start.sql",
 			"migrations/workspaces/sql/forward/0071_node_scratch_spaces.sql",
+			// The Card-number backfill ranks and writes every Tenant's Threads
+			// and Nodes; it opens Deployment Scope in one atomic migration.
+			"migrations/workspaces/sql/forward/0074_card_number_backfill.sql",
+			// Nested Threads take their parent Card's owner and state in one pass.
+			"migrations/workspaces/sql/forward/0077_existing_card_links.sql",
+			// The Root-failure backfill reads every Tenant's failed conducted
+			// Threads and opens Deployment Scope for the same reason.
+			"migrations/workspaces/sql/forward/0083_root_failed_at_backfill.sql",
+			// Unreadable Topology documents are dropped in every Tenant at once.
+			"migrations/workspaces/sql/forward/0095_drop_unreadable_topologies.sql",
+			"migrations/workspaces/sql/forward/0097_playbooks.sql",
+			"migrations/workspaces/sql/forward/0139_durable_event_intake_backfill.sql",
+			"migrations/workspaces/sql/forward/0140_durable_event_intake_move.sql",
 		]
 	);
 	for path in migration_openers {

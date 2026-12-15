@@ -112,7 +112,7 @@ impl Adapter {
 		let mut state = self.0.lock().unwrap();
 		state.log.push(event.clone());
 		if state.failure.as_ref() == Some(&event) {
-			return Err(Error::External(event));
+			return Err(Error::Internal(event));
 		}
 		Ok(())
 	}
@@ -296,7 +296,7 @@ impl ParticipantRepository for Adapter {
 }
 
 fn unexpected<T>() -> Result<T> {
-	Err(Error::External(
+	Err(Error::Internal(
 		"unexpected coordinator write or participant dispatch".into(),
 	))
 }
@@ -499,7 +499,7 @@ async fn failed_reservation_never_publishes_a_barrier_or_row(
 		state.failure = Some("participant.reserve.before".into());
 	}
 	assert!(
-		matches!(adapter.participant().reserve(&manifest.coordinator, &share(&manifest)).await, Err(Error::External(message)) if message == "participant.reserve.before")
+		matches!(adapter.participant().reserve(&manifest.coordinator, &share(&manifest)).await, Err(Error::Internal(message)) if message == "participant.reserve.before")
 	);
 	let state = adapter.0.lock().unwrap();
 	assert_eq!(state.persisted.row, None);
@@ -555,7 +555,7 @@ async fn prepare_validates_without_applying_mutations(manifest: Manifest, #[case
 		if fails { "RESERVED" } else { "PREPARED" }
 	);
 	if fails {
-		assert!(matches!(result, Err(Error::External(message)) if message == "validate_mutations"));
+		assert!(matches!(result, Err(Error::Internal(message)) if message == "validate_mutations"));
 	} else {
 		assert_eq!(result.unwrap().phase, "PREPARED");
 	}
@@ -678,7 +678,7 @@ async fn apply_faults_preserve_the_durable_commit_boundary(
 		state.failure = Some(point.into());
 	}
 	assert!(
-		matches!(adapter.participant().finish(&manifest.coordinator, &share(&manifest)).await, Err(Error::External(message)) if message == point)
+		matches!(adapter.participant().finish(&manifest.coordinator, &share(&manifest)).await, Err(Error::Internal(message)) if message == point)
 	);
 	let state = adapter.0.lock().unwrap();
 	assert_eq!(state.persisted.applied, applied);
@@ -705,7 +705,7 @@ async fn unavailable_or_missing_decision_cannot_release_the_barrier(
 		.finish(&manifest.coordinator, &share(&manifest))
 		.await;
 	if unavailable {
-		assert!(matches!(result, Err(Error::External(message)) if message == "proof"));
+		assert!(matches!(result, Err(Error::Internal(message)) if message == "proof"));
 	} else {
 		assert!(matches!(result, Err(Error::TransactionPending)));
 	}

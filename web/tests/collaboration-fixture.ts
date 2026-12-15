@@ -230,6 +230,7 @@ type Message = {
 export async function setup(
   page: Page,
   options: {
+    threadCard?: { card_number: number; conducted: boolean };
     failFirstMessage?: boolean;
     /** A person's Mapping context; the default unless `administrator` is set (ADR 0102). */
     subject?: boolean;
@@ -242,6 +243,13 @@ export async function setup(
     latestMessageChangesOnPoll?: boolean;
     messageAttachment?: boolean;
     artifacts?: Artifact[];
+    /** Playbook entries this Tenant can use (#1497). */
+    playbooks?: {
+      id: string;
+      name: string;
+      config: Record<string, unknown>;
+      version?: string;
+    }[];
     extraGraphAgent?: boolean;
     referenceLayout?: boolean;
     locale?: "ja-JP" | "en-US";
@@ -296,6 +304,23 @@ export async function setup(
     (!options.administrator && options.dashboardContext === undefined);
   let data = fixture(options.referenceLayout);
   if (options.artifacts) data.artifacts = options.artifacts;
+  if (options.playbooks)
+    data.registry = [
+      ...data.registry,
+      ...options.playbooks.map((playbook) => ({
+        id: playbook.id,
+        kind: "playbook",
+        version: playbook.version ?? "1.0.0",
+        name: { en: playbook.name },
+        description: { en: playbook.name },
+        capabilities: [],
+        tags: [],
+        languages: ["en"],
+        skills: [],
+        schema: {},
+        config: playbook.config,
+      })),
+    ];
   if (options.configuratorRole) {
     data.registry.push({
       ...data.registry[0],
@@ -630,6 +655,18 @@ export async function setup(
           ...(options.omitUnconfirmed ? {} : { unconfirmed: [] }),
         },
       });
+    if (path === `/api/nodes/${defaultNode.name}/kanban`) {
+      const empty = { cards: [], next_cursor: null };
+      return route.fulfill({
+        json: {
+          planning: empty,
+          your_turn: empty,
+          doing: empty,
+          stuck: empty,
+          ended: empty,
+        },
+      });
+    }
     if (path === "/api/tenants/acme/nodes")
       return route.fulfill({
         json: [
@@ -921,6 +958,7 @@ export async function setup(
       return route.fulfill({
         json: {
           thread,
+          ...options.threadCard,
           messages: messages[thread.id],
           tasks: data.tasks.filter((task) => task.thread_id === thread.id),
           events:

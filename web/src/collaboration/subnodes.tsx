@@ -86,7 +86,12 @@ export function RunSubnodes({
               </div>
               <Facts
                 items={[
-                  [t("subnodeLeader"), agentLabel(node, subnode.leader)],
+                  [
+                    t("subnodeLeader"),
+                    subnode.leader
+                      ? agentLabel(node, subnode.leader)
+                      : t("subnodeNone"),
+                  ],
                   [
                     t("subnodeMembers"),
                     subnode.members

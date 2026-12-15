@@ -166,6 +166,38 @@ pub async fn pin(
 	scope.insert_skills(run, area.id, json!(pinned)).await?;
 	Ok(())
 }
+/// The resident name of a release Skill before the Agent loads its body.
+pub fn release_summary(entry: &aidash_domain::registry::Entry) -> String {
+	format!(
+		"{} — use skill_list and skill_load to read the instructions.",
+		entry
+			.name
+			.get("en")
+			.map(String::as_str)
+			.unwrap_or(&entry.id),
+	)
+}
+
+pub fn list_page(skills: &[SkillMetadata], input: Value) -> Result<Value> {
+	let request: SkillList =
+		serde_json::from_value(input).map_err(|e| Error::Invalid(e.to_string()))?;
+	let requested = request.limit.unwrap_or(16);
+	let start = request.cursor.unwrap_or(0);
+	let limit = requested.min(16);
+	if start > skills.len() || limit == 0 {
+		return Err(Error::Invalid(format!(
+			"INVALID_SKILL_PAGE: cursor must be between 0 and {} and limit must be positive. Try {{\"cursor\":0,\"limit\":16}}.",
+			skills.len()
+		)));
+	}
+	let end = (start + limit).min(skills.len());
+	let mut result = json!({"skills": skills[start..end], "next_cursor":(end<skills.len()).then_some(end),"truncated":end<skills.len()});
+	if limit != requested {
+		result["input_correction"] = json!({"field":"limit","requested":requested,"used":limit});
+	}
+	Ok(result)
+}
+
 pub async fn invoke(
 	scope: &mut dyn SkillScope,
 	run: &RunMetadata,
@@ -186,24 +218,8 @@ pub async fn invoke(
 			}
 			Err(error) => return Err(error),
 		};
-		let p: SkillList =
-			serde_json::from_value(input).map_err(|e| Error::Invalid(e.to_string()))?;
-		let requested = p.limit.unwrap_or(16);
-		let start = p.cursor.unwrap_or(0);
-		let limit = requested.min(16);
-		if start > pinned.len() || limit == 0 {
-			return Err(Error::Invalid(format!(
-				"INVALID_SKILL_PAGE: cursor must be between 0 and {} and limit must be positive. Try {{\"cursor\":0,\"limit\":16}}.",
-				pinned.len()
-			)));
-		}
-		let end = (start + limit).min(pinned.len());
-		let mut result = json!({"skills":pinned[start..end].iter().map(|p|&p.metadata).collect::<Vec<_>>(),"next_cursor":(end<pinned.len()).then_some(end),"truncated":end<pinned.len()});
-		if limit != requested {
-			result["input_correction"] =
-				json!({"field":"limit","requested":requested,"used":limit});
-		}
-		return Ok(result);
+		let skills: Vec<_> = pinned.into_iter().map(|skill| skill.metadata).collect();
+		return list_page(&skills, input);
 	}
 	let mut record = record?;
 	let mut pinned: Vec<Pinned> = serde_json::from_value(record.data.clone())?;
@@ -269,7 +285,7 @@ pub async fn invoke(
 	Ok(result)
 }
 /// Scalar-value cursors are independent of the encoded-byte resource cap.
-pub(crate) fn text_chunk(
+pub fn text_chunk(
 	text: &str,
 	offset: usize,
 	max_chars: usize,

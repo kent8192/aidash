@@ -137,6 +137,7 @@ pub struct ToolCallState {
 	pub abandoning: Vec<crate::unassigned::UnassignedTask>,
 	pub media_inferred_seq_before_response: i64,
 	pub observed_input_seq_before_response: i64,
+	/// First delivery in this response. Anchored selections replay from history after a correction.
 	pub inferred_selected_media: Vec<ModelMedia>,
 	pub deferred_selected_media: Vec<ModelMedia>,
 	pub selected_media: Vec<ModelMedia>,
@@ -195,6 +196,13 @@ impl ToolCallState {
 		for value in self
 			.inferred_selected_media
 			.iter()
+			.filter(|selection| {
+				// Older Runs may have no history anchor for the first delivery.
+				!context.history.iter().any(|entry| {
+					matches!(&entry.event, crate::context::ContextEvent::Tool { media: Some(reference), .. }
+						if reference.selection.same_source(selection))
+				})
+			})
 			.chain(&self.deferred_selected_media)
 			.chain(&self.selected_media)
 		{
@@ -586,6 +594,23 @@ pub struct RecoveryState {
 		alias = "workspace_event_cursor"
 	)]
 	pub thread_event_cursor: Option<i64>,
+	/// The single Entry Point Task whose return may wake this Conductor.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub handoff_task: Option<uuid::Uuid>,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub team_wait: bool,
+	/// The Conductor was told once that Task Plan Tasks have not started. A tool call
+	/// resets it; a second tool-less turn end then reaches the Goal judge.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub plan_not_started_told: bool,
+	/// A new delivery or movement of held work starts a new notice count.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub held_work_revision: Option<u64>,
+	#[serde(default, skip_serializing_if = "is_zero")]
+	pub held_work_notices: u32,
+	/// The active team's Task failures also wake its Conductor.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub team_tasks: Vec<uuid::Uuid>,
 	/// Fingerprint of remote terminal child Tasks observed before inference.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub remote_task_fingerprint: Option<String>,

@@ -197,7 +197,7 @@ pub(crate) async fn copy(
 			copies.insert(key, Some(candidate));
 		}
 	}
-	let mut policy_changed = aidash_application::registry::system::configurator::install_subject(
+	let mut policy_changed = aidash_application::registry::system::install_subjects(
 		&mut snapshot.bundle,
 		&deployment.node(target.clone()),
 	);

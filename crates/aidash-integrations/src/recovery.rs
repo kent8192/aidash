@@ -3,6 +3,7 @@ use crate::{Error, Result};
 use aidash_application::ports::memory::objects::{
 	MAX_OBJECT_BYTES, Object, ObjectName, ObjectPage, RecoveryObjects,
 };
+use aidash_application::upstream::Service;
 use async_trait::async_trait;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode};
@@ -253,17 +254,25 @@ impl RecoveryObjects for GcsObjects {
 }
 
 fn unavailable() -> Error {
-	Error::External("recovery object storage is unavailable".into())
+	Error::upstream(
+		Service::BlobStore,
+		"use recovery object storage",
+		"recovery object storage is unavailable",
+	)
 }
 fn check_status(action: &str, status: StatusCode) -> Result<()> {
 	if status.is_success() {
 		Ok(())
 	} else {
 		// Never include provider response bodies, request URLs or bearer tokens.
-		Err(Error::External(format!(
-			"recovery storage could not {action} (HTTP {})",
-			status.as_u16()
-		)))
+		Err(Error::upstream(
+			Service::BlobStore,
+			"use recovery object storage",
+			format!(
+				"recovery storage could not {action} (HTTP {})",
+				status.as_u16()
+			),
+		))
 	}
 }
 fn validate_generation(value: &str) -> Result<()> {

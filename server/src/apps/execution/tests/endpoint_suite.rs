@@ -73,3 +73,6 @@ mod peer_registration;
 
 #[path = "../../federation/peer/tests/journals.rs"]
 mod peer_journals;
+
+#[path = "../../workspaces/tests/conducted_threads.rs"]
+mod conducted_threads;

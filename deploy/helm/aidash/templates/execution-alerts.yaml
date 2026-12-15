@@ -4,26 +4,32 @@ kind: PrometheusRule
 metadata:
   name: {{ .Release.Name }}-execution
   namespace: {{ .Release.Namespace }}
+# Series arrive through the OpenTelemetry Collector's Prometheus exporter, so
+# `job` and `instance` name the Collector, not the application Pod. The exporter
+# copies resource attributes to labels (resource_to_telemetry_conversion), and
+# the chart sets k8s.namespace.name and k8s.pod.name from the Downward API, which
+# become k8s_namespace_name and k8s_pod_name. The sample-available guards join
+# on those two labels; service_name tells aidash-server, -worker and -egress apart.
 spec:
   groups:
     - name: aidash.execution
       rules:
         - alert: AidashScratchSpaceUnavailable
-          expr: aidash_scratch_space_unavailable_seconds > 600 and on(instance, job) aidash_runner_capacity_sample_available == 1
+          expr: aidash_scratch_space_unavailable_seconds > 600 and on(k8s_namespace_name, k8s_pod_name) aidash_runner_capacity_sample_available == 1
           for: 5m
           labels:
             severity: warning
           annotations:
             summary: A Scratch Space has been unavailable for over ten minutes.
         - alert: AidashOutageOpen
-          expr: aidash_outage_oldest_seconds > 1800 and on(instance, job) aidash_outage_sample_available == 1
+          expr: aidash_outage_oldest_seconds > 1800 and on(k8s_namespace_name, k8s_pod_name) aidash_outage_sample_available == 1
           for: 5m
           labels:
             severity: warning
           annotations:
             summary: A shared dependency has been unavailable for over thirty minutes.
         - alert: AidashRepeatedPodCrashes
-          expr: aidash_execution_pod_max_crashes_last_hour >= 3 and on(instance, job) aidash_runner_capacity_sample_available == 1
+          expr: aidash_execution_pod_max_crashes_last_hour >= 3 and on(k8s_namespace_name, k8s_pod_name) aidash_runner_capacity_sample_available == 1
           for: 1m
           labels:
             severity: warning

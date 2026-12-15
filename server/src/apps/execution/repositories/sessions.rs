@@ -27,7 +27,7 @@ pub(crate) struct Scope<'a> {
 impl Scope<'_> {
 	fn store(&self) -> Result<&Store> {
 		self.store
-			.ok_or_else(|| Error::External("session repository scope invariant".into()))
+			.ok_or_else(|| Error::Internal("session repository scope invariant".into()))
 	}
 }
 pub(crate) fn select(table: &str) -> reinhardt::query::SelectStatement {
@@ -536,7 +536,7 @@ impl SessionScope for Scope<'_> {
 		super::node_cancellations::require_area_open(&mut **self.access.tx, area.id).await?;
 		let store = self
 			.store
-			.ok_or_else(|| Error::External("session repository scope invariant".into()))?;
+			.ok_or_else(|| Error::Internal("session repository scope invariant".into()))?;
 		let native: NativeArea = area.clone().into();
 		let result: NativeResult<()> = async {
 			references::require_bound(store, self.access, config).await?;
@@ -710,7 +710,7 @@ impl SessionScope for Scope<'_> {
 	}
 	async fn event(&mut self, thread: Uuid, kind: &str, data: Value) -> Result<()> {
 		self.store
-			.ok_or_else(|| Error::External("session repository scope invariant".into()))?
+			.ok_or_else(|| Error::Internal("session repository scope invariant".into()))?
 			.event(&mut self.access.tx, Some(thread), kind, data)
 			.await
 			.map(|_| ())

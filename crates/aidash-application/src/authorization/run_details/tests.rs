@@ -369,11 +369,14 @@ async fn corrupt_context_remains_a_diagnostic_after_current_disclosure_authoriza
 		.await
 		.unwrap();
 	assert!(details.run.context.is_none());
+	assert!(details.media_input_routes.is_empty());
 	assert_eq!(
 		details.run.state_error.as_deref(),
 		Some("invalid execution context")
 	);
-	assert_eq!(repository.0.lock().unwrap().calls, expected(true));
+	let mut expected = expected(true);
+	expected.retain(|call| *call != "routes");
+	assert_eq!(repository.0.lock().unwrap().calls, expected);
 }
 #[rstest]
 #[case::begin("begin")]

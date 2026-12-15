@@ -77,11 +77,16 @@ impl Scenario {
 		let (f, url, schema) = fixture.runtime.parts();
 		let app = fixture.application.clone();
 		let (_, token, _) = common::bootstrap(&f, &app, &provider.url()).await;
-		let (status, created) = common::post(&app, &token, "/api/threads", json!({
-			"title":"Provider failures","request":"Reply","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"
-		}))
+		common::start_agent_on_node(
+			&app,
+			&token,
+			"acme",
+			"Provider failures",
+			"Reply",
+			None,
+			"research",
+		)
 		.await;
-		assert_eq!(status, 200, "{created}");
 		let worker = Harness {
 			federation: f.for_workers().await.unwrap(),
 		};
@@ -398,11 +403,16 @@ async fn start_agent(
 }
 
 async fn new_run(app: &common::TestApplication, token: &str, agent: &str) {
-	let (status, created) = common::post(app, token, "/api/threads", json!({
-		"title":"Provider request shape","request":"Call the tool once","target":{"id":agent,"version":"1.0.0"},"target_kind":"agent"
-	}))
+	common::start_agent_on_node(
+		app,
+		token,
+		"acme",
+		"Provider request shape",
+		"Call the tool once",
+		None,
+		agent,
+	)
 	.await;
-	assert_eq!(status, 200, "{created}");
 }
 
 /// Run the worker until every Run is terminal.

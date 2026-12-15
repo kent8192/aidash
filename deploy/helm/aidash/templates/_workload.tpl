@@ -75,14 +75,23 @@ spec:
 {{- $maxConnections -}}
 {{- end -}}
 
+{{- define "aidash.workerMaxReplicas" -}}
+{{- $replicas := int .Values.worker.replicas -}}
+{{- if .Values.worker.autoscaling.enabled -}}
+{{- $replicas = max $replicas (int .Values.worker.autoscaling.maxReplicas) -}}
+{{- end -}}
+{{- $replicas -}}
+{{- end -}}
+
 {{- define "aidash.databaseConnectionBudget" -}}
-{{- $replicas := add .Values.server.replicas .Values.worker.replicas -}}
+{{- $workerReplicas := include "aidash.workerMaxReplicas" . | int -}}
+{{- $replicas := add .Values.server.replicas $workerReplicas -}}
 {{- /* A rolling Deployment update surges one extra server and one extra worker
       Pod (maxSurge: 1 in workloads.yaml) while the old Pods still hold their
       connections. Colocated releases use Recreate and StatefulSets do not surge. */ -}}
 {{- $colocated := or .Values.memoryRecovery.existingClaim .Values.capabilities.storage.existingClaim -}}
 {{- if and (eq (include "aidash.workloadKind" .) "Deployment") (not $colocated) -}}
-  {{- range $count := list .Values.server.replicas .Values.worker.replicas -}}
+  {{- range $count := list .Values.server.replicas $workerReplicas -}}
     {{- if gt (int $count) 0 -}}{{- $replicas = add $replicas 1 -}}{{- end -}}
   {{- end -}}
 {{- end -}}
@@ -105,4 +114,47 @@ spec:
   {{- fail (printf "database connection budget is %d per server/worker process (minimum 12): max_connections=%d, server+worker replicas (with rollout surge)=%d, maximum Egress replicas=%d, maximum Preview replicas=%d" $budget $maxConnections $replicas $gateways $previews) -}}
 {{- end -}}
 {{- $budget -}}
+{{- end -}}
+
+{{- define "aidash.enrolmentVolume" -}}
+name: workload-enrolment
+projected:
+  sources:
+    - serviceAccountToken:
+        path: token
+        audience: {{ printf "aidash-workload-issuer:%s:%s" .Release.Namespace .Release.Name | quote }}
+        expirationSeconds: 600
+{{- end -}}
+{{- define "aidash.enrolmentMount" -}}
+name: workload-enrolment
+mountPath: /run/aidash/enrolment
+readOnly: true
+{{- end -}}
+
+{{- define "aidash.enrolCommand" -}}
+{{- list "python3" "-I" "/opt/aidash/workload_enrol.py" "--workload" .role "--cell" .root.Values.workloadCertificates.cell "--issuer" (printf "%s-workload-issuer" .root.Release.Name) "--" | toJson -}}
+{{- end -}}
+{{- define "aidash.materialMounts" -}}
+- { name: workload, mountPath: /run/aidash/workload }
+- { name: workload-trust, mountPath: /run/aidash/trust, readOnly: true }
+{{- end -}}
+{{- define "aidash.materialVolumes" -}}
+- { name: workload, emptyDir: { medium: Memory, sizeLimit: 1Mi } }
+- { name: workload-trust, configMap: { name: {{ .Release.Name }}-workload-trust } }
+{{- end -}}
+{{- define "aidash.workloadDatabaseURL" -}}
+{{- $config := .root.Values.workloadCertificates -}}
+{{- $prefix := ternary (printf "%s-environment" $config.environmentRelease) .root.Release.Name (ne $config.environmentRelease "") -}}
+{{- $service := default (printf "%s-postgres.%s.svc" $prefix .root.Release.Namespace) $config.postgresService -}}
+{{- printf "postgres://%s@%s:5432/%s?sslmode=verify-full&sslrootcert=/run/aidash/workload/ca.pem&sslcert=/run/aidash/workload/tls.crt&sslkey=/run/aidash/workload/tls.key" .role $service $config.databaseName -}}
+{{- end -}}
+
+{{- define "aidash.workloadNatsURL" -}}
+{{- $settings := .Values.workloadCertificates -}}
+{{- $prefix := ternary (printf "%s-environment" $settings.environmentRelease) .Release.Name (ne $settings.environmentRelease "") -}}
+{{- printf "tls://%s:4222" (default (printf "%s-nats.%s.svc" $prefix .Release.Namespace) $settings.natsService) -}}
+{{- end -}}
+
+{{- define "aidash.workloadReady" -}}
+exec: { command: [python3, -I, /opt/aidash/workload_enrol.py, --ready, {{ . | toString | quote }}] }
 {{- end -}}

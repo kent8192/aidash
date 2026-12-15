@@ -460,7 +460,11 @@ impl PreparedRealRequest for Request {
 			}
 		}
 		match self.response {
-			"network_error" => Err(Error::External("connection lost after dispatch".into())),
+			"network_error" => Err(Error::upstream(
+				crate::upstream::Service::Web,
+				"dispatch tool",
+				"connection lost after dispatch",
+			)),
 			"pending" => std::future::pending().await,
 			"failed" => Ok((
 				json!({"error":"test Tool returned an HTTP error","status":503}),
@@ -641,7 +645,7 @@ async fn transport_error_preserves_unknown_durable_outcome() {
 	let pin = pin();
 	assert!(matches!(
 		invoke(&repository.dispatch(), session().id, &pin, &rule(), &call()).await,
-		Err(Error::External(_))
+		Err(Error::Upstream(_))
 	));
 	let state = repository.state.lock().unwrap();
 	assert_eq!((state.commits, state.rollbacks, state.sent), (1, 1, 1));

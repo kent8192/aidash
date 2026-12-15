@@ -13,9 +13,6 @@
 //! - `run_control`
 //! - `approval_governs_use`
 //! - `decision_counts`
-//! - `peer_graph`
-//! - `peer_graph_nodes`
-//! - `peer_graph_review`
 //! - `scoped_remote_execution`
 //! - `secret_readiness`
 //!

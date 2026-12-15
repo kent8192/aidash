@@ -12,28 +12,16 @@ use axum::{
 	routing::{get, post},
 };
 use rstest::rstest;
-use std::sync::RwLock;
-struct Keys(RwLock<Option<String>>);
-impl Credentials for Keys {
-	fn resolve(&self, reference: &str) -> Result<String> {
-		assert_eq!(reference, "RUNNER_KEY");
-		self.0
-			.read()
-			.unwrap()
-			.clone()
-			.ok_or_else(|| Error::Invalid("fixture unavailable".into()))
-	}
-}
 struct Server(tokio::task::JoinHandle<()>);
 impl Drop for Server {
 	fn drop(&mut self) {
 		self.0.abort();
 	}
 }
-async fn fixture() -> (Server, RunnerHttp, Arc<Keys>) {
+async fn fixture() -> (Server, RunnerHttp, fixture::Fixture) {
 	let app = Router::new()
         .route("/v2/commands/submit", post(|headers: HeaderMap, Json(body): Json<Value>| async move {
-            assert_eq!(headers["authorization"], "Bearer before-rotation");
+            assert!(!headers.contains_key("authorization"));
             assert_eq!(body["scratch_space_id"], "space-a");
             assert_eq!(body["run_id"], "run-a");
             assert_eq!(body["background"], true);
@@ -49,7 +37,7 @@ async fn fixture() -> (Server, RunnerHttp, Arc<Keys>) {
 			"/reply",
 			post(|headers: HeaderMap, Json(body): Json<Value>| async move {
 				Json(
-					json!({"authorization":headers["authorization"].to_str().unwrap(),"body":body}),
+					json!({"authorization":headers.contains_key("authorization"),"body":body}),
 				)
 			}),
 		)
@@ -94,13 +82,12 @@ async fn fixture() -> (Server, RunnerHttp, Arc<Keys>) {
 	let server = Server(tokio::spawn(async move {
 		axum::serve(listener, app).await.unwrap()
 	}));
-	let keys = Arc::new(Keys(RwLock::new(Some("before-rotation".into()))));
+	let keys = fixture::Fixture::new(&endpoint).await;
 	let client = RunnerHttp {
 		directory: None,
 		placement: None,
-		endpoint,
-		credential_env: "RUNNER_KEY".into(),
-		credentials: keys.clone(),
+		endpoint: keys.endpoint.clone(),
+		tls: keys.tls(),
 	};
 	(server, client, keys)
 }
@@ -119,12 +106,12 @@ async fn pod_timeout_remains_a_transport_error_with_route_and_deadline() {
 	let _server = Server(tokio::spawn(async move {
 		axum::serve(listener, app).await.unwrap()
 	}));
+	let secure = fixture::Fixture::new(&endpoint).await;
 	let client = RunnerHttp {
 		directory: None,
 		placement: None,
-		endpoint,
-		credential_env: "RUNNER_KEY".into(),
-		credentials: Arc::new(Keys(RwLock::new(Some("before-rotation".into())))),
+		endpoint: secure.endpoint.clone(),
+		tls: secure.tls(),
 	};
 	let error = client
 		.mcp_call(&McpCallRequest {
@@ -150,19 +137,16 @@ async fn payload_bearer_header_and_per_request_credential_rotation_are_preserved
 		.request("POST", "/reply", Some(&json!({"revision":1})))
 		.await
 		.unwrap();
-	*keys.0.write().unwrap() = Some("after-rotation".into());
+	keys.renew();
 	let second = client
 		.request("POST", "/reply", Some(&json!({"revision":2})))
 		.await
 		.unwrap();
-	assert_eq!(
-		first,
-		json!({"authorization":"Bearer before-rotation","body":{"revision":1}})
-	);
-	assert_eq!(
-		second,
-		json!({"authorization":"Bearer after-rotation","body":{"revision":2}})
-	);
+	assert_eq!(first, json!({"authorization":false,"body":{"revision":1}}));
+	assert_eq!(second, json!({"authorization":false,"body":{"revision":2}}));
+	let peers = keys.peers();
+	assert_eq!(peers.len(), 2);
+	assert_ne!(peers[0], peers[1]);
 }
 #[rstest]
 #[tokio::test]
@@ -176,7 +160,7 @@ async fn a_missing_operation_is_distinct_from_a_missing_collection() {
 		json!({"status":"absent"})
 	);
 	assert!(
-		matches!(client.request("GET","/v1/operations",None).await,Err(Error::External(message)) if message=="runner 404: \"missing\"")
+		matches!(client.request("GET","/v1/operations",None).await,Err(Error::Upstream(message)) if message.to_string()=="runner 404: \"missing\"")
 	);
 }
 #[rstest]
@@ -186,7 +170,7 @@ async fn a_missing_operation_is_distinct_from_a_missing_collection() {
 async fn runner_error_status_and_json_error_text_are_preserved(#[case] status: u16) {
 	let (_server, client, _keys) = fixture().await;
 	assert!(
-		matches!(client.request("GET",&format!("/error/{status}"),None).await,Err(Error::External(message)) if message==format!("runner {status}: \"fixture error\""))
+		matches!(client.request("GET",&format!("/error/{status}"),None).await,Err(Error::Upstream(message)) if message.to_string()==format!("runner {status}: \"fixture error\""))
 	);
 }
 #[rstest]
@@ -194,7 +178,7 @@ async fn runner_error_status_and_json_error_text_are_preserved(#[case] status: u
 async fn redirects_are_rejected_without_forwarding_credentials_to_another_endpoint() {
 	let (_server, client, _keys) = fixture().await;
 	assert!(
-		matches!(client.request("GET","/redirect",None).await,Err(Error::External(message)) if message=="runner 307: \"redirect rejected\"")
+		matches!(client.request("GET","/redirect",None).await,Err(Error::Upstream(message)) if message.to_string()=="runner 307: \"redirect rejected\"")
 	);
 }
 #[rstest]
@@ -205,7 +189,7 @@ async fn invalid_json_does_not_masquerade_as_an_absent_operation() {
 		client
 			.request("GET", "/v1/operations/invalid-json", None)
 			.await,
-		Err(Error::External(_))
+		Err(Error::Upstream(_))
 	));
 }
 #[rstest]
@@ -214,16 +198,16 @@ async fn oversized_runner_response_is_rejected_before_json_decoding() {
 	let (_server, client, _keys) = fixture().await;
 	assert!(matches!(
 		client.request("GET", "/oversize", None).await,
-		Err(Error::External(message)) if message.contains("response exceeds 33554432 bytes")
+		Err(Error::Upstream(message)) if message.to_string().contains("response exceeds 33554432 bytes")
 	));
 }
 #[rstest]
 #[tokio::test]
 async fn missing_credentials_keep_the_existing_runtime_unavailable_error() {
 	let (_server, client, keys) = fixture().await;
-	*keys.0.write().unwrap() = None;
+	std::fs::remove_file(keys.tls().directory.join("tls.key")).unwrap();
 	assert!(
-		matches!(client.request("GET","/v1/health",None).await,Err(Error::Conflict(message)) if message=="RUNTIME_UNAVAILABLE: runner credential unavailable")
+		matches!(client.request("GET","/v1/health",None).await,Err(Error::Conflict(message)) if message=="RUNTIME_UNAVAILABLE: Workload certificate unavailable")
 	);
 }
 #[rstest]
@@ -236,11 +220,10 @@ async fn non_tls_non_loopback_endpoints_are_rejected_before_any_request(#[case] 
 		directory: None,
 		placement: None,
 		endpoint: endpoint.into(),
-		credential_env: "RUNNER_KEY".into(),
-		credentials: Arc::new(Keys(RwLock::new(None))),
+		tls: Default::default(),
 	};
 	assert!(
-		matches!(client.request("GET","/v1/health",None).await,Err(Error::Invalid(message)) if message=="runner transport requires TLS, loopback or a cluster Service")
+		matches!(client.request("GET","/v1/health",None).await,Err(Error::Invalid(message)) if message=="Runner requires its Cell's HTTPS Workload endpoint")
 	);
 }
 
@@ -249,9 +232,8 @@ async fn the_configured_cluster_runner_requires_a_credential_before_connecting()
 	let client = RunnerHttp {
 		directory: None,
 		placement: None,
-		endpoint: "http://app-execution-runner.application.svc.cluster.local:8949".into(),
-		credential_env: "RUNNER_KEY".into(),
-		credentials: Arc::new(Keys(RwLock::new(None))),
+		endpoint: "https://runner.default.workload.aidash.internal:8949".into(),
+		tls: Default::default(),
 	};
 	assert!(matches!(client.request("GET", "/v1/health", None).await,
 		Err(Error::Conflict(message)) if message.starts_with("RUNTIME_UNAVAILABLE:")));
@@ -259,7 +241,7 @@ async fn the_configured_cluster_runner_requires_a_credential_before_connecting()
 
 #[tokio::test]
 async fn execution_pod_requests_preserve_identity_and_remote_failure_codes() {
-	let (_server, client, _) = fixture().await;
+	let (_server, client, _keys) = fixture().await;
 	let request = CommandRequest {
 		operation_id: "op".into(),
 		scratch_space_id: "space-a".into(),
@@ -277,7 +259,7 @@ async fn execution_pod_requests_preserve_identity_and_remote_failure_codes() {
 	assert_eq!(accepted.run_id.as_deref(), Some("run-a"));
 	client.cancel_waiting("space-a", "run-a").await.unwrap();
 	assert!(
-		matches!(client.stop("space-a").await, Err(ExecutionPodError::Remote { code, message }) if code == ExecutionPodErrorCode::TerminationUnconfirmed && message == "guard unavailable")
+		matches!(client.stop("space-a").await, Err(ExecutionPodError::Remote { code, message, .. }) if code == ExecutionPodErrorCode::TerminationUnconfirmed && message == "guard unavailable")
 	);
 	assert!(client.delete("space-a").await.is_err());
 }
@@ -305,12 +287,12 @@ async fn execution_pod_v2_transports_process_credentials_and_file_bytes() {
 	let _server = Server(tokio::spawn(async move {
 		axum::serve(listener, app).await.unwrap()
 	}));
+	let secure = fixture::Fixture::new(&endpoint).await;
 	let client = RunnerHttp {
 		directory: None,
 		placement: None,
-		endpoint,
-		credential_env: "RUNNER_KEY".into(),
-		credentials: Arc::new(Keys(RwLock::new(Some("before-rotation".into())))),
+		endpoint: secure.endpoint.clone(),
+		tls: secure.tls(),
 	};
 	let session = client
 		.python_start(&PythonStartRequest {
@@ -369,12 +351,12 @@ async fn execution_pod_routes_exchange_their_v2_wire_contracts() {
 	let _server = Server(tokio::spawn(async move {
 		axum::serve(listener, app).await.unwrap()
 	}));
+	let secure = fixture::Fixture::new(&endpoint).await;
 	let client = RunnerHttp {
 		directory: None,
 		placement: None,
-		endpoint,
-		credential_env: "RUNNER_KEY".into(),
-		credentials: Arc::new(Keys(RwLock::new(Some("before-rotation".into())))),
+		endpoint: secure.endpoint.clone(),
+		tls: secure.tls(),
 	};
 	let log: LogRequest = serde_json::from_value(
 		json!({"operation_id":"op","stream":"stderr","offset":null,"limit":4}),
@@ -424,4 +406,57 @@ async fn execution_pod_routes_exchange_their_v2_wire_contracts() {
 	.unwrap();
 	assert_eq!(client.mcp_call(&call).await.unwrap().message["id"], 1);
 	client.mcp_stop("op").await.unwrap();
+}
+
+#[tokio::test]
+async fn prune_reports_a_missing_layer_volume_as_already_gone() {
+	use aidash_application::scratch::space_base::TaskPlacement;
+	use aidash_domain::scratch::execution_pod::ExecutionFence;
+	use std::num::NonZeroU64;
+
+	let app = Router::new()
+		.route(
+			"/v3/tasks/00000000-0000-0000-0000-000000000000/layer/prune-chunk",
+			post(|| async { Json(json!(true)) }),
+		)
+		.route(
+			"/v3/tasks/00000000-0000-0000-0000-000000000000/layer/prune",
+			post(|| async {
+				(
+					StatusCode::CONFLICT,
+					Json(
+						json!({"code":"layer_gone","message":"Task Layer volume no longer exists"}),
+					),
+				)
+			}),
+		);
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let endpoint = format!("http://{}", listener.local_addr().unwrap());
+	let _server = Server(tokio::spawn(async move {
+		axum::serve(listener, app).await.unwrap()
+	}));
+	let secure = fixture::Fixture::new(&endpoint).await;
+	let client = RunnerHttp {
+		directory: None,
+		placement: None,
+		endpoint: secure.endpoint.clone(),
+		tls: secure.tls(),
+	};
+	let placement = TaskPlacement {
+		fence: ExecutionFence {
+			pod_id: uuid::Uuid::nil(),
+			pod_generation: NonZeroU64::new(1).unwrap(),
+			task_id: uuid::Uuid::nil(),
+			task_generation: NonZeroU64::new(1).unwrap(),
+		},
+		scratch_space_id: uuid::Uuid::nil(),
+		layer_id: uuid::Uuid::nil(),
+		reservation: None,
+		base_manifest: "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e4c7a1c11a0a5f2a7a8f7c9".into(),
+		patch: None,
+		inherited: None,
+		manifest_bytes: 2,
+		capacity: aidash_domain::scratch::execution_pod::PodCapacity::default(),
+	};
+	assert!(!client.prune_layer(&placement, &json!({})).await.unwrap());
 }

@@ -33,7 +33,13 @@ pub async fn read_manifest(
 		.take(size.saturating_add(1))
 		.read_to_end(&mut bytes)
 		.await
-		.map_err(|e| Error::External(e.to_string()))?;
+		.map_err(|e| {
+			Error::upstream(
+				crate::upstream::Service::BlobStore,
+				"read manifest",
+				e.to_string(),
+			)
+		})?;
 	if bytes.len() as u64 != size {
 		return Err(Error::Invalid("Space Base manifest size mismatch".into()));
 	}
@@ -55,6 +61,10 @@ pub struct TaskPlacement {
 	pub fence: aidash_domain::scratch::execution_pod::ExecutionFence,
 	pub scratch_space_id: uuid::Uuid,
 	pub layer_id: uuid::Uuid,
+	pub capacity: aidash_domain::scratch::execution_pod::PodCapacity,
+	/// Sent as settings.task_reservation. The Runner validates placement keys separately.
+	#[serde(skip)]
+	pub reservation: Option<aidash_domain::scratch::execution_pod::TaskPodReservation>,
 	pub base_manifest: String,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub patch: Option<LayerPatch>,
@@ -66,11 +76,9 @@ pub struct TaskPlacement {
 /// Resolve existing placements for monitoring and cleanup without creating a new Pod.
 #[async_trait::async_trait]
 pub trait TaskPodDirectory: Send + Sync {
-	async fn expires_at(
-		&self,
-		fence: aidash_domain::scratch::execution_pod::ExecutionFence,
-		cleanup: bool,
-	) -> Result<i64>;
+	/// Check both generations and ownership of this exact Layer in its Scratch
+	/// Space before issuing a lease, including for stopped-Pod cleanup.
+	async fn expires_at(&self, placement: &TaskPlacement, cleanup: bool) -> Result<i64>;
 
 	async fn placements(
 		&self,
@@ -78,6 +86,11 @@ pub trait TaskPodDirectory: Send + Sync {
 		run: Option<uuid::Uuid>,
 		operation: Option<uuid::Uuid>,
 	) -> Result<Vec<TaskPlacement>>;
+
+	/// A Space Base segment the Runner accepted counts as a Runner observation
+	/// (ADR 0195): extend the live lease of every Task Pod still `provisioning`
+	/// for `space`. A lease that already lapsed is never revived.
+	async fn extend_staging_leases(&self, space: uuid::Uuid) -> Result<()>;
 }
 
 /// Publish a manifest only against the current version observed by its author.

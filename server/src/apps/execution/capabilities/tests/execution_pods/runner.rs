@@ -26,10 +26,17 @@ pub struct Command {
 pub struct State {
 	/// The Scratch Space as the Pod sees it.
 	pub files: BTreeMap<String, Vec<u8>>,
+	pub applied_patches: usize,
 	/// Commands the Runner accepted, by operation id.
 	pub commands: BTreeMap<String, Command>,
+	/// When true, `documents.py` submissions start in `running` until completed via `complete_command`.
+	pub async_documents: bool,
 	/// Task Pods accepted by ensure, keyed by Pod id.
 	pub pods: BTreeMap<String, Value>,
+	/// Pod IDs that currently host an uninterruptible live process for `/v2/layer/quiesce`.
+	pub live_processes: std::collections::BTreeSet<String>,
+	/// Upper-layer files returned by `/v2/layer/manifest` and `/v2/layer/read` when non-empty.
+	pub layer_entries: BTreeMap<String, Vec<u8>>,
 	/// An error `/v2/pods/ensure` answers instead of a receipt.
 	pub ensure_error: Option<(u16, Value)>,
 	/// An error `/v2/commands/submit` answers instead of accepting.
@@ -41,6 +48,11 @@ pub struct State {
 	pub refuse: Option<bool>,
 	/// The Runner restarted and lost its journal: every lookup is unknown.
 	pub forgot: bool,
+	/// A one-shot refusal of a chunk after a successful manifest.
+	pub read_error: Option<(u16, Value)>,
+	pub next_manifest_error: Option<(u16, Value)>,
+	/// Signal a read after the worker has obtained its placement lease.
+	pub read_started: Option<tokio::sync::oneshot::Sender<()>>,
 	/// The manifest says more files exist than it lists.
 	pub manifest_truncated: bool,
 	/// Entries the manifest lists after the real ones; a later entry for a
@@ -64,6 +76,9 @@ pub struct State {
 	pub script: VecDeque<Value>,
 	/// Model requests, in order.
 	pub model_requests: Vec<Value>,
+	/// The Scratch Space of each `/v2/pods/delete` the Runner accepted.
+	pub deleted_pods: Vec<Value>,
+	pub missing_layer: Option<String>,
 }
 
 impl State {
@@ -77,7 +92,10 @@ impl State {
 		});
 		let mut result = base;
 		let object = result.as_object_mut().unwrap();
-		if request["background"] == true || code.starts_with("sleep") {
+		if request["background"] == true
+			|| code.starts_with("sleep")
+			|| (self.async_documents && code.starts_with("python -I /opt/aidash/documents.py "))
+		{
 			object.insert("status".into(), json!("running"));
 			object.insert("stdout".into(), json!(STANDARD.encode("started\n")));
 		} else if let Some(text) = code.strip_prefix("echo ") {
@@ -85,6 +103,12 @@ impl State {
 			object.insert("outcome".into(), json!("exited"));
 			object.insert("exit_code".into(), json!(0));
 			object.insert("stdout".into(), json!(STANDARD.encode(format!("{text}\n"))));
+			object.insert("stderr".into(), json!(STANDARD.encode("")));
+		} else if code.contains("quick_validate.py") {
+			object.insert("status".into(), json!("completed"));
+			object.insert("outcome".into(), json!("exited"));
+			object.insert("exit_code".into(), json!(0));
+			object.insert("stdout".into(), json!(STANDARD.encode("Skill is valid!\n")));
 			object.insert("stderr".into(), json!(STANDARD.encode("")));
 		} else if code.starts_with("rm -rf -- '.aidash/") {
 			object.insert("status".into(), json!("completed"));
@@ -160,6 +184,20 @@ impl FakeRunner {
 		self.lock().script.extend(replies);
 	}
 
+	/// Transition a running command to completed so operation-wait polls finish it.
+	pub fn complete_command(&self, operation_id: &str, stdout: &str) {
+		let mut state = self.lock();
+		let command = state
+			.commands
+			.get_mut(operation_id)
+			.expect("command submitted to runner");
+		command.result["status"] = json!("completed");
+		command.result["outcome"] = json!("exited");
+		command.result["exit_code"] = json!(0);
+		command.result["stdout"] = json!(STANDARD.encode(stdout));
+		command.result["stderr"] = json!(STANDARD.encode(""));
+	}
+
 	/// Recorded bodies sent to `path`, oldest first.
 	pub fn bodies(&self, path: &str) -> Vec<Value> {
 		self.worker
@@ -189,7 +227,28 @@ impl FakeRunner {
 					{
 						fields.remove("lease_expires_at");
 					}
-					answer(&mut state.lock().unwrap(), &body)
+					let mut state = state.lock().unwrap();
+					// A scripted refusal belongs to the first attempt, even if this
+					// generation would also be refused before ensure.
+					if path == "/v2/files/manifest"
+						&& let Some(answer) = state.next_manifest_error.take()
+					{
+						return error(answer);
+					}
+					// Like TaskPods.request, refuse file access before ensure has
+					// adopted this generation. Only adopted Pods can renew a lease.
+					if path.starts_with("/v2/files/") {
+						let placement = &body["placement"];
+						let pod = placement["pod_id"]
+							.as_str()
+							.and_then(|id| state.pods.get(id));
+						if pod.is_none_or(|row| {
+							row["generation"] != placement["pod_generation"] || row["ready"] != true
+						}) {
+							return error(refusal(409, "stale_generation"));
+						}
+					}
+					answer(&mut state, &body)
 				},
 			));
 	}
@@ -297,7 +356,16 @@ impl FakeRunner {
 			let pods: Vec<_> = state.pods.values().cloned().collect();
 			reply(json!({"observed_at":chrono::Utc::now().timestamp(),"pods":pods}))
 		});
-		self.route("/v3/task-pods/leases/confirm", |_, _| {
+		self.route("/v3/task-pods/leases/confirm", |state, body| {
+			for fence in body["retire"].as_array().into_iter().flatten() {
+				let id = fence["pod_id"].as_str().unwrap();
+				if let Some(row) = state.pods.get_mut(id)
+					&& row["generation"] == fence["generation"]
+				{
+					*row = json!({"pod_id": id, "generation": fence["generation"],
+						"ready": false, "ended": "lost", "gone": true});
+				}
+			}
 			reply(json!({"confirmed":true}))
 		});
 		self.route("/v2/pods/ensure", |state, body| {
@@ -314,13 +382,77 @@ impl FakeRunner {
 			);
 			reply(json!({"protocol":"aidash-runner/3","pod":"pod-1","claim":"claim-1"}))
 		});
-		self.route("/v2/layer/checkpoint", |_, body| {
+		self.route("/v2/layer/quiesce", |state, body| {
+			let pod_id = body["placement"]["pod_id"].as_str().unwrap_or_default();
+			let running_command = state.commands.values().any(|c| {
+				c.result["status"] == "running"
+					&& c.request["placement"]["pod_id"]
+						.as_str()
+						.is_none_or(|p| p == pod_id)
+			});
+			if state.live_processes.contains(pod_id) || running_command {
+				return reply(json!({"quiescent": false}));
+			}
+			state.pods.remove(pod_id);
+			reply(json!({"quiescent": true}))
+		});
+		self.route("/v2/layer/checkpoint", |state, body| {
+			if body["inspect_only"] == true {
+				let missing = state
+					.missing_layer
+					.as_ref()
+					.is_some_and(|id| body["placement"]["layer_id"].as_str() == Some(id.as_str()));
+				let claim = if missing { "missing" } else { "original" };
+				return reply(json!({"claim":claim,"data":null,"marker":null,"verified":false}));
+			}
 			reply(json!({"local":body["snapshot"] == true}))
 		});
-		self.route("/v2/layer/manifest", |_, _| {
-			reply(json!({"entries":[],"next":null}))
+		self.route("/v2/layer/prune", |state, body| {
+			if body["confirm_missing"] == true
+				&& state
+					.missing_layer
+					.as_ref()
+					.is_some_and(|id| body["placement"]["layer_id"].as_str() == Some(id.as_str()))
+			{
+				return error(refusal(409, "layer_gone"));
+			}
+			error(refusal(409, "layer_present"))
+		});
+		self.route("/v2/layer/manifest", |state, _| {
+			let mut offset: u64 = 0;
+			let mut entries = Vec::with_capacity(state.layer_entries.len());
+			for (path, bytes) in &state.layer_entries {
+				let size = bytes.len() as u64;
+				entries.push(json!({
+					"path": path,
+					"kind": "file",
+					"offset": offset,
+					"size": size,
+					"metadata": {}
+				}));
+				offset += size;
+			}
+			reply(json!({"entries": entries, "next": null}))
+		});
+		self.route("/v2/layer/read", |state, body| {
+			let offset = body["offset"].as_u64().unwrap_or(0) as usize;
+			let limit = body["limit"].as_u64().unwrap_or(0) as usize;
+			let mut combined = Vec::new();
+			for bytes in state.layer_entries.values() {
+				combined.extend_from_slice(bytes);
+			}
+			let end = combined.len().min(offset.saturating_add(limit));
+			let slice = &combined[offset.min(end)..end];
+			reply(json!({"data": STANDARD.encode(slice)}))
 		});
 		self.route("/v2/layer/release", |_, _| reply(json!({"released":true})));
+		self.route("/v2/pods/delete", |state, body| {
+			if let Some(pod_id) = body["placement"]["pod_id"].as_str() {
+				state.pods.remove(pod_id);
+			}
+			state.deleted_pods.push(body["scratch_space_id"].clone());
+			reply(json!({"deleted":true}))
+		});
 		self.route("/v2/commands/submit", |state, body| {
 			if let Some(answer) = &state.submit_error {
 				return error(answer.clone());
@@ -479,9 +611,15 @@ impl FakeRunner {
 				"truncated": state.manifest_truncated}))
 		});
 		self.route("/v2/files/read", |state, body| {
+			if let Some(answer) = state.read_error.take() {
+				return error(answer);
+			}
 			let Some(bytes) = state.files.get(body["path"].as_str().unwrap_or_default()) else {
 				return error(refusal(409, "file_error"));
 			};
+			if let Some(started) = state.read_started.take() {
+				let _ = started.send(());
+			}
 			let offset = body["offset"].as_u64().unwrap_or(0) as usize;
 			let limit = body["limit"].as_u64().unwrap_or(0) as usize;
 			let end = bytes.len().min(offset + limit);
@@ -518,6 +656,9 @@ impl FakeRunner {
 			reply(json!({"size": size}))
 		});
 		self.route("/v2/files/patch", |state, body| {
+			if body["apply"] == true {
+				state.applied_patches += 1;
+			}
 			let patch = body["patch"].as_str().unwrap_or_default();
 			let mut changed = vec![];
 			let mut current: Option<String> = None;

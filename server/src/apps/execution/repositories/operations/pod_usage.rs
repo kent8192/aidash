@@ -37,8 +37,10 @@ impl PodUsageRepository for Repository<'_> {
 			.await?;
 		let page: Page = serde_json::from_value(page)?;
 		if health["instance"].as_str() != Some(page.instance.to_string().as_str()) {
-			return Err(Error::External(
-				"allocation journal identity unavailable".into(),
+			return Err(Error::upstream(
+				aidash_application::upstream::Service::Runner,
+				"read allocation journal",
+				"allocation journal identity unavailable",
 			));
 		}
 		crate::apps::execution::models::runner_allocation_journal::confirm(
@@ -51,10 +53,13 @@ impl PodUsageRepository for Repository<'_> {
 		let next_after = if page.next_after.is_empty() {
 			None
 		} else {
-			Some(
-				Uuid::parse_str(&page.next_after)
-					.map_err(|_| Error::External("invalid allocation cursor".into()))?,
-			)
+			Some(Uuid::parse_str(&page.next_after).map_err(|_| {
+				Error::upstream(
+					aidash_application::upstream::Service::Runner,
+					"read allocation journal",
+					"invalid allocation cursor",
+				)
+			})?)
 		};
 		Ok(AllocationPage {
 			instance: page.instance,
@@ -77,8 +82,10 @@ impl PodUsageRepository for Repository<'_> {
 		if ack
 			!= json!({"allocation_id":receipt.allocation_id,"instance":receipt.runner_instance,"digest":receipt.digest,"acknowledged":true})
 		{
-			return Err(Error::External(
-				"allocation acknowledgement identity mismatch".into(),
+			return Err(Error::upstream(
+				aidash_application::upstream::Service::Runner,
+				"acknowledge allocation",
+				"allocation acknowledgement identity mismatch",
 			));
 		}
 		Ok(())

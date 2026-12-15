@@ -82,7 +82,11 @@ impl PodUsageRepository for Repository {
 	async fn deliver_allocation(&self, event: crate::usage::PodTime) -> Result<()> {
 		self.calls.lock().unwrap().push("sink");
 		if self.sink_fails == Some(event.tenant.as_str()) {
-			return Err(crate::Error::External("sink unavailable".into()));
+			return Err(crate::Error::upstream(
+				crate::upstream::Service::Cloud,
+				"deliver allocation",
+				"sink unavailable",
+			));
 		}
 		self.events.lock().unwrap().push(event);
 		Ok(())
@@ -94,7 +98,11 @@ impl PodUsageRepository for Repository {
 			.unwrap()
 			.push(receipt.allocation_id);
 		if self.ack_fails == Some(receipt.allocation_id) {
-			return Err(crate::Error::External("ack unavailable".into()));
+			return Err(crate::Error::upstream(
+				crate::upstream::Service::Cloud,
+				"acknowledge allocation",
+				"ack unavailable",
+			));
 		}
 		self.acknowledged
 			.lock()

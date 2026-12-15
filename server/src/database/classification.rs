@@ -130,6 +130,9 @@ use Classification::{DeploymentWide, TenantOwned};
 /// Every table the Community migrations create, grouped by app.
 pub const TABLES: &[Table] = &[
 	// execution
+	table("execution", "subnode_journal_events", TenantOwned),
+	table("execution", "subnode_journal_items", TenantOwned),
+	table("execution", "subnode_journal_participants", TenantOwned),
 	table("execution", "drive_job_blobs", TenantOwned),
 	table("execution", "drive_read_dependencies", TenantOwned),
 	table("execution", "drive_snapshot_pins", TenantOwned),
@@ -152,7 +155,10 @@ pub const TABLES: &[Table] = &[
 	table("execution", "execution_task_pods", TenantOwned),
 	table("execution", "execution_task_layers", TenantOwned),
 	table("execution", "execution_space_base_blobs", TenantOwned),
+	table("execution", "execution_layer_captures", TenantOwned),
 	table("execution", "execution_layer_checkpoints", TenantOwned),
+	table("execution", "execution_task_layer_sources", TenantOwned),
+	table("execution", "execution_task_capacity_waits", TenantOwned),
 	table("execution", "execution_space_base_versions", TenantOwned),
 	table("execution", "core_objects", TenantOwned),
 	table("execution", "core_previews", TenantOwned),
@@ -168,9 +174,11 @@ pub const TABLES: &[Table] = &[
 	audit("execution", "egress_usage_daily"),
 	table("execution", "egress_scope_connections", TenantOwned),
 	table("execution", "egress_run_revocations", TenantOwned),
+	table("execution", "workload_egress_credentials", TenantOwned),
 	table("execution", "agent_plugin_data", TenantOwned),
 	table("execution", "egress_scope_events", TenantOwned),
 	table("execution", "egress_scope_refusals", TenantOwned),
+	table("execution", "external_agent_exchanges", TenantOwned),
 	table("execution", "core_quotas", TenantOwned),
 	// The Deployment's row and Deployment Administrators' per-Tenant overrides (#1168).
 	named("execution", "core_capacity_limits"),
@@ -213,8 +221,6 @@ pub const TABLES: &[Table] = &[
 	table("execution", "inference_progress", TenantOwned),
 	table("execution", "inference_usage", TenantOwned),
 	table("execution", "model_calls", TenantOwned),
-	// external ACP agent exchanges, owned by their Run
-	table("execution", "external_agent_exchanges", TenantOwned),
 	table("execution", "invocations", TenantOwned),
 	// recorded ends of Research account holders' agreements (ADR 0058)
 	table("execution", "run_activations", TenantOwned),
@@ -302,6 +308,11 @@ pub const TABLES: &[Table] = &[
 		"bootstrap_deployment_administrator_reservations",
 		DeploymentWide,
 	),
+	table(
+		"identity",
+		"deployment_administrator_tokens",
+		DeploymentWide,
+	),
 	// Deployment Administrator grants
 	table(
 		"identity",
@@ -336,6 +347,9 @@ pub const TABLES: &[Table] = &[
 	// Node names are never reused and name the receiving Node's Tenant before
 	// any scope opens (#241)
 	table("identity", "node_names", DeploymentWide),
+	table("identity", "cell_directory_cells", DeploymentWide),
+	table("identity", "cell_node_copies", TenantOwned),
+	table("identity", "cell_home_revisions", TenantOwned),
 	table("identity", "nodes", TenantOwned),
 	// Deletion history outlives Node data and is expired by the audit sweep.
 	audit("identity", "node_deletions"),
@@ -457,6 +471,11 @@ pub const TABLES: &[Table] = &[
 	table("registry", "agent_knowledge_texts", TenantOwned),
 	table("registry", "agent_plugin_copies", TenantOwned),
 	table("registry", "marketplace_plugin_recalls", DeploymentWide),
+	table(
+		"marketplace",
+		"marketplace_playbook_recalls",
+		DeploymentWide,
+	),
 	table("registry", "agent_test_limits", TenantOwned),
 	table("registry", "agent_test_profiles", TenantOwned),
 	table("registry", "agent_test_sessions", TenantOwned),
@@ -480,15 +499,20 @@ pub const TABLES: &[Table] = &[
 	table("workspaces", "duty_script_versions", TenantOwned),
 	table("workspaces", "duty_script_runs", TenantOwned),
 	table("workspaces", "duty_deliveries", TenantOwned),
-	table("workspaces", "duty_pending_events", TenantOwned),
+	table("workspaces", "duty_delayed_events", TenantOwned),
+	table("workspaces", "duty_webhook_secret_deletions", TenantOwned),
+	table("workspaces", "duty_plan_waits", TenantOwned),
 	table("workspaces", "scratch_spaces", TenantOwned),
 	table("workspaces", "scratch_space_settings", TenantOwned),
 	table("workspaces", "scratch_space_members", TenantOwned),
 	table("workspaces", "messages", TenantOwned),
 	table("workspaces", "message_file_versions", TenantOwned),
 	table("workspaces", "task_dependencies", TenantOwned),
+	table("workspaces", "task_plan_node_stops", TenantOwned),
+	table("workspaces", "task_plan_revisions", TenantOwned),
 	table("workspaces", "tasks", TenantOwned),
 	table("workspaces", "threads", TenantOwned),
+	table("workspaces", "thread_queue_limits", TenantOwned),
 ];
 
 #[cfg(test)]

@@ -400,7 +400,7 @@ fn shape(history: &[NativeMessage]) -> Vec<String> {
 			NativeMessage::ProviderActivity { .. } => "provider_activity".into(),
 			NativeMessage::Exposure { .. } => "exposure".into(),
 			NativeMessage::Human { .. } => "human".into(),
-			NativeMessage::Data { envelope } => format!("data:{:?}", envelope.source),
+			NativeMessage::Data { envelope, .. } => format!("data:{:?}", envelope.source),
 			NativeMessage::Assistant {
 				tool_calls, text, ..
 			} => format!(
@@ -517,6 +517,7 @@ fn elided_results_keep_their_call_id() {
 	let NativeMessage::Tool {
 		tool_call_id,
 		envelope,
+		..
 	} = &native.history[1]
 	else {
 		panic!("expected a tool message")
@@ -703,6 +704,57 @@ fn goal_feedback_survives_turns_with_tools() {
 }
 
 #[test]
+fn a_saved_summary_closes_its_requirement_before_the_next_model_turn() {
+	let marker = ContextEvent::RunMessageSummaryRequired {
+		through_seq: 577,
+		max_bytes: None,
+		reason: None,
+	};
+	let mut run = context(vec![marker.clone()]);
+	let catch_up = json!({
+		"agent_state": {"phase": "THINKING"},
+		HARNESS_REQUIREMENTS: {"turn_instructions": ["Return only the updated summary."]},
+	});
+	assert!(record_step_state(&mut run, &catch_up));
+	let previous = run.history.clone();
+
+	// The harness commits the summary without appending an Assistant event.
+	run.run_message_summary = "Continue the independent review.".into();
+	run.run_message_summary_seq = 577;
+	let ordinary = json!({
+		"agent_state": {"phase": "THINKING"},
+		HARNESS_REQUIREMENTS: {"turn_instructions": ["Resume the task."]},
+	});
+	let pending = request_messages_unrecorded(&run, &ordinary);
+	assert!(record_step_state(&mut run, &ordinary));
+	let recorded = request_messages_unrecorded(&run, &ordinary);
+	assert_eq!(pending, recorded);
+	assert_eq!(run.history[..previous.len()], previous);
+	let last = recorded.last().unwrap();
+	let harness: Envelope =
+		serde_json::from_str(last["content"][1]["text"].as_str().unwrap()).unwrap();
+	assert_eq!(harness.trust, Trust::Aidash);
+	assert_eq!(harness.content, ordinary[HARNESS_REQUIREMENTS]);
+}
+
+#[test]
+fn a_saved_summary_leaves_later_and_unrelated_requirements_open() {
+	let summary = |through_seq| ContextEvent::RunMessageSummaryRequired {
+		through_seq,
+		max_bytes: None,
+		reason: None,
+	};
+	let read = ContextEvent::RunMessageReadRequired {
+		message_ids: vec![uuid::Uuid::from_u128(1)],
+	};
+	let mut run = context(vec![summary(2), read.clone(), summary(4)]);
+	run.run_message_summary = "Check the first two inputs.".into();
+	run.run_message_summary_seq = 3;
+	let native = native_context(&run, &json!({"agent_state": {"step": 2}}));
+	assert_eq!(last_state(&native)["markers"], json!([read, summary(4)]));
+}
+
+#[test]
 fn a_turn_that_renders_nothing_answers_no_marker() {
 	// Arrange: the response's only call was deferred before it ran.
 	let marker = ContextEvent::RunMessageSummaryRequired {
@@ -732,7 +784,7 @@ fn setting_request_answers_reach_inference_as_person_data() {
 		response: response.clone(),
 	}]);
 	let native = native_context(&context, &json!({}));
-	let NativeMessage::Data { envelope } = &native.history[0] else {
+	let NativeMessage::Data { envelope, .. } = &native.history[0] else {
 		panic!("expected person data")
 	};
 	assert_eq!(envelope.trust, Trust::Data);
@@ -827,12 +879,14 @@ fn the_invariant_rejects_partial_turns_and_orphan_results() {
 			reasoning: None,
 		},
 		NativeMessage::Tool {
+			media: Vec::new(),
 			tool_call_id: "a".into(),
 			envelope: tool_envelope(1, &call("a"), json!({})),
 		},
 	];
 	assert!(check_model_turns(&partial).is_err());
 	let orphan = vec![NativeMessage::Tool {
+		media: Vec::new(),
 		tool_call_id: "a".into(),
 		envelope: tool_envelope(1, &call("a"), json!({})),
 	}];
@@ -1502,6 +1556,181 @@ fn changed_page_counts_record_a_new_step_state() {
 	assert_eq!(last["thread_pages"]["events"]["total"], json!(3));
 }
 
+/// A call whose argument text did not parse is replayed with `{}`: some
+/// providers reject a history whose arguments are not JSON, and the text is
+/// kept for people only (#1193).
+#[test]
+fn an_unparsed_call_is_replayed_without_its_text() {
+	// Arrange
+	let broken = ToolCall::from_provider_text(
+		"bad".into(),
+		"workspace_read".into(),
+		r#"{"kind":"task","id":"secret-draft"#,
+	);
+	let error = broken.unparsed_arguments().unwrap().to_owned();
+	let mut context = context(vec![
+		assistant(1, "", &["bad"]),
+		ContextEvent::tool(broken, json!({"error": error})),
+	]);
+
+	// Act
+	let messages = request_messages(&mut context, &json!({}));
+
+	// Assert
+	let call = messages
+		.iter()
+		.find_map(|message| message["tool_calls"].get(0))
+		.expect("the assistant turn carries the call");
+	assert_eq!(call["function"]["arguments"], "{}");
+	assert!(
+		!serde_json::to_string(&messages)
+			.unwrap()
+			.contains("secret-draft")
+	);
+}
+
+#[test]
+fn page_images_replay_at_their_tool_result_in_all_transports() {
+	use crate::{
+		media::{MediaReference, ModelMedia, PageImageSelection},
+		provider::{ContentPart, ModelRequest, responses},
+	};
+	let mut run = context(vec![
+		assistant(1, "", &["read", "other"]),
+		tool("read"),
+		tool("other"),
+	]);
+	let ContextEvent::Tool { media, .. } = &mut run.history[1].event else {
+		panic!("page read");
+	};
+	*media = Some(Box::new(MediaReference {
+		selection: ModelMedia::PageImage(PageImageSelection {
+			visual: None,
+			thread_attachment: None,
+			page_image: "a".repeat(64),
+			page: 12,
+			source_path: "books/x.pdf".into(),
+			source_digest: "b".repeat(64),
+			drive_entry: None,
+			reference_document: None,
+		}),
+		name: "Page 12 of books/x.pdf".into(),
+		audio: false,
+	}));
+	let key = run.history[1].media().next().unwrap().key;
+	let build = |run: &Context| ModelRequest {
+		context: crate::provider::ModelContext::Native(native_context(run, &Value::Null)),
+		content_parts: vec![
+			ContentPart::Text("Page 12 of books/x.pdf".into()),
+			ContentPart::Image {
+				media_type: "image/png".into(),
+				bytes: b"\x89PNG\r\n\x1a\nfixture".to_vec(),
+			},
+		],
+		media_anchors: [(key, 0..2)].into(),
+		cache_breakpoints: true,
+		..Default::default()
+	};
+	let first = build(&run);
+	run.push(assistant(2, "Later answer", &[]));
+	let later = build(&run);
+	let chat = |request: &ModelRequest| {
+		let body = request.input_body();
+		let messages = body["messages"].as_array().unwrap();
+		let anchor = messages
+			.iter()
+			.position(|message| message["tool_call_id"] == "read")
+			.unwrap();
+		assert_eq!(messages[anchor + 1]["tool_call_id"], "other");
+		let parts = messages[anchor + 2]["content"].as_array().unwrap();
+		assert_eq!(parts[1]["type"], "image_url");
+		assert!(parts[1].get("cache_control").is_none());
+		parts[1].clone()
+	};
+	assert_eq!(chat(&first), chat(&later));
+
+	for request in [&first, &later] {
+		let body = responses::encoded_input_body(request).unwrap();
+		let input = body["input"].as_array().unwrap();
+		let result = input
+			.iter()
+			.find(|item| item["type"] == "function_call_output" && item["call_id"] == "read")
+			.unwrap();
+		assert_eq!(result["output"][2]["type"], "input_image");
+		let body = responses::encoded_openrouter_input_body(request).unwrap();
+		let input = body["input"].as_array().unwrap();
+		let other = input
+			.iter()
+			.position(|item| item["type"] == "function_call_output" && item["call_id"] == "other")
+			.unwrap();
+		assert_eq!(input[other + 1]["role"], "user");
+		assert_eq!(input[other + 1]["content"][1]["type"], "input_image");
+	}
+
+	let mut text_only = later;
+	text_only.content_parts.clear();
+	text_only.media_anchors.clear();
+	let wire = text_only.input_body().to_string();
+	assert!(!wire.contains("image_url"));
+	assert!(wire.contains("Page 12 of books/x.pdf: image left out"));
+	assert!(!serde_json::to_string(&first).unwrap().contains("base64"));
+
+	run.history.drain(..3);
+	let wire = build(&run).input_body().to_string();
+	assert!(
+		!wire.contains("image_url"),
+		"folded media must not move to the trailing message"
+	);
+}
+
+#[test]
+fn run_message_attachment_stays_inside_its_evidence_message() {
+	use crate::{
+		media::{MediaReference, ModelMedia, ThreadAttachmentSelection},
+		provider::{ContentPart, ModelRequest},
+	};
+	let mut run = Context::default();
+	let mut pinned = json!({"run_messages": [{"seq":1,"content":"Inspect this attachment"}]});
+	record_evidence_with_media(
+		&mut run,
+		&mut pinned,
+		0,
+		&[(
+			1,
+			MediaReference {
+				selection: ModelMedia::ThreadAttachment(ThreadAttachmentSelection {
+					attachment_id: uuid::Uuid::from_u128(1),
+					message_id: uuid::Uuid::from_u128(2),
+					expected_digest: "digest".into(),
+					wav: false,
+				}),
+				name: "capture.png".into(),
+				audio: false,
+			},
+		)],
+	);
+	let key = run.history[0].media().next().unwrap().key;
+	run.push(assistant(1, "Later answer", &[]));
+	let request = ModelRequest {
+		context: crate::provider::ModelContext::Native(native_context(&run, &Value::Null)),
+		content_parts: vec![ContentPart::Image {
+			media_type: "image/png".into(),
+			bytes: b"\x89PNG\r\n\x1a\nfixture".to_vec(),
+		}],
+		media_anchors: [(key, 0..1)].into(),
+		..Default::default()
+	};
+	let body = request.input_body();
+	let messages = body["messages"].as_array().unwrap();
+	let evidence = messages
+		.iter()
+		.position(|message| message.to_string().contains("Inspect this attachment"))
+		.unwrap();
+	assert_eq!(messages[evidence]["role"], "user");
+	assert_eq!(messages[evidence]["content"][1]["type"], "image_url");
+	assert_eq!(messages[evidence + 1]["role"], "assistant");
+}
+
 fn exposure_entry(generation: u32, name: &str) -> ContextEvent {
 	ContextEvent::ExposureEntry {
 		entry: crate::exposure::ExposureEntry {
@@ -1647,7 +1876,7 @@ fn grouped_step_states_and_evidence_render_as_one_range_while_preserving_identit
 			"tool:x"
 		]
 	);
-	let NativeMessage::Data { envelope } = &native.history[0] else {
+	let NativeMessage::Data { envelope, .. } = &native.history[0] else {
 		panic!("expected grouped range message");
 	};
 	assert_eq!(envelope.trust, Trust::Data);
@@ -1709,7 +1938,12 @@ fn summary_continuation_prefix_matches_grouped_history() {
 	run.push(tool("b"));
 	let through_seq = run.history[3].seq;
 	let pinned = json!({"task": {"id": "t"}});
-	let main = native_context(&run, &pinned).chat_messages(std::iter::empty(), false);
+	let main = native_context(&run, &pinned).chat_messages(
+		std::iter::empty(),
+		&Default::default(),
+		false,
+		false,
+	);
 	let continuation = summary_continuation(
 		&run,
 		&pinned,
@@ -1717,7 +1951,7 @@ fn summary_continuation_prefix_matches_grouped_history() {
 		json!({"call_ids": ["a"]}),
 		"Summarize",
 	)
-	.chat_messages(std::iter::empty(), false);
+	.chat_messages(std::iter::empty(), &Default::default(), false, false);
 	assert_eq!(
 		&continuation[..continuation.len() - 1],
 		&main[..continuation.len() - 1]

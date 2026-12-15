@@ -4,6 +4,10 @@ use crate::{Error, Result};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+pub fn is_release_skill(entry: &Entry) -> bool {
+	entry.kind == "skill" && super::bindings::builtin_skills::contains(&entry.id, &entry.version)
+}
+
 pub fn skill_files(entry: &Entry) -> Result<Vec<SkillFile>> {
 	let files: Vec<SkillFile> = serde_json::from_value(
 		entry
@@ -100,6 +104,7 @@ pub fn validate_override_keys(kind: &str, overrides: &Value) -> Result<()> {
 			"remove_default",
 			"exposure",
 		],
+		"external_agent" => &["harness", "model", "guidance"],
 		"model" => &[
 			"provider",
 			"model_id",
@@ -114,7 +119,7 @@ pub fn validate_override_keys(kind: &str, overrides: &Value) -> Result<()> {
 			"streaming",
 			"stream_stall_timeout_secs",
 		],
-		"bundle" | "source" | "external_service" => &[],
+		"bundle" | "source" | "external_service" | "playbook" => &[],
 		"skill" => &["instructions"],
 		// ToolConfig uses a tagged, deny_unknown_fields contract. The merged
 		// effective configuration is validated by Registry before any write.
@@ -132,6 +137,7 @@ pub fn validate_override_keys(kind: &str, overrides: &Value) -> Result<()> {
 /// Public Registry kinds that may be registered and listed.
 pub const REGISTRY_KINDS: &[&str] = &[
 	"agent",
+	"external_agent",
 	"model",
 	"tool",
 	"skill",
@@ -139,6 +145,7 @@ pub const REGISTRY_KINDS: &[&str] = &[
 	"bundle",
 	"source",
 	"external_service",
+	"playbook",
 ];
 
 pub fn registry_kind(kind: &str) -> bool {
@@ -176,7 +183,7 @@ pub fn validate_metadata(e: &Entry, local: bool) -> Result<()> {
 		.map_err(|_| Error::Invalid("version must be semantic versioning".into()))?;
 	// Reserve the largest valid Node address, `/agents/`, and `@`. Every accepted
 	// agent must fit the 256-byte authorization subject limit.
-	if e.kind == "agent"
+	if matches!(e.kind.as_str(), "agent" | "external_agent")
 		&& e.id.len() + e.version.len()
 			> 256 - crate::nodes::NodeAddress::MAX_LEN - "/agents/@".len()
 	{

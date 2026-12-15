@@ -189,7 +189,7 @@ impl MappingWrite for Write {
 	async fn history(&mut self, _: &Mapping) -> Result<()> {
 		self.repository.called("history");
 		if self.repository.history_failed {
-			Err(Error::External("history unavailable".into()))
+			Err(Error::Internal("history unavailable".into()))
 		} else {
 			Ok(())
 		}
@@ -333,7 +333,7 @@ async fn failed_history_prevents_commit(mut repository: Repository, input: PeerM
 	repository.history_failed = true;
 	assert!(matches!(
 		write(&repository, "tenant", input).await,
-		Err(Error::External(_))
+		Err(Error::Internal(_))
 	));
 	assert_eq!(
 		repository.calls(),

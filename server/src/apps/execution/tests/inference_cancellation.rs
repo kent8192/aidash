@@ -3,6 +3,7 @@
 mod common;
 
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_domain::{Run, RunPhase};
 use aidash_server::harness::Harness;
 use common::*;
 use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
@@ -145,6 +146,25 @@ async fn releasable_provider(
 	}
 }
 
+// The handoff wakes a parked Participant before the worker starts its Task.
+async fn advance_to_inference(harness: &Harness, mut run: Run) -> Run {
+	while matches!(run.phase(), RunPhase::Waiting | RunPhase::Ready) {
+		assert!(
+			harness.worker_once().await.unwrap(),
+			"no due Run while the Agent was {:?}",
+			run.phase()
+		);
+		run = harness
+			.federation
+			.store
+			.run(&TEST_FIXTURE, run.id)
+			.await
+			.unwrap();
+	}
+	assert_eq!(run.phase(), RunPhase::Thinking);
+	run
+}
+
 async fn cancel_stalled_inference(
 	fixture: common::ApplicationFixture,
 	mut server: StalledProvider,
@@ -153,23 +173,11 @@ async fn cancel_stalled_inference(
 	let app = fixture.application;
 	// The fixture uses separate notification objects for controller and worker.
 
-	let (_, subject_token, scoped_task) = bootstrap(&f, &app, &server.endpoint).await;
-	let (token, task_id) = (subject_token, scoped_task.to_string());
-	let (status, claimed) = request(
-		&app,
-		&token,
-		"POST",
-		&format!("/api/tasks/{task_id}/claim"),
-		json!({"revision":0,"agent":{"id":"research","version":"1.0.0"}}),
-	)
-	.await;
-	assert_eq!(status, 200, "{claimed}");
+	let (_, token, handoff) = bootstrap_conducted(&f, &app, &server.endpoint, None, None).await;
 	let harness = Harness {
 		federation: f.clone(),
 	};
-	assert!(harness.worker_once().await.unwrap());
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
-	assert_eq!(run.phase().as_str(), "THINKING");
+	let run = advance_to_inference(&harness, handoff.agent_run).await;
 
 	let mut workers = JoinSet::new();
 	let worker = harness.clone();
@@ -263,22 +271,12 @@ async fn model_completion_save_cannot_overwrite_a_committed_cancellation(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, subject_token, task_id) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, claimed) = request(
-		&app,
-		&subject_token,
-		"POST",
-		&format!("/api/tasks/{task_id}/claim"),
-		json!({"revision":0,"agent":{"id":"research","version":"1.0.0"}}),
-	)
-	.await;
-	assert_eq!(status, 200, "{claimed}");
+	let (_, _token, handoff) =
+		bootstrap_conducted(&f, &app, "http://127.0.0.1:9", None, None).await;
 	let harness = Harness {
 		federation: f.clone(),
 	};
-	assert!(harness.worker_once().await.unwrap());
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
-	assert_eq!(run.phase().as_str(), "THINKING");
+	let run = advance_to_inference(&harness, handoff.agent_run).await;
 	let worker = uuid::Uuid::new_v4();
 	let mut leased = f
 		.store
@@ -286,6 +284,16 @@ async fn model_completion_save_cannot_overwrite_a_committed_cancellation(
 		.await
 		.unwrap()
 		.unwrap();
+	assert_eq!(leased.id, run.id);
+	// Include the handoff in the request so only cancellation can reject this response.
+	let included_input_seq = f
+		.store
+		.run_inputs(&TEST_FIXTURE, run.id)
+		.await
+		.unwrap()
+		.last()
+		.expect("handoff input")
+		.seq;
 	f.store
 		.control(
 			&TEST_FIXTURE,
@@ -297,13 +305,18 @@ async fn model_completion_save_cannot_overwrite_a_committed_cancellation(
 
 	leased.state = aidash_server::domain::RunState::ToolCall(Box::new(common::tool_call(json!({
 		"response":{"text":"must not be published","tool_calls":[]},
-		"cursor":0
+		"cursor":0,
+		"included_input_seq":included_input_seq
 	}))));
 	let saved = f
 		.store
 		.save_run(&TEST_FIXTURE, &leased, worker, "model.completed")
 		.await;
-	assert!(matches!(saved, Err(aidash_server::Error::Conflict(_))));
+	assert!(
+		matches!(saved, Err(aidash_server::Error::Conflict(_))),
+		"unexpected save result: {:?}",
+		saved.map(|run| run.phase())
+	);
 	let current = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
 	assert_eq!(current.control.as_str(), "CANCELLED");
 	assert_eq!(current.phase().as_str(), "THINKING");
@@ -333,22 +346,11 @@ async fn credential_revocation_can_finish_during_inference_and_blocks_result(
 	let (f, url, schema) = fixture.runtime.parts();
 	let mut server = releasable_provider;
 	let app = fixture.application;
-	let (_, subject_token, task_id) = bootstrap(&f, &app, &server.endpoint).await;
-	let (status, claimed) = request(
-		&app,
-		&subject_token,
-		"POST",
-		&format!("/api/tasks/{task_id}/claim"),
-		json!({"revision":0,"agent":{"id":"research","version":"1.0.0"}}),
-	)
-	.await;
-	assert_eq!(status, 200, "{claimed}");
+	let (_, _token, handoff) = bootstrap_conducted(&f, &app, &server.endpoint, None, None).await;
 	let harness = Harness {
 		federation: f.clone(),
 	};
-	assert!(harness.worker_once().await.unwrap());
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
-	assert_eq!(run.phase().as_str(), "THINKING");
+	let run = advance_to_inference(&harness, handoff.agent_run).await;
 	let control_application_name: String = sqlx::query_scalar(
 		&Query::select()
 			.expr(Expr::cust("current_setting('application_name')"))
@@ -483,22 +485,13 @@ async fn model_infer_policy_revocation_during_inference_blocks_result(
 	let (f, url, schema) = fixture.runtime.parts();
 	let mut server = releasable_provider;
 	let app = fixture.application;
-	let (mut policy, subject_token, task_id) = bootstrap(&f, &app, &server.endpoint).await;
-	let deployment_administrator_token = f.config.api_token.clone();
-	let (status, claimed) = request(
-		&app,
-		&subject_token,
-		"POST",
-		&format!("/api/tasks/{task_id}/claim"),
-		json!({"revision":0,"agent":{"id":"research","version":"1.0.0"}}),
-	)
-	.await;
-	assert_eq!(status, 200, "{claimed}");
+	let (mut policy, _token, handoff) =
+		bootstrap_conducted(&f, &app, &server.endpoint, None, None).await;
+	let deployment_administrator_token = common::administrator_token(&f.store.pool).await;
 	let harness = Harness {
 		federation: f.clone(),
 	};
-	assert!(harness.worker_once().await.unwrap());
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = advance_to_inference(&harness, handoff.agent_run).await;
 	let mut workers = JoinSet::new();
 	let worker = harness.clone();
 	workers.spawn(async move { worker.worker_once().await });
@@ -558,21 +551,11 @@ async fn inference_completion_waits_for_visibility_gate_reacquisition(
 	let (f, url, schema) = fixture.runtime.parts();
 	let mut server = releasable_provider;
 	let app = fixture.application;
-	let (_, subject_token, task_id) = bootstrap(&f, &app, &server.endpoint).await;
-	let (status, claimed) = request(
-		&app,
-		&subject_token,
-		"POST",
-		&format!("/api/tasks/{task_id}/claim"),
-		json!({"revision":0,"agent":{"id":"research","version":"1.0.0"}}),
-	)
-	.await;
-	assert_eq!(status, 200, "{claimed}");
+	let (_, _token, handoff) = bootstrap_conducted(&f, &app, &server.endpoint, None, None).await;
 	let harness = Harness {
 		federation: f.clone(),
 	};
-	assert!(harness.worker_once().await.unwrap());
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = advance_to_inference(&harness, handoff.agent_run).await;
 	let mut workers = JoinSet::new();
 	let worker = harness.clone();
 	workers.spawn(async move { worker.worker_once().await });
@@ -640,21 +623,11 @@ async fn inference_result_is_retried_after_atomic_commit_during_provider_wait(
 	let (f, url, schema) = fixture.runtime.parts();
 	let mut server = releasable_provider;
 	let app = fixture.application;
-	let (_, subject_token, task_id) = bootstrap(&f, &app, &server.endpoint).await;
-	let (status, claimed) = request(
-		&app,
-		&subject_token,
-		"POST",
-		&format!("/api/tasks/{task_id}/claim"),
-		json!({"revision":0,"agent":{"id":"research","version":"1.0.0"}}),
-	)
-	.await;
-	assert_eq!(status, 200, "{claimed}");
+	let (_, _token, handoff) = bootstrap_conducted(&f, &app, &server.endpoint, None, None).await;
 	let harness = Harness {
 		federation: f.clone(),
 	};
-	assert!(harness.worker_once().await.unwrap());
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = advance_to_inference(&harness, handoff.agent_run).await;
 	let mut workers = JoinSet::new();
 	let worker = harness.clone();
 	workers.spawn(async move { worker.worker_once().await });
@@ -778,7 +751,7 @@ fn controller_runtime(
 fn lease_application(
 	#[from(long_lease_runtime)] _runtime: common::RuntimeFuture,
 	#[from(common::native_application)]
-	#[with(aidash_server::http::Settings::default(), aidash_server::sse::Service::new(aidash_server::sse::Settings::default()), Arc::new(|router| router), _runtime.clone())]
+	#[with(aidash_server::http::Settings::from_env().unwrap_or_default(), aidash_server::sse::Service::new(aidash_server::sse::Settings::default()), Arc::new(|router| router), _runtime.clone())]
 	application: common::ApplicationFuture,
 ) -> common::ApplicationFuture {
 	application
@@ -790,7 +763,7 @@ fn cancellation_application(
 	#[with(runtime.clone())]
 	_controller: common::RuntimeFuture,
 	#[from(common::native_application)]
-	#[with(aidash_server::http::Settings::default(), aidash_server::sse::Service::new(aidash_server::sse::Settings::default()), Arc::new(|router| router), _controller.clone())]
+	#[with(aidash_server::http::Settings::from_env().unwrap_or_default(), aidash_server::sse::Service::new(aidash_server::sse::Settings::default()), Arc::new(|router| router), _controller.clone())]
 	application: common::ApplicationFuture,
 ) -> common::ApplicationFuture {
 	async move {

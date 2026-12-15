@@ -65,7 +65,11 @@ def main():
         def run(command, *, timeout=300):
             result = subprocess.run(command, cwd=ROOT, env=environment, capture_output=True, text=True, timeout=timeout)
             if result.returncode:
-                raise RuntimeError(f"Command failed: {' '.join(command)}\n{result.stderr[-4000:]}")
+                raise RuntimeError(
+                    f"Command failed: {' '.join(command)}\n"
+                    f"stdout:\n{result.stdout[-12000:]}\n"
+                    f"stderr:\n{result.stderr[-12000:]}"
+                )
             return result.stdout
 
         def compose(*arguments, profiles=("auth", "marketplace"), timeout=300):

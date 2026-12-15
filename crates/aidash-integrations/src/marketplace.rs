@@ -4,6 +4,7 @@ use crate::{Error, Result};
 use aidash_application::ports::registry::{
 	AgentPluginSource, FetchedPlugin, PluginFetch, PluginImportRequest,
 };
+use aidash_application::upstream::Service;
 use aidash_domain::{
 	agent_plugin::PluginFile,
 	marketplace::distribution::{Artifact, Recall},
@@ -52,7 +53,13 @@ impl Client {
 	async fn secret(&self) -> Result<secrecy::SecretString> {
 		let bytes = tokio::fs::read(&self.connection.secret_file)
 			.await
-			.map_err(|_| Error::External("Marketplace Connection secret unavailable".into()))?;
+			.map_err(|_| {
+				Error::upstream(
+					Service::Marketplace,
+					"call Marketplace",
+					"Marketplace Connection secret unavailable",
+				)
+			})?;
 		if bytes.len() > 8192 {
 			return Err(Error::Invalid(
 				"invalid Marketplace Connection secret".into(),
@@ -83,8 +90,13 @@ impl Client {
 			.await
 			.map_err(crate::http_error)?;
 		let bytes = bounded(response).await?;
-		let value: Recalls = serde_json::from_slice(&bytes)
-			.map_err(|_| Error::External("invalid Marketplace Recall response".into()))?;
+		let value: Recalls = serde_json::from_slice(&bytes).map_err(|_| {
+			Error::upstream(
+				Service::Marketplace,
+				"call Marketplace",
+				"invalid Marketplace Recall response",
+			)
+		})?;
 		Ok(value.recalls)
 	}
 }
@@ -94,7 +106,11 @@ async fn bounded(mut response: reqwest::Response) -> Result<Vec<u8>> {
 		return Err(Error::Forbidden);
 	}
 	if !response.status().is_success() {
-		return Err(Error::External("Marketplace request refused".into()));
+		return Err(Error::upstream(
+			Service::Marketplace,
+			"call Marketplace",
+			"Marketplace request refused",
+		));
 	}
 	if response
 		.content_length()

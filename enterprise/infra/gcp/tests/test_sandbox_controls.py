@@ -29,7 +29,7 @@ class ControlContracts(unittest.TestCase):
         def sa(name):
             return name + '@' + self.app + '.iam.gserviceaccount.com'
         self.bootstrap = {'configuration': {'value': {'project_id': self.app, 'deploy_service_account': sa('aidash-deploy'), 'broker_service_accounts': {'test': sa('aidash-test-broker')}}}}
-        self.environments = {'environments': {'value': {'test': {'server_service_account': sa('adactualhash-server'), 'worker_service_account': sa('adactualhash-worker'),
+        self.environments = {'environments': {'value': {'test': {'server_service_account': sa('adactualhash-server'), 'worker_service_account': sa('adactualhash-worker'), 'egress_service_account': sa('adactualhash-egress'),
             'node_pool': 'aidash-test-123456789abc', 'byok_project_id': self.m['projects']['byok']['id'],
             'gcip': {'tenant_bindings': {'tenant-A': 'sandbox-own', 'tenant-B': 'sandbox-other'}}}}}}
         self.pool = {'config': {'serviceAccount': sa('actual-configured-node')}}

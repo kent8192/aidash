@@ -57,7 +57,7 @@ impl CatalogMutation for Fixture {
 			reference.id, reference.version
 		));
 		if self.failure == Some("cas") {
-			return Err(Error::External("fixture CAS failed".into()));
+			return Err(Error::Internal("fixture CAS failed".into()));
 		}
 		Ok(self.next.clone())
 	}
@@ -76,7 +76,7 @@ impl CatalogMutation for Fixture {
 			binding.enabled
 		));
 		if self.failure == Some("history") {
-			return Err(Error::External("fixture history failed".into()));
+			return Err(Error::Internal("fixture history failed".into()));
 		}
 		Ok(())
 	}
@@ -192,7 +192,7 @@ async fn failed_update_keeps_its_retry_error_without_history() {
 		"deployment_administrator",
 	)
 	.await;
-	assert!(matches!(result,Err(Error::External(message)) if message=="fixture CAS failed"));
+	assert!(matches!(result,Err(Error::Internal(message)) if message=="fixture CAS failed"));
 	assert_eq!(
 		scope.calls,
 		vec!["exists:skill:1.0.0", "cas:tenant:skill:1.0.0:1:false"]
@@ -213,7 +213,7 @@ async fn failed_history_returns_the_failure_to_the_transaction_owner() {
 		"deployment_administrator",
 	)
 	.await;
-	assert!(matches!(result,Err(Error::External(message)) if message=="fixture history failed"));
+	assert!(matches!(result,Err(Error::Internal(message)) if message=="fixture history failed"));
 	assert_eq!(
 		scope.calls.last().unwrap(),
 		"history:tenant:skill:1.0.0:2:false:deployment_administrator"

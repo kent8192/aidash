@@ -106,6 +106,7 @@ impl ThreadResourceScope for Scope {
 		self.touch("owner")?;
 		self.owner_lookups.push((id, lock));
 		Ok(self.owner.clone().map(|owner| ThreadOwner {
+			conducted: false,
 			owner,
 			duty_id: self.duties.get(&id).copied(),
 		}))
@@ -119,6 +120,7 @@ impl Scope {
 				(
 					*id,
 					ThreadOwner {
+						conducted: false,
 						owner: owner.clone(),
 						duty_id: self.duties.get(id).copied(),
 					},
@@ -640,4 +642,37 @@ async fn a_policy_denying_a_duty_thread_stops_its_node_administrator(mut scope: 
 	assert!(!allowed(&mut scope, thread, "thread.read").await.unwrap());
 	scope.rows = vec![(thread, "stored-owner".into())];
 	assert!(visible(&mut scope, "thread.read").await.unwrap().is_empty());
+}
+
+#[rstest]
+#[case::thread_only(vec!["thread.read"], false)]
+#[case::node_member(vec!["node.use"], true)]
+#[case::member_with_thread_grant(vec!["node.use", "thread.read"], true)]
+#[tokio::test]
+async fn another_persons_conducted_thread_requires_membership(
+	mut scope: Scope,
+	#[case] actions: Vec<&str>,
+	#[case] expected: bool,
+) {
+	scope.snapshot.bundle = bundle(
+		json!([{"id":"read","effect":"allow","subjects":{"ids":["reader"]},
+        "actions":actions,"resources":{"kinds":["*"]}}]),
+	);
+	let id = Uuid::from_u128(4);
+	let owner = ThreadOwner {
+		owner: "someone-else".into(),
+		duty_id: None,
+		conducted: true,
+	};
+	assert_eq!(
+		super::decision(&mut scope, id, "thread.read", Some(&owner))
+			.await
+			.unwrap(),
+		expected
+	);
+	assert!(
+		!super::decision(&mut scope, id, "thread.read", None)
+			.await
+			.unwrap()
+	);
 }

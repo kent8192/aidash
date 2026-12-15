@@ -10,7 +10,7 @@ use aidash_application::{Result, ports::capabilities::thread_lifecycle::ThreadSc
 use aidash_domain::capabilities::thread_lifecycle::DeleteThread;
 use async_trait::async_trait;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait as _, LockType, Order, PostgresQueryBuilder, Query,
+	Alias, Condition, Expr, ExprTrait as _, LockType, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder as _, SimpleExpr,
 };
 use serde_json::Value;
@@ -18,6 +18,18 @@ use uuid::Uuid;
 pub(crate) struct Scope<'a> {
 	pub(crate) store: &'a Store,
 	pub(crate) access: &'a mut Access,
+}
+
+fn card_threads(thread: Uuid) -> reinhardt::query::SelectStatement {
+	Query::select()
+		.column("id")
+		.from("threads")
+		.cond_where(
+			Condition::any()
+				.add(Expr::col("id").eq(Expr::value(thread)))
+				.add(Expr::col("card_thread_id").eq(Expr::value(thread))),
+		)
+		.to_owned()
 }
 
 pub(crate) async fn visible(
@@ -133,43 +145,54 @@ impl ThreadScope for Scope<'_> {
 			.map_err(Into::into)
 	}
 	async fn mark_deleted(&mut self, thread: Uuid) -> Result<()> {
+		// Mark the Card first. Its trigger propagates the tombstone and its
+		// child rows stay locked while their storage cleanup is scheduled.
 		let query = Query::update()
 			.table(Alias::new("threads"))
 			.value(Alias::new("scratch_wipe_requested"), true)
 			.value_expr(Alias::new("deleted_at"), Expr::cust("CURRENT_TIMESTAMP"))
-			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(thread)))
-			.and_where(Expr::col(Alias::new("deleted_at")).is_null())
+			.and_where(Expr::col("id").eq(Expr::value(thread)))
+			.and_where(Expr::col("deleted_at").is_null())
 			.to_string(PostgresQueryBuilder);
 		crate::database::native::query(&query)
+			.execute(&mut **self.access.tx)
+			.await?;
+		let nested = Query::update()
+			.table(Alias::new("threads"))
+			.value(Alias::new("scratch_wipe_requested"), true)
+			.and_where(Expr::col("card_thread_id").eq(Expr::value(thread)))
+			.to_string(PostgresQueryBuilder);
+		crate::database::native::query(&nested)
 			.execute(&mut **self.access.tx)
 			.await?;
 		Ok(())
 	}
 	async fn delete_attachments(&mut self, thread: Uuid) -> Result<()> {
-		// Indexed images leave the Thread index with their attachments
-		// (#622 decision 11); the cleanup sweep removes their vectors.
+		let affected = card_threads(thread);
+		// Indexed images leave their own Thread index with their attachments.
 		let images = Query::select()
-			.column(Alias::new("id"))
-			.from(Alias::new("channel_attachments"))
-			.and_where(Expr::col(Alias::new("thread_id")).eq(Expr::value(thread)))
-			.and_where(Expr::col(Alias::new("media_type")).like("image/%"))
+			.columns(["id", "thread_id"])
+			.from("channel_attachments")
+			.and_where(Expr::col("thread_id").in_subquery(affected.clone()))
+			.and_where(Expr::col("media_type").like("image/%"))
 			.to_string(PostgresQueryBuilder);
-		let images: Vec<Uuid> = crate::database::native::query_scalar(&images)
-			.scalar_all(&mut **self.access.tx)
+		let images = crate::database::native::query_as::<(Uuid, Uuid)>(&images)
+			.columns(&["id", "thread_id"])
+			.fetch_all(&mut **self.access.tx)
 			.await?;
 		{
 			let mut lease =
 				crate::apps::knowledge::repositories::access::Lease::Inherited(&mut *self.access);
-			for image in images {
+			for (image, source) in images {
 				crate::apps::knowledge::repositories::attachment_images::retire(
-					&mut lease, thread, image,
+					&mut lease, source, image,
 				)
 				.await?;
 			}
 		}
 		let query = Query::delete()
-			.from_table(Alias::new("channel_attachments"))
-			.and_where(Expr::col(Alias::new("thread_id")).eq(Expr::value(thread)))
+			.from_table("channel_attachments")
+			.and_where(Expr::col("thread_id").in_subquery(affected))
 			.to_string(PostgresQueryBuilder);
 		crate::database::native::query(&query)
 			.execute(&mut **self.access.tx)
@@ -194,7 +217,7 @@ impl ThreadScope for Scope<'_> {
 				&Query::select()
 					.column(Alias::new("id"))
 					.from(Alias::new("task_executions"))
-					.and_where(Expr::col(Alias::new("thread_id")).eq(Expr::value(thread)))
+					.and_where(Expr::col("thread_id").in_subquery(card_threads(thread)))
 					.and_where(Expr::col(Alias::new("phase")).is_not_in(terminal))
 					.order_by(Alias::new("id"), Order::Asc)
 					.lock(LockType::Update)

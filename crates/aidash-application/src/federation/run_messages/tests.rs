@@ -224,6 +224,9 @@ fn input(seq: i64, key: &str) -> RunInput {
 }
 fn message(scope: &Scope, key: &str) -> Message {
 	Message {
+		causing_event: None,
+		dedup_key: None,
+		trace_id: None,
 		id: Uuid::new_v4(),
 		thread_id: scope.run.thread_id,
 		sender: "human".into(),
@@ -260,7 +263,7 @@ async fn reservation_precedes_atomic_admission_and_durable_promotion(scope: Scop
 async fn late_commit_error_preserves_home_fence_and_binds_its_sequence(mut scope: Scope) {
 	// Arrange: the connection failed after the executor committed the correction.
 	*scope.accept_error.lock().unwrap() =
-		Some(Error::External("connection lost after commit".into()));
+		Some(Error::Internal("connection lost after commit".into()));
 	scope.late_commit = true;
 	// Act
 	admit(&scope, "human", "correction", "key", 128)
@@ -285,9 +288,9 @@ async fn late_commit_error_preserves_home_fence_and_binds_its_sequence(mut scope
 #[rstest]
 #[tokio::test]
 async fn definitely_uncommitted_input_releases_only_its_original_reservation(scope: Scope) {
-	*scope.accept_error.lock().unwrap() = Some(Error::External("admission failed".into()));
+	*scope.accept_error.lock().unwrap() = Some(Error::Internal("admission failed".into()));
 	assert!(
-		matches!(admit(&scope, "human", "correction", "key", 128).await, Err(Error::External(message)) if message == "admission failed")
+		matches!(admit(&scope, "human", "correction", "key", 128).await, Err(Error::Internal(message)) if message == "admission failed")
 	);
 	assert_eq!(
 		*scope.trace.lock().unwrap(),
@@ -429,7 +432,7 @@ async fn full_legacy_snapshot_fails_closed_without_losing_corrections(scope: Sco
 		next: None,
 	});
 	assert!(
-		matches!(history(&scope).await, Err(Error::External(message)) if message == "legacy peer message snapshot may omit run history")
+		matches!(history(&scope).await, Err(Error::Upstream(failure)) if failure.to_string() == "legacy peer message snapshot may omit run history")
 	);
 	assert_eq!(*scope.trace.lock().unwrap(), ["history:0", "snapshot"]);
 }
@@ -444,7 +447,7 @@ async fn nonadvancing_legacy_snapshot_is_rejected(scope: Scope) {
 	};
 	*scope.snapshots.lock().unwrap() = VecDeque::from([page(), page()]);
 	assert!(
-		matches!(history(&scope).await, Err(Error::External(message)) if message == "peer snapshot cursor did not advance")
+		matches!(history(&scope).await, Err(Error::Upstream(failure)) if failure.to_string() == "peer snapshot cursor did not advance")
 	);
 	assert_eq!(
 		*scope.trace.lock().unwrap(),

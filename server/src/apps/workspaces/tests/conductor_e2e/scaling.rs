@@ -1,0 +1,1282 @@
+//! #1439 E2E: Work Queue concurrency and dispatch (ADR 0193, #1403).
+//!
+//! Every test drives the real worker, a scripted provider and the HTTP Card
+//! API. Item requests are answered by content (`respond_with`), because
+//! concurrent items reach the provider in no fixed order. The server's 5 s
+//! evaluation loop is run on demand through the `testing` seam, and the 30 s /
+//! 60 s windows use an explicit evaluation time.
+#![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
+use super::*;
+use aidash_server::authorization::services::execution::testing::work_queue_evaluation_pass;
+use std::collections::BTreeMap;
+
+const QUEUE: &str = "big";
+const MET: &str = r#"{"verdict":"met","reason":"The item is processed."}"#;
+const IMPOSSIBLE: &str = r#"{"verdict":"impossible","reason":"The item cannot be done."}"#;
+
+/// A Topology with one Work Queue of `items` declared items `i01`, `i02`, ...
+fn queue_document(items: usize) -> Value {
+	let list: Vec<Value> = (1..=items)
+		.map(|n| json!({"item_id": format!("i{n:02}"), "instruction": format!("Process item {n}")}))
+		.collect();
+	json!({
+		"participants": [
+			{"id": "worker", "agent": "research@1.0.0", "why": "Processes one item"},
+			{"id":"boundary","agent":"research@1.0.0","why":"The independent queue can also be fed by the surrounding team."}
+		],
+		"threads": [
+			{"id":"queue-exit","participants":["worker","boundary"],"writers":["worker","boundary"],"ask":[],"pass":[["worker","boundary"]],"why":"Queue exit to the surrounding team."},
+			{"id":"queue-entry","participants":["worker","boundary"],"writers":["worker","boundary"],"ask":[],"pass":[["boundary","worker"]],"back":[{"pair":["boundary","worker"],"rounds":1}],"why":"Queue input from the surrounding team."}
+		],
+		"load_balancing": [{
+			"queue": QUEUE,
+			"members":["worker"],
+			"source": {"items": list},
+			"completion_criteria": "The item is processed",
+			"why": "Scale items by provider responses"
+		}],
+		"entry_points": ["worker"],
+		"exit_points": ["worker"],
+		"why_entry_exit": "Each item runs through worker and returns to the Conductor"
+	})
+}
+
+/// What the scripted provider answers per item; anything not scripted gets a
+/// plain answer and a `met` verdict.
+#[derive(Default)]
+struct Plan {
+	work: BTreeMap<String, VecDeque<Value>>,
+	judge: BTreeMap<String, VecDeque<Value>>,
+	/// Working-model requests the provider received per item, failures included.
+	work_calls: BTreeMap<String, u32>,
+	/// The Conductor's scripted turns. Once they are used up it keeps waiting:
+	/// its Goal is never met, so a woken Conductor does not close the Card.
+	conductor: VecDeque<Value>,
+}
+type Shared = Arc<Mutex<Plan>>;
+
+fn item_of(text: &str) -> Option<String> {
+	let start = text.find("Item ID: ")? + "Item ID: ".len();
+	Some(
+		text[start..]
+			.chars()
+			.take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+			.collect(),
+	)
+}
+
+fn serve(plan: Shared) -> impl FnMut(&Value) -> Option<Value> + Send + 'static {
+	move |body| {
+		let text = body.to_string();
+		let mut plan = plan.lock().unwrap();
+		let item = item_of(&text).filter(|_| !text.contains("goal_propose"));
+		let Some(item) = item else {
+			if let Some(turn) = plan.conductor.pop_front() {
+				return Some(turn);
+			}
+			return Some(if text.contains("You judge whether a task") {
+				say(r#"{"verdict":"not_yet","reason":"The items are still running."}"#)
+			} else {
+				say("Waiting for the items.")
+			});
+		};
+		if text.contains("You judge whether a task") {
+			let scripted = plan.judge.get_mut(&item).and_then(VecDeque::pop_front);
+			return Some(scripted.unwrap_or_else(|| say(MET)));
+		}
+		*plan.work_calls.entry(item.clone()).or_default() += 1;
+		let scripted = plan.work.get_mut(&item).and_then(VecDeque::pop_front);
+		Some(scripted.unwrap_or_else(|| say(&format!("Done {item}."))))
+	}
+}
+
+/// Open a Scenario whose Conductor applies a queue of `items`, hands off, and
+/// waits. `limit` is the person's ceiling, stored before the document applies.
+/// No item Run has been ticked on return: every dispatched item is in flight.
+async fn open_queue(
+	fixture: &common::ApplicationFixture,
+	items: usize,
+	limit: Option<u32>,
+) -> (Scenario, Shared) {
+	open_queue_with(fixture, queue_document(items), limit, Plan::default()).await
+}
+
+async fn open_queue_with(
+	fixture: &common::ApplicationFixture,
+	doc: Value,
+	limit: Option<u32>,
+	plan: Plan,
+) -> (Scenario, Shared) {
+	let mut plan = plan;
+	plan.conductor = VecDeque::from([
+		call("goal_propose", json!({"goal": "Process every item."})),
+		call("topology_apply", json!({"document": doc.to_string()})),
+		call("work_handoff", json!({"instruction": "Process the item."})),
+	]);
+	let scenario = Scenario::open(fixture, false, Vec::new()).await;
+	let plan: Shared = Arc::new(Mutex::new(plan));
+	scenario.respond_with(serve(plan.clone()));
+	if let Some(limit) = limit {
+		exec(
+			&scenario,
+			&format!(
+				"INSERT INTO thread_queue_limits (tenant, thread_id, queue, max_concurrency, why_limit, revision, updated_by, updated_at)
+				 VALUES ('acme', '{}', '{QUEUE}', {limit}, 'Protect the renderer quota', 1, 'alice', now())",
+				scenario.thread
+			),
+		)
+		.await;
+	}
+	scenario.advance_until(|run| run.recovery.team_wait).await;
+	(scenario, plan)
+}
+
+// ---- database access -------------------------------------------------------
+
+async fn exec(s: &Scenario, sql: &str) {
+	let mut tx = s.runtime.store.pool.fixture_driver().begin().await.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	sqlx::query(sql).execute(&mut *tx).await.unwrap();
+	tx.commit().await.unwrap();
+}
+
+async fn pod_capacity_wait(s: &Scenario, task: Uuid, kind: &str) {
+	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
+	let marker = Query::insert()
+		.into_table(Alias::new("execution_task_capacity_waits"))
+		.columns(["task_id", "tenant", "since", "reason", "kind"].map(Alias::new))
+		.values_panic([
+			Expr::value(task),
+			Expr::value("acme"),
+			Expr::value(chrono::Utc::now()),
+			Expr::value("Waiting for Pod capacity."),
+			Expr::value(kind),
+		])
+		.to_string(PostgresQueryBuilder);
+	exec(s, &marker).await;
+}
+
+async fn count(s: &Scenario, sql: &str) -> i64 {
+	let mut tx = s.runtime.store.pool.fixture_driver().begin().await.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	let count = sqlx::query_scalar(sql).fetch_one(&mut *tx).await.unwrap();
+	tx.commit().await.unwrap();
+	count
+}
+
+async fn text(s: &Scenario, sql: &str) -> Option<String> {
+	let mut tx = s.runtime.store.pool.fixture_driver().begin().await.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	let found = sqlx::query_scalar(sql)
+		.fetch_optional(&mut *tx)
+		.await
+		.unwrap()
+		.flatten();
+	tx.commit().await.unwrap();
+	found
+}
+
+async fn folded_queue(s: &Scenario) -> aidash_domain::topology::journal::Queue {
+	let raw = text(s, &format!("SELECT jsonb_agg(event ORDER BY sequence)::text FROM subnode_journal_events WHERE subnode = '{}'", s.thread)).await.unwrap();
+	let events: Vec<aidash_domain::topology::journal::Event> = serde_json::from_str(&raw).unwrap();
+	aidash_domain::topology::journal::fold(&events)
+		.unwrap()
+		.queues
+		.remove(QUEUE)
+		.unwrap()
+}
+
+async fn scaler(s: &Scenario) -> Value {
+	json!(folded_queue(s).await.state.scaler)
+}
+/// Accepted model responses of every Work Queue item Task tree, throttles excluded.
+async fn responses(s: &Scenario) -> i64 {
+	count(
+		s,
+		"SELECT count(*) FROM inference_attempts a
+		 JOIN task_executions r ON r.id = a.run_id AND r.tenant = a.tenant
+		 JOIN tasks t ON t.id = r.task_id AND t.tenant = r.tenant
+		 WHERE t.work_queue_item_task_id IS NOT NULL
+		   AND a.outcome = 'accepted' AND a.throttle_status IS NULL",
+	)
+	.await
+}
+
+async fn throttle_rows(s: &Scenario) -> i64 {
+	count(
+		s,
+		"SELECT count(*) FROM inference_attempts WHERE throttle_status IS NOT NULL",
+	)
+	.await
+}
+
+// ---- driving ---------------------------------------------------------------
+
+fn worker(s: &Scenario) -> Harness {
+	Harness {
+		federation: s.runtime.clone(),
+	}
+}
+
+/// One evaluation pass as the server loop runs it, with no scheduling delay.
+/// The test drives one worker step at a time, so the Runs it is not stepping
+/// would look due for over 10 s without a worker (#1403 decision 8). Their
+/// `updated_at` is refreshed first; `evaluate_without_refresh` leaves it alone.
+async fn evaluate(s: &Scenario) {
+	evaluate_at(s, Utc::now()).await;
+}
+
+async fn evaluate_at(s: &Scenario, now: chrono::DateTime<Utc>) {
+	exec(
+		s,
+		&format!(
+			"UPDATE task_executions r SET updated_at = '{now}' FROM tasks t
+		 WHERE t.id = r.task_id AND t.tenant = r.tenant AND t.work_queue_item_task_id IS NOT NULL
+		   AND r.phase IN ('READY', 'THINKING', 'TOOL_CALL')"
+		),
+	)
+	.await;
+	work_queue_evaluation_pass(&s.runtime, now).await.unwrap();
+}
+
+async fn evaluate_without_refresh(s: &Scenario) {
+	work_queue_evaluation_pass(&s.runtime, Utc::now())
+		.await
+		.unwrap();
+}
+
+async fn quiet_minute(s: &Scenario) {
+	let start = Utc::now();
+	for tick in 1..=13 {
+		evaluate_at(s, start + Span::seconds(tick * 5)).await;
+	}
+}
+
+async fn queue(s: &Scenario) -> Value {
+	s.card().await["work_queues"][0].clone()
+}
+
+fn n(queue: &Value, field: &str) -> u64 {
+	queue[field]
+		.as_u64()
+		.unwrap_or_else(|| panic!("{field} is not a number in {queue}"))
+}
+
+/// Whether the Card and the Conductor Run are still open, for failure messages.
+async fn card_state(s: &Scenario) -> String {
+	let closed = text(
+		s,
+		&format!(
+			"SELECT closed_at::text || ' / archived ' || coalesce(archived_at::text, '-') FROM threads WHERE id = '{}'",
+			s.thread
+		),
+	)
+	.await;
+	let run = s.runtime.store.run(&TEST_FIXTURE, s.run).await.unwrap();
+	format!(
+		"Card closed_at {closed:?}; Conductor phase {:?}, team_wait {}",
+		run.phase(),
+		run.recovery.team_wait
+	)
+}
+
+/// Tick the worker until the queue summary satisfies `reached`.
+async fn tick_until_queue(s: &Scenario, what: &str, reached: impl Fn(&Value) -> bool) -> Value {
+	let worker = worker(s);
+	for _ in 0..400 {
+		let queue = queue(s).await;
+		if reached(&queue) {
+			return queue;
+		}
+		tick(&worker).await;
+	}
+	panic!(
+		"the queue never reached: {what}: {}\n{}",
+		queue(s).await,
+		card_state(s).await
+	);
+}
+
+async fn settled(s: &Scenario, count: u64) -> Value {
+	tick_until_queue(s, &format!("{count} items completed"), |q| {
+		n(q, "completed") == count
+	})
+	.await
+}
+
+fn items_in(queue: &Value, status: &str) -> Vec<String> {
+	queue["items"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter(|item| item["status"] == status)
+		.map(|item| item["item_id"].as_str().unwrap().to_owned())
+		.collect()
+}
+
+fn child_of(queue: &Value, item_id: &str) -> Uuid {
+	let item = queue["items"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|item| item["item_id"] == item_id)
+		.unwrap_or_else(|| panic!("no item {item_id} in {queue}"));
+	serde_json::from_value(item["child_task_id"].clone())
+		.unwrap_or_else(|_| panic!("item {item_id} has no child Task in {queue}"))
+}
+
+/// These queues have exactly one Participant per item. The host-owned Item
+/// Task has no Run. Signals come from the Participant Task underneath it.
+async fn item_runs(s: &Scenario, queue: &Value) -> BTreeMap<String, Run> {
+	let tasks: BTreeMap<Uuid, String> = queue["items"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter(|item| item["child_task_id"].is_string())
+		.map(|item| {
+			(
+				serde_json::from_value(item["participants"][0]["task_id"].clone()).unwrap(),
+				item["item_id"].as_str().unwrap().to_owned(),
+			)
+		})
+		.collect();
+	s.runtime
+		.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.filter_map(|run| tasks.get(&run.task_id).cloned().map(|id| (id, run)))
+		.collect()
+}
+
+fn in_flight(runs: &BTreeMap<String, Run>) -> usize {
+	runs.values()
+		.filter(|run| !run.phase().is_terminal())
+		.count()
+}
+
+async fn put_limit(s: &Scenario, body: Value) -> (u16, Value) {
+	common::request(
+		&s.app,
+		&s.token,
+		"PUT",
+		&format!("/api/threads/{}/queues/{QUEUE}/limit", s.thread),
+		body,
+	)
+	.await
+}
+
+// ---- #1 #2 #3: the start ---------------------------------------------------
+
+#[rstest::rstest]
+#[tokio::test]
+async fn planned_queue_notices_bind_messages_in_the_conductors_thread(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let document = json!({"revision":0,"operations":[{"operation":"append","task":{
+		"id":"batch","deliverable":"Processed items","completion_criteria":"Every item is processed.",
+		"topology":queue_document(1),"dependencies":[]
+	}}]});
+	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
+	let plan = Plan {
+		conductor: VecDeque::from([
+			call("goal_propose", json!({"goal":"Process every item."})),
+			call("task_plan_apply", json!({"document":document.to_string()})),
+		]),
+		..Plan::default()
+	};
+	scenario.respond_with(serve(Arc::new(Mutex::new(plan))));
+	let worker = worker(&scenario);
+	let store = &scenario.runtime.store;
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+	let inputs = loop {
+		let inputs = store.run_inputs(&TEST_FIXTURE, scenario.run).await.unwrap();
+		if inputs.iter().any(|i| i.content == "Task batch finished.") {
+			break inputs;
+		}
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"{}",
+			scenario.card().await
+		);
+		tick(&worker).await;
+	};
+	let card = scenario.card().await;
+	let team: Uuid = serde_json::from_value(card["task_plan"]["cards"]["batch"].clone()).unwrap();
+	assert_ne!(team, scenario.thread);
+	let home = store
+		.snapshot(&TEST_FIXTURE, scenario.thread)
+		.await
+		.unwrap();
+	assert!(inputs.iter().any(|i| i.content.starts_with("Work Queue ")));
+	// Every team notice the Conductor receives, including queue notices without
+	// a recipient (#1530), must be readable from its own Thread.
+	for input in &inputs {
+		let queue_notice =
+			input.content.starts_with("Work Queue ") || input.content == "Task batch finished.";
+		if !queue_notice && !input.idempotency_key.starts_with("team-notice:") {
+			continue;
+		}
+		if queue_notice {
+			assert_eq!(input.sender, "system");
+		}
+		assert!(
+			home.messages
+				.iter()
+				.any(|m| input.binds_message(scenario.thread, m)),
+			"unreadable notice in input {}",
+			input.seq
+		);
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_queue_starts_with_four_items_in_flight_and_the_rest_pending(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (s, _) = open_queue(&fixture, 10, None).await;
+	let q = queue(&s).await;
+	assert_eq!(n(&q, "total"), 10, "{q}");
+	assert_eq!(n(&q, "running"), 4, "{q}");
+	assert_eq!(n(&q, "pending"), 6, "{q}");
+	assert_eq!(n(&q, "current_concurrency"), 4, "{q}");
+	assert!(q["max_concurrency"].is_null(), "{q}");
+	// Card summary fields that are not about concurrency (S13).
+	assert_eq!(q["queue"], QUEUE);
+	let wave = q["current_wave"]
+		.as_str()
+		.expect("the source has a wave ID");
+	assert!(Uuid::parse_str(wave).is_ok(), "{q}");
+	assert!(
+		q["items"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.all(|item| item["wave"] == wave),
+		"{q}"
+	);
+	for field in [
+		"waiting_outage",
+		"completed",
+		"failed",
+		"cancelled",
+		"fold_conflicts",
+	] {
+		assert_eq!(n(&q, field), 0, "{field} in {q}");
+	}
+	assert_eq!(q["circuit_broken"], false, "{q}");
+	assert!(
+		q["sign_in_hold"].is_null() && q["outage_hold"].is_null(),
+		"{q}"
+	);
+	// Exactly the first four items run, each in its own child Task and Run.
+	assert_eq!(items_in(&q, "running"), ["i01", "i02", "i03", "i04"], "{q}");
+	let tasks: std::collections::BTreeSet<Uuid> = items_in(&q, "running")
+		.iter()
+		.map(|id| child_of(&q, id))
+		.collect();
+	assert_eq!(tasks.len(), 4, "four distinct child Tasks: {q}");
+	let runs = item_runs(&s, &q).await;
+	assert_eq!(runs.len(), 4, "only running items have a Run");
+	assert!(runs.values().all(|run| !tasks.contains(&run.task_id)));
+	assert_eq!(in_flight(&runs), 4);
+	for item in q["items"].as_array().unwrap() {
+		assert_eq!(
+			item["child_task_id"].is_string(),
+			item["status"] == "running",
+			"{item}"
+		);
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn the_start_is_lowered_to_the_runnable_count_when_smaller(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (s, _) = open_queue(&fixture, 2, None).await;
+	let q = queue(&s).await;
+	assert_eq!(n(&q, "running"), 2, "{q}");
+	assert_eq!(
+		n(&q, "current_concurrency"),
+		2,
+		"ADR 0193 and #1403 decision 1: the start is lowered to the runnable count when smaller: {q}"
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_person_limit_lowers_the_start_and_an_edit_applies_from_the_next_slot(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (s, _) = open_queue(&fixture, 10, Some(2)).await;
+	let q = queue(&s).await;
+	assert_eq!((n(&q, "running"), n(&q, "pending")), (2, 8), "{q}");
+	assert_eq!(n(&q, "current_concurrency"), 2, "{q}");
+	assert_eq!(n(&q, "max_concurrency"), 2, "{q}");
+
+	// A lower limit keeps the running items and only stops new starts.
+	let (status, applied) = put_limit(
+		&s,
+		json!({"expected_revision":1,"max_concurrency":1,"why_limit":"Protect the renderer quota"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{applied}");
+	let q = queue(&s).await;
+	assert_eq!(n(&q, "current_concurrency"), 1, "{q}");
+	assert_eq!(
+		n(&q, "running"),
+		2,
+		"running items are never cancelled: {q}"
+	);
+	assert_eq!(in_flight(&item_runs(&s, &q).await), 2);
+
+	let q = settled(&s, 1).await;
+	assert_eq!(
+		(n(&q, "running"), n(&q, "pending")),
+		(1, 8),
+		"one running item fills the new limit of 1, so nothing starts: {q}"
+	);
+	let q = settled(&s, 2).await;
+	assert_eq!(
+		(n(&q, "running"), n(&q, "pending")),
+		(1, 7),
+		"with none running, exactly one starts: {q}"
+	);
+
+	// Clearing the ceiling returns the queue to slow start from where it is:
+	// the learned limit is 1 and grows again from the next evaluation.
+	let (status, cleared) = put_limit(&s, json!({"expected_revision":2})).await;
+	assert_eq!(status, 200, "{cleared}");
+	let q = queue(&s).await;
+	assert!(q["max_concurrency"].is_null(), "{q}");
+	assert_eq!(n(&q, "current_concurrency"), 1, "{q}");
+	evaluate(&s).await;
+	let q = queue(&s).await;
+	assert_eq!(
+		n(&q, "current_concurrency"),
+		2,
+		"slow start doubles 1 to 2: {q}"
+	);
+	assert_eq!(n(&q, "running"), 2, "the new slot starts an item: {q}");
+}
+
+// ---- #4 #5 #9 #11: growth ---------------------------------------------------
+
+#[rstest::rstest]
+#[tokio::test]
+async fn slow_start_doubles_once_per_evaluation_after_a_full_round_of_responses(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (s, _) = open_queue(&fixture, 16, None).await;
+	let mut now = folded_queue(&s).await.last_evaluated_at.unwrap();
+	let mut completed = 0;
+	let grown = loop {
+		completed += 1;
+		settled(&s, completed).await;
+		let given = responses(&s).await;
+		assert_eq!(given, completed as i64, "one response per completed item");
+		// Replay the normal evaluation cadence around each real response.
+		// Between passes, a loaded CI host can spend more than the permitted
+		// gap driving one item even though the production loop runs separately.
+		now += Span::seconds(5);
+		let finished_at = now - Span::seconds(1);
+		exec(
+			&s,
+			&format!(
+				"WITH latest AS (
+				   SELECT a.id FROM inference_attempts a
+				   JOIN task_executions r ON r.id = a.run_id AND r.tenant = a.tenant
+				   JOIN tasks t ON t.id = r.task_id AND t.tenant = r.tenant
+				   WHERE t.work_queue_item_task_id IS NOT NULL
+				     AND a.outcome = 'accepted' AND a.throttle_status IS NULL
+				   ORDER BY a.started_at DESC LIMIT 1
+				 )
+				 UPDATE inference_attempts SET finished_at = '{finished_at}'
+				 WHERE id IN (SELECT id FROM latest)",
+			),
+		)
+		.await;
+		evaluate_at(&s, now).await;
+		let q = queue(&s).await;
+		let limit = n(&q, "current_concurrency");
+		// A round is `current_limit` responses; not before.
+		assert_eq!(
+			limit,
+			if given >= 4 { 8 } else { 4 },
+			"{given} responses: {q}"
+		);
+		if limit == 8 {
+			assert_eq!(n(&q, "running"), 8, "the doubled window is filled: {q}");
+			break q;
+		}
+		assert!(completed < 8, "no growth after {given} responses: {q}");
+	};
+	assert_eq!(n(&grown, "total"), 16);
+	// Once per evaluation, however many responses: an immediate second pass
+	// has no new round and does not double again.
+	evaluate_at(&s, now).await;
+	let q = queue(&s).await;
+	assert_eq!(n(&q, "current_concurrency"), 8, "{q}");
+	let scaler = scaler(&s).await;
+	assert!(scaler["ssthresh"].is_null(), "no congestion yet: {scaler}");
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_person_limit_is_a_ceiling_for_growth_and_dispatch(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (s, _) = open_queue(&fixture, 10, Some(3)).await;
+	for done in 1..=5 {
+		let q = settled(&s, done).await;
+		assert!(n(&q, "running") <= 3, "{q}");
+		evaluate(&s).await;
+		let q = queue(&s).await;
+		assert_eq!(n(&q, "current_concurrency"), 3, "{done} done: {q}");
+		assert!(n(&q, "running") <= 3, "{q}");
+		assert!(in_flight(&item_runs(&s, &q).await) <= 3);
+	}
+	assert!(responses(&s).await >= 5);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn an_unfilled_window_does_not_count_a_round(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	// Five items: after four settle, one runs in a window of four.
+	let (s, _) = open_queue(&fixture, 5, None).await;
+	let q = settled(&s, 4).await;
+	assert_eq!(n(&q, "running"), 1, "{q}");
+	assert!(responses(&s).await >= 4, "enough responses for a round");
+	evaluate(&s).await;
+	let q = queue(&s).await;
+	assert_eq!(
+		n(&q, "current_concurrency"),
+		4,
+		"RFC 7661: a window that is not full proves nothing: {q}"
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_full_window_with_no_responses_grows_after_a_quiet_minute(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (s, _) = open_queue(&fixture, 8, None).await;
+	// Four items run and nobody ticks them: a long command gives no responses.
+	evaluate(&s).await;
+	let q = queue(&s).await;
+	assert_eq!(
+		(n(&q, "current_concurrency"), n(&q, "running")),
+		(4, 4),
+		"{q}"
+	);
+	quiet_minute(&s).await;
+	let q = queue(&s).await;
+	assert_eq!(
+		n(&q, "current_concurrency"),
+		8,
+		"a quiet round completes: {q}"
+	);
+	assert_eq!(n(&q, "running"), 8, "{q}");
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn responses_given_before_the_first_pass_still_count(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	// B8: a never-evaluated queue read only the last 5 s, so the responses its
+	// items gave since they started were dropped when the first pass came late.
+	let (s, _) = open_queue(&fixture, 10, None).await;
+	let mut done = 0;
+	while responses(&s).await < 4 {
+		done += 1;
+		settled(&s, done).await;
+	}
+	tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+	evaluate(&s).await;
+	let q = queue(&s).await;
+	assert_eq!(
+		n(&q, "current_concurrency"),
+		8,
+		"four responses are a full round however late the first pass comes: {q}"
+	);
+}
+
+// ---- #7 #8 #20-#24: Throttle -------------------------------------------------
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_throttle_halves_the_queue_holds_dispatch_and_makes_the_item_wait_without_spending_an_attempt(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut plan = Plan::default();
+	plan.work.insert(
+		"i01".into(),
+		VecDeque::from([http_failure(429, Some(300)), say("Done i01.")]),
+	);
+	let (s, plan) = open_queue_with(&fixture, queue_document(12), None, plan).await;
+	let w = worker(&s);
+	for _ in 0..200 {
+		if throttle_rows(&s).await > 0 {
+			break;
+		}
+		tick(&w).await;
+	}
+	assert_eq!(throttle_rows(&s).await, 1, "the provider's 429 is recorded");
+	assert_eq!(
+		count(
+			&s,
+			"SELECT count(*) FROM inference_attempts WHERE throttle_status = 429 AND retry_after_ms = 300000 AND outcome IS NOT NULL"
+		)
+		.await,
+		1,
+		"the Throttle sits on its attempt with the Retry-After"
+	);
+	// The item Run waits for the Retry-After and has spent no attempt.
+	let q = queue(&s).await;
+	let runs = item_runs(&s, &q).await;
+	let waiting = &runs["i01"];
+	assert!(!waiting.phase().is_terminal(), "{:?}", waiting.error);
+	let retry = waiting
+		.recovery
+		.retry
+		.as_ref()
+		.expect("a retry is scheduled");
+	assert_eq!(retry.count, 0, "a Throttle spends no attempt");
+	assert!(
+		retry.at > Utc::now() + Span::seconds(200),
+		"the Run waits the stated 300 s: {:?}",
+		retry.at
+	);
+	// A queue item's Throttle is no Shared Outage: its siblings go on.
+	assert_eq!(
+		count(
+			&s,
+			"SELECT count(*) FROM dependency_outages WHERE state->>'open' IS NOT NULL"
+		)
+		.await,
+		0
+	);
+
+	// The pass halves 4 to 2 and holds new dispatch until the Retry-After.
+	evaluate(&s).await;
+	let q = queue(&s).await;
+	assert_eq!(n(&q, "current_concurrency"), 2, "{q}");
+	let state = scaler(&s).await;
+	assert_eq!(state["ssthresh"], 2, "{state}");
+	assert!(state["dispatch_hold_until"].is_string(), "{state}");
+	assert!(
+		items_in(&q, "running").contains(&"i01".to_owned()),
+		"the throttled item is never cancelled: {q}"
+	);
+	// Another pass within the holdoff does not halve again (D9).
+	evaluate(&s).await;
+	assert_eq!(n(&queue(&s).await, "current_concurrency"), 2);
+
+	// Siblings finish while i01 waits. The limit is 2 and one item runs, but
+	// the hold keeps the next item from starting.
+	let pending = n(&queue(&s).await, "pending");
+	let q = tick_until_queue(&s, "only the throttled item runs", |q| {
+		items_in(q, "running") == ["i01"]
+	})
+	.await;
+	assert_eq!(
+		n(&q, "pending"),
+		pending,
+		"nothing starts under the hold: {q}"
+	);
+	assert_eq!(plan.lock().unwrap().work_calls["i01"], 1);
+
+	// The Retry-After passes.
+	exec(
+		&s,
+		"UPDATE inference_attempts SET throttled_at = throttled_at - interval '400 seconds' WHERE throttle_status IS NOT NULL",
+	)
+	.await;
+	exec(
+		&s,
+		&format!(
+			"UPDATE task_executions SET pending = jsonb_set(pending, '{{recovery,retry,at}}', to_jsonb(clock_timestamp())) WHERE id = '{}'",
+			waiting.id
+		),
+	)
+	.await;
+	evaluate_at(&s, Utc::now() + Span::seconds(301)).await;
+	let q = queue(&s).await;
+	assert_eq!(n(&q, "current_concurrency"), 2, "no second halving: {q}");
+	assert_eq!(
+		(n(&q, "running"), n(&q, "pending")),
+		(2, pending - 1),
+		"dispatch resumes into the free slot: {q}"
+	);
+	// The throttled item ends normally on its second request.
+	tick_until_queue(&s, "i01 completed", |q| {
+		items_in(q, "completed").contains(&"i01".to_owned())
+	})
+	.await;
+	assert_eq!(plan.lock().unwrap().work_calls["i01"], 2);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_503_without_retry_after_is_not_congestion(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut plan = Plan::default();
+	plan.work
+		.insert("i01".into(), VecDeque::from([http_failure(503, None)]));
+	let (s, plan) = open_queue_with(&fixture, queue_document(8), None, plan).await;
+	let w = worker(&s);
+	for _ in 0..200 {
+		if plan
+			.lock()
+			.unwrap()
+			.work_calls
+			.get("i01")
+			.copied()
+			.unwrap_or(0)
+			>= 1
+		{
+			break;
+		}
+		tick(&w).await;
+	}
+	assert_eq!(
+		plan.lock().unwrap().work_calls["i01"],
+		1,
+		"the 503 was served"
+	);
+	assert_eq!(throttle_rows(&s).await, 0, "a bare 503 is no Throttle");
+	evaluate(&s).await;
+	let q = queue(&s).await;
+	assert_eq!(n(&q, "current_concurrency"), 4, "{q}");
+	assert!(scaler(&s).await["ssthresh"].is_null());
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn an_ordinary_run_that_is_throttled_waits_in_a_shared_outage(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	// The contrast of #1403 decisions 7 and 10: a queue item's Throttle is no
+	// outage, an ordinary Run's is, and it parks the Run behind the Shared
+	// Outage gate instead of failing it.
+	let s = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			http_failure(429, Some(1)),
+			call("goal_propose", json!({"goal": "Check the report."})),
+		],
+	)
+	.await;
+	let w = worker(&s);
+	for _ in 0..50 {
+		tick(&w).await;
+		if throttle_rows(&s).await > 0 {
+			break;
+		}
+	}
+	assert_eq!(throttle_rows(&s).await, 1);
+	let run = s.runtime.store.run(&TEST_FIXTURE, s.run).await.unwrap();
+	assert!(!run.phase().is_terminal(), "{:?}", run.error);
+	assert_eq!(
+		count(
+			&s,
+			"SELECT count(*) FROM dependency_outages WHERE state->>'open' IS NOT NULL"
+		)
+		.await,
+		1,
+		"an ordinary Run's Throttle opens a Shared Outage"
+	);
+}
+
+// ---- #16 #18 #19: host load -------------------------------------------------
+
+#[rstest::rstest]
+#[case::unschedulable("unschedulable")]
+#[case::budget_after_backoff("budget")]
+#[tokio::test]
+async fn an_item_waiting_for_pod_capacity_halves_the_queue_and_stops_new_starts(
+	#[case] kind: &str,
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (s, _) = open_queue(&fixture, 12, None).await;
+	let q = queue(&s).await;
+	let runs = item_runs(&s, &q).await;
+	let waiting_task = runs["i01"].task_id;
+	let waiting_run = runs["i01"].id;
+	// Keep the fixture's provider from completing the item whose Pod is waiting.
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	};
+	let pause = Query::update()
+		.table(Alias::new("task_executions"))
+		.value("control", "PAUSED")
+		.and_where(Expr::col("id").eq(Expr::value(waiting_run)))
+		.to_string(PostgresQueryBuilder);
+	exec(&s, &pause).await;
+	pod_capacity_wait(&s, waiting_task, kind).await;
+	evaluate(&s).await;
+	let q = queue(&s).await;
+	assert_eq!(n(&q, "current_concurrency"), 2, "capacity wait halves: {q}");
+	assert_eq!(n(&q, "running"), 4, "{q}");
+	let observation = folded_queue(&s).await;
+	assert!(observation.capacity_waiting);
+	let observed_at = observation.last_evaluated_at.unwrap();
+	// Siblings finish: with the limit at 2 a slot is free, but nothing new
+	// starts while an item waits for capacity (decision 12).
+	let q = settled(&s, 3).await;
+	assert_eq!((n(&q, "running"), n(&q, "pending")), (1, 8), "{q}");
+	evaluate_at(&s, observed_at).await;
+	let q = queue(&s).await;
+	assert_eq!((n(&q, "running"), n(&q, "pending")), (1, 8), "{q}");
+	// Capacity comes back: the next pass dispatches again.
+	exec(&s, "DELETE FROM execution_task_capacity_waits").await;
+	evaluate_at(&s, observed_at).await;
+	let q = queue(&s).await;
+	assert_eq!(
+		(n(&q, "running"), n(&q, "pending")),
+		(2, 7),
+		"dispatch resumes once nothing waits: {q}"
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_pod_capacity_return_requeues_the_item_with_a_fresh_child(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (s, _) = open_queue(&fixture, 1, None).await;
+	let prior = queue(&s).await;
+	let old_task = child_of(&prior, "i01");
+	let old_worker = item_runs(&s, &prior).await["i01"].task_id;
+	// Seed the marker the placement deadline writes before the child settles.
+	pod_capacity_wait(&s, old_worker, "returned").await;
+	let pending = tick_until_queue(&s, "the item returned for capacity", |q| {
+		n(q, "pending") == 1
+	})
+	.await;
+	assert_eq!(pending["items"][0]["error"], json!("capacity"), "{pending}");
+	assert!(pending["items"][0]["child_task_id"].is_null(), "{pending}");
+	assert_eq!(pending["circuit_broken"], json!(false), "{pending}");
+	evaluate(&s).await;
+	let retried = queue(&s).await;
+	assert_eq!(n(&retried, "running"), 1, "{retried}");
+	assert_ne!(child_of(&retried, "i01"), old_task);
+	assert_ne!(item_runs(&s, &retried).await["i01"].task_id, old_worker);
+	settled(&s, 1).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn an_item_run_due_for_ten_seconds_without_a_worker_halves_the_queue_once_per_holdoff(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (s, _) = open_queue(&fixture, 12, None).await;
+	let q = queue(&s).await;
+	let runs = item_runs(&s, &q).await;
+	let ids: Vec<String> = runs.values().map(|run| format!("'{}'", run.id)).collect();
+	let ids = ids.join(",");
+	// Every Run is overdue but holds a live lease: a worker has it.
+	exec(
+		&s,
+		&format!(
+			"UPDATE task_executions SET updated_at = now() - interval '15 seconds', lease_owner = gen_random_uuid(), lease_until = now() + interval '5 minutes' WHERE id IN ({ids})"
+		),
+	)
+	.await;
+	evaluate_without_refresh(&s).await;
+	assert_eq!(
+		n(&queue(&s).await, "current_concurrency"),
+		4,
+		"leased Runs are not waiting"
+	);
+	// One loses its lease: it is due and no worker took it for over 10 s.
+	let one = runs["i01"].id;
+	exec(
+		&s,
+		&format!(
+			"UPDATE task_executions SET lease_owner = NULL, lease_until = NULL WHERE id = '{one}'"
+		),
+	)
+	.await;
+	evaluate_without_refresh(&s).await;
+	assert_eq!(
+		n(&queue(&s).await, "current_concurrency"),
+		2,
+		"a scheduling delay is congestion"
+	);
+	// A second pass inside the 30 s holdoff does not halve again.
+	evaluate_without_refresh(&s).await;
+	assert_eq!(n(&queue(&s).await, "current_concurrency"), 2);
+	// While the delay persists it halves again once the holdoff has passed,
+	// down to 1 and no further (B9, as decision 8 intends).
+	for seconds in [31, 62] {
+		work_queue_evaluation_pass(&s.runtime, Utc::now() + Span::seconds(seconds))
+			.await
+			.unwrap();
+		assert_eq!(n(&queue(&s).await, "current_concurrency"), 1);
+	}
+}
+
+// ---- #27-#31: outcomes ------------------------------------------------------
+
+/// Fill a window of 8 with no model response at all: a quiet minute with the
+/// window full doubles it (#1403 decision 4). Every item of up to 8 then runs
+/// at once, so no outcome depends on a later dispatch.
+async fn grow_to_eight(s: &Scenario) {
+	evaluate(s).await;
+	quiet_minute(s).await;
+	let q = queue(s).await;
+	assert_eq!(n(&q, "current_concurrency"), 8, "{q}");
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn five_impossible_items_with_no_success_trip_the_breaker_without_changing_concurrency(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut plan = Plan::default();
+	for id in 1..=12 {
+		plan.judge
+			.insert(format!("i{id:02}"), VecDeque::from([say(IMPOSSIBLE)]));
+	}
+	let (s, _) = open_queue_with(&fixture, queue_document(12), None, plan).await;
+	grow_to_eight(&s).await;
+	let q = tick_until_queue(&s, "breaker tripped and nothing left to run", |q| {
+		q["circuit_broken"] == true && n(q, "running") == 0
+	})
+	.await;
+	assert_eq!(
+		n(&q, "pending"),
+		0,
+		"the breaker leaves nothing to start: {q}"
+	);
+	assert_eq!(n(&q, "completed"), 0, "{q}");
+	assert!(n(&q, "failed") >= 5, "{q}");
+	assert_eq!(n(&q, "failed") + n(&q, "cancelled"), 12, "{q}");
+	assert_eq!(
+		n(&q, "current_concurrency"),
+		8,
+		"outcomes never change concurrency: {q}"
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn one_confirmed_success_keeps_the_breaker_closed_through_five_failures(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut plan = Plan::default();
+	for id in 2..=6 {
+		plan.judge
+			.insert(format!("i{id:02}"), VecDeque::from([say(IMPOSSIBLE)]));
+	}
+	let (s, _) = open_queue_with(&fixture, queue_document(8), None, plan).await;
+	grow_to_eight(&s).await;
+	let q = tick_until_queue(&s, "every item settled", |q| {
+		n(q, "completed") + n(q, "failed") + n(q, "cancelled") == 8
+	})
+	.await;
+	assert_eq!(
+		(n(&q, "completed"), n(&q, "failed"), n(&q, "cancelled")),
+		(3, 5, 0),
+		"{q}"
+	);
+	assert_eq!(q["circuit_broken"], false, "{q}");
+	assert_eq!(n(&q, "current_concurrency"), 8, "{q}");
+}
+
+// ---- #36: stop --------------------------------------------------------------
+
+#[rstest::rstest]
+#[tokio::test]
+async fn stopping_the_flow_cancels_every_item_and_nothing_revives_or_starts(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (s, _) = open_queue(&fixture, 6, None).await;
+	let q = queue(&s).await;
+	assert_eq!((n(&q, "running"), n(&q, "pending")), (4, 2), "{q}");
+	let root = s
+		.runtime
+		.store
+		.run(&TEST_FIXTURE, s.run)
+		.await
+		.unwrap()
+		.task_id;
+	let browser = common::BrowserMapping::new(&s.runtime, "acme", "alice").await;
+	let (status, stopped) = browser
+		.send(
+			"POST",
+			&format!("/api/tenants/acme/flows/{root}/stop"),
+			Value::Null,
+		)
+		.await;
+	assert_eq!(status, 200, "{stopped}");
+	let q = queue(&s).await;
+	assert_eq!(n(&q, "cancelled"), 6, "{q}");
+	assert_eq!(
+		(
+			n(&q, "running"),
+			n(&q, "pending"),
+			n(&q, "completed"),
+			n(&q, "failed")
+		),
+		(0, 0, 0, 0),
+		"{q}"
+	);
+	for (id, run) in item_runs(&s, &q).await {
+		assert_eq!(format!("{:?}", run.control), "Cancelled", "item {id}");
+	}
+	// Late work on the cancelled Runs and a pass change nothing.
+	let w = worker(&s);
+	for _ in 0..30 {
+		tick(&w).await;
+	}
+	evaluate(&s).await;
+	let after = queue(&s).await;
+	assert_eq!(after["cancelled"], 6, "{after}");
+	assert_eq!(
+		(
+			n(&after, "running"),
+			n(&after, "pending"),
+			n(&after, "completed"),
+			n(&after, "failed")
+		),
+		(0, 0, 0, 0),
+		"a stopped queue dispatches nothing and nothing revives: {after}"
+	);
+}
+
+// ---- #13 #14: the limit control ---------------------------------------------
+
+#[rstest::rstest]
+#[tokio::test]
+async fn the_limit_control_refuses_a_zero_limit_and_a_missing_or_long_reason(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (s, _) = open_queue(&fixture, 3, None).await;
+	for body in [
+		json!({"expected_revision":0,"max_concurrency":0,"why_limit":"Protect the quota"}),
+		json!({"expected_revision":0,"max_concurrency":2,"why_limit":""}),
+		json!({"expected_revision":0,"max_concurrency":2,"why_limit":"x".repeat(501)}),
+	] {
+		let (status, refused) = put_limit(&s, body.clone()).await;
+		assert_eq!(status, 400, "{body}: {refused}");
+	}
+	assert!(s.card().await["queue_limits"].is_null());
+	let (status, ok) = put_limit(
+		&s,
+		json!({"expected_revision":0,"max_concurrency":2,"why_limit":"x".repeat(500)}),
+	)
+	.await;
+	assert_eq!(status, 200, "{ok}");
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_document_that_carries_a_limit_is_refused_with_the_rule(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut doc = queue_document(3);
+	doc["load_balancing"][0]["scaling"] =
+		json!({"mode":"dynamic","max_concurrency":3,"why_limit":"Protect the quota"});
+	let script = vec![
+		call("goal_propose", json!({"goal": "Process every item."})),
+		call("topology_apply", json!({"document": doc.to_string()})),
+	];
+	let s = Scenario::open(&fixture, false, script).await;
+	let w = worker(&s);
+	let mut refusal = None;
+	for _ in 0..50 {
+		let run = s.runtime.store.run(&TEST_FIXTURE, s.run).await.unwrap();
+		refusal = run
+			.context
+			.events()
+			.map(|event| format!("{event:?}"))
+			.find(|event| event.contains("topology_apply") && event.contains("max_concurrency"));
+		if refusal.is_some() {
+			break;
+		}
+		tick(&w).await;
+	}
+	let Some(refusal) = refusal else {
+		let run = s.runtime.store.run(&TEST_FIXTURE, s.run).await.unwrap();
+		let events: Vec<String> = run
+			.context
+			.events()
+			.map(|event| format!("{event:?}").chars().take(300).collect())
+			.collect();
+		panic!(
+			"no topology_apply refusal; phase {:?}, error {:?}, state {:.800}, events {events:#?}",
+			run.phase(),
+			run.error,
+			format!("{:?}", run.state)
+		)
+	};
+	assert!(
+		refusal.contains("A person sets max_concurrency through the queue limit control"),
+		"{refusal}"
+	);
+	assert!(
+		s.card().await["work_queues"]
+			.as_array()
+			.is_none_or(Vec::is_empty)
+	);
+}

@@ -157,6 +157,22 @@ impl Providers {
 		descriptor: ToolDescriptor,
 		implementations: &BTreeMap<String, Arc<dyn Tool>>,
 	) -> Result<Arc<dyn Tool>> {
+		if descriptor.provider == aidash_domain::tool::preinstalled::WEB_REQUEST_PROVIDER {
+			return Ok(Arc::new(
+				crate::apps::execution::services::web_request::WebRequest {
+					specification: ToolSpec {
+						name: descriptor.default_alias,
+						description: binding
+							.definition
+							.description
+							.get("en")
+							.cloned()
+							.unwrap_or_default(),
+						parameters: binding.definition.schema.clone(),
+					},
+				},
+			));
+		}
 		if let Some(research) =
 			crate::apps::execution::services::research::ResearchTool::bind(&descriptor)
 		{
@@ -170,7 +186,10 @@ impl Providers {
 					.clone()
 					.ok_or_else(|| Error::Invalid("missing tool alias".into()))?,
 				config: transport,
-				transport: crate::bootstrap::tool_transport(&self.federation.store),
+				transport: crate::bootstrap::tool_transport(&self.federation.store)
+					.with_preinstalled(
+						descriptor.tier == aidash_domain::tool::providers::ToolTier::Preinstalled,
+					),
 			})
 		} else {
 			implementations

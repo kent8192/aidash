@@ -168,8 +168,10 @@ impl OperationWithdrawalRepository for Repository<'_> {
 					}
 					let path = format!("{}/{job}/ack", aidash_domain::external_agent::JOBS_PATH);
 					if runner.request("POST", &path, None).await?["acknowledged"] != true {
-						return Err(aidash_application::Error::External(
-							"External Agent follow-up acknowledgement failed".into(),
+						return Err(aidash_application::Error::upstream(
+							aidash_application::upstream::Service::Runner,
+							"acknowledge External Agent follow-up",
+							"External Agent follow-up acknowledgement failed",
 						));
 					}
 				}

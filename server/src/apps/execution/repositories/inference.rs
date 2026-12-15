@@ -461,7 +461,10 @@ fn bounded(batch: &[InferenceProgress]) -> Vec<(&'static str, Value)> {
 				}
 			}
 			InferenceProgress::ToolCall { .. } => {
-				let item = json!(progress);
+				let mut item = json!(progress);
+				// A provider-supplied id or name is display-only here; `jsonb`
+				// cannot store a NUL, so never let one fail the Run (#1373).
+				aidash_domain::provider::strip_nul(&mut item);
 				if item.to_string().len() <= limit {
 					items.push((TOOL_CALL, item));
 				} else {

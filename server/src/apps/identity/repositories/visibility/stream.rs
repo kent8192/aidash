@@ -59,6 +59,7 @@ impl StreamAuthorityStore for Authority<'_> {
 				node: Option<String>,
 				node_label: Option<String>,
 				node_default: Option<bool>,
+				conducted: Option<bool>,
 				mapping_id: Option<Uuid>,
 				mapping_enabled: Option<bool>,
 				mapping_tenant: Option<String>,
@@ -73,6 +74,7 @@ impl StreamAuthorityStore for Authority<'_> {
 				duty_id,
 				node,
 				node_label,
+				conducted,
 				node_default,
 				mapping_id,
 				mapping_enabled,
@@ -102,6 +104,7 @@ impl StreamAuthorityStore for Authority<'_> {
 				// The selected Thread's Node, for its administrator (#1008).
 				.expr_as(col("n", "name"), Alias::new("node"))
 				.expr_as(col("n", "label"), Alias::new("node_label"))
+				.expr_as(col("t", "conducted"), Alias::new("conducted"))
 				.expr_as(col("n", "is_default"), Alias::new("node_default"))
 				.expr_as(col("m", "id"), Alias::new("mapping_id"))
 				.expr_as(col("m", "enabled"), Alias::new("mapping_enabled"))
@@ -175,6 +178,7 @@ impl StreamAuthorityStore for Authority<'_> {
 					crate::apps::identity::repositories::nodes::live_thread_condition(
 						Expr::value(thread).into(),
 						Expr::value(self.threads.identity.tenant.clone()).into(),
+						Some(&self.threads.identity.subject),
 					),
 				);
 			}
@@ -225,6 +229,7 @@ impl StreamAuthorityStore for Authority<'_> {
 				)?;
 			}
 			Ok(current.map(|current| AuthorityRecord {
+				conducted: current.conducted.unwrap_or(false),
 				revision: current.revision,
 				document: current.document,
 				owner_subject: current.owner_subject,

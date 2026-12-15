@@ -37,6 +37,8 @@ pub struct HumanRequest {
 	pub created_at: DateTime<Utc>,
 	#[field(field_type = "text", null = true)]
 	pub answered_by: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub participant_recipient: Option<String>,
 }
 
 impl HumanRequest {}

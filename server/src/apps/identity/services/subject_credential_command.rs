@@ -4,7 +4,7 @@
 //! A Deployment Administrator holds no Tenant authority, so the first
 //! credential of a Tenant in a headless setup comes through Host Access: the
 //! command opens the database with the Deployment's own settings and never
-//! goes through HTTP or the shared `api_token`. Host Access is trusted, so it
+//! goes through HTTP. Host Access is trusted, so it
 //! may issue for any subject the Tenant's policy defines and enables,
 //! including a user subject that a person's Mapping also covers. The issuance
 //! is recorded exactly as the HTTP path records it: a credential row naming
@@ -12,7 +12,7 @@
 use super::Authorization;
 use crate::apps::identity::serializers::identity::IssuedCredential;
 use crate::config::Config;
-use crate::database::native::Pool;
+use crate::database::{cells, native::Pool};
 use crate::{Error, Result};
 
 /// The issuer recorded when `--label` is not given.
@@ -20,9 +20,8 @@ pub const DEFAULT_LABEL: &str = "host_access";
 /// The lifetime of a credential issued without `--expires-in-seconds`.
 pub const DEFAULT_LIFETIME_SECONDS: i64 = 3600;
 
-/// Issues one Subject Credential of `tenant` for `subject` through the same
-/// code the HTTP issuance path of a Deployment Administrator used. The token is
-/// in the result exactly once; only its digest is stored.
+/// For single-database fixtures with an already selected pool. The host
+/// command resolves the serving Cell from the Directory before issuance.
 pub async fn issue(
 	pool: &Pool,
 	tenant: &str,
@@ -35,14 +34,44 @@ pub async fn issue(
 		.await
 }
 
+pub(super) struct Host<'a> {
+	pub layout: cells::TenantPlacements,
+	pub config: &'a Config,
+	settings: &'a crate::config::settings::ProjectSettings,
+}
+
+impl Host<'_> {
+	pub async fn connect(&self, cell: &str) -> Result<Pool> {
+		cells::command_pool(&cells::endpoint(
+			self.settings,
+			&self.config.database_url,
+			cell,
+		)?)
+		.await
+	}
+}
+
 async fn run(tenant: &str, subject: &str, lifetime: i64, label: &str) -> Result<IssuedCredential> {
 	let settings = crate::config::startup::load_settings()?;
 	crate::bootstrap::require_migrated(&settings).await?;
 	let config = Config::from_settings(&settings)?;
-	let database = crate::database::runtime::connect_command(&config.database_url, 4).await?;
-	let pool = Pool::from(database.into_postgres().ok_or(Error::Forbidden)?);
-	let issued = issue(&pool, tenant, subject, lifetime, label).await;
-	pool.close().await;
+	let directory = cells::command_pool(&config.database_url).await?;
+	let host = Host {
+		layout: cells::TenantPlacements::read(&directory, tenant).await?,
+		config: &config,
+		settings: &settings,
+	};
+	let pool = if host.layout.home == "default" {
+		directory
+	} else {
+		directory.close().await;
+		host.connect(&host.layout.home).await?
+	};
+	let authorization = Authorization { pool };
+	let issued = authorization
+		.issue_host_credential(tenant, subject, lifetime, label, Some(&host))
+		.await;
+	authorization.pool.close().await;
 	issued
 }
 

@@ -332,7 +332,7 @@ pub(crate) async fn native_binding(
 		.await?
 		.map(|row| match row.data.get("binding") {
 			Some(reinhardt::db::backends::QueryValue::Json(Some(value))) => Ok((**value).clone()),
-			_ => Err(Error::External("invalid authority binding".into())),
+			_ => Err(Error::Internal("invalid authority binding".into())),
 		})
 		.transpose()
 }

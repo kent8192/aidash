@@ -580,7 +580,9 @@ impl PluginSessions for Sessions {
 			auth.as_ref(),
 		);
 		// A continuing server request already owns an effect and its checkpoint.
-		if checkpoint.is_some() {
+		if checkpoint.is_some_and(|checkpoint| {
+			checkpoint.input.is_some() || checkpoint.continuation_sends > 0
+		}) {
 			return operation.await;
 		}
 		self.endpoint_call(

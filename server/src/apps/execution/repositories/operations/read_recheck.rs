@@ -164,7 +164,7 @@ async fn join_maintenance_job(jobs: &mut JoinSet<()>) -> Result<bool> {
 		.await
 		.transpose()
 		.map(|job| job.is_some())
-		.map_err(|error| aidash_application::Error::External(error.to_string()))
+		.map_err(|error| aidash_application::Error::Internal(error.to_string()))
 }
 
 async fn retire_ended_background(
@@ -353,7 +353,11 @@ pub(crate) async fn stop_pending_run_with_runner(
 		)
 		.await
 		.map_err(|error| {
-			aidash_application::Error::External(format!("Run stop failed: {error}"))
+			aidash_application::Error::upstream(
+				aidash_application::upstream::Service::Runner,
+				"stop Run",
+				format!("Run stop failed: {error}"),
+			)
 		})?;
 	// If this update fails, the next sweep repeats the idempotent Runner stop.
 	let mut tx = store.pool.begin(&TenancyScope::tenant(tenant)?).await?;

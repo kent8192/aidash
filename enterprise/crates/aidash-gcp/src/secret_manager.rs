@@ -8,6 +8,7 @@ use aidash_application::{
 	provider_credentials::{ClientBinding, Store},
 };
 use aidash_capability::tenant_secret::sealed;
+use aidash_capability::webhook;
 use async_trait::async_trait;
 use base64::Engine;
 use secrecy::{ExposeSecret, SecretString};
@@ -75,7 +76,13 @@ impl SecretManager {
 		let oauth = format!("projects/{}/secrets/{}", self.project, self.oauth_prefix);
 		let id = resource
 			.strip_prefix(&credential)
-			.or_else(|| resource.strip_prefix(&tenant))
+			.or_else(|| {
+				resource.strip_prefix(&tenant).map(|suffix| {
+					suffix
+						.strip_prefix(webhook::SECRET_PREFIX)
+						.unwrap_or(suffix)
+				})
+			})
 			.or_else(|| resource.strip_prefix(&oauth))
 			.ok_or_else(|| {
 				Error::Invalid("Secret Store resource is outside its environment".into())
@@ -124,7 +131,11 @@ impl SecretManager {
 				.and_then(|v| v.to_str().ok())
 				!= Some("Google")
 		{
-			return Err(Error::External("Secret Store token is unavailable".into()));
+			return Err(Error::upstream(
+				aidash_application::upstream::Service::SecretStore,
+				"fetch token",
+				"Secret Store token is unavailable",
+			));
 		}
 		let token: Token = aidash_integrations::response::json(response, 16384).await?;
 		Ok(token.access_token)
@@ -152,10 +163,14 @@ impl SecretManager {
 			return Ok(None);
 		}
 		if !response.status().is_success() {
-			return Err(Error::External(format!(
-				"Secret Store request failed ({})",
-				response.status().as_u16()
-			)));
+			return Err(Error::upstream(
+				aidash_application::upstream::Service::SecretStore,
+				"call",
+				format!(
+					"Secret Store request failed ({})",
+					response.status().as_u16()
+				),
+			));
 		}
 		if response.status() == reqwest::StatusCode::NO_CONTENT {
 			return Ok(None);
@@ -163,7 +178,13 @@ impl SecretManager {
 		Ok(Some(
 			aidash_integrations::response::json(response, 1024 * 1024)
 				.await
-				.map_err(|_| Error::External("Secret Store response is unavailable".into()))?,
+				.map_err(|_| {
+					Error::upstream(
+						aidash_application::upstream::Service::SecretStore,
+						"call",
+						"Secret Store response is unavailable",
+					)
+				})?,
 		))
 	}
 	async fn create_resource(&self, resource: &str, labels: Value) -> Result<()> {
@@ -213,14 +234,61 @@ impl SecretManager {
 				false,
 			)
 			.await?
-			.ok_or_else(|| Error::External("Secret Store returned no version".into()))?;
-		let name = response["name"]
-			.as_str()
-			.ok_or_else(|| Error::External("Secret Store returned no version".into()))?;
+			.ok_or_else(|| {
+				Error::upstream(
+					aidash_application::upstream::Service::SecretStore,
+					"call",
+					"Secret Store returned no version",
+				)
+			})?;
+		let name = response["name"].as_str().ok_or_else(|| {
+			Error::upstream(
+				aidash_application::upstream::Service::SecretStore,
+				"call",
+				"Secret Store returned no version",
+			)
+		})?;
 		let id = name.rsplit('/').next().unwrap_or_default();
 		let version = format!("{resource}/versions/{id}");
 		self.validate_version(&version)?;
 		Ok(version)
+	}
+
+	pub(crate) fn webhook_resource(&self, trigger: Uuid) -> String {
+		format!(
+			"projects/{}/secrets/{}{}{trigger}",
+			self.project,
+			self.tenant_prefix,
+			webhook::SECRET_PREFIX
+		)
+	}
+
+	pub(crate) async fn add_webhook_version(
+		&self,
+		tenant: &str,
+		trigger: Uuid,
+		secret: &SecretString,
+	) -> Result<String> {
+		let resource = self.webhook_resource(trigger);
+		if self
+			.call(reqwest::Method::GET, &resource, None, true)
+			.await?
+			.is_none()
+		{
+			self.create_resource(
+				&resource,
+				json!({"environment": self.environment, "webhook-trigger-id": trigger.to_string()}),
+			)
+			.await?;
+		}
+		let payload = webhook::seal(tenant, trigger, secret)
+			.map_err(|_| Error::Invalid("invalid webhook signing secret".into()))?;
+		let version = self.add_version_bytes(&resource, &payload).await?;
+		Ok(version
+			.rsplit('/')
+			.next()
+			.expect("a version name has a numeric suffix")
+			.to_owned())
 	}
 }
 #[async_trait]
@@ -340,7 +408,13 @@ impl Store for SecretManager {
 		hosts: &[String],
 		value: &SecretString,
 	) -> Result<String> {
-		if !self.is_tenant_resource(resource) {
+		if !self.is_tenant_resource(resource)
+			|| resource.starts_with(&format!(
+				"projects/{}/secrets/{}{}",
+				self.project,
+				self.tenant_prefix,
+				webhook::SECRET_PREFIX
+			)) {
 			return Err(Error::Invalid("invalid Tenant Secret resource".into()));
 		}
 		self.validate_resource(resource)?;
@@ -373,7 +447,11 @@ impl Store for SecretManager {
 						continue;
 					}
 					let name = v["name"].as_str().ok_or_else(|| {
-						Error::External("Secret Store returned an invalid version".into())
+						Error::upstream(
+							aidash_application::upstream::Service::SecretStore,
+							"call",
+							"Secret Store returned an invalid version",
+						)
 					})?;
 					let version = format!(
 						"{resource}/versions/{}",
@@ -388,8 +466,10 @@ impl Store for SecretManager {
 				break;
 			}
 			if versions.len() > 10000 {
-				return Err(Error::External(
-					"Secret Store version inventory exceeds its limit".into(),
+				return Err(Error::upstream(
+					aidash_application::upstream::Service::SecretStore,
+					"call",
+					"Secret Store version inventory exceeds its limit",
 				));
 			}
 		}

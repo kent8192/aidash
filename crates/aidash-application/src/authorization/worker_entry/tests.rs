@@ -259,7 +259,20 @@ async fn runs_without_a_grant_never_execute(
 	} else {
 		execution(&repository, &run).await
 	};
-	assert!(matches!(entry, Err(crate::Error::Forbidden)));
+	// Both name the check. Execution fails the Run, which no person can lift; delivery of a
+	// failure cannot fail again, so it pauses.
+	match entry {
+		Err(Error::Conflict(message)) if !delivery_only => {
+			assert!(
+				message.contains("step admission: local_lease refused"),
+				"{message}"
+			)
+		}
+		Err(Error::AuthorityRefused(refusal)) if delivery_only => {
+			assert_eq!(refusal.action.as_deref(), Some("local_lease"))
+		}
+		other => panic!("{:?}", other.err()),
+	}
 	let state = repository.0.lock().unwrap();
 	assert_eq!(state.calls, vec!["receiver", "local"]);
 	assert_eq!(state.alive, 0);
@@ -298,8 +311,21 @@ async fn every_entry_denial_stops_before_effects_and_releases_owned_authority(
 		assert!(
 			matches!(result, Err(Error::AuthorityRefused(ref refusal)) if refusal.tool == "scratch_space")
 		);
-	} else {
+	} else if failure == "receiver" {
 		assert!(matches!(result, Err(Error::Forbidden)));
+	} else {
+		// Every other refusal names its check instead of reaching the harness as a bare
+		// `Forbidden`.
+		let check = match failure {
+			"local" => "local_lease",
+			"authorize_execution" => "authorize",
+			other => other,
+		};
+		assert!(
+			matches!(result, Err(Error::AuthorityRefused(ref refusal))
+				if refusal.tool == "step admission" && refusal.action.as_deref() == Some(check)),
+			"{failure}"
+		);
 	}
 	let state = repository.0.lock().unwrap();
 	let mut expected = vec![

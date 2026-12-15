@@ -20,18 +20,16 @@ calls with IDs, and accept the matching tool results in later messages.
 Every Run sends Native messages. Registration validates the definition without
 contacting its endpoint.
 
-## Sandboxed built-ins and page reading
+## Sandboxed Built-ins and Preinstalled tools
 
-The Sandboxed tools (shell, code, package installs, outbound requests, patches and file sharing) and page reading are built-in definitions too, but each Tenant approves them before use, because they act outside Aidash (ADR 0034). The Deployment offers a group only when it runs its provider: a Deployment without a runner offers no shell or Python group, and one without `page_reading = true` under `[research_providers]` offers no page reading group. Startup and Tenant creation write the offered groups into every Tenant's Registry, unapproved.
+Sandboxed Built-ins use Aidash or an Execution Pod. A Tenant approves a Sandboxed group before use (ADR 0034). The Deployment offers shell and Python groups when it has a runner. Startup and Tenant creation seed the groups into every Tenant’s Registry.
 
-| Group           | Bundle                        | Operations                                         |
-| --------------- | ----------------------------- | -------------------------------------------------- |
-| `shell`         | `aidash.bundle.shell`         | `shell`, `shell_poll`, `shell_cancel`              |
-| `python`        | `aidash.bundle.python`        | `code_interpreter`, `python_poll`, `python_cancel` |
-| `outbound_get`  | `aidash.bundle.outbound_get`  | `outbound_get`                                     |
-| `apply_patch`   | `aidash.bundle.apply_patch`   | `apply_patch`                                      |
-| `file_share`    | `aidash.bundle.file_share`    | `file_share`                                       |
-| `research_page` | `aidash.bundle.research_page` | `research.page@1`: `fetch`                         |
+| Group         | Bundle                      | Operations                                         |
+| ------------- | --------------------------- | -------------------------------------------------- |
+| `shell`       | `aidash.bundle.shell`       | `shell`, `shell_poll`, `shell_cancel`              |
+| `python`      | `aidash.bundle.python`      | `code_interpreter`, `python_poll`, `python_cancel` |
+| `apply_patch` | `aidash.bundle.apply_patch` | `apply_patch`                                      |
+| `file_share`  | `aidash.bundle.file_share`  | `file_share`                                       |
 
 `shell` and `code_interpreter` wait for completion by default without another
 model call. Their poll companions do the same: `wait_seconds` defaults to 300,
@@ -44,7 +42,17 @@ output; if the window has advanced past an older offset, the reply starts at the
 available window. When nothing has changed they omit `output` and set
 `output_unchanged`.
 
-Sandboxed operations have the `sandboxed` tier and page reading the `research` tier, a name kept from the removed Research category (ADR 0138). Page reading is `aidash.research.page.fetch@2.0.0` with the default Model alias `research_fetch`. It takes `url` and an optional 1-based `part`, fetches the page again on every call and returns one bounded part of its text; each call waits for a Tool call approval, and a Run grant covers one host until the next input from a person. Descriptors with a `core.` or `research.` provider cannot be registered by Tenants. Brave search, the fixture provider and page reading's `find` and `view` are removed; their definitions stay so pinned Agent versions resolve, but they no longer bind.
+The Deployment seeds the existing Tool definitions for Page reading, `outbound_get` and OpenRouter Provider tools as Preinstalled tools (ADR 0187). Their saved IDs and versions remain usable. Bind Preinstalled tools under `deferred@1` and load each alias before calling it. A read-only operation skips Catalog Approval and Tool call approval. An operation with effects needs both. Preinstalled MCP tools use the service's positive `readOnlyHint`, checked again before a read dispatch. [MCP tool annotations](https://blog.modelcontextprotocol.io/posts/2026-03-16-tool-annotations/)
+
+Page reading is `aidash.research.page.fetch@2.0.0`, exposed as `research_fetch`. It takes `url` and an optional 1-based `part`, reads the page again on each call and returns one bounded part of its text. The Deployment can configure its page reader with `[research_providers].page_reading`. Deferred `outbound_get` keeps its Deployment origin allowlist and destination policy checks. Saved Agents on legacy Exposure retain the historical outbound authorization flow.
+
+Web request is `aidash.web_request@1.0.0`, exposed as `web_request`. It takes an HTTP `method`, a `url` and optional textual `body`. It uses public destinations and checks each redirect before following it. Cross-origin redirects can continue a body-free GET or HEAD. GET and HEAD are reads. Other methods need the effect approval. The Run's Context Journal records the status, a text excerpt when decodable, and the full response's file ID, digest and size. Storage availability bounds the retained response. Request and response body bytes use the Deployment's Egress prices and count against the Run's Budget. [HTTP semantics and redirects](https://www.rfc-editor.org/rfc/rfc9110.html)
+
+A Tenant Administrator can update `disabled_preinstalled_tools` in `PUT /api/tenants/{tenant}/execution-settings` with the current revision. List the tool IDs to turn off for all versions. An empty list enables them all. Omission preserves the current choices. Reseeding writes definitions independently of those choices.
+
+An OAuth or key-backed Preinstalled connection uses existing personal credentials when present. Self-hosted and Dedicated can try without credentials and ask through the Run's connection request after an authentication refusal. Cloud asks before sending an unauthenticated call. The key prompt can save a personal key, or a Tenant key when the requester is a Tenant Administrator with secret management permission. A personal key takes precedence. The tool's definition binds its named key to its service host.
+
+OpenRouter Provider tools still need the applicable Data Protection Level. Supported read-only operations are Web search, Web fetch, Datetime and Tool search. Shell, Fusion, Advisor and Subagent run inside inference, where the provider can't wait for an Aidash approval of an individual effect. They remain out of inference requests. The experimental Model search operation also stays out pending an official contract. [OpenRouter server tools](https://openrouter.ai/tools/), [Tool search](https://openrouter.ai/tool/tool-search/)
 
 A Tenant subject with `catalog.approve` approves a group by approving its bundle and every member in one `POST /api/authorization/{tenant}/catalog/approvals` request; a bundle's approval is refused while a member is unapproved. `task_assign` only starts a generation inside Aidash, so it is an ordinary built-in.
 
@@ -779,4 +787,4 @@ A `memory` descriptor's configuration is the `ProviderConfig` in `crates/aidash-
 
 Page reading's definitions moved to `2.0.0` when it became an ordinary tool
 (#987). Earlier declarations remain immutable and are left in place during
-seeding; approve and bind `2.0.0` to read pages.
+seeding. Bind `2.0.0` under `deferred@1` to read pages.

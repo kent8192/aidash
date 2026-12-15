@@ -22,7 +22,7 @@ fn keep_step_state(run: &mut Run, request: &ModelRequest) {
 		.rev()
 		.take_while(|message| match message {
 			NativeMessage::StepState { .. } => true,
-			NativeMessage::Data { envelope } => {
+			NativeMessage::Data { envelope, .. } => {
 				envelope.source == aidash_domain::projection::native::Source::Evidence
 			}
 			_ => false,
@@ -36,7 +36,7 @@ fn keep_step_state(run: &mut Run, request: &ModelRequest) {
 					harness: harness.as_ref().map(|harness| harness.content.clone()),
 				})
 			}
-			NativeMessage::Data { envelope } => {
+			NativeMessage::Data { envelope, .. } => {
 				let mut items = Vec::new();
 				for (key, value) in envelope.content.as_object().unwrap() {
 					match value {
@@ -1072,4 +1072,93 @@ async fn pinned_standing_instructions_reach_the_system_text(mut canonical: Fixtu
 		.find("# Agent instructions\n\nDo the task")
 		.unwrap();
 	assert!(tenant < agent);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_pinned_role_precedes_agent_instructions_in_the_provider_request(mut canonical: Fixture) {
+	use aidash_domain::role_prompts::{Participant, Pinned, Position, Requester};
+
+	let role = Pinned::new(
+		Requester::Duty,
+		Position::Participant(Participant {
+			entry: true,
+			exit: true,
+			moderator: true,
+			..Default::default()
+		}),
+	);
+	canonical.run.context.role_prompt = Some(role.clone());
+	let _ = advance_sources(&mut canonical).await;
+	let requests = canonical.backend.0.requests.lock().unwrap();
+	let instructions = &requests[0].instructions;
+	assert!(instructions.starts_with(&role.text()));
+	assert!(instructions[role.text().len()..].contains("# Agent instructions\n\nDo the task"));
+}
+
+#[rstest]
+#[case::child_thread("thread_id", false)]
+#[case::legacy_child("workspace_id", false)]
+#[case::parent_thread("thread_id", true)]
+#[case::legacy_parent("workspace_id", true)]
+#[tokio::test]
+async fn summary_respects_the_thread_of_a_message_read(
+	mut fixture: Fixture,
+	#[case] field: &str,
+	#[case] local: bool,
+) {
+	let message = Uuid::from_u128(0x99);
+	let target = if local {
+		fixture.run.thread_id
+	} else {
+		Uuid::new_v4()
+	};
+	let call = "earlier-read".to_owned();
+	native_summary_due(
+		&mut fixture,
+		vec![
+			turn_event(-1, std::slice::from_ref(&call)),
+			result(
+				&call,
+				"renamed_reader",
+				json!({"kind":"message","id":message,(field):target}),
+				json!({"head":"child result sentinel","truncated":true}),
+			),
+		],
+	);
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state
+		.tools_by_alias
+		.insert("renamed_reader".into(), Arc::new(RecordReader));
+	// A parent-scoped message lookup cannot resolve a child record. For
+	// the local control this same refusal means withdrawal of the source.
+	state.summary_checks_before_revocation = Some(0);
+	state.revoked_message = Some(message);
+
+	let outcome = advance_sources(&mut fixture).await;
+
+	if local {
+		assert!(
+			matches!(outcome, Err(Error::AuthorityRefused(ref refusal)) if refusal.tool == "compaction")
+		);
+		assert!(!calls(&fixture).contains(&"summarizer.infer"));
+		return;
+	}
+	outcome.unwrap();
+	assert_eq!(events(&fixture).last().unwrap(), "context.compacted");
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	let summary = requests
+		.iter()
+		.find(|request| request.response_format.is_some())
+		.unwrap();
+	let input = summary.input_body().to_string();
+	assert!(!input.contains("child result sentinel"));
+	assert!(!input.contains(&call));
+	let context = &fixture.run.context;
+	assert!(context.history.iter().any(
+		|entry| matches!(&entry.event, ContextEvent::Tool {call: tool, ..} if tool.id == call)
+	));
+	let dependencies = &context.execution_summary.as_ref().unwrap().dependencies;
+	assert!(!dependencies.message_ids.contains(&message));
+	assert!(!dependencies.tool_call_ids.contains(&call));
 }

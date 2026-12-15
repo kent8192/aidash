@@ -312,6 +312,31 @@ test("connection notifications carry the complete resource and consent scopes in
     resource,
     scopes: ["read", "write"],
   });
+  assert.deepEqual(
+    connectionAction(
+      {
+        ...request,
+        id: "req-1",
+        prompt: JSON.stringify({
+          resource: "https://api.githubcopilot.com/mcp/",
+          scopes: [],
+          key: "github_mcp_token",
+          secret_owner: "personal",
+        }),
+      },
+      "acme",
+    ),
+    {
+      tenant: "acme",
+      resource: "https://api.githubcopilot.com/mcp/",
+      scopes: [],
+      key: {
+        name: "github_mcp_token",
+        requestId: "req-1",
+        personalOnly: true,
+      },
+    },
+  );
   assert.equal(
     connectionAction({ ...request, response: { connected: true } }, "acme"),
     null,

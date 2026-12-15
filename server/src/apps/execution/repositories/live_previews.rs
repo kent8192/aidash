@@ -119,7 +119,7 @@ impl application::Scope for Scope<'_> {
 			if native.is_database() {
 				native
 			} else {
-				NativeError::External(message)
+				NativeError::Internal(message)
 			}
 		})?;
 		Ok(RunFacts {

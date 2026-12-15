@@ -7,7 +7,6 @@
 
 import os
 from pathlib import Path
-import secrets
 import subprocess
 import sys
 import time
@@ -52,8 +51,8 @@ def check_memory_role(container):
             raise AssertionError(f"memory login boundary: {sql!r}: {result.stderr}")
         return result.stdout.strip()
     psql("CREATE TABLE memory_role_fixture (id integer PRIMARY KEY, body text); INSERT INTO memory_role_fixture VALUES (1, 'retained');")
-    psql(memory_role_sql(secrets.token_hex(32), database))
-    psql(memory_role_sql(secrets.token_hex(32), database))  # idempotent grants and guards
+    psql(memory_role_sql(database))
+    psql(memory_role_sql(database))  # idempotent grants and guards
     assert psql("BEGIN; SELECT body FROM memory_role_fixture FOR SHARE; COMMIT;", MEMORY_ROLE).splitlines()[1] == "retained"
     for statement in ("UPDATE memory_role_fixture SET id = id", "UPDATE memory_role_fixture SET body = 'rewritten'",
                       "DELETE FROM memory_role_fixture", "INSERT INTO memory_role_fixture VALUES (2, 'added')",
@@ -118,14 +117,13 @@ def main():
         if "--memory-role-only" in sys.argv:
             print("memory recovery login: row locks allowed, mutations and privilege escalation refused")
             return
-        password = secrets.token_hex(32)
         environment = dict(
             os.environ,
             AIDASH_OBSERVER_TEST_DATABASE_URL=f"postgres://postgres@127.0.0.1:{port}/aidash_observer_test",
             # The deployed observer connects as its own role; the test applies
             # the controller's exact grants and observes through that role.
-            AIDASH_OBSERVER_TEST_ROLE_SQL=observer_sql(password, "aidash_observer_test"),
-            AIDASH_OBSERVER_TEST_ROLE_URL=f"postgres://{OBSERVER_ROLE}:{password}@127.0.0.1:{port}/aidash_observer_test",
+            AIDASH_OBSERVER_TEST_ROLE_SQL=observer_sql("aidash_observer_test"),
+            AIDASH_OBSERVER_TEST_ROLE_URL=f"postgres://{OBSERVER_ROLE}@127.0.0.1:{port}/aidash_observer_test",
         )
         subprocess.run(
             [

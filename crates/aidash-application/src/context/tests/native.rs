@@ -355,7 +355,7 @@ fn full_reasoning_by_turn(context: &Context) -> Vec<bool> {
 fn revoked_in_second_turn(count: usize) -> Context {
 	let mut context = turns_with_reasoning(count);
 	for entry in &mut context.history {
-		if let ContextEvent::Tool { call, result } = &mut entry.event
+		if let ContextEvent::Tool { call, result, .. } = &mut entry.event
 			&& call.id == "t1-a"
 		{
 			*result = ContextEvent::revoked_result(&call.id);
@@ -633,11 +633,11 @@ fn equal_window_offloads_newest_turn_results_after_saving_and_reconstructing() {
 	);
 	assert!(matches!(
 		&offloaded.history[1].event,
-		ContextEvent::Tool { call, result } if call.id == "big" && super::super::offload::is_marker(result)
+		ContextEvent::Tool { call, result, .. } if call.id == "big" && super::super::offload::is_marker(result)
 	));
 	assert!(matches!(
 		&offloaded.history[2].event,
-		ContextEvent::Tool { call, result } if call.id == "small" && result == &json!("s".repeat(4_000))
+		ContextEvent::Tool { call, result, .. } if call.id == "small" && result == &json!("s".repeat(4_000))
 	));
 
 	// Save and reconstruct the durable context and verify request fitting.
@@ -781,7 +781,7 @@ fn grouped_old_step_states_and_evidence_fit_and_survive_reconstruction(#[case] w
 	check_model_turns(&native.history).unwrap();
 	assert!(native.history.iter().any(|msg| matches!(
 		msg,
-		NativeMessage::Data { envelope }
+		NativeMessage::Data { envelope, .. }
 			if envelope.content["contract"] == aidash_domain::context::offload::RANGE_MARKER_CONTRACT
 	)));
 

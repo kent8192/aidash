@@ -140,6 +140,7 @@ pub async fn resolve_with_model(
 		catalog.installation(installation).await?;
 	}
 	let agent_definition_original_normalization = agent_definition.binding_normalization.clone();
+	let stored_agent_definition = agent_definition.clone();
 	let mut agent_definition = agent_definition.clone();
 	normalize_agent(catalog, &mut agent_definition, &agent.registry_deployment).await?;
 	if agent_definition.binding_normalization != agent_definition_original_normalization {
@@ -150,7 +151,23 @@ pub async fn resolve_with_model(
 			));
 		}
 	}
-	let normalized = agent_definition.normalized_bindings(&agent.registry_deployment)?;
+	let conductor = agent.id == super::system::conductor::ID;
+	let mut normalized = agent_definition.normalized_bindings(&agent.registry_deployment)?;
+	if conductor {
+		normalized.retain(|item| item.binding.kind != BindingKind::Memory);
+	}
+	let mut builtin_skills = BTreeMap::new();
+	for binding in builtin_skills::bindings(&config, &agent.registry_deployment) {
+		let target = &binding.binding.target;
+		match catalog.definition(target).await {
+			Ok(entry) => {
+				builtin_skills.insert(target.clone(), entry);
+				normalized.push(binding);
+			}
+			Err(crate::Error::NotFound(_)) => {}
+			Err(error) => return Err(error),
+		}
+	}
 	let overrides = NormalizedBinding::member_overrides(&normalized);
 	let mut pending: Vec<_> = normalized
 		.into_iter()
@@ -160,8 +177,10 @@ pub async fn resolve_with_model(
 			lifecycle: None,
 		})
 		.collect();
-	let mut definitions: BTreeMap<QualifiedRef, Entry> = BTreeMap::new();
-	definitions.insert(agent.clone(), agent_definition.clone());
+	let mut definitions: BTreeMap<QualifiedRef, Entry> = builtin_skills;
+	// Pin the stored entry, not the normalized copy: the receiving Node
+	// compares this digest with its own Registry row.
+	definitions.insert(agent.clone(), stored_agent_definition);
 	let mut resolved: BTreeMap<QualifiedRef, ResolvedBinding> = BTreeMap::new();
 	let mut aliases = BTreeSet::new();
 	let mut source_skill_support = agent_plugins.iter().any(|plugin| !plugin.skills.is_empty());
@@ -231,8 +250,14 @@ pub async fn resolve_with_model(
 				.is_some_and(|source| source.requires_skill_support());
 		}
 	}
-	let remote_without_mounted_skills = remote && !source_skill_support;
-	if !memory_provider {
+	let remote_without_mounted_skills = remote
+		&& !source_skill_support
+		&& !pending.iter().any(|item| {
+			let binding = &item.normalized.binding;
+			binding.kind == BindingKind::Skill
+				&& builtin_skills::contains(&binding.target.id, &binding.target.version)
+		});
+	if !memory_provider && !conductor {
 		pending.push(Pending {
 			normalized: aidash_domain::registry::bindings::memory_defaults::binding(
 				&agent.registry_deployment,
@@ -265,11 +290,28 @@ pub async fn resolve_with_model(
 			continue;
 		}
 		target.validate()?;
-		// Sandboxed operations are offered by this Deployment. The Configurator
-		// can still configure the Tenant on a Deployment without a runner.
-		if let Some(op) = super::system::configurator::sandbox_operation(&agent, &target) {
-			let descriptor =
-				aidash_domain::tool::providers::core_descriptor(&target.registry_deployment, op)?;
+		use aidash_domain::registry::bindings::builtin_agents::{optional_page, optional_tool};
+		if remote && optional_page(&agent, &target) {
+			// The local page reader does not accept federated Runs.
+			continue;
+		}
+		let optional = optional_tool(&agent, &target);
+		let entry = if let Some(entry) = definitions.get(&target) {
+			entry.clone()
+		} else {
+			match catalog.definition(&target).await {
+				Err(Error::NotFound(_)) if optional => continue,
+				result => result?,
+			}
+		};
+		if entry.id != target.id || entry.version != target.version {
+			return Err(Error::Invalid(
+				"qualified definition lookup returned a different identity".into(),
+			));
+		}
+		// These release-owned Agents also run without the corresponding provider.
+		if optional {
+			let descriptor: ToolDescriptor = serde_json::from_value(entry.config.clone())?;
 			match providers.implementation(&descriptor) {
 				Err(Error::Invalid(message)) if message.starts_with("PROVIDER_UNAVAILABLE:") => {
 					continue;
@@ -278,16 +320,6 @@ pub async fn resolve_with_model(
 					result?;
 				}
 			}
-		}
-		let entry = if let Some(entry) = definitions.get(&target) {
-			entry.clone()
-		} else {
-			catalog.definition(&target).await?
-		};
-		if entry.id != target.id || entry.version != target.version {
-			return Err(Error::Invalid(
-				"qualified definition lookup returned a different identity".into(),
-			));
 		}
 		if let Some(projection) = &entry.installation {
 			catalog.installation(projection).await?;
@@ -374,6 +406,10 @@ pub async fn resolve_with_model(
 			}
 			config.exposure_policy().admit_tool(&descriptor)?;
 			let mut contract = providers.contract(&descriptor, &target)?;
+			if optional && remote && contract.reach == aidash_domain::tool::ToolReach::Never {
+				definitions.remove(&target);
+				continue;
+			}
 			if remote_without_mounted_skills
 				&& origin == BindingOrigin::Default
 				&& let Some(previous) = contract.legacy_skill_reach()
@@ -428,6 +464,14 @@ pub async fn resolve_with_model(
 					"mandatory tools retain their canonical aliases".into(),
 				));
 			}
+			if !aidash_domain::tool::conductor::permits_tool(
+				&agent.id,
+				&agent.version,
+				&descriptor,
+				&contract,
+			) {
+				return Err(Error::Forbidden);
+			}
 			if aidash_domain::tool::configurator::TOOLS.contains(&descriptor.operation.as_str())
 				&& (remote
 					|| agent.id != super::system::configurator::ID
@@ -437,6 +481,13 @@ pub async fn resolve_with_model(
 				return Err(Error::Forbidden);
 			}
 			excluded_reason = memory_exclusion(origin, &descriptor.operation, memory_provider)?;
+			if remote
+				&& agent.id == aidash_domain::tool::conductor::ID
+				&& let Some(reason) =
+					aidash_domain::tool::conductor::remote_exclusion(&descriptor.operation)
+			{
+				excluded_reason = Some(reason.into());
+			}
 			if remote && excluded_reason.is_none() {
 				excluded_reason = remote_exclusion(origin, &contract).map_err(|error| {
 					use aidash_domain::federation::execution::{
@@ -465,11 +516,10 @@ pub async fn resolve_with_model(
 				for (companion, suffix) in
 					[(companions.poll, "poll"), (companions.cancel, "cancel")]
 				{
-					let operation = if descriptor.operation == "shell" {
-						format!("shell_{suffix}")
-					} else {
-						format!("python_{suffix}")
-					};
+					let operation = format!(
+						"{}_{suffix}",
+						aidash_domain::tool::providers::lifecycle_stem(&descriptor.operation)
+					);
 					pending.push(Pending {
 						normalized: NormalizedBinding {
 							binding: Binding::tool(companion),
@@ -625,8 +675,9 @@ pub async fn resolve_with_model(
 		}
 		for (reference, kind) in definition_references(&identity, &entry)? {
 			if identity == agent
-				&& super::system::configurator::sandbox_operation(&agent, &reference).is_some()
-				&& !resolved.contains_key(&reference)
+				&& aidash_domain::registry::bindings::builtin_agents::optional_tool(
+					&agent, &reference,
+				) && !resolved.contains_key(&reference)
 			{
 				continue;
 			}
@@ -659,79 +710,6 @@ pub async fn resolve_with_model(
 		}
 	}
 	validate_bundle_graph(&definitions)?;
-	for (identity, definition) in &definitions {
-		if definition.kind == "cluster" {
-			let cluster: aidash_domain::registry::ClusterConfig =
-				serde_json::from_value(definition.config.clone())?;
-			let coordinator = QualifiedRef {
-				registry_deployment: identity.registry_deployment.clone(),
-				id: cluster.coordinator.id,
-				version: cluster.coordinator.version,
-			};
-			let entry = &definitions[&coordinator];
-			let configured: AgentBindings = serde_json::from_value(entry.config.clone())?;
-			let mut pending = configured
-				.normalize(&coordinator.registry_deployment)?
-				.into_iter()
-				.map(|n| n.binding)
-				.collect::<Vec<_>>();
-			let mut operations = BTreeSet::new();
-			let mut seen = BTreeSet::new();
-			while let Some(binding) = pending.pop() {
-				if !seen.insert(binding.target.clone()) {
-					continue;
-				}
-				let entry = &definitions[&binding.target];
-				match binding.kind {
-					BindingKind::Bundle => {
-						let bundle: BundleConfig = serde_json::from_value(entry.config.clone())?;
-						bundle.validate()?;
-						if binding
-							.members
-							.iter()
-							.any(|id| !bundle.members.iter().any(|member| &member.id == id))
-						{
-							return Err(Error::Invalid(
-								"bundle member selection names an undeclared operation".into(),
-							));
-						}
-						for member in bundle.members.into_iter().filter(|r| {
-							binding.members.is_empty() || binding.members.contains(&r.id)
-						}) {
-							let kind = if definitions[&member].kind == "bundle" {
-								BindingKind::Bundle
-							} else {
-								BindingKind::Tool
-							};
-							pending.push(Binding {
-								kind,
-								target: member,
-								alias: None,
-								narrow: Default::default(),
-								members: vec![],
-								exposure: None,
-							});
-						}
-					}
-					BindingKind::Tool => {
-						let descriptor: ToolDescriptor =
-							serde_json::from_value(entry.config.clone())?;
-						providers.contract(&descriptor, &binding.target)?;
-						operations.insert(descriptor.operation);
-					}
-					_ => {}
-				}
-			}
-			if COORDINATOR_TOOLS
-				.iter()
-				.any(|operation| !operations.contains(*operation))
-			{
-				return Err(Error::Invalid(
-					"cluster coordinator lacks required coordination operations".into(),
-				));
-			}
-		}
-	}
 	let definitions = definitions
 		.into_iter()
 		.map(|(identity, definition)| ResolvedDefinition::new(identity, definition))
@@ -808,7 +786,6 @@ pub fn component_action(kind: &str) -> &'static str {
 		"model" => "model.infer",
 		"tool" => "tool.invoke",
 		"skill" => "skill.use",
-		"cluster" => "cluster.execute",
 		"memory" | "source" => "registry.read",
 		_ => "registry.read",
 	}

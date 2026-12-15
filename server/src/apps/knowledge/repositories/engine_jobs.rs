@@ -413,6 +413,9 @@ async fn schedule_run(store: &Store, run_id: Uuid) -> Result<Option<Uuid>> {
 	)
 	.fetch_one(store.pool.in_scope(&store.run_tenancy(run_id).await?))
 	.await?;
+	if run.agent_id == aidash_domain::tool::conductor::ID {
+		return Ok(None);
+	}
 	let access =
 		crate::authorization::execution::access_for_run(store, &run.metadata(), true).await;
 	let mut lease = match access {
@@ -425,7 +428,7 @@ async fn schedule_run(store: &Store, run_id: Uuid) -> Result<Option<Uuid>> {
 	};
 	let result = async {
 		repository::lock_thread(&mut lease, run.thread_id, true).await?;
-		let binding = super::bindings::load(&mut **lease.tx(), &run.metadata())
+		let binding = super::bindings::load(lease.tx(), &run.metadata())
 			.await?
 			.ok_or(Error::Forbidden)?;
 		let policy = crate::semantic::native_memory::policy(

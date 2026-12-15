@@ -1,4 +1,8 @@
 //! Human requests and their answers on caller-owned native transactions.
+mod handover;
+#[cfg(test)]
+mod tests;
+
 use super::HumanRequest;
 use crate::apps::execution::serializers::human_requests::HumanRequest as Contract;
 use crate::{Error, Result};
@@ -12,6 +16,21 @@ use serde_json::Value;
 use uuid::Uuid;
 
 impl HumanRequest {
+	pub(crate) async fn recipient(
+		tx: &mut dyn TransactionExecutor,
+		id: Uuid,
+	) -> Result<Option<String>> {
+		crate::database::native::query_scalar(
+			&Query::select()
+				.column(Alias::new("participant_recipient"))
+				.from(Alias::new(Self::table_name()))
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(tx)
+		.await
+	}
+
 	/// Serialize admission and answers with Run termination.
 	pub(crate) async fn require_active_run(
 		tx: &mut dyn TransactionExecutor,
@@ -73,6 +92,7 @@ impl HumanRequest {
 		kind: &str,
 		prompt: &str,
 		key: &str,
+		recipient: Option<&str>,
 	) -> Result<(Contract, bool)> {
 		let request = Contract {
 			id: Uuid::new_v4(),
@@ -85,7 +105,7 @@ impl HumanRequest {
 			answered_by: None,
 			answer_by: None,
 		};
-		Self::admit_home(tx, &request, key).await
+		Self::admit_record(tx, &request, key, recipient).await
 	}
 
 	/// Mirror a Home-owned request only under its real execution Run.
@@ -93,6 +113,15 @@ impl HumanRequest {
 		tx: &mut dyn TransactionExecutor,
 		request: &Contract,
 		key: &str,
+	) -> Result<(Contract, bool)> {
+		Self::admit_record(tx, request, key, None).await
+	}
+
+	async fn admit_record(
+		tx: &mut dyn TransactionExecutor,
+		request: &Contract,
+		key: &str,
+		recipient: Option<&str>,
 	) -> Result<(Contract, bool)> {
 		let thread = request.thread_id;
 		let run = request.run_id;
@@ -110,6 +139,7 @@ impl HumanRequest {
 					"prompt",
 					"request_key",
 					"created_at",
+					"participant_recipient",
 					"tenant",
 				]
 				.map(Alias::new),
@@ -122,6 +152,7 @@ impl HumanRequest {
 				IntoValue::into_value(prompt).into(),
 				IntoValue::into_value(key).into(),
 				IntoValue::into_value(request.created_at).into(),
+				IntoValue::into_value(recipient).into(),
 				crate::database::scope::tenant_of("task_executions", "id", run),
 			])
 			.expect("one value per column")
@@ -206,6 +237,17 @@ impl HumanRequest {
 		Ok(serde_json::from_value(
 			QueryRow::from_backend_row(row).data,
 		)?)
+	}
+
+	/// Transfer pending or unconsumed in-flight information questions from
+	/// `from_run` to `to_run` inside an authorized atomic local handoff before
+	/// ending `from_run` (ADR 0213).
+	pub(crate) async fn transfer_questions(
+		tx: &mut dyn TransactionExecutor,
+		from_run: Uuid,
+		to_run: Uuid,
+	) -> Result<()> {
+		handover::transfer_questions(tx, from_run, to_run).await
 	}
 }
 

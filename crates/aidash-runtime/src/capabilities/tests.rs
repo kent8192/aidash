@@ -27,7 +27,7 @@ struct Repository {
 #[async_trait]
 impl OperationReconciliationRepository for Repository {
 	async fn snapshot(&self, _: Uuid) -> Result<Snapshot> {
-		Err(Error::External("fixture has no operations".into()))
+		Err(Error::Unavailable("fixture has no operations".into()))
 	}
 	async fn begin(&self, _: &Snapshot) -> Result<Box<dyn OperationReconciliationScope + '_>> {
 		Err(Error::Forbidden)
@@ -53,7 +53,7 @@ impl OperationProcessingRepository for Repository {
 			self.release.notified().await;
 		}
 		if self.fail {
-			return Err(Error::External("Database error: Pool timed out".into()));
+			return Err(Error::Unavailable("Database error: Pool timed out".into()));
 		}
 		Ok(vec![])
 	}

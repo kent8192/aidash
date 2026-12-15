@@ -268,7 +268,7 @@ async fn unavailable_signing_keys_are_not_an_authentication_failure() {
 		.verify_id_token(&token, "oaiapp_1", "nonce-1")
 		.await
 		.unwrap_err();
-	assert!(matches!(error, Error::External(_)), "{error:?}");
+	assert!(matches!(error, Error::Upstream(_)), "{error:?}");
 }
 
 #[tokio::test]

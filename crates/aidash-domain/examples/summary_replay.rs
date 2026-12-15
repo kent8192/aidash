@@ -97,6 +97,7 @@ fn main() {
 			.position(|e| e.source == Source::RunMessageSummary)
 			.unwrap();
 		let summary = NativeMessage::Data {
+			media: Vec::new(),
 			envelope: append.attachments.remove(index),
 		};
 		if update {

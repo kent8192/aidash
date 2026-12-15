@@ -28,6 +28,7 @@ pub mod nodes;
 pub mod oauth_connections;
 pub mod offering;
 pub mod plan_connections;
+pub mod playbook;
 pub mod policy;
 pub mod preview;
 pub mod projection;
@@ -82,6 +83,7 @@ pub mod federation;
 pub mod configuration;
 
 pub mod threads;
+pub mod topology;
 
 pub mod marketplace;
 
@@ -89,6 +91,7 @@ pub mod generation;
 
 pub mod harness_contract;
 
+pub mod role_prompts;
 pub mod standing_instructions;
 
 pub mod invocation;
@@ -98,3 +101,5 @@ pub mod transactions;
 pub mod activation;
 
 pub mod egress;
+
+pub mod workload;

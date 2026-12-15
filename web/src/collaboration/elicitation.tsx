@@ -61,6 +61,17 @@ export function elicitationMessage(request: HumanRequest): string {
     if (request.kind === "SETTING_REQUEST")
       return formTitle(JSON.parse(request.prompt));
     if (request.kind === "BROWSER_HANDOVER") return requestText(request);
+    if (request.kind === "MCP_CONNECTION") {
+      const parsed = JSON.parse(request.prompt) as {
+        message?: unknown;
+        resource?: unknown;
+      };
+      if (typeof parsed.message === "string" && parsed.message)
+        return parsed.message;
+      if (typeof parsed.resource === "string" && parsed.resource)
+        return parsed.resource;
+      return request.prompt;
+    }
     if (request.kind === "EXTERNAL_AGENT_SIGN_IN")
       return externalAgentSignInText(request);
     if (request.kind !== "MCP_ELICITATION") return request.prompt;

@@ -102,5 +102,7 @@ longer the only source.
   request, and a `FAILED` Run's Closing Extraction replays the last accepted
   attempt only.
 
-[ADR 0187](0187-built-in-memory-learns-from-versioned-sources-and-shares-facts-within-a-node.md)
+[ADR 0196](0196-built-in-memory-learns-from-versioned-sources-and-shares-facts-within-a-node.md)
 extends this with learning from versioned sources and Node sharing.
+
+[ADR 0189](0189-check-conducted-read-dependencies-before-handoff.md) defines how a reader of a Run’s output checks the sources of the facts it recalled.

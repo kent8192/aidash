@@ -160,9 +160,14 @@ impl Step {
 			(stint, self.tenant.as_deref(), self.guard.as_ref())
 			&& self.run.recovery.task_layer_stint != Some(stint)
 		{
-			guard
-				.mount_task_layer(&self.federation.store, tenant, true)
-				.await?;
+			mount_with_capacity_release(
+				guard,
+				&self.federation.store,
+				self.run.task_id,
+				tenant,
+				true,
+			)
+			.await?;
 			for instruction in
 				super::task_pods::stint::start(&self.federation.store, &self.run, tenant, stint)
 					.await?
@@ -172,12 +177,51 @@ impl Step {
 					.context
 					.push(ContextEvent::TaskLayerNotice { stint, instruction });
 			}
-			guard
-				.mount_task_layer(&self.federation.store, tenant, false)
-				.await?;
+			mount_with_capacity_release(
+				guard,
+				&self.federation.store,
+				self.run.task_id,
+				tenant,
+				false,
+			)
+			.await?;
 			self.run.recovery.task_layer_stint = Some(stint);
 		}
 		Ok(())
+	}
+}
+
+async fn mount_with_capacity_release(
+	guard: &Guard,
+	store: &Store,
+	task_id: Uuid,
+	tenant: &str,
+	first: bool,
+) -> Result<()> {
+	use aidash_application::ports::capabilities::execution_pod::ExecutionPodErrorCode;
+	match guard.mount_task_layer(store, tenant, first).await {
+		Ok(()) => Ok(()),
+		Err(error)
+			if matches!(
+				error,
+				NativeError::Runner(ref refusal)
+					if matches!(
+						refusal.code,
+						ExecutionPodErrorCode::PodUnavailable
+							| ExecutionPodErrorCode::VolumeUnprovisionable
+							| ExecutionPodErrorCode::StartupTimeout
+					)
+			) && super::task_pods::wait_release::release_for_task_outage(
+				store, tenant, task_id,
+			)
+			.await? =>
+		{
+			guard
+				.mount_task_layer(store, tenant, first)
+				.await
+				.map_err(Into::into)
+		}
+		Err(error) => Err(error.into()),
 	}
 }
 #[async_trait]
@@ -269,6 +313,21 @@ impl WorkerStep for Step {
 		Ok(())
 	}
 	async fn invoke(&mut self, token: Uuid) -> Result<()> {
+		if self.run.phase() == aidash_domain::RunPhase::ToolCall
+			&& self.run.is_local(self.federation.store.deployment.as_str())
+			&& let Some(tenant) = self.tenant.as_deref()
+		{
+			let scope = TenancyScope::tenant(tenant).map_err(NativeError::from)?;
+			let mut tx = self.federation.store.pool.begin(&scope).await?;
+			let reason =
+				super::task_pods::waits::returned_reason(&mut tx, self.run.task_id).await?;
+			tx.commit().await?;
+			if let Some(reason) = reason {
+				return Err(Error::Conflict(format!(
+					"TASK_CAPACITY_EXHAUSTED: {reason}"
+				)));
+			}
+		}
 		self.open_stint(token).await?;
 		let environment = crate::bootstrap::execution_environment(
 			&self.federation,
@@ -466,7 +525,12 @@ const MEMORY: &str = "Native memory";
 pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 	match error {
 		NativeError::QueueLimit => ExecutionFailure::QueueLimit,
-		NativeError::TaskPodCapacityPending => ExecutionFailure::TaskPodCapacityPending,
+		NativeError::Conflict(message) if message.starts_with("TASK_CAPACITY_EXHAUSTED:") => {
+			ExecutionFailure::TaskPodCapacityExhausted(message.clone())
+		}
+		NativeError::TaskPodCapacityPending(pending) => {
+			ExecutionFailure::TaskPodCapacityPending(pending.clone())
+		}
 		// A local embedding or vector outage is typed `Unavailable` where it
 		// occurs, so it retries and pauses like a Home one. `SemanticUnavailable`
 		// also reports invariant and allowance violations, which never retry.
@@ -533,6 +597,8 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 			}
 		},
 		NativeError::MemoryClosed => ExecutionFailure::ServiceOutage(MEMORY.into()),
+		// A missing binding at admission does not heal while the Run waits.
+		NativeError::ProviderUnbound { .. } => ExecutionFailure::Other(error.to_string()),
 		NativeError::BudgetExhausted { stop, message } => ExecutionFailure::Budget {
 			stop: *stop,
 			message: message.clone(),
@@ -547,6 +613,7 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 			aidash_domain::context::recovery::Failure::OverflowRetriesExhausted,
 		),
 		NativeError::Forbidden
+		| NativeError::ScratchAccessDenied(_)
 		| NativeError::Unauthorized
 		| NativeError::CredentialForbidden(_) => {
 			ExecutionFailure::Authority(AuthorityFailure::Denied(None))
@@ -576,13 +643,21 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 			count: *count,
 			retry_after: *retry_after,
 		},
-		NativeError::External(_) | NativeError::Runner(_) | NativeError::InferenceStalled => {
-			ExecutionFailure::Inference {
-				transport: true,
-				status: None,
-				message: error.to_string(),
-			}
-		}
+		NativeError::Upstream(_)
+		| NativeError::Internal(_)
+		| NativeError::Unavailable(_)
+		| NativeError::RunLockContended
+		| NativeError::Runner(_)
+		| NativeError::InferenceStalled => ExecutionFailure::Inference {
+			transport: true,
+			status: None,
+			message: error.to_string(),
+		},
+		NativeError::ProviderThrottle(throttle) => ExecutionFailure::Throttle {
+			status: throttle.status,
+			retry_after: throttle.retry_after,
+			message: error.to_string(),
+		},
 		NativeError::ProviderRejected { status, .. } => ExecutionFailure::Inference {
 			transport: false,
 			status: Some(*status),
@@ -605,6 +680,7 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 		NativeError::TaskModel(_)
 		| NativeError::Connection(_)
 		| NativeError::Invalid(_)
+		| NativeError::InvalidDocument(_)
 		| NativeError::ScratchSettings(_)
 		| NativeError::Conflict(_)
 		| NativeError::ApprovalDecided { .. }

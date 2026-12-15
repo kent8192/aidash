@@ -41,10 +41,17 @@ impl AuthorizationThread {
 		thread: Uuid,
 		tenant: &str,
 		lock: bool,
+		subject: Option<&str>,
 	) -> Result<Option<aidash_application::ports::authorization::threads::ThreadOwner>> {
 		let mut query = Query::select();
 		query
 			.column(Alias::new("owner_subject"))
+			.expr_as(
+				crate::apps::identity::repositories::nodes::conducted_thread(
+					Expr::value(thread).into(),
+				),
+				Alias::new("conducted"),
+			)
 			.expr_as(
 				crate::apps::workspaces::repositories::duties::own_duty(
 					Expr::col((Alias::new(Self::table_name()), Alias::new("thread_id"))).into(),
@@ -57,6 +64,7 @@ impl AuthorizationThread {
 				crate::apps::identity::repositories::nodes::live_thread_condition(
 					Expr::value(thread).into(),
 					Expr::value(tenant).into(),
+					subject,
 				),
 			)
 			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
@@ -70,9 +78,14 @@ impl AuthorizationThread {
 		};
 		let owner: String = row.get("owner_subject").map_err(FrameworkError::from)?;
 		// A Thread that is no Duty's own selects NULL here.
+		let conducted = row.get("conducted").map_err(FrameworkError::from)?;
 		let duty_id = QueryRow::from_backend_row(row).get::<Uuid>("duty_id");
 		Ok(Some(
-			aidash_application::ports::authorization::threads::ThreadOwner { owner, duty_id },
+			aidash_application::ports::authorization::threads::ThreadOwner {
+				owner,
+				duty_id,
+				conducted,
+			},
 		))
 	}
 }
@@ -260,6 +273,53 @@ impl AuthorizationRunOutput {
 		Ok(())
 	}
 
+	/// The messages `run` wrote itself, as `(thread, kind, id)`. Only a message whose writer is
+	/// `run` counts: other outputs, such as an existing Task handed into a Subnode, are records
+	/// the Run did not author and may have read (#1430).
+	pub(crate) async fn of_run(
+		tx: &mut dyn TransactionExecutor,
+		run: Uuid,
+	) -> Result<Vec<(Uuid, String, Uuid)>> {
+		let table = Self::table_name();
+		let (sql, values) = Query::select()
+			.columns(
+				["thread_id", "resource_kind", "resource_id"]
+					.map(|column| (Alias::new(table), Alias::new(column))),
+			)
+			.from(Alias::new(table))
+			.and_where(Expr::col((Alias::new(table), Alias::new("run_id"))).eq(Expr::value(run)))
+			.and_where(
+				Expr::col((Alias::new(table), Alias::new("resource_kind")))
+					.eq(Expr::value("message")),
+			)
+			.and_where(Expr::exists(
+				Query::select()
+					.expr(Expr::val(1))
+					.from(Alias::new("messages"))
+					.and_where(
+						Expr::col((Alias::new("messages"), Alias::new("id")))
+							.equals((Alias::new(table), Alias::new("resource_id"))),
+					)
+					.and_where(
+						Expr::col((Alias::new("messages"), Alias::new("run_id")))
+							.eq(Expr::value(run)),
+					)
+					.to_owned(),
+			))
+			.build(PostgresQueryBuilder);
+		tx.fetch_all(&sql, convert_values(values))
+			.await?
+			.into_iter()
+			.map(|row| {
+				Ok((
+					row.get("thread_id").map_err(FrameworkError::from)?,
+					row.get("resource_kind").map_err(FrameworkError::from)?,
+					row.get("resource_id").map_err(FrameworkError::from)?,
+				))
+			})
+			.collect()
+	}
+
 	pub(crate) async fn producers(
 		tx: &mut dyn TransactionExecutor,
 		thread: Uuid,
@@ -303,9 +363,13 @@ impl AuthorizationRunRegistryRead {
 	pub(crate) async fn for_run(
 		tx: &mut dyn TransactionExecutor,
 		run: Uuid,
+		include_run_only: bool,
 	) -> Result<Vec<EntityRef>> {
-		Ok(Self::objects()
-			.filter(Self::field_run_id().eq(run))
+		let mut reads = Self::objects().filter(Self::field_run_id().eq(run));
+		if !include_run_only {
+			reads = reads.filter(Self::field_run_only().eq(false));
+		}
+		Ok(reads
 			.order_by(&["entry_id", "entry_version"])
 			.all_with_executor(tx)
 			.await
@@ -323,6 +387,7 @@ impl AuthorizationRunRemoteRead {
 	pub(crate) async fn for_run(
 		tx: &mut dyn TransactionExecutor,
 		run: Uuid,
+		include_run_only: bool,
 	) -> Result<Vec<(String, String, String, String, Value, bool)>> {
 		let (sql, values) = Query::select()
 			.columns(
@@ -338,6 +403,11 @@ impl AuthorizationRunRemoteRead {
 			)
 			.from(Alias::new(Self::table_name()))
 			.and_where(Expr::col("run_id").eq(Expr::value(run)))
+			.and_where(
+				Expr::col("run_only")
+					.eq(false)
+					.or(Expr::value(include_run_only)),
+			)
 			.order_by(Alias::new("node_id"), Order::Asc)
 			.order_by(Alias::new("entry_id"), Order::Asc)
 			.order_by(Alias::new("entry_version"), Order::Asc)

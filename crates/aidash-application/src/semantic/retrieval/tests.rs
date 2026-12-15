@@ -601,7 +601,7 @@ async fn incomplete_authorized_candidates_stop_before_provider_effects(
 /// pause instead of waiting (ADR 0059).
 #[rstest]
 #[case::missing(|| Ok(false), Some(Failure::IndexRepair))]
-#[case::provider_error(|| Err(Error::External("provider failed".into())), Some(Failure::Unavailable))]
+#[case::provider_error(|| Err(Error::upstream(crate::upstream::Service::Semantic, "embed", "provider failed")), Some(Failure::Unavailable))]
 #[case::permanent_database(
 	|| Err(Error::Port(Box::new(std::io::Error::other("undefined table")))),
 	None
@@ -1042,7 +1042,7 @@ async fn disabled_auto_context_does_not_read_or_embed_ordinary_candidates() {
 /// degrade (ADR 0059). Missing points and a key rejection stay errors.
 #[rstest]
 #[case::missing_points(|_: &mut Scope, v: &mut Vector| v.presence = || Ok(false), None)]
-#[case::vector_check_outage(|_: &mut Scope, v: &mut Vector| v.presence = || Err(Error::External("down".into())), Some(OutageCause::VectorBackend))]
+#[case::vector_check_outage(|_: &mut Scope, v: &mut Vector| v.presence = || Err(Error::upstream(crate::upstream::Service::Semantic, "check vectors", "down")), Some(OutageCause::VectorBackend))]
 #[case::embedding_outage(|s: &mut Scope, _: &mut Vector| s.embed_failure = Some(Failure::Unavailable), Some(OutageCause::EmbeddingProvider))]
 #[case::embedding_key_rejection(|s: &mut Scope, _: &mut Vector| s.embed_failure = Some(Failure::Configuration), None)]
 #[case::vector_query_outage(|_: &mut Scope, v: &mut Vector| v.failure = Some(Failure::Unavailable), Some(OutageCause::VectorBackend))]

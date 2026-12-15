@@ -98,6 +98,7 @@ async function setup(
     second: [],
   };
   const posts: { path: string; body: Record<string, unknown> }[] = [];
+  let openedNode = "first";
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
   await installBearerDashboard(
@@ -318,10 +319,11 @@ async function setup(
           thread: thread(
             snapshot[1],
             snapshot[1] === "w-lab" ? "Lab notebook" : "Home research",
-            snapshot[1] === "w-lab" ||
-              (snapshot[1] === "w-new" && posts.at(-1)?.body.node === "second")
+            snapshot[1] === "w-lab"
               ? "second"
-              : "first",
+              : snapshot[1] === "w-new"
+                ? openedNode
+                : "first",
           ),
           tasks: [],
           artifacts: [],
@@ -332,8 +334,9 @@ async function setup(
     if (path === "/api/threads" && method === "POST") {
       const body = request.postDataJSON();
       posts.push({ path, body });
+      openedNode = body.target?.id ?? "first";
       return route.fulfill({
-        json: thread("w-new", body.title, body.node ?? "first"),
+        json: thread("w-new", body.title, openedNode),
       });
     }
     // Every Thread composer shows the person's Approval Mode (#1008), and the
@@ -446,14 +449,19 @@ test("a new Thread is created in the Node chosen in its form", async ({
   await dialog
     .getByRole("textbox", { name: "Title", exact: true })
     .fill("Draft");
+  await dialog.getByLabel("Request", { exact: true }).fill("Work here");
   await dialog.getByLabel("Node", { exact: true }).selectOption("second");
   await dialog.getByRole("button", { name: "Create", exact: true }).click();
   await expect(page).toHaveURL(/channel=w-new/);
-  // A Thread has a title and no goal (#1008).
   expect(posts).toEqual([
     {
       path: "/api/threads",
-      body: { title: "Draft", node: "second" },
+      body: {
+        title: "Draft",
+        request: "Work here",
+        target_kind: "node",
+        target: { id: "second", version: "1" },
+      },
     },
   ]);
   await openAccountMenu(page);

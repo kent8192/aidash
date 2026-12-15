@@ -174,12 +174,13 @@ async fn node_purge_erases_owned_files_and_rows_and_preserves_sibling_and_tenant
 		(&alice, &context, &tenant, &sibling),
 		(&bob, &foreign_context, &foreign_tenant, &foreign),
 	] {
-		let (status, thread) = d.thread_on(person, context, Some(node)).await;
-		assert_eq!(status, 200, "{thread}");
-		let thread = Uuid::parse_str(thread["id"].as_str().unwrap()).unwrap();
+		let (status, opened) = d.thread_on(person, context, Some(node)).await;
+		assert_eq!(status, 200, "{opened}");
+		let thread = Uuid::parse_str(opened["id"].as_str().unwrap()).unwrap();
+		let root = Uuid::parse_str(opened["task"]["id"].as_str().unwrap()).unwrap();
 		let file = Uuid::new_v4();
 		object(&d, tenant, thread, file).await;
-		work.push((thread, file));
+		work.push((thread, file, root));
 	}
 	let (target_credential, sibling_credential, user) =
 		subjects(&d, &tenant, &target, &sibling).await;
@@ -337,8 +338,10 @@ async fn node_purge_erases_owned_files_and_rows_and_preserves_sibling_and_tenant
 	let mut first = None;
 	for title in ["first", "dependent"] {
 		let input = match first {
-			None => json!({"title":title,"description":"owned"}),
-			Some(id) => json!({"title":title,"description":"owned","dependencies":[id]}),
+			None => json!({"title":title,"description":"owned","parent_id":work[0].2}),
+			Some(id) => {
+				json!({"title":title,"description":"owned","parent_id":work[0].2,"dependencies":[id]})
+			}
 		};
 		let (status, task) = d
 			.as_person(
@@ -609,7 +612,7 @@ async fn node_purge_erases_owned_files_and_rows_and_preserves_sibling_and_tenant
 		0
 	);
 	assert!(!blob_path(storage.path(), &tenant, work[0].1).exists());
-	for (index, (thread, file)) in work[1..].iter().enumerate() {
+	for (index, (thread, file, _)) in work[1..].iter().enumerate() {
 		assert_eq!(
 			d.count(&format!("SELECT count(*) FROM threads WHERE id='{thread}'"))
 				.await,

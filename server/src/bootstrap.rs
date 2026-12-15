@@ -22,9 +22,20 @@ use tokio::{
 pub mod build;
 /// Assemble management adapters before any runtime settings are resolved.
 pub mod management;
+pub(crate) mod workload;
+pub use workload::attachment::serve as serve_secret_attachment;
 
 pub fn management_commands() -> reinhardt::commands::CommandRegistry {
 	let mut registry = reinhardt::commands::CommandRegistry::new();
+	registry.register_capability(Box::new(
+		crate::apps::identity::services::node_purge::copy::Command::Check,
+	));
+	registry.register_capability(Box::new(
+		crate::apps::identity::services::node_purge::copy::Command::Stage,
+	));
+	registry.register_capability(Box::new(
+		crate::apps::identity::services::node_purge::copy::Command::Move,
+	));
 	registry.register_capability(Box::new(crate::database::setup_roles::Command));
 	registry.register_capability(Box::new(
 		crate::apps::execution::services::worker::RunWorker,
@@ -63,6 +74,9 @@ pub fn management_commands() -> reinhardt::commands::CommandRegistry {
 		crate::apps::identity::services::subject_credential_command::Command,
 	));
 	registry.register_capability(Box::new(
+		crate::apps::identity::services::deployment_administrator_token::Command,
+	));
+	registry.register_capability(Box::new(
 		crate::apps::identity::services::provider_credential_command::Command,
 	));
 	registry.register_capability(Box::new(
@@ -85,7 +99,6 @@ pub enum ProcessRole {
 
 enum DatabaseSource {
 	Process,
-	Preview,
 	Provided(BackendConnection),
 }
 
@@ -121,14 +134,7 @@ async fn initialize_as(
 ) -> Result<Federation> {
 	// Native runserver/worker also need the application response logs. An
 	// embedding host's existing subscriber keeps ownership of logging.
-	let _ = tracing_subscriber::fmt()
-		.with_env_filter(
-			tracing_subscriber::EnvFilter::try_from_default_env()
-				.unwrap_or_else(|_| "aidash=info".into()),
-		)
-		.with_writer(std::io::stderr)
-		.with_ansi(false)
-		.try_init();
+	crate::telemetry::initialize();
 	let mut config = Config::from_settings(settings)?;
 	// Page reading is configured before registry validation reads which
 	// providers are available.
@@ -145,15 +151,26 @@ async fn initialize_as(
 		),
 		None => tracing::warn!("no Cache Salt Key configured; Native Runs will be rejected"),
 	}
-	crate::apps::execution::services::metrics::initialize_recorder()?;
-	let store = match database {
+	let mut store = match database {
 		DatabaseSource::Process => {
 			let pools = ProcessPools::connect(&config.database_url).await?;
-			Store::from_process_pools(pools, config.deployment.clone()).await?
-		}
-		DatabaseSource::Preview => {
-			let pool = crate::database::runtime::connect_preview(&config.database_url).await?;
-			Store::from_gateway_pool(pool, config.deployment.clone()).await?
+			let store = Store::from_process_pools(pools, config.deployment.clone()).await?;
+			let scope = aidash_application::tenancy::TenancyScope::Deployment(
+				aidash_application::tenancy::DeploymentScopeReason::DeploymentAdministratorList,
+			);
+			let mut tx = store.pool.begin(&scope).await?;
+			crate::apps::identity::repositories::execution_settings::validate_task_pods(
+				&mut *tx,
+				&config.scratch_policy.task_pods,
+			)
+			.await?;
+			tx.commit().await?;
+			crate::apps::execution::repositories::task_pods::storage::pin_existing(
+				&store,
+				&config.scratch_policy.task_pods,
+			)
+			.await?;
+			store
 		}
 		DatabaseSource::Provided(connection) => {
 			let pool = connection
@@ -162,6 +179,17 @@ async fn initialize_as(
 			Store::from_pool(pool, config.deployment.clone()).await?
 		}
 	};
+	if role != ProcessRole::Worker {
+		let databases = &settings.core.databases;
+		store.cells = Arc::new(crate::database::cells::Cells::new(
+			migrations::cell_aliases(databases.keys())?
+				.into_iter()
+				.map(|alias| (alias["cell_".len()..].to_owned(), databases[alias].to_url())),
+		));
+		store
+			.capabilities
+			.require_egress_isolation(settings.provider_credentials.store.is_some())?;
+	}
 	let keys = configure_deployment_keys(
 		settings.deployment.key.as_ref(),
 		&settings.core.base_dir,
@@ -203,6 +231,7 @@ async fn initialize_as(
 			config.preview.as_ref().map(|preview| preview.pod_port),
 		);
 	store.http_services = Arc::downgrade(context.singleton_scope());
+	store.egress_prices = config.egress_prices;
 	configure_provider_credentials(&mut store, &settings.provider_credentials).await?;
 	configure_plan_connections(&mut store, &settings.provider_credentials)?;
 	build::current().extension.install(&mut store)?;
@@ -329,6 +358,7 @@ impl EgressGateway {
 				.with_prices(config.egress_prices),
 			),
 			settings: aidash_integrations::egress::GatewaySettings {
+				attacher: Default::default(),
 				memory_limit_bytes: egress.memory_limit_bytes,
 				group,
 				tenant_groups: egress.tenant_groups.clone(),
@@ -379,6 +409,10 @@ impl RuntimeTasks {
 			&& let Some(egress) = &federation.store.capabilities.0.egress
 			&& egress.in_process
 		{
+			federation
+				.store
+				.capabilities
+				.require_egress_isolation(federation.store.provider_credentials.is_some())?;
 			let gateway = EgressGateway::bind(&federation.store, &federation.config, None).await?;
 			tasks.spawn_service(
 				"egress gateway",
@@ -469,14 +503,24 @@ impl RuntimeTasks {
 			)),
 		);
 		if event_streams.is_some() {
+			if federation.store.cells.multiple() {
+				tasks.spawn_service(
+					"Cell policy refresh",
+					runtime_task(crate::database::cells::follow(federation.store.clone())),
+				);
+			}
 			tasks.spawn_service("event bus", runtime_task(EventBus::run(federation.clone())));
 		}
 		if let Some(provider_credentials) = federation.store.provider_credentials.clone() {
 			let mut stopping = receiver.clone();
+			let connections = event_streams
+				.as_ref()
+				.and(federation.store.oauth_connections.clone());
 			tasks.spawn_service(
 				"provider credential reconciliation",
 				runtime_task(async move {
 					let mut cursor = None;
+					let mut connection_cursor = None;
 					loop {
 						if *stopping.borrow() {
 							return Ok(());
@@ -494,6 +538,22 @@ impl RuntimeTasks {
 							Err(_) => tracing::warn!(
 								"Provider Credential reconciliation inventory unavailable"
 							),
+						}
+						if let Some(connections) = &connections {
+							match connections.prune_page(connection_cursor).await {
+								Ok(page) => {
+									connection_cursor = page.next;
+									if page.failed != 0 {
+										tracing::warn!(
+											failed = page.failed,
+											"OAuth Connection cleanup is pending"
+										);
+									}
+								}
+								Err(_) => {
+									tracing::warn!("OAuth Connection cleanup inventory unavailable")
+								}
+							}
 						}
 						tokio::select! { _=stopping.changed()=>{}, _=tokio::time::sleep(Duration::from_secs(60))=>{} }
 					}
@@ -677,6 +737,47 @@ impl RuntimeTasks {
 				},
 			)),
 		);
+		let reopening = recovery_runtime.clone();
+		tasks.spawn_service(
+			"thread-reopening",
+			runtime_task(watched_loop::run(
+				"thread-reopening",
+				Duration::from_secs(10),
+				move |_| {
+					let runtime = reopening.clone();
+					async move {
+						if let Err(error) =
+							crate::apps::workspaces::services::reopening::sweep(&runtime).await
+						{
+							tracing::warn!(%error, "Thread reopening sweep failed");
+						}
+					}
+				},
+			)),
+		);
+		// Every replica scales Work Queues from the signals of their item Task
+		// trees; the Card lock skips a Card another replica holds (#1403).
+		let queues = recovery_runtime.clone();
+		tasks.spawn_service(
+			"work-queue-evaluation",
+			runtime_task(watched_loop::run(
+				"work-queue-evaluation",
+				crate::authorization::execution::conductor::work_queues::EVALUATION_INTERVAL,
+				move |_| {
+					let runtime = queues.clone();
+					async move {
+						if let Err(error) =
+							crate::authorization::execution::conductor::work_queues::evaluation_pass(
+								&runtime,
+							)
+							.await
+						{
+							tracing::warn!(%error, "Work Queue evaluation pass failed");
+						}
+					}
+				},
+			)),
+		);
 		if recovery_runtime.store.capabilities.0.runner.is_some() {
 			let (store, stopping) = (recovery_runtime.store.clone(), receiver.clone());
 			tasks.spawn_service("Task Pod leases", async move {
@@ -685,6 +786,27 @@ impl RuntimeTasks {
 				)
 				.await
 			});
+			let store = recovery_runtime.store.clone();
+			tasks.spawn_service(
+				"Task Layer storage",
+				runtime_task(watched_loop::run(
+					"task-layer-storage",
+					Duration::from_secs(10),
+					move |_| {
+						let store = store.clone();
+						async move {
+							if let Err(error) =
+								crate::apps::execution::repositories::task_pods::storage::tick(
+									&store,
+								)
+								.await
+							{
+								tracing::warn!(%error,"Task Layer storage reconciliation failed");
+							}
+						}
+					},
+				)),
+			);
 			let store = recovery_runtime.store.clone();
 			tasks.spawn_service(
 				"Task Pod warm pool",
@@ -739,6 +861,14 @@ impl RuntimeTasks {
 								.await
 							{
 								tracing::warn!(%error, "Tenant purge sweep failed");
+							}
+							if let Err(error) =
+								crate::apps::workspaces::services::thread_retention::sweep(
+									&retention,
+								)
+								.await
+							{
+								tracing::warn!(%error,"Thread retention sweep failed");
 							}
 							if let Err(error) = crate::apps::identity::services::node_purge::sweep(
 								&retention,
@@ -848,7 +978,7 @@ impl RuntimeTasks {
 					},
 				)
 				.await
-				.map_err(|error| Error::External(error.to_string()))
+				.map_err(|error| Error::Unavailable(error.to_string()))
 		});
 		Ok(Self {
 			stopping,
@@ -862,7 +992,7 @@ impl RuntimeTasks {
 			.take()
 			.expect("supervisor is owned")
 			.await
-			.map_err(|error| Error::External(format!("runtime supervisor failed: {error}")))?
+			.map_err(|error| Error::Unavailable(format!("runtime supervisor failed: {error}")))?
 	}
 }
 
@@ -882,7 +1012,7 @@ async fn runtime_task(
 		if error.is_database() {
 			error.into()
 		} else {
-			aidash_application::Error::External(error.to_string())
+			aidash_application::Error::Internal(error.to_string())
 		}
 	})
 }
@@ -900,7 +1030,7 @@ mod database_failure_tests {
 		));
 		let result = runtime_task(async { Err(Error::Invalid("bad input".into())) }).await;
 		assert!(
-			matches!(result, Err(aidash_application::Error::External(message)) if message == "bad input")
+			matches!(result, Err(aidash_application::Error::Internal(message)) if message == "bad input")
 		);
 	}
 }
@@ -1112,15 +1242,91 @@ pub fn registry_validation_for(
 				.unwrap_or_default(),
 		)
 }
-/// Expected system declarations come from the built-in Tool specifications
-/// and the Deployment ID. Compare persisted definitions against these bytes
-/// on each read, reusing the generated declarations across transactions.
+pub(crate) fn validate_disabled_preinstalled_tools(
+	node: &str,
+	mut ids: Vec<String>,
+) -> Result<Vec<String>> {
+	let entries =
+		aidash_application::registry::system::pinned_declarations(&registry_validation(), node)?
+			.filter(aidash_application::registry::system::is_preinstalled)
+			.collect::<Vec<_>>();
+	for id in &ids {
+		if !entries.iter().any(|entry| {
+			entry.id == *id && aidash_application::registry::system::is_preinstalled(entry)
+		}) {
+			return Err(Error::Invalid(format!("unknown Preinstalled tool {id}")));
+		}
+	}
+	ids.sort();
+	ids.dedup();
+	Ok(ids)
+}
+
+pub(crate) fn preinstalled_tool_options(
+	node: &str,
+) -> Result<Vec<crate::apps::identity::serializers::execution_settings::PreinstalledTool>> {
+	use crate::apps::identity::serializers::execution_settings::PreinstalledTool;
+	let mut options = std::collections::BTreeMap::new();
+	for entry in
+		aidash_application::registry::system::pinned_declarations(&registry_validation(), node)?
+			.filter(aidash_application::registry::system::is_preinstalled)
+	{
+		if entry.id == "provider.openrouter.experimental__search_models" {
+			continue;
+		}
+		options.insert(
+			entry.id.clone(),
+			PreinstalledTool {
+				id: entry.id.clone(),
+				name: entry
+					.name
+					.get("en")
+					.cloned()
+					.unwrap_or_else(|| entry.id.clone()),
+				description: entry.description.get("en").cloned().unwrap_or_default(),
+			},
+		);
+	}
+	Ok(options.into_values().collect())
+}
+
+/// The build supplies the bytes for a registered system version (ADR 0202).
+/// Callers still check row visibility and Catalog Approval.
+pub(crate) fn system_declaration(
+	node: &str,
+	id: &str,
+	version: &str,
+) -> Result<Option<aidash_domain::registry::Entry>> {
+	if !id.starts_with("aidash.")
+		&& !id.starts_with("provider.openrouter.")
+		&& !id.starts_with("core.")
+	{
+		return Ok(None);
+	}
+	let reference = aidash_domain::registry::EntityRef {
+		id: id.into(),
+		version: version.into(),
+	};
+	Ok(pinned_system_declarations(node, &reference)?
+		.into_iter()
+		.next())
+}
+
 pub(crate) fn pinned_system_declarations(
 	node: &str,
 	reference: &aidash_domain::registry::EntityRef,
 ) -> Result<Vec<aidash_domain::registry::Entry>> {
-	use aidash_domain::registry::Entry;
-	type Declarations = (String, Vec<Entry>);
+	Ok(pinned_system_catalog(node)?
+		.iter()
+		.filter(|entry| entry.id == reference.id && entry.version == reference.version)
+		.cloned()
+		.collect())
+}
+
+/// Keep one Deployment's declarations for a whole Catalog read, even if another
+/// Deployment uses the shared cache between its database queries.
+pub(crate) fn pinned_system_catalog(node: &str) -> Result<Arc<[aidash_domain::registry::Entry]>> {
+	type Declarations = (String, Arc<[aidash_domain::registry::Entry]>);
 	static DECLARATIONS: std::sync::Mutex<Option<Declarations>> = std::sync::Mutex::new(None);
 
 	let mut cache = DECLARATIONS.lock().expect("system declaration cache lock");
@@ -1128,9 +1334,7 @@ pub(crate) fn pinned_system_declarations(
 		.as_ref()
 		.is_none_or(|(cached_node, _)| cached_node != node)
 	{
-		let validation = aidash_application::registry::DefinitionValidation::new(Arc::new(
-			NativeCoreToolCatalog,
-		));
+		let validation = registry_validation();
 		let entries =
 			aidash_application::registry::system::pinned_declarations(&validation, node)?.collect();
 		*cache = Some((node.to_owned(), entries));
@@ -1138,11 +1342,7 @@ pub(crate) fn pinned_system_declarations(
 	let (_, entries) = cache
 		.as_ref()
 		.expect("system declarations for this Deployment");
-	Ok(entries
-		.iter()
-		.filter(|entry| entry.id == reference.id && entry.version == reference.version)
-		.cloned()
-		.collect())
+	Ok(Arc::clone(entries))
 }
 
 struct NativeCoreToolCatalog;
@@ -1468,6 +1668,7 @@ pub(crate) fn generation_assignment_scope<'a>(
 	access: &'a mut crate::authorization::access::Access,
 ) -> crate::apps::execution::generation::repositories::assignment::NativeAssignment<'a> {
 	crate::apps::execution::generation::repositories::assignment::NativeAssignment {
+		reserved_id: None,
 		runtime,
 		access,
 	}
@@ -1746,22 +1947,6 @@ pub(crate) fn execution_grant_scope(
 	access: &mut crate::authorization::access::Access,
 ) -> crate::apps::identity::repositories::execution::GrantScope<'_> {
 	crate::apps::identity::repositories::execution::GrantScope { access }
-}
-
-pub(crate) fn graph_projection_scope<'a, 'scope>(
-	f: &'a Federation,
-	authority: &'a mut crate::apps::identity::services::peer::graph::GraphAuthority<'scope>,
-	source_node: &'a str,
-	node: &'a str,
-	revision: &'a str,
-) -> crate::apps::identity::repositories::graph::Projection<'a, 'scope> {
-	crate::apps::identity::repositories::graph::Projection {
-		f,
-		authority,
-		source_node,
-		node,
-		revision,
-	}
 }
 
 pub(crate) fn execution_admission_scope<'a>(
@@ -2154,6 +2339,7 @@ pub(crate) fn remote_command_scope<'a>(
 		access,
 		runtime,
 		bindings: None,
+		confirmed_input: None,
 	}
 }
 
@@ -2165,19 +2351,8 @@ pub(crate) fn operation_runner(store: &Store) -> Result<aidash_integrations::run
 		directory: Some(Arc::new(store.clone())),
 		placement: None,
 		endpoint: runner.endpoint.clone(),
-		credential_env: runner.token_env.clone(),
-		credentials: Arc::new(RunnerCredentials),
+		tls: store.capabilities.runner_tls(),
 	})
-}
-struct RunnerCredentials;
-impl aidash_application::ports::Credentials for RunnerCredentials {
-	fn resolve(&self, reference: &str) -> aidash_application::Result<String> {
-		std::env::var(reference).map_err(|_| {
-			aidash_application::Error::Conflict(
-				"RUNTIME_UNAVAILABLE: runner credential unavailable".into(),
-			)
-		})
-	}
 }
 pub(crate) fn runner_health_profile(
 	store: &Store,
@@ -2826,14 +3001,6 @@ pub(crate) fn dashboard_login(
 	crate::apps::identity::repositories::dashboard::Login(pool, node.into(), policy)
 }
 
-pub(crate) fn graph_visibility<'a, 'scope>(
-	authority: &'a mut crate::apps::identity::repositories::graph::persistence::GraphAuthority<
-		'scope,
-	>,
-) -> crate::apps::identity::repositories::graph::Visibility<'a, 'scope> {
-	crate::apps::identity::repositories::graph::Visibility(authority)
-}
-
 /// Assemble the desktop broker's native persistence behind its application port.
 pub(crate) fn desktop_protocol(
 	runtime: &Federation,
@@ -2943,6 +3110,7 @@ pub async fn configure_provider_credentials(
 				)
 				.await?,
 			);
+			store.duty_webhook_secrets = Some(adapter.clone());
 			(adapter.clone(), Some(adapter as Reader))
 		}
 	};
@@ -3031,7 +3199,7 @@ pub fn configure_tenant_secrets(
 			};
 			(Some(reader), None)
 		}
-		Some(StoreConfig::Enterprise(_)) => {
+		Some(StoreConfig::Enterprise(fields)) => {
 			if !settings.offers_tenant_secrets() {
 				return Ok(());
 			}
@@ -3043,23 +3211,40 @@ pub fn configure_tenant_secrets(
 			else {
 				return Ok(());
 			};
+			if role != ProcessRole::Worker {
+				store.managed_webhook_secrets = build::current()
+					.extension
+					.managed_webhook_secrets(fields, settings.tenant_secret_broker.as_ref())?;
+			}
 			(None, Some(calls))
 		}
 		None => return Ok(()),
 	};
+	let adapter = credentials.store.clone();
+	let key = credentials.fingerprint_key.clone();
+	install_tenant_secrets(store, adapter, reader, calls, Some(key));
+	Ok(())
+}
+
+fn install_tenant_secrets(
+	store: &mut Store,
+	adapter: Arc<dyn aidash_application::provider_credentials::Store>,
+	reader: Option<Arc<dyn aidash_application::provider_access::KeyMaterialReader>>,
+	calls: Option<Arc<dyn aidash_application::tenant_secrets::SecretCalls>>,
+	fingerprint_key: Option<secrecy::SecretString>,
+) {
 	store.tenant_secrets = Some(Arc::new(aidash_application::tenant_secrets::Service {
 		repository: Arc::new(
 			crate::apps::identity::repositories::tenant_secrets::NativeRepository {
 				pool: store.control_pool.clone(),
 			},
 		),
-		store: credentials.store.clone(),
+		store: adapter,
 		reader,
 		calls,
-		fingerprint_key: credentials.fingerprint_key.clone(),
+		fingerprint_key,
 		max_per_tenant: TENANT_SECRETS_PER_TENANT,
 	}));
-	Ok(())
 }
 
 /// Worker inference is bound to local admission evidence, never a mutable binding.
@@ -3162,6 +3347,19 @@ pub fn configure_oauth_connections(
 		return Ok(());
 	}
 
+	let adapter = credentials.store.clone();
+	install_oauth_connections(store, adapter, reader, calls, discovery, tokens);
+	Ok(())
+}
+
+fn install_oauth_connections(
+	store: &mut Store,
+	adapter: Arc<dyn aidash_application::provider_credentials::Store>,
+	reader: Option<Arc<dyn aidash_application::provider_access::KeyMaterialReader>>,
+	calls: Option<Arc<dyn aidash_application::connection_calls::ConnectionCalls>>,
+	discovery: Arc<dyn aidash_application::ports::oauth::OAuthDiscovery>,
+	tokens: Arc<dyn aidash_application::ports::oauth::OAuthTokens>,
+) {
 	store.oauth_connections = Some(Arc::new(aidash_application::oauth_connections::Service {
 		repository: Arc::new(
 			crate::apps::identity::repositories::oauth_connections::NativeRepository {
@@ -3169,7 +3367,7 @@ pub fn configure_oauth_connections(
 				execution: store.pool.clone(),
 			},
 		),
-		store: credentials.store.clone(),
+		store: adapter,
 		reader,
 		calls,
 		discovery,
@@ -3180,5 +3378,4 @@ pub fn configure_oauth_connections(
 			},
 		),
 	}));
-	Ok(())
 }

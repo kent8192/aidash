@@ -16,6 +16,8 @@ mod knowledge_e2e;
 mod native_memory;
 #[path = "scoped_remote_execution/previews.rs"]
 mod previews;
+#[path = "scoped_remote_execution/queue_deliveries.rs"]
+mod queue_deliveries;
 #[path = "scoped_remote_execution/receiver_material.rs"]
 mod receiver_material;
 #[path = "../../execution/tests/support/sender_schedule.rs"]
@@ -483,7 +485,7 @@ mod scoped_pair_composition {
 		assert_eq!(
 			request(
 				&aa,
-				&a.config.api_token,
+				&common::administrator_token(&a.store.pool).await,
 				"POST",
 				"/api/authorization/acme",
 				json!({"expected_revision":1,"bundle":source_policy})
@@ -598,12 +600,19 @@ mod scoped_pair_composition {
 		let admission = if approval {
 			Uuid::nil()
 		} else {
+			// Required-Home and retrieval Runs can outlast five minutes under
+			// coverage. Keep the grant live through the final read after Task closure.
+			let ttl_seconds = if semantic.is_some() || large_native_journal || retrieval {
+				3600
+			} else {
+				300
+			};
 			let (status, prepared) = request(
 				&aa,
 				&token,
 				"POST",
 				&format!("/api/tasks/{task}/remote-grants"),
-				json!({"id":grant,"node_id":node_of(&b),"agent":agent,"ttl_seconds":if large_native_journal || retrieval {3600} else {300},"semantic":mode}),
+				json!({"id":grant,"node_id":node_of(&b),"agent":agent,"ttl_seconds":ttl_seconds,"semantic":mode}),
 			)
 			.await;
 			assert_eq!(status, 200, "{prepared}");
@@ -687,7 +696,7 @@ async fn remote_runs_can_start_concurrently_on_the_receiving_node(
 		&p.token,
 		"POST",
 		&format!("/api/threads/{}/tasks", first.thread_id),
-		json!({"title":"Follow-up research","description":"Use the same Node Scratch Space"}),
+		json!({"title":"Follow-up research","description":"Use the same Node Scratch Space","parent_id":p.task}),
 	)
 	.await;
 	assert_eq!(status, 200, "{task}");
@@ -817,6 +826,7 @@ async fn direct_thread_attachment_fetch_checks_mapping_and_grant(#[future(awt)] 
 	text_run
 		.context
 		.push(aidash_domain::context::ContextEvent::Tool {
+			media: None,
 			call: aidash_domain::provider::ToolCall {
 				id: "observe".into(),
 				name: "workspace_observe".into(),
@@ -1064,7 +1074,7 @@ async fn remote_selected_thread_attachment_reaches_next_inference(
 			AttachmentAccess::MessageHidden => {
 				let (status, mut policy) = request(
 					&p.aa,
-					&p.a.config.api_token,
+					&common::administrator_token(&p.a.store.pool).await,
 					"GET",
 					"/api/authorization/acme",
 					Value::Null,
@@ -1081,7 +1091,7 @@ async fn remote_selected_thread_attachment_reaches_next_inference(
 					}));
 				let (status, body) = request(
 					&p.aa,
-					&p.a.config.api_token,
+					&common::administrator_token(&p.a.store.pool).await,
 					"POST",
 					"/api/authorization/acme",
 					json!({"expected_revision":policy["revision"],"bundle":policy["bundle"]}),
@@ -1172,12 +1182,20 @@ async fn remote_selected_thread_attachment_reaches_next_inference(
 		}
 		AttachmentAccess::MappingRevoked => {
 			assert!(requests.len() >= 3, "{requests:?}");
+			let messages = requests[2]["messages"].as_array().unwrap();
+			let read = messages
+				.iter()
+				.position(|message| message["tool_call_id"] == "media-2")
+				.expect("the selected attachment's read result");
+			let hint = &messages[read + 1];
+			assert_eq!(hint["role"], "user");
+			assert_eq!(hint["content"].as_array().unwrap().len(), 1);
+			assert_eq!(hint["content"][0]["type"], "text");
 			assert!(
-				requests[2]
-					.to_string()
-					.contains("Thread Attachment unavailable"),
-				"{}",
-				requests[2]
+				hint["content"][0]["text"].as_str().unwrap().contains(
+					"[sample.png: image no longer available; its source was removed or your access to it ended]"
+				),
+				"{hint}"
 			);
 		}
 		AttachmentAccess::DigestChanged => {
@@ -1278,7 +1296,7 @@ async fn media_receiver_agent(
 	for (runtime, app) in [(b, ba), (a, aa)] {
 		let (_, mut policy) = request(
 			app,
-			&runtime.config.api_token,
+			&common::administrator_token(&runtime.store.pool).await,
 			"GET",
 			"/api/authorization/acme",
 			Value::Null,
@@ -1288,7 +1306,7 @@ async fn media_receiver_agent(
 			json!({"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("acme")});
 		let (status, body) = request(
 			app,
-			&runtime.config.api_token,
+			&common::administrator_token(&runtime.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":policy["revision"],"bundle":policy["bundle"]}),
@@ -1355,7 +1373,7 @@ async fn retrieval_receiver_agent(
 	for (runtime, app) in [(b, ba), (a, aa)] {
 		let (_, mut policy) = request(
 			app,
-			&runtime.config.api_token,
+			&common::administrator_token(&runtime.store.pool).await,
 			"GET",
 			"/api/authorization/acme",
 			Value::Null,
@@ -1365,7 +1383,7 @@ async fn retrieval_receiver_agent(
 			json!({"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("acme")});
 		let (status, body) = request(
 			app,
-			&runtime.config.api_token,
+			&common::administrator_token(&runtime.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":policy["revision"],"bundle":policy["bundle"]}),
@@ -1500,7 +1518,7 @@ async fn native_remote_fixture(
 		if runtime.config.deployment == b.config.deployment {
 			let (_, mut policy) = request(
 				app,
-				&runtime.config.api_token,
+				&common::administrator_token(&runtime.store.pool).await,
 				"GET",
 				"/api/authorization/acme",
 				Value::Null,
@@ -1512,7 +1530,7 @@ async fn native_remote_fixture(
 				json!({"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("acme")});
 			let (status, body) = request(
 				app,
-				&runtime.config.api_token,
+				&common::administrator_token(&runtime.store.pool).await,
 				"POST",
 				"/api/authorization/acme",
 				json!({"expected_revision":revision,"bundle":policy["bundle"]}),
@@ -2787,8 +2805,8 @@ async fn semantic_dependencies_hide_both_node_outputs_and_journals_after_source_
 		&p.aa,
 		&p.token,
 		"POST",
-		&format!("/api/threads/{thread}/messages"),
-		json!({"content":"independent-stream-tail"}),
+		&format!("/api/threads/{thread}/channel-messages"),
+		json!({"content":"independent-stream-tail","idempotency_key":uuid::Uuid::new_v4()}),
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
@@ -2833,7 +2851,7 @@ async fn semantic_journal_reads_require_the_current_viewer_at_home(
 		let revision = live_revision(node).await;
 		let (status, body) = request(
 			app,
-			&node.config.api_token,
+			&common::administrator_token(&node.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":revision,"bundle":bundle}),
@@ -2857,7 +2875,7 @@ async fn semantic_journal_reads_require_the_current_viewer_at_home(
 	source_policy["policies"].as_array_mut().unwrap().push(json!({"id":"reader-source-denial","effect":"deny","subjects":{"ids":["bob"]},"actions":["semantic.read"],"resources":{"kinds":["*"]}}));
 	let (status, body) = request(
 		&p.aa,
-		&p.a.config.api_token,
+		&common::administrator_token(&p.a.store.pool).await,
 		"POST",
 		"/api/authorization/acme",
 		json!({"expected_revision":live_revision(&p.a).await,"bundle":source_policy}),
@@ -4552,7 +4570,7 @@ async fn a_changed_execution_boundary_stops_before_inference(
 			assert_eq!(
 				request(
 					app,
-					&f.config.api_token,
+					&common::administrator_token(&f.store.pool).await,
 					"POST",
 					"/api/authorization/acme",
 					json!({"expected_revision":revision,"bundle":bundle})
@@ -4923,7 +4941,7 @@ async fn home_tool_asks_find_a_waiting_run_beyond_the_first_25_live_grants(
 			&p.token,
 			"POST",
 			&format!("/api/threads/{}/tasks", task.thread_id),
-			json!({"title": format!("Other remote task {index}"), "description": "Unrelated work"}),
+			json!({"title": format!("Other remote task {index}"), "description": "Unrelated work","parent_id":task.id}),
 		)
 		.await;
 		assert_eq!(status, 200, "{created}");
@@ -5144,7 +5162,10 @@ async fn home_control_keeps_the_receivers_safety_stop(#[future(awt)] scoped_pair
 	p.step().await;
 	let call = p.pause_receiver_on_home_ask().await;
 	let revision = p.run().await.control_revision;
-	let token = format!("Bearer {}", p.b.config.api_token);
+	let token = format!(
+		"Bearer {}",
+		common::administrator_token(&p.b.store.pool).await
+	);
 	let operation = Uuid::new_v4().to_string();
 	let stop = common::http_response(
 		&p.ba,
@@ -5960,7 +5981,16 @@ async fn revocation_during_remote_inference_discards_response_and_cancel_closes_
 			.collect::<Vec<_>>()
 			.is_empty()
 	);
-	assert!(snapshot.messages.is_empty());
+	// A conducted Thread records its own request as a message; the discarded
+	// response must not add one published by a Run.
+	assert!(
+		snapshot
+			.messages
+			.iter()
+			.all(|message| message.run_id.is_none()),
+		"{:?}",
+		snapshot.messages
+	);
 	let control = format!("/api/tasks/{}/remote-grants/{}/control", p.task, p.grant);
 	assert_eq!(
 		request(
@@ -6385,7 +6415,7 @@ async fn prepare_generated_pair(
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
-	let (status,parent)=request(aa,token,"POST",&format!("/api/threads/{thread}/tasks"),json!({"title":"Generated origin","description":"Delegate scoped memory research","requirements":{"capability":"unique-parent-specialist"}})).await;
+	let (status,parent)=request(aa,token,"POST",&format!("/api/threads/{thread}/tasks"),json!({"title":"Generated origin","description":"Delegate scoped memory research","parent_id":task,"requirements":{"capability":"unique-parent-specialist"}})).await;
 	assert_eq!(status, 200, "{parent}");
 	let parent_id: Uuid = serde_json::from_value(parent["id"].clone()).unwrap();
 	let (status, parent) = request(
@@ -6418,6 +6448,14 @@ async fn prepare_generated_pair(
 	}
 	.unwrap();
 	let parent_run = a.store.run(&TEST_FIXTURE, parent_run).await.unwrap();
+	// A conducted Thread refuses a second Root Task, so the origin sits under the
+	// Task it seeds. Only its Run and authority chain matter here; settle it so
+	// the Task under test does not wait on it as an unfinished child.
+	sqlx::query("UPDATE tasks SET status = 'COMPLETED' WHERE id = $1")
+		.bind(parent_id)
+		.execute(a.store.pool.fixture_driver())
+		.await
+		.unwrap();
 	// Seed the trusted origin to isolate the two-owner allowance assertions.
 	// The cluster driver creates this child through the actual task_create tool.
 	let chain = vec![
@@ -7191,7 +7229,14 @@ async fn event_polling_refuses_a_deployment_administrator_and_shows_a_subject_no
 	let path = format!("/api/events?after={cursor}");
 	// A Deployment Administrator holds no Tenant authority: polling is refused
 	// and carries no event, however many hidden pages precede a visible one.
-	let (status, refused) = request(&p.aa, &p.a.config.api_token, "GET", &path, Value::Null).await;
+	let (status, refused) = request(
+		&p.aa,
+		&common::administrator_token(&p.a.store.pool).await,
+		"GET",
+		&path,
+		Value::Null,
+	)
+	.await;
 	assert_eq!(status, 403, "{refused}");
 	assert!(!refused.to_string().contains("secret"), "{refused}");
 	// A Tenant Subject polls the same cursor and sees no hidden event.
@@ -7208,7 +7253,7 @@ async fn event_polling_refuses_a_deployment_administrator_and_shows_a_subject_no
 	// The State keeps the Deployment's identity for an administrator and no Tenant event.
 	let (status, state) = request(
 		&p.aa,
-		&p.a.config.api_token,
+		&common::administrator_token(&p.a.store.pool).await,
 		"GET",
 		"/api/state",
 		Value::Null,
@@ -7233,7 +7278,8 @@ async fn deployment_administrator_content_views_cannot_bypass_both_node_subject_
 			break;
 		}
 	}
-	assert_eq!(p.run().await.phase().as_str(), "COMPLETED");
+	let run = p.run().await;
+	assert_eq!(run.phase().as_str(), "COMPLETED", "{:?}", run.state);
 	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
 	let (status, viewer) = request(
 		&p.ba,
@@ -7258,7 +7304,14 @@ async fn deployment_administrator_content_views_cannot_bypass_both_node_subject_
 		] {
 			// `/api/state` answers an administrator with no Tenant content; the
 			// Tenant's own content routes refuse it.
-			let (status, body) = request(app, &f.config.api_token, "GET", &path, Value::Null).await;
+			let (status, body) = request(
+				app,
+				&common::administrator_token(&f.store.pool).await,
+				"GET",
+				&path,
+				Value::Null,
+			)
+			.await;
 			let expected = if path == "/api/state" { 200 } else { 403 };
 			assert_eq!(status, expected, "{path}: {body}");
 			for hidden in [
@@ -7282,7 +7335,7 @@ async fn deployment_administrator_content_views_cannot_bypass_both_node_subject_
 		let response = app
 			.streaming_http
 			.get(app.url("/api/events/stream"))
-			.bearer_auth(&f.config.api_token)
+			.bearer_auth(&common::administrator_token(&f.store.pool).await)
 			.send()
 			.await
 			.unwrap();
@@ -7293,16 +7346,22 @@ async fn deployment_administrator_content_views_cannot_bypass_both_node_subject_
 		format!("/api/threads/{}/message-history", task.thread_id),
 	] {
 		assert_eq!(
-			request(&p.aa, &p.a.config.api_token, "GET", &path, Value::Null)
-				.await
-				.0,
+			request(
+				&p.aa,
+				&common::administrator_token(&p.a.store.pool).await,
+				"GET",
+				&path,
+				Value::Null
+			)
+			.await
+			.0,
 			403
 		);
 	}
 	assert_eq!(
 		request(
 			&p.ba,
-			&p.b.config.api_token,
+			&common::administrator_token(&p.b.store.pool).await,
 			"GET",
 			&format!("/api/executions/{}", p.admission),
 			Value::Null
@@ -7313,7 +7372,7 @@ async fn deployment_administrator_content_views_cannot_bypass_both_node_subject_
 	);
 	let (status, control) = request(
 		&p.ba,
-		&p.b.config.api_token,
+		&common::administrator_token(&p.b.store.pool).await,
 		"GET",
 		&format!("/api/executions/{}/management?tenant=acme", p.admission),
 		Value::Null,
@@ -7342,7 +7401,7 @@ async fn deployment_administrator_content_views_cannot_bypass_both_node_subject_
 		"POST",
 		&format!("/api/executions/{}/management", p.admission),
 		&[
-			("authorization", &format!("Bearer {}", p.b.config.api_token)),
+			("authorization", &format!("Bearer {}", common::administrator_token(&p.b.store.pool).await)),
 			("content-type", "application/json"),
 			("idempotency-key", &operation),
 		],
@@ -7362,7 +7421,7 @@ async fn deployment_administrator_content_views_cannot_bypass_both_node_subject_
 	);
 	let (status, control) = request(
 		&p.ba,
-		&p.b.config.api_token,
+		&common::administrator_token(&p.b.store.pool).await,
 		"GET",
 		&format!("/api/executions/{}/management?tenant=acme", p.admission),
 		Value::Null,
@@ -7384,14 +7443,14 @@ async fn deployment_administrator_content_views_cannot_bypass_both_node_subject_
 		.filter(|message| message.completion.is_some())
 		.find(|message| message.completion.is_some())
 		.unwrap();
-	let (status,_)=request(&p.aa,&p.a.config.api_token,"POST",&format!("/api/threads/{}/semantic/entries",task.thread_id),json!({"key":"deployment-administrator-bypass","expected_revision":0,"source":{"kind":"message","id":artifact.id},"metadata":{}})).await;
+	let (status,_)=request(&p.aa,&common::administrator_token(&p.a.store.pool).await,"POST",&format!("/api/threads/{}/semantic/entries",task.thread_id),json!({"key":"deployment-administrator-bypass","expected_revision":0,"source":{"kind":"message","id":artifact.id},"metadata":{}})).await;
 	assert_eq!(status, 403);
 	let (status, independent) = request(
 		&p.aa,
-		&p.a.config.api_token,
+		&common::administrator_token(&p.a.store.pool).await,
 		"POST",
 		"/api/threads",
-		json!({"title":"Independent Deployment Administrator work"}),
+		json!({"title":"Independent Deployment Administrator work","request":"Must be refused","target_kind":"node","target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"}}),
 	)
 	.await;
 	assert_eq!(status, 403, "{independent}");
@@ -7406,7 +7465,7 @@ async fn deployment_administrator_content_views_cannot_bypass_both_node_subject_
 	let update = json!({"expected_revision":index["revision"],"spec":options});
 	let (status, refused) = request(
 		&p.aa,
-		&p.a.config.api_token,
+		&common::administrator_token(&p.a.store.pool).await,
 		"POST",
 		&index_path,
 		update.clone(),
@@ -7440,7 +7499,8 @@ async fn generated_foreign_terminal_runs_retain_reads_with_current_dependency_au
 			break;
 		}
 	}
-	assert_eq!(p.run().await.phase().as_str(), "COMPLETED");
+	let run = p.run().await;
+	assert_eq!(run.phase().as_str(), "COMPLETED", "{:?}", run.state);
 	// Retain produced output, then seed the durable worker terminal cut. The
 	// generation lifecycle and every subsequent read use the production paths.
 	if phase != "COMPLETED" {
@@ -7577,8 +7637,15 @@ async fn generated_foreign_terminal_runs_retain_reads_with_current_dependency_au
 	let home_path = format!("/api/threads/{}", run.thread_id);
 	let (status, output) = request(&p.aa, &p.token, "GET", &home_path, Value::Null).await;
 	assert_eq!(status, 200, "{output}");
+	assert_eq!(output["unconfirmed"], json!([]), "{output}");
 	assert!(
-		output.to_string().contains("Scoped remote result"),
+		output["messages"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|message| {
+				message["content"] == "Scoped remote result" && message["completion"].is_object()
+			}),
 		"{output}"
 	);
 	let (status, revoked) = request(
@@ -7619,7 +7686,7 @@ async fn generated_foreign_terminal_runs_retain_reads_with_current_dependency_au
 	}));
 	let (status, policy) = request(
 		&p.ba,
-		&p.b.config.api_token,
+		&common::administrator_token(&p.b.store.pool).await,
 		"POST",
 		"/api/authorization/acme",
 		json!({"expected_revision":snapshot.revision,"bundle":denied}),
@@ -7635,7 +7702,7 @@ async fn generated_foreign_terminal_runs_retain_reads_with_current_dependency_au
 	);
 	let (status, restored) = request(
 		&p.ba,
-		&p.b.config.api_token,
+		&common::administrator_token(&p.b.store.pool).await,
 		"POST",
 		"/api/authorization/acme",
 		json!({"expected_revision":snapshot.revision+1,"bundle":snapshot.bundle}),
@@ -7751,7 +7818,7 @@ async fn a_cross_node_producer_cycle_terminates_and_still_requires_receiver_auth
 	assert_eq!(
 		request(
 			&p.ba,
-			&p.b.config.api_token,
+			&common::administrator_token(&p.b.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":live_revision(&p.b).await,"bundle":denied})
@@ -8292,6 +8359,7 @@ fn scoped_worker_command(
 				&p.b,
 				database.as_str(),
 				directory.path(),
+				"runworker",
 				1,
 			))
 			.env("AIDASH_ACTIVATION_NAMESPACE", &p.bschema)
@@ -9120,7 +9188,7 @@ fn scoped_application(
 	runtime: common::RuntimeFuture,
 	#[from(common::native_application)]
 	// A Thread read can perform several live peer checks under coverage.
-	#[with(aidash_server::http::Settings { timeout: std::time::Duration::from_secs(120), ..Default::default() },aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),runtime.clone())]
+	#[with(aidash_server::http::Settings { timeout: std::time::Duration::from_secs(120), ..aidash_server::http::Settings::from_env().unwrap_or_default() },aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),runtime.clone())]
 	application: common::ApplicationFuture,
 ) -> ScopedApplicationFuture {
 	async move {
@@ -11000,7 +11068,7 @@ async fn node_deletion_retries_delegated_stop_until_receiver_and_home_settle(
 
 		let (status, body) = request(
 			&p.ba,
-			&p.b.config.api_token,
+			&common::administrator_token(&p.b.store.pool).await,
 			"POST",
 			"/api/tenants/acme/deletion",
 			json!({"confirmation":"acme"}),
@@ -11256,7 +11324,7 @@ async fn local_terminal_cancel_preserves_request_and_trust(
 	assert_eq!(registered.counterpart, Counterpart::SameDeployment);
 	let (status, mut policy) = request(
 		&app,
-		&f.config.api_token,
+		&common::administrator_token(&f.store.pool).await,
 		"GET",
 		"/api/authorization/beta",
 		Value::Null,
@@ -11268,7 +11336,7 @@ async fn local_terminal_cancel_preserves_request_and_trust(
 		json!({"kind":"agent","node":source.node});
 	let (status, body) = request(
 		&app,
-		&f.config.api_token,
+		&common::administrator_token(&f.store.pool).await,
 		"POST",
 		"/api/authorization/beta",
 		json!({"expected_revision":policy["revision"],"bundle":policy["bundle"]}),
@@ -11284,19 +11352,11 @@ async fn local_terminal_cancel_preserves_request_and_trust(
 		&beta_token,
 		"POST",
 		"/api/threads",
-		json!({"title":"Local Home"}),
+		json!({"title":"Local Home","request":"Never activate","target_kind":"node","target":{"id":source.node,"version":"1"}}),
 	)
 	.await;
 	assert_eq!(status, 200, "{thread}");
-	let (status, task) = request(
-		&app,
-		&beta_token,
-		"POST",
-		&format!("/api/threads/{}/tasks", thread["id"].as_str().unwrap()),
-		json!({"title":"Local delegated task","description":"Never activate"}),
-	)
-	.await;
-	assert_eq!(status, 200, "{task}");
+	let task = &thread["task"];
 	let grant = Uuid::new_v4();
 	let (status, prepared) = request(&app, &beta_token, "POST", &format!("/api/tasks/{}/remote-grants",task["id"].as_str().unwrap()), json!({"id":grant,"node_id":receiver,"agent":{"id":"research","version":"1.0.0"},"ttl_seconds":300,"semantic":{"mode":"disabled"}})).await;
 	assert_eq!(status, 200, "{prepared}");
@@ -11812,16 +11872,16 @@ async fn flow_root_of_the_delegated_task(p: &Pair) -> Uuid {
 			.await
 			.unwrap()
 			.thread_id;
-	let (status, root) = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&format!("/api/threads/{thread}/tasks"),
-		json!({"title": "Flow root", "description": "Hands work on"}),
+	let root = common::seed_thread_root(
+		&p.a.store,
+		"acme",
+		thread,
+		"alice",
+		"Flow root",
+		"Hands work on",
 	)
-	.await;
-	assert_eq!(status, 200, "{root}");
-	let root: Uuid = serde_json::from_value(root["id"].clone()).unwrap();
+	.await
+	.id;
 	sqlx::query("UPDATE tasks SET parent_id = $1 WHERE id = $2")
 		.bind(root)
 		.bind(p.task)
@@ -11988,6 +12048,53 @@ async fn the_root_person_can_stop_a_remote_only_flow_without_node_administration
 	p.close().await;
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn cross_node_run_pins_another_node_role_prompt_when_enabled(
+	#[with(false, false, false, false, (false, false, 32), false, false, false, true, true)]
+	#[future(awt)]
+	scoped_pair: Pair,
+) {
+	use aidash_domain::role_prompts::{Pinned, Position, Requester};
+
+	let p = scoped_pair;
+	p.b.store.set_role_prompts(true);
+	let first = p.run().await;
+	let (status, task) = request(
+		&p.aa,
+		&p.token,
+		"POST",
+		&format!("/api/threads/{}/tasks", first.thread_id),
+		json!({"title":"Cross-node role","description":"Verify AnotherNode role prompt","parent_id":p.task}),
+	)
+	.await;
+	assert_eq!(status, 200, "{task}");
+	let task: Uuid = serde_json::from_value(task["id"].clone()).unwrap();
+	let grant = Uuid::new_v4();
+	let (status, prepared) = request(
+		&p.aa, &p.token, "POST", &format!("/api/tasks/{task}/remote-grants"),
+		json!({"id":grant,"node_id":node_of(&p.b),"agent":{"id":"research","version":"1.0.0"},"ttl_seconds":300,"semantic":{"mode":"disabled"}}),
+	)
+	.await;
+	assert_eq!(status, 200, "{prepared}");
+	let (status, activation) = request(
+		&p.aa,
+		&p.token,
+		"POST",
+		&format!("/api/tasks/{task}/remote-grants/{grant}/activate"),
+		json!({}),
+	)
+	.await;
+	assert_eq!(status, 200, "{activation}");
+	let second: Uuid = serde_json::from_value(activation["admission_id"].clone()).unwrap();
+	let started = p.b.store.run(&TEST_FIXTURE, second).await.unwrap();
+	assert_eq!(
+		started.context.role_prompt,
+		Some(Pinned::new(Requester::AnotherNode, Position::Direct))
+	);
+	p.close().await;
+}
+
 #[path = "support/summary_allowance.rs"]
 mod summary_allowance;
 
@@ -12045,7 +12152,8 @@ async fn federated_manual_recompaction_preserves_exhaustion_and_enforces_request
 	common::replace_policy(&p.a.store, "acme", policy).await;
 	let agent_token = common::subject_credential(&p.a.store, "acme", "agent-caller").await;
 	let bob_token = common::subject_credential(&p.a.store, "acme", "bob").await;
-	for caller_token in [&agent_token, &bob_token, &p.a.config.api_token] {
+	let deployment_token = common::administrator_token(&p.a.store.pool).await;
+	for caller_token in [&agent_token, &bob_token, &deployment_token] {
 		let (status, body) = request(
 			&p.aa,
 			caller_token,
@@ -12081,7 +12189,10 @@ async fn federated_manual_recompaction_preserves_exhaustion_and_enforces_request
 
 	// Receiver Safety Stop blocks Home manual recompaction (same as Resume).
 	let revision = p.run().await.control_revision;
-	let admin_token = format!("Bearer {}", p.b.config.api_token);
+	let admin_token = format!(
+		"Bearer {}",
+		common::administrator_token(&p.b.store.pool).await
+	);
 	let op = Uuid::new_v4().to_string();
 	let stop = common::http_response(
 		&p.ba,

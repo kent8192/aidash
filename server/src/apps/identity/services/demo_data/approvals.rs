@@ -179,6 +179,9 @@ impl CatalogApprovalScope for DemoCatalog<'_> {
 	fn actor(&self) -> &str {
 		ACTOR
 	}
+	fn direct_person(&self) -> bool {
+		false
+	}
 	async fn definition(&mut self, reference: &EntityRef) -> aidash_application::Result<Entry> {
 		definition(self.tx, reference).await
 	}

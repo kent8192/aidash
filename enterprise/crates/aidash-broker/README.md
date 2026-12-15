@@ -177,7 +177,8 @@ It receives `AIDASH_TENANT_SECRET_PREFIX` (the `aidash-<environment>-tsec-`
 namespace), `AIDASH_SECRET_CALL_AUDIENCE` (`<environment>-tsec`),
 `AIDASH_SECRET_CALL_ISSUERS` (a JSON map from `kid` to the one issuer that key
 may speak for), `AIDASH_CAPABILITY_PUBLIC_KEYS`, `AIDASH_BYOK_PROJECT_NUMBER`
-and the shared rate and timeout variables. A `kid` absent from the issuer map is
+and the shared rate and timeout variables. `AIDASH_WEBHOOK_VERIFY_ISSUERS`
+contains only the server signing keys. A `kid` absent from the issuer map is
 unknown, and a token whose `iss` disagrees with its `kid`'s issuer is refused.
 
 Workers and the server call `{METHOD} /v1/forward{rest}` with the Tenant Secret
@@ -203,6 +204,13 @@ the body is re-streamed. `cache-control: no-store` is the default when upstream
 sends none. The signed `max_response_bytes`, when present, cuts the response
 stream. `mcp-session-id`, `last-event-id`, `content-type` and `accept` pass
 through. The per-secret token bucket is keyed by Tenant and Tenant Secret.
+
+For Duty webhooks the server calls `POST /v1/webhooks/verify` with the dedicated
+Capability Token in `x-aidash-webhook-verify`, `x-aidash-signature` and the
+original body of at most 256 KiB. The token has its own type and audience and
+names the Tenant, trigger and numeric Secret Manager version. The broker reads
+that version without using the forwarding cache, returns `{"valid":true}` or
+`{"valid":false}`, and records `webhook_verify` with Tenant, trigger and result.
 
 Broker-owned errors are `{"error":"<code>"}` with `x-aidash-broker-error` and,
 once a token is verified, `x-aidash-correlation: <jti>`:

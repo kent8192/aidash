@@ -70,6 +70,9 @@ pub struct ReviewItem {
 	pub provider_warning: Option<String>,
 	/// `digest(entry)`; absent only when the dependency is missing.
 	pub digest: Option<String>,
+	/// Full config of this exact readable Playbook, covered by the entry digest.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub playbook: Option<serde_json::Value>,
 	pub status: ReviewStatus,
 	pub approved: bool,
 	/// Whether this principal can decide it with the visible review information.
@@ -230,7 +233,7 @@ pub async fn review(
 				.map(|d| (d.id.clone(), d.version.clone()))
 				.collect::<Vec<_>>(),
 		);
-		let needs_approval = !system::is_builtin(&entry);
+		let needs_approval = !system::approval_exempt(&entry);
 		let readable = scope.can_read(&entry).await?;
 		if !readable && needs_approval && key != (root.id.clone(), root.version.clone()) {
 			hidden += 1;
@@ -259,7 +262,7 @@ pub async fn review(
 	// hidden ones, so a client cannot hide a change behind a shorter set.
 	let mut digest_parts = vec![];
 	for (key, entry) in &entries {
-		if !system::is_builtin(entry) {
+		if !system::approval_exempt(entry) {
 			digest_parts.push(format!(
 				"{}@{}:{}",
 				key.0,
@@ -313,7 +316,7 @@ pub async fn review(
 		.collect();
 	let mut items = vec![];
 	for (key, entry) in &entries {
-		if system::is_builtin(entry) {
+		if system::approval_exempt(entry) {
 			continue;
 		}
 		if !readability.get(key).copied().unwrap_or(false)
@@ -371,6 +374,7 @@ pub async fn review(
 			consent_changes: Vec::new(),
 			provider_warning: None,
 			digest: None,
+			playbook: None,
 			status: if hidden_consumer {
 				ReviewStatus::NeedsOtherApprover
 			} else {
@@ -394,7 +398,7 @@ pub async fn review(
 	// only be approved where all of its prerequisites are (or can become) ready.
 	let mut limits: BTreeMap<_, _> = entries
 		.iter()
-		.filter(|(_, e)| system::is_builtin(e))
+		.filter(|(_, e)| system::approval_exempt(e))
 		.map(|(key, _)| (key.clone(), Some(ApprovalScope::Deployment)))
 		.collect();
 	for item in &items {
@@ -620,6 +624,8 @@ async fn review_item(
 			&entry.version,
 		),
 		digest: Some(digest(&serde_json::to_value(entry)?)),
+		playbook: (can_approve && entry.kind == aidash_domain::playbook::KIND)
+			.then(|| entry.config.clone()),
 		status,
 		available_scope,
 		approved,

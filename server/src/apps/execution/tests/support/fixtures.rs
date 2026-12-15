@@ -1,5 +1,5 @@
 use aidash_server::{
-	authorization::Authorization,
+	authorization::{Authorization, identity::Actor},
 	config::Config,
 	domain::qualified_agent,
 	federation::Federation,
@@ -13,6 +13,65 @@ use serde_json::{Value, json};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use std::{path::PathBuf, str::FromStr, sync::Arc};
 use uuid::Uuid;
+
+/// A loaded runner stretches correct requests past the shipped 30 s budget, and
+/// the gateway then answers 504 instead of the request's own result. Raise the
+/// budget once per test binary, before any fixture reads the environment.
+#[ctor::ctor]
+fn relax_the_request_budget() {
+	// Sound because this runs before `main`, so no other thread reads it yet.
+	unsafe { std::env::set_var("AIDASH_HTTP_TIMEOUT_SECONDS", "300") };
+	// A covered build runs slower, so give a Home command the same room.
+	unsafe { std::env::set_var("AIDASH_FEDERATION_HOME_TIMEOUT_SECONDS", "120") };
+}
+
+/// Put an HTTP protocol stub behind the same mutual TLS boundary as a Runner.
+#[allow(dead_code)] // Shared by integration binaries with and without a Runner.
+pub async fn runner_stub(
+	mut profile: aidash_server::capabilities::Profile,
+) -> (
+	aidash_server::capabilities::Runtime,
+	aidash_integrations::runner::fixture::Fixture,
+) {
+	let runner = profile.runner.as_mut().expect("Runner stub profile");
+	let fixture = aidash_integrations::runner::fixture::Fixture::new(&runner.endpoint).await;
+	runner.endpoint.clone_from(&fixture.endpoint);
+	let runtime = aidash_server::capabilities::Runtime::new(profile)
+		.unwrap()
+		.with_runner_tls(fixture.tls());
+	(runtime, fixture)
+}
+
+/// Simulate another Pod seeding the same version in the fixture Tenant.
+#[allow(dead_code)] // Shared by the Conductor and Execution Pod integration tests.
+pub async fn store_other_build_declaration(store: &Store, entry: &aidash_domain::registry::Entry) {
+	use aidash_application::tenancy::TEST_FIXTURE;
+	use aidash_server::apps::registry::models::Definition;
+	use reinhardt::db::orm::{Model, OrmExecutor, execution::convert_values};
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	};
+	let (sql, values) = Query::update()
+		.table(Alias::new(Definition::table_name()))
+		.value(Alias::new("metadata"), Expr::value(json!(entry)))
+		.and_where(Expr::col("tenant").eq("acme"))
+		.and_where(Expr::col("id").eq(Expr::value(&entry.id)))
+		.and_where(Expr::col("version").eq(Expr::value(&entry.version)))
+		.build(PostgresQueryBuilder);
+	store
+		.pool
+		.atomic(&TEST_FIXTURE, async |tx| {
+			assert_eq!(
+				tx.execute(&sql, convert_values(values))
+					.await?
+					.rows_affected,
+				1
+			);
+			Ok(())
+		})
+		.await
+		.unwrap();
+}
 
 /// Advance the Run and its elected Provider retry without sleeping.
 #[allow(dead_code)] // Shared by the Provider and Plan Connection journeys.
@@ -132,9 +191,11 @@ mod environment;
 pub use environment::TEST_BOUND;
 #[allow(unused_imports)] // Sixteen-Node acceptance cases need a separate connection budget.
 pub use environment::isolated_test_environment;
+#[allow(unused_imports)] // Process-level SSE scenarios control a certified broker.
+pub use environment::nats::{CertifiedNats, certified_nats};
 use environment::postgres;
 #[allow(unused_imports)] // Only fault-injection suites change the schema.
-pub use environment::postgres::{admin_pool, owner_pool};
+pub use environment::postgres::{admin_pool, owner_pool, with_login};
 pub use environment::{TestEnvironment, test_environment};
 #[path = "application.rs"]
 mod application;
@@ -233,6 +294,13 @@ pub async fn set_peer_mapping(
 		}
 	}
 }
+
+#[path = "administrator.rs"]
+mod administrator;
+#[allow(unused_imports)] // Most suites need only the bearer token.
+pub use administrator::issued_administrator;
+#[allow(unused_imports)]
+pub use administrator::{administrator_token, administrator_token_for_issuer};
 
 /// A Deployment Administrator acting through a browser session, in an
 /// application whose browser sign-in is on (#484).
@@ -710,32 +778,6 @@ pub async fn register_source(
 	}
 }
 
-/// POSTs a Peer Graph View request as `subject` of the sending Node.
-#[allow(dead_code)]
-pub async fn post_graph(
-	app: &TestApplication,
-	source: &Source,
-	subject: &str,
-	payload: &Value,
-) -> (u16, Value) {
-	use peering::Bearer;
-	let receiver = source.receiver.to_string();
-	let bearer = Bearer::Signed(&source.remote, source.node.clone());
-	let response = peering::post_as(
-		&app.client(),
-		&receiver,
-		bearer,
-		subject,
-		"/federation/v0.1/scoped/graph",
-		payload,
-	)
-	.await;
-	(
-		response.status_code(),
-		response.json_value().unwrap_or(Value::Null),
-	)
-}
-
 /// `local`'s Tenant maps `subject` of the Node `source` (a Tenant of `other`'s
 /// Deployment) to a new credential of its own `subject`.
 #[allow(dead_code)]
@@ -890,6 +932,7 @@ pub fn policy(deployment: &str) -> Value {
             {"id":"call-unapproved","effect":"allow","subjects":{"any":true},"actions":["tool.call_unapproved"],"resources":{"kinds":["tool"]}}]})
 }
 
+/// Prepare fixture definitions and an unassigned Root Task for manual admission.
 #[allow(dead_code)]
 pub async fn bootstrap(
 	f: &Federation,
@@ -1031,7 +1074,7 @@ pub async fn decide_tool_call(
 	)
 	.await
 }
-async fn bootstrap_with_policy(
+async fn bootstrap_environment(
 	f: &Federation,
 	app: &TestApplication,
 	endpoint: &str,
@@ -1039,8 +1082,8 @@ async fn bootstrap_with_policy(
 	files: bool,
 	read_only_tool: bool,
 	policy: Value,
-) -> (Value, String, Uuid) {
-	let deployment_administrator = &f.config.api_token;
+) -> (Value, String) {
+	let deployment_administrator = &administrator_token(&f.store.pool).await;
 	tenant_root(f, "acme").await;
 	// A fixture that already wrote the Tenant's policy, such as a federated
 	// pair, is replaced at the revision it holds.
@@ -1050,6 +1093,15 @@ async fn bootstrap_with_policy(
 			.await
 			.unwrap()
 			.unwrap_or(0);
+	// The conducted path runs the built-in Conductor, whose subject the policy
+	// must install before its delegation can be admitted.
+	let mut bundle: aidash_domain::policy::PolicyBundle =
+		serde_json::from_value(policy.clone()).unwrap();
+	aidash_application::registry::system::install_subjects(
+		&mut bundle,
+		&tenant_roots::fixture_node(f.config.deployment.as_str(), "acme"),
+	);
+	let policy = serde_json::to_value(bundle).unwrap();
 	let (status, snapshot) = request(
 		app,
 		deployment_administrator,
@@ -1139,30 +1191,323 @@ async fn bootstrap_with_policy(
 	// The first Subject Credential of a Tenant comes from the host, never from
 	// administrator authority over HTTP (#484, #301).
 	let token = subject_credential(&f.store, "acme", "alice").await;
-	let (status, thread) = request(
-		app,
-		&token,
-		"POST",
-		"/api/threads",
-		json!({"title":"Approved task"}),
-	)
-	.await;
-	assert_eq!(status, 200);
-	let (status, task) = request(
-		app,
-		&token,
-		"POST",
-		&format!("/api/threads/{}/tasks", thread["id"].as_str().unwrap()),
-		json!({"title":"Research","description":"Use approved tools"}),
-	)
-	.await;
-	assert_eq!(status, 200);
-	(
-		policy,
-		token,
-		Uuid::parse_str(task["id"].as_str().unwrap()).unwrap(),
-	)
+	(policy, token)
 }
+async fn bootstrap_with_policy(
+	f: &Federation,
+	app: &TestApplication,
+	endpoint: &str,
+	semantic: bool,
+	files: bool,
+	read_only_tool: bool,
+	policy: Value,
+) -> (Value, String, Uuid) {
+	let (policy, token) =
+		bootstrap_environment(f, app, endpoint, semantic, files, read_only_tool, policy).await;
+	let node = tenant_roots::fixture_node_name("acme");
+	let (status, opened) = post(
+		app,
+		&token,
+		"/api/threads",
+		json!({"title":"Research","request":"Use approved tools","target_kind":"node",
+			"target":{"id":node,"version":"1"}}),
+	)
+	.await;
+	assert_eq!(status, 200, "{opened}");
+	let task = serde_json::from_value(opened["task"]["id"].clone()).unwrap();
+	(policy, token, task)
+}
+
+/// Open a Node Thread and assign its Root Task to the approved fixture Agent.
+#[allow(dead_code)] // Shared with suites that do not start an Agent.
+pub async fn start_agent_on_node(
+	app: &TestApplication,
+	token: &str,
+	tenant: &str,
+	title: &str,
+	request: &str,
+	goal: Option<&str>,
+	agent: &str,
+) -> Uuid {
+	let node = aidash_domain::nodes::NodeName::derived(tenant);
+	let (status, opened) = post(
+		app,
+		token,
+		"/api/threads",
+		json!({
+			"title":title,"request":request,"goal":goal,"target_kind":"node",
+			"target":{"id":node,"version":"1"}
+		}),
+	)
+	.await;
+	assert_eq!(status, 200, "{opened}");
+	let task = &opened["task"];
+	let task_id: Uuid = serde_json::from_value(task["id"].clone()).unwrap();
+	let (status, claimed) = post(
+		app,
+		token,
+		&format!("/api/tasks/{task_id}/claim"),
+		json!({"revision":task["revision"],"agent":{"id":agent,"version":"1.0.0"}}),
+	)
+	.await;
+	assert_eq!(status, 200, "{claimed}");
+	task_id
+}
+
+/// Set up an unassigned Root Task with the requested Agent resources.
+#[allow(dead_code)]
+pub async fn bootstrap_unassigned(
+	f: &Federation,
+	app: &TestApplication,
+	endpoint: &str,
+	semantic: bool,
+	files: bool,
+) -> (Value, String, Uuid) {
+	bootstrap_with_resources(f, app, endpoint, semantic, files).await
+}
+
+/// Insert a second Root Task in a stored Thread for tests of legacy data.
+#[allow(dead_code)]
+pub async fn seed_thread_root(
+	store: &Store,
+	tenant: &str,
+	thread: Uuid,
+	owner: &str,
+	title: &str,
+	description: &str,
+) -> aidash_domain::Task {
+	use aidash_application::tenancy::TenancyScope;
+	store
+		.create_task(
+			&TenancyScope::tenant(tenant).unwrap(),
+			thread,
+			&aidash_domain::NewTask {
+				task_model: None,
+				title: title.into(),
+				description: description.into(),
+				goal: None,
+				requirements: json!({}),
+				dependencies: vec![],
+				parent_id: None,
+			},
+			owner,
+			None,
+		)
+		.await
+		.unwrap()
+}
+
+/// The fixture policy and a subject token, without opening a Thread.
+#[allow(dead_code)]
+pub async fn bootstrap_subject(
+	f: &Federation,
+	app: &TestApplication,
+	endpoint: &str,
+) -> (Value, String) {
+	bootstrap_environment(
+		f,
+		app,
+		endpoint,
+		false,
+		false,
+		false,
+		policy(f.config.deployment.as_str()),
+	)
+	.await
+}
+
+/// Start the retirement path for an Agent the caller already registered.
+#[allow(dead_code)]
+pub async fn start_conducted_handoff(
+	f: &Federation,
+	token: &str,
+	agent: &EntityRef,
+	task_model: Option<aidash_server::domain::TaskModel>,
+	title: &str,
+	request: &str,
+	goal: &str,
+) -> aidash_server::authorization::services::execution::testing::ConductedHandoff {
+	let reference = fixture_topology(f, agent).await;
+	let Actor::Subject(identity) = (Authorization {
+		pool: f.store.pool.clone(),
+	})
+	.authenticate(token)
+	.await
+	.unwrap() else {
+		panic!("the fixture token is not a subject");
+	};
+	aidash_server::authorization::services::execution::testing::start_conducted_handoff(
+		f, &identity, title, request, goal, &reference, task_model, None,
+	)
+	.await
+	.unwrap()
+}
+
+/// The fallible form of [`start_research_handoff`], for the tests that
+/// assert a refused admission leaves no Thread behind.
+#[allow(dead_code)]
+pub async fn try_start_research_handoff(
+	f: &Federation,
+	token: &str,
+	title: &str,
+	request: &str,
+	goal: &str,
+) -> aidash_server::Result<
+	aidash_server::authorization::services::execution::testing::ConductedHandoff,
+> {
+	let reference = fixture_topology(
+		f,
+		&EntityRef {
+			id: "research".into(),
+			version: "1.0.0".into(),
+		},
+	)
+	.await;
+	let Actor::Subject(identity) = (Authorization {
+		pool: f.store.pool.clone(),
+	})
+	.authenticate(token)
+	.await
+	.unwrap() else {
+		panic!("the fixture token is not a subject");
+	};
+	aidash_server::authorization::services::execution::testing::start_conducted_handoff(
+		f,
+		&identity,
+		title,
+		request,
+		goal,
+		&reference,
+		Some(aidash_server::domain::TaskModel {
+			model: EntityRef {
+				id: "model".into(),
+				version: "1.0.0".into(),
+			},
+			reasoning_effort: None,
+		}),
+		None,
+	)
+	.await
+}
+
+/// Start the retirement path for the fixture's `research@1.0.0` and
+/// `model@1.0.0`, which `bootstrap` registered and approved.
+#[allow(dead_code)]
+pub async fn start_research_handoff(
+	f: &Federation,
+	token: &str,
+	title: &str,
+	request: &str,
+	goal: &str,
+) -> aidash_server::authorization::services::execution::testing::ConductedHandoff {
+	try_start_research_handoff(f, token, title, request, goal)
+		.await
+		.unwrap()
+}
+
+/// The one-Agent Topology the retirement fixture starts from, registered and
+/// approved on the fixture Node.
+#[allow(dead_code)]
+pub async fn fixture_topology(f: &Federation, agent: &EntityRef) -> EntityRef {
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	// A fresh id per call: a test may start twice, and each start approves its
+	// own topology at catalog revision zero.
+	let reference = EntityRef {
+		id: format!("fixture-team-{}-{}", agent.id, Uuid::new_v4().simple()),
+		version: "1.0.0".into(),
+	};
+	let document = json!({
+		"participants":[{"id":"worker","agent":format!("{}@{}",agent.id,agent.version),
+			"why":"The fixture's one-Agent team"}],
+		"threads":[],
+		"entry_points":["worker"],"exit_points":["worker"],"why_entry_exit":"The one Agent is the whole team"
+	});
+	let team: aidash_domain::topology::Topology = serde_json::from_value(document).unwrap();
+	let playbook = aidash_domain::playbook::Playbook::from_topology(&team, "Fixture team");
+	let entry = json!({"id":reference.id,"version":reference.version,"kind":"playbook",
+		"name":{"en":reference.id},"description":{"en":"Fixture team"},"config":playbook});
+	f.registry
+		.register(&tenant, serde_json::from_value(entry).unwrap())
+		.await
+		.unwrap();
+	Authorization {
+		pool: f.store.pool.clone(),
+	}
+	.set_catalog(
+		"acme",
+		&tenant_roots::fixture_node_name("acme"),
+		&reference,
+		0,
+		true,
+		"deployment_administrator",
+	)
+	.await
+	.unwrap();
+	reference
+}
+
+/// Start the retirement path: a conducted Thread from the fixture's saved
+/// one-Agent Topology, its Goal written, and the Agent handed the work.
+#[allow(dead_code)]
+pub async fn bootstrap_conducted(
+	f: &Federation,
+	app: &TestApplication,
+	endpoint: &str,
+	agent: Option<&EntityRef>,
+	task_model: Option<aidash_server::domain::TaskModel>,
+) -> (
+	Value,
+	String,
+	aidash_server::authorization::services::execution::testing::ConductedHandoff,
+) {
+	let (policy, token) = bootstrap_environment(
+		f,
+		app,
+		endpoint,
+		false,
+		false,
+		false,
+		policy(f.config.deployment.as_str()),
+	)
+	.await;
+	let agent = agent.cloned().unwrap_or(EntityRef {
+		id: "research".into(),
+		version: "1.0.0".into(),
+	});
+	let reference = fixture_topology(f, &agent).await;
+	let Actor::Subject(identity) = (Authorization {
+		pool: f.store.pool.clone(),
+	})
+	.authenticate(&token)
+	.await
+	.unwrap() else {
+		panic!("the fixture token is not a subject");
+	};
+	let task_model = task_model.or(Some(aidash_server::domain::TaskModel {
+		model: EntityRef {
+			id: "model".into(),
+			version: "1.0.0".into(),
+		},
+		reasoning_effort: None,
+	}));
+	let handoff =
+		aidash_server::authorization::services::execution::testing::start_conducted_handoff(
+			f,
+			&identity,
+			"Approved task",
+			"Use approved tools",
+			"Use approved tools",
+			&reference,
+			task_model,
+			None,
+		)
+		.await
+		.unwrap_or_else(|error| panic!("conducted handoff failed: {error:?}"));
+	(policy, token, handoff)
+}
+
+#[path = "process_authority.rs"]
+mod process_authority;
 
 /// Explicit native process settings for the fixture's isolated database.
 #[allow(dead_code)]
@@ -1170,25 +1515,51 @@ pub fn native_process_environment(
 	f: &Federation,
 	database_url: &str,
 	directory: &std::path::Path,
+	mode: &str,
 	worker_count: usize,
 ) -> Vec<(&'static str, String)> {
-	let mut settings = settings_for(database_url);
-	let database = reqwest::Url::parse(database_url).unwrap();
-	settings
-		.core
-		.databases
-		.get_mut("default")
-		.unwrap()
-		.options
-		.extend(
-			database
-				.query_pairs()
-				.map(|(key, value)| (key.to_string(), value.to_string())),
-		);
+	let server = match mode {
+		"server" => true,
+		"worker" | "runworker" => false,
+		other => panic!("unsupported fixture process {other}"),
+	};
+	let mut broker = reqwest::Url::parse(&f.config.nats_url).unwrap();
+	let (database, mut env) = if server {
+		(
+			database_url.to_owned(),
+			process_authority::environment(database_url, directory),
+		)
+	} else {
+		let database = with_login(database_url, "aidash_worker");
+		let identity = process_authority::certificate_directory(&database).unwrap();
+		let broker_identity = broker
+			.query_pairs()
+			.find(|(key, _)| key == "workload_dir")
+			.map(|(_, path)| {
+				std::path::Path::new(path.as_ref())
+					.parent()
+					.unwrap()
+					.join("worker")
+			});
+		if let Some(worker) = broker_identity {
+			broker.set_query(None);
+			broker
+				.query_pairs_mut()
+				.append_pair("workload_dir", &worker.to_string_lossy());
+		}
+		(
+			database,
+			vec![(
+				"AIDASH_WORKLOAD_DIR",
+				identity.to_string_lossy().into_owned(),
+			)],
+		)
+	};
+	let mut settings = settings_for(&database);
 	settings.deployment.id = f.config.deployment.to_string();
 	settings.deployment.endpoint = f.config.endpoint.clone();
-	settings.deployment.api_token = f.config.api_token.clone();
-	settings.deployment.nats_url = f.config.nats_url.clone();
+
+	settings.deployment.nats_url = broker.to_string();
 	settings.deployment.web_dir = f.config.web_dir.clone();
 	settings.deployment.background_enabled = true;
 	settings.deployment.worker_count = worker_count;
@@ -1205,7 +1576,9 @@ pub fn native_process_environment(
 		.socket_addrs(|| None)
 		.unwrap();
 	assert_eq!(listen.len(), 1, "fixture must advertise one local listener");
-	vec![
+	env.extend([
+		("DATABASE_URL", database),
+		("NATS_URL", broker.to_string()),
 		// Multi-process fixtures need bounded executors even on high-core hosts.
 		("TOKIO_WORKER_THREADS", "2".into()),
 		(
@@ -1214,7 +1587,8 @@ pub fn native_process_environment(
 		),
 		("REINHARDT_ENV", "container".into()),
 		("AIDASH_LISTEN", listen[0].to_string()),
-	]
+	]);
+	env
 }
 #[allow(dead_code)]
 pub fn native_process_args(_f: &Federation, mode: &str) -> Vec<String> {
@@ -1271,7 +1645,7 @@ pub async fn native_store(database_url: &str, node: &str) -> Store {
 #[path = "native_request.rs"]
 mod native_request;
 #[allow(unused_imports)]
-pub use native_request::{captured_context, current_chat_parts};
+pub use native_request::{captured_context, chat_media_parts};
 
 #[path = "state.rs"]
 mod state;
@@ -1309,6 +1683,7 @@ pub struct RuntimeFixture {
 	pub schema: String,
 	/// A native child process's port, retained through asynchronous fixture setup.
 	pub process_listener: Option<Arc<std::sync::Mutex<Option<std::net::TcpListener>>>>,
+	pub runner_fixture: Option<Arc<aidash_integrations::runner::fixture::Fixture>>,
 	_database: Arc<ExecutionDatabase>,
 }
 
@@ -1406,6 +1781,20 @@ pub fn execution_database(
 	.shared()
 }
 
+/// Install the PostgreSQL Secret Store only for suites that exercise webhooks.
+#[allow(dead_code)]
+pub async fn configure_webhook_store(f: &mut Federation) {
+	f.store.duty_webhook_secrets = Some(Arc::new(
+		aidash_server::apps::identity::repositories::secret_store::PostgresStore::new(
+			f.store.control_pool.clone(),
+			secrecy::SecretString::from("1f".repeat(32)),
+			Vec::new(),
+		)
+		.await
+		.unwrap(),
+	));
+}
+
 #[fixture]
 pub fn runtime(execution_database: DatabaseFuture, http_client: reqwest::Client) -> RuntimeFuture {
 	async move {
@@ -1456,7 +1845,7 @@ pub fn runtime(execution_database: DatabaseFuture, http_client: reqwest::Client)
 				endpoint: "http://localhost:8080".into(),
 				database_url: database.url.clone(),
 				nats_url: database.environment.nats_url.clone(),
-				api_token: "deployment-administrator-execution-fixture".into(),
+
 				web_dir: "web/dist".into(),
 				lease_seconds: 30,
 				tenancy: aidash_domain::identity::tenancy::TenancyRules::of(
@@ -1492,6 +1881,7 @@ pub fn runtime(execution_database: DatabaseFuture, http_client: reqwest::Client)
 			url: database.url.clone(),
 			schema: database.schema.clone(),
 			process_listener: None,
+			runner_fixture: None,
 			_database: database,
 		}
 	}

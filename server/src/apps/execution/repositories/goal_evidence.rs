@@ -1,26 +1,41 @@
-//! Read the executing Task and Run's own durable evidence under worker authority.
+//! Read durable Goal evidence under the executing Run's or judging caller's authority.
 
 use crate::{
 	Error, Result,
-	apps::drives,
-	authorization::{access::Access, execution::access_for_run},
+	apps::{drives, identity::models::AuthorizationRunRead},
+	authorization::{
+		access::Access,
+		execution::{WorkerAuthority, access_for_run},
+	},
+	database::native::Decode,
 	store::Store,
 };
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::{
-	Run,
-	goal::evidence::{self, CommandResult, Evidence},
+	Run, RunMetadata,
+	deliverable::OutsideVersion,
+	drive::Authority as DriveAuthority,
+	goal::evidence::{
+		self, Attachment, CommandResult, Evidence, PublishAttempt, PublishFailure, PublishedFile,
+	},
+	identity::tenant_administration::{NODE_ADMINISTER, NODE_USE},
+	nodes::NodeName,
 };
+use chrono::{DateTime, Utc};
 use reinhardt::query::{
-	Alias, BinOper, ColumnRef, Expr, ExprTrait, IntoIden, Order, PostgresQueryBuilder, Query,
-	QueryStatementBuilder, SimpleExpr, types::PgBinOper,
+	Alias, BinOper, ColumnRef, Condition, Expr, ExprTrait, IntoIden, Order, PostgresQueryBuilder,
+	Query, QueryStatementBuilder, SimpleExpr, types::PgBinOper,
 };
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use uuid::Uuid;
 
 use super::operations::Operation;
 
 pub(super) async fn collect(
 	store: &Store,
 	scope: &TenancyScope,
+	authority: Option<WorkerAuthority>,
 	run: &Run,
 	goal: Option<&str>,
 	attachments: &[String],
@@ -50,45 +65,629 @@ pub(super) async fn collect(
 	evidence.outside_versions = store.outside_versions(scope, run.task_id).await?;
 	evidence.outside_versions.reverse();
 	let named = evidence::named_commands(goal);
-	if !named.is_empty() || !attachments.is_empty() {
+	if !named.is_empty() {
 		let mut access = access_for_run(store, &run.metadata(), false)
 			.await?
 			.ok_or(Error::Forbidden)?;
 		let result = async {
+			let evidence_runs = command_runs(store, &mut access, run).await?;
 			for (index, span) in named.into_iter().enumerate() {
-				let result = shell_result(store, &mut access, run, &span, index < 8).await?;
+				let result =
+					shell_result(store, &mut access, run, &evidence_runs, &span, index < 8).await?;
 				evidence.commands.push((span, result));
 			}
-			if !attachments.is_empty() && evidence.veto().is_none() {
-				let pod =
-					super::operations::pods::tool_context(store, &mut access, &run.metadata())
-						.await?
-						.ok_or_else(|| {
-							Error::Conflict("Scratch Space Execution Pod is unavailable".into())
-						})?;
-				for path in attachments.iter().rev() {
-					let file = super::deliverables::attachment_file(&pod, path).await?;
-					evidence.attachments.push(evidence::Attachment {
-						name: path.rsplit('/').next().unwrap_or(path).to_owned(),
-						bytes: file.size,
-					});
-				}
-			}
-			Ok(evidence)
+			Ok(())
 		}
 		.await;
-		return access.finish(result).await.map_err(Into::into);
+		access.finish(result).await?;
+	}
+	if !attachments.is_empty() && evidence.veto().is_none() {
+		evidence.attachments = authority
+			.ok_or(Error::Forbidden)?
+			.goal_attachments(store, run, attachments)
+			.await?;
 	}
 	Ok(evidence)
+}
+
+type CommandPositions = Vec<Option<(DateTime<Utc>, Uuid)>>;
+
+/// Collect system Deliverable, publication, attachment, outside-version, and
+/// exact command records strictly for one Participant `run` under `access`.
+pub(crate) async fn item_record(
+	store: &Store,
+	scope: &TenancyScope,
+	access: &mut Access,
+	run: &Run,
+	commands: &[Option<&str>],
+) -> Result<(Evidence, CommandPositions)> {
+	let tenant = scope.tenant_name().ok_or(Error::Forbidden)?;
+	if tenant.as_str() != access.identity.tenant {
+		return Err(Error::Forbidden);
+	}
+	access.tx.try_native_mut()?;
+
+	let mut evidence = Evidence {
+		publishes: run.context.publish_failures.clone(),
+		..Default::default()
+	};
+	if run.is_local(store.deployment.as_str()) {
+		collect_run_publishes(access, tenant.as_str(), run, &mut evidence.publishes).await?;
+		evidence.files = collect_run_published_files(access, tenant.as_str(), run).await?;
+	}
+	evidence
+		.publishes
+		.sort_by_key(|attempt| std::cmp::Reverse(attempt.at));
+	evidence.outside_versions = collect_run_outside_versions(access, tenant.as_str(), run).await?;
+	evidence.attachments = collect_run_attachments(store, access, tenant.as_str(), run).await?;
+
+	let mut positions = Vec::with_capacity(commands.len());
+	if commands.iter().any(Option::is_some) {
+		if !crate::apps::execution::capabilities::services::sessions::run_area_readable(
+			access, run.id,
+		)
+		.await?
+		{
+			return Err(Error::Forbidden);
+		}
+		let runs = BTreeMap::from([(run.id, run.thread_id)]);
+		let mut operations = BTreeMap::new();
+		let mut latest = Vec::new();
+		// Read each exact command once, even when a named and an unqualified
+		// requirement overlap. Keep indices aligned across all Participants.
+		for &span in commands.iter().flatten() {
+			if operations.contains_key(span) {
+				continue;
+			}
+			let found = latest_shell_operation(access, &runs, span).await?;
+			if let Some((op, at)) = &found {
+				latest.push((*at, op.id));
+			}
+			operations.insert(span, found);
+		}
+		// A Run's ninth newest result cannot be one of the item's eight
+		// newest. Keep its exit status without fetching the output object.
+		latest.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+		let outputs: BTreeSet<_> = latest.into_iter().take(8).map(|(_, id)| id).collect();
+		for span in commands {
+			let command = span.unwrap_or_default();
+			let result =
+				if let Some((operation, at)) = operations.get(command).and_then(Option::as_ref) {
+					positions.push(Some((*at, operation.id)));
+					Some(
+						shell_observation(
+							store,
+							access,
+							run,
+							operation,
+							outputs.contains(&operation.id),
+							true,
+						)
+						.await?,
+					)
+				} else {
+					positions.push(None);
+					None
+				};
+			evidence.commands.push((command.to_owned(), result));
+		}
+	}
+	Ok((evidence, positions))
+}
+
+async fn drive_destination_readable(
+	access: &mut Access,
+	tenant: &str,
+	drive_id: Uuid,
+	destination: &str,
+	cache: &mut BTreeMap<Uuid, (bool, bool, bool)>,
+) -> Result<()> {
+	let (closed, administrator, may_request_work) = if let Some(&cached) = cache.get(&drive_id) {
+		cached
+	} else {
+		let row = crate::database::native::query(
+			&Query::select()
+				.columns(["node", "closed"].map(Alias::new))
+				.from(Alias::new("drives"))
+				.and_where(Expr::col("tenant").eq(tenant))
+				.and_where(Expr::col("id").eq(Expr::value(drive_id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_optional(&mut **access.tx)
+		.await?
+		.ok_or(Error::Forbidden)?;
+		let node: String = row.try_get("node")?;
+		let closed: bool = row.try_get("closed")?;
+		let node = NodeName::parse(&node)?;
+		let resource = match access.node_resource(&node).await {
+			Ok(resource) => resource,
+			Err(Error::NotFound(_) | Error::Forbidden) => return Err(Error::Forbidden),
+			Err(error) => return Err(error),
+		};
+		let administrator = access.decide(&resource, NODE_ADMINISTER).await?;
+		let may_request_work = access.decide(&resource, NODE_USE).await?;
+		let entry = (closed, administrator, may_request_work);
+		cache.insert(drive_id, entry);
+		entry
+	};
+	let authority = DriveAuthority {
+		person: &access.identity.subject,
+		administrator,
+		may_request_work,
+	};
+	let check_path = if destination == "private" {
+		"private/"
+	} else {
+		destination
+	};
+	if !authority.reads(closed, check_path) {
+		return Err(Error::Forbidden);
+	}
+	Ok(())
+}
+
+async fn collect_run_publishes(
+	access: &mut Access,
+	tenant: &str,
+	run: &Run,
+	publishes: &mut Vec<PublishAttempt>,
+) -> Result<()> {
+	let mut query = Query::select();
+	query
+		.expr_as(
+			Expr::col("plan").binary(
+				BinOper::PgOperator(PgBinOper::JsonGetAsText),
+				Expr::value("destination"),
+			),
+			Alias::new("destination"),
+		)
+		.columns(["drive_id", "state", "result", "created_at"].map(Alias::new))
+		.from(Alias::new("drive_jobs"))
+		.and_where(Expr::col("tenant").eq(tenant))
+		.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
+		.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+		.and_where(Expr::col("state").is_in(["failed", "finished"]))
+		.order_by(Alias::new("created_at"), Order::Desc);
+	let rows = crate::database::native::query(&query.to_string(PostgresQueryBuilder))
+		.fetch_all(&mut **access.tx)
+		.await?;
+	let mut drive_cache = BTreeMap::new();
+	for row in rows {
+		let drive_id: Uuid = row.try_get("drive_id")?;
+		let destination: Option<String> = row.try_get("destination")?;
+		let state: String = row.try_get("state")?;
+		let raw_result: Option<String> = row.try_get("result")?;
+		let at: DateTime<Utc> = row.try_get("created_at")?;
+		let destination_str = destination.as_deref().unwrap_or_default();
+		drive_destination_readable(access, tenant, drive_id, destination_str, &mut drive_cache)
+			.await?;
+		let result: Value = raw_result
+			.as_deref()
+			.map(serde_json::from_str)
+			.transpose()?
+			.unwrap_or_default();
+		publishes.push(PublishAttempt {
+			destination: destination.unwrap_or_default(),
+			at,
+			failure: match result["status"].as_str() {
+				Some("published") => None,
+				Some("conflict") => Some(PublishFailure {
+					code: "conflict".into(),
+					message: format!("Drive base version conflicts at {}", result["paths"])
+						.chars()
+						.take(300)
+						.collect(),
+				}),
+				_ if state == "failed" => Some(PublishFailure {
+					code: result["error_code"]
+						.as_str()
+						.unwrap_or("drive_publish_failed")
+						.to_owned(),
+					message: result["error"]
+						.as_str()
+						.unwrap_or("Drive publication failed")
+						.chars()
+						.take(300)
+						.collect(),
+				}),
+				_ => Some(PublishFailure {
+					code: "invalid_publication_result".into(),
+					message: "Drive job has no confirmed publication".into(),
+				}),
+			},
+		});
+	}
+	Ok(())
+}
+
+async fn collect_run_published_files(
+	access: &mut Access,
+	tenant: &str,
+	run: &Run,
+) -> Result<Vec<PublishedFile>> {
+	let entries = Alias::new("drive_entries");
+	let versions = Alias::new("drive_versions");
+	let mut query = Query::select();
+	query
+		.column((entries.clone(), Alias::new("id")))
+		.columns(
+			["path", "size", "digest", "added_in_version"]
+				.map(|name| (entries.clone(), Alias::new(name))),
+		)
+		.from(entries.clone())
+		.inner_join(
+			versions.clone(),
+			Condition::all()
+				.add(
+					Expr::col((entries.clone(), Alias::new("tenant")))
+						.equals((versions.clone(), Alias::new("tenant"))),
+				)
+				.add(
+					Expr::col((entries.clone(), Alias::new("drive_id")))
+						.equals((versions.clone(), Alias::new("drive_id"))),
+				)
+				.add(
+					Expr::col((entries.clone(), Alias::new("added_in_version")))
+						.equals((versions.clone(), Alias::new("version"))),
+				),
+		)
+		.and_where(Expr::col((versions.clone(), Alias::new("tenant"))).eq(tenant))
+		.and_where(
+			Expr::col((versions.clone(), Alias::new("task_id"))).eq(Expr::value(run.task_id)),
+		)
+		.and_where(Expr::col((versions.clone(), Alias::new("run_id"))).eq(Expr::value(run.id)))
+		.order_by((versions.clone(), Alias::new("created_at")), Order::Desc)
+		.order_by((versions, Alias::new("version")), Order::Desc)
+		.order_by((entries, Alias::new("path")), Order::Asc);
+	let rows = crate::database::native::query(&query.to_string(PostgresQueryBuilder))
+		.fetch_all(&mut **access.tx)
+		.await?;
+	let mut files = Vec::with_capacity(rows.len());
+	for row in rows {
+		let entry_id: Uuid = row.try_get("id")?;
+		if !drives::repository::source_visible(access, entry_id).await? {
+			return Err(Error::Forbidden);
+		}
+		let path: String = row.try_get("path")?;
+		let size: i64 = row.try_get("size")?;
+		let digest: String = row.try_get("digest")?;
+		let added_in_version: i64 = row.try_get("added_in_version")?;
+		let bytes = u64::try_from(size).map_err(|_| Error::Forbidden)?;
+		files.push(PublishedFile {
+			path,
+			bytes,
+			version: added_in_version,
+			digest: digest.chars().take(12).collect(),
+		});
+	}
+	Ok(files)
+}
+
+async fn collect_run_outside_versions(
+	access: &mut Access,
+	tenant: &str,
+	run: &Run,
+) -> Result<Vec<OutsideVersion>> {
+	let row = crate::database::native::query(
+		&Query::select()
+			.column(Alias::new("outside_versions"))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("tenant").eq(tenant))
+			.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
+			.and_where(Expr::col("id").eq(Expr::value(run.id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(&mut **access.tx)
+	.await?;
+	let Some(row) = row else {
+		return Ok(Vec::new());
+	};
+	let notes: BTreeMap<String, OutsideVersion> = row
+		.try_get::<Option<Value>>("outside_versions")?
+		.map(serde_json::from_value)
+		.transpose()?
+		.unwrap_or_default();
+	let mut notes: Vec<_> = notes.into_iter().collect();
+	// Invocation keys begin with run ID, response epoch and call cursor.
+	notes.sort_by_key(|(key, _)| {
+		let mut parts = key.split(':').skip(1);
+		(
+			parts.next().and_then(|epoch| epoch.parse::<i64>().ok()),
+			parts.next().and_then(|cursor| cursor.parse::<u64>().ok()),
+		)
+	});
+	let mut versions: Vec<_> = notes.into_iter().map(|(_, version)| version).collect();
+	versions.reverse();
+	Ok(versions)
+}
+
+struct AttachmentRow {
+	id: Uuid,
+	filename: String,
+	size_bytes: i64,
+	sha256: String,
+	object_id: Option<Uuid>,
+	message_id: Option<Uuid>,
+	planned_completion: Option<Uuid>,
+	has_content: bool,
+}
+
+impl AttachmentRow {
+	fn from_row(row: &crate::database::native::Row) -> Result<Self> {
+		Ok(Self {
+			id: row.try_get("id")?,
+			filename: row.try_get("filename")?,
+			size_bytes: row.try_get("size_bytes")?,
+			sha256: row.try_get("sha256")?,
+			object_id: row.try_get("object_id")?,
+			message_id: row.try_get("message_id")?,
+			planned_completion: row.try_get("planned_completion")?,
+			has_content: row.try_get("has_content")?,
+		})
+	}
+}
+
+async fn collect_run_attachments(
+	store: &Store,
+	access: &mut Access,
+	tenant: &str,
+	run: &Run,
+) -> Result<Vec<Attachment>> {
+	let ca = Alias::new("channel_attachments");
+	let m = Alias::new("messages");
+	let mut query = Query::select();
+	query
+		.columns(
+			[
+				"id",
+				"filename",
+				"size_bytes",
+				"sha256",
+				"object_id",
+				"message_id",
+				"planned_completion",
+			]
+			.map(|name| (ca.clone(), Alias::new(name))),
+		)
+		.expr_as(
+			Expr::col((ca.clone(), Alias::new("content"))).is_not_null(),
+			Alias::new("has_content"),
+		)
+		.from(ca.clone())
+		.inner_join(
+			m.clone(),
+			Condition::all()
+				.add(
+					Expr::col((ca.clone(), Alias::new("tenant")))
+						.equals((m.clone(), Alias::new("tenant"))),
+				)
+				.add(
+					Expr::col((ca.clone(), Alias::new("thread_id")))
+						.equals((m.clone(), Alias::new("thread_id"))),
+				)
+				.add(
+					Expr::col((ca.clone(), Alias::new("message_id")))
+						.equals((m.clone(), Alias::new("id"))),
+				),
+		)
+		.and_where(Expr::col((m.clone(), Alias::new("tenant"))).eq(tenant))
+		.and_where(Expr::col((m.clone(), Alias::new("thread_id"))).eq(Expr::value(run.thread_id)))
+		.and_where(Expr::col((m.clone(), Alias::new("run_id"))).eq(Expr::value(run.id)))
+		.order_by((m.clone(), Alias::new("created_at")), Order::Desc)
+		.order_by((m, Alias::new("id")), Order::Desc)
+		.order_by((ca.clone(), Alias::new("position")), Order::Asc)
+		.order_by((ca, Alias::new("id")), Order::Asc);
+	let rows = crate::database::native::query(&query.to_string(PostgresQueryBuilder))
+		.fetch_all(&mut **access.tx)
+		.await?;
+	let mut collected = Vec::with_capacity(rows.len());
+	let mut seen = BTreeSet::new();
+	let mut message_ids = BTreeSet::new();
+	for row in rows {
+		let entry = AttachmentRow::from_row(&row)?;
+		if let Some(msg_id) = entry.message_id {
+			message_ids.insert(msg_id);
+		}
+		seen.insert(entry.id);
+		collected.push(entry);
+	}
+	let mut checked_thread = false;
+	if !message_ids.is_empty() {
+		if !aidash_application::authorization::records::messages_readable(
+			&mut crate::bootstrap::run_visibility_scope(access),
+			run.thread_id,
+			message_ids,
+		)
+		.await?
+		{
+			return Err(Error::Forbidden);
+		}
+		checked_thread = true;
+	}
+
+	if let Some(completion) = run.context.final_completion.as_deref() {
+		let uploader = run.executor_subject(store.deployment.as_str());
+		for &attachment_id in &completion.attachments {
+			if seen.contains(&attachment_id) {
+				continue;
+			}
+			let ca = Alias::new("channel_attachments");
+			let row = crate::database::native::query(
+				&Query::select()
+					.columns(
+						[
+							"id",
+							"filename",
+							"size_bytes",
+							"sha256",
+							"object_id",
+							"message_id",
+							"planned_completion",
+						]
+						.map(Alias::new),
+					)
+					.expr_as(
+						Expr::col((ca.clone(), Alias::new("content"))).is_not_null(),
+						Alias::new("has_content"),
+					)
+					.from(ca)
+					.and_where(Expr::col("tenant").eq(tenant))
+					.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
+					.and_where(Expr::col("id").eq(Expr::value(attachment_id)))
+					.and_where(Expr::col("uploaded_by").eq(uploader.as_str()))
+					.to_string(PostgresQueryBuilder),
+			)
+			.fetch_optional(&mut **access.tx)
+			.await?
+			.ok_or(Error::Forbidden)?;
+			let entry = AttachmentRow::from_row(&row)?;
+			if let Some(msg_id) = entry.message_id {
+				if msg_id != completion.message_id
+					|| !aidash_application::authorization::records::messages_readable(
+						&mut crate::bootstrap::run_visibility_scope(access),
+						run.thread_id,
+						[msg_id],
+					)
+					.await?
+				{
+					return Err(Error::Forbidden);
+				}
+				checked_thread = true;
+			} else {
+				if entry.planned_completion != Some(completion.message_id) {
+					return Err(Error::Forbidden);
+				}
+				if !checked_thread {
+					let thread = access.thread(run.thread_id).await?;
+					access.require(&thread, "thread.read").await?;
+					checked_thread = true;
+				}
+			}
+			seen.insert(entry.id);
+			collected.push(entry);
+		}
+	}
+
+	let mut attachments = Vec::with_capacity(collected.len());
+	for entry in collected {
+		let bytes = u64::try_from(entry.size_bytes).map_err(|_| Error::Forbidden)?;
+		if let Some(object_id) = entry.object_id {
+			let verified: Option<(String, i64)> = crate::database::native::query_as(
+				&Query::select()
+					.columns(["digest", "size"].map(Alias::new))
+					.from(Alias::new("core_objects"))
+					.and_where(Expr::col("id").eq(Expr::value(object_id)))
+					.and_where(Expr::col("tenant").eq(tenant))
+					.to_string(PostgresQueryBuilder),
+			)
+			.columns(&["digest", "size"])
+			.fetch_optional(&mut **access.tx)
+			.await?;
+			if verified != Some((entry.sha256, entry.size_bytes)) {
+				return Err(Error::Forbidden);
+			}
+		} else if !entry.has_content {
+			return Err(Error::Forbidden);
+		}
+		attachments.push(Attachment {
+			name: entry.filename,
+			bytes,
+		});
+	}
+	Ok(attachments)
+}
+
+async fn ensure_operation_output_object(
+	access: &mut Access,
+	file_id: Uuid,
+	area_id: Uuid,
+) -> Result<()> {
+	let stored_area: Option<Option<Uuid>> = crate::database::native::query_scalar(
+		&Query::select()
+			.column(Alias::new("area_id"))
+			.from(Alias::new("core_objects"))
+			.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
+			.and_where(Expr::col("id").eq(Expr::value(file_id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **access.tx)
+	.await?;
+	match stored_area {
+		Some(None) => Ok(()),
+		Some(Some(found)) if found == area_id => Ok(()),
+		_ => Err(Error::Forbidden),
+	}
+}
+
+async fn command_runs(
+	store: &Store,
+	access: &mut Access,
+	run: &Run,
+) -> Result<BTreeMap<Uuid, Uuid>> {
+	let mut runs = BTreeMap::from([(run.id, run.thread_id)]);
+	if run.agent_id != aidash_domain::tool::conductor::ID
+		|| !run.is_local(store.deployment.as_str())
+	{
+		return Ok(runs);
+	}
+
+	// Subnode Tasks live on their own Threads. The durable Task origin ties
+	// them to the specific Conductor Run that delegated the work.
+	let tasks = Query::select()
+		.column("task_id")
+		.from("authorization_task_origins")
+		.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
+		.and_where(Expr::col("source_run_id").eq(Expr::value(run.id)))
+		.and_where(Expr::col("federated").eq(false))
+		.to_owned();
+	let delegated: Vec<RunMetadata> = crate::database::query_as(
+		&Query::select()
+			.expr(Expr::col(ColumnRef::Asterisk))
+			.from("task_executions")
+			.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
+			.and_where(Expr::col("task_id").in_subquery(tasks))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(&mut **access.tx)
+	.await?;
+	for child in delegated {
+		if child.is_local(store.deployment.as_str()) && access.run_visible(&child).await? {
+			runs.insert(child.id, child.thread_id);
+		}
+	}
+	Ok(runs)
 }
 
 async fn shell_result(
 	store: &Store,
 	access: &mut Access,
 	run: &Run,
+	evidence_runs: &BTreeMap<Uuid, Uuid>,
 	span: &str,
 	include_output: bool,
 ) -> Result<Option<CommandResult>> {
+	let Some((operation, _)) = latest_shell_operation(access, evidence_runs, span).await? else {
+		return Ok(None);
+	};
+	if operation.run_id != run.id {
+		AuthorizationRunRead::record_sources(
+			&mut **access.tx,
+			run.id,
+			evidence_runs[&operation.run_id],
+			&[("run".into(), operation.run_id)],
+		)
+		.await?;
+	}
+	Ok(Some(
+		shell_observation(store, access, run, &operation, include_output, false).await?,
+	))
+}
+
+async fn latest_shell_operation(
+	access: &mut Access,
+	evidence_runs: &BTreeMap<Uuid, Uuid>,
+	span: &str,
+) -> Result<Option<(Operation, DateTime<Utc>)>> {
 	let command_text = Expr::col("input").binary(
 		BinOper::PgOperator(PgBinOper::JsonGetAsText),
 		Expr::value("command"),
@@ -100,12 +699,12 @@ async fn shell_result(
 		vec![command_text, Expr::value(" \t\r\n").into()],
 	)
 	.eq(span.trim_matches([' ', '\t', '\r', '\n']));
-	let operation: Option<Operation> = crate::database::native::query_as(
+	let row = crate::database::native::query(
 		&Query::select()
 			.expr(Expr::col(ColumnRef::Asterisk))
 			.from(Alias::new("core_operations"))
 			.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
-			.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+			.and_where(Expr::col("run_id").is_in(evidence_runs.keys().copied().map(Expr::value)))
 			.and_where(Expr::col("kind").eq(aidash_application::capabilities::pod::SHELL))
 			.and_where(matches_command)
 			.order_by(Alias::new("created_at"), Order::Desc)
@@ -115,20 +714,40 @@ async fn shell_result(
 	)
 	.fetch_optional(&mut **access.tx)
 	.await?;
-	let Some(operation) = operation else {
+	let Some(row) = row else {
 		return Ok(None);
 	};
+	let operation = Operation::decode(&row, &[])?;
+	let created_at: DateTime<Utc> = row.try_get("created_at")?;
+	Ok(Some((operation, created_at)))
+}
+
+async fn shell_observation(
+	store: &Store,
+	access: &mut Access,
+	run: &Run,
+	operation: &Operation,
+	include_output: bool,
+	verify_output_area: bool,
+) -> Result<CommandResult> {
 	let command = operation.input["command"]
 		.as_str()
 		.unwrap_or_default()
 		.to_owned();
 	let exit_code = operation.result["exit_code"].as_i64();
 	if !include_output {
-		return Ok(Some(CommandResult::new(command, exit_code, "")));
+		return Ok(CommandResult::new(command, exit_code, ""));
 	}
-	if let Some(output_file) = operation.result.get("output_file") {
+	if let Some(output_file) = operation
+		.result
+		.get("output_file")
+		.filter(|value| !value.is_null())
+	{
 		use crate::apps::execution::capabilities::serializers::contracts::FileEntry;
 		let file: FileEntry = serde_json::from_value(output_file.clone())?;
+		if verify_output_area {
+			ensure_operation_output_object(access, file.file_id, operation.area_id).await?;
+		}
 		let edge = evidence::OUTPUT_EDGE_BYTES as u64;
 		if file.size > 2 * edge {
 			let head = store
@@ -139,12 +758,14 @@ async fn shell_result(
 				.capabilities
 				.read_range(access, &file, file.size - edge - 3, edge + 3)
 				.await?;
-			return Ok(Some(CommandResult::with_cut(
+			let mut result = CommandResult::with_cut(
 				command,
 				exit_code,
 				&String::from_utf8_lossy(&head),
 				&String::from_utf8_lossy(&tail),
-			)));
+			);
+			result.runner_output_incomplete = operation.result["truncated"] == true;
+			return Ok(result);
 		}
 	}
 	let mut scope = super::files::Scope {
@@ -158,5 +779,8 @@ async fn shell_result(
 	let output = String::from_utf8_lossy(&bytes);
 	let mut result = CommandResult::new(command, exit_code, &output);
 	result.runner_output_incomplete = offset != 0 || operation.result["truncated"] == true;
-	Ok(Some(result))
+	Ok(result)
 }
+
+#[cfg(test)]
+mod tests;

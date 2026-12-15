@@ -406,16 +406,16 @@ impl TunnelManager {
 	#[cfg(test)]
 	fn try_acquire(&self, scope: &ScopeSettings) -> Option<TunnelPermit> {
 		let mut counts = self.capacity.counts.lock().unwrap();
-		self.try_admit(&mut counts, scope, None).unwrap()
+		self.try_admit(&mut counts, &scope.id, None).unwrap()
 	}
 
 	fn try_admit(
 		&self,
 		counts: &mut CapacityCounts,
-		scope: &ScopeSettings,
+		scope: &aidash_domain::egress::ScopeId,
 		ticket: Option<uuid::Uuid>,
 	) -> Result<Option<TunnelPermit>, Stopped> {
-		let tenant = &scope.id.tenant;
+		let tenant = &scope.tenant;
 		let open = counts.open.get(tenant).copied().unwrap_or(0);
 		// Comparing to the floored mean is exact for integer connection counts.
 		let over_share = open > counts.total / counts.open.len().max(1);
@@ -452,6 +452,14 @@ impl TunnelManager {
 		scope: &ScopeSettings,
 		watch: impl FnOnce() -> Option<tokio::sync::watch::Receiver<Option<Stopped>>>,
 	) -> Result<(TunnelPermit, std::time::Duration), Stopped> {
+		self.acquire_watched_for(&scope.id, watch).await
+	}
+
+	pub(super) async fn acquire_watched_for(
+		&self,
+		scope: &aidash_domain::egress::ScopeId,
+		watch: impl FnOnce() -> Option<tokio::sync::watch::Receiver<Option<Stopped>>>,
+	) -> Result<(TunnelPermit, std::time::Duration), Stopped> {
 		let mut stopping = self.stopping.clone();
 		let shutdown = (hyper::StatusCode::SERVICE_UNAVAILABLE, "egress_stopping");
 		if is_stopping(&stopping) {
@@ -464,17 +472,17 @@ impl TunnelManager {
 				return Ok((permit, std::time::Duration::ZERO));
 			}
 			let ticket = uuid::Uuid::new_v4();
-			*counts.waiting.entry(scope.id.clone()).or_default() += 1;
+			*counts.waiting.entry(scope.clone()).or_default() += 1;
 			counts
 				.queue
-				.entry(scope.id.tenant.clone())
+				.entry(scope.tenant.clone())
 				.or_default()
 				.push_back(ticket);
 			counts.waiting_total += 1;
 			metrics::gauge!("aidash_egress_waiting_connections").set(counts.waiting_total as f64);
 			WaitTurn {
 				capacity: self.capacity.clone(),
-				scope: scope.id.clone(),
+				scope: scope.clone(),
 				ticket,
 			}
 		};
@@ -2001,6 +2009,7 @@ async fn forward_http(
 #[cfg(test)]
 mod tests {
 	use aidash_application::egress::{EgressScopes, ScopeSettings, test_support::MemoryScopes};
+	use aidash_application::upstream::Service;
 	use aidash_domain::egress::{AllowedHosts, AnomalyRule, DailyBudget, ScopeId};
 	use std::sync::{Arc, atomic::Ordering};
 	use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2469,8 +2478,10 @@ mod tests {
 				})
 				.is_ok()
 			{
-				return Err(aidash_application::Error::External(
-					"temporary audit failure".into(),
+				return Err(aidash_application::Error::upstream(
+					Service::Egress,
+					"call Egress gateway",
+					"temporary audit failure",
 				));
 			}
 			self.0.record(r).await
@@ -3925,9 +3936,11 @@ mod tests {
 	impl EgressScopes for FaultyScopes {
 		async fn resolve(&self, c: &str) -> aidash_application::Result<ScopeSettings> {
 			if self.resolve_fails {
-				return Err(aidash_application::Error::External(format!(
-					"pool timed out resolving {c}"
-				)));
+				return Err(aidash_application::Error::upstream(
+					Service::Egress,
+					"call Egress gateway",
+					format!("pool timed out resolving {c}"),
+				));
 			}
 			self.memory.resolve(c).await
 		}
@@ -3968,8 +3981,10 @@ mod tests {
 				})
 				.is_ok();
 			if self.debit_fails || failing {
-				return Err(aidash_application::Error::External(
-					"pool timed out debiting".into(),
+				return Err(aidash_application::Error::upstream(
+					Service::Egress,
+					"call Egress gateway",
+					"pool timed out debiting",
 				));
 			}
 			self.memory.debit(s, d, n, day, reservation).await
@@ -3982,8 +3997,10 @@ mod tests {
 			day: chrono::NaiveDate,
 		) -> aidash_application::Result<()> {
 			if self.refund_fails {
-				return Err(aidash_application::Error::External(
-					"pool timed out refunding".into(),
+				return Err(aidash_application::Error::upstream(
+					Service::Egress,
+					"call Egress gateway",
+					"pool timed out refunding",
 				));
 			}
 			self.memory.refund(s, d, n, day).await
@@ -3996,10 +4013,11 @@ mod tests {
 				return std::future::pending().await;
 			}
 			if (self.record_fails)(&r) {
-				return Err(aidash_application::Error::External(format!(
-					"pool timed out recording {}",
-					r.host
-				)));
+				return Err(aidash_application::Error::upstream(
+					Service::Egress,
+					"call Egress gateway",
+					format!("pool timed out recording {}", r.host),
+				));
 			}
 			self.memory.record(r).await
 		}

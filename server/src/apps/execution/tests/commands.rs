@@ -188,7 +188,7 @@ async fn activation_provision_uses_composed_target_without_unrelated_runtime_set
 	let (_container, url) = nats_container.await;
 
 	let configured_url = if matches!(source, "legacy" | "composed" | "dedicated") {
-		"nats://127.0.0.1:1"
+		"tls://127.0.0.1:1"
 	} else {
 		&url
 	};
@@ -200,7 +200,6 @@ async fn activation_provision_uses_composed_target_without_unrelated_runtime_set
 id = "aidash://file-target"
 nats_url = "{configured_url}"
 endpoint = "${{UNAVAILABLE_ENDPOINT}}"
-api_token = "${{UNAVAILABLE_API_TOKEN}}"
 [core]
 secret_key = "${{UNAVAILABLE_CORE_SECRET}}"
 "#
@@ -215,7 +214,9 @@ secret_key = "${{UNAVAILABLE_CORE_SECRET}}"
 			..Default::default()
 		},
 	);
-	let nats = async_nats::connect(&url).await.unwrap();
+	let nats = aidash_integrations::nats::connection::connect(&url)
+		.await
+		.unwrap();
 	let jetstream = async_nats::jetstream::new(nats);
 	for binary in [env!("CARGO_BIN_EXE_manage"), env!("CARGO_BIN_EXE_aidash")] {
 		let mut command = Command::new(binary);
@@ -336,44 +337,7 @@ async fn migration_seed_command_detects_drift_and_regenerates_only_owned_assets(
 	// Arrange: command selection must not deserialize unrelated invalid settings.
 	std::fs::write(temp_dir.path().join("base.toml"), "invalid TOML!").unwrap();
 	let root = temp_dir.path().join("migrations");
-	let mut paths = ["federation", "marketplace"]
-		.into_iter()
-		.flat_map(|app| {
-			["forward", "backward"]
-				.into_iter()
-				.map(move |direction| format!("{app}/sql/{direction}/0005_seed.sql"))
-		})
-		.collect::<Vec<_>>();
-	for migration in [
-		"0021_conversation_scratch_space",
-		"0024_workspace_scratch_space",
-	] {
-		paths.extend(
-			["forward", "backward"]
-				.map(|direction| format!("workspaces/sql/{direction}/{migration}.sql")),
-		);
-	}
-	for migration in ["0067_scratch_member_policy", "0080_schedule_member_policy"] {
-		paths.extend(
-			["forward", "backward"]
-				.map(|direction| format!("identity/sql/{direction}/{migration}.sql")),
-		);
-	}
-	paths.extend([
-		"execution/sql/forward/0090_run_created_at.sql".to_owned(),
-		"execution/sql/backward/0090_run_created_at.sql".to_owned(),
-		"identity/sql/forward/0110_reply_thread_modes.sql".to_owned(),
-		"execution/sql/forward/0148_duplicate_areas.sql".to_owned(),
-	]);
-	for (app, migration) in [
-		("registry", "0083_keyless_openai_compatible"),
-		("knowledge", "0061_keyless_openai_compatible"),
-	] {
-		paths.extend(
-			["forward", "backward"]
-				.map(|direction| format!("{app}/sql/{direction}/{migration}.sql")),
-		);
-	}
+	let paths = aidash_server::apps::operations::services::migration_seeds::asset_paths();
 	for path in &paths {
 		let path = root.join(path);
 		std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -408,9 +372,10 @@ async fn migration_seed_command_detects_drift_and_regenerates_only_owned_assets(
 			"unrelated history"
 		);
 		if !success {
+			let stderr = String::from_utf8_lossy(&output.stderr);
 			assert!(
-				String::from_utf8_lossy(&output.stderr)
-					.contains("differs from its Reinhardt Query builder")
+				stderr.contains("differs from its Reinhardt Query builder"),
+				"{stderr}"
 			);
 			for path in &paths {
 				assert_eq!(
@@ -420,4 +385,46 @@ async fn migration_seed_command_detects_drift_and_regenerates_only_owned_assets(
 			}
 		}
 	}
+}
+
+#[rstest]
+#[case::password("NATS_URL", "tls://user:canary@localhost:4222")]
+#[case::plain("NATS_URL", "nats://localhost:4222")]
+#[case::override_url("AIDASH_ACTIVATION_NATS_URL", "tls://canary@localhost:4222")]
+#[case::override_scheme("AIDASH_ACTIVATION_NATS_URL", "ws://localhost")]
+#[tokio::test]
+async fn invalid_broker_configuration_exits_before_database_startup(
+	#[future(awt)]
+	#[from(management_process)]
+	_process_slot: tokio::sync::SemaphorePermit<'static>,
+	temp_dir: TempDir,
+	#[case] variable: &str,
+	#[case] value: &str,
+) {
+	let mut command = Command::new(env!("CARGO_BIN_EXE_aidash"));
+	command
+		.arg("worker")
+		.env_clear()
+		.env("REINHARDT_SETTINGS_DIR", temp_dir.path())
+		.env(
+			"REINHARDT_SECRET_KEY",
+			"test-runtime-only-signing-key-not-real",
+		)
+		.env("AIDASH_DEPLOYMENT_ID", "aidash://invalid-broker")
+		.env("AIDASH_ENDPOINT", "http://127.0.0.1:0")
+		.env("DATABASE_URL", "postgres://aidash_worker@127.0.0.1:1/test")
+		.env(variable, value)
+		.current_dir(temp_dir.path())
+		.kill_on_drop(true);
+	let output = tokio::time::timeout(std::time::Duration::from_secs(15), command.output())
+		.await
+		.unwrap()
+		.unwrap();
+	let error = String::from_utf8_lossy(&output.stderr);
+	assert!(!output.status.success());
+	assert!(
+		error.contains("NATS requires a verified TLS address"),
+		"{error}"
+	);
+	assert!(!error.contains("canary"));
 }

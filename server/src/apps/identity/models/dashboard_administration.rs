@@ -1036,6 +1036,7 @@ impl DashboardIdentity {
 
 	/// Applies [`Self::enforce_display_retention`] to one External Identity.
 	/// Retention reads the identity's Mappings in every Tenant.
+	#[tracing::instrument(skip_all)]
 	pub(crate) async fn enforce_identity_retention(
 		db: &Pool,
 		identity: Uuid,
@@ -1043,12 +1044,39 @@ impl DashboardIdentity {
 	) -> Result<()> {
 		let scope = TenancyScope::Deployment(DeploymentScopeReason::Retention);
 		db.atomic(&scope, async |tx| {
+			let row = Self::objects()
+				.filter(Self::field_id().eq(identity))
+				.all_with_db(tx)
+				.await?
+				.pop();
+			let Some(row) = row else { return Ok(()) };
+			let now = database_time(tx).await?;
+			let overdue = DashboardRegistrationRequest::objects()
+				.filter(DashboardRegistrationRequest::field_identity_id().eq(identity))
+				.filter(DashboardRegistrationRequest::field_status().eq("pending"))
+				.filter(DashboardRegistrationRequest::field_expires_at().lte(now))
+				.exists_with_db(tx)
+				.await?;
+			let display_absent = row.verified_email.is_none() && row.display_name.is_none();
+			if !overdue
+				&& (display_absent
+					|| (row.disabled_at.is_none()
+						&& Self::retains_display(tx, &row, idle_seconds).await?))
+			{
+				return Ok(());
+			}
+			// Expiry and erasure are rechecked under the existing exclusive lock.
+			let lock_started = std::time::Instant::now();
 			Self::objects()
 				.filter(Self::field_id().eq(identity))
 				.select_for_update()
 				.all_with_executor(tx)
 				.await
 				.map_err(FrameworkError::from)?;
+			tracing::debug!(
+				wait_ms = lock_started.elapsed().as_millis() as u64,
+				"dashboard identity retention lock acquired"
+			);
 			let now = database_time(tx).await?;
 			DashboardRegistrationRequest::objects()
 				.filter(DashboardRegistrationRequest::field_identity_id().eq(identity))

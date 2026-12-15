@@ -27,8 +27,10 @@ python3 scripts/evaluate-capability-exposure.py \
 ```
 
 Supply the bearer token in `AIDASH_EVALUATION_TOKEN`, or name another variable
-with `--token-env`. Registry writes are Deployment Administrator-only, so it must be the
-Deployment Administrator token. The token is never copied into the report. The output file is
+with `--token-env`. Use a Tenant subject authorized to register the fixtures,
+start Node Threads, and claim their Tasks for the fixture Agents. The runner
+uses the Tenant's default Node unless you supply `--node-name`. The token is
+never copied into the report. The output file is
 created exclusively with mode 0600 and contains raw Task text, tool arguments
 and model-visible results.
 

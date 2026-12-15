@@ -88,7 +88,7 @@ impl AuditRepository for Repository {
 		assert_eq!(id, Uuid::from_u128(99));
 		self.state.lock().unwrap().calls.push("incident_events");
 		if self.incident_failure {
-			return Err(Error::External("incident unavailable".into()));
+			return Err(Error::Internal("incident unavailable".into()));
 		}
 		if self.incident_denied {
 			return Err(Error::Forbidden);
@@ -393,7 +393,7 @@ async fn incident_storage_failure_is_not_silently_classified_as_hidden_history()
 			}
 		)
 		.await,
-		Err(Error::External(_))
+		Err(Error::Internal(_))
 	));
 	assert!(repo.state.lock().unwrap().committed);
 }

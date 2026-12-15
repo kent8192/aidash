@@ -234,9 +234,12 @@ class Campaign:
         started = time.monotonic()
         try:
             token = self.token
-            thread = self.api.post("/api/threads", {"title": f"{self.experiment.prefix} {case['id']} {arm} "
-                                                             f"r{repeat}"},
-                                   token)["id"]
+            opened = self.api.post("/api/threads", {
+                "title": f"{self.experiment.prefix} {case['id']} {arm} r{repeat}",
+                "request": case["prompt"], "target_kind": "node",
+                "target": {"id": self.experiment.default_node(), "version": "1"},
+            }, token)
+            thread = opened["id"]
             record["thread"] = thread
             self.api.post(f"/api/threads/{thread}/semantic/index", {"expected_revision": 0, "spec": {
                 "embedding": self.embedding, "vector": {"provider": "postgres", "endpoint": "local",
@@ -249,9 +252,7 @@ class Campaign:
                                         {"agent": seeding["agent"]}, token)
             bank = participant["bank"]
             ids, revisions, deleted = self.seed_units(thread, provider, bank, case)
-            created = self.api.post(f"/api/threads/{thread}/tasks", {
-                "title": f"Memory supply: {case['id']}", "description": case["prompt"], "requirements": {},
-                "dependencies": [], "parent_id": None}, token)
+            created = opened["task"]
             task = created["id"]
             revision = created.get("revision", 0)
             if arm != "none":

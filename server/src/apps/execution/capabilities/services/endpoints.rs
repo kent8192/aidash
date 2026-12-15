@@ -185,7 +185,10 @@ async fn dispatch(
 	let (mut access, run) = run_access(&f, actor, id).await?;
 	let result = async {
 		if access.snapshot.revision != policy_revision {
-			return Err(Error::Forbidden);
+			return Err(
+				aidash_application::capabilities::files::scratch_policy_changed(run.id, name)
+					.into(),
+			);
 		}
 		if writes {
 			subnodes::require_writable(access.tx.native_mut(), run.thread_id).await?;
@@ -243,7 +246,7 @@ pub(crate) async fn session(f: Federation, actor: Actor, id: Uuid) -> Result<Ses
 	access.finish(result).await
 }
 /// The Run just admitted for `task` in this transaction.
-async fn run_of_task(access: &mut Access, task: Uuid) -> Result<Run> {
+pub(crate) async fn run_of_task(access: &mut Access, task: Uuid) -> Result<Run> {
 	aidash_server::database::query_as(
 		&sessions::select("task_executions")
 			.and_where(Expr::col(Alias::new("task_id")).eq(Expr::value(task)))
@@ -966,8 +969,10 @@ pub(crate) async fn command_output_download(
 				.await?;
 		if operation.run_id != run.id
 			|| operation.principal != access.identity.subject
-			|| !matches!(operation.kind.as_str(), "shell" | "code_interpreter")
-		{
+			|| !matches!(
+				operation.kind.as_str(),
+				"shell" | "code_interpreter" | "document"
+			) {
 			return Err(Error::NotFound("command output unavailable".into()));
 		}
 		let mut files = serde_json::from_value::<Vec<FileEntry>>(

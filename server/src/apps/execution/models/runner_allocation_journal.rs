@@ -49,9 +49,9 @@ pub(crate) async fn confirm(pool: &Pool, deployment: &DeploymentId, instance: Uu
 			.await
 			.map_err(FrameworkError::from)?
 			.pop()
-			.ok_or_else(|| Error::External("allocation journal pin unavailable".into()))?;
+			.ok_or_else(|| Error::Internal("allocation journal pin unavailable".into()))?;
 		if pinned.runner_instance != instance {
-			return Err(Error::External(
+			return Err(Error::Internal(
 				"allocation journal identity changed; restore the pinned journal".into(),
 			));
 		}

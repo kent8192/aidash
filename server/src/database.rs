@@ -1,8 +1,10 @@
 //! Database-boundary compatibility for the pinned Reinhardt revision.
 pub mod admission;
 pub mod authority_change;
+pub(crate) mod cells;
 pub mod classification;
 pub(crate) mod fair_share;
+pub(crate) mod gateway_locks;
 pub mod limits;
 pub mod native;
 pub mod policy;
@@ -12,7 +14,8 @@ pub mod runtime;
 pub mod scope;
 pub mod setup_roles;
 pub mod visibility;
-pub use records::Record;
+pub(crate) mod workload;
+pub use records::{RUN_METADATA_COLUMNS, Record};
 mod projections;
 pub use projections::query_as;
 use uuid::Uuid;

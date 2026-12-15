@@ -4,7 +4,7 @@ mod review;
 use crate::{
 	Error, Result, apps::identity::services::configurator::Caller, federation::Federation,
 };
-use aidash_application::tools::configurator::route;
+use aidash_application::tools::configurator::{normalize_nodes, route};
 use aidash_domain::{Run, tool::configurator::permits};
 use futures_util::StreamExt;
 use reinhardt::{InjectionContext, Request, http::Handler};
@@ -73,7 +73,7 @@ impl Api<'_> {
 			.store
 			.http_services
 			.upgrade()
-			.ok_or_else(|| Error::External("HTTP services unavailable".into()))?;
+			.ok_or_else(|| Error::Unavailable("HTTP services unavailable".into()))?;
 		let context = Arc::new(InjectionContext::builder(services).build());
 		request.set_di_context(context.clone());
 		let router = crate::routes().into_server().with_di_context(context);
@@ -102,7 +102,7 @@ impl Api<'_> {
 				let mut bytes = response.body.to_vec();
 				if let Some(mut stream) = response.take_stream_body() {
 					while let Some(chunk) = stream.next().await {
-						let chunk = chunk.map_err(|error| Error::External(error.to_string()))?;
+						let chunk = chunk.map_err(|error| Error::Internal(error.to_string()))?;
 						if bytes.len().saturating_add(chunk.len()) > MAX_JSON_BYTES {
 							return Err(Error::Invalid("API response exceeds 8 MiB".into()));
 						}
@@ -480,11 +480,17 @@ fn append(config: &mut Value, field: &str, value: Value) -> Result<()> {
 	Ok(())
 }
 
-pub(super) async fn execute(f: &Federation, run: &Run, name: &str, input: Value) -> Result<Value> {
+pub(super) async fn execute(
+	f: &Federation,
+	run: &Run,
+	name: &str,
+	mut input: Value,
+) -> Result<Value> {
 	let api = Api {
 		runtime: f,
 		caller: Caller::from_run(f, run).await?,
 	};
+	normalize_nodes(&f.store.deployment, name, &mut input)?;
 	match name {
 		"aidash_api" => {
 			api.call(

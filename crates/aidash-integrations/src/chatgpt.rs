@@ -1,6 +1,7 @@
 //! Sign in with ChatGPT's OAuth endpoints and plan model list (#159). Token
 //! responses carry Plan Tokens, so bodies are never logged or copied into
 //! errors; only fixed reasons leave this module.
+use aidash_application::upstream::Service;
 use aidash_application::{
 	Error, Result,
 	plan_connections::{Authorization, ExchangeRequest, Issued, RefreshFailure},
@@ -179,7 +180,11 @@ fn instant(value: &serde_json::Value) -> Option<DateTime<Utc>> {
 }
 
 fn unavailable() -> Error {
-	Error::External("Sign in with ChatGPT is temporarily unavailable".into())
+	Error::upstream(
+		Service::ModelProvider,
+		"sign in with ChatGPT",
+		"Sign in with ChatGPT is temporarily unavailable",
+	)
 }
 fn rejected() -> Error {
 	Error::Invalid("Sign in with ChatGPT rejected the authorization".into())
@@ -249,7 +254,7 @@ impl Authorization for ChatgptAuthorization {
 			.map_err(|error| match error {
 				// The signing keys could not be read: retryable, never a verdict
 				// on the authorization itself.
-				Error::External(_) => unavailable(),
+				Error::Upstream(_) | Error::Internal(_) | Error::Unavailable(_) => unavailable(),
 				_ => Error::Unauthorized,
 			})?;
 		let mut validation = Validation::new(Algorithm::RS256);

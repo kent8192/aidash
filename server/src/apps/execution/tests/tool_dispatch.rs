@@ -204,7 +204,7 @@ fn not_delivered(result: aidash_server::Result<Value>) -> Option<Duration> {
 /// Uncertain: the request may have taken effect and no answer arrived.
 fn uncertain(result: aidash_server::Result<Value>) {
 	match result {
-		Err(aidash_server::Error::External(_)) => {}
+		Err(aidash_server::Error::Upstream(_)) => {}
 		other => panic!("expected an Uncertain call, got {other:?}"),
 	}
 }
@@ -415,8 +415,11 @@ async fn brokered_run_calls_never_fall_back_and_only_expose_public_error_details
 		let tool = d.tool("brokered_tool", transport);
 		let error = d.call(&tool, json!({}), path).await.unwrap_err();
 		match error {
-			aidash_server::Error::Invalid(message) | aidash_server::Error::External(message) => {
+			aidash_server::Error::Invalid(message) => {
 				assert_eq!(message.as_str(), expected);
+			}
+			aidash_server::Error::Upstream(failure) => {
+				assert_eq!(failure.to_string(), expected);
 			}
 			other => panic!("unexpected refusal for {path}: {other:?}"),
 		}

@@ -431,11 +431,12 @@ def run_task(api, experiment, planned, repeat, agent_ref, fixture=None, usage_re
     try:
         try:
             title = f"{experiment.prefix} {task['id']} {planned['label']} r{repeat}"
-            thread = bounded.post("/api/threads", {"title": title}, token)["id"]
-            observation["thread"] = thread
-            created = bounded.post(f"/api/threads/{thread}/tasks", {
-                "title": task["title"], "description": task_description(planned["corpus"], task), "requirements": {},
-                "dependencies": [], "parent_id": None}, token)
+            opened = bounded.post("/api/threads", {
+                "title": title, "request": task_description(planned["corpus"], task),
+                "target_kind": "node", "target": {"id": experiment.default_node(), "version": "1"},
+            }, token)
+            observation["thread"] = opened["id"]
+            created = opened["task"]
             task_uuid = created["id"]
             if fixture is not None:
                 fixture.register(task_uuid, task, f"{task['id']}/{planned['comparison']['id']}/{planned['arm']}/{repeat}")

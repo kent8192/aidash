@@ -25,7 +25,7 @@ impl Configuration {
 	fn touch(&self, name: &'static str) -> Result<()> {
 		self.calls.lock().unwrap().push(name);
 		if self.fail == Some(name) {
-			return Err(Error::External(name.into()));
+			return Err(Error::Internal(name.into()));
 		}
 		Ok(())
 	}

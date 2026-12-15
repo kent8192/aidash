@@ -15,7 +15,31 @@ pub async fn admit(
 	agent: &EntityRef,
 	delegation: bool,
 ) -> Result<Task> {
+	admit_pinned(scope, task_id, revision, agent, delegation)
+		.await
+		.map(|(task, _)| task)
+}
+
+async fn admit_pinned(
+	scope: &mut dyn ExecutionAdmissionSession,
+	task_id: Uuid,
+	revision: Option<i64>,
+	requested: &EntityRef,
+	delegation: bool,
+) -> Result<(Task, EntityRef)> {
 	let task = scope.task(task_id).await?.ok_or(Error::Forbidden)?;
+	let agent = if requested.is_latest() {
+		let thread = scope.thread(task.thread_id).await?;
+		scope.set_context(thread.attributes.clone());
+		let resource = scope.task_resource(&task).await?;
+		scope.require(&resource, "task.read").await?;
+		scope.require(&thread, "thread.read").await?;
+		scope.thread_node(task.thread_id).await?;
+		scope.latest_executor(requested).await?
+	} else {
+		requested.clone()
+	};
+	let agent = &agent;
 	scope.subnode_admission(&task, agent).await?;
 	let inherited = super::inherit(scope, task_id).await?;
 	if agent.id == crate::registry::system::configurator::ID {
@@ -55,9 +79,27 @@ pub async fn admit(
 	let node = scope.thread_node(task.thread_id).await?;
 	let subject = qualified_agent(&node, &agent.id, &agent.version);
 	super::require_agent(scope.bundle(), &subject)?;
-	let mut subjects = scope.subjects().to_vec();
-	subjects.push(subject.clone());
-	scope.set_subjects(subjects);
+	if agent.id == crate::registry::system::conductor::ID {
+		let identity = scope.identity();
+		if agent.version != crate::registry::system::conductor::VERSION
+			|| task.parent_id.is_some()
+			|| inherited != super::Inherited::None
+			|| scope.subjects() != [identity.subject.clone()]
+			|| thread.attributes["conducted"] != true
+			|| thread.attributes["owner"].as_str() != Some(&identity.subject)
+			|| scope
+				.bundle()
+				.subjects
+				.get(&identity.subject)
+				.is_none_or(|s| s.kind != aidash_domain::policy::SubjectKind::User)
+		{
+			return Err(Error::Forbidden);
+		}
+	} else {
+		let mut subjects = scope.subjects().to_vec();
+		subjects.push(subject.clone());
+		scope.set_subjects(subjects);
+	}
 	scope.require(&thread, "thread.read").await?;
 	let entry = scope.executable_entry(agent).await?;
 	if !scope.active_installation(&entry).await? {
@@ -105,15 +147,15 @@ pub async fn admit(
 	scope
 		.admit_thread(&task, run_id, thread, &config, &agent.id)
 		.await?;
-	Ok(claimed)
+	Ok((claimed, EntityRef::from(&entry)))
 }
 pub async fn delegate(
 	scope: &mut dyn ExecutionAdmissionSession,
 	task: Uuid,
 	agent: &EntityRef,
 ) -> Result<Delegation> {
-	let admitted = admit(scope, task, None, agent, true).await?;
-	let delegation = scope.local_delegation(task, agent).await?;
+	let (admitted, exact) = admit_pinned(scope, task, None, agent, true).await?;
+	let delegation = scope.local_delegation(task, &exact).await?;
 	scope
 		.delegation_event(admitted.thread_id, &delegation)
 		.await?;

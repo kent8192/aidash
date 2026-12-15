@@ -138,7 +138,9 @@ impl ThreadProjection for Reads<'_> {
 			Ok(rows)
 		}
 		.await;
-		result.map_err(Into::into)
+		let rows: Vec<Task> = result.map_err(aidash_application::Error::from)?;
+		self.prepare_task_rows(&rows).await?;
+		Ok(rows)
 	}
 	/// Inference markers are display-only; skipping them here also spares each
 	/// a full Run visibility evaluation per projection.
@@ -173,7 +175,12 @@ impl ThreadProjection for Reads<'_> {
 			Ok(rows)
 		}
 		.await;
-		result.map_err(Into::into)
+		let rows: Vec<Event> = result.map_err(aidash_application::Error::from)?;
+		if self.access.read_lookups.preload_rows {
+			self.access.ensure_state_preload().await?;
+			self.prepare_event_rows(&rows).await?;
+		}
+		Ok(rows)
 	}
 	async fn message_rows(&mut self, thread: Uuid, offset: u64) -> Result<Vec<Message>> {
 		let result: NativeResult<Vec<Message>> = async {
@@ -193,7 +200,11 @@ impl ThreadProjection for Reads<'_> {
 			Ok(rows)
 		}
 		.await;
-		result.map_err(Into::into)
+		let rows: Vec<Message> = result.map_err(aidash_application::Error::from)?;
+		if self.access.read_lookups.preload_rows {
+			self.access.prepare_state_messages(&rows).await?;
+		}
+		Ok(rows)
 	}
 	async fn thread_row(&mut self, id: Uuid) -> Result<Thread> {
 		let result: NativeResult<Thread> = async {
@@ -244,7 +255,91 @@ impl ThreadProjection for Reads<'_> {
 			})
 		}
 		.await;
-		result.map_err(Into::into)
+		let rows: Vec<Task> = result.map_err(aidash_application::Error::from)?;
+		self.prepare_task_rows(&rows).await?;
+		Ok(rows)
+	}
+}
+
+impl Reads<'_> {
+	/// The Thread detail read loads its Tasks' producers once for all of them.
+	async fn prepare_task_rows(&mut self, rows: &[Task]) -> Result<()> {
+		if !self.access.read_lookups.preload_rows {
+			return Ok(());
+		}
+		self.access.ensure_state_preload().await?;
+		self.access
+			.prepare_state_tasks(rows)
+			.await
+			.map_err(aidash_application::Error::from)
+	}
+	/// Load the raw rows the events in `rows` will ask about: their Threads, the
+	/// Runs they name and the Tasks of `task.*` events. Disclosure is unchanged;
+	/// this only replaces one read per row with one read per table.
+	pub(crate) async fn prepare_event_rows(&mut self, rows: &[Event]) -> Result<()> {
+		self.access
+			.prepare_state_threads(
+				&rows
+					.iter()
+					.filter_map(|row| row.thread_id)
+					.collect::<Vec<_>>(),
+			)
+			.await
+			.map_err(aidash_application::Error::from)?;
+		let ids: Vec<Uuid> = rows
+			.iter()
+			.filter_map(|event| {
+				event
+					.data
+					.get("run_id")
+					.or_else(|| {
+						(event.kind == "execution.created")
+							.then(|| event.data.get("id"))
+							.flatten()
+					})
+					.and_then(serde_json::Value::as_str)
+					.and_then(|id| Uuid::parse_str(id).ok())
+			})
+			.collect();
+		if !ids.is_empty() {
+			let query = Query::select()
+				.column(ColumnRef::Asterisk)
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col("id").is_in(ids.into_iter().map(Expr::value)))
+				.to_string(PostgresQueryBuilder);
+			let candidates: Vec<aidash_domain::RunMetadata> =
+				aidash_server::database::query_as(&query)
+					.fetch_all(&mut **self.access.tx)
+					.await
+					.map_err(aidash_application::Error::from)?;
+			self.access
+				.prepare_state_runs(&candidates)
+				.await
+				.map_err(aidash_application::Error::from)?;
+		}
+		let task_ids: Vec<Uuid> = rows
+			.iter()
+			.filter(|event| event.kind.starts_with("task."))
+			.filter_map(|event| {
+				let id = |value: &serde_json::Value| value.as_str().and_then(|id| id.parse().ok());
+				id(&event.data["task"]["id"])
+					.or_else(|| id(&event.data["task_id"]))
+					.or_else(|| id(&event.data["id"]))
+			})
+			.collect();
+		if !task_ids.is_empty() {
+			let tasks = crate::apps::workspaces::models::Task::read_many_in(
+				&mut **self.access.tx,
+				&task_ids,
+			)
+			.await
+			.map_err(aidash_application::Error::from)?;
+			self.access
+				.prepare_state_tasks(&tasks)
+				.await
+				.map_err(aidash_application::Error::from)?;
+		}
+		Ok(())
 	}
 }
 
@@ -304,71 +399,7 @@ pub(crate) async fn state_events(
 			.map_err(aidash_application::Error::from)?;
 		let exhausted = rows.len() < size;
 		scanned += rows.len();
-		reads
-			.access
-			.prepare_state_threads(
-				&rows
-					.iter()
-					.filter_map(|row| row.thread_id)
-					.collect::<Vec<_>>(),
-			)
-			.await
-			.map_err(aidash_application::Error::from)?;
-		let ids: Vec<Uuid> = rows
-			.iter()
-			.filter_map(|event| {
-				event
-					.data
-					.get("run_id")
-					.or_else(|| {
-						(event.kind == "execution.created")
-							.then(|| event.data.get("id"))
-							.flatten()
-					})
-					.and_then(serde_json::Value::as_str)
-					.and_then(|id| Uuid::parse_str(id).ok())
-			})
-			.collect();
-		if !ids.is_empty() {
-			let query = Query::select()
-				.column(ColumnRef::Asterisk)
-				.from(Alias::new("task_executions"))
-				.and_where(Expr::col("id").is_in(ids.into_iter().map(Expr::value)))
-				.to_string(PostgresQueryBuilder);
-			let candidates: Vec<aidash_domain::RunMetadata> =
-				aidash_server::database::query_as(&query)
-					.fetch_all(&mut **reads.access.tx)
-					.await
-					.map_err(aidash_application::Error::from)?;
-			reads
-				.access
-				.prepare_state_runs(&candidates)
-				.await
-				.map_err(aidash_application::Error::from)?;
-		}
-		let task_ids: Vec<Uuid> = rows
-			.iter()
-			.filter(|event| event.kind.starts_with("task."))
-			.filter_map(|event| {
-				let id = |value: &serde_json::Value| value.as_str().and_then(|id| id.parse().ok());
-				id(&event.data["task"]["id"])
-					.or_else(|| id(&event.data["task_id"]))
-					.or_else(|| id(&event.data["id"]))
-			})
-			.collect();
-		if !task_ids.is_empty() {
-			let tasks = crate::apps::workspaces::models::Task::read_many_in(
-				&mut **reads.access.tx,
-				&task_ids,
-			)
-			.await
-			.map_err(aidash_application::Error::from)?;
-			reads
-				.access
-				.prepare_state_tasks(&tasks)
-				.await
-				.map_err(aidash_application::Error::from)?;
-		}
+		reads.prepare_event_rows(&rows).await?;
 		let mut rows = rows.into_iter().peekable();
 		while let Some(row) = rows.next() {
 			cursor = row.sequence;

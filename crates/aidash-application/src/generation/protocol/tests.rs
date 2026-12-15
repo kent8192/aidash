@@ -120,6 +120,7 @@ fn world() -> World {
 		configuration_digest: digest(),
 	};
 	let description = Description {
+		node_handoff: None,
 		authorization_details: Vec::new(),
 		grant_id: Uuid::from_u128(104),
 		source_node: run.home_node.clone(),
@@ -244,7 +245,7 @@ impl World {
 			(state.failure == Some(name), state.pause == Some(name))
 		};
 		if fail {
-			return Err(Error::External(format!("{name} failed")));
+			return Err(Error::Internal(format!("{name} failed")));
 		}
 		if pause {
 			std::future::pending::<()>().await;
@@ -717,7 +718,7 @@ async fn reservation_failures_preserve_adapter_errors_and_no_charge(
 	world.0.lock().unwrap().failure = Some(failed);
 	assert!(
 		matches!(reserve(&world, "aidash://executor", world.input()).await,
-        Err(Error::External(message)) if message == format!("{failed} failed"))
+        Err(Error::Internal(message)) if message == format!("{failed} failed"))
 	);
 	let state = world.0.lock().unwrap();
 	assert_eq!((state.active, state.charges), (0, 0));
@@ -901,7 +902,7 @@ async fn admission_errors_preserve_the_failure_after_durable_abort(
 ) {
 	world.0.lock().unwrap().failure = Some(failed);
 	assert!(
-		matches!(admit_fixture(&world).await, Err(Error::External(message)) if message == format!("{failed} failed"))
+		matches!(admit_fixture(&world).await, Err(Error::Internal(message)) if message == format!("{failed} failed"))
 	);
 	let state = world.0.lock().unwrap();
 	assert_eq!(state.active, 0);

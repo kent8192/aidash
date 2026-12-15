@@ -7,6 +7,7 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use uuid::Uuid;
 pub struct AuthorityRecord {
+	pub conducted: bool,
 	pub revision: i64,
 	pub document: Value,
 	pub owner_subject: Option<String>,

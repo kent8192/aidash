@@ -735,7 +735,7 @@ async fn nested_embeddings_intersect_pinned_providers_and_charge_each_ancestor(
 			200
 		);
 	}
-	let (status, task) = common::post(&fixture.app, &fixture.token, &format!("/api/threads/{}/tasks", fixture.thread), json!({"title":"Child specialist","description":"Inherited embedding budget","requirements":{"capability":"semantic.research"}})).await;
+	let (status, task) = common::post(&fixture.app, &fixture.token, &format!("/api/threads/{}/tasks", fixture.thread), json!({"title":"Child specialist","description":"Inherited embedding budget","parent_id":parent_run.task_id,"requirements":{"capability":"semantic.research"}})).await;
 	assert_eq!(status, 200);
 	let task: Uuid = task["id"].as_str().unwrap().parse().unwrap();
 	// This is the trusted origin produced by task_create, whose worker
@@ -1131,7 +1131,7 @@ async fn native_shared_synthesis_preserves_published_origins_and_unions_nested_b
 		)
 		.await
 		.unwrap();
-	let (status, task) = common::post(&fixture.app, &fixture.token, &format!("/api/threads/{}/tasks", fixture.thread), json!({"title":"Nested memory author / 入れ子の記憶作成者","description":"Keep origin lineage","requirements":{"capability":"semantic.research"}})).await;
+	let (status, task) = common::post(&fixture.app, &fixture.token, &format!("/api/threads/{}/tasks", fixture.thread), json!({"title":"Nested memory author / 入れ子の記憶作成者","description":"Keep origin lineage","parent_id":parent.task_id,"requirements":{"capability":"semantic.research"}})).await;
 	assert_eq!(status, 200, "{task}");
 	let task: Uuid = task["id"].as_str().unwrap().parse().unwrap();
 	let chain = [
@@ -2297,7 +2297,7 @@ mod semantic_fixture_composition {
 			1,
 			"initial index status: {projections:?}"
 		);
-		let (status, task) = common::post(&app, &token, &format!("/api/threads/{thread}/tasks"), json!({"title":"Vehicle research","description":"Use related memory","requirements":{"capability":"semantic.research"}})).await;
+		let (status, task) = common::post(&app, &token, &format!("/api/threads/{thread}/tasks"), json!({"title":"Vehicle research","description":"Use related memory","parent_id":original_task,"requirements":{"capability":"semantic.research"}})).await;
 		assert_eq!(status, 200, "{task}");
 		let task = Uuid::parse_str(task["id"].as_str().unwrap()).unwrap();
 		let (status, assignment) = common::post(&app, &token, &format!("/api/generation/acme/tasks/{task}/assign"), json!({"policy_id":"semantic","reason":"missing specialist"}))

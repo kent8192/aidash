@@ -57,6 +57,8 @@ impl GenerationProvisioning for NativeProvisioning {
 	}
 	async fn dispatch_remote(&self) -> aidash_application::Result<()> {
 		crate::apps::execution::repositories::node_cancellations::reconcile(&self.runtime).await?;
+		crate::authorization::execution::conductor::plan::node_stops::reconcile(&self.runtime)
+			.await?;
 		crate::generation::remote::dispatch::reconcile(&self.runtime)
 			.await
 			.map(|_| ())
@@ -116,6 +118,7 @@ impl GenerationProvisioning for NativeProvisioning {
 			)
 			.await?;
 		}
+		crate::apps::execution::models::subnode_journal::batch::begin(&mut **access.tx).await?;
 		Ok(Box::new(Activation {
 			runtime: self.runtime.clone(),
 			access,
@@ -132,6 +135,7 @@ impl GenerationProvisioning for NativeProvisioning {
 			.begin(&TenancyScope::tenant(&job.tenant)?)
 			.await?;
 		Authorization::load_with_mode(&mut transaction, &job.tenant, true).await?;
+		crate::apps::execution::models::subnode_journal::batch::begin(&mut *transaction).await?;
 		Ok(Box::new(Terminal {
 			runtime: self.runtime.clone(),
 			transaction,
@@ -167,7 +171,7 @@ impl GenerationProvisionRead for Read {
 				.to_owned(),
 		)
 		.not();
-		let jobs:Vec<Request>=crate::database::query_as(&reinhardt::query::Query::select().expr(reinhardt::query::SimpleExpr::from(reinhardt::query::Expr::col(reinhardt::query::ColumnRef::table_asterisk("g")))).from_as(reinhardt::query::Alias::new("generation_requests"), reinhardt::query::Alias::new("g")).join(reinhardt::query::JoinType::LeftJoin, reinhardt::query::TableRef::table_alias(reinhardt::query::Alias::new("task_executions"), reinhardt::query::Alias::new("r")), reinhardt::query::Expr::cust("r.task_id = g.task_id AND r.agent_id = g.agent_id AND r.agent_version = g.agent_version")).and_where(pending).and_where(reinhardt::query::Expr::cust(format!("g.local_task_id IS NOT NULL AND g.status IN ('PENDING_APPROVAL', 'QUEUED', 'ACTIVE') AND (g.status = 'QUEUED' OR g.expires_at <= CLOCK_TIMESTAMP() OR (r.phase IN ('COMPLETED', 'FAILED', 'CANCELLED') AND NOT (g.status = 'ACTIVE' AND g.foreign_intent IS NULL AND {IN_USE})))"))).order_by_expr(reinhardt::query::SimpleExpr::from(reinhardt::query::Expr::col((reinhardt::query::Alias::new("g"), reinhardt::query::Alias::new("created_at")))), reinhardt::query::Order::Asc).order_by_expr(reinhardt::query::SimpleExpr::from(reinhardt::query::Expr::col((reinhardt::query::Alias::new("g"), reinhardt::query::Alias::new("id")))), reinhardt::query::Order::Asc).limit(32).to_string(reinhardt::query::PostgresQueryBuilder))
+		let jobs:Vec<Request>=crate::database::query_as(&reinhardt::query::Query::select().expr(reinhardt::query::SimpleExpr::from(reinhardt::query::Expr::col(reinhardt::query::ColumnRef::table_asterisk("g")))).from_as(reinhardt::query::Alias::new("generation_requests"), reinhardt::query::Alias::new("g")).join(reinhardt::query::JoinType::LeftJoin, reinhardt::query::TableRef::table_alias(reinhardt::query::Alias::new("task_executions"), reinhardt::query::Alias::new("r")), reinhardt::query::Expr::cust("r.task_id = g.task_id AND r.agent_id = g.agent_id AND r.agent_version = g.agent_version")).and_where(pending).and_where(reinhardt::query::Expr::cust(format!("g.local_task_id IS NOT NULL AND g.status IN ('PENDING_APPROVAL', 'QUEUED', 'ACTIVE') AND (g.status = 'QUEUED' OR g.expires_at <= CLOCK_TIMESTAMP() OR (g.status = 'PENDING_APPROVAL' AND EXISTS (SELECT 1 FROM tasks t WHERE t.id = g.local_task_id AND t.status IN ('COMPLETED', 'FAILED', 'CANCELLED', 'ABANDONED'))) OR (r.phase IN ('COMPLETED', 'FAILED', 'CANCELLED') AND NOT (g.status = 'ACTIVE' AND g.foreign_intent IS NULL AND {IN_USE})))"))).order_by_expr(reinhardt::query::SimpleExpr::from(reinhardt::query::Expr::col((reinhardt::query::Alias::new("g"), reinhardt::query::Alias::new("created_at")))), reinhardt::query::Order::Asc).order_by_expr(reinhardt::query::SimpleExpr::from(reinhardt::query::Expr::col((reinhardt::query::Alias::new("g"), reinhardt::query::Alias::new("id")))), reinhardt::query::Order::Asc).limit(32).to_string(reinhardt::query::PostgresQueryBuilder))
         .fetch_all(f.store.pool.in_scope(&TenancyScope::Deployment(DeploymentScopeReason::GenerationReconcile))).await?;
 		Ok(jobs)
 	}
@@ -226,13 +230,15 @@ impl GenerationPublication for Activation {
 #[async_trait]
 impl GenerationActivationSession for Activation {
 	async fn finish(
-		self: Box<Self>,
+		mut self: Box<Self>,
 		result: aidash_application::Result<()>,
 	) -> aidash_application::Result<()> {
-		self.access
-			.finish(result.map_err(Error::from))
-			.await
-			.map_err(Into::into)
+		let result = crate::apps::execution::models::subnode_journal::batch::finish(
+			&mut **self.access.tx,
+			result.map_err(Error::from),
+		)
+		.await;
+		self.access.finish(result).await.map_err(Into::into)
 	}
 }
 #[async_trait]
@@ -337,6 +343,13 @@ impl GenerationActivationScope for Activation {
 	}
 	async fn delegate(&mut self, task: Uuid, agent: &EntityRef) -> aidash_application::Result<()> {
 		execution::delegate_in(&self.runtime, &mut self.access, task, agent).await?;
+		crate::authorization::execution::conductor::teams::generated(
+			&mut self.access,
+			&self.runtime,
+			task,
+			agent,
+		)
+		.await?;
 		Ok(())
 	}
 }
@@ -418,10 +431,12 @@ impl GenerationTerminalSession for Terminal {
 		.map_err(Into::into)
 	}
 	async fn finish(
-		self: Box<Self>,
+		mut self: Box<Self>,
 		result: aidash_application::Result<()>,
 	) -> aidash_application::Result<()> {
 		result?;
+		crate::apps::execution::models::subnode_journal::batch::flush(&mut *self.transaction)
+			.await?;
 		self.transaction.commit().await.map_err(Into::into)
 	}
 }

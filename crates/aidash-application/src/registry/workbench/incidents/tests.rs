@@ -240,7 +240,7 @@ impl IncidentScope for Scope<'_> {
 			std::future::pending::<()>().await;
 		}
 		if self.repository.event_failure {
-			return Err(Error::External("history unavailable".into()));
+			return Err(Error::Internal("history unavailable".into()));
 		}
 		self.events.push((actor.into(), change));
 		Ok(())
@@ -298,7 +298,7 @@ impl IncidentRetentionScope for Scope<'_> {
 	async fn discard(&mut self, id: Uuid, evidence: Value) -> Result<()> {
 		self.call("discard");
 		if self.repository.discard_failure {
-			return Err(Error::External("retention write unavailable".into()));
+			return Err(Error::Internal("retention write unavailable".into()));
 		}
 		self.discarded.push((id, evidence));
 		Ok(())
@@ -531,7 +531,7 @@ async fn retention_discards_payloads_atomically_while_retaining_source_digest_an
 	let result = purge_expired(&r).await;
 	let s = r.state.lock().unwrap();
 	if fail {
-		assert!(matches!(result, Err(Error::External(_))));
+		assert!(matches!(result, Err(Error::Internal(_))));
 		assert_eq!(s.commits, 0);
 		assert!(s.discarded.is_empty());
 	} else {

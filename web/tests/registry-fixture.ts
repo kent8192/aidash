@@ -1,3 +1,4 @@
+import type { TenantExecutionSettings } from "../src/generated/models";
 import type { Page } from "@playwright/test";
 
 export const tenantSubject = {
@@ -123,3 +124,42 @@ export const defaultThreadApprovalMode = {
     { mode: "bypass", allowed: true, reason: "not_accepted" },
   ],
 };
+
+export const defaultExecutionSettings = {
+  lease_recovery_limit: 5,
+  archived_thread_retention_days: 30,
+  topology_max_rounds: 32,
+  task_pod: {
+    capacity: {
+      cpu_millis: 1000,
+      memory_bytes: 2 * 1024 ** 3,
+      storage_bytes: 20 * 1024 ** 3,
+    },
+    reservation: {
+      start_cpu_millis: 250,
+      floor_cpu_millis: 100,
+      start_memory_bytes: 512 * 1024 ** 2,
+      floor_memory_bytes: 256 * 1024 ** 2,
+    },
+    start_storage_bytes: 2 * 1024 ** 3,
+    floor_storage_bytes: 1 * 1024 ** 3,
+    adaptive_storage: true,
+    cpu_source: "built_in",
+    memory_source: "built_in",
+    storage_source: "built_in",
+    reservation_source: "built_in",
+    start_storage_source: "built_in",
+    floor_storage_source: "built_in",
+    adaptive_storage_source: "built_in",
+  },
+  task_pod_override: {},
+  task_pod_minimum: {},
+  task_pod_maximum: {},
+  disabled_preinstalled_tools: [],
+  preinstalled_tools: [],
+  completion_attachment_files: 10,
+  completion_attachment_bytes: 10_000_000,
+  revision: 0,
+  updated_at: null,
+  updated_by: null,
+} satisfies TenantExecutionSettings;

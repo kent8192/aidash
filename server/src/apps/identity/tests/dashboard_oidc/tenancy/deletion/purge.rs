@@ -17,10 +17,11 @@ impl Deployment {
 				"POST",
 				"/api/threads",
 				Some(&context),
-				json!({"title":"Work"}),
+				json!({"title":"Work","request":"Track work","target_kind":"node","target":{"id":common::default_node(&self.federation.store, &tenant).await.node,"version":"1"}}),
 			)
 			.await;
 		assert_eq!(status, 200, "{thread}");
+		let root = thread["task"]["id"].clone();
 		let thread = thread["id"].as_str().unwrap().to_owned();
 		let (status, task) = self
 			.as_person(
@@ -28,7 +29,7 @@ impl Deployment {
 				"POST",
 				&format!("/api/threads/{thread}/tasks"),
 				Some(&context),
-				json!({"title":"work","description":"keep working"}),
+				json!({"title":"work","description":"keep working","parent_id":root}),
 			)
 			.await;
 		assert_eq!(status, 200, "{task}");
@@ -39,7 +40,7 @@ impl Deployment {
 				"POST",
 				&format!("/api/threads/{thread}/tasks"),
 				Some(&context),
-				json!({"title":"after","description":"wait","dependencies":[task["id"]]}),
+				json!({"title":"after","description":"wait","parent_id":root,"dependencies":[task["id"]]}),
 			)
 			.await;
 		assert_eq!(status, 200, "{dependent}");
@@ -345,8 +346,20 @@ async fn only_a_deployment_administrator_purges_a_deleted_tenant_at_once(
 
 	// A Deployment Administrator skips the grace period; the Tenant is purged
 	// shortly after and can no longer be restored.
-	let (status, deletion) = d
-		.as_deployment_administrator("POST", &path, Value::Null)
+	let operator = d.person("tenant-purge-operator").await;
+	let issued = d.issue_host_token(&operator).await;
+	let (status, body) = d
+		.as_person(
+			&operator,
+			"POST",
+			&path,
+			Some("deployment_administrator"),
+			Value::Null,
+		)
+		.await;
+	assert_eq!(status, 403, "{body}");
+	let (status, deletion, _) = d
+		.send("POST", &path, None, None, Some(&issued.token), Value::Null)
 		.await;
 	assert_eq!(status, 200, "{deletion}");
 	let purge_after: chrono::DateTime<chrono::Utc> =

@@ -8,7 +8,7 @@ pub(crate) async fn publication(f: &Federation) -> Result<DeploymentIdentity> {
 			.publication(chrono::Utc::now().timestamp().max(0) as u64)
 			.await
 			.map_err(|_| {
-				crate::Error::External("Deployment Key publication is unavailable".into())
+				crate::Error::Unavailable("Deployment Key publication is unavailable".into())
 			})?;
 		identity.key = Some(public.current.into());
 		identity.key_rollover = public.schedule.map(|schedule| DeploymentRolloverIdentity {

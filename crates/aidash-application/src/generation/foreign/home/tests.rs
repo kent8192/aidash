@@ -53,7 +53,7 @@ async fn point(world: &Arc<Mutex<World>>, name: &'static str) -> Result<()> {
 		std::future::pending::<()>().await;
 	}
 	if failure == Some(name) {
-		return Err(Error::External(format!("{name} failed")));
+		return Err(Error::Internal(format!("{name} failed")));
 	}
 	Ok(())
 }
@@ -461,7 +461,7 @@ async fn local_failure_preserves_error_and_skips_rpc(
 ) {
 	repository.world.lock().unwrap().failure = Some(operation);
 	assert!(
-		matches!(request(&repository,Uuid::from_u128(1),input()).await,Err(Error::External(message)) if message==format!("{operation} failed"))
+		matches!(request(&repository,Uuid::from_u128(1),input()).await,Err(Error::Internal(message)) if message==format!("{operation} failed"))
 	);
 	let w = repository.world.lock().unwrap();
 	assert!(w.record.is_none());
@@ -473,7 +473,7 @@ async fn local_failure_preserves_error_and_skips_rpc(
 async fn rpc_failure_leaves_retryable_committed_intent(repository: Repository) {
 	repository.world.lock().unwrap().failure = Some("rpc");
 	assert!(
-		matches!(request(&repository,Uuid::from_u128(1),input()).await,Err(Error::External(message)) if message=="rpc failed")
+		matches!(request(&repository,Uuid::from_u128(1),input()).await,Err(Error::Internal(message)) if message=="rpc failed")
 	);
 	let w = repository.world.lock().unwrap();
 	assert!(w.record.is_some());
@@ -570,7 +570,7 @@ async fn an_exclusive_lease_stops_when_the_shared_check_refuses(repository: Repo
 		.await
 		.err()
 		.unwrap();
-	assert!(matches!(error, Error::External(_)));
+	assert!(matches!(error, Error::Internal(_)));
 	let w = repository.world.lock().unwrap();
 	assert!(!w.events.contains(&"exclusive".into()));
 	assert_eq!(w.leases, 0);

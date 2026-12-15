@@ -18,7 +18,9 @@ struct Fixture {
 
 impl Fixture {
 	async fn new(runtime: common::RuntimeFuture) -> Self {
-		let d = Deployment::new(runtime, open_rules()).await;
+		let mut d = Deployment::new(runtime, open_rules()).await;
+		common::configure_webhook_store(&mut d.federation).await;
+		d.app.context.set_singleton(d.federation.clone());
 		let alice = d.person("alice").await;
 		let bob = d.person("bob").await;
 		let (tenant, alice_context) = d.tenant_of(&alice, "Team").await;
@@ -55,7 +57,7 @@ impl Fixture {
 					"POST",
 					"/api/threads",
 					Some(context),
-					json!({"title":"Operations"}),
+					json!({"title":"Operations","request":"Operate the team","target_kind":"node","target":{"id":common::default_node(&d.federation.store, &tenant).await.node,"version":"1"}}),
 				)
 				.await;
 			assert_eq!(status, 200, "{thread}");

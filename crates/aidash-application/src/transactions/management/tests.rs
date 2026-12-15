@@ -54,7 +54,11 @@ fn failure(category: &str) -> Error {
 		"forbidden" => Error::Forbidden,
 		"unauthorized" => Error::Unauthorized,
 		"not_found" => Error::NotFound("transaction".into()),
-		"external" => Error::External("peer unavailable".into()),
+		"external" => Error::upstream(
+			crate::upstream::Service::Federation,
+			"call peer",
+			"peer unavailable",
+		),
 		"pending" => Error::TransactionPending,
 		"identity" => Error::IdentityStatusUnavailable,
 		"conflict" => Error::Conflict("state changed".into()),
@@ -97,7 +101,7 @@ impl Repository {
 			return Err(if event == "owner" {
 				Error::NotFound("transaction".into())
 			} else {
-				Error::External(event.into())
+				Error::Internal(event.into())
 			});
 		}
 		Ok(())

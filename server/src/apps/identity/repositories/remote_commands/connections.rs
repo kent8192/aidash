@@ -19,7 +19,10 @@ use uuid::Uuid;
 mod journal;
 
 enum Target {
-	Registry(ToolConfig),
+	Registry {
+		config: ToolConfig,
+		preinstalled: bool,
+	},
 	Plugin {
 		server: PluginServer,
 		config: RemoteServer,
@@ -102,7 +105,11 @@ fn target(snapshot: &BindingSnapshot, call: &ConnectionCall, list: bool) -> Resu
 					&& call.kind == Kind::PersonalSecret => {}
 				_ => return Err(Error::Forbidden),
 			}
-			Target::Registry(config)
+			Target::Registry {
+				config,
+				preinstalled: aidash_application::registry::system::is_deployment_definition(entry)
+					&& entry.config["tier"] == "preinstalled",
+			}
 		}
 		ToolKey::Plugin {
 			plugin,
@@ -179,9 +186,10 @@ pub(super) fn authorization<'a>(
 
 fn endpoint(target: &Target) -> &str {
 	match target {
-		Target::Registry(ToolConfig::Mcp { endpoint, .. } | ToolConfig::Http { endpoint, .. }) => {
-			endpoint
-		}
+		Target::Registry {
+			config: ToolConfig::Mcp { endpoint, .. } | ToolConfig::Http { endpoint, .. },
+			..
+		} => endpoint,
 		Target::Plugin { config, .. } => config.url.as_str(),
 		_ => unreachable!("external target"),
 	}
@@ -189,15 +197,16 @@ fn endpoint(target: &Target) -> &str {
 fn personal_only(target: &Target) -> bool {
 	matches!(
 		target,
-		Target::Registry(
-			ToolConfig::Http {
+		Target::Registry {
+			config: ToolConfig::Http {
 				secret_owner: SecretOwner::Personal,
 				..
 			} | ToolConfig::Mcp {
 				secret_owner: SecretOwner::Personal,
 				..
-			}
-		)
+			},
+			..
+		}
 	)
 }
 pub(super) fn unowned(
@@ -209,10 +218,13 @@ pub(super) fn unowned(
 	Ok(
 		if matches!(
 			&target,
-			Target::Registry(ToolConfig::Http {
-				oauth_connection: Some(_),
+			Target::Registry {
+				config: ToolConfig::Http {
+					oauth_connection: Some(_),
+					..
+				},
 				..
-			})
+			}
 		) {
 			json!({"outcome":"result","result":{"error":"connection_required","hint":aidash_domain::oauth_connections::reconnect(&call.resource)}})
 		} else if personal_only(&target) {
@@ -229,10 +241,13 @@ async fn auth(
 	target: &Target,
 	admission: Uuid,
 ) -> Result<Option<CallSecret>> {
-	if let Target::Registry(ToolConfig::Http {
-		oauth_connection: Some(resource),
+	if let Target::Registry {
+		config: ToolConfig::Http {
+			oauth_connection: Some(resource),
+			..
+		},
 		..
-	}) = target
+	} = target
 	{
 		return crate::apps::execution::repositories::mcp_connections::for_owner(
 			store,
@@ -295,7 +310,13 @@ async fn auth(
 fn secret_call(target: &Target, admission: Uuid) -> Result<SecretCall> {
 	Ok(SecretCall {
 		destination: endpoint_destination(endpoint(target))?,
-		methods: if matches!(target, Target::Registry(ToolConfig::Http { .. })) {
+		methods: if matches!(
+			target,
+			Target::Registry {
+				config: ToolConfig::Http { .. },
+				..
+			}
+		) {
 			vec!["POST".into()]
 		} else {
 			vec!["POST".into(), "GET".into(), "DELETE".into()]
@@ -316,7 +337,7 @@ fn error_value(error: &Error, resource: &str) -> Value {
 		) {
 		return json!({"error":message,"resource":resource});
 	}
-	if matches!(error, Error::External(message) if message == "connection_unavailable") {
+	if error.is_external() && error.to_string() == "connection_unavailable" {
 		return json!({"error":"connection_unavailable","resource":resource});
 	}
 	if let Error::Port(source) = error
@@ -357,8 +378,12 @@ pub(super) async fn execute(
 			journal::authentication(store, owner, id, &auth).await?;
 		}
 		match target {
-			Target::Registry(config) => {
+			Target::Registry {
+				config,
+				preinstalled,
+			} => {
 				crate::bootstrap::tool_transport(store)
+					.with_preinstalled(preinstalled)
 					.invoke(
 						&config,
 						call.arguments.clone(),

@@ -131,7 +131,7 @@ async fn delegated_thread_child(#[future] shared_thread: SharedThread) -> (Share
 	assert_eq!(
 		common::post(
 			&f.c.app,
-			&f.c.f.config.api_token,
+			&common::administrator_token(&f.c.f.store.pool).await,
 			"/api/authorization/acme",
 			json!({"expected_revision":2,"bundle":f.c.policy})
 		)

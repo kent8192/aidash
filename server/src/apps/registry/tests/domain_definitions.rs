@@ -169,11 +169,11 @@ async fn definition_rules_name_their_refusal_and_store_nothing(
 		),
 		(
 			agent_config(None, json!(["not_a_default"])),
-			"remove_default accepts unique names",
+			"remove_default accepts unique built-in Skill IDs or Tool names",
 		),
 		(
 			agent_config(None, json!(["file_read", "file_read"])),
-			"remove_default accepts unique names",
+			"remove_default accepts unique built-in Skill IDs or Tool names",
 		),
 		(
 			agent_config(
@@ -348,7 +348,7 @@ async fn definition_rules_name_their_refusal_and_store_nothing(
 			"bundle",
 			"domain-bundle-invalid",
 			"1.0.0",
-			json!({"members": [{"registry_deployment": NODE, "id": "aidash.workspace_read", "version": "latest"}]}),
+			json!({"members": [{"registry_deployment": NODE, "id": "aidash.workspace_read", "version": "1.invalid.0"}]}),
 		),
 		"A Binding target requires",
 	)
@@ -464,12 +464,25 @@ async fn definition_rules_name_their_refusal_and_store_nothing(
 	.await;
 	for source in [
 		json!({"scope": "thread", "memory": {"id": "aidash.memory", "version": "1.0.0"}, "max_tokens": 0}),
-		json!({"scope": "thread", "memory": {"id": "aidash.memory", "version": "latest"}, "max_tokens": 1000}),
+		json!({"scope": "thread", "memory": {"id": "aidash.memory", "version": "1.invalid.0"}, "max_tokens": 1000}),
 	] {
 		refused(
 			&registrar,
 			&definition("source", "domain-source-invalid", "1.0.0", source),
 			"memory source requires a versioned provider and positive context cap",
+		)
+		.await;
+	}
+	for version in ["1.0.0", "latest"] {
+		refused(
+			&registrar,
+			&definition(
+				"source",
+				"domain-source-invalid",
+				"1.0.0",
+				json!({"scope": "thread", "memory": {"id": "aidash.memory", "version": version}, "max_tokens": 1000}),
+			),
+			"memory role aidash.memory requires an immutable local memory definition",
 		)
 		.await;
 	}

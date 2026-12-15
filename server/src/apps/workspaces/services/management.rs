@@ -1,7 +1,6 @@
 //! Management use cases.
 use crate::{
 	Error, Result,
-	apps::federation::remote::serializers::actions::SentResponse,
 	apps::workspaces::serializers::tasks::PageQuery,
 	apps::workspaces::serializers::tasks::TaskPage,
 	authorization::{identity::Actor, interaction},
@@ -13,9 +12,8 @@ use reinhardt::injectable;
 use uuid::Uuid;
 
 use crate::apps::workspaces::serializers::management::AbandonInput;
-use crate::apps::workspaces::serializers::management::MessageInput;
-use crate::apps::workspaces::serializers::management::ThreadInput;
 use crate::apps::workspaces::serializers::management::TitleInput;
+use crate::apps::workspaces::serializers::management::{SendHoldLifted, ThreadInput};
 
 use crate::apps::identity::services::http_auth::scoped;
 
@@ -36,8 +34,8 @@ impl CollaborationManagement {
 		};
 		scope.task_page(page.offset).await
 	}
-	/// Open a Thread (#1008, ADR 0140): a person's request to an Agent or
-	/// Node opens it with its Root Task; without a target it opens empty.
+	/// Open a Thread and its Root Task from a request to a Node or a
+	/// Conductor, with Playbooks when supplied.
 	pub(crate) async fn thread_create(
 		&self,
 		actor: Actor,
@@ -45,10 +43,65 @@ impl CollaborationManagement {
 	) -> Result<aidash_domain::threads::ThreadOpened> {
 		crate::http::validate(&input)?;
 		let f = self.runtime.clone();
+		if input.target.is_none()
+			&& input.target_kind.is_none()
+			&& let Some(request) = &input.request
+		{
+			let Actor::Subject(identity) = actor else {
+				return Err(Error::Forbidden);
+			};
+			// The Conductor drafts the Goal with the requester (#1271 decision 15).
+			if input.goal.is_some() {
+				return Err(Error::Invalid(
+					"Start a conducted Thread with the request, Node, optional Task Model and optional Scratch Space."
+						.into(),
+				));
+			}
+			let title = if input.title.is_empty() {
+				request
+					.lines()
+					.next()
+					.unwrap_or(request)
+					.chars()
+					.take(100)
+					.collect()
+			} else {
+				input.title
+			};
+			let playbooks = if input.playbooks.is_empty() {
+				interaction::StartPlaybooks::Design
+			} else {
+				interaction::StartPlaybooks::Chosen {
+					items: &input.playbooks,
+					use_: input.playbook_use,
+				}
+			};
+			return interaction::conducted(
+				&f,
+				&identity,
+				interaction::ConductedStart {
+					title: &title,
+					request,
+					node: input.node.as_ref(),
+					task_model: input.task_model,
+					playbooks,
+					scratch_space_id: input.scratch_space_id,
+				},
+			)
+			.await;
+		}
+		if !input.playbooks.is_empty() {
+			return Err(Error::Invalid(
+				"A Playbook requires a conducted request.".into(),
+			));
+		}
+		if input.title.is_empty() {
+			return Err(Error::Invalid("Thread title is required".into()));
+		}
 		match (&input.target, &input.target_kind) {
 			(Some(target), Some(target_kind)) => {
 				let request = input.request.as_deref().ok_or_else(|| {
-					Error::Invalid("a request to an Agent needs its request text".into())
+					Error::Invalid("a request to a Node needs its request text".into())
 				})?;
 				let Actor::Subject(identity) = actor else {
 					return Err(Error::Forbidden);
@@ -70,48 +123,122 @@ impl CollaborationManagement {
 				.await?
 				.into())
 			}
-			(None, None) => {
-				// A request is the description of a Root Task for an Agent or
-				// Node; a Thread opened without one has no request.
-				if input.request.is_some() || input.goal.is_some() {
-					return Err(Error::Invalid(
-						"a request names the Agent or Node it is for".into(),
-					));
-				}
-				let Some(scope) = scoped(&f, actor) else {
-					return Err(Error::Forbidden);
-				};
-				let thread = scope
-					.create(
-						&input.title,
-						input.node.as_ref(),
-						input.scratch_space_id,
-						&f.config.scratch_policy,
-					)
-					.await?;
-				Ok(aidash_domain::threads::ThreadOpened {
-					thread,
-					conversation: None,
-					task: None,
-					delegation: None,
-				})
-			}
+			(None, None) => Err(Error::Invalid(
+				"A Thread starts from a request, a Playbook or a Node.".into(),
+			)),
 			_ => Err(Error::Invalid(
 				"target and target_kind are given together".into(),
 			)),
 		}
+	}
+	pub(crate) async fn save_topology(
+		&self,
+		actor: Actor,
+		id: Uuid,
+		headers: HeaderMap,
+		input: super::super::serializers::management::SaveTopology,
+	) -> Result<crate::apps::registry::serializers::contracts::RegistryCreateResult> {
+		let team = self
+			.topology(actor.clone(), id)
+			.await?
+			.topology
+			.ok_or_else(|| Error::Conflict("The Thread has no Topology yet.".into()))?;
+		if team.revision != input.revision {
+			return Err(Error::Conflict(
+				"Read the current Topology before saving.".into(),
+			));
+		}
+		let playbook = aidash_domain::playbook::draft_team(&team.document, &input.description);
+		let Actor::Subject(identity) = &actor else {
+			return Err(Error::Forbidden);
+		};
+		let mut access =
+			crate::authorization::access::Access::begin(&self.runtime.store, identity).await?;
+		access.require_thread(id, "thread.read").await?;
+		let checked = crate::authorization::execution::conductor::plan::authoring::check_copy(
+			&mut access,
+			id,
+			&playbook,
+			&input.name,
+		)
+		.await;
+		let violations = access.finish(checked).await?;
+		if !violations.is_empty() {
+			return Err(Error::InvalidDocument(violations));
+		}
+		let entry = serde_json::from_value(serde_json::json!({
+			"id":"","version":"1.0.0","kind":aidash_domain::playbook::KIND,
+			"name":{"en":input.name}, "description":{"en":input.description},
+			"config":playbook
+		}))?;
+		crate::apps::registry::services::management::RegistryManagement {
+			runtime: self.runtime.clone(),
+		}
+		.registry_create(actor, headers, entry)
+		.await
+	}
+
+	pub(crate) async fn save_playbook_draft(
+		&self,
+		actor: Actor,
+		id: Uuid,
+		headers: HeaderMap,
+		input: super::super::serializers::management::SaveTopology,
+	) -> Result<reinhardt::Response> {
+		let Actor::Subject(identity) = &actor else {
+			return Err(Error::Forbidden);
+		};
+		let key = match headers.get("idempotency-key") {
+			None => Uuid::new_v4(),
+			Some(value) => value
+				.to_str()
+				.ok()
+				.and_then(|value| value.parse().ok())
+				.ok_or_else(|| Error::Invalid("Idempotency-Key must be a UUID.".into()))?,
+		};
+		let f = &self.runtime;
+		let mut access = crate::authorization::access::Access::begin(&f.store, identity).await?;
+		let requested = crate::authorization::execution::conductor::plan::authoring::request(
+			&mut access,
+			f,
+			id,
+			input.revision,
+			&input.name,
+			key,
+		)
+		.await;
+		if access.finish(requested).await? {
+			f.notify.notify_waiters();
+			return Ok(
+				reinhardt::Response::new(reinhardt::StatusCode::ACCEPTED).with_json(
+					&super::super::serializers::management::DraftPending { pending: true },
+				)?,
+			);
+		}
+		Ok(reinhardt::Response::ok()
+			.with_json(&self.save_topology(actor, id, headers, input).await?)?)
+	}
+	pub(crate) async fn topology(
+		&self,
+		actor: Actor,
+		id: Uuid,
+	) -> Result<crate::apps::workspaces::repositories::topology::CardTopology> {
+		scoped(&self.runtime, actor)
+			.ok_or_else(|| Error::NotFound("Thread".into()))?
+			.topology(id)
+			.await
 	}
 	pub(crate) async fn thread_get(
 		&self,
 		actor: Actor,
 		id: Uuid,
 		events_before: Option<i64>,
-	) -> Result<ThreadSnapshot> {
+	) -> Result<crate::apps::workspaces::repositories::topology::ThreadDetail> {
 		let f = self.runtime.clone();
 		let Some(scope) = scoped(&f, actor) else {
 			return Err(Error::Forbidden);
 		};
-		scope.snapshot_before(id, events_before).await
+		scope.card_detail(id, events_before).await
 	}
 	pub(crate) async fn thread_update(
 		&self,
@@ -132,6 +259,19 @@ impl CollaborationManagement {
 		headers: HeaderMap,
 		input: NewTask,
 	) -> Result<Task> {
+		// Direct Threads can still start a cited extraction from completed Run
+		// history. The repository checks the source and enforces the sole Root
+		// Task of a conducted Thread.
+		if input.parent_id.is_none()
+			&& aidash_domain::deliverable::ExternalAgentFindingsRequest::from_requirements(
+				&input.requirements,
+			)?
+			.is_none()
+		{
+			return Err(Error::Invalid(
+				"A top-level Thread starts from a request, not from a Root Task.".into(),
+			));
+		}
 		let f = self.runtime.clone();
 		let Some(scope) = scoped(&f, actor) else {
 			return Err(Error::Forbidden);
@@ -143,26 +283,6 @@ impl CollaborationManagement {
 				headers.get("idempotency-key").and_then(|h| h.to_str().ok()),
 			)
 			.await
-	}
-	pub(crate) async fn message_create(
-		&self,
-		actor: Actor,
-		id: Uuid,
-		input: MessageInput,
-	) -> Result<SentResponse> {
-		if !input.attachment_ids.is_empty() {
-			return Err(Error::Invalid(
-				"thread messages do not accept run attachments".into(),
-			));
-		}
-		let f = self.runtime.clone();
-		let Some(scope) = scoped(&f, actor) else {
-			return Err(Error::Forbidden);
-		};
-		scope
-			.message_keyed(id, &input.content, input.idempotency_key)
-			.await?;
-		Ok(SentResponse { sent: true })
 	}
 	pub(crate) async fn task_abandon(
 		&self,
@@ -189,5 +309,228 @@ impl CollaborationManagement {
 			return Err(Error::Forbidden);
 		};
 		interaction::task_goal(&self.runtime, &identity, id, change).await
+	}
+}
+
+impl CollaborationManagement {
+	pub(crate) async fn lift_send_hold(
+		&self,
+		actor: Actor,
+		thread: Uuid,
+		hold: u64,
+	) -> Result<SendHoldLifted> {
+		use crate::apps::execution::models::subnode_journal::batch;
+		use crate::apps::workspaces::repositories::{conducted, topology};
+		use crate::authorization::{access::Access, execution::conductor::journal};
+		let Actor::Subject(identity) = actor else {
+			return Err(Error::Forbidden);
+		};
+		batch::retry!(async {
+			let mut access = Access::begin(&self.runtime.store, &identity).await?;
+			batch::begin(&mut **access.tx).await?;
+			let result = async {
+				topology::require_hold_person(&mut access).await?;
+				let resource = access.thread(thread).await?;
+				access.context = resource.attributes.clone();
+				access.require(&resource, "thread.read").await?;
+				let task = conducted::latest_root(&mut access, thread)
+					.await?
+					.ok_or(Error::Forbidden)?;
+				let resource = access.task_resource(&task).await?;
+				access.require(&resource, "task.read").await?;
+				access.require(&resource, "task.abandon").await?;
+				journal::lift_send_hold(&mut access, thread, hold).await?;
+				Ok(SendHoldLifted { lifted: true })
+			}
+			.await;
+			let result = batch::finish(&mut **access.tx, result).await;
+			access.finish(result).await
+		})
+		.await
+	}
+}
+
+impl CollaborationManagement {
+	pub(crate) async fn kanban(
+		&self,
+		actor: Actor,
+		node: String,
+		cursors: aidash_domain::threads::kanban::Cursors,
+	) -> Result<aidash_domain::threads::kanban::Board> {
+		let Actor::Subject(identity) = actor else {
+			return Err(Error::Forbidden);
+		};
+		let mut access =
+			crate::authorization::access::Access::begin(&self.runtime.store, &identity).await?;
+		access.lists = true;
+		let result = crate::apps::workspaces::repositories::kanban::board(
+			&mut access,
+			aidash_domain::nodes::NodeName::parse(&node)?,
+			&cursors,
+		)
+		.await;
+		access.finish(result).await
+	}
+	pub(crate) async fn set_thread_visibility(
+		&self,
+		actor: Actor,
+		node: String,
+		input: super::super::serializers::management::ThreadVisibility,
+	) -> Result<super::super::serializers::management::ThreadVisibility> {
+		use reinhardt::query::{
+			Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+		};
+		let Actor::Subject(identity) = actor else {
+			return Err(Error::Forbidden);
+		};
+		let mut access =
+			crate::authorization::access::Access::begin(&self.runtime.store, &identity).await?;
+		let result = async {
+			let name = aidash_domain::nodes::NodeName::parse(&node)?;
+			let resource = access.node_resource(&name).await?;
+			access.require(&resource, "node.administer").await?;
+			let sql = Query::update()
+				.table(Alias::new("nodes"))
+				.value(Alias::new("threads_node_readable"), input.node_readable)
+				.and_where(Expr::col("tenant").eq(identity.tenant))
+				.and_where(Expr::col("name").eq(node))
+				.to_string(PostgresQueryBuilder);
+			crate::database::native::query(&sql)
+				.execute(&mut **access.tx)
+				.await?;
+			Ok(input)
+		}
+		.await;
+		access.finish(result).await
+	}
+}
+
+impl CollaborationManagement {
+	pub(crate) async fn topology_request(
+		&self,
+		actor: Actor,
+		id: Uuid,
+		headers: HeaderMap,
+		input: super::super::repositories::topology_requests::EditRequest,
+	) -> Result<super::super::repositories::topology_requests::PostedRequest> {
+		let key = match headers.get("idempotency-key") {
+			None => Uuid::new_v4(),
+			Some(value) => value
+				.to_str()
+				.ok()
+				.and_then(|s| s.parse().ok())
+				.ok_or_else(|| Error::Invalid("Idempotency-Key must be a UUID.".into()))?,
+		};
+		super::super::repositories::topology_requests::post(&self.runtime, actor, id, key, input)
+			.await
+	}
+	/// A person sets, replaces or clears the protective concurrency ceiling of
+	/// a Work Queue (ADR 0193). The Conductor never chooses it, a Topology
+	/// replacement never overwrites it, and the edit applies from the next
+	/// dispatch slot without cancelling running items.
+	pub(crate) async fn queue_limit(
+		&self,
+		actor: Actor,
+		id: Uuid,
+		queue: String,
+		input: super::super::serializers::management::QueueLimitInput,
+	) -> Result<crate::apps::workspaces::repositories::queue_limits::Applied> {
+		use crate::apps::identity::services::person;
+		use crate::apps::workspaces::repositories::queue_limits;
+		use crate::authorization::execution::conductor::{self, teams};
+		use aidash_domain::topology::work_queue::QueueLimit;
+
+		let limit = match input.max_concurrency {
+			None => {
+				if input.why_limit.is_some() {
+					return Err(Error::Invalid(
+						"Omit why_limit when no limit is set.".into(),
+					));
+				}
+				None
+			}
+			Some(max_concurrency) => {
+				let limit = QueueLimit {
+					max_concurrency,
+					why_limit: input.why_limit.unwrap_or_default(),
+				};
+				limit.validate().map_err(Error::Invalid)?;
+				Some(limit)
+			}
+		};
+		let f = self.runtime.clone();
+		use crate::apps::execution::models::subnode_journal::batch;
+		let operation_key = format!("person-limit:{}", Uuid::new_v4());
+		let applied = batch::retry!(async {
+			let mut lease = crate::apps::workspaces::access::Lease::begin(
+				&f.store,
+				actor.clone(),
+				id,
+				"message.create",
+			)
+			.await?;
+			batch::begin(&mut **lease.access_mut().tx).await?;
+			let result = async {
+				person::require_person(lease.access_mut()).await?;
+				teams::require_open_root(lease.access_mut(), id).await?;
+				let Some(mut saved) =
+					conductor::saved(lease.access_mut(), id)
+						.await?
+						.filter(|saved| {
+							saved
+								.document
+								.load_balancing
+								.iter()
+								.any(|entry| entry.queue == queue)
+						})
+				else {
+					return Err(Error::NotFound("queue unavailable".into()));
+				};
+				let tenant = lease.access_mut().identity.tenant.clone();
+				let by = lease.sender();
+				let applied = queue_limits::write(
+					lease.tx(),
+					&tenant,
+					id,
+					&queue,
+					limit.as_ref(),
+					input.expected_revision,
+					&by,
+				)
+				.await?;
+				saved
+					.change(
+						&mut **lease.access_mut().tx,
+						aidash_domain::topology::journal::Change::LimitChanged {
+							queue: queue.clone(),
+							limit: limit.as_ref().map(|l| l.max_concurrency),
+						},
+						operation_key.clone(),
+					)
+					.await?;
+				Ok(applied)
+			}
+			.await;
+			let result = batch::finish(&mut **lease.access_mut().tx, result).await;
+			lease.finish(result).await
+		})
+		.await?;
+		f.notify.notify_waiters();
+		Ok(applied)
+	}
+	pub(crate) async fn topology_history(
+		&self,
+		actor: Actor,
+		id: Uuid,
+		input: super::super::repositories::topology_history::HistoryQuery,
+	) -> Result<super::super::repositories::topology_history::HistoryPage> {
+		let Actor::Subject(identity) = actor else {
+			return Err(Error::NotFound("Thread".into()));
+		};
+		let mut access =
+			crate::authorization::access::Access::begin(&self.runtime.store, &identity).await?;
+		let result =
+			super::super::repositories::topology_history::history(&mut access, id, input).await;
+		access.finish(result).await
 	}
 }

@@ -94,7 +94,7 @@ impl GenerationPages for Pages {
 			}
 			state.calls.push(format!("page:{offset}"));
 			if state.failure == Some("page") {
-				return Err(Error::External("page failed".into()));
+				return Err(Error::Internal("page failed".into()));
 			}
 			state.pause_page
 		};
@@ -135,7 +135,7 @@ impl Scope {
 		assert_eq!(state.active, 1);
 		state.calls.push(operation.into());
 		if state.failure == Some(operation) {
-			return Err(Error::External(format!("{operation} failed")));
+			return Err(Error::Internal(format!("{operation} failed")));
 		}
 		Ok(())
 	}
@@ -167,7 +167,7 @@ impl GenerationReads for Repository {
 		let mut state = self.state.lock().unwrap();
 		state.calls.push("pages".into());
 		if state.failure == Some("pages") {
-			return Err(Error::External("pages failed".into()));
+			return Err(Error::Internal("pages failed".into()));
 		}
 		Ok(Box::new(Pages {
 			state: self.state.clone(),
@@ -322,7 +322,7 @@ async fn page_owner_failure_preserves_the_original_error_before_tenant_dispatch(
 	let repo = Repository::new(true);
 	repo.state.lock().unwrap().failure = Some("pages");
 	assert!(
-		matches!(list(&repo,"other").await,Err(Error::External(message)) if message=="pages failed")
+		matches!(list(&repo,"other").await,Err(Error::Internal(message)) if message=="pages failed")
 	);
 	assert_eq!(repo.calls(), vec!["pages"]);
 }
@@ -332,7 +332,7 @@ async fn page_failure_finishes_and_rolls_back_the_same_subject_scope() {
 	let repo = Repository::new(true);
 	repo.state.lock().unwrap().failure = Some("page");
 	assert!(
-		matches!(list(&repo,"tenant").await,Err(Error::External(message)) if message=="page failed")
+		matches!(list(&repo,"tenant").await,Err(Error::Internal(message)) if message=="page failed")
 	);
 	assert_eq!(
 		repo.calls(),

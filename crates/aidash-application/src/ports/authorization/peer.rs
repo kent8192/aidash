@@ -24,6 +24,9 @@ pub trait PeerInspectionScope: Send {
 	fn node_id(&self) -> &str;
 	/// The address of the receiving Node, which an inspection reports.
 	fn receiver_address(&self) -> String;
+	async fn conductor_model(&mut self) -> Result<Option<aidash_domain::TaskModel>> {
+		Ok(None)
+	}
 	/// The receiving Node's name and current label/default policy attributes.
 	async fn receiver_resource(&mut self) -> Result<Resource>;
 	fn identity(&self) -> ExecutionPrincipal;
@@ -39,6 +42,10 @@ pub trait PeerInspectionScope: Send {
 	async fn require(&mut self, resource: &Resource, action: &str) -> Result<()>;
 	async fn generation(&mut self, source: &str, input: &InspectInput) -> Result<Option<Value>>;
 	async fn entry(&mut self, reference: &EntityRef, action: &str) -> Result<Entry>;
+	async fn latest_agent(&mut self, _reference: &EntityRef) -> Result<EntityRef> {
+		Err(crate::Error::Forbidden)
+	}
+
 	/// [`Self::entry`] for a closure definition that only the closure agents
 	/// `users` use directly, so its Catalog Approval restriction applies to them.
 	async fn closure_entry(

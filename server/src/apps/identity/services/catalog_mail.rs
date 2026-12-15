@@ -39,8 +39,13 @@ impl CatalogRequestMailer for CatalogMailer {
 		let Some(settings) = &self.0 else {
 			return Ok(());
 		};
-		let backend = backend_from_settings(settings)
-			.map_err(|error| aidash_application::Error::External(error.to_string()))?;
+		let backend = backend_from_settings(settings).map_err(|error| {
+			aidash_application::Error::upstream(
+				aidash_application::upstream::Service::Mail,
+				"configure backend",
+				error.to_string(),
+			)
+		})?;
 		let body = format!(
 			"Definition: {}@{}\nNode: {}\nReason: {}\nReview: {}",
 			notice.definition.id,
@@ -55,11 +60,14 @@ impl CatalogRequestMailer for CatalogMailer {
 			.from(&settings.from_email)
 			.to(vec![recipient.to_owned()])
 			.build()
-			.map_err(|error| aidash_application::Error::External(error.to_string()))?;
-		backend
-			.send_messages(&[message])
-			.await
-			.map_err(|error| aidash_application::Error::External(error.to_string()))?;
+			.map_err(|error| aidash_application::Error::Internal(error.to_string()))?;
+		backend.send_messages(&[message]).await.map_err(|error| {
+			aidash_application::Error::upstream(
+				aidash_application::upstream::Service::Mail,
+				"send message",
+				error.to_string(),
+			)
+		})?;
 		Ok(())
 	}
 }

@@ -142,6 +142,9 @@ fn task() -> Task {
 }
 fn message() -> Message {
 	Message {
+		causing_event: None,
+		dedup_key: None,
+		trace_id: None,
 		id: Uuid::from_u128(5),
 		thread_id: task().thread_id,
 		sender: "requester".into(),
@@ -214,6 +217,7 @@ fn description() -> Description {
 		semantic_memory: 0,
 	};
 	Description {
+		node_handoff: None,
 		authorization_details: Vec::new(),
 		grant_id: operation().grant_id,
 		source_node: "aidash://home".into(),
@@ -468,7 +472,7 @@ impl JournalScope for JournalLease {
 			.as_ref()
 			.is_some_and(|native| native.fault == "attempt")
 		{
-			return Err(Error::External(
+			return Err(Error::Internal(
 				"injected attempt finalization failure".into(),
 			));
 		}
@@ -512,7 +516,7 @@ impl JournalScope for JournalLease {
 		if let Some(context) = self.pending {
 			let native = self.native.as_ref().unwrap();
 			if native.fault == "commit" {
-				return Err(Error::External("injected commit failure".into()));
+				return Err(Error::Internal("injected commit failure".into()));
 			}
 			native.recorded.lock().unwrap().push(context);
 		}

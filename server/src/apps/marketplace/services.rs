@@ -6,6 +6,7 @@ pub(crate) mod events;
 pub(crate) mod installations;
 pub(crate) mod management;
 pub(crate) mod migration_seed;
+pub mod recalls;
 pub(crate) mod storage;
 
 pub(crate) use installations::{active, propagate_provenance};

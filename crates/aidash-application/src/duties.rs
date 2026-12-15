@@ -16,6 +16,35 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
+/// A managed Secret Store writes webhook secrets and delegates verification to
+/// the Tenant Secret broker. The application never reads the payload back.
+#[async_trait]
+pub trait ManagedWebhookSecrets: Send + Sync {
+	async fn add_version(
+		&self,
+		tenant: &str,
+		trigger: Uuid,
+		secret: &secrecy::SecretString,
+	) -> Result<String>;
+	async fn disable(&self, tenant: &str, trigger: Uuid, version: &str) -> Result<()>;
+	async fn retire_older(
+		&self,
+		tenant: &str,
+		trigger: Uuid,
+		version: &str,
+		previous: Option<&str>,
+	) -> Result<()>;
+	async fn verify(
+		&self,
+		tenant: &str,
+		trigger: Uuid,
+		version: &str,
+		body: &[u8],
+		signature: Option<&str>,
+	) -> Result<bool>;
+	async fn delete(&self, tenant: &str, trigger: Uuid) -> Result<()>;
+}
+
 /// Which Duties a list shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Listing {
@@ -27,6 +56,10 @@ pub enum Listing {
 	Mine,
 	/// Every Duty of the Tenant, for holders of `duty.administer`.
 	Tenant,
+	/// The Duties whose Tasks work in a named Scratch Space, of those the
+	/// person can see (#1377). The caller checks the person may read the
+	/// space.
+	ScratchSpace(Uuid),
 }
 
 /// Persistence and policy for one person's Duty transaction.
@@ -52,6 +85,7 @@ pub trait DutyScope: Send {
 	/// Whether the Tenant's policy lets the person use the mode.
 	async fn mode_allowed(&mut self, mode: ApprovalMode) -> Result<bool>;
 	/// Refuses an Agent version of the Tenant this person could not start.
+	async fn require_playbook(&mut self, reference: &EntityRef) -> Result<()>;
 	async fn require_agent(
 		&mut self,
 		agent: &EntityRef,
@@ -71,6 +105,9 @@ pub trait DutyScope: Send {
 	/// `from`, created by the Requester, with the Duty's title and its
 	/// mission as the first message (#1008, ADR 0140).
 	async fn open_thread(&mut self, from: Uuid, definition: &Definition) -> Result<Uuid>;
+	/// Refuses, naming the space and saying why, a Duty whose named Scratch
+	/// Space its Requester can no longer use for new Tasks (#1377).
+	async fn require_scratch_space(&mut self, duty: &Duty) -> Result<()>;
 	/// When the Thread was deleted, or None while it is not. A deleted Thread
 	/// keeps its row, so this reads it whoever may see it.
 	async fn thread_deleted_at(&mut self, thread: Uuid) -> Result<Option<DateTime<Utc>>>;
@@ -156,15 +193,20 @@ async fn check_definition(
 	// Every way in (person, Agent tool, template, resume) meets this rule.
 	if let Some(reason) = aidash_domain::identity::tenant_administration::duty_agent_refusal(
 		"",
-		Some(definition.agent.id.as_str()),
+		definition.agent.as_ref().map(|a| a.id.as_str()),
 	) {
 		return Err(Error::Invalid(reason.into()));
 	}
 	// Its Runs start Tasks here, so the Requester must be able to.
 	scope.require_thread(thread, "task.create").await?;
-	scope
-		.require_agent(&definition.agent, definition.task_model.as_ref())
-		.await?;
+	if let Some(agent) = &definition.agent {
+		scope
+			.require_agent(agent, definition.task_model.as_ref())
+			.await?;
+	}
+	if let Some(reference) = &definition.playbook {
+		scope.require_playbook(reference).await?;
+	}
 	if let Some(mode) = definition.approval_mode
 		&& !scope.mode_allowed(mode).await?
 	{
@@ -289,20 +331,24 @@ async fn visible(scope: &mut dyn DutyScope, id: Uuid, lock: bool) -> Result<Duty
 	} else {
 		scope.load(id).await?
 	};
-	// The named successor sees the Duty they are asked to take over,
-	// even without the Thread, so they can review and take it over.
-	if duty.requester == scope.subject()
+	if sees(scope, &duty).await? {
+		Ok(duty)
+	} else {
+		Err(Error::NotFound("duty not found".into()))
+	}
+}
+
+/// Whether the person may see the Duty. The named successor sees the Duty
+/// they are asked to take over, even without the Thread, so they can review
+/// and take it over.
+async fn sees(scope: &mut dyn DutyScope, duty: &Duty) -> Result<bool> {
+	Ok(duty.requester == scope.subject()
 		|| duty.successor.as_deref() == Some(scope.subject())
 		|| scope.sees_thread(duty.thread_id).await?
 		|| match duty.origin_thread_id {
 			Some(origin) => scope.sees_thread(origin).await?,
 			None => false,
-		} || scope.administers().await?
-	{
-		Ok(duty)
-	} else {
-		Err(Error::NotFound("duty not found".into()))
-	}
+		} || scope.administers().await?)
 }
 
 async fn permitted(scope: &mut dyn DutyScope, duty: &Duty, change: Change) -> Result<()> {
@@ -472,6 +518,9 @@ pub async fn resume(scope: &mut dyn DutyScope, id: Uuid) -> Result<Duty> {
 	// within the limits, with what the Duty names.
 	scope.require_thread(duty.thread_id, duties::CREATE).await?;
 	check_definition(scope, duty.thread_id, &duty.definition).await?;
+	// Its named Scratch Space may have been deleted, or the person removed
+	// from it, since it stopped; editing it to another space comes first.
+	scope.require_scratch_space(&duty).await?;
 	let now = scope.now();
 	// The person resumes it as their own action, with their Mapping's
 	// credential as it stands now (ADR 0134).
@@ -535,6 +584,15 @@ pub async fn list(scope: &mut dyn DutyScope, listing: Listing) -> Result<Vec<Dut
 				return Err(Error::Forbidden);
 			}
 		}
+		Listing::ScratchSpace(_) => {
+			let mut seen = vec![];
+			for duty in scope.list(listing).await? {
+				if sees(scope, &duty).await? {
+					seen.push(duty);
+				}
+			}
+			return Ok(seen);
+		}
 	}
 	scope.list(listing).await
 }
@@ -542,7 +600,10 @@ pub async fn list(scope: &mut dyn DutyScope, listing: Listing) -> Result<Vec<Dut
 pub async fn detail(scope: &mut dyn DutyScope, id: Uuid) -> Result<Detail> {
 	let duty = visible(scope, id, false).await?;
 	let ticks = scope.ticks(id, HISTORY_LIMIT).await?;
-	let newer_agent_version = scope.newer_agent_version(&duty.definition.agent).await?;
+	let newer_agent_version = match &duty.definition.agent {
+		Some(agent) => scope.newer_agent_version(agent).await?,
+		None => None,
+	};
 	let (subject, administers) = actor(scope).await?;
 	let may_edit = duties::permit(
 		Actor {
@@ -577,6 +638,8 @@ pub mod tool {
 	#[derive(Debug, Clone, Deserialize, JsonSchema)]
 	#[serde(deny_unknown_fields)]
 	pub struct Create {
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		pub playbook: Option<EntityRef>,
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		pub task_model: Option<aidash_domain::TaskModel>,
 		/// A short name people see in the Duty list.
@@ -618,6 +681,8 @@ pub mod tool {
 	#[derive(Debug, Clone, Deserialize, JsonSchema)]
 	#[serde(deny_unknown_fields)]
 	pub struct Update {
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		pub playbook: Option<EntityRef>,
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		pub task_model: Option<aidash_domain::TaskModel>,
 		pub duty_id: Uuid,
@@ -674,6 +739,36 @@ pub mod tool {
 		/// The event: JSON of at most 256 KiB. The Duty reads it as data.
 		#[serde(default)]
 		pub payload: serde_json::Value,
+	}
+
+	/// Emit an event on a topic of a Node in this Tenant (#1656, ADR 0214).
+	#[derive(Debug, Clone, Deserialize, JsonSchema)]
+	#[serde(deny_unknown_fields)]
+	pub struct EventEmit {
+		/// Topic name on the target Node (1 to 256 bytes).
+		pub topic: String,
+		/// Target Node name in this Tenant; defaults to the calling Run's Node.
+		#[serde(default)]
+		pub node: Option<String>,
+		/// The event payload: JSON of at most 256 KiB. The receiving Duty reads it as data.
+		#[serde(default)]
+		pub payload: serde_json::Value,
+		/// Correlation / deduplication key for `latest_per_key` or Delayed Event upserts.
+		#[serde(default)]
+		pub key: Option<String>,
+		/// Optional RFC 3339 timestamp to schedule a Delayed Event (#1656).
+		#[serde(default)]
+		pub deliver_at: Option<chrono::DateTime<chrono::Utc>>,
+	}
+
+	/// Cancel a scheduled Delayed Event identified by `(node, topic, key)` (#1656).
+	#[derive(Debug, Clone, Deserialize, JsonSchema)]
+	#[serde(deny_unknown_fields)]
+	pub struct EventCancel {
+		pub topic: String,
+		#[serde(default)]
+		pub node: Option<String>,
+		pub key: String,
 	}
 }
 

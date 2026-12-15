@@ -113,7 +113,7 @@ impl Scope {
 			(state.failure, state.pause)
 		};
 		if failure == Some(operation) {
-			return Err(Error::External(format!("{operation} failed")));
+			return Err(Error::Internal(format!("{operation} failed")));
 		}
 		if pause == Some(operation) {
 			std::future::pending::<()>().await;
@@ -127,7 +127,7 @@ impl Scope {
 		self.completed = true;
 		if result.is_ok() && state.failure == Some("commit") {
 			state.rollbacks += 1;
-			return Err(Error::External("commit failed".into()));
+			return Err(Error::Internal("commit failed".into()));
 		}
 		if result.is_ok() {
 			state.commits += 1;
@@ -560,7 +560,7 @@ async fn later_failure_rolls_back_quota_authority_retirement_history_and_outbox(
 	let repo = Repository::new(true);
 	repo.state.lock().unwrap().failure = Some(failure);
 	assert!(
-		matches!(control(&repo,"tenant",Uuid::from_u128(1),&stop()).await,Err(Error::External(message)) if message==format!("{failure} failed"))
+		matches!(control(&repo,"tenant",Uuid::from_u128(1),&stop()).await,Err(Error::Internal(message)) if message==format!("{failure} failed"))
 	);
 	let state = repo.state.lock().unwrap();
 	assert!(state.effects.is_empty());

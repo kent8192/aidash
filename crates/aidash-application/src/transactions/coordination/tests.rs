@@ -118,7 +118,7 @@ impl Adapter {
 		let mut state = self.state.lock().unwrap();
 		state.log.push(event.clone());
 		if state.fail_event.as_ref() == Some(&event) {
-			return Err(Error::External(event));
+			return Err(Error::Internal(event));
 		}
 		Ok(())
 	}
@@ -465,7 +465,7 @@ async fn failed_settlement_cannot_acknowledge_the_vote(manifest: Manifest, #[cas
 	let adapter = Adapter::new(&manifest);
 	adapter.state.lock().unwrap().fail_event = Some(failure.into());
 	assert!(
-		matches!(adapter.coordinator().advance(manifest.id).await, Err(Error::External(message)) if message == failure)
+		matches!(adapter.coordinator().advance(manifest.id).await, Err(Error::Internal(message)) if message == failure)
 	);
 	assert_eq!(adapter.state.lock().unwrap().votes[0].phase, "PENDING");
 	let log = adapter.log();
@@ -594,7 +594,7 @@ async fn lease_release_failure_takes_priority_over_advance_failure(manifest: Man
 		.advance(Uuid::from_u128(99))
 		.await
 		.unwrap_err();
-	assert!(matches!(error, Error::External(message) if message == "lease.release"));
+	assert!(matches!(error, Error::Internal(message) if message == "lease.release"));
 }
 
 #[rstest]

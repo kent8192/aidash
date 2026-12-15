@@ -33,6 +33,11 @@ pub trait Scope: Send + RowOutcome {
 		state: HumanState,
 		cursor: Option<Uuid>,
 	) -> Result<Vec<HumanRequest>>;
+	/// A person may receive a question published on a readable Card while its
+	/// originating worker runs in a private team Thread.
+	async fn addressed_to_reader(&mut self, _request: Uuid) -> Result<bool> {
+		Ok(false)
+	}
 	async fn thread_allowed(&mut self, id: Uuid) -> Result<bool>;
 	async fn human_resource(&mut self, request: &HumanRequest) -> Result<Resource>;
 	async fn decide(&mut self, resource: &Resource, action: &str) -> Result<bool>;

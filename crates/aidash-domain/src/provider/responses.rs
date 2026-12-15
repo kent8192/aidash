@@ -33,28 +33,34 @@ pub fn encoded_openrouter_input_body(request: &ModelRequest) -> Result<Value> {
 /// Runtime callers supply encoded media, while budgets supply empty payload
 /// frames and reserve their provider-side media allowance separately.
 pub fn input_body(request: &ModelRequest, parts: impl Iterator<Item = Value>) -> Result<Value> {
-	build(request, parts, true, false)
+	build(request, parts, true, false, true)
 }
 
-/// The body request budgets measure: the namespaced tools of [`input_body`]
-/// plus the replayed Provider activity that only the OpenRouter body carries,
-/// so the estimate covers whichever Responses transport sends the request.
-/// Without Provider activity it equals [`input_body`].
+/// Reserve the larger media framing. The estimate includes namespaced tools
+/// and provider activity so it can cover either Responses transport.
 pub(crate) fn estimate_input_body(
 	request: &ModelRequest,
-	parts: impl Iterator<Item = Value>,
+	parts: impl Iterator<Item = Value> + Clone,
 ) -> Result<Value> {
-	build(request, parts, true, true)
+	let adjacent = build(request, parts.clone(), true, true, false)?;
+	if request.media_anchors.is_empty() {
+		return Ok(adjacent);
+	}
+	let inline = build(request, parts, true, true, true)?;
+	Ok(if inline.to_string().len() > adjacent.to_string().len() {
+		inline
+	} else {
+		adjacent
+	})
 }
 
 /// OpenRouter's Responses API accepts flat function tools and carries no
-/// namespace field on calls, so its transport uses this serialization. The
-/// model-visible messages and media framing are otherwise identical.
+/// namespace field on calls. Tool media follow the tool results in a user message.
 pub fn openrouter_input_body(
 	request: &ModelRequest,
 	parts: impl Iterator<Item = Value>,
 ) -> Result<Value> {
-	build(request, parts, false, true)
+	build(request, parts, false, true, false)
 }
 
 fn build(
@@ -62,8 +68,9 @@ fn build(
 	parts: impl Iterator<Item = Value>,
 	namespaced: bool,
 	replay_activity: bool,
+	inline_tool_media: bool,
 ) -> Result<Value> {
-	let chat = request.body(parts, false);
+	let chat = request.body(parts, false, inline_tool_media);
 	let messages = chat["messages"]
 		.as_array()
 		.ok_or_else(|| Error::Invalid("model request has no messages".into()))?;
@@ -132,11 +139,17 @@ fn build(
 					input.push(item);
 				}
 			}
-			Some("tool") => input.push(json!({
+			Some("tool") => {
+				let output = match &message["content"] {
+					parts @ Value::Array(_) => json!(content(parts)?),
+					text => text.clone(),
+				};
+				input.push(json!({
 				"type":"function_call_output",
 				"call_id":message["tool_call_id"],
-				"output":message["content"],
-			})),
+				"output":output,
+				}));
+			}
 			_ => return Err(Error::Invalid("unsupported Responses message role".into())),
 		}
 	}
@@ -158,7 +171,38 @@ fn build(
 /// plan route and flat for OpenRouter.
 fn tool_list(specs: &[super::ToolSpec], namespaced: bool) -> Value {
 	let tools = specs.iter().map(|tool| {
-		json!({"type":"function","name":tool.name,"description":tool.description,"parameters":tool.parameters})
+		let mut definition = json!({"type":"function","name":tool.name,"description":tool.description,"parameters":tool.parameters});
+		// A migration can omit untouched mappings and choose between
+		// explicit sources and a selector. Requiring every schema field
+		// would make an ordinary replacement impossible.
+		if namespaced
+			&& matches!(tool.name.as_str(), "topology_apply" | "topology_check")
+			&& tool.parameters["properties"].get("migration").is_some()
+		{
+			definition["strict"] = json!(false);
+			return definition;
+		}
+		let optional = match tool.name.as_str() {
+			"goal_propose" if tool.parameters["properties"].get("playbooks").is_some() => "playbooks",
+			"goal_propose" => "saved_topology",
+			"task_plan_apply" | "topology_apply"
+				if tool.parameters["properties"].get("departure_reasons").is_some() => "departure_reasons",
+			"work_handoff" => "question",
+			_ => return definition,
+		};
+		if namespaced {
+			let nullable = tool.parameters["properties"][optional]["anyOf"]
+				.as_array()
+				.is_some_and(|alternatives| alternatives.iter().any(|schema| schema["type"] == "null"));
+			if nullable && let Some(required) = definition["parameters"]["required"].as_array_mut() {
+				required.push(json!(optional));
+				definition["strict"] = json!(true);
+			} else {
+				// The deployed 1.0.0 schemas did not accept explicit null.
+				definition["strict"] = json!(false);
+			}
+		}
+		definition
 	}).collect::<Vec<_>>();
 	if namespaced {
 		json!([{
@@ -270,6 +314,45 @@ mod tests {
 		assert_eq!(body["tools"][0]["type"], "namespace");
 		assert_eq!(body["tools"][0]["name"], TOOL_NAMESPACE);
 		assert_eq!(body["input"][1]["namespace"], TOOL_NAMESPACE);
+	}
+
+	#[test]
+	fn plan_tool_parameters_distinguish_nullable_options_from_legacy_options() {
+		let mut request = request();
+		let optional = json!({"anyOf":[{"type":"object"},{"type":"null"}]});
+		request.tools.extend([
+			ToolSpec {
+				name: "work_handoff".into(),
+				description: "Hand work to the Entry Point".into(),
+				parameters: json!({
+					"type":"object",
+					"required":["instruction"],
+					"properties":{"instruction":{"type":"string"},"question":optional},
+					"additionalProperties":false
+				}),
+			},
+			ToolSpec {
+				name: "goal_propose".into(),
+				description: "Propose a Goal".into(),
+				parameters: json!({
+					"type":"object",
+					"required":["goal"],
+					"properties":{"goal":{"type":"string"},"playbooks":{"type":"array"}},
+					"additionalProperties":false
+				}),
+			},
+		]);
+		let body = input_body(&request, std::iter::empty()).unwrap();
+		let tools = body["tools"][0]["tools"].as_array().unwrap();
+		assert!(tools[0].get("strict").is_none());
+		assert_eq!(tools[1]["strict"], true);
+		assert_eq!(
+			tools[1]["parameters"]["required"],
+			json!(["instruction", "question"])
+		);
+		assert_eq!(tools[1]["parameters"]["properties"]["question"], optional);
+		assert_eq!(tools[2]["strict"], false);
+		assert_eq!(tools[2]["parameters"], request.tools[2].parameters);
 	}
 
 	#[test]

@@ -32,6 +32,84 @@ pub(crate) struct StateReads<'a> {
 	pub access: &'a mut crate::apps::identity::services::access::Access,
 	pub federation: &'a crate::federation::Federation,
 }
+/// Identify only local conducted Threads. A direct Thread or a Run admitted
+/// from a remote owner keeps the existing candidate and cursor semantics.
+pub(super) fn conducted_candidate(table: &str) -> reinhardt::query::SimpleExpr {
+	let id = if table == "threads" {
+		"id"
+	} else {
+		"thread_id"
+	};
+	Expr::subquery(
+		Query::select()
+			.column((Alias::new("card_thread"), Alias::new("id")))
+			.from_as(Alias::new("threads"), Alias::new("card_thread"))
+			.and_where(
+				Expr::col((Alias::new("card_thread"), Alias::new("id")))
+					.equals((Alias::new(table), Alias::new(id))),
+			)
+			.and_where(
+				Expr::col((Alias::new("card_thread"), Alias::new("conducted")))
+					.eq(true)
+					.or(
+						Expr::col((Alias::new("card_thread"), Alias::new("card_thread_id")))
+							.is_not_null(),
+					),
+			)
+			.to_owned(),
+	)
+	.into()
+}
+
+/// State cursors contain candidate ids. Resolve conducted visibility before
+/// selecting even the last candidate; keep each database read bounded.
+pub(super) async fn readable_window<T: crate::database::Record>(
+	access: &mut crate::authorization::access::Access,
+	mut query: SelectStatement,
+	table: &str,
+	order: &str,
+) -> crate::Result<Vec<T>> {
+	use aidash_application::authorization::bounded_reads::PAGE_SIZE;
+	query.expr_as(conducted_candidate(table), Alias::new("conducted_id"));
+	query.limit(PAGE_SIZE as u64);
+	let mut visible = Vec::new();
+	let mut after = None;
+	loop {
+		let mut window = query.clone();
+		if let Some((at, id)) = after {
+			window.and_where(
+				Expr::col(Alias::new(order))
+					.lt(Expr::value(at))
+					.or(Expr::col(Alias::new(order))
+						.eq(Expr::value(at))
+						.and(Expr::col("id").lt(Expr::value(id)))),
+			);
+		}
+		let rows = crate::database::native::query(&window.to_string(PostgresQueryBuilder))
+			.fetch_all(&mut **access.tx)
+			.await?;
+		let more = rows.len() == PAGE_SIZE;
+		for row in rows {
+			after = Some((
+				row.try_get::<chrono::DateTime<chrono::Utc>>(order)?,
+				row.try_get::<Uuid>("id")?,
+			));
+			if let Some(thread) = row.try_get::<Option<Uuid>>("conducted_id")?
+				&& !access.allowed(thread, "thread.read").await?
+			{
+				continue;
+			}
+			visible.push(T::decode(&row)?);
+			if visible.len() == PAGE_SIZE {
+				return Ok(visible);
+			}
+		}
+		if !more {
+			break;
+		}
+	}
+	Ok(visible)
+}
 impl StateReads<'_> {
 	fn candidates(&self, table: &str, node: Option<&str>, order: &str) -> SelectStatement {
 		let mut q = Query::select();
@@ -44,23 +122,42 @@ impl StateReads<'_> {
 			.order_by(Alias::new(order), Order::Desc)
 			.order_by(Alias::new("id"), Order::Desc)
 			.limit(50);
-		// A deleted Thread is listed nowhere (#1008).
+		// A peer's Run may have no local Thread. Only local, creator-only
+		// conducted Threads should disappear before the disclosure window.
 		if table == "threads" {
-			q.and_where(Expr::col(Alias::new("deleted_at")).is_null());
+			q.and_where(Expr::col("deleted_at").is_null()).and_where(
+				Expr::col("conducted")
+					.eq(false)
+					.and(Expr::col("card_thread_id").is_null())
+					.or(Expr::col("node_readable").eq(true))
+					.or(Expr::col("created_by").eq(self.access.identity.subject.as_str())),
+			);
+		} else {
+			let private = Query::select()
+				.expr(Expr::value(1))
+				.from(Alias::new("threads"))
+				.and_where(Expr::col("id").equals((Alias::new(table), Alias::new("thread_id"))))
+				.and_where(
+					Expr::col("conducted")
+						.eq(true)
+						.or(Expr::col("card_thread_id").is_not_null()),
+				)
+				.and_where(Expr::col("node_readable").eq(false))
+				.and_where(Expr::col("created_by").ne(self.access.identity.subject.as_str()))
+				.to_owned();
+			q.and_where(Expr::exists(private).not());
 		}
 		if let Some(node) = node {
 			if table == "threads" {
-				q.and_where(Expr::col(Alias::new("node")).eq(Expr::value(node.to_owned())));
+				q.and_where(Expr::col("node").eq(node));
 			} else {
-				let mut ids = Query::select();
-				ids.column(Alias::new("id"))
+				let ids = Query::select()
+					.column(Alias::new("id"))
 					.from(Alias::new("threads"))
-					.and_where(
-						Expr::col(Alias::new("tenant"))
-							.eq(Expr::value(self.access.identity.tenant.clone())),
-					)
-					.and_where(Expr::col(Alias::new("node")).eq(Expr::value(node.to_owned())));
-				q.and_where(Expr::col(Alias::new("thread_id")).in_subquery(ids.to_owned()));
+					.and_where(Expr::col("tenant").eq(self.access.identity.tenant.as_str()))
+					.and_where(Expr::col("node").eq(node))
+					.to_owned();
+				q.and_where(Expr::col("thread_id").in_subquery(ids));
 			}
 		}
 		q
@@ -119,11 +216,9 @@ impl ThreadStateScope for StateReads<'_> {
 		if let Some(id) = cursor {
 			let mut position = self.candidates("threads", node, "created_at");
 			position.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)));
-			let row: Option<Thread> =
-				aidash_server::database::query_as(&position.to_string(PostgresQueryBuilder))
-					.fetch_optional(&mut **self.access.tx)
-					.await
-					.map_err(Error::from)?;
+			let row = readable_window::<Thread>(self.access, position, "threads", "created_at")
+				.await?
+				.pop();
 			let at = row
 				.ok_or_else(|| Error::Invalid("invalid cursor".into()))?
 				.created_at;
@@ -137,11 +232,7 @@ impl ThreadStateScope for StateReads<'_> {
 					),
 			);
 		}
-		let rows: Vec<Thread> =
-			aidash_server::database::query_as(&q.to_string(PostgresQueryBuilder))
-				.fetch_all(&mut **self.access.tx)
-				.await
-				.map_err(Error::from)?;
+		let rows: Vec<Thread> = readable_window(self.access, q, "threads", "created_at").await?;
 		Ok(rows.into_iter().map(|row| row.id).collect())
 	}
 	async fn thread_rows(&mut self, ids: &[Uuid]) -> Result<Vec<Thread>> {
@@ -158,20 +249,16 @@ impl ThreadStateScope for StateReads<'_> {
 			.map_err(Into::into)
 	}
 	async fn task_candidates(&mut self, node: Option<&str>) -> Result<Vec<Task>> {
-		let q = self
-			.candidates("tasks", node, "created_at")
-			.to_string(PostgresQueryBuilder);
-		aidash_server::database::query_as(&q)
-			.fetch_all(&mut **self.access.tx)
+		let q = self.candidates("tasks", node, "created_at");
+		readable_window(self.access, q, "tasks", "created_at")
 			.await
 			.map_err(Into::into)
 	}
 	async fn run_candidates(&mut self, node: Option<&str>) -> Result<Vec<RawRun>> {
 		let q = self
 			.candidates("task_executions", node, "updated_at")
-			.to_string(PostgresQueryBuilder);
-		aidash_server::database::query_as(&q)
-			.fetch_all(&mut **self.access.tx)
+			.to_owned();
+		readable_window(self.access, q, "task_executions", "updated_at")
 			.await
 			.map_err(Into::into)
 	}
@@ -179,9 +266,8 @@ impl ThreadStateScope for StateReads<'_> {
 		let q = self
 			.candidates("human_requests", node, "created_at")
 			.and_where(Expr::col(Alias::new("response")).is_null())
-			.to_string(PostgresQueryBuilder);
-		aidash_server::database::query_as(&q)
-			.fetch_all(&mut **self.access.tx)
+			.to_owned();
+		readable_window(self.access, q, "human_requests", "created_at")
 			.await
 			.map_err(Into::into)
 	}
@@ -193,9 +279,8 @@ impl ThreadStateScope for StateReads<'_> {
 					"target_kind",
 				)),
 			)
-			.to_string(PostgresQueryBuilder);
-		aidash_server::database::query_as(&q)
-			.fetch_all(&mut **self.access.tx)
+			.to_owned();
+		readable_window(self.access, q, "conversations", "created_at")
 			.await
 			.map_err(Into::into)
 	}

@@ -176,8 +176,10 @@ impl ReferenceScope for Shared {
 		match (method, path) {
 			("POST", "/v1/operations") => {
 				if state.runner == Runner::DiskFull {
-					return Err(Error::External(
-						"runner 507: runner_disk_full: the Runner state volume /state would be 91.00% used (limit 90%)".into(),
+					return Err(Error::upstream(
+						crate::upstream::Service::Runner,
+						"call Runner",
+						"runner 507: runner_disk_full: the Runner state volume /state would be 91.00% used (limit 90%)",
 					));
 				}
 				let body = body.unwrap();

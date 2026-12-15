@@ -332,7 +332,8 @@ pub struct Service {
 	/// Routes calls through the Tenant Secret broker on Cloud and Dedicated.
 	/// `None` on self-hosted, where [`Service::reader`] reads instead.
 	pub calls: Option<Arc<dyn SecretCalls>>,
-	pub fingerprint_key: SecretString,
+	/// Provisioning a value computes its fingerprint. A broker-only gateway resolves existing pins.
+	pub fingerprint_key: Option<SecretString>,
 	pub max_per_tenant: usize,
 }
 
@@ -476,12 +477,12 @@ pub fn admit(name: &str, endpoint: &str, hosts: Option<&[String]>) -> Result<()>
 }
 
 impl Service {
-	fn fingerprint(&self, tenant: &str, value: &SecretString) -> (String, String) {
+	fn fingerprint(&self, tenant: &str, value: &SecretString) -> Result<(String, String)> {
+		let key = self.fingerprint_key.as_ref().ok_or(Error::Forbidden)?;
 		// Independent Tenant keys, and a domain separator of their own, so a
 		// Tenant Secret never shares a Fingerprint with Key Material.
-		let mut tenant_key =
-			Hmac::<Sha256>::new_from_slice(self.fingerprint_key.expose_secret().as_bytes())
-				.expect("HMAC accepts arbitrary keys");
+		let mut tenant_key = Hmac::<Sha256>::new_from_slice(key.expose_secret().as_bytes())
+			.expect("HMAC accepts arbitrary keys");
 		tenant_key.update(b"aidash-tenant-secret-fingerprint-v1\0");
 		tenant_key.update(tenant.as_bytes());
 		let tenant_key = tenant_key.finalize().into_bytes();
@@ -499,7 +500,7 @@ impl Service {
 			.into_iter()
 			.rev()
 			.collect();
-		(fingerprint, last4)
+		Ok((fingerprint, last4))
 	}
 
 	pub async fn list(&self, tenant: &str) -> Result<Vec<Metadata>> {
@@ -710,12 +711,12 @@ impl Service {
 				if let Some(value) = &input.value {
 					// A sealed Store also records the hosts, so a new value sent
 					// without hosts keeps the current ones.
+					let (fingerprint, last4) = self.fingerprint(tenant, value)?;
 					let sealed_hosts = hosts.as_deref().unwrap_or(&row.hosts);
 					let version = self
 						.store
 						.add_secret_version(tenant, &row.secret_resource, sealed_hosts, value)
 						.await?;
-					let (fingerprint, last4) = self.fingerprint(tenant, value);
 					row.pinned_version = Some(version.clone());
 					row.fingerprint = fingerprint;
 					row.last4 = last4;
@@ -768,7 +769,7 @@ impl Service {
 			hosts,
 		} = input;
 		let id = Uuid::now_v7();
-		let (fingerprint, last4) = self.fingerprint(tenant, &value);
+		let (fingerprint, last4) = self.fingerprint(tenant, &value)?;
 		let now = Utc::now();
 		let mut row = TenantSecret {
 			id,
@@ -954,7 +955,7 @@ impl Service {
 		let reader = self
 			.reader
 			.as_ref()
-			.ok_or_else(|| Error::External("Secret Store is not readable".into()))?;
+			.ok_or_else(|| Error::Unavailable("Secret Store is not readable".into()))?;
 		match reader.read(tenant, &row.secret_resource, &pinned).await {
 			Ok(value) => Ok(Resolved::Value(value)),
 			// A rejected pin is permanent; a store outage stays retryable.
@@ -1008,6 +1009,26 @@ impl Service {
 		endpoint: &str,
 		call: SecretCall,
 	) -> Result<CallSecret> {
+		self.call_secret_if_registered(tenant, subject, name, owner, endpoint, call)
+			.await?
+			.ok_or_else(|| {
+				if owner == aidash_domain::tool::SecretOwner::Personal {
+					personal_required(name)
+				} else {
+					unavailable()
+				}
+			})
+	}
+
+	pub async fn call_secret_if_registered(
+		self: &Arc<Self>,
+		tenant: &str,
+		subject: Option<&str>,
+		name: &str,
+		owner: aidash_domain::tool::SecretOwner,
+		endpoint: &str,
+		call: SecretCall,
+	) -> Result<Option<CallSecret>> {
 		let personal = match subject {
 			Some(subject) => self.personal(tenant, subject, name).await?,
 			None => None,
@@ -1017,15 +1038,10 @@ impl Service {
 		} else {
 			None
 		};
-		let row = tenant_secrets::pick_secret(personal.as_ref(), shared.as_ref(), owner)
-			.ok_or_else(|| {
-				if owner == aidash_domain::tool::SecretOwner::Personal {
-					personal_required(name)
-				} else {
-					unavailable()
-				}
-			})?;
-		self.call_secret_row(row, endpoint, call).await
+		match tenant_secrets::pick_secret(personal.as_ref(), shared.as_ref(), owner) {
+			Some(row) => self.call_secret_row(row, endpoint, call).await.map(Some),
+			None => Ok(None),
+		}
 	}
 
 	/// Resolves a repository row already selected by the caller's ownership policy.
@@ -1133,7 +1149,11 @@ impl Service {
 	pub async fn reconcile(&self) -> Result<usize> {
 		let result = self.reconcile_page(None).await?;
 		if result.failed != 0 {
-			return Err(Error::External("Tenant Secret cleanup is pending".into()));
+			return Err(Error::upstream(
+				crate::upstream::Service::SecretStore,
+				"clean up Tenant Secrets",
+				"Tenant Secret cleanup is pending",
+			));
 		}
 		Ok(result.cleaned)
 	}
@@ -1233,7 +1253,7 @@ impl SecretRouteSource for RefreshSource {
 			return Ok(first);
 		}
 		let service = self.service.upgrade().ok_or_else(|| {
-			Error::External("Tenant Secret broker routing is no longer available".into())
+			Error::Internal("Tenant Secret broker routing is no longer available".into())
 		})?;
 		// Keep the selected id across refreshes: a personal call must never re-resolve
 		// a shared name, or silently use a replacement created after deletion.

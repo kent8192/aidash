@@ -57,7 +57,7 @@ impl Ledger for Fake {
 	async fn record(&mut self, actor: Actor, command: &Command, outcome: Outcome) -> Result<()> {
 		self.log.push("record");
 		if self.fail_record {
-			return Err(Error::External("audit unavailable".into()));
+			return Err(Error::Internal("audit unavailable".into()));
 		}
 		self.receipts.insert(
 			(actor.caller_key(), command.operation_id),
@@ -275,5 +275,5 @@ async fn a_failed_audit_fails_the_command() {
 	)
 	.await
 	.unwrap_err();
-	assert!(matches!(error, Error::External(_)));
+	assert!(matches!(error, Error::Internal(_)));
 }

@@ -714,8 +714,10 @@ impl Service {
 	pub async fn reconcile(&self) -> Result<usize> {
 		let result = self.reconcile_page(None).await?;
 		if result.failed != 0 {
-			return Err(Error::External(
-				"Provider Credential cleanup is pending".into(),
+			return Err(Error::upstream(
+				crate::upstream::Service::SecretStore,
+				"clean up Provider Credentials",
+				"Provider Credential cleanup is pending",
 			));
 		}
 		Ok(result.cleaned)

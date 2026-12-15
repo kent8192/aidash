@@ -10,8 +10,15 @@ pub mod mutations;
 
 pub(crate) mod media;
 
+pub(crate) mod conducted;
 pub(crate) mod duties;
 pub(crate) mod duty_events;
 pub(crate) mod duty_scripts;
 pub(crate) mod goals;
+pub(crate) mod kanban;
+pub(crate) mod queue_limits;
 pub(crate) mod scratch;
+pub(crate) mod team_search;
+pub(crate) mod topology;
+pub(crate) mod topology_history;
+pub(crate) mod topology_requests;

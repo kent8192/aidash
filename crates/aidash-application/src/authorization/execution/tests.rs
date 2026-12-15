@@ -268,7 +268,7 @@ async fn changed_authority_retries_before_thread_or_worker_selection(#[case] cre
 		scope.current.as_mut().unwrap().subject_chain[1] = "replacement".into();
 	}
 	assert!(
-		matches!(bind_worker(&mut scope,&run,&initial,true).await,Err(Error::External(message)) if message=="execution authority changed; retry boundary")
+		matches!(bind_worker(&mut scope,&run,&initial,true).await,Err(Error::Internal(message)) if message=="execution authority changed; retry boundary")
 	);
 	assert_eq!(scope.calls, ["required_grant"]);
 	assert!(scope.selected.is_none());
@@ -366,7 +366,7 @@ async fn refreshed_credential_mismatch_never_selects_a_worker() {
 	let mut scope = Scope::default();
 	scope.identity.credential_id = Uuid::from_u128(9);
 	assert!(
-		matches!(refresh_worker(&mut scope,"aidash://node",&fixture().0).await,Err(Error::External(message)) if message=="execution authority changed; retry boundary")
+		matches!(refresh_worker(&mut scope,"aidash://node",&fixture().0).await,Err(Error::Internal(message)) if message=="execution authority changed; retry boundary")
 	);
 	assert_eq!(scope.calls, ["refresh", "optional_grant"]);
 	assert!(scope.selected.is_none());

@@ -233,7 +233,7 @@ impl InboundRepository for World {
 		expires_at: u64,
 	) -> Result<bool> {
 		if self.record_fails {
-			return Err(Error::External("the jti store is down".into()));
+			return Err(Error::Internal("the jti store is down".into()));
 		}
 		let mut recorded = self.recorded.lock().unwrap();
 		if recorded
@@ -838,7 +838,7 @@ async fn a_token_whose_jti_cannot_be_recorded_is_refused() {
 		&world,
 	)
 	.await;
-	assert!(matches!(result, Err(Error::External(_))), "{result:?}");
+	assert!(matches!(result, Err(Error::Internal(_))), "{result:?}");
 	assert!(world.recorded.lock().unwrap().is_empty());
 }
 

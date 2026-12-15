@@ -18,7 +18,7 @@ use aidash_server::{
 	federation::Federation,
 	sse,
 };
-use common::{bootstrap, cleanup, request};
+use common::{bootstrap_conducted, cleanup, request};
 use reinhardt::query::{
 	Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 };
@@ -57,17 +57,8 @@ async fn conversation(
 	let owner = application.await;
 	let (f, url, schema) = owner.runtime.parts();
 	let app = owner.application.clone();
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, created) = request(
-		&app,
-		&token,
-		"POST",
-		"/api/threads",
-		json!({"title":"Inference progress","request":"Reply","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}),
-	)
-	.await;
-	assert_eq!(status, 200, "{created}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let (_, token, handoff) = bootstrap_conducted(&f, &app, "http://127.0.0.1:9", None, None).await;
+	let run = handoff.agent_run;
 	Conversation {
 		_owner: owner,
 		f,
@@ -391,7 +382,7 @@ async fn dashboard_projections_omit_inference_markers(
 	}
 	let (status, body) = request(
 		&c.app,
-		&c.f.config.api_token,
+		&common::administrator_token(&c.f.store.pool).await,
 		"GET",
 		thread.as_str(),
 		serde_json::Value::Null,

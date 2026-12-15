@@ -217,7 +217,7 @@ async fn remote_librarian_reads_only_its_pinned_references_and_stops_on_withdraw
 	common::tenant_root(&p.b, "other").await;
 	let (status, policy) = request(
 		&p.ba,
-		&p.b.config.api_token,
+		&common::administrator_token(&p.b.store.pool).await,
 		"POST",
 		"/api/authorization/other",
 		json!({"expected_revision":0,"bundle":{
@@ -356,9 +356,20 @@ async fn a_remote_legacy_run_lists_and_loads_only_its_bound_skill(
 		),
 	]);
 	let listed = read_result(&p, 1).await;
-	let skills = listed["skills"].as_array().unwrap();
-	assert_eq!(skills.len(), 1, "{listed}");
-	assert_eq!(skills[0]["skill_id"], json!(skill.skill_id));
+	// Every Agent also lists the built-in Skills (#1349 decision 15); of the
+	// Source Skills, only the bound one is listed.
+	let sourced: Vec<&Value> = listed["skills"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter(|listed| {
+			!listed["origin"]
+				.as_str()
+				.is_some_and(|origin| origin.contains("/tools/aidash."))
+		})
+		.collect();
+	assert_eq!(sourced.len(), 1, "{listed}");
+	assert_eq!(sourced[0]["skill_id"], json!(skill.skill_id));
 	let loaded = read_result(&p, 2).await;
 	assert_eq!(loaded["content"], skill.instructions);
 	assert_unavailable(&read_result(&p, 3).await, "skill unavailable");
@@ -867,5 +878,47 @@ async fn peer_tool_discovery_reads_the_receivers_current_allowance_and_block(
 			assert_eq!(keys, ["thread_read"]);
 		}
 	}
+	p.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn remote_run_thread_read_normalizes_empty_and_current_selectors_while_refusing_unrelated(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	let run = p.run().await;
+	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	let unrelated_thread = Uuid::new_v4();
+	{
+		let mut calls = p.model.material_calls.lock().await;
+		calls.push_back(("thread_read".into(), json!({"kind":"task","id":p.task})));
+		calls.push_back((
+			"thread_read".into(),
+			json!({"kind":"task","id":p.task,"thread_id":""}),
+		));
+		calls.push_back((
+			"thread_read".into(),
+			json!({"kind":"task","id":p.task,"thread_id":run.thread_id}),
+		));
+		calls.push_back((
+			"thread_read".into(),
+			json!({"kind":"task","id":p.task,"thread_id":unrelated_thread}),
+		));
+	}
+	for round in 1..=3 {
+		let read = read_result(&p, round).await;
+		assert!(
+			read["content"]
+				.as_str()
+				.is_some_and(|content| content.contains(&task.title)),
+			"round {round}: {read}"
+		);
+	}
+	let refused = read_result(&p, 4).await;
+	assert!(
+		refused["error"].is_string(),
+		"unrelated thread must refuse without retrying locally: {refused}"
+	);
 	p.close().await;
 }

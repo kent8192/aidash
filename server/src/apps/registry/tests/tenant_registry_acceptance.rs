@@ -65,6 +65,13 @@ async fn tenant(fixture: &EndpointFixture, name: &str) {
 		},
 		condition: None,
 	});
+	aidash_application::registry::system::install_subjects(
+		&mut bundle,
+		&aidash_domain::nodes::NodeAddress::derived(
+			fixture.runtime.config.deployment.as_str(),
+			name,
+		),
+	);
 	bundle.validate().unwrap();
 	assert_json(
 		fixture
@@ -92,6 +99,17 @@ async fn credential(fixture: &EndpointFixture, tenant: &str, subject: &str) -> A
 	Arc::new(client)
 }
 
+fn topology(agent: &str) -> Value {
+	let team: aidash_domain::topology::Topology = serde_json::from_value(json!({
+		"participants":[{"id":"worker","agent":agent,"why":"the acceptance test"}],
+		"threads":[],
+		"entry_points":["worker"],"exit_points":["worker"],"why_entry_exit":"the acceptance test"
+	}))
+	.unwrap();
+	let playbook = aidash_domain::playbook::Playbook::from_topology(&team, "Acceptance");
+	json!({"id":"fixture-team","version":"1.0.0","kind":"playbook","name":{"en":"Fixture team"},
+	"description":{"en":"Acceptance"},"schema":{},"config":playbook})
+}
 fn model(id: &str) -> Value {
 	json!({"id":id,"version":"1.0.0","kind":"model","name":{"en":id},"description":{"en":"Acceptance"},"schema":{},
 		"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:9/v1","context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}})
@@ -268,6 +286,7 @@ async fn a_tenant_registers_approves_and_runs_its_own_agent_without_a_deployment
 		model("model"),
 		with_default_compaction(agent("helper", "1.0.0", "model")),
 		with_default_compaction(agent("helper", "1.1.0", "model")),
+		topology("helper@1.1.0"),
 	] {
 		let (status, body) = register(&owner, &entry).await;
 		assert_eq!(status, 200, "{body}");
@@ -279,14 +298,20 @@ async fn a_tenant_registers_approves_and_runs_its_own_agent_without_a_deployment
 		"acme",
 		json!([
 			approval("helper", "1.1.0", true),
-			approval("model", "1.0.0", true)
+			approval("model", "1.0.0", true),
+			approval("fixture-team", "1.0.0", true)
 		]),
 	)
 	.await;
 	let response = owner
 		.post(
 			"/api/threads",
-			&json!({"title":"Mine","request":"Use my agent","target":{"id":"helper","version":"1.1.0"},"target_kind":"agent"}),
+			&json!({
+				"request":"Use my agent",
+				"playbooks":[{"id":"fixture-team","version":"1.0.0"}],
+				"playbook_use":"as_written",
+				"task_model":{"model":{"id":"model","version":"1.0.0"}}
+			}),
 			"json",
 		)
 		.await
@@ -577,8 +602,8 @@ async fn a_sandboxed_built_in_is_usable_only_after_the_tenant_approves_it(
 		.as_array()
 		.unwrap()
 		.iter()
-		.find(|version| version["entry"]["id"] == "aidash.bundle.outbound_get")
-		.unwrap_or_else(|| panic!("the Deployment offers outbound requests: {versions}"))
+		.find(|version| version["entry"]["id"] == "aidash.bundle.apply_patch")
+		.unwrap_or_else(|| panic!("the Deployment offers Apply Patch: {versions}"))
 		.clone();
 	assert_eq!(bundle["needs_approval"], true);
 	assert_eq!(bundle["approval"], Value::Null);
@@ -586,15 +611,15 @@ async fn a_sandboxed_built_in_is_usable_only_after_the_tenant_approves_it(
 	let (alone, refusal) = approve(
 		&owner,
 		"acme",
-		json!([approval("aidash.bundle.outbound_get", "1.0.0", true)]),
+		json!([approval("aidash.bundle.apply_patch", "1.1.0", true)]),
 	)
 	.await;
 	let (closure, _) = approve(
 		&owner,
 		"acme",
 		json!([
-			approval("aidash.bundle.outbound_get", "1.0.0", true),
-			approval("aidash.outbound_get", "1.0.0", true)
+			approval("aidash.bundle.apply_patch", "1.1.0", true),
+			approval("aidash.apply_patch", "1.1.0", true)
 		]),
 	)
 	.await;
@@ -1718,4 +1743,331 @@ async fn library_account_authority(
 	})
 	.unwrap();
 	(client, response, running)
+}
+
+#[rstest]
+#[tokio::test]
+async fn builtin_agents_start_on_a_128k_task_model_without_agent_approval(
+	#[future] endpoint: EndpointFixture,
+) {
+	use aidash_application::registry::{bindings::execution::bound_specifications, system::agents};
+	use aidash_domain::{context::estimated_tokens, registry::AgentConfig};
+
+	let fixture = endpoint.await;
+	tenant(&fixture, "acme").await;
+	let owner = credential(&fixture, "acme", "owner").await;
+	assert_eq!(register(&owner, &model("model")).await.0, 200);
+	assert_eq!(
+		approve(&owner, "acme", json!([approval("model", "1.0.0", true)]))
+			.await
+			.0,
+		200
+	);
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let versions = all_versions(&owner, &versions_path("acme")).await;
+	for id in agents::IDS {
+		let version = versions["versions"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|version| {
+				version["entry"]["id"] == id && version["entry"]["version"] == agents::VERSION
+			})
+			.unwrap_or_else(|| panic!("{id} is missing from the Tenant Registry"));
+		assert_eq!(version["approval"], Value::Null, "{id}");
+		assert_eq!(version["needs_approval"], false, "{id}");
+		let opened = assert_json(
+			owner
+				.post(
+					"/api/threads",
+					&json!({
+						"title": "Built-in Agent fixture", "request": "Help with this request",
+						"target_kind": "node", "target": {"id": node, "version": "1"},
+						"task_model": {"model": {"id":"model","version":"1.0.0"}}
+					}),
+					"json",
+				)
+				.await
+				.unwrap(),
+			200,
+		);
+		let task = &opened["task"];
+		let task_id: Uuid = serde_json::from_value(task["id"].clone()).unwrap();
+		let claimed = owner
+			.post(
+				&format!("/api/tasks/{task_id}/claim"),
+				&json!({
+					"revision": task["revision"], "agent": {"id": id, "version": agents::VERSION}
+				}),
+				"json",
+			)
+			.await
+			.unwrap();
+		assert_eq!(claimed.status_code(), 200, "{id}: {}", claimed.text());
+
+		let context: Value =
+			sqlx::query_scalar("SELECT context FROM task_executions WHERE task_id = $1")
+				.bind(task_id)
+				.fetch_one(fixture.runtime.store.pool.fixture_driver())
+				.await
+				.unwrap();
+		let context: aidash_domain::context::Context = serde_json::from_value(context).unwrap();
+		let snapshot = context.binding_snapshot.unwrap();
+		assert_eq!(snapshot.agent.id, id);
+		assert_eq!(snapshot.task_model.as_ref().unwrap().model.id, "model");
+		let config = AgentConfig::from_snapshot(&snapshot).unwrap();
+		let specifications = bound_specifications(&snapshot, |binding, _| {
+			Ok(aidash_application::tools::plugin_specification(
+				&binding.definition,
+				binding.alias.as_deref().unwrap(),
+			))
+		})
+		.unwrap();
+		let instructions = &config.instructions;
+		let cost = estimated_tokens(
+			&json!({"instructions": instructions, "tools": specifications}).to_string(),
+		);
+		let headroom = aidash_server::bootstrap::registry_validation()
+			.bound_prompt_headroom(&snapshot, &Value::Null)
+			.unwrap();
+		println!(
+			"{id}: {cost} estimated tokens across instructions and all resolved ToolSpecs, {headroom} tokens of admitted context headroom"
+		);
+		assert!(cost < 128_000, "{id}: {cost}");
+		assert!(headroom > 0, "{id}");
+	}
+}
+
+/// One Task whose team is a single recommended Agent seat.
+fn one_task_playbook(seat: Value) -> Value {
+	json!({
+		"description": "Turn a report into a checked summary.",
+		"tasks": [{
+			"id": "main",
+			"deliverable": "A checked summary.",
+			"completion_criteria": "The summary cites every claim.",
+			"topology": {
+				"participants": [seat],
+
+				"threads": [],
+				"entry_points": ["worker"],
+				"exit_points": ["worker"],
+				"why_entry_exit": "The Agent writes and returns the summary."
+			}
+		}]
+	})
+}
+
+fn playbook_entry(id: &str, config: Value) -> Value {
+	json!({"id":id,"version":"1.0.0","kind":"playbook","name":{"en":id},
+		"description":{"en":"A Playbook"},"schema":{},"config":config})
+}
+
+/// A Playbook is a decoded document; the Registry refuses one that breaks its
+/// own rules and returns every violation with its path (#1497, contract §7).
+#[rstest]
+#[tokio::test]
+async fn the_registry_refuses_an_invalid_playbook_with_its_violations(
+	#[future] endpoint: EndpointFixture,
+) {
+	// Arrange
+	let fixture = endpoint.await;
+	tenant(&fixture, "acme").await;
+	let owner = credential(&fixture, "acme", "owner").await;
+	// An either-kind seat may not name a recommendation.
+	let config = one_task_playbook(json!({
+		"id": "worker", "kind": "any", "ref": "helper@1.1.0", "why": "Writes the summary."
+	}));
+
+	// Act
+	let (status, body) = register(&owner, &playbook_entry("bad-playbook", config)).await;
+
+	// Assert
+	assert_eq!(status, 400, "{body}");
+	let violations = body["violations"]
+		.as_array()
+		.unwrap_or_else(|| panic!("the refusal lists its violations: {body}"));
+	let violation = violations
+		.iter()
+		.find(|violation| violation["code"] == "any_seat_filled")
+		.unwrap_or_else(|| panic!("any_seat_filled is listed: {body}"));
+	assert_eq!(
+		violation["path"],
+		"/tasks/main/topology/participants/worker/ref"
+	);
+	assert_eq!(violation["rule"], "form");
+	assert!(
+		violation["message"].as_str().unwrap().contains("Open Seat"),
+		"{violation}"
+	);
+}
+
+/// A valid Playbook is stored under the `playbook` kind (#1497, contract §2).
+#[rstest]
+#[tokio::test]
+async fn the_registry_accepts_a_valid_playbook(#[future] endpoint: EndpointFixture) {
+	// Arrange
+	let fixture = endpoint.await;
+	tenant(&fixture, "acme").await;
+	let owner = credential(&fixture, "acme", "owner").await;
+	let config = one_task_playbook(json!({
+		"id": "worker", "kind": "agent", "ref": "aidash.writer-translator@1.0.0", "why": "Writes the summary."
+	}));
+
+	// Act
+	let (status, body) = register(&owner, &playbook_entry("good-playbook", config)).await;
+
+	// Assert
+	assert_eq!(status, 200, "{body}");
+	let (status, approved) = approve(
+		&owner,
+		"acme",
+		json!([approval("good-playbook", "1.0.0", true)]),
+	)
+	.await;
+	assert_eq!(status, 200, "{approved}");
+	let listed = assert_json(
+		owner
+			.get("/api/registry?kind=playbook&query=checked%20summary")
+			.await
+			.unwrap(),
+		200,
+	);
+	assert_eq!(listed[0]["id"], "good-playbook", "{listed}");
+
+	tenant(&fixture, "globex").await;
+	let globex = credential(&fixture, "globex", "owner").await;
+	let (mismatched_version, _) = approve(
+		&owner,
+		"acme",
+		json!([approval("good-playbook", "2.0.0", true)]),
+	)
+	.await;
+	assert_eq!(mismatched_version, 404);
+	let (wrong_tenant, _) = approve(
+		&globex,
+		"globex",
+		json!([approval("good-playbook", "1.0.0", true)]),
+	)
+	.await;
+	assert_eq!(wrong_tenant, 404);
+}
+
+fn playbook_file(config: Value) -> Value {
+	json!({
+		"id":"imported-review","version":"1.0.0","name":{"en":"Imported review"},
+		"description":{"en":"A Playbook file."},"config":config,
+	})
+}
+
+async fn import_file(owner: &APIClient, file: &Value, status: u16) -> Value {
+	assert_json(
+		owner
+			.post("/api/registry/playbooks/import", file, "json")
+			.await
+			.unwrap(),
+		status,
+	)
+}
+
+#[rstest]
+#[tokio::test]
+async fn playbook_import_registers_a_draft_with_approved_recommendations(
+	#[future] endpoint: EndpointFixture,
+) {
+	let fixture = endpoint.await;
+	tenant(&fixture, "acme").await;
+	let owner = credential(&fixture, "acme", "owner").await;
+	assert_eq!(register(&owner, &model("model")).await.0, 200);
+	assert_eq!(
+		approve(&owner, "acme", json!([approval("model", "1.0.0", true)]))
+			.await
+			.0,
+		200
+	);
+	assert_eq!(
+		register(&owner, &agent("helper", "1.1.0", "model")).await.0,
+		200
+	);
+	assert_eq!(
+		approve(&owner, "acme", json!([approval("helper", "1.1.0", true)]))
+			.await
+			.0,
+		200
+	);
+	let file = playbook_file(one_task_playbook(
+		json!({"id":"worker","kind":"agent","ref":"helper","why":"Writes the summary."}),
+	));
+	let saved = import_file(&owner, &file, 200).await;
+	assert_eq!(saved["id"], "imported-review");
+	assert_eq!(saved["config"], file["config"]);
+	let versions = all_versions(&owner, &versions_path("acme")).await;
+	let draft = versions["versions"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|version| version["entry"]["id"] == "imported-review")
+		.unwrap();
+	assert_eq!(draft["needs_approval"], true);
+	assert!(draft["approval"].is_null());
+}
+
+#[rstest]
+#[tokio::test]
+async fn playbook_import_lists_each_missing_recommendation_and_registers_nothing(
+	#[future] endpoint: EndpointFixture,
+) {
+	let fixture = endpoint.await;
+	tenant(&fixture, "acme").await;
+	let owner = credential(&fixture, "acme", "owner").await;
+	let mut config = one_task_playbook(
+		json!({"id":"worker","kind":"agent","ref":"first-missing@1.0.0","why":"Writes the summary."}),
+	);
+	let mut other = config["tasks"][0].clone();
+	other["id"] = json!("review");
+	other["topology"]["participants"][0]["ref"] = json!("second-missing");
+	config["tasks"].as_array_mut().unwrap().push(other);
+	let result = import_file(&owner, &playbook_file(config), 400).await;
+	let violations = result["violations"].as_array().unwrap();
+	assert_eq!(violations.len(), 2, "{result}");
+	for (violation, task) in violations.iter().zip(["main", "review"]) {
+		assert_eq!(violation["code"], "agent_missing", "{violation}");
+		assert_eq!(
+			violation["path"],
+			format!("/tasks/{task}/topology/participants/worker/ref")
+		);
+	}
+	let versions = all_versions(&owner, &versions_path("acme")).await;
+	assert!(
+		!versions["versions"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|version| version["entry"]["id"] == "imported-review")
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn playbook_import_refuses_invalid_documents_with_the_native_rule(
+	#[future] endpoint: EndpointFixture,
+) {
+	let fixture = endpoint.await;
+	tenant(&fixture, "acme").await;
+	let owner = credential(&fixture, "acme", "owner").await;
+	let config = one_task_playbook(json!({
+		"id":"worker","kind":"any","ref":"helper@1.0.0","why":"Writes the summary."
+	}));
+	let result = import_file(&owner, &playbook_file(config), 400).await;
+	assert!(
+		result["violations"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|violation| {
+				violation["code"] == "any_seat_filled"
+					&& violation["path"] == "/tasks/main/topology/participants/worker/ref"
+			}),
+		"{result}"
+	);
 }

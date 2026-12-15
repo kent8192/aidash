@@ -100,7 +100,7 @@ impl FailureScope for Scope {
 	async fn deliver_inputs(&mut self) -> Result<()> {
 		self.calls.push("inputs");
 		if self.input_failed {
-			Err(Error::External("Home unavailable".into()))
+			Err(Error::Unavailable("Home unavailable".into()))
 		} else {
 			Ok(())
 		}
@@ -189,7 +189,7 @@ async fn terminal_home_outcome_is_never_overwritten(
 async fn input_delivery_failure_finishes_authority_before_outbox_retry(mut scope: Scope) {
 	scope.input_failed = true;
 	assert!(
-		matches!(deliver(&mut scope).await, Err(Error::External(message)) if message == "Home unavailable")
+		matches!(deliver(&mut scope).await, Err(Error::Unavailable(message)) if message == "Home unavailable")
 	);
 	assert_eq!(scope.calls, ["admit", "inputs", "authority"]);
 }
@@ -264,7 +264,7 @@ impl TerminalRepository for Repository {
 	async fn deliver_inputs(&self, run: &RunMetadata) -> Result<()> {
 		assert_eq!(run.id, self.run.id);
 		self.calls.lock().unwrap().push("deliver");
-		Err(Error::External("Home unavailable".into()))
+		Err(Error::Unavailable("Home unavailable".into()))
 	}
 	async fn defer_inputs(&self, run: Uuid) -> Result<()> {
 		assert_eq!(run, self.run.id);

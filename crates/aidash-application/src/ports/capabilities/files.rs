@@ -36,6 +36,22 @@ pub enum Action<'a> {
 		scratch_space_id: String,
 	},
 }
+/// Where a Scratch Space `file_read` or `file_search` goes (#1384 decisions 2
+/// to 4).
+pub enum ScratchSource {
+	/// The Run's own Task Layer, through its Pod; a Pod is placed if needed.
+	Own,
+	/// Somewhere the Run reads without a Layer of its own: the Space Base, or
+	/// the Task Layer of the Task it named. `read` says which and goes into the
+	/// result; `unfolded` lists the Thread's other Tasks whose work is not in
+	/// the Space Base yet.
+	Elsewhere {
+		// Boxed: a Pod context is much larger than `Own`.
+		context: Box<super::pod_operations::PodContext>,
+		read: Value,
+		unfolded: Vec<Value>,
+	},
+}
 #[async_trait]
 pub trait VerifiedFile: Send {
 	async fn read_range(&mut self, offset: u64, limit: u64) -> Result<Vec<u8>>;
@@ -67,12 +83,28 @@ pub trait FileScopePort: Send {
 	) -> Result<Option<super::pod_operations::PodContext>> {
 		Ok(None)
 	}
+	/// Where a Scratch Space read of the Run goes. `task` is the Card number or
+	/// Task id the call named. Without Execution Pods every read is the Run's own.
+	async fn scratch_source(
+		&mut self,
+		_run: &RunMetadata,
+		_task: Option<&str>,
+	) -> Result<ScratchSource> {
+		Ok(ScratchSource::Own)
+	}
 	/// Recheck Scratch Space access and retain it through detached file settlement.
 	async fn recheck_pod(
 		&mut self,
 		run: &RunMetadata,
 	) -> Result<Option<super::pod_operations::PodContext>> {
 		self.pod(run).await
+	}
+	/// Return the pending reason when writes to this Task's Layer are on hold.
+	async fn storage_write_hold(
+		&mut self,
+		_run: &RunMetadata,
+	) -> Result<Option<crate::CapacityPending>> {
+		Ok(None)
 	}
 	async fn authorize(&mut self, area: &Area, action: &str) -> Result<()>;
 	async fn execute(
@@ -154,7 +186,7 @@ pub trait FileScopePort: Send {
 		_claim: Uuid,
 		_result: &Value,
 	) -> Result<()> {
-		Err(crate::Error::External(
+		Err(crate::Error::Unavailable(
 			"Scratch patch settlement unavailable".into(),
 		))
 	}

@@ -41,6 +41,13 @@ impl<K, V> Default for Loaded<K, V> {
 }
 
 impl<K: Ord + Clone, V: Clone> Loaded<K, V> {
+	/// Add what `other` asked and found; an earlier answer is replaced by a later one.
+	fn merge(&mut self, other: &Self) {
+		self.asked.extend(other.asked.iter().cloned());
+		for (key, value) in &other.found {
+			self.found.insert(key.clone(), value.clone());
+		}
+	}
 	fn get(&self, key: &K) -> Option<Option<V>> {
 		self.asked
 			.contains(key)
@@ -48,8 +55,19 @@ impl<K: Ord + Clone, V: Clone> Loaded<K, V> {
 	}
 }
 
+/// Raw records only. Discarded at both ends of a walk, including failed walks.
+/// A delivery belongs to the Run being checked, which changes during traversal.
+#[derive(Default)]
+struct WalkSources {
+	tenant: String,
+	epoch: u64,
+	runs: Loaded<Recorded, domain::RunMetadata>,
+	undelivered: Loaded<(Uuid, Recorded), ()>,
+}
+
 #[derive(Default)]
 pub(crate) struct ReadLookups {
+	sources: WalkSources,
 	tasks: Loaded<Recorded, domain::Task>,
 	messages: Loaded<Recorded, domain::Message>,
 	conversations: Loaded<Recorded, domain::Conversation>,
@@ -57,6 +75,9 @@ pub(crate) struct ReadLookups {
 	producers: Loaded<Output, Vec<Uuid>>,
 	grants: Loaded<Output, Vec<Uuid>>,
 	walking: bool,
+	/// Set by the Thread detail read: its row pages load their raw rows in one
+	/// statement per table, as `/api/state` does (#1294).
+	pub(crate) preload_rows: bool,
 	state: Option<StateRows>,
 	passes: Passes,
 	/// Evaluations already allowed under this authority (`Access::repeat_key`).
@@ -77,16 +98,13 @@ struct StateRows {
 	remote_outputs: Loaded<Output, Vec<Uuid>>,
 	runs: BTreeMap<Recorded, domain::RunMetadata>,
 	sources: BTreeMap<Uuid, Vec<RecordedRead>>,
-	registry_reads: BTreeMap<Uuid, Vec<(String, String)>>,
+	registry_reads: BTreeMap<Uuid, Vec<StateRegistryRead>>,
 	definitions: Loaded<(String, String), Value>,
 	catalog_restrictions: Option<NodeEntries<Option<Value>>>,
 	catalog_documents: Option<NodeEntries<Value>>,
 	installations: Loaded<String, Value>,
 	revisions: Loaded<String, Value>,
-	remote_reads: BTreeMap<
-		Uuid,
-		Vec<aidash_application::ports::federation::registry_reads::RegistryJournalRow>,
-	>,
+	remote_reads: BTreeMap<Uuid, Vec<StateRemoteRead>>,
 	snapshots: BTreeMap<Uuid, Option<Value>>,
 	received: BTreeMap<Uuid, Option<(String, Uuid, String)>>,
 	binding_runs: BTreeSet<Uuid>,
@@ -119,6 +137,7 @@ impl ReadLookups {
 		*self = Self {
 			passes: std::mem::take(&mut self.passes),
 			state: self.state.take(),
+			preload_rows: self.preload_rows,
 			allowed: std::mem::take(&mut self.allowed),
 			..Self::default()
 		};
@@ -304,6 +323,7 @@ struct StateRegistryRead {
 	run_id: Uuid,
 	entry_id: String,
 	entry_version: String,
+	run_only: bool,
 }
 #[derive(Deserialize)]
 struct StateRemoteRead {
@@ -314,6 +334,7 @@ struct StateRemoteRead {
 	digest: String,
 	metadata: Value,
 	same_tenant: bool,
+	run_only: bool,
 }
 #[derive(Deserialize)]
 struct StateThread {
@@ -322,6 +343,7 @@ struct StateThread {
 }
 #[derive(Deserialize)]
 struct StateOwner {
+	conducted: bool,
 	thread_id: Uuid,
 	owner_subject: String,
 	/// The Duty whose own Thread this is, selected in the same statement.
@@ -551,8 +573,41 @@ impl Access {
 			for task in tasks {
 				rows.tasks.insert((task.id, task.thread_id), task.clone());
 			}
-			rows.outputs = outputs;
-			rows.remote_outputs = remote_outputs;
+			rows.outputs.merge(&outputs);
+			rows.remote_outputs.merge(&remote_outputs);
+		}
+		Ok(())
+	}
+
+	/// Start the raw-row preload if none is active; an active one is kept.
+	pub(crate) async fn ensure_state_preload(&mut self) -> Result<()> {
+		if !self.has_state_preload() {
+			self.begin_state_registry_preload();
+			self.prepare_state_builtin_definitions().await?;
+		}
+		Ok(())
+	}
+
+	/// Load who produced these Messages in one statement per table. Disclosure
+	/// still runs for every Message; only the raw producer rows are shared.
+	pub(crate) async fn prepare_state_messages(
+		&mut self,
+		messages: &[domain::Message],
+	) -> Result<()> {
+		if messages.is_empty() {
+			return Ok(());
+		}
+		self.ensure_state_preload().await?;
+		let outputs = messages
+			.iter()
+			.map(|message| (message.thread_id, "message".to_owned(), message.id))
+			.collect();
+		self.prepare_outputs(outputs).await?;
+		let producers = self.read_lookups.producers.clone();
+		let grants = self.read_lookups.grants.clone();
+		if let Some(rows) = self.read_lookups.state.as_mut() {
+			rows.outputs.merge(&producers);
+			rows.remote_outputs.merge(&grants);
 		}
 		Ok(())
 	}
@@ -815,13 +870,40 @@ impl Access {
 		})
 	}
 	pub(crate) fn state_registry_reads(&mut self, run: Uuid) -> Option<Vec<(String, String)>> {
-		self.current_state_rows()?.registry_reads.get(&run).cloned()
+		let own = self.checks_own_discovery(run);
+		Some(
+			self.current_state_rows()?
+				.registry_reads
+				.get(&run)?
+				.iter()
+				.filter(|read| own || !read.run_only)
+				.map(|read| (read.entry_id.clone(), read.entry_version.clone()))
+				.collect(),
+		)
 	}
 	pub(crate) fn state_remote_reads(
 		&mut self,
 		run: Uuid,
 	) -> Option<Vec<aidash_application::ports::federation::registry_reads::RegistryJournalRow>> {
-		self.current_state_rows()?.remote_reads.get(&run).cloned()
+		let own = self.checks_own_discovery(run);
+		Some(
+			self.current_state_rows()?
+				.remote_reads
+				.get(&run)?
+				.iter()
+				.filter(|read| own || !read.run_only)
+				.map(|read| {
+					(
+						read.node_id.clone(),
+						read.entry_id.clone(),
+						read.entry_version.clone(),
+						read.digest.clone(),
+						read.metadata.clone(),
+						read.same_tenant,
+					)
+				})
+				.collect(),
+		)
 	}
 	pub(crate) fn state_metadata(&mut self, run: Uuid) -> Option<domain::RunMetadata> {
 		self.current_state_rows()?
@@ -890,6 +972,13 @@ impl Access {
 		let (sql, values) = Query::select()
 			.columns(["thread_id", "owner_subject"].map(Alias::new))
 			.expr_as(
+				crate::apps::identity::repositories::nodes::conducted_thread(
+					Expr::col((Alias::new("authorization_threads"), Alias::new("thread_id")))
+						.into(),
+				),
+				Alias::new("conducted"),
+			)
+			.expr_as(
 				crate::apps::workspaces::repositories::duties::own_duty(
 					Expr::col((Alias::new("authorization_threads"), Alias::new("thread_id")))
 						.into(),
@@ -903,6 +992,7 @@ impl Access {
 					Expr::col((Alias::new("authorization_threads"), Alias::new("thread_id")))
 						.into(),
 					Expr::col((Alias::new("authorization_threads"), Alias::new("tenant"))).into(),
+					Some(&self.identity.subject),
 				),
 			)
 			.and_where(Expr::col("tenant").eq(Expr::value(&self.identity.tenant)))
@@ -919,6 +1009,7 @@ impl Access {
 				true,
 				&aidash_application::ports::authorization::threads::ThreadOwner {
 					owner: owner.owner_subject,
+					conducted: owner.conducted,
 					duty_id: owner.duty_id,
 				},
 			);
@@ -1305,19 +1396,12 @@ impl Access {
 		}
 		for read in registry {
 			if let Some(items) = rows.registry_reads.get_mut(&read.run_id) {
-				items.push((read.entry_id, read.entry_version));
+				items.push(read);
 			}
 		}
 		for read in remote {
 			if let Some(items) = rows.remote_reads.get_mut(&read.run_id) {
-				items.push((
-					read.node_id,
-					read.entry_id,
-					read.entry_version,
-					read.digest,
-					read.metadata,
-					read.same_tenant,
-				));
+				items.push(read);
 			}
 		}
 		for row in semantic {
@@ -1362,6 +1446,98 @@ impl Access {
 		Ok(())
 	}
 
+	fn walk_sources(&mut self) -> &mut WalkSources {
+		let epoch = self.tx.transaction.as_ref().map_or(0, |tx| tx.lock_epoch());
+		let rows = &mut self.read_lookups.sources;
+		if rows.epoch != epoch || rows.tenant != self.identity.tenant {
+			*rows = WalkSources {
+				tenant: self.identity.tenant.clone(),
+				epoch,
+				..Default::default()
+			};
+		}
+		rows
+	}
+
+	pub(crate) fn walk_run(
+		&mut self,
+		id: Uuid,
+		thread: Uuid,
+	) -> Option<Option<domain::RunMetadata>> {
+		self.walk_sources().runs.get(&(id, thread))
+	}
+
+	pub(crate) fn walk_exchange_delivered(
+		&mut self,
+		run: Uuid,
+		message: &domain::Message,
+	) -> Option<bool> {
+		self.walk_sources()
+			.undelivered
+			.get(&(run, (message.id, message.thread_id)))
+			.map(|missing| missing.is_none())
+	}
+
+	/// Only prefetch direct dependencies of this Run. Preserve the metadata
+	/// projection from #1603 and the message/Thread pair on every hit or miss.
+	async fn prepare_walk_records(&mut self, sources: &[RecordedRead]) -> Result<()> {
+		const CHUNK: usize = 512;
+		let run = self.walking_run.or(self.read_run);
+		let rows = self.walk_sources();
+		let mut runs = BTreeSet::new();
+		let mut messages = Vec::new();
+		for (thread, kind, id) in sources {
+			let key = (*id, *thread);
+			match kind.as_str() {
+				"run" if rows.runs.asked.insert(key) => {
+					runs.insert(*id);
+				}
+				"message"
+					if run.is_some_and(|run| !rows.undelivered.asked.contains(&(run, key))) =>
+				{
+					messages.push(key)
+				}
+				_ => {}
+			}
+		}
+		for chunk in runs.into_iter().collect::<Vec<_>>().chunks(CHUNK) {
+			let query = Query::select()
+				.columns(crate::database::RUN_METADATA_COLUMNS.iter().copied())
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col("tenant").eq(Expr::value(&self.identity.tenant)))
+				.and_where(Expr::col("id").is_in(chunk.iter().copied().map(Expr::value)))
+				.to_string(PostgresQueryBuilder);
+			let loaded: Vec<domain::RunMetadata> = crate::database::query_as(&query)
+				.fetch_all(&mut **self.tx)
+				.await?;
+			for row in loaded {
+				self.read_lookups
+					.sources
+					.runs
+					.found
+					.insert((row.id, row.thread_id), row);
+			}
+		}
+		let Some(run) = run else { return Ok(()) };
+		const MESSAGE_KEY: [&str; 2] = ["id", "thread_id"];
+		for chunk in messages.chunks(CHUNK) {
+			let query = crate::apps::execution::models::RunInput::undelivered_exchanges(run)
+				.columns(MESSAGE_KEY)
+				.and_where(Expr::col("tenant").eq(Expr::value(&self.identity.tenant)))
+				.and_where(Expr::col("id").is_in(chunk.iter().map(|(id, _)| Expr::value(*id))))
+				.to_string(PostgresQueryBuilder);
+			let missing = crate::database::native::query_as::<(Uuid, Uuid)>(&query)
+				.columns(&MESSAGE_KEY)
+				.fetch_all(&mut **self.tx)
+				.await?;
+			let rows = &mut self.read_lookups.sources.undelivered;
+			rows.asked.extend(chunk.iter().map(|key| (run, *key)));
+			rows.found
+				.extend(missing.into_iter().map(|key| ((run, key), ())));
+		}
+		Ok(())
+	}
+
 	/// Load what these recorded reads will ask for, in one statement per table.
 	/// Each row still goes through the same policy checks as a single read.
 	pub(crate) async fn prepare_walk_sources(&mut self, sources: &[RecordedRead]) -> Result<()> {
@@ -1380,6 +1556,9 @@ impl Access {
 			})
 		}) {
 			return Ok(());
+		}
+		if self.read_lookups.walking() {
+			self.prepare_walk_records(sources).await?;
 		}
 		self.prepare_read_sources(sources).await
 	}

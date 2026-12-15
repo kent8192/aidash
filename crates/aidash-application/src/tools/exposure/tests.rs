@@ -36,6 +36,10 @@ struct Operations {
 }
 #[async_trait]
 impl ToolOperations for Operations {
+	fn deployment(&self) -> aidash_domain::nodes::DeploymentId {
+		NODE.parse().unwrap()
+	}
+
 	async fn subnode_command(&self, _: &str, _: &crate::subnodes::Command) -> Result<Value> {
 		panic!("unexpected Subnode effect")
 	}
@@ -52,7 +56,11 @@ impl ToolOperations for Operations {
 	async fn skill_files(&self, _: &EntityRef) -> Result<Vec<SkillFile>> {
 		panic!("unexpected tool effect: skill_files")
 	}
-	async fn discover(&self, _: &Search) -> Result<Value> {
+	async fn discover(
+		&self,
+		_: &Search,
+		_: Option<&aidash_domain::nodes::NodeAddress>,
+	) -> Result<Value> {
 		panic!("unexpected tool effect: discover")
 	}
 	async fn create_task(&self, _: &str, _: &NewTask) -> Result<Task> {

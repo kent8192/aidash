@@ -498,7 +498,39 @@ impl ExceptionHandler for ApiErrors {
 
 #[async_trait]
 impl Middleware for Gateway {
-	async fn process(&self, mut request: Request, next: Arc<dyn Handler>) -> ViewResult<Response> {
+	/// Every request runs in an `http.request` span that continues the caller's
+	/// `traceparent` and carries the `x-request-id` sent back to it (#1428).
+	async fn process(&self, request: Request, next: Arc<dyn Handler>) -> ViewResult<Response> {
+		use tracing::Instrument as _;
+		use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+		let span = tracing::info_span!(
+			"http.request",
+			// The raw path can name Tenant objects; the route template is logged
+			// with the response instead.
+			http.method = %request.method,
+			request_id = tracing::field::Empty,
+			http.status = tracing::field::Empty,
+		);
+		if let Some(parent) = crate::telemetry::remote_parent(&request.headers) {
+			let _ = span.set_parent(parent);
+		}
+		let response = self
+			.process_in_span(request, next)
+			.instrument(span.clone())
+			.await;
+		if let Ok(response) = &response {
+			span.record("http.status", response.status.as_u16());
+		}
+		response
+	}
+}
+
+impl Gateway {
+	async fn process_in_span(
+		&self,
+		mut request: Request,
+		next: Arc<dyn Handler>,
+	) -> ViewResult<Response> {
 		let observation = observability::Observation::start(&request.method, &request.uri);
 		let context = request
 			.get_di_context::<Arc<InjectionContext>>()
@@ -511,6 +543,7 @@ impl Middleware for Gateway {
 			.await
 			.map_err(|e| reinhardt::core::exception::Error::Internal(e.to_string()))?;
 		let id = request_id(&request.headers);
+		tracing::Span::current().record("request_id", id.as_str());
 		request.headers.insert(
 			HeaderName::from_static("x-request-id"),
 			HeaderValue::from_str(&id).expect("UUID header"),
@@ -635,6 +668,8 @@ impl Middleware for Gateway {
 	}
 }
 /// The caller's UUID `x-request-id`, or a fresh one when missing or invalid.
+/// Reinhardt's `RequestIdMiddleware` echoes any client value, so this stays
+/// until it validates ids (kent8192/reinhardt-web#6941).
 fn request_id(headers: &HeaderMap) -> String {
 	headers
 		.get("x-request-id")

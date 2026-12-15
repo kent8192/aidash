@@ -69,10 +69,7 @@ impl ManagementRepository for Repository {
 		.map_err(|error| {
 			// The former HTTP adapter suppressed native External errors on list
 			// disclosure. Preserve that category without erasing database identity.
-			match Error::from(error) {
-				Error::External(message) => aidash_application::Error::External(message),
-				error => error.into(),
-			}
+			Error::from(error).into()
 		})
 	}
 	async fn status(&self, id: Uuid) -> Result<Status> {

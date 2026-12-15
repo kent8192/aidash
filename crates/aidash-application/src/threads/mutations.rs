@@ -76,3 +76,38 @@ pub async fn message(
 }
 #[cfg(test)]
 mod tests;
+
+/// Admission runs in a single transaction, including the immutable reference
+/// snapshots and the Root Task. A conducted Thread is never published empty.
+#[async_trait::async_trait]
+pub trait ConductedAdmission: ThreadMutations {
+	async fn seal_root(&mut self, thread: &Thread, request: &str) -> Result<()>;
+}
+
+pub async fn open_conducted(
+	scope: &mut dyn ConductedAdmission,
+	title: &str,
+	request: &str,
+	node: Option<&NodeName>,
+) -> Result<(Thread, Task)> {
+	let id = Uuid::new_v4();
+	let thread = create(scope, id, title, node).await?;
+	message(scope, id, request, Uuid::new_v4()).await?;
+	let task = create_task(
+		scope,
+		id,
+		&NewTask {
+			task_model: None,
+			title: title.into(),
+			description: request.into(),
+			goal: None,
+			requirements: json!({}),
+			parent_id: None,
+			dependencies: vec![],
+		},
+		None,
+	)
+	.await?;
+	scope.seal_root(&thread, request).await?;
+	Ok((thread, task))
+}

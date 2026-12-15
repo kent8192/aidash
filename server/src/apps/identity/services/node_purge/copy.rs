@@ -1,0 +1,435 @@
+//! Compare the Node-owned projection in two independently migrated databases.
+//! Both reads take a repeatable snapshot. Run with writers drained for a
+//! cutover comparison. Only counts and digests leave the database sessions.
+mod fence;
+mod page;
+pub(crate) mod shared;
+mod stage;
+
+use super::{Owners, owners, roles, rows};
+use crate::apps::identity::models::AuthorizationBundle;
+use crate::database::{
+	classification::node::{self, Ownership},
+	native::Pool,
+};
+use crate::{Error, Result};
+use aidash_application::tenancy::TenancyScope;
+use aidash_domain::nodes::NodeName;
+use reinhardt::commands::{
+	CapabilityCommand, CapabilityContext, CapabilityRequirement, CommandError, CommandResult,
+};
+use reinhardt::db::{backends::TransactionExecutor, orm::execution::convert_values};
+use reinhardt::query::{
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
+};
+use sha2::{Digest, Sha256};
+
+fn selection(table: &'static str, owners: &Owners<'_>) -> Result<Option<SimpleExpr>> {
+	if table == "nodes" {
+		return Ok(Some(
+			Expr::col("tenant")
+				.eq(owners.tenant)
+				.and(Expr::col("name").eq(owners.node)),
+		));
+	}
+	// Catalog Approvals, even when addressed to a Node, live at Tenant home.
+	if matches!(table, "authorization_catalog" | "catalog_approval_requests")
+		|| matches!(
+			node::ownership(table)?,
+			Ownership::Shared | Ownership::Audit | Ownership::Recovery
+		) {
+		return Ok(None);
+	}
+	Ok(Some(owners.predicate(table)?))
+}
+
+#[derive(PartialEq, Eq, serde::Serialize)]
+struct Summary {
+	rows: u64,
+	sha256: String,
+}
+
+async fn digest(
+	tx: &mut dyn TransactionExecutor,
+	table: &'static str,
+	predicate: SimpleExpr,
+) -> Result<Summary> {
+	let mut pages = page::Pages::new(tx, table, predicate).await?;
+	let mut combined = Sha256::new();
+	let mut rows = 0;
+	loop {
+		let page = pages.next(tx).await?;
+		if page.is_empty() {
+			break;
+		}
+		rows += page.len() as u64;
+		for payload in page {
+			combined.update(Sha256::digest(payload.as_bytes()));
+		}
+	}
+	Ok(Summary {
+		rows,
+		sha256: format!("{:x}", combined.finalize()),
+	})
+}
+
+pub(crate) enum Command {
+	Check,
+	Stage,
+	Move,
+}
+#[async_trait::async_trait]
+impl CapabilityCommand for Command {
+	fn cli(&self) -> clap::Command {
+		let cmd = match self {
+			Self::Check => clap::Command::new("check-node-copy")
+				.about("Compare a drained Node's owned rows across two Cells"),
+			Self::Move => clap::Command::new("move-node")
+				.about("Fence a drained Node, copy, verify and switch its placement")
+				.arg(
+					clap::Arg::new("writers-fenced")
+						.long("writers-fenced")
+						.action(clap::ArgAction::SetTrue)
+						.help("Outside-effect senders and in-flight workers are drained"),
+				),
+			Self::Stage => clap::Command::new("stage-node-copy")
+				.about("Stage and verify a Node; retain its original placement")
+				.arg(
+					clap::Arg::new("writers-fenced")
+						.long("writers-fenced")
+						.action(clap::ArgAction::SetTrue)
+						.help("All source and destination writers have been stopped"),
+				),
+		};
+		cmd.arg(
+			clap::Arg::new("generation")
+				.long("generation")
+				.help("Expected source generation in the Cell Directory, starting at zero")
+				.default_value("0")
+				.value_parser(clap::value_parser!(i64).range(0..i64::MAX)),
+		)
+		.args(
+			["tenant", "node", "source", "target"]
+				.map(|name| clap::Arg::new(name).long(name).required(true)),
+		)
+	}
+	fn requirements(&self, _: &clap::ArgMatches) -> Vec<CapabilityRequirement> {
+		Vec::new()
+	}
+	async fn execute(&self, args: &clap::ArgMatches, _: &CapabilityContext) -> CommandResult<()> {
+		check(args, self)
+			.await
+			.map_err(|error| CommandError::ExecutionError(error.to_string()))
+	}
+}
+
+async fn check(args: &clap::ArgMatches, command: &Command) -> Result<()> {
+	let stage = !matches!(command, Command::Check);
+	let moving = matches!(command, Command::Move);
+	let arg = |name| {
+		args.get_one::<String>(name)
+			.expect("required argument")
+			.as_str()
+	};
+	if stage && !args.get_flag("writers-fenced") {
+		return Err(Error::Invalid(
+			"staging or moving requires --writers-fenced".into(),
+		));
+	}
+	let tenant = arg("tenant");
+	let node = NodeName::parse(arg("node"))?;
+	let settings = crate::config::startup::load_settings()?;
+	let config = crate::config::Config::from_settings(&settings)?;
+	let endpoint =
+		|name: &str| crate::database::cells::endpoint(&settings, &config.database_url, name);
+	let source = endpoint(arg("source"))?;
+	let target = endpoint(arg("target"))?;
+	if source == target {
+		return Err(Error::Invalid(
+			"source and target must be different Cells".into(),
+		));
+	}
+	crate::bootstrap::require_migrated(&settings).await?;
+	let open = async |url: &str| -> Result<Pool> {
+		let db = crate::database::runtime::connect_maintenance(url, 1).await?;
+		Ok(Pool::from(db.into_postgres().ok_or(Error::Forbidden)?))
+	};
+	let scope = TenancyScope::tenant(tenant)?;
+	let source = open(&source).await?;
+	let target = open(&target).await?;
+	let mut left = source.begin_serializable(&scope).await?;
+	let mut right = target.begin_serializable(&scope).await?;
+	// Host names, login roles and URL spellings do not identify a physical database.
+	// Two concurrent sessions in one database cannot both own this lock.
+	let probe = uuid::Uuid::new_v4().as_u64_pair().1 as i64;
+	let (lock_probe, lock_values) = Query::select()
+		.expr_as(
+			Expr::cust_with_values("pg_try_advisory_xact_lock(?)", [Expr::value(probe)]),
+			Alias::new("acquired"),
+		)
+		.build(PostgresQueryBuilder);
+	for tx in [&mut left, &mut right] {
+		let acquired = tx
+			.fetch_one(&lock_probe, convert_values(lock_values.clone()))
+			.await?
+			.get::<bool>("acquired")
+			.map_err(reinhardt::core::exception::Error::from)?;
+		if !acquired {
+			return Err(Error::Invalid(
+				"source and target must be independent databases".into(),
+			));
+		}
+		rows::coverage(&mut **tx).await?;
+		canonical(&mut **tx).await?;
+	}
+	let movement = fence::Move {
+		tenant,
+		node: node.as_str(),
+		source: arg("source"),
+		target: arg("target"),
+		generation: *args
+			.get_one::<i64>("generation")
+			.expect("generation has a default"),
+	};
+	let mut directory = None;
+	let mut at_home = false;
+	let mut switched = false;
+	if stage {
+		let db = open(&config.database_url).await?;
+		let mut claim = db.begin(&scope).await?;
+		switched = movement.placement(&mut *claim).await?;
+		let home_sql = Query::select()
+			.column(Alias::new("home_cell"))
+			.from(Alias::new("tenants"))
+			.and_where(Expr::col("name").eq(tenant))
+			.lock(reinhardt::query::LockType::Share)
+			.to_string(PostgresQueryBuilder);
+		let name: String = crate::database::native::query(&home_sql)
+			.fetch_one(&mut *claim)
+			.await?
+			.try_get("home_cell")?;
+		if switched && !moving {
+			return Err(Error::Conflict("destination already in use".into()));
+		}
+		at_home = name == movement.target;
+		let home = if moving && !at_home {
+			let home = open(&endpoint(&name)?).await?;
+			shared::subscribe(&home, tenant).await?;
+			Some(home)
+		} else {
+			None
+		};
+		directory = Some((claim, home));
+	}
+	let phase = if stage {
+		// A previous source may be replaced only under this generation's
+		// Directory claim. Once switched, require this move's exact receipt.
+		movement
+			.phase(&mut *right, (!switched).then_some("retired"))
+			.await?
+	} else {
+		None
+	};
+	if switched && phase.as_deref() == Some("active") {
+		// A completed move can already have new destination writes.
+		left.commit().await?;
+		right.commit().await?;
+		let (claim, home) = directory.expect("a switched move owns its claim");
+		claim.commit().await?;
+		if let Some(home) = home {
+			shared::refresh(&home, &target, tenant, node.as_str()).await?;
+		}
+		return Ok(());
+	}
+	if switched && phase.as_deref() != Some("ready") {
+		return Err(Error::Conflict("no verified destination receipt".into()));
+	}
+	if stage
+		&& !matches!(
+			phase.as_deref(),
+			None | Some("staged" | "ready" | "retired")
+		) {
+		return Err(Error::Conflict("destination already in use".into()));
+	}
+	if stage {
+		let root = Expr::col("tenant")
+			.eq(tenant)
+			.and(Expr::col("name").eq(node.as_str()));
+		if digest(&mut *left, "nodes", root.clone()).await?.rows != 1 {
+			return Err(Error::NotFound("source Node".into()));
+		}
+		if digest(&mut *right, "nodes", root).await?.rows != u64::from(phase.is_some()) {
+			return Err(Error::Conflict(
+				"destination does not match staging receipt".into(),
+			));
+		}
+	}
+	if moving {
+		match movement
+			.phase(&mut *left, (!switched).then_some("active"))
+			.await?
+			.as_deref()
+		{
+			Some("retired") => {}
+			None | Some("active") if !switched => {
+				let snapshot =
+					AuthorizationBundle::lock_snapshot(&mut *left, tenant, false).await?;
+				let mut prior = owners(tenant, node.as_str(), &snapshot);
+				roles::resolve(&mut *left, &config.deployment, &mut prior).await?;
+				movement.save(&mut *left, "retired").await?;
+				fence::install(&mut *left, &prior).await?;
+			}
+			_ => return Err(Error::Conflict("source fence mismatch".into())),
+		}
+		// Trigger DDL waits for prior writers. Start the final snapshot only
+		// after it commits, including changes made while staging the copy.
+		left.commit().await?;
+		left = source.begin_serializable(&scope).await?;
+		canonical(&mut *left).await?;
+	}
+	let snapshot = AuthorizationBundle::lock_snapshot(&mut *left, tenant, false).await?;
+	let mut owner = owners(tenant, node.as_str(), &snapshot);
+	roles::resolve(&mut *left, &config.deployment, &mut owner).await?;
+	if stage
+		&& (matches!(phase.as_deref(), None | Some("retired"))
+			|| (moving && phase.as_deref() == Some("staged")))
+	{
+		let mut prior = owners(tenant, node.as_str(), &snapshot);
+		roles::resolve(&mut *right, &config.deployment, &mut prior).await?;
+		stage::transfer(
+			&mut *left,
+			&mut *right,
+			&owner,
+			phase.is_some().then_some(&prior),
+		)
+		.await?;
+	}
+	let mut target_owner = owners(tenant, node.as_str(), &snapshot);
+	roles::resolve(&mut *right, &config.deployment, &mut target_owner).await?;
+	let mut equal = true;
+	for table in crate::bootstrap::build::current().tables() {
+		let Some(predicate) = selection(table.name, &owner)? else {
+			continue;
+		};
+		let target_predicate = selection(table.name, &target_owner)?.expect("same table selection");
+		let src = digest(&mut *left, table.name, predicate).await?;
+		let dst = digest(&mut *right, table.name, target_predicate).await?;
+		if table.name == "nodes" && src.rows != 1 {
+			return Err(Error::NotFound("source Node".into()));
+		}
+		equal &= src == dst;
+		println!(
+			"{}",
+			serde_json::json!({"table":table.name,"source":src,"target":dst})
+		);
+	}
+	if !equal {
+		return Err(Error::Conflict("Node copy differs".into()));
+	}
+	verify_search(&mut *left, &mut *right, &owner, &target_owner).await?;
+	if stage && phase.as_deref() != Some("ready") {
+		movement
+			.save(&mut *right, if moving { "ready" } else { "staged" })
+			.await?;
+		fence::install(&mut *right, &target_owner).await?;
+	}
+	left.commit().await?;
+	right.commit().await?;
+	if let Some((mut claim, home)) = directory {
+		if !moving {
+			return claim.commit().await;
+		}
+		if let Some(home) = home {
+			shared::refresh(&home, &target, tenant, node.as_str()).await?;
+		}
+		if !switched {
+			movement.switch(&mut *claim).await?;
+		}
+		claim.commit().await?;
+		// Recovery after the Directory commit repeats verification, then
+		// releases only this move's destination. No two Cells accept writes.
+		let mut activate = target.begin(&scope).await?;
+		if movement.phase(&mut *activate, None).await?.as_deref() != Some("ready") {
+			return Err(Error::Conflict("destination fence changed".into()));
+		}
+		let mut release = Query::update();
+		release
+			.table(Alias::new("cell_node_copies"))
+			.value("phase", "active")
+			.and_where(Expr::col("tenant").eq(tenant))
+			.and_where(Expr::col("node").eq(node.as_str()));
+		if at_home {
+			// The authoritative copy never waits for a heartbeat from itself.
+			// Retiring or reusing the receipt clears this non-expiring lease.
+			release.value_expr("home_seen_at", Expr::cust("'infinity'::timestamptz"));
+		}
+		let (sql, values) = release.build(PostgresQueryBuilder);
+		activate.execute(&sql, convert_values(values)).await?;
+		activate.commit().await?;
+	}
+	Ok(())
+}
+
+async fn canonical(tx: &mut dyn TransactionExecutor) -> Result<()> {
+	// Use the scope adapter's transaction-local settings for canonical JSON.
+	use crate::database::scope::set_config;
+	let (sql, values) = Query::select()
+		.expr(set_config("TimeZone", "UTC".into()))
+		.expr(set_config("DateStyle", "ISO, YMD".into()))
+		.expr(set_config("bytea_output", "hex".into()))
+		.build(PostgresQueryBuilder);
+	tx.execute(&sql, convert_values(values)).await?;
+	Ok(())
+}
+
+async fn verify_search(
+	source: &mut dyn TransactionExecutor,
+	target: &mut dyn TransactionExecutor,
+	owner: &Owners<'_>,
+	copy: &Owners<'_>,
+) -> Result<()> {
+	use reinhardt::query::Order;
+	let (sql, values) = Query::select()
+		.column(Alias::new("text"))
+		.from(Alias::new("memory_units"))
+		.and_where(owner.predicate("memory_units")?)
+		.and_where(Expr::cust("length(btrim(text)) > 0"))
+		.order_by("id", Order::Asc)
+		.limit(1)
+		.build(PostgresQueryBuilder);
+	let Some(row) = source.fetch_optional(&sql, convert_values(values)).await? else {
+		return Ok(());
+	};
+	let text = row
+		.get::<String>("text")
+		.map_err(reinhardt::core::exception::Error::from)?;
+	let term: String = text
+		.split_whitespace()
+		.next()
+		.unwrap_or(&text)
+		.chars()
+		.take(32)
+		.collect();
+	let matches =
+		async |tx: &mut dyn TransactionExecutor, owners: &Owners<'_>| -> Result<Summary> {
+			let (sql, values) = Query::select()
+				.expr(crate::database::scope::set_config(
+					"enable_seqscan",
+					"off".into(),
+				))
+				.build(PostgresQueryBuilder);
+			tx.execute(&sql, convert_values(values)).await?;
+			let predicate = owners
+				.predicate("memory_units")?
+				.and(Expr::cust_with_values(
+					"text &@ ?",
+					[Expr::value(term.clone())],
+				));
+			digest(tx, "memory_units", predicate).await
+		};
+	let expected = matches(source, owner).await?;
+	if expected.rows == 0 || expected != matches(target, copy).await? {
+		return Err(Error::Conflict("Node search results differ".into()));
+	}
+	Ok(())
+}

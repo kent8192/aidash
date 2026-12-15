@@ -16,6 +16,53 @@ pub async fn entry(
 	admit(scope, reference, action, None, &[]).await
 }
 
+/// Resolve a selector under the current Node's Catalog authority. The caller
+/// persists the returned definition's reference at its admission boundary.
+pub async fn resolve(
+	scope: &mut dyn CatalogScope,
+	reference: &EntityRef,
+	kind: &str,
+	action: &str,
+) -> Result<Entry> {
+	use aidash_domain::registry::{bindings::reference_kind_matches, newest_stable};
+
+	if !reference.is_latest() {
+		let entry = entry(scope, reference, action).await?;
+		return if reference_kind_matches(kind, &entry.kind) {
+			Ok(entry)
+		} else {
+			Err(Error::Forbidden)
+		};
+	}
+	if !scope.inherited_lease() {
+		scope.distribution_lock().await?;
+	}
+	let mut candidates = std::collections::BTreeMap::new();
+	for document in scope.documents().await? {
+		let candidate: Entry = serde_json::from_value(document)?;
+		if candidate.id == reference.id && reference_kind_matches(kind, &candidate.kind) {
+			candidates.insert(candidate.version.clone(), candidate);
+		}
+	}
+	for version in newest_stable(candidates.keys().map(String::as_str)) {
+		let candidate = &candidates[version];
+		if !scope.active(candidate).await? {
+			continue;
+		}
+		let admitted = match entry(scope, &EntityRef::from(candidate), action).await {
+			Ok(admitted) => admitted,
+			Err(Error::Forbidden | Error::AuthorityRefused(_) | Error::Refused(_)) => continue,
+			Err(error) => return Err(error),
+		};
+		match scope.check_pinned(&admitted).await {
+			Ok(()) => return Ok(admitted),
+			Err(Error::Forbidden) => {}
+			Err(error) => return Err(error),
+		}
+	}
+	Err(catalog_refusal(action))
+}
+
 /// [`entry`] for a definition pinned in an executing agent's Binding closure.
 /// `users` are the closure agents that use it directly
 /// ([`BindingSnapshot::delegated_users`]); empty when the executing agent uses
@@ -95,10 +142,10 @@ async fn admit(
 	tool: Option<&str>,
 	users: &[EntityRef],
 ) -> Result<Entry> {
-	if scope.inherited_lease()
-		&& !scope.approved(reference)
-		&& !crate::registry::system::builtin_reference(reference)
-	{
+	use crate::registry::system::{can_admit_without_catalog_approval, may_have_implicit_approval};
+
+	let requires_implicit_approval = scope.inherited_lease() && !scope.approved(reference);
+	if requires_implicit_approval && !may_have_implicit_approval(reference) {
 		return Err(catalog_refusal(action));
 	}
 	// A cache hit already holds the distribution lock taken by its first
@@ -126,10 +173,14 @@ async fn admit(
 	// The distribution, catalog and policy locks taken by the first admission keep it
 	// current for the rest of the scope's transaction; repeating it re-proves nothing.
 	if let Some(entry) = scope.admitted(reference, action) {
+		if requires_implicit_approval && !can_admit_without_catalog_approval(&entry) {
+			return Err(catalog_refusal(action));
+		}
 		scope.remember(reference);
 		return Ok(entry);
 	}
-	let entry = current_definition(scope, reference, action, tool).await?;
+	let entry =
+		current_definition(scope, reference, action, tool, requires_implicit_approval).await?;
 	scope.remember(reference);
 	scope.admit(reference, action, &entry);
 	Ok(entry)
@@ -141,6 +192,7 @@ async fn current_definition(
 	reference: &EntityRef,
 	action: &str,
 	tool: Option<&str>,
+	requires_implicit_approval: bool,
 ) -> Result<Entry> {
 	let document = match scope.document(reference).await? {
 		Some(document) => document,
@@ -156,6 +208,11 @@ async fn current_definition(
 		None => return Err(catalog_refusal(action)),
 	};
 	let entry: Entry = serde_json::from_value(document)?;
+	if requires_implicit_approval
+		&& !crate::registry::system::can_admit_without_catalog_approval(&entry)
+	{
+		return Err(catalog_refusal(action));
+	}
 	if let Some(projection) = &entry.installation
 		&& (projection.contract != 1 || projection.tenant != scope.tenant())
 	{
@@ -197,7 +254,7 @@ pub async fn list(scope: &mut dyn CatalogScope, search: &Search) -> Result<Vec<E
 		let direct_user = scope.direct_user(&reference);
 		if (!scope.inherited_lease()
 			|| scope.approved(&reference)
-			|| crate::registry::system::is_builtin(&entry))
+			|| crate::registry::system::can_admit_without_catalog_approval(&entry))
 			&& scope.permits_restriction(&reference, &direct_user).await?
 			&& scope.active(&entry).await?
 			&& search.matches(&entry)

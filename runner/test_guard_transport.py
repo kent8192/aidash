@@ -1,5 +1,6 @@
 import contextlib
 import io
+import logging
 import json
 import base64
 from pathlib import Path
@@ -10,7 +11,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 import control
-from control import ActivityAggregate, Handler, Rejected, Runner, save
+from control import ActivityAggregate, Rejected, Runner, save
+from handler_fixture import Handler
 
 
 class GuardTransportTest(unittest.TestCase):
@@ -196,15 +198,24 @@ class StartupTest(unittest.TestCase):
               patch.object(Runner, 'recover', side_effect=lambda resume=True: steps.append(('recover', resume))),
               patch('task_pods.TaskPods.start_monitor', side_effect=lambda: steps.append('watch')),
               patch.object(Runner, 'activate_execution_pods', side_effect=lambda: steps.append('admit')),
-              patch('control.threading.Thread'), contextlib.redirect_stderr(io.StringIO()) as log):
-            runner = Runner(config)
-        return runner, steps, log.getvalue()
+              patch('control.threading.Thread')):
+            captured = []
+            handler = logging.Handler()
+            handler.emit = lambda record: captured.append(record.getMessage())
+            logger = logging.getLogger('aidash.runner')
+            logger.addHandler(handler)
+            try:
+                runner = Runner(config)
+            finally:
+                logger.removeHandler(handler)
+        return runner, steps, '\n'.join(captured)
 
     @staticmethod
     def health(runner):
+        runner.token = "fixture"
         handler = object.__new__(Handler)
         handler.server, handler.command, handler.path = Mock(runner=runner), 'GET', '/v1/health'
-        handler.headers = {'Authorization': 'Bearer ' + runner.token}
+        handler.headers = {'Authorization': 'Bearer fixture'}
         report = handler.handle_request()
         return {key: report[key] for key in ('verified', 'python_verified', 'probe')}
 
@@ -292,7 +303,7 @@ class StartupTest(unittest.TestCase):
         profile = Path(directory.name) / 'profile.json'
         profile.write_text(json.dumps({'runner': {'listen_host': '127.0.0.1', 'listen_port': 1}}))
         with (patch.dict('os.environ', {'AIDASH_CAPABILITY_PROFILE': str(profile)}), patch('control.Runner'),
-              patch('control.ThreadingHTTPServer', side_effect=OSError('address already in use')),
+              patch('control.workload_tls.WorkloadServer', side_effect=OSError('address already in use')),
               patch('control.os._exit') as leave, contextlib.redirect_stderr(io.StringIO()) as log):
             control.main()
         leave.assert_called_once_with(1)

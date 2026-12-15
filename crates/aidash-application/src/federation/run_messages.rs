@@ -163,8 +163,10 @@ async fn snapshot_messages(scope: &dyn RunMessages) -> Result<Vec<Message>> {
 			return Ok(messages);
 		};
 		if after.is_some_and(|previous| next <= previous) {
-			return Err(Error::External(
-				"peer snapshot cursor did not advance".into(),
+			return Err(Error::upstream(
+				crate::upstream::Service::Federation,
+				"read peer messages",
+				"peer snapshot cursor did not advance",
 			));
 		}
 		after = Some(next);
@@ -181,7 +183,13 @@ pub async fn record(scope: &dyn RunMessages, key: &str, content: &str) -> Result
 		.await?
 		.into_iter()
 		.find(|message| message.idempotency_key.as_deref() == Some(&full_key))
-		.ok_or_else(|| Error::External("legacy peer did not expose delivered message".into()))
+		.ok_or_else(|| {
+			Error::upstream(
+				crate::upstream::Service::Federation,
+				"read peer messages",
+				"legacy peer did not expose delivered message",
+			)
+		})
 }
 
 pub async fn history(scope: &dyn RunMessages) -> Result<Vec<Message>> {
@@ -193,8 +201,10 @@ pub async fn history(scope: &dyn RunMessages) -> Result<Vec<Message>> {
 		let Some(page) = scope.history_page(messages.len()).await? else {
 			let legacy = snapshot_messages(scope).await?;
 			if legacy.len() == 100 {
-				return Err(Error::External(
-					"legacy peer message snapshot may omit run history".into(),
+				return Err(Error::upstream(
+					crate::upstream::Service::Federation,
+					"read peer messages",
+					"legacy peer message snapshot may omit run history",
 				));
 			}
 			messages.extend(remote::legacy_history(

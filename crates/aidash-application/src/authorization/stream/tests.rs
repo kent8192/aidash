@@ -74,6 +74,7 @@ impl StreamAuthorityStore for Authority {
 			return Err(Error::Port(Box::new(std::io::Error::other("snapshot"))));
 		}
 		Ok(self.present.then(|| AuthorityRecord {
+			conducted: false,
 			revision: 31,
 			document: self.document.clone(),
 			owner_subject: self.owner.clone(),

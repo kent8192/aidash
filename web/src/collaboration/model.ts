@@ -1,5 +1,5 @@
 /** UI projections only. Server policy remains the authority for every operation. */
-export const primaryDestinations = ["collaboration", "graph"] as const;
+export const primaryDestinations = ["collaboration", "kanban"] as const;
 export const settingsSections = [
   "agents",
   "workingFiles",
@@ -75,7 +75,7 @@ export type IntegratedView =
   | "semantic";
 export type Destination =
   | "collaboration"
-  | "graph"
+  | "kanban"
   | "creator"
   | "trust"
   | "settings";
@@ -145,14 +145,21 @@ export function resolveLocation(pathname: string, search = ""): Location {
       : undefined;
   if (
     name === "collaboration" ||
-    name === "graph" ||
+    name === "kanban" ||
     name === "creator" ||
     name === "trust" ||
     name === "settings"
   ) {
     return { ...common, section: name, integration };
   }
-  if (name === "mesh") return { ...common, section: "graph", legacy: true };
+  if (name === "mesh" || name === "graph")
+    return {
+      ...common,
+      channel: "",
+      focus: "",
+      section: "kanban",
+      legacy: true,
+    };
   if (settingsSections.includes(name as SettingsSection)) {
     return {
       ...common,
@@ -175,7 +182,6 @@ export function destination(
   return `/${section}${stringifyQuery({
     channel: context.channel,
     focus:
-      section === "graph" ||
       section === "creator" ||
       section === "trust" ||
       context.integration === "semantic"
@@ -198,106 +204,6 @@ export type TaskRef = {
   created_by?: string;
   owner?: string | null;
 };
-export type RunRef = {
-  id: string;
-  thread_id: string;
-  task_id: string;
-  agent_id: string;
-  agent_version: string;
-  home_node?: string;
-};
-export type EntryRef = {
-  id: string;
-  version: string;
-  kind: string;
-  config: Record<string, unknown>;
-};
-export type SelectedNode = {
-  kind: string;
-  available: boolean;
-  entity?: { id: string; version: string };
-  resourceId?: string;
-};
-function sameReference(
-  value: unknown,
-  ref: { id: string; version: string },
-): boolean {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const record = value as Record<string, unknown>;
-  return record.id === ref.id && record.version === ref.version;
-}
-function configuredFor(entry: EntryRef, node: SelectedNode): boolean {
-  if (!node.entity) return false;
-  if (node.kind === "agent")
-    return entry.id === node.entity.id && entry.version === node.entity.version;
-  if (node.kind === "model" || node.kind === "cluster")
-    return sameReference(entry.config[node.kind], node.entity);
-  if (node.kind === "tool" || node.kind === "skill") {
-    const refs = entry.config[`${node.kind}s`];
-    return (
-      Array.isArray(refs) &&
-      refs.some((ref) => sameReference(ref, node.entity!))
-    );
-  }
-  return false;
-}
-/** Only inspect the currently authorized local snapshot. Never infer links from text. */
-export function relatedChannels(
-  node: SelectedNode,
-  data: {
-    nodeId: string;
-    threads: readonly ThreadRef[];
-    tasks: readonly TaskRef[];
-    runs: readonly RunRef[];
-    registry: readonly EntryRef[];
-  },
-  current = "",
-): ThreadRef[] {
-  if (!node.available) return [];
-  const ids = new Set<string>();
-  if (node.kind === "task") {
-    const task = data.tasks.find((task) => task.id === node.resourceId);
-    if (task) ids.add(task.thread_id);
-  } else if (node.kind === "run") {
-    const run = data.runs.find((run) => run.id === node.resourceId);
-    if (run && (!run.home_node || run.home_node === data.nodeId))
-      ids.add(run.thread_id);
-  } else {
-    const cluster =
-      node.kind === "cluster" && node.entity
-        ? data.registry.find(
-            (entry) =>
-              entry.kind === "cluster" &&
-              entry.id === node.entity!.id &&
-              entry.version === node.entity!.version,
-          )
-        : undefined;
-    const agents = data.registry.filter(
-      (entry) =>
-        entry.kind === "agent" &&
-        (configuredFor(entry, node) ||
-          (cluster && sameReference(cluster.config.coordinator, entry))),
-    );
-    for (const agent of agents) {
-      for (const run of data.runs) {
-        if (
-          (!run.home_node || run.home_node === data.nodeId) &&
-          run.agent_id === agent.id &&
-          run.agent_version === agent.version
-        )
-          ids.add(run.thread_id);
-      }
-      const qualified = `${data.nodeId}/agents/${agent.id}@${agent.version}`;
-      for (const task of data.tasks) {
-        if (task.owner === qualified || task.created_by === qualified)
-          ids.add(task.thread_id);
-      }
-    }
-  }
-  return data.threads
-    .filter((thread) => ids.has(thread.id))
-    .sort((a, b) => Number(b.id === current) - Number(a.id === current));
-}
 export function chooseChannel(
   channels: readonly ThreadRef[],
   requested: string,

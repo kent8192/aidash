@@ -145,7 +145,7 @@ async fn point(world: &World, name: String) -> Result<()> {
 		return Err(Error::Forbidden);
 	}
 	if fail {
-		return Err(Error::External("adapter failure".into()));
+		return Err(Error::Internal("adapter failure".into()));
 	}
 	if pause {
 		std::future::pending::<()>().await;
@@ -706,7 +706,7 @@ async fn adapter_failures_return_no_receipts_or_partial_debits(
 	world.0.lock().unwrap().fail = Some(phase);
 	let (mut authority, repository) = adapters(&world);
 	assert!(
-		matches!(reserve(&mut authority,&repository,&usage).await,Err(Error::External(ref message)) if message=="adapter failure")
+		matches!(reserve(&mut authority,&repository,&usage).await,Err(Error::Internal(ref message)) if message=="adapter failure")
 	);
 	world.clean();
 }

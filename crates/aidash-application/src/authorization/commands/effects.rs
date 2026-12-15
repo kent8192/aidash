@@ -833,7 +833,7 @@ pub async fn hand_on<R: HandOnRepository>(
 		Ok(()) => scope.finish(Ok(())).await?,
 		Err(error) => {
 			scope.finish(Err(error)).await?;
-			return Err(Error::External("hand-on scope accepted a refusal".into()));
+			return Err(Error::Internal("hand-on scope accepted a refusal".into()));
 		}
 	}
 	let delegation = repository.delegate(chain, &onward).await?;
@@ -853,9 +853,13 @@ async fn track(
 	thread: Uuid,
 	kind: &str,
 ) -> Result<()> {
-	let id = result
-		.output_id
-		.ok_or_else(|| Error::External("remote output identifier missing".into()))?;
+	let id = result.output_id.ok_or_else(|| {
+		Error::upstream(
+			crate::upstream::Service::Federation,
+			"record remote output",
+			"remote output identifier missing",
+		)
+	})?;
 	scope.record_output(grant, thread, kind, id).await
 }
 #[cfg(test)]

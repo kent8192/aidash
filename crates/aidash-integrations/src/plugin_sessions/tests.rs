@@ -614,12 +614,12 @@ async fn plugin_call_definitive_and_retryable_results_are_classified() {
 	fixture.fake.set_mode(Mode::UnreadableCall);
 	assert!(matches!(
 		fixture.call("alpha", &digest(&alpha()), json!({})).await,
-		Err(Error::External(_))
+		Err(Error::Upstream(_))
 	));
 	fixture.fake.set_mode(Mode::OversizedCall);
 	assert!(matches!(
 		fixture.call("alpha", &digest(&alpha()), json!({})).await,
-		Err(Error::External(_))
+		Err(Error::Upstream(_))
 	));
 	fixture.fake.set_mode(Mode::OversizedResult);
 	let success = fixture
@@ -637,7 +637,7 @@ async fn plugin_call_definitive_and_retryable_results_are_classified() {
 	)
 	.await
 	.unwrap();
-	assert!(matches!(event, Err(Error::External(_))));
+	assert!(matches!(event, Err(Error::Upstream(_))));
 	fixture.fake.set_mode(Mode::OversizedFinalEvent);
 	let final_event = tokio::time::timeout(
 		Duration::from_secs(3),
@@ -654,7 +654,7 @@ async fn plugin_call_definitive_and_retryable_results_are_classified() {
 	)
 	.await
 	.unwrap();
-	assert!(matches!(truncated, Err(Error::External(_))));
+	assert!(matches!(truncated, Err(Error::Upstream(_))));
 	fixture.fake.set_mode(Mode::RejectCall);
 	let rejected = fixture
 		.call("alpha", &digest(&alpha()), json!({}))

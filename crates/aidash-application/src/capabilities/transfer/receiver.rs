@@ -31,7 +31,7 @@ async fn finish<T>(scope: Box<dyn ReceiverScope + '_>, result: Result<T>) -> Res
 		Ok(value) => scope.finish(Ok(())).await.map(|()| value),
 		Err(error) => match scope.finish(Err(error)).await {
 			Err(error) => Err(error),
-			Ok(()) => Err(Error::External(
+			Ok(()) => Err(Error::Internal(
 				"delivery scope completion invariant".into(),
 			)),
 		},

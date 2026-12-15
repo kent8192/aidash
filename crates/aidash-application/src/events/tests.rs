@@ -65,7 +65,11 @@ impl EventPublisher for Publisher {
 			return std::future::pending().await;
 		}
 		if self.failing == Some(event.id) {
-			Err(Error::External("broker unavailable".into()))
+			Err(Error::upstream(
+				crate::upstream::Service::Nats,
+				"publish event",
+				"broker unavailable",
+			))
 		} else {
 			Ok(())
 		}
@@ -183,7 +187,7 @@ impl EventInbox for Receiver {
 	async fn receive(&self, _id: Uuid) -> Result<bool> {
 		self.calls.lock().unwrap().push("commit");
 		if self.fail {
-			Err(Error::External("inbox unavailable".into()))
+			Err(Error::Internal("inbox unavailable".into()))
 		} else {
 			Ok(self.inserted)
 		}
@@ -247,7 +251,7 @@ async fn an_uncommitted_inbox_never_wakes_or_acknowledges() {
 	}));
 	assert!(matches!(
 		receive(&receiver, &mut subscription, &receiver).await,
-		Err(Error::External(_))
+		Err(Error::Internal(_))
 	));
 	assert_eq!(*receiver.calls.lock().unwrap(), ["commit"]);
 }

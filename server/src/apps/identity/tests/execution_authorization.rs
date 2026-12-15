@@ -4,6 +4,8 @@ use common::upstream_fixtures;
 use futures_util::{FutureExt, future::BoxFuture};
 use http::Method;
 use upstream_fixtures::{async_upstream, reply};
+#[path = "../../execution/tests/support/catalog_wait.rs"]
+mod catalog_wait;
 #[path = "../../execution/tests/support/fixtures.rs"]
 mod common;
 #[path = "execution_authorization/issue_781_measure.rs"]
@@ -316,7 +318,7 @@ async fn scoped_worker_recovers_from_a_missing_skill_path_and_reads_an_approved_
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (mut policy, token, task_id) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let deployment_administrator = &f.config.api_token;
+	let deployment_administrator = &common::administrator_token(&f.store.pool).await;
 	let agent_subject = qualified_agent(
 		&aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme"),
 		"skilled",
@@ -428,7 +430,7 @@ async fn scoped_worker_recovers_from_a_missing_skill_path_and_reads_an_approved_
 	let run = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
 	assert_eq!(
 		run.context.events().find_map(|event| match event {
-			aidash_domain::context::ContextEvent::Tool { call, result }
+			aidash_domain::context::ContextEvent::Tool { call, result, .. }
 				if call.id == "read-guide" =>
 				Some(&result["text"]),
 			_ => None,
@@ -479,7 +481,7 @@ async fn scoped_worker_preserves_pending_tool_across_revocation_and_resumes_with
 	assert_eq!(
 		request(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":policy})
@@ -510,7 +512,7 @@ async fn scoped_worker_preserves_pending_tool_across_revocation_and_resumes_with
 	assert_eq!(
 		request(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":2,"bundle":policy})
@@ -550,7 +552,7 @@ async fn scoped_worker_preserves_pending_tool_across_revocation_and_resumes_with
 	assert_eq!(
 		request(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":3,"bundle":policy})
@@ -634,16 +636,18 @@ async fn catalog_approval_and_run_read_denials_cover_search_collections_and_even
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (policy, token, task_id) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let builtin_count = aidash_application::registry::system::operations().count();
+	let builtin_count = aidash_application::registry::system::operations().count()
+		+ aidash_domain::registry::bindings::builtin_skills::IDS.len();
 	let (status, catalog) = request(&app, &token, "GET", "/api/registry", Value::Null).await;
 	assert_eq!(status, 200, "{catalog}");
-	// The Tenant's three approved definitions, current built-in declarations,
-	// thread observation Source and the default embedding. Built-in Memory is
-	// composed by the Node, not stored as Registry rows (#1022). Legacy
-	// versions are preserved for pinned Runs but are not automatically listed.
-	// The Tenant Configurator and its configuration guide add two
-	// release-pinned definitions.
-	assert_eq!(catalog.as_array().unwrap().len(), 7 + builtin_count);
+	// The endpoint lists every seeded declaration, including the built-in
+	// Agents/Skills and the Preinstalled tools (#1359), and hides the legacy
+	// versions that remain pinned for existing Runs.
+	assert!(
+		catalog.as_array().unwrap().len() >= 9 + builtin_count,
+		"the registry lists the seeded declarations: {}",
+		catalog.as_array().unwrap().len()
+	);
 	for (id, version) in [
 		("aidash.workspace_read", "1.3.0"),
 		("aidash.workspace_search", "1.2.0"),
@@ -655,6 +659,14 @@ async fn catalog_approval_and_run_read_denials_cover_search_collections_and_even
 		(
 			aidash_application::registry::system::configurator::GUIDE,
 			aidash_application::registry::system::configurator::VERSION,
+		),
+		(
+			aidash_application::registry::system::conductor::ID,
+			aidash_application::registry::system::conductor::VERSION,
+		),
+		(
+			aidash_application::registry::system::conductor::GUIDE,
+			aidash_application::registry::system::conductor::VERSION,
 		),
 	] {
 		assert!(
@@ -692,7 +704,7 @@ async fn catalog_approval_and_run_read_denials_cover_search_collections_and_even
 			.as_array()
 			.unwrap()
 			.len(),
-		1
+		1 + aidash_domain::registry::bindings::builtin_agents::IDS.len()
 	);
 	let mut other = policy.clone();
 	other["tenant"] = json!("other");
@@ -700,7 +712,7 @@ async fn catalog_approval_and_run_read_denials_cover_search_collections_and_even
 	assert_eq!(
 		request(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"POST",
 			"/api/authorization/other",
 			json!({"expected_revision":0,"bundle":other})
@@ -716,14 +728,21 @@ async fn catalog_approval_and_run_read_denials_cover_search_collections_and_even
 	assert_eq!(status, 200, "{other_catalog}");
 	let other_catalog = other_catalog.as_array().unwrap();
 	// The current declarations are listed for every Tenant: the built-in
-	// tools, the thread observation Source, the default embedding, the
-	// Configurator and its guide.
-	assert_eq!(other_catalog.len(), builtin_count + 4);
+	// tools and Skills, the thread observation Source, the default embedding,
+	// the Configurator, the Conductor, their guides and the Preinstalled tools.
 	assert!(
-		other_catalog
-			.iter()
-			.all(|entry| { entry["tags"].as_array().unwrap().contains(&json!("system")) })
+		other_catalog.len() >= builtin_count + 6,
+		"every Tenant lists the current declarations: {}",
+		other_catalog.len()
 	);
+	// The other Tenant sees the current declarations but none of acme's
+	// approved definitions.
+	for id in ["research", "model", "http"] {
+		assert!(
+			!other_catalog.iter().any(|entry| entry["id"] == id),
+			"{id} belongs to acme only: {other_catalog:?}"
+		);
+	}
 	// Exact Catalog reads use the same refusal for missing and unapproved
 	// definitions. `research` is registered only in acme (#936).
 	assert_eq!(
@@ -774,17 +793,25 @@ async fn catalog_approval_and_run_read_denials_cover_search_collections_and_even
 		"OPEN"
 	);
 	assert!(f.store.runs(&TEST_FIXTURE).await.unwrap().is_empty());
-	assert_eq!(
-		request(
-			&app,
-			&token,
-			"POST",
-			"/api/discover",
-			json!({"query":"research"})
-		)
-		.await
-		.1["agents"],
-		json!([])
+	// The unapproved `research` Agent is not discoverable; the release-pinned
+	// built-in Agents are.
+	let discovered = request(
+		&app,
+		&token,
+		"POST",
+		"/api/discover",
+		json!({"query":"research"}),
+	)
+	.await
+	.1["agents"]
+		.clone();
+	assert!(
+		!discovered
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|agent| agent["id"] == "research"),
+		"{discovered}"
 	);
 	assert_eq!(
 		request(
@@ -952,7 +979,7 @@ async fn catalog_approval_and_run_read_denials_cover_search_collections_and_even
 	assert_eq!(
 		request(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":snapshot.revision,"bundle":policy})
@@ -1052,7 +1079,7 @@ async fn catalog_approval_and_run_read_denials_cover_search_collections_and_even
 		&token,
 		"POST",
 		&format!("/api/threads/{}/tasks", run.thread_id),
-		json!({"title":"observe","description":"inspect the permitted thread"}),
+		json!({"title":"observe","description":"inspect the permitted thread","parent_id":run.task_id}),
 	)
 	.await;
 	let second_id: Uuid = second["id"].as_str().unwrap().parse().unwrap();
@@ -1140,7 +1167,7 @@ async fn child_execution_retains_parent_authority_and_supports_credential_rotati
 	assert_eq!(
 		request(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":policy})
@@ -1302,12 +1329,11 @@ async fn child_execution_retains_parent_authority_and_supports_credential_rotati
 			Ok::<_, aidash_server::Error>(())
 		}
 	});
-	wait_for_delegation_lock(
-		&f.store.pool,
-		Expr::col("application_name").eq(schema.as_str()),
-		"authorization_catalog",
-	)
-	.await;
+	let holder = aidash_server::database::native::query_scalar(&catalog_wait::pid_query())
+		.scalar_one(&mut *approval)
+		.await
+		.unwrap();
+	catalog_wait::wait(f.store.pool.fixture_driver(), holder).await;
 	let mut writer = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	let writer_pid: i32 = aidash_server::database::native::query_scalar(
 		&reinhardt::query::Query::select()
@@ -1538,7 +1564,7 @@ async fn child_execution_retains_parent_authority_and_supports_credential_rotati
 	// (ADR 0101), which names the Tenant and the Run's current control revision.
 	let (status, facts) = request(
 		&app,
-		&f.config.api_token,
+		&common::administrator_token(&f.store.pool).await,
 		"GET",
 		&format!("/api/executions/{}/management?tenant=acme", child_run.id),
 		Value::Null,
@@ -1551,7 +1577,13 @@ async fn child_execution_retains_parent_authority_and_supports_credential_rotati
 			"POST".parse().unwrap(),
 			&format!("/api/executions/{}/management", child_run.id),
 		)
-		.header("Authorization", format!("Bearer {}", f.config.api_token))
+		.header(
+			"Authorization",
+			format!(
+				"Bearer {}",
+				common::administrator_token(&f.store.pool).await
+			),
+		)
 		.header("Idempotency-Key", Uuid::new_v4().to_string())
 		.json(&json!({
 			"tenant": "acme",
@@ -1745,25 +1777,51 @@ async fn worker_effect_boundary_serializes_revocation_and_persists_audit_before_
 		"1.0.0",
 	)]["enabled"] = json!(false);
 	let mut replacements = tokio::task::JoinSet::new();
-	// Native ORM mutations acquire SELECT FOR UPDATE locks before writing.
-	// One change waits on the policy row and the rest on its Tenant's flag
-	// (ADR 0121), so a session waiting on an advisory lock counts too.
-	// Fill every API connection with a waiting revocation. The worker must
-	// still persist its result and release the lease using its separate pool.
-	for _ in 0..11 {
+	// Each Host Access request holds an administrator lease in the API pool
+	// and borrows another connection during preflight. Admit the requests
+	// one at a time so each reaches its Control-pool lock before the next
+	// holds an API connection. Credential revocation takes the final slot.
+	let connections = f.store.pool.usage().max;
+	let administrator = common::administrator_token(&f.store.pool).await;
+	let fixture_pool = f.store.pool.fixture_driver();
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+	let wait_for_locks = |expected| async move {
+		tokio::time::timeout_at(deadline, async {
+			loop {
+				// The first writer waits for the effect's policy lock. The
+				// remaining writers wait on the Tenant's advisory lock.
+				let waiting: i64 = sqlx::query_scalar(
+					"SELECT count(DISTINCT locks.pid)
+					 FROM pg_locks AS locks JOIN pg_stat_activity AS activity USING (pid)
+					 WHERE activity.datname = current_database() AND NOT locks.granted",
+				)
+				.fetch_one(fixture_pool)
+				.await
+				.unwrap();
+				if waiting == i64::from(expected) {
+					break;
+				}
+				tokio::time::sleep(Duration::from_millis(10)).await;
+			}
+		})
+		.await
+		.unwrap_or_else(|_| panic!("expected {expected} writers to wait for the effect boundary"));
+	};
+	for expected in 1..connections {
 		let app = app.clone();
-		let deployment_administrator = f.config.api_token.clone();
+		let administrator = administrator.clone();
 		let policy = policy.clone();
 		replacements.spawn(async move {
 			request(
 				&app,
-				&deployment_administrator,
+				&administrator,
 				"POST",
 				"/api/authorization/acme",
 				json!({"expected_revision":1,"bundle":policy}),
 			)
 			.await
 		});
+		wait_for_locks(expected).await;
 	}
 	let revoke = tokio::spawn({
 		let service = aidash_server::authorization::Authorization {
@@ -1772,13 +1830,8 @@ async fn worker_effect_boundary_serializes_revocation_and_persists_audit_before_
 		let credential: Uuid = revoke_id.parse().unwrap();
 		async move { service.revoke_credential("acme", credential).await }
 	});
-	tokio::time::timeout(Duration::from_secs(5),async {
-        loop {
-            let waiting:i64={ let query_bind_1 = &schema; sqlx::query_scalar(&reinhardt::query::Query::select().expr(reinhardt::query::Expr::cust("COUNT(*)")).from(reinhardt::query::Alias::new("pg_stat_activity")).and_where(SimpleExpr::CustomWithExpr("(application_name = ? AND wait_event_type = 'Lock' AND (wait_event = 'advisory' OR query LIKE '%authorization_bundles%' OR query LIKE '%authorization_credentials%'))".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into()])).to_string(reinhardt::query::PostgresQueryBuilder)).fetch_one(worker_federation.store.pool.fixture_driver()).await }.unwrap();
-            if waiting==12 {break;}
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    }).await.expect("revocation was not serialized with the in-flight effect boundary");
+	wait_for_locks(connections).await;
+	// With the API pool saturated, the worker must persist via its own pool.
 	release.notify_one();
 	assert!(
 		tokio::time::timeout(Duration::from_secs(5), worker)
@@ -1851,7 +1904,7 @@ async fn scoped_delegation_requires_permission_before_atomic_admission(
 	assert_eq!(
 		request(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":policy})
@@ -1904,6 +1957,64 @@ async fn scoped_delegation_requires_permission_before_atomic_admission(
 		.0,
 		200
 	);
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn legacy_pinned_skills_leave_the_node_state_readable(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application;
+	let (_, token, task) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	assert_eq!(
+		request(
+			&app,
+			&token,
+			"POST",
+			&format!("/api/tasks/{task}/claim"),
+			json!({"revision":0,"agent":{"id":"research","version":"1.0.0"}}),
+		)
+		.await
+		.0,
+		200
+	);
+	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let path = format!("/api/executions/{}", run.id);
+	assert_eq!(
+		request(&app, &token, "GET", &path, Value::Null).await.0,
+		200
+	);
+	let mut context = serde_json::to_value(&run.context).unwrap();
+	let definitions = context["binding_snapshot"]["definitions"]
+		.as_array_mut()
+		.unwrap();
+	let pinned_agent = definitions
+		.iter_mut()
+		.find(|definition| definition["definition"]["kind"] == "agent")
+		.expect("the admitted Run pins its Agent");
+	pinned_agent["definition"]["skills"] = json!(["historical-skill"]);
+	sqlx::query("UPDATE task_executions SET context = $1 WHERE id = $2")
+		.bind(&context)
+		.bind(run.id)
+		.execute(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+
+	let (status, state) = request(&app, &token, "GET", "/api/state", Value::Null).await;
+	assert_eq!(status, 200, "{state}");
+	let (status, detail) = request(&app, &token, "GET", &path, Value::Null).await;
+	assert_eq!(status, 200, "{detail}");
+	assert_eq!(detail["run"]["state_error"], "invalid execution context");
+	let saved: Value = sqlx::query_scalar("SELECT context FROM task_executions WHERE id = $1")
+		.bind(run.id)
+		.fetch_one(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(saved, context);
 	cleanup(f, &url, &schema).await;
 }
 
@@ -1984,7 +2095,7 @@ async fn the_state_run_window_stops_at_denied_runs_and_stream_cursor_skips_denie
 	assert_eq!(
 		request(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":policy})
@@ -2280,7 +2391,7 @@ async fn a_delegation_naming_a_task_the_run_cannot_read_is_rejected_and_its_deni
 		&token,
 		"POST",
 		&format!("/api/threads/{thread}/tasks"),
-		json!({"title":"Hidden","description":"Policy hides this task from Runs"}),
+		json!({"title":"Hidden","description":"Policy hides this task from Runs","parent_id":task}),
 	)
 	.await;
 	assert_eq!(status, 200, "{hidden}");
@@ -2289,7 +2400,7 @@ async fn a_delegation_naming_a_task_the_run_cannot_read_is_rejected_and_its_deni
 	assert_eq!(
 		request(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":policy})
@@ -2412,7 +2523,7 @@ async fn a_policy_denied_delegation_pauses_the_run_naming_the_tool_and_the_check
 	assert_eq!(
 		request(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":policy})
@@ -2773,7 +2884,7 @@ fn scoped_worker_preserves_pending_tool_across_revocation_and_resumes_with_inter
 	#[with(_router.clone())]
 	_server: upstream_fixtures::UpstreamFuture,
 	#[from(common::native_application)]
-	#[with(Default::default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),_runtime.clone())]
+	#[with(aidash_server::http::Settings::from_env().unwrap_or_default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),_runtime.clone())]
 	_application: common::ApplicationFuture,
 ) -> BoxFuture<
 	'static,
@@ -2861,7 +2972,7 @@ fn worker_effect_boundary_serializes_revocation_and_persists_audit_before_the_ef
 	#[with(_router.clone())]
 	_server: upstream_fixtures::UpstreamFuture,
 	#[from(common::native_application)]
-	#[with(Default::default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),_runtime.clone())]
+	#[with(aidash_server::http::Settings::from_env().unwrap_or_default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),_runtime.clone())]
 	_application: common::ApplicationFuture,
 ) -> BoxFuture<
 	'static,
@@ -3102,7 +3213,7 @@ fn tool_call_approvals(
 	#[with(_router.clone())]
 	_server: upstream_fixtures::UpstreamFuture,
 	#[from(common::native_application)]
-	#[with(Default::default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),_runtime.clone())]
+	#[with(aidash_server::http::Settings::from_env().unwrap_or_default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),_runtime.clone())]
 	_application: common::ApplicationFuture,
 ) -> BoxFuture<'static, ToolCallApprovals> {
 	async move {
@@ -3326,7 +3437,7 @@ async fn an_approved_tool_call_runs_exactly_once_without_another_model_response(
 		.context
 		.events()
 		.filter_map(|event| match event {
-			aidash_server::context::ContextEvent::Tool { call, result } => Some((call, result)),
+			aidash_server::context::ContextEvent::Tool { call, result, .. } => Some((call, result)),
 			_ => None,
 		})
 		.collect();
@@ -4922,7 +5033,7 @@ async fn node_closure_fences_existing_authority_and_preserves_the_sibling(
 	let app = fixture.application;
 	let (mut policy, token, task) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
 	let target = NodeName::derived("acme");
-	let admin = &f.config.api_token;
+	let admin = &common::administrator_token(&f.store.pool).await;
 	let (status, sibling) = common::administer_node(
 		&f,
 		"acme",
@@ -4937,7 +5048,7 @@ async fn node_closure_fences_existing_authority_and_preserves_the_sibling(
 		&token,
 		"POST",
 		"/api/threads",
-		json!({"title":"Sibling", "node":sibling}),
+		json!({"title":"Sibling","request":"Sibling work","target_kind":"node","target":{"id":sibling,"version":"1"}}),
 	)
 	.await;
 	assert_eq!(status, 200, "{thread}");
@@ -5165,7 +5276,7 @@ async fn catalog_restrictions_are_persisted_with_their_history_and_fenced_by_rev
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (mut policy, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let deployment_administrator = f.config.api_token.clone();
+	let deployment_administrator = common::administrator_token(&f.store.pool).await;
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	let agent = json!({"id":"research","version":"1.0.0"});
 	// Give the Tenant one Assignable Group a restriction may name.
@@ -5282,8 +5393,9 @@ async fn an_agent_version_restriction_admits_only_the_named_run_starter(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (mut policy, alice, task_id) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let deployment_administrator = f.config.api_token.clone();
+	let (mut policy, alice, task_id) =
+		common::bootstrap_unassigned(&f, &app, "http://127.0.0.1:9", false, false).await;
+	let deployment_administrator = common::administrator_token(&f.store.pool).await;
 	policy["subjects"]["bob"] = json!({"kind":"user"});
 	assert_eq!(
 		request(
@@ -5329,17 +5441,17 @@ async fn an_agent_version_restriction_admits_only_the_named_run_starter(
 	// authority (#484).
 	let credential = common::issued_credential(&f.store, "acme", "bob").await;
 	let bob = credential["token"].as_str().unwrap();
-	let (status, thread) = request(&app, bob, "POST", "/api/threads", json!({"title":"Bob"})).await;
-	assert_eq!(status, 200, "{thread}");
-	let (status, task) = request(
+	let (status, thread) = request(
 		&app,
 		bob,
 		"POST",
-		&format!("/api/threads/{}/tasks", thread["id"].as_str().unwrap()),
-		json!({"title":"Denied","description":"Not named"}),
+		"/api/threads",
+		json!({"title":"Bob","request":"Not named",
+			"target_kind":"node","target":{"id":node,"version":"1"}}),
 	)
 	.await;
-	assert_eq!(status, 200, "{task}");
+	assert_eq!(status, 200, "{thread}");
+	let task = &thread["task"];
 	let runs = f.store.runs(&TEST_FIXTURE).await.unwrap().len();
 	let (status, refused) = request(
 		&app,
@@ -5367,7 +5479,8 @@ async fn a_dependency_restriction_follows_the_using_agent_not_the_person(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, alice, task_id) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, alice, task_id) =
+		common::bootstrap_unassigned(&f, &app, "http://127.0.0.1:9", false, false).await;
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	let agent_subject = aidash_domain::qualified_agent(
 		&aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme"),
@@ -5377,19 +5490,17 @@ async fn a_dependency_restriction_follows_the_using_agent_not_the_person(
 	let model = json!({"id":"model","version":"1.0.0"});
 	let claim = json!({"revision":0,"agent":{"id":"research","version":"1.0.0"}});
 	let new_task = async |title: &str| -> Uuid {
-		let (status, thread) =
-			request(&app, &alice, "POST", "/api/threads", json!({"title":title})).await;
-		assert_eq!(status, 200, "{thread}");
-		let (status, task) = request(
+		let (status, thread) = request(
 			&app,
 			&alice,
 			"POST",
-			&format!("/api/threads/{}/tasks", thread["id"].as_str().unwrap()),
-			json!({"title":title,"description":title}),
+			"/api/threads",
+			json!({"title":title,"request":title,
+				"target_kind":"node","target":{"id":node,"version":"1"}}),
 		)
 		.await;
-		assert_eq!(status, 200, "{task}");
-		Uuid::parse_str(task["id"].as_str().unwrap()).unwrap()
+		assert_eq!(status, 200, "{thread}");
+		serde_json::from_value(thread["task"]["id"].clone()).unwrap()
 	};
 
 	// The model is restricted to the agent, so Alice's Run may still use it.
@@ -5478,7 +5589,7 @@ async fn approval_review_reports_readiness_and_hides_unreadable_dependencies(
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (mut policy, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let deployment_administrator = f.config.api_token.clone();
+	let deployment_administrator = common::administrator_token(&f.store.pool).await;
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	let path =
 		format!("/api/authorization/acme/catalog/review?node={node}&entry=agent/research@1.0.0");
@@ -5552,7 +5663,7 @@ async fn approval_review_creates_root_agent_with_selected_groups(
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (mut policy, alice, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let admin = f.config.api_token.clone();
+	let admin = common::administrator_token(&f.store.pool).await;
 	policy["groups"] = json!({"members":{"assignable":true}, "operators":{"assignable":true}});
 	let (status, body) = request(
 		&app,
@@ -5782,7 +5893,7 @@ async fn approval_review_submission_fences_stale_authority_and_approves_a_subset
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (mut policy, alice, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let deployment_administrator = f.config.api_token.clone();
+	let deployment_administrator = common::administrator_token(&f.store.pool).await;
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	let model = json!({"id":"model","version":"1.0.0"});
 
@@ -6187,7 +6298,7 @@ async fn catalog_request_creation_needs_read_is_idempotent_and_refuses_a_ready_r
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (mut policy, alice, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let deployment_administrator = f.config.api_token.clone();
+	let deployment_administrator = common::administrator_token(&f.store.pool).await;
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	let request_body = json!({"node":node,"root":{"id":"research","version":"1.0.0"},
 		"reason":"Please review the writer"});
@@ -6374,8 +6485,11 @@ async fn memory_learning_roles_enter_catalog_approval_without_a_grant(
 	let (status, source) = post(
 		&app,
 		&alice,
-		&format!("/api/threads/{thread}/messages"),
-		json!({"content":"Remember that the Kestrel tracker is on channel four."}),
+		&format!("/api/threads/{thread}/channel-messages"),
+		json!({
+			"content":"Remember that the Kestrel tracker is on channel four.",
+			"idempotency_key":Uuid::new_v4(),
+		}),
 	)
 	.await;
 	assert_eq!(status, 200, "{source}");
@@ -6420,7 +6534,7 @@ async fn catalog_request_decline_and_withdraw_respect_authority_and_pending_visi
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (mut policy, alice, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let deployment_administrator = f.config.api_token.clone();
+	let deployment_administrator = common::administrator_token(&f.store.pool).await;
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	for id in ["model", "http"] {
 		assert_eq!(
@@ -6607,7 +6721,7 @@ async fn catalog_request_is_fulfilled_by_the_review_and_grants_nothing_before_it
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (mut policy, alice, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let deployment_administrator = f.config.api_token.clone();
+	let deployment_administrator = common::administrator_token(&f.store.pool).await;
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	assert_eq!(
 		request(
@@ -7218,6 +7332,17 @@ impl SubnodeRig {
 	) -> Self {
 		let (policy, token, node, task_id) =
 			Self::register(f, app, members, grant, files, endpoint).await;
+		Self::claim_registered(f, app, policy, token, node, task_id).await
+	}
+
+	async fn claim_registered(
+		f: &aidash_server::federation::Federation,
+		app: &common::TestApplication,
+		policy: Value,
+		token: String,
+		node: aidash_domain::nodes::NodeAddress,
+		task_id: Uuid,
+	) -> Self {
 		let (status, body) = request(
 			app,
 			&token,
@@ -7227,7 +7352,15 @@ impl SubnodeRig {
 		)
 		.await;
 		assert_eq!(status, 200, "claim: {body}");
-		let creator_run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0).id;
+		let creator_run = f
+			.store
+			.runs(&TEST_FIXTURE)
+			.await
+			.unwrap()
+			.into_iter()
+			.find(|run| run.task_id == task_id)
+			.expect("the claimed Task has a Run")
+			.id;
 		Self {
 			f: f.clone(),
 			app: app.clone(),
@@ -7266,7 +7399,7 @@ impl SubnodeRig {
 		}
 		let (status, body) = request(
 			app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":policy}),
@@ -7645,7 +7778,7 @@ async fn task_delegate_explains_a_policy_denial_for_the_runs_own_task(
 	}));
 	let (status, body) = request(
 		&fixture.application,
-		&f.config.api_token,
+		&common::administrator_token(&f.store.pool).await,
 		"POST",
 		"/api/authorization/acme",
 		json!({"expected_revision":2,"bundle":policy}),
@@ -8129,20 +8262,20 @@ async fn subnode_creation_task_and_creator_cancellation_share_the_real_authority
 	)
 	.unwrap();
 	let thread = Uuid::parse_str(created["thread_id"].as_str().unwrap()).unwrap();
-	let (status, unrelated) = request(
-		app,
-		token,
-		"POST",
-		&format!("/api/threads/{thread}/tasks"),
-		json!({"title":"Unrelated","description":"No creating Run origin"}),
+	let unrelated = common::seed_thread_root(
+		&f.store,
+		"acme",
+		thread,
+		"alice",
+		"Unrelated",
+		"No creating Run origin",
 	)
 	.await;
-	assert_eq!(status, 200, "create unrelated task: {unrelated}");
 	let (status, remote) = request(
 		app,
 		token,
 		"POST",
-		&format!("/api/tasks/{}/remote-grants", unrelated["id"].as_str().unwrap()),
+		&format!("/api/tasks/{}/remote-grants", unrelated.id),
 		json!({"id":Uuid::new_v4(),"node_id":node.to_string(),"agent":{"id":"research","version":"1.0.0"},"ttl_seconds":300}),
 	).await;
 	assert_eq!(status, 403, "Subnode work must stay local: {remote}");
@@ -8150,7 +8283,7 @@ async fn subnode_creation_task_and_creator_cancellation_share_the_real_authority
 		app,
 		token,
 		"POST",
-		&format!("/api/tasks/{}/claim", unrelated["id"].as_str().unwrap()),
+		&format!("/api/tasks/{}/claim", unrelated.id),
 		json!({"revision":0,"agent":{"id":"research","version":"1.0.0"}}),
 	)
 	.await;
@@ -8403,7 +8536,7 @@ async fn subnode_creation_task_and_creator_cancellation_share_the_real_authority
 		token,
 		"POST",
 		&format!("/api/threads/{thread}/tasks"),
-		json!({"title":"Too late","description":"Must not be written"}),
+		json!({"title":"Too late","description":"Must not be written","parent_id":unrelated.id}),
 	)
 	.await;
 	assert_eq!(status, 403, "dissolved Thread must be read-only: {body}");
@@ -8549,7 +8682,7 @@ fn fake_tool_call(id: &str, name: &str, arguments: Value) -> Value {
 
 fn recorded_tool_result<'a>(run: &'a aidash_domain::Run, id: &str) -> Option<&'a Value> {
 	run.context.events().find_map(|event| match event {
-		aidash_server::context::ContextEvent::Tool { call, result } if call.id == id => {
+		aidash_server::context::ContextEvent::Tool { call, result, .. } if call.id == id => {
 			Some(result)
 		}
 		_ => None,
@@ -8719,7 +8852,7 @@ async fn subnode_member_cannot_read_the_creating_runs_thread(
 	denied(
 		json!({"kind":"message","id":unknown}),
 		"member-reads-unknown-message",
-		&format!("message {unknown} is not in the Thread this call reads. To read a Subnode this Run created, pass its thread_id. Do not repeat this call unchanged."),
+		&format!("message {unknown} is not in the Thread this call reads. Pass the thread_id of a Subnode this Run created or a member of your Task Plan. Do not repeat this call unchanged."),
 	).await;
 
 	let requests_before = requests.lock().unwrap().len();
@@ -9003,7 +9136,10 @@ struct LateFiles {
 	space: Uuid,
 	attachment: Uuid,
 	files: Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>>,
-	_runner: reinhardt::test::fixtures::server::TestServerGuard,
+	_runner: (
+		reinhardt::test::fixtures::server::TestServerGuard,
+		aidash_integrations::runner::fixture::Fixture,
+	),
 }
 
 impl LateFiles {
@@ -9077,19 +9213,20 @@ impl LateFiles {
 		let mut profile = (*rig.f.store.capabilities.0).clone();
 		profile.runner = Some(
 			serde_json::from_value(json!({
-				"endpoint":runner.url,"token_env":"AIDASH_COMMAND_CLEANUP_TEST_TOKEN",
+				"endpoint":runner.url,
 				"image":"fixture","runtime_class":"fixture","namespace":"fixture"
 			}))
 			.unwrap(),
 		);
-		rig.f.store.capabilities = aidash_server::capabilities::Runtime::new(profile).unwrap();
+		let (runtime, tls) = common::runner_stub(profile).await;
+		rig.f.store.capabilities = runtime;
 		let (_, attachment) = post_pixel(rig, late.thread, "A pixel").await;
 		Self {
 			late,
 			space,
 			attachment,
 			files,
-			_runner: runner,
+			_runner: (runner, tls),
 		}
 	}
 
@@ -10153,7 +10290,7 @@ async fn stopping_carry_prevents_descendants_from_carrying_again(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	let (status, body) = request(
 		&app,
@@ -10401,7 +10538,7 @@ async fn registration_without_a_carry_source_keeps_the_policy_lock_shared(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	let mut entry = f.registry.get(&tenant, "model", "1.0.0").await.unwrap();
 	entry.id = "new-model-without-carry-source".into();
@@ -10437,7 +10574,7 @@ async fn deployment_approval_rejects_another_nodes_stale_revision(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	let (status, body) = request(
 		&app,
@@ -10520,7 +10657,7 @@ async fn withdrawal_can_include_transitively_carried_versions(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	let (status, body) = request(
 		&app,

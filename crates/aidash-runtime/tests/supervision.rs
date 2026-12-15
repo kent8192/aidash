@@ -55,7 +55,7 @@ async fn service_failure_stops_and_drains_workers() {
 		Ok(())
 	});
 	supervisor.spawn_service("test service", async {
-		Err(Error::External("broker unavailable".into()))
+		Err(Error::Unavailable("broker unavailable".into()))
 	});
 
 	let result = supervisor.run(pending()).await;
@@ -173,7 +173,7 @@ fn large_future_starts_on_a_bounded_stack(#[case] service: bool) {
 			let task = async move {
 				tokio::task::yield_now().await;
 				let last = std::hint::black_box(payload.last()).unwrap();
-				Err(Error::External(format!("large task returned {last}")))
+				Err(Error::Internal(format!("large task returned {last}")))
 			};
 
 			if service {

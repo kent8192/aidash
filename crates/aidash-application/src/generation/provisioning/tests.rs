@@ -54,7 +54,7 @@ impl Failure {
 			Self::DomainInvalid => aidash_domain::Error::Invalid("rejected".into()).into(),
 			Self::DomainConflict => aidash_domain::Error::Conflict("rejected".into()).into(),
 			Self::Json => Error::Json(serde_json::from_str::<Value>("{").unwrap_err()),
-			Self::External => Error::External("database unavailable".into()),
+			Self::External => Error::Internal("database unavailable".into()),
 			Self::Busy => Error::PolicyBusy { retry_after: 30 },
 		}
 	}
@@ -786,6 +786,21 @@ async fn recovery_failure_releases_visibility_without_notifying_or_starting_loca
 			.iter()
 			.any(|call| call == "activation_begin" || call == "notify")
 	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_pending_request_whose_task_ended_is_withdrawn_as_stopped(
+	repository: Repository,
+	validation: DefinitionValidation,
+) {
+	{
+		let mut state = repository.0.lock().unwrap();
+		state.job.status = "PENDING_APPROVAL".into();
+		state.scan = vec![state.job.clone()];
+	}
+	assert_eq!(reconcile(&repository, &validation).await.unwrap(), 1);
+	assert_eq!(repository.0.lock().unwrap().job.status, "STOPPED");
 }
 
 #[rstest]

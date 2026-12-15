@@ -125,7 +125,11 @@ impl DraftRepository for Repository {
 	) -> Result<(Entry, Vec<Vec<f32>>)> {
 		self.log.lock().unwrap().push("image-embedding".into());
 		if self.fail_image_embedding {
-			return Err(Error::External("embedding unavailable".into()));
+			return Err(Error::upstream(
+				crate::upstream::Service::Semantic,
+				"embed images",
+				"embedding unavailable",
+			));
 		}
 		let entry = self
 			.definitions

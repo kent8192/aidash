@@ -295,6 +295,15 @@ impl Batching {
 		slots: usize,
 		texts: &[String],
 	) -> Self {
+		Self::with_inputs(runtime, model, slots, texts, false).await
+	}
+	async fn with_inputs(
+		runtime: RuntimeFixture,
+		model: ScriptedModel,
+		slots: usize,
+		texts: &[String],
+		images: bool,
+	) -> Self {
 		let ScriptedModel {
 			server: provider,
 			responses,
@@ -316,7 +325,8 @@ impl Batching {
 		f.store.capabilities = Runtime::new(profile).unwrap();
 		f.store.tool_slots = ToolSlots::new(slots);
 		let app = common::application(f.clone()).await;
-		let (mut policy, token, task) = common::bootstrap_with_area(&f, &app, &endpoint).await;
+		let (mut policy, token, task) =
+			common::bootstrap_unassigned(&f, &app, &endpoint, false, true).await;
 		let mut agent = f
 			.registry
 			.get(
@@ -328,6 +338,31 @@ impl Batching {
 			.unwrap();
 		agent.version = AGENT_VERSION.into();
 		agent.binding_normalization = None;
+		if images {
+			let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+			let mut model = f.registry.get(&tenant, "model", "1.0.0").await.unwrap();
+			model.version = AGENT_VERSION.into();
+			model.config["modalities"] = json!(["text", "image"]);
+			model.config["media_routes"] = json!([{
+				"tag":"fixture/verified", "formats":["image/png"], "source":"fixture",
+				"verified_at":chrono::Utc::now() - chrono::Duration::hours(1),
+				"expires_at":chrono::Utc::now() + chrono::Duration::hours(1)
+			}]);
+			let (status, body) = common::post(&app, &token, "/api/registry", json!(model)).await;
+			assert_eq!(status, 200, "{body}");
+			let (status, body) = common::post(
+				&app,
+				&token,
+				"/api/authorization/acme/catalog",
+				json!({
+					"node":aidash_domain::nodes::NodeName::derived("acme"),
+					"entry":{"id":"model","version":AGENT_VERSION},"expected_revision":0,"enabled":true
+				}),
+			)
+			.await;
+			assert_eq!(status, 200, "{body}");
+			agent.config["model"]["version"] = json!(AGENT_VERSION);
+		}
 		let mut files = Vec::new();
 		let mut references = Vec::new();
 		for (index, text) in texts.iter().enumerate() {
@@ -414,23 +449,7 @@ impl Batching {
 	}
 	/// A task in a fresh Thread, so earlier Runs never grow its context.
 	async fn new_task(&self) -> Uuid {
-		let (status, thread) = common::post(
-			&self.app,
-			&self.token,
-			"/api/threads",
-			json!({"title":"Batch"}),
-		)
-		.await;
-		assert_eq!(status, 200, "{thread}");
-		let (status, task) = common::post(
-			&self.app,
-			&self.token,
-			&format!("/api/threads/{}/tasks", thread["id"].as_str().unwrap()),
-			json!({"title":"Batch","description":"Read files in one response"}),
-		)
-		.await;
-		assert_eq!(status, 200, "{task}");
-		serde_json::from_value(task["id"].clone()).unwrap()
+		task_in_new_thread(self, "Batch", "Read files in one response").await
 	}
 	fn script(&self, calls: &[(&str, &str, Value)]) {
 		let tool_calls = calls
@@ -520,7 +539,7 @@ fn tool_events(run: &Run) -> Vec<(String, String, Value)> {
 	run.context
 		.events()
 		.filter_map(|event| match event {
-			ContextEvent::Tool { call, result } => {
+			ContextEvent::Tool { call, result, .. } => {
 				Some((call.id.clone(), call.name.clone(), result.clone()))
 			}
 			_ => None,
@@ -1402,6 +1421,141 @@ async fn offloaded_result_enqueues_while_the_next_worker_step_runs(
 		.unwrap();
 }
 
+async fn wait_for_closing_job(pool: &sqlx::PgPool, run: Uuid) -> Value {
+	use reinhardt::query::{
+		Alias, BinOper, Expr, ExprTrait as _, PostgresQueryBuilder, Query,
+		QueryStatementBuilder as _, types::PgBinOper,
+	};
+	let jobs = Query::select()
+		.column(Alias::new("input"))
+		.from(Alias::new("memory_engine_jobs"))
+		.and_where(
+			Expr::col("input")
+				.binary(
+					BinOper::PgOperator(PgBinOper::JsonGetAsText),
+					Expr::value("run"),
+				)
+				.eq(run.to_string()),
+		)
+		.to_string(PostgresQueryBuilder);
+	tokio::time::timeout(Duration::from_secs(15), async {
+		loop {
+			let jobs: Vec<Value> = sqlx::query_scalar(&jobs).fetch_all(pool).await.unwrap();
+			assert!(
+				!jobs.iter().any(|job| job["kind"] == "offloaded_range"),
+				"{jobs:?}"
+			);
+			if let Some(job) = jobs.into_iter().find(|job| job["kind"] == "closing_run") {
+				break job;
+			}
+			tokio::time::sleep(Duration::from_millis(50)).await;
+		}
+	})
+	.await
+	.expect("normal Run completion must enqueue extraction")
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn closing_extraction_rebuilds_text_after_an_image_and_a_text_tool(
+	#[future(awt)]
+	#[from(common::runtime)]
+	runtime: RuntimeFixture,
+	#[future(awt)] scripted_model: ScriptedModel,
+) {
+	use base64::Engine as _;
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	};
+
+	let fact = "The image was supplied by Kestrel.";
+	let b = Batching::with_inputs(runtime, scripted_model, 1, &[fact.into()], true).await;
+	let thread =
+		b.f.store
+			.task(&TEST_FIXTURE, b.task)
+			.await
+			.unwrap()
+			.thread_id;
+	b.enable_hosted_memory(thread).await;
+	let run = b.delegate(b.task).await;
+	let png = include_bytes!("support/media/pixel.png");
+	let encoded = base64::engine::general_purpose::STANDARD.encode(png);
+	let (status, attachment) = common::tus_attach(
+		&b.app,
+		&b.token,
+		&thread.to_string(),
+		"sample.png",
+		"image/png",
+		png,
+	)
+	.await;
+	assert_eq!(status, 200, "{attachment}");
+	let (status, sent) = common::post(&b.app, &b.token, &format!("/api/threads/{thread}/channel-messages"),
+		json!({"content":"Inspect this", "idempotency_key":Uuid::new_v4(), "attachment_ids":[attachment["id"]]})).await;
+	assert_eq!(status, 200, "{sent}");
+	b.script(&[("observe", "thread_observe", json!({}))]);
+	b.script(&[(
+		"image-read",
+		"thread_read",
+		json!({
+			"kind":"attachment","id":attachment["id"],"representation":"model_input"
+		}),
+	)]);
+	b.script(&[(
+		"text-read",
+		"file_read",
+		json!({
+			"file_id":b.files[0]["file_id"],"representation":"text","max_bytes":512
+		}),
+	)]);
+	complete(&b.f, run.id).await;
+	assert!(
+		b.requests.lock().unwrap().iter().any(|body| {
+			let text = body.to_string();
+			text.contains(&encoded) && text.contains("text-read") && text.contains(fact)
+		}),
+		"the main inference must see the previous image alongside the text result"
+	);
+
+	wait_for_closing_job(b.f.store.pool.fixture_driver(), run.id).await;
+	let stored: Value = sqlx::query_scalar(
+		&Query::select()
+			.column(Alias::new("request"))
+			.from(Alias::new("memory_closing_prefixes"))
+			.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(b.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	let prefix = stored["body"].as_str().unwrap();
+	assert!(prefix.contains("observe"));
+	assert!(!prefix.contains(&encoded) && !prefix.contains("image_url"));
+
+	b.responses.lock().unwrap().push_back(json!({
+		"role":"assistant","content":json!({"facts":[],"more":false}).to_string(),
+		"when_request_contains":["eligible_tool_results"]
+	}));
+	aidash_server::semantic::worker::sweep(&b.f.store)
+		.await
+		.unwrap();
+	let extraction = b
+		.requests
+		.lock()
+		.unwrap()
+		.iter()
+		.find(|body| body.to_string().contains("eligible_tool_results"))
+		.expect("closing extraction request")
+		.to_string();
+	assert!(
+		extraction.contains("image-read")
+			&& extraction.contains("text-read")
+			&& extraction.contains(fact)
+	);
+	assert!(!extraction.contains(&encoded) && !extraction.contains("image_url"));
+	b.close().await;
+}
+
 #[rstest::rstest]
 #[case::native_deliverable(false)]
 #[case::external_result_summary(true)]
@@ -1469,26 +1623,7 @@ async fn completed_run_queues_learning_for_a_tool_result_that_never_offloaded(
 	.fetch_one(pool)
 	.await
 	.unwrap();
-	let closing = tokio::time::timeout(Duration::from_secs(15), async {
-		loop {
-			let jobs: Vec<Value> =
-				sqlx::query_scalar("SELECT input FROM memory_engine_jobs WHERE input->>'run' = $1")
-					.bind(run.id.to_string())
-					.fetch_all(pool)
-					.await
-					.unwrap();
-			assert!(
-				!jobs.iter().any(|job| job["kind"] == "offloaded_range"),
-				"{jobs:?}"
-			);
-			if let Some(job) = jobs.into_iter().find(|job| job["kind"] == "closing_run") {
-				break job;
-			}
-			tokio::time::sleep(Duration::from_millis(50)).await;
-		}
-	})
-	.await
-	.expect("normal Run completion must enqueue extraction");
+	let closing = wait_for_closing_job(pool, run.id).await;
 	assert_eq!(closing["duty"]["duty"], json!(duty));
 	assert!(
 		closing["ranges"]
@@ -1740,9 +1875,55 @@ async fn memory_duty_learns_a_drive_publication_without_a_run_and_follows_deleti
 		"role":"assistant",
 		"content":extraction.to_string()
 	}));
-	aidash_server::semantic::worker::sweep(&b.f.store)
+	// Use the Cell's worker certificate for the entire discovery and dispatch,
+	// including the requester check and persistence of the discovery cursors.
+	let worker_pool = sqlx::PgPool::connect(&common::with_login(&b.url, "aidash_worker"))
 		.await
 		.unwrap();
+	let mut worker = Store::from_pool(worker_pool, b.f.store.deployment.clone())
+		.await
+		.unwrap()
+		.with_cache_salt(b.f.store.cache_salt.clone());
+	worker.capabilities = b.f.store.capabilities.clone();
+	worker.keyless = b.f.store.keyless.clone();
+	{
+		use reinhardt::query::{
+			Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+		};
+		let pool = b.f.store.pool.fixture_driver();
+		let retire = Query::insert()
+			.into_table(Alias::new("cell_node_copies"))
+			.columns(["tenant", "node", "move_key", "phase"])
+			.values_panic(["acme", node.as_str(), "moved", "retired"])
+			.to_string(PostgresQueryBuilder);
+		sqlx::query(&retire).execute(pool).await.unwrap();
+		let next_scan = Query::select()
+			.column(Alias::new("next_scan"))
+			.from(Alias::new("memory_learning_enrollments"))
+			.and_where(Expr::col("duty_id").eq(Expr::value(duty)))
+			.to_string(PostgresQueryBuilder);
+		let scheduled =
+			|| sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>(&next_scan).fetch_one(pool);
+		let due = scheduled().await.unwrap();
+		aidash_server::semantic::worker::sweep(&worker)
+			.await
+			.unwrap();
+		assert_eq!(
+			scheduled().await.unwrap(),
+			due,
+			"a retired copy must not claim the Duty"
+		);
+		let restore = Query::delete()
+			.from_table(Alias::new("cell_node_copies"))
+			.and_where(Expr::col("node").eq(node.as_str()))
+			.to_string(PostgresQueryBuilder);
+		sqlx::query(&restore).execute(pool).await.unwrap();
+	}
+	aidash_server::semantic::worker::sweep(&worker)
+		.await
+		.unwrap();
+	worker.control_pool.close().await;
+	worker.pool.close().await;
 	let list_path = format!("/api/threads/{thread}/memory/units/query");
 	let bank = json!({
 		"provider":{"id":"aidash.memory","version":"1.0.0"},
@@ -2236,24 +2417,30 @@ async fn post_memory_source(b: &Batching, token: &str, thread: Uuid, content: &s
 
 /// Create a task in a fresh Thread and return its id.
 async fn task_in_new_thread(b: &Batching, title: &str, description: &str) -> Uuid {
-	let (status, thread) =
-		common::post(&b.app, &b.token, "/api/threads", json!({"title":"Memory"})).await;
-	assert_eq!(status, 200, "{thread}");
-	task_in_thread(
-		b,
-		serde_json::from_value(thread["id"].clone()).unwrap(),
-		title,
-		description,
+	let (status, opened) = common::post(
+		&b.app,
+		&b.token,
+		"/api/threads",
+		json!({"title":title,"request":description,"target_kind":"node",
+			"target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"}}),
 	)
-	.await
+	.await;
+	assert_eq!(status, 200, "{opened}");
+	serde_json::from_value(opened["task"]["id"].clone()).unwrap()
 }
 
 async fn task_in_thread(b: &Batching, thread: Uuid, title: &str, description: &str) -> Uuid {
+	let snapshot = b.f.store.snapshot(&TEST_FIXTURE, thread).await.unwrap();
+	let root = snapshot
+		.tasks
+		.iter()
+		.find(|task| task.parent_id.is_none())
+		.expect("the Node conversation has a Root Task");
 	let (status, task) = common::post(
 		&b.app,
 		&b.token,
 		&format!("/api/threads/{thread}/tasks"),
-		json!({"title":title,"description":description}),
+		json!({"title":title,"description":description,"parent_id":root.id}),
 	)
 	.await;
 	assert_eq!(status, 200, "{task}");
@@ -2470,10 +2657,8 @@ async fn a_recalled_builtin_unit_leaving_the_bank_does_not_stop_the_run(
 		.unwrap();
 }
 
-/// #852 decision 6: when the Tenant widens Built-in Memory to the Agent, a
-/// Run in one Thread recalls at start what the same Agent learned in
-/// another Thread, and the fact reaches the model. Under the default
-/// Thread scope it does not.
+/// Run-start recall ranks the Agent's accessible facts across Threads.
+/// Legacy Units follow the pre-migration Tenant setting.
 #[rstest::rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tenant_agent_scope_recalls_the_same_agents_facts_from_another_thread(
@@ -2503,11 +2688,24 @@ async fn tenant_agent_scope_recalls_the_same_agents_facts_from_another_thread(
 						"Toner inventory updated. ".repeat(28)
 					);
 					let source = b.delegate(b.task).await;
-					let units = learn(&b, &source, &[weaker, fact, unrelated, &printer], "staging deploy key").await;
+					let units = learn(
+						&b,
+						&source,
+						&[weaker, fact, unrelated, &printer],
+						"staging deploy key",
+					)
+					.await;
 					let title = "Rotate the staging deploy key";
 					let description = "Check who can handle this before Friday.";
 
-					// Act: seed a weak local match and confirm it fits by itself.
+					// Retain the pre-migration local scope while seeding a weak local match.
+					sqlx::query(
+						"INSERT INTO memory_tenant_scope (tenant,scope,revision,updated_at) VALUES ('acme','workspace',1,now())",
+					)
+					.execute(&pool)
+					.await
+					.unwrap();
+					// Seed a weak local match and confirm it fits by itself.
 					let local = b
 						.delegate(task_in_new_thread(&b, title, description).await)
 						.await;
@@ -2519,13 +2717,10 @@ async fn tenant_agent_scope_recalls_the_same_agents_facts_from_another_thread(
 					let local_only = b.f.store.run(&TEST_FIXTURE, local_only.id).await.unwrap();
 					assert_eq!(start_recall_units(&local_only), local_units);
 
-					sqlx::query(
-						"INSERT INTO memory_tenant_scope (tenant, scope, revision, updated_at) \
-						 VALUES ('acme', 'tenant_agent', 1, now())",
-					)
-					.execute(&pool)
-					.await
-					.unwrap();
+					sqlx::query("DELETE FROM memory_tenant_scope WHERE tenant='acme'")
+						.execute(&pool)
+						.await
+						.unwrap();
 					let seen = b.requests.lock().unwrap().len();
 					let widened = b
 						.delegate(task_in_thread(&b, local.thread_id, title, description).await)
@@ -2536,7 +2731,7 @@ async fn tenant_agent_scope_recalls_the_same_agents_facts_from_another_thread(
 					let local = b.f.store.run(&TEST_FIXTURE, local.id).await.unwrap();
 					assert!(
 						start_recall_units(&local).is_empty(),
-						"the default scope stays within one Thread"
+						"the explicit Thread scope stays within one Thread"
 					);
 					let widened = b.f.store.run(&TEST_FIXTURE, widened.id).await.unwrap();
 					assert_eq!(widened.phase(), RunPhase::Completed, "{:?}", widened.error);
@@ -2552,12 +2747,273 @@ async fn tenant_agent_scope_recalls_the_same_agents_facts_from_another_thread(
 							.any(|request| request.to_string().contains(fact)),
 						"the recalled fact must reach the model"
 					);
+					// A row written before the migration has the column default. Keep
+					// its local audience and an existing explicit opt-in to Agent sharing.
+					upgrade_existing_facts(&b).await;
+					let hidden = recall_task(
+						&b,
+						task_in_thread(&b, local.thread_id, title, description).await,
+					)
+					.await;
+					assert_eq!(hidden, local_units);
+					let visible_here = recall_task(
+						&b,
+						task_in_thread(&b, source.thread_id, title, description).await,
+					)
+					.await;
+					assert!(visible_here.contains(&units[1]));
+					sqlx::query(
+						"INSERT INTO memory_tenant_scope (tenant,scope,revision,updated_at) VALUES ('acme','tenant_agent',1,now())",
+					)
+					.execute(&pool)
+					.await
+					.unwrap();
+					let visible_again = recall_task(
+						&b,
+						task_in_thread(&b, local.thread_id, title, description).await,
+					)
+					.await;
+					assert_eq!(visible_again, vec![units[1], units[0]]);
 					b.close().await;
 				});
 		})
 		.unwrap()
 		.join()
 		.unwrap();
+}
+
+/// Replay the actual migration over populated banks in the disposable database.
+async fn upgrade_existing_facts(b: &Batching) {
+	use reinhardt::db::{
+		backends::DatabaseConnection,
+		migrations::{DatabaseMigrationExecutor, FilesystemSource, MigrationSource},
+	};
+	let connection =
+		DatabaseConnection::connect_postgres_with_pool_size(b._runtime.owner_url(), Some(2))
+			.await
+			.unwrap();
+	let mut executor = DatabaseMigrationExecutor::new(connection);
+	let source =
+		FilesystemSource::new(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations"));
+	let migration = source
+		.get_migration("knowledge", "0069_memory_request_scope")
+		.await
+		.unwrap();
+	executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
+	executor.apply_migrations(&[migration]).await.unwrap();
+}
+
+async fn recall_task(b: &Batching, task: Uuid) -> Vec<Uuid> {
+	let reader = b.delegate(task).await;
+	complete(&b.f, reader.id).await;
+	start_recall_units(&b.f.store.run(&TEST_FIXTURE, reader.id).await.unwrap())
+}
+
+/// Run the `memory_recall` tool once and return the recalled text it handed
+/// back to the model.
+async fn tool_recall(b: &Batching, task: Uuid, text: &str) -> String {
+	let run = b.delegate(task).await;
+	b.script(&[(
+		"probe",
+		"memory_recall",
+		json!({"text":text,"time":null,"kinds":[],"max_tokens":8192}),
+	)]);
+	let worker = Harness {
+		federation: b.f.clone(),
+	};
+	while b.f.store.run(&TEST_FIXTURE, run.id).await.unwrap().phase() != RunPhase::ToolCall {
+		assert!(worker.worker_once().await.unwrap());
+	}
+	assert!(worker.worker_once().await.unwrap());
+	let run = b.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let recalled = run
+		.context
+		.history
+		.iter()
+		.filter_map(|entry| match &entry.event {
+			ContextEvent::Tool { call, result, .. } if call.name == "memory_recall" => {
+				Some(result.to_string())
+			}
+			_ => None,
+		})
+		.collect::<Vec<_>>()
+		.join("\n");
+	complete(&b.f, run.id).await;
+	recalled
+}
+
+/// Create a Task in `thread` and place it under `owner`'s Duty.
+async fn duty_task_in(
+	b: &Batching,
+	pool: &sqlx::PgPool,
+	thread: Uuid,
+	owner: Option<Uuid>,
+	title: &str,
+	description: &str,
+) -> Uuid {
+	// The Thread is made straight in the store, with no request and no Root
+	// Task; each case runs its own top-level Task there, which the API would
+	// refuse (a top-level Thread starts from a request).
+	let input: aidash_domain::NewTask =
+		serde_json::from_value(json!({"title":title,"description":description,"parent_id":null}))
+			.unwrap();
+	let task =
+		b.f.store
+			.create_task(&TEST_FIXTURE, thread, &input, "alice", None)
+			.await
+			.unwrap()
+			.id;
+	sqlx::query("UPDATE tasks SET duty_id=$1 WHERE id=$2")
+		.bind(owner)
+		.bind(task)
+		.execute(pool)
+		.await
+		.unwrap();
+	task
+}
+
+/// The execution identity stays the same throughout. Only the requester,
+/// source visibility and Duty of the requesting Task change.
+#[rstest::rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tenant_agent_scope_checks_requester_deletion_and_duty(
+	#[future(awt)]
+	#[from(common::runtime)]
+	runtime: RuntimeFixture,
+	#[future(awt)] scripted_model: ScriptedModel,
+) {
+	std::thread::Builder::new()
+		.stack_size(16 * 1024 * 1024)
+		.spawn(move || {
+			tokio::runtime::Builder::new_multi_thread()
+				.worker_threads(4)
+				.thread_stack_size(16 * 1024 * 1024)
+				.enable_all()
+				.build()
+				.unwrap()
+				.block_on(requester_and_duty(runtime, scripted_model));
+		})
+		.unwrap()
+		.join()
+		.unwrap();
+}
+async fn requester_and_duty(runtime: RuntimeFixture, scripted_model: ScriptedModel) {
+	let b = Batching::new(runtime, scripted_model, 1).await;
+	let pool = b.f.store.pool.fixture_driver().clone();
+	let thread =
+		b.f.store
+			.task(&TEST_FIXTURE, b.task)
+			.await
+			.unwrap()
+			.thread_id;
+	let register = |title: &'static str| {
+		let b = &b;
+		async move {
+			let (status, duty) = common::post(
+				&b.app,
+				&b.token,
+				&format!("/api/threads/{thread}/duties"),
+				json!({
+					"title": title,
+					"mission": "Check the staging deploy key",
+					"agent": {"id": "research", "version": AGENT_VERSION},
+				}),
+			)
+			.await;
+			assert_eq!(status, 200, "{duty}");
+			serde_json::from_value::<Uuid>(duty["id"].clone()).unwrap()
+		}
+	};
+	let duty = register("Key rotation").await;
+	let other = register("Release checks").await;
+	// Place the source Task under the Duty so its facts belong to the Duty.
+	sqlx::query("UPDATE tasks SET duty_id=$1 WHERE id=$2")
+		.bind(duty)
+		.bind(b.task)
+		.execute(&pool)
+		.await
+		.unwrap();
+	let source = b.delegate(b.task).await;
+	let title = "Rotate the staging deploy key";
+	let description = "Find the staging deploy key schedule";
+	let fact_text = "The staging deploy key rotates every quarter.";
+	let fact = learn(&b, &source, &[fact_text], "staging deploy key").await[0];
+	let mut policy: Value =
+		sqlx::query_scalar("SELECT document FROM authorization_bundles WHERE tenant='acme'")
+			.fetch_one(&pool)
+			.await
+			.unwrap();
+	policy["subjects"]["bob"] = json!({"kind": "user"});
+	common::replace_policy(&b.f.store, "acme", policy.clone()).await;
+	let bob =
+		b.f.store
+			.create_thread(
+				&aidash_application::tenancy::TenancyScope::tenant("acme").unwrap(),
+				"bob",
+				"Duty follow-up",
+			)
+			.await
+			.unwrap()
+			.id;
+	let duty_task_id = |owner: Option<Uuid>| {
+		let b = &b;
+		let pool = &pool;
+		async move { duty_task_in(b, pool, bob, owner, title, description).await }
+	};
+	let duty_task = |owner: Option<Uuid>| {
+		let b = &b;
+		let pool = &pool;
+		async move {
+			let task = duty_task_in(b, pool, bob, owner, title, description).await;
+			recall_task(b, task).await
+		}
+	};
+	assert!(duty_task(Some(duty)).await.contains(&fact));
+	assert!(!duty_task(None).await.contains(&fact));
+	assert!(!duty_task(Some(other)).await.contains(&fact));
+	let mut denied = policy.clone();
+	denied["policies"].as_array_mut().unwrap().push(json!({
+		"id": "hide-source",
+		"effect": "deny",
+		"subjects": {"ids": ["bob"]},
+		"actions": ["thread.read"],
+		"resources": {"kinds": ["thread"], "ids": [source.thread_id]},
+	}));
+	common::replace_policy(&b.f.store, "acme", denied).await;
+	assert!(!duty_task(Some(duty)).await.contains(&fact));
+	common::replace_policy(&b.f.store, "acme", policy).await;
+	assert!(duty_task(Some(duty)).await.contains(&fact));
+	// Decision 37: a Duty's facts cross its Threads even under an explicit
+	// per-Thread Tenant scope. A non-Duty requester still does not see them.
+	sqlx::query(
+		"INSERT INTO memory_tenant_scope (tenant,scope,revision,updated_at) VALUES ('acme','workspace',1,now())",
+	)
+	.execute(&pool)
+	.await
+	.unwrap();
+	assert!(duty_task(Some(duty)).await.contains(&fact));
+	assert!(!duty_task(None).await.contains(&fact));
+	assert!(!duty_task(Some(other)).await.contains(&fact));
+	assert!(
+		tool_recall(&b, duty_task_id(Some(duty)).await, "staging deploy key")
+			.await
+			.contains(fact_text)
+	);
+	assert!(
+		!tool_recall(&b, duty_task_id(None).await, "staging deploy key")
+			.await
+			.contains(fact_text)
+	);
+	sqlx::query("UPDATE threads SET deleted_at=now() WHERE id=$1")
+		.bind(source.thread_id)
+		.execute(&pool)
+		.await
+		.unwrap();
+	assert!(!duty_task(Some(duty)).await.contains(&fact));
+	b.close().await;
 }
 
 /// #852 decision 8 keeps lost authority as the one memory failure. A Run that
@@ -2701,8 +3157,20 @@ async fn person_deletion_marks_transitive_facts_and_notifies_the_active_reader(
 				.unwrap()
 				.block_on(async move {
 					let b = Batching::new(runtime, scripted_model, 1).await;
-					let source = b.delegate(b.task).await;
-					let thread = source.thread_id;
+					// Learn under a child: finishing the Root Task would close the
+					// Thread to the children added below.
+					let thread =
+						b.f.store
+							.task(&TEST_FIXTURE, b.task)
+							.await
+							.unwrap()
+							.thread_id;
+					let source = b
+						.delegate(
+							task_in_thread(&b, thread, "Staging deploy key", "Note the rotation.")
+								.await,
+						)
+						.await;
 					let deleted = "The staging deploy key rotates every quarter.";
 					let first = learn(&b, &source, &[deleted], "staging deploy key").await[0];
 					let reader = b

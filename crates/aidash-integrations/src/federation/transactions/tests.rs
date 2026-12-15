@@ -1,5 +1,6 @@
 use super::*;
 use crate::federation::tests::{Server, TestKey, route, serve, transport, verified};
+use aidash_application::upstream::Service;
 use axum::{
 	Router,
 	body::{Body, Bytes},
@@ -161,10 +162,13 @@ async fn participant_status_keeps_its_error_identity_without_reading_the_error_b
 			message,
 			"transaction participant rejected its state precondition"
 		),
-		("external", Error::External(message)) => assert_eq!(
-			message,
-			format!("transaction participant returned {status}")
-		),
+		("external", Error::Upstream(failure)) => {
+			assert_eq!(failure.service, Service::Federation);
+			assert_eq!(
+				failure.to_string(),
+				format!("transaction participant returned {status}")
+			)
+		}
 		(_, error) => panic!("wrong transaction error category: {error:?}"),
 	}
 	assert_eq!(calls.lock().unwrap().len(), 1);
@@ -187,7 +191,9 @@ async fn complete_body_enforces_the_existing_four_mib_json_bound(
 	match message {
 		None => assert_eq!(result.unwrap(), json!({})),
 		Some(message) => {
-			assert!(matches!(result, Err(Error::External(error)) if error.starts_with(message)))
+			assert!(
+				matches!(result, Err(Error::Upstream(error)) if error.to_string().starts_with(message))
+			)
 		}
 	}
 	assert_eq!(calls.lock().unwrap().len(), 1);
@@ -218,9 +224,9 @@ async fn lookup_headers_and_body_share_one_ten_second_deadline(
 	// The inherited request timer can win the outer deadline for headers or body.
 	// Both retained timeout outcomes remain external failures, never definitive rejection.
 	assert!(
-		matches!(&result, Err(Error::External(message)) if message == "transaction participant response timed out; outcome retained for recovery"
-			|| (mode == "late-headers" && message == "error sending request")
-			|| (mode == "late-body" && message == "error decoding response body")),
+		matches!(&result, Err(Error::Upstream(message)) if message.to_string() == "transaction participant response timed out; outcome retained for recovery"
+			|| (mode == "late-headers" && message.to_string() == "error sending request")
+			|| (mode == "late-body" && message.to_string() == "error decoding response body")),
 		"unexpected timeout result: {result:?}"
 	);
 	assert!(started.elapsed() >= Duration::from_secs(9));
@@ -245,7 +251,7 @@ async fn slow_peer_lookup_expires_before_sending() {
 		)
 		.await;
 	assert!(
-		matches!(result, Err(Error::External(message)) if message == "transaction participant response timed out; outcome retained for recovery")
+		matches!(result, Err(Error::Upstream(message)) if message.to_string() == "transaction participant response timed out; outcome retained for recovery")
 	);
 	assert_eq!(started.elapsed(), Duration::from_secs(10));
 	assert!(calls.lock().unwrap().is_empty());

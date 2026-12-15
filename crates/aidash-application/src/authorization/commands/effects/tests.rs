@@ -67,7 +67,7 @@ impl Scope {
 	fn call(&mut self, name: &str) -> Result<()> {
 		self.calls.push(name.into());
 		if self.failure.as_deref() == Some(name) {
-			Err(Error::External(format!("fault:{name}")))
+			Err(Error::Internal(format!("fault:{name}")))
 		} else {
 			Ok(())
 		}
@@ -492,7 +492,7 @@ async fn port_failures_stop_the_procedure_at_the_failed_boundary(
 ) {
 	scope.failure = Some(failure.into());
 	assert!(
-		matches!(run(&mut scope,"message",&json!({"key":"id","content":"saved"})).await,Err(Error::External(message)) if message==format!("fault:{failure}"))
+		matches!(run(&mut scope,"message",&json!({"key":"id","content":"saved"})).await,Err(Error::Internal(message)) if message==format!("fault:{failure}"))
 	);
 	assert_eq!(scope.calls.last().unwrap(), failure);
 }
@@ -760,7 +760,7 @@ impl HandOnRepository for Handing {
 	async fn save_replay(&self, grant: Uuid, replay: &OnwardReplay, result: &Value) -> Result<()> {
 		self.calls.lock().unwrap().push("save".into());
 		if self.save_fails {
-			return Err(Error::External("fault:save".into()));
+			return Err(Error::Internal("fault:save".into()));
 		}
 		self.saved
 			.lock()
@@ -1111,6 +1111,9 @@ async fn audit_effects_bind_the_saved_task_grant_and_admission_without_protected
 async fn history_rechecks_disclosure_for_every_stored_message(mut scope: Scope) {
 	scope.history = (10..12)
 		.map(|id| Message {
+			causing_event: None,
+			dedup_key: None,
+			trace_id: None,
 			id: Uuid::from_u128(id),
 			thread_id: scope.task.thread_id,
 			sender: "human@aidash://peer".into(),
@@ -1156,7 +1159,7 @@ async fn chunk_size_errors_follow_the_original_record_disclosure_check(mut scope
 async fn a_missing_output_identifier_rejects_the_effect_before_journaling(mut scope: Scope) {
 	scope.output = None;
 	assert!(
-		matches!(run(&mut scope,"message",&json!({"key":"id","content":"saved"})).await,Err(Error::External(message)) if message=="remote output identifier missing")
+		matches!(run(&mut scope,"message",&json!({"key":"id","content":"saved"})).await,Err(Error::Upstream(failure)) if failure.to_string()=="remote output identifier missing")
 	);
 	assert!(scope.journal.is_empty());
 	assert_eq!(scope.calls.last().unwrap(), "apply");

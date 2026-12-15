@@ -97,7 +97,7 @@ impl Fixture {
 		let mut state = self.0.lock().unwrap();
 		state.trace.push(action.into());
 		if state.faults.contains(action) {
-			Err(Error::External(format!("fault:{action}")))
+			Err(Error::Internal(format!("fault:{action}")))
 		} else {
 			Ok(())
 		}
@@ -529,7 +529,7 @@ async fn repository_failures_keep_the_original_failure_and_do_not_schedule_a_pro
 	let f = Fixture::default();
 	f.fault(action);
 	assert!(
-		matches!(process(&f,&f,f.id()).await,Err(Error::External(message)) if message==format!("fault:{action}"))
+		matches!(process(&f,&f,f.id()).await,Err(Error::Internal(message)) if message==format!("fault:{action}"))
 	);
 	assert!(!f.has("failed"));
 	assert!(!f.has("revoke_authority"));

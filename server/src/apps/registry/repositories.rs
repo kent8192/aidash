@@ -38,6 +38,11 @@ pub struct Registry {
 	tenant_secrets: bool,
 }
 impl Registry {
+	pub(crate) fn with_pool(mut self, pool: Pool) -> Self {
+		self.pool = pool;
+		self
+	}
+
 	/// Share the Store's permitted origins, which tests extend after startup.
 	pub fn with_keyless_origins(
 		mut self,
@@ -108,7 +113,7 @@ impl Registry {
 						use crate::apps::identity::{
 							models::AuthorizationBundle, repositories::nodes,
 						};
-						use aidash_application::registry::system::configurator;
+						use aidash_application::registry::system::{agent_subjects, configurator};
 						let snapshot =
 							match AuthorizationBundle::lock_snapshot(tx, tenant.as_str(), false)
 								.await
@@ -123,13 +128,17 @@ impl Registry {
 							.await?
 							.iter()
 							.any(|n| {
-								!snapshot.bundle.subjects.contains_key(
-									&aidash_domain::qualified_agent(
-										&self.deployment.node(n.name.clone()),
-										configurator::ID,
-										configurator::VERSION,
-									),
-								)
+								std::iter::once((configurator::ID, configurator::VERSION))
+									.chain(agent_subjects())
+									.any(|(id, version)| {
+										!snapshot.bundle.subjects.contains_key(
+											&aidash_domain::qualified_agent(
+												&self.deployment.node(n.name.clone()),
+												id,
+												version,
+											),
+										)
+									})
 							}))
 					})
 					.await?;
@@ -139,7 +148,7 @@ impl Registry {
 						use crate::apps::identity::{
 							models::AuthorizationBundle, repositories::nodes,
 						};
-						use aidash_application::registry::system::configurator;
+						use aidash_application::registry::system::install_subjects;
 						if crate::apps::identity::repositories::tenant_deletions::is_deleted(
 							tx,
 							tenant.as_str(),
@@ -161,7 +170,7 @@ impl Registry {
 							};
 						let mut changed = false;
 						for node in nodes::list_live(tx, tenant.as_str()).await? {
-							changed |= configurator::install_subject(
+							changed |= install_subjects(
 								&mut snapshot.bundle,
 								&self.deployment.node(node.name),
 							);
@@ -433,6 +442,11 @@ impl DefinitionWriter for CarryingSeed<'_> {
 		}
 		Ok(inserted)
 	}
+	async fn replace_system_definition(&mut self, entry: &Entry) -> aidash_application::Result<()> {
+		sql::SqlScope(self.tx)
+			.replace_system_definition(entry)
+			.await
+	}
 }
 
 pub(crate) struct OrmScope<'a, E: OrmExecutor> {
@@ -488,6 +502,11 @@ impl<E: OrmExecutor> DefinitionWriter for OrmScope<'_, E> {
 	async fn insert_definition(&mut self, entry: &Entry) -> aidash_application::Result<bool> {
 		marketplace_recalls::check_acquisition(self.db, self.tenant.as_str(), entry).await?;
 		records::insert_definition(self.db, self.tenant, entry)
+			.await
+			.map_err(Into::into)
+	}
+	async fn replace_system_definition(&mut self, entry: &Entry) -> aidash_application::Result<()> {
+		records::replace_definition(self.db, self.tenant, entry)
 			.await
 			.map_err(Into::into)
 	}
@@ -583,6 +602,11 @@ impl DefinitionWriter for NativeScope<'_> {
 	async fn insert_definition(&mut self, entry: &Entry) -> aidash_application::Result<bool> {
 		marketplace_recalls::check_acquisition_native(self.0, entry).await?;
 		transaction_records::insert_definition(self.0, entry)
+			.await
+			.map_err(Into::into)
+	}
+	async fn replace_system_definition(&mut self, entry: &Entry) -> aidash_application::Result<()> {
+		transaction_records::replace_definition(self.0, entry)
 			.await
 			.map_err(Into::into)
 	}
@@ -742,3 +766,7 @@ async fn private_documents<E: OrmExecutor>(
 }
 
 pub mod marketplace_recalls;
+
+#[cfg(test)]
+#[path = "repositories/system_declarations_tests.rs"]
+mod system_declarations_tests;

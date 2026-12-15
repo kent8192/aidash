@@ -55,6 +55,8 @@ pub struct TenantSecretConfig {
 	pub secret_prefix: String,
 	pub audience: String,
 	pub issuers: BTreeMap<String, String>,
+	/// Only the server issuer has authority to verify incoming webhooks.
+	pub webhook_issuers: BTreeMap<String, String>,
 	pub requests_per_second: f64,
 	pub burst: u32,
 	pub timeout: Duration,
@@ -76,6 +78,11 @@ impl TenantSecretConfig {
 				.bytes()
 				.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 			&& !self.issuers.is_empty()
+			&& !self.webhook_issuers.is_empty()
+			&& self
+				.webhook_issuers
+				.iter()
+				.all(|(key, issuer)| self.issuers.get(key) == Some(issuer))
 			&& self
 				.issuers
 				.iter()
@@ -161,7 +168,7 @@ pub struct TenantSecretBroker {
 	pub(crate) connections: Option<crate::connection::ConnectionBroker>,
 	pub(crate) config: TenantSecretConfig,
 	pub(crate) keys: PublicKeys,
-	source: Arc<dyn SealedSecretSource>,
+	pub(crate) source: Arc<dyn SealedSecretSource>,
 	pub(crate) audit: Arc<dyn SecretCallSink>,
 	client: reqwest::Client,
 	cache: Arc<Mutex<HashMap<(String, String), CachedSealed>>>,
@@ -202,7 +209,13 @@ impl TenantSecretBroker {
 		self
 	}
 	pub fn router(self: Arc<Self>) -> Router {
-		Router::new().fallback(forward).with_state(self)
+		Router::new()
+			.route(
+				aidash_capability::webhook::VERIFY_PATH,
+				axum::routing::post(crate::webhook::verify),
+			)
+			.fallback(forward)
+			.with_state(self)
 	}
 	/// Replaces the destination origin the broker connects to. This exists only
 	/// for integration tests, which run an upstream on loopback; the public

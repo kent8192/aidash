@@ -259,7 +259,7 @@ async fn chatgpt_plan_registration_enforces_reported_max_context_window_and_keep
 		"actions":["*"],"resources":{"kinds":["*"]}}]);
 	let (auth_status, _) = common::request(
 		&fixture.app,
-		&fixture.f.config.api_token,
+		&common::administrator_token(&fixture.f.store.pool).await,
 		"POST",
 		"/api/authorization/alpha",
 		json!({"expected_revision":snapshot.revision,"bundle":policy}),

@@ -91,13 +91,16 @@ body:json {
           "actions": [
             "task.read",
             "artifact.read",
-            "message.read"
+            "message.read",
+            "conversation.create",
+            "conversation.read"
           ],
           "resources": {
             "kinds": [
               "task",
               "artifact",
-              "message"
+              "message",
+              "conversation"
             ]
           },
           "condition": {

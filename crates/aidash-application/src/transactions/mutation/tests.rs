@@ -109,7 +109,7 @@ impl Scope {
 	fn call(&mut self, name: &'static str) -> Result<()> {
 		self.calls.push(name);
 		if self.failure == Some(name) {
-			return Err(Error::External(format!("fault:{name}")));
+			return Err(Error::Internal(format!("fault:{name}")));
 		}
 		Ok(())
 	}
@@ -155,6 +155,9 @@ impl MutationScope for Scope {
 		saved.status = aidash_domain::TaskStatus::Completed;
 		saved.revision += 1;
 		let created = Message {
+			causing_event: None,
+			dedup_key: None,
+			trace_id: None,
 			id: Uuid::from_u128(8),
 			thread_id: task.thread_id,
 			sender: task.owner.clone().unwrap(),

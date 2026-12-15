@@ -29,6 +29,7 @@ fn bearer_schemes_preserve_case_sensitive_credentials(
 #[case::invitation_revoke("/api/tenants/t/invitations/i/revoke", true)]
 #[case::registration("/api/tenants/t/registrations/r/approve", false)]
 #[case::deletion("/api/tenants/t/deletion", false)]
+#[case::purge("/api/tenants/t/purge", false)]
 #[case::policy("/api/authorization/t", true)]
 #[case::skills_import("/api/skills/import", false)]
 #[case::personal_agents("/api/agents/personal", false)]
@@ -70,22 +71,5 @@ fn browser_deployment_administrator_run_writes_preserve_management_without_subje
 	assert_eq!(
 		browser_deployment_administrator_allowed(&request.method, request.uri.path()),
 		permitted
-	);
-}
-
-/// #486: a browser Deployment Administrator cannot expand a remote graph. Its
-/// peer list is a read, so it reaches the handler, which refuses any caller
-/// without a Subject with 403 (pinned with the shared bearer in `peer_graph`).
-#[rstest]
-#[case::expand(Method::POST, "/api/federation/graph", false)]
-#[case::peers(Method::GET, "/api/federation/graph/peers", true)]
-fn browser_deployment_administrator_remote_graph(
-	#[case] method: Method,
-	#[case] path: &str,
-	#[case] reaches_handler: bool,
-) {
-	assert_eq!(
-		browser_deployment_administrator_allowed(&method, path),
-		reaches_handler
 	);
 }

@@ -26,6 +26,186 @@ pub struct ToolCall {
 	pub arguments: Value,
 }
 
+/// Marks a Tool Call whose arguments held a NUL (U+0000). PostgreSQL `jsonb`
+/// cannot store NUL and a process cannot receive it, so the arguments are
+/// replaced by `{marker: [offending paths]}` before the response is persisted.
+/// The Application layer turns that marker into a correctable Rejected Call
+/// (#1373), never a Task failure.
+pub const NUL_ARGUMENTS_MARKER: &str = "__aidash_nul_arguments";
+
+/// Replace every NUL (U+0000) in a JSON string value or object key with
+/// U+FFFD and report whether one was found. Keys are rebuilt in place so the
+/// result stays storable in `jsonb`.
+pub fn strip_nul(value: &mut Value) -> bool {
+	match value {
+		Value::String(text) => strip_nul_text(text),
+		Value::Array(items) => items
+			.iter_mut()
+			.fold(false, |found, item| strip_nul(item) | found),
+		Value::Object(map) => {
+			if map.keys().any(|key| key.contains('\0')) {
+				let previous = std::mem::take(map);
+				for (key, mut item) in previous {
+					strip_nul(&mut item);
+					map.insert(key.replace('\0', "\u{FFFD}"), item);
+				}
+				true
+			} else {
+				map.values_mut()
+					.fold(false, |found, item| strip_nul(item) | found)
+			}
+		}
+		_ => false,
+	}
+}
+
+/// Replace NUL in a text field, reporting whether it held one.
+pub fn strip_nul_text(text: &mut String) -> bool {
+	if !text.contains('\0') {
+		return false;
+	}
+	*text = text.replace('\0', "\u{FFFD}");
+	true
+}
+
+/// Paths of every string in `value` that holds a NUL, for a correctable
+/// tool-argument error. At most the first three are named.
+pub fn nul_paths(value: &Value) -> Vec<String> {
+	fn join(path: &str, key: &str) -> String {
+		if path.is_empty() {
+			key.into()
+		} else {
+			format!("{path}.{key}")
+		}
+	}
+	fn walk(value: &Value, path: &str, found: &mut Vec<String>) {
+		match value {
+			Value::String(text) if text.contains('\0') => found.push(path.into()),
+			Value::Array(items) => {
+				for (index, item) in items.iter().enumerate() {
+					walk(item, &format!("{path}[{index}]"), found);
+				}
+			}
+			Value::Object(map) => {
+				for (key, item) in map {
+					let child = join(path, key);
+					if key.contains('\0') {
+						found.push(child.clone());
+					}
+					walk(item, &child, found);
+				}
+			}
+			_ => {}
+		}
+	}
+	let mut found = Vec::new();
+	walk(value, "", &mut found);
+	found.truncate(3);
+	found
+}
+
+impl ToolCall {
+	/// Quarantine a call whose arguments hold a NUL before the response is
+	/// persisted. The marker value names the offending fields so the model can
+	/// correct the call. Returns whether the call must be refused.
+	pub fn quarantine_nul_arguments(&mut self) -> bool {
+		let paths = nul_paths(&self.arguments);
+		if paths.is_empty() {
+			return false;
+		}
+		strip_nul(&mut self.arguments);
+		if let Some(arguments) = self.arguments.as_object_mut() {
+			arguments.insert(NUL_ARGUMENTS_MARKER.into(), json!(paths));
+		} else {
+			self.arguments = json!({NUL_ARGUMENTS_MARKER: paths});
+		}
+		true
+	}
+
+	/// Build a call from the argument text a provider returned (#1193). Blank
+	/// text is a call without arguments, since some OpenAI-compatible providers
+	/// send `""` for one. Text that is not a JSON object is kept behind
+	/// [`UNPARSED_ARGUMENTS_MARKER`], so the Run answers the call as a Rejected
+	/// Call instead of failing the model call.
+	pub fn from_provider_text(id: String, name: String, text: &str) -> Self {
+		let arguments = if text.trim().is_empty() {
+			json!({})
+		} else {
+			match serde_json::from_str::<Value>(text) {
+				Ok(arguments @ Value::Object(_)) => arguments,
+				Ok(other) => unparsed(
+					text,
+					format!(
+						"invalid arguments: expected a JSON object, got {}",
+						json_kind(&other)
+					),
+				),
+				Err(error) => unparsed(
+					text,
+					format!(
+						"invalid arguments: not valid JSON ({error}); send the whole arguments object again"
+					),
+				),
+			}
+		};
+		Self {
+			id,
+			name,
+			arguments,
+		}
+	}
+
+	/// The Rejected Call message of a call whose arguments were not a JSON
+	/// object, if this is one.
+	pub fn unparsed_arguments(&self) -> Option<&str> {
+		unparsed_arguments(&self.arguments)
+	}
+
+	/// The arguments a model request carries for this call. A call whose
+	/// arguments did not parse is sent back as `{}`: some providers reject a
+	/// history whose arguments are not JSON, and its text is for people only.
+	pub fn model_arguments(&self) -> std::borrow::Cow<'_, Value> {
+		if self.unparsed_arguments().is_some() {
+			std::borrow::Cow::Owned(json!({}))
+		} else {
+			std::borrow::Cow::Borrowed(&self.arguments)
+		}
+	}
+}
+
+/// Marks a Tool Call whose argument text was not a JSON object (#1193). The
+/// value holds the model-facing error and the text as received, which people
+/// can read in the call's record and which is never sent back to a model.
+pub const UNPARSED_ARGUMENTS_MARKER: &str = "__aidash_unparsed_arguments";
+
+/// The Rejected Call message held by arguments that did not parse, if these
+/// are such arguments.
+pub fn unparsed_arguments(arguments: &Value) -> Option<&str> {
+	arguments
+		.get(UNPARSED_ARGUMENTS_MARKER)?
+		.get("error")?
+		.as_str()
+}
+
+fn unparsed(text: &str, error: String) -> Value {
+	// The text is stored in `jsonb`, which cannot hold NUL; replacing it here
+	// also keeps the NUL quarantine from claiming the call.
+	let mut text = text.to_owned();
+	strip_nul_text(&mut text);
+	json!({UNPARSED_ARGUMENTS_MARKER: {"error": error, "text": text}})
+}
+
+fn json_kind(value: &Value) -> &'static str {
+	match value {
+		Value::Null => "null",
+		Value::Bool(_) => "boolean",
+		Value::Number(_) => "number",
+		Value::String(_) => "string",
+		Value::Array(_) => "array",
+		Value::Object(_) => "object",
+	}
+}
+
 /// The provider's model-visible request format, independent of Projection Version.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -69,10 +249,13 @@ pub struct ModelRequest {
 	/// Stage. Absent for ordinary inference, whose body stays unchanged.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub response_format: Option<Value>,
-	/// Resolved, authorized input for this inference only. Never persist bytes
-	/// in the durable context or serialize them with the request metadata.
+	/// Resolved, authorized input for this inference. History holds only references.
+	/// The bytes are resolved again under current authority on the next request.
 	#[serde(skip)]
 	pub content_parts: Vec<ContentPart>,
+	/// The positions in content_parts that belong to each projected history item.
+	#[serde(skip)]
+	pub media_anchors: std::collections::BTreeMap<crate::media::MediaKey, std::ops::Range<usize>>,
 	/// Present on Run step requests. The transport derives the Tenant Cache Salt.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub cache_scope: Option<crate::projection::CacheScope>,
@@ -199,6 +382,45 @@ pub struct ModelResponse {
 	/// of the persisted pending state, which older binaries must still read.
 	#[serde(skip)]
 	pub reported: usage::ReportedUsage,
+}
+
+impl ModelResponse {
+	/// Make this response storable in PostgreSQL `jsonb` before any write. NUL
+	/// in provider text, activity or reasoning becomes U+FFFD, as Inference
+	/// Progress already does. A Tool Call whose arguments held a NUL is
+	/// quarantined behind [`NUL_ARGUMENTS_MARKER`] so the Application layer
+	/// answers it as a Rejected Call instead of failing the Task (#1373).
+	/// Returns the number of quarantined calls.
+	pub fn sanitize_for_storage(&mut self) -> usize {
+		strip_nul_text(&mut self.text);
+		for activity in &mut self.provider_activity {
+			strip_nul(activity);
+		}
+		if let Some(reasoning) = &mut self.reasoning {
+			match reasoning {
+				reasoning::Reasoning::ChatText { text, .. } => {
+					strip_nul_text(text);
+				}
+				reasoning::Reasoning::ChatDetails { details } => {
+					for detail in details {
+						strip_nul(detail);
+					}
+				}
+				reasoning::Reasoning::Responses { items } => {
+					for item in items {
+						strip_nul(item);
+					}
+				}
+			}
+		}
+		let mut quarantined = 0;
+		for call in &mut self.tool_calls {
+			strip_nul_text(&mut call.id);
+			strip_nul_text(&mut call.name);
+			quarantined += usize::from(call.quarantine_nul_arguments());
+		}
+		quarantined
+	}
 }
 
 #[derive(Debug, Clone)]
@@ -342,6 +564,28 @@ impl ContentPart {
 		};
 		part.validate()?;
 		Ok(part)
+	}
+
+	pub fn memory_bytes(&self) -> usize {
+		match self {
+			Self::Text(_) => 0,
+			Self::Image { bytes, .. } | Self::Audio { bytes, .. } => bytes.len(),
+			Self::EncodedImage { base64, .. } => base64.len(),
+		}
+	}
+
+	pub fn route_format(&self) -> Option<&str> {
+		match self {
+			Self::Text(_) => None,
+			Self::Image { media_type, .. } | Self::EncodedImage { media_type, .. } => {
+				Some(media_type)
+			}
+			Self::Audio { format, .. } => Some(format),
+		}
+	}
+
+	pub fn is_image(&self) -> bool {
+		matches!(self, Self::Image { .. } | Self::EncodedImage { .. })
 	}
 
 	fn openrouter(&self) -> Value {
@@ -549,6 +793,7 @@ impl ModelRequest {
 		let mut body = self.body(
 			self.content_parts.iter().map(ContentPart::openrouter),
 			self.cache_breakpoints,
+			false,
 		);
 		for message in body["messages"].as_array_mut().into_iter().flatten() {
 			if let Some(object) = message.as_object_mut() {
@@ -570,7 +815,8 @@ impl ModelRequest {
 	fn estimate_body(&self, parts: &[ContentPart]) -> Result<Value> {
 		let mut body = match self.input_format {
 			InputFormat::Chat => {
-				let mut body = self.body(parts.iter().map(ContentPart::estimate_frame), true);
+				let mut body =
+					self.body(parts.iter().map(ContentPart::estimate_frame), true, false);
 				for message in body["messages"].as_array_mut().into_iter().flatten() {
 					if let Some(object) = message.as_object_mut() {
 						object.remove(crate::projection::native::EXPOSURE_KEY);
@@ -600,7 +846,12 @@ impl ModelRequest {
 		Ok(body)
 	}
 
-	fn body(&self, parts: impl Iterator<Item = Value>, breakpoints: bool) -> Value {
+	fn body(
+		&self,
+		parts: impl Iterator<Item = Value>,
+		breakpoints: bool,
+		inline_tool_media: bool,
+	) -> Value {
 		let breakpoints = breakpoints && self.context.caches();
 		let system = if breakpoints {
 			json!([{"type":"text","text":self.instructions,"cache_control":cache_control()}])
@@ -610,7 +861,12 @@ impl ModelRequest {
 		let mut messages = vec![json!({"role":"system","content":system})];
 		match &self.context {
 			ModelContext::Native(native) => {
-				messages.extend(native.chat_messages(parts, breakpoints));
+				messages.extend(native.chat_messages(
+					parts,
+					&self.media_anchors,
+					breakpoints,
+					inline_tool_media,
+				));
 			}
 			ModelContext::Sampling(sample) => {
 				messages.extend(
@@ -741,8 +997,7 @@ impl ModelRequest {
 		if let ModelContext::Native(native) = &self.context {
 			crate::projection::native::check_model_turns(&native.history)?;
 		}
-		// No media count or size is checked beforehand: a provider that refuses
-		// the size says so as `provider_input_too_large` (#1168 decision 12).
+		// Run admission enforces the model's declared limits and the worker budget.
 		for part in &self.content_parts {
 			part.validate()?;
 		}
@@ -849,7 +1104,11 @@ impl ModelRequest {
 				}
 			})
 			.collect::<Vec<_>>();
-		crate::registry::rules::digest(&json!({"request":self,"media":media}))
+		let mut identity = json!({"request":self,"media":media});
+		if !self.media_anchors.is_empty() {
+			identity["media_anchors"] = json!(self.media_anchors.iter().collect::<Vec<_>>());
+		}
+		crate::registry::rules::digest(&identity)
 	}
 }
 
@@ -865,3 +1124,7 @@ mod encoded_image_tests;
 mod fit_output_tests;
 #[cfg(test)]
 mod in_history_tests;
+#[cfg(test)]
+mod nul_tests;
+#[cfg(test)]
+mod unparsed_arguments_tests;

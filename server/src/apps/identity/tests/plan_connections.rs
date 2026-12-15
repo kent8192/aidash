@@ -171,7 +171,11 @@ impl Authorization for FakeOpenAi {
 			.revoke_unavailable
 			.load(std::sync::atomic::Ordering::SeqCst)
 		{
-			return Err(Error::External("fixture revocation unavailable".into()));
+			return Err(Error::upstream(
+				aidash_application::upstream::Service::OAuth,
+				"revoke token",
+				"fixture revocation unavailable",
+			));
 		}
 		self.calls
 			.lock()
@@ -542,7 +546,7 @@ async fn map(fixture: &Fixture, session: &str, subject: &str) -> (u16, String) {
 	let registration = json_body(&registration);
 	let (status, mapping) = common::request(
 		&fixture.app,
-		&fixture.f.config.api_token,
+		&common::administrator_token(&fixture.f.store.pool).await,
 		"POST",
 		&format!(
 			"/api/dashboard/registrations/{}/approve",
@@ -1180,7 +1184,7 @@ async fn only_the_owners_own_session_reaches_plan_connections(
 	// A bearer caller has no dashboard or desktop session.
 	let (status, _) = common::request(
 		&fixture.app,
-		&fixture.f.config.api_token,
+		&common::administrator_token(&fixture.f.store.pool).await,
 		"POST",
 		&format!("{PLAN}/authorizations"),
 		json!({}),
@@ -1305,7 +1309,7 @@ async fn disabling_the_owners_mapping_retires_the_connection(
 	let mapping = context.strip_prefix("mapping:alpha:").unwrap();
 	let (status, _) = common::request(
 		&fixture.app,
-		&fixture.f.config.api_token,
+		&common::administrator_token(&fixture.f.store.pool).await,
 		"POST",
 		&format!("/api/dashboard/mappings/{mapping}/disable"),
 		json!({"expected_revision": 1}),
@@ -1642,7 +1646,7 @@ async fn connections_serve_only_the_identity_that_connected_them(
 	let mapping = owners.strip_prefix("mapping:alpha:").unwrap();
 	let (status, _) = common::request(
 		&fixture.app,
-		&f.config.api_token,
+		&common::administrator_token(&f.store.pool).await,
 		"POST",
 		&format!("/api/dashboard/mappings/{mapping}/disable"),
 		json!({"expected_revision": 1}),

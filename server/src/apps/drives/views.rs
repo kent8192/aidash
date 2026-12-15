@@ -248,14 +248,16 @@ async fn browse_inner(
 		&& let Ok(runner) = crate::bootstrap::operation_runner(&f.store)
 	{
 		use futures_util::{StreamExt, TryStreamExt, stream};
-		browse.scratch_bytes =
-			stream::iter(spaces.into_iter().map(|space| runner.scratch_bytes(space)))
-				.buffer_unordered(4)
-				.try_fold(retained_bytes, |sum, bytes| {
-					std::future::ready(Ok(sum.saturating_add(bytes)))
-				})
-				.await
-				.ok();
+		// Limit the total measurement, including all batches of Spaces.
+		let usage = stream::iter(spaces.into_iter().map(|space| runner.scratch_bytes(space)))
+			.buffer_unordered(4)
+			.try_fold(retained_bytes, |sum, bytes| {
+				std::future::ready(Ok(sum.saturating_add(bytes)))
+			});
+		browse.scratch_bytes = tokio::time::timeout(std::time::Duration::from_secs(2), usage)
+			.await
+			.ok()
+			.and_then(std::result::Result::ok);
 	}
 	Ok(browse)
 }

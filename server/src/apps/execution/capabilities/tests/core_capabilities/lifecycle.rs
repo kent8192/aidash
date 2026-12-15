@@ -243,7 +243,7 @@ async fn deleting_a_thread_schedules_the_scratch_wipe_and_closes_its_records(
 		(
 			"POST",
 			format!("/api/threads/{thread}/tasks"),
-			json!({"title":"After deletion","description":"Must be refused"}),
+			json!({"title":"After deletion","description":"Must be refused","parent_id":c.task}),
 		),
 		(
 			"GET",

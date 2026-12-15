@@ -195,6 +195,7 @@ fn request(with_tools: bool) -> ModelRequest {
 		},
 		max_output_tokens: 512,
 		response_format: None,
+		media_anchors: Default::default(),
 		content_parts: vec![],
 		cache_scope: None,
 		cache_breakpoints: false,
@@ -387,7 +388,7 @@ async fn incomplete_or_invalid_streams_produce_no_response(
 
 	// Assert
 	assert!(
-		matches!(result, Err(aidash_application::Error::External(_))),
+		matches!(result, Err(aidash_application::Error::Upstream(_))),
 		"{result:?}"
 	);
 }
@@ -513,7 +514,7 @@ async fn streamed_requests_reject_other_content_types(
 
 	// Assert
 	assert!(
-		matches!(result, Err(aidash_application::Error::External(_))),
+		matches!(result, Err(aidash_application::Error::Upstream(_))),
 		"{result:?}"
 	);
 }
@@ -783,7 +784,7 @@ async fn oversized_streams_fail_like_oversized_bodies(
 	// Assert
 	assert!(matches!(
 		result,
-		Err(aidash_application::Error::External(message)) if message == "response exceeds 1048576 bytes"
+		Err(aidash_application::Error::Upstream(failure)) if failure.to_string() == "response exceeds 1048576 bytes"
 	));
 }
 

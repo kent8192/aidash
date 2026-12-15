@@ -36,6 +36,7 @@ fn config(
 		context_window: 128000,
 		compaction_threshold: None,
 		provider_max_output_tokens: 65536,
+		max_images_per_request: None,
 		modalities: vec!["text".into()],
 		media_routes: vec![],
 		cost: json!({}),
@@ -169,6 +170,7 @@ async fn openrouter_enforces_zdr_and_preserves_reasoning_tools_and_usage(
 						},
 						max_output_tokens,
 						response_format: None,
+						media_anchors: Default::default(),
 						content_parts: vec![],
 						cache_scope: None,
 						cache_breakpoints: false,
@@ -242,6 +244,7 @@ async fn openrouter_sends_cache_control_only_to_opted_in_explicit_routes(
 		tools: vec![],
 		max_output_tokens: 1024,
 		response_format: None,
+		media_anchors: Default::default(),
 		content_parts: vec![],
 		cache_scope: None,
 		cache_breakpoints,
@@ -336,6 +339,7 @@ async fn openrouter_sends_ordered_native_image_and_audio_parts(
 				tools: vec![],
 				max_output_tokens: 512,
 				response_format: None,
+				media_anchors: Default::default(),
 				content_parts: vec![
 					ContentPart::Text("first attachment".into()),
 					ContentPart::Image {
@@ -452,6 +456,7 @@ async fn media_route_lookup_obeys_the_total_inference_deadline(
 				tools: vec![],
 				max_output_tokens: 128,
 				response_format: None,
+				media_anchors: Default::default(),
 				content_parts: vec![ContentPart::Image {
 					media_type: "image/png".into(),
 					bytes: b"\x89PNG\r\n\x1a\nfixture".to_vec(),
@@ -471,7 +476,7 @@ async fn media_route_lookup_obeys_the_total_inference_deadline(
 	.await
 	.expect("the configured inference deadline was exceeded");
 	assert!(
-		matches!(result, Err(aidash_application::Error::External(message)) if message == "model inference timed out")
+		matches!(result, Err(aidash_application::Error::Upstream(failure)) if failure.to_string() == "model inference timed out")
 	);
 	drop(server);
 }
@@ -487,21 +492,47 @@ fn refunds_require_complete_usage() {
 }
 
 #[rstest::rstest]
-fn malformed_arguments_and_inconsistent_stop_reasons_are_retryable() {
+fn inconsistent_stop_reasons_are_retryable() {
 	use aidash_server::{Error, provider::parse_openai};
-	for message in [
-		json!({"content":"text"}),
-		json!({"tool_calls":[{"id":"one","function":{"name":"tool","arguments":"{"}}]}),
+	for (finish_reason, message) in [
+		("tool_calls", json!({"content":"text"})),
+		(
+			"stop",
+			json!({"tool_calls":[{"id":"one","function":{"name":"tool","arguments":"{}"}}]}),
+		),
 	] {
 		assert!(matches!(
 			parse_openai(
-				json!({"choices":[{"finish_reason":"tool_calls","message":message}]})
+				json!({"choices":[{"finish_reason":finish_reason,"message":message}]})
 					.to_string()
 					.as_bytes()
 			),
-			Err(Error::External(_))
+			Err(Error::Upstream(_))
 		));
 	}
+}
+
+#[rstest::rstest]
+fn malformed_arguments_are_preserved_for_rejection() {
+	let response = aidash_server::provider::parse_openai(
+		json!({"choices":[{"finish_reason":"tool_calls","message":{
+			"tool_calls":[{"id":"one","function":{"name":"tool","arguments":"{"}}]
+		}}]})
+		.to_string()
+		.as_bytes(),
+	)
+	.unwrap();
+	let [call] = response.tool_calls.as_slice() else {
+		panic!("expected exactly one Tool Call");
+	};
+	assert_eq!(call.id, "one");
+	assert_eq!(call.name, "tool");
+	assert!(
+		call.unparsed_arguments()
+			.unwrap()
+			.starts_with("invalid arguments: not valid JSON (")
+	);
+	assert_eq!(*call.model_arguments(), json!({}));
 }
 
 #[rstest::rstest]
@@ -558,6 +589,7 @@ async fn unavailable_zdr_endpoint_does_not_retry_without_zdr(
 					tools: vec![],
 					max_output_tokens: 512,
 					response_format: None,
+					media_anchors: Default::default(),
 					content_parts: vec![],
 					cache_scope: None,
 					cache_breakpoints: false,
@@ -601,6 +633,7 @@ async fn upstream_media_rejection_keeps_its_status_and_safe_reason(
 				tools: vec![],
 				max_output_tokens: 512,
 				response_format: None,
+				media_anchors: Default::default(),
 				content_parts: vec![],
 				cache_scope: None,
 				cache_breakpoints: false,
@@ -643,6 +676,7 @@ async fn upstream_errors_cannot_echo_unrecognized_media_or_secret_data(
 				tools: vec![],
 				max_output_tokens: 512,
 				response_format: None,
+				media_anchors: Default::default(),
 				content_parts: vec![],
 				cache_scope: None,
 				cache_breakpoints: false,
@@ -793,6 +827,7 @@ async fn keyless_inference_to_an_unpermitted_private_origin_sends_nothing(
 				tools: vec![],
 				max_output_tokens: 64,
 				response_format: None,
+				media_anchors: Default::default(),
 				content_parts: vec![],
 				cache_scope: None,
 				cache_breakpoints: false,

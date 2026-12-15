@@ -635,6 +635,41 @@ async fn thread_run_loses_scratch_authority_when_starter_is_removed(
 			.unwrap(),
 		space.id
 	);
+	// A tool in another transaction keeps membership and settings stable.
+	// Resolving this Run must not queue behind it just to record activity.
+	let mut holder = database.begin_in(&scope).await;
+	hold_for_use(&mut *holder, tenant, space.id)
+		.await
+		.unwrap()
+		.unwrap();
+	let later = now + chrono::Duration::minutes(2);
+	let resolved = tokio::time::timeout(
+		std::time::Duration::from_secs(5),
+		scratch_space_for_run(&mut adapter, &run, later),
+	)
+	.await
+	.expect("the timestamp update must skip a space held for use")
+	.unwrap();
+	assert_eq!(resolved, space.id);
+	let last_used = read(&mut **adapter.access.tx, tenant, space.id)
+		.await
+		.unwrap()
+		.unwrap()
+		.last_used_at;
+	assert_eq!(last_used.timestamp_micros(), now.timestamp_micros());
+	holder.rollback().await.unwrap();
+	assert_eq!(
+		scratch_space_for_run(&mut adapter, &run, later)
+			.await
+			.unwrap(),
+		space.id
+	);
+	let touched = read(&mut **adapter.access.tx, tenant, space.id)
+		.await
+		.unwrap()
+		.unwrap()
+		.last_used_at;
+	assert_eq!(touched.timestamp_micros(), later.timestamp_micros());
 	adapter
 		.access
 		.snapshot
@@ -707,4 +742,15 @@ async fn listing_filters_by_membership_and_loads_members(#[future] database: Dat
 	assert_eq!(result[0].members, BTreeSet::from(["bob".into()]));
 	assert_eq!(result[0].id, space.id);
 	tx.rollback().await.unwrap();
+}
+
+#[test]
+fn only_an_active_space_lets_its_threads_continue() {
+	// Deleting a named space tombstones it (`deleted`). Spaces deleted before
+	// #724, and those `workspaces/0071_node_scratch_spaces` wiped, stay
+	// `cleared` and can never be used again (#724 decision 6).
+	assert!(!space_state_deleted(None));
+	assert!(!space_state_deleted(Some("active")));
+	assert!(space_state_deleted(Some("cleared")));
+	assert!(space_state_deleted(Some("deleted")));
 }

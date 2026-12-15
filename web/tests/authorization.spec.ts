@@ -1,6 +1,7 @@
 import { test, expect } from "@playwright/test";
 import { createTenant, issueSubjectCredential } from "./tenant-fixture";
 import {
+  deploymentAdministratorToken,
   installBearerDashboard,
   selectDashboardLanguage,
 } from "./auth-fixture";
@@ -14,11 +15,11 @@ test("the Deployment Administrator replaces whole policies and holds no credenti
   test.setTimeout(90000);
   const tenant = await createTenant(
     request,
-    "acceptance-access-token",
+    deploymentAdministratorToken(),
     `policy-${randomUUID()}`,
   );
   const base = `/api/authorization/${tenant}`;
-  const headers = { authorization: "Bearer acceptance-access-token" };
+  const headers = { authorization: `Bearer ${deploymentAdministratorToken()}` };
   const api = async (path: string, data?: unknown) => {
     const response =
       data === undefined
@@ -55,7 +56,7 @@ test("the Deployment Administrator replaces whole policies and holds no credenti
   };
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
-  await installBearerDashboard(page, "acceptance-access-token");
+  await installBearerDashboard(page, deploymentAdministratorToken());
   await page.addInitScript(() => {
     localStorage.setItem("aidash-locale", "ja-JP");
   });
@@ -255,11 +256,13 @@ test(
   async ({ page, request }) => {
     const tenant = await createTenant(
       request,
-      "acceptance-access-token",
+      deploymentAdministratorToken(),
       `peer-${randomUUID()}`,
     );
     const base = `/api/authorization/${tenant}`;
-    const headers = { authorization: "Bearer acceptance-access-token" };
+    const headers = {
+      authorization: `Bearer ${deploymentAdministratorToken()}`,
+    };
     const refused = async (method: "get" | "post", path: string) =>
       (
         await request[method](path, {
@@ -271,7 +274,7 @@ test(
     expect(await refused("post", `${base}/peer-mappings`)).toBe(403);
     expect(await refused("get", `${base}/peer-mapping-history`)).toBe(403);
     expect(await refused("get", `/api/tenants/${tenant}/nodes`)).toBe(403);
-    await installBearerDashboard(page, "acceptance-access-token");
+    await installBearerDashboard(page, deploymentAdministratorToken());
     await page.addInitScript(() => {
       localStorage.setItem("aidash-locale", "en-US");
     });
@@ -304,7 +307,7 @@ test(
         () => document.documentElement.scrollWidth <= window.innerWidth,
       ),
     ).toBe(true);
-    // The graph, including its node topology, is Tenant content (#599). The
+    // The Kanban is Tenant content (#599). The
     // init script restores en-US on every load.
     await page.goto("/graph");
     await expect(
@@ -313,8 +316,8 @@ test(
       ),
     ).toBeVisible();
     await expect(
-      page.getByRole("button", {
-        name: "Node topology and communication",
+      page.getByRole("heading", {
+        name: "Kanban",
         exact: true,
       }),
     ).toHaveCount(0);

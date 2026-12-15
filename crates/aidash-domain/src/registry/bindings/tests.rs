@@ -211,10 +211,38 @@ fn normalization_records_trusted_origins_and_keeps_required_tools() {
 	assert!(agent.normalize("aidash://node-a").is_err());
 }
 
-/// A saved `workspace_wait` 1.0.0 resolves as 1.1.0, which only adds inputs.
-fn with_current_wait(mut bindings: Vec<NormalizedBinding>) -> Vec<NormalizedBinding> {
+/// Each memory_mutate schema stays bindable after a newer one: 1.2.0 is the
+/// Topology's (#1271), 1.3.0 adds the versioned learning sources (#1205).
+#[test]
+fn memory_mutate_keeps_an_explicit_pin_on_each_earlier_schema() {
+	let node = "aidash://node-a";
+	let versions = |config: &AgentBindings| {
+		config
+			.normalize(node)
+			.unwrap()
+			.into_iter()
+			.filter(|b| b.binding.target.id == "aidash.memory_mutate")
+			.map(|b| b.binding.target.version)
+			.collect::<Vec<_>>()
+	};
+	assert_eq!(versions(&agent()), ["1.3.0"]);
+	for version in ["1.0.0", "1.1.0", "1.2.0"] {
+		let mut config = agent();
+		config.bindings.push(Binding::tool(QualifiedRef {
+			version: version.into(),
+			..QualifiedRef::builtin(node, "memory_mutate")
+		}));
+		assert_eq!(versions(&config), [version]);
+	}
+}
+
+/// Saved 1.0.0 pins that resolve as 1.1.0 because that version only adds inputs.
+fn with_current_versions(mut bindings: Vec<NormalizedBinding>) -> Vec<NormalizedBinding> {
 	for item in &mut bindings {
-		if item.binding.target.id == "aidash.workspace_wait" {
+		if matches!(
+			item.binding.target.id.as_str(),
+			"aidash.workspace_wait" | "aidash.human_request"
+		) {
 			item.binding.target.version = "1.1.0".into();
 		}
 	}
@@ -233,7 +261,7 @@ fn existing_agent_normalization_keeps_its_original_system_bindings() {
 	});
 	assert_eq!(
 		entry.normalized_bindings("aidash://node-a").unwrap(),
-		with_current_wait(old)
+		with_current_versions(old)
 	);
 	entry.version = "1.1.0".into();
 	entry.normalize_agent("aidash://node-a").unwrap();
@@ -267,7 +295,7 @@ fn historical_agent_normalization_remains_valid_and_tampering_is_rejected() {
 	assert!(current.supports_thread_attachment_selection(node).unwrap());
 	assert_eq!(
 		entry.normalized_bindings(node).unwrap(),
-		with_current_wait(old.clone())
+		with_current_versions(old.clone())
 	);
 	assert!(
 		!old.iter()
@@ -775,6 +803,38 @@ fn an_agent_normalized_before_the_schedule_tools_loads_without_them() {
 	// Assert: what it pinned stands; no historical set has the new tools.
 	assert!(!resolved.iter().any(schedule_tool));
 	assert!(!historical.iter().any(schedule_tool));
+}
+
+#[test]
+fn an_agent_normalized_before_playbooks_resolves_its_duty_tools_at_today_s_version() {
+	// Arrange: today's defaults as stored before #1497 moved duty_create and
+	// duty_update from 1.2.0 to 1.3.0.
+	let node = "aidash://node-a";
+	let config = agent();
+	let today = config.normalize(node).unwrap();
+	let duty = |binding: &NormalizedBinding| {
+		matches!(
+			binding.binding.target.id.as_str(),
+			"aidash.duty_create" | "aidash.duty_update"
+		)
+	};
+	let mut saved = today.clone();
+	for item in saved.iter_mut().filter(|item| duty(item)) {
+		item.binding.target.version = "1.2.0".into();
+	}
+	assert_eq!(saved.iter().filter(|b| duty(b)).count(), 2);
+	let mut entry: Entry = serde_json::from_value(json!({"id":"agent","version":"1.0.0","kind":"agent","name":{"en":"Agent"},"description":{"en":"Agent"},"config":config})).unwrap();
+	entry.binding_normalization = Some(AgentNormalization {
+		schema_version: BINDING_SCHEMA,
+		registry_deployment: node.into(),
+		bindings: saved,
+	});
+
+	// Act
+	let resolved = entry.normalized_bindings(node).unwrap();
+
+	// Assert: the Agent still loads, with the Duty tools at 1.3.0.
+	assert_eq!(resolved, today);
 }
 
 #[test]

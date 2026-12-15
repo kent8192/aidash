@@ -44,12 +44,11 @@ impl Fixture {
 		self.store.pool.fixture_driver()
 	}
 
-	fn use_runner(&mut self, endpoint: &str) {
+	fn use_runner(&mut self, runner: &aidash_integrations::runner::fixture::Fixture) {
 		let mut profile = (*self.store.capabilities.0).clone();
 		profile.runner = Some(
 			serde_json::from_value(json!({
-				"endpoint": endpoint,
-				"token_env": "AIDASH_COMMAND_CLEANUP_TEST_TOKEN",
+				"endpoint": runner.endpoint,
 				"image": format!("sandbox@sha256:{}", "a".repeat(64)),
 				"runtime_class": "fixture",
 				"namespace": "fixture"
@@ -58,7 +57,9 @@ impl Fixture {
 		);
 		// Task Pod placement stores the Space Base; keep its blobs in a private directory.
 		profile.storage = tempfile::tempdir().unwrap().keep();
-		self.store.capabilities = crate::capabilities::Runtime::new(profile).unwrap();
+		self.store.capabilities = crate::capabilities::Runtime::new(profile)
+			.unwrap()
+			.with_runner_tls(runner.tls());
 	}
 
 	async fn set_policy(&self, expected: i64, deny: Option<(&str, &str)>) {
@@ -672,6 +673,7 @@ fn admission_description(
 	let node = aidash_domain::nodes::NodeName::derived("acme").to_string();
 	let now = chrono::Utc::now();
 	Description {
+		node_handoff: None,
 		authorization_details: Vec::new(),
 		grant_id: Uuid::new_v4(),
 		source_node: home_node(),
@@ -1165,6 +1167,9 @@ async fn task_pod_space(fixture: &Fixture) -> Uuid {
 		scratch_space_id: space.to_string(),
 		image: format!("sandbox@sha256:{}", "a".repeat(64)),
 		cpu: 1,
+		cpu_millis: None,
+		task_capacity: None,
+		task_reservation: Default::default(),
 		memory_bytes: 2 << 30,
 		capacity_bytes: 20 << 30,
 		command_slots: 8,
@@ -1201,7 +1206,8 @@ async fn background_targets_retire_after_runner_proof_and_keep_the_background_id
 	// Background proof goes to the Run's Task Pod, so place one in the Thread's Space.
 	let runner = MockServiceWorker::new();
 	runner.start().await;
-	fixture.use_runner(&runner.url());
+	let secure = aidash_integrations::runner::fixture::Fixture::new(&runner.url()).await;
+	fixture.use_runner(&secure);
 	let space = task_pod_space(&fixture).await;
 	let pod_uid = Uuid::new_v4();
 	let left = format!("{operation}.left");
@@ -1289,6 +1295,117 @@ async fn a_finished_python_cell_leaves_its_session_in_read_recheck(
 	assert!(targets.contains(&Target::RevokedRun(fixture.run)));
 }
 
+/// A handoff carries its Message provenance. The producer's discovery is
+/// checked only when the producer itself resumes (#1468 decision 12).
+#[rstest]
+#[tokio::test]
+async fn a_worker_keeps_its_command_after_the_conductor_discovers_a_sibling(
+	#[future] database: DatabaseFixture,
+) {
+	use aidash_application::ports::capabilities::read_recheck::{
+		Outcome, ReadRecheckRepository, Target,
+	};
+	use aidash_application::ports::federation::registry_reads::RemoteReads;
+	let fixture = fixture(database.await, 1).await;
+	// Arrange: the Conductor discovered an Agent on a sibling Node of the same
+	// Tenant, and the worker read the handoff Message that the Conductor produced.
+	let conductor = Uuid::new_v4();
+	let conductor_task = Uuid::new_v4();
+	let message = Uuid::new_v4();
+	let entity = serde_json::from_value(json!({
+		"id":"research","version":"1.0.0","kind":"agent",
+		"name":{"en":"Research"},"description":{"en":"fixture"},
+		"schema":{},"config":{}
+	}))
+	.unwrap();
+	sqlx::query("INSERT INTO tasks (id,tenant,thread_id,title,description,status,revision,created_by) VALUES ($1,'acme',$2,'Conductor','Handoff','COMPLETED',1,'reader')")
+		.bind(conductor_task)
+		.bind(fixture.thread)
+		.execute(fixture.driver())
+		.await
+		.unwrap();
+	sqlx::query("INSERT INTO task_executions (id,tenant,task_id,thread_id,node,home_node,agent_id,agent_version,phase,pending,revision) SELECT $1,tenant,$2,thread_id,node,home_node,$3,$4,phase,pending,revision FROM task_executions WHERE id=$5")
+		.bind(conductor)
+		.bind(conductor_task)
+		.bind(aidash_domain::tool::conductor::ID)
+		.bind(aidash_domain::tool::conductor::VERSION)
+		.bind(fixture.run)
+		.execute(fixture.driver())
+		.await
+		.unwrap();
+	sqlx::query("INSERT INTO messages (id,tenant,thread_id,sender,content) VALUES ($1,'acme',$2,'conductor','Handoff')")
+		.bind(message)
+		.bind(fixture.thread)
+		.execute(fixture.driver())
+		.await
+		.unwrap();
+	sqlx::query("INSERT INTO authorization_run_outputs (run_id,tenant,thread_id,resource_kind,resource_id) VALUES ($1,'acme',$2,'message',$3)")
+		.bind(conductor)
+		.bind(fixture.thread)
+		.bind(message)
+		.execute(fixture.driver())
+		.await
+		.unwrap();
+	let sibling = aidash_domain::nodes::NodeAddress::derived(DEPLOYMENT, "sibling").to_string();
+	let mut producer = fixture.access().await;
+	producer.read_run = Some(conductor);
+	producer
+		.track_discovery(
+			&[crate::federation::DiscoveredAgent {
+				node_id: sibling.clone(),
+				entity,
+			}],
+			&[sibling].into_iter().collect(),
+			true,
+		)
+		.await
+		.unwrap();
+	producer.finish(Ok(())).await.unwrap();
+	let mut tx = fixture
+		.store
+		.pool
+		.begin(&TenancyScope::tenant("acme").unwrap())
+		.await
+		.unwrap();
+	crate::apps::identity::models::AuthorizationRunRead::record_sources(
+		&mut *tx,
+		fixture.run,
+		fixture.thread,
+		&[("message".to_owned(), message)],
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	// The recipient's chain may not discover that sibling Node.
+	fixture
+		.set_policy(1, Some(("helper", "federation.discover")))
+		.await;
+	let mut access = fixture.access().await;
+	access.subjects.push("helper".into());
+	assert_eq!(
+		access
+			.rechecking(conductor)
+			.remote_reads(conductor)
+			.await
+			.unwrap(),
+		RemoteReads::Unconfirmed,
+		"the recorded discovery still gates its own Run"
+	);
+	access.finish(Ok(())).await.unwrap();
+
+	// Act: the Read Recheck of the worker's running command.
+	let (operation, _) = running_targets(&fixture).await;
+	let repository = crate::apps::execution::repositories::operations::reconciliation::Repository {
+		store: &fixture.store,
+	};
+	let target = Target::Operation(operation);
+	assert_eq!(repository.check(target).await.unwrap(), Outcome::Allowed);
+	repository.maintain_read_recheck_targets().await.unwrap();
+	let (state, result) = operation_state(&fixture, operation).await;
+	assert_eq!(state, "prepared");
+	assert_eq!(result, json!({}));
+}
+
 #[rstest]
 #[tokio::test]
 async fn stdio_sessions_stay_in_read_recheck_until_the_runner_acknowledges_the_stop(
@@ -1302,7 +1419,8 @@ async fn stdio_sessions_stay_in_read_recheck_until_the_runner_acknowledges_the_s
 	let mut fixture = fixture(database.await, 1).await;
 	let runner = MockServiceWorker::new();
 	runner.start().await;
-	fixture.use_runner(&runner.url());
+	let secure = aidash_integrations::runner::fixture::Fixture::new(&runner.url()).await;
+	fixture.use_runner(&secure);
 	let mut tx = fixture
 		.store
 		.control_pool
@@ -1328,6 +1446,9 @@ async fn stdio_sessions_stay_in_read_recheck_until_the_runner_acknowledges_the_s
 		scratch_space_id: space.clone(),
 		image: format!("sandbox@sha256:{}", "a".repeat(64)),
 		cpu: 1,
+		cpu_millis: None,
+		task_capacity: None,
+		task_reservation: Default::default(),
 		memory_bytes: 2 << 30,
 		capacity_bytes: 20 << 30,
 		command_slots: 8,
@@ -1574,6 +1695,90 @@ async fn bind_common_account(fixture: &mut Fixture, suspended: bool) -> Uuid {
 
 #[rstest]
 #[tokio::test]
+async fn sign_in_refreshes_identity_and_starts_session_during_run_authority_lease(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::apps::identity::models::{DashboardIdentity, DashboardSession};
+	use aidash_domain::identity::dashboard::SignIn;
+
+	let mut fixture = fixture(database.await, 1).await;
+	let identity = bind_common_account(&mut fixture, false).await;
+	let mut access = fixture.access().await;
+	let run: Uuid = crate::database::native::query_scalar(
+		&Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("id").eq(Expr::value(fixture.run)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut **access.tx)
+	.await
+	.unwrap();
+	assert_eq!(run, fixture.run);
+
+	let now = chrono::Utc::now();
+	let sign_in = SignIn {
+		issuer: "https://upstream.example.test".into(),
+		subject: "reader".into(),
+		auth_time: now,
+		verified_email: Some("reader@example.test".into()),
+		display_name: Some("Current reader".into()),
+	};
+	let pool = &fixture.store.pool;
+	let registered = tokio::time::timeout(Duration::from_secs(5), async {
+		let registered = DashboardIdentity::register(pool, &sign_in).await?;
+		DashboardIdentity::record_valid(pool, registered.id, now, Some(now)).await?;
+		DashboardSession::start(
+			pool,
+			registered.id,
+			(vec![1; 32], vec![2; 32]),
+			None,
+			now,
+			3_600,
+			None,
+		)
+		.await?;
+		Ok::<_, crate::Error>(registered)
+	})
+	.await
+	.expect("sign-in must complete while the Run's authority lease is open")
+	.unwrap();
+	assert_eq!(registered.id, identity);
+	assert_eq!(registered.display_name.as_deref(), Some("Current reader"));
+
+	let mut disabling = fixture.driver().begin().await.unwrap();
+	let blocked =
+		sqlx::query("SELECT id FROM dashboard_identities WHERE id = $1 FOR UPDATE NOWAIT")
+			.bind(identity)
+			.execute(&mut *disabling)
+			.await
+			.unwrap_err();
+	assert_eq!(
+		blocked
+			.as_database_error()
+			.and_then(|error| error.code())
+			.as_deref(),
+		Some("55P03"),
+	);
+	disabling.rollback().await.unwrap();
+	access.finish(Ok(())).await.unwrap();
+	assert!(
+		DashboardIdentity::disable_if_current(pool, identity, None)
+			.await
+			.unwrap()
+	);
+	let revoked: bool = sqlx::query_scalar(
+		"SELECT revoked_at IS NOT NULL FROM dashboard_sessions WHERE identity_id = $1",
+	)
+	.bind(identity)
+	.fetch_one(fixture.driver())
+	.await
+	.unwrap();
+	assert!(revoked);
+}
+
+#[rstest]
+#[tokio::test]
 async fn account_suspension_refuses_running_commands_and_previews(
 	#[future] database: DatabaseFixture,
 ) {
@@ -1699,7 +1904,7 @@ async fn account_suspension_resume_audits_a_repeated_owner_refusal_once(
 		endpoint: String::new(),
 		database_url: fixture._database.url.clone(),
 		nats_url: String::new(),
-		api_token: String::new(),
+
 		web_dir: String::new(),
 		lease_seconds: 30,
 		tenancy: aidash_domain::identity::tenancy::TenancyRules::of(
@@ -2453,10 +2658,7 @@ async fn refused_run_stop_is_recovered_after_restart_and_acknowledged_only_on_su
 ) {
 	use aidash_application::{
 		capabilities::read_recheck::{self, Schedule},
-		ports::{
-			Credentials,
-			capabilities::read_recheck::{ReadRecheckRepository, Target},
-		},
+		ports::capabilities::read_recheck::{ReadRecheckRepository, Target},
 	};
 	use aidash_integrations::runner::RunnerHttp;
 	use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
@@ -2465,12 +2667,6 @@ async fn refused_run_stop_is_recovered_after_restart_and_acknowledged_only_on_su
 		atomic::{AtomicUsize, Ordering},
 	};
 
-	struct Keys;
-	impl Credentials for Keys {
-		fn resolve(&self, _: &str) -> aidash_application::Result<String> {
-			Ok("runner-key".into())
-		}
-	}
 	let fixture = fixture(database.await, 1).await;
 	let node = aidash_domain::nodes::NodeName::derived("acme").to_string();
 	sqlx::query("UPDATE task_executions SET home_node = $1 WHERE id = $2")
@@ -2530,12 +2726,12 @@ async fn refused_run_stop_is_recovered_after_restart_and_acknowledged_only_on_su
 			}),
 	);
 	server.start().await;
+	let secure = aidash_integrations::runner::fixture::Fixture::new(&server.url()).await;
 	let runner = RunnerHttp {
 		directory: None,
 		placement: None,
-		endpoint: server.url(),
-		credential_env: "test".into(),
-		credentials: Arc::new(Keys),
+		endpoint: secure.endpoint.clone(),
+		tls: secure.tls(),
 	};
 	let stop = || {
 		crate::apps::execution::repositories::operations::stop_pending_run_with_runner(
@@ -2665,5 +2861,405 @@ async fn a_described_request_reaches_the_checks_without_a_home_connection(
 	assert_eq!(
 		background_view(&fixture).await,
 		(false, Some(vec![HostPattern::new("example.com").unwrap()]))
+	);
+}
+
+/// Run `reader` walks the reads of Run `run`, as a step's admission does.
+async fn walk_as(fixture: &Fixture, reader: Uuid, run: Uuid) -> (bool, Access) {
+	let mut access = fixture.access().await;
+	access.subjects = vec!["reader".into(), "helper".into()];
+	access.read_run = Some(reader);
+	let visible = access.run_reads_visible(run).await.unwrap();
+	(visible, access)
+}
+
+/// A member Run R published a file only it may see (until the Conductor C is delivered it) and
+/// recorded that publication among its reads, as rows written before #1430 did. C read R's
+/// notice, so C's admission walks R's reads with C as the reader.
+async fn conductor_that_read_a_members_notice(fixture: &Fixture) -> (Uuid, Uuid) {
+	let member = finished_run(fixture).await;
+	let publication = Uuid::new_v4();
+	let notice: Uuid = sqlx::query_scalar(
+		"SELECT resource_id FROM authorization_run_reads WHERE run_id=$1 AND resource_kind='message' LIMIT 1",
+	)
+	.bind(fixture.run)
+	.fetch_one(fixture.driver())
+	.await
+	.unwrap();
+	sqlx::query("INSERT INTO messages (id,tenant,thread_id,sender,content,idempotency_key,run_id) VALUES ($1,'acme',$2,'reader','Files',$3,$4)")
+		.bind(publication)
+		.bind(fixture.thread)
+		.bind(format!("team-file-source:{member}"))
+		.bind(member)
+		.execute(fixture.driver())
+		.await
+		.unwrap();
+	let mut tx = fixture
+		.store
+		.pool
+		.begin(&TenancyScope::tenant("acme").unwrap())
+		.await
+		.unwrap();
+	crate::apps::identity::models::AuthorizationRunRead::record_sources(
+		&mut *tx,
+		member,
+		fixture.thread,
+		&[("message".to_owned(), publication)],
+	)
+	.await
+	.unwrap();
+	for message in [publication, notice] {
+		crate::apps::identity::models::AuthorizationRunOutput::record(
+			&mut *tx,
+			member,
+			fixture.thread,
+			"message",
+			message,
+		)
+		.await
+		.unwrap();
+	}
+	tx.commit().await.unwrap();
+	(member, publication)
+}
+
+#[rstest]
+#[tokio::test]
+async fn refresh_drops_an_interrupted_members_read_walk(#[future] database: DatabaseFixture) {
+	use aidash_application::ports::authorization::visibility::provenance::ReadProvenanceScope as _;
+
+	// The member wrote this publication. The worker has never received it.
+	let fixture = fixture(database.await, 1).await;
+	let (member, publication) = conductor_that_read_a_members_notice(&fixture).await;
+	let mut access = fixture.access().await;
+	access.read_run = Some(fixture.run);
+	let opened = Uuid::new_v4();
+	access.recheck_threads.push(vec![opened]);
+	let message = {
+		let mut scope = crate::bootstrap::run_visibility_scope(&mut access);
+		let message = scope
+			.source_message(publication, fixture.thread)
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(scope.enter_run(member), None);
+		message
+	};
+	assert!(access.message_delivery_visible(&message).await.unwrap());
+	assert!(access.recheck_reaches(opened));
+
+	// A cancelled walk never reached leave_run or close_run_reads. Resume the original worker.
+	access.suspend().await.unwrap();
+	access.refresh_execution(fixture.run).await.unwrap();
+
+	assert_eq!(access.read_run, Some(fixture.run));
+	assert!(!access.message_delivery_visible(&message).await.unwrap());
+	assert!(!access.recheck_reaches(opened));
+	assert!(access.run_reads_visible(fixture.run).await.unwrap());
+	access.finish(Ok(())).await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_members_own_file_publication_does_not_stop_the_conductors_admission(
+	#[future] database: DatabaseFixture,
+) {
+	// Arrange: the Conductor was never delivered the member's publication.
+	let fixture = fixture(database.await, 1).await;
+	conductor_that_read_a_members_notice(&fixture).await;
+
+	// Act
+	let (visible, access) = walk_as(&fixture, fixture.run, fixture.run).await;
+
+	// Assert
+	assert!(visible, "{:?}", access.read_block);
+	access.finish(Ok(())).await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_publication_another_run_read_still_binds_that_run(#[future] database: DatabaseFixture) {
+	// Arrange: the Conductor itself read the publication, which it was not delivered.
+	let fixture = fixture(database.await, 1).await;
+	let (_, publication) = conductor_that_read_a_members_notice(&fixture).await;
+	let mut tx = fixture
+		.store
+		.pool
+		.begin(&TenancyScope::tenant("acme").unwrap())
+		.await
+		.unwrap();
+	crate::apps::identity::models::AuthorizationRunRead::record_sources(
+		&mut *tx,
+		fixture.run,
+		fixture.thread,
+		&[("message".to_owned(), publication)],
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+
+	// Act
+	let (visible, access) = walk_as(&fixture, fixture.run, fixture.run).await;
+
+	// Assert: only a Run's own writes are skipped, never another Run's records.
+	assert!(!visible);
+	access.finish(Ok(())).await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_output_the_run_did_not_write_stays_one_of_its_reads(
+	#[future] database: DatabaseFixture,
+) {
+	// Arrange: the member read a publication another Run wrote and never delivered to it, and
+	// that record is also listed among the member's outputs, as a Task handed into a Subnode is.
+	let fixture = fixture(database.await, 1).await;
+	let (member, _) = conductor_that_read_a_members_notice(&fixture).await;
+	let writer = finished_run(&fixture).await;
+	let foreign = Uuid::new_v4();
+	sqlx::query("INSERT INTO messages (id,tenant,thread_id,sender,content,idempotency_key,run_id) VALUES ($1,'acme',$2,'reader','Files',$3,$4)")
+		.bind(foreign)
+		.bind(fixture.thread)
+		.bind(format!("team-file-source:{writer}"))
+		.bind(writer)
+		.execute(fixture.driver())
+		.await
+		.unwrap();
+	let mut tx = fixture
+		.store
+		.pool
+		.begin(&TenancyScope::tenant("acme").unwrap())
+		.await
+		.unwrap();
+	crate::apps::identity::models::AuthorizationRunOutput::record(
+		&mut *tx,
+		member,
+		fixture.thread,
+		"message",
+		foreign,
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+
+	// Act
+	let (visible, access) = walk_as(&fixture, fixture.run, fixture.run).await;
+
+	// Assert: only what the member wrote itself is skipped.
+	assert!(!visible);
+	access.finish(Ok(())).await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_deleted_read_fails_the_step_and_a_denied_one_pauses_it_each_naming_its_check(
+	#[future] database: DatabaseFixture,
+) {
+	use aidash_application::ports::authorization::guard::RunRefusal;
+	// Arrange: the Run read a message that is then deleted.
+	let fixture = fixture(database.await, 0).await;
+	let deleted: Uuid = sqlx::query_scalar(
+		"SELECT resource_id FROM authorization_run_reads WHERE run_id=$1 AND resource_kind='message' LIMIT 1",
+	)
+	.bind(fixture.run)
+	.fetch_one(fixture.driver())
+	.await
+	.unwrap();
+	sqlx::query("DELETE FROM messages WHERE id=$1")
+		.bind(deleted)
+		.execute(fixture.driver())
+		.await
+		.unwrap();
+
+	// Act
+	let (visible, mut access) = walk_as(&fixture, fixture.run, fixture.run).await;
+	let removed = access.run_refusal().unwrap();
+	access.finish(Ok(())).await.unwrap();
+
+	// Assert: no person can bring the message back, so the step fails and does not pause.
+	assert!(!visible);
+	assert_eq!(
+		removed,
+		RunRefusal::Removed {
+			check: "message read".into()
+		}
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_read_the_policy_denies_pauses_the_step_naming_its_check(
+	#[future] database: DatabaseFixture,
+) {
+	use aidash_application::ports::authorization::guard::RunRefusal;
+	// Arrange
+	let fixture = fixture(database.await, 0).await;
+	fixture
+		.set_policy(1, Some(("reader", "message.read")))
+		.await;
+
+	// Act
+	let (visible, mut access) = walk_as(&fixture, fixture.run, fixture.run).await;
+	let refusal = access.run_refusal().unwrap();
+	access.finish(Ok(())).await.unwrap();
+
+	// Assert: a change of the policy lifts it, so the Run pauses for a person.
+	assert!(!visible);
+	assert_eq!(
+		refusal,
+		RunRefusal::Authority {
+			check: "message read".into()
+		}
+	);
+}
+
+/// Member A read a file publication that sibling B published, and the lead read A's notice. While
+/// the lead's step walks A's reads, the question is whether B's publication reached A (#1430).
+#[rstest]
+#[case::delivered_to_the_member(true)]
+#[case::not_delivered_to_the_member(false)]
+#[tokio::test]
+async fn a_members_read_of_a_publication_is_checked_against_the_member_not_the_lead(
+	#[future] database: DatabaseFixture,
+	#[case] delivered: bool,
+) {
+	// Arrange
+	let fixture = fixture(database.await, 1).await;
+	let (member, sibling) = (finished_run(&fixture).await, finished_run(&fixture).await);
+	let (publication, notice) = (Uuid::new_v4(), Uuid::new_v4());
+	for (id, key, run) in [
+		(
+			publication,
+			format!("team-file-source:{sibling}"),
+			Some(sibling),
+		),
+		(notice, format!("team-result:{member}"), Some(member)),
+	] {
+		sqlx::query("INSERT INTO messages (id,tenant,thread_id,sender,content,idempotency_key,run_id) VALUES ($1,'acme',$2,'reader','Fixture',$3,$4)")
+			.bind(id)
+			.bind(fixture.thread)
+			.bind(key)
+			.bind(run)
+			.execute(fixture.driver())
+			.await
+			.unwrap();
+	}
+	if delivered {
+		sqlx::query("INSERT INTO run_inputs (run_id, tenant, sender, content, idempotency_key, message_id) VALUES ($1, 'acme', 'reader', 'files', $2, $3)")
+			.bind(member)
+			.bind(format!("{}x:exchange-files", aidash_domain::run_input::TEAM_NOTICE_PREFIX))
+			.bind(publication)
+			.execute(fixture.driver())
+			.await
+			.unwrap();
+	}
+	let mut tx = fixture
+		.store
+		.pool
+		.begin(&TenancyScope::tenant("acme").unwrap())
+		.await
+		.unwrap();
+	crate::apps::identity::models::AuthorizationRunOutput::record(
+		&mut *tx,
+		sibling,
+		fixture.thread,
+		"message",
+		publication,
+	)
+	.await
+	.unwrap();
+	crate::apps::identity::models::AuthorizationRunOutput::record(
+		&mut *tx,
+		member,
+		fixture.thread,
+		"message",
+		notice,
+	)
+	.await
+	.unwrap();
+	crate::apps::identity::models::AuthorizationRunRead::record_sources(
+		&mut *tx,
+		member,
+		fixture.thread,
+		&[("message".to_owned(), publication)],
+	)
+	.await
+	.unwrap();
+	// The lead read the member's notice.
+	crate::apps::identity::models::AuthorizationRunRead::record_sources(
+		&mut *tx,
+		fixture.run,
+		fixture.thread,
+		&[("message".to_owned(), notice)],
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+
+	// Act: the lead's step admission.
+	let (visible, access) = walk_as(&fixture, fixture.run, fixture.run).await;
+
+	// Assert
+	assert_eq!(visible, delivered, "{:?}", access.read_block);
+	access.finish(Ok(())).await.unwrap();
+}
+
+/// #1640: these are the two hot lookups beneath the Task and Run detail
+/// endpoints. Exercise the production adapter in a non-dashboard read walk.
+#[rstest]
+#[tokio::test]
+async fn one_walk_batches_exchange_delivery_and_repeated_run_metadata(
+	#[future] database: DatabaseFixture,
+) {
+	use aidash_application::ports::authorization::visibility::provenance::ReadProvenanceScope as _;
+	let f = fixture(database.await, 32).await;
+	let mut access = f.access().await;
+	access.read_lookups.start_walk("fixture".into());
+	access.walking_run = Some(f.run);
+	let mut sources = crate::bootstrap::run_visibility_scope(&mut access)
+		.sources(f.run)
+		.await
+		.unwrap();
+	let wrong_thread = Uuid::new_v4();
+	sources.push((f.thread, "run".into(), f.run));
+	sources.push((wrong_thread, "run".into(), f.run));
+	let (count, statements) = recorded(async {
+		access.prepare_walk_sources(&sources).await.unwrap();
+		let mut count = 0;
+		for (thread, kind, id) in &sources {
+			if kind != "message" {
+				continue;
+			}
+			let message = crate::bootstrap::run_visibility_scope(&mut access)
+				.source_message(*id, *thread)
+				.await
+				.unwrap()
+				.unwrap();
+			assert!(access.message_delivery_visible(&message).await.unwrap());
+			let mut scope = crate::bootstrap::run_visibility_scope(&mut access);
+			assert_eq!(
+				scope.source_run(f.run, f.thread).await.unwrap().unwrap().id,
+				f.run
+			);
+			assert!(
+				scope
+					.source_run(f.run, wrong_thread)
+					.await
+					.unwrap()
+					.is_none()
+			);
+			count += 1;
+		}
+		count
+	})
+	.await;
+	assert_eq!(count, 33);
+	access.read_lookups.end_walk(true);
+	access.finish(Ok(())).await.unwrap();
+	assert!(!statements.is_empty(), "statement recorder is active");
+	assert!(
+		statements.len() <= 12,
+		"{} statements for {count} messages",
+		statements.len()
 	);
 }

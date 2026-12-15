@@ -375,7 +375,7 @@ impl RunDetailsScope for Scope<'_> {
 		&mut self,
 		run: &RunMetadata,
 	) -> Result<Option<aidash_domain::memory::Binding>> {
-		crate::semantic::repositories::bindings::load(&mut **self.access.get().tx, run)
+		crate::semantic::repositories::bindings::load(&mut self.access.get().tx, run)
 			.await
 			.map_err(Into::into)
 	}

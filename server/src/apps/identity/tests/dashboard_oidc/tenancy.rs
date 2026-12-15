@@ -4,7 +4,7 @@ use super::*;
 use aidash_domain::identity::tenancy::TenancyRules;
 use aidash_domain::offering::Offering;
 
-const DEPLOYMENT_ADMINISTRATOR: &str = "deployment-administrator-execution-fixture";
+use aidash_server::apps::identity::services::deployment_administrator_token::{self, Issued};
 
 /// One deployment with direct Google sign-in and the given Tenancy Rules.
 struct Deployment {
@@ -13,6 +13,7 @@ struct Deployment {
 	url: String,
 	database: String,
 	_runtime: common::RuntimeFixture,
+	host_token: tokio::sync::OnceCell<Issued>,
 }
 
 impl Deployment {
@@ -76,6 +77,7 @@ impl Deployment {
 			url,
 			database,
 			_runtime: runtime,
+			host_token: tokio::sync::OnceCell::new(),
 		}
 	}
 
@@ -147,6 +149,26 @@ impl Deployment {
 		(status, body, headers)
 	}
 
+	async fn issue_host_token(&self, person: &Person) -> Issued {
+		sqlx::query("INSERT INTO dashboard_deployment_administrator_grants (identity_id) VALUES ($1) ON CONFLICT (identity_id) DO NOTHING")
+			.bind(person.identity)
+			.execute(self.federation.store.pool.fixture_driver())
+			.await
+			.unwrap();
+		deployment_administrator_token::issue(&self.federation.store.pool, person.identity, 3600)
+			.await
+			.unwrap()
+	}
+
+	async fn host_token(&self) -> &Issued {
+		self.host_token
+			.get_or_init(|| async {
+				let person = self.person("host-token-fixture-administrator").await;
+				self.issue_host_token(&person).await
+			})
+			.await
+	}
+
 	async fn as_deployment_administrator(
 		&self,
 		method: &str,
@@ -159,7 +181,7 @@ impl Deployment {
 				path,
 				None,
 				None,
-				Some(DEPLOYMENT_ADMINISTRATOR),
+				Some(&self.host_token().await.token),
 				body,
 			)
 			.await;
@@ -180,7 +202,7 @@ impl Deployment {
 			.header("content-type", "application/json")
 			.header(
 				"authorization",
-				format!("Bearer {DEPLOYMENT_ADMINISTRATOR}"),
+				format!("Bearer {}", self.host_token().await.token),
 			)
 			.header("idempotency-key", key.to_string())
 			.json(&body)
@@ -291,20 +313,51 @@ async fn deployment_administrators_create_tenants_under_assigned_names(
 		true
 	);
 	assert_eq!(policy["bundle"]["groups"]["members"]["assignable"], true);
-	// A new Tenant holds only its Tenant Configurator, an administrator (#1155).
+	// A new Tenant grants service and member Agents their respective groups.
+	use aidash_application::registry::system::{conductor, configurator};
+	use aidash_domain::registry::bindings::builtin_agents;
 	let subjects = policy["bundle"]["subjects"].as_object().unwrap();
-	assert_eq!(subjects.len(), 1, "{subjects:?}");
-	let (id, subject) = subjects.iter().next().unwrap();
-	assert!(
-		id.ends_with(&format!(
-			"/agents/{}@{}",
-			aidash_application::registry::system::configurator::ID,
-			aidash_application::registry::system::configurator::VERSION
-		)),
-		"{id}"
+	let services = [
+		(
+			configurator::ID,
+			configurator::VERSION,
+			json!(["administrators"]),
+		),
+		(conductor::ID, conductor::VERSION, json!([])),
+		(conductor::ID, conductor::MIGRATION_VERSION, json!([])),
+		(
+			conductor::ID,
+			conductor::ASK_VERIFICATION_VERSION,
+			json!([]),
+		),
+		(
+			conductor::ID,
+			conductor::WORK_QUEUE_ITEMS_VERSION,
+			json!([]),
+		),
+		(conductor::ID, conductor::DISCOVERY_VERSION, json!([])),
+		(conductor::ID, conductor::REGISTRY_VERSION, json!([])),
+		(conductor::ID, conductor::PLAYBOOK_VERSION, json!([])),
+		(conductor::ID, conductor::THREADS_VERSION, json!([])),
+		(conductor::ID, conductor::QUEUE_SIZING_VERSION, json!([])),
+		(conductor::ID, conductor::INTAKE_VERSION, json!([])),
+		(conductor::ID, conductor::TOPOLOGY_VERSION, json!([])),
+	];
+	let members = builtin_agents::IDS.map(|id| (id, builtin_agents::VERSION, json!(["members"])));
+	assert_eq!(
+		subjects.len(),
+		services.len() + members.len(),
+		"{subjects:?}"
 	);
-	assert_eq!(subject["kind"], "agent");
-	assert_eq!(subject["groups"], json!(["administrators"]));
+	for (agent, version, groups) in services.into_iter().chain(members) {
+		let suffix = format!("/agents/{agent}@{version}");
+		let (_, subject) = subjects
+			.iter()
+			.find(|(id, _)| id.ends_with(&suffix))
+			.unwrap_or_else(|| panic!("missing built-in subject {suffix}: {subjects:?}"));
+		assert_eq!(subject["kind"], "agent");
+		assert_eq!(subject["groups"], groups);
+	}
 	// The revision history is Tenant content: refused over HTTP to an Administrator.
 	let (status, refused) = d
 		.as_deployment_administrator(
@@ -315,7 +368,13 @@ async fn deployment_administrators_create_tenants_under_assigned_names(
 		.await;
 	assert_eq!(status, 403, "{refused}");
 	let revisions = d.revisions(&name).await;
-	assert_eq!(revisions[0]["actor"], "deployment_administrator");
+	assert_eq!(
+		revisions[0]["actor"],
+		format!(
+			"deployment_administrator:oidc:{}",
+			d.host_token().await.identity_id
+		)
+	);
 	let (status, tenants) = d
 		.as_deployment_administrator("GET", "/api/tenants", Value::Null)
 		.await;
@@ -1350,6 +1409,38 @@ async fn a_pending_invitation_request_keeps_the_display_attributes_its_administr
 
 #[rstest::rstest]
 #[tokio::test]
+async fn registration_status_coexists_with_an_identity_read_lease(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let d = Deployment::new(runtime, open_rules()).await;
+	let person = d.person("registration-status-reader").await;
+	let mut lease = d
+		.federation
+		.store
+		.pool
+		.fixture_driver()
+		.begin()
+		.await
+		.unwrap();
+	sqlx::query("SELECT id FROM dashboard_identities WHERE id = $1 FOR SHARE")
+		.bind(person.identity)
+		.execute(&mut *lease)
+		.await
+		.unwrap();
+	let (status, body) = tokio::time::timeout(
+		std::time::Duration::from_secs(5),
+		d.as_person(&person, "GET", "/auth/registration", None, Value::Null),
+	)
+	.await
+	.expect("reading registration status must not wait for the identity's read lease");
+	assert_eq!(status, 200, "{body}");
+	assert!(body.is_null(), "{body}");
+	lease.rollback().await.unwrap();
+	d.finish().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn display_retention_follows_the_request_that_ended_last(
 	#[from(common::runtime)] runtime: common::RuntimeFuture,
 ) {
@@ -1616,8 +1707,82 @@ async fn invitation_waits_when_issuing_deployment_administrator_loses_grant(
 }
 
 #[rstest::rstest]
+#[case("expiry")]
+#[case("withdrawal")]
+#[case("grant revocation")]
 #[tokio::test]
-async fn invitation_waits_when_issuing_deployment_bearer_rotates(
+async fn host_token_names_tenant_creator_and_stops_when_its_authority_ends(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+	#[case] end: &str,
+) {
+	let d = Deployment::new(runtime, open_rules()).await;
+	let person = d.person("host-administrator-lifecycle").await;
+	let pool = &d.federation.store.pool;
+	assert!(
+		deployment_administrator_token::issue(pool, person.identity, 3600)
+			.await
+			.is_err()
+	);
+	let issued = d.issue_host_token(&person).await;
+	assert!(
+		deployment_administrator_token::issue(pool, person.identity, 3601)
+			.await
+			.is_err()
+	);
+	let (status, created, _) = d
+		.send(
+			"POST",
+			"/api/tenants",
+			None,
+			None,
+			Some(&issued.token),
+			json!({"label":"Host credential"}),
+		)
+		.await;
+	assert_eq!(status, 201, "{created}");
+	let recorded: Uuid =
+		sqlx::query_scalar("SELECT created_by_identity FROM tenants WHERE name = $1")
+			.bind(created["name"].as_str().unwrap())
+			.fetch_one(pool.fixture_driver())
+			.await
+			.unwrap();
+	assert_eq!(recorded, person.identity);
+	let end_authority = match end {
+		"expiry" => {
+			"UPDATE deployment_administrator_tokens SET expires_at = clock_timestamp() WHERE identity_id = $1"
+		}
+		"withdrawal" => "DELETE FROM deployment_administrator_tokens WHERE identity_id = $1",
+		"grant revocation" => {
+			"UPDATE dashboard_deployment_administrator_grants SET enabled = false, revision = revision + 1 WHERE identity_id = $1"
+		}
+		_ => unreachable!(),
+	};
+	sqlx::query(end_authority)
+		.bind(person.identity)
+		.execute(pool.fixture_driver())
+		.await
+		.unwrap();
+	let (status, refused, _) = d
+		.send(
+			"POST",
+			"/api/tenants",
+			None,
+			None,
+			Some(&issued.token),
+			json!({"label":"Refused"}),
+		)
+		.await;
+	assert_eq!(
+		status,
+		if end == "grant revocation" { 403 } else { 401 },
+		"{refused}"
+	);
+	d.finish().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn invitation_waits_when_host_tokens_issuing_grant_is_revoked(
 	#[from(common::runtime)] runtime: common::RuntimeFuture,
 ) {
 	let d = Deployment::new(runtime, open_rules()).await;
@@ -1646,13 +1811,13 @@ async fn invitation_waits_when_issuing_deployment_bearer_rotates(
 		.await;
 	assert_eq!(status, 200, "{joined}");
 	assert_eq!(joined["status"], "approved");
-	let tag: Option<Vec<u8>> =
-		sqlx::query_scalar("SELECT issued_by_token_hash FROM tenant_invitations WHERE id = $1")
+	let issuer: Uuid =
+		sqlx::query_scalar("SELECT issued_by_identity FROM tenant_invitations WHERE id = $1")
 			.bind(Uuid::parse_str(first["id"].as_str().unwrap()).unwrap())
 			.fetch_one(d.federation.store.pool.fixture_driver())
 			.await
 			.unwrap();
-	assert!(tag.is_none());
+	assert_eq!(issuer, d.host_token().await.identity_id);
 	let (status, invitation) = d
 		.as_deployment_administrator(
 			"POST",
@@ -1661,9 +1826,11 @@ async fn invitation_waits_when_issuing_deployment_bearer_rotates(
 		)
 		.await;
 	assert_eq!(status, 201, "{invitation}");
-	let mut changed = d.federation.clone();
-	changed.config.api_token = "rotated-deployment-administrator-fixture".into();
-	d.app.context.set_singleton(changed);
+	sqlx::query("UPDATE dashboard_deployment_administrator_grants SET enabled = false, revision = revision + 1 WHERE identity_id = $1")
+		.bind(issuer)
+		.execute(d.federation.store.pool.fixture_driver())
+		.await
+		.unwrap();
 	let (status, registration) = d
 		.as_person(
 			&holder,

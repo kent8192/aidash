@@ -13,7 +13,11 @@ async fn readiness_bypasses_visibility_and_becomes_unavailable_while_draining(
 	// Arrange
 	let app = endpoint.await;
 	let shutdown = ShutdownCoordinator::new(Duration::from_secs(3));
-	ProcessLifecycle::register(&app.context, shutdown.clone());
+	ProcessLifecycle::register_with_workload(
+		&app.context,
+		shutdown.clone(),
+		app.database.workload_directory(),
+	);
 	let mut held = app.database.connection.begin().await.unwrap();
 	let sql = Query::select()
 		.column(Alias::new("singleton"))
@@ -44,6 +48,11 @@ async fn database_outage_fails_readiness_without_failing_liveness(
 ) {
 	// Arrange
 	let app = endpoint.await;
+	ProcessLifecycle::register_with_workload(
+		&app.context,
+		ShutdownCoordinator::new(Duration::from_secs(3)),
+		app.database.workload_directory(),
+	);
 	assert_eq!(
 		app.anonymous.get("/ready").await.unwrap().status_code(),
 		200

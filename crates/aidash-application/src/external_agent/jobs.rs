@@ -2,14 +2,17 @@
 use crate::{
 	Error, Result,
 	ports::capabilities::{
-		AcceptedOperation, OperationAdmissionScope, reconciliation::OperationReconciliationScope,
+		AcceptedOperation, OperationAdmissionScope,
+		reconciliation::{
+			ExternalAgentPermission, OperationReconciliationScope, PermissionVerdict,
+		},
 		runner::RunnerTransport,
 	},
 };
 use aidash_domain::{
 	RunControl, RunMetadata,
 	capabilities::operations::reconciliation::Snapshot,
-	external_agent::{ClaudeAuthMode, Delegation, Harness, JOBS_PATH, TOOL},
+	external_agent::{ClaudeAuthMode, Delegation, Harness, JOBS_PATH, TOOL, permission},
 	registry::rules::digest,
 	tenant_secrets::UNAVAILABLE,
 };
@@ -205,6 +208,20 @@ struct Observation {
 	#[serde(default)]
 	artifacts: Vec<TransferFile>,
 	artifacts_error: Option<String>,
+	/// The harness's permission requests still waiting for an answer.
+	#[serde(default)]
+	permissions: Vec<PendingPermission>,
+}
+
+#[derive(Deserialize)]
+struct PendingPermission {
+	id: String,
+	#[serde(default)]
+	kind: Option<String>,
+	#[serde(default)]
+	title: Option<String>,
+	#[serde(default)]
+	locations: Vec<String>,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -404,7 +421,11 @@ pub(crate) async fn reconcile(
 		} else {
 			let health = scope.request("GET", JOBS_PATH, None).await?;
 			if health["protocol"] != "aidash-external-agent-jobs/1" || health["verified"] != true {
-				return Err(Error::External("External Agent runner is not ready".into()));
+				return Err(Error::upstream(
+					crate::upstream::Service::Runner,
+					"check External Agent runner readiness",
+					"External Agent runner is not ready",
+				));
 			}
 			let identity = scope.request("GET", "/v1/health", None).await?;
 			operation.runner_instance = Some(instance(&identity)?.to_owned());
@@ -443,6 +464,11 @@ pub(crate) async fn reconcile(
 			serde_json::from_value(operation.input["materials"].clone())?
 		};
 		let mut body = json!({"operation_id":id,"profile_id":operation.input["profile_id"],"job":operation.input["job"]});
+		if operation.input["job"]["request"]["operation"] == "prompt"
+			&& let Some(wait) = scope.external_agent_permission_wait_seconds()
+		{
+			body["job"]["permission_wait_seconds"] = json!(wait.clamp(1, 3_600));
+		}
 		if api_key_gateway_active(scope, &operation) {
 			match scope.external_agent_claude_gateway(id).await {
 				Ok(Some(gateway)) => {
@@ -491,9 +517,13 @@ pub(crate) async fn reconcile(
 			}
 		}
 		State::Completed => {
-			let reply = observation
-				.reply
-				.ok_or_else(|| Error::External("missing ACP reply".into()))?;
+			let reply = observation.reply.ok_or_else(|| {
+				Error::upstream(
+					crate::upstream::Service::Runner,
+					"read External Agent reply",
+					"missing ACP reply",
+				)
+			})?;
 			let mut result = reply.result(&operation);
 			if !observation.artifacts.is_empty() && !cancelling {
 				match scope
@@ -601,9 +631,64 @@ pub(crate) async fn reconcile(
 		State::Accepted | State::Starting | State::Dispatching | State::Retiring => {
 			operation.state = if cancelling { "cancelling" } else { "running" }.into();
 			operation.result = json!({});
+			if !cancelling && !observation.permissions.is_empty() {
+				answer_permissions(scope, &operation, &path, &observation.permissions).await?;
+			}
 		}
 	}
 	persist(scope, &operation, &before).await
+}
+
+/// Answer each permission request the harness is waiting on, as the person's
+/// Approval Mode and Approval Rules decide it. A request still waiting for the
+/// person is asked again on the next pass; the harness rejects it itself when
+/// it waits too long, when the job stops or when this server is unreachable.
+async fn answer_permissions(
+	scope: &mut dyn OperationReconciliationScope,
+	operation: &Snapshot,
+	path: &str,
+	pending: &[PendingPermission],
+) -> Result<()> {
+	let harness = operation.input["job"]["harness"]
+		.as_str()
+		.unwrap_or("external_agent")
+		.to_owned();
+	for item in pending {
+		let request = ExternalAgentPermission {
+			job: operation.id,
+			request: item.id.clone(),
+			harness: harness.clone(),
+			kind: item.kind.clone(),
+			title: item.title.clone(),
+			locations: item.locations.clone(),
+			action: aidash_domain::external_agent::permission::action_of(item.kind.as_deref()),
+		};
+		let verdict = match scope.external_agent_permission(request).await {
+			Ok(verdict) => verdict,
+			// Authority is gone or the Run ended: nothing is allowed.
+			Err(Error::Forbidden | Error::Conflict(_)) => PermissionVerdict::Reject,
+			Err(error) => return Err(error),
+		};
+		let answer = match verdict {
+			PermissionVerdict::Allow => permission::Answer::AllowOnce,
+			PermissionVerdict::Reject => permission::Answer::RejectOnce,
+			PermissionVerdict::Pending => continue,
+		};
+		match scope
+			.request(
+				"POST",
+				&format!("{path}/permissions/{}", item.id),
+				Some(json!({"answer": answer})),
+			)
+			.await
+		{
+			Ok(_) => {}
+			// Answered or closed meanwhile: the harness already has its answer.
+			Err(Error::Conflict(_)) => {}
+			Err(error) => return Err(error),
+		}
+	}
+	Ok(())
 }
 
 async fn persist(
@@ -624,15 +709,28 @@ fn instance(health: &Value) -> Result<&str> {
 	health["instance"]
 		.as_str()
 		.filter(|value| !value.is_empty())
-		.ok_or_else(|| Error::External("invalid External Agent runner identity".into()))
+		.ok_or_else(|| {
+			Error::upstream(
+				crate::upstream::Service::Runner,
+				"read External Agent runner identity",
+				"invalid External Agent runner identity",
+			)
+		})
 }
 
 fn verify_observation(id: Uuid, value: Value) -> Result<Observation> {
-	let observed: Observation = serde_json::from_value(value)
-		.map_err(|_| Error::External("invalid External Agent runner response".into()))?;
+	let observed: Observation = serde_json::from_value(value).map_err(|_| {
+		Error::upstream(
+			crate::upstream::Service::Runner,
+			"read External Agent runner observation",
+			"invalid External Agent runner response",
+		)
+	})?;
 	if !matches!(observed.state, State::Absent) && observed.operation_id != Some(id) {
-		return Err(Error::External(
-			"External Agent runner operation changed".into(),
+		return Err(Error::upstream(
+			crate::upstream::Service::Runner,
+			"read External Agent runner observation",
+			"External Agent runner operation changed",
 		));
 	}
 	Ok(observed)
@@ -711,8 +809,10 @@ async fn acknowledge(scope: &mut dyn OperationReconciliationScope, job: Uuid) ->
 		.request("POST", &runner_acknowledgement(job), None)
 		.await?;
 	if reply["acknowledged"] != true {
-		return Err(Error::External(
-			"External Agent runner did not acknowledge".into(),
+		return Err(Error::upstream(
+			crate::upstream::Service::Runner,
+			"acknowledge External Agent job",
+			"External Agent runner did not acknowledge",
 		));
 	}
 	Ok(())

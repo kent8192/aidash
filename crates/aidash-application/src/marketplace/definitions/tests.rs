@@ -210,9 +210,9 @@ async fn deployment_definitions_travel_by_name_without_export() {
 async fn publication_checks_export_before_disclosing_dependency_content() {
 	let mut scope = graph();
 	scope.denied = Some("registry.export:tool".into());
-	let root = entry("root", "cluster", json!({"coordinator":r("agent")}));
+	let root = entry("root", "model", json!({}));
 	assert!(matches!(
-		publication_graph(&mut scope, &root, &[], "aidash://local").await,
+		publication_graph(&mut scope, &root, &[r("agent")], "aidash://local").await,
 		Err(Error::Forbidden)
 	));
 	assert_eq!(

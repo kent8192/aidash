@@ -66,7 +66,7 @@ mod controlled_context_composition {
 
 		let endpoint = model_server.url.clone();
 		let (mut policy, token, task) =
-			common::bootstrap_with_context(&f, &app, &endpoint, true).await;
+			common::bootstrap_unassigned(&f, &app, &endpoint, true, false).await;
 		let acme = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 		let mut agent = f.registry.get(&acme, "research", "1.0.0").await.unwrap();
 		agent.version = "1.0.1".into();
@@ -103,7 +103,7 @@ mod controlled_context_composition {
 		assert_eq!(
 			common::post(
 				&app,
-				&f.config.api_token,
+				&common::administrator_token(&f.store.pool).await,
 				"/api/authorization/acme",
 				json!({"expected_revision":1,"bundle":policy})
 			)
@@ -1232,7 +1232,7 @@ async fn tenant_embedding_switch_preserves_search_until_the_replacement_is_ready
 			.unwrap();
 	let (status, updated_policy) = common::post(
 		&app,
-		&f.config.api_token,
+		&common::administrator_token(&f.store.pool).await,
 		"/api/authorization/acme",
 		json!({"expected_revision":revision,"bundle":policy}),
 	)
@@ -1519,7 +1519,7 @@ async fn semantic_access_is_checked_before_search_and_jobs_retain_revocation(
 	policy["policies"].as_array_mut().unwrap().push(json!({"id":"revoke-semantic","effect":"deny","subjects":{"ids":["alice"]},"actions":["semantic.read"],"resources":{"kinds":["semantic"]}}));
 	let (status, response) = common::post(
 		&app,
-		&f.config.api_token,
+		&common::administrator_token(&f.store.pool).await,
 		"/api/authorization/acme",
 		json!({"expected_revision":1,"bundle":policy}),
 	)
@@ -1692,7 +1692,8 @@ async fn semantic_context_is_provenanced_and_revocation_hides_run_journals(
 	let embedding_server = embeddings;
 
 	let endpoint = server.url.clone();
-	let (mut policy, token, task) = common::bootstrap_with_context(&f, &app, &endpoint, true).await;
+	let (mut policy, token, task) =
+		common::bootstrap_unassigned(&f, &app, &endpoint, true, false).await;
 	let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
 	configure(&f, &token, thread, &spec(&embedding_endpoint), 0).await;
 	put(&app, &token, thread, "cars", "A car carries passengers.", 0).await;
@@ -1758,7 +1759,7 @@ async fn semantic_context_is_provenanced_and_revocation_hides_run_journals(
 	assert_eq!(
 		common::post(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":policy})
 		)
@@ -1784,7 +1785,7 @@ async fn semantic_context_is_provenanced_and_revocation_hides_run_journals(
 	assert_eq!(
 		common::post(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"/api/authorization/acme",
 			json!({"expected_revision":2,"bundle":policy})
 		)
@@ -1852,7 +1853,8 @@ async fn linked_sources_and_agent_metadata_filters_respect_original_authority(
 	let app = application_fixture.application.clone();
 	let endpoint = embeddings.url.clone();
 	let server = embeddings;
-	let (mut policy, token, task) = common::bootstrap(&f, &app, &endpoint).await;
+	let (mut policy, token, task) =
+		common::bootstrap_unassigned(&f, &app, &endpoint, false, false).await;
 	let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
 	configure(&f, &token, thread, &spec(&endpoint), 0).await;
 	assert_eq!(
@@ -1984,7 +1986,7 @@ async fn linked_sources_and_agent_metadata_filters_respect_original_authority(
 	assert_eq!(
 		common::post(
 			&app,
-			&f.config.api_token,
+			&common::administrator_token(&f.store.pool).await,
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":policy})
 		)
@@ -2152,7 +2154,7 @@ fn isolated_application(
 	#[with(database.clone())]
 	runtime: common::RuntimeFuture,
 	#[from(common::native_application)]
-	#[with(Default::default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),runtime.clone())]
+	#[with(aidash_server::http::Settings::from_env().unwrap_or_default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),runtime.clone())]
 	application: common::ApplicationFuture,
 ) -> common::ApplicationFuture {
 	let _ = (environment, database, runtime);
@@ -2293,7 +2295,7 @@ async fn deployment_and_other_tenant_authority_never_reaches_semantic_index_or_k
 	let browser = common::BrowserAdministrator::new(&f).await;
 	common::tenant_root(&f, "other").await;
 	assert_eq!(
-		common::post(&app, &f.config.api_token, "/api/authorization/other", json!({"expected_revision":0,"bundle":{"tenant":"other","subjects":{"bob":{"kind":"user"}},"policies":[{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]}})).await.0,
+		common::post(&app, &common::administrator_token(&f.store.pool).await, "/api/authorization/other", json!({"expected_revision":0,"bundle":{"tenant":"other","subjects":{"bob":{"kind":"user"}},"policies":[{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]}})).await.0,
 		200
 	);
 	let bob = common::subject_credential(&f.store, "other", "bob").await;
@@ -2327,8 +2329,14 @@ async fn deployment_and_other_tenant_authority_never_reaches_semantic_index_or_k
 
 	// Act and Assert
 	for (method, path, body) in &routes {
-		let (status, response) =
-			request(&app, &f.config.api_token, method, path, body.clone()).await;
+		let (status, response) = request(
+			&app,
+			&common::administrator_token(&f.store.pool).await,
+			method,
+			path,
+			body.clone(),
+		)
+		.await;
 		assert_eq!(
 			status, 403,
 			"bearer administrator {method} {path}: {response}"

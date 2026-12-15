@@ -269,6 +269,7 @@ impl Cloud {
 			context_window: 32768,
 			compaction_threshold: None,
 			provider_max_output_tokens: 10,
+			max_images_per_request: None,
 			modalities: vec!["text".into(), "image".into()],
 			media_routes: vec![],
 			cost: json!({}),
@@ -286,6 +287,7 @@ impl Cloud {
 			tools: vec![],
 			max_output_tokens: 10,
 			response_format: None,
+			media_anchors: Default::default(),
 			content_parts: vec![],
 			cache_scope: None,
 			cache_breakpoints: false,
@@ -378,7 +380,7 @@ async fn transient_signing_failure_is_external_and_recovers_before_any_broker_ca
 		.infer(Cloud::request(), &NoProgress)
 		.await
 		.unwrap_err();
-	assert!(matches!(error, aidash_application::Error::External(_)));
+	assert!(matches!(error, aidash_application::Error::Upstream(_)));
 	assert_eq!(error.to_string(), "Capability Token signing unavailable");
 	assert_eq!(c.signer.claims.lock().unwrap().len(), 1);
 	assert_eq!(c.broker_calls.load(Ordering::SeqCst), 0);

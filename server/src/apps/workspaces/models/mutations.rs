@@ -20,14 +20,18 @@ impl Thread {
 	/// foreign key's `KEY SHARE`, so events and messages written in the
 	/// Thread meanwhile do not wait for an admission (#1008).
 	pub async fn lock_existing(tx: &mut dyn TransactionExecutor, id: Uuid) -> Result<()> {
-		Self::lock_live_as(tx, id, LockType::NoKeyUpdate).await
+		Self::lock_live_as(tx, id, LockType::NoKeyUpdate, true)
+			.await
+			.map(|_| ())
 	}
 
 	/// Deletion's lock. `FOR UPDATE` also waits for every writer holding
 	/// [`Self::lock_live`], and makes every later one wait for the deletion
 	/// to commit and then find the Thread deleted (#1008).
 	pub async fn lock_for_deletion(tx: &mut dyn TransactionExecutor, id: Uuid) -> Result<()> {
-		Self::lock_live_as(tx, id, LockType::Update).await
+		Self::lock_live_as(tx, id, LockType::Update, false)
+			.await
+			.map(|_| ())
 	}
 
 	/// A writer's check that the Thread is live, before a Task, a message or a
@@ -36,30 +40,35 @@ impl Thread {
 	/// instead of committing into the deleted Thread (#1008). `KEY SHARE`
 	/// leaves concurrent writers and admissions alone.
 	pub async fn lock_live(tx: &mut dyn TransactionExecutor, id: Uuid) -> Result<()> {
-		Self::lock_live_as(tx, id, LockType::KeyShare).await
+		Self::lock_for_task(tx, id).await.map(|_| ())
+	}
+
+	pub(crate) async fn lock_for_task(tx: &mut dyn TransactionExecutor, id: Uuid) -> Result<bool> {
+		Self::lock_live_as(tx, id, LockType::KeyShare, true).await
 	}
 
 	async fn lock_live_as(
 		tx: &mut dyn TransactionExecutor,
 		id: Uuid,
 		lock: LockType,
-	) -> Result<()> {
-		let (sql, values) = Query::select()
-			.column(Alias::new("id"))
+		writable: bool,
+	) -> Result<bool> {
+		let mut query = Query::select();
+		query
+			.column(Alias::new("conducted"))
 			.from(Alias::new(Self::table_name()))
 			.and_where(Expr::col("id").eq(Expr::value(id)))
-			// A deleted Thread takes no new work (#1008).
 			.and_where(Expr::col("deleted_at").is_null())
-			.lock(lock)
-			.build(PostgresQueryBuilder);
-		if tx
+			.lock(lock);
+		if writable {
+			query.and_where(Expr::col("closed_at").is_null());
+		}
+		let (sql, values) = query.build(PostgresQueryBuilder);
+		let row = tx
 			.fetch_optional(&sql, convert_values(values))
 			.await?
-			.is_none()
-		{
-			return Err(Error::NotFound("thread".into()));
-		}
-		Ok(())
+			.ok_or_else(|| Error::NotFound("thread".into()))?;
+		Ok(row.get("conducted").map_err(FrameworkError::from)?)
 	}
 
 	/// The use case validates the title before attempting this CAS.
@@ -78,6 +87,7 @@ impl Thread {
 			)
 			.and_where(Expr::col("id").eq(Expr::value(id)))
 			.and_where(Expr::col("revision").eq(Expr::value(revision)))
+			.and_where(Expr::col("closed_at").is_null())
 			// Rechecked on the row a concurrent deletion wrote (#1008).
 			.and_where(Expr::col("deleted_at").is_null())
 			.returning_all()

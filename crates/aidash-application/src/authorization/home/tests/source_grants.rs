@@ -124,7 +124,11 @@ impl GrantRepository for SourceRepository {
 		_: &ExecutionPrincipal,
 	) -> Result<T> {
 		self.repository.call("source_rpc");
-		Err(Error::External("receiver unavailable".into()))
+		Err(Error::upstream(
+			crate::upstream::Service::Federation,
+			"call receiver",
+			"receiver unavailable",
+		))
 	}
 }
 #[async_trait]

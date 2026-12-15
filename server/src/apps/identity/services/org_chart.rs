@@ -324,6 +324,7 @@ impl TenantAdministrations {
 							title: duty.definition.title.clone(),
 							requester: duty.requester.clone(),
 							agent: duty.definition.agent.clone(),
+							playbook: duty.definition.playbook.clone(),
 							created_by_task: creating.get(&duty.id).copied(),
 						})
 					})

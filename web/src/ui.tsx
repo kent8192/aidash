@@ -125,6 +125,7 @@ const statusTones: Record<string, StatusTone> = {
   EXTERNAL_AGENT_SIGN_IN: "warning",
   UNCERTAIN: "warning",
   REFUSED: "warning",
+  UNRECORDED: "neutral",
   PENDING_APPROVAL: "warning",
   PENDING: "warning",
   RELEASING: "warning",

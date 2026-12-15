@@ -226,3 +226,16 @@ fn worst_case_result_encoding_must_fit_beside_later_call_reserves() {
 	assert_eq!(planned(0, three + reserve), 3);
 	assert_eq!(planned(one, one + two + 2 * reserve), 2);
 }
+
+#[rstest]
+#[case::first_call_broken(0, 0)]
+#[case::middle_call_broken(1, 0)]
+#[case::last_call_broken(2, 2)]
+fn calls_whose_arguments_did_not_parse_end_the_batch(#[case] broken: usize, #[case] end: usize) {
+	let mut calls = calls(&["read", "read", "read"]);
+	calls[broken] =
+		ToolCall::from_provider_text(calls[broken].id.clone(), "read".into(), "{\"path\": ");
+	assert!(calls[broken].unparsed_arguments().is_some());
+	let planned = plan_tool_batch(&Context::default(), &calls, 0, &tools(), None, 8, ROOMY);
+	assert_eq!(planned, end);
+}

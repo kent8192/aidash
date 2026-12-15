@@ -27,8 +27,10 @@ pub fn validate_inspection(
 		|| inspection.agent.kind != "agent"
 		|| !requirements.matches(&inspection.agent)
 	{
-		return Err(Error::External(
-			"invalid receiver execution inspection".into(),
+		return Err(Error::upstream(
+			crate::upstream::Service::Federation,
+			"validate receiver inspection",
+			"invalid receiver execution inspection",
 		));
 	}
 	let snapshot = &inspection.binding_snapshot;
@@ -37,8 +39,10 @@ pub fn validate_inspection(
 		|| snapshot.agent.registry_deployment != deployment
 		|| snapshot.agent.local() != *agent
 	{
-		return Err(Error::External(
-			"receiver Binding placement mismatch".into(),
+		return Err(Error::upstream(
+			crate::upstream::Service::Federation,
+			"validate receiver inspection",
+			"receiver Binding placement mismatch",
 		));
 	}
 	let pinned = AgentConfig::from_snapshot(snapshot)?;
@@ -48,8 +52,10 @@ pub fn validate_inspection(
 	let mut expected = BTreeMap::new();
 	for pinned in &snapshot.definitions {
 		if pinned.identity.registry_deployment != deployment {
-			return Err(Error::External(
-				"unsupported foreign receiver dependency".into(),
+			return Err(Error::upstream(
+				crate::upstream::Service::Federation,
+				"validate receiver inspection",
+				"unsupported foreign receiver dependency",
 			));
 		}
 		expected.insert(
@@ -58,7 +64,11 @@ pub fn validate_inspection(
 		);
 	}
 	if inspection.definitions.len() != expected.len() {
-		return Err(Error::External("incomplete receiver definitions".into()));
+		return Err(Error::upstream(
+			crate::upstream::Service::Federation,
+			"validate receiver inspection",
+			"incomplete receiver definitions",
+		));
 	}
 	for definition in &inspection.definitions {
 		if definition.metadata.id != definition.entry.id
@@ -66,8 +76,10 @@ pub fn validate_inspection(
 			|| definition.metadata.kind != definition.kind
 			|| definition.digest != digest(&serde_json::to_value(&definition.metadata)?)
 		{
-			return Err(Error::External(
-				"receiver definition metadata mismatch".into(),
+			return Err(Error::upstream(
+				crate::upstream::Service::Federation,
+				"validate receiver inspection",
+				"receiver definition metadata mismatch",
 			));
 		}
 		if let Some(pinned) = snapshot
@@ -78,16 +90,23 @@ pub fn validate_inspection(
 				|| serde_json::to_value(&pinned.definition)?
 					!= serde_json::to_value(&definition.metadata)?)
 		{
-			return Err(Error::External(
-				"receiver snapshot definition mismatch".into(),
+			return Err(Error::upstream(
+				crate::upstream::Service::Federation,
+				"validate receiver inspection",
+				"receiver snapshot definition mismatch",
 			));
 		}
 
 		// Dependencies execute on the receiver. Do not resolve that node's
 		// credential environment or executable paths on this source node.
 		aidash_domain::policy::identifier(&definition.entry.id)?;
-		semver::Version::parse(&definition.entry.version)
-			.map_err(|_| Error::External("invalid receiver version".into()))?;
+		semver::Version::parse(&definition.entry.version).map_err(|_| {
+			Error::upstream(
+				crate::upstream::Service::Federation,
+				"validate receiver inspection",
+				"invalid receiver version",
+			)
+		})?;
 		if expected.remove(&(&definition.entry.id, &definition.entry.version))
 			!= Some(definition.kind.as_str())
 			|| definition.digest.len() != 71
@@ -96,12 +115,20 @@ pub fn validate_inspection(
 				.bytes()
 				.all(|b| b.is_ascii_hexdigit())
 		{
-			return Err(Error::External("invalid receiver definition".into()));
+			return Err(Error::upstream(
+				crate::upstream::Service::Federation,
+				"validate receiver inspection",
+				"invalid receiver definition",
+			));
 		}
 		if definition.kind == "agent"
 			&& definition.digest != digest(&serde_json::to_value(&inspection.agent)?)
 		{
-			return Err(Error::External("receiver agent digest mismatch".into()));
+			return Err(Error::upstream(
+				crate::upstream::Service::Federation,
+				"validate receiver inspection",
+				"receiver agent digest mismatch",
+			));
 		}
 	}
 	Ok(())
