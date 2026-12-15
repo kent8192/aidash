@@ -3609,10 +3609,10 @@ async fn participant_request_wakes_conductor_but_busy_member_and_undeclared_pair
 	let refused = |request: &Value| {
 		request["messages"].as_array().is_some_and(|messages| {
 			messages.iter().any(|message| {
+				let content = message_text_content(&message["content"]);
 				message["role"] == "tool"
-					&& message["content"]
-						.to_string()
-						.contains("The new Topology leaves unfinished work without an Exit Point.")
+					&& content.contains("The new Topology omits holder")
+					&& content.contains("of unfinished work.")
 			})
 		})
 	};
