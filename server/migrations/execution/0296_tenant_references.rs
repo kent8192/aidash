@@ -36,16 +36,4 @@ pub(super) fn migration() -> Migration {
 				deferrable: None,
 			},
 		})
-		.add_operation(Operation::AddConstraintDefinition {
-			table: "external_agent_exchanges".into(),
-			constraint: Constraint::ForeignKey {
-				name: "external_agent_exchanges_tenant_fkey".into(),
-				columns: vec!["tenant".into()],
-				referenced_table: "tenants".into(),
-				referenced_columns: vec!["name".into()],
-				on_delete: ForeignKeyAction::NoAction,
-				on_update: ForeignKeyAction::NoAction,
-				deferrable: None,
-			},
-		})
 }
