@@ -682,8 +682,15 @@ mod tests {
 	#[case("messages", "system")]
 	#[case("input", "developer")]
 	fn adapter_changes_are_measured_after_serialization(#[case] array: &str, #[case] role: &str) {
-		let mut request = ModelRequest::default();
-		request.context = ModelContext::native_data(&json!({}));
+		let request = ModelRequest {
+			input_format: if array == "input" {
+				InputFormat::Responses
+			} else {
+				InputFormat::Chat
+			},
+			context: ModelContext::native_data(&json!({})),
+			..Default::default()
+		};
 		let mut body = json!({
 			"model":"fixture", "tools":[{"name":"read"}],
 			array: [{"role": role, "content":"secret-instructions"},{"role":"user","content":"private-history"}]
@@ -737,6 +744,85 @@ mod tests {
 		let changed = observe(&compacted, &request, &body);
 		assert_eq!(changed.evidence.divergence, Some(Section::Tools));
 		assert!(changed.evidence.violation);
+	}
+
+	#[rstest]
+	#[case("messages", "system", InputFormat::Chat)]
+	#[case("input", "developer", InputFormat::Responses)]
+	fn third_request_distinguishes_a_load_from_a_changed_head(
+		#[case] array: &str,
+		#[case] role: &str,
+		#[case] input_format: InputFormat,
+	) {
+		let request = ModelRequest {
+			input_format,
+			instructions: "contract\nindex A\nskill A".into(),
+			context: ModelContext::native_data(&json!({})),
+			..Default::default()
+		};
+		let mut body = json!({
+			"model":"fixture", "tools":[{"name":"load"}],
+			array:[{"role":role,"content":request.instructions},{"role":"user","content":"task"}]
+		});
+		let configured = |snapshot| {
+			let mut probe = probe("tenant-a", 1, snapshot);
+			probe.fixed_instruction_bytes = "contract".len();
+			probe.index = "index A".into();
+			probe.skills = vec!["skill A".into()];
+			probe
+		};
+		let first = observe(&configured(None), &request, &body);
+		body[array]
+			.as_array_mut()
+			.unwrap()
+			.push(json!({"role":"assistant","content":"load A"}));
+		let second = observe(&configured(Some(first.snapshot)), &request, &body);
+		let previous = &second.snapshot;
+		let third = || configured(Some(previous.clone()));
+		body[array]
+			.as_array_mut()
+			.unwrap()
+			.push(json!({"role":"user","content":"exposure A"}));
+		let appended = observe(&third(), &request, &body);
+		let now = &appended.snapshot;
+		assert_eq!(now.instructions, previous.instructions);
+		assert_eq!(now.tools, previous.tools);
+		assert_eq!(now.capability_index, previous.capability_index);
+		assert_eq!(now.skills, previous.skills);
+		assert!(now.history.bytes > previous.history.bytes);
+		assert_eq!(appended.evidence.divergence, None);
+		assert_eq!(
+			appended.evidence.required_bytes,
+			appended.evidence.preserved_bytes
+		);
+		// Change exactly one input at a time. A reported cache miss by
+		// itself cannot tell which of these transformations occurred.
+		for section in [
+			Section::CapabilityIndex,
+			Section::Skills,
+			Section::Tools,
+			Section::History,
+		] {
+			let mut probe = third();
+			let mut changed = body.clone();
+			match section {
+				Section::CapabilityIndex => {
+					probe.index = "index B".into();
+					changed[array][0]["content"] = json!("contract\nindex B\nskill A");
+				}
+				Section::Skills => {
+					probe.skills = vec!["skill B".into()];
+					changed[array][0]["content"] = json!("contract\nindex A\nskill B");
+				}
+				Section::Tools => changed["tools"][0]["name"] = json!("browse"),
+				Section::History => changed[array][2]["content"] = json!("load B"),
+				_ => unreachable!(),
+			}
+			let evidence = observe(&probe, &request, &changed).evidence;
+			assert!(evidence.violation);
+			assert_eq!(evidence.divergence, Some(section));
+			assert_eq!(evidence.required_bytes, appended.evidence.required_bytes);
+		}
 	}
 
 	#[rstest]
