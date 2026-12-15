@@ -357,6 +357,9 @@ impl CreateScope for Creation<'_> {
 		let fingerprint = crate::registry::digest(&serde_json::to_value(input)?);
 		SubnodeRecord::insert_active(self.access.tx.native_mut(), &value, key, &fingerprint)
 			.await?;
+		// A Playbook can create several Subnodes in one transaction. The
+		// next handoff must recheck the creator's reads against all of them.
+		self.access.subnode_threads.remove(&run.id);
 		self.federation
 			.store
 			.event(
