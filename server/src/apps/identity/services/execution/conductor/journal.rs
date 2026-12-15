@@ -431,12 +431,23 @@ pub(crate) async fn record_spend(
 			// on the Thread if the original Conductor Run has already ended.
 			let source =
 				work_queues::notice_thread(tx, store.deployment.as_str(), &conductor).await?;
-			crate::apps::workspaces::models::Message::append_caused(
-				&mut *tx, source, "system", &content, &key, None, cause,
+			crate::apps::workspaces::models::Message::publish_message(
+				&mut *tx,
+				crate::apps::workspaces::models::NewMessage {
+					thread: source,
+					sender: "system",
+					content: &content,
+					key: &key,
+					run: None,
+					cause,
+				},
+				None,
+				aidash_domain::provenance::Audience::Thread(source),
+				false,
 			)
 			.await?;
 		} else {
-			work_queues::deliver_notice_in(store, tx, id, &content, key, cause).await?;
+			work_queues::deliver_notice_in(store, tx, id, &content, key, None, cause).await?;
 		}
 	}
 	Ok(())

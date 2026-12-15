@@ -647,7 +647,13 @@ impl aidash_application::ports::subnodes::ManageScope for Management<'_> {
 		if let Some((thread, message)) = written {
 			self.federation
 				.store
-				.record_member_message_in(&mut self.access.tx, run.id, thread, message)
+				.record_member_message_in_to(
+					&mut self.access.tx,
+					run.id,
+					thread,
+					message,
+					aidash_domain::provenance::Audience::Run(subnode.creator_run_id),
+				)
 				.await?;
 			crate::apps::identity::models::AuthorizationRunRead::record_sources(
 				self.access.tx.native_mut(),
@@ -963,14 +969,32 @@ impl Management<'_> {
 			)
 			.await?;
 		}
+		let audience = aidash_domain::provenance::Audience::Subnode(subnode.id.0);
+		if run.id == subnode.creator_run_id {
+			crate::apps::identity::services::run_inputs::publish(
+				&mut **self.access.tx,
+				subnode.thread_id,
+				&aidash_domain::provenance::Publication {
+					content: aidash_domain::provenance::Content::new(
+						aidash_domain::provenance::ContentKind::Task,
+						task.id,
+					),
+					producer: Some(run.id),
+					audience,
+					subnode_handoff: true,
+				},
+			)
+			.await?;
+		}
 		self.federation
 			.store
-			.record_output_in(
+			.record_output_in_to(
 				&mut self.access.tx,
 				Some(run.id),
 				subnode.thread_id,
 				"task",
 				task.id,
+				audience,
 			)
 			.await?;
 		Ok(task.id)
@@ -1210,14 +1234,32 @@ impl Management<'_> {
 		} else {
 			scope.delegate(task.id, agent).await?;
 		}
+		let audience = aidash_domain::provenance::Audience::Subnode(subnode.id.0);
+		if run.id == subnode.creator_run_id {
+			crate::apps::identity::services::run_inputs::publish(
+				&mut **self.access.tx,
+				subnode.thread_id,
+				&aidash_domain::provenance::Publication {
+					content: aidash_domain::provenance::Content::new(
+						aidash_domain::provenance::ContentKind::Task,
+						task.id,
+					),
+					producer: Some(run.id),
+					audience,
+					subnode_handoff: true,
+				},
+			)
+			.await?;
+		}
 		self.federation
 			.store
-			.record_output_in(
+			.record_output_in_to(
 				&mut self.access.tx,
 				Some(run.id),
 				subnode.thread_id,
 				"task",
 				task.id,
+				audience,
 			)
 			.await?;
 		Ok((task.id, assigned_agent))

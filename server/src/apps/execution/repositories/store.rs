@@ -5,7 +5,6 @@ use crate::apps::execution::models::{
 };
 use crate::apps::execution::services::human_interaction;
 use crate::apps::federation::remote::models::RemoteRunMessageFence;
-use crate::apps::identity::models::AuthorizationRunOutput;
 use crate::apps::workspaces::models::{
 	Message as MessageRecord, Task as TaskRecord, Thread as ThreadRecord,
 };
@@ -305,25 +304,22 @@ impl Store {
 		RunRecord::ensure_response_current(tx.as_mut(), run.id, worker, included_input_seq).await?;
 		RunRecord::worker_context(tx.as_mut()).await?;
 		nonempty(content, "message")?;
-		let message = MessageRecord::append_in(
+		let audience = Self::resolve_run_audience(tx.as_mut(), Some(run.id), run.thread_id).await?;
+		let _message = crate::apps::workspaces::models::Message::publish_message(
 			tx.as_mut(),
-			run.thread_id,
-			sender,
-			content,
-			key,
-			Some(run.id),
+			crate::apps::workspaces::models::NewMessage {
+				thread: run.thread_id,
+				sender,
+				content,
+				key,
+				run: Some(run.id),
+				cause: None,
+			},
+			track_output.then_some(run.id),
+			audience,
+			false,
 		)
 		.await?;
-		if track_output {
-			AuthorizationRunOutput::record(
-				tx.as_mut(),
-				run.id,
-				run.thread_id,
-				"message",
-				message.id,
-			)
-			.await?;
-		}
 		tx.commit().await?;
 		Ok(())
 	}
@@ -2723,7 +2719,8 @@ impl Store {
 		} else if impossible {
 			super::task_pods::stint::park_pending(tx, &t).await?;
 		}
-		crate::apps::workspaces::models::Message::append_completion(
+		let audience = Self::resolve_task_audience(&mut **tx, t.id, t.thread_id).await?;
+		crate::apps::workspaces::models::Message::publish_completion(
 			&mut **tx,
 			&t,
 			owner,
@@ -2731,14 +2728,16 @@ impl Store {
 			publication.run,
 			&completion,
 			&self.capacity,
+			audience,
 		)
 		.await?;
-		self.record_output_in(
+		self.record_output_in_to(
 			tx,
 			publication.tracked_run(),
 			t.thread_id,
 			"message",
 			completion.message_id,
+			audience,
 		)
 		.await?;
 		let t: Task = {
@@ -3446,21 +3445,108 @@ impl Store {
 		nonempty(content, "message")?;
 		let mut tx = self.pool.begin(scope).await?;
 		super::subnodes::require_writable(tx.as_mut(), run.thread_id).await?;
-		let message = MessageRecord::append_in(
+		let audience = Self::resolve_run_audience(tx.as_mut(), Some(run.id), run.thread_id).await?;
+		let message = crate::apps::workspaces::models::Message::publish_message(
 			tx.as_mut(),
-			run.thread_id,
-			sender,
-			content,
-			key,
-			Some(run.id),
+			crate::apps::workspaces::models::NewMessage {
+				thread: run.thread_id,
+				sender,
+				content,
+				key,
+				run: Some(run.id),
+				cause: None,
+			},
+			track_output.then_some(run.id),
+			audience,
+			false,
 		)
 		.await?;
 		if track_output {
-			self.record_output_in(&mut tx, Some(run.id), run.thread_id, "message", message.id)
-				.await?;
+			self.record_output_in_to(
+				&mut tx,
+				Some(run.id),
+				run.thread_id,
+				"message",
+				message.id,
+				audience,
+			)
+			.await?;
 		}
 		tx.commit().await?;
 		Ok(())
+	}
+
+	pub(crate) async fn resolve_thread_audience(
+		tx: &mut dyn TransactionExecutor,
+		thread: Uuid,
+	) -> Result<aidash_domain::provenance::Audience> {
+		let subnode: Option<Uuid> = crate::database::native::query_scalar(
+			&Query::select()
+				.column(Alias::new("id"))
+				.from(Alias::new("subnodes"))
+				.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+				.limit(1)
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(tx)
+		.await?;
+		Ok(match subnode {
+			Some(id) => aidash_domain::provenance::Audience::Subnode(id),
+			None => aidash_domain::provenance::Audience::Thread(thread),
+		})
+	}
+
+	pub(crate) async fn resolve_task_audience(
+		tx: &mut dyn TransactionExecutor,
+		task: Uuid,
+		thread: Uuid,
+	) -> Result<aidash_domain::provenance::Audience> {
+		let item: Option<Uuid> = crate::database::native::query_scalar(
+			&Query::select()
+				.column(Alias::new("work_queue_item_task_id"))
+				.from(Alias::new("tasks"))
+				.and_where(Expr::col("id").eq(Expr::value(task)))
+				.and_where(Expr::col("work_queue_item_task_id").is_not_null())
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut *tx)
+		.await?;
+		if let Some(item) = item {
+			return Ok(aidash_domain::provenance::Audience::Item(item));
+		}
+		Self::resolve_thread_audience(tx, thread).await
+	}
+
+	pub(crate) async fn resolve_run_audience(
+		tx: &mut dyn TransactionExecutor,
+		run: Option<Uuid>,
+		thread: Uuid,
+	) -> Result<aidash_domain::provenance::Audience> {
+		if let Some(run) = run {
+			let item: Option<Uuid> = crate::database::native::query_scalar(
+				&Query::select()
+					.column((Alias::new("t"), Alias::new("work_queue_item_task_id")))
+					.from_as(Alias::new("task_executions"), Alias::new("r"))
+					.inner_join(
+						reinhardt::query::TableRef::table_alias(
+							Alias::new("tasks"),
+							Alias::new("t"),
+						),
+						reinhardt::query::Condition::all()
+							.add(Expr::col(("t", "id")).equals(("r", "task_id")))
+							.add(Expr::col(("t", "tenant")).equals(("r", "tenant"))),
+					)
+					.and_where(Expr::col(("r", "id")).eq(Expr::value(run)))
+					.and_where(Expr::col(("t", "work_queue_item_task_id")).is_not_null())
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut *tx)
+			.await?;
+			if let Some(item) = item {
+				return Ok(aidash_domain::provenance::Audience::Item(item));
+			}
+		}
+		Self::resolve_thread_audience(tx, thread).await
 	}
 	pub(crate) async fn record_output_in(
 		&self,
@@ -3739,6 +3825,21 @@ impl Store {
 			.await?
 		};
 		if let Some(message) = inserted {
+			let audience = Self::resolve_thread_audience(&mut **tx, thread).await?;
+			crate::apps::identity::services::run_inputs::publish(
+				&mut **tx,
+				thread,
+				&aidash_domain::provenance::Publication {
+					content: aidash_domain::provenance::Content::new(
+						aidash_domain::provenance::ContentKind::Message,
+						message.id,
+					),
+					producer: None,
+					audience,
+					subnode_handoff: false,
+				},
+			)
+			.await?;
 			self.event(tx, Some(thread), "message.created", json!(message))
 				.await?;
 			Ok((message, true))

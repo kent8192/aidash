@@ -407,13 +407,19 @@ async fn settle(
 			.scalar_one(&mut **access.tx)
 			.await?
 		);
-		crate::apps::workspaces::models::Message::append_keyed(
+		crate::apps::workspaces::models::Message::publish_message(
 			&mut **access.tx,
-			task.thread_id,
-			&run.metadata().executor_subject(f.store.deployment.as_str()),
-			&text,
-			&format!("reopen-declined:{}", message.id),
+			crate::apps::workspaces::models::NewMessage {
+				thread: task.thread_id,
+				sender: &run.metadata().executor_subject(f.store.deployment.as_str()),
+				content: &text,
+				key: &format!("reopen-declined:{}", message.id),
+				run: None,
+				cause: None,
+			},
 			None,
+			aidash_domain::provenance::Audience::Thread(task.thread_id),
+			false,
 		)
 		.await?;
 		return Ok(());

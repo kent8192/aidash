@@ -1261,13 +1261,20 @@ async fn stop_task(
 	let sender = source.executor_subject(f.config.deployment.as_str());
 	release_setup_wait(access, subnode).await?;
 	let key = format!("task-stop:{}:{id}", source.id);
-	crate::apps::workspaces::models::Message::append_in(
+	let audience = crate::store::Store::resolve_thread_audience(&mut **access.tx, subnode).await?;
+	crate::apps::workspaces::models::Message::publish_message(
 		&mut **access.tx,
-		subnode,
-		&sender,
-		&format!("Stop requested for {id}\n\n{reason}"),
-		&key,
+		crate::apps::workspaces::models::NewMessage {
+			thread: subnode,
+			sender: &sender,
+			content: &format!("Stop requested for {id}\n\n{reason}"),
+			key: &key,
+			run: Some(source.id),
+			cause: None,
+		},
 		Some(source.id),
+		audience,
+		false,
 	)
 	.await?;
 	Box::pin(stops::stop_team(access, f, source, subnode, reason)).await?;

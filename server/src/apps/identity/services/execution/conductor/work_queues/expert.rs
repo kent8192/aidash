@@ -1339,6 +1339,20 @@ async fn recheck_inner(
 					limit,
 				)
 				.await?;
+				crate::apps::identity::services::run_inputs::publish(
+					&mut **access.tx,
+					ask_msg.thread_id,
+					&aidash_domain::provenance::Publication {
+						content: aidash_domain::provenance::Content::new(
+							aidash_domain::provenance::ContentKind::Message,
+							ask_msg.id,
+						),
+						producer: ask_msg.run_id,
+						audience: aidash_domain::provenance::Audience::Run(new_run_id),
+						subnode_handoff: false,
+					},
+				)
+				.await?;
 				AuthorizationRunRead::record_sources(
 					&mut **access.tx,
 					new_run_id,
