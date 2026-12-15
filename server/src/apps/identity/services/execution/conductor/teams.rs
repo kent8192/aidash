@@ -4673,3 +4673,11 @@ mod tests {
 		);
 	}
 }
+
+/// The Audience of a write onto a Card link Thread, outside every Work Queue item. The link's
+/// Participants are the queue's declared downstream recipients (ADR 0212), so a Work Queue
+/// Delivery or a wave notice posted there reaches exactly them (ADR 0218). Item paths never use
+/// this: what is written inside an item is `Audience::Item`.
+pub(crate) fn card_link_audience(thread: Uuid) -> aidash_domain::provenance::Audience {
+	aidash_domain::provenance::Audience::Thread(thread)
+}

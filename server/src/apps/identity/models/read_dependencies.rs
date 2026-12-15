@@ -228,6 +228,8 @@ impl AuthorizationRunRead {
 }
 
 impl AuthorizationRunOutput {
+	/// Test fixture only: production outputs are written by `run_inputs::publish` (ADR 0218).
+	#[cfg(test)]
 	pub(crate) async fn record(
 		tx: &mut dyn TransactionExecutor,
 		run: Uuid,

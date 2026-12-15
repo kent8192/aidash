@@ -3596,7 +3596,9 @@ async fn participate_in_item_inner(
 					.and_then(|q| q.state.items.get(&item_id))
 					.and_then(|rec| rec.child_task_id)
 					.map(Audience::Item)
-					.unwrap_or(Audience::Thread(link_thread));
+					.ok_or_else(|| {
+						Error::Conflict("a started Work Queue item has no child Task".into())
+					})?;
 				teams::post_to_thread(
 					access,
 					run,
@@ -4047,19 +4049,20 @@ async fn participate_in_item_inner(
 			for (index, stop) in pass_res.ceilings_reached.iter().enumerate() {
 				// Publish only the route and limit on the Card link. The held
 				// output stays private until the Goal and Fold settle.
-				let (thread, audience) =
-					if let Some(&card_thread) = state.runtime.links.get(&stop.thread) {
-						(card_thread, Audience::Thread(card_thread))
-					} else if let Some(&item_thread) = item_links.get(&stop.thread) {
-						(
-							item_thread,
-							item_task_id
-								.map(Audience::Item)
-								.unwrap_or(Audience::Thread(item_thread)),
-						)
-					} else {
-						return Err(Error::Forbidden);
-					};
+				let (thread, audience) = if let Some(&card_thread) =
+					state.runtime.links.get(&stop.thread)
+				{
+					(card_thread, teams::card_link_audience(card_thread))
+				} else if let Some(&item_thread) = item_links.get(&stop.thread) {
+					(
+						item_thread,
+						item_task_id.map(Audience::Item).ok_or_else(|| {
+							Error::Conflict("a started Work Queue item has no child Task".into())
+						})?,
+					)
+				} else {
+					return Err(Error::Forbidden);
+				};
 				let notice = stop.message();
 				let key = format!("queue-ceiling:{root}:{queue_name}:{item_id}:{index}");
 				Message::publish_message(
@@ -4094,9 +4097,9 @@ async fn participate_in_item_inner(
 					continue;
 				}
 				if let Some(&link_thread) = item_links.get(thread_name) {
-					let audience = item_task_id
-						.map(Audience::Item)
-						.unwrap_or(Audience::Thread(link_thread));
+					let audience = item_task_id.map(Audience::Item).ok_or_else(|| {
+						Error::Conflict("a started Work Queue item has no child Task".into())
+					})?;
 					teams::post_to_thread(
 						access,
 						run,
@@ -4176,7 +4179,9 @@ async fn participate_in_item_inner(
 					.and_then(|q| q.state.items.get(&item_id))
 					.and_then(|rec| rec.child_task_id)
 					.map(Audience::Item)
-					.unwrap_or(Audience::Thread(link_thread));
+					.ok_or_else(|| {
+						Error::Conflict("a started Work Queue item has no child Task".into())
+					})?;
 				teams::post_to_thread(
 					access,
 					run,
@@ -5668,7 +5673,7 @@ async fn settle_in_tx_inner(
 							cause: state.cause(),
 						},
 						pass_producer,
-						Audience::Thread(thread),
+						teams::card_link_audience(thread),
 						false,
 					)
 					.await?;
@@ -5693,7 +5698,7 @@ async fn settle_in_tx_inner(
 							cause: state.cause(),
 						},
 						None,
-						Audience::Thread(thread),
+						teams::card_link_audience(thread),
 						false,
 					)
 					.await?;
@@ -6110,7 +6115,7 @@ async fn settle_in_tx_inner(
 						cause: state.cause(),
 					},
 					pass_producer,
-					Audience::Thread(thread),
+					teams::card_link_audience(thread),
 					false,
 				)
 				.await?;
@@ -6134,7 +6139,7 @@ async fn settle_in_tx_inner(
 						cause: state.cause(),
 					},
 					None,
-					Audience::Thread(thread),
+					teams::card_link_audience(thread),
 					false,
 				)
 				.await?;
