@@ -33,7 +33,7 @@ BEGIN
            string_agg(a.privilege_type, ', ' ORDER BY a.privilege_type) AS privileges
     FROM pg_class c CROSS JOIN LATERAL aclexplode(c.relacl) a
     WHERE c.relnamespace = 'public'::regnamespace AND c.relowner = 'aidash_owner'::regrole
-      AND c.relkind IN ('r','p','S') AND a.grantee = 'aidash_server'::regrole
+      AND c.relkind IN ('r','p','v','S') AND a.grantee = 'aidash_server'::regrole
       AND c.relname NOT IN ('tenants', 'node_names', 'cell_directory_cells', 'cell_node_copies', 'cell_home_revisions', 'deployment_administrator_tokens')
       AND a.privilege_type IN ('SELECT', 'INSERT', 'UPDATE', 'DELETE', 'USAGE')
       AND (c.relname <> 'reinhardt_migrations' OR a.privilege_type = 'SELECT')

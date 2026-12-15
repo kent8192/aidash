@@ -279,6 +279,10 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 				.await
 				.unwrap();
 			tx.execute(allowed.as_str()).await.unwrap();
+			// The worker resolves a Run's scope through this view (#1777).
+			tx.execute("SELECT run_id, area_id FROM core_run_scopes WHERE false")
+				.await
+				.unwrap();
 			tx.rollback().await.unwrap();
 			for denied in [
 				read_column("tenants", "home_cell"),
