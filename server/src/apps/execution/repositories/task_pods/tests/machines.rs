@@ -12,19 +12,19 @@ use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-struct Rig {
-	store: Store,
-	scope: TenancyScope,
-	thread: Uuid,
-	space: Uuid,
-	settings: ExecutionPodSettings,
+pub(super) struct Rig {
+	pub(super) store: Store,
+	pub(super) scope: TenancyScope,
+	pub(super) thread: Uuid,
+	pub(super) space: Uuid,
+	pub(super) settings: ExecutionPodSettings,
 	_blobs: tempfile::TempDir,
 	_transport: Option<aidash_integrations::runner::fixture::Fixture>,
 }
 
 impl Rig {
 	/// A Store over `db`; with `runner`, its Runner answers at that endpoint.
-	async fn new(db: &DatabaseFixture, runner: Option<&str>) -> Self {
+	pub(super) async fn new(db: &DatabaseFixture, runner: Option<&str>) -> Self {
 		db.tenant("acme").await;
 		let mut store = Store::from_pool(
 			db.connection.clone().into_postgres().unwrap(),
@@ -90,7 +90,7 @@ impl Rig {
 		}
 	}
 
-	async fn task(&self) -> Uuid {
+	pub(super) async fn task(&self) -> Uuid {
 		running(&self.store, &self.scope, self.thread, None)
 			.await
 			.id
@@ -98,7 +98,7 @@ impl Rig {
 
 	/// Place `task` through the production path; the Layer and its Pod row
 	/// come from the seam.
-	async fn place(&self, task: Uuid) -> (Uuid, TaskPlacement) {
+	pub(super) async fn place(&self, task: Uuid) -> (Uuid, TaskPlacement) {
 		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
 		let placed = place(
 			&self.store,
@@ -116,7 +116,7 @@ impl Rig {
 		(layer, placed)
 	}
 
-	async fn layer_of(&self, task: Uuid) -> Uuid {
+	pub(super) async fn layer_of(&self, task: Uuid) -> Uuid {
 		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
 		let layer = TaskLayer::objects()
 			.filter(TaskLayer::field_task_id().eq(task))
@@ -130,20 +130,25 @@ impl Rig {
 		layer
 	}
 
-	async fn rows(&self, layer: Uuid) -> lifecycle::Rows {
+	pub(super) async fn rows(&self, layer: Uuid) -> lifecycle::Rows {
 		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
 		let rows = lifecycle::load(&mut tx, layer).await.unwrap().unwrap();
 		tx.commit().await.unwrap();
 		rows
 	}
 
-	async fn slot(&self, layer: Uuid) -> Slot {
+	pub(super) async fn slot(&self, layer: Uuid) -> Slot {
 		lifecycle::slot_of(&self.rows(layer).await).unwrap()
 	}
 
 	/// Apply `event` at `now` and check that the stored rows give back the
 	/// slot the reducer returned.
-	async fn step(&self, layer: Uuid, event: Event, now: DateTime<Utc>) -> lifecycle::Applied {
+	pub(super) async fn step(
+		&self,
+		layer: Uuid,
+		event: Event,
+		now: DateTime<Utc>,
+	) -> lifecycle::Applied {
 		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
 		let applied = lifecycle::apply(&mut tx, layer, &event, now)
 			.await
@@ -166,7 +171,7 @@ impl Rig {
 		applied
 	}
 
-	async fn commands(&self, layer: Uuid) -> Vec<Command> {
+	pub(super) async fn commands(&self, layer: Uuid) -> Vec<Command> {
 		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
 		let rows = TaskLayerCommand::objects()
 			.filter(TaskLayerCommand::field_layer_id().eq(Some(layer)))
@@ -179,7 +184,7 @@ impl Rig {
 			.collect()
 	}
 
-	async fn pods(&self) -> Vec<TaskPod> {
+	pub(super) async fn pods(&self) -> Vec<TaskPod> {
 		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
 		let pods = TaskPod::objects()
 			.filter(TaskPod::field_scratch_space_id().eq(self.space))
@@ -190,7 +195,7 @@ impl Rig {
 		pods
 	}
 
-	async fn end_task(&self, task: Uuid) {
+	pub(super) async fn end_task(&self, task: Uuid) {
 		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
 		crate::database::native::query(
 			&Query::update()
@@ -206,7 +211,7 @@ impl Rig {
 	}
 
 	/// A finished Stint of `task`, so a Stint checkpoint can name it.
-	async fn stint(&self, task: Uuid) -> Uuid {
+	pub(super) async fn stint(&self, task: Uuid) -> Uuid {
 		let pool = self.store.pool.fixture_driver();
 		let node: String = sqlx::query_scalar("SELECT node FROM threads WHERE id = $1")
 			.bind(self.thread)
@@ -251,7 +256,7 @@ impl Rig {
 	}
 }
 
-fn observed(placed: &TaskPlacement, kind: ObservationKind, at: DateTime<Utc>) -> Event {
+pub(super) fn observed(placed: &TaskPlacement, kind: ObservationKind, at: DateTime<Utc>) -> Event {
 	Event::Observed(Observation {
 		pod_id: Some(placed.fence.pod_id),
 		task_layer_id: None,
@@ -262,7 +267,7 @@ fn observed(placed: &TaskPlacement, kind: ObservationKind, at: DateTime<Utc>) ->
 	})
 }
 
-fn started(claim: &str) -> ObservationKind {
+pub(super) fn started(claim: &str) -> ObservationKind {
 	ObservationKind::PodStarted {
 		uid: "uid-1".into(),
 		node: "node-1".into(),
@@ -540,13 +545,13 @@ async fn a_command_committed_before_a_crash_runs_after_the_restart(
 
 /// A Runner that only answers the observation poll, with what the test put
 /// in `reply`.
-async fn observation_runner(reply: Arc<Mutex<Value>>) -> String {
+pub(super) async fn observation_runner(reply: Arc<Mutex<Value>>) -> String {
 	stub_runner("/v3/task-pods/observations", reply).await
 }
 
 /// A Runner that answers only requests whose path contains `route`, with
 /// what the test put in `reply`; anything else is 404.
-async fn stub_runner(route: &'static str, reply: Arc<Mutex<Value>>) -> String {
+pub(super) async fn stub_runner(route: &'static str, reply: Arc<Mutex<Value>>) -> String {
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let url = format!("http://{}", listener.local_addr().unwrap());
 	tokio::spawn(async move {
@@ -738,15 +743,15 @@ async fn a_placement_in_the_space_proceeds_while_a_copy_is_verified(
 }
 
 #[derive(Default)]
-struct Gate {
-	entered: tokio::sync::Notify,
-	release: tokio::sync::Notify,
+pub(super) struct Gate {
+	pub(super) entered: tokio::sync::Notify,
+	pub(super) release: tokio::sync::Notify,
 }
 
 /// A blob store whose `exists` waits at the gate.
-struct GatedBlobs {
-	inner: Arc<dyn aidash_application::ports::blob_store::BlobStore>,
-	gate: Arc<Gate>,
+pub(super) struct GatedBlobs {
+	pub(super) inner: Arc<dyn aidash_application::ports::blob_store::BlobStore>,
+	pub(super) gate: Arc<Gate>,
 }
 
 #[async_trait::async_trait]

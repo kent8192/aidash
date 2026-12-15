@@ -1,0 +1,454 @@
+//! Lease isolation, generation fencing, and handover concurrency (#1716b, #1731):
+//! a copy verification that runs without a Space lock never blocks healthy lease
+//! renewals or expired-lease retirements on other Tasks, and stale Runner
+//! observations or older generations are fenced across retirements and handovers.
+use super::machines::{
+	Gate, GatedBlobs, Rig, observation_runner, observed, started as machine_started,
+};
+use super::*;
+use aidash_domain::scratch::{execution_pod::ExecutionFence, lifecycle::Command};
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
+
+fn complete_snapshot(observed_at: i64, pods: Vec<Value>, nodes: Vec<Value>) -> Value {
+	json!({
+		"boot": Uuid::new_v4(),
+		"next": 1,
+		"observed_at": observed_at,
+		"complete": true,
+		"snapshot": {
+			"pods": pods,
+			"volumes": [],
+			"nodes": nodes
+		},
+		"observations": []
+	})
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn healthy_pod_renews_and_expired_retires_while_copy_verification_is_blocked(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let reply = Arc::new(Mutex::new(Value::Null));
+	let endpoint = observation_runner(reply.clone()).await;
+	let mut rig = Rig::new(&db, Some(&endpoint)).await;
+	let gate = Arc::new(Gate::default());
+	let inner = rig.store.capabilities.blob_store().await.unwrap();
+	rig.store.capabilities = rig
+		.store
+		.capabilities
+		.clone()
+		.with_blob_store(Arc::new(GatedBlobs {
+			inner,
+			gate: gate.clone(),
+		}));
+
+	// Task 1: drives into Recovering with VerifyCopy queued on GatedBlobs.
+	let copy_task = rig.task().await;
+	let (copy_layer, copy_placed) = rig.place(copy_task).await;
+	let now = lifecycle::clock(Utc::now());
+	rig.step(
+		copy_layer,
+		observed(&copy_placed, machine_started("claim-copy"), now),
+		now,
+	)
+	.await;
+	let stint = rig.stint(copy_task).await;
+	let ended = rig
+		.step(copy_layer, Event::StintEnded { stint_id: stint }, now)
+		.await;
+	let copy_gen = ended.step.slot.layer.task_generation;
+	rig.step(
+		copy_layer,
+		Event::Observed(Observation {
+			pod_id: None,
+			task_layer_id: Some(copy_layer),
+			pod_generation: None,
+			task_generation: Some(copy_gen),
+			observed_at: now,
+			kind: ObservationKind::SnapshotUploaded {
+				checkpoint: aidash_domain::scratch::lifecycle::CheckpointKey::Stint(stint),
+				digest: Digest::from_bytes([11; 32]).to_string(),
+				bytes: 16,
+			},
+		}),
+		now,
+	)
+	.await;
+	rig.step(
+		copy_layer,
+		Event::Observed(Observation {
+			pod_id: None,
+			task_layer_id: Some(copy_layer),
+			pod_generation: None,
+			task_generation: Some(copy_gen),
+			observed_at: now,
+			kind: ObservationKind::VolumeGone {
+				claim_uid: Some("claim-copy".into()),
+			},
+		}),
+		now,
+	)
+	.await;
+	assert!(
+		rig.commands(copy_layer)
+			.await
+			.iter()
+			.any(|c| matches!(c, Command::VerifyCopy { .. }))
+	);
+
+	// Task 2: running healthy Pod with a near-expiry lease that poll renews.
+	let healthy_task = rig.task().await;
+	let (healthy_layer, healthy_placed) = rig.place(healthy_task).await;
+	rig.step(
+		healthy_layer,
+		observed(
+			&healthy_placed,
+			ObservationKind::PodStarted {
+				uid: "uid-healthy".into(),
+				node: "node-iso-healthy".into(),
+				ready: true,
+				claim_uid: "claim-healthy".into(),
+			},
+			now,
+		),
+		now,
+	)
+	.await;
+	let near_expiry = now + chrono::Duration::seconds(10);
+	sqlx::query("UPDATE execution_task_pods SET lease_expires_at = $1 WHERE id = $2")
+		.bind(near_expiry)
+		.bind(healthy_placed.fence.pod_id)
+		.execute(rig.store.pool.fixture_driver())
+		.await
+		.unwrap();
+
+	// Task 3: running Pod whose lease already elapsed (ensured_at is None so
+	// poll's absent() leaves it to events::tick to retire to Lost).
+	let lapsed_task = rig.task().await;
+	let (lapsed_layer, lapsed_placed) = rig.place(lapsed_task).await;
+	rig.step(
+		lapsed_layer,
+		observed(
+			&lapsed_placed,
+			ObservationKind::PodStarted {
+				uid: "uid-lapsed".into(),
+				node: "node-iso-lapsed".into(),
+				ready: true,
+				claim_uid: "claim-lapsed".into(),
+			},
+			now,
+		),
+		now,
+	)
+	.await;
+	sqlx::query("UPDATE execution_task_pods SET lease_expires_at = $1 WHERE id = $2")
+		.bind(now - chrono::Duration::seconds(5))
+		.bind(lapsed_placed.fence.pod_id)
+		.execute(rig.store.pool.fixture_driver())
+		.await
+		.unwrap();
+
+	*reply.lock().unwrap() = complete_snapshot(
+		Utc::now().timestamp(),
+		vec![json!({
+			"pod_id": healthy_placed.fence.pod_id,
+			"task_layer_id": healthy_layer,
+			"pod_generation": healthy_placed.fence.pod_generation,
+			"task_generation": healthy_placed.fence.task_generation,
+			"uid": "uid-healthy",
+			"node": "node-iso-healthy",
+			"ready": true,
+			"claim_uid": "claim-healthy",
+			"reservation": {"cpu_millis": 250, "memory_bytes": 536870912},
+			"capacity": null
+		})],
+		vec![
+			json!({"name": "node-iso-healthy", "uid": "node-iso-healthy-uid", "boot_id": "boot-1"}),
+		],
+	);
+
+	let store = rig.store.clone();
+	let verifying = tokio::spawn(async move { outbox::run(&store).await });
+	gate.entered.notified().await;
+
+	// With VerifyCopy blocked in GatedBlobs::exists, maintain still renews
+	// healthy and retires lapsed without waiting on any lock.
+	tokio::time::timeout(std::time::Duration::from_secs(10), maintain(&rig.store))
+		.await
+		.expect("maintain does not wait behind blocked copy verification")
+		.unwrap();
+
+	let healthy_pod = rig.slot(healthy_layer).await.pod.unwrap();
+	assert_eq!(healthy_pod.state, PodState::Running);
+	assert!(
+		healthy_pod
+			.lease_expires_at
+			.is_some_and(|exp| exp > near_expiry)
+	);
+
+	let lapsed_slot = rig.slot(lapsed_layer).await;
+	let lapsed_pod = lapsed_slot.pod.unwrap();
+	assert_eq!(lapsed_pod.state, PodState::Lost);
+	assert!(lapsed_pod.lease_expires_at.is_none());
+	assert!(!lapsed_pod.retiring.is_empty());
+	assert!(lapsed_slot.layer.has_volume);
+
+	gate.release.notify_one();
+	verifying.await.unwrap().unwrap();
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn stale_generation_and_lapsed_lease_are_fenced_while_copy_verification_blocks(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let reply = Arc::new(Mutex::new(Value::Null));
+	let endpoint = observation_runner(reply.clone()).await;
+	let mut rig = Rig::new(&db, Some(&endpoint)).await;
+	let gate = Arc::new(Gate::default());
+	let inner = rig.store.capabilities.blob_store().await.unwrap();
+	rig.store.capabilities = rig
+		.store
+		.capabilities
+		.clone()
+		.with_blob_store(Arc::new(GatedBlobs {
+			inner,
+			gate: gate.clone(),
+		}));
+
+	// Blocked copy verification in the same Space.
+	let copy_task = rig.task().await;
+	let (copy_layer, copy_placed) = rig.place(copy_task).await;
+	let now = lifecycle::clock(Utc::now());
+	rig.step(
+		copy_layer,
+		observed(&copy_placed, machine_started("claim-c2"), now),
+		now,
+	)
+	.await;
+	let stint = rig.stint(copy_task).await;
+	let ended = rig
+		.step(copy_layer, Event::StintEnded { stint_id: stint }, now)
+		.await;
+	let copy_gen = ended.step.slot.layer.task_generation;
+	rig.step(
+		copy_layer,
+		Event::Observed(Observation {
+			pod_id: None,
+			task_layer_id: Some(copy_layer),
+			pod_generation: None,
+			task_generation: Some(copy_gen),
+			observed_at: now,
+			kind: ObservationKind::SnapshotUploaded {
+				checkpoint: aidash_domain::scratch::lifecycle::CheckpointKey::Stint(stint),
+				digest: Digest::from_bytes([12; 32]).to_string(),
+				bytes: 16,
+			},
+		}),
+		now,
+	)
+	.await;
+	rig.step(
+		copy_layer,
+		Event::Observed(Observation {
+			pod_id: None,
+			task_layer_id: Some(copy_layer),
+			pod_generation: None,
+			task_generation: Some(copy_gen),
+			observed_at: now,
+			kind: ObservationKind::VolumeGone {
+				claim_uid: Some("claim-c2".into()),
+			},
+		}),
+		now,
+	)
+	.await;
+
+	// Lapsed Pod: expires via tick, after which a late snapshot naming its
+	// retired generation cannot revive it.
+	let lapsed_task = rig.task().await;
+	let (lapsed_layer, lapsed_placed) = rig.place(lapsed_task).await;
+	rig.step(
+		lapsed_layer,
+		observed(
+			&lapsed_placed,
+			ObservationKind::PodStarted {
+				uid: "uid-stale".into(),
+				node: "node-iso-stale".into(),
+				ready: true,
+				claim_uid: "claim-stale".into(),
+			},
+			now,
+		),
+		now,
+	)
+	.await;
+	sqlx::query("UPDATE execution_task_pods SET lease_expires_at = $1 WHERE id = $2")
+		.bind(now - chrono::Duration::seconds(5))
+		.bind(lapsed_placed.fence.pod_id)
+		.execute(rig.store.pool.fixture_driver())
+		.await
+		.unwrap();
+
+	let store = rig.store.clone();
+	let verifying = tokio::spawn(async move { outbox::run(&store).await });
+	gate.entered.notified().await;
+
+	events::tick(&rig.store).await.unwrap();
+	let retired_slot = rig.slot(lapsed_layer).await;
+	assert_eq!(retired_slot.pod.as_ref().unwrap().state, PodState::Lost);
+
+	// A Runner snapshot carrying the older generation (or expired Pod) is fenced.
+	*reply.lock().unwrap() = complete_snapshot(
+		Utc::now().timestamp(),
+		vec![json!({
+			"pod_id": lapsed_placed.fence.pod_id,
+			"task_layer_id": lapsed_layer,
+			"pod_generation": lapsed_placed.fence.pod_generation,
+			"task_generation": lapsed_placed.fence.task_generation,
+			"uid": "uid-stale",
+			"node": "node-iso-stale",
+			"ready": true,
+			"claim_uid": "claim-stale",
+			"reservation": {"cpu_millis": 250, "memory_bytes": 536870912},
+			"capacity": null
+		})],
+		vec![json!({"name": "node-iso-stale", "uid": "node-iso-stale-uid", "boot_id": "boot-2"})],
+	);
+	tokio::time::timeout(
+		std::time::Duration::from_secs(10),
+		observations::poll(&rig.store),
+	)
+	.await
+	.expect("poll proceeds while copy verification blocks")
+	.unwrap();
+
+	let after = rig.slot(lapsed_layer).await.pod.unwrap();
+	assert_eq!(after.state, PodState::Lost);
+	assert!(after.lease_expires_at.is_none());
+	assert!(matches!(
+		current_deadline(&rig.store, &lapsed_placed, false).await,
+		Err(Error::Conflict(_))
+	));
+
+	gate.release.notify_one();
+	verifying.await.unwrap().unwrap();
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn hand_over_fences_stale_renewal_and_preserves_generation(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let reply = Arc::new(Mutex::new(Value::Null));
+	let endpoint = observation_runner(reply.clone()).await;
+	let rig = Rig::new(&db, Some(&endpoint)).await;
+
+	let old_task = rig.task().await;
+	let (layer, old_placed) = rig.place(old_task).await;
+	let now = lifecycle::clock(Utc::now());
+	rig.step(
+		layer,
+		observed(
+			&old_placed,
+			ObservationKind::PodStarted {
+				uid: "uid-ho-1".into(),
+				node: "node-iso-ho".into(),
+				ready: true,
+				claim_uid: "claim-ho".into(),
+			},
+			now,
+		),
+		now,
+	)
+	.await;
+	let old_pod_gen = old_placed.fence.pod_generation;
+	let old_task_gen = old_placed.fence.task_generation;
+
+	let new_task = rig.task().await;
+	{
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		assert!(hand_over(&mut tx, old_task, new_task).await.unwrap());
+		tx.commit().await.unwrap();
+	}
+	let handed = rig.slot(layer).await;
+	let new_pod = handed.pod.as_ref().unwrap();
+	assert_eq!(new_pod.state, PodState::Stopped);
+	assert!(new_pod.generation > old_pod_gen);
+	assert!(handed.layer.task_generation > old_task_gen);
+	assert_eq!(rig.rows(layer).await.layer.task_id, new_task);
+
+	// Stale observation with the pre-handover generations cannot revive or
+	// renew the Stopped Pod or bind back to old_task.
+	*reply.lock().unwrap() = complete_snapshot(
+		Utc::now().timestamp(),
+		vec![json!({
+			"pod_id": old_placed.fence.pod_id,
+			"task_layer_id": layer,
+			"pod_generation": old_pod_gen,
+			"task_generation": old_task_gen,
+			"uid": "uid-ho-1",
+			"node": "node-iso-ho",
+			"ready": true,
+			"claim_uid": "claim-ho",
+			"reservation": {"cpu_millis": 250, "memory_bytes": 536870912},
+			"capacity": null
+		})],
+		vec![json!({"name": "node-iso-ho", "uid": "node-iso-ho-uid", "boot_id": "boot-3"})],
+	);
+	observations::poll(&rig.store).await.unwrap();
+
+	let after_stale = rig.slot(layer).await;
+	let pod_after_stale = after_stale.pod.as_ref().unwrap();
+	assert_eq!(pod_after_stale.state, PodState::Stopped);
+	assert_eq!(pod_after_stale.generation, new_pod.generation);
+	assert!(pod_after_stale.lease_expires_at.is_none());
+	assert_eq!(rig.rows(layer).await.layer.task_id, new_task);
+	assert!(matches!(
+		current_deadline(
+			&rig.store,
+			&TaskPlacement {
+				fence: ExecutionFence {
+					task_id: old_task,
+					pod_id: old_placed.fence.pod_id,
+					pod_generation: old_pod_gen,
+					task_generation: old_task_gen,
+				},
+				..old_placed.clone()
+			},
+			false,
+		)
+		.await,
+		Err(Error::Conflict(msg)) if msg == "stale Task Pod generation"
+	));
+
+	// Resuming the successor issues the new generation and accepts its Poll.
+	let (_, resumed) = rig.place(new_task).await;
+	assert!(resumed.fence.pod_generation > old_pod_gen);
+	*reply.lock().unwrap() = complete_snapshot(
+		Utc::now().timestamp(),
+		vec![json!({
+			"pod_id": resumed.fence.pod_id,
+			"task_layer_id": layer,
+			"pod_generation": resumed.fence.pod_generation,
+			"task_generation": resumed.fence.task_generation,
+			"uid": "uid-ho-2",
+			"node": "node-iso-ho",
+			"ready": true,
+			"claim_uid": "claim-ho",
+			"reservation": {"cpu_millis": 250, "memory_bytes": 536870912},
+			"capacity": null
+		})],
+		vec![json!({"name": "node-iso-ho", "uid": "node-iso-ho-uid", "boot_id": "boot-3"})],
+	);
+	observations::poll(&rig.store).await.unwrap();
+	let active_after = rig.slot(layer).await.pod.unwrap();
+	assert_eq!(active_after.state, PodState::Running);
+	assert_eq!(active_after.generation, resumed.fence.pod_generation);
+	assert!(active_after.lease_expires_at.is_some());
+}
