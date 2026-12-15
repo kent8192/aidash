@@ -676,8 +676,24 @@ _Avoid_: priority, override order, trust order
 One Accepted Response together with every tool call it made and the result of each call. A Model Turn is summarized and rendered as a unit, never partially; only its results may be offloaded one by one. Every Run records its Model Turns in the Context Journal.
 _Avoid_: round trip, step (a step can contain no Model Turn)
 
+**Prompt Cache Hit Rate**:
+The share of all input tokens that the provider reports reading from its prompt cache. Each input token counts once, including tokens in the first request of a Run.
+_Avoid_: share of requests with a hit
+
+**Prefix Reuse Rate**:
+The share of eligible prior tokens the provider reads from cache, including any prior output demonstrably reusable as input. An unintended rewrite leaves the lost tokens in the denominator.
+_Avoid_: Prompt Cache Hit Rate
+
+**Prefix Preservation Rate**:
+The share of the required prefix that remains identical in model-visible input across requests. A provider can miss even when the Harness preserves the entire required prefix.
+_Avoid_: Prefix Reuse Rate
+
+**Cache Diagnostic**:
+The evidence for one Inference Attempt about which prior input remained stable, which parts changed and what the provider reported reusing. Its absence leaves the cause of a miss unknown.
+_Avoid_: Usage Record, prompt transcript
+
 **Stable Prefix**:
-The leading bytes of a model request that stay identical across the steps of one Run, up to the first change in the Request Head or in earlier history. They start with the Tenant Cache Salt and include the instructions, the tool definitions of the Request Head, Run-stable context and all earlier history. On a route that rebuilds its head, a Load, an Unload or a resident Skill body change ends it; on a route that appends Exposure Entries, only a Head Rebase or compaction does.
+The leading bytes of a model request that stay identical across the steps of one Run, up to the first change in the Request Head or in earlier history. They start with the Tenant Cache Salt and include the instructions, the tool definitions of the Request Head, Run-stable context and all earlier history. On a route that rebuilds its head, a Load, an Unload or a resident Skill body change ends it; on a route that appends Exposure Entries, ordinary Loads and Unloads preserve it until a rewrite such as a Head Rebase or compaction.
 _Avoid_: system prompt (it is only part of the Stable Prefix), cached prompt
 
 **Request Head**:
