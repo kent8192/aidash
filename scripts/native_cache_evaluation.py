@@ -165,7 +165,8 @@ def validate_rows(frozen, rows, fingerprint):
         require(row["entry_point"] == "native" and row["revision"] == plan[job["arm"]]
                 and row["input_sha256"] == case["input_sha256"], "wrong entry point, revision or input")
         require(isinstance(row["runs"], dict) and row["root"] and row["root"] in row["runs"]
-                and all(row["runs"].values()) and units.isdisjoint(row["runs"]), "missing or reused Run")
+                and all(isinstance(k, str) and k and isinstance(v, str) and v for k, v in row["runs"].items())
+                and units.isdisjoint(row["runs"]), "missing or reused Run")
         units.update(row["runs"])
         records = settled_attempts(row["records"])
         ids = [r["attempt_id"] for r in records]
@@ -174,9 +175,20 @@ def validate_rows(frozen, rows, fingerprint):
         require(ids or (row.get("no_dispatch") and not row["quality"]["verified"]),
                 "missing Usage Record inventory")
         attempts.update(ids)
+        # The Memory operation journal supplies provenance for calls made
+        # outside a Stint. Source Runs are evidence, never extra charge rows.
+        sources = row.get("memory_sources", {})
+        require(isinstance(sources, dict)
+                and set(sources) == {r["attempt_id"] for r in records if r["run_id"] is None},
+                "missing or unrelated Memory source inventory")
+        for owners in sources.values():
+            require(isinstance(owners, list) and owners and all(isinstance(r, str) and r in row["runs"]
+                                                               for r in owners)
+                    and len(owners) == len(set(owners)), "ambiguous Memory provenance")
         root_dispatched = False
         for record in records:
-            require(record["run_id"] in row["runs"] and record["purpose"] in ("main", "summary", "auxiliary"),
+            require((record["run_id"] in row["runs"] or record["run_id"] is None and record["purpose"] == "auxiliary")
+                    and record["purpose"] in ("main", "summary", "auxiliary"),
                     "invalid attribution")
             actual = record.get("route", job["route"])
             require(actual == job["route"] or actual in route.get("companions", []), "undeclared companion model")
@@ -250,6 +262,7 @@ def summarize(rows):
     entries = [(r, dict(row, route=row["routes"][r.get("route", row["job"]["route"])]))
                for row in rows for r in row["records"]]
     billed = [(r, row) for r, row in entries if not pre_dispatch(r)]
+    owned = [(r, row) for r, row in entries if r["run_id"] is not None]
     supported = [(r, row) for r, row in entries if row["route"]["mode"] != "unsupported"]
     unsupported = [(r, row) for r, row in entries if row["route"]["mode"] == "unsupported"]
     routes = rows[0]["routes"]
@@ -287,8 +300,8 @@ def summarize(rows):
                 by_route=all_routes, by_supported_model=models,
                 by_model=metric_groups(entries, lambda e: model_key(e[0]), map(model_key, routes.values())),
                 by_purpose=metric_groups(entries, lambda e: e[0]["purpose"]),
-                by_agent=metric_groups(entries, lambda e: e[1]["runs"][e[0]["run_id"]]),
-                by_run=metric_groups(entries, lambda e: e[0]["run_id"]),
+                by_agent=metric_groups(owned, lambda e: e[1]["runs"][e[0]["run_id"]]),
+                by_run=metric_groups(owned, lambda e: e[0]["run_id"]),
                 by_observation=metric_groups(billed, lambda e: e[0]["observation"]),
                 unweighted_hit=statistics.fmean(rates) if None not in rates else None,
                 observed_cross_run_tokens=sum(r["cross_run_tokens"] for r, _ in billed

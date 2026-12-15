@@ -30,7 +30,10 @@ aidash diagnostics cache --filter "$filter" | jq -er .cache |
 
 Use the optional `run` UUID to inspect a single Run. Omit `purpose` to pool
 Main, Summary and Auxiliary. An individual attempt appears once, even
-when a late settlement supplies its usage. A read count of zero is evidence.
+when a late settlement supplies its usage. Calls owned by a Node without
+a Run count once toward Tenant, model and purpose totals. They have no
+entry under a specific Run or Agent and are excluded by those filters.
+A read count of zero is evidence.
 A null rate indicates incomplete measurement or an empty denominator.
 When the size of the gap is bounded, the report shows the possible range
 from zero to full reuse of that allowance. Only the lower bound can certify
@@ -101,7 +104,11 @@ Keep every scheduled slot in order in the results array. Copy the exact
 `job`, `fingerprint`, `revision` and `input_sha256`. Record the Root Run in
 `root` and every Run and Agent in `runs`. Reconcile `attempts` independently
 against the full set of `records` from `aidash diagnostics evaluation`,
-including failures, retries and children. Use the actual route for a
+including failures, retries and children. For Memory attempts with no owning
+Run, supply a `memory_sources` map from attempt ID to the distinct
+`source_run_ids` in the `memory_model_attempts` export. Include all sources
+in the same Root Task inventory and charge each attempt once. Missing
+or cross-task attribution prevents scoring. Use the actual route for a
 companion. A confirmed failure before any dispatch needs a `no_dispatch`
 reason and a failed independent outcome. Capture first observation,
 continuation, resumption or measured cross-Run reuse per attempt. Attribute

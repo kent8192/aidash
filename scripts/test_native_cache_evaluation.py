@@ -57,6 +57,35 @@ class AcceptanceTests(unittest.TestCase):
     def score(self):
         return cache.score(self.frozen, self.rows, cache.digest(self.frozen))
 
+    def test_memory_shared_by_descendants_counts_once_without_a_synthetic_run(self):
+        row = self.rows[0]
+        row["runs"]["child"] = "assistant"
+        item = dict(row["records"][0], attempt_id="aux", run_id=None, purpose="auxiliary",
+                    cache_read_tokens=0, cost_nanocredits=200)
+        row["records"].append(item)
+        row["attempts"].append("aux")
+        for invalid in ({}, {"aux": []}, {"aux": ["another-task"]},
+                        {"aux": [row["root"], row["root"]]}, {"unknown": [row["root"]]}):
+            row["memory_sources"] = invalid
+            with self.assertRaises(ValueError):
+                self.score()
+        row["memory_sources"] = {"aux": [row["root"], "child"]}
+        report = self.score()["arms"][row["job"]["arm"]]
+        self.assertEqual(report["charges"]["actual"], report["scheduled"] * 8 + 200)
+        self.assertEqual(report["attempts"], report["scheduled"] + 1)
+        self.assertEqual(report["by_purpose"]["auxiliary"]["hit"]["denominator"], 100)
+        self.assertEqual(report["by_run"][row["root"]]["hit"]["denominator"], 100)
+        self.assertNotIn("child", report["by_run"])
+        self.assertNotIn("assistant", report["by_agent"])
+        self.assertNotIn(None, report["by_run"])
+        item["purpose"] = "main"
+        with self.assertRaises(ValueError):
+            self.score()
+        item["purpose"] = "auxiliary"
+        row["memory_sources"][row["attempts"][0]] = [row["root"]]
+        with self.assertRaises(ValueError):
+            self.score()
+
     def test_preregistration_requires_the_entire_mix_and_repeat_schedule(self):
         for key, change in (("short_coding", {"repeats": 4}), ("recovery", {"repeats": 2}),
                             ("books37", {"repeats": 2})):
