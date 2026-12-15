@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 import time
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from task_layer import EMPTY_MANIFEST

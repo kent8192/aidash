@@ -217,8 +217,6 @@ class FakeKube:
         return True
 
     def _exec_answer(self, arguments, answer):
-        import json
-        from helper_protocol import HELPER_PROTOCOL
         from user_probe import FORK_PROBE_LIMIT
 
         pod_name = arguments[arguments.index('exec') + 1] if 'exec' in arguments else None

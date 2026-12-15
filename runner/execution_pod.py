@@ -1150,7 +1150,6 @@ class ExecutionPodController:
     def _retire_lost_node(self, scratch, name, pod, state):
         """Only move a CSI disk after the guard proves the original writer stopped."""
         import json
-        from control import save
         uid = pod['metadata']['uid']
         guard = state.get('guard') or {}
         if guard.get('pod_uid') != uid or guard.get('cluster_node') != pod.get('spec', {}).get('nodeName'):
@@ -1220,7 +1219,7 @@ class ExecutionPodController:
     def _check_startup_problem(self, name, pod, settings):
         import json
         import time
-        from control import save, scratch_resource_name
+        from control import scratch_resource_name
 
         uid = pod.get('metadata', {}).get('uid')
         if not uid:
@@ -1586,8 +1585,7 @@ print(json.dumps(r))'''
                      if container.get('name') == 'execution'), None)
 
     def _pod_update_due(self, scratch_id, pod, current, *, held=None):
-        import json
-        from control import save, scratch_resource_name
+        from control import scratch_resource_name
         if not pod:
             return False
         annotations = pod.get('metadata', {}).get('annotations', {})
@@ -4738,7 +4736,6 @@ print(json.dumps(r))'''
         return False
 
     def stop_idle(self, *, now=None):
-        import json
         import time
         from control import scratch_resource_name
         current = time.time() if now is None else now
