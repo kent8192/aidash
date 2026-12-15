@@ -104,6 +104,29 @@ def check_migrations(root):
     errors += check_migrations_test(root, graph, by_app)
     errors += check_tenant_references(root)
     errors += check_migration_sql_comments(root)
+    errors += check_migration_sources_are_literal(root)
+    return errors
+
+
+MIGRATION_SOURCE_HEADER = "// reinhardt-migration-source:"
+MIGRATION_HELPER_FN = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?fn\s+(\w+)", re.MULTILINE)
+
+
+def check_migration_sources_are_literal(root):
+    """A filesystem migration source is parsed, not run: only `migration()` may be defined, and
+    every value must be written out in it. A helper function fails the whole graph to load."""
+    errors = []
+    for path in sorted((root / "server" / "migrations").glob("*/*.rs")):
+        text = path.read_text()
+        if not text.startswith(MIGRATION_SOURCE_HEADER):
+            continue
+        for match in MIGRATION_HELPER_FN.finditer(text):
+            if match.group(1) != "migration":
+                line = text.count("\n", 0, match.start()) + 1
+                errors.append(
+                    f"{path.relative_to(root)}:{line}: migration sources are parsed, not executed; "
+                    f"inline `{match.group(1)}` into migration()"
+                )
     return errors
 
 

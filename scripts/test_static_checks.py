@@ -449,6 +449,20 @@ class MessagePublishTests(unittest.TestCase):
         self.assertEqual(len(errors), 1, errors)
         self.assertIn("outbox.rs:6:", errors[0])
 
+
+class MigrationSourceTests(unittest.TestCase):
+    def test_a_helper_function_in_a_parsed_migration_fails(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/migrations/identity/0999_x.rs",
+            "// reinhardt-migration-source: 1\nfn domain() -> FieldDomain { todo!() }\npub(super) fn migration() -> Migration { todo!() }\n",
+        )
+        tree.write("server/migrations/identity/0998_y.rs", "// reinhardt-migration-source: 1\npub(super) fn migration() {}\n")
+        errors = static_checks.check_migration_sources_are_literal(tree.root)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("0999_x.rs:2:", errors[0])
+
 class RunInputWritesTests(unittest.TestCase):
     def test_inserts_into_protected_tables_fail_outside_writer(self):
         tree = Tree()
