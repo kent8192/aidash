@@ -77,9 +77,11 @@ mod tests {
 		summary_seq: i64,
 		observed_seq: i64,
 	) -> crate::domain::Run {
-		let mut context = crate::context::Context::default();
-		context.run_message_summary = summary.to_owned();
-		context.run_message_summary_seq = summary_seq;
+		let context = crate::context::Context {
+			run_message_summary: summary.to_owned(),
+			run_message_summary_seq: summary_seq,
+			..Default::default()
+		};
 		crate::domain::Run {
 			id: Uuid::new_v4(),
 			task_id: Uuid::new_v4(),

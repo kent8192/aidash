@@ -320,10 +320,10 @@ fn validate_work_return(
 			"work_return arguments must be an object during isolated independent reading".into(),
 		);
 	};
-	if !args
+	if args
 		.get("content")
 		.and_then(Value::as_str)
-		.is_some_and(|text| !text.trim().is_empty())
+		.is_none_or(|text| text.trim().is_empty())
 	{
 		return Err(
 			"work_return requires non-empty content during isolated independent reading".into(),

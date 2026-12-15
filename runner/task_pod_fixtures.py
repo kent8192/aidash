@@ -62,20 +62,26 @@ class FakeKube:
     """
 
     KINDS = {'pod': 'pods', 'pods': 'pods', 'pvc': 'claims', 'persistentvolumeclaims': 'claims',
-             'pv': 'volumes', 'persistentvolumes': 'volumes', 'node': 'nodes', 'nodes': 'nodes'}
+             'pv': 'volumes', 'persistentvolumes': 'volumes', 'node': 'nodes', 'nodes': 'nodes',
+             'networkpolicy': 'networkpolicies', 'networkpolicies': 'networkpolicies'}
 
-    def __init__(self, root, namespace='sandbox'):
+    def __init__(self, root, namespace='sandbox', *, config=None, auto_ready=False):
         from pathlib import Path
         from types import SimpleNamespace
 
         self.root = Path(root)
-        self.objects = {'pods': {}, 'claims': {}, 'volumes': {}, 'nodes': {}}
+        self.objects = {'pods': {}, 'claims': {}, 'volumes': {}, 'nodes': {}, 'networkpolicies': {}}
         self.calls = []
         self.version = 0
         self.command = ['kubectl']
         self.environment = {}
         self.token = 'test-token'
-        self.execution_pods = SimpleNamespace(config={'namespace': namespace}, admitted=True)
+        self.auto_ready = auto_ready
+        self.terminated_guards = []
+        self.command_results = {}
+        self.delete_pvc_error = None
+        self.config = dict(config or {})
+        self.execution_pods = SimpleNamespace(config=dict({'namespace': namespace}, **(config or {})), admitted=True)
 
     @property
     def pods(self):
@@ -181,6 +187,22 @@ class FakeKube:
     def prepare_helper_exec(self, arguments):
         return arguments, b''
 
+    def guard_execution_pod(self, pod, settings, container_name, container_id, epoch,
+                            *, action='v2_limits', **fields):
+        if action == 'v2_limits':
+            return {'host_tasks': 364, 'guest_processes': 100, 'swap_bytes': 0}
+        if action == 'v2_network_start':
+            return {'port': 18082}
+        if action == 'v2_network_reach':
+            return {'reachable': True}
+        if action == 'v2_network_seen':
+            return {'seen': False, 'control_seen': True}
+        return {}
+
+    def terminate_execution_pod(self, guard):
+        self.terminated_guards.append(dict(guard))
+        return {'termination_confirmed': True}
+
     def kube_json(self, arguments, data=None):
         import json
 
@@ -193,6 +215,67 @@ class FakeKube:
             if key not in labels or (equals and labels[key] != value):
                 return False
         return True
+
+    def _exec_answer(self, arguments, answer):
+        from user_probe import FORK_PROBE_LIMIT
+
+        pod_name = arguments[arguments.index('exec') + 1] if 'exec' in arguments else None
+        pod = self.objects['pods'].get(pod_name)
+        tail = arguments[arguments.index('--') + 1:] if '--' in arguments else arguments
+        if 'fenced-exec' in tail:
+            # Strip fenced-exec wrapper to inspect the inner helper command.
+            idx = tail.index('fenced-exec')
+            if idx + 3 < len(tail) and '/.aidash-helpers/loader' in tail[idx + 3:]:
+                tail = tail[tail.index('/.aidash-helpers/loader', idx + 3):]
+        if 'canary' in arguments:
+            return answer({'peer': True, 'node': True, 'metadata': True, 'internet': True, 'gateway': True})
+        if '/.aidash-helpers/sandbox_v2.py' in tail:
+            args = tail[tail.index('/.aidash-helpers/sandbox_v2.py') + 1:]
+        elif 'claim-task' in tail or 'image-status' in tail or 'checkpoint-layer' in tail:
+            args = tail[tail.index('-c') + 2:] if '-c' in tail else tail
+        else:
+            args = tail
+        action = args[0] if args else ''
+        if action == 'claim-task':
+            return answer()
+        if action == 'image-status':
+            return answer({'image_changed': False})
+        if action == 'probe':
+            kind = args[3]
+            if kind in ('user', 'user-fork'):
+                ceiling = FORK_PROBE_LIMIT if kind == 'user-fork' else 100
+                return answer({
+                    'uid': 0, 'kernel': 'gvisor', 'no_new_privs': 1,
+                    'caps': {name: 0 for name in ('CapInh', 'CapPrm', 'CapEff', 'CapBnd', 'CapAmb')},
+                    'process_limit': [ceiling, ceiling],
+                    'process_limit_locked': True, 'process_limit_unraiseable': True,
+                    'fork_denied': True, 'system_absent': True,
+                    'user_namespace_blocked': True, 'proc_root_blocked': True,
+                    'service_account_absent': True, 'raw_socket': False,
+                    'root_writable': True, 'helpers_read_only': True,
+                })
+            if kind == 'network':
+                return answer({'gateway': True, 'peer': False, 'node': False,
+                               'metadata': False, 'internet': False})
+        if action == 'room':
+            uid = (pod or {}).get('metadata', {}).get('uid', args[1])
+            return answer({'pod_uid': uid, 'memory_bytes': 1024, 'memory_limit': 2 << 30,
+                           'threads': 1, 'process_limit': 100})
+        if action == 'result':
+            op_id = args[1]
+            stored = self.command_results.get(op_id)
+            if stored is None:
+                return answer(code=1, error='not finished')
+            return answer(stored)
+        if action == 'foldscope':
+            return answer({'entries': []})
+        if action == 'output':
+            return answer({'data': '', 'next_offset': int(args[3]), 'eof': True})
+        if action == 'forget':
+            return answer()
+        if action == 'files':
+            return answer({'result': {'cleared': True}})
+        raise AssertionError('unexpected exec call: %r' % (arguments,))
 
     def kube(self, arguments, data=None, timeout=45, check=True):
         import json
@@ -208,6 +291,8 @@ class FakeKube:
             return SimpleNamespace(returncode=code, stdout=stdout, stderr=error.encode())
 
         verb = arguments[0]
+        if verb == 'get' and arguments[1] == 'events':
+            return answer({'items': []})
         if verb == 'get' and arguments[1] in self.KINDS:
             store = self.objects[self.KINDS[arguments[1]]]
             if len(arguments) > 2 and not arguments[2].startswith('-'):
@@ -239,17 +324,52 @@ class FakeKube:
             item = self.objects[store].get(arguments[2])
             if item is None:
                 return answer(code=1, error='Error from server (NotFound): not found')
-            key, _, value = arguments[3].partition('=')
-            item['metadata'].setdefault('annotations', {})[key] = value
+            arg = arguments[3]
+            if arg.endswith('-') and '=' not in arg:
+                (item['metadata'].get('annotations') or {}).pop(arg[:-1], None)
+            else:
+                key, _, value = arg.partition('=')
+                item['metadata'].setdefault('annotations', {})[key] = value
             self.put(store, item)
             return answer()
         if verb == 'create':
             item = json.loads(data)
-            store = {'Pod': 'pods', 'PersistentVolumeClaim': 'claims'}[item['kind']]
+            store = {'Pod': 'pods', 'PersistentVolumeClaim': 'claims',
+                     'NetworkPolicy': 'networkpolicies'}[item['kind']]
             if item['metadata']['name'] in self.objects[store]:
                 return answer(code=1, error='Error from server (AlreadyExists): exists')
             self.put(store, item)
+            if self.auto_ready and item['kind'] == 'PersistentVolumeClaim':
+                size = item['spec']['resources']['requests']['storage']
+                pv_name = 'pv-' + item['metadata']['name']
+                item['spec']['volumeName'] = pv_name
+                item['status'] = {'phase': 'Bound', 'capacity': {'storage': size}}
+                self.put('volumes', {
+                    'metadata': {'name': pv_name, 'finalizers': ['kubernetes.io/pv-controller']},
+                    'spec': {'claimRef': {'name': item['metadata']['name'], 'uid': item['metadata']['uid']},
+                             'persistentVolumeReclaimPolicy': 'Delete'},
+                })
+            elif self.auto_ready and item['kind'] == 'Pod':
+                spec = item.setdefault('spec', {})
+                spec.setdefault('nodeName', 'node-a')
+                is_canary = item['metadata']['name'].startswith('admission-')
+                item['status'] = {
+                    'phase': 'Running',
+                    'podIP': '10.0.0.4' if is_canary else '10.0.0.2',
+                    'hostIP': '10.0.0.3',
+                    'conditions': [{'type': 'Ready', 'status': 'True'}],
+                    'containerStatuses': [{
+                        'name': 'canary' if is_canary else 'execution',
+                        'ready': True,
+                        'containerID': 'containerd://' + 'c' * 64,
+                        'state': {'running': {}},
+                    }],
+                }
             return answer(item)
+        if verb == 'wait':
+            return answer()
+        if verb == 'exec' and self.auto_ready:
+            return self._exec_answer(arguments, answer)
         if verb == 'delete' and arguments[1] == '--raw':
             found = re.fullmatch(r'/api/v1/namespaces/[^/]+/(pods|persistentvolumeclaims)/([^/]+)', arguments[2])
             store = 'pods' if found[1] == 'pods' else 'claims'
@@ -259,10 +379,23 @@ class FakeKube:
                 return answer(code=1, error='Error from server (NotFound): not found')
             if expected not in (None, item['metadata']['uid']):
                 return answer(code=1, error='Error from server (Conflict): uid precondition failed')
+            if store == 'claims' and self.delete_pvc_error is not None:
+                return answer(code=1, error=self.delete_pvc_error)
             del self.objects[store][found[2]]
+            if store == 'claims':
+                vol = (item.get('spec') or {}).get('volumeName')
+                if vol and (self.objects['volumes'].get(vol, {}).get('spec') or {}).get('persistentVolumeReclaimPolicy') == 'Delete':
+                    self.objects['volumes'].pop(vol, None)
             return answer()
         if verb == 'delete' and arguments[1] in self.KINDS:
-            self.objects[self.KINDS[arguments[1]]].pop(arguments[2], None)
+            store = self.KINDS[arguments[1]]
+            if store == 'claims' and self.delete_pvc_error is not None:
+                return answer(code=1, error=self.delete_pvc_error)
+            item = self.objects[store].pop(arguments[2], None)
+            if store == 'claims' and item is not None:
+                vol = (item.get('spec') or {}).get('volumeName')
+                if vol and (self.objects['volumes'].get(vol, {}).get('spec') or {}).get('persistentVolumeReclaimPolicy') == 'Delete':
+                    self.objects['volumes'].pop(vol, None)
             return answer()
         raise AssertionError('unexpected kube call: %r' % (arguments,))
 

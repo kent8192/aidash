@@ -285,10 +285,7 @@ impl RunInput {
 		if reference_only {
 			match publication {
 				Publication::Team(message) | Publication::TopologyRequest(message)
-					if reference_size(sender, message) <= limit =>
-				{
-					()
-				}
+					if reference_size(sender, message) <= limit => {}
 				Publication::Team(_) => {
 					return Err(Error::Invalid(format!(
 						"Recipient Run {run_id} cannot fit a team message reference. Retain the source result and retry with a recipient that has enough input capacity."

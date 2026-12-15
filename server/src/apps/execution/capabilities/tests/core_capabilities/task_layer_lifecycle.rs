@@ -257,10 +257,13 @@ async fn wait_layer_released(pool: &sqlx::PgPool, task_id: Uuid) -> (LayerRow, V
 
 fn find_forbidden_journal_entries(journal: &Path) -> Vec<PathBuf> {
 	let mut found = Vec::new();
-	if !journal.exists() {
+	// Only scan the Task Pod subtree (`task-pods`); non-Task-Pod sandbox tests
+	// in the same Runner process legitimately write `execution-v2-spaces`.
+	let task_pods = journal.join("task-pods");
+	if !task_pods.exists() {
 		return found;
 	}
-	let mut stack = vec![journal.to_path_buf()];
+	let mut stack = vec![task_pods];
 	while let Some(dir) = stack.pop() {
 		let entries = std::fs::read_dir(&dir)
 			.unwrap_or_else(|e| panic!("read Runner journal directory {}: {e}", dir.display()));
@@ -356,8 +359,8 @@ async fn verify_released_layer_and_read_blob(
 	let forbidden = find_forbidden_journal_entries(journal);
 	assert!(
 		forbidden.is_empty(),
-		"Runner journal {} must not contain Task Pod state files, found: {forbidden:?}",
-		journal.display()
+		"Task Pod journal {} must not contain Task Pod state files, found: {forbidden:?}",
+		journal.join("task-pods").display()
 	);
 
 	bytes
@@ -446,6 +449,40 @@ async fn restart_runner(c: &CoreFixture, profile_dir: &Path) {
 			);
 		}
 		tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+	}
+}
+
+/// Retry the same command while placement waits for a parent copy or for
+/// recovery after a Runner restart. A restart longer
+/// than a lease loses the Pod, because the lease is the server's only proof
+/// that it runs. Until the server has retired the lost generation and placed
+/// a new one on the same Layer, it answers a retryable 503, and a client
+/// retries. E2E run 9: the replacement Runner needed about 90 s to pass its
+/// isolation checks.
+async fn shell_once_placed(c: &CoreFixture, run: Uuid, revision: &Value, command: &str) -> Value {
+	let body =
+		json!({"idempotency_key":Uuid::new_v4(),"expected_revision":revision,"command":command});
+	let deadline = tokio::time::Instant::now() + LIFECYCLE_TIMEOUT;
+	loop {
+		let (status, op) = request(
+			&c.app,
+			&c.token,
+			"POST",
+			&format!("/api/executions/{run}/shell"),
+			body.clone(),
+		)
+		.await;
+		if status == 200 {
+			return op;
+		}
+		assert!(
+			status == 503
+				&& op["error"]["retryable"] == true
+				&& tokio::time::Instant::now() < deadline,
+			"shell for Run {run}: {status} {op}"
+		);
+		eprintln!("shell for Run {run} waits for placement: {op}");
+		tokio::time::sleep(POLL_INTERVAL * 5).await;
 	}
 }
 
@@ -662,7 +699,7 @@ async fn task_survives_runner_sigkill_and_restart_and_saves_both_writes(
 
 	restart_runner(&c, &cluster.profile_dir).await;
 
-	let second_op = shell(
+	let second_op = shell_once_placed(
 		&c,
 		run.id,
 		&first_done["revision"],
@@ -700,43 +737,6 @@ async fn task_survives_runner_sigkill_and_restart_and_saves_both_writes(
 	stop.send(true).unwrap();
 	worker.await.unwrap().unwrap();
 	c.close().await;
-}
-
-#[cfg(feature = "capability-runtime-tests")]
-async fn shell_after_copy_wait(
-	c: &CoreFixture,
-	run_id: Uuid,
-	revision: &Value,
-	command: &str,
-) -> Value {
-	let key = Uuid::new_v4();
-	let deadline = tokio::time::Instant::now() + LIFECYCLE_TIMEOUT;
-	loop {
-		let (status, body) = request(
-			&c.app,
-			&c.token,
-			"POST",
-			&format!("/api/executions/{run_id}/shell"),
-			json!({
-				"idempotency_key": key,
-				"expected_revision": revision,
-				"command": command,
-			}),
-		)
-		.await;
-		if status == 200 {
-			return body;
-		}
-		if status == 503
-			&& body["error"]["retryable"] == true
-			&& body["error"]["code"] == "TASK_POD_CAPACITY_PENDING"
-			&& tokio::time::Instant::now() < deadline
-		{
-			tokio::time::sleep(POLL_INTERVAL).await;
-			continue;
-		}
-		panic!("unexpected shell response ({status}) waiting for parent copy: {body}");
-	}
 }
 
 /// #1735 (Q12): a child Task starts from its parent's saved copy and sees the
@@ -812,7 +812,7 @@ async fn child_task_starts_from_parents_saved_copy(
 			.find(|r| r.task_id == child_task_id)
 			.expect("delegated child Run");
 
-	let child_op = shell_after_copy_wait(&c, child_run.id, &json!(1), "cat from-parent.txt").await;
+	let child_op = shell_once_placed(&c, child_run.id, &json!(1), "cat from-parent.txt").await;
 	let child_done = operation_until(
 		&c,
 		child_run.id,

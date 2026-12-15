@@ -257,7 +257,7 @@ class TaskPodWatch:
 
     @contextmanager
     def request(self):
-        """Mark a call that may create a Pod. Until it returns, observed_at stays before it."""
+        """Mark a call that may create a Pod. Until it returns, settled_at stays before it."""
         token = object()
         with self.lock:
             self.inflight[token] = time.time()
@@ -399,6 +399,12 @@ class TaskPodWatch:
             return all(kind in self.listed_at for kind in KINDS)
 
     def observed_at(self, now):
+        """When the snapshot was true: now while the watch is live, else the oldest full list.
+
+        A Pod the snapshot lists was there at this time, so the server renews
+        its lease from it. A call in flight does not hold it back: a Pod
+        creation that takes longer than a lease must not starve the leases.
+        """
         with self.lock:
             if not self.complete():
                 at = now
@@ -406,9 +412,19 @@ class TaskPodWatch:
                 at = now
             else:
                 at = min(self.listed_at.values())
-            if self.inflight:
-                at = min(at, min(self.inflight.values()) - 1)
         return int(at)
+
+    def settled_at(self, now):
+        """Before this time every call that may create a Pod had returned.
+
+        The server reports a Pod gone by absence only when it asked for it
+        before this time: a Pod still being created may not be listed yet.
+        """
+        with self.lock:
+            at = self.observed_at(now)
+            if self.inflight:
+                at = min(at, int(min(self.inflight.values()) - 1))
+        return at
 
     def snapshot(self):
         with self.lock:
@@ -464,13 +480,24 @@ class TaskPodWatch:
             'capacity': TaskPods._capacity_reading(pod),
         }
 
+    def warm_pool_size(self):
+        """Warm Pod count per active Scratch Space from config (u8, default 2)."""
+        pods = getattr(self.runner, 'execution_pods', None)
+        config = getattr(pods, 'config', None)
+        size = 2 if config is None else config.get('warm_pool_size', 2)
+        if type(size) is not int or not 0 <= size <= 255:
+            raise ValueError('warm_pool_size must be an integer between 0 and 255')
+        return size
+
     def report(self, boot, after, now=None):
         """The answer to GET /v3/task-pods/observations."""
         now = time.time() if now is None else now
+        warm_pool_size = self.warm_pool_size()
         with self.lock:
             snapshot = self.snapshot()
             complete = self.complete()
             observed_at = self.observed_at(now)
+            settled_at = self.settled_at(now)
             if boot != self.boot:
                 after = 0
             events = [observation for sequence, observation in self.events if sequence > after]
@@ -479,9 +506,11 @@ class TaskPodWatch:
             'boot': self.boot,
             'next': following,
             'observed_at': observed_at,
+            'settled_at': settled_at,
             'complete': complete,
             'snapshot': snapshot,
             'observations': events,
+            'warm_pool_size': warm_pool_size,
         }
 
     def pod_named(self, name):
