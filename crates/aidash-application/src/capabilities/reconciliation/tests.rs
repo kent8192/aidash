@@ -909,7 +909,6 @@ fn past_its_limit(status: &str, exit_code: i64) -> Value {
 async fn a_lost_shell_operation_with_a_live_writer_stays_uncertain(repository: Repository) {
 	{
 		let mut trace = repository.0.lock().unwrap();
-		trace.health = json!({"instance":"runner"});
 		trace.observed =
 			json!({"status":"uncertain","error":"sandbox lost","termination_confirmed":false});
 	}
@@ -1532,7 +1531,6 @@ async fn external_agent_permission_requests_are_answered_by_the_persons_decision
 		trace.operation.kind = TOOL.into();
 		trace.operation.state = "running".into();
 		trace.operation.runner_instance = Some("runner".into());
-		trace.health = json!({"instance":"runner"});
 		trace.operation.input = json!({"profile_id":"person-hash", "job":{"harness":"codex",
 			"request":{"operation":"prompt","text":"Build it"}}});
 		trace.permission_verdict = verdict;
