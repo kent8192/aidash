@@ -1633,7 +1633,8 @@ async fn a_bound_router_records_its_script_result_without_model_inference(
 				.collect();
 			MockResponse::json(json!({
 				"boot": Uuid::from_u128(1), "next": 0,
-				"observed_at": chrono::Utc::now().timestamp(), "complete": true,
+				"observed_at": chrono::Utc::now().timestamp(),
+				"settled_at": chrono::Utc::now().timestamp(), "complete": true,
 				"snapshot": {"pods": pods, "volumes": volumes,
 					"nodes": [{"name": "duty-node", "uid": "n", "boot_id": "b"}]},
 				"observations": [],
