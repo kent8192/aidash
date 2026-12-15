@@ -1558,17 +1558,39 @@ async fn an_ask_that_would_deadlock_is_refused_and_the_conductor_is_told(
 /// A Participant with unfinished work cannot be removed, and the refusal names
 /// what is in the way: its Thread, or the Participant itself (decision 29).
 #[rstest::rstest]
+#[case::remove_holder(
+	"Drop b.",
+	|edit: &mut Value| *edit = star_team(&["c"], "Only c is needed."),
+	r#"The new Topology omits holder \"b\" of unfinished work."#
+)]
+#[case::replace_thread(
+	"Replace the review Thread.",
+	|edit: &mut Value| {
+		edit["threads"][0]["id"] = json!("new-link-ab");
+		edit["threads"][0]["why"] = json!("Use a separate review Thread.");
+	},
+	"A Thread with an outstanding ask cannot be removed."
+)]
+#[case::replace_agent(
+	"Swap b.",
+	|edit: &mut Value| {
+		edit["participants"][1]["agent"] = json!("alt@1.0.0");
+		edit["participants"][1]["why"] = json!("Another reviewer takes over this seat.");
+	},
+	"A Participant with unfinished work cannot be removed."
+)]
 #[tokio::test]
 async fn a_busy_participant_and_its_ask_thread_cannot_be_removed(
+	#[case] reason: &str,
+	#[case] change: fn(&mut Value),
+	#[case] refusal: &str,
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
 	let first = star_team(&["b", "c"], "Both spokes answer the hub.");
-	let dropped = star_team(&["c"], "Only c is needed.");
-	let mut swapped = star_team(&["b", "c"], "Both spokes answer the hub.");
-	swapped["participants"][1]["agent"] = json!("alt@1.0.0");
-	swapped["participants"][1]["why"] = json!("Another reviewer takes over this seat.");
+	let mut edit = first.clone();
+	change(&mut edit);
 	let scenario = Scenario::open(
 		&fixture,
 		false,
@@ -1595,17 +1617,21 @@ async fn a_busy_participant_and_its_ask_thread_cannot_be_removed(
 		vec![],
 	);
 	tick_until(&scenario, |card| open_questions(card, "b") == 1).await;
-	let mut applies = Vec::new();
-	for (document, reason) in [(&dropped, "Drop b."), (&swapped, "Swap b.")] {
-		let (status, posted) = graph_edit(&scenario, &scenario.token, 1, document, reason).await;
-		assert_eq!(status, 200, "{posted}");
-		applies.push(call(
+	// Only the Conductor acts while the outstanding question parks both members.
+	scenario.respond_with(|_| None);
+	let (status, posted) = graph_edit(&scenario, &scenario.token, 1, &edit, reason).await;
+	assert_eq!(status, 200, "{posted}");
+	scenario.responses.lock().unwrap().extend([
+		call(
+			"thread_read",
+			json!({"kind":"message","id":posted["message_id"]}),
+		),
+		call(
 			"topology_apply",
-			json!({"document":document.to_string(),"revision":1,"request":posted["message_id"]}),
-		));
-	}
-	applies.push(ask_user("Both changes were refused; what now?"));
-	scenario.responses.lock().unwrap().extend(applies);
+			json!({"document":edit.to_string(),"revision":1,"request":posted["message_id"]}),
+		),
+		ask_user("The change was refused. What now?"),
+	]);
 	let worker = Harness {
 		federation: scenario.runtime.clone(),
 	};
@@ -1617,20 +1643,29 @@ async fn a_busy_participant_and_its_ask_thread_cannot_be_removed(
 	}
 	assert!(
 		script_is_consumed(&scenario),
-		"the Conductor never saw both refusals"
+		"the Conductor never saw the refusal"
 	);
-	assert!(
-		requests_mentioning(
-			&scenario,
-			"A Thread with an outstanding ask cannot be removed."
-		) >= 1
-	);
-	assert!(
-		requests_mentioning(
-			&scenario,
-			"A Participant with unfinished work cannot be removed."
-		) >= 1
-	);
+	let saw_refusal = scenario.requests.lock().unwrap().iter().any(|request| {
+		request["messages"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|message| {
+				if message["role"] != "tool" {
+					return false;
+				}
+				let Ok(result) =
+					serde_json::from_str::<Value>(&message_text_content(&message["content"]))
+				else {
+					return false;
+				};
+				result["provenance"]["tool"] == "topology_apply"
+					&& result["content"]["error"]
+						.as_str()
+						.is_some_and(|error| error.contains(refusal))
+			})
+	});
+	assert!(saw_refusal, "{refusal}");
 	assert_eq!(scenario.card().await["topology"]["revision"], 1);
 }
 
