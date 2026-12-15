@@ -36,8 +36,8 @@ fn queue_document(items: usize) -> Value {
 			"why": "Scale items by provider responses"
 		}],
 		"entry_points": ["worker"],
-		"exit_points": ["worker"],
-		"why_entry_exit": "Each item runs through worker and returns to the Conductor"
+		"exit_points": ["boundary"],
+		"why_entry_exit": "The worker processes each item and the boundary returns its result."
 	})
 }
 
@@ -66,8 +66,25 @@ fn item_of(text: &str) -> Option<String> {
 }
 
 fn serve(plan: Shared) -> impl FnMut(&Value) -> Option<Value> + Send + 'static {
+	let mut collected = 0;
 	move |body| {
 		let text = body.to_string();
+		// The queue's outgoing Pass wakes a separate Participant. Its notice
+		// quotes the Item ID but this is not another item model response.
+		if body["tools"].as_array().is_some_and(|tools| {
+			tools
+				.iter()
+				.any(|tool| tool["function"]["name"] == "work_return")
+		}) {
+			if text.contains("team_settled") {
+				return Some(say("Finished collecting results."));
+			}
+			collected += 1;
+			return Some(call(
+				"work_return",
+				json!({"content":format!("Collected result {collected}.")}),
+			));
+		}
 		let mut plan = plan.lock().unwrap();
 		let item = item_of(&text).filter(|_| !text.contains("goal_propose"));
 		let Some(item) = item else {
@@ -379,31 +396,51 @@ async fn put_limit(s: &Scenario, body: Value) -> (u16, Value) {
 // ---- #1 #2 #3: the start ---------------------------------------------------
 
 #[rstest::rstest]
+#[case::participant_returns(true)]
+#[case::item_impossible(false)]
 #[tokio::test]
 async fn planned_queue_notices_bind_messages_in_the_conductors_thread(
+	#[case] pass_to_participant: bool,
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
+	let mut plan = Plan::default();
+	// The collector closes the Task after a successful Pass. An impossible
+	// item instead reports its failure directly to the Conductor.
+	if !pass_to_participant {
+		plan.judge
+			.insert("i01".into(), VecDeque::from([say(IMPOSSIBLE)]));
+	}
 	let document = json!({"revision":0,"operations":[{"operation":"append","task":{
 		"id":"batch","deliverable":"Processed items","completion_criteria":"Every item is processed.",
 		"topology":queue_document(1),"dependencies":[]
 	}}]});
 	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
-	let plan = Plan {
-		conductor: VecDeque::from([
-			call("goal_propose", json!({"goal":"Process every item."})),
-			call("task_plan_apply", json!({"document":document.to_string()})),
-		]),
-		..Plan::default()
-	};
+	plan.conductor = VecDeque::from([
+		call("goal_propose", json!({"goal":"Process every item."})),
+		call("task_plan_apply", json!({"document":document.to_string()})),
+	]);
 	scenario.respond_with(serve(Arc::new(Mutex::new(plan))));
 	let worker = worker(&scenario);
 	let store = &scenario.runtime.store;
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
 	let inputs = loop {
 		let inputs = store.run_inputs(&TEST_FIXTURE, scenario.run).await.unwrap();
-		if inputs.iter().any(|i| i.content == "Task batch finished.") {
+		let result = inputs.iter().any(|i| {
+			if pass_to_participant {
+				i.content == "Collected result 1." && i.idempotency_key.starts_with("team-notice:")
+			} else {
+				i.content
+					.starts_with(r#"Work Queue "big" item "i01" did not settle:"#)
+					&& i.content.contains("The item cannot be done.")
+			}
+		});
+		if result
+			&& inputs
+				.iter()
+				.any(|i| i.content.starts_with(r#"Work Queue "big" wave "#))
+		{
 			break inputs;
 		}
 		assert!(
@@ -414,6 +451,10 @@ async fn planned_queue_notices_bind_messages_in_the_conductors_thread(
 		tick(&worker).await;
 	};
 	let card = scenario.card().await;
+	assert_eq!(
+		card["task_plan"]["plan"]["entries"]["batch"]["execution"], "finished",
+		"{card}"
+	);
 	let team: Uuid = serde_json::from_value(card["task_plan"]["cards"]["batch"].clone()).unwrap();
 	assert_ne!(team, scenario.thread);
 	let home = store
@@ -720,13 +761,26 @@ async fn responses_given_before_the_first_pass_still_count(
 	// B8: a never-evaluated queue read only the last 5 s, so the responses its
 	// items gave since they started were dropped when the first pass came late.
 	let (s, _) = open_queue(&fixture, 10, None).await;
-	let mut done = 0;
-	while responses(&s).await < 4 {
-		done += 1;
-		settled(&s, done).await;
-	}
-	tokio::time::sleep(std::time::Duration::from_secs(6)).await;
-	evaluate(&s).await;
+	let first = item_runs(&s, &queue(&s).await).await;
+	assert_eq!(first.len(), 4);
+	settled(&s, 4).await;
+	assert_eq!(responses(&s).await, 4);
+	// A loaded host may take longer than the 60 s lookback to drive four
+	// items. Place the actual accepted responses six seconds before the
+	// first pass, outside a single evaluation interval but inside that cap.
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	};
+	let finished = Utc::now();
+	let stamp = Query::update()
+		.table(Alias::new("inference_attempts"))
+		.value("finished_at", Expr::value(finished))
+		.and_where(Expr::col("run_id").is_in(first.values().map(|run| Expr::value(run.id))))
+		.and_where(Expr::col("outcome").eq("accepted"))
+		.and_where(Expr::col("throttle_status").is_null())
+		.to_string(PostgresQueryBuilder);
+	exec(&s, &stamp).await;
+	evaluate_at(&s, finished + Span::seconds(6)).await;
 	let q = queue(&s).await;
 	assert_eq!(
 		n(&q, "current_concurrency"),

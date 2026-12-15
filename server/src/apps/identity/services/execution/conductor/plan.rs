@@ -742,6 +742,18 @@ pub(crate) struct TaskPlanSnapshot {
 	fields: BTreeMap<String, Value>,
 }
 
+impl TaskPlanSnapshot {
+	fn entries(&self) -> Option<&serde_json::Map<String, Value>> {
+		self.fields.get("plan")?["entries"].as_object()
+	}
+
+	fn set_activity(&mut self, mut activity: Vec<PlanTaskActivity>) {
+		let entries = self.entries();
+		activity.retain(|item| entries.is_some_and(|entries| entries.contains_key(&item.task)));
+		self.fields.insert("activity".into(), json!(activity));
+	}
+}
+
 pub(crate) async fn view(access: &mut Access, thread: Uuid) -> Result<TaskPlanSnapshot> {
 	view_with_timeout(access, thread, WHOLE_READ_TIMEOUT).await
 }
@@ -948,24 +960,9 @@ async fn view_state(
 		"observations".into(),
 		json!(observations(access, thread).await?),
 	);
-	let mut activity_value = json!(activity);
-	if let (Some(items), Some(entries)) = (
-		activity_value.as_array_mut(),
-		projection
-			.fields
-			.get("plan")
-			.and_then(|plan| plan.get("entries"))
-			.and_then(Value::as_object),
-	) {
-		items.retain(|item| {
-			item.get("task")
-				.and_then(Value::as_str)
-				.is_some_and(|id| entries.contains_key(id))
-		});
-	}
 	// Elapsed times let a Conductor tell a quiet team from a stuck one (#1418).
 	projection.fields.insert("now".into(), json!(now));
-	projection.fields.insert("activity".into(), activity_value);
+	projection.set_activity(activity);
 	Ok((projection, silent_node))
 }
 
@@ -3085,6 +3082,36 @@ mod tests {
 			"completion_criteria": "c",
 			"dependencies": dependencies
 		}, "execution": execution})
+	}
+
+	#[test]
+	fn plan_activity_only_exposes_tasks_in_the_readers_projection() {
+		let mut plan: ActivePlan = serde_json::from_value(json!({
+			"revision": 1,
+			"entries": {
+				"private": entry("running", json!([])),
+				"shared": entry("finished", json!([]))
+			}
+		}))
+		.unwrap();
+		let activity: Vec<PlanTaskActivity> = serde_json::from_value(json!([
+			{"task": "private", "execution": "running", "started_seconds_ago": 90,
+				"queue": {"done": 2, "running": 1, "left": 3}},
+			{"task": "shared", "execution": "finished", "last_change_seconds_ago": 12}
+		]))
+		.unwrap();
+		filter_plan(&mut plan, &BTreeSet::from(["shared".into()]));
+		let mut snapshot = TaskPlanSnapshot {
+			playbooks: None,
+			fields: BTreeMap::from([("plan".into(), json!(plan))]),
+		};
+		snapshot.set_activity(activity);
+
+		let response = json!(snapshot);
+		let activity = response["activity"].as_array().unwrap();
+		assert_eq!(activity.len(), 1);
+		assert_eq!(activity[0]["task"], "shared");
+		assert_eq!(activity[0]["last_change_seconds_ago"], 12);
 	}
 
 	#[test]

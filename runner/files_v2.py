@@ -166,22 +166,27 @@ def publish_staged(state, staged, parent, name):
         mode = stat.S_IMODE(os.fstat(source).st_mode)
         target = os.open(local, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=parent)
         try:
-            while chunk := os.read(source, 1048576):
-                os.write(target, chunk)
-            os.fchmod(target, mode)
-            os.fsync(target)
-        finally:
-            os.close(target)
+            try:
+                while chunk := os.read(source, 1048576):
+                    remaining = memoryview(chunk)
+                    while remaining:
+                        written = os.write(target, remaining)
+                        if written <= 0:
+                            raise OSError(errno.EIO, 'staged file copy made no progress')
+                        remaining = remaining[written:]
+                os.fchmod(target, mode)
+                os.fsync(target)
+            finally:
+                os.close(target)
+            os.replace(local, name, src_dir_fd=parent, dst_dir_fd=parent)
+        except BaseException:
+            try:
+                os.unlink(local, dir_fd=parent)
+            except FileNotFoundError:
+                pass
+            raise
     finally:
         os.close(source)
-    try:
-        os.replace(local, name, src_dir_fd=parent, dst_dir_fd=parent)
-    except BaseException:
-        try:
-            os.unlink(local, dir_fd=parent)
-        except FileNotFoundError:
-            pass
-        raise
     os.unlink(staged, dir_fd=state)
 
 
