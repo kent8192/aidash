@@ -274,6 +274,29 @@ the lifetime of that ledger. They outlive the 30-day detail window.
 Measure write-ahead logs, replication, backups and table bloat separately.
 The local figures exclude them.
 
+## Rehearse an upgrade with a pending Run
+
+The paired evaluator uses one checkout for its settings and migration
+files. `--server-revision` identifies the executable used by an arm.
+For the upgrade test, use a separate disposable database and keep each
+executable with its own settings root and migration tree.
+
+1. Start from the pre-cache revision. Set `core.base_dir` to its
+   `server` directory and pass its `server/migrations` directory to
+   `manage migrate --migrations-dir`. Check that both cache tables are
+   absent. A newer schema invalidates the starting point.
+2. Start a Native Task with a tool approval. At the pending decision,
+   record the Run ID, revision and first Usage Record. Stop the old Node.
+3. Switch both paths to the candidate checkout. Keep the database,
+   identity, recovery directory and salt keys. Migrate as the owner twice.
+   Verify that each new migration applied once and the second invocation
+   applied nothing.
+4. Restart with the pilot enabled for the fixture model. Approve the
+   original tool call. Verify the same Run and first attempt, the original
+   rendering, the delivered answer and a gap for the missing predecessor.
+   A fresh Run on the selected model should use V5 and link its second
+   dispatch to its first. Compare the Tenant report with the CLI export.
+
 ## Roll out and roll back
 
 Apply migrations first. Keep all workers that may resume a new Run capable
