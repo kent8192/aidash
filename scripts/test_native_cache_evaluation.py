@@ -293,6 +293,32 @@ class AcceptanceTests(unittest.TestCase):
         self.assertEqual(result["performance"]["throughput"]["verdict"], "insufficient")
         self.assertEqual(result["cost"]["savings_goal"]["verdict"], "insufficient")
 
+    def test_unresolved_durations_do_not_make_the_candidate_look_faster(self):
+        for row in self.rows:
+            if row["job"]["arm"] == "candidate":
+                row["elapsed_ms"] = 0
+        next(r for r in self.rows if r["job"]["arm"] == "candidate")["shadow_us"] = 0
+        measured = self.score()["performance"]
+        for name in ("median_ms", "p95_ms", "shadow"):
+            with self.subTest(name=name):
+                self.assertEqual(measured[name]["verdict"], "insufficient")
+
+    def test_throughput_preserves_overlap_and_cannot_exceed_frozen_concurrency(self):
+        for arm in cache.ARMS:
+            jobs = [r for r in self.rows if r["job"]["arm"] == arm]
+            for index, row in enumerate(jobs):
+                start = index // 2 * 100
+                row["active_interval_ms"] = [start, start + 100]
+        measured = self.score()["performance"]["throughput"]
+        self.assertEqual(measured["control"], 20)
+        self.assertEqual(measured["candidate"], 20)
+        self.assertEqual(measured["verdict"], "pass")
+        # A third concurrent slot was never authorized by this manifest.
+        jobs[2]["active_interval_ms"] = [0, 100]
+        self.assertEqual(self.score()["performance"]["throughput"]["verdict"], "insufficient")
+        jobs[2]["active_interval_ms"] = [100, 101]
+        self.assertEqual(self.score()["performance"]["throughput"]["verdict"], "insufficient")
+
     def test_missing_charge_is_separate_from_complete_token_counts(self):
         row = self.rows[0]
         row["records"][0]["cost_nanocredits"] = None

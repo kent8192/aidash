@@ -333,24 +333,34 @@ def comparison(control, candidate, limit=100, higher=False):
                 verdict=verdict)
 
 
-def performance(arms):
+def performance(arms, concurrency):
     def latency(arm, tail=False):
         times = [r["elapsed_ms"] for r in arms[arm] if r["quality"]["verified"]]
-        if not times or None in times or (tail and len(times) < 20):
+        if not times or not all(times) or (tail and len(times) < 20):
             return None
         return sorted(times)[math.ceil(.95 * len(times)) - 1] if tail else statistics.median(times)
 
     def throughput(arm):
         # Campaign wall time cannot be recovered by summing concurrent durations.
-        times = [r.get("active_interval_ms") for r in arms[arm]]
-        if None in times:
-            return None
-        start = end = elapsed = 0
-        for left, right in sorted(times):
+        events = Counter()
+        for row in arms[arm]:
+            interval = row.get("active_interval_ms")
+            if interval is None:
+                return None
+            left, right = interval
             require(integer(left) and integer(right, left + 1), "invalid active interval")
-            start = max(left, end)
-            elapsed += max(right - start, 0)
-            end = max(right, end)
+            if right - left != row["elapsed_ms"]:
+                return None
+            events[left] += 1
+            events[right] -= 1
+        active = previous = elapsed = 0
+        for instant, change in sorted(events.items()):
+            if active:
+                elapsed += instant - previous
+            active += change
+            if active > concurrency:
+                return None
+            previous = instant
         successes = sum(r["quality"]["verified"] for r in arms[arm])
         return Fraction(successes * 1000, elapsed) if elapsed and successes else None
 
@@ -359,8 +369,8 @@ def performance(arms):
                 p95_ms=comparison(*(latency(arm, True) for arm in ARMS), 110),
                 throughput=comparison(*(throughput(arm) for arm in ARMS), 95, higher=True),
                 provider_ms={arm: complete_sum(r["provider_ms"] for r in arms[arm]) for arm in ARMS},
-                shadow=comparison(complete_sum(r["local_us"] for r in rows) or None,
-                                  complete_sum(r["shadow_us"] for r in rows) or None, 103))
+                shadow=comparison(complete_sum(r["local_us"] or None for r in rows),
+                                  complete_sum(r["shadow_us"] or None for r in rows), 103))
 
 
 def paired_bound(rows, metric, seed, confirmation):
@@ -449,7 +459,8 @@ def score(frozen, rows, fingerprint):
     return dict(protocol=PROTOCOL, stage=plan["stage"], design=design(plan), fingerprint=fingerprint,
                 units=sorted({t["unit"] for t in plan["tasks"].values()}),
                 inputs=sorted({t["input_sha256"] for t in plan["tasks"].values()}),
-                arms=reports, budget=budget, cost=cost, quality=quality(rows, arms, plan), performance=performance(arms))
+                arms=reports, budget=budget, cost=cost, quality=quality(rows, arms, plan),
+                performance=performance(arms, plan["concurrency"]))
 
 
 def main(argv=None):

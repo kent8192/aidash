@@ -154,9 +154,12 @@ completion or unknown charges leave cost per completion unavailable. Capture
 elapsed milliseconds, provider milliseconds, optional active wall-clock
 intervals for overlapping jobs, local processing microseconds without and
 with the shadow observer, and incremental storage bytes. Time both local
-paths against the same input without making a second inference. Missing
-intervals prevent a throughput claim. A p95 requires at least 20 verified
-durations per arm.
+paths against the same input without making a second inference. A zero
+duration lacks the resolution to certify that comparison. Use a common
+clock for the start and end of each active interval and record their
+difference as elapsed time. Throughput requires complete, consistent
+intervals within the declared concurrency of each arm. Overlapping jobs
+share wall time. A p95 requires at least 20 verified durations per arm.
 
 ## Roll out and roll back
 
