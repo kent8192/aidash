@@ -3363,7 +3363,7 @@ fn direct_thread(scratch_space_id: Uuid, title: &str) -> Thread {
 		.conducted(false)
 		.node_readable(false)
 		.card_number(Some(0))
-		.card_thread(None)
+		.card_thread_id(None)
 		.closed_at(None)
 		.root_failed_at(None)
 		.archived_at(None)
@@ -3513,6 +3513,7 @@ async fn native_migrations_build_a_fresh_schema_and_preserve_records_on_replay(
 		.unwrap();
 	assert_eq!(loaded.title, "After native migration");
 	assert_eq!(loaded.revision, 0);
+	assert_eq!(loaded.card_thread_id, None);
 }
 
 async fn assert_image_policies(pool: &PgPool) {
