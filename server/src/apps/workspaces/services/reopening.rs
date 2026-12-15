@@ -4,7 +4,10 @@
 use crate::{
 	Error, Result,
 	apps::{
-		execution::{models::RunInput, repositories::model_calls},
+		execution::{
+			models::RunInput,
+			repositories::{cache, model_calls},
+		},
 		identity::repositories::budgets,
 		workspaces::repositories::{conducted, goals},
 	},
@@ -260,7 +263,7 @@ async fn judge(f: &Federation, tenant: &str, thread: Uuid, id: Uuid) -> Result<(
 			response_format: None,
 			media_anchors: Default::default(),
 			content_parts: vec![],
-			cache_scope: None,
+			cache_scope: cache::model_call_scope(run.context.cache_pin, tenant),
 			cache_breakpoints: false,
 			disable_provider_transforms: false,
 			tool_choice_none: false,
@@ -321,9 +324,18 @@ async fn judge(f: &Federation, tenant: &str, thread: Uuid, id: Uuid) -> Result<(
 		)
 		.await?;
 		access.finish(Ok(())).await?;
+		let observation = cache::Observation::new(
+			&f.store,
+			&scope,
+			&aidash_application::ports::NoProgress,
+			&receipt,
+			&request,
+			None,
+		)
+		.await;
 		let response = tokio::time::timeout(
 			timeout,
-			provider.infer(request, &aidash_application::ports::NoProgress),
+			provider.infer(request, &observation),
 		)
 		.await
 		.map_err(|_| aidash_application::Error::SemanticUnavailable)
@@ -333,6 +345,9 @@ async fn judge(f: &Federation, tenant: &str, thread: Uuid, id: Uuid) -> Result<(
 			Ok(r) => Some(r),
 			Err(e) => e.terminal_usage(),
 		};
+		observation
+			.record(&f.store, &scope, observed.map(|r| &r.reported))
+			.await;
 		let judgment = match &response {
 			Ok(answer) if answer.tool_calls.is_empty() => parse(&answer.text),
 			_ => None,

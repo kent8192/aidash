@@ -56,6 +56,17 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 	{
 		use super::{oidc, tenant_administration as a};
 		use views::tenant_administration as v;
+		contracts.path(document, v::cache_diagnostics, &["String"])?;
+		contracts.query::<_, crate::apps::operations::services::diagnostics::cache::Filters>(
+			document,
+			v::cache_diagnostics,
+		)?;
+		contracts.response::<_, aidash_domain::provider::cache::report::Report>(
+			document,
+			v::cache_diagnostics,
+			200,
+			"application/json",
+		)?;
 		contracts.path(document, v::registrations, &["String"])?;
 		contracts.query::<_, oidc::AdminMappingPage>(document, v::registrations)?;
 		contracts.response::<_, Vec<a::TenantRegistration>>(

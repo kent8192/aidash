@@ -149,8 +149,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		"core_operations" => Link("area_id", Area),
 		"core_runs" | "egress_run_revocations" | "stints" => Link("run_id", Run),
 		"model_calls" => Node("node"),
-		"cache_diagnostics" | "cache_daily" => Link("run_id", Run),
-		"inference_usage" => Either("run_id", Run, "model_call_id", ModelCall),
+		"cache_diagnostics" | "cache_daily" | "inference_usage" => Either("run_id", Run, "model_call_id", ModelCall),
 		"delegations"
 		| "memory_task_participants"
 		| "generation_remote_intents" => Link("task_id", Task),

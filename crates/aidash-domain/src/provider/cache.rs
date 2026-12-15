@@ -23,6 +23,7 @@ pub const DAILY_DAYS: i64 = 180;
 	schemars::JsonSchema,
 )]
 #[serde(rename_all = "snake_case")]
+#[schemars(rename = "NativeCacheCause")]
 pub enum Cause {
 	Initial,
 	NewInput,
@@ -206,6 +207,7 @@ pub struct Counter {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[schemars(rename = "NativeCacheVerdict")]
 pub enum Verdict {
 	Pass,
 	Miss,
@@ -213,6 +215,7 @@ pub enum Verdict {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[schemars(rename = "NativeCacheRate")]
 pub struct Rate {
 	pub numerator: u64,
 	pub denominator: u64,
@@ -371,6 +374,58 @@ impl Totals {
 mod tests {
 	use super::*;
 	use rstest::rstest;
+
+	#[rstest]
+	fn widest_attempt_witness_fits_the_four_kib_detail_budget() {
+		let digest = [u8::MAX; 32];
+		let seal = Seal {
+			bytes: u64::MAX,
+			digest,
+		};
+		let maximum = Some(u64::MAX);
+		let diagnostic = Diagnostic {
+			snapshot: Snapshot {
+				key_version: u32::MAX,
+				memory_role: Some(MemoryRole::ExtractVersionedSource),
+				input_format: Some(super::super::InputFormat::Responses),
+				route: digest,
+				session: digest,
+				instructions: seal.clone(),
+				prologue: seal.clone(),
+				tools: seal.clone(),
+				capability_index: digest,
+				skills: digest,
+				initial: seal.clone(),
+				history: seal,
+				tail_bytes: u64::MAX,
+				tail_digest: digest,
+				summary_bytes: u64::MAX,
+				compactions: u64::MAX,
+				generation: u64::MAX,
+				media_epoch: u64::MAX,
+				fallback: false,
+			},
+			evidence: Evidence {
+				previous: Some(Uuid::nil()),
+				elapsed_ms: maximum,
+				cause: Cause::CompatibilityFallback,
+				divergence: Some(Section::CapabilityIndex),
+				required_bytes: maximum,
+				preserved_bytes: maximum,
+				violation: false,
+				identical_input: false,
+				eligible_tokens: maximum,
+				reused_tokens: maximum,
+				lost_tokens: maximum,
+				uncertain_output_tokens: maximum,
+				input_upper_bound: maximum,
+				eligible_upper_bound: maximum,
+				pre_dispatch_rejection: false,
+			},
+		};
+		let bytes = serde_json::to_vec(&diagnostic).unwrap().len();
+		assert!(bytes <= 4096, "diagnostic grew to {bytes} bytes");
+	}
 
 	#[rstest]
 	#[case(true, 20000, 6000, Some(6000), Cause::ProviderMiss)]

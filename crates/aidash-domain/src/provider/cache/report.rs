@@ -9,8 +9,9 @@ use uuid::Uuid;
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Row {
-	pub run_id: Uuid,
-	pub agent_id: String,
+	/// A Node-owned Model Call can have several sources and no owning Run.
+	pub run_id: Option<Uuid>,
+	pub agent_id: Option<String>,
 	pub model_id: String,
 	pub model_version: String,
 	pub purpose: String,
@@ -31,6 +32,7 @@ pub struct Row {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[schemars(rename = "NativeCacheBreakdown")]
 pub struct Breakdown {
 	pub attempts: u64,
 	pub diagnostics: u64,
@@ -47,6 +49,7 @@ pub struct Breakdown {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[schemars(rename = "NativeCacheReport")]
 pub struct Report {
 	pub overall: Breakdown,
 	pub by_purpose: BTreeMap<String, Breakdown>,
@@ -137,9 +140,11 @@ impl Bucket {
 	}
 }
 
+type Group = (Option<Uuid>, Option<String>, String, String);
+
 #[derive(Default)]
 pub struct Builder {
-	groups: BTreeMap<(Uuid, String, String, String), Bucket>,
+	groups: BTreeMap<Group, Bucket>,
 }
 
 fn breakdowns<K: Ord>(map: BTreeMap<K, Totals>) -> BTreeMap<K, Breakdown> {
@@ -165,8 +170,12 @@ impl Builder {
 			overall.merge(&totals);
 			by_purpose.entry(purpose).or_default().merge(&totals);
 			by_model.entry(model).or_default().merge(&totals);
-			by_agent.entry(agent).or_default().merge(&totals);
-			by_run.entry(run).or_default().merge(&totals);
+			if let Some(agent) = agent {
+				by_agent.entry(agent).or_default().merge(&totals);
+			}
+			if let Some(run) = run {
+				by_run.entry(run).or_default().merge(&totals);
+			}
 		}
 		Report {
 			overall: overall.breakdown(),
@@ -184,6 +193,42 @@ mod tests {
 	use crate::provider::cache::Verdict;
 	use rstest::rstest;
 	use serde_json::json;
+
+	#[rstest]
+	fn tenant_totals_include_node_scoped_calls_without_inventing_a_run_or_agent() {
+		let mut report = Builder::default();
+		for (run_id, agent_id, purpose, input, reads) in [
+			(
+				Some(Uuid::nil()),
+				Some("reader"),
+				"main",
+				Some(100),
+				Some(95),
+			),
+			(None, None, "auxiliary", Some(100), Some(0)),
+			(None, None, "auxiliary", None, None),
+		] {
+			report.add(
+				serde_json::from_value(json!({
+					"run_id":run_id, "agent_id":agent_id, "purpose":purpose, "model_id":"luna",
+					"model_version":"1", "input_tokens":input, "cache_read_tokens":reads
+				}))
+				.unwrap(),
+			);
+		}
+		let r = report.finish();
+		assert_eq!(r.overall.attempts, 3);
+		assert_eq!(r.overall.hit.numerator, 95);
+		assert_eq!(r.overall.hit.denominator, 200);
+		assert_eq!(r.overall.hit.unknown, 1);
+		assert_eq!(r.overall.hit.verdict, Verdict::Insufficient);
+		assert_eq!(r.by_purpose["auxiliary"].attempts, 2);
+		assert_eq!(r.by_model["luna@1"], r.overall);
+		assert_eq!(r.by_run.len(), 1);
+		assert_eq!(r.by_agent.len(), 1);
+		assert_eq!(r.by_agent["reader"].hit.rate, Some(0.95));
+		assert_eq!(r.by_run[&Uuid::nil()], r.by_agent["reader"]);
+	}
 
 	#[rstest]
 	fn report_pools_attempts_without_double_counting_expired_witnesses() {

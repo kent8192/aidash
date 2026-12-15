@@ -2818,7 +2818,9 @@ impl aidash_application::ports::registry::workbench::sandbox::admission::Sandbox
 				"Workbench tests do not support Tenant Provider Credentials".into(),
 			));
 		}
-		let provider = aidash_integrations::inference::provider(
+		// Unsalted Workbench requests retain their original wire format.
+		// Supply keys for a private diagnostic MAC on the executing Node.
+		let provider = aidash_integrations::inference::salted_provider(
 			self.clients.clone(),
 			model.clone(),
 			self.keyless.clone(),
@@ -2826,6 +2828,7 @@ impl aidash_application::ports::registry::workbench::sandbox::admission::Sandbox
 				tenant: tenant.to_owned(),
 				..Default::default()
 			},
+			self.store.cache_salt.clone(),
 		)?;
 		Ok(Arc::new(
 			crate::apps::execution::repositories::model_calls::WorkbenchProvider {

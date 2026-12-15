@@ -196,6 +196,8 @@ pub(crate) struct Auxiliary<'a> {
 pub(crate) struct Attempt {
 	pub id: Uuid,
 	pub call: Uuid,
+	pub run: Option<Uuid>,
+	pub purpose: Purpose,
 }
 
 pub(crate) async fn start_auxiliary(
@@ -263,7 +265,12 @@ pub(crate) async fn start_auxiliary(
 	.execute(&mut *tx)
 	.await?;
 
-	Ok(Attempt { id, call })
+	Ok(Attempt {
+		id,
+		call,
+		run,
+		purpose,
+	})
 }
 
 /// Resume the same logical call while allocating a new physical attempt.
@@ -484,9 +491,12 @@ impl aidash_application::ports::ModelProvider for WorkbenchProvider {
 				Ok((attempt, charge))
 			})
 			.await?;
+		let observation =
+			super::cache::Observation::new(&self.store, &scope, progress, &attempt, &request, None)
+				.await;
 		let result = tokio::time::timeout(
 			WORKBENCH_MODEL_TIMEOUT,
-			self.provider.infer(request, progress),
+			self.provider.infer(request, &observation),
 		)
 		.await
 		.unwrap_or_else(|_| {
@@ -497,6 +507,9 @@ impl aidash_application::ports::ModelProvider for WorkbenchProvider {
 			))
 		});
 		let usage = model_calls::usage(&result);
+		observation
+			.record(&self.store, &scope, reported(&usage))
+			.await;
 		self.store
 			.control_pool
 			.atomic(&scope, async |tx| {

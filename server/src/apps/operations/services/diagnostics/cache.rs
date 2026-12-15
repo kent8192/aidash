@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
+#[schemars(rename = "NativeCacheFilters")]
 pub struct Filters {
 	pub model: Option<String>,
 	pub version: Option<String>,
@@ -95,7 +96,9 @@ impl Filters {
 				Alias::new("u"),
 			)
 			.join(
-				JoinType::InnerJoin,
+				// Memory and Workbench calls may belong to a Node alone.
+				// Keep their usage in Tenant, purpose and model totals.
+				JoinType::LeftJoin,
 				TableRef::table_alias(Alias::new("task_executions"), Alias::new("r")),
 				Expr::col(("u", "run_id"))
 					.equals(("r", "id"))

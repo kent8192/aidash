@@ -16,7 +16,10 @@ use super::{
 };
 use crate::{
 	apps::{
-		execution::{models::subnode_journal::batch, repositories::model_calls},
+		execution::{
+			models::subnode_journal::batch,
+			repositories::{cache, model_calls},
+		},
 		identity::repositories::{budgets, goal_judge},
 		workspaces::repositories::goals,
 	},
@@ -776,9 +779,18 @@ async fn run_item_goal_judge(
 			prepared.tenant.clone(),
 			None,
 		)?;
+		let observation = cache::Observation::new(
+			&f.store,
+			&prepared.scope,
+			&aidash_application::ports::NoProgress,
+			&prepared.receipt,
+			&prepared.request,
+			None,
+		)
+		.await;
 		let response = tokio::time::timeout(
 			prepared.timeout,
-			provider.infer(prepared.request, &aidash_application::ports::NoProgress),
+			provider.infer(prepared.request, &observation),
 		)
 		.await
 		.map_err(|_| aidash_application::Error::SemanticUnavailable)
@@ -788,6 +800,9 @@ async fn run_item_goal_judge(
 			Ok(r) => Some(r),
 			Err(e) => e.terminal_usage(),
 		};
+		observation
+			.record(&f.store, &prepared.scope, observed.map(|r| &r.reported))
+			.await;
 
 		f.store
 			.control_pool
@@ -865,7 +880,7 @@ async fn prepare_judge_call(
 			response_format: None,
 			content_parts: vec![],
 			media_anchors: Default::default(),
-			cache_scope: None,
+			cache_scope: cache::model_call_scope(judge_run.context.cache_pin, &tenant),
 			cache_breakpoints: false,
 			disable_provider_transforms: true,
 			tool_choice_none: false,

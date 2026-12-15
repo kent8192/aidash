@@ -1,6 +1,42 @@
 use serde_json::json;
 
 #[rstest::rstest]
+fn tenant_cache_diagnostics_publish_all_filters_and_the_redacted_response() {
+	let document =
+		serde_json::to_value(aidash_server::config::openapi::openapi().unwrap()).unwrap();
+	let operation = &document["paths"]["/api/tenants/{tenant}/cache-diagnostics"]["get"];
+	assert_eq!(operation["security"], json!([{"bearer_auth": []}]));
+	let mut names: Vec<_> = operation["parameters"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter(|p| p["in"] == "query")
+		.map(|p| p["name"].as_str().unwrap())
+		.collect();
+	names.sort_unstable();
+	assert_eq!(
+		names,
+		[
+			"agent", "from", "model", "purpose", "run", "through", "version"
+		]
+	);
+	assert_eq!(
+		operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+		"#/components/schemas/NativeCacheReport"
+	);
+	let schemas = &document["components"]["schemas"];
+	for key in ["overall", "by_agent", "by_model", "by_purpose", "by_run"] {
+		assert!(schemas["NativeCacheReport"]["properties"][key].is_object());
+	}
+	for key in ["hit", "reuse", "preservation", "coverage"] {
+		assert!(schemas["NativeCacheBreakdown"]["properties"][key].is_object());
+	}
+	for key in ["digest", "snapshot", "body", "instructions", "previous"] {
+		assert!(schemas["NativeCacheBreakdown"]["properties"][key].is_null());
+	}
+}
+
+#[rstest::rstest]
 fn policy_management_routes_publish_authenticated_typed_contracts() {
 	let document =
 		serde_json::to_value(aidash_server::config::openapi::openapi().unwrap()).unwrap();

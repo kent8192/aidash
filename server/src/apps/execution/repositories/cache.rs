@@ -21,12 +21,41 @@ use uuid::Uuid;
 
 use super::super::models::cache::{CacheDaily, CacheDiagnostic, cache_purpose};
 
+mod observation;
+pub(crate) use observation::{Observation, model_call_scope};
+
+/// Work outside a Run can compare retries within its own logical Model Call.
+/// Two independent Node-owned calls never inherit each other's prefix.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Chain {
+	Run(Uuid),
+	Call(Uuid),
+}
+
+impl Chain {
+	fn predicate(self) -> SimpleExpr {
+		match self {
+			Self::Run(id) => Expr::col(("u", "run_id")).eq(Expr::value(id)),
+			Self::Call(id) => Expr::col(("u", "run_id"))
+				.is_null()
+				.and(Expr::col(("u", "model_call_id")).eq(Expr::value(id))),
+		}
+	}
+
+	fn columns(self) -> (Option<Uuid>, Option<Uuid>) {
+		match self {
+			Self::Run(id) => (Some(id), None),
+			Self::Call(id) => (None, Some(id)),
+		}
+	}
+}
+
 /// Read the owning Usage Record through RLS and bind the timestamp to dispatch.
 /// A mismatched Run, Tenant or attempt never creates a row.
 async fn owner(
 	scope: &TenancyScope,
 	tx: &mut dyn TransactionExecutor,
-	run: Uuid,
+	chain: Chain,
 	attempt: Uuid,
 ) -> Result<(String, DateTime<Utc>)> {
 	let tenant = scope
@@ -35,9 +64,9 @@ async fn owner(
 	let row = native::query(
 		&Query::select()
 			.columns(["tenant", "created_at"].map(Alias::new))
-			.from(Alias::new("inference_usage"))
+			.from_as(Alias::new("inference_usage"), Alias::new("u"))
 			.and_where(Expr::col("tenant").eq(Expr::value(tenant.as_ref())))
-			.and_where(Expr::col("run_id").eq(Expr::value(run)))
+			.and_where(chain.predicate())
 			.and_where(Expr::col("attempt_id").eq(Expr::value(attempt)))
 			.to_string(PostgresQueryBuilder),
 	)
@@ -55,7 +84,7 @@ impl Store {
 		purpose: UsagePurpose,
 		role: Option<Purpose>,
 	) -> Result<Previous> {
-		self.previous_request(scope, run, attempt, purpose, role, None)
+		self.previous_request(scope, Chain::Run(run), attempt, purpose, role, None)
 			.await
 	}
 
@@ -68,7 +97,7 @@ impl Store {
 	) -> Result<Previous> {
 		self.previous_request(
 			scope,
-			run,
+			Chain::Run(run),
 			attempt,
 			UsagePurpose::Auxiliary,
 			Some(Purpose::MemoryRole),
@@ -80,14 +109,14 @@ impl Store {
 	async fn previous_request(
 		&self,
 		scope: &TenancyScope,
-		run: Uuid,
+		chain: Chain,
 		attempt: Uuid,
 		purpose: UsagePurpose,
 		role: Option<Purpose>,
 		memory_role: Option<MemoryRole>,
 	) -> Result<Previous> {
 		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
-		let (tenant, now) = owner(scope, tx.as_mut(), run, attempt).await?;
+		let (tenant, now) = owner(scope, tx.as_mut(), chain, attempt).await?;
 		let mut select = Query::select();
 		select
 			.columns(
@@ -101,7 +130,7 @@ impl Store {
 				Expr::col(("d", "attempt_id")).equals(("u", "attempt_id")),
 			)
 			.and_where(Expr::col(("u", "tenant")).eq(Expr::value(tenant)))
-			.and_where(Expr::col(("u", "run_id")).eq(Expr::value(run)))
+			.and_where(chain.predicate())
 			.and_where(cache_purpose().eq(Expr::value(purpose.as_str())))
 			.and_where(
 				Expr::col(("u", "rejection_class")).is_null().or(Expr::col((
@@ -177,8 +206,20 @@ impl Store {
 		attempt: Uuid,
 		diagnostic: &Diagnostic,
 	) -> Result<()> {
+		self.record_attempt_diagnostic(scope, Chain::Run(run), attempt, diagnostic)
+			.await
+	}
+
+	async fn record_attempt_diagnostic(
+		&self,
+		scope: &TenancyScope,
+		chain: Chain,
+		attempt: Uuid,
+		diagnostic: &Diagnostic,
+	) -> Result<()> {
 		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
-		let (tenant, created_at) = owner(scope, tx.as_mut(), run, attempt).await?;
+		let (tenant, created_at) = owner(scope, tx.as_mut(), chain, attempt).await?;
+		let (run, call) = chain.columns();
 		if created_at <= Utc::now() - Duration::days(DETAIL_DAYS) {
 			return Err(Error::Invalid("expired prompt cache evidence".into()));
 		}
@@ -186,6 +227,7 @@ impl Store {
 			.attempt_id(attempt)
 			.tenant(tenant)
 			.run_id(run)
+			.model_call_id(call)
 			.created_at(created_at)
 			.body(Json(serde_json::to_value(diagnostic)?))
 			.finish();
@@ -211,7 +253,17 @@ impl Store {
 		tx.execute(&sql, convert_values(values)).await?;
 		let due = native::query(
 			&Query::select()
-				.columns(["attempt_id", "run_id", "tenant", "created_at", "body"].map(|c| ("d", c)))
+				.columns(
+					[
+						"attempt_id",
+						"run_id",
+						"model_call_id",
+						"tenant",
+						"created_at",
+						"body",
+					]
+					.map(|c| ("d", c)),
+				)
 				.columns(
 					[
 						"model_id",
@@ -256,9 +308,13 @@ impl Store {
 			{
 				continue;
 			}
-			let key: (String, Uuid, DateTime<Utc>, String, String, String) = (
+			let chain = match row.try_get::<Option<Uuid>>("run_id")? {
+				Some(run) => Chain::Run(run),
+				None => Chain::Call(row.try_get("model_call_id")?),
+			};
+			let key: (String, Chain, DateTime<Utc>, String, String, String) = (
 				row.try_get("tenant")?,
-				row.try_get("run_id")?,
+				chain,
 				day,
 				row.try_get("model_id")?,
 				row.try_get("model_version")?,
@@ -278,11 +334,13 @@ impl Store {
 				totals.summary_bytes += d.snapshot.summary_bytes;
 			}
 		}
-		for ((tenant, run, day, model, version, purpose), totals) in groups {
+		for ((tenant, chain, day, model, version, purpose), totals) in groups {
+			let (run, call) = chain.columns();
 			let item = CacheDaily::build()
 				.id(Uuid::now_v7())
 				.tenant(tenant)
-				.run(run)
+				.run_id(run)
+				.model_call_id(call)
 				.created_at(day)
 				.model_id(model)
 				.model_version(version)

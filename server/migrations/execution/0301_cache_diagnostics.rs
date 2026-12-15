@@ -12,7 +12,8 @@ pub(super) fn migration() -> Migration {
 					.with_not_null(true)
 					.with_primary_key(true),
 				ColumnDefinition::new("tenant", FieldType::Text).with_not_null(true),
-				ColumnDefinition::new("run_id", FieldType::Uuid).with_not_null(true),
+				ColumnDefinition::new("run_id", FieldType::Uuid),
+				ColumnDefinition::new("model_call_id", FieldType::Uuid),
 				ColumnDefinition::new("created_at", FieldType::TimestampTz).with_not_null(true),
 				ColumnDefinition::new("body", FieldType::Jsonb).with_not_null(true),
 			],
@@ -28,7 +29,8 @@ pub(super) fn migration() -> Migration {
 					.with_not_null(true)
 					.with_primary_key(true),
 				ColumnDefinition::new("tenant", FieldType::Text).with_not_null(true),
-				ColumnDefinition::new("run_id", FieldType::Uuid).with_not_null(true),
+				ColumnDefinition::new("run_id", FieldType::Uuid),
+				ColumnDefinition::new("model_call_id", FieldType::Uuid),
 				ColumnDefinition::new("created_at", FieldType::TimestampTz).with_not_null(true),
 				ColumnDefinition::new("model_id", FieldType::Text).with_not_null(true),
 				ColumnDefinition::new("model_version", FieldType::Text).with_not_null(true),

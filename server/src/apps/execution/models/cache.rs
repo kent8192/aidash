@@ -1,4 +1,4 @@
-//! Prompt-free attempt evidence and immutable daily sums. Both follow Run deletion.
+//! Prompt-free evidence follows its owning Run or independent Model Call.
 use chrono::{DateTime, Utc};
 use reinhardt::db::{associations::ForeignKeyField, orm::Json};
 use reinhardt::model;
@@ -12,8 +12,10 @@ pub struct CacheDiagnostic {
 	pub attempt_id: Uuid,
 	#[field(field_type = "text")]
 	pub tenant: String,
-	#[field]
-	pub run_id: Uuid,
+	#[field(null = true)]
+	pub run_id: Option<Uuid>,
+	#[field(null = true)]
+	pub model_call_id: Option<Uuid>,
 	#[field]
 	pub created_at: DateTime<Utc>,
 	#[field]
@@ -33,9 +35,12 @@ pub struct CacheDaily {
 		db_constraint = "cache_daily_task_executions_fkey",
 		db_index = false,
 		on_delete = Cascade,
-		on_update = Restrict
+		on_update = Restrict,
+		null = true
 	)]
 	pub run: ForeignKeyField<crate::apps::execution::models::Run>,
+	#[field(null = true)]
+	pub model_call_id: Option<Uuid>,
 	#[field]
 	pub created_at: DateTime<Utc>,
 	#[field(field_type = "text")]

@@ -2457,9 +2457,9 @@ async fn tenant_administration_works_without_a_tenant_binding(
 			"INSERT INTO inference_usage
 			 (attempt_id, tenant, lease_token, response_epoch, model_id, model_version,
 			  projection_version, harness_contract, estimator, estimator_version, estimated_tokens,
-			  estimate_confidence, purpose, outcome, completed_at, model_call_id, input_tokens)
+			  estimate_confidence, purpose, outcome, completed_at, model_call_id, input_tokens, cache_read_tokens)
 			 VALUES ($1, 'acme', $1, 0, 'fixture', '1', 3, 1, 'bytes', 1, 32,
-			  'conservative', 'auxiliary', 'completed', now(), $2, $3)",
+			  'conservative', 'auxiliary', 'completed', now(), $2, $3, $3 / 2)",
 		)
 		.bind(Uuid::new_v4())
 		.bind(call_id)
@@ -2487,6 +2487,35 @@ async fn tenant_administration_works_without_a_tenant_binding(
 		json!([{"purpose":"workbench_test","calls":1,"input_tokens":32,
 			"output_tokens":null,"cost_nanocredits":null}])
 	);
+
+	// The same Node-owned call contributes both physical attempts exactly
+	// once. It cannot be assigned to any of the Tenant's Runs or Agents.
+	let (status, cache) = call(
+		"alice-session",
+		&alice_context,
+		"GET",
+		"/api/tenants/acme/cache-diagnostics?model=fixture&purpose=auxiliary",
+	)
+	.await;
+	assert_eq!(status, 200, "{cache}");
+	assert_eq!(cache["overall"]["attempts"], 2);
+	assert_eq!(cache["overall"]["hit"]["numerator"], 16);
+	assert_eq!(cache["overall"]["hit"]["denominator"], 32);
+	assert_eq!(cache["overall"]["hit"]["rate"], 0.5);
+	assert_eq!(cache["by_agent"], json!({}));
+	assert_eq!(cache["by_run"], json!({}));
+	assert_eq!(cache["by_purpose"]["auxiliary"], cache["overall"]);
+	assert_eq!(cache["by_model"]["fixture@1"], cache["overall"]);
+	assert_eq!(cache["overall"]["preservation"]["verdict"], "insufficient");
+	let (status, filtered) = call(
+		"alice-session",
+		&alice_context,
+		"GET",
+		"/api/tenants/acme/cache-diagnostics?model=fixture&purpose=auxiliary&agent=reader",
+	)
+	.await;
+	assert_eq!(status, 200, "{filtered}");
+	assert_eq!(filtered["overall"]["attempts"], 0);
 
 	let (status, cache) = call(
 		"alice-session",

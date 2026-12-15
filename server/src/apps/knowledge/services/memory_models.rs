@@ -1262,22 +1262,13 @@ impl Models {
 				.await
 			})
 			.await?;
-		let observation = cache::Observation::new(
+		let observation = crate::apps::execution::repositories::cache::Observation::new(
 			&self.store,
 			&scope,
 			progress,
-			self.work_run,
-			model_call.id,
-			cache_scope.or_else(|| {
-				self.store
-					.cache_salt
-					.as_ref()
-					.map(|keys| aidash_domain::projection::CacheScope {
-						tenant: tenant.clone(),
-						key_version: keys.current(),
-					})
-			}),
-			role,
+			&model_call,
+			&request,
+			Some(role),
 		)
 		.await;
 		let response = tokio::time::timeout(
