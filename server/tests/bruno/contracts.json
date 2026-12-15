@@ -78534,5 +78534,332 @@
     },
     "source": "server/src/apps/workspaces/views/duty_events.rs",
     "uuid_parameters": ["event", "id"]
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "tenant-cache-diagnostics",
+    "path": "/api/tenants/{tenant}/cache-diagnostics",
+    "query_parameters": [
+      "agent",
+      "from",
+      "model",
+      "purpose",
+      "run",
+      "through",
+      "version"
+    ],
+    "responses": {
+      "200": {
+        "definitions": {
+          "NativeCacheBreakdown": {
+            "properties": {
+              "attempts": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "causes": {
+                "additionalProperties": false,
+                "properties": {
+                  "authorization": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "compaction": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "compatibility_fallback": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "head_rebase": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "image_compaction": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "initial": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "key_rotation": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "new_input": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "provider_miss": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "route_change": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "unexpected_head": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "unexpected_history": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "unexpected_routing": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "unknown": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "type": "object"
+              },
+              "coverage": {
+                "format": "double",
+                "type": ["number", "null"]
+              },
+              "diagnostics": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "hit": {
+                "$ref": "#/components/schemas/NativeCacheRate"
+              },
+              "lost_tokens": {
+                "additionalProperties": false,
+                "properties": {
+                  "authorization": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "compaction": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "compatibility_fallback": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "head_rebase": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "image_compaction": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "initial": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "key_rotation": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "new_input": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "provider_miss": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "route_change": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "unexpected_head": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "unexpected_history": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "unexpected_routing": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "unknown": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "type": "object"
+              },
+              "pre_dispatch_rejections": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "preservation": {
+                "$ref": "#/components/schemas/NativeCacheRate"
+              },
+              "reuse": {
+                "$ref": "#/components/schemas/NativeCacheRate"
+              },
+              "summary_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "uncertain_output_tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "unknown_loss": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "attempts",
+              "diagnostics",
+              "pre_dispatch_rejections",
+              "coverage",
+              "hit",
+              "reuse",
+              "preservation",
+              "causes",
+              "lost_tokens",
+              "unknown_loss",
+              "uncertain_output_tokens",
+              "summary_bytes"
+            ],
+            "type": "object"
+          },
+          "NativeCacheRate": {
+            "properties": {
+              "denominator": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "lower_bound": {
+                "format": "double",
+                "type": ["number", "null"]
+              },
+              "numerator": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "rate": {
+                "format": "double",
+                "type": ["number", "null"]
+              },
+              "unknown": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "upper_bound": {
+                "format": "double",
+                "type": ["number", "null"]
+              },
+              "verdict": {
+                "$ref": "#/components/schemas/NativeCacheVerdict"
+              }
+            },
+            "required": [
+              "numerator",
+              "denominator",
+              "unknown",
+              "rate",
+              "lower_bound",
+              "upper_bound",
+              "verdict"
+            ],
+            "type": "object"
+          },
+          "NativeCacheReport": {
+            "properties": {
+              "by_agent": {
+                "additionalProperties": {
+                  "$ref": "#/components/schemas/NativeCacheBreakdown"
+                },
+                "type": "object"
+              },
+              "by_model": {
+                "additionalProperties": {
+                  "$ref": "#/components/schemas/NativeCacheBreakdown"
+                },
+                "type": "object"
+              },
+              "by_purpose": {
+                "additionalProperties": {
+                  "$ref": "#/components/schemas/NativeCacheBreakdown"
+                },
+                "type": "object"
+              },
+              "by_run": {
+                "additionalProperties": {
+                  "$ref": "#/components/schemas/NativeCacheBreakdown"
+                },
+                "type": "object"
+              },
+              "overall": {
+                "$ref": "#/components/schemas/NativeCacheBreakdown"
+              }
+            },
+            "required": [
+              "overall",
+              "by_purpose",
+              "by_model",
+              "by_agent",
+              "by_run"
+            ],
+            "type": "object"
+          },
+          "NativeCacheVerdict": {
+            "enum": ["pass", "miss", "insufficient"],
+            "type": "string"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/NativeCacheReport"
+        }
+      }
+    },
+    "source": "server/src/apps/identity/views/tenant_administration.rs",
+    "uuid_parameters": []
   }
 ]
