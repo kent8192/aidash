@@ -1196,6 +1196,9 @@ impl State {
 				.node_migrations
 				.apply(event)
 				.map_err(Refusal::Invalid)?,
+			// Progress carries no lifecycle fields (ADR 0218), so a stop still
+			// records the wait reasons and history it writes for stopped items.
+			ItemsAdvanced(progress) => self.advance_items(progress, now)?,
 			_ if self.stopped.is_some() => return Err(Refusal::Stopped),
 			WorkMigrated { record, document } => {
 				if self.topology.is_none()
@@ -1222,7 +1225,6 @@ impl State {
 				return Ok((notices, vec![]));
 			}
 			TopologyApplied(applied) => self.replace(applied, now)?,
-			ItemsAdvanced(progress) => self.advance_items(progress, now)?,
 			PlaybookInstructions { instructions } => {
 				let document = self.document()?;
 				if instructions

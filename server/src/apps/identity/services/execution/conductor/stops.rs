@@ -189,7 +189,28 @@ pub(crate) async fn close_for_cancelled_run(
 	let Some(thread) = thread else {
 		return Ok(());
 	};
-	let reason = "The Conductor Run was cancelled.";
+	stop_thread_and_planned_subnodes(
+		tx,
+		store,
+		thread,
+		"The Conductor Run was cancelled.",
+		&format!("parent-stop:{run}"),
+	)
+	.await
+}
+
+/// Records `Stop::Parent` in the Journal of `thread` and of every Subnode its
+/// Task Plan started, so `decide` cancels their items (started or not), Item
+/// Tasks, Participant Tasks and Runs in the same transaction (#1732). A flow
+/// stop needs this even when the Conductor Run has already ended, so it cannot
+/// depend on a Run being cancelled.
+pub(crate) async fn stop_thread_and_planned_subnodes(
+	tx: &mut dyn TransactionExecutor,
+	store: &crate::store::Store,
+	thread: Uuid,
+	reason: &str,
+	dedup_key: &str,
+) -> Result<()> {
 	let threads = std::iter::once(thread).chain(plan::subnode_threads(&mut *tx, thread).await?);
 	for thread in threads.collect::<Vec<_>>() {
 		if let Some(mut subnode) = super::journal::read(tx, thread).await?
@@ -203,7 +224,7 @@ pub(crate) async fn close_for_cancelled_run(
 						scope: topology::journal::Stop::Parent,
 						reason: reason.into(),
 					},
-					format!("parent-stop:{run}"),
+					dedup_key.to_owned(),
 				)
 				.await?;
 			work_queues::sync_all_after_stop(&mut subnode, reason);

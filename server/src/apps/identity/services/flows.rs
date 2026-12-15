@@ -287,11 +287,12 @@ impl TenantAdministrations {
 				let Some(root_thread_id) = row else {
 					return Ok(());
 				};
-				crate::authorization::execution::conductor::work_queues::close_queues(
-					&f.store,
+				crate::authorization::execution::conductor::stops::stop_thread_and_planned_subnodes(
 					&mut **tx,
+					&f.store,
 					root_thread_id,
 					"Flow stopped by user",
+					&format!("parent-stop:flow:{root}"),
 				)
 				.await
 			},

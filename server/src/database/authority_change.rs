@@ -120,7 +120,11 @@ fn flag(tenant: &str) -> SimpleExpr {
 	)
 }
 
-async fn set_local(tx: &mut dyn TransactionExecutor, name: &str, value: String) -> Result<()> {
+pub(crate) async fn set_local(
+	tx: &mut dyn TransactionExecutor,
+	name: &str,
+	value: String,
+) -> Result<()> {
 	let (sql, values) = Query::select()
 		.expr(SimpleExpr::FunctionCall(
 			"set_config".into_iden(),
@@ -133,6 +137,26 @@ async fn set_local(tx: &mut dyn TransactionExecutor, name: &str, value: String) 
 		.build(PostgresQueryBuilder);
 	tx.execute(&sql, convert_values(values)).await?;
 	Ok(())
+}
+
+/// The current value of a run-time setting in this transaction.
+pub(crate) async fn current_setting(
+	tx: &mut dyn TransactionExecutor,
+	name: &str,
+) -> Result<String> {
+	let sql = Query::select()
+		.expr_as(
+			SimpleExpr::FunctionCall(
+				"current_setting".into_iden(),
+				vec![Expr::value(name.to_owned()).into()],
+			),
+			Alias::new("value"),
+		)
+		.to_string(PostgresQueryBuilder);
+	let value: String = crate::database::native::query_scalar(&sql)
+		.scalar_one(tx)
+		.await?;
+	Ok(value)
 }
 
 /// Whether this transaction has raised the flag, and which database it is in.

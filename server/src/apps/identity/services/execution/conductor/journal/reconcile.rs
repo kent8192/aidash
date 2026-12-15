@@ -176,9 +176,27 @@ pub(crate) async fn reconcile_subnode(
 	};
 	let scope = TenancyScope::tenant(&tenant)?;
 
+	// Only a Node stop changes authority (it cancels Node Tasks and their
+	// grants), so only then take the Tenant's exclusive authority lock. Taking
+	// it on every pass made each live Subnode an Authority Change every 30 s,
+	// which waited on running work, was refused with POLICY_BUSY and paused the
+	// Tenant (#1732 E2E). Run-end backfill and warnings need only a shared read.
+	let exclusive = batch::transaction!(&f.store.pool, &scope, async |tx| {
+		crate::authorization::Authorization::load_with_mode(&mut *tx, &tenant, false).await?;
+		Ok(read(&mut **tx, subnode).await?.is_some_and(|saved| {
+			saved
+				.state
+				.ends_unconfirmed
+				.iter()
+				.any(|end| end.kind == EndKind::Node)
+		}))
+	})
+	.await?;
+
 	let (settled, post_seq, remote_stops) =
 		batch::transaction!(&f.store.pool, &scope, async |tx| {
-			crate::authorization::Authorization::load_with_mode(&mut *tx, &tenant, true).await?;
+			crate::authorization::Authorization::load_with_mode(&mut *tx, &tenant, exclusive)
+				.await?;
 			crate::transactions::gate::read_in(&mut *tx).await?;
 			let Some(mut saved) = read(&mut **tx, subnode).await? else {
 				return Ok((true, 0_i64, Vec::new()));

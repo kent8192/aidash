@@ -234,12 +234,16 @@ class WorkQueueStopFixture:
 
 
 def query_subnode_work_queue_rows(psql, database, subnode_id):
-    """Return (tasks, runs) for every Item Task and Participant Task under `subnode_id`."""
+    """Return (tasks, runs) for every Item Task and Participant Task of `subnode_id`.
+
+    Item Tasks come from the Journal's item projection: an Item Task does not
+    live in the Subnode's own Thread, so `tasks.thread_id` cannot find it.
+    """
     task_sql = (
         "SELECT tk.id, tk.title, tk.status::text, (tk.id = tk.work_queue_item_task_id)::text "
         "FROM tasks tk "
         "WHERE tk.work_queue_item_task_id IN ("
-        f"  SELECT id FROM tasks WHERE thread_id = '{subnode_id}' AND work_queue_item_task_id = id"
+        f"  SELECT child_task FROM subnode_journal_items WHERE subnode = '{subnode_id}' AND child_task IS NOT NULL"
         ") ORDER BY tk.created_at, tk.id"
     )
     run_sql = (
@@ -247,7 +251,7 @@ def query_subnode_work_queue_rows(psql, database, subnode_id):
         "FROM task_executions r "
         "WHERE r.task_id IN ("
         "  SELECT id FROM tasks WHERE work_queue_item_task_id IN ("
-        f"    SELECT id FROM tasks WHERE thread_id = '{subnode_id}' AND work_queue_item_task_id = id"
+        f"    SELECT child_task FROM subnode_journal_items WHERE subnode = '{subnode_id}' AND child_task IS NOT NULL"
         "  )"
         ") ORDER BY r.created_at, r.id"
     )
@@ -517,9 +521,19 @@ def run_scenario(args, run_id, psql, workload_root, database_port, nats_port):
             queues = sub_topo.get("work_queues") or []
             q = next((row for row in queues if row.get("queue") == "items"), None)
             if not q:
+                print("observe: no `items` queue in subnode topology: " + json.dumps(queues)[:400], flush=True)
                 return None
+            tasks, runs = query_subnode_work_queue_rows(psql, db, subnode)
+            print(
+                "observe queue="
+                + json.dumps({k: q.get(k) for k in ("total", "running", "pending", "done", "failed", "cancelled")})
+                + " tasks="
+                + json.dumps(sorted((t["kind"], t["status"]) for t in tasks))
+                + " runs="
+                + json.dumps(sorted(r["phase"] for r in runs)),
+                flush=True,
+            )
             if q.get("total") == 3 and q.get("running") == 2 and q.get("pending") == 1:
-                tasks, runs = query_subnode_work_queue_rows(psql, db, subnode)
                 item_running = [t for t in tasks if t["kind"] == "item" and t["status"] == "RUNNING"]
                 part_running = [t for t in tasks if t["kind"] == "participant" and t["status"] == "RUNNING"]
                 live_runs = [r for r in runs if r["phase"] not in TERMINAL_PHASES]

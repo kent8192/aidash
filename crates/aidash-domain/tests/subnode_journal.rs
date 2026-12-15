@@ -1577,3 +1577,58 @@ fn node_stop_warning_and_items_advanced_preserve_lifecycle_state() {
 	accept(&mut s, Change::NodeStopConfirmed { task: nt });
 	assert!(s.unconfirmed_ends().is_empty());
 }
+
+/// A stop writes wait reasons and history for the items it cancelled through
+/// `ItemsAdvanced`; the Journal must accept that progress after the stop while
+/// keeping every item's lifecycle as the stop left it (#1732 E2E).
+#[test]
+fn progress_after_a_parent_stop_is_recorded_without_changing_lifecycle() {
+	use topology::work_queue::execution::ItemExecution;
+	let (mut state, _) = setup_members(0, &["a", "b", "c", "d"]);
+	accept(&mut state, enqueue(0, 2));
+	let batch = take(&state);
+	accept(&mut state, batch);
+	accept(&mut state, stop(Stop::Parent));
+	let before: Vec<_> = state.queues["q"]
+		.state
+		.items
+		.values()
+		.map(|i| (i.item_id.clone(), i.status))
+		.collect();
+	assert!(before.iter().all(|(_, status)| status.is_terminal()));
+	let prior = &state.queues["q"];
+	let mut exec = ItemExecution::new("0", 1, prior.state.items["0"].entries.clone());
+	exec.push_event("stopped", None, None, None, None, None, None);
+	let progress = QueueProgress {
+		executions: BTreeMap::from([("0".into(), ItemExecutionProgress::from_execution(&exec))]),
+		wave_waiters: prior.wave_waiters.clone(),
+		waiter: prior.waiter.clone(),
+		last_evaluated_at: prior.last_evaluated_at,
+		settled_trees: prior.settled_trees.clone(),
+	};
+	let revision = state.revision;
+	accept(
+		&mut state,
+		Change::ItemsAdvanced(Box::new(ItemProgress {
+			revision,
+			queues: BTreeMap::from([("q".into(), progress)]),
+			work: None,
+			draining: None,
+		})),
+	);
+	let after: Vec<_> = state.queues["q"]
+		.state
+		.items
+		.values()
+		.map(|i| (i.item_id.clone(), i.status))
+		.collect();
+	assert_eq!(before, after);
+	assert_eq!(
+		state.queues["q"].executions["0"]
+			.history
+			.last()
+			.unwrap()
+			.operation,
+		"stopped"
+	);
+}

@@ -7523,48 +7523,6 @@ async fn evaluate_card(
 	card_pass(f, &scope, root_thread_id, creator_run_id, Some(now)).await
 }
 
-/// Close every Work Queue of the team on `root_thread_id` via Journal
-/// `QueuesClosed` and apply its effects (Item/Participant Task cancellations
-/// and Run cancellations) in the same transaction (#1408, #1396, #1732).
-pub(crate) async fn close_queues(
-	store: &Store,
-	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
-	root_thread_id: Uuid,
-	reason: &str,
-) -> Result<()> {
-	let Some(mut state) = super::journal::read(tx, root_thread_id).await? else {
-		return Ok(());
-	};
-	close_loaded_queues(store, tx, root_thread_id, &mut state, reason).await
-}
-
-/// Close the queues on the locked journal snapshot via `Change::QueuesClosed`.
-pub(super) async fn close_loaded_queues(
-	store: &Store,
-	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
-	root_thread_id: Uuid,
-	state: &mut Saved,
-	reason: &str,
-) -> Result<()> {
-	if state.stream.is_some()
-		&& (!state.state.pending_nodes.is_empty()
-			|| state.state.queues.values().any(|q| !q.state.stopped))
-	{
-		state
-			.change_in(
-				store,
-				tx,
-				JournalChange::QueuesClosed {
-					reason: reason.into(),
-				},
-				format!("queues-closed:{}", state.revision),
-			)
-			.await?;
-	}
-	sync_all_after_stop(state, reason);
-	persist_state_in_tx(tx, root_thread_id, state).await
-}
-
 #[cfg(test)]
 #[path = "work_queues/receiver_contention.rs"]
 mod receiver_contention;

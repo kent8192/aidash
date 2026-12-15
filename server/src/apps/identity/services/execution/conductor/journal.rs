@@ -402,10 +402,12 @@ impl Saved {
 		change: Change,
 		key: String,
 	) -> Result<Vec<Notice>> {
+		let attempted = change_name(&change);
 		let (event, notices) = self
 			.append(tx, change, key, None, chrono::Utc::now())
 			.await?;
 		if let Change::Refused(reason) = event.change {
+			tracing::warn!(change = attempted, ?reason, "Subnode transition refused");
 			return Err(Error::Conflict(format!(
 				"Subnode transition refused: {reason:?}"
 			)));
@@ -420,10 +422,12 @@ impl Saved {
 		change: Change,
 		key: String,
 	) -> Result<Vec<Notice>> {
+		let attempted = change_name(&change);
 		let (event, notices) = self
 			.append_in(store, tx, change, key, None, chrono::Utc::now())
 			.await?;
 		if let Change::Refused(reason) = event.change {
+			tracing::warn!(change = attempted, ?reason, "Subnode transition refused");
 			return Err(Error::Conflict(format!(
 				"Subnode transition refused: {reason:?}"
 			)));
@@ -555,7 +559,6 @@ pub(crate) async fn record_run_ended_in(
 	task: Uuid,
 	phase: aidash_domain::RunPhase,
 ) -> Result<()> {
-	const MAX_ATTEMPTS: usize = 5;
 	if !phase.is_terminal() {
 		return Ok(());
 	}
@@ -595,6 +598,41 @@ pub(crate) async fn record_run_ended_in(
 	if has_journal.is_none() {
 		return Ok(());
 	}
+	// The terminal phase write already holds this Run's row lock, while a stop
+	// appends to the Journal before it locks the Runs it cancels (Thread
+	// before Run). Waiting here on the Journal would invert that order and
+	// deadlock (#1732 E2E), so wait less than PostgreSQL's deadlock check and
+	// leave a busy Journal to the 30 s reconcile backfill.
+	let previous =
+		crate::database::authority_change::current_setting(&mut *tx, "lock_timeout").await?;
+	crate::database::authority_change::set_local(
+		&mut *tx,
+		"lock_timeout",
+		RUN_ENDED_LOCK_WAIT.into(),
+	)
+	.await?;
+	let appended = append_run_ended(&mut *tx, subnode, run, task, phase).await;
+	crate::database::authority_change::set_local(&mut *tx, "lock_timeout", previous).await?;
+	match appended {
+		Err(error) if error.has_database_code("55P03") => {
+			tracing::debug!(%run, %task, "Subnode Journal busy; reconcile will record the Run end");
+			Ok(())
+		}
+		other => other,
+	}
+}
+
+/// Below PostgreSQL's default one-second `deadlock_timeout`.
+const RUN_ENDED_LOCK_WAIT: &str = "200ms";
+
+async fn append_run_ended(
+	tx: &mut dyn TransactionExecutor,
+	subnode: Uuid,
+	run: Uuid,
+	task: Uuid,
+	phase: aidash_domain::RunPhase,
+) -> Result<()> {
+	const MAX_ATTEMPTS: usize = 5;
 	let key = format!("run-ended:{run}");
 	for attempt in 0..MAX_ATTEMPTS {
 		let sp = format!("aidash_run_ended_{attempt}");
@@ -1005,4 +1043,17 @@ mod tests {
 
 		tx.commit().await.unwrap();
 	}
+}
+
+/// The variant name of `change`, for logs that must say which transition the
+/// Journal refused without printing its payload.
+fn change_name(change: &Change) -> String {
+	serde_json::to_value(change)
+		.ok()
+		.and_then(|value| match value {
+			serde_json::Value::String(name) => Some(name),
+			serde_json::Value::Object(map) => map.keys().next().cloned(),
+			_ => None,
+		})
+		.unwrap_or_else(|| "unknown".into())
 }
