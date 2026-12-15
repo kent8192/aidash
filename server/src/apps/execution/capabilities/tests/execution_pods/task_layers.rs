@@ -86,7 +86,30 @@ impl Pod {
 		.await
 		.unwrap();
 		// Saved archives carry their digest and no other state does.
-		let digest = matches!(state, "saved").then(|| "07".repeat(32));
+		let digest = if state == "saved" {
+			use aidash_application::ports::blob_store::BlobStore as _;
+			use aidash_domain::capabilities::Digest;
+			use aidash_integrations::blob_store::LocalBlobStore;
+			use sha2::{Digest as _, Sha256};
+
+			// An empty tar ends with two zero blocks. Release verifies the
+			// archive in Tenant storage before it deletes the volume (#1578).
+			let archive = vec![0_u8; 1024];
+			let hash = Digest::from_bytes(Sha256::digest(&archive).into());
+			LocalBlobStore::new(self._storage.path())
+				.unwrap()
+				.put_if_absent(
+					"acme",
+					hash,
+					archive.len() as u64,
+					Box::pin(std::io::Cursor::new(archive)),
+				)
+				.await
+				.unwrap();
+			Some(hash.to_string())
+		} else {
+			None
+		};
 		sqlx::query(
 			"INSERT INTO execution_layer_checkpoints
 			 (id, tenant, scratch_space_id, layer_id, pod_id, pod_generation, task_generation, ended_at, retry_at, state, digest)
