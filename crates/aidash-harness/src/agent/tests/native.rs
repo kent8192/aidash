@@ -184,6 +184,50 @@ async fn native_request_bytes_match_the_multi_round_golden_fixture(mut canonical
 #[case::chat(false)]
 #[case::responses(true)]
 #[tokio::test]
+async fn first_journal_tools_follow_the_existing_head_after_offload(
+	mut canonical: Fixture,
+	#[case] responses: bool,
+) {
+	use aidash_domain::projection::rollout::{Features, Pin};
+	let backend = Arc::get_mut(&mut canonical.backend.0).unwrap();
+	backend.plan_connection = responses;
+	backend.tools = vec!["file_read", "thread_read"];
+	canonical.run.context = multi_round_journal();
+	canonical.run.context.native_revision = ProjectionVersion::NativeV5;
+	canonical.run.context.cache_pin = Some(Pin {
+		features: Features {
+			rendering: true,
+			..Default::default()
+		},
+		salt_version: 1,
+	});
+	assert!(advance_sources(&mut canonical).await.is_err());
+	// The resolver supplies only authorized Journal tools once there is
+	// material to read. Its BTreeMap would put them before thread_read.
+	canonical.run.context.offloaded.get_or_insert_default();
+	canonical.run.context.compactions += 1;
+	canonical.run.step += 1;
+	Arc::get_mut(&mut canonical.backend.0)
+		.unwrap()
+		.tools
+		.extend(["journal_read", "journal_search"]);
+	assert!(advance_sources(&mut canonical).await.is_err());
+	canonical.run.step += 1;
+	assert!(advance_sources(&mut canonical).await.is_err());
+	let requests = canonical.backend.0.requests.lock().unwrap();
+	assert_eq!(requests.len(), 3);
+	assert_eq!(requests[0].tools.len(), 2);
+	assert_eq!(requests[1].tools[..2], requests[0].tools);
+	assert_eq!(requests[1].tools[2].name, "journal_read");
+	assert_eq!(requests[1].tools[3].name, "journal_search");
+	assert_eq!(requests[1].tools, requests[2].tools);
+	assert_eq!(requests[0].instructions, requests[1].instructions);
+}
+
+#[rstest]
+#[case::chat(false)]
+#[case::responses(true)]
+#[tokio::test]
 async fn pinned_cache_rendering_keeps_initial_context_on_summary_refresh(
 	mut canonical: Fixture,
 	#[case] responses: bool,

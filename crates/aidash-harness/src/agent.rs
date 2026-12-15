@@ -1921,7 +1921,11 @@ impl<'a> Executor<'a> {
 					let provider_rebase = state.rebase_for_provider_tools(|alias| {
 						aidash_domain::context::is_provider_owned(snapshot, alias)
 					});
-					let advance = state.advance(&budgets, &catalog)?;
+					let advance = if cache_features.rendering {
+						state.advance_with_journal(&budgets, &catalog)?
+					} else {
+						state.advance(&budgets, &catalog)?
+					};
 					let entry = match &advance.entry {
 						Some(plan) => Some(
 							exposure_entry(self.environment, run, snapshot, &catalog, &tools, plan, state.head_generation)
@@ -1964,6 +1968,7 @@ impl<'a> Executor<'a> {
 				// What the request's head shows: the Exposure set, or for an
 				// in-history Run the head fixed at its last rewrite.
 				let head_tools = run.context.exposure.head_view().map(|head| head.tools.clone());
+				let fixed_tools = head_tools.is_some() || cache_features.rendering && !isolated;
 				let source_frame = ContextSourceFrame {
 					task: &task,
 					entry: &entry,
@@ -2347,9 +2352,9 @@ impl<'a> Executor<'a> {
 							Some(head) => head.contains(*alias),
 							None => exposure.as_ref().is_none_or(|selection| selection.tools.contains(*alias)),
 						})
-						// An in-history Run keeps its tools; calls the catch-up does not
-						// permit are refused before dispatch instead.
-						.filter(|(_, tool)| head_tools.is_some() || !run_message_catchup || tool.contract().behavior.permits(ToolUseMode::MessageCatchUp))
+						// A fixed head keeps its tools. Catch-up still rejects
+						// unavailable calls before dispatch.
+						.filter(|(_, tool)| fixed_tools || !run_message_catchup || tool.contract().behavior.permits(ToolUseMode::MessageCatchUp))
 						.map(|(_, tool)| tool)
 						.map(|t| t.specification())
 						.collect::<Vec<_>>()
@@ -2424,13 +2429,15 @@ impl<'a> Executor<'a> {
 				if media_intake {
 					// The head's tools precede the cache breakpoint, so an in-history
 					// Run keeps them and forbids calls on the wire instead.
-					if head_tools.is_none() {
+					if !fixed_tools {
 						specifications.clear();
 					}
 					push_turn_paragraph("\nMedia intake is continuing. For this interim turn, postpone required thread reads and the cumulative run-message summary. Preserve the user goals, constraints, and corrections in these run messages and describe the media in this request as plain text. Do not call tools or complete the task; deferred media will be provided in the next request.");
 				}
 				// Catch-up and media intake send fewer tools; usage measures those sent.
-				if (run_message_catchup || media_intake) && head_tools.is_none() && let Some(selection) = exposure.as_mut() {
+				let journal_tools = (fixed_tools && !in_history)
+					.then(|| cache::order_journal_tools(&mut specifications, &tools));
+				if (run_message_catchup || media_intake) && !fixed_tools && let Some(selection) = exposure.as_mut() {
 					selection.restrict_tools(&specifications)?;
 				}
 				let media_reservation =
@@ -2762,9 +2769,9 @@ impl<'a> Executor<'a> {
 				// which precede the cached prefix, so a cache write there would
 				// never be read; they carry no breakpoints (ADR 0019).
 				request.cache_breakpoints = explicit_cache
-					&& (head_tools.is_some()
+					&& (fixed_tools
 						|| !run_message_catchup && !media.defer_human && !media.defer_selected);
-				request.tool_choice_none = head_tools.is_some() && media_intake;
+				request.tool_choice_none = fixed_tools && media_intake;
 				request.routing_run = Some(run.id);
 				request.disable_provider_transforms = true;
 				request
@@ -2850,6 +2857,7 @@ impl<'a> Executor<'a> {
 					probe.media_epoch = media_replay.state.left_out_through.map_or(0, |key|
 						key.seq.saturating_mul(1 << 16).saturating_add(key.index as u64));
 					probe.omissions = media_replay.omissions;
+					probe.journal_tools = journal_tools;
 					probe.rebuild = compatibility_rebuild;
 					probe.strict = cache_features.rendering;
 				}

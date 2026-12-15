@@ -71,6 +71,7 @@ struct Wire<'a> {
 	instructions: Stream,
 	prologue: Stream,
 	tools: Stream,
+	journal_prefix: Option<Seal>,
 	initial: Stream,
 	history: Stream,
 	before_media: Option<Seal>,
@@ -93,6 +94,7 @@ impl<'a> Wire<'a> {
 			instructions: Stream::new(key, b"instructions"),
 			prologue: Stream::new(key, b"prologue"),
 			tools: Stream::new(key, b"tools"),
+			journal_prefix: None,
 			initial: Stream::new(key, b"initial"),
 			history: Stream::new(key, b"history"),
 			before_media: None,
@@ -161,6 +163,10 @@ impl<'a> Wire<'a> {
 			instructions: self.instructions.seal(),
 			prologue: self.prologue.seal(),
 			tools: self.tools.seal(),
+			before_journal: self
+				.journal_prefix
+				.clone()
+				.filter(|_| self.probe.journal_tools == Some(0)),
 			capability_index: index.seal().digest,
 			skills: skills.seal().digest,
 			initial: self.initial.seal(),
@@ -191,6 +197,7 @@ impl<'a> Wire<'a> {
 				&snapshot,
 				self.prefix.as_ref(),
 				self.previous_media_prefix.as_ref(),
+				self.journal_prefix.as_ref(),
 				self.probe,
 			),
 		};
@@ -203,6 +210,7 @@ fn compare(
 	current: &Snapshot,
 	prefix: Option<&Seal>,
 	media_prefix: Option<&Seal>,
+	journal_prefix: Option<&Seal>,
 	policy: &CacheProbe,
 ) -> Evidence {
 	let old = &previous.snapshot;
@@ -225,6 +233,15 @@ fn compare(
 	let route_changed = protocol_changed || old.route != current.route;
 	let routing_lost = !route_changed && old.session != current.session;
 	let rebuild = policy.rebuild || !old.fallback && current.fallback;
+	// A head-rebuild route can introduce Journal retrieval exactly once.
+	// The boundary is from the previous authenticated request, independent
+	// of which bytes happen to match in this request.
+	let journal = old.before_journal.as_ref().filter(|_| {
+		!protocol_changed
+			&& !rebuild
+			&& current.generation == old.generation
+			&& policy.journal_tools.is_some_and(|count| count > 0)
+	});
 	let rewrite = if protocol_changed {
 		Some(Cause::RouteChange)
 	} else if rebuild {
@@ -233,6 +250,8 @@ fn compare(
 		Some(Cause::HeadRebase)
 	} else if current.compactions > old.compactions {
 		Some(Cause::Compaction)
+	} else if journal.is_some() {
+		Some(Cause::CompatibilityFallback)
 	} else if current.media_epoch > old.media_epoch {
 		Some(Cause::ImageCompaction)
 	} else if old.unavailable_media != current.unavailable_media {
@@ -255,6 +274,7 @@ fn compare(
 			None
 		};
 	let required = match rewrite {
+		_ if let Some(stable_tools) = journal => old.instructions.bytes + stable_tools.bytes,
 		Some(Cause::RouteChange) => 0,
 		Some(Cause::HeadRebase) => old.prologue.bytes,
 		Some(Cause::CompatibilityFallback) if rebuild => old.prologue.bytes,
@@ -283,6 +303,9 @@ fn compare(
 	let history_changed = old.initial != current.initial || prefix != Some(&old.history);
 	e.violation = required > 0
 		&& match rewrite {
+			_ if journal.is_some() => {
+				old.instructions != current.instructions || journal_prefix != journal
+			}
 			Some(Cause::HeadRebase) => old.prologue != current.prologue,
 			Some(Cause::CompatibilityFallback) if rebuild => old.prologue != current.prologue,
 			Some(_) => {
@@ -439,6 +462,70 @@ fn message<'a>(out: &'a mut Vec<u8>, item: &Value, breakpoints: bool) -> Result<
 	Ok([&out[start..before], &out[kept], &out[after..]])
 }
 
+/// Capture the point after the ordinary functions, before any Journal
+/// additions, closing delimiters or provider-owned tools. The plan route
+/// wraps the functions in a namespace. Write each wire value only once.
+fn function_boundary(
+	out: &mut Vec<u8>,
+	items: &[Value],
+	request: &ModelRequest,
+	journal: usize,
+) -> Result<Option<usize>> {
+	let count = request.tools.len();
+	let ordinary = count.saturating_sub(journal);
+	let mut boundary = None;
+	let mut valid = items.len() >= count && journal <= count;
+	out.push(b'[');
+	for (i, item) in items.iter().enumerate() {
+		if i == ordinary {
+			boundary = Some(out.len());
+		}
+		if i > 0 {
+			out.push(b',');
+		}
+		if i == 0
+			&& item["type"] == "namespace"
+			&& let Some(fields) = item.as_object()
+		{
+			out.push(b'{');
+			for (n, (name, value)) in fields.iter().enumerate() {
+				if n > 0 {
+					out.push(b',');
+				}
+				field(out, name)?;
+				if name == "tools"
+					&& let Some(functions) = value.as_array()
+				{
+					boundary = function_boundary(out, functions, request, journal)?;
+				} else {
+					serde_json::to_writer(&mut *out, value)?;
+				}
+			}
+			out.push(b'}');
+			// Other top-level entries are provider-owned.
+			for extra in &items[1..] {
+				out.push(b',');
+				serde_json::to_writer(&mut *out, extra)?;
+			}
+			out.push(b']');
+			return Ok(boundary);
+		}
+		if (ordinary..count).contains(&i) {
+			let name = item
+				.get("name")
+				.or_else(|| item.pointer("/function/name"))
+				.and_then(Value::as_str);
+			valid &= name == Some(request.tools[i].name.as_str());
+		}
+		serde_json::to_writer(&mut *out, item)?;
+	}
+	if ordinary == items.len() {
+		boundary = Some(out.len());
+	}
+	out.push(b']');
+	Ok(boundary.filter(|_| valid))
+}
+
 fn encode_body(body: &Value, request: &ModelRequest, wire: &mut Wire<'_>) -> Result<Vec<u8>> {
 	let Some(map) = body.as_object() else {
 		return Ok(serde_json::to_vec(body)?);
@@ -521,6 +608,18 @@ fn encode_body(body: &Value, request: &ModelRequest, wire: &mut Wire<'_>) -> Res
 				}
 			}
 			out.push(b']');
+		} else if name == "tools"
+			&& let Some(count) = wire.probe.journal_tools
+			&& let Some(items) = value.as_array()
+		{
+			let start = out.len();
+			if let Some(stop) = function_boundary(&mut out, items, request, count)? {
+				wire.tools.field("functions", &out[start..stop]);
+				wire.journal_prefix = Some(wire.tools.seal());
+				wire.tools.field("suffix", &out[stop..]);
+			} else {
+				wire.tools.field(name, &out[start..]);
+			}
 		} else {
 			let start = out.len();
 			serde_json::to_writer(&mut out, value)?;
@@ -929,6 +1028,71 @@ mod tests {
 		assert_eq!(next.evidence.cause, Cause::NewInput);
 		assert_eq!(next.evidence.eligible_tokens, None);
 		assert_eq!(next.evidence.eligible_upper_bound, Some(20_000));
+	}
+
+	#[rstest]
+	#[case(InputFormat::Chat, false)]
+	#[case(InputFormat::Responses, false)]
+	#[case(InputFormat::Responses, true)]
+	fn first_offload_extends_only_the_authorized_journal_tools(
+		#[case] input_format: InputFormat,
+		#[case] namespace: bool,
+	) {
+		use aidash_domain::provider::ToolSpec;
+		let tool = |name: &str| ToolSpec {
+			name: name.to_owned(),
+			description: "stable".to_owned(),
+			parameters: json!({"type":"object"}),
+		};
+		let mut request = ModelRequest {
+			input_format,
+			instructions: "secret-instructions".into(),
+			tools: vec![tool("file_read"), tool("thread_read")],
+			context: ModelContext::native_data(&json!({"task":"private-history"})),
+			..Default::default()
+		};
+		let body = |request: &ModelRequest| match input_format {
+			InputFormat::Chat => request.input_body(),
+			InputFormat::Responses if namespace => {
+				aidash_domain::provider::responses::encoded_input_body(request).unwrap()
+			}
+			InputFormat::Responses => {
+				aidash_domain::provider::responses::encoded_openrouter_input_body(request).unwrap()
+			}
+		};
+		let mut first = probe("tenant-a", 1, None);
+		first.journal_tools = Some(0);
+		let before = observe(&first, &request, &body(&request)).snapshot;
+		request
+			.tools
+			.extend([tool("journal_read"), tool("journal_search")]);
+		let replay = |old: &Snapshot, request: &ModelRequest, compactions: u64| {
+			let mut next = probe("tenant-a", 1, Some(old.clone()));
+			next.compactions = compactions;
+			next.journal_tools = Some(2);
+			observe(&next, request, &body(request))
+		};
+		let after = replay(&before, &request, 1);
+		assert_eq!(after.evidence.cause, Cause::Compaction);
+		assert!(!after.evidence.violation);
+		assert!(after.evidence.required_bytes.unwrap() > before.instructions.bytes);
+		assert_eq!(
+			after.evidence.preserved_bytes,
+			after.evidence.required_bytes
+		);
+		// Offloading a new result on arrival does not shorten prior history.
+		let arrival = replay(&before, &request, 0);
+		assert_eq!(arrival.evidence.cause, Cause::CompatibilityFallback);
+		assert!(!arrival.evidence.violation);
+		// No blanket exception at the transition or after the extension.
+		request.tools[1].description.push('!');
+		assert_eq!(
+			replay(&before, &request, 1).evidence.cause,
+			Cause::UnexpectedHead
+		);
+		request.tools[1] = tool("thread_read");
+		request.tools[3].description.push('!');
+		assert!(replay(&after.snapshot, &request, 2).evidence.violation);
 	}
 
 	#[rstest]

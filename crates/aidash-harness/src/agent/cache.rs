@@ -6,6 +6,27 @@ use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_millis(250);
 
+/// A route without in-history delivery must offer retrieval tools in
+/// the head after its first offload. Append only the filtered intrinsics.
+/// A custom tool with a similar name receives no special treatment.
+pub(super) fn order_journal_tools(
+	specs: &mut [aidash_domain::provider::ToolSpec],
+	tools: &Tools,
+) -> usize {
+	let journal = |spec: &aidash_domain::provider::ToolSpec| {
+		aidash_domain::context::journal_query::TOOLS.contains(&spec.name.as_str())
+			&& tools.get(&spec.name).is_some_and(|tool| {
+				matches!(&tool.contract().identity, ToolIdentity::Builtin(id)
+					if id.strip_prefix("builtin:") == Some(spec.name.as_str()))
+			})
+	};
+	let count = specs.iter().filter(|spec| journal(spec)).count();
+	if count > 0 {
+		specs.sort_by_key(journal);
+	}
+	count
+}
+
 /// Receives only cache evidence. Independent judgments never stream text to
 /// the working Agent or the Run progress feed.
 pub(super) struct Silent(pub Option<CacheProbe>);

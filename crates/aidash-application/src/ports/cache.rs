@@ -28,6 +28,9 @@ pub struct CacheProbe {
 	pub fallback: bool,
 	pub media_epoch: u64,
 	pub omissions: MediaOmissions,
+	/// Count of authorized Journal definitions at the end of the function
+	/// list. Only V5 head-rebuild routes can gain them after first offload.
+	pub journal_tools: Option<usize>,
 	pub rebuild: bool,
 	pub strict: bool,
 	/// Bytes of the immutable instruction contract, excluding the transport's salt.
@@ -47,6 +50,7 @@ impl CacheProbe {
 			fallback: false,
 			media_epoch: 0,
 			omissions: MediaOmissions::default(),
+			journal_tools: None,
 			rebuild: false,
 			strict: false,
 			fixed_instruction_bytes: 0,

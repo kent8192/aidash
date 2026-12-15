@@ -96,6 +96,10 @@ pub struct Snapshot {
 	#[serde(default)]
 	pub prologue: Seal,
 	pub tools: Seal,
+	/// On head-rebuild routes the first offload can append Journal
+	/// definitions here. No exemption remains after their admission.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub before_journal: Option<Seal>,
 	pub capability_index: Mac,
 	pub skills: Mac,
 	pub initial: Seal,
@@ -400,6 +404,7 @@ mod tests {
 				instructions: seal.clone(),
 				prologue: seal.clone(),
 				tools: seal.clone(),
+				before_journal: Some(seal.clone()),
 				capability_index: digest,
 				skills: digest,
 				initial: seal.clone(),

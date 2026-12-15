@@ -329,6 +329,65 @@ impl ExposureState {
 		Ok(())
 	}
 
+	/// V5 also delivers newly available Journal intrinsics. Their authority
+	/// comes from the current catalog after the Run's tool filter. A Run
+	/// with a handed range can already have these definitions in its head.
+	pub fn advance_with_journal(
+		&mut self,
+		budgets: &DeferredBudgets,
+		catalog: &[Capability],
+	) -> Result<Advance> {
+		let mut advance = self.advance(budgets, catalog)?;
+		if !self.in_history() {
+			return Ok(advance);
+		}
+		let mut added = false;
+		for tool in catalog.iter().filter(|c| {
+			c.mandatory
+				&& c.kind == CapabilityKind::Tool
+				&& crate::context::journal_query::TOOLS.contains(&c.alias.as_str())
+		}) {
+			if self.is_visible(&tool.alias, &tool.digest) {
+				continue;
+			}
+			if self
+				.head
+				.as_ref()
+				.is_some_and(|head| head.tools.contains(&tool.alias))
+				|| self.appended.iter().any(|entry| entry.alias == tool.alias)
+			{
+				return Err(Error::Conflict(
+					"Journal tool changed during the Run".into(),
+				));
+			}
+			self.appended.push(Appended {
+				alias: tool.alias.clone(),
+				kind: tool.kind,
+				digest: tool.digest.clone(),
+			});
+			advance
+				.entry
+				.get_or_insert_default()
+				.tools
+				.push(tool.alias.clone());
+			added = true;
+		}
+		if added && self.visible_over_budget(budgets, catalog) {
+			self.rewrite_head();
+			self.install_head(budgets, catalog)?;
+			if self.visible_over_budget(budgets, catalog) {
+				return Err(Error::Invalid(
+					"Journal tools exceed the deferred budget".into(),
+				));
+			}
+			return Ok(Advance {
+				entry: None,
+				rebased: true,
+			});
+		}
+		Ok(advance)
+	}
+
 	/// Apply the updates staged by the last response and say what the model
 	/// must be told. Without in-history delivery this is [`Self::activate`].
 	///
