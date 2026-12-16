@@ -1778,12 +1778,13 @@ mod tests {
 	) {
 		use domain_journal::{AppliedTopology, Route};
 		let database = database.await;
-		let scope = database.tenant("acme").await;
+		database.tenant("acme").await;
 		let pool = database.connection.clone().into_postgres().unwrap();
 		let store =
 			crate::store::Store::from_pool(pool, DeploymentId::parse("aidash://journal").unwrap())
 				.await
 				.unwrap();
+		let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
 		let card = store
 			.create_thread(&scope, "alice", "Coordinator")
 			.await
