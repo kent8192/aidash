@@ -1,4 +1,4 @@
-use crate::{Error, Result, database::native};
+use crate::{Error, Result, apps::knowledge::repositories::paid, database::native};
 use aidash_application::embedding::{
 	EmbeddingRef, EmbeddingSettingsPort, default_embedding, tenant_embedding,
 };
@@ -40,6 +40,7 @@ pub struct Update {
 	pub expected_revision: i64,
 	#[serde(default)]
 	pub confirm: bool,
+	pub retry: Option<paid::Answer>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -57,6 +58,7 @@ pub struct Response {
 	pub settings: Settings,
 	pub embeddings: Vec<EmbeddingRef>,
 	pub estimate: Option<Estimate>,
+	pub retry: Option<paid::Retry>,
 }
 
 pub(crate) struct EmbeddingSettings<'a>(pub tokio::sync::Mutex<&'a mut dyn TransactionExecutor>);
@@ -216,6 +218,58 @@ pub(crate) async fn drive_reembedding_ready(
 	crate::apps::drives::index::reembedding_ready(tx, tenant, pending).await
 }
 
+/// A separate decision bound to the visible target, settings revision and
+/// specific attempt. An ordinary update, including Host Access, cannot enter it.
+pub(crate) async fn decide_retry(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	actor: &str,
+	update: &Update,
+	answer: &paid::Answer,
+) -> Result<()> {
+	if update.confirm {
+		return Err(Error::Invalid(
+			"decide a retry separately from confirming a model".into(),
+		));
+	}
+	lock_tenant(tx, tenant, LockType::Update).await?;
+	let current = read(tx, tenant).await?;
+	if current.revision != update.expected_revision
+		|| current.pending.as_ref() != Some(&update.embedding)
+	{
+		return Err(Error::Conflict("embedding switch changed".into()));
+	}
+	paid::decide(
+		tx,
+		tenant,
+		paid::Build::Switch(current.revision),
+		actor,
+		answer,
+	)
+	.await?;
+	let mut query = Query::update();
+	query
+		.table(Alias::new(TABLE))
+		.value_expr(Alias::new("next_attempt"), Expr::cust("clock_timestamp()"))
+		.and_where(Expr::col("tenant").eq(tenant))
+		.and_where(Expr::col("revision").eq(current.revision))
+		.and_where(Expr::col("pending").is_not_null());
+	if answer.decision == paid::Decision::Decline {
+		query
+			.value_expr(Alias::new("pending"), Expr::null())
+			.value_expr(Alias::new("revision"), Expr::col("revision").add(1_i64));
+	}
+	if native::query(&query.to_string(PostgresQueryBuilder))
+		.execute(tx)
+		.await?
+		.rows_affected()
+		!= 1
+	{
+		return Err(Error::Conflict("embedding switch changed".into()));
+	}
+	Ok(())
+}
+
 pub(crate) async fn change(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -223,6 +277,11 @@ pub(crate) async fn change(
 ) -> Result<Option<Estimate>> {
 	lock_tenant(tx, tenant, LockType::Update).await?;
 	let current = read(tx, tenant).await?;
+	if update.retry.is_some() {
+		return Err(Error::Invalid(
+			"use a separate embedding retry decision".into(),
+		));
+	}
 	if current.revision != update.expected_revision {
 		return Err(Error::Conflict(
 			"embedding settings revision changed".into(),
@@ -244,6 +303,13 @@ pub(crate) async fn change(
 		return Ok(None);
 	}
 
+	if current.pending.is_some()
+		&& paid::blocked(tx, tenant, paid::Build::Switch(current.revision)).await?
+	{
+		return Err(Error::Conflict(
+			"resolve the outstanding embedding attempt before replacing this switch".into(),
+		));
+	}
 	let (active, pending) = if thread_indexes == 0 && drive_files == 0 {
 		(update.embedding, None)
 	} else {

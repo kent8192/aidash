@@ -54,6 +54,7 @@ pub struct Browse {
 	pub scratch_capacity_bytes: Option<u64>,
 	pub scratch_bytes: Option<u64>,
 	pub index_confirmations: Vec<index::Request>,
+	pub index_retries: Vec<index::consent::Prompt>,
 	/// Why listed files are or are not indexed, such as waiting for a Runner.
 	pub index_states: Vec<index::FileIndexState>,
 }
@@ -87,6 +88,10 @@ pub enum Mutation {
 	},
 	ConfirmIndex {
 		id: Uuid,
+	},
+	DecideIndexRetry {
+		id: Uuid,
+		retry: crate::apps::knowledge::repositories::paid::Answer,
 	},
 }
 
@@ -197,6 +202,7 @@ async fn browse_inner(
 		}
 		let index_confirmations =
 			index::confirmations(access.tx.as_mut(), drive.id, &grant).await?;
+		let index_retries = index::consent::prompts(&mut access, drive.id, &grant).await?;
 		let index_states = index::file_states(access.tx.as_mut(), &grant.tenant, &files).await?;
 		let (scratch_capacity_bytes, scratch_spaces) =
 			scratch_capacity(&mut access, &drive, &grant).await?;
@@ -234,6 +240,7 @@ async fn browse_inner(
 				can_write: grant.may_request_work,
 				can_administer: grant.administrator,
 				index_confirmations,
+				index_retries,
 				index_states,
 			},
 			scratch_spaces,
@@ -426,6 +433,10 @@ async fn mutate(access: &mut Access, node: &NodeName, input: Mutation) -> Result
 				[("closed", Expr::value(closed).into())],
 			)
 			.await?;
+			return Ok(MutationResult::Updated { updated: true });
+		}
+		Mutation::DecideIndexRetry { id, retry } => {
+			index::consent::decide(access, drive.id, &grant, id, &retry).await?;
 			return Ok(MutationResult::Updated { updated: true });
 		}
 		Mutation::ConfirmIndex { id } => {

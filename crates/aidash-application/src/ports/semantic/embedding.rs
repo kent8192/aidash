@@ -20,3 +20,13 @@ pub trait SemanticEmbeddingScope: Send {
 		origin: Origin,
 	) -> Result<Option<Box<dyn EmbeddingAllowance>>>;
 }
+
+/// Indexing operations with a repeat-charge policy fence the irreversible step
+/// after local validation, provider selection and allowance reservation.
+#[async_trait]
+pub trait EmbeddingDispatch: Send + Sync {
+	/// Commit a single dispatch before the first byte can leave the process.
+	async fn begin(&self) -> Result<()>;
+	/// Persist the validated receipt even if subsequent settlement fails.
+	async fn received(&self, vector: &[f32]) -> Result<()>;
+}

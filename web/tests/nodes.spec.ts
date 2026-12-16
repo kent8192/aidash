@@ -1298,3 +1298,67 @@ test("an empty receiver Tool Ask page continues to Home asks", async ({
   ).toBeDisabled();
   expect(cursors).toEqual([null, "home"]);
 });
+
+test("Drive retry consent is separate from the publication estimate", async ({
+  page,
+}) => {
+  await setup(page);
+  const id = "62162307-3031-46b8-b28f-a66c5b3399cf";
+  const attempt = "aeeb5dbe-fe8a-400b-bf11-4ae9c500a10a";
+  const writes: unknown[] = [];
+  await page.route(/\/api\/nodes\/first\/drive(\?.*)?$/, (route) => {
+    if (route.request().method() === "POST") {
+      writes.push(route.request().postDataJSON());
+      return route.fulfill({ json: { updated: true } });
+    }
+    return route.fulfill({
+      json: {
+        drive: { closed: false, head: 6 },
+        files: [],
+        versions: [],
+        trash: [],
+        drive_bytes: 0,
+        scratch_capacity_bytes: null,
+        scratch_bytes: null,
+        can_write: true,
+        can_administer: false,
+        next_after: null,
+        index_confirmations: [
+          { id: "estimate", version: 5, estimated_micros: 12000000 },
+        ],
+        index_retries: writes.length
+          ? []
+          : [
+              {
+                id,
+                version: 6,
+                path: "reports/notes.txt",
+                retry: {
+                  attempt,
+                  source: "drive",
+                  ordinal: 39,
+                  target: "search@1.0.0",
+                  cost_micros: null,
+                },
+              },
+            ],
+      },
+    });
+  });
+  await page.goto("/settings?view=nodes");
+  const notice = page.getByRole("region", {
+    name: "Indexing paused for Drive version 6",
+  });
+  await expect(notice).toContainText("reports/notes.txt");
+  await expect(notice).toContainText("Drive input 40");
+  await expect(notice).toContainText("second charge");
+  await notice.getByRole("button", { name: /Allow one retry/ }).click();
+  await expect(notice).toHaveCount(0);
+  expect(writes).toEqual([
+    {
+      action: "decide_index_retry",
+      id,
+      retry: { attempt, decision: "approve" },
+    },
+  ]);
+});

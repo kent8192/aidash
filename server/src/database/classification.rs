@@ -403,6 +403,7 @@ pub const TABLES: &[Table] = &[
 	table("knowledge", "drive_index_files", TenantOwned),
 	table("knowledge", "drive_index_requests", TenantOwned),
 	table("knowledge", "drive_passages", TenantOwned),
+	table("knowledge", "embedding_attempts", TenantOwned),
 	table("knowledge", "memory_bank_decay", TenantOwned),
 	table("knowledge", "memory_bank_policy_changes", TenantOwned),
 	table("knowledge", "memory_bank_settings", TenantOwned),

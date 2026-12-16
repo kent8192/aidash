@@ -522,6 +522,40 @@ mod tests {
 	use super::Tree;
 	use std::fs;
 
+	use crate::apps::execution::test_database;
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn pre_consent_worker_rejects_the_embedding_attempt_ledger(
+		#[from(test_database::database)] database: test_database::DatabaseFuture,
+	) {
+		// The worker image owns its migration sources. Simulate the preceding
+		// image with exactly the two new ledger entries missing.
+		let database = database.await;
+		let community =
+			std::path::Path::new(crate::bootstrap::build::Build::COMMUNITY.manifest_dir);
+		let mut roots = crate::bootstrap::build::current().migration_roots(community);
+		super::ledger_status(&database.url, &roots)
+			.await
+			.unwrap()
+			.require_current()
+			.unwrap();
+		let previous = tempfile::tempdir().unwrap();
+		super::copy_directory(&roots[0], previous.path()).unwrap();
+		roots[0] = previous.path().to_owned();
+		for name in [
+			"0075_embedding_attempts.rs",
+			"0076_embedding_attempts_state.rs",
+		] {
+			fs::remove_file(roots[0].join("knowledge").join(name)).unwrap();
+		}
+
+		let status = super::ledger_status(&database.url, &roots).await.unwrap();
+
+		assert!(matches!(status, super::LedgerStatus::UnknownHistory));
+		assert!(status.require_current().is_err());
+	}
+
 	#[test]
 	fn a_build_with_more_roots_stages_their_apps_together() {
 		let community = tempfile::tempdir().unwrap();

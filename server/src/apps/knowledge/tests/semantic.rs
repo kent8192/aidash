@@ -1183,12 +1183,21 @@ async fn semantic_search_accounts_for_provenance_before_calling_the_provider(
 }
 
 #[rstest::rstest]
+#[case::normal(false)]
+#[case::lost_paid_reply(true)]
 #[tokio::test]
 async fn tenant_embedding_switch_preserves_search_until_the_replacement_is_ready(
+	#[case] lose_reply: bool,
+	#[from(embedding_fault)] fault: Arc<EmbeddingFault>,
+	#[from(embeddings_router)]
+	#[with(fault.clone())]
+	_router: Arc<Router>,
 	#[future(awt)]
 	#[from(common::native_application)]
 	application_fixture: common::ApplicationFixture,
-	#[future(awt)] embeddings: std::sync::Arc<reinhardt::test::fixtures::server::TestServerGuard>,
+	#[future(awt)]
+	#[with(_router.clone())]
+	embeddings: std::sync::Arc<reinhardt::test::fixtures::server::TestServerGuard>,
 ) {
 	let (f, url, schema) = application_fixture.runtime.parts();
 	let app = application_fixture.application.clone();
@@ -1209,7 +1218,7 @@ async fn tenant_embedding_switch_preserves_search_until_the_replacement_is_ready
 			.await
 			.unwrap();
 	}
-	let admin = common::BrowserMapping::new(&f, "acme", "alice").await;
+	let mut admin = common::BrowserMapping::new(&f, "acme", "alice").await;
 	let path = "/api/tenants/acme/embedding-settings";
 	let old = json!({"id":"switch-model", "version":"1.0.0"});
 	let replacement = json!({"id":"switch-model", "version":"2.0.0"});
@@ -1238,6 +1247,7 @@ async fn tenant_embedding_switch_preserves_search_until_the_replacement_is_ready
 	)
 	.await;
 	assert_eq!(status, 200, "{updated_policy}");
+	let policy_revision = revision + 1;
 	let viewer = common::BrowserMapping::new(&f, "acme", "viewer").await;
 	assert_eq!(viewer.send("GET", path, Value::Null).await.0, 403);
 	assert_eq!(
@@ -1301,6 +1311,67 @@ async fn tenant_embedding_switch_preserves_search_until_the_replacement_is_ready
 	assert_eq!(before["model_version"], "1");
 	assert_eq!(before["matches"][0]["entry_id"], entry["id"]);
 
+	let sent = fault.requests();
+	if lose_reply {
+		// The provider has received the billable input but returns no usable vector.
+		fault.set(Fault::Malformed);
+		let worker = tokio::spawn(semantic::worker::run_reembedding(f.store.clone()));
+		let held = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+			loop {
+				let (status, current) = admin.send("GET", path, Value::Null).await;
+				assert_eq!(status, 200, "{current}");
+				if current["retry"]["attempt"].is_string() {
+					break current;
+				}
+				tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+			}
+		})
+		.await;
+		worker.abort();
+		let _ = worker.await;
+		assert_eq!(fault.requests(), sent + 1);
+		let held = held.expect("a lost paid reply requires a decision before the next sweep");
+		assert_eq!(held["settings"], confirmed["settings"]);
+		assert_eq!(held["retry"]["source"], "thread");
+		assert!(held["retry"]["cost_micros"].is_null());
+		let revision = &held["settings"]["revision"];
+		let ordinary = json!({"embedding":replacement,"expected_revision":revision,"confirm":true});
+		let (status, repeated) = admin.send("PUT", path, ordinary).await;
+		assert_eq!(status, 200, "{repeated}");
+		assert_eq!(repeated["retry"], held["retry"]);
+		let approval = json!({"embedding":replacement,"expected_revision":revision,
+            "retry":{"attempt":held["retry"]["attempt"],"decision":"approve"}});
+		assert_eq!(viewer.send("PUT", path, approval.clone()).await.0, 403);
+		let mut mixed = approval.clone();
+		mixed["confirm"] = json!(true);
+		assert_eq!(admin.send("PUT", path, mixed).await.0, 400);
+		// The administrator who chose the switch has since lost tenant.update.
+		// The source authority for the active index stays intact.
+		policy["subjects"]["successor"] = json!({"kind":"user"});
+		policy["policies"].as_array_mut().unwrap().push(json!({
+			"id":"former-admin","effect":"deny","subjects":{"ids":["alice"]},
+			"actions":["tenant.update"],"resources":{"kinds":["tenant"]}
+		}));
+		let (status, changed) = common::post(
+			&app,
+			&common::administrator_token(&f.store.pool).await,
+			"/api/authorization/acme",
+			json!({"expected_revision":policy_revision,"bundle":policy}),
+		)
+		.await;
+		assert_eq!(status, 200, "{changed}");
+		assert_eq!(admin.send("PUT", path, approval.clone()).await.0, 403);
+		admin = common::BrowserMapping::new(&f, "acme", "successor").await;
+		let (status, still_held) = admin.send("GET", path, Value::Null).await;
+		assert_eq!(status, 200, "{still_held}");
+		assert_eq!(still_held["retry"], held["retry"]);
+		fault.clear();
+		let (status, accepted) = admin.send("PUT", path, approval.clone()).await;
+		assert_eq!(status, 200, "{accepted}");
+		assert!(accepted["retry"].is_null());
+		assert_eq!(admin.send("PUT", path, approval).await.0, 409);
+		assert_eq!(fault.requests(), sent + 1);
+	}
 	let worker = tokio::spawn(semantic::worker::run_reembedding(f.store.clone()));
 	let switched = tokio::time::timeout(std::time::Duration::from_secs(10), async {
 		loop {
@@ -1319,6 +1390,7 @@ async fn tenant_embedding_switch_preserves_search_until_the_replacement_is_ready
 		switched.expect("the replacement finished")["settings"]["active"],
 		replacement
 	);
+	assert_eq!(fault.requests(), sent + if lose_reply { 2 } else { 1 });
 	let (status, after) = search(&app, &token, thread).await;
 	assert_eq!(status, 200, "{after}");
 	assert_eq!(after["model_version"], "2");

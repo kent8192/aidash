@@ -34,6 +34,34 @@ cargo run --bin manage startapp myapp
 cargo run --bin manage contract export --format json
 ```
 
+### Rolling out embedding retry consent
+
+Drain all indexing workers, including combined server and worker processes,
+before applying knowledge migrations `0075_embedding_attempts` and
+`0076_embedding_attempts_state` on every Cell. Start the new workers with
+the migration tree packaged with their binary. Keep each image and its
+migration tree together. The startup ledger check rejects an older image
+once these migrations are applied. A process that already passed startup
+would miss that check. The reverse migration also refuses to drop the
+ledger while the latest dispatch for an input remains unresolved. Keep a
+consent-aware worker available for recovery.
+
+The Drive view shows a separate retry decision to the requester. Declining
+ends that request. A current Tenant Administrator can make the decision for
+a pending model switch, where declining cancels only that revision. Waiting
+pauses paid work across Drive and Thread for that switch. The active model
+remains available. Neither the ordinary estimate confirmation nor
+`manage set-tenant-embedding` grants permission to repeat a charge.
+
+A decision names the attempt returned by the latest read. Send
+`retry: { "attempt": "<uuid>", "decision": "approve" }` or use
+`"decline"`. For Drive, include the request `id` and action
+`decide_index_retry` in the normal Drive mutation. For Tenant settings,
+include the pending `embedding` and `expected_revision` in the settings
+update and omit `confirm`. Reload after a conflict. Approval permits one
+retry of the affected input. An exact saved reply takes precedence, and
+another lost response requires another decision. A null cost is unknown.
+
 ### Rust management shell (opt-in)
 
 The generated `commands-shell` feature is intentionally not a default feature.

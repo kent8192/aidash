@@ -1,5 +1,19 @@
 # Aidash native migration history
 
+For #1267, `knowledge/0075_embedding_attempts` records an embedding dispatch
+before a provider can charge for it. `0076_embedding_attempts_state` supplies
+the model state. The physical migration uses PostgreSQL DDL for forced row
+security and a transactional downgrade check. Reinhardt does not express
+those operations. Declining a retry ends the request. It cannot prove that
+the earlier dispatch was free or that its reply will never arrive.
+
+Stop every old indexing process, including combined servers, **before**
+migrating any Cell. Check each Cell's migration ledger before restarting
+workers. Keep the binary and its migration tree together. An older image
+cannot start on this history. Downgrade refuses to discard unresolved heads,
+including decisions awaiting dispatch. Recover with a compatible image and
+preserve the attempt ledger. See the [operator steps](../README.md#rolling-out-embedding-retry-consent).
+
 For #1606, `registry/0126_queue_wave_read` extends the PostgreSQL descriptor
 validator after `registry/0125_playbook_definition_lock`. The registered
 `queue_wave_read` operation uses the Conductor provider and the existing

@@ -294,6 +294,7 @@ async fn retain_cache(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	tenant: &str,
 ) -> Result<()> {
+	crate::apps::knowledge::repositories::paid::retain_vectors(tx, tenant).await?;
 	// Passages belong to the Tenant's digest cache, so Node purge can
 	// remove one Drive without deleting embeddings another Drive still uses.
 	let referenced = Query::select()

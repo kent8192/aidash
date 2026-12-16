@@ -1,6 +1,6 @@
 //! Build replacement vectors under each source's saved authority. Publish a
 //! Tenant's new Thread generations and active model in one transaction.
-use super::{indexing::reembed, postgres_vector::vector};
+use super::{indexing::reembed, paid, postgres_vector::vector};
 use crate::{
 	Error, Result,
 	apps::{
@@ -79,22 +79,28 @@ async fn rebuild_tenant(store: &Store, tenant: &str) -> Result<()> {
 	};
 	// Throttle repeated failure and leave a durable request after a worker crash.
 	embedding_settings::defer(store, tenant, settings.revision).await?;
-	if !embedding_settings::drive_reembedding_ready(&mut *tx, tenant, target).await? {
+	let build = paid::Build::Switch(settings.revision);
+	if paid::blocked(&mut *tx, tenant, build).await?
+		|| !embedding_settings::drive_reembedding_ready(&mut *tx, tenant, target).await?
+	{
 		return Ok(());
 	}
 	let embedding = embedding_settings::embedding_config(&mut *tx, tenant, target).await?;
+	let key = format!("{}@{}", target.id, target.version);
 	let indexes = tenant_indexes(&mut *tx, tenant).await?;
 	let mut prepared = Vec::with_capacity(indexes.len());
 	for index in indexes {
 		let mut spec: IndexingSpec = serde_json::from_value(index.spec.clone())?;
 		spec.embedding = embedding.clone();
 		crate::apps::knowledge::repositories::mutations::validate_index(store, &spec)?;
-		prepared.push(stage(store, &mut tx, index, spec).await?);
+		prepared.push(stage(store, &mut tx, index, spec, settings.revision, &key).await?);
 	}
 
 	embedding_settings::lock_tenant(&mut *tx, tenant, LockType::Update).await?;
 	let current = embedding_settings::read(&mut *tx, tenant).await?;
 	if current.revision != settings.revision
+		|| current.pending.as_ref() != Some(target)
+		|| paid::blocked(&mut *tx, tenant, build).await?
 		|| !embedding_settings::drive_reembedding_ready(&mut *tx, tenant, target).await?
 	{
 		return Ok(());
@@ -147,6 +153,8 @@ async fn stage(
 	tx: &mut Transaction,
 	index: Index,
 	spec: IndexingSpec,
+	settings_revision: i64,
+	target: &str,
 ) -> Result<Generation> {
 	let collection = format!("aidash_{}", Uuid::new_v4().simple());
 	let revision = index
@@ -177,8 +185,15 @@ async fn stage(
 		let mut digest = None;
 		if spec.enabled
 			&& entry.state == "READY"
-			&& let Some((data, content_digest)) =
-				reembed(store, &index.tenant, &entry, &spec).await?
+			&& let Some((data, content_digest)) = reembed(
+				store,
+				&index.tenant,
+				&entry,
+				&spec,
+				settings_revision,
+				target,
+			)
+			.await?
 		{
 			if data.len() != spec.embedding.dimensions {
 				return Err(Error::Invalid(

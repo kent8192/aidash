@@ -1,4 +1,5 @@
 use super::tenant_administration::TenantAdministrations;
+use crate::apps::knowledge::repositories::paid;
 use crate::{
 	Result,
 	apps::identity::{
@@ -28,8 +29,20 @@ impl TenantAdministrations {
 					.locked_for(tx, TENANT_UPDATE, update.is_some())
 					.await?;
 				let estimate = if let Some(update) = update {
-					let confirmed = update.confirm;
-					let estimate = repository::change(tx, &tenant, update).await?;
+					let confirmed = update.confirm || update.retry.is_some();
+					let estimate = if let Some(answer) = &update.retry {
+						repository::decide_retry(
+							tx,
+							&tenant,
+							&administrator.identity.subject,
+							&update,
+							answer,
+						)
+						.await?;
+						None
+					} else {
+						repository::change(tx, &tenant, update).await?
+					};
 					if confirmed {
 						AdministrationActor::TenantAdministrator(administrator.clone())
 							.record(
@@ -50,8 +63,15 @@ impl TenantAdministrations {
 				} else {
 					None
 				};
+				let settings = repository::read(tx, &tenant).await?;
+				let retry = if settings.pending.is_some() {
+					paid::pending(tx, &tenant, paid::Build::Switch(settings.revision)).await?
+				} else {
+					None
+				};
 				Ok(Response {
-					settings: repository::read(tx, &tenant).await?,
+					settings,
+					retry,
 					embeddings: repository::embeddings(tx, &tenant).await?,
 					estimate,
 				})
