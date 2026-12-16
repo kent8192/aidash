@@ -243,14 +243,22 @@ async fn tool_yields_the_space_to_dispatch_before_retry(
 
 mod required;
 
+#[derive(Clone, Copy, Debug)]
+enum BusyReclaim {
+	Wait,
+	Requester,
+	Holder,
+}
+
 /// A failed sweep must leave the original pressure episode intact. A locked
 /// holder does not mean that the requester is out of reclaimable capacity.
 #[rstest::rstest]
-#[case::request(true)]
-#[case::holder(false)]
+#[case::request(BusyReclaim::Wait)]
+#[case::requester_transition(BusyReclaim::Requester)]
+#[case::holder(BusyReclaim::Holder)]
 #[tokio::test]
 async fn a_busy_reclaim_keeps_the_same_wait_until_a_later_pass(
-	#[case] hold_request: bool,
+	#[case] busy: BusyReclaim,
 	#[future] database: DatabaseFixture,
 ) {
 	let db = database.await;
@@ -283,10 +291,10 @@ async fn a_busy_reclaim_keeps_the_same_wait_until_a_later_pass(
 			.unwrap()
 	};
 	let expected = episode().await;
-	let (table, key, id) = if hold_request {
-		("execution_task_capacity_waits", "task_id", task)
-	} else {
-		("task_executions", "id", run)
+	let (table, key, id) = match busy {
+		BusyReclaim::Wait => ("execution_task_capacity_waits", "task_id", task),
+		BusyReclaim::Requester => ("tasks", "id", task),
+		BusyReclaim::Holder => ("task_executions", "id", run),
 	};
 	let lock = Query::select()
 		.column(key)
