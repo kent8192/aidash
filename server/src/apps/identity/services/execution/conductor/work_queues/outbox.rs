@@ -2795,6 +2795,68 @@ mod tests {
 		assert_eq!(fx.store.run_inputs(&fx.scope, run).await.unwrap().len(), 2);
 	}
 
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn an_unfinished_recipient_read_keeps_its_denial_and_cannot_commit(
+		#[future] database: DatabaseFixture,
+	) {
+		use super::super::recipient::Recipient;
+		use crate::apps::identity::models::AuthorizationDecision;
+
+		let fx = OutboxFixture::new(database.await).await;
+		let (_, run, thread, _) = held_result(&fx).await;
+		let auth = crate::authorization::Authorization {
+			pool: fx.store.pool.clone(),
+		};
+		let current = auth.snapshot("acme").await.unwrap();
+		let mut policy = serde_json::to_value(&current.bundle).unwrap();
+		policy["policies"].as_array_mut().unwrap().push(json!({
+			"id":"no-collector-events", "effect":"deny", "subjects":{"ids":[fx.agent_subject]},
+			"actions":["thread.events"], "resources":{"kinds":["thread"]}
+		}));
+		let denied = auth
+			.replace(
+				"acme",
+				current.revision,
+				serde_json::from_value(policy).unwrap(),
+				"deployment_administrator",
+			)
+			.await
+			.unwrap();
+		let mut owner = Access::begin(&fx.store, &fx.identity).await.unwrap();
+		let record = RunInput::read_run(&mut **owner.tx, run).await.unwrap();
+		let mut retire = BTreeSet::new();
+		let mut reader =
+			native::borrowed(Recipient::Recheck(&mut owner, &mut retire).bind(&fx.store, &record))
+				.await
+				.unwrap()
+				.unwrap();
+		let resource = reader.thread(thread).await.unwrap();
+		assert!(matches!(
+			reader.require(&resource, "thread.events").await,
+			Err(Error::Forbidden)
+		));
+		// Abandon the proof before its normal finish_borrow boundary.
+		drop(reader);
+		let error = owner.finish(Ok(())).await.unwrap_err();
+		assert!(
+			format!("{error:?}").contains("cancelled before completion"),
+			"{error:?}"
+		);
+		let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
+		let decisions = AuthorizationDecision::objects()
+			.filter(AuthorizationDecision::field_run_id().eq(Some(run)))
+			.filter(AuthorizationDecision::field_revision().eq(denied.revision))
+			.filter(AuthorizationDecision::field_subject().eq(fx.agent_subject.clone()))
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+		assert_eq!(decisions.len(), 1);
+		assert_eq!(decisions[0].action, "thread.events");
+		assert_eq!(decisions[0].decision.0["allowed"], false);
+	}
+
 	struct PendingOrigin {
 		source: Uuid,
 		entered: tokio::sync::Notify,
