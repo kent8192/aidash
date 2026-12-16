@@ -1,7 +1,9 @@
 //! The Tenant's own policy, which a Tenant Administrator reads and replaces
 //! through its Mapping (#356, #357; ADR 0021 and ADR 0026 amended).
 use super::{AdministrationActor, AdministrationEvent, TenantAdministrator, rules};
-use crate::apps::identity::models::{AuthorizationDecision, AuthorizationRevision};
+use crate::apps::identity::models::{
+	AuthorizationDecision, AuthorizationDecisionCount, AuthorizationRevision,
+};
 use crate::authorization::Snapshot;
 use crate::database::native::Pool;
 use crate::{Error, Result};
@@ -68,10 +70,20 @@ impl TenantAdministrator {
 		.await
 	}
 
-	pub(crate) async fn decisions(&self, db: &Pool, after: i64, limit: i64) -> Result<Vec<Value>> {
+	pub(crate) async fn decisions(
+		&self,
+		db: &Pool,
+		after: i64,
+		limit: i64,
+		include_counts: bool,
+	) -> Result<Vec<Value>> {
 		db.atomic(&self.scope()?, async |tx| {
 			self.locked_for(tx, rules::DECISION_READ, false).await?;
-			AuthorizationDecision::page(tx, self.tenant(), after, limit).await
+			if include_counts {
+				AuthorizationDecisionCount::page(tx, self.tenant(), after, limit).await
+			} else {
+				AuthorizationDecision::page(tx, self.tenant(), after, limit).await
+			}
 		})
 		.await
 	}

@@ -6156,7 +6156,7 @@
     "method": "GET",
     "name": "authorization-decisions",
     "path": "/api/authorization/{tenant}/decisions",
-    "query_parameters": ["after", "limit"],
+    "query_parameters": ["after", "include_counts", "limit"],
     "responses": {
       "200": {
         "definitions": {},

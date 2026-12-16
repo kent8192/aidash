@@ -250,6 +250,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "generation_policy_history"
 		| "inbox"
 		| "authorization_bundles"
+		| "authorization_decision_counts"
 		| "authorization_decisions"
 		| "authorization_revisions"
 		| "credential_store_keys"

@@ -139,6 +139,7 @@ impl NativeAccess {
 			.begin_read_walk(DecisionOwner::Run(run), outermost);
 		let result = self.run_reads_visible_in(run).await;
 		// A `false` reached while a Node did not answer is not a verdict (#751).
+		let result = self.access.end_read_walk(walk, result).await;
 		let unconfirmed = matches!(result, Ok(false)) && !self.access.unavailable_peers.is_empty();
 		match result {
 			Ok(_) if unconfirmed && outermost => self.access.read_verdicts.abandon(),
@@ -150,7 +151,7 @@ impl NativeAccess {
 			Err(_) if outermost => self.access.read_verdicts.abandon(),
 			Err(_) => {}
 		}
-		self.access.end_read_walk(walk, result).await
+		result
 	}
 
 	async fn run_reads_visible_in(&mut self, run: Uuid) -> Result<bool> {
