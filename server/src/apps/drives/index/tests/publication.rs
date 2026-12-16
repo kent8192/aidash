@@ -388,7 +388,7 @@ async fn replacement_owner_fences_previous_dispatch_and_adopts_sealed_files_with
 	populate(&f.store, TENANT, &second.claim, &embedding, &prepared, work)
 		.await
 		.unwrap();
-	release_all(&f.store, TENANT, &prepared).await;
+	drop(prepared);
 	assert_eq!(log.lock().unwrap().len(), 2);
 	assert!(f.records("drive_passages").await.is_empty());
 	assert!(publish(&f.store, &request, &first.claim).await.is_err());
@@ -547,7 +547,7 @@ async fn publication_revalidates_the_requester_and_search_checks_current_private
 	)
 	.await
 	.unwrap();
-	release_all(&f.store, TENANT, &prepared).await;
+	drop(prepared);
 	assert_eq!(f.records("drive_index_parts").await.len(), 1);
 	let mut rules = policy(false);
 	rules["policies"][0]["actions"] = json!(["node.use", "node.read"]);
