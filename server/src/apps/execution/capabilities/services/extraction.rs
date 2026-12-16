@@ -334,6 +334,41 @@ async fn draw_page(
 	Ok((summary, sink))
 }
 
+/// The second admission resolves the source again before consuming this
+/// answer. A different Tenant, file or requested page cannot reuse it.
+pub(crate) struct DrawPage {
+	source: BlobSource,
+	target: use_cases::rules::PageTarget,
+	key: String,
+}
+
+pub(crate) struct DrawnPage {
+	tenant: String,
+	digest: String,
+	key: String,
+	summary: use_cases::rules::RenderSummary,
+	sink: Collected,
+}
+
+impl DrawPage {
+	pub(crate) async fn execute(mut self, store: &Store) -> Result<Box<DrawnPage>> {
+		let tenant = self.source.tenant.clone();
+		let (summary, sink) = draw_page(store, &tenant, &mut self.source, &self.target).await?;
+		Ok(Box::new(DrawnPage {
+			tenant,
+			digest: self.source.original.digest,
+			key: self.key,
+			summary,
+			sink,
+		}))
+	}
+}
+
+pub(crate) enum Page {
+	Draw(Box<DrawPage>),
+	Ready(use_cases::rules::PageView),
+}
+
 /// Draw one page on the Runner, or reuse the image drawn before, and keep it as
 /// an object the reading Tenant owns: it counts against the Tenant's storage
 /// like any capability object, and the object reclamation removes it once it
@@ -341,9 +376,10 @@ async fn draw_page(
 pub(crate) async fn render_page(
 	store: &Store,
 	access: &mut Access,
-	source: &mut BlobSource,
+	source: BlobSource,
+	drawn: Option<Box<DrawnPage>>,
 	target: &aidash_domain::capabilities::extraction::PageTarget,
-) -> Result<aidash_domain::capabilities::extraction::PageView> {
+) -> Result<Page> {
 	let tenant = access.identity.tenant.clone();
 	let source_digest = source.original.digest.clone();
 	let id = cache_id(&tenant, &source_digest);
@@ -353,11 +389,19 @@ pub(crate) async fn render_page(
 	} else {
 		aidash_domain::registry::rules::digest(&json!([target, PAGE_IMAGE_DPI]))
 	};
-	let drawn = if claim_page(access.tx.native_mut(), &tenant, id, &key).await? {
-		None
-	} else {
-		Some(draw_page(store, &tenant, source, target).await?)
-	};
+	if let Some(answer) = &drawn
+		&& (answer.tenant != tenant || answer.digest != source_digest || answer.key != key)
+	{
+		return Err(Error::Conflict("FILE_CHANGED".into()));
+	}
+	let hit = claim_page(access.tx.native_mut(), &tenant, id, &key).await?;
+	if !hit && drawn.is_none() {
+		return Ok(Page::Draw(Box::new(DrawPage {
+			source,
+			target: target.clone(),
+			key,
+		})));
+	}
 	// Serialize only the document read/modify/write. A sibling may have
 	// inserted the first record or published more pages during our render.
 	cache_lock(access.tx.native_mut(), format!("page-images:{id}")).await?;
@@ -380,34 +424,40 @@ pub(crate) async fn render_page(
 		if blobs.exists(&tenant, digest).await? {
 			record.expires_at = Some(expires_at);
 			records::update(access, &mut record).await?;
-			return Ok(aidash_domain::capabilities::extraction::PageView::Image(
-				RenderedPage {
+			return Ok(Page::Ready(
+				aidash_domain::capabilities::extraction::PageView::Image(RenderedPage {
 					digest: image.digest,
 					size: image.size,
 					page_count: image.provenance["page_count"]
 						.as_u64()
 						.or_else(|| record.data["page_count"].as_u64())
 						.map(|pages| pages as u32),
-				},
+				}),
 			));
 		}
 	}
 	// A previously cached image may have been reclaimed since the probe.
-	let (summary, sink) = match drawn {
-		Some(result) => result,
-		None => draw_page(store, &tenant, source, target).await?,
+	let Some(answer) = drawn else {
+		return Ok(Page::Draw(Box::new(DrawPage {
+			source,
+			target: target.clone(),
+			key,
+		})));
 	};
+	let DrawnPage { summary, sink, .. } = *answer;
 	if target.visual.list_sheets {
-		return Ok(aidash_domain::capabilities::extraction::PageView::Sheets(
-			summary.sheets,
+		return Ok(Page::Ready(
+			aidash_domain::capabilities::extraction::PageView::Sheets(summary.sheets),
 		));
 	}
 	if target.text_only {
-		return Ok(aidash_domain::capabilities::extraction::PageView::Text {
-			content: summary.text.unwrap_or_default(),
-			truncated: summary.truncated,
-			page_count: summary.page_count,
-		});
+		return Ok(Page::Ready(
+			aidash_domain::capabilities::extraction::PageView::Text {
+				content: summary.text.unwrap_or_default(),
+				truncated: summary.truncated,
+				page_count: summary.page_count,
+			},
+		));
 	}
 	let digest = sink
 		.digest
@@ -454,12 +504,12 @@ pub(crate) async fn render_page(
 			.await?;
 		}
 	}
-	Ok(aidash_domain::capabilities::extraction::PageView::Image(
-		RenderedPage {
+	Ok(Page::Ready(
+		aidash_domain::capabilities::extraction::PageView::Image(RenderedPage {
 			digest,
 			size,
 			page_count: summary.page_count,
-		},
+		}),
 	))
 }
 
