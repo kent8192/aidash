@@ -17,11 +17,15 @@ def fixture():
         "covered_seconds": END,
         "interruptions": [],
         "violations": [],
+        "submitted": [
+            dict(page=i, item=f"p{i}", source_digest="1" * 64)
+            for i in range(1, 361)
+        ],
         "completions": [
             dict(
                 seconds=i if i < 10 else 2 * HOUR + i - 10,
                 page=i + 1,
-                item=f"p{i}",
+                item=f"p{i + 1}",
                 task=f"t{i}",
             )
             for i in range(17)
@@ -53,12 +57,39 @@ class OcrTrial(unittest.TestCase):
             {"concurrency": 4},
             {"covered_seconds": END - 1},
             {"completions": []},
-            {"page_count": 17},
+            {"page_count": 17, "submitted": fixture()["submitted"][:17]},
         ]:
             with self.subTest(change=change):
                 self.assertEqual(
                     summarize(fixture() | change)["status"], "inconclusive"
                 )
+
+    def test_partial_or_unverifiable_enrollment_cannot_pass(self):
+        trial = fixture()
+        rows = trial.pop("submitted")
+        for change in [
+            {},
+            {"submitted": rows[:17]},
+            {"submitted": rows[:-1] + [dict(rows[-1], source_digest=None)]},
+            {"submitted": rows[:-1] + [dict(rows[-1], page=None)]},
+        ]:
+            self.assertEqual(summarize(trial | change)["status"], "inconclusive")
+
+    def test_duplicate_or_incorrect_requests_are_safety_violations(self):
+        for change in [
+            {"item": "p2"},
+            {"page": 2},
+            {"page": 361},
+            {"source_digest": "2" * 64},
+            {"item": "not-the-completed-item"},
+        ]:
+            with self.subTest(change=change):
+                trial = fixture()
+                trial["submitted"][0].update(change)
+                self.assertEqual(summarize(trial)["status"], "fail")
+        trial = fixture()
+        trial["submitted"].append(trial["submitted"][0])
+        self.assertEqual(summarize(trial)["status"], "fail")
 
     def test_a_correctness_violation_always_fails_even_if_never_completed(self):
         trial = fixture() | {"covered_seconds": HOUR}
