@@ -17,8 +17,7 @@ use aidash_application::ports::capabilities::execution_pod::{
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::capabilities::Digest;
 use aidash_domain::scratch::lifecycle::{
-	CheckpointKey, CheckpointState, Command, Observation, ObservationKind, PodEndReason, Slot,
-	StorageState,
+	CheckpointKey, Command, Observation, ObservationKind, PodEndReason, Slot, StorageState,
 };
 use serde_json::json;
 use std::sync::LazyLock;
@@ -545,11 +544,7 @@ async fn run_layer(
 			checkpoint,
 			task_generation,
 		} => {
-			let due = slot.layer.has_volume
-				&& slot.checkpoints.iter().any(|c| {
-					c.key == *checkpoint && c.state == CheckpointState::Pending && c.requested
-				});
-			if !due {
+			if !slot.can_snapshot(*checkpoint, *task_generation) {
 				return Ok(Outcome::Obsolete);
 			}
 			let Some(placement) = placement(&current, None)? else {

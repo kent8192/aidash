@@ -478,6 +478,11 @@ pub(crate) async fn store(
 			Some(index) => {
 				let mut row = rows.checkpoints.swap_remove(index);
 				let before = row.clone();
+				if checkpoint.requested && !matches!(checkpoint.key, CheckpointKey::Final(_)) {
+					row.task_generation = rows.layer.task_generation;
+					row.pod_generation = rows.pod.as_ref().map(|p| p.generation);
+					row.pod_id = rows.pod.as_ref().map(|p| p.id);
+				}
 				write_checkpoint(&mut row, checkpoint, position)?;
 				if row != before {
 					LayerCheckpoint::objects()

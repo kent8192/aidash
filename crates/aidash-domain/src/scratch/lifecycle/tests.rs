@@ -700,12 +700,42 @@ fn idle_stop_requests_idle_stop_only_when_pod_is_live() {
 	);
 	assert_eq!(script.slot.pod.as_ref().unwrap().state, PodState::Running);
 
+	let id = Uuid::from_u128(12);
+	let key = CheckpointKey::Copy(id);
+	script.run(Event::CopyNeeded { id }, 2);
+	let old = script.slot.layer.task_generation;
 	script.see(
 		ObservationKind::PodGone {
 			uid: "u1".into(),
 			reason: PodEndReason::Stopped,
 		},
 		3,
+	);
+	let new = script.slot.layer.task_generation;
+	assert!(new > old);
+	assert!(!script.slot.can_snapshot(key, old));
+	assert!(script.slot.can_snapshot(key, new));
+	assert_eq!(
+		script.commands,
+		[Command::TakeSnapshot {
+			checkpoint: key,
+			task_generation: new
+		}]
+	);
+	assert_eq!(
+		script.run(
+			observed_about(
+				None,
+				old,
+				ObservationKind::SnapshotUploaded {
+					checkpoint: key,
+					digest: "old".into(),
+					bytes: 3
+				}
+			),
+			4
+		),
+		Some(Ignored::Stale)
 	);
 	let ignored = next(&script.slot, &Event::IdleStop, at(4)).unwrap();
 	assert!(ignored.commands.is_empty());

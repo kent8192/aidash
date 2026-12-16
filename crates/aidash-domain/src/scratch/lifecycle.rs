@@ -292,6 +292,17 @@ impl Slot {
 			})
 	}
 
+	/// Only the request for the current Task generation can still produce
+	/// a usable answer. An outbox row may predate an idle stop.
+	pub fn can_snapshot(&self, key: CheckpointKey, generation: NonZeroU64) -> bool {
+		self.layer.has_volume
+			&& self.layer.task_generation == generation
+			&& self
+				.checkpoints
+				.iter()
+				.any(|c| c.key == key && c.state == CheckpointState::Pending && c.requested)
+	}
+
 	fn final_key(&self) -> CheckpointKey {
 		CheckpointKey::Final(self.layer.task_generation)
 	}
@@ -306,6 +317,22 @@ pub fn next(slot: &Slot, event: &Event, now: DateTime<Utc>) -> Result<Step, Refu
 		now,
 	};
 	run.apply(event)?;
+	// A Pod stop advances both fences. Replace outstanding snapshot
+	// requests now instead of waiting for their 30-minute timeout.
+	if run.slot.layer.task_generation != slot.layer.task_generation
+		&& run.slot.layer.state == LayerState::Active
+		&& run.slot.layer.has_volume
+	{
+		for copy in &mut run.slot.checkpoints {
+			if copy.requested && !matches!(copy.key, CheckpointKey::Final(_)) {
+				copy.request(now);
+				run.commands.push(Command::TakeSnapshot {
+					checkpoint: copy.key,
+					task_generation: run.slot.layer.task_generation,
+				});
+			}
+		}
+	}
 	run.settle();
 	run.track_phase(matches!(event, Event::Tick));
 	Ok(Step {
