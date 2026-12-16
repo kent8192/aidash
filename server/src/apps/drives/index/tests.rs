@@ -250,7 +250,7 @@ impl Fixture {
 		let (drive, grant) = db::drive(&mut access, &NodeName::derived(TENANT), false).await?;
 		let result = consent::decide(
 			&mut access,
-			drive.id,
+			&drive,
 			&grant,
 			id,
 			&paid::Answer { attempt, decision },

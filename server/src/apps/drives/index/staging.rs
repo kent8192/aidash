@@ -262,9 +262,17 @@ async fn pin(
 	.await
 }
 
-fn deadline() -> DateTime<Utc> {
-	Utc::now() + chrono::Duration::seconds(90)
+// Admission and expiry use the same clock even across worker hosts.
+async fn now(tx: &mut dyn TransactionExecutor) -> Result<DateTime<Utc>> {
+	let clock = Query::select()
+		.expr(Expr::cust("clock_timestamp()"))
+		.to_string(PostgresQueryBuilder);
+	crate::database::native::query_scalar(&clock)
+		.scalar_one(&mut *tx)
+		.await
 }
+
+const LEASE: chrono::Duration = chrono::Duration::seconds(90);
 
 /// Caller holds the request or pending setting. Each takeover installs a
 /// fresh owner, including a retry of the same model and the same revision.
@@ -282,36 +290,31 @@ pub(super) async fn claim(
 	let current = db::rows::<Build>(tx, builds(tenant, work).lock(LockType::Update))
 		.await?
 		.pop();
-	let owner = Uuid::new_v4();
-	let mut id = None;
+	let clock = now(tx).await?;
+	let mut existing = None;
 	if let Some(build) = current {
 		if build.target != target {
 			// A new active model invalidates a personal build. The physical
 			// receipts survive and cannot be used for a different model.
 			db::delete(tx, BUILDS, tenant, db::col("id").eq(Expr::value(build.id))).await?;
 		} else {
-			if build.revision == revision && build.owner.is_some() && build.lease_until > Utc::now()
-			{
+			if build.revision == revision && build.owner.is_some() && build.lease_until > clock {
 				return Ok(None);
 			}
-			db::update(
-				tx,
-				BUILDS,
-				tenant,
-				build.id,
-				[
-					("revision", Expr::value(revision).into()),
-					("owner", Expr::value(owner).into()),
-					("lease_until", Expr::value(deadline()).into()),
-				],
-			)
-			.await?;
-			id = Some(build.id);
+			existing = Some(build);
 		}
 	}
-	let id = if let Some(id) = id {
-		id
+	let id = if let Some(build) = &existing {
+		build.id
 	} else {
+		// A Thread-only switch needs no Drive claim.
+		if request_id.is_none()
+			&& db::rows::<db::Entry>(tx, sources(tenant, work).limit(1))
+				.await?
+				.is_empty()
+		{
+			return Ok(None);
+		}
 		let id = Uuid::new_v4();
 		db::insert(
 			tx,
@@ -322,7 +325,6 @@ pub(super) async fn claim(
 				"request_id",
 				"revision",
 				"target",
-				"owner",
 				"lease_until",
 			],
 			[
@@ -331,13 +333,13 @@ pub(super) async fn claim(
 				request_id.into_value(),
 				revision.into(),
 				target.clone().into(),
-				owner.into(),
-				deadline().into(),
+				clock.into(),
 			],
 		)
 		.await?;
 		id
 	};
+	let owner = Uuid::new_v4();
 	let node = if let IndexWork::Personal(request) = work {
 		Some(
 			db::rows::<db::Drive>(
@@ -364,6 +366,26 @@ pub(super) async fn claim(
 		pin(tx, tenant, &claim, &snapshot.unpinned).await?;
 		snapshot = Snapshot::read(tx, tenant, work, id, &claim.target, false).await?;
 	}
+	// Keep finished switches continuously available to the activation
+	// transaction, even if Drive ticks continue while Threads catch up.
+	if request_id.is_none() && snapshot.missing.is_empty() {
+		if existing.is_some_and(|build| build.owner.is_some()) {
+			db::update(tx, BUILDS, tenant, id, [("owner", Expr::null().into())]).await?;
+		}
+		return Ok(None);
+	}
+	db::update(
+		tx,
+		BUILDS,
+		tenant,
+		id,
+		[
+			("revision", Expr::value(revision).into()),
+			("owner", Expr::value(owner).into()),
+			("lease_until", Expr::value(clock + LEASE).into()),
+		],
+	)
+	.await?;
 	Ok(Some(Plan {
 		claim,
 		missing: snapshot.missing,
@@ -400,12 +422,13 @@ impl Claim {
 			.pool
 			.atomic(&TenancyScope::tenant(tenant)?, async |tx| {
 				self.lock(tx, tenant).await?;
+				let deadline = now(tx).await? + LEASE;
 				db::update(
 					tx,
 					BUILDS,
 					tenant,
 					self.id,
-					[("lease_until", Expr::value(deadline()).into())],
+					[("lease_until", Expr::value(deadline).into())],
 				)
 				.await
 			})

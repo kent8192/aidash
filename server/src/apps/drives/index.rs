@@ -1,7 +1,7 @@
 //! Drive-specific passages. The manifest and current authority own visibility.
 use super::repository as db;
 use crate::apps::knowledge::repositories::paid;
-pub(crate) mod consent;
+pub(super) mod consent;
 mod staging;
 use crate::{Error, Result, apps::identity::repositories::embedding_settings, store::Store};
 use aidash_application::{
@@ -383,7 +383,7 @@ async fn run_plan(
 	};
 	let result = tokio::select! {
 		result = operation => result,
-		() = renewal => Err(Error::Conflict("Drive index renewal stopped".into())),
+		_ = renewal => Err(Error::Conflict("Drive index renewal stopped".into())),
 	};
 	let released = claim.release(store, tenant).await;
 	result.and(released)
@@ -446,6 +446,22 @@ async fn confirmed(
 		.await
 }
 
+// Producer checks can reach peers. Only take business locks after they
+// finish, then verify that the checked Node still owns the same Drive.
+async fn lock_drive(tx: &mut dyn TransactionExecutor, request: &Pending, node: &str) -> Result<()> {
+	let tenant = &request.tenant;
+	let drive = db::select("drives", tenant)
+		.and_where(db::col("id").eq(Expr::value(request.drive_id)))
+		.and_where(db::col("node").eq(Expr::value(node)))
+		.lock(LockType::Share)
+		.lock_behavior(reinhardt::query::LockBehavior::Nowait)
+		.to_owned();
+	if db::rows::<db::Drive>(tx, &drive).await?.is_empty() {
+		return Err(Error::Conflict("Drive moved during indexing".into()));
+	}
+	Ok(())
+}
+
 async fn publish(store: &Store, request: &Pending, claim: &staging::Claim) -> Result<()> {
 	let Some((mut access, node)) = consent::requester(store, request).await? else {
 		return Ok(());
@@ -459,15 +475,7 @@ async fn publish(store: &Store, request: &Pending, claim: &staging::Claim) -> Re
 		if claim.owner.node.as_ref() != Some(&node) {
 			return Err(Error::Conflict("Drive moved before publication".into()));
 		}
-		let drive = db::select("drives", tenant)
-			.and_where(db::col("id").eq(Expr::value(request.drive_id)))
-			.and_where(db::col("node").eq(Expr::value(node)))
-			.lock(LockType::Share)
-			.lock_behavior(reinhardt::query::LockBehavior::Nowait)
-			.to_owned();
-		if db::rows::<db::Drive>(tx, &drive).await?.is_empty() {
-			return Err(Error::Conflict("Drive moved during indexing".into()));
-		}
+		lock_drive(tx, request, &node).await?;
 		staging::publish(tx, request, claim).await?;
 		db::update(
 			tx,
@@ -628,18 +636,21 @@ async fn rebuild_pending(store: &Store) -> Result<()> {
 		.to_owned();
 	let generations = db::rows::<Generation>(tx.as_mut(), &query).await?;
 	tx.commit().await?;
-	for generation in generations {
-		let result = rebuild_generation(
-			store,
-			&generation.tenant,
-			&generation.pending,
-			generation.revision,
-		)
+	use futures_util::StreamExt as _;
+	futures_util::stream::iter(generations)
+		.for_each_concurrent(2, |generation| async move {
+			let result = rebuild_generation(
+				store,
+				&generation.tenant,
+				&generation.pending,
+				generation.revision,
+			)
+			.await;
+			if let Err(error) = result {
+				tracing::warn!(tenant = %generation.tenant, %error, "Drive re-embedding will retry");
+			}
+		})
 		.await;
-		if let Err(error) = result {
-			tracing::warn!(tenant = %generation.tenant, %error, "Drive re-embedding will retry");
-		}
-	}
 	Ok(())
 }
 

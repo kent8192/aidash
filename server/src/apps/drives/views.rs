@@ -423,7 +423,9 @@ async fn mutate(access: &mut Access, node: &NodeName, input: Mutation) -> Result
 	{
 		return move_drive(access, node, &NodeName::parse(&destination)?, confirm).await;
 	}
-	let (drive, grant) = db::drive(access, node, true).await?;
+	// Consent checks producer dependencies before taking business locks.
+	let lock = !matches!(&input, Mutation::DecideIndexRetry { .. });
+	let (drive, grant) = db::drive(access, node, lock).await?;
 	let (path, base_version, change, restored, producer) = match input {
 		Mutation::Close { closed } => {
 			if !grant.administrator {
@@ -440,7 +442,7 @@ async fn mutate(access: &mut Access, node: &NodeName, input: Mutation) -> Result
 			return Ok(MutationResult::Updated { updated: true });
 		}
 		Mutation::DecideIndexRetry { id, retry } => {
-			index::consent::decide(access, drive.id, &grant, id, &retry).await?;
+			index::consent::decide(access, &drive, &grant, id, &retry).await?;
 			return Ok(MutationResult::Updated { updated: true });
 		}
 		Mutation::ConfirmIndex { id } => {

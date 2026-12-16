@@ -89,6 +89,7 @@ pub(crate) async fn status(
 			query
 				.and_where(db::col("drive_id").eq(Expr::value(drive)))
 				.and_where(db::col("id").eq(Expr::value(retry.source_id)))
+				.and_where(db::col("removed_in_version").is_null())
 				.and_where(db::col("indexed").eq(true))
 				.and_where(db::col("added_in_version").eq(request.version));
 			db::readable(&mut query, grant);
@@ -109,14 +110,13 @@ pub(crate) async fn status(
 
 pub(crate) async fn decide(
 	access: &mut Access,
-	drive: Uuid,
+	drive: &db::Drive,
 	grant: &db::Grant,
 	id: Uuid,
 	answer: &paid::Answer,
 ) -> Result<()> {
-	let query = own(drive, grant)
+	let query = own(drive.id, grant)
 		.and_where(db::col("id").eq(Expr::value(id)))
-		.lock(LockType::Update)
 		.to_owned();
 	let request = db::rows::<Pending>(access.tx.as_mut(), &query)
 		.await?
@@ -125,8 +125,13 @@ pub(crate) async fn decide(
 	if !permitted(access, grant, &request).await? {
 		return Err(Error::Forbidden);
 	}
+	let tx = access.tx.as_mut();
+	if !lock_request_in(tx, &request).await? {
+		return Err(Error::Conflict("Drive index request changed".into()));
+	}
+	lock_drive(tx, &request, &drive.node).await?;
 	paid::decide(
-		access.tx.as_mut(),
+		tx,
 		&grant.tenant,
 		paid::Build::Drive(id),
 		&grant.person,
@@ -138,7 +143,7 @@ pub(crate) async fn decide(
 		paid::Decision::Approve => &request.state,
 	};
 	db::update(
-		access.tx.as_mut(),
+		tx,
 		"drive_index_requests",
 		&grant.tenant,
 		id,
