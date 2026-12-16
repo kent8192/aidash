@@ -1039,6 +1039,11 @@ impl WorkerAuthority {
 				invoke(&mut access, f, local, op, input.clone(), key).await
 			};
 			let result = batch::finish(&mut **access.tx, result).await;
+			if participant && matches!(op, "pass" | "work_return") {
+				// These operations run the full Card pass below, after releasing
+				// the lease. Give a busy start only one try in this activation.
+				access.tx.queue_starts = None;
+			}
 			access.finish(result).await
 		})
 		.await;
@@ -1199,7 +1204,7 @@ impl WorkerAuthority {
 	}
 }
 
-async fn invoke(
+pub(super) async fn invoke(
 	access: &mut Access,
 	f: &Federation,
 	run: &Run,

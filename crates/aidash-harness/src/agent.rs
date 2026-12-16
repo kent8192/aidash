@@ -4340,7 +4340,7 @@ connection: None,
 					let seconds = if output["team_wait"] == true && (handoff || aidash_domain::topology::team::TOOLS.contains(&call.name.as_str())) {
                         run.recovery.team_wait = true;
                         if handoff {
-                            run.recovery.team_tasks = serde_json::from_value(output["team_tasks"].clone())?;
+                            run.recovery.team_tasks = serde_json::from_value(output.get("team_wait_tasks").unwrap_or(&output["team_tasks"]).clone())?;
                         }
                         3600
                     } else if handoff {

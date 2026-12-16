@@ -736,6 +736,12 @@ impl WorkQueueState {
 
 	/// Number of items currently runnable (used for K8s HPA metric `aidash_work_queue_runnable_items`).
 	pub fn runnable_count(&self) -> usize {
+		self.runnable_count_with_corrections(|_| false)
+	}
+
+	/// Count a waiting item when its Back Pass reply has arrived. The caller
+	/// owns the pending notices, which are separate from the queue state.
+	pub fn runnable_count_with_corrections(&self, ready: impl Fn(&str) -> bool) -> usize {
 		if self.stopped
 			|| self.circuit_breaker.tripped
 			|| self.sign_in_hold.is_some()
@@ -747,7 +753,7 @@ impl WorkQueueState {
 			.values()
 			.filter(|item| {
 				item.status == QueueItemStatus::Pending
-					&& !item.awaiting_correction
+					&& (!item.awaiting_correction || ready(&item.item_id))
 					&& !item.judgment_hold
 			})
 			.count()
@@ -780,6 +786,12 @@ impl WorkQueueState {
 	/// subsequent dispatch with fresh admission checks (ADR 0215).
 	pub fn next_dispatch_item(&mut self, admission: DispatchAdmission) -> Option<String> {
 		self.take_pending(admission, 1).pop()
+	}
+
+	/// Whether one item may occupy a slot, including a held judgment resuming
+	/// without selecting a new item or spending another attempt.
+	pub fn can_start(&self, admission: DispatchAdmission) -> bool {
+		self.available_slots(admission) != 0
 	}
 
 	pub(super) fn available_slots(&self, admission: DispatchAdmission) -> usize {

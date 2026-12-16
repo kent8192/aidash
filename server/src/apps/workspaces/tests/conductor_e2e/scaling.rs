@@ -536,6 +536,19 @@ async fn a_queue_starts_with_four_items_in_flight_and_the_rest_pending(
 	assert_eq!(runs.len(), 4, "only running items have a Run");
 	assert!(runs.values().all(|run| !tasks.contains(&run.task_id)));
 	assert_eq!(in_flight(&runs), 4);
+	let conductor = s.runtime.store.run(&TEST_FIXTURE, s.run).await.unwrap();
+	assert_eq!(
+		conductor.recovery.team_tasks.len(),
+		1,
+		"only the boundary participant wakes the Conductor"
+	);
+	assert!(
+		conductor
+			.recovery
+			.team_tasks
+			.iter()
+			.all(|t| !tasks.contains(t))
+	);
 	for item in q["items"].as_array().unwrap() {
 		assert_eq!(
 			item["child_task_id"].is_string(),
@@ -732,7 +745,7 @@ async fn a_full_window_with_no_responses_grows_after_a_quiet_minute(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let (s, _) = open_queue(&fixture, 8, None).await;
+	let (s, _) = open_queue(&fixture, 32, None).await;
 	// Four items run and nobody ticks them: a long command gives no responses.
 	evaluate(&s).await;
 	let q = queue(&s).await;
@@ -749,6 +762,44 @@ async fn a_full_window_with_no_responses_grows_after_a_quiet_minute(
 		"a quiet round completes: {q}"
 	);
 	assert_eq!(n(&q, "running"), 8, "{q}");
+	// Repeat with the 28-item initial backlog from #1673, retaining the
+	// simulated clock so that the second full round grows from 8 to 16.
+	let start = folded_queue(&s).await.last_evaluated_at.unwrap();
+	for tick in 1..=12 {
+		evaluate_at(&s, start + Span::seconds(5 * tick)).await;
+	}
+	let q = queue(&s).await;
+	assert_eq!(
+		(
+			n(&q, "current_concurrency"),
+			n(&q, "running"),
+			n(&q, "pending")
+		),
+		(16, 16, 16),
+		"{q}"
+	);
+	use aidash_domain::topology::journal::Change;
+	use std::collections::BTreeSet;
+	let events = committed_changes(&s, &[s.thread]).await;
+	let mut starts = BTreeSet::new();
+	let mut observations = BTreeSet::new();
+	for (tx, event) in events {
+		match event.change {
+			Change::Evaluated { .. } => {
+				observations.insert(tx);
+			}
+			Change::ItemDispatched { .. } => {
+				assert!(starts.insert(tx), "two Items started together");
+			}
+			_ => {}
+		}
+	}
+	assert_eq!(starts.len(), 16);
+	assert!(!observations.is_empty());
+	assert!(
+		observations.is_disjoint(&starts),
+		"a rolled-back start would lose scaling observations"
+	);
 }
 
 #[rstest::rstest]
@@ -1028,7 +1079,8 @@ async fn an_item_waiting_for_pod_capacity_halves_the_queue_and_stops_new_starts(
 	assert_eq!((n(&q, "running"), n(&q, "pending")), (1, 8), "{q}");
 	// Capacity comes back: the next pass dispatches again.
 	exec(&s, "DELETE FROM execution_task_capacity_waits").await;
-	evaluate_at(&s, observed_at).await;
+	// A replay of the previous tick must not take a second observation.
+	evaluate_at(&s, observed_at + Span::seconds(5)).await;
 	let q = queue(&s).await;
 	assert_eq!(
 		(n(&q, "running"), n(&q, "pending")),
@@ -1333,4 +1385,645 @@ async fn a_document_that_carries_a_limit_is_refused_with_the_rule(
 			.as_array()
 			.is_none_or(Vec::is_empty)
 	);
+}
+
+// Compare PostgreSQL inserting transactions, not just adjacent one-item
+// events. The Journal is append-only, so later progress cannot rewrite xmin.
+async fn committed_changes(
+	s: &Scenario,
+	streams: &[Uuid],
+) -> Vec<(String, aidash_domain::topology::journal::Event)> {
+	use aidash_server::database::native::query;
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	};
+	let sql = Query::select()
+		.expr_as(Expr::col("xmin").cast_as("text"), Alias::new("writer"))
+		.expr_as(Expr::col("event").cast_as("text"), Alias::new("payload"))
+		.from(Alias::new("subnode_journal_events"))
+		.and_where(Expr::col("subnode").is_in(streams.iter().copied().map(Expr::value)))
+		.order_by(Alias::new("subnode"), Order::Asc)
+		.order_by(Alias::new("sequence"), Order::Asc)
+		.to_string(PostgresQueryBuilder);
+	query(&sql)
+		.fetch_all(s.runtime.store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap()
+		.into_iter()
+		.map(|row| {
+			let payload: String = row.try_get("payload").unwrap();
+			(
+				row.try_get("writer").unwrap(),
+				serde_json::from_str(&payload).unwrap(),
+			)
+		})
+		.collect()
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn two_plan_queues_share_one_start_then_fill_without_an_evaluation(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use aidash_domain::topology::journal::Change;
+	use aidash_server::authorization::services::execution::StepAuthority;
+	use std::collections::BTreeSet;
+	let s = Scenario::open(
+		&fixture,
+		false,
+		vec![call(
+			"human_request",
+			json!({"kind":"QUESTION","prompt":"Which batches?"}),
+		)],
+	)
+	.await;
+	let run = s.until(RunPhase::Waiting).await;
+	let f = &s.runtime;
+	let authority = StepAuthority::begin(f, &run).await.unwrap();
+	authority
+		.team_call(
+			f,
+			&run,
+			"goal_propose",
+			json!({"goal":"Process both batches."}),
+			"goal",
+		)
+		.await
+		.unwrap();
+	let append = |id: &str| {
+		json!({"operation":"append","task":{
+			"id":id,"deliverable":format!("Processed {id} batch"),"completion_criteria":"Every item is processed.",
+			"topology":queue_document(2),"dependencies":[]
+		}})
+	};
+	let plan = json!({"revision":0,"operations":[append("north"), append("south")]});
+	let input = json!({"document":plan.to_string()});
+	let first = authority
+		.task_plan_call(f, &run, "task_plan_apply", input.clone(), "both")
+		.await
+		.unwrap();
+	assert_eq!(first["violations"], json!([]), "{first}");
+	let card = s.card().await;
+	let streams = ["north", "south"]
+		.map(|id| serde_json::from_value::<Uuid>(card["task_plan"]["cards"][id].clone()).unwrap());
+	assert_ne!(streams[0], streams[1]);
+	let events = committed_changes(&s, &streams).await;
+	let mut waves = Vec::new();
+	let mut starts = Vec::new();
+	let mut bindings = Vec::new();
+	for (tx, event) in &events {
+		match &event.change {
+			Change::Enqueued { items, .. } => {
+				assert_eq!(items.len(), 2);
+				waves.push(tx);
+			}
+			Change::ItemDispatched { .. } | Change::Readmitted { .. } => starts.push(tx),
+			Change::ItemParticipantBound { .. } => bindings.push(tx),
+			Change::Evaluated { .. } => panic!("continuation consumed a scaling round"),
+			_ => {}
+		}
+	}
+	assert_eq!(waves.len(), 2);
+	assert_eq!(
+		waves[0], waves[1],
+		"the whole plan must be accepted together"
+	);
+	assert_eq!(starts.len(), 4, "fill both queues before the first sweep");
+	assert_eq!(
+		starts.iter().copied().collect::<BTreeSet<_>>().len(),
+		4,
+		"one Item per transaction across all plan entries"
+	);
+	assert!(
+		starts.contains(&waves[0]),
+		"acceptance includes the first eligible start"
+	);
+	assert_eq!(bindings, starts, "each Reader commits with its Item");
+	let replay = authority
+		.task_plan_call(f, &run, "task_plan_apply", input, "both")
+		.await
+		.unwrap();
+	assert_eq!(replay, first);
+	assert_eq!(committed_changes(&s, &streams).await.len(), events.len());
+}
+
+fn two_reader_document() -> Value {
+	json!({
+		"participants":[
+			{"id":"feeder","agent":"research@1.0.0","why":"Submit pages"},
+			{"id":"left","agent":"research@1.0.0","why":"Read each page"},
+			{"id":"right","agent":"research@1.0.0","why":"Read independently"},
+			{"id":"merger","agent":"research@1.0.0","why":"Combine both readings"},
+			{"id":"collector","agent":"research@1.0.0","why":"Collect the reviewed pages"}
+		],
+		"threads":[
+			{"id":"feed","participants":["feeder","left","right"],"writers":["feeder"],"pass":[["feeder","left"],["feeder","right"]],"ask":[],"why":"Both readers need the original"},
+			{"id":"review","participants":["left","right","merger"],"writers":["left","right","merger"],"pass":[["left","merger"],["right","merger"]],"ask":[],"why":"Merge readings for the same page"},
+			{"id":"result","participants":["merger","collector"],"writers":["merger","collector"],"pass":[["merger","collector"]],"ask":[],"why":"Send the result"}
+		],
+		"load_balancing":[{"queue":QUEUE,"members":["left","right","merger"],"completion_criteria":"Merge both readings.","why":"Isolate review per page"}],
+		"entry_points":["feeder"],"exit_points":["collector"],"why_entry_exit":"Submit pages and collect reviews"
+	})
+}
+
+async fn open_reader_queue(
+	fixture: &common::ApplicationFixture,
+	required: bool,
+) -> (Scenario, Run) {
+	let mut doc = two_reader_document();
+	if required {
+		doc["load_balancing"][0]["acceptance"] = json!({"recipients":["collector"]});
+	}
+	let (s, _) = open_queue_with(fixture, doc, None, Plan::default()).await;
+	let history = committed_changes(&s, &[s.thread])
+		.await
+		.into_iter()
+		.map(|(_, e)| e)
+		.collect::<Vec<_>>();
+	let feeder_id = aidash_domain::topology::journal::fold(&history)
+		.unwrap()
+		.members["feeder"]
+		.run
+		.unwrap();
+	let feeder = s.runtime.store.run(&TEST_FIXTURE, feeder_id).await.unwrap();
+	(s, feeder)
+}
+
+async fn hold_reader(s: &Scenario, reader: Uuid) -> aidash_server::database::native::Transaction {
+	use aidash_server::database::native::query;
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	};
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
+	let mut holder = s.runtime.store.pool.begin(&scope).await.unwrap();
+	let lock = Query::select()
+		.column(Alias::new("id"))
+		.from(Alias::new("task_executions"))
+		.and_where(Expr::col("id").eq(Expr::value(reader)))
+		.lock(LockType::NoKeyUpdate)
+		.to_string(PostgresQueryBuilder);
+	query(&lock).fetch_one(&mut *holder).await.unwrap();
+	holder
+}
+
+#[rstest::rstest]
+#[case::resume_then_start(false)]
+#[case::lowered_ceiling(true)]
+#[tokio::test]
+async fn a_final_wave_replays_its_own_receipt_after_resuming_an_earlier_page(
+	#[case] lower: bool,
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use aidash_domain::topology::journal::Change;
+	use aidash_server::authorization::services::execution::{
+		StepAuthority, testing::stage_queue_correction,
+	};
+	use aidash_server::database::native::query_scalar;
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	};
+	let (s, feeder) = open_reader_queue(&fixture, false).await;
+	let f = &s.runtime;
+	let store = &f.store;
+	let authority = StepAuthority::begin(f, &feeder).await.unwrap();
+	let wave = |id: &str, last: bool| json!({"queue":QUEUE,"wave":"same name","final":last,"items":[{"item_id":id,"instruction":format!("Read {id}")}]});
+	let first = authority
+		.team_call(f, &feeder, "queue_enqueue", wave("p1", false), "first")
+		.await
+		.unwrap();
+	assert_eq!(first["dispatched"], 1, "{first}");
+	let p1 = folded_queue(&s).await;
+	let task = p1.state.items["p1"].child_task_id.unwrap();
+	assert_eq!(first["child_tasks"], json!([task]));
+	let readers = &p1.executions["p1"].participants;
+	assert_eq!(readers.len(), 2, "the merger must wait for both readers");
+	let left = readers["left"].run.unwrap();
+	let right = readers["right"].run.unwrap();
+	// Grow the one-page initial window through the real evaluator.
+	quiet_minute(&s).await;
+	assert_eq!(folded_queue(&s).await.state.scaler.effective_limit(), 2);
+	stage_queue_correction(f, s.thread, QUEUE, "p1")
+		.await
+		.unwrap();
+	if lower {
+		let (code, body) = put_limit(
+			&s,
+			json!({"expected_revision":0,"max_concurrency":1,"why_limit":"Only one available reader pair"}),
+		)
+		.await;
+		assert_eq!(code, 200, "{body}");
+	}
+	let before = committed_changes(&s, &[s.thread]).await;
+	let holder = hold_reader(&s, right).await;
+	let input = wave("p2", true);
+	let submit = || authority.team_call(f, &feeder, "queue_enqueue", input.clone(), "second");
+	let error = tokio::time::timeout(std::time::Duration::from_secs(10), submit())
+		.await
+		.expect("acceptance waited for the second reader")
+		.unwrap_err();
+	assert!(error.has_database_code("55P03"), "{error:?}");
+	holder.rollback().await.unwrap();
+	assert_eq!(committed_changes(&s, &[s.thread]).await.len(), before.len());
+	let rolled_back = folded_queue(&s).await;
+	assert!(!rolled_back.state.items.contains_key("p2"));
+	assert!(rolled_back.state.items["p1"].awaiting_correction);
+	for id in [left, right] {
+		assert!(
+			!store
+				.run_inputs(&TEST_FIXTURE, id)
+				.await
+				.unwrap()
+				.iter()
+				.any(|i| i.content.contains("Correct p1 for"))
+		);
+	}
+	let receipt = submit().await.unwrap();
+	assert_eq!(receipt["enqueued"], 1, "{receipt}");
+	assert_eq!(receipt["dispatched"], 0, "{receipt}");
+	assert_eq!(receipt["child_tasks"], json!([]));
+	assert_eq!(receipt["team_wait"], true);
+	assert_ne!(first["wave"], receipt["wave"]);
+	let live = folded_queue(&s).await;
+	assert_eq!(live.state.items["p1"].child_task_id, Some(task));
+	assert_eq!(live.state.items["p1"].attempts, 1);
+	assert_eq!(live.state.running_count(), if lower { 1 } else { 2 });
+	assert_eq!(live.state.items["p2"].attempts, u32::from(!lower));
+	assert_eq!(live.state.items["p2"].child_task_id.is_some(), !lower);
+	let events = committed_changes(&s, &[s.thread]).await;
+	let changes = &events[before.len()..];
+	let accepted = changes
+		.iter()
+		.find(|(_, e)| matches!(&e.change,Change::Enqueued{items,..} if items[0].item_id == "p2"))
+		.unwrap();
+	let resumed = changes
+		.iter()
+		.find(|(_, e)| matches!(&e.change,Change::Readmitted{item,..} if item=="p1"))
+		.unwrap();
+	assert_eq!(accepted.0, resumed.0);
+	if !lower {
+		let later = changes
+			.iter()
+			.find(|(_, e)| matches!(&e.change,Change::ItemDispatched{item,..} if item=="p2"))
+			.unwrap();
+		assert_ne!(later.0, resumed.0);
+	}
+	assert_eq!(submit().await.unwrap(), receipt);
+	assert_eq!(committed_changes(&s, &[s.thread]).await.len(), events.len());
+	for (reader, id) in [("left", left), ("right", right)] {
+		let expected = format!("Correct p1 for {reader}");
+		assert_eq!(
+			store
+				.run_inputs(&TEST_FIXTURE, id)
+				.await
+				.unwrap()
+				.iter()
+				.filter(|i| i.content.contains(&expected))
+				.count(),
+			1
+		);
+	}
+	let sql = Query::select()
+		.expr(Expr::col("data").cast_as("text"))
+		.from(Alias::new("events"))
+		.and_where(Expr::col("thread_id").eq(Expr::value(s.thread)))
+		.and_where(Expr::col("kind").eq("work_queue.enqueued"))
+		.order_by(Alias::new("sequence"), Order::Asc)
+		.to_string(PostgresQueryBuilder);
+	let rows: Vec<String> = query_scalar(&sql)
+		.scalar_all(store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+	assert_eq!(rows.len(), 2);
+	let event: Value = serde_json::from_str(&rows[1]).unwrap();
+	assert_eq!(event["wave"], receipt["wave"]);
+	assert_eq!(event["dispatched"], 0);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn growth_survives_a_busy_first_reader_and_rechecks_the_limit_after_two_starts(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use aidash_domain::topology::journal::Change;
+	use aidash_server::authorization::services::execution::{
+		StepAuthority, testing::stage_queue_correction,
+	};
+	let (s, feeder) = open_reader_queue(&fixture, true).await;
+	let f = &s.runtime;
+	let authority = StepAuthority::begin(f, &feeder).await.unwrap();
+	let wave = |ids: &[&str]| {
+		let items = ids
+			.iter()
+			.map(|id| json!({"item_id":id, "instruction":format!("Review {id}")}))
+			.collect::<Vec<_>>();
+		json!({"queue":QUEUE,"items":items})
+	};
+	let receipt = authority
+		.team_call(
+			f,
+			&feeder,
+			"queue_enqueue",
+			wave(&["p1", "p2", "p3", "p4", "p5"]),
+			"pages",
+		)
+		.await
+		.unwrap();
+	assert_eq!(receipt["dispatched"], 1, "{receipt}");
+	let initial = folded_queue(&s).await;
+	assert_eq!(initial.state.running_count(), 4);
+	// The active attempts retain their Reader Tasks. Three smaller IDs
+	// fill the freed slots ahead of these replies, leaving a full window.
+	for id in ["p1", "p2", "p3"] {
+		stage_queue_correction(f, s.thread, QUEUE, id)
+			.await
+			.unwrap();
+	}
+	let earlier = authority
+		.team_call(
+			f,
+			&feeder,
+			"queue_enqueue",
+			wave(&["a", "b", "c"]),
+			"earlier",
+		)
+		.await
+		.unwrap();
+	assert_eq!(earlier["dispatched"], 1, "{earlier}");
+	let start = Utc::now();
+	for tick in 0..12 {
+		evaluate_at(&s, start + Span::seconds(5 * tick)).await;
+	}
+	let full = folded_queue(&s).await;
+	assert_eq!(full.state.running_count(), 4);
+	assert_eq!(full.state.scaler.effective_limit(), 4);
+	for id in ["p1", "p2", "p3"] {
+		assert!(full.state.items[id].awaiting_correction);
+	}
+	let before = committed_changes(&s, &[s.thread]).await.len();
+	let reader = |id: &str| initial.executions[id].participants["right"].run.unwrap();
+	// Do not refresh Run timestamps while this row is held. The last
+	// refresh was five simulated seconds ago, within the scheduling grace.
+	let growth = start + Span::seconds(60);
+	let evaluate_growth = || async {
+		tokio::time::timeout(
+			std::time::Duration::from_secs(10),
+			work_queue_evaluation_pass(f, growth),
+		)
+		.await
+		.expect("the sweep waited on a Reader")
+		.unwrap();
+	};
+	let first = hold_reader(&s, reader("p1")).await;
+	evaluate_growth().await;
+	first.rollback().await.unwrap();
+	let scaled = folded_queue(&s).await;
+	assert_eq!(scaled.state.scaler.effective_limit(), 8);
+	assert_eq!(scaled.state.running_count(), 4);
+	assert!(scaled.state.items["p1"].awaiting_correction);
+
+	// Resume the same evaluation timestamp. The next interruption should
+	// roll back only p3, even though p1 and p2 ran in this activation.
+	let third = hold_reader(&s, reader("p3")).await;
+	evaluate_growth().await;
+	third.rollback().await.unwrap();
+	let resumed = folded_queue(&s).await;
+	assert_eq!(resumed.state.running_count(), 6);
+	let (code, body) = put_limit(
+		&s,
+		json!({
+			"expected_revision":0, "max_concurrency":6, "why_limit":"Six review pairs are available"
+		}),
+	)
+	.await;
+	assert_eq!(code, 200, "{body}");
+	evaluate_growth().await;
+	let limited = folded_queue(&s).await;
+	assert_eq!(limited.state.scaler.effective_limit(), 6);
+	assert_eq!(limited.state.running_count(), 6);
+	assert!(limited.state.items["p3"].awaiting_correction);
+	assert_eq!(limited.state.items["p5"].attempts, 0);
+	assert!(limited.state.items["p5"].child_task_id.is_none());
+	for (id, expected) in [("p1", 1), ("p2", 1), ("p3", 0)] {
+		assert_eq!(limited.state.items[id].attempts, 1);
+		assert_eq!(
+			limited.state.items[id].child_task_id,
+			initial.state.items[id].child_task_id
+		);
+		for recipient in ["left", "right"] {
+			let run = initial.executions[id].participants[recipient].run.unwrap();
+			let notice = format!("Correct {id} for {recipient}");
+			let inputs = f.store.run_inputs(&TEST_FIXTURE, run).await.unwrap();
+			assert_eq!(
+				inputs
+					.iter()
+					.filter(|i| i.content.contains(&notice))
+					.count(),
+				expected,
+				"{id} {recipient}"
+			);
+		}
+	}
+	let events = committed_changes(&s, &[s.thread]).await;
+	let mut evaluations = Vec::new();
+	let mut starts = Vec::new();
+	for (tx, event) in &events[before..] {
+		match &event.change {
+			Change::Evaluated { .. } => evaluations.push(tx),
+			Change::Readmitted { item, .. } => starts.push((tx, item.as_str())),
+			Change::ItemDispatched { .. } => panic!("a fresh Item skipped a pending reply"),
+			_ => {}
+		}
+	}
+	assert_eq!(
+		evaluations.len(),
+		1,
+		"the scale-up was observed more than once"
+	);
+	assert_eq!(starts.len(), 2);
+	assert_eq!((starts[0].1, starts[1].1), ("p1", "p2"));
+	assert_ne!(starts[0].0, starts[1].0);
+	assert!(starts.iter().all(|(tx, _)| *tx != evaluations[0]));
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn an_interrupted_handoff_recovers_both_source_queues_until_team_stop(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use aidash_domain::topology::journal::{Change, fold};
+	use aidash_server::authorization::services::execution::StepAuthority;
+	let s = Scenario::open(
+		&fixture,
+		false,
+		vec![call(
+			"human_request",
+			json!({"kind":"QUESTION","prompt":"Review which reports?"}),
+		)],
+	)
+	.await;
+	let run = s.until(RunPhase::Waiting).await;
+	let f = &s.runtime;
+	let authority = StepAuthority::begin(f, &run).await.unwrap();
+	authority
+		.team_call(
+			f,
+			&run,
+			"goal_propose",
+			json!({"goal":"Review all reports."}),
+			"goal",
+		)
+		.await
+		.unwrap();
+	let mut doc = queue_document(5);
+	doc["participants"]
+		.as_array_mut()
+		.unwrap()
+		.push(json!({"id":"reviewer","agent":"research@1.0.0","why":"Review a second batch"}));
+	doc["threads"].as_array_mut().unwrap().extend([
+		json!({"id":"second-exit","participants":["reviewer","boundary"],"writers":["reviewer","boundary"],"ask":[],"pass":[["reviewer","boundary"]],"why":"Report the second result."}),
+		json!({"id":"second-entry","participants":["reviewer","boundary"],"writers":["reviewer","boundary"],"ask":[],"pass":[["boundary","reviewer"]],"back":[{"pair":["boundary","reviewer"],"rounds":1}],"why":"Request a second review."})
+	]);
+	let mut second = doc["load_balancing"][0].clone();
+	second["queue"] = json!("second");
+	second["members"] = json!(["reviewer"]);
+	doc["load_balancing"].as_array_mut().unwrap().push(second);
+	doc["entry_points"] = json!(["worker", "reviewer"]);
+	let applied = authority
+		.team_call(
+			f,
+			&run,
+			"topology_apply",
+			json!({"document":doc.to_string()}),
+			"apply",
+		)
+		.await
+		.unwrap();
+	assert!(applied["revision"].is_number(), "{applied}");
+	let input = json!({"instruction":"Review these batches."});
+	let first = authority
+		.interrupted_source_handoff(f, &run, input.clone(), "reports")
+		.await
+		.unwrap();
+	assert_eq!(first["team_wait"], true);
+	assert_eq!(first["team_tasks"].as_array().unwrap().len(), 2, "{first}");
+	assert_eq!(
+		first["team_wait_tasks"].as_array().unwrap().len(),
+		1,
+		"{first}"
+	);
+	let initial = committed_changes(&s, &[s.thread]).await;
+	let waves = initial
+		.iter()
+		.filter_map(|(tx, e)| matches!(&e.change, Change::Enqueued { .. }).then_some(tx))
+		.collect::<Vec<_>>();
+	let starts = initial
+		.iter()
+		.filter_map(|(tx, e)| matches!(&e.change, Change::ItemDispatched { .. }).then_some(tx))
+		.collect::<Vec<_>>();
+	assert_eq!(waves.len(), 2);
+	assert_eq!(waves[0], waves[1]);
+	assert_eq!(
+		starts,
+		[waves[0]],
+		"accept both waves with exactly one start"
+	);
+	// No follow-up tool call or second handoff. The durable projections
+	// alone must select the Card on a normal sweep.
+	evaluate(&s).await;
+	let history = committed_changes(&s, &[s.thread]).await;
+	let events = history.iter().map(|(_, e)| e.clone()).collect::<Vec<_>>();
+	let live = fold(&events).unwrap();
+	for name in [QUEUE, "second"] {
+		let q = &live.queues[name].state;
+		assert_eq!(q.running_count(), 4);
+		assert_eq!(q.items["i05"].attempts, 0);
+	}
+	let replay = authority
+		.team_call(f, &run, "work_handoff", input, "reports")
+		.await
+		.unwrap();
+	assert_eq!(replay, first);
+	assert_eq!(
+		committed_changes(&s, &[s.thread]).await.len(),
+		history.len()
+	);
+	let stopped = authority
+		.team_stop(f, &run, "Cancel the remaining reviews.", "cancel")
+		.await
+		.unwrap();
+	assert_eq!(stopped["stopped"], true, "{stopped}");
+	evaluate(&s).await;
+	let after = committed_changes(&s, &[s.thread]).await;
+	assert!(!after[history.len()..].iter().any(|(_, e)| matches!(
+		&e.change,
+		Change::ItemDispatched { .. } | Change::Readmitted { .. }
+	)));
+	let events = after.into_iter().map(|(_, e)| e).collect::<Vec<_>>();
+	let ended = fold(&events).unwrap();
+	for name in [QUEUE, "second"] {
+		let q = &ended.queues[name].state;
+		assert_eq!(q.running_count(), 0);
+		assert!(q.items.values().all(|item| item.status.is_terminal()));
+		assert_eq!(q.items["i05"].attempts, 0);
+	}
+}
+
+#[rstest::rstest]
+#[case::pressure("unschedulable", false)]
+#[case::placement_backoff("backoff", true)]
+#[tokio::test]
+async fn enqueue_rechecks_live_capacity_without_reclaiming_an_existing_slot(
+	#[case] kind: &str,
+	#[case] may_start: bool,
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use aidash_domain::topology::journal::Change;
+	use aidash_server::authorization::services::execution::StepAuthority;
+	let (s, feeder) = open_reader_queue(&fixture, false).await;
+	let f = &s.runtime;
+	let authority = StepAuthority::begin(f, &feeder).await.unwrap();
+	let page = |id: &str| json!({"queue":QUEUE, "items":[{"item_id":id,"instruction":format!("Read {id}")}]});
+	authority
+		.team_call(f, &feeder, "queue_enqueue", page("p1"), "one")
+		.await
+		.unwrap();
+	quiet_minute(&s).await;
+	let original = folded_queue(&s).await;
+	assert_eq!(original.state.scaler.effective_limit(), 2);
+	let participant = &original.executions["p1"].participants["left"];
+	pod_capacity_wait(&s, participant.task, kind).await;
+	let before = committed_changes(&s, &[s.thread]).await.len();
+	let result = authority
+		.team_call(f, &feeder, "queue_enqueue", page("p2"), "two")
+		.await
+		.unwrap();
+	assert_eq!(result["enqueued"], 1, "{result}");
+	assert_eq!(result["dispatched"], u32::from(may_start), "{result}");
+	let current = folded_queue(&s).await;
+	assert_eq!(
+		current.state.items["p1"].child_task_id,
+		original.state.items["p1"].child_task_id
+	);
+	assert_eq!(
+		current.executions["p1"].participants["left"].run,
+		participant.run
+	);
+	assert_eq!(current.state.items["p1"].attempts, 1);
+	assert_eq!(current.state.items["p2"].attempts, u32::from(may_start));
+	assert_eq!(current.state.running_count(), if may_start { 2 } else { 1 });
+	let history = committed_changes(&s, &[s.thread]).await;
+	assert!(!history[before..].iter().any(|(_, e)| matches!(
+		&e.change,
+		Change::Readmitted { .. } | Change::Evaluated { .. }
+	)));
 }

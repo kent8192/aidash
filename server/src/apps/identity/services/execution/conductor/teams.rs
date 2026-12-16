@@ -514,9 +514,13 @@ async fn conduct_inner(
 			persist(access, task.thread_id, &mut state).await?;
 		}
 		let mut team_tasks: Vec<Uuid> = state.runtime.members.values().map(|m| m.task).collect();
+		let mut wait_tasks = team_tasks.clone();
+		wait_tasks.extend(state.runtime.node_tasks.keys().copied());
+		// Report the committed start, but only wake on ordinary participants,
+		// Nodes and host notices (including the final source manifest).
 		team_tasks.extend(queue_tasks);
 		team_tasks.extend(state.runtime.node_tasks.keys().copied());
-		let result = json!({"team_wait":true,"dispatch":dispatch,"team_tasks":team_tasks,"wait_seconds":3600});
+		let result = json!({"team_wait":true,"dispatch":dispatch,"team_tasks":team_tasks,"team_wait_tasks":wait_tasks,"wait_seconds":3600});
 		record_work(access, f, &state, run, "Work handed to the Entry Points").await?;
 		return super::record_receipt(access, run, op, input, key, result).await;
 	}
