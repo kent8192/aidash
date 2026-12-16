@@ -372,8 +372,16 @@ async fn sweep_node_loss_applies_to_free_pods_before_replaying_the_busy_one(
 	let reply = Arc::new(Mutex::new(json!({})));
 	let url = observation_runner(reply.clone()).await;
 	let rig = Rig::new(&db, Some(&url)).await;
-	running_layer(&rig, "a").await;
-	running_layer(&rig, "b").await;
+	for claim in ["a", "b"] {
+		let (layer, placed) = rig.place(rig.task().await).await;
+		let now = lifecycle::clock(Utc::now());
+		let mut start = started(claim);
+		let ObservationKind::PodStarted { node, .. } = &mut start else {
+			unreachable!()
+		};
+		*node = json!({"name":"node-1","uid":"worker-1","boot_id":"boot-1"}).to_string();
+		rig.step(layer, observed(&placed, start, now), now).await;
+	}
 	let mut pods = rig.pods().await;
 	pods.sort_by_key(|pod| pod.id);
 	assert_eq!(pods.len(), 2);
@@ -386,7 +394,7 @@ async fn sweep_node_loss_applies_to_free_pods_before_replaying_the_busy_one(
 		observed_at: now,
 		kind: ObservationKind::NodeGone {
 			node: "node-1".into(),
-			uid: None,
+			uid: Some("worker-1".into()),
 			boot_id: None,
 		},
 	};
