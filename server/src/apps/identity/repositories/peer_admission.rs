@@ -882,6 +882,29 @@ impl PeerAdmissionScope for Owned {
 			.bind(self.receiver.as_str())
 			.execute(&mut **access.tx)
 			.await?;
+			{
+				use aidash_domain::provenance::{Audience, Content, ContentKind, Publication};
+				crate::apps::identity::services::run_inputs::publish(
+					&mut **access.tx,
+					d.task.thread_id,
+					&Publication {
+						content: Content::new(ContentKind::Task, d.task.id),
+						producer: None,
+						audience: Audience::Run(id),
+						subnode_handoff: false,
+					},
+				)
+				.await?;
+				let audiences =
+					crate::apps::identity::services::run_inputs::audiences_of(&mut **access.tx, id)
+						.await?;
+				crate::apps::identity::services::run_inputs::admit(
+					&mut **access.tx,
+					id,
+					&audiences,
+				)
+				.await?;
+			}
 			super::provider_credentials::admit(
 				&mut **access.tx,
 				id,

@@ -4,16 +4,23 @@ use crate::ports::authorization::visibility::{
 	provenance::RecordedRead, resources::ResourceVisibilityScope,
 };
 use aidash_domain::{
-	Conversation, HumanRequest, Message, RunMetadata, Task, generation::requests::Request,
-	policy::Resource, registry::EntityRef,
+	Conversation, HumanRequest, Message, RunMetadata, Task,
+	generation::requests::Request,
+	policy::Resource,
+	provenance::{Content, ContentKind, Journal, Ledger, Walk},
+	registry::EntityRef,
 };
 use async_trait::async_trait;
 use rstest::{fixture, rstest};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 struct Scope {
 	graph: BTreeMap<Uuid, Vec<RecordedRead>>,
 	outputs: BTreeMap<(Uuid, String, Uuid), Vec<Uuid>>,
+	ledgers: BTreeMap<Uuid, Ledger>,
+	own_written: BTreeSet<(Uuid, Content)>,
+	undelivered: BTreeSet<(Uuid, Content)>,
+	cut_reads: BTreeSet<(Uuid, Content)>,
 	invalid_runs: BTreeMap<Uuid, Failure>,
 	semantic_entry: Option<(Uuid, aidash_domain::semantic::mutations::Entry)>,
 	entries: Vec<EntityRef>,
@@ -32,6 +39,10 @@ fn scope() -> Scope {
 	Scope {
 		graph: BTreeMap::new(),
 		outputs: BTreeMap::new(),
+		ledgers: BTreeMap::new(),
+		own_written: BTreeSet::new(),
+		undelivered: BTreeSet::new(),
+		cut_reads: BTreeSet::new(),
 		invalid_runs: BTreeMap::new(),
 		semantic_entry: None,
 		entries: vec![],
@@ -176,9 +187,9 @@ impl ReadProvenanceScope for Scope {
 			_ => RemoteReads::Visible,
 		})
 	}
-	async fn semantic_reads(&mut self, _: Uuid) -> Result<bool> {
+	async fn semantic_reads(&mut self, run: Uuid) -> Result<bool> {
 		self.touch("semantic")?;
-		Ok(self.denied != Some("semantic"))
+		Ok(self.denied != Some("semantic") && !self.invalid_runs.contains_key(&run))
 	}
 	fn take_memory_cause(
 		&mut self,
@@ -207,6 +218,45 @@ impl ReadProvenanceScope for Scope {
 	async fn received_semantic(&mut self, _: Uuid) -> Result<bool> {
 		self.touch("received")?;
 		Ok(self.denied != Some("received"))
+	}
+	async fn journal(&mut self, run: Uuid) -> Result<Journal> {
+		let mut ledger = self.ledgers.get(&run).cloned().unwrap_or_else(|| {
+			let mut ledger = Ledger::default();
+			for (_, kind, id) in self.graph.get(&run).into_iter().flatten() {
+				if let Some(content_kind) = ContentKind::parse(kind) {
+					let content = Content::new(content_kind, *id);
+					if self.own_written.contains(&(run, content)) {
+						ledger.outputs.insert(content);
+					} else if !self.undelivered.contains(&(run, content)) {
+						let walk = if self.cut_reads.contains(&(run, content)) {
+							Walk::Cut
+						} else {
+							Walk::Producer
+						};
+						ledger.inputs.insert(content, walk);
+					}
+				}
+			}
+			ledger
+		});
+		for (owner, content) in &self.own_written {
+			if *owner == run {
+				ledger.outputs.insert(*content);
+			}
+		}
+		let outputs = self.outputs.clone();
+		build_journal(self, run, ledger, |sources| {
+			let producers_map: BTreeMap<(String, Uuid), Vec<Uuid>> = sources
+				.iter()
+				.filter_map(|(thread, kind, id)| {
+					outputs
+						.get(&(*thread, kind.clone(), *id))
+						.map(|list| ((kind.clone(), *id), list.clone()))
+				})
+				.collect();
+			async move { Ok(producers_map) }
+		})
+		.await
 	}
 	async fn sources(&mut self, run: Uuid) -> Result<Vec<RecordedRead>> {
 		self.touch("sources")?;
@@ -459,7 +509,6 @@ async fn output_producer_cycles_terminate_and_preserve_other_producer_failure(mu
 
 #[rstest]
 #[case("message.read")]
-#[case("output")]
 #[tokio::test]
 async fn denied_output_authority_is_not_masked_by_an_invalid_producer(
 	mut scope: Scope,
@@ -1022,14 +1071,16 @@ async fn a_silent_remote_read_does_not_hide_a_semantic_refusal(mut scope: Scope)
 }
 
 #[rstest]
-#[case(MemoryCause::Thread(Uuid::from_u128(9)))]
-#[case(MemoryCause::File)]
-#[case(MemoryCause::Bound)]
-#[case(MemoryCause::Unsourced)]
 #[tokio::test]
 async fn a_refused_memory_fact_names_the_run_that_recalled_it(
 	mut scope: Scope,
-	#[case] cause: MemoryCause,
+	#[values(
+		MemoryCause::Thread(Uuid::from_u128(9)),
+		MemoryCause::File,
+		MemoryCause::Bound,
+		MemoryCause::Unsourced
+	)]
+	cause: MemoryCause,
 ) {
 	scope.denied = Some("semantic");
 	scope.memory_cause = Some(cause);
@@ -1042,4 +1093,57 @@ async fn a_refused_memory_fact_names_the_run_that_recalled_it(
 			cause
 		})
 	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn undelivered_read_fails_recheck_with_source_block(mut scope: Scope) {
+	let root = Uuid::from_u128(1);
+	let thread = Uuid::from_u128(3);
+	let msg = Uuid::from_u128(4);
+	scope
+		.graph
+		.insert(root, vec![(thread, "message".into(), msg)]);
+	scope
+		.undelivered
+		.insert((root, Content::new(ContentKind::Message, msg)));
+	assert_eq!(
+		run_reads_block(&mut scope, root).await.unwrap(),
+		Some(ReadBlock::Source {
+			kind: "message".into(),
+			id: msg,
+		})
+	);
+	assert_eq!(
+		run_reads_invalidity(&mut scope, root).await.unwrap(),
+		Some(Failure::Invalidated)
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn own_output_and_cut_walk_do_not_require_input_or_walk_producer(mut scope: Scope) {
+	let root = Uuid::from_u128(1);
+	let creator = Uuid::from_u128(2);
+	let thread = Uuid::from_u128(3);
+	let own_msg = Uuid::from_u128(4);
+	let handoff_task = Uuid::from_u128(5);
+	scope.graph.insert(
+		root,
+		vec![
+			(thread, "message".into(), own_msg),
+			(thread, "task".into(), handoff_task),
+		],
+	);
+	scope
+		.own_written
+		.insert((root, Content::new(ContentKind::Message, own_msg)));
+	scope
+		.cut_reads
+		.insert((root, Content::new(ContentKind::Task, handoff_task)));
+	scope
+		.outputs
+		.insert((thread, "task".into(), handoff_task), vec![creator]);
+	scope.invalid_runs.insert(creator, Failure::Authority);
+	assert_eq!(run_reads_block(&mut scope, root).await.unwrap(), None);
 }

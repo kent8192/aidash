@@ -25,22 +25,32 @@ pub(super) async fn archive(
 	let sender = run
 		.metadata()
 		.executor_subject(f.config.deployment.as_str());
-	let (message, _) = Message::append_caused(
+	let audience =
+		crate::store::Store::resolve_run_audience(&mut **access.tx, Some(run.id), run.thread_id)
+			.await?;
+	let msg_key = format!("wq-file-source:{key}");
+	let message = crate::apps::workspaces::models::Message::publish_message(
 		&mut **access.tx,
-		run.thread_id,
-		&sender,
-		text,
-		&format!("wq-file-source:{key}"),
+		crate::apps::workspaces::models::NewMessage {
+			thread: run.thread_id,
+			sender: &sender,
+			content: text,
+			key: &msg_key,
+			run: Some(run.id),
+			cause,
+		},
 		Some(run.id),
-		cause,
+		audience,
+		false,
 	)
 	.await?;
-	crate::store::Store::insert_output_in(
+	crate::store::Store::insert_output_in_to(
 		&mut access.tx,
 		run.id,
 		run.thread_id,
 		"message",
 		message.id,
+		audience,
 	)
 	.await?;
 	let paths: Vec<String> = serde_json::from_value(input["files"].clone())?;
@@ -108,14 +118,19 @@ pub(super) async fn deliver(
 			file.filename, file.sha256, file.size_bytes
 		);
 	}
-	let (message, inserted) = Message::append_caused(
+	let (message, inserted) = crate::apps::workspaces::models::Message::publish_message_keyed(
 		&mut **tx,
-		run.thread_id,
-		&exchange.sender,
-		&content,
-		&key,
+		crate::apps::workspaces::models::NewMessage {
+			thread: run.thread_id,
+			sender: &exchange.sender,
+			content: &content,
+			key: &key,
+			run: Some(exchange.publisher),
+			cause,
+		},
 		Some(exchange.publisher),
-		cause,
+		aidash_domain::provenance::Audience::Run(receiver),
+		false,
 	)
 	.await?;
 	if inserted {

@@ -209,7 +209,6 @@ fn access() -> Access {
 		dependency_frontier: None,
 		recheck_threads: Default::default(),
 		subnode_threads: Default::default(),
-		subnode_creators: Default::default(),
 		// Same-credential publisher checks perform no database I/O.
 		tx: AccessTransaction::default(),
 		identity,

@@ -83,7 +83,19 @@ impl NativeAccess {
 		.map_err(Into::into)
 	}
 
+	pub(crate) async fn person_visible_task(&mut self, task: &domain::Task) -> Result<bool> {
+		aidash_application::authorization::visibility::resources::person_visible_task(
+			&mut crate::bootstrap::native_run_visibility_scope(self),
+			task,
+		)
+		.await
+		.map_err(Into::into)
+	}
+
 	pub(crate) async fn task_visible(&mut self, task: &domain::Task) -> Result<bool> {
+		if self.access.walking_run.or(self.access.read_run).is_some() {
+			return self.person_visible_task(task).await;
+		}
 		aidash_application::authorization::visibility::resources::task_visible(
 			&mut crate::bootstrap::native_run_visibility_scope(self),
 			task,
@@ -92,7 +104,22 @@ impl NativeAccess {
 		.map_err(Into::into)
 	}
 
+	pub(crate) async fn person_visible_message(
+		&mut self,
+		message: &domain::Message,
+	) -> Result<bool> {
+		aidash_application::authorization::visibility::resources::person_visible_message(
+			&mut crate::bootstrap::native_run_visibility_scope(self),
+			message,
+		)
+		.await
+		.map_err(Into::into)
+	}
+
 	pub(crate) async fn message_visible(&mut self, message: &domain::Message) -> Result<bool> {
+		if self.access.walking_run.or(self.access.read_run).is_some() {
+			return self.person_visible_message(message).await;
+		}
 		aidash_application::authorization::visibility::resources::message_visible(
 			&mut crate::bootstrap::native_run_visibility_scope(self),
 			message,
@@ -107,6 +134,9 @@ impl NativeAccess {
 		kind: &str,
 		id: Uuid,
 	) -> Result<bool> {
+		if self.access.walking_run.or(self.access.read_run).is_some() {
+			return Ok(true);
+		}
 		aidash_application::authorization::visibility::provenance::local_output_visible(
 			&mut crate::bootstrap::native_run_visibility_scope(self),
 			thread,

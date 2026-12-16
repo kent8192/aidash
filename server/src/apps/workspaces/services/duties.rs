@@ -163,13 +163,19 @@ impl Adapter<'_> {
 			first.push_str("\n\n");
 			first.push_str(note);
 		}
-		crate::apps::workspaces::models::Message::append_in(
+		crate::apps::workspaces::models::Message::publish_message(
 			&mut *self.access.tx,
-			thread.id,
-			&requester,
-			&first,
-			&format!("duty-mission:{}", thread.id),
+			crate::apps::workspaces::models::NewMessage {
+				thread: thread.id,
+				sender: &requester,
+				content: &first,
+				key: &format!("duty-mission:{}", thread.id),
+				run: None,
+				cause: None,
+			},
 			None,
+			aidash_domain::provenance::Audience::Thread(thread.id),
+			false,
 		)
 		.await?;
 		Ok(thread.id)

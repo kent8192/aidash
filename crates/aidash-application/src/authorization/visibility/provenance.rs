@@ -1,5 +1,8 @@
 //! Iterative journal traversal terminates cycles without omitting any current read policy.
-use super::resources::{conversation_resource, message_visible, task_visible};
+use super::resources::{
+	conversation_resource, message_visible, person_visible_message, person_visible_task,
+	task_visible,
+};
 use crate::ports::authorization::visibility::resources::ResourceVisibilityScope;
 use crate::{
 	Error, Result,
@@ -8,8 +11,11 @@ use crate::{
 		federation::registry_reads::RemoteReads,
 	},
 };
+use aidash_domain::provenance::{
+	self, Content, ContentKind, Journal, Policy, Recheck, Step, Verdict,
+};
 use aidash_domain::semantic::Failure;
-use aidash_domain::{HumanRequest, Message, Task, policy::Resource, registry::EntityRef};
+use aidash_domain::{HumanRequest, Task, policy::Resource, registry::EntityRef};
 use async_trait::async_trait;
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -60,133 +66,383 @@ pub async fn registry_reads_visible(
 pub async fn run_reads_visible(scope: &mut dyn ReadProvenanceScope, run: Uuid) -> Result<bool> {
 	Ok(run_reads_block(scope, run).await?.is_none())
 }
-/// Walk recorded reads; a refusal takes precedence over the first silent dependency.
+/// Walk recorded reads via [`Recheck`]; a refusal takes precedence over silence and removal.
 pub async fn run_reads_block(
 	scope: &mut dyn ReadProvenanceScope,
 	run: Uuid,
 ) -> Result<Option<ReadBlock>> {
-	let mut pending = vec![run];
-	let mut visited = BTreeSet::new();
-	let mut silent = None;
-	let mut removed = None;
-	while let Some(run) = pending.pop() {
-		if !visited.insert(run) || !scope.first_visit(run) {
-			continue;
-		}
-		let opened = scope.open_run_reads(run).await?;
-		let outer = scope.enter_run(run);
-		let block = one_run_reads_block(scope, run, &mut pending).await;
-		scope.leave_run(outer);
-		if opened {
-			scope.close_run_reads();
-		}
-		match block? {
-			// A source that is gone is reported only once nothing else refuses: a caller may
-			// let a failed Run deliver its failure past it, never past a refusal (#1430).
-			Some(block @ ReadBlock::Removed { .. }) => {
-				removed.get_or_insert(block);
-			}
-			Some(block) => {
-				if let Some(refused) = hold_or_refuse(scope, &mut silent, block) {
-					return Ok(Some(refused));
-				}
-			}
-			None => {}
-		}
-	}
-	Ok(restore_silence(scope, silent).or(removed))
+	let verdict = drive_recheck(scope, run).await?;
+	Ok(verdict_to_block(scope, verdict))
 }
 
-fn hold_or_refuse(
-	scope: &mut dyn ReadProvenanceScope,
-	silent: &mut Option<(String, ReadBlock)>,
-	block: ReadBlock,
-) -> Option<ReadBlock> {
-	match scope.take_row_silence() {
-		Some(node) => {
-			silent.get_or_insert((node, block));
-			None
+async fn drive_recheck(scope: &mut dyn ReadProvenanceScope, run: Uuid) -> Result<Verdict> {
+	let mut walk = Recheck::start(run);
+	loop {
+		match walk.step() {
+			Step::Journal(next) => {
+				let journal = scope.journal(next).await?;
+				walk.feed(journal);
+			}
+			Step::Done(verdict) => return Ok(verdict),
 		}
-		None => Some(block),
 	}
 }
 
-fn restore_silence(
-	scope: &mut dyn ReadProvenanceScope,
-	silent: Option<(String, ReadBlock)>,
-) -> Option<ReadBlock> {
-	silent.map(|(node, block)| {
-		scope.set_row_silence(Some(node));
-		block
-	})
+fn failure_tag(failure: Failure) -> String {
+	serde_json::to_string(&failure).unwrap_or_else(|_| "\"authority\"".into())
 }
 
-async fn one_run_reads_block(
-	scope: &mut dyn ReadProvenanceScope,
-	run: Uuid,
-	pending: &mut Vec<Uuid>,
-) -> Result<Option<ReadBlock>> {
+fn parse_failure_tag(tag: &str) -> Failure {
+	serde_json::from_str(tag).unwrap_or(Failure::Authority)
+}
+
+fn encode_memory_cause(cause: MemoryCause) -> String {
+	match cause {
+		MemoryCause::Thread(id) => format!("thread:{id}"),
+		MemoryCause::File => "file".into(),
+		MemoryCause::Bound => "bound".into(),
+		MemoryCause::Unsourced => "unsourced".into(),
+		MemoryCause::Unavailable => "unavailable".into(),
+	}
+}
+
+fn decode_memory_cause(subject: &str) -> Option<MemoryCause> {
+	match subject {
+		"file" => Some(MemoryCause::File),
+		"bound" => Some(MemoryCause::Bound),
+		"unsourced" => Some(MemoryCause::Unsourced),
+		"unavailable" => Some(MemoryCause::Unavailable),
+		_ => subject
+			.strip_prefix("thread:")
+			.and_then(|id| Uuid::parse_str(id).ok())
+			.map(MemoryCause::Thread),
+	}
+}
+
+pub fn definition_policy(reference: &EntityRef) -> Policy {
+	Policy::Revoked {
+		check: "definition".into(),
+		subject: serde_json::to_string(reference).unwrap_or_else(|_| reference.id.clone()),
+	}
+}
+
+pub fn remote_read_policy(run: Uuid) -> Policy {
+	Policy::Revoked {
+		check: "remote_read".into(),
+		subject: run.to_string(),
+	}
+}
+
+pub fn received_semantic_policy(run: Uuid) -> Policy {
+	Policy::Revoked {
+		check: "received_semantic".into(),
+		subject: run.to_string(),
+	}
+}
+
+pub fn semantic_policy(run: Uuid, failure: Failure, cause: Option<MemoryCause>) -> Policy {
+	let tag = failure_tag(failure);
+	match cause {
+		Some(cause) => Policy::Revoked {
+			check: format!("memory:{tag}"),
+			subject: encode_memory_cause(cause),
+		},
+		None => Policy::Revoked {
+			check: format!("semantic_read:{tag}"),
+			subject: run.to_string(),
+		},
+	}
+}
+
+fn verdict_to_block(scope: &mut dyn ReadProvenanceScope, verdict: Verdict) -> Option<ReadBlock> {
+	match verdict {
+		Verdict::Allow => None,
+		Verdict::NotDelivered { run, content } => {
+			tracing::warn!(
+				target: "aidash::provenance",
+				%run,
+				kind = content.kind.as_str(),
+				id = %content.id,
+				"Run Input missing"
+			);
+			Some(ReadBlock::Source {
+				kind: content.kind.as_str().into(),
+				id: content.id,
+			})
+		}
+		Verdict::PolicyRevoked {
+			run,
+			check,
+			subject,
+		} => match check.as_str() {
+			"definition" => Some(
+				serde_json::from_str::<EntityRef>(&subject)
+					.map(ReadBlock::Definition)
+					.unwrap_or_else(|_| ReadBlock::Source {
+						kind: check,
+						id: run,
+					}),
+			),
+			"remote_read" => Some(ReadBlock::RemoteRead),
+			"received_semantic" | "semantic_read" => Some(ReadBlock::SemanticRead),
+			_ if check.starts_with("semantic_read:") => Some(ReadBlock::SemanticRead),
+			"memory" => Some(
+				decode_memory_cause(&subject)
+					.map(|cause| ReadBlock::Memory { run, cause })
+					.unwrap_or(ReadBlock::SemanticRead),
+			),
+			_ if check.starts_with("memory:") => Some(
+				decode_memory_cause(&subject)
+					.map(|cause| ReadBlock::Memory { run, cause })
+					.unwrap_or(ReadBlock::SemanticRead),
+			),
+			_ => Some(ReadBlock::Source {
+				kind: check,
+				id: Uuid::parse_str(&subject).unwrap_or(run),
+			}),
+		},
+		Verdict::Unconfirmed { node, .. } => {
+			scope.set_row_silence(Some(node));
+			Some(ReadBlock::RemoteRead)
+		}
+		Verdict::Removed { run, content } => match content {
+			Some(c) => Some(ReadBlock::Removed {
+				kind: c.kind.as_str().into(),
+				id: c.id,
+			}),
+			None => Some(ReadBlock::Removed {
+				kind: "run".into(),
+				id: run,
+			}),
+		},
+	}
+}
+
+fn verdict_to_failure(verdict: Verdict) -> Option<Failure> {
+	match verdict {
+		Verdict::Allow => None,
+		Verdict::NotDelivered { run, content } => {
+			tracing::warn!(
+				target: "aidash::provenance",
+				%run,
+				kind = content.kind.as_str(),
+				id = %content.id,
+				"Run Input missing"
+			);
+			Some(Failure::Invalidated)
+		}
+		Verdict::Unconfirmed { .. } | Verdict::Removed { .. } => Some(Failure::Invalidated),
+		Verdict::PolicyRevoked { check, .. } => match check.as_str() {
+			"remote_read" | "received_semantic" => Some(Failure::Invalidated),
+			_ if check.starts_with("semantic_read:") => Some(parse_failure_tag(
+				check.trim_start_matches("semantic_read:"),
+			)),
+			_ if check.starts_with("memory:") => {
+				Some(parse_failure_tag(check.trim_start_matches("memory:")))
+			}
+			_ => Some(Failure::Authority),
+		},
+	}
+}
+
+/// Evaluate registry, remote and semantic gates for `run` into a [`Policy`].
+pub async fn evaluate_run_gates(scope: &mut dyn ReadProvenanceScope, run: Uuid) -> Result<Policy> {
 	let mut silent = None;
 	if let Some(reference) = registry_read_block(scope, run).await? {
-		return Ok(Some(ReadBlock::Definition(reference)));
+		return Ok(definition_policy(&reference));
 	}
 	match scope.remote_reads(run).await? {
 		RemoteReads::Visible => {}
-		RemoteReads::Definition(reference) => return Ok(Some(ReadBlock::Definition(reference))),
+		RemoteReads::Definition(reference) => return Ok(definition_policy(&reference)),
 		RemoteReads::Unconfirmed => {
-			if let Some(block) = hold_or_refuse(scope, &mut silent, ReadBlock::RemoteRead) {
-				return Ok(Some(block));
+			if let Some(node) = scope.take_row_silence() {
+				silent.get_or_insert(Policy::Unconfirmed { node });
+			} else {
+				return Ok(remote_read_policy(run));
 			}
 		}
 	}
 	if !scope.semantic_reads(run).await? {
-		let block = scope
-			.take_memory_cause()
-			.map_or(ReadBlock::SemanticRead, |cause| ReadBlock::Memory {
-				run,
-				cause,
-			});
-		if let Some(block) = hold_or_refuse(scope, &mut silent, block) {
-			return Ok(Some(block));
+		let cause = scope.take_memory_cause();
+		if let Some(node) = scope.take_row_silence() {
+			silent.get_or_insert(Policy::Unconfirmed { node });
+		} else {
+			let failure = scope
+				.semantic_invalidity(run, &mut Vec::new())
+				.await?
+				.unwrap_or(Failure::Authority);
+			let cause = scope.take_memory_cause().or(cause);
+			return Ok(semantic_policy(run, failure, cause));
 		}
 	}
-	if !scope.received_semantic(run).await?
-		&& let Some(block) = hold_or_refuse(scope, &mut silent, ReadBlock::SemanticRead)
-	{
-		return Ok(Some(block));
-	}
-	let sources = read_dependencies(scope, run).await?;
-	scope.prepare_sources(&sources).await?;
-	let mut removed = None;
-	for (thread, kind, id) in sources {
-		let block = match source_invalidity(scope, thread, &kind, id, pending, false).await? {
-			None => continue,
-			Some(Failure::Invalidated) => {
-				removed.get_or_insert(ReadBlock::Removed { kind, id });
-				continue;
-			}
-			Some(_) => ReadBlock::Source { kind, id },
-		};
-		if let Some(block) = hold_or_refuse(scope, &mut silent, block) {
-			return Ok(Some(block));
+	if !scope.received_semantic(run).await? {
+		if let Some(node) = scope.take_row_silence() {
+			silent.get_or_insert(Policy::Unconfirmed { node });
+		} else {
+			return Ok(received_semantic_policy(run));
 		}
 	}
-	Ok(restore_silence(scope, silent).or(removed))
+	Ok(silent.unwrap_or(Policy::Allowed))
 }
 
-/// The reads `run` recorded, without the records it produced itself. A Run's own writes are not
-/// its Read dependencies (#1430): its output is visible to it whatever it was delivered, and
-/// walking it from another reader's side would deny a record only its publisher may see.
-async fn read_dependencies(
+/// Evaluate the reader's current policy for one recorded read without walking producer outputs.
+pub async fn evaluate_read_policy(
+	scope: &mut dyn ReadProvenanceScope,
+	thread: Uuid,
+	kind: &str,
+	id: Uuid,
+) -> Result<Policy> {
+	let visible = match kind {
+		"drive_file" => scope.drive_source_visible(id).await?,
+		"workspace_events" => {
+			let resource = scope.thread(thread).await?;
+			scope.decide(&resource, "thread.events").await?
+		}
+		"task" => match scope.source_task(id, thread).await? {
+			Some(task) => person_visible_task(scope, &task).await?,
+			None => return Ok(Policy::Removed),
+		},
+		"attachment" => match scope.source_attachment_message(id, thread).await? {
+			Some(row) => person_visible_message(scope, &row).await?,
+			None => return Ok(Policy::Removed),
+		},
+		"message" => match scope.source_message(id, thread).await? {
+			Some(row) => person_visible_message(scope, &row).await?,
+			None => return Ok(Policy::Removed),
+		},
+		"run" => match scope.source_run(id, thread).await? {
+			Some(run) => scope.run_dependency_visible(&run).await?,
+			None => return Ok(Policy::Removed),
+		},
+		"conversation" => match scope.source_conversation(id, thread).await? {
+			Some(row) => {
+				let resource = conversation_resource(scope, &row).await?;
+				scope.decide(&resource, "conversation.read").await?
+			}
+			None => return Ok(Policy::Removed),
+		},
+		"generation" => match scope.source_generation(id, thread).await? {
+			Some(row) => scope.generation_visible(&row).await?,
+			None => return Ok(Policy::Removed),
+		},
+		"memory" => true,
+		_ => false,
+	};
+	if visible {
+		return Ok(Policy::Allowed);
+	}
+	if let Some(node) = scope.take_row_silence() {
+		return Ok(Policy::Unconfirmed { node });
+	}
+	Ok(Policy::Revoked {
+		check: kind.into(),
+		subject: id.to_string(),
+	})
+}
+
+/// Helper to build a [`Journal`] from [`ReadProvenanceScope`] primitives and a [`provenance::Ledger`]
+/// plus producer lookup map.
+pub async fn build_journal<F, Fut>(
 	scope: &mut dyn ReadProvenanceScope,
 	run: Uuid,
-) -> Result<Vec<RecordedRead>> {
-	let mut sources = scope.sources(run).await?;
-	if !sources.is_empty() {
-		let own = scope.own_outputs(run).await?;
-		sources.retain(|read| !own.contains(read));
+	ledger: provenance::Ledger,
+	load_producers: F,
+) -> Result<Journal>
+where
+	F: FnOnce(&[RecordedRead]) -> Fut,
+	Fut:
+		std::future::Future<Output = Result<std::collections::BTreeMap<(String, Uuid), Vec<Uuid>>>>,
+{
+	if !scope.first_visit(run) {
+		return Ok(Journal {
+			run,
+			gates: Policy::Allowed,
+			reads: Vec::new(),
+			ledger,
+		});
 	}
-	Ok(sources)
+	let opened = scope.open_run_reads(run).await?;
+	let outer = scope.enter_run(run);
+	let result = async {
+		let gates = evaluate_run_gates(scope, run).await?;
+		if matches!(gates, Policy::Revoked { .. }) {
+			return Ok(Journal {
+				run,
+				gates,
+				reads: Vec::new(),
+				ledger,
+			});
+		}
+		let sources = scope.sources(run).await?;
+		scope.prepare_sources(&sources).await?;
+		let producers_map = load_producers(&sources).await?;
+		let mut reads = Vec::with_capacity(sources.len());
+		for (thread, kind, id) in sources {
+			let Some(content_kind) = ContentKind::parse(&kind) else {
+				return Ok(Journal {
+					run,
+					gates: Policy::Revoked {
+						check: kind,
+						subject: id.to_string(),
+					},
+					reads: Vec::new(),
+					ledger,
+				});
+			};
+			let content = Content::new(content_kind, id);
+			if ledger.outputs.contains(&content) {
+				reads.push(provenance::Read {
+					content,
+					policy: Policy::Allowed,
+					producers: Vec::new(),
+				});
+				continue;
+			}
+			if !ledger.inputs.contains_key(&content) {
+				reads.push(provenance::Read {
+					content,
+					policy: Policy::Allowed,
+					producers: Vec::new(),
+				});
+				break;
+			}
+			let policy = evaluate_read_policy(scope, thread, &kind, id).await?;
+			let revoked = matches!(policy, Policy::Revoked { .. });
+			let mut producers =
+				if !revoked && ledger.inputs.get(&content) == Some(&provenance::Walk::Producer) {
+					producers_map.get(&(kind, id)).cloned().unwrap_or_default()
+				} else {
+					Vec::new()
+				};
+			if !revoked
+				&& content_kind == ContentKind::Run
+				&& ledger.inputs.get(&content) == Some(&provenance::Walk::Producer)
+				&& !producers.contains(&id)
+			{
+				producers.push(id);
+			}
+			reads.push(provenance::Read {
+				content,
+				policy,
+				producers,
+			});
+			if revoked {
+				break;
+			}
+		}
+		Ok(Journal {
+			run,
+			gates,
+			reads,
+			ledger,
+		})
+	}
+	.await;
+	scope.leave_run(outer);
+	if opened {
+		scope.close_run_reads();
+	}
+	result
 }
 
 /// Classify the same dependency graph for memory execution recovery.
@@ -203,55 +459,34 @@ pub async fn run_reads_invalidity_with_pending(
 	run: Uuid,
 	mut pending: Vec<Uuid>,
 ) -> Result<Option<Failure>> {
-	pending.push(run);
+	pending.insert(0, run);
 	let mut visited = BTreeSet::new();
-	while let Some(run) = pending.pop() {
-		if !visited.insert(run) {
+	let mut first_invalidated = None;
+	let mut i = 0;
+	while i < pending.len() {
+		let target = pending[i];
+		i += 1;
+		if !visited.insert(target) {
 			continue;
 		}
-		let opened = scope.open_run_reads(run).await?;
-		let outer = scope.enter_run(run);
-		let invalidity = one_run_reads_invalidity(scope, run, &mut pending).await;
-		scope.leave_run(outer);
-		if opened {
-			scope.close_run_reads();
+		let mut extra = Vec::new();
+		if let Some(failure) = scope.semantic_invalidity(target, &mut extra).await? {
+			if failure == Failure::Invalidated {
+				first_invalidated.get_or_insert(failure);
+			} else {
+				return Ok(Some(failure));
+			}
 		}
-		if let Some(reason) = invalidity? {
-			return Ok(Some(reason));
-		}
-	}
-	Ok(None)
-}
-
-async fn one_run_reads_invalidity(
-	scope: &mut dyn ReadProvenanceScope,
-	run: Uuid,
-	pending: &mut Vec<Uuid>,
-) -> Result<Option<Failure>> {
-	if !registry_reads_visible(scope, run).await? {
-		return Ok(Some(Failure::Authority));
-	}
-	// A denied definition of the reader's own Tenant reads as a local one does; other
-	// peer visibility carries no reason, so it keeps its existing verdict.
-	match scope.remote_reads(run).await? {
-		RemoteReads::Visible => {}
-		RemoteReads::Definition(_) => return Ok(Some(Failure::Authority)),
-		RemoteReads::Unconfirmed => return Ok(Some(Failure::Invalidated)),
-	}
-	if !scope.received_semantic(run).await? {
-		return Ok(Some(Failure::Invalidated));
-	}
-	if let Some(reason) = scope.semantic_invalidity(run, pending).await? {
-		return Ok(Some(reason));
-	}
-	let sources = read_dependencies(scope, run).await?;
-	scope.prepare_sources(&sources).await?;
-	for (thread, kind, id) in sources {
-		if let Some(reason) = source_invalidity(scope, thread, &kind, id, pending, true).await? {
-			return Ok(Some(reason));
+		pending.extend(extra);
+		match verdict_to_failure(drive_recheck(scope, target).await?) {
+			None => {}
+			Some(Failure::Invalidated) => {
+				first_invalidated.get_or_insert(Failure::Invalidated);
+			}
+			Some(failure) => return Ok(Some(failure)),
 		}
 	}
-	Ok(None)
+	Ok(first_invalidated)
 }
 
 /// Check the Task's current policy while deferring local producer journals.
@@ -379,9 +614,6 @@ impl ResourceVisibilityScope for ClassifiedOutputs<'_> {
 	}
 	async fn decide(&mut self, resource: &Resource, action: &str) -> Result<bool> {
 		self.scope.decide(resource, action).await
-	}
-	async fn message_delivery_visible(&mut self, message: &Message) -> Result<bool> {
-		self.scope.message_delivery_visible(message).await
 	}
 	async fn output_visible(&mut self, thread: Uuid, kind: &str, id: Uuid) -> Result<bool> {
 		match self.scope.output_producers(thread, kind, id).await? {

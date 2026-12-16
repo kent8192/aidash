@@ -21,6 +21,11 @@ impl ReadJournalScope for Reads<'_> {
 	fn membership(&self) -> (Option<Uuid>, Option<Uuid>) {
 		(self.access.read_run, self.access.read_grant)
 	}
+	async fn ledger(&mut self, run: Uuid) -> Result<aidash_domain::provenance::Ledger> {
+		crate::apps::identity::services::run_inputs::ledger(&mut **self.access.tx, run)
+			.await
+			.map_err(Into::into)
+	}
 	async fn legacy_messages(
 		&mut self,
 		thread: Option<Uuid>,

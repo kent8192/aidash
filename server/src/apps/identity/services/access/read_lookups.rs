@@ -62,7 +62,6 @@ struct WalkSources {
 	tenant: String,
 	epoch: u64,
 	runs: Loaded<Recorded, domain::RunMetadata>,
-	undelivered: Loaded<(Uuid, Recorded), ()>,
 }
 
 #[derive(Default)]
@@ -98,7 +97,10 @@ struct StateRows {
 	remote_outputs: Loaded<Output, Vec<Uuid>>,
 	runs: BTreeMap<Recorded, domain::RunMetadata>,
 	sources: BTreeMap<Uuid, Vec<RecordedRead>>,
-	undelivered: Loaded<(Uuid, Recorded), ()>,
+	/// Each page Run's Run Inputs and outputs, so a walk of the page asks once.
+	ledgers: BTreeMap<Uuid, aidash_domain::provenance::Ledger>,
+	/// Recorded producers of every source a page Run read.
+	publication_producers: BTreeMap<(String, Uuid), Uuid>,
 	registry_reads: BTreeMap<Uuid, Vec<StateRegistryRead>>,
 	definitions: Loaded<(String, String), Value>,
 	catalog_restrictions: Option<NodeEntries<Option<Value>>>,
@@ -404,7 +406,9 @@ enum StateBatchRow {
 	Definition(StateDefinition),
 	Human(domain::HumanRequest),
 	Source(StateSource),
-	Undelivered(StateSource),
+	RunInput(StateRunInput),
+	OwnOutput(StateRunOutput),
+	Publication(StatePublication),
 	DriveSource(StateDriveSource),
 	Registry(StateRegistryRead),
 	Remote(StateRemoteRead),
@@ -422,6 +426,21 @@ struct StateRunOutput {
 	resource_kind: String,
 	resource_id: Uuid,
 	run_id: Uuid,
+}
+
+#[derive(Deserialize)]
+struct StateRunInput {
+	run_id: Uuid,
+	resource_kind: String,
+	resource_id: Uuid,
+	walk: String,
+}
+
+#[derive(Deserialize)]
+struct StatePublication {
+	resource_kind: String,
+	resource_id: Uuid,
+	producer_run_id: Uuid,
 }
 
 #[derive(Deserialize)]
@@ -632,29 +651,31 @@ impl Access {
 		self.current_state_rows()?.sources.get(&run).cloned()
 	}
 
-	/// Only outputs intersecting this Run's sources can be skipped. As in
-	/// AuthorizationRunOutput::of_run, require both the output record and
-	/// the message's actual writer (#1430).
-	pub(crate) fn state_own_read_outputs(&mut self, run: Uuid) -> Option<BTreeSet<RecordedRead>> {
+	/// The page Run's ledger, loaded with the page. `None` for a Run outside it.
+	pub(crate) fn state_ledger(&mut self, run: Uuid) -> Option<aidash_domain::provenance::Ledger> {
+		self.current_state_rows()?.ledgers.get(&run).cloned()
+	}
+
+	/// The recorded producers of a page Run's sources. `None` for a Run outside
+	/// the page, whose sources were not loaded.
+	pub(crate) fn state_publication_producers(
+		&mut self,
+		run: Uuid,
+		sources: &[RecordedRead],
+	) -> Option<BTreeMap<(String, Uuid), Uuid>> {
 		let rows = self.current_state_rows()?;
-		let mut own = BTreeSet::new();
-		for source @ (thread, kind, id) in rows.sources.get(&run)? {
-			if kind == "message"
-				&& rows
-					.source_messages
-					.found
-					.get(&(*id, *thread))
-					.is_some_and(|message| message.run_id == Some(run))
-				&& rows
-					.outputs
-					.found
-					.get(source)
-					.is_some_and(|writers| writers.contains(&run))
-			{
-				own.insert(source.clone());
-			}
-		}
-		Some(own)
+		rows.ledgers.get(&run)?;
+		Some(
+			sources
+				.iter()
+				.filter_map(|(_, kind, id)| {
+					let key = (kind.clone(), *id);
+					rows.publication_producers
+						.get(&key)
+						.map(|producer| (key, *producer))
+				})
+				.collect(),
+		)
 	}
 
 	pub(crate) fn begin_state_registry_preload(&mut self) {
@@ -670,7 +691,8 @@ impl Access {
 			remote_outputs: Loaded::default(),
 			runs: BTreeMap::new(),
 			sources: BTreeMap::new(),
-			undelivered: Loaded::default(),
+			ledgers: BTreeMap::new(),
+			publication_producers: BTreeMap::new(),
 			registry_reads: BTreeMap::new(),
 			definitions: Loaded::default(),
 			catalog_restrictions: None,
@@ -1133,23 +1155,40 @@ impl Access {
 			("task_executions", "snapshot", "id"),
 			("core_run_scopes", "core", "run_id"),
 			("semantic_run_reads", "semantic", "run_id"),
+			("authorization_run_inputs", "run_input", "run_id"),
+			("authorization_run_outputs", "own_output", "run_id"),
 		] {
 			query.union_all(selection(table, kind, id_column, &run_ids));
 		}
-		// Evaluate the same delivery predicate as a single walk for each
-		// (reader Run, message, Thread) recorded on this page.
-		let missing = crate::apps::execution::models::RunInput::undelivered_exchanges(
-			Expr::col(("item", "run_id")).into(),
-		)
-		.expr(Expr::val(1))
-		.and_where(Expr::col(("messages", "id")).equals(("item", "resource_id")))
-		.and_where(Expr::col(("messages", "thread_id")).equals(("item", "thread_id")))
-		.to_owned();
-		let mut exchanges = selection("authorization_run_reads", "undelivered", "run_id", &run_ids);
-		exchanges
-			.and_where(Expr::col(("item", "resource_kind")).eq(Expr::value("message")))
-			.and_where(Expr::exists(missing));
-		query.union_all(exchanges);
+		// The producers of what these Runs read, for the Read Recheck walk.
+		let mut publications = Query::select();
+		publications
+			.expr_as(
+				Expr::value("publication").cast_as("text"),
+				Alias::new("kind"),
+			)
+			.expr_as(
+				SimpleExpr::FunctionCall("to_jsonb".into_iden(), vec![Expr::col("item").into()]),
+				Alias::new("row"),
+			)
+			.from_as(Alias::new("authorization_publications"), Alias::new("item"))
+			.and_where(
+				Expr::col((Alias::new("item"), Alias::new("tenant")))
+					.eq(Expr::value(&self.identity.tenant)),
+			)
+			.and_where(Expr::col((Alias::new("item"), Alias::new("producer_run_id"))).is_not_null())
+			.and_where(
+				Expr::col((Alias::new("item"), Alias::new("resource_id"))).in_subquery(
+					Query::select()
+						.column(Alias::new("resource_id"))
+						.from(Alias::new("authorization_run_reads"))
+						.and_where(
+							Expr::col("run_id").is_in(run_ids.iter().copied().map(Expr::value)),
+						)
+						.to_owned(),
+				),
+			);
+		query.union_all(publications);
 		let mut received_query = selection(
 			"authorization_remote_admissions",
 			"received",
@@ -1269,7 +1308,9 @@ impl Access {
 			Vec::new(),
 			Vec::new(),
 		);
-		let mut undelivered = Loaded::default();
+		let mut run_inputs: Vec<StateRunInput> = Vec::new();
+		let mut own_outputs: Vec<StateRunOutput> = Vec::new();
+		let mut publication_producers = BTreeMap::new();
 		for row in batch {
 			match row {
 				StateBatchRow::Task(row) => tasks.push(row),
@@ -1278,10 +1319,11 @@ impl Access {
 				StateBatchRow::Definition(row) => early_rows.push(row),
 				StateBatchRow::Human(row) => humans.push(row),
 				StateBatchRow::Source(row) => sources.push(row),
-				StateBatchRow::Undelivered(row) => {
-					undelivered
-						.found
-						.insert((row.run_id, (row.resource_id, row.thread_id)), ());
+				StateBatchRow::RunInput(row) => run_inputs.push(row),
+				StateBatchRow::OwnOutput(row) => own_outputs.push(row),
+				StateBatchRow::Publication(row) => {
+					publication_producers
+						.insert((row.resource_kind, row.resource_id), row.producer_run_id);
 				}
 				StateBatchRow::DriveSource(row) => sources.push(StateSource {
 					run_id: row.run_id,
@@ -1412,7 +1454,24 @@ impl Access {
 				.map(|run| ((run.id, run.thread_id), run.clone()))
 				.collect(),
 			sources: runs.iter().map(|run| (run.id, Vec::new())).collect(),
-			undelivered,
+			ledgers: runs
+				.iter()
+				.map(|run| {
+					let inputs = run_inputs
+						.iter()
+						.filter(|row| row.run_id == run.id)
+						.map(|row| (row.resource_kind.clone(), row.resource_id, row.walk.clone()));
+					let outputs = own_outputs
+						.iter()
+						.filter(|row| row.run_id == run.id)
+						.map(|row| (row.resource_kind.clone(), row.resource_id));
+					crate::apps::identity::services::run_inputs::ledger_from_rows(
+						run.id, inputs, outputs,
+					)
+					.map(|ledger| (run.id, ledger))
+				})
+				.collect::<crate::Result<_>>()?,
+			publication_producers,
 			registry_reads: runs.iter().map(|run| (run.id, Vec::new())).collect(),
 			definitions,
 			catalog_restrictions: None,
@@ -1440,11 +1499,6 @@ impl Access {
 			}
 		}
 		for source in sources {
-			if source.resource_kind == "message" {
-				rows.undelivered
-					.asked
-					.insert((source.run_id, (source.resource_id, source.thread_id)));
-			}
 			if let Some(items) = rows.sources.get_mut(&source.run_id) {
 				items.push((source.thread_id, source.resource_kind, source.resource_id));
 			}
@@ -1526,38 +1580,16 @@ impl Access {
 		self.walk_sources().runs.get(&(id, thread))
 	}
 
-	pub(crate) fn walk_exchange_delivered(
-		&mut self,
-		run: Uuid,
-		message: &domain::Message,
-	) -> Option<bool> {
-		let key = (run, (message.id, message.thread_id));
-		self.current_state_rows()
-			.and_then(|rows| rows.undelivered.get(&key))
-			.or_else(|| self.walk_sources().undelivered.get(&key))
-			.map(|missing| missing.is_none())
-	}
-
 	/// Only prefetch direct dependencies of this Run. Preserve the metadata
-	/// projection from #1603 and the message/Thread pair on every hit or miss.
+	/// projection from #1603 on every hit or miss.
 	async fn prepare_walk_records(&mut self, sources: &[RecordedRead]) -> Result<()> {
 		const CHUNK: usize = 512;
-		let run = self.walking_run.or(self.read_run);
 		let rows = self.walk_sources();
 		let mut runs = BTreeSet::new();
-		let mut messages = Vec::new();
 		for (thread, kind, id) in sources {
 			let key = (*id, *thread);
-			match kind.as_str() {
-				"run" if rows.runs.asked.insert(key) => {
-					runs.insert(*id);
-				}
-				"message"
-					if run.is_some_and(|run| !rows.undelivered.asked.contains(&(run, key))) =>
-				{
-					messages.push(key)
-				}
-				_ => {}
+			if kind.as_str() == "run" && rows.runs.asked.insert(key) {
+				runs.insert(*id);
 			}
 		}
 		for chunk in runs.into_iter().collect::<Vec<_>>().chunks(CHUNK) {
@@ -1577,25 +1609,6 @@ impl Access {
 					.found
 					.insert((row.id, row.thread_id), row);
 			}
-		}
-		let Some(run) = run else { return Ok(()) };
-		const MESSAGE_KEY: [&str; 2] = ["id", "thread_id"];
-		for chunk in messages.chunks(CHUNK) {
-			let query = crate::apps::execution::models::RunInput::undelivered_exchanges(
-				Expr::value(run).into(),
-			)
-			.columns(MESSAGE_KEY)
-			.and_where(Expr::col("tenant").eq(Expr::value(&self.identity.tenant)))
-			.and_where(Expr::col("id").is_in(chunk.iter().map(|(id, _)| Expr::value(*id))))
-			.to_string(PostgresQueryBuilder);
-			let missing = crate::database::native::query_as::<(Uuid, Uuid)>(&query)
-				.columns(&MESSAGE_KEY)
-				.fetch_all(&mut **self.tx)
-				.await?;
-			let rows = &mut self.read_lookups.sources.undelivered;
-			rows.asked.extend(chunk.iter().map(|key| (run, *key)));
-			rows.found
-				.extend(missing.into_iter().map(|key| ((run, key), ())));
 		}
 		Ok(())
 	}
