@@ -357,11 +357,12 @@ pub struct DriveIndexInput {
 	#[rel(
 		foreign_key,
 		shared_fields = ["tenant"],
+		db_column = "build_id",
 		db_constraint = "drive_index_inputs_build_id_fkey",
 		db_index = false,
 		on_delete = Cascade
 	)]
-	pub build: ForeignKeyField<DriveIndexBuild>,
+	pub index_build: ForeignKeyField<DriveIndexBuild>,
 	#[field]
 	pub entry_id: Uuid,
 	#[field]
