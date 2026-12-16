@@ -192,3 +192,5 @@ async fn tool_yields_the_space_to_dispatch_before_retry(
 	.await
 	.expect("placement watchdog expired without proving a cycle or a clean retry");
 }
+
+mod required;
