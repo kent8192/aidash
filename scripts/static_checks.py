@@ -278,6 +278,8 @@ def check_model_fields(root):
                 elif re.match(r"^\s*#\[(?:field|rel)\b", line):
                     annotated = True
                 elif field := MODEL_FIELD.match(line):
+                    if field[1].removeprefix("r#") == "build":
+                        errors.append(f"{name}:{number}: {field[1]} conflicts with the generated build() method")
                     if not annotated:
                         errors.append(f"{name}:{number}: annotate {field[1]} with #[field] or #[rel]")
                     annotated = False
