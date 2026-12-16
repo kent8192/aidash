@@ -2960,6 +2960,13 @@ async fn conductor_that_read_a_members_notice(fixture: &Fixture) -> (Uuid, Uuid)
 		.unwrap();
 	}
 	tx.commit().await.unwrap();
+	// The member produced the notice the lead read, so the lead's walk reaches the member.
+	sqlx::query("UPDATE authorization_publications SET producer_run_id=$1 WHERE resource_id=$2")
+		.bind(member)
+		.bind(notice)
+		.execute(fixture.driver())
+		.await
+		.unwrap();
 	(member, publication)
 }
 
