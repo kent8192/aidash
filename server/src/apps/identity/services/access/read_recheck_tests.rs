@@ -3290,11 +3290,17 @@ async fn plan_publishers_reuse_source_rows_but_recheck_their_own_authority(
 			.unwrap();
 		reader.context =
 			json!({"thread_id":f.thread,"subnode_read_threads":[Uuid::new_v4(),f.thread]});
-		reader.read_lookups.plan = sources.take();
+		reader.begin_plan_projection(&mut sources);
+		assert_eq!(reader.peer_unavailable("aidash://other/plan"), index == 1);
+		reader.begin_row();
+		assert_eq!(reader.row_silence(), None);
 		let (visible, statements) = recorded(reader.run_reads_visible(f.run)).await;
 		assert_eq!(visible.unwrap(), index != 2, "publisher {index}");
 		counts.push(statements.len());
-		sources = reader.read_lookups.plan.take();
+		if index == 0 {
+			reader.mark_peer_unavailable("aidash://other/plan");
+		}
+		reader.end_plan_projection(&mut sources);
 		if index < 2 {
 			assert!(sources.is_some(), "same reader retains the scoped rows");
 		}

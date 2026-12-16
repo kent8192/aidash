@@ -369,6 +369,19 @@ pub(crate) enum RowVisibility {
 	Unconfirmed(String),
 }
 
+impl RowVisibility {
+	// A refusal on either dependency hides the whole participant, including
+	// any evidence that a different dependency could not be reached.
+	pub(crate) fn and(&self, other: &Self) -> RowVisibility {
+		use RowVisibility::*;
+		match (self, other) {
+			(Hidden, _) | (_, Hidden) => Hidden,
+			(Unconfirmed(node), _) | (_, Unconfirmed(node)) => Unconfirmed(node.clone()),
+			(Visible, Visible) => Visible,
+		}
+	}
+}
+
 /// Where an authority's silent-Node and denial counts stood when a call began
 /// (see [`Access::call_mark`]).
 #[derive(Clone, Copy, Default)]

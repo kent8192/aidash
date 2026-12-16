@@ -83,6 +83,8 @@ struct WalkSources {
 /// Do not store lists of dependencies, outputs, grants or decisions here.
 /// Each projection must still check every dependency of the output it shows.
 pub(crate) struct PlanSources {
+	// Reachability only. Each publisher still checks discovery and every grant.
+	silent: BTreeSet<String>,
 	tenant: String,
 	deployment: String,
 	node: Option<NodeName>,
@@ -523,6 +525,7 @@ fn snapshot_definitions(snapshot: &Value, deployment: &str, wanted: &mut BTreeSe
 impl Access {
 	pub(crate) fn new_plan_sources(&self) -> Box<PlanSources> {
 		Box::new(PlanSources {
+			silent: self.unavailable_peers.clone(),
 			tenant: self.identity.tenant.clone(),
 			deployment: self.node_id.clone(),
 			node: self.node.clone(),
@@ -536,6 +539,21 @@ impl Access {
 			bindings: BTreeMap::new(),
 			files: BTreeMap::new(),
 		})
+	}
+
+	pub(crate) fn begin_plan_projection(&mut self, sources: &mut Option<Box<PlanSources>>) {
+		self.read_lookups.plan = sources.take();
+		if let Some(plan) = self.plan_sources() {
+			let silent = std::mem::take(&mut plan.silent);
+			self.unavailable_peers.extend(silent);
+		}
+	}
+
+	pub(crate) fn end_plan_projection(&mut self, sources: &mut Option<Box<PlanSources>>) {
+		*sources = self.read_lookups.plan.take();
+		if let Some(plan) = sources {
+			plan.silent = std::mem::take(&mut self.unavailable_peers);
+		}
 	}
 
 	pub(crate) fn plan_sources(&mut self) -> Option<&mut PlanSources> {
