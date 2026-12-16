@@ -19,6 +19,7 @@ use tokio::sync::Notify;
 use tokio::task::JoinSet;
 
 mod contention;
+mod finalization;
 
 #[derive(Default)]
 struct StubState {
@@ -33,6 +34,7 @@ struct StubState {
 	calls: Vec<String>,
 	files: BTreeMap<String, Vec<u8>>,
 	pause_manifest: bool,
+	checkpoint_gate: Option<(Arc<Notify>, Arc<Notify>)>,
 	manifest_entered: Option<Arc<Notify>>,
 	manifest_release: Option<Arc<Notify>>,
 }
@@ -97,7 +99,9 @@ async fn start_stub_runner(state: Arc<Mutex<StubState>>) -> (String, JoinSet<()>
 				let (pause, entered, release) = {
 					let mut s = state.lock().unwrap();
 					s.calls.push(route.clone());
-					if route == "layer/manifest" && s.pause_manifest {
+					if route == "layer/checkpoint" && body["inspect_only"] != true && let Some((entered, release)) = s.checkpoint_gate.take() {
+                        (true, Some(entered), Some(release))
+                    } else if route == "layer/manifest" && s.pause_manifest {
 						s.pause_manifest = false;
 						(true, s.manifest_entered.clone(), s.manifest_release.clone())
 					} else {
@@ -132,6 +136,7 @@ async fn start_stub_runner(state: Arc<Mutex<StubState>>) -> (String, JoinSet<()>
 						"layer/checkpoint" if body["inspect_only"] == true => {
 							json!({"claim":"original","data":null,"marker":null,"verified":false})
 						}
+						"layer/checkpoint" if pause => json!({"local": false}),
 						"layer/checkpoint" => {
 							s.archive_ids.push(body["stint_id"].clone());
 							json!({"local": true, "digest": "a".repeat(64)})
