@@ -757,23 +757,10 @@ pub(super) fn sync_all_after_stop(state: &mut Saved, reason: &str) {
 	for name in names {
 		if let Ok(queue_rt) = sync_queue(state, &name) {
 			queue_rt.map_progress(|existing, prog| {
-				outbox::clear_progress_on_stop(prog);
-				if existing.phase == ItemPhase::Cancelled
-					&& !prog.history.iter().any(|e| e.operation == "cancel")
-				{
-					prog.open_requests.clear();
-					prog.pending_notices.clear();
-					prog.held_outside = Default::default();
-					push_progress_event(
-						prog,
-						"cancel",
-						None,
-						None,
-						None,
-						None,
-						None,
-						Some(reason.to_owned()),
-					);
+				if existing.phase == ItemPhase::Cancelled {
+					clear_cancelled_progress(prog, reason);
+				} else {
+					outbox::clear_progress_on_stop(prog);
 				}
 			});
 			emit_queue_gauges(&queue_rt.state);
@@ -998,14 +985,14 @@ fn apply_person_limit(runtime: &mut teams::Runtime, queue: &str, limit: Option<u
 
 /// Whether every Work Queue in the team has settled: each declared queue has
 /// received its items and none is still pending, running or waiting out an
-/// outage. A queue that declares a source but holds no items has not started.
+/// outage. An open queue with a declared source and no items has not started.
 pub(crate) fn settled(document: &Topology, runtime: &teams::Runtime) -> bool {
 	let started = document.load_balancing.iter().all(|lb| {
 		lb.source.is_none()
 			|| runtime
 				.queues
 				.get(&lb.queue)
-				.is_some_and(|queue| !queue.state.items.is_empty())
+				.is_some_and(|queue| queue.state.stopped || !queue.state.items.is_empty())
 	});
 	started
 		&& runtime.queues.values().all(|queue| {
@@ -3539,6 +3526,30 @@ pub(crate) async fn fail_item_in_tx(
 	.await
 }
 
+/// A replay may already include the cancellation history but still
+/// carry buffered work from before the stop. Preserve delivered receipts.
+fn clear_cancelled_progress(prog: &mut ItemExecutionProgress, reason: &str) {
+	outbox::clear_progress_on_stop(prog);
+	prog.open_requests.clear();
+	prog.deferred_notices.clear();
+	prog.pending_cross_queue = None;
+	prog.work = Default::default();
+	prog.held_outside = Default::default();
+	prog.initial_work = None;
+	if !prog.history.iter().any(|e| e.operation == "cancel") {
+		push_progress_event(
+			prog,
+			"cancel",
+			None,
+			None,
+			None,
+			None,
+			None,
+			Some(reason.to_owned()),
+		);
+	}
+}
+
 /// Cancel an item via Journal `Stop::Item` + effects, sync runtime, and settle bound work.
 pub(crate) async fn cancel_item_in_tx(
 	store: &Store,
@@ -3604,25 +3615,7 @@ pub(crate) async fn cancel_item_in_tx(
 			)
 			.await?;
 		let queue_rt = sync_queue(state, queue_name)?;
-		queue_rt.update_progress(item_id, |prog| {
-			outbox::clear_progress_on_stop(prog);
-			prog.open_requests.clear();
-			prog.pending_notices.clear();
-			prog.held_outside = Default::default();
-			prog.initial_work = None;
-			if !prog.history.iter().any(|e| e.operation == "cancel") {
-				push_progress_event(
-					prog,
-					"cancel",
-					None,
-					None,
-					None,
-					None,
-					None,
-					Some(reason.to_owned()),
-				);
-			}
-		});
+		queue_rt.update_progress(item_id, |prog| clear_cancelled_progress(prog, reason));
 		emit_queue_gauges(&queue_rt.state);
 	}
 	let bound_settled = settle_ended_bound_item_in_tx(
@@ -7743,6 +7736,16 @@ mod tests {
 		let mut exec = ItemExecution::new("p1", 1, BTreeSet::from(["reader".to_owned()]));
 		exec.phase = ItemPhase::Cancelled;
 		exec.last_error = Some("Stopped".into());
+		exec.work
+			.start_item(&doc, &exec.entries, "Read this page")
+			.unwrap();
+		exec.initial_work = Some(exec.work.clone());
+		exec.deferred_notices.push(PendingItemNotice {
+			recipient: Some("reviewer".into()),
+			messages: vec!["late".into()],
+		});
+		exec.participant_outputs
+			.insert("reader".into(), "partial".into());
 		let mut executions = BTreeMap::new();
 		executions.insert("p1".into(), exec);
 		saved.state.queues.insert(
@@ -7766,6 +7769,20 @@ mod tests {
 		assert!(rt.state.stopped);
 		assert_eq!(rt.state.items["p1"].status, QueueItemStatus::Cancelled);
 		assert_eq!(rt.executions["p1"].phase, ItemPhase::Cancelled);
+		sync_all_after_stop(&mut saved, "Repeated stop");
+		let cancelled = &saved.runtime.queues["pages"].executions["p1"];
+		assert!(cancelled.work.is_empty());
+		assert!(cancelled.initial_work.is_none());
+		assert!(cancelled.deferred_notices.is_empty());
+		assert_eq!(cancelled.participant_outputs["reader"], "partial");
+		assert_eq!(
+			cancelled
+				.history
+				.iter()
+				.filter(|e| e.operation == "cancel")
+				.count(),
+			1
+		);
 	}
 
 	#[test]

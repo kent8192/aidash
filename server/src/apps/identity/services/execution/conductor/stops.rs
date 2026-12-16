@@ -29,7 +29,7 @@ pub(crate) async fn stop_team(
 	)
 	.await?;
 	let team = saved(access, thread).await?.ok_or(Error::Forbidden)?;
-	unended_runs(&mut **access.tx, &team.runtime).await
+	unended_runs(&mut **access.tx, &team).await
 }
 
 /// Stop a loaded team with only the store transaction. A held-work settlement
@@ -122,14 +122,24 @@ pub(crate) async fn discarded(access: &mut Access, thread: Uuid) -> Result<Value
 /// only once this is empty (#1408).
 pub(crate) async fn unended_runs(
 	tx: &mut dyn TransactionExecutor,
-	runtime: &teams::Runtime,
+	team: &Saved,
 ) -> Result<Vec<Uuid>> {
+	let runtime = &team.runtime;
+	// A capacity return can replace every current Task while its Runs
+	// still drain. Their original Task IDs survive in the stop records.
+	let draining = team
+		.state
+		.unconfirmed_ends()
+		.iter()
+		.filter(|end| end.kind == topology::journal::EndKind::Run)
+		.map(|end| end.task);
 	let tasks: Vec<Uuid> = runtime
 		.members
 		.values()
 		.chain(runtime.draining_members.values())
 		.map(|member| member.task)
 		.chain(work_queues::collect_unended_item_tasks(runtime))
+		.chain(draining)
 		.collect();
 	if tasks.is_empty() {
 		return Ok(Vec::new());
@@ -148,20 +158,20 @@ pub(crate) async fn unended_runs(
 	Ok(runs)
 }
 
-/// Whether the team on `thread` still runs: it was applied, not stopped, and
-/// has a Run or a queue item that has not ended. A Task Plan cannot start
-/// work next to it (#1408).
+/// A Task Plan cannot start alongside a running or stopping root team (#1408).
 pub(crate) async fn team_running(access: &mut Access, thread: Uuid) -> Result<bool> {
 	let Some(team) = saved(access, thread).await? else {
 		return Ok(false);
 	};
-	if !team.is_team() || team.runtime.stopped.is_some() {
+	if team.state.stopped.is_some() {
+		return Ok(!team.state.is_stop_settled());
+	}
+	if !team.is_team() && team.runtime.node_tasks.is_empty() {
 		return Ok(false);
 	}
-	Ok(team.state.has_unfinished_items()
-		|| !unended_runs(&mut **access.tx, &team.runtime)
-			.await?
-			.is_empty())
+	Ok(!team.state.finished()
+		|| !teams::is_settled(&team)
+		|| !unended_runs(&mut **access.tx, &team).await?.is_empty())
 }
 
 /// Close every team conducted by `run` when that Conductor Run is cancelled,

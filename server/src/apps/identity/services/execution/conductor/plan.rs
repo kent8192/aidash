@@ -205,7 +205,7 @@ type Teams = BTreeMap<Uuid, Saved>;
 async fn read_with_teams(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<(State, Teams)> {
 	let mut state = stored(tx, thread).await?;
 	let teams = super::journal::read_many(tx, state.subnodes.values().copied().collect()).await?;
-	refresh(tx, &mut state, &teams).await?;
+	refresh(&mut state, &teams);
 	Ok((state, teams))
 }
 
@@ -227,7 +227,7 @@ async fn read_cached_teams(
 			))
 		})
 		.collect::<Result<Teams>>()?;
-	refresh(tx, &mut state, &teams).await?;
+	refresh(&mut state, &teams);
 	Ok((state, teams))
 }
 
@@ -274,7 +274,7 @@ async fn read_team(tx: &mut dyn TransactionExecutor, subnode: Uuid) -> Result<Sa
 }
 
 /// Read execution from the Subnode. Stopping also waits for physical acknowledgements.
-async fn refresh(tx: &mut dyn TransactionExecutor, state: &mut State, teams: &Teams) -> Result<()> {
+fn refresh(state: &mut State, teams: &Teams) {
 	for (id, entry) in &mut state.plan.entries {
 		let Some(stream) = state.subnodes.get(id) else {
 			continue;
@@ -289,14 +289,13 @@ async fn refresh(tx: &mut dyn TransactionExecutor, state: &mut State, teams: &Te
 			} else {
 				Execution::Stopping
 			}
-		} else if team.state.finished() {
+		} else if team.state.finished() && teams::is_settled(team) {
 			Execution::Finished
 		} else {
 			Execution::Running
 		};
 		entry.last_change_at = team.state.last_change_at.or(entry.started_at);
 	}
-	Ok(())
 }
 /// The plan Task whose team runs on `subnode`, when `conductor` is the Run of a
 /// Task Plan that started it.
@@ -377,10 +376,12 @@ fn unsettled_queues(state: &State, teams: &Teams) -> bool {
 	state.plan.entries.iter().any(|(id, entry)| {
 		entry.retired.is_none()
 			&& matches!(entry.execution, Execution::Running)
-			&& state
-				.subnodes
-				.get(id)
-				.is_some_and(|card| teams[card].state.has_unfinished_items())
+			&& state.subnodes.get(id).is_some_and(|card| {
+				let team = &teams[card];
+				team.state.has_unfinished_items()
+					|| team.state.has_live_item_runs()
+					|| !work_queues::settled(&team.document, &team.runtime)
+			})
 	})
 }
 
@@ -939,13 +940,8 @@ async fn view_state(
 				.get_mut("plan")
 				.and_then(|plan| plan["entries"].get_mut(id))
 		{
-			entry["unended_runs"] = json!(
-				Box::pin(stops::unended_runs(
-					&mut **access.tx,
-					&teams[subnode].runtime
-				))
-				.await?
-			);
+			entry["unended_runs"] =
+				json!(Box::pin(stops::unended_runs(&mut **access.tx, &teams[subnode])).await?);
 		}
 	}
 	let recoveries =

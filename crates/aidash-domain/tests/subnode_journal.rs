@@ -367,6 +367,40 @@ fn playbook_replay_keeps_only_the_instructions_still_due() {
 }
 
 #[test]
+fn a_declared_source_keeps_the_entry_running_until_populated_or_stopped() {
+	let (mut state, _) = start_team(
+		json!({
+			"participants":[{"id":"reader","agent":"worker@1.0.0","why":"review"}],
+			"threads":[], "entry_points":["reader"], "exit_points":["reader"], "why_entry_exit":"review",
+			"load_balancing":[{"queue":"q","members":["reader"],"why":"review","completion_criteria":"reviewed",
+				"source":{"items":[{"item_id":"0","instruction":"review"}]}}]
+		}),
+		&[],
+	);
+	assert!(!state.finished());
+	let mut stopped = state.clone();
+	accept(&mut stopped, stop(Stop::Parent));
+	assert!(stopped.finished() && stopped.is_stop_settled());
+
+	let Change::Enqueued { items, .. } = enqueue(0, 1) else {
+		unreachable!()
+	};
+	accept(
+		&mut state,
+		Change::Enqueued {
+			queue: "q".into(),
+			waiter: None,
+			wave: None,
+			items,
+		},
+	);
+	assert!(!state.finished());
+	accept(&mut state, dispatch(0));
+	accept(&mut state, settle(0, task(0, 1), done()));
+	assert!(state.finished());
+}
+
+#[test]
 fn a_capacity_return_replays_without_spending_an_attempt_or_reusing_the_task() {
 	let (mut state, mut events) = setup(1);
 	let batch = take(&state);
