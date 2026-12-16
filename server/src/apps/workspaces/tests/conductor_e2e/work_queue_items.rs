@@ -240,11 +240,6 @@ pub(super) fn install_router(scenario: &Scenario, plan: SharedPlan) {
 		let tools = tool_names(body);
 		let (messages_text, last_user_text) = extract_messages(body);
 		let mut plan = plan.lock().unwrap();
-		// A Run whose unread run messages exceed its page limit first catches up:
-		// the harness offers only thread_read and asks for a cumulative summary.
-		if tools == ["thread_read"] && messages_text.contains("Run-message catch-up") {
-			return Some(say("Caught up on the collected page notices."));
-		}
 		if tools.is_empty() && messages_text.contains("You judge whether a task") {
 			if let Some(item_id) = judge_item_id(&last_user_text) {
 				*plan.item_judge_calls.entry(item_id.clone()).or_default() += 1;
