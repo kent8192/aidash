@@ -83,10 +83,34 @@ class EventWriterTests(unittest.TestCase):
             tree.write(f"server/src/a{i}.rs", source)
         tree.write("server/src/ok.rs", 'Query::select().from("events")')
         tree.write("server/src/tests/fixture.rs", "pg_advisory_xact_lock(71003201)")
-        tree.write(static_checks.EVENT_OWNER + ".rs", "const KEY: i64 = 71003201;")
+        tree.write(static_checks.EVENT_OWNER + ".rs", '.into_table(("pg_temp", publication::BUFFER))')
         tree.write(static_checks.EVENT_OWNER + "/publication.rs", '.into_table("events")')
         errors = static_checks.check_event_writers(tree.commit().root)
         self.assertEqual([e.split(":")[0] for e in errors], [f"server/src/a{i}.rs" for i in range(6)])
+
+    def test_no_early_insert_or_direct_completion_and_cursor_assignment(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        fixtures = {
+            static_checks.EVENT_OWNER + ".rs": 'Query::insert().into_table("events")',
+            "server/src/model.rs": 'Query::insert().into_table(EventRecord::table_name())',
+            "server/src/update.rs": 'Query::update().table("events").value("sequence", n)',
+            "server/src/raw.rs": 'UPDATE "public"."events" SET "sequence" = 1',
+            "server/src/transfer.rs": 'layer.completion_sequence = Some(provisional);',
+            "server/src/set.rs": '.value_expr(\nAlias::new("completion_sequence"), guess)',
+            "server/src/builder.rs": '.completion_sequence(Some(0))',
+            "server/src/orm.rs": '[(Layer::field_completion_sequence(), Some(1))]',
+            "server/src/bypass.rs": 'set_config("aidash.event_publication", "publishing")',
+            "enterprise/other/src/writer.rs": 'COPY public.events FROM STDIN',
+        }
+        for path, source in fixtures.items():
+            tree.write(path, source)
+        tree.write("server/src/transfer_reset.rs", "layer.completion_sequence = None;")
+        tree.write("server/src/read.rs", 'layer.completion_sequence == Some(n)')
+        tree.write("server/src/init.rs", '.completion_sequence(None)')
+        tree.write("server/src/other.rs", 'Query::update().table("audit").value("sequence", n)')
+        errors = static_checks.check_event_writers(tree.commit().root)
+        self.assertCountEqual([e.split(":")[0] for e in errors], fixtures)
 
 
 class TransactionOwnershipTests(unittest.TestCase):

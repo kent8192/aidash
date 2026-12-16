@@ -413,11 +413,19 @@ def check_provenance_projection(root):
 
 EVENT_OWNER = "server/src/apps/execution/models/event_records"
 EVENT_WRITE = re.compile(
-    r'\.into_table\s*\(\s*(?:(?:\w+::)*Alias::new\s*\(\s*)?'
-    r'(?:\(\s*"public"\s*,\s*)?"(?:public\.)?events"'
-    r'|\binsert\s+into\s+(?:"?public"?\.)?"?events\b'
-    r'|\b(?:Event|EventRecord)::objects\s*\(\s*\)\s*\.\s*(?:bulk_)?(?:insert|create|save)\w*\s*\('
-    r'|\b7_?1_?0_?0_?3_?2_?0_?1(?:_?i(?:32|64))?\b|\bevents_sequence_seq\b',
+    r'\.\s*into_table\s*\(\s*(?:(?:\w+::)*Alias::new\s*\(\s*)?'
+    r'(?:(?:\(\s*"public"\s*,\s*)?"(?:public\.)?events"|(?:Event|EventRecord)::table_name\s*\()'
+    r'|\b(?:insert\s+into|copy)\s+(?:"?public"?\.)?"?events\b'
+    r'|\bupdate\s+(?:"?public"?\.)?"?events"?\s+set\s+"?sequence"?\s*='
+    r'|\.table\s*\(\s*(?:Alias::new\s*\(\s*)?"events"\s*\)[^;{}]{0,500}'
+    r'\.value(?:_expr)?\s*\(\s*(?:Alias::new\s*\(\s*)?"sequence"'
+    r'|\b(?:Event|EventRecord)::objects\s*\(\s*\)\s*\.\s*(?:bulk_)?(?:insert|create|save|upsert)\w*\s*\('
+    r'|\b7_?1_?0_?0_?3_?2_?0_?1(?:_?i(?:32|64))?\b|\bevents_sequence_seq\b'
+    r'|\baidash_pending_events\b|\baidash\.event_publication\b'
+    r'|\bcompletion_sequence\s*=\s*(?![=\s]|None\b)'
+    r'|\.completion_sequence\s*\(\s*(?!None\b|\s)'
+    r'|\.value(?:_expr)?\s*\(\s*(?:Alias::new\s*\(\s*)?"completion_sequence"'
+    r'|\bfield_completion_sequence\s*\(\s*\)\s*,',
     re.IGNORECASE,
 )
 
@@ -426,7 +434,7 @@ def check_event_writers(root):
     """One physical owner orders all shared event writes, including activation (#1673)."""
     errors = []
     for name in tracked(root, "server/src/*.rs", "enterprise/*/src/*.rs", "crates/*/src/*.rs"):
-        if name in {EVENT_OWNER + ".rs", EVENT_OWNER + "/publication.rs"}:
+        if name == EVENT_OWNER + "/publication.rs":
             continue
         if "/tests/" in name or name.endswith("/tests.rs"):
             continue
