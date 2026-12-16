@@ -489,7 +489,7 @@ SWEEP_FUNCTIONS = {
     f"{APPS}/execution/repositories/store.rs": ("lease_run", "lease_run_in"),
     f"{APPS}/execution/capabilities/services/operations.rs": ("task_layer_checkpoints",),
     f"{APPS}/workspaces/repositories/scratch.rs": ("load_with_lock",),
-    f"{CONDUCTOR}/teams.rs": ("root_for_pass", "root_available"),
+    f"{CONDUCTOR}/teams.rs": ("lock_open_root", "root_available"),
 }
 
 # Keep offsets while separating SQL literals from Rust and comments. Match
@@ -694,8 +694,10 @@ QUEUE_WRITE = re.compile(
     r"|&\s*mut\s+[\w.()\[\]]*\.(?:state\.items|executions)\b"
     r"|\.(?:state\.(?:close|enqueue_entries|set_source_task)|on_item_settled)\s*\("
     r"|\.phase\s*=(?!=)"
+    r"|\.judge_(?:until|generation|not_yet_attempts)\s*(?:[+-]=|=(?!=))"
     r"|\.status\s*=\s*(?:[a-z_][a-z0-9_]*::)*(?:QueueItemStatus|ItemParticipantStatus)::"
 )
+JUDGE_INLINE_DISPATCH = re.compile(r"\bdispatch_queue_batch(?:_at|_inner)?\s*\(")
 TASK_SQL_BUILDER_UPDATE = re.compile(
     r"\.table\s*\(\s*(?:Alias::new\s*\(\s*)?\"tasks\"[^;]*?\.value(?:_expr)?\s*\(\s*(?:Alias::new\s*\(\s*)?\"status\"",
     re.DOTALL,
@@ -813,6 +815,13 @@ def check_conductor_queue_writes(root):
     """Queue items and executions are written only by domain decide(), never host code (#1732)."""
     errors = []
     for rel, cleaned in _conductor_production_sources(root):
+        if rel == "work_queues/judge.rs" or rel.startswith("work_queues/judge/"):
+            for match in JUDGE_INLINE_DISPATCH.finditer(cleaned):
+                line = cleaned.count("\n", 0, match.start()) + 1
+                errors.append(
+                    f"{CONDUCTOR_DIR}/{rel}:{line}: commit settlement before admission. "
+                    "Use continue_pending after the transaction owner returns (#1673)"
+                )
         for match in QUEUE_WRITE.finditer(cleaned):
             line = cleaned.count("\n", 0, match.start()) + 1
             errors.append(

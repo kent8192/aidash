@@ -616,6 +616,9 @@ class ConductorJournalTests(unittest.TestCase):
             'for (_, e) in &mut q.executions {}',
             'q.state.close("stopped");',
             'exec.phase = ItemPhase::Cancelled;',
+            'exec.judge_generation += 1;',
+            'copy.judge_until = None;',
+            'exec.judge_not_yet_attempts = n;',
             'rec.status = QueueItemStatus::Cancelled;',
             'part.status = ItemParticipantStatus::Cancelled;',
         ):
@@ -624,6 +627,27 @@ class ConductorJournalTests(unittest.TestCase):
                 errors = static_checks.check_conductor_queue_writes(tree.root)
                 self.assertEqual(len(errors), 1, errors)
                 self.assertIn("work_queues/sample.rs", errors[0])
+
+    def test_judge_dispatch_requires_a_fresh_owner(self):
+        tree = self.tree()
+        tree.write(
+            f"{self.BASE}/work_queues/judge.rs",
+            "async fn wake() { super::continue_pending(f, scope, card, creator).await }\n",
+        )
+        tree.write(
+            f"{self.BASE}/work_queues.rs",
+            "async fn admit() { dispatch_queue_batch(access, f, state).await }\n",
+        )
+        self.assertEqual(static_checks.check_conductor_queue_writes(tree.root), [])
+        for name in ("dispatch_queue_batch", "dispatch_queue_batch_at"):
+            with self.subTest(name=name):
+                tree.write(
+                    f"{self.BASE}/work_queues/judge/apply.rs",
+                    f"async fn apply() {{ super::{name}\n    (access, f, state).await }}\n",
+                )
+                [error] = static_checks.check_conductor_queue_writes(tree.root)
+                self.assertIn("judge/apply.rs:1:", error)
+                self.assertIn("continue_pending", error)
 
     def test_queue_writes_still_checks_production_code_after_a_cfg_test_helper(self):
         tree = self.tree()

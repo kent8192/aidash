@@ -232,7 +232,12 @@ impl RunInput {
 		if !media {
 			nonempty(content, "message")?;
 		}
-		let run = Self::locked_run(tx, run_id).await?;
+		// Some team messages enter via a shared ledger helper without a
+		// prior receiver read. Keep ordinary message admission serialized.
+		let run = match publication {
+			Publication::Team(_) => Self::queue_receiver(tx, run_id).await?,
+			_ => Self::locked_run(tx, run_id).await?,
+		};
 		if let Some(previous) = Self::objects()
 			.filter(Self::field_run_id().eq(run_id))
 			.filter(Self::field_idempotency_key().eq(key))

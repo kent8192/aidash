@@ -1329,7 +1329,7 @@ async fn recheck_inner(
 			continue;
 		}
 
-		let receiver = RunInput::locked_run(&mut **access.tx, new_run_id).await?;
+		let receiver = RunInput::queue_receiver(&mut **access.tx, new_run_id).await?;
 		if crate::apps::execution::services::input_ledger::closing(&receiver) {
 			continue;
 		}

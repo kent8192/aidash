@@ -2230,12 +2230,129 @@ async fn unrecoverable_participant_failure_isolates_item_cancels_siblings_inside
 // 7. Delayed reply, concurrency limit = 1, and single available Pod
 // ---------------------------------------------------------------------------
 
+async fn first_page_receipts(s: &Scenario) -> Vec<Uuid> {
+	let key = format!(
+		"{}queue:pages:c1:%",
+		aidash_domain::run_input::TEAM_NOTICE_PREFIX
+	);
+	let sql = Query::select()
+		.column(Alias::new("message_id"))
+		.from("run_inputs")
+		.and_where(Expr::col("idempotency_key").like(key))
+		.to_string(PostgresQueryBuilder);
+	query_scalar(&sql)
+		.scalar_all(s.runtime.store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap()
+}
+
+/// A real provider has already answered. Fail Apply first, then fail the
+/// following start at a different lock. Neither retry may re-infer c1.
+async fn recover_after_missed_wake(
+	s: &Scenario,
+	router: &SharedPlan,
+	locked: tokio::sync::oneshot::Receiver<aidash_server::database::native::Transaction>,
+) {
+	use std::time::Duration;
+	use tokio::time::timeout;
+
+	let worker = harness(s);
+	let card_lock = timeout(Duration::from_secs(30), async {
+		for _ in 0..200 {
+			if !Box::pin(worker.worker_once()).await.unwrap() {
+				Box::pin(work_queue_evaluation_pass(&s.runtime, Utc::now()))
+					.await
+					.unwrap();
+				tokio::time::sleep(Duration::from_millis(100)).await;
+			}
+			if router.lock().unwrap().item_judge_calls.contains_key("c1") {
+				return locked
+					.await
+					.expect("provider did not install the Card lock");
+			}
+		}
+		panic!("the first verdict never reached the provider");
+	})
+	.await
+	.expect("settlement waited on the Card");
+	drop(worker);
+	card_lock.rollback().await.unwrap();
+	let pending = s.card().await;
+	assert_eq!(
+		item_record(&pending, PAGES_QUEUE, "c1")["status"],
+		"running"
+	);
+	assert!(first_page_receipts(s).await.is_empty());
+
+	// Only admission requires the writable Subnode. NO KEY UPDATE permits
+	// concurrent FK checks by the committing completion transaction.
+	let mut holder = s.runtime.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let sql = Query::select()
+		.column(Alias::new("id"))
+		.from("subnodes")
+		.and_where(Expr::col("creator_run_id").eq(Expr::value(s.run)))
+		.and_where(Expr::col("state").eq("active"))
+		.lock(reinhardt::query::LockType::NoKeyUpdate)
+		.lock_behavior(reinhardt::query::LockBehavior::Nowait)
+		.to_string(PostgresQueryBuilder);
+	let nodes: Vec<Uuid> = query_scalar(&sql).scalar_all(&mut *holder).await.unwrap();
+	assert_eq!(nodes.len(), 1);
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
+	let error = timeout(
+		Duration::from_secs(10),
+		Box::pin(work_queue_settle_ready_items(
+			&s.runtime, &scope, s.thread, false,
+		)),
+	)
+	.await
+	.expect("next start waited on the Subnode")
+	.unwrap_err();
+	assert!(error.has_database_code("55P03"), "{error:?}");
+	let committed = s.card().await;
+	let first = item_record(&committed, PAGES_QUEUE, "c1");
+	assert_eq!(first["status"], "completed", "{first}");
+	assert_eq!(
+		first["history"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.filter(|entry| entry["operation"] == "deliver")
+			.count(),
+		1
+	);
+	let second = item_record(&committed, PAGES_QUEUE, "c2");
+	assert_eq!(second["status"], "pending", "{second}");
+	assert!(second["child_task_id"].is_null(), "{second}");
+	let delivered = first_page_receipts(s).await;
+	assert_eq!(delivered.len(), 1);
+	assert_eq!(router.lock().unwrap().item_judge_calls["c1"], 1);
+	holder.rollback().await.unwrap();
+
+	// Drop the activation completely. A new evaluator has only the
+	// database, no completion callback or remembered Card ID. Scan twice.
+	for _ in 0..2 {
+		Box::pin(work_queue_evaluation_pass(&s.runtime, Utc::now()))
+			.await
+			.unwrap();
+		let after = s.card().await;
+		assert_eq!(
+			item_record(&after, PAGES_QUEUE, "c2")["status"],
+			"running",
+			"{after}"
+		);
+		assert_eq!(first_page_receipts(s).await, delivered);
+		assert_eq!(router.lock().unwrap().item_judge_calls["c1"], 1);
+	}
+}
+
 #[rstest::rstest]
-#[case::normal(false)]
-#[case::read_revoked_during_first_judgment(true)]
+#[case::normal(false, false)]
+#[case::read_revoked_during_first_judgment(true, false)]
+#[case::busy_apply_and_missed_wake(false, true)]
 #[tokio::test]
 async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 	#[case] revoke: bool,
+	#[case] interrupt: bool,
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
@@ -2318,13 +2435,32 @@ async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 	install_router(&scenario_a, shared_a.clone());
 	let runtime = scenario_a.runtime.clone();
 	let mut revoke_once = revoke;
+	let card = scenario_a.thread;
+	let (lock_sender, locked) = tokio::sync::oneshot::channel();
+	let mut lock_once = interrupt.then_some(lock_sender);
 	scenario_a.before_reply(move |body| {
-		if !revoke_once || !tool_names(body).is_empty() {
+		if (!revoke_once && lock_once.is_none()) || !tool_names(body).is_empty() {
 			return None;
 		}
 		let (_, text) = extract_messages(body);
 		if judge_item_id(&text).as_deref() != Some("c1") {
 			return None;
+		}
+		if let Some(sender) = lock_once.take() {
+			let runtime = runtime.clone();
+			return Some(Box::pin(async move {
+				let mut holder = runtime.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+				let sql = Query::select()
+					.column(Alias::new("id"))
+					.from("threads")
+					.and_where(Expr::col("id").eq(Expr::value(card)))
+					.lock(reinhardt::query::LockType::NoKeyUpdate)
+					.lock_behavior(reinhardt::query::LockBehavior::Nowait)
+					.to_string(PostgresQueryBuilder);
+				let rows: Vec<Uuid> = query_scalar(&sql).scalar_all(&mut *holder).await.unwrap();
+				assert_eq!(rows, [card]);
+				assert!(sender.send(holder).is_ok());
+			}));
 		}
 		revoke_once = false;
 		let request: Value = serde_json::from_str(&text).unwrap();
@@ -2394,6 +2530,9 @@ async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 		"pending"
 	);
 
+	if interrupt {
+		Box::pin(recover_after_missed_wake(&scenario_a, &shared_a, locked)).await;
+	}
 	if revoke {
 		let card = tick_until_card(
 			&scenario_a,
@@ -2448,6 +2587,39 @@ async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 	})
 	.await;
 	assert_eq!(queue_summary(&done_a, PAGES_QUEUE)["running"], 0);
+	if !revoke {
+		// Observe the immutable Journal rows flushed by the transaction
+		// owner. Two correctly ordered events alone could share a commit.
+		let task = |item| {
+			serde_json::from_value::<Uuid>(
+				item_record(&done_a, PAGES_QUEUE, item)["child_task_id"].clone(),
+			)
+			.unwrap()
+		};
+		let mut writers = Vec::new();
+		for key in [
+			format!("settled:{}", task("c1")),
+			format!("dispatch:pages:c2:{}:%", task("c2")),
+		] {
+			let sql = Query::select()
+				.expr(Expr::col("xmin").cast_as(Alias::new("text")))
+				.from("subnode_journal_events")
+				.and_where(Expr::col("card").eq(Expr::value(scenario_a.thread)))
+				.and_where(Expr::col("dedup_key").like(key))
+				.to_string(PostgresQueryBuilder);
+			let ids: Vec<String> = query_scalar(&sql)
+				.scalar_all(scenario_a.runtime.store.pool.in_scope(&TEST_FIXTURE))
+				.await
+				.unwrap();
+			assert_eq!(ids.len(), 1, "each transition must commit exactly once");
+			writers.push(ids);
+		}
+		assert_ne!(
+			writers[0], writers[1],
+			"the next dispatch shared the settlement transaction"
+		);
+	}
+
 	if revoke {
 		let guard = shared_a.lock().unwrap();
 		assert_eq!(guard.item_judge_calls["c1"], 2);
