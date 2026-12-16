@@ -1189,6 +1189,22 @@ class NativeCacheFixtureTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             cli.fixture_cache_routes(True, "trial", [{"agent_fields": {}, "model": "standard"}])
 
+    def test_only_proven_local_waits_can_skip_the_candidate_check(self):
+        profile = evaluation.CACHE_CANDIDATE
+        proof = {"cause": "initial", "features": evaluation.cache_features(profile)}
+        sent = dict(purpose="main", projection_version=5, outcome="completed", cache_diagnostic=proof)
+        held = dict(purpose="main", projection_version=4, outcome="rejected", rejection_class="not_dispatched")
+        witness = dict(held, rejection_class=None, cache_diagnostic={"pre_dispatch_rejection": True})
+        for local in (held, witness):
+            with self.subTest(local=local):
+                self.assertTrue(evaluation.candidate_observed([sent, local], profile))
+        self.assertFalse(evaluation.candidate_observed([held, witness], profile))
+        for other in (dict(held, outcome="unknown"), dict(held, input_tokens=1),
+                      dict(held, cache_read_tokens=0),
+                      dict(sent, cache_diagnostic=dict(proof, pre_dispatch_rejection=True))):
+            with self.subTest(other=other):
+                self.assertFalse(evaluation.candidate_observed([sent, other], profile))
+
     def test_missing_witness_or_wrong_revision_cannot_verify_the_candidate(self):
         attempt = {"projection_version": 5, "purpose": "main", "cache_diagnostic": {"cause": "initial"}}
         self.assertTrue(evaluation.candidate_observed([attempt]))

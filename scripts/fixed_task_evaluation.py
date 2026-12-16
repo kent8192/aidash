@@ -1491,9 +1491,9 @@ def cache_features(profile):
 
 def candidate_observed(records, profile=CACHE_ORIGINAL):
     """A local rollout is demonstrated by the final Main attempts on the executing Node."""
-    main = [r for r in records if r.get("purpose") == "main" and r.get("rejection_class") != "not_dispatched"]
+    main = [r for r in records if r.get("purpose") == "main" and not pre_dispatch(r)]
     expected = cache_features(profile)
-    if not main or any(r.get("projection_version") != 5 or not r.get("cache_diagnostic") for r in main):
+    if not main or any(r.get("projection_version") != 5 or not settled_cache_evidence(r) for r in main):
         return False
     # Historical pilot/1 exports predate the admission evidence.
     if profile == CACHE_ORIGINAL and all("features" not in r["cache_diagnostic"] for r in main):
