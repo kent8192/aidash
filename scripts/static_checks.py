@@ -471,7 +471,7 @@ STATE_ASSIGNMENT = re.compile(
     r"\b(?:layer|pod|row|checkpoint|old|current|found|rows\.layer|current\.layer|found\.layer)"
     rf"\.({'|'.join(STATE_COLUMNS)})\s*=(?![=>])"
 )
-STATE_UPDATE_VALUE = re.compile(rf'\.value\(\s*"({"|".join(STATE_COLUMNS)})"')
+STATE_UPDATE_VALUE = re.compile(rf'\.value\(\s*(?:Alias::new\(\s*)?"({"|".join(STATE_COLUMNS)})"')
 STATE_SQL = re.compile(
     rf"\bUPDATE\s+(?:public\.)?({'|'.join(STATE_TABLES)})\b[^;]*?\bSET\b[^;]*?\b({'|'.join(STATE_COLUMNS)})\s*=",
     re.I | re.S,
@@ -479,9 +479,10 @@ STATE_SQL = re.compile(
 
 
 def _without_test_module(text):
-    """Drop a trailing `#[cfg(test)] mod ...` block: tests may set up rows by hand."""
-    match = re.search(r"(?m)^\s*#\[cfg\(test\)\]\s*\n\s*(?:pub(?:\([^)]*\))?\s+)?mod\s", text)
-    return text[: match.start()] if match else text
+    """Keep production items following inline or external test modules."""
+    if "#[" not in text or "test" not in text:
+        return text
+    return _strip_test_items(*_scan_rust_lex(text))[0]
 
 
 def _is_test_path(name):

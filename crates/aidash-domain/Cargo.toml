@@ -51,5 +51,4 @@ token-encodings = ["dep:tokenizers", "dep:ruzstd"]
 proptest = { version = "1", default-features = false, features = ["std"] }
 proptest-state-machine = "0.9"
 rstest.workspace = true
-proptest-state-machine = "0.9"
 stateright = "0.31"

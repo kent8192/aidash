@@ -1,6 +1,6 @@
 //! A live policy/credential lease used by typed execution boundaries.
 use super::{
-	Authorization, Snapshot,
+	Authorization, Snapshot as PolicySnapshot,
 	identity::SubjectIdentity,
 	policy::{Decision, Effect, Evaluation, PolicyBundle, Resource},
 };
@@ -530,7 +530,7 @@ pub(crate) struct Access {
 	pub(crate) recheck_threads: Vec<Arc<BTreeSet<Uuid>>>,
 	pub tx: AccessTransaction,
 	pub identity: SubjectIdentity,
-	pub snapshot: Snapshot,
+	pub snapshot: PolicySnapshot,
 	pub subjects: Vec<String>,
 	/// The subject an execution admission appended to the chain, which is the Agent a task is
 	/// delegated to. Its refusals are named in the refusal note; the Run's own chain never is.
@@ -883,7 +883,7 @@ impl Access {
 		node: &str,
 		wire: Option<crate::apps::federation::remote::services::wire::Wire>,
 		identity: &SubjectIdentity,
-		snapshot: Snapshot,
+		snapshot: PolicySnapshot,
 	) -> Self {
 		debug_assert!(
 			tx.scope()
@@ -965,7 +965,7 @@ impl Access {
 		node: &str,
 		wire: Option<crate::apps::federation::remote::services::wire::Wire>,
 		identity: &SubjectIdentity,
-		snapshot: Snapshot,
+		snapshot: PolicySnapshot,
 	) -> BorrowedAccess<'a> {
 		let access =
 			Self::from_transaction(owner.lend(), owner.pool(), node, wire, identity, snapshot);
@@ -982,7 +982,7 @@ impl Access {
 	pub(super) fn borrow_recipient(
 		&mut self,
 		identity: &SubjectIdentity,
-		snapshot: Snapshot,
+		snapshot: PolicySnapshot,
 	) -> Result<BorrowedAccess<'_>> {
 		if identity.tenant != self.identity.tenant {
 			return Err(Error::Forbidden);
