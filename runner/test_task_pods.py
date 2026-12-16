@@ -624,6 +624,81 @@ class TaskPodTests(TestCase):
         self.assertEqual(send('clear-status', None), {'wiped': False, 'volume': 'present'})
         self.assertEqual(cluster.files(), [])
 
+    def test_delayed_wipe_cannot_clear_again_or_overwrite_a_later_receipt(self):
+        from execution_pod import ExecutionPodError
+        from task_pods import THREAD_WIPE
+
+        cluster = FakeKube(self.root)
+        row = binding()
+        claim = cluster.claim(row)
+        thread = str(uuid4())
+        manager = TaskPods(cluster)
+        request = dict(placement=row, thread_id=thread, wipe_ticket='4294967290',
+                       settings={'scratch_space_id': row['scratch_space_id']})
+        calls = []
+
+        def dispatch(_, path, body):
+            self.assertEqual(path, '/v2/files/clear-thread')
+            self.assertNotIn('precondition', body)
+            calls.append(body['wipe_ticket'])
+            return {'cleared': True}
+
+        def status():
+            return manager.request(row['task_id'], '/v2/files/clear-status',
+                                   dict(request, include_precondition=True), None)
+
+        def clear(body):
+            with patch.object(manager, 'controller', return_value=object()):
+                return manager.request(row['task_id'], '/v2/files/clear-thread', body, dispatch)
+
+        before = status()
+        self.assertEqual(before['precondition'], {'claim_uid': claim['metadata']['uid'], 'receipt': None})
+        first = dict(request, precondition=before['precondition'])
+        self.assertEqual(clear(first), {'cleared': True})
+        # Lose the response, restart the Runner, then deliver a duplicate.
+        manager = TaskPods(cluster)
+        self.assertEqual(clear(first), {'cleared': True})
+        self.assertEqual(calls, ['4294967290'])
+
+        # Ticket equality is meaningful even across transaction ID wrap.
+        request['wipe_ticket'] = '7'
+        second = dict(request, precondition=status()['precondition'])
+        self.assertEqual(second['precondition']['receipt'], '4294967290')
+        self.assertEqual(clear(second), {'cleared': True})
+        with self.assertRaisesRegex(ExecutionPodError, 'Thread wipe'):
+            clear(first)
+        self.assertTrue(status()['wiped'])
+        self.assertEqual(claim['metadata']['annotations'][THREAD_WIPE + thread], '7')
+        # Even the expected previous receipt (absent) cannot identify a volume.
+        replacement = cluster.claim(row)
+        with self.assertRaisesRegex(ExecutionPodError, 'Thread wipe'):
+            clear(first)
+        self.assertNotIn(THREAD_WIPE + thread, replacement['metadata'].get('annotations', {}))
+        self.assertEqual(calls, ['4294967290', '7'])
+
+    def test_wipe_receipt_is_conditional_on_the_claim_that_was_cleared(self):
+        from execution_pod import ExecutionPodError
+        from task_pods import THREAD_WIPE
+
+        cluster = FakeKube(self.root)
+        manager = TaskPods(cluster)
+        row = binding()
+        claim = cluster.claim(row)
+        thread = str(uuid4())
+        request = dict(placement=row, thread_id=thread, wipe_ticket='17',
+                       settings={'scratch_space_id': row['scratch_space_id']},
+                       precondition={'claim_uid': claim['metadata']['uid'], 'receipt': None})
+
+        def competing_write(*_):
+            claim['metadata']['annotations'] = {THREAD_WIPE + thread: '21'}
+            cluster.put('claims', claim)
+            return {'cleared': True}
+
+        with patch.object(manager, 'controller', return_value=object()):
+            with self.assertRaisesRegex(ExecutionPodError, 'Thread wipe'):
+                manager.request(row['task_id'], '/v2/files/clear-thread', request, competing_write)
+        self.assertEqual(claim['metadata']['annotations'][THREAD_WIPE + thread], '21')
+
     def wipe_status(self, cluster, row, ticket='123', thread=None):
         request = dict(placement=row, thread_id=thread or str(uuid4()), wipe_ticket=ticket,
                        lease_expires_at=int(time.time()) + 25)
