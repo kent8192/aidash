@@ -105,6 +105,21 @@ pub(super) struct LivePodManifests {
 	entries: BTreeMap<ManifestKey, StorageProbe>,
 }
 
+impl LivePodManifests {
+	/// A missing answer for the current placement invalidates this judgment.
+	/// It says nothing about whether the file exists on the new Pod.
+	fn probe(
+		&self,
+		binding: &aidash_application::scratch::space_base::TaskPlacement,
+		path: &str,
+	) -> StorageProbe {
+		self.entries
+			.get(&ManifestKey::new(binding, path))
+			.cloned()
+			.unwrap_or(StorageProbe::Stale)
+	}
+}
+
 #[derive(Debug, Clone)]
 struct JournalRecord {
 	seq: u64,
@@ -381,11 +396,7 @@ async fn inspect_work_file(
 			) => return Ok(StorageProbe::Unavailable),
 			Err(error) => return Err(error),
 		};
-		return Ok(manifests
-			.entries
-			.get(&ManifestKey::new(&binding, rel))
-			.cloned()
-			.unwrap_or(StorageProbe::Stale));
+		return Ok(manifests.probe(&binding, rel));
 	}
 	let Some(layer) = layer.as_ref() else {
 		return Ok(StorageProbe::Unavailable);
@@ -901,6 +912,52 @@ mod tests {
 			),
 			size,
 			source: "task_pod",
+		}
+	}
+
+	#[test]
+	fn judgment_rechecks_the_placement_before_using_prefetched_file_evidence() {
+		use aidash_application::scratch::space_base::TaskPlacement;
+		use aidash_domain::scratch::execution_pod::ExecutionFence;
+		use std::num::NonZeroU64;
+		let original = TaskPlacement {
+			fence: ExecutionFence {
+				pod_id: Uuid::new_v4(),
+				task_id: Uuid::new_v4(),
+				pod_generation: NonZeroU64::MIN,
+				task_generation: NonZeroU64::MIN,
+			},
+			scratch_space_id: Uuid::new_v4(),
+			layer_id: Uuid::new_v4(),
+			capacity: Default::default(),
+			reservation: None,
+			base_manifest: "a".repeat(64),
+			patch: None,
+			inherited: None,
+			manifest_bytes: 0,
+		};
+		let mut manifests = LivePodManifests::default();
+		let path = "shared/answer.txt";
+		let file = StorageProbe::Found(sample_file(5));
+		manifests
+			.entries
+			.insert(ManifestKey::new(&original, path), file.clone());
+		assert_eq!(manifests.probe(&original, path), file);
+		assert_eq!(
+			manifests.probe(&original, "shared/other.txt"),
+			StorageProbe::Stale
+		);
+		for change in [
+			(|p: &mut TaskPlacement| p.scratch_space_id = Uuid::new_v4()) as fn(&mut TaskPlacement),
+			|p| p.layer_id = Uuid::new_v4(),
+			|p| p.fence.pod_id = Uuid::new_v4(),
+			|p| p.fence.task_id = Uuid::new_v4(),
+			|p| p.fence.pod_generation = NonZeroU64::new(2).unwrap(),
+			|p| p.fence.task_generation = NonZeroU64::new(2).unwrap(),
+		] {
+			let mut current = original.clone();
+			change(&mut current);
+			assert_eq!(manifests.probe(&current, path), StorageProbe::Stale);
 		}
 	}
 

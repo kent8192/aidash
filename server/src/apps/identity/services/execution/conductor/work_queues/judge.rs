@@ -128,24 +128,28 @@ pub(crate) async fn settle_ready_items(
 			return Ok(());
 		};
 
-		let item_outcome: Result<(Decision, Option<evidence::Snapshot>)> =
-			match evidence::collect(f, scope, &candidate, nonblocking_lock).await {
-				Err(err) => unavailable(err).map(|d| (d, None)),
-				Ok(snapshot) => {
-					let decision = if let Some(judgment) = snapshot.refusal() {
-						Ok(Decision::Verdict(judgment))
-					} else if let Some(goal) = &candidate.goal {
-						run_item_goal_judge(f, scope, &candidate, goal, &snapshot, nonblocking_lock)
-							.await
-					} else {
-						Ok(Decision::Verdict(Judgment {
-							verdict: Verdict::Met,
-							reason: "No written criteria. All declared checks passed.".into(),
-						}))
-					};
-					decision.map(|d| (d, Some(snapshot)))
-				}
-			};
+		let item_outcome: Result<(Decision, Option<evidence::Snapshot>)> = match super::during_pass(
+			nonblocking_lock,
+			evidence::collect(f, scope, &candidate, nonblocking_lock),
+		)
+		.await
+		{
+			Err(err) => unavailable(err).map(|d| (d, None)),
+			Ok(snapshot) => {
+				let decision = if let Some(judgment) = snapshot.refusal() {
+					Ok(Decision::Verdict(judgment))
+				} else if let Some(goal) = &candidate.goal {
+					run_item_goal_judge(f, scope, &candidate, goal, &snapshot, nonblocking_lock)
+						.await
+				} else {
+					Ok(Decision::Verdict(Judgment {
+						verdict: Verdict::Met,
+						reason: "No written criteria. All declared checks passed.".into(),
+					}))
+				};
+				decision.map(|d| (d, Some(snapshot)))
+			}
+		};
 		// A held item gets one recheck per settlement, leaving the pass available to siblings.
 		held.insert(candidate.item_task_id);
 		match item_outcome {
@@ -857,14 +861,16 @@ async fn run_item_goal_judge(
 	nonblocking_lock: bool,
 ) -> Result<Decision> {
 	run_judge_attempts(|index| async move {
-		let prepared =
-			match prepare_judge_call(f, scope, candidate, goal, index, snapshot, nonblocking_lock)
-				.await
-			{
-				Ok(Some(prepared)) => prepared,
-				Ok(None) => return Ok(Some(Decision::Changed)),
-				Err(err) => return unavailable(err).map(Some),
-			};
+		let prepared = match super::during_pass(
+			nonblocking_lock,
+			prepare_judge_call(f, scope, candidate, goal, index, snapshot, nonblocking_lock),
+		)
+		.await
+		{
+			Ok(Some(prepared)) => prepared,
+			Ok(None) => return Ok(Some(Decision::Changed)),
+			Err(err) => return unavailable(err).map(Some),
+		};
 		let provider = crate::bootstrap::admitted_model_provider(
 			&f.store,
 			prepared.config.clone(),
@@ -1204,11 +1210,6 @@ async fn record_judge_failure(
 	let root_thread_id = candidate.root;
 	let creator_run_id = candidate.creator_run_id;
 	batch::retry!(async {
-		let manifests = if matches!(decision, Decision::Verdict(_)) && snapshot.is_some() {
-			Some(evidence::prefetch(f, scope, candidate).await)
-		} else {
-			None
-		};
 		let creator_run = match f.store.run(scope, creator_run_id).await {
 			Ok(run) => run,
 			Err(Error::NotFound(_)) => return Ok(()),
@@ -1319,6 +1320,14 @@ async fn apply_judgment_and_dispatch(
 	let root_thread_id = candidate.root;
 	let creator_run_id = candidate.creator_run_id;
 	batch::retry!(async {
+		// The Journal owner may roll back and retry. Fetch a fresh manifest
+		// before opening Access on every attempt, then recheck its authority
+		// and generation under the Card lock below.
+		let manifests = if matches!(decision, Decision::Verdict(_)) && snapshot.is_some() {
+			Some(evidence::prefetch(f, scope, candidate).await)
+		} else {
+			None
+		};
 		let creator_run = match f.store.run(scope, creator_run_id).await {
 			Ok(run) => run,
 			Err(Error::NotFound(_)) => return Ok(()),
@@ -1824,6 +1833,21 @@ mod tests {
 	use crate::domain::TaskStatus;
 	use aidash_domain::topology::{self, work_queue::QueueItemStatus};
 	use std::collections::BTreeMap;
+
+	#[test]
+	fn manifest_changes_invalidate_the_verdict_and_lock_refusals_reach_the_owner() {
+		assert!(matches!(
+			unavailable(Error::Conflict(evidence::STALE_MANIFEST.into())),
+			Ok(Decision::Changed)
+		));
+		assert!(matches!(
+			unavailable(Error::Forbidden),
+			Ok(Decision::Hold(READ_HOLD))
+		));
+		let busy = Error::SweepBusy("Space capacity ledger");
+		assert!(needs_owner(&busy));
+		assert!(matches!(unavailable(busy), Err(Error::SweepBusy(_))));
+	}
 
 	fn queue_doc() -> Topology {
 		let raw = json!({
