@@ -94,11 +94,17 @@ pub(super) fn migration() -> Migration {
 			mysql_options: None,
 			operator_class: None,
 		})
-		// Reinhardt cannot force PostgreSQL RLS or guard a reverse operation.
+		// Reinhardt cannot force PostgreSQL RLS.
 		.add_operation(Operation::RunSQL {
 			sql: include_str!("sql/forward/0075_embedding_attempts.sql").into(),
 			reverse_sql: Some(
 				include_str!("sql/backward/0075_embedding_attempts.sql").into(),
 			),
 		})
+        // Reinhardt has no rollback precondition. Check the latest physical
+        // attempts before removing the policy and table in the same transaction.
+        .add_operation(Operation::RunSQL {
+            sql: include_str!("sql/forward/0075_embedding_downgrade.sql").into(),
+            reverse_sql: Some(include_str!("sql/backward/0075_embedding_downgrade.sql").into()),
+        })
 }
