@@ -167,6 +167,7 @@ async fn advance_step(
 	}
 	if let Some(busy) = placement {
 		scope.defer_placement(token, busy.space).await?;
+		timings::outcome("placement_wait");
 		metrics::counter!("aidash_worker_steps_total", "outcome" => "placement_wait").increment(1);
 		return Ok(());
 	}
