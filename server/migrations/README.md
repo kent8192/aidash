@@ -1,5 +1,13 @@
 # Aidash native migration history
 
+For #1673, `execution/0303_event_publication` prepares the optional event
+buffer on the writing PostgreSQL connection. Reinhardt has no DDL for a
+session-local table with `ON COMMIT DELETE ROWS` or its trigger functions.
+The server role needs temporary table privileges. The shared event table,
+identity and foreign keys stay intact. Drain staged writers and close their
+pooled sessions before reversal so no temporary trigger depends on the
+function being removed. Legacy writers use the existing placement rule.
+
 For #1606, `registry/0126_queue_wave_read` extends the PostgreSQL descriptor
 validator after `registry/0125_playbook_definition_lock`. The registered
 `queue_wave_read` operation uses the Conductor provider and the existing
