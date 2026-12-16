@@ -511,6 +511,13 @@ impl RuntimeTasks {
 				);
 			}
 			tasks.spawn_service("event bus", runtime_task(EventBus::run(federation.clone())));
+			tasks.spawn_service(
+				"marketplace audience delivery",
+				runtime_task(crate::marketplace::resume_deliveries(
+					federation.store.clone(),
+					receiver.clone(),
+				)),
+			);
 		}
 		if let Some(provider_credentials) = federation.store.provider_credentials.clone() {
 			let mut stopping = receiver.clone();
