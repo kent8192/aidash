@@ -170,7 +170,9 @@ async fn reclaim_does_not_quiesce_while_a_task_transition_is_pending(
 	rig.insert_run(task.id, "reader", "WAITING", None).await;
 	rig.place_task(task.id).await.unwrap();
 	let waiter = Uuid::new_v4();
-	let release = || wait_release::reclaim_storage(&rig.store, "acme", rig.space, waiter);
+	let release = || {
+		super::super::super::wait_release::reclaim_storage(&rig.store, "acme", rig.space, waiter)
+	};
 	let other = hold(&rig, "tasks", task.id, LockType::Update).await;
 	assert!(!timeout(LIMIT, release()).await.unwrap().unwrap());
 	assert!(
