@@ -136,6 +136,21 @@ impl BlockingBlobStore {
 		(entered, release)
 	}
 
+	async fn wait_if_armed(&self, digest: Digest) {
+		let gate = {
+			let mut guard = self.gate.lock().unwrap();
+			if guard.as_ref().is_some_and(|g| g.digest == digest) {
+				guard.take()
+			} else {
+				None
+			}
+		};
+		if let Some(gate) = gate {
+			gate.entered.notify_one();
+			gate.release.notified().await;
+		}
+	}
+
 	fn corrupt(&self, digest: Digest, bytes: Vec<u8>) {
 		*self.corrupted.lock().unwrap() = Some((digest, bytes));
 	}
@@ -150,6 +165,7 @@ impl BlobStore for BlockingBlobStore {
 		size: u64,
 		input: BlobReader,
 	) -> aidash_application::Result<PutResult> {
+		self.wait_if_armed(digest).await;
 		self.inner.put_if_absent(tenant, digest, size, input).await
 	}
 
@@ -159,18 +175,7 @@ impl BlobStore for BlockingBlobStore {
 		digest: Digest,
 		range: Option<Range<u64>>,
 	) -> aidash_application::Result<Option<BlobReader>> {
-		let gate = {
-			let mut guard = self.gate.lock().unwrap();
-			if guard.as_ref().is_some_and(|g| g.digest == digest) {
-				guard.take()
-			} else {
-				None
-			}
-		};
-		if let Some(gate) = gate {
-			gate.entered.notify_one();
-			gate.release.notified().await;
-		}
+		self.wait_if_armed(digest).await;
 		let corrupted = self.corrupted.lock().unwrap().clone();
 		if let Some((target, bytes)) = corrupted
 			&& target == digest
@@ -877,11 +882,52 @@ async fn thread_wipe_cannot_publish_across_a_new_scratch_generation(
 		(version.digest, pending)
 	};
 	assert_eq!(current().await, (before.to_string(), true));
+	// Retry against the new Scratch generation. This time supersede only
+	// the Thread ticket while the replacement manifest is being uploaded.
 	wipe.generation = 1;
+	let retained = SpaceBaseManifest::new([(kept, digest)].into()).unwrap();
+	let expected = Digest::from_bytes(Sha256::digest(retained.canonical_bytes()).into());
+	let (uploading, resume) = rig.blobs.arm(expected);
+	let reissue = async {
+		uploading.notified().await;
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		assert!(try_lock_space(&mut *tx, "acme", rig.space).await.unwrap());
+		crate::database::native::query(
+			&Query::update()
+				.table("threads")
+				.value("scratch_wipe_requested", true)
+				.and_where(Expr::col("id").eq(Expr::value(rig.thread_id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		let ticket = crate::database::native::query_scalar::<String>(
+			&Query::select()
+				.expr(Expr::col("xmin").cast_as("text"))
+				.from("threads")
+				.and_where(Expr::col("id").eq(Expr::value(rig.thread_id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(&mut *tx)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+		resume.notify_one();
+		ticket
+	};
+	let (result, next) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+		tokio::join!(wipe_thread(&rig.store, &wipe, Some(&rig.settings)), reissue)
+	})
+	.await
+	.unwrap();
+	assert_ne!(ticket, next);
+	assert!(matches!(result, Err(Error::TransactionPending)));
+	assert_eq!(current().await, (before.to_string(), true));
+
+	wipe.ticket = &next;
 	wipe_thread(&rig.store, &wipe, Some(&rig.settings))
 		.await
 		.unwrap();
-	let retained = SpaceBaseManifest::new([(kept, digest)].into()).unwrap();
-	let expected = Digest::from_bytes(Sha256::digest(retained.canonical_bytes()).into());
 	assert_eq!(current().await, (expected.to_string(), false));
 }
