@@ -5,7 +5,7 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|runner-codes|flattened-errors|migrations|model-fields|boundaries|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|transaction-ownership|runner-codes|flattened-errors|migrations|model-fields|boundaries|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
 """
 
 import argparse
@@ -411,7 +411,118 @@ def check_provenance_projection(root):
     return errors
 
 
+# A lexical guard for application code. Indirect calls (including trait
+# implementations) are checked by Bounded::admit during borrowed callbacks.
+CHECKOUT = re.compile(
+    r"\.\s*(?:begin(?:_serializable)?|in_scope|connection(?=\s*\(\s*\))|driver|"
+    r"scoped(?!\s*\(\s*\))|atomic(?:_write)?(?!\s*\(\s*async\b))\s*\("
+    r"|\b(?:NativeAccess|Access|Pool|Lease)\s*::\s*begin\w*\s*\("
+)
+CALLBACK = re.compile(
+    r"(?:\.\s*(?:scoped|atomic(?:_write|_in_cell)?)\s*\(|\btransaction!\s*\()"
+    r"[^;{}]*?\basync\s*(?:move\s*)?\|[^|]*\|\s*\{"
+    r"|\bborrowed\s*\(\s*async\s*(?:move\s*)?\{"
+)
+FUNCTION = re.compile(r"\bfn\s+(\w+)\b[^;{}]*?\([^;{}]*?\)[^;{}]*?\{")
+BORROW = re.compile(
+    r":\s*&\s*(?:'\w+\s+)?(?:mut\s+)?(?:dyn\s+)?(?:\w+::)*"
+    r"(?:TransactionExecutor|Transaction|AccessTransaction|AtomicTransaction|NativeAccess|Access|Lease)\b"
+)
+INDEPENDENT = re.compile(
+    r"\b(begin_under_lease|begin_audit|begin_in_cell|atomic_in_cell|serializable_in_cell|in_other_cell|commit_read_membership)\s*\("
+)
+# One protocol per owner. Keep independently committed audit and lease
+# checkouts out of arbitrary application repositories.
+PROTOCOLS = {
+    "identity/services/access.rs": {
+        "under_lease_on": {"begin_under_lease"},
+        "commit_durable": {"begin_audit"},
+        "commit_read_membership": {"begin_audit"},
+        "complete": {"begin_audit"},
+    },
+    "identity/repositories/visibility/journals.rs": {
+        "record_sources": {"commit_read_membership"},
+        "record_registry_reads": {"commit_read_membership"},
+    },
+    "execution/repositories/context_journal.rs": {"export": {"commit_read_membership"}},
+    "identity/services/identity.rs": {"lock_on_copy": {"begin_in_cell", "in_other_cell"}},
+    "identity/services/credential_cells.rs": {
+        "on_owner": {"atomic_in_cell"},
+        "lock_maximum_placement": {"begin_in_cell"},
+        "prepare_maximum": {"begin_in_cell"},
+        "issuer": {"begin_in_cell"},
+        "remote_credential": {"atomic_in_cell"},
+        "page": {"atomic_in_cell"},
+    },
+    "identity/models/tenant_administration/credentials.rs": {"revoke_credential": {"atomic_in_cell"}},
+    "identity/services/node_purge/copy.rs": {"check": {"serializable_in_cell", "begin_in_cell"}},
+    "identity/services/node_purge/copy/shared.rs": {"refresh": {"serializable_in_cell"}},
+    "execution/repositories/egress/attachment.rs": {"authorize": {"begin_in_cell"}},
+}
+NON_CODE = re.compile(r'//[^\n]*|/\*[\s\S]*?\*/|r(#+)"[\s\S]*?"\1|"(?:[^"\\]|\\.)*"|\'[{}]\'')
+TEST_ITEM = re.compile(r"#\[\s*(?:cfg\(test\)|(?:tokio::)?test|(?:rstest::)?rstest)\s*\][^;{}]*\{")
+OWNER = re.compile(
+    r"\blet\s+(?:mut\s+)?(\w+)\s*=\s*(?:(?:\w+\s*\.\s*)+begin(?:_serializable)?"
+    r"|(?:NativeAccess|Access|Lease)\s*::\s*begin\w*)\s*\([^;{}]*?;"
+)
+
+
+def check_transaction_ownership(root):
+    """Catch pool acquisition under a loan and unreviewed independent owners (#1746)."""
+    errors = []
+    apps = "server/src/apps/"
+    for name in tracked(root, apps + "*.rs"):
+        relative = name.removeprefix(apps)
+        if "tests" in pathlib.Path(relative).parts or relative.endswith(("tests.rs", "_test.rs")):
+            continue
+        source = (root / name).read_text()
+        if not CHECKOUT.search(source) and not INDEPENDENT.search(source):
+            continue
+        code = NON_CODE.sub(lambda m: " " * len(m[0]), source)
+        ends, stack = {}, []
+        for brace in re.finditer(r"[{}]", code):
+            if brace[0] == "{":
+                stack.append(brace.start())
+            elif stack:
+                ends[stack.pop()] = brace.start()
+        for test in TEST_ITEM.finditer(code):
+            end = ends.get(test.end() - 1, test.end()) + 1
+            code = code[:test.start()] + " " * (end - test.start()) + code[end:]
+
+        def report(offset, message, *, source=source, name=name):
+            line = source.count("\n", 0, offset) + 1
+            errors.append(f"{name}:{line}: {message}")
+
+        for match in [*FUNCTION.finditer(code), *CALLBACK.finditer(code)]:
+            start = match.end()
+            end = ends.get(start - 1, start)
+            if match.re is CALLBACK or BORROW.search(match[0]):
+                for call in CHECKOUT.finditer(code, start, end):
+                    report(call.start(), "borrow the active transaction instead of acquiring another connection")
+            if match.re is CALLBACK:
+                continue
+            permitted = PROTOCOLS.get(relative, {}).get(match[1], set())
+            for call in INDEPENDENT.finditer(code, start, end):
+                if call[1] not in permitted:
+                    report(call.start(), f"{call[1]} requires an explicit ownership protocol")
+            for owner in OWNER.finditer(code, start, end):
+                # The restoration claim is a dedicated lease held through retirement (ADR 0061).
+                if (relative == "identity/services/tenant_deletions.rs" and match[1] == "restore"
+                        and ".restoration_pool." in owner[0]):
+                    continue
+                tail = code[owner.end():end]
+                call = CHECKOUT.search(tail)
+                if not call:
+                    continue
+                var = re.escape(owner[1])
+                close = rf"\b{var}\s*\.\s*(?:commit|rollback|finish|suspend)\s*\(|\bdrop\(\s*{var}\s*\)"
+                if not re.search(close, tail[:call.start()]) and re.search(close, tail[call.end():]):
+                    report(owner.end() + call.start(), f"finish {owner[1]} before another checkout")
+    return errors
+
+
 CHECKS = {
+    "transaction-ownership": check_transaction_ownership,
     "provenance-projection": check_provenance_projection,
     "runner-codes": check_runner_codes,
     "flattened-errors": check_flattened_errors,
