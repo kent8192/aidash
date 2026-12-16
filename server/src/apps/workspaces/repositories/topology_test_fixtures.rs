@@ -264,7 +264,7 @@ impl FixtureEnv {
 			.unwrap();
 		assert!(matches!(
 			res,
-			Append::Written(ref ev, _) if !matches!(ev.change, Change::Refused(_))
+			Append::Written(ref ev, _, _) if !matches!(ev.change, Change::Refused(_))
 		));
 		if let Some(text) = handoff_text {
 			let res = stream
@@ -285,7 +285,7 @@ impl FixtureEnv {
 				.unwrap();
 			assert!(matches!(
 				res,
-				Append::Written(ref ev, _) if !matches!(ev.change, Change::Refused(_))
+				Append::Written(ref ev, _, _) if !matches!(ev.change, Change::Refused(_))
 			));
 		}
 		"piece-2-0".into()
@@ -324,7 +324,7 @@ impl FixtureEnv {
 			.unwrap();
 		assert!(matches!(
 			res,
-			Append::Written(ref ev, _) if !matches!(ev.change, Change::Refused(_))
+			Append::Written(ref ev, _, _) if !matches!(ev.change, Change::Refused(_))
 		));
 	}
 

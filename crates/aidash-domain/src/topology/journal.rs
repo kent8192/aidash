@@ -340,7 +340,7 @@ pub enum Change {
 	NodeStopConfirmed {
 		task: Uuid,
 	},
-	/// A recorded terminal Run phase, keyed by both Run and Task.
+	/// Terminal `phase` recorded for a Run in `task_executions` (same tx + 30 s reconcile).
 	RunEnded {
 		run: Uuid,
 		task: Uuid,
@@ -353,7 +353,7 @@ pub enum Change {
 		attempt: u32,
 		task: Uuid,
 	},
-	/// Item Goal Judge error with retries at 1, 2 and 4 minutes before `JudgmentHold`.
+	/// Item Goal Judge error; retries at 1, 2, 4 min, then `JudgmentHold` (#1715).
 	JudgeFailed {
 		queue: String,
 		item: String,
@@ -433,7 +433,7 @@ pub enum EndKind {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct UnconfirmedEnd {
 	pub kind: EndKind,
-	/// Task ID for [`EndKind::Node`] or Run ID for [`EndKind::Run`].
+	/// Task ID for [`EndKind::Node`]; Run ID for [`EndKind::Run`].
 	pub id: Uuid,
 	/// Associated Task ID (`id` for Node stops, `task_id` for Run ends).
 	pub task: Uuid,
@@ -447,7 +447,7 @@ pub struct UnconfirmedEnd {
 pub struct RunRecord {
 	pub run: Uuid,
 	pub task: Uuid,
-	/// `RunEnded` supplies the terminal phase. Live Runs have no terminal phase.
+	/// `None` while live; `Some(phase)` once `RunEnded` records a terminal phase.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub ended_phase: Option<crate::RunPhase>,
 }
@@ -633,7 +633,41 @@ pub struct ItemExecutionProgress {
 }
 
 impl ItemExecutionProgress {
-	fn apply_to(&self, exec: &mut execution::ItemExecution) {
+	pub fn from_execution(exec: &execution::ItemExecution) -> Self {
+		Self {
+			deliveries: exec.deliveries.clone(),
+			submitter_task: exec.submitter_task,
+			item_id: exec.item_id.clone(),
+			revision: exec.revision,
+			document: exec.document.clone(),
+			playbook_instructions: exec.playbook_instructions.clone(),
+			entries: exec.entries.clone(),
+			links: exec.links.clone(),
+			files: exec.files.clone(),
+			delivered_files: exec.delivered_files.clone(),
+			work: exec.work.clone(),
+			held_outside: exec.held_outside.clone(),
+			initial_work: exec.initial_work.clone(),
+			participant_outputs: exec.participant_outputs.clone(),
+			evidence_requirements: exec.evidence_requirements.clone(),
+			output_sources: exec.output_sources.clone(),
+			routed_replies: exec.routed_replies.clone(),
+			participant_start: exec.participant_start.clone(),
+			correction_links: exec.correction_links.clone(),
+			readings: exec.readings.clone(),
+			evidence_history: exec.evidence_history.clone(),
+			deferred_notices: exec.deferred_notices.clone(),
+			open_requests: exec.open_requests.clone(),
+			pending_cross_queue: exec.pending_cross_queue.clone(),
+			last_exit_participant: exec.last_exit_participant.clone(),
+			source_link: exec.source_link.clone(),
+			history: exec.history.clone(),
+			next_seq: exec.next_seq,
+			pending_notices: exec.pending_notices.clone(),
+		}
+	}
+
+	pub fn apply_to(&self, exec: &mut execution::ItemExecution) {
 		exec.deliveries.clone_from(&self.deliveries);
 		exec.submitter_task = self.submitter_task;
 		exec.revision = self.revision;
@@ -714,6 +748,7 @@ pub struct State {
 	pub orphaned_by: Option<Uuid>,
 	pub inactive_participants: BTreeSet<String>,
 	/// Unconfirmed remote Node stops and Run cancellations awaiting confirmation.
+	/// Absorbs `pending_node_stops` and `task_plan_node_stops`.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub ends_unconfirmed: Vec<UnconfirmedEnd>,
 	/// Live and ended Runs for team members and draining members, keyed by Run ID.
@@ -747,10 +782,12 @@ pub struct CostAttribution {
 	pub model: crate::registry::EntityRef,
 }
 
+mod effects;
 mod lifecycle;
 mod queues;
 mod routing;
 mod send_hold;
+pub use effects::Effect;
 use send_hold::SendCount;
 pub use send_hold::{HoldReason, LiftBy, SendHold};
 
@@ -769,8 +806,16 @@ pub struct Command {
 }
 
 pub enum Decision {
-	Accepted { event: Event, notices: Vec<Notice> },
-	Refused { event: Event, reason: Refusal },
+	Accepted {
+		state: Box<State>,
+		event: Event,
+		notices: Vec<Notice>,
+		effects: Vec<Effect>,
+	},
+	Refused {
+		event: Event,
+		reason: Refusal,
+	},
 	Duplicate,
 }
 
@@ -799,16 +844,33 @@ pub fn decide(state: &State, command: Command) -> Result<Decision, Refusal> {
 		Err(Refusal::StaleHolder)
 	} else {
 		let mut next = state.clone();
-		next.apply_transition(&event).map(|(mut notices, holds)| {
-			notices.extend(holds.iter().map(SendHold::notice));
-			let mut holds = holds.into_iter();
-			event.send_hold = holds.next();
-			event.additional_send_holds = holds.collect();
-			notices
-		})
+		next.apply_transition(&event)
+			.map(|(mut notices, holds, effects)| {
+				notices.extend(holds.iter().map(SendHold::notice));
+				let mut holds = holds.into_iter();
+				event.send_hold = holds.next();
+				event.additional_send_holds = holds.collect();
+				(next, notices, effects)
+			})
 	};
 	Ok(match result {
-		Ok(notices) => Decision::Accepted { event, notices },
+		Ok((mut next, notices, effects)) => {
+			for hold in event.send_hold.iter().chain(&event.additional_send_holds) {
+				next.last_hold = hold.id;
+				next.send_holds
+					.insert(hold.participant.clone(), hold.clone());
+			}
+			next.work.identify(event.sequence);
+			next.trace_id = Some(event.trace_id);
+			next.sequence = event.sequence;
+			next.seen.insert(event.dedup_key.clone(), event.sequence);
+			Decision::Accepted {
+				state: Box::new(next),
+				event,
+				notices,
+				effects,
+			}
+		}
 		Err(reason) => {
 			event.change = Change::Refused(reason.clone());
 			Decision::Refused { event, reason }
@@ -868,7 +930,7 @@ impl State {
 				"Non-contiguous or conflicting Journal event".into(),
 			));
 		}
-		let (_, calculated) = self.apply_transition(event)?;
+		let (_, calculated, _) = self.apply_transition(event)?;
 		// A historical cost event can lack holds for earlier spenders.
 		for hold in event.send_hold.iter().chain(&event.additional_send_holds) {
 			if hold.id <= self.last_hold
@@ -999,13 +1061,17 @@ impl State {
 			.ok_or(Refusal::DuplicateTask)
 	}
 
-	fn transition(&mut self, change: &Change, now: DateTime<Utc>) -> Result<Vec<Notice>, Refusal> {
+	fn transition(
+		&mut self,
+		change: &Change,
+		now: DateTime<Utc>,
+	) -> Result<(Vec<Notice>, Vec<Effect>), Refusal> {
 		use Change::*;
-		if !self.lifecycle_records && change.requires_lifecycle_writer() {
-			self.begin_lifecycle_replay();
-		}
+		self.lifecycle_records |= change.requires_lifecycle_writer();
 		match change {
-			Refused(_) | CostRecorded { .. } | NodeQuestionAnswered { .. } => return Ok(vec![]),
+			Refused(_) | CostRecorded { .. } | NodeQuestionAnswered { .. } => {
+				return Ok((vec![], vec![]));
+			}
 			SendHoldLifted { hold, by } => {
 				let LiftBy::Person { subject } = by else {
 					return Err(Refusal::PersonRequired);
@@ -1066,28 +1132,39 @@ impl State {
 				m.stopped = true;
 				m.waiting_for_reply = false;
 				m.pending.clear();
-				let live_run = m.run;
+				let live_run = m
+					.run
+					.filter(|run| self.member_runs.get(run).is_some_and(RunRecord::is_live));
 				self.inactive_participants.insert(participant.clone());
 				self.work.withdraw(participant);
-				if self.lifecycle_records
-					&& let Some(run) = live_run
-				{
-					self.request_run_end(run, *task, now);
+				if let Some(run) = live_run {
+					self.track_partial_stop(run, *task, now);
+					return Ok((vec![], vec![Effect::CancelRun { run }]));
 				}
 			}
 			QueuesClosed { reason } => {
 				self.pending_nodes.clear();
-				for q in self.queues.values_mut() {
-					q.state.close(reason);
+				let mut effects = Vec::new();
+				let queue_names: Vec<String> = self.queues.keys().cloned().collect();
+				for name in queue_names {
+					self.close_queue_with_effects(&name, reason, now, &mut effects);
 				}
-				self.cancel_closed_attempts(now);
+				dedup_effects(&mut effects);
+				return Ok((vec![], effects));
 			}
 			NodeStopRequested { task } | NodeStopConfirmed { task } => {
 				if !self.node_tasks.contains_key(task) {
 					return Err(Refusal::UnknownItem);
 				}
 				if matches!(change, NodeStopRequested { .. }) {
-					self.request_node_end(*task, now);
+					self.record_unconfirmed_end(UnconfirmedEnd {
+						kind: EndKind::Node,
+						id: *task,
+						task: *task,
+						requested_at: now,
+						warned: false,
+					});
+					return Ok((vec![], vec![Effect::RequestNodeStop { task: *task }]));
 				} else {
 					self.confirm_end(EndKind::Node, *task);
 					self.node_tasks.remove(task);
@@ -1128,8 +1205,7 @@ impl State {
 				.node_migrations
 				.apply(event)
 				.map_err(Refusal::Invalid)?,
-			// A stop may be followed by metadata for cancelled items.
-			// advance_items validates the wire shape before applying it.
+			// Only progress can carry metadata past a stop (ADR 0218).
 			ItemsAdvanced(progress) => self.advance_items(progress, now)?,
 			_ if self.stopped.is_some() => return Err(Refusal::Stopped),
 			WorkMigrated { record, document } => {
@@ -1154,7 +1230,7 @@ impl State {
 					.map_err(Refusal::Invalid)?;
 				self.migrations
 					.insert(record.plan.id.clone(), record.as_ref().clone());
-				return Ok(notices);
+				return Ok((notices, vec![]));
 			}
 			TopologyApplied(applied) => self.replace(applied, now)?,
 			PlaybookInstructions { instructions } => {
@@ -1290,49 +1366,83 @@ impl State {
 					self.pending_nodes.remove(key);
 				}
 			}
-			Routed(route) => return self.route(route, now),
-			Stopped { scope, reason } => self.stop(scope, reason, now)?,
+			Routed(route) => return self.route(route, now).map(|notices| (notices, vec![])),
+			Stopped { scope, reason } => return self.stop(scope, reason, now),
 			_ => return self.queue_change(change, now),
 		}
-		Ok(vec![])
+		Ok((vec![], vec![]))
 	}
 
-	fn stop(&mut self, scope: &Stop, reason: &str, now: DateTime<Utc>) -> Result<(), Refusal> {
+	fn stop(
+		&mut self,
+		scope: &Stop,
+		reason: &str,
+		now: DateTime<Utc>,
+	) -> Result<(Vec<Notice>, Vec<Effect>), Refusal> {
+		let mut effects = Vec::new();
 		match scope {
 			Stop::Parent | Stop::Subnode | Stop::Orphaned(_) => {
-				if let Stop::Orphaned(task) = scope {
-					self.orphaned_by = Some(*task);
-				}
+				let orphan = match scope {
+					Stop::Orphaned(task) => {
+						self.orphaned_by = Some(*task);
+						Some(*task)
+					}
+					_ => None,
+				};
 				self.stopped = Some(reason.into());
 				self.work = Work::default();
 				self.pending_nodes.clear();
+				let mut live_runs_to_cancel = Vec::new();
 				for m in self
 					.members
 					.values_mut()
 					.chain(self.draining.values_mut().map(|(m, _)| m))
 				{
+					let is_orphan = orphan == Some(m.task);
+					if !m.stopped && !is_orphan {
+						effects.push(Effect::CancelParticipantTask { task: m.task });
+					}
+					if let Some(run) = m.run
+						&& !is_orphan && self.member_runs.get(&run).is_some_and(RunRecord::is_live)
+					{
+						live_runs_to_cancel.push((run, m.task));
+					}
 					m.stopped = true;
 					m.waiting_for_reply = false;
 					m.pending.clear();
 				}
-				for q in self.queues.values_mut() {
-					q.state.close(reason);
+				for (run, r) in &self.member_runs {
+					if r.is_live() && orphan != Some(r.task) {
+						live_runs_to_cancel.push((*run, r.task));
+					}
 				}
-				let runs: Vec<_> = self
-					.member_runs
-					.values()
-					.filter(|r| r.is_live() && Some(r.task) != self.orphaned_by)
-					.map(|r| (r.run, r.task))
-					.collect();
-				for (run, task) in runs {
-					self.request_run_end(run, task, now);
+				for (run, task) in live_runs_to_cancel {
+					self.record_unconfirmed_end(UnconfirmedEnd {
+						kind: EndKind::Run,
+						id: run,
+						task,
+						requested_at: now,
+						warned: false,
+					});
+					effects.push(Effect::CancelRun { run });
+				}
+				let queue_names: Vec<String> = self.queues.keys().cloned().collect();
+				for name in queue_names {
+					self.close_queue_with_effects(&name, reason, now, &mut effects);
 				}
 				for task in self.node_tasks.keys().copied().collect::<Vec<_>>() {
-					if self.lifecycle_records && self.orphaned_by == Some(task) {
+					if orphan == Some(task) {
 						self.node_tasks.remove(&task);
-					} else {
-						self.request_node_end(task, now);
+						continue;
 					}
+					self.record_unconfirmed_end(UnconfirmedEnd {
+						kind: EndKind::Node,
+						id: task,
+						task,
+						requested_at: now,
+						warned: false,
+					});
+					effects.push(Effect::RequestNodeStop { task });
 				}
 			}
 			Stop::Participant(id) => {
@@ -1340,25 +1450,49 @@ impl State {
 					return Err(Refusal::UnknownParticipant);
 				}
 				self.inactive_participants.insert(id.clone());
+				let mut source_task = None;
+				let mut live_run = None;
 				if let Some(m) = self.members.get_mut(id) {
-					for queue in self.queues.values_mut() {
-						for item in
-							queue.state.items.values_mut().filter(|i| {
-								i.source_task_id == Some(m.task) && !i.status.is_terminal()
-							}) {
-							item.status = QueueItemStatus::Cancelled;
-							item.error = Some(reason.into());
-						}
+					if !m.stopped {
+						effects.push(Effect::CancelParticipantTask { task: m.task });
 					}
+					if let Some(run) = m.run
+						&& self.member_runs.get(&run).is_some_and(RunRecord::is_live)
+					{
+						live_run = Some((run, m.task));
+					}
+					source_task = Some(m.task);
 					m.stopped = true;
 					m.waiting_for_reply = false;
 					m.pending.clear();
-					// Legacy participant stops have no RunEnded records.
-					if self.lifecycle_records
-						&& let Some(run) = m.run
-					{
-						let task = m.task;
-						self.request_run_end(run, task, now);
+				}
+				if let Some((run, task)) = live_run {
+					self.track_partial_stop(run, task, now);
+					effects.push(Effect::CancelRun { run });
+				}
+				if let Some(source_task) = source_task {
+					let affected: Vec<(String, String)> = self
+						.queues
+						.iter()
+						.flat_map(|(q_name, q)| {
+							q.state
+								.items
+								.values()
+								.filter(move |i| {
+									i.source_task_id == Some(source_task) && !i.status.is_terminal()
+								})
+								.map(move |i| (q_name.clone(), i.item_id.clone()))
+						})
+						.collect();
+					for (q_name, item_id) in affected {
+						self.cancel_item_with_effects(
+							&q_name,
+							&item_id,
+							reason,
+							now,
+							true,
+							&mut effects,
+						);
 					}
 				}
 				self.work.withdraw(id);
@@ -1366,39 +1500,291 @@ impl State {
 					PendingNode::Notice { seat, .. } => seat != id,
 					PendingNode::Dispatch { task, .. } => self.node_tasks.get(task) != Some(id),
 				});
-				let tasks: Vec<_> = self
+				let node_tasks: Vec<Uuid> = self
 					.node_tasks
 					.iter()
 					.filter_map(|(k, v)| (v == id).then_some(*k))
 					.collect();
-				for task in tasks {
-					self.request_node_end(task, now);
+				for task in node_tasks {
+					self.record_unconfirmed_end(UnconfirmedEnd {
+						kind: EndKind::Node,
+						id: task,
+						task,
+						requested_at: now,
+						warned: false,
+					});
+					effects.push(Effect::RequestNodeStop { task });
 				}
 				let slots = super::team::queued_slots(self.document()?);
 				for slot in slots.into_iter().filter(|s| s.members.contains(id)) {
-					if let Some(q) = self.queues.get_mut(&slot.queue) {
-						q.state.close(reason);
-					}
+					self.close_queue_with_effects(&slot.queue, reason, now, &mut effects);
 				}
 			}
 			Stop::Item { queue, item } => {
-				let i = self
+				let status = self
 					.queues
-					.get_mut(queue)
+					.get(queue)
 					.ok_or(Refusal::UnknownQueue)?
 					.state
 					.items
-					.get_mut(item)
-					.ok_or(Refusal::UnknownItem)?;
-				if i.status.is_terminal() {
+					.get(item)
+					.ok_or(Refusal::UnknownItem)?
+					.status;
+				if status.is_terminal() {
 					return Err(Refusal::Ended);
 				}
-				i.status = QueueItemStatus::Cancelled;
-				i.error = Some(reason.into());
+				self.cancel_item_with_effects(queue, item, reason, now, true, &mut effects);
 			}
 		}
-		self.cancel_closed_attempts(now);
+		dedup_effects(&mut effects);
+		Ok((vec![], effects))
+	}
+
+	pub(super) fn close_queue_with_effects(
+		&mut self,
+		queue_name: &str,
+		reason: &str,
+		now: DateTime<Utc>,
+		effects: &mut Vec<Effect>,
+	) {
+		let Some(q) = self.queues.get(queue_name) else {
+			return;
+		};
+		let open_items: Vec<String> = q
+			.state
+			.items
+			.values()
+			.filter(|i| !i.status.is_terminal())
+			.map(|i| i.item_id.clone())
+			.collect();
+		for item_id in open_items {
+			self.cancel_item_with_effects(queue_name, &item_id, reason, now, true, effects);
+		}
+		if let Some(q) = self.queues.get_mut(queue_name) {
+			q.state.close(reason);
+		}
+	}
+
+	pub(super) fn cancel_item_with_effects(
+		&mut self,
+		queue_name: &str,
+		item_id: &str,
+		reason: &str,
+		now: DateTime<Utc>,
+		emit_item_cancel: bool,
+		effects: &mut Vec<Effect>,
+	) {
+		let mut live_runs = Vec::new();
+		if let Some(q) = self.queues.get_mut(queue_name) {
+			if let Some(item) = q.state.items.get_mut(item_id)
+				&& !item.status.is_terminal()
+			{
+				item.status = QueueItemStatus::Cancelled;
+				item.error = Some(reason.into());
+				item.awaiting_correction = false;
+				item.judgment_hold = false;
+			}
+			if let Some(attempts) = q.attempts.get_mut(item_id) {
+				for attempt_rec in attempts.values_mut() {
+					if emit_item_cancel && !attempt_rec.item_task_ended {
+						effects.push(Effect::CancelItemTask {
+							task: attempt_rec.item_task,
+						});
+					}
+					attempt_rec.item_task_ended = true;
+					attempt_rec.judge_retry_at = None;
+					for part in attempt_rec.participants.values_mut() {
+						if !part.ended && !part.status.is_terminal() {
+							effects.push(Effect::CancelParticipantTask { task: part.task });
+						}
+						if !part.status.is_terminal() {
+							part.status = execution::ItemParticipantStatus::Cancelled;
+							part.wait_reason = None;
+						}
+						part.ended = true;
+						part.waiting_for_reply = false;
+					}
+					for (run, run_rec) in &attempt_rec.runs {
+						if run_rec.is_live() {
+							live_runs.push((*run, run_rec.task));
+						}
+					}
+				}
+			}
+			if let Some(exec) = q.executions.get_mut(item_id) {
+				if !exec.phase.is_terminal() {
+					exec.phase = execution::ItemPhase::Cancelled;
+					exec.last_error = Some(reason.to_owned());
+					exec.open_requests.clear();
+					exec.pending_notices.clear();
+				}
+				for part in exec.participants.values_mut() {
+					if !part.status.is_terminal() {
+						part.status = execution::ItemParticipantStatus::Cancelled;
+						part.wait_reason = None;
+					}
+				}
+			}
+		}
+		for (run, task) in live_runs {
+			self.record_unconfirmed_end(UnconfirmedEnd {
+				kind: EndKind::Run,
+				id: run,
+				task,
+				requested_at: now,
+				warned: false,
+			});
+			effects.push(Effect::CancelRun { run });
+		}
+	}
+
+	fn apply_run_ended(
+		&mut self,
+		run: Uuid,
+		task: Uuid,
+		phase: crate::RunPhase,
+	) -> Result<(), Refusal> {
+		if !phase.is_terminal() {
+			return Err(Refusal::Invalid(
+				"RunEnded requires a terminal RunPhase".into(),
+			));
+		}
+		if let Some(record) = self.member_runs.get_mut(&run) {
+			if record.task != task {
+				return Err(Refusal::StaleHolder);
+			}
+			if let Some(existing) = record.ended_phase {
+				return if existing == phase {
+					Ok(())
+				} else {
+					Err(Refusal::StaleHolder)
+				};
+			}
+			record.ended_phase = Some(phase);
+			self.confirm_end(EndKind::Run, run);
+			for (id, member) in &mut self.members {
+				if member.task == task && member.run == Some(run) {
+					member.run_ended = true;
+					if phase == crate::RunPhase::Completed
+						&& !member.stopped && self.stopped.is_none()
+						&& !self.work.waiting_for(id).is_empty()
+					{
+						member.waiting_for_reply = true;
+					}
+				}
+			}
+			for (member, _) in self.draining.values_mut() {
+				if member.task == task && member.run == Some(run) {
+					member.run_ended = true;
+				}
+			}
+			return Ok(());
+		}
+
+		let mut found = None;
+		for (q_name, q) in &self.queues {
+			for (item_id, attempts) in &q.attempts {
+				for (&attempt_num, attempt_rec) in attempts {
+					if attempt_rec.runs.contains_key(&run) {
+						found = Some((q_name.clone(), item_id.clone(), attempt_num));
+						break;
+					}
+				}
+				if found.is_some() {
+					break;
+				}
+			}
+			if found.is_some() {
+				break;
+			}
+		}
+		let Some((q_name, item_id, attempt_num)) = found else {
+			return Err(Refusal::UnknownItem);
+		};
+
+		let q = self.queues.get_mut(&q_name).ok_or(Refusal::UnknownQueue)?;
+		let item_terminal = q
+			.state
+			.items
+			.get(&item_id)
+			.is_some_and(|i| i.status.is_terminal());
+		let attempt_rec = q
+			.attempts
+			.get_mut(&item_id)
+			.and_then(|m| m.get_mut(&attempt_num))
+			.ok_or(Refusal::UnknownItem)?;
+		let record = attempt_rec.runs.get_mut(&run).ok_or(Refusal::UnknownItem)?;
+		if record.task != task {
+			return Err(Refusal::StaleHolder);
+		}
+		if let Some(existing) = record.ended_phase {
+			return if existing == phase {
+				Ok(())
+			} else {
+				Err(Refusal::StaleHolder)
+			};
+		}
+		record.ended_phase = Some(phase);
+		let stopped = self.stopped.is_some() || q.state.stopped;
+		let open_requests = q
+			.executions
+			.get(&item_id)
+			.map(|exec| exec.open_requests.clone())
+			.unwrap_or_default();
+		for (seat, part) in &mut attempt_rec.participants {
+			if part.task == task && part.run == Some(run) {
+				let has_open_ask = open_requests
+					.iter()
+					.any(|req| req.asker == *seat && req.asker_task == task);
+				if phase == crate::RunPhase::Completed && !stopped && !item_terminal && has_open_ask
+				{
+					part.waiting_for_reply = true;
+					part.ended = false;
+					part.status = execution::ItemParticipantStatus::Waiting;
+				} else {
+					part.waiting_for_reply = false;
+					part.ended = true;
+					if !part.status.is_terminal() {
+						part.status = match phase {
+							crate::RunPhase::Completed => {
+								execution::ItemParticipantStatus::Completed
+							}
+							crate::RunPhase::Failed => execution::ItemParticipantStatus::Failed,
+							crate::RunPhase::Cancelled => {
+								execution::ItemParticipantStatus::Cancelled
+							}
+							_ => unreachable!("checked terminal RunPhase above"),
+						};
+					}
+				}
+				if let Some(exec_part) = q
+					.executions
+					.get_mut(&item_id)
+					.and_then(|e| e.participants.get_mut(seat))
+					&& exec_part.task == task
+				{
+					exec_part.status = part.status;
+					exec_part.wait_reason.clone_from(&part.wait_reason);
+				}
+			}
+		}
+		self.confirm_end(EndKind::Run, run);
 		Ok(())
+	}
+}
+
+pub(super) fn dedup_effects(effects: &mut Vec<Effect>) {
+	let mut seen = BTreeSet::new();
+	effects.retain(|effect| seen.insert(effect_key(effect)));
+}
+
+fn effect_key(effect: &Effect) -> (u8, Uuid) {
+	match effect {
+		Effect::CancelItemTask { task } => (0, *task),
+		Effect::FailItemTask { task } => (1, *task),
+		Effect::CancelParticipantTask { task } => (2, *task),
+		Effect::CancelRun { run } => (3, *run),
+		Effect::RequestNodeStop { task } => (4, *task),
 	}
 }
 

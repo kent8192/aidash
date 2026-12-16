@@ -164,7 +164,13 @@ fn recovery_rechecks_the_saved_hold_and_first_eligible_item() {
 	// The old host could persist child bindings in a full queue delta.
 	// Use Taken only to obtain the old snapshot. Its event is absent here.
 	accept(&mut state, batch);
-	let snapshot = json!(state.queues);
+	let mut snapshot = json!(state.queues);
+	// Taken now starts attempts. The legacy wire format had no such map.
+	assert_eq!(
+		snapshot["q"]["attempts"]["0"]["1"]["item_task"],
+		json!(task(0, 1))
+	);
+	snapshot["q"].as_object_mut().unwrap().remove("attempts");
 	assert!(snapshot["q"].get("attempts").is_none());
 	push(
 		&mut events,
@@ -403,4 +409,83 @@ fn unknown_or_ambiguous_journal_input_is_not_silently_downgraded() {
 	);
 	push(&mut events, legacy);
 	assert!(matches!(fold(&events), Err(Refusal::Invalid(_))));
+}
+
+#[test]
+fn legacy_delta_keeps_taken_history_and_only_the_last_live_seat() {
+	let (mut state, mut events) = setup(1);
+	let first = take(&state);
+	events.push(accept(&mut state, first));
+	events.push(accept(
+		&mut state,
+		settle(0, task(0, 1), Outcome::Retry("pod lost".into())),
+	));
+	let second = take(&state);
+	events.push(accept(&mut state, second));
+	let worker = Uuid::from_u128(801);
+	let replaced = Uuid::from_u128(802);
+	let current = Uuid::from_u128(803);
+	let mut delta = json!(state.queues["q"]);
+	delta.as_object_mut().unwrap().remove("attempts");
+	delta["state"]["items"] = json!({});
+	for run in [replaced, current] {
+		delta["executions"] = json!({"0":{
+			"item_id":"0","revision":1,"phase":"running","entries":["d"],
+			"participants":{"d":{
+				"name":"d","kind":"agent","task":worker,"run":run,"status":"working","attempts":1
+			}}
+		}});
+		push(
+			&mut events,
+			json!({"items_advanced":{"revision":1,"queues":{"q":delta}}}),
+		);
+	}
+
+	// Even a late acknowledgement of the first Task must still resolve.
+	push(
+		&mut events,
+		json!({"item_task_ended":{
+			"queue":"q","item":"0","attempt":1,"task":task(0,1)
+		}}),
+	);
+	let mut restored = fold(&events).unwrap();
+	let attempts = &restored.queues["q"].attempts["0"];
+	assert!(attempts[&1].item_task_ended);
+	assert!(!attempts[&2].item_task_ended);
+	assert_eq!(attempts[&2].item_task, task(0, 2));
+	assert_eq!(attempts[&2].participants["d"].run, Some(current));
+	assert!(!attempts[&2].runs.contains_key(&replaced));
+	assert!(
+		restored
+			.used_tasks
+			.is_superset(&[task(0, 1), task(0, 2), worker].into())
+	);
+	let (receipt, effects) = accept_with_effects(&mut restored, settle(0, task(0, 2), done()));
+	assert_eq!(effects, vec![Effect::CancelRun { run: current }]);
+	events.push(receipt);
+	assert!(!restored.finished());
+	push(
+		&mut events,
+		json!({"run_ended":{"task":worker,"run":current,"phase":"COMPLETED"}}),
+	);
+	assert!(fold(&events).unwrap().finished());
+}
+
+#[test]
+fn empty_progress_has_the_same_lifecycle_boundary_before_and_after_storage() {
+	let (mut state, mut events) = setup(1);
+	let revision = state.revision;
+	events.push(accept(
+		&mut state,
+		Change::ItemsAdvanced(Box::new(ItemProgress {
+			revision,
+			queues: QueueDeltas::Progress(BTreeMap::new()),
+			work: None,
+			draining: None,
+		})),
+	));
+	let saved: Vec<Event> = serde_json::from_value(json!(events)).unwrap();
+	let reloaded = fold(&saved).unwrap();
+	assert!(!reloaded.requires_lifecycle_writer());
+	assert_eq!(value(&state), value(&reloaded));
 }

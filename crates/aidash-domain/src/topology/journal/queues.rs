@@ -16,7 +16,7 @@ impl State {
 		&mut self,
 		change: &Change,
 		now: DateTime<Utc>,
-	) -> Result<Vec<Notice>, Refusal> {
+	) -> Result<(Vec<Notice>, Vec<Effect>), Refusal> {
 		use Change::*;
 		let name = match change {
 			Enqueued { queue, .. }
@@ -175,7 +175,7 @@ impl State {
 					return Err(Refusal::Stopped);
 				}
 				self.last_change_at = Some(now);
-				return Ok(pass.notices);
+				return Ok((pass.notices, vec![]));
 			}
 			JudgmentHold {
 				item, task, held, ..
@@ -197,9 +197,6 @@ impl State {
 				} else {
 					QueueItemStatus::Running
 				};
-				if !self.lifecycle_records {
-					return Ok(vec![]);
-				}
 				let attempt_num = i.attempts;
 				if !held
 					&& let Some(attempt_rec) = q
@@ -264,9 +261,7 @@ impl State {
 						return Err(Refusal::DuplicateTask);
 					}
 					q.state.bind_child_task(item, *task);
-					if self.lifecycle_records {
-						start_attempt(q, item, *task);
-					}
+					start_attempt(q, item, *task);
 				}
 				q.last_evaluated_at.get_or_insert(now);
 			}
@@ -353,10 +348,13 @@ impl State {
 						exec.phase = execution::ItemPhase::JudgmentHold;
 						exec.last_error = Some(error.clone());
 					}
-					return Ok(vec![Notice {
-						recipient: None,
-						messages: vec![format!("Judgment Hold for {name}/{item}. {error}")],
-					}]);
+					return Ok((
+						vec![Notice {
+							recipient: None,
+							messages: vec![format!("Judgment Hold for {name}/{item}. {error}")],
+						}],
+						vec![],
+					));
 				}
 			}
 			ItemParticipantBound {
@@ -584,7 +582,8 @@ impl State {
 				outcome,
 				..
 			} => {
-				self.settle_queue_item(name, item, *task, outcome, now)?;
+				let effects = self.settle_queue_item(name, item, *task, outcome, now)?;
+				return Ok((vec![], effects));
 			}
 			LimitChanged { limit, .. } => q.state.scaler.set_max_concurrency(*limit),
 			Evaluated {
@@ -612,7 +611,7 @@ impl State {
 			}
 			_ => return Err(Refusal::UnknownQueue),
 		}
-		Ok(vec![])
+		Ok((vec![], vec![]))
 	}
 
 	fn settle_queue_item(
@@ -622,7 +621,7 @@ impl State {
 		task: Uuid,
 		outcome: &Outcome,
 		now: DateTime<Utc>,
-	) -> Result<(), Refusal> {
+	) -> Result<Vec<Effect>, Refusal> {
 		let q = self
 			.queues
 			.get_mut(queue_name)
@@ -641,10 +640,7 @@ impl State {
 		if !matches!(outcome, Outcome::CapacityReturned) {
 			q.settled_trees.push((task, now));
 		}
-		self.last_change_at = Some(now);
-		if !self.lifecycle_records {
-			return Ok(());
-		}
+		let mut effects = Vec::new();
 		let mut runs_to_cancel = Vec::new();
 		let is_logical_failure = matches!(outcome, Outcome::Failed(_) | Outcome::Conflict(_))
 			|| matches!(outcome, Outcome::Retry(_) if attempt_num >= 3);
@@ -662,15 +658,26 @@ impl State {
 					runs_to_cancel.push((*run, run_rec.task));
 				}
 			}
-			if is_logical_failure || is_capacity || is_completed {
+			if is_logical_failure {
+				if !attempt_rec.item_task_ended {
+					effects.push(Effect::FailItemTask { task });
+				}
 				attempt_rec.item_task_ended = true;
-			}
-			if is_completed {
+			} else if is_completed {
+				attempt_rec.item_task_ended = true;
 				attempt_rec.judge_failures = 0;
+			} else if is_capacity {
+				if !attempt_rec.item_task_ended {
+					effects.push(Effect::CancelItemTask { task });
+				}
+				attempt_rec.item_task_ended = true;
 			}
 			attempt_rec.judge_retry_at = None;
 			for part in attempt_rec.participants.values_mut() {
 				if is_logical_failure || is_capacity || is_transient_retry {
+					if !part.ended && !part.status.is_terminal() {
+						effects.push(Effect::CancelParticipantTask { task: part.task });
+					}
 					if !part.status.is_terminal() {
 						part.status = execution::ItemParticipantStatus::Cancelled;
 						part.wait_reason = None;
@@ -727,13 +734,29 @@ impl State {
 				}
 			}
 		}
-		if !circuit_cancelled.is_empty() {
-			self.cancel_closed_attempts(now);
+		for sibling in circuit_cancelled {
+			self.cancel_item_with_effects(
+				queue_name,
+				&sibling,
+				"Circuit breaker tripped.",
+				now,
+				true,
+				&mut effects,
+			);
 		}
-		for (run, task) in runs_to_cancel {
-			self.request_run_end(run, task, now);
+		for (run, run_task) in runs_to_cancel {
+			self.record_unconfirmed_end(UnconfirmedEnd {
+				kind: EndKind::Run,
+				id: run,
+				task: run_task,
+				requested_at: now,
+				warned: false,
+			});
+			effects.push(Effect::CancelRun { run });
 		}
-		Ok(())
+		self.last_change_at = Some(now);
+		dedup_effects(&mut effects);
+		Ok(effects)
 	}
 }
 
@@ -781,16 +804,11 @@ fn initial_execution(row: &QueueItemRecord, revision: i64) -> execution::ItemExe
 }
 
 fn start_attempt(q: &mut Queue, item: &str, task: Uuid) {
-	let attempt_num = q.state.items[item].attempts;
-	let attempts = q.attempts.entry(item.to_owned()).or_default();
-	for prior in attempts.values_mut() {
-		prior.item_task_ended = true;
-	}
-	let mut record = AttemptRecord::new(attempt_num, task);
-	if let Some(prev) = attempts.get(&attempt_num) {
-		record.runs.clone_from(&prev.runs);
-	}
-	attempts.insert(attempt_num, record);
+	Queue::bind_attempt(
+		q.attempts.entry(item.to_owned()).or_default(),
+		q.state.items[item].attempts,
+		task,
+	);
 	if let Some(exec) = q.executions.get_mut(item) {
 		exec.phase = execution::ItemPhase::Running;
 	}
@@ -881,7 +899,7 @@ impl State {
 				if self.stopped.is_some() {
 					return Err(Refusal::Stopped);
 				}
-				if self.lifecycle_records {
+				if self.requires_lifecycle_writer() {
 					return Err(Refusal::Invalid(
 						"Legacy item state after lifecycle records".into(),
 					));
@@ -925,6 +943,7 @@ impl State {
 				return Err(Refusal::Stopped);
 			}
 			let mut next = delta.clone();
+			next.attempts.clone_from(&prior.attempts);
 			let mut records = prior.state.items.clone();
 			let mut executions = prior.executions.clone();
 			for (id, row) in std::mem::take(&mut next.state.items) {
@@ -989,6 +1008,17 @@ impl State {
 			}
 			next.state.items = records;
 			next.executions = executions;
+			// Only the rows included in this delta can change the last legacy
+			// binding. Retain attempts established by Taken and earlier waves.
+			for id in delta
+				.state
+				.items
+				.keys()
+				.chain(delta.executions.keys())
+				.collect::<BTreeSet<_>>()
+			{
+				next.restore_legacy_binding(id);
+			}
 			self.queues.insert(name.clone(), next);
 		}
 		if settled {

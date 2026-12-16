@@ -397,6 +397,149 @@ class RouteGuardTests(unittest.TestCase):
         self.assertIn("first has no .with_route_middleware", error)
 
 
+class ConductorJournalTests(unittest.TestCase):
+    BASE = static_checks.CONDUCTOR_DIR
+
+    def tree(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        return tree
+
+    def test_queue_writes_rejects_direct_mutations_and_allows_reads_and_tests(self):
+        tree = self.tree()
+        tree.write(
+            f"{self.BASE}/work_queues.rs",
+            textwrap.dedent(
+                """\
+                pub fn read_only(saved: &Saved) -> bool {
+                    // Comments like q.executions.get_mut("x") are ignored.
+                    let reading = saved.runtime.queues.get("q")
+                        .and_then(|q| q.executions.get("p1"))
+                        .is_some_and(|e| e.phase == ItemPhase::Running);
+                    reading
+                }
+                #[cfg(test)]
+                mod tests {
+                    fn fixture(q: &mut Queue) {
+                        q.executions.insert("p1".into(), exec);
+                        q.state.items.get_mut("p1").unwrap().status = QueueItemStatus::Cancelled;
+                    }
+                }
+                """
+            ),
+        )
+        self.assertEqual(static_checks.check_conductor_queue_writes(tree.root), [])
+
+        for snippet in (
+            'q.executions.get_mut("p1");',
+            'q.state.items.get_mut("p1");',
+            'q.executions\n    .insert("p1".into(), exec);',
+            'for (_, e) in &mut q.executions {}',
+            'q.state.close("stopped");',
+            'exec.phase = ItemPhase::Cancelled;',
+            'rec.status = QueueItemStatus::Cancelled;',
+            'part.status = ItemParticipantStatus::Cancelled;',
+        ):
+            with self.subTest(snippet=snippet):
+                tree.write(f"{self.BASE}/work_queues/sample.rs", f"fn mutate() {{\n    {snippet}\n}}\n")
+                errors = static_checks.check_conductor_queue_writes(tree.root)
+                self.assertEqual(len(errors), 1, errors)
+                self.assertIn("work_queues/sample.rs", errors[0])
+
+    def test_queue_writes_still_checks_production_code_after_a_cfg_test_helper(self):
+        tree = self.tree()
+        tree.write(
+            f"{self.BASE}/work_queues.rs",
+            textwrap.dedent(
+                """\
+                #[cfg(test)]
+                fn helper_for_tests() {
+                    let _ = 1;
+                }
+                pub fn production(q: &mut Queue) {
+                    q.state.items.get_mut("p1");
+                }
+                """
+            ),
+        )
+        [error] = static_checks.check_conductor_queue_writes(tree.root)
+        self.assertIn("work_queues.rs:6:", error)
+
+    def test_task_sql_rejects_raw_or_builder_status_updates_only(self):
+        tree = self.tree()
+        tree.write(
+            f"{self.BASE}/settlement.rs",
+            textwrap.dedent(
+                """\
+                fn record_reason(id: Uuid) -> String {
+                    Query::update()
+                        .table("tasks")
+                        .value("outcome_reason", "stopped")
+                        .and_where(Expr::col("id").eq(Expr::value(id)))
+                        .to_string(PostgresQueryBuilder)
+                }
+                fn read_status(id: Uuid) -> String {
+                    Query::select()
+                        .column("status")
+                        .from("tasks")
+                        .and_where(Expr::col("id").eq(Expr::value(id)))
+                        .to_string(PostgresQueryBuilder)
+                }
+                """
+            ),
+        )
+        self.assertEqual(static_checks.check_conductor_task_sql(tree.root), [])
+
+        for bad in (
+            'let sql = Query::update().table(Alias::new("tasks")).value(Alias::new("status"), "CANCELLED");',
+            'let mut q = Query::update(); q.table("tasks").value("status", "CANCELLED");',
+            'let sql = "UPDATE tasks SET status = \'CANCELLED\' WHERE id = $1";',
+        ):
+            with self.subTest(bad=bad):
+                tree.write(f"{self.BASE}/work_queues.rs", f"fn cancel() {{\n    {bad}\n}}\n")
+                errors = static_checks.check_conductor_task_sql(tree.root)
+                self.assertEqual(len(errors), 1, errors)
+                self.assertIn("tasks.status", errors[0])
+
+    def test_effect_applier_isolates_task_transitions_and_journal_run_control(self):
+        tree = self.tree()
+        tree.write(
+            f"{self.BASE}/{static_checks.EFFECT_APPLIER}",
+            textwrap.dedent(
+                """\
+                pub(crate) async fn apply_effects(store: &Store, tx: &mut Transaction) {
+                    store.transition_item_task_in(tx, task, rev, owner, TaskStatus::Cancelled).await;
+                    store.control_in(tx, run, RunControlAction::Cancel).await;
+                }
+                """
+            ),
+        )
+        tree.write(
+            f"{self.BASE}/teams.rs",
+            "async fn replace_member(store: &Store, tx: &mut Transaction, run: Uuid) {\n"
+            "    store.control_in(tx, run, RunControlAction::Cancel).await;\n"
+            "}\n",
+        )
+        self.assertEqual(static_checks.check_conductor_effect_applier(tree.root), [])
+
+        tree.write(
+            f"{self.BASE}/stops.rs",
+            "async fn stop(store: &Store, tx: &mut Transaction, run: Uuid) {\n"
+            "    store.control_in(tx, run, RunControlAction::Cancel).await;\n"
+            "}\n",
+        )
+        tree.write(
+            f"{self.BASE}/work_queues.rs",
+            "async fn cancel(store: &Store, tx: &mut Transaction, task: Uuid) {\n"
+            "    store.transition_item_task_in(tx, task, 1, \"sys\", TaskStatus::Cancelled).await;\n"
+            "}\n",
+        )
+        errors = static_checks.check_conductor_effect_applier(tree.root)
+        self.assertEqual(len(errors), 2, errors)
+        self.assertTrue(any("stops.rs:2:" in e and "control_in" in e for e in errors), errors)
+        self.assertTrue(any("work_queues.rs:2:" in e and "transition_item_task_in" in e for e in errors), errors)
+
+
 class CommandTests(unittest.TestCase):
     def test_the_repository_passes_every_check(self):
         self.assertEqual(static_checks.main(["all", "--root", str(ROOT)]), 0)

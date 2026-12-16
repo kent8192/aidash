@@ -6,10 +6,10 @@ use aidash_domain::topology::work_queue::delivery::{
 	Counts, Decision, DecisionState, Delivery, Destination, Evidence, EvidenceStatus,
 };
 
-pub(super) fn label(exec: &mut ItemExecution) {
-	exec.held_outside.label_results(|recipient, requests| {
+pub(super) fn label(prog: &mut aidash_domain::topology::journal::ItemExecutionProgress) {
+	prog.held_outside.label_results(|recipient, requests| {
 		let id = Uuid::new_v4();
-		exec.deliveries
+		prog.deliveries
 			.insert(id, Delivery::new(recipient.to_owned(), requests.cloned()));
 		id
 	});
@@ -24,19 +24,17 @@ fn bind(runtime: &mut teams::Runtime, who: &str, destination: Destination) {
 	if ids.is_empty() {
 		return;
 	}
-	for exec in runtime
-		.queues
-		.values_mut()
-		.flat_map(|q| q.executions.values_mut())
-	{
-		for (id, delivery) in &mut exec.deliveries {
-			if ids.remove(id)
-				&& delivery.recipient == who
-				&& delivery.destination == Destination::Waiting
-			{
-				delivery.destination = destination.clone();
+	for q in runtime.queues.values_mut() {
+		q.map_progress(|_, prog| {
+			for (id, delivery) in &mut prog.deliveries {
+				if ids.remove(id)
+					&& delivery.recipient == who
+					&& delivery.destination == Destination::Waiting
+				{
+					delivery.destination = destination.clone();
+				}
 			}
-		}
+		});
 		if ids.is_empty() {
 			break;
 		}
@@ -70,26 +68,22 @@ pub(crate) fn bind_node(runtime: &mut teams::Runtime, who: &str, key: &str, task
 	);
 }
 
-fn results_mut(runtime: &mut teams::Runtime) -> impl Iterator<Item = &mut Delivery> {
-	runtime
-		.queues
-		.values_mut()
-		.flat_map(|q| q.executions.values_mut())
-		.flat_map(|e| e.deliveries.values_mut())
-}
-
 pub(crate) fn reserve_node(runtime: &mut teams::Runtime, key: &str, task: Uuid) {
-	for d in results_mut(runtime) {
-		d.reserve_node(key, task);
+	for q in runtime.queues.values_mut() {
+		q.map_progress(|_, prog| {
+			for d in prog.deliveries.values_mut() {
+				d.reserve_node(key, task);
+			}
+		});
 	}
 }
 
 pub(super) fn acknowledge_node(runtime: &mut teams::Runtime, key: &str, task: Uuid) -> bool {
 	let mut changed = false;
 	for q in runtime.queues.values_mut() {
-		for exec in q.executions.values_mut() {
+		q.map_progress(|_, prog| {
 			let mut delivered_recipients = Vec::new();
-			for d in exec.deliveries.values_mut() {
+			for d in prog.deliveries.values_mut() {
 				if d.acknowledge_node(key, task) {
 					d.waiting_for_evidence = false;
 					delivered_recipients.push(d.recipient.clone());
@@ -97,13 +91,22 @@ pub(super) fn acknowledge_node(runtime: &mut teams::Runtime, key: &str, task: Uu
 				}
 			}
 			for recipient in delivered_recipients {
-				if !exec.history.iter().any(|e| {
+				if !prog.history.iter().any(|e| {
 					e.operation == "deliver" && e.to.as_deref() == Some(recipient.as_str())
 				}) {
-					exec.push_event("deliver", None, Some(recipient), None, None, None, None);
+					super::push_progress_event(
+						prog,
+						"deliver",
+						None,
+						Some(recipient),
+						None,
+						None,
+						None,
+						None,
+					);
 				}
 			}
-		}
+		});
 	}
 	changed
 }
@@ -593,10 +596,12 @@ pub(crate) async fn apply_decision(
 		.runtime
 		.queues
 		.get_mut(&queue)
-		.and_then(|q| q.executions.get_mut(&item))
-		.ok_or(Error::Forbidden)?
-		.deliveries
-		.insert(id, updated);
+		.and_then(|q| {
+			q.update_progress(&item, |prog| {
+				prog.deliveries.insert(id, updated);
+			})
+		})
+		.ok_or(Error::Forbidden)?;
 	Ok(output)
 }
 
@@ -842,10 +847,12 @@ pub(super) async fn recheck(
 			.runtime
 			.queues
 			.get_mut(&name)
-			.and_then(|q| q.executions.get_mut(&item))
-			.ok_or(Error::Forbidden)?
-			.deliveries
-			.insert(id, d);
+			.and_then(|q| {
+				q.update_progress(&item, |prog| {
+					prog.deliveries.insert(id, d);
+				})
+			})
+			.ok_or(Error::Forbidden)?;
 	}
 	for (target, updates) in notices {
 		let content = json!({"delivery_updates":updates});

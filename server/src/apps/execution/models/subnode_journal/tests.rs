@@ -124,7 +124,7 @@ async fn concurrent_subnode_appends_rebuild_search_rows(#[future] database: Data
 		card: thread.id,
 	};
 	let topology = queue_topology();
-	let (Append::Written(applied, _), _) = submit(&pool, &scope, &stream, "apply", &topology)
+	let (Append::Written(applied, _, _), _) = submit(&pool, &scope, &stream, "apply", &topology)
 		.await
 		.unwrap()
 	else {
@@ -159,7 +159,7 @@ async fn concurrent_subnode_appends_rebuild_search_rows(#[future] database: Data
 					};
 					loop {
 						match submit(&pool, &scope, &stream, &key, &change).await {
-							Ok((Append::Written(event, _), elapsed)) => {
+							Ok((Append::Written(event, _, _), elapsed)) => {
 								assert!(
 									matches!(event.change, Change::Enqueued { .. }),
 									"{key}: {:?}",
@@ -220,7 +220,7 @@ async fn concurrent_subnode_appends_rebuild_search_rows(#[future] database: Data
 		reason: "Withdrawn".into(),
 	};
 	assert!(
-		matches!(submit(&pool,&scope,&stream,"stop-item",&stop).await.unwrap().0,Append::Written(e,_) if matches!(e.change,Change::Stopped{..}))
+		matches!(submit(&pool,&scope,&stream,"stop-item",&stop).await.unwrap().0,Append::Written(e,_,_) if matches!(e.change,Change::Stopped{..}))
 	);
 	let mut tx = pool.begin(&scope).await.unwrap();
 	compare_projections(&mut *tx, &stream).await;
@@ -504,7 +504,7 @@ async fn scripted_subnode_appends_rebuild_each_projection(
 					tx.release_savepoint("discard_proposal").await.unwrap();
 					assert!(stream.rows(&mut *tx).await.unwrap().is_empty());
 				}
-				let Append::Written(event, notices) = stream
+				let Append::Written(event, notices, _) = stream
 					.append(&mut *tx, command(format!("step-{i}")), None)
 					.await
 					.unwrap()
@@ -614,7 +614,7 @@ async fn scripted_subnode_appends_rebuild_each_projection(
 			.await
 			.unwrap();
 		assert!(
-			matches!(append, Append::Written(event, _) if !matches!(event.change, Change::Refused(_)))
+			matches!(append, Append::Written(event, _, _) if !matches!(event.change, Change::Refused(_)))
 		);
 		let mut tx = pool.begin(&scope).await.unwrap();
 		compare_projections(&mut *tx, &stream).await;
@@ -704,19 +704,7 @@ async fn conductor_replays_mixed_journal_read_only_and_fences_legacy_writes(
 		("enqueue", enqueue),
 		("take", batch.clone()),
 	] {
-		if key == "take" {
-			let single = Change::ItemDispatched {
-				queue: "items".into(),
-				item: "p1".into(),
-				task: first,
-				budget_refused: false,
-			};
-			assert!(matches!(
-				submit(&pool, &scope, &stream, "single", &single).await,
-				Err(Error::Conflict(reason)) if reason.contains("lifecycle-capable writer")
-			));
-		}
-		let (Append::Written(event, _), _) =
+		let (Append::Written(event, _, _), _) =
 			submit(&pool, &scope, &stream, key, &change).await.unwrap()
 		else {
 			panic!("expected a new receipt for {key}");
@@ -747,6 +735,7 @@ async fn conductor_replays_mixed_journal_read_only_and_fences_legacy_writes(
 			}}
 		}}
 	}});
+	let stale: Change = serde_json::from_value(legacy.clone()).unwrap();
 	import_changes(&mut *tx, &stream, [legacy]).await;
 	tx.commit().await.unwrap();
 
@@ -772,9 +761,24 @@ async fn conductor_replays_mixed_journal_read_only_and_fences_legacy_writes(
 				}}
 			}}
 		}}),
-		json!({"readmitted":{"queue":"items","item":"p1","attempt":1,"task":first}}),
 	]).await;
 	tx.commit().await.unwrap();
+	let resume = Change::Readmitted {
+		queue: "items".into(),
+		item: "p1".into(),
+		attempt: 1,
+		task: first,
+	};
+	let (Append::Written(resumed, notices, effects), _) =
+		submit(&pool, &scope, &stream, "resume", &resume)
+			.await
+			.unwrap()
+	else {
+		panic!("missing readmission receipt");
+	};
+	assert!(matches!(resumed.change, Change::Readmitted { .. }));
+	assert_eq!(resumed.sequence, 7);
+	assert!(notices.is_empty() && effects.is_empty());
 
 	// The correction released and reclaimed one slot. Both item search
 	// rows from Taken must agree with the new reader without a rewrite.
@@ -798,37 +802,67 @@ async fn conductor_replays_mixed_journal_read_only_and_fences_legacy_writes(
 		.await
 		.unwrap();
 	assert!(matches!(receipt, Append::Replay(event) if event.sequence == 3));
+	// A duplicate historical command returns its original receipt. A new
+	// command with the same legacy snapshot cannot overwrite live bindings.
 	assert!(matches!(
-		submit(
-			&pool,
-			&scope,
-			&stream,
-			"close",
-			&Change::QueuesClosed {
-				reason: "stop".into()
-			}
-		)
-		.await,
-		Err(Error::Conflict(reason)) if reason.contains("lifecycle-capable writer")
+		submit(&pool, &scope, &stream, "import-4", &stale).await.unwrap().0,
+		Append::Replay(event) if event.sequence == 4
 	));
-
-	let mut tx = pool.begin(&scope).await.unwrap();
-	import_changes(
-		&mut *tx,
-		&stream,
-		[
-			json!({"stopped":{"scope":"parent","reason":"stop"}}),
-			json!({"run_ended":{"run":run,"task":worker,"phase":"CANCELLED"}}),
-		],
-	)
-	.await;
+	assert!(matches!(
+		submit(&pool, &scope, &stream, "stale", &stale).await,
+		Err(Error::Conflict(reason)) if reason.contains("replay-only")
+	));
+	let stop = Change::Stopped {
+		scope: journal::Stop::Parent,
+		reason: "stop".into(),
+	};
+	let (Append::Written(stopped, _, effects), _) =
+		submit(&pool, &scope, &stream, "stop", &stop).await.unwrap()
+	else {
+		panic!("missing stop receipt");
+	};
+	assert!(matches!(stopped.change, Change::Stopped { .. }));
+	assert_eq!(stopped.sequence, 8, "a stale write must leave no receipt");
+	assert_eq!(effects.len(), 4);
+	for effect in [
+		Effect::CancelItemTask { task: first },
+		Effect::CancelItemTask { task: second },
+		Effect::CancelParticipantTask { task: worker },
+		Effect::CancelRun { run },
+	] {
+		assert!(effects.contains(&effect), "missing {effect:?}");
+	}
+	assert!(matches!(
+		submit(&pool, &scope, &stream, "stop", &stop).await.unwrap().0,
+		Append::Replay(event) if event.sequence == 8
+	));
+	let mut tx = pool.begin(&read_scope).await.unwrap();
+	let waiting =
+		journal::fold(&stream.decode(stream.rows(&mut *tx).await.unwrap()).unwrap()).unwrap();
+	assert!(!waiting.finished());
+	assert!(waiting.has_unconfirmed_run_end(run));
+	compare_projections(&mut *tx, &stream).await;
 	tx.commit().await.unwrap();
+
+	let ended = Change::RunEnded {
+		run,
+		task: worker,
+		phase: aidash_domain::RunPhase::Cancelled,
+	};
+	assert!(matches!(
+		submit(&pool, &scope, &stream, "ended", &ended).await.unwrap().0,
+		Append::Written(event, _, effects) if matches!(event.change, Change::RunEnded { .. }) && effects.is_empty()
+	));
 	let mut tx = pool.begin(&read_scope).await.unwrap();
 	let stopped = read(&mut *tx, thread.id).await.unwrap().unwrap();
 	let summary = stopped.runtime.queues["items"].summary();
 	assert_eq!((summary.running, summary.cancelled), (0, 2));
 	assert_eq!(summary.items[0].participants[0].status, "cancelled");
-	assert_eq!(stream.committed(&mut *tx).await.unwrap().len(), 9);
+	let rows = stream.committed(&mut *tx).await.unwrap();
+	assert_eq!(rows.len(), 9);
+	let replay = journal::fold(&stream.decode(rows).unwrap()).unwrap();
+	assert!(replay.finished() && replay.is_stop_settled());
+	compare_projections(&mut *tx, &stream).await;
 	tx.commit().await.unwrap();
 
 	let mut tx = pool.begin(&scope).await.unwrap();

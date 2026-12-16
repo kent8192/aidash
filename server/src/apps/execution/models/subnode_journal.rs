@@ -71,7 +71,7 @@ pub struct JournalParticipant {
 
 use crate::{Error, Result};
 use aidash_domain::topology::{
-	journal::{self, Command, Decision, Event, State},
+	journal::{self, Command, Decision, Effect, Event, State},
 	team::Notice,
 };
 use reinhardt::db::{
@@ -100,7 +100,7 @@ pub(crate) struct Stream {
 }
 
 pub(crate) enum Append {
-	Written(Event, Vec<Notice>),
+	Written(Event, Vec<Notice>, Vec<Effect>),
 	Replay(Event),
 }
 
@@ -158,20 +158,32 @@ impl Stream {
 		if before.sequence != command.expected_sequence && prior.is_none() {
 			return Err(batch::conflict());
 		}
-		// During reader-first rollout we can still retrieve a receipt, but
-		// cannot produce lifecycle records or write legacy deltas over them.
+		// Legacy queue snapshots are replay-only. Recover an existing
+		// receipt before fencing a stale writer, without appending a refusal.
 		if prior.is_none()
-			&& (before.requires_lifecycle_writer() || command.change.requires_lifecycle_writer())
+			&& let journal::Change::ItemsAdvanced(progress) = &command.change
+			&& matches!(&progress.queues, journal::QueueDeltas::Legacy(queues) if !queues.is_empty())
 		{
 			return Err(Error::Conflict(
-				"Subnode Journal requires a lifecycle-capable writer".into(),
+				"Legacy queue snapshots are replay-only".into(),
 			));
 		}
-		let (event, notices) = match journal::decide(&before, command)
+		let (event, notices, effects, after) = match journal::decide(&before, command)
 			.map_err(|reason| Error::Invalid(format!("Invalid Journal command: {reason:?}")))?
 		{
-			Decision::Accepted { event, notices } => (event, notices),
-			Decision::Refused { event, .. } => (event, vec![]),
+			Decision::Accepted {
+				state,
+				event,
+				notices,
+				effects,
+			} => (event, notices, effects, *state),
+			Decision::Refused { event, .. } => {
+				let mut after = before.clone();
+				after.apply(&event).map_err(|reason| {
+					Error::Internal(format!("Invalid decided event: {reason:?}"))
+				})?;
+				(event, vec![], vec![], after)
+			}
 			Decision::Duplicate => {
 				return events
 					.into_iter()
@@ -180,10 +192,6 @@ impl Stream {
 					.ok_or_else(|| Error::Internal("Missing Journal receipt".into()));
 			}
 		};
-		let mut after = before.clone();
-		after
-			.apply(&event)
-			.map_err(|reason| Error::Internal(format!("Invalid decided event: {reason:?}")))?;
 		let row = JournalEvent {
 			subnode: self.subnode,
 			tenant: self.tenant.clone(),
@@ -199,7 +207,7 @@ impl Stream {
 			batch::insert(tx, &row).await?;
 			self.project(tx, &before, &after).await?;
 		}
-		Ok(Append::Written(event, notices))
+		Ok(Append::Written(event, notices, effects))
 	}
 
 	async fn project(

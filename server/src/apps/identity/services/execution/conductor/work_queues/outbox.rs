@@ -100,17 +100,24 @@ pub(super) fn collect_pending_recipients(exec: &ItemExecution, referenced: &mut 
 	}
 }
 
-/// Clears held outbox metadata when a Card or queue stops cleanly.
-pub(super) fn clear_on_stop(exec: &mut ItemExecution) {
-	exec.pending_notices.clear();
-	exec.files.clear();
-	exec.delivered_files.clear();
+/// Clears held outbox metadata on progress when a Card or queue stops cleanly.
+pub(super) fn clear_progress_on_stop(prog: &mut super::ItemExecutionProgress) {
+	prog.pending_notices.clear();
+	prog.files.clear();
+	prog.delivered_files.clear();
 	// Keep the history of actual deliveries and decisions. A stopped
 	// queue must never attempt to send an outstanding result again.
-	exec.deliveries.retain(|_, d| {
+	prog.deliveries.retain(|_, d| {
 		d.waiting_for_evidence = false;
 		d.delivered()
 	});
+}
+
+#[cfg(test)]
+pub(super) fn clear_on_stop(exec: &mut ItemExecution) {
+	let mut prog = super::ItemExecutionProgress::from_execution(exec);
+	clear_progress_on_stop(&mut prog);
+	prog.apply_to(exec);
 }
 
 /// Surfaces a non-sensitive delivery wait/blocker summary in Graph View without
@@ -679,12 +686,12 @@ async fn inspect_recipient(
 }
 
 fn push_unique_event(
-	exec: &mut ItemExecution,
+	prog: &mut super::ItemExecutionProgress,
 	operation: &str,
 	to: Option<&str>,
 	error: Option<&str>,
 ) -> bool {
-	let already = exec.history.iter().rev().any(|e| {
+	let already = prog.history.iter().rev().any(|e| {
 		e.operation == operation
 			&& e.to.as_deref() == to
 			&& (error.is_none() || e.reason.as_deref() == error)
@@ -692,7 +699,8 @@ fn push_unique_event(
 	if already {
 		return false;
 	}
-	exec.push_event(
+	super::push_progress_event(
+		prog,
 		operation,
 		None,
 		to.map(str::to_owned),
@@ -712,49 +720,52 @@ fn hold_pending_notice(
 	messages: &[String],
 	blocker: &'static str,
 ) -> bool {
-	let Some(exec) = state
-		.runtime
-		.queues
-		.get_mut(queue_name)
-		.and_then(|q| q.executions.get_mut(item_id))
-	else {
+	let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) else {
 		return false;
 	};
-	let mut changed = false;
-	if !exec
-		.pending_notices
-		.iter()
-		.any(|p| p.recipient.as_deref() == recipient && p.messages == messages)
-	{
-		exec.pending_notices.push(PendingItemNotice {
-			recipient: recipient.map(str::to_owned),
-			messages: messages.to_vec(),
-		});
-		changed = true;
-	}
-	for d in exec.deliveries.values_mut() {
-		if recipient.is_some_and(|who| d.recipient == who)
-			&& !d.delivered()
-			&& !d.waiting_for_evidence
-		{
-			d.waiting_for_evidence = true;
-			changed = true;
-		}
-	}
-	if recipient.is_some() {
-		changed |= push_unique_event(exec, "delivery_blocked", recipient, Some(blocker));
-	}
-	changed
+	queue_rt
+		.update_progress(item_id, |prog| {
+			let mut changed = false;
+			if !prog
+				.pending_notices
+				.iter()
+				.any(|p| p.recipient.as_deref() == recipient && p.messages == messages)
+			{
+				prog.pending_notices.push(PendingItemNotice {
+					recipient: recipient.map(str::to_owned),
+					messages: messages.to_vec(),
+				});
+				changed = true;
+			}
+			for d in prog.deliveries.values_mut() {
+				if recipient.is_some_and(|who| d.recipient == who)
+					&& !d.delivered()
+					&& !d.waiting_for_evidence
+				{
+					d.waiting_for_evidence = true;
+					changed = true;
+				}
+			}
+			if recipient.is_some() {
+				changed |= push_unique_event(prog, "delivery_blocked", recipient, Some(blocker));
+			}
+			changed
+		})
+		.unwrap_or(false)
 }
 
-fn remove_pending_notice(exec: &mut ItemExecution, recipient: Option<&str>, messages: &[String]) {
-	let before = exec.pending_notices.len();
-	exec.pending_notices
+fn remove_pending_notice(
+	prog: &mut super::ItemExecutionProgress,
+	recipient: Option<&str>,
+	messages: &[String],
+) {
+	let before = prog.pending_notices.len();
+	prog.pending_notices
 		.retain(|p| !(p.recipient.as_deref() == recipient && p.messages == messages));
-	if exec.pending_notices.len() == before
+	if prog.pending_notices.len() == before
 		&& let Some(who) = recipient
 	{
-		exec.pending_notices
+		prog.pending_notices
 			.retain(|p| p.recipient.as_deref() != Some(who));
 	}
 }
@@ -768,17 +779,15 @@ fn bind_item_deliveries(
 	message: Uuid,
 ) {
 	let _ = runtime.work.take_released_results(who);
-	if let Some(exec) = runtime
-		.queues
-		.get_mut(queue_name)
-		.and_then(|q| q.executions.get_mut(item_id))
-	{
-		for d in exec.deliveries.values_mut() {
-			if d.recipient == who && !d.delivered() {
-				d.destination = Destination::Member { task, message };
-				d.waiting_for_evidence = false;
+	if let Some(queue_rt) = runtime.queues.get_mut(queue_name) {
+		queue_rt.update_progress(item_id, |prog| {
+			for d in prog.deliveries.values_mut() {
+				if d.recipient == who && !d.delivered() {
+					d.destination = Destination::Member { task, message };
+					d.waiting_for_evidence = false;
+				}
 			}
-		}
+		});
 	}
 }
 
@@ -938,17 +947,15 @@ async fn deliver_member_notice_with_attachments(
 		Ok(()) => {
 			tx.release_savepoint("wq_outbox_deliver").await?;
 			if let Some(item) = target_scope.item_id {
-				if let Some(exec) = state
-					.runtime
-					.queues
-					.get_mut(target_scope.queue_name)
-					.and_then(|q| q.executions.get_mut(item))
-					&& let Some(sent) = exec.files.remove(&who)
-				{
-					exec.delivered_files
-						.entry(who.clone())
-						.or_default()
-						.extend(sent);
+				if let Some(queue_rt) = state.runtime.queues.get_mut(target_scope.queue_name) {
+					queue_rt.update_progress(item, |prog| {
+						if let Some(sent) = prog.files.remove(&who) {
+							prog.delivered_files
+								.entry(who.clone())
+								.or_default()
+								.extend(sent);
+						}
+					});
 				}
 				let msg_id = Message::keyed_id(member.thread_id, &key);
 				bind_item_deliveries(
@@ -1107,14 +1114,11 @@ async fn process_one_item_notice(
 		.await?
 		{
 			None => {
-				if let Some(exec) = state
-					.runtime
-					.queues
-					.get_mut(queue_name)
-					.and_then(|q| q.executions.get_mut(item_id))
-				{
-					remove_pending_notice(exec, None, &messages);
-					push_unique_event(exec, "deliver", None, None);
+				if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
+					queue_rt.update_progress(item_id, |prog| {
+						remove_pending_notice(prog, None, &messages);
+						push_unique_event(prog, "deliver", None, None);
+					});
 				}
 				Ok(true)
 			}
@@ -1152,14 +1156,11 @@ async fn process_one_item_notice(
 
 	// Never deliver a duplicate when the ledger already confirms all deliveries for `who`.
 	if item_already_delivered_in_ledger(&mut **tx, state, queue_name, item_id, &who).await? {
-		if let Some(exec) = state
-			.runtime
-			.queues
-			.get_mut(queue_name)
-			.and_then(|q| q.executions.get_mut(item_id))
-		{
-			remove_pending_notice(exec, Some(&who), &notice.messages);
-			push_unique_event(exec, "deliver", Some(&who), None);
+		if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
+			queue_rt.update_progress(item_id, |prog| {
+				remove_pending_notice(prog, Some(&who), &notice.messages);
+				push_unique_event(prog, "deliver", Some(&who), None);
+			});
 		}
 		return Ok(true);
 	}
@@ -1187,14 +1188,11 @@ async fn process_one_item_notice(
 			.await
 			{
 				Ok(_) => {
-					if let Some(exec) = state
-						.runtime
-						.queues
-						.get_mut(queue_name)
-						.and_then(|q| q.executions.get_mut(item_id))
-					{
-						remove_pending_notice(exec, Some(&who), &messages);
-						push_unique_event(exec, "deliver", Some(&who), None);
+					if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
+						queue_rt.update_progress(item_id, |prog| {
+							remove_pending_notice(prog, Some(&who), &messages);
+							push_unique_event(prog, "deliver", Some(&who), None);
+						});
 					}
 					Ok(true)
 				}
@@ -1491,13 +1489,14 @@ async fn legacy_recovery_body(
 }
 
 fn ensure_legacy_waiting_delivery(
-	exec: &mut ItemExecution,
+	exec: &ItemExecution,
+	prog: &mut super::ItemExecutionProgress,
 	recipient: &str,
 	expected_task: Option<Uuid>,
 	ledger: &LedgerIndex,
 	item_id: &str,
 ) -> Option<(Uuid, Option<Uuid>)> {
-	if let Some((&id, d)) = exec
+	if let Some((&id, d)) = prog
 		.deliveries
 		.iter()
 		.find(|(_, d)| d.recipient == recipient)
@@ -1505,7 +1504,7 @@ fn ensure_legacy_waiting_delivery(
 		return match &d.destination {
 			Destination::Waiting => Some((id, None)),
 			Destination::Member { task, message } => {
-				if ledger.has_member(*task, *message) && !exec.files.contains_key(recipient) {
+				if ledger.has_member(*task, *message) && !prog.files.contains_key(recipient) {
 					None
 				} else {
 					Some((id, Some(*message)))
@@ -1515,7 +1514,7 @@ fn ensure_legacy_waiting_delivery(
 		};
 	}
 	if legacy_deliver_recipients(exec).contains(recipient)
-		&& (exec.files.contains_key(recipient)
+		&& (prog.files.contains_key(recipient)
 			|| !ledger.has_legacy_item_task(item_id, expected_task))
 	{
 		let id = Uuid::new_v4();
@@ -1524,7 +1523,7 @@ fn ensure_legacy_waiting_delivery(
 			deliveries::legacy_requests(exec, recipient),
 		);
 		delivery.waiting_for_evidence = true;
-		exec.deliveries.insert(id, delivery);
+		prog.deliveries.insert(id, delivery);
 		return Some((id, None));
 	}
 	None
@@ -1575,18 +1574,38 @@ async fn recover_legacy_item(
 		}
 		let expected_task = seat_member(&state.runtime, &recipient).map(|m| m.task);
 		let pair = {
-			let exec = state
+			let Some(exec_ro) = state
 				.runtime
 				.queues
-				.get_mut(queue_name)
-				.and_then(|q| q.executions.get_mut(item_id));
-			let Some(exec) = exec else {
+				.get(queue_name)
+				.and_then(|q| q.executions.get(item_id))
+				.cloned()
+			else {
 				continue;
 			};
-			let before = exec.deliveries.len();
-			let found =
-				ensure_legacy_waiting_delivery(exec, &recipient, expected_task, ledger, item_id);
-			if exec.deliveries.len() != before {
+			let Some((found, added)) =
+				state
+					.runtime
+					.queues
+					.get_mut(queue_name)
+					.and_then(|queue_rt| {
+						queue_rt.update_progress(item_id, |prog| {
+							let before = prog.deliveries.len();
+							let found = ensure_legacy_waiting_delivery(
+								&exec_ro,
+								prog,
+								&recipient,
+								expected_task,
+								ledger,
+								item_id,
+							);
+							(found, prog.deliveries.len() != before)
+						})
+					})
+			else {
+				continue;
+			};
+			if added {
 				changed = true;
 			}
 			found
@@ -1596,16 +1615,21 @@ async fn recover_legacy_item(
 		};
 		// Reset unverified Member binding back to Waiting while holding in outbox so
 		// independent verification never credits it prematurely.
-		if let Some(exec) = state
-			.runtime
-			.queues
-			.get_mut(queue_name)
-			.and_then(|q| q.executions.get_mut(item_id))
-			&& let Some(d) = exec.deliveries.get_mut(&delivery_id)
-			&& matches!(d.destination, Destination::Member { .. })
+		if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name)
+			&& queue_rt
+				.update_progress(item_id, |prog| {
+					if let Some(d) = prog.deliveries.get_mut(&delivery_id)
+						&& matches!(d.destination, Destination::Member { .. })
+					{
+						d.destination = Destination::Waiting;
+						d.waiting_for_evidence = true;
+						true
+					} else {
+						false
+					}
+				})
+				.unwrap_or(false)
 		{
-			d.destination = Destination::Waiting;
-			d.waiting_for_evidence = true;
 			changed = true;
 		}
 		let Some(body) =

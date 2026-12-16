@@ -173,7 +173,9 @@ pub(in crate::apps::execution) async fn record(
 /// and stop/control operations deliberately do not call this method.
 pub(crate) async fn require_task_open(tx: &mut dyn TransactionExecutor, task: Uuid) -> Result<()> {
 	require_work_open(tx, "task", task).await?;
-	if crate::authorization::execution::conductor::plan::node_stops::requested(tx, task).await? {
+	if crate::authorization::execution::conductor::journal::reconcile::node_stop_requested(tx, task)
+		.await?
+	{
 		return Err(Error::Conflict(
 			"The Task Plan has requested a stop for this Task.".into(),
 		));
@@ -185,8 +187,10 @@ pub(crate) async fn require_grant_open(
 	grant: Uuid,
 ) -> Result<()> {
 	require_work_open(tx, "grant", grant).await?;
-	if crate::authorization::execution::conductor::plan::node_stops::requested_for_grant(tx, grant)
-		.await?
+	if crate::authorization::execution::conductor::journal::reconcile::node_stop_requested_for_grant(
+		tx, grant,
+	)
+	.await?
 	{
 		return Err(Error::Conflict(
 			"The Task Plan has requested a stop for this Task.".into(),

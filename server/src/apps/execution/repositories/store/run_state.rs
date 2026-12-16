@@ -239,6 +239,13 @@ impl Store {
 			// Before the first event; see `lock_end`.
 			crate::apps::execution::repositories::subnodes::lock_for_end(&mut tx, m.id).await?;
 			crate::apps::execution::models::HumanRequest::close_for_run(tx.as_mut(), m.id).await?;
+			crate::authorization::execution::conductor::journal::record_run_ended_in(
+				&mut *tx,
+				m.id,
+				m.task_id,
+				state.phase(),
+			)
+			.await?;
 			crate::apps::execution::models::Invocation::close_unrecorded(tx.as_mut(), m.id, false)
 				.await?;
 		}
