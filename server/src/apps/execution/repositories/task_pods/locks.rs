@@ -95,3 +95,39 @@ pub(crate) async fn lock_for_finalization(
 	layers(&mut *tx, space, task.id, true).await?;
 	Ok(())
 }
+
+/// A Space purge cascades beyond live placements, including retained Layers
+/// with no Pod. Reserve the whole deletion set before the first Runner call.
+pub(super) async fn space_rows(
+	tx: &mut dyn TransactionExecutor,
+	space: Uuid,
+	tables: &[&'static str],
+) -> Result<()> {
+	for &table in tables {
+		query_scalar::<Uuid>(
+			&Query::select()
+				.column("id")
+				.from(table)
+				.and_where(Expr::col("scratch_space_id").eq(Expr::value(space)))
+				.order_by("id", Order::Asc)
+				.lock(LockType::Update)
+				.lock_behavior(LockBehavior::Nowait)
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_all(&mut *tx)
+		.await?;
+	}
+	Ok(())
+}
+
+pub(super) async fn versions(tx: &mut dyn TransactionExecutor, space: Uuid) -> Result<()> {
+	space_rows(
+		tx,
+		space,
+		&[
+			"execution_space_base_versions",
+			"execution_space_base_blobs",
+		],
+	)
+	.await
+}

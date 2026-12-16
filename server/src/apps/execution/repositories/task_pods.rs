@@ -1493,135 +1493,8 @@ pub(crate) async fn bound_runner(
 	Ok(runner)
 }
 
-async fn place_for_wipe(
-	store: &Store,
-	tx: &mut crate::database::native::Transaction,
-	tenant: &str,
-	prior: &TaskPlacement,
-	settings: &mut ExecutionPodSettings,
-	policy: &aidash_domain::scratch::execution_pod::PodCapacityPolicy,
-) -> Result<Option<TaskPlacement>> {
-	let effective = crate::apps::identity::repositories::execution_settings::task_pod_capacity(
-		&mut **tx, tenant, policy,
-	)
-	.await?;
-	settings.task_capacity = Some(effective.capacity);
-	settings.task_reservation = effective.reservation;
-	place(
-		store,
-		tx,
-		tenant,
-		prior.scratch_space_id,
-		prior.fence.task_id,
-		settings,
-	)
-	.await
-}
-
-/// Resume each retained layer through ordinary placement. Receipts let a wipe
-/// progress across more stopped layers than the Space can run at once.
-pub(crate) async fn wipe_thread(
-	store: &Store,
-	tenant: &str,
-	space: Uuid,
-	thread: Uuid,
-	ticket: &str,
-	deleted: bool,
-	budget: &ExecutionPodSettings,
-) -> Result<()> {
-	use aidash_application::tenancy::TenancyScope;
-	if deleted {
-		use reinhardt::query::{
-			Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
-		};
-		let mut tx = store
-			.control_pool
-			.begin(&TenancyScope::tenant(tenant)?)
-			.await?;
-		lock_space(&mut *tx, tenant, space).await?;
-		let tasks = Query::select()
-			.column("id")
-			.from("tasks")
-			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
-			.to_owned();
-		let owned = crate::database::native::query_scalar::<Uuid>(
-			&Query::select()
-				.column("task_id")
-				.from("execution_task_layers")
-				.and_where(Expr::col("scratch_space_id").eq(Expr::value(space)))
-				.and_where(Expr::col("task_id").in_subquery(tasks))
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_all(&mut *tx)
-		.await?;
-		for task in owned {
-			inspection::purge(store, &mut *tx, tenant, space, task, false).await?;
-		}
-		tx.commit().await?;
-	}
-	bases::remove_thread(store, tenant, space, thread).await?;
-	let reader = crate::bootstrap::operation_runner(store)?;
-	let external =
-		|error: aidash_application::ports::capabilities::execution_pod::ExecutionPodError| {
-			Error::from(error)
-		};
-	for prior in lookup(store, Some(space), None, None).await? {
-		if reader
-			.thread_wipe_confirmed(&prior, thread, ticket)
-			.await
-			.map_err(external)?
-		{
-			continue;
-		}
-		let mut tx = store
-			.control_pool
-			.begin(&TenancyScope::tenant(tenant)?)
-			.await?;
-		let policy = &store
-			.in_process
-			.get()
-			.ok_or_else(|| Error::Conflict("no execution policy".into()))?
-			.config
-			.scratch_policy
-			.task_pods;
-		let mut settings = budget.clone();
-		let Some(binding) =
-			place_for_wipe(store, &mut tx, tenant, &prior, &mut settings, policy).await?
-		else {
-			// Clearing a deleted Thread is not a tool call: it waits as long as
-			// it takes, and says why (#1384 decision 10).
-			let wait = waits::record(
-				&mut tx,
-				tenant,
-				space,
-				prior.fence.task_id,
-				&settings,
-				None,
-				waits::WaitKind::Budget,
-			)
-			.await?;
-			tx.commit().await?;
-			return Err(Error::TaskPodCapacityPending(
-				aidash_application::CapacityPending {
-					reason: wait.reason,
-					waited_seconds: (Utc::now() - wait.since).num_seconds().max(0) as u64,
-				},
-			));
-		};
-		settings.task_capacity = None;
-		settings.use_task_placement(&binding);
-		tx.commit().await?;
-		let writer = bound_runner(store, tenant, binding).await?;
-		aidash_application::capabilities::pod::try_ensure_staged(&writer, &settings)
-			.await
-			.map_err(external)?;
-		writer
-			.wipe_thread_layer(&settings, thread, ticket)
-			.await
-			.map_err(external)?;
-	}
-	Ok(())
-}
+mod wipe;
+pub(crate) use wipe::{ThreadWipe, wipe_thread};
 
 /// Called under the Scratch Space wipe transaction. A lost external reply leaves
 /// ownership intact, so the next attempt repeats the same generation and PVC.
@@ -1634,7 +1507,19 @@ pub(crate) async fn purge_space(
 	use aidash_application::ports::capabilities::{
 		execution_pod::ExecutionPodRuntime, runner::RunnerTransport,
 	};
-	lock_space(&mut **tx, tenant, space).await?;
+	locks::space(&mut **tx, tenant, space).await?;
+	locks::space_rows(
+		&mut **tx,
+		space,
+		&[
+			"execution_task_pods",
+			"execution_task_layers",
+			"execution_layer_checkpoints",
+			"execution_layer_captures",
+		],
+	)
+	.await?;
+	locks::versions(&mut **tx, space).await?;
 	let pods = TaskPod::objects()
 		.filter(TaskPod::field_scratch_space_id().eq(space))
 		.select_for_update()

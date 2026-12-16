@@ -318,6 +318,7 @@ pub(super) async fn purge(
 	preserve_result: bool,
 ) -> Result<()> {
 	locks::before_delete(tx, space, task).await?;
+	locks::versions(tx, space).await?;
 	let pod = TaskPod::objects()
 		.filter(TaskPod::field_scratch_space_id().eq(space))
 		.filter(TaskPod::field_task_id().eq(Some(task)))

@@ -846,19 +846,16 @@ async fn thread_wipe_cannot_publish_across_a_new_scratch_generation(
 		tx.commit().await.unwrap();
 		resume.notify_one();
 	};
-	let wipe = || {
-		wipe_thread(
-			&rig.store,
-			"acme",
-			rig.space,
-			rig.thread_id,
-			&ticket,
-			false,
-			&rig.settings,
-		)
+	let mut wipe = ThreadWipe {
+		tenant: "acme",
+		space: rig.space,
+		thread: rig.thread_id,
+		ticket: &ticket,
+		generation: 0,
+		deleted: false,
 	};
 	let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-		tokio::join!(wipe(), advance)
+		tokio::join!(wipe_thread(&rig.store, &wipe, Some(&rig.settings)), advance)
 	})
 	.await
 	.unwrap();
@@ -880,8 +877,11 @@ async fn thread_wipe_cannot_publish_across_a_new_scratch_generation(
 		(version.digest, pending)
 	};
 	assert_eq!(current().await, (before.to_string(), true));
-	wipe().await.unwrap();
+	wipe.generation = 1;
+	wipe_thread(&rig.store, &wipe, Some(&rig.settings))
+		.await
+		.unwrap();
 	let retained = SpaceBaseManifest::new([(kept, digest)].into()).unwrap();
 	let expected = Digest::from_bytes(Sha256::digest(retained.canonical_bytes()).into());
-	assert_eq!(current().await.0, expected.to_string());
+	assert_eq!(current().await, (expected.to_string(), false));
 }
