@@ -312,3 +312,60 @@ async fn confirmed_cluster_shortage_records_a_wait_without_allocating(
 	.await
 	.expect("capacity check did not finish");
 }
+
+// PostgreSQL splits the single bigint advisory key across two unsigned OIDs.
+// Match the entire key: the dispatcher can own many other advisories, including
+// the event sequence, on the same backend.
+fn advisory(key: SimpleExpr, granted: bool) -> reinhardt::query::SelectStatement {
+	Query::select()
+		.column("pid")
+		.from("pg_locks")
+		.and_where(Expr::col("locktype").eq("advisory"))
+		.and_where(Expr::col("granted").eq(granted))
+		.and_where(Expr::cust("objsubid = 1"))
+		.and_where(Expr::cust("((classid::bigint << 32) | objid::bigint)").eq(key))
+		.and_where(
+			Expr::col("pid").in_subquery(
+				Query::select()
+					.column("pid")
+					.from("pg_stat_activity")
+					.and_where(Expr::cust("datname = current_database()"))
+					.to_owned(),
+			),
+		)
+		.to_owned()
+}
+
+async fn holds_event_lock(observer: &Pool, writer: i32) -> bool {
+	let sql = advisory(Expr::value(71_003_201_i64).into(), true)
+		.and_where(Expr::col("pid").eq(writer))
+		.to_string(PostgresQueryBuilder);
+	native::query_scalar::<i32>(&sql)
+		.scalar_optional(observer.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap()
+		.is_some()
+}
+
+async fn assert_released(observer: &Pool, pids: &[i32]) {
+	let sql = Query::select()
+		.column("pid")
+		.from("pg_stat_activity")
+		.and_where(Expr::cust("datname = current_database()"))
+		.and_where(Expr::col("pid").is_in(pids.iter().copied()))
+		.and_where(Expr::col("xact_start").is_not_null())
+		.and_where(Expr::cust("pid <> pg_backend_pid()"))
+		.to_string(PostgresQueryBuilder);
+	// Returning a cancelled statement to the pool can finish its rollback
+	// asynchronously. Do not leave a waiter alive even on the red path.
+	while native::query_scalar::<i32>(&sql)
+		.scalar_optional(observer.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap()
+		.is_some()
+	{
+		tokio::task::yield_now().await;
+	}
+}
+
+mod placement;
