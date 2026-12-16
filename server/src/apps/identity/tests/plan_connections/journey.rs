@@ -565,6 +565,148 @@ async fn a_plan_refresh_has_two_attempts_and_one_accepted_response(
 	fixture.cleanup().await;
 }
 
+/// The Plan adapter must forward the provider's counts unchanged. The fixture
+/// supplies an exact 99.99% boundary across two unequal previous inputs.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_plan_run_separates_previous_input_reuse_from_all_input_hits(
+	#[from(parts)] parts: Parts,
+	#[future(awt)]
+	#[from(journey_application)]
+	#[with(parts.clone())]
+	application: common::ApplicationFixture,
+) {
+	use aidash_domain::{
+		RunPhase,
+		projection::rollout::{Features, Route},
+		registry::EntityRef,
+	};
+	use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
+
+	let fixture = Fixture::new(application, parts);
+	let (status, context) = map(&fixture, "browser-a", "alice").await;
+	assert_eq!(status, 200);
+	connect(&fixture, "browser-a", &context).await;
+	let model_id = "gpt-journey-prefix";
+	let openai = MockServiceWorker::new();
+	openai.start().await;
+	aidash_integrations::inference::responses::plan_endpoint_for_test::redirect(
+		model_id,
+		&openai.url(),
+	);
+	const LOOKUPS: [&str; 2] = ["skill_list", "agent_discover"];
+	openai.handle(rest::post("/responses").respond_with(|request| {
+		let body: Value = request.body_json().unwrap();
+		let turn = body["input"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.filter(|item| item["type"] == "function_call_output")
+			.count();
+		let output = if let Some(name) = LOOKUPS.get(turn) {
+			json!([{"type":"function_call","namespace":"aidash","call_id":format!("call-{turn}"),
+				"name":name,"arguments":"{}"}])
+		} else {
+			json!([{"type":"message","content":[{"type":"output_text","text":"Both checked."}]}])
+		};
+		let (input, read) = [(29_000, 0), (31_000, 28_997), (33_000, 30_997)][turn];
+		let completed = json!({"type":"response.completed","response":{"status":"completed","output":output,
+			"usage":{"input_tokens":input,"input_tokens_details":{"cached_tokens":read},"output_tokens":9}}});
+		MockResponse::text(format!("data: {completed}\n\n"))
+			.with_header("content-type", "text/event-stream")
+	}));
+	let worker = start_plan_worker(&fixture, model_id).await;
+	// Pin before the first dispatch without changing the process environment.
+	let store = &fixture.f.store;
+	let owner = Uuid::new_v4();
+	let mut run = store.lease_run(owner, 120).await.unwrap().unwrap();
+	run.context.pin_native_cache(
+		&[Route {
+			model: EntityRef {
+				id: "allowance-model".into(),
+				version: "1.0.0".into(),
+			},
+			features: Features {
+				rendering: true,
+				on_demand_service_guidance: true,
+				tool_results: true,
+				..Default::default()
+			},
+		}],
+		1,
+	);
+	assert!(run.context.cache_features().rendering);
+	store
+		.save_run(&TEST_FIXTURE, &run, owner, "execution.fixture")
+		.await
+		.unwrap();
+	store
+		.release_lease(&TEST_FIXTURE, run.id, owner)
+		.await
+		.unwrap();
+	for _ in 0..16 {
+		worker.worker_once().await.unwrap();
+		run = store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+		if run.phase() == RunPhase::Completed {
+			break;
+		}
+	}
+	assert_eq!(run.phase(), RunPhase::Completed, "{run:?}");
+
+	let posts = openai.calls_to("/responses").all();
+	assert_eq!(posts.len(), 3);
+	let session = &posts[0].headers["session-id"];
+	assert!(!session.is_empty());
+	let bodies: Vec<Value> = posts
+		.iter()
+		.map(|post| {
+			assert_eq!(&post.headers["session-id"], session);
+			let body: Value = post.body_json().unwrap();
+			assert_eq!(body["prompt_cache_key"], json!(session));
+			body
+		})
+		.collect();
+	assert_eq!(bodies[0]["input"][0]["role"], "developer");
+	let namespace = &bodies[0]["tools"][0];
+	assert_eq!(namespace["type"], "namespace");
+	assert_eq!(namespace["name"], "aidash");
+	let tools = namespace["tools"].as_array().unwrap();
+	for name in LOOKUPS {
+		assert!(tools.iter().any(|tool| tool["name"] == name));
+	}
+	for pair in bodies.windows(2) {
+		assert_eq!(pair[0]["tools"], pair[1]["tools"]);
+		assert_eq!(pair[0]["instructions"], pair[1]["instructions"]);
+		let first = pair[0]["input"].as_array().unwrap();
+		let next = pair[1]["input"].as_array().unwrap();
+		assert!(next.len() > first.len() && next.starts_with(first));
+	}
+	let response = send(
+		&fixture,
+		"browser-a",
+		&context,
+		"GET",
+		&format!(
+			"/api/tenants/alpha/cache-diagnostics?run={}&purpose=main",
+			run.id
+		),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(response.status(), 200, "{}", json_body(&response));
+	let report = &json_body(&response)["overall"];
+	assert_eq!(report["attempts"], 3);
+	assert_eq!(report["diagnostics"], 3);
+	assert_eq!(report["preservation"]["verdict"], "pass");
+	assert_eq!(report["previous_input"]["numerator"], 59_994);
+	assert_eq!(report["previous_input"]["denominator"], 60_000);
+	assert_eq!(report["previous_input"]["verdict"], "pass");
+	assert_eq!(report["hit"]["numerator"], 59_994);
+	assert_eq!(report["hit"]["denominator"], 93_000);
+	assert_eq!(report["hit"]["verdict"], "miss");
+	fixture.cleanup().await;
+}
+
 /// An exhausted plan allowance does not fail the Run (ADR 0129): the worker
 /// that meets OpenAI's `subscription_sharing_usage_limit_exceeded` puts the
 /// Run in an Outage Wait on the plan's usage limit that checks again in an
