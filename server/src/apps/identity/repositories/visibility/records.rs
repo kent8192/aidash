@@ -120,8 +120,8 @@ impl ThreadRecordScope for Reads<'_> {
 			.map(Some)
 			.map_err(Into::into)
 	}
-	async fn person_visible_task(&mut self, row: &Task) -> Result<bool> {
-		Box::pin(self.access.person_visible_task(row))
+	async fn task_visible(&mut self, row: &Task) -> Result<bool> {
+		Box::pin(self.access.task_visible(row))
 			.await
 			.map_err(Into::into)
 	}
@@ -132,8 +132,8 @@ impl ThreadRecordScope for Reads<'_> {
 	) -> Result<Vec<aidash_domain::media::MessageAttachment>> {
 		super::attachment_metadata(self.access, thread, messages).await
 	}
-	async fn person_visible_message(&mut self, row: &Message) -> Result<bool> {
-		Box::pin(self.access.person_visible_message(row))
+	async fn message_visible(&mut self, row: &Message) -> Result<bool> {
+		Box::pin(self.access.message_visible(row))
 			.await
 			.map_err(Into::into)
 	}
@@ -403,12 +403,12 @@ impl ChildSummaryScope for Reads<'_> {
 	async fn visible(
 		&mut self,
 		thread: &Resource,
-		_thread_id: Uuid,
+		thread_id: Uuid,
 		id: Uuid,
 		created_by: &str,
 	) -> Result<bool> {
 		self.access
-			.person_visible_task_summary(thread, id, created_by)
+			.task_summary_visible(thread, thread_id, id, created_by)
 			.await
 			.map_err(Into::into)
 	}

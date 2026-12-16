@@ -83,8 +83,8 @@ impl ThreadProjection for Reads<'_> {
 			.map(Some)
 			.map_err(Into::into)
 	}
-	async fn person_visible_task(&mut self, row: &Task) -> Result<bool> {
-		Box::pin(self.access.person_visible_task(row))
+	async fn task_visible(&mut self, row: &Task) -> Result<bool> {
+		Box::pin(self.access.task_visible(row))
 			.await
 			.map_err(Into::into)
 	}
@@ -95,8 +95,8 @@ impl ThreadProjection for Reads<'_> {
 	) -> Result<Vec<aidash_domain::media::MessageAttachment>> {
 		super::attachment_metadata(self.access, thread, messages).await
 	}
-	async fn person_visible_message(&mut self, row: &Message) -> Result<bool> {
-		Box::pin(self.access.person_visible_message(row))
+	async fn message_visible(&mut self, row: &Message) -> Result<bool> {
+		Box::pin(self.access.message_visible(row))
 			.await
 			.map_err(Into::into)
 	}

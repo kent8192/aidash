@@ -97,6 +97,10 @@ struct StateRows {
 	remote_outputs: Loaded<Output, Vec<Uuid>>,
 	runs: BTreeMap<Recorded, domain::RunMetadata>,
 	sources: BTreeMap<Uuid, Vec<RecordedRead>>,
+	/// Each page Run's Run Inputs and outputs, so a walk of the page asks once.
+	ledgers: BTreeMap<Uuid, aidash_domain::provenance::Ledger>,
+	/// Recorded producers of every source a page Run read.
+	publication_producers: BTreeMap<(String, Uuid), Uuid>,
 	registry_reads: BTreeMap<Uuid, Vec<StateRegistryRead>>,
 	definitions: Loaded<(String, String), Value>,
 	catalog_restrictions: Option<NodeEntries<Option<Value>>>,
@@ -402,6 +406,9 @@ enum StateBatchRow {
 	Definition(StateDefinition),
 	Human(domain::HumanRequest),
 	Source(StateSource),
+	RunInput(StateRunInput),
+	OwnOutput(StateRunOutput),
+	Publication(StatePublication),
 	DriveSource(StateDriveSource),
 	Registry(StateRegistryRead),
 	Remote(StateRemoteRead),
@@ -419,6 +426,21 @@ struct StateRunOutput {
 	resource_kind: String,
 	resource_id: Uuid,
 	run_id: Uuid,
+}
+
+#[derive(Deserialize)]
+struct StateRunInput {
+	run_id: Uuid,
+	resource_kind: String,
+	resource_id: Uuid,
+	walk: String,
+}
+
+#[derive(Deserialize)]
+struct StatePublication {
+	resource_kind: String,
+	resource_id: Uuid,
+	producer_run_id: Uuid,
 }
 
 #[derive(Deserialize)]
@@ -629,6 +651,33 @@ impl Access {
 		self.current_state_rows()?.sources.get(&run).cloned()
 	}
 
+	/// The page Run's ledger, loaded with the page. `None` for a Run outside it.
+	pub(crate) fn state_ledger(&mut self, run: Uuid) -> Option<aidash_domain::provenance::Ledger> {
+		self.current_state_rows()?.ledgers.get(&run).cloned()
+	}
+
+	/// The recorded producers of a page Run's sources. `None` for a Run outside
+	/// the page, whose sources were not loaded.
+	pub(crate) fn state_publication_producers(
+		&mut self,
+		run: Uuid,
+		sources: &[RecordedRead],
+	) -> Option<BTreeMap<(String, Uuid), Uuid>> {
+		let rows = self.current_state_rows()?;
+		rows.ledgers.get(&run)?;
+		Some(
+			sources
+				.iter()
+				.filter_map(|(_, kind, id)| {
+					let key = (kind.clone(), *id);
+					rows.publication_producers
+						.get(&key)
+						.map(|producer| (key, *producer))
+				})
+				.collect(),
+		)
+	}
+
 	pub(crate) fn begin_state_registry_preload(&mut self) {
 		self.read_lookups.state = Some(StateRows {
 			authority: self.authority_context(),
@@ -642,6 +691,8 @@ impl Access {
 			remote_outputs: Loaded::default(),
 			runs: BTreeMap::new(),
 			sources: BTreeMap::new(),
+			ledgers: BTreeMap::new(),
+			publication_producers: BTreeMap::new(),
 			registry_reads: BTreeMap::new(),
 			definitions: Loaded::default(),
 			catalog_restrictions: None,
@@ -1104,9 +1155,40 @@ impl Access {
 			("task_executions", "snapshot", "id"),
 			("core_run_scopes", "core", "run_id"),
 			("semantic_run_reads", "semantic", "run_id"),
+			("authorization_run_inputs", "run_input", "run_id"),
+			("authorization_run_outputs", "own_output", "run_id"),
 		] {
 			query.union_all(selection(table, kind, id_column, &run_ids));
 		}
+		// The producers of what these Runs read, for the Read Recheck walk.
+		let mut publications = Query::select();
+		publications
+			.expr_as(
+				Expr::value("publication").cast_as("text"),
+				Alias::new("kind"),
+			)
+			.expr_as(
+				SimpleExpr::FunctionCall("to_jsonb".into_iden(), vec![Expr::col("item").into()]),
+				Alias::new("row"),
+			)
+			.from_as(Alias::new("authorization_publications"), Alias::new("item"))
+			.and_where(
+				Expr::col((Alias::new("item"), Alias::new("tenant")))
+					.eq(Expr::value(&self.identity.tenant)),
+			)
+			.and_where(Expr::col((Alias::new("item"), Alias::new("producer_run_id"))).is_not_null())
+			.and_where(
+				Expr::col((Alias::new("item"), Alias::new("resource_id"))).in_subquery(
+					Query::select()
+						.column(Alias::new("resource_id"))
+						.from(Alias::new("authorization_run_reads"))
+						.and_where(
+							Expr::col("run_id").is_in(run_ids.iter().copied().map(Expr::value)),
+						)
+						.to_owned(),
+				),
+			);
+		query.union_all(publications);
 		let mut received_query = selection(
 			"authorization_remote_admissions",
 			"received",
@@ -1226,6 +1308,9 @@ impl Access {
 			Vec::new(),
 			Vec::new(),
 		);
+		let mut run_inputs: Vec<StateRunInput> = Vec::new();
+		let mut own_outputs: Vec<StateRunOutput> = Vec::new();
+		let mut publication_producers = BTreeMap::new();
 		for row in batch {
 			match row {
 				StateBatchRow::Task(row) => tasks.push(row),
@@ -1234,6 +1319,12 @@ impl Access {
 				StateBatchRow::Definition(row) => early_rows.push(row),
 				StateBatchRow::Human(row) => humans.push(row),
 				StateBatchRow::Source(row) => sources.push(row),
+				StateBatchRow::RunInput(row) => run_inputs.push(row),
+				StateBatchRow::OwnOutput(row) => own_outputs.push(row),
+				StateBatchRow::Publication(row) => {
+					publication_producers
+						.insert((row.resource_kind, row.resource_id), row.producer_run_id);
+				}
 				StateBatchRow::DriveSource(row) => sources.push(StateSource {
 					run_id: row.run_id,
 					thread_id: row.thread_id,
@@ -1363,6 +1454,24 @@ impl Access {
 				.map(|run| ((run.id, run.thread_id), run.clone()))
 				.collect(),
 			sources: runs.iter().map(|run| (run.id, Vec::new())).collect(),
+			ledgers: runs
+				.iter()
+				.map(|run| {
+					let inputs = run_inputs
+						.iter()
+						.filter(|row| row.run_id == run.id)
+						.map(|row| (row.resource_kind.clone(), row.resource_id, row.walk.clone()));
+					let outputs = own_outputs
+						.iter()
+						.filter(|row| row.run_id == run.id)
+						.map(|row| (row.resource_kind.clone(), row.resource_id));
+					crate::apps::identity::services::run_inputs::ledger_from_rows(
+						run.id, inputs, outputs,
+					)
+					.map(|ledger| (run.id, ledger))
+				})
+				.collect::<crate::Result<_>>()?,
+			publication_producers,
 			registry_reads: runs.iter().map(|run| (run.id, Vec::new())).collect(),
 			definitions,
 			catalog_restrictions: None,

@@ -43,7 +43,7 @@ pub async fn task_page(
 				continue;
 			}
 			scope.begin_row();
-			let visible = scope.person_visible_task(&task).await?;
+			let visible = scope.task_visible(&task).await?;
 			let silence = scope.take_row_silence();
 			if unconfirmed.settle(silence, Kind::Task, task.thread_id, visible) {
 				tasks.push(task);
@@ -162,7 +162,7 @@ pub async fn latest_visible_messages_counted(
 				continue;
 			}
 			scope.begin_row();
-			let visible = scope.person_visible_message(&message).await?;
+			let visible = scope.message_visible(&message).await?;
 			let silence = scope.take_row_silence();
 			if unconfirmed.settle(silence, Kind::Message, message.thread_id, visible) {
 				result.push(message);
@@ -218,7 +218,7 @@ pub async fn snapshot_untracked(
 			continue;
 		}
 		scope.begin_row();
-		let visible = scope.person_visible_task(&task).await?;
+		let visible = scope.task_visible(&task).await?;
 		let silence = scope.take_row_silence();
 		if unconfirmed.settle(silence, Kind::Task, task.thread_id, visible) {
 			tasks.push(task);
@@ -236,7 +236,7 @@ pub async fn snapshot_untracked(
 			continue;
 		}
 		scope.begin_row();
-		let visible = scope.person_visible_message(&message).await?;
+		let visible = scope.message_visible(&message).await?;
 		let silence = scope.take_row_silence();
 		if unconfirmed.settle(silence, Kind::Message, message.thread_id, visible) {
 			messages.push(message);

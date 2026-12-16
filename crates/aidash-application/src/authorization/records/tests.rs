@@ -192,12 +192,12 @@ impl ThreadRecordScope for Scope {
 		self.reads.push((thread, id));
 		Ok(self.found.then(|| self.event.clone()))
 	}
-	async fn person_visible_task(&mut self, row: &Task) -> Result<bool> {
+	async fn task_visible(&mut self, row: &Task) -> Result<bool> {
 		assert_eq!(row.created_by, "saved-author");
 		self.touch("task_visible")?;
 		Ok(self.visible)
 	}
-	async fn person_visible_message(&mut self, row: &Message) -> Result<bool> {
+	async fn message_visible(&mut self, row: &Message) -> Result<bool> {
 		assert_eq!(row.sender, "saved-sender");
 		self.touch("message_visible")?;
 		Ok(self.visible)
