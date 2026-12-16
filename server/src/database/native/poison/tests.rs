@@ -410,3 +410,66 @@ async fn losing_the_backend_rolls_back_the_owner(
 		.unwrap();
 	assert_eq!(label, "Default");
 }
+
+#[rstest]
+#[case::partial(false)]
+#[case::drained(true)]
+#[tokio::test]
+async fn an_orm_stream_must_finish_before_commit(
+	#[future] database: DatabaseFixture,
+	#[case] drain: bool,
+) {
+	use futures_util::StreamExt;
+	use reinhardt::query::{Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
+	let db = database.await;
+	let pool = db.pool().await;
+	let result = pool
+		.atomic_write(&TEST_FIXTURE, async |tx| {
+			let built = Query::select()
+				.expr(Expr::value(1_i32))
+				.build(PostgresQueryBuilder);
+			let mut rows = TransactionExecutor::fetch_stream_generated(tx, built, 1, None)?;
+			rows.next().await.expect("first row")?;
+			if drain {
+				assert!(rows.next().await.is_none());
+			}
+			Ok(())
+		})
+		.await;
+	assert_eq!(result.is_ok(), drain, "{result:?}");
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_cell_checkout_never_queues_behind_its_parent_or_grants_a_second_loan(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let pool = db.pool().await;
+	let mut owners = Vec::new();
+	for _ in 0..pool.usage().max {
+		owners.push(pool.begin(&TEST_FIXTURE).await.unwrap());
+	}
+	{
+		let mut attempt = Box::pin(pool.begin_in_cell(&TEST_FIXTURE));
+		let std::task::Poll::Ready(Err(error)) = futures_util::poll!(&mut attempt) else {
+			panic!("an independent checkout must report saturation immediately");
+		};
+		assert!(error.has_database_code(crate::database::fair_share::POOL_BUSY_CODE));
+	}
+	owners.pop().unwrap().rollback().await.unwrap();
+	pool.atomic_in_cell(&TEST_FIXTURE, async |_tx| {
+		let error = pool
+			.begin(&TEST_FIXTURE)
+			.await
+			.err()
+			.expect("nested checkout");
+		assert!(error.has_database_code("nested_transaction"), "{error:?}");
+		Ok(())
+	})
+	.await
+	.unwrap();
+	for owner in owners {
+		owner.rollback().await.unwrap();
+	}
+}
