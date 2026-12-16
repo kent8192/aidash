@@ -334,6 +334,27 @@ struct Item {
         self.assertEqual(static_checks.check_markers(tree.root), [])
 
 
+class AuxiliaryAuditTests(unittest.TestCase):
+    def test_unrecorded_evaluations_and_cursor_allocation_have_narrow_owners(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        other = "server/src/apps/identity/services/other.rs"
+        tree.write(static_checks.DRIVE_AUTHORITY, "lease::evaluate(&scope, node, NODE_USE)")
+        tree.write(static_checks.DECISION_WRITER, 'nextval("public.authorization_decisions_sequence_seq")')
+        tree.write("server/src/tests.rs", 'query.from("authorization_decisions_sequence_seq") // read before nextval')
+        tree.write(other, "lease::decide(scope, resource, action).await").commit()
+        self.assertEqual(static_checks.check_auxiliary_audit(tree.root), [])
+        for source in (
+            "lease::evaluate(scope, resource, action)",
+            "use authorization::lease::{decide, evaluate as check};",
+            'nextval("public.authorization_decisions_sequence_seq")',
+        ):
+            with self.subTest(source=source):
+                tree.write(other, source)
+                [error] = static_checks.check_auxiliary_audit(tree.root)
+                self.assertIn(other, error)
+
+
 class ProvenanceTests(unittest.TestCase):
     def test_provenance_must_not_load_executable_runs(self):
         tree = Tree()
