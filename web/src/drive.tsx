@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
+import { EmbeddingRetryNotice, type EmbeddingRetry } from "./embedding-retry";
 import { Button } from "./components/ui/button";
 import { Input } from "./components/ui/input";
 import { Alert, Hint, Loading, RowList } from "./components/patterns";
@@ -32,6 +33,7 @@ type DriveView = {
   can_write: boolean;
   can_administer: boolean;
   next_after: string | null;
+  index_retries?: { id: string; version: number; retry: EmbeddingRetry }[];
   index_confirmations: {
     id: string;
     version: number;
@@ -92,6 +94,7 @@ export function NodeDrive({ node }: { node: string }) {
       return apiFetch<DriveView>(`${url}?${query}`);
     },
     retry: false,
+    refetchInterval: version === undefined ? 15000 : false,
   });
   const data = drive.data;
   const actualVersion = version ?? data?.drive.head;
@@ -391,6 +394,28 @@ export function NodeDrive({ node }: { node: string }) {
               </RowList>
             </details>
           )}
+          {data.index_retries?.map((request) => (
+            <EmbeddingRetryNotice
+              key={request.retry.attempt}
+              retry={request.retry}
+              scope={{ version: request.version }}
+              busy={!!pending}
+              decide={(retry) =>
+                void act(async () => {
+                  try {
+                    await mutate({
+                      action: "decide_index_retry",
+                      id: request.id,
+                      retry,
+                    });
+                  } catch (reason) {
+                    await drive.refetch();
+                    throw reason;
+                  }
+                })
+              }
+            />
+          ))}
           {data.index_confirmations.map((request) => (
             <div key={request.id} className="flex items-center gap-2">
               <span>
