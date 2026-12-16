@@ -1849,7 +1849,7 @@ fn replay_sparse_item_progress_preserves_siblings_and_rolls_back_bad_deltas() {
 				sender_task: None,
 				change: Change::ItemsAdvanced(Box::new(ItemProgress {
 					revision: initial.revision,
-					queues: BTreeMap::from([("q".into(), queue)]),
+					queues: QueueDeltas::Legacy(BTreeMap::from([("q".into(), queue)])),
 					work: None,
 					draining: None,
 				})),
@@ -1870,7 +1870,10 @@ fn replay_sparse_item_progress_preserves_siblings_and_rolls_back_bad_deltas() {
 		let Change::ItemsAdvanced(progress) = &mut invalid.change else {
 			unreachable!()
 		};
-		let changes = &mut progress.queues.get_mut("q").unwrap().state.items;
+		let QueueDeltas::Legacy(queues) = &mut progress.queues else {
+			unreachable!()
+		};
+		let changes = &mut queues.get_mut("q").unwrap().state.items;
 		changes.first_entry().unwrap().get_mut().attempts += 1;
 		changes.insert("wrong-key".into(), rows["0"].clone());
 		let before = serde_json::to_value(&rebuilt).unwrap();
