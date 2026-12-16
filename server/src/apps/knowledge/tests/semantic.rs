@@ -982,9 +982,13 @@ enum Fault {
 	Rejected = 3,
 	/// HTTP 200 with a body that is not an embedding response.
 	Malformed = 4,
+	/// The provider has accepted this input. The test controls response delivery.
+	Delayed = 5,
 }
 #[derive(Default)]
 struct EmbeddingFault {
+	accepted: tokio::sync::Notify,
+	release: tokio::sync::Notify,
 	mode: std::sync::atomic::AtomicU8,
 	requests: std::sync::atomic::AtomicUsize,
 }
@@ -1182,12 +1186,20 @@ async fn semantic_search_accounts_for_provenance_before_calling_the_provider(
 	dispose(f, &url, &schema).await;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SwitchScenario {
+	Normal,
+	LostReply,
+	Delayed,
+}
+
 #[rstest::rstest]
-#[case::normal(false)]
-#[case::lost_paid_reply(true)]
+#[case::normal(SwitchScenario::Normal)]
+#[case::lost_paid_reply(SwitchScenario::LostReply)]
+#[case::delayed_provider_releases_job(SwitchScenario::Delayed)]
 #[tokio::test]
 async fn tenant_embedding_switch_preserves_search_until_the_replacement_is_ready(
-	#[case] lose_reply: bool,
+	#[case] scenario: SwitchScenario,
 	#[from(embedding_fault)] fault: Arc<EmbeddingFault>,
 	#[from(embeddings_router)]
 	#[with(fault.clone())]
@@ -1312,6 +1324,7 @@ async fn tenant_embedding_switch_preserves_search_until_the_replacement_is_ready
 	assert_eq!(before["matches"][0]["entry_id"], entry["id"]);
 
 	let sent = fault.requests();
+	let lose_reply = scenario == SwitchScenario::LostReply;
 	if lose_reply {
 		// The provider has received the billable input but returns no usable vector.
 		fault.set(Fault::Malformed);
@@ -1372,8 +1385,57 @@ async fn tenant_embedding_switch_preserves_search_until_the_replacement_is_ready
 		assert_eq!(admin.send("PUT", path, approval).await.0, 409);
 		assert_eq!(fault.requests(), sent + 1);
 	}
-	let worker = tokio::spawn(semantic::worker::run_reembedding(f.store.clone()));
+	let mut worker_store = f.store.clone();
+	if scenario == SwitchScenario::Delayed {
+		// A source authority and one spare for independent audit or other work.
+		worker_store.pool = sqlx::postgres::PgPoolOptions::new()
+			.max_connections(2)
+			.connect(&url)
+			.await
+			.unwrap()
+			.into();
+		fault.set(Fault::Delayed);
+	}
+	let mut workers = tokio::task::JoinSet::new();
+	workers.spawn(semantic::worker::run_reembedding(worker_store.clone()));
 	let switched = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+		if scenario == SwitchScenario::Delayed {
+			fault.accepted.notified().await;
+			fault.clear();
+			// A competing sweep must see a durable retry time, and neither
+			// the legacy job lock nor the second Work connection may be held.
+			use reinhardt::query::{
+				Alias, Expr, ExprTrait, IntoIden, PostgresQueryBuilder, Query,
+				QueryStatementBuilder, SimpleExpr,
+			};
+			let lock = SimpleExpr::FunctionCall(
+				"pg_try_advisory_xact_lock".into_iden(),
+				vec![SimpleExpr::FunctionCall(
+					"hashtextextended".into_iden(),
+					vec![
+						Expr::value("acme").into(),
+						Expr::value(1_019_022_i64).into(),
+					],
+				)],
+			);
+			let sql = Query::select()
+				.expr(lock)
+				.expr(Expr::col("next_attempt").gt(Expr::cust("clock_timestamp()")))
+				.from(Alias::new("tenant_embedding_settings"))
+				.and_where(Expr::col("tenant").eq("acme"))
+				.to_string(PostgresQueryBuilder);
+			let state: (bool, bool) = sqlx::query_as(&sql)
+				.fetch_one(f.store.pool.fixture_driver())
+				.await
+				.unwrap();
+			assert_eq!(state, (true, true), "job lock free and retry scheduled");
+			let spare = worker_store.pool.begin(&TEST_FIXTURE).await.unwrap();
+			spare.commit().await.unwrap();
+			let (status, current) = admin.send("GET", path, Value::Null).await;
+			assert_eq!(status, 200, "{current}");
+			assert_eq!(current["settings"], confirmed["settings"]);
+			fault.release.notify_one();
+		}
 		loop {
 			let (status, current) = admin.send("GET", path, Value::Null).await;
 			assert_eq!(status, 200, "{current}");
@@ -1384,8 +1446,10 @@ async fn tenant_embedding_switch_preserves_search_until_the_replacement_is_ready
 		}
 	})
 	.await;
-	worker.abort();
-	let _ = worker.await;
+	workers.shutdown().await;
+	if scenario == SwitchScenario::Delayed {
+		worker_store.pool.close().await;
+	}
 	assert_eq!(
 		switched.expect("the replacement finished")["settings"]["active"],
 		replacement
@@ -2193,6 +2257,10 @@ fn embeddings_router(
                 mode if mode == Fault::Unavailable as u8 => return reinhardt::Response::new(http::StatusCode::SERVICE_UNAVAILABLE).with_json(&json!({"error":"fixture outage"})).unwrap(),
                 mode if mode == Fault::Hang as u8 => tokio::time::sleep(std::time::Duration::from_secs(120)).await,
                 mode if mode == Fault::Rejected as u8 => return reinhardt::Response::new(http::StatusCode::UNAUTHORIZED).with_json(&json!({"error":"fixture key rejected"})).unwrap(),
+                mode if mode == Fault::Delayed as u8 => {
+                    fault.accepted.notify_one();
+                    fault.release.notified().await;
+                }
                 mode if mode == Fault::Malformed as u8 => return reinhardt::Response::ok().with_json(&json!({"unexpected":true})).unwrap(),
                 _ => {}
             }
