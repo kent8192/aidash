@@ -1299,7 +1299,55 @@ impl WorkerAuthority {
 			};
 		}
 		let outer = self.access.read().await;
-		match Self::prepare_core_tool(&outer, store, run, name, input, key, shared_read).await {
+		let prepared = Self::prepare_core_tool(
+			&outer,
+			store,
+			run,
+			name,
+			input.clone(),
+			key,
+			shared_read,
+			None,
+		)
+		.await;
+		match prepared {
+			Ok(Invocation::Page(plan)) => {
+				let revision = outer.snapshot.revision;
+				drop(outer);
+				let mut outer = self.access.write().await;
+				if outer.snapshot.revision != revision {
+					return Err(Error::Forbidden);
+				}
+				let result = async {
+					let (drawn, _visibility) = self
+						.without_pod_file_authority(
+							&mut outer,
+							store,
+							run,
+							|| Error::Forbidden,
+							async { plan.execute(store).await.map_err(Into::into) },
+						)
+						.await?;
+					Self::remember_file_catalog(&mut outer, run, Some(name)).await?;
+					match Self::prepare_core_tool(
+						&outer,
+						store,
+						run,
+						name,
+						input,
+						key,
+						shared_read,
+						Some(drawn),
+					)
+					.await?
+					{
+						Invocation::Complete(output) => Ok(json!(output)),
+						_ => Err(Error::Conflict("FILE_CHANGED".into())),
+					}
+				}
+				.await;
+				result.or_else(|error| blocked(key, error))
+			}
 			Ok(Invocation::Complete(result)) => Ok(json!(result)),
 			Ok(Invocation::Pod(_)) => Err(Error::Conflict(
 				"Scratch Space file boundary required".into(),
@@ -1755,7 +1803,9 @@ impl WorkerAuthority {
 				self.refresh_pod_file_authority(&mut outer, store, run)
 					.await?;
 			}
-			let result = if name == "drive_publish" {
+			let result = if name == "drive_publish"
+				|| (name == "file_read" && input["representation"] == "page_image")
+			{
 				let identity = outer.identity.clone();
 				outer.suspend().await?;
 				let fresh = access_for_run(store, &run.metadata(), false)
@@ -1796,6 +1846,7 @@ impl WorkerAuthority {
 		input: Value,
 		key: &str,
 		shared_read: bool,
+		drawn: Option<Box<crate::capabilities::extraction::DrawnPage>>,
 	) -> Result<crate::capabilities::service::Invocation> {
 		let mut access = Access::under_lease(outer).await?;
 		access.shared_area = shared_read;
@@ -1805,7 +1856,8 @@ impl WorkerAuthority {
 				run.thread_id,
 			)
 			.await?;
-			crate::capabilities::service::invoke(store, &mut access, run, name, input, key).await
+			crate::capabilities::service::invoke(store, &mut access, run, name, input, key, drawn)
+				.await
 		}
 		.await;
 		access.finish(result).await
@@ -1918,8 +1970,11 @@ impl WorkerAuthority {
 				Self::remember_file_catalog(&mut outer, run, Some(name)).await?;
 			}
 			let request =
-				match Self::prepare_core_tool(&outer, store, run, name, input, key, false).await? {
+				match Self::prepare_core_tool(&outer, store, run, name, input, key, false, None)
+					.await?
+				{
 					Invocation::Complete(result) => return Ok(json!(result)),
+					Invocation::Page(_) => return Err(Error::Conflict("FILE_CHANGED".into())),
 					Invocation::Pod(request) => request,
 				};
 			let metadata = run.metadata();

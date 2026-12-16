@@ -137,9 +137,9 @@ async fn context(
 		.ok_or_else(|| NativeError::Conflict("RUNTIME_UNAVAILABLE: no isolated runner".into()))?
 		.image;
 	let mut settings = pod_settings(space, tenant, policy, image)?;
-	// Read before the transaction: it may ask the Runner (#1384 decision 12).
+	// Tool callers still hold Access. Only consult the detached storage poll.
 	let cluster_free = if allocate {
-		task_pods::cluster::largest_free_bytes(store).await
+		task_pods::cluster::observed_free_bytes(store)
 	} else {
 		None
 	};
@@ -629,6 +629,12 @@ impl PodOperationRepository for Repository<'_> {
 				|| aidash_application::capabilities::pod::is_pre_dispatch_refused(operation));
 		if defer_for_storage {
 			require_writable_storage(self.store, &operation.tenant, task).await?;
+		}
+		if operation.state == "prepared" {
+			crate::apps::execution::repositories::task_pods::cluster::largest_free_bytes(
+				self.store,
+			)
+			.await;
 		}
 		let result = context(
 			self.store,

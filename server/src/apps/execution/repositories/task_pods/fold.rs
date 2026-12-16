@@ -1,6 +1,6 @@
 //! Return eligible upper entries to the current Space Base at Task completion.
 use super::{
-	snapshot::{Entry, Snapshot},
+	snapshot::{Entry, SavedSnapshot, Snapshot},
 	*,
 };
 use crate::database::native::Transaction;
@@ -123,7 +123,7 @@ fn hidden(entries: &BTreeMap<String, Entry>, path: &str) -> bool {
 async fn ignore_rules_with(
 	blobs: &dyn BlobStore,
 	tenant: &str,
-	snapshot: Option<&Snapshot>,
+	snapshot: Option<&SavedSnapshot>,
 	children: &FinalChildren,
 	ancestor: &Files,
 	entries: &BTreeMap<String, Entry>,
@@ -212,7 +212,7 @@ async fn publish_with(
 	tx: &mut Transaction,
 	task: &Task,
 	layer: &mut TaskLayer,
-	snapshot: Option<&Snapshot>,
+	snapshot: Option<&SavedSnapshot>,
 	ancestor: &Files,
 	children: &FinalChildren,
 	report: &mut String,
@@ -663,7 +663,7 @@ async fn finish_complete(
 	had_pod: bool,
 	mut layer: Option<TaskLayer>,
 	waiting: Vec<TaskLayer>,
-	snapshot: Option<Snapshot>,
+	snapshot: Option<SavedSnapshot>,
 	report: &mut String,
 ) -> Result<()> {
 	let blobs = locked.blob_arc()?;
@@ -1444,7 +1444,7 @@ pub(super) fn uninstalled_patch(
 pub(super) async fn acquire_release_from_snapshot_with(
 	blobs: &dyn BlobStore,
 	tenant: &str,
-	snapshot: &Snapshot,
+	snapshot: &SavedSnapshot,
 	uninstalled_patch: Option<&aidash_application::scratch::space_base::LayerPatch>,
 ) -> Result<AcquiredRelease> {
 	let (mut work, mut layout) =
@@ -1921,7 +1921,7 @@ async fn capture_parent_with(
 	blobs: &dyn BlobStore,
 	tx: &mut Transaction,
 	tenant: &str,
-	snapshot: &Snapshot,
+	snapshot: &SavedSnapshot,
 ) -> Result<(Files, SpaceBaseVersion)> {
 	let acquired = acquire_release_from_snapshot_with(blobs, tenant, snapshot, None).await?;
 	persist_acquired_release_with(
@@ -1938,7 +1938,7 @@ pub(super) async fn effective_work_with(
 	blobs: &dyn BlobStore,
 	tx: &mut Transaction,
 	tenant: &str,
-	snapshot: &Snapshot,
+	snapshot: &SavedSnapshot,
 	uninstalled_patch: Option<&aidash_application::scratch::space_base::LayerPatch>,
 ) -> Result<(Files, std::collections::BTreeSet<String>)> {
 	let binding = &snapshot.binding;

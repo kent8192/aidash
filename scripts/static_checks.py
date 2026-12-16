@@ -1018,15 +1018,23 @@ RUNNER_OUTSIDE_LOCKS_PORT_TRAITS = (
         "OperationReconciliationScope",
     ),
 )
-# Temporary: the journal session paths still call the Runner inside an open
-# transaction; lane L5 of #1735 removes them and empties this set.
-RUNNER_OUTSIDE_LOCKS_KNOWN_EXCEPTIONS: frozenset[tuple[str, str]] = frozenset(
-    {("server/src/apps/execution/repositories/journal_query.rs", "reap")}
+RUNNER_OUTSIDE_LOCKS_KNOWN_EXCEPTIONS: frozenset[tuple[str, str]] = frozenset()
+RUNNER_CLIENT_TYPES = re.compile(r"\b(?:RunnerTransport|RunnerHttp)\b")
+RUNNER_PARAM_TYPES = re.compile(r"\b(?:RunnerTransport|RunnerHttp|Snapshot)\b")
+# Policy snapshots contain data only. Resolve their common imports so a
+# policy helper under a transaction is not mistaken for a Layer archive read.
+POLICY_SNAPSHOT = re.compile(
+    r"\buse\s+[^;]*?authorization\s*::\s*(?:\{[^;{}]*)?\bSnapshot\b(?!\s+as\b)"
+    r"|\buse\s+super::\{Authorization,\s*Snapshot\}"
+)
+RUST_STRUCT_FIELDS = re.compile(
+    r"\bstruct\s+(\w+)\s*(?:<[^;{}]*?>\s*)?(?:where\s+[^;{}]*)?"
+    r"(?:\{([^{}]*)\}|\(([^;{}]*)\)\s*;)"
 )
 LOCK_TAKE_CALLS = re.compile(
     r"\bLocked\s*::|\.\s*select_for_update\b|\.\s*lock\s*\(\s*(?:\w+::)*LockType::|(?i:\bFOR\s+(?:NO\s+KEY\s+)?UPDATE\b)|\bpg_advisory_xact_lock\b"
 )
-LOCK_PARAM_TYPES = re.compile(r"\b(?:Locked|Transaction|TransactionExecutor)\b")
+LOCK_PARAM_TYPES = re.compile(r"\b(?:Access|AccessTransaction|Locked|Transaction|TransactionExecutor)\b")
 RUNNER_CALL_TOKENS = re.compile(
     r"\boperation_runner\b|\bbound_runner\b|\bRunnerHttp\b|\bSnapshot\s*::\s*(?:of_layer|archive)\b"
     r"|\bsnapshot_stream\b"
@@ -1263,17 +1271,36 @@ def check_runner_outside_locks(root, known_exceptions=RUNNER_OUTSIDE_LOCKS_KNOWN
                 continue
             rel = rel_path.as_posix()
             raw = path.read_text()
-            if not RUNNER_CALL_TOKENS.search(raw):
+            if not (RUNNER_CALL_TOKENS.search(raw) or RUNNER_PARAM_TYPES.search(raw)):
                 continue
             with_strings, without_strings = _strip_test_items(*_scan_rust_lex(raw))
-            for fn_name, start_line, sig, body_ws, body_wo in _iter_rust_functions(
-                with_strings, without_strings
-            ):
+            for item in RUST_STRUCT_FIELDS.finditer(without_strings):
+                fields = item[2] or item[3] or ""
+                if LOCK_PARAM_TYPES.search(fields) and RUNNER_CLIENT_TYPES.search(fields):
+                    line = without_strings.count("\n", 0, item.start()) + 1
+                    errors.append(f"{rel}:{line}: {item[1]} must not hold both a transaction and a Runner client")
+            functions = list(_iter_rust_functions(with_strings, without_strings))
+            policy = POLICY_SNAPSHOT.search(without_strings)
+            params = RUNNER_PARAM_TYPES
+            if policy:
+                # A qualified Layer reader can coexist with a policy import.
+                params = re.compile(r"\b(?:RunnerTransport|RunnerHttp|snapshot\s*::\s*Snapshot)\b")
+            helpers = {
+                name for name, _, sig, _, _ in functions
+                if params.search(sig.partition("->")[0])
+            }
+            helper_call = (
+                re.compile(r"\b(?:" + "|".join(sorted(helpers)) + r")\s*(?:::\s*<[^;{}]*>)?\s*\(")
+                if helpers else None
+            )
+            for fn_name, start_line, sig, body_ws, body_wo in functions:
                 if (rel, fn_name) in known_exceptions:
                     continue
                 if not (LOCK_PARAM_TYPES.search(sig) or LOCK_TAKE_CALLS.search(body_ws)):
                     continue
                 runner_match = RUNNER_CALL_TOKENS.search(body_wo)
+                if not runner_match and helper_call:
+                    runner_match = helper_call.search(body_wo)
                 if runner_match:
                     errors.append(
                         f"{rel}:{start_line}: {fn_name} must not call Runner ({runner_match.group(0)}) while holding lock or transaction"

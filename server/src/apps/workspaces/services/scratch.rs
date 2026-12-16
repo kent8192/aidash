@@ -67,6 +67,7 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 	use crate::apps::execution::repositories::task_pods::inspection;
 	enum Response {
 		Ready(Value),
+		Limits(ScratchLimits),
 		Layers(Uuid, Vec<inspection::PreparedLayer>),
 		SystemChanges(inspection::SystemChangesPlan),
 	}
@@ -131,15 +132,11 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 				scope.require_node_use(&node, &person).await?;
 				let (mut ceilings, tenant_hosts) = scope.limits(&node).await?;
 				ceilings.all_hosts_allowed = ceilings.allows_all_hosts(&tenant_hosts);
-				serde_json::to_value(ScratchLimits {
+				return Ok(Response::Limits(ScratchLimits {
 					ceilings,
 					tenant_hosts,
-					cluster_free_bytes:
-						crate::apps::execution::repositories::task_pods::cluster::largest_free_bytes(
-							&f.store,
-						)
-						.await,
-				})?
+					cluster_free_bytes: None,
+				}));
 			}
 			Operation::Read(id) => {
 				let space = app::read(&mut scope, id, now).await?;
@@ -377,6 +374,14 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 	}
 	match response {
 		Response::Ready(value) => Ok(value),
+		Response::Limits(mut limits) => {
+			limits.cluster_free_bytes =
+				crate::apps::execution::repositories::task_pods::cluster::largest_free_bytes(
+					&f.store,
+				)
+				.await;
+			Ok(serde_json::to_value(limits)?)
+		}
 		Response::Layers(id, layers) => Ok(serde_json::to_value(
 			inspection::finish_list(&f.store, id, layers).await?,
 		)?),
