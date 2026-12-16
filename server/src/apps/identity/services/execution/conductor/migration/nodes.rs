@@ -1660,7 +1660,6 @@ mod tests {
 	use aidash_domain::nodes::DeploymentId;
 	use aidash_domain::tenancy::TenantName;
 	use aidash_domain::topology::journal::{Change, Command};
-	use std::sync::Arc;
 
 	fn addr(name: &str) -> NodeAddress {
 		NodeAddress::derived("aidash://journal", name)
@@ -1822,54 +1821,6 @@ mod tests {
 			.unwrap();
 	}
 
-	async fn test_federation(
-		_database: &DatabaseFixture,
-		store: crate::store::Store,
-	) -> Federation {
-		let deployment = DeploymentId::parse("aidash://journal").unwrap();
-		let registry = crate::registry::Registry::new(store.pool.clone(), &deployment).unwrap();
-		let config = crate::config::Config {
-			smtp: None,
-			scratch_policy: Default::default(),
-			egress_prices: Default::default(),
-			credential_max_seconds: 90 * 24 * 60 * 60,
-			deployment,
-			endpoint: "http://localhost:8080".into(),
-			database_url: "postgres://localhost/test".into(),
-			nats_url: "nats://localhost:4222".into(),
-			web_dir: "web/dist".into(),
-			lease_seconds: 30,
-			tenancy: aidash_domain::identity::tenancy::TenancyRules::of(
-				aidash_domain::offering::Offering::SelfHosted,
-			),
-			demo_data: false,
-			oidc: None,
-			sign_in: None,
-			marketplace: crate::config::marketplace::MarketplaceSettings {
-				endpoint: None,
-				connections: Vec::new(),
-				poll_seconds: 60,
-			},
-			common_auth: None,
-			common_issuers: None,
-			federation: true,
-			deployment_key: None,
-			tier_limits: Arc::new(aidash_application::ports::nodes::NoTierLimits),
-			preview: None,
-			dashboard_origin: "http://localhost:3000".into(),
-			transaction_seed_key: [7; 32],
-			upload_expiry_seconds: 86_400,
-		};
-		Federation {
-			sandbox: Default::default(),
-			store,
-			registry,
-			config,
-			client: reqwest::Client::new(),
-			notify: Arc::new(tokio::sync::Notify::new()),
-		}
-	}
-
 	#[rstest::rstest]
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn fail_closed_admission_fenced_stop_and_host_authored_protocol(
@@ -1882,7 +1833,7 @@ mod tests {
 			crate::store::Store::from_pool(pool, DeploymentId::parse("aidash://journal").unwrap())
 				.await
 				.unwrap();
-		let fed = test_federation(&database, store.clone()).await;
+		let fed = database.federation(store.clone());
 		let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
 		let coord_thread = store.create_thread(&scope, "alice", "Coord").await.unwrap();
 		let part_thread = store.create_thread(&scope, "alice", "Part").await.unwrap();
