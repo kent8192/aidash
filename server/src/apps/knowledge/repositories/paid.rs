@@ -365,10 +365,16 @@ impl EmbeddingDispatch for DispatchAttempt {
 		let admitted = self
 			.pool
 			.atomic(&TenancyScope::tenant(&self.tenant)?, async |tx| {
-				admit(tx, self).await
+				let admitted = admit(tx, self).await?;
+				// A slow budget write must roll back the charge, approval and
+				// sending row together. A refusal can persist a consent prompt.
+				if admitted && start.elapsed() >= std::time::Duration::from_secs(30) {
+					return Err(changed());
+				}
+				Ok(admitted)
 			})
 			.await?;
-		if !admitted || start.elapsed() >= std::time::Duration::from_secs(30) {
+		if !admitted {
 			return Err(changed().into());
 		}
 		self.dispatched.store(true, Ordering::Release);
