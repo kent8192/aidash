@@ -563,7 +563,7 @@ impl Access {
 	/// Read membership uses a durable commit separate from the live authority lease.
 	pub(crate) async fn commit_read_membership(
 		&mut self,
-		write: impl for<'t> AsyncFnOnce(&'t mut dyn TransactionExecutor) -> Result<()>,
+		write: impl for<'t> AsyncFnOnce(&'t mut crate::database::native::Transaction) -> Result<()>,
 	) -> Result<()> {
 		let scope = self.tenancy()?;
 		let pool = &self.pool;
@@ -571,7 +571,7 @@ impl Access {
 			.try_native_mut()?
 			.require_audit(async {
 				let mut journal = pool.begin_audit(&scope).await?;
-				crate::database::native::borrowed(write(&mut *journal)).await?;
+				crate::database::native::borrowed(write(&mut journal)).await?;
 				journal.commit().await
 			})
 			.await
