@@ -5,7 +5,7 @@ use crate::apps::{
 		repositories::inference,
 	},
 	federation::remote::models::Delegation,
-	identity::models::{AuthorizationExecution, AuthorizationRunOutput},
+	identity::models::AuthorizationExecution,
 	workspaces::models::{Task as TaskRecord, Thread},
 };
 use aidash_application::{Result, ports::transactions::mutation::MutationScope};
@@ -73,9 +73,35 @@ impl MutationScope for Scope<'_> {
 			.map_err(Into::into)
 	}
 	async fn record_output(&mut self, run: Uuid, thread: Uuid, kind: &str, id: Uuid) -> Result<()> {
-		AuthorizationRunOutput::record(self.0, run, thread, kind, id)
-			.await
-			.map_err(Into::into)
+		use aidash_domain::provenance::{Audience, Content, ContentKind, Publication};
+		let audience = crate::store::Store::resolve_run_audience(self.0, Some(run), thread).await?;
+		let delegated = kind == "delegated_task";
+		let content_kind = if delegated {
+			ContentKind::Task
+		} else {
+			ContentKind::parse(kind)
+				.ok_or_else(|| crate::Error::Invalid(format!("unknown output kind: {kind}")))?
+		};
+		let subnode_handoff =
+			content_kind == ContentKind::Task && matches!(audience, Audience::Subnode(_));
+		crate::apps::identity::services::run_inputs::publish(
+			self.0,
+			thread,
+			&Publication {
+				content: Content::new(content_kind, id),
+				producer: Some(run),
+				audience,
+				subnode_handoff,
+			},
+		)
+		.await?;
+		if delegated {
+			crate::apps::identity::services::run_inputs::record_delegated_task_output(
+				self.0, run, thread, id,
+			)
+			.await?;
+		}
+		Ok(())
 	}
 	async fn lock_run(&mut self, id: Uuid) -> Result<(RawRun, bool)> {
 		require_subnode_writable(self.0, "run", id).await?;

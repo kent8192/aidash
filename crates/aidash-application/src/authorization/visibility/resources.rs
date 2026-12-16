@@ -50,12 +50,30 @@ pub async fn conversation_resource(
 	a["target_kind"] = json!(conversation.target_kind);
 	Ok(scope.resource("conversation", &conversation.id.to_string(), a))
 }
-pub async fn task_visible(scope: &mut dyn ResourceVisibilityScope, task: &Task) -> Result<bool> {
+pub async fn person_visible_task(
+	scope: &mut dyn ResourceVisibilityScope,
+	task: &Task,
+) -> Result<bool> {
 	let resource = task_resource(scope, task).await?;
-	Ok(scope.decide(&resource, "task.read").await?
+	scope.decide(&resource, "task.read").await
+}
+pub async fn task_visible(scope: &mut dyn ResourceVisibilityScope, task: &Task) -> Result<bool> {
+	Ok(person_visible_task(scope, task).await?
 		&& scope
 			.output_visible(task.thread_id, "task", task.id)
 			.await?)
+}
+pub async fn person_visible_task_summary(
+	scope: &mut dyn ResourceVisibilityScope,
+	thread: &Resource,
+	task_id: Uuid,
+	created_by: &str,
+) -> Result<bool> {
+	let mut a = thread.attributes.clone();
+	a["created_by"] = json!(created_by);
+	a["task_id"] = json!(task_id);
+	let resource = scope.resource("task", &task_id.to_string(), a);
+	scope.decide(&resource, "task.read").await
 }
 pub async fn task_summary_visible(
 	scope: &mut dyn ResourceVisibilityScope,
@@ -64,20 +82,23 @@ pub async fn task_summary_visible(
 	task_id: Uuid,
 	created_by: &str,
 ) -> Result<bool> {
-	let mut a = thread.attributes.clone();
-	a["created_by"] = json!(created_by);
-	a["task_id"] = json!(task_id);
-	let resource = scope.resource("task", &task_id.to_string(), a);
-	Ok(scope.decide(&resource, "task.read").await?
-		&& scope.output_visible(thread_id, "task", task_id).await?)
+	Ok(
+		person_visible_task_summary(scope, thread, task_id, created_by).await?
+			&& scope.output_visible(thread_id, "task", task_id).await?,
+	)
+}
+pub async fn person_visible_message(
+	scope: &mut dyn ResourceVisibilityScope,
+	message: &Message,
+) -> Result<bool> {
+	let resource = message_resource(scope, message).await?;
+	scope.decide(&resource, "message.read").await
 }
 pub async fn message_visible(
 	scope: &mut dyn ResourceVisibilityScope,
 	message: &Message,
 ) -> Result<bool> {
-	let resource = message_resource(scope, message).await?;
-	Ok(scope.decide(&resource, "message.read").await?
-		&& scope.message_delivery_visible(message).await?
+	Ok(person_visible_message(scope, message).await?
 		&& scope
 			.output_visible(message.thread_id, "message", message.id)
 			.await?)

@@ -5,7 +5,7 @@ use crate::{
 	apps::{
 		registry::repositories::requests::TenantRegistration,
 		workspaces::{
-			models::{Message, Thread},
+			models::Thread,
 			repositories::{channels, conducted},
 		},
 	},
@@ -151,6 +151,7 @@ pub(crate) async fn request(
 		&notice,
 		notice_key.clone(),
 		None,
+		None,
 	)
 	.await?;
 	let notice_seq = native::query_scalar(
@@ -259,16 +260,24 @@ pub(crate) async fn complete(
 	};
 	write(access, run.thread_id, &state).await?;
 	let result = json!({"id":saved.id,"version":saved.version,"name":pending.name});
-	Message::append_keyed(
+	let draft_msg = format!(
+		"Saved Playbook draft {} ({}@{}).",
+		pending.name, saved.id, saved.version
+	);
+	let draft_key = format!("playbook-draft-saved:{}", pending.id);
+	crate::apps::workspaces::models::Message::publish_message(
 		&mut **access.tx,
-		run.thread_id,
-		"system",
-		&format!(
-			"Saved Playbook draft {} ({}@{}).",
-			pending.name, saved.id, saved.version
-		),
-		&format!("playbook-draft-saved:{}", pending.id),
+		crate::apps::workspaces::models::NewMessage {
+			thread: run.thread_id,
+			sender: "system",
+			content: &draft_msg,
+			key: &draft_key,
+			run: None,
+			cause: None,
+		},
 		None,
+		aidash_domain::provenance::Audience::Thread(run.thread_id),
+		false,
 	)
 	.await?;
 	f.store

@@ -1128,6 +1128,209 @@ class ConductorJournalTests(unittest.TestCase):
         self.assertTrue(any("work_queues.rs:2:" in e and "transition_item_task_in" in e for e in errors), errors)
 
 
+class MessagePublishTests(unittest.TestCase):
+    def test_raw_message_append_variants_fail_outside_messages_and_tests(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/apps/workspaces/services/duties.rs",
+            "Message::append(tx);\n"
+            "Message::append_in(tx);\n"
+            "Message::append_keyed(tx);\n"
+            "Message::append_caused(tx);\n"
+            "Message::append_completion(tx);\n",
+        )
+        errors = static_checks.check_message_publish(tree.root)
+        self.assertEqual(len(errors), 5, errors)
+        for line, (error, variant) in enumerate(
+            zip(errors, ("append", "append_in", "append_keyed", "append_caused", "append_completion")),
+            1,
+        ):
+            self.assertTrue(error.startswith(f"server/src/apps/workspaces/services/duties.rs:{line}:"), error)
+            self.assertIn(f"Message::{variant}", error)
+            self.assertIn("ADR 0221", error)
+
+    def test_messages_model_and_test_files_and_comments_pass(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write("server/src/apps/workspaces/models/messages.rs", "Message::append_in(tx);\n")
+        tree.write("server/src/apps/knowledge/repositories/memory_reads/tests.rs", "Message::append_completion(tx);\n")
+        tree.write("server/src/apps/workspaces/tests/messages.rs", "Message::append_caused(tx);\n")
+        tree.write("server/src/apps/identity/services/access/read_recheck_tests.rs", "Message::append_keyed(tx);\n")
+        tree.write(
+            "server/src/apps/workspaces/services/duties.rs",
+            "// Replaced Message::append_in(tx)\nMessage::publish_message(tx);\n",
+        )
+        self.assertEqual(static_checks.check_message_publish(tree.root), [])
+
+
+    def test_cfg_test_items_pass_and_code_after_them_still_fails(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/apps/identity/services/execution/conductor/work_queues/outbox.rs",
+            "fn live() {}\n"
+            "#[cfg(test)]\n"
+            "mod tests {\n"
+            "    fn legacy() { if true { Message::append_caused(tx); } }\n"
+            "}\n"
+            "fn after() { Message::append_caused(tx); }\n",
+        )
+        errors = static_checks.check_message_publish(tree.root)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("outbox.rs:6:", errors[0])
+
+
+class MigrationSourceTests(unittest.TestCase):
+    def test_a_helper_function_in_a_parsed_migration_fails(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/migrations/identity/0999_x.rs",
+            "// reinhardt-migration-source: 1\nfn domain() -> FieldDomain { todo!() }\npub(super) fn migration() -> Migration { todo!() }\n",
+        )
+        tree.write("server/migrations/identity/0998_y.rs", "// reinhardt-migration-source: 1\npub(super) fn migration() {}\n")
+        errors = static_checks.check_migration_sources_are_literal(tree.root)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("0999_x.rs:2:", errors[0])
+
+class RunInputWritesTests(unittest.TestCase):
+    def test_inserts_into_protected_tables_fail_outside_writer(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/apps/execution/repositories/store.rs",
+            'Query::insert().into_table(Alias::new("authorization_run_inputs"));\n'
+            "Query::insert().into_table(Alias::new(AuthorizationPublication::table_name()));\n"
+            'sqlx::query("INSERT INTO authorization_run_outputs (run_id) VALUES ($1)");\n'
+            'sqlx::query("insert into public.\\"authorization_run_reads\\" (run_id) values ($1)");\n',
+        )
+        errors = static_checks.check_run_input_writes(tree.root)
+        self.assertEqual(len(errors), 4, errors)
+        for error in errors:
+            self.assertTrue(error.startswith("server/src/apps/execution/repositories/store.rs:"), error)
+            self.assertIn("ADR 0221", error)
+
+    def test_read_dependencies_allows_reads_only_and_rejects_outputs(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            static_checks.READ_DEPENDENCIES,
+            "impl AuthorizationRunRead {\n"
+            "    fn ok() { Query::insert().into_table(Alias::new(Self::table_name())); }\n"
+            "}\n"
+            "impl AuthorizationRunOutput {\n"
+            "    fn bad() { Query::insert().into_table(Alias::new(Self::table_name())); }\n"
+            "}\n",
+        )
+        [error] = static_checks.check_run_input_writes(tree.root)
+        self.assertTrue(error.startswith(f"{static_checks.READ_DEPENDENCIES}:5:"), error)
+        self.assertIn("authorization_run_outputs", error)
+        self.assertIn("ADR 0221", error)
+
+    def test_writer_and_tests_and_selects_pass(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            static_checks.RUN_INPUTS_WRITER,
+            'Query::insert().into_table(Alias::new("authorization_run_inputs"));\n'
+            'Query::insert().into_table(Alias::new("authorization_publications"));\n'
+            'Query::insert().into_table(Alias::new("authorization_run_outputs"));\n',
+        )
+        tree.write(
+            "server/src/apps/identity/services/access/read_recheck_tests.rs",
+            'sqlx::query("INSERT INTO authorization_run_outputs (run_id) VALUES ($1)");\n',
+        )
+        tree.write(
+            "server/src/apps/identity/tests/run_control.rs",
+            'sqlx::query("INSERT INTO authorization_run_reads (run_id) VALUES ($1)");\n',
+        )
+        tree.write(
+            "server/src/apps/knowledge/repositories/purge/dependencies.rs",
+            'Query::select().from(Alias::new("authorization_run_reads"));\n'
+            '// Query::insert().into_table(Alias::new("authorization_run_outputs"));\n',
+        )
+        self.assertEqual(static_checks.check_run_input_writes(tree.root), [])
+
+
+class OldVisibilityCallsTests(unittest.TestCase):
+    def test_deleted_visibility_calls_fail_in_crates_and_server(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "crates/aidash-application/src/authorization/visibility/resources.rs",
+            "let ok = scope.message_delivery_visible(message).await?;\n",
+        )
+        tree.write(
+            "server/src/apps/identity/services/resources.rs",
+            "self.walk_exchange_delivered(run, msg);\n"
+            "RunInput::exchange_visible(tx, run, msg);\n"
+            "RunInput::undelivered_exchanges(run);\n"
+            "self.producers_to_check(thread, producers);\n",
+        )
+        errors = static_checks.check_old_visibility_calls(tree.root)
+        self.assertEqual(len(errors), 5, errors)
+        for error in errors:
+            self.assertIn("ADR 0221", error)
+
+    def test_comments_and_person_visible_pass(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/apps/identity/services/resources.rs",
+            "// Deleted message_delivery_visible() and producers_to_check()\n"
+            "person_visible_message(message);\n",
+        )
+        self.assertEqual(static_checks.check_old_visibility_calls(tree.root), [])
+
+
+class WorkQueueAudiencesTests(unittest.TestCase):
+    def test_audience_thread_in_work_queues_fails(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            f"{static_checks.WORK_QUEUES_PREFIX}.rs",
+            "let a = Audience::Thread(thread_id);\n",
+        )
+        tree.write(
+            f"{static_checks.WORK_QUEUES_PREFIX}/outbox.rs",
+            "let b = provenance::Audience::Thread(thread_id);\n",
+        )
+        errors = static_checks.check_work_queue_audiences(tree.root)
+        self.assertEqual(len(errors), 2, errors)
+        self.assertTrue(errors[0].startswith(f"{static_checks.WORK_QUEUES_PREFIX}.rs:1:"), errors[0])
+        self.assertTrue(errors[1].startswith(f"{static_checks.WORK_QUEUES_PREFIX}/outbox.rs:1:"), errors[1])
+        for error in errors:
+            self.assertIn("ADR 0221", error)
+
+    def test_item_and_run_audiences_and_outside_work_queues_pass(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            f"{static_checks.WORK_QUEUES_PREFIX}.rs",
+            "// Never use Audience::Thread(thread_id) here\n"
+            "let a = Audience::Item(item_id);\n"
+            "let b = Audience::Run(run_id);\n",
+        )
+        tree.write(
+            "server/src/apps/identity/services/execution/conductor/teams.rs",
+            "let c = Audience::Thread(thread_id);\n",
+        )
+        self.assertEqual(static_checks.check_work_queue_audiences(tree.root), [])
+
+    def test_item_audience_fallback_anywhere_fails(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/apps/identity/services/execution/conductor/teams.rs",
+            "let a = item.map(Audience::Item)\n\t.unwrap_or(Audience::Thread(link));\n"
+            "let b = item.map(Audience::Item).ok_or_else(|| conflict())?;\n",
+        )
+        errors = static_checks.check_work_queue_audiences(tree.root)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("teams.rs:1:", errors[0])
+
+
 class CommandTests(unittest.TestCase):
     def test_the_repository_passes_every_check(self):
         self.assertEqual(static_checks.main(["all", "--root", str(ROOT)]), 0)

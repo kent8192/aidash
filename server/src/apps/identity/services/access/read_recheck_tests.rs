@@ -11,6 +11,47 @@ use std::time::Duration;
 
 const DEPLOYMENT: &str = "aidash://origin-fixture";
 
+/// Deliver one record to `run` as a Run Input, the way the writers publish it (ADR 0221).
+async fn deliver(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	thread: Uuid,
+	kind: &str,
+	id: Uuid,
+	producer: Option<Uuid>,
+	run: Uuid,
+) {
+	use aidash_domain::provenance::{Audience, Content, ContentKind, Publication};
+	let kind = ContentKind::parse(kind).expect("a provenance content kind");
+	crate::apps::identity::services::run_inputs::publish(
+		tx,
+		thread,
+		&Publication {
+			content: Content::new(kind, id),
+			producer,
+			audience: Audience::Run(run),
+			subnode_handoff: false,
+		},
+	)
+	.await
+	.unwrap();
+}
+
+/// Record what a Run read after delivering each source to it as a Run Input,
+/// as the writers do before a Run can read anything (ADR 0221).
+async fn record_delivered_reads(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	run: Uuid,
+	thread: Uuid,
+	sources: &[(String, Uuid)],
+) {
+	for (kind, id) in sources {
+		deliver(&mut *tx, thread, kind, *id, None, run).await;
+	}
+	crate::apps::identity::models::AuthorizationRunRead::record_sources(tx, run, thread, sources)
+		.await
+		.unwrap();
+}
+
 struct Fixture {
 	_database: DatabaseFixture,
 	store: Store,
@@ -225,11 +266,7 @@ async fn fixture(database: DatabaseFixture, reads: usize) -> Fixture {
 	)
 	.await
 	.unwrap();
-	crate::apps::identity::models::AuthorizationRunRead::record_sources(
-		&mut *tx, run, thread, &sources,
-	)
-	.await
-	.unwrap();
+	record_delivered_reads(&mut *tx, run, thread, &sources).await;
 	tx.commit().await.unwrap();
 	Fixture {
 		_database: database,
@@ -319,14 +356,7 @@ async fn the_statement_count_does_not_grow_with_the_reads(
 		.begin(&TenancyScope::tenant("acme").unwrap())
 		.await
 		.unwrap();
-	crate::apps::identity::models::AuthorizationRunRead::record_sources(
-		&mut *tx,
-		fixture.run,
-		fixture.thread,
-		&sources,
-	)
-	.await
-	.unwrap();
+	record_delivered_reads(&mut *tx, fixture.run, fixture.thread, &sources).await;
 	tx.commit().await.unwrap();
 	check(&fixture).await;
 	let many = check(&fixture).await;
@@ -1367,6 +1397,16 @@ async fn a_worker_keeps_its_command_after_the_conductor_discovers_a_sibling(
 		.begin(&TenancyScope::tenant("acme").unwrap())
 		.await
 		.unwrap();
+	// The Conductor handed the Message to the worker.
+	deliver(
+		&mut *tx,
+		fixture.thread,
+		"message",
+		message,
+		Some(conductor),
+		fixture.run,
+	)
+	.await;
 	crate::apps::identity::models::AuthorizationRunRead::record_sources(
 		&mut *tx,
 		fixture.run,
@@ -2151,14 +2191,13 @@ async fn a_run_reached_two_ways_in_one_walk_is_checked_once(#[future] database: 
 		(fixture.run, between),
 		(between, shared),
 	] {
-		crate::apps::identity::models::AuthorizationRunRead::record_sources(
+		record_delivered_reads(
 			&mut *tx,
 			reader,
 			fixture.thread,
 			&[("run".to_owned(), read)],
 		)
-		.await
-		.unwrap();
+		.await;
 	}
 	tx.commit().await.unwrap();
 	let mut access = fixture.access().await;
@@ -2468,14 +2507,15 @@ async fn a_grants_producer_reads_a_run_for_its_own_chain_whichever_walk_reached_
 		.begin(&TenancyScope::tenant("acme").unwrap())
 		.await
 		.unwrap();
-	crate::apps::identity::models::AuthorizationRunRead::record_sources(
-		&mut *tx,
-		x,
-		fixture.thread,
-		&[("task".to_owned(), x_only)],
-	)
-	.await
-	.unwrap();
+	record_delivered_reads(&mut *tx, x, fixture.thread, &[("task".to_owned(), x_only)]).await;
+	// X produced the Message the viewer's Run read and the one the grant discloses.
+	sqlx::query("UPDATE authorization_publications SET producer_run_id=$1 WHERE resource_id=$2")
+		.bind(x)
+		.bind(read)
+		.execute(fixture.driver())
+		.await
+		.unwrap();
+	deliver(&mut *tx, fixture.thread, "message", disclosed, Some(x), x).await;
 	for message in [read, disclosed] {
 		crate::apps::identity::models::AuthorizationRunOutput::record(
 			&mut *tx,
@@ -2920,6 +2960,13 @@ async fn conductor_that_read_a_members_notice(fixture: &Fixture) -> (Uuid, Uuid)
 		.unwrap();
 	}
 	tx.commit().await.unwrap();
+	// The member produced the notice the lead read, so the lead's walk reaches the member.
+	sqlx::query("UPDATE authorization_publications SET producer_run_id=$1 WHERE resource_id=$2")
+		.bind(member)
+		.bind(notice)
+		.execute(fixture.driver())
+		.await
+		.unwrap();
 	(member, publication)
 }
 
@@ -2935,7 +2982,7 @@ async fn refresh_drops_an_interrupted_members_read_walk(#[future] database: Data
 	access.read_run = Some(fixture.run);
 	let opened = Uuid::new_v4();
 	access.recheck_threads.push(vec![opened]);
-	let message = {
+	{
 		let mut scope = crate::bootstrap::run_visibility_scope(&mut access);
 		let message = scope
 			.source_message(publication, fixture.thread)
@@ -2943,9 +2990,9 @@ async fn refresh_drops_an_interrupted_members_read_walk(#[future] database: Data
 			.unwrap()
 			.unwrap();
 		assert_eq!(scope.enter_run(member), None);
-		message
+		let _ = message;
 	};
-	assert!(access.message_delivery_visible(&message).await.unwrap());
+	assert_eq!(access.walking_run, Some(member));
 	assert!(access.recheck_reaches(opened));
 
 	// A cancelled walk never reached leave_run or close_run_reads. Resume the original worker.
@@ -2953,7 +3000,7 @@ async fn refresh_drops_an_interrupted_members_read_walk(#[future] database: Data
 	access.refresh_execution(fixture.run).await.unwrap();
 
 	assert_eq!(access.read_run, Some(fixture.run));
-	assert!(!access.message_delivery_visible(&message).await.unwrap());
+	assert_eq!(access.walking_run, None);
 	assert!(!access.recheck_reaches(opened));
 	assert!(access.run_reads_visible(fixture.run).await.unwrap());
 	access.finish(Ok(())).await.unwrap();
@@ -3002,50 +3049,6 @@ async fn a_publication_another_run_read_still_binds_that_run(#[future] database:
 	let (visible, access) = walk_as(&fixture, fixture.run, fixture.run).await;
 
 	// Assert: only a Run's own writes are skipped, never another Run's records.
-	assert!(!visible);
-	access.finish(Ok(())).await.unwrap();
-}
-
-#[rstest]
-#[tokio::test]
-async fn an_output_the_run_did_not_write_stays_one_of_its_reads(
-	#[future] database: DatabaseFixture,
-) {
-	// Arrange: the member read a publication another Run wrote and never delivered to it, and
-	// that record is also listed among the member's outputs, as a Task handed into a Subnode is.
-	let fixture = fixture(database.await, 1).await;
-	let (member, _) = conductor_that_read_a_members_notice(&fixture).await;
-	let writer = finished_run(&fixture).await;
-	let foreign = Uuid::new_v4();
-	sqlx::query("INSERT INTO messages (id,tenant,thread_id,sender,content,idempotency_key,run_id) VALUES ($1,'acme',$2,'reader','Files',$3,$4)")
-		.bind(foreign)
-		.bind(fixture.thread)
-		.bind(format!("team-file-source:{writer}"))
-		.bind(writer)
-		.execute(fixture.driver())
-		.await
-		.unwrap();
-	let mut tx = fixture
-		.store
-		.pool
-		.begin(&TenancyScope::tenant("acme").unwrap())
-		.await
-		.unwrap();
-	crate::apps::identity::models::AuthorizationRunOutput::record(
-		&mut *tx,
-		member,
-		fixture.thread,
-		"message",
-		foreign,
-	)
-	.await
-	.unwrap();
-	tx.commit().await.unwrap();
-
-	// Act
-	let (visible, access) = walk_as(&fixture, fixture.run, fixture.run).await;
-
-	// Assert: only what the member wrote itself is skipped.
 	assert!(!visible);
 	access.finish(Ok(())).await.unwrap();
 }
@@ -3113,6 +3116,76 @@ async fn a_read_the_policy_denies_pauses_the_step_naming_its_check(
 	);
 }
 
+#[rstest]
+#[tokio::test]
+async fn an_output_the_run_did_not_write_stays_one_of_its_reads(
+	#[future] database: DatabaseFixture,
+) {
+	// Arrange: the member read a publication another Run wrote and never delivered to it. The
+	// member then publishes the same record again, as a Task handed into a Subnode is.
+	let fixture = fixture(database.await, 1).await;
+	let (member, _) = conductor_that_read_a_members_notice(&fixture).await;
+	let writer = finished_run(&fixture).await;
+	let foreign = Uuid::new_v4();
+	sqlx::query("INSERT INTO messages (id,tenant,thread_id,sender,content,idempotency_key,run_id) VALUES ($1,'acme',$2,'reader','Files',$3,$4)")
+		.bind(foreign)
+		.bind(fixture.thread)
+		.bind(format!("team-file-source:{writer}"))
+		.bind(writer)
+		.execute(fixture.driver())
+		.await
+		.unwrap();
+	let mut tx = fixture
+		.store
+		.pool
+		.begin(&TenancyScope::tenant("acme").unwrap())
+		.await
+		.unwrap();
+	deliver(
+		&mut *tx,
+		fixture.thread,
+		"message",
+		foreign,
+		Some(writer),
+		writer,
+	)
+	.await;
+	deliver(
+		&mut *tx,
+		fixture.thread,
+		"message",
+		foreign,
+		Some(member),
+		fixture.run,
+	)
+	.await;
+	crate::apps::identity::models::AuthorizationRunRead::record_sources(
+		&mut *tx,
+		member,
+		fixture.thread,
+		&[("message".to_owned(), foreign)],
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	let outputs: i64 = sqlx::query_scalar(
+		"SELECT count(*) FROM authorization_run_outputs WHERE run_id=$1 AND resource_id=$2",
+	)
+	.bind(member)
+	.bind(foreign)
+	.fetch_one(fixture.driver())
+	.await
+	.unwrap();
+	assert_eq!(outputs, 0, "a second publisher never owns the record");
+
+	// Act
+	let (visible, access) = walk_as(&fixture, fixture.run, fixture.run).await;
+
+	// Assert: only what the member wrote itself is skipped.
+	assert!(!visible);
+	access.finish(Ok(())).await.unwrap();
+}
+
 /// Member A read a file publication that sibling B published, and the lead read A's notice. While
 /// the lead's step walks A's reads, the question is whether B's publication reached A (#1430).
 #[rstest]
@@ -3144,21 +3217,33 @@ async fn a_members_read_of_a_publication_is_checked_against_the_member_not_the_l
 			.await
 			.unwrap();
 	}
-	if delivered {
-		sqlx::query("INSERT INTO run_inputs (run_id, tenant, sender, content, idempotency_key, message_id) VALUES ($1, 'acme', 'reader', 'files', $2, $3)")
-			.bind(member)
-			.bind(format!("{}x:exchange-files", aidash_domain::run_input::TEAM_NOTICE_PREFIX))
-			.bind(publication)
-			.execute(fixture.driver())
-			.await
-			.unwrap();
-	}
 	let mut tx = fixture
 		.store
 		.pool
 		.begin(&TenancyScope::tenant("acme").unwrap())
 		.await
 		.unwrap();
+	if delivered {
+		deliver(
+			&mut *tx,
+			fixture.thread,
+			"message",
+			publication,
+			Some(sibling),
+			member,
+		)
+		.await;
+	}
+	// The member's notice reached the lead.
+	deliver(
+		&mut *tx,
+		fixture.thread,
+		"message",
+		notice,
+		Some(member),
+		fixture.run,
+	)
+	.await;
 	crate::apps::identity::models::AuthorizationRunOutput::record(
 		&mut *tx,
 		sibling,
@@ -3230,12 +3315,11 @@ async fn one_walk_batches_exchange_delivery_and_repeated_run_metadata(
 			if kind != "message" {
 				continue;
 			}
-			let message = crate::bootstrap::run_visibility_scope(&mut access)
+			let _message = crate::bootstrap::run_visibility_scope(&mut access)
 				.source_message(*id, *thread)
 				.await
 				.unwrap()
 				.unwrap();
-			assert!(access.message_delivery_visible(&message).await.unwrap());
 			let mut scope = crate::bootstrap::run_visibility_scope(&mut access);
 			assert_eq!(
 				scope.source_run(f.run, f.thread).await.unwrap().unwrap().id,

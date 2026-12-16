@@ -690,7 +690,13 @@ impl aidash_application::ports::subnodes::ManageScope for Management<'_> {
 		if let Some((thread, message)) = written {
 			self.federation
 				.store
-				.record_member_message_in(&mut self.access.tx, run.id, thread, message)
+				.record_member_message_in_to(
+					&mut self.access.tx,
+					run.id,
+					thread,
+					message,
+					aidash_domain::provenance::Audience::Run(subnode.creator_run_id),
+				)
 				.await?;
 			crate::apps::identity::models::AuthorizationRunRead::record_sources(
 				self.access.tx.native_mut(),
@@ -1006,16 +1012,39 @@ impl Management<'_> {
 			)
 			.await?;
 		}
-		self.federation
-			.store
-			.record_output_in(
-				&mut self.access.tx,
-				Some(run.id),
+		// The item's parent Task is the Item itself; only its Participants see it (ADR 0221).
+		let audience = aidash_domain::provenance::Audience::Item(task.id);
+		if run.id == subnode.creator_run_id {
+			// The handoff publication also records the creator's output. A second
+			// publication through `record_output_in_to` would add a producer walk for
+			// an Item Audience and override the cut.
+			crate::apps::identity::services::run_inputs::publish(
+				&mut **self.access.tx,
 				subnode.thread_id,
-				"task",
-				task.id,
+				&aidash_domain::provenance::Publication {
+					content: aidash_domain::provenance::Content::new(
+						aidash_domain::provenance::ContentKind::Task,
+						task.id,
+					),
+					producer: Some(run.id),
+					audience,
+					subnode_handoff: true,
+				},
 			)
 			.await?;
+		} else {
+			self.federation
+				.store
+				.record_output_in_to(
+					&mut self.access.tx,
+					Some(run.id),
+					subnode.thread_id,
+					"task",
+					task.id,
+					audience,
+				)
+				.await?;
+		}
 		Ok(task.id)
 	}
 
@@ -1253,16 +1282,43 @@ impl Management<'_> {
 		} else {
 			scope.delegate(task.id, agent).await?;
 		}
-		self.federation
-			.store
-			.record_output_in(
-				&mut self.access.tx,
-				Some(run.id),
+		// A Participant Task inside a Work Queue item is Item content; other Subnode Tasks
+		// reach the whole Subnode (ADR 0221).
+		let audience = match work_queue_item_task_id {
+			Some(item) => aidash_domain::provenance::Audience::Item(item),
+			None => aidash_domain::provenance::Audience::Subnode(subnode.id.0),
+		};
+		if run.id == subnode.creator_run_id {
+			// The handoff publication also records the creator's output. A second
+			// publication through `record_output_in_to` would add a producer walk for
+			// an Item Audience and override the cut.
+			crate::apps::identity::services::run_inputs::publish(
+				&mut **self.access.tx,
 				subnode.thread_id,
-				"task",
-				task.id,
+				&aidash_domain::provenance::Publication {
+					content: aidash_domain::provenance::Content::new(
+						aidash_domain::provenance::ContentKind::Task,
+						task.id,
+					),
+					producer: Some(run.id),
+					audience,
+					subnode_handoff: true,
+				},
 			)
 			.await?;
+		} else {
+			self.federation
+				.store
+				.record_output_in_to(
+					&mut self.access.tx,
+					Some(run.id),
+					subnode.thread_id,
+					"task",
+					task.id,
+					audience,
+				)
+				.await?;
+		}
 		Ok((task.id, assigned_agent))
 	}
 }

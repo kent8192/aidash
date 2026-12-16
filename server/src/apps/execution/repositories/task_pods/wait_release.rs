@@ -14,7 +14,6 @@ use crate::apps::execution::models::RunInput;
 use crate::apps::execution::models::task_pods::{TaskLayer, TaskPod};
 use crate::apps::execution::services::execution_pod_command::pod_settings;
 use crate::apps::execution::services::input_ledger::closing;
-use crate::apps::workspaces::models::Message;
 use crate::apps::workspaces::repositories::scratch;
 use crate::database::native::{Transaction, query, query_scalar};
 use crate::database::sweep;
@@ -899,13 +898,19 @@ pub(crate) async fn notify_unresolvable(
 		"Task Pod capacity wait for Task {waiting_task} cannot resolve automatically: {reason}"
 	);
 	let limit = 1_048_576_usize.max(content.len().saturating_add(4096));
-	let (message, _) = Message::append_keyed(
+	let message = crate::apps::workspaces::models::Message::publish_message(
 		&mut *tx,
-		conductor_thread_id,
-		"system",
-		&content,
-		&key,
+		crate::apps::workspaces::models::NewMessage {
+			thread: conductor_thread_id,
+			sender: "system",
+			content: &content,
+			key: &key,
+			run: None,
+			cause: None,
+		},
 		None,
+		aidash_domain::provenance::Audience::Run(run_id),
+		false,
 	)
 	.await?;
 	match RunInput::team_message(

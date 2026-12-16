@@ -897,6 +897,7 @@ struct MemberTarget {
 	task_id: Uuid,
 	thread_id: Uuid,
 	run_id: Uuid,
+	producer: Option<Uuid>,
 }
 
 async fn deliver_member_notice_with_attachments(
@@ -942,7 +943,7 @@ async fn deliver_member_notice_with_attachments(
 		for exchange in &exchanges {
 			files::deliver(store, tx, member.run_id, exchange, state.cause()).await?;
 		}
-		teams::deliver_queue_notice(store, tx, state, notice, key.clone()).await?;
+		teams::deliver_queue_notice(store, tx, state, notice, key.clone(), member.producer).await?;
 		Ok::<_, Error>(())
 	}
 	.await;
@@ -1001,6 +1002,7 @@ async fn try_deliver_conductor_notice(
 	root_thread_id: Uuid,
 	notice: Notice,
 	base_key: &str,
+	producer: Option<Uuid>,
 ) -> Result<Option<&'static str>> {
 	let Some(conductor) = state.runtime.conductor else {
 		return Ok(Some(BLOCKER_MISSING));
@@ -1027,6 +1029,7 @@ async fn try_deliver_conductor_notice(
 		state,
 		notice,
 		card_notice_key(root_thread_id, base_key),
+		producer,
 	)
 	.await;
 	match res {
@@ -1104,6 +1107,7 @@ async fn process_one_item_notice(
 	let item_id = delivery_scope
 		.item_id
 		.ok_or_else(|| Error::Invalid("missing item_id".into()))?;
+	let producer = super::item_producer_run(state, queue_name, item_id);
 	let Some(who) = notice.recipient.clone() else {
 		let messages = notice.messages.clone();
 		return match try_deliver_conductor_notice(
@@ -1113,6 +1117,7 @@ async fn process_one_item_notice(
 			root_thread_id,
 			notice,
 			base_key,
+			producer,
 		)
 		.await?
 		{
@@ -1142,6 +1147,7 @@ async fn process_one_item_notice(
 			state,
 			notice,
 			card_notice_key(root_thread_id, base_key),
+			producer,
 		)
 		.await;
 		return match res {
@@ -1186,6 +1192,7 @@ async fn process_one_item_notice(
 					task_id,
 					thread_id,
 					run_id: run.id,
+					producer,
 				},
 			)
 			.await
@@ -1378,17 +1385,25 @@ async fn deliver_or_defer_pass_notices_inner(
 			.await?;
 			continue;
 		}
+		let producer = super::item_producer_run(state, queue_name, item_id);
 		let Some(who) = notice.recipient.clone() else {
-			let _ =
-				try_deliver_conductor_notice(store, tx, state, root_thread_id, notice, &base_key)
-					.await?;
+			let _ = try_deliver_conductor_notice(
+				store,
+				tx,
+				state,
+				root_thread_id,
+				notice,
+				&base_key,
+				producer,
+			)
+			.await?;
 			continue;
 		};
 		if is_node_participant(state, &who) {
 			let prior = state.state.clone();
 			tx.savepoint("wq_outbox_node").await?;
 			let key = card_notice_key(root_thread_id, &base_key);
-			match teams::deliver_queue_notice(store, tx, state, notice, key).await {
+			match teams::deliver_queue_notice(store, tx, state, notice, key, producer).await {
 				Ok(()) => tx.release_savepoint("wq_outbox_node").await?,
 				Err(err) => {
 					let _ = tx.rollback_to_savepoint("wq_outbox_node").await;
@@ -1419,6 +1434,7 @@ async fn deliver_or_defer_pass_notices_inner(
 						task_id,
 						thread_id,
 						run_id: run.id,
+						producer,
 					},
 				)
 				.await
