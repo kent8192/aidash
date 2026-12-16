@@ -237,6 +237,7 @@ fn compare(
 	let old = &previous.snapshot;
 	let mut e = Evidence {
 		previous: Some(previous.attempt),
+		previous_input_tokens: previous.input,
 		elapsed_ms: Some(previous.elapsed_ms),
 		uncertain_output_tokens: previous.output,
 		eligible_upper_bound: previous.input,
@@ -904,6 +905,7 @@ mod tests {
 		);
 		assert_eq!(append.evidence.elapsed_ms, Some(3_600_000));
 		assert_eq!(append.evidence.eligible_tokens, Some(20_000));
+		assert_eq!(append.evidence.previous_input_tokens, Some(20_000));
 		assert_eq!(append.evidence.reused_tokens, None);
 		assert_ne!(
 			append.snapshot.instructions,
@@ -934,6 +936,7 @@ mod tests {
 		assert!(compact.evidence.required_bytes.unwrap() > 0);
 		assert!(compact.evidence.required_bytes < append.evidence.required_bytes);
 		assert_eq!(compact.evidence.eligible_tokens, None);
+		assert_eq!(compact.evidence.previous_input_tokens, Some(20_000));
 		body["tools"][0]["name"] = json!("unexpected");
 		let changed = observe(&compacted, &request, &body);
 		assert_eq!(changed.evidence.divergence, Some(Section::Tools));
@@ -1140,6 +1143,7 @@ mod tests {
 		assert_eq!(next.evidence.cause, Cause::NewInput);
 		assert_eq!(next.evidence.eligible_tokens, None);
 		assert_eq!(next.evidence.eligible_upper_bound, Some(20_000));
+		assert_eq!(next.evidence.previous_input_tokens, Some(20_000));
 
 		// A real append splits the stream at the previous boundary. Count
 		// the required HTTP serialization of each item, including the system

@@ -28,6 +28,8 @@
   "cacheGaps": "欠測件数",
   "cacheDecision": "判定",
   "cache_hit": "ヒット率 ≥ 95%",
+  "cache_previous_input": "前回入力に対する再利用率 ≥ 99.99%",
+  "cachePreviousExplanation": "初回を除き、各回のキャッシュ読み取り数を前回の入力数まで数えます。読み取り数だけでは、どのトークンが再利用されたかは特定できません。",
   "cache_reuse": "接頭辞の再利用率 ≥ 99%",
   "cache_preservation": "接頭辞の保持率 100%",
   "cacheTokens": "トークン",

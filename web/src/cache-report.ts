@@ -58,6 +58,8 @@ function group(value: unknown) {
     rejected: count(item.pre_dispatch_rejections),
     coverage: ratio(item.coverage),
     hit: rate(item.hit),
+    previous_input:
+      item.previous_input === undefined ? null : rate(item.previous_input),
     reuse: rate(item.reuse),
     preservation: rate(item.preservation),
     causes: entries(item.causes, count),

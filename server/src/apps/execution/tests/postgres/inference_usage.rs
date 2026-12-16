@@ -1691,6 +1691,8 @@ async fn cache_evidence_rolls_up_once_and_expires_independently_of_usage(
 		snapshot: Default::default(),
 		evidence: Evidence {
 			cause: Cause::Compaction,
+			previous: Some(Uuid::new_v4()),
+			previous_input_tokens: Some(20000),
 			lost_tokens: Some(8000),
 			eligible_tokens: Some(12000),
 			reused_tokens: Some(6000),
@@ -1725,6 +1727,7 @@ async fn cache_evidence_rolls_up_once_and_expires_independently_of_usage(
 	let report = cache_report(&store, filter.clone()).await;
 	assert_eq!(report["overall"]["attempts"], 1);
 	assert_eq!(report["overall"]["reuse"]["rate"], 0.5);
+	assert_eq!(report["overall"]["previous_input"]["rate"], 0.3);
 	assert_eq!(report["overall"]["hit"]["denominator"], 21000);
 	assert_eq!(report["overall"]["summary_bytes"], 47);
 	assert_eq!(
@@ -1801,5 +1804,27 @@ async fn cache_evidence_rolls_up_once_and_expires_independently_of_usage(
 		.unwrap();
 	assert!(bodies(&store, "cache_daily", run.id).await.is_empty());
 	assert_eq!(usage_row(&store, attempt.attempt).await, usage);
+	// A late write cannot recreate an expired witness from a retained
+	// Usage Record, even when there is no longer a duplicate key.
+	sqlx::query(
+		&Query::update()
+			.table(Alias::new("inference_usage"))
+			.value_expr(
+				Alias::new("created_at"),
+				Expr::value(now - Duration::days(DETAIL_DAYS + 1)),
+			)
+			.and_where(Expr::col("attempt_id").eq(Expr::value(rejected.attempt)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert!(
+		store
+			.record_cache_diagnostic(&ACME, run.id, rejected.attempt, &diagnostic)
+			.await
+			.is_err()
+	);
+	assert!(bodies(&store, "cache_diagnostics", run.id).await.is_empty());
 	cleanup(store, &url, &schema).await;
 }

@@ -28,10 +28,18 @@ fn tenant_cache_diagnostics_publish_all_filters_and_the_redacted_response() {
 	for key in ["overall", "by_agent", "by_model", "by_purpose", "by_run"] {
 		assert!(schemas["NativeCacheReport"]["properties"][key].is_object());
 	}
-	for key in ["hit", "reuse", "preservation", "coverage"] {
+	for key in ["hit", "previous_input", "reuse", "preservation", "coverage"] {
 		assert!(schemas["NativeCacheBreakdown"]["properties"][key].is_object());
 	}
-	for key in ["digest", "snapshot", "body", "instructions", "previous"] {
+	for key in [
+		"digest",
+		"snapshot",
+		"body",
+		"instructions",
+		"previous",
+		"previous_input_tokens",
+		"features",
+	] {
 		assert!(schemas["NativeCacheBreakdown"]["properties"][key].is_null());
 	}
 }

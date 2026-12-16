@@ -75,7 +75,39 @@ pub enum MemoryRole {
 #[serde(deny_unknown_fields)]
 pub struct Seal {
 	pub bytes: u64,
+	#[serde(with = "digest")]
 	pub digest: Mac,
+}
+
+// A snapshot contains several full HMACs. Keep the 4 KiB limit without
+// truncating any of them, and accept seals persisted before this encoding.
+mod digest {
+	use super::Mac;
+	use base64::{Engine, engine::general_purpose::STANDARD};
+	use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+	pub fn serialize<S: Serializer>(mac: &Mac, serializer: S) -> Result<S::Ok, S::Error> {
+		serializer.serialize_str(&STANDARD.encode(mac))
+	}
+
+	pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Mac, D::Error> {
+		#[derive(Deserialize)]
+		#[serde(untagged)]
+		enum Stored {
+			Encoded(String),
+			Legacy(Mac),
+		}
+		match Stored::deserialize(deserializer)? {
+			Stored::Legacy(mac) => Ok(mac),
+			Stored::Encoded(text) => {
+				let mut mac = [0; 32];
+				if STANDARD.decode_slice(text, &mut mac) != Ok(mac.len()) {
+					return Err(D::Error::custom("invalid cache seal"));
+				}
+				Ok(mac)
+			}
+		}
+	}
 }
 
 /// One proof per retained image or audio anchor, up to the largest pilot.
@@ -211,7 +243,14 @@ pub struct Snapshot {
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Evidence {
+	/// Operating choices pinned by this Run. No Tenant, key or prompt material.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub features: Option<crate::projection::rollout::Features>,
 	pub previous: Option<Uuid>,
+	/// Settled input of the linked attempt at dispatch. Includes the mutable
+	/// suffix and any later displaced input. Never includes prior output.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub previous_input_tokens: Option<u64>,
 	pub elapsed_ms: Option<u64>,
 	pub cause: Cause,
 	pub divergence: Option<Section>,
@@ -430,6 +469,10 @@ impl Counter {
 	}
 
 	pub fn report(&self, threshold: u8) -> Rate {
+		self.report_basis_points(u16::from(threshold) * 100)
+	}
+
+	fn report_basis_points(&self, threshold: u16) -> Rate {
 		let n = u128::from(self.numerator);
 		let d = u128::from(self.denominator);
 		let allowance = u128::from(self.allowance);
@@ -439,11 +482,11 @@ impl Counter {
 		let target = total * u128::from(threshold);
 		let bounded = !self.unbounded && total > 0;
 		let verdict = if self.violation
-			|| threshold == 100 && n < d
-			|| bounded && best_reads * 100 < best_total * u128::from(threshold)
+			|| threshold == 10_000 && n < d
+			|| bounded && best_reads * 10_000 < best_total * u128::from(threshold)
 		{
 			Verdict::Miss
-		} else if bounded && d > 0 && n * 100 >= target {
+		} else if bounded && d > 0 && n * 10_000 >= target {
 			Verdict::Pass
 		} else {
 			Verdict::Insufficient
@@ -469,6 +512,8 @@ pub struct Totals {
 	pub diagnostics: u64,
 	pub pre_dispatch_rejections: u64,
 	pub hit: Counter,
+	#[serde(default)]
+	paired_reads: Option<Counter>,
 	pub reuse: Counter,
 	pub preservation: Counter,
 	pub causes: BTreeMap<Cause, u64>,
@@ -485,6 +530,23 @@ pub struct Totals {
 }
 
 impl Totals {
+	// A legacy rollup predates this counter. Even if its other rates are
+	// complete, it cannot silently contribute zero to the new denominator.
+	fn previous_input(&self) -> Counter {
+		self.paired_reads
+			.clone()
+			.unwrap_or_else(|| self.legacy_pairs())
+	}
+
+	fn legacy_pairs(&self) -> Counter {
+		let unknown = self.attempts.saturating_sub(self.pre_dispatch_rejections);
+		Counter {
+			unknown,
+			unbounded: unknown != 0,
+			..Default::default()
+		}
+	}
+
 	pub fn observe(
 		&mut self,
 		input: Option<u64>,
@@ -492,6 +554,8 @@ impl Totals {
 		evidence: Option<&Evidence>,
 		summary_bytes: Option<u64>,
 	) {
+		let legacy = self.legacy_pairs();
+		let pairs = self.paired_reads.get_or_insert(legacy);
 		self.attempts += 1;
 		self.diagnostics += u64::from(evidence.is_some());
 		let mut measurement = evidence.cloned().unwrap_or_default();
@@ -504,6 +568,18 @@ impl Totals {
 			return;
 		}
 		self.hit.observe(read, input, e.input_upper_bound);
+		// A surplus on a single request cannot erase another pair's loss.
+		// Reads are provider aggregates, not proof of which tokens were read.
+		match (e.cause, e.previous, e.previous_input_tokens) {
+			(Cause::Initial, None, None) => {}
+			(Cause::Initial, _, _) | (_, None, _) | (_, _, None) => pairs.observe(None, None, None),
+			(_, Some(_), Some(prior)) if !matches!((read,input),(Some(r), Some(i)) if r > i) => {
+				// Even without a read count, the current input bounds how much
+				// could have survived a rewrite.
+				pairs.observe_capped(read.map(|n| n.min(prior)), Some(prior), None, input);
+			}
+			_ => pairs.observe(None, None, None),
+		}
 		self.reuse.observe_capped(
 			e.reused_tokens,
 			e.eligible_tokens,
@@ -543,6 +619,9 @@ impl Totals {
 	}
 
 	pub fn merge(&mut self, other: &Self) {
+		let mut pairs = self.previous_input();
+		pairs.merge(&other.previous_input());
+		self.paired_reads = Some(pairs);
 		self.attempts += other.attempts;
 		self.diagnostics += other.diagnostics;
 		self.pre_dispatch_rejections += other.pre_dispatch_rejections;
@@ -648,7 +727,16 @@ mod tests {
 				fallback: false,
 			},
 			evidence: Evidence {
+				features: Some(crate::projection::rollout::Features {
+					rendering: true,
+					images: Some(crate::projection::rollout::ImageCap::Eight),
+					on_demand_service_guidance: true,
+					batch_image_eviction: true,
+					compaction_tokens: std::num::NonZeroU32::new(u32::MAX),
+					..Default::default()
+				}),
 				previous: Some(Uuid::nil()),
+				previous_input_tokens: maximum,
 				elapsed_ms: maximum,
 				cause: Cause::CompatibilityFallback,
 				divergence: Some(Section::CapabilityIndex),
@@ -674,13 +762,14 @@ mod tests {
 		);
 		let mut legacy = encoded.clone();
 		legacy["snapshot"].as_object_mut().unwrap().remove("media");
-		assert!(
-			serde_json::from_value::<Diagnostic>(legacy)
-				.unwrap()
-				.snapshot
-				.media
-				.is_none()
-		);
+		legacy["snapshot"]["history"]["digest"] = serde_json::json!(digest);
+		let restored = serde_json::from_value::<Diagnostic>(legacy.clone()).unwrap();
+		assert!(restored.snapshot.media.is_none());
+		assert_eq!(restored.snapshot.history, diagnostic.snapshot.history);
+		for invalid in ["AQI=", "invalid", &"A".repeat(44)] {
+			legacy["snapshot"]["history"]["digest"] = serde_json::json!(invalid);
+			assert!(serde_json::from_value::<Diagnostic>(legacy.clone()).is_err());
+		}
 		encoded["snapshot"]["media"][0] = serde_json::json!("c2VjcmV0");
 		assert!(serde_json::from_value::<Diagnostic>(encoded).is_err());
 		let unproven = MediaBoundary {

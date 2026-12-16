@@ -1491,6 +1491,17 @@ test("cache diagnostics preserve unknown usage and send only submitted filters",
   );
   const requests: URLSearchParams[] = [];
   const run = "85a951ad-74c9-478a-8d6a-417413588ddc";
+  // Two lost tokens put this just below target despite rounding to 99.99%.
+  const observed = 19997 / 19999;
+  const previous = {
+    numerator: 19997,
+    denominator: 19999,
+    rate: observed,
+    lower_bound: observed,
+    upper_bound: observed,
+    unknown: 0,
+    verdict: "miss",
+  };
   const rate = {
     numerator: 95000,
     denominator: 100000,
@@ -1540,10 +1551,10 @@ test("cache diagnostics preserve unknown usage and send only submitted filters",
       json: {
         overall:
           requests.length === 1
-            ? group
+            ? { ...group, previous_input: previous }
             : { ...group, uncertain_output_tokens: null, summary_bytes: null },
         by_purpose: { main: group },
-        by_model: { "luna@1": group },
+        by_model: { "luna@1": { ...group, previous_input: previous } },
         by_agent: { reader: group },
         by_run: { [run]: group },
       },
@@ -1566,6 +1577,16 @@ test("cache diagnostics preserve unknown usage and send only submitted filters",
   await expect(hit).toContainText("Insufficient evidence");
   await expect(hit).toContainText("94.06%");
   await expect(hit).toContainText("95.05%");
+  const prior = panel
+    .getByRole("row")
+    .filter({ hasText: "Previous input" })
+    .first();
+  await expect(prior).toContainText("99.989999%");
+  await expect(prior).toContainText("Miss");
+  await expect(prior).toContainText("19,997 / 19,999 tokens");
+  await expect(
+    panel.getByRole("row").filter({ hasText: "luna@1" }),
+  ).toContainText("99.989999% · Miss");
   await expect(hit).toContainText("95,000 / 100,000");
   await expect(panel).toContainText("Uncertain output tokens 20");
   await expect(panel).toContainText("Summary bytes 10");
@@ -1632,6 +1653,8 @@ test("cache diagnostics preserve unknown usage and send only submitted filters",
   });
   await expect(panel).toContainText("Uncertain output tokens Unavailable");
   await expect(panel).toContainText("Summary bytes Unavailable");
+  await expect(prior).toContainText("Unavailable");
+  await expect(prior).not.toContainText("99.989999%");
   await panel.getByLabel("Model ID").fill("denied");
   await apply.click();
   await expect(panel.getByRole("alert")).toBeVisible();

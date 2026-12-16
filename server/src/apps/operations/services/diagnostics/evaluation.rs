@@ -14,6 +14,7 @@ use reinhardt::query::{
 const USAGE_COLUMNS: &[&str] = &[
 	"attempt_id",
 	"run_id",
+	"model_call_id",
 	"response_epoch",
 	"model_id",
 	"model_version",

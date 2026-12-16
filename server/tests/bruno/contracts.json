@@ -78736,6 +78736,10 @@
               "preservation": {
                 "$ref": "#/components/schemas/NativeCacheRate"
               },
+              "previous_input": {
+                "$ref": "#/components/schemas/NativeCacheRate",
+                "description": "Reads capped at the full preceding input for each linked pair."
+              },
               "reuse": {
                 "$ref": "#/components/schemas/NativeCacheRate"
               },
@@ -78761,6 +78765,7 @@
               "pre_dispatch_rejections",
               "coverage",
               "hit",
+              "previous_input",
               "reuse",
               "preservation",
               "causes",

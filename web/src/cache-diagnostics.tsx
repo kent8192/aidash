@@ -16,7 +16,7 @@ import { Field, Panel, useI18n } from "./ui";
 import { apiFetch } from "./transport";
 import { readCacheReport, type CacheReport } from "./cache-report";
 
-const metrics = ["hit", "reuse", "preservation"] as const;
+const metrics = ["hit", "previous_input", "reuse", "preservation"] as const;
 const groups = ["byPurpose", "byModel", "byAgent", "byRun"] as const;
 const filters = [
   "model",
@@ -75,15 +75,30 @@ function ReportTable({
   );
 }
 
-function Results({ report }: { report: CacheReport }) {
+function usePercentage() {
   const { locale, t } = useI18n();
-  const number = new Intl.NumberFormat(locale);
   const percent = new Intl.NumberFormat(locale, {
     style: "percent",
     maximumFractionDigits: 2,
   });
-  const show = (fraction: number | null) =>
-    fraction === null ? t("cacheUnavailable") : percent.format(fraction);
+  const precise = new Intl.NumberFormat(locale, {
+    style: "percent",
+    maximumFractionDigits: 6,
+  });
+  return (fraction: number | null, metric?: (typeof metrics)[number]) => {
+    if (fraction === null) return t("cacheUnavailable");
+    if (metric !== "previous_input") return percent.format(fraction);
+    const value = precise.format(fraction);
+    return fraction < 0.9999 && value === precise.format(0.9999)
+      ? "<" + value
+      : value;
+  };
+}
+
+function Results({ report }: { report: CacheReport }) {
+  const { locale, t } = useI18n();
+  const number = new Intl.NumberFormat(locale);
+  const show = usePercentage();
   const quantity = (value: number | null) =>
     value === null ? t("cacheUnavailable") : number.format(value);
   const { overall } = report;
@@ -114,9 +129,18 @@ function Results({ report }: { report: CacheReport }) {
         ].map((key) => t(key))}
         rows={metrics.map((key) => {
           const row = overall[key];
+          if (row === null)
+            return [
+              t("cache_" + key),
+              t("cacheUnavailable"),
+              t("cache_insufficient"),
+              "—",
+              "—",
+              "—",
+            ];
           return [
             t("cache_" + key),
-            show(row.rate),
+            show(row.rate, key),
             <span
               className={
                 row.verdict === "miss" ? "text-destructive" : undefined
@@ -125,8 +149,8 @@ function Results({ report }: { report: CacheReport }) {
               {t("cache_" + row.verdict)}
             </span>,
             row.lowerBound === row.upperBound
-              ? show(row.lowerBound)
-              : show(row.lowerBound) + " – " + show(row.upperBound),
+              ? show(row.lowerBound, key)
+              : show(row.lowerBound, key) + " – " + show(row.upperBound, key),
             counts(row.numerator, row.denominator) +
               " " +
               t(key === "preservation" ? "cacheBytes" : "cacheTokens"),
@@ -135,6 +159,7 @@ function Results({ report }: { report: CacheReport }) {
         })}
       />
       <Hint>{t("cacheExplanation")}</Hint>
+      <Hint>{t("cachePreviousExplanation")}</Hint>
       {overall.causes.length > 0 && (
         <ReportTable
           label={t("cacheCause")}
@@ -186,10 +211,7 @@ function Distribution({
 }) {
   const { locale, t } = useI18n();
   const [limit, setLimit] = useState(10);
-  const percent = new Intl.NumberFormat(locale, {
-    style: "percent",
-    maximumFractionDigits: 2,
-  });
+  const show = usePercentage();
   return (
     <div className="grid min-w-0 gap-1">
       <ReportTable
@@ -206,11 +228,8 @@ function Distribution({
             group.attempts.toLocaleString(locale),
           ...metrics.map((key) => {
             const row = group[key];
-            const rate =
-              row.rate === null
-                ? t("cacheUnavailable")
-                : percent.format(row.rate);
-            return rate + " · " + t("cache_" + row.verdict);
+            if (row === null) return t("cacheUnavailable");
+            return show(row.rate, key) + " · " + t("cache_" + row.verdict);
           }),
         ])}
       />

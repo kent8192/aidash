@@ -39,6 +39,8 @@ pub struct Breakdown {
 	pub pre_dispatch_rejections: u64,
 	pub coverage: Option<f64>,
 	pub hit: Rate,
+	/// Reads capped at the full preceding input for each linked pair.
+	pub previous_input: Rate,
 	pub reuse: Rate,
 	pub preservation: Rate,
 	pub causes: BTreeMap<Cause, u64>,
@@ -68,6 +70,7 @@ impl Totals {
 			pre_dispatch_rejections: self.pre_dispatch_rejections,
 			coverage: (self.attempts > 0).then(|| self.diagnostics as f64 / self.attempts as f64),
 			hit: self.hit.report(95),
+			previous_input: self.previous_input().report_basis_points(9_999),
 			reuse: self.reuse.report(99),
 			preservation: self.preservation.report(100),
 			causes: self.causes,
@@ -201,6 +204,94 @@ mod tests {
 	use crate::provider::cache::Verdict;
 	use rstest::rstest;
 	use serde_json::json;
+
+	#[rstest]
+	fn previous_input_includes_rewrites_and_limits_surplus_to_its_pair() {
+		let mut totals = Totals::default();
+		let first = Evidence {
+			cause: Cause::Initial,
+			..Default::default()
+		};
+		totals.observe(Some(20_000), Some(0), Some(&first), Some(0));
+		let next = Evidence {
+			cause: Cause::NewInput,
+			previous: Some(Uuid::nil()),
+			previous_input_tokens: Some(20_000),
+			eligible_tokens: Some(20_000),
+			..Default::default()
+		};
+		totals.observe(Some(25_000), Some(19_997), Some(&next), Some(0));
+		assert_eq!(
+			totals.clone().breakdown().previous_input.verdict,
+			Verdict::Miss
+		);
+		let folded = Evidence {
+			cause: Cause::Compaction,
+			previous_input_tokens: Some(25_000),
+			eligible_tokens: Some(8_000),
+			reused_tokens: Some(7_000),
+			..next
+		};
+		let mut daily = Totals::default();
+		daily.observe(Some(30_000), Some(29_000), Some(&folded), Some(0));
+		totals.merge(&daily);
+		let report = totals.clone().breakdown();
+		assert_eq!(report.previous_input.numerator, 44_997);
+		assert_eq!(report.previous_input.denominator, 45_000);
+		assert_eq!(report.previous_input.verdict, Verdict::Pass);
+		assert_eq!(report.hit.denominator, 75_000);
+		assert_eq!(report.reuse.rate, None);
+		let mut old = serde_json::to_value(&daily).unwrap();
+		old.as_object_mut().unwrap().remove("paired_reads");
+		totals.merge(&serde_json::from_value(old).unwrap());
+		assert_eq!(
+			totals.breakdown().previous_input.verdict,
+			Verdict::Insufficient
+		);
+	}
+
+	#[rstest]
+	fn a_shorter_prompt_cannot_recover_the_whole_previous_input_even_with_missing_reads() {
+		let mut totals = Totals::default();
+		let evidence = Evidence {
+			previous: Some(Uuid::nil()),
+			previous_input_tokens: Some(10_000),
+			cause: Cause::Compaction,
+			..Default::default()
+		};
+		totals.observe(Some(4_000), None, Some(&evidence), None);
+		let prior = totals.breakdown().previous_input;
+		assert_eq!(prior.rate, None);
+		assert_eq!(prior.upper_bound, Some(0.4));
+		assert_eq!(prior.verdict, Verdict::Miss);
+	}
+
+	#[rstest]
+	fn previous_input_threshold_uses_counts_before_rounding() {
+		let mut totals = Totals::default();
+		let mut evidence = Evidence {
+			previous: Some(Uuid::nil()),
+			previous_input_tokens: Some(10_000),
+			cause: Cause::NewInput,
+			..Default::default()
+		};
+		totals.observe(Some(11_000), Some(9_999), Some(&evidence), None);
+		assert_eq!(
+			totals.clone().breakdown().previous_input.verdict,
+			Verdict::Pass
+		);
+		evidence.previous_input_tokens = Some(9_999);
+		totals.observe(Some(15_000), Some(9_998), Some(&evidence), None);
+		assert_eq!(
+			totals.clone().breakdown().previous_input.verdict,
+			Verdict::Miss
+		);
+		totals.observe(None, None, None, None);
+		assert_eq!(
+			totals.breakdown().previous_input.verdict,
+			Verdict::Insufficient
+		);
+	}
 
 	#[rstest]
 	fn a_missing_snapshot_or_prior_output_is_not_an_observed_zero() {

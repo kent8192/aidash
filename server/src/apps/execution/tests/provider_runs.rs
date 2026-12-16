@@ -553,7 +553,8 @@ async fn responses_runs_pass_reasoning_back_under_one_opaque_session_id(
 		sse(&[
 			json!({"type":"response.reasoning_summary_text.delta","delta":"thinking"}),
 			json!({"type":"response.completed","response":{"status":"completed","output":output,
-				"usage":{"input_tokens":5,"output_tokens":3}}}),
+				"usage":{"input_tokens":if replayed { 8 } else { 5 }, "output_tokens":3,
+					"input_tokens_details":{"cached_tokens": if replayed { 4 } else { 0 }}}}}),
 		])
 	}));
 	server.handle(rest::post("/effect").respond(MockResponse::json(json!({"ok":true}))));
@@ -619,6 +620,26 @@ async fn responses_runs_pass_reasoning_back_under_one_opaque_session_id(
 		.collect();
 	assert_eq!(requests.len(), 2, "{requests:?}");
 	assert!(requests.iter().all(|body| body["stream"] == true));
+	// The provider reports five input and three output tokens on turn one.
+	// Turn two compares against the settled five, even after a tool result.
+	let sql = Query::select()
+		.columns(["attempt_id", "body"].map(Alias::new))
+		.from(Alias::new("cache_diagnostics"))
+		.and_where(Expr::col("run_id").eq(Expr::value(runs[0].id)))
+		.to_string(PostgresQueryBuilder);
+	let pairs: Vec<(uuid::Uuid, Value)> = sqlx::query_as(&sql)
+		.fetch_all(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(pairs.len(), 2);
+	let (initial, _) = pairs
+		.iter()
+		.find(|(_, d)| d["evidence"]["cause"] == "initial")
+		.unwrap();
+	let (_, next) = pairs.iter().find(|(id, _)| id != initial).unwrap();
+	assert_eq!(next["evidence"]["previous"], json!(initial));
+	assert_eq!(next["evidence"]["previous_input_tokens"], 5);
+	assert_eq!(next["evidence"]["uncertain_output_tokens"], 3);
 	let input = requests[1]["input"].as_array().unwrap();
 	let position = |kind: &str| {
 		input

@@ -71,6 +71,7 @@ pub(super) async fn record(
 	let Some(mut diagnostic) = probe.and_then(CacheProbe::take) else {
 		return;
 	};
+	diagnostic.evidence.features = run.context.cache_pin.map(|pin| pin.features);
 	if let UsageOutcome::Completed(report) = usage {
 		diagnostic
 			.evidence

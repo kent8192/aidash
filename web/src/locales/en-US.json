@@ -28,6 +28,8 @@
   "cacheGaps": "Missing",
   "cacheDecision": "Verdict",
   "cache_hit": "Cache hit rate ≥ 95%",
+  "cache_previous_input": "Previous input ≥ 99.99%",
+  "cachePreviousExplanation": "For each follow-up, cache reads count up to the size of the previous input. This comparison excludes the first request. Read counts alone cannot identify which tokens were reused.",
   "cache_reuse": "Prefix reuse ≥ 99%",
   "cache_preservation": "Prefix preservation 100%",
   "cacheTokens": "tokens",
