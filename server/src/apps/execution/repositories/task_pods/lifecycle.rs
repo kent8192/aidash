@@ -148,6 +148,18 @@ pub(crate) fn slot_of(rows: &Rows) -> Result<Slot> {
 	})
 }
 
+/// Compare copies of lifecycle state without changing the stored lease.
+/// Healthy polls advance the lease while the Runner is answering. A
+/// receipt covers the same placement and copies across such renewals.
+/// Keep all identity, state, generation, claim and checkpoint evidence.
+pub(super) fn wipe_receipt_slot(rows: &Rows) -> Result<Slot> {
+	let mut slot = slot_of(rows)?;
+	if let Some(pod) = &mut slot.pod {
+		pod.lease_expires_at = None;
+	}
+	Ok(slot)
+}
+
 fn write_layer(row: &mut TaskLayer, slot: &Slot) -> Result<()> {
 	let layer = &slot.layer;
 	debug_assert_eq!(row.id, layer.id);
