@@ -1162,16 +1162,7 @@ async fn wipe_pending_thread_releases_row_lock_before_runner_and_wipe_thread(
 	assert_eq!(wipe.runs.len(), 1);
 
 	let store_exec = store.clone();
-	let wipe_exec = PendingThreadWipe {
-		thread: wipe.thread,
-		tenant: wipe.tenant.clone(),
-		space_id: wipe.space_id,
-		ticket: wipe.ticket.clone(),
-		deleted: wipe.deleted,
-		settings: wipe.settings.clone(),
-		runs: wipe.runs.clone(),
-	};
-	let mut exec = tokio::spawn(async move { execute_thread_wipe(&store_exec, &wipe_exec).await });
+	let mut exec = tokio::spawn(async move { execute_thread_wipe(&store_exec, &wipe).await });
 	gate.wait_for_runner(&mut exec).await;
 
 	// While stop_run is stalled at the Runner, no threads row lock is held.
@@ -1180,20 +1171,21 @@ async fn wipe_pending_thread_releases_row_lock_before_runner_and_wipe_thread(
 		.column(Alias::new("id"))
 		.from(Alias::new("threads"))
 		.and_where(Expr::col("id").eq(Expr::value(thread.id)))
+		.and_where(Expr::col("scratch_wipe_requested").eq(true))
 		.lock(LockType::NoKeyUpdate)
 		.lock_behavior(reinhardt::query::LockBehavior::Nowait)
 		.build(PostgresQueryBuilder);
 	let locked = check_tx.fetch_optional(&sql, convert_values(values)).await;
 	assert!(
 		matches!(locked, Ok(Some(_))),
-		"threads row lock must not be held during stop_run: {locked:?}"
+		"the pending request must remain visible and unlocked during stop_run: {locked:?}"
 	);
 	check_tx.rollback().await.unwrap();
 
 	gate.release.notify_one();
 	exec.await.unwrap().unwrap();
-	complete_thread_wipe(&store, &wipe).await.unwrap();
 
+	// The same generation-checked operation commits the acknowledgment.
 	let pending: bool =
 		sqlx::query_scalar("SELECT scratch_wipe_requested FROM threads WHERE id = $1")
 			.bind(thread.id)
