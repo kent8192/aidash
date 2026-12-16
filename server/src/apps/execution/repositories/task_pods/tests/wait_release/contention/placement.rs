@@ -176,6 +176,15 @@ async fn tool_yields_the_space_to_dispatch_before_retry(
 			queue.request_reclaim(holder, "cluster").await;
 			task_pods::wait_release::maintain(&rig.store).await.unwrap();
 			rig.assert_stowing(holder).await;
+			// A GET started before the physical release may answer after
+			// the receipt. It must not repopulate the invalidated reading.
+			let (trigger, refresh) = oneshot::channel();
+			rig.runner.lock().unwrap().refresh = Some(trigger);
+			let mut stale = std::pin::pin!(task_pods::cluster::refresh(&rig.store));
+			let reply = tokio::select! {
+				early = &mut stale => panic!("expected an in-flight CSI read: {early:?}"),
+				reply = refresh => reply.unwrap(),
+			};
 			super::super::stopped(rig, placed).await;
 			for _ in 0..3 {
 				task_pods::outbox::run_layer_now(&rig.store, placed.layer_id)
@@ -187,6 +196,9 @@ async fn tool_yields_the_space_to_dispatch_before_retry(
 			assert!(saved.restore.is_some());
 			assert!(!saved.has_volume);
 			assert_eq!(queue.fence(holder).await, None);
+			reply.send(0).unwrap();
+			assert_eq!(stale.await, None);
+			assert_eq!(task_pods::cluster::observed_free_bytes(&rig.store), None);
 			let runner = rig.runner.lock().unwrap();
 			for route in ["/layer/checkpoint", "/layer/release"] {
 				assert_eq!(
@@ -459,8 +471,13 @@ async fn a_slow_reclaim_does_not_hold_tool_authority(
 }
 
 #[rstest::rstest]
+#[case::before_maintenance(false)]
+#[case::during_maintenance(true)]
 #[tokio::test]
-async fn recovered_cluster_capacity_spares_the_idle_holder(#[future] database: DatabaseFixture) {
+async fn recovered_cluster_capacity_spares_the_idle_holder(
+	#[case] late_shortage: bool,
+	#[future] database: DatabaseFixture,
+) {
 	let db = database.await;
 	let queue = Queue::new(
 		&db,
@@ -478,8 +495,28 @@ async fn recovered_cluster_capacity_spares_the_idle_holder(#[future] database: D
 	timeout(WATCHDOG, async {
 		queue.request_reclaim(idle.id, "cluster").await;
 		// A node became available after discovery, before any eviction.
-		rig.runner.lock().unwrap().largest_free_bytes = Some(64 << 30);
-		task_pods::wait_release::maintain(&rig.store).await.unwrap();
+		let mut maintenance = std::pin::pin!(task_pods::wait_release::maintain(&rig.store));
+		if late_shortage {
+			let (trigger, refresh) = oneshot::channel();
+			rig.runner.lock().unwrap().refresh = Some(trigger);
+			let reply = tokio::select! {
+				early = &mut maintenance => panic!("maintenance skipped the fresh CSI read: {early:?}"),
+				reply = refresh => reply.unwrap(),
+			};
+			rig.runner.lock().unwrap().largest_free_bytes = Some(64 << 30);
+			assert_eq!(
+				task_pods::cluster::refresh(&rig.store).await,
+				Some(64 << 30)
+			);
+			reply.send(0).unwrap();
+		} else {
+			rig.runner.lock().unwrap().largest_free_bytes = Some(64 << 30);
+		}
+		maintenance.await.unwrap();
+		assert_eq!(
+			task_pods::cluster::observed_free_bytes(&rig.store),
+			Some(64 << 30)
+		);
 		assert_eq!(queue.fence(idle.id).await, Some(holder));
 		assert_eq!(queue.fence(queue.reader.task_id).await, None);
 		assert!(
