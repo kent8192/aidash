@@ -348,6 +348,30 @@ impl Reads<'_> {
 				.await
 				.map_err(aidash_application::Error::from)?;
 		}
+		// Disclosure still checks every row. Legacy events without an ID
+		// keep the full sender/content lookup and check all matches.
+		let sources: Vec<_> = rows
+			.iter()
+			.filter_map(|event| {
+				let (kind, field) = match event.kind.as_str() {
+					"message.created" | "message.thread_opened" => ("message", "id"),
+					kind if kind.starts_with("task.") => ("message", "message_id"),
+					kind if kind.starts_with("conversation.") => ("conversation", "id"),
+					_ => return None,
+				};
+				Some((
+					event.thread_id?,
+					kind.to_owned(),
+					event.data[field].as_str()?.parse().ok()?,
+				))
+			})
+			.collect();
+		if !sources.is_empty() {
+			self.access
+				.prepare_state_sources(&sources)
+				.await
+				.map_err(aidash_application::Error::from)?;
+		}
 		Ok(())
 	}
 }
@@ -397,16 +421,18 @@ pub(crate) async fn state_events(
 					.add(Expr::col(Alias::new("node")).eq(Expr::value(node.to_owned()))),
 			);
 		}
+		// One extra row answers the cursor lookahead without another round trip.
+		// Only the scanned page enters the disclosure checks and advances the cursor.
 		let page = query
-			.clone()
 			.and_where(Expr::col(Alias::new("sequence")).lt(Expr::value(cursor)))
-			.limit(size as u64)
+			.limit((size + 1) as u64)
 			.to_string(PostgresQueryBuilder);
-		let rows: Vec<Event> = aidash_server::database::query_as(&page)
+		let mut rows: Vec<Event> = aidash_server::database::query_as(&page)
 			.fetch_all(&mut **reads.access.tx)
 			.await
 			.map_err(aidash_application::Error::from)?;
-		let exhausted = rows.len() < size;
+		let has_more = rows.len() > size;
+		rows.truncate(size);
 		scanned += rows.len();
 		reads.prepare_event_rows(&rows).await?;
 		let mut rows = rows.into_iter().peekable();
@@ -446,21 +472,11 @@ pub(crate) async fn state_events(
 				break;
 			}
 		}
-		if exhausted {
+		if result.len() == EVENT_PROJECTION_PAGE || scanned == EVENT_SCAN_LIMIT {
+			partial |= has_more;
 			break;
 		}
-		if result.len() == EVENT_PROJECTION_PAGE || scanned == EVENT_SCAN_LIMIT {
-			if !partial {
-				let lookahead = query
-					.and_where(Expr::col(Alias::new("sequence")).lt(Expr::value(cursor)))
-					.limit(1)
-					.to_string(PostgresQueryBuilder);
-				partial = aidash_server::database::query_as::<Event>(&lookahead)
-					.fetch_optional(&mut **reads.access.tx)
-					.await
-					.map_err(aidash_application::Error::from)?
-					.is_some();
-			}
+		if !has_more {
 			break;
 		}
 	}

@@ -112,6 +112,17 @@ fn message_text_content(content: &Value) -> String {
 		.join("\n")
 }
 
+// During Run input pagination the model only gets thread_read. This
+// summary turn must not consume a Conductor or a Participant reply.
+fn run_message_catch_up(request: &Value) -> bool {
+	request["tools"]
+		.as_array()
+		.is_some_and(|tools| tools.len() == 1 && tools[0]["function"]["name"] == "thread_read")
+		&& request["messages"]
+			.to_string()
+			.contains("Run-message catch-up:")
+}
+
 fn execution_summary_reply(body: &Value, prose: &str) -> Option<Value> {
 	// A continuation can surround the JSON with other user content.
 	let retained = body["messages"]
@@ -3668,8 +3679,8 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 			"why": "Process both chapters concurrently through one worker template"
 		}],
 		"entry_points": ["worker"],
-		"exit_points": ["worker"],
-		"why_entry_exit": "Each queued chapter runs through worker and returns to Conductor"
+		"exit_points": ["boundary"],
+		"why_entry_exit": "The boundary returns the worker's chapter summaries to the Conductor."
 	});
 	let script = vec![
 		call(
@@ -3681,16 +3692,45 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 			"work_handoff",
 			json!({"instruction": "Summarize the assigned chapter."}),
 		),
-		// Each item Task carries the queue's completion criteria as its Goal (#1403),
-		// so the Goal judge answers after each chapter.
-		say("Chapter 1 summary."),
-		say(r#"{"verdict":"met","reason":"Chapter 1 summarized."}"#),
-		say("Chapter 2 summary."),
-		say(r#"{"verdict":"met","reason":"Chapter 2 summarized."}"#),
+		call(
+			"human_request",
+			json!({"kind":"QUESTION","prompt":"Ready to close the chapter queue?"}),
+		),
 		say("Both chapters summarized."),
-		say(r#"{"verdict":"met","reason":"Both chapters summarized."}"#),
 	];
-	let scenario = Scenario::open(&fixture, false, script).await;
+	let mut conductor = script.into_iter();
+	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
+	// Match the chapter and the collector independently. Each item has its
+	// own Goal judge, and either chapter may reach the boundary first.
+	let mut collected = 0;
+	scenario.respond_with(move |request| {
+		let messages = request["messages"].to_string();
+		if messages.contains("You judge whether a task") {
+			return Some(say(
+				r#"{"verdict":"met","reason":"The assigned chapters were summarized."}"#,
+			));
+		}
+		let tools = request["tools"].to_string();
+		if run_message_catch_up(request) {
+			return Some(say("Summarize both chapters and collect each result."));
+		}
+		if tools.contains("goal_propose") {
+			return conductor.next();
+		}
+		if tools.contains("work_return") {
+			collected += 1;
+			return Some(call(
+				"work_return",
+				json!({"content":format!("Collected summary {collected}.")}),
+			));
+		}
+		for chapter in 1..=2 {
+			if messages.contains(&format!("Item ID: ch-{chapter}")) {
+				return Some(say(&format!("Chapter {chapter} summary.")));
+			}
+		}
+		None
+	});
 	// A person may set the Work Queue's protective ceiling before the Conductor
 	// applies the document that declares the queue (ADR 0193). The stored value
 	// is what the scaler dispatches under.
@@ -3838,6 +3878,56 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 		"{card}"
 	);
 
+	// The first chapter can wake the Conductor before the second return.
+	// Keep the Card open until both returns reach its input ledger.
+	let waiting = scenario
+		.advance_until(|run| {
+			matches!(&run.state,
+				aidash_domain::RunState::Waiting(wait) if wait.request_id().is_some()
+			)
+		})
+		.await;
+	let aidash_domain::RunState::Waiting(wait) = waiting.state else {
+		unreachable!()
+	};
+	let request = wait.request_id().unwrap();
+	let worker = Harness {
+		federation: scenario.runtime.clone(),
+	};
+	for _ in 0..50 {
+		if scenario
+			.runtime
+			.store
+			.run_inputs(&TEST_FIXTURE, scenario.run)
+			.await
+			.unwrap()
+			.iter()
+			.any(|input| input.content == "Collected summary 2.")
+		{
+			break;
+		}
+		tick(&worker).await;
+	}
+	let inputs = scenario
+		.runtime
+		.store
+		.run_inputs(&TEST_FIXTURE, scenario.run)
+		.await
+		.unwrap();
+	for summary in ["Collected summary 1.", "Collected summary 2."] {
+		assert!(
+			inputs.iter().any(|input| input.content == summary),
+			"{summary}"
+		);
+	}
+	let (status, answer) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/human-requests/{request}/answer"),
+		json!({"answer":"Both chapters are in. Finish."}),
+	)
+	.await;
+	assert_eq!(status, 200, "{answer}");
 	scenario.until(RunPhase::Completed).await;
 	let card = scenario.card().await;
 	let queues = card["work_queues"]
