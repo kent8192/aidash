@@ -1180,10 +1180,12 @@ class NativeCacheFixtureTest(unittest.TestCase):
         self.assertEqual(len(routes), 1)
         self.assertEqual(routes[0]["model"], {"id": "trial-model-standard", "version": "1.0.0"})
         self.assertTrue(routes[0]["features"]["rendering"])
-        self.assertEqual(routes[0]["features"]["images"], "4")
-        self.assertTrue(routes[0]["features"]["batch_image_eviction"])
+        self.assertEqual(evaluation.CACHE_CANDIDATE, "adr0203-pilot/3")
+        self.assertIsNone(routes[0]["features"]["images"])
+        self.assertNotIn("batch_image_eviction", routes[0]["features"])
         self.assertTrue(routes[0]["features"]["on_demand_service_guidance"])
         original = cli.fixture_cache_routes(True, "trial", selected, original=True)
+        self.assertEqual(original[0]["features"]["images"], "4")
         self.assertNotIn("batch_image_eviction", original[0]["features"])
         self.assertNotIn("on_demand_service_guidance", original[0]["features"])
         with self.assertRaises(ValueError):
@@ -1219,6 +1221,12 @@ class NativeCacheFixtureTest(unittest.TestCase):
             "on_demand_service_guidance": True, "exposure": True,
             "tool_results": True, "model_calls": True}})
         self.assertTrue(evaluation.candidate_observed([proven], profile))
+        current = dict(proven, cache_diagnostic={"cause": "initial", "features": {
+            "rendering": True, "images": None, "on_demand_service_guidance": True,
+            "exposure": True, "tool_results": True, "model_calls": True}})
+        self.assertTrue(evaluation.candidate_observed([current], evaluation.CACHE_CANDIDATE))
+        self.assertFalse(evaluation.candidate_observed([current], profile))
+        self.assertFalse(evaluation.candidate_observed([proven], evaluation.CACHE_CANDIDATE))
         self.assertFalse(evaluation.candidate_observed([proven], "adr0203-pilot/1"))
         for key, value in (("images", "8"), ("tool_results", 1), ("exposure", False),
                            ("compaction_tokens", 50_000)):

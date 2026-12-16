@@ -1475,17 +1475,22 @@ def long_context(observation, outcome):
 
 
 CACHE_ORIGINAL = "adr0203-pilot/1"
-CACHE_CANDIDATE = "adr0203-pilot/2"
+CACHE_BATCHED = "adr0203-pilot/2"
+CACHE_CANDIDATE = "adr0203-pilot/3"
 HIT_BASIS_POINTS = 9_500
 PREVIOUS_INPUT_BASIS_POINTS = 9_999
 
 
 def cache_features(profile):
-    features = {"rendering": True, "model_calls": True, "tool_results": True, "images": "4", "exposure": True}
-    if profile == CACHE_CANDIDATE:
-        features.update(batch_image_eviction=True, on_demand_service_guidance=True)
-    elif profile != CACHE_ORIGINAL:
+    if profile not in (CACHE_ORIGINAL, CACHE_BATCHED, CACHE_CANDIDATE):
         raise ValueError("unknown Native cache fixture profile")
+    # The Native witness serializes ordinary image replay as a null cap.
+    features = {"rendering": True, "model_calls": True, "tool_results": True, "exposure": True,
+                "images": None if profile == CACHE_CANDIDATE else "4"}
+    if profile != CACHE_ORIGINAL:
+        features["on_demand_service_guidance"] = True
+    if profile == CACHE_BATCHED:
+        features["batch_image_eviction"] = True
     return features
 
 

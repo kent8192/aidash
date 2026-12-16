@@ -103,10 +103,11 @@ of the executed copy and the evaluator checkout are distinct fields.
 For a same-binary comparison, pass `--native-cache-original` to the
 original V5 arm and `--native-cache-candidate` to the current V5 arm.
 The two switches are mutually exclusive. Omitting both keeps the ordinary
-control. The result records `adr0203-pilot/1` or `adr0203-pilot/2`.
-The second profile enables batched image eviction and service instructions
-on demand. Its Main attempts must show the exact pinned features as well
-as V5. An old report without feature evidence cannot prove the new profile.
+control. The original records `adr0203-pilot/1`. The current candidate
+records `adr0203-pilot/3` and uses ordinary image replay with service
+instructions on demand. The evaluator still accepts archived
+`adr0203-pilot/2` reports with batched image eviction. Each candidate
+Main attempt must show V5 and the exact features for its profile.
 The candidate checks the executing Node's Main
 usage for revision 5 and a diagnostic. Compare the independent oracle,
 attempt inventory, returned tool results and preservation. The local fixture
@@ -357,7 +358,7 @@ development fixture, an approved OCR pilot and individually validated
 routes. Configure the executing Node with an exact model reference.
 
 ```sh
-export AIDASH_NATIVE_CACHE_ROLLOUT='[{"model":{"id":"reader","version":"1.0.0"},"features":{"rendering":true,"exposure":true,"model_calls":true,"tool_results":true,"images":"4","batch_image_eviction":true,"on_demand_service_guidance":true}}]'
+export AIDASH_NATIVE_CACHE_ROLLOUT='[{"model":{"id":"reader","version":"1.0.0"},"features":{"rendering":true,"exposure":true,"model_calls":true,"tool_results":true,"images":null,"on_demand_service_guidance":true}}]'
 ```
 
 - `rendering` selects Native V5. `exposure` permits in-history exposure only
@@ -366,10 +367,13 @@ export AIDASH_NATIVE_CACHE_ROLLOUT='[{"model":{"id":"reader","version":"1.0.0"},
 - `model_calls` isolates independent judgment and Memory contexts.
   `tool_results` enables compact previews and references to equal, visible,
   versioned reads. Every repeated read still executes under current authority.
-- `images` caps historical images at 1, 2, 4 or 8. The ten-percent retained
-  input budget and route limits also apply. Begin with 4. Compare all four
-  options before choosing any production setting. A new selection keeps its
-  own admission check.
+- Leave `images` null or omit it and omit `batch_image_eviction` for ordinary
+  replay. This removes the pilot count cap and ten-percent history budget.
+  Model, context, memory and authorization limits still apply. For existing
+  rollout entries remove both overrides before admitting new Runs. Running
+  agents retain their pins.
+- For a separate constrained comparison only, setting `images` to 1, 2, 4
+  or 8 enables both the count cap and the ten-percent history budget.
 - With `images`, set `batch_image_eviction` to apply the
   [ADR 0208](../adr/0208-images-the-model-was-shown-stay-in-the-runs-history.md) quarter rule on overflow.
   When the image token budget overflows with at least four residents,
