@@ -77,6 +77,7 @@ impl OutputScope for Reads<'_> {
 		let Some(_visit) = self.access.output_visit(grant) else {
 			return Ok(true);
 		};
+		let _recheck = aidash_harness::execution::timings::read_recheck();
 		let walk = self
 			.access
 			.begin_read_walk(DecisionOwner::RemoteGrant(grant), outermost);

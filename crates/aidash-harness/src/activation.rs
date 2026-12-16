@@ -251,11 +251,17 @@ impl Runtime {
 				let result = async {
 					let visibility = repository.visibility().await?;
 					metrics::counter!("aidash_activation_recovery_scans_total").increment(1);
+					let started = Instant::now();
 					let run = repository.recover().await?;
+					let elapsed = started.elapsed();
 					metrics::gauge!("aidash_activation_last_recovery_timestamp_seconds")
 						.set(chrono::Utc::now().timestamp() as f64);
 					if let Some((run, token)) = run {
-						visibility.advance(run, token).await?;
+						crate::execution::timings::with_lease(
+							elapsed,
+							visibility.advance(run, token),
+						)
+						.await?;
 					}
 					Result::Ok(())
 				}
@@ -357,7 +363,10 @@ impl Runtime {
 		repository: &dyn ActivationRepository,
 		message: &dyn ActivationDelivery,
 	) -> Result<()> {
+		let started = Instant::now();
+		let mut elapsed = Duration::ZERO;
 		let disposition = activation::receive(repository, message, || {
+			elapsed = started.elapsed();
 			self.progress.store(true, Ordering::Release)
 		})
 		.await?;
@@ -374,7 +383,7 @@ impl Runtime {
 			{
 				tokio::time::sleep(Duration::from_millis(25)).await;
 			}
-			visibility.advance(*run, token).await?;
+			crate::execution::timings::with_lease(elapsed, visibility.advance(*run, token)).await?;
 		}
 		Ok(())
 	}
