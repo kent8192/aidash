@@ -1130,6 +1130,7 @@ async fn rolled_back_staged_and_direct_appends_stay_isolated_and_never_pollute_c
 
 	// Start tx1: append an uncommitted DB row (seq 7), THEN enter batch::scope and append a staged event (seq 8).
 	let mut tx1 = fx.store.pool.begin(&fx.scope).await.unwrap();
+	tx1.savepoint("private_append").await.unwrap();
 	let direct_cmd = JournalCommand {
 		expected_sequence: 6,
 		sender_task: None,
@@ -1154,6 +1155,8 @@ async fn rolled_back_staged_and_direct_appends_stay_isolated_and_never_pollute_c
 		.await
 		.unwrap();
 
+	// RELEASE leaves the child write private until the outer commit.
+	tx1.release_savepoint("private_append").await.unwrap();
 	subnode_journal::batch::scope(async {
 		subnode_journal::batch::begin(&mut *tx1).await.unwrap();
 		let staged_cmd = JournalCommand {
@@ -1496,6 +1499,7 @@ async fn binding_snapshot_cache_reuses_and_verifies_run_tenant_node_thread(
 		.id;
 	let uncomm_run = Uuid::new_v4();
 	let mut tx_uncomm = fx.store.pool.begin(&fx.scope).await.unwrap();
+	tx_uncomm.savepoint("private_run").await.unwrap();
 	let (ins_sql, ins_vals) = Query::insert()
 		.into_table(Alias::new("task_executions"))
 		.columns([
@@ -1563,7 +1567,11 @@ async fn binding_snapshot_cache_reuses_and_verifies_run_tenant_node_thread(
 		cache1.inspect_raw::<Value>(&bs_key).await.is_none(),
 		"uncommitted run snapshot must never be published to cache"
 	);
-	tx_uncomm.rollback().await.unwrap();
+	tx_uncomm
+		.rollback_to_savepoint("private_run")
+		.await
+		.unwrap();
+	tx_uncomm.commit().await.unwrap();
 
 	// Deleting committed Run from PG invalidates reuse even while L1 & Redis L2 remain warm.
 	sqlx::query("DELETE FROM task_executions WHERE id = $1")

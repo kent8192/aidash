@@ -79,7 +79,7 @@ use reinhardt::db::{
 	orm::{Model, execution::convert_values},
 };
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -102,17 +102,6 @@ pub(crate) struct Stream {
 pub(crate) enum Append {
 	Written(Event, Vec<Notice>),
 	Replay(Event),
-}
-
-pub(crate) fn committed_only_predicate(alias: Option<&str>) -> SimpleExpr {
-	let col = match alias {
-		Some(alias) => format!("{alias}.xmin"),
-		None => "xmin".to_owned(),
-	};
-	Expr::cust(format!(
-		"(pg_current_xact_id_if_assigned() IS NULL OR {col}::text <> ((pg_current_xact_id_if_assigned()::text::numeric % 4294967296)::bigint)::text)"
-	))
-	.into()
 }
 
 impl Stream {
@@ -164,7 +153,7 @@ impl Stream {
 			.and_where(Expr::col("subnode").eq(Expr::value(self.subnode)))
 			.and_where(Expr::col("sequence").gte(Expr::value(min_sequence)))
 			.and_where(Expr::col("sequence").lte(Expr::value(max_sequence)))
-			.and_where(committed_only_predicate(None))
+			.and_where(crate::database::native::committed_row(None))
 			.order_by(Alias::new("sequence"), reinhardt::query::Order::Asc)
 			.build(PostgresQueryBuilder);
 		let rows = tx.fetch_all(&sql, convert_values(values)).await?;

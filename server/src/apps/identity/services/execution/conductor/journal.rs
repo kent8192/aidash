@@ -1,7 +1,7 @@
 //! Map one stream to the conductor's runtime view. Physical Subnode IDs
 //! identify the execution authority allocated by Management for a document.
 use super::*;
-use crate::apps::execution::models::subnode_journal::{self, Append, JournalEvent, Stream};
+use crate::apps::execution::models::subnode_journal::{Append, JournalEvent, Stream};
 use crate::cache::{
 	CachedSubnodeJournal, JournalCache, JournalIdentity, SUBNODE_JOURNAL_FORMAT_VERSION,
 	event_digest,
@@ -78,7 +78,7 @@ pub(crate) async fn fetch_targets(
 		.columns(["subnode", "sequence", "dedup_key"].map(Alias::new))
 		.from(Alias::new("subnode_journal_events"))
 		.and_where(Expr::col("subnode").is_in(unique.iter().copied().map(Expr::value)))
-		.and_where(subnode_journal::committed_only_predicate(None))
+		.and_where(native::committed_row(None))
 		.order_by(Alias::new("subnode"), Order::Asc)
 		.order_by(Alias::new("sequence"), Order::Desc);
 

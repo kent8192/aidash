@@ -76,18 +76,13 @@ impl Run {
 				Alias::new("placement_generation"),
 			)
 			.expr_as(
-				Expr::cust(
-					"(pg_current_xact_id_if_assigned() IS NOT NULL AND te.xmin::text = ((pg_current_xact_id_if_assigned()::text::numeric % 4294967296)::bigint)::text)",
-				),
-				Alias::new("uncommitted"),
+				crate::database::native::committed_row(Some("te")),
+				Alias::new("committed"),
 			)
 			.from_as(Alias::new(Self::table_name()), Alias::new("te"))
 			.join(
 				reinhardt::query::JoinType::LeftJoin,
-				reinhardt::query::TableRef::table_alias(
-					Alias::new("node_names"),
-					Alias::new("nn"),
-				),
+				reinhardt::query::TableRef::table_alias(Alias::new("node_names"), Alias::new("nn")),
 				Expr::col(("nn", "tenant"))
 					.equals(("te", "tenant"))
 					.and(Expr::col(("nn", "name")).equals(("te", "node"))),
@@ -111,7 +106,7 @@ impl Run {
 		}
 		let cell: String = row.try_get("cell")?;
 		let placement_generation: i64 = row.try_get("placement_generation")?;
-		let uncommitted: bool = row.try_get("uncommitted")?;
+		let committed: bool = row.try_get("committed")?;
 		let identity = crate::cache::BindingIdentity {
 			deployment: deployment.to_owned(),
 			cell,
@@ -121,7 +116,7 @@ impl Run {
 			thread_id,
 			run_id: id,
 		};
-		if !uncommitted && let Some(snapshot) = cache.get_binding_snapshot(&identity).await {
+		if committed && let Some(snapshot) = cache.get_binding_snapshot(&identity).await {
 			return Ok(Some(snapshot));
 		}
 		let snapshot: Option<serde_json::Value> = crate::database::native::query_scalar(
@@ -136,7 +131,7 @@ impl Run {
 		let Some(snapshot) = snapshot.filter(|value| !value.is_null()) else {
 			return Ok(None);
 		};
-		if !uncommitted {
+		if committed {
 			cache
 				.publish_binding_snapshot(&identity, snapshot.clone())
 				.await;

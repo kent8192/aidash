@@ -10,6 +10,22 @@ use reinhardt::db::orm::connection::{DatabaseConnectionLease, QueryRow};
 use serde::de::{DeserializeOwned, IntoDeserializer};
 use std::{future::Future, marker::PhantomData, sync::Arc};
 
+/// PostgreSQL gives each writing savepoint its own xmin, including after
+/// RELEASE. An older visible row is already committed. For other rows use
+/// the signed XID age difference to recover the full xid8 across wraparound.
+/// Reinhardt Query has no typed expression for these MVCC system functions.
+pub(crate) fn committed_row(alias: Option<&'static str>) -> reinhardt::query::SimpleExpr {
+	let xmin = alias.map_or_else(|| "xmin".to_owned(), |table| format!("{table}.xmin"));
+	reinhardt::query::Expr::cust(format!(
+		"CASE WHEN pg_current_xact_id_if_assigned() IS NULL THEN TRUE
+ WHEN age({xmin}) > age(pg_current_xact_id_if_assigned()::xid) THEN TRUE
+ ELSE pg_xact_status((pg_current_xact_id_if_assigned()::text::bigint
+ + age(pg_current_xact_id_if_assigned()::xid) - age({xmin}))::text::xid8)
+ IS NOT DISTINCT FROM 'committed' END"
+	))
+	.into()
+}
+
 /// A pool's connection counts at one moment, for metrics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PoolUsage {
