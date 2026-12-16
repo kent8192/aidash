@@ -591,17 +591,6 @@ struct CheckedCards {
 	silent_node: Option<String>,
 }
 
-// A refusal on either dependency hides the whole participant, including
-// any evidence that a different dependency could not be reached.
-fn participant_visibility(task: &RowVisibility, run: &RowVisibility) -> RowVisibility {
-	use RowVisibility::*;
-	match (task, run) {
-		(Hidden, _) | (_, Hidden) => Hidden,
-		(Unconfirmed(node), _) | (_, Unconfirmed(node)) => Unconfirmed(node.clone()),
-		(Visible, Visible) => Visible,
-	}
-}
-
 type MemberCheckHook = Box<dyn FnOnce() -> futures_util::future::BoxFuture<'static, ()> + Send>;
 
 static MEMBER_CHECK_HOOKS: std::sync::LazyLock<std::sync::Mutex<BTreeMap<Uuid, MemberCheckHook>>> =
@@ -702,9 +691,9 @@ async fn member_details(
 			"isolated_subnode_creators": root_creators,
 			"isolated_subnode_threads": isolated,
 		});
-		// Each member has a new publication authority. Only move raw rows back
+		// Each member has a new publication authority. Only move raw rows and reachability back
 		// to the caller. Cancellation or error drops them with the view.
-		reader.read_lookups.plan = sources.take();
+		reader.begin_plan_projection(sources);
 		reader.begin_row();
 		let visibility: Result<RowVisibility> = async {
 			let outcome = async {
@@ -725,10 +714,10 @@ async fn member_details(
 				None if member_run_id.is_some() => RowVisibility::Hidden,
 				None => RowVisibility::Visible,
 			};
-			Ok(participant_visibility(&task_status, &run_status))
+			Ok(task_status.and(&run_status))
 		}
 		.await;
-		*sources = reader.read_lookups.plan.take();
+		reader.end_plan_projection(sources);
 		drop(reader);
 		if index == 0 {
 			let hook = MEMBER_CHECK_HOOKS
@@ -1259,7 +1248,7 @@ async fn visible_cards_checked(
 				Some(id) => run_status.get(&id).unwrap_or(&RowVisibility::Hidden),
 				None => &RowVisibility::Visible,
 			};
-			record(&participant_visibility(task, run));
+			record(&task.and(run));
 		}
 		for id in &node_task_ids {
 			record(task_status.get(id).unwrap_or(&RowVisibility::Hidden));
@@ -1454,7 +1443,7 @@ async fn result_visible(
 	let identity = access.identity.clone();
 	let subjects = access.subjects.clone();
 	let mut reader = access.publisher_view(identity, subjects).await?;
-	reader.read_lookups.plan = sources.take();
+	reader.begin_plan_projection(sources);
 	reader.begin_row();
 	let decision = async {
 		let mut threads = teams::delivery_proof_threads(&mut reader, message.thread_id).await?;
@@ -1477,7 +1466,7 @@ async fn result_visible(
 	}
 	.await;
 	let visibility = reader.classify_row(decision).await;
-	*sources = reader.read_lookups.plan.take();
+	reader.end_plan_projection(sources);
 	visibility
 }
 
@@ -3009,10 +2998,10 @@ mod tests {
 	fn refusal_masks_silence_on_the_other_participant_dependency() {
 		use RowVisibility::*;
 		let silent = Unconfirmed("peer".into());
-		assert_eq!(participant_visibility(&silent, &Hidden), Hidden);
-		assert_eq!(participant_visibility(&Hidden, &silent), Hidden);
-		assert_eq!(participant_visibility(&silent, &Visible), silent);
-		assert_eq!(participant_visibility(&Visible, &silent), silent);
+		assert_eq!(silent.and(&Hidden), Hidden);
+		assert_eq!(Hidden.and(&silent), Hidden);
+		assert_eq!(silent.and(&Visible), silent);
+		assert_eq!(Visible.and(&silent), silent);
 	}
 
 	#[test]

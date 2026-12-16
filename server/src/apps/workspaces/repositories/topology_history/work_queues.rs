@@ -1,6 +1,10 @@
 //! Durable per-item delta ledger and live-access Replay reconstruction for Work Queues (ADR 0209).
 use super::readable;
-use crate::{Result, authorization::access::Access, database::native};
+use crate::{
+	Result,
+	authorization::access::{Access, RowVisibility},
+	database::native,
+};
 use aidash_domain::{
 	Event, Message, RunMetadata, Task,
 	topology::work_queue::{
@@ -1306,11 +1310,11 @@ struct LiveCardRecipients {
 
 #[derive(Default)]
 pub(super) struct ReplayCache {
-	threads: BTreeMap<Uuid, bool>,
+	threads: BTreeMap<Uuid, RowVisibility>,
 	runs: BTreeMap<Uuid, bool>,
 	card_runs: BTreeMap<(Uuid, Uuid), Option<RunMetadata>>,
-	card_run_visibles: BTreeMap<Uuid, bool>,
-	tasks: BTreeMap<Uuid, Option<(Task, bool)>>,
+	card_run_visibles: BTreeMap<Uuid, RowVisibility>,
+	tasks: BTreeMap<Uuid, Option<(Task, RowVisibility)>>,
 	subtasks: BTreeMap<Uuid, Vec<Uuid>>,
 	layer_sources: BTreeMap<Uuid, Option<Uuid>>,
 	thread_cards: BTreeMap<Uuid, Uuid>,
@@ -1326,32 +1330,29 @@ pub(super) struct ReplayCache {
 }
 
 impl ReplayCache {
-	async fn classify_row(&mut self, access: &mut Access, outcome: Result<bool>) -> Result<bool> {
-		match access.classify_row(outcome).await? {
-			crate::authorization::access::RowVisibility::Visible => Ok(true),
-			crate::authorization::access::RowVisibility::Unconfirmed(_) => {
-				self.unconfirmed = true;
-				Ok(false)
-			}
-			crate::authorization::access::RowVisibility::Hidden => Ok(false),
-		}
+	fn disclose(&mut self, status: &RowVisibility) -> bool {
+		self.unconfirmed |= matches!(status, RowVisibility::Unconfirmed(_));
+		*status == RowVisibility::Visible
 	}
+
+	async fn classify_row(&mut self, access: &mut Access, outcome: Result<bool>) -> Result<bool> {
+		Ok(self.disclose(&access.classify_row(outcome).await?))
+	}
+
 	async fn thread_readable(&mut self, access: &mut Access, thread: Uuid) -> Result<bool> {
-		if let Some(&allowed) = self.threads.get(&thread) {
-			return Ok(allowed);
+		let status = self.thread_status(access, thread).await?;
+		Ok(self.disclose(&status))
+	}
+
+	async fn thread_status(&mut self, access: &mut Access, thread: Uuid) -> Result<RowVisibility> {
+		if let Some(status) = self.threads.get(&thread) {
+			return Ok(status.clone());
 		}
 		access.begin_row();
 		let outcome = readable(access, thread).await;
-		let allowed = match access.classify_row(outcome).await? {
-			crate::authorization::access::RowVisibility::Visible => true,
-			crate::authorization::access::RowVisibility::Unconfirmed(_) => {
-				self.unconfirmed = true;
-				false
-			}
-			crate::authorization::access::RowVisibility::Hidden => false,
-		};
-		self.threads.insert(thread, allowed);
-		Ok(allowed)
+		let status = access.classify_row(outcome).await?;
+		self.threads.insert(thread, status.clone());
+		Ok(status)
 	}
 
 	async fn run_visible(&mut self, access: &mut Access, card: Uuid, run_id: Uuid) -> Result<bool> {
@@ -1383,12 +1384,12 @@ impl ReplayCache {
 				access.begin_row();
 				let outcome = access.run_visible(&run).await;
 				match access.classify_row(outcome).await? {
-					crate::authorization::access::RowVisibility::Visible => true,
-					crate::authorization::access::RowVisibility::Unconfirmed(_) => {
+					RowVisibility::Visible => true,
+					RowVisibility::Unconfirmed(_) => {
 						self.unconfirmed = true;
 						false
 					}
-					crate::authorization::access::RowVisibility::Hidden => false,
+					RowVisibility::Hidden => false,
 				}
 			}
 			None => false,
@@ -1402,6 +1403,27 @@ impl ReplayCache {
 		access: &mut Access,
 		task_id: Uuid,
 	) -> Result<Option<(Task, bool)>> {
+		Ok(self
+			.task_status(access, task_id)
+			.await?
+			.map(|(task, status)| (task, self.disclose(&status))))
+	}
+
+	async fn check_task(&mut self, access: &mut Access, task: &Task) -> Result<RowVisibility> {
+		let thread = self.thread_status(access, task.thread_id).await?;
+		if thread == RowVisibility::Hidden {
+			return Ok(thread);
+		}
+		access.begin_row();
+		let outcome = access.task_visible(task).await;
+		Ok(thread.and(&access.classify_row(outcome).await?))
+	}
+
+	async fn task_status(
+		&mut self,
+		access: &mut Access,
+		task_id: Uuid,
+	) -> Result<Option<(Task, RowVisibility)>> {
 		if let Some(cached) = self.tasks.get(&task_id) {
 			return Ok(cached.clone());
 		}
@@ -1416,20 +1438,7 @@ impl ReplayCache {
 		.await?;
 		let entry = match task {
 			Some(task) => {
-				let visible = if self.thread_readable(access, task.thread_id).await? {
-					access.begin_row();
-					let outcome = access.task_visible(&task).await;
-					match access.classify_row(outcome).await? {
-						crate::authorization::access::RowVisibility::Visible => true,
-						crate::authorization::access::RowVisibility::Unconfirmed(_) => {
-							self.unconfirmed = true;
-							false
-						}
-						crate::authorization::access::RowVisibility::Hidden => false,
-					}
-				} else {
-					false
-				};
+				let visible = self.check_task(access, &task).await?;
 				Some((task, visible))
 			}
 			None => None,
@@ -1462,20 +1471,7 @@ impl ReplayCache {
 			for task in rows {
 				ids.push(task.id);
 				if !self.tasks.contains_key(&task.id) {
-					let visible = if self.thread_readable(access, task.thread_id).await? {
-						access.begin_row();
-						let outcome = access.task_visible(&task).await;
-						match access.classify_row(outcome).await? {
-							crate::authorization::access::RowVisibility::Visible => true,
-							crate::authorization::access::RowVisibility::Unconfirmed(_) => {
-								self.unconfirmed = true;
-								false
-							}
-							crate::authorization::access::RowVisibility::Hidden => false,
-						}
-					} else {
-						false
-					};
+					let visible = self.check_task(access, &task).await?;
 					self.tasks.insert(task.id, Some((task, visible)));
 				}
 			}
@@ -1501,12 +1497,12 @@ impl ReplayCache {
 			access.begin_row();
 			let outcome = access.message_visible(msg).await;
 			match access.classify_row(outcome).await? {
-				crate::authorization::access::RowVisibility::Visible => true,
-				crate::authorization::access::RowVisibility::Unconfirmed(_) => {
+				RowVisibility::Visible => true,
+				RowVisibility::Unconfirmed(_) => {
 					self.unconfirmed = true;
 					false
 				}
-				crate::authorization::access::RowVisibility::Hidden => false,
+				RowVisibility::Hidden => false,
 			}
 		} else {
 			false
@@ -1827,19 +1823,29 @@ impl ReplayCache {
 		card: Uuid,
 		run_id: Uuid,
 	) -> Result<Option<RunMetadata>> {
+		let (run, status) = self.card_run_status(access, card, run_id).await?;
+		Ok(run.filter(|_| self.disclose(&status)))
+	}
+
+	async fn card_run_status(
+		&mut self,
+		access: &mut Access,
+		card: Uuid,
+		run_id: Uuid,
+	) -> Result<(Option<RunMetadata>, RowVisibility)> {
 		let Some(run) = self.card_run(access, card, run_id).await? else {
-			return Ok(None);
+			return Ok((None, RowVisibility::Hidden));
 		};
-		let visible = if let Some(&cached) = self.card_run_visibles.get(&run.id) {
-			cached
+		let status = if let Some(cached) = self.card_run_visibles.get(&run.id) {
+			cached.clone()
 		} else {
 			access.begin_row();
 			let outcome = access.run_visible(&run).await;
-			let v = self.classify_row(access, outcome).await?;
-			self.card_run_visibles.insert(run.id, v);
-			v
+			let status = access.classify_row(outcome).await?;
+			self.card_run_visibles.insert(run.id, status.clone());
+			status
 		};
-		Ok(visible.then_some(run))
+		Ok((Some(run), status))
 	}
 
 	async fn topology_event_at(
@@ -2044,13 +2050,12 @@ impl ReplayCache {
 			.get(&card)
 			.and_then(Option::as_ref)
 			.and_then(|live| live.members.get(recipient).copied());
-		if let Some((task_id, run_id)) = member {
-			if !self.task_and_deps_visible(access, task_id, now).await? {
-				return Ok(false);
-			}
-			if let Some(rid) = run_id
-				&& self.card_run_visible(access, card, rid).await?.is_none()
-			{
+		// A delivery is one disclosure. Delay recording silence until all
+		// recipient Tasks and the bound Run have passed their refusal checks.
+		let mut gate = RowVisibility::Visible;
+		if let Some((_, Some(rid))) = member {
+			gate = self.card_run_status(access, card, rid).await?.1;
+			if gate == RowVisibility::Hidden {
 				return Ok(false);
 			}
 		}
@@ -2060,11 +2065,6 @@ impl ReplayCache {
 			.and_then(Option::as_ref)
 			.and_then(|live| live.node_tasks.get(recipient).cloned())
 			.unwrap_or_default();
-		for tid in node_tasks {
-			if !self.task_and_deps_visible(access, tid, now).await? {
-				return Ok(false);
-			}
-		}
 		let cross_tasks = self
 			.live_cards
 			.get(&card)
@@ -2075,12 +2075,27 @@ impl ReplayCache {
 					.cloned()
 			})
 			.unwrap_or_default();
-		for tid in cross_tasks {
-			if !self.task_and_deps_visible(access, tid, now).await? {
+		let mut roots = Vec::new();
+		for tid in member
+			.map(|(id, _)| id)
+			.into_iter()
+			.chain(node_tasks)
+			.chain(cross_tasks)
+		{
+			let Some((task, status)) = self.task_status(access, tid).await? else {
+				return Ok(false);
+			};
+			gate = gate.and(&status);
+			if gate == RowVisibility::Hidden {
 				return Ok(false);
 			}
+			roots.push(task);
 		}
-		Ok(true)
+		if !self.disclose(&gate) {
+			return Ok(false);
+		}
+		let (denied, messages_denied) = self.check_tasks_and_sources(access, &roots, now).await?;
+		Ok(!denied && !messages_denied)
 	}
 }
 
@@ -2409,6 +2424,21 @@ pub(super) async fn reconstruct_at(
 mod tests {
 	use super::*;
 	use serde_json::json;
+
+	#[test]
+	fn recipient_refusal_suppresses_silence_only_for_that_delivery() {
+		use RowVisibility::*;
+		let silent = Unconfirmed("peer".into());
+		let mut cache = ReplayCache::default();
+		for gate in [silent.and(&Hidden), Hidden.and(&silent)] {
+			assert!(!cache.disclose(&gate));
+			assert!(!cache.unconfirmed);
+		}
+		assert!(!cache.disclose(&silent.and(&Visible)));
+		assert!(cache.unconfirmed);
+		assert!(!cache.disclose(&Hidden));
+		assert!(cache.unconfirmed);
+	}
 
 	fn sample_entry(item_id: &str, status: QueueItemStatus) -> ManifestEntry {
 		ManifestEntry {
