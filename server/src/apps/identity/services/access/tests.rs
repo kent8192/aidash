@@ -1133,3 +1133,58 @@ async fn dropping_a_borrow_before_its_audit_cannot_commit_the_owner(access: Acce
 	}
 	assert!(owner.commit().await.is_err());
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn an_audit_cannot_wait_on_its_own_cursor_or_acknowledge_the_change(
+	#[from(native_database::database)] database: native_database::DatabaseFuture,
+) {
+	let db = database.await;
+	let (pool, scope, mut owner) = audited_owner(&db).await;
+	let first = owner.resource("thread", "held", json!({}));
+	assert!(owner.decide(&first, "thread.read").await.unwrap());
+	owner.flush_audit().await.unwrap();
+	// The authority's first append retains the Tenant cursor through commit.
+	owner.durable_audit = true;
+	let second = owner.resource("thread", "blocked", json!({}));
+	let error = tokio::time::timeout(
+		std::time::Duration::from_secs(5),
+		owner.decide(&second, "thread.read"),
+	)
+	.await
+	.expect("independent audit waited for the live authority")
+	.unwrap_err();
+	assert!(error.has_database_code("55P03"), "{error:?}");
+	let result = owner.finish(Ok(())).await.unwrap_err();
+	assert!(result.has_database_code("55P03"), "{result:?}");
+	let rows = pool
+		.atomic(&scope, async |tx| {
+			AuthorizationDecision::page(tx, "acme", 0, 200).await
+		})
+		.await
+		.unwrap();
+	assert!(!rows.iter().any(|row| row["action"] == "thread.read"));
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_cancelled_read_membership_cannot_authorize_a_child_or_commit(
+	#[from(native_database::database)] database: native_database::DatabaseFuture,
+) {
+	let db = database.await;
+	let (_, _, mut owner) = audited_owner(&db).await;
+	let (entered, ready) = tokio::sync::oneshot::channel();
+	{
+		let evidence = owner.commit_read_membership(async |_tx| {
+			entered.send(()).unwrap();
+			std::future::pending().await
+		});
+		tokio::pin!(evidence);
+		tokio::select! {
+			result = &mut evidence => panic!("evidence ended early: {result:?}"),
+			result = ready => result.unwrap(),
+		}
+	}
+	assert!(Access::under_lease(&owner).await.is_err());
+	assert!(owner.finish(Ok(())).await.is_err());
+}
