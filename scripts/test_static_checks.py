@@ -96,6 +96,11 @@ class EventWriterTests(unittest.TestCase):
             "server/src/model.rs": 'Query::insert().into_table(EventRecord::table_name())',
             "server/src/update.rs": 'Query::update().table("events").value("sequence", n)',
             "server/src/raw.rs": 'UPDATE "public"."events" SET "sequence" = 1',
+            "server/src/merge.rs": 'MERGE INTO public.events AS stream USING planned',
+            "server/src/identity.rs": "nextval(pg_get_serial_sequence('public.events', 'sequence'))",
+            "server/src/cursor.rs": '[(EventRecord::field_sequence(), cursor)]',
+            "server/src/quoted.rs": 'SET "completion_sequence" = 2',
+            "server/src/literal.rs": 'TaskLayer { completion_sequence: Some(1), ..layer }',
             "server/src/transfer.rs": 'layer.completion_sequence = Some(provisional);',
             "server/src/set.rs": '.value_expr(\nAlias::new("completion_sequence"), guess)',
             "server/src/builder.rs": '.completion_sequence(Some(0))',
@@ -107,6 +112,7 @@ class EventWriterTests(unittest.TestCase):
             tree.write(path, source)
         tree.write("server/src/transfer_reset.rs", "layer.completion_sequence = None;")
         tree.write("server/src/read.rs", 'layer.completion_sequence == Some(n)')
+        tree.write("server/src/order.rs", '.order_by(Event::field_sequence(), Order::Asc)')
         tree.write("server/src/init.rs", '.completion_sequence(None)')
         tree.write("server/src/other.rs", 'Query::update().table("audit").value("sequence", n)')
         errors = static_checks.check_event_writers(tree.commit().root)
