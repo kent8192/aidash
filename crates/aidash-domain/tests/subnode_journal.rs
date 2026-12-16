@@ -368,15 +368,16 @@ fn playbook_replay_keeps_only_the_instructions_still_due() {
 
 #[test]
 fn a_declared_source_keeps_the_entry_running_until_populated_or_stopped() {
-	let (mut state, _) = start_team(
-		json!({
-			"participants":[{"id":"reader","agent":"worker@1.0.0","why":"review"}],
-			"threads":[], "entry_points":["reader"], "exit_points":["reader"], "why_entry_exit":"review",
-			"load_balancing":[{"queue":"q","members":["reader"],"why":"review","completion_criteria":"reviewed",
-				"source":{"items":[{"item_id":"0","instruction":"review"}]}}]
-		}),
-		&[],
+	let mut doc = queue_topology(&["a", "c", "d"], "d");
+	doc["load_balancing"][0]["source"] = json!({"items":[{"item_id":"0","instruction":"review"}]});
+	let errors = topology::parse(&doc.to_string(), &topology::ALL_PARTICIPANTS).unwrap_err();
+	assert!(
+		errors
+			.iter()
+			.any(|error| error.code == "queue_source_no_entry")
 	);
+	doc["entry_points"] = json!(["a", "d"]);
+	let (mut state, _) = start_team(doc, &[]);
 	assert!(!state.finished());
 	let mut stopped = state.clone();
 	accept(&mut stopped, stop(Stop::Parent));
