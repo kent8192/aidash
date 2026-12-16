@@ -1,0 +1,291 @@
+//! Serialize the last check with a decision, cancellation, replacement or receipt.
+use super::*;
+
+/// Only receipt writers can queue. They hold no build or source row. Other
+/// contenders yield and re-read, including a collision of two hash keys.
+pub(super) async fn lock_portion(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	key: &str,
+	receipt: bool,
+) -> Result<()> {
+	let function = if receipt {
+		"pg_advisory_xact_lock"
+	} else {
+		"pg_try_advisory_xact_lock"
+	};
+	let lock = SimpleExpr::FunctionCall(
+		function.into_iden(),
+		vec![SimpleExpr::FunctionCall(
+			"hashtextextended".into_iden(),
+			vec![
+				Expr::value(format!("{tenant}/{key}")).into(),
+				Expr::value(1_267_001_i64).into(),
+			],
+		)],
+	);
+	let sql = Query::select().expr(lock).to_string(PostgresQueryBuilder);
+	if receipt {
+		native::query(&sql).execute(tx).await?;
+	} else if !native::query_scalar::<bool>(&sql).scalar_one(tx).await? {
+		return Err(changed());
+	}
+	Ok(())
+}
+
+async fn required(
+	tx: &mut dyn TransactionExecutor,
+	query: &mut SelectStatement,
+) -> Result<native::Row> {
+	let sql = query
+		.lock_behavior(LockBehavior::Nowait)
+		.to_string(PostgresQueryBuilder);
+	native::query(&sql)
+		.fetch_optional(tx)
+		.await?
+		.ok_or_else(changed)
+}
+
+/// Match the same tenant -> request lock order as promotion. In particular a
+/// captured model name is not proof that a cancelled switch still exists.
+async fn fence(
+	tx: &mut dyn TransactionExecutor,
+	send: &DispatchAttempt,
+) -> Result<budgets::Charge> {
+	let tenant = send.tenant.as_str();
+	let portion = &send.portion;
+	required(
+		tx,
+		Query::select()
+			.column(Alias::new("name"))
+			.from(Alias::new("tenants"))
+			.and_where(Expr::col("name").eq(tenant))
+			.lock(LockType::KeyShare),
+	)
+	.await?;
+	let settings = embedding_settings::read(tx, tenant).await?;
+	let request = match send.build {
+		Build::Drive(id) => {
+			if format!("{}@{}", settings.active.id, settings.active.version) != portion.target {
+				return Err(changed());
+			}
+			Some(
+				required(
+					tx,
+					Query::select()
+						.columns(["drive_id", "requester"].map(Alias::new))
+						.from(Alias::new("drive_index_requests"))
+						.and_where(Expr::col("tenant").eq(tenant))
+						.and_where(Expr::col("version").eq(portion.revision))
+						.and_where(Expr::col("id").eq(Expr::value(id)))
+						.and_where(Expr::col("state").is_in(["pending", "confirmed"]))
+						.lock(LockType::Update),
+				)
+				.await?,
+			)
+		}
+		Build::Switch(revision) => {
+			let target = settings.pending.ok_or_else(changed)?;
+			if format!("{}@{}", target.id, target.version) != portion.target {
+				return Err(changed());
+			}
+			required(
+				tx,
+				Query::select()
+					.column(Alias::new("tenant"))
+					.from(Alias::new("tenant_embedding_settings"))
+					.and_where(Expr::col("tenant").eq(tenant))
+					.and_where(Expr::col("revision").eq(revision))
+					.and_where(Expr::col("pending").is_not_null())
+					.lock(LockType::Update),
+			)
+			.await?;
+			None
+		}
+	};
+	if blocked(tx, tenant, send.build).await? {
+		return Err(changed());
+	}
+	if let Some(thread) = portion.thread {
+		if request.is_some() {
+			return Err(changed());
+		}
+		required(
+			tx,
+			Query::select()
+				.column(Alias::new("id"))
+				.from(Alias::new("semantic_entries"))
+				.and_where(Expr::col("tenant").eq(tenant))
+				.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+				.and_where(Expr::col("id").eq(Expr::value(portion.id)))
+				.and_where(Expr::col("revision").eq(portion.revision))
+				.and_where(Expr::col("state").eq("READY"))
+				.and_where(Expr::col("deleted").eq(false))
+				.lock(LockType::Share),
+		)
+		.await?;
+		return budgets::thread_charge(tx, tenant, thread).await;
+	}
+	let entry = required(
+		tx,
+		Query::select()
+			.column(Alias::new("drive_id"))
+			.from(Alias::new("drive_entries"))
+			.and_where(Expr::col("tenant").eq(tenant))
+			.and_where(Expr::col("id").eq(Expr::value(portion.id)))
+			.and_where(Expr::col("added_in_version").eq(portion.revision))
+			.and_where(Expr::col("digest").eq(portion.digest.as_str()))
+			.and_where(Expr::col("removed_in_version").is_null())
+			.and_where(Expr::col("indexed").eq(true))
+			.lock(LockType::Share),
+	)
+	.await?;
+	let drive: Uuid = entry.try_get("drive_id")?;
+	let root_subject = if let Some(request) = request {
+		if request.try_get::<Uuid>("drive_id")? != drive {
+			return Err(changed());
+		}
+		request.try_get("requester")?
+	} else {
+		required(
+			tx,
+			Query::select()
+				.column(Alias::new("id"))
+				.from(Alias::new("drive_index_requests"))
+				.and_where(Expr::col("tenant").eq(tenant))
+				.and_where(Expr::col("drive_id").eq(Expr::value(drive)))
+				.and_where(Expr::col("version").eq(portion.revision))
+				.and_where(Expr::col("state").eq("ready"))
+				.lock(LockType::Share),
+		)
+		.await?;
+		String::new()
+	};
+	let node = required(
+		tx,
+		Query::select()
+			.column(Alias::new("node"))
+			.from(Alias::new("drives"))
+			.and_where(Expr::col("tenant").eq(tenant))
+			.and_where(Expr::col("id").eq(Expr::value(drive)))
+			.lock(LockType::Share),
+	)
+	.await?;
+	Ok(budgets::Charge {
+		tenant: tenant.into(),
+		node: node.try_get("node")?,
+		root_subject,
+		duty: Uuid::nil(),
+	})
+}
+
+async fn insert(
+	tx: &mut dyn TransactionExecutor,
+	send: &DispatchAttempt,
+	origin: Uuid,
+	approval: Option<Uuid>,
+) -> Result<()> {
+	let portion = &send.portion;
+	let physical = origin == send.id;
+	let record = EmbeddingAttempt::build()
+		.id(send.id)
+		.tenant(send.tenant.clone())
+		.build(send.build.key())
+		.portion(portion.key.clone())
+		.source(portion.source.to_owned())
+		.source_id(portion.id)
+		.source_revision(portion.revision)
+		.digest(portion.digest.clone())
+		.ordinal(portion.ordinal)
+		.target(portion.target.clone())
+		.origin(origin)
+		.head(physical)
+		.approval(approval)
+		.state(if physical { "sending" } else { "uncertain" }.to_owned())
+		.started_at(Utc::now())
+		.decision(None)
+		.decided_by(None)
+		.decided_at(None)
+		.vector(None)
+		.finish();
+	EmbeddingAttempt::objects()
+		.insert_with_executor(tx, &record)
+		.await
+		.map_err(FrameworkError::from)?;
+	Ok(())
+}
+
+/// A false return commits a new prompt without dispatch. An approval is spent
+/// in the same transaction that creates its one successor, before HTTP I/O.
+pub(super) async fn admit(
+	tx: &mut dyn TransactionExecutor,
+	send: &DispatchAttempt,
+) -> Result<bool> {
+	let tenant = send.tenant.as_str();
+	let portion = &send.portion;
+	let charge = fence(tx, send).await?;
+	lock_portion(tx, tenant, &portion.key, false).await?;
+	if saved(tx, tenant, &portion.key).await?.is_some() {
+		return Ok(false);
+	}
+	let sql = attempts(tenant)
+		.columns(["id", "state"].map(Alias::new))
+		.expr_as(decidable(), Alias::new("decidable"))
+		.and_where(Expr::col("portion").eq(portion.key.as_str()))
+		.and_where(Expr::col("head").eq(true))
+		.to_string(PostgresQueryBuilder);
+	let mut approval = None;
+	if let Some(row) = native::query(&sql).fetch_optional(&mut *tx).await? {
+		let head: Uuid = row.try_get("id")?;
+		let state: String = row.try_get("state")?;
+		if state == "sending" && !row.try_get::<bool>("decidable")? {
+			return Ok(false);
+		}
+		if !matches!(state.as_str(), "saved" | "reconciled") {
+			let sql = attempts(tenant)
+				.column(Alias::new("id"))
+				.and_where(Expr::col("build").eq(Expr::value(send.build.key())))
+				.and_where(Expr::col("origin").eq(Expr::value(head)))
+				.and_where(Expr::col("state").eq("approved"))
+				.and_where(Expr::col("source_id").eq(Expr::value(portion.id)))
+				.and_where(Expr::col("source_revision").eq(portion.revision))
+				.to_string(PostgresQueryBuilder);
+			let Some(id) = native::query_scalar::<Uuid>(&sql)
+				.scalar_optional(&mut *tx)
+				.await?
+			else {
+				// This build has no consent for the current physical attempt.
+				// Never disclose the prior build, requester, source or decision.
+				insert(tx, send, head, None).await?;
+				return Ok(false);
+			};
+			let sql = Query::update()
+				.table(Alias::new(TABLE))
+				.value_expr(Alias::new("state"), Expr::value("consumed"))
+				.and_where(Expr::col("tenant").eq(tenant))
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.and_where(Expr::col("state").eq("approved"))
+				.to_string(PostgresQueryBuilder);
+			if native::query(&sql).execute(&mut *tx).await?.rows_affected() != 1 {
+				return Err(changed());
+			}
+			approval = Some(id);
+		}
+		let sql = Query::update()
+			.table(Alias::new(TABLE))
+			.value_expr(Alias::new("head"), Expr::value(false))
+			.and_where(Expr::col("tenant").eq(tenant))
+			.and_where(Expr::col("id").eq(Expr::value(head)))
+			.to_string(PostgresQueryBuilder);
+		native::query(&sql).execute(&mut *tx).await?;
+	}
+	let now = Utc::now();
+	let (gate, _) = budgets::gate_for(tx, &charge, now).await?;
+	budgets::admit(gate)?;
+	insert(tx, send, send.id, approval).await?;
+	if !portion.memory {
+		// Keep potentially charged calls unpriced, including a lost reply.
+		budgets::record_charge(tx, &charge, None, now).await?;
+	}
+	Ok(true)
+}

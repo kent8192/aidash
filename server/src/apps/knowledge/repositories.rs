@@ -31,6 +31,7 @@ pub(crate) mod native_memory;
 #[cfg(test)]
 #[path = "tests/native_memory/own_journal_lock.rs"]
 mod own_journal_lock_tests;
+pub(crate) mod paid;
 pub mod postgres_vector;
 pub(crate) mod publications;
 pub(crate) mod receiver_caches;
