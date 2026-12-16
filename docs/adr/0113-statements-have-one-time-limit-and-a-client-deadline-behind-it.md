@@ -60,3 +60,14 @@ than a minute breaks the streak. A successful revisit records recovery.
 These observations never advance a retry deadline, consume an attempt or
 notify a Conductor. Provider result receipts and explicit foreground
 admission keep their existing transaction policy.
+
+## Tool placement under authorization (#1746)
+
+Tool placement on a separate Control connection tries the Space advisory
+lock and requests required rows with NOWAIT. PostgreSQL can also acquire
+locks inside an insert, a foreign key check or a nested write. For that
+allocation transaction only, set a transaction-local one millisecond
+`lock_timeout` as a backstop. Either commit or rollback restores the
+connection setting. Leave the statement and client deadlines unchanged.
+A busy placement returns the original lock error to the owner, which
+must release the protected attempt before reconsidering the request.
