@@ -353,6 +353,17 @@ where
 	scope.track(&dependencies).await?;
 	Ok(Some((fitted_limit, output)))
 }
+/// Event-only reads need the same Task identity as the snapshot gate.
+pub(crate) fn event_task_id(event: &Event) -> Option<Uuid> {
+	[
+		&event.data["task"]["id"],
+		&event.data["task_id"],
+		&event.data["id"],
+	]
+	.into_iter()
+	.find_map(|value| value.as_str()?.parse().ok())
+}
+
 pub(crate) fn event_shown_by_ledger(ledger: &Ledger, event: &Event) -> bool {
 	let Some(thread_id) = event.thread_id else {
 		return event.kind.starts_with("marketplace.");
@@ -380,17 +391,22 @@ pub(crate) fn event_shown_by_ledger(ledger: &Ledger, event: &Event) -> bool {
 		return id(&event.data["id"])
 			.is_some_and(|id| shows(ledger, &Content::new(ContentKind::Message, id)));
 	}
-	if event.kind == "task.created" || event.kind == "task.updated" {
-		let task_id = event.data["task"]["id"]
-			.as_str()
-			.and_then(|s| s.parse::<Uuid>().ok())
-			.or_else(|| id(&event.data["task_id"]))
-			.or_else(|| id(&event.data["id"]));
-		if let Some(id) = task_id {
-			return shows(ledger, &Content::new(ContentKind::Task, id));
-		}
+	if event.kind.starts_with("task.") {
+		let task_id = event_task_id(event);
+		return task_id.is_some_and(|id| shows(ledger, &Content::new(ContentKind::Task, id)))
+			&& event
+				.data
+				.get("message_id")
+				.filter(|value| !value.is_null())
+				.is_none_or(|value| {
+					id(value)
+						.is_some_and(|id| shows(ledger, &Content::new(ContentKind::Message, id)))
+				});
 	}
-	true
+	// A Thread stream alone cannot disclose a sibling's Run events.
+	event.data.get("run_id").is_none_or(|value| {
+		id(value).is_some_and(|id| shows(ledger, &Content::new(ContentKind::Run, id)))
+	})
 }
 
 #[cfg(test)]

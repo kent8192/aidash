@@ -509,6 +509,7 @@ async fn output_producer_cycles_terminate_and_preserve_other_producer_failure(mu
 
 #[rstest]
 #[case("message.read")]
+#[case("output")]
 #[tokio::test]
 async fn denied_output_authority_is_not_masked_by_an_invalid_producer(
 	mut scope: Scope,
@@ -1117,6 +1118,31 @@ async fn undelivered_read_fails_recheck_with_source_block(mut scope: Scope) {
 	assert_eq!(
 		run_reads_invalidity(&mut scope, root).await.unwrap(),
 		Some(Failure::Invalidated)
+	);
+}
+
+#[rstest]
+#[case("message")]
+#[case("attachment")]
+#[case("task")]
+#[tokio::test]
+async fn a_remote_output_without_a_local_producer_still_requires_its_grant(
+	mut scope: Scope,
+	#[case] kind: &str,
+) {
+	let reader = Uuid::from_u128(1);
+	let id = Uuid::from_u128(2);
+	scope
+		.graph
+		.insert(reader, vec![(Uuid::from_u128(3), kind.into(), id)]);
+	assert_eq!(run_reads_block(&mut scope, reader).await.unwrap(), None);
+	scope.denied = Some("output");
+	assert_eq!(
+		run_reads_block(&mut scope, reader).await.unwrap(),
+		Some(ReadBlock::Source {
+			kind: kind.into(),
+			id
+		})
 	);
 }
 

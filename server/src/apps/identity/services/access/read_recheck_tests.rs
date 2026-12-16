@@ -369,6 +369,121 @@ async fn the_statement_count_does_not_grow_with_the_reads(
 
 #[rstest]
 #[tokio::test]
+async fn a_delivered_message_event_is_visible_but_an_unaddressed_one_is_not(
+	#[future] database: DatabaseFixture,
+) {
+	let f = fixture(database.await, 1).await;
+	let reader = finished_run(&f).await;
+	let mut access = f.access().await;
+	let messages: Vec<_> =
+		crate::apps::identity::models::AuthorizationRunRead::for_run(&mut **access.tx, f.run)
+			.await
+			.unwrap()
+			.into_iter()
+			.filter(|(_, kind, _)| kind == "message")
+			.map(|(_, _, id)| id)
+			.collect();
+	assert_eq!(messages.len(), 2);
+	deliver(
+		&mut **access.tx,
+		f.thread,
+		"message",
+		messages[0],
+		None,
+		reader,
+	)
+	.await;
+	for id in &messages {
+		crate::apps::execution::models::event_records::append(
+			&mut **access.tx,
+			Some(f.thread),
+			"message.created",
+			json!({"id":id}),
+		)
+		.await
+		.unwrap();
+	}
+	access.finish(Ok(())).await.unwrap();
+	let mut access = f.access().await;
+	access.read_run = Some(reader);
+	let snapshot = access.thread_snapshot(f.thread).await.unwrap();
+	let visible: Vec<_> = snapshot
+		.events
+		.iter()
+		.filter(|event| event.kind == "message.created")
+		.map(|event| event.data["id"].clone())
+		.collect();
+	assert_eq!(visible, vec![json!(messages[0])]);
+	access.finish(Ok(())).await.unwrap();
+	let (allowed, access) = walk_as(&f, reader, reader).await;
+	assert!(allowed);
+	access.finish(Ok(())).await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_disclosed_run_is_rechecked_under_the_readers_authority(
+	#[future] database: DatabaseFixture,
+) {
+	let f = fixture(database.await, 0).await;
+	let reader = finished_run(&f).await;
+	let mut access = f.access().await;
+	crate::apps::identity::services::run_inputs::record_run_read(
+		&mut **access.tx,
+		reader,
+		f.thread,
+		f.run,
+	)
+	.await
+	.unwrap();
+	access.finish(Ok(())).await.unwrap();
+	let (visible, access) = walk_as(&f, reader, reader).await;
+	assert!(visible);
+	access.finish(Ok(())).await.unwrap();
+	f.set_policy(1, Some(("reader", "message.read"))).await;
+	let (visible, access) = walk_as(&f, reader, reader).await;
+	assert!(!visible);
+	access.finish(Ok(())).await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn direct_task_reads_require_delivery_and_current_producer_authority(
+	#[future] database: DatabaseFixture,
+) {
+	let f = fixture(database.await, 0).await;
+	let reader = finished_run(&f).await;
+	let mut access = f.access().await;
+	access.read_run = Some(reader);
+	assert!(matches!(
+		access.task_read(f.task).await,
+		Err(crate::Error::Forbidden)
+	));
+	assert!(access.own_task_read(f.task).await.unwrap().is_err());
+	deliver(
+		&mut **access.tx,
+		f.thread,
+		"task",
+		f.task,
+		Some(f.run),
+		reader,
+	)
+	.await;
+	assert_eq!(access.task_read(f.task).await.unwrap().id, f.task);
+	access.finish(Ok(())).await.unwrap();
+
+	f.set_policy(1, Some(("reader", "message.read"))).await;
+	let mut access = f.access().await;
+	access.read_run = Some(reader);
+	assert!(matches!(
+		access.task_read(f.task).await,
+		Err(crate::Error::Forbidden)
+	));
+	access.finish(Ok(())).await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
 async fn a_policy_change_records_once_more(#[future] database: DatabaseFixture) {
 	// Arrange
 	let fixture = fixture(database.await, 5).await;
@@ -2648,6 +2763,118 @@ async fn what_an_access_is_asked_after_a_check_is_recorded_as_it_is_today(
 	assert_eq!(fixture.rows("action = 'note.read' AND coalesced").await, 0);
 }
 
+async fn private_fixture_thread(f: &Fixture) -> Uuid {
+	let node = aidash_domain::nodes::NodeName::derived("acme").to_string();
+	let private_thread = Uuid::new_v4();
+	let scratch = crate::apps::execution::test_database::fixture_scratch_space(
+		f.driver(),
+		"acme",
+		&node,
+		"reader",
+	)
+	.await;
+	sqlx::query("INSERT INTO threads (id,tenant,node,title,revision,scratch_space_id,created_by) VALUES ($1,'acme',$2,'Subnode',1,$3,'reader')")
+		.bind(private_thread)
+		.bind(&node)
+		.bind(scratch)
+		.execute(f.driver())
+		.await
+		.unwrap();
+	sqlx::query(
+		"INSERT INTO authorization_threads (thread_id,tenant,owner_subject) VALUES ($1,'acme','reader')",
+	)
+	.bind(private_thread)
+	.execute(f.driver())
+	.await
+	.unwrap();
+	private_thread
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_private_link_is_opened_only_to_recheck_an_actual_delivered_read(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::apps::execution::models::subnodes::SubnodeRecord;
+	let f = fixture(database.await, 0).await;
+	let link = private_fixture_thread(&f).await;
+	let mut access = f.access().await;
+	let message = f
+		.store
+		.message_in(&mut access.tx, link, "reader", "Private delivery", None)
+		.await
+		.unwrap()
+		.id;
+	deliver(&mut **access.tx, link, "message", message, None, f.run).await;
+	let before = SubnodeRecord::threads_of_run(&mut **access.tx, "acme", f.run)
+		.await
+		.unwrap();
+	assert!(!before.contains(&(link, true)));
+	crate::apps::identity::models::AuthorizationRunRead::record_sources(
+		&mut **access.tx,
+		f.run,
+		link,
+		&[("message".into(), message)],
+	)
+	.await
+	.unwrap();
+	let after = SubnodeRecord::threads_of_run(&mut **access.tx, "acme", f.run)
+		.await
+		.unwrap();
+	assert!(after.contains(&(link, true)));
+	access.finish(Ok(())).await.unwrap();
+	f.recheck().await.unwrap();
+}
+
+async fn fixture_subnode(fixture: &Fixture) -> Uuid {
+	let id = Uuid::new_v4();
+	sqlx::query(
+		"INSERT INTO subnodes (id, tenant, node, creator_run_id, creator_task_id, \
+		  creator_agent_id, creator_agent_version, leader_agent_id, leader_agent_version, \
+		  allowance, thread_id, title, state, created_at, creation_key, creation_fingerprint) \
+		 SELECT $1, tenant, node, id, task_id, agent_id, agent_version, agent_id, agent_version, \
+		  $2, thread_id, 'Fenced', 'active', now(), 'fenced', 'fenced' \
+		 FROM task_executions WHERE id = $3",
+	)
+	.bind(id)
+	.bind(json!({"tools":[],"secrets":[]}))
+	.bind(fixture.run)
+	.execute(fixture.driver())
+	.await
+	.unwrap();
+	id
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_subnode_members_task_still_walks_the_member_on_replay(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::apps::identity::services::run_inputs;
+	use aidash_domain::provenance::{Audience, Content, ContentKind, Walk};
+	let f = fixture(database.await, 0).await;
+	let member = finished_run(&f).await;
+	let reader = finished_run(&f).await;
+	let audience = Audience::Subnode(fixture_subnode(&f).await);
+	let mut access = f.access().await;
+	Store::insert_output_in_to(&mut access.tx, member, f.thread, "task", f.task, audience)
+		.await
+		.unwrap();
+	run_inputs::admit(&mut **access.tx, reader, &BTreeSet::from([audience]))
+		.await
+		.unwrap();
+	for recipient in [f.run, reader] {
+		let ledger = run_inputs::ledger(&mut **access.tx, recipient)
+			.await
+			.unwrap();
+		assert_eq!(
+			ledger.inputs.get(&Content::new(ContentKind::Task, f.task)),
+			Some(&Walk::Producer)
+		);
+	}
+	access.finish(Ok(())).await.unwrap();
+}
+
 /// The fence a Subnode puts on writes closes between two identical checks, so a
 /// repeat must not be answered from what the first one allowed.
 #[rstest]
@@ -2657,20 +2884,7 @@ async fn a_write_a_subnode_fences_is_checked_afresh_inside_a_check(
 ) {
 	// Arrange: the Run's own Thread is an active Subnode.
 	let fixture = fixture(database.await, 1).await;
-	sqlx::query(
-		"INSERT INTO subnodes (id, tenant, node, creator_run_id, creator_task_id, \
-		  creator_agent_id, creator_agent_version, leader_agent_id, leader_agent_version, \
-		  allowance, thread_id, title, state, created_at, creation_key, creation_fingerprint) \
-		 SELECT $1, tenant, node, id, task_id, agent_id, agent_version, agent_id, agent_version, \
-		  $2, thread_id, 'Fenced', 'active', now(), 'fenced', 'fenced' \
-		 FROM task_executions WHERE id = $3",
-	)
-	.bind(Uuid::new_v4())
-	.bind(json!({"tools":[],"secrets":[]}))
-	.bind(fixture.run)
-	.execute(fixture.driver())
-	.await
-	.unwrap();
+	fixture_subnode(&fixture).await;
 	let mut access = fixture.access().await;
 	let thread = access.resource("thread", fixture.thread, json!({}));
 	let mut check = access.rechecking(fixture.run);
@@ -3357,6 +3571,11 @@ async fn drive_history(fixture: &Fixture, count: usize) -> Vec<Uuid> {
 	use crate::database::native::{query, query_scalar};
 	use reinhardt::query::Value as Bind;
 
+	let run = fixture
+		.store
+		.run(&TenancyScope::tenant("acme").unwrap(), fixture.run)
+		.await
+		.unwrap();
 	let mut access = fixture.access().await;
 	let drive = query_scalar::<Uuid>(
 		&Query::select()
@@ -3435,25 +3654,7 @@ async fn drive_history(fixture: &Fixture, count: usize) -> Vec<Uuid> {
 	] {
 		query(&statement).execute(&mut **access.tx).await.unwrap();
 	}
-	let mut reads = Query::insert();
-	reads.into_table("drive_run_reads").columns([
-		"id",
-		"tenant",
-		"thread_id",
-		"run_id",
-		"entry_id",
-	]);
-	for id in &ids {
-		reads.values_panic::<_, Bind>([
-			Uuid::new_v4().into(),
-			"acme".into(),
-			fixture.thread.into(),
-			fixture.run.into(),
-			(*id).into(),
-		]);
-	}
-	query(&reads.to_string(PostgresQueryBuilder))
-		.execute(&mut **access.tx)
+	crate::apps::drives::repository::record_reads(&mut access, &run, ids.iter().copied())
 		.await
 		.unwrap();
 	access.finish(Ok(())).await.unwrap();
@@ -4330,41 +4531,20 @@ async fn plan_sources_discard_on_tenant_subject_node_and_context_switches(
 		.execute(f.driver())
 		.await
 		.unwrap();
-	sqlx::query(
-		"INSERT INTO drive_run_reads (id,tenant,thread_id,run_id,entry_id) VALUES ($1,'acme',$2,$3,$4)",
-	)
-	.bind(Uuid::new_v4())
-	.bind(f.thread)
-	.bind(f.run)
-	.bind(file_id)
-	.execute(f.driver())
-	.await
-	.unwrap();
+	let run = f
+		.store
+		.run(&TenancyScope::tenant("acme").unwrap(), f.run)
+		.await
+		.unwrap();
+	let mut writer = f.access().await;
+	crate::apps::drives::repository::record_reads(&mut writer, &run, [file_id])
+		.await
+		.unwrap();
+	writer.finish(Ok(())).await.unwrap();
 
 	// Also create a second Thread whose publication context switches between
 	// two subnode views so a prior allow never carries across publication contexts.
-	let private_thread = Uuid::new_v4();
-	let scratch = crate::apps::execution::test_database::fixture_scratch_space(
-		f.driver(),
-		"acme",
-		&node,
-		"reader",
-	)
-	.await;
-	sqlx::query("INSERT INTO threads (id,tenant,node,title,revision,scratch_space_id,created_by) VALUES ($1,'acme',$2,'Subnode',1,$3,'reader')")
-		.bind(private_thread)
-		.bind(&node)
-		.bind(scratch)
-		.execute(f.driver())
-		.await
-		.unwrap();
-	sqlx::query(
-		"INSERT INTO authorization_threads (thread_id,tenant,owner_subject) VALUES ($1,'acme','reader')",
-	)
-	.bind(private_thread)
-	.execute(f.driver())
-	.await
-	.unwrap();
+	let private_thread = private_fixture_thread(&f).await;
 	let denied_context = json!({
 		"tenant": "acme",
 		"subjects": {"reader": {"kind": "user"}, "helper": {"kind": "user"}, "viewer": {"kind": "user"}},

@@ -17,6 +17,8 @@ pub trait ResourceVisibilityScope: Send + super::RowOutcome {
 }
 #[async_trait]
 pub trait ResourceAccessScope: ResourceVisibilityScope {
+	/// Named Tasks have no enclosing snapshot to establish delivery.
+	async fn direct_task_output_visible(&mut self, task: &Task) -> Result<bool>;
 	async fn task_any(&mut self, id: Uuid) -> Result<Option<Task>>;
 }
 #[async_trait]

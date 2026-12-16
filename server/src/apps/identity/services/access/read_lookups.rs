@@ -1815,7 +1815,7 @@ impl Access {
 		};
 		let mut messages = of_kind("message");
 		let attachments = of_kind("attachment");
-		let wanted = unasked(&mut self.read_lookups.attachments, attachments);
+		let wanted = unasked(&mut self.read_lookups.attachments, attachments.clone());
 		if !wanted.is_empty() {
 			let (sql, values) = Query::select()
 				.columns(["id", "thread_id", "message_id"].map(Alias::new))
@@ -1849,6 +1849,11 @@ impl Access {
 					.insert((task.id, task.thread_id), task);
 			}
 		}
+		outputs.extend(
+			attachments
+				.into_iter()
+				.map(|(id, thread)| (thread, "attachment".to_owned(), id)),
+		);
 		outputs.extend(
 			messages
 				.iter()

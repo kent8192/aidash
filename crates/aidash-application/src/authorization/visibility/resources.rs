@@ -129,11 +129,9 @@ pub async fn human_reads(
 	Ok(true)
 }
 pub async fn task_read(scope: &mut dyn ResourceAccessScope, id: Uuid) -> Result<Task> {
-	let task = scope.task_any(id).await?.ok_or(Error::Forbidden)?;
-	if !task_visible(scope, &task).await? {
-		return Err(Error::Forbidden);
-	}
-	Ok(task)
+	task_read_explained(scope, id)
+		.await?
+		.map_err(|_| Error::Forbidden)
 }
 /// Which check refused a Task that exists: its `task.read` policy, or the Read
 /// dependencies of the Runs that produced it.
@@ -153,10 +151,7 @@ pub async fn task_read_explained(
 	if !scope.decide(&resource, "task.read").await? {
 		return Ok(Err(TaskRefusal::Policy));
 	}
-	if !scope
-		.output_visible(task.thread_id, "task", task.id)
-		.await?
-	{
+	if !scope.direct_task_output_visible(&task).await? {
 		return Ok(Err(TaskRefusal::Outputs));
 	}
 	Ok(Ok(task))

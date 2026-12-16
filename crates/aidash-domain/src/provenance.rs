@@ -125,7 +125,8 @@ impl Publication {
 	fn walk(&self) -> Walk {
 		let handoff = self.subnode_handoff
 			&& self.content.kind == ContentKind::Task
-			&& matches!(self.audience, Audience::Subnode(_));
+			&& self.producer.is_some()
+			&& matches!(self.audience, Audience::Subnode(_) | Audience::Item(_));
 		if handoff { Walk::Cut } else { Walk::Producer }
 	}
 
@@ -320,7 +321,7 @@ impl Recheck {
 			if self.answer(run, &read.policy, Some(read.content)) {
 				return;
 			}
-			if *walk == Walk::Producer && read.policy == Policy::Allowed {
+			if *walk == Walk::Producer {
 				self.pending.extend(
 					read.producers
 						.iter()

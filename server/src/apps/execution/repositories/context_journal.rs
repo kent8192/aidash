@@ -224,11 +224,11 @@ impl aidash_application::ports::journal_export::JournalSource for Store {
 				}
 				access
 					.commit_read_membership(async |tx| {
-						crate::apps::identity::models::AuthorizationRunRead::record_sources(
+						crate::apps::identity::services::run_inputs::record_run_read(
 							tx,
 							reader_run,
 							target.thread_id,
-							&[("run".into(), target_run)],
+							target_run,
 						)
 						.await
 					})

@@ -303,7 +303,13 @@ pub async fn evaluate_read_policy(
 			None => return Ok(Policy::Removed),
 		},
 		"attachment" => match scope.source_attachment_message(id, thread).await? {
-			Some(row) => person_visible_message(scope, &row).await?,
+			Some(row) => {
+				person_visible_message(scope, &row).await?
+					&& scope
+						.output_producers(thread, "message", row.id)
+						.await?
+						.is_some()
+			}
 			None => return Ok(Policy::Removed),
 		},
 		"message" => match scope.source_message(id, thread).await? {
@@ -328,7 +334,12 @@ pub async fn evaluate_read_policy(
 		"memory" => true,
 		_ => false,
 	};
-	if visible {
+	// Publications identify local producers for the walker. A Remote Grant is
+	// independent of that graph and can be the only provenance of a delivery.
+	if visible
+		&& (!matches!(kind, "message" | "task" | "attachment")
+			|| scope.output_producers(thread, kind, id).await?.is_some())
+	{
 		return Ok(Policy::Allowed);
 	}
 	if let Some(node) = scope.take_row_silence() {
