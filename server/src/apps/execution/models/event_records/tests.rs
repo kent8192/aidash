@@ -305,6 +305,35 @@ async fn publication_checks_thread_and_node_keys_before_acquisition_and_preserve
 	use crate::store::Store;
 	use aidash_domain::nodes::DeploymentId;
 	let db = database.await;
+	// Fixture DDL turns a recursive placement lookup inside the critical
+	// section into a deterministic failure. Also reject an INSERT that
+	// bypasses either the publication phase or its transaction lock.
+	for ddl in [
+		"ALTER FUNCTION public.aidash_thread_key(text, uuid) RENAME TO original_thread_key",
+		r#"CREATE FUNCTION public.aidash_thread_key(owner_tenant text, leaf uuid)
+			RETURNS public.aidash_execution_key LANGUAGE plpgsql STABLE STRICT AS $$
+			BEGIN
+				IF EXISTS (SELECT 1 FROM pg_locks WHERE pid = pg_backend_pid()
+					AND locktype = 'advisory' AND classid = 0 AND objid = 71003201 AND objsubid = 1 AND granted) THEN
+					RAISE EXCEPTION 'lineage lookup under the event key';
+				END IF;
+				RETURN public.original_thread_key(owner_tenant, leaf);
+			END; $$"#,
+		r#"CREATE FUNCTION verify_event_boundary() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN
+				IF current_setting('aidash.event_publication', true) IS DISTINCT FROM 'publishing'
+					OR NOT EXISTS (SELECT 1 FROM pg_locks WHERE pid = pg_backend_pid()
+						AND locktype = 'advisory' AND classid = 0 AND objid = 71003201 AND objsubid = 1 AND granted)
+					OR NOT EXISTS (SELECT 1 FROM pg_temp.aidash_pending_events p
+						WHERE p.id = NEW.id AND p.card_id IS NOT DISTINCT FROM NEW.card_id) THEN
+					RAISE EXCEPTION 'event bypassed staged publication';
+				END IF;
+				RETURN NEW;
+			END; $$"#,
+		"CREATE TRIGGER verify_event_boundary AFTER INSERT ON public.events FOR EACH ROW EXECUTE FUNCTION verify_event_boundary()",
+	] {
+		db.owner_connection.execute(ddl, vec![]).await.unwrap();
+	}
 	db.tenant("acme").await;
 	let store = Store::from_pool(
 		db.connection.clone().into_postgres().unwrap(),
