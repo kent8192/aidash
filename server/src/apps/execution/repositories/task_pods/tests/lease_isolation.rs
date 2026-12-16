@@ -722,3 +722,38 @@ async fn hand_over_fences_stale_renewal_and_preserves_generation(
 		&vec![json!({"pod_id": placed.fence.pod_id, "generation": 1})]
 	);
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn restart_during_storage_verification_keeps_the_new_owners_volume(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db).await;
+	let (layer, pod, digest) = rig.pruned_dead_layer(b"restart with my work").await;
+	let next = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	let (entered, resume) = rig.blobs.arm(digest);
+	let restart = async {
+		entered.notified().await;
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		assert!(hand_over(&mut tx, layer.task_id, next.id).await.unwrap());
+		tx.commit().await.unwrap();
+		resume.notify_one();
+	};
+	let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+		tokio::join!(
+			cleanup::release_layer(&rig.store, "acme", rig.space, layer.id, layer.task_id),
+			restart
+		)
+	})
+	.await
+	.expect("verification must release both the Task and the Space");
+	assert!(!result.unwrap());
+	let retained = rig.layer(layer.id).await;
+	assert_eq!(retained.task_id, next.id);
+	assert_eq!(retained.task_generation, layer.task_generation + 1);
+	assert_eq!(retained.base_version_id, layer.base_version_id);
+	assert!(retained.released_at.is_none());
+	assert_eq!(rig.pod(pod.id).await.unwrap().task_id, Some(next.id));
+	assert!(rig.runner.lock().unwrap().deleted_spaces.is_empty());
+}
