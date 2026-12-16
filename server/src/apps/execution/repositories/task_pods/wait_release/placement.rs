@@ -45,29 +45,38 @@ impl Request<'_> {
 		else {
 			return Ok(None);
 		};
-		let mut tx = store
+		let mut owner = store
 			.control_pool
 			.begin(&TenancyScope::tenant(self.tenant)?)
 			.await?;
-		if !try_lock_space(&mut *tx, self.tenant, self.space).await?
-			|| !self.current(&mut tx).await?
-		{
+		let Some(mut locked) = LockedSpace::try_acquire(
+			&mut owner,
+			self.tenant,
+			self.space,
+			PlacementMode::Maintenance,
+		)
+		.await?
+		else {
+			return Ok(None);
+		};
+		let tx = &mut *locked.tx;
+		if !self.current(tx).await? {
 			return Ok(None);
 		}
-		let Some(row) = scratch::read(&mut *tx, self.tenant, self.space).await? else {
+		let Some(row) = scratch::read(&mut **tx, self.tenant, self.space).await? else {
 			return Ok(None);
 		};
 		let policy = &bound.config.scratch_policy;
 		let Ok(mut settings) = pod_settings(&row, self.tenant, policy, &runner.image) else {
 			return Ok(None);
 		};
-		let effective = storage::effective(store, &mut *tx, self.tenant).await?;
+		let effective = storage::effective(store, &mut **tx, self.tenant).await?;
 		settings.task_reservation = effective.reservation;
 		let mut target = effective.capacity;
 		let existing = TaskPod::objects()
 			.filter(TaskPod::field_task_id().eq(Some(self.task)))
 			.limit(1)
-			.all_with_executor(&mut *tx)
+			.all_with_executor(&mut **tx)
 			.await
 			.map_err(DbError::from)?;
 		if existing.is_empty() {
@@ -75,15 +84,13 @@ impl Request<'_> {
 				.filter(TaskLayer::field_task_id().eq(self.task))
 				.filter(TaskLayer::field_scratch_space_id().eq(self.space))
 				.filter(TaskLayer::field_discarded_at().is_null())
-				.all_with_executor(&mut *tx)
+				.all_with_executor(&mut **tx)
 				.await
 				.map_err(DbError::from)?
 				.pop();
 			target.storage_bytes = storage::size(
 				store,
-				&mut tx,
-				self.tenant,
-				self.space,
+				&mut locked,
 				self.task,
 				target.storage_bytes,
 				layer.as_ref(),
@@ -96,7 +103,7 @@ impl Request<'_> {
 			return Ok(None);
 		}
 		settings.task_capacity = Some(target);
-		tx.commit().await?;
+		owner.commit().await?;
 		Ok(Some(settings))
 	}
 

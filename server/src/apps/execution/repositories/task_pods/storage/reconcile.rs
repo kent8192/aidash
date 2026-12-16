@@ -276,7 +276,7 @@ async fn learn(
 	let Some(key) = &layer.history_key else {
 		return Ok(());
 	};
-	let (mut owner, mut h) = history(tx, layer.scratch_space_id, key)
+	let (mut owner, mut h) = history(tx, layer.scratch_space_id, key, PlacementMode::Maintenance)
 		.await?
 		.unwrap_or_else(|| (layer.clone(), History::default()));
 	h.observe(

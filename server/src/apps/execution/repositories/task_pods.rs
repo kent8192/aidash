@@ -562,6 +562,24 @@ struct LockedSpace<'a> {
 	mode: PlacementMode,
 }
 
+impl<'a> LockedSpace<'a> {
+	async fn try_acquire(
+		tx: &'a mut crate::database::native::Transaction,
+		tenant: &'a str,
+		space: Uuid,
+		mode: PlacementMode,
+	) -> Result<Option<Self>> {
+		Ok(try_lock_space(&mut **tx, tenant, space)
+			.await?
+			.then_some(Self {
+				tx,
+				tenant,
+				space,
+				mode,
+			}))
+	}
+}
+
 /// Called only in a dedicated placement transaction. Keep visibility checks,
 /// admission, commit and subsequent credential issuance outside this boundary.
 pub(super) async fn place_for_tool(
@@ -578,7 +596,9 @@ pub(super) async fn place_for_tool(
 	// implicitly. Bound those waits for this transaction only (ADR 0113).
 	crate::database::authority_change::limit_locks(&mut **tx, std::time::Duration::from_millis(1))
 		.await?;
-	if !try_lock_space(&mut **tx, tenant, space).await? {
+	let Some(locked) =
+		LockedSpace::try_acquire(tx, tenant, space, PlacementMode::Tool { cluster_free }).await?
+	else {
 		// pg_try_advisory_xact_lock returns false instead of raising the
 		// lock_not_available error that NOWAIT returns for an occupied row.
 		return Err(Error::Framework(
@@ -589,12 +609,6 @@ pub(super) async fn place_for_tool(
 			.with_code("55P03")
 			.into(),
 		));
-	}
-	let locked = LockedSpace {
-		tx,
-		tenant,
-		space,
-		mode: PlacementMode::Tool { cluster_free },
 	};
 	try_place(store, locked, task, settings).await
 }
@@ -602,16 +616,12 @@ pub(super) async fn place_for_tool(
 /// Sizing and the placement decision use the same Space and row set.
 async fn try_place(
 	store: &Store,
-	locked: LockedSpace<'_>,
+	mut locked: LockedSpace<'_>,
 	task: Uuid,
 	settings: &mut ExecutionPodSettings,
 ) -> Result<std::result::Result<TaskPlacement, PlacementWait>> {
-	let LockedSpace {
-		tx,
-		tenant,
-		space,
-		mode,
-	} = locked;
+	let (tenant, space, mode) = (locked.tenant, locked.space, locked.mode);
+	let tx = &mut *locked.tx;
 	let now = Utc::now();
 	let mut pods = mode
 		.required(
@@ -654,15 +664,22 @@ async fn try_place(
 	} else {
 		None
 	};
+	// A refusal may rely on an eviction without ever updating the wait.
+	// Resolve competing writes before using it in any placement decision.
+	let blocked = waits::blocks_placement(
+		tx,
+		task,
+		existing.is_some_and(|p| p.lease_expires_at.is_some()),
+		mode,
+	)
+	.await?;
 	let mut size = settings.task_capacity.unwrap_or_default();
 	let mut sizing = None;
 	let mut warm = size;
 	if existing.is_none() {
 		let target = storage::size(
 			store,
-			tx,
-			tenant,
-			space,
+			&mut locked,
 			task,
 			size.storage_bytes,
 			existing_layer.as_ref(),
@@ -676,12 +693,13 @@ async fn try_place(
 				return Ok(Err(PlacementWait::Cluster(reason)));
 			}
 		}
-		if storage::under_pressure(&mut **tx, space).await? {
+		if storage::under_pressure(&mut **locked.tx, space).await? {
 			return Ok(Err(PlacementWait::Budget));
 		}
 		warm.storage_bytes = target.warm;
 		sizing = Some(target);
 	}
+	let tx = locked.tx;
 	let pooled_candidate = pods.iter().find(|p| {
 		p.state == "pooled"
 			&& p.task_id.is_none()
@@ -699,13 +717,7 @@ async fn try_place(
 	// An evicted Pod is not recreated until its capacity wait clears (#1503
 	// decision 10), and a Task whose Pods keep ending soon waits out a backoff
 	// before the next placement (#1503 decision 12).
-	if waits::blocks_placement(
-		tx,
-		task,
-		existing.is_some_and(|p| p.lease_expires_at.is_some()),
-	)
-	.await?
-	{
+	if blocked {
 		return Ok(Err(PlacementWait::Budget));
 	}
 	if existing.is_some_and(|pod| {
