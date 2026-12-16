@@ -115,6 +115,22 @@ impl Queue {
 			.insert_run(root.id, aidash_domain::tool::conductor::ID, "WAITING", None)
 			.await;
 		let creator = rig.store.run(&rig.scope, creator).await.unwrap().metadata();
+		// Inserting a synthetic Conductor Run skips the Card transition that
+		// lets a nested Thread inherit its parent through inherit_card_thread.
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		let changed = native::query(
+			&Query::update()
+				.table("threads")
+				.value("conducted", true)
+				.and_where(Expr::col("id").eq(Expr::value(rig.thread_id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		assert_eq!(changed.rows_affected(), 1);
+		tx.commit().await.unwrap();
+
 		let mut access = Access::begin_subject(&rig.store, "acme", "alice", false)
 			.await
 			.unwrap();
