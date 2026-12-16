@@ -739,9 +739,20 @@ async fn conductor_replays_mixed_journal_read_only_and_fences_legacy_writes(
 	import_changes(&mut *tx, &stream, [legacy]).await;
 	tx.commit().await.unwrap();
 
+	// A full snapshot belongs only in history, even before this stream's
+	// first lifecycle event. The original receipt must still be readable.
+	assert!(matches!(
+		submit(&pool, &scope, &stream, "import-4", &stale).await.unwrap().0,
+		Append::Replay(event) if event.sequence == 4
+	));
+	assert!(matches!(
+		submit(&pool, &scope, &stream, "legacy-before-upgrade", &stale).await,
+		Err(Error::Conflict(reason)) if reason.contains("replay-only")
+	));
 	let read_scope = TenancyScope::Deployment(DeploymentScopeReason::WorkQueueEvaluation);
 	assert!(read_scope.read_only());
 	let mut tx = pool.begin(&read_scope).await.unwrap();
+	assert_eq!(stream.rows(&mut *tx).await.unwrap().len(), 4);
 	let before = read(&mut *tx, thread.id).await.unwrap().unwrap();
 	let mut expected = before.runtime.queues["items"].summary();
 	assert_eq!(expected.items[0].participants[0].task_id, Some(worker));
