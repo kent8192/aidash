@@ -257,8 +257,9 @@ async fn activate(
 	for plan in &prepared {
 		write_vectors(&mut **tx, claim, plan).await?;
 	}
-	// Configuration also takes Thread before Tenant. Do not queue for an
-	// index with the Tenant locked: readers can need Tenant FK locks.
+	// Tenant-based configuration can hold a Tenant key share before
+	// locking a Thread. Take Threads in order, then try the Tenant upgrade
+	// without waiting. Readers of the index can also need Tenant FK locks.
 	for plan in &prepared {
 		Thread::lock_existing(&mut **tx, plan.index.thread_id).await?;
 	}

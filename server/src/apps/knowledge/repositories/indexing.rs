@@ -850,13 +850,19 @@ impl SwitchSource {
 	}
 
 	async fn authorize(&self, lease: &mut Lease<'_>) -> crate::Result<()> {
-		if let Some(access) = lease.access()
-			&& access
-				.subjects
-				.iter()
-				.any(|s| !crate::authorization::identity::enabled(&access.snapshot, s))
-		{
-			return Err(Error::Forbidden);
+		if let Some(access) = lease.access() {
+			// The credential covers its holder. Each additional principal
+			// also needs a live delegation chain and owning Node.
+			for subject in &access.subjects {
+				if subject != &access.identity.subject {
+					crate::authorization::identity::require_live_subject(
+						&mut **access.tx,
+						&access.snapshot,
+						subject,
+					)
+					.await?;
+				}
+			}
 		}
 		lease.thread(self.entry.thread_id, "semantic.write").await?;
 		if !lease.permits(&self.entry, "semantic.write").await?

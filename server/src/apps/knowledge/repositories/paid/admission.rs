@@ -318,5 +318,12 @@ pub(super) async fn admit(
 	insert(tx, send, send.id, approval).await?;
 	// Charge once here, including for Memory Units and lost replies.
 	budgets::record_charge(tx, &charge, None, now).await?;
+	// Budget writes may have waited. The settings lock excludes a new
+	// owner, but time can still invalidate this one. Roll back the charge,
+	// dispatch and approval consumption together if the lease ran out.
+	if let Some(input) = &portion.thread {
+		let (claim, _) = input.owner.as_ref().ok_or_else(changed)?;
+		claim.require(tx, false).await?;
+	}
 	Ok(true)
 }
