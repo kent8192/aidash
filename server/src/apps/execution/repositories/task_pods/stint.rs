@@ -13,6 +13,7 @@ use aidash_domain::{
 	capabilities::Digest,
 	merge::{Resolution, merge_path},
 };
+use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
 	Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 };
@@ -32,7 +33,10 @@ async fn files(store: &Store, tenant: &str, row: &SpaceBaseVersion) -> Result<Fi
 	fold::load_base(store, tenant, &row.digest, row.manifest_bytes as u64).await
 }
 /// Freeze pending results as clearable child leftovers on an unsuccessful ending.
-pub(crate) async fn park_pending(tx: &mut Transaction, task: &aidash_domain::Task) -> Result<()> {
+pub(crate) async fn park_pending(
+	tx: &mut dyn TransactionExecutor,
+	task: &aidash_domain::Task,
+) -> Result<()> {
 	let (_, space) = lock_thread_space(tx, task.thread_id).await?;
 	if matches!(
 		task.status,
@@ -55,7 +59,7 @@ pub(crate) async fn park_pending(tx: &mut Transaction, task: &aidash_domain::Tas
 			.and_where(Expr::col("result_version_id").is_not_null())
 			.to_string(PostgresQueryBuilder),
 	)
-	.execute(&mut **tx)
+	.execute(tx)
 	.await?;
 	Ok(())
 }

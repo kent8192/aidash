@@ -71,7 +71,7 @@ pub struct JournalParticipant {
 
 use crate::{Error, Result};
 use aidash_domain::topology::{
-	journal::{self, Command, Decision, Event, State},
+	journal::{self, Command, Decision, Effect, Event, State},
 	team::Notice,
 };
 use reinhardt::db::{
@@ -100,8 +100,14 @@ pub(crate) struct Stream {
 }
 
 pub(crate) enum Append {
-	Written(Event, Vec<Notice>),
+	Written(Event, Vec<Notice>, Vec<Effect>),
 	Replay(Event),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum EffectPolicy {
+	Return,
+	RequireNone,
 }
 
 impl Stream {
@@ -148,6 +154,17 @@ impl Stream {
 		command: Command,
 		management_subnode: Option<Uuid>,
 	) -> Result<Append> {
+		self.append_checked(tx, command, management_subnode, EffectPolicy::Return)
+			.await
+	}
+
+	pub(crate) async fn append_checked(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		command: Command,
+		management_subnode: Option<Uuid>,
+		policy: EffectPolicy,
+	) -> Result<Append> {
 		let events = self.decode(self.rows(tx).await?)?;
 		let before = journal::fold(&events)
 			.map_err(|reason| Error::Internal(format!("Invalid Subnode Journal: {reason:?}")))?;
@@ -158,11 +175,32 @@ impl Stream {
 		if before.sequence != command.expected_sequence && prior.is_none() {
 			return Err(batch::conflict());
 		}
-		let (event, notices) = match journal::decide(&before, command)
+		// Legacy queue snapshots are replay-only. Recover an existing
+		// receipt before fencing a stale writer, without appending a refusal.
+		if prior.is_none()
+			&& let journal::Change::ItemsAdvanced(progress) = &command.change
+			&& matches!(&progress.queues, journal::QueueDeltas::Legacy(queues) if !queues.is_empty())
+		{
+			return Err(Error::Conflict(
+				"Legacy queue snapshots are replay-only".into(),
+			));
+		}
+		let (event, notices, effects, after) = match journal::decide(&before, command)
 			.map_err(|reason| Error::Invalid(format!("Invalid Journal command: {reason:?}")))?
 		{
-			Decision::Accepted { event, notices } => (event, notices),
-			Decision::Refused { event, .. } => (event, vec![]),
+			Decision::Accepted {
+				state,
+				event,
+				notices,
+				effects,
+			} => (event, notices, effects, *state),
+			Decision::Refused { event, .. } => {
+				let mut after = before.clone();
+				after.apply(&event).map_err(|reason| {
+					Error::Internal(format!("Invalid decided event: {reason:?}"))
+				})?;
+				(event, vec![], vec![], after)
+			}
 			Decision::Duplicate => {
 				return events
 					.into_iter()
@@ -171,10 +209,14 @@ impl Stream {
 					.ok_or_else(|| Error::Internal("Missing Journal receipt".into()));
 			}
 		};
-		let mut after = before.clone();
-		after
-			.apply(&event)
-			.map_err(|reason| Error::Internal(format!("Invalid decided event: {reason:?}")))?;
+		// A caller may handle this error and commit other work. A staged or
+		// inserted receipt would suppress the effects on a same-key retry.
+		if matches!(policy, EffectPolicy::RequireNone) && !effects.is_empty() {
+			return Err(Error::Internal(format!(
+				"Subnode Journal change emitted {} effects without Store applier",
+				effects.len()
+			)));
+		}
 		let row = JournalEvent {
 			subnode: self.subnode,
 			tenant: self.tenant.clone(),
@@ -190,7 +232,7 @@ impl Stream {
 			batch::insert(tx, &row).await?;
 			self.project(tx, &before, &after).await?;
 		}
-		Ok(Append::Written(event, notices))
+		Ok(Append::Written(event, notices, effects))
 	}
 
 	async fn project(

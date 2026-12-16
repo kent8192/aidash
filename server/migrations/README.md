@@ -1470,3 +1470,5 @@ The tus ID identifies the protected upload and survives termination until
 cleanup, so there is no cascading foreign key. Assemblies check the net
 charge when replacing their parts. Stop older writers and collectors before
 activation. Drain leased reservations before downgrading or reversing it.
+
+`workspaces/0145_drop_task_plan_node_stops` drops the `task_plan_node_stops` table (and its forced RLS policy in SQL forward/backward scripts), because remote Node stop tracking and 30-second reconciliation moved into the Subnode Journal (`EndKind::Node` in `ends_unconfirmed`, reconciled by `conductor/journal/reconcile.rs`) (#1732).
