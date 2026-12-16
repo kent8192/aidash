@@ -265,6 +265,31 @@ backlog. The upload owner, offset, lease and digest are checked again
 before exposing the bytes. Debug logs for completed parts and assemblies
 include separate transport and publication durations.
 
+## Task Pod placement retries
+
+Deploy the execution migrations through `0308_placement_wait_fence` before
+starting workers with placement recovery enabled. Upgrade Run workers and
+capability reconcilers together. Keep the new workers available while draining
+waits before a downgrade. Older Run workers lack the required capability.
+A database trigger rejects an older reconciler's attempt to submit a parked
+command. The reverse migration refuses to remove that protection while either
+owner still records a wait, including waits hidden by tenant policies.
+
+When another transaction holds a required placement lock, the worker yields
+the original operation after rollback. Two retries follow about one second
+apart. Further collisions show an automatic placement wait in Graph View.
+The Queue item keeps its slot. A nonblocking observer detects release of a
+busy Space key, including on rollback. If no release is observed, the existing
+workers rediscover the operation after five seconds. No transaction or worker
+lease spans that interval. Current permissions still govern dispatch.
+
+Inspect `aidash_placement_oldest_eligible_seconds` and
+`aidash_placement_wake_delay_seconds` to diagnose delayed retries. The
+`wake` label distinguishes short retries, release and rediscovery. A warning
+after a minute identifies the operation and Space. The recovery log and
+`aidash_placement_recovery_seconds` measure elapsed time from the first
+collision. Capacity waits continue through the existing capacity policy.
+
 ## Generated with
 
 This project was created using `reinhardt-admin startproject`.

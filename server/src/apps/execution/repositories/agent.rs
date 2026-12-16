@@ -483,6 +483,10 @@ impl ExecutionStore for RunStore {
 			unexecuted: false,
 		})
 	}
+	async fn invocation_unplaced(&self, run: &Run, token: Uuid, key: &str) -> Result<()> {
+		super::placement::unsent(&self.store, &self.scope, run.id, token, key).await?;
+		Ok(())
+	}
 	async fn invocation_not_delivered(&self, run: &Run, token: Uuid, key: &str) -> Result<u32> {
 		self.store
 			.invocation_not_delivered(&self.scope, run, token, key)

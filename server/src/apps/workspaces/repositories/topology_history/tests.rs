@@ -1536,6 +1536,83 @@ async fn replay_redacts_all_sensitive_item_data_on_participant_task_or_message_r
 		Some("Failed 1 times: SECRET_PARTIAL_FAIL")
 	);
 
+	// A later live placement can be shown to a viewer permitted to inspect
+	// that participant. It must not alter a recorded Replay frame.
+	use aidash_domain::run_state::{PlacementWait, RecoveryState, RunState, encode};
+	let mut live_summary = summary.clone();
+	live_summary.items[0].status = QueueItemStatus::Running;
+	live_summary.items[0].wait_reason = None;
+	live_summary.items[0].participants[1].wait_reason = None;
+	let run_id = Uuid::new_v4();
+	let mut wait = PlacementWait::blocked(
+		None,
+		run_id.to_string(),
+		Uuid::new_v4(),
+		Uuid::new_v4(),
+		Utc::now(),
+	);
+	wait.collisions = 3;
+	let pending = encode(
+		&RunState::ToolCall(Box::default()),
+		&RecoveryState {
+			placement: Some(wait),
+			..Default::default()
+		},
+	)
+	.unwrap();
+	let mut tx = store.pool.begin(&tenancy).await.unwrap();
+	native::query(
+		&Query::insert()
+			.into_table("task_executions")
+			.columns([
+				"id",
+				"tenant",
+				"task_id",
+				"thread_id",
+				"node",
+				"home_node",
+				"agent_id",
+				"agent_version",
+				"phase",
+				"control",
+				"pending",
+			])
+			.values_panic([
+				Expr::value(run_id),
+				Expr::value(tenant),
+				Expr::value(reviewer_1.id),
+				Expr::value(card.id),
+				Expr::value(node.as_str()),
+				Expr::value(format!("{}/{}", store.deployment, node)),
+				Expr::value("reviewer"),
+				Expr::value("1"),
+				Expr::value("TOOL_CALL"),
+				Expr::value("ACTIVE"),
+				Expr::value(pending),
+			])
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	let mut before = Access::begin(&store, &bob).await.unwrap();
+	let mut visible = [live_summary.clone()];
+	super::filter_current_queues(&mut before, &mut visible)
+		.await
+		.unwrap();
+	before.finish(Ok(())).await.unwrap();
+	let placement = crate::apps::execution::repositories::placement::REASON;
+	assert_eq!(visible[0].items[0].wait_reason.as_deref(), Some(placement));
+	assert_eq!(
+		visible[0].items[0].participants[1].wait_reason.as_deref(),
+		Some(placement)
+	);
+	assert_eq!(
+		alice_items[0].wait_reason.as_deref(),
+		Some("Waiting for answer from reviewer")
+	);
+
 	// Revoke bob's task.read on participant reviewer_1 only (child_1 stays visible).
 	let hide_reviewer_task = serde_json::from_value(json!({
 		"tenant": tenant,
@@ -1564,7 +1641,7 @@ async fn replay_redacts_all_sensitive_item_data_on_participant_task_or_message_r
 		.unwrap();
 
 	let mut bob_access = Access::begin(&store, &bob).await.unwrap();
-	let mut live = [summary.clone()];
+	let mut live = [live_summary];
 	super::filter_current_queues(&mut bob_access, &mut live)
 		.await
 		.unwrap();

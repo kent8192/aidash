@@ -145,6 +145,7 @@
   "wqItems": "ワークキュー項目",
   "wqWave": "ウェーブ",
   "wqAttempts": "試行回数",
+  "wqPlacementWait": "Scratch Space を使用中のため、Task Pod の配置を待っています。自動で再試行します。",
   "wqWaitReason": "待機理由",
   "wqRevision": "リビジョン",
   "wqPinnedRevision": "固定",

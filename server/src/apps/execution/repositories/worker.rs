@@ -373,6 +373,10 @@ impl WorkerStep for Step {
 		}
 		result
 	}
+	async fn defer_placement(&mut self, token: Uuid, space: Uuid) -> Result<()> {
+		super::placement::defer(&self.federation.store, self.run.id, token, space).await?;
+		Ok(())
+	}
 	async fn resume_visibility(&mut self) -> Result<()> {
 		self.visibility
 			.resume(&self.federation.store)

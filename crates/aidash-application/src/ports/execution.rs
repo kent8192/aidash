@@ -329,6 +329,13 @@ pub trait ExecutionStore: Send + Sync {
 		input: &Value,
 		replay_safe: bool,
 	) -> Result<InvocationOutcome>;
+	/// A placement attempt stopped before dispatch. Preserve that proof for
+	/// crash recovery without spending a Tool delivery retry.
+	async fn invocation_unplaced(&self, _run: &Run, _token: Uuid, _key: &str) -> Result<()> {
+		Err(crate::Error::Invalid(
+			"placement journal unavailable".into(),
+		))
+	}
 	/// Record an undelivered attempt under the lease. The operation stays pending
 	/// until it succeeds or its Run stops.
 	async fn invocation_not_delivered(&self, _run: &Run, _token: Uuid, _key: &str) -> Result<u32> {

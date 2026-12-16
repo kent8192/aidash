@@ -61,7 +61,10 @@ impl WorkerLeases for Leases {
 			.unwrap_or(Ok(true))
 	}
 	fn transient(&self, error: &Error) -> bool {
-		matches!(error, Error::TransactionPending)
+		matches!(
+			error,
+			Error::TransactionPending | Error::TemporaryDatabase(_)
+		)
 	}
 	async fn control(&self, run: Uuid) -> Result<RunControl> {
 		assert_eq!(run, self.run);
@@ -88,6 +91,7 @@ struct Scope {
 	resume_failed: bool,
 	lease_recoveries: u32,
 	/// The step fails on a database outage instead of an authority refusal.
+	placement: Option<Uuid>,
 	outage: bool,
 	lease_lost: bool,
 }
@@ -98,6 +102,7 @@ impl Scope {
 			blocked: false,
 			resume_failed: false,
 			lease_recoveries: 0,
+			placement: None,
 			outage: false,
 			lease_lost: false,
 			run: Run {
@@ -224,6 +229,12 @@ impl WorkerStep for Scope {
 		self.trace.lock().unwrap().push("invoke");
 		if self.blocked {
 			std::future::pending().await
+		} else if let Some(space) = self.placement {
+			Err(aidash_application::PlacementContention::new(
+				space,
+				std::io::Error::from(std::io::ErrorKind::WouldBlock),
+			)
+			.into())
 		} else if self.lease_lost {
 			Err(Error::Conflict("worker lease lost".into()))
 		} else if self.outage {
@@ -235,6 +246,12 @@ impl WorkerStep for Scope {
 	async fn finish_authority(&mut self, result: Result<()>) -> Result<()> {
 		self.trace.lock().unwrap().push("finish");
 		result
+	}
+	async fn defer_placement(&mut self, token: Uuid, space: Uuid) -> Result<()> {
+		assert_eq!(token, Uuid::nil());
+		assert_eq!(self.placement, Some(space));
+		self.trace.lock().unwrap().push("defer");
+		Ok(())
 	}
 	async fn resume_visibility(&mut self) -> Result<()> {
 		self.trace.lock().unwrap().push("resume");
@@ -341,6 +358,22 @@ async fn recovery_reads_committed_state_after_visibility_resumes(leases: Leases)
 		*leases.trace.lock().unwrap(),
 		[
 			"cancel", "admit", "invoke", "finish", "resume", "recover", "pause", "drop"
+		]
+	);
+}
+
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn placement_yields_only_after_rollback_without_database_renewal_or_failure(leases: Leases) {
+	let mut scope = Scope::new(&leases);
+	scope.placement = Some(Uuid::new_v4());
+	advance(Box::new(scope), &leases, Uuid::nil(), 60)
+		.await
+		.unwrap();
+	assert_eq!(
+		*leases.trace.lock().unwrap(),
+		[
+			"cancel", "admit", "invoke", "finish", "resume", "defer", "drop"
 		]
 	);
 }

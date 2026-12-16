@@ -259,7 +259,7 @@ fn in_trees(
 ///   checkpoint retry holds no new queue work (#1503 decisions 11 and 12).
 /// - `scheduling_delayed` is true for an item Run in `READY`, `THINKING` or
 ///   `TOOL_CALL`, not paused, no live lease, last written over 10 s ago, and
-///   without a recovery retry still ahead. Waiting Runs are not counted: their
+///   without a placement wait or a recovery retry still ahead. Waiting Runs are excluded as their
 ///   due time is decided by application logic, not by a column.
 pub(crate) async fn queue_signals(
 	tx: &mut Transaction,
@@ -342,6 +342,14 @@ pub(crate) async fn queue_signals(
 		.is_some_and(|row| row.count > 0);
 
 	let idle_since = now - SCHEDULING_DELAY;
+	let prepared_placement = Query::select()
+		.expr(Expr::value(1_i32))
+		.from_as("core_operations", "op")
+		.and_where(Expr::col(("op", "tenant")).equals(("a", "tenant")))
+		.and_where(Expr::col(("op", "run_id")).equals(("a", "id")))
+		.and_where(Expr::col(("op", "state")).eq("prepared"))
+		.and_where(Expr::cust("op.result->'placement_wait' IS NOT NULL"))
+		.to_owned();
 	let mut delayed = Query::select();
 	delayed
 		.expr_as(Expr::cust("COUNT(*)"), Alias::new("count"))
@@ -359,6 +367,8 @@ pub(crate) async fn queue_signals(
 				.is_in(item_task_ids.iter().copied().map(Expr::value)),
 		)
 		.and_where(Expr::col(("a", "phase")).is_in(["READY", "THINKING", "TOOL_CALL"]))
+		.and_where(Expr::cust("a.pending #> '{recovery,placement}' IS NULL"))
+		.and_where(Expr::exists(prepared_placement).not())
 		.and_where(Expr::col(("a", "control")).ne(Expr::value("PAUSED")))
 		.cond_where(
 			Condition::any()

@@ -199,6 +199,10 @@ impl<'a> Executor<'a> {
 				store.invocation_not_delivered(run, token, key).await?;
 				Err(Error::Port(source))
 			}
+			Err(error) if error.is_placement_contention() => {
+				store.invocation_unplaced(run, token, key).await?;
+				Err(error)
+			}
 			Err(error @ Error::TaskPodCapacityPending(_)) => {
 				store.invocation_not_delivered(run, token, key).await?;
 				Err(error)
@@ -674,6 +678,7 @@ impl<'a> Executor<'a> {
 		// Every call has finished or failed. Honor the longest delay requested by
 		// any sibling; all their delivery outcomes have already been journaled.
 		let mut retry: Option<(String, u32, Option<std::time::Duration>)> = None;
+		let mut placement = None;
 		let mut failure: Option<Error> = None;
 		for result in finished {
 			match result {
@@ -693,6 +698,8 @@ impl<'a> Executor<'a> {
 						retry = Some((message, count, retry_after));
 					}
 				}
+				// A busy Space cannot hide a refusal or an uncertain sibling.
+				Err(error) if error.is_placement_contention() => placement = Some(error),
 				Err(error) => {
 					if failure.is_none() || !error.is_external() {
 						failure = Some(error);
@@ -710,7 +717,7 @@ impl<'a> Executor<'a> {
 				retry_after,
 			});
 		}
-		if let Some(error) = failure {
+		if let Some(error) = failure.or(placement) {
 			return Err(error);
 		}
 		let window = run.state.tool()?.request_window;

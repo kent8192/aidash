@@ -149,7 +149,9 @@ async fn advance_step(
 	// instead of leaving it for a Lease Recovery (#786). The step has finished its
 	// authority, so no lock of its own holds this renewal up.
 	let lease_lost = matches!(&result, Err(Error::Conflict(message)) if message.starts_with("worker lease lost"));
-	if (result.as_ref().is_err_and(|error| leases.transient(error)) || lease_lost)
+	let placement = result.as_ref().err().and_then(Error::placement_contention);
+	if placement.is_none()
+		&& (result.as_ref().is_err_and(|error| leases.transient(error)) || lease_lost)
 		&& !renew(leases, run, token, seconds).await?
 	{
 		timings::outcome("lease_lost");
@@ -162,6 +164,11 @@ async fn advance_step(
 	match scope.resume_visibility().await {
 		Ok(()) | Err(Error::VisibilityChanged) => {}
 		Err(error) => return Err(error),
+	}
+	if let Some(busy) = placement {
+		scope.defer_placement(token, busy.space).await?;
+		metrics::counter!("aidash_worker_steps_total", "outcome" => "placement_wait").increment(1);
+		return Ok(());
 	}
 	metrics::counter!("aidash_worker_steps_total", "outcome" => if result.is_ok() { "success" } else { "error" }).increment(1);
 	if let Err(error) = result {
