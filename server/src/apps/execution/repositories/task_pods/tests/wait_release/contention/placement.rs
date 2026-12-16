@@ -186,8 +186,16 @@ async fn tool_yields_the_space_to_dispatch_before_retry(
 	};
 	assert_eq!(queue.fence(task).await, existing);
 	timeout(WATCHDOG, async {
+		if let Some((holder, _)) = &barrier {
+			// The old owner must finish before reclaim. Gate the new owner's
+			// refresh at the same point, after the purge and before allocation.
+			queue.request_reclaim(*holder, "cluster").await;
+			task_pods::wait_release::maintain(&rig.store).await.unwrap();
+		}
+		let prior_wait = queue.capacity_wait().await;
+		assert_eq!(prior_wait.as_deref(), reclaim.then_some("cluster"));
 		queue.contend(barrier).await;
-		assert_eq!(queue.capacity_wait().await, None);
+		assert_eq!(queue.capacity_wait().await, prior_wait);
 		assert_eq!(queue.fence(task).await, existing);
 		// Retry only after releasing the parent. Both a retry and a later
 		// call must reach the same committed Pod generation.
@@ -203,6 +211,7 @@ async fn tool_yields_the_space_to_dispatch_before_retry(
 			assert_eq!(fence.task_id, task);
 			assert_eq!(*expected.get_or_insert(fence), fence);
 			assert_eq!(queue.fence(task).await, Some(fence));
+			assert_eq!(queue.capacity_wait().await, None);
 		}
 	})
 	.await
@@ -212,7 +221,7 @@ async fn tool_yields_the_space_to_dispatch_before_retry(
 mod required;
 
 impl Queue {
-	async fn request_reclaim(&self, holder: Uuid) {
+	async fn request_reclaim(&self, holder: Uuid, kind: &str) {
 		let mut tool = self.tool().await;
 		let parent = pid(&mut tool).await;
 		let result = pods::tool_context(&self.rig.store, &mut tool, &self.reader)
@@ -225,7 +234,7 @@ impl Queue {
 			result.err()
 		);
 		assert_released(&self.observer, &[parent]).await;
-		assert_eq!(self.capacity_wait().await.as_deref(), Some("cluster"));
+		assert_eq!(self.capacity_wait().await.as_deref(), Some(kind));
 		assert_eq!(self.fence(self.reader.task_id).await, None);
 		assert!(self.fence(holder).await.is_some());
 		assert!(self.rig.runner.lock().unwrap().deleted_spaces.is_empty());
@@ -233,8 +242,14 @@ impl Queue {
 }
 
 #[rstest::rstest]
+#[case::cluster("cluster", Some(0))]
+#[case::budget("budget", None)]
 #[tokio::test]
-async fn a_slow_reclaim_does_not_hold_tool_authority(#[future] database: DatabaseFixture) {
+async fn a_slow_reclaim_does_not_hold_tool_authority(
+	#[case] kind: &str,
+	#[case] free: Option<u64>,
+	#[future] database: DatabaseFixture,
+) {
 	use std::sync::Arc;
 	use tokio::sync::Notify;
 	let db = database.await;
@@ -243,7 +258,7 @@ async fn a_slow_reclaim_does_not_hold_tool_authority(#[future] database: Databas
 	let queue = Queue::new(
 		&db,
 		StubState {
-			largest_free_bytes: Some(0),
+			largest_free_bytes: free,
 			quiescent: true,
 			pause_manifest: true,
 			manifest_entered: Some(entered.clone()),
@@ -255,11 +270,24 @@ async fn a_slow_reclaim_does_not_hold_tool_authority(#[future] database: Databas
 	let rig = &queue.rig;
 	let idle = running(&rig.store, &rig.scope, rig.thread_id, None).await;
 	rig.insert_run(idle.id, "waiting", "WAITING", None).await;
-	rig.place_task(idle.id).await.unwrap();
+	if kind == "budget" {
+		// A single idle Pod occupies the default Space's entire volume budget.
+		let mut settings = rig.settings.clone();
+		settings.capacity_bytes = 100 << 30;
+		settings.task_capacity = Some(settings.capacity());
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		task_pods::place(&rig.store, &mut tx, "acme", rig.space, idle.id, &settings)
+			.await
+			.unwrap()
+			.unwrap();
+		tx.commit().await.unwrap();
+	} else {
+		rig.place_task(idle.id).await.unwrap();
+	}
 
 	timeout(WATCHDOG, async {
 		tokio::select! {
-			() = queue.request_reclaim(idle.id) => {}
+			() = queue.request_reclaim(idle.id, kind) => {}
 			() = entered.notified() => panic!("the protected Tool attempted the reclaim inline"),
 		}
 		let mut maintenance = std::pin::pin!(task_pods::wait_release::maintain(&rig.store));
@@ -283,4 +311,53 @@ async fn a_slow_reclaim_does_not_hold_tool_authority(#[future] database: Databas
 	})
 	.await
 	.expect("reclaim blocked dispatch or did not complete");
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn recovered_cluster_capacity_spares_the_idle_holder(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let queue = Queue::new(
+		&db,
+		StubState {
+			largest_free_bytes: Some(0),
+			quiescent: true,
+			..Default::default()
+		},
+	)
+	.await;
+	let rig = &queue.rig;
+	let idle = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	rig.insert_run(idle.id, "waiting", "WAITING", None).await;
+	let holder = rig.place_task(idle.id).await.unwrap().fence;
+	timeout(WATCHDOG, async {
+		queue.request_reclaim(idle.id, "cluster").await;
+		// A node became available after discovery, before any eviction.
+		rig.runner.lock().unwrap().largest_free_bytes = Some(64 << 30);
+		task_pods::wait_release::maintain(&rig.store).await.unwrap();
+		assert_eq!(queue.fence(idle.id).await, Some(holder));
+		assert_eq!(queue.fence(queue.reader.task_id).await, None);
+		assert!(
+			!rig.runner
+				.lock()
+				.unwrap()
+				.calls
+				.iter()
+				.any(|route| route == "layer/quiesce")
+		);
+		let mut tool = queue.tool().await;
+		let pod = pods::tool_context(&rig.store, &mut tool, &queue.reader)
+			.await
+			.unwrap()
+			.unwrap();
+		tool.finish(Ok(())).await.unwrap();
+		assert_eq!(
+			queue.fence(queue.reader.task_id).await,
+			pod.runtime.execution_fence()
+		);
+		assert_eq!(queue.capacity_wait().await, None);
+		assert_eq!(queue.fence(idle.id).await, Some(holder));
+	})
+	.await
+	.expect("a recovered cluster should allow a new placement without reclaim");
 }

@@ -138,7 +138,7 @@ async fn context(
 	let mut settings = pod_settings(space, tenant, policy, image)?;
 	// Read before the transaction: it may ask the Runner (#1384 decision 12).
 	let cluster_free = if allocate {
-		crate::apps::execution::repositories::task_pods::cluster::largest_free_bytes(store).await
+		task_pods::cluster::largest_free_bytes(store).await
 	} else {
 		None
 	};
@@ -155,103 +155,51 @@ async fn context(
 	)
 	.await?;
 	settings.task_reservation = effective.reservation;
-	let mut requested = settings.clone();
-	let mut binding = if allocate {
-		requested.task_capacity = Some(effective.capacity);
-		match task_pods::place_for_tool(
+	let binding = if allocate {
+		settings.task_capacity = Some(effective.capacity);
+		let attempt = task_pods::place_for_tool(
 			store,
 			&mut placement_tx,
 			tenant,
 			space.id,
 			task,
-			&mut requested,
+			&mut settings,
 			cluster_free,
 		)
-		.await
-		{
-			Ok(outcome) => outcome,
+		.await;
+		match attempt {
+			Ok(Ok(placed)) => placed,
+			Ok(Err(wait)) => {
+				// A confirmed shortage belongs to the transaction that saw the
+				// complete budget. A busy acquisition must leave no such record.
+				let pressure = matches!(wait, PlacementWait::Budget | PlacementWait::Cluster(_));
+				let pending = match capacity_wait_with_live(
+					&mut placement_tx,
+					tenant,
+					space.id,
+					task,
+					&settings,
+					policy,
+					wait,
+					&std::collections::HashSet::new(),
+				)
+				.await
+				{
+					Ok(pending) => pending,
+					Err(error) => return abort_placement(placement_tx, space.id, error).await,
+				};
+				placement_tx.commit().await?;
+				// Reclamation can require another Space or an external snapshot.
+				// The independent pass rediscovers committed waits after a crash.
+				if pressure && matches!(pending, NativeError::TaskPodCapacityPending(_)) {
+					task_pods::wait_release::notify();
+				}
+				return Err(pending);
+			}
 			Err(error) => return abort_placement(placement_tx, space.id, error).await,
 		}
 	} else {
-		Ok(crate::apps::execution::repositories::task_pods::existing(
-			&mut *placement_tx,
-			space.id,
-			task,
-		)
-		.await?)
-	};
-	let mut live_blocked = std::collections::HashSet::new();
-	if matches!(
-		binding,
-		Err(PlacementWait::Budget | PlacementWait::Cluster(_))
-	) {
-		use crate::apps::execution::repositories::task_pods::{cluster as storage, wait_release};
-		let cluster_wide = matches!(binding, Err(PlacementWait::Cluster(_)));
-		placement_tx.rollback().await?;
-		let release = wait_release::release_for_capacity(
-			store,
-			tenant,
-			space.id,
-			task,
-			cluster_wide,
-			Some(&requested),
-		)
-		.await?;
-		live_blocked = release.live_blocked;
-		let free = if release.released_any && cluster_wide {
-			storage::refresh(store).await
-		} else {
-			cluster_free
-		};
-		placement_tx = store
-			.control_pool
-			.begin(&TenancyScope::tenant(tenant)?)
-			.await?;
-		if release.released_any {
-			requested.task_capacity = Some(effective.capacity);
-			binding = match task_pods::place_for_tool(
-				store,
-				&mut placement_tx,
-				tenant,
-				space.id,
-				task,
-				&mut requested,
-				free,
-			)
-			.await
-			{
-				Ok(outcome) => outcome,
-				Err(error) => return abort_placement(placement_tx, space.id, error).await,
-			};
-		}
-	}
-	let binding = match binding {
-		Ok(placed) => placed,
-		Err(wait) => {
-			let cluster_wide = matches!(wait, PlacementWait::Cluster(_));
-			let error = capacity_wait_with_live(
-				&mut placement_tx,
-				tenant,
-				space.id,
-				task,
-				&requested,
-				policy,
-				wait,
-				&live_blocked,
-			)
-			.await?;
-			placement_tx.commit().await?;
-			crate::apps::execution::repositories::task_pods::wait_release::notify_unresolvable(
-				store,
-				tenant,
-				space.id,
-				task,
-				&live_blocked,
-				cluster_wide,
-			)
-			.await?;
-			return Err(error);
-		}
+		task_pods::existing(&mut *placement_tx, space.id, task).await?
 	};
 	// The requested capacity is used only to select a new placement. Compare
 	// the placed settings on both dispatch and settlement.
@@ -1052,13 +1000,10 @@ pub(crate) async fn capacity_wait_with_live(
 				},
 			));
 		}
-		// Only a placed Task can be stuck provisioning. A cluster storage
-		// refusal happens before placement and does not take the Space lock.
+		// The allocation still holds the Space and every Pod in its budget.
+		// Only a placed Task can be stuck provisioning.
 		if kind == WaitKind::Budget {
-			crate::apps::execution::repositories::task_pods::lock_space(&mut **tx, tenant, space)
-				.await?;
-			crate::apps::execution::repositories::task_pods::retire_provisioning(tx, space, task)
-				.await?;
+			task_pods::retire_provisioning(tx, space, task).await?;
 		}
 		// A Work Queue item gets the same deadline as a single Task (#1503
 		// decision 11). Its Task is released to the queue as "capacity": the
