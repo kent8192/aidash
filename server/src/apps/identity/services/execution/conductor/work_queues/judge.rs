@@ -1330,19 +1330,23 @@ async fn apply_judgment_and_dispatch(
 				return Err(Error::Internal("Missing Subnode stream".into()));
 			}
 			let was_held = candidate.exec.phase == ItemPhase::JudgmentHold;
-			// The slot check for a held item ran under an earlier lock. A sibling may
-			// have taken the freed slot during inference; resuming would be refused as
-			// StaleHolder. Discard the verdict and recheck once a slot frees.
-			let decision = if was_held
-				&& matches!(decision, Decision::Verdict(_))
-				&& state
+			// A held judgment reoccupies a slot. Limits, capacity, budget and
+			// other starts may have changed during provider I/O.
+			let decision = if was_held && matches!(decision, Decision::Verdict(_)) {
+				let queue = state
 					.runtime
 					.queues
 					.get(&candidate.queue_name)
-					.is_some_and(|q| {
-						q.state.running_count() >= q.state.scaler.effective_limit() as usize
-					}) {
-				&Decision::Changed
+					.ok_or(Error::Forbidden)?;
+				if super::admission::already_started(&mut access).await?
+					|| !super::admission::can_start(&mut access, queue, creator_run.id, Utc::now())
+						.await?
+				{
+					&Decision::Changed
+				} else {
+					super::admission::reserve_start(&mut access).await?;
+					decision
+				}
 			} else {
 				decision
 			};

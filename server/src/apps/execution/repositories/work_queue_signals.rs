@@ -242,6 +242,37 @@ fn in_trees(
 		);
 }
 
+/// Recheck real capacity pressure before admitting another item without
+/// consuming responses or advancing the scaling round.
+pub(crate) async fn capacity_waiting(
+	tx: &mut Transaction,
+	tenant: &str,
+	item_task_ids: &[Uuid],
+) -> Result<bool> {
+	if item_task_ids.is_empty() {
+		return Ok(false);
+	}
+	let mut waits = Query::select();
+	waits.limit(1);
+	waits
+		.expr_as(Expr::value(1_i64), Alias::new("present"))
+		.from_as(Alias::new("execution_task_capacity_waits"), Alias::new("a"))
+		.join(
+			JoinType::InnerJoin,
+			TableRef::table_alias(Alias::new("tasks"), Alias::new("t")),
+			Condition::all()
+				.add(Expr::col(("t", "id")).equals(("a", "task_id")))
+				.add(Expr::col(("t", "tenant")).equals(("a", "tenant"))),
+		)
+		.and_where(Expr::col(("a", "tenant")).eq(Expr::value(tenant.to_owned())))
+		.and_where(Expr::col(("a", "kind")).is_not_in(super::task_pods::waits::NON_PRESSURE_WAITS))
+		.and_where(
+			Expr::col(("t", "work_queue_item_task_id"))
+				.is_in(item_task_ids.iter().copied().map(Expr::value)),
+		);
+	Ok(!rows::<Present>(&mut *tx, &waits).await?.is_empty())
+}
+
 /// The signals of the item Task trees `item_task_ids` of one queue, for the
 /// window `(since, now]`.
 ///
@@ -318,27 +349,7 @@ pub(crate) async fn queue_signals(
 		.rev()
 		.max_by_key(|signal| signal.retry_after_until);
 
-	let mut waits = Query::select();
-	waits
-		.expr_as(Expr::cust("COUNT(*)"), Alias::new("count"))
-		.from_as(Alias::new("execution_task_capacity_waits"), Alias::new("a"))
-		.join(
-			JoinType::InnerJoin,
-			TableRef::table_alias(Alias::new("tasks"), Alias::new("t")),
-			Condition::all()
-				.add(Expr::col(("t", "id")).equals(("a", "task_id")))
-				.add(Expr::col(("t", "tenant")).equals(("a", "tenant"))),
-		)
-		.and_where(Expr::col(("a", "tenant")).eq(Expr::value(tenant.to_owned())))
-		.and_where(Expr::col(("a", "kind")).is_not_in(super::task_pods::waits::NON_PRESSURE_WAITS))
-		.and_where(
-			Expr::col(("t", "work_queue_item_task_id"))
-				.is_in(item_task_ids.iter().copied().map(Expr::value)),
-		);
-	let capacity_waiting = rows::<Count>(&mut *tx, &waits)
-		.await?
-		.first()
-		.is_some_and(|row| row.count > 0);
+	let capacity_waiting = capacity_waiting(tx, tenant, item_task_ids).await?;
 
 	let idle_since = now - SCHEDULING_DELAY;
 	let mut delayed = Query::select();
