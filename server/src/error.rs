@@ -653,6 +653,11 @@ impl Error {
 	}
 
 	pub(crate) fn is_transient_database(&self) -> bool {
+		// Transaction resolution unknown is in the connection class, but
+		// the application must reconcile the original receipt before retry.
+		if self.has_database_code("08007") {
+			return false;
+		}
 		fn retryable_code(code: &str) -> bool {
 			code.starts_with("08")
 				|| matches!(
