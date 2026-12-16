@@ -104,6 +104,12 @@ pub(crate) enum Append {
 	Replay(Event),
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum EffectPolicy {
+	Return,
+	RequireNone,
+}
+
 impl Stream {
 	pub(crate) async fn rows(&self, tx: &mut dyn TransactionExecutor) -> Result<Vec<JournalEvent>> {
 		let mut committed = self.committed(tx).await?;
@@ -147,6 +153,17 @@ impl Stream {
 		tx: &mut dyn TransactionExecutor,
 		command: Command,
 		management_subnode: Option<Uuid>,
+	) -> Result<Append> {
+		self.append_checked(tx, command, management_subnode, EffectPolicy::Return)
+			.await
+	}
+
+	pub(crate) async fn append_checked(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		command: Command,
+		management_subnode: Option<Uuid>,
+		policy: EffectPolicy,
 	) -> Result<Append> {
 		let events = self.decode(self.rows(tx).await?)?;
 		let before = journal::fold(&events)
@@ -192,6 +209,14 @@ impl Stream {
 					.ok_or_else(|| Error::Internal("Missing Journal receipt".into()));
 			}
 		};
+		// A caller may handle this error and commit other work. A staged or
+		// inserted receipt would suppress the effects on a same-key retry.
+		if matches!(policy, EffectPolicy::RequireNone) && !effects.is_empty() {
+			return Err(Error::Internal(format!(
+				"Subnode Journal change emitted {} effects without Store applier",
+				effects.len()
+			)));
+		}
 		let row = JournalEvent {
 			subnode: self.subnode,
 			tenant: self.tenant.clone(),
@@ -284,8 +309,12 @@ impl Stream {
 					state
 						.queues
 						.get(name)
+						.filter(|q| state.stopped.is_none() && !q.state.stopped)
 						.and_then(|q| q.executions.get(id))
-						.is_some_and(|exec| exec.needs_follow_up(name))
+						.is_some_and(|exec| {
+							exec.needs_follow_up(name)
+								|| (exec.phase.is_terminal() && !exec.pending_notices.is_empty())
+						})
 				};
 				if previous == current && follow_up(before) == follow_up(after) {
 					continue;

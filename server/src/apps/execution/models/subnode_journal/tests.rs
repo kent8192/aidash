@@ -658,6 +658,123 @@ async fn import_changes(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn stopping_a_queue_increments_revisions_of_active_item_tasks(
+	#[future(awt)] database: DatabaseFixture,
+) {
+	use crate::apps::identity::services::execution::conductor::journal::read;
+	use crate::apps::workspaces::repositories::goals;
+	use aidash_domain::TaskStatus;
+
+	database.tenant("acme").await;
+	let store = crate::store::Store::from_pool(
+		database.connection.clone().into_postgres().unwrap(),
+		aidash_domain::nodes::DeploymentId::parse("aidash://journal").unwrap(),
+	)
+	.await
+	.unwrap();
+	let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+	let pool = database.pool().await;
+	let new_task = |title: &str| crate::domain::NewTask {
+		task_model: None,
+		title: title.into(),
+		description: title.into(),
+		goal: None,
+		requirements: json!({}),
+		dependencies: vec![],
+		parent_id: None,
+	};
+	for status in [TaskStatus::Open, TaskStatus::Claimed, TaskStatus::Running] {
+		let thread = store
+			.create_thread(&scope, "alice", "Stop queue")
+			.await
+			.unwrap();
+		let item = store
+			.create_task(&scope, thread.id, &new_task("item"), "alice", None)
+			.await
+			.unwrap();
+		let unrelated = store
+			.create_task(&scope, thread.id, &new_task("unrelated"), "alice", None)
+			.await
+			.unwrap();
+		let stream = Stream {
+			tenant: "acme".into(),
+			node: thread.node.to_string(),
+			card: thread.id,
+			subnode: thread.id,
+		};
+		let (receipt, _) = submit(&pool, &scope, &stream, "apply", &queue_topology())
+			.await
+			.unwrap();
+		assert!(
+			matches!(receipt, Append::Written(event, _, _) if matches!(event.change, Change::TopologyApplied(_)))
+		);
+		let mut tx = pool.begin(&scope).await.unwrap();
+		// Seed each active state without starting an unrelated worker Run.
+		if status != TaskStatus::Open {
+			crate::database::native::query(
+				&Query::update()
+					.table("tasks")
+					.value("status", status.as_str())
+					.value("owner", "alice")
+					.and_where(Expr::col("id").eq(Expr::value(item.id)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+		}
+		let before = goals::task(&mut *tx, item.id, false).await.unwrap();
+		assert_eq!(before.status, status);
+		let mut saved = read(&mut *tx, thread.id).await.unwrap().unwrap();
+		let stop = Change::QueuesClosed {
+			reason: "stop".into(),
+		};
+		for (key, change) in [
+			(
+				"enqueue",
+				Change::Enqueued {
+					queue: "items".into(),
+					waiter: None,
+					wave: None,
+					items: vec![
+						serde_json::from_value(json!({"item_id":"p1","instruction":"Read"}))
+							.unwrap(),
+					],
+				},
+			),
+			(
+				"dispatch",
+				Change::ItemDispatched {
+					queue: "items".into(),
+					item: "p1".into(),
+					task: item.id,
+					budget_refused: false,
+				},
+			),
+			("stop", stop.clone()),
+			("stop", stop),
+		] {
+			saved
+				.change_in(&store, &mut *tx, change, key.into())
+				.await
+				.unwrap();
+		}
+		compare_projections(&mut *tx, &stream).await;
+		assert_eq!(stream.rows(&mut *tx).await.unwrap().len(), 4);
+		tx.commit().await.unwrap();
+		let cancelled = store.task(&scope, item.id).await.unwrap();
+		assert_eq!(cancelled.status, TaskStatus::Cancelled, "{status:?}");
+		assert_eq!(cancelled.revision, before.revision + 1, "{status:?}");
+		let other = store.task(&scope, unrelated.id).await.unwrap();
+		assert_eq!(
+			(other.status, other.revision),
+			(unrelated.status, unrelated.revision)
+		);
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn conductor_replays_mixed_journal_read_only_and_fences_legacy_writes(
 	#[future(awt)] database: DatabaseFixture,
 ) {
@@ -739,9 +856,20 @@ async fn conductor_replays_mixed_journal_read_only_and_fences_legacy_writes(
 	import_changes(&mut *tx, &stream, [legacy]).await;
 	tx.commit().await.unwrap();
 
+	// A full snapshot belongs only in history, even before this stream's
+	// first lifecycle event. The original receipt must still be readable.
+	assert!(matches!(
+		submit(&pool, &scope, &stream, "import-4", &stale).await.unwrap().0,
+		Append::Replay(event) if event.sequence == 4
+	));
+	assert!(matches!(
+		submit(&pool, &scope, &stream, "legacy-before-upgrade", &stale).await,
+		Err(Error::Conflict(reason)) if reason.contains("replay-only")
+	));
 	let read_scope = TenancyScope::Deployment(DeploymentScopeReason::WorkQueueEvaluation);
 	assert!(read_scope.read_only());
 	let mut tx = pool.begin(&read_scope).await.unwrap();
+	assert_eq!(stream.rows(&mut *tx).await.unwrap().len(), 4);
 	let before = read(&mut *tx, thread.id).await.unwrap().unwrap();
 	let mut expected = before.runtime.queues["items"].summary();
 	assert_eq!(expected.items[0].participants[0].task_id, Some(worker));
@@ -880,4 +1008,143 @@ async fn conductor_replays_mixed_journal_read_only_and_fences_legacy_writes(
 	));
 	assert_eq!(stream.committed(&mut *tx).await.unwrap().len(), 10);
 	tx.commit().await.unwrap();
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn failed_item_notification_is_recoverable_without_readmitting_the_task(
+	#[future(awt)] database: DatabaseFixture,
+) {
+	use aidash_domain::topology::{
+		journal::{ItemExecutionProgress, ItemProgress, QueueDeltas, QueueProgress},
+		work_queue::execution::PendingItemNotice,
+	};
+	database.tenant("acme").await;
+	let store = crate::store::Store::from_pool(
+		database.connection.clone().into_postgres().unwrap(),
+		aidash_domain::nodes::DeploymentId::parse("aidash://journal").unwrap(),
+	)
+	.await
+	.unwrap();
+	let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+	let pool = database.pool().await;
+	let card = store
+		.create_thread(&scope, "alice", "Deferred collector notice")
+		.await
+		.unwrap();
+	let stream = Stream {
+		tenant: "acme".into(),
+		node: card.node.to_string(),
+		card: card.id,
+		subnode: card.id,
+	};
+	let task = Uuid::new_v4();
+	for (key, change) in [
+		("apply", queue_topology()),
+		(
+			"enqueue",
+			Change::Enqueued {
+				queue: "items".into(),
+				waiter: None,
+				wave: Some("pages".into()),
+				items: vec![
+					serde_json::from_value(json!({"item_id":"p1","instruction":"Read"})).unwrap(),
+				],
+			},
+		),
+		(
+			"dispatch",
+			Change::ItemDispatched {
+				queue: "items".into(),
+				item: "p1".into(),
+				task,
+				budget_refused: false,
+			},
+		),
+		(
+			"running",
+			Change::ItemPhaseChanged {
+				queue: "items".into(),
+				item: "p1".into(),
+				attempt: 1,
+				phase: aidash_domain::topology::work_queue::execution::ItemPhase::Running,
+			},
+		),
+		(
+			"settle",
+			Change::Settled {
+				queue: "items".into(),
+				item: "p1".into(),
+				task,
+				outcome: journal::Outcome::Failed("Unreadable".into()),
+			},
+		),
+	] {
+		let (Append::Written(event, _, _), _) =
+			submit(&pool, &scope, &stream, key, &change).await.unwrap()
+		else {
+			panic!("missing {key}");
+		};
+		assert!(!matches!(event.change, Change::Refused(_)), "{event:?}");
+	}
+	for (key, pending, expected) in [
+		("defer", true, "delivery_check"),
+		("delivered", false, "failed"),
+	] {
+		let mut tx = pool.begin(&scope).await.unwrap();
+		let events = stream.decode(stream.rows(&mut *tx).await.unwrap()).unwrap();
+		let state = journal::fold(&events).unwrap();
+		let queue = &state.queues["items"];
+		let mut item = ItemExecutionProgress::from_execution(&queue.executions["p1"]);
+		assert_eq!(item.pending_notices.is_empty(), pending);
+		item.pending_notices = if pending {
+			vec![PendingItemNotice {
+				recipient: Some("collector".into()),
+				messages: vec!["Unreadable".into()],
+			}]
+		} else {
+			Vec::new()
+		};
+		let change = Change::ItemsAdvanced(Box::new(ItemProgress {
+			revision: state.revision,
+			work: None,
+			draining: None,
+			queues: QueueDeltas::Progress(BTreeMap::from([(
+				"items".into(),
+				QueueProgress {
+					executions: BTreeMap::from([("p1".into(), item)]),
+					wave_waiters: queue.wave_waiters.clone(),
+					waiter: queue.waiter.clone(),
+					last_evaluated_at: queue.last_evaluated_at,
+					settled_trees: queue.settled_trees.clone(),
+				},
+			)])),
+		}));
+		tx.commit().await.unwrap();
+		assert!(matches!(
+			submit(&pool, &scope, &stream, key, &change)
+				.await
+				.unwrap()
+				.0,
+			Append::Written(_, _, _)
+		));
+		assert!(matches!(
+			submit(&pool, &scope, &stream, key, &change)
+				.await
+				.unwrap()
+				.0,
+			Append::Replay(_)
+		));
+		let mut fresh = pool.begin(&scope).await.unwrap();
+		let rows = JournalItem::objects()
+			.filter(JournalItem::field_subnode().eq(card.id))
+			.all_with_executor(&mut *fresh)
+			.await
+			.unwrap();
+		assert_eq!(rows.len(), 1);
+		assert_eq!(rows[0].status, expected);
+		assert_eq!(rows[0].record.0["status"], "failed");
+		assert_eq!(rows[0].record.0["attempts"], 1);
+		fresh.commit().await.unwrap();
+	}
 }

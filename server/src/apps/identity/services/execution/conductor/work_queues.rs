@@ -457,50 +457,6 @@ impl WorkQueueRuntime {
 		};
 	}
 
-	pub(super) fn set_judge_lease(
-		&mut self,
-		item_id: &str,
-		until: Option<DateTime<Utc>>,
-		bump_generation: bool,
-	) {
-		let next_executions = self
-			.executions
-			.iter()
-			.map(|(id, existing)| {
-				let mut copy = existing.clone();
-				if id == item_id {
-					copy.judge_until = until;
-					if bump_generation {
-						copy.judge_generation = copy.judge_generation.saturating_add(1);
-					}
-				}
-				(id.clone(), copy)
-			})
-			.collect();
-		self.replace_executions(next_executions);
-	}
-
-	pub(super) fn record_judge_not_yet_attempt(&mut self, item_id: &str) -> Option<u32> {
-		let current = self
-			.executions
-			.get(item_id)
-			.map(|e| e.judge_not_yet_attempts)?;
-		let next_count = current.saturating_add(1);
-		let next_executions = self
-			.executions
-			.iter()
-			.map(|(id, existing)| {
-				let mut copy = existing.clone();
-				if id == item_id {
-					copy.judge_not_yet_attempts = next_count;
-				}
-				(id.clone(), copy)
-			})
-			.collect();
-		self.replace_executions(next_executions);
-		Some(next_count)
-	}
-
 	#[cfg(test)]
 	pub(crate) fn on_item_settled(
 		&mut self,
@@ -787,9 +743,6 @@ fn sync_queue<'a>(saved: &'a mut Saved, name: &str) -> Result<&'a mut WorkQueueR
 		let mut exec = j_exec.clone();
 		if let Some(cached_exec) = cached.executions.get(id) {
 			ItemExecutionProgress::from_execution(cached_exec).apply_to(&mut exec);
-			exec.judge_until = cached_exec.judge_until;
-			exec.judge_generation = cached_exec.judge_generation;
-			exec.judge_not_yet_attempts = cached_exec.judge_not_yet_attempts;
 		}
 		next_executions.insert(id.clone(), exec);
 	}
@@ -1843,7 +1796,12 @@ async fn dispatch_queue_batch_at(
 		.queues
 		.get(queue_name)
 		.is_some_and(admission::has_work);
-	if !wants_items || state.runtime.stopped.is_some() || admission::already_started(access).await?
+	if !wants_items
+		|| state.runtime.stopped.is_some()
+		|| state.state.stopped.is_some()
+		|| state.state.orphaned_by.is_some()
+		|| state.state.finished()
+		|| admission::already_started(access).await?
 	{
 		return Ok(Vec::new());
 	}
@@ -2979,15 +2937,24 @@ fn missing_loop_choice_for_participant(
 	reason.contains("loop").then_some(reason)
 }
 
+// The Journal's finished predicate also becomes true after all Stop
+// acknowledgements. Only an unstopped Card can send a success notice.
+fn can_report_finished(state: &Saved) -> bool {
+	state.runtime.stopped.is_none()
+		&& state.state.stopped.is_none()
+		&& state.state.orphaned_by.is_none()
+		&& state.state.finished()
+		&& teams::is_settled(state)
+}
+
 async fn maybe_finish_card_in_tx(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
 	root_thread_id: Uuid,
 	state: &mut Saved,
 ) -> Result<()> {
-	if state.runtime.stopped.is_none()
-		&& !root_thread_id.is_nil()
-		&& teams::is_settled(state)
+	if !root_thread_id.is_nil()
+		&& can_report_finished(state)
 		&& let Some(conductor) = state.runtime.conductor
 		&& let Some(name) = plan::subnode_name(&mut **tx, conductor, root_thread_id).await?
 	{
@@ -3723,21 +3690,10 @@ async fn cancel_task_tree_in_tx(
 	let Some(root_thread_id) = card_thread else {
 		return Ok(false);
 	};
-	let open: bool = native::query_scalar(
-		&Query::select()
-			.expr(Expr::exists(
-				Query::select()
-					.expr(Expr::value(1))
-					.from(Alias::new("threads"))
-					.and_where(Expr::col("id").eq(Expr::value(root_thread_id)))
-					.and_where(Expr::col("deleted_at").is_null())
-					.to_owned(),
-			))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_one(&mut **tx)
-	.await?;
-	if !open {
+	if super::settlement::lock_card_thread(&mut **tx, root_thread_id)
+		.await?
+		.is_none()
+	{
 		return Ok(false);
 	}
 	let Some(mut state) = super::journal::read(&mut **tx, root_thread_id).await? else {
@@ -5562,6 +5518,14 @@ async fn settle_in_tx_inner(
 		waits::clear(tx, task.id).await?;
 		return Ok(());
 	};
+	// Capacity return can enter without Store::complete_in's Card guard.
+	if super::settlement::lock_card_thread(&mut **tx, root_thread_id)
+		.await?
+		.is_none()
+	{
+		waits::clear(tx, task.id).await?;
+		return Ok(());
+	}
 	let Some(mut state) = super::journal::read(&mut **tx, root_thread_id).await? else {
 		waits::clear(tx, task.id).await?;
 		return Ok(());
@@ -6202,7 +6166,8 @@ async fn settle_in_tx_inner(
 		let prior_hold = state.state.queues[&queue_name].state.sign_in_hold.clone();
 		let settled = JournalOutcome::from(outcome.clone());
 		state
-			.change(
+			.change_in(
+				store,
 				&mut **tx,
 				JournalChange::Settled {
 					queue: queue_name.clone(),
@@ -6951,7 +6916,7 @@ pub(super) async fn deliver_notice_in(
 	key: String,
 	cause: Option<(i64, &str, Uuid)>,
 ) -> Result<()> {
-	let receiver = RunInput::locked_run(&mut *tx, run_id).await?;
+	let receiver = RunInput::queue_receiver(&mut *tx, run_id).await?;
 	let thread = notice_thread(&mut *tx, store.deployment.as_str(), &receiver).await?;
 	let limit = 1_048_576_usize.max(content.len().saturating_add(4096));
 	let (message, _) =
@@ -7098,7 +7063,7 @@ async fn dispatch_node(
 		// The peer call released the lease. Only acknowledge the same grant
 		// in a fresh Journal view, leaving concurrent deliveries intact.
 		let mut access = authority.access.write().await;
-		if teams::root_is_open(&mut access, card).await?
+		if teams::lock_open_root(&mut access, card).await?
 			&& let Some(mut state) = super::saved(&mut access, card).await?
 			&& let Some(PendingNode::Dispatch { task: id, .. }) =
 				state.runtime.pending_nodes.get(&key)
@@ -7173,9 +7138,9 @@ async fn dispatch_pending_for_thread_inner(
 	card_pass(f, scope, root_thread_id, creator_run_id, None).await
 }
 
-/// One pass over a Subnode's Work Queues. During evaluation,
-/// first read each queue's signals and scale it (#1403), then start the items
-/// the queue now admits.
+/// Commit observations and outbox repair before any delivery or admission.
+/// An error after that commit belongs to its own transaction. Keep the first
+/// busy start out of this activation while independent siblings settle.
 async fn card_pass(
 	f: &Federation,
 	scope: &aidash_application::tenancy::TenancyScope,
@@ -7184,26 +7149,36 @@ async fn card_pass(
 	evaluate_at: Option<DateTime<Utc>>,
 ) -> Result<()> {
 	use crate::apps::execution::models::subnode_journal::batch;
-	let Some((creator, dispatches, pending)) = batch::retry!(async {
+	let prepared = batch::retry!(async {
 		subnode_pass_once(f, scope, root_thread_id, creator_run_id, evaluate_at).await
 	})
-	.await?
-	else {
-		return Ok(());
+	.await;
+	let admission = match prepared {
+		Ok(None) => return Ok(()),
+		Ok(Some((creator, dispatches, pending))) => {
+			async {
+				for (key, delivery) in dispatches {
+					dispatch_node(f, &creator, root_thread_id, key, delivery).await?;
+				}
+				if pending {
+					admission::fill(f, scope, root_thread_id, creator_run_id, evaluate_at).await?;
+				}
+				Ok(())
+			}
+			.await
+		}
+		// An earlier delivery may need a busy receiver. The Journal retains
+		// that intent even if another ready item can finish in the meantime.
+		Err(error) if error.has_database_code("55P03") => Err(error),
+		Err(error) => return Err(error),
 	};
-	// An error after commit must not replay the scaling round. The Journal
-	// projects pending work for the next evaluation even if this wake fails.
-	for (key, delivery) in dispatches {
-		dispatch_node(f, &creator, root_thread_id, key, delivery).await?;
-	}
-	if pending {
-		if let Some(now) = evaluate_at {
-			admission::fill(f, scope, root_thread_id, creator_run_id, Some(now)).await?;
-		} else {
-			continue_pending(f, scope, root_thread_id, creator_run_id).await?;
+	match admission {
+		Ok(()) => judge::settle_ready_items(f, scope, root_thread_id, evaluate_at.is_some()).await,
+		Err(error) => {
+			judge::drive_settlement(f, scope, root_thread_id, evaluate_at.is_some(), Some(error))
+				.await
 		}
 	}
-	judge::settle_ready_items(f, scope, root_thread_id, evaluate_at.is_some()).await
 }
 
 async fn subnode_pass_once(
@@ -7229,12 +7204,15 @@ async fn subnode_pass_once(
 	let mut pending = false;
 	let result: Result<BTreeMap<String, PendingNode>> = async {
 		batch::begin(&mut **access.tx).await?;
-		if !teams::root_is_open(&mut access, root_thread_id).await? {
+		if !teams::lock_open_root(&mut access, root_thread_id).await? {
 			return Ok(BTreeMap::new());
 		}
 		let Some(mut state) = super::saved(&mut access, root_thread_id).await? else {
 			return Ok(BTreeMap::new());
 		};
+		if state.runtime.stopped.is_some() || state.state.stopped.is_some() {
+			return Ok(BTreeMap::new());
+		}
 		let outbox_changed =
 			outbox::reconcile(&mut access, &f.store, root_thread_id, &mut state).await?;
 		if let Some(now) = evaluate_at {
@@ -7265,6 +7243,10 @@ async fn subnode_pass_once(
 		}
 		if outbox_changed || !state.runtime.queues.is_empty() {
 			expert::recheck(&mut access, f, &mut state, root_thread_id).await?;
+			// The final RunEnded or delivery can arrive after the last Fold.
+			// Reuse the same notice key on restart and after a late acknowledgement.
+			maybe_finish_card_in_tx(&f.store, access.tx.native_mut(), root_thread_id, &mut state)
+				.await?;
 			persist_state_in_tx(&mut **access.tx, root_thread_id, &mut state).await?;
 		}
 		pending = state.runtime.queues.values().any(admission::has_work);
@@ -7568,7 +7550,10 @@ mod tests {
 				settled_trees: vec![],
 			},
 		);
+		saved.state.stopped = Some("Stopped".into());
 		sync_all_after_stop(&mut saved, "Stopped");
+		assert!(saved.state.is_stop_settled() && saved.state.finished());
+		assert!(!can_report_finished(&saved));
 		let rt = &saved.runtime.queues["pages"];
 		assert!(rt.state.stopped);
 		assert_eq!(rt.state.items["p1"].status, QueueItemStatus::Cancelled);

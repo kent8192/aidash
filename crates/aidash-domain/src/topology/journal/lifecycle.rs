@@ -14,6 +14,7 @@ impl Change {
 			ItemDispatched { .. }
 			| RunEnded { .. }
 			| Readmitted { .. }
+			| JudgeLease { .. }
 			| JudgeFailed { .. }
 			| ItemParticipantBound { .. }
 			| ItemRunBound { .. }
@@ -74,27 +75,30 @@ impl Queue {
 		}
 		record
 	}
+}
 
+impl State {
 	/// A legacy execution is a snapshot of the current seats. Only its
-	/// last live bindings are recoverable when switching to lifecycle events.
-	pub(super) fn restore_legacy_binding(&mut self, id: &str) {
-		let row = &self.state.items[id];
+	/// last live bindings and outstanding cancellations need Run tracking.
+	pub(super) fn restore_legacy_binding(&self, queue: &mut Queue, id: &str) {
+		let row = &queue.state.items[id];
 		let Some(task) = row.child_task_id else {
 			return;
 		};
-		let attempt = Self::bind_attempt(
-			self.attempts.entry(id.to_owned()).or_default(),
+		let attempt = Queue::bind_attempt(
+			queue.attempts.entry(id.to_owned()).or_default(),
 			row.attempts,
 			task,
 		);
 		attempt.item_task_ended |= row.status.is_terminal();
-		let Some(exec) = self.executions.get(id) else {
+		let Some(exec) = queue.executions.get(id) else {
 			return;
 		};
 		// A full legacy delta may replace a seat without an explicit end.
-		// Retire only the bindings superseded by the incoming execution.
+		// Reconcile still needs the Task binding for every pending RunEnded.
 		for (name, prior) in &attempt.participants {
 			if let Some(run) = prior.run
+				&& !self.has_unconfirmed_run_end(run)
 				&& (attempt.item_task_ended
 					|| exec.participants.get(name).is_none_or(|p| {
 						p.task != prior.task || p.run != Some(run) || p.status.is_terminal()

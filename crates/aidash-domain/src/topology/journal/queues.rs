@@ -31,6 +31,7 @@ impl State {
 			| LimitChanged { queue, .. }
 			| HoldReleased { queue, .. }
 			| Readmitted { queue, .. }
+			| JudgeLease { queue, .. }
 			| JudgeFailed { queue, .. }
 			| ItemParticipantBound { queue, .. }
 			| ItemRunBound { queue, .. }
@@ -312,6 +313,62 @@ impl State {
 					exec.phase = execution::ItemPhase::Running;
 				}
 				q.last_evaluated_at.get_or_insert(now);
+			}
+			JudgeLease {
+				item,
+				attempt,
+				task,
+				generation,
+				action,
+				..
+			} => {
+				let row = q.state.items.get(item).ok_or(Refusal::UnknownItem)?;
+				let record = q
+					.attempts
+					.get(item)
+					.and_then(|a| a.get(attempt))
+					.ok_or(Refusal::StaleHolder)?;
+				let exec = q.executions.get_mut(item).ok_or(Refusal::UnknownItem)?;
+				if row.status.is_terminal() || record.item_task_ended {
+					return Err(Refusal::Ended);
+				}
+				if row.attempts != *attempt
+					|| row.child_task_id != Some(*task)
+					|| record.item_task != *task
+					|| !matches!(
+						exec.phase,
+						execution::ItemPhase::ReadyToJudge | execution::ItemPhase::JudgmentHold
+					) {
+					return Err(Refusal::StaleHolder);
+				}
+				match action {
+					JudgeAction::Reserve => {
+						if exec.judge_generation.checked_add(1) != Some(*generation)
+							|| exec.judge_until.is_some_and(|until| until > now)
+							|| record.judge_retry_at.is_some_and(|at| at > now)
+							|| record.judge_failures > 3
+						{
+							return Err(Refusal::StaleHolder);
+						}
+						exec.judge_generation = *generation;
+						exec.judge_until = Some(
+							now.checked_add_signed(chrono::Duration::minutes(5))
+								.ok_or(Refusal::StaleHolder)?,
+						);
+					}
+					JudgeAction::Release | JudgeAction::NotYet => {
+						if exec.judge_generation != *generation || exec.judge_until.is_none() {
+							return Err(Refusal::StaleHolder);
+						}
+						exec.judge_until = None;
+						if *action == JudgeAction::NotYet {
+							exec.judge_not_yet_attempts = exec
+								.judge_not_yet_attempts
+								.checked_add(1)
+								.ok_or(Refusal::StaleHolder)?;
+						}
+					}
+				}
 			}
 			JudgeFailed {
 				item,
@@ -1017,7 +1074,7 @@ impl State {
 				.chain(delta.executions.keys())
 				.collect::<BTreeSet<_>>()
 			{
-				next.restore_legacy_binding(id);
+				self.restore_legacy_binding(&mut next, id);
 			}
 			self.queues.insert(name.clone(), next);
 		}

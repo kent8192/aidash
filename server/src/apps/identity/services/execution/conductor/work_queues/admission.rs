@@ -221,29 +221,15 @@ impl Turn {
 		};
 		let result = async {
 			batch::begin(&mut **access.tx).await?;
-			// Closing or stopping this Card must serialize with admission. Never
-			// join a lock queue while the operation holds other authority rows.
-			let card = Query::select()
-				.column(Alias::new("id"))
-				.from(Alias::new("threads"))
-				.and_where(Expr::col("id").eq(Expr::value(self.root)))
-				.and_where(Expr::col("deleted_at").is_null())
-				.and_where(Expr::col("closed_at").is_null())
-				.and_where(Expr::col("archived_at").is_null())
-				.lock(LockType::NoKeyUpdate)
-				.lock_behavior(LockBehavior::Nowait)
-				.to_string(PostgresQueryBuilder);
-			if native::query(&card)
-				.fetch_optional(&mut **access.tx)
-				.await?
-				.is_none()
-			{
+			if !super::teams::lock_open_root(&mut access, self.root).await? {
 				return Ok(None);
 			}
 			let Some(mut state) = super::super::saved(&mut access, self.root).await? else {
 				return Ok(None);
 			};
 			if state.runtime.stopped.is_some()
+				|| state.state.stopped.is_some()
+				|| state.state.orphaned_by.is_some()
 				|| state.state.finished()
 				|| state.runtime.conductor != Some(self.creator)
 			{
@@ -256,6 +242,33 @@ impl Turn {
 				.filter(|(_, q)| has_work(q))
 				.map(|(name, _)| name.clone())
 				.collect();
+			if queues.is_empty() {
+				return Ok(None);
+			}
+			let Some(subnode) = state.subnode else {
+				return Ok(None);
+			};
+			// A late wake cannot grant authority to a stale or closing creator.
+			// Acquire the same rows as Management::lock, in order, without waiting.
+			let creator = super::RunInput::queue_receiver(&mut **access.tx, self.creator).await?;
+			if crate::apps::execution::services::input_ledger::closing(&creator) {
+				return Ok(None);
+			}
+			let active: Option<Uuid> = native::query_scalar(
+				&Query::select()
+					.column(Alias::new("creator_run_id"))
+					.from("subnodes")
+					.and_where(Expr::col("id").eq(Expr::value(subnode.0)))
+					.and_where(Expr::col("state").eq("active"))
+					.lock(LockType::Update)
+					.lock_behavior(LockBehavior::Nowait)
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut **access.tx)
+			.await?;
+			if active != Some(self.creator) {
+				return Ok(None);
+			}
 			if let Some(after) = &self.after {
 				let offset = queues.partition_point(|name| name <= after);
 				queues.rotate_left(offset);

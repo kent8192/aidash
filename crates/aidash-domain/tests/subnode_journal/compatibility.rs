@@ -472,6 +472,57 @@ fn legacy_delta_keeps_taken_history_and_only_the_last_live_seat() {
 }
 
 #[test]
+fn legacy_terminal_snapshot_keeps_a_settled_run_confirmable() {
+	let (mut state, mut events) = setup(1);
+	let batch = take(&state);
+	events.push(accept(&mut state, batch));
+	let worker = Uuid::from_u128(901);
+	let run = Uuid::from_u128(902);
+	let mut delta = json!(state.queues["q"]);
+	delta.as_object_mut().unwrap().remove("attempts");
+	delta["state"]["items"] = json!({});
+	delta["executions"] = json!({"0":{
+		"item_id":"0","revision":1,"phase":"running","entries":["d"],
+		"participants":{"d":{
+			"name":"d","kind":"agent","task":worker,"run":run,"status":"working","attempts":1
+		}}
+	}});
+	push(
+		&mut events,
+		json!({"items_advanced":{"revision":1,"queues":{"q":delta}}}),
+	);
+	push(
+		&mut events,
+		json!({"settled":{
+			"queue":"q","item":"0","task":task(0,1),"outcome":{"completed":{"summary":"ok"}}
+		}}),
+	);
+	// The former host could persist an execution snapshot after settlement.
+	// A terminal seat is not proof that its Run has stopped.
+	delta["executions"]["0"]["phase"] = json!("completed");
+	delta["executions"]["0"]["participants"]["d"]["status"] = json!("completed");
+	push(
+		&mut events,
+		json!({"items_advanced":{"revision":1,"queues":{"q":delta}}}),
+	);
+	let waiting = fold(&events).unwrap();
+	assert!(waiting.has_unconfirmed_run_end(run));
+	assert!(!waiting.finished());
+	assert!(waiting.current_attempt("q", "0").unwrap().runs[&run].is_live());
+	push(
+		&mut events,
+		json!({"run_ended":{"task":worker,"run":run,"phase":"CANCELLED"}}),
+	);
+	let confirmed = fold(&events).unwrap();
+	assert!(confirmed.finished());
+	assert!(confirmed.unconfirmed_ends().is_empty());
+	assert_eq!(
+		confirmed.queues["q"].state.items["0"].status,
+		Status::Completed
+	);
+}
+
+#[test]
 fn empty_progress_has_the_same_lifecycle_boundary_before_and_after_storage() {
 	let (mut state, mut events) = setup(1);
 	let revision = state.revision;
@@ -488,4 +539,62 @@ fn empty_progress_has_the_same_lifecycle_boundary_before_and_after_storage() {
 	let reloaded = fold(&saved).unwrap();
 	assert!(!reloaded.requires_lifecycle_writer());
 	assert_eq!(value(&state), value(&reloaded));
+}
+
+#[test]
+fn judgment_reservation_survives_replay_and_fences_a_late_verdict() {
+	let (mut state, mut events) = setup(1);
+	events.push(accept(&mut state, dispatch(0)));
+	events.push(accept(
+		&mut state,
+		Change::ItemPhaseChanged {
+			queue: "q".into(),
+			item: "0".into(),
+			attempt: 1,
+			phase: ItemPhase::ReadyToJudge,
+		},
+	));
+	let lease = |generation, action| Change::JudgeLease {
+		queue: "q".into(),
+		item: "0".into(),
+		attempt: 1,
+		task: task(0, 1),
+		generation,
+		action,
+	};
+	events.push(accept(&mut state, lease(1, JudgeAction::Reserve)));
+	let mut state = fold(&events).unwrap();
+	let exec = &state.queues["q"].executions["0"];
+	assert_eq!(exec.judge_generation, 1);
+	let expires = exec.judge_until.unwrap();
+	let mut second = command(&state, lease(2, JudgeAction::Reserve));
+	assert!(matches!(
+		decide(&state, command(&state, lease(2, JudgeAction::Reserve))).unwrap(),
+		Decision::Refused { .. }
+	));
+	second.at = expires;
+	let Decision::Accepted { event, .. } = decide(&state, second).unwrap() else {
+		panic!("an expired reservation must be recoverable")
+	};
+	state.apply(&event).unwrap();
+	events.push(event);
+	assert!(matches!(
+		decide(&state, command(&state, lease(1, JudgeAction::NotYet))).unwrap(),
+		Decision::Refused { .. }
+	));
+	let mut result = command(&state, lease(2, JudgeAction::NotYet));
+	result.at = expires;
+	let Decision::Accepted { event, .. } = decide(&state, result).unwrap() else {
+		panic!("current holder must be able to resume")
+	};
+	events.push(event);
+	let replayed = fold(events.iter().chain(&events)).unwrap();
+	let exec = &replayed.queues["q"].executions["0"];
+	assert_eq!(exec.judge_not_yet_attempts, 1);
+	assert!(exec.judge_until.is_none());
+	assert_eq!(replayed.queues["q"].state.items["0"].attempts, 1);
+	assert_eq!(
+		replayed.current_attempt("q", "0").unwrap().judge_failures,
+		0
+	);
 }
