@@ -1342,26 +1342,90 @@ async fn sweep_evaluation_revisits_a_busy_card_without_consuming_its_round(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let (s, _) = open_queue(&fixture, 8, None).await;
+	use aidash_server::database::scope::begin_fixture_deployment;
+	use reinhardt::query::{
+		Expr, ExprTrait as _, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	};
+
+	let (mut s, plan) = open_queue(&fixture, 8, None).await;
+	let original = s.thread;
+	// Keep the first Card's item Runs out of the worker while setting up
+	// the second. Both queues must still have running items at evaluation.
+	let mut setup = begin_fixture_deployment(s.runtime.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let hold = Query::select()
+		.column("id")
+		.from("task_executions")
+		.lock(LockType::Update)
+		.to_string(PostgresQueryBuilder);
+	assert!(
+		!sqlx::query(&hold)
+			.fetch_all(&mut *setup)
+			.await
+			.unwrap()
+			.is_empty()
+	);
+	let (status, opened) = common::post(
+		&s.app,
+		&s.token,
+		"/api/threads",
+		json!({"request":"Process the second report.",
+			"node":aidash_domain::nodes::NodeName::derived("acme"),
+			"task_model":{"model":{"id":"model","version":"1.0.0"}}}),
+	)
+	.await;
+	assert_eq!(status, 200, "{opened}");
+	s.thread = serde_json::from_value(opened["id"].clone()).unwrap();
+	s.run = s
+		.runtime
+		.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|r| r.thread_id == s.thread)
+		.unwrap()
+		.id;
+	plan.lock().unwrap().conductor = VecDeque::from([
+		call("goal_propose", json!({"goal": "Process every item."})),
+		call(
+			"topology_apply",
+			json!({"document": queue_document(8).to_string()}),
+		),
+		call("work_handoff", json!({"instruction": "Process the item."})),
+	]);
+	s.advance_until(|run| run.recovery.team_wait).await;
+	setup.rollback().await.unwrap();
+
+	// Evaluation walks Card IDs in ascending order. Hold the first one.
+	let (first, other) = (original.min(s.thread), original.max(s.thread));
+	s.thread = first;
 	let before = folded_queue(&s).await.last_evaluated_at;
-	let mut holder = s.runtime.store.pool.fixture_driver().begin().await.unwrap();
-	use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
-	let lock = reinhardt::query::Query::select()
+	let mut holder = begin_fixture_deployment(s.runtime.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let lock = Query::select()
 		.column("id")
 		.from("threads")
-		.and_where(reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(s.thread)))
-		.lock(reinhardt::query::LockType::NoKeyUpdate)
-		.to_string(reinhardt::query::PostgresQueryBuilder);
+		.and_where(Expr::col("id").eq(Expr::value(first)))
+		.lock(LockType::NoKeyUpdate)
+		.to_string(PostgresQueryBuilder);
 	sqlx::query(&lock).fetch_one(&mut *holder).await.unwrap();
+	let now = Utc::now() + Span::seconds(5);
 	tokio::time::timeout(
 		std::time::Duration::from_secs(5),
-		evaluate_without_refresh(&s),
+		work_queue_evaluation_pass(&s.runtime, now),
 	)
 	.await
-	.expect("a busy Card must not hold the evaluation pass");
+	.expect("a busy Card must not hold the evaluation pass")
+	.unwrap();
 	assert_eq!(folded_queue(&s).await.last_evaluated_at, before);
-	holder.rollback().await.unwrap();
-	let now = Utc::now() + Span::seconds(5);
-	evaluate_at(&s, now).await;
+	s.thread = other;
 	assert_eq!(folded_queue(&s).await.last_evaluated_at, Some(now));
+	holder.rollback().await.unwrap();
+	s.thread = first;
+	let retry = now + Span::seconds(5);
+	evaluate_at(&s, retry).await;
+	assert_eq!(folded_queue(&s).await.last_evaluated_at, Some(retry));
 }
