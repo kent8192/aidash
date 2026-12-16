@@ -89,10 +89,13 @@ pub(super) async fn pending(
 		&pending_layers(space, parent)
 			.order_by("last_active_at", reinhardt::query::Order::Asc)
 			.order_by("id", reinhardt::query::Order::Asc)
+			.lock(reinhardt::query::LockType::Update)
+			.lock_behavior(reinhardt::query::LockBehavior::Nowait)
 			.to_string(PostgresQueryBuilder),
 	)
 	.scalar_all(&mut **tx)
 	.await?;
+	locks::fold_children(&mut **tx, &ids).await?;
 	let mut result = Vec::new();
 	for id in ids {
 		if let Some(layer) = TaskLayer::objects()

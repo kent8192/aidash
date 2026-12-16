@@ -68,23 +68,65 @@ pub(super) async fn before_delete(
 	space: Uuid,
 	task: Uuid,
 ) -> Result<()> {
-	for layer in layers(tx, space, task, false).await? {
-		for table in ["execution_layer_checkpoints", "execution_layer_captures"] {
-			query_scalar::<Uuid>(
-				&Query::select()
-					.column("id")
-					.from(table)
-					.and_where(Expr::col("layer_id").eq(Expr::value(layer)))
-					.order_by("id", Order::Asc)
-					.lock(LockType::Update)
-					.lock_behavior(LockBehavior::Nowait)
-					.to_string(PostgresQueryBuilder),
-			)
-			.scalar_all(&mut *tx)
-			.await?;
-		}
+	let ids = layers(tx, space, task, false).await?;
+	dependents(tx, &ids).await
+}
+
+async fn dependents(tx: &mut dyn TransactionExecutor, ids: &[Uuid]) -> Result<()> {
+	if ids.is_empty() {
+		return Ok(());
+	}
+	for table in ["execution_layer_checkpoints", "execution_layer_captures"] {
+		query_scalar::<Uuid>(
+			&Query::select()
+				.column("id")
+				.from(table)
+				.and_where(Expr::col("layer_id").is_in(ids.iter().copied().map(Expr::value)))
+				.order_by("id", Order::Asc)
+				.lock(LockType::Update)
+				.lock_behavior(LockBehavior::Nowait)
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_all(&mut *tx)
+		.await?;
 	}
 	Ok(())
+}
+
+/// Consuming a detached child can delete its Layer. A merge conflict
+/// also appends a notice to the child's existing completion message.
+/// Reserve both before reading the first snapshot, without taking a late
+/// UPDATE lock on the child Task through a locking join.
+pub(super) async fn fold_children(tx: &mut dyn TransactionExecutor, ids: &[Uuid]) -> Result<()> {
+	if ids.is_empty() {
+		return Ok(());
+	}
+	let completed = Query::select()
+		.expr(Expr::value(1))
+		.from("tasks")
+		.inner_join(
+			"execution_task_layers",
+			Expr::col(("execution_task_layers", "task_id")).equals(("tasks", "id")),
+		)
+		.and_where(
+			Expr::col(("execution_task_layers", "id")).is_in(ids.iter().copied().map(Expr::value)),
+		)
+		.and_where(Expr::col(("tasks", "thread_id")).equals(("messages", "thread_id")))
+		.and_where(Expr::col(("tasks", "completion_key")).equals(("messages", "idempotency_key")))
+		.to_owned();
+	query_scalar::<Uuid>(
+		&Query::select()
+			.column("id")
+			.from("messages")
+			.and_where(Expr::exists(completed))
+			.order_by("id", Order::Asc)
+			.lock(LockType::NoKeyUpdate)
+			.lock_behavior(LockBehavior::Nowait)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(&mut *tx)
+	.await?;
+	dependents(tx, ids).await
 }
 
 pub(crate) async fn lock_for_finalization(
