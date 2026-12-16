@@ -341,6 +341,32 @@ class RunnerOutsideLocksTests(unittest.TestCase):
         self.assertIn("with_for_update", errors[1])
         self.assertIn("with_tx", errors[2])
 
+    def test_rejects_thread_wipe_io_on_an_already_bound_runner(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/app.rs",
+            """
+            async fn probe(tx: &mut Transaction, reader: &Runner) {
+                reader.thread_wipe_probe(placement, thread, ticket).await?;
+            }
+
+            async fn clear(locked: &mut Locked<'_>, writer: &Runner) {
+                writer
+                    .wipe_thread_layer(settings, thread, ticket, expected)
+                    .await?;
+            }
+
+            async fn unlocked(writer: &Runner) {
+                writer.wipe_thread_layer(settings, thread, ticket, expected).await?;
+            }
+            """,
+        )
+        errors = static_checks.check_runner_outside_locks(tree.root, known_exceptions=frozenset())
+        self.assertEqual(len(errors), 2)
+        self.assertIn("probe must not call Runner", errors[0])
+        self.assertIn("clear must not call Runner", errors[1])
+
     def test_ignores_cfg_test_and_unit_test_functions(self):
         tree = Tree()
         self.addCleanup(tree.cleanup)
