@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
-import { EmbeddingRetryNotice, type EmbeddingRetry } from "./embedding-retry";
+import { EmbeddingRetryNotice } from "./embedding-retry";
+import { driveAnswer, type EmbeddingRetry } from "./embedding-retry-model";
 import { Button } from "./components/ui/button";
 import { Input } from "./components/ui/input";
 import { Alert, Hint, Loading, RowList } from "./components/patterns";
@@ -405,14 +406,11 @@ export function NodeDrive({ node }: { node: string }) {
               retry={request.retry}
               scope={{ version: request.version, path: request.path }}
               busy={!!pending}
-              decide={(retry) =>
+              decide={(choice) =>
                 void act(async () => {
                   try {
-                    await mutate({
-                      action: "decide_index_retry",
-                      id: request.id,
-                      retry,
-                    });
+                    const answer = driveAnswer(request, choice);
+                    if (answer) await mutate(answer);
                   } catch (reason) {
                     await drive.refetch();
                     throw reason;

@@ -1,9 +1,11 @@
 import { useState } from "react";
+import { EmbeddingRetryNotice } from "./embedding-retry";
 import {
-  EmbeddingRetryNotice,
+  switchAnswer,
+  versionKey,
+  type EmbeddingRef,
   type EmbeddingRetry,
-  type RetryAnswer,
-} from "./embedding-retry";
+} from "./embedding-retry-model";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Alert, Hint, Loading } from "./components/patterns";
 import { Button } from "./components/ui/button";
@@ -11,7 +13,6 @@ import { NativeSelect } from "./components/ui/native-select";
 import { apiFetch } from "./transport";
 import { Field, Panel, useI18n } from "./ui";
 
-type EmbeddingRef = { id: string; version: string };
 type SettingsResponse = {
   retry?: EmbeddingRetry | null;
   settings: {
@@ -26,10 +27,6 @@ type SettingsResponse = {
     drive_files: number;
   } | null;
 };
-
-function versionKey(reference: EmbeddingRef) {
-  return `${reference.id}@${reference.version}`;
-}
 
 export function TenantEmbeddingSettings({ tenant }: { tenant: string }) {
   const { locale } = useI18n();
@@ -67,18 +64,10 @@ export function TenantEmbeddingSettings({ tenant }: { tenant: string }) {
   });
   const decision = useMutation({
     retry: false,
-    mutationFn: ({
-      embedding,
-      revision,
-      retry,
-    }: {
-      embedding: EmbeddingRef;
-      revision: number;
-      retry: RetryAnswer;
-    }) =>
+    mutationFn: (body: NonNullable<ReturnType<typeof switchAnswer>>) =>
       apiFetch<SettingsResponse>(path, {
         method: "PUT",
-        body: JSON.stringify({ embedding, expected_revision: revision, retry }),
+        body: JSON.stringify(body),
       }),
     onSuccess: (updated) => {
       client.setQueryData(key, updated);
@@ -123,13 +112,10 @@ export function TenantEmbeddingSettings({ tenant }: { tenant: string }) {
               retry={data.retry}
               scope={{ revision: data.settings.revision }}
               busy={change.isPending || decision.isPending}
-              decide={(retry) => {
-                if (data.settings.pending)
-                  decision.mutate({
-                    embedding: data.settings.pending,
-                    revision: data.settings.revision,
-                    retry,
-                  });
+              decide={(choice) => {
+                const answer = switchAnswer(data, choice);
+                if (answer) decision.mutate(answer);
+                else void query.refetch();
               }}
             />
           ) : (

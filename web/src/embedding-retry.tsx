@@ -1,18 +1,7 @@
 import { Button } from "./components/ui/button";
 import { useI18n } from "./ui";
 
-export type EmbeddingRetry = {
-  attempt: string;
-  target: string;
-  source: "drive" | "thread";
-  ordinal: number;
-  cost_micros: number | null;
-};
-
-export type RetryAnswer = {
-  attempt: string;
-  decision: "approve" | "decline";
-};
+import type { EmbeddingRetry, RetryDecision } from "./embedding-retry-model";
 
 export function EmbeddingRetryNotice({
   retry,
@@ -23,7 +12,7 @@ export function EmbeddingRetryNotice({
   retry: EmbeddingRetry;
   scope: { version: number; path: string | null } | { revision: number };
   busy: boolean;
-  decide: (answer: RetryAnswer) => void;
+  decide: (decision: RetryDecision) => void;
 }) {
   const ja = useI18n().locale === "ja-JP";
   const personal = "version" in scope;
@@ -76,9 +65,7 @@ export function EmbeddingRetryNotice({
         <Button
           disabled={busy}
           variant="outline"
-          onClick={() =>
-            decide({ attempt: retry.attempt, decision: "decline" })
-          }
+          onClick={() => decide("decline")}
         >
           {personal
             ? ja
@@ -88,12 +75,7 @@ export function EmbeddingRetryNotice({
               ? "切り替えを取り消す"
               : "Cancel this switch"}
         </Button>
-        <Button
-          disabled={busy}
-          onClick={() =>
-            decide({ attempt: retry.attempt, decision: "approve" })
-          }
-        >
+        <Button disabled={busy} onClick={() => decide("approve")}>
           {ja
             ? "再課金の可能性を了承して 1 回再送"
             : "Allow one retry with possible extra charge"}
