@@ -1419,14 +1419,14 @@ pub(super) fn dispatch_queue_batch<'a>(
 	queue_name: &'a str,
 	key: &'a str,
 ) -> futures_util::future::BoxFuture<'a, Result<Vec<Uuid>>> {
-	Box::pin(dispatch_queue_batch_inner(
+	Box::pin(native::borrowed(dispatch_queue_batch_inner(
 		access,
 		f,
 		state,
 		creator_run,
 		queue_name,
 		key,
-	))
+	)))
 }
 
 async fn dispatch_queue_batch_inner(
@@ -1900,14 +1900,14 @@ pub(crate) fn deliver_pending_item_work<'a>(
 	queue_name: &'a str,
 	item_id: &'a str,
 ) -> futures_util::future::BoxFuture<'a, Result<bool>> {
-	Box::pin(deliver_pending_item_work_inner(
+	Box::pin(native::borrowed(deliver_pending_item_work_inner(
 		access,
 		f,
 		state,
 		creator_run,
 		queue_name,
 		item_id,
-	))
+	)))
 }
 
 async fn deliver_pending_item_work_inner(
@@ -6478,7 +6478,7 @@ async fn subnode_pass_once(
 	};
 	// Scaling changes are counted only once the pass commits (#1455).
 	let mut changes: Vec<(String, ScalingChange)> = Vec::new();
-	let result: Result<BTreeMap<String, PendingNode>> = async {
+	let result: Result<BTreeMap<String, PendingNode>> = crate::database::native::borrowed(async {
 		batch::begin(&mut **access.tx).await?;
 		if !teams::root_is_open(&mut access, root_thread_id).await? {
 			return Ok(BTreeMap::new());
@@ -6539,7 +6539,7 @@ async fn subnode_pass_once(
 			persist_state_in_tx(&mut **access.tx, root_thread_id, &mut state).await?;
 		}
 		prepare_node_deliveries(&mut access, f, &creator_run, root_thread_id, &mut state).await
-	}
+	})
 	.await;
 	let result = batch::finish(&mut **access.tx, result).await;
 	let dispatches = access.finish(result).await?;
