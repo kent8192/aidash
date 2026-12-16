@@ -640,13 +640,34 @@ struct CollectorRecoveryState {
 	seen_item_prompts: BTreeMap<(String, String), Vec<String>>,
 	feeder_turn: usize,
 	sibling_collector_turn: usize,
-	collector_run_turns: BTreeMap<usize, usize>,
+	recovered_collector_turn: usize,
 	recovered_collector_ref_p1: Option<Uuid>,
 	recovered_collector_decide_result: Option<Value>,
 }
 
+// The collector must return p0 before it dies. Otherwise that orphaned
+// assignment stops the whole team (ADR 0216), before p1 can be delivered.
+fn return_warmup() -> Value {
+	call(
+		"work_return",
+		json!({"content":"Collected warmup p0_init."}),
+	)
+}
+
+async fn warmup_returned(s: &Scenario) -> bool {
+	use aidash_domain::{RunState, WaitingState, run_state::ResumeState};
+	// The result enters the transcript on wake. Until then the saved
+	// continuation identifies the return that parked this Run.
+	member_runs_for_seat(s, "collector").await.iter().any(|(_, run)| {
+		let RunState::Waiting(wait) = &run.state else { return false; };
+		matches!(wait.as_ref(), WaitingState::TaskWait {
+			resume: ResumeState::ToolCall(step), ..
+		} if run.recovery.team_wait && step.response.tool_calls.iter().any(|call| call.name == "work_return"))
+	})
+}
+
 /// #1588:
-/// 1. `collector` wakes on `p0_init`, parks, and exhausts worker lease recovery (`RunPhase::Failed`)
+/// 1. `collector` returns `p0_init`, parks, and exhausts worker lease recovery (`RunPhase::Failed`)
 ///    while `p1` in `pages` and `s1` in `sibling` are still active.
 /// 2. `p1` finishes Goal judgment and Fold: its Item Task completes and its keyed completion
 ///    message exists, while `collector`'s receiving ledger has 0 notices for `p1`.
@@ -836,16 +857,10 @@ async fn exhausted_collector_holds_outstanding_delivery_across_restart_while_sib
 				let decides = tool_results_for(body, "queue_delivery_decide");
 				let seen_p1 = messages_text.contains("OCR p1 verified output.");
 				if !seen_p1 {
-					let turn = st.collector_run_turns.entry(0).or_insert(0);
-					*turn += 1;
-					return Some(call(
-						"human_request",
-						json!({"kind": "QUESTION", "prompt": "Collector ready before p1."}),
-					));
+					return Some(return_warmup());
 				}
-				let turn = st.collector_run_turns.entry(1).or_insert(0);
-				*turn += 1;
-				match *turn {
+				st.recovered_collector_turn += 1;
+				match st.recovered_collector_turn {
 					1 => {
 						let ref_p1 = *refs
 							.last()
@@ -883,21 +898,17 @@ async fn exhausted_collector_holds_outstanding_delivery_across_restart_while_sib
 		}
 	});
 
-	// The final enqueue parks the feeder in team_wait. Only the two readers
-	// and the collector have outstanding questions at this point.
+	// The final enqueue parks the feeder in team_wait. The collector
+	// returns the warmup while the two item readers hold their questions.
 	tick_until_eval_pred(
 		&scenario,
 		"p0_init delivered to collector and both item readers parked",
 		350,
 		|| async {
-			pending_human_request_matching(&scenario, "Collector ready before p1.")
-				.await
-				.is_some() && pending_human_request_matching(
-				&scenario,
-				"Hold p1 until collector fails.",
-			)
-			.await
-			.is_some() && pending_human_request_matching(
+			warmup_returned(&scenario).await
+				&& pending_human_request_matching(&scenario, "Hold p1 until collector fails.")
+					.await
+					.is_some() && pending_human_request_matching(
 				&scenario,
 				"Hold s1 until collector fails.",
 			)
@@ -912,11 +923,23 @@ async fn exhausted_collector_holds_outstanding_delivery_across_restart_while_sib
 	assert_eq!(collector_runs_initial.len(), 1);
 	let dead_collector_run_id = collector_runs_initial[0].1.id;
 
-	// Act 1: Wake collector and exhaust worker lease recovery so its Run ends Failed.
-	let coll_req = pending_human_request_matching(&scenario, "Collector ready before p1.")
+	// Act 1: Make the collector's scheduled team wait due without giving
+	// it another assignment. Crash its worker before it can take a step.
+	let due = Query::update()
+		.table(Alias::new("task_executions"))
+		.value_expr(
+			Alias::new("pending"),
+			Expr::cust("JSONB_SET(pending, '{data,wake_at}', TO_JSONB(CLOCK_TIMESTAMP()))"),
+		)
+		.and_where(reinhardt::query::SimpleExpr::CustomWithExpr(
+			"(id=? AND SET_CONFIG('aidash.input_ledger_worker','true',true)='true')".to_owned(),
+			vec![Expr::value(dead_collector_run_id).into()],
+		))
+		.to_string(PostgresQueryBuilder);
+	query(&due)
+		.execute(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
 		.await
 		.unwrap();
-	answer_human(&scenario, coll_req, "Resume").await;
 	exhaust_run_lease_recovery(&scenario, dead_collector_run_id).await;
 	let dead_collector = scenario
 		.runtime
@@ -1318,10 +1341,7 @@ async fn cancelled_or_missing_collector_blocks_delivery_without_replaying_to_oth
 				st.other_collector_turn += 1;
 				Some(call("work_return", json!({"content":"Collected s1 only."})))
 			}
-			"collector" => Some(call(
-				"human_request",
-				json!({"kind": "QUESTION", "prompt": "Collector ready to be cancelled."}),
-			)),
+			"collector" => Some(return_warmup()),
 			_ => None,
 		}
 	});
@@ -1331,14 +1351,13 @@ async fn cancelled_or_missing_collector_blocks_delivery_without_replaying_to_oth
 		"collector woken and p1/s1 parked",
 		350,
 		|| async {
-			pending_human_request_matching(&scenario, "Collector ready to be cancelled.")
+			warmup_returned(&scenario).await
+				&& pending_human_request_matching(
+					&scenario,
+					"Hold p1 until collector is cancelled.",
+				)
 				.await
 				.is_some() && pending_human_request_matching(
-				&scenario,
-				"Hold p1 until collector is cancelled.",
-			)
-			.await
-			.is_some() && pending_human_request_matching(
 				&scenario,
 				"Hold s1 until collector is cancelled.",
 			)

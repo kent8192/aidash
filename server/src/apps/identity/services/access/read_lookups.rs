@@ -628,6 +628,7 @@ impl Access {
 	pub(crate) fn state_sources(&mut self, run: Uuid) -> Option<Vec<RecordedRead>> {
 		self.current_state_rows()?.sources.get(&run).cloned()
 	}
+
 	pub(crate) fn begin_state_registry_preload(&mut self) {
 		self.read_lookups.state = Some(StateRows {
 			authority: self.authority_context(),
@@ -1427,20 +1428,24 @@ impl Access {
 		let sources: Vec<_> = rows.sources.values().flatten().cloned().collect();
 		self.read_lookups.state = Some(rows);
 		self.prepare_state_tasks(&tasks).await?;
-		self.prepare_read_sources(&sources).await?;
-		let source_tasks = self.read_lookups.tasks.clone();
-		let source_messages = self.read_lookups.messages.clone();
-		let source_conversations = self.read_lookups.conversations.clone();
-		let source_attachments = self.read_lookups.attachments.clone();
-		let outputs = self.read_lookups.producers.clone();
-		let remote_outputs = self.read_lookups.grants.clone();
-		if let Some(rows) = self.read_lookups.state.as_mut() {
-			rows.source_tasks = source_tasks;
-			rows.source_messages = source_messages;
-			rows.source_conversations = source_conversations;
-			rows.source_attachments = source_attachments;
-			rows.outputs = outputs;
-			rows.remote_outputs = remote_outputs;
+		self.prepare_state_sources(&sources).await
+	}
+
+	/// Keep raw rows for the rest of the state or Thread page. A provenance
+	/// walk can discard its own lookups before the next event is checked.
+	pub(crate) async fn prepare_state_sources(&mut self, sources: &[RecordedRead]) -> Result<()> {
+		if !self.has_state_preload() {
+			return Ok(());
+		}
+		self.prepare_read_sources(sources).await?;
+		let loaded = &mut self.read_lookups;
+		if let Some(rows) = loaded.state.as_mut() {
+			rows.source_tasks.merge(&loaded.tasks);
+			rows.source_messages.merge(&loaded.messages);
+			rows.source_conversations.merge(&loaded.conversations);
+			rows.source_attachments.merge(&loaded.attachments);
+			rows.outputs.merge(&loaded.producers);
+			rows.remote_outputs.merge(&loaded.grants);
 		}
 		Ok(())
 	}
