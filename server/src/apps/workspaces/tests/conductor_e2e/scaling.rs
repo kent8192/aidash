@@ -1850,3 +1850,180 @@ async fn growth_survives_a_busy_first_reader_and_rechecks_the_limit_after_two_st
 	assert_ne!(starts[0].0, starts[1].0);
 	assert!(starts.iter().all(|(tx, _)| *tx != evaluations[0]));
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn an_interrupted_handoff_recovers_both_source_queues_until_team_stop(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use aidash_domain::topology::journal::{Change, fold};
+	use aidash_server::authorization::services::execution::StepAuthority;
+	let s = Scenario::open(
+		&fixture,
+		false,
+		vec![call(
+			"human_request",
+			json!({"kind":"QUESTION","prompt":"Review which reports?"}),
+		)],
+	)
+	.await;
+	let run = s.until(RunPhase::Waiting).await;
+	let f = &s.runtime;
+	let authority = StepAuthority::begin(f, &run).await.unwrap();
+	authority
+		.team_call(
+			f,
+			&run,
+			"goal_propose",
+			json!({"goal":"Review all reports."}),
+			"goal",
+		)
+		.await
+		.unwrap();
+	let mut doc = queue_document(5);
+	doc["participants"]
+		.as_array_mut()
+		.unwrap()
+		.push(json!({"id":"reviewer","agent":"research@1.0.0","why":"Review a second batch"}));
+	doc["threads"].as_array_mut().unwrap().extend([
+		json!({"id":"second-exit","participants":["reviewer","boundary"],"writers":["reviewer","boundary"],"ask":[],"pass":[["reviewer","boundary"]],"why":"Report the second result."}),
+		json!({"id":"second-entry","participants":["reviewer","boundary"],"writers":["reviewer","boundary"],"ask":[],"pass":[["boundary","reviewer"]],"back":[{"pair":["boundary","reviewer"],"rounds":1}],"why":"Request a second review."})
+	]);
+	let mut second = doc["load_balancing"][0].clone();
+	second["queue"] = json!("second");
+	second["members"] = json!(["reviewer"]);
+	doc["load_balancing"].as_array_mut().unwrap().push(second);
+	doc["entry_points"] = json!(["worker", "reviewer"]);
+	let applied = authority
+		.team_call(
+			f,
+			&run,
+			"topology_apply",
+			json!({"document":doc.to_string()}),
+			"apply",
+		)
+		.await
+		.unwrap();
+	assert!(applied["revision"].is_number(), "{applied}");
+	let input = json!({"instruction":"Review these batches."});
+	let first = authority
+		.interrupted_source_handoff(f, &run, input.clone(), "reports")
+		.await
+		.unwrap();
+	assert_eq!(first["team_wait"], true);
+	assert_eq!(first["team_tasks"].as_array().unwrap().len(), 2, "{first}");
+	assert_eq!(
+		first["team_wait_tasks"].as_array().unwrap().len(),
+		1,
+		"{first}"
+	);
+	let initial = committed_changes(&s, &[s.thread]).await;
+	let waves = initial
+		.iter()
+		.filter_map(|(tx, e)| matches!(&e.change, Change::Enqueued { .. }).then_some(tx))
+		.collect::<Vec<_>>();
+	let starts = initial
+		.iter()
+		.filter_map(|(tx, e)| matches!(&e.change, Change::ItemDispatched { .. }).then_some(tx))
+		.collect::<Vec<_>>();
+	assert_eq!(waves.len(), 2);
+	assert_eq!(waves[0], waves[1]);
+	assert_eq!(
+		starts,
+		[waves[0]],
+		"accept both waves with exactly one start"
+	);
+	// No follow-up tool call or second handoff. The durable projections
+	// alone must select the Card on a normal sweep.
+	evaluate(&s).await;
+	let history = committed_changes(&s, &[s.thread]).await;
+	let events = history.iter().map(|(_, e)| e.clone()).collect::<Vec<_>>();
+	let live = fold(&events).unwrap();
+	for name in [QUEUE, "second"] {
+		let q = &live.queues[name].state;
+		assert_eq!(q.running_count(), 4);
+		assert_eq!(q.items["i05"].attempts, 0);
+	}
+	let replay = authority
+		.team_call(f, &run, "work_handoff", input, "reports")
+		.await
+		.unwrap();
+	assert_eq!(replay, first);
+	assert_eq!(
+		committed_changes(&s, &[s.thread]).await.len(),
+		history.len()
+	);
+	let stopped = authority
+		.team_stop(f, &run, "Cancel the remaining reviews.", "cancel")
+		.await
+		.unwrap();
+	assert_eq!(stopped["stopped"], true, "{stopped}");
+	evaluate(&s).await;
+	let after = committed_changes(&s, &[s.thread]).await;
+	assert!(!after[history.len()..].iter().any(|(_, e)| matches!(
+		&e.change,
+		Change::ItemDispatched { .. } | Change::Readmitted { .. }
+	)));
+	let events = after.into_iter().map(|(_, e)| e).collect::<Vec<_>>();
+	let ended = fold(&events).unwrap();
+	for name in [QUEUE, "second"] {
+		let q = &ended.queues[name].state;
+		assert_eq!(q.running_count(), 0);
+		assert!(q.items.values().all(|item| item.status.is_terminal()));
+		assert_eq!(q.items["i05"].attempts, 0);
+	}
+}
+
+#[rstest::rstest]
+#[case::pressure("unschedulable", false)]
+#[case::placement_backoff("backoff", true)]
+#[tokio::test]
+async fn enqueue_rechecks_live_capacity_without_reclaiming_an_existing_slot(
+	#[case] kind: &str,
+	#[case] may_start: bool,
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use aidash_domain::topology::journal::Change;
+	use aidash_server::authorization::services::execution::StepAuthority;
+	let (s, feeder) = open_reader_queue(&fixture, false).await;
+	let f = &s.runtime;
+	let authority = StepAuthority::begin(f, &feeder).await.unwrap();
+	let page = |id: &str| json!({"queue":QUEUE, "items":[{"item_id":id,"instruction":format!("Read {id}")}]});
+	authority
+		.team_call(f, &feeder, "queue_enqueue", page("p1"), "one")
+		.await
+		.unwrap();
+	quiet_minute(&s).await;
+	let original = folded_queue(&s).await;
+	assert_eq!(original.state.scaler.effective_limit(), 2);
+	let participant = &original.executions["p1"].participants["left"];
+	pod_capacity_wait(&s, participant.task, kind).await;
+	let before = committed_changes(&s, &[s.thread]).await.len();
+	let result = authority
+		.team_call(f, &feeder, "queue_enqueue", page("p2"), "two")
+		.await
+		.unwrap();
+	assert_eq!(result["enqueued"], 1, "{result}");
+	assert_eq!(result["dispatched"], u32::from(may_start), "{result}");
+	let current = folded_queue(&s).await;
+	assert_eq!(
+		current.state.items["p1"].child_task_id,
+		original.state.items["p1"].child_task_id
+	);
+	assert_eq!(
+		current.executions["p1"].participants["left"].run,
+		participant.run
+	);
+	assert_eq!(current.state.items["p1"].attempts, 1);
+	assert_eq!(current.state.items["p2"].attempts, u32::from(may_start));
+	assert_eq!(current.state.running_count(), if may_start { 2 } else { 1 });
+	let history = committed_changes(&s, &[s.thread]).await;
+	assert!(!history[before..].iter().any(|(_, e)| matches!(
+		&e.change,
+		Change::Readmitted { .. } | Change::Evaluated { .. }
+	)));
+}

@@ -1200,7 +1200,7 @@ impl WorkerAuthority {
 	}
 }
 
-async fn invoke(
+pub(super) async fn invoke(
 	access: &mut Access,
 	f: &Federation,
 	run: &Run,
