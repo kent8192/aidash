@@ -968,6 +968,49 @@ async fn sweep_release_passes_a_locked_task_and_returns_after_unlock(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn sweep_rechecks_the_pod_after_storage_and_passes_a_late_blocker(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db).await;
+	let (first, busy, digest) = rig.pruned_dead_layer(b"checked first").await;
+	let (second, free, _) = rig.pruned_dead_layer(b"still eligible").await;
+	let before = rig.layer(first.id).await;
+	let (entered, resume) = rig.blobs.arm(digest);
+	let block = async {
+		entered.notified().await;
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		let rows = TaskPod::objects()
+			.filter(TaskPod::field_id().eq(busy.id))
+			.select_for_update()
+			.nowait()
+			.all_with_executor(&mut *tx)
+			.await
+			.expect("the verification read must not own the Pod");
+		assert_eq!(rows.len(), 1);
+		resume.notify_one();
+		tx
+	};
+	let (attempt, blocker) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+		tokio::join!(cleanup::release(&rig.store), block)
+	})
+	.await
+	.expect("a late conflict must leave the rest of the page runnable");
+	attempt.unwrap();
+	assert_eq!(rig.layer(first.id).await, before);
+	assert!(rig.pod(busy.id).await.is_some());
+	assert!(rig.layer(second.id).await.released_at.is_some());
+	assert!(rig.pod(free.id).await.is_none());
+	assert_eq!(rig.runner.lock().unwrap().deleted_spaces.len(), 1);
+	blocker.rollback().await.unwrap();
+	cleanup::release(&rig.store).await.unwrap();
+	assert!(rig.pod(busy.id).await.is_none());
+	assert!(rig.layer(first.id).await.released_at.is_some());
+	assert_eq!(rig.runner.lock().unwrap().deleted_spaces.len(), 2);
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn sweep_warm_retirement_keeps_a_busy_generation_charged_and_applies_other_receipts(
 	#[future] database: DatabaseFixture,
 ) {

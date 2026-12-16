@@ -192,6 +192,257 @@ async fn reclaim_does_not_quiesce_while_a_task_transition_is_pending(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn busy_run_after_snapshot_preserves_the_archive_and_reports_contention(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let entered = Arc::new(Notify::new());
+	let resume = Arc::new(Notify::new());
+	let rig = Rig::new(
+		&db,
+		StubState {
+			quiescent: true,
+			pause_manifest: true,
+			manifest_entered: Some(entered.clone()),
+			manifest_release: Some(resume.clone()),
+			files: BTreeMap::from([("work/result.txt".into(), b"keep me".to_vec())]),
+			..Default::default()
+		},
+	)
+	.await;
+	let task = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	let run = rig.insert_run(task.id, "reader", "WAITING", None).await;
+	let placement = rig.place_task(task.id).await.unwrap();
+	let requester = Uuid::new_v4();
+	let attempt = || {
+		super::super::super::wait_release::release_for_capacity(
+			&rig.store, "acme", rig.space, requester, false, None,
+		)
+	};
+	let block = async {
+		entered.notified().await;
+		let tx = hold(&rig, "task_executions", run, LockType::Update).await;
+		resume.notify_one();
+		tx
+	};
+	let (outcome, blocker) = timeout(LIMIT, async { tokio::join!(attempt(), block) })
+		.await
+		.expect("revalidation must yield the Run to its owner");
+	let outcome = outcome.unwrap();
+	assert!(outcome.contended);
+	assert!(!outcome.released_any);
+	assert!(outcome.live_blocked.is_empty());
+	{
+		let runner = rig.runner.lock().unwrap();
+		assert_eq!(runner.archive_ids.len(), 1);
+		assert!(
+			!runner
+				.calls
+				.iter()
+				.any(|route| matches!(route.as_str(), "layer/release" | "pods/delete"))
+		);
+	}
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	assert!(try_lock_space(&mut *tx, "acme", rig.space).await.unwrap());
+	let pod = TaskPod::objects()
+		.filter(TaskPod::field_id().eq(placement.fence.pod_id))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+	assert_eq!(pod.state, "stopped");
+	assert_eq!(pod.generation, 2);
+	tx.commit().await.unwrap();
+	blocker.rollback().await.unwrap();
+	let retry = attempt().await.unwrap();
+	assert!(!retry.contended);
+	assert!(retry.released_any);
+	let runner = rig.runner.lock().unwrap();
+	assert_eq!(runner.archive_ids.len(), 2);
+	assert_eq!(runner.archive_ids[0], runner.archive_ids[1]);
+	assert_eq!(runner.deleted_spaces, [rig.space.to_string()]);
+	assert_eq!(
+		runner
+			.calls
+			.iter()
+			.filter(|route| *route == "layer/release")
+			.count(),
+		1
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn late_layer_update_does_not_release_the_only_copy_after_an_unconfirmed_purge(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let entered = Arc::new(Notify::new());
+	let resume = Arc::new(Notify::new());
+	let rig = Rig::new(
+		&db,
+		StubState {
+			quiescent: true,
+			defer_first_delete: true,
+			manifest_entered: Some(entered.clone()),
+			manifest_release: Some(resume.clone()),
+			files: BTreeMap::from([("work/result.txt".into(), b"last copy".to_vec())]),
+			..Default::default()
+		},
+	)
+	.await;
+	let task = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	rig.insert_run(task.id, "reader", "WAITING", None).await;
+	let placement = rig.place_task(task.id).await.unwrap();
+	let requester = Uuid::new_v4();
+	let attempt = || {
+		super::super::super::wait_release::release_for_capacity(
+			&rig.store, "acme", rig.space, requester, false, None,
+		)
+	};
+	assert!(matches!(attempt().await, Err(Error::Runner(_))));
+	rig.runner.lock().unwrap().pause_manifest = true;
+	// The placement is unchanged, but a late metadata update invalidates
+	// the snapshot comparison. A second attempt still needs its archive.
+	let update = async {
+		entered.notified().await;
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		assert!(try_lock_space(&mut *tx, "acme", rig.space).await.unwrap());
+		let mut layer = TaskLayer::objects()
+			.filter(TaskLayer::field_id().eq(placement.layer_id))
+			.select_for_update()
+			.nowait()
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap()
+			.pop()
+			.unwrap();
+		layer.last_active_at += chrono::Duration::seconds(1);
+		TaskLayer::objects()
+			.save_with_executor(&mut *tx, &layer)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+		resume.notify_one();
+	};
+	let (outcome, ()) = timeout(LIMIT, async { tokio::join!(attempt(), update) })
+		.await
+		.unwrap();
+	assert!(!outcome.unwrap().released_any);
+	{
+		let runner = rig.runner.lock().unwrap();
+		assert_eq!(
+			runner
+				.calls
+				.iter()
+				.filter(|route| *route == "pods/delete")
+				.count(),
+			1
+		);
+		assert!(!runner.calls.iter().any(|route| route == "layer/release"));
+	}
+	assert!(attempt().await.unwrap().released_any);
+	let runner = rig.runner.lock().unwrap();
+	assert_eq!(runner.archive_ids.len(), 3);
+	assert!(
+		runner
+			.archive_ids
+			.iter()
+			.all(|id| id == &runner.archive_ids[0])
+	);
+	assert_eq!(runner.deleted_spaces, [rig.space.to_string()]);
+	assert_eq!(
+		runner
+			.calls
+			.iter()
+			.filter(|route| *route == "layer/release")
+			.count(),
+		1
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn delayed_checkpoint_yields_without_rewriting_its_committed_lease(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let entered = Arc::new(Notify::new());
+	let resume = Arc::new(Notify::new());
+	let rig = Rig::new(
+		&db,
+		StubState {
+			checkpoint_gate: Some((entered.clone(), resume.clone())),
+			..Default::default()
+		},
+	)
+	.await;
+	let task = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	let run = rig.insert_run(task.id, "reader", "WAITING", None).await;
+	let placement = rig.place_task(task.id).await.unwrap();
+	let event = pending_checkpoint(&rig, run, &placement).await;
+	let delay = async {
+		entered.notified().await;
+		let mut tx = hold(
+			&rig,
+			"execution_task_layers",
+			placement.layer_id,
+			LockType::Update,
+		)
+		.await;
+		let claimed = LayerCheckpoint::objects()
+			.filter(LayerCheckpoint::field_id().eq(event.id))
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap()
+			.pop()
+			.unwrap();
+		assert!(claimed.retry_at > event.retry_at);
+		resume.notify_one();
+		(tx, claimed)
+	};
+	let (result, (mut blocker, mut claimed)) = timeout(LIMIT, async {
+		tokio::join!(checkpoints::deliver(&rig.store), delay)
+	})
+	.await
+	.expect("the delayed receipt must not wait for the Layer");
+	result.unwrap();
+	let observed = LayerCheckpoint::objects()
+		.filter(LayerCheckpoint::field_id().eq(event.id))
+		.all_with_executor(&mut *blocker)
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+	assert_eq!(observed, claimed);
+	assert_eq!(observed.state, "pending");
+	// Expire only this delivery lease. The same checkpoint remains due.
+	claimed.retry_at = Utc::now() - chrono::Duration::seconds(1);
+	LayerCheckpoint::objects()
+		.save_with_executor(&mut *blocker, &claimed)
+		.await
+		.unwrap();
+	blocker.commit().await.unwrap();
+	let released = Arc::new(Notify::new());
+	released.notify_one();
+	rig.runner.lock().unwrap().checkpoint_gate = Some((Arc::new(Notify::new()), released));
+	checkpoints::deliver(&rig.store).await.unwrap();
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let applied = LayerCheckpoint::objects()
+		.filter(LayerCheckpoint::field_id().eq(event.id))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+	assert_eq!(applied.state, "network");
+	assert_eq!(applied.task_generation, event.task_generation);
+	tx.commit().await.unwrap();
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn delayed_checkpoint_cannot_acknowledge_a_retired_generation(
 	#[future] database: DatabaseFixture,
 ) {

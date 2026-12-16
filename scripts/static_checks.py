@@ -473,7 +473,7 @@ def check_event_writers(root):
     return errors
 
 
-# Independent sweeps and the queries they call (#1734). Include complete
+# Independent sweeps and protected placement (#1734, #1746). Include complete
 # modules where possible. For shared adapters check only the named functions.
 APPS = "server/src/apps"
 PODS = f"{APPS}/execution/repositories/task_pods"
@@ -494,6 +494,8 @@ SWEEP_FUNCTIONS = {
     f"{PODS}.rs": ("lock_generation", "end_incarnation", "require_space_nowait", "try_lock_space"),
     f"{PODS}/bases.rs": ("lock_content", "collect_version", "collect_versions"),
     f"{PODS}/inspection.rs": ("task_info",),
+    f"{PODS}/fold.rs": ("locked_source",),
+    f"{PODS}/stint.rs": ("pending", "pending_for"),
     f"{APPS}/execution/models/input_ledger.rs": ("locked_run", "queue_receiver", "locked_run_with"),
     f"{APPS}/identity/repositories/subnodes.rs": ("lock", "lock_for_queue", "lock_pair"),
     f"{APPS}/execution/repositories/operations/pods.rs": ("context",),
