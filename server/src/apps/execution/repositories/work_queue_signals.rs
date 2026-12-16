@@ -13,7 +13,7 @@ use chrono::{DateTime, Duration, Utc};
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::{
 	Alias, Condition, Expr, ExprTrait as _, JoinType, Order, PostgresQueryBuilder, Query,
-	QueryStatementBuilder, TableRef,
+	QueryStatementBuilder, SimpleExpr, TableRef,
 };
 use uuid::Uuid;
 
@@ -118,7 +118,7 @@ pub(crate) async fn queue_item_root(tx: &mut Transaction, task: Uuid) -> Result<
 
 /// Whether the Run's Task belongs to a Work Queue item's Task tree.
 pub(crate) async fn run_is_queue_item(executor: impl Executor, run: Uuid) -> Result<bool> {
-	let found: Vec<Present> = rows(executor, &item_run(run)).await?;
+	let found: Vec<Present> = rows(executor, &item_run(Expr::value(run).into())).await?;
 	Ok(!found.is_empty())
 }
 
@@ -131,7 +131,8 @@ pub(crate) async fn is_sibling_item_task(
 ) -> Result<bool> {
 	let found: Vec<Present> = rows(
 		executor,
-		sibling_item_tasks(run).and_where(Expr::col(("candidate", "id")).eq(Expr::value(task))),
+		sibling_item_tasks(Expr::value(run).into())
+			.and_where(Expr::col(("candidate", "id")).eq(Expr::value(task))),
 	)
 	.await?;
 	Ok(!found.is_empty())
@@ -140,7 +141,7 @@ pub(crate) async fn is_sibling_item_task(
 /// An ordinary Agent update can name its publisher without a Task completion.
 /// Correlate the stored message with its publisher in the delivery query so
 /// this check adds no round trip per message or creation event.
-pub(crate) fn sibling_item_publisher(run: Uuid) -> reinhardt::query::SelectStatement {
+pub(crate) fn sibling_item_publisher(run: SimpleExpr) -> reinhardt::query::SelectStatement {
 	sibling_item_tasks(run)
 		.join(
 			JoinType::InnerJoin,
@@ -154,7 +155,7 @@ pub(crate) fn sibling_item_publisher(run: Uuid) -> reinhardt::query::SelectState
 		.to_owned()
 }
 
-fn sibling_item_tasks(run: Uuid) -> reinhardt::query::SelectStatement {
+fn sibling_item_tasks(run: SimpleExpr) -> reinhardt::query::SelectStatement {
 	item_run(run)
 		.join(
 			JoinType::InnerJoin,
@@ -168,7 +169,7 @@ fn sibling_item_tasks(run: Uuid) -> reinhardt::query::SelectStatement {
 		.to_owned()
 }
 
-fn item_run(run: Uuid) -> reinhardt::query::SelectStatement {
+fn item_run(run: SimpleExpr) -> reinhardt::query::SelectStatement {
 	Query::select()
 		.expr_as(Expr::value(1_i64), Alias::new("present"))
 		.from_as(Alias::new("task_executions"), Alias::new("r"))
@@ -179,7 +180,7 @@ fn item_run(run: Uuid) -> reinhardt::query::SelectStatement {
 				.add(Expr::col(("t", "id")).equals(("r", "task_id")))
 				.add(Expr::col(("t", "tenant")).equals(("r", "tenant"))),
 		)
-		.and_where(Expr::col(("r", "id")).eq(Expr::value(run)))
+		.and_where(Expr::col(("r", "id")).eq(run))
 		.and_where(Expr::col(("t", "work_queue_item_task_id")).is_not_null())
 		.to_owned()
 }

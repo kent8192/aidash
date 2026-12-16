@@ -208,6 +208,35 @@ fn tool_names(body: &Value) -> Vec<String> {
 
 fn install_router(scenario: &Scenario, plan: SharedPlan) {
 	scenario.respond_with(move |body| {
+		if run_message_catch_up(body) {
+			// Large notices can be references. The harness requires their
+			// message records before it accepts a page summary.
+			let context = common::captured_context(body);
+			let snapshot = &context["snapshot"];
+			let required = snapshot["run_messages"]
+				.as_array()
+				.into_iter()
+				.flatten()
+				.filter(|entry| entry["requires_thread_read"] == true)
+				.map(|entry| &entry["record"]["id"])
+				.chain(
+					snapshot["deferred_run_message_reads"]
+						.as_array()
+						.into_iter()
+						.flatten(),
+				);
+			for id in required {
+				if !context["history"].as_array().unwrap().iter().any(|event| {
+					event["call"]["name"] == "thread_read"
+						&& &event["call"]["arguments"]["id"] == id
+				}) {
+					return Some(call("thread_read", json!({"kind":"message","id":id})));
+				}
+			}
+			return Some(say(
+				"Collect the reviewed pages and check outstanding judgments.",
+			));
+		}
 		let tools = tool_names(body);
 		let (messages_text, last_user_text) = extract_messages(body);
 		let mut plan = plan.lock().unwrap();
@@ -1062,6 +1091,11 @@ async fn inbound_ask_into_queue_and_invalid_queue_operations_are_rejected(
 			json!({"document": two_queues.to_string()}),
 		),
 		call("work_handoff", json!({"instruction": "Run the pipeline."})),
+		// The first wave can wake the Conductor before q2 returns.
+		call(
+			"human_request",
+			json!({"kind":"QUESTION","prompt":"Has the downstream queue returned?"}),
+		),
 		say("Valid pipeline completed."),
 	]);
 	plan.members.insert(
@@ -1150,6 +1184,14 @@ async fn inbound_ask_into_queue_and_invalid_queue_operations_are_rejected(
 		queue_summary(card, "q2")["completed"] == 1
 	})
 	.await;
+	wait_collector_and_feeder(
+		&scenario,
+		&shared,
+		"q2 reached the collector",
+		&["Downstream processed."],
+	)
+	.await;
+	wait_and_answer_human(&scenario, "Has the downstream queue returned?", "Finish").await;
 	let completed = scenario.until(RunPhase::Completed).await;
 	assert!(completed.error.is_none(), "{:?}", completed.error);
 
