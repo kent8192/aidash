@@ -220,6 +220,86 @@ async fn tool_yields_the_space_to_dispatch_before_retry(
 
 mod required;
 
+/// A failed sweep must leave the original pressure episode intact. A locked
+/// holder does not mean that the requester is out of reclaimable capacity.
+#[rstest::rstest]
+#[case::request(true)]
+#[case::holder(false)]
+#[tokio::test]
+async fn a_busy_reclaim_keeps_the_same_wait_until_a_later_pass(
+	#[case] hold_request: bool,
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let queue = Queue::new(
+		&db,
+		StubState {
+			largest_free_bytes: Some(0),
+			quiescent: true,
+			..Default::default()
+		},
+	)
+	.await;
+	let rig = &queue.rig;
+	let idle = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	let run = rig.insert_run(idle.id, "waiting", "WAITING", None).await;
+	let fence = rig.place_task(idle.id).await.unwrap().fence;
+	let task = queue.reader.task_id;
+	queue.request_reclaim(idle.id, "cluster").await;
+	let since = Query::select()
+		.column("since")
+		.from("execution_task_capacity_waits")
+		.and_where(Expr::col("task_id").eq(Expr::value(task)))
+		.to_string(PostgresQueryBuilder);
+	let episode = || async {
+		native::query_scalar::<chrono::DateTime<chrono::Utc>>(&since)
+			.scalar_one(queue.observer.in_scope(&rig.scope))
+			.await
+			.unwrap()
+	};
+	let expected = episode().await;
+	let (table, key, id) = if hold_request {
+		("execution_task_capacity_waits", "task_id", task)
+	} else {
+		("task_executions", "id", run)
+	};
+	let lock = Query::select()
+		.column(key)
+		.from(table)
+		.and_where(Expr::col(key).eq(Expr::value(id)))
+		.lock(reinhardt::query::LockType::Update)
+		.to_string(PostgresQueryBuilder);
+	let mut blocker = queue.observer.begin(&rig.scope).await.unwrap();
+	assert_eq!(
+		native::query_scalar::<Uuid>(&lock)
+			.scalar_one(&mut *blocker)
+			.await
+			.unwrap(),
+		id
+	);
+	timeout(WATCHDOG, task_pods::wait_release::maintain(&rig.store))
+		.await
+		.expect("the sweep waited on the blocked request or holder")
+		.unwrap();
+	assert_eq!(queue.capacity_wait().await.as_deref(), Some("cluster"));
+	assert_eq!(episode().await, expected);
+	assert_eq!(queue.fence(idle.id).await, Some(fence));
+	assert!(rig.runner.lock().unwrap().deleted_spaces.is_empty());
+	assert!(
+		task_pods::try_lock_space(&mut *blocker, "acme", rig.space)
+			.await
+			.unwrap()
+	);
+	blocker.rollback().await.unwrap();
+	task_pods::wait_release::maintain(&rig.store).await.unwrap();
+	assert_eq!(queue.fence(idle.id).await, None);
+	assert_eq!(queue.fence(task).await, None, "only a Tool can place");
+	assert_eq!(
+		rig.runner.lock().unwrap().deleted_spaces,
+		[rig.space.to_string()]
+	);
+}
+
 impl Queue {
 	async fn request_reclaim(&self, holder: Uuid, kind: &str) {
 		let mut tool = self.tool().await;
