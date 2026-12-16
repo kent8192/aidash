@@ -5,7 +5,7 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|auxiliary-audit|event-writers|lock-waits|transaction-ownership|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|runner-codes|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|flattened-errors|migrations|boundaries|model-fields|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-waits|transaction-ownership|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|runner-codes|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|flattened-errors|migrations|boundaries|model-fields|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
 """
 
 import argparse
@@ -1668,6 +1668,21 @@ def check_work_queue_audiences(root):
             errors.append(
                 f"{path.relative_to(root).as_posix()}:{line}: an Item Audience never falls back; return an error when the item has no child Task (ADR 0221)"
             )
+
+
+JOURNAL = "server/src/apps/identity/services/execution/conductor/journal.rs"
+
+
+def check_journal_replay(root):
+    """Replay owns its state. Only live writes need rollback on refusal (#1671)."""
+    source = (root / JOURNAL).read_text()
+    errors = []
+    for match in re.finditer(r"(?<!\.)\bstate\s*\.\s*apply\s*\(", source):
+        line = source.count("\n", 0, match.start()) + 1
+        errors.append(
+            f"{JOURNAL}:{line}: use journal::fold or State::appended during replay "
+            "to avoid cloning the entire state for every event."
+        )
     return errors
 
 
@@ -1679,6 +1694,9 @@ CHECKS = {
     "conductor-queue-writes": check_conductor_queue_writes,
     "conductor-task-sql": check_conductor_task_sql,
     "conductor-effect-applier": check_conductor_effect_applier,
+
+
+    "journal-replay": check_journal_replay,
     "provenance-projection": check_provenance_projection,
     "message-publish": check_message_publish,
     "run-input-writes": check_run_input_writes,

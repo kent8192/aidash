@@ -269,7 +269,13 @@ fn takeover_reason(input: &Value) -> Result<&str> {
 }
 
 pub(crate) async fn saved(access: &mut Access, thread: Uuid) -> Result<Option<Saved>> {
-	journal::read(&mut **access.tx, thread).await
+	journal::read_cached(
+		&mut **access.tx,
+		thread,
+		&access.node_id,
+		&access.journal_cache,
+	)
+	.await
 }
 
 fn format_reference(reference: &EntityRef) -> String {
@@ -1460,7 +1466,7 @@ pub(super) async fn invoke(
 		"task_plan_apply" => return plan::apply(access, f, run, input, key).await,
 		"task_plan_read" => {
 			return Ok(serde_json::to_value(
-				plan::view(access, run.thread_id).await?,
+				Box::pin(plan::view_for_conductor(access, run.thread_id)).await?,
 			)?);
 		}
 		"task_plan_confirm" => return plan::confirm(access, f, run, input).await,

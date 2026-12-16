@@ -32,6 +32,8 @@ mod scaling;
 mod stop_recovery;
 #[path = "conductor_e2e/topology.rs"]
 mod topology;
+#[path = "conductor_e2e/unconfirmed_plan_reads.rs"]
+mod unconfirmed_plan_reads;
 #[path = "conductor_e2e/work_queue_external_recovery.rs"]
 mod work_queue_external_recovery;
 #[path = "conductor_e2e/work_queue_items.rs"]

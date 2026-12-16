@@ -40,6 +40,8 @@ pub(crate) mod api_schema;
 
 pub mod bootstrap;
 
+pub mod cache;
+
 pub mod database;
 
 #[cfg(test)]

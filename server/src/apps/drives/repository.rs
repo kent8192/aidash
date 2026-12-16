@@ -1010,7 +1010,12 @@ pub(crate) async fn load_sources(
 }
 
 pub(crate) async fn source_visible(access: &mut Access, file: Uuid) -> Result<bool> {
-	let entry = match access.walk_drive_source(file) {
+	let entry = match access.walk_drive_source(file).or_else(|| {
+		access
+			.plan_sources()
+			.and_then(|plan| plan.files.get(&file).cloned())
+			.map(Some)
+	}) {
 		Some(loaded) => loaded,
 		None => load_sources(access.tx.as_mut(), &access.identity.tenant, &[file])
 			.await?

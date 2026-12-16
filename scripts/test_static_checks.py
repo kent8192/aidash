@@ -798,6 +798,17 @@ class AuxiliaryAuditTests(unittest.TestCase):
                 self.assertIn(other, error)
 
 
+class JournalReplayTests(unittest.TestCase):
+    def test_only_live_writes_need_rollback(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(static_checks.JOURNAL, "state.apply(event)?;\nstate\n    .apply(&event)?;")
+        errors = static_checks.check_journal_replay(tree.root)
+        self.assertEqual(len(errors), 2)
+        tree.write(static_checks.JOURNAL, "self.state.apply(&event)?; state = state.appended(event)?;")
+        self.assertEqual(static_checks.check_journal_replay(tree.root), [])
+
+
 class ProvenanceTests(unittest.TestCase):
     def test_provenance_must_not_load_executable_runs(self):
         tree = Tree()

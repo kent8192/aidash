@@ -158,9 +158,10 @@ async fn cursor(tx: &mut dyn TransactionExecutor) -> Result<Option<usize>> {
 		})
 		.transpose()
 }
-pub(super) async fn pending(
+pub(crate) async fn pending(
 	tx: &mut dyn TransactionExecutor,
-	stream: &Stream,
+	tenant: &str,
+	subnodes: &BTreeSet<Uuid>,
 ) -> Result<Vec<JournalEvent>> {
 	let Some(count) = cursor(tx).await? else {
 		return Ok(Vec::new());
@@ -214,8 +215,8 @@ pub(crate) async fn flush(tx: &mut dyn TransactionExecutor) -> Result<()> {
 		let mut after = before.clone();
 		for row in rows {
 			let event: Event = serde_json::from_value(row.event.0.clone())?;
-			after
-				.apply(&event)
+			after = after
+				.appended(&event)
 				.map_err(|why| Error::Internal(format!("Invalid pending event: {why:?}")))?;
 			insert(tx, &row).await?;
 		}
