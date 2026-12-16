@@ -1334,3 +1334,34 @@ async fn a_document_that_carries_a_limit_is_refused_with_the_rule(
 			.is_none_or(Vec::is_empty)
 	);
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn sweep_evaluation_revisits_a_busy_card_without_consuming_its_round(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (s, _) = open_queue(&fixture, 8, None).await;
+	let before = folded_queue(&s).await.last_evaluated_at;
+	let mut holder = s.runtime.store.pool.fixture_driver().begin().await.unwrap();
+	use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
+	let lock = reinhardt::query::Query::select()
+		.column("id")
+		.from("threads")
+		.and_where(reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(s.thread)))
+		.lock(reinhardt::query::LockType::NoKeyUpdate)
+		.to_string(reinhardt::query::PostgresQueryBuilder);
+	sqlx::query(&lock).fetch_one(&mut *holder).await.unwrap();
+	tokio::time::timeout(
+		std::time::Duration::from_secs(5),
+		evaluate_without_refresh(&s),
+	)
+	.await
+	.expect("a busy Card must not hold the evaluation pass");
+	assert_eq!(folded_queue(&s).await.last_evaluated_at, before);
+	holder.rollback().await.unwrap();
+	let now = Utc::now() + Span::seconds(5);
+	evaluate_at(&s, now).await;
+	assert_eq!(folded_queue(&s).await.last_evaluated_at, Some(now));
+}

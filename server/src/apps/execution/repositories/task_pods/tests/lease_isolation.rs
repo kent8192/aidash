@@ -722,3 +722,37 @@ async fn hand_over_fences_stale_renewal_and_preserves_generation(
 		&vec![json!({"pod_id": placed.fence.pod_id, "generation": 1})]
 	);
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn sweep_release_passes_a_locked_task_and_returns_after_unlock(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db).await;
+	let (first, first_pod, _) = rig.pruned_dead_layer(b"held").await;
+	let (other, other_pod, _) = rig.pruned_dead_layer(b"free").await;
+	let mut holder = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	assert!(
+		inspection::task_info(&mut *holder, first.task_id, true)
+			.await
+			.unwrap()
+			.is_some()
+	);
+	tokio::time::timeout(
+		std::time::Duration::from_secs(5),
+		cleanup::release(&rig.store),
+	)
+	.await
+	.expect("a busy Task must not stop the release sweep")
+	.unwrap();
+	assert!(rig.pod(first_pod.id).await.is_some());
+	assert!(rig.layer(first.id).await.released_at.is_none());
+	assert!(rig.pod(other_pod.id).await.is_none());
+	assert!(rig.layer(other.id).await.released_at.is_some());
+	holder.rollback().await.unwrap();
+	cleanup::release(&rig.store).await.unwrap();
+	assert!(rig.pod(first_pod.id).await.is_none());
+	assert!(rig.layer(first.id).await.released_at.is_some());
+	assert_eq!(rig.runner.lock().unwrap().deleted_spaces.len(), 2);
+}

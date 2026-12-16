@@ -449,3 +449,38 @@ async fn a_layer_without_any_checkpoint_gets_one_and_saved_ones_are_left_alone(
 }
 
 mod missing_volumes;
+
+#[rstest::rstest]
+#[tokio::test]
+async fn sweep_retake_keeps_a_locked_newest_checkpoint_and_visits_the_next_layer(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let f = Fixture::new(&db).await;
+	let (first, pod) = f.ended_layer().await;
+	f.checkpoint(&first, &pod, "lost", 10).await;
+	let newest = f.checkpoint(&first, &pod, "lost", 5).await;
+	f.due(first.id).await;
+	let (other, pod) = f.ended_layer().await;
+	f.checkpoint(&other, &pod, "lost", 3).await;
+	f.due(other.id).await;
+	let mut holder = f.store.control_pool.begin(&f.scope).await.unwrap();
+	let locked = LayerCheckpoint::objects()
+		.filter(LayerCheckpoint::field_id().eq(newest))
+		.select_for_update()
+		.all_with_executor(&mut *holder)
+		.await
+		.unwrap();
+	assert_eq!(locked.len(), 1);
+	tokio::time::timeout(std::time::Duration::from_secs(3), unsaved::retake(&f.store))
+		.await
+		.expect("a busy checkpoint must not stop independent retakes")
+		.unwrap();
+	assert_eq!(f.states(first.id).await, ["lost", "lost"]);
+	assert_eq!(f.states(other.id).await, ["pending"]);
+	assert!(f.layer(first.id).await.retake_at.is_some());
+	holder.rollback().await.unwrap();
+	unsaved::retake(&f.store).await.unwrap();
+	assert_eq!(f.states(first.id).await, ["lost", "pending"]);
+	assert!(f.layer(first.id).await.retake_at.is_none());
+}
