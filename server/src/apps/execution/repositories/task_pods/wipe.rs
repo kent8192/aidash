@@ -477,17 +477,7 @@ async fn discard_deleted(store: &Store, wipe: &ThreadWipe<'_>) -> Result<()> {
 		.to_string(PostgresQueryBuilder);
 	query_scalar::<Uuid>(&tasks).scalar_all(&mut *tx).await?;
 	locks::space(&mut *tx, tenant, space).await?;
-	locks::space_rows(
-		&mut *tx,
-		space,
-		&[
-			"execution_task_pods",
-			"execution_task_layers",
-			"execution_layer_checkpoints",
-			"execution_layer_captures",
-		],
-	)
-	.await?;
+	locks::deletion_set(&mut *tx, space).await?;
 	let tasks = Query::select()
 		.column("id")
 		.from("tasks")

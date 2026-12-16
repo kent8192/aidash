@@ -1315,17 +1315,7 @@ pub(crate) async fn purge_space(
 	space: Uuid,
 ) -> Result<()> {
 	locks::space(tx, tenant, space).await?;
-	locks::space_rows(
-		tx,
-		space,
-		&[
-			"execution_task_pods",
-			"execution_task_layers",
-			"execution_layer_checkpoints",
-			"execution_layer_captures",
-		],
-	)
-	.await?;
+	locks::deletion_set(tx, space).await?;
 	locks::versions(tx, space).await?;
 	let mut locked = Locked::borrow(tx, tenant, space).await?;
 	let tx = locked.tx();
@@ -1352,6 +1342,7 @@ pub(crate) async fn purge_space(
 		.filter(TaskPod::field_layer_id().is_null())
 		.order_by(&["id"])
 		.select_for_update()
+		.nowait()
 		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?;

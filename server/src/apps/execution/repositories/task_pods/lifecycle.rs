@@ -775,7 +775,12 @@ async fn discard_commands(
 	if let Some(pod) = pod {
 		query = query.filter(TaskLayerCommand::field_pod_id().eq(Some(pod)));
 	}
+	// A targeted clear or Fold can forget a single Layer without a full
+	// Space purge. Never block a worker acknowledging a sibling command.
 	for row in query
+		.order_by(&["id"])
+		.select_for_update()
+		.nowait()
 		.all_with_executor(&mut *tx)
 		.await
 		.map_err(DbError::from)?

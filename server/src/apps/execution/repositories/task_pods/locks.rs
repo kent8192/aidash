@@ -142,8 +142,24 @@ pub(crate) async fn lock_for_finalization(
 	Ok(())
 }
 
-/// A Space purge cascades beyond live placements, including retained Layers
-/// with no Pod. Reserve the whole deletion set before the first Runner call.
+/// The outbox claims a command before inspecting its slot. A purge holds
+/// the Space first, so it must yield on a busy command, including Warm Pod
+/// commands without a Layer. A lease between calls holds no row lock.
+pub(super) async fn deletion_set(tx: &mut dyn TransactionExecutor, space: Uuid) -> Result<()> {
+	space_rows(
+		tx,
+		space,
+		&[
+			"execution_task_pods",
+			"execution_task_layers",
+			"execution_layer_checkpoints",
+			"execution_layer_captures",
+			"execution_task_layer_commands",
+		],
+	)
+	.await
+}
+
 pub(super) async fn space_rows(
 	tx: &mut dyn TransactionExecutor,
 	space: Uuid,
