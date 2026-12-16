@@ -1758,3 +1758,6 @@ use reinhardt::query::SimpleExpr;
 /// The capability worker reaches every Tenant's operations and work areas.
 const MAINTENANCE: TenancyScope =
 	TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
+
+#[cfg(test)]
+mod tests;
