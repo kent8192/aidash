@@ -12,7 +12,7 @@ use crate::{
 	semantic::{self, PutEntry, Source, service},
 };
 use aidash_application::embedding::default_embedding;
-use aidash_domain::memory::Bounds;
+use aidash_domain::{memory::Bounds, tenancy::TenantName};
 use reinhardt::test::{
 	fixtures::server::{TestServerGuard, test_server_guard},
 	stub::StubRouter,
@@ -632,11 +632,46 @@ async fn an_edit_commits_during_provider_io_and_fences_the_old_result(
 	bounds: Bounds,
 ) {
 	let database = database.await;
-	let f = Fixture::new(&database, bounds).await;
+	let mut f = Fixture::new(&database, bounds).await;
+	let other = database.tenant("other").await;
+	let registry =
+		crate::registry::Registry::new(f.store.pool.clone(), &f.store.deployment).unwrap();
+	let target = registry
+		.get(&TenantName::new(TENANT).unwrap(), "e", "1.0.0")
+		.await
+		.unwrap();
+	registry
+		.register(&TenantName::new("other").unwrap(), target)
+		.await
+		.unwrap();
+
+	// The authority for acme may keep one Work connection. A second Tenant
+	// can commit with the remaining one while the provider remains stalled.
+	f.store.pool = crate::database::runtime::connect(&database.url, 2)
+		.await
+		.unwrap()
+		.into_postgres()
+		.unwrap()
+		.into();
 	f.provider.delay.store(true, Ordering::SeqCst);
 	let (result, updated) = tokio::time::timeout(Duration::from_secs(10), async {
 		tokio::join!(rebuild(&f.store, TENANT, f.revision), async {
 			f.provider.accepted.notified().await;
+			let changed = embedding_settings_command::set(&f.store.pool, "other", reference("e"))
+				.await
+				.unwrap();
+			assert_eq!(changed.active, reference("e"));
+			let committed = f
+				.store
+				.pool
+				.atomic(&other, async |tx| {
+					embedding_settings::read(tx, "other").await
+				})
+				.await
+				.unwrap();
+			assert_eq!(committed.revision, 1);
+			assert_eq!(committed.active, reference("e"));
+			assert_eq!(committed.pending, None);
 			let updated = service::put(
 				&f.store,
 				&f.actor,
@@ -672,6 +707,7 @@ async fn an_edit_commits_during_provider_io_and_fences_the_old_result(
 	assert_eq!(entries[0].index_revision, f.original.revision + 1);
 	assert_eq!(entries[0].revision, updated.revision);
 	assert_eq!(entries[0].state, "READY");
+	f.store.pool.close().await;
 }
 
 #[rstest]
