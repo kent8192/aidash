@@ -32,6 +32,21 @@ pub struct Runtime {
 	progress: AtomicBool,
 }
 impl Runtime {
+	// A slot can finish a pull on a retired connection after its replacement
+	// becomes ready. Serialize failure attribution with the replacement itself.
+	fn install(&self, broker: Arc<dyn ActivationTransport>) {
+		self.broker.send_modify(|current| {
+			*current = Some(broker);
+			self.failed.store(false, Ordering::Release);
+		});
+	}
+
+	fn first_failure(&self, broker: &Arc<dyn ActivationTransport>) -> bool {
+		let current = self.broker.borrow();
+		current.as_ref().is_some_and(|b| Arc::ptr_eq(b, broker))
+			&& !self.failed.swap(true, Ordering::AcqRel)
+	}
+
 	pub fn new(
 		repository: Arc<dyn ActivationRepository>,
 		connector: Arc<dyn ActivationConnector>,
@@ -71,9 +86,9 @@ impl Runtime {
 			match result {
 				Ok(mut broker) => {
 					backoff = Duration::from_millis(500);
-					self.failed.store(false, Ordering::Release);
+
 					self.progress.store(false, Ordering::Release);
-					self.broker.send_replace(Some(broker.clone()));
+					self.install(broker.clone());
 					state = "recovering";
 					self.mode(state);
 					tracing::info!(
@@ -105,7 +120,7 @@ impl Runtime {
 						if broker.rotation_due() && Instant::now() >= retry_rotation {
 							match self.connector.connect().await {
 								Ok(replacement) => {
-									self.broker.send_replace(Some(replacement.clone()));
+									self.install(replacement.clone());
 									broker = replacement;
 								}
 								Err(error @ aidash_application::Error::Invalid(_)) => {
@@ -297,12 +312,14 @@ impl Runtime {
 			let pull_budget = cadence
 				.saturating_sub(last_scan.elapsed())
 				.min(Duration::from_millis(400));
+			let mut stage = "fetch";
 			let delivery = tokio::time::timeout(pull_budget, broker.fetch())
 				.await
 				.unwrap_or_else(|_| {
 					if last_scan.elapsed() >= cadence {
 						Ok(None)
 					} else {
+						stage = "pull_timeout";
 						Err(activation::unavailable())
 					}
 				});
@@ -325,6 +342,7 @@ impl Runtime {
 					if *stopping.borrow() || broker.disconnected() {
 						continue;
 					}
+					stage = "receive";
 					attempted = true;
 					self.receive(repository.as_ref(), message.as_ref()).await
 				}
@@ -354,10 +372,12 @@ impl Runtime {
 				}
 				Err(error) => {
 					contention = Contention::default();
-					if error.is_external() {
-						self.failed.store(true, Ordering::Release);
+					metrics::counter!("aidash_activation_delivery_deferred_total", "stage" => stage).increment(1);
+					if !error.is_external() || self.first_failure(&broker) {
+						tracing::warn!(%error, stage, "activation delivery deferred");
+					} else {
+						tracing::debug!(%error, stage, "activation delivery deferred on failed or retired connection");
 					}
-					tracing::warn!(%error,"activation delivery deferred");
 					tokio::time::sleep(Duration::from_millis(100)).await;
 				}
 				Ok(()) if attempted => contention.clear(),

@@ -337,3 +337,19 @@ fn a_delivery_that_went_through_ends_the_contention() {
 	// Assert: neither stretch alone reached one minute.
 	assert_eq!(warned, 0);
 }
+
+#[rstest]
+fn a_delayed_pull_failure_cannot_retire_a_replacement(repository: Repository) {
+	let runtime = driver(&repository);
+	let transport =
+		|| -> Arc<dyn ActivationTransport> { Arc::new(Transport(repository.0.clone())) };
+	let first = transport();
+	let replacement = transport();
+	runtime.install(first.clone());
+	assert!(runtime.first_failure(&first));
+	assert!(!runtime.first_failure(&first));
+	runtime.install(replacement.clone());
+	assert!(!runtime.first_failure(&first));
+	assert!(!runtime.failed.load(Ordering::Acquire));
+	assert!(runtime.first_failure(&replacement));
+}
