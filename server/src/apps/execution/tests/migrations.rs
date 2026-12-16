@@ -887,8 +887,8 @@ async fn reverse_task_executions(
 		"registry",
 		"0125_playbook_definition_lock",
 	));
-	renamed.push(migration_in(&history, "identity", "0183_run_inputs_keys"));
 	renamed.push(migration_in(&history, "identity", "0182_run_inputs"));
+	renamed.push(migration_in(&history, "identity", "0183_run_inputs_keys"));
 	let mut executor =
 		DatabaseMigrationExecutor::new(fixture.connection.clone()).with_migration_history(history);
 	executor.rollback_migrations(&renamed).await.unwrap();
