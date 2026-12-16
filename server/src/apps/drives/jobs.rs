@@ -1,5 +1,7 @@
 //! Scratch Space publication plans and resumable, digest-addressed transfers.
 mod reconcile;
+#[cfg(test)]
+mod tests;
 use super::{dependencies, repository as db, tools::MAINTENANCE};
 use crate::apps::execution::repositories::capability_objects::{PendingObject, SealedObject};
 use crate::{Error, Result, authorization::access::Access, store::Store};
