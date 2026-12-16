@@ -39,35 +39,48 @@ pub(crate) async fn lock_generation(
 	tenant: &str,
 	fence: ExecutionFence,
 ) -> Result<()> {
-	let pod = TaskPod::objects()
-		.filter(TaskPod::field_tenant().eq(tenant.to_owned()))
-		.filter(TaskPod::field_id().eq(fence.pod_id))
-		.filter(TaskPod::field_task_id().eq(Some(fence.task_id)))
-		.filter(
-			TaskPod::field_generation().eq(i64::try_from(fence.pod_generation.get())
-				.map_err(|_| Error::Conflict("stale Pod generation".into()))?),
-		)
-		.select_for_update()
-		.all_with_executor(tx)
-		.await
-		.map_err(DbError::from)?
-		.pop()
-		.ok_or_else(|| Error::Conflict("stale Task Pod generation".into()))?;
-	let layer = TaskLayer::objects()
-		.filter(TaskLayer::field_id().eq(pod.layer_id.ok_or(Error::Forbidden)?))
-		.filter(TaskLayer::field_tenant().eq(tenant.to_owned()))
-		.filter(TaskLayer::field_task_id().eq(fence.task_id))
-		.filter(
-			TaskLayer::field_task_generation().eq(i64::try_from(fence.task_generation.get())
-				.map_err(|_| Error::Conflict("stale Task generation".into()))?),
-		)
-		.select_for_update()
-		.all_with_executor(tx)
-		.await
-		.map_err(DbError::from)?;
-	if layer.is_empty() {
-		return Err(Error::Conflict("stale Task generation".into()));
-	}
+	use crate::database::native::query_scalar;
+	use reinhardt::query::{
+		Expr, ExprTrait as _, LockBehavior, LockType, PostgresQueryBuilder, Query,
+		QueryStatementBuilder as _,
+	};
+	// A caller can already hold a Drive job or a Layer publication. Never
+	// wait for a retiring incarnation to finish before checking the receipt.
+	let pod_generation = i64::try_from(fence.pod_generation.get())
+		.map_err(|_| Error::Conflict("stale Pod generation".into()))?;
+	let task_generation = i64::try_from(fence.task_generation.get())
+		.map_err(|_| Error::Conflict("stale Task generation".into()))?;
+	let layer = query_scalar::<Option<Uuid>>(
+		&Query::select()
+			.column("layer_id")
+			.from("execution_task_pods")
+			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+			.and_where(Expr::col("id").eq(Expr::value(fence.pod_id)))
+			.and_where(Expr::col("task_id").eq(Expr::value(fence.task_id)))
+			.and_where(Expr::col("generation").eq(pod_generation))
+			.lock(LockType::Update)
+			.lock_behavior(LockBehavior::Nowait)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut *tx)
+	.await?
+	.ok_or_else(|| Error::Conflict("stale Task Pod generation".into()))?
+	.ok_or(Error::Forbidden)?;
+	query_scalar::<Uuid>(
+		&Query::select()
+			.column("id")
+			.from("execution_task_layers")
+			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+			.and_where(Expr::col("id").eq(Expr::value(layer)))
+			.and_where(Expr::col("task_id").eq(Expr::value(fence.task_id)))
+			.and_where(Expr::col("task_generation").eq(task_generation))
+			.lock(LockType::Update)
+			.lock_behavior(LockBehavior::Nowait)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(tx)
+	.await?
+	.ok_or_else(|| Error::Conflict("stale Task generation".into()))?;
 	Ok(())
 }
 

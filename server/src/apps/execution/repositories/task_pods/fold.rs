@@ -501,6 +501,11 @@ pub(crate) async fn complete(
 	if pod.is_none() && waiting.is_empty() && !released_with_patch {
 		return Ok(());
 	}
+	if pod.is_none() && layer.is_some() {
+		// A logical parent can be collected during this Fold. Protect its
+		// checkpoint and capture cascades before publishing the result.
+		locks::before_delete(&mut **tx, space, task.id).await?;
+	}
 	if layer.is_none() {
 		// A parent may have delegated all work without ever provisioning a Pod.
 		let current = base(store, tx, &tenant, space).await?;

@@ -64,24 +64,29 @@ pub(crate) async fn park_pending(
 	.await?;
 	Ok(())
 }
-pub(super) async fn pending(
-	tx: &mut Transaction,
-	space: Uuid,
-	parent: Uuid,
-) -> Result<Vec<TaskLayer>> {
+fn pending_layers(space: Uuid, parent: Uuid) -> reinhardt::query::SelectStatement {
 	let children = Query::select()
 		.column("id")
 		.from("tasks")
 		.and_where(Expr::col("parent_id").eq(Expr::value(parent)))
 		.to_owned();
+	Query::select()
+		.column("id")
+		.from("execution_task_layers")
+		.and_where(Expr::col("scratch_space_id").eq(Expr::value(space)))
+		.and_where(Expr::col("task_id").in_subquery(children))
+		.and_where(Expr::col("result_version_id").is_not_null())
+		.and_where(Expr::col("result_parked").is_null())
+		.to_owned()
+}
+
+pub(super) async fn pending(
+	tx: &mut Transaction,
+	space: Uuid,
+	parent: Uuid,
+) -> Result<Vec<TaskLayer>> {
 	let ids = crate::database::native::query_scalar::<Uuid>(
-		&Query::select()
-			.column("id")
-			.from("execution_task_layers")
-			.and_where(Expr::col("scratch_space_id").eq(Expr::value(space)))
-			.and_where(Expr::col("task_id").in_subquery(children))
-			.and_where(Expr::col("result_version_id").is_not_null())
-			.and_where(Expr::col("result_parked").is_null())
+		&pending_layers(space, parent)
 			.order_by("last_active_at", reinhardt::query::Order::Asc)
 			.order_by("id", reinhardt::query::Order::Asc)
 			.to_string(PostgresQueryBuilder),
@@ -701,7 +706,18 @@ pub(crate) async fn needs_mount(
 	.scalar_optional(&mut *tx)
 	.await?
 	.is_some();
-	Ok(is_child || !pending(&mut tx, space, task).await?.is_empty())
+	if is_child {
+		return Ok(true);
+	}
+	// This is only a hint before placement. The Stint transaction will
+	// acquire and re-read the children if it actually needs to rebase.
+	crate::database::native::query_scalar::<bool>(
+		&Query::select()
+			.expr(Expr::exists(pending_layers(space, task)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *tx)
+	.await
 }
 
 pub(crate) async fn mounted(store: &Store, tenant: &str, fence: ExecutionFence) -> Result<()> {

@@ -422,7 +422,8 @@ async fn can_fit_in_space(
 		.control_pool
 		.begin(&TenancyScope::tenant(tenant)?)
 		.await?;
-	lock_space(&mut *tx, tenant, space).await?;
+	locks::space(&mut *tx, tenant, space).await?;
+	locks::space_rows(&mut *tx, space, &["execution_task_pods"]).await?;
 	let now = Utc::now();
 	let pods = TaskPod::objects()
 		.filter(TaskPod::field_scratch_space_id().eq(space))
@@ -544,7 +545,7 @@ async fn quiesce_terminal_holder(store: &Store, holder: &HolderCandidate) -> Res
 
 	let Some(mut pod) = TaskPod::objects()
 		.filter(TaskPod::field_id().eq(holder.pod_id))
-		.select_for_update()
+		.filter(TaskPod::field_task_id().eq(Some(holder.task_id)))
 		.all_with_executor(&mut *tx)
 		.await
 		.map_err(DbError::from)?
@@ -604,7 +605,7 @@ async fn release_waiting_or_paused_holder(
 	let (
 		binding,
 		expected_pod_gen,
-		expected_task_gen,
+		expected_layer,
 		uninstalled_patch,
 		recoverable_checkpoint,
 		idle,
@@ -620,7 +621,7 @@ async fn release_waiting_or_paused_holder(
 		locks::before_delete(&mut *tx, holder.space, holder.task_id).await?;
 		let Some(mut pod) = TaskPod::objects()
 			.filter(TaskPod::field_id().eq(holder.pod_id))
-			.select_for_update()
+			.filter(TaskPod::field_task_id().eq(Some(holder.task_id)))
 			.all_with_executor(&mut *tx)
 			.await
 			.map_err(DbError::from)?
@@ -630,7 +631,7 @@ async fn release_waiting_or_paused_holder(
 		};
 		let Some(layer) = TaskLayer::objects()
 			.filter(TaskLayer::field_id().eq(holder.layer_id))
-			.select_for_update()
+			.filter(TaskLayer::field_task_id().eq(holder.task_id))
 			.all_with_executor(&mut *tx)
 			.await
 			.map_err(DbError::from)?
@@ -704,7 +705,7 @@ async fn release_waiting_or_paused_holder(
 		}
 		let layer = TaskLayer::objects()
 			.filter(TaskLayer::field_id().eq(holder.layer_id))
-			.select_for_update()
+			.filter(TaskLayer::field_task_id().eq(holder.task_id))
 			.all_with_executor(&mut *tx)
 			.await
 			.map_err(DbError::from)?
@@ -722,7 +723,7 @@ async fn release_waiting_or_paused_holder(
 		let result = (
 			binding,
 			pod.generation,
-			layer.task_generation,
+			layer,
 			uninstalled,
 			recoverable,
 			idle,
@@ -741,7 +742,7 @@ async fn release_waiting_or_paused_holder(
 			holder.layer_id,
 			holder.pod_id,
 			expected_pod_gen,
-			expected_task_gen,
+			expected_layer.task_generation,
 		),
 	};
 	let acquired = match fold::acquire_release_from_snapshot(
@@ -846,13 +847,13 @@ async fn release_waiting_or_paused_holder(
 	locks::before_delete(&mut *tx, holder.space, holder.task_id).await?;
 	let verified = if let Some(pod) = TaskPod::objects()
 		.filter(TaskPod::field_id().eq(holder.pod_id))
-		.select_for_update()
+		.filter(TaskPod::field_task_id().eq(Some(holder.task_id)))
 		.all_with_executor(&mut *tx)
 		.await
 		.map_err(DbError::from)?
 		.pop() && let Some(layer) = TaskLayer::objects()
 		.filter(TaskLayer::field_id().eq(holder.layer_id))
-		.select_for_update()
+		.filter(TaskLayer::field_task_id().eq(holder.task_id))
 		.all_with_executor(&mut *tx)
 		.await
 		.map_err(DbError::from)?
@@ -860,7 +861,7 @@ async fn release_waiting_or_paused_holder(
 		&& pod.layer_id == Some(holder.layer_id)
 		&& matches!(pod.state.as_str(), "stopped" | "lost")
 		&& pod.generation == expected_pod_gen
-		&& layer.task_generation == expected_task_gen
+		&& layer == expected_layer
 		&& layer.task_id == holder.task_id
 		&& layer.volume_status.is_none()
 		&& layer.tenant == holder.tenant
@@ -885,6 +886,8 @@ async fn release_waiting_or_paused_holder(
 		}
 		return Ok(ReleaseStep::Skipped);
 	};
+	// Collection after deletion must not discover a busy FK cascade.
+	locks::versions(&mut *tx, holder.space).await?;
 	// Pin the incarnation we locked. Runner checks its fence on a separate
 	// connection, which cannot see the next Layer generation before commit.
 	let delete_binding = pinned_placement(&mut *tx, &pod).await?;
@@ -926,7 +929,7 @@ async fn release_waiting_or_paused_holder(
 				.control_pool
 				.begin(&TenancyScope::tenant(&holder.tenant)?)
 				.await?;
-			lock_space(&mut *cleanup_tx, &holder.tenant, holder.space).await?;
+			locks::space(&mut *cleanup_tx, &holder.tenant, holder.space).await?;
 			bases::collect_version(&mut *cleanup_tx, holder.space, captured_inherited_id).await?;
 			cleanup_tx.commit().await?;
 			metrics::counter!(

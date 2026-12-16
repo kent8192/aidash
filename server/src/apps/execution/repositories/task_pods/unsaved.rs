@@ -337,7 +337,7 @@ pub(crate) async fn discard(
 	let expected = (layer.task_id, layer.task_generation);
 	let mut layer = TaskLayer::objects()
 		.filter(TaskLayer::field_id().eq(layer_id))
-		.select_for_update()
+		.filter(TaskLayer::field_task_id().eq(expected.0))
 		.all_with_executor(&mut **access.tx)
 		.await
 		.map_err(DbError::from)?
