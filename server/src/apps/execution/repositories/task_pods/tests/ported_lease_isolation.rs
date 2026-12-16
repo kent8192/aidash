@@ -738,6 +738,24 @@ async fn a_watched_node_loss_retires_only_the_boot_it_names_without_an_inventory
 	assert_eq!(current.generation, second.fence.pod_generation);
 }
 
+/// Rewrite a Pod row's node the way a server before boot identities
+/// recorded it: the bare node name.
+async fn record_bare_node(rig: &Rig, pod_id: Uuid, node: &str) {
+	let mut row = rig
+		.pods()
+		.await
+		.into_iter()
+		.find(|p| p.id == pod_id)
+		.unwrap();
+	row.node = Some(node.into());
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	TaskPod::objects()
+		.save_with_executor(&mut *tx, &row)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+}
+
 /// The node a Pod row records: an incarnation key as JSON, a bare name as
 /// a string.
 async fn recorded_node(rig: &Rig, pod_id: Uuid) -> Value {
@@ -774,20 +792,7 @@ async fn a_bare_node_record_learns_its_node_object_but_never_a_boot(
 	};
 	*reply.lock().unwrap() = inventory("node-object", "boot-1");
 	observations::poll(&rig.store).await.unwrap();
-	// Rewrite the record the way a server before boot identities stored it.
-	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-	let mut row = rig
-		.pods()
-		.await
-		.into_iter()
-		.find(|p| p.id == placed.fence.pod_id)
-		.unwrap();
-	row.node = Some("worker".into());
-	TaskPod::objects()
-		.save_with_executor(&mut *tx, &row)
-		.await
-		.unwrap();
-	tx.commit().await.unwrap();
+	record_bare_node(&rig, placed.fence.pod_id, "worker").await;
 	assert_eq!(
 		recorded_node(&rig, placed.fence.pod_id).await,
 		json!("worker")
@@ -808,4 +813,55 @@ async fn a_bare_node_record_learns_its_node_object_but_never_a_boot(
 	*reply.lock().unwrap() = inventory("replacement", "boot-4");
 	observations::poll(&rig.store).await.unwrap();
 	assert_eq!(rig.slot(layer).await.pod.unwrap().state, PodState::Lost);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_replayed_bare_node_loss_never_retires_a_bare_record_beside_an_inventory(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let reply = Arc::new(Mutex::new(Value::Null));
+	let endpoint = observation_runner(reply.clone()).await;
+	let rig = Rig::new(&db, Some(&endpoint)).await;
+	let (layer, placed) = rig.place(rig.task().await).await;
+	let pod = json!({
+		"pod_id":placed.fence.pod_id,"task_layer_id":layer,
+		"pod_generation":placed.fence.pod_generation,"task_generation":placed.fence.task_generation,
+		"uid":"a","node":"worker","ready":true,"claim_uid":"a"
+	});
+	let inventory = |pods| {
+		complete_snapshot(
+			Utc::now().timestamp(),
+			pods,
+			vec![json!({"claim_uid":"a"})],
+			vec![json!({"name":"worker","uid":"node-object","boot_id":"boot-2"})],
+		)
+	};
+	*reply.lock().unwrap() = inventory(vec![pod]);
+	observations::poll(&rig.store).await.unwrap();
+	record_bare_node(&rig, placed.fence.pod_id, "worker").await;
+	// The Pod is not listed, so its own report cannot rename the record
+	// first. A name-only loss the Runner replays may be about an earlier
+	// boot than the one this sandbox runs on; the inventory lists the node.
+	let mut next = inventory(Vec::new());
+	next["observations"] = json!([Observation {
+		pod_id: None,
+		task_layer_id: None,
+		pod_generation: None,
+		task_generation: None,
+		observed_at: Utc::now(),
+		kind: ObservationKind::NodeGone {
+			node: "worker".into(),
+			uid: None,
+			boot_id: None,
+		},
+	}]);
+	*reply.lock().unwrap() = next;
+	observations::poll(&rig.store).await.unwrap();
+	assert_eq!(rig.slot(layer).await.pod.unwrap().state, PodState::Running);
+	assert_eq!(
+		recorded_node(&rig, placed.fence.pod_id).await,
+		json!("worker")
+	);
 }
