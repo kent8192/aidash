@@ -170,7 +170,10 @@ impl Pool {
 	) -> Result<T> {
 		self.operation(scope, || async {
 			let mut tx = self.begin(scope).await?;
-			let value = match borrowed(work(&mut tx)).await {
+			// Invoke the higher-ranked callback inside the task-local scope.
+			// Keeping its future inside the async block also preserves Send for
+			// callbacks that capture short-lived request data.
+			let value = match borrowed(async { work(&mut tx).await }).await {
 				Ok(value) => value,
 				Err(cause) => {
 					if let Err(error) = tx.rollback().await {
@@ -196,8 +199,11 @@ impl Pool {
 			lease
 				.handle()
 				.atomic(async |tx| {
-					super::scope::enter(tx, scope).await?;
-					borrowed(work(tx)).await
+					borrowed(async {
+						super::scope::enter(tx, scope).await?;
+						work(tx).await
+					})
+					.await
 				})
 				.await
 		})
@@ -215,8 +221,11 @@ impl Pool {
 			lease
 				.handle()
 				.atomic_write(async |tx| {
-					super::scope::enter(tx, scope).await?;
-					borrowed(work(tx)).await
+					borrowed(async {
+						super::scope::enter(tx, scope).await?;
+						work(tx).await
+					})
+					.await
 				})
 				.await
 		})
