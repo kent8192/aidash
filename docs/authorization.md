@@ -585,6 +585,18 @@ A running command or Live preview is checked between boundaries too (ADR 0116). 
 
 Each worker boundary reloads and locks the current policy, credential, grant, thread ownership and relevant catalog approvals. Its decision audits commit before model/tool effects start. Revocations wait for an in-flight boundary to finish, then prevent the next boundary. Such an Authority Change waits at most `AIDASH_POLICY_WAIT_SECONDS`, 10 by default, and new work in the Tenant waits behind it meanwhile. If running work does not finish in time, it answers `503` with `{"error":"POLICY_BUSY"}`, `Retry-After` and `x-aidash-policy-busy`, nothing is applied, and the same request can be sent again, with the same `expected_revision`. For three times that limit afterwards, further changes in the Tenant are refused at once. Stopping work never waits. See [ADR 0121](adr/0121-an-authority-change-raises-a-flag-and-new-work-checks-it-at-its-entrance.md). A denied or revoked execution pauses while retaining phase, context and pending tool cursor. Restoring permissions and resuming continues the saved operation under a fresh check. A fresh credential for the original root subject can replace an expired/revoked grant credential through resume; the agent chain remains unchanged. Authorized cancellation can clean up after revocation without new model or tool calls.
 
+### Authority during a Tool Batch
+
+A [Tool Batch](adr/0010-tool-batches-share-one-authority-lease.md) keeps one Run authority lease through ordered adoption. A call waiting for a tool slot inside an admitted batch can still start while an Authority Change waits. Its lease protects it until the step ends. The next batch in the same model response needs fresh authority. A change that exceeds its wait limit leaves the policy in place.
+
+The [batch executor](../crates/aidash-harness/src/agent.rs) journals the entire batch before dispatch. A `STARTED` row alone cannot tell whether a call reached the tool. On recovery the worker checks current authority even for a saved result. It preserves completed records, withholds revoked content from the model and the Home, and adopts the permitted results and ordinary call errors together in call order. An Authority Pause prevents adoption.
+
+Replacing the lease requires the executor to reject new calls under a retiring grant and confirm that every earlier execution under that grant has ended. The current executors provide narrower guarantees.
+
+- [Working Area and Skill calls](../crates/aidash-domain/src/tool/concurrency.rs) use [inner transactions](../server/src/apps/identity/services/execution.rs) under the worker's lease. Their resource generations and revisions describe the data. A file read can fetch bytes from storage, and loading a Skill can update its loaded markers.
+- The [Runner](../runner/execution_pod.py) can stop a command or seal a Run against late commands. The [placement fence](../crates/aidash-domain/src/scratch/execution_pod.rs) identifies a Pod and Task. A Run seal cannot retire one grant and admit another for that Run. An [operation marked withdrawn](../crates/aidash-application/src/capabilities/withdrawal.rs) can still be awaiting confirmation of termination.
+- [HTTP and MCP tools](../crates/aidash-integrations/src/tools.rs) send arguments outside the worker even for reads. A timeout or a closed client session supplies no proof that the service stopped processing them.
+
 ### What the decision history records
 
 An Authorization Decision is not an access log: a missing row does not mean a read was not checked (ADR 0116).
