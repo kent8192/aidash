@@ -17,6 +17,39 @@ SPEC.loader.exec_module(PARTITIONS)
 
 
 class RustPartitionCoverageTests(unittest.TestCase):
+    def test_peer_handoffs_run_alone_without_hiding_a_failure_or_skipping_other_cases(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            binary = Path(temporary) / "conducted_scenarios-1234"
+            binary.write_text("""#!/usr/bin/env python3
+import os, sys
+if "--list" in sys.argv:
+    for case in [
+        "after", "before", "node_handoff_team::case_1", "node_handoff_team::case_2",
+        "topology::a_named_node_seat_runs_the_receivers_visible_agent",
+    ]:
+        print(f"scenarios::{case}: test")
+else:
+    assert sys.argv[1] == "--exact"
+    print(os.environ["RUST_TEST_THREADS"], *sys.argv[2:])
+    if "scenarios::node_handoff_team::case_1" in sys.argv or "scenarios::before" in sys.argv:
+        sys.exit(101)
+""")
+            binary.chmod(0o755)
+            for shard, ordinary in (("1", "after"), ("2", "before")):
+                completed = subprocess.run(
+                    ["python3", ROOT / "scripts/rust-test-shard.py", binary],
+                    env={**os.environ, "RUST_TEST_THREADS": "2", "AIDASH_RUST_TEST_SHARD": shard},
+                    text=True, capture_output=True, check=False,
+                )
+                self.assertEqual(completed.returncode, 101, completed.stderr)
+                peers = f"1 scenarios::node_handoff_team::case_{shard}"
+                if shard == "1":
+                    peers += " scenarios::topology::a_named_node_seat_runs_the_receivers_visible_agent"
+                self.assertEqual(completed.stdout.splitlines()[1:], [
+                    peers,
+                    f"2 scenarios::{ordinary}",
+                ])
+
     def test_server_partition_records_dependency_hits_without_running_its_tests(self):
         # Arrange: the server exercises both branches of a production dependency.
         with tempfile.TemporaryDirectory(prefix="aidash-coverage-contract-", dir="/tmp") as temporary:
