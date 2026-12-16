@@ -1324,26 +1324,30 @@ pub(crate) fn pinned_system_declarations(
 		.collect())
 }
 
-/// Keep one Deployment's declarations for a whole Catalog read, even if another
-/// Deployment uses the shared cache between its database queries.
+/// Share immutable declarations across reads. Interleaved peer requests must
+/// not rebuild the entire catalog for each dependency when Deployments alternate.
 pub(crate) fn pinned_system_catalog(node: &str) -> Result<Arc<[aidash_domain::registry::Entry]>> {
+	use std::collections::VecDeque;
+
+	// Bound retained catalogs while accommodating two concurrent peer pairs.
+	const MAX_DEPLOYMENTS: usize = 4;
 	type Declarations = (String, Arc<[aidash_domain::registry::Entry]>);
-	static DECLARATIONS: std::sync::Mutex<Option<Declarations>> = std::sync::Mutex::new(None);
+	static DECLARATIONS: std::sync::Mutex<VecDeque<Declarations>> =
+		std::sync::Mutex::new(VecDeque::new());
 
 	let mut cache = DECLARATIONS.lock().expect("system declaration cache lock");
-	if cache
-		.as_ref()
-		.is_none_or(|(cached_node, _)| cached_node != node)
-	{
-		let validation = registry_validation();
-		let entries =
-			aidash_application::registry::system::pinned_declarations(&validation, node)?.collect();
-		*cache = Some((node.to_owned(), entries));
+	if let Some((_, entries)) = cache.iter().find(|(deployment, _)| deployment == node) {
+		return Ok(Arc::clone(entries));
 	}
-	let (_, entries) = cache
-		.as_ref()
-		.expect("system declarations for this Deployment");
-	Ok(Arc::clone(entries))
+
+	let validation = registry_validation();
+	let entries = aidash_application::registry::system::pinned_declarations(&validation, node)?
+		.collect::<Arc<[_]>>();
+	if cache.len() == MAX_DEPLOYMENTS {
+		cache.pop_front();
+	}
+	cache.push_back((node.to_owned(), Arc::clone(&entries)));
+	Ok(entries)
 }
 
 struct NativeCoreToolCatalog;
