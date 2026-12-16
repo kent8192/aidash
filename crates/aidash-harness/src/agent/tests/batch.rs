@@ -297,7 +297,7 @@ struct Desk {
 	starts: Mutex<Vec<String>>,
 	finishes: Mutex<Vec<(String, Value)>>,
 	saves: Mutex<Vec<(String, Run)>>,
-	reports: Mutex<Vec<String>>,
+	reports: Mutex<Vec<(String, Value)>>,
 	/// Whether this test expects lease suspension and resumption. Only tests
 	/// exercising those boundaries opt in and check the ordered `lease:` events.
 	releases: std::sync::atomic::AtomicBool,
@@ -382,7 +382,7 @@ impl Bench {
 		let saves = self.0.saves.lock().unwrap();
 		saves.iter().map(|(event, _)| event.clone()).collect()
 	}
-	fn reports(&self) -> Vec<String> {
+	fn reports(&self) -> Vec<(String, Value)> {
 		self.0.reports.lock().unwrap().clone()
 	}
 }
@@ -924,9 +924,13 @@ impl ExecutionHome for Bench {
 	async fn abandon_unassigned(&self, _parent: Uuid, _ids: &[Uuid]) -> Result<Vec<Uuid>> {
 		unexpected("ExecutionHome.abandon_unassigned")
 	}
-	async fn report(&self, key: &str, kind: &str, _data: Value) -> Result<()> {
+	async fn report(&self, key: &str, kind: &str, data: Value) -> Result<()> {
 		assert_eq!(kind, "remote.tool.completed");
-		self.0.reports.lock().unwrap().push(key.into());
+		self.0
+			.reports
+			.lock()
+			.unwrap()
+			.push((key.into(), data["result"].clone()));
 		Ok(())
 	}
 	async fn response_message(
@@ -1323,8 +1327,8 @@ async fn out_of_order_finishes_are_adopted_in_call_order() {
 	assert_eq!(
 		bench.reports(),
 		[
-			format!("{}:tool", key(&run, 0)),
-			format!("{}:tool", key(&run, 1))
+			(format!("{}:tool", key(&run, 0)), read("p0")),
+			(format!("{}:tool", key(&run, 1)), read("p1"))
 		]
 	);
 	assert_eq!(bench.status(&key(&run, 0)), ("COMPLETED", Some(read("p0"))));
@@ -1550,6 +1554,129 @@ async fn cancellation_during_a_batch_drops_calls_and_adopts_nothing() {
 	assert!(adopted(&run).is_empty());
 	assert_eq!(bench.status(&key(&run, 0)).0, "STARTED");
 	assert_eq!(bench.status(&key(&run, 1)).0, "STARTED");
+}
+
+#[rstest]
+#[case::run_cancelled(true)]
+#[case::worker_deadline(false)]
+#[tokio::test]
+async fn interruption_with_saved_running_and_queued_reads_preserves_the_batch(
+	#[case] cancelled: bool,
+) {
+	// Two slots are available. Call 0 stays in flight. Call 2 cannot enter
+	// until call 1 has saved its result and returned its slot.
+	let slots = ToolSlots::new(5);
+	let mut occupied = Vec::new();
+	for _ in 0..3 {
+		occupied.push(slots.acquire().await.unwrap());
+	}
+	let reached = Arc::new(Notify::new());
+	let lab = Lab::new({
+		let reached = reached.clone();
+		move |_, call| {
+			if call.path == "p2" {
+				reached.notify_one();
+			}
+			async move {
+				match call.path.as_str() {
+					"p0" | "p2" => std::future::pending().await,
+					_ => Ok(read(&call.path)),
+				}
+			}
+			.boxed()
+		}
+	});
+	let (bench, mut run) = bench(&lab, &["file_read"; 5], 5, Some(slots.clone()));
+	{
+		let step = advance(&bench, &mut run);
+		tokio::pin!(step);
+		tokio::select! {
+			() = reached.notified() => {}
+			result = &mut step => panic!("batch ended before the interruption: {result:?}"),
+		}
+		assert_eq!(lab.in_flight.load(SeqCst), 2);
+		assert_eq!(lab.events("admit"), ["p0", "p1", "p2", "p3", "p4"]);
+		if cancelled {
+			lab.cancel.send_replace(true);
+			assert!(
+				matches!(step.await, Err(Error::Conflict(message)) if message.contains("cancelled"))
+			);
+		} else {
+			// Expire the worker only once the mixed state is observable.
+			assert!(tokio::time::timeout(Duration::ZERO, step).await.is_err());
+		}
+	}
+	assert_eq!(progress(&run), (0, Some(5)));
+	assert_eq!(lab.dropped.load(SeqCst), 2);
+	assert_eq!(lab.in_flight.load(SeqCst), 0);
+	assert_eq!(lab.events("dispatch"), keys(&run, 0..3));
+	assert_eq!(bench.finished(), keys(&run, [1]));
+	assert_eq!(bench.status(&key(&run, 1)), ("COMPLETED", Some(read("p1"))));
+	for index in [0, 2, 3, 4] {
+		assert_eq!(bench.status(&key(&run, index)), ("STARTED", None));
+	}
+	assert!(bench.saved().is_empty());
+	assert!(bench.reports().is_empty());
+	assert!(adopted(&run).is_empty());
+	// Neither a dropped call nor a queued waiter can retain a Node slot.
+	for _ in 0..2 {
+		occupied.push(
+			tokio::time::timeout(RENDEZVOUS, slots.acquire())
+				.await
+				.unwrap()
+				.unwrap(),
+		);
+	}
+	drop(occupied);
+	if cancelled {
+		return;
+	}
+
+	// A policy refusal on the saved read must pause the whole batch before
+	// resending or reporting anything. Its completed record stays intact.
+	bench.refuse("call-1");
+	let mut paused = bench.admitted_run();
+	let refusal = pause_of(advance(&bench, &mut paused).await);
+	assert_eq!(refusal.call.unwrap().key, key(&run, 1));
+	assert_eq!(bench.admitted(), [keys(&run, 0..5)]);
+	assert_eq!(lab.events("dispatch"), keys(&run, 0..3));
+	assert!(bench.reports().is_empty());
+	assert!(adopted(&paused).is_empty());
+	assert!(bench.saved().is_empty());
+
+	// On re-entry ordinary call denials can be adopted. Only the last
+	// queued read is still permitted.
+	bench.0.refused.lock().unwrap().clear();
+	for index in 0..4 {
+		bench.deny(&format!("call-{index}"));
+	}
+	let mut resumed = bench.admitted_run();
+	advance(&bench, &mut resumed).await.unwrap();
+	assert_eq!(lab.events("dispatch"), keys(&run, [0, 1, 2, 4]));
+	assert!(lab.events("invoke").is_empty());
+	assert_eq!(bench.status(&key(&run, 1)), ("COMPLETED", Some(read("p1"))));
+	let mut results = Vec::new();
+	for index in 0..4 {
+		let denial = json!({"error":format!("call-{index} revoked")});
+		if index != 1 {
+			assert_eq!(
+				bench.status(&key(&run, index)),
+				("COMPLETED", Some(denial.clone()))
+			);
+		}
+		results.push((index, denial));
+	}
+	results.push((4, read("p4")));
+	assert_eq!(adopted(&resumed), expected(&results));
+	assert_eq!(progress(&resumed), (5, None));
+	assert_eq!(bench.saved(), ["execution.tool_recorded"]);
+	assert_eq!(
+		bench.reports(),
+		results
+			.into_iter()
+			.map(|(index, result)| (format!("{}:tool", key(&run, index)), result))
+			.collect::<Vec<_>>()
+	);
 }
 
 #[tokio::test]
