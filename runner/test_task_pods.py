@@ -653,7 +653,11 @@ class TaskPodTests(TestCase):
 
         before = status()
         self.assertEqual(before['precondition'], {'claim_uid': claim['metadata']['uid'], 'receipt': None})
-        first = dict(request, precondition=before['precondition'])
+        first = dict(request, wipe_ticket={'ticket': request['wipe_ticket'], **before['precondition']})
+        # A guarded request cannot be silently downgraded by an older Runner
+        # that accepts only decimal ticket strings.
+        with self.assertRaises(ValueError):
+            clear(dict(request, wipe_ticket={'ticket': '9', 'claim_uid': claim['metadata']['uid']}))
         self.assertEqual(clear(first), {'cleared': True})
         # Lose the response, restart the Runner, then deliver a duplicate.
         manager = TaskPods(cluster)
@@ -662,8 +666,8 @@ class TaskPodTests(TestCase):
 
         # Ticket equality is meaningful even across transaction ID wrap.
         request['wipe_ticket'] = '7'
-        second = dict(request, precondition=status()['precondition'])
-        self.assertEqual(second['precondition']['receipt'], '4294967290')
+        second = dict(request, wipe_ticket={'ticket': '7', **status()['precondition']})
+        self.assertEqual(second['wipe_ticket']['receipt'], '4294967290')
         self.assertEqual(clear(second), {'cleared': True})
         with self.assertRaisesRegex(ExecutionPodError, 'Thread wipe'):
             clear(first)
@@ -685,9 +689,9 @@ class TaskPodTests(TestCase):
         row = binding()
         claim = cluster.claim(row)
         thread = str(uuid4())
-        request = dict(placement=row, thread_id=thread, wipe_ticket='17',
+        request = dict(placement=row, thread_id=thread,
                        settings={'scratch_space_id': row['scratch_space_id']},
-                       precondition={'claim_uid': claim['metadata']['uid'], 'receipt': None})
+                       wipe_ticket={'ticket': '17', 'claim_uid': claim['metadata']['uid'], 'receipt': None})
 
         def competing_write(*_):
             claim['metadata']['annotations'] = {THREAD_WIPE + thread: '21'}
