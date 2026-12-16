@@ -683,7 +683,6 @@ async fn member_details(
 	team: &Saved,
 	attempts: &BTreeMap<Uuid, (Task, Option<Uuid>)>,
 	runs: &BTreeMap<Uuid, aidash_domain::RunMetadata>,
-	root_creators: &[String],
 	sources: &mut Option<Box<PlanSources>>,
 	silent_node: &mut Option<String>,
 ) -> Result<Vec<Value>> {
@@ -708,15 +707,12 @@ async fn member_details(
 			.into_iter()
 			.chain([card, task.thread_id])
 			.collect();
-		let isolated: Vec<String> = read_threads.iter().map(Uuid::to_string).collect();
 		let mut reader = access
 			.publisher_view(access.identity.clone(), access.subjects.clone())
 			.await?;
 		reader.context = json!({
 			"thread_id": root,
 			"subnode_read_threads": read_threads,
-			"isolated_subnode_creators": root_creators,
-			"isolated_subnode_threads": isolated,
 		});
 		// Each member has a new publication authority. Only move raw rows and reachability back
 		// to the caller. Cancellation or error drops them with the view.
@@ -823,11 +819,28 @@ pub(crate) async fn view_for_conductor(
 	view_for_conductor_with_timeout(access, thread, WHOLE_READ_TIMEOUT).await
 }
 
+// A timeout drops the read future. Restore the caller's authority context
+// on that path as well as on success, failure and external cancellation.
+struct PlanRead<'a> {
+	access: &'a mut Access,
+	original: Value,
+}
+impl Drop for PlanRead<'_> {
+	fn drop(&mut self) {
+		self.access.context = self.original.take();
+	}
+}
+
 pub(crate) async fn view_for_conductor_with_timeout(
 	access: &mut Access,
 	thread: Uuid,
 	timeout: std::time::Duration,
 ) -> Result<TaskPlanSnapshot> {
+	let read = PlanRead {
+		original: access.context.clone(),
+		access,
+	};
+	let access = &mut *read.access;
 	let (snapshot, silent_node) =
 		run_with_read_timeout(timeout, "Task Plan read timed out", async {
 			maybe_force_timeout(&mut **access.tx, thread).await?;
@@ -838,8 +851,7 @@ pub(crate) async fn view_for_conductor_with_timeout(
 				&access.journal_cache,
 			)
 			.await?;
-			let previous_context = if access.inherited_lease {
-				let prev = access.context.clone();
+			if access.inherited_lease {
 				let mut threads: Vec<Uuid> = state.subnodes.values().copied().collect();
 				for subnode in state.subnodes.values() {
 					threads.extend(super::teams::delivery_proof_threads(access, *subnode).await?);
@@ -866,15 +878,8 @@ pub(crate) async fn view_for_conductor_with_timeout(
 				threads.sort_unstable();
 				threads.dedup();
 				access.context["subnode_read_threads"] = json!(threads);
-				Some(prev)
-			} else {
-				None
-			};
-			let result = Box::pin(view_state(access, thread, state, teams)).await;
-			if let Some(prev) = previous_context {
-				access.context = prev;
 			}
-			result
+			Box::pin(view_state(access, thread, state, teams)).await
 		})
 		.await?;
 	if let Some(node) = silent_node {
@@ -929,11 +934,6 @@ async fn view_state(
 		let attempts =
 			goals::member_attempts(&mut **access.tx, &access.identity.tenant, ids).await?;
 		let runs = batch_member_runs(&mut **access.tx, &run_ids).await?;
-		let creators = if state.subnodes.is_empty() {
-			Vec::new()
-		} else {
-			root_creators(&mut **access.tx, thread).await?
-		};
 		if let Some(entries) = projection
 			.fields
 			.get_mut("plan")
@@ -949,7 +949,6 @@ async fn view_state(
 							&teams[&card],
 							&attempts,
 							&runs,
-							&creators,
 							&mut sources,
 							&mut silent_node,
 						))
@@ -1040,15 +1039,6 @@ async fn project_with_status(
 			.proposals
 			.retain(|proposal| proposal.author == access.identity.subject);
 	}
-	let need_results = state
-		.results
-		.iter()
-		.any(|result| owner || state.subnodes.contains_key(&result.task));
-	let root_creators = if need_results {
-		root_creators(&mut **access.tx, thread).await?
-	} else {
-		Vec::new()
-	};
 	let mut visible_results = Vec::new();
 	for result in std::mem::take(&mut state.results) {
 		if !owner && !state.subnodes.contains_key(&result.task) {
@@ -1059,7 +1049,6 @@ async fn project_with_status(
 				match result_visible(
 					access,
 					thread,
-					&root_creators,
 					state.subnodes.get(&result.task).copied(),
 					&message,
 					sources,
@@ -1135,47 +1124,14 @@ async fn visible_cards(
 		.visible)
 }
 
-async fn root_creators(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<Vec<String>> {
-	let ids: Vec<Uuid> = crate::database::native::query_scalar(
-		&Query::select()
-			.column(Alias::new("id"))
-			.from(Alias::new("task_executions"))
-			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_all(tx)
-	.await?;
-	Ok(ids.into_iter().map(|id| id.to_string()).collect())
-}
-
-fn enter_subnode_isolation(
-	access: &mut Access,
-	root_creators: &[String],
-	isolated_threads: impl IntoIterator<Item = Uuid>,
-) -> serde_json::Value {
-	let previous = access.context.clone();
-	let isolated: BTreeSet<String> = isolated_threads
-		.into_iter()
-		.map(|id| id.to_string())
-		.collect();
-	access.context["isolated_subnode_creators"] = json!(root_creators);
-	access.context["isolated_subnode_threads"] = json!(isolated.into_iter().collect::<Vec<_>>());
-	previous
-}
-
 async fn visible_cards_checked(
 	access: &mut Access,
-	thread: Uuid,
+	_thread: Uuid,
 	cards: &BTreeMap<String, Uuid>,
 	teams: Option<&Teams>,
 ) -> Result<CheckedCards> {
 	let mut visible = BTreeSet::new();
 	let mut silent_node = None;
-	let root_creators = if cards.is_empty() {
-		Vec::new()
-	} else {
-		root_creators(&mut **access.tx, thread).await?
-	};
 	for (id, card) in cards {
 		access.begin_row();
 		let thread_outcome = access.allowed(*card, "thread.read").await;
@@ -1244,15 +1200,6 @@ async fn visible_cards_checked(
 		)
 		.fetch_all(&mut **access.tx)
 		.await?;
-		let previous_context = enter_subnode_isolation(
-			access,
-			&root_creators,
-			tasks
-				.iter()
-				.map(|task| task.thread_id)
-				.chain(runs.iter().map(|run| run.thread_id))
-				.chain(std::iter::once(*card)),
-		);
 		let checked_outcome: Result<(_, _)> = async {
 			let mut task_status = std::collections::HashMap::with_capacity(tasks.len());
 			for task in &tasks {
@@ -1269,7 +1216,6 @@ async fn visible_cards_checked(
 			Ok((task_status, run_status))
 		}
 		.await;
-		access.context = previous_context;
 		let (task_status, run_status) = checked_outcome?;
 		let mut card_visible = false;
 		let mut record = |status: &RowVisibility| match status {
@@ -1474,7 +1420,6 @@ async fn source(access: &mut Access, id: Uuid) -> Result<Message> {
 async fn result_visible(
 	access: &mut Access,
 	root: Uuid,
-	root_creators: &[String],
 	subnode: Option<Uuid>,
 	message: &Message,
 	sources: &mut Option<Box<PlanSources>>,
@@ -1489,16 +1434,9 @@ async fn result_visible(
 		if let Some(card) = subnode {
 			threads.push(card);
 		}
-		let isolated: Vec<String> = subnode
-			.into_iter()
-			.chain(std::iter::once(message.thread_id))
-			.map(|id| id.to_string())
-			.collect();
 		reader.context = json!({
 			"thread_id": root,
 			"subnode_read_threads": threads,
-			"isolated_subnode_creators": root_creators,
-			"isolated_subnode_threads": isolated,
 		});
 		let thread = reader.thread(message.thread_id).await?;
 		Ok(reader.decide(&thread, "thread.read").await? && reader.message_visible(message).await?)
@@ -1551,7 +1489,7 @@ pub(super) async fn confirm(
 		));
 	}
 	if !matches!(
-		result_visible(access, run.thread_id, &[], None, &message, &mut None).await?,
+		result_visible(access, run.thread_id, None, &message, &mut None).await?,
 		crate::authorization::access::RowVisibility::Visible
 	) {
 		return Err(Error::Forbidden);
@@ -1756,7 +1694,7 @@ async fn evidence(
 		let message = source(access, record.version).await?;
 		if message.thread_id != record.thread
 			|| !matches!(
-				result_visible(access, root, &[], None, &message, &mut None).await?,
+				result_visible(access, root, None, &message, &mut None).await?,
 				crate::authorization::access::RowVisibility::Visible
 			) {
 			return Err(Error::Forbidden);
