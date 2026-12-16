@@ -170,7 +170,7 @@ async fn admit_task(f: &Federation, token: &str, task: Uuid) {
 		.clone()
 		.post(format!("{}/api/tasks/{task}/claim", f.config.endpoint))
 		.bearer_auth(token)
-		.json(&json!({"revision":0,"agent":{"id":"research","version":"1.0.0"}}))
+		.json(&json!({"revision":0,"agent":{"id":"activation","version":"1.0.0"}}))
 		.send()
 		.await
 		.unwrap();
@@ -295,14 +295,24 @@ async fn activations(f: &Federation, id: Uuid) -> Value {
 	.unwrap()
 }
 async fn complete(f: &Federation, id: Uuid) {
+	// Avoid reconstructing the full immutable context on every 20 ms poll.
+	// Verify completion with the same domain read as the timeout diagnostic.
+	let query = Query::select()
+		.column(a("phase"))
+		.from(a("task_executions"))
+		.and_where(Expr::col(a("id")).eq(Expr::value(id)))
+		.to_string(PostgresQueryBuilder);
 	let start = Instant::now();
-
 	loop {
-		let run = f.store.run(&TEST_FIXTURE, id).await.unwrap();
-		if run.phase().as_str() == "COMPLETED" {
-			break;
-		}
-		if start.elapsed() >= Duration::from_secs(20) {
+		let phase: String = sqlx::query_scalar(&query)
+			.fetch_one(f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+		if phase == "COMPLETED" || start.elapsed() >= Duration::from_secs(20) {
+			let run = f.store.run(&TEST_FIXTURE, id).await.unwrap();
+			if run.phase().as_str() == "COMPLETED" {
+				break;
+			}
 			panic!(
 				"did not complete: {run:?}; activations: {}",
 				activations(f, id).await
@@ -1994,6 +2004,23 @@ fn prepared_activation(
 			label == "ordering" || label == "area",
 		)
 		.await;
+		// Keep the measured workload fixed as release Skills and default tools
+		// grow. These process scenarios only request a model reply or task_wait.
+		let f = &runtime.federation;
+		let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+		let mut agent = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
+		agent.id = "activation".into();
+		agent.binding_normalization = None;
+		agent.config["bindings"] = json!([]);
+		agent.config["remove_default"] = json!(
+			aidash_domain::registry::bindings::DEFAULT_TOOLS
+				.iter()
+				.copied()
+				.filter(|name| *name != "task_wait")
+				.collect::<Vec<_>>()
+		);
+		f.registry.register(&tenant, agent.clone()).await.unwrap();
+		common::approve_agent(f, "acme", &agent).await;
 		let settings = Settings {
 			namespace: runtime.schema.clone(),
 			..Default::default()
