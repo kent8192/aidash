@@ -1190,6 +1190,7 @@ async fn semantic_search_accounts_for_provenance_before_calling_the_provider(
 enum SwitchScenario {
 	Normal,
 	LostReply,
+	CompetingAnswers,
 	Delayed,
 }
 
@@ -1197,6 +1198,7 @@ enum SwitchScenario {
 #[case::normal(SwitchScenario::Normal)]
 #[case::lost_paid_reply(SwitchScenario::LostReply)]
 #[case::delayed_provider_releases_job(SwitchScenario::Delayed)]
+#[case::competing_answers_after_admin_turnover(SwitchScenario::CompetingAnswers)]
 #[tokio::test]
 async fn tenant_embedding_switch_preserves_search_until_the_replacement_is_ready(
 	#[case] scenario: SwitchScenario,
@@ -1324,7 +1326,10 @@ async fn tenant_embedding_switch_preserves_search_until_the_replacement_is_ready
 	assert_eq!(before["matches"][0]["entry_id"], entry["id"]);
 
 	let sent = fault.requests();
-	let lose_reply = scenario == SwitchScenario::LostReply;
+	let lose_reply = matches!(
+		scenario,
+		SwitchScenario::LostReply | SwitchScenario::CompetingAnswers
+	);
 	if lose_reply {
 		// The provider has received the billable input but returns no usable vector.
 		fault.set(Fault::Malformed);
@@ -1361,6 +1366,7 @@ async fn tenant_embedding_switch_preserves_search_until_the_replacement_is_ready
 		// The administrator who chose the switch has since lost tenant.update.
 		// The source authority for the active index stays intact.
 		policy["subjects"]["successor"] = json!({"kind":"user"});
+		policy["subjects"]["reviewer"] = json!({"kind":"user"});
 		policy["policies"].as_array_mut().unwrap().push(json!({
 			"id":"former-admin","effect":"deny","subjects":{"ids":["alice"]},
 			"actions":["tenant.update"],"resources":{"kinds":["tenant"]}
@@ -1379,7 +1385,59 @@ async fn tenant_embedding_switch_preserves_search_until_the_replacement_is_ready
 		assert_eq!(status, 200, "{still_held}");
 		assert_eq!(still_held["retry"], held["retry"]);
 		fault.clear();
-		let (status, accepted) = admin.send("PUT", path, approval.clone()).await;
+		let (status, accepted) = if scenario == SwitchScenario::CompetingAnswers {
+			let reviewer = common::BrowserMapping::new(&f, "acme", "reviewer").await;
+			let mut decline = approval.clone();
+			decline["retry"]["decision"] = json!("decline");
+			let (approved, declined) = tokio::join!(
+				admin.send("PUT", path, approval.clone()),
+				reviewer.send("PUT", path, decline.clone())
+			);
+			assert!(
+				matches!((approved.0, declined.0), (200, 409) | (409, 200)),
+				"{approved:?} {declined:?}"
+			);
+			assert_eq!(reviewer.send("PUT", path, decline).await.0, 409);
+			let (status, current) = admin.send("GET", path, Value::Null).await;
+			assert_eq!(status, 200, "{current}");
+			assert!(current["retry"].is_null());
+			assert_eq!(current["settings"]["active"], old);
+			use reinhardt::query::{
+				Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+			};
+			let attempt: Uuid = serde_json::from_value(held["retry"]["attempt"].clone()).unwrap();
+			let sql = Query::select()
+				.columns(["decision", "decided_by"].map(Alias::new))
+				.from(Alias::new("embedding_attempts"))
+				.and_where(Expr::col("id").eq(Expr::value(attempt)))
+				.to_string(PostgresQueryBuilder);
+			let recorded: (String, String) = sqlx::query_as(&sql)
+				.fetch_one(f.store.pool.fixture_driver())
+				.await
+				.unwrap();
+			if declined.0 == 200 {
+				assert_eq!(recorded, ("decline".into(), "reviewer".into()));
+				assert_eq!(current["settings"], declined.1["settings"]);
+				assert!(current["settings"]["pending"].is_null());
+				assert_eq!(
+					current["settings"]["revision"],
+					revision.as_i64().unwrap() + 1
+				);
+				assert_eq!(admin.send("PUT", path, approval).await.0, 409);
+				assert_eq!(fault.requests(), sent + 1);
+				let (status, after) = search(&app, &token, thread).await;
+				assert_eq!(status, 200, "{after}");
+				assert_eq!(after["model_version"], "1");
+				assert_eq!(after["matches"][0]["entry_id"], entry["id"]);
+				dispose(f, &url, &schema).await;
+				return;
+			}
+			assert_eq!(recorded, ("approve".into(), "successor".into()));
+			assert_eq!(current["settings"], confirmed["settings"]);
+			approved
+		} else {
+			admin.send("PUT", path, approval.clone()).await
+		};
 		assert_eq!(status, 200, "{accepted}");
 		assert!(accepted["retry"].is_null());
 		assert_eq!(admin.send("PUT", path, approval).await.0, 409);
@@ -1434,6 +1492,10 @@ async fn tenant_embedding_switch_preserves_search_until_the_replacement_is_ready
 			let (status, current) = admin.send("GET", path, Value::Null).await;
 			assert_eq!(status, 200, "{current}");
 			assert_eq!(current["settings"], confirmed["settings"]);
+			let (status, during) = search(&app, &token, thread).await;
+			assert_eq!(status, 200, "{during}");
+			assert_eq!(during["model_version"], "1");
+			assert_eq!(during["matches"][0]["entry_id"], entry["id"]);
 			fault.release.notify_one();
 		}
 		loop {
@@ -1454,7 +1516,15 @@ async fn tenant_embedding_switch_preserves_search_until_the_replacement_is_ready
 		switched.expect("the replacement finished")["settings"]["active"],
 		replacement
 	);
-	assert_eq!(fault.requests(), sent + if lose_reply { 2 } else { 1 });
+	// The delayed case includes one search against the still-active model.
+	assert_eq!(
+		fault.requests(),
+		sent + if scenario == SwitchScenario::Normal {
+			1
+		} else {
+			2
+		}
+	);
 	let (status, after) = search(&app, &token, thread).await;
 	assert_eq!(status, 200, "{after}");
 	assert_eq!(after["model_version"], "2");

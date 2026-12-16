@@ -1,0 +1,671 @@
+//! Real PostgreSQL transactions, the semantic worker and an HTTP embedding endpoint.
+//! Stop between preparation and activation to control the order of competing writes.
+use super::*;
+use crate::{
+	apps::{
+		drives::repository::publish_test_file,
+		execution::test_database::{DatabaseFixture, database},
+		identity::services::embedding_settings_command,
+		knowledge::repositories::fixture::{administrator, bounds, reference, setup_endpoint},
+	},
+	authorization::{Authorization, access::Access, identity::Actor},
+	semantic::{self, PutEntry, Source, service},
+};
+use aidash_application::embedding::default_embedding;
+use aidash_domain::memory::Bounds;
+use reinhardt::test::{
+	fixtures::server::{TestServerGuard, test_server_guard},
+	stub::StubRouter,
+};
+use rstest::rstest;
+use serde_json::Value;
+use std::sync::{
+	Arc,
+	atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+use tokio::sync::Notify;
+
+const TENANT: &str = "acme";
+
+#[derive(Default)]
+struct Provider {
+	count: AtomicUsize,
+	delay: AtomicBool,
+	accepted: Notify,
+	release: Notify,
+}
+
+struct Fixture {
+	store: Store,
+	thread: Uuid,
+	actor: Actor,
+	original: Index,
+	source: semantic::Entry,
+	revision: i64,
+	provider: Arc<Provider>,
+	_server: TestServerGuard,
+}
+
+fn document(text: &str, expected_revision: i64) -> PutEntry {
+	PutEntry {
+		key: "handbook".into(),
+		expected_revision,
+		source: Source::Memory { text: text.into() },
+		agent: None,
+		metadata: json!({}),
+	}
+}
+
+impl Fixture {
+	async fn new(database: &DatabaseFixture, bounds: Bounds) -> Self {
+		let provider = Arc::new(Provider::default());
+		let capture = provider.clone();
+		let router = StubRouter::new()
+			.post("/v1/embeddings", move |request: reinhardt::Request| {
+				let input = request.json::<Value>().unwrap();
+				let capture = capture.clone();
+				async move {
+					capture.count.fetch_add(1, Ordering::SeqCst);
+					if capture.delay.load(Ordering::SeqCst) {
+						capture.accepted.notify_one();
+						capture.release.notified().await;
+					}
+					Ok(reinhardt::Response::ok()
+						.with_json(&json!({
+							"model":input["model"],
+							"data":[{"index":0,"embedding":[1.0,0.0,0.0]}],
+							"usage":{"prompt_tokens":1,"total_tokens":1}
+						}))
+						.unwrap())
+				}
+			})
+			.into_server_router();
+		let server = test_server_guard(router).await;
+		let endpoint = format!("{}/v1", server.url);
+		let (store, _, thread) = setup_endpoint(database, bounds, &endpoint).await;
+		let actor = administrator(&store).await;
+		let original = service::get_index(&store, &actor, thread).await.unwrap();
+		service::put(&store, &actor, thread, document("Annual leave", 0))
+			.await
+			.unwrap();
+		semantic::worker::sweep(&store).await.unwrap();
+		let entries = service::entries(&store, &actor, thread).await.unwrap();
+		assert_eq!(entries.len(), 1);
+		let source = entries.into_iter().next().unwrap();
+		assert_eq!(source.state, "READY");
+		assert_eq!(provider.count.swap(0, Ordering::SeqCst), 1);
+		let settings = embedding_settings_command::set(&store.pool, TENANT, reference("e"))
+			.await
+			.unwrap();
+		assert_eq!(settings.pending, Some(reference("e")));
+		Self {
+			store,
+			thread,
+			actor,
+			original,
+			source,
+			revision: settings.revision,
+			provider,
+			_server: server,
+		}
+	}
+
+	fn calls(&self) -> usize {
+		self.provider.count.load(Ordering::SeqCst)
+	}
+
+	async fn stage(&self) -> PreparedSwitch {
+		let build = prepare(&self.store, TENANT, self.revision)
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(self.calls(), 1);
+		build
+	}
+
+	async fn assert_pending(&self) {
+		let scope = TenancyScope::tenant(TENANT).unwrap();
+		self.store
+			.pool
+			.atomic(&scope, async |tx| {
+				let settings = embedding_settings::read(tx, TENANT).await?;
+				assert_eq!(settings.active, default_embedding());
+				assert_eq!(settings.pending, Some(reference("e")));
+				assert_eq!(settings.revision, self.revision);
+				let current = tenant_indexes(tx, TENANT).await?;
+				let index = current
+					.iter()
+					.find(|index| index.thread_id == self.thread)
+					.unwrap();
+				assert_eq!(index.collection, self.original.collection);
+				assert_eq!(index.revision, self.original.revision);
+				let sql = Query::select()
+					.column(Alias::new("collection"))
+					.from(Alias::new("semantic_vectors"))
+					.and_where(Expr::col("thread_id").eq(Expr::value(self.thread)))
+					.and_where(Expr::col("collection").ne(self.original.collection.as_str()))
+					.to_string(PostgresQueryBuilder);
+				assert!(native::query(&sql).fetch_optional(tx).await?.is_none());
+				Ok(())
+			})
+			.await
+			.unwrap();
+	}
+
+	async fn expire(&self) {
+		let sql = Query::update()
+			.table(Alias::new("tenant_embedding_settings"))
+			.value_expr(Alias::new("next_attempt"), Expr::current_timestamp())
+			.and_where(Expr::col("tenant").eq(TENANT))
+			.and_where(Expr::col("revision").eq(self.revision))
+			.to_string(PostgresQueryBuilder);
+		self.update_one(&sql).await;
+	}
+
+	async fn update_one(&self, sql: &str) {
+		let scope = TenancyScope::tenant(TENANT).unwrap();
+		let rows = native::query(sql)
+			.execute(self.store.pool.in_scope(&scope))
+			.await
+			.unwrap()
+			.rows_affected();
+		assert_eq!(rows, 1);
+	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn only_the_current_owner_can_publish_even_after_reclaiming_the_same_revision(
+	#[future] database: DatabaseFixture,
+	bounds: Bounds,
+) {
+	let database = database.await;
+	let f = Fixture::new(&database, bounds).await;
+	let (a, b) = tokio::join!(
+		prepare(&f.store, TENANT, f.revision),
+		prepare(&f.store, TENANT, f.revision)
+	);
+	let old = match (a.unwrap(), b.unwrap()) {
+		(Some(build), None) | (None, Some(build)) => build,
+		_ => panic!("exactly one sweep must own the switch"),
+	};
+	assert_eq!(f.calls(), 1);
+	f.assert_pending().await;
+	f.expire().await;
+	let scope = TenancyScope::tenant(TENANT).unwrap();
+	assert!(matches!(
+		f.store
+			.pool
+			.atomic(&scope, async |tx| old.claim.renew(tx).await)
+			.await,
+		Err(Error::Conflict(_))
+	));
+	let current = f.stage().await;
+	assert!(matches!(
+		old.activate(&f.store).await,
+		Err(Error::Conflict(_))
+	));
+	f.assert_pending().await;
+	current.activate(&f.store).await.unwrap();
+	sweep(&f.store).await.unwrap();
+	let settings = f
+		.store
+		.pool
+		.atomic(&scope, async |tx| {
+			embedding_settings::read(tx, TENANT).await
+		})
+		.await
+		.unwrap();
+	assert_eq!(settings.revision, f.revision + 1);
+	assert_eq!(settings.active, reference("e"));
+	assert_eq!(settings.pending, None);
+	let live = service::get_index(&f.store, &f.actor, f.thread)
+		.await
+		.unwrap();
+	assert_eq!(live.revision, f.original.revision + 1);
+	assert_ne!(live.collection, f.original.collection);
+	let entries = service::entries(&f.store, &f.actor, f.thread)
+		.await
+		.unwrap();
+	assert_eq!(entries[0].index_revision, live.revision);
+	assert_eq!(entries[0].state, "READY");
+	assert_ne!(entries[0].point_id, f.source.point_id);
+	assert_eq!(
+		f.calls(),
+		1,
+		"the second owner must adopt the saved receipt"
+	);
+}
+
+#[derive(Debug)]
+enum Change {
+	Revoke,
+	Edit,
+	Delete,
+	NewIndex,
+	LoseReceipt,
+}
+
+#[rstest]
+#[case::source_authority_revoked(Change::Revoke)]
+#[case::document_replaced(Change::Edit)]
+#[case::document_deleted(Change::Delete)]
+#[case::another_thread_index_created(Change::NewIndex)]
+#[case::receipt_removed_before_publication(Change::LoseReceipt)]
+#[tokio::test]
+async fn stale_preparation_leaves_the_active_generation_and_retry_intact(
+	#[case] change: Change,
+	#[future] database: DatabaseFixture,
+	bounds: Bounds,
+) {
+	let database = database.await;
+	let f = Fixture::new(&database, bounds).await;
+	let build = f.stage().await;
+	match change {
+		Change::Revoke => {
+			let Actor::Subject(identity) = &f.actor else {
+				panic!("expected a publisher")
+			};
+			Authorization {
+				pool: f.store.pool.clone(),
+			}
+			.revoke_credential(TENANT, identity.credential_id)
+			.await
+			.unwrap();
+		}
+		Change::Edit => {
+			let updated = service::put(
+				&f.store,
+				&f.actor,
+				f.thread,
+				document("Parental leave", f.source.revision),
+			)
+			.await
+			.unwrap();
+			assert_eq!(updated.revision, f.source.revision + 1);
+		}
+		Change::Delete => {
+			let deleted = service::change(
+				&f.store,
+				&f.actor,
+				f.thread,
+				f.source.id,
+				f.source.revision,
+				true,
+			)
+			.await
+			.unwrap();
+			assert!(deleted.deleted);
+		}
+		Change::NewIndex => {
+			let thread = f
+				.store
+				.create_thread(
+					&TenancyScope::tenant(TENANT).unwrap(),
+					"alice",
+					"New handbook",
+				)
+				.await
+				.unwrap();
+			service::configure(
+				&f.store,
+				&f.actor,
+				thread.id,
+				semantic::ConfigureIndex {
+					expected_revision: 0,
+					acknowledge_memory_embeddings: false,
+					spec: f.original.configuration().unwrap(),
+				},
+			)
+			.await
+			.unwrap();
+		}
+		Change::LoseReceipt => {
+			let sql = Query::update()
+				.table(Alias::new("embedding_attempts"))
+				.value_expr(Alias::new("vector"), Expr::null())
+				.and_where(Expr::col("tenant").eq(TENANT))
+				.and_where(Expr::col("source_id").eq(Expr::value(f.source.id)))
+				.and_where(Expr::col("state").eq("saved"))
+				.to_string(PostgresQueryBuilder);
+			f.update_one(&sql).await;
+		}
+	}
+	assert!(build.activate(&f.store).await.is_err());
+	f.assert_pending().await;
+	let sql = Query::select()
+		.column(Alias::new("tenant"))
+		.from(Alias::new("tenant_embedding_settings"))
+		.and_where(Expr::col("tenant").eq(TENANT))
+		.and_where(Expr::col("next_attempt").gt(Expr::cust("clock_timestamp()")))
+		.to_string(PostgresQueryBuilder);
+	let scope = TenancyScope::tenant(TENANT).unwrap();
+	assert!(
+		native::query(&sql)
+			.fetch_optional(f.store.pool.in_scope(&scope))
+			.await
+			.unwrap()
+			.is_some()
+	);
+	assert_eq!(f.calls(), 1);
+}
+
+#[rstest]
+#[case::not_ready_yet(false)]
+#[case::became_ready_during_thread_work(true)]
+#[tokio::test]
+async fn activation_uses_the_current_ready_drive_set(
+	#[case] ready: bool,
+	#[future] database: DatabaseFixture,
+	bounds: Bounds,
+) {
+	let database = database.await;
+	let f = Fixture::new(&database, bounds).await;
+	let build = f.stage().await;
+	// Exercise the actual Drive readiness query on a new publication. The
+	// personal worker's status is the race input. There is no replacement
+	// passage or completed build for this digest under the target model.
+	let mut access = Access::begin_subject(&f.store, TENANT, "alice", false)
+		.await
+		.unwrap();
+	let file = publish_test_file(&mut access).await;
+	let sql = Query::update()
+		.table(Alias::new("drive_entries"))
+		.value_expr(Alias::new("indexed"), Expr::value(true))
+		.and_where(Expr::col("id").eq(Expr::value(file.entry_id)))
+		.to_string(PostgresQueryBuilder);
+	assert_eq!(
+		native::query(&sql)
+			.execute(&mut **access.tx)
+			.await
+			.unwrap()
+			.rows_affected(),
+		1
+	);
+	let sql = Query::insert()
+		.into_table(Alias::new("drive_index_requests"))
+		.columns(["id", "tenant", "drive_id", "version", "requester", "state"].map(Alias::new))
+		.values_panic([
+			Expr::value(Uuid::now_v7()),
+			Expr::value(TENANT),
+			Expr::value(file.drive_id),
+			Expr::value(file.version),
+			Expr::value("alice"),
+			Expr::value(if ready { "ready" } else { "pending" }),
+		])
+		.to_string(PostgresQueryBuilder);
+	native::query(&sql).execute(&mut **access.tx).await.unwrap();
+	access.finish(Ok(())).await.unwrap();
+
+	let result = build.activate(&f.store).await;
+	if ready {
+		assert!(matches!(result, Err(Error::Conflict(_))));
+		f.assert_pending().await;
+	} else {
+		result.unwrap();
+		let index = service::get_index(&f.store, &f.actor, f.thread)
+			.await
+			.unwrap();
+		assert_eq!(index.revision, f.original.revision + 1);
+	}
+	assert_eq!(f.calls(), 1);
+}
+
+async fn decision(f: &Fixture, attempt: Uuid, decision: paid::Decision) -> Result<()> {
+	let scope = TenancyScope::tenant(TENANT)?;
+	let answer = paid::Answer { attempt, decision };
+	let update = embedding_settings::Update {
+		embedding: reference("e"),
+		expected_revision: f.revision,
+		confirm: false,
+		retry: Some(answer),
+	};
+	f.store
+		.pool
+		.atomic(&scope, async |tx| {
+			embedding_settings::decide_retry(
+				tx,
+				TENANT,
+				"alice",
+				&update,
+				update.retry.as_ref().unwrap(),
+			)
+			.await
+		})
+		.await
+}
+
+async fn age_dispatch(f: &Fixture) -> Uuid {
+	let sql = Query::update()
+		.table(Alias::new("embedding_attempts"))
+		.value_expr(
+			Alias::new("started_at"),
+			Expr::cust("clock_timestamp() - INTERVAL '2 minutes'"),
+		)
+		.and_where(Expr::col("tenant").eq(TENANT))
+		.and_where(Expr::col("source_id").eq(Expr::value(f.source.id)))
+		.and_where(Expr::col("state").eq("sending"))
+		.to_string(PostgresQueryBuilder);
+	f.update_one(&sql).await;
+	let scope = TenancyScope::tenant(TENANT).unwrap();
+	let retry = f
+		.store
+		.pool
+		.atomic(&scope, async |tx| {
+			paid::pending(tx, TENANT, paid::Build::Switch(f.revision)).await
+		})
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(retry.source, "thread");
+	retry.attempt
+}
+
+#[rstest]
+#[tokio::test]
+async fn late_receipt_cannot_activate_a_cancelled_or_repeated_switch(
+	#[future] database: DatabaseFixture,
+	bounds: Bounds,
+) {
+	let database = database.await;
+	let f = Fixture::new(&database, bounds).await;
+	f.provider.delay.store(true, Ordering::SeqCst);
+	let (result, revision) = tokio::time::timeout(Duration::from_secs(10), async {
+		tokio::join!(rebuild(&f.store, TENANT, f.revision), async {
+			f.provider.accepted.notified().await;
+			let attempt = age_dispatch(&f).await;
+			decision(&f, attempt, paid::Decision::Decline)
+				.await
+				.unwrap();
+			let again = embedding_settings_command::set(&f.store.pool, TENANT, reference("e"))
+				.await
+				.unwrap();
+			assert_eq!(again.active, default_embedding());
+			assert_eq!(again.pending, Some(reference("e")));
+			assert!(again.revision > f.revision);
+			for answer in [paid::Decision::Approve, paid::Decision::Decline] {
+				assert!(matches!(
+					decision(&f, attempt, answer).await,
+					Err(Error::Conflict(_))
+				));
+			}
+			f.provider.delay.store(false, Ordering::SeqCst);
+			f.provider.release.notify_one();
+			again.revision
+		})
+	})
+	.await
+	.expect("cancellation must not wait on the worker's job transaction");
+	assert!(matches!(result, Err(Error::Conflict(_))));
+	let scope = TenancyScope::tenant(TENANT).unwrap();
+	let settings = f
+		.store
+		.pool
+		.atomic(&scope, async |tx| {
+			embedding_settings::read(tx, TENANT).await
+		})
+		.await
+		.unwrap();
+	assert_eq!(settings.active, default_embedding());
+	assert_eq!(settings.revision, revision);
+	assert_eq!(settings.pending, Some(reference("e")));
+	let index = service::get_index(&f.store, &f.actor, f.thread)
+		.await
+		.unwrap();
+	assert_eq!(index.collection, f.original.collection);
+	// Only a fresh owner can adopt that exact private receipt.
+	rebuild(&f.store, TENANT, revision).await.unwrap();
+	let index = service::get_index(&f.store, &f.actor, f.thread)
+		.await
+		.unwrap();
+	assert_eq!(index.revision, f.original.revision + 1);
+	assert_eq!(f.calls(), 1);
+}
+
+#[rstest]
+#[tokio::test]
+async fn interrupted_dispatch_stays_held_after_claim_expiry_until_an_explicit_retry(
+	#[future] database: DatabaseFixture,
+	bounds: Bounds,
+) {
+	let database = database.await;
+	let f = Fixture::new(&database, bounds).await;
+	f.provider.delay.store(true, Ordering::SeqCst);
+	tokio::time::timeout(Duration::from_secs(10), async {
+		tokio::select! {
+			result = rebuild(&f.store, TENANT, f.revision) => panic!("provider returned early: {result:?}"),
+			_ = f.provider.accepted.notified() => {}
+		}
+	})
+	.await
+	.unwrap();
+	f.provider.delay.store(false, Ordering::SeqCst);
+	f.provider.release.notify_one();
+	f.expire().await;
+	let attempt = age_dispatch(&f).await;
+	sweep(&f.store).await.unwrap();
+	f.assert_pending().await;
+	assert_eq!(f.calls(), 1);
+	decision(&f, attempt, paid::Decision::Approve)
+		.await
+		.unwrap();
+	sweep(&f.store).await.unwrap();
+	let index = service::get_index(&f.store, &f.actor, f.thread)
+		.await
+		.unwrap();
+	assert_eq!(index.revision, f.original.revision + 1);
+	assert_eq!(f.calls(), 2);
+	assert!(matches!(
+		decision(&f, attempt, paid::Decision::Approve).await,
+		Err(Error::Conflict(_))
+	));
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_replaced_claim_cannot_dispatch_after_provider_preflight(
+	#[future] database: DatabaseFixture,
+	bounds: Bounds,
+) {
+	let database = database.await;
+	let f = Fixture::new(&database, bounds).await;
+	let scope = TenancyScope::tenant(TENANT).unwrap();
+	let (old, source) = f
+		.store
+		.pool
+		.atomic(&scope, async |tx| {
+			let claim = embedding_settings::claim(tx, TENANT, f.revision)
+				.await?
+				.unwrap();
+			Ok((claim, sources(tx, &f.original, false).await?.pop().unwrap()))
+		})
+		.await
+		.unwrap();
+	let digest = aidash_domain::semantic::indexing::content_digest("Annual leave");
+	let replacement = paid::Replacement::claimed(&old, &source.entry, &source.authority, &digest);
+	// Renewal changes only ownership. Neither the model nor the request,
+	// source identity or settings revision can distinguish this stale send.
+	let result = paid::run_index(&f.store, Some(replacement), |dispatch| async {
+		let current = f
+			.store
+			.pool
+			.atomic(&scope, async |tx| old.renew(tx).await)
+			.await
+			.unwrap();
+		f.store
+			.pool
+			.atomic(&scope, async |tx| current.require(tx, false).await)
+			.await
+			.unwrap();
+		dispatch.unwrap().begin().await?;
+		panic!("a superseded claim was admitted");
+	})
+	.await;
+	assert!(result.is_err());
+	let sql = Query::select()
+		.column(Alias::new("id"))
+		.from(Alias::new("embedding_attempts"))
+		.and_where(Expr::col("tenant").eq(TENANT))
+		.and_where(Expr::col("source_id").eq(Expr::value(f.source.id)))
+		.to_string(PostgresQueryBuilder);
+	assert!(
+		native::query(&sql)
+			.fetch_optional(f.store.pool.in_scope(&scope))
+			.await
+			.unwrap()
+			.is_none()
+	);
+	assert_eq!(f.calls(), 0);
+	f.expire().await;
+	f.stage().await.activate(&f.store).await.unwrap();
+	assert_eq!(f.calls(), 1);
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_edit_commits_during_provider_io_and_fences_the_old_result(
+	#[future] database: DatabaseFixture,
+	bounds: Bounds,
+) {
+	let database = database.await;
+	let f = Fixture::new(&database, bounds).await;
+	f.provider.delay.store(true, Ordering::SeqCst);
+	let (result, updated) = tokio::time::timeout(Duration::from_secs(10), async {
+		tokio::join!(rebuild(&f.store, TENANT, f.revision), async {
+			f.provider.accepted.notified().await;
+			let updated = service::put(
+				&f.store,
+				&f.actor,
+				f.thread,
+				document("Parental leave", f.source.revision),
+			)
+			.await
+			.unwrap();
+			f.provider.delay.store(false, Ordering::SeqCst);
+			f.provider.release.notify_one();
+			updated
+		})
+	})
+	.await
+	.expect("the provider must not hold the active index or entry lock");
+	assert!(matches!(result, Err(Error::Conflict(_))));
+	f.assert_pending().await;
+	let entries = service::entries(&f.store, &f.actor, f.thread)
+		.await
+		.unwrap();
+	assert_eq!(entries[0].point_id, updated.point_id);
+	assert_eq!(entries[0].revision, f.source.revision + 1);
+	assert_eq!(entries[0].state, "PENDING");
+	assert_eq!(f.calls(), 1);
+	semantic::worker::sweep(&f.store).await.unwrap();
+	assert_eq!(f.calls(), 2);
+	f.expire().await;
+	rebuild(&f.store, TENANT, f.revision).await.unwrap();
+	assert_eq!(f.calls(), 3, "the edit needs its own replacement receipt");
+	let entries = service::entries(&f.store, &f.actor, f.thread)
+		.await
+		.unwrap();
+	assert_eq!(entries[0].index_revision, f.original.revision + 1);
+	assert_eq!(entries[0].revision, updated.revision);
+	assert_eq!(entries[0].state, "READY");
+}

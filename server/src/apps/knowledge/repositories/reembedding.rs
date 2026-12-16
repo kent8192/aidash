@@ -442,3 +442,6 @@ async fn publish(tx: &mut dyn TransactionExecutor, plan: Generation) -> Result<(
 	)
 	.await
 }
+
+#[cfg(test)]
+mod tests;
