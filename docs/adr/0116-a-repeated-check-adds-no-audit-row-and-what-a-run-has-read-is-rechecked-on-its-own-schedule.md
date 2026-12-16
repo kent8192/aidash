@@ -99,3 +99,24 @@ Apply the first-read requirement to a workload comparable to the reported nine p
 - A Continuation Check also keeps `workspace.read`, which costs no statement beyond the owner it already loads.
 - The last check time lives in the loop's memory. A restart adds one check, and checks at once, so a revocation made during downtime is found immediately.
 - Amends ADR 0054, ADR 0070 and ADR 0112.
+
+## Amendment on 2026-12-16 for auxiliary denials
+
+A worker can ask the same policy question for many sources in a single
+step. Keep Read Coalescing for allowed reads. Count equivalent auxiliary
+denials within a step, keeping the Tenant, Run or Remote Grant, subject,
+action, resource, policy revision and reason distinct. Record each actual
+request refusal and each denial that stops a Run separately. An
+unconfirmed answer is never a denial.
+
+Count evaluations separately from reuse of a verdict. Checking once and
+reusing the answer for 359 other entries gives one evaluation and 359
+reuses. A new Read Recheck evaluates again.
+
+Make the first denial durable immediately. Append increments before any
+external effect and at step end. Retries cannot add the same increment
+twice. A reader that already passed the first record can then see the
+increments. On interruption the saved counts are lower bounds. This
+admits loss of recent unsaved counts while keeping required evidence
+durable before an effect. Older clients see decisions only. They must
+never interpret a count update as another refusal.

@@ -111,8 +111,12 @@ A receiving Node's mapping of one subject of a registered Node in another Tenant
 _Avoid_: federation mapping, remote user, Mapping (unqualified, an External Identity's link)
 
 **Authorization Decision**:
-The recorded outcome of one policy check: who asked to do what to which resource, under which policy revision, and why it was allowed or denied. Together they are part of a Tenant's audit history. They are not an access log: because of Read Coalescing, the absence of a row does not mean a read was not checked.
+A record in a Tenant's audit history of who requested which action on which resource, the policy revision, and why the check allowed or denied it. A refusal of a request or a denial that stops a Run always has its own record.
 _Avoid_: access log, audit row, Decision Evidence (an Approval Judge record), decision (unqualified)
+
+**Denial count**:
+The number of equivalent checks denied within one worker step, with a separate count of how often the worker reused the answer. If the step was interrupted, the recorded counts may be lower bounds.
+_Avoid_: denied requests, failed calls
 
 **Read Recheck**:
 The check, repeated at each worker boundary and every 30 seconds for a running command or Live preview, that everyone on the Run's delegation chain may still read everything the Run has read and everything the Runs it read from have read, including the sources of the Built-in Memory facts those Runs recalled. It hands over nothing new; it is what makes a revoked permission to read stop a Run. It never looks at a Catalog Approval; that is the Use Recheck's job. No outcome is remembered from one Read Recheck to the next. A Node that does not answer has not refused: a Run pauses at its worker boundary, a running command goes on to its own limit, and a Live preview stops after five misses in a row.
@@ -127,7 +131,7 @@ The check, at each worker boundary, on each request to resume a Run and every 30
 _Avoid_: guard, approval recheck
 
 **Read Coalescing**:
-The rule that repeating a check with the same outcome adds no new Authorization Decision: one for each Run, subject, action, resource, policy revision and outcome, naming the Run the check was made for. It covers the Read Recheck, the Use Recheck, the Continuation Check, a Run's own reads, and the Read dependencies checked when a person opens a Run's output. What a person opens is recorded on every request. Checks that make something happen, and denials that refuse a request or stop a Run, are recorded every time.
+The rule that equivalent allowed reads share one Authorization Decision for the same Run or Remote Grant, subject, action, resource, and policy revision. It covers Read Rechecks, Use Rechecks, Continuation Checks, a Run's own reads, and the Read dependencies behind a person's request to open an output, while each actual opening and each check that authorizes an effect keeps its own record.
 _Avoid_: audit dedupe, audit sampling, deduplication
 
 **Read dependency**:
@@ -268,11 +272,11 @@ A person's pause, resume or cancellation of a Run under their Tenant's own autho
 _Avoid_: Run management (the route's name)
 
 **Authority Change**:
-A change that returns only once nothing admitted under the old rules is still running: a change of policy, Catalog Approvals, Marketplace management or Generation Policies, a Subject Credential's revocation, a Tenant's deletion and the like. While one waits for that work to finish, new work in the Tenant waits before it starts, for a limited time. Stopping work, and finishing or checking work already begun, do not wait. A Node or service that does not answer is not an Authority Change: only a confirmed narrowing stops a Run.
+A change such as a policy update, a change to Catalog Approvals, a credential withdrawal or a Tenant deletion that waits for work admitted under the old rules to end. A calculation already using only previously authorized inputs may finish later if it has no outside effects and the result can be used only after a fresh check of access and input versions.
 _Avoid_: policy write, exclusive holder, revocation (for anything but a Provider Credential)
 
 **Policy Busy**:
-The refusal of an Authority Change because work already running did not finish within the limit. Nothing was applied, and the same request can be sent again. For a short while afterwards, further Authority Changes in that Tenant are refused at once, so repeated attempts cannot keep the Tenant's new work waiting.
+The refusal of an Authority Change when the required wait exceeds its limit. Nothing was applied, and the same request can be sent again. For a short while afterwards, further Authority Changes in that Tenant are refused at once, so repeated attempts cannot keep the Tenant's new work waiting.
 _Avoid_: lock timeout, transaction pending
 
 **Tenant Administrator**:
@@ -722,6 +726,10 @@ _Avoid_: rate limit error, outage (that is a Shared Outage)
 **Outage Wait**:
 A Run waiting without a worker for a dependency to recover. Budget waits and Sleep belong to the individual Run. Attempts during a service outage incur no charge and consume no turn. After 24 hours of outage the Run pauses for a person to resume it.
 
+**Placement contention**:
+A delay in assigning a Task its Execution Pod because another operation is changing placement in the same Scratch Space. The Pod might fit, and a Work Queue Item that has already started still counts as running.
+_Avoid_: Capacity wait, Outage Wait, Policy Busy
+
 **Command Admission**:
 The check that an Execution Pod has a foreground command slot, enough free memory and threads, and sufficient storage for the kind of command requested. A Task can still inspect its Layer and free space while new writes are on hold.
 
@@ -1101,9 +1109,17 @@ _Avoid_: alt text, caption, generated description
 The exact Registry embedding version used by a Tenant's Thread indexes, Built-in Memory and Drive indexes. A new Tenant starts on the built-in default.
 _Avoid_: per-Agent embedding role, Thread embedding setting
 
+**Drive indexing confirmation**:
+The requester's approval of a Drive indexing estimate or separate consent to a retry that could incur a second charge. While the requester decides, files remain readable and new paid work on that request waits.
+_Avoid_: Embedding Switch, Tool call approval
+
 **Embedding Switch**:
-A Tenant Administrator's confirmed change to the Tenant Embedding Model after seeing an estimate of the data to re-embed. Searches keep using the old model until the new indexes are ready. Reference Documents keep the embedding model pinned to their Agent version.
+A confirmed change to the Tenant Embedding Model after an estimate, with searches using the current model until all replacement indexes are ready. Reference Documents retain the model pinned to their Agent version.
 _Avoid_: reindex (same model), migration (schema)
+
+**Embedding Switch retry confirmation**:
+A current administrator's separate consent to risk a second charge for part of a switch they have authority to make. An explicit refusal cancels that switch, while an unanswered request keeps new paid work for it on hold.
+_Avoid_: Drive indexing confirmation, estimate approval
 
 **Deliverable**:
 The Drive versions, Completion Message attachments and Outside Versions that a Task presents as its result.
@@ -1350,6 +1366,10 @@ _Avoid_: Send Hold, missing delivery, no decision
 **Work Queue Dispatch** (ADR 0215):
 The start of one eligible Work Queue Item, including delivery to all its entries. A Work Queue Wave can span several dispatches.
 _Avoid_: Work Queue Wave, concurrency limit
+
+**Work Queue readmission** (ADR 0215):
+The return of an existing Item Task to a running slot. Resuming an attempt keeps its identity and takes the same turn as starting a new item.
+_Avoid_: new Item Task, resuming placement in a slot already held
 
 **Work Queue concurrency** (ADRs 0193 and 0209):
 The number of items running at the same time in one Work Queue. An item with several active Participants counts once.
