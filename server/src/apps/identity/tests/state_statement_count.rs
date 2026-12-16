@@ -6,11 +6,13 @@ mod common;
 #[path = "../../execution/tests/support/statements.rs"]
 mod statements;
 
+// The SQL recorder follows the request future. Dispatch through the
+// production router directly so its queries run under that subscriber.
 #[rstest::rstest]
 #[tokio::test]
 async fn state_statement_count_does_not_grow_with_runs(
 	#[future(awt)]
-	#[from(common::native_application)]
+	#[from(common::direct_application)]
 	#[with(aidash_server::http::Settings { actor_burst: 100_000, ..Default::default() })]
 	fixture: common::ApplicationFixture,
 ) {
@@ -56,7 +58,10 @@ async fn state_statement_count_does_not_grow_with_runs(
 			))
 			.await;
 			assert_eq!(status, 200, "{body}");
-			assert!(!statements.is_empty());
+			assert!(
+				!statements.is_empty(),
+				"the recorder must observe the state read"
+			);
 			assert!(statements.len() <= 100, "{} statements", statements.len());
 			assert_eq!(body["runs"].as_array().unwrap().len(), index + 1);
 			println!(
@@ -65,8 +70,26 @@ async fn state_statement_count_does_not_grow_with_runs(
 				statements.len()
 			);
 			if index == 2 {
+				assert!(body["next_cursors"]["events"].is_null());
 				few = statements.len();
 			} else {
+				// The extra row used for lookahead must stay on the next page.
+				let events = body["events"].as_array().unwrap();
+				assert_eq!(
+					events.len(),
+					aidash_application::authorization::projection::EVENT_PROJECTION_PAGE
+				);
+				let cursor = body["next_cursors"]["events"].as_str().unwrap();
+				assert_eq!(cursor, events[0]["sequence"].to_string());
+				let (status, older) =
+					common::get(&app, &token, &format!("/api/state?events_before={cursor}")).await;
+				assert_eq!(status, 200, "{older}");
+				let previous = older["events"].as_array().unwrap().last().unwrap();
+				assert!(
+					previous["sequence"].as_i64().unwrap()
+						< events[0]["sequence"].as_i64().unwrap()
+				);
+				assert!(older["next_cursors"]["events"].is_null());
 				assert_eq!(
 					few,
 					statements.len(),
@@ -83,7 +106,7 @@ async fn state_statement_count_does_not_grow_with_runs(
 #[tokio::test]
 async fn state_statement_count_is_bounded_with_denied_provenance_and_human_request(
 	#[future(awt)]
-	#[from(common::native_application)]
+	#[from(common::direct_application)]
 	#[with(aidash_server::http::Settings { actor_burst: 100_000, ..Default::default() })]
 	fixture: common::ApplicationFixture,
 ) {
@@ -211,6 +234,10 @@ async fn state_statement_count_is_bounded_with_denied_provenance_and_human_reque
 					println!("MIXED_SQL {statement}");
 				}
 			}
+			assert!(
+				!statements.is_empty(),
+				"the recorder must observe the state read"
+			);
 			assert!(statements.len() <= 100, "{} statements", statements.len());
 			println!(
 				"MIXED_STATE_STATEMENTS runs={} count={}",
@@ -229,6 +256,86 @@ async fn state_statement_count_is_bounded_with_denied_provenance_and_human_reque
 			}
 		}
 	}
+
+	// Two readers of each source share a page. Only one received the
+	// team notice, and only one actually wrote the policy-denied message.
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	};
+	let notice = "team-notice:state";
+	let publication = Query::update()
+		.table(Alias::new("messages"))
+		.value(Alias::new("idempotency_key"), notice)
+		.and_where(Expr::col("id").eq(Expr::value(messages[0])))
+		.to_string(PostgresQueryBuilder);
+	let delivery = Query::insert()
+		.into_table(Alias::new("run_inputs"))
+		.columns(
+			[
+				"run_id",
+				"tenant",
+				"sender",
+				"content",
+				"idempotency_key",
+				"message_id",
+			]
+			.map(Alias::new),
+		)
+		.values_panic([
+			Expr::value(visible[0]),
+			Expr::value("acme"),
+			Expr::value("alice"),
+			Expr::value("Source"),
+			Expr::value(notice),
+			Expr::value(messages[0]),
+		])
+		.to_string(PostgresQueryBuilder);
+	let writer = Query::update()
+		.table(Alias::new("messages"))
+		.value(Alias::new("run_id"), hidden[0])
+		.and_where(Expr::col("id").eq(Expr::value(messages[1])))
+		.to_string(PostgresQueryBuilder);
+	let mut outputs = Query::insert();
+	outputs
+		.into_table(Alias::new("authorization_run_outputs"))
+		.columns(
+			[
+				"run_id",
+				"tenant",
+				"thread_id",
+				"resource_kind",
+				"resource_id",
+			]
+			.map(Alias::new),
+		);
+	for run in &hidden[..2] {
+		outputs.values_panic([
+			Expr::value(*run),
+			Expr::value("acme"),
+			Expr::value(thread),
+			Expr::value("message"),
+			Expr::value(messages[1]),
+		]);
+	}
+	for statement in [
+		publication,
+		delivery,
+		writer,
+		outputs.to_string(PostgresQueryBuilder),
+	] {
+		sqlx::query(&statement).execute(db).await.unwrap();
+	}
+	let (status, body) = common::get(&app, &token, "/api/state").await;
+	assert_eq!(status, 200, "{body}");
+	let shown = body["runs"].as_array().unwrap();
+	let contains = |id: Uuid| shown.iter().any(|row| row["id"] == id.to_string());
+	assert!(contains(visible[0]), "the recipient can read its notice");
+	assert!(!contains(visible[1]), "the other Run had no delivery");
+	assert!(contains(hidden[0]), "the writer skips its own output");
+	assert!(
+		!contains(hidden[1]),
+		"an output record alone is insufficient"
+	);
 	common::cleanup(f, &url, &schema).await;
 }
 
@@ -236,7 +343,7 @@ async fn state_statement_count_is_bounded_with_denied_provenance_and_human_reque
 #[tokio::test]
 async fn state_statement_count_does_not_grow_with_runs_waiting_on_a_person(
 	#[future(awt)]
-	#[from(common::native_application)]
+	#[from(common::direct_application)]
 	#[with(aidash_server::http::Settings { actor_burst: 100_000, ..Default::default() })]
 	fixture: common::ApplicationFixture,
 ) {
@@ -316,6 +423,10 @@ async fn state_statement_count_does_not_grow_with_runs_waiting_on_a_person(
 				body["human_requests"].as_array().unwrap().len(),
 				index + 1,
 				"{body}"
+			);
+			assert!(
+				!statements.is_empty(),
+				"the recorder must observe the state read"
 			);
 			assert!(statements.len() <= 100, "{} statements", statements.len());
 			println!(
