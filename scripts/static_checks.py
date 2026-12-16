@@ -537,27 +537,10 @@ RUNNER_OUTSIDE_LOCKS_PORT_TRAITS = (
         "OperationReconciliationScope",
     ),
 )
-# Known L2/L3 exceptions for #1735; lead empties this once lanes L2 and L3 merge.
-RUNNER_OUTSIDE_LOCKS_KNOWN_EXCEPTIONS = frozenset(
-    {
-        ("server/src/apps/execution/repositories/task_pods/inspection.rs", "system_changes_in"),
-        ("server/src/apps/execution/repositories/task_pods.rs", "purge_space"),
-        ("server/src/apps/workspaces/repositories/scratch.rs", "wipe_pending_thread"),
-        # Called by the L3 reclamation journal pass.
-        ("server/src/apps/execution/repositories/journal_query.rs", "reap"),
-        (
-            "crates/aidash-application/src/ports/capabilities/reclamation.rs",
-            "ReclamationScope.request",
-        ),
-        (
-            "crates/aidash-application/src/ports/capabilities/reconciliation.rs",
-            "OperationReconciliationScope.health",
-        ),
-        (
-            "crates/aidash-application/src/ports/capabilities/reconciliation.rs",
-            "OperationReconciliationScope.request",
-        ),
-    }
+# Temporary: the journal session paths still call the Runner inside an open
+# transaction; lane L5 of #1735 removes them and empties this set.
+RUNNER_OUTSIDE_LOCKS_KNOWN_EXCEPTIONS: frozenset[tuple[str, str]] = frozenset(
+    {("server/src/apps/execution/repositories/journal_query.rs", "reap")}
 )
 LOCK_TAKE_CALLS = re.compile(
     r"\bLocked\s*::|\.\s*select_for_update\b|\.\s*lock\s*\(\s*(?:\w+::)*LockType::|(?i:\bFOR\s+(?:NO\s+KEY\s+)?UPDATE\b)|\bpg_advisory_xact_lock\b"
