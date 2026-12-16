@@ -3516,13 +3516,14 @@ impl Guard {
 	}
 
 	pub async fn begin(f: &Federation, run: &Run) -> Result<Self> {
+		let parent = Box::pin(super::peer::parent::prepare(f, run)).await?;
 		let mut entry = aidash_application::authorization::worker_entry::execution(
 			&crate::bootstrap::worker_entry_repository(f),
 			run,
 		)
 		.await?;
 		if !entry.remote {
-			Self::require_node_inputs(f, &mut entry.scope, &run.metadata()).await?;
+			Self::require_node_inputs(f, &mut entry.scope, &run.metadata(), parent).await?;
 		}
 		Ok(Self {
 			scratch_space_id: entry.scratch_space_id.ok_or_else(|| {
@@ -3576,6 +3577,11 @@ impl Guard {
 		Ok(())
 	}
 	pub async fn resume(&self, f: &Federation) -> Result<()> {
+		let parent = if self.remote.is_none() {
+			Box::pin(super::peer::parent::prepare(f, &self.run)).await?
+		} else {
+			None
+		};
 		aidash_application::authorization::resume::resume(
 			&crate::bootstrap::worker_resume_repository(
 				f,
@@ -3588,8 +3594,13 @@ impl Guard {
 		)
 		.await?;
 		if self.remote.is_none() {
-			Self::require_node_inputs(f, &mut *self.access.write().await, &self.run.metadata())
-				.await?;
+			Self::require_node_inputs(
+				f,
+				&mut *self.access.write().await,
+				&self.run.metadata(),
+				parent,
+			)
+			.await?;
 		}
 		Ok(())
 	}
@@ -3598,25 +3609,16 @@ impl Guard {
 		f: &'a Federation,
 		access: &'a mut Access,
 		run: &'a RunMetadata,
+		prepared: Option<Box<super::peer::parent::Prepared>>,
 	) -> futures_util::future::BoxFuture<'a, Result<()>> {
 		Box::pin(async move {
-			let Some(admission) = conductor::teams::node_input_admission(access, run).await? else {
-				return Ok(());
-			};
-			let parent = f.store.run(&access.tenancy()?, admission).await?;
-			// The Run that admitted this Node's inputs no longer holds a lease: no person
-			// changes that, so the Run fails and says which check refused.
-			let (lease, _) = super::peer::admission::worker_lease(f, &parent.metadata())
-				.await?
-				.ok_or_else(|| {
-					Error::from(
-						aidash_application::authorization::worker_entry::unliftable_refusal(
-							"require_node_inputs",
-							"the Run that admitted this Node's inputs holds no lease",
-						),
-					)
-				})?;
-			lease.finish(Ok(())).await
+			match conductor::teams::node_input_admission(access, run).await {
+				Ok(Some(admission)) => {
+					super::peer::parent::require(f, access, admission, prepared).await
+				}
+				Ok(None) => Ok(()),
+				Err(error) => access.reject_worker(error).await,
+			}
 		})
 	}
 

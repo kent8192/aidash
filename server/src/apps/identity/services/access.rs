@@ -872,8 +872,8 @@ impl Access {
 		}
 	}
 
-	/// The recipient gets a fresh authority and caches. Only the transaction
-	/// and the final audit writer belong to the Queue pass.
+	/// A recipient or admitting Run gets fresh authority and caches. The caller
+	/// owns the transaction and writes the decisions under their original subjects.
 	pub(super) fn borrow_recipient(
 		&mut self,
 		identity: &SubjectIdentity,
@@ -1907,6 +1907,13 @@ impl Access {
 		self.complete(tx, result).await
 	}
 
+	/// A failed parent recheck cannot leave the child active for a later
+	/// suspend to commit. Apply the same rollback and denial rules as finish.
+	pub(super) async fn reject_worker(&mut self, error: Error) -> Result<()> {
+		let tx = self.tx.take();
+		self.complete(tx, Err(error)).await
+	}
+
 	/// Keep the policy and credential locks while transferring the same physical
 	/// transaction to Reinhardt for the protected mutation and its audit.
 	pub fn into_native(self) -> Result<NativeAccess> {
@@ -1919,7 +1926,7 @@ impl Access {
 	}
 
 	async fn complete<T>(
-		mut self,
+		&mut self,
 		tx: Option<crate::database::native::Transaction>,
 		result: Result<T>,
 	) -> Result<T> {
