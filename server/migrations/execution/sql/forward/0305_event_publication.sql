@@ -61,8 +61,11 @@ BEGIN
         NEW.card_id := (public.aidash_thread_key(NEW.tenant, NEW.thread_id)).card_id;
     END IF;
     IF NEW.completion_task IS NOT NULL THEN
+        -- A deferred Fold gets its result from the outbox after this
+        -- transaction. Its order belongs to the original child completion.
         SELECT id INTO NEW.layer_id FROM public.execution_task_layers
-            WHERE tenant = NEW.tenant AND task_id = NEW.completion_task AND result_version_id IS NOT NULL
+            WHERE tenant = NEW.tenant AND task_id = NEW.completion_task
+              AND (result_version_id IS NOT NULL OR fold_pending)
             FOR NO KEY UPDATE NOWAIT;
     END IF;
     RETURN NEW;

@@ -237,8 +237,12 @@ async fn insert(
 			.table("execution_task_layers")
 			.value("completion_sequence", sequence)
 			.and_where(Expr::col("task_id").eq(Expr::value(task)))
-			.and_where(Expr::col("result_version_id").is_not_null())
-			.build(PostgresQueryBuilder);
+            // The outbox can finish the child's Fold after this commit.
+            // Bind its order now, just as the staging trigger does.
+            .and_where(reinhardt::query::Condition::any()
+                .add(Expr::col("result_version_id").is_not_null())
+                .add(Expr::col("fold_pending").eq(true)))
+            .build(PostgresQueryBuilder);
 		tx.execute(&sql, convert_values(values)).await?;
 	} else {
 		let (sql, values) = statement.build(PostgresQueryBuilder);

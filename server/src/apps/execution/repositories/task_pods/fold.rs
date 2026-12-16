@@ -617,6 +617,8 @@ pub(crate) async fn complete_pending(store: &Store, layer_id: Uuid) -> Result<()
 			.column(ColumnRef::Asterisk)
 			.from("tasks")
 			.and_where(Expr::col("id").eq(Expr::value(initial.task_id)))
+			.lock(reinhardt::query::LockType::Update)
+			.lock_behavior(reinhardt::query::LockBehavior::Nowait)
 			.to_string(PostgresQueryBuilder),
 	)
 	.fetch_optional(&mut **tx)
@@ -624,15 +626,17 @@ pub(crate) async fn complete_pending(store: &Store, layer_id: Uuid) -> Result<()
 	else {
 		return Ok(());
 	};
-	// A competing worker may have consumed the Fold or handed the Layer over.
-	if TaskLayer::objects()
-		.filter(TaskLayer::field_id().eq(layer_id))
-		.filter(TaskLayer::field_task_id().eq(task.id))
-		.filter(TaskLayer::field_fold_pending().eq(true))
-		.all_with_executor(&mut **tx)
-		.await
-		.map_err(DbError::from)?
-		.is_empty()
+	// A competing worker may have consumed the Fold or handed the Layer
+	// over. Protect the entire slot, including the newest saved checkpoint,
+	// before choosing a digest or consuming any pending children.
+	let Some(current) = lifecycle::load(tx, layer_id).await? else {
+		return Ok(());
+	};
+	if current.layer.task_id != task.id
+		|| !current.layer.fold_pending
+		|| current.layer.scratch_space_id != space
+		|| current.layer.tenant != tenant
+		|| task.status != aidash_domain::TaskStatus::Completed
 	{
 		return Ok(());
 	}
