@@ -210,6 +210,15 @@ impl RunInput {
 		tx.fetch_optional(&sql, convert_values(values))
 			.await?
 			.ok_or_else(|| Error::NotFound("run".into()))?;
+		Self::read_run(tx, run).await
+	}
+
+	/// Read on the caller's scoped transaction. This is a snapshot for
+	/// evidence checks. A delivery writer still needs the exact receiver lock.
+	pub(crate) async fn read_run(
+		tx: &mut dyn TransactionExecutor,
+		run: Uuid,
+	) -> Result<RunContract> {
 		Run::objects()
 			.filter(Run::field_id().eq(run))
 			.all_with_executor(tx)

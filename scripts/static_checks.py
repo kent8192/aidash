@@ -582,6 +582,7 @@ CHECKOUT = re.compile(
     r"\.\s*(?:begin(?:_serializable)?|in_scope|connection(?=\s*\(\s*\))|driver|"
     r"scoped(?!\s*\(\s*\))|atomic(?:_write)?(?!\s*\(\s*async\b))\s*\("
     r"|\b(?:NativeAccess|Access|Pool|Lease)\s*::\s*begin\w*\s*\("
+    r"|\bstore\s*\.\s*run\s*\("
 )
 CALLBACK = re.compile(
     r"(?:\.\s*(?:scoped|atomic(?:_write|_in_cell)?)\s*\(|\btransaction!\s*\()"
