@@ -106,10 +106,35 @@ async fn fence(
 	if blocked(tx, tenant, send.build).await? {
 		return Err(changed());
 	}
-	if let Some(thread) = portion.thread {
-		if request.is_some() {
+	if let Some(input) = &portion.thread {
+		let (claim, authority) = input.owner.as_ref().ok_or_else(changed)?;
+		if claim.tenant != tenant || send.build != Build::Switch(claim.revision) {
 			return Err(changed());
 		}
+		claim.require(tx, false).await?;
+		let thread = input.id;
+		required(
+			tx,
+			Query::select()
+				.column(Alias::new("id"))
+				.from(Alias::new("threads"))
+				.and_where(Expr::col("tenant").eq(tenant))
+				.and_where(Expr::col("id").eq(Expr::value(thread)))
+				.and_where(Expr::col("deleted_at").is_null())
+				.lock(LockType::Share),
+		)
+		.await?;
+		required(
+			tx,
+			Query::select()
+				.column(Alias::new("thread_id"))
+				.from(Alias::new("semantic_indexes"))
+				.and_where(Expr::col("tenant").eq(tenant))
+				.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+				.and_where(Expr::col("revision").eq(input.index_revision))
+				.lock(LockType::Share),
+		)
+		.await?;
 		required(
 			tx,
 			Query::select()
@@ -119,6 +144,9 @@ async fn fence(
 				.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
 				.and_where(Expr::col("id").eq(Expr::value(portion.id)))
 				.and_where(Expr::col("revision").eq(portion.revision))
+				.and_where(Expr::col("point_id").eq(Expr::value(input.point)))
+				.and_where(Expr::col("index_revision").eq(input.index_revision))
+				.and_where(Expr::col("authority").eq(Expr::value(authority.clone())))
 				.and_where(Expr::col("state").eq("READY"))
 				.and_where(Expr::col("deleted").eq(false))
 				.lock(LockType::Share),
@@ -331,5 +359,12 @@ pub(super) async fn admit(
 	insert(tx, send, send.id, approval).await?;
 	// Charge once here, including for Memory Units and lost replies.
 	budgets::record_charge(tx, &charge, None, now).await?;
+	// Budget writes may have waited. The settings lock excludes a new
+	// owner, but time can still invalidate this one. Roll back the charge,
+	// dispatch and approval consumption together if the lease ran out.
+	if let Some(input) = &portion.thread {
+		let (claim, _) = input.owner.as_ref().ok_or_else(changed)?;
+		claim.require(tx, false).await?;
+	}
 	Ok(true)
 }

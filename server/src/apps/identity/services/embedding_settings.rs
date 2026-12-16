@@ -25,9 +25,10 @@ impl TenantAdministrations {
 			.store
 			.pool
 			.atomic(&administrator.scope()?, async |tx| {
-				administrator
-					.locked_for(tx, TENANT_UPDATE, update.is_some())
-					.await?;
+				// The decision uses current authority without changing policy.
+				// The Tenant row serializes it with admission and activation.
+				// An exclusive policy lock would wait for in-flight source reads.
+				administrator.locked_for(tx, TENANT_UPDATE, false).await?;
 				let estimate = if let Some(update) = update {
 					let confirmed = update.confirm || update.retry.is_some();
 					let estimate = if let Some(answer) = &update.retry {

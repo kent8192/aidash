@@ -71,7 +71,15 @@ pub(crate) struct Portion {
 	digest: String,
 	ordinal: i64,
 	target: String,
-	thread: Option<Uuid>,
+	thread: Option<ThreadInput>,
+}
+
+struct ThreadInput {
+	id: Uuid,
+	point: Uuid,
+	index_revision: i64,
+	// A bare portion can look up a receipt but cannot authorize a send.
+	owner: Option<(embedding_settings::SwitchClaim, serde_json::Value)>,
 }
 
 impl Portion {
@@ -133,7 +141,12 @@ impl Portion {
 			digest: digest.to_owned(),
 			ordinal: 0,
 			target: target.to_owned(),
-			thread: Some(entry.thread_id),
+			thread: Some(ThreadInput {
+				id: entry.thread_id,
+				point: entry.point_id,
+				index_revision: entry.index_revision,
+				owner: None,
+			}),
 			owner: None,
 		}
 	}
@@ -271,6 +284,16 @@ async fn saved(
 	native::query_scalar(&sql).scalar_optional(tx).await
 }
 
+// Thread publication consumes only a saved result for this exact source.
+// Re-reading a receipt must never trigger a new provider dispatch.
+pub(super) async fn receipt(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	portion: &Portion,
+) -> Result<Vec<f32>> {
+	saved(tx, tenant, &portion.key).await?.ok_or_else(changed)
+}
+
 /// Preserve a result independently of publication and never let a late
 /// failure overwrite it. No searchable table is changed here.
 struct DispatchAttempt {
@@ -362,6 +385,25 @@ pub(crate) struct Replacement {
 	pub tenant: String,
 	pub revision: i64,
 	pub portion: Portion,
+}
+
+impl Replacement {
+	pub(super) fn claimed(
+		claim: &embedding_settings::SwitchClaim,
+		entry: &crate::apps::knowledge::serializers::contracts::Entry,
+		authority: &serde_json::Value,
+		digest: &str,
+	) -> Self {
+		let mut portion = Portion::thread(&claim.key(), entry, digest);
+		if let Some(thread) = &mut portion.thread {
+			thread.owner = Some((claim.clone(), authority.clone()));
+		}
+		Self {
+			tenant: claim.tenant.clone(),
+			revision: claim.revision,
+			portion,
+		}
+	}
 }
 
 pub(crate) async fn run_index<F>(

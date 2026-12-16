@@ -88,6 +88,23 @@ update and omit `confirm`. Reload after a conflict. Approval permits one
 retry of the affected input. An exact saved reply takes precedence, and
 another lost response requires another decision. A null cost is unknown.
 
+### Recovering a pending embedding switch
+
+The Thread worker handles up to two Tenants concurrently. A queued Tenant
+has no claim until a slot is available. At that point the worker claims the
+pending settings revision for five minutes using the database clock.
+It commits that retry deadline before reading inputs
+and renews it between inputs on longer builds. A stopped worker needs no
+manual reset. The next sweep after expiry can resume from exact saved
+receipts. An unanswered charge decision still blocks dispatch after expiry.
+
+Only the saved source authority spans an embedding call. Activation checks
+the current claim, source access, versions and complete Drive and Thread
+replacements, then commits the Thread generations and active model together.
+A conflicting change leaves the previous model searchable. Drain workers
+before switching versions. For recovery use a version that honors the same
+claim deadlines, settings revisions and retry consent ledger.
+
 ### Rust management shell (opt-in)
 
 The generated `commands-shell` feature is intentionally not a default feature.
