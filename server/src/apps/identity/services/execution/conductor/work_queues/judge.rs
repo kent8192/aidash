@@ -2819,6 +2819,30 @@ mod tests {
 			.unwrap();
 		access.finish(Ok(())).await.unwrap();
 
+		// The provider responds outside the transaction. A different
+		// connection must recover the reservation and skip the leased item.
+		let mut other = store.pool.begin(&scope).await.unwrap();
+		let mut loaded = super::super::super::journal::read(&mut *other, card.id)
+			.await
+			.unwrap()
+			.unwrap();
+		assert!(
+			matches_snapshot(&loaded, &candidate_p1),
+			"fresh verdict was fenced by its own reload"
+		);
+		let sibling = next_judge_candidate(
+			&mut other,
+			&mut loaded,
+			creator_run.id,
+			card.id,
+			&BTreeSet::new(),
+		)
+		.await
+		.unwrap()
+		.unwrap();
+		assert_eq!(sibling.item_task_id, t2.id);
+		other.rollback().await.unwrap();
+
 		// Failures 1, 2, 3 record backoff without entering JudgmentHold.
 		for failure in 1..=4 {
 			let mut tx = store.pool.begin(&scope).await.unwrap();
