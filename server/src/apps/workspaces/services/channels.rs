@@ -281,3 +281,6 @@ impl Channels {
 		lease.finish(result).await
 	}
 }
+
+#[cfg(test)]
+mod authority_tests;

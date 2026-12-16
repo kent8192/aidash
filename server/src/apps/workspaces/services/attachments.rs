@@ -73,6 +73,36 @@ pub(crate) async fn render_wav(media_type: &str, bytes: &[u8]) -> Result<Vec<u8>
 /// provider that cannot take it says so when it is sent (decision 12 of #1168).
 const MEASURED_MEDIA_BYTES: u64 = aidash_application::capabilities::multipart::PATCH_BYTES as u64;
 
+#[cfg(test)]
+type DecodePause = Box<dyn FnOnce() -> tokio::sync::oneshot::Sender<()> + Send>;
+
+#[cfg(test)]
+tokio::task_local! {
+	// One request can stop its own blocking worker without affecting other decoders.
+	pub(crate) static DECODE_PAUSE: std::cell::Cell<Option<DecodePause>>;
+}
+
+fn validate_upload(
+	media_type: String,
+	bytes: Vec<u8>,
+) -> impl FnOnce() -> std::result::Result<
+	aidash_integrations::media::Measurements,
+	aidash_integrations::media::Refusal,
+> {
+	#[cfg(test)]
+	let pause = DECODE_PAUSE.try_with(std::cell::Cell::take).ok().flatten();
+	move || {
+		#[cfg(test)]
+		if let Some(pause) = pause {
+			let finished = pause();
+			let result = aidash_integrations::media::validate(&media_type, &bytes);
+			let _ = finished.send(());
+			return result;
+		}
+		aidash_integrations::media::validate(&media_type, &bytes)
+	}
+}
+
 /// Attach a finished upload (ADR 0168). Its bytes become the attachment's
 /// object as they are; an image or audio file small enough is decoded first,
 /// as an Agent's attachment is, to measure it and refuse one that does not
@@ -116,8 +146,7 @@ pub(crate) async fn from_upload(
 	let decodable = file.media_type.starts_with("image/") || file.media_type.starts_with("audio/");
 	let measured = if decodable && file.size <= MEASURED_MEDIA_BYTES {
 		let bytes = read_upload(store, lease, &file).await?;
-		let media_type = file.media_type.clone();
-		decode(move || aidash_integrations::media::validate(&media_type, &bytes)).await?
+		decode(validate_upload(file.media_type.clone(), bytes)).await?
 	} else {
 		aidash_integrations::media::Measurements::default()
 	};
