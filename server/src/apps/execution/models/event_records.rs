@@ -135,6 +135,8 @@ pub(crate) async fn activation(
 	kind: &str,
 	data: Value,
 ) -> Result<()> {
+	#[cfg(test)]
+	tests::legacy_claim(tx).await?;
 	let (thread, node) = local.unzip();
 	insert(
 		tx,

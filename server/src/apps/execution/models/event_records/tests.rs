@@ -514,6 +514,15 @@ pub(super) async fn legacy_owner(tx: &mut dyn TransactionExecutor) -> Result<boo
 	.await
 }
 
+// D1 activation already used try-lock. Its immediate INSERT can then
+// take the transaction advisory again without waiting on another writer.
+pub(super) async fn legacy_claim(tx: &mut dyn TransactionExecutor) -> Result<()> {
+	if legacy_owner(tx).await? && !try_sequence(tx).await? {
+		return Err(super::busy().into());
+	}
+	Ok(())
+}
+
 pub(super) async fn immediate(
 	tx: &mut dyn TransactionExecutor,
 	fields: Vec<reinhardt::query::SimpleExpr>,
@@ -637,6 +646,8 @@ async fn publication_holds_the_key_through_deferred_commit_and_never_leaks_a_cur
 	)
 	.await
 	.unwrap();
+	let run = crate::tenant_roots::egress_run(&store, "acme").await;
+	let legacy = db.pool().await.with_legacy_events();
 	// Fixture DDL delays only the first writer, after its real INSERT has
 	// allocated a public identity. No manual publication hook or fake clock.
 	for ddl in [
@@ -688,6 +699,16 @@ async fn publication_holds_the_key_through_deferred_commit_and_never_leaks_a_cur
 			tokio::time::sleep(Duration::from_millis(10)).await;
 		}
 		assert!(!try_sequence(&mut *gate).await.unwrap());
+		let mut claim = legacy.begin(&scope).await.unwrap();
+		let refused = timeout(
+			Duration::from_secs(2),
+			activation(&mut *claim, run, None, "test.claim", json!({"run_id":run})),
+		)
+		.await
+		.expect("D1 activation must share the nonblocking key")
+		.unwrap_err();
+		assert!(refused.has_database_code("55P03"), "{refused:?}");
+		claim.rollback().await.unwrap();
 		let busy = timeout(
 			Duration::from_secs(2),
 			store.emit(&scope, None, "test.next", json!({"key":"next"})),
@@ -720,4 +741,14 @@ async fn publication_holds_the_key_through_deferred_commit_and_never_leaks_a_cur
 		resumed.iter().map(|row| row.id).collect::<Vec<_>>(),
 		[next.id]
 	);
+	let mut claim = legacy.begin(&scope).await.unwrap();
+	activation(&mut *claim, run, None, "test.claim", json!({"run_id":run}))
+		.await
+		.unwrap();
+	claim.commit().await.unwrap();
+	let claims = page(&store.pool, &scope, next.sequence).await;
+	assert_eq!(claims.len(), 1);
+	assert_eq!(claims[0].kind, "test.claim");
+	assert_eq!(claims[0].node, None);
+	assert_eq!(claims[0].thread_id, None);
 }
