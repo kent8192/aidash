@@ -1615,6 +1615,8 @@
   "driveIndexNotIndexed": "Not indexed",
   "driveMore": "Next files",
   "driveRestore": "Restore",
+  "driveRestoreUnconfirmed": "Could not confirm whether the file was restored. Check the current Drive before trying again.",
+  "driveUploadUnconfirmed": "Could not confirm whether the file was saved. Check the current Drive before uploading again.",
   "driveRestoreReplace": "A file now exists at this path. Restore over it?",
   "driveIndexEstimate": "Estimated indexing cost for version",
   "driveIndexConfirm": "Confirm indexing",

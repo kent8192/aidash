@@ -364,6 +364,30 @@ struct ManifestDelta {
 	current: BTreeMap<String, PathState>,
 }
 
+/// Look up the result without falling through to a new publication. The
+/// caller checks the current grant and binds the operation to its input.
+pub(super) async fn publication_receipt(
+	tx: &mut dyn TransactionExecutor,
+	drive: &Drive,
+	tenant: &str,
+	operation: Uuid,
+) -> Result<Option<Publication>> {
+	#[derive(Deserialize)]
+	struct Receipt {
+		version: i64,
+	}
+	let mut query = select("drive_versions", tenant);
+	query
+		.and_where(col("drive_id").eq(Expr::value(drive.id)))
+		.and_where(col("operation_id").eq(Expr::value(operation)));
+	let Some(receipt) = rows::<Receipt>(tx, &query).await?.pop() else {
+		return Ok(None);
+	};
+	Ok(Some(Publication::Published {
+		version: version_ref(tx, tenant, drive.id, receipt.version).await?,
+	}))
+}
+
 pub(super) async fn publish(
 	tx: &mut dyn TransactionExecutor,
 	drive: &Drive,
@@ -397,20 +421,10 @@ pub(super) async fn publish_checked(
 		}
 	}
 	let tenant = &grant.tenant;
-	if let Some(operation) = provenance.operation_id {
-		#[derive(Deserialize)]
-		struct Receipt {
-			version: i64,
-		}
-		let mut query = select("drive_versions", tenant);
-		query
-			.and_where(col("drive_id").eq(Expr::value(drive.id)))
-			.and_where(col("operation_id").eq(Expr::value(operation)));
-		if let Some(receipt) = rows::<Receipt>(tx, &query).await?.pop() {
-			return Ok(Publication::Published {
-				version: version_ref(tx, tenant, drive.id, receipt.version).await?,
-			});
-		}
+	if let Some(operation) = provenance.operation_id
+		&& let Some(receipt) = publication_receipt(tx, drive, tenant, operation).await?
+	{
+		return Ok(receipt);
 	}
 	let current = path_states(tx, drive, tenant, &changes).await?;
 	let conflicts = aidash_application::drive::conflicts(drive.head, base, &current, &changes);
