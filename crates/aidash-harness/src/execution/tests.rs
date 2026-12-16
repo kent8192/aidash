@@ -764,12 +764,20 @@ async fn step_log_distinguishes_a_lost_lease_from_concurrent_tool_time(leases: L
 	.await
 	.unwrap();
 
+	// A durable placement wait returns Ok to release the worker. It must
+	// still be distinguishable from an ordinary step without inference.
+	let mut deferred = Scope::new(&leases);
+	deferred.placement = Some(Uuid::new_v4());
+	advance(Box::new(deferred), &leases, Uuid::nil(), 60)
+		.await
+		.unwrap();
+
 	let output = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
 	let lines: Vec<_> = output
 		.lines()
 		.filter(|line| line.contains("worker step timings"))
 		.collect();
-	assert_eq!(lines.len(), 3, "{output}");
+	assert_eq!(lines.len(), 4, "{output}");
 	assert!(
 		lines[0].contains("lease_ms=23") && lines[0].contains("no_model_reason=\"lease_lost\""),
 		"{output}"
@@ -791,4 +799,9 @@ async fn step_log_distinguishes_a_lost_lease_from_concurrent_tool_time(leases: L
 		"{output}"
 	);
 	assert!(lines[2].contains("tool_calls=0"), "{output}");
+	assert!(
+		lines[3].contains("outcome=\"placement_wait\"")
+			&& lines[3].contains("no_model_reason=\"placement_wait\""),
+		"{output}"
+	);
 }
