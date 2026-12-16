@@ -12,6 +12,18 @@ fixed search path. It permits Egress to publish with its existing event grants
 while keeping the gate inaccessible. The key guard covers the Worker's
 read-only Node directory. Neither guard resolves caller-provided relations.
 
+Before applying `execution/0306_upload_transfer_leases`, stop all upload
+writers and collectors across Cells. Drain pending writes and upgrade both
+roles together. An older collector can remove a digest still in use by a
+transfer. For rollback, stop new writes, reconcile uncertain outcomes and
+let a compatible collector finish or reclaim every transfer, including
+expired ones. Drain legacy intents before stopping that collector. Never
+delete reservations by hand. The migration uses PostgreSQL DDL for a
+column comment and a rollback-only check, which have no typed Reinhardt
+equivalents. The check runs under the table lock before any columns drop.
+If it fails, keep the current schema and complete recovery with a
+transfer-aware version.
+
 For #1606, `registry/0126_queue_wave_read` extends the PostgreSQL descriptor
 validator after `registry/0125_playbook_definition_lock`. The registered
 `queue_wave_read` operation uses the Conductor provider and the existing
