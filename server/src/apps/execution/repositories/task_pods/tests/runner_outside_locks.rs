@@ -527,3 +527,39 @@ async fn sweep_busy_snapshot_receipt_restores_the_due_command_without_a_failure(
 	assert_eq!(control.calls().len(), 2);
 	assert!(due(&rig, layer).await.is_empty());
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn sweep_late_snapshot_cannot_acknowledge_a_new_delivery_lease(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let (rig, control, _server) = barrier_runner(&db, tar(&[]), true).await;
+	let layer = pending_snapshots(&rig, 1, "claim-a").await;
+	let pending = rig.rows(layer).await.checkpoints;
+	let handover = async {
+		control.snapshot.entered.notified().await;
+		// Move directly to the persisted state after the lease expired
+		// and a second worker claimed the same command.
+		let mut replacement = due(&rig, layer).await.pop().unwrap();
+		assert_eq!(replacement.attempts, 1);
+		replacement.attempts += 1;
+		replacement.next_attempt_at += chrono::Duration::hours(1);
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		TaskLayerCommand::objects()
+			.save_with_executor(&mut *tx, &replacement)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+		control.snapshot.release.notify_one();
+		replacement
+	};
+	let (replacement, delivery) = timeout(CONCURRENT_TIMEOUT, async {
+		tokio::join!(handover, outbox::run_layer_now(&rig.store, layer))
+	})
+	.await
+	.unwrap();
+	delivery.unwrap();
+	assert_eq!(due(&rig, layer).await, vec![replacement]);
+	assert_eq!(rig.rows(layer).await.checkpoints, pending);
+}

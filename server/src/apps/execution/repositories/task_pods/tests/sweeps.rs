@@ -206,7 +206,7 @@ async fn sweep_stint_feed_passes_a_full_page_but_never_overtakes_its_locked_head
 			} else {
 				at - chrono::Duration::seconds(1)
 			})
-			.build();
+			.finish();
 		LayerStintEnd::objects()
 			.insert_with_executor(&mut *tx, &row)
 			.await
