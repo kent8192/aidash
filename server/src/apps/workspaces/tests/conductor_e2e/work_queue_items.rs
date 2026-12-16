@@ -3921,14 +3921,37 @@ async fn goal_judge_propagates_provider_errors_once_and_retries_only_invalid_jso
 		.await
 		.unwrap();
 
-	let err = Box::pin(work_queue_settle_ready_items(
+	Box::pin(work_queue_settle_ready_items(
 		&scenario.runtime,
 		&aidash_application::tenancy::TenancyScope::tenant("acme").unwrap(),
 		scenario.thread,
 		false,
 	))
 	.await
-	.expect_err("Goal judge failure must surface");
+	.expect("Goal judge error must be recorded per item without failing the pass");
+
+	let events_sql = Query::select()
+		.expr(Expr::col("event").cast_as(Alias::new("text")))
+		.from(Alias::new("subnode_journal_events"))
+		.and_where(Expr::col("card").eq(Expr::value(scenario.thread)))
+		.order_by(Alias::new("sequence"), Order::Desc)
+		.to_string(PostgresQueryBuilder);
+	let raw_events: Vec<String> = query_scalar(&events_sql)
+		.scalar_all(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+	let judge_error = raw_events
+		.iter()
+		.filter_map(|raw| serde_json::from_str::<aidash_domain::topology::journal::Event>(raw).ok())
+		.find_map(|event| match event.change {
+			aidash_domain::topology::journal::Change::JudgeFailed { item, error, .. }
+				if item == "judge-err-1" =>
+			{
+				Some(error)
+			}
+			_ => None,
+		})
+		.expect("JudgeFailed event must record the provider/parse error");
 
 	let calls_sql = Query::select()
 		.column(Alias::new("id"))
@@ -3978,8 +4001,8 @@ async fn goal_judge_propagates_provider_errors_once_and_retries_only_invalid_jso
 	match case {
 		JudgeOutcomeCase::ProviderThrottle => {
 			assert!(
-				matches!(err, aidash_server::Error::ProviderThrottle(_)),
-				"expected ProviderThrottle, got {err:?}"
+				judge_error.starts_with("Provider throttled the request (HTTP 429):"),
+				"expected ProviderThrottle in JudgeFailed error, got {judge_error}"
 			);
 			assert_eq!(
 				provider_calls, 1,
@@ -3993,11 +4016,8 @@ async fn goal_judge_propagates_provider_errors_once_and_retries_only_invalid_jso
 		}
 		JudgeOutcomeCase::ProviderRejected503 => {
 			assert!(
-				matches!(
-					err,
-					aidash_server::Error::ProviderRejected { status: 503, .. }
-				),
-				"expected ProviderRejected(503), got {err:?}"
+				judge_error.starts_with("OpenRouter returned 503:"),
+				"expected ProviderRejected(503) in JudgeFailed error, got {judge_error}"
 			);
 			assert_eq!(provider_calls, 1, "must not run index=1 retry on 503");
 			assert_eq!(
@@ -4007,13 +4027,9 @@ async fn goal_judge_propagates_provider_errors_once_and_retries_only_invalid_jso
 			);
 		}
 		JudgeOutcomeCase::InvalidJsonTwice => {
-			assert!(
-				matches!(
-					err,
-					aidash_server::Error::Invalid(ref msg)
-						if msg == "The Goal judge returned invalid JSON after retry."
-				),
-				"expected invalid JSON after retry, got {err:?}"
+			assert_eq!(
+				judge_error, "The Goal judge returned invalid JSON after retry.",
+				"expected invalid JSON after retry in JudgeFailed error"
 			);
 			assert_eq!(provider_calls, 2, "must retry invalid JSON once");
 			assert_eq!(

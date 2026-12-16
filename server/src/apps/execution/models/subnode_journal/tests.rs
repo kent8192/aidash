@@ -120,7 +120,7 @@ async fn concurrent_subnode_appends_rebuild_search_rows(#[future] database: Data
 		bindings: Default::default(),
 		limits: Default::default(),
 	}));
-	let (Append::Written(applied, _), _) = submit(&pool, &scope, &stream, "apply", &topology)
+	let (Append::Written(applied, _, _), _) = submit(&pool, &scope, &stream, "apply", &topology)
 		.await
 		.unwrap()
 	else {
@@ -155,7 +155,7 @@ async fn concurrent_subnode_appends_rebuild_search_rows(#[future] database: Data
 					};
 					loop {
 						match submit(&pool, &scope, &stream, &key, &change).await {
-							Ok((Append::Written(event, _), elapsed)) => {
+							Ok((Append::Written(event, _, _), elapsed)) => {
 								assert!(
 									matches!(event.change, Change::Enqueued { .. }),
 									"{key}: {:?}",
@@ -216,7 +216,7 @@ async fn concurrent_subnode_appends_rebuild_search_rows(#[future] database: Data
 		reason: "Withdrawn".into(),
 	};
 	assert!(
-		matches!(submit(&pool,&scope,&stream,"stop-item",&stop).await.unwrap().0,Append::Written(e,_) if matches!(e.change,Change::Stopped{..}))
+		matches!(submit(&pool,&scope,&stream,"stop-item",&stop).await.unwrap().0,Append::Written(e,_,_) if matches!(e.change,Change::Stopped{..}))
 	);
 	let mut tx = pool.begin(&scope).await.unwrap();
 	compare_projections(&mut *tx, &stream).await;
@@ -500,7 +500,7 @@ async fn scripted_subnode_appends_rebuild_each_projection(
 					tx.release_savepoint("discard_proposal").await.unwrap();
 					assert!(stream.rows(&mut *tx).await.unwrap().is_empty());
 				}
-				let Append::Written(event, notices) = stream
+				let Append::Written(event, notices, _) = stream
 					.append(&mut *tx, command(format!("step-{i}")), None)
 					.await
 					.unwrap()
@@ -610,7 +610,7 @@ async fn scripted_subnode_appends_rebuild_each_projection(
 			.await
 			.unwrap();
 		assert!(
-			matches!(append, Append::Written(event, _) if !matches!(event.change, Change::Refused(_)))
+			matches!(append, Append::Written(event, _, _) if !matches!(event.change, Change::Refused(_)))
 		);
 		let mut tx = pool.begin(&scope).await.unwrap();
 		compare_projections(&mut *tx, &stream).await;

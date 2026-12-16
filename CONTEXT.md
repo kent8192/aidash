@@ -1386,6 +1386,18 @@ _Avoid_: forward, relay
 **Orphaned Work** (ADR 0216):
 Work left with a holder whose Run failed or was cancelled, or whose successful end left no final text or no unambiguous Host Return route. The team fails and the host stops the rest of its work. A Run still under Lease Recovery has not ended.
 
+**Stop** (ADR 0218):
+The decision to halt a Subnode, Participant, or Work Queue Item, closing its queues so no new work starts and cancelling all open items, live Tasks, and Runs in that scope.
+_Avoid_: Finished (requires every Task and Run to have ended), pause
+
+**Settle** (ADRs 0209, 0216 and 0218):
+To record the terminal or parked outcome of a Work Queue Item or held piece of work and end the Runs of that attempt.
+_Avoid_: Finish, close (closing a queue stops new intake)
+
+**Finished** (ADRs 0197 and 0218):
+The state of a Subnode or Task Plan entry once no work remains, all Work Queue Items are terminal, no Item Task or Participant Task has a live Run, no Participant is waiting for a reply, and all requested stops are confirmed.
+_Avoid_: Stop (the logical decision to halt), Participant Run (say Participant Task and its Run)
+
 **Topology Request** (from stage 2):
 A request to the Conductor to change a Subnode's Topology, with its reason. A Participant sends one from inside the Subnode; a person sends one by editing the Graph View.
 _Avoid_: request (unqualified), change request

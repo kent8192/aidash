@@ -6,7 +6,7 @@
 //! boundaries and settled/stopped execution state are always read from local
 //! host database state, never from caller JSON.
 
-use super::super::{Access, journal, plan::node_stops};
+use super::super::{Access, journal};
 use crate::apps::execution::models::subnode_journal::{Append, batch};
 use crate::apps::identity::repositories::{budgets, node_registrations as registrations};
 use crate::apps::identity::services::execution::access_for_run;
@@ -79,7 +79,7 @@ async fn append_event(
 	// The Journal persists refusals too. A durable receipt alone cannot
 	// authorize a Node commitment, even on an idempotent retry.
 	let receipt = stream.append(tx, command, None).await?;
-	let (Append::Written(recorded, _) | Append::Replay(recorded)) = &receipt;
+	let (Append::Written(recorded, _, _) | Append::Replay(recorded)) = &receipt;
 	if recorded.sender_task.is_some()
 		|| !matches!(recorded.change, domain_journal::Change::NodeMigration(_))
 	{
@@ -87,7 +87,7 @@ async fn append_event(
 			"The Journal did not accept the Node migration.".into(),
 		));
 	}
-	if let Append::Written(written, _) = receipt {
+	if let Append::Written(written, _, _) = receipt {
 		state.apply(&written).map_err(|why| {
 			Error::Internal(format!("Invalid committed Node migration event: {why:?}"))
 		})?;
@@ -319,18 +319,16 @@ async fn check_participant_work_settled(
 	admission_cancelled: bool,
 	executions: &[ExecutionRow],
 ) -> Result<bool> {
-	let pending_stop: Option<Uuid> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("task_id"))
-			.from(Alias::new("task_plan_node_stops"))
-			.and_where(Expr::col("card_id").eq(Expr::value(local_thread)))
-			.and_where(Expr::col("confirmed_at").is_null())
-			.limit(1)
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut *tx)
-	.await?;
-	if pending_stop.is_some() {
+	let pending_stop = super::super::journal::read(tx, local_thread)
+		.await?
+		.is_some_and(|saved| {
+			saved
+				.state
+				.ends_unconfirmed
+				.iter()
+				.any(|end| end.kind == domain_journal::EndKind::Node)
+		});
+	if pending_stop {
 		return Ok(false);
 	}
 	if executions.iter().any(|row| row.lease_owner.is_some()) {
@@ -425,28 +423,6 @@ async fn check_cost_boundary(
 	Ok(true)
 }
 
-async fn node_stops_pending(
-	tx: &mut dyn TransactionExecutor,
-	tasks: impl Iterator<Item = Uuid>,
-) -> Result<bool> {
-	let mut tasks = tasks.peekable();
-	if tasks.peek().is_none() {
-		return Ok(false);
-	}
-	let pending: Option<Uuid> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("task_id"))
-			.from(Alias::new("task_plan_node_stops"))
-			.and_where(Expr::col("task_id").is_in(tasks.map(Expr::value)))
-			.and_where(Expr::col("confirmed_at").is_null())
-			.limit(1)
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut *tx)
-	.await?;
-	Ok(pending.is_some())
-}
-
 /// Open durable multi-Node coordination on the requesting Node.
 pub(crate) async fn start_coordination_in(
 	tx: &mut dyn TransactionExecutor,
@@ -539,7 +515,9 @@ pub(crate) async fn finalize_coordination_in(
 		.values()
 		.flat_map(|share| share.stop_tasks.iter().copied())
 		.collect();
-	let stops_pending = node_stops_pending(tx, stop_tasks.into_iter()).await?;
+	let stops_pending = stop_tasks
+		.iter()
+		.any(|task| state.has_unconfirmed_node_stop(*task));
 	let effective_checks = final_checks_passed && state.stopped.is_none() && !stops_pending;
 	let now = Utc::now();
 	let result = if let Some(reason) = abort_reason {
@@ -998,14 +976,12 @@ async fn resolve_affected_node_targets(
 	deployment: Option<&DeploymentId>,
 	tenant: &str,
 	local_node: &str,
-	run_id: Option<Uuid>,
-	subnode: Uuid,
 	state: &domain_journal::State,
 	doc: &Topology,
 	input: &Value,
-) -> Result<(Vec<NodeSeatTarget>, bool)> {
+) -> Result<(Vec<NodeSeatTarget>, Vec<Uuid>)> {
 	let Some(applied) = &state.topology else {
-		return Ok((Vec::new(), false));
+		return Ok((Vec::new(), Vec::new()));
 	};
 	let pieces = state.work.pieces();
 	let mut affected = BTreeSet::new();
@@ -1047,7 +1023,7 @@ async fn resolve_affected_node_targets(
 	}
 
 	let mut targets = Vec::new();
-	let mut stops_enqueued = false;
+	let mut stop_tasks = Vec::new();
 	for seat in &applied.document.participants {
 		let Participant::Node {
 			id, node, agent, ..
@@ -1094,16 +1070,11 @@ async fn resolve_affected_node_targets(
 				)));
 			};
 
-			let stop_row: Option<(Option<chrono::DateTime<Utc>>,)> = native::query_as(
-				&Query::select()
-					.column(Alias::new("confirmed_at"))
-					.from(Alias::new("task_plan_node_stops"))
-					.and_where(Expr::col("task_id").eq(Expr::value(task)))
-					.to_string(PostgresQueryBuilder),
-			)
-			.columns(&["confirmed_at"])
-			.fetch_optional(&mut *tx)
-			.await?;
+			if state.has_unconfirmed_node_stop(task) {
+				return Err(Error::Refused(format!(
+					"Wait for delegated Node stop on {id} to settle before multi-Node migration."
+				)));
+			}
 			let task_status: Option<String> = native::query_scalar(
 				&Query::select()
 					.column(Alias::new("status"))
@@ -1117,26 +1088,11 @@ async fn resolve_affected_node_targets(
 				task_status.as_deref(),
 				Some("COMPLETED" | "CANCELLED" | "ABANDONED" | "FAILED")
 			);
-			match stop_row {
-				Some((None,)) => {
-					return Err(Error::Refused(format!(
-						"Wait for delegated Node stop on {id} to settle before multi-Node migration."
-					)));
-				}
-				None if !task_terminal && !revoked => {
-					if let Some(conductor_run) = run_id {
-						node_stops::enqueue(
-							tx,
-							tenant,
-							subnode,
-							conductor_run,
-							std::iter::once(task),
-						)
-						.await?;
-						stops_enqueued = true;
-					}
-				}
-				_ => {}
+			let stop_confirmed = state
+				.seen
+				.contains_key(&format!("node-stop-confirmed:{task}"));
+			if !stop_confirmed && !task_terminal && !revoked {
+				stop_tasks.push(task);
 			}
 			if let Some(dep) = deployment
 				&& !peer_registration_allows(tx, dep, tenant, local_node, &addr).await?
@@ -1156,7 +1112,7 @@ async fn resolve_affected_node_targets(
 			});
 		}
 	}
-	Ok((targets, stops_enqueued))
+	Ok((targets, stop_tasks))
 }
 
 fn outcome_from_decision(decision: &domain::CoordinatorDecision) -> Option<domain::Outcome> {
@@ -1232,7 +1188,7 @@ async fn coordinate_for_topology_inner(
 	let tenant = access.identity.tenant.clone();
 	let outcome = async {
 		access.use_node(run.node.clone()).await?;
-		let Some(saved) = super::super::saved(&mut access, run.thread_id).await? else {
+		let Some(mut saved) = super::super::saved(&mut access, run.thread_id).await? else {
 			return Ok((None, false));
 		};
 		let state = &saved.state;
@@ -1272,13 +1228,11 @@ async fn coordinate_for_topology_inner(
 			.clone()
 			.migrate(&doc, &plan)
 			.map_err(Error::Refused)?;
-		let (targets, stops_enqueued) = resolve_affected_node_targets(
+		let (targets, stop_tasks) = resolve_affected_node_targets(
 			&mut **access.tx,
 			Some(&f.config.deployment),
 			&tenant,
 			run.node.as_str(),
-			Some(run.id),
-			run.thread_id,
 			state,
 			&doc,
 			input,
@@ -1341,6 +1295,17 @@ async fn coordinate_for_topology_inner(
 			return Err(Error::Conflict(
 				"Migration id already used with different work.".into(),
 			));
+		}
+		let stops_enqueued = !stop_tasks.is_empty();
+		for task in stop_tasks {
+			saved
+				.change_in(
+					&f.store,
+					&mut **access.tx,
+					domain_journal::Change::NodeStopRequested { task },
+					format!("node-stop-req:{task}"),
+				)
+				.await?;
 		}
 		Ok((Some((start, requests)), stops_enqueued))
 	}
@@ -1590,8 +1555,6 @@ pub(super) async fn ensure_coordinated_in(
 		None,
 		&access.identity.tenant,
 		run.node.as_str(),
-		None,
-		run.thread_id,
 		state,
 		doc,
 		input,
@@ -1624,15 +1587,9 @@ pub(super) async fn ensure_coordinated_in(
 	let (gate, _) = budgets::gate(tx, run.id, Utc::now()).await?;
 	if state.stopped.is_some()
 		|| !matches!(gate, Gate::Open)
-		|| node_stops_pending(
-			tx,
-			targets
-				.iter()
-				.map(|t| t.task_id)
-				.collect::<Vec<_>>()
-				.into_iter(),
-		)
-		.await?
+		|| targets
+			.iter()
+			.any(|t| state.has_unconfirmed_node_stop(t.task_id))
 	{
 		return Err(Error::Refused(
 			"A local stop or budget prevents coordination.".into(),
@@ -1945,7 +1902,7 @@ mod tests {
 		};
 		assert!(matches!(
 			stream.append(&mut *tx, worker_cmd, None).await.unwrap(),
-			Append::Written(event, notices)
+			Append::Written(event, notices, _)
 				if matches!(event.change, Change::Refused(domain_journal::Refusal::StaleHolder))
 					&& notices.is_empty()
 		));
