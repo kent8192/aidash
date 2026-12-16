@@ -1578,7 +1578,6 @@ impl WorkerAuthority {
 				models::HumanRequest, repositories::external_agent_history,
 				services::external_agent_history::findings_source,
 			},
-			identity::models::AuthorizationRunRead,
 			workspaces::repositories::goals,
 		};
 		use aidash_domain::deliverable::ExternalAgentFindingsRequest;
@@ -1607,11 +1606,11 @@ impl WorkerAuthority {
 					.await?,
 				);
 			} else {
-				AuthorizationRunRead::record_sources(
+				crate::apps::identity::services::run_inputs::record_run_read(
 					access.tx.as_mut(),
 					run.id,
 					run.thread_id,
-					&[("run".into(), target.run_id)],
+					target.run_id,
 				)
 				.await?;
 			}
@@ -1628,9 +1627,8 @@ impl WorkerAuthority {
 		request: &aidash_domain::deliverable::CorrectionRequest,
 	) -> Result<Value> {
 		use crate::apps::{
-			drives::repository::correction_files,
-			execution::repositories::external_agent_history,
-			identity::{models::AuthorizationRunRead, repositories::execution::details},
+			drives::repository::correction_files, execution::repositories::external_agent_history,
+			identity::repositories::execution::details,
 			workspaces::repositories::corrections::source,
 		};
 		let outer = self.access.read().await;
@@ -1671,11 +1669,11 @@ impl WorkerAuthority {
 				)
 				.await?;
 				if !matching.is_empty() {
-					AuthorizationRunRead::record_sources(
+					crate::apps::identity::services::run_inputs::record_run_read(
 						access.tx.as_mut(),
 						run.id,
 						run.thread_id,
-						&[("run".into(), producer)],
+						producer,
 					)
 					.await?;
 					findings.extend(matching.into_iter().take(8 - findings.len()));

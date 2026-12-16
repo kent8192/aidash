@@ -1013,9 +1013,7 @@ impl Management<'_> {
 		// The item's parent Task is the Item itself; only its Participants see it (ADR 0221).
 		let audience = aidash_domain::provenance::Audience::Item(task.id);
 		if run.id == subnode.creator_run_id {
-			// The handoff publication also records the creator's output. A second
-			// publication through `record_output_in_to` would add a producer walk for
-			// an Item Audience and override the cut.
+			// A single handoff publication also records the creator's output.
 			crate::apps::identity::services::run_inputs::publish(
 				&mut **self.access.tx,
 				subnode.thread_id,
@@ -1210,11 +1208,11 @@ impl Management<'_> {
 				.execute(&sql, convert_values(values))
 				.await
 				.map_err(crate::Error::from)?;
-			crate::apps::identity::models::AuthorizationRunRead::record_sources(
+			crate::apps::identity::services::run_inputs::record_run_read(
 				self.access.tx.as_mut(),
 				run.id,
 				run.thread_id,
-				&[("run".into(), run.id)],
+				run.id,
 			)
 			.await?;
 		}
@@ -1287,9 +1285,7 @@ impl Management<'_> {
 			None => aidash_domain::provenance::Audience::Subnode(subnode.id.0),
 		};
 		if run.id == subnode.creator_run_id {
-			// The handoff publication also records the creator's output. A second
-			// publication through `record_output_in_to` would add a producer walk for
-			// an Item Audience and override the cut.
+			// A single handoff publication also records the creator's output.
 			crate::apps::identity::services::run_inputs::publish(
 				&mut **self.access.tx,
 				subnode.thread_id,

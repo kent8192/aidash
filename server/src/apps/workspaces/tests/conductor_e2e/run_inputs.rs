@@ -246,6 +246,24 @@ async fn item_participant_reads_delivered_notice_and_item_post_without_missing_i
 	assert_eq!(finished.phase(), RunPhase::Completed);
 	assert!(!runs.is_empty());
 	assert_runs_finished_without_recheck_pause(&scenario, &runs).await;
+	for member in &runs {
+		let walk: String = query_scalar(
+			&Query::select()
+				.column("walk")
+				.from("authorization_run_inputs")
+				.and_where(Expr::col("run_id").eq(Expr::value(member.id)))
+				.and_where(Expr::col("resource_kind").eq("task"))
+				.and_where(Expr::col("resource_id").eq(Expr::value(member.task_id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+		assert_eq!(
+			walk, "cut",
+			"a creator handoff must stay cut at Item admission"
+		);
+	}
 
 	let guard = shared.lock().unwrap();
 	let reader_prompts = &guard.seen_prompts[&("reader".into(), Some("page-1".into()))];

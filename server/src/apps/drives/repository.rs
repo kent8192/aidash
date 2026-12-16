@@ -1044,19 +1044,27 @@ pub(crate) async fn source_visible(access: &mut Access, file: Uuid) -> Result<bo
 	}
 }
 
-pub(super) async fn record_reads(
+pub(crate) async fn record_reads(
 	access: &mut Access,
 	run: &aidash_domain::Run,
 	entries: impl IntoIterator<Item = Uuid>,
 ) -> Result<()> {
 	use reinhardt::query::OnConflict;
 	let tenant = access.identity.tenant.clone();
-	let mut entries = entries
+	let entries: Vec<_> = entries
 		.into_iter()
 		.collect::<BTreeSet<_>>()
 		.into_iter()
-		.peekable();
-	while entries.peek().is_some() {
+		.collect();
+	crate::apps::identity::services::run_inputs::publish_drive_files(
+		access.tx.as_mut(),
+		&tenant,
+		run.thread_id,
+		run.id,
+		&entries,
+	)
+	.await?;
+	for chunk in entries.chunks(1000) {
 		let mut query = Query::insert();
 		query
 			.into_table(Alias::new("drive_run_reads"))
@@ -1066,7 +1074,7 @@ pub(super) async fn record_reads(
 					.do_nothing()
 					.to_owned(),
 			);
-		for entry in entries.by_ref().take(1000) {
+		for &entry in chunk {
 			query.values_panic::<_, Value>([
 				Uuid::new_v4().into(),
 				tenant.clone().into(),

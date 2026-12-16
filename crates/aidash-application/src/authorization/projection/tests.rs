@@ -734,7 +734,14 @@ async fn run_snapshot_shows_only_content_visible_in_its_ledger(mut scope: Scope)
 	let mut ev_hidden = event(2, true);
 	ev_hidden.kind = "message.created".into();
 	ev_hidden.data = json!({"id": Uuid::from_u128(21), "visible": true});
-	scope.events = vec![ev_hidden, ev_shown];
+	let mut sibling = event(3, true);
+	sibling.kind = "execution.updated".into();
+	sibling.data = json!({"run_id": Uuid::from_u128(30), "visible": true});
+	let mut hidden_result = event(4, true);
+	hidden_result.kind = "task.completed".into();
+	hidden_result.data =
+		json!({"task_id": Uuid::from_u128(10), "message_id": Uuid::from_u128(21), "visible": true});
+	scope.events = vec![hidden_result, sibling, ev_hidden, ev_shown];
 	let mut ledger = Ledger::default();
 	ledger.inputs.insert(
 		Content::new(ContentKind::Task, Uuid::from_u128(10)),
@@ -745,7 +752,7 @@ async fn run_snapshot_shows_only_content_visible_in_its_ledger(mut scope: Scope)
 		.insert(Content::new(ContentKind::Message, Uuid::from_u128(20)));
 	ledger.inputs.insert(
 		Content::new(ContentKind::WorkspaceEvents, Uuid::from_u128(1)),
-		Walk::Cut,
+		Walk::Producer,
 	);
 	scope.ledger = Some(ledger);
 	let snap = snapshot_untracked(&mut scope, Uuid::from_u128(1), None)

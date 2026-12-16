@@ -179,15 +179,187 @@ pub(crate) async fn record_delegated_task_output(
 	insert_output_row(tx, &tenant, run, thread, "delegated_task", task).await
 }
 
-/// The only writer of `authorization_publications`, `authorization_run_inputs`, and (for produced
-/// content) `authorization_run_outputs`.
+/// Both local and transactional mutations follow the same handoff rule.
+pub(crate) async fn publish_output(
+	tx: &mut dyn TransactionExecutor,
+	run: Uuid,
+	thread: Uuid,
+	kind: &str,
+	id: Uuid,
+	audience: Audience,
+) -> Result<()> {
+	let delegated = kind == "delegated_task";
+	let content_kind = if delegated {
+		ContentKind::Task
+	} else {
+		ContentKind::parse(kind)
+			.ok_or_else(|| Error::Invalid(format!("unknown output kind: {kind}")))?
+	};
+	// Membership alone is not a creator handoff (ADR 0110). An Item
+	// narrows delivery without changing who created the Subnode.
+	let subnode_handoff = if content_kind == ContentKind::Task
+		&& matches!(audience, Audience::Subnode(_) | Audience::Item(_))
+	{
+		let mut owner = Query::select();
+		owner
+			.column("creator_run_id")
+			.from("subnodes")
+			.and_where(Expr::col("thread_id").eq(Expr::value(thread)));
+		if let Audience::Subnode(subnode) = audience {
+			owner.and_where(Expr::col("id").eq(Expr::value(subnode)));
+		}
+		let creator: Option<Uuid> =
+			crate::database::native::query_scalar(&owner.to_string(PostgresQueryBuilder))
+				.scalar_optional(&mut *tx)
+				.await?;
+		creator == Some(run)
+	} else {
+		false
+	};
+	publish(
+		&mut *tx,
+		thread,
+		&Publication {
+			content: Content::new(content_kind, id),
+			producer: Some(run),
+			audience,
+			subnode_handoff,
+		},
+	)
+	.await?;
+	if delegated {
+		record_delegated_task_output(&mut *tx, run, thread, id).await?;
+	}
+	Ok(())
+}
+
+/// Persist one batch in the caller's transaction. Large Drive searches must
+/// not require a round trip per file.
+async fn insert_publications(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	thread: Uuid,
+	publications: &[Publication],
+) -> Result<()> {
+	let now = Utc::now();
+	for chunk in publications.chunks(256) {
+		let mut query = Query::insert();
+		query
+			.into_table(Alias::new(AuthorizationPublication::table_name()))
+			.columns(
+				[
+					"resource_kind",
+					"resource_id",
+					"tenant",
+					"thread_id",
+					"producer_run_id",
+					"audience_scope",
+					"audience_id",
+					"subnode_handoff",
+					"created_at",
+				]
+				.map(Alias::new),
+			)
+			.on_conflict(
+				OnConflict::columns(["resource_kind", "resource_id"])
+					.do_nothing()
+					.to_owned(),
+			);
+		for publication in chunk {
+			let (scope, audience) = audience_scope_and_id(publication.audience);
+			query.values_panic([
+				IntoValue::into_value(publication.content.kind.as_str()),
+				IntoValue::into_value(publication.content.id),
+				IntoValue::into_value(tenant),
+				IntoValue::into_value(thread),
+				IntoValue::into_value(publication.producer),
+				IntoValue::into_value(scope),
+				IntoValue::into_value(audience),
+				IntoValue::into_value(publication.subnode_handoff),
+				IntoValue::into_value(now),
+			]);
+		}
+		let (sql, values) = query.build(PostgresQueryBuilder);
+		tx.execute(&sql, convert_values(values)).await?;
+	}
+	Ok(())
+}
+
+/// The Drive adapter has already authorized the immutable entries. Their
+/// version producers are checked by the Drive source policy on every walk.
+pub(crate) async fn publish_drive_files(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	thread: Uuid,
+	run: Uuid,
+	entries: &[Uuid],
+) -> Result<()> {
+	let publications: Vec<_> = entries
+		.iter()
+		.map(|&id| Publication {
+			content: Content::new(ContentKind::DriveFile, id),
+			producer: None,
+			audience: Audience::Run(run),
+			subnode_handoff: false,
+		})
+		.collect();
+	insert_publications(tx, tenant, thread, &publications).await?;
+	let members = BTreeSet::new();
+	let edges = publications
+		.iter()
+		.flat_map(|p| provenance::deliver(p, &members))
+		.map(|edge| (edge, thread))
+		.collect();
+	insert_edges(tx, tenant, edges).await
+}
+
+/// Record a Run disclosed by an authorized findings, evidence or journal lookup.
+/// A Run resource points to its own journal, independently of who disclosed it.
+pub(crate) async fn record_run_read(
+	tx: &mut dyn TransactionExecutor,
+	reader: Uuid,
+	thread: Uuid,
+	source: Uuid,
+) -> Result<()> {
+	publish(
+		tx,
+		thread,
+		&Publication {
+			content: Content::new(ContentKind::Run, source),
+			producer: None,
+			audience: Audience::Run(reader),
+			subnode_handoff: false,
+		},
+	)
+	.await?;
+	crate::apps::identity::models::AuthorizationRunRead::record_sources(
+		tx,
+		reader,
+		thread,
+		&[("run".into(), source)],
+	)
+	.await
+}
+
+/// The stream has no single producer. Its events are filtered by each
+/// record's own delivery and by thread.events before disclosure.
+fn event_stream(thread: Uuid) -> Publication {
+	Publication {
+		content: Content::new(ContentKind::WorkspaceEvents, thread),
+		audience: Audience::Thread(thread),
+		producer: None,
+		subnode_handoff: false,
+	}
+}
+
+/// Publish content and its Run Inputs in the caller's transaction.
 pub(crate) async fn publish(
 	tx: &mut dyn TransactionExecutor,
 	thread: Uuid,
 	publication: &Publication,
 ) -> Result<Vec<InputEdge>> {
 	let tenant = parent_tenant(tx, "threads", "id", thread).await?;
-	publish_in_tenant(tx, &tenant, thread, publication).await
+	publish_in_tenant(tx, &tenant, thread, publication, true).await
 }
 
 /// A peer Task and Thread live at Home. Only the admitted Run and its Tenant
@@ -209,6 +381,7 @@ pub(crate) async fn publish_peer_task(
 			audience: Audience::Run(run),
 			subnode_handoff: false,
 		},
+		false,
 	)
 	.await?;
 	// Only Run-addressed history can belong to a peer admission.
@@ -221,50 +394,31 @@ async fn publish_in_tenant(
 	tenant: &str,
 	thread: Uuid,
 	publication: &Publication,
+	local_thread: bool,
 ) -> Result<Vec<InputEdge>> {
-	let (audience_scope, audience_id) = audience_scope_and_id(publication.audience);
-	let now = Utc::now();
-
-	let (sql, values) = Query::insert()
-		.into_table(Alias::new(AuthorizationPublication::table_name()))
-		.columns(
-			[
-				"resource_kind",
-				"resource_id",
-				"tenant",
-				"thread_id",
-				"producer_run_id",
-				"audience_scope",
-				"audience_id",
-				"subnode_handoff",
-				"created_at",
-			]
-			.map(Alias::new),
-		)
-		.values_expr(vec![
-			Expr::value(publication.content.kind.as_str()).into(),
-			Expr::value(publication.content.id).into(),
-			Expr::value(tenant).into(),
-			Expr::value(thread).into(),
-			Expr::value(publication.producer).into(),
-			Expr::value(audience_scope).into(),
-			Expr::value(audience_id).into(),
-			Expr::value(publication.subnode_handoff).into(),
-			Expr::value(now).into(),
-		])
-		.expect("one value per column")
-		.on_conflict(
-			OnConflict::columns(["resource_kind", "resource_id"])
-				.do_nothing()
-				.to_owned(),
-		)
-		.build(PostgresQueryBuilder);
-	tx.execute(&sql, convert_values(values)).await?;
-
+	let stream = (local_thread
+		&& matches!(
+			publication.content.kind,
+			ContentKind::Message | ContentKind::Task
+		))
+	.then(|| event_stream(thread));
+	if let Some(ref events) = stream {
+		insert_publications(tx, tenant, thread, &[publication.clone(), events.clone()]).await?;
+	} else {
+		insert_publications(tx, tenant, thread, std::slice::from_ref(publication)).await?;
+	}
 	let members = audience_members(tx, publication.audience).await?;
 	let edges = provenance::deliver(publication, &members);
-	let edge_rows: Vec<(InputEdge, Uuid)> =
-		edges.iter().copied().map(|edge| (edge, thread)).collect();
+	let mut edge_rows: Vec<_> = edges.iter().copied().map(|edge| (edge, thread)).collect();
+	if let Some(events) = stream {
+		// Include the producer when it is a member: it owns the record but
+		// still needs the system's stream to see its event.
+		edge_rows.extend(
+			provenance::deliver(&events, &members)
+				.into_iter()
+				.map(|edge| (edge, thread)),
+		);
+	}
 	insert_edges(tx, tenant, edge_rows).await?;
 
 	// The first publication names the producer. A later publication of the same record by
@@ -365,7 +519,7 @@ pub(crate) async fn admit(
 	}
 
 	let edges = provenance::admit(run, audiences, &history);
-	let edge_rows: Vec<(InputEdge, Uuid)> = edges
+	let mut edge_rows: Vec<(InputEdge, Uuid)> = edges
 		.iter()
 		.filter_map(|edge| {
 			threads_by_content
@@ -373,6 +527,22 @@ pub(crate) async fn admit(
 				.map(|&thread_id| (*edge, thread_id))
 		})
 		.collect();
+	// An Item or Subnode can deliver a record from a link Thread the
+	// recipient did not join directly. Replay its stream as well.
+	let streams: BTreeSet<_> = edge_rows
+		.iter()
+		.filter(|(edge, _)| matches!(edge.content.kind, ContentKind::Message | ContentKind::Task))
+		.map(|(_, thread)| *thread)
+		.collect();
+	for thread in streams {
+		if !audiences.contains(&Audience::Thread(thread)) {
+			edge_rows.extend(
+				provenance::deliver(&event_stream(thread), &BTreeSet::from([run]))
+					.into_iter()
+					.map(|edge| (edge, thread)),
+			);
+		}
+	}
 	insert_edges(tx, &tenant, edge_rows).await?;
 	Ok(edges)
 }

@@ -449,6 +449,29 @@ async fn message_runs_are_looked_up_once_for_the_whole_page(mut scope: Scope) {
 }
 #[rstest]
 #[tokio::test]
+async fn a_task_event_alone_records_the_task_and_completion_message(mut scope: Scope) {
+	let mut snapshot = snapshot();
+	snapshot.messages.clear();
+	snapshot.tasks.clear();
+	snapshot.events = vec![event(
+		"task.completed",
+		json!({
+			"task": {"id": Uuid::from_u128(6)}, "message_id": Uuid::from_u128(15),
+		}),
+	)];
+	track_snapshot(&mut scope, &snapshot).await.unwrap();
+	assert_eq!(
+		scope.records[0].2,
+		vec![
+			("message".into(), Uuid::from_u128(15)),
+			("task".into(), Uuid::from_u128(6)),
+			("workspace_events".into(), snapshot.thread.id),
+		]
+	);
+}
+
+#[rstest]
+#[tokio::test]
 async fn other_events_keep_their_run_without_a_thread_lookup(mut scope: Scope) {
 	let mut snapshot = snapshot();
 	snapshot.events = vec![event(

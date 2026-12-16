@@ -1998,9 +1998,7 @@ impl Store {
 					.scalar_optional(&mut **tx)
 					.await?
 					.flatten();
-				let subnode_handoff_id: Option<Uuid> = if work_queue_item.is_none()
-					&& let Some(giver) = producer
-				{
+				let subnode_handoff_id: Option<Uuid> = if let Some(giver) = producer {
 					crate::database::native::query_scalar(
 						&Query::select()
 							.column(Alias::new("id"))
@@ -2015,7 +2013,13 @@ impl Store {
 					None
 				};
 				let (audience, subnode_handoff) = match subnode_handoff_id {
-					Some(subnode_id) => (Audience::Subnode(subnode_id), true),
+					Some(subnode_id) => (
+						match work_queue_item {
+							Some(item) => Audience::Item(item),
+							None => Audience::Subnode(subnode_id),
+						},
+						true,
+					),
 					None => (Audience::Run(run_id), false),
 				};
 				crate::apps::identity::services::run_inputs::publish(
@@ -3625,34 +3629,10 @@ impl Store {
 		id: Uuid,
 		audience: aidash_domain::provenance::Audience,
 	) -> Result<()> {
-		use aidash_domain::provenance::{Audience, Content, ContentKind, Publication};
-		let delegated = kind == "delegated_task";
-		let content_kind = if delegated {
-			ContentKind::Task
-		} else {
-			ContentKind::parse(kind)
-				.ok_or_else(|| Error::Invalid(format!("unknown output kind: {kind}")))?
-		};
-		let subnode_handoff =
-			content_kind == ContentKind::Task && matches!(audience, Audience::Subnode(_));
-		crate::apps::identity::services::run_inputs::publish(
-			&mut **tx,
-			thread,
-			&Publication {
-				content: Content::new(content_kind, id),
-				producer: Some(run),
-				audience,
-				subnode_handoff,
-			},
+		crate::apps::identity::services::run_inputs::publish_output(
+			&mut **tx, run, thread, kind, id, audience,
 		)
-		.await?;
-		if delegated {
-			crate::apps::identity::services::run_inputs::record_delegated_task_output(
-				&mut **tx, run, thread, id,
-			)
-			.await?;
-		}
-		Ok(())
+		.await
 	}
 	pub(crate) async fn message_in(
 		&self,

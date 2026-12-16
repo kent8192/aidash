@@ -70,6 +70,14 @@ pub async fn track_snapshot(
 		{
 			sources.insert((kind.into(), id));
 		}
+		if read_run.is_some() && event.kind.starts_with("task.") {
+			if let Some(task) = super::projection::event_task_id(event) {
+				sources.insert(("task".into(), task));
+			}
+			if let Some(message) = id(&event.data["message_id"]) {
+				sources.insert(("message".into(), message));
+			}
+		}
 		// Reply threads are gone (#1008), but events recorded before then may
 		// still say a thread was opened on a root message: that reads the root.
 		if event.kind == "message.created" || event.kind == "message.thread_opened" {

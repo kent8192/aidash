@@ -547,6 +547,7 @@ async fn conduct_inner(
 	if op != "topology_apply" {
 		return Err(Error::Forbidden);
 	}
+	let previous_links = previous.as_ref().map(link_memberships).unwrap_or_default();
 	let revision = previous.as_ref().map_or(0, |s| s.revision);
 	if input.get("revision").and_then(Value::as_i64).unwrap_or(0) != revision {
 		return Err(Error::Conflict("The Topology revision changed.".into()));
@@ -1154,6 +1155,7 @@ async fn conduct_inner(
 				.await?;
 		}
 	}
+	replay_new_links(management.access, &state, &previous_links).await?;
 	if !restarted.is_empty() {
 		Box::pin(work_queues::expert::recheck(
 			management.access,
@@ -4036,6 +4038,7 @@ pub(crate) async fn generated(
 	let Some(mut state) = saved(access, root).await? else {
 		return Ok(());
 	};
+	let previous_links = link_memberships(&state);
 	let Some((_, member)) = state
 		.runtime
 		.members
@@ -4105,6 +4108,7 @@ pub(crate) async fn generated(
 			format!("bind:{id}"),
 		)
 		.await?;
+	replay_new_links(access, &state, &previous_links).await?;
 	if !state.runtime.queues.is_empty() {
 		Box::pin(work_queues::expert::recheck(access, f, &mut state, root)).await?;
 		Box::pin(work_queues::outbox::reconcile(
@@ -4276,6 +4280,49 @@ async fn generation_pending(access: &mut Access, task: Uuid) -> Result<bool> {
 	.await
 }
 
+/// Only the current document grants membership. Pinned Item and draining
+/// links must not expose their history to unrelated replacements.
+fn link_memberships(state: &Saved) -> BTreeSet<(Uuid, Uuid)> {
+	let mut links = BTreeSet::new();
+	for spec in &state.document.threads {
+		let Some(&thread) = state.runtime.links.get(&spec.id) else {
+			continue;
+		};
+		for seat in &spec.participants {
+			if let Some(run) = state
+				.runtime
+				.members
+				.get(seat)
+				.and_then(|member| member.run)
+			{
+				links.insert((run, thread));
+			}
+		}
+	}
+	links
+}
+
+/// Claim runs before TopologyApplied and RunBound. Replay after both
+/// changes, including existing Runs whose seats gained another link.
+async fn replay_new_links(
+	access: &mut Access,
+	state: &Saved,
+	previous: &BTreeSet<(Uuid, Uuid)>,
+) -> Result<()> {
+	let mut joined = BTreeMap::<_, BTreeSet<_>>::new();
+	for &(run, thread) in link_memberships(state).difference(previous) {
+		joined
+			.entry(run)
+			.or_default()
+			.insert(card_link_audience(thread));
+	}
+	for (run, audiences) in joined {
+		crate::apps::identity::services::run_inputs::admit(&mut **access.tx, run, &audiences)
+			.await?;
+	}
+	Ok(())
+}
+
 /// The Audience of a write onto a Card link Thread, outside every Work Queue item. The link's
 /// Participants are the queue's declared downstream recipients (ADR 0212), so a Work Queue
 /// Delivery or a wave notice posted there reaches exactly them (ADR 0221). Item paths never use
@@ -4372,6 +4419,40 @@ mod tests {
 			state: topology::journal::State::default(),
 			runtime: Runtime::default(),
 		}
+	}
+
+	#[test]
+	fn topology_replays_only_new_memberships_in_the_current_links() {
+		let mut saved = make_saved(queue_with_external_expert_doc());
+		let (old, new, link) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+		saved.runtime.links.insert("out".into(), link);
+		saved.runtime.members.insert(
+			"collector".into(),
+			make_member(Uuid::new_v4(), old, "collector", "1"),
+		);
+		saved.runtime.members.insert(
+			"expert".into(),
+			make_member(Uuid::new_v4(), new, "expert", "1"),
+		);
+		let before = link_memberships(&saved);
+		assert_eq!(before, BTreeSet::from([(old, link)]));
+		saved
+			.document
+			.threads
+			.iter_mut()
+			.find(|t| t.id == "out")
+			.unwrap()
+			.participants
+			.push("expert".into());
+		assert_eq!(
+			link_memberships(&saved)
+				.difference(&before)
+				.copied()
+				.collect::<Vec<_>>(),
+			[(new, link)]
+		);
+		saved.runtime.members.remove("expert");
+		assert_eq!(link_memberships(&saved), before);
 	}
 
 	#[test]

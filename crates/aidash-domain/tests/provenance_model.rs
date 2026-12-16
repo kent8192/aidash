@@ -16,7 +16,7 @@
 //!   Run nor written by it, wherever on the walk that read is.
 use aidash_domain::provenance::{
 	self, Audience, Content, ContentKind, InputEdge, Journal, Ledger, Policy, Publication, Read,
-	Verdict,
+	Verdict, Walk,
 };
 use proptest::prelude::*;
 use proptest::test_runner::Config;
@@ -412,7 +412,9 @@ impl World {
 					Target::Shared(shared) => shared.audience(),
 					Target::Run(run) => Audience::Run(self.runs[self.run(*run)].id),
 				};
-				let handoff = *handoff && matches!(audience, Audience::Subnode(_));
+				let handoff = *handoff
+					&& producer.is_some()
+					&& matches!(audience, Audience::Subnode(_) | Audience::Item(_));
 				let kind = if handoff {
 					ContentKind::Task
 				} else {
@@ -537,16 +539,13 @@ impl World {
 					Policy::Revoked { .. } => findings.revoked = true,
 					Policy::Unconfirmed { .. } => findings.unconfirmed = true,
 					Policy::Removed => findings.removed = true,
-					Policy::Allowed => {
-						let cut = self.records.iter().any(|record| {
-							record.publication.content == *content
-								&& record.publication.subnode_handoff
-						});
-						if !cut {
-							pending
-								.extend(self.producer(content).filter(|producer| *producer != id));
-						}
-					}
+					Policy::Allowed => {}
+				}
+				let cut = self.records.iter().any(|record| {
+					record.publication.content == *content && record.publication.subnode_handoff
+				});
+				if !cut {
+					pending.extend(self.producer(content).filter(|producer| *producer != id));
 				}
 			}
 		}
@@ -563,6 +562,15 @@ impl World {
 					.iter()
 					.find(|record| record.publication.content == *content)
 					.unwrap();
+				let expected_walk = if record.publication.subnode_handoff {
+					Walk::Cut
+				} else {
+					Walk::Producer
+				};
+				assert_eq!(
+					run.ledger.inputs[content], expected_walk,
+					"walk for {content:?}"
+				);
 				match record.publication.audience {
 					Audience::Item(item) => assert!(
 						run.ever.contains(&Audience::Item(item)),

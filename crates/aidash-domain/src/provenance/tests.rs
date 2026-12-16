@@ -99,6 +99,10 @@ fn only_a_task_handed_to_a_subnode_is_cut() {
 	let mut handoff = publication(task, Some(A), Audience::Subnode(SUBNODE));
 	handoff.subnode_handoff = true;
 	assert_eq!(deliver(&handoff, &members(&[A, B]))[0].walk, Walk::Cut);
+	handoff.audience = Audience::Item(ITEM);
+	assert_eq!(deliver(&handoff, &members(&[B]))[0].walk, Walk::Cut);
+	let late = admit(C, &[Audience::Item(ITEM)].into(), &[handoff]);
+	assert_eq!(late[0].walk, Walk::Cut);
 	let mut note = publication(message(1), Some(A), Audience::Subnode(SUBNODE));
 	note.subnode_handoff = true;
 	assert_eq!(deliver(&note, &members(&[A, B]))[0].walk, Walk::Producer);
@@ -158,7 +162,10 @@ fn reading_content_never_delivered_is_a_writer_bug() {
 }
 
 #[rstest]
-fn a_revoked_read_of_the_producer_refuses_the_reader() {
+#[case(Policy::Allowed)]
+#[case(Policy::Removed)]
+#[case(Policy::Unconfirmed { node: "peer".into() })]
+fn a_revoked_read_of_the_producer_refuses_the_reader(#[case] policy: Policy) {
 	let to_b = InputEdge {
 		run: B,
 		content: message(1),
@@ -173,7 +180,7 @@ fn a_revoked_read_of_the_producer_refuses_the_reader() {
 		B => journal(
 			B,
 			&ledger(&[to_b], &[]),
-			&[(message(1), Policy::Allowed, &[A])],
+			&[(message(1), policy.clone(), &[A])],
 		),
 		_ => journal(
 			A,
