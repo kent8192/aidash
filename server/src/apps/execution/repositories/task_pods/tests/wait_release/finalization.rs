@@ -463,3 +463,42 @@ async fn thread_deletion_cannot_partially_cancel_a_busy_task_set(
 		aidash_domain::RunControl::Cancelled
 	);
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn delayed_mount_yields_to_retirement_and_rejects_the_old_fence(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db, StubState::default()).await;
+	let task = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	let binding = rig.place_task(task.id).await.unwrap();
+	let mount = || stint::mounted(&rig.store, "acme", binding.fence);
+	let mut ending = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	rig.store
+		.transition_in(
+			&mut ending,
+			task.id,
+			task.revision,
+			"alice",
+			TaskStatus::Cancelled,
+		)
+		.await
+		.unwrap();
+	let busy = timeout(LIMIT, mount()).await.unwrap().unwrap_err();
+	assert!(busy.has_database_code("55P03"), "{busy:?}");
+	ending.commit().await.unwrap();
+	assert!(matches!(mount().await, Err(Error::Conflict(_))));
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let layer = TaskLayer::objects()
+		.filter(TaskLayer::field_id().eq(binding.layer_id))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+	assert_eq!(layer.task_generation, 2);
+	assert_eq!(layer.task_id, task.id);
+	assert!(layer.released_at.is_none());
+	tx.commit().await.unwrap();
+}
