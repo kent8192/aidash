@@ -68,6 +68,146 @@ class Tree:
         self._dir.cleanup()
 
 
+class EventWriterTests(unittest.TestCase):
+    def test_only_the_shared_writer_can_insert_or_reserve_public_sequences(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        for i, source in enumerate([
+            'Query::insert().into_table(\n reinhardt::query::Alias::new("events"))',
+            'Query::insert().into_table(("public", "events"))',
+            'INSERT INTO public.events(id)',
+            'EventRecord::objects()\n    .create_with_conn(db, record)',
+            'let key = 71_003_201_i64;',
+            'nextval(\'events_sequence_seq\')',
+        ]):
+            tree.write(f"server/src/a{i}.rs", source)
+        tree.write("server/src/ok.rs", 'Query::select().from("events")')
+        tree.write("server/src/tests/fixture.rs", "pg_advisory_xact_lock(71003201)")
+        tree.write(static_checks.EVENT_OWNER + ".rs", '.into_table(("pg_temp", publication::BUFFER))')
+        tree.write(static_checks.EVENT_OWNER + "/publication.rs", '.into_table("events")')
+        errors = static_checks.check_event_writers(tree.commit().root)
+        self.assertEqual([e.split(":")[0] for e in errors], [f"server/src/a{i}.rs" for i in range(6)])
+
+    def test_no_early_insert_or_direct_completion_and_cursor_assignment(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        fixtures = {
+            static_checks.EVENT_OWNER + ".rs": 'Query::insert().into_table("events")',
+            "server/src/model.rs": 'Query::insert().into_table(EventRecord::table_name())',
+            "server/src/update.rs": 'Query::update().table("events").value("sequence", n)',
+            "server/src/raw.rs": 'UPDATE "public"."events" SET "sequence" = 1',
+            "server/src/merge.rs": 'MERGE INTO public.events AS stream USING planned',
+            "server/src/identity.rs": "nextval(pg_get_serial_sequence('public.events', 'sequence'))",
+            "server/src/cursor.rs": '[(EventRecord::field_sequence(), cursor)]',
+            "server/src/quoted.rs": 'SET "completion_sequence" = 2',
+            "server/src/literal.rs": 'TaskLayer { completion_sequence: Some(1), ..layer }',
+            "server/src/transfer.rs": 'layer.completion_sequence = Some(provisional);',
+            "server/src/set.rs": '.value_expr(\nAlias::new("completion_sequence"), guess)',
+            "server/src/builder.rs": '.completion_sequence(Some(0))',
+            "server/src/orm.rs": '[(Layer::field_completion_sequence(), Some(1))]',
+            "server/src/bypass.rs": 'set_config("aidash.event_publication", "publishing")',
+            "enterprise/other/src/writer.rs": 'COPY public.events FROM STDIN',
+        }
+        for path, source in fixtures.items():
+            tree.write(path, source)
+        tree.write("server/src/transfer_reset.rs", "layer.completion_sequence = None;")
+        tree.write("server/src/read.rs", 'layer.completion_sequence == Some(n)')
+        tree.write("server/src/order.rs", '.order_by(Event::field_sequence(), Order::Asc)')
+        tree.write("server/src/init.rs", '.completion_sequence(None)')
+        tree.write("server/src/other.rs", 'Query::update().table("audit").value("sequence", n)')
+        errors = static_checks.check_event_writers(tree.commit().root)
+        self.assertCountEqual([e.split(":")[0] for e in errors], fixtures)
+
+
+class TransactionOwnershipTests(unittest.TestCase):
+    def check(self, source, path="execution/repositories/queue.rs"):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write("server/src/apps/" + path, textwrap.dedent(source)).commit()
+        return static_checks.check_transaction_ownership(tree.root)
+
+    def test_captured_store_and_direct_borrows_are_both_checked(self):
+        errors = self.check("""\
+            async fn apply<'a>(tx: &'a mut dyn TransactionExecutor, f: &Federation) {
+                f.store.pool
+                    .begin_serializable(&scope).await?;
+            }
+            async fn open(store: Store) {
+                store.pool.atomic_write(&scope, async move |tx| {
+                    if enabled { lookup(tx).await?; }
+                    let alias = store.control_pool.clone();
+                    alias.scoped(&other, async |inner| { work(inner).await }).await
+                }).await
+            }
+            async fn consume(access: &mut Access, store: &Store) {
+                query(&sql).fetch_all(store.pool.in_scope(&scope)).await?;
+            }
+        """)
+        self.assertEqual(len(errors), 3, errors)
+        for number in (3, 9, 13):
+            self.assertTrue(any(f"queue.rs:{number}:" in message for message in errors), errors)
+
+    def test_run_reads_must_reuse_the_current_owner(self):
+        errors = self.check("""\
+            async fn read(f: &Federation) {
+                let creator = f.store.run(scope, id).await?;
+            }
+            async fn assemble(f: &Federation, access: &mut Access) {
+                let run = f.store
+                    .run(scope, source).await?;
+                let next = RunInput::read_run(&mut **access.tx, source).await?;
+            }
+        """)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("queue.rs:5:", errors[0])
+
+    def test_an_existing_owner_or_journal_cannot_hide_a_new_checkout(self):
+        errors = self.check("""\
+            async fn dispatch(store: &Store) {
+                let mut owner = store.pool.begin(&scope).await?;
+                other.begin(&scope).await?;
+                owner.commit().await?;
+            }
+            async fn notice(store: &Store) {
+                batch::transaction!(&store.pool, &scope, async |tx| {
+                    Access::begin(store, identity).await?;
+                    notify(tx).await
+                }).await
+            }
+        """)
+        self.assertEqual(len(errors), 2, errors)
+        self.assertTrue(any("finish owner" in message for message in errors))
+
+    def test_protocols_are_scoped_to_a_named_owner(self):
+        path = "identity/services/access/auxiliary.rs"
+        source = "async fn commit_batch(&mut self) { self.pool.begin_audit(&scope).await?; }"
+        self.assertFalse(self.check(source, path))
+        self.assertTrue(self.check(source))
+        self.assertTrue(self.check(source.replace("commit_batch", "elsewhere"), path))
+        self.assertTrue(self.check(source.replace("begin_audit", "begin_in_cell"), path))
+        self.assertTrue(self.check(source.replace("commit_batch", "commit_durable"), "identity/services/access.rs"))
+
+    def test_savepoints_sequential_owners_and_test_contention_are_permitted(self):
+        self.assertFalse(self.check("""
+            async fn apply(tx: &mut AtomicTransaction) {
+                // store.pool.begin(&scope).await?;
+                let example = r#"pool.begin( "}" )"#;
+                tx.atomic(async |inner| { update(inner).await }).await?;
+            }
+            async fn read(pool: Pool) {
+                let tx = pool.begin(&scope).await?;
+                tx.rollback().await?;
+                pool.atomic(&scope, async |tx| { update(tx).await }).await
+            }
+            #[cfg(test)]
+            mod tests {
+                async fn hold(tx: &mut Transaction) {
+                    pool.begin(&scope).await?;
+                }
+            }
+        """))
+
+
 class RunnerCodeTests(unittest.TestCase):
     def test_a_new_refusal_needs_a_typed_consumer(self):
         tree = Tree()
@@ -315,6 +455,29 @@ struct Item {
         tree.write("enterprise/server/src/models.rs", model.replace("    price:", "    #[field]\n    price:"))
         self.assertEqual(static_checks.check_model_fields(tree.root), [])
 
+    def test_model_setters_cannot_shadow_the_builder(self):
+        path = "server/src/models.rs"
+        models = """#[model(app_label = "orders")]
+struct Order {
+    #[field]
+    pub build: String,
+}
+#[reinhardt::model(app_label = "orders")]
+struct Item {
+    #[rel(foreign_key, db_column = "build_id")]
+    pub(crate) r#build: ForeignKeyField<Build>,
+}
+struct Request {
+    build: String,
+}"""
+        tree = self.tree().write(path, models).commit()
+        errors = static_checks.check_model_fields(tree.root)
+        self.assertEqual(len(errors), 2, errors)
+        for error in errors:
+            self.assertIn("build()", error)
+        tree.write(path, models.replace("pub build:", "pub build_key:").replace("r#build:", "index_build:"))
+        self.assertEqual(static_checks.check_model_fields(tree.root), [])
+
     def test_mod_rs_is_rejected(self):
         tree = self.tree().write("src/store/mod.rs", "\n").commit()
         self.assertEqual(len(static_checks.check_mod_rs(tree.root)), 1)
@@ -332,6 +495,27 @@ struct Item {
     def test_a_marker_inside_a_word_is_not_a_marker(self):
         tree = self.tree().write("src/todo.rs", "let todos = TODOLIST; // XXXL size\n").commit()
         self.assertEqual(static_checks.check_markers(tree.root), [])
+
+
+class AuxiliaryAuditTests(unittest.TestCase):
+    def test_unrecorded_evaluations_and_cursor_allocation_have_narrow_owners(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        other = "server/src/apps/identity/services/other.rs"
+        tree.write(static_checks.DRIVE_AUTHORITY, "lease::evaluate(&scope, node, NODE_USE)")
+        tree.write(static_checks.DECISION_WRITER, 'nextval("public.authorization_decisions_sequence_seq")')
+        tree.write("server/src/tests.rs", 'query.from("authorization_decisions_sequence_seq") // read before nextval')
+        tree.write(other, "lease::decide(scope, resource, action).await").commit()
+        self.assertEqual(static_checks.check_auxiliary_audit(tree.root), [])
+        for source in (
+            "lease::evaluate(scope, resource, action)",
+            "use authorization::lease::{decide, evaluate as check};",
+            'nextval("public.authorization_decisions_sequence_seq")',
+        ):
+            with self.subTest(source=source):
+                tree.write(other, source)
+                [error] = static_checks.check_auxiliary_audit(tree.root)
+                self.assertIn(other, error)
 
 
 class ProvenanceTests(unittest.TestCase):
@@ -395,6 +579,257 @@ class RouteGuardTests(unittest.TestCase):
         tree = self.tree("server\n\t.endpoint(first)\n")
         [error] = static_checks.check_route_middleware(tree.root)
         self.assertIn("first has no .with_route_middleware", error)
+
+
+class LockWaitTests(unittest.TestCase):
+    def test_nonblocking_queries_and_intentional_foreground_locks(self):
+        clean = """
+        pod.select_for_update()
+            .nowait().all_with_executor(tx);
+        queue.select_for_update().skip_locked();
+        run.lock(reinhardt::query::LockType::Update)
+            .lock_tables(["task_executions"])
+            .lock_behavior(reinhardt::query::LockBehavior::SkipLocked);
+        card.lock(LockType::NoKeyUpdate).lock_behavior(LockBehavior::Nowait);
+        "SELECT * FROM layers FOR UPDATE OF layer SKIP LOCKED";
+        r#"SELECT * FROM pods FOR KEY SHARE NOWAIT"#;
+        "pg_try_advisory_xact_lock(1)";
+        // lock-wait: an operator holds the ledger through commit.
+        lock_space(tx, tenant, space).await?;
+        // code.select_for_update()
+        /* blocking.lock(LockType::Share) */
+        tracing::info!("x.select_for_update()");
+        let guard = mutex.lock().await;
+        """
+        self.assertEqual(static_checks.lock_wait_errors("pool.rs", clean), [])
+
+    def test_a_neighbour_comment_or_other_builder_cannot_hide_a_wait(self):
+        for violation in (
+            "pod.select_for_update() /* .nowait() */.all_with_executor(tx)",
+            "run.for_update()", "row.lock_exclusive()", "row.lock_shared()",
+            "q.lock(\nLockType::KeyShare,\n)",
+            "root.lock(reinhardt::query::LockType::NoKeyUpdate)",
+            'r#"select * from x for no key update of x"#',
+            '"SELECT id FROM queue FOR SHARE"',
+            'Expr::cust("pg_advisory_xact_lock(?)")', "lock_space(tx, tenant, id)",
+        ):
+            with self.subTest(violation=violation):
+                code = ("// lock-wait: manual edit holds this row until commit.\n"
+                        "another.for_update();\n// lock-wait: \n"
+                        f"run({violation}, other.lock_behavior(LockBehavior::Nowait));\n"
+                        "free.select_for_update().skip_locked();")
+                [error] = static_checks.lock_wait_errors("cleanup.rs", code, 15)
+                self.assertIn("cleanup.rs:18:", error)
+
+    def test_inventory_includes_new_queue_modules_and_shared_helpers(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        for path in static_checks.SWEEP_FILES:
+            tree.write(path, "")
+        for path, functions in static_checks.SWEEP_FUNCTIONS.items():
+            tree.write(path, "".join(f"async fn {name}() {{\n}}\n" for name in functions))
+        check = static_checks.CHECKS["lock-waits"]
+        self.assertEqual(check(tree.root), [])
+        queue = f"{static_checks.CONDUCTOR}/work_queues/judge/next.rs"
+        shared = f"{static_checks.PODS}/inspection.rs"
+        layers = f"{static_checks.PODS}/locks.rs"
+        tasks = f"{static_checks.APPS}/execution/repositories/store/finalization.rs"
+        tree.write(layers, "q.lock(LockType::Update);")
+        tree.write(tasks, "q.lock(LockType::KeyShare);")
+        tree.write(queue, "query.select_for_update();")
+        tree.write(shared, "fn edit() {\n row.for_update();\n}\n"
+                   "async fn task_info() {\n row.for_update();\n}\n")
+        errors = check(tree.root)
+        self.assertEqual(len(errors), 4, errors)
+        self.assertTrue(any(f"{layers}:1:" in error for error in errors))
+        self.assertTrue(any(f"{tasks}:1:" in error for error in errors))
+        self.assertTrue(any(f"{shared}:5:" in error for error in errors))
+        self.assertTrue(any(f"{queue}:1:" in error for error in errors))
+        tree.write(shared, "")
+        self.assertIn("missing task_info", "\n".join(check(tree.root)))
+
+
+class ConductorJournalTests(unittest.TestCase):
+    BASE = static_checks.CONDUCTOR_DIR
+
+    def tree(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        return tree
+
+    def test_queue_writes_rejects_direct_mutations_and_allows_reads_and_tests(self):
+        tree = self.tree()
+        tree.write(
+            f"{self.BASE}/work_queues.rs",
+            textwrap.dedent(
+                """\
+                pub fn read_only(saved: &Saved) -> bool {
+                    // Comments like q.executions.get_mut("x") are ignored.
+                    let reading = saved.runtime.queues.get("q")
+                        .and_then(|q| q.executions.get("p1"))
+                        .is_some_and(|e| e.phase == ItemPhase::Running);
+                    reading
+                }
+                #[cfg(test)]
+                mod tests {
+                    fn fixture(q: &mut Queue) {
+                        q.executions.insert("p1".into(), exec);
+                        q.state.items.get_mut("p1").unwrap().status = QueueItemStatus::Cancelled;
+                    }
+                }
+                """
+            ),
+        )
+        self.assertEqual(static_checks.check_conductor_queue_writes(tree.root), [])
+
+        for snippet in (
+            'q.executions.get_mut("p1");',
+            'q.state.items.get_mut("p1");',
+            'q.executions\n    .insert("p1".into(), exec);',
+            'for (_, e) in &mut q.executions {}',
+            'q.state.close("stopped");',
+            'exec.phase = ItemPhase::Cancelled;',
+            'exec.judge_generation += 1;',
+            'copy.judge_until = None;',
+            'exec.judge_not_yet_attempts = n;',
+            'rec.status = QueueItemStatus::Cancelled;',
+            'part.status = ItemParticipantStatus::Cancelled;',
+        ):
+            with self.subTest(snippet=snippet):
+                tree.write(f"{self.BASE}/work_queues/sample.rs", f"fn mutate() {{\n    {snippet}\n}}\n")
+                errors = static_checks.check_conductor_queue_writes(tree.root)
+                self.assertEqual(len(errors), 1, errors)
+                self.assertIn("work_queues/sample.rs", errors[0])
+
+    def test_judge_dispatch_requires_a_fresh_owner(self):
+        tree = self.tree()
+        tree.write(
+            f"{self.BASE}/work_queues/judge.rs",
+            "async fn wake() { super::continue_pending(f, scope, card, creator).await }\n",
+        )
+        tree.write(
+            f"{self.BASE}/work_queues.rs",
+            "async fn admit() { dispatch_queue_batch(access, f, state).await }\n",
+        )
+        self.assertEqual(static_checks.check_conductor_queue_writes(tree.root), [])
+        for name in ("dispatch_queue_batch", "dispatch_queue_batch_at"):
+            with self.subTest(name=name):
+                tree.write(
+                    f"{self.BASE}/work_queues/judge/apply.rs",
+                    f"async fn apply() {{ super::{name}\n    (access, f, state).await }}\n",
+                )
+                [error] = static_checks.check_conductor_queue_writes(tree.root)
+                self.assertIn("judge/apply.rs:1:", error)
+                self.assertIn("continue_pending", error)
+
+    def test_queue_writes_still_checks_production_code_after_a_cfg_test_helper(self):
+        tree = self.tree()
+        tree.write(
+            f"{self.BASE}/work_queues.rs",
+            textwrap.dedent(
+                """\
+                #[cfg(test)]
+                fn helper_for_tests() {
+                    let _ = 1;
+                }
+                pub fn production(q: &mut Queue) {
+                    q.state.items.get_mut("p1");
+                }
+                """
+            ),
+        )
+        [error] = static_checks.check_conductor_queue_writes(tree.root)
+        self.assertIn("work_queues.rs:6:", error)
+
+    def test_task_sql_rejects_raw_or_builder_status_updates_only(self):
+        tree = self.tree()
+        tree.write(
+            f"{self.BASE}/settlement.rs",
+            textwrap.dedent(
+                """\
+                fn record_reason(id: Uuid) -> String {
+                    Query::update()
+                        .table("tasks")
+                        .value("outcome_reason", "stopped")
+                        .and_where(Expr::col("id").eq(Expr::value(id)))
+                        .to_string(PostgresQueryBuilder)
+                }
+                fn read_status(id: Uuid) -> String {
+                    Query::select()
+                        .column("status")
+                        .from("tasks")
+                        .and_where(Expr::col("id").eq(Expr::value(id)))
+                        .to_string(PostgresQueryBuilder)
+                }
+                """
+            ),
+        )
+        self.assertEqual(static_checks.check_conductor_task_sql(tree.root), [])
+
+        for bad in (
+            'let sql = Query::update().table(Alias::new("tasks")).value(Alias::new("status"), "CANCELLED");',
+            'let mut q = Query::update(); q.table("tasks").value("status", "CANCELLED");',
+            'let sql = "UPDATE tasks SET status = \'CANCELLED\' WHERE id = $1";',
+        ):
+            with self.subTest(bad=bad):
+                tree.write(f"{self.BASE}/work_queues.rs", f"fn cancel() {{\n    {bad}\n}}\n")
+                errors = static_checks.check_conductor_task_sql(tree.root)
+                self.assertEqual(len(errors), 1, errors)
+                self.assertIn("tasks.status", errors[0])
+
+    def test_effectful_journal_commands_require_a_store(self):
+        tree = self.tree()
+        tree.write(
+            f"{self.BASE}/teams.rs",
+            "state.change_in(store, tx, JournalChange::Settled { .. }, key).await?;\n"
+            "state.change(tx, JournalChange::ParticipantLeft { .. }, key).await?;\n"
+            "state.change(&mut **management.access.tx,\n"
+            "    JournalChange::MemberTaskEnded { participant, task }, key).await?;\n"
+            "state.append(tx, topology::journal::Change::Stopped { .. }, key, None, at).await?;\n"
+            "state.change(&mut **tx, JournalChange::Settled { .. }, key).await?;\n",
+        )
+        errors = static_checks.check_conductor_effect_applier(tree.root)
+        self.assertEqual(len(errors), 3, errors)
+        for line in [3, 5, 6]:
+            self.assertTrue(any(f"teams.rs:{line}:" in e and "Store" in e for e in errors), errors)
+
+    def test_effect_applier_isolates_task_transitions_and_journal_run_control(self):
+        tree = self.tree()
+        tree.write(
+            f"{self.BASE}/{static_checks.EFFECT_APPLIER}",
+            textwrap.dedent(
+                """\
+                pub(crate) async fn apply_effects(store: &Store, tx: &mut Transaction) {
+                    store.transition_item_task_in(tx, task, rev, owner, TaskStatus::Cancelled).await;
+                    store.control_in(tx, run, RunControlAction::Cancel).await;
+                }
+                """
+            ),
+        )
+        tree.write(
+            f"{self.BASE}/teams.rs",
+            "async fn replace_member(store: &Store, tx: &mut Transaction, run: Uuid) {\n"
+            "    store.control_in(tx, run, RunControlAction::Cancel).await;\n"
+            "}\n",
+        )
+        self.assertEqual(static_checks.check_conductor_effect_applier(tree.root), [])
+
+        tree.write(
+            f"{self.BASE}/stops.rs",
+            "async fn stop(store: &Store, tx: &mut Transaction, run: Uuid) {\n"
+            "    store.control_in(tx, run, RunControlAction::Cancel).await;\n"
+            "}\n",
+        )
+        tree.write(
+            f"{self.BASE}/work_queues.rs",
+            "async fn cancel(store: &Store, tx: &mut Transaction, task: Uuid) {\n"
+            "    store.transition_item_task_in(tx, task, 1, \"sys\", TaskStatus::Cancelled).await;\n"
+            "}\n",
+        )
+        errors = static_checks.check_conductor_effect_applier(tree.root)
+        self.assertEqual(len(errors), 2, errors)
+        self.assertTrue(any("stops.rs:2:" in e and "control_in" in e for e in errors), errors)
+        self.assertTrue(any("work_queues.rs:2:" in e and "transition_item_task_in" in e for e in errors), errors)
 
 
 class CommandTests(unittest.TestCase):

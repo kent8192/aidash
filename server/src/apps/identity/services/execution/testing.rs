@@ -116,8 +116,13 @@ pub async fn start_conducted_handoff(
 		.map_err(|error| Error::Invalid(format!("handoff: {error:?}")))?;
 		// Every Topology runs as a team (#1384), so the hand-over names the
 		// member Tasks the Conductor waits on.
-		let team_tasks: Vec<Uuid> = serde_json::from_value(handoff["team_tasks"].clone())
-			.map_err(|error| Error::Invalid(format!("handoff: {error}")))?;
+		let team_tasks: Vec<Uuid> = serde_json::from_value(
+			handoff
+				.get("team_wait_tasks")
+				.unwrap_or(&handoff["team_tasks"])
+				.clone(),
+		)
+		.map_err(|error| Error::Invalid(format!("handoff: {error}")))?;
 		let agent_task = *team_tasks
 			.first()
 			.ok_or_else(|| Error::Refused("The hand-over created no Agent Task.".into()))?;
@@ -193,8 +198,8 @@ impl super::StepAuthority {
 		result
 	}
 
-	/// Run one of the Conductor's team operations (`goal_propose`,
-	/// `topology_check`, `topology_apply`, `work_handoff`) under its lease with a call key the
+	/// Run a team operation (`goal_propose`,
+	/// `topology_check`, `topology_apply`, `work_handoff`, `queue_enqueue`) under its lease with a call key the
 	/// caller chooses, so a test can replay the key as a retried call would
 	/// (#1439). Not a production entry point.
 	pub async fn team_call(
@@ -207,7 +212,7 @@ impl super::StepAuthority {
 	) -> Result<serde_json::Value> {
 		if !matches!(
 			operation,
-			"goal_propose" | "topology_check" | "topology_apply" | "work_handoff"
+			"goal_propose" | "topology_check" | "topology_apply" | "work_handoff" | "queue_enqueue"
 		) {
 			return Err(Error::Forbidden);
 		}
@@ -221,6 +226,38 @@ impl super::StepAuthority {
 			access.suspend().await?;
 		}
 		result
+	}
+
+	/// Commit the same local handoff as the worker and lose just the volatile
+	/// wake, as if the server stopped immediately after commit.
+	#[doc(hidden)]
+	pub async fn interrupted_source_handoff(
+		&self,
+		f: &Federation,
+		run: &Run,
+		input: serde_json::Value,
+		key: &str,
+	) -> Result<serde_json::Value> {
+		use crate::apps::execution::models::subnode_journal::batch;
+		let mut lease = self.0.access.write().await;
+		super::refresh_access_for_run(&mut lease, &f.store, run).await?;
+		let result = batch::scope(async {
+			crate::authorization::catalog::list_in(&mut lease, &Default::default()).await?;
+			let mut access = Access::under_lease(&lease).await?;
+			batch::begin(&mut **access.tx).await?;
+			let result = conductor::invoke(&mut access, f, run, "work_handoff", input, key).await;
+			let result = batch::finish(&mut **access.tx, result).await;
+			access.tx.queue_starts = None;
+			access.finish(result).await
+		})
+		.await;
+		lease.suspend().await?;
+		let mut receipt = result?;
+		// conduct consumes this internal list before returning the receipt.
+		if let Some(map) = receipt.as_object_mut() {
+			map.remove("dispatch");
+		}
+		Ok(receipt)
 	}
 
 	/// `team_stop` as the Conductor Run calls it.
@@ -304,4 +341,83 @@ pub async fn replace_projected_topology(
 		.await?;
 	tx.commit().await?;
 	Ok(())
+}
+
+/// Leave an existing Item at the crash boundary after its Back Pass reply
+/// commits and before the next start. Keep its real Task and receiver Runs.
+#[doc(hidden)]
+pub async fn stage_queue_correction(
+	f: &Federation,
+	thread: Uuid,
+	queue: &str,
+	item: &str,
+) -> Result<()> {
+	use conductor::work_queues::{ItemPhase, PendingItemNotice, journal_item_phase};
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme")?;
+	let mut tx = f.store.pool.begin(&scope).await?;
+	let mut saved = conductor::journal::read(&mut *tx, thread)
+		.await?
+		.ok_or(Error::Forbidden)?;
+	journal_item_phase(
+		&f.store,
+		&mut *tx,
+		&mut saved,
+		queue,
+		item,
+		ItemPhase::WaitingForCorrection,
+		"back-pass",
+	)
+	.await?;
+	saved
+		.runtime
+		.queues
+		.get_mut(queue)
+		.ok_or(Error::Forbidden)?
+		.update_progress(item, |progress| {
+			for name in &progress.entries {
+				progress.pending_notices.push(PendingItemNotice {
+					recipient: Some(name.clone()),
+					messages: vec![format!("Correct {item} for {name}")],
+				});
+			}
+		})
+		.ok_or(Error::Forbidden)?;
+	saved.persist_in(&mut *tx, thread).await?;
+	tx.commit().await
+}
+
+/// Exercise the parent lease with a real remote admission, without asking a
+/// model to build a team. The test may revoke authority after Home has replied.
+#[doc(hidden)]
+pub async fn recheck_admitting_run(
+	f: &Federation,
+	child: &SubjectIdentity,
+	parent_run: &Run,
+	after_describe: impl AsyncFnOnce(),
+) -> Result<()> {
+	use crate::authorization::peer::parent;
+
+	let record = parent::discover(
+		f.store.pool.in_scope(&child.tenancy()?),
+		&parent_run.metadata(),
+	)
+	.await?
+	.ok_or(Error::Forbidden)?;
+	let prepared = parent::describe(f, record).await;
+	after_describe().await;
+	let mut owner = Access::begin(&f.store, child).await?;
+	let subjects = owner.subjects.clone();
+	let context = owner.context.clone();
+	parent::require(f, &mut owner, parent_run.id, Some(prepared)).await?;
+	if owner.subjects != subjects
+		|| owner.context != context
+		|| owner.identity.credential_id != child.credential_id
+	{
+		return owner
+			.finish(Err(Error::Internal(
+				"parent authority escaped its loan".into(),
+			)))
+			.await;
+	}
+	owner.finish(Ok(())).await
 }

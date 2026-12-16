@@ -243,6 +243,37 @@ fn in_trees(
 		);
 }
 
+/// Recheck real capacity pressure before admitting another item without
+/// consuming responses or advancing the scaling round.
+pub(crate) async fn capacity_waiting(
+	tx: &mut Transaction,
+	tenant: &str,
+	item_task_ids: &[Uuid],
+) -> Result<bool> {
+	if item_task_ids.is_empty() {
+		return Ok(false);
+	}
+	let mut waits = Query::select();
+	waits.limit(1);
+	waits
+		.expr_as(Expr::value(1_i64), Alias::new("present"))
+		.from_as(Alias::new("execution_task_capacity_waits"), Alias::new("a"))
+		.join(
+			JoinType::InnerJoin,
+			TableRef::table_alias(Alias::new("tasks"), Alias::new("t")),
+			Condition::all()
+				.add(Expr::col(("t", "id")).equals(("a", "task_id")))
+				.add(Expr::col(("t", "tenant")).equals(("a", "tenant"))),
+		)
+		.and_where(Expr::col(("a", "tenant")).eq(Expr::value(tenant.to_owned())))
+		.and_where(Expr::col(("a", "kind")).is_not_in(super::task_pods::waits::NON_PRESSURE_WAITS))
+		.and_where(
+			Expr::col(("t", "work_queue_item_task_id"))
+				.is_in(item_task_ids.iter().copied().map(Expr::value)),
+		);
+	Ok(!rows::<Present>(&mut *tx, &waits).await?.is_empty())
+}
+
 /// The signals of the item Task trees `item_task_ids` of one queue, for the
 /// window `(since, now]`.
 ///
@@ -259,7 +290,7 @@ fn in_trees(
 ///   checkpoint retry holds no new queue work (#1503 decisions 11 and 12).
 /// - `scheduling_delayed` is true for an item Run in `READY`, `THINKING` or
 ///   `TOOL_CALL`, not paused, no live lease, last written over 10 s ago, and
-///   without a recovery retry still ahead. Waiting Runs are not counted: their
+///   without a placement wait or a recovery retry still ahead. Waiting Runs are excluded as their
 ///   due time is decided by application logic, not by a column.
 pub(crate) async fn queue_signals(
 	tx: &mut Transaction,
@@ -319,29 +350,17 @@ pub(crate) async fn queue_signals(
 		.rev()
 		.max_by_key(|signal| signal.retry_after_until);
 
-	let mut waits = Query::select();
-	waits
-		.expr_as(Expr::cust("COUNT(*)"), Alias::new("count"))
-		.from_as(Alias::new("execution_task_capacity_waits"), Alias::new("a"))
-		.join(
-			JoinType::InnerJoin,
-			TableRef::table_alias(Alias::new("tasks"), Alias::new("t")),
-			Condition::all()
-				.add(Expr::col(("t", "id")).equals(("a", "task_id")))
-				.add(Expr::col(("t", "tenant")).equals(("a", "tenant"))),
-		)
-		.and_where(Expr::col(("a", "tenant")).eq(Expr::value(tenant.to_owned())))
-		.and_where(Expr::col(("a", "kind")).is_not_in(super::task_pods::waits::NON_PRESSURE_WAITS))
-		.and_where(
-			Expr::col(("t", "work_queue_item_task_id"))
-				.is_in(item_task_ids.iter().copied().map(Expr::value)),
-		);
-	let capacity_waiting = rows::<Count>(&mut *tx, &waits)
-		.await?
-		.first()
-		.is_some_and(|row| row.count > 0);
+	let capacity_waiting = capacity_waiting(tx, tenant, item_task_ids).await?;
 
 	let idle_since = now - SCHEDULING_DELAY;
+	let prepared_placement = Query::select()
+		.expr(Expr::value(1_i32))
+		.from_as("core_operations", "op")
+		.and_where(Expr::col(("op", "tenant")).equals(("a", "tenant")))
+		.and_where(Expr::col(("op", "run_id")).equals(("a", "id")))
+		.and_where(Expr::col(("op", "state")).eq("prepared"))
+		.and_where(Expr::cust("op.result->'placement_wait' IS NOT NULL"))
+		.to_owned();
 	let mut delayed = Query::select();
 	delayed
 		.expr_as(Expr::cust("COUNT(*)"), Alias::new("count"))
@@ -359,6 +378,8 @@ pub(crate) async fn queue_signals(
 				.is_in(item_task_ids.iter().copied().map(Expr::value)),
 		)
 		.and_where(Expr::col(("a", "phase")).is_in(["READY", "THINKING", "TOOL_CALL"]))
+		.and_where(Expr::cust("a.pending #> '{recovery,placement}' IS NULL"))
+		.and_where(Expr::exists(prepared_placement).not())
 		.and_where(Expr::col(("a", "control")).ne(Expr::value("PAUSED")))
 		.cond_where(
 			Condition::any()

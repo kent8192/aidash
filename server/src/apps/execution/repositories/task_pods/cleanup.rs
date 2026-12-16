@@ -2,10 +2,87 @@
 use super::{unsaved, *};
 use crate::apps::execution::models::task_pods::LayerCheckpoint;
 use crate::database::native::{Transaction, query};
+use crate::database::sweep;
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use reinhardt::query::{
 	Expr, ExprTrait as _, JoinType, Order, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 };
+
+#[derive(Clone, Copy)]
+pub(super) enum Turn {
+	Release,
+	Prune,
+	Retake,
+}
+
+/// Discovery owns no locks. After a busy candidate, keep walking by stable
+/// key, even past a full page. Each attempt rechecks the complete required
+/// set in its own transaction, with at most one maintenance action per turn.
+pub(super) async fn visit(
+	store: &Store,
+	turn: Turn,
+	mut candidates: reinhardt::query::SelectStatement,
+) -> Result<()> {
+	const PAGE: u64 = 32;
+	let stage = match turn {
+		Turn::Release => "layer_release",
+		Turn::Prune => "layer_prune",
+		Turn::Retake => "layer_retake",
+	};
+	let _pass = sweep::Pass::start(stage);
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
+	let active = ("execution_task_layers", "last_active_at");
+	let key = ("execution_task_layers", "id");
+	candidates
+		.column(active)
+		.order_by(active, Order::Asc)
+		.order_by(key, Order::Asc)
+		.limit(PAGE);
+	let mut after = None;
+	loop {
+		let mut page = candidates.clone();
+		if let Some((at, id)) = after {
+			page.and_where(
+				Expr::col(active).gt(Expr::value(at)).or(Expr::col(active)
+					.eq(Expr::value(at))
+					.and(Expr::col(key).gt(Expr::value(id)))),
+			);
+		}
+		let rows = query(&page.to_string(PostgresQueryBuilder))
+			.fetch_all(store.control_pool.in_scope(&scope))
+			.await?;
+		let more = rows.len() as u64 == PAGE;
+		for row in rows {
+			let id: Uuid = row.try_get("id")?;
+			let task: Uuid = row.try_get("task_id")?;
+			let tenant: String = row.try_get("tenant")?;
+			let space: Uuid = row.try_get("scratch_space_id")?;
+			let at: DateTime<Utc> = row.try_get("last_active_at")?;
+			after = Some((at, id));
+			let result = sweep::attempt(stage, id, async {
+				match turn {
+					Turn::Release => release_layer(store, &tenant, space, id, task).await,
+					Turn::Prune => deliver_layer(store, id, task, &tenant, space)
+						.await
+						.map(|()| true),
+					Turn::Retake => unsaved::retake_layer(store, id, task, &tenant, space)
+						.await
+						.map(|()| true),
+				}
+			})
+			.await;
+			match result {
+				Ok(true) => return Ok(()),
+				Ok(false) => continue,
+				Err(error) if sweep::busy(&error) => continue,
+				Err(error) => return Err(error),
+			}
+		}
+		if !more {
+			return Ok(());
+		}
+	}
+}
 
 /// Delete the volume of one ended Task Layer whose newest checkpoint is saved in
 /// the BlobStore (#1384 decision 6, #1402 decision 1). Nothing is lost: the
@@ -13,8 +90,6 @@ use reinhardt::query::{
 /// them or the Thread is deleted, and its tree is read from them. A Layer whose
 /// newest checkpoint is not in the BlobStore (a network disk) keeps its volume.
 pub(crate) async fn release(store: &Store) -> Result<()> {
-	let scope = TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
-	let mut tx = store.control_pool.begin(&scope).await?;
 	// The newest checkpoint is the prune checkpoint, a full copy of what the
 	// volume still holds, so older lost or network ones no longer matter (#1402).
 	let saved = unsaved::newest()
@@ -28,8 +103,10 @@ pub(crate) async fn release(store: &Store) -> Result<()> {
 			.and_where(Expr::col("layer_id").equals(("execution_task_layers", "id")))
 			.to_owned(),
 	));
-	let candidate = query(
-		&Query::select()
+	visit(
+		store,
+		Turn::Release,
+		Query::select()
 			.column(("execution_task_layers", "id"))
 			.column(("execution_task_layers", "tenant"))
 			.column(("execution_task_layers", "scratch_space_id"))
@@ -62,23 +139,103 @@ pub(crate) async fn release(store: &Store) -> Result<()> {
 					.or(Expr::col("prune_retry_at").lte(Expr::value(Utc::now()))),
 			)
 			.and_where(Expr::col("volume_status").is_null())
+			.and_where(Expr::col("unsaved_at").is_null())
 			.and_where(untouched.or(Expr::exists(saved)))
-			.order_by(("execution_task_layers", "last_active_at"), Order::Asc)
-			.limit(1)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.fetch_optional(&mut *tx)
-	.await?;
-	let Some(row) = candidate else {
-		return Ok(());
+	.await
+}
+
+#[derive(PartialEq)]
+struct Release {
+	pod: TaskPod,
+	layer: TaskLayer,
+	checkpoints: Vec<LayerCheckpoint>,
+	versions: Vec<SpaceBaseVersion>,
+}
+
+async fn release_candidate(
+	tx: &mut Transaction,
+	tenant: &str,
+	space: Uuid,
+	id: Uuid,
+	task: Uuid,
+) -> Result<Option<Release>> {
+	if !inspection::task_info(&mut **tx, task, true)
+		.await?
+		.is_some_and(|(_, s)| s.is_terminal())
+	{
+		return Ok(None);
+	}
+	require_space_nowait(&mut **tx, tenant, space).await?;
+	locks::before_delete(&mut **tx, space, task).await?;
+	let Some(pod) = TaskPod::objects()
+		.filter(TaskPod::field_layer_id().eq(Some(id)))
+		.filter(TaskPod::field_task_id().eq(Some(task)))
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(DbError::from)?
+		.pop()
+		.filter(|pod| {
+			pod.tenant == tenant
+				&& pod.scratch_space_id == space
+				&& matches!(pod.state.as_str(), "stopped" | "lost")
+		})
+	else {
+		return Ok(None);
 	};
-	let id: Uuid = row.try_get("id")?;
-	let task: Uuid = row.try_get("task_id")?;
-	let tenant: String = row.try_get("tenant")?;
-	let space: Uuid = row.try_get("scratch_space_id")?;
-	drop(tx);
-	release_layer(store, &tenant, space, id, task).await?;
-	Ok(())
+	let Some(layer) = TaskLayer::objects()
+		.filter(TaskLayer::field_id().eq(id))
+		.filter(TaskLayer::field_task_id().eq(task))
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(DbError::from)?
+		.pop()
+		.filter(|layer| {
+			layer.released_at.is_none()
+				&& layer.discarded_at.is_none()
+				&& layer.prune_retry_at.is_none_or(|at| at <= Utc::now())
+				&& layer.unsaved_at.is_none()
+				&& layer.volume_status.is_none()
+				&& layer.task_id == task
+				&& layer.tenant == tenant
+				&& layer.scratch_space_id == space
+				&& layer.pruned_generation == Some(layer.task_generation)
+		})
+	else {
+		return Ok(None);
+	};
+	let mut checkpoints = LayerCheckpoint::objects()
+		.filter(LayerCheckpoint::field_layer_id().eq(id))
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(DbError::from)?;
+	checkpoints.sort_by_key(|e| (e.ended_at, e.id));
+	if checkpoints
+		.iter()
+		.any(|e| matches!(e.state.as_str(), "pending" | "uploaded"))
+	{
+		return Ok(None);
+	}
+	let untouched = layer.last_stint_id.is_none() && checkpoints.is_empty();
+	let newest = checkpoints.last();
+	if !untouched
+		&& !newest.is_some_and(|c| {
+			c.state == "saved"
+				&& c.pod_id == pod.id
+				&& c.pod_generation == pod.generation
+				&& c.task_generation == layer.task_generation
+		}) {
+		return Ok(None);
+	}
+
+	let versions = fold::pruned_versions(tx, &layer).await?;
+	Ok(Some(Release {
+		pod,
+		layer,
+		checkpoints,
+		versions,
+	}))
 }
 
 /// Release a specific ended Task Layer if it is pruned and saved (or untouched).
@@ -92,66 +249,43 @@ pub(super) async fn release_layer(
 ) -> Result<bool> {
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
 	let mut tx = store.control_pool.begin(&scope).await?;
-	if !inspection::task_info(&mut *tx, task, true)
-		.await?
-		.is_some_and(|(_, s)| s.is_terminal())
-	{
-		return Ok(false);
-	}
-	lock_space(&mut *tx, tenant, space).await?;
-	let Some(pod) = TaskPod::objects()
-		.filter(TaskPod::field_layer_id().eq(Some(id)))
-		.filter(TaskPod::field_task_id().eq(Some(task)))
-		.select_for_update()
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(DbError::from)?
-		.pop()
-		.filter(|pod| matches!(pod.state.as_str(), "stopped" | "lost"))
-	else {
+	let Some(candidate) = release_candidate(&mut tx, tenant, space, id, task).await? else {
 		return Ok(false);
 	};
-	let Some(mut layer) = TaskLayer::objects()
-		.filter(TaskLayer::field_id().eq(id))
-		.select_for_update()
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(DbError::from)?
-		.pop()
-		.filter(|layer| {
-			layer.released_at.is_none()
-				&& layer.discarded_at.is_none()
-				&& layer.unsaved_at.is_none()
-				&& layer.volume_status.is_none()
-				&& layer.task_id == task
-				&& layer.tenant == tenant
-				&& layer.scratch_space_id == space
-				&& layer.pruned_generation == Some(layer.task_generation)
-		})
-	else {
+	let binding = pinned_placement(&mut *tx, &candidate.pod).await?;
+	tx.commit().await?;
+
+	// The Layer pins immutable manifests. Do not retain a connection or
+	// ownership while verifying bytes or asking the Runner about its claim.
+	let newest = candidate.checkpoints.last();
+	let verified = async {
+		let bytes = fold::verify_pruned_layer(store, tenant, &candidate.versions, newest).await?;
+		let runner = crate::bootstrap::operation_runner(store)?;
+		let claim = preservation::inspect(&runner, &binding, newest.map_or(id, |e| e.id))
+			.await?
+			.claim;
+		Ok::<_, Error>((bytes, claim))
+	}
+	.await;
+
+	let mut tx = store.control_pool.begin(&scope).await?;
+	let Some(current) = release_candidate(&mut tx, tenant, space, id, task).await? else {
 		return Ok(false);
 	};
-	let checkpoints = LayerCheckpoint::objects()
-		.filter(LayerCheckpoint::field_layer_id().eq(id))
-		.select_for_update()
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(DbError::from)?;
-	let untouched = layer.last_stint_id.is_none() && checkpoints.is_empty();
-	let newest = checkpoints.iter().max_by_key(|c| (c.ended_at, c.id));
-	if !untouched
-		&& !newest.is_some_and(|c| {
-			c.state == "saved"
-				&& c.pod_id == pod.id
-				&& c.pod_generation == pod.generation
-				&& c.task_generation == layer.task_generation
-		}) {
+	if current != candidate {
 		return Ok(false);
 	}
-	// A saved row proves a previous upload. Recheck the bytes at deletion,
-	// including a prior restore whose recorded footprint can now be stale.
-	match fold::verify_pruned_layer(store, &mut tx, tenant, &layer, newest).await {
-		Ok(bytes) => layer.restore_bytes = Some(bytes),
+	let Release { mut layer, pod, .. } = current;
+	let claim = match verified {
+		Ok((bytes, claim)) => {
+			layer.restore_bytes = Some(bytes);
+			claim
+		}
+		Err(error)
+			if error.is_transient_database() || matches!(error, Error::TransactionPending) =>
+		{
+			return Err(error);
+		}
 		Err(error) => {
 			tracing::warn!(%error, layer_id = %id, "Retaining unverifiable Task Layer");
 			layer.prune_retry_at = Some(Utc::now() + chrono::Duration::seconds(15));
@@ -162,29 +296,9 @@ pub(super) async fn release_layer(
 			tx.commit().await?;
 			return Ok(false);
 		}
-	}
+	};
 	layer.prune_retry_at = None;
-	let binding = pinned_placement(&mut *tx, &pod).await?;
-	let mut events = LayerCheckpoint::objects()
-		.filter(LayerCheckpoint::field_layer_id().eq(id))
-		.select_for_update()
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(DbError::from)?;
-	events.sort_by_key(|e| (e.ended_at, e.id));
-	if events
-		.iter()
-		.any(|e| matches!(e.state.as_str(), "pending" | "uploaded"))
-		|| events
-			.last()
-			.map_or(layer.last_stint_id.is_some(), |e| e.state != "saved")
-	{
-		return Ok(false);
-	}
-	// A claim can also disappear after the replacement upload was acknowledged.
-	let stint = events.last().map_or(id, |event| event.id);
-	let runner = crate::bootstrap::operation_runner(store)?;
-	match preservation::inspect(&runner, &binding, stint).await?.claim {
+	match claim {
 		preservation::Claim::Missing => {
 			schedule_preservation(&mut tx, &mut layer).await?;
 			tx.commit().await?;
@@ -203,11 +317,8 @@ pub(super) async fn release_layer(
 		preservation::Claim::Legacy | preservation::Claim::Original => {}
 	}
 	use aidash_application::ports::capabilities::execution_pod::ExecutionPodRuntime as _;
-	bound_runner(store, tenant, binding)
-		.await?
-		.delete(&space.to_string())
-		.await
-		.map_err(Error::from)?;
+	// Exercise the write set before deleting the volume. The Runner
+	// validates the old fence on a separate connection until commit.
 	TaskPod::objects()
 		.delete_with_executor(&mut *tx, pod.id)
 		.await
@@ -217,6 +328,11 @@ pub(super) async fn release_layer(
 		.save_with_executor(&mut *tx, &layer)
 		.await
 		.map_err(DbError::from)?;
+	bound_runner(store, tenant, binding)
+		.await?
+		.delete(&space.to_string())
+		.await
+		.map_err(Error::from)?;
 	let freed_bytes = pod.storage_bytes.max(0) as u64;
 	let restore_bytes = layer.restore_bytes;
 	tx.commit().await?;
@@ -277,8 +393,6 @@ async fn schedule_preservation(tx: &mut Transaction, layer: &mut TaskLayer) -> R
 }
 
 pub(crate) async fn deliver(store: &Store) -> Result<()> {
-	let scope = TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
-	let mut tx = store.control_pool.begin(&scope).await?;
 	let network = unsaved::newest()
 		.and_where(Expr::col(("newest", "state")).eq("network"))
 		.to_owned();
@@ -288,8 +402,10 @@ pub(crate) async fn deliver(store: &Store) -> Result<()> {
 		.and_where(Expr::col("layer_id").equals(("execution_task_layers", "id")))
 		.and_where(Expr::col("state").is_in(["pending", "uploaded"]))
 		.to_owned();
-	let candidate = query(
-		&Query::select()
+	visit(
+		store,
+		Turn::Prune,
+		Query::select()
 			.column(("execution_task_layers", "id"))
 			.column(("execution_task_layers", "tenant"))
 			.column(("execution_task_layers", "scratch_space_id"))
@@ -330,21 +446,9 @@ pub(crate) async fn deliver(store: &Store) -> Result<()> {
 					.is_null()
 					.or(Expr::col("prune_retry_at").lte(Expr::value(Utc::now()))),
 			)
-			.order_by(("execution_task_layers", "last_active_at"), Order::Asc)
-			.limit(1)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.fetch_optional(&mut *tx)
-	.await?;
-	let Some(row) = candidate else {
-		return Ok(());
-	};
-	let id: Uuid = row.try_get("id")?;
-	let task: Uuid = row.try_get("task_id")?;
-	let tenant: String = row.try_get("tenant")?;
-	let space: Uuid = row.try_get("scratch_space_id")?;
-	drop(tx);
-	deliver_layer(store, id, task, &tenant, space).await
+	.await
 }
 
 pub(super) async fn deliver_layer(
@@ -362,17 +466,44 @@ pub(super) async fn deliver_layer(
 	{
 		return Ok(());
 	}
-	lock_space(&mut *tx, tenant, space).await?;
+	require_space_nowait(&mut *tx, tenant, space).await?;
+	locks::before_delete(&mut *tx, space, task).await?;
+	let Some(generation) = crate::database::native::query_scalar::<i64>(
+		&Query::select()
+			.column("task_generation")
+			.from("execution_task_layers")
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.and_where(Expr::col("task_id").eq(Expr::value(task)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut *tx)
+	.await?
+	else {
+		return Ok(());
+	};
 	if let Err(error) = prune(store, &mut tx, id, task, tenant, space).await {
 		tx.rollback().await?;
+		if error.is_transient_database() || matches!(error, Error::TransactionPending) {
+			return Err(error);
+		}
 		let mut retry = store.control_pool.begin(&scope).await?;
+		if !inspection::task_info(&mut *retry, task, true)
+			.await?
+			.is_some_and(|(_, status)| status.is_terminal())
+		{
+			return Err(error);
+		}
+		require_space_nowait(&mut *retry, tenant, space).await?;
+		locks::layers(&mut *retry, space, task, false).await?;
 		query(
 			&Query::update()
 				.table("execution_task_layers")
 				.value("prune_retry_at", Utc::now() + chrono::Duration::seconds(15))
 				.and_where(Expr::col("id").eq(Expr::value(id)))
 				.and_where(Expr::col("task_id").eq(Expr::value(task)))
+				.and_where(Expr::col("task_generation").eq(Expr::value(generation)))
 				.and_where(Expr::col("released_at").is_null())
+				.and_where(Expr::col("discarded_at").is_null())
 				.to_string(PostgresQueryBuilder),
 		)
 		.execute(&mut *retry)
@@ -385,6 +516,7 @@ pub(super) async fn deliver_layer(
 				.value("preservation_blocked", blocked_reason(&error))
 				.and_where(Expr::col("id").eq(Expr::value(id)))
 				.and_where(Expr::col("task_id").eq(Expr::value(task)))
+				.and_where(Expr::col("task_generation").eq(Expr::value(generation)))
 				.and_where(Expr::col("released_at").is_null())
 				.and_where(Expr::col("discarded_at").is_null())
 				.and_where(Expr::col("volume_status").eq(Expr::value("preserving")))
@@ -409,7 +541,6 @@ async fn prune(
 ) -> Result<()> {
 	let Some(pod) = TaskPod::objects()
 		.filter(TaskPod::field_layer_id().eq(Some(id)))
-		.select_for_update()
 		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?
@@ -419,7 +550,6 @@ async fn prune(
 	};
 	let Some(mut layer) = TaskLayer::objects()
 		.filter(TaskLayer::field_id().eq(id))
-		.select_for_update()
 		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?
@@ -442,7 +572,6 @@ async fn prune(
 	}
 	let mut events = LayerCheckpoint::objects()
 		.filter(LayerCheckpoint::field_layer_id().eq(id))
-		.select_for_update()
 		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?;

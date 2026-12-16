@@ -1,6 +1,6 @@
 //! Tenant-scoped upload rows. Every read names the Tenant and the person who
 //! started the upload, so one person never sees another's upload.
-use crate::Result;
+use crate::{Result, apps::execution::repositories::capability_objects::transfer};
 use reinhardt::db::{
 	backends::TransactionExecutor,
 	orm::{QueryRow, execution::convert_values},
@@ -19,9 +19,10 @@ pub(super) fn col(name: &str) -> Expr {
 	Expr::col(Alias::new(name))
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub(super) struct Row {
 	pub id: Uuid,
+	pub owner: String,
 	pub length: i64,
 	pub received: i64,
 	pub filename: String,
@@ -32,7 +33,7 @@ pub(super) struct Row {
 	pub expires_at: chrono::DateTime<chrono::Utc>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub(super) struct Part {
 	pub offset: i64,
 	pub size: i64,
@@ -86,8 +87,7 @@ pub(super) async fn locked(
 	Ok(rows::<Row>(tx, &query).await?.pop())
 }
 
-/// An upload of the Tenant to assemble, locked for the assembly's whole
-/// transaction. `None` when it is gone or another transaction holds it.
+/// An upload locked for assembly admission or publication. `None` when it is gone or another transaction holds it.
 pub(super) async fn assembling(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -123,6 +123,37 @@ pub(super) async fn peek(
 	Ok(rows::<Row>(tx, &query).await?.pop())
 }
 
+/// The upload row serializes admission. Check after taking that row so
+/// another replica's committed reservation cannot be missed.
+pub(super) async fn transferring(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	id: Uuid,
+) -> Result<bool> {
+	let query = Query::select()
+		.column("id")
+		.from("core_blob_uploads")
+		.and_where(col("tenant").eq(tenant))
+		.and_where(col("tus_id").eq(Expr::value(id)))
+		.and_where(transfer::active())
+		.limit(1)
+		.to_owned();
+	Ok(!rows::<serde_json::Value>(tx, &query).await?.is_empty())
+}
+
+pub(super) fn idle() -> SimpleExpr {
+	Expr::not_exists(
+		Query::select()
+			.expr(Expr::value(1))
+			.from("core_blob_uploads")
+			.and_where(col("tus_id").equals((UPLOADS, "id")))
+			.and_where(Expr::col(("core_blob_uploads", "tenant")).equals((UPLOADS, "tenant")))
+			.and_where(transfer::active())
+			.to_owned(),
+	)
+	.into()
+}
+
 /// Takes the Tenant's assembly turn until the transaction ends, without
 /// waiting: `false` while another assembly of the Tenant holds it.
 pub(super) async fn assembly_turn(tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<bool> {
@@ -139,10 +170,23 @@ pub(super) async fn assembly_turn(tx: &mut dyn TransactionExecutor, tenant: &str
 			Alias::new("taken"),
 		)
 		.to_owned();
-	Ok(rows::<Turn>(tx, &query)
+	if !rows::<Turn>(tx, &query)
 		.await?
 		.pop()
-		.is_some_and(|turn| turn.taken))
+		.is_some_and(|turn| turn.taken)
+	{
+		return Ok(false);
+	}
+	// A committed lease retains the turn after the admission lock drops.
+	let active = Query::select()
+		.column("id")
+		.from("core_blob_uploads")
+		.and_where(col("tenant").eq(tenant))
+		.and_where(col("assembling").eq(true))
+		.and_where(transfer::active())
+		.limit(1)
+		.to_owned();
+	Ok(rows::<serde_json::Value>(tx, &active).await?.is_empty())
 }
 
 pub(super) async fn parts(
@@ -179,7 +223,14 @@ pub(super) async fn update(
 		query.value_expr(Alias::new(key), value);
 	}
 	let (sql, values) = query.build(PostgresQueryBuilder);
-	tx.execute(&sql, convert_values(values)).await?;
+	if tx
+		.execute(&sql, convert_values(values))
+		.await?
+		.rows_affected
+		!= 1
+	{
+		return Err(transfer::busy());
+	}
 	Ok(())
 }
 

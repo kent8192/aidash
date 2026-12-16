@@ -905,6 +905,10 @@ impl WorkerAuthority {
 				*access = fresh;
 				return result.map(|_| ());
 			}
+			if result.as_ref().is_err_and(Error::is_transient_database) {
+				let _ = tx.rollback_to_savepoint(savepoint).await;
+				return result.map(|_| ());
+			}
 			if result.is_err() {
 				tx.rollback_to_savepoint(savepoint).await?;
 			}
@@ -1035,6 +1039,11 @@ impl WorkerAuthority {
 				invoke(&mut access, f, local, op, input.clone(), key).await
 			};
 			let result = batch::finish(&mut **access.tx, result).await;
+			if participant && matches!(op, "pass" | "work_return") {
+				// These operations run the full Card pass below, after releasing
+				// the lease. Give a busy start only one try in this activation.
+				access.tx.queue_starts = None;
+			}
 			access.finish(result).await
 		})
 		.await;
@@ -1195,7 +1204,7 @@ impl WorkerAuthority {
 	}
 }
 
-async fn invoke(
+pub(super) async fn invoke(
 	access: &mut Access,
 	f: &Federation,
 	run: &Run,

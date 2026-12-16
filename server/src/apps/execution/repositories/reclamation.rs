@@ -330,22 +330,19 @@ pub(crate) async fn reclaim_blob(
 			BlobReclamation::Retained
 		});
 	};
-	let mut referenced = false;
-	for table in BLOB_OWNERS {
-		let id: Option<Uuid> = crate::database::native::query_scalar(
-			&Query::select()
-				.column(Alias::new("id"))
-				.from(Alias::new(table))
-				.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
-				.and_where(Expr::col(Alias::new("digest")).eq(Expr::value(digest)))
-				.limit(1)
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_optional(&mut **tx)
-		.await?;
-		referenced |= id.is_some();
-	}
-	if !referenced {
+	// Use one snapshot for every owner. A handoff (for example from a
+	// reservation to a part, or an upload to an object) can commit between
+	// two independent reads, leaving both reads apparently empty.
+	let unowned: Option<String> = crate::database::native::query_scalar(
+		&unreferenced_blobs_query()
+			.column("digest")
+			.and_where(Expr::col("tenant").eq(tenant))
+			.and_where(Expr::col("digest").eq(digest))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **tx)
+	.await?;
+	if unowned.is_some() {
 		let parsed = digest
 			.parse()
 			.map_err(|_| crate::Error::Conflict("OBJECT_INTEGRITY".into()))?;

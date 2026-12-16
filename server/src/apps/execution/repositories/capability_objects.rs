@@ -1,4 +1,6 @@
 //! Immutable node-managed objects. User paths never become host filesystem paths.
+pub(crate) mod transfer;
+
 use crate::apps::execution::capabilities::services::core::{Runtime, contracts::FileEntry};
 use crate::{Error, Result, authorization::access::Access};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
@@ -47,6 +49,101 @@ pub(crate) async fn lock_blob(
 	Ok(size)
 }
 
+async fn insert_blob(
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	hash: &str,
+	size: i64,
+) -> Result<()> {
+	crate::database::native::query(
+		&Query::insert()
+			.into_table("core_blobs")
+			.columns(["tenant", "digest", "size"])
+			.values_panic([
+				reinhardt::query::Value::from(tenant),
+				hash.into(),
+				size.into(),
+			])
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **tx)
+	.await?;
+	Ok(())
+}
+
+impl Runtime {
+	/// Only a committed catalogue entry vouches for a pre-existing object.
+	/// A stopped writer may have left an unregistered copy, so verify it
+	/// without deleting or overwriting another publisher's bytes.
+	async fn store_verified(
+		&self,
+		tenant: &str,
+		digest: aidash_domain::capabilities::Digest,
+		size: u64,
+		existing: Option<i64>,
+		input: aidash_application::ports::blob_store::BlobReader,
+	) -> Result<()> {
+		use aidash_application::ports::blob_store::PutResult;
+		let integrity = || Error::Conflict("OBJECT_INTEGRITY".into());
+		if existing.is_some_and(|prior| prior != size as i64) {
+			return Err(integrity());
+		}
+		let store = self.blob_store().await?;
+		if existing.is_some() && store.exists(tenant, digest).await? {
+			return Ok(());
+		}
+		if store.put_if_absent(tenant, digest, size, input).await? == PutResult::AlreadyPresent
+			&& existing.is_none()
+		{
+			let mut reader = store
+				.get(tenant, digest, None)
+				.await?
+				.ok_or_else(integrity)?;
+			let mut hash = Sha256::new();
+			let mut count = 0;
+			let mut buf = vec![0; 64 * 1024];
+			loop {
+				let n = reader.read(&mut buf).await?;
+				if n == 0 {
+					break;
+				}
+				count += n as u64;
+				if count > size {
+					return Err(integrity());
+				}
+				hash.update(&buf[..n]);
+			}
+			if count != size || hash.finalize().as_slice() != digest.as_bytes() {
+				return Err(integrity());
+			}
+		}
+		Ok(())
+	}
+}
+
+/// The caller holds core-blob through deletion. A different reservation
+/// may already have finished its put without having published a row.
+async fn other_writer(
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	hash: &str,
+	id: Uuid,
+) -> Result<bool> {
+	let owner: Option<Uuid> = crate::database::native::query_scalar(
+		&Query::select()
+			.column("id")
+			.from("core_blob_uploads")
+			.and_where(Expr::col("tenant").eq(tenant))
+			.and_where(Expr::col("digest").eq(hash))
+			.and_where(Expr::col("id").ne(Expr::value(id)))
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **tx)
+	.await?;
+	Ok(owner.is_some())
+}
+
 struct ObjectReservation<'a> {
 	id: Uuid,
 	area: Option<Uuid>,
@@ -76,7 +173,7 @@ pub(crate) struct PendingObject {
 impl Drop for PendingObject {
 	fn drop(&mut self) {
 		self.runtime
-			.schedule_release(self.pool.clone(), self.tenant.clone(), self.id);
+			.schedule_release(self.pool.clone(), self.tenant.clone(), self.id, None);
 	}
 }
 
@@ -163,77 +260,63 @@ impl PendingObject {
 		let digest: aidash_domain::capabilities::Digest = hash
 			.parse()
 			.map_err(|_| Error::Invalid("invalid object digest".into()))?;
-		// Publish the reservation's digest before uploading, so GC must wait
-		// until the caller's publication has committed or rolled back.
-		{
-			let mut tx = self.pool.begin(&TenancyScope::tenant(&tenant)?).await?;
-			let changed = crate::database::native::query(
-				&Query::update()
-					.table(Alias::new("core_blob_uploads"))
-					.value(Alias::new("digest"), hash.clone())
-					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(self.id)))
-					.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(&tenant)))
-					.to_string(PostgresQueryBuilder),
-			)
-			.execute(&mut *tx)
-			.await?
-			.rows_affected();
-			if changed != 1 {
-				return Err(Error::Conflict("UPLOAD_RESERVATION_CHANGED".into()));
-			}
-			if !self.grandfather_existing {
-				self.runtime
-					.check_upload_quota(&mut tx, &tenant, 0, true, self.conversion_credit)
-					.await?;
-			}
-			tx.commit().await?;
+		// Establish the hold under the same lock as GC. An earlier delete
+		// must have finished before the conditional put starts.
+		let mut tx = self.pool.begin(&TenancyScope::tenant(&tenant)?).await?;
+		let existing = lock_blob(&mut tx, &tenant, &hash).await?;
+		let changed = crate::database::native::query(
+			&Query::update()
+				.table("core_blob_uploads")
+				.value("digest", hash.clone())
+				.and_where(Expr::col("id").eq(Expr::value(self.id)))
+				.and_where(Expr::col("tenant").eq(tenant.as_str()))
+				.and_where(Expr::col("digest").is_null())
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await?
+		.rows_affected();
+		if changed != 1 {
+			return Err(Error::Conflict("UPLOAD_RESERVATION_CHANGED".into()));
 		}
-		// The digest lock serializes writers without holding a Tenant quota row
-		// while the object store receives bytes.
-		let mut blob_tx = self.pool.begin(&TenancyScope::tenant(&tenant)?).await?;
-		let existing = lock_blob(&mut blob_tx, &tenant, &hash).await?;
-		let store = self.runtime.blob_store().await?;
-		if let Some(size) = existing {
-			if size != self.size as i64 {
-				return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
-			}
-			if !store.exists(&tenant, digest).await? {
-				// A previous garbage collection may have unlinked an unreferenced
-				// blob before its transaction rolled back. Restore it on verified put.
-				self.file
-					.as_mut()
-					.expect("pending upload file")
-					.rewind()
-					.await?;
-				store
-					.put_if_absent(
-						&tenant,
-						digest,
-						self.size,
-						Box::pin(self.file.take().expect("pending upload file")),
-					)
-					.await?;
-			}
-		} else {
-			// An uncommitted prior writer may have left bytes without a DB
-			// owner. Under the digest lock, discard them before verified put.
-			store.delete(&tenant, digest).await?;
-			self.file
-				.as_mut()
-				.expect("pending upload file")
-				.rewind()
+		if !self.grandfather_existing {
+			self.runtime
+				.check_upload_quota(&mut tx, &tenant, 0, true, self.conversion_credit)
 				.await?;
-			store
-				.put_if_absent(
-					&tenant,
-					digest,
-					self.size,
-					Box::pin(self.file.take().expect("pending upload file")),
-				)
-				.await?;
+		}
+		tx.commit().await?;
+		let mut file = self.file.take().expect("pending upload file");
+		file.rewind().await?;
+		let started = std::time::Instant::now();
+		self.runtime
+			.store_verified(&tenant, digest, self.size, existing, Box::pin(file))
+			.await?;
+
+		let transport = started.elapsed();
+		let publication = std::time::Instant::now();
+		let mut tx = self.pool.begin(&TenancyScope::tenant(&tenant)?).await?;
+		let prior = lock_blob(&mut tx, &tenant, &hash).await?;
+		let locked = std::time::Instant::now();
+		// The original caller owns core-object until publication. A lost
+		// caller connection may already have allowed recovery to run.
+		let held: Option<Uuid> = crate::database::native::query_scalar(
+			&Query::select()
+				.column("id")
+				.from("core_blob_uploads")
+				.and_where(Expr::col("id").eq(Expr::value(self.id)))
+				.and_where(Expr::col("tenant").eq(tenant.as_str()))
+				.and_where(Expr::col("digest").eq(hash.as_str()))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut *tx)
+		.await?;
+		if held.is_none() {
+			return Err(Error::Conflict("UPLOAD_RESERVATION_CHANGED".into()));
+		}
+		if prior.is_none() {
 			self.runtime
 				.adjust_quota_tx(
-					&mut blob_tx,
+					&mut tx,
 					&tenant,
 					self.size as i64,
 					"used_bytes",
@@ -241,23 +324,15 @@ impl PendingObject {
 					self.conversion_credit,
 				)
 				.await?;
-			crate::database::native::query(
-				&Query::insert()
-					.into_table(Alias::new("core_blobs"))
-					.columns(["tenant", "digest", "size"].map(Alias::new))
-					.values(vec![
-						tenant.clone().into(),
-						hash.clone().into(),
-						(self.size as i64).into(),
-					])
-					.map_err(Error::Invalid)?
-					.to_string(PostgresQueryBuilder),
-			)
-			.execute(&mut *blob_tx)
-			.await?;
+			insert_blob(&mut tx, &tenant, &hash, self.size as i64).await?;
+		} else if prior != Some(self.size as i64) {
+			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
 		}
-		blob_tx.commit().await?;
-		drop(self.file.take());
+		tx.commit().await?;
+		tracing::debug!(
+			id = %self.id, ?transport, publication = ?publication.elapsed(),
+			digest_held = ?locked.elapsed(), "object catalogue committed"
+		);
 		Ok(SealedObject { upload: self, hash })
 	}
 }
@@ -356,8 +431,19 @@ pub fn digest(bytes: &[u8]) -> String {
 pub fn validate_path(path: &str) -> Result<()> {
 	aidash_domain::registry::rules::validate_path(path).map_err(Into::into)
 }
+enum Release<'a> {
+	Expired,
+	Abandoned(Option<&'a str>),
+}
+
 impl Runtime {
-	fn schedule_release(&self, pool: crate::database::native::Pool, tenant: String, id: Uuid) {
+	fn schedule_release(
+		&self,
+		pool: crate::database::native::Pool,
+		tenant: String,
+		id: Uuid,
+		digest: Option<String>,
+	) {
 		let runtime = self.clone();
 		if let Ok(handle) = tokio::runtime::Handle::try_current() {
 			handle.spawn(async move {
@@ -366,7 +452,14 @@ impl Runtime {
 						let Ok(_permit) = UPLOAD_CLEANUP.acquire().await else {
 							return;
 						};
-						runtime.release_upload(&pool, &tenant, id).await
+						runtime
+							.release_upload(
+								&pool,
+								&tenant,
+								id,
+								Release::Abandoned(digest.as_deref()),
+							)
+							.await
 					};
 					match result {
 						Ok(true) => return,
@@ -454,6 +547,10 @@ impl Runtime {
 				.columns([Alias::new("digest"), Alias::new("size")])
 				.from(Alias::new("core_blob_uploads"))
 				.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
+				// Assemblies replace their own parts. Their net cost is checked
+				// under the quota lock at publication.
+				.and_where(Expr::col("assembling").is_null().or(Expr::col("assembling").eq(false)))
+				.and_where(Expr::col("lease_until").is_null().or(transfer::active()))
 				// Once a blob is charged it must not also consume a pending
 				// reservation while the publication transaction finishes.
 				.and_where(Expr::not_exists(
@@ -513,6 +610,7 @@ impl Runtime {
 		pool: &crate::database::native::Pool,
 		tenant: &str,
 		id: Uuid,
+		release: Release<'_>,
 	) -> Result<bool> {
 		let mut tx = pool.begin(&TenancyScope::tenant(tenant)?).await?;
 		let lock = format!("core-object:{id}");
@@ -529,17 +627,35 @@ impl Runtime {
 		if !acquired {
 			return Ok(false);
 		}
-		let digest: Option<Option<String>> = crate::database::native::query_scalar(
-			&Query::select()
-				.column(Alias::new("digest"))
-				.from(Alias::new("core_blob_uploads"))
-				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
-				.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_optional(&mut *tx)
-		.await?;
-		if let Some(Some(hash)) = digest {
+		let mut reservation = Query::select();
+		reservation
+			.column("digest")
+			.from("core_blob_uploads")
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.and_where(Expr::col("tenant").eq(tenant));
+		if matches!(release, Release::Expired) {
+			// Recheck on the locked version so renewal and adoption fence
+			// stale sweep candidates. Do not block a concurrent publisher.
+			reservation
+				.and_where(transfer::expired())
+				.lock(reinhardt::query::LockType::Update)
+				.lock_behavior(reinhardt::query::LockBehavior::SkipLocked);
+		} else {
+			reservation.lock(reinhardt::query::LockType::Update);
+		}
+		let digest: Option<Option<String>> =
+			crate::database::native::query_scalar(&reservation.to_string(PostgresQueryBuilder))
+				.scalar_optional(&mut *tx)
+				.await?;
+		let hash = match (digest, release) {
+			(None, Release::Expired) => return Ok(false),
+			// A store may finish a put after the expiry sweep. Reconcile that
+			// digest once more, still under the normal publication lock and
+			// only if no later reservation or committed catalogue row owns it.
+			(None, Release::Abandoned(late)) => late.map(str::to_owned),
+			(Some(hash), _) => hash,
+		};
+		if let Some(hash) = hash {
 			let lock = format!("core-blob:{tenant}:{hash}");
 			let acquired: bool = crate::database::native::query_scalar(
 				&Query::select()
@@ -564,7 +680,7 @@ impl Runtime {
 			)
 			.scalar_optional(&mut *tx)
 			.await?;
-			if committed.is_none() {
+			if committed.is_none() && !other_writer(&mut tx, tenant, &hash, id).await? {
 				let digest = hash
 					.parse()
 					.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
@@ -600,6 +716,22 @@ impl Runtime {
 		pool: &crate::database::native::Pool,
 		tenant: &str,
 	) -> Result<()> {
+		// A detached transfer has no local intent file. The purge job
+		// retries this step after the active writer exits or its lease lapses.
+		let transferring = crate::database::native::query_scalar::<Uuid>(
+			&Query::select()
+				.column("id")
+				.from("core_blob_uploads")
+				.and_where(Expr::col("tenant").eq(tenant))
+				.and_where(transfer::active())
+				.limit(1)
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(pool.in_scope(&MAINTENANCE))
+		.await?;
+		if transferring.is_some() {
+			return Err(transfer::busy());
+		}
 		async fn belongs_to(
 			path: &std::path::Path,
 			tenant: &str,
@@ -787,7 +919,7 @@ impl Runtime {
 				)
 				.scalar_optional(&mut *tx)
 				.await?;
-				if exists.is_none() {
+				if exists.is_none() && !other_writer(&mut tx, tenant, hash, id).await? {
 					self.blob_store().await?.delete(tenant, digest).await?;
 				}
 			}
@@ -816,24 +948,6 @@ impl Runtime {
 	}
 	fn object_path(&self, id: Uuid) -> PathBuf {
 		self.0.storage.join(id.simple().to_string())
-	}
-	/// Refuses with `STORAGE_QUOTA` when `additional` bytes would pass the
-	/// Tenant's retained storage (an assembled upload beyond its parts). The
-	/// check runs in its own short transaction, as a reservation does, so the
-	/// quota row is not held while the caller then stores the bytes.
-	pub(crate) async fn check_capacity(
-		&self,
-		pool: &crate::database::native::Pool,
-		tenant: &str,
-		additional: u64,
-	) -> Result<()> {
-		let additional =
-			i64::try_from(additional).map_err(|_| Error::Conflict("STORAGE_QUOTA".into()))?;
-		let mut tx = pool.begin(&TenancyScope::tenant(tenant)?).await?;
-		self.check_upload_quota(&mut tx, tenant, additional, true, 0)
-			.await?;
-		tx.commit().await?;
-		Ok(())
 	}
 	/// Names an already stored, verified blob as a new object, without writing
 	/// its bytes again. The caller's transaction must hold another row naming
@@ -978,6 +1092,26 @@ impl Runtime {
 		)
 		.await
 	}
+	async fn prepare_storage(&self) -> Result<()> {
+		tokio::fs::create_dir_all(&self.0.storage).await?;
+		if tokio::fs::symlink_metadata(&self.0.storage)
+			.await?
+			.file_type()
+			.is_symlink()
+		{
+			return Err(Error::Invalid(
+				"object storage must not be a symlink".into(),
+			));
+		}
+		#[cfg(unix)]
+		{
+			use std::os::unix::fs::PermissionsExt;
+			tokio::fs::set_permissions(&self.0.storage, std::fs::Permissions::from_mode(0o700))
+				.await?;
+		}
+		Ok(())
+	}
+
 	async fn begin_object_with_quota(
 		&self,
 		tx: &mut crate::database::native::Transaction,
@@ -995,22 +1129,7 @@ impl Runtime {
 		let size = i64::try_from(size).map_err(|_| Error::Invalid("OBJECT_LIMIT".into()))?;
 		let pool = tx.pool().clone();
 		let tenant = tenant.to_owned();
-		tokio::fs::create_dir_all(&self.0.storage).await?;
-		if tokio::fs::symlink_metadata(&self.0.storage)
-			.await?
-			.file_type()
-			.is_symlink()
-		{
-			return Err(Error::Invalid(
-				"object storage must not be a symlink".into(),
-			));
-		}
-		#[cfg(unix)]
-		{
-			use std::os::unix::fs::PermissionsExt;
-			tokio::fs::set_permissions(&self.0.storage, std::fs::Permissions::from_mode(0o700))
-				.await?;
-		}
+		self.prepare_storage().await?;
 		// Ownership survives a database rollback or process crash. The advisory
 		// lock keeps a collector from mistaking an uncommitted object for an orphan.
 		let lock = format!("core-object:{id}");
@@ -1062,7 +1181,7 @@ impl Runtime {
 		let file = match options.open(self.object_path(id)).await {
 			Ok(file) => file,
 			Err(error) => {
-				self.schedule_release(pool.clone(), tenant.clone(), id);
+				self.schedule_release(pool.clone(), tenant.clone(), id, None);
 				return Err(error.into());
 			}
 		};
@@ -1647,3 +1766,6 @@ use reinhardt::query::SimpleExpr;
 /// The capability worker reaches every Tenant's operations and work areas.
 const MAINTENANCE: TenancyScope =
 	TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
+
+#[cfg(test)]
+mod tests;

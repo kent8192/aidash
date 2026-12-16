@@ -5,7 +5,7 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|runner-codes|flattened-errors|migrations|model-fields|boundaries|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|auxiliary-audit|event-writers|lock-waits|transaction-ownership|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|runner-codes|flattened-errors|migrations|boundaries|model-fields|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
 """
 
 import argparse
@@ -278,6 +278,8 @@ def check_model_fields(root):
                 elif re.match(r"^\s*#\[(?:field|rel)\b", line):
                     annotated = True
                 elif field := MODEL_FIELD.match(line):
+                    if field[1].removeprefix("r#") == "build":
+                        errors.append(f"{name}:{number}: {field[1]} conflicts with the generated build() method")
                     if not annotated:
                         errors.append(f"{name}:{number}: annotate {field[1]} with #[field] or #[rel]")
                     annotated = False
@@ -411,7 +413,491 @@ def check_provenance_projection(root):
     return errors
 
 
+DRIVE_AUTHORITY = "server/src/apps/identity/services/access/drive.rs"
+DECISION_WRITER = "server/src/apps/identity/models/authorization_decisions.rs"
+
+
+def check_auxiliary_audit(root):
+    """Raw lease evaluations need a typed audit path and increments share the Tenant cursor."""
+    errors = []
+    for name in tracked(root, "server/src/*.rs", "enterprise/*/src/*.rs", "crates/*/src/*.rs"):
+        source = (root / name).read_text()
+        if name != DRIVE_AUTHORITY and "evaluate" in source and re.search(
+            r"\blease\s*::\s*(?:\{[^}]*\b)?evaluate\b", source
+        ):
+            errors.append(
+                f"{name}: lease::evaluate bypasses decision recording. Use lease::decide "
+                "or the typed Drive check that records every refusal."
+            )
+        if (name != DECISION_WRITER and "authorization_decisions_sequence_seq" in source
+                and re.search(r'\b(?:nextval|setval)\s*[("]', source, re.IGNORECASE)):
+            errors.append(f"{name}: allocate audit positions only under the Tenant cursor lock in {DECISION_WRITER}")
+    return errors
+
+
+EVENT_OWNER = "server/src/apps/execution/models/event_records"
+EVENT_WRITE = re.compile(
+    r'\.\s*into_table\s*\(\s*(?:(?:\w+::)*Alias::new\s*\(\s*)?'
+    r'(?:(?:\(\s*"public"\s*,\s*)?"(?:public\.)?events"|(?:Event|EventRecord)::table_name\s*\()'
+    r'|\b(?:(?:insert|merge)\s+into|copy)\s+(?:"?public"?\.)?"?events\b'
+    r"""|\bpg_get_serial_sequence\s*\(\s*'(?:"?public"?\.)?"?events"?'\s*,\s*'sequence'"""
+    r'|\bupdate\s+(?:"?public"?\.)?"?events"?\s+set\s+"?sequence"?\s*='
+    r'|\.table\s*\(\s*(?:Alias::new\s*\(\s*)?"events"\s*\)[^;{}]{0,500}'
+    r'\.value(?:_expr)?\s*\(\s*(?:Alias::new\s*\(\s*)?"sequence"'
+    r'|\b(?:Event|EventRecord)::objects\s*\(\s*\)\s*\.\s*(?:bulk_)?(?:insert|create|save|upsert)\w*\s*\('
+    r'|\b7_?1_?0_?0_?3_?2_?0_?1(?:_?i(?:32|64))?\b|\bevents_sequence_seq\b'
+    r'|\baidash_pending_events\b|\baidash\.event_publication\b'
+    r'|\bcompletion_sequence"?\s*=\s*(?![=\s]|None\b)'
+    r'|\bcompletion_sequence\s*:\s*(?:Some|Option::Some)\s*\('
+    r'|\[\s*\(\s*(?:Event|EventRecord)::field_sequence\s*\(\s*\)\s*,'
+    r'|\.completion_sequence\s*\(\s*(?!None\b|\s)'
+    r'|\.value(?:_expr)?\s*\(\s*(?:Alias::new\s*\(\s*)?"completion_sequence"'
+    r'|\bfield_completion_sequence\s*\(\s*\)\s*,',
+    re.IGNORECASE,
+)
+
+
+def check_event_writers(root):
+    """One physical owner orders all shared event writes, including activation (#1673)."""
+    errors = []
+    for name in tracked(root, "server/src/*.rs", "enterprise/*/src/*.rs", "crates/*/src/*.rs"):
+        if name == EVENT_OWNER + "/publication.rs":
+            continue
+        if "/tests/" in name or name.endswith("/tests.rs"):
+            continue
+        source = (root / name).read_text()
+        for match in EVENT_WRITE.finditer(source):
+            line = source.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{name}:{line}: publish through event_records on the caller's transaction "
+                "to preserve commit order (#1673)"
+            )
+    return errors
+
+
+# Independent sweeps and protected placement (#1734, #1746). Include complete
+# modules where possible. For shared adapters check only the named functions.
+APPS = "server/src/apps"
+PODS = f"{APPS}/execution/repositories/task_pods"
+ACTIVATION = f"{APPS}/execution/activation/repositories"
+CONDUCTOR = f"{APPS}/identity/services/execution/conductor"
+SWEEP_FILES = (
+    *(f"{PODS}/{name}.rs" for name in (
+        "cleanup", "unsaved", "pool", "checkpoints", "preservation", "locks",
+        "wait_release", "wait_release/placement", "storage/reconcile",
+    )),
+    f"{APPS}/execution/repositories/work_queue_signals.rs",
+    f"{APPS}/execution/repositories/store/finalization.rs",
+    f"{ACTIVATION}.rs", f"{ACTIVATION}/durable.rs", f"{ACTIVATION}/scheduling.rs",
+    f"{CONDUCTOR}/work_queues.rs", f"{CONDUCTOR}/work_queues/judge.rs",
+    f"{CONDUCTOR}/work_queues/outbox.rs", f"{CONDUCTOR}/work_queues/admission.rs",
+)
+SWEEP_FUNCTIONS = {
+    f"{PODS}.rs": ("lock_generation", "end_incarnation", "require_space_nowait", "try_lock_space"),
+    f"{PODS}/bases.rs": ("lock_content", "collect_version", "collect_versions"),
+    f"{PODS}/inspection.rs": ("task_info",),
+    f"{PODS}/fold.rs": ("locked_source",),
+    f"{PODS}/stint.rs": ("pending", "pending_for"),
+    f"{APPS}/execution/models/input_ledger.rs": ("locked_run", "queue_receiver", "locked_run_with"),
+    f"{APPS}/identity/repositories/subnodes.rs": ("lock", "lock_for_queue", "lock_pair"),
+    f"{APPS}/execution/repositories/operations/pods.rs": ("context",),
+    f"{APPS}/execution/repositories/store/run_state.rs": ("claim_failure_delivery",),
+    f"{APPS}/execution/repositories/store.rs": ("lease_run", "lease_run_in"),
+    f"{APPS}/execution/capabilities/services/operations.rs": ("task_layer_checkpoints",),
+    f"{APPS}/workspaces/repositories/scratch.rs": ("load_with_lock",),
+    f"{CONDUCTOR}/teams.rs": ("lock_open_root", "root_available"),
+}
+
+# Keep offsets while separating SQL literals from Rust and comments. Match
+# the behavior on this very builder, never another lock in the same statement.
+RUST_TOKEN = re.compile(r'//[^\n]*|/\*.*?\*/|r(#+)".*?"\1|"(?:\\.|[^"\\])*"', re.S)
+ROW_LOCK = re.compile(
+    r"\.\s*(?P<orm>(?:select_)?for_update|lock_exclusive|lock_shared)\s*\(\s*\)"
+    r"|\.\s*lock\s*\(\s*(?P<query>(?:[\w:]+::)?LockType\s*::\s*\w+|lock)\s*,?\s*\)"
+    r"|\block_space\s*\("
+)
+BEHAVIOR = re.compile(
+    r"\s*(?:\.\s*lock_tables\s*\([^;]*?\)\s*)?"
+    r"\.\s*lock_behavior\s*\(\s*(?:[\w:]+::)?LockBehavior\s*::\s*(?:SkipLocked|Nowait)\s*,?\s*\)"
+)
+SQL_LOCK = re.compile(
+    r"\bpg_advisory_(?:xact_)?lock(?:_shared)?\s*\("
+    r"|\bFOR\s+(?:NO\s+KEY\s+UPDATE|UPDATE|KEY\s+SHARE|SHARE)\b", re.I,
+)
+SQL_BEHAVIOR = re.compile(
+    r'(?:\s+OF\s+[\w."]+(?:\s*,\s*[\w."]+)*)?\s+(?:NOWAIT|SKIP\s+LOCKED)\b', re.I,
+)
+
+
+def lock_wait_errors(path, source, first_line=1):
+    skipped = []
+    notes = set()
+
+    def mask(token):
+        text = token.group()
+        if re.fullmatch(r"// lock-wait: \S.*", text):
+            notes.add(source.count("\n", 0, token.start()) + 2)
+        if not text.startswith("/"):
+            for match in SQL_LOCK.finditer(text):
+                if not SQL_BEHAVIOR.match(text, match.end()):
+                    skipped.append(token.start() + match.start())
+        return re.sub(r"[^\n]", " ", text)
+
+    rust = RUST_TOKEN.sub(mask, source)
+    for match in ROW_LOCK.finditer(rust):
+        if match["orm"] and re.match(r"\s*\.\s*(nowait|skip_locked)\s*\(\s*\)", rust[match.end():]):
+            continue
+        if match["query"] and BEHAVIOR.match(rust, match.end()):
+            continue
+        skipped.append(match.start())
+    errors = []
+    for offset in sorted(skipped):
+        line = source.count("\n", 0, offset) + 1
+        if line in notes:
+            notes.remove(line)
+            continue
+        errors.append(
+            f"{path}:{first_line + line - 1}: unclassified blocking lock in a sweep. "
+            "Use NOWAIT for required rows, SKIP LOCKED for independent claims, "
+            "or explain an intentional wait immediately above with // lock-wait: <reason>."
+        )
+    return errors
+
+
+def check_lock_waits(root):
+    paths = set(SWEEP_FILES)
+    for path in (root / CONDUCTOR / "work_queues").rglob("*.rs"):
+        if path.name != "receiver_contention.rs":  # test fixture that deliberately holds a lock
+            paths.add(str(path.relative_to(root)))
+    errors = []
+    for path in sorted(paths | SWEEP_FUNCTIONS.keys()):
+        if not (root / path).is_file():
+            errors.append(f"{path}: update the lock-waits inventory after moving a sweep")
+            continue
+        source = (root / path).read_text()
+        if path in paths:
+            errors.extend(lock_wait_errors(path, source))
+            continue
+        for name in SWEEP_FUNCTIONS[path]:
+            # Rustfmt aligns a function's closing brace with its declaration.
+            function = re.search(
+                rf"^([ \t]*)(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn {name}\b.*?^\1}}",
+                source, re.M | re.S,
+            )
+            if function is None:
+                errors.append(f"{path}: update lock-waits for missing {name}()")
+                continue
+            line = source.count("\n", 0, function.start()) + 1
+            errors.extend(lock_wait_errors(path, function.group(), line))
+    return errors
+
+
+# A lexical guard for application code. Indirect calls (including trait
+# implementations) are checked by Bounded::admit during borrowed callbacks.
+CHECKOUT = re.compile(
+    r"\.\s*(?:begin(?:_serializable)?|in_scope|connection(?=\s*\(\s*\))|driver|"
+    r"scoped(?!\s*\(\s*\))|atomic(?:_write)?(?!\s*\(\s*async\b))\s*\("
+    r"|\b(?:NativeAccess|Access|Pool|Lease)\s*::\s*begin\w*\s*\("
+    r"|\bstore\s*\.\s*run\s*\("
+)
+CALLBACK = re.compile(
+    r"(?:\.\s*(?:scoped|atomic(?:_write|_in_cell)?)\s*\(|\btransaction!\s*\()"
+    r"[^;{}]*?\basync\s*(?:move\s*)?\|[^|]*\|\s*\{"
+    r"|\bborrowed\s*\(\s*async\s*(?:move\s*)?\{"
+)
+FUNCTION = re.compile(r"\bfn\s+(\w+)\b[^;{}]*?\([^;{}]*?\)[^;{}]*?\{")
+BORROW = re.compile(
+    r":\s*&\s*(?:'\w+\s+)?(?:mut\s+)?(?:dyn\s+)?(?:\w+::)*"
+    r"(?:TransactionExecutor|Transaction|AccessTransaction|AtomicTransaction|NativeAccess|Access|Lease)\b"
+)
+INDEPENDENT = re.compile(
+    r"\b(begin_under_lease|begin_audit|begin_in_cell|atomic_in_cell|serializable_in_cell|in_other_cell|commit_read_membership)\s*\("
+)
+# One protocol per owner. Keep independently committed audit and lease
+# checkouts out of arbitrary application repositories.
+PROTOCOLS = {
+    "identity/services/access/auxiliary.rs": {"commit_batch": {"begin_audit"}},
+    "identity/services/access.rs": {
+        "under_lease_on": {"begin_under_lease"},
+        "commit_read_membership": {"begin_audit"},
+        "complete": {"begin_audit"},
+    },
+    "identity/repositories/visibility/journals.rs": {
+        "record_sources": {"commit_read_membership"},
+        "record_registry_reads": {"commit_read_membership"},
+    },
+    "execution/repositories/context_journal.rs": {"export": {"commit_read_membership"}},
+    "identity/services/identity.rs": {"lock_on_copy": {"begin_in_cell", "in_other_cell"}},
+    "identity/services/credential_cells.rs": {
+        "on_owner": {"atomic_in_cell"},
+        "lock_maximum_placement": {"begin_in_cell"},
+        "prepare_maximum": {"begin_in_cell"},
+        "issuer": {"begin_in_cell"},
+        "remote_credential": {"atomic_in_cell"},
+        "page": {"atomic_in_cell"},
+    },
+    "identity/models/tenant_administration/credentials.rs": {"revoke_credential": {"atomic_in_cell"}},
+    "identity/services/node_purge/copy.rs": {"check": {"serializable_in_cell", "begin_in_cell"}},
+    "identity/services/node_purge/copy/shared.rs": {"refresh": {"serializable_in_cell"}},
+    "execution/repositories/egress/attachment.rs": {"authorize": {"begin_in_cell"}},
+}
+NON_CODE = re.compile(r'//[^\n]*|/\*[\s\S]*?\*/|r(#+)"[\s\S]*?"\1|"(?:[^"\\]|\\.)*"|\'[{}]\'')
+TEST_ITEM = re.compile(r"#\[\s*(?:cfg\(test\)|(?:tokio::)?test|(?:rstest::)?rstest)\s*\][^;{}]*\{")
+OWNER = re.compile(
+    r"\blet\s+(?:mut\s+)?(\w+)\s*=\s*(?:(?:\w+\s*\.\s*)+begin(?:_serializable)?"
+    r"|(?:NativeAccess|Access|Lease)\s*::\s*begin\w*)\s*\([^;{}]*?;"
+)
+
+
+def check_transaction_ownership(root):
+    """Catch pool acquisition under a loan and unreviewed independent owners (#1746)."""
+    errors = []
+    apps = "server/src/apps/"
+    for name in tracked(root, apps + "*.rs"):
+        relative = name.removeprefix(apps)
+        if "tests" in pathlib.Path(relative).parts or relative.endswith(("tests.rs", "_test.rs")):
+            continue
+        source = (root / name).read_text()
+        if not CHECKOUT.search(source) and not INDEPENDENT.search(source):
+            continue
+        code = NON_CODE.sub(lambda m: " " * len(m[0]), source)
+        ends, stack = {}, []
+        for brace in re.finditer(r"[{}]", code):
+            if brace[0] == "{":
+                stack.append(brace.start())
+            elif stack:
+                ends[stack.pop()] = brace.start()
+        for test in TEST_ITEM.finditer(code):
+            end = ends.get(test.end() - 1, test.end()) + 1
+            code = code[:test.start()] + " " * (end - test.start()) + code[end:]
+
+        def report(offset, message, *, source=source, name=name):
+            line = source.count("\n", 0, offset) + 1
+            errors.append(f"{name}:{line}: {message}")
+
+        for match in [*FUNCTION.finditer(code), *CALLBACK.finditer(code)]:
+            start = match.end()
+            end = ends.get(start - 1, start)
+            if match.re is CALLBACK or BORROW.search(match[0]):
+                for call in CHECKOUT.finditer(code, start, end):
+                    report(call.start(), "borrow the active transaction instead of acquiring another connection")
+            if match.re is CALLBACK:
+                continue
+            permitted = PROTOCOLS.get(relative, {}).get(match[1], set())
+            for call in INDEPENDENT.finditer(code, start, end):
+                if call[1] not in permitted:
+                    report(call.start(), f"{call[1]} requires an explicit ownership protocol")
+            for owner in OWNER.finditer(code, start, end):
+                # The restoration claim is a dedicated lease held through retirement (ADR 0061).
+                if (relative == "identity/services/tenant_deletions.rs" and match[1] == "restore"
+                        and ".restoration_pool." in owner[0]):
+                    continue
+                tail = code[owner.end():end]
+                call = CHECKOUT.search(tail)
+                if not call:
+                    continue
+                var = re.escape(owner[1])
+                close = rf"\b{var}\s*\.\s*(?:commit|rollback|finish|suspend)\s*\(|\bdrop\(\s*{var}\s*\)"
+                if not re.search(close, tail[:call.start()]) and re.search(close, tail[call.end():]):
+                    report(owner.end() + call.start(), f"finish {owner[1]} before another checkout")
+    return errors
+
+
+CONDUCTOR_DIR = "server/src/apps/identity/services/execution/conductor"
+EFFECT_APPLIER = "journal/effects.rs"
+
+QUEUE_WRITE = re.compile(
+    r"\.(?:state\.items|executions)\s*(?:\.\s*(?:get_mut|insert|remove|clear|retain|values_mut|iter_mut|entry)\s*\(|=(?!=))"
+    r"|&\s*mut\s+[\w.()\[\]]*\.(?:state\.items|executions)\b"
+    r"|\.(?:state\.(?:close|enqueue_entries|set_source_task)|on_item_settled)\s*\("
+    r"|\.phase\s*=(?!=)"
+    r"|\.judge_(?:until|generation|not_yet_attempts)\s*(?:[+-]=|=(?!=))"
+    r"|\.status\s*=\s*(?:[a-z_][a-z0-9_]*::)*(?:QueueItemStatus|ItemParticipantStatus)::"
+)
+JUDGE_INLINE_DISPATCH = re.compile(r"\bdispatch_queue_batch(?:_at|_inner)?\s*\(")
+TASK_SQL_BUILDER_UPDATE = re.compile(
+    r"\.table\s*\(\s*(?:Alias::new\s*\(\s*)?\"tasks\"[^;]*?\.value(?:_expr)?\s*\(\s*(?:Alias::new\s*\(\s*)?\"status\"",
+    re.DOTALL,
+)
+TASK_SQL_RAW_UPDATE = re.compile(
+    r"\bUPDATE\s+(?:[\"`]?public[\"`]?\.)?[\"`]?tasks[\"`]?\b[^;]*\bSET\b[^;]*\bstatus\b\s*=",
+    re.IGNORECASE | re.DOTALL,
+)
+TRANSITION_ITEM_TASK = re.compile(r"\.transition_item_task_in\s*\(")
+RUN_CONTROL_IN = re.compile(r"\.control_in\s*\(")
+# Catch direct calls at review time. The Stream also checks the actual
+# decision before persisting a receipt, including commands passed by value.
+STORELESS_EFFECT_CHANGE = re.compile(
+    r"\.(?:change|append)\s*\(\s*[^,;()]+,\s*(?:\w+::)*(?:JournalChange|Change)::"
+    r"(?:MemberTaskEnded|Settled|Stopped|QueuesClosed|NodeStopRequested)\s*\{"
+)
+# Member-seat lifecycle transitions in teams.rs (`apply_team`, `complete_returned_members`,
+# late-registering member run on a stopped team) are not Work Queue / Journal effects.
+CONTROL_IN_ALLOWED = {EFFECT_APPLIER, "teams.rs"}
+
+
+def _strip_comments(source):
+    """Strip Rust // and /* ... */ comments outside string literals, preserving newlines."""
+    out = []
+    i, n = 0, len(source)
+    block_depth = 0
+    in_string = False
+    while i < n:
+        ch = source[i]
+        if block_depth:
+            if source.startswith("/*", i):
+                block_depth += 1
+                i += 2
+            elif source.startswith("*/", i):
+                block_depth -= 1
+                i += 2
+            else:
+                if ch == "\n":
+                    out.append("\n")
+                i += 1
+            continue
+        if in_string:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(source[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if source.startswith("//", i):
+            end = source.find("\n", i)
+            if end == -1:
+                break
+            out.append("\n")
+            i = end + 1
+        elif source.startswith("/*", i):
+            block_depth = 1
+            i += 2
+        else:
+            if ch == '"':
+                in_string = True
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _strip_cfg_test_items(source):
+    """Blank out #[cfg(test)] items while preserving exact line numbers."""
+    lines = source.splitlines(keepends=True)
+    out = []
+    i, n = 0, len(lines)
+    while i < n:
+        if re.match(r"^\s*#\[cfg\(test\)\]\s*$", lines[i]):
+            out.append("\n")
+            j, depth, saw_brace = i + 1, 0, False
+            while j < n:
+                line = lines[j]
+                if not saw_brace and depth == 0 and line.lstrip().startswith("#["):
+                    out.append("\n")
+                    j += 1
+                    continue
+                for ch in line:
+                    if ch == "{":
+                        depth += 1
+                        saw_brace = True
+                    elif ch == "}":
+                        depth -= 1
+                out.append("\n")
+                j += 1
+                if saw_brace and depth <= 0:
+                    break
+                if not saw_brace and ";" in line:
+                    break
+            i = j
+        else:
+            out.append(lines[i])
+            i += 1
+    return "".join(out)
+
+
+def _conductor_production_sources(root):
+    """Yield (relative_posix_path, comment_and_test_stripped_text) under conductor/."""
+    base = root / CONDUCTOR_DIR
+    if not base.exists():
+        return
+    for path in sorted(base.rglob("*.rs")):
+        rel = path.relative_to(base).as_posix()
+        cleaned = _strip_cfg_test_items(_strip_comments(path.read_text()))
+        yield rel, cleaned
+
+
+def check_conductor_queue_writes(root):
+    """Queue items and executions are written only by domain decide(), never host code (#1732)."""
+    errors = []
+    for rel, cleaned in _conductor_production_sources(root):
+        if rel == "work_queues/judge.rs" or rel.startswith("work_queues/judge/"):
+            for match in JUDGE_INLINE_DISPATCH.finditer(cleaned):
+                line = cleaned.count("\n", 0, match.start()) + 1
+                errors.append(
+                    f"{CONDUCTOR_DIR}/{rel}:{line}: commit settlement before admission. "
+                    "Use continue_pending after the transaction owner returns (#1673)"
+                )
+        for match in QUEUE_WRITE.finditer(cleaned):
+            line = cleaned.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{CONDUCTOR_DIR}/{rel}:{line}: do not write queue items or executions directly "
+                "under conductor/; mutate queue state only through Journal commands (decide) (#1732)"
+            )
+    return errors
+
+
+def check_conductor_task_sql(root):
+    """Task status under conductor/ must not be updated via raw SQL or SeaQuery (#1732)."""
+    errors = []
+    for rel, cleaned in _conductor_production_sources(root):
+        for pattern in (TASK_SQL_BUILDER_UPDATE, TASK_SQL_RAW_UPDATE):
+            for match in pattern.finditer(cleaned):
+                line = cleaned.count("\n", 0, match.start()) + 1
+                errors.append(
+                    f"{CONDUCTOR_DIR}/{rel}:{line}: do not update tasks.status via raw SQL under "
+                    "conductor/; emit Journal effects handled by conductor/journal/effects.rs (#1732)"
+                )
+    return errors
+
+
+def check_conductor_effect_applier(root):
+    """Item/Participant Task status and Journal-effect Run control belong only in effects.rs (#1732)."""
+    errors = []
+    for rel, cleaned in _conductor_production_sources(root):
+        if rel == EFFECT_APPLIER:
+            continue
+        for match in STORELESS_EFFECT_CHANGE.finditer(cleaned):
+            line = cleaned.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{CONDUCTOR_DIR}/{rel}:{line}: use change_in or append_in with a Store "
+                "for Journal commands that can emit effects (#1732)"
+            )
+        for match in TRANSITION_ITEM_TASK.finditer(cleaned):
+            line = cleaned.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{CONDUCTOR_DIR}/{rel}:{line}: call transition_item_task_in only in "
+                f"{CONDUCTOR_DIR}/{EFFECT_APPLIER} (#1732)"
+            )
+        if rel not in CONTROL_IN_ALLOWED:
+            for match in RUN_CONTROL_IN.finditer(cleaned):
+                line = cleaned.count("\n", 0, match.start()) + 1
+                errors.append(
+                    f"{CONDUCTOR_DIR}/{rel}:{line}: call control_in for Journal effects only in "
+                    f"{CONDUCTOR_DIR}/{EFFECT_APPLIER} (#1732)"
+                )
+    return errors
+
+
 CHECKS = {
+    "auxiliary-audit": check_auxiliary_audit,
+    "event-writers": check_event_writers,
+    "lock-waits": check_lock_waits,
+    "transaction-ownership": check_transaction_ownership,
+    "conductor-queue-writes": check_conductor_queue_writes,
+    "conductor-task-sql": check_conductor_task_sql,
+    "conductor-effect-applier": check_conductor_effect_applier,
     "provenance-projection": check_provenance_projection,
     "runner-codes": check_runner_codes,
     "flattened-errors": check_flattened_errors,

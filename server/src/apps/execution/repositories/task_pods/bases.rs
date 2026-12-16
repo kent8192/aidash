@@ -13,9 +13,35 @@ use sha2::{Digest as _, Sha256};
 use std::collections::BTreeSet;
 
 async fn lock_content(tx: &mut Transaction, tenant: &str, digest: Digest) -> Result<()> {
+	if crate::database::sweep::active() {
+		use reinhardt::query::IntoIden as _;
+		let key = SimpleExpr::FunctionCall(
+			"hashtextextended".into_iden(),
+			vec![
+				Expr::value(format!("core-blob:{tenant}:{digest}")).into(),
+				Expr::value(0_i64).into(),
+			],
+		);
+		let locked = crate::database::native::query_scalar::<bool>(
+			&Query::select()
+				.expr(SimpleExpr::FunctionCall(
+					"pg_try_advisory_xact_lock".into_iden(),
+					vec![key],
+				))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(&mut **tx)
+		.await?;
+		return if locked {
+			Ok(())
+		} else {
+			Err(Error::SweepBusy("Blob publication"))
+		};
+	}
 	crate::database::native::query(
 		&Query::select()
 			.expr(SimpleExpr::CustomWithExpr(
+				// lock-wait: foreground publication excludes blob collection through commit.
 				"pg_advisory_xact_lock(hashtextextended(?, 0))".into(),
 				vec![Expr::value(format!("core-blob:{tenant}:{digest}")).into()],
 			))
@@ -124,6 +150,18 @@ pub(super) async fn version(
 		Box::pin(std::io::Cursor::new(bytes)),
 	)
 	.await?;
+	record_version(tx, tenant, space, digest, length, members, current).await
+}
+
+async fn record_version(
+	tx: &mut Transaction,
+	tenant: &str,
+	space: Uuid,
+	digest: Digest,
+	length: u64,
+	members: BTreeSet<String>,
+	current: bool,
+) -> Result<SpaceBaseVersion> {
 	let mut version = SpaceBaseVersion::objects()
 		.filter(SpaceBaseVersion::field_scratch_space_id().eq(space))
 		.filter(SpaceBaseVersion::field_digest().eq(digest.to_string()))
@@ -298,29 +336,51 @@ pub(super) async fn collect_version(
 	Ok(())
 }
 
-/// A Thread wipe also removes its directory from the base used by future Tasks.
-/// Existing layers keep their immutable base and receive the corresponding whiteout.
-pub(super) async fn remove_thread(
-	store: &Store,
-	tenant: &str,
-	space: Uuid,
-	thread: Uuid,
-) -> Result<()> {
-	let mut tx = store
-		.control_pool
-		.begin(&TenancyScope::tenant(tenant)?)
-		.await?;
-	let version = SpaceBaseVersion::objects()
-		.filter(SpaceBaseVersion::field_scratch_space_id().eq(space))
-		.filter(SpaceBaseVersion::field_is_current().eq(true))
+/// A previously retained version can become current again with the same digest
+/// and id. Include the publishing transaction to distinguish that case.
+pub(super) type Current = Option<(Uuid, String)>;
+
+pub(super) async fn current(tx: &mut dyn TransactionExecutor, space: Uuid) -> Result<Current> {
+	let row = crate::database::native::query(
+		&Query::select()
+			.column("id")
+			.expr_as(
+				Expr::col("xmin").cast_as("text"),
+				reinhardt::query::Alias::new("publisher"),
+			)
+			.from("execution_space_base_versions")
+			.and_where(Expr::col("scratch_space_id").eq(Expr::value(space)))
+			.and_where(Expr::col("is_current").eq(true))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(tx)
+	.await?;
+	row.map(|r| Ok((r.try_get("id")?, r.try_get("publisher")?)))
+		.transpose()
+}
+
+/// Existing Layers keep their immutable base and receive the corresponding
+/// whiteout. The original version pins all retained members until the swap.
+pub(super) async fn remove_thread(store: &Store, wipe: &ThreadWipe<'_>) -> Result<Current> {
+	let tenant = wipe.tenant;
+	let space = wipe.space;
+	let scope = TenancyScope::tenant(tenant)?;
+	let mut tx = store.control_pool.begin(&scope).await?;
+	wipe.lock(&mut *tx, true).await?;
+	locks::space(&mut *tx, tenant, space).await?;
+	let observed = current(&mut *tx, space).await?;
+	let Some((id, _)) = &observed else {
+		tx.commit().await?;
+		return Ok(None);
+	};
+	let mut version = SpaceBaseVersion::objects()
+		.filter(SpaceBaseVersion::field_id().eq(*id))
 		.all_with_executor(&mut *tx)
 		.await
 		.map_err(DbError::from)?
-		.pop();
+		.pop()
+		.ok_or(Error::TransactionPending)?;
 	tx.commit().await?;
-	let Some(version) = version else {
-		return Ok(());
-	};
 	let digest = version
 		.digest
 		.parse()
@@ -333,20 +393,57 @@ pub(super) async fn remove_thread(
 		version.manifest_bytes as u64,
 	)
 	.await?;
-	let directory = format!("threads/{thread}");
+	let directory = format!("threads/{}", wipe.thread);
 	let prefix = format!("{directory}/");
-	if manifest
+	let files = manifest
 		.files()
-		.any(|(p, _)| p == directory || p.starts_with(&prefix))
-	{
-		let files = manifest
-			.files()
-			.filter(|(p, _)| *p != directory && !p.starts_with(&prefix))
-			.map(|(p, d)| (p.to_owned(), d))
-			.collect();
-		store
-			.publish(tenant, space, Some(digest), &SpaceBaseManifest::new(files)?)
-			.await?;
+		.filter(|(p, _)| *p != directory && !p.starts_with(&prefix))
+		.map(|(p, d)| (p.to_owned(), d))
+		.collect();
+	let replacement = SpaceBaseManifest::new(files)?;
+	let bytes = replacement.canonical_bytes();
+	let next = Digest::from_bytes(Sha256::digest(&bytes).into());
+	if next == digest {
+		return Ok(observed);
 	}
-	Ok(())
+	let members: BTreeSet<_> = replacement.files().map(|(_, d)| d.to_string()).collect();
+	for member in &members {
+		let d = member
+			.parse()
+			.map_err(|_| Error::Invalid("invalid digest".into()))?;
+		if !blobs.exists(tenant, d).await? {
+			return Err(Error::NotFound("Space Base file blob".into()));
+		}
+	}
+
+	// Unpublished bytes can be collected by a concurrent upload cleanup.
+	// Keep only the manifest's digest lock during PUT. Re-enter the earlier
+	// resources without waiting and abandon publication on any change.
+	let length = bytes.len() as u64;
+	let mut tx = store.control_pool.begin(&scope).await?;
+	store_content(
+		store,
+		&mut tx,
+		tenant,
+		next,
+		length,
+		Box::pin(std::io::Cursor::new(bytes)),
+	)
+	.await?;
+	wipe.lock(&mut *tx, true).await?;
+	locks::space(&mut *tx, tenant, space).await?;
+	locks::versions(&mut *tx, space).await?;
+	if current(&mut *tx, space).await? != observed {
+		return Err(Error::TransactionPending);
+	}
+	version.is_current = false;
+	SpaceBaseVersion::objects()
+		.save_with_executor(&mut *tx, &version)
+		.await
+		.map_err(DbError::from)?;
+	record_version(&mut tx, tenant, space, next, length, members, true).await?;
+	collect_versions(&mut *tx, space).await?;
+	let published = current(&mut *tx, space).await?;
+	tx.commit().await?;
+	Ok(published)
 }

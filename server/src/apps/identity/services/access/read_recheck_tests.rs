@@ -3263,3 +3263,780 @@ async fn one_walk_batches_exchange_delivery_and_repeated_run_metadata(
 		statements.len()
 	);
 }
+
+/// Publish a manifest on the Node's actual Drive and record the Run's file reads.
+async fn drive_history(fixture: &Fixture, count: usize) -> Vec<Uuid> {
+	use crate::database::native::{query, query_scalar};
+	use reinhardt::query::Value as Bind;
+
+	let mut access = fixture.access().await;
+	let drive = query_scalar::<Uuid>(
+		&Query::select()
+			.column("id")
+			.from("drives")
+			.and_where(Expr::col("tenant").eq("acme"))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut **access.tx)
+	.await
+	.unwrap();
+	let digest = crate::capabilities::objects::digest(b"file");
+	let mut entries = Query::insert();
+	entries.into_table("drive_entries").columns([
+		"id",
+		"tenant",
+		"drive_id",
+		"path",
+		"digest",
+		"size",
+		"media_type",
+		"added_in_version",
+		"indexed",
+	]);
+	let ids: Vec<_> = (0..count)
+		.map(|index| {
+			let id = Uuid::new_v4();
+			entries.values_panic::<_, Bind>([
+				id.into(),
+				"acme".into(),
+				drive.into(),
+				format!("pages/{index}.txt").into(),
+				digest.clone().into(),
+				4_i64.into(),
+				"text/plain".into(),
+				1_i64.into(),
+				false.into(),
+			]);
+			id
+		})
+		.collect();
+	for statement in [
+		Query::update()
+			.table("drives")
+			.value("head", 1_i64)
+			.value("closed", true)
+			.and_where(Expr::col("id").eq(Expr::value(drive)))
+			.to_string(PostgresQueryBuilder),
+		Query::insert()
+			.into_table("core_blobs")
+			.columns(["tenant", "digest", "size"])
+			.values_panic::<_, Bind>(["acme".into(), digest.into(), 4_i64.into()])
+			.to_string(PostgresQueryBuilder),
+		Query::insert()
+			.into_table("drive_versions")
+			.columns([
+				"id",
+				"tenant",
+				"drive_id",
+				"version",
+				"author",
+				"created_at",
+				"change_count",
+			])
+			.values_panic::<_, Bind>([
+				Uuid::new_v4().into(),
+				"acme".into(),
+				drive.into(),
+				1_i64.into(),
+				"reader".into(),
+				chrono::Utc::now().into(),
+				(count as i64).into(),
+			])
+			.to_string(PostgresQueryBuilder),
+		entries.to_string(PostgresQueryBuilder),
+	] {
+		query(&statement).execute(&mut **access.tx).await.unwrap();
+	}
+	let mut reads = Query::insert();
+	reads.into_table("drive_run_reads").columns([
+		"id",
+		"tenant",
+		"thread_id",
+		"run_id",
+		"entry_id",
+	]);
+	for id in &ids {
+		reads.values_panic::<_, Bind>([
+			Uuid::new_v4().into(),
+			"acme".into(),
+			fixture.thread.into(),
+			fixture.run.into(),
+			(*id).into(),
+		]);
+	}
+	query(&reads.to_string(PostgresQueryBuilder))
+		.execute(&mut **access.tx)
+		.await
+		.unwrap();
+	access.finish(Ok(())).await.unwrap();
+	ids
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_worker_rechecks_360_drive_entries_with_one_administrator_denial(
+	#[future] database: DatabaseFixture,
+) {
+	let fixture = fixture(database.await, 0).await;
+	fixture
+		.set_policy(1, Some(("reader", "node.administer")))
+		.await;
+	drive_history(&fixture, 360).await;
+	let mut access = fixture.access().await;
+	access.worker();
+	access.read_run = Some(fixture.run);
+	access.durable_audit = true;
+	let (result, statements) = recorded(access.recheck_run_reads(fixture.run)).await;
+	result.unwrap();
+
+	// Inspect from another connection before the authority transaction ends.
+	assert_eq!(
+		fixture
+			.rows("action = 'node.administer' AND subject = 'reader'")
+			.await,
+		1
+	);
+	assert_eq!(
+		fixture
+			.rows("action = 'node.use' AND subject = 'reader' AND coalesced")
+			.await,
+		1
+	);
+	let fetches = statements
+		.iter()
+		.filter(|sql| sql.contains("drive_entries"))
+		.count();
+	assert_eq!(fetches, 1, "batch the manifest, including each file's path");
+	access.finish(Ok(())).await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn drive_rechecks_drop_access_after_a_policy_change_and_after_savepoint_rollback(
+	#[future] database: DatabaseFixture,
+) {
+	let fixture = fixture(database.await, 0).await;
+	fixture
+		.set_policy(1, Some(("reader", "node.administer")))
+		.await;
+	let ids = drive_history(&fixture, 2).await;
+	let mut access = fixture.access().await;
+	// A private file must still be checked after the public file passed.
+	let private = |path: &str| {
+		Query::update()
+			.table("drive_entries")
+			.value("path", path)
+			.and_where(Expr::col("id").eq(Expr::value(ids[1])))
+			.to_string(PostgresQueryBuilder)
+	};
+	crate::database::native::query(&private("private/viewer/secret"))
+		.execute(&mut **access.tx)
+		.await
+		.unwrap();
+	access.tx.savepoint("share_file").await.unwrap();
+	crate::database::native::query(&private("pages/public"))
+		.execute(&mut **access.tx)
+		.await
+		.unwrap();
+	assert!(access.run_reads_visible(fixture.run).await.unwrap());
+	access.tx.rollback_to_savepoint("share_file").await.unwrap();
+	assert!(!access.run_reads_visible(fixture.run).await.unwrap());
+	access
+		.finish::<()>(Err(Error::Forbidden))
+		.await
+		.unwrap_err();
+
+	// The rollback restored both public paths. Revoke ordinary use as well.
+	fixture.recheck().await.unwrap();
+	let mut revoked = policy(Some(("reader", "node.administer")));
+	revoked["policies"][1]["actions"] = json!(["node.administer", "node.use"]);
+	fixture.replace_policy(2, revoked).await;
+	assert!(matches!(fixture.recheck().await, Err(Error::Forbidden)));
+	assert_eq!(
+		fixture
+			.rows("action = 'node.use' AND revision = 3 AND NOT coalesced")
+			.await,
+		1
+	);
+}
+
+impl Fixture {
+	async fn worker_access(&self) -> Access {
+		let mut access = self.access().await;
+		access.worker();
+		access.read_run = Some(self.run);
+		access.durable_audit = true;
+		access
+	}
+
+	/// Read with an independent connection, including while the worker still
+	/// holds its authority transaction and before any simulated side effect.
+	async fn decisions_with_counts(&self, after: i64, limit: i64) -> Vec<Value> {
+		use crate::apps::identity::models::AuthorizationDecisionCount;
+		self.store
+			.pool
+			.atomic(&TenancyScope::tenant("acme").unwrap(), async |tx| {
+				AuthorizationDecisionCount::page(tx, "acme", after, limit).await
+			})
+			.await
+			.unwrap()
+	}
+
+	async fn counted(&self, after: i64) -> Vec<Value> {
+		self.decisions_with_counts(after, 200)
+			.await
+			.into_iter()
+			.filter(|row| row.get("counts").is_some())
+			.collect()
+	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn auxiliary_counts_follow_the_cursor_across_two_rechecks_and_an_effect(
+	#[future] database: DatabaseFixture,
+) {
+	let fixture = fixture(database.await, 0).await;
+	fixture
+		.set_policy(1, Some(("reader", "node.administer")))
+		.await;
+	drive_history(&fixture, 360).await;
+	let mut access = fixture.worker_access().await;
+	let after_first = audit_worker_step(async {
+		let (result, statements) = recorded(access.recheck_run_reads(fixture.run)).await;
+		result?;
+		assert_eq!(
+			statements
+				.iter()
+				.filter(|s| s.contains("pg_advisory_xact_lock") && s.contains("hashtext"))
+				.count(),
+			2,
+			"one first denial and one delta including all new allows: {statements:#?}"
+		);
+		let page = fixture.counted(0).await;
+		assert_eq!(page.len(), 2);
+		assert_eq!(page[0]["kind"], "auxiliary_denial");
+		assert_eq!(page[0]["decision"]["reason"], "explicit_deny");
+		assert_eq!(page[0]["counts"]["evaluations"], 1);
+		assert_eq!(page[0]["counts"]["reuses"], 0);
+		let first = page[0]["sequence"].as_i64().unwrap();
+		assert_eq!(page[1]["kind"], "auxiliary_increment");
+		assert_eq!(page[1]["counts"]["decision_sequence"], first);
+		assert_eq!(page[1]["counts"]["evaluations"], 0);
+		assert_eq!(page[1]["counts"]["reuses"], 359);
+		assert_eq!(page[1]["counts"]["complete"], false);
+		assert!(page[1].get("decision").is_none());
+		let tool = access.resource("tool", "search", json!({}));
+		access.require(&tool, "tool.invoke").await?;
+		access.recheck_run_reads(fixture.run).await?;
+		let next = fixture.counted(page[1]["sequence"].as_i64().unwrap()).await;
+		assert_eq!(next.len(), 1);
+		assert_eq!(next[0]["counts"]["evaluations"], 1);
+		assert_eq!(next[0]["counts"]["reuses"], 359);
+		assert_eq!(next[0]["counts"]["total_evaluations"], 2);
+		assert_eq!(next[0]["counts"]["total_reuses"], 718);
+		assert_eq!(next[0]["counts"]["complete"], false);
+		access.finish(Ok(first)).await
+	})
+	.await
+	.unwrap();
+
+	// A client that advanced its cursor before the first delta must also see
+	// the final marker. Exercise mixed pages of size one, including allows.
+	let mut cursor = after_first;
+	let mut updates = vec![];
+	while let Some(row) = fixture.decisions_with_counts(cursor, 1).await.pop() {
+		let sequence = row["sequence"].as_i64().unwrap();
+		assert!(sequence > cursor);
+		cursor = sequence;
+		if row.get("counts").is_some() {
+			assert_eq!(row["counts"]["decision_sequence"], after_first);
+			assert!(row.get("decision").is_none());
+			updates.push(row);
+		}
+	}
+	assert_eq!(updates.len(), 3);
+	assert_eq!(updates[2]["counts"]["complete"], true);
+	assert_eq!(updates[2]["counts"]["total_reuses"], 718);
+	assert_eq!(updates[2]["counts"]["reuses"], 0);
+	assert_eq!(updates[2]["counts"]["total_evaluations"], 2);
+	let legacy = Authorization {
+		pool: fixture.store.pool.clone(),
+	}
+	.decisions("acme", 0, 200)
+	.await
+	.unwrap();
+	assert_eq!(
+		legacy
+			.iter()
+			.filter(|r| r["action"] == "node.administer")
+			.count(),
+		1
+	);
+	assert!(
+		legacy
+			.iter()
+			.all(|r| r.get("counts").is_none() && r["decision"]["allowed"].is_boolean())
+	);
+}
+
+#[rstest]
+#[case::after_first(false)]
+#[case::before_external_effect(true)]
+#[tokio::test]
+async fn cancelled_worker_leaves_a_lower_bound_and_recovery_starts_a_fresh_step(
+	#[future] database: DatabaseFixture,
+	#[case] checkpoint: bool,
+) {
+	let fixture = fixture(database.await, 0).await;
+	fixture
+		.set_policy(1, Some(("reader", "node.administer")))
+		.await;
+	let ids = drive_history(&fixture, 3).await;
+	let (ready, reached) = tokio::sync::oneshot::channel();
+	// Cancel the actual scoped future with two reuses pending or just saved.
+	// No finish(), unwinding audit handler or clean shutdown can run.
+	tokio::select! {
+		result = audit_worker_step(async {
+			let mut access = fixture.worker_access().await;
+			let key = (access.node_id.clone(), fixture.run, access.authority_context());
+			let _visit = access.checking_reads.enter(key).unwrap();
+			assert!(access.begin_read_walk(DecisionOwner::Run(fixture.run), true));
+			for file in ids {
+				assert!(crate::apps::drives::repository::source_visible(&mut access, file).await?);
+			}
+			if checkpoint {
+				before_worker_effect().await?;
+				before_worker_effect().await?;
+			}
+			ready.send(()).unwrap();
+			std::future::pending::<Result<()>>().await
+		}) => panic!("worker unexpectedly returned: {result:?}"),
+		signal = reached => signal.unwrap(),
+	}
+	let partial = fixture.counted(0).await;
+	assert_eq!(partial.len(), if checkpoint { 2 } else { 1 });
+	let saved = &partial.last().unwrap()["counts"];
+	assert_eq!(saved["total_evaluations"], 1);
+	assert_eq!(saved["total_reuses"], if checkpoint { 2 } else { 0 });
+	assert_eq!(saved["complete"], false);
+	audit_worker_step(async {
+		let mut access = fixture.worker_access().await;
+		access.recheck_run_reads(fixture.run).await?;
+		access.finish(Ok(())).await
+	})
+	.await
+	.unwrap();
+	let recovered = fixture
+		.counted(partial.last().unwrap()["sequence"].as_i64().unwrap())
+		.await;
+	assert_eq!(recovered.len(), 3);
+	let complete = &recovered[2]["counts"];
+	assert_ne!(complete["step_id"], saved["step_id"]);
+	assert_eq!(complete["total_evaluations"], 1);
+	assert_eq!(complete["total_reuses"], 2);
+	assert_eq!(complete["complete"], true);
+}
+
+#[rstest]
+#[tokio::test]
+async fn auxiliary_receipts_survive_a_lost_reply_and_reject_changed_or_skipped_deltas(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::apps::identity::models::{AuthorizationDecisionCount, CountIncrement};
+	let fixture = fixture(database.await, 0).await;
+	fixture
+		.set_policy(1, Some(("reader", "node.administer")))
+		.await;
+	let access = fixture.worker_access().await;
+	let node = access.resource(
+		"node",
+		aidash_domain::nodes::NodeName::derived("acme"),
+		json!({}),
+	);
+	let input = access.evaluation("reader", &node, "node.administer");
+	let mut decision = access.snapshot.bundle.evaluate(&input);
+	decision.revision = access.snapshot.revision;
+	let row = DecisionRow {
+		owner: Some(DecisionOwner::Run(fixture.run)),
+		input,
+		decision,
+		coalesced: false,
+	};
+	let write = async |delta: CountIncrement| -> Result<()> {
+		let mut tx = fixture
+			.store
+			.pool
+			.begin(&TenancyScope::tenant("acme")?)
+			.await?;
+		AuthorizationDecisionCount::append(&mut *tx, "acme", &[(&row, delta)], &[]).await?;
+		tx.commit().await
+	};
+	let first = CountIncrement {
+		step_id: Uuid::new_v4(),
+		group_id: Uuid::new_v4(),
+		increment: 0,
+		evaluations: 1,
+		reuses: 0,
+		total_evaluations: 1,
+		total_reuses: 0,
+		complete: false,
+	};
+	let delta = CountIncrement {
+		increment: 1,
+		evaluations: 0,
+		reuses: 7,
+		total_reuses: 7,
+		..first
+	};
+	write(first).await.unwrap();
+	write(first).await.unwrap();
+	assert!(matches!(
+		write(CountIncrement {
+			increment: 2,
+			..delta
+		})
+		.await,
+		Err(Error::Conflict(_))
+	));
+	write(delta).await.unwrap();
+	write(delta).await.unwrap();
+	assert!(matches!(
+		write(CountIncrement {
+			reuses: 8,
+			total_reuses: 8,
+			..delta
+		})
+		.await,
+		Err(Error::Conflict(_))
+	));
+	let end = CountIncrement {
+		increment: 2,
+		reuses: 0,
+		complete: true,
+		..delta
+	};
+	write(end).await.unwrap();
+	write(end).await.unwrap();
+	write(first).await.unwrap();
+	write(delta).await.unwrap();
+	assert!(matches!(
+		write(CountIncrement {
+			increment: 3,
+			..end
+		})
+		.await,
+		Err(Error::Conflict(_))
+	));
+	let history = fixture.counted(0).await;
+	assert_eq!(history.len(), 3);
+	assert_eq!(history.last().unwrap()["counts"]["total_reuses"], 7);
+	assert_eq!(fixture.rows("action = 'node.administer'").await, 1);
+	access.finish(Ok(())).await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn same_node_refusals_and_revoked_run_stops_never_enter_the_auxiliary_group(
+	#[future] database: DatabaseFixture,
+) {
+	let fixture = fixture(database.await, 0).await;
+	fixture
+		.set_policy(1, Some(("reader", "node.administer")))
+		.await;
+	drive_history(&fixture, 3).await;
+	audit_worker_step(async {
+		let mut access = fixture.worker_access().await;
+		access.recheck_run_reads(fixture.run).await?;
+		let resource = access
+			.node_resource(&aidash_domain::nodes::NodeName::derived("acme"))
+			.await?;
+		for _ in 0..2 {
+			assert!(matches!(
+				access.require(&resource, "node.administer").await,
+				Err(Error::Forbidden)
+			));
+		}
+		assert_eq!(
+			fixture
+				.rows("action = 'node.administer' AND revision = 2")
+				.await,
+			3
+		);
+		access
+			.finish::<()>(Err(Error::Forbidden))
+			.await
+			.unwrap_err();
+		let mut revoked = policy(Some(("reader", "node.administer")));
+		revoked["policies"][1]["actions"] = json!(["node.administer", "node.use"]);
+		fixture.replace_policy(2, revoked).await;
+		for _ in 0..2 {
+			let mut access = fixture.worker_access().await;
+			let result = access.recheck_run_reads(fixture.run).await.map(|_| ());
+			assert!(matches!(access.finish(result).await, Err(Error::Forbidden)));
+		}
+		Ok(())
+	})
+	.await
+	.unwrap();
+	let counts = fixture.counted(0).await;
+	assert_eq!(counts.len(), 3);
+	assert!(counts.iter().all(|row| row["revision"] == 2));
+	assert_eq!(counts[2]["counts"]["total_evaluations"], 1);
+	assert_eq!(counts[2]["counts"]["total_reuses"], 2);
+	for action in ["node.administer", "node.use"] {
+		assert_eq!(
+			fixture
+				.rows(&format!(
+					"revision = 3 AND action = '{action}' AND NOT coalesced"
+				))
+				.await,
+			2
+		);
+	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn scheduled_operation_rechecks_isolate_steps_and_recheck_a_revoked_drive(
+	#[future] database: DatabaseFixture,
+) {
+	use aidash_application::ports::capabilities::read_recheck::{
+		Outcome, ReadRecheckRepository, Target,
+	};
+	let fixture = fixture(database.await, 0).await;
+	let (operation, _) = running_targets(&fixture).await;
+	fixture
+		.set_policy(1, Some(("reader", "node.administer")))
+		.await;
+	drive_history(&fixture, 3).await;
+	let repository = crate::apps::execution::repositories::operations::reconciliation::Repository {
+		store: &fixture.store,
+	};
+	let target = Target::Operation(operation);
+	for _ in 0..2 {
+		assert_eq!(repository.check(target).await.unwrap(), Outcome::Allowed);
+	}
+	let counts = fixture.counted(0).await;
+	let completed: Vec<_> = counts
+		.iter()
+		.filter(|r| r["counts"]["complete"] == true)
+		.collect();
+	assert_eq!(completed.len(), 2);
+	assert_ne!(
+		completed[0]["counts"]["step_id"],
+		completed[1]["counts"]["step_id"]
+	);
+	assert!(
+		completed
+			.iter()
+			.all(|r| r["counts"]["total_evaluations"] == 1 && r["counts"]["total_reuses"] == 2)
+	);
+	let mut revoked = policy(Some(("reader", "node.administer")));
+	revoked["policies"][1]["actions"] = json!(["node.administer", "node.use"]);
+	fixture.replace_policy(2, revoked).await;
+	assert_eq!(repository.check(target).await.unwrap(), Outcome::Refused);
+	assert_eq!(fixture.counted(0).await, counts);
+	assert_eq!(
+		fixture
+			.rows("action = 'node.use' AND revision = 3 AND NOT coalesced")
+			.await,
+		1
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_blocked_audit_prevents_the_effect_and_retries_the_frozen_delta(
+	#[future] database: DatabaseFixture,
+) {
+	let fixture = fixture(database.await, 0).await;
+	fixture
+		.set_policy(1, Some(("reader", "node.administer")))
+		.await;
+	let files = drive_history(&fixture, 2).await;
+	audit_worker_step(async {
+		let mut access = fixture.worker_access().await;
+		let key = (
+			access.node_id.clone(),
+			fixture.run,
+			access.authority_context(),
+		);
+		let visit = access.checking_reads.enter(key.clone()).unwrap();
+		assert!(access.begin_read_walk(DecisionOwner::Run(fixture.run), true));
+		for file in files {
+			assert!(crate::apps::drives::repository::source_visible(&mut access, file).await?);
+		}
+		access.read_verdicts.record(key.clone(), true, false);
+		let barrier = fixture.hold_audit_lock("acme").await;
+		let result = tokio::time::timeout(
+			Duration::from_secs(10),
+			access.end_read_walk(true, Ok(true)),
+		)
+		.await
+		.expect("independent audit must fail closed on a conflicting lock");
+		assert!(result.is_err());
+		assert_eq!(access.read_verdicts.get(&key), None);
+		drop(visit);
+		barrier.rollback().await.unwrap();
+		let saved = fixture.counted(0).await;
+		assert_eq!(saved.len(), 1);
+		assert_eq!(saved[0]["counts"]["total_reuses"], 0);
+		assert_eq!(fixture.rows("action = 'node.use'").await, 0);
+		let tool = access.resource("tool", "search", json!({}));
+		access.require(&tool, "tool.invoke").await?;
+		assert_eq!(fixture.rows("action = 'node.use' AND coalesced").await, 1);
+		let checkpoint = fixture.counted(0).await;
+		assert_eq!(checkpoint.len(), 2);
+		assert_eq!(checkpoint[1]["counts"]["total_reuses"], 1);
+		access.finish(Ok(())).await
+	})
+	.await
+	.unwrap();
+	let final_counts = fixture.counted(0).await;
+	assert_eq!(final_counts.len(), 3);
+	assert_eq!(final_counts[2]["counts"]["total_reuses"], 1);
+	assert_eq!(final_counts[2]["counts"]["complete"], true);
+}
+
+#[rstest]
+#[tokio::test]
+async fn reused_drive_authority_still_checks_each_publications_own_producer(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::database::native::{query, query_scalar};
+	use reinhardt::query::Value as Bind;
+	let fixture = fixture(database.await, 0).await;
+	fixture
+		.set_policy(1, Some(("reader", "node.administer")))
+		.await;
+	let files = drive_history(&fixture, 2).await;
+	let producer = finished_run(&fixture).await;
+	let mut access = fixture.worker_access().await;
+	// Only the second publication depends on a Run that read a missing Message.
+	crate::apps::identity::models::AuthorizationRunRead::record_sources(
+		&mut **access.tx,
+		producer,
+		fixture.thread,
+		&[("message".into(), Uuid::new_v4())],
+	)
+	.await
+	.unwrap();
+	let drive = query_scalar::<Uuid>(
+		&Query::select()
+			.column("drive_id")
+			.from("drive_entries")
+			.and_where(Expr::col("id").eq(Expr::value(files[1])))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut **access.tx)
+	.await
+	.unwrap();
+	for sql in [
+		Query::update()
+			.table("drives")
+			.value("head", 2_i64)
+			.and_where(Expr::col("id").eq(Expr::value(drive)))
+			.to_string(PostgresQueryBuilder),
+		Query::insert()
+			.into_table("drive_versions")
+			.columns([
+				"id",
+				"tenant",
+				"drive_id",
+				"version",
+				"author",
+				"created_at",
+				"change_count",
+				"run_id",
+			])
+			.values_panic::<_, Bind>([
+				Uuid::new_v4().into(),
+				"acme".into(),
+				drive.into(),
+				2_i64.into(),
+				"reader".into(),
+				chrono::Utc::now().into(),
+				1_i64.into(),
+				producer.into(),
+			])
+			.to_string(PostgresQueryBuilder),
+		Query::update()
+			.table("drive_entries")
+			.value("added_in_version", 2_i64)
+			.and_where(Expr::col("id").eq(Expr::value(files[1])))
+			.to_string(PostgresQueryBuilder),
+	] {
+		query(&sql).execute(&mut **access.tx).await.unwrap();
+	}
+	let key = (
+		access.node_id.clone(),
+		fixture.run,
+		access.authority_context(),
+	);
+	let _visit = access.checking_reads.enter(key).unwrap();
+	let walk = access.begin_read_walk(DecisionOwner::Run(fixture.run), true);
+	let sources: Vec<_> = files
+		.iter()
+		.map(|id| (fixture.thread, "drive_file".to_owned(), *id))
+		.collect();
+	access.prepare_walk_sources(&sources).await.unwrap();
+	assert!(
+		crate::apps::drives::repository::source_visible(&mut access, files[0])
+			.await
+			.unwrap()
+	);
+	assert!(
+		!crate::apps::drives::repository::source_visible(&mut access, files[1])
+			.await
+			.unwrap()
+	);
+	assert!(!access.end_read_walk(walk, Ok(false)).await.unwrap());
+	access.finish(Ok(())).await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_drive_walk_rechecks_a_changed_subject_chain_and_environment(
+	#[future] database: DatabaseFixture,
+) {
+	let fixture = fixture(database.await, 0).await;
+	let mut bundle = policy(Some(("reader", "node.administer")));
+	bundle["policies"].as_array_mut().unwrap().push(json!({
+		"id":"no_work","effect":"deny","subjects":{"ids":["helper"]},
+		"actions":["node.use"],"resources":{"kinds":["*"]}
+	}));
+	fixture.replace_policy(1, bundle).await;
+	let files = drive_history(&fixture, 4).await;
+	audit_worker_step(async {
+		let mut access = fixture.worker_access().await;
+		let key = (
+			access.node_id.clone(),
+			fixture.run,
+			access.authority_context(),
+		);
+		let _visit = access.checking_reads.enter(key).unwrap();
+		let walk = access.begin_read_walk(DecisionOwner::Run(fixture.run), true);
+		for file in &files[..2] {
+			assert!(crate::apps::drives::repository::source_visible(&mut access, *file).await?);
+		}
+		access.environment_mut()["request"] = json!("delegated");
+		assert!(crate::apps::drives::repository::source_visible(&mut access, files[2]).await?);
+		access.subjects.push("helper".into());
+		assert!(!crate::apps::drives::repository::source_visible(&mut access, files[3]).await?);
+		assert!(!access.end_read_walk(walk, Ok(false)).await?);
+		access.finish(Ok(())).await
+	})
+	.await
+	.unwrap();
+	let history = fixture.counted(0).await;
+	let totals = &history.last().unwrap()["counts"];
+	assert_eq!(totals["total_evaluations"], 2);
+	assert_eq!(totals["total_reuses"], 1);
+	assert_eq!(
+		fixture
+			.rows("action = 'node.use' AND subject = 'helper' AND NOT coalesced")
+			.await,
+		1
+	);
+}

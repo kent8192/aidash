@@ -1,4 +1,5 @@
 //! Durable agent execution use case. All effects cross application ports.
+use crate::execution::timings;
 use aidash_application::{
 	Error, Result,
 	authorization::refusal_note::{self, Note as RefusalNote},
@@ -197,6 +198,10 @@ impl<'a> Executor<'a> {
 			{
 				store.invocation_not_delivered(run, token, key).await?;
 				Err(Error::Port(source))
+			}
+			Err(error) if error.is_placement_contention() => {
+				store.invocation_unplaced(run, token, key).await?;
+				Err(error)
 			}
 			Err(error @ Error::TaskPodCapacityPending(_)) => {
 				store.invocation_not_delivered(run, token, key).await?;
@@ -628,8 +633,10 @@ impl<'a> Executor<'a> {
 					let output = match input {
 						Err(message) => json!({"error":message}),
 						Ok(input) => {
-							let outcome =
-								refusal_note::scoped(tool.dispatch(admitted, input, key)).await;
+							let outcome = refusal_note::scoped(timings::tool(
+								tool.dispatch(admitted, input, key),
+							))
+							.await;
 							rejected = agent_fixable(&outcome.0);
 							Self::tool_delivery_result(
 								store,
@@ -671,6 +678,7 @@ impl<'a> Executor<'a> {
 		// Every call has finished or failed. Honor the longest delay requested by
 		// any sibling; all their delivery outcomes have already been journaled.
 		let mut retry: Option<(String, u32, Option<std::time::Duration>)> = None;
+		let mut placement = None;
 		let mut failure: Option<Error> = None;
 		for result in finished {
 			match result {
@@ -690,6 +698,8 @@ impl<'a> Executor<'a> {
 						retry = Some((message, count, retry_after));
 					}
 				}
+				// A busy Space cannot hide a refusal or an uncertain sibling.
+				Err(error) if error.is_placement_contention() => placement = Some(error),
 				Err(error) => {
 					if failure.is_none() || !error.is_external() {
 						failure = Some(error);
@@ -707,7 +717,7 @@ impl<'a> Executor<'a> {
 				retry_after,
 			});
 		}
-		if let Some(error) = failure {
+		if let Some(error) = failure.or(placement) {
 			return Err(error);
 		}
 		let window = run.state.tool()?.request_window;
@@ -1309,7 +1319,7 @@ impl<'a> Executor<'a> {
 				Err(error) => Err(error),
 			},
 			// A summary has no turn in which the model could correct broken arguments (#1193).
-			result = provider.infer(request, &aidash_application::ports::NoProgress) => result.and_then(aidash_application::model_calls::require_parsed_arguments),
+			result = timings::model(provider.infer(request, &aidash_application::ports::NoProgress)) => result.and_then(aidash_application::model_calls::require_parsed_arguments),
 		};
 		// Persist provider facts before resuming authorization or validating the
 		// summary. Refusal, truncation and post-I/O revocation still incur work.
@@ -1637,6 +1647,7 @@ impl<'a> Executor<'a> {
 				"execution.reconciled"
 			};
 			run.recovery.lease_recoveries = 0;
+			timings::outcome("terminal_reconciliation");
 			store.save_run(run, token, kind).await?;
 			return Ok(());
 		}
@@ -1647,6 +1658,7 @@ impl<'a> Executor<'a> {
 			self.environment
 				.transition_terminal_run_messages(run, target.task_status())
 				.await?;
+			timings::outcome("failure_delivery");
 			run.state = target.into_state();
 			run.recovery.lease_recoveries = 0;
 			store
@@ -1690,6 +1702,7 @@ impl<'a> Executor<'a> {
 				.transition_terminal_run_messages(run, TaskStatus::Cancelled)
 				.await?;
 			run.state = RunState::Cancelled(TerminalState {});
+			timings::outcome("cancelled");
 			store.save_run(run, token, "execution.cancelled").await?;
 			return Ok(());
 		}
@@ -1727,6 +1740,7 @@ impl<'a> Executor<'a> {
 							wake_at: chrono::Utc::now() + chrono::Duration::seconds(2),
 							resume: ReadyState {},
 						}));
+						timings::outcome("waiting_for_dependencies");
 						store.save_run(run, token, "execution.waiting").await?;
 						return Ok(());
 					}
@@ -1737,6 +1751,7 @@ impl<'a> Executor<'a> {
 				// whose script went with its Duty fails rather than ask one.
 				match store.duty_script(run).await? {
 					TaskScript::Script(invocation) => {
+						timings::outcome("duty_script");
 						return self.start_duty_script(run, token, &invocation).await;
 					}
 					TaskScript::Gone => return Err(duty_script::gone()),
@@ -1786,6 +1801,7 @@ impl<'a> Executor<'a> {
 				if let Some(guard) = guard {
 					guard.inference().await?;
 				}
+				let building = timings::context();
 				let model_entry = self
 					.environment
 					.catalog().get_for_run(&*run, &agent.model.id, &agent.model.version)
@@ -1807,6 +1823,7 @@ impl<'a> Executor<'a> {
 				let task = home.task().await?;
 				if task.status == aidash_domain::TaskStatus::Completed {
 					run.state = RunState::Completed(TerminalState {});
+					timings::outcome("completed_task");
 					store.save_run(run, token, "execution.recovered").await?;
 					return Ok(());
 				}
@@ -2655,6 +2672,7 @@ impl<'a> Executor<'a> {
                         run.context = *candidate;
                         store.save_run(run, token, "context.offloaded").await?;
 						aidash_application::context::record_stage("offload", "applied");
+                        timings::outcome("context_offload");
                         store.results_offloaded(run, &batch.ranges).await?;
                         return Ok(());
                     }
@@ -2666,6 +2684,7 @@ impl<'a> Executor<'a> {
                             run.context = plan.pruned.clone();
                             store.save_run(run, token, "context.offloaded").await?;
 							aidash_application::context::record_stage("offload", "applied");
+                            timings::outcome("context_offload");
                             store.results_offloaded(run, &batch.ranges).await?;
 							return Ok(());
                         }
@@ -2726,6 +2745,7 @@ impl<'a> Executor<'a> {
 				request
 					.fit_output(window, model_cfg.provider_max_output_tokens as usize)
 					.map_err(|_| unreducible(guard))?;
+				drop(building);
 				let isolated_delivery_context = isolated_replay.as_ref().unwrap_or(&context);
 				let source_delivery = fit_source_delivery(isolated_delivery_context,&pinned,&request,&source_instruction_slots,guard.is_some_and(|authority|authority.is_remote()) || run.context.binding_snapshot.as_ref().is_some_and(|snapshot|snapshot.remote))?;
                 let source_request_digest=aidash_domain::registry::rules::digest(&serde_json::to_value(&request)?);
@@ -2802,7 +2822,7 @@ impl<'a> Executor<'a> {
 				let withhold_progress = context.execution_summary.is_some();
 				let provider = async {
 					let infer = async {
-						let result = model.infer(request, &progress).await;
+						let result = timings::model(model.infer(request, &progress)).await;
 						progress.finish();
 						result
 					};
@@ -4340,7 +4360,7 @@ connection: None,
 					let seconds = if output["team_wait"] == true && (handoff || aidash_domain::topology::team::TOOLS.contains(&call.name.as_str())) {
                         run.recovery.team_wait = true;
                         if handoff {
-                            run.recovery.team_tasks = serde_json::from_value(output["team_tasks"].clone())?;
+                            run.recovery.team_tasks = serde_json::from_value(output.get("team_wait_tasks").unwrap_or(&output["team_tasks"]).clone())?;
                         }
                         3600
                     } else if handoff {
@@ -4813,7 +4833,7 @@ connection: None,
 						resume.wait_result = Some(if let Some(poll) = poll {
 							let poll_call = aidash_domain::provider::ToolCall { id: call.id.clone(), name: poll.0.clone(), arguments: arguments.clone() };
 							if let Some(guard) = guard { guard.tool(&poll_call, &poll.1.contract()).await?; }
-							poll.1.invoke(run, arguments, "").await?
+							timings::tool(poll.1.invoke(run, arguments, "")).await?
 						} else {
 							if let Some(guard) = guard { guard.tool(call, &original.contract()).await?; }
 							self.environment.poll_operation(run, poll_name, arguments).await?
@@ -5132,7 +5152,7 @@ async fn prepare_tool_result(
 			)
 		}
 		ResultFitting::SkillText => {
-			let output = tool.invoke(run, call.arguments.clone(), "").await?;
+			let output = timings::tool(tool.invoke(run, call.arguments.clone(), "")).await?;
 			let size = fit_tool_result(context, call, "max_chars", budget, 1, |chars| {
 				skill_read_result(&output, chars)
 			});
@@ -5142,7 +5162,7 @@ async fn prepare_tool_result(
 			)
 		}
 		ResultFitting::JournalText => {
-			let output = tool.invoke(run, call.arguments.clone(), "").await?;
+			let output = timings::tool(tool.invoke(run, call.arguments.clone(), "")).await?;
 			let result = |chars| {
 				let mut value = skill_read_result(&output, chars);
 				if value["deferred"] == true {
@@ -5156,7 +5176,7 @@ async fn prepare_tool_result(
 			("max_chars", size.map(|chars| (chars, result(chars))))
 		}
 		ResultFitting::SkillAsset => {
-			let output = tool.invoke(run, call.arguments.clone(), "").await?;
+			let output = timings::tool(tool.invoke(run, call.arguments.clone(), "")).await?;
 			let returned = output["content"]
 				.as_str()
 				.map_or(0, |text| text.chars().count());
@@ -5173,7 +5193,7 @@ async fn prepare_tool_result(
 			)
 		}
 		ResultFitting::CapabilityDescription => {
-			let output = tool.invoke(run, call.arguments.clone(), "").await?;
+			let output = timings::tool(tool.invoke(run, call.arguments.clone(), "")).await?;
 			let event = ContextEvent::tool(call.clone(), output.clone());
 			return Ok(if tool_event_fits(context, &event, budget) {
 				PreparedResult::Fitted {
@@ -5185,7 +5205,7 @@ async fn prepare_tool_result(
 			});
 		}
 		ResultFitting::CapabilitySearch | ResultFitting::JournalSearch => {
-			let output = tool.invoke(run, call.arguments.clone(), "").await?;
+			let output = timings::tool(tool.invoke(run, call.arguments.clone(), "")).await?;
 			return Ok(
 				match fit_capability_search(context, call, &output, budget) {
 					Some(mut result) => {
@@ -5344,7 +5364,8 @@ async fn invoke_sequential(
 	guard: Option<&dyn ExecutionAuthority>,
 	visibility: &mut dyn ExecutionVisibility,
 ) -> Result<(Result<Value>, Option<RefusalNote>)> {
-	let invoke = || refusal_note::scoped(tool.invoke(run, call.arguments.clone(), key));
+	let invoke =
+		|| refusal_note::scoped(timings::tool(tool.invoke(run, call.arguments.clone(), key)));
 	let Some(guard) = guard else {
 		return Ok(invoke().await);
 	};
@@ -5356,7 +5377,7 @@ async fn invoke_sequential(
 		};
 		guard.suspend().await?;
 		visibility.suspend().await?;
-		refusal_note::scoped(tool.dispatch(run, admitted, key)).await
+		refusal_note::scoped(timings::tool(tool.dispatch(run, admitted, key))).await
 	} else if contract.is_web_request() || pod_file_call(run, &contract.identity, &call.arguments) {
 		// The file tool releases authority at its Runner boundary and
 		// reacquires it to settle. Drop it before retaking visibility.

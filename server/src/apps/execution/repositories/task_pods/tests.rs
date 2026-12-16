@@ -234,7 +234,7 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 	{
 		let mut tx = store.control_pool.begin(&scope).await.unwrap();
 		task.status = aidash_domain::TaskStatus::Cancelled;
-		stint::park_pending(&mut tx, &task).await.unwrap();
+		stint::park_pending(&mut *tx, &task).await.unwrap();
 		let stale = Renewal {
 			pod_id: resumed.fence.pod_id,
 			generation: 2,
@@ -310,7 +310,7 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 	.unwrap();
 	assert!(renew(&mut tx, &report, Utc::now()).await.unwrap());
 	assert!(
-		waits::blocks_placement(&mut tx, first_task, true)
+		waits::blocks_placement(&mut tx, first_task, true, PlacementMode::Maintenance)
 			.await
 			.unwrap()
 	);
@@ -425,14 +425,14 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 	.unwrap();
 	assert!(!renew(&mut tx, &gone, Utc::now()).await.unwrap());
 	assert!(
-		waits::blocks_placement(&mut tx, first_task, false)
+		waits::blocks_placement(&mut tx, first_task, false, PlacementMode::Maintenance)
 			.await
 			.unwrap()
 	);
 	gone.generation = 2;
 	assert!(!renew(&mut tx, &gone, Utc::now()).await.unwrap());
 	assert!(
-		!waits::blocks_placement(&mut tx, first_task, false)
+		!waits::blocks_placement(&mut tx, first_task, false, PlacementMode::Maintenance)
 			.await
 			.unwrap()
 	);
@@ -467,7 +467,7 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 	assert_eq!(evicted.state, "lost");
 	assert_eq!(evicted.placement_backoff_ms, 20_000);
 	assert!(
-		waits::blocks_placement(&mut tx, first_task, false)
+		waits::blocks_placement(&mut tx, first_task, false, PlacementMode::Maintenance)
 			.await
 			.unwrap()
 	);
@@ -1017,7 +1017,7 @@ async fn hand_over_clears_completed_participant_result_before_reopening(
 		1
 	);
 	if parked {
-		stint::park_pending(&mut tx, &item).await.unwrap();
+		stint::park_pending(&mut *tx, &item).await.unwrap();
 		assert!(
 			stint::pending(&mut tx, space, item.id)
 				.await
@@ -1713,7 +1713,7 @@ async fn storage_wait_holds_work_queue_and_started_work_keeps_layer_past_deadlin
 		.unwrap();
 	assert_eq!(wait.reason, "node storage pressure");
 	assert!(
-		!waits::blocks_placement(&mut tx, worker.id, true)
+		!waits::blocks_placement(&mut tx, worker.id, true, PlacementMode::Maintenance)
 			.await
 			.unwrap()
 	);

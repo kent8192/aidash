@@ -13,6 +13,7 @@ use aidash_domain::{
 	capabilities::Digest,
 	merge::{Resolution, merge_path},
 };
+use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
 	Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 };
@@ -32,11 +33,16 @@ async fn files(store: &Store, tenant: &str, row: &SpaceBaseVersion) -> Result<Fi
 	fold::load_base(store, tenant, &row.digest, row.manifest_bytes as u64).await
 }
 /// Freeze pending results as clearable child leftovers on an unsuccessful ending.
-pub(crate) async fn park_pending(tx: &mut Transaction, task: &aidash_domain::Task) -> Result<()> {
+pub(crate) async fn park_pending(
+	tx: &mut dyn TransactionExecutor,
+	task: &aidash_domain::Task,
+) -> Result<()> {
 	let (_, space) = lock_thread_space(tx, task.thread_id).await?;
 	if matches!(
 		task.status,
-		aidash_domain::TaskStatus::Cancelled | aidash_domain::TaskStatus::Failed
+		aidash_domain::TaskStatus::Cancelled
+			| aidash_domain::TaskStatus::Failed
+			| aidash_domain::TaskStatus::Abandoned
 	) {
 		retire_provisioning(tx, space, task.id).await?;
 	}
@@ -55,39 +61,48 @@ pub(crate) async fn park_pending(tx: &mut Transaction, task: &aidash_domain::Tas
 			.and_where(Expr::col("result_version_id").is_not_null())
 			.to_string(PostgresQueryBuilder),
 	)
-	.execute(&mut **tx)
+	.execute(tx)
 	.await?;
 	Ok(())
 }
-pub(super) async fn pending(
-	tx: &mut Transaction,
-	space: Uuid,
-	parent: Uuid,
-) -> Result<Vec<TaskLayer>> {
+fn pending_layers(space: Uuid, parent: Uuid) -> reinhardt::query::SelectStatement {
 	let children = Query::select()
 		.column("id")
 		.from("tasks")
 		.and_where(Expr::col("parent_id").eq(Expr::value(parent)))
 		.to_owned();
+	Query::select()
+		.column("id")
+		.from("execution_task_layers")
+		.and_where(Expr::col("scratch_space_id").eq(Expr::value(space)))
+		.and_where(Expr::col("task_id").in_subquery(children))
+		.and_where(Expr::col("result_version_id").is_not_null())
+		.and_where(Expr::col("result_parked").is_null())
+		.to_owned()
+}
+
+/// First placement under Tool protection and later Stints need the whole
+/// result set. Reserve it in order with NOWAIT before reading any snapshots.
+pub(super) async fn pending(
+	tx: &mut Transaction,
+	space: Uuid,
+	parent: Uuid,
+) -> Result<Vec<TaskLayer>> {
 	let ids = crate::database::native::query_scalar::<Uuid>(
-		&Query::select()
-			.column("id")
-			.from("execution_task_layers")
-			.and_where(Expr::col("scratch_space_id").eq(Expr::value(space)))
-			.and_where(Expr::col("task_id").in_subquery(children))
-			.and_where(Expr::col("result_version_id").is_not_null())
-			.and_where(Expr::col("result_parked").is_null())
+		&pending_layers(space, parent)
 			.order_by("last_active_at", reinhardt::query::Order::Asc)
 			.order_by("id", reinhardt::query::Order::Asc)
+			.lock(reinhardt::query::LockType::Update)
+			.lock_behavior(reinhardt::query::LockBehavior::Nowait)
 			.to_string(PostgresQueryBuilder),
 	)
 	.scalar_all(&mut **tx)
 	.await?;
+	locks::fold_children(&mut **tx, &ids).await?;
 	let mut result = Vec::new();
 	for id in ids {
 		if let Some(layer) = TaskLayer::objects()
 			.filter(TaskLayer::field_id().eq(id))
-			.select_for_update()
 			.all_with_executor(&mut **tx)
 			.await
 			.map_err(DbError::from)?
@@ -96,30 +111,17 @@ pub(super) async fn pending(
 			if layer.result_version_id.is_none() || layer.result_parked == Some(true) {
 				continue;
 			}
-			let sequence = if layer.completion_sequence.is_some() {
-				layer.completion_sequence
-			} else {
-				// Results created before the sequence column still have a completion event.
-				crate::database::native::query_scalar::<i64>(
-					&Query::select()
-						.column("sequence")
-						.from("events")
-						.and_where(Expr::col("kind").eq("task.completed"))
-						.and_where(Expr::cust_with_values(
-							"data -> 'task' ->> 'id' = ?",
-							[layer.task_id.to_string()],
-						))
-						.order_by("sequence", reinhardt::query::Order::Desc)
-						.limit(1)
-						.to_string(PostgresQueryBuilder),
-				)
-				.scalar_optional(&mut **tx)
-				.await?
-			};
+			let sequence = crate::apps::execution::models::event_records::completion_order(
+				&mut **tx,
+				layer.id,
+				layer.task_id,
+				layer.completion_sequence,
+			)
+			.await?;
 			result.push((sequence, layer));
 		}
 	}
-	result.sort_by_key(|(seq, _)| *seq);
+	result.sort_by_key(|(order, _)| *order);
 	Ok(result.into_iter().map(|(_, layer)| layer).collect())
 }
 
@@ -371,19 +373,29 @@ pub(super) async fn children(
 	Ok(folds)
 }
 
+/// Tool placement must acquire the child results and their dependents
+/// before preparing the first Stint's Base, which can read a Runner snapshot.
+pub(super) async fn pending_for(
+	tx: &mut Transaction,
+	space: Uuid,
+	task: Uuid,
+) -> Result<Vec<TaskLayer>> {
+	if inspection::task_info(&mut **tx, task, false)
+		.await?
+		.is_some_and(|(_, s)| s.is_terminal())
+	{
+		return Ok(Vec::new());
+	}
+	pending(tx, space, task).await
+}
+
 pub(super) async fn first(
 	store: &Store,
 	tx: &mut Transaction,
 	layer: &mut TaskLayer,
 	lower: &SpaceBaseVersion,
+	waiting: Vec<TaskLayer>,
 ) -> Result<()> {
-	if inspection::task_info(&mut **tx, layer.task_id, false)
-		.await?
-		.is_some_and(|(_, s)| s.is_terminal())
-	{
-		return Ok(());
-	}
-	let waiting = pending(tx, layer.scratch_space_id, layer.task_id).await?;
 	if waiting.is_empty() {
 		return Ok(());
 	}
@@ -454,9 +466,6 @@ pub(super) async fn start_task(
 	else {
 		return Ok(Vec::new());
 	};
-	if layer.last_stint_id == Some(stint) {
-		return notices(&layer);
-	}
 	if inspection::task_info(&mut *tx, task_id, true)
 		.await?
 		.is_some_and(|(_, s)| s.is_terminal())
@@ -464,8 +473,11 @@ pub(super) async fn start_task(
 		return Ok(Vec::new());
 	}
 	let space = layer.scratch_space_id;
-	lock_space(&mut *tx, tenant, space).await?;
+	let generation = layer.task_generation;
+	locks::space(&mut *tx, tenant, space).await?;
+	locks::layers(&mut *tx, space, task_id, true).await?;
 	let pod = TaskPod::objects()
+		.filter(TaskPod::field_task_id().eq(Some(task_id)))
 		.filter(TaskPod::field_layer_id().eq(Some(layer.id)))
 		.select_for_update()
 		.all_with_executor(&mut *tx)
@@ -474,12 +486,17 @@ pub(super) async fn start_task(
 		.pop();
 	layer = TaskLayer::objects()
 		.filter(TaskLayer::field_id().eq(layer.id))
+		.filter(TaskLayer::field_task_id().eq(task_id))
+		.filter(TaskLayer::field_task_generation().eq(generation))
 		.select_for_update()
 		.all_with_executor(&mut *tx)
 		.await
 		.map_err(DbError::from)?
 		.pop()
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::TransactionPending)?;
+	if layer.last_stint_id == Some(stint) {
+		return notices(&layer);
+	}
 	if pod.is_none() && layer.released_at.is_none() {
 		return Ok(Vec::new());
 	}
@@ -691,7 +708,18 @@ pub(crate) async fn needs_mount(
 	.scalar_optional(&mut *tx)
 	.await?
 	.is_some();
-	Ok(is_child || !pending(&mut tx, space, task).await?.is_empty())
+	if is_child {
+		return Ok(true);
+	}
+	// This is only a hint before placement. The Stint transaction will
+	// acquire and re-read the children if it actually needs to rebase.
+	crate::database::native::query_scalar::<bool>(
+		&Query::select()
+			.expr(Expr::exists(pending_layers(space, task)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *tx)
+	.await
 }
 
 pub(crate) async fn mounted(store: &Store, tenant: &str, fence: ExecutionFence) -> Result<()> {

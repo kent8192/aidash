@@ -243,18 +243,15 @@ async fn history(
 	tx: &mut dyn TransactionExecutor,
 	space: Uuid,
 	key: &str,
+	mode: PlacementMode,
 ) -> Result<Option<(TaskLayer, History)>> {
-	let Some(layer) = TaskLayer::objects()
+	let owners = TaskLayer::objects()
 		.filter(TaskLayer::field_scratch_space_id().eq(space))
 		.filter(TaskLayer::field_history_key().eq(Some(key.to_owned())))
 		.filter(TaskLayer::field_storage_history().is_not_null())
 		.limit(1)
-		.select_for_update()
-		.all_with_executor(tx)
-		.await
-		.map_err(DbError::from)?
-		.pop()
-	else {
+		.select_for_update();
+	let Some(layer) = mode.required(tx, owners).await?.pop() else {
 		return Ok(None);
 	};
 	let h = serde_json::from_value(
@@ -278,13 +275,12 @@ pub(super) struct Size {
 
 pub(super) async fn size(
 	store: &Store,
-	tx: &mut Transaction,
-	tenant: &str,
-	space: Uuid,
+	locked: &mut LockedSpace<'_>,
 	task: Uuid,
 	configured: u64,
 	layer: Option<&TaskLayer>,
 ) -> Result<Size> {
+	let tx = &mut *locked.tx;
 	let ceiling = layer
 		.and_then(|l| l.storage_ceiling_bytes)
 		.map_or(configured, |n| n as u64);
@@ -297,7 +293,7 @@ pub(super) async fn size(
 	let Some(profile) = cluster::profile(store) else {
 		return Ok(fixed);
 	};
-	let settings = effective(store, &mut **tx, tenant).await?;
+	let settings = effective(store, &mut **tx, locked.tenant).await?;
 	let Some(policy) = profile.policy(&settings, ceiling) else {
 		return Ok(fixed);
 	};
@@ -324,7 +320,7 @@ pub(super) async fn size(
             }
         ))?
 	} else if let Some(key) = &key
-		&& let Some((_, h)) = history(&mut **tx, space, key).await?
+		&& let Some((_, h)) = history(&mut **tx, locked.space, key, locked.mode).await?
 	{
 		h.start(policy)
 	} else {
@@ -336,29 +332,6 @@ pub(super) async fn size(
 		history_key: key,
 		warm: policy.floor,
 	})
-}
-
-pub(crate) async fn fresh_bytes(
-	store: &Store,
-	tx: &mut Transaction,
-	tenant: &str,
-	space: Uuid,
-	task: Uuid,
-	configured: u64,
-) -> Result<u64> {
-	lock_space(&mut **tx, tenant, space).await?;
-	let layer = TaskLayer::objects()
-		.filter(TaskLayer::field_task_id().eq(task))
-		.filter(TaskLayer::field_scratch_space_id().eq(space))
-		.all_with_executor(&mut **tx)
-		.await
-		.map_err(DbError::from)?
-		.pop();
-	Ok(
-		size(store, tx, tenant, space, task, configured, layer.as_ref())
-			.await?
-			.bytes,
-	)
 }
 
 pub(super) fn restoring(layer: &mut TaskLayer) -> Result<()> {

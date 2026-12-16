@@ -100,7 +100,14 @@ async fn load_with_lock(
 		.and_where(Expr::col("tenant").eq(Expr::value(tenant.to_owned())))
 		.and_where(Expr::col("id").eq(Expr::value(id)));
 	if let Some(lock) = lock {
-		query.lock(lock);
+		if crate::database::sweep::active() {
+			query
+				.lock(lock)
+				.lock_behavior(reinhardt::query::LockBehavior::Nowait);
+		} else {
+			// lock-wait: interactive edits serialize this required row through commit.
+			query.lock(lock);
+		}
 	}
 	let (sql, values) = query.build(PostgresQueryBuilder);
 	let Some(row) = tx.fetch_optional(&sql, convert_values(values)).await? else {
@@ -813,6 +820,9 @@ pub(crate) async fn wipe_pending_space(store: &Store) -> Result<()> {
 		.await
 		{
 			wipe_failed(id);
+			if matches!(error, Error::TransactionPending) || error.is_transient_database() {
+				return Err(error);
+			}
 			return Err(Error::upstream(
 				aidash_application::upstream::Service::Runner,
 				"purge Scratch Space",
@@ -824,8 +834,17 @@ pub(crate) async fn wipe_pending_space(store: &Store) -> Result<()> {
 			.value(Alias::new("wipe_completed_generation"), generation)
 			.and_where(Expr::col("tenant").eq(tenant))
 			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.and_where(Expr::col("wipe_generation").eq(generation))
+			.and_where(Expr::col("wipe_completed_generation").lt(generation))
 			.build(PostgresQueryBuilder);
-		tx.execute(&sql, convert_values(values)).await?;
+		if tx
+			.execute(&sql, convert_values(values))
+			.await?
+			.rows_affected
+			!= 1
+		{
+			return Err(Error::TransactionPending);
+		}
 		tx.commit().await?;
 		wipe_done(id);
 		return Ok(());
@@ -912,31 +931,47 @@ pub(crate) async fn wipe_pending_thread(store: &Store) -> Result<()> {
 		if space.wipe_pending() {
 			return Ok(());
 		}
+		// The selection lock protects only discovery. Every destructive phase
+		// checks the same ticket and Space generation on its own connection.
+		let active = space.state == ScratchState::Active;
+		let runs = if active && deleted {
+			let sql = Query::select()
+				.column(Alias::new("id"))
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col("tenant").eq(tenant.clone()))
+				.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+				.and_where(Expr::col("node").eq(space.node.as_str().to_owned()))
+				.to_string(PostgresQueryBuilder);
+			crate::database::native::query_scalar::<Uuid>(&sql)
+				.scalar_all(&mut *tx)
+				.await?
+		} else {
+			Vec::new()
+		};
+		tx.commit().await?;
+		let wipe = crate::apps::execution::repositories::task_pods::ThreadWipe {
+			tenant: &tenant,
+			thread,
+			space: space_id,
+			ticket: &ticket,
+			generation: space.wipe_generation,
+			deleted,
+		};
 		let cleared: Result<()> = async {
-			if space.state != ScratchState::Active {
-				return Ok(());
-			}
-			let settings = crate::apps::execution::services::execution_pod_command::pod_settings(
-				&space,
-				&tenant,
-				&bound.config.scratch_policy,
-				&profile.image,
-			)?;
-			let runner = crate::bootstrap::operation_runner(store)?;
-			if deleted {
-				// Deleting the Thread cancels its Runs in PostgreSQL. Fence
-				// commands already on their way to this Pod before removing
-				// the directory, so they cannot recreate it after the wipe.
-				let sql = Query::select()
-					.column(Alias::new("id"))
-					.from(Alias::new("task_executions"))
-					.and_where(Expr::col("tenant").eq(tenant.clone()))
-					.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
-					.and_where(Expr::col("node").eq(space.node.as_str().to_owned()))
-					.to_string(PostgresQueryBuilder);
-				let runs: Vec<Uuid> = crate::database::native::query_scalar(&sql)
-					.scalar_all(&mut *tx)
-					.await?;
+			let settings = active
+				.then(|| {
+					crate::apps::execution::services::execution_pod_command::pod_settings(
+						&space,
+						&tenant,
+						&bound.config.scratch_policy,
+						&profile.image,
+					)
+				})
+				.transpose()?;
+			if !runs.is_empty() {
+				// Tombstoned Runs cannot restart. Fence their in-flight commands
+				// without retaining a database connection across Runner calls.
+				let runner = crate::bootstrap::operation_runner(store)?;
 				for run in runs {
 					runner
 						.stop_run(
@@ -955,7 +990,9 @@ pub(crate) async fn wipe_pending_thread(store: &Store) -> Result<()> {
 				}
 			}
 			crate::apps::execution::repositories::task_pods::wipe_thread(
-				store, &tenant, space_id, thread, &ticket, deleted, &settings,
+				store,
+				&wipe,
+				settings.as_ref(),
 			)
 			.await
 		}
@@ -964,14 +1001,6 @@ pub(crate) async fn wipe_pending_thread(store: &Store) -> Result<()> {
 			wipe_failed(thread);
 			return Err(error);
 		}
-		let (sql, values) = Query::update()
-			.table(Alias::new("threads"))
-			.value(Alias::new("scratch_wipe_requested"), false)
-			.and_where(Expr::col("tenant").eq(tenant))
-			.and_where(Expr::col("id").eq(Expr::value(thread)))
-			.build(PostgresQueryBuilder);
-		tx.execute(&sql, convert_values(values)).await?;
-		tx.commit().await?;
 		wipe_done(thread);
 		return Ok(());
 	}
